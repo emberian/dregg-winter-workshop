@@ -17,7 +17,7 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use dsig_sidecar::PrimeField;
-use dsig_sidecar::accel::{CommitJob, DeviceField, DeviceOpening, DomainSource, DomainWords, EcfftWords, GkrJob};
+use dsig_sidecar::accel::{CommitJob, DeviceField, DeviceOpening, DomainSource, DomainWords, EcfftWords, FormTerm, GkrJob};
 
 use crate::merkle::{check_open_indices, octopus_sibling_nodes};
 use crate::{Buffer, Device, Error, Kernel, Step, to_u32, u32s_as_bytes, words_as_bytes};
@@ -42,6 +42,7 @@ struct FieldKernels {
     ecfft_points: Kernel,
     ecfft_psi: Kernel,
     tile: Kernel,
+    form_term: Kernel,
     /// Base elements of one shared-memory tile of `tile`.
     tile_elems: usize,
     /// `a + b` on the host (the GKR's partial sums).
@@ -64,6 +65,7 @@ fn kernels_for(field: &DeviceField) -> Result<FieldKernels, Error> {
             ecfft_points: Kernel::SidecarEcfftPointsFp25519,
             ecfft_psi: Kernel::SidecarEcfftPsiFp25519,
             tile: Kernel::SidecarEcfftTileFp25519,
+            form_term: Kernel::SidecarFormTermFp25519,
             tile_elems: 1024,
             add: add_words::<dsig_sidecar::fields::Fp25519>,
         });
@@ -89,6 +91,7 @@ fn kernels_for(field: &DeviceField) -> Result<FieldKernels, Error> {
             ecfft_points: Kernel::SidecarEcfftPointsBls381,
             ecfft_psi: Kernel::SidecarEcfftPsiBls381,
             tile: Kernel::SidecarEcfftTileBls381,
+            form_term: Kernel::SidecarFormTermBls381,
             tile_elems: 512,
             add: add_words::<dsig_sidecar::fields::FpBls381>,
         });
@@ -882,24 +885,31 @@ impl GpuGkr {
         Ok(())
     }
 
-    /// A session over two tables only (no layers): `f`, `v` of equal power-of-two lengths.
-    pub fn two_tables(dev: Rc<Device>, field: &DeviceField, f: &[u64], v: &[u64]) -> Result<Self, Error> {
+    /// A session over two tables only (no layers): `f`, and `v` of the same power-of-two length
+    /// (zero when not given).
+    pub fn two_tables(dev: Rc<Device>, field: &DeviceField, f: &[u64], v: Option<&[u64]>) -> Result<Self, Error> {
         let k = kernels_for(field)?;
         let limbs = k.limbs32 / 2;
         let eb = (k.limbs32 * 4) as u64;
         let n = f.len() / limbs;
-        if f.len() != v.len() || n < 2 || !n.is_power_of_two() || f.len() != n * limbs {
+        if v.is_some_and(|v| v.len() != f.len()) || n < 2 || !n.is_power_of_two() || f.len() != n * limbs {
             return Err(Error::Shape("a pair session takes two tables of one power-of-two length".into()));
         }
         let t = Instant::now();
         let bytes = eb * n as u64;
         let (f0, v0) = (dev.buffer(bytes)?, dev.buffer(bytes)?);
-        for (buf, data) in [(&f0, words_as_bytes(f)), (&v0, words_as_bytes(v))] {
+        let mut uploads = vec![(&f0, words_as_bytes(f))];
+        match v {
+            Some(v) => uploads.push((&v0, words_as_bytes(v))),
+            None => dev.run_with(&[Step::Zero(&v0, bytes)], |_| ())?,
+        }
+        for (buf, data) in uploads {
             for (c, part) in data.chunks(UPLOAD_BYTES).enumerate() {
                 dev.run_with(&[Step::UploadAt(buf, (c * UPLOAD_BYTES) as u64, part)], |_| ())?;
             }
         }
-        let stats = GkrGpuStats { sessions: 1, upload_ms: t.elapsed().as_secs_f64() * 1e3, upload_bytes: 2 * bytes, ..Default::default() };
+        let up = if v.is_some() { 2 * bytes } else { bytes };
+        let stats = GkrGpuStats { sessions: 1, upload_ms: t.elapsed().as_secs_f64() * 1e3, upload_bytes: up, ..Default::default() };
         Ok(Self {
             k,
             copies: 0,
@@ -919,6 +929,61 @@ impl GpuGkr {
             stats: std::cell::Cell::new(stats),
             dev,
         })
+    }
+
+    /// [`Self::two_tables`] with `v` the sum of `terms` ([`dsig_sidecar::accel::FormTerm`]),
+    /// built on the device one term a dispatch.
+    pub fn two_tables_form(dev: Rc<Device>, field: &DeviceField, f: &[u64], terms: &[FormTerm]) -> Result<Self, Error> {
+        let k = kernels_for(field)?;
+        let limbs = k.limbs32 / 2;
+        let n = f.len() / limbs;
+        let s = Self::two_tables(dev, field, f, None)?;
+        let mut idx: Vec<u32> = Vec::new();
+        let mut vals: Vec<u64> = Vec::new();
+        let mut pushes = Vec::with_capacity(terms.len());
+        for t in terms {
+            let (ns, nh) = (t.sparse_idx.len(), t.high_idx.len());
+            if ns == 0 || nh == 0 || t.sparse_val.len() != ns * limbs || t.high_val.len() != nh * limbs {
+                return Err(Error::Shape("a weight term's lists".into()));
+            }
+            let top = t.sparse_idx.iter().max().copied().unwrap_or(0) as usize + ((t.high_idx.iter().max().copied().unwrap_or(0) as usize) << t.low_bits);
+            if top >= n {
+                return Err(Error::Shape("a weight term past the table".into()));
+            }
+            let push = [
+                to_u32(ns, "sparse")?,
+                to_u32(nh, "product")?,
+                t.low_bits as u32,
+                to_u32(idx.len(), "index")?,
+                to_u32(idx.len() + ns, "index")?,
+                to_u32(vals.len() / limbs, "value")?,
+                to_u32(vals.len() / limbs + ns, "value")?,
+                0,
+            ];
+            idx.extend_from_slice(&t.sparse_idx);
+            idx.extend_from_slice(&t.high_idx);
+            vals.extend_from_slice(&t.sparse_val);
+            vals.extend_from_slice(&t.high_val);
+            pushes.push((push, ns * nh));
+        }
+        if pushes.is_empty() {
+            return Ok(s);
+        }
+        let ib = s.dev.buffer((idx.len() * 4) as u64)?;
+        let vb = s.dev.buffer((vals.len() * 8) as u64)?;
+        s.run(&[Step::Upload(&ib, u32s_as_bytes(&idx)), Step::Upload(&vb, words_as_bytes(&vals))], |_| ())?;
+        let vt = match s.vt {
+            VTable::Ping(i) => i,
+            VTable::Values(_) => 0,
+        };
+        for batch in pushes.chunks(512) {
+            let mut steps = Vec::with_capacity(batch.len());
+            for (push, items) in batch {
+                steps.push(Step::Dispatch8(k.form_term, vec![&s.v[vt], &ib, &vb], *push, groups(&s.dev, *items)?));
+            }
+            s.run(&steps, |_| ())?;
+        }
+        Ok(s)
     }
 
     /// The current `f` and `v` tables.

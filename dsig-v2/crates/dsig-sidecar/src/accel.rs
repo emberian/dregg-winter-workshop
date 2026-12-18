@@ -184,6 +184,18 @@ pub trait DeviceGkr: Send + Sync {
     fn pair(&mut self) -> Result<Vec<u64>, String>;
 }
 
+/// One term of a weight vector for the device ([`crate::linear_form::Term`] with its high bits'
+/// product table expanded): entry `x + (i << low_bits)` gains `c v` for every sparse entry
+/// `(x, c)` (distinct `x`) and every nonzero product entry `(i, v)`. Values are Montgomery words.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FormTerm {
+    pub low_bits: usize,
+    pub sparse_idx: Vec<u32>,
+    pub sparse_val: Vec<u64>,
+    pub high_idx: Vec<u32>,
+    pub high_val: Vec<u64>,
+}
+
 /// Two tables `f`, `v` of one plain sumcheck on the device (BaseFold's first rounds over the
 /// committed coefficients and the opening's weights): the same round sums and folds as
 /// [`DeviceGkr`].
@@ -204,6 +216,8 @@ pub trait SidecarAccelerator {
     fn gkr(&self, job: &GkrJob<'_>) -> Result<Box<dyn DeviceGkr>, String>;
     /// A sumcheck over the tables `f`, `v` (Montgomery words of the field, equal lengths).
     fn pair(&self, field: DeviceField, f: &[u64], v: &[u64]) -> Result<Box<dyn DevicePair>, String>;
+    /// [`Self::pair`] with `v` the sum of `terms` over the length of `f`, built on the device.
+    fn pair_form(&self, field: DeviceField, f: &[u64], terms: &[FormTerm]) -> Result<Box<dyn DevicePair>, String>;
     /// The least nonce that clears `bits` for `seed` ([`dsig_field::keccak::pow::grind_pow`]).
     fn grind(&self, seed: &[u64; 4], bits: u32) -> Result<u64, String>;
 }

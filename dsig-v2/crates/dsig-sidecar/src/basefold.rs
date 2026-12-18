@@ -1291,26 +1291,59 @@ pub fn open<S: Scalar>(
     claim: S,
     t: &mut Transcript,
 ) -> Result<CircleBaseFoldProof<S>, BaseFoldError> {
-    open_with(state, weights, claim, t, None)
+    open_with(state, Weights::Dense(weights), claim, t, None)
+}
+
+/// [`open`] with the weights given as a linear form: an attached device builds them itself (a
+/// form without chain terms), otherwise the host materializes them.
+pub fn open_form<S: Scalar>(
+    state: &CircleProverState<S>,
+    form: &LinearForm<S>,
+    claim: S,
+    t: &mut Transcript,
+) -> Result<CircleBaseFoldProof<S>, BaseFoldError> {
+    open_with(state, Weights::Form(form), claim, t, None)
+}
+
+/// An opening's weights: a vector, or the linear form that builds it.
+enum Weights<'a, S: Scalar> {
+    Dense(&'a [S]),
+    Form(&'a LinearForm<S>),
 }
 
 /// [`open`], adding one to every entry of later round `shifted_round`'s codeword before it is
 /// committed when given (the tests' codeword that is not the fold of its predecessor).
 fn open_with<S: Scalar>(
     state: &CircleProverState<S>,
-    weights: &[S],
+    weights: Weights<'_, S>,
     claim: S,
     t: &mut Transcript,
     shifted_round: Option<usize>,
 ) -> Result<CircleBaseFoldProof<S>, BaseFoldError> {
     let params = &state.params;
-    if weights.len() != state.coeffs.len() {
+    let accel_now = crate::accel::active();
+    let device_rounds = accel_now.is_some() && S::BASE_SLOTS == 1 && state.coeffs.len() >= 1 << 12;
+    // The device builds the weights from a chain-free form; otherwise they are a host vector.
+    let device_terms = match &weights {
+        Weights::Form(form) if device_rounds && form.log_len == params.log_deg => form.device_terms(),
+        _ => None,
+    };
+    let materialized;
+    let weights: &[S] = match weights {
+        Weights::Dense(w) => w,
+        Weights::Form(_) if device_terms.is_some() => &[],
+        Weights::Form(form) => {
+            materialized = form.materialize();
+            &materialized
+        }
+    };
+    if device_terms.is_none() && weights.len() != state.coeffs.len() {
         return Err(BaseFoldError::Shape);
     }
     t.absorb(b"cbf/params", &params.descriptor());
     t.absorb(b"cbf/root", &state.root());
     S::absorb_slice(t, b"cbf/claim", &[claim]);
-    let accel = crate::accel::active();
+    let accel = accel_now;
     if accel.is_some() && shifted_round.is_some() {
         return Err(BaseFoldError::Accelerator("a shifted later round is a host-only test layout".into()));
     }
@@ -1322,11 +1355,17 @@ fn open_with<S: Scalar>(
     // (the same sums and folds) when the scalars are the base field, else on the host, round 0
     // directly on base-field `state.coeffs` via lazy `WideAcc`.
     let device_pair = match &accel {
-        Some(accel) if S::BASE_SLOTS == 1 && state.coeffs.len() >= 1 << 12 => {
+        Some(accel) if device_rounds => {
             let field = <S::Base as PrimeField>::device_field().ok_or_else(|| device_field_error::<S::Base>())?;
             let c = <S::Base as PrimeField>::device_words(&state.coeffs).ok_or_else(|| device_field_error::<S::Base>())?;
-            let w = <S::Base as PrimeField>::device_words(&base_slots(weights)).ok_or_else(|| device_field_error::<S::Base>())?.to_vec();
-            Some(accel.pair(field, c, &w).map_err(BaseFoldError::Accelerator)?)
+            Some(match &device_terms {
+                Some(terms) => accel.pair_form(field, c, terms),
+                None => {
+                    let w = <S::Base as PrimeField>::device_words(&base_slots(weights)).ok_or_else(|| device_field_error::<S::Base>())?.to_vec();
+                    accel.pair(field, c, &w)
+                }
+            }
+            .map_err(BaseFoldError::Accelerator)?)
         }
         _ => None,
     };
@@ -1831,7 +1870,7 @@ mod tests {
             // one, so every query sees it) fails the fold check at that round.
             for j in 0..params.round_steps().len() {
                 let mut tp = Transcript::new(b"test-cbf");
-                let shifted = open_with(&state, &weights, claim, &mut tp, Some(j)).unwrap();
+                let shifted = open_with(&state, Weights::Dense(&weights), claim, &mut tp, Some(j)).unwrap();
                 let mut tv_bad = Transcript::new(b"test-cbf");
                 assert_eq!(
                     verify(&params, &com, &form, claim, &shifted, &mut tv_bad),

@@ -50,7 +50,7 @@ use dsig_field::keccak::State;
 use dsig_keccak_gkr::rmfe::PRODUCT_BITS;
 use dsig_keccak_gkr::{DeviceTrace, KeccakGkrAccelerator, Variant};
 use dsig_sidecar::accel::{
-    CommitJob, DeviceCodeword, DeviceField, DeviceGkr, DeviceOpening, DevicePair, DomainSource, DomainWords, EcfftWords, GkrJob, GkrWiring,
+    CommitJob, DeviceCodeword, DeviceField, DeviceGkr, DeviceOpening, DevicePair, DomainSource, DomainWords, EcfftWords, FormTerm, GkrJob, GkrWiring,
     SidecarAccelerator,
 };
 
@@ -1285,11 +1285,24 @@ impl SidecarAccelerator for ServiceBaseFold {
         self.client.call(true, move |s| s.dev.turboshake_pow_grind(&base, 4, bits).map(|(n, _)| n).map_err(|e| format!("GPU grind: {e}")))
     }
 
+    fn pair_form(&self, field: DeviceField, f: &[u64], terms: &[FormTerm]) -> Result<Box<dyn DevicePair>, String> {
+        let (f, terms) = (Lent::new(f), Lent::new(terms));
+        let id = self.client.call(false, move |s| -> Result<u64, String> {
+            // SAFETY: the lender blocks in `call` until this job has finished.
+            let g = GpuGkr::two_tables_form(s.dev.clone(), &field, unsafe { f.get() }, unsafe { terms.get() })
+                .map_err(|e| format!("GPU opening weights: {e}"))?;
+            let id = s.id();
+            s.sidecar_gkrs.insert(id, g);
+            Ok(id)
+        })?;
+        Ok(Box::new(ServiceGkr { client: self.client.clone(), id }))
+    }
+
     fn pair(&self, field: DeviceField, f: &[u64], v: &[u64]) -> Result<Box<dyn DevicePair>, String> {
         let (f, v) = (Lent::new(f), Lent::new(v));
         let id = self.client.call(false, move |s| -> Result<u64, String> {
             // SAFETY: the lender blocks in `call` until this job has finished.
-            let g = GpuGkr::two_tables(s.dev.clone(), &field, unsafe { f.get() }, unsafe { v.get() }).map_err(|e| format!("GPU sumcheck tables: {e}"))?;
+            let g = GpuGkr::two_tables(s.dev.clone(), &field, unsafe { f.get() }, Some(unsafe { v.get() })).map_err(|e| format!("GPU sumcheck tables: {e}"))?;
             let id = s.id();
             s.sidecar_gkrs.insert(id, g);
             Ok(id)

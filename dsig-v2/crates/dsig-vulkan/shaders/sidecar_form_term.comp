@@ -1,0 +1,55 @@
+#version 460
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+
+// One term of an opening's weight vector (dsig_sidecar::accel::FormTerm), one thread per
+// (sparse entry s, product entry i):
+//   W[x_s + (idx_i << low_bits)] += c_s v_i
+// The sparse slots x_s are distinct and so are the product indices idx_i, so no two threads of
+// one dispatch touch one entry; terms run one dispatch after another. Idx holds the sparse slots
+// from sp_idx and the product indices from hi_idx; Vals the sparse values from sp_val and the
+// product values from hi_val (element offsets).
+
+#include "include/montfp.glsl"
+#include "include/fp_vec.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) buffer W { uvec4 w[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Idx { uint idx[]; };
+layout(std430, set = 0, binding = 2) readonly buffer Vals { uvec4 vals[]; };
+
+layout(push_constant) uniform Push {
+    uint n_sparse;
+    uint n_high;
+    uint low_bits;
+    uint sp_idx;
+    uint hi_idx;
+    uint sp_val;
+    uint hi_val;
+    uint pad;
+} pc;
+
+void entry(uint t) {
+    uint s = t % pc.n_sparse;
+    uint i = t / pc.n_sparse;
+    uint at = idx[pc.sp_idx + s] + (idx[pc.hi_idx + i] << pc.low_bits);
+    uint c[FP_LIMBS];
+    uint v[FP_LIMBS];
+    uint cur[FP_LIMBS];
+    FP_LOAD(vals, pc.sp_val + s, c);
+    FP_LOAD(vals, pc.hi_val + i, v);
+    FP_LOAD(w, at, cur);
+    fp_mul(c, v, c);
+    fp_add(cur, c, cur);
+    FP_STORE(w, at, cur);
+}
+
+void main() {
+    uint n = pc.n_sparse * pc.n_high;
+    uint stride = gl_NumWorkGroups.x * 64u;
+    for (uint t = gl_GlobalInvocationID.x; t < n; t += stride) {
+        entry(t);
+    }
+}
