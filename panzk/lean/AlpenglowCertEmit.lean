@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Lean.Data.Json
-import Solana.AlpenglowBlock
+import Solana.SlotReceipt
 import Dsig.Sidecar.Bls.CertWitness
 import Dsig.Sidecar.Bls.PairingWitness
 
@@ -62,6 +62,7 @@ namespace Solana.AlpenglowCertEmit
 
 open Solana.Votor Solana.Consensus Dsig.Sidecar
 open Dsig.Sha256 (beBytes beNat)
+open Solana.SlotReceipt (StakeRow admitted)
 
 set_option autoImplicit false
 
@@ -90,19 +91,10 @@ def le (b : ByteArray) (o n : Nat) : Nat :=
 
 def slice (b : ByteArray) (o n : Nat) : List UInt8 := (b.extract o (o + n)).toList
 
-/-- A row of the epoch's stakes: vote account, node, stake, compressed BLS key, whether the key
-decompresses. -/
-structure Row where
-  vote : Nat
-  node : Nat
-  stake : Nat
-  key : List UInt8
-  keyOk : Bool
-
 /-- The `SOLCAP01` sidecar of a captured block (`consensus/solcap/src/blockctx.rs` `sidecar`): its
 slot, its footer's bank hash, the footer certificates' slots and ranks, and the rows of the block's epoch stakes from the
 snapshot (`stakes_for(manifest, epoch)`, every staked vote account, by vote account). -/
-def solcap (b : ByteArray) : Except String (Nat × List UInt8 × List (Nat × List Nat) × List Row) := do
+def solcap (b : ByteArray) : Except String (Nat × List UInt8 × List (Nat × List Nat) × List StakeRow) := do
   unless b.size ≥ 8 && slice b 0 8 == "SOLCAP01".toUTF8.toList do throw "not a SOLCAP01 sidecar"
   let slot := le b 8 8
   let mut o := 8 + 8 + 32 + 1
@@ -127,17 +119,8 @@ def solcap (b : ByteArray) : Except String (Nat × List UInt8 × List (Nat × Li
   let rows := (List.range n).map fun i =>
     let r := o + 121 * i
     (⟨beNat (slice b r 32), beNat (slice b (r + 32) 32), le b (r + 64) 8, slice b (r + 72) 48,
-      b.get! (r + 120) == 1⟩ : Row)
+      b.get! (r + 120) == 1⟩ : StakeRow)
   return (slot, slice b 16 32, certs.toList, rows)
-
-/-- The epoch's voters as Agave's rank map admits them (`BLSPubkeyToRankMap::new`, Agave 4.5
-`runtime/src/epoch_stakes.rs`): staked rows with a BLS key that decompresses, dropping every row
-whose key or node another admitted row shares. -/
-def admitted (rows : List Row) : List Voter :=
-  let ok := rows.filter fun r => 0 < r.stake && r.keyOk && r.key != List.replicate 48 0
-  let count {α : Type} [BEq α] (f : Row → α) (x : α) := (ok.filter (f · == x)).length
-  (ok.filter fun r => count (·.key) r.key == 1 && count (·.node) r.node == 1).map fun r =>
-    ⟨r.vote, r.node, beNat r.key, r.stake⟩
 
 /-- One aggregate of a footer certificate: the bitmap's bytes, the footer's rank list and the
 96-byte signature. -/
