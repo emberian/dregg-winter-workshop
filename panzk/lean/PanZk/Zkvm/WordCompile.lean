@@ -50,6 +50,8 @@ inductive ShiftOp where
   /-- One 32-bit lane (`srcHi`) rotated right by `rotr % 32`, shifted left by one within the lane
   when `sll1`, placed in lane `dstHi` with the other lane zero (`dsig_slab::word_ops::ShiftOp::LaneRot32`). -/
   | laneRot32 (srcHi dstHi : Bool) (rotr : UInt8) (sll1 : Bool)
+  /-- Four parallel 16-bit logical left shifts (`dsig_slab::word_ops::ShiftOp::Sll16`). -/
+  | sll16 (s : UInt8)
   deriving DecidableEq, Repr, Inhabited
 
 /-- The low or high 32-bit lane of a 64-bit word. -/
@@ -89,6 +91,11 @@ def ShiftOp.eval (op : ShiftOp) (x : BitVec 64) : BitVec 64 :=
     let lane0 := (getLane32 srcHi x).rotateRight (rotr.toNat % 32)
     let lane1 := if sll1 then lane0 <<< 1 else lane0
     putLane32 dstHi lane1
+  | .sll16 s =>
+    if s.toNat ≥ 16 then 0#64
+    else
+      let l := fun k => (BitVec.extractLsb' (16 * k) 16 x) <<< s.toNat
+      BitVec.append (BitVec.append (l 3) (l 2)) (BitVec.append (l 1) (l 0))
 
 /-- `GF(2)`-linear combination of shifted 64-bit witness words plus a 64-bit constant. -/
 structure WordLin where
@@ -431,6 +438,7 @@ def slabShiftToWord : SlabShiftOp → ShiftOp
   | .rotr64 s => .rotr64 s
   | .sll32 s => .sll32 s
   | .srl32 s => .srl32 s
+  | .sll16 s => .sll16 s
 
 theorem slabShiftToWord_eval (op : SlabShiftOp) (x : BitVec 64) :
     (slabShiftToWord op).eval x = op.eval x := by
@@ -2500,6 +2508,7 @@ def ShiftOp.encodeTag : ShiftOp → UInt8 × UInt8
   | .srl32 s => (7, s)
   | .laneRot32 srcHi dstHi rotr sll1 =>
     (8 + (if srcHi then 1 else 0) + (if dstHi then 2 else 0) + (if sll1 then 4 else 0), rotr)
+  | .sll16 s => (16, s)
 
 /-- Decode a `ShiftOp` from `(tag, arg)`. -/
 def ShiftOp.decodeTag (tag arg : UInt8) : Except String ShiftOp :=
@@ -2520,6 +2529,7 @@ def ShiftOp.decodeTag (tag arg : UInt8) : Except String ShiftOp :=
   | 13 => .ok (.laneRot32 true false arg true)
   | 14 => .ok (.laneRot32 false true arg true)
   | 15 => .ok (.laneRot32 true true arg true)
+  | 16 => .ok (.sll16 arg)
   | t => .error s!"unknown ShiftOp tag {t}"
 
 theorem ShiftOp.decodeTag_encodeTag (op : ShiftOp) :
@@ -2545,6 +2555,7 @@ def ShiftOp.pack : ShiftOp → UInt32
       (if dstHi then (2 : UInt32) else 0) |||
       (if sll1 then (4 : UInt32) else 0)
     (8 : UInt32) ||| (rotr.toUInt32 <<< 8) ||| (flags <<< 16)
+  | .sll16 s => (16 : UInt32) ||| (s.toUInt32 <<< 8)
 
 /-- Unpack a canonical `UInt32` matching `dsig_slab::word_ops::ShiftOp::unpack`. -/
 def ShiftOp.unpack (bits : UInt32) : Option ShiftOp :=
@@ -2571,6 +2582,8 @@ def ShiftOp.unpack (bits : UInt32) : Option ShiftOp :=
     if hi < 8 then
       some (.laneRot32 ((hi &&& 1) != 0) ((hi &&& 2) != 0) arg ((hi &&& 4) != 0))
     else none
+  else if tag == 16 then
+    if hi == 0 then some (.sll16 arg) else none
   else none
 
 private theorem pack_unpack_tag_arg (tag : UInt32) (htag : tag.toNat < 256) (s : UInt8) :
@@ -2779,6 +2792,9 @@ theorem ShiftOp.unpack_pack (op : ShiftOp) : ShiftOp.unpack op.pack = some op :=
     obtain ⟨h1, h2, h3⟩ := pack_unpack_laneRot32 srcHi dstHi sll1 rotr
     simp only [ShiftOp.pack, ShiftOp.unpack, h1, h2, h3]
     cases srcHi <;> cases dstHi <;> cases sll1 <;> rfl
+  | sll16 s =>
+    obtain ⟨h1, h2, h3⟩ := pack_unpack_tag_arg 16 (by decide) s
+    simp only [ShiftOp.pack, ShiftOp.unpack, h1, h2, h3]; rfl
 
 /-- Flatten all `WordLin` expressions of a `WordCircuit` in canonical CSR order:
 `3 * andRows.length` (`a, b, c` per row) followed by `4 * mulRows.length` (`lhs, rhs, lo, hi`). -/

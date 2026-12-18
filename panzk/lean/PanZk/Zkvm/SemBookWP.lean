@@ -2296,6 +2296,7 @@ def _root_.PanZk.Zkvm.WordCompile.ShiftOp.litCode : ShiftOp → List Nat
   | .sll32 s => [6, s.toNat]
   | .srl32 s => [7, s.toNat]
   | .laneRot32 srcHi dstHi rotr sll1 => [8, srcHi.toNat, dstHi.toNat, rotr.toNat, sll1.toNat]
+  | .sll16 s => [9, s.toNat]
 
 /-- A static position as numbers: `0, s` for `shift s`, `1, r` for `row r`. -/
 def _root_.PanZk.Zkvm.SemVmRegionsEmit.StaticAt.litCode : StaticAt → List Nat
@@ -3093,6 +3094,7 @@ private def codeShift : CodeM Expr := do
     let r ← codeU8
     let c ← codeBool
     return mkApp4 (mkConst ``ShiftOp.laneRot32) a b r c
+  else if tag == 9 then return mkApp (mkConst ``ShiftOp.sll16) (← codeU8)
   else throwError s!"sop_bvcgen (kernel): shift code {tag}"
 
 private def codeStaticAt : CodeM Expr := do

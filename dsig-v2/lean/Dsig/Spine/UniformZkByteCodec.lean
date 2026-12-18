@@ -419,6 +419,7 @@ def shiftSrcBit (op : SlabShiftOp) (dst : Nat) : Option Nat :=
   | .srl32 s =>
     let lane := dst % 32
     if lane + s.toNat < 32 then some ((if dst ≥ 32 then 32 else 0) + lane + s.toNat) else none
+  | .sll16 s => if dst % 16 ≥ s.toNat then some (dst - s.toNat) else none
 
 def shiftBilinear (op : SlabShiftOp) (eqRJ eqRhoJ : Array E) : E :=
   (List.range 64).foldl (fun acc dst =>
