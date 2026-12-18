@@ -1441,6 +1441,60 @@ theorem verify_body {cds : Nat} (hc : CtxVals ctx 0 cds) (G : Nat → UInt8) :
               exact K.lt17 j hj }
 end Verify
 
+/-! ## The call data -/
+
+theorem drop_flatMap {α : Type} (f : α → Bytes) (n : Nat) :
+    ∀ (k : Nat) (l : List α) (rest : Bytes), (∀ x ∈ l, (f x).length = n) → k ≤ l.length →
+      (l.flatMap f ++ rest).drop (n * k) = (l.drop k).flatMap f ++ rest
+  | 0, l, rest, _, _ => by simp
+  | k + 1, [], rest, _, h => by simp at h
+  | k + 1, x :: l, rest, hf, h => by
+    rw [List.flatMap_cons, List.append_assoc,
+      show n * (k + 1) = (f x).length + n * k by rw [hf x List.mem_cons_self, Nat.mul_succ, Nat.add_comm],
+      List.drop_append, List.drop_eq_nil_of_le (by omega), List.nil_append, Nat.add_sub_cancel_left,
+      drop_flatMap f n k l rest (fun y hy => hf y (List.mem_cons_of_mem _ hy)) (by simp at h; omega)]
+    rfl
+
+theorem increasing_of : ∀ (l : List Nat), (∀ j (h : j + 1 < l.length), l[j] < l[j + 1]) →
+    increasing l = true
+  | [], _ => by simp [increasing]
+  | [_], _ => by simp [increasing]
+  | a :: b :: t, h => by
+    simp only [increasing, Bool.and_eq_true, decide_eq_true_eq]
+    exact ⟨h 0 (by simp), increasing_of (b :: t) fun j hj => h (j + 1) (by simp at hj ⊢; omega)⟩
+
+/-- The merged opening: root, count, records (index word, 512 leaf bytes), 32-byte siblings. -/
+def jsp2Opening (root : Bytes) (recs : List (Nat × Bytes)) (sibs : List Bytes) : Bytes :=
+  root ++ (Zku1.w32 recs.length ++ (recs.flatMap (fun x => Zku1.w32 x.1 ++ x.2) ++ sibs.flatten))
+
+/-- `binVerifyJsp2Tree(bytes)`'s call data for the opening, as `Jsp2Tree.call` lays it out. -/
+def jsp2Call (root : Bytes) (recs : List (Nat × Bytes)) (sibs : List Bytes) : Bytes :=
+  Zku1.sel "binVerifyJsp2Tree(bytes)" ++ (Zku1.w32 0x20 ++
+    (Zku1.w32 (jsp2Opening root recs sibs).length ++ Zku1.pad32 (jsp2Opening root recs sibs)))
+
+theorem rec_slices (recs : List (Nat × Bytes)) (hrecs : ∀ x ∈ recs, x.2.length = 512) (rest : Bytes)
+    (k : Nat) (hk : k < recs.length) :
+    (recs.flatMap (fun x => Zku1.w32 x.1 ++ x.2) ++ rest).sliceD (544 * k) 32 0 = Zku1.w32 (recs[k]).1 ∧
+    (recs.flatMap (fun x => Zku1.w32 x.1 ++ x.2) ++ rest).sliceD (544 * k + 32) 512 0 = (recs[k]).2 := by
+  have hf : ∀ x ∈ recs, (Zku1.w32 x.1 ++ x.2).length = 544 := by
+    intro x hx; rw [List.length_append, w32_length, hrecs x hx]
+  have hd := drop_flatMap _ 544 k recs rest hf (Nat.le_of_lt hk)
+  rw [List.drop_eq_getElem_cons hk, List.flatMap_cons] at hd
+  have hl := hrecs _ (List.getElem_mem hk)
+  constructor
+  · rw [List.sliceD, hd, List.append_assoc, List.append_assoc,
+      List.takeD_eq_take _ (by simp [w32_length]), List.take_left' (w32_length _)]
+  · rw [List.sliceD, ← List.drop_drop, hd, List.append_assoc, List.append_assoc,
+      List.drop_left' (w32_length _), List.takeD_eq_take _ (by simp [hl]), List.take_left' hl]
+
+theorem sib_slices (sibs : List Bytes) (hs : ∀ x ∈ sibs, x.length = 32) (rest : Bytes) (j : Nat)
+    (hj : j < sibs.length) : (sibs.flatten ++ rest).sliceD (32 * j) 32 0 = sibs[j] := by
+  have hd := drop_flatMap id 32 j sibs rest hs (Nat.le_of_lt hj)
+  rw [List.drop_eq_getElem_cons hj, List.flatMap_cons] at hd
+  rw [List.flatMap_id] at hd
+  have hl := hs _ (List.getElem_mem hj)
+  rw [List.sliceD, hd, List.append_assoc, List.takeD_eq_take _ (by simp [hl]), id, List.take_left' hl]
+
 #assert_std_axioms climb_rows climbAll_rows rootFromOpening_rows
 
 end Dreggference.Evm.Jsp2TreeCall
