@@ -6,11 +6,9 @@
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_KHR_shader_subgroup_ballot : require
 
-// GF(2^320) product throughput of two witness factors: include/binext_tab.glsl with two table
-// slots an invocation.
+// GF(2^320) product throughput of two witness factors: include/binext_tab.glsl.
 
 #define BX_LANES 64u
-#define BX_SLOTS 2u
 #include "include/binext_tab.glsl"
 
 void bx_mul_u(uint al[5], uint ah[5], uint bl[5], uint bh[5], out uint ol[5], out uint oh[5]) {

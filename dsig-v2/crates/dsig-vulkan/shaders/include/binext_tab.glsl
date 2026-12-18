@@ -6,23 +6,13 @@
 // and reduced once (bx_reduce).
 //
 // The includer defines BX_LANES (its workgroup size) before including; invocation `slot` (its
-// local index) owns BX_SLOTS tables (default 1: 8 KiB a 64-invocation workgroup), laid out
-// entry-major so a subgroup's loads of one entry index spread over the LDS banks. With two,
-// successive points alternate tables so one table's build can overlap the other's comb, at twice
-// the LDS and half the workgroups a compute unit holds; measured alone (field_bench) one slot is
-// faster on both drivers (1.41 against 1.02 G products/s on AMDVLK, 1.24 against 1.03 on RADV).
+// local index) owns one 16-entry table (8 KiB a 64-invocation workgroup), laid out entry-major so
+// a subgroup's reads of one entry index spread over the LDS banks. A comb issues its 16 table
+// reads before combining. Measured alone (field_bench, hbox AMDVLK) this one-slot, read-first
+// form runs 1.60 G products/s; two slots alternating per point ran 1.02, one slot with each read
+// waited for in turn 1.50.
 
-#ifndef BX_SLOTS
-#define BX_SLOTS 1u
-#endif
-
-shared uint64_t bx_tab[BX_SLOTS * 16u * BX_LANES];
-
-// The comb's 8 nibble steps are unrolled unless the includer defines BX_COMB_LOOP (e.g. as
-// [[dont_unroll]]) to bound code size in kernels with many products.
-#ifndef BX_COMB_LOOP
-#define BX_COMB_LOOP [[unroll]]
-#endif
+shared uint64_t bx_tab[16u * BX_LANES];
 
 // Karatsuba-5 points: point k is limb BX_PI[k] + limb BX_PJ[k] (one limb when equal); BX_TO[k]
 // has bit c set when the point's product is a term of output coefficient c (Y^5 = Y^2 + 1 folded).
@@ -44,9 +34,9 @@ uint64_t bx_point(uint64_t x[5], uint k) {
     return BX_PI[k] == BX_PJ[k] ? x[BX_PI[k]] : x[BX_PI[k]] ^ x[BX_PJ[k]];
 }
 
-// Table of `a` (bits 0..60) in table `t` of `slot`; returns a's bits 61..63.
-uint bx_build(uint t, uint slot, uint64_t a) {
-    uint base = (16u * t) * BX_LANES + slot;
+// Table of `a` (bits 0..60) in `slot`'s table; returns a's bits 61..63.
+uint bx_build(uint slot, uint64_t a) {
+    uint base = slot;
     uint64_t t1 = a & 0x1FFFFFFFFFFFFFFFul;
     uint64_t t2 = t1 << 1;
     uint64_t t4 = t1 << 2;
@@ -74,22 +64,25 @@ uint bx_build(uint t, uint slot, uint64_t a) {
     return uint(a >> 61);
 }
 
-// Unreduced 128-bit a b for the `a` whose table is `t` of `slot` and whose top bits are `top`.
-uvec4 bx_comb(uint t, uint slot, uint top, uint64_t b) {
-    uint base = (16u * t) * BX_LANES + slot;
+// Unreduced 128-bit a b for the `a` whose table is `slot`'s and whose top bits are `top`.
+uvec4 bx_comb(uint slot, uint top, uint64_t b) {
+    uint base = slot;
     uint bl = uint(b);
     uint bh = uint(b >> 32);
-    uint d0 = 0u, d1 = 0u, d2 = 0u, d3 = 0u;
-    BX_COMB_LOOP for (int k = 7; k >= 0; --k) {
+    // All 16 table reads first (one wait for the lot), then the comb's shifts and adds.
+    uvec2 tl[8], th[8];
+    [[unroll]] for (int k = 0; k < 8; ++k) {
+        tl[k] = unpackUint2x32(bx_tab[base + bitfieldExtract(bl, 4 * k, 4) * BX_LANES]);
+        th[k] = unpackUint2x32(bx_tab[base + bitfieldExtract(bh, 4 * k, 4) * BX_LANES]);
+    }
+    uint d0 = tl[7].x, d1 = tl[7].y ^ th[7].x, d2 = th[7].y, d3 = 0u;
+    [[unroll]] for (int k = 6; k >= 0; --k) {
         d3 = uint(packUint2x32(uvec2(d2, d3)) >> 28);
         d2 = uint(packUint2x32(uvec2(d1, d2)) >> 28);
         d1 = uint(packUint2x32(uvec2(d0, d1)) >> 28);
-        d0 <<= 4;
-        uvec2 tl = unpackUint2x32(bx_tab[base + bitfieldExtract(bl, 4 * k, 4) * BX_LANES]);
-        uvec2 th = unpackUint2x32(bx_tab[base + bitfieldExtract(bh, 4 * k, 4) * BX_LANES]);
-        d0 ^= tl.x;
-        d1 ^= tl.y ^ th.x;
-        d2 ^= th.y;
+        d0 = (d0 << 4) ^ tl[k].x;
+        d1 ^= tl[k].y ^ th[k].x;
+        d2 ^= th[k].y;
     }
     // a's bits 61, 62, 63: b X^(61 + i).
     [[unroll]] for (uint i = 0u; i < 3u; ++i) {
@@ -113,17 +106,17 @@ void bx_add_point(inout BxAcc acc, uint k, uvec4 p) {
 // acc += a b.
 void bx_mul_accum(uint slot, uint64_t a[5], uint64_t b[5], inout BxAcc acc) {
     [[unroll]] for (uint k = 0u; k < 15u; ++k) {
-        uint top = bx_build(k % BX_SLOTS, slot, bx_point(a, k));
-        bx_add_point(acc, k, bx_comb(k % BX_SLOTS, slot, top, bx_point(b, k)));
+        uint top = bx_build(slot, bx_point(a, k));
+        bx_add_point(acc, k, bx_comb(slot, top, bx_point(b, k)));
     }
 }
 
 // acc0 += a b0, acc1 += a b1: one table of each point of `a` for both.
 void bx_mul_accum2(uint slot, uint64_t a[5], uint64_t b0[5], uint64_t b1[5], inout BxAcc acc0, inout BxAcc acc1) {
     [[unroll]] for (uint k = 0u; k < 15u; ++k) {
-        uint top = bx_build(k % BX_SLOTS, slot, bx_point(a, k));
-        bx_add_point(acc0, k, bx_comb(k % BX_SLOTS, slot, top, bx_point(b0, k)));
-        bx_add_point(acc1, k, bx_comb(k % BX_SLOTS, slot, top, bx_point(b1, k)));
+        uint top = bx_build(slot, bx_point(a, k));
+        bx_add_point(acc0, k, bx_comb(slot, top, bx_point(b0, k)));
+        bx_add_point(acc1, k, bx_comb(slot, top, bx_point(b1, k)));
     }
 }
 
@@ -133,10 +126,10 @@ void bx_mul_accum3(
     inout BxAcc acc0, inout BxAcc acc1, inout BxAcc acc2
 ) {
     [[unroll]] for (uint k = 0u; k < 15u; ++k) {
-        uint top = bx_build(k % BX_SLOTS, slot, bx_point(a, k));
-        bx_add_point(acc0, k, bx_comb(k % BX_SLOTS, slot, top, bx_point(b0, k)));
-        bx_add_point(acc1, k, bx_comb(k % BX_SLOTS, slot, top, bx_point(b1, k)));
-        bx_add_point(acc2, k, bx_comb(k % BX_SLOTS, slot, top, bx_point(b2, k)));
+        uint top = bx_build(slot, bx_point(a, k));
+        bx_add_point(acc0, k, bx_comb(slot, top, bx_point(b0, k)));
+        bx_add_point(acc1, k, bx_comb(slot, top, bx_point(b1, k)));
+        bx_add_point(acc2, k, bx_comb(slot, top, bx_point(b2, k)));
     }
 }
 
