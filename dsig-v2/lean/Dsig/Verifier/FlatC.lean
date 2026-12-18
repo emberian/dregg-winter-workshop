@@ -20,10 +20,13 @@ proves what `verify` computes there.
   multiplier `IntMulC.receive`, `2` the hash prover `ArxC.receive`, `3` the wiring
   `WiringC.receive t a b`) on the shared transcript over run `k`'s own statement words and proof
   values. The run's scratch list and its drawn challenges are what `claim` reads next.
-* `claim t j b n sel m`: append to the claim list the last run's output `j` (its scratch entry `j`
-  from the end) as a claim on the table whose point is the run's drawn challenges `b .. b + n`
-  followed by the low `m` bits of `sel` (a segment's or block's selector): `layout.lift` and
-  `block_table_point`.
+* `claim t j b n b' n' sel m`: append to the claim list the last run's output `j` (its scratch
+  entry `j` from the end) as a claim on the table whose point is the `n` drawn challenges of the
+  run that start `b` before its last draw, then the `n'` that start `b'` before it, then the low
+  `m` bits of `sel` (a segment's or block's selector): `layout.lift` and `block_table_point`.
+  Counted from the end because every receiver draws its claims' points last; two ranges because a
+  segment point can join two sum-checks' points (the multiplier's mask point `θ ‖ ρ_m`, `ArxCo`'s
+  `ρ ‖ s_g`).
 * `batch t`: the claim batch (`ClaimBatchC.receive`, not deferred) on every claim collected, in
   order; its reduced claim `(ρ, e)` is what the opening proves.
 * `fail t`: mark the evaluation failed.
@@ -36,7 +39,7 @@ proves what `verify` computes there.
 | 1, 2 | `nB`, the number of binding words; `nR`, the number of runs |
 | `3 .. 3 + nB` | the binding words, absorbed in order: the format word, the transcript tag as a byte string, the opening's descriptor words, the layout's descriptor words, the statement as a byte string, the commitment root's words |
 | `oT + k` | the word at which run `k`'s record starts (`oT = 3 + nB`) |
-| record `o` | `kind, a, b, h`, the run's `h` header words (absorbed after the run counter `k`), then `c` and `c` claims of five words `j b n sel m` |
+| record `o` | `kind, a, b, h`, the run's `h` header words (absorbed after the run counter `k`), then `c` and `c` claims of seven words `j b n b' n' sel m` |
 
 A run absorbs its counter `k` (`SlabVerifier::run`'s `LABEL_RUN` word), then its header words,
 then its receiver runs, then its claims are collected. -/
@@ -51,7 +54,7 @@ set_option autoImplicit false
 @[extern "fl_run", never_extract]
 opaque cRun : UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64
 @[extern "fl_claim", never_extract]
-opaque cClaim : UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64
+opaque cClaim : UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64
 @[extern "fl_batch", never_extract] opaque cBatch : UInt64 → UInt64 → UInt64
 @[extern "fl_fail", never_extract] opaque cFail : UInt64 → UInt64 → UInt64
 
@@ -61,7 +64,7 @@ class Ops (T : Type) where
   absorbWord : T → UInt64 → T
   align : T → T
   run : T → UInt64 → UInt64 → UInt64 → UInt64 → T
-  claim : T → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → T
+  claim : T → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → T
   batch : T → T
   fail : T → T
 
@@ -93,11 +96,13 @@ def absorbFrom (o e : UInt64) (i : UInt64) (t : T) : T :=
 termination_by (e - i).toNat
 decreasing_by exact sub_succ_lt _h
 
-/-- Collect the claims `j .. c` of the last run, described by the five words at `o + 5 j`. -/
+/-- Collect the claims `j .. c` of the last run, described by the seven words at `o + 7 j`. -/
 def claimsFrom (o c : UInt64) (j : UInt64) (t : T) : T :=
   if _h : j < c then
-    let q := o + 5 * j
-    claimsFrom o c (j + 1) (Ops.claim t (rd T q) (rd T (q + 1)) (rd T (q + 2)) (rd T (q + 3)) (rd T (q + 4)))
+    let q := o + 7 * j
+    claimsFrom o c (j + 1)
+      (Ops.claim t (rd T q) (rd T (q + 1)) (rd T (q + 2)) (rd T (q + 3)) (rd T (q + 4)) (rd T (q + 5))
+        (rd T (q + 6)))
   else t
 termination_by (c - j).toNat
 decreasing_by exact sub_succ_lt _h
