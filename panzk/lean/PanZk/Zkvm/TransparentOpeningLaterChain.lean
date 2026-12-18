@@ -26,7 +26,7 @@ open PanZk.Zkvm.TransparentOpeningSound (advVal extW tabVal)
 open PanZk.Zkvm.TransparentOpeningLeaf (scanW scanW_length LeafLane leafSrc_eq tri_leafProg)
 open PanZk.Zkvm.TransparentOpeningScan (Pn knownFrom block symsOf ScanAt scan_fill dedup_block chunks_append
   ofNat_toNat64)
-open PanZk.Zkvm.TransparentOpeningClimb (dig6 Ids shl2_ofNat)
+open PanZk.Zkvm.TransparentOpeningClimb (digW Ids shl2_ofNat)
 open PanZk.Zkvm.TransparentOpeningSponge (stAfter)
 open PanZk.Zkvm.TransparentOpeningFold (chalArr)
 open PanZk.Zkvm.TransparentOpeningQuery (CalledR)
@@ -130,8 +130,8 @@ def LaneOk (H : BitVec 64 → BitVec 64 × BitVec 64) (tws : Subspaces) (st : Qp
   (H (pL + BitVec.ofNat 64 i)).1.toNat = q ∧
   (cellWord H (pQ + BitVec.ofNat 64 (4 * i)) 0).toNat = 2 ^ st.h + q ∧
   (∃ ws : List (BitVec 64), ws.length = 5 * 2 ^ st.k ∧ Y = symsOf ws (2 ^ st.k) ∧
-    (dig6 fun m => cellWord H (pQ + BitVec.ofNat 64 (4 * i)) (1 + m)) =
-      dig6 (stAfter (ws ++ [addrWord tree q]) 0x1A ((ws ++ [addrWord tree q]).length / 17 + 1)
+    (digW st.dw fun m => cellWord H (pQ + BitVec.ofNat 64 (4 * i)) (1 + m)) =
+      digW st.dw (stAfter (ws ++ [addrWord tree q]) 0x1A ((ws ++ [addrWord tree q]).length / 17 + 1)
         ((ws ++ [addrWord tree q]).length / 17 + 1))) ∧
   tabVal H pFo (if last then q else i) = foldFiber tws (chalArr (heapStream H 0#64) st) q st.k st.step Y
 
@@ -183,7 +183,7 @@ stage `tree`, with the previous stage's `K'` queries strictly increasing and bel
 `LeafLane` (`tri_leafProg`), its scan `scan_fill`, and the lane it calls the rest
 (`SpTri.region_ind`). -/
 theorem leaf_chain (b : SemBook) (heap : BitVec 64 → BitVec 64 × BitVec 64) (rid tree : Nat) (tws : Subspaces)
-    (st : QpStage) (last : Bool) (hab : st.ab.length = st.k) (hhk : st.h + st.k ≤ 56)
+    (st : QpStage) (last : Bool) (hab : st.ab.length = st.k) (hhk : st.h + st.k ≤ 56) (hdw : st.dw ≤ 6)
     (hsrc : ∀ src ∈ b.srcs, BitVec.ofNat 64 src.regionId = BitVec.ofNat 64 rid → src = leafSrc rid tree tws st last {})
     (kp pPrev pF pL pExt pQ nExt pFo : BitVec 64) (ext : List E)
     (hext : ∀ e < ext.length, ext.getD e zero = extW (heapStream heap 0#64)
@@ -215,7 +215,7 @@ theorem leaf_chain (b : SemBook) (heap : BitVec 64 → BitVec 64 × BitVec 64) (
   let Hin : Prop := ∀ i < 2 + 9, E.w i = ([r.arg0, r.arg1] ++ r.carry).getD i 0#64
   obtain ⟨a, _, _, ⟨hlane, hin⟩, hret⟩ := htri (fun n _ => Ids (List.range 11) n ∧ Hin)
     (fun a _ _ => LeafLane E tws st tree rid last (E.w a) ∧ Hin)
-    (tri_frame E (tri_leafProg E hE2 rid tree tws st last hab (by omega)) (fun _ _ => Hin) fun _ _ _ _ _ _ h => h)
+    (tri_frame E (tri_leafProg E hE2 rid tree tws st last hab (by omega) hdw) (fun _ _ => Hin) fun _ _ _ _ _ _ h => h)
     fun hin => ⟨fun x hx => List.mem_range.mp hx, hin⟩
   intro harg1 hcarry
   dsimp only
@@ -451,7 +451,7 @@ folds the table at `pF`: with `L` the deduplicated shifts of `Lp`, the chain ret
 stage sends `|L| 2^k - K'` symbols, and lane `i` meets `LaneOk` for `L[i]` and the `i`-th piece of
 `fill` over the fibers of `L` from the previous queries and folds and the sent symbols. -/
 theorem leaf_chain0 (b : SemBook) (heap : BitVec 64 → BitVec 64 × BitVec 64) (rid tree : Nat) (tws : Subspaces)
-    (st : QpStage) (last : Bool) (hab : st.ab.length = st.k) (hhk : st.h + st.k ≤ 56)
+    (st : QpStage) (last : Bool) (hab : st.ab.length = st.k) (hhk : st.h + st.k ≤ 56) (hdw : st.dw ≤ 6)
     (hsrc : ∀ src ∈ b.srcs, BitVec.ofNat 64 src.regionId = BitVec.ofNat 64 rid → src = leafSrc rid tree tws st last {})
     (kp pPrev pF pL pExt pQ nExt pFo : BitVec 64) (ext : List E)
     (hext : ∀ e < ext.length, ext.getD e zero = extW (heapStream heap 0#64)
@@ -485,7 +485,7 @@ theorem leaf_chain0 (b : SemBook) (heap : BitVec 64 → BitVec 64 × BitVec 64) 
   have hPlt : ∀ i < kp.toNat, Pn heap pPrev i < 2 ^ (st.h + st.k) := fun i hi => by
     rw [hcell i hi, List.getD_eq_getElem?_getD, List.getElem?_eq_getElem (by omega), Option.getD_some]
     exact hlt _ (List.getElem_mem _)
-  have hG := leaf_chain b heap rid tree tws st last hab hhk hsrc kp pPrev pF pL pExt pQ nExt pFo ext hext hextl
+  have hG := leaf_chain b heap rid tree tws st last hab hhk hdw hsrc kp pPrev pF pL pExt pQ nExt pFo ext hext hextl
     hincP hPlt _ hrec rfl rfl rfl rfl
   have h := hG hK (fun i hi => absurd hi (Nat.not_lt_zero _)) rfl (by simp)
   simp only [List.getD_cons_zero, List.getD_cons_succ, BitVec.toNat_ofNat, Nat.zero_mod, List.drop_zero,

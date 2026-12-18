@@ -271,7 +271,7 @@ theorem scan_fill (H : BitVec 64 → BitVec 64 × BitVec 64) (pPrev pF ext2 kp q
 /-! ## Pieces of `n`, and a later stage's leaf digest on words -/
 
 open Dsig.Spine.BinPcsVerify (chunks hashLeafExt extsBytes extBytes gfBytes leafAddr le64)
-open PanZk.Zkvm.TransparentOpeningClimb (dig6 le64_wordBytes wordsBytes_flatMap)
+open PanZk.Zkvm.TransparentOpeningClimb (digW le64_wordBytes wordsBytes_flatMap)
 open PanZk.Zkvm.TransparentOpeningSponge (stAfter sponge_words)
 
 theorem chunks_go_fuel {α : Type} (n : Nat) (hn : 0 < n) :
@@ -325,16 +325,17 @@ theorem shl56_xor (c q : Nat) (hq : q < 2 ^ 56) : (c <<< 56) ||| q = (c <<< 56) 
   · have : q.testBit i = false := Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le hq (Nat.pow_le_pow_right (by decide) (by omega)))
     simp [this]
 
-/-- **A later stage's leaf digest on words.** `hashLeafExt (.turboShake 48) tree q` of the symbols whose words are
-`ws` (five each) is the first six lanes of the program's sponge over `ws` and the leaf address word
-`((tree mod 256) << 56) xor q` under `0x1A`. -/
-theorem hashLeafExt_words (tree n : Nat) (ws : List (BitVec 64)) (q : BitVec 64) (hl : ws.length = 5 * n)
-    (hq : q.toNat < 2 ^ 56) :
-    hashLeafExt (.turboShake 48) tree q.toNat (symsOf ws n) =
-      dig6 (stAfter (ws ++ [BitVec.ofNat 64 ((tree % 256) <<< 56) ^^^ q]) 0x1A
+/-- **A later stage's leaf digest on words**, at every digest width of `dw ≤ 17` words.
+`hashLeafExt (.turboShake (8 dw)) tree q` of the symbols whose words are `ws` (five each) is the first
+`dw` lanes of the program's sponge over `ws` and the leaf address word `((tree mod 256) << 56) xor q`
+under `0x1A`. -/
+theorem hashLeafExt_words (dw : Nat) (hdw : dw ≤ 17) (tree n : Nat) (ws : List (BitVec 64)) (q : BitVec 64)
+    (hl : ws.length = 5 * n) (hq : q.toNat < 2 ^ 56) :
+    hashLeafExt (.turboShake (8 * dw)) tree q.toNat (symsOf ws n) =
+      digW dw (stAfter (ws ++ [BitVec.ofNat 64 ((tree % 256) <<< 56) ^^^ q]) 0x1A
         ((ws ++ [BitVec.ofNat 64 ((tree % 256) <<< 56) ^^^ q]).length / 17 + 1)
         ((ws ++ [BitVec.ofNat 64 ((tree % 256) <<< 56) ^^^ q]).length / 17 + 1)) := by
-  rw [← sponge_words]
+  rw [← sponge_words dw hdw]
   simp only [hashLeafExt, Dsig.Spine.BinPcsVerify.hashLeaf]
   have hsp : (Dsig.Emit.Duplex.Permutation.keccak).sponge = Dsig.Emit.turboShake256List := rfl
   rw [hsp]

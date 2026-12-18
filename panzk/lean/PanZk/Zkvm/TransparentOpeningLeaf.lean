@@ -23,11 +23,11 @@ open PanZk.Zkvm.SemVmQueryPhase
 open PanZk.Zkvm.TransparentRun (heapStream)
 open PanZk.Zkvm.TransparentReplay (cellWord)
 open PanZk.Zkvm.SemVmTranscript (TxArena)
-open PanZk.Zkvm.TransparentOpeningClimb (dig6 dig6_congr Ids tri_thenK tri_constI tri_xorI tri_andI tri_addI tri_subI
+open PanZk.Zkvm.TransparentOpeningClimb (digW digW_congr Ids tri_thenK tri_constI tri_xorI tri_andI tri_addI tri_subI
   tri_ltuI tri_shiftI tri_muxI tri_notI tri_eqI tri_addKI tri_idx3I tri_readCellsI tri_neqI tri_orAllI tri_trapI
   getD_mem_of zip_getD_mem take_getD sub_maskOf)
 open PanZk.Zkvm.TransparentOpeningSponge (stAfter ids_app ids_cons ids_nil ids_mono)
-open PanZk.Zkvm.TransparentOpeningLeaf0 (tri_consReadI tri_spongeWords48I)
+open PanZk.Zkvm.TransparentOpeningLeaf0 (tri_consReadI tri_spongeWordsI)
 open PanZk.Zkvm.TransparentOpeningSound (advVal extW)
 open PanZk.Zkvm.TransparentOpeningFold (chalArr)
 open PanZk.Zkvm.TransparentOpeningQuery (CalledR)
@@ -436,7 +436,7 @@ def LeafLane (E : Env) (tws : Subspaces) (st : QpStage) (tree rid : Nat) (last :
   let idx := if last then q else E.w 0
   (H (E.w 6 + E.w 0)).1 = q ∧
   cellWord H qa 0 = q + BitVec.ofNat 64 (2 ^ st.h) ∧
-  dig6 (fun i => cellWord H qa (1 + i)) = dig6 (stAfter U 0x1A (U.length / 17 + 1) (U.length / 17 + 1)) ∧
+  digW st.dw (fun i => cellWord H qa (1 + i)) = digW st.dw (stAfter U 0x1A (U.length / 17 + 1) (U.length / 17 + 1)) ∧
   (q.toNat < 2 ^ st.h → advVal H (E.w 10 + ((idx <<< 1) + idx)) =
     foldFiber tws (chalArr (heapStream H 0#64) st) q.toNat st.k st.step
       ((List.range (2 ^ st.k)).map fun t => extW (fun m => S.2.2.getD m 0#64) (5 * t))) ∧
@@ -450,10 +450,14 @@ theorem leafSrc_eq (rid tree : Nat) (tws : Subspaces) (st : QpStage) (last : Boo
 /-- **A leaf lane of a later stage** (`leafProg`), over the real sponge, from its arguments and
 carried words (value ids `0 .. 10`): `LeafLane` of its return value. -/
 theorem tri_leafProg (E : Env) (hE : E.sponge = PanZk.Zkvm.TransparentDuplex.realSponge 12 0x1F)
-    (rid tree : Nat) (tws : Subspaces) (st : QpStage) (last : Bool) (hab : st.ab.length = st.k) (hh : st.h < 64) :
+    (rid tree : Nat) (tws : Subspaces) (st : QpStage) (last : Bool) (hab : st.ab.length = st.k) (hh : st.h < 64)
+    (hdw : st.dw ≤ 6) :
     Tri E (fun n _ => Ids (List.range 11) n) (leafProg rid tree tws st last {})
       (fun a _ _ => LeafLane E tws st tree rid last (E.w a)) := by
+  have hqc : st.dw + 1 ≤ 2 * qCells st.dw := by unfold qCells; omega
+  generalize hQ : qCells st.dw = QC at hqc
   unfold leafProg
+  rw [hQ]
   simp only [ite_true]
   refine tri_thenK E (tri_constI E _ 1#64) fun one => ?_
   refine tri_thenK E (tri_constI E _ _) fun selfId => ?_
@@ -477,15 +481,15 @@ theorem tri_leafProg (E : Env) (hE : E.sponge = PanZk.Zkvm.TransparentDuplex.rea
   rcases b with ⟨pp, ep, syms⟩
   dsimp only
   refine tri_thenK E (tri_leafAddrI E _ tree q (by simp)) fun addr => ?_
-  refine tri_thenK E (tri_spongeWords48I E hE _ (syms ++ [addr]) 0x1A fun x hx => by
+  refine tri_thenK E (tri_spongeWordsI E hE st.dw (by omega) _ (syms ++ [addr]) 0x1A fun x hx => by
     rcases List.mem_append.mp hx with hx | hx
     · simp [hx]
     · simp only [List.mem_singleton] at hx; subst hx; simp) fun d => ?_
   refine tri_thenK E (tri_addKI E _ q _ (by simp)) fun n => ?_
   refine tri_thenK E (tri_shiftI E _ 0 _ (by simp)) fun qo => ?_
   refine tri_thenK E (tri_addI E _ (2 + 6) qo (by simp) (by simp)) fun qc => ?_
-  refine tri_thenK E (tri_readCellsI E _ one qc 4 (by simp) (by simp)) fun item => ?_
-  refine tri_thenK E (tri_neqI E _ (item.take 7) (n :: d) fun x hx => by
+  refine tri_thenK E (tri_readCellsI E _ one qc QC (by simp) (by simp)) fun item => ?_
+  refine tri_thenK E (tri_neqI E _ (item.take (st.dw + 1)) (n :: d) fun x hx => by
     rcases List.mem_append.mp hx with hx | hx
     · simp [List.mem_of_mem_take hx]
     · rcases List.mem_cons.mp hx with rfl | hx
@@ -541,13 +545,13 @@ theorem tri_leafProg (E : Env) (hE : E.sponge = PanZk.Zkvm.TransparentDuplex.rea
     simp only at this
     rw [(h_lq hb1).1, h_la] at this
     exact this
-  · have := hzQ _ (zip_getD_mem (item.take 7) (n :: d) 0 (by simp; omega) (by simp))
-    rw [take_getD item 7 0 0 (by omega) (by omega), List.getD_cons_zero, h_item hb1 0 (by omega), hqcv, h_n] at this
+  · have := hzQ _ (zip_getD_mem (item.take (st.dw + 1)) (n :: d) 0 (by simp; omega) (by simp))
+    rw [take_getD item (st.dw + 1) 0 0 (by omega) (by omega), List.getD_cons_zero, h_item hb1 0 (by omega), hqcv, h_n] at this
     exact this
-  · apply dig6_congr
+  · apply digW_congr
     intro i hi
-    have := hzQ _ (zip_getD_mem (item.take 7) (n :: d) (i + 1) (by simp; omega) (by simp; omega))
-    rw [take_getD item 7 (i + 1) 0 (by omega) (by omega), List.getD_cons_succ, h_item hb1 (i + 1) (by omega), hqcv,
+    have := hzQ _ (zip_getD_mem (item.take (st.dw + 1)) (n :: d) (i + 1) (by simp; omega) (by simp; omega))
+    rw [take_getD item (st.dw + 1) (i + 1) 0 (by omega) (by omega), List.getD_cons_succ, h_item hb1 (i + 1) (by omega), hqcv,
       h_d i hi, hUl, hU] at this
     rw [Nat.add_comm 1 i]
     exact this

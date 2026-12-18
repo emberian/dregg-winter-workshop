@@ -512,7 +512,8 @@ theorem opening_entry (steps : List Step) (calls : List (Nat × Bool)) (op : Ope
     ∃ re : SRec, BookSem (book steps calls op) heap (realSponge 12 0x1F) re ∧
       re.region = BitVec.ofNat 64 (4 + nRegions steps) ∧ re.status = 0#64 := by
   obtain ⟨-, -, -, f, ret, fuel, hent⟩ := TransparentDuplex.opening_inputs steps calls op rootPos claimOff r.bitVars
-    (stateWord r) (rootWord r) (claimWord r) (by rw [hop]) hchk heap 12 0x1F r0 hder hreg hsel hstatus
+    (stateWord r) (rootWord r) (claimWord r) (SemVmTranscript.digestWords r)
+    (by have := (SemVmTranscript.digestWords_le r).2; omega) (by rw [hop]) hchk heap 12 0x1F r0 hder hreg hsel hstatus
   obtain ⟨-, -, -, -, -, -, -, -, hoc, hsize, -⟩ := TransparentDuplex.bookChecked_facts steps calls op hchk
   rw [hop] at hoc hsize
   obtain ⟨-, -, -, hids⟩ := openingChecked_facts _ _ _ _ hoc
@@ -618,7 +619,7 @@ theorem obligations_coins (steps : List Step) (calls : List (Nat × Bool)) (op :
     (hreg : r0.region = 0#64) (hsel : r0.arg1 = 0#64) (hstatus : r0.status = 0#64)
     (ks : Dsig.Emit.KeccakState)
     (hks : ∀ j < 25, (Dsig.Emit.getLaneKs ks j).toBitVec = heapStream heap 0#64 (stateWord r + j)) :
-    Dsig.Spine.BinPcsVerify.coinsBound (.turboShake 48) r (TransparentOpeningSound.arenaProof r heap) (TransparentOpeningSound.resumed ks) =
+    Dsig.Spine.BinPcsVerify.coinsBound (.turboShake r.target.digestBytes) r (TransparentOpeningSound.arenaProof r heap) (TransparentOpeningSound.resumed ks) =
       TransparentOpeningSound.coinsAt r (heapStream heap 0#64) := by
   obtain ⟨hplan, hco, -, hcalls⟩ := opening_chain steps calls op r desc rootPos claimOff hop hchk heap r0 hder hreg hsel
     hstatus

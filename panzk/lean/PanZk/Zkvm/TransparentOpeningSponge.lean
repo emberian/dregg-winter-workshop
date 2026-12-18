@@ -8,8 +8,8 @@ at the top of word 16; each block is xored into the first 17 lanes and the state
 (`Keccak-p[1600, 12]`). `stAfter` is that computation on values, block by block.
 
 `lanes_absorbFin`: the lanes of `ValueCommitGadgets.absorbFin` (`TurboSHAKE256` in blocks) on the
-words' little-endian bytes are `stAfter`'s, so `sponge_words`: the 48-byte `TurboSHAKE256` digest of
-the words' bytes is `dig6` of the first six lanes of `stAfter`.
+words' little-endian bytes are `stAfter`'s, so `sponge_words`: the `8 dw`-byte `TurboSHAKE256` digest of
+the words' bytes is `digW dw` of the first `dw` lanes of `stAfter`, for every `dw ≤ 17`.
 
 `tri_spongeStateI`: a run of `spongeState` over the real sponge leaves those lanes in its 25 value
 ids. -/
@@ -20,7 +20,7 @@ open PanZk.Zkvm.SemVmRegionsEmit PanZk.Zkvm.SemVmRefine
 open PanZk.Zkvm.SpTri
 open PanZk.Zkvm.SemVmQueryPhase
 open PanZk.Zkvm.TransparentDuplex (perm)
-open PanZk.Zkvm.TransparentOpeningClimb (dig6 dig6_lanes dig6_congr le64_wordBytes wordsBytes_flatMap Ids tri_thenK
+open PanZk.Zkvm.TransparentOpeningClimb (digW digW_lanes digW_congr le64_wordBytes wordsBytes_flatMap Ids tri_thenK
   tri_constI tri_xorI tri_permI getD_mem_of)
 open Dsig.Emit (KeccakState keccakP12 getLaneKs xorByteKs xorLaneKs squeezeByteList keccakRate)
 open Dsig.Emit.Duplex (wordBytes wordsBytes)
@@ -172,15 +172,16 @@ theorem lanesOf_empty : ∀ j < 25, lanesOf ({} : KeccakState) j = 0#64 := by
       j = 0 ∨ j = 1 ∨ j = 2 ∨ j = 3 ∨ j = 4 ∨ j = 5 ∨ j = 6 ∨ j = 7 ∨ j = 8 ∨ j = 9 ∨ j = 10 ∨ j = 11 ∨ j = 12 ∨ j = 13 ∨ j = 14 ∨ j = 15 ∨ j = 16 ∨ j = 17 ∨ j = 18 ∨ j = 19 ∨ j = 20 ∨ j = 21 ∨ j = 22 ∨ j = 23 ∨ j = 24 := by omega
   all_goals rfl
 
-/-- **The sponge over whole words.** The 48-byte `TurboSHAKE256` digest (domain `d`) of the words'
-little-endian bytes is the first six lanes of `stAfter` after all `|U| / 17 + 1` blocks. -/
-theorem sponge_words (U : List (BitVec 64)) (d : UInt8) :
-    Dsig.Emit.turboShake256List (wordsBytes (U.map UInt64.ofBitVec)) d 48 =
-      dig6 (stAfter U d (U.length / 17 + 1) (U.length / 17 + 1)) := by
+/-- **The sponge over whole words.** The `8 dw`-byte `TurboSHAKE256` digest (domain `d`, `dw ≤ 17`)
+of the words' little-endian bytes is the first `dw` lanes of `stAfter` after all `|U| / 17 + 1`
+blocks. -/
+theorem sponge_words (dw : Nat) (hdw : dw ≤ 17) (U : List (BitVec 64)) (d : UInt8) :
+    Dsig.Emit.turboShake256List (wordsBytes (U.map UInt64.ofBitVec)) d (8 * dw) =
+      digW dw (stAfter U d (U.length / 17 + 1) (U.length / 17 + 1)) := by
   have hR : (wordsBytes (U.map UInt64.ofBitVec)).length / 136 = U.length / 17 := by
     rw [Dsig.Emit.Duplex.wordsBytes_length, List.length_map]; omega
-  rw [turboShake_eq, hR, ← dig6_lanes]
-  apply dig6_congr
+  rw [turboShake_eq, hR, ← digW_lanes dw hdw]
+  apply digW_congr
   intro i hi
   have := lanes_absorbFin U d _ rfl (U.length / 17) 0 {} (fun _ => 0#64) lanesOf_empty (by omega) i (by omega)
   rw [Nat.mul_zero, List.drop_zero] at this

@@ -4,7 +4,7 @@ import PanZk.Zkvm.TransparentOpeningClimb
 /-! # Stage `0` from the derivation: its folds and its opening to the root
 
 `opening_stage0`: for the book the emitter writes, in an accepted run over the real sponge, the
-opening's stage `0` opens the leaves `(q, hashLeafGf (.turboShake 48) 0 q f)` of its queries `q` (the query list's
+opening's stage `0` opens the leaves `(q, hashLeafGf (.turboShake r.target.digestBytes) 0 q f)` of its queries `q` (the query list's
 cells) and base fibers `f` (`arenaProof`'s base symbols in chunks of `2 ^ f0`) to the root
 (`StagesOk`'s second conjunct), and its fold table (`fold0Tab`: the stage's table, or the final
 codeword's cells at the queries when it is the only stage) holds `foldFiber` of each base fiber on
@@ -24,7 +24,7 @@ open PanZk.Zkvm.TransparentReplay (cellWord)
 open PanZk.Zkvm.TransparentOpening (openingBook openingPlan bindProg bindPairs stateWord rootWord claimWord)
 open PanZk.Zkvm.TransparentEmit (Step Opening book bookChecked nRegions)
 open PanZk.Zkvm.TransparentOpeningQuery (StageCall hv)
-open PanZk.Zkvm.TransparentOpeningClimb (dig6 dig6_congr itemAt climbQ shl2_ofNat le64_wordBytes wordsBytes_flatMap)
+open PanZk.Zkvm.TransparentOpeningClimb (digW digW_congr itemAt climbQ shl2_ofNat le64_wordBytes wordsBytes_flatMap)
 open PanZk.Zkvm.TransparentOpeningLeaf0 (ItemOk fibWords leaf0_chain)
 open PanZk.Zkvm.TransparentOpeningSponge (stAfter sponge_words)
 open PanZk.Zkvm.TransparentOpeningSound (queryList arenaProof stageOpening digestW hdrWord coinsAt fold0Tab tabVal
@@ -74,12 +74,13 @@ theorem chunks_range' {α : Type} (n K : Nat) (hn : 0 < n) (g : Nat → α) :
     chunks n ((List.range (K * n)).map g) = (List.range K).map fun j => (List.range n).map fun i => g (j * n + i) :=
   chunks_range n hn g K _ (by simp)
 
-/-- **A leaf digest on words.** `hashLeafGf 0 q` of the fiber whose symbols are the words `ws` is the
-first six lanes of the program's sponge over `ws` and `q` under `0x1A`. -/
-theorem hashLeafGf_words (ws : List (BitVec 64)) (qw : BitVec 64) :
-    hashLeafGf (.turboShake 48) 0 qw.toNat (ws.map fun w => Dsig.BinField.GF2_64.ofNat w.toNat) =
-      dig6 (stAfter (ws ++ [qw]) 0x1A ((ws ++ [qw]).length / 17 + 1) ((ws ++ [qw]).length / 17 + 1)) := by
-  rw [← sponge_words]
+/-- **A leaf digest on words**, at every digest width of `dw ≤ 17` words. `hashLeafGf 0 q` of the
+fiber whose symbols are the words `ws` is the first `dw` lanes of the program's sponge over `ws` and
+`q` under `0x1A`. -/
+theorem hashLeafGf_words (dw : Nat) (hdw : dw ≤ 17) (ws : List (BitVec 64)) (qw : BitVec 64) :
+    hashLeafGf (.turboShake (8 * dw)) 0 qw.toNat (ws.map fun w => Dsig.BinField.GF2_64.ofNat w.toNat) =
+      digW dw (stAfter (ws ++ [qw]) 0x1A ((ws ++ [qw]).length / 17 + 1) ((ws ++ [qw]).length / 17 + 1)) := by
+  rw [← sponge_words dw hdw]
   rw [Dsig.Spine.BinPcsVerify.hashLeafGf_turboShake]
   have hsp : (Dsig.Emit.Duplex.Permutation.keccak).sponge = Dsig.Emit.turboShake256List := rfl
   rw [hsp]
@@ -143,9 +144,9 @@ theorem sampleQueries_lt [Dsig.Emit.Duplex.Permutation] (bits : Nat) : ∀ (n : 
         exact Nat.mod_lt _ (Nat.two_pow_pos _)
     · exact sampleQueries_lt bits n _ x hx
 
-theorem coinsBound_qIdx [Dsig.Emit.Duplex.Permutation] (r : Row) (pf : Dsig.Spine.BinPcsVerify.Proof)
-    (t : Dsig.Spine.BinPcsVerify.Transcript) :
-    ∃ t', (Dsig.Spine.BinPcsVerify.coinsBound (.turboShake 48) r pf t).qIdx =
+theorem coinsBound_qIdx [Dsig.Emit.Duplex.Permutation] (ms : Dsig.Spine.BinPcsVerify.MerkleSuite) (r : Row)
+    (pf : Dsig.Spine.BinPcsVerify.Proof) (t : Dsig.Spine.BinPcsVerify.Transcript) :
+    ∃ t', (Dsig.Spine.BinPcsVerify.coinsBound ms r pf t).qIdx =
       (Dsig.Spine.BinPcsVerify.sampleQueries (d0 r - r.folds.headD 0) r.queries t').1 := ⟨_, rfl⟩
 
 theorem flatMap_two_zero {α β : Type} (f g : α → β) (a : α) (l : List α) :
@@ -233,9 +234,11 @@ theorem opening_stage0 (steps : List Step) (calls : List (Nat × Bool)) (op : Op
       ((arenaProof r heap).openings.headD default).base)).map (fun (q, f) =>
         foldFiber (twBases (d0 r) (wordVars r + 1)) (((coinsAt r (heapStream heap 0#64)).rs.take (totalFolds r)).toArray)
           q (r.folds.headD 0) 0 (f.map ofLimb0)) ∧
-    rootFromOpening (.turboShake 48) 0 (d0 r - r.folds.headD 0) (((queryList r heap).zip (chunks (2 ^ r.folds.headD 0)
-      ((arenaProof r heap).openings.headD default).base)).map fun (q, f) => (q, hashLeafGf (.turboShake 48) 0 q f))
-      ((arenaProof r heap).openings.headD default).sibs = some (digestW (heapStream heap 0#64) (rootWord r)) := by
+    rootFromOpening (.turboShake r.target.digestBytes) 0 (d0 r - r.folds.headD 0) (((queryList r heap).zip
+      (chunks (2 ^ r.folds.headD 0) ((arenaProof r heap).openings.headD default).base)).map
+        fun (q, f) => (q, hashLeafGf (.turboShake r.target.digestBytes) 0 q f))
+      ((arenaProof r heap).openings.headD default).sibs =
+        some (digestW (SemVmTranscript.digestWords r) (heapStream heap 0#64) (rootWord r)) := by
   obtain ⟨hne, hsum, hk, hh, hnq, hnqq, -, -, hsC⟩ := TransparentOpeningQuery.queryChecked_facts _ _
     (TransparentOpeningQuery.opening_queryChecked steps calls op r desc rootPos claimOff hop hchk)
   obtain ⟨k0, ks', hks'⟩ := List.exists_cons_of_ne_nil hne
@@ -245,7 +248,7 @@ theorem opening_stage0 (steps : List Step) (calls : List (Nat × Bool)) (op : Op
   have hst0 : (qpStages r (openingPlan r)).getD 0 default = ⟨k0, d0 r - k0,
       canopyDepth r.queries (d0 r - k0), 0, rootWord r, 0,
       (List.range k0).map fun l => ((chalWordPos (openingPlan r) "alpha_j").getD l 0,
-        (chalWordPos (openingPlan r) "beta_j").getD l 0)⟩ := by
+        (chalWordPos (openingPlan r) "beta_j").getD l 0), SemVmTranscript.digestWords r⟩ := by
     simp [qpStages, hks', openingPlan_isBound, rootWord, d0]
   have hmem0 : (qpStages r (openingPlan r)).getD 0 default ∈ qpStages r (openingPlan r) := by
     rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem (by
@@ -276,7 +279,7 @@ theorem opening_stage0 (steps : List Step) (calls : List (Nat × Bool)) (op : Op
     simp only [hop]
     rw [e]
   have hchain := leaf0_chain _ heap _ _ _ _ _ (by rw [hst0]; simp) (by rw [hst0]; dsimp only; omega)
-    (by rw [hst0]; exact hk0.1) hsrc _ hrec rfl rfl
+    (by rw [hst0]; exact hk0.1) (by rw [hst0]; exact (SemVmTranscript.digestWords_le r).2) hsrc _ hrec rfl rfl
   simp only [BitVec.toNat_ofNat, Nat.zero_mod, Nat.zero_le, true_implies] at hchain
   generalize hK : (heap (BitVec.ofNat 64 (openingPlan r).arena.kCell)).1.toNat = K
   have hKs : (Ks 0).toNat = K := by rw [hK0, hK]
@@ -287,7 +290,7 @@ theorem opening_stage0 (steps : List Step) (calls : List (Nat × Bool)) (op : Op
     hreg hsel hstatus
   have hcoins := TransparentOpeningEntry.obligations_coins steps calls op r desc rootPos claimOff hop hchk heap r0 hder
     hreg hsel hstatus ks hks
-  obtain ⟨t', ht'⟩ := coinsBound_qIdx r (arenaProof r heap) (TransparentOpeningSound.resumed ks)
+  obtain ⟨t', ht'⟩ := coinsBound_qIdx _ r (arenaProof r heap) (TransparentOpeningSound.resumed ks)
   have hqlt : ∀ q ∈ queryList r heap, q < 2 ^ (d0 r - k0) := fun q hq' => by
     rw [hq, SemVmTranscript.dedupSorted_mem, List.mem_mergeSort, ← hcoins, ht', hf0] at hq'
     exact sampleQueries_lt _ _ _ q hq'
@@ -382,7 +385,8 @@ theorem opening_stage0 (steps : List Step) (calls : List (Nat × Bool)) (op : Op
       rw [hpf, this]
       rfl
   have hsibs : (stageOpening r (heapStream heap 0#64) K k0 0).sibs = (List.range (hv heap (openingPlan r).arena 0 2).toNat).map
-      fun i => digestW (heapStream heap 0#64) (2 * ((hv heap (openingPlan r).arena 0 3).toNat + 3 * i)) := by
+      fun i => digestW (SemVmTranscript.digestWords r) (heapStream heap 0#64)
+        (2 * ((hv heap (openingPlan r).arena 0 3).toNat + 3 * i)) := by
     simp [stageOpening, hdrWord, hv]
   rw [hsibs, hbase, chunks_range' _ _ (Nat.two_pow_pos _)]
   have hchl : ((List.range K).map fun j => (List.range (2 ^ k0)).map fun i => Dsig.BinField.GF2_64.ofNat
@@ -417,14 +421,15 @@ theorem opening_stage0 (steps : List Step) (calls : List (Nat × Bool)) (op : Op
       rw [hI0, BitVec.toNat_add, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (show 2 ^ (d0 r - k0) < 2 ^ 64 by omega)]
       omega
     · simp only
-      rw [hId, ← hashLeafGf_words, List.map_map]
+      rw [hId, ← SemVmTranscript.digestWords_bytes r,
+        ← hashLeafGf_words _ (by have := SemVmTranscript.digestWords_le r; omega), List.map_map]
       rfl
   · simp only [ne_eq, List.map_eq_nil_iff, List.zip_eq_nil_iff]
     rintro (h | h)
     · exact hqne h
     · rw [hql] at hqne; simp at h hqne; omega
   · rw [List.map_map]
-    have : ((fun x : Item => x.1) ∘ fun x : Nat × List Dsig.BinField.GF2_64 => (x.1, hashLeafGf (.turboShake 48) 0 x.1 x.2)) = Prod.fst :=
+    have : ((fun x : Item => x.1) ∘ fun x : Nat × List Dsig.BinField.GF2_64 => (x.1, hashLeafGf (.turboShake r.target.digestBytes) 0 x.1 x.2)) = Prod.fst :=
       funext fun _ => rfl
     rw [this, List.map_fst_zip (by omega)]
     exact hinc
