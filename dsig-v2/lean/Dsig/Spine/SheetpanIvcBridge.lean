@@ -38,7 +38,8 @@ section SheetpanParams
 set_option exponentiation.threshold 8192
 set_option maxRecDepth 200000
 
-/-- The deployed `dsig-sheetpan` step opening as a plan row: `bit_vars = 28`, `Classical128`,
+/-- The old `SpineStep` opening (`circuit_layout.rs` `build_step_pcs_params`, which no prover
+calls; the recursion opens at `recursionRows` below) as a plan row: `bit_vars = 28`, `Classical128`,
 rate `1/8`, folds `[6, 4]`, `2^12` final coefficients, `20` grinding bits, query agreement
 `374561 / 2^20`, interpolation pair `(5751, 348857)`, `116` queries. -/
 def sheetpanRow : Row := ⟨28, .classical128, 3, [6, 4], 12, 20, 374561, 5751, 348857, 116⟩
@@ -152,6 +153,46 @@ the step verifier accepts on at most a `2^-184` fraction. -/
 theorem sheetpan_binPcs_pow_opening_sound : sheetpanRow.OpeningSound :=
   BinPcsPlan.Row.openingSound_of_meets sheetpan_meets
 
+/-! ### The rows the recursion opens
+
+`sheetpanRow` is the old `SpineStep` opening (`build_step_pcs_params`), which no prover builds any
+more. The recursion's keys verify children opened at these rows, built in `dsig-sheetpan`
+`transition/wrap.rs` (`compact_params(27)`, `compact_params(28)`: a registration whose keys verify
+one or two children; `wrap::params()`: the opening `gadgets::wrap_fiber` authenticates), with the
+witness and least query count the accounting's search gives each shape (`Dsig.Cost.sizeRow`). The
+Rust test `transition::wrap::tests::params_are_the_lean_recursion_rows` holds those parameters to
+the lines pinned below. They stay at `classical128` with 48-byte digests: the keys' in-circuit
+verifier lays out 48-byte digests and these query counts. -/
+
+/-- `compact_params(27)`: rate `1/16`, folds `[6, 3, 3]`, `2^9` final coefficients, `22` grinding bits. -/
+def compactRow27 : Row := ⟨27, .classical128, 4, [6, 3, 3], 9, 22, 270465, 3440, 116081, 87⟩
+/-- `compact_params(28)`: rate `1/16`, folds `[6, 4, 3]`, `2^9` final coefficients, `22` grinding bits. -/
+def compactRow28 : Row := ⟨28, .classical128, 4, [6, 4, 3], 9, 22, 270465, 3440, 116081, 87⟩
+/-- `wrap::params()`: rate `1/8`, folds `[7, 4]`, `2^12` final coefficients, `20` grinding bits. -/
+def wrapRow29 : Row := ⟨29, .classical128, 3, [7, 4], 12, 20, 374561, 5751, 348857, 116⟩
+
+/-- The rows the recursion's keys verify children at. -/
+def recursionRows : List Row := [compactRow27, compactRow28, wrapRow29]
+
+/-- **Each recursion row meets `classical128` and misses it with one query fewer.** -/
+theorem recursionRows_check : recursionRows.all (fun r => r.meets && r.tight) = true := by
+  decide +kernel
+
+/-- **The recursion rows' opening statement** (`Row.OpeningSound`, conditional as that statement
+is on `CWYZ26_AffineBaseFoldSound` at the row's shape). -/
+theorem recursionRows_opening (r : BinPcsPlan.Row) (hr : r ∈ recursionRows) : r.OpeningSound := by
+  have h := List.all_eq_true.mp recursionRows_check r hr
+  simp only [Bool.and_eq_true] at h
+  exact BinPcsPlan.Row.openingSound_of_meets h.1
+
+/--
+info: binpcs n=27 target=c rate=4 folds=6,3,3 final=9 pow=22 theta=270465 m=3440 D=116081 q=87 k=29
+binpcs n=28 target=c rate=4 folds=6,4,3 final=9 pow=22 theta=270465 m=3440 D=116081 q=87 k=30
+binpcs n=29 target=c rate=3 folds=7,4 final=12 pow=20 theta=374561 m=5751 D=348857 q=116 k=30
+-/
+#guard_msgs in
+#eval IO.println ("\n".intercalate (recursionRows.map BinPcsPlan.Row.line))
+
 /-- **Explicit `Q`-query union bound (`sheetpan_q_query_union_bound`)**:
 over `Q_ro ≤ 2^64` RO queries across `H + 1` IVC heights, the single-step classical budget
 `Q_ro · rbr + 4 Q_ro^2 / 2^384` is at most `2^-128`, and the `(H + 1)`-height union
@@ -211,6 +252,8 @@ info: [IACR-AUDIT PASS] Dsig.Spine.sheetpan_meets | axioms: std | vacuity: clean
 [IACR-AUDIT PASS] Dsig.Spine.unframed_concat_allows_boundary_ambiguity | axioms: std | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
 [IACR-AUDIT PASS] Dsig.Spine.sheetpan_binPcs_pow_opening_sound | axioms: std | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
 [IACR-AUDIT PASS] Dsig.Spine.sheetpan_q_query_union_bound | axioms: std | vacuity: clean | prop_hyps: 1 | pred_hyps: [none]
+[IACR-AUDIT PASS] Dsig.Spine.recursionRows_check | axioms: std | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
+[IACR-AUDIT PASS] Dsig.Spine.recursionRows_opening | axioms: std | vacuity: clean | prop_hyps: 1 | pred_hyps: [none]
 -/
 #guard_msgs in
 #audit_iacr_theorems [
@@ -223,7 +266,9 @@ info: [IACR-AUDIT PASS] Dsig.Spine.sheetpan_meets | axioms: std | vacuity: clean
   framed_xof_binding_or_collision,
   unframed_concat_allows_boundary_ambiguity,
   sheetpan_binPcs_pow_opening_sound,
-  sheetpan_q_query_union_bound
+  sheetpan_q_query_union_bound,
+  recursionRows_check,
+  recursionRows_opening
 ]
 
 end Dsig.Spine
