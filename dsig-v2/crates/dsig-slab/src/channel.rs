@@ -1778,9 +1778,6 @@ impl ChannelCo {
             }
         }
         let sent = tx.send(LABEL_BATCH_VALUES, &values);
-        for (c, v) in claims.iter_mut().zip(&sent) {
-            c.2 = *v;
-        }
         (ChannelBatchProof { prod, leaf_rounds, values: sent }, claims)
     }
 
@@ -1821,11 +1818,11 @@ impl ChannelCo {
             let m_col = fold_rows_to_cols(&rows, words, &eq_table(&rho_w));
             let w_col: Vec<BinExt> = (0..64).map(bit_ext).collect();
             let (bit_rounds, rho_b, seg_val) = prove_quad_tx(w_col, m_col, LABEL_RUN_BITS, tx);
-            let seg_val = tx.send(LABEL_RUN_SEG, &[seg_val])[0];
+            let sent_seg_val = tx.send(LABEL_RUN_SEG, &[seg_val])[0];
             let mut point = rho_b;
             point.extend_from_slice(&rho_w);
             out.push((table.layout.lift(seg, &point), seg_val));
-            proofs.push(RunSegProof { word_rounds, word_val, bit_rounds, seg_val });
+            proofs.push(RunSegProof { word_rounds, word_val, bit_rounds, seg_val: sent_seg_val });
         }
         (proofs, out)
     }
