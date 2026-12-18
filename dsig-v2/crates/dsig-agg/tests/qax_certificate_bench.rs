@@ -17,6 +17,10 @@
 //! verifications, commits their permutations and proves the wired `Keccak-GKR`
 //! ([`prove_certificate`]); the verifier checks the roster, the threshold and the proof
 //! ([`verify_certificate`]). Times are wall clock; the counts beside them are deterministic.
+//!
+//! Built with `--features vulkan` and run with `QAX_GPU=1`, it then proves again inside a
+//! `dsig_slab::gpu` scope (the Keccak-GKR layers, the commitment, opening and grinding on the GPU;
+//! the wiring sumcheck stays on the CPU) and checks the proof is byte for byte the CPU's.
 
 use std::time::Instant;
 
@@ -129,4 +133,19 @@ fn qax_certificate_epoch_1117() {
     // under another bitmap.
     let fewer = CertStatement { bits: { let mut b = stmt.bits.clone(); b[ranks[0]] = false; b }, ..stmt.clone() };
     assert!(verify_certificate(&fewer, &roster, &proof, target).is_err());
+
+    #[cfg(feature = "vulkan")]
+    if std::env::var("QAX_GPU").is_ok_and(|v| v.trim() == "1") {
+        use dsig_slab::gpu::{GpuService, try_with_gpu};
+        let service = GpuService::start().expect("a Vulkan device with subgroup-32 compute");
+        let gpu = service.client();
+        let mut gpu_times = Vec::new();
+        for _ in 0..reps {
+            let t = Instant::now();
+            let (p, _) = try_with_gpu(&gpu, || prove_certificate(&stmt, &roster, &sigs, target)).expect("a GPU scope");
+            gpu_times.push(t.elapsed().as_secs_f64());
+            assert!(p.expect("prove") == proof, "the GPU proof's bytes differ from the CPU proof's");
+        }
+        println!("prove on {} ({}): median {:.3} s of {:?}, bytes identical to the CPU proof", gpu.info().name, gpu.info().device_type, median(&mut gpu_times), gpu_times);
+    }
 }

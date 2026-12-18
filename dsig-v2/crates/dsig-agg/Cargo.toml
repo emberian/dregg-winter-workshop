@@ -8,6 +8,8 @@ publish.workspace = true
 [features]
 # Count the verifier's field multiplications and permutations (`dsig_field::opcount`).
 opcount = ["dsig-field/opcount", "dsig-binfield/opcount"]
+# The Vulkan prover of dsig-slab (`dsig_slab::gpu`), for the GPU run of tests/qax_certificate_bench.rs.
+vulkan = ["dsig-slab/vulkan"]
 
 [dependencies]
 dsig-field = { path = "../dsig-field" }
