@@ -100,13 +100,88 @@ structure Seg where
   drop : List Word
   deriving Repr
 
+/-! ## The stores' bytes in a table -/
+
+/-- Byte `i` of a store as the receiver knows it: of a constant, that constant's byte. -/
+def recByte (r : Rec AVal) (i : Nat) : Option (BitVec 8) :=
+  match r.y with
+  | .const c => some (byteOf c i)
+  | .out .. => none
+
+/-- Insert the bytes of `r`, by address. -/
+def insRec (m : Std.HashMap Nat (Option (BitVec 8))) (r : Rec AVal) : Std.HashMap Nat (Option (BitVec 8)) :=
+  (List.range r.w.bytes).foldl (fun m i => m.insert ((r.a.toNat + i) % 2 ^ 64) (recByte r i)) m
+
+/-- Every store's bytes by address, the newest store's where they share one. -/
+def recMap (log : List (Rec AVal)) : Std.HashMap Nat (Option (BitVec 8)) := log.foldl insRec {}
+
+theorem insRec_get_aux (r : Rec AVal) (x : Word) :
+    ∀ (n : Nat) (m : Std.HashMap Nat (Option (BitVec 8))), n ≤ 8 →
+      ((List.range n).foldl (fun m i => m.insert ((r.a.toNat + i) % 2 ^ 64) (recByte r i)) m)[x.toNat]? =
+        if (x - r.a).toNat < n then some (recByte r (x - r.a).toNat) else m[x.toNat]?
+  | 0, m, _ => by simp
+  | n + 1, m, hn => by
+    rw [List.range_succ, List.foldl_append, List.foldl_cons, List.foldl_nil, Std.HashMap.getElem?_insert,
+      insRec_get_aux r x n m (by omega)]
+    have hx := x.isLt; have ha := r.a.isLt
+    by_cases he : (x - r.a).toNat = n
+    · have : ((r.a.toNat + n) % 2 ^ 64 == x.toNat) = true := by
+        simp only [beq_iff_eq]
+        simp only [BitVec.toNat_sub] at he
+        omega
+      have h2 : n < n + 1 := by omega
+      simp only [this, ite_true, he, h2]
+    · have : ((r.a.toNat + n) % 2 ^ 64 == x.toNat) = false := by
+        simp only [beq_eq_false_iff_ne, ne_eq]
+        simp only [BitVec.toNat_sub] at he
+        omega
+      simp only [this, Bool.false_eq_true, ite_false]
+      by_cases hl : (x - r.a).toNat < n
+      · have h2 : (x - r.a).toNat < n + 1 := by omega
+        simp only [hl, h2, ite_true]
+      · have h2 : ¬ (x - r.a).toNat < n + 1 := by omega
+        simp only [hl, h2, ite_false]
+
+theorem recMap_get_aux (x : Word) :
+    ∀ (log : List (Rec AVal)) (m : Std.HashMap Nat (Option (BitVec 8))),
+      (log.foldl insRec m)[x.toNat]? = match log.reverse.find? (·.covers x) with
+        | some r => some (recByte r (x - r.a).toNat)
+        | none => m[x.toNat]?
+  | [], m => by simp
+  | r :: l, m => by
+    rw [List.foldl_cons, recMap_get_aux x l, List.reverse_cons, List.find?_append]
+    cases hf : l.reverse.find? (·.covers x) with
+    | some r' => rfl
+    | none =>
+      have hb : r.w.bytes ≤ 8 := by cases r.w <;> decide
+      simp only [Option.none_or, List.find?_cons, List.find?_nil, insRec, insRec_get_aux r x r.w.bytes m hb]
+      cases hc : r.covers x
+      · have : ¬ (x - r.a).toNat < r.w.bytes := by simpa [Rec.covers] using hc
+        simp only [hc, this, Bool.false_eq_true, ite_false]
+      · have : (x - r.a).toNat < r.w.bytes := by simpa [Rec.covers] using hc
+        simp only [hc, this, ite_true]
+
+/-- `byteC` read off the table of the stores' bytes. -/
+theorem byteC_map (e : Elf) (A : AState) (x : Word) :
+    A.byteC e x = match (recMap A.log)[x.toNat]? with
+      | some v => v
+      | none => some (e.imageByte x) := by
+  rw [recMap, recMap_get_aux, Std.HashMap.getElem?_empty]
+  unfold AState.byteC
+  cases A.log.reverse.find? (·.covers x) with
+  | some r => cases hy : r.y <;> simp [recByte, hy]
+  | none => rfl
+
 /-- The lifter's configuration for a segment that starts in state `A`: the ELF's code, and as
-read-only bytes every byte `A` knows except `drop`. -/
-def segCfg (e : Elf) (A : AState) (g : Seg) : Cfg where
-  code := e.codeWord
-  rom := fun x => if g.drop.contains x then none else A.byteC e x
-  srcs := g.srcs
-  known := g.known
+read-only bytes every byte `A` knows except `drop` (`byteC`, read off the stores' table built once). -/
+def segCfg (e : Elf) (A : AState) (g : Seg) : Cfg :=
+  let M := recMap A.log
+  { code := e.codeWord
+    rom := fun x => if g.drop.contains x then none else match M[x.toNat]? with
+      | some v => v
+      | none => some (e.imageByte x)
+    srcs := g.srcs
+    known := g.known }
 
 /-- `L` with its final registers in a table (the lifter's register file is a chain of one
 closure per write) and its read-only addresses without repeats, which `expand` reads once per
@@ -133,6 +208,21 @@ def AState.check (e : Elf) (A : AState) (cfg : Cfg) (L : Lifted) (pc : Word) : B
   A.pc == pc && cfg.known.all (fun p => A.reg p.1 == .const p.2) &&
     A.log.all (fun r => !r.overlaps lo len) &&
     L.fin.roms.all (fun x => (cfg.rom x).isSome && A.byteC e x == cfg.rom x)
+
+/-- `AState.check` with the stores' bytes in a table built once (`byteC_map`). -/
+def AState.checkF (e : Elf) (A : AState) (cfg : Cfg) (L : Lifted) (pc : Word) : Bool :=
+  let (lo, len) := codeSpan L.fin.pcs
+  let M := recMap A.log
+  A.pc == pc && cfg.known.all (fun p => A.reg p.1 == .const p.2) &&
+    A.log.all (fun r => !r.overlaps lo len) &&
+    L.fin.roms.all (fun x => (cfg.rom x).isSome &&
+      (match M[x.toNat]? with
+        | some v => v
+        | none => some (e.imageByte x)) == cfg.rom x)
+
+@[csimp] theorem AState.check_eq_F : @AState.check = @AState.checkF := by
+  funext e A cfg L pc
+  simp only [AState.check, AState.checkF, byteC_map]
 
 /-- What the receiver knows of a value of the region's final state after instance `k`: a constant,
 an output word of the instance, or a register the region did not touch. -/

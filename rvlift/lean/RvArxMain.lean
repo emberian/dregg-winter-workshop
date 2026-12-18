@@ -173,7 +173,10 @@ def tryReps (e : Elf) (pub : List (BitVec 8)) (g : Seg) (cfg : Cfg) (L : Lifted)
   | r + 1, k, A, acc => do
     if A.pc != g.pc then throw s!"instance {k}: the abstract pc {A.pc.toHex} is not the region's {g.pc.toHex}"
     let badR := cfg.known.filterMap fun p => if A.reg p.1 == .const p.2 then none else some p.1
-    let badB := L.fin.roms.toList.filter fun x => A.byteC e x != cfg.rom x
+    -- `A.byteC` read off the stores' table (`byteC_map`)
+    let M := recMap A.log
+    let badB := L.fin.roms.toList.filter fun x =>
+      (match M[x.toNat]? with | some v => v | none => some (e.imageByte x)) != cfg.rom x
     if !badR.isEmpty || !badB.isEmpty then return .inl (badR, badB.eraseDups)
     unless A.check e cfg L g.pc do throw s!"instance {k}: a store covers the region's code"
     let some ls := A.links e g.srcs | throw s!"instance {k}: an input word has no source"
