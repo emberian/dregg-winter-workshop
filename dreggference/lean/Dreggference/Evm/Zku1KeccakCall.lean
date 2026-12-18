@@ -19,8 +19,20 @@ Straight-line code runs in `krun`, `EvmStraight.prun` with `CALLVALUE` and `CALL
 (`Keccak256Jaune.keccak256_eq_jaune`), and the node header word `fKNode` builds with `SHL`/`OR`
 has the bytes of `keccakHeader` (`word_hdrW`).
 
+* `binHashNode_call`: `hashNode (.keccak 32) tree level index left right`.
+* `binHashLeaf_call`: `hashLeaf (.keccak 32) tree index leaf`.
+* `binPathRoot_call`: the single-leaf `rootFromOpening (.keccak 32)` over `h` siblings is
+  `some root`, and the call returns `root`. `rootFromOpening_one` is the pure half (the heap-index
+  climb is the bit-by-bit `climbTo`); `kclimb_line`, `climbStep_spec` and `climbMem_spec` are
+  `fn 12`'s loop.
+* `binVerifyPath_call`: the word `1` when the given root is that root, `0` otherwise.
+
 Gas is not bounded here, so no theorem says that a call returns: an exceptional halt (out of gas,
-a stack limit) is always allowed.
+a stack limit) is always allowed. The two path entry points run a loop, and `EvmStraight.hoare_while`
+allows the evaluator's internal fault when its loop fuel (the frame's gas plus one) runs out;
+their result predicate `PathExit` allows that fault where `ViewExit` does not. Each theorem says
+the call never reverts and, when it returns, returns exactly the stated bytes with the world
+unchanged.
 -/
 
 namespace Dreggference.Evm.Zku1KeccakCall
@@ -1614,5 +1626,91 @@ theorem binPathRoot_call (code : ByteArray) (hComp : zku1Prog.compile = .ok code
   exact selector_of _ _ (by simp [w32_length]; omega)
 
 #assert_std_axioms binPathRoot_call
+
+/-- **`binVerifyPath` of the emitted bytecode, on every input.** Same setting as
+`binPathRoot_call`, on the ABI call data of `binVerifyPath(tree, index, leaf, path, root)` with a
+32-byte `root`: the single-leaf opening is `some r`, and the frame either halts exceptionally,
+stops on the evaluator's loop fuel, or returns exactly the word `1` when `root = r` and `0`
+otherwise, with the world unchanged; it never reverts. The caller's call data discharges every
+hypothesis, as for `binPathRoot_call`, and a 32-byte root. -/
+theorem binVerifyPath_call (code : ByteArray) (hComp : zku1Prog.compile = .ok code)
+    (ctx : CallContext) (hCode : ctx.code = code) (tree idx : Nat) (leaf path root : Bytes) (h : Nat)
+    (ht : tree < 2 ^ 64) (hh : h ≤ kMaxPath) (hi : idx < 2 ^ h) (hL : leaf.length ≤ kMaxLeaf)
+    (hp : path.length = 32 * h) (hr : root.length = 32)
+    (hcd : ctx.calldata = verifyCall tree idx leaf path root)
+    (hval : ctx.value = 0) (s : Frame.State) (hEmpty : s.machine.stack = []) :
+    ∃ r, rootFromOpening (.keccak 32) tree h [(idx, hashLeaf (.keccak 32) tree idx leaf)]
+        (pathChunks path h) = some r ∧
+      PathExit (Zku1.w32 (if root = r then 1 else 0)) s.world (Frame.run ⟨0, ctx, s⟩) := by
+  have hL' : leaf.length ≤ 2048 := hL
+  have hh' : h ≤ 56 := hh
+  have hpP := pad32_exact hp
+  have hpL := pad32_length leaf
+  have hi' : idx < 2 ^ 64 := Nat.lt_of_lt_of_le hi (Nat.pow_le_pow_right (by decide) (by omega))
+  have hcd' : ctx.calldata = Zku1.sel "binVerifyPath(uint256,uint256,bytes,bytes,bytes32)" ++
+      (Zku1.w32 tree ++ (Zku1.w32 idx ++ (Zku1.w32 160 ++
+      (Zku1.w32 (160 + 32 + (Zku1.pad32 leaf).length) ++ (root ++ (Zku1.w32 leaf.length ++
+      (Zku1.pad32 leaf ++ (Zku1.w32 path.length ++ Zku1.pad32 path)))))))) := by
+    rw [hcd, verifyCall]; simp only [List.append_assoc]
+  have hlen : ctx.calldata.length = 228 + (Zku1.pad32 leaf).length + 32 * h := by
+    rw [hcd']; simp [sel_length, w32_length, hpP, hr]; omega
+  have hc : CtxVals ctx 0 ctx.calldata.length := ⟨by rw [hval]; try rfl, Nat.mod_eq_of_lt (by omega)⟩
+  have e4 : ctx.calldata.sliceD 4 32 0 = Zku1.w32 tree := by
+    rw [hcd', slice_skip, slice_head]
+    all_goals (try simp [sel_length, w32_length])
+  have e36 : ctx.calldata.sliceD 36 32 0 = Zku1.w32 idx := by
+    rw [hcd', slice_skip, slice_skip, slice_head]
+    all_goals (try simp [sel_length, w32_length])
+  have e68 : ctx.calldata.sliceD 68 32 0 = Zku1.w32 160 := by
+    rw [hcd', slice_skip, slice_skip, slice_skip, slice_head]
+    all_goals (try simp [sel_length, w32_length])
+  have e100 : ctx.calldata.sliceD 100 32 0 = Zku1.w32 (160 + 32 + (Zku1.pad32 leaf).length) := by
+    rw [hcd', slice_skip, slice_skip, slice_skip, slice_skip, slice_head]
+    all_goals (try simp [sel_length, w32_length])
+  have eRoot : ctx.calldata.sliceD 132 32 0 = root := by
+    rw [hcd', slice_skip, slice_skip, slice_skip, slice_skip, slice_skip, slice_head]
+    all_goals (try simp [sel_length, w32_length, hr])
+  have eLl : ctx.calldata.sliceD (160 + 4) 32 0 = Zku1.w32 leaf.length := by
+    rw [hcd', slice_skip, slice_skip, slice_skip, slice_skip, slice_skip, slice_skip, slice_head]
+    all_goals (try simp [sel_length, w32_length, hr])
+  have eLeaf : ctx.calldata.sliceD (160 + 36) leaf.length 0 = leaf := by
+    rw [hcd', slice_skip, slice_skip, slice_skip, slice_skip, slice_skip, slice_skip, slice_skip,
+      slice_pad]
+    all_goals (try simp [sel_length, w32_length, hr])
+  have ePl : ctx.calldata.sliceD (160 + 32 + (Zku1.pad32 leaf).length + 4) 32 0 =
+      Zku1.w32 path.length := by
+    rw [hcd', slice_skip, slice_skip, slice_skip, slice_skip, slice_skip, slice_skip, slice_skip,
+      slice_skip, slice_head]
+    all_goals (try simp [sel_length, w32_length, hr])
+    all_goals (try omega)
+  have eSib : ∀ j, j < h → ctx.calldata.sliceD (160 + 32 + (Zku1.pad32 leaf).length + 36 + 32 * j) 32 0 =
+      (path.drop (32 * j)).take 32 := by
+    intro j hj
+    rw [hcd', slice_skip, slice_skip, slice_skip, slice_skip, slice_skip, slice_skip, slice_skip,
+      slice_skip, slice_skip, chunk_slice path (j := j)]
+    all_goals (try simp [sel_length, w32_length, hr])
+    all_goals (try omega)
+  have c4 : cw ctx.calldata 4 = tree := by rw [cw, e4, toNat_w32 (by omega)]
+  have c36 : cw ctx.calldata 36 = idx := by rw [cw, e36, toNat_w32 (by omega)]
+  have hlt : 160 + 32 + (Zku1.pad32 leaf).length < 2 ^ 32 := by omega
+  have args : PathArgs ctx.calldata ctx.calldata.length 160 leaf.length
+      (160 + 32 + (Zku1.pad32 leaf).length) h :=
+    { tree_lt := c4 ▸ ht, idx_lt := c36 ▸ hi,
+      off1_eq := by rw [cw, e68, toNat_w32 (by decide)],
+      lenL_eq := by rw [cw, eLl, toNat_w32 (by omega)],
+      off1_lt := by decide, leaf_in := by omega, leaf_max := hL,
+      off2_eq := by rw [cw, e100, toNat_w32 (by omega)],
+      lenP_eq := by rw [cw, ePl, toNat_w32 (by omega), hp],
+      off2_lt := hlt, path_in := by omega, height := hh, cds_lt := by omega }
+  have body := verify_body (w := s.world) hc (by omega) args
+  rw [c4, c36, eLeaf, eRoot,
+    climbTo_congr tree idx _ h (sib' := fun j => (path.drop (32 * j)).take 32) eSib] at body
+  refine ⟨_, rootFromOpening_one tree h idx _ _ (by omega) hi, ?_⟩
+  refine Tactics.hoare_to_jaune_run hComp hCode pathExit_obs (fun _ f => f.elim)
+    (main_line (pathExit_haltOk _ _) hc verify_route (by omega) ?_ body) s hEmpty ⟨rfl, hEmpty⟩
+  rw [hcd']
+  exact selector_of _ _ (by simp [w32_length]; omega)
+
+#assert_std_axioms binVerifyPath_call
 
 end Dreggference.Evm.Zku1KeccakCall
