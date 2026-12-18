@@ -164,7 +164,10 @@ def StepKey.work (k : StepKey) : Piece := Work.template.piece (reg k.c k.p k.hs 
     chain (degree 80). -/
 def foldq (q : Nat) : Piece := Line.template.piece [224, q]
 
-def fold : Piece := foldq 80
+/-- A tree fold at quotient degree `deg`: `deg + 1` coefficients, 80 at
+    the default play (line degree 81), 81 for a key list with a third
+    selector of deferred maps (`Form::degree` 82). -/
+def fold (deg : Nat := 79) : Piece := foldq (deg + 1)
 
 /-- `cycle::prepare`'s parameters for the one child of a tree Step key:
     head 27 words, carry width 224, the slot words of `quadStepGate` (kind
@@ -200,12 +203,12 @@ def fixed (wv bw words : Nat) (kb : Digest) : Piece := Line.Fixed.template.piece
 
 /-- A table on which the tree Step key's pieces and gate hold, with
     statement words `x` and registered Base digest `kb`. -/
-def StepKey.Holds (perm : List UInt64 → List UInt64) (k : StepKey) (kb : Digest) (s : Segs) (x : Nat → UInt64) :
-    Prop :=
+def StepKey.Holds (perm : List UInt64 → List UInt64) (k : StepKey) (kb : Digest) (s : Segs) (x : Nat → UInt64)
+    (deg : Nat := 79) : Prop :=
   k.work.WordsHold ops (segsOf [s.work, s.tree, s.main]) ∧ k.work.Linked (segsOf [s.work, s.tree, s.main]) ∧
   k.work.Permuted perm (segsOf [s.work, s.tree, s.main]) ∧ k.work.Published (segsOf [s.work, s.tree, s.main]) x ∧
   quadStepGate.Sat (fun i => word (s.counter i)) ∧ (fixed k.cv 21 70 kb).WordsHold ops (segsOf [s.counter]) ∧
-  fold.Holds reading (segsOf [s.line]) ∧
+  (fold deg).Holds reading (segsOf [s.line]) ∧
   k.bind.Holds reading (segsOf [s.main, s.counter, s.line]) ∧
   k.bind.WordsHold ops (segsOf [s.main, s.counter, s.line]) ∧
   k.answers.Linked (segsOf [s.pin, s.claims, s.line]) ∧
@@ -228,9 +231,9 @@ def quotq (w : Seg) (q : Nat) : List E := (List.range q).map fun i => lane w (Li
 theorem quotq_length (w : Seg) (q : Nat) : (quotq w q).length = q := by simp [quotq]
 
 /-- A tree fold's 80 coefficients. -/
-def quot (w : Seg) : List E := quotq w 80
+def quot (w : Seg) (deg : Nat := 79) : List E := quotq w (deg + 1)
 
-theorem quot_length (w : Seg) : (quot w).length = 80 := quotq_length w 80
+theorem quot_length (w : Seg) (deg : Nat := 79) : (quot w deg).length = deg + 1 := quotq_length w (deg + 1)
 
 /-- A chain fold's 79 coefficients and a zero leading one: the quotient a
     chain shell plays. -/
@@ -270,9 +273,9 @@ def point : ι → E := fun i => s.C (Line.fresh + i.val)
 def fresh : Carry ι := claimAt s.line Line.fresh
 
 /-- The quotient's 80 coefficients. -/
-def quotient : List E := quot s.line
+def quotient (deg : Nat := 79) : List E := quot s.line deg
 
-theorem quotient_length : s.quotient.length = 80 := quot_length s.line
+theorem quotient_length (deg : Nat := 79) : (s.quotient deg).length = deg + 1 := quot_length s.line deg
 
 /-- The child's statement words as its pins in the main segment hold them. -/
 def pins (pw : Nat) : Nat → UInt64 := fun i => s.main (pinAt pw i)
@@ -413,14 +416,14 @@ def StepKey.geo (k : StepKey) : Geo := ⟨k.slots.length, k.taps, k.tap0, k.tap1
     child verifier's queried coordinates in the main segment and the
     proposed answers, under the digest the child verifier absorbs from its
     header. -/
-def stepShell {A : Type} (k : KeyList ι) (play : Play ι) (perm : List UInt64 → List UInt64)
+def stepShell {A : Type} {deg : Nat} (k : KeyList ι) (play : Play ι deg) (perm : List UInt64 → List UInt64)
     (sk : StepKey) (R : Records A) : List E → A → Frame → Counter → Carry ι → Prop :=
-  fun tape a f n y => ∃ (s : Segs) (x : Nat → UInt64) (past : List E), sk.Holds perm (k.digest .base) s x ∧
+  fun tape a f n y => ∃ (s : Segs) (x : Nat → UInt64) (past : List E), sk.Holds perm (k.digest .base) s x deg ∧
     f = statementFrame x sk.y.pos sk.p.stateOut.length sk.p.pub.length sk.y.pad ∧
     n = countOf x (sk.base + 22) ∧ y = carryOf x (sk.base + 27) ∧ carries k x sk.base ∧
     tape = s.t :: s.b :: past ∧
     play past.reverse = .leaf s.point (sk.weightOf s) (sk.corrOf s) ∧
-    play (s.b :: past).reverse = .fold (sk.prev s) s.fresh ⟨s.quotient⟩ s.quotient_length ∧
+    play (s.b :: past).reverse = .fold (sk.prev s) s.fresh ⟨s.quotient deg⟩ (s.quotient_length deg) ∧
     R past (headerDigest s.header sk.npins) a (sk.child s) (sk.old s) (sk.prev s) (queried s.main sk.slots)
       (sk.weightOf s) (sk.corrOf s)
 
@@ -430,7 +433,7 @@ def withShell {A : Type} (e : Experiment A ι) (kd : Digest)
   { e with shell := fun tape d a f n y => (d = kd ∧ sh tape a f n y) ∨ (d ≠ kd ∧ e.shell tape d a f n y) }
 
 /-- The experiment whose Step shells are `stepShell`. -/
-def stepped {A : Type} (e : Experiment A ι) (k : KeyList ι) (play : Play ι) (perm : List UInt64 → List UInt64)
+def stepped {A : Type} {deg : Nat} (e : Experiment A ι) (k : KeyList ι) (play : Play ι deg) (perm : List UInt64 → List UInt64)
     (sk : StepKey) (R : Records A) : Experiment A ι :=
   withShell e (k.digest .step) (stepShell k play perm sk R)
 
@@ -521,19 +524,19 @@ theorem fold_rowsq (w : Seg) (q : Nat) (h : (foldq q).Holds reading (segsOf [w])
     show (lane w Line.chal + lane w Line.chal * lane w Line.chal) * _ = _
     grind
 
-/-- `fold_rowsq` at the tree's 80 coefficients. -/
-theorem fold_rows (w : Seg) (h : fold.Holds reading (segsOf [w])) :
+/-- `fold_rowsq` at a tree fold's `deg + 1` coefficients. -/
+theorem fold_rows (w : Seg) {deg : Nat} (h : (fold deg).Holds reading (segsOf [w])) :
     Rows (claimAt w Line.old) (claimAt w Line.fresh) (claimAt w Line.out) (lane w Line.weight) (lane w Line.corr)
-      (lane w Line.chal) (quot w) (fun i => lane w (Line.horner + i)) (lane w Line.line) :=
-  fold_rowsq w 80 h
+      (lane w Line.chal) (quot w deg) (fun i => lane w (Line.horner + i)) (lane w Line.line) :=
+  fold_rowsq w (deg + 1) h
 
 /-- **A merge's rows.** For every table whose rows satisfy the fold piece on
     line segment `w`, `Rows` holds between its old, fresh and folded claims
     at weight the fresh claim's value and correction zero, the form of
     `Merges`: a merge projects no fresh query. `h` as in `fold_rows`. -/
-theorem merge_rows (w : Seg) (h : fold.Holds reading (segsOf [w])) :
+theorem merge_rows (w : Seg) {deg : Nat} (h : (fold deg).Holds reading (segsOf [w])) :
     Rows (claimAt w Line.old) (claimAt w Line.fresh) (claimAt w Line.out) (claimAt w Line.fresh).val 0
-      (lane w Line.chal) (quot w) (fun i => lane w (Line.horner + i)) (lane w Line.line) := by
+      (lane w Line.chal) (quot w deg) (fun i => lane w (Line.horner + i)) (lane w Line.line) := by
   have r := fold_rows w h
   refine ⟨?_, r.coords, r.proj, r.answer, r.stop, r.horner, r.final⟩
   have := reading_lawful.char2 (claimAt w Line.fresh).val
@@ -812,7 +815,7 @@ theorem zero_of_bind (g : Geo) (pre slots : List Nat) (hpre : pre.length = 14)
     `CycleUnified.Parts.reads`; for any `e`, `R := fun … q w c => ∀ x,
     Fresh sk.geo q x → e.pending … x w c` satisfies it). -/
 theorem step_field (perm : List UInt64 → List UInt64) {A : Type} (e : Experiment A ι) (k : KeyList ι)
-    (p : Play ι) (sk : StepKey) (R : Records A) (pre : List ι) (hsel : k.sel = pre ++ treeSel)
+    {deg : Nat} (p : Play ι deg) (sk : StepKey) (R : Records A) (pre : List ι) (hsel : k.sel = pre ++ treeSel)
     (hpre : sk.geo.Below pre)
     (hmul : sk.c.mulRows = []) (hk1 : sk.y.copies = 1) (hs0 : 0 < sk.p.stateOut.length)
     (hlen : sk.p.stateIn.length = sk.p.stateOut.length) (hports : ∀ q ∈ sk.hs, q.output.length ≤ 17)
@@ -897,7 +900,7 @@ theorem step_field (perm : List UInt64 → List UInt64) {A : Type} (e : Experime
     fresh_of_bind sk.geo hg [sk.y.pinWord, sk.base, 27, 224, 1, 28, 29, 50, 47, 220, 221, 0, 7, 14] sk.slots rfl rfl
       (segsOf [s.main, s.counter, s.line]) hB
   exact ⟨s.t, s.b, past, sk.child s, sk.old s, sk.kind s, sk.prev s, s.point, sk.weightOf s, sk.corrOf s, htape,
-    ⟨flag, hleaf, s.fresh, s.quotient, s.quotient_length, fun i => s.C (Line.horner + i), s.C Line.line, rfl, rfl,
+    ⟨flag, hleaf, s.fresh, s.quotient deg, s.quotient_length deg, fun i => s.C (Line.horner + i), s.C Line.line, rfl, rfl,
       rows, hfold⟩, size, rel.1, rel.2, hR _ _ _ _ _ _ _ _ _ _ fr hpend⟩
 
 /-- Shells under any other digest are `e`'s. -/
@@ -914,8 +917,8 @@ theorem withShell_other {A : Type} {e : Experiment A ι} {kd d : Digest}
     when the two keys' digests differ (`hne`: the registration's Base and
     Step keys are distinct keys; their digests are hashes of different
     specs). The other hypotheses are `base_field`'s. -/
-theorem base_field (perm : List UInt64 → List UInt64) {A : Type} (e : Experiment A ι) (k : KeyList ι) (p : Play ι)
-    (b : CycleBase.BaseKey) (sk : StepKey) (R : Records A) (St : List Word → Prop) (hst : ∀ s, b.Allows perm s → St s)
+theorem base_field (perm : List UInt64 → List UInt64) {A : Type} (e : Experiment A ι) (k : KeyList ι) {deg : Nat}
+    (p : Play ι deg) (b : CycleBase.BaseKey) (sk : StepKey) (R : Records A) (St : List Word → Prop) (hst : ∀ s, b.Allows perm s → St s)
     (hs : 0 < b.p.stateOut.length) (hwidth : 224 ≤ b.leaf.getD 4 0) (hne : k.digest .base ≠ k.digest .step) :
     ∀ tape a f n y,
       (stepped (CycleBase.registered e (k.digest .base) St (CycleBase.baseShell perm b)) k p perm sk R).shell tape
@@ -928,7 +931,8 @@ theorem base_field (perm : List UInt64 → List UInt64) {A : Type} (e : Experime
     whose Base and Step shells are the tables of its two keys: four fields
     remain. -/
 example {A : Type} {J : List Word → List Word → List Word → List Word → Prop} {G : Combine}
-    (perm : List UInt64 → List UInt64) (e : Experiment A ι) (k : KeyList ι) (p : Play ι) (b : CycleBase.BaseKey)
+    (perm : List UInt64 → List UInt64) (e : Experiment A ι) (k : KeyList ι) {deg : Nat} (p : Play ι deg)
+    (b : CycleBase.BaseKey)
     (sk : StepKey) (R : Records A) (hs : 0 < b.p.stateOut.length) (hwidth : 224 ≤ b.leaf.getD 4 0)
     (hne : k.digest .base ≠ k.digest .step) (hsel : k.sel = treeSel) (hmul : sk.c.mulRows = [])
     (hk1 : sk.y.copies = 1) (hs0 : 0 < sk.p.stateOut.length) (hlen : sk.p.stateIn.length = sk.p.stateOut.length)

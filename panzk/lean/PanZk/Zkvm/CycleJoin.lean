@@ -103,7 +103,7 @@ def merging : Piece := Line.Merge.template.piece [224]
 /-! ## Links and merges from their parts -/
 
 section lists
-variable {k : KeyList ι} {play : Play ι}
+variable {k : KeyList ι} {deg : Nat} {play : Play ι deg}
 
 /-- The links of children `ch 0, …, ch (n - 1)` from `past`, when each child
     `i` is a `Link` on the tape after the two coins of every child before it,
@@ -146,7 +146,7 @@ theorem placed_range (ch : Nat → Child ι) :
     before it. -/
 theorem merges_of (R M : Nat → Carry ι) (S : Nat → E) :
     ∀ (n : Nat) (tape : List E),
-      (∀ m < n, ∃ (q : List E) (size : q.length = 80) (h : Nat → E) (sc : E),
+      (∀ m < n, ∃ (q : List E) (size : q.length = deg + 1) (h : Nat → E) (sc : E),
         Rows (R m) (M m) (R (m + 1)) (M m).val 0 (S m) q h sc ∧
         play (((List.range m).map S).reverse ++ tape).reverse = .fold (R m) (M m) ⟨q⟩ size) →
       Merges play tape (R 0) ((List.range n).map M) ((List.range n).map S) (R n) := by
@@ -265,17 +265,18 @@ def publish : Piece := Line.Publish.template.piece [j.base, fanOwnWord j.fan, fa
 
 /-- A table on which the Join key's pieces and gate hold, with statement
     words `x` and registered Base digest `kb`. -/
-def Holds (perm : List UInt64 → List UInt64) (kb : Digest) (s : JSegs) (x : Nat → UInt64) : Prop :=
+def Holds (perm : List UInt64 → List UInt64) (kb : Digest) (s : JSegs) (x : Nat → UInt64) (deg : Nat := 79) :
+    Prop :=
   j.work.WordsHold ops s.work ∧ j.work.Linked s.work ∧ j.work.Permuted perm s.work ∧ j.work.Published s.work x ∧
   (fanGate j.fan j.own).Sat (fun i => word (s.counter i)) ∧
   (fixed j.cv 21 (fanGate j.fan j.own).numWords kb).WordsHold ops (segsOf [s.counter]) ∧
-  (∀ i < j.fan, fold.Holds reading (segsOf [s.line i]) ∧
+  (∀ i < j.fan, (fold deg).Holds reading (segsOf [s.line i]) ∧
     (j.bind i).Holds reading (segsOf [s.main i, s.counter, s.line i]) ∧
     (j.bind i).WordsHold ops (segsOf [s.main i, s.counter, s.line i]) ∧
     j.answers.Linked (segsOf [s.pin i, s.claims i, s.line i]) ∧
     (j.header i).Linked (segsOf [s.counter, s.main i, s.header i]) ∧
     (j.header i).WordsHold ops (segsOf [s.counter, s.main i, s.header i])) ∧
-  (∀ m < j.fan - 1, fold.Holds reading (segsOf [s.merge m]) ∧
+  (∀ m < j.fan - 1, (fold deg).Holds reading (segsOf [s.merge m]) ∧
     merging.Linked (segsOf [s.acc m, s.line (m + 1), s.merge m])) ∧
   j.publish.Published (segsOf [s.counter, s.merge (j.fan - 2)]) x
 
@@ -331,9 +332,9 @@ end JoinKey
     each child's verifier equations take (`JoinKey.pendingAt`), each with
     the child verifier's queried coordinates in its main segment
     (`CycleStep.queried`). -/
-def fanShell {A : Type} (k : KeyList ι) (play : Play ι) (perm : List UInt64 → List UInt64) (j : JoinKey)
+def fanShell {A : Type} (k : KeyList ι) {deg : Nat} (play : Play ι deg) (perm : List UInt64 → List UInt64) (j : JoinKey)
     (V : A → List (Pending ι × List E) → Prop) : List E → A → Frame → Counter → Carry ι → Prop :=
-  fun tape a f n y => ∃ (s : JSegs) (x : Nat → UInt64) (coins : Nat → List E), j.Holds perm (k.digest .base) s x ∧
+  fun tape a f n y => ∃ (s : JSegs) (x : Nat → UInt64) (coins : Nat → List E), j.Holds perm (k.digest .base) s x deg ∧
     f = statementFrame x j.y.pos j.p.stateOut.length j.p.pub.length j.y.pad ∧
     n = countOf x (j.base + 22) ∧ y = carryOf x (j.base + 27) ∧ carries k x j.base ∧
     tape = (j.coins s).reverse ++ drawn (stacked [] (j.children s coins)) (j.children s coins) ∧
@@ -342,33 +343,33 @@ def fanShell {A : Type} (k : KeyList ι) (play : Play ι) (perm : List UInt64 �
         .leaf (j.child s (coins i) i).x (j.child s (coins i) i).w (j.child s (coins i) i).c ∧
       play ((j.child s (coins i) i).b ::
           drawn (stacked [] (j.children s coins)) ((List.range i).map fun l => j.child s (coins l) l)).reverse =
-        .fold (j.child s (coins i) i).carry (claimAt (s.line i) Line.fresh) ⟨quot (s.line i)⟩ (quot_length _)) ∧
+        .fold (j.child s (coins i) i).carry (claimAt (s.line i) Line.fresh) ⟨quot (s.line i) deg⟩ (quot_length _ deg)) ∧
     (∀ m < j.fan - 1,
       play ((((List.range m).map fun l => lane (s.merge l) Line.chal).reverse ++
           drawn (stacked [] (j.children s coins)) (j.children s coins))).reverse =
-        .fold (claimAt (s.merge m) Line.old) (claimAt (s.merge m) Line.fresh) ⟨quot (s.merge m)⟩ (quot_length _)) ∧
+        .fold (claimAt (s.merge m) Line.old) (claimAt (s.merge m) Line.fresh) ⟨quot (s.merge m) deg⟩ (quot_length _ deg)) ∧
     V a ((List.range j.fan).map fun i => (j.pendingAt s coins i, queried (s.main i) j.slots))
 
 /-- The Join shells: `R` of each child on its own tape under the digest the
     gate selects for it, with its queried coordinates in place of its fresh
     point. -/
-def joinShell {A : Type} (k : KeyList ι) (play : Play ι) (perm : List UInt64 → List UInt64)
+def joinShell {A : Type} (k : KeyList ι) {deg : Nat} (play : Play ι deg) (perm : List UInt64 → List UInt64)
     (j : JoinKey) (R : Records A) : List E → A → Frame → Counter → Carry ι → Prop :=
   fanShell k play perm j fun a ps => ∀ q ∈ ps, R q.1.tape q.1.key a q.1.frame q.1.count q.1.carry q.2 q.1.w q.1.c
 
 /-- The shared-opening Join shells: the children's equations recorded
     together with the one opening of their tables. -/
-def sharedShell {A : Type} (e : Experiment A ι) (k : KeyList ι) (play : Play ι) (perm : List UInt64 → List UInt64)
+def sharedShell {A : Type} (e : Experiment A ι) (k : KeyList ι) {deg : Nat} (play : Play ι deg) (perm : List UInt64 → List UInt64)
     (j : JoinKey) : List E → A → Frame → Counter → Carry ι → Prop :=
   fanShell k play perm j fun a ps => e.pooled (ps.map Prod.fst) a
 
 /-- The experiment whose Join shells are `joinShell`. -/
-def joined {A : Type} (e : Experiment A ι) (k : KeyList ι) (play : Play ι) (perm : List UInt64 → List UInt64)
+def joined {A : Type} (e : Experiment A ι) (k : KeyList ι) {deg : Nat} (play : Play ι deg) (perm : List UInt64 → List UInt64)
     (j : JoinKey) (R : Records A) : Experiment A ι :=
   withShell e (k.digest (.join .closed)) (joinShell k play perm j R)
 
 /-- The experiment whose shared-opening Join shells are `sharedShell`. -/
-def sharedd {A : Type} (e : Experiment A ι) (k : KeyList ι) (play : Play ι) (perm : List UInt64 → List UInt64)
+def sharedd {A : Type} (e : Experiment A ι) (k : KeyList ι) {deg : Nat} (play : Play ι deg) (perm : List UInt64 → List UInt64)
     (j : JoinKey) : Experiment A ι :=
   withShell e (k.digest (.join .shared)) (sharedShell e k play perm j)
 
@@ -393,7 +394,7 @@ def sharedd {A : Type} (e : Experiment A ι) (k : KeyList ι) (play : Play ι) (
     `hlen`, `hports` are what `Program::join_from_lean_wprg` and
     `Program::new` check, `hk` what `Program::repeated` and `work::join`
     check (at least one application), as in `CycleWork.comb_sound`. -/
-theorem fan_field (perm : List UInt64 → List UInt64) {A : Type} (k : KeyList ι) (play : Play ι) (j : JoinKey)
+theorem fan_field (perm : List UInt64 → List UInt64) {A : Type} (k : KeyList ι) {deg : Nat} (play : Play ι deg) (j : JoinKey)
     (V : A → List (Pending ι × List E) → Prop) (pre : List ι) (hsel : k.sel = pre ++ treeSel)
     (hpre : j.geo.Below pre) (hmul : j.c.mulRows = []) (hs0 : 0 < j.p.stateOut.length)
     (hlen : j.p.stateIn.length = 2 * j.p.stateOut.length)
@@ -479,7 +480,7 @@ theorem fan_field (perm : List UInt64 → List UInt64) {A : Type} (k : KeyList �
       obtain ⟨kinds, -, hl, hh⟩ := gate.1 i hi
       have flag := flag_of (s.line i) (s.counter (fanKindWord i)) _ _ bLo bHi fLo fHi kinds hl hh
       rw [bKind] at flag
-      refine ⟨?_, hleaf, claimAt (s.line i) Line.fresh, quot (s.line i), quot_length _,
+      refine ⟨?_, hleaf, claimAt (s.line i) Line.fresh, quot (s.line i) deg, quot_length _ deg,
         fun l => lane (s.line i) (Line.horner + l), lane (s.line i) Line.line, rfl, rfl, rows, hfold⟩
       rw [hsel]
       exact selects_append pre (fun z hz => zero_of_bind j.geo [j.y.pinWord, j.base, 27, 224, 1, fanKindWord i,
@@ -520,7 +521,7 @@ theorem fan_field (perm : List UInt64 → List UInt64) {A : Type} (k : KeyList �
       rw [hold, ← hR m, hfresh] at rows play
       have hnext : R (m + 1) = claimAt (s.merge m) Line.out := by simp [R]
       rw [hnext]
-      exact ⟨quot (s.merge m), quot_length _, fun l => lane (s.merge m) (Line.horner + l), lane (s.merge m) Line.line,
+      exact ⟨quot (s.merge m) deg, quot_length _ deg, fun l => lane (s.merge m) (Line.horner + l), lane (s.merge m) Line.line,
         rows, play⟩
   · -- The size.
     have pSize : ∀ i < 5, x (j.base + 27 - 5 + i) = s.counter (fanNewWord j.fan + i) := pub.2.1
@@ -562,7 +563,7 @@ theorem fan_field (perm : List UInt64 → List UInt64) {A : Type} (k : KeyList �
     `hfan` is the registration (the key's children are `k.fan .closed`);
     `hg` and `hR` are as in `CycleStep.step_field`, for the Join key's
     geometry; the other hypotheses are `fan_field`'s. -/
-theorem join_field (perm : List UInt64 → List UInt64) {A : Type} (e : Experiment A ι) (k : KeyList ι) (play : Play ι)
+theorem join_field (perm : List UInt64 → List UInt64) {A : Type} (e : Experiment A ι) (k : KeyList ι) {deg : Nat} (play : Play ι deg)
     (j : JoinKey) (R : Records A) (pre : List ι) (hsel : k.sel = pre ++ treeSel) (hpre : j.geo.Below pre)
     (hfan : k.fan .closed = j.fan)
     (hmul : j.c.mulRows = []) (hs0 : 0 < j.p.stateOut.length)
@@ -594,7 +595,7 @@ theorem join_field (perm : List UInt64 → List UInt64) {A : Type} (e : Experime
     shared-opening key's digest and the shared arity, with `pooled` of all the children in
     place of each child's `pending`. -/
 theorem shared_field (perm : List UInt64 → List UInt64) {A : Type} (e : Experiment A ι) (k : KeyList ι)
-    (play : Play ι) (j : JoinKey) (pre : List ι) (hsel : k.sel = pre ++ treeSel) (hpre : j.geo.Below pre)
+    {deg : Nat} (play : Play ι deg) (j : JoinKey) (pre : List ι) (hsel : k.sel = pre ++ treeSel) (hpre : j.geo.Below pre)
     (hfan : k.fan .shared = j.fan)
     (hmul : j.c.mulRows = []) (hs0 : 0 < j.p.stateOut.length)
     (hlen : j.p.stateIn.length = 2 * j.p.stateOut.length)
@@ -634,7 +635,7 @@ theorem Tree.same_J (t : Tree) (perm : List UInt64 → List UInt64) : t.j4.J per
     shells are the tables of the Base key `b`, its Step shells those of the
     Step key `sk`, its Join and shared-opening Join shells those of `t.j2`
     and `t.j4`. -/
-def treeExp {A : Type} (perm : List UInt64 → List UInt64) (e : Experiment A ι) (k : KeyList ι) (play : Play ι)
+def treeExp {A : Type} (perm : List UInt64 → List UInt64) (e : Experiment A ι) (k : KeyList ι) {deg : Nat} (play : Play ι deg)
     (St : List Word → Prop) (b : CycleBase.BaseKey) (sk : CycleStep.StepKey) (t : Tree) (R : Records A) :
     Experiment A ι :=
   sharedd (joined (CycleStep.stepped (CycleBase.registered e (k.digest .base) St (CycleBase.baseShell perm b)) k play
@@ -675,7 +676,7 @@ structure Distinct (k : KeyList ι) : Prop where
     `hk2`, `hk4`, `h2`, `h4` (copies and the registered arities) as in
     `join_field`. -/
 example {A : Type} (perm : List UInt64 → List UInt64) (e : Experiment A ι) (k : KeyList ι)
-    (play : Play ι) (b : CycleBase.BaseKey) (sk : CycleStep.StepKey) (t : Tree) (R : Records A) (hd : Distinct k)
+    {deg : Nat} (play : Play ι deg) (b : CycleBase.BaseKey) (sk : CycleStep.StepKey) (t : Tree) (R : Records A) (hd : Distinct k)
     (hs : 0 < b.p.stateOut.length) (hwidth : 224 ≤ b.leaf.getD 4 0) (pre : List ι)
     (hsel : k.sel = pre ++ treeSel) (hps : sk.geo.Below pre) (hp2 : t.j2.geo.Below pre)
     (hp4 : t.j4.geo.Below pre)
