@@ -249,7 +249,12 @@ fn prove_table_with_params(
     let (plan, co, statement) = relation.plan(public);
     let mut shapes = plan.shapes();
     shapes.push(co.hidden_shape(&plan.layout).mask_shape());
-    let data = Zeroizing::new(relation.circuit.fill_table_words(&plan, table, &statement, rng));
+    let data = Zeroizing::new(
+        relation
+            .circuit
+            .fill_table_words(&plan, table, &statement, rng)
+            .map_err(|e| format!("{e:?}"))?,
+    );
     for _ in 0..16 {
         let mut t = protocol.transcript(domain);
         let mut p = commit(
