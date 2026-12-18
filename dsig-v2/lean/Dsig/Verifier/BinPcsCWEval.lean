@@ -248,11 +248,11 @@ theorem claimsW_model (C o : List E) (cb ob m : Nat) (ho : o.length = m) (hm : m
     ∀ (n i : Nat) (ep acc : W) (tk : Tok), cb + 320 ≤ tk.s.length → (∀ i' < 320, tk.s.getD (cb + i') zero = C.getD i' zero) →
       ob + m ≤ tk.s.length → (∀ j < m, tk.s.getD (ob + j) zero = o.getD j zero) →
       i + n ≤ claims.length → claims.length ≤ 1024 → tk.s.length + 30000 * (n + 1) < 2 ^ 32 →
-      ∃ mid, claimsW (H := W) (UInt64.ofNat cb) (UInt64.ofNat ob) (UInt64.ofNat m) eta (UInt64.ofNat i)
+      ∃ mid, mid.length ≤ 30000 * n ∧ claimsW (H := W) (UInt64.ofNat cb) (UInt64.ofNat ob) (UInt64.ofNat m) eta (UInt64.ofNat i)
           (UInt64.ofNat n) ep acc tk =
         { tk with s := tk.s ++ mid ++ [(wAcc claims C o eta i n (acc, ep)).1] }
   | 0, i, ep, acc, tk, _, _, _, _, _, _, _ => by
-    refine ⟨[], ?_⟩
+    refine ⟨[], Nat.zero_le _, ?_⟩
     rw [claimsW]
     simp only [not_lt_zero', ↓reduceDIte]
     rw [m_push]
@@ -286,7 +286,7 @@ theorem claimsW_model (C o : List E) (cb ob m : Nat) (ho : o.length = m) (hm : m
     simp only []
     rw [get_last words pf claims _ _ _ (by rw [List.length_append, List.length_append, hPl]; omega)]
     generalize hfs : frobSum C o 0 320 ep ((claims.getD i ([], zero)).1.drop 6) (Ops.zero : W) = fs
-    obtain ⟨mid, hmid⟩ := claimsW_model C o cb ob m ho hm eta hcl n (i + 1) (Ops.mul ep eta) (Ops.add acc fs)
+    obtain ⟨mid, hmidl, hmid⟩ := claimsW_model C o cb ob m ho hm eta hcl n (i + 1) (Ops.mul ep eta) (Ops.add acc fs)
       { tk with s := tk.s ++ (claims.getD i ([], zero)).1.drop 6 ++ mf ++ [fs] }
       (by simp; omega)
       (fun i' hi' => by
@@ -303,20 +303,26 @@ theorem claimsW_model (C o : List E) (cb ob m : Nat) (ho : o.length = m) (hm : m
         generalize 30000 * (n + 1) = X at hb ⊢
         generalize (2 : Nat) ^ 32 = B at hb ⊢
         omega)
-    refine ⟨(claims.getD i ([], zero)).1.drop 6 ++ mf ++ [fs] ++ mid, hmid.trans ?_⟩
+    refine ⟨(claims.getD i ([], zero)).1.drop 6 ++ mf ++ [fs] ++ mid, ?_, hmid.trans ?_⟩
+    · simp only [List.length_append, List.length_singleton, hPl]
+      have e : 30000 * (n + 1) = 30000 * n + 30000 := Nat.mul_succ _ _
+      rw [e]
+      generalize 30000 * n = X at hmidl ⊢
+      omega
     simp only [List.append_assoc, wAcc, List.range'_succ, List.foldl_cons]
     rw [← hfs]
     rfl
 
 /-- **The compiled `W~(r')`** (`wEvalOf claims eta alpha r'`): from a scratch list holding the
-coins' first coordinates `r'` at `rb + 2 j`, `wEvalC` pushes it, last, and appends to the word list.
+coins' first coordinates `r'` at `rb + 2 j`, `wEvalC` pushes it, last (after at most
+`709 + m + 30000 K` other values), and appends to the word list.
 The claims are those the code takes (`claimsBad` false: one to 1,024, each at a point of
 `6 + m` coordinates). -/
 theorem wEvalC_model (eta alpha : W) (rb m : Nat) (hm : m ≤ 64) (rp : List E) (hrp : rp.length = m)
     (hcl : ∀ cl ∈ claims, cl.1.length = 6 + m) (hK : claims.length ≤ 1024) (tk : Tok)
     (hrc : ∀ j < m, rb + 2 * j < tk.s.length ∧ tk.s.getD (rb + 2 * j) zero = rp.getD j zero)
     (hl : tk.s.length < 2 ^ 30) (hw : tk.ws.length < 2 ^ 30) :
-    ∃ mid wsx, wEvalC (H := W) eta alpha (UInt64.ofNat rb) (UInt64.ofNat m) tk =
+    ∃ mid wsx, mid.length ≤ 709 + m + 30000 * claims.length ∧ wEvalC (H := W) eta alpha (UInt64.ofNat rb) (UInt64.ofNat m) tk =
       { tk with s := tk.s ++ mid ++ [wEvalOf claims eta alpha rp], ws := tk.ws ++ wsx } := by
   obtain ⟨m1, wsx, hm1, h1⟩ := frobCoeffsC_model words pf claims alpha tk hl hw
   generalize hFC : frobCoeffs (powersAlpha (show E from alpha)) = fc at h1
@@ -339,7 +345,7 @@ theorem wEvalC_model (eta alpha : W) (rb m : Nat) (hm : m ≤ 64) (rp : List E) 
   rw [ho]
   have hK' : Ops.claim W 0 0 = UInt64.ofNat claims.length := rfl
   rw [hK', ← hs1l]
-  obtain ⟨mid, hmid⟩ := claimsW_model words pf claims fc.toList (rp.map (add one ·)) (tk.s.length + 389) s1.length m
+  obtain ⟨mid, hmidl, hmid⟩ := claimsW_model words pf claims fc.toList (rp.map (add one ·)) (tk.s.length + 389) s1.length m
     (by simp [hrp]) hm eta hcl claims.length 0 Ops.one Ops.zero
     { tk with s := s1 ++ rp.map (add one ·), ws := tk.ws ++ wsx }
     (by simp; omega)
@@ -352,7 +358,10 @@ theorem wEvalC_model (eta alpha : W) (rb m : Nat) (hm : m ≤ 64) (rp : List E) 
     (by omega) hK (by simp [hrp]; omega)
   rw [show (UInt64.ofNat 0 : UInt64) = 0 from rfl] at hmid
   rw [hmid]
-  refine ⟨m1 ++ fc.toList ++ rp.map (add one ·) ++ mid, wsx, ?_⟩
+  refine ⟨m1 ++ fc.toList ++ rp.map (add one ·) ++ mid, wsx, ?_, ?_⟩
+  · simp only [List.length_append, List.length_map, hm1, hfcl, hrp]
+    generalize 30000 * claims.length = X at hmidl ⊢
+    omega
   simp only [List.append_assoc]
   rw [← hs1]
   simp only [List.append_assoc]
