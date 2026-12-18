@@ -74,9 +74,25 @@ pub(super) fn verify_ix(svm: &mut LiteSVM, f: Fixture<'_>) -> Instruction {
         [&witnesses[0], &witnesses[1]], SolanaSecurityTier::Everyday80, &[0x5A; 32],
     ).unwrap();
     assert_eq!(proved.vk_digest, vk_digest);
-    let stage = stage_and_crank_proof(
-        svm, &f.verifier, f.writer, &vk, payload, &[0xA6; 32], &proved.statements_root,
-        ZK_RECEIPT_TIER, &proved.proof_bytes, Cranks::Stream(60),
+    // The receipt is a batch of two statements: the stage names both (count 2), as the relay's.
+    let words: Vec<Vec<(u16, u64)>> = witnesses
+        .iter()
+        .map(|w| {
+            let (stmt, _) = w.build_statement_and_trace().unwrap();
+            stmt.public_words().iter().enumerate().map(|(i, &v)| (i as u16, v)).collect()
+        })
+        .collect();
+    let expected: Vec<&[(u16, u64)]> = words.iter().map(Vec::as_slice).collect();
+    let salt = [0xA6; 32];
+    let tail = VkView::parse(payload).unwrap().wprg.scratch_tail_bytes_for_tier(ZK_RECEIPT_TIER);
+    let packets = dreggference_sdk::pool_tab::zk_batch_packets_v1(
+        &f.verifier, &f.writer.pubkey(), &vk, &salt, &expected, ZK_RECEIPT_TIER,
+        &proved.proof_bytes, tail, 1,
+    )
+    .expect("batch stage plan");
+    let stage = run_packets(
+        svm, &f.verifier, f.writer, &vk, zk_stage_pda(&f.verifier, &f.writer.pubkey(), &salt),
+        packets, ZK_RECEIPT_TIER, proved.proof_bytes.len(), tail, 60,
     );
     let ix = ix_verify_pool5_association(
         &f.program, &f.writer.pubkey(), &stage, &f.pool5, &roots, &f.verifier,
