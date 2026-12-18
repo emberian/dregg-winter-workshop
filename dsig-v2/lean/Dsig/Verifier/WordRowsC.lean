@@ -269,14 +269,19 @@ decreasing_by exact sub_succ_lt h
   sumEq (rd H a) 6 tv fun tr => rowFold sb a tr fun acc k =>
     if termWord H a k == c then acc ⊞ Ops.get t (kb + termOp H a k) else acc
 
-/-- `Σ_{c ≥ c0} refSum c · refCoeff c` over the block's affine codes, added to `acc`; push it. -/
+/-- `Σ_{c ≥ c0} refSum c · refCoeff c` over the block's affine codes, added to `acc`; push it. A
+scratch list of `2 ^ 58` entries or more stops the sum before its next strided sum (one strided
+sum pushes fewer than `2 ^ 40` entries, `WordRowsCSound.strideSum_ext`), so the scratch list stays
+below `2 ^ 59` entries and every token is exact; `receive` refuses such a run. -/
 def blockRefs (t : T) (kb wb wv sb r a tv iv count nRefs oRefs c : UInt64) (acc : H) : T :=
   if h : c < nRefs then
     if rd H (oRefs + 3 * c) == 0 then
-      let t1 := Ops.strideSum (H := H) t (6 + tv) iv wb wv (rd H (oRefs + 3 * c + 1)) (rd H (oRefs + 3 * c + 2))
-        count
-      blockRefs t1 kb wb wv sb r a tv iv count nRefs oRefs (c + 1)
-        (acc ⊞ mulz (top t1) (refCoeff t1 kb sb a tv c))
+      if Ops.len (H := H) t < pow2 58 then
+        let t1 := Ops.strideSum (H := H) t (6 + tv) iv wb wv (rd H (oRefs + 3 * c + 1))
+          (rd H (oRefs + 3 * c + 2)) count
+        blockRefs t1 kb wb wv sb r a tv iv count nRefs oRefs (c + 1)
+          (acc ⊞ mulz (top t1) (refCoeff t1 kb sb a tv c))
+      else Ops.push t acc
     else blockRefs t kb wb wv sb r a tv iv count nRefs oRefs (c + 1) acc
   else Ops.push t acc
 termination_by (nRefs - c).toNat
@@ -584,7 +589,8 @@ With `n = 6 + rv` (`rv` the row variables, `wv` the word variables, `lv` the lan
   `1, γ, γ²`, runs `6 + wv` rounds of degree two (message `2`, each `[c0, c2]`, `roundNext`), whose
   challenges are `ρ = (ρ_j, ρ_w)`;
 * receives the segment's value `v` (message `3`) and checks `f_inner + v · W(r, ρ) = 0`, the step
-  weight `weightAt` at `r ‖ ρ` and the sides `1, γ, γ²`.
+  weight `weightAt` at `r ‖ ρ` and the sides `1, γ, γ²`; a scratch list of `2 ^ 58` entries or
+  more after the step weight (whose strided sums stop there, `blockRefs`) fails the evaluation.
 
 It ends by pushing `v`; the segment's claim is `(ρ ‖ r_l, v)`: the lanes are folded at the outer
 point (`Σ_l eq(r_l, l) = 1`, so the inner rounds and both weights are those of one lane). The
@@ -797,7 +803,8 @@ def receive (t : T) : T :=
   let t10 := RecvOps.recv (H := H) t9 3 1
   let v : H := Ops.get t10 vB
   let t11 := weightAt (H := Focus H N n (2 * N + 1) (n + 6 + wv) (2 * N) 3) t10 rv wv
-  let t12 := RecvOps.assertZero t11 (Ops.get t11 (vB - 1) ⊞ v ⊠ top (H := H) t11)
+  let t12 := RecvOps.assertZero t11
+    (if Ops.len (H := H) t11 < pow2 58 then Ops.get t11 (vB - 1) ⊞ v ⊠ top (H := H) t11 else one)
   Ops.push t12 v
 
 end recv
