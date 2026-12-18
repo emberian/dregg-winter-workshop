@@ -21,7 +21,12 @@ import Dreggference.Evm.SymPath
 * call data record words, `nc`: the call data's 32 bytes from that base plus `o`;
 * entry memory record addresses, `nm`: for each memory word the path reads from a segment's entry
   memory (`Mem.entry`, `plan.mems`), its address, a multiple of 32 (`PathSpec.nmb`);
-* entry memory record words, `nm`: the entry memory's 32 bytes from that address.
+* entry memory record words, `nm`: the entry memory's 32 bytes from that address;
+* range requests, `nr` (`plan.reqs`): for each `Expr.keccakR h x l`, its offset word, then (`nr`
+  words on) its length word, then (`2 nr` on) its answer, Keccak-256 of the memory `h`'s bytes over
+  that offset and length. The circuit checks the offset and length words against the expressions
+  and uses the answer as the expression's value; the receiver discharges the answer outside the
+  circuit (`ReqsHold`: the frame's table shows the range's words, a Keccak sponge hashes them).
 
 So record `j` is (key, word at entry, word after the path) at words `nb + j`, `nb + nl + j` and
 `nb + 2 nl + outs.length + j`: one record per touched key, which is the form the block's
@@ -72,6 +77,9 @@ structure Plan where
   the memory read (a segment's entry memory, or that memory after some of its writes), the
   address's base expression (none for base zero) and displacement. -/
   mems : List (Mem × Option Expr × Nat) := []
+  /-- The range requests: Keccak-256 of the memory over an offset and a length expression
+  (`Expr.keccakR`), each published as its offset, length and answer words. -/
+  reqs : List (Mem × Expr × Expr) := []
   deriving DecidableEq
 
 /-- `l` with `x` appended unless it is there (pointer equality first). -/
@@ -85,6 +93,10 @@ def addCd (l : List (Expr × Nat)) (x : Expr × Nat) : List (Expr × Nat) :=
 def addMem (l : List (Mem × Option Expr × Nat)) (x : Mem × Option Expr × Nat) :
     List (Mem × Option Expr × Nat) :=
   if l.any (fun p => p.1.beqP x.1 && optBeqP p.2.1 x.2.1 && p.2.2 == x.2.2) then l else l ++ [x]
+
+/-- `l` with the request `x` appended unless it is there. -/
+def addReq (l : List (Mem × Expr × Expr)) (x : Mem × Expr × Expr) : List (Mem × Expr × Expr) :=
+  if l.any (fun p => p.1.beqP x.1 && p.2.1.beqP x.2.1 && p.2.2.beqP x.2.2) then l else l ++ [x]
 
 /-- A memory access's base: a literal as a displacement over base zero, any other word as the base
 (`memBase`). -/
@@ -139,7 +151,9 @@ def Expr.planS (dfd : List Nat) (rec : Bool) (e : Expr) (st : Plan × List Expr)
   | .word d => match d with
     | .rd _ _ 32 .nil => ({ st.1 with base := addP st.1.base e }, e :: st.2)
     | _ => d.planS dfd rec (st.1, e :: st.2)
-  | .keccakR _ _ _ => (st.1, e :: st.2)
+  | .keccakR h x l =>
+    let st' := l.planS dfd rec (x.planS dfd rec (st.1, e :: st.2))
+    ({ st'.1 with reqs := addReq st'.1.reqs (h, x, l) }, st'.2)
 def Data.planS (dfd : List Nat) (rec : Bool) : Data → Plan × List Expr → Plan × List Expr
   | .nil, st => st
   | .cons x xs, st => xs.planS dfd rec (x.planS dfd rec st)
@@ -237,6 +251,12 @@ def mkMems (pub : List WWord) (ks vs : Nat) :
     List (Mem × Option Expr × Nat) → List ((Mem × Option Expr × Nat) × List SlabLin × List SlabLin)
   | [] => []
   | x :: rest => (x, chunk pub ks, chunk pub vs) :: mkMems pub (ks + 1) (vs + 1) rest
+
+/-- Range request entries: the request, offset chunk, length chunk, answer chunk. -/
+def mkReqs (pub : List WWord) (os ls as : Nat) :
+    List (Mem × Expr × Expr) → List ((Mem × Expr × Expr) × List SlabLin × List SlabLin × List SlabLin)
+  | [] => []
+  | x :: rest => (x, chunk pub os, chunk pub ls, chunk pub as) :: mkReqs pub (os + 1) (ls + 1) (as + 1) rest
 
 /-- Call data record entries: base and offset, base chunk, word chunk. -/
 def mkCds (pub : List WWord) (ks vs : Nat) :
@@ -359,7 +379,7 @@ theorem PathSpec.bstg_lt (P : PathSpec) {j s : Nat} (h : P.bstg[j]? = some s) : 
 
 def PathSpec.size (P : PathSpec) : Nat :=
   4 * (P.plan.base.length + 2 * P.plan.loads.length + P.outs.length + P.fins.length +
-    2 * P.plan.cds.length + 2 * P.plan.mems.length)
+    2 * P.plan.cds.length + 2 * P.plan.mems.length + 3 * P.plan.reqs.length)
 
 def PathSpec.nb (P : PathSpec) : Nat := P.plan.base.length
 def PathSpec.nl (P : PathSpec) : Nat := P.plan.loads.length
@@ -371,11 +391,16 @@ def PathSpec.ncb (P : PathSpec) : Nat := P.nf + P.fins.length
 def PathSpec.nm (P : PathSpec) : Nat := P.plan.mems.length
 /-- The first word of the entry memory record addresses. -/
 def PathSpec.nmb (P : PathSpec) : Nat := P.ncb + 2 * P.nc
+def PathSpec.nr (P : PathSpec) : Nat := P.plan.reqs.length
+/-- The first word of the request offsets; the lengths follow at `nrb + nr`, the answers at
+`nrb + 2 nr`. -/
+def PathSpec.nrb (P : PathSpec) : Nat := P.nmb + 2 * P.nm
 
 /-- The records the circuit reads against, at their public words `pub`. -/
 def PathSpec.loadsOf (P : PathSpec) (pub : List WWord) : Loads :=
   { st := mkLoads pub P.nb (P.nb + P.nl) P.plan.loads, cd := mkCds pub P.ncb (P.ncb + P.nc) P.plan.cds,
-    mem := mkMems pub P.nmb (P.nmb + P.nm) P.plan.mems }
+    mem := mkMems pub P.nmb (P.nmb + P.nm) P.plan.mems,
+    req := mkReqs pub P.nrb (P.nrb + P.nr) (P.nrb + 2 * P.nr) P.plan.reqs }
 
 /-- The bases and outputs of stage `s`, through the memo, reading only the memory records of
 memories at most `s` writes over their root; then the later stages. -/
@@ -584,6 +609,17 @@ theorem mem_mkCds {pub : List WWord} : ∀ {ks vs : Nat} {ls : List (Expr × Nat
     · obtain ⟨j, hj, hk, hv⟩ := mem_mkCds h
       exact ⟨j + 1, hj, by rw [hk]; congr 1; omega, by rw [hv]; congr 1; omega⟩
 
+theorem mem_mkReqs {pub : List WWord} : ∀ {os ls as : Nat} {rs : List (Mem × Expr × Expr)}
+    {x : Mem × Expr × Expr} {oc lc ac : List SlabLin}, (x, oc, lc, ac) ∈ mkReqs pub os ls as rs →
+      ∃ j, rs[j]? = some x ∧ oc = chunk pub (os + j) ∧ lc = chunk pub (ls + j) ∧ ac = chunk pub (as + j)
+  | _, _, _, [], _, _, _, _, h => by cases h
+  | os, ls, as, y :: rs, x, oc, lc, ac, h => by
+    simp only [mkReqs, List.mem_cons, Prod.mk.injEq] at h
+    rcases h with ⟨rfl, rfl, rfl, rfl⟩ | h
+    · exact ⟨0, rfl, by simp, by simp, by simp⟩
+    · obtain ⟨j, hj, h1, h2, h3⟩ := mem_mkReqs h
+      exact ⟨j + 1, hj, by rw [h1]; congr 1; omega, by rw [h2]; congr 1; omega, by rw [h3]; congr 1; omega⟩
+
 /-- What the published words claim about an environment: the atoms are the published atom
 words, storage holds each published read word at its published key, and each guard-defined
 observation is its definition's value. -/
@@ -600,6 +636,10 @@ structure PathHyp (w : Nat → BitVec 64) (env : Env) (P : PathSpec) (pub : List
   address (the circuit reads records only at such addresses). -/
   mems : ∀ x kc vc, (x, kc, vc) ∈ mkMems pub P.nmb (P.nmb + P.nm) P.plan.mems →
     linsVal w kc % 32 = 0 → linsVal w vc = (memWord env x.1 (linsVal w kc)).toNat
+  /-- Each published request answer is Keccak-256 of its memory's bytes over its published offset
+  and length. -/
+  reqs : ∀ x oc lc ac, (x, oc, lc, ac) ∈ mkReqs pub P.nrb (P.nrb + P.nr) (P.nrb + 2 * P.nr) P.plan.reqs →
+    linsVal w ac = (Bytes.keccak (memBytes env x.1 (linsVal w oc) (linsVal w lc))).toNat
 
 /-- What the circuit then guarantees: the path's checked conditions hold, each published key is
 the key the path reads, and each published output is the path's value. -/
@@ -622,10 +662,12 @@ structure PathHypTo (w : Nat → BitVec 64) (env : Env) (P : PathSpec) (pub : Li
     (Bytes.toU256 (env.ctx.calldata.sliceD (linsVal w kc + o) 32 0)).toNat = linsVal w vc
   mems : ∀ x kc vc, (x, kc, vc) ∈ mkMems pub P.nmb (P.nmb + P.nm) P.plan.mems → x.1.depth ≤ T →
     linsVal w kc % 32 = 0 → linsVal w vc = (memWord env x.1 (linsVal w kc)).toNat
+  reqs : ∀ x oc lc ac, (x, oc, lc, ac) ∈ mkReqs pub P.nrb (P.nrb + P.nr) (P.nrb + 2 * P.nr) P.plan.reqs →
+    x.1.depth ≤ T → linsVal w ac = (Bytes.keccak (memBytes env x.1 (linsVal w oc) (linsVal w lc))).toNat
 
 theorem PathHyp.to {w : Nat → BitVec 64} {env : Env} {P : PathSpec} {pub : List WWord}
     (h : PathHyp w env P pub) (T : Nat) : PathHypTo w env P pub T :=
-  ⟨h.atoms, h.reads, h.defs, h.cds, fun x kc vc hm _ => h.mems x kc vc hm⟩
+  ⟨h.atoms, h.reads, h.defs, h.cds, fun x kc vc hm _ => h.mems x kc vc hm, fun x oc lc ac hm _ => h.reqs x oc lc ac hm⟩
 
 /-- What the circuit guarantees of its staged checks when the memory records of memories at most
 `T` writes over their root are right: every base and output of stage at most `T` is right. -/
@@ -651,12 +693,13 @@ to `T`. -/
 theorem loadsHoldTo (w : Nat → BitVec 64) (P : PathSpec) (pub : List WWord) (hlen : pub.length = P.size)
     (env : Env) (T : Nat) (hyp : PathHypTo w env P pub T) :
     LoadsHold w env ((P.loadsOf pub).upTo T) := by
-  have hsize : P.size = 4 * (P.nb + 2 * P.nl + P.outs.length + P.fins.length + 2 * P.nc + 2 * P.nm) := rfl
+  have hsize : P.size = 4 * (P.nb + 2 * P.nl + P.outs.length + P.fins.length + 2 * P.nc + 2 * P.nm + 3 * P.nr) := rfl
   have hnf : P.nf = P.nb + 2 * P.nl + P.outs.length := rfl
   have hncb : P.ncb = P.nf + P.fins.length := rfl
   have hnmb : P.nmb = P.ncb + 2 * P.nc := rfl
+  have hnrb : P.nrb = P.nmb + 2 * P.nm := rfl
   have hnl : P.nl = P.plan.loads.length := rfl
-  refine ⟨fun k kc vc hm => ?_, fun b o kc vc hm => ?_, fun h be d kc vc hm => ?_⟩
+  refine ⟨fun k kc vc hm => ?_, fun b o kc vc hm => ?_, fun h be d kc vc hm => ?_, fun h x l oc lc ac hm => ?_⟩
   · obtain ⟨j, hj, hkc, hvc, _⟩ := mem_mkLoads hm
     refine ⟨by rw [hkc]; apply chunk_length; rw [hlen, hsize]; omega,
       by rw [hvc]; apply chunk_length; rw [hlen, hsize]; omega, hyp.reads k kc vc hm⟩
@@ -670,10 +713,17 @@ theorem loadsHoldTo (w : Nat → BitVec 64) (P : PathSpec) (pub : List WWord) (h
     have hjl : j < P.nm := (List.getElem?_eq_some_iff.mp hj).1
     refine ⟨by rw [hkc]; apply chunk_length; rw [hlen, hsize]; omega,
       by rw [hvc]; apply chunk_length; rw [hlen, hsize]; omega, hyp.mems (h, be, d) kc vc hm hd⟩
+  · obtain ⟨hm, hd⟩ := List.mem_filter.1 hm
+    simp only [decide_eq_true_eq] at hd
+    obtain ⟨j, hj, hoc, hlc, hac⟩ := mem_mkReqs hm
+    have hjl : j < P.nr := (List.getElem?_eq_some_iff.mp hj).1
+    refine ⟨by rw [hoc]; apply chunk_length; rw [hlen, hsize]; omega,
+      by rw [hlc]; apply chunk_length; rw [hlen, hsize]; omega,
+      by rw [hac]; apply chunk_length; rw [hlen, hsize]; omega, hyp.reqs (h, x, l) oc lc ac hm hd⟩
 
 theorem mkIns_len (pub : List WWord) (P : PathSpec) (hlen : pub.length = P.size) :
     ∀ e c, (e, c) ∈ mkIns pub (P.nb + 2 * P.nl) P.outs → c.length = 4 := by
-  have hsize : P.size = 4 * (P.nb + 2 * P.nl + P.outs.length + P.fins.length + 2 * P.nc + 2 * P.nm) := rfl
+  have hsize : P.size = 4 * (P.nb + 2 * P.nl + P.outs.length + P.fins.length + 2 * P.nc + 2 * P.nm + 3 * P.nr) := rfl
   intro e c hm
   obtain ⟨j, hj, hcj, _⟩ := mem_mkIns hm
   rw [hcj]; apply chunk_length; rw [hlen, hsize]; omega
@@ -740,13 +790,31 @@ theorem lowerPath_bodyH_sound (w : Nat → BitVec 64) (P : PathSpec)
     SlabSound w (pathBodyH P pub) (fun _ => PathConcl w env P pub.words) := by
   have hlen : pub.words.length = P.size := pub.len_eq
   have hL : LoadsHold w env (P.loadsOf pub.words) := by
-    have h := loadsHoldTo w P pub.words hlen env (P.plan.mems.foldl (fun a x => max a x.1.depth) 0) (hyp.to _)
-    have hf : (P.loadsOf pub.words).upTo (P.plan.mems.foldl (fun a x => max a x.1.depth) 0) =
+    have h := loadsHoldTo w P pub.words hlen env
+      (P.plan.reqs.foldl (fun a x => max a x.1.depth) (P.plan.mems.foldl (fun a x => max a x.1.depth) 0)) (hyp.to _)
+    have hmono : ∀ (l : List (Mem × Expr × Expr)) (b : Nat), b ≤ l.foldl (fun a x => max a x.1.depth) b := by
+      intro l; induction l with
+      | nil => intro b; exact Nat.le_refl b
+      | cons z l ih => intro b; exact Nat.le_trans (Nat.le_max_left b _) (ih _)
+    have hf : (P.loadsOf pub.words).upTo
+        (P.plan.reqs.foldl (fun a x => max a x.1.depth) (P.plan.mems.foldl (fun a x => max a x.1.depth) 0)) =
         P.loadsOf pub.words := by
-      refine congrArg (fun l => { P.loadsOf pub.words with mem := l }) (List.filter_eq_self.2 fun x hx => ?_)
-      obtain ⟨j, hj, -, -⟩ := mem_mkMems hx
-      simp only [decide_eq_true_eq]
-      exact le_foldl_max (fun x : Mem × Option Expr × Nat => x.1.depth) _ 0 _ (List.mem_of_getElem? hj)
+      have h1 : (P.loadsOf pub.words).mem.filter (fun p => decide (p.1.1.depth ≤
+          P.plan.reqs.foldl (fun a x => max a x.1.depth) (P.plan.mems.foldl (fun a x => max a x.1.depth) 0))) =
+          (P.loadsOf pub.words).mem := List.filter_eq_self.2 fun x hx => by
+        obtain ⟨j, hj, -, -⟩ := mem_mkMems hx
+        simp only [decide_eq_true_eq]
+        exact Nat.le_trans (le_foldl_max (fun x : Mem × Option Expr × Nat => x.1.depth) _ 0 _ (List.mem_of_getElem? hj))
+          (hmono _ _)
+      have h2 : (P.loadsOf pub.words).req.filter (fun p => decide (p.1.1.depth ≤
+          P.plan.reqs.foldl (fun a x => max a x.1.depth) (P.plan.mems.foldl (fun a x => max a x.1.depth) 0))) =
+          (P.loadsOf pub.words).req := List.filter_eq_self.2 fun x hx => by
+        obtain ⟨j, hj, -, -, -⟩ := mem_mkReqs hx
+        simp only [decide_eq_true_eq]
+        exact le_foldl_max (fun x : Mem × Expr × Expr => x.1.depth) P.plan.reqs
+          (P.plan.mems.foldl (fun a x => max a x.1.depth) 0) x.1 (List.mem_of_getElem? hj)
+      unfold Loads.upTo
+      rw [h1, h2]
     rwa [hf] at h
   unfold pathBodyH
   apply (defsPass_sound w env _ (hL.upTo 0) P.defs { ins := mkIns pub.words 0 P.plan.base } hyp.atoms
@@ -762,7 +830,7 @@ theorem lowerPath_bodyH_sound (w : Nat → BitVec 64) (P : PathSpec)
   intro m3 ⟨houts, hm3, _⟩
   apply (checkOuts_sound w env _ hL m3 hm3 _ ?_).step
   · intro m4 ⟨hkeys, hm4, _⟩
-    have hsize : P.size = 4 * (P.nb + 2 * P.nl + P.outs.length + P.fins.length + 2 * P.nc + 2 * P.nm) := rfl
+    have hsize : P.size = 4 * (P.nb + 2 * P.nl + P.outs.length + P.fins.length + 2 * P.nc + 2 * P.nm + 3 * P.nr) := rfl
     have hnf : P.nf = P.nb + 2 * P.nl + P.outs.length := rfl
     apply (checkOuts_sound w env _ hL m4 hm4 _ ?_).step
     · intro _ ⟨hfins, _, _⟩

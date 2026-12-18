@@ -133,6 +133,11 @@ structure Loads where
   address's form (base expression, or none for base zero, and displacement), and the limbs of the
   published address and word. -/
   mem : List ((Mem × Option Expr × Nat) × List SlabLin × List SlabLin) := []
+  /-- Range requests (`Expr.keccakR`): the memory, the offset and the length expressions, and the
+  limbs of the published offset, length and answer words. The answer is Keccak-256 of the memory's
+  bytes over the published offset and length (`LoadsHold.req`): a public function of a range the
+  frame's table shows, discharged outside the circuit. -/
+  req : List ((Mem × Expr × Expr) × List SlabLin × List SlabLin × List SlabLin) := []
 
 def Loads.find (L : Loads) (k : Expr) : Option (List SlabLin × List SlabLin) :=
   (L.st.find? fun p => p.1.beqP k).map (·.2)
@@ -188,10 +193,28 @@ theorem Loads.findMem_mem {L : Loads} {h : Mem} {be : Option Expr} {d : Nat} {kc
   obtain ⟨⟨rfl, _⟩, _⟩ := hp
   exact ⟨be', d', hm⟩
 
+/-- The range request of memory `h` over the offset `x` and the length `l`. -/
+def Loads.findReq (L : Loads) (h : Mem) (x l : Expr) :
+    Option (List SlabLin × List SlabLin × List SlabLin) :=
+  (L.req.find? fun p => p.1.1.beqP h && p.1.2.1.beqP x && p.1.2.2.beqP l).map (·.2)
+
+theorem Loads.findReq_mem {L : Loads} {h : Mem} {x l : Expr} {oc lc ac : List SlabLin}
+    (hf : L.findReq h x l = some (oc, lc, ac)) : ((h, x, l), oc, lc, ac) ∈ L.req := by
+  unfold Loads.findReq at hf
+  obtain ⟨⟨⟨h', x', l'⟩, oc', lc', ac'⟩, hfd, he⟩ := Option.map_eq_some_iff.mp hf
+  simp only [Prod.mk.injEq] at he
+  obtain ⟨rfl, rfl, rfl⟩ := he
+  have hm := List.mem_of_find?_eq_some hfd
+  have hp := List.find?_some hfd
+  simp only [Bool.and_eq_true, Mem.beqP_eq, Expr.beqP_eq, decide_eq_true_eq] at hp
+  obtain ⟨⟨rfl, rfl⟩, rfl⟩ := hp
+  exact hm
+
 /-- What the published words of `L` claim of `env`: storage at entry holds each published word
 at its published key, each published call data word is the call's 32 bytes from its published
-base plus its offset, and each published memory word at an aligned published address is its
-memory's word there. -/
+base plus its offset, each published memory word at an aligned published address is its
+memory's word there, and each published request answer is Keccak-256 of its memory's bytes over
+the published offset and length. -/
 structure LoadsHold (w : Nat → BitVec 64) (env : Env) (L : Loads) : Prop where
   st : ∀ k kc vc, (k, kc, vc) ∈ L.st → kc.length = 4 ∧ vc.length = 4 ∧
     (env.store (Nat.toU256 (linsVal w kc))).toNat = linsVal w vc
@@ -199,19 +222,26 @@ structure LoadsHold (w : Nat → BitVec 64) (env : Env) (L : Loads) : Prop where
     (Bytes.toU256 (env.ctx.calldata.sliceD (linsVal w kc + o) 32 0)).toNat = linsVal w vc
   mem : ∀ h be d kc vc, ((h, be, d), kc, vc) ∈ L.mem → kc.length = 4 ∧ vc.length = 4 ∧
     (linsVal w kc % 32 = 0 → linsVal w vc = (memWord env h (linsVal w kc)).toNat)
+  req : ∀ h x l oc lc ac, ((h, x, l), oc, lc, ac) ∈ L.req → oc.length = 4 ∧ lc.length = 4 ∧
+    ac.length = 4 ∧ linsVal w ac = (Bytes.keccak (memBytes env h (linsVal w oc) (linsVal w lc))).toNat
 
-/-- `L` with only the memory records of memories at most `T` writes over their root. -/
-def Loads.upTo (L : Loads) (T : Nat) : Loads := { L with mem := L.mem.filter fun p => p.1.1.depth ≤ T }
+/-- `L` with only the memory records and requests of memories at most `T` writes over their root. -/
+def Loads.upTo (L : Loads) (T : Nat) : Loads :=
+  { L with mem := L.mem.filter fun p => p.1.1.depth ≤ T, req := L.req.filter fun p => p.1.1.depth ≤ T }
 
 theorem LoadsHold.upTo {w : Nat → BitVec 64} {env : Env} {L : Loads} (h : LoadsHold w env L) (T : Nat) :
     LoadsHold w env (L.upTo T) :=
-  ⟨h.st, h.cd, fun hm be d kc vc hx => h.mem hm be d kc vc (List.mem_of_mem_filter hx)⟩
+  ⟨h.st, h.cd, fun hm be d kc vc hx => h.mem hm be d kc vc (List.mem_of_mem_filter hx),
+    fun hm x l oc lc ac hx => h.req hm x l oc lc ac (List.mem_of_mem_filter hx)⟩
 
 theorem LoadsHold.upTo_le {w : Nat → BitVec 64} {env : Env} {L : Loads} {S T : Nat}
     (h : LoadsHold w env (L.upTo T)) (hST : S ≤ T) : LoadsHold w env (L.upTo S) := by
-  refine ⟨h.st, h.cd, fun hm be d kc vc hx => h.mem hm be d kc vc ?_⟩
-  obtain ⟨hx, hd⟩ := List.mem_filter.1 hx
-  exact List.mem_filter.2 ⟨hx, by simp only [decide_eq_true_eq] at hd ⊢; omega⟩
+  refine ⟨h.st, h.cd, fun hm be d kc vc hx => h.mem hm be d kc vc ?_,
+    fun hm x l oc lc ac hx => h.req hm x l oc lc ac ?_⟩
+  · obtain ⟨hx, hd⟩ := List.mem_filter.1 hx
+    exact List.mem_filter.2 ⟨hx, by simp only [decide_eq_true_eq] at hd ⊢; omega⟩
+  · obtain ⟨hx, hd⟩ := List.mem_filter.1 hx
+    exact List.mem_filter.2 ⟨hx, by simp only [decide_eq_true_eq] at hd ⊢; omega⟩
 
 /-! ## Words that are `0` or `1` -/
 
@@ -630,6 +660,14 @@ def compileE (L : Loads) (m : Memo) (e : Expr) : SlabM (List SlabLin × Memo) :=
       let m' ← argW L b rb.1 rb.2 o
       match m'.ins.find (.arg b o) with
       | some ls => pure (ls, m')
+      | none => do failW; pure (litLins 0, m)
+    | .keccakR h x l => match L.findReq h x l with
+      | some (oc, lc, ac) => do
+        let rx ← compileE L m x
+        let rl ← compileE L rx.2 l
+        assertLins rx.1 oc
+        assertLins rl.1 lc
+        return (ac, rl.2.add (.keccakR h x l) ac [])
       | none => do failW; pure (litLins 0, m)
     | _ => do failW; pure (litLins 0, m)
 termination_by (sizeOf e, 2)
@@ -1387,7 +1425,21 @@ theorem compileE_sound (w : Nat → BitVec 64) (env : Env) (L : Loads) (hL : Loa
     · next ls hls =>
       exact SlabSound.pure w _ ⟨hm' _ ls (Inputs.find_mem hls), hm', hrb.keys.trans hk'⟩
     · exact (failW_sound w).step fun _ h => h.elim
-  | .env _ | .obs _ | .rdsize _ | .keccakR _ _ _ =>
+  | .keccakR h x l =>
+    rw [compileE.eq_def, hf]
+    dsimp only
+    rcases hk : L.findReq h x l with _ | ⟨oc, lc, ac⟩
+    · exact (failW_sound w).step fun _ h => h.elim
+    · obtain ⟨hol, hll, hal, hans⟩ := hL.req h x l oc lc ac (Loads.findReq_mem hk)
+      apply (compileE_sound w env L hL m hm x).step; intro rx hrx
+      apply (compileE_sound w env L hL rx.2 hrx.memo l).step; intro rl hrl
+      apply (assertLins_sound w rx.1 oc (by rw [hrx.holds.1, hol])).step; intro _ hxo
+      apply (assertLins_sound w rl.1 lc (by rw [hrl.holds.1, hll])).step; intro _ hll'
+      apply SlabSound.pure
+      refine Compiled.node [] hrl.memo (hrx.keys.trans hrl.keys) ⟨hal, ?_⟩
+      rw [hans, ← hxo, ← hll', hrx.holds.2, hrl.holds.2]
+      rfl
+  | .env _ | .obs _ | .rdsize _ =>
     rw [compileE.eq_def, hf]
     exact (failW_sound w).step fun _ h => h.elim
 termination_by (sizeOf e, 2)
@@ -2067,6 +2119,12 @@ theorem compileE_noPub (L : Loads) (m : Memo) (e : Expr) : NoPub (compileE L m e
         split
         · exact NoPub.pure _
         · exact NoPub.bind failW_noPub fun _ => NoPub.pure _
+    · split
+      · exact NoPub.bind (compileE_noPub L m _) fun rx =>
+          NoPub.bind (compileE_noPub L rx.2 _) fun _ =>
+          NoPub.bind (NoPub.of (assertLins_pubIoRev _ _)) fun _ =>
+          NoPub.bind (NoPub.of (assertLins_pubIoRev _ _)) fun _ => NoPub.pure _
+      · exact NoPub.bind failW_noPub fun _ => NoPub.pure _
     · exact NoPub.bind failW_noPub fun _ => NoPub.pure _
 termination_by (sizeOf e, 2)
 decreasing_by

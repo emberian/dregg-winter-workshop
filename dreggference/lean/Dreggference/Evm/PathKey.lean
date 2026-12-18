@@ -329,6 +329,9 @@ structure KeyHyp (P : PathSpec) (pubIo : List (BitVec 64)) (env : Env) : Prop wh
   cds : CdsHold P pubIo env
   /-- Each published entry memory word is the snapshot's word at its published address. -/
   mems : MemsHold P pubIo env
+  /-- Each published range request answer is Keccak-256 of its memory's range at its published
+  offset and length. -/
+  reqs : ReqsHold P pubIo env
 
 /-- **A path template's circuit, against Jaune's run, for every code and every shape.** If a
 witness satisfies `pathKey feats code sh` with public words `pubIo`, the key was built from a
@@ -374,7 +377,7 @@ theorem pathKey_sound {feats : List Feature} {code : ByteArray} {sh : Shape}
     have hvals : pubIo = pub.words.map (·.val w) := hpub
     subst hvals
     obtain ⟨hrun, hconc⟩ := path_run_concl hw p.spec hcs pub.words pub.len_eq hP env hyp.defs
-      hyp.atoms hyp.reads hyp.cds hyp.mems
+      hyp.atoms hyp.reads hyp.cds hyp.mems hyp.reqs
     refine ⟨fun j e hj => ?_, fun s hs hm hst => ?_⟩
     · rw [← linsVal_chunk w pub.words]
       exact hconc.outs e _ (mkIns_of_get hj)
@@ -423,7 +426,7 @@ theorem pathKey_records {feats : List Feature} {code : ByteArray} {sh : Shape}
     have hvals : pubIo = pub.words.map (·.val w) := hpub
     subst hvals
     obtain ⟨_, hconc⟩ := path_run_concl hw p.spec hcs pub.words pub.len_eq hP env hyp.defs
-      hyp.atoms hyp.reads hyp.cds hyp.mems
+      hyp.atoms hyp.reads hyp.cds hyp.mems hyp.reqs
     refine ⟨fun j k hj => ?_, fun j k hj => ?_⟩
     · rw [← linsVal_chunk w pub.words]
       exact hconc.keys k _ _ (mkLoads_of_get (vs := p.spec.nb + p.spec.nl) hj)
