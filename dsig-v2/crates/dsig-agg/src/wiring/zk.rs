@@ -22,12 +22,12 @@ impl Weights {
     ) -> Result<(Self, BinExt), WiringError> {
         let rel = wots_merkle_relation();
         let s = bind_statement(t, rel, calls, instances);
-        let tab = Tables::new(&s, false);
+        let tab = Tables::new(&s);
         let (layout, constant) = analyze(
             rel,
             calls,
             instances,
-            Some((ConstLut::Nibble(&tab.nibble_lut), &tab.eq_hi)),
+            Some((&tab.nibble_lut, &tab.eq_hi)),
         )?;
         Ok((
             Self {
