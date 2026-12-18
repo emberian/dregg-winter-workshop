@@ -50,7 +50,7 @@ def pubWords (P : PathSpec) (env : Env) : List Nat :=
   P.plan.base.map ev ++ keys ++ keys.map (fun k => (env.store (Nat.toU256 k)).toNat) ++ P.outs.map ev ++
     P.fins.map ev ++ P.plan.cds.map (fun (b, _) => ev b) ++ P.plan.cds.map (fun (b, o) => ev (.arg b o)) ++
     P.plan.mems.map (fun (_, bo, d) => memAddr env bo d) ++
-    P.plan.mems.map (fun (b, bo, d) => (memWord env (.entry b) (memAddr env bo d)).toNat)
+    P.plan.mems.map (fun (h, bo, d) => (memWord env h (memAddr env bo d)).toNat)
 
 /-- The environment `keyStmt` reads a frame's path tree in, for a running frame `cr`: `Env.withDefs`
 of the frame's context, entry storage, observations and return data, each definition's value
@@ -79,7 +79,7 @@ def keyHypB (P : PathSpec) (pubV : List (BitVec 64)) (env : Env) : Bool :=
     | none => true) &&
   ((List.range P.nm).all fun j =>
     match P.plan.mems[j]? with
-    | some (b, _, _) => (memWord env (.entry b) (pubNat pubV (P.nmb + j))).toNat == pubNat pubV (P.nmb + P.nm + j)
+    | some (h, _, _) => (memWord env h (pubNat pubV (P.nmb + j))).toNat == pubNat pubV (P.nmb + P.nm + j)
     | none => true)
 
 /-- One frame as a path template. -/

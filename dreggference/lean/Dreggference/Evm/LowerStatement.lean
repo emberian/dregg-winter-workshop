@@ -183,16 +183,17 @@ def recordKeys (t : Tree) (planned : List Expr) : List Expr :=
 its guards define, the conditions it checks, its outputs, its records (`recordKeys`, each with
 the word after the path's writes), and the atoms and entry reads of all of them, each distinct
 node planned once. -/
-def specOf (cs : List (Expr × Bool)) (t : Tree) (bs : List Expr := []) : PathSpec :=
+def specOf (cs : List (Expr × Bool)) (t : Tree) (bs : List Expr := []) (rec : Bool := false)
+    (ostg : List (Option Nat) := []) (bstg : List Nat := []) : PathSpec :=
   let outs := outsOf t
   let sp := splitConds t.bound [] cs
   let dfd := sp.1.map Prod.fst
   let roots := sp.1.map Prod.snd ++ sp.2.map Prod.fst ++ bs ++ outs ++ t.touched
-  let pl := (roots.foldl (fun st e => e.planS dfd st) (({} : Plan), ([] : List Expr))).1
+  let pl := (roots.foldl (fun st e => e.planS dfd rec st) (({} : Plan), ([] : List Expr))).1
   let keys := recordKeys t pl.loads
   { plan := { pl with loads := keys },
     defs := sp.1, conds := sp.2, outs := outs, fins := keys.map fun k => .load t.finalStore k,
-    bases := bs }
+    bases := bs, ostg := ostg, bstg := bstg }
 
 theorem mem_addP {l : List Expr} {x : Expr} (y : Expr) (h : x ∈ l) : x ∈ addP l y := by
   unfold addP; split
@@ -231,8 +232,9 @@ def CondsCover (P : PathSpec) (cs : List (Expr × Bool)) : Prop :=
 theorem CondsCover.of_eq {P : PathSpec} {cs : List (Expr × Bool)} (h : P.conds = cs) :
     CondsCover P cs := fun _ hc _ => h ▸ hc
 
-theorem specOf_cover (cs : List (Expr × Bool)) (t : Tree) (bs : List Expr := []) :
-    CondsCover (specOf cs t bs) cs :=
+theorem specOf_cover (cs : List (Expr × Bool)) (t : Tree) (bs : List Expr := []) (rec : Bool := false)
+    (ostg : List (Option Nat) := []) (bstg : List Nat := []) :
+    CondsCover (specOf cs t bs rec ostg bstg) cs :=
   fun env hc hd => splitConds_cover t.bound env [] cs hc hd
 
 /-- The path of `t` along the branch directions `ds`. -/
@@ -343,16 +345,21 @@ def CdsHold (P : PathSpec) (vs : List (BitVec 64)) (env : Env) : Prop :=
 theorem CdsHold.of_nil {P : PathSpec} (h : P.plan.cds = []) (vs : List (BitVec 64)) (env : Env) :
     CdsHold P vs env := fun j b o hj => by rw [h] at hj; cases hj
 
-/-- Each published entry memory word (`nmb + nm + j`) whose published address (`nmb + j`) is a
-multiple of 32 is the 32 bytes of the record's snapshot (`Env.mem`, a segment's entry memory)
-from that address: the circuit reads its records only at such addresses. What the receiver
-checks of the words against the frame's memory: the read/write table over the frame's memory
-records (`FrameMem.frame_reads`). -/
+/-- Each published memory word (`nmb + nm + j`) whose published address (`nmb + j`) is a multiple
+of 32 is the 32 bytes of the record's memory (a segment's entry memory, `Env.mem`, or that memory
+after some of the segment's writes) from that address: the circuit reads its records only at such
+addresses. What the receiver checks of the words against the frame's memory: the read/write table
+over the frame's memory records (`FrameMem.frame_reads`). -/
 def MemsHold (P : PathSpec) (vs : List (BitVec 64)) (env : Env) : Prop :=
-  ∀ j b be d, P.plan.mems[j]? = some (b, be, d) → pubNat vs (P.nmb + j) % 32 = 0 →
-    (memWord env (.entry b) (pubNat vs (P.nmb + j))).toNat = pubNat vs (P.nmb + P.nm + j)
+  ∀ j h be d, P.plan.mems[j]? = some (h, be, d) → pubNat vs (P.nmb + j) % 32 = 0 →
+    (memWord env h (pubNat vs (P.nmb + j))).toNat = pubNat vs (P.nmb + P.nm + j)
 
-/-- A plan without entry memory records asks nothing of the memory. -/
+/-- `MemsHold` for the records of memories at most `T` writes over their root. -/
+def MemsHoldTo (P : PathSpec) (vs : List (BitVec 64)) (env : Env) (T : Nat) : Prop :=
+  ∀ j h be d, P.plan.mems[j]? = some (h, be, d) → h.depth ≤ T → pubNat vs (P.nmb + j) % 32 = 0 →
+    (memWord env h (pubNat vs (P.nmb + j))).toNat = pubNat vs (P.nmb + P.nm + j)
+
+/-- A plan without memory records asks nothing of the memory. -/
 theorem MemsHold.of_nil {P : PathSpec} (h : P.plan.mems = []) (vs : List (BitVec 64)) (env : Env) :
     MemsHold P vs env := fun j b be d hj => by rw [h] at hj; cases hj
 
@@ -395,6 +402,39 @@ theorem path_run_concl {t : Tree} {ds : List Bool} {cs : List (Expr × Bool)} {t
   have hrun : ∀ e0, t.run env e0 = t'.run env e0 :=
     walk_run env t ds cs t' hw (hcs env hc.conds hdefs)
   exact ⟨hrun, hc⟩
+
+/-- **The staged checks of a path circuit.** As `path_run_concl`, from the published words with the
+memory records only of memories at most `T` writes over their root (`MemsHoldTo`): every base and
+output of stage at most `T` is right. -/
+theorem path_staged (P : PathSpec) {w : Nat → BitVec 64} (pub : List WWord) (hlen : pub.length = P.size)
+    (hP : ∀ env T, PathHypTo w env P pub T → StagedConcl w env P pub T) (env : Env) (T : Nat)
+    (hdefs : DefsHold env P.defs)
+    (hatoms : ∀ j e, P.plan.base[j]? = some e → pubNat (pub.map (·.val w)) j = (e.eval env).toNat)
+    (hreads : ∀ j, j < P.nl → (env.store (Nat.toU256 (pubNat (pub.map (·.val w)) (P.nb + j)))).toNat =
+      pubNat (pub.map (·.val w)) (P.nb + P.nl + j))
+    (hcds : CdsHold P (pub.map (·.val w)) env) (hmems : MemsHoldTo P (pub.map (·.val w)) env T) :
+    StagedConcl w env P pub T := by
+  have hsize : P.size =
+      4 * (P.plan.base.length + 2 * P.plan.loads.length + P.outs.length + P.fins.length +
+        2 * P.plan.cds.length + 2 * P.plan.mems.length) := rfl
+  have hch : ∀ i, linsVal w (chunk pub i) = pubNat (pub.map (·.val w)) i := linsVal_chunk w pub
+  refine hP env T ⟨fun e' c hm => ?_, fun k kc vc hm => ?_, hdefs, fun b o kc vc hm => ?_, fun x kc vc hm hd => ?_⟩
+  · obtain ⟨j, hj, rfl⟩ := mkIns_get hm
+    have hjl : j < P.plan.base.length := (List.getElem?_eq_some_iff.mp hj).1
+    refine ⟨chunk_length _ _ (by rw [hlen, hsize]; omega), ?_⟩
+    rw [hch, Nat.zero_add]
+    exact hatoms j e' hj
+  · obtain ⟨j, hj, rfl, rfl⟩ := mkLoads_get hm
+    have hjl : j < P.plan.loads.length := (List.getElem?_eq_some_iff.mp hj).1
+    rw [hch, hch]
+    exact hreads j hjl
+  · obtain ⟨j, hj, rfl, rfl⟩ := mem_mkCds hm
+    rw [hch, hch]
+    exact hcds j b o hj
+  · obtain ⟨j, hj, rfl, rfl⟩ := mem_mkMems hm
+    obtain ⟨b, be, d⟩ := x
+    rw [hch, hch]
+    exact fun ha => (hmems j b be d hj hd ha).symm
 
 /-- **What a path circuit's conclusion says about the run.** The words `pub` of a path circuit
 (`lowerPath`, or the same body inside a larger circuit), with values `vs`: if for every

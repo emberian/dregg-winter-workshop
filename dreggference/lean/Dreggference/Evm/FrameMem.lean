@@ -3,32 +3,34 @@ import Dsig.Piop.MemCheck
 import Dsig.Tactics.StdAxioms
 
 /-!
-# A frame's memory as a read/write table over its segments' records
+# A frame's memory as a read/write table over its accesses
 
-A frame run as basic-block segments hands its memory from segment to segment. Each segment
-publishes two kinds of memory records, keyed by an aligned word address (a multiple of 32):
+A frame run as basic-block segments publishes every memory access as a record of one read/write
+table (`Dsig.Piop.MemCheck`), keyed by an aligned word address (a multiple of 32) through an
+injective `key` (a block's table keys `(frame, address)`), at times in program order:
 
-* its **entry reads**: the words of its entry memory it reads, (address, word);
-* its **cut writes**: the words it wrote, each with its final value at the cut, (address, word).
+* a **read** (address, word): an access that writes back what it read;
+* a **write** (address, word read, final word): the word read is the table's own witness, the
+  final word the segment's.
 
-The receiver puts them in one read/write table (`Dsig.Piop.MemCheck`, accesses at times in program
-order): segment `i`'s reads are operation `2 i`, its writes operation `2 i + 1` (`frameOps`). A read
-is an access that writes back what it read; a write reads the word it replaces (a word of the
-table's own witness) and writes the final word.
+The accesses come in **steps** (`Step`), each its reads then its writes, at the next two times
+(`frameOps`, `accs`): a segment's reads of one memory are a step each (two reads at one time of one
+key would be no table, so reads whose addresses may be equal take separate times), and each of its
+writes is a step (its aligned words are distinct). A step carries the frame's memory before it
+(`E`) and after it (`C`). A span lane or a view from another frame is more steps, in time order.
 
 **The table's initial entries for a frame.** Memory is zero at frame entry. A key the initial
 memory lacks can never be accessed (`Valid` chains every accessed key from its initial entry), so
 the initial memory lists a zero entry for every word the frame accesses (the table-supplied zero
-cells of `SlabMemory.zeroEntry`); a word the frame never accesses has no entry. `frame_reads` asks
-exactly this: each of the frame's keys has no initial entry, or the entry zero (`hinit`).
+cells of `SlabMemory.zeroEntry`); a word the frame never accesses has no entry (`hinit`).
 
-**The theorem** (`frame_reads`): with the snapshots of the segments' entry memories `E i` (word by
-aligned address) and their memories at the cut `C i`, if the frame's first snapshot is zero, each
-hand-off passes the cut memory on (`E (i + 1) = C i`), and each segment whose aligned entry reads are
-right publishes its cut writes right (aligned, the cut memory's word) and leaves every word it does
-not publish as it found it, then a valid table makes every segment's aligned entry reads right.
-The induction runs over segments: a segment's writes are only trusted once its reads are known
-right, which is the order of the segment circuits' own guarantee.
+**The theorem** (`frame_reads`): if the steps' obligations hold from the zero memory (`Obl`: each
+step's memory before it is the memory the steps before it leave, and its writes are right, aligned
+with its memory after it, which elsewhere is its memory before it, whenever its own and every
+earlier step's reads are right), a valid table makes every step's aligned reads right. The
+induction runs over steps in time order (`obl_run`), so a write is trusted only once the reads
+before it are known right, which is the order of a segment circuit's own guarantee
+(`Seg.segKey_staged`).
 
 `chain_of_valid` is the table fact underneath, for any keys and values: per key, `Valid` over
 accesses in operation order is one chain through the operations (each record of the key reads the
@@ -170,35 +172,69 @@ theorem chain_of_valid {init : List (K × V)} {fin : List (K × V)} {t0 : Nat}
   rw [hLeq] at hch
   exact chain_of_vchain k t0 ops _ 0 _ hch
 
-/-! ## A frame's segments -/
+/-! ## A frame's steps -/
 
-/-- Segment records as values: the entry reads (address, word) and the cut writes (address, the
-word the table reads before the write, the final word). -/
-abbrev SegRecs (V : Type) := List (Nat × V) × List (Nat × V × V)
+/-- One step of a frame's accesses: its reads (address, word), then its writes (address, the word
+the table reads before the write, the final word); and the frame's memory before it (`E`) and after
+it (`C`), word by aligned address. -/
+structure Step (V : Type) where
+  reads : List (Nat × V)
+  writes : List (Nat × V × V)
+  E : Nat → V
+  C : Nat → V
 
-/-- A segment's two operations: its entry reads, then its cut writes, keyed by `key`. -/
-def segOps (key : Nat → K) (s : SegRecs V) : List (List (Rec K V)) :=
-  [s.1.map fun r => (key r.1, r.2, none), s.2.map fun r => (key r.1, r.2.1, some r.2.2)]
+/-- A step's two operations: its reads, then its writes, keyed by `key`. -/
+def stepOps (key : Nat → K) (s : Step V) : List (List (Rec K V)) :=
+  [s.reads.map fun r => (key r.1, r.2, none), s.writes.map fun r => (key r.1, r.2.1, some r.2.2)]
 
-/-- **A frame's operations**: each segment's reads, then its writes, in program order. -/
-def frameOps (key : Nat → K) (segs : List (SegRecs V)) : List (List (Rec K V)) :=
-  segs.flatMap (segOps key)
+/-- **A frame's operations**: each step's reads, then its writes, in time order. -/
+def frameOps (key : Nat → K) (steps : List (Step V)) : List (List (Rec K V)) :=
+  steps.flatMap (stepOps key)
 
-theorem frameOps_take_drop (key : Nat → K) (segs : List (SegRecs V)) (i : Nat) :
-    frameOps key segs = frameOps key (segs.take i) ++ frameOps key (segs.drop i) := by
-  unfold frameOps
-  rw [← List.flatMap_append, List.take_append_drop]
+/-- A step's aligned reads are its memory's words. -/
+def ReadsOk (s : Step V) : Prop := ∀ A v, (A, v) ∈ s.reads → A % 32 = 0 → s.E A = v
 
-theorem frameOps_take_succ (key : Nat → K) (segs : List (SegRecs V)) (i : Nat) (hi : i < segs.length) :
-    frameOps key (segs.take (i + 1)) = frameOps key (segs.take i) ++ segOps key segs[i] := by
-  unfold frameOps
-  rw [List.take_add_one, List.getElem?_eq_getElem hi, Option.toList_some, List.flatMap_append,
-    List.flatMap_singleton]
+/-- A step's writes are at aligned addresses with its memory after it, which elsewhere is its
+memory before it. -/
+def WritesOk (s : Step V) : Prop :=
+  (∀ A r v, (A, r, v) ∈ s.writes → A % 32 = 0 ∧ s.C A = v) ∧
+  (∀ A, A % 32 = 0 → (∀ r v, (A, r, v) ∉ s.writes) → s.C A = s.E A)
 
-theorem frameOps_drop (key : Nat → K) (segs : List (SegRecs V)) (i : Nat) (hi : i < segs.length) :
-    frameOps key (segs.drop i) = segOps key segs[i] ++ frameOps key (segs.drop (i + 1)) := by
-  unfold frameOps
-  rw [List.drop_eq_getElem_cons hi, List.flatMap_cons]
+/-- **The obligations of steps** from the memory `M`, given `pre`: each step's memory before it is the
+memory the steps before it leave, and its writes are right when `pre`, the earlier steps' reads and
+its own are right. -/
+def Obl (pre : Prop) (M : Nat → V) : List (Step V) → Prop
+  | [] => True
+  | s :: l => (∀ A, A % 32 = 0 → s.E A = M A) ∧ (pre → ReadsOk s → WritesOk s) ∧ Obl (pre ∧ ReadsOk s) s.C l
+
+/-- The memory after steps from `M`. -/
+def lastC (M : Nat → V) : List (Step V) → Nat → V
+  | [] => M
+  | s :: l => lastC s.C l
+
+theorem Obl.mono {pre pre' : Prop} (hp : pre' → pre) : ∀ {M : Nat → V} {l : List (Step V)},
+    Obl pre M l → Obl pre' M l
+  | _, [], _ => trivial
+  | _, _ :: _, ⟨h1, h2, h3⟩ =>
+    ⟨h1, fun h => h2 (hp h), Obl.mono (fun h => ⟨hp h.1, h.2⟩) h3⟩
+
+theorem Obl.congr {pre : Prop} {M M' : Nat → V} (hM : ∀ A, A % 32 = 0 → M' A = M A) :
+    ∀ {l : List (Step V)}, Obl pre M l → Obl pre M' l
+  | [], _ => trivial
+  | _ :: _, ⟨h1, h2, h3⟩ => ⟨fun A hA => (h1 A hA).trans (hM A hA).symm, h2, h3⟩
+
+theorem Obl.append {pre : Prop} : ∀ {M : Nat → V} {l1 l2 : List (Step V)}, Obl pre M l1 →
+    Obl (pre ∧ ∀ s ∈ l1, ReadsOk s) (lastC M l1) l2 → Obl pre M (l1 ++ l2)
+  | _, [], _, _, h2 => h2.mono fun h => ⟨h, fun _ h' => by cases h'⟩
+  | _, s :: l1, _, ⟨h1, h2, h3⟩, h4 => by
+    refine ⟨h1, h2, Obl.append (pre := pre ∧ ReadsOk s) h3 (h4.mono fun ⟨⟨hp, hr⟩, hl⟩ => ⟨hp, fun t ht => ?_⟩)⟩
+    rcases List.mem_cons.1 ht with rfl | ht
+    · exact hr
+    · exact hl t ht
+
+theorem lastC_append (M : Nat → V) : ∀ (l1 l2 : List (Step V)), lastC M (l1 ++ l2) = lastC (lastC M l1) l2
+  | [], _ => rfl
+  | s :: l1, l2 => lastC_append s.C l1 l2
 
 theorem filter_reads (key : Nat → K) (A : Nat) (rs : List (Nat × V)) :
     ((rs.map fun r => (key r.1, r.2, (none : Option V))).filter (·.1 = key A)).head?.bind (·.2.2) = none := by
@@ -210,93 +246,80 @@ theorem filter_reads (key : Nat → K) (A : Nat) (rs : List (Nat × V)) :
     obtain ⟨y, -, rfl⟩ := List.mem_map.1 hm1
     rfl
 
-/-- **The words of a frame's memory from its table.** For a frame of segments with records `segs`
-(keyed into the table by the injective `key`) whose entry snapshots are `E i` and cut memories
-`C i` (words by aligned address): if
-* the table is valid over the frame's operations at times from `t0`, other accesses using other
-  keys (`hv`, `hother`), and the frame's keys have zero initial entries or none (`hinit`);
-* the first snapshot is zero at every aligned word (`hE0`);
-* each hand-off gives the next snapshot the cut memory (`hand`);
-* each segment whose aligned entry reads are its snapshot's words publishes its cut writes at
-  aligned addresses with the cut memory's words, and its cut memory is its snapshot at every
-  aligned word it publishes no write of (`hseg`);
-then every aligned entry read of every segment is its snapshot's word.
+/-- **The steps run through the table.** From current words `c` (per aligned address, absent or the
+memory `M`'s word), steps whose obligations hold, with each key one chain through their operations:
+every step's aligned reads are its memory's words. -/
+theorem obl_run (key : Nat → K) (hkey : Function.Injective key) :
+    ∀ (l : List (Step V)) (pre : Prop) (M : Nat → V) (c : Nat → Option V), pre →
+      (∀ A, Chain (key A) (c A) (frameOps key l)) →
+      (∀ A, A % 32 = 0 → c A = none ∨ c A = some (M A)) → Obl pre M l → ∀ s ∈ l, ReadsOk s
+  | [], _, _, _, _, _, _, _, _, h => by cases h
+  | s :: l, pre, M, c, hp, hch, hinv, ⟨hE, hW, hO⟩, t, ht => by
+    have hch' : ∀ A, Chain (key A) (c A) (stepOps key s) ∧
+        Chain (key A) (cur (key A) (c A) (stepOps key s)) (frameOps key l) := fun A => by
+      have := hch A
+      rwa [show frameOps key (s :: l) = stepOps key s ++ frameOps key l from rfl, chain_append] at this
+    have hrd : ReadsOk s := by
+      intro A v hAv hA
+      have h1 := (hch' A).1.1 (key A, v, none) (List.mem_map.2 ⟨(A, v), hAv, rfl⟩) rfl
+      rcases hinv A hA with h2 | h2
+      · rw [h2] at h1; cases h1
+      · rw [h2] at h1; rw [hE A hA]; exact Option.some.inj h1
+    have hw := hW hp hrd
+    rcases List.mem_cons.1 ht with rfl | ht
+    · exact hrd
+    refine obl_run key hkey l (pre ∧ ReadsOk s) s.C (fun A => cur (key A) (c A) (stepOps key s))
+      ⟨hp, hrd⟩ (fun A => (hch' A).2) (fun A hA => ?_) hO t ht
+    have hc : cur (key A) (c A) (stepOps key s) = step (key A) (step (key A) (c A)
+        (s.reads.map fun r => (key r.1, r.2, none))) (s.writes.map fun r => (key r.1, r.2.1, some r.2.2)) := rfl
+    have hr : step (key A) (c A) (s.reads.map fun r => (key r.1, r.2, none)) = c A := by
+      unfold step; rw [filter_reads key A]; rfl
+    rw [hr] at hc
+    rw [hc]
+    cases hf : ((s.writes.map fun r => (key r.1, r.2.1, some r.2.2)).filter (·.1 = key A)).head? with
+    | none =>
+      have hno : ∀ r v, (A, r, v) ∉ s.writes := by
+        intro r v hm
+        have : (key A, r, some v) ∈ (s.writes.map fun r => (key r.1, r.2.1, some r.2.2)).filter (·.1 = key A) :=
+          List.mem_filter.2 ⟨List.mem_map.2 ⟨(A, r, v), hm, rfl⟩, by simp⟩
+        rw [List.head?_eq_none_iff] at hf
+        rw [hf] at this; cases this
+      unfold step; rw [hf]
+      simp only [Option.bind_none, Option.none_or]
+      rw [hw.2 A hA hno, hE A hA]
+      exact hinv A hA
+    | some x =>
+      have hm := List.mem_of_mem_head? hf
+      obtain ⟨hm1, hm2⟩ := List.mem_filter.1 hm
+      obtain ⟨⟨A', r, v⟩, hmem, rfl⟩ := List.mem_map.1 hm1
+      have hA' : A' = A := hkey (by simpa using hm2)
+      subst hA'
+      right
+      unfold step; rw [hf]
+      simp only [Option.bind_some, Option.some_or]
+      rw [(hw.1 A' r v hmem).2]
+
+/-- **The words of a frame's memory from its table.** For a frame's accesses as steps (keyed into the
+table by the injective `key`): if the table is valid over the steps' operations at times from `t0`,
+other accesses using other keys (`hv`, `hother`), the frame's keys have zero initial entries or none
+(`hinit`), and the steps' obligations hold from the zero memory (`hobl`: each step's memory before
+it is the memory the steps before it leave, and its writes are right when its own and the earlier
+steps' reads are), then every aligned read of every step is its memory's word.
 
 Who discharges the hypotheses: `hv` the table's proof (`SlabMemory.MemLayout.holds_of_sat`),
-`hother` the frame index in its keys, `hinit` the table's zero cells; `hE0` the frame's entry
-(empty memory); `hand` the chain's links (`SegChain.Link.mem`); `hseg` each segment's circuit
-(its write records and the template's memory, `Seg.segKey_mem`). -/
+`hother` the frame index in its keys, `hinit` the table's zero cells; `hobl` the frame's segment
+instances (`Seg.chain_mems`: each instance's circuit for its writes, the chain's links for the memory
+handed from instance to instance). -/
 theorem frame_reads (key : Nat → K) (hkey : Function.Injective key) (z : V)
-    (segs : List (SegRecs V)) (E C : Nat → Nat → V)
-    {init fin : List (K × V)} {t0 : Nat} {other : List (Access K V)}
-    (hv : Valid init (accs t0 (frameOps key segs) ++ other) fin)
+    (steps : List (Step V)) {init fin : List (K × V)} {t0 : Nat} {other : List (Access K V)}
+    (hv : Valid init (accs t0 (frameOps key steps) ++ other) fin)
     (hother : ∀ a ∈ other, ∀ A, a.key ≠ key A)
     (hinit : ∀ A, lookup init (key A) = none ∨ lookup init (key A) = some z)
-    (hE0 : ∀ A, A % 32 = 0 → E 0 A = z)
-    (hand : ∀ i, i + 1 < segs.length → ∀ A, A % 32 = 0 → E (i + 1) A = C i A)
-    (hseg : ∀ i (hi : i < segs.length), (∀ A v, (A, v) ∈ segs[i].1 → A % 32 = 0 → E i A = v) →
-      (∀ A r v, (A, r, v) ∈ segs[i].2 → A % 32 = 0 ∧ C i A = v) ∧
-      (∀ A, A % 32 = 0 → (∀ r v, (A, r, v) ∉ segs[i].2) → C i A = E i A)) :
-    ∀ i (hi : i < segs.length), ∀ A v, (A, v) ∈ segs[i].1 → A % 32 = 0 → E i A = v := by
-  have hch : ∀ A, Chain (key A) (lookup init (key A)) (frameOps key segs) :=
-    fun A => chain_of_valid hv fun a ha => hother a ha A
-  -- The current word of each aligned key before segment `i` is absent or its snapshot's word.
-  let c : Nat → Nat → Option V := fun i A => cur (key A) (lookup init (key A)) (frameOps key (segs.take i))
-  have hreads : ∀ i (hi : i < segs.length), (∀ A, A % 32 = 0 → c i A = none ∨ c i A = some (E i A)) →
-      ∀ A v, (A, v) ∈ segs[i].1 → A % 32 = 0 → E i A = v := by
-    intro i hi hinv A v hAv hA
-    have h := hch A
-    rw [frameOps_take_drop key segs i, chain_append, frameOps_drop key segs i hi, chain_append] at h
-    have h1 := h.2.1.1 (key A, v, none) (List.mem_map.2 ⟨(A, v), hAv, rfl⟩) rfl
-    rcases hinv A hA with h2 | h2
-    · simp only [c] at h2; rw [h2] at h1; cases h1
-    · simp only [c] at h2; rw [h2] at h1; simpa using (Option.some.inj h1)
-  have hinv : ∀ i, i < segs.length → ∀ A, A % 32 = 0 → c i A = none ∨ c i A = some (E i A) := by
-    intro i
-    induction i with
-    | zero =>
-      intro _ A hA
-      simp only [c, List.take_zero, frameOps, List.flatMap_nil, cur]
-      rcases hinit A with h | h
-      · exact .inl h
-      · exact .inr (by rw [h, hE0 A hA])
-    | succ i ih =>
-      intro hi A hA
-      have hi' : i < segs.length := by omega
-      have hrd := hreads i hi' (ih hi')
-      obtain ⟨hw, hcov⟩ := hseg i hi' hrd
-      have hc : c (i + 1) A = step (key A) (step (key A) (c i A) (segs[i].1.map fun r => (key r.1, r.2, none)))
-          (segs[i].2.map fun r => (key r.1, r.2.1, some r.2.2)) := by
-        simp only [c]
-        rw [frameOps_take_succ key segs i hi', cur_append]
-        rfl
-      have hr : step (key A) (c i A) (segs[i].1.map fun r => (key r.1, r.2, none)) = c i A := by
-        unfold step; rw [filter_reads key A]; rfl
-      rw [hr] at hc
-      have hE := hand i hi A hA
-      cases hf : ((segs[i].2.map fun r => (key r.1, r.2.1, some r.2.2)).filter (·.1 = key A)).head? with
-      | none =>
-        have hcA : c (i + 1) A = c i A := by rw [hc]; unfold step; rw [hf]; rfl
-        have hno : ∀ r v, (A, r, v) ∉ segs[i].2 := by
-          intro r v hm
-          have : (key A, r, some v) ∈ (segs[i].2.map fun r => (key r.1, r.2.1, some r.2.2)).filter (·.1 = key A) :=
-            List.mem_filter.2 ⟨List.mem_map.2 ⟨(A, r, v), hm, rfl⟩, by simp⟩
-          rw [List.head?_eq_none_iff] at hf
-          rw [hf] at this; cases this
-        rw [hcA, hE, hcov A hA hno]
-        exact ih hi' A hA
-      | some x =>
-        have hm := List.mem_of_mem_head? hf
-        obtain ⟨hm1, hm2⟩ := List.mem_filter.1 hm
-        obtain ⟨⟨A', r, v⟩, hmem, rfl⟩ := List.mem_map.1 hm1
-        have hA' : A' = A := hkey (by simpa using hm2)
-        subst hA'
-        right
-        rw [hc]; unfold step; rw [hf]
-        simp only [Option.bind_some, Option.some_or]
-        rw [hE, (hw A' r v hmem).2]
-  exact fun i hi => hreads i hi (hinv i hi)
+    (hobl : Obl True (fun _ => z) steps) :
+    ∀ s ∈ steps, ReadsOk s :=
+  obl_run key hkey steps True (fun _ => z) (fun A => lookup init (key A)) trivial
+    (fun A => chain_of_valid hv fun a ha => hother a ha A) (fun A _ => hinit A) hobl
 
-#assert_std_axioms chain_of_valid frame_reads
+#assert_std_axioms chain_of_valid obl_run frame_reads
 
 end Dreggference.Evm.FrameMem

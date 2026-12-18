@@ -38,23 +38,31 @@ open PanZk.Zkvm.Word256
 
 set_option autoImplicit false
 
-/-! ## The memory a template leaves at its cut
+/-! ## The memory a template writes
 
-At its cut a template publishes its memory writes in the form of the frame's read/write table: one
-record per aligned word it wrote (`memRecs`), the word's address (`addrWord`) and its word at the cut
-(`recWord`). Words are told apart by form, a base expression (`.lit 0` for base zero) and a
-displacement; a word whose form recurs is one record. The word at the cut is read off the writes
-where their forms decide it (`readOff`: the newest write at the same base that covers the whole word
-gives that word, a literal or handed-in word or a computed one; one disjoint from it is passed over),
-else it is the memory's word (`Expr.word` of a `Data.mem` read), which the circuit computes from the
-entry words it reads and the bytes written (`memWordW`). Literal and handed-in record words are routed,
-not published (`segOuts` publishes the computed ones, `pubWords`).
+A template publishes its memory accesses in the form of the frame's read/write table, each at its
+own time in program order. Its reads are records (`Plan.mems`): a read of its entry memory, or of
+that memory after some of its writes where the read's form is undecided against a write (the plan
+makes such a read a record of the memory up to that write, `Mem.planWords`), so the table, not the
+circuit, resolves what the forms do not decide. Its writes are records too: for each write, oldest
+first (`memWrites`), and each aligned word the write covers (`winDs`), the word's address
+(`addrWord`) and its word after the write (`recWord` of the memory with that write: the written
+bytes where they cover the word, else merged in the circuit with the word beneath, `memWordW`).
+Literal and handed-in record words are routed, not published (`segOuts` publishes the computed
+ones, `pubWords`).
+
+Each write's records are checked in its stage (`PathSpec.ostg`, `segStg`): the pass that reads only
+the records of memories at most as many writes over the entry as the write is (`Loads.upTo`), so
+the write's words are right whenever the reads before it are (`segKey_staged`). That is the order
+the table's times give: a segment's operations are its reads of the memory with `k` writes, then
+its write `k + 1`, for `k = 0, 1, ...` (`Seg.instSteps`).
 
 The circuit checks every write base that is not zero to be a multiple of 32 below `2^128`
-(`memBases`, three rows each: `PathSpec.bases`), so the record addresses are aligned and exactly cover the
-written words; a template whose cut memory is not over its entry memory, whose literal record
-displacements are not below `2^127`, or that reads an entry snapshot other than its own, has no key
-(`memOk`). -/
+(`memBases`, three rows each, in the stage of the first write at that base: `PathSpec.bases`,
+`baseStg`), so the record addresses are aligned and exactly cover the written words; a template
+whose cut memory is not over its entry memory, whose literal record displacements are not below
+`2^127`, or that reads a memory that is not one of its cut memory's prefixes, has no key (`cutOk`,
+`recsOk`); a template that ends the frame reads only its entry memory (`snapOk`). -/
 
 /-- The memory a memory's writes are over. -/
 def memRoot : Mem → Mem
@@ -66,15 +74,19 @@ def memRoot : Mem → Mem
 def winDs (o : Nat) (d : Data) : List Nat :=
   if d.size = 0 then [] else (List.range (winCount (o % 32) d.size)).map fun k => 32 * (o / 32) + 32 * k
 
-/-- `l` with the forms `(c, D)` for `D` in `ds` appended, each unless it is there. -/
-def addForms (c : Expr) (l : List (Expr × Nat)) (ds : List Nat) : List (Expr × Nat) :=
-  ds.foldl (fun l D => if l.any (fun f => f.1.beqP c && f.2 == D) then l else l ++ [(c, D)]) l
-
-/-- The aligned words the writes of a memory cover, oldest write first, each once by form (base
-expression, displacement). -/
-def memForms : Mem → List (Expr × Nat)
-  | .write h c o d => addForms c (memForms h) (winDs o d)
+/-- The writes of a memory over its root, oldest first, each with the memory it is over. -/
+def memWrites : Mem → List (Mem × Expr × Nat × Data)
+  | .write h c o d => memWrites h ++ [(h, c, o, d)]
   | _ => []
+
+/-- The memory a write of `memWrites` makes. -/
+def wMem (w : Mem × Expr × Nat × Data) : Mem := .write w.1 w.2.1 w.2.2.1 w.2.2.2
+
+/-- The memories of a memory's prefixes: its root, then after each write, oldest first. -/
+def memPrefixes : Mem → List Mem
+  | .write h c o d => memPrefixes h ++ [.write h c o d]
+  | .zero => [.zero]
+  | .entry b => [.entry b]
 
 /-- The address word of the aligned word of form `(c, o)`. -/
 def addrWord (c : Expr) (o : Nat) : Expr :=
@@ -93,16 +105,30 @@ def readOff : Mem → Expr → Nat → Option Expr
     else none
   | _, _, _ => none
 
-/-- The word of form `(c, D)` of the memory `h` at the cut. -/
+/-- The word of form `(c, D)` of the memory `h`. -/
 def recWord (h : Mem) (c : Expr) (D : Nat) : Expr :=
   (readOff h c D).getD (.word (.mem h c D 32 .nil))
 
-/-- **The memory records at a cut**: for each aligned word written, its address word and its word. -/
-def memRecs (h : Mem) : List (Expr × Expr) :=
-  (memForms h).map fun f => (addrWord f.1 f.2, recWord h f.1 f.2)
+/-- One write's records: for each aligned word it covers, its address word and its word after the
+write. -/
+def writeRecs (w : Mem × Expr × Nat × Data) : List (Expr × Expr) :=
+  (winDs w.2.2.1 w.2.2.2).map fun D => (addrWord w.2.1 D, recWord (wMem w) w.2.1 D)
+
+/-- **The memory write records of a cut**: each write's records, oldest write first. -/
+def memRecs (h : Mem) : List (Expr × Expr) := (memWrites h).flatMap writeRecs
 
 /-- The record words in order: each record's address, then its word. -/
 def memFlat (h : Mem) : List Expr := (memRecs h).flatMap fun r => [r.1, r.2]
+
+/-- The record words with the stage of their write (the number of writes before it). -/
+def memFlatS (h : Mem) : List (Expr × Nat) :=
+  (memWrites h).flatMap fun w => (writeRecs w).flatMap fun r => [(r.1, w.1.depth), (r.2, w.1.depth)]
+
+/-- The least stage of `e` in `l`. -/
+def minStage (l : List (Expr × Nat)) (e : Expr) : Nat :=
+  match l.filter (·.1.beqP e) with
+  | [] => 0
+  | x :: xs => xs.foldl (fun m y => min m y.2) x.2
 
 def isZeroBase : Expr → Bool
   | .lit 0 => true
@@ -115,18 +141,39 @@ def memBases : Mem → List Expr
     if d.size = 0 ∨ isZeroBase c = true ∨ l.any (·.beqP c) = true then l else l ++ [c]
   | _ => []
 
+/-- The bases of the nonempty writes that are not zero, with the stage of their write. -/
+def memBasesS (h : Mem) : List (Expr × Nat) :=
+  (memWrites h).filterMap fun w =>
+    if w.2.2.2.size = 0 ∨ isZeroBase w.2.1 = true then none else some (w.2.1, w.1.depth)
+
+/-- The stage of each base of `memBases`: its first write's. -/
+def baseStg (h : Mem) : List Nat := (memBases h).map (minStage (memBasesS h))
+
 /-- A cut memory the frame's table can take: over the entry memory, its literal displacements below
 `2^127`. -/
 def cutOk (h : Mem) : Bool :=
-  decide (memRoot h = .entry 0) && (memForms h).all fun f => f.2 + 32 < 2 ^ 127
+  decide (memRoot h = .entry 0) && (memWrites h).all fun w => (winDs w.2.2.1 w.2.2.2).all fun D => D + 32 < 2 ^ 127
 
-/-- The entry memory records read the template's own snapshot. -/
-def snapOk (P : PathSpec) : Bool := P.plan.mems.all (·.1 == 0)
+/-- Every memory record is a read of one of the cut memory's prefixes. -/
+def recsOk (P : PathSpec) (h : Mem) : Bool :=
+  P.plan.mems.all fun x => match (memPrefixes h)[x.1.depth]? with
+    | some h' => h'.beqP x.1
+    | none => false
+
+/-- The memory records read the template's own entry memory. -/
+def snapOk (P : PathSpec) : Bool := P.plan.mems.all (·.1.beqP (.entry 0))
 
 /-- **The words a template publishes at its cut**: the computed stack words (`pubWords`), then the
 computed words of its memory records. -/
 def segOuts (σ : SymState) (depth : Nat) : List Expr :=
   pubWords 0 depth σ.stack ++ pubWords 0 depth (memFlat σ.mem)
+
+/-- The stage of each output of a template that reaches its cut with `nw` storage writes: the
+storage writes and stack words in the last pass, each memory record word in the stage of its first
+write. -/
+def segStg (σ : SymState) (depth nw : Nat) : List (Option Nat) :=
+  List.replicate (2 * nw + (pubWords 0 depth σ.stack).length) none ++
+    (pubWords 0 depth (memFlat σ.mem)).map fun e => some (minStage (memFlatS σ.mem) e)
 
 /-- The leaf a template ends with at its cut: it returns the published words (so that the path
 lowering outputs them). -/
@@ -153,6 +200,10 @@ structure SegPlan where
 /-- The data a template returns at its cut (`cutLeaf`). -/
 def cutData (σ : SymState) (depth : Nat) : Data := (segOuts σ depth).foldr (fun e d => Data.cons e d) Data.nil
 
+/-- The spec of a template's path that reaches its cut `st`: records at writes, staged records. -/
+def cutSpec (cs : List (Expr × Bool)) (t' : Tree) (st : Stuck) (depth : Nat) : PathSpec :=
+  specOf cs t' (memBases st.state.mem) true (segStg st.state depth t'.allWrites.length) (baseStg st.state.mem)
+
 /-- Walk a branch-free tree, require an ending and plan it; at a cut, require that the path ends
 with the cut's data. -/
 def planTree (depth : Nat) (t : Tree) (c : Option Stuck) : Option SegPlan :=
@@ -166,8 +217,8 @@ def planTree (depth : Nat) (t : Tree) (c : Option Stuck) : Option SegPlan :=
       | none => if snapOk (specOf cs t' []) then some ⟨depth, t, c, cs, [], t', specOf cs t' [], d⟩ else none
       | some st =>
         if d = cutData st.state depth ∧ cutOk st.state.mem = true ∧
-            snapOk (specOf cs t' (memBases st.state.mem)) = true then
-          some ⟨depth, t, c, cs, memBases st.state.mem, t', specOf cs t' (memBases st.state.mem), d⟩
+            recsOk (cutSpec cs t' st depth) st.state.mem = true then
+          some ⟨depth, t, c, cs, memBases st.state.mem, t', cutSpec cs t' st depth, d⟩
         else none
 
 /-- Lift the block of `code` at `start` from the segment entry and plan it; `none` where the
@@ -181,10 +232,12 @@ def segPlan (feats : List Feature) (code : ByteArray) (start : Nat) : Option Seg
 theorem planTree_spec {depth : Nat} {t : Tree} {c : Option Stuck} {p : SegPlan}
     (h : planTree depth t c = some p) :
     p.depth = depth ∧ p.tree = t ∧ p.cut = c ∧ t.walk [] = some (p.conds, p.path) ∧
-      p.spec = specOf p.conds p.path p.mbases ∧ (∃ o n, p.path.ends = some (o, p.data, n)) ∧
-      snapOk p.spec = true ∧ (c = none → p.mbases = []) ∧
+      (CondsCover p.spec p.conds ∧ p.spec.bases = p.mbases ∧ p.spec.outs = outsOf p.path) ∧
+      (∃ o n, p.path.ends = some (o, p.data, n)) ∧
+      (c = none → p.mbases = [] ∧ snapOk p.spec = true) ∧
       ∀ st, c = some st → p.data = cutData st.state depth ∧ p.mbases = memBases st.state.mem ∧
-        cutOk st.state.mem = true := by
+        p.spec = cutSpec p.conds p.path st depth ∧ cutOk st.state.mem = true ∧
+        recsOk p.spec st.state.mem = true := by
   unfold planTree at h
   split at h
   · cases h
@@ -196,40 +249,43 @@ theorem planTree_spec {depth : Nat} {t : Tree} {c : Option Stuck} {p : SegPlan}
       · split at h
         · rename_i hs
           cases h
-          exact ⟨rfl, rfl, rfl, hw, rfl, ⟨o, n, he⟩, hs, (fun _ => rfl), (fun st h => by cases h)⟩
+          exact ⟨rfl, rfl, rfl, hw, ⟨specOf_cover cs t' [], rfl, rfl⟩, ⟨o, n, he⟩, (fun _ => ⟨rfl, hs⟩),
+            (fun st h => by cases h)⟩
         · cases h
       · split at h
         · rename_i st hd
           cases h
-          exact ⟨rfl, rfl, rfl, hw, rfl, ⟨o, n, he⟩, hd.2.2, (fun h => by cases h),
-            (fun st' h => by cases h; exact ⟨hd.1, rfl, hd.2.1⟩)⟩
+          exact ⟨rfl, rfl, rfl, hw, ⟨specOf_cover cs t' _ _ _ _, rfl, rfl⟩,
+            ⟨o, n, he⟩, (fun h => by cases h), (fun st' h => by cases h; exact ⟨hd.1, rfl, rfl, hd.2.1, hd.2.2⟩)⟩
         · cases h
 
 theorem segPlan_spec {feats : List Feature} {code : ByteArray} {start : Nat}
     {p : SegPlan} (h : segPlan feats code start = some p) :
     p.depth = segDepth (codeTable code).getOp start ∧
-    p.tree.walk [] = some (p.conds, p.path) ∧ p.spec = specOf p.conds p.path p.mbases ∧
-    (∃ o n, p.path.ends = some (o, p.data, n)) ∧ snapOk p.spec = true ∧
+    p.tree.walk [] = some (p.conds, p.path) ∧
+    (CondsCover p.spec p.conds ∧ p.spec.bases = p.mbases ∧ p.spec.outs = outsOf p.path) ∧
+    (∃ o n, p.path.ends = some (o, p.data, n)) ∧ True ∧
     match p.cut with
     | none => segLift (keyCfg feats code) (codeTable code).getOp (codeTable code).jumpOk start p.depth = .ok p.tree ∧
-        p.mbases = []
+        p.mbases = [] ∧ snapOk p.spec = true
     | some st => segLift (keyCfg feats code) (codeTable code).getOp (codeTable code).jumpOk start p.depth = .error st ∧
         st.why = .fuel ∧ p.tree = st.pre (cutLeaf st.state p.depth) ∧ p.data = cutData st.state p.depth ∧
-        p.mbases = memBases st.state.mem ∧ cutOk st.state.mem = true := by
+        (p.mbases = memBases st.state.mem ∧ p.spec = cutSpec p.conds p.path st p.depth) ∧
+        (cutOk st.state.mem = true ∧ recsOk p.spec st.state.mem = true) := by
   unfold segPlan at h
   dsimp only at h
   split at h
   · rename_i t ht
-    obtain ⟨h0, h1, h2, h3, h4, h5, hs, hn, -⟩ := planTree_spec h
-    refine ⟨h0, h3 ▸ h1 ▸ rfl, h4, h5, hs, ?_⟩
+    obtain ⟨h0, h1, h2, h3, h4, h5, hn, -⟩ := planTree_spec h
+    refine ⟨h0, h3 ▸ h1 ▸ rfl, h4, h5, trivial, ?_⟩
     rw [h2, h0]; exact ⟨h1 ▸ ht, hn rfl⟩
   · rename_i st ht
     split at h
     · rename_i hf
-      obtain ⟨h0, h1, h2, h3, h4, h5, hs, -, h6⟩ := planTree_spec h
-      refine ⟨h0, h1 ▸ h3, h4, h5, hs, ?_⟩
-      obtain ⟨hd, hm, hok⟩ := h6 st rfl
-      rw [h2, h0]; exact ⟨ht, hf, h1, hd, hm, hok⟩
+      obtain ⟨h0, h1, h2, h3, h4, h5, -, h6⟩ := planTree_spec h
+      refine ⟨h0, h1 ▸ h3, h4, h5, trivial, ?_⟩
+      obtain ⟨hd, hm, hsp, hok, hr⟩ := h6 st rfl
+      rw [h2, h0]; exact ⟨ht, hf, h1, hd, ⟨hm, hsp⟩, ⟨hok, hr⟩⟩
     · cases h
 
 /-- **The circuit of a segment template**: the key of the plan's path circuit (`keyOf`: Keccak-f
@@ -291,11 +347,10 @@ theorem segKey_sound {feats : List Feature} {code : ByteArray} {start : Nat}
     exact absurd ((Dsig.Compiler.SlabCall.Circuit.sat_base _ _ _).1 hsat) (noKey_unsat pubIo w)
   | some p =>
     rw [hp] at hsat
-    obtain ⟨hd, hw, hspec, -, -, hcut⟩ := segPlan_spec hp
+    obtain ⟨hd, hw, ⟨hcs, hbs, -⟩, -, -, hcut⟩ := segPlan_spec hp
     refine ⟨p, rfl, hd, ?_⟩
     refine keyOf_carries _ pubIo _ (fun w hsat => ?_) w hsat
     intro env hcode hf hyp
-    have hcs : CondsCover p.spec p.conds := hspec ▸ specOf_cover p.conds p.path p.mbases
     obtain ⟨hpub, hP⟩ := SlabM.run_sound (lowerPath_sound w p.spec) hsat
     generalize ((lowerPath p.spec).run SlabSt.empty).1 = pub at hpub hP
     have hvals : pubIo = pub.words.map (·.val w) := hpub
@@ -311,8 +366,8 @@ theorem segKey_sound {feats : List Feature} {code : ByteArray} {start : Nat}
     · cases hpc : p.cut with
       | some st =>
         rw [hpc] at hcut
-        obtain ⟨hl, hfuel, ht, hdata, hm, -⟩ := hcut
-        have hb : p.spec.bases = memBases st.state.mem := by rw [hspec, ← hm]; rfl
+        obtain ⟨hl, hfuel, ht, hdata, ⟨hm, -⟩, -⟩ := hcut
+        have hb : p.spec.bases = memBases st.state.mem := by rw [hbs, hm]
         exact ⟨ht, hdata, fun c hc => hconc.bases c (hb ▸ hc),
           fun k hroom kt hk => seg_cut_deep hcfg hc hl hfuel hroom kt hk⟩
       | none =>
@@ -320,6 +375,57 @@ theorem segKey_sound {feats : List Feature} {code : ByteArray} {start : Nat}
         intro k hroom s hs
         have hag := seg_ends_deep hcfg hc hcut.1 hroom s hs
         rwa [hrun] at hag
+
+/-- `KeyHyp` but for the memory records: the definitions, atoms, storage reads and call data
+records. -/
+structure KeyRest (P : PathSpec) (pubIo : List (BitVec 64)) (env : Env) : Prop where
+  defs : DefsHold env P.defs
+  atoms : ∀ j e, P.plan.base[j]? = some e → pubNat pubIo j = (e.eval env).toNat
+  reads : ∀ j, j < P.nl →
+    (env.store (Nat.toU256 (pubNat pubIo (P.nb + j)))).toNat = pubNat pubIo (P.nb + P.nl + j)
+  cds : CdsHold P pubIo env
+
+theorem KeyRest.hyp {P : PathSpec} {pubIo : List (BitVec 64)} {env : Env} (r : KeyRest P pubIo env)
+    (m : MemsHold P pubIo env) : KeyHyp P pubIo env := ⟨r.defs, r.atoms, r.reads, r.cds, m⟩
+
+/-- **A segment template's staged checks.** If a witness satisfies `segKey feats code start` with
+public words `pubIo`, the key was built from the plan `p`, and for every environment whose call runs
+`code` at a fork with the extensions `feats`, whose words pass the receiver's checks but for the
+memory records (`KeyRest`), and every `T`: if the memory records of memories at most `T` writes over
+the entry are right (`MemsHoldTo`), then every published output of stage at most `T` (the records of
+the writes after which at most `T` writes come before, `segStg`) is its expression's value, and every
+base of stage at most `T` is a multiple of 32 below `2^128`.
+
+Who discharges the hypotheses: `hsat` the proof's verification; the code and features as for
+`segKey_sound`; `KeyRest` the receiver's links, call data and storage checks; `MemsHoldTo` the
+frame's read/write table for the accesses before the stage's write (`Seg.chain_mems`). -/
+theorem segKey_staged {feats : List Feature} {code : ByteArray} {start : Nat}
+    {pubIo : List (BitVec 64)} {w : Nat → BitVec 64}
+    (hsat : (segKey feats code start).Sat pubIo w) :
+    ∃ p, segPlan feats code start = some p ∧
+      ∀ env : Env, KeyRest p.spec pubIo env → ∀ T, MemsHoldTo p.spec pubIo env T →
+        (∀ (j s : Nat) (e : Expr), p.spec.ostg[j]?.join = some s → s ≤ T → p.spec.outs[j]? = some e →
+          pubNat pubIo (p.spec.nb + 2 * p.spec.nl + j) = (e.eval env).toNat) ∧
+        (∀ (j s : Nat) (c : Expr), p.spec.bstg[j]? = some s → s ≤ T → p.spec.bases[j]? = some c →
+          (c.eval env).toNat % 32 = 0 ∧ (c.eval env).toNat < 2 ^ 128) := by
+  unfold segKey at hsat
+  cases hp : segPlan feats code start with
+  | none =>
+    rw [hp] at hsat
+    exact absurd ((Dsig.Compiler.SlabCall.Circuit.sat_base _ _ _).1 hsat) (noKey_unsat pubIo w)
+  | some p =>
+    rw [hp] at hsat
+    refine ⟨p, rfl, ?_⟩
+    refine keyOf_carries _ pubIo _ (fun w hsat => ?_) w hsat
+    intro env hr T hm
+    obtain ⟨hpub, hP⟩ := SlabM.run_sound (lowerPath_staged w p.spec) hsat
+    generalize ((lowerPath p.spec).run SlabSt.empty).1 = pub at hpub hP
+    have hvals : pubIo = pub.words.map (·.val w) := hpub
+    subst hvals
+    have hc := path_staged p.spec pub.words pub.len_eq hP env T hr.defs hr.atoms hr.reads hr.cds hm
+    refine ⟨fun j s e hj hs he => ?_, hc.bases⟩
+    rw [← linsVal_chunk w pub.words]
+    exact hc.outs j s e hj hs he
 
 theorem cutData_toList (σ : SymState) (depth : Nat) : (cutData σ depth).toList = segOuts σ depth := by
   unfold cutData
@@ -331,8 +437,8 @@ theorem cutData_toList (σ : SymState) (depth : Nat) : (cutData σ depth).toList
 ending's data. -/
 theorem segPlan_outs {feats : List Feature} {code : ByteArray} {start : Nat}
     {p : SegPlan} (h : segPlan feats code start = some p) :
-    p.spec.outs = outsOf p.path := by
-  rw [(segPlan_spec h).2.2.1]; rfl
+    p.spec.outs = outsOf p.path :=
+  (segPlan_spec h).2.2.1.2.2
 
 /-- **At a cut, the published words end with `segOuts`**: the path's storage writes (key, then
 value), then the computed stack words (`pubWords`) and the computed memory record words. So `pubWords`' word `i`

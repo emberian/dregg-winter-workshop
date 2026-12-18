@@ -22,6 +22,10 @@ holds what that needs below the lowering's own recursion:
 * `memBytes_write_hit`, `memBytes_write_miss`, `winFold_range`: the word at an aligned address of a
   memory written at `W0 + s` is the merge for the write's window word it is, and the word beneath
   where it is none of them.
+* `winHit`, `memWord_write_miss`, `memWord_write_cover`: a write whose window words the address
+  forms decide different from the read word is passed over, and one that fills the word decided
+  equal to it is the word, whatever lies beneath: the lowering then lowers neither the write's base
+  nor the writes under it.
 -/
 
 namespace Dreggference.Evm.Sym
@@ -133,6 +137,18 @@ def Expr.beqP (a b : Expr) : Bool := @decide (a = b) (Expr.decEqP a b)
 theorem Expr.beqP_eq (a b : Expr) : a.beqP b = decide (a = b) :=
   Bool.eq_iff_iff.mpr ⟨fun h => decide_eq_true (@of_decide_eq_true _ (Expr.decEqP a b) h),
     fun h => @decide_eq_true _ (Expr.decEqP a b) (of_decide_eq_true h)⟩
+
+/-- Boolean equality of memories through `Mem.decEqP`. -/
+def Mem.beqP (a b : Mem) : Bool := @decide (a = b) (Mem.decEqP a b)
+
+theorem Mem.beqP_eq (a b : Mem) : a.beqP b = decide (a = b) :=
+  Bool.eq_iff_iff.mpr ⟨fun h => decide_eq_true (@of_decide_eq_true _ (Mem.decEqP a b) h),
+    fun h => @decide_eq_true _ (Mem.decEqP a b) (of_decide_eq_true h)⟩
+
+/-- The number of writes a memory is over its root. -/
+def Mem.depth : Mem → Nat
+  | .write h _ _ _ => h.depth + 1
+  | _ => 0
 
 /-! ## Words of a symbolic memory -/
 
@@ -564,5 +580,177 @@ theorem memBytes_two (env : Env) (h : Mem) (W0 s t : Nat) (hs : s < 32) (ht : t 
   · rw [Nat.min_eq_right (by omega), show 32 - s - (32 - s) = 0 by omega, Nat.add_zero, ← memBytes_add]
     congr 1; omega
 #assert_std_axioms memWord_write memBytes_two mergeW_sound checkBaseW_sound addrW_sound MAddr.same?_some
+
+/-! ## A write decided by its address form -/
+
+/-- Where a write at base `c` plus `o` starts in its first window word, with the base taken as the
+lowering takes it (`memBase`): a literal base as a displacement, any other as an aligned word. -/
+def winS (c : Expr) (o : Nat) : Nat :=
+  match c with
+  | .lit n => (n % W + o) % 32
+  | _ => o % 32
+
+/-- Window word `k` of a write at base `c` plus `o`, as an address form: base zero and the aligned
+displacement for a literal base, else the base expression (no limbs: `MAddr.same?` reads only the
+form) and the aligned part of `o`. -/
+def winAddr (c : Expr) (o k : Nat) : MAddr :=
+  match c with
+  | .lit n => ⟨none, 32 * ((n % W + o) / 32) + 32 * k⟩
+  | _ => ⟨some (c, []), 32 * (o / 32) + 32 * k⟩
+
+/-- How a write of `d` at `c + o` meets the aligned address `a`, decided from the forms alone:
+`miss` where every window word of the write is decided different from `a` (or the write is empty),
+`cover k` where window word `k` is decided equal to `a` and the write fills all of its 32 bytes,
+`open` otherwise. -/
+inductive WinHit where
+  | miss
+  | cover (k : Nat)
+  | open
+  deriving Repr
+
+/-- Every window word of a write of `d` at `c + o` is decided different from `a` by form (or the
+write is empty). -/
+def winMiss (a : MAddr) (c : Expr) (o : Nat) (d : Data) : Bool :=
+  d.size == 0 || (List.range (winCount (winS c o) d.size)).all
+    (fun k => a.same? (winAddr c o k) == some false)
+
+/-- A window word of a write of `d` at `c + o` decided equal to `a` by form and filled by the
+write. -/
+def winCover? (a : MAddr) (c : Expr) (o : Nat) (d : Data) : Option Nat :=
+  (List.range (winCount (winS c o) d.size)).find? fun k =>
+    a.same? (winAddr c o k) == some true && winLo (winS c o) k == 0 &&
+      winHi (winS c o) d.size k == 32
+
+def winHit (a : MAddr) (c : Expr) (o : Nat) (d : Data) : WinHit :=
+  if winMiss a c o d then .miss
+  else match winCover? a c o d with
+    | some k => .cover k
+    | none => .open
+
+theorem winMiss_spec {a : MAddr} {c : Expr} {o : Nat} {d : Data} (h : winMiss a c o d = true) :
+    d.size = 0 ∨ ∀ k, k < winCount (winS c o) d.size → a.same? (winAddr c o k) = some false := by
+  unfold winMiss at h
+  simp only [Bool.or_eq_true, beq_iff_eq, List.all_eq_true, List.mem_range] at h
+  rcases h with h | h
+  · exact Or.inl h
+  · exact Or.inr fun k hk => by simpa using h k hk
+
+theorem winCover?_spec {a : MAddr} {c : Expr} {o : Nat} {d : Data} {k : Nat}
+    (h : winCover? a c o d = some k) :
+    k < winCount (winS c o) d.size ∧ a.same? (winAddr c o k) = some true ∧
+      winLo (winS c o) k = 0 ∧ winHi (winS c o) d.size k = 32 := by
+  unfold winCover? at h
+  have hm := List.mem_of_find?_eq_some h
+  have hp := List.find?_some h
+  simp only [Bool.and_eq_true, beq_iff_eq] at hp
+  exact ⟨List.mem_range.mp hm, hp.1.1, hp.1.2, hp.2⟩
+
+theorem winHit_miss {a : MAddr} {c : Expr} {o : Nat} {d : Data} (h : winHit a c o d = .miss) :
+    winMiss a c o d = true := by
+  unfold winHit at h
+  split at h
+  · assumption
+  · split at h <;> cases h
+
+theorem winHit_cover {a : MAddr} {c : Expr} {o : Nat} {d : Data} {k : Nat}
+    (h : winHit a c o d = .cover k) : winCover? a c o d = some k := by
+  unfold winHit at h
+  split at h
+  · cases h
+  · split at h
+    · next k' hk => cases h; exact hk
+    · cases h
+
+/-- A form comparison with a computed base decides only against the same base. -/
+theorem MAddr.same?_base {a : MAddr} {c : Expr} {l : List SlabLin} {d : Nat} {r : Bool}
+    (h : a.same? ⟨some (c, l), d⟩ = some r) : ∃ bl, a.base = some (c, bl) := by
+  unfold MAddr.same? at h
+  split at h
+  · next hb => cases hb
+  · next x bl y _ ha hb =>
+    simp only [Option.some.injEq, Prod.mk.injEq] at hb
+    obtain ⟨rfl, -⟩ := hb
+    split at h
+    · next hxy =>
+      rw [Expr.beqP_eq, decide_eq_true_eq] at hxy
+      exact ⟨bl, hxy ▸ ha⟩
+    · cases h
+  · cases h
+
+/-- The value of window word `k`, and where the write starts in window word 0: the base's value
+plus `o` is `W0 + winS c o` with `W0` the value of window word 0. -/
+theorem winAddr_val (env : Env) (c : Expr) (o k : Nat) :
+    (winAddr c o k).val env = (winAddr c o 0).val env + 32 * k ∧
+      (c.eval env).toNat + o = (winAddr c o 0).val env + winS c o := by
+  cases c <;> simp only [winAddr, winS, MAddr.val, Option.elim] <;>
+    first
+    | (rw [show (Expr.lit _).eval env = Nat.toU256 _ from rfl, lit_toNat]; omega)
+    | omega
+
+theorem winS_lt (c : Expr) (o : Nat) : winS c o < 32 := by
+  cases c <;> simp only [winS] <;> omega
+
+/-- Window word 0 of a write is aligned where its base is a literal, or a computed base the read
+address shares (and `a.Ok` checked). -/
+theorem winAddr_aligned {w : Nat → BitVec 64} {env : Env} {a : MAddr} (ha : a.Ok w env)
+    {c : Expr} {o k : Nat} {r : Bool} (hs : a.same? (winAddr c o k) = some r) :
+    (winAddr c o 0).val env % 32 = 0 := by
+  cases c with
+  | lit n => simp only [winAddr, MAddr.val, Option.elim]; omega
+  | _ =>
+    simp only [winAddr] at hs ⊢
+    obtain ⟨bl, hb⟩ := MAddr.same?_base hs
+    have := (ha.base _ bl hb).2.1
+    simp only [MAddr.val, Option.elim]; omega
+
+/-- **A write decided elsewhere.** Where every window word of a write is decided different from
+the aligned address `a` by form, the memory's word there is the word beneath. -/
+theorem memWord_write_miss (env : Env) {w : Nat → BitVec 64} (h : Mem) (c : Expr) (o : Nat) (d : Data)
+    (a : MAddr) (ha : a.Ok w env) (hA : a.val env % 32 = 0) (hm : winMiss a c o d = true) :
+    memWord env (.write h c o d) (a.val env) = memWord env h (a.val env) := by
+  rcases winMiss_spec hm with hd | hall
+  · unfold memWord memBytes
+    congr 1
+    apply List.map_congr_left; intro i _
+    simp only [Mem.byte, Data.length_bytes, hd]
+    rw [if_neg (by omega)]
+  · by_cases hd : d.size = 0
+    · unfold memWord memBytes
+      congr 1
+      apply List.map_congr_left; intro i _
+      simp only [Mem.byte, Data.length_bytes, hd]
+      rw [if_neg (by omega)]
+    · have h0 : 0 < winCount (winS c o) d.size := by unfold winCount; omega
+      have hW := winAddr_aligned ha (hall 0 h0)
+      unfold memWord
+      rw [memBytes_write_miss env h c o d _ (winS c o) _ (winAddr_val env c o 0).2 (winS_lt c o) hW hA]
+      intro k hk he
+      have := MAddr.same?_some (hall k hk) env
+      rw [(winAddr_val env c o k).1, ← he] at this
+      simp at this
+
+/-- **A write that covers the word.** Where window word `k` of a write is decided equal to the
+aligned address `a` by form and the write fills all 32 of its bytes, the memory's word there is
+those bytes, whatever is beneath. -/
+theorem memWord_write_cover (env : Env) {w : Nat → BitVec 64} (h : Mem) (c : Expr) (o : Nat) (d : Data)
+    (a : MAddr) (ha : a.Ok w env) (hA : a.val env % 32 = 0) (k : Nat) (hc : winCover? a c o d = some k) :
+    memWord env (.write h c o d) (a.val env) =
+      Nat.toU256 (Bytes.toNat (Jaune.List.sliceD (d.bytes env) (32 * k - winS c o) 32 0) * 256 ^ 0) := by
+  obtain ⟨hk, hs, hlo, hhi⟩ := winCover?_spec hc
+  have hW := winAddr_aligned ha hs
+  have he : a.val env = (winAddr c o 0).val env + 32 * k := by
+    have := MAddr.same?_some hs env
+    rw [(winAddr_val env c o k).1] at this
+    simpa using this
+  rw [memWord_write env h c o d _ (winS c o) _ (winAddr_val env c o 0).2 (winS_lt c o) hW hA,
+    winFold_range, if_pos ⟨k, hk, he⟩, show (a.val env - (winAddr c o 0).val env) / 32 = k by omega]
+  unfold winMerge mergeVal
+  rw [hlo, hhi, Nat.add_zero, Nat.sub_zero, Nat.pow_zero, Nat.mul_one]
+  have hl : (Jaune.List.sliceD (d.bytes env) (32 * k - winS c o) 32 0).length = 32 := length_sliceD _ _ _
+  have e0 : ∀ (x : Bytes) (i : Nat), Jaune.List.sliceD x i 0 0 = [] :=
+    fun x i => List.eq_nil_of_length_eq_zero (length_sliceD _ _ _)
+  simp only [e0, Nat.sub_self, List.nil_append, List.append_nil]
+  rw [Bytes.toU256_eq _ (by omega)]
+#assert_std_axioms memWord_write_miss memWord_write_cover
 
 end Dreggference.Evm.Sym
