@@ -136,6 +136,11 @@ fn groups(dev: &Device, threads: usize) -> Result<u32, Error> {
     to_u32(threads.div_ceil(64).clamp(1, cap), "workgroups")
 }
 
+/// VRAM the resident domains of one [`GpuBaseFold`] may hold together; the least recently used
+/// are dropped (and built again when needed) to stay under it. The slot's Ed25519 domain of
+/// 2^26 points is 4 GiB, BLS12-381's epoch domain about 3 GiB.
+const DOMAIN_BYTES_MAX: u64 = 5 << 30;
+
 /// Elements of one `psi` dispatch of the device domain build, log2 (its scratch).
 const PSI_SLICE_LOG: usize = 22;
 
@@ -155,6 +160,12 @@ fn layer_offset(m: usize, s: usize) -> usize {
 }
 
 impl ResidentDomain {
+    /// VRAM held.
+    fn bytes(&self) -> u64 {
+        let pair = |p: &[Buffer; 2]| p[0].capacity() + p[1].capacity();
+        pair(&self.tw0) + self.tw1.as_ref().map_or(0, pair)
+    }
+
     /// `(buffer, element offset)` of layer `s`'s table of `tw0` (`second = false`) or `tw1`.
     fn table(&self, s: usize, second: bool) -> (&Buffer, usize) {
         let pair = if second { self.tw1.as_ref().unwrap_or(&self.tw0) } else { &self.tw0 };
@@ -184,7 +195,8 @@ pub struct BaseFoldGpuStats {
 /// The sidecar's BaseFold kernels on one device, with each domain's twiddles uploaded once.
 pub struct GpuBaseFold {
     dev: Rc<Device>,
-    domains: RefCell<HashMap<(&'static str, usize), Rc<ResidentDomain>>>,
+    /// Resident domains and the commit count at their last use.
+    domains: RefCell<HashMap<(&'static str, usize), (Rc<ResidentDomain>, u64)>>,
     stats: RefCell<BaseFoldGpuStats>,
 }
 
@@ -219,8 +231,22 @@ impl GpuBaseFold {
     /// The resident twiddles of `domain`: uploaded, or built on the device from an
     /// elliptic-curve FFT plan; once per domain.
     pub fn domain(&self, field: &DeviceField, domain: &DomainWords<'_>) -> Result<Rc<ResidentDomain>, Error> {
-        if let Some(d) = self.domains.borrow().get(&domain.key) {
+        let now = self.stats.borrow().commits;
+        if let Some((d, used)) = self.domains.borrow_mut().get_mut(&domain.key) {
+            *used = now;
             return Ok(d.clone());
+        }
+        // Make room: drop the least recently used domains while this one would pass the cap.
+        let eb = (kernels_for(field)?.limbs32 * 4) as u64;
+        let need = 4 * (eb << (domain.log_size - 1));
+        loop {
+            let mut domains = self.domains.borrow_mut();
+            let held: u64 = domains.values().map(|(d, _)| d.bytes()).sum();
+            if held + need <= DOMAIN_BYTES_MAX {
+                break;
+            }
+            let Some(oldest) = domains.iter().min_by_key(|(_, (_, used))| *used).map(|(k, _)| *k) else { break };
+            domains.remove(&oldest);
         }
         let t = Instant::now();
         let mut bytes = 0u64;
@@ -254,7 +280,7 @@ impl GpuBaseFold {
         let mut st = self.stats.borrow_mut();
         st.domain_ms += t.elapsed().as_secs_f64() * 1e3;
         st.upload_bytes += bytes;
-        self.domains.borrow_mut().insert(domain.key, d.clone());
+        self.domains.borrow_mut().insert(domain.key, (d.clone(), now));
         Ok(d)
     }
 
@@ -333,7 +359,7 @@ impl GpuBaseFold {
     /// Layer `layer`'s resident twiddles `(tw0, tw1)` of a domain already made resident (the
     /// differential tests compare them with the host's domain).
     pub fn domain_twiddles(&self, key: (&'static str, usize), layer: usize) -> Result<(Vec<u64>, Vec<u64>), Error> {
-        let d = self.domains.borrow().get(&key).cloned().ok_or_else(|| Error::Shape("no such resident domain".into()))?;
+        let d = self.domains.borrow().get(&key).map(|(d, _)| d.clone()).ok_or_else(|| Error::Shape("no such resident domain".into()))?;
         if layer >= d.layers {
             return Err(Error::Shape("no such layer".into()));
         }
@@ -854,6 +880,53 @@ impl GpuGkr {
         drop(steps);
         (self.cur, self.vt, self.len) = (0, VTable::Values(j + 1), n_in);
         Ok(())
+    }
+
+    /// A session over two tables only (no layers): `f`, `v` of equal power-of-two lengths.
+    pub fn two_tables(dev: Rc<Device>, field: &DeviceField, f: &[u64], v: &[u64]) -> Result<Self, Error> {
+        let k = kernels_for(field)?;
+        let limbs = k.limbs32 / 2;
+        let eb = (k.limbs32 * 4) as u64;
+        let n = f.len() / limbs;
+        if f.len() != v.len() || n < 2 || !n.is_power_of_two() || f.len() != n * limbs {
+            return Err(Error::Shape("a pair session takes two tables of one power-of-two length".into()));
+        }
+        let t = Instant::now();
+        let bytes = eb * n as u64;
+        let (f0, v0) = (dev.buffer(bytes)?, dev.buffer(bytes)?);
+        for (buf, data) in [(&f0, words_as_bytes(f)), (&v0, words_as_bytes(v))] {
+            for (c, part) in data.chunks(UPLOAD_BYTES).enumerate() {
+                dev.run_with(&[Step::UploadAt(buf, (c * UPLOAD_BYTES) as u64, part)], |_| ())?;
+            }
+        }
+        let stats = GkrGpuStats { sessions: 1, upload_ms: t.elapsed().as_secs_f64() * 1e3, upload_bytes: 2 * bytes, ..Default::default() };
+        Ok(Self {
+            k,
+            copies: 0,
+            log_copies: 0,
+            layers: Vec::new(),
+            values: Vec::new(),
+            w: dev.buffer(eb)?,
+            e: dev.buffer(eb)?,
+            tabs: dev.buffer(eb)?,
+            f: [f0, dev.buffer(bytes / 2)?],
+            v: [v0, dev.buffer(bytes / 2)?],
+            cur: 0,
+            vt: VTable::Ping(0),
+            len: n,
+            r_buf: dev.buffer(eb)?,
+            partials: dev.buffer(eb * 3 * SUM_GROUPS as u64)?,
+            stats: std::cell::Cell::new(stats),
+            dev,
+        })
+    }
+
+    /// The current `f` and `v` tables.
+    pub fn tables(&self) -> Result<(Vec<u64>, Vec<u64>), Error> {
+        let bytes = (self.eb() * self.len) as u64;
+        self.run(&[Step::Download(&self.f[self.cur], 0, bytes), Step::Download(self.v_buf(), 0, bytes)], |s| {
+            (crate::copy_bytes_to_words(s[0]), crate::copy_bytes_to_words(s[1]))
+        })
     }
 
     fn v_buf(&self) -> &Buffer {

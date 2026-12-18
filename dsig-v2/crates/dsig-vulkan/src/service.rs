@@ -49,7 +49,10 @@ use dsig_field::duplex::{DuplexTap, PowGrindAccelerator, swap_duplex_tap};
 use dsig_field::keccak::State;
 use dsig_keccak_gkr::rmfe::PRODUCT_BITS;
 use dsig_keccak_gkr::{DeviceTrace, KeccakGkrAccelerator, Variant};
-use dsig_sidecar::accel::{CommitJob, DeviceCodeword, DeviceGkr, DeviceOpening, DomainSource, DomainWords, EcfftWords, GkrJob, GkrWiring, SidecarAccelerator};
+use dsig_sidecar::accel::{
+    CommitJob, DeviceCodeword, DeviceField, DeviceGkr, DeviceOpening, DevicePair, DomainSource, DomainWords, EcfftWords, GkrJob, GkrWiring,
+    SidecarAccelerator,
+};
 
 use crate::binpcs::{BinPcsGpuStats, GpuBinPcsAccelerator};
 use crate::keccak_gkr::{GpuKeccakGkrAccelerator, GpuKeccakTrace, KeccakGkrGpuStats};
@@ -914,9 +917,6 @@ impl ServiceZerocheck {
         Self::start(client, a.len(), move |dev| unsafe { GpuZerocheck::start_words_weighted(dev, la.get(), lb.get(), lc.get(), &eq6, le.get()) })
     }
 
-    /// [`GpuZerocheck::sums_weighted`], queued.
-    pub fn sums_weighted(&mut self) -> Pending<Result<Option<[BinExt; 4]>, Error>> {
-        let id = self.id;
     /// [`GpuZerocheck::start_words_live`] on the service's device.
     #[allow(clippy::too_many_arguments)]
     pub fn start_words_live(
@@ -936,6 +936,9 @@ impl ServiceZerocheck {
         })
     }
 
+    /// [`GpuZerocheck::sums_weighted`], queued.
+    pub fn sums_weighted(&mut self) -> Pending<Result<Option<[BinExt; 4]>, Error>> {
+        let id = self.id;
         self.client.spawn(true, move |s| s.zero.get_mut(&id).expect("zerocheck session live").sums_weighted().map(Some))
     }
 
@@ -1276,6 +1279,23 @@ impl SidecarAccelerator for ServiceBaseFold {
         })?;
         Ok(Box::new(ServiceGkr { client: self.client.clone(), id }))
     }
+
+    fn grind(&self, seed: &[u64; 4], bits: u32) -> Result<u64, String> {
+        let base = dsig_field::keccak::pow::pow_state(seed, 0);
+        self.client.call(true, move |s| s.dev.turboshake_pow_grind(&base, 4, bits).map(|(n, _)| n).map_err(|e| format!("GPU grind: {e}")))
+    }
+
+    fn pair(&self, field: DeviceField, f: &[u64], v: &[u64]) -> Result<Box<dyn DevicePair>, String> {
+        let (f, v) = (Lent::new(f), Lent::new(v));
+        let id = self.client.call(false, move |s| -> Result<u64, String> {
+            // SAFETY: the lender blocks in `call` until this job has finished.
+            let g = GpuGkr::two_tables(s.dev.clone(), &field, unsafe { f.get() }, unsafe { v.get() }).map_err(|e| format!("GPU sumcheck tables: {e}"))?;
+            let id = s.id();
+            s.sidecar_gkrs.insert(id, g);
+            Ok(id)
+        })?;
+        Ok(Box::new(ServiceGkr { client: self.client.clone(), id }))
+    }
 }
 
 /// A prover thread's handle to a [`GpuGkr`] on the service thread; each call is a short job.
@@ -1305,6 +1325,21 @@ impl Drop for ServiceGkr {
                 t.job_ms += st.job_ms;
             }
         });
+    }
+}
+
+impl DevicePair for ServiceGkr {
+    fn sums(&mut self) -> Result<Vec<u64>, String> {
+        self.with(|g| g.sums())
+    }
+
+    fn fold_sums(&mut self, r: &[u64]) -> Result<Vec<u64>, String> {
+        let r = r.to_vec();
+        self.with(move |g| g.fold_sums(&r))
+    }
+
+    fn tables(&mut self) -> Result<(Vec<u64>, Vec<u64>), String> {
+        self.with(|g| g.tables())
     }
 }
 
