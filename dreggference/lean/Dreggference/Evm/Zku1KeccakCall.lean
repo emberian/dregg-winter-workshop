@@ -453,19 +453,20 @@ theorem line_st {G : Nat → UInt8} {s : Frame.State} (h : Line w G [] s) : St w
 
 /-- **From the first byte to a route's handler.** On call data whose first four bytes are the
 selector of `sig` (at least four bytes), the program's selector dispatch runs the first route for
-`sig`; its handler may start from any memory. -/
-theorem main_line {sig : String} {body : EvmStmt} (hR : HaltOk R) {cv cds : Nat}
+`sig`; its handler may start from any memory. It holds for every program whose `main` is a selector
+dispatch. -/
+theorem main_line {prog : EvmProg} {sig : String} {body : EvmStmt} (hR : HaltOk R) {cv cds : Nat}
     (hc : CtxVals ctx cv cds)
-    (hm : ∃ L fb, zku1Prog.main = EvmDsl.selectorDispatch L fb ∧ firstMatch (selVal sig) L = some body)
+    (hm : ∃ L fb, prog.main = EvmDsl.selectorDispatch L fb ∧ firstMatch (selVal sig) L = some body)
     (h4 : 4 ≤ cds)
     (hsel : Bytes.toNat (ctx.calldata.sliceD 0 32 0) >>> 224 = (abiSelector32 sig).toNat)
-    (hbody : ∀ G, EvmHoare zku1Prog.fns ctx zku1Prog.fns.size 0 (Line w G []) (fun _ => False) R body) :
-    EvmHoare zku1Prog.fns ctx zku1Prog.fns.size 0 (fun s => s.world = w ∧ s.machine.stack = [])
-      (fun _ => False) R zku1Prog.main := by
+    (hbody : ∀ G, EvmHoare prog.fns ctx prog.fns.size 0 (Line w G []) (fun _ => False) R body) :
+    EvmHoare prog.fns ctx prog.fns.size 0 (fun s => s.world = w ∧ s.machine.stack = [])
+      (fun _ => False) R prog.main := by
   obtain ⟨L, fb, hmain, hfm⟩ := hm
   rw [hmain]
   intro s hs
-  refine (?_ : EvmHoare zku1Prog.fns ctx zku1Prog.fns.size 0 (Line w (mb s.machine.memory) [])
+  refine (?_ : EvmHoare prog.fns ctx prog.fns.size 0 (Line w (mb s.machine.memory) [])
     (fun _ => False) R (EvmDsl.selectorDispatch L fb)) s ⟨hs.1, rfl, by rw [hs.2]; rfl⟩
   generalize mb s.machine.memory = F
   have hlt : krun cv cds ctx.calldata (EvmDsl.eLt EvmDsl.eCalldataSize (EvmDsl.pushNat 4)) (F, []) =
@@ -473,7 +474,7 @@ theorem main_line {sig : String} {body : EvmStmt} (hR : HaltOk R) {cv cds : Nat}
   have hst : krun cv cds ctx.calldata (EvmDsl.setVar 0 EvmDsl.eCallSelector) (F, []) =
       some (upd F 0 (word (Bytes.toNat (ctx.calldata.sliceD 0 32 0) >>> 224)), []) := rfl
   rw [hsel] at hst
-  have dsp := dispatch_body (fns := zku1Prog.fns) (ctx := ctx) (rank := zku1Prog.fns.size) (w0 := w)
+  have dsp := dispatch_body (fns := prog.fns) (ctx := ctx) (rank := prog.fns.size) (w0 := w)
     hR (rd_upd_word F 0 (abiSelector32 sig).toNat) fb
     (Tactics.hoare_weaken (fun _ h => ⟨h.1, h.2.1, by rw [h.2.2]; rfl⟩) (fun _ h => h) (fun _ h => h)
       (hbody _)) L (by rw [← selVal_eq]; exact hfm)
@@ -506,11 +507,11 @@ section Node
 variable {ctx : CallContext} {R : Except Fault Frame.Exit → Prop} {w : World}
 
 /-- A call of `fn 10` with the header words and children in memory. -/
-theorem call_knode (hR : HaltOk R) {cv cds : Nat} (hc : CtxVals ctx cv cds) {rank hidden : Nat}
-    (hrank : 10 < rank) (G : Nat → UInt8) :
-    EvmHoare zku1Prog.fns ctx rank hidden (Line w G []) (Line w (knodeMem G) []) R
+theorem call_knode {fns : Array EvmFn} (hfn : fns[10]? = some fKNode) (hR : HaltOk R) {cv cds : Nat}
+    (hc : CtxVals ctx cv cds) {rank hidden : Nat} (hrank : 10 < rank) (G : Nat → UInt8) :
+    EvmHoare fns ctx rank hidden (Line w G []) (Line w (knodeMem G) []) R
       (.callFn Zku1.fnKNode) :=
-  hoare_callFn hR hrank fn10 fun _ => krun_line hR hc (knode_run cv cds ctx.calldata G)
+  hoare_callFn hR hrank hfn fun _ => krun_line hR hc (knode_run cv cds ctx.calldata G)
 
 /-- Memory after `binHashNode` reads its arguments. -/
 def nodeArgs (cd : Bytes) (G : Nat → UInt8) : Nat → UInt8 :=
@@ -575,7 +576,7 @@ theorem node_body {cv : Nat} (hc : CtxVals ctx cv 164) (hcv : cv = 0)
     (hoare_seq (krun_line hR hc s1) (hoare_seq (krun_line hR hc (s2 _))
     (hoare_seq (krun_line hR hc (s3 _)) (hoare_seq (kneed_line hR hc c3 nz)
     (hoare_seq (krun_line hR hc (s4 _)) (hoare_seq (krun_line hR hc (s5 _))
-    (hoare_seq (call_knode hR hc fn10_lt _)
+    (hoare_seq (call_knode fn10 hR hc fn10_lt _)
     (hoare_seq (krun_sound hR hc _ (r1 _)) (hoare_seq (krun_sound hR hc _ (r2 _))
       (line_ret out)))))))))))
 
@@ -1097,7 +1098,7 @@ theorem body_line (hR : HaltOk R) {cv cds : Nat} (hc : CtxVals ctx cv cds) {hidd
       some (cs5 (cs4 (cs3 cd (cs2 (cs1 G)))), []) from rfl))
     (hoare_seq (krun_line hR hc (show krun cv cds cd _ (cs5 (cs4 (cs3 cd (cs2 (cs1 G)))), []) =
       some (cs6 (cs5 (cs4 (cs3 cd (cs2 (cs1 G))))), []) from rfl))
-    (hoare_seq (call_knode hR hc (by decide) _)
+    (hoare_seq (call_knode fn10 hR hc (by decide) _)
     (krun_line hR hc (show krun cv cds cd _ (knodeMem (cs6 (cs5 (cs4 (cs3 cd (cs2 (cs1 G)))))), []) =
       some (climbStep cd G, []) from rfl))))))))
 
