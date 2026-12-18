@@ -32,6 +32,7 @@ pub mod qax;
 pub mod qrom_agg;
 pub mod quasi;
 pub mod sphincs;
+mod stages;
 pub mod symphony_tick;
 pub mod threshold;
 pub mod wiring;

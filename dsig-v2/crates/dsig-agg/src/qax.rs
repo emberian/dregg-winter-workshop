@@ -721,7 +721,7 @@ pub fn trace_certificate(stmt: &CertStatement, roster: &Roster, sigs: &[Vec<u8>]
 /// certificate posted on chain or sent to light clients; `Offchain`: prover time first); the
 /// verifier must be given the same two.
 pub fn prove_certificate(stmt: &CertStatement, roster: &Roster, sigs: &[Vec<u8>], target: BinTarget, dest: Destination) -> Result<CertificateProof, CertError> {
-    let st = Stages::start();
+    let st = crate::stages::Stages::start();
     stmt.check(roster)?;
     let (hints, inputs) = trace_certificate(stmt, roster, sigs)?;
     st.mark("trace");
@@ -751,48 +751,11 @@ pub fn prove_certificate(stmt: &CertStatement, roster: &Roster, sigs: &[Vec<u8>]
     Ok(CertificateProof { hints, batch, wiring })
 }
 
-/// `DSIG_QAX_TRACE=1`: the wall time of each stage of [`prove_certificate`] and
-/// [`verify_certificate`], printed to stderr (the Keccak-GKR's own phases are `DSIG_GKR_TRACE`).
-struct Stages {
-    t0: Option<std::time::Instant>,
-    last: std::cell::Cell<Option<std::time::Instant>>,
-}
-
-impl Stages {
-    fn start() -> Self {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let on = *ON.get_or_init(|| std::env::var_os("DSIG_QAX_TRACE").is_some_and(|v| v != "0"));
-        let now = on.then(std::time::Instant::now);
-        Stages { t0: now, last: std::cell::Cell::new(now) }
-    }
-
-    fn mark(&self, what: &str) {
-        if let Some(last) = self.last.get() {
-            let now = std::time::Instant::now();
-            eprintln!("[qax] {what:<16} {:>10.3} ms", (now - last).as_secs_f64() * 1e3);
-            self.last.set(Some(now));
-        }
-    }
-
-    /// Mark a stage that contains a sub-stage of `inner_ns`, printed separately.
-    fn mark_with(&self, what: &str, inner: &str, inner_ns: u64) {
-        if let (Some(last), Some(t0)) = (self.last.get(), self.t0) {
-            let now = std::time::Instant::now();
-            let all = (now - last).as_secs_f64() * 1e3;
-            let ins = inner_ns as f64 / 1e6;
-            eprintln!("[qax] {inner:<16} {ins:>10.3} ms");
-            eprintln!("[qax] {what:<16} {:>10.3} ms", all - ins);
-            eprintln!("[qax] total            {:>10.3} ms", (now - t0).as_secs_f64() * 1e3);
-            self.last.set(Some(now));
-        }
-    }
-}
-
 /// Accept `proof` for `stmt` over `roster`: the public checks ([`CertStatement::check`]), then
 /// the wired proof that every included voter's vote verifies. Succinct in the signatures (none
 /// are read), linear in the included voters.
 pub fn verify_certificate(stmt: &CertStatement, roster: &Roster, proof: &CertificateProof, target: BinTarget, dest: Destination) -> Result<(), CertError> {
-    let st = Stages::start();
+    let st = crate::stages::Stages::start();
     stmt.check(roster)?;
     st.mark("v.check");
     let calls = stmt.calls(roster, &proof.hints)?;
