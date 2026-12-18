@@ -341,3 +341,5 @@ solcost	dsig-solana-wire	lib	std	affine_folds_of_a_codeword_are_the_code_of_the_
 solcost	dsig-solana-wire	test:lean_sol_open	-	everyday80_shapes_are_the_lean_rows	light	-	-
 chain	panzk-zkvm	test:chain_cell	-	one_block_of_the_chain_is_a_cell_turn_a_fresh_receiver_checks the_emitted_asert_doubles_on_a_halflife_and_converges the_emitted_time_window_takes_the_median_and_bounds_the_drift	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
 profile	dsig-sheetpan	lib	-	transition::wrap::tests::params_are_the_lean_recursion_rows	light	-	-
+solcost-bank	dreggference-wire	lib	std	pool5_banked banked_lean_coreceipt_fill banked_lean_pool5_spend pool5_spend_d2_dummy pool5_payword	light	-	-
+solcost-bank	dreggference-node	bin:dreggfi-devnetd	-	fresh_pool_checks_all_five_frozen_banked_pins	light	-	-
