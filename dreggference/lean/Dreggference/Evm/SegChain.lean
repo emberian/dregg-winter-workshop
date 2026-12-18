@@ -358,32 +358,38 @@ theorem chain_entry {feats : List Feature} {code : ByteArray} {env : Env} (hcode
   exact entry_cont hc hmem hsize
 
 /-- **Jaune's run of a frame of instances.** On every frame state at pc 0 with an empty stack and
-empty memory whose recipient's storage is the environment's, Jaune's `Frame.run` agrees with the
-composed tree. Hypotheses as for `chain_entry`; `hst` by the environment the frame statement
-builds. -/
+empty memory, Jaune's `Frame.run` agrees with the composed tree, whatever the environment's
+storage: every instance enters with the recipient's storage read as observations (`called`), so
+no word of it is read from `env.store`. Hypotheses as for `chain_entry`. -/
 theorem chain_run {feats : List Feature} {code : ByteArray} {env : Env} (hcode : env.ctx.code = code)
     (hf : ∀ f ∈ feats, f.get env.ctx.block.rules.opcodes = true) {s : Stage} {rest : List Stage}
     {t : Tree} (hacc : Accepted feats code (s :: rest)) (h : SegChain feats code env (s :: rest))
     (ht : chainTree feats code (s :: rest) = some t)
     (h0 : s.start = 0) (hd0 : s.depth = 0) (hmem : env.mem s.base = fun _ => 0)
     (hsize : env.msize s.base = 0) (s0 : Frame.State) (hs : s0.machine.stack = [])
-    (hm : s0.machine.memory = .empty) (hst : env.store = storeOf env.ctx s0) :
-    (Res.of (Frame.run ⟨0, env.ctx, s0⟩)).Agrees (t.run env (strip s0)) :=
-  chain_entry hcode hf hacc h ht h0 hd0 hmem hsize s0 (match_entry env s0 hs hm hst)
+    (hm : s0.machine.memory = .empty) :
+    (Res.of (Frame.run ⟨0, env.ctx, s0⟩)).Agrees (t.run env (strip s0)) := by
+  have hc := chain_cont hcode hf rest s t hacc h ht
+  rw [h0, hd0] at hc
+  exact hc s0 (entry_match (by rw [hs]; rfl) (fun j hj => absurd hj (Nat.not_lt_zero _))
+    (by rw [hmem, hm]; rfl) (by rw [hsize, hm]; rfl) (by rw [hm]; exact ⟨0, rfl⟩) (by decide))
 
 /-! ## The frame statement -/
 
 open Classical in
 /-- **The statement of a frame of instances** (the counterpart of `keyStmt` for a frame supplied
 as basic-block instances): for a running frame at its first instruction, with empty stack and
-memory, that runs `code` at a fork with `feats`, in the environment of its context, its
-recipient's storage at entry, the observations `obs`, return data `rd` and memory snapshots
+memory, that runs `code` at a fork with `feats`, in the environment of its context, the
+observations `obs`, return data `rd` and memory snapshots
 `mem` / `msize`, where the receiver's checks hold (`SegChain`; the first stage the block at pc 0
-with no words, its snapshot the empty memory), the composed tree in that environment. -/
+with no words, its snapshot the empty memory), the composed tree in that environment. The
+environment holds no storage: instances read the recipient's storage as observed words (their
+entry is `called`), which the call tree's observations and the read/write table tie to the
+state, so the statement is a function of the context and the published words alone. -/
 noncomputable def segStmt (feats : List Feature) (code : ByteArray) (stages : List Stage)
     (obs : Nat → U256) (rd : Nat → Bytes) (mem : Nat → Nat → UInt8) (msize : Nat → Nat) :
     Frame.Running → Option (Tree × Env) := fun cr =>
-  let env : Env := { ctx := cr.context, store := storeOf cr.context cr.state, obs, rd, mem, msize }
+  let env : Env := { ctx := cr.context, store := fun _ => 0, obs, rd, mem, msize }
   match stages, chainTree feats code stages with
   | s :: rest, some t =>
     if cr.pc = 0 ∧ cr.state.machine.stack = [] ∧ cr.state.machine.memory = .empty ∧
@@ -418,7 +424,7 @@ theorem segStmt_sound {feats : List Feature} {code : ByteArray} {stages : List S
         subst hpc
         rfl
       rw [hrun]
-      exact chain_run hcode hf hacc hch ht h0 hd0 hmem hsize cr.state hs hm rfl
+      exact chain_run hcode hf hacc hch ht h0 hd0 hmem hsize cr.state hs hm
     · cases h
   · cases h
 
