@@ -499,7 +499,150 @@ theorem eqStep_spec {s : St} (h : Inv S s) {c w : Co} {r : V} {x ρ a : BinExt32
   rintro q s2 _ ⟨hq, hc2, he2⟩
   exact ⟨hq, hc2.trans hc1, he2.trans he1⟩
 
+/-! ## A piece's weight and point -/
+
+/-- The factor of a cover on the axis of `a` variables from position `pos` of `zv`. -/
+def coverVal (zv : List BinExt320) (pos a : Nat) : Cover → BinExt320
+  | .block f off => eqKj (off >>> f) (((zv.drop pos).take a).drop f) 0
+  | .repeat live => 1 + Tiling.prefixW ((zv.drop pos).take a) live
+
+/-- The free coordinates a cover adds to the piece's point. -/
+def coverPt {α : Type} (z : List α) (pos a : Nat) : Cover → List α
+  | .block f _ => ((z.drop pos).take a).take f
+  | .repeat _ => []
+
+def loopVal (zv : List BinExt320) : Nat → List (Nat × Cover) → BinExt320
+  | _, [] => 1
+  | pos, (a, cov) :: L => coverVal zv pos a cov * loopVal zv (pos + a) L
+
+def loopPt {α : Type} (z : List α) : Nat → List (Nat × Cover) → List α
+  | _, [] => []
+  | pos, (a, cov) :: L => coverPt z pos a cov ++ loopPt z (pos + a) L
+
+theorem All₂.append {α β : Type} {R : α → β → Prop} : ∀ {as cs : List α} {bs ds : List β}, All₂ R as bs →
+    All₂ R cs ds → All₂ R (as ++ cs) (bs ++ ds)
+  | _, _, _, _, .nil, h => h
+  | _, _, _, _, .cons h1 h, h2 => .cons h1 (All₂.append h h2)
+
+theorem loopPt_holds {s : St} {z : List Co} {zv : List BinExt320} (hz : All₂ (CoHolds S s) z zv) :
+    ∀ (pos : Nat) (L : List (Nat × Cover)), All₂ (CoHolds S s) (loopPt z pos L) (loopPt zv pos L)
+  | _, [] => .nil
+  | pos, (a, cov) :: L => by
+    have hc : All₂ (CoHolds S s) (coverPt z pos a cov) (coverPt zv pos a cov) := by
+      cases cov with
+      | block f _ => exact All₂.takeN f (All₂.takeN a (All₂.dropN pos hz))
+      | «repeat» _ => exact .nil
+    exact All₂.append hc (loopPt_holds hz (pos + a) L)
+
+theorem piece_loop (z : List Co) (zv : List BinExt320)
+    (body : Nat × Cover → Co × List Co × Nat → VM (ForInStep (Co × List Co × Nat)))
+    (hbody : ∀ (a : Nat) (cov : Cover) (c : Co) (pt : List Co) (pos : Nat) (x : BinExt320) (s : St), Inv S s →
+      All₂ (CoHolds S s) z zv → CoHolds S s c x →
+      Spec S s (body (a, cov) (c, pt, pos)) True (fun r s' => ∃ c', r = .yield (c', pt ++ coverPt z pos a cov, pos + a) ∧
+        CoHolds S s' c' (x * coverVal zv pos a cov) ∧ Same s s')) :
+    ∀ (L : List (Nat × Cover)) (c : Co) (pt : List Co) (pos : Nat) (x : BinExt320) (s : St), Inv S s →
+      All₂ (CoHolds S s) z zv → CoHolds S s c x →
+      Spec S s (forIn L (c, pt, pos) body) True (fun r s' => CoHolds S s' r.1 (x * loopVal zv pos L) ∧
+        r.2.1 = pt ++ loopPt z pos L ∧ Same s s')
+  | [], c, pt, pos, x, s, h, _, hc => by
+    rw [List.forIn_nil]
+    exact Spec.pure h _ ⟨by show CoHolds S s c (x * 1); rw [show x * (1 : BinExt320) = x by grind]; exact hc,
+      by simp [loopPt], rfl, rfl⟩
+  | (a, cov) :: L, c, pt, pos, x, s, h, hz, hc => by
+    rw [List.forIn_cons]
+    refine Spec.bindT (hbody a cov c pt pos x s h hz hc) ?_
+    rintro r s1 hE ⟨c', rfl, hc', hc1, he1⟩
+    refine (piece_loop z zv body hbody L c' _ (pos + a) _ s1 hE.inv (CoL.mono hE hz) hc').conseq Iff.rfl ?_
+    rintro q s2 _ ⟨hq1, hq2, hc2, he2⟩
+    refine ⟨?_, ?_, hc2.trans hc1, he2.trans he1⟩
+    · rw [show x * loopVal zv pos ((a, cov) :: L) = x * coverVal zv pos a cov * loopVal zv (pos + a) L from by
+        show x * (coverVal zv pos a cov * loopVal zv (pos + a) L) = _; grind]
+      exact hq1
+    · rw [hq2, List.append_assoc]; rfl
+
+/-- **`pieceWeight`** from a coefficient standing for `a0`: the coefficient
+stands for `a0 · loopVal`, and the point is `loopPt`, over the axes and covers
+from position 6 (the word's six coordinates come first). -/
+theorem pieceWeight_spec {s : St} (h : Inv S s) {acc : Co} {a0 : BinExt320} (ha : CoHolds S s acc a0)
+    (axes : List Nat) (p : Piece) {z : List Co} {zv : List BinExt320} (hz : All₂ (CoHolds S s) z zv) :
+    Spec S s (pieceWeight acc axes p z) True (fun r s' => CoHolds S s' r.1 (a0 * loopVal zv 6 (axes.zip p.covers)) ∧
+      r.2 = loopPt z 6 (axes.zip p.covers) ∧ Same s s') := by
+  unfold pieceWeight
+  dsimp only
+  refine Spec.bindT (piece_loop z zv _ ?_ (axes.zip p.covers) acc [] 6 a0 s h hz ha) ?_
+  · intro a cov c pt pos x s1 h1 hz1 hc
+    cases cov with
+    | block f off =>
+      refine Spec.bindT (eqBits_spec h1 hc (All₂.dropN f (All₂.takeN a (All₂.dropN pos hz1))) (off >>> f)) ?_
+      rintro c' s2 hE ⟨hc', hc2, he2⟩
+      exact Spec.pure hE.inv _ ⟨c', rfl, hc', hc2, he2⟩
+    | «repeat» live =>
+      refine Spec.bindT (prefixEq_spec _ _ live h1 (All₂.takeN a (All₂.dropN pos hz1))) ?_
+      rintro ⟨pf, ef⟩ s2 hE2 ⟨hp, -, hc2, he2⟩
+      refine Spec.bindT (coNot_spec hE2.inv hp) ?_
+      rintro d s3 hE3 ⟨hd, hc3, he3⟩
+      refine Spec.bindT (coMul_spec hE3.inv ((hc.mono hE2).mono hE3) hd) ?_
+      rintro m s4 hE4 ⟨hm, hc4, he4⟩
+      refine Spec.pure hE4.inv _ ⟨m, by simp [coverPt], hm, ?_, ?_⟩
+      · rw [hc4, hc3, hc2]
+      · rw [he4, he3, he2]
+  · rintro r s1 hE ⟨hr1, hr2, hc1, he1⟩
+    exact Spec.pure hE.inv _ ⟨hr1, by rw [hr2]; rfl, hc1, he1⟩
+
+/-! ## The layout of the closing parameters -/
+
+def convCover : Cover → Tiling.Cover
+  | .block f off => .block f (off >>> f)
+  | .repeat live => .rep live
+
+/-- A piece's axes and covers as `Dsig.Spine.Tiling` reads them. -/
+def convL (L : List (Nat × Cover)) : Tiling.Piece := L.map fun ac => (ac.1, convCover ac.2)
+
+/-- What `Closing.ok` requires of an axis and its cover. -/
+def AxisOk (ac : Nat × Cover) : Prop :=
+  match ac.2 with
+  | .block f off => f ≤ ac.1 ∧ off >>> f < 2 ^ (ac.1 - f)
+  | .repeat _ => True
+
+/-- **`loopVal` and `loopPt` are `Tiling.pieceWeight` and `Tiling.piecePoint`**
+when every block's index fits its free variables and the point covers the axes. -/
+theorem loop_model (zv : List BinExt320) : ∀ (L : List (Nat × Cover)) (pos : Nat), (∀ ac ∈ L, AxisOk ac) →
+    pos + (L.map (·.1)).sum ≤ zv.length →
+    loopVal zv pos L = Tiling.pieceWeight (convL L) (zv.drop pos) ∧
+      loopPt zv pos L = Tiling.piecePoint (convL L) (zv.drop pos)
+  | [], _, _, _ => ⟨rfl, rfl⟩
+  | (a, cov) :: L, pos, hok, hlen => by
+    have hl : pos + a + (L.map (·.1)).sum ≤ zv.length := by simp at hlen; omega
+    obtain ⟨ih1, ih2⟩ := loop_model zv L (pos + a) (fun ac h => hok ac (List.mem_cons_of_mem _ h)) hl
+    have hd : (zv.drop pos).drop a = zv.drop (pos + a) := by rw [List.drop_drop]
+    have ha := hok (a, cov) (List.mem_cons_self ..)
+    cases cov with
+    | block f off =>
+      obtain ⟨hf, hoff⟩ := ha
+      refine ⟨?_, ?_⟩
+      · show coverVal zv pos a (.block f off) * loopVal zv (pos + a) L =
+          Tiling.eqAt (((zv.drop pos).take a).drop f) (off >>> f) * Tiling.pieceWeight (convL L) ((zv.drop pos).drop a)
+        rw [ih1, hd]
+        congr 1
+        show eqKj (off >>> f) _ 0 = _
+        rw [eqKj_eqAt _ _ 0 (by
+          simp only [Nat.pow_zero, Nat.div_one, List.length_drop, List.length_take]
+          have : min a (zv.length - pos) = a := by omega
+          rw [this]; exact hoff), Nat.pow_zero, Nat.div_one]
+      · show coverPt zv pos a (.block f off) ++ loopPt zv (pos + a) L =
+          ((zv.drop pos).take a).take f ++ Tiling.piecePoint (convL L) ((zv.drop pos).drop a)
+        rw [ih2, hd]; rfl
+    | «repeat» live =>
+      refine ⟨?_, ?_⟩
+      · show coverVal zv pos a (.repeat live) * loopVal zv (pos + a) L =
+          (1 - Tiling.prefixW ((zv.drop pos).take a) live) * Tiling.pieceWeight (convL L) ((zv.drop pos).drop a)
+        rw [ih1, hd]
+        show (1 + _) * _ = _
+        grind
+      · show loopPt zv (pos + a) L = Tiling.piecePoint (convL L) ((zv.drop pos).drop a)
+        rw [ih2, hd]
+
 #assert_std_axioms coMul_spec coAdd_spec coEqV_spec eqBits_spec eqKj_eqAt prefixEq_spec selector_spec
-  pieceSelectors_spec eqP_loop eqP_foldlM
+  pieceSelectors_spec eqP_loop eqP_foldlM pieceWeight_spec loop_model
 
 end PanZk.Zkvm.TransparentClosingTiling
