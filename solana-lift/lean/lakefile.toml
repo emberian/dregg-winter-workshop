@@ -56,6 +56,13 @@ root = "SolanaLiftPath"
 name = "solana-lift-mixed"
 root = "SolanaLiftMixed"
 
+# How often candidate circuit rewritings apply to a block's recorded runs and what they would
+# save, each operation priced with the lowering's own gadgets (SolanaLiftRewriteCensus):
+# `solana-lift-rewrite-census replay <block dir> [lift-block.tsv]`.
+[[lean_exe]]
+name = "solana-lift-rewrite-census"
+root = "SolanaLiftRewriteCensus"
+
 # The Solana programs of the cell classes (SolanaLift.Compile.Cells) and of the principal
 # registry (SolanaLift.Compile.Principal.regProgram) through trjitt's compileToElf, with their
 # stepBound, and the voice class's test vectors from Voice.step:
