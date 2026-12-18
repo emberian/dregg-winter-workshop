@@ -28,6 +28,10 @@ checks it on transaction 24 of mainnet block 26651203.
   giving `snd`: `recoverSender chainId tx = .ok snd`.
 * `recoverSender_eip155`: the same for an EIP-155 legacy transaction whose `v` is
   `35 + 2 chainId + y`.
+* `recoverSender_pre155`, `recoverSender_parity`: the same for a legacy transaction with `v = 27 + y`,
+  and for every kind at once through `Parity`.
+* `sigPayload`, `signingHash_payload`: the bytes whose Keccak-256 is `tx.signingHash`, for every
+  kind of transaction.
 * `recoverSender_sidecar`: from an accepted sidecar circuit (`circuit.Holds input`) whose
   linked words are the transaction's signing hash and whose public bits are its `r`, `s` and
   parity, and low `s`: `recoverSender chainId tx = .ok snd` for `snd = keyAddress Q`. The range
@@ -109,7 +113,100 @@ theorem recoverSender_eip155 (hA : RecoverAgrees) {chainId : UInt64} {tx : Jaune
   simp only [Except.assert, hv', ite_true]
   rw [show tx.v - 35 - chainId.toNat * 2 = y by omega, hrec]
 
-#assert_std_axioms recoverSender_typed recoverSender_eip155
+/-- **The sender of a legacy transaction signed before EIP-155**, for `v = 27 + y`. -/
+theorem recoverSender_pre155 (hA : RecoverAgrees) {chainId : UInt64} {tx : Jaune.Transaction} {h : U256}
+    {Q : Nat × Nat} {snd : Address} {gp : Nat} {to : Option Address} {y : Nat}
+    (htype : tx.type = .legacy gp to)
+    (hh : tx.signingHash = some h)
+    (hr0 : 0 < tx.r.toU256.toNat) (hrn : tx.r.toU256.toNat < secp256k1.curveOrder)
+    (hs0 : 0 < tx.s.toU256.toNat) (hslow : tx.s.toU256.toNat ≤ secp256k1.curveOrder / 2)
+    (hy : y < 2) (hv : tx.v = 27 + y)
+    (hsig : Dsig.Curves.Secp256k1.ecrecover h.toNat tx.r.toU256.toNat tx.s.toU256.toNat y = some Q)
+    (haddr : keyAddress Q = some snd) :
+    recoverSender chainId tx = .ok snd := by
+  obtain ⟨hr, hs⟩ := ranges_ok hr0 hrn hs0 hslow
+  have hrec : secp256k1.recover h (Nat.toBool y) tx.r.toU256 tx.s.toU256 = some snd := by
+    have hhalf : secp256k1.curveOrder / 2 < secp256k1.curveOrder := by decide
+    rw [hA h _ _ (Nat.toBool y) Q hr0 hrn hs0 (by omega) (by rw [toBool_toNat _ hy]; exact hsig), haddr]
+  unfold recoverSender
+  simp only [bind, Except.bind, hr, hs, ite_false, hh, Option.toExcept, pure, Except.pure, htype]
+  have h27 : tx.v = 27 ∨ tx.v = 28 := by omega
+  rw [if_pos h27, show tx.v - 27 = y by omega, hrec]
+
+/-- **How a transaction's `v` gives the recovery parity `y`**, by its kind: a typed transaction's
+`v` is the parity; an EIP-155 legacy transaction's is `35 + 2 chainId + y`; a legacy transaction
+signed before EIP-155 has `27 + y`. -/
+inductive Parity (chainId : UInt64) (tx : Jaune.Transaction) (y : Nat) : Prop
+  | typed (htype : ∀ gp to, tx.type ≠ .legacy gp to) (hv : tx.v = y)
+  | eip155 {gp : Nat} {to : Option Address} (htype : tx.type = .legacy gp to)
+      (hv : tx.v = 35 + 2 * chainId.toNat + y)
+  | pre155 {gp : Nat} {to : Option Address} (htype : tx.type = .legacy gp to) (hv : tx.v = 27 + y)
+
+/-- **The sender of a transaction of any kind, from Dsig's recovery**: the signing hash, `r` and
+`s` in range with `s` low, the parity `y` a bit that the transaction's `v` gives by its kind
+(`Parity`), Dsig's `ecrecover` at `y` giving `Q`, and `Q`'s address `snd`. -/
+theorem recoverSender_parity (hA : RecoverAgrees) {chainId : UInt64} {tx : Jaune.Transaction} {h : U256}
+    {Q : Nat × Nat} {snd : Address} {y : Nat}
+    (hh : tx.signingHash = some h)
+    (hr0 : 0 < tx.r.toU256.toNat) (hrn : tx.r.toU256.toNat < secp256k1.curveOrder)
+    (hs0 : 0 < tx.s.toU256.toNat) (hslow : tx.s.toU256.toNat ≤ secp256k1.curveOrder / 2)
+    (hy : y < 2) (hp : Parity chainId tx y)
+    (hsig : Dsig.Curves.Secp256k1.ecrecover h.toNat tx.r.toU256.toNat tx.s.toU256.toNat y = some Q)
+    (haddr : keyAddress Q = some snd) :
+    recoverSender chainId tx = .ok snd := by
+  cases hp with
+  | typed htype hv => subst hv; exact recoverSender_typed hA htype hh hr0 hrn hs0 hslow hy hsig haddr
+  | eip155 htype hv => exact recoverSender_eip155 hA htype hh hr0 hrn hs0 hslow hy hv hsig haddr
+  | pre155 htype hv => exact recoverSender_pre155 hA htype hh hr0 hrn hs0 hslow hy hv hsig haddr
+
+#assert_std_axioms recoverSender_typed recoverSender_eip155 recoverSender_pre155 recoverSender_parity
+
+/-! ## The signing payload
+
+`sigPayload tx` is the byte string whose Keccak-256 is `tx.signingHash`, for every kind of
+transaction (`signingHash_payload`): the bytes a signature circuit hashes. -/
+
+/-- The bytes Jaune's `Transaction.signingHash` hashes: the RLP list of the transaction's fields
+without its signature (after the type byte for a typed transaction; with `chainId, "", ""` for an
+EIP-155 legacy transaction, whose chain id is `(v - 35) / 2`). -/
+def sigPayload (tx : Jaune.Transaction) : Bytes :=
+  match tx.type with
+  | .legacy gasPrice receiver =>
+    if tx.v = 27 || tx.v = 28 then
+      Rlp.Item.toBytes <| .list [.bytes tx.nonce.toBytes.sig, .bytes gasPrice.toBytes, .bytes tx.gasLimit.toBytes,
+        .bytes ((receiver <&> Address.toBytes).getD []), .bytes tx.value.toBytes, .bytes tx.data]
+    else
+      Rlp.Item.toBytes <| .list [.bytes tx.nonce.toBytes.sig, .bytes gasPrice.toBytes, .bytes tx.gasLimit.toBytes,
+        .bytes ((receiver <&> Address.toBytes).getD []), .bytes tx.value.toBytes, .bytes tx.data,
+        .bytes ((tx.v - 35) / 2).toBytes, .bytes [], .bytes []]
+  | .eip2930 chainId gasPrice receiver accessList =>
+    .cons (0x01 : UInt8) <| Rlp.Item.toBytes <| .list [.bytes chainId.toBytes.sig, .bytes tx.nonce.toBytes.sig,
+      .bytes gasPrice.toBytes, .bytes tx.gasLimit.toBytes, .bytes ((receiver <&> Address.toBytes).getD []),
+      .bytes tx.value.toBytes, .bytes tx.data, accessList.toRlpItem]
+  | .eip1559 chainId maxPriorityFee maxFee receiver accessList =>
+    .cons (0x02 : UInt8) <| Rlp.Item.toBytes <| .list [.bytes chainId.toBytes.sig, .bytes tx.nonce.toBytes.sig,
+      .bytes maxPriorityFee.toBytes, .bytes maxFee.toBytes, .bytes tx.gasLimit.toBytes,
+      .bytes ((receiver <&> Address.toBytes).getD []), .bytes tx.value.toBytes, .bytes tx.data, accessList.toRlpItem]
+  | .eip4844 chainId maxPriorityFee maxFee receiver accessList maxBlobFee blobHashes =>
+    .cons (0x03 : UInt8) <| Rlp.Item.toBytes <| .list [.bytes chainId.toBytes.sig, .bytes tx.nonce.toBytes.sig,
+      .bytes maxPriorityFee.toBytes, .bytes maxFee.toBytes, .bytes tx.gasLimit.toBytes, .bytes receiver.toBytes,
+      .bytes tx.value.toBytes, .bytes tx.data, accessList.toRlpItem, .bytes maxBlobFee.toBytes,
+      .list <| blobHashes.map <| .bytes ∘ U256.toBytes]
+  | .eip7702 chainId maxPriorityFee maxFee receiver accessList auths =>
+    .cons (0x04 : UInt8) <| Rlp.Item.toBytes <| .list [.bytes chainId.toBytes.sig, .bytes tx.nonce.toBytes.sig,
+      .bytes maxPriorityFee.toBytes, .bytes maxFee.toBytes, .bytes tx.gasLimit.toBytes, .bytes receiver.toBytes,
+      .bytes tx.value.toBytes, .bytes tx.data, accessList.toRlpItem, .list <| auths.map Authorization.toRlpItem]
+
+/-- **Jaune's signing hash is Keccak-256 of `sigPayload`**, for every transaction. -/
+theorem signingHash_payload (tx : Jaune.Transaction) :
+    tx.signingHash = some (Bytes.keccak (sigPayload tx)) := by
+  unfold Transaction.signingHash sigPayload
+  cases tx.type with
+  | legacy gp to => dsimp only; split <;> rfl
+  | _ => rfl
+
+#assert_std_axioms signingHash_payload
+
 
 /-! ## From the sidecar's statement -/
 

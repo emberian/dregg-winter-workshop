@@ -219,6 +219,14 @@ root = "Dreggference.Evm.BlockCostMain"
 name = "evm-seg-cost"
 root = "Dreggference.Evm.SegCostMain"
 
+# A recorded block's signatures as instances of TxSigLink.senders_linked: each transaction's
+# signature circuit (TxSigCircuit.sigCircuit, by payload length), its public words and solved
+# witness, the hypotheses decided, the sidecar's input vectors and the linked bits, and the
+# block's transactions by kind and shape.
+[[lean_exe]]
+name = "evm-sig-emit"
+root = "Dreggference.Evm.TxSigEmit"
+
 [[lean_exe]]
 name = "evm-seg-ranges"
 root = "Dreggference.Evm.SegRangesMain"

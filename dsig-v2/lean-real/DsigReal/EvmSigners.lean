@@ -14,7 +14,8 @@ proposition). This module states Dreggference's signature theorems without them:
 * `recoverSender_sidecar'`: one accepted per-signature sidecar circuit whose public bits are a
   typed transaction's digest, `r`, `s` and parity gives `recoverSender = .ok` of its key's address.
 * `senders_linked'`: a linked sidecar batch of `n` copies and `n` accepted signature circuits whose
-  words are `n` transactions' fields: every transaction's sender is its published sender.
+  words are `n` transactions' (of any kind: the circuit's shape is the signing payload's length):
+  every transaction's sender is its published sender.
 * `senders_of_opening'`: the same from the sidecar verifier's checks against the MACs the receiver
   computes from the signature circuits' words, or a challenge in the parity link's counted sets.
 
@@ -55,18 +56,17 @@ theorem recoverSender_sidecar' {input : Nat → Dsig.Curves.Secp256k1.K} (hc : c
 /-- **A block's senders from one linked sidecar batch**, `TxSigLink.senders_linked` with the group
 law and the curve agreement proved. Who discharges the hypotheses: `h`, `hones` the sidecar proof's
 verification; `hL` the parity link (`senders_of_opening'`); `hsat` the binary proofs'
-verification; `hv` the receiver's check that word 12 is a bit; `hd` the decoding of the block's
-transactions. -/
+verification; `hv` the receiver's check that word 6 is a bit; `hd` the decoding of the block's
+transactions (any kind: `TxSigCircuit.Decoded`). -/
 theorem senders_linked' (n : Nat) (hn : 0 < n)
     {input : Nat → Dsig.Curves.Secp256k1.K} (h : (stack n circuit circuit.lgStride).Holds input)
     (hones : ∀ i, i < n → input (stackIdx (circuit.lgStride 0) i 0) = 1)
-    {S : Nat → SigShape} (hS : ∀ i, i < n → (S i).ok = true)
-    {io : Nat → List (BitVec 64)} {w : Nat → Nat → BitVec 64}
-    (hsat : ∀ i, i < n → (sigCircuit (S i)).Sat (io i) (w i))
-    (hv : ∀ i, i < n → Sym.pubNat (io i) 12 < 2)
+    {len : Nat → Nat} {io : Nat → List (BitVec 64)} {w : Nat → Nat → BitVec 64}
+    (hsat : ∀ i, i < n → (sigCircuit (len i)).Sat (io i) (w i))
+    (hv : ∀ i, i < n → Sym.pubNat (io i) 6 < 2)
     (hL : Linked n input (fun i => sigVals (io i)))
     {chainId : UInt64} {txs : Nat → Jaune.Transaction} {snd : Nat → Address}
-    (hd : ∀ i, i < n → Decoded (S i) (io i) (txs i) (snd i)) :
+    (hd : ∀ i, i < n → Decoded (len i) (io i) chainId (txs i) (snd i)) :
     ∀ i, i < n →
       Dsig.Curves.Secp256k1.ecrecover (sigVals (io i)).e (sigVals (io i)).r (sigVals (io i)).s (sigVals (io i)).v =
           some ((sigVals (io i)).qx, (sigVals (io i)).qy) ∧
@@ -74,7 +74,7 @@ theorem senders_linked' (n : Nat) (hn : 0 < n)
           (sigVals (io i)).r (sigVals (io i)).s = true ∧
         keyAddress ((sigVals (io i)).qx, (sigVals (io i)).qy) = some (snd i) ∧
         recoverSender chainId (txs i) = .ok (snd i) :=
-  senders_linked Secp256k1Group.groupLaw recoverAgrees' n hn h hones hS hsat hv hL hd
+  senders_linked Secp256k1Group.groupLaw recoverAgrees' n hn h hones hsat hv hL hd
 
 section opening
 
@@ -99,10 +99,9 @@ theorem senders_of_opening' (univK : List Dsig.Curves.Secp256k1.K) (hndK : univK
     {input : Nat → Dsig.Curves.Secp256k1.K} (h : (stack n circuit circuit.lgStride).Holds input)
     (hones : ∀ i, i < n → input (stackIdx (circuit.lgStride 0) i 0) = 1)
     (V : Nat → Dsig.Curves.Secp256k1.K) (hV : SecpPlaced lc L n V input)
-    {S : Nat → SigShape} (hS : ∀ i, i < n → (S i).ok = true)
-    {io : Nat → List (BitVec 64)} {w : Nat → Nat → BitVec 64}
-    (hsat : ∀ i, i < n → (sigCircuit (S i)).Sat (io i) (w i))
-    (hv : ∀ i, i < n → Sym.pubNat (io i) 12 < 2)
+    {len : Nat → Nat} {io : Nat → List (BitVec 64)} {w : Nat → Nat → BitVec 64}
+    (hsat : ∀ i, i < n → (sigCircuit (len i)).Sat (io i) (w i))
+    (hv : ∀ i, i < n → Sym.pubNat (io i) 6 < 2)
     (Sums : Nat → Nat → Nat) (hS' : ∀ r c, r < Rn → c < 128 → Sums r c ≤ bound (lc + 4))
     (hμ : ∀ r c, r < Rn → c < 128 → Sums r c % 2 = (gf128Bit (sigMac n io A r) c).toNat)
     (wG : Nat → Dsig.Curves.Secp256k1.K) (cG : Dsig.Curves.Secp256k1.K)
@@ -110,7 +109,7 @@ theorem senders_of_opening' (univK : List Dsig.Curves.Secp256k1.K) (hndK : univK
         (wG i + γ' * linkWeights gf128BitRep A γ inSize 11 lc L n 1 1282 Rn i) * V i) =
       cG + γ' * linkValue γ Sums Rn)
     {chainId : UInt64} {txs : Nat → Jaune.Transaction} {snd : Nat → Address}
-    (hd : ∀ i, i < n → Decoded (S i) (io i) (txs i) (snd i)) :
+    (hd : ∀ i, i < n → Decoded (len i) (io i) chainId (txs i) (snd i)) :
     (∀ i, i < n →
       Dsig.Curves.Secp256k1.ecrecover (sigVals (io i)).e (sigVals (io i)).r (sigVals (io i)).s (sigVals (io i)).v =
           some ((sigVals (io i)).qx, (sigVals (io i)).qy) ∧
@@ -136,7 +135,7 @@ theorem senders_of_opening' (univK : List Dsig.Curves.Secp256k1.K) (hndK : univK
             g * (lsum (List.range (2 ^ L)) (fun i => linkWeights gf128BitRep A γ inSize 11 lc L n 1 1282 Rn i * V i) -
               linkValue γ Sums Rn) = 0)).length ≤ 1) :=
   senders_of_opening Secp256k1Group.groupLaw recoverAgrees' univK hndK lc L n Rn hlc hfit hn0 hn A hAc γ hγ γ' hγ'
-    h hones V hV hS hsat hv Sums hS' hμ wG cG hopen hd
+    h hones V hV hsat hv Sums hS' hμ wG cG hopen hd
 
 end opening
 
