@@ -438,6 +438,7 @@ dreggference/web/public/*.wasm
 /dreggference/crates/dreggference-sdk/artifacts/evm/block_state.key
 /dreggference/crates/dreggference-sdk/artifacts/evm/block_state_templates.tsv
 /dreggference/crates/dreggference-sdk/artifacts/evm/tx15/
+/dreggference/crates/dreggference-sdk/artifacts/evm/block26651203/
 /dreggference/crates/dreggference-sdk/artifacts/evm/plain_24.pub
 /dreggference/crates/dreggference-sdk/artifacts/evm/plain_24.run
 /dreggference/crates/dreggference-sdk/artifacts/evm/plain_24.sec
