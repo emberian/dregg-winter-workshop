@@ -1,11 +1,10 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Lean.Data.Json
 import Solana.SlotReceipt
-import Dsig.Sidecar.Bls.CertWitness
-import Dsig.Sidecar.Bls.PairingWitness
+import Dsig.Sidecar.Bls.KeyWitness
 
 /-!
-# Mainnet Alpenglow certificates received, and their BLS sidecar witnesses
+# Mainnet Alpenglow certificates received, and their epoch's BLS key copies
 
 `alpenglow-cert-emit OUT (FOOTER STAKES OPENING CERTIFIED)...` reads, for each certificate of one
 epoch `E`:
@@ -36,23 +35,19 @@ what `SolanaLift.Consensus.Finality.finalized_is_execution` asks of a receipt's 
 It then checks that `bank` is the bank hash of `CERTIFIED`, and that every bitmap decodes
 (`Votor.decodeBitmap`) to exactly the footer's rank list and the sidecar's.
 
-It writes into `OUT`:
+It writes into `OUT` `alpenglow_keys_E.wit`, the epoch's key copies
+(`Dsig.Sidecar.Bls.Key.Witness.epoch`), one per ranked voter: the keys of
+`Consensus.keyTable (Votor.ranks s) bits` for every bitmap (`Consensus.keyTable_keys`), once per
+epoch. Before writing, it checks that the footers give one schedule and that every key copy
+satisfies the key circuit (`checksVanish`). It stops at the first failure and names it.
 
-* `alpenglow_keys_E.wit`: the epoch's key copies (`Dsig.Sidecar.Bls.Key.Witness.epoch`), one per
-  ranked voter, the keys of `Consensus.keyTable (Votor.ranks s) bits` for every bitmap
-  (`Consensus.keyTable_keys`);
-* per aggregate of a certificate, `V` its vote (`notarize`, and `finalize` on the slow path):
-  `alpenglow_cert_S_V.wit`, the certificate's copies over the epoch's decoded table with the
-  bitmap's bits, chained from the identity (`Dsig.Sidecar.Bls.Cert.Witness.chain`), and
-  `alpenglow_pairing_S_V.wit`, the pairing copy on the signature, the chain's end and
-  `H = hashToG2 msg dstPop` for `msg` the vote's wire payload (`Votor.Vote.payload`).
-
-These are the copies `Dsig.Sidecar.Bls.Received msg (keyTable (ranks s) bits) sig` speaks of, so a
-receiver of their proofs passes `Consensus.circuitChecks`' BLS check of Votor's vote
-(`Consensus.received_bls`). Before writing, it checks that the footers give one schedule, that
-every key, certificate and pairing copy satisfies its circuit (`checksVanish`), and that each
-certificate chain ends at the aggregate of its included keys. It stops at the first failure and
-names it.
+A certificate's own copies, over the epoch's decoded table with its bitmap's bits and the pairing
+copy on its signature, `H` and the chain's end (the copies
+`Dsig.Sidecar.Bls.Received msg (keyTable (ranks s) bits) sig` speaks of), are computed by the
+prover from these key copies: `dsig-sidecar`'s `bls12381::cert_copies` and
+`bls12381::witness::pairing_copy`, which give `Dsig.Sidecar.Bls.Cert.Witness.chain`'s and
+`Dsig.Sidecar.Bls.PairingWitness.witness`'s vectors (`cert_copies_are_the_lean_vectors`,
+`pairing_copy_is_the_lean_vector`).
 
 The schedule's and the target's `network` and the schedule's `anchor` are 0: `ranks`,
 `wellFormed`, `quorum`, the payloads and the opening do not read them.
@@ -180,33 +175,13 @@ def opening (j : Lean.Json) : Except String AlpenglowBlock.Witness := do
 def hexOf (b : List UInt8) : String :=
   String.ofList (b.flatMap fun x => [Nat.digitChar (x.toNat / 16), Nat.digitChar (x.toNat % 16)])
 
-/-- The certificate and pairing copies of one aggregate over the epoch's key copies `ks`, for the
-vote `v` and the decoded bits `bits`, checked; the vote's name for the file names. -/
-def aggWitnesses (s : Schedule) (ks : Array (Array Dsig.Bls12381.Fp)) (v : Vote) (bits : List Bool)
-    (sig : List UInt8) : IO (ByteArray × ByteArray) := do
-  let some msg := v.payload | fail "no payload"
-  let table := keyTable (ranks s) bits
-  let incl := Bls.included table
-  let (cs, S) := Bls.Cert.Witness.chain (Bls.Key.Witness.table ks) (table.map (·.2))
-  unless cs.size == table.length && cs.all (checksVanish Bls.Cert.circuit) do
-    fail "a certificate copy does not satisfy the certificate circuit"
-  unless (incl.mapM Dsig.Bls12381.decodeG1).map Dsig.Bls12381.aggregate == some S do
-    fail "the certificate's chain does not end at the included keys' aggregate"
-  let .aff ax ay := S | fail "the included keys' aggregate is the identity"
-  let .aff hx hy := Dsig.Bls12381.hashToG2 msg Dsig.Bls12381.dstPop | fail "H is the identity"
-  let some pw := Bls.PairingWitness.witness sig ax ay hx hy | fail "the signature does not decode"
-  unless checksVanish Bls.PairingCircuit.circuit pw do
-    fail "the pairing copy does not satisfy the pairing circuit"
-  return (Bls.Key.Witness.encodeAll cs, encodeWitness pw)
-
 /-- A captured footer's final certificate with its epoch's schedule, received: every bitmap decodes
 to the footer's rank list and the sidecar's, and `Votor.receive` with `AlpenglowBlock.runChecks`
 of the opening accepts the certificate (the admitted voters are `wellFormed`, the certified slot is
 in their epoch, `Votor.quorum` with `blsVerify`, the opening of the certified BlockId) for a
-target whose bank hash is the certified block's sidecar's. With it, the signature bytes of the
-notarize aggregate and of the finalize aggregate if any. -/
+target whose bank hash is the certified block's sidecar's. -/
 def certificate (footerPath solcapPath openingPath certifiedPath : System.FilePath) :
-    IO (Schedule × Certificate × List UInt8 × Option (List UInt8)) := do
+    IO (Schedule × Certificate) := do
   let (version, slot, block, notar, final) ←
     ok (finalCert (← ok (Lean.Json.parse (← IO.FS.readFile footerPath))))
   let (carrier, _, certs, rows) ← ok (solcap (← IO.FS.readBinFile solcapPath))
@@ -242,11 +217,10 @@ def certificate (footerPath solcapPath openingPath certifiedPath : System.FilePa
   unless certified == slot && bank == beBytes 32 got.bank do
     fail s!"the finalized bank hash is not the bank hash of block {certified}'s sidecar"
   line s!"slot {slot}: that is the bank hash its replay is checked against"
-  return (s, c, notar.sig, final.map (·.sig))
+  return (s, c)
 
-/-- Receive each footer's certificate and write the witnesses: the epoch's key copies once, which
-every certificate's copies are chained over, and each aggregate's certificate and pairing copies.
-The footers' schedules must be one schedule. -/
+/-- Receive each footer's certificate and write the epoch's key copies once, which every
+certificate's copies are chained over. The footers' schedules must be one schedule. -/
 def emit (dir : System.FilePath) (footers : List (Array System.FilePath)) : IO Unit := do
   let cs ← footers.mapM fun p => certificate p[0]! p[1]! p[2]! p[3]!
   let (s, _) :: _ := cs | fail "no footer"
@@ -254,21 +228,15 @@ def emit (dir : System.FilePath) (footers : List (Array System.FilePath)) : IO U
   let some ks := Bls.Key.Witness.epoch ((keyTable (ranks s) []).map (·.1)) | fail "a key does not decode"
   unless ks.size == (ranks s).length && ks.all (checksVanish Bls.Key.circuit) do
     fail "a key copy does not satisfy the key circuit"
-  let mut out := [(s!"alpenglow_keys_{s.epoch}.wit", Bls.Key.Witness.encodeAll ks)]
-  for (_, c, nsig, fsig) in cs do
-    for (v, a, name, sig) in [(Vote.notarize c.slot c.block s.version, c.notar, "notarize", nsig)] ++
-        (match c.finalize, fsig with
-          | some fd, some fs => [(Vote.finalize c.slot s.version, fd, "finalize", fs)]
-          | _, _ => []) do
-      let (cw, pw) ← aggWitnesses s ks v a.bits sig
+  for (_, c) in cs do
+    for (a, name) in [(c.notar, "notarize")] ++ (c.finalize.map fun fd => [(fd, "finalize")]).getD [] do
       line s!"slot {c.slot} {name} aggregate: {(select (ranks s) a.bits).length} of \
-        {(ranks s).length} voters, {weight (select (ranks s) a.bits)} of {weight (ranks s)} stake; \
-        every copy satisfies its circuit"
-      out := out ++ [(s!"alpenglow_cert_{c.slot}_{name}.wit", cw), (s!"alpenglow_pairing_{c.slot}_{name}.wit", pw)]
+        {(ranks s).length} voters, {weight (select (ranks s) a.bits)} of {weight (ranks s)} stake"
+  let file := s!"alpenglow_keys_{s.epoch}.wit"
+  let bytes := Bls.Key.Witness.encodeAll ks
   IO.FS.createDirAll dir
-  for (file, bytes) in out do
-    IO.FS.writeBinFile (dir / file) bytes
-    line s!"{file} {bytes.size} fnv1a64 {fnv1a64 bytes}"
+  IO.FS.writeBinFile (dir / file) bytes
+  line s!"{file} {bytes.size} fnv1a64 {fnv1a64 bytes}"
 
 end Solana.AlpenglowCertEmit
 

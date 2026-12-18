@@ -525,10 +525,9 @@ mod tests {
     const SEPOLIA_SIGNATURE: &str = "b53834a0a21e3ada3fadec4cd055375165202fb208be095a52d80ab9addb7e13d32f518f6aa6b48ceacb26abb3d7605308bc302205460a2f053c5ae13703f07fb511f1cf721c7ba6af82cfbbe302d1cd91dac110cefa209e0c58a328e171951d";
     const DST_POP: &[u8] = b"BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_";
 
-    /// [`cert_copies`] gives the Lean witness generator's certificate vectors, element for
-    /// element: the first eight Sepolia rows, and the mainnet certificates of slots 482,658,308 and
-    /// 482,658,395 over epoch 1117's 644 keys (`alpenglow-cert-emit`, when emitted), the inclusion
-    /// bits read from the vectors' public slot.
+    /// [`cert_copies`] gives the Lean witness generator's certificate vectors
+    /// (`Dsig.Sidecar.Bls.Cert.Witness.chain`, `sidecar-emit`), element for element: the first
+    /// eight Sepolia rows, the inclusion bits read from the vectors' public slot.
     #[test]
     fn cert_copies_are_the_lean_vectors() {
         let check = |keys: &[u8], cert: &[u8]| {
@@ -543,13 +542,6 @@ mod tests {
             assert_eq!(end, want);
         };
         check(KEYS8_WIT, CERT8_WIT);
-        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/circuits");
-        if let Ok(keys) = std::fs::read(format!("{dir}/alpenglow_keys_1117.wit")) {
-            for slot in [482_658_308u64, 482_658_395] {
-                let cert = std::fs::read(format!("{dir}/alpenglow_cert_{slot}_notarize.wit")).unwrap();
-                check(&keys, &cert);
-            }
-        }
     }
 
     fn unhex(h: &str) -> Vec<u8> {
@@ -937,11 +929,12 @@ mod tests {
     /// signers, 221 ranks apart) index the rank map of the epoch's stakes in each block's
     /// `SOLCAP01` sidecar (`block-*.footer.solcap`, 644 voters, the same in both). blst accepts
     /// each aggregate over its bitmap's keys with at least 80% of the stake. The epoch is proved
-    /// once on the 644 key copies and each certificate on that proof's committed table
-    /// (`alpenglow_keys_1117.wit`, `alpenglow_cert_<slot>_notarize.wit`,
-    /// `alpenglow_pairing_<slot>_notarize.wit`, written by `scripts/emit-all panzk/alpenglow-cert`):
-    /// the epoch's keys are the rank map's, each certificate's bits its bitmap's, `H` blst's hash of
-    /// its payload and `apk` blst's aggregate, and the receivers accept each on the one table
+    /// once on the 644 key copies (`alpenglow_keys_1117.wit`, written by `scripts/emit-all
+    /// panzk/alpenglow-cert`) and each certificate on that proof's committed table, its copies
+    /// computed here ([`cert_copies`] over the bitmap's bits, [`witness::pairing_copy`] on the
+    /// signature, blst's `H` of the payload and the chain's end): the epoch's keys are the rank
+    /// map's, each certificate's bits its bitmap's, `H` blst's hash of its payload and `apk` blst's
+    /// aggregate, and the receivers accept each on the one table
     /// commitment; another bit, the finalize payload's `H`, the other certificate's bits or
     /// signature, or another key order does not. Prints the epoch's and each certificate's prove
     /// and verify times, bytes and peak resident set.
@@ -995,12 +988,8 @@ mod tests {
             let footer = String::from_utf8(capture(&format!("block-{carrier}.footer.json"))).unwrap();
             let (slot, bits, sig, msg) = fast_certificate(&footer, table);
             assert_eq!((slot, slot / 432_000), (certified, carrier / 432_000));
-            let cert_copies =
-                parse_witnesses(&read(&format!("alpenglow_cert_{slot}_notarize.wit")), cert.cert.circuit.in_size).unwrap();
-            let pairing_copy =
-                parse_witnesses(&read(&format!("alpenglow_pairing_{slot}_notarize.wit")), cert.pairing.circuit.in_size)
-                    .unwrap()
-                    .remove(0);
+            let (cert_copies, end) = cert_copies(&key_copies, &bits);
+            let pairing_copy = witness::pairing_copy(&sig, &blst_hash(&msg), &[end[1], end[2]]).unwrap();
             reset_peak();
             let t = Instant::now();
             let (public, proof) = cert.prove::<FpBls381>(&tstate, &cert_copies, &pairing_copy, &mut rng).unwrap();

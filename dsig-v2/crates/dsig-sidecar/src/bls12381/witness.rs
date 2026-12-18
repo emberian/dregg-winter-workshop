@@ -520,10 +520,9 @@ mod tests {
     use super::*;
     use crate::bls12381::{pairing_public_of_bits, parse_witnesses, PAIRING_PUBLIC_BITS};
 
-    /// The pairing copy is the Lean vector, element for element: the Sepolia aggregate
-    /// (`bls_pairing_sepolia.wit`) and, when emitted, the mainnet certificates of slots
-    /// 482,658,308 and 482,658,395 (`alpenglow-cert-emit`); signature, `H` and `apk` read back
-    /// from the vectors' public bits.
+    /// The pairing copy is the Lean vector (`Dsig.Sidecar.Bls.PairingWitness`, `sidecar-emit`),
+    /// element for element: the Sepolia aggregate (`bls_pairing_sepolia.wit`), signature, `H` and
+    /// `apk` read back from the vector's public bits.
     #[test]
     fn pairing_copy_is_the_lean_vector() {
         assert_eq!(pb(63) + SIG_SIZE, 12_553);
@@ -538,11 +537,5 @@ mod tests {
             }
         };
         check(include_bytes!("../../circuits/bls_pairing_sepolia.wit"));
-        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/circuits");
-        for slot in [482_658_308u64, 482_658_395] {
-            if let Ok(b) = std::fs::read(format!("{dir}/alpenglow_pairing_{slot}_notarize.wit")) {
-                check(&b);
-            }
-        }
     }
 }
