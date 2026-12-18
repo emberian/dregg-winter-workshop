@@ -136,8 +136,12 @@ who discharges it:
   driver by induction: `StateInvFrame.Frame.runTop_inv`). The three recorded pre-states satisfy
   both with `X` empty (`evm-block-replay --ops`). Every statement's `run` may assume both of the
   state it runs on. `noCodeStmt`'s `hTe` holds on every fork without the touched-account sweep.
-* Not covered by any form: creation transactions and precompile targets (none occurs in the
-  recorded blocks; precompile targets have `preStmt`); a set-code tuple whose code write erases a
+* Contract creation transactions: `TxCreate.createStmt`, whose init frame is `InitRuns` (a frame
+  circuit or call tree for the transaction's data as code, none built), with `hN` (the new address
+  as Keccak-256 of the sender and nonce), `hX` (it is outside `X`), `hWn`, `hWf` (words), and the
+  deposit (200 gas per byte, the size limit, the `0xEF` prefix) computed in `InitEnd.top`;
+  `TxCreate.collideStmt` when the new address already has code or a nonce (no frame hypothesis).
+* Not covered by any form: a set-code tuple whose code write erases a
   nonempty authority (the zero address delegated by an authority with a designator and neither
   nonce nor balance); the kinds `OpCensus` reports as `none`. A tuple applied to an authority
   absent from the state map is `TxAuth.Auths.apply` with the empty account's words: under
