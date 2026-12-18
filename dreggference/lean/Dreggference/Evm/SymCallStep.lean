@@ -539,8 +539,11 @@ theorem callStep_cont {env : Env} {ev : Option Steps} {σ σ' : SymState} {op : 
     obtain ⟨hσ, hn⟩ := takeN_spec _ _ _ _ ht
     split at h
     · rename_i io is oo os hl
-      cases h
-      exact call_cont hop hat hσ hn hl hk
+      split at h
+      · cases h
+        exact callR_cont hop hat hσ hn hl hk
+      · cases h
+        exact call_cont hop hat hσ hn hl hk
     · rename_i io il oo ol hl
       cases h
       exact callR_cont hop hat hσ hn (by assumption) hk

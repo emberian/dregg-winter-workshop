@@ -668,24 +668,27 @@ theorem callStep_rename {σ σ' : SymState} {op : MessageOp} {m : Nat} {node : T
   · cases h
   · rename_i args rest ht
     rw [takeN_rename _ _ _ _ _ ht]
-    split at h <;> (try cases h)
+    split at h
+    all_goals (try split at h)
+    all_goals (try cases h)
+    all_goals (try (simp only [callRStep, Except.ok.injEq, Prod.mk.injEq] at h; obtain ⟨rfl, rfl⟩ := h))
     all_goals simp only [← List.map_drop, ‹List.drop _ args = _›, List.map_cons, List.map_nil, Expr.rename]
     all_goals first
       | (simp [Expr.rename, Data.rename, Tree.rename, ← mk_rename, ← wordOf_rename, ← offBase_rename,
         offDisp_rename, readAt_rename, Mem.put_rename, Size.grow_rename, Size.grows_rename, chargeMem_rename,
         Data.mkCd_rename, Data.mkPart_rename, Data.mkRd_rename, Mem.rename, Size.rename, Code.copy_rename,
-        Nat.add_assoc, rdCopy_rename, Store.rename, range'_shift, Src.rename, Size.growR_rename, rdCopyR_rename]
+        Nat.add_assoc, rdCopy_rename, Store.rename, range'_shift, Src.rename, Size.growR_rename, rdCopyR_rename, callRStep]
          split <;> simp [Expr.rename, Data.rename, Tree.rename, ← mk_rename, ← wordOf_rename, ← offBase_rename,
         offDisp_rename, readAt_rename, Mem.put_rename, Size.grow_rename, Size.grows_rename, chargeMem_rename,
         Data.mkCd_rename, Data.mkPart_rename, Data.mkRd_rename, Mem.rename, Size.rename, Code.copy_rename,
-        Nat.add_assoc, rdCopy_rename, Store.rename, range'_shift, Src.rename, Size.growR_rename, rdCopyR_rename]
+        Nat.add_assoc, rdCopy_rename, Store.rename, range'_shift, Src.rename, Size.growR_rename, rdCopyR_rename, callRStep]
          done)
       | (split
          all_goals (try rename_absurd)
          all_goals simp_all [Expr.rename, Data.rename, Tree.rename, ← mk_rename, ← wordOf_rename, ← offBase_rename,
         offDisp_rename, readAt_rename, Mem.put_rename, Size.grow_rename, Size.grows_rename, chargeMem_rename,
         Data.mkCd_rename, Data.mkPart_rename, Data.mkRd_rename, Mem.rename, Size.rename, Code.copy_rename,
-        Nat.add_assoc, rdCopy_rename, Store.rename, range'_shift, Src.rename, Size.growR_rename, rdCopyR_rename])
+        Nat.add_assoc, rdCopy_rename, Store.rename, range'_shift, Src.rename, Size.growR_rename, rdCopyR_rename, callRStep])
 
 /-- **A creation from a renamed state.** -/
 theorem createStep_rename {σ σ' : SymState} {op : MessageOp} {m : Nat} {node : Tree → Tree}

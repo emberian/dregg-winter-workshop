@@ -477,6 +477,17 @@ def frameSegs (feats : List Feature) (fr : FrameRec) (solve : Bool) (tm : Tmpls)
         let bad := (List.range sz).find? fun k => env.mem s'.base k != cm.getD k 0
         IO.eprintln s!"frame {fr.frame} hand-off {k} (pc {s.start} to {s'.start}): next snapshot size {sz}, \
           cut size {st.state.msize.eval envI}, first byte that differs {bad}"
+        -- the block's instructions (pc, opcode, the stack's top words) and the bytes that differ:
+        -- the next snapshot's, the cut's as `concMem` reads it, and `Mem.byte`'s
+        let (i, j) := bl[k]!
+        for q in [i:j] do
+          if let some r := runs[q]? then
+            IO.eprintln s!"  pc {r.pc} op 0x{String.ofList (Nat.toDigits 16 (code.byteD r.pc).toNat)} \
+              stack {(r.state.machine.stack.take 4).map (·.toNat)}"
+        let diffs := ((List.range sz).filter fun k => env.mem s'.base k != cm.getD k 0).take 16
+        for d in diffs do
+          IO.eprintln s!"  byte {d}: next snapshot {env.mem s'.base d}, cut {cm.getD d 0}, \
+            Mem.byte {st.state.mem.byte envI d}, this block's entry snapshot {env.mem s.base d}"
       slow s!"hand-off {k}" [("jump words", tHand), ("handed-in words", tWords), ("memory", tMem)]
   say "hand-offs checked"
   -- the frame's read/write table over the instances' records
