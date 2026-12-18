@@ -30,6 +30,8 @@ the refund capped by the fork's quotient and the gas used at least the call data
 -/
 
 namespace Dreggference.Evm.TxTreeStmt
+
+variable {X : Jaune.Address → Prop}
 open Jaune
 open Dreggference.Evm.BlockLog Dreggference.Evm.TxEnvelope Dreggference.Evm.Sym Dreggference.Evm.StateTrie
 open Dreggference.Evm.TxAuth (Auths AuthW authAcc authR authR_nil authSnd authSnd_nonce acp aworld
@@ -355,13 +357,13 @@ def rootCore {block : BlockContext} {tx : Jaune.Transaction} (snd t : Address)
     (hCf : credit Cf (o.used block.rules tx.gasLimit (Transaction.intrinsicGas block.rules tx 0).2
       (authR block.rules ws) * (p - block.baseFeePerGas)).toU256 ≠ emptyW)
     (hdep : depOf o.logs m.deps = .ok D') :
-    TxStmt block tx m.txs where
+    TxStmt X block tx m.txs where
   reads := reads
   writes := writes
   pre := m.Holds
   post := (m.tx (o.used block.rules tx.gasLimit (Transaction.intrinsicGas block.rules tx 0).2 (authR block.rules ws))
     (getTotalBlobGas tx) D').Holds
-  run := fun hc st bout hr hG => by
+  run := fun hc st bout _ hr hG => by
     have hall := (Acc.net_iff _ (view st) (upd (view st) writes)).mpr ⟨reads, writes, hnet, hr, rfl⟩
     simp only [txAcc] at hall
     obtain ⟨hvS, h1⟩ := steps_rd hall
@@ -497,7 +499,7 @@ def rootStmt {block : BlockContext} {tx : Jaune.Transaction} (snd t : Address)
     (hCf : credit Cf (o.used block.rules tx.gasLimit (Transaction.intrinsicGas block.rules tx 0).2 *
       (p - block.baseFeePerGas)).toU256 ≠ emptyW)
     (hdep : depOf o.logs m.deps = .ok D') :
-    TxStmt block tx m.txs :=
+    TxStmt X block tx m.txs :=
   rootCore snd t code code none [] m p S T Sf Cf evs o A reads writes D' hsg hto (by rw [hauth]; exact .nil)
     (fun h => absurd hauth h) false
     ⟨fun h => (by cases h), fun ⟨_, h⟩ => absurd h hpre⟩ hne
@@ -524,7 +526,7 @@ def delStmt {block : BlockContext} {tx : Jaune.Transaction} (snd t d : Address)
     (hCf : credit Cf (o.used block.rules tx.gasLimit (Transaction.intrinsicGas block.rules tx 0).2 *
       (p - block.baseFeePerGas)).toU256 ≠ emptyW)
     (hdep : depOf o.logs m.deps = .ok D') :
-    TxStmt block tx m.txs :=
+    TxStmt X block tx m.txs :=
   rootCore snd t C code (some (d, D)) [] m p S T Sf Cf evs o A reads writes D' hsg hto (by rw [hauth]; exact .nil)
     (fun h => absurd hauth h) false
     ⟨fun h => (by cases h), fun ⟨h, _⟩ => (by cases h)⟩
@@ -561,7 +563,7 @@ def preStmt {block : BlockContext} {tx : Jaune.Transaction} (snd t : Address)
     (hCf : credit Cf (o.used block.rules tx.gasLimit (Transaction.intrinsicGas block.rules tx 0).2 *
       (p - block.baseFeePerGas)).toU256 ≠ emptyW)
     (hdep : depOf o.logs m.deps = .ok D') :
-    TxStmt block tx m.txs :=
+    TxStmt X block tx m.txs :=
   rootCore snd t C C none [] m p S T Sf Cf evs o A reads writes D' hsg hto (by rw [hauth]; exact .nil)
     (fun h => absurd hauth h) true
     ⟨fun _ => ⟨rfl, hpre⟩, fun _ => rfl⟩ hne (delegated_none hdel) hTc rfl hadmit hR hnet
@@ -650,7 +652,7 @@ def noCodeStmt {block : BlockContext} {tx : Jaune.Transaction} (snd t : Address)
       (Transaction.intrinsicGas block.rules tx 0).2 * p).toU256 ≠ emptyW)
     (hCf : credit Cf ((RootEnd.finished (tx.gasLimit - ig) 0 []).used block.rules tx.gasLimit
       (Transaction.intrinsicGas block.rules tx 0).2 * (p - block.baseFeePerGas)).toU256 ≠ emptyW) :
-    TxStmt block tx m.txs :=
+    TxStmt X block tx m.txs :=
   rootStmt snd t ByteArray.empty m p S T Sf Cf _ _ _ reads writes m.deps hsg hto hauth hpre (.inr hne)
     (by simp [isValidDelegation, eoaDelegatedCodeLength]) (by rw [hTc]; rfl) hadmit
     (emptyRuns ig Te hTe) hnet hSf hCf rfl
@@ -778,7 +780,7 @@ def treeStmt {block : BlockContext} {tx : Jaune.Transaction} (snd t : Address)
     (hCf : credit Cf (o.used block.rules tx.gasLimit (Transaction.intrinsicGas block.rules tx 0).2 *
       (p - block.baseFeePerGas)).toU256 ≠ emptyW)
     (hdep : depOf o.logs m.deps = .ok D') :
-    TxStmt block tx m.txs :=
+    TxStmt X block tx m.txs :=
   rootStmt snd t code m p S T Sf Cf evs o A reads writes D' hsg hto hauth hpre hne hdel hTc hadmit
     (keyTree_rootRuns hsg K hacc hdet) hnet hSf hCf hdep
 

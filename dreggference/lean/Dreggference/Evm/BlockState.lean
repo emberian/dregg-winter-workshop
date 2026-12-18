@@ -44,6 +44,8 @@ Keccak-256 has a collision.
 -/
 
 namespace Dreggference.Evm.BlockState
+
+variable {X : Jaune.Address → Prop}
 open Jaune
 open Dreggference.Finality
 open Dreggference.Finality.History (Raw)
@@ -809,17 +811,19 @@ theorem block_state (B : BlockS) (hB : B.ok = true) {pubIo : List (BitVec 64)} {
     (hsat : (stateCircuit B).Sat pubIo w)
     {fork : Fork} {parent : BlockChain} {blk : Block} {txs : List Jaune.Transaction}
     (hdec : blk.transactions.mapM (decodeTransaction (initBlockContext fork parent blk.header).rules) = .ok txs)
-    (ss : Stmts (initBlockContext fork parent blk.header)
+    (ss : Stmts X (initBlockContext fork parent blk.header)
       (Body.operations (initBlockContext fork parent blk.header) txs blk.ommers blk.withdrawals))
     (P0 : BlockOutput → Prop) (hfit : ss.Fits ((B.log w).flatMap entBefore) P0) (hP0 : P0 BlockOutput.init)
     (hlast : ∀ k, look ((B.log w).flatMap entBefore ++ ss.writes) k = look ((B.log w).flatMap entAfter) k)
-    (T0 : Node) (hT0 : Holds T0 parent.state) (hr0 : rootOf T0 = pubBytes pubIo 0) :
+    (T0 : Node) (hT0 : Holds T0 parent.state) (hr0 : rootOf T0 = pubBytes pubIo 0)
+    (hR : StateInv.Rules (initBlockContext fork parent blk.header).rules)
+    (hI : StateInv.StateOk X parent.state) :
     Collision ∨ ∃ q, Block.runBody fork parent blk = .ok q ∧ (∃ T', Holds T' q.state) ∧
       ∀ U, Holds U q.state → rootOf U = pubBytes pubIo 1 := by
   obtain ⟨L, P, P', ho, hcl, hr', hbe, haf⟩ := state_proved B hB hsat
   rw [← hbe] at hfit hlast
   rw [← haf] at hlast
-  rcases block_root hdec ss P0 L hfit hP0 hlast ho hcl T0 hT0 hr0 with hc | ⟨q, T', hq, hH, _, hU⟩
+  rcases block_root hdec ss P0 L hfit hP0 hlast ho hcl T0 hT0 hr0 hR hI with hc | ⟨q, T', hq, hH, _, hU⟩
   · exact .inl hc
   · exact .inr ⟨q, hq, ⟨T', hH⟩, fun U hU' => (hU U hU').trans hr'⟩
 

@@ -38,6 +38,8 @@ circuit or a call tree of path circuits supplies it, as for a transaction's top-
 -/
 
 namespace Dreggference.Evm.SysStmt
+
+variable {X : Jaune.Address → Prop}
 open Jaune
 open Dreggference.Evm.BlockLog Dreggference.Evm.Sym Dreggference.Evm.StateTrie
 open Dreggference.Evm.TxTreeStmt (getCode_of_view)
@@ -215,12 +217,12 @@ def sysStmt {block : BlockContext} (target : Address) (dataE : Except Transition
     (hdel : ¬ isValidDelegation code) (hTc : T.code = kec code.data.toList)
     (hR : SysRuns block target code data evs o) (hnet : Acc.net (sysAcc target T evs o) = some (reads, writes))
     (hQ : ∀ o b, Q o → Q { o with blockAccessListBuilder := b }) :
-    OpStmt block (.systemCall target dataE index) where
+    OpStmt X block (.systemCall target dataE index) where
   reads := reads
   writes := writes
   pre := Q
   post := Q
-  run := fun hc p hr hQp => by
+  run := fun hc p _ hr hQp => by
     obtain ⟨hcode, g1, hho, hv⟩ := sys_view hc hTc hR hnet hr
     subst hdata
     cases o with
@@ -271,12 +273,12 @@ def requestStmt {block : BlockContext} (type : UInt8) (target : Address) (index 
     (hdel : ¬ isValidDelegation code) (hTc : T.code = kec code.data.toList)
     (hR : SysRuns block target code [] evs (.finished rf out))
     (hnet : Acc.net (sysAcc target T evs (.finished rf out)) = some (reads, writes)) :
-    OpStmt block (.requestCall type target index) where
+    OpStmt X block (.requestCall type target index) where
   reads := reads
   writes := writes
   pre := m.Holds
   post := { m with reqs := reqAfter m.reqs type out }.Holds
-  run := fun hc p hr hp => by
+  run := fun hc p _ hr hp => by
     obtain ⟨hcode, g1, ⟨e, hrun, hve, hrf⟩, hv⟩ := sys_view hc hTc hR hnet hr
     obtain ⟨res, hres, hst, herr, hout⟩ := sys_finished (data := []) hsg hdel hpre hrun hrf
     rw [← hcode] at hres
@@ -313,12 +315,12 @@ every prefix whose block output holds the words `m` (`BlockLog.OutW.Holds`: amon
 Jaune's parse of the receipts so far gives the deposits `m.deps`, which each transaction's
 statement carried from its receipt's logs), `Body.step` succeeds, keeps the state and appends
 `0x00 ++ m.deps` to the requests when there are deposits. -/
-def depositStmt (block : BlockContext) (m : OutW) : OpStmt block .depositRequests where
+def depositStmt (block : BlockContext) (m : OutW) : OpStmt X block .depositRequests where
   reads := []
   writes := []
   pre := m.Holds
   post := { m with reqs := depAfter m.reqs m.deps }.Holds
-  run := fun _ p _ hp => by
+  run := fun _ p _ _ hp => by
     let p' : Body.Prefix := { p with
       requests := if m.deps.length > 0 then p.requests ++ [depositRequestType ++ m.deps] else p.requests }
     refine ⟨p', ?_, ⟨hp.gas, hp.blob, hp.keys, (parseDepositRequests_congr rfl).trans hp.deps, ?_⟩, rfl⟩
@@ -330,24 +332,24 @@ def depositStmt (block : BlockContext) (m : OutW) : OpStmt block .depositRequest
 /-- **The access-list build inhabits `OpStmt`**, with no reads and no writes, for every predicate
 on the block output that does not read the built list. Who discharges `hQ`: the choice of `Q`. -/
 def buildStmt (block : BlockContext) (Q : BlockOutput → Prop)
-    (hQ : ∀ o l, Q o → Q { o with blockAccessList := l }) : OpStmt block .buildAccessList where
+    (hQ : ∀ o l, Q o → Q { o with blockAccessList := l }) : OpStmt X block .buildAccessList where
   reads := []
   writes := []
   pre := Q
   post := Q
-  run := fun _ p _ hp =>
+  run := fun _ p _ _ hp =>
     ⟨{ p with blockAccessList := match block.rules.blockAccessListRules with
         | none => []
         | some _ => p.blockAccessListBuilder.build }, rfl, hQ p.toBlockOutput _ hp, rfl⟩
 
 /-- **The access list's item limit inhabits `OpStmt`**, with no reads and no writes; its `pre` is
 the limit. Who discharges it: `limit_none` on every fork without a block access list. -/
-def limitStmt (block : BlockContext) (Q : BlockOutput → Prop) : OpStmt block .checkAccessListLimit where
+def limitStmt (block : BlockContext) (Q : BlockOutput → Prop) : OpStmt X block .checkAccessListLimit where
   reads := []
   writes := []
   pre := fun o => Q o ∧ checkBlockAccessListGasLimit block.rules block.gasLimit o.blockAccessList = .ok ()
   post := Q
-  run := fun _ p _ hp => by
+  run := fun _ p _ _ hp => by
     have h2 : checkBlockAccessListGasLimit block.rules block.gasLimit p.blockAccessList = .ok () := hp.2
     refine ⟨p, ?_, hp.1, rfl⟩
     simp only [Body.step, Body.stepWith, h2, bind, Except.bind, pure, Except.pure]

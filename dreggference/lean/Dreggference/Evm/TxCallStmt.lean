@@ -14,6 +14,8 @@ net reads and surviving writes of the transaction's accesses (`TxTreeStmt.txAcc`
 -/
 
 namespace Dreggference.Evm.TxCallStmt
+
+variable {X : Jaune.Address → Prop}
 open Jaune
 open Dreggference.Evm.StateTrie Dreggference.Evm.BlockLog Dreggference.Evm.TxCall Dreggference.Evm.Sym
 open Dreggference.Evm.TxEnvelope Dreggference.Evm.TxTreeStmt
@@ -204,7 +206,7 @@ def callStmt {block : BlockContext} {tx : Jaune.Transaction} (snd t : Address)
       R.refund R.logs).used block.rules tx.gasLimit (Transaction.intrinsicGas block.rules tx 0).2 *
         (p - block.baseFeePerGas)).toU256 ≠ emptyW)
     (hdep : depOf R.logs m.deps = .ok D') :
-    TxStmt block tx m.txs :=
+    TxStmt X block tx m.txs :=
   rootStmt snd t code m p S T Sf Cf _ _ (fun a => a.sender = snd ∧ t ≠ a.sender) rs ws D' hsg hto hauth hpre
     (.inl hne) hdel hTc
     (fun st bout hc hG hS => by

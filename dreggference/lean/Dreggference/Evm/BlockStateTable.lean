@@ -17,6 +17,8 @@ table's conclusion, through `BlockTable.memValid_of_valid` and `BlockLog.Stmts.f
 -/
 
 namespace Dreggference.Evm.BlockStateTable
+
+variable {X : Jaune.Address → Prop}
 open Jaune
 open Dreggference.Finality
 open Dreggference.Finality.History (Raw)
@@ -25,7 +27,7 @@ open Dreggference.Evm.BlockLog Dreggference.Evm.BlockState Dreggference.Evm.Bloc
 open Dsig.Piop.MemCheck (Valid)
 set_option autoImplicit false
 
-theorem writes_eq_trace {block : BlockContext} : ∀ {ops : List BodyOperation} (ss : Stmts block ops),
+theorem writes_eq_trace {block : BlockContext} : ∀ {ops : List BodyOperation} (ss : Stmts X block ops),
     ss.writes = ss.trace.flatMap (·.2)
   | _, .nil => rfl
   | _, .cons s ss => by simp [Stmts.writes, Stmts.trace, writes_eq_trace ss]
@@ -67,13 +69,15 @@ theorem block_state_table (B : BlockS) (hB : B.ok = true) {pubIo : List (BitVec 
     (hsat : (stateCircuit B).Sat pubIo w)
     {fork : Fork} {parent : BlockChain} {blk : Block} {txs : List Jaune.Transaction}
     (hdec : blk.transactions.mapM (decodeTransaction (initBlockContext fork parent blk.header).rules) = .ok txs)
-    (ss : Stmts (initBlockContext fork parent blk.header)
+    (ss : Stmts X (initBlockContext fork parent blk.header)
       (Body.operations (initBlockContext fork parent blk.header) txs blk.ommers blk.withdrawals))
     (P0 : BlockOutput → Prop) (hP0 : P0 BlockOutput.init) (hch : ss.Chained P0)
     (ops : List (List Rec))
     (hops : List.Forall₂ (fun x y => (∀ e ∈ x.1, e ∈ y.1) ∧ x.2 = y.2) ss.trace (trace ops))
     (hv : Valid ((B.log w).flatMap entBefore) (accesses 0 ops) ((B.log w).flatMap entAfter))
-    (T0 : Node) (hT0 : Holds T0 parent.state) (hr0 : rootOf T0 = pubBytes pubIo 0) :
+    (T0 : Node) (hT0 : Holds T0 parent.state) (hr0 : rootOf T0 = pubBytes pubIo 0)
+    (hR : StateInv.Rules (initBlockContext fork parent blk.header).rules)
+    (hI : StateInv.StateOk X parent.state) :
     Collision ∨ ∃ q, Block.runBody fork parent blk = .ok q ∧ (∃ T', Holds T' q.state) ∧
       ∀ U, Holds U q.state → rootOf U = pubBytes pubIo 1 := by
   have hb : (((B.log w).flatMap entBefore).map (·.1)).Nodup := by
@@ -84,7 +88,7 @@ theorem block_state_table (B : BlockS) (hB : B.ok = true) {pubIo : List (BitVec 
     (ss.fits_iff _ _).2 ⟨memValid_of_sub _ _ _ hops hmv, hch⟩
   have hw : ss.writes = ops.flatMap recWrites := by
     rw [writes_eq_trace, flatMap_snd_of_forall₂ hops, trace_writes]
-  refine block_state B hB hsat hdec ss P0 hfit hP0 (fun k => ?_) T0 hT0 hr0
+  refine block_state B hB hsat hdec ss P0 hfit hP0 (fun k => ?_) T0 hT0 hr0 hR hI
   rw [hw, ← hlastT k, lookup_eq_look _ (by rw [keys_after]; exact hb)]
 
 #assert_std_axioms block_state_table
@@ -103,16 +107,18 @@ theorem block_state_table_bytes (bs : ByteArray) {B : BlockS} {L : List NodeTmpl
     {pubIo : List (BitVec 64)} {w : Nat → BitVec 64} (hsat : (stateCircuit B).Sat pubIo w)
     {fork : Fork} {parent : BlockChain} {blk : Block} {txs : List Jaune.Transaction}
     (hdec : blk.transactions.mapM (decodeTransaction (initBlockContext fork parent blk.header).rules) = .ok txs)
-    (ss : Stmts (initBlockContext fork parent blk.header)
+    (ss : Stmts X (initBlockContext fork parent blk.header)
       (Body.operations (initBlockContext fork parent blk.header) txs blk.ommers blk.withdrawals))
     (P0 : BlockOutput → Prop) (hP0 : P0 BlockOutput.init) (hch : ss.Chained P0)
     (ops : List (List Rec))
     (hops : List.Forall₂ (fun x y => (∀ e ∈ x.1, e ∈ y.1) ∧ x.2 = y.2) ss.trace (trace ops))
     (hv : Valid ((B.log w).flatMap entBefore) (accesses 0 ops) ((B.log w).flatMap entAfter))
-    (T0 : Node) (hT0 : Holds T0 parent.state) (hr0 : rootOf T0 = pubBytes pubIo 0) :
+    (T0 : Node) (hT0 : Holds T0 parent.state) (hr0 : rootOf T0 = pubBytes pubIo 0)
+    (hR : StateInv.Rules (initBlockContext fork parent blk.header).rules)
+    (hI : StateInv.StateOk X parent.state) :
     Collision ∨ ∃ q, Block.runBody fork parent blk = .ok q ∧ (∃ T', Holds T' q.state) ∧
       ∀ U, Holds U q.state → rootOf U = pubBytes pubIo 1 :=
-  block_state_table B (BlockStateKey.receive_ok hB).1 hsat hdec ss P0 hP0 hch ops hops hv T0 hT0 hr0
+  block_state_table B (BlockStateKey.receive_ok hB).1 hsat hdec ss P0 hP0 hch ops hops hv T0 hT0 hr0 hR hI
 
 #assert_std_axioms block_state_table_bytes
 

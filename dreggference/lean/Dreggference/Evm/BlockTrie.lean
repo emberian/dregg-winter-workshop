@@ -32,6 +32,8 @@ holding it has that root; or Keccak-256 has a collision.
 -/
 
 namespace Dreggference.Evm.BlockTrie
+
+variable {X : Jaune.Address → Prop}
 open Jaune
 open Dreggference.Finality
 open Dreggference.Finality.History (Raw)
@@ -558,12 +560,14 @@ are what the block's state-access circuit checks (each node of `P` and of each s
 hashed once, before and after); `hT0` and `hr0` are the chain's state at the parent's root. -/
 theorem block_root {fork : Fork} {parent : BlockChain} {blk : Block} {txs : List Jaune.Transaction}
     (hdec : blk.transactions.mapM (decodeTransaction (initBlockContext fork parent blk.header).rules) = .ok txs)
-    (ss : Stmts (initBlockContext fork parent blk.header)
+    (ss : Stmts X (initBlockContext fork parent blk.header)
       (Body.operations (initBlockContext fork parent blk.header) txs blk.ommers blk.withdrawals))
     (P0 : BlockOutput → Prop) (L : List AcctLog) (hfit : ss.Fits (before L) P0) (hP0 : P0 BlockOutput.init)
     (hlast : ∀ k, look (before L ++ ss.writes) k = look (after L) k)
     {r0 : Raw} {P P' : Node} (ho : Opened r0 P L) (hcl : Closed P P' L)
-    (T0 : Node) (hT0 : Holds T0 parent.state) (hr0 : rootOf T0 = r0) :
+    (T0 : Node) (hT0 : Holds T0 parent.state) (hr0 : rootOf T0 = r0)
+    (hR : StateInv.Rules (initBlockContext fork parent blk.header).rules)
+    (hI : StateInv.StateOk X parent.state) :
     Collision ∨ ∃ q T', Block.runBody fork parent blk = .ok q ∧ Holds T' q.state ∧ rootOf T' = rootOf P' ∧
       ∀ U, Holds U q.state → rootOf U = rootOf P' := by
   by_cases hc : Collision
@@ -576,7 +580,7 @@ theorem block_root {fork : Fork} {parent : BlockChain} {blk : Block} {txs : List
     · exact h
     · exact absurd h hc
   have hbef := before_agrees ho hT0 href hc
-  obtain ⟨q, hq, hv⟩ := runBody_view hdec ss (before L) P0 hfit hP0 hbef hc
+  obtain ⟨q, hq, hv⟩ := runBody_view hdec ss (before L) P0 hfit hP0 hbef hc hR hI
   rw [upd_after hbef hlast] at hv
   have hva : ∀ a, view q.state (.acct a) = upd (view parent.state) (after L) (.acct a) := fun a => congrFun hv _
   have hvs : ∀ a x, view q.state (.slot a x) = upd (view parent.state) (after L) (.slot a x) :=
