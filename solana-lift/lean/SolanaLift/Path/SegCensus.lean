@@ -293,6 +293,29 @@ def resync (cx : Ctx) (σ : St) (st : VmState) (stores : Array (UInt64 × Nat)) 
        r9 := dataWord f.savedR9, r10 := dataWord f.savedR10, ret := f.returnPc } : Frame)
   return { τ with pc := st.pc, regs := regs, frames := frames, used := used }
 
+/-- Where an access the executor refused lands on the machine: the address, its width, the
+runtime region its top bits name, and the context's region that holds it or the nearest below,
+so a census line says which region the executor's context does not cover. Empty for an
+instruction that does not access memory. -/
+def faultWhere (cx : Ctx) (i : Option Insn) (st : VmState) : String :=
+  match i.bind fun i => memAccess i st with
+  | none => ""
+  | some (_, va, n) =>
+    let rg := match va >>> 32 with | 1 => "program" | 2 => "stack" | 3 => "heap" | _ => "input"
+    let regions : List (String × UInt64 × Nat) :=
+      [("stack", cx.stack.vaddr, cx.stack.size), ("heap", cx.heap.vaddr, cx.heap.size),
+       ("input", cx.input.vaddr, cx.input.size), ("rodata", cx.rodata.vaddr, cx.rodata.size)] ++
+      (cx.ext.toList.zipIdx.map fun (r, k) => (s!"ext{k}", r.vaddr, r.size))
+    let below := regions.filter fun (_, b, _) => b ≤ va
+    let near := below.foldl (fun (best : Option (String × UInt64 × Nat)) r =>
+      match best with
+      | some b => if r.2.1 > b.2.1 then some r else some b
+      | none => some r) none
+    let ctx := match near with
+      | some (nm, b, sz) => s!"{nm} 0x{String.ofList (Nat.toDigits 16 b.toNat)}+{sz}, access at +{(va - b).toNat}"
+      | none => "no context region below"
+    s!" ({rg} address 0x{String.ofList (Nat.toDigits 16 va.toNat)}, {n} bytes; {ctx})"
+
 /-- One segment from `c` (at a cut that is not a syscall). -/
 def segment (F : Fixed) (c : CS) (k : Nat) : Except String (CS × Bool) := do
   let (σa, a) := absSt c.σ c.st
@@ -317,7 +340,7 @@ def segment (F : Fixed) (c : CS) (k : Nat) : Except String (CS × Bool) := do
         | some (st', _), some i => drive σ st st' i
         | _, _ => ([], [])
       match step F.cx (some ρ) { σ with guesses := gs } hs with
-      | .error e => o := { o with refusal := some e }
+      | .error e => o := { o with refusal := some (e ++ faultWhere F.cx i st) }
       | .ok (.exit σ', _, cs) => conds := cs ++ conds; σ := σ'
       | .ok (.next σ', _, cs) =>
         if isJcc i then
