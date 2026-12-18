@@ -34,6 +34,8 @@ impl OpeningBudget {
 #[derive(Clone, Debug, PartialEq)]
 pub struct SuccessorPlan {
     shape: SemTraceShape,
+    /// The regions of the proof's regions batch ([`SemVmProgram::regions_batch_systems`]).
+    batch_regions: usize,
     runs: Vec<RunOrdinal>,
     opening: UniformPlan,
     placement: ReservedLayout,
@@ -100,6 +102,7 @@ impl SemVmProgram {
             SemZkSchedule::standard(profile, false).opening_plan(&plan.layout, slots)?;
         Ok(SuccessorPlan {
             shape: shape.clone(),
+            batch_regions: self.regions_batch_systems(shape, true).len(),
             runs,
             opening,
             placement,
@@ -213,10 +216,7 @@ impl SuccessorPlan {
     /// This checks shape only. It neither replays Fiat-Shamir nor validates
     /// hidden equations, query ordinals, or Merkle paths.
     pub fn check_opening_shape(&self, proof: &SemVmZkProof) -> Result<(), SemVmError> {
-        if proof.trace_shape != self.shape
-            || proof.regions.inner().num_regions()
-                != 1 + self.shape.region_lane_vars.iter().flatten().count() + usize::from(self.shape.hash_log_instances.is_some())
-        {
+        if proof.trace_shape != self.shape || proof.regions.inner().num_regions() != self.batch_regions {
             return Err(hidden_shape_mismatch());
         }
         // Walk the receipt in the verifier's order. In this visit the
