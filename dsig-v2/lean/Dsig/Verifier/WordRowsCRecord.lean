@@ -19,8 +19,8 @@ system each is a straight-line program in the operations. This module records th
   (`WiringCRecord.instTree`), as the Rust's `wr_stride_sum` is `sw_stride_sum` on the same arena:
   the carry automaton is recorded by its one definition.
 * `evalHom`: tree evaluation at a point is a `Hom` to `WordRowsCSound.instModel` at that point
-  with the zero test `false`; its `strideSum` field is `WiringCRecord.strideSum_hom` of the
-  wiring's `evalHom`.
+  with the zero test `false` and the compiled strided sum (`WordRowsCSound.Env.plain`); its
+  `strideSum` field is `WiringCRecord.strideSum_hom` of the wiring's `evalHom`.
 * `recordWeight w rv wv`, `recordConst w rv`, `recordRowDot w rv`: the programs,
   `Trace.linearize` of the pushed result.
 * `recordWeight_eval`, `recordConst_eval`, `recordRowDot_eval`: **for every point**, replaying the program gives the
@@ -33,7 +33,6 @@ namespace Dsig.Verifier.WordRowsCRecord
 
 open Dsig.Verifier.WordRowsC
 open Dsig.Verifier.WiringCRecord (TreeOf AtPoint envAt eqTree_at)
-open Dsig.Verifier.WiringCSound (Env)
 open Dsig.Compiler.Trace
 open Dsig.Piop CommRingOps LawfulCommRing
 
@@ -446,19 +445,19 @@ variable {F : Type} [LawfulCommRing F]
 /-- The step weight `WordRowsC.weightAt` pushes at the model instance at the point `x`
     (`WordRowsCSound.instModel`, zero test `false`), from an empty scratch list. -/
 noncomputable def weightVal (x : List F) (w : UInt64 → UInt64) (rv wv : UInt64) : F :=
-  top (H := WordRowsCSound.Model (envAt x w)) (weightAt (H := WordRowsCSound.Model (envAt x w)) [] rv wv)
+  top (H := WordRowsCSound.Model (WordRowsCSound.Env.plain (envAt x w))) (weightAt (H := WordRowsCSound.Model (WordRowsCSound.Env.plain (envAt x w))) [] rv wv)
 
 /-- The constant offset `WordRowsC.constAt` pushes at the model instance at `x`. -/
 noncomputable def constVal (x : List F) (w : UInt64 → UInt64) (rv : UInt64) : F :=
-  top (H := WordRowsCSound.Model (envAt x w)) (constAt (H := WordRowsCSound.Model (envAt x w)) [] rv)
+  top (H := WordRowsCSound.Model (WordRowsCSound.Env.plain (envAt x w))) (constAt (H := WordRowsCSound.Model (WordRowsCSound.Env.plain (envAt x w))) [] rv)
 
 /-- The row weight `WordRowsC.rowDotAt` pushes at the model instance at `x`. -/
 noncomputable def rowDotVal (x : List F) (w : UInt64 → UInt64) (rv : UInt64) : F :=
-  top (H := WordRowsCSound.Model (envAt x w)) (rowDotAt (H := WordRowsCSound.Model (envAt x w)) [] rv)
+  top (H := WordRowsCSound.Model (WordRowsCSound.Env.plain (envAt x w))) (rowDotAt (H := WordRowsCSound.Model (WordRowsCSound.Env.plain (envAt x w))) [] rv)
 
 /-- **Tree evaluation at a point is a map of instances.** -/
 theorem evalHom {I : Interp F} {x : List F} (hI : AtPoint I x) (w : UInt64 → UInt64) :
-    Hom (H₁ := TreeOf w) (T₁ := Array Tree) (H₂ := WordRowsCSound.Model (envAt x w)) (T₂ := List F)
+    Hom (H₁ := TreeOf w) (T₁ := Array Tree) (H₂ := WordRowsCSound.Model (WordRowsCSound.Env.plain (envAt x w))) (T₂ := List F)
       (Tree.eval I) (fun t => t.toList.map (Tree.eval I)) where
   mul a b := mkMul_eval _ a b
   add a b := mkAdd_eval _ a b
@@ -523,7 +522,7 @@ theorem recordRowDot_spec {I : Interp F} {x : List F} (hI : AtPoint I x) (w : UI
   have hr := rowVarsOf_hom hH
   rw [recordRowDot_eval hI w, rowDotVal, hr]
   rw [hr] at hrv
-  obtain ⟨tl, e1, e2⟩ := WordRowsCEval.rowDotAt_eq (env := envAt x w) hw hrv τI rI hp [] (by simp)
+  obtain ⟨tl, e1, e2⟩ := WordRowsCEval.rowDotAt_eq (env := WordRowsCSound.Env.plain (envAt x w)) hw hrv τI rI hp [] (by simp)
   rw [e1]
   simp only [List.nil_append] at e2 ⊢
   exact e2

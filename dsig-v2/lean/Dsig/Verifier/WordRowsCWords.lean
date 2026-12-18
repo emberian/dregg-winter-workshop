@@ -23,7 +23,7 @@ namespace Dsig.Verifier.WordRowsCWords
 
 open Dsig.Verifier.WordRowsC hiding zero one
 open Dsig.Verifier.WordRowsSpec
-open Dsig.Verifier.WiringCSound (Env vec u_add u_sub u_ofNat u_shr vec_length)
+open Dsig.Verifier.WiringCSound (vec u_add u_sub u_ofNat u_shr vec_length)
 open Dsig.Verifier.WordRowsCSound
 open Dsig.Verifier.WiringSpec (ceilLog2 le_pow_ceilLog2)
 open Dsig.Piop CommRingOps
