@@ -31,6 +31,8 @@ structure Fits (pf : Proof) : Prop where
   openings : pf.openings.length ≤ 64
   nonce : pf.nonce < 2 ^ 64
   canopies : pf.canopies.length ≤ 64
+  /-- Every opening sends at most `2^20` base symbols, extension symbols and siblings. -/
+  opens : ∀ o ∈ pf.openings, o.base.length ≤ 2 ^ 20 ∧ o.ext.length ≤ 2 ^ 20 ∧ o.sibs.length ≤ 2 ^ 20
 
 theorem bnd_some {α β : Type} {p : Dec α} {f : α → Dec β} {s : Bytes} {b : β} {s'' : Bytes}
     (h : Dec.bnd p f s = some (b, s'')) : ∃ a s', p s = some (a, s') ∧ f a s' = some (b, s'') := by
@@ -104,9 +106,19 @@ theorem word_lt {s : Bytes} {w : Nat} {s' : Bytes} (h : Dec.word s = some (w, s'
     exact Nat.lt_of_lt_of_le this (by decide)
   · cases hbs
 
+/-- An opening `Dec.opening` parses sends at most `2^20` of each list. -/
+theorem opening_fits {db : Nat} {s : Bytes} {o : Opening} {s' : Bytes} (h : Dec.opening db s = some (o, s')) :
+    o.base.length ≤ 2 ^ 20 ∧ o.ext.length ≤ 2 ^ 20 ∧ o.sibs.length ≤ 2 ^ 20 := by
+  have T : ∀ {α : Type} {p : Dec α}, ∀ s a s', p s = some (a, s') → True := fun _ _ _ _ => trivial
+  obtain ⟨base, s₁, hb, h₁⟩ := bnd_some h
+  obtain ⟨ext, s₂, he, h₂⟩ := bnd_some h₁
+  obtain ⟨sibs, hs, rfl⟩ := fmap_some h₂
+  exact ⟨(vec_some _ T hb).1, (vec_some _ T he).1, (vec_some _ T hs).1⟩
+
 /-- **Every proof `decodeProof` returns fits the compiled verifier**: 64 values per lane list,
 at most 1,024 lane lists, 64 sum-check rounds, fold terms, inner roots, openings and canopies,
-4,097 final coefficients, and a grinding nonce below `2^64`. -/
+4,097 final coefficients, a grinding nonce below `2^64`, and per opening at most `2^20` base
+symbols, extension symbols and siblings. -/
 theorem decodeProof_fits (db : Nat) (bytes : Bytes) (pf : Proof) (h : decodeProof db bytes = some pf) :
     Fits pf := by
   unfold decodeProof at h
@@ -127,7 +139,8 @@ theorem decodeProof_fits (db : Nat) (bytes : Bytes) (pf : Proof) (h : decodeProo
     obtain ⟨hlL, hl64⟩ := vec_some (fun l : List E => l.length = 64)
       (fun s a s' ha => (many_some (fun _ => True) T 64 s a s' ha).1) hl
     exact ⟨hl64, hlL, (vec_some _ T hs).1, (vec_some _ T ht).1, (vec_some _ T hro).1,
-      (vec_some _ T hf).1, (vec_some _ T ho).1, word_lt hn, (vec_some _ T hc).1⟩
+      (vec_some _ T hf).1, (vec_some _ T ho).1, word_lt hn, (vec_some _ T hc).1,
+      (vec_some _ (fun s a s' ha => opening_fits ha) ho).2⟩
   · cases h
 
 theorem Fits.lengthM_lt {pf : Proof} (h : Fits pf) : ∀ i, lengthM pf i < 2 ^ 64
@@ -170,7 +183,7 @@ theorem powOk_model_of_decode (w : UInt64) :
 
 end decode
 
-#assert_std_axioms decodeProof_fits Fits.lengthM_lt coinsBound_model_of_decode shapeOk_model_of_decode
+#assert_std_axioms opening_fits decodeProof_fits Fits.lengthM_lt coinsBound_model_of_decode shapeOk_model_of_decode
   powOk_model_of_decode
 
 end Dsig.Verifier.BinPcsCFits

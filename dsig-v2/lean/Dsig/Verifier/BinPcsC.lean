@@ -23,8 +23,13 @@ The module imports nothing beyond the prelude (`lean-c-link` compiles it on its 
   `bp_algebra`.
 * The query phase, in this module over the same operations, so far: the twiddle table of
   `Subspaces::coset(d0, wordVars + 1)` (`twTable`, on the word list, `BinPcsVerify.twBases`),
-  `Subspaces::twiddle` and `point` read from it (`twiddleC`, `pointC`), and the drawn stage-`0`
-  fiber indices sorted without repeats (`sortGo`, `dedupSorted` of `mergeSort`).
+  `Subspaces::twiddle` and `point` read from it (`twiddleC`, `pointC`), the drawn stage-`0`
+  fiber indices sorted without repeats (`sortGo`, `dedupSorted` of `mergeSort`), the Merkle
+  check of a stage's opening (`merkleStage`: `climbGo`, `climbAllC`, `rootCheck`), and every
+  stage's opened fibers rebuilt, checked and folded (`queryStages`: stage `0`'s base symbols,
+  then per later stage its fiber indices `nextQGo`, its symbols `fillGo`, its Merkle check
+  against its inner root, the folds `foldsGo` / `foldFiberC`), which leaves the last stage's
+  fiber indices and folds for the final codeword's check.
 
 Values the code computes and reads back later are pushed on the scratch list; a computation
 that pushes returns the token, its value pushed last.
@@ -46,8 +51,9 @@ that pushes returns the token, its value pushed last.
 
 * `pext k i`: a `GF(2^320)` value the proof sends, as a handle: `k = 0` the lanes (claim `i / 64`,
   lane `i % 64`), `k = 1` the sum-check's rounds (round `i / 2`, `c0` at even `i`, `c2` at odd),
-  `k = 2` the fold terms (`e0`, `e1` likewise), `k = 3` the final polynomial's coefficient `i`;
-  zero past what the proof sends.
+  `k = 2` the fold terms (`e0`, `e1` likewise), `k = 3` the final polynomial's coefficient `i`,
+  `k = 4` opening `0`'s base symbol `i` as an element (`from_gf64`), `k = 4 + s` (`s ≥ 1`) opening
+  `s`'s extension symbol `i`; zero past what the proof sends.
 * `pword k i`: a word the proof sends: `k = 0` its lengths (`i` = `0` lanes, `1` sum-check rounds,
   `2` fold terms, `3` inner roots, `4` final coefficients, `5` openings, `6` canopies), `k = 1` the
   grinding nonce, `k = 2` word `i % 8` (little-endian) of inner root `i / 8`; zero past them.
@@ -251,14 +257,15 @@ decreasing_by exact pred_lt h
 
 /-- The statement is a parameter set the code computes on exactly: `6 ≤ bitVars ≤ 70`, the rate
 and every count small, `finalVars ≤ wordVars` and `finalVars ≤ 16`, `powBits ≤ 63`, one to 64
-stages of at most 64 folds each that together fold `wordVars - finalVars` variables, a
-stage-`0` fiber index of fewer than 64 bits, fewer than `2^24` queries. -/
+stages of at most 16 folds each that together fold `wordVars - finalVars` variables, a
+stage-`0` domain of fewer than `2^64` points (`d0 < 64`, so every position and fiber index is a
+word), fewer than `2^24` queries. -/
 def wordsOk (H : Type) {T : Type} [Ops H T] : Bool :=
   6 ≤ bitVars H && bitVars H ≤ 70 && logInvRate H ≤ 63 && finalVars H ≤ wordVars H
     && finalVars H ≤ 16 && powBits H ≤ 63 && 1 ≤ nStages H
-    && nStages H ≤ 64 && allFrom (nStages H) (fun j => fold H j ≤ 64) 0
+    && nStages H ≤ 64 && allFrom (nStages H) (fun j => fold H j ≤ 16) 0
     && sumFolds H 0 (nStages H) 0 == totalFolds H
-    && fold H 0 ≤ d0 H && queryBits H < 64 && queries H < 0x1000000
+    && fold H 0 ≤ d0 H && d0 H < 64 && queries H < 0x1000000
 
 section ops
 
@@ -961,22 +968,144 @@ def merkleStage (tree h qb nq fb k eh : UInt64) (t : T) : T :=
   let lb := Ops.lenW (H := H) t
   rootCheck (H := H) tree h lb nq eh (leaves (H := H) t tree qb fb k 0 nq t)
 
-/-- The Merkle checks of the stages `s, …, s + n - 1` after stage `0` (`BinPcsVerify.merkleGo`),
-the height before stage `s` `d`: stage `s`'s queries and symbols named by the table at `tb`
-(words `tb + 3 (s - 1)`, `+ 1`, `+ 2`: the queries' first word, their number, the symbols' first
-scratch entry), its root inner root `s - 1`. -/
-def merkleGoC (tb s n d : UInt64) (t : T) : T :=
+/-! ## The query phase: the opened fibers rebuilt, checked and folded (`OpenedFibers::rebuild`,
+`BinPcsVerify.rebuildGo`, `foldFiber`, `fill`, with `merkleGo`)
+
+A stage's fold challenges of round `r` are the coins' pair `r`, scratch entries `c0 + 2 + 2 r` and
+`c0 + 3 + 2 r`. A stage's queried fiber indices lie on the word list, its symbols (`2^k` a fiber,
+in the fibers' order) on the scratch list, and its folds' scratch indices on the word list, one per
+fiber. -/
+
+/-- Entries `u, …, u + n - 1` of one layer of a fiber's fold (`foldFiberGo`), from the layer
+before at `src`: entry `u` is `fold_pair` of entries `2u`, `2u + 1` at the twiddle and point of
+`baseJ + u` at round `st`, with the round's challenges `a`, `b`. -/
+def foldLayer (t0 : T) (tb d steps src baseJ st : UInt64) (a b : H) (u n : UInt64) (t : T) : T :=
   if h : 0 < n then
-    let k := fold H s
-    let e := tb + 3 * (s - 1)
-    let rh := Ops.lenD (H := H) t
-    let t := Ops.iroot (H := H) t (s - 1)
-    let t := merkleStage (H := H) s (d - k) (Ops.getW (H := H) t e) (Ops.getW (H := H) t (e + 1))
-      (Ops.getW (H := H) t (e + 2)) k rh t
-    merkleGoC tb (s + 1) (n - 1) (d - k) t
+    let lo := Ops.get (H := H) t0 (src + 2 * u)
+    let hi := Ops.get (H := H) t0 (src + 2 * u + 1)
+    let x := twiddleC (H := H) t0 tb d steps st (baseJ + u)
+    let y := pointC (H := H) t0 tb d steps (st + 1) (baseJ + u)
+    foldLayer t0 tb d steps src baseJ st a b (u + 1) (n - 1)
+      (Ops.push t (Ops.add lo (Ops.mul (Ops.add (Ops.add (Ops.ofG (H := H) x) a) (Ops.mulG b y)) (Ops.add lo hi))))
   else t
 termination_by n.toNat
 decreasing_by exact pred_lt h
+
+/-- Layers `loc, …, loc + n - 1` of the fold of fiber index `q`'s `2^k` symbols, the stage's first
+round `step`, the layer before at `src`: each layer pushed after the one before (`foldFiberGo`). -/
+def foldGo (c0 tb d steps q k step loc n src : UInt64) (t : T) : T :=
+  if h : 0 < n then
+    let r := step + loc
+    let a := Ops.get (H := H) t (c0 + 2 + 2 * r)
+    let b := Ops.get (H := H) t (c0 + 3 + 2 * r)
+    let nb := Ops.len (H := H) t
+    let t := foldLayer (H := H) t tb d steps src (q <<< (k - 1 - loc)) r a b 0 (((1 : UInt64) <<< (k - loc)) >>> 1) t
+    foldGo c0 tb d steps q k step (loc + 1) (n - 1) nb t
+  else t
+termination_by n.toNat
+decreasing_by exact pred_lt h
+
+/-- **The fold of a fiber** (`BinPcsVerify.foldFiber`): fiber index `q`'s `2^k` symbols at `src`
+folded by the rounds from `step`, the result pushed last (the symbol itself at `k = 0`). -/
+def foldFiberC (c0 tb d steps q k step src : UInt64) (t : T) : T :=
+  if k == 0 then Ops.push t (Ops.get (H := H) t src) else foldGo (H := H) c0 tb d steps q k step 0 k src t
+
+/-- The folds of fibers `i, …, i + n - 1` of a stage (fiber index the word `qb + i`, symbols
+`2^k` each from `fb`): each fiber's fold (`foldFiberC`), then its scratch index pushed on the word
+list. -/
+def foldsGo (c0 tb d steps k step qb fb i n : UInt64) (t : T) : T :=
+  if h : 0 < n then
+    let t := foldFiberC (H := H) c0 tb d steps (Ops.getW (H := H) t (qb + i)) k step (fb + (i <<< k)) t
+    foldsGo c0 tb d steps k step qb fb (i + 1) (n - 1) (Ops.pushW (H := H) t (Ops.len (H := H) t - 1))
+  else t
+termination_by n.toNat
+decreasing_by exact pred_lt h
+
+/-- Push the proof's values `pext k i, …, pext k (i + n - 1)`. -/
+def pushExts (k i n : UInt64) (t : T) : T :=
+  if h : 0 < n then pushExts k (i + 1) (n - 1) (Ops.push t (Ops.pext (H := H) k i)) else t
+termination_by n.toNat
+decreasing_by exact pred_lt h
+
+/-- A stage's queried fiber indices (`dedupSorted (prev.map (· >>> k))`) from the previous stage's,
+the words `pq + i, …` (`n` of them, `np` from `pq` in all): word `i` shifted right by `k` is pushed
+unless word `i + 1` shifts to the same. -/
+def nextQGo (t0 : T) (pq np k i n : UInt64) (t : T) : T :=
+  if h : 0 < n then
+    let v := Ops.getW (H := H) t0 (pq + i) >>> k
+    let t := if i + 1 < np && Ops.getW (H := H) t0 (pq + i + 1) >>> k == v then t else Ops.pushW (H := H) t v
+    nextQGo t0 pq np k (i + 1) (n - 1) t
+  else t
+termination_by n.toNat
+decreasing_by exact pred_lt h
+
+/-- The first cursor from `c` at which the words from `pq` (`np` of them) are at least `p`, or
+`np` (`dropWhile (· < p)`). -/
+def skipLt (t0 : T) (pq np p c : UInt64) : UInt64 :=
+  if h : c < np then (if Ops.getW (H := H) t0 (pq + c) < p then skipLt t0 pq np p (c + 1) else c) else c
+termination_by (np - c).toNat
+decreasing_by exact sub_succ_lt h
+
+/-- **A stage's symbols** (`BinPcsVerify.fill`) at the flat positions `x, …` (`n` of them):
+position `x` is symbol `x &&& (2^k - 1)` of fiber `x >>> k`, whose index is the word
+`qb + (x >>> k)`; a position the previous stage folded (its positions from `pq`, `np` of them,
+their folds' scratch indices from `pfi`, cursor `c`) takes that fold, any other the next symbol
+opening `s` sends (cursor `j`). -/
+def fillGo (t0 : T) (s qb k pq np pfi x n c j : UInt64) (t : T) : T :=
+  if h : 0 < n then
+    let p := (Ops.getW (H := H) t0 (qb + (x >>> k)) <<< k) + (x &&& (((1 : UInt64) <<< k) - 1))
+    let c := skipLt (H := H) t0 pq np p c
+    if c < np && Ops.getW (H := H) t0 (pq + c) == p then
+      fillGo t0 s qb k pq np pfi (x + 1) (n - 1) c j (Ops.push t (Ops.get (H := H) t0 (Ops.getW (H := H) t0 (pfi + c))))
+    else fillGo t0 s qb k pq np pfi (x + 1) (n - 1) c (j + 1) (Ops.push t (Ops.pext (H := H) (4 + s) j))
+  else t
+termination_by n.toNat
+decreasing_by all_goals exact pred_lt h
+
+/-- **The stages after `0`** (`rebuildGo`, with `merkleGo`'s check of each): stages `s, …,
+s + n - 1`, the height before stage `s` `d`, its first round `step`, the previous stage's fiber
+indices from word `pq` (`np` of them) and their folds' scratch indices from word `pfi`. Per stage:
+its fiber indices (`nextQGo`); its opening's lengths (no base symbols, as many extension symbols
+as its fibers have positions the previous stage did not fold), else the evaluation is refused and
+ends; its symbols (`fillGo`); its Merkle check against inner root `s - 1` (`merkleStage`); its
+folds (`foldsGo`). After the last stage: its fiber indices' first word, their number and their
+folds' first word, pushed. -/
+def stagesC (c0 tb steps s n d step pq np pfi : UInt64) (t : T) : T :=
+  if h : 0 < n then
+    let k := fold H s
+    let qb := Ops.lenW (H := H) t
+    let t := nextQGo (H := H) t pq np k 0 np t
+    let nq := Ops.lenW (H := H) t - qb
+    let m := nq <<< k
+    if Ops.pword H 4 s == 0 && Ops.pword H 5 s == (if np ≤ m then m - np else 0) then
+      let fb := Ops.len (H := H) t
+      let t := fillGo (H := H) t s qb k pq np pfi 0 m 0 0 t
+      let rh := Ops.lenD (H := H) t
+      let t := merkleStage (H := H) s (d - k) qb nq fb k rh (Ops.iroot (H := H) t (s - 1))
+      let fi := Ops.lenW (H := H) t
+      let t := foldsGo (H := H) c0 tb (d0 H) steps k step qb fb 0 nq t
+      stagesC c0 tb steps (s + 1) (n - 1) (d - k) (step + k) qb nq fi t
+    else refuse (H := H) t
+  else Ops.pushW (H := H) (Ops.pushW (H := H) (Ops.pushW (H := H) t pq) np) pfi
+termination_by n.toNat
+decreasing_by exact pred_lt h
+
+/-- **Every stage's opened fibers, rebuilt, checked and folded** (`BinPcsVerify.queryPhase` up to
+its final codeword's check), from the twiddle table at word `tb`, the sorted stage-`0` fiber
+indices from word `qb` (`nq` of them), the coins from scratch entry `c0` and the commitment root
+the digest `rh`: the proof's shape (an opening a stage, stage `0`'s base symbols `2^k` a fiber and
+no extension symbols), stage `0`'s Merkle check, its fibers' base symbols pushed as elements and
+folded, then the later stages (`stagesC`). -/
+def queryStages (c0 tb qb nq rh : UInt64) (t : T) : T :=
+  let k := fold H 0
+  if Ops.pword H 0 5 == nStages H && Ops.pword H 4 0 == nq <<< k && Ops.pword H 5 0 == 0 then
+    let t := merkleStage (H := H) 0 (d0 H - k) qb nq 0 k rh t
+    let fb := Ops.len (H := H) t
+    let t := pushExts (H := H) 4 0 (nq <<< k) t
+    let fi := Ops.lenW (H := H) t
+    let t := foldsGo (H := H) c0 tb (d0 H) (wordVars H + 1) k 0 qb fb 0 nq t
+    stagesC (H := H) c0 tb (wordVars H + 1) 1 (nStages H - 1) (d0 H - k) k qb nq fi t
+  else refuse (H := H) t
 
 end ops
 
@@ -1010,14 +1139,10 @@ token `t`; the token after them. -/
 @[export bp_sort_queries] def sortQueriesC (cx t qb q : UInt64) : UInt64 :=
   sortGo (H := Hd cx) (T := Tk cx) t qb q 0 q t
 
-/-- The Merkle check of stage `tree` (`merkleStage`) at height `h`, the stage's `fold tree` folds;
-the token after it. -/
-@[export bp_merkle_stage] def merkleStageC (cx t tree h qb nq fb eh : UInt64) : UInt64 :=
-  merkleStage (H := Hd cx) (T := Tk cx) tree h qb nq fb (fold (Hd cx) tree) eh t
-
-/-- The Merkle checks of every stage after `0` (`merkleGoC`), the stages' table at `tb`; the token
-after them. -/
-@[export bp_merkle_inner] def merkleInnerC (cx t tb : UInt64) : UInt64 :=
-  merkleGoC (H := Hd cx) (T := Tk cx) tb 1 (nStages (Hd cx) - 1) (d0 (Hd cx) - fold (Hd cx) 0) t
+/-- Every stage's opened fibers rebuilt, checked and folded (`queryStages`), the coins from
+scratch entry `c0`, the twiddle table at word `tb`, the sorted fiber indices from word `qb` (`nq`
+of them), the commitment root the digest `rh`; the token after them. -/
+@[export bp_query_stages] def queryStagesC (cx t c0 tb qb nq rh : UInt64) : UInt64 :=
+  queryStages (H := Hd cx) (T := Tk cx) c0 tb qb nq rh t
 
 end Dsig.Verifier.BinPcsC

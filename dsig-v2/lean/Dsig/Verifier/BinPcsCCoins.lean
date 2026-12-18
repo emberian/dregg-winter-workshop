@@ -349,7 +349,7 @@ theorem stages_model : ∀ (L : List Nat) (j i n : UInt64) (tk : Tok),
       have : r.folds[j.toNat]? = some k := by
         rw [← List.head?_drop, ← hL]; rfl
       rw [this]; rfl
-    have hk64 : k ≤ 64 := hr.folds k (List.mem_of_mem_drop (hL ▸ List.mem_cons_self))
+    have hk64 : k ≤ 64 := by have := hr.folds k (List.mem_of_mem_drop (hL ▸ List.mem_cons_self)); omega
     rw [stages]
     simp only [h, ↓reduceDIte]
     rw [foldRounds_model (descriptorWords ms r) pf claims _ _ _ (by rw [hk]; omega), hk]
@@ -516,7 +516,7 @@ theorem sumFolds_model (ms : MerkleSuite) (r : Row) (hr' : RowOk r) :
     have hf := fold_model ms r pf claims hr' j (by have := hr'.nst; omega)
     have hk : r.folds.getD j.toNat 0 = r.folds[j.toNat] := by
       rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hlt]; rfl
-    have hk64 : r.folds[j.toNat] ≤ 64 := hr'.folds _ (List.getElem_mem hlt)
+    have hk64 : r.folds[j.toNat] ≤ 64 := by have := hr'.folds _ (List.getElem_mem hlt); omega
     rw [hk] at hf
     rw [sumFolds, dite_cond_eq_true (eq_true hn), hpred]
     have hacc' : (acc + fold (V (descriptorWords ms r) pf claims) j).toNat = acc.toNat + r.folds[j.toNat] := by
@@ -561,17 +561,17 @@ theorem wordsOk_model (ms : MerkleSuite) (r : Row) (hr : rowOk r = true) :
     UInt64.le_iff_toNat_le.2 (by rw [powBits_model ms r pf claims hr']; exact hr'.pow)
   have c4d : (1 : UInt64) ≤ nStages (V (descriptorWords ms r) pf claims) := UInt64.le_iff_toNat_le.2 (by rw [hns]; exact hr'.nst1)
   have c5 : nStages (V (descriptorWords ms r) pf claims) ≤ 64 := UInt64.le_iff_toNat_le.2 (by rw [hns]; exact hr'.nst)
-  have c6 : allFrom (nStages (V (descriptorWords ms r) pf claims)) (fun j => fold (V (descriptorWords ms r) pf claims) j ≤ 64) 0 = true := by
+  have c6 : allFrom (nStages (V (descriptorWords ms r) pf claims)) (fun j => fold (V (descriptorWords ms r) pf claims) j ≤ 16) 0 = true := by
     apply allFrom_true
     intro j _ hj
     rw [hns] at hj
-    have hle : (fold (V (descriptorWords ms r) pf claims) j).toNat ≤ 64 := by
+    have hle : (fold (V (descriptorWords ms r) pf claims) j).toNat ≤ 16 := by
       rw [fold_model ms r pf claims hr' j (by have := hr'.nst; omega), List.getD_eq_getElem?_getD,
         List.getElem?_eq_getElem hj]
       exact hr'.folds _ (List.getElem_mem hj)
     exact decide_eq_true (UInt64.le_iff_toNat_le.2 hle)
   have c7 : fold (V (descriptorWords ms r) pf claims) 0 ≤ BinPcsC.d0 (V (descriptorWords ms r) pf claims) := UInt64.le_iff_toNat_le.2 (by rw [hf0, hd0]; exact hr'.f0)
-  have c8 : queryBits (V (descriptorWords ms r) pf claims) < 64 := UInt64.lt_iff_toNat_lt.2 (by rw [hqb]; exact hr'.bits)
+  have c8 : BinPcsC.d0 (V (descriptorWords ms r) pf claims) < 64 := UInt64.lt_iff_toNat_lt.2 (by rw [hd0]; exact hr'.d0)
   have c9 : queries (V (descriptorWords ms r) pf claims) < 0x1000000 :=
     UInt64.lt_iff_toNat_lt.2 (by rw [queries_model ms r pf claims hr']; exact hr'.q)
   simp only [wordsOk, c1, c2, c3, c4, c4b, c4c, c4d, c5, c6, c6b, c7, c8, c9, decide_true, Bool.and_self]
@@ -635,7 +635,7 @@ theorem coinsBound_room (ms : MerkleSuite) (r : Row) (hr : rowOk r = true) (hdb 
   obtain ⟨hs, hws, -⟩ := coinsBound_model pf claims ms r hr hdb hfit hL hF tk
   rw [hs, hws, coinsBound_eq]
   dsimp only
-  have hsum := sum_le_of_le r.folds 64 hr'.folds
+  have hsum := sum_le_of_le r.folds 64 (fun k hk => by have := hr'.folds k hk; omega)
   have := hr'.nst; have := hr'.q; have := hr'.fv; have := hr'.bv70
   have hwv : r.wordVars = r.bitVars - 6 := rfl
   simp only [List.length_append, List.length_cons, pairsFlat_length, foldStages_length, runRounds_length,
