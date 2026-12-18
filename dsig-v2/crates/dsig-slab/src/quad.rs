@@ -77,12 +77,17 @@ impl SparseWeights {
         }
     }
 
-    /// Add `values[k]` at entry `entries[k]` for every `k` (repeated entries add up).
-    pub fn points(&mut self, entries: &[u32], values: &[BinExt]) {
+    /// Add `values[k]` at entry `entries[k]` for every `k` (repeated entries add up); the vectors
+    /// are kept as they are when no point was added before.
+    pub fn points(&mut self, entries: Vec<u32>, values: Vec<BinExt>) {
         assert_eq!(entries.len(), values.len());
         debug_assert!(entries.iter().all(|&i| (i as usize) < self.n));
-        self.points.extend_from_slice(entries);
-        self.values.extend_from_slice(values);
+        if self.points.is_empty() {
+            (self.points, self.values) = (entries, values);
+        } else {
+            self.points.extend_from_slice(&entries);
+            self.values.extend_from_slice(&values);
+        }
     }
 
     /// The streams and points: `(streams, table entries, points)`.
