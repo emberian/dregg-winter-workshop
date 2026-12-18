@@ -40,6 +40,18 @@
 //! sources as 32-bit fields. Per access that is one checker word and one row, where an access
 //! ordered alone takes two of each.
 //!
+//! **Spans** ([`SpanWrite`], [`SpanRead`]; Lean `MemLayout.spans`, `fresh`, `holds_of_sat`,
+//! `MemBatch`): a span writes `n` cells at one time as BATCH PORTS of the channel
+//! ([`ChannelBatch`]): row `i`'s key is a public `base + (i << stride_log)`, its written word a
+//! run's word at an offset, its time one broadcast word, so nothing is committed per cell. A span
+//! over cells written at one earlier time also receives `(key, rd, src)` per row, `rd` the earlier
+//! writer's run; a span over fresh cells receives nothing, its cells joining the initial memory at
+//! zero. One `gtRows src gap time` per span; [`MemTable::fill`] writes `src` (the cells' one
+//! earlier time, zero for fresh) and `gap`, and refuses a span whose cells have two histories (the
+//! caller splits it into pieces, the mixed cells as scalar accesses). Later scalar accesses of a
+//! span's cells read what it wrote. [`MemTable::with_spans`] checks the fresh spans' key intervals
+//! disjoint and unwrapped; publishers' keys may not lie in them.
+//!
 //! **Cells the table supplies** ([`ZeroCells`]; Lean `MemLayout.valid_of_sat_zero`,
 //! `zero_nodup_of_lane_rows`): a memory that starts at zero on a region (svmexec's stack and
 //! heap) needs no publisher for those keys. Every enabled access of a one-word key in the region
@@ -53,7 +65,7 @@
 
 use std::collections::HashMap;
 
-use crate::channel::{ChannelCo, ChannelError, ChannelPort};
+use crate::channel::{BatchField, ChannelBatch, ChannelCo, ChannelError, ChannelPort};
 use crate::layout::{Layout, SegId};
 
 /// Errors of [`MemTable`].
@@ -79,6 +91,14 @@ pub enum MemTableError {
     /// The table's cells cannot hold the touched cells: more of them than lanes, or no keys of
     /// the region left above them for the unused lanes.
     ZeroLanes,
+    /// A span's field counts are not the table's widths, its row count exceeds its rows, or a
+    /// fresh span's key is not one public key field.
+    SpanShape { span: usize },
+    /// Two fresh spans' key intervals meet, or one wraps around `2^64`.
+    FreshOverlap { span: usize },
+    /// A span's cells were last written at different times, or a fresh span's cell before it
+    /// (`fill`, `check`).
+    SpanHistory { span: usize, row: usize },
     Channel(ChannelError),
 }
 
@@ -140,6 +160,55 @@ pub struct PairGroup {
     pub time: usize,
     pub src: usize,
     pub carry: usize,
+}
+
+/// A word of the table by segment and index (a span's time, `src` and `gap` words).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WordAt {
+    pub seg: SegId,
+    pub word: usize,
+}
+
+impl WordAt {
+    fn index(self, layout: &Layout) -> usize {
+        layout.word_range(self.seg).start + self.word
+    }
+}
+
+/// **A span's write side** (Lean `SlabMemory.SpanW`): `n` accesses at the time in the word
+/// `time`, row `i` of key fields `key` and written fields `wr` ([`BatchField`]: a public key
+/// `base + (i << stride_log)`, a broadcast word, a run's words), in a batch port of
+/// `2^row_vars` rows; the publisher's rows `gtRows src gap time` order it, `src` and `gap`
+/// being checker words that [`MemTable::fill`] writes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpanWrite {
+    pub n: usize,
+    pub row_vars: usize,
+    pub key: Vec<BatchField>,
+    pub time: WordAt,
+    pub wr: Vec<BatchField>,
+    pub src: WordAt,
+    pub gap: WordAt,
+}
+
+/// **A span over cells written at one earlier time** (Lean `SlabMemory.SpanPorts`): its write
+/// side and the fields `rd` of the words its cells held.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpanRead {
+    pub span: SpanWrite,
+    pub rd: Vec<BatchField>,
+}
+
+/// Row `i`'s value of a batch field.
+fn field_at(layout: &Layout, words: &[u64], f: &BatchField, i: usize) -> u64 {
+    match *f {
+        BatchField::Key { base, stride_log } => base.wrapping_add((i as u64) << stride_log),
+        BatchField::Word { seg, word } => words[layout.word_range(seg).start + word],
+        BatchField::Run { seg, at } => {
+            let r = layout.word_range(seg);
+            words.get(r.start + at + i).filter(|_| at + i < r.len()).copied().unwrap_or(0)
+        }
+    }
 }
 
 /// The carry word of a pair (Lean `pairCarry`): per 32-bit half, bit `i` is the carry out of bit
@@ -231,6 +300,11 @@ pub struct MemTable {
     pub pairs: Vec<PairGroup>,
     pub fin: Vec<EntryGroup>,
     pub zero: Option<ZeroCells>,
+    /// Spans over cells written at one earlier time (Lean `MemLayout.spans`).
+    pub spans: Vec<SpanRead>,
+    /// Spans over fresh cells (Lean `MemLayout.fresh`): their cells join the initial memory at
+    /// zero, and neither their initial tokens nor their reads are in the channel.
+    pub fresh: Vec<SpanWrite>,
 }
 
 /// Where an enabled access sits: `(group, row)`.
@@ -253,7 +327,7 @@ impl MemTable {
         if !ok {
             return Err(MemTableError::Shape);
         }
-        Ok(Self { kw, vw, init, acc, pairs: Vec::new(), fin, zero: None })
+        Ok(Self { kw, vw, init, acc, pairs: Vec::new(), fin, zero: None, spans: Vec::new(), fresh: Vec::new() })
     }
 
     /// The same table with accesses ordered in pairs ([`PairGroup`]).
@@ -264,6 +338,65 @@ impl MemTable {
         }
         self.pairs = pairs;
         Ok(self)
+    }
+
+    /// The same table with spans (Lean `MemLayout.spans`, `fresh`). A fresh span's key is one
+    /// public key field; the fresh spans' key intervals are disjoint and do not wrap, which is
+    /// the layout's half of the distinct initial keys (Lean `valid_of_sat_zero`'s `hfresh`).
+    pub fn with_spans(mut self, spans: Vec<SpanRead>, fresh: Vec<SpanWrite>) -> Result<Self, MemTableError> {
+        let write_ok = |s: &SpanWrite| s.key.len() == self.kw && s.wr.len() == self.vw && s.row_vars < 32 && s.n <= 1 << s.row_vars;
+        for (k, p) in spans.iter().enumerate() {
+            if !write_ok(&p.span) || p.rd.len() != self.vw {
+                return Err(MemTableError::SpanShape { span: k });
+            }
+        }
+        let mut intervals = Vec::with_capacity(fresh.len());
+        for (k, s) in fresh.iter().enumerate() {
+            let span = spans.len() + k;
+            let [BatchField::Key { base, stride_log }] = s.key[..] else {
+                return Err(MemTableError::SpanShape { span });
+            };
+            if !write_ok(s) || stride_log >= 64 {
+                return Err(MemTableError::SpanShape { span });
+            }
+            let len = (s.n as u128) << stride_log;
+            if s.n > 0 && u128::from(base) + len > 1u128 << 64 {
+                return Err(MemTableError::FreshOverlap { span });
+            }
+            intervals.push((u128::from(base), u128::from(base) + len, span));
+        }
+        intervals.retain(|&(lo, hi, _)| hi > lo);
+        intervals.sort_unstable();
+        if let Some(w) = intervals.windows(2).find(|w| w[1].0 < w[0].1) {
+            return Err(MemTableError::FreshOverlap { span: w[1].2 });
+        }
+        self.spans = spans;
+        self.fresh = fresh;
+        Ok(self)
+    }
+
+    /// Every span's write side: the spans over earlier cells, then the fresh ones (Lean
+    /// `MemLayout.writes`).
+    fn writes(&self) -> impl Iterator<Item = &SpanWrite> {
+        self.spans.iter().map(|p| &p.span).chain(&self.fresh)
+    }
+
+    /// Whether a one-word key is a fresh span's cell.
+    fn fresh_cell(&self, key: &[u64]) -> bool {
+        self.fresh.iter().any(|s| {
+            let [BatchField::Key { base, stride_log }] = s.key[..] else { return false };
+            let off = key[0].wrapping_sub(base);
+            off >> stride_log < s.n as u64 && off & ((1u64 << stride_log) - 1) == 0
+        })
+    }
+
+    /// Row `i` of span `s` (in [`Self::writes`] order): its key, written and read words (zero
+    /// for a fresh span).
+    fn span_row(&self, layout: &Layout, words: &[u64], s: usize, i: usize) -> (Vec<u64>, Vec<u64>, Vec<u64>) {
+        let w = self.writes().nth(s).expect("span index");
+        let vals = |fs: &[BatchField]| fs.iter().map(|f| field_at(layout, words, f, i)).collect::<Vec<u64>>();
+        let rd = self.spans.get(s).map_or_else(|| vec![0; self.vw], |p| vals(&p.rd));
+        (vals(&w.key), vals(&w.wr), rd)
     }
 
     /// Every access as fields, in Lean `MemLayout.accs` order: the groups, then each pair's `a`
@@ -327,15 +460,37 @@ impl MemTable {
         if let Some(z) = &self.zero {
             recv.push(port(&z.lanes, z.en, cat(&[&[z.key], &z.val, &[z.time]]))?);
         }
-        ChannelCo::new(emit, recv).map_err(MemTableError::Channel)
+        let word = |w: WordAt| BatchField::Word { seg: w.seg, word: w.word };
+        let emit_batches = self
+            .writes()
+            .map(|s| ChannelBatch { n: s.n, row_vars: s.row_vars, fields: [&s.key[..], &s.wr, &[word(s.time)]].concat() })
+            .collect();
+        let recv_batches = self
+            .spans
+            .iter()
+            .map(|p| ChannelBatch { n: p.span.n, row_vars: p.span.row_vars, fields: [&p.span.key[..], &p.rd, &[word(p.span.src)]].concat() })
+            .collect();
+        Ok(ChannelCo::new(emit, recv).map_err(MemTableError::Channel)?.with_batches(emit_batches, recv_batches))
     }
 
     fn read(layout: &Layout, words: &[u64], l: &Lanes, r: usize, idx: &[usize]) -> Vec<u64> {
         idx.iter().map(|&j| words[l.word(layout, r, j)]).collect()
     }
 
-    /// Every enabled access by key, in increasing time; refuses a zero time and two accesses of
-    /// one key at one time.
+    /// The words an access at `loc` wrote and read: a scalar access's (group below the views'
+    /// count) or a span row's.
+    fn access_words(&self, layout: &Layout, words: &[u64], views: &[AccView<'_>], (g, r): Loc) -> (Vec<u64>, Vec<u64>) {
+        match views.get(g) {
+            Some(v) => (Self::read(layout, words, v.lanes, r, v.wr), Self::read(layout, words, v.lanes, r, v.rd)),
+            None => {
+                let (_, wr, rd) = self.span_row(layout, words, g - views.len(), r);
+                (wr, rd)
+            }
+        }
+    }
+
+    /// Every enabled access by key, in increasing time (span rows as group `views + span`);
+    /// refuses a zero time and two accesses of one key at one time.
     fn accesses_by_key(&self, layout: &Layout, words: &[u64]) -> Result<HashMap<Vec<u64>, Vec<(u64, Loc)>>, MemTableError> {
         let mut by_key: HashMap<Vec<u64>, Vec<(u64, Loc)>> = HashMap::new();
         for (g, v) in self.views().iter().enumerate() {
@@ -348,6 +503,16 @@ impl MemTable {
                 if words[l.word(layout, r, v.en)] & 1 == 1 {
                     by_key.entry(Self::read(layout, words, l, r, v.key)).or_default().push((time, (g, r)));
                 }
+            }
+        }
+        let nv = self.views().len();
+        for (s, w) in self.writes().enumerate() {
+            let time = words[w.time.index(layout)];
+            if time == 0 {
+                return Err(MemTableError::ZeroTime { group: nv + s, row: 0 });
+            }
+            for i in 0..w.n {
+                by_key.entry(self.span_row(layout, words, s, i).0).or_default().push((time, (nv + s, i)));
             }
         }
         for list in by_key.values_mut() {
@@ -369,7 +534,7 @@ impl MemTable {
             for r in 0..l.rows {
                 if words[l.word(layout, r, grp.en)] & 1 == 1 {
                     let key = Self::read(layout, words, l, r, &grp.key);
-                    if self.zero.as_ref().is_some_and(|z| z.field.holds(key[0])) {
+                    if self.zero.as_ref().is_some_and(|z| z.field.holds(key[0])) || (self.kw == 1 && self.fresh_cell(&key)) {
                         return Err(MemTableError::InitialInRegion { group: g, row: r });
                     }
                     if initial.insert(key, Self::read(layout, words, l, r, &grp.val)).is_some() {
@@ -383,8 +548,9 @@ impl MemTable {
 
     /// The table's cells, lane by lane: the touched keys of the region no publisher holds, in
     /// decreasing order after the unused lanes' keys (the next keys of the region above them).
-    fn zero_keys(z: &ZeroCells, by_key: &HashMap<Vec<u64>, Vec<(u64, Loc)>>, initial: &HashMap<Vec<u64>, Vec<u64>>) -> Result<Vec<(u64, bool)>, MemTableError> {
-        let mut touched: Vec<u64> = by_key.keys().filter(|k| z.field.holds(k[0]) && !initial.contains_key(*k)).map(|k| k[0]).collect();
+    fn zero_keys(&self, z: &ZeroCells, by_key: &HashMap<Vec<u64>, Vec<(u64, Loc)>>, initial: &HashMap<Vec<u64>, Vec<u64>>) -> Result<Vec<(u64, bool)>, MemTableError> {
+        let mut touched: Vec<u64> =
+            by_key.keys().filter(|k| z.field.holds(k[0]) && !initial.contains_key(*k) && !self.fresh_cell(k)).map(|k| k[0]).collect();
         touched.sort_unstable_by(|a, b| b.cmp(a));
         let rows = z.lanes.rows;
         if touched.len() > rows {
@@ -419,13 +585,25 @@ impl MemTable {
         let by_key = self.accesses_by_key(layout, words)?;
         let views = self.views();
         // Each access's source time, zero for a disabled access or a key's first.
-        let mut src: Vec<Vec<u64>> = views.iter().map(|v| vec![0; v.lanes.rows]).collect();
+        let mut src: Vec<Vec<u64>> = views.iter().map(|v| v.lanes.rows).chain(self.writes().map(|w| w.n)).map(|n| vec![0; n]).collect();
         for list in by_key.values() {
             let mut prev = 0u64;
             for &(time, (g, r)) in list {
                 src[g][r] = prev;
                 prev = time;
             }
+        }
+        // A span's cells were all last written at one time (zero for a fresh span's): its `src`.
+        for (s, w) in self.writes().enumerate() {
+            let rows = &src[views.len() + s];
+            let first = rows.first().copied().unwrap_or(0);
+            let fresh = s >= self.spans.len();
+            if let Some(row) = rows.iter().position(|&x| x != first || (fresh && x != 0)) {
+                return Err(MemTableError::SpanHistory { span: s, row });
+            }
+            let time = words[w.time.index(layout)];
+            words[w.src.index(layout)] = first;
+            words[w.gap.index(layout)] = time - 1 - first;
         }
         for (g, grp) in self.acc.iter().enumerate() {
             let l = &grp.lanes;
@@ -455,12 +633,12 @@ impl MemTable {
         }
         if let Some(z) = &self.zero {
             let initial = self.initial(layout, words)?;
-            let keys = Self::zero_keys(z, &by_key, &initial)?;
+            let keys = self.zero_keys(z, &by_key, &initial)?;
             let l = &z.lanes;
             for (r, &(key, en)) in keys.iter().enumerate() {
                 let next = keys.get(r + 1).map_or(0, |&(k, _)| k);
                 let (val, time) = match by_key.get(&vec![key]).and_then(|v| v.last()) {
-                    Some(&(time, (g, ar))) => (Self::read(layout, words, views[g].lanes, ar, views[g].wr), time),
+                    Some(&(time, loc)) => (self.access_words(layout, words, &views, loc).0, time),
                     None => (vec![0; self.vw], 0),
                 };
                 words[l.word(layout, r, z.en)] = en as u64;
@@ -484,22 +662,23 @@ impl MemTable {
         let initial = self.initial(layout, words)?;
         let by_key = self.accesses_by_key(layout, words)?;
         if let Some(z) = &self.zero {
-            Self::zero_keys(z, &by_key, &initial)?;
+            self.zero_keys(z, &by_key, &initial)?;
         }
         let views = self.views();
         let mut last: HashMap<&Vec<u64>, Vec<u64>> = HashMap::new();
         for (key, list) in &by_key {
-            let supplied = self.zero.as_ref().is_some_and(|z| z.field.holds(key[0])).then(|| vec![0; self.vw]);
+            let supplied = (self.zero.as_ref().is_some_and(|z| z.field.holds(key[0])) || (self.kw == 1 && self.fresh_cell(key)))
+                .then(|| vec![0; self.vw]);
             let Some(mut cur) = initial.get(key).cloned().or(supplied) else {
                 let (group, row) = list[0].1;
                 return Err(MemTableError::NoInitial { group, row });
             };
             for &(_, (g, r)) in list {
-                let v = &views[g];
-                if Self::read(layout, words, v.lanes, r, v.rd) != cur {
+                let (wr, rd) = self.access_words(layout, words, &views, (g, r));
+                if rd != cur {
                     return Err(MemTableError::Read { group: g, row: r });
                 }
-                cur = Self::read(layout, words, v.lanes, r, v.wr);
+                cur = wr;
             }
             last.insert(key, cur);
         }
@@ -867,6 +1046,121 @@ mod tests {
         assert!(matches!(f.table.check(&f.layout, &f.words), Err(MemTableError::Read { .. })));
         f.table.fill(&f.layout, &mut f.words).unwrap();
         assert_eq!(prove_channel(&f), Err(ChannelError::ProductMismatch));
+    }
+
+    /// A fresh span `F` (time 1) writes 12 heap cells `H + 8 i` from the run at word 3, a span
+    /// `S` (time 5) overwrites `F`'s cells 2..8 from the run at word 40 (reading `F`'s words),
+    /// then scalar accesses (times 7, 9, ...) read and write the heap cells; every cell has a
+    /// final entry. Lanes of 16 words for accesses (`en, key, time, rd, wr, src, gap`), 8 for
+    /// final entries (`en, key, val, time`).
+    fn span_fixture(seed: u64) -> Fixture {
+        const H: u64 = 0x3_0000_0040;
+        let layout = Layout::new(&[("runs", 6 + 6), ("spanw", 6 + 3), ("acc", 6 + 4 + 5), ("fin", 6 + 3 + 4)]).unwrap();
+        let (runs, spanw) = (layout.id("runs").unwrap(), layout.id("spanw").unwrap());
+        let lanes = |name: &str, rows: usize, word_vars: usize| Lanes { seg: layout.id(name).unwrap(), rows, word_vars };
+        let acc = AccessGroup { lanes: lanes("acc", 32, 4), en: 0, key: vec![1], time: 2, rd: vec![3], wr: vec![4], src: 5, gap: 6 };
+        let fin = EntryGroup { lanes: lanes("fin", 16, 3), en: 0, key: vec![1], val: vec![2], time: Some(3) };
+        let at = |word: usize| WordAt { seg: spanw, word };
+        let f = SpanWrite {
+            n: 12,
+            row_vars: 4,
+            key: vec![BatchField::Key { base: H, stride_log: 3 }],
+            time: at(0),
+            wr: vec![BatchField::Run { seg: runs, at: 3 }],
+            src: at(1),
+            gap: at(2),
+        };
+        let sp = SpanRead {
+            span: SpanWrite {
+                n: 6,
+                row_vars: 3,
+                key: vec![BatchField::Key { base: H + 16, stride_log: 3 }],
+                time: at(3),
+                wr: vec![BatchField::Run { seg: runs, at: 40 }],
+                src: at(4),
+                gap: at(5),
+            },
+            rd: vec![BatchField::Run { seg: runs, at: 5 }],
+        };
+        let table = MemTable::new(1, 1, vec![], vec![acc.clone()], vec![fin.clone()]).unwrap().with_spans(vec![sp], vec![f]).unwrap();
+        let mut rng = XofRng::from_seed([seed as u8; 32]);
+        let mut words = vec![0u64; layout.words()];
+        let r0 = layout.word_range(runs).start;
+        for w in 0..64 {
+            words[r0 + w] = rng.next_u64();
+        }
+        let s0 = layout.word_range(spanw).start;
+        words[s0] = 1;
+        words[s0 + 3] = 5;
+        let mut mem: HashMap<u64, u64> = HashMap::new();
+        for i in 0..12u64 {
+            mem.insert(H + 8 * i, words[r0 + 3 + i as usize]);
+        }
+        for i in 0..6u64 {
+            mem.insert(H + 16 + 8 * i, words[r0 + 40 + i as usize]);
+        }
+        for a in 0..32 {
+            let k = H + 8 * (rng.next_u64() % 12);
+            let rd = mem[&k];
+            let wr = if a % 4 == 3 { rng.next_u64() } else { rd };
+            mem.insert(k, wr);
+            for (j, x) in [1, k, 7 + 2 * a as u64, rd, wr].into_iter().enumerate() {
+                words[acc.lanes.word(&layout, a, j)] = x;
+            }
+        }
+        for i in 0..16 {
+            let k = H + 8 * i as u64;
+            for (j, x) in [(i < 12) as u64, k, mem.get(&k).copied().unwrap_or(0)].into_iter().enumerate() {
+                words[fin.lanes.word(&layout, i, j)] = x;
+            }
+        }
+        table.fill(&layout, &mut words).unwrap();
+        Fixture { layout, table, words }
+    }
+
+    #[test]
+    fn spans_over_fresh_and_earlier_cells_fill_one_source_each_and_prove() {
+        let f = span_fixture(23);
+        f.table.check(&f.layout, &f.words).unwrap();
+        let s0 = f.layout.word_range(f.layout.id("spanw").unwrap()).start;
+        assert_eq!(&f.words[s0..s0 + 6], &[1, 0, 0, 5, 1, 3], "time, src, gap of F then S");
+        prove_channel(&f).unwrap();
+        roundtrip(&f);
+    }
+
+    #[test]
+    fn a_load_of_an_older_word_than_the_last_span_wrote_unbalances_the_channel() {
+        let mut f = span_fixture(29);
+        let acc = f.table.acc[0].clone();
+        let r = (0..acc.lanes.rows)
+            .find(|&r| {
+                let w = |j| f.words[acc.lanes.word(&f.layout, r, j)];
+                w(acc.src) == 5
+            })
+            .expect("a load of a cell S wrote");
+        let r0 = f.layout.word_range(f.layout.id("runs").unwrap()).start;
+        let key = f.words[acc.lanes.word(&f.layout, r, acc.key[0])];
+        let i = ((key - 0x3_0000_0040) / 8) as usize;
+        f.words[acc.lanes.word(&f.layout, r, acc.rd[0])] = f.words[r0 + 3 + i];
+        assert!(matches!(f.table.check(&f.layout, &f.words), Err(MemTableError::Read { .. })));
+        assert_eq!(prove_channel(&f), Err(ChannelError::ProductMismatch));
+    }
+
+    #[test]
+    fn spans_whose_cells_have_two_histories_or_fresh_spans_that_meet_are_refused() {
+        let f = span_fixture(31);
+        let mut sp = f.table.spans.clone();
+        sp[0].span.n = 7;
+        sp[0].span.key = vec![BatchField::Key { base: 0x3_0000_0040 + 48, stride_log: 3 }];
+        let t = MemTable::new(1, 1, vec![], f.table.acc.clone(), f.table.fin.clone()).unwrap().with_spans(sp, f.table.fresh.clone()).unwrap();
+        let mut words = f.words.clone();
+        assert!(matches!(t.fill(&f.layout, &mut words), Err(MemTableError::SpanHistory { span: 0, .. })));
+        let mut fresh = f.table.fresh.clone();
+        let mut g = fresh[0].clone();
+        g.key = vec![BatchField::Key { base: 0x3_0000_0040 + 88, stride_log: 3 }];
+        fresh.push(g);
+        let t = MemTable::new(1, 1, vec![], f.table.acc.clone(), f.table.fin.clone()).unwrap().with_spans(vec![], fresh);
+        assert_eq!(t.err(), Some(MemTableError::FreshOverlap { span: 1 }));
     }
 
     #[test]
