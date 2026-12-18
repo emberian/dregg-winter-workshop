@@ -256,4 +256,146 @@ end claimBatch
 
 #assert_std_axioms wiring_leaf wiring_out wordRows_leaf wordRows_out claimBatch_leaf claimBatch_out
 
+/-! ## The word-rows-only key -/
+
+section key
+
+variable {F : Type} [Field F] {d : Decode F} {seg : Seg} (ps : List Nat) (hd : d.Lawful)
+  (hone : d.ext 1 0 0 0 0 = 1)
+include hd hone
+
+omit hd hone in
+/-- The claim batch's starting values on the leaf's table: value `k` is the claim slot
+    `cst 2 k 0`. -/
+theorem claimInit_val (L : LeafLay) (np : Nat) (ptSlot : Nat → Nat) (w : UInt64 → UInt64) (K : UInt64)
+    (k : Nat) (hk : k < K.toNat) :
+    (((ClaimBatchCRows.claimInit K.toNat).toList.map (@Tree.eval F (lawful F)
+      (slotInterp d seg (claimInp L np ptSlot w K false (ClaimBatchCRows.claimInit K.toNat)))))).getD k 0 =
+      X d seg (L.cstSlot 2 (UInt64.ofNat k) 0) := by
+  simp [ClaimBatchCRows.claimInit, List.getD_eq_getElem?_getD, hk, Tree.eval, Leaf.eval, slotInterp, claimInp,
+    LeafLay.inpOf]
+
+/-- **The word-rows-only key's leaf.** The wiring (words `wW`, blocks from word `bw`, `nB` of
+    them), the word rows (words `wR`) and the claim batch (words `wC`, `K` claims, its values the
+    claim slots `cst 2 k 0`, its point the slots `ptSlot`) run in sequence on one transcript from
+    the duplex state `d0`. On a table on which their rows, check rows and zero rows hold, the word
+    rows' inverse slot holds its constant, each transcript part holds from the state the previous
+    part leaves, and the claim slots hold the wiring's block values and then the word rows' value
+    (`hlinkW`, `hlinkR`: the forms of their output registers): all three compiled receivers accept
+    at the slots' models; the claim batch's claims' values are the wiring's and the word rows'
+    outputs at their models; the claim batch's two output registers hold its weight and `e`, the
+    reduced claim left to the opening; and each part's duplex draws its challenge slots' limbs in
+    order. -/
+theorem wordKey_leaf [Permutation] (LW LR LC : LeafLay) (AW AR AC : AbsLay)
+    (wW : UInt64 → UInt64) (bw nB : UInt64) (wR wC : UInt64 → UInt64) (K : UInt64) (np : Nat)
+    (ptSlot : Nat → Nat) (maxT n0W n0R n0C : Nat) (d0 : Dsig.Emit.Duplex.Duplex)
+    (hzW : AllHold (d := d) (w := seg) (ps := ps) [zeroRow LW.zSlot])
+    (hzR : AllHold (d := d) (w := seg) (ps := ps) [zeroRow LR.zSlot])
+    (hzC : AllHold (d := d) (w := seg) (ps := ps) [zeroRow LC.zSlot])
+    (hinv : InvSlot d seg LR)
+    (hW : AllHold (d := d) (w := seg) (ps := ps)
+      (WiringCRecvRows.receiveRows wW bw nB (wiringInp LW wW bw nB) maxT n0W).rows.toList)
+    (hcW : AllHold (d := d) (w := seg) (ps := ps)
+      (WiringCRecvRows.receiveChecks wW bw nB (wiringInp LW wW bw nB) maxT n0W).toList)
+    (hR : AllHold (d := d) (w := seg) (ps := ps) (WordRowsCRecvRows.receiveRows wR (wordRowsInp LR wR) maxT n0R).rows.toList)
+    (hcR : AllHold (d := d) (w := seg) (ps := ps) (WordRowsCRecvRows.receiveChecks wR (wordRowsInp LR wR) maxT n0R).toList)
+    (hC : AllHold (d := d) (w := seg) (ps := ps)
+      (ClaimBatchCRows.receiveRows wC K false (ClaimBatchCRows.claimInit K.toNat)
+        (claimInp LC np ptSlot wC K false (ClaimBatchCRows.claimInit K.toNat)) maxT n0C).rows.toList)
+    (hcC : AllHold (d := d) (w := seg) (ps := ps)
+      (ClaimBatchCRows.receiveChecks wC K false (ClaimBatchCRows.claimInit K.toNat)
+        (claimInp LC np ptSlot wC K false (ClaimBatchCRows.claimInit K.toNat)) maxT n0C).toList)
+    (htW : TranscriptHolds LW AW seg (WiringCRecvRecord.recordedEvents wW bw nB) d0)
+    (htR : TranscriptHolds LR AR seg (WordRowsCRecvRecord.recordedEvents wR)
+      (run (schedule LW AW seg (WiringCRecvRecord.recordedEvents wW bw nB)) d0).2)
+    (htC : TranscriptHolds LC AC seg
+      (ClaimBatchCRecv.recordedEvents wC K false (ClaimBatchCRows.claimInit K.toNat))
+      (run (schedule LR AR seg (WordRowsCRecvRecord.recordedEvents wR))
+        (run (schedule LW AW seg (WiringCRecvRecord.recordedEvents wW bw nB)) d0).2).2)
+    (hK : (WiringCRecvRecord.recordedRoots wW bw nB).2.length < K.toNat)
+    (hR0 : 0 < (WordRowsCRecvRecord.recordedRoots wR).2.length)
+    (hlinkW : ∀ k < (WiringCRecvRecord.recordedRoots wW bw nB).2.length,
+      X d seg (LC.cstSlot 2 (UInt64.ofNat k) 0) =
+        fval d seg ((WiringCRecvRows.receiveRows wW bw nB (wiringInp LW wW bw nB) maxT n0W).forms.getD
+          ((WiringCRecvRecord.recordReceive wW bw nB).2.getD
+            ((WiringCRecvRecord.recordedRoots wW bw nB).1.length + k) 0) Form.zero))
+    (hlinkR : X d seg (LC.cstSlot 2 (UInt64.ofNat (WiringCRecvRecord.recordedRoots wW bw nB).2.length) 0) =
+        fval d seg ((WordRowsCRecvRows.receiveRows wR (wordRowsInp LR wR) maxT n0R).forms.getD
+          ((WordRowsCRecvRecord.recordReceive wR).2.getD ((WordRowsCRecvRecord.recordedRoots wR).1.length) 0)
+          Form.zero)) :
+    let vsC := (ClaimBatchCRows.claimInit K.toNat).toList.map (@Tree.eval F (lawful F)
+      (slotInterp d seg (claimInp LC np ptSlot wC K false (ClaimBatchCRows.claimInit K.toNat))))
+    let rW := @WiringCRecvRecord.modelRun F (lawful F) (wiringEnv d seg LW wW bw nB) bw nB
+    let rR := @WordRowsCRecvRecord.modelRun F (WordRowsCRecvRows.lawfulField F) (wordRowsEnv d seg LR wR)
+    let rC := @ClaimBatchCRecv.modelRun F (lawful F)
+      (claimEnv d seg LC np ptSlot wC K false (ClaimBatchCRows.claimInit K.toNat)) K false vsC
+    -- the three compiled receivers accept at the slots' models
+    rW.ok = true ∧ rR.ok = true ∧ rC.ok = true ∧
+    -- the claim batch closes the wiring's block values and the word rows' value
+    (∀ k < (WiringCRecvRecord.recordedRoots wW bw nB).2.length,
+      vsC.getD k 0 = (rW.s.drop (rW.s.length - nB.toNat)).getD k 0) ∧
+    vsC.getD (WiringCRecvRecord.recordedRoots wW bw nB).2.length 0 = (rR.s.drop (rR.s.length - 1)).getD 0 0 ∧
+    -- what is left to the opening: the weight and `e` in the claim batch's output registers
+    (∀ k < (ClaimBatchCRecv.recordedRoots wC K false (ClaimBatchCRows.claimInit K.toNat)).2.length,
+      fval d seg ((ClaimBatchCRows.receiveRows wC K false (ClaimBatchCRows.claimInit K.toNat)
+          (claimInp LC np ptSlot wC K false (ClaimBatchCRows.claimInit K.toNat)) maxT n0C).forms.getD
+          ((ClaimBatchCRecv.recordReceive wC K false (ClaimBatchCRows.claimInit K.toNat)).2.getD
+            ((ClaimBatchCRecv.recordedRoots wC K false (ClaimBatchCRows.claimInit K.toNat)).1.length + k) 0)
+          Form.zero) = (rC.s.drop (rC.s.length - 2)).getD k 0) ∧
+    -- each part's duplex draws its challenge slots' limbs, challenge by challenge
+    (run (schedule LW AW seg (WiringCRecvRecord.recordedEvents wW bw nB)) d0).1 =
+      (List.range (draws (WiringCRecvRecord.recordedEvents wW bw nB))).flatMap (fun e => limbs seg (LW.drawSlot e)) ∧
+    (run (schedule LR AR seg (WordRowsCRecvRecord.recordedEvents wR))
+        (run (schedule LW AW seg (WiringCRecvRecord.recordedEvents wW bw nB)) d0).2).1 =
+      (List.range (draws (WordRowsCRecvRecord.recordedEvents wR))).flatMap (fun e => limbs seg (LR.drawSlot e)) ∧
+    (run (schedule LC AC seg (ClaimBatchCRecv.recordedEvents wC K false (ClaimBatchCRows.claimInit K.toNat)))
+        (run (schedule LR AR seg (WordRowsCRecvRecord.recordedEvents wR))
+          (run (schedule LW AW seg (WiringCRecvRecord.recordedEvents wW bw nB)) d0).2).2).1 =
+      (List.range (draws (ClaimBatchCRecv.recordedEvents wC K false (ClaimBatchCRows.claimInit K.toNat)))).flatMap
+        (fun e => limbs seg (LC.drawSlot e)) := by
+  intro vsC rW rR rC
+  obtain ⟨aW, tW⟩ := wiring_leaf ps hd hone LW AW wW bw nB maxT n0W d0 hzW hW hcW htW
+  obtain ⟨aR, tR⟩ := wordRows_leaf ps hd hone LR AR wR maxT n0R _ hzR hinv hR hcR htR
+  obtain ⟨aC, tC⟩ := claimBatch_leaf ps hd hone LC AC np ptSlot wC K false _ maxT n0C _ hzC hC hcC htC
+  refine ⟨aW, aR, aC, fun k hk => ?_, ?_, fun k hk => claimBatch_out ps hd hone LC np ptSlot wC K false _ maxT n0C hzC hC k hk,
+    tW, tR, tC⟩
+  · rw [claimInit_val (d := d) (seg := seg) LC np ptSlot wC K k (by omega), hlinkW k hk]
+    exact wiring_out ps hd hone LW wW bw nB maxT n0W hzW hW k hk
+  · rw [claimInit_val (d := d) (seg := seg) LC np ptSlot wC K _ hK, hlinkR]
+    have := wordRows_out ps hd hone LR wR maxT n0R hzR hinv hR 0 hR0
+    simpa using this
+
+end key
+
+#assert_std_axioms claimInit_val wordKey_leaf
+
+/-! ## On the examples, no leaf reads the zero slot
+
+The layout sends a leaf to the zero slot only when the model would read zero there: a coordinate
+or challenge past the drawn ones, a value no event logs. On the examples every leaf of the
+recorded program is a drawn challenge, a logged value or a constant (`#guard` below): the wiring on
+`exampleKey` with one block of 12 and two of 11 variables, the word rows on `tiny` at 0 and 1
+lane variables, the claim batch on `checkShape` with one and two claims. That this holds for every
+statement is `events_cover` / `draws_cover` (stated in the report, not proved). -/
+
+/-- A program reads slot `z` through one of its leaves. -/
+def readsSlot (inp : Leaf → Nat) (z : Nat) (p : Array Step) : Bool :=
+  p.any fun s => match s with | .leaf l => isInput l && inp l == z | _ => false
+
+/-- A layout with every slot distinct and the zero slot at `7`. -/
+def exLay : LeafLay :=
+  ⟨fun tag d i => 100000 + 10000 * tag + 100 * d + i, fun d => 50000 + d,
+    fun k a b => 60000 + 1000 * k.toNat + 10 * a.toNat + b.toNat, 7⟩
+
+#guard !readsSlot (wiringInp exLay (WiringCRecvRows.blockW [0, 12]) 24 1) 7
+  (WiringCRecvRecord.recordReceive (WiringCRecvRows.blockW [0, 12]) 24 1).1
+#guard !readsSlot (wiringInp exLay (WiringCRecvRows.blockW [0, 11, 2048, 11]) 24 2) 7
+  (WiringCRecvRecord.recordReceive (WiringCRecvRows.blockW [0, 11, 2048, 11]) 24 2).1
+#guard [0, 1].all fun L => !readsSlot (wordRowsInp exLay (WordRowsCRecvRows.tinyLW L)) 7
+  (WordRowsCRecvRecord.recordReceive (WordRowsCRecvRows.tinyLW L)).1
+#guard [1, 2].all fun K => !readsSlot
+  (claimInp exLay (9 * K) (fun j => 40000 + j) ClaimBatchCRows.checkW (UInt64.ofNat K) false
+    (ClaimBatchCRows.claimInit K)) 7
+  (ClaimBatchCRecv.recordReceive ClaimBatchCRows.checkW (UInt64.ofNat K) false (ClaimBatchCRows.claimInit K)).1
+
 end Dsig.Verifier.LeafSound
