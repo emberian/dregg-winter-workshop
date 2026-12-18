@@ -239,35 +239,7 @@ impl Rows {
             r.dedup();
             r
         };
-        let regs = self.inputs + self.ins.len();
-        let mut last = vec![usize::MAX; regs];
-        for n in 0..self.ins.len() {
-            for r in reads(n) {
-                last[r as usize] = n;
-            }
-        }
-        let mut slot = vec![NONE; regs];
-        let (mut free, mut slots) = (Vec::<u32>::new(), 0u32);
-        let mut alloc = |free: &mut Vec<u32>| free.pop().unwrap_or_else(|| { slots += 1; slots - 1 });
-        for r in 0..self.inputs {
-            if last[r] != usize::MAX {
-                slot[r] = alloc(&mut free);
-            }
-        }
-        for n in 0..self.ins.len() {
-            for r in reads(n) {
-                if last[r as usize] == n {
-                    free.push(slot[r as usize]);
-                }
-            }
-            let d = self.inputs + n;
-            if last[d] != usize::MAX {
-                slot[d] = alloc(&mut free);
-            }
-        }
-        if slots as usize > max_slots {
-            return None;
-        }
+        let (slot, slots) = self.slots_for(reads, max_slots)?;
         let n_places = self.inputs + self.advice;
         let ops_at = HEADER + n_places + self.inputs;
         let terms_at = ops_at + 10 * self.ins.len();
@@ -320,6 +292,158 @@ impl Rows {
             out.extend(lo_hi(m));
         }
         Some(out)
+    }
+
+    /// The program as the words `arx_run.comp` (`dsig-vulkan`) runs for [`Rows::run`] on the
+    /// device, one invocation a group, its registers allocated to at most `max_slots` slots as for
+    /// [`Rows::device_program`] (here a copy reads its operand); `None` when more are live at
+    /// once, for widths other than 32 and 64, for sub-slots smaller than a word, or for a program
+    /// with products (`mul`, `mulhi`: the kernel has no 64 x 64-bit product).
+    /// The words: a header (`width, inputs, advice, ops, slots, outputs, sa, sb`, the masks `shl1,
+    /// top, one` as two words each, the offsets of the ops, the terms and the outputs list, the
+    /// passthrough outputs as `first << 8 | count`, two words of padding), every slot word's place
+    /// (inputs, advice, outputs: `in_b << 31 | bit`), each input's slot, each op as ten words (`kind
+    /// | result slot << 8`, advice index, the slots `i, j, k` or `k` a shift, two 64-bit constants,
+    /// its outputs as `first << 8 | count`), each `lin` term as four, then the outputs list (each
+    /// op's output indices) and the passthrough entries (`input << 16 | output` for an output that
+    /// is an input). Kinds: 0 add, 1 addc, 2 lin, 3 andx, 5 sub, 6 ltu, 7 andc, 8 sar, 10 copy.
+    #[cfg(feature = "vulkan")]
+    pub(super) fn device_run_program(&self, max_slots: usize) -> Option<Vec<u32>> {
+        const HEADER: usize = 20;
+        const NONE: u32 = 0x00ff_ffff;
+        if !matches!(self.width, 32 | 64)
+            || self.sa < 6
+            || (self.sb != 0 && self.sb < 6)
+            || self.ins.iter().any(|i| matches!(i, Ins::Mul(..) | Ins::MulHi(..)))
+        {
+            return None;
+        }
+        let lo_hi = |x: u64| [x as u32, (x >> 32) as u32];
+        let reads = |n: usize| -> Vec<u32> {
+            let mut r = match self.ins[n] {
+                Ins::Add(i, j) | Ins::Sub(i, j) | Ins::Ltu(i, j) | Ins::Mul(i, j) | Ins::MulHi(i, j) => vec![i, j],
+                Ins::AddC(i, _) | Ins::AndC(i, _) | Ins::Sar(i, ..) | Ins::Copy(i) => vec![i],
+                Ins::AndX(i, j, k) => vec![i, j, k],
+                Ins::Lin(_, from, to) => self.terms[from as usize..to as usize]
+                    .iter()
+                    .map(|t| match *t {
+                        Term::Id(src) | Term::Rot(src, ..) | Term::Shr(src, ..) | Term::Shl(src, ..) => src,
+                    })
+                    .collect(),
+            };
+            r.sort_unstable();
+            r.dedup();
+            r
+        };
+        let (slot, slots) = self.slots_for(reads, max_slots)?;
+        let n_out = self.outputs.len();
+        let n_places = self.places.len();
+        let ops_at = HEADER + n_places + self.inputs;
+        let terms_at = ops_at + 10 * self.ins.len();
+        let outs_at = terms_at + 4 * self.terms.len();
+        // Each op's outputs, then the passthrough entries.
+        let mut lists = Vec::with_capacity(n_out);
+        let mut per_op = vec![0u32; self.ins.len()];
+        for (n, list) in per_op.iter_mut().enumerate() {
+            let first = lists.len();
+            lists.extend((0..n_out).filter(|&q| self.outputs[q] as usize == self.inputs + n).map(|q| q as u32));
+            let count = lists.len() - first;
+            if count > 0xff {
+                return None;
+            }
+            *list = ((first as u32) << 8) | count as u32;
+        }
+        let pass_first = lists.len();
+        lists.extend((0..n_out).filter(|&q| (self.outputs[q] as usize) < self.inputs).map(|q| (self.outputs[q] << 16) | q as u32));
+        let pass_count = lists.len() - pass_first;
+        if pass_count > 0xff || n_out > 0xffff {
+            return None;
+        }
+        let mut out = Vec::with_capacity(outs_at + lists.len());
+        out.extend([
+            self.width as u32,
+            self.inputs as u32,
+            self.advice as u32,
+            self.ins.len() as u32,
+            slots,
+            n_out as u32,
+            self.sa as u32,
+            self.sb as u32,
+        ]);
+        for m in [self.shl1, self.top, self.one] {
+            out.extend(lo_hi(m));
+        }
+        out.extend([ops_at as u32, terms_at as u32, outs_at as u32, ((pass_first as u32) << 8) | pass_count as u32, 0, 0]);
+        for pl in &self.places {
+            out.push(((pl.in_b as u32) << 31) | pl.bit as u32);
+        }
+        out.extend(&slot[..self.inputs]);
+        let sl = |r: u32| slot[r as usize];
+        for (n, (ins, &at)) in self.ins.iter().zip(&self.advice_of).enumerate() {
+            let at = if at == u32::MAX { NONE } else { at };
+            let (kind, i, j, k, c, d, adv) = match *ins {
+                Ins::Add(i, j) => (0, sl(i), sl(j), 0, 0, 0, at),
+                Ins::AddC(i, c) => (1, sl(i), 0, 0, c, 0, at),
+                Ins::Lin(c, from, to) => (2, from, to, 0, c, 0, NONE),
+                Ins::AndX(i, j, k) => (3, sl(i), sl(j), sl(k), 0, 0, at),
+                Ins::Sub(i, j) => (5, sl(i), sl(j), 0, 0, 0, at),
+                Ins::Ltu(i, j) => (6, sl(i), sl(j), 0, 0, 0, at),
+                Ins::AndC(i, c) => (7, sl(i), 0, 0, c, 0, NONE),
+                Ins::Sar(i, k, keep, fill) => (8, sl(i), 0, k, keep, fill, NONE),
+                Ins::Mul(..) | Ins::MulHi(..) => unreachable!("a program with products has no device run"),
+                Ins::Copy(i) => (10, sl(i), 0, 0, 0, 0, at),
+            };
+            out.extend([kind | (slot[self.inputs + n] << 8), adv, i, j, k]);
+            out.extend(lo_hi(c));
+            out.extend(lo_hi(d));
+            out.push(per_op[n]);
+        }
+        for t in &self.terms {
+            let (kind, src, k, m) = match *t {
+                Term::Id(src) => (0u32, src, 0, 0),
+                Term::Rot(src, k, m) => (1, src, k, m),
+                Term::Shr(src, k, m) => (2, src, k, m),
+                Term::Shl(src, k, m) => (3, src, k, m),
+            };
+            out.extend([(kind << 24) | sl(src), k]);
+            out.extend(lo_hi(m));
+        }
+        out.extend(lists);
+        Some(out)
+    }
+
+    /// Each register's slot when a register is free after its last read (`reads(n)`, the
+    /// registers op `n` reads), at most `max_slots` of them, and their count.
+    #[cfg(feature = "vulkan")]
+    fn slots_for(&self, reads: impl Fn(usize) -> Vec<u32>, max_slots: usize) -> Option<(Vec<u32>, u32)> {
+        const NONE: u32 = 0x00ff_ffff;
+        let regs = self.inputs + self.ins.len();
+        let mut last = vec![usize::MAX; regs];
+        for n in 0..self.ins.len() {
+            for r in reads(n) {
+                last[r as usize] = n;
+            }
+        }
+        let mut slot = vec![NONE; regs];
+        let (mut free, mut slots) = (Vec::<u32>::new(), 0u32);
+        let mut alloc = |free: &mut Vec<u32>| free.pop().unwrap_or_else(|| { slots += 1; slots - 1 });
+        for r in 0..self.inputs {
+            if last[r] != usize::MAX {
+                slot[r] = alloc(&mut free);
+            }
+        }
+        for n in 0..self.ins.len() {
+            for r in reads(n) {
+                if last[r as usize] == n {
+                    free.push(slot[r as usize]);
+                }
+            }
+            let d = self.inputs + n;
+            if last[d] != usize::MAX {
+                slot[d] = alloc(&mut free);
+            }
+        }
+        (slots as usize <= max_slots).then_some((slot, slots))
     }
 
     pub(super) fn scratch(&self) -> Scratch {

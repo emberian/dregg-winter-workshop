@@ -71,7 +71,7 @@ fn assert_wiring_binds_outputs(c: &LoadedSlabCircuit, w: &[u64], pub_io: &[u64])
     let shapes = plan.shapes();
     let statement = c.statement_bytes(pub_io, b"ctx");
     let mut rng = XofRng::from_seed([9; 32]);
-    let data = c.fill_table_words(&plan, w, &statement, &mut rng);
+    let data = c.fill_table_words(&plan, w, &statement, &mut rng).unwrap();
     let proof = loop {
         let mut t = BinTranscript::new(SLAB_CIRCUIT_TRANSCRIPT_TAG);
         let mut prover =

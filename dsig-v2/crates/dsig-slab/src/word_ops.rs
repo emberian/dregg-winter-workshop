@@ -5132,6 +5132,16 @@ impl Coprocessor for WordAndCo<'_> {
         let mut a_words = par::fill_vec(rows_pad, 0u64, ROWS_JOB, |_, _| {});
         let mut b_words = par::fill_vec(rows_pad, 0u64, ROWS_JOB, |_, _| {});
         let mut c_words = par::fill_vec(rows_pad, 0u64, ROWS_JOB, |_, _| {});
+        if crate::slab::trace_enabled() {
+            let flat = sys.row_offs.get(3 * sys.consts.len()).copied().unwrap_or(0);
+            let block_terms: usize = sys.blocks.iter().map(|b| b.count * b.terms.len()).sum();
+            eprintln!(
+                "word_and rows: 2^{rv} padded, {} blocks ({block_terms} instance terms), {} flat rows ({flat} terms)",
+                row_layout.blocks.len(),
+                sys.consts.len()
+            );
+        }
+        phase.lap("word_and: row sides allocated");
         {
             struct Sides(*mut u64, *mut u64);
             // SAFETY: tasks write only the rows of their own chunk of `a_words` (below).

@@ -1,0 +1,224 @@
+#version 460
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_control_flow_attributes : require
+
+// The honest slots of an ARX program's instances written into a slab table from the witness
+// (dsig_slab::arx::lanes::Rows::run), bit-identical, and the instances' output port words checked
+// against the outputs the program computed (dsig_slab's fill_arx_slots check).
+//
+// One invocation a group of 64 / w instances side by side in a row word, like Rows::run with one
+// lane: each input value gathered from the witness by its code (2 word + half: the word, or its
+// high 32 bits), the ops run on row words with their registers in the slots the host allocated
+// (Rows::device_run_program: a register's slot is free after its last read), held in shared
+// memory; every input, advice and output word written into the instance's sub-slot (a w = 32 word
+// is one uint of the table, a w = 64 word two); each output value compared with its port word's
+// value (its code), a mismatch setting the instance's bit in `fail`.
+//
+// Program words: header [w, inputs, advice, ops, slots, outputs, sa, sb, shl1 (2), top (2), one (2),
+// ops_at, terms_at, outs_at, passthrough], then the places of the slot words (inputs, advice,
+// outputs: in_b << 31 | bit), each input's slot, each op as ten words (kind | result slot << 8,
+// advice index, i, j, k, two 64-bit constants, its outputs as first << 8 | count into the outputs
+// list), each lin term as four (kind << 24 | source slot, shift, mask), the outputs list (output
+// indices). Kinds: 0 add, 1 addc, 2 lin, 3 andx, 5 sub, 6 ltu, 7 andc, 8 sar, 10 copy (a program
+// with products runs on the host). 0x00FFFFFF is no slot.
+//
+// Bindings: 0 program, 1 witness (2 uint a word), 2 input codes (inputs a instance), 3 output codes
+// (outputs a instance), 4 table (2 uint a word), 5 fail (a bit an instance, zeroed).
+// Push: groups, seg_a_at and seg_b_at (the part's sub-slot segments' first words in the table),
+// first (the part's first instance among the program's), live (the program's instances that are
+// checked: the others are padding run on zero inputs), 0, 0, 0.
+
+#define MAX_SLOTS 120u
+#define LANES 32u
+#define NONE 0x00FFFFFFu
+#define NO_CODE 0xFFFFFFFFu
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer BufProg { uint prog[]; };
+layout(std430, set = 0, binding = 1) readonly buffer BufWitness { uint wit[]; };
+layout(std430, set = 0, binding = 2) readonly buffer BufIn { uint codes_in[]; };
+layout(std430, set = 0, binding = 3) readonly buffer BufOut { uint codes_out[]; };
+layout(std430, set = 0, binding = 4) buffer BufTable { uint table[]; };
+layout(std430, set = 0, binding = 5) buffer BufFail { uint fail[]; };
+
+layout(push_constant) uniform Push {
+    uint groups;
+    uint seg_a_at;
+    uint seg_b_at;
+    uint first;
+    uint live;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+} pc;
+
+shared uint64_t sh_slot[MAX_SLOTS * LANES];
+
+uint g;
+uint lane;
+uint w;
+uint per;
+uint sa;
+uint sb;
+uint64_t lo;
+
+uint64_t word64(uint at) {
+    return uint64_t(prog[at]) | (uint64_t(prog[at + 1u]) << 32);
+}
+
+uint64_t slot(uint s) {
+    return sh_slot[s * LANES + lane];
+}
+
+// The value a code names: a witness word, or its high 32 bits.
+uint64_t coded(uint code) {
+    if (code == NO_CODE) return 0ul;
+    uint at = code >> 1u;
+    uint64_t word = uint64_t(wit[2u * at]) | (uint64_t(wit[2u * at + 1u]) << 32);
+    return (code & 1u) != 0u ? word >> 32 : word;
+}
+
+// Write slot word `p` of the group's instances from the row word x.
+void put(uint p, uint64_t x) {
+    uint pl = prog[20u + p];
+    bool in_b = (pl >> 31) != 0u;
+    uint bit = pl & 0x7FFFFFFFu;
+    for (uint h = 0u; h < per; ++h) {
+        uint i = g * per + h;
+        uint at = (i << (in_b ? sb : sa)) + bit;
+        uint word = (in_b ? pc.seg_b_at : pc.seg_a_at) + (at >> 6u);
+        uint64_t v = (x >> (h * w)) & lo;
+        if (w == 64u) {
+            table[2u * word] = uint(v);
+            table[2u * word + 1u] = uint(v >> 32);
+        } else {
+            table[2u * word + ((at >> 5u) & 1u)] = uint(v);
+        }
+    }
+}
+
+// Output q holds the row word x: written, and each live instance's value compared with its port
+// word's.
+void check_put(uint places_out, uint n_out, uint q, uint64_t x) {
+    put(places_out + q, x);
+    for (uint h = 0u; h < per; ++h) {
+        uint inst = pc.first + g * per + h;
+        if (inst < pc.live) {
+            uint64_t want = coded(codes_out[inst * n_out + q]) & lo;
+            if (want != ((x >> (h * w)) & lo)) atomicOr(fail[inst >> 5u], 1u << (inst & 31u));
+        }
+    }
+}
+
+// The outputs `first .. first + count` of the outputs list (list = first << 8 | count) hold x.
+void outputs_of(uint list, uint places_out, uint outs_at, uint n_out, uint64_t x) {
+    for (uint c = 0u; c < (list & 0xFFu); ++c) check_put(places_out, n_out, prog[outs_at + (list >> 8u) + c], x);
+}
+
+uint64_t lin_term(uint th, uint tk, uint64_t m, uint64_t x) {
+    uint tkind = th >> 24;
+    if (tkind == 0u) return x;
+    if (tkind == 1u) return ((x >> tk) & m) | ((x << (w - tk)) & ~m);
+    if (tkind == 2u) return (x >> tk) & m;
+    return (x << tk) & m;
+}
+
+// x + y + cin in each w-bit half, and the carries (bit b the carry out of bit b).
+void add_in(uint64_t x, uint64_t y, uint64_t cin, uint64_t top, out uint64_t sum, out uint64_t carries) {
+    uint64_t rest = ~top;
+    sum = ((x & rest) + (y & rest) + cin) ^ ((x ^ y) & top);
+    uint64_t into = sum ^ x ^ y;
+    uint64_t over = ((x & y) | ((x ^ y) & into)) & top;
+    carries = ((into >> 1) & rest) | over;
+}
+
+void main() {
+    g = gl_GlobalInvocationID.x;
+    lane = gl_LocalInvocationID.x;
+    if (g >= pc.groups) return;
+    w = prog[0];
+    uint inputs = prog[1];
+    uint advice = prog[2];
+    uint n_ops = prog[3];
+    uint n_out = prog[5];
+    sa = prog[6];
+    sb = prog[7];
+    uint64_t shl1 = word64(8u);
+    uint64_t top = word64(10u);
+    uint64_t one = word64(12u);
+    uint ops_at = prog[14];
+    uint terms_at = prog[15];
+    uint outs_at = prog[16];
+    uint passthrough = prog[17];
+    per = 64u / w;
+    lo = w == 64u ? ~0ul : ((1ul << w) - 1ul);
+    uint places_out = inputs + advice;
+    uint slots_at = 20u + inputs + advice + n_out;
+
+    for (uint k = 0u; k < inputs; ++k) {
+        uint64_t v = 0ul;
+        for (uint h = 0u; h < per; ++h) {
+            uint inst = pc.first + g * per + h;
+            v |= (coded(codes_in[inst * inputs + k]) & lo) << (h * w);
+        }
+        put(k, v);
+        uint sl = prog[slots_at + k];
+        if (sl != NONE) sh_slot[sl * LANES + lane] = v;
+    }
+    // Outputs that are inputs: passthrough entries input << 16 | output, after the outputs list.
+    for (uint c = 0u; c < (passthrough & 0xFFu); ++c) {
+        uint e = prog[outs_at + (passthrough >> 8u) + c];
+        uint k = e >> 16u;
+        uint64_t v = 0ul;
+        for (uint h = 0u; h < per; ++h) {
+            uint inst = pc.first + g * per + h;
+            v |= (coded(codes_in[inst * inputs + k]) & lo) << (h * w);
+        }
+        check_put(places_out, n_out, e & 0xFFFFu, v);
+    }
+
+    for (uint n = 0u; n < n_ops; ++n) {
+        uint rec = ops_at + 10u * n;
+        uint head = prog[rec];
+        uint kind = head & 0xFFu;
+        uint dst = head >> 8;
+        uint at = prog[rec + 1u];
+        uint i = prog[rec + 2u];
+        uint j = prog[rec + 3u];
+        uint k = prog[rec + 4u];
+        uint64_t c = word64(rec + 5u);
+        uint64_t res = 0ul;
+        uint64_t adv = 0ul;
+        bool has_adv = at != NONE;
+        if (kind == 0u || kind == 1u) {
+            add_in(slot(i), kind == 1u ? c : slot(j), 0ul, top, res, adv);
+        } else if (kind == 5u || kind == 6u) {
+            uint64_t d;
+            add_in(slot(i), ~slot(j), one, top, d, adv);
+            res = kind == 6u ? (((adv >> (w - 1u)) & one) ^ one) : d;
+        } else if (kind == 2u) {
+            res = c;
+            for (uint t = i; t < j; ++t) {
+                uint tr = terms_at + 4u * t;
+                uint th = prog[tr];
+                res ^= lin_term(th, prog[tr + 1u], word64(tr + 2u), slot(th & 0x00FFFFFFu));
+            }
+        } else if (kind == 3u) {
+            adv = slot(i) & slot(j);
+            res = adv ^ slot(k);
+        } else if (kind == 10u) {
+            res = slot(i);
+            adv = res;
+        } else if (kind == 7u) {
+            res = slot(i) & c;
+        } else {
+            uint64_t x = slot(i);
+            res = ((x >> k) & c) | (((x & top) >> (w - 1u)) * word64(rec + 7u));
+        }
+        if (has_adv) put(inputs + at, adv);
+        if (dst != NONE) sh_slot[dst * LANES + lane] = res;
+        uint outs = prog[rec + 9u];
+        if ((outs & 0xFFu) != 0u) outputs_of(outs, places_out, outs_at, n_out, res);
+    }
+}

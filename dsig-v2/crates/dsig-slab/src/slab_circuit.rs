@@ -476,14 +476,19 @@ fn lower_arx<'c>(
 }
 
 /// Write every group's slots in `arx_cos` from the circuits' witnesses (`witnesses[c]` of
-/// `circuits[c]`); padding instances are runs on zero inputs.
+/// `circuits[c]`); padding instances are runs on zero inputs. This is also the witness's check of
+/// its arx instances ([`LoadedSlabCircuit::check_witness`]'s, which a prover leaves to it): each
+/// slot holds the program run on the instance's input words, and its outputs must be the
+/// instance's output port words; the first block (circuit by circuit) with an instance that does
+/// not hold, and its first such instance, is [`SlabCircuitError::ArxUnsatisfied`].
 fn fill_arx_slots(
     circuits: &[&LoadedSlabCircuit],
     witnesses: &[&[u64]],
     arx_cos: &[ArxCo<'_>],
     layout: &Layout,
     data: &mut [u64],
-) {
+) -> Result<(), SlabCircuitError> {
+    let mut failing: Vec<Vec<Option<usize>>> = circuits.iter().map(|c| vec![None; c.arx.len()]).collect();
     for (group, co) in arx_groups(circuits).iter().zip(arx_cos) {
         // The group's instances in block order, read in parallel: `firsts[j]` the first instance
         // of block `j`.
@@ -505,7 +510,86 @@ fn fill_arx_slots(
             circuits[c].arx[k].inputs_of(witnesses[c], i - firsts[j])
         });
         co.fill(layout, &inputs, data);
+        let table: &[u64] = data;
+        for (&(c, k), &first) in group.blocks.iter().zip(&firsts) {
+            let b = &circuits[c].arx[k];
+            failing[c][k] = first_failing(b.instances.len(), 1 << 8, |i| b.slot_holds(witnesses[c], co, layout, table, first + i, i));
+        }
     }
+    for f in &failing {
+        if let Some((k, i)) = f.iter().enumerate().find_map(|(k, i)| i.map(|i| (k, i))) {
+            return Err(SlabCircuitError::ArxUnsatisfied(k, i));
+        }
+    }
+    Ok(())
+}
+
+/// Every group's [`crate::gpu::ArxRun`] of `arx_cos` (the device's [`fill_arx_slots`]): each
+/// instance's input values and output port values as codes `2 word + half` of its circuit's
+/// witness (`u32::MAX` for a padding instance's zero inputs); `None` when a program does not fit
+/// the kernel or a witness is too long for the codes.
+#[cfg(feature = "vulkan")]
+fn arx_device_runs(circuits: &[&LoadedSlabCircuit], witnesses: &[&[u64]], arx_cos: &[ArxCo<'_>], layout: &Layout) -> Option<Vec<crate::gpu::ArxRun>> {
+    if circuits.len() != 1 || witnesses[0].len() >= 1 << 31 {
+        return None;
+    }
+    let mut runs = Vec::with_capacity(arx_cos.len());
+    for (group, co) in arx_groups(circuits).iter().zip(arx_cos) {
+        let (program, parts) = co.device_run(layout)?;
+        let firsts: Vec<usize> = group
+            .blocks
+            .iter()
+            .scan(0usize, |n, &(c, k)| {
+                let first = *n;
+                *n += circuits[c].arx[k].instances.len();
+                Some(first)
+            })
+            .collect();
+        let (ni, no) = (group.program.inputs, group.program.outputs.len());
+        let codes = |side: usize, n: usize| -> Vec<u32> {
+            let per: Vec<Vec<u32>> = par::map_range(co.instances, 1 << 10, |i| {
+                if i >= group.instances {
+                    return vec![u32::MAX; n];
+                }
+                let j = firsts.partition_point(|&f| f <= i) - 1;
+                let (c, k) = group.blocks[j];
+                let b = &circuits[c].arx[k];
+                let ports = if side == 0 { &b.instances[i - firsts[j]].0 } else { &b.instances[i - firsts[j]].1 };
+                if b.packed { (0..n).map(|v| (2 * ports[v / 2] + v % 2) as u32).collect() } else { (0..n).map(|v| (2 * ports[v]) as u32).collect() }
+            });
+            per.concat()
+        };
+        runs.push(crate::gpu::ArxRun {
+            program,
+            codes_in: codes(0, ni),
+            codes_out: codes(1, no),
+            parts,
+            instances: co.instances,
+            live: group.instances,
+        });
+    }
+    Some(runs)
+}
+
+/// The first block (circuit by circuit) with an instance the device marked failing in `fails`
+/// (a bit an instance of each group, [`crate::gpu::arx_runs`]), and that instance.
+#[cfg(feature = "vulkan")]
+fn arx_failures(circuits: &[&LoadedSlabCircuit], fails: &[Vec<u32>]) -> Result<(), SlabCircuitError> {
+    let mut failing: Vec<Vec<Option<usize>>> = circuits.iter().map(|c| vec![None; c.arx.len()]).collect();
+    for (group, bits) in arx_groups(circuits).iter().zip(fails) {
+        let mut first = 0usize;
+        for &(c, k) in &group.blocks {
+            let len = circuits[c].arx[k].instances.len();
+            failing[c][k] = (first..first + len).find(|&i| bits[i / 32] >> (i % 32) & 1 == 1).map(|i| i - first);
+            first += len;
+        }
+    }
+    for f in &failing {
+        if let Some((k, i)) = f.iter().enumerate().find_map(|(k, i)| i.map(|i| (k, i))) {
+            return Err(SlabCircuitError::ArxUnsatisfied(k, i));
+        }
+    }
+    Ok(())
 }
 
 impl ArxGroup<'_> {
@@ -542,6 +626,19 @@ impl SlabArxBlock {
         let outs = self.output_words(&self.program.outputs_of(&self.inputs_of(words, instance)));
         let mask = if self.packed { u64::MAX } else { self.mask() };
         self.instances[instance].1.iter().zip(outs).all(|(&o, v)| words[o] & mask == v)
+    }
+
+    /// Whether `instance`'s output port words carry the outputs its slot holds: the slot of
+    /// instance `at` of `co` in `table`, written by [`ArxCo::fill`] from its input words.
+    fn slot_holds(&self, words: &[u64], co: &ArxCo<'_>, layout: &Layout, table: &[u64], at: usize, instance: usize) -> bool {
+        let values: Vec<u64> = (0..self.program.outputs.len())
+            .map(|q| {
+                let bit = co.word_position(layout, at, co.output_word(q), 0);
+                (table[bit / 64] >> (bit % 64)) & self.mask()
+            })
+            .collect();
+        let mask = if self.packed { u64::MAX } else { self.mask() };
+        self.instances[instance].1.iter().zip(self.output_words(&values)).all(|(&o, v)| words[o] & mask == v)
     }
 
     /// Run `instance` on its input words and write its output words.
@@ -1463,6 +1560,12 @@ impl LoadedSlabCircuit {
     /// constraint is checked in parallel and the least failing index of the first kind that fails
     /// is named, as a check in order would.
     pub fn check_witness(&self, pub_io: &[u64], witness: &[u64]) -> Result<(), SlabCircuitError> {
+        self.check_witness_parts(pub_io, witness, true)
+    }
+
+    /// [`Self::check_witness`], its arx instances only with `arx`: a prover checks them as it
+    /// writes their slots ([`fill_arx_slots`]), which runs every program once instead of twice.
+    fn check_witness_parts(&self, pub_io: &[u64], witness: &[u64], arx: bool) -> Result<(), SlabCircuitError> {
         if pub_io.len() != self.pub_io_words.len() {
             return Err(SlabCircuitError::PubIoLength);
         }
@@ -1528,12 +1631,14 @@ impl LoadedSlabCircuit {
             return Err(SlabCircuitError::ShoutReadUnsatisfied(i));
         }
         laps.lap("check: lookups");
-        for (k, b) in self.arx.iter().enumerate() {
-            if let Some(i) = first_failing(b.instances.len(), 1 << 6, |i| b.holds(witness, i)) {
-                return Err(SlabCircuitError::ArxUnsatisfied(k, i));
+        if arx {
+            for (k, b) in self.arx.iter().enumerate() {
+                if let Some(i) = first_failing(b.instances.len(), 1 << 6, |i| b.holds(witness, i)) {
+                    return Err(SlabCircuitError::ArxUnsatisfied(k, i));
+                }
             }
+            laps.lap("check: arx instances");
         }
-        laps.lap("check: arx instances");
         for (k, b) in self.calls.iter().enumerate() {
             match b {
                 CallBlock::KeccakF(ports) => {
@@ -1946,16 +2051,61 @@ impl LoadedSlabCircuit {
     /// `rng` is rebound to `statement` (the [`Self::statement_bytes`] the proof binds) and the
     /// witness, so every coin drawn from `rng` afterwards (mask bank pads, uniform PCS padding
     /// words) is bound to the witness and a seed reused with another witness draws unrelated blinds.
-    pub fn fill_table_words(&self, plan: &SlabCircuitPlan<'_>, witness: &[u64], statement: &[u8], rng: &mut XofRng) -> Vec<u64> {
+    pub fn fill_table_words(&self, plan: &SlabCircuitPlan<'_>, witness: &[u64], statement: &[u8], rng: &mut XofRng) -> Result<Vec<u64>, SlabCircuitError> {
+        let mut data = self.fill_host_words(plan, witness, statement, rng);
+        let mut laps = crate::slab::PhaseTimer::start();
+        fill_arx_slots(&[self], &[witness], &plan.arx_cos, &plan.layout, &mut data)?;
+        laps.lap("table words: arx slots");
+        Ok(data)
+    }
+
+    /// The table's words other than its arx slots ([`Self::fill_table_words`]).
+    fn fill_host_words(&self, plan: &SlabCircuitPlan<'_>, witness: &[u64], statement: &[u8], rng: &mut XofRng) -> Vec<u64> {
         let mut laps = crate::slab::PhaseTimer::start();
         rng.rebind(PROVER_RNG_TAG, &[&self.digest50, statement], &[witness]);
         laps.lap("table words: prover randomness bound to the witness");
         let mut data = vec![0u64; plan.layout.words()];
         self.fill_instance(&plan.layout, &plan.word_co, &plan.mul_cos, &plan.shout_cos, witness, rng, &mut data);
         laps.lap("table words: words, multipliers and lookups");
-        fill_arx_slots(&[self], &[witness], &plan.arx_cos, &plan.layout, &mut data);
-        laps.lap("table words: arx slots");
         data
+    }
+
+    /// [`Self::fill_table_words`] inside a GPU scope: once its other segments are written the
+    /// table goes to the device, which writes the arx slots there from the witness and checks
+    /// them (`arx_run.comp`, [`fill_arx_slots`] bit for bit), and the slots come back to the host
+    /// copy; the resident table is returned for the commitment. Without a scope, under a tiled
+    /// layout, or for a program the kernel does not fit, the host writes the slots and the guard is
+    /// `None`.
+    #[cfg(feature = "vulkan")]
+    fn fill_table_words_resident(
+        &self,
+        plan: &SlabCircuitPlan<'_>,
+        witness: &[u64],
+        statement: &[u8],
+        rng: &mut XofRng,
+    ) -> Result<(Vec<u64>, Option<crate::gpu::ResidentGuard>), SlabCircuitError> {
+        let mut data = self.fill_host_words(plan, witness, statement, rng);
+        let mut laps = crate::slab::PhaseTimer::start();
+        if !plan.layout.is_tiled()
+            && !plan.arx_cos.is_empty()
+            && let Some(runs) = arx_device_runs(&[self], &[witness], &plan.arx_cos, &plan.layout)
+            && let Some(guard) = crate::gpu::maybe_resident_table(&data)
+        {
+            laps.lap("table words: on the device");
+            let fails = crate::gpu::arx_runs(&guard, witness, &runs);
+            laps.lap("table words: arx slots on the device");
+            for co in &plan.arx_cos {
+                for (at, len) in co.segment_words(&plan.layout) {
+                    crate::gpu::download_resident(&guard, at, &mut data[at..at + len]);
+                }
+            }
+            laps.lap("table words: arx slots copied back");
+            arx_failures(&[self], &fails)?;
+            return Ok((data, Some(guard)));
+        }
+        fill_arx_slots(&[self], &[witness], &plan.arx_cos, &plan.layout, &mut data)?;
+        laps.lap("table words: arx slots");
+        Ok((data, None))
     }
 
     fn build_shout_fill(
@@ -2178,11 +2328,11 @@ fn prove_slab_circuit_layout(
     dest: Destination,
     rng: &mut XofRng,
 ) -> Result<SlabCircuitProof, SlabCircuitError> {
-    circuit.check_witness(pub_io, witness)?;
+    circuit.check_witness_parts(pub_io, witness, false)?;
     let plan = circuit.build_instance_plan(pub_io, tiled)?;
     let shapes = plan.shapes();
     let statement = circuit.statement_bytes(pub_io, context);
-    let data = circuit.fill_table_words(&plan, witness, &statement, rng);
+    let data = circuit.fill_table_words(&plan, witness, &statement, rng)?;
 
     for _ in 0..MAX_GP_RETRIES {
         let mut t = BinTranscript::new(TRANSCRIPT_TAG);
@@ -2386,17 +2536,26 @@ fn prove_transparent_opened(
     direct: bool,
 ) -> Result<SlabCircuitTransparentProof, SlabCircuitError> {
     let mut laps = crate::slab::PhaseTimer::start();
-    circuit.check_witness(pub_io, witness)?;
+    circuit.check_witness_parts(pub_io, witness, false)?;
     laps.lap("transparent: witness checked");
     let plan = circuit.build_plan(pub_io)?;
     laps.lap("transparent: plan");
     let statement = circuit.statement_bytes(pub_io, context);
     let params = transparent_params(&plan.layout, target, dest)?;
-    let data = circuit.fill_table_words(&plan, witness, &statement, rng);
+    #[cfg(feature = "vulkan")]
+    let (data, resident) = circuit.fill_table_words_resident(&plan, witness, &statement, rng)?;
+    #[cfg(not(feature = "vulkan"))]
+    let data = circuit.fill_table_words(&plan, witness, &statement, rng)?;
     laps.lap("transparent: table words");
     let mut t = BinTranscript::new(TRANSPARENT_TRANSCRIPT_TAG);
-    let mut p = SlabProver::commit_with_params(plan.layout.clone(), data, params, &statement, &mut t)
-        .map_err(SlabCircuitError::Transparent)?;
+    #[cfg(feature = "vulkan")]
+    let committed = match resident {
+        Some(guard) => SlabProver::commit_resident(plan.layout.clone(), data, params, &statement, &mut t, guard),
+        None => SlabProver::commit_with_params(plan.layout.clone(), data, params, &statement, &mut t),
+    };
+    #[cfg(not(feature = "vulkan"))]
+    let committed = SlabProver::commit_with_params(plan.layout.clone(), data, params, &statement, &mut t);
+    let mut p = committed.map_err(SlabCircuitError::Transparent)?;
     let word_proof = p.run(&plan.word_co, rng, &mut t).map_err(|e| tr_err(e, SlabCircuitError::WordOps))?;
     let mut mul_proofs = Vec::with_capacity(plan.mul_cos.len());
     for co in &plan.mul_cos {
@@ -2738,7 +2897,7 @@ pub fn prove_slab_circuit_batch(
         return Err(SlabCircuitError::ProofShape);
     }
     for (item, witness) in items.iter().zip(witnesses) {
-        item.circuit.check_witness(item.pub_io, witness)?;
+        item.circuit.check_witness_parts(item.pub_io, witness, false)?;
     }
     let plan = build_batch_plan(items)?;
     let shapes = plan.shapes();
@@ -2749,7 +2908,7 @@ pub fn prove_slab_circuit_batch(
         item.circuit.fill_instance(&plan.layout, word_co, mul_cos, shout_cos, witness, rng, &mut data);
     }
     let circuits: Vec<&LoadedSlabCircuit> = items.iter().map(|item| item.circuit).collect();
-    fill_arx_slots(&circuits, witnesses, &plan.arx_cos, &plan.layout, &mut data);
+    fill_arx_slots(&circuits, witnesses, &plan.arx_cos, &plan.layout, &mut data)?;
 
     for _ in 0..MAX_GP_RETRIES {
         let mut t = BinTranscript::new(BATCH_TRANSCRIPT_TAG);
@@ -3421,7 +3580,7 @@ mod tests {
         assert_eq!(plan.shapes(), classic.shapes());
         let mut rng = XofRng::from_seed([0x61; 32]);
         let statement = c.statement_bytes(&io, b"tiled-words");
-        let data = c.fill_table_words(&plan, &witness, &statement, &mut rng);
+        let data = c.fill_table_words(&plan, &witness, &statement, &mut rng).unwrap();
         assert_eq!(&data[..6176], &witness);
         assert!(data[6176..].iter().all(|&w| w == 0));
         let profile = BinZkProfile::Standard128;
@@ -3485,8 +3644,8 @@ mod tests {
         let plan = c.build_plan(&pub_io).unwrap();
         let shapes = plan.shapes();
         let statement = c.statement_bytes(&pub_io, b"two-witness-slab-circuit");
-        let data_a = c.fill_table_words(&plan, &w_a, &statement, &mut XofRng::from_seed([1; 32]));
-        let mut data_b = c.fill_table_words(&plan, &w_b, &statement, &mut XofRng::from_seed([2; 32]));
+        let data_a = c.fill_table_words(&plan, &w_a, &statement, &mut XofRng::from_seed([1; 32])).unwrap();
+        let mut data_b = c.fill_table_words(&plan, &w_b, &statement, &mut XofRng::from_seed([2; 32])).unwrap();
         assert_ne!(data_a, data_b);
 
         let cop_slots = cop_mask_slots(&shapes);

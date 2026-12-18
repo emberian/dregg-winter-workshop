@@ -21,12 +21,13 @@ pub use dsig_vulkan;
 pub use dsig_vulkan::binpcs::{BinPcsGpuStats, GpuBinPcsAccelerator};
 pub use dsig_vulkan::pointer_link::{MAX_POINTER_LINK_CHUNKS, POINTER_LINK_ROW_CPU_TAIL, PointerLinkRowStats};
 pub use dsig_vulkan::service::{
-    GpuClient, GpuService, Pending, ServiceDenseSumcheck, ServicePointerLinkRowSumcheck, ServiceSkip, ServiceWiringBlocks, ServiceZerocheck, ServiceZerocheckWords,
+    GpuClient, GpuService, Pending, ServiceBlockPlan as BlockPlan, ServiceDenseSumcheck, ServicePointerLinkRowSumcheck, ServiceSkip, ServiceTable,
+    ServiceWiringBlocks, ServiceWords, ServiceZerocheck, ServiceZerocheckWords,
 };
 pub use dsig_vulkan::skip::SkipTables;
 pub use dsig_vulkan::{Device, TransferStats, VulkanError};
 use dsig_vulkan::sumcheck::{CHIMERA_CPU_TAIL_ELEMS, SumcheckStats};
-pub use dsig_vulkan::wiring::{BlockPlan, CopyLists, EntryCounts, Overflow, PlacedBlock, RAW_OTHER};
+pub use dsig_vulkan::wiring::{CopyLists, EntryCounts, Overflow, PlacedBlock, RAW_OTHER};
 
 /// Error returned by explicit Vulkan `dsig-slab` helpers.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -268,6 +269,124 @@ pub(crate) struct WiringGpu {
     pub(crate) lists: bool,
 }
 
+thread_local! {
+    /// The resident tables of the slab provers on this thread, each with the host table it copies
+    /// (its first word's address and its length), innermost last.
+    static RESIDENT: RefCell<Vec<(usize, usize, std::rc::Rc<ServiceTable>)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// A slab prover's resident table on the device of its scope: the logical table `words`,
+/// uploaded once ([`ServiceTable`]); while the guard lives, [`resident_table`] finds it from the
+/// prover's `Bits` (whose `words` are this same table), so coprocessors read their ranges on the
+/// device instead of uploading them. Only inside an explicit scope, and only from
+/// [`ZEROCHECK_GPU_MIN_ROWS`] words.
+pub(crate) fn maybe_resident_table(words: &[u64]) -> Option<ResidentGuard> {
+    if words.len() < ZEROCHECK_GPU_MIN_ROWS {
+        return None;
+    }
+    let client = scoped_client()?;
+    let table = ServiceTable::upload(&client, words).unwrap_or_else(|e| panic!("Vulkan resident table upload failed inside try_with_gpu scope: {e}"));
+    let key = (words.as_ptr() as usize, words.len());
+    RESIDENT.with(|r| r.borrow_mut().push((key.0, key.1, std::rc::Rc::new(table))));
+    Some(ResidentGuard { key, thread: std::thread::current().id() })
+}
+
+/// Words a device job reads ([`table_range`]): a range of a resident table, or the host's.
+pub(crate) struct TableRange<'a> {
+    table: Option<(std::rc::Rc<ServiceTable>, usize)>,
+    words: &'a [u64],
+}
+
+impl TableRange<'_> {
+    pub(crate) fn words(&self) -> ServiceWords<'_> {
+        match &self.table {
+            Some((t, at)) => t.slice(*at, self.words.len()),
+            None => ServiceWords::Host(self.words),
+        }
+    }
+}
+
+/// `words` as a device job reads them: the range of a resident table on this thread whose host
+/// copy holds them (a slab prover's table outlives its guard and is never written after its
+/// commitment, so a slice inside it is that range of the table), else lent by the host.
+pub(crate) fn table_range(words: &[u64]) -> TableRange<'_> {
+    let (start, end) = (words.as_ptr() as usize, words.as_ptr() as usize + 8 * words.len());
+    let table = RESIDENT.with(|r| {
+        r.borrow().iter().rev().find(|e| e.0 <= start && end <= e.0 + 8 * e.1).map(|e| (e.2.clone(), (start - e.0) / 8))
+    });
+    TableRange { table, words }
+}
+
+/// Commit a resident table on the device of its scope ([`ServiceTable::commit`]).
+pub(crate) fn commit_resident(
+    guard: &ResidentGuard,
+    params: &dsig_binfield::pcs::BinPcsParams,
+) -> (dsig_binfield::pcs::BinCommitment, dsig_binfield::pcs::BinProverState) {
+    let table = guarded_table(guard);
+    let (commitment, state) = table.commit(params).unwrap_or_else(|e| panic!("Vulkan resident table commit failed inside try_with_gpu scope: {e}"));
+    (commitment.clone(), dsig_binfield::pcs::BinProverState::from_accelerated(params.clone(), commitment, state))
+}
+
+/// The resident table of `guard`.
+fn guarded_table(guard: &ResidentGuard) -> std::rc::Rc<ServiceTable> {
+    RESIDENT.with(|r| r.borrow().iter().rev().find(|e| (e.0, e.1) == guard.key).map(|e| e.2.clone())).expect("the guard's resident table")
+}
+
+pub use dsig_vulkan::skip::ArxRunPart;
+
+/// One ARX program's instances for [`arx_runs`]: the words of its device run program, each
+/// instance's input and output codes, its parts, its instances and the live ones among them.
+pub(crate) struct ArxRun {
+    pub program: Vec<u32>,
+    pub codes_in: Vec<u32>,
+    pub codes_out: Vec<u32>,
+    pub parts: Vec<ArxRunPart>,
+    pub instances: usize,
+    pub live: usize,
+}
+
+/// ARX programs' slots written into the resident table of `guard` on its device
+/// (`dsig_vulkan`'s `arx_run.comp`) from `witness`, uploaded once for all of them; per run the bits
+/// of the instances whose outputs differ from their port words.
+pub(crate) fn arx_runs(guard: &ResidentGuard, witness: &[u64], runs: &[ArxRun]) -> Vec<Vec<u32>> {
+    let client = scoped_client().expect("a resident table lives inside a scope");
+    let table = guarded_table(guard);
+    let fail = |e: dsig_vulkan::Error| -> ! { panic!("Vulkan ARX slots failed inside try_with_gpu scope: {e}") };
+    let wit = ServiceTable::upload(&client, witness).unwrap_or_else(|e| fail(e));
+    runs.iter()
+        .map(|r| {
+            let (bits, ms) = dsig_vulkan::service::arx_run(&client, &r.program, &wit, &r.codes_in, &r.codes_out, &table, &r.parts, r.instances, r.live)
+                .unwrap_or_else(|e| fail(e));
+            record_skip_kernel_ms(ms);
+            bits
+        })
+        .collect()
+}
+
+/// Words `at .. at + out.len()` of the resident table of `guard`, into `out`.
+pub(crate) fn download_resident(guard: &ResidentGuard, at: usize, out: &mut [u64]) {
+    guarded_table(guard).download_into(at, out).unwrap_or_else(|e| panic!("Vulkan resident table download failed inside try_with_gpu scope: {e}"));
+}
+
+/// A slab prover's registration of its resident table ([`maybe_resident_table`]); dropping it
+/// frees the device copy. `Send + Sync` like the prover that holds it: it is only the key.
+pub(crate) struct ResidentGuard {
+    key: (usize, usize),
+    thread: std::thread::ThreadId,
+}
+
+impl Drop for ResidentGuard {
+    fn drop(&mut self) {
+        assert_eq!(std::thread::current().id(), self.thread, "a slab prover with a resident table ends on its scope's thread");
+        RESIDENT.with(|r| {
+            let mut r = r.borrow_mut();
+            if let Some(i) = r.iter().rposition(|e| (e.0, e.1) == self.key) {
+                r.remove(i);
+            }
+        });
+    }
+}
+
 /// Upload the copy lists and mark the table blocks (`cover`, first and last bit) their runs
 /// meet on the device, when a backend applies to a table of `words` words (`lists` gives them,
 /// inside an explicit scope only: an automatic session keeps every entry on the host); `None`
@@ -316,7 +435,8 @@ pub(crate) fn maybe_word_inner_block(words: &[u64], host: impl FnOnce() -> (Vec<
     let fail = |e: dsig_vulkan::Error| -> ! { panic!("Vulkan word inner block failed inside try_with_gpu scope: {e}") };
     let (blocks, _) = ServiceWiringBlocks::touch(&client, None, &[(0, (words.len() * 64 - 1) as u32)]).unwrap_or_else(|e| fail(e));
     blocks.count(&[Some(0)], 1).unwrap_or_else(|e| fail(e));
-    let placed = blocks.place(vec![BlockPlan { words, host }], &tables).unwrap_or_else(|e| fail(e)).pop().expect("one block");
+    let range = table_range(words);
+    let placed = blocks.place(vec![BlockPlan { words: range.words(), host }], &tables).unwrap_or_else(|e| fail(e)).pop().expect("one block");
     Some((WiringGpu { blocks, tail_threshold, auto: false, lists: false }, placed))
 }
 
@@ -488,10 +608,31 @@ pub(crate) fn maybe_start_skip_program(
     }
     let client = scoped_client()?;
     let program = program()?;
-    let session = ServiceSkip::from_program(&client, &program, seg_a, seg_b, groups, kp, &crate::skip::domain().gpu_tables())
+    let (ra, rb) = (table_range(seg_a), table_range(seg_b));
+    let session = ServiceSkip::from_program(&client, &program, ra.words(), rb.words(), groups, kp, &crate::skip::domain().gpu_tables())
         .unwrap_or_else(|e| panic!("Vulkan ARX operand rows failed inside try_with_gpu scope: {e}"));
     record(|s| s.skip_regions += 1);
     Some(session)
+}
+
+/// Bits a segment holds from which its blocks are folded on the device of a scope
+/// ([`maybe_fold_slots`]).
+pub const FOLD_GPU_MIN_BITS: usize = 1 << 20;
+
+/// ArxCo's sub-slots folded at the row point on the device of a scope (`dsig_vulkan`'s
+/// `slab_fold_slots.comp`, bit-identical to `crate::arx`'s host fold): the blocks of
+/// `slot_words` words of `seg` at the weights `eq`, read from the prover's resident table when it
+/// holds them. `None` outside a scope and below [`FOLD_GPU_MIN_BITS`].
+pub(crate) fn maybe_fold_slots(seg: &[u64], slot_words: usize, eq: &[BinExt]) -> Option<Vec<BinExt>> {
+    if eq.len() * slot_words * 64 < FOLD_GPU_MIN_BITS {
+        return None;
+    }
+    let client = scoped_client()?;
+    let range = table_range(&seg[..eq.len() * slot_words]);
+    let (out, ms) = dsig_vulkan::service::fold_slots(&client, range.words(), slot_words, eq)
+        .unwrap_or_else(|e| panic!("Vulkan sub-slot fold failed inside try_with_gpu scope: {e}"));
+    record_skip_kernel_ms(ms);
+    Some(out)
 }
 
 pub(crate) fn record_skip_kernel_ms(ms: f64) {

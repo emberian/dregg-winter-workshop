@@ -1,0 +1,99 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+
+// The blocks of a segment folded at a point (GF(2^320), XOR sums):
+//   out[p] = sum over blocks i < n whose bit p is set of eq[i],
+// block i the 64 slot_words bits from word at + i slot_words of `words`: ArxCo's sub-slots folded at
+// the row point (dsig_slab::arx::ArxCo::fold_instances, blocks of at least 64 bits), bit-identical.
+//
+// A weight times a bit is the weight or nothing, so no product is formed: a workgroup takes four
+// position words (256 positions, one an invocation) and a range of `per` blocks, and for every 64 of
+// them stages their four words in shared memory and builds the 16 4-bit split tables of their 64
+// weights (tab[16 n + v] = sum_{k : bit k of v} eq[c + 4 n + k], one entry an invocation); each
+// invocation then adds tab[16 n + v_n] for the 16 nibbles v_n of its position's bits in the 64
+// blocks, and at the end XORs its sum into out, a limb an atomicXor (XOR commutes, so the
+// workgroups' order does not matter).
+//
+// Bindings: 0 words (2 uint a word), 1 eq (10 uint a weight, n weights), 2 out (10 uint a
+// position, 64 slot_words positions, zeroed).
+// Push: n blocks, slot_words, at (the segment's first word in binding 0), per (blocks a workgroup,
+// a multiple of 64). Workgroup g takes position words 4 (g % qs) .. + 4, qs = ceil(slot_words / 4),
+// and blocks per (g / qs) .. + per.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer BufWords { uint words[]; };
+layout(std430, set = 0, binding = 1) readonly buffer BufEq { uint eq[]; };
+layout(std430, set = 0, binding = 2) buffer BufOut { uint out_sums[]; };
+
+layout(push_constant) uniform Push {
+    uint n;
+    uint slot_words;
+    uint at;
+    uint per;
+} pc;
+
+shared uint tab[256u * 10u];
+shared uint w_lo[256];
+shared uint w_hi[256];
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint qs = (pc.slot_words + 3u) >> 2u;
+    uint g = gl_WorkGroupID.x;
+    uint q0 = 4u * (g % qs);
+    uint first = (g / qs) * pc.per;
+    uint end = min(first + pc.per, pc.n);
+    // This invocation's position: bit b of position word q0 + qi.
+    uint qi = t >> 6u;
+    uint b = t & 63u;
+    // The staged word of invocation t: word q0 + (t >> 6) of block c + (t & 63).
+    uint sq = q0 + qi;
+    uint acc[10];
+    [[unroll]] for (uint l = 0u; l < 10u; ++l) acc[l] = 0u;
+    for (uint c = first; c < end; c += 64u) {
+        uint blk = c + (t & 63u);
+        uint lo = 0u;
+        uint hi = 0u;
+        if (blk < end && sq < pc.slot_words) {
+            uint at = pc.at + blk * pc.slot_words + sq;
+            lo = words[2u * at];
+            hi = words[2u * at + 1u];
+        }
+        w_lo[t] = lo;
+        w_hi[t] = hi;
+        // Split-table entry t: nibble t >> 4 of the 64 blocks, value t & 15.
+        uint tn = t >> 4u;
+        uint tv = t & 15u;
+        uint e[10];
+        [[unroll]] for (uint l = 0u; l < 10u; ++l) e[l] = 0u;
+        [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+            uint i = c + 4u * tn + k;
+            if (((tv >> k) & 1u) != 0u && i < end) {
+                [[unroll]] for (uint l = 0u; l < 10u; ++l) e[l] ^= eq[10u * i + l];
+            }
+        }
+        [[unroll]] for (uint l = 0u; l < 10u; ++l) tab[10u * t + l] = e[l];
+        barrier();
+        uint base = qi << 6u;
+        [[unroll]] for (uint nb = 0u; nb < 16u; ++nb) {
+            uint v = 0u;
+            [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+                uint s = base + 4u * nb + k;
+                uint bit = b < 32u ? (w_lo[s] >> b) : (w_hi[s] >> (b - 32u));
+                v |= (bit & 1u) << k;
+            }
+            if (v != 0u) {
+                uint te = 10u * (16u * nb + v);
+                [[unroll]] for (uint l = 0u; l < 10u; ++l) acc[l] ^= tab[te + l];
+            }
+        }
+        barrier();
+    }
+    if (sq < pc.slot_words) {
+        uint o = 10u * ((sq << 6u) + b);
+        [[unroll]] for (uint l = 0u; l < 10u; ++l) {
+            if (acc[l] != 0u) atomicXor(out_sums[o + l], acc[l]);
+        }
+    }
+}
