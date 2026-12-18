@@ -237,6 +237,7 @@ def Op2.nat? : Op2 → Option (Nat → Nat → Nat)
   | .sub => some fun a b => (W + a % W - b % W) % W
   | .mul => some fun a b => (a * b) % W
   | .div => some fun a b => if b % W = 0 then 0 else a % W / (b % W)
+  | .exp => some fun a b => _root_.Nat.powMod (a % W) (b % W) W
   | .lt => some fun a b => if a % W < b % W then 1 else 0
   | .gt => some fun a b => if b % W < a % W then 1 else 0
   | .eq => some fun a b => if a % W = b % W then 1 else 0

@@ -190,6 +190,9 @@ theorem Op2.nat_eq {o : Op2} {f : Nat → Nat → Nat} (h : o.nat? = some f) (a 
         intro e; apply hz; rw [← lit_toNat, e]; rfl
       rw [U256.toNat_div nz, lit_toNat, lit_toNat, lit_toNat]
       exact Nat.mod_eq_of_lt (Nat.lt_of_le_of_lt (Nat.div_le_self _ _) ha)
+  · show Nat.toU256 (_root_.Nat.powMod (a % W) (b % W) W) = U256.exp (Nat.toU256 a) (Nat.toU256 b)
+    rw [U256.exp_eq, lit_toNat, lit_toNat, _root_.Nat.powMod_def]
+    rfl
   · show Nat.toU256 (if a % W < b % W then 1 else 0) = U256.ltCheck (Nat.toU256 a) (Nat.toU256 b)
     unfold U256.ltCheck
     have e : (Nat.toU256 a < Nat.toU256 b) ↔ a % W < b % W := by
