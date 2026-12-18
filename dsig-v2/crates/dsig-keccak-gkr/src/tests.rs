@@ -25,7 +25,8 @@ fn accepted(variant: Variant, count: usize, inputs: &[crate::State], trace: &Tra
         return false;
     };
     let mut all_out = Vec::with_capacity(trace.total_halves);
-    for (blk_idx, layers) in trace.blocks.iter().enumerate() {
+    for blk_idx in 0..trace.blocks() {
+        let layers = trace.layers_of(blk_idx);
         let take = (trace.total_halves - blk_idx * 64).min(64);
         all_out.extend(bitsliced::unpack(&layers[trace.rounds + 1], take));
     }
@@ -57,7 +58,7 @@ fn lying_about_one_layer_bit_is_caught() {
             let mut bad = Trace {
                 rounds: honest.rounds,
                 total_halves: honest.total_halves,
-                blocks: honest.blocks.clone(),
+                layers: honest.layers.clone(),
                 on_device: false,
                 rcs: honest.rcs.clone(),
             };
@@ -73,7 +74,7 @@ fn lying_about_one_layer_bit_is_caught() {
                 let mask = if count >= 64 { u64::MAX } else { (1u64 << count) - 1 };
                 let mut a = *honest.state(blk_idx, layer);
                 a[j] ^= 1u64 << (half % 64);
-                bad = Trace { blocks: honest.blocks.clone(), rcs: honest.rcs.clone(), ..bad };
+                bad = Trace { layers: honest.layers.clone(), rcs: honest.rcs.clone(), ..bad };
                 bad.rerun_from(blk_idx, layer, a, |l| rc_of(variant, l), mask);
                 let proof = prove_trace(variant, b"prop-boundary", &bad, &mut BinTranscript::new(b"prop"));
                 assert_eq!(
@@ -88,7 +89,7 @@ fn lying_about_one_layer_bit_is_caught() {
             let mut forged = Trace {
                 rounds: honest.rounds,
                 total_halves: honest.total_halves,
-                blocks: honest.blocks.clone(),
+                layers: honest.layers.clone(),
                 on_device: false,
                 rcs: honest.rcs.clone(),
             };

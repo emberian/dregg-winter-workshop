@@ -52,6 +52,7 @@ mod products_gfni;
 mod skip_gfni;
 #[cfg(target_arch = "x86_64")]
 mod table_gfni;
+mod tail;
 mod sumcheck;
 mod verifier;
 pub mod wiring;

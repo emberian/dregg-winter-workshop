@@ -9,11 +9,12 @@
 //!
 //! The scheme is leanVM's `table_maps` (github.com/leanEthereum/leanVM, `crates/prover/keccak_gkr`,
 //! MIT/Apache-2.0, after hashmancer-keccak), there at 24-byte values in the power basis; here the
-//! values are 40-byte elements in the standard basis, as the tail rounds read them.
+//! values are 40-byte elements in the standard basis, written a word plane at a time as the
+//! tail's passes read them ([`crate::tail`]).
 
 use core::arch::x86_64::*;
 
-use dsig_binfield::{BinExt, GF2_64};
+use dsig_binfield::BinExt;
 use dsig_field::keccak::bitsliced::Block;
 
 use crate::gf2p8::byte_map;
@@ -59,15 +60,16 @@ impl TableMaps {
         Self { matrices }
     }
 
-    /// The group's row (1600 values) from its four blocks of `u = L(A)`.
-    pub(crate) fn row(&self, bs: &[&Block], out: &mut [BinExt]) {
-        assert!(bs.len() == 4 && out.len() == BITS && available());
+    /// The group's row (1600 values, five planes of words: [`crate::tail::ROW`]) from its four
+    /// blocks of `u = L(A)`.
+    pub(crate) fn row(&self, bs: &[&Block], out: &mut [u64]) {
+        assert!(bs.len() == 4 && out.len() == 5 * BITS && available());
         // SAFETY: `available` found the features.
         unsafe { self.row_512(bs, out) }
     }
 
     #[target_feature(enable = "avx512f,avx512bw,avx512vbmi,gfni")]
-    unsafe fn row_512(&self, bs: &[&Block], out: &mut [BinExt]) {
+    unsafe fn row_512(&self, bs: &[&Block], out: &mut [u64]) {
         unsafe {
             let perm = _mm512_loadu_si512(TRANSPOSE_8X8.as_ptr().cast());
             let mut inputs = [_mm512_setzero_si512(); IN_BYTES];
@@ -97,12 +99,8 @@ impl TableMaps {
                         planes[c] = acc;
                     }
                     let words = from_planes(&planes, perm);
-                    let mut tmp = [0u64; 8];
                     for (r, v) in words.iter().enumerate() {
-                        _mm512_storeu_si512(tmp.as_mut_ptr().cast(), *v);
-                        for (i, &x) in tmp.iter().enumerate() {
-                            out[j0 + 8 * r + i].0[limb] = GF2_64(x);
-                        }
+                        _mm512_storeu_si512(out[limb * BITS + j0 + 8 * r..].as_mut_ptr().cast(), *v);
                     }
                 }
             }

@@ -1,6 +1,7 @@
 //! Packed bit-level boundary layout and 64-way bitsliced GKR trace.
 
 use dsig_field::keccak::{RC, State};
+use dsig_field::arena::Buf;
 use dsig_field::par;
 
 use dsig_field::keccak::bitsliced::{self, Block};
@@ -99,26 +100,44 @@ pub fn stacked_boundary_words(inputs: &[State], outputs: &[State]) -> Vec<u64> {
     out
 }
 
-/// Bitsliced trace of every round, per 64-instance block `b`: `blocks[b]` is the input `A_0`, then
-/// for each round `l = 1..=rounds` its state before `chi`, `u_l = L(A_(l-1))` (what every pass of a
-/// layer reads), then the output `A_rounds`; or, when an accelerator holds it (`on_device`), none
-/// here: the prover asks the device.
+/// Bitsliced trace of every round, per 64-instance block `b`: `layers[b (rounds + 2) ..]` is the
+/// input `A_0`, then for each round `l = 1..=rounds` its state before `chi`, `u_l = L(A_(l-1))`
+/// (what every pass of a layer reads), then the output `A_rounds`; or, when an accelerator holds
+/// it (`on_device`), none here: the prover asks the device. The layers are one buffer from the
+/// process's pool ([`dsig_field::arena`]): a prover that proves again finds its pages resident.
 pub(crate) struct Trace {
     pub rounds: usize,
     pub total_halves: usize,
-    pub blocks: Vec<Vec<Block>>,
+    pub layers: Buf<Block>,
     pub on_device: bool,
     /// Round `l`'s constant at `rcs[l - 1]`, for [`Trace::state`]; empty for a segmented trace.
     pub rcs: Vec<u64>,
 }
 
 impl Trace {
+    /// The 64-instance blocks the trace keeps.
+    pub(crate) fn blocks(&self) -> usize {
+        self.layers.len() / (self.rounds + 2)
+    }
+
+    /// Every layer kept of block `b`.
+    pub(crate) fn layers_of(&self, b: usize) -> &[Block] {
+        let stride = self.rounds + 2;
+        &self.layers[b * stride..(b + 1) * stride]
+    }
+
+    #[cfg(test)]
+    fn layers_of_mut(&mut self, b: usize) -> &mut [Block] {
+        let stride = self.rounds + 2;
+        &mut self.layers[b * stride..(b + 1) * stride]
+    }
+
     /// Boundary layer `layer` (`0`, the input, or `rounds`, the output) of block `b` of a host trace.
     pub(crate) fn block(&self, b: usize, layer: usize) -> &Block {
         assert!(!self.on_device, "a device trace keeps no layers on the host");
         match layer {
-            0 => &self.blocks[b][0],
-            l if l == self.rounds => &self.blocks[b][self.rounds + 1],
+            0 => &self.layers_of(b)[0],
+            l if l == self.rounds => &self.layers_of(b)[self.rounds + 1],
             _ => panic!("the trace keeps the boundary layers and the states before chi"),
         }
     }
@@ -153,7 +172,7 @@ impl Trace {
     #[inline]
     pub(crate) fn pre_chi(&self, b: usize, round: usize) -> &Block {
         debug_assert!(!self.on_device && (1..=self.rounds).contains(&round));
-        &self.blocks[b][round]
+        &self.layers_of(b)[round]
     }
 
     /// [`Trace::build`], on the attached [`crate::accel::KeccakGkrAccelerator`] when it takes the
@@ -170,7 +189,7 @@ impl Trace {
         let device = accel.trace(variant, inputs);
         let outputs = device.outputs();
         assert_eq!(outputs.len(), inputs.len(), "the device returns one final state per permutation");
-        (Trace { rounds: variant.gkr_rounds(), total_halves: inputs.len(), blocks: Vec::new(), on_device: true, rcs: Vec::new() }, outputs, Vec::new(), Some(device))
+        (Trace { rounds: variant.gkr_rounds(), total_halves: inputs.len(), layers: Buf::empty(), on_device: true, rcs: Vec::new() }, outputs, Vec::new(), Some(device))
     }
 
     pub(crate) fn build(variant: Variant, inputs: &[State]) -> (Self, Vec<State>, Vec<State>) {
@@ -181,18 +200,19 @@ impl Trace {
             Variant::TurboShake12 | Variant::Keccak24 => {
                 let num_blocks = count.div_ceil(64);
                 let active_mask = if count >= 64 { u64::MAX } else { (1u64 << count) - 1 };
-                let blocks: Vec<Vec<Block>> = par::map_range(num_blocks, 4, |blk_idx| {
+                let layers = layers_by_block(num_blocks, rounds, |blk_idx, out| {
                     let start = blk_idx * 64;
                     let end = (start + 64).min(count);
-                    rounds_of(bitsliced::pack(&inputs[start..end]), rounds, |l, u| chi_iota(u, RC[variant.rc_index(l)], active_mask))
+                    rounds_into(bitsliced::pack(&inputs[start..end]), out, |l, u| chi_iota(u, RC[variant.rc_index(l)], active_mask))
                 });
-                let mut outputs = Vec::with_capacity(count);
-                for (blk_idx, layers) in blocks.iter().enumerate() {
-                    let take = (count - blk_idx * 64).min(64);
-                    outputs.extend(bitsliced::unpack(&layers[rounds + 1], take));
-                }
                 let rcs = (1..=rounds).map(|l| RC[variant.rc_index(l)]).collect();
-                (Trace { rounds, total_halves: count, blocks, on_device: false, rcs }, outputs, Vec::new())
+                let trace = Trace { rounds, total_halves: count, layers, on_device: false, rcs };
+                let mut outputs = Vec::with_capacity(count);
+                for blk_idx in 0..num_blocks {
+                    let take = (count - blk_idx * 64).min(64);
+                    outputs.extend(bitsliced::unpack(&trace.layers_of(blk_idx)[rounds + 1], take));
+                }
+                (trace, outputs, Vec::new())
             }
             Variant::Keccak24Checkpointed => {
                 // First run low 12 rounds on `inputs` to obtain `midpoints`, then stack `inputs || midpoints`.
@@ -214,7 +234,8 @@ impl Trace {
 
                 let trace = Self::paired(&all_in);
                 let mut outputs = Vec::with_capacity(count);
-                for (blk, layers) in trace.blocks.iter().enumerate() {
+                for blk in 0..trace.blocks() {
+                    let layers = trace.layers_of(blk);
                     let start = blk * 64;
                     let end = (start + 64).min(2 * count);
                     if end > count {
@@ -240,11 +261,11 @@ impl Trace {
         let rounds = 24 / segments;
         let count = all_in.len() / segments;
         let total_halves = all_in.len();
-        let blocks = par::map_range(total_halves.div_ceil(64), 4, |blk_idx| {
+        let layers = layers_by_block(total_halves.div_ceil(64), rounds, |blk_idx, out| {
             let start = blk_idx * 64;
             let end = (start + 64).min(total_halves);
             let active = u64::MAX >> (64 - (end - start));
-            rounds_of(bitsliced::pack(&all_in[start..end]), rounds, |l, u| {
+            rounds_into(bitsliced::pack(&all_in[start..end]), out, |l, u| {
                 let mut out = chi_iota(u, 0, active);
                 for seg in start / count..=(end - 1) / count {
                     let lo = (seg * count).max(start) - start;
@@ -259,7 +280,7 @@ impl Trace {
                 out
             })
         });
-        Trace { rounds, total_halves, blocks, on_device: false, rcs: Vec::new() }
+        Trace { rounds, total_halves, layers, on_device: false, rcs: Vec::new() }
     }
 
     #[cfg(test)]
@@ -268,36 +289,53 @@ impl Trace {
     pub(crate) fn flip_bit(&mut self, half: usize, layer: usize, j: usize) {
         assert!(j < STATE_BITS);
         let entry = if layer == 0 { 0 } else { layer + 1 };
-        self.blocks[half / 64][entry][j] ^= 1u64 << (half % 64);
+        self.layers_of_mut(half / 64)[entry][j] ^= 1u64 << (half % 64);
     }
 
     /// Replace layer `layer` of block `b` by `a` and every layer after it by the honest rounds on it.
     #[cfg(test)]
     pub(crate) fn rerun_from(&mut self, b: usize, layer: usize, a: Block, rc: impl Fn(usize) -> u64, mask: u64) {
         let mut a = a;
+        let rounds = self.rounds;
+        let layers = self.layers_of_mut(b);
         if layer == 0 {
-            self.blocks[b][0] = a;
+            layers[0] = a;
         }
-        for l in layer + 1..=self.rounds {
-            self.blocks[b][l] = bitsliced::linear(&a);
-            a = chi_iota(&self.blocks[b][l], rc(l), mask);
+        for l in layer + 1..=rounds {
+            layers[l] = bitsliced::linear(&a);
+            a = chi_iota(&layers[l], rc(l), mask);
         }
-        self.blocks[b][self.rounds + 1] = a;
+        layers[rounds + 1] = a;
     }
 }
 
-/// The trace layers of one block from its input `a0`: `[A_0, u_1, .., u_rounds, A_rounds]`, with
-/// `A_l = next(l, u_l)` (`chi` and the round's constants).
-fn rounds_of(a0: Block, rounds: usize, next: impl Fn(usize, &Block) -> Block) -> Vec<Block> {
-    let mut layers = Vec::with_capacity(rounds + 2);
-    let mut a = a0;
-    layers.push(a0);
-    for l in 1..=rounds {
-        layers.push(bitsliced::linear(&a));
-        a = next(l, &layers[l]);
-    }
-    layers.push(a);
+/// The layers of `blocks` blocks, `rounds + 2` a block, written by `fill(block, its layers)` on
+/// the workers, into one pooled buffer.
+fn layers_by_block(blocks: usize, rounds: usize, fill: impl Fn(usize, &mut [Block]) + Sync) -> Buf<Block> {
+    let stride = rounds + 2;
+    // SAFETY: the chunks below tile the buffer by whole blocks and `fill` writes every layer of
+    // each ([`rounds_into`]); `Block` is plain words.
+    let mut layers = unsafe { dsig_field::arena::uninit::<Block>(blocks * stride) };
+    par::for_each_aligned_chunk_mut(&mut layers, stride, 4, |off, chunk| {
+        for (i, out) in chunk.chunks_exact_mut(stride).enumerate() {
+            fill(off / stride + i, out);
+        }
+    });
     layers
+}
+
+/// The trace layers of one block from its input `a0` into `out`: `[A_0, u_1, .., u_rounds,
+/// A_rounds]` (`rounds = out.len() - 2`), with `A_l = next(l, u_l)` (`chi` and the round's
+/// constants).
+fn rounds_into(a0: Block, out: &mut [Block], next: impl Fn(usize, &Block) -> Block) {
+    let rounds = out.len() - 2;
+    let mut a = a0;
+    out[0] = a0;
+    for l in 1..=rounds {
+        out[l] = bitsliced::linear(&a);
+        a = next(l, &out[l]);
+    }
+    out[rounds + 1] = a;
 }
 
 /// `chi(u)` on the instances of `active` (others zero), then `rc` added to them.
