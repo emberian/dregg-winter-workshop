@@ -640,7 +640,8 @@ fn zerocheck_rounds_on_the_gpu_have_the_cpu_sums() {
         }
         (out, lo, hi)
     };
-    for (vars, with_c) in [(7usize, true), (11, false), (15, true)] {
+    // 2^18 rows: the first two rounds' sums go in chunks of pairs sharing a high factor.
+    for (vars, with_c) in [(7usize, true), (11, false), (15, true), (18, true)] {
         let n = 1usize << vars;
         let eq6: [BinExt; 64] = core::array::from_fn(|_| ext(&mut rng));
         let mut word = |i: usize| match i % 7 { 0 => 0, 1 => u64::MAX, _ => rng.next_u64() };
