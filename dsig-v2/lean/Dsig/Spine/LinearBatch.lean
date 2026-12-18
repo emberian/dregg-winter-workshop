@@ -20,7 +20,9 @@ extensions.
 * `linear_batch_sound`: if some claim is false, the coin pairs `(g, ρ)` on which the receiver
   accepts and the reduced claim is true are at most `(B |S| + |C| · 2n) · |S|^n / |S|` of the
   `|C| · |S|^n`, where at most `B` of the batching coins `C` hide a nonzero difference (`hbat`).
-* `hbat` for powers of one `η` (`B = K - 1`): `powers_bat` (from `batch_bad_challenges_le`).
+* `hbat` for powers of one `η` (`B = K - 1`): `powers_bat` (from `batch_bad_challenges_le`); for
+  `eq(g, i)` over `b` coins, `K ≤ 2^b` (`B = b |S|^(b-1)` of `|S|^b`, degree one in each coin):
+  `eq_bat` (from `mle_zero_count`).
 * `linear_batch_sound_evals`: the same with per-claim evaluators `ev` and `hev : mle ρ w = ev ρ`;
   `claim_batch_sound_of_linear` recovers `ClaimBatch.claim_batch_sound` (product weights,
   `hev` from `mle_weightCube`).
@@ -324,6 +326,163 @@ theorem linear_spine_sound {C : Type} (Cs : List C) (S : List R) (hS : S.Nodup) 
   apply contract c hc
   intro cl hcl
   exact Classical.byContradiction fun hn => hno ⟨cl, List.mem_flatMap.mpr ⟨c, hc, hcl⟩, hn⟩
+
+/-! ## Batching by `eq(g, i)`: degree one in each coin
+
+Batching `K ≤ 2^b` claims by the coefficients `eq(g, i)` of `b` coins (instead of `η^i`) keeps the
+batched weight multilinear in the coins (a verified leaf bounds every coin's degree), and a
+nonzero difference survives on at most `b · |S|^(b-1)` of the `|S|^b` coin tuples
+(`mle_zero_count`): `(log2 K) / |S|` instead of `(K - 1) / |S|`. -/
+
+/-- The table of a list, zero past its end. -/
+def tab (a : List R) [CommRingOps R] : Nat → R := fun j => a.getD j zero
+
+/-- `eq(g, i)`: the extension at `g` of the table that is one at `i`. -/
+def coefEq [LawfulCommRing R] (g : List R) (i : Nat) : R := Twist.mle (fun j => if j = i then one else zero) g
+
+omit [DecidableEq R] in
+theorem foldAll_comb (c : Nat → R) : ∀ (rs : List R) (fs : List (Nat → R)) (j : Nat),
+    foldAll (fun x => comb c (fs.map fun f => f x)) rs j = comb c (fs.map fun f => foldAll f rs j)
+  | [], _, _ => rfl
+  | r :: rs, fs, j => by
+    have hlow : foldLow (fun x => comb c (fs.map fun f => f x)) r
+        = fun x => comb c ((fs.map fun f => foldLow f r) |>.map fun f => f x) := by
+      funext x
+      simp only [List.map_map]
+      show add _ (mul r (sub _ _)) = _
+      have key : ∀ (c : Nat → R) (L : List (Nat → R)),
+          add (comb c (L.map fun f => f (2 * x)))
+            (mul r (sub (comb c (L.map fun f => f (2 * x + 1))) (comb c (L.map fun f => f (2 * x)))))
+          = comb c (L.map ((fun f => f x) ∘ fun f => foldLow f r)) := by
+        intro c L
+        induction L generalizing c with
+        | nil => show add zero (mul r (sub zero zero)) = zero; field_alg
+        | cons f L ih =>
+          simp only [List.map_cons, comb, Function.comp]
+          rw [← ih (fun i => c (i + 1))]
+          show _ = add (mul (c 0) (add (f (2 * x)) (mul r (sub (f (2 * x + 1)) (f (2 * x)))))) _
+          field_alg
+      exact key c fs
+    show foldAll (foldLow (fun x => comb c (fs.map fun f => f x)) r) rs j = _
+    rw [hlow, foldAll_comb c rs (fs.map fun f => foldLow f r) j, List.map_map]
+    rfl
+
+omit [DecidableEq R] in
+/-- The batch by `eq(g, ·)` of a list is the extension of its table at `g`. -/
+theorem comb_coefEq (g : List R) (a : List R) : comb (coefEq g) a = Twist.mle (tab a) g := by
+  have hgen : ∀ (a : List R) (k j : Nat),
+      comb (fun i => if j = i + k then one else zero) a = if k ≤ j then tab a (j - k) else zero := by
+    intro a
+    induction a with
+    | nil => intro k j; show zero = _; split <;> rfl
+    | cons x xs ih =>
+      intro k j
+      show add (mul (if j = 0 + k then one else zero) x) (comb (fun i => if j = i + 1 + k then one else zero) xs) = _
+      have hsh : (fun i => if j = i + 1 + k then one else (zero : R)) = fun i => if j = i + (k + 1) then one else zero := by
+        funext i
+        rw [show i + 1 + k = i + (k + 1) by omega]
+      rw [hsh, ih (k + 1)]
+      by_cases hjk : j = k
+      · subst hjk
+        simp only [Nat.zero_add, ↓reduceIte, show ¬ (j + 1 ≤ j) from by omega,
+          Nat.le_refl, Nat.sub_self]
+        show add (mul one x) zero = x
+        field_alg
+      · by_cases hlt : k < j
+        · simp only [show ¬ (j = 0 + k) from by omega, ↓reduceIte, show k + 1 ≤ j from hlt,
+            show k ≤ j from Nat.le_of_lt hlt]
+          have : j - k = (j - (k + 1)) + 1 := by omega
+          rw [this]
+          show add (mul zero x) (tab xs (j - (k + 1))) = (x :: xs).getD (j - (k + 1) + 1) zero
+          rw [List.getD_cons_succ]
+          field_alg
+        · simp only [show ¬ (j = 0 + k) from by omega, ↓reduceIte, show ¬ (k + 1 ≤ j) from by omega,
+            show ¬ (k ≤ j) from by omega]
+          show add (mul zero x) zero = zero
+          field_alg
+  have hind : ∀ (a : List R) (j : Nat), comb (fun i => if j = i then one else zero) a = tab a j := by
+    intro a j
+    have h := hgen a 0 j
+    simp only [Nat.add_zero, Nat.zero_le, ↓reduceIte, Nat.sub_zero] at h
+    exact h
+  unfold coefEq Twist.mle
+  -- `comb (fun i => mle e_i g) a = mle (fun j => comb (fun i => e_i j) a) g`, by linearity in `a`.
+  have lin : ∀ (a : List R) (c₀ : Nat → Nat → R),
+      comb (fun i => foldAll (c₀ i) g 0) a = foldAll (fun j => comb (fun i => c₀ i j) a) g 0 := by
+    intro a
+    induction a with
+    | nil =>
+      intro c₀
+      show zero = foldAll (fun _ => zero) g 0
+      have := foldAll_comb (fun _ => zero) g [] 0
+      simpa [comb] using this.symm
+    | cons x xs ih =>
+      intro c₀
+      show add (mul (foldAll (c₀ 0) g 0) x) (comb (fun i => foldAll (c₀ (i + 1)) g 0) xs) = _
+      rw [ih (fun i => c₀ (i + 1))]
+      have h2 := foldAll_comb (fun i => if i = 0 then x else one) g
+        [c₀ 0, fun j => comb (fun i => c₀ (i + 1) j) xs] 0
+      simp only [List.map_cons, List.map_nil, comb, ↓reduceIte, show (1 : Nat) ≠ 0 from by omega] at h2
+      have h3 : (fun j => comb (fun i => c₀ i j) (x :: xs))
+          = fun j => add (mul x (c₀ 0 j)) (add (mul one (comb (fun i => c₀ (i + 1) j) xs)) zero) := by
+        funext j
+        show add (mul (c₀ 0 j) x) (comb (fun i => c₀ (i + 1) j) xs) = _
+        field_alg
+      rw [h3, h2]
+      field_alg
+  rw [lin a (fun i j => if j = i then one else zero)]
+  congr 1
+  funext j
+  exact hind a j
+
+/-- **`eq` batching**: `K ≤ 2^b` claims, coins in `S^b`, at most `b |S|^(b-1)` bad coin tuples. -/
+theorem eq_bat (S : List R) (hS : S.Nodup) (b K : Nat) (hK : K ≤ 2 ^ b) (hpos : 0 < S.length) :
+    ∀ (a a' : List R), a.length = K → a'.length = K → a ≠ a' →
+      ((tuples S b).filter fun g => decide (comb (coefEq g) a = comb (coefEq g) a')).length
+        ≤ b * S.length ^ (b - 1) := by
+  intro a a' ha ha' hne
+  have hdiff : ∃ x, x < 2 ^ b ∧ sub (tab a x) (tab a' x) ≠ zero := by
+    have : ∃ x, x < K ∧ tab a x ≠ tab a' x := by
+      refine Classical.byContradiction fun hno => hne ?_
+      apply List.ext_getElem (by rw [ha, ha'])
+      intro x hx hx'
+      have hxK : x < K := ha ▸ hx
+      have := Classical.not_not.mp (fun h => hno ⟨x, hxK, h⟩)
+      unfold tab at this
+      rwa [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hx, Option.getD_some,
+        List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hx', Option.getD_some] at this
+    obtain ⟨x, hx, hne'⟩ := this
+    exact ⟨x, Nat.lt_of_lt_of_le hx hK, fun h => hne' (eq_of_sub_eq_zero h)⟩
+  have hz := mle_zero_count S hS (fun x => sub (tab a x) (tab a' x)) b hdiff
+  have hsub : ∀ g : List R, Twist.mle (fun x => sub (tab a x) (tab a' x)) g
+      = sub (Twist.mle (tab a) g) (Twist.mle (tab a') g) := by
+    intro g
+    have h := foldAll_comb (fun i => if i = 0 then one else neg one) g [tab a, tab a'] 0
+    simp only [List.map_cons, List.map_nil, comb, ↓reduceIte, show (1 : Nat) ≠ 0 from by omega] at h
+    unfold Twist.mle
+    have hf : (fun x => sub (tab a x) (tab a' x))
+        = fun x => add (mul one (tab a x)) (add (mul (neg one) (tab a' x)) zero) := by
+      funext x
+      rw [sub_eq_add_neg]
+      field_alg
+    rw [hf, h, sub_eq_add_neg]
+    field_alg
+  have hfilt : ((tuples S b).filter fun g => decide (comb (coefEq g) a = comb (coefEq g) a'))
+      = (tuples S b).filter fun g => decide (Twist.mle (fun x => sub (tab a x) (tab a' x)) g = zero) := by
+    refine List.filter_congr fun g _ => decide_eq_decide.mpr ?_
+    rw [comb_coefEq, comb_coefEq, hsub, LawfulIntegralDomain.sub_eq_zero_iff]
+  rw [hfilt]
+  cases b with
+  | zero =>
+    have h0 : ((tuples S 0).filter fun g => decide (Twist.mle (fun x => sub (tab a x) (tab a' x)) g = zero)).length
+        * S.length ≤ 0 * S.length := by
+      rw [Nat.zero_mul]; simpa using hz
+    exact Nat.le_trans (Nat.le_of_mul_le_mul_right h0 hpos) (Nat.le_of_eq (Nat.zero_mul _).symm)
+  | succ b' =>
+    rw [Nat.add_sub_cancel]
+    have : (S.length ^ (b' + 1)) = S.length ^ b' * S.length := Nat.pow_succ _ _
+    rw [this, ← Nat.mul_assoc] at hz
+    exact Nat.le_of_mul_le_mul_right hz hpos
 
 end Sound
 
