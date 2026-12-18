@@ -6,7 +6,7 @@ At the model instance (`BinPcsCModel.instModel`):
 
 * `frobEval_eq`: `RingFrobCoeffs::eval` (`frobEval`) is the sum `frobSum` the compiled code forms,
   also at a zero weight, where every product is zero;
-* `prodGo_model`, `pushSqE_model`, `frobGo_model`: the compiled `RingFrobCoeffs::eval` pushes,
+* `prod_model`, `sqRun_model`, `frobGo_model`: the compiled `RingFrobCoeffs::eval` pushes,
   last, `frobSum` of the coefficients and the coordinates on the scratch list;
 * `pushPt_model`, `pushOnePlus_model`, `claimsW_model`: the compiled loop over the claims pushes,
   last, the sum of their `frobEval`s at the weights `eta^i`;
@@ -112,19 +112,20 @@ theorem get_last (tk : Tok) (L : List E) (x : E) (h : L.length + 1 < 2 ^ 64) :
   rfl
 
 /-- **The compiled product** `p prod_j (o_j + z_j)`, `o` at `ob` and `z` at `zb` of `t0.s`. -/
-theorem prodGo_model (t0 : Tok) (ob zb : Nat) (o z : List E) (m : Nat) (ho : o.length = m) (hz : z.length = m)
+theorem prod_model (t0 : Tok) (ob zb : Nat) (o z : List E) (m : Nat) (ho : o.length = m) (hz : z.length = m)
     (hob : ∀ j < m, t0.s.getD (ob + j) zero = o.getD j zero) (hzb : ∀ j < m, t0.s.getD (zb + j) zero = z.getD j zero)
     (hb : ob + m < 2 ^ 63) (hb' : zb + m < 2 ^ 63) (p : W) :
-    (prodGo (H := W) t0 (UInt64.ofNat ob) (UInt64.ofNat zb) 0 (UInt64.ofNat m) p : E) =
+    (Ops.prod (H := W) t0 (UInt64.ofNat ob) (UInt64.ofNat zb) (UInt64.ofNat m) p : E) =
       ((o.zip z).foldl (fun (p : E) (o, zc) => mul p (add o zc)) p : E) := by
-  have hF : ∀ j n (p : W), prodGo (H := W) t0 (UInt64.ofNat ob) (UInt64.ofNat zb) j n p =
-      if 0 < n then prodGo (H := W) t0 (UInt64.ofNat ob) (UInt64.ofNat zb) (j + 1) (n - 1)
-        (Ops.mul p (Ops.add (Ops.get (H := W) t0 (UInt64.ofNat ob + j)) (Ops.get (H := W) t0 (UInt64.ofNat zb + j))))
+  have hF : ∀ j n (p : E), prodM t0 (UInt64.ofNat ob) (UInt64.ofNat zb) j n p =
+      if 0 < n then prodM t0 (UInt64.ofNat ob) (UInt64.ofNat zb) (j + 1) (n - 1)
+        (mul p (add (t0.s.getD (UInt64.ofNat ob + j).toNat zero) (t0.s.getD (UInt64.ofNat zb + j).toNat zero)))
       else p := by
-    intro j n p; rw [prodGo]; rfl
-  have hl := acc_loop (α := W) (fun j n p => prodGo (H := W) t0 (UInt64.ofNat ob) (UInt64.ofNat zb) j n p)
-    (fun j p => Ops.mul p (Ops.add (Ops.get (H := W) t0 (UInt64.ofNat ob + j)) (Ops.get (H := W) t0 (UInt64.ofNat zb + j))))
+    intro j n p; rw [prodM]; rfl
+  have hl := acc_loop (α := E) (fun j n p => prodM t0 (UInt64.ofNat ob) (UInt64.ofNat zb) j n p)
+    (fun j p => mul p (add (t0.s.getD (UInt64.ofNat ob + j).toNat zero) (t0.s.getD (UInt64.ofNat zb + j).toNat zero)))
     hF m 0 p (by simp; omega)
+  show prodM t0 (UInt64.ofNat ob) (UInt64.ofNat zb) 0 (UInt64.ofNat m) p = _
   rw [hl, UInt64.toNat_zero, ← List.range_eq_range', zip_eq_map o z m ho hz]
   erw [List.foldl_map]
   apply BinPcsCFrob.foldl_congr_mem
@@ -135,17 +136,18 @@ theorem prodGo_model (t0 : Tok) (ob zb : Nat) (o z : List E) (m : Nat) (ho : o.l
   rw [ofNat_add, ofNat_add, toNat_small (by omega), toNat_small (by omega), hob j hj, hzb j hj]
 
 /-- **The compiled squares** of the `m` values `z` at `zb` of `t0.s`, pushed. -/
-theorem pushSqE_model (t0 : Tok) (zb : Nat) (z : List E) (m : Nat) (hz : z.length = m)
-    (hzb : ∀ j < m, t0.s.getD (zb + j) zero = z.getD j zero) (hb : zb + m < 2 ^ 63) (tk : Tok) :
-    pushSqE (H := W) t0 (UInt64.ofNat zb) 0 (UInt64.ofNat m) tk = { tk with s := tk.s ++ z.map fun x => mul x x } := by
-  have hF : ∀ j n (t : Tok), pushSqE (H := W) t0 (UInt64.ofNat zb) j n t =
-      if 0 < n then pushSqE (H := W) t0 (UInt64.ofNat zb) (j + 1) (n - 1)
+theorem sqRun_model (t0 : Tok) (zb : Nat) (z : List E) (m : Nat) (hz : z.length = m)
+    (hzb : ∀ j < m, t0.s.getD (zb + j) zero = z.getD j zero) (hb : zb + m < 2 ^ 63) :
+    Ops.sqRun (H := W) t0 (UInt64.ofNat zb) (UInt64.ofNat m) = { t0 with s := t0.s ++ z.map fun x => mul x x } := by
+  have hF : ∀ j n (t : Tok), sqRunM t0 (UInt64.ofNat zb) j n t =
+      if 0 < n then sqRunM t0 (UInt64.ofNat zb) (j + 1) (n - 1)
         { t with s := t.s ++ [show E from (Ops.mul (Ops.get (H := W) t0 (UInt64.ofNat zb + j))
           (Ops.get (H := W) t0 (UInt64.ofNat zb + j)) : W)] } else t := by
-    intro j n t; rw [pushSqE]; rfl
-  rw [acc_loop (fun j n t => pushSqE (H := W) t0 (UInt64.ofNat zb) j n t) _ hF m 0 tk (by simp; omega), foldl_push,
+    intro j n t; rw [sqRunM]; rfl
+  show sqRunM t0 (UInt64.ofNat zb) 0 (UInt64.ofNat m) t0 = _
+  rw [acc_loop (fun j n t => sqRunM t0 (UInt64.ofNat zb) j n t) _ hF m 0 t0 (by simp; omega), foldl_push,
     UInt64.toNat_zero, ← List.range_eq_range']
-  apply congrArg (fun L => ({ tk with s := tk.s ++ L } : Tok))
+  apply congrArg (fun L => ({ t0 with s := t0.s ++ L } : Tok))
   conv => rhs; rw [← map_range_getD z zero]
   rw [hz, List.map_map]
   apply List.map_congr_left
@@ -181,15 +183,15 @@ theorem frobGo_model (C o : List E) (cb ob m : Nat) (ho : o.length = m) (hm : m 
     have hzb : ∀ j < m, tk.s.getD (pre.length + j) zero = z.getD j zero := fun j _ => by rw [hs, getD_block]
     have hob' : ∀ j < m, tk.s.getD (ob + j) zero = o.getD j zero := fun j hj => by
       rw [hs, getD_prefix _ _ _ (by omega), ho' j hj]
-    have hprod := prodGo_model words pf claims tk ob pre.length o z m ho hz hob' hzb (by omega) (by omega) w
+    have hprod := prod_model words pf claims tk ob pre.length o z m ho hz hob' hzb (by omega) (by omega) w
     have hc : Ops.get (H := W) tk (UInt64.ofNat cb + UInt64.ofNat i) = (C.getD i zero : E) := by
       rw [m_get, ofNat_add, toNat_small (by omega), hs, getD_prefix _ _ _ (by omega), hC i (by omega)]
-    have hsq := pushSqE_model words pf claims tk pre.length z m hz hzb (by omega) tk
+    have hsq := sqRun_model words pf claims tk pre.length z m hz hzb (by omega)
     have hlen : Ops.len (H := W) tk = UInt64.ofNat (pre ++ z).length := by rw [m_len, hs]
     rw [hsq, hlen]
     obtain ⟨mid, hml, hmid⟩ := frobGo_model C o cb ob m ho hm n (i + 1) (Ops.sq w) (pre ++ z) (z.map fun x => mul x x)
       (Ops.add acc (Ops.mul (Ops.get (H := W) tk (UInt64.ofNat cb + UInt64.ofNat i))
-        (prodGo (H := W) tk (UInt64.ofNat ob) (UInt64.ofNat pre.length) 0 (UInt64.ofNat m) w)))
+        (Ops.prod (H := W) tk (UInt64.ofNat ob) (UInt64.ofNat pre.length) (UInt64.ofNat m) w)))
       { tk with s := tk.s ++ z.map fun x => mul x x } (by rw [hs]) (by simp [hz]) (by simp; omega)
       (fun i' hi' => by rw [getD_prefix _ _ _ (by omega), hC i' hi'])
       (by simp; omega) (fun j hj => by rw [getD_prefix _ _ _ (by omega), ho' j hj]) (by simp [hz]; omega) (by omega)
@@ -390,7 +392,7 @@ theorem wEvalC_model (eta alpha : W) (rb m : Nat) (hm : m ≤ 64) (rp : List E) 
         mul e eta) = L.foldl _ (add a (frobEval fc rp ((claims.getD j ([], zero)).1.drop 6) e), mul e eta)
     rw [frobEval_eq]
 
-#assert_std_axioms frobSum_zero_w frobEval_eq prodGo_model pushSqE_model frobGo_model pushPt_model pushOnePlus_model
+#assert_std_axioms frobSum_zero_w frobEval_eq prod_model sqRun_model frobGo_model pushPt_model pushOnePlus_model
   claimsW_model wEvalC_model
 
 end Dsig.Verifier.BinPcsCWEval

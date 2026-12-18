@@ -73,7 +73,11 @@ that pushes returns the token, its value pushed last.
 * `mul`, `add`: the field `GF(2^320)`; `mulG h g` its product with the `GF(2^64)` word `g`
   (`BinExt::mul_gf64`), `ofG g` the word as an element (`from_gf64`), `mulY h` the product with
   `Y` (`mul_y`), `sq h` the square (`square`, the product `mul h h`), `foldPair lo hi x y a b`
-  the fold of a pair `lo + (x + a + b y)(lo + hi)` at the words `x`, `y` (`pcs::fold_pair`), `bit h k` bit `k` of `h` (`BinExt::bit`, zero from `k = 320`); `gmul a b` the
+  the fold of a pair `lo + (x + a + b y)(lo + hi)` at the words `x`, `y` (`pcs::fold_pair`); over
+  scratch entries, `pack t b k` the word whose bit `u` is bit `k` of entry `b + u` (`u < 64`),
+  `prod t o z n p` the product `p (o_0 + z_0) ⋯ (o_(n-1) + z_(n-1))` of entries `o + j`, `z + j`,
+  `sqRun t z n` the squares of entries `z, …, z + n - 1` pushed, `dot t p w n acc` the sum
+  `acc + Σ_(u < n) e_(p + u) w_(w + u)` of entries times words (`mul_g`); `bit h k` bit `k` of `h` (`BinExt::bit`, zero from `k = 320`); `gmul a b` the
   product of two words in `GF(2^64)`, `ginv a` the inverse of `a` (`GF2_64::inverse`, zero at
   zero).
 
@@ -109,6 +113,10 @@ set_option autoImplicit false
 @[extern "bp_sq", never_extract] opaque cSq : UInt64 → UInt64 → UInt64
 @[extern "bp_fold_pair", never_extract] opaque cFoldPair : UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64
 @[extern "bp_xor_bits", never_extract] opaque cXorBits : UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64
+@[extern "bp_pack", never_extract] opaque cPack : UInt64 → UInt64 → UInt64 → UInt64 → UInt64
+@[extern "bp_prod", never_extract] opaque cProd : UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64
+@[extern "bp_sq_run", never_extract] opaque cSqRun : UInt64 → UInt64 → UInt64 → UInt64 → UInt64
+@[extern "bp_dot", never_extract] opaque cDot : UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64
 @[extern "bp_bit", never_extract] opaque cBit : UInt64 → UInt64 → UInt64 → UInt64
 @[extern "bp_gmul", never_extract] opaque cGmul : UInt64 → UInt64 → UInt64 → UInt64
 @[extern "bp_cpt", never_extract] opaque cCpt : UInt64 → UInt64 → UInt64 → UInt64
@@ -151,6 +159,10 @@ class Ops (H : Type) (T : outParam Type) where
   sq : H → H
   foldPair : H → H → UInt64 → UInt64 → H → H → H
   xorBits : T → UInt64 → UInt64 → UInt64 → UInt64 → UInt64
+  pack : T → UInt64 → UInt64 → UInt64
+  prod : T → UInt64 → UInt64 → UInt64 → H → H
+  sqRun : T → UInt64 → UInt64 → T
+  dot : T → UInt64 → UInt64 → UInt64 → H → H
   bit : H → UInt64 → UInt64
   gmul : UInt64 → UInt64 → UInt64
   cpt : UInt64 → UInt64 → H
@@ -198,6 +210,10 @@ instance instHd (cx : UInt64) : Ops (Hd cx) (Tk cx) where
   sq := cSq cx
   foldPair := cFoldPair cx
   xorBits := cXorBits cx
+  pack := cPack cx
+  prod := cProd cx
+  sqRun := cSqRun cx
+  dot := cDot cx
   bit := cBit cx
   gmul := cGmul cx
   cpt := cCpt cx
@@ -439,18 +455,11 @@ def pushComb (eta : H) (K u n : UInt64) (t : T) : T :=
 termination_by n.toNat
 decreasing_by exact pred_lt h
 
-/-- Bit `k` of the entries `b + u, …, b + u + n - 1` of the scratch list, packed from the lowest:
-`packBits`. -/
-def packGo (t0 : T) (b k u n : UInt64) : UInt64 :=
-  if h : 0 < n then Ops.bit (Ops.get (H := H) t0 (b + u)) k + 2 * packGo t0 b k (u + 1) (n - 1) else 0
-termination_by n.toNat
-decreasing_by exact pred_lt h
-
 /-- `sum_j alpha^j c_(k + j)` over `j < n`, `c_k` the `GF(2^64)` word of bit `k` of the 64
 combined lanes at `b` (`ring_sigma`, as `sigma`'s Horner form). -/
 def sigGo (t0 : T) (b : UInt64) (alpha : H) (k n : UInt64) : H :=
   if h : 0 < n then
-    Ops.add (Ops.ofG (H := H) (packGo (H := H) t0 b k 0 64)) (Ops.mul alpha (sigGo t0 b alpha (k + 1) (n - 1)))
+    Ops.add (Ops.ofG (H := H) (Ops.pack (H := H) t0 b k)) (Ops.mul alpha (sigGo t0 b alpha (k + 1) (n - 1)))
   else Ops.zero
 termination_by n.toNat
 decreasing_by exact pred_lt h
@@ -625,20 +634,11 @@ def pushSq (t0 : T) (wb u n : UInt64) (t : T) : T :=
 termination_by n.toNat
 decreasing_by exact pred_lt h
 
-/-- `acc + sum_u pows[u] · w[u]` over `u` from `u` (`n` terms), the powers at `bP`, the words at
-`wb`, summed from the left (`esum`). -/
-def dotG (t0 : T) (bP wb u n : UInt64) (acc : H) : H :=
-  if _h : 0 < n then
-    dotG t0 bP wb (u + 1) (n - 1) (Ops.add acc (Ops.mulG (Ops.get (H := H) t0 (bP + u)) (Ops.getW (H := H) t0 (wb + u))))
-  else acc
-termination_by n.toNat
-decreasing_by exact pred_lt _h
-
 /-- `s_tab[a]` for `n` values of `a` (`sum_u pows[u] dual_u^(2^a)`), the words
 `dual_u^(2^a)` at `wb`; the next row of words is pushed as their squares. -/
 def sTabGo (bP wb n : UInt64) (t : T) : T :=
   if h : 0 < n then
-    let t := Ops.push t (dotG (H := H) t bP wb 0 64 Ops.zero)
+    let t := Ops.push t (Ops.dot t bP wb 64 (Ops.zero : H))
     let wb' := Ops.lenW (H := H) t
     sTabGo bP wb' (n - 1) (pushSq (H := H) t wb 0 64 t)
   else t
@@ -700,31 +700,14 @@ def pushPt (i j n : UInt64) (t : T) : T :=
 termination_by n.toNat
 decreasing_by exact pred_lt h
 
-/-- `p · prod_j (o_j + z_j)` over `j` from `j` (`n` factors) from the left, `o` at `ob`, `z` at `zb`. -/
-def prodGo (t0 : T) (ob zb j n : UInt64) (p : H) : H :=
-  if _h : 0 < n then
-    prodGo t0 ob zb (j + 1) (n - 1) (Ops.mul p (Ops.add (Ops.get (H := H) t0 (ob + j)) (Ops.get (H := H) t0 (zb + j))))
-  else p
-termination_by n.toNat
-decreasing_by exact pred_lt _h
-
-/-- Push the squares of the entries `zb + j, …` (`n` entries). -/
-def pushSqE (t0 : T) (zb j n : UInt64) (t : T) : T :=
-  if h : 0 < n then
-    let x := Ops.get (H := H) t0 (zb + j)
-    pushSqE t0 zb (j + 1) (n - 1) (Ops.push t (Ops.sq x))
-  else t
-termination_by n.toNat
-decreasing_by exact pred_lt h
-
 /-- `RingFrobCoeffs::eval` without its zero test, from term `i` (`n` terms): `acc` plus
 `c_i w^(2^i) prod_j (1 + r'_j + z_j^(2^i))`, the coefficients at `cb`, `1 + r'` at `ob`, the
 `m` coordinates `z^(2^i)` at `zb`, `w^(2^i)` as `w`; the sum pushed last. -/
 def frobGo (cb ob m i n : UInt64) (w : H) (zb : UInt64) (acc : H) (t : T) : T :=
   if h : 0 < n then
-    let acc := Ops.add acc (Ops.mul (Ops.get (H := H) t (cb + i)) (prodGo (H := H) t ob zb 0 m w))
+    let acc := Ops.add acc (Ops.mul (Ops.get (H := H) t (cb + i)) (Ops.prod t ob zb m w))
     let zb' := Ops.len (H := H) t
-    frobGo cb ob m (i + 1) (n - 1) (Ops.sq w) zb' acc (pushSqE (H := H) t zb 0 m t)
+    frobGo cb ob m (i + 1) (n - 1) (Ops.sq w) zb' acc (Ops.sqRun (H := H) t zb m)
   else Ops.push t acc
 termination_by n.toNat
 decreasing_by exact pred_lt h

@@ -165,17 +165,21 @@ theorem sTabGo_model (bP : Nat) (P : List E) (hbP32 : bP + 64 < 2 ^ 32) :
     simp only [hp, ↓reduceDIte]
     rw [hs]
     -- the dot product of row `a`
-    have hdot : (show E from dotG (H := W) tk (UInt64.ofNat bP) (UInt64.ofNat wpre.length) 0 64 Ops.zero) = sTabM P a := by
-      have hF : ∀ u n (acc : W), (show E from dotG (H := W) tk (UInt64.ofNat bP) (UInt64.ofNat wpre.length) u n acc) =
-          if 0 < n then (show E from dotG (H := W) tk (UInt64.ofNat bP) (UInt64.ofNat wpre.length) (u + 1) (n - 1)
-            (Ops.add acc (Ops.mulG (Ops.get (H := W) tk (UInt64.ofNat bP + u))
-              (Ops.getW (H := W) tk (UInt64.ofNat wpre.length + u))))) else (show E from acc) := by
-        intro u n acc; rw [dotG]; rfl
-      have hl := acc_loop (α := W) (fun u n acc => dotG (H := W) tk (UInt64.ofNat bP) (UInt64.ofNat wpre.length) u n acc)
-        (fun u acc => Ops.add acc (Ops.mulG (Ops.get (H := W) tk (UInt64.ofNat bP + u))
-              (Ops.getW (H := W) tk (UInt64.ofNat wpre.length + u)))) (fun u n acc => hF u n acc) 64 0 Ops.zero (by decide)
+    have hdot : (show E from Ops.dot (H := W) tk (UInt64.ofNat bP) (UInt64.ofNat wpre.length) 64 Ops.zero) = sTabM P a := by
+      have hF : ∀ u n (acc : E), dotM tk (UInt64.ofNat bP) (UInt64.ofNat wpre.length) u n acc =
+          if 0 < n then dotM tk (UInt64.ofNat bP) (UInt64.ofNat wpre.length) (u + 1) (n - 1)
+            (add acc (mulG (show E from Ops.get (H := W) tk (UInt64.ofNat bP + u))
+              (GF2_64.ofNat (Ops.getW (H := W) tk (UInt64.ofNat wpre.length + u)).toNat))) else acc := by
+        intro u n acc
+        rw [dotM]
+        rfl
+      have hl := acc_loop (α := E) (fun u n acc => dotM tk (UInt64.ofNat bP) (UInt64.ofNat wpre.length) u n acc)
+        (fun u acc => add acc (mulG (show E from Ops.get (H := W) tk (UInt64.ofNat bP + u))
+              (GF2_64.ofNat (Ops.getW (H := W) tk (UInt64.ofNat wpre.length + u)).toNat))) (fun u n acc => hF u n acc)
+        64 0 zero (by decide)
+      show dotM tk (UInt64.ofNat bP) (UInt64.ofNat wpre.length) 0 64 zero = _
       rw [show (64 : UInt64) = UInt64.ofNat 64 from rfl]
-      refine (congrArg (fun x : W => (show E from x)) hl).trans ?_
+      refine hl.trans ?_
       unfold sTabM esum
       rw [UInt64.toNat_zero, ← List.range_eq_range', List.foldl_map]
       apply foldl_congr_mem
@@ -192,7 +196,7 @@ theorem sTabGo_model (bP : Nat) (P : List E) (hbP32 : bP + 64 < 2 ^ 32) :
         (GF2_64.ofNat (Ops.getW (H := W) tk (UInt64.ofNat wpre.length + UInt64.ofNat u)).toNat)) = _
       rw [e2, ofNat_toNat_val]
       erw [e1]
-    have hpush : Ops.push tk (dotG (H := W) tk (UInt64.ofNat bP) (UInt64.ofNat wpre.length) 0 64 Ops.zero) =
+    have hpush : Ops.push tk (Ops.dot (H := W) tk (UInt64.ofNat bP) (UInt64.ofNat wpre.length) 64 Ops.zero) =
         { tk with s := tk.s ++ [sTabM P a] } := by
       rw [m_push]; erw [hdot]
     rw [hpush]

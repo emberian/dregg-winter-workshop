@@ -5,7 +5,7 @@ import Dsig.Verifier.BinPcsCCols
 At the model instance (`BinPcsCModel.instModel`):
 
 * `combGo_model`, `pushComb_model`: the compiled combined lanes are `combinedProverLane`;
-* `packGo_model`: the compiled bit packing is `packBits`;
+* `packM_model`: the bit packing kernel's model (`pack`) is `packBits`;
 * `sigGo_model`: the compiled `sigma` over 64 combined lanes on the scratch list is
   `RingSwitchSubfield.sigma` of their `packedRow`s, so with the lanes `pushComb` pushes it is
   `sigmaOf` (`BinPcsVerify.sigmaOf_eq`);
@@ -91,29 +91,29 @@ theorem pushComb_model (eta : W) (K : Nat) (hK : K ≤ 2 ^ 24) (u n : Nat) (hun 
   rw [show (UInt64.ofNat 0 : UInt64) = 0 from rfl] at h
   rw [h, combinedProverLane, rlc, List.range_eq_range']
 
-/-- **The compiled bit packing**: bit `k` of the scratch entries `b + u, …, b + u + n - 1`. -/
-theorem packGo_model (t0 : Tok) (b k : UInt64) (hk : k.toNat < 2 ^ 63) :
+/-- **The bit packing** (`pack`, its model `packM`): bit `k` of the scratch entries `b + u, …,
+b + u + n - 1`. -/
+theorem packM_model (t0 : Tok) (b k : UInt64) (hk : k.toNat < 2 ^ 63) :
     ∀ (n u : Nat), n ≤ 64 → b.toNat + u + n < 2 ^ 64 →
-      (packGo (H := W) t0 b k (UInt64.ofNat u) (UInt64.ofNat n)).toNat =
+      (packM t0 b k (UInt64.ofNat u) (UInt64.ofNat n)).toNat =
         packBits n (fun j => extBit (t0.s.getD (b.toNat + u + j) zero) k.toNat)
-  | 0, u, _, _ => by rw [packGo]; simp only [not_lt_zero', ↓reduceDIte]; rfl
+  | 0, u, _, _ => by rw [packM]; simp only [not_lt_zero', ↓reduceDIte]; rfl
   | n + 1, u, hn, hb => by
     obtain ⟨hp, hs⟩ := toNat_ofNat_succ_pred (n := n) (by omega)
-    rw [packGo]
+    rw [packM]
     simp only [hp, ↓reduceDIte]
     rw [hs, ofNat_add_one]
-    have hbit : (Ops.bit (H := W) (Ops.get (H := W) t0 (b + UInt64.ofNat u)) k).toNat =
+    have hbit : (if extBit (t0.s.getD (b + UInt64.ofNat u).toNat zero) k.toNat then (1 : UInt64) else 0).toNat =
         if extBit (t0.s.getD (b.toNat + u + 0) zero) k.toNat then 1 else 0 := by
       have hi : (b + UInt64.ofNat u).toNat = b.toNat + u + 0 := by
         rw [UInt64.toNat_add, toNat_small (by omega)]; omega
-      show (if extBit (t0.s.getD (b + UInt64.ofNat u).toNat zero) k.toNat then (1 : UInt64) else 0).toNat = _
       rw [hi]
       split <;> rfl
     have hlt := Dsig.Spine.packBits_lt n (fun j => extBit (t0.s.getD (b.toNat + (u + 1) + j) zero) k.toNat)
     have hpow : 2 ^ n ≤ 2 ^ 64 := Nat.pow_le_pow_right (by decide) (by omega)
     have hb1 : (if extBit (t0.s.getD (b.toNat + u + 0) zero) k.toNat then 1 else 0) ≤ 1 := by split <;> omega
     rw [UInt64.toNat_add, UInt64.toNat_mul, hbit, show (2 : UInt64).toNat = 2 from rfl,
-      packGo_model t0 b k hk n (u + 1) (by omega) (by omega)]
+      packM_model t0 b k hk n (u + 1) (by omega) (by omega)]
     rw [Nat.mod_eq_of_lt (show 2 * packBits n _ < 2 ^ 64 by
       have : 2 ^ (n + 1) ≤ 2 ^ 64 := Nat.pow_le_pow_right (by decide) (by omega)
       rw [Nat.pow_succ] at this; omega)]
@@ -132,12 +132,12 @@ theorem sigGo_model (t0 : Tok) (b : Nat) (hb : b + 64 < 2 ^ 64) (alpha : W) (n k
     (show E from sigGo (H := W) t0 (UInt64.ofNat b) alpha (UInt64.ofNat k) (UInt64.ofNat n)) =
       evalCoeffs (cl n fun j => ofLimb0 (packedRow (fun u => t0.s.getD (b + u) zero) (k + j))) (show E from alpha) := by
   have hF : ∀ k n, (show E from sigGo (H := W) t0 (UInt64.ofNat b) alpha k n) =
-      if 0 < n then (add (show E from Ops.ofG (H := W) (packGo (H := W) t0 (UInt64.ofNat b) k 0 64))
+      if 0 < n then (add (show E from Ops.ofG (H := W) (Ops.pack (H := W) t0 (UInt64.ofNat b) k))
         (mul (show E from alpha) (show E from sigGo (H := W) t0 (UInt64.ofNat b) alpha (k + 1) (n - 1))) : E)
       else (zero : E) := by
     intro k n; rw [sigGo]; rfl
   rw [rfold_loop (fun k n => show E from sigGo (H := W) t0 (UInt64.ofNat b) alpha k n)
-      (fun j r => add (show E from Ops.ofG (H := W) (packGo (H := W) t0 (UInt64.ofNat b) j 0 64)) (mul (show E from alpha) r))
+      (fun j r => add (show E from Ops.ofG (H := W) (Ops.pack (H := W) t0 (UInt64.ofNat b) j)) (mul (show E from alpha) r))
       zero hF n (UInt64.ofNat k) (by rw [toNat_small (by omega)]; omega), toNat_small (by omega),
     evalCoeffs_foldr, ← range'_map_cl (fun j => ofLimb0 (packedRow (fun u => t0.s.getD (b + u) zero) j)) n k,
     List.foldr_map]
@@ -145,12 +145,12 @@ theorem sigGo_model (t0 : Tok) (b : Nat) (hb : b + 64 < 2 ^ 64) (alpha : W) (n k
   intro j hj r
   rw [List.mem_range'] at hj
   dsimp only
-  have hp := packGo_model words pf claims t0 (UInt64.ofNat b) (UInt64.ofNat j) (by rw [toNat_small (by omega)]; omega)
+  have hp := packM_model t0 (UInt64.ofNat b) (UInt64.ofNat j) (by rw [toNat_small (by omega)]; omega)
     64 0 (Nat.le_refl _) (by rw [toNat_small (by omega)]; omega)
   rw [toNat_small (by omega), toNat_small (by omega)] at hp
-  have hofG : (show E from Ops.ofG (H := W) (packGo (H := W) t0 (UInt64.ofNat b) (UInt64.ofNat j) 0 64)) =
+  have hofG : (show E from Ops.ofG (H := W) (Ops.pack (H := W) t0 (UInt64.ofNat b) (UInt64.ofNat j))) =
       ofLimb0 (packedRow (fun u => t0.s.getD (b + u) zero) j) := by
-    show ofLimb0 (GF2_64.ofNat (packGo (H := W) t0 (UInt64.ofNat b) (UInt64.ofNat j) (UInt64.ofNat 0) (UInt64.ofNat 64)).toNat) = _
+    show ofLimb0 (GF2_64.ofNat (packM t0 (UInt64.ofNat b) (UInt64.ofNat j) (UInt64.ofNat 0) (UInt64.ofNat 64)).toNat) = _
     rw [hp]
     apply congrArg ofLimb0
     apply GF2_64.ext
@@ -240,6 +240,6 @@ theorem claimLoop_model (t0 : Tok) (cb tf : Nat) (htf : tf < 2 ^ 32) :
     · simp only [hi, ↓reduceIte, decide_true]; rfl
     · simp only [hi, ↓reduceIte, decide_false]; rfl
 
-#assert_std_axioms combGo_model pushComb_model packGo_model sigGo_model claimLoop_model
+#assert_std_axioms combGo_model pushComb_model packM_model sigGo_model claimLoop_model
 
 end Dsig.Verifier.BinPcsCSigma
