@@ -303,6 +303,19 @@ pub(crate) fn maybe_start_zerocheck_words(a: &[u64], b: &[u64], c: &[u64], eq6: 
     Some(session)
 }
 
+/// [`maybe_start_zerocheck_words`] for a region weighed by the table `e` (one entry a row): the
+/// device folds `e` with the tables and returns each round's message.
+pub(crate) fn maybe_start_zerocheck_words_weighted(a: &[u64], b: &[u64], c: &[u64], eq6: &[BinExt; 64], e: &[BinExt]) -> Option<ServiceZerocheck> {
+    if a.len() < ZEROCHECK_GPU_MIN_ROWS {
+        return None;
+    }
+    let client = scoped_client()?;
+    let session = ServiceZerocheck::start_words_weighted(&client, a, b, c, eq6, e)
+        .unwrap_or_else(|e| panic!("Vulkan zerocheck start failed inside try_with_gpu scope: {e}"));
+    record(|s| s.zerocheck_regions += 1);
+    Some(session)
+}
+
 /// Rows from which a skip-zerocheck region (`crate::skip`) runs on the GPU of a scope: its
 /// products on the coset, then its row rounds until [`ZEROCHECK_CPU_TAIL_ROWS`].
 pub const SKIP_GPU_MIN_ROWS: usize = 1 << 14;
