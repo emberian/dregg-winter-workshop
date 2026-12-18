@@ -46,6 +46,7 @@ pub mod p256;
 pub mod parity_link;
 pub mod qcir;
 pub mod quad_gkr;
+pub mod run;
 pub mod secp256k1;
 pub mod sidecar;
 pub mod template;
