@@ -34,12 +34,13 @@ def srcBit (op dst : Nat) : Option Nat :=
       else
         let lane := if hi.testBit 2 then lane - 1 else lane
         some ((lane + s % 32) % 32 + if hi.testBit 0 then 32 else 0)
+  | 16 => if hi == 0 && dst % 16 ≥ s then some (dst - s) else none
   | _ => none
 
 /-- `ShiftOp::unpack` accepts `op`. -/
 def opOk (op : Nat) : Bool :=
   let tag := op % 256
   let hi := op / 65536
-  op < 2 ^ 32 && (if tag == 0 then op == 0 else if tag ≤ 7 then hi == 0 else tag == 8 && hi < 8)
+  op < 2 ^ 32 && (if tag == 0 then op == 0 else if tag ≤ 7 || tag == 16 then hi == 0 else tag == 8 && hi < 8)
 
 end Dsig.Sheetpan

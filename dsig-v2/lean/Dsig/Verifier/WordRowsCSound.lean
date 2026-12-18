@@ -379,13 +379,15 @@ theorem srcBit_val (op dst : UInt64) (hd : dst.toNat < 64) :
     UInt64.le_iff_toNat_le, UInt64.lt_iff_toNat_lt, ge_iff_le, UInt64.toNat_zero, UInt64.reduceToNat]
   generalize op.toNat % 256 = T
   generalize op.toNat / 65536 = Hh
-  have e : T = 0 ∨ T = 1 ∨ T = 2 ∨ T = 3 ∨ T = 4 ∨ T = 5 ∨ T = 6 ∨ T = 7 ∨ T = 8 ∨ 9 ≤ T := by omega
-  rcases e with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | h9
-  rotate_left 9
+  have e : T = 0 ∨ T = 1 ∨ T = 2 ∨ T = 3 ∨ T = 4 ∨ T = 5 ∨ T = 6 ∨ T = 7 ∨ T = 8 ∨ T = 16 ∨
+      (9 ≤ T ∧ T ≠ 16) := by omega
+  rcases e with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | ⟨h9, h16⟩
+  rotate_left 10
   · have hne : ∀ k, k < 9 → (T == k) = false := fun k hk => by simp; omega
+    have hn16 : (T == 16) = false := by simp; omega
     simp only [hne 0 (by decide), hne 1 (by decide), hne 2 (by decide), hne 3 (by decide),
       hne 4 (by decide), hne 5 (by decide), hne 6 (by decide), hne 7 (by decide), hne 8 (by decide),
-      Bool.false_eq_true, ite_false]
+      hn16, Bool.false_eq_true, ite_false]
     split <;> first | omega | rfl
   all_goals try simp only [Nat.reduceBEq, ite_true, ite_false, Bool.false_eq_true]
   all_goals (repeat' split) <;>

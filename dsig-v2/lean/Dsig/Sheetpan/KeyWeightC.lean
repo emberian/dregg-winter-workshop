@@ -389,6 +389,7 @@ decreasing_by exact sub_succ_lt h
       else
         let lane := if bit hi 2 then lane - 1 else lane
         (lane + s % 32) % 32 + (if bit hi 0 then 32 else 0)
+  else if tag == 16 then (if hi == 0 && dst % 16 ≥ s then dst - s else 64)
   else 64
 
 /-- `KeyWeight.shiftBilinear` with `rJ = (jb, jn)` and `rhoJ = (hb, hn)`. -/
