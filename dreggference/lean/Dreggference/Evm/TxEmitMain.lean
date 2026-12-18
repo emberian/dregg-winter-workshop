@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dreggference.Evm.TxKeys
+import Dreggference.Evm.TxSegs
 
 /-!
 # `emit-evm-tx`: one recorded transaction whole, every frame a path template's circuit
@@ -13,6 +14,7 @@ path makes it compares the call record words the parent computes with the child'
 (`TxKeys.linkedRes`: each frame's path tree with its children's linked results in place of their
 runs) and compares it with Jaune's run of the frame. With `<outDir>`, each frame's circuit, public
 words and witness are written as `tx<N>_f<frame>.slbc`, `.pub`, `.wit`.
+With `--segs`, every frame is checked instead as a chain of basic-block instances (`TxSegs`).
 -/
 
 namespace Dreggference.Evm.TxEmit
@@ -117,6 +119,10 @@ end Dreggference.Evm.TxEmit
 
 def main (args : List String) : IO UInt32 := do
   match args with
+  | ["--segs", dir, tx] => Dreggference.Evm.TxSegs.run dir tx.toNat! true
+  | ["--segs-nowit", dir, tx] => Dreggference.Evm.TxSegs.run dir tx.toNat! false
+  | ["--segs", dir, tx, fr] => Dreggference.Evm.TxSegs.run dir tx.toNat! true (some fr.toNat!)
+  | ["--segs-nowit", dir, tx, fr] => Dreggference.Evm.TxSegs.run dir tx.toNat! false (some fr.toNat!)
   | [dir, tx] => Dreggference.Evm.TxEmit.run dir tx.toNat! none
   | [dir, tx, out] => Dreggference.Evm.TxEmit.run dir tx.toNat! (some out)
-  | _ => IO.eprintln "usage: emit-evm-tx <recording dir> <tx index> [<outDir>]"; return 2
+  | _ => IO.eprintln "usage: emit-evm-tx <recording dir> <tx index> [<outDir>] | emit-evm-tx --segs[-nowit] <recording dir> <tx index>"; return 2
