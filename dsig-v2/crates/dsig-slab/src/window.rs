@@ -9,29 +9,31 @@
 //! `mle_window`, `window_sum`; compare from the hinted first difference: `firstDiff_of_hint`,
 //! `window_eq_of_rlc`).
 //!
-//! **Relation.** A segment of `2^k` words holds runs. Each [`WindowPair`] `(a, b, n)` states that
-//! words `a .. a + n` equal words `b .. b + n` of the segment.
+//! **Relation.** Each [`WindowPair`] states that `len` words of one segment from word `a.at` equal
+//! `len` words of a segment (the same or another) from word `b.at`: a window of a run against a
+//! window of a run, or a lane's word against the run's word at the hinted index (a window of one).
 //!
 //! **Protocol** (after the commitment). The pairs are public and absorbed. Draw `r` and `beta`.
-//! With `F(y)` the segment's word `y` embedded in `GF(2^320)` (`BinExt::from_gf64`, injective and
-//! linear in the word's bits), pair `k` contributes
-//! `beta^k (r^b Σ_{y ∈ [a, a+n)} r^y F(y) + r^a Σ_{y ∈ [b, b+n)} r^y F(y))`, which is
+//! With `F_s(y)` word `y` of segment `s` embedded in `GF(2^320)` (`BinExt::from_gf64`, injective
+//! and linear in the word's bits), pair `k` with windows at `a` and `b` contributes
+//! `beta^k (r^b Σ_{y ∈ A} r^y F(y) + r^a Σ_{y ∈ B} r^y F(y))`, which is
 //! `beta^k r^(a+b) (rlc(A, r) + rlc(B, r))` (`window_sum`): zero for every `k` exactly when the
-//! identities hold (characteristic 2). So the prover runs one degree-2 sum-check of
-//! `Σ_y W(y) F(y) = 0` over the segment's word variables, `W` the sum of the pairs' weights, and
-//! sends `F~(rho)` at its point. The verifier evaluates `W~(rho)` itself: pair `k` is
-//! `beta^k (r^b (P(a+n) + P(a)) + r^a (P(b+n) + P(b)))` with `P(m) = pow_prefix(rho, m, r)`, the
-//! extension of `[x < m] r^x` (Lean `powPrefix`, `mle_powLt`), `O(k^2)` field operations per
-//! call. `F~(rho)` is one claim on the bit table: with `c_j = X^(2^j)`, `F(y) = Σ_u bit(u, y)
-//! Π_j c_j^(u_j)`, so `F~(rho) = Π_j (1 + c_j) · m~(z, rho)` at `z_j = c_j / (1 + c_j)`.
+//! identities hold (characteristic 2). Per segment `s` the prover sends `c_s = Σ_y W_s(y) F_s(y)`,
+//! `W_s` the pairs' weights on that segment; the verifier checks `Σ_s c_s = 0`; one degree-2
+//! sum-check per segment reduces `c_s` to `W_s~(rho) F_s~(rho)`, and the prover sends `F_s~(rho)`.
+//! The verifier evaluates `W_s~(rho)` itself: a window at `a` of length `n` with coefficient `g` is
+//! `g (P(a + n) + P(a))`, `P(m) = pow_prefix(rho, m, r)` the extension of `[x < m] r^x` (Lean
+//! `powPrefix`, `mle_powLt`, `mle_window`), `O(k^2)` field operations. `F_s~(rho)` is one claim on
+//! the bit table: with `c_j = X^(2^j)`, `F(y) = Σ_u bit(u, y) Π_j c_j^(u_j)`, so
+//! `F~(rho) = Π_j (1 + c_j) · m~(z, rho)` at `z_j = c_j / (1 + c_j)`.
 //!
 //! **Soundness.** If some pair differs, `Σ_k beta^k r^(a+b) (rlc(A) + rlc(B))` is a nonzero
 //! polynomial in `beta` for all but the `r` that hide that pair (at most `n - 1` of them), so the
-//! sum is nonzero except with probability `(n - 1 + #pairs) / 2^320`; the sum-check then ends at a
-//! false claim except on a `2k / 2^320` fraction of its points.
+//! sum is nonzero except with probability `(n - 1 + #pairs) / 2^320`; then some `c_s` is false
+//! and its sum-check ends at a false claim except on a `2k / 2^320` fraction of its points.
 //!
-//! **Limit: hiding.** The pairs' offsets and lengths are public (view words) and `F~(rho)` is sent
-//! in the clear. That is fine for public chain data; a hiding use needs another design.
+//! **Limit: hiding.** The pairs' offsets and lengths are public (view words) and the `F_s~(rho)`
+//! are sent in the clear. That is fine for public chain data; a hiding use needs another design.
 
 use dsig_binfield::{BinExt, BinTranscript, GF2_64};
 use dsig_field::rng::XofRng;
@@ -41,6 +43,7 @@ use crate::layout::{Layout, SegId};
 use crate::slab::{Bits, Claim, CoProver, CoVerifier};
 
 const LABEL: &[u8] = b"dsig-spine/window/v1";
+const LABEL_SUMS: &[u8] = b"dsig-spine/window/sums";
 const LABEL_ROUND: &[u8] = b"dsig-spine/window/round";
 const LABEL_FINAL: &[u8] = b"dsig-spine/window/final";
 
@@ -49,32 +52,50 @@ const BIT_VARS: usize = 6;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WindowError {
-    /// A window outside the segment, a segment of no whole word, or a proof of the wrong size.
+    /// A window outside its segment, a segment of no whole word, or a proof of the wrong size.
     Shape,
-    /// The sum-check does not end at `W~(rho) F~(rho)`.
+    /// The segments' sums do not add to zero.
+    Sum,
+    /// A sum-check does not end at `W~(rho) F~(rho)`.
     Final,
 }
 
-/// Words `a .. a + len` of the segment equal words `b .. b + len`.
+/// A window's start: word `at` of segment `seg`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct At {
+    pub seg: SegId,
+    pub at: usize,
+}
+
+/// `len` words from `a` equal `len` words from `b`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WindowPair {
-    pub a: usize,
-    pub b: usize,
+    pub a: At,
+    pub b: At,
     pub len: usize,
 }
 
-/// Window identities on one segment.
+/// Window identities.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WindowCo {
-    pub seg: SegId,
-    pub pairs: Vec<WindowPair>,
+    pairs: Vec<WindowPair>,
+    /// The segments the windows are on, ascending, with their word variables.
+    segs: Vec<(SegId, usize)>,
+}
+
+/// One segment's part of the proof.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SegProof {
+    pub rounds: Vec<Vec<BinExt>>,
+    /// `F_s~(rho)`.
+    pub value: BinExt,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WindowProof {
-    pub rounds: Vec<Vec<BinExt>>,
-    /// `F~(rho)`.
-    pub value: BinExt,
+    /// `c_s` per segment, in the order of [`WindowCo`]'s segments.
+    pub sums: Vec<BinExt>,
+    pub segs: Vec<SegProof>,
 }
 
 /// `r^e`.
@@ -118,63 +139,76 @@ fn lane_c(j: usize) -> BinExt {
 }
 
 impl WindowCo {
-    pub fn new(layout: &Layout, seg: SegId, pairs: Vec<WindowPair>) -> Result<Self, WindowError> {
-        let co = Self { seg, pairs };
-        co.word_vars(layout)?;
-        Ok(co)
+    /// Pairs whose windows fit their segments.
+    pub fn new(layout: &Layout, pairs: Vec<WindowPair>) -> Result<Self, WindowError> {
+        let mut segs: Vec<(SegId, usize)> = Vec::new();
+        for p in &pairs {
+            for w in [p.a, p.b] {
+                let vars = layout.segments().get(w.seg.0).ok_or(WindowError::Shape)?.vars;
+                let wv = vars.checked_sub(BIT_VARS).ok_or(WindowError::Shape)?;
+                if !w.at.checked_add(p.len).is_some_and(|e| e <= 1 << wv) {
+                    return Err(WindowError::Shape);
+                }
+                if !segs.iter().any(|&(s, _)| s == w.seg) {
+                    segs.push((w.seg, wv));
+                }
+            }
+        }
+        segs.sort_by_key(|&(s, _)| s.0);
+        Ok(Self { pairs, segs })
     }
 
-    /// The segment's word variables, after checking every window fits.
-    fn word_vars(&self, layout: &Layout) -> Result<usize, WindowError> {
-        let vars = layout.segments().get(self.seg.0).ok_or(WindowError::Shape)?.vars;
-        let wv = vars.checked_sub(BIT_VARS).ok_or(WindowError::Shape)?;
-        let words = 1usize << wv;
-        let fits = |s: usize, n: usize| s.checked_add(n).is_some_and(|e| e <= words);
-        if !self.pairs.iter().all(|p| fits(p.a, p.len) && fits(p.b, p.len)) {
-            return Err(WindowError::Shape);
-        }
-        Ok(wv)
+    pub fn pairs(&self) -> &[WindowPair] {
+        &self.pairs
     }
 
     fn bind(&self, t: &mut BinTranscript) -> (BinExt, BinExt) {
-        let mut words = vec![self.seg.0 as u64, self.pairs.len() as u64];
+        let mut words = vec![self.pairs.len() as u64];
         for p in &self.pairs {
-            words.extend([p.a as u64, p.b as u64, p.len as u64]);
+            words.extend([p.a.seg.0 as u64, p.a.at as u64, p.b.seg.0 as u64, p.b.at as u64, p.len as u64]);
         }
         t.absorb_words(LABEL, &words);
         (t.challenge_ext(), t.challenge_ext())
     }
 
-    /// `W` over the segment's words.
-    fn weights(&self, words: usize, r: BinExt, beta: BinExt) -> Vec<BinExt> {
-        let mut w = vec![BinExt::ZERO; words];
+    /// Each window with its coefficient `beta^k r^(other start)`: `(start, len, coefficient)` on
+    /// segment `seg`.
+    fn windows(&self, seg: SegId, r: BinExt, beta: BinExt) -> Vec<(usize, usize, BinExt)> {
+        let mut out = Vec::new();
         let mut g = BinExt::ONE;
         for p in &self.pairs {
-            for (s, other) in [(p.a, p.b), (p.b, p.a)] {
-                let mut c = g * pow(r, other) * pow(r, s);
-                for x in &mut w[s..s + p.len] {
-                    *x ^= c;
-                    c *= r;
+            for (w, other) in [(p.a, p.b), (p.b, p.a)] {
+                if w.seg == seg {
+                    out.push((w.at, p.len, g * pow(r, other.at)));
                 }
             }
             g *= beta;
         }
+        out
+    }
+
+    /// `W_s` over the segment's words.
+    fn weights(&self, seg: SegId, words: usize, r: BinExt, beta: BinExt) -> Vec<BinExt> {
+        let mut w = vec![BinExt::ZERO; words];
+        for (s, n, g) in self.windows(seg, r, beta) {
+            let mut c = g * pow(r, s);
+            for x in &mut w[s..s + n] {
+                *x ^= c;
+                c *= r;
+            }
+        }
         w
     }
 
-    /// `W~(rho)`, the verifier's.
-    fn weight_eval(&self, rho: &[BinExt], r: BinExt, beta: BinExt) -> BinExt {
-        let window = |s: usize, n: usize| pow_prefix(rho, s + n, r) ^ pow_prefix(rho, s, r);
-        let mut g = BinExt::ONE;
-        self.pairs.iter().fold(BinExt::ZERO, |acc, p| {
-            let term = g * ((pow(r, p.b) * window(p.a, p.len)) ^ (pow(r, p.a) * window(p.b, p.len)));
-            g *= beta;
-            acc ^ term
-        })
+    /// `W_s~(rho)`, the verifier's.
+    fn weight_eval(&self, seg: SegId, rho: &[BinExt], r: BinExt, beta: BinExt) -> BinExt {
+        self.windows(seg, r, beta)
+            .into_iter()
+            .fold(BinExt::ZERO, |acc, (s, n, g)| acc ^ (g * (pow_prefix(rho, s + n, r) ^ pow_prefix(rho, s, r))))
     }
 
-    /// The table claim of `F~(rho) = value`: `m~(z, rho) = value / Π_j (1 + c_j)`.
-    fn claim(&self, layout: &Layout, rho: &[BinExt], value: BinExt) -> Claim {
+    /// The table claim of `F_s~(rho) = value`: `m~(z, rho) = value / Π_j (1 + c_j)`.
+    fn claim(layout: &Layout, seg: SegId, rho: &[BinExt], value: BinExt) -> Claim {
         let mut scale = BinExt::ONE;
         let mut point = Vec::with_capacity(BIT_VARS + rho.len());
         for j in 0..BIT_VARS {
@@ -184,7 +218,7 @@ impl WindowCo {
             scale *= d;
         }
         point.extend_from_slice(rho);
-        (layout.lift(self.seg, &point), value * scale.inverse())
+        (layout.lift(seg, &point), value * scale.inverse())
     }
 }
 
@@ -193,20 +227,31 @@ impl CoProver for WindowCo {
     type Error = WindowError;
 
     fn prove(&self, table: &Bits<'_>, _rng: &mut XofRng, t: &mut BinTranscript) -> Result<(WindowProof, Vec<Claim>), WindowError> {
-        let wv = self.word_vars(table.layout)?;
         let (r, beta) = self.bind(t);
-        let f: Vec<BinExt> = table.segment(self.seg).iter().map(|&x| BinExt::from_gf64(GF2_64(x))).collect();
-        let w = self.weights(1 << wv, r, beta);
-        let mut rounds = Vec::with_capacity(wv);
-        let (rho, finals) = prove_product_with(vec![w, f], |msg| {
-            t.absorb_ext(LABEL_ROUND, msg);
-            rounds.push(msg.to_vec());
-            t.challenge_ext()
-        });
-        let value = finals[1];
-        t.absorb_ext(LABEL_FINAL, &[value]);
-        let claim = self.claim(table.layout, &rho, value);
-        Ok((WindowProof { rounds, value }, vec![claim]))
+        let mut tables = Vec::with_capacity(self.segs.len());
+        let mut sums = Vec::with_capacity(self.segs.len());
+        for &(seg, wv) in &self.segs {
+            let f: Vec<BinExt> = table.segment(seg).iter().map(|&x| BinExt::from_gf64(GF2_64(x))).collect();
+            let w = self.weights(seg, 1 << wv, r, beta);
+            sums.push(w.iter().zip(&f).fold(BinExt::ZERO, |acc, (a, b)| acc ^ (*a * *b)));
+            tables.push((seg, w, f));
+        }
+        t.absorb_ext(LABEL_SUMS, &sums);
+        let mut segs = Vec::with_capacity(tables.len());
+        let mut claims = Vec::with_capacity(tables.len());
+        for (seg, w, f) in tables {
+            let mut rounds = Vec::new();
+            let (rho, finals) = prove_product_with(vec![w, f], |msg| {
+                t.absorb_ext(LABEL_ROUND, msg);
+                rounds.push(msg.to_vec());
+                t.challenge_ext()
+            });
+            let value = finals[1];
+            t.absorb_ext(LABEL_FINAL, &[value]);
+            claims.push(Self::claim(table.layout, seg, &rho, value));
+            segs.push(SegProof { rounds, value });
+        }
+        Ok((WindowProof { sums, segs }, claims))
     }
 }
 
@@ -215,24 +260,34 @@ impl CoVerifier for WindowCo {
     type Error = WindowError;
 
     fn verify(&self, layout: &Layout, proof: &WindowProof, t: &mut BinTranscript) -> Result<Vec<Claim>, WindowError> {
-        let wv = self.word_vars(layout)?;
-        if proof.rounds.len() != wv {
+        if proof.sums.len() != self.segs.len() || proof.segs.len() != self.segs.len() {
             return Err(WindowError::Shape);
         }
         let (r, beta) = self.bind(t);
-        let mut claim = BinExt::ZERO;
-        let mut rho = Vec::with_capacity(wv);
-        for msg in &proof.rounds {
-            t.absorb_ext(LABEL_ROUND, msg);
-            let x = t.challenge_ext();
-            claim = reduce_round(claim, msg, 2, x).ok_or(WindowError::Shape)?;
-            rho.push(x);
+        t.absorb_ext(LABEL_SUMS, &proof.sums);
+        if proof.sums.iter().fold(BinExt::ZERO, |a, &b| a ^ b) != BinExt::ZERO {
+            return Err(WindowError::Sum);
         }
-        t.absorb_ext(LABEL_FINAL, &[proof.value]);
-        if claim != self.weight_eval(&rho, r, beta) * proof.value {
-            return Err(WindowError::Final);
+        let mut claims = Vec::with_capacity(self.segs.len());
+        for ((&(seg, wv), &sum), sp) in self.segs.iter().zip(&proof.sums).zip(&proof.segs) {
+            if sp.rounds.len() != wv {
+                return Err(WindowError::Shape);
+            }
+            let mut claim = sum;
+            let mut rho = Vec::with_capacity(wv);
+            for msg in &sp.rounds {
+                t.absorb_ext(LABEL_ROUND, msg);
+                let x = t.challenge_ext();
+                claim = reduce_round(claim, msg, 2, x).ok_or(WindowError::Shape)?;
+                rho.push(x);
+            }
+            t.absorb_ext(LABEL_FINAL, &[sp.value]);
+            if claim != self.weight_eval(seg, &rho, r, beta) * sp.value {
+                return Err(WindowError::Final);
+            }
+            claims.push(Self::claim(layout, seg, &rho, sp.value));
         }
-        Ok(vec![self.claim(layout, &rho, proof.value)])
+        Ok(claims)
     }
 }
 
@@ -267,30 +322,48 @@ mod tests {
         }
     }
 
+    /// Runs in segment "runs", and a lane segment "lanes" holding the hinted words of two
+    /// compares: pairs inside "runs" and pairs from "lanes" to "runs".
     fn setup(differ: bool) -> (Layout, Vec<u64>, WindowCo) {
-        let layout = Layout::new(&[("other", 9), ("runs", 6 + 10)]).unwrap();
-        let seg = layout.id("runs").unwrap();
+        let layout = Layout::new(&[("lanes", 6 + 4), ("runs", 6 + 10)]).unwrap();
+        let (lanes, runs) = (layout.id("lanes").unwrap(), layout.id("runs").unwrap());
         let mut rng = XofRng::from_seed([9; 32]);
         let mut words: Vec<u64> = (0..layout.words()).map(|_| rng.next_u64()).collect();
-        let base = layout.word_range(seg).start;
+        let at = |seg, at| At { seg, at };
         let pairs = vec![
-            WindowPair { a: 3, b: 500, len: 37 },
-            WindowPair { a: 100, b: 101, len: 1 },
-            WindowPair { a: 700, b: 900, len: 124 },
+            WindowPair { a: at(runs, 3), b: at(runs, 500), len: 37 },
+            WindowPair { a: at(runs, 100), b: at(runs, 101), len: 1 },
+            WindowPair { a: at(runs, 700), b: at(runs, 900), len: 124 },
+            WindowPair { a: at(lanes, 5), b: at(runs, 40), len: 1 },
+            WindowPair { a: at(lanes, 9), b: at(runs, 41), len: 2 },
         ];
         for p in &pairs {
             for i in 0..p.len {
-                words[base + p.b + i] = words[base + p.a + i];
+                let src = layout.word_range(p.a.seg).start + p.a.at + i;
+                words[layout.word_range(p.b.seg).start + p.b.at + i] = words[src];
             }
         }
         if differ {
-            words[base + 900 + 77] ^= 1 << 40;
+            words[layout.word_range(runs).start + 900 + 77] ^= 1 << 40;
         }
-        (layout.clone(), words, WindowCo::new(&layout, seg, pairs).unwrap())
+        (layout.clone(), words, WindowCo::new(&layout, pairs).unwrap())
+    }
+
+    /// A lane's hinted word that is not the run's word is caught across segments.
+    #[test]
+    fn a_lane_word_that_differs_from_its_run_does_not_verify() {
+        let (layout, mut words, co) = setup(false);
+        let lanes = layout.id("lanes").unwrap();
+        words[layout.word_range(lanes).start + 10] ^= 1;
+        assert!(roundtrip_with(layout, words, co).is_err());
     }
 
     fn roundtrip(differ: bool) -> Result<(), String> {
         let (layout, words, co) = setup(differ);
+        roundtrip_with(layout, words, co)
+    }
+
+    fn roundtrip_with(layout: Layout, words: Vec<u64>, co: WindowCo) -> Result<(), String> {
         let mut t = BinTranscript::new(b"window-test");
         let mut sp = SlabProver::commit(layout.clone(), words, BinTarget::Everyday80, dsig_binfield::Destination::Offchain, b"win", &mut t).map_err(|e| format!("{e:?}"))?;
         let proof = sp.run(&co, &mut XofRng::from_seed([1; 32]), &mut t).map_err(|e| format!("{e:?}"))?;
