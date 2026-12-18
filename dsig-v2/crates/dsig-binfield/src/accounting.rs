@@ -16,8 +16,9 @@
 //! * level `0`: the extracted witness has degree at most `2^w` and at least
 //!   `A_L = ceil(theta n_0) - (2^(k+1) - 2)` agreements, so the list of such polynomials has at most
 //!   `l = floor(n_0 (A_L - 2^w) / (A_L^2 - n_0 2^w))` members (`[CWYZ26]` Lemma 3.2);
-//! * round by round, `max(l (K - 1)/q, 319 l / q, 2 l / q, theta^t 2^-g + sum_j eps_j)` for `K`
-//!   claims, `t` queries and `g` grinding bits credited, `q = 2^320`.
+//! * round by round, `max(l (K - 1)/q, (b - 1) l / q, 2 l / q, theta^t 2^-g + sum_j eps_j)` for `K`
+//!   claims, `t` queries and `g` grinding bits credited, `q = 2^b` the challenge field (`b = 320` or
+//!   `192`, [`FoldShape::log_field`]).
 //!
 //! The envelopes turn that into the targets: classical ROM `t eps + 4 t^2 / 2^384` at `t = 2^64`,
 //! and `[CDHZ25]` QROM `slack (320 (t + k + 1)(t + k) eps + 6380 t^3 / 2^384)` with
@@ -489,7 +490,7 @@ pub fn johnson_list(n: u128, agree: u128, inter: u128) -> Option<Big> {
 /// and (4.5)); otherwise the integer `N` with `eps <= N / q^2`:
 /// `N = l_B q + D^2 + ceil(4 d^2 M^2 D^3 n^2 / (a - B)^2)`, `l_B = floor(n (B - d - 1) / (B^2 - n (d + 1)))`,
 /// `B = ceil((a + ceil(sqrt(d n))) / 2) - 1`. (`max(q, C(n, 2)) = q`: `n <= 2^64`.)
-pub fn level_bound(n: u128, d: u128, a: u128, m: u128, big_d: u128) -> Option<Big> {
+pub fn level_bound(n: u128, d: u128, a: u128, m: u128, big_d: u128, log_field: u64) -> Option<Big> {
     if a > n || n > 1 << 64 {
         return None;
     }
@@ -503,7 +504,7 @@ pub fn level_bound(n: u128, d: u128, a: u128, m: u128, big_d: u128) -> Option<Bi
     let (dd, mm, bd, nn) = (Big::from_u128(d), Big::from_u128(big_m), Big::from_u128(big_d), Big::from_u128(n));
     let gap = Big::from_u128(a - b);
     let interp = Big::from_u128(4).mul(&dd).mul(&dd).mul(&mm).mul(&mm).mul(&bd.pow(3)).mul(&nn).mul(&nn);
-    Some(l_b.mul(&Big::pow2(LOG_FIELD)).add(&bd.mul(&bd)).add(&interp.div_ceil(&gap.mul(&gap))))
+    Some(l_b.mul(&Big::pow2(log_field)).add(&bd.mul(&bd)).add(&interp.div_ceil(&gap.mul(&gap))))
 }
 
 /// The shape the proximity analysis depends on.
@@ -512,6 +513,8 @@ pub struct FoldShape {
     pub word_vars: usize,
     pub log_inv_rate: usize,
     pub final_vars: usize,
+    /// `log2 |E|` of the challenge field the opening runs in (`BinTarget::field_bits`).
+    pub log_field: u64,
 }
 
 impl FoldShape {
@@ -550,6 +553,8 @@ pub struct Proximity {
     pub list: Big,
     /// `sum_j eps_j <= mca / q^2`.
     pub mca: Big,
+    /// `log2 q`, the shape's field.
+    pub log_field: u64,
 }
 
 type ProximityKey = (FoldShape, u32, u32, u32);
@@ -581,9 +586,9 @@ fn proximity_uncached(shape: FoldShape, agreement: u32, m: u32, big_d: u32) -> O
     let mut mca = Big::zero();
     for j in 1..=shape.folds() {
         let (n, d, a) = shape.level(j, c)?;
-        mca = mca.add(&level_bound(n, d, a, m as u128, big_d as u128)?);
+        mca = mca.add(&level_bound(n, d, a, m as u128, big_d as u128, shape.log_field)?);
     }
-    Some(Proximity { agreement, m, big_d, list, mca })
+    Some(Proximity { agreement, m, big_d, list, mca, log_field: shape.log_field })
 }
 
 /// The analysis at `agreement`, with the least feasible `(m, D)` at the smallest level.
@@ -619,27 +624,27 @@ fn least_proximity_uncached(shape: FoldShape) -> Option<Proximity> {
     proximity_at(shape, hi)
 }
 
-/// The round-by-round error: `max(l (K - 1)/q, 319 l/q, 2 l/q, theta^t 2^-credit + mca/q^2)`.
+/// The round-by-round error: `max(l (K - 1)/q, (b - 1) l/q, 2 l/q, theta^t 2^-credit + mca/q^2)`, `q = 2^b`.
 pub fn rbr(p: &Proximity, queries: usize, credit: u32, claims: usize) -> Rat {
-    let q = Big::pow2(LOG_FIELD);
+    let q = Big::pow2(p.log_field);
     let per_q = |x: Big| Rat::new(x, q.clone());
     let batch = per_q(p.list.mul_u128(claims.saturating_sub(1) as u128));
-    let alpha = per_q(p.list.mul_u128(319));
+    let alpha = per_q(p.list.mul_u128((p.log_field - 1) as u128));
     let sumcheck = per_q(p.list.mul_u128(2));
     let query = Rat::new(
         Big::from_u128(p.agreement as u128).pow(queries as u64),
         Big::pow2(AGREEMENT_BITS as u64 * queries as u64 + credit as u64),
     );
-    let mca = Rat::new(p.mca.clone(), Big::pow2(2 * LOG_FIELD));
+    let mca = Rat::new(p.mca.clone(), Big::pow2(2 * p.log_field));
     batch.max(alpha).max(sumcheck.max(query.add(&mca)))
 }
 
 /// The interactive soundness error of one opening of `claims` claims:
-/// `l (K - 1 + 319 + 2 w)/q + mca/q^2 + theta^t 2^-credit`.
+/// `l (K - 1 + (b - 1) + 2 w)/q + mca/q^2 + theta^t 2^-credit`, `q = 2^b`.
 pub fn soundness_error(p: &Proximity, word_vars: usize, queries: usize, credit: u32, claims: usize) -> Rat {
-    let terms = p.list.mul_u128((claims.saturating_sub(1) + 319 + 2 * word_vars) as u128);
-    let field = Rat::new(terms, Big::pow2(LOG_FIELD));
-    let mca = Rat::new(p.mca.clone(), Big::pow2(2 * LOG_FIELD));
+    let terms = p.list.mul_u128((claims.saturating_sub(1) + (p.log_field - 1) as usize + 2 * word_vars) as u128);
+    let field = Rat::new(terms, Big::pow2(p.log_field));
+    let mca = Rat::new(p.mca.clone(), Big::pow2(2 * p.log_field));
     let query = Rat::new(
         Big::from_u128(p.agreement as u128).pow(queries as u64),
         Big::pow2(AGREEMENT_BITS as u64 * queries as u64 + credit as u64),
@@ -767,15 +772,17 @@ pub struct HidingTarget {
     pub classical_bits: u64,
     pub digest_bits: u64,
     pub pow_bits: u32,
+    /// `log2 |E|` of the challenge field.
+    pub field_bits: u64,
 }
 
 /// `Everyday80`: 80 QROM bits at `2^40` queries, 104 classical bits, 256-bit digests, 20 grinding bits.
-pub const EVERYDAY80: HidingTarget = HidingTarget { qrom_bits: 80, log_qrom_queries: 40, classical_bits: 104, digest_bits: 256, pow_bits: 20 };
+pub const EVERYDAY80: HidingTarget = HidingTarget { qrom_bits: 80, log_qrom_queries: 40, classical_bits: 104, digest_bits: 256, pow_bits: 20, field_bits: 320 };
 /// `Standard128`: 128 QROM bits at `2^64` queries, 200 classical bits, 384-bit digests, 20 grinding bits.
-pub const STANDARD128: HidingTarget = HidingTarget { qrom_bits: 128, log_qrom_queries: 64, classical_bits: 200, digest_bits: 384, pow_bits: 20 };
+pub const STANDARD128: HidingTarget = HidingTarget { qrom_bits: 128, log_qrom_queries: 64, classical_bits: 200, digest_bits: 384, pow_bits: 20, field_bits: 320 };
 /// `Qrom148`: 148 QROM bits at `2^64` queries (`+20`-bit union-bound headroom for `<= 2^20`-node
 /// `DagPcd` causal cones), 220 classical bits, 384-bit digests, 20 grinding bits.
-pub const QROM148: HidingTarget = HidingTarget { qrom_bits: 148, log_qrom_queries: 64, classical_bits: 220, digest_bits: 384, pow_bits: 20 };
+pub const QROM148: HidingTarget = HidingTarget { qrom_bits: 148, log_qrom_queries: 64, classical_bits: 220, digest_bits: 384, pow_bits: 20, field_bits: 320 };
 
 /// Security profile selector for hiding binary-slab proofs: maps to [`crate::pcs::BinTarget::Everyday80`]
 /// (`Everyday80`: its own rows at the destination its protocol names, 32-byte digests),
@@ -834,14 +841,14 @@ impl BinZkProfile {
 
 /// The round-by-round error of `queries` queries at the unique-decoding radius of rate
 /// `2^-log_inv_rate` with `credit` grinding bits credited, and the proximity term `2^mca_log / |E|`:
-/// `((2^R + 1) / 2^(R+1))^t 2^-credit + 2^mca_log / 2^320`.
-pub fn hiding_rbr(queries: usize, log_inv_rate: usize, credit: u32, mca_log: u64) -> Rat {
+/// `((2^R + 1) / 2^(R+1))^t 2^-credit + 2^mca_log / 2^log_field`.
+pub fn hiding_rbr(queries: usize, log_inv_rate: usize, credit: u32, mca_log: u64, log_field: u64) -> Rat {
     let r = log_inv_rate as u64;
     let query = Rat::new(
         Big::pow2(r).add(&Big::from_u128(1)).pow(queries as u64),
         Big::pow2((r + 1) * queries as u64 + credit as u64),
     );
-    query.add(&Rat::new(Big::pow2(mca_log), Big::pow2(LOG_FIELD)))
+    query.add(&Rat::new(Big::pow2(mca_log), Big::pow2(log_field)))
 }
 
 /// Whether `queries` queries with `pow_bits` grinding bits meet `target`: the QROM envelope at
@@ -849,8 +856,8 @@ pub fn hiding_rbr(queries: usize, log_inv_rate: usize, credit: u32, mca_log: u64
 /// credited is at most `2^-qrom_bits`, and the classical envelope with all `pow_bits` credited at
 /// most `2^-classical_bits`.
 pub fn hiding_meets(target: &HidingTarget, log_inv_rate: usize, pow_bits: u32, mca_log: u64, rounds: usize, queries: usize) -> bool {
-    let quantum = hiding_rbr(queries, log_inv_rate, pow_bits / 2, mca_log);
-    let classical = hiding_rbr(queries, log_inv_rate, pow_bits, mca_log);
+    let quantum = hiding_rbr(queries, log_inv_rate, pow_bits / 2, mca_log, target.field_bits);
+    let classical = hiding_rbr(queries, log_inv_rate, pow_bits, mca_log, target.field_bits);
     qrom_envelope_at(target.log_qrom_queries, rounds, target.digest_bits, &quantum).le(&Rat::two_neg(target.qrom_bits))
         && classical_envelope_at(target.digest_bits, &classical).le(&Rat::two_neg(target.classical_bits))
 }
@@ -953,7 +960,7 @@ mod tests {
         assert_eq!(johnson_list(n, 567_980, d + 1).and_then(|l| l.to_u128()), Some(6));
         assert_eq!(johnson_list(n, a - 1, d).and_then(|l| l.to_u128()), Some(5));
         // Our `B` (the largest `eta` for this `A`) is `ceil((A + 2^19)/2) - 1 = 550502`.
-        let bound = level_bound(n, d, a, 3, 49).unwrap();
+        let bound = level_bound(n, d, a, 3, 49, LOG_FIELD).unwrap();
         let l_b = johnson_list(n, 550_502, d + 1).unwrap();
         assert!(bound >= l_b.mul(&Big::pow2(LOG_FIELD)));
         // The closed form against the sums it replaces.
@@ -1027,7 +1034,7 @@ mod tests {
     #[test]
     fn least_proximity_is_least_and_inside_johnson() {
         for (w, r, f) in [(14usize, 2usize, 9usize), (18, 3, 10), (20, 3, 10), (24, 4, 11), (16, 1, 8)] {
-            let shape = FoldShape { word_vars: w, log_inv_rate: r, final_vars: f };
+            let shape = FoldShape { word_vars: w, log_inv_rate: r, final_vars: f, log_field: LOG_FIELD };
             let p = least_proximity(shape).unwrap();
             assert!(proximity_at(shape, p.agreement - 1).is_none(), "{shape:?}");
             let theta = p.agreement as f64 / (1u64 << AGREEMENT_BITS) as f64;

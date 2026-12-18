@@ -965,7 +965,7 @@ pub(crate) fn build_stage0_weights(
         .collect();
 
     // Split optional `WordClaim` by row index `u = idx >> m`.
-    let mut row_word_duals: Vec<Option<WordDual>> = (0..total_rows).map(|_| None).collect();
+    let mut row_word_duals: Vec<Option<WordDual<BinExt>>> = (0..total_rows).map(|_| None).collect();
     if let Some((wc, cur_eta)) = words {
         let mut by_row: Vec<Vec<(usize, BinExt)>> = vec![Vec::new(); total_rows];
         let col_mask = rw - 1;

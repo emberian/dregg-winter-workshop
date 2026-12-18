@@ -13,7 +13,7 @@
 use dsig_field::keccak::{Digest, Digest32, State};
 use dsig_field::{Duplex, WordChannel};
 
-use crate::ext::BinExt;
+use crate::ext::{BinExt, ChallengeField};
 use crate::gf64::GF2_64;
 use crate::merkle::BinDigest;
 
@@ -112,9 +112,9 @@ impl BinTranscript {
         }
     }
 
-    /// `GF(2^320)` elements, five words each, `c0` first.
+    /// Challenge-field elements, [`ChallengeField::WORDS`] words each, `c0` first.
     #[inline]
-    pub fn absorb_ext(&mut self, label: &[u8], values: &[BinExt]) {
+    pub fn absorb_ext<E: ChallengeField>(&mut self, label: &[u8], values: &[E]) {
         WordChannel::absorb_field(self, label, values);
     }
 
@@ -249,6 +249,17 @@ impl BinTranscript {
     #[inline]
     pub fn challenge_exts(&mut self, count: usize) -> Vec<BinExt> {
         (0..count).map(|_| self.challenge_ext()).collect()
+    }
+
+    /// A uniform element of the challenge field `E`: [`ChallengeField::WORDS`] drawn words, `c0` first.
+    #[inline]
+    pub fn challenge_field<E: ChallengeField>(&mut self) -> E {
+        WordChannel::challenge(self)
+    }
+
+    #[inline]
+    pub fn challenge_fields<E: ChallengeField>(&mut self, count: usize) -> Vec<E> {
+        (0..count).map(|_| self.challenge_field()).collect()
     }
 
     /// A uniform index in `[0, 2^bits)`: the low bits of one drawn word.

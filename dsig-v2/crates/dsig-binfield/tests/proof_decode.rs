@@ -15,7 +15,7 @@ fn truncated_opening_counts_are_rejected_before_reservation() {
         bytes.extend_from_slice(&(1u64 << 20).to_le_bytes());
         bytes.resize(1024, 0);
         dsig_field::memstat::phase("before");
-        assert!(BinPcsProof::from_bytes(&bytes, dsig_binfield::merkle::DigestWidth::W48).is_none());
+        assert!(BinPcsProof::<dsig_binfield::BinExt>::from_bytes(&bytes, dsig_binfield::merkle::DigestWidth::W48).is_none());
         dsig_field::memstat::phase("after");
         if dsig_field::memstat::ENABLED {
             let phases = dsig_field::memstat::take();

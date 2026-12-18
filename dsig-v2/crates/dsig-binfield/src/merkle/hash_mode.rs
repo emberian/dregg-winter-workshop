@@ -226,10 +226,10 @@ impl BinMerkleHash {
     }
 
     /// Hash consecutive BinExt fibers into the leaf half of a tree buffer.
-    pub fn hash_leaves_ext_into(
+    pub fn hash_leaves_ext_into<E: ChallengeField>(
         self,
         tree: u64,
-        values: &[BinExt],
+        values: &[E],
         width: usize,
         out: &mut [BinDigest],
     ) {
@@ -245,7 +245,7 @@ impl BinMerkleHash {
     }
 
     /// Build a tree over consecutive BinExt fibers.
-    pub fn tree_of_ext_fibers(self, tree: u64, values: &[BinExt], width: usize) -> BinMerkleTree {
+    pub fn tree_of_ext_fibers<E: ChallengeField>(self, tree: u64, values: &[E], width: usize) -> BinMerkleTree {
         self.tree_of_fibers(tree, values, width, |out| self.hash_leaves_ext_into(tree, values, width, out))
     }
 
