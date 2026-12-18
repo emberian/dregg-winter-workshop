@@ -104,12 +104,13 @@ fn tx15_frames_prove_as_one_batch() {
         verify_slab_circuit_batch(&items, BinZkProfile::Everyday80, &proof).expect("verify");
         let verify_time = t.elapsed();
 
-        // The proof is for these public words: another first public word of the last member is
-        // refused.
-        let mut other = members[n - 1].pub_io.clone();
+        // The proof is for these public words: another first public word of the last member that
+        // has public words is refused (a frame may publish none).
+        let last = (0..n).rev().find(|&j| !members[j].pub_io.is_empty()).expect("a member with public words");
+        let mut other = members[last].pub_io.clone();
         other[0] ^= 1;
         let mut changed = items.clone();
-        changed[n - 1].pub_io = &other;
+        changed[last].pub_io = &other;
         assert!(verify_slab_circuit_batch(&changed, BinZkProfile::Everyday80, &proof).is_err());
 
         let rows: usize = members.iter().map(|f| f.circuit.word_system().num_rows()).sum();
