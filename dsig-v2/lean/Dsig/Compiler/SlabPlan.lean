@@ -25,13 +25,16 @@ proof is a function of (initial abstract state, plan), and soundness holds for e
   `Tier.sum` puts two tiers over one interface into one plan, so a region one tier cannot
   produce (a lifter that refuses a stretch) is produced by the other (one-instruction templates
   that never refuse), at the cost of that stretch's instances and never of the run.
-* **The plan's key.** `planKey lib insts` is the plan's one key, with no public words. Each
-  instance's template sits in its own slot of words, except that an input port linked to an
-  earlier output is renamed onto that output's word: a link is the renaming, not a row. A slot
-  holds only the template's words that are not renamed, in order, and the next slot starts after
-  them, so a linked word is committed once and the key's words have no holes. An input linked to a constant, and each pin, is one row. The
-  key is `none` when a template is missing or not flat, a link count is not the template's input
-  count, a link names an instance that is not earlier or an output it does not have, or a pin
+* **The plan's key.** `planKey lib insts` is the plan's one key, with no public words. Its first
+  words are a pool of the plan's distinct input constants (`constPool`), one row per pool word
+  fixing its constant. Each instance's template then sits in its own slot of words, except that
+  every input port is renamed onto the word its link names: an earlier instance's output word,
+  or the pool word of its constant. A link is the renaming, not a row. A slot holds only the
+  template's words that are not renamed, in order, and the next slot starts after them, so a
+  linked word and a constant are each committed once and the key's words have no holes. Each pin
+  is one row on an output word. The key is `none` when a template is missing or not flat, a link
+  count is not the template's input count, a link names an instance that is not earlier or an
+  output it does not have, two input ports on one word are linked to different words, or a pin
   names an output the template does not have. `planKey` is total and canonical: its arguments
   are the library and the instances, it takes no advice, and two receivers compute the same
   key. `planKey_sat`: any witness of the key makes every instance hold of the outputs it reads
@@ -279,111 +282,130 @@ theorem eqConst_sat (x : Nat) (c : Word) (w : Nat → Word) : (eqConst x c).Sat 
     subst h
     simp
 
-/-- One instance placed in the plan: its template, the template's words its slot holds (slot word
-`r` holds word `free[r]`), the map from the template's words to the plan's, the plan words of
-its outputs, and the rows the plan adds for it (constant inputs and pins). -/
-structure Slot where
-  tm : Tmpl
-  free : List Nat
-  ρ : Nat → Nat
-  outs : List Nat
-  rows : List SlabAndRow
-
-/-- The plan word a link names, from the output words of the earlier instances (`none` for a
-constant, or for an output no earlier instance has). -/
-def linkTarget (prev : List (List Nat)) : AVal → Option Nat
-  | .const _ => none
-  | .out j q => (prev[j]?).bind (·[q]?)
-
-/-- A linked input port sits on the word its link names. -/
-def portOk (ρ : Nat → Nat) (prev : List (List Nat)) (port : Nat) : AVal → Bool
-  | .const _ => true
-  | .out j q =>
-    match (prev[j]?).bind (·[q]?) with
-    | some x => ρ port == x
-    | none => false
-
 /-- The first position of `x` in a list. -/
 def posOf {α : Type} [DecidableEq α] (x : α) : List α → Option Nat
   | [] => none
   | y :: ys => if y = x then some 0 else (posOf x ys).map (· + 1)
 
-/-- The plan word an input port's word is renamed onto, if the port is linked to an earlier
-output. -/
+theorem posOf_spec {α : Type} [DecidableEq α] (x : α) :
+    ∀ (l : List α) (p : Nat), posOf x l = some p → ∃ h : p < l.length, l[p] = x
+  | [], _, h => by cases h
+  | y :: ys, p, h => by
+    simp only [posOf] at h
+    split at h
+    · next hy =>
+      cases h
+      exact ⟨by simp, hy⟩
+    · obtain ⟨p', hp', rfl⟩ := Option.map_eq_some_iff.1 h
+      obtain ⟨hl, he⟩ := posOf_spec x ys p' hp'
+      exact ⟨by simpa using hl, by simpa using he⟩
+
+/-- The constants the plan's inputs are linked to, each once, in order of first use. -/
+def constPool {T : Type} (insts : List (Inst T)) : List Word :=
+  insts.foldl (fun acc i => i.links.foldl (fun acc l =>
+    match l with
+    | .const c => if c ∈ acc then acc else acc ++ [c]
+    | .out _ _ => acc) acc) []
+
+/-- One row per pool word: word `p` holds the pool's constant `p`. -/
+def poolRows (pool : List Word) : List SlabAndRow :=
+  (List.range pool.length).map fun p => eqConst p (pool.getD p 0)
+
+/-- One instance placed in the plan: its template, where its slot starts, the template's words
+the slot holds (slot word `base + r` holds word `free[r]`), the map from the template's words to
+the plan's, the plan words of its outputs, and the rows of its pins. -/
+structure Slot where
+  tm : Tmpl
+  base : Nat
+  free : List Nat
+  ρ : Nat → Nat
+  outs : List Nat
+  rows : List SlabAndRow
+
+/-- The plan word a link names: the pool word of a constant, or output word `q` of an earlier
+instance `j` (`none` for an output no earlier instance has). -/
+def linkTarget (pool : List Word) (prev : List (List Nat)) : AVal → Option Nat
+  | .const c => posOf c pool
+  | .out j q => (prev[j]?).bind (·[q]?)
+
+/-- The plan word an input port's word is renamed onto. -/
 def aliasOf (ins : List Nat) (al : List (Option Nat)) (i : Nat) : Option Nat :=
   match (ins.zip al).find? (fun pa => pa.1 == i && pa.2.isSome) with
   | some (_, some x) => some x
   | _ => none
 
-/-- The words of a template of `n` words that its slot holds: those not renamed onto an earlier
-output, in order. -/
+/-- The words of a template of `n` words that its slot holds: those not renamed, in order. -/
 def slotFree (n : Nat) (ins : List Nat) (al : List (Option Nat)) : List Nat :=
   (List.range n).filter fun x => (aliasOf ins al x).isNone
 
-/-- The word map of an instance whose slot starts at `base`: an input port linked to an earlier
-output is that output's word; every other word is `base` plus its rank among the slot's words,
-so the slots have no holes. -/
+/-- The word map of an instance whose slot starts at `base`: an input port is the word its link
+names; every other word is `base` plus its rank among the slot's words, so the slots have no
+holes. -/
 def slotMap (base : Nat) (ins : List Nat) (al : List (Option Nat)) (free : List Nat) (i : Nat) :
     Nat :=
   match aliasOf ins al i with
   | some x => x
   | none => base + (posOf i free).getD free.length
 
-/-- One row `word = c` per input port linked to a constant. -/
-def linkRows (ρ : Nat → Nat) (ins : List Nat) (links : List AVal) : List SlabAndRow :=
-  (ins.zip links).flatMap fun pl =>
-    match pl.2 with
-    | .const c => [eqConst (ρ pl.1) c]
-    | .out _ _ => []
+/-- The template's input ports. -/
+def Tmpl.ins (t : Tmpl) : List Nat := t.key.base.pubIoWords.take t.nin
+
+/-- The template's output ports. -/
+def Tmpl.outPorts (t : Tmpl) : List Nat := t.key.base.pubIoWords.drop t.nin
+
+/-- The slot of template `tm` at `base` with links `links`, before its checks. -/
+def mkSlot (pool : List Word) (base : Nat) (prev : List (List Nat)) (tm : Tmpl) (links : List AVal)
+    (pins : List (Nat × Word)) : Slot :=
+  let al := links.map (linkTarget pool prev)
+  let free := slotFree tm.key.base.numWords tm.ins al
+  let ρ := slotMap base tm.ins al free
+  let outs := tm.outPorts.map ρ
+  ⟨tm, base, free, ρ, outs, pins.map fun pn => eqConst (outs.getD pn.1 0) pn.2⟩
 
 /-- Place one instance at `base`, after instances whose outputs are `prev`. `none` when its
 template is missing or not flat, its link count is not the template's input count, a link names
-an instance that is not earlier or an output it does not have, or a pin names an output it does
-not have. -/
-def placeOne {T : Type} (lib : T → Option Tmpl) (base : Nat) (prev : List (List Nat)) (i : Inst T) :
-    Option Slot :=
+a constant not in the pool, an instance that is not earlier or an output it does not have, two
+input ports on one word are linked to different words, or a pin names an output the template
+does not have. -/
+def placeOne {T : Type} (lib : T → Option Tmpl) (pool : List Word) (base : Nat)
+    (prev : List (List Nat)) (i : Inst T) : Option Slot :=
   match lib i.tmpl with
   | none => none
   | some tm =>
     if flatKey tm.key && i.links.length == tm.nin && decide (tm.nin ≤ tm.key.base.pubIoWords.length) &&
-        ((tm.key.base.pubIoWords.take tm.nin).zip i.links).all (fun pl =>
-          portOk (slotMap base (tm.key.base.pubIoWords.take tm.nin) (i.links.map (linkTarget prev))
-            (slotFree tm.key.base.numWords (tm.key.base.pubIoWords.take tm.nin)
-              (i.links.map (linkTarget prev))))
-            prev pl.1 pl.2) &&
+        (tm.ins.zip i.links).all (fun pl =>
+          linkTarget pool prev pl.2 == some ((mkSlot pool base prev tm i.links i.pins).ρ pl.1)) &&
         i.pins.all (fun pn => decide (pn.1 < tm.key.base.pubIoWords.length - tm.nin))
-    then
-      let free := slotFree tm.key.base.numWords (tm.key.base.pubIoWords.take tm.nin)
-        (i.links.map (linkTarget prev))
-      let ρ := slotMap base (tm.key.base.pubIoWords.take tm.nin) (i.links.map (linkTarget prev)) free
-      let outs := (tm.key.base.pubIoWords.drop tm.nin).map ρ
-      some ⟨tm, free, ρ, outs, linkRows ρ (tm.key.base.pubIoWords.take tm.nin) i.links ++
-        i.pins.map fun pn => eqConst (outs.getD pn.1 0) pn.2⟩
-    else none
+    then some (mkSlot pool base prev tm i.links i.pins) else none
 
-/-- Place every instance, each slot after the previous one's. -/
-def place {T : Type} (lib : T → Option Tmpl) : Nat → List (List Nat) → List (Inst T) → Option (List Slot)
+/-- Place every instance, each slot right after the previous one's. -/
+def place {T : Type} (lib : T → Option Tmpl) (pool : List Word) :
+    Nat → List (List Nat) → List (Inst T) → Option (List Slot)
   | _, _, [] => some []
   | base, prev, i :: rest =>
-    match placeOne lib base prev i with
+    match placeOne lib pool base prev i with
     | none => none
     | some s =>
-      match place lib (base + s.free.length) (prev ++ [s.outs]) rest with
+      match place lib pool (base + s.free.length) (prev ++ [s.outs]) rest with
       | none => none
       | some ss => some (s :: ss)
 
-/-- The key of placed instances: every template's rows, multiplication rows and calls through its
-word map, and the rows of constant inputs and pins. No public words. -/
-def slotsKey (ss : List Slot) : Key :=
-  ⟨{ numWords := (ss.map fun s => s.free.length).sum
+/-- The key of placed instances: the pool's rows, then every template's rows, multiplication rows
+and calls through its word map, and the rows of its pins. No public words. -/
+def slotsKey (pool : List Word) (ss : List Slot) : Key :=
+  ⟨{ numWords := pool.length + (ss.map fun s => s.free.length).sum
      pubIoWords := []
-     andRows := ss.flatMap fun s => s.tm.key.base.andRows.map (renRow s.ρ) ++ s.rows
+     andRows := poolRows pool ++ ss.flatMap fun s => s.tm.key.base.andRows.map (renRow s.ρ) ++ s.rows
      mulRows := ss.flatMap fun s => s.tm.key.base.mulRows.map (renMul s.ρ) },
    ss.flatMap fun s => s.tm.key.calls.map (renForm s.ρ)⟩
 
+/-- The slots of a plan: the constant pool's words first, then the instances' slots. -/
+def planSlots {T : Type} (lib : T → Option Tmpl) (insts : List (Inst T)) : Option (List Slot) :=
+  place lib (constPool insts) (constPool insts).length [] insts
+
 /-- **The plan's one key.** A function of the template library and the instances alone. -/
 def planKey {T : Type} (lib : T → Option Tmpl) (insts : List (Inst T)) : Option Key :=
-  (place lib 0 [] insts).map slotsKey
+  (planSlots lib insts).map (slotsKey (constPool insts))
 
 /-- The plan word of output `q` of instance `k`. -/
 def outWord (ss : List Slot) (k q : Nat) : Nat :=
@@ -394,19 +416,17 @@ def outWord (ss : List Slot) (k q : Nat) : Nat :=
 /-- Every instance's output words, read in a witness of the plan's key. -/
 def planOuts {T : Type} (lib : T → Option Tmpl) (insts : List (Inst T)) (w : Nat → Word) : Outs :=
   fun k q =>
-    match place lib 0 [] insts with
+    match planSlots lib insts with
     | some ss => w (outWord ss k q)
     | none => 0
 
-theorem placeOne_spec {T : Type} {lib : T → Option Tmpl} {base : Nat} {prev : List (List Nat)}
-    {i : Inst T} {s : Slot} (h : placeOne lib base prev i = some s) :
-    lib i.tmpl = some s.tm ∧ flatKey s.tm.key = true ∧ i.links.length = s.tm.nin ∧
+theorem placeOne_spec {T : Type} {lib : T → Option Tmpl} {pool : List Word} {base : Nat}
+    {prev : List (List Nat)} {i : Inst T} {s : Slot} (h : placeOne lib pool base prev i = some s) :
+    lib i.tmpl = some s.tm ∧ s = mkSlot pool base prev s.tm i.links i.pins ∧
+      flatKey s.tm.key = true ∧ i.links.length = s.tm.nin ∧
       s.tm.nin ≤ s.tm.key.base.pubIoWords.length ∧
-      s.outs = (s.tm.key.base.pubIoWords.drop s.tm.nin).map s.ρ ∧
-      (∀ pl ∈ (s.tm.key.base.pubIoWords.take s.tm.nin).zip i.links,
-        portOk s.ρ prev pl.1 pl.2 = true) ∧
-      s.rows = linkRows s.ρ (s.tm.key.base.pubIoWords.take s.tm.nin) i.links ++
-        i.pins.map (fun pn => eqConst (s.outs.getD pn.1 0) pn.2) := by
+      (∀ pl ∈ s.tm.ins.zip i.links, linkTarget pool prev pl.2 = some (s.ρ pl.1)) ∧
+      (∀ pn ∈ i.pins, pn.1 < s.tm.key.base.pubIoWords.length - s.tm.nin) := by
   unfold placeOne at h
   split at h
   · cases h
@@ -414,16 +434,20 @@ theorem placeOne_spec {T : Type} {lib : T → Option Tmpl} {base : Nat} {prev : 
     split at h
     · next hc =>
       simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq, List.all_eq_true] at hc
-      obtain ⟨⟨⟨⟨hf, hl⟩, hn⟩, hp⟩, _⟩ := hc
+      obtain ⟨⟨⟨⟨hf, hl⟩, hn⟩, hp⟩, hpin⟩ := hc
       cases h
-      exact ⟨htm, hf, hl, hn, rfl, hp, rfl⟩
+      exact ⟨htm, rfl, hf, hl, hn, hp, hpin⟩
     · cases h
 
-theorem place_spec {T : Type} (lib : T → Option Tmpl) :
+@[simp] theorem mkSlot_tm (pool : List Word) (base : Nat) (prev : List (List Nat)) (tm : Tmpl)
+    (links : List AVal) (pins : List (Nat × Word)) : (mkSlot pool base prev tm links pins).tm = tm :=
+  rfl
+
+theorem place_spec {T : Type} (lib : T → Option Tmpl) (pool : List Word) :
     ∀ (insts : List (Inst T)) (base : Nat) (prev : List (List Nat)) (ss : List Slot),
-      place lib base prev insts = some ss → ss.length = insts.length ∧
+      place lib pool base prev insts = some ss → ss.length = insts.length ∧
         ∀ k (h₁ : k < insts.length) (h₂ : k < ss.length),
-          ∃ b, placeOne lib b (prev ++ (ss.take k).map Slot.outs) insts[k] = some ss[k]
+          ∃ b, placeOne lib pool b (prev ++ (ss.take k).map Slot.outs) insts[k] = some ss[k]
   | [], _, _, ss, h => by
     simp only [place, Option.some.injEq] at h
     subst h
@@ -438,7 +462,7 @@ theorem place_spec {T : Type} (lib : T → Option Tmpl) :
       · next ss' hss =>
         simp only [Option.some.injEq] at h
         subst h
-        obtain ⟨hlen, hall⟩ := place_spec lib rest _ _ ss' hss
+        obtain ⟨hlen, hall⟩ := place_spec lib pool rest _ _ ss' hss
         refine ⟨by simp [hlen], fun k h₁ h₂ => ?_⟩
         cases k with
         | zero => exact ⟨base, by simpa using hs⟩
@@ -447,34 +471,38 @@ theorem place_spec {T : Type} (lib : T → Option Tmpl) :
           exact ⟨b, by simpa using hb⟩
 
 /-- Instance `k`'s statement holds of the plan's witness, given the plan's key holds of it. -/
-theorem slot_ok {T : Type} (R : Rels) (lib : T → Option Tmpl) (ss : List Slot) (w : Nat → Word)
-    (hK : (slotsKey ss).Sat R [] w) (k : Nat) (hk : k < ss.length) (i : Inst T) (b : Nat)
-    (hp : placeOne lib b ((ss.take k).map Slot.outs) i = some ss[k]) :
+theorem slot_ok {T : Type} (R : Rels) (lib : T → Option Tmpl) (pool : List Word) (ss : List Slot)
+    (w : Nat → Word) (hK : (slotsKey pool ss).Sat R [] w) (k : Nat) (hk : k < ss.length)
+    (i : Inst T) (b : Nat) (hp : placeOne lib pool b ((ss.take k).map Slot.outs) i = some ss[k]) :
     i.Ok (libRel R lib) (fun j q => w (outWord ss j q)) k := by
   generalize hsdef : ss[k] = s at hp
-  obtain ⟨htm, hflat, hl, hn, houts, hport, hrows⟩ := placeOne_spec hp
+  obtain ⟨htm, hs, hflat, hl, hn, hport, _⟩ := placeOne_spec hp
   obtain ⟨⟨_, _, hand, hmul, _⟩, hcalls⟩ := hK
   have hsmem : s ∈ ss := hsdef ▸ List.getElem_mem hk
+  have hand' : ∀ r ∈ poolRows pool ++ ss.flatMap (fun s => s.tm.key.base.andRows.map (renRow s.ρ) ++ s.rows),
+      r.Sat w := fun r hr => hand r (by
+        simpa only [slotsKey, SlabCircuit.allAndRows, List.flatMap_nil, List.nil_append] using hr)
   have hrow : ∀ r ∈ s.rows, r.Sat w := fun r hr =>
-    hand r (by
-      simp only [slotsKey, SlabCircuit.allAndRows, List.flatMap_nil, List.nil_append]
-      exact List.mem_flatMap.2 ⟨s, hsmem, List.mem_append_right _ hr⟩)
+    hand' r (List.mem_append_right _ (List.mem_flatMap.2 ⟨s, hsmem, List.mem_append_right _ hr⟩))
   have hout : ∀ q, outWord ss k q = s.outs.getD q 0 := by
     intro q
     simp [outWord, ← hsdef, List.getElem?_eq_getElem hk]
+  have houts : s.outs = s.tm.outPorts.map s.ρ := by rw [hs]; rfl
+  have hrows : s.rows = i.pins.map (fun pn => eqConst (s.outs.getD pn.1 0) pn.2) := by
+    rw [hs]; rfl
   simp only [flatKey, Bool.and_eq_true, List.isEmpty_iff] at hflat
   obtain ⟨⟨hblk, _⟩, hreads⟩ := hflat
   refine ⟨⟨s.tm, htm, ?_⟩, ?_⟩
   · -- the template's witness is `w` through the word map
-    have hins : (s.tm.key.base.pubIoWords.take s.tm.nin).map (fun x => w (s.ρ x)) =
+    have hins : s.tm.ins.map (fun x => w (s.ρ x)) =
         i.links.map (AVal.eval fun j q => w (outWord ss j q)) := by
       apply List.ext_getElem
-      · simp [hl, Nat.min_eq_left hn]
+      · simp [hl, Tmpl.ins, Nat.min_eq_left hn]
       · intro p h₁ h₂
         simp only [List.getElem_map]
-        have hp1 : p < (s.tm.key.base.pubIoWords.take s.tm.nin).length := by simpa using h₁
+        have hp1 : p < s.tm.ins.length := by simpa using h₁
         have hp2 : p < i.links.length := by simpa using h₂
-        have hz : p < ((s.tm.key.base.pubIoWords.take s.tm.nin).zip i.links).length := by
+        have hz : p < (s.tm.ins.zip i.links).length := by
           rw [List.length_zip]; exact Nat.lt_min.2 ⟨hp1, hp2⟩
         have hmem := List.getElem_mem hz
         rw [List.getElem_zip] at hmem
@@ -482,32 +510,27 @@ theorem slot_ok {T : Type} (R : Rels) (lib : T → Option Tmpl) (ss : List Slot)
         generalize hlp : i.links[p] = l at hok hmem
         cases l with
         | const c =>
-          have := hrow (eqConst (s.ρ (s.tm.key.base.pubIoWords.take s.tm.nin)[p]) c) (by
-            rw [hrows]
-            refine List.mem_append_left _ (List.mem_flatMap.2 ⟨_, hmem, ?_⟩)
-            simp)
-          exact (eqConst_sat _ _ _).1 this
+          obtain ⟨hlt, hc⟩ := posOf_spec c pool _ hok
+          have := hand' (eqConst (s.ρ s.tm.ins[p]) (pool.getD (s.ρ s.tm.ins[p]) 0))
+            (List.mem_append_left _ (List.mem_map.2 ⟨_, List.mem_range.2 hlt, rfl⟩))
+          rw [eqConst_sat, List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hlt] at this
+          simpa [AVal.eval, hc] using this
         | out j q =>
-          simp only [portOk] at hok
-          split at hok
-          · next x hx =>
-            have hx' : s.ρ (s.tm.key.base.pubIoWords.take s.tm.nin)[p] = x := by simpa using hok
-            obtain ⟨o, ho, hoq⟩ := Option.bind_eq_some_iff.1 hx
-            simp only [List.getElem?_map, List.getElem?_take, Option.map_eq_some_iff] at ho
-            split at ho
-            · next hjk =>
-              obtain ⟨t, ht, rfl⟩ := ho
-              simp only [AVal.eval, outWord, ht, hx']
-              simp [List.getD_eq_getElem?_getD, hoq]
-            · simp at ho
-          · cases hok
-    have houts' : (s.tm.key.base.pubIoWords.drop s.tm.nin).map (fun x => w (s.ρ x)) =
+          obtain ⟨o, ho, hoq⟩ := Option.bind_eq_some_iff.1 hok
+          simp only [List.getElem?_map, List.getElem?_take, Option.map_eq_some_iff] at ho
+          split at ho
+          · next hjk =>
+            obtain ⟨t, ht, rfl⟩ := ho
+            simp only [AVal.eval, outWord, ht]
+            simp [List.getD_eq_getElem?_getD, hoq]
+          · simp at ho
+    have houts' : s.tm.outPorts.map (fun x => w (s.ρ x)) =
         (List.range (s.tm.key.base.pubIoWords.length - s.tm.nin)).map fun q => w (outWord ss k q) := by
       apply List.ext_getElem
-      · simp
+      · simp [Tmpl.outPorts]
       · intro q h₁ h₂
         simp only [List.getElem_map, List.getElem_range, hout, houts]
-        have hq : q < ((s.tm.key.base.pubIoWords.drop s.tm.nin).map s.ρ).length := by simpa using h₁
+        have hq : q < (s.tm.outPorts.map s.ρ).length := by simpa using h₁
         rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hq]
         simp
     refine ⟨fun x => w (s.ρ x), ⟨⟨?_, ?_, ?_, ?_, ?_⟩, ?_⟩⟩
@@ -517,7 +540,7 @@ theorem slot_ok {T : Type} (R : Rels) (lib : T → Option Tmpl) (ss : List Slot)
       have hpub : (i.links.map (AVal.eval fun j q => w (outWord ss j q)) ++
           (List.range (s.tm.key.base.pubIoWords.length - s.tm.nin)).map fun q => w (outWord ss k q)) =
           s.tm.key.base.pubIoWords.map fun x => w (s.ρ x) := by
-        rw [← hins, ← houts', ← List.map_append, List.take_append_drop]
+        rw [← hins, ← houts', ← List.map_append, Tmpl.ins, Tmpl.outPorts, List.take_append_drop]
       have key : ∀ (L : List Word), L = s.tm.key.base.pubIoWords.map (fun x => w (s.ρ x)) →
           ∀ (m : Nat) (hm : m < L.length) (hmw : m < s.tm.key.base.pubIoWords.length),
             w (s.ρ s.tm.key.base.pubIoWords[m]) = L[m] := by
@@ -526,9 +549,8 @@ theorem slot_ok {T : Type} (R : Rels) (lib : T → Option Tmpl) (ss : List Slot)
       exact key _ hpub m hm hmw
     · intro r hr
       have hr' : r ∈ s.tm.key.base.andRows := by simpa [SlabCircuit.allAndRows, hblk] using hr
-      exact (renRow_sat s.ρ r w).1 (hand _ (by
-        simp only [slotsKey, SlabCircuit.allAndRows, List.flatMap_nil, List.nil_append]
-        exact List.mem_flatMap.2 ⟨s, hsmem, List.mem_append_left _ (List.mem_map.2 ⟨r, hr', rfl⟩)⟩))
+      exact (renRow_sat s.ρ r w).1 (hand' _ (List.mem_append_right _
+        (List.mem_flatMap.2 ⟨s, hsmem, List.mem_append_left _ (List.mem_map.2 ⟨r, hr', rfl⟩)⟩)))
     · intro r hr
       exact (renMul_sat s.ρ r w).1 (hmul _ (List.mem_flatMap.2 ⟨s, hsmem, List.mem_map.2 ⟨r, hr, rfl⟩⟩))
     · intro rd hrd
@@ -538,7 +560,7 @@ theorem slot_ok {T : Type} (R : Rels) (lib : T → Option Tmpl) (ss : List Slot)
   · intro pn hpn
     have := hrow (eqConst (s.outs.getD pn.1 0) pn.2) (by
       rw [hrows]
-      exact List.mem_append_right _ (List.mem_map.2 ⟨pn, hpn, rfl⟩))
+      exact List.mem_map.2 ⟨pn, hpn, rfl⟩)
     show w (outWord ss k pn.1) = pn.2
     rw [hout]
     exact (eqConst_sat _ _ _).1 this
@@ -557,10 +579,10 @@ theorem planKey_sat {T : Type} (R : Rels) (lib : T → Option Tmpl) (insts : Lis
     funext j q
     simp [planOuts, hss]
   rw [hW]
-  obtain ⟨hlen, hall⟩ := place_spec lib insts 0 [] ss hss
+  obtain ⟨hlen, hall⟩ := place_spec lib _ insts _ [] ss hss
   intro k hk
   obtain ⟨b, hb⟩ := hall k hk (hlen ▸ hk)
-  exact slot_ok R lib ss w hs k (hlen ▸ hk) _ b (by simpa using hb)
+  exact slot_ok R lib _ ss w hs k (hlen ▸ hk) _ b (by simpa using hb)
 
 theorem planKey_pub {T : Type} {lib : T → Option Tmpl} {insts : List (Inst T)} {K : Key}
     (h : planKey lib insts = some K) : K.base.pubIoWords = [] := by
@@ -708,8 +730,8 @@ def insts : List (Inst (Unit ⊕ Unit)) :=
 
 example (R : Rels) : (tierSum R).expand code.1 0 code.2 = some (.out 2 0, insts) := rfl
 
-/-- The plan's witness: instance 0 on words 0-1, instance 1's output on word 2 with its input
-the word 1, instance 2's output on word 3 with its input the word 2. -/
+/-- The plan's witness: the pool word 0 holds the constant 7 and is instance 0's input; the
+outputs of instances 0, 1 and 2 are words 1, 2 and 3, each the next instance's input. -/
 def wit (i : Nat) : Word :=
   [7, 7 ^^^ c₁, 7 ^^^ c₁ ^^^ c₂, 7 ^^^ c₁ ^^^ c₂ ^^^ c₁].getD i 0
 
@@ -748,9 +770,9 @@ example (R : Rels) : (canon R).spec code [] := by
   rw [show (tierSum R).expand code.1 0 code.2 = some (.out 2 0, insts) from rfl]
   decide
 
-/-- The key has the three templates' rows and the constant input's row and nothing else, and four
-words: a linked input is the earlier output's word itself, with no row copying it and no word
-left for it in its slot. -/
+/-- The key has the pool's row and the three templates' rows and nothing else, and four words: a
+linked input is the earlier output's word or the pool word itself, with no row copying it and no
+word left for it in its slot. -/
 example : key.base.andRows.length = 4 ∧ key.base.numWords = 4 := by decide
 
 /-- A witness whose word 2 is not word 1 XOR `c₂` (instance 1 does not step) does not satisfy
@@ -761,10 +783,16 @@ example : rowsOnly key (fun i => if i = 2 then 0 else wit i) = false := by decid
 example : planKey libSum [⟨.inl (), [.out 1 0], []⟩, ⟨.inl (), [.const 3], []⟩] = none := by decide
 
 /-- A pin on an output the template does not have has no key; one on its output gives
-the key three rows: the template's, the constant input's and the pin's. -/
+the key three rows: the pool's, the template's and the pin's. -/
 example : planKey libSum [⟨.inl (), [.const 3], [(1, 3 ^^^ c₁)]⟩] = none := by decide
 example : ((planKey libSum [⟨.inl (), [.const 3], [(0, 3 ^^^ c₁)]⟩]).map
     fun k => k.base.andRows.length) = some 3 := by decide
+
+/-- Three instances reading the constant 3 share its one pool word: one pool word and three
+output words. -/
+example : ((planKey libSum [⟨.inl (), [.const 3], []⟩, ⟨.inr (), [.const 3], []⟩,
+    ⟨.inl (), [.const 3], []⟩]).map fun k => (k.base.numWords, k.base.andRows.length)) =
+    some (4, 4) := by decide
 
 end Small
 
