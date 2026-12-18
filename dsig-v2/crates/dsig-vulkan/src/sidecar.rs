@@ -41,6 +41,9 @@ struct FieldKernels {
     gkr_eval: Kernel,
     ecfft_points: Kernel,
     ecfft_psi: Kernel,
+    tile: Kernel,
+    /// Base elements of one shared-memory tile of `tile`.
+    tile_elems: usize,
     /// `a + b` on the host (the GKR's partial sums).
     add: fn(&[u64], &[u64]) -> Result<Vec<u64>, Error>,
 }
@@ -60,6 +63,8 @@ fn kernels_for(field: &DeviceField) -> Result<FieldKernels, Error> {
             gkr_eval: Kernel::SidecarGkrEvalFp25519,
             ecfft_points: Kernel::SidecarEcfftPointsFp25519,
             ecfft_psi: Kernel::SidecarEcfftPsiFp25519,
+            tile: Kernel::SidecarEcfftTileFp25519,
+            tile_elems: 1024,
             add: add_words::<dsig_sidecar::fields::Fp25519>,
         });
     }
@@ -83,6 +88,8 @@ fn kernels_for(field: &DeviceField) -> Result<FieldKernels, Error> {
             gkr_eval: Kernel::SidecarGkrEvalBls381,
             ecfft_points: Kernel::SidecarEcfftPointsBls381,
             ecfft_psi: Kernel::SidecarEcfftPsiBls381,
+            tile: Kernel::SidecarEcfftTileBls381,
+            tile_elems: 512,
             add: add_words::<dsig_sidecar::fields::FpBls381>,
         });
     }
@@ -132,20 +139,39 @@ fn groups(dev: &Device, threads: usize) -> Result<u32, Error> {
 /// Elements of one `psi` dispatch of the device domain build, log2 (its scratch).
 const PSI_SLICE_LOG: usize = 22;
 
-/// A domain's twiddles in VRAM, one buffer per layer.
+/// A domain's twiddles in VRAM: layer 0's table in one buffer, layers `1 ..` packed in a
+/// second at [`layer_offset`] (each at most 2^(n-1) elements: 1 GiB at 2^26 and 256 bits).
 pub struct ResidentDomain {
     log_size: usize,
-    tw0: Vec<Buffer>,
+    layers: usize,
+    tw0: [Buffer; 2],
     /// `None` for a symmetric domain.
-    tw1: Option<Vec<Buffer>>,
+    tw1: Option<[Buffer; 2]>,
+}
+
+/// Element offset of layer `s >= 1`'s table in the packed buffer of a domain of `2^m` points.
+fn layer_offset(m: usize, s: usize) -> usize {
+    (1usize << (m - 1)) - (1usize << (m - s))
+}
+
+impl ResidentDomain {
+    /// `(buffer, element offset)` of layer `s`'s table of `tw0` (`second = false`) or `tw1`.
+    fn table(&self, s: usize, second: bool) -> (&Buffer, usize) {
+        let pair = if second { self.tw1.as_ref().unwrap_or(&self.tw0) } else { &self.tw0 };
+        if s == 0 { (&pair[0], 0) } else { (&pair[1], layer_offset(self.log_size, s)) }
+    }
 }
 
 /// What the commitments of one [`GpuBaseFold`] ran.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct BaseFoldGpuStats {
     pub commits: u64,
-    /// Device time of the encodes and trees (GPU timestamps).
+    /// Device time of the encodes and trees (GPU timestamps), and its parts: the codeword and
+    /// mask encodes, the leaves, the internal nodes.
     pub kernel_ms: f64,
+    pub encode_ms: f64,
+    pub leaf_ms: f64,
+    pub node_ms: f64,
     /// Wall time of the coefficient, mask and salt uploads.
     pub upload_ms: f64,
     /// Wall time of making domains resident (built on the device, or uploaded), once each.
@@ -200,23 +226,27 @@ impl GpuBaseFold {
         let mut bytes = 0u64;
         let d = match &domain.source {
             DomainSource::Twiddles { tw0, tw1 } => {
-                let mut upload = |layers: &[&[u64]]| -> Result<Vec<Buffer>, Error> {
-                    layers
-                        .iter()
-                        .map(|w| {
-                            let data = words_as_bytes(w);
-                            let buf = self.dev.buffer(data.len().max(8) as u64)?;
-                            for (k, part) in data.chunks(UPLOAD_BYTES).enumerate() {
-                                self.dev.run_with(&[Step::UploadAt(&buf, (k * UPLOAD_BYTES) as u64, part)], |_| ())?;
-                            }
-                            bytes += data.len() as u64;
-                            Ok(buf)
-                        })
-                        .collect()
+                let m = domain.log_size;
+                let eb = (kernels_for(field)?.limbs32 * 4) as u64;
+                let mut upload = |layers: &[&[u64]]| -> Result<[Buffer; 2], Error> {
+                    let pair = [self.dev.buffer(eb << (m - 1))?, self.dev.buffer((eb << (m - 1)).max(eb))?];
+                    for (s, w) in layers.iter().enumerate() {
+                        let data = words_as_bytes(w);
+                        if data.len() as u64 != eb << (m - 1 - s) {
+                            return Err(Error::Shape(format!("twiddles of layer {s}: {} bytes", data.len())));
+                        }
+                        let (buf, at) = if s == 0 { (&pair[0], 0) } else { (&pair[1], layer_offset(m, s) as u64 * eb) };
+                        for (k, part) in data.chunks(UPLOAD_BYTES).enumerate() {
+                            self.dev.run_with(&[Step::UploadAt(buf, at + (k * UPLOAD_BYTES) as u64, part)], |_| ())?;
+                        }
+                        bytes += data.len() as u64;
+                    }
+                    Ok(pair)
                 };
+                let layers = tw0.len();
                 let tw0 = upload(tw0)?;
                 let tw1 = tw1.as_ref().map(|t| upload(t)).transpose()?;
-                ResidentDomain { log_size: domain.log_size, tw0, tw1 }
+                ResidentDomain { log_size: m, layers, tw0, tw1 }
             }
             DomainSource::Ecfft(plan) => self.build_ecfft(field, domain.log_size, plan)?,
         };
@@ -240,8 +270,9 @@ impl GpuBaseFold {
         if layers == 0 || layers > m || cosets << layers != 1usize << m || plan.steps.len() != 2 * limbs * layers || plan.isos.len() != 3 * limbs * (layers - 1) {
             return Err(Error::Shape("an ECFFT plan of another size".into()));
         }
-        let tw0: Vec<Buffer> = (0..layers).map(|s| self.dev.buffer(eb << (m - 1 - s))).collect::<Result<_, _>>()?;
-        let tw1: Vec<Buffer> = (0..layers).map(|s| self.dev.buffer(eb << (m - 1 - s))).collect::<Result<_, _>>()?;
+        let packed = (eb << (m - 1)).max(eb);
+        let tw0 = [self.dev.buffer(eb << (m - 1))?, self.dev.buffer(packed)?];
+        let tw1 = [self.dev.buffer(eb << (m - 1))?, self.dev.buffer(packed)?];
         let pts = self.dev.buffer(2 * eb << layers)?;
         let scratch = self.dev.buffer(eb << PSI_SLICE_LOG.max(layers - 1))?;
         let mut consts = plan.a2.clone();
@@ -266,6 +297,7 @@ impl GpuBaseFold {
                 let push = [0, to_u32(count, "points")?, t as u32, to_u32(threads, "threads")?, chunk as u32, 0, 0, 0];
                 steps.push(Step::Dispatch8(k.ecfft_points, vec![&pts, &scratch, &cbuf, &tw0[0], &tw1[0]], push, groups(&self.dev, threads)?));
             }
+
             let push = [1, layers as u32, to_u32(c << layers, "position")?, 0, 0, 0, 0, 0];
             steps.push(Step::Dispatch8(k.ecfft_points, vec![&pts, &scratch, &cbuf, &tw0[0], &tw1[0]], push, groups(&self.dev, 1 << layers)?));
             self.dev.run_with(&steps, |_| ())?;
@@ -277,24 +309,38 @@ impl GpuBaseFold {
             while base < n {
                 let len = (n - base).min(1 << PSI_SLICE_LOG);
                 let (threads, chunk) = split(len);
-                let push = [to_u32(len, "pairs")?, s as u32, to_u32(threads, "threads")?, chunk as u32, to_u32(base, "base")?, 0, 0, 0];
-                steps.push(Step::Dispatch8(k.ecfft_psi, vec![&tw0[s], &scratch, &ibuf, &tw0[s + 1], &tw1[s + 1]], push, groups(&self.dev, threads)?));
+                let (src, in_off) = if s == 0 { (&tw0[0], 0) } else { (&tw0[1], layer_offset(m, s)) };
+                let push = [
+                    to_u32(len, "pairs")?,
+                    s as u32,
+                    to_u32(threads, "threads")?,
+                    chunk as u32,
+                    to_u32(base, "base")?,
+                    to_u32(in_off, "offset")?,
+                    to_u32(layer_offset(m, s + 1), "offset")?,
+                    0,
+                ];
+                steps.push(Step::Dispatch8(k.ecfft_psi, vec![src, &scratch, &ibuf, &tw0[1], &tw1[1]], push, groups(&self.dev, threads)?));
                 base += len;
             }
         }
         if !steps.is_empty() {
             self.dev.run_with(&steps, |_| ())?;
         }
-        Ok(ResidentDomain { log_size: m, tw0, tw1: Some(tw1) })
+        Ok(ResidentDomain { log_size: m, layers, tw0, tw1: Some(tw1) })
     }
 
     /// Layer `layer`'s resident twiddles `(tw0, tw1)` of a domain already made resident (the
     /// differential tests compare them with the host's domain).
     pub fn domain_twiddles(&self, key: (&'static str, usize), layer: usize) -> Result<(Vec<u64>, Vec<u64>), Error> {
         let d = self.domains.borrow().get(&key).cloned().ok_or_else(|| Error::Shape("no such resident domain".into()))?;
-        let t0 = d.tw0.get(layer).ok_or_else(|| Error::Shape("no such layer".into()))?;
-        let t1 = d.tw1.as_ref().map_or(t0, |t| &t[layer]);
-        self.dev.run_with(&[Step::Download(t0, 0, t0.size()), Step::Download(t1, 0, t1.size())], |s| {
+        if layer >= d.layers {
+            return Err(Error::Shape("no such layer".into()));
+        }
+        let eb = (d.tw0[0].size() >> (d.log_size - 1)) as u64;
+        let len = eb << (d.log_size - 1 - layer);
+        let ((b0, o0), (b1, o1)) = (d.table(layer, false), d.table(layer, true));
+        self.dev.run_with(&[Step::Download(b0, o0 as u64 * eb, len), Step::Download(b1, o1 as u64 * eb, len)], |s| {
             (crate::copy_bytes_to_words(s[0]), crate::copy_bytes_to_words(s[1]))
         })
     }
@@ -322,18 +368,46 @@ impl GpuBaseFold {
                 off += block_bytes;
             }
         }
-        for h in (0..live).rev() {
-            let l = layer + h;
-            let t0 = dom.tw0.get(l).ok_or_else(|| Error::Shape(format!("the domain has no twiddles at layer {l}")))?;
-            let t1 = match &dom.tw1 {
-                Some(t) => &t[l],
-                None => t0,
-            };
+        if layer + live > dom.layers {
+            return Err(Error::Shape(format!("the domain has twiddles for {} layers, not {}", dom.layers, layer + live)));
+        }
+        let (t0a, t0b) = (&dom.tw0[0], &dom.tw0[1]);
+        let (t1a, t1b) = dom.tw1.as_ref().map_or((t0a, t0b), |t| (&t[0], &t[1]));
+        let symmetric = dom.tw1.is_none() as u32;
+        // The lowest layers in shared-memory tiles, the ones above one pass each.
+        let tile_scalars = k.tile_elems / slots;
+        let tiled = if chunk_scalars >= tile_scalars { live.min(tile_scalars.trailing_zeros() as usize) } else { 0 };
+        for h in (tiled..live).rev() {
             let threads = (chunk_scalars / 2) * slots;
-            for c in 0..bufs.len() {
-                let tw_off = (c * chunk_scalars) >> (h + 1);
-                let push = [h as u32, to_u32(tw_off, "twiddle offset")?, to_u32(threads, "threads")?, slots as u32, dom.tw1.is_none() as u32, 0, 0, 0];
-                steps.push(Step::Dispatch8(k.layer, vec![&bufs[c], t0, t1], push, groups(dev, threads)?));
+            for (c, buf) in bufs.iter().enumerate() {
+                let push = [
+                    h as u32,
+                    (layer + h) as u32,
+                    dom.log_size as u32,
+                    to_u32(c * chunk_scalars, "chunk")?,
+                    to_u32(threads, "threads")?,
+                    slots as u32,
+                    symmetric,
+                    0,
+                ];
+                steps.push(Step::Dispatch8(k.layer, vec![buf, t0a, t0b, t1a, t1b], push, groups(dev, threads)?));
+            }
+        }
+        if tiled > 0 {
+            let tiles = chunk_scalars / tile_scalars;
+            let cap = (dev.info().max_work_group_count_x as usize).clamp(1, 65535);
+            for (c, buf) in bufs.iter().enumerate() {
+                let push = [
+                    layer as u32,
+                    tiled as u32,
+                    dom.log_size as u32,
+                    to_u32(c * chunk_scalars, "chunk")?,
+                    to_u32(tiles, "tiles")?,
+                    slots as u32,
+                    symmetric,
+                    0,
+                ];
+                steps.push(Step::Dispatch8(k.tile, vec![buf, t0a, t0b, t1a, t1b], push, to_u32(tiles.min(cap), "tiles")?));
             }
         }
         Ok(())
@@ -397,11 +471,16 @@ impl GpuBaseFold {
         self.dev.run_with(&up, |_| ())?;
         let upload_ms = t.elapsed().as_secs_f64() * 1e3;
 
+        // Three timed jobs: the encodes, the leaves, the tree.
         let mut steps = vec![Step::TimerStart];
         Self::encode_steps(&dom, k, &self.dev, &chunks, chunk_scalars, job.slots, live, job.layer, &mut steps)?;
         if let Some((m, m_live)) = &mask {
             Self::encode_steps(&dom, k, &self.dev, std::slice::from_ref(m), leaves, job.mask_slots, *m_live, job.layer + job.fiber_log, &mut steps)?;
         }
+        steps.push(Step::TimerStop);
+        self.dev.run_with(&steps, |_| ())?;
+        let encode_ms = self.dev.last_kernel_ms().unwrap_or(0.0);
+        let mut steps = vec![Step::TimerStart];
         let mask_buf = mask.as_ref().map_or(&salts, |(m, _)| m);
         let chunk_leaves = chunk_scalars >> job.fiber_log;
         for (c, buf) in chunks.iter().enumerate() {
@@ -417,6 +496,10 @@ impl GpuBaseFold {
             ];
             steps.push(Step::Dispatch8(k.leaf, vec![buf, mask_buf, &salts, &nodes], push, groups(&self.dev, chunk_leaves)?));
         }
+        steps.push(Step::TimerStop);
+        self.dev.run_with(&steps, |_| ())?;
+        let leaf_ms = self.dev.last_kernel_ms().unwrap_or(0.0);
+        let mut steps = vec![Step::TimerStart];
         let mut width = leaves / 2;
         while width >= 1 {
             let push = [to_u32(width, "level")?, to_u32(width, "level")?, digest_words as u32, 0];
@@ -427,9 +510,13 @@ impl GpuBaseFold {
         steps.push(Step::Download(&nodes, (digest_words * 8) as u64, job.digest_bytes as u64));
         let root = self.dev.run_with(&steps, |s| s[0].to_vec())?;
         drop(steps);
+        let node_ms = self.dev.last_kernel_ms().unwrap_or(0.0);
         let mut st = self.stats.borrow_mut();
         st.commits += 1;
-        st.kernel_ms += self.dev.last_kernel_ms().unwrap_or(0.0);
+        st.kernel_ms += encode_ms + leaf_ms + node_ms;
+        st.encode_ms += encode_ms;
+        st.leaf_ms += leaf_ms;
+        st.node_ms += node_ms;
         st.upload_ms += upload_ms;
         st.upload_bytes += (job.coeffs.len() * 8 + job.mask.len() * 8 + job.salts.len()) as u64;
         drop(st);

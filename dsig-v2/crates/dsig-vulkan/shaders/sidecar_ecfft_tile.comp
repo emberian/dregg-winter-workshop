@@ -1,0 +1,141 @@
+#version 460
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+
+// The lowest `t` DIF layers of dsig_sidecar::domain::FoldDomain::fft_layers in shared memory:
+// one workgroup loads a tile of TILE_ELEMS base elements (TILE_ELEMS / slots scalars), runs
+// layers layer + t - 1 .. layer on it (the butterflies of sidecar_ecfft_layer.comp) and writes
+// it back; `layer` is the domain layer of the codeword's lowest layer, `chunk_first` the
+// chunk's first scalar in the codeword, tiles are tile-aligned within it. The tile's elements are held limb-major in shared memory, so consecutive threads
+// touch consecutive banks.
+//
+// Twiddles: layer 0's table in Tw*a; layers s >= 1 in Tw*b at element offset
+// 2^(n-1) - 2^(n-s), n = log_size (each layer's table is 2^(n-1-s) elements).
+
+#include "include/montfp.glsl"
+
+// 32 KiB of shared memory (AMDVLK's limit): 1,024 elements of 8 limbs, 512 of 12.
+#if FP_LIMBS == 8
+#define TILE_ELEMS 1024u
+#else
+#define TILE_ELEMS 512u
+#endif
+#define THREADS 256u
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) buffer Data { uvec4 data[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Tw0a { uvec4 tw0a[]; };
+layout(std430, set = 0, binding = 2) readonly buffer Tw0b { uvec4 tw0b[]; };
+layout(std430, set = 0, binding = 3) readonly buffer Tw1a { uvec4 tw1a[]; };
+layout(std430, set = 0, binding = 4) readonly buffer Tw1b { uvec4 tw1b[]; };
+
+layout(push_constant) uniform Push {
+    // Domain layer of the tile's lowest layer.
+    uint layer;
+    // Layers run in the tile.
+    uint t;
+    uint log_size;
+    // Scalar index of the chunk's first scalar in the whole codeword.
+    uint chunk_first;
+    // Tiles in this chunk.
+    uint tiles;
+    uint slots;
+    uint symmetric;
+    uint pad;
+} pc;
+
+#define VECS (FP_LIMBS / 4)
+
+shared uint sh[FP_LIMBS * TILE_ELEMS];
+
+void sh_load(uint e, out uint x[FP_LIMBS]) {
+    [[unroll]] for (int k = 0; k < FP_LIMBS; ++k) {
+        x[k] = sh[uint(k) * TILE_ELEMS + e];
+    }
+}
+
+void sh_store(uint e, uint x[FP_LIMBS]) {
+    [[unroll]] for (int k = 0; k < FP_LIMBS; ++k) {
+        sh[uint(k) * TILE_ELEMS + e] = x[k];
+    }
+}
+
+void tw_load(uint l, uint g, bool second, out uint x[FP_LIMBS]) {
+    uint idx = l == 0u ? g : ((1u << (pc.log_size - 1u)) - (1u << (pc.log_size - l))) + g;
+    [[unroll]] for (int v = 0; v < VECS; ++v) {
+        uvec4 w;
+        if (l == 0u) {
+            w = second ? tw1a[idx * VECS + v] : tw0a[idx * VECS + v];
+        } else {
+            w = second ? tw1b[idx * VECS + v] : tw0b[idx * VECS + v];
+        }
+        x[4 * v] = w.x;
+        x[4 * v + 1] = w.y;
+        x[4 * v + 2] = w.z;
+        x[4 * v + 3] = w.w;
+    }
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint tile_scalars = TILE_ELEMS / pc.slots;
+    for (uint tile = gl_WorkGroupID.x; tile < pc.tiles; tile += gl_NumWorkGroups.x) {
+        uint base = tile * TILE_ELEMS;
+        for (uint e = tid; e < TILE_ELEMS; e += THREADS) {
+            [[unroll]] for (int v = 0; v < VECS; ++v) {
+                uvec4 w = data[(base + e) * VECS + v];
+                sh[uint(4 * v) * TILE_ELEMS + e] = w.x;
+                sh[uint(4 * v + 1) * TILE_ELEMS + e] = w.y;
+                sh[uint(4 * v + 2) * TILE_ELEMS + e] = w.z;
+                sh[uint(4 * v + 3) * TILE_ELEMS + e] = w.w;
+            }
+        }
+        barrier();
+        uint first = pc.chunk_first + tile * tile_scalars;
+        for (uint hh = pc.t; hh > 0u; --hh) {
+            uint h = hh - 1u;
+            uint l = pc.layer + h;
+            for (uint i = tid; i < TILE_ELEMS / 2u; i += THREADS) {
+                uint slot = i % pc.slots;
+                uint pair = i / pc.slots;
+                uint blk = pair >> h;
+                uint j = pair & ((1u << h) - 1u);
+                uint lo = blk * (2u << h) + j;
+                uint hi = lo + (1u << h);
+                uint g = (first >> (h + 1u)) + blk;
+                uint t0[FP_LIMBS];
+                tw_load(l, g, false, t0);
+                uint u[FP_LIMBS];
+                uint x[FP_LIMBS];
+                sh_load(lo * pc.slots + slot, u);
+                sh_load(hi * pc.slots + slot, x);
+                uint w0[FP_LIMBS];
+                fp_mul(x, t0, w0);
+                uint r0[FP_LIMBS];
+                uint r1[FP_LIMBS];
+                fp_add(u, w0, r0);
+                if (pc.symmetric != 0u) {
+                    fp_sub(u, w0, r1);
+                } else {
+                    uint t1[FP_LIMBS];
+                    tw_load(l, g, true, t1);
+                    uint w1[FP_LIMBS];
+                    fp_mul(x, t1, w1);
+                    fp_add(u, w1, r1);
+                }
+                sh_store(lo * pc.slots + slot, r0);
+                sh_store(hi * pc.slots + slot, r1);
+            }
+            barrier();
+        }
+        for (uint e = tid; e < TILE_ELEMS; e += THREADS) {
+            [[unroll]] for (int v = 0; v < VECS; ++v) {
+                data[(base + e) * VECS + v] = uvec4(sh[uint(4 * v) * TILE_ELEMS + e], sh[uint(4 * v + 1) * TILE_ELEMS + e],
+                                                    sh[uint(4 * v + 2) * TILE_ELEMS + e], sh[uint(4 * v + 3) * TILE_ELEMS + e]);
+            }
+        }
+        barrier();
+    }
+}

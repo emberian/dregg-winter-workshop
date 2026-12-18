@@ -193,6 +193,51 @@ fn ecfft_domain_built_on_vulkan_is_the_host_domain() {
     }
 }
 
+/// The roofline of one slot-sized commitment: `ROOFLINE_LOG_DEG` (default 22) random
+/// coefficients of 2^255 - 19 at the Everyday80 batch schedule (rate 1/16), committed through the
+/// GPU service three times; prints the device time of the encodes, the leaves and the tree, with
+/// the products, permutations and bytes each moves.
+#[test]
+#[ignore = "measurement"]
+fn basefold_commit_roofline() {
+    let Some(svc) = service("basefold_roofline") else { return };
+    let client = svc.client();
+    let log_deg: usize = std::env::var("ROOFLINE_LOG_DEG").ok().and_then(|v| v.parse().ok()).unwrap_or(22);
+    let params = CircleBaseFoldParams::batch(CircleP256Profile::Everyday80, log_deg);
+    let mut rng = XofRng::from_seed([0x11; 32]);
+    let coeffs: Vec<Fp25519> = (0..1usize << log_deg).map(|_| <Fp25519 as PrimeField>::sample_rng(&mut rng)).collect();
+    let n = 1usize << params.log_domain();
+    let leaves = params.num_leaves();
+    let mask_n = leaves;
+    let mask_live = params.log_deg - params.fold0;
+    // General ECFFT butterflies: two products each, `live` layers of n / 2.
+    let products = (log_deg * n + mask_live * mask_n) as f64;
+    let layer_bytes = 32.0 * 2.0 * (n as f64);
+    let encode_bytes = (log_deg as f64) * (2.0 * layer_bytes + 32.0 * (n as f64)) + (mask_live as f64) * 3.0 * 32.0 * (mask_n as f64);
+    let leaf_msg = 1 + 32 * params.fiber_len() + 32 + params.salt_bytes;
+    let leaf_perms = (leaves * (leaf_msg / 136 + 1)) as f64;
+    let leaf_bytes = 32.0 * (n + mask_n) as f64 + (leaves * (params.salt_bytes + 32)) as f64;
+    for _ in 0..3 {
+        let before = client.sidecar_stats();
+        with_sidecar_service(&client, || {
+            let mut rng = XofRng::from_seed([0x12; 32]);
+            basefold::commit::<Fp25519>(&params, coeffs.clone(), &mut rng).unwrap()
+        });
+        let s = client.sidecar_stats();
+        let (e, l, t) = (s.encode_ms - before.encode_ms, s.leaf_ms - before.leaf_ms, s.node_ms - before.node_ms);
+        println!(
+            "log_deg {log_deg} domain 2^{}: encode {e:.1} ms ({:.2} G products/s, {:.0} GB/s), leaves {l:.1} ms ({:.2} G perm/s, {:.0} GB/s), tree {t:.1} ms ({:.2} G perm/s); upload {:.1} ms",
+            params.log_domain(),
+            products / (e * 1e6),
+            encode_bytes / (e * 1e6),
+            leaf_perms / (l * 1e6),
+            leaf_bytes / (l * 1e6),
+            (leaves as f64) / (t * 1e6),
+            s.upload_ms - before.upload_ms,
+        );
+    }
+}
+
 /// A BaseFold commitment and opening at the Ed25519 batch schedule, through the GPU service:
 /// the same root and the same proof as the host's, for every size from 2^11 to 2^15.
 #[test]

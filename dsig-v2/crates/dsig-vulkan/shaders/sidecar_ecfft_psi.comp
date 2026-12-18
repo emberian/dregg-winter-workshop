@@ -5,8 +5,8 @@
 
 // One slice of a layer of an elliptic-curve FFT domain from the previous one (dsig_sidecar::ecfft::
 // ecfft_domain): the next layer's coordinate b is psi(x) = (X^2 + A X + B) / X, X = x - xk, of
-// the previous layer's first pair member x = In[b] (Iso2::psi_batch), written to Out0[b / 2]
-// (even b) or Out1[b / 2] (odd b). The X are inverted in batches: thread th takes
+// the previous layer's first pair member x = In[in_off + b] (Iso2::psi_batch), written to
+// Out0[out_off + b / 2] (even b) or Out1[out_off + b / 2] (odd b). The X are inverted in batches: thread th takes
 // b = th + j threads, j < chunk (prefix products in Scratch). Consts: (xk, A, B) per layer.
 
 #include "include/montfp.glsl"
@@ -27,9 +27,9 @@ layout(push_constant) uniform Push {
     uint threads;
     uint chunk;
     uint base;
+    uint in_off;
+    uint out_off;
     uint pad0;
-    uint pad1;
-    uint pad2;
 } pc;
 
 void layer(uint th) {
@@ -48,7 +48,7 @@ void layer(uint th) {
         FP_STORE(scratch, b, acc);
         b += pc.base;
         uint x[FP_LIMBS];
-        FP_LOAD(src, b, x);
+        FP_LOAD(src, pc.in_off + b, x);
         fp_sub(x, xk, x);
         fp_mul(acc, x, acc);
     }
@@ -63,7 +63,7 @@ void layer(uint th) {
         FP_LOAD(scratch, b, pre);
         b += pc.base;
         uint x[FP_LIMBS];
-        FP_LOAD(src, b, x);
+        FP_LOAD(src, pc.in_off + b, x);
         fp_sub(x, xk, x);
         uint xi[FP_LIMBS];
         fp_mul(inv, pre, xi);
@@ -74,9 +74,9 @@ void layer(uint th) {
         fp_add(num, cb, num);
         fp_mul(num, xi, num);
         if ((b & 1u) == 0u) {
-            FP_STORE(out0, b >> 1u, num);
+            FP_STORE(out0, pc.out_off + (b >> 1u), num);
         } else {
-            FP_STORE(out1, b >> 1u, num);
+            FP_STORE(out1, pc.out_off + (b >> 1u), num);
         }
     }
 }
