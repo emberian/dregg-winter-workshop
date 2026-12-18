@@ -10,14 +10,16 @@ The `sidecar` prover proves `n` secp256k1 recoveries in one batch (`Dsig.Sidecar
 (`Dsig.Sidecar.ParityLink`, `ParityLinkSound`): copy `i`'s linked string is `Q_x ‖ Q_y ‖ e ‖ r ‖ s`
 (256 bits each, least significant first) and the parity `v`, at link positions `2^11 i + 1 + t`.
 On the binary side these are the public words of transaction `i`'s signature circuit
-(`TxSigCircuit.sigCircuit`): words 7, 8, 9, 11, 10 and 12 (`sigVals`).
+(`TxSigCircuit.sigCircuit`), words 1 to 6 in that order (`sigVals`). The circuit is the same for
+every kind of transaction (its shape is the signing payload's length), so one batch covers a
+whole block's senders.
 
 ## Who computes the MAC
 
 The linked integers are public data of the block (keys, signing hashes, signatures), and the MAC
 is a public function of them under the link challenge. So the receiver computes it: from the
 signature circuits' public words, `sigMac` (the bits `linkBit (sigVals ∘ io) n` laid out as
-`GF(2^128)` blocks, `macL` of repetition `r`'s challenge), and checks that word 12 is a bit. The
+`GF(2^128)` blocks, `macL` of repetition `r`'s challenge), and checks that word 6 is a bit. The
 circuit spends no row on the link; the sidecar verifier compares the parities of its revealed
 sums with these MACs (`parity_link::check_sums`). The Rust receiver computes the same string with
 `dsig_sidecar::parity_link::{challenges, macs}` and `ParityShape::blocks` over
@@ -25,9 +27,6 @@ sums with these MACs (`parity_link::check_sums`). The Rust receiver computes the
 
 ## What is proved
 
-* `sender_of_recovery`: one accepted signature circuit whose words are a transaction's fields,
-  and Dsig's `ecrecover` of its linked integers giving its key: `recoverSender` gives the
-  published sender, the key's address.
 * `senders_linked`: an accepted linked batch of `n` copies `Linked` to the `n` circuits' words:
   for every `i < n`, `ecrecover` and `ecdsaVerify` of transaction `i`'s words hold (the sidecar's
   `linked_ecrecover`), the key's address is the published sender, and `recoverSender` gives it.
@@ -35,7 +34,8 @@ sums with these MACs (`parity_link::check_sums`). The Rust receiver computes the
   sums against `sigMac`), unless a challenge lies in one of the counted sets of
   `ParityLinkSound.secp256k1_link_sound_gf128`.
 
-`DsigReal.EvmSigners` states all three without `hG` and `hA`.
+`DsigReal.EvmSigners` states both without `hG` and `hA`. `evm-sig-emit` (`TxSigEmit`) evaluates
+every hypothesis that is a statement about data on recorded mainnet blocks.
 -/
 
 namespace Dreggference.Evm.TxSigLink
@@ -44,81 +44,37 @@ open Dreggference.Evm.TxSig Dreggference.Evm.TxSigCircuit
 open Dsig.Sidecar Dsig.Sidecar.Secp256k1
 set_option autoImplicit false
 
-/-- **The integers a signature circuit's public words give the parity link**: `Q_x, Q_y, e, r, s,
-v` are words 7, 8, 9, 11, 10 and 12. -/
+/-- **The integers a signature circuit's public words give the parity link**: `Q_x, Q_y, e, r, s`
+and the parity are words 1 to 6. -/
 def sigVals (io : List (BitVec 64)) : LinkVals where
-  qx := Sym.pubNat io 7
-  qy := Sym.pubNat io 8
-  e := Sym.pubNat io 9
-  r := Sym.pubNat io 11
-  s := Sym.pubNat io 10
-  v := Sym.pubNat io 12
-
-/-- **The signature circuit's words are the transaction's fields**: an EIP-1559 call with no call
-data and no access list, its target, value, fee cap, priority fee, nonce, gas limit, signature
-and parity, and the sender. Discharged by the block statement's decoding of the transaction. -/
-structure Decoded (S : SigShape) (io : List (BitVec 64)) (tx : Jaune.Transaction) (snd : Address) : Prop where
-  type : ∃ (cid : UInt64) (prio maxFee : Nat) (t : Address), tx.type = .eip1559 cid prio maxFee (some t) [] ∧
-    cid.toNat = S.cid ∧ Sym.pubNat io 1 = t.toNat ∧ Sym.pubNat io 3 = maxFee ∧ Sym.pubNat io 4 = prio
-  data : tx.data = []
-  sender : Sym.pubNat io 0 = snd.toNat
-  value : Sym.pubNat io 2 = tx.value
-  nonce : Sym.pubNat io 5 = tx.nonce.toNat
-  gas : Sym.pubNat io 6 = tx.gasLimit
-  r : Sym.pubNat io 11 = tx.r.toU256.toNat
-  s : Sym.pubNat io 10 = tx.s.toU256.toNat
-  v : Sym.pubNat io 12 = tx.v
-
-/-- **One signature circuit and its recovery.** If `sigCircuit S` is satisfied with public words
-`io` that are `tx`'s fields and Dsig's `ecrecover` of the words' linked integers gives the
-published key, `recoverSender` gives the published sender, the key's address.
-
-Who discharges the hypotheses: `hA` the curve agreement (`DsigReal.Secp256k1Recover.recoverAgrees`);
-`hsat` the binary proof's verification; `hd` the decoding of the transaction; `hrec` the sidecar's
-batch through the parity link (`senders_linked`). -/
-theorem sender_of_recovery (hA : RecoverAgrees) (S : SigShape) (hS : S.ok = true)
-    {io : List (BitVec 64)} {w : Nat → BitVec 64} (hsat : (sigCircuit S).Sat io w)
-    {chainId : UInt64} {tx : Jaune.Transaction} {snd : Address} (hd : Decoded S io tx snd)
-    (hrec : Dsig.Curves.Secp256k1.ecrecover (sigVals io).e (sigVals io).r (sigVals io).s (sigVals io).v =
-      some ((sigVals io).qx, (sigVals io).qy)) :
-    recoverSender chainId tx = .ok snd ∧ keyAddress ((sigVals io).qx, (sigVals io).qy) = some snd := by
-  have ok := sig_proved S hS hsat
-  obtain ⟨cid, prio, maxFee, t, htype, hcid, ht, hF, hP⟩ := hd.type
-  have hh := sig_hash ok htype hcid hd.data ht hd.value hF hP hd.nonce hd.gas
-  have hk : keyAddress ((sigVals io).qx, (sigVals io).qy) = some snd := sig_key ok hd.sender
-  simp only [sigVals] at hrec
-  rw [hd.r, hd.s, hd.v] at hrec
-  obtain ⟨hr1, hrn, hs1, hsn, hv2⟩ := ecrecover_ranges hrec
-  have hsig : Dsig.Curves.Secp256k1.ecrecover (Nat.toU256 (Sym.pubNat io 9)).toNat tx.r.toU256.toNat
-      tx.s.toU256.toNat tx.v = some (Sym.pubNat io 7, Sym.pubNat io 8) := by
-    rw [U256.toNat_toU256_of_lt (Sym.pubNat_lt _ _)]; exact hrec
-  exact ⟨recoverSender_typed hA (fun gp to h => by rw [htype] at h; cases h) hh (by omega)
-    (by rw [order_eq]; exact hrn) (by omega) (hd.s ▸ ok.lowS) hv2 hsig hk, hk⟩
-
-#assert_std_axioms sender_of_recovery
+  qx := Sym.pubNat io 1
+  qy := Sym.pubNat io 2
+  e := Sym.pubNat io 3
+  r := Sym.pubNat io 4
+  s := Sym.pubNat io 5
+  v := Sym.pubNat io 6
 
 /-- **A block's senders from one linked sidecar batch.** If the sidecar's batch of `n` copies holds
 with every copy's slot `0` one, the copies are `Linked` to the public words of `n` accepted
 signature circuits, each circuit's parity word is a bit, and each circuit's words are transaction
-`i`'s fields, then for every `i < n`: Dsig's `ecrecover` and `ecdsaVerify` of the words' integers
+`i`'s (`TxSigCircuit.Decoded`: any kind of transaction), then for every `i < n`: Dsig's `ecrecover` and `ecdsaVerify` of the words' integers
 hold, the key's address is the published sender, and `recoverSender` gives it.
 
 Who discharges the hypotheses: `hG` the group-law step (`DsigReal.Secp256k1Group.groupLaw`); `hA`
 the curve agreement (`DsigReal.Secp256k1Recover.recoverAgrees`); `h` and `hones` the sidecar
 proof's verification (`secp256k1Sidecar_batch_sound`); `hL` the parity link, from the sidecar
 verifier's checks against the MACs the receiver computes (`senders_of_opening`); `hsat` the binary
-proofs' verification; `hv` the receiver's check of word 12; `hd` the decoding of the block's
+proofs' verification; `hv` the receiver's check of word 6; `hd` the decoding of the block's
 transactions. -/
 theorem senders_linked (hG : Dsig.Curves.Secp256k1.GroupLaw) (hA : RecoverAgrees) (n : Nat) (hn : 0 < n)
     {input : Nat → Dsig.Curves.Secp256k1.K} (h : (stack n circuit circuit.lgStride).Holds input)
     (hones : ∀ i, i < n → input (stackIdx (circuit.lgStride 0) i 0) = 1)
-    {S : Nat → SigShape} (hS : ∀ i, i < n → (S i).ok = true)
-    {io : Nat → List (BitVec 64)} {w : Nat → Nat → BitVec 64}
-    (hsat : ∀ i, i < n → (sigCircuit (S i)).Sat (io i) (w i))
-    (hv : ∀ i, i < n → Sym.pubNat (io i) 12 < 2)
+    {len : Nat → Nat} {io : Nat → List (BitVec 64)} {w : Nat → Nat → BitVec 64}
+    (hsat : ∀ i, i < n → (sigCircuit (len i)).Sat (io i) (w i))
+    (hv : ∀ i, i < n → Sym.pubNat (io i) 6 < 2)
     (hL : Linked n input (fun i => sigVals (io i)))
     {chainId : UInt64} {txs : Nat → Jaune.Transaction} {snd : Nat → Address}
-    (hd : ∀ i, i < n → Decoded (S i) (io i) (txs i) (snd i)) :
+    (hd : ∀ i, i < n → Decoded (len i) (io i) chainId (txs i) (snd i)) :
     ∀ i, i < n →
       Dsig.Curves.Secp256k1.ecrecover (sigVals (io i)).e (sigVals (io i)).r (sigVals (io i)).s (sigVals (io i)).v =
           some ((sigVals (io i)).qx, (sigVals (io i)).qy) ∧
@@ -132,8 +88,8 @@ theorem senders_linked (hG : Dsig.Curves.Secp256k1.GroupLaw) (hA : RecoverAgrees
       (sigVals (io j)).v < 2 := fun j hj =>
     ⟨Sym.pubNat_lt _ _, Sym.pubNat_lt _ _, Sym.pubNat_lt _ _, Sym.pubNat_lt _ _, Sym.pubNat_lt _ _, hv j hj⟩
   obtain ⟨hrec, hver⟩ := linked_ecrecover hG n hn h hones hL hb i hi
-  obtain ⟨hsnd, hk⟩ := sender_of_recovery (chainId := chainId) hA (S i) (hS i hi) (hsat i hi) (hd i hi) hrec
-  exact ⟨hrec, hver, hk, hsnd⟩
+  exact ⟨hrec, hver, sig_key (sig_proved _ (hsat i hi)) (hd i hi).sender,
+    recoverSender_signed hA _ (hsat i hi) (hd i hi) (hv i hi) hrec⟩
 
 #assert_std_axioms senders_linked
 
@@ -173,10 +129,9 @@ theorem senders_of_opening (hG : Dsig.Curves.Secp256k1.GroupLaw) (hA : RecoverAg
     {input : Nat → Dsig.Curves.Secp256k1.K} (h : (stack n circuit circuit.lgStride).Holds input)
     (hones : ∀ i, i < n → input (stackIdx (circuit.lgStride 0) i 0) = 1)
     (V : Nat → Dsig.Curves.Secp256k1.K) (hV : SecpPlaced lc L n V input)
-    {S : Nat → SigShape} (hS : ∀ i, i < n → (S i).ok = true)
-    {io : Nat → List (BitVec 64)} {w : Nat → Nat → BitVec 64}
-    (hsat : ∀ i, i < n → (sigCircuit (S i)).Sat (io i) (w i))
-    (hv : ∀ i, i < n → Sym.pubNat (io i) 12 < 2)
+    {len : Nat → Nat} {io : Nat → List (BitVec 64)} {w : Nat → Nat → BitVec 64}
+    (hsat : ∀ i, i < n → (sigCircuit (len i)).Sat (io i) (w i))
+    (hv : ∀ i, i < n → Sym.pubNat (io i) 6 < 2)
     (Sums : Nat → Nat → Nat) (hS' : ∀ r c, r < Rn → c < 128 → Sums r c ≤ bound (lc + 4))
     (hμ : ∀ r c, r < Rn → c < 128 → Sums r c % 2 = (gf128Bit (sigMac n io A r) c).toNat)
     (wG : Nat → Dsig.Curves.Secp256k1.K) (cG : Dsig.Curves.Secp256k1.K)
@@ -184,7 +139,7 @@ theorem senders_of_opening (hG : Dsig.Curves.Secp256k1.GroupLaw) (hA : RecoverAg
         (wG i + γ' * linkWeights gf128BitRep A γ inSize 11 lc L n 1 1282 Rn i) * V i) =
       cG + γ' * linkValue γ Sums Rn)
     {chainId : UInt64} {txs : Nat → Jaune.Transaction} {snd : Nat → Address}
-    (hd : ∀ i, i < n → Decoded (S i) (io i) (txs i) (snd i)) :
+    (hd : ∀ i, i < n → Decoded (len i) (io i) chainId (txs i) (snd i)) :
     (∀ i, i < n →
       Dsig.Curves.Secp256k1.ecrecover (sigVals (io i)).e (sigVals (io i)).r (sigVals (io i)).s (sigVals (io i)).v =
           some ((sigVals (io i)).qx, (sigVals (io i)).qy) ∧
@@ -211,7 +166,7 @@ theorem senders_of_opening (hG : Dsig.Curves.Secp256k1.GroupLaw) (hA : RecoverAg
               linkValue γ Sums Rn) = 0)).length ≤ 1) := by
   rcases secp256k1_link_sound_gf128 univK hndK lc L n Rn hlc hfit hn0 hn A hAc γ hγ γ' hγ' h hones V hV
       (fun i => sigVals (io i)) Sums hS' hμ wG cG hopen with hL | hrest
-  · exact .inl (senders_linked hG hA n hn0 h hones hS hsat hv hL hd)
+  · exact .inl (senders_linked hG hA n hn0 h hones hsat hv hL hd)
   · exact .inr hrest
 
 #assert_std_axioms senders_of_opening
