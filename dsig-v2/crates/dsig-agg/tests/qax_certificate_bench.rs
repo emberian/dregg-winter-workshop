@@ -3,10 +3,19 @@
 //! the captured `SOLCAP01` sidecar of block 482,658,310, and the bitmap of the fast-finalisation
 //! certificate in that block's footer (432 signers, 80.4% of the stake).
 //!
-//! `QAX_BENCH='[all|fast] [ax192|q160] [keccak|turboshake] [qrom128|classical128] [reps]' cargo
+//! `robust`: every voter signs, but the ranks `i % 5 == 1` (a fifth) send nothing and the ranks
+//! `i % 5 == 2` (another fifth) send a vote with one byte of a chain value changed. The aggregator
+//! must include exactly the valid votes; the certificate is proved at Votor's 3/5 when their stake
+//! reaches it, a 4/5 statement over the same votes is refused unless their stake reaches 4/5, and
+//! dropping the heaviest included voters until the stake is under 3/5 makes `collect` refuse.
+//!
+//! `QAX_BENCH='[all|fast|robust] [ax192|q160] [keccak|turboshake] [qrom128|classical128|common128|everyday80] [reps]' cargo
 //! test -p dsig-agg --test qax_certificate_bench -- --ignored --nocapture` (default
 //! `all ax192 keccak qrom128 3`;
-//! `DSIG_THREADS` sets the threads). The test profile is optimised (opt-level 3).
+//! `DSIG_THREADS` sets the threads; `DSIG_GKR_TRACE=1` prints the Keccak-GKR prover's phases).
+//! `common128` is the opening tier of leanVM's accounting (128 bits round by round at the
+//! Johnson radius, grinding credited, 32-byte digests); `everyday80` is our default tier.
+//! For timings build it with the workspace's `measure` profile (no debug assertions).
 //!
 //! Every voter gets its own qAx key pair at the preset's full height (18).
 //! Building a whole tree of 2^18 one-time keys per voter is not the point here, so each voter's
@@ -52,6 +61,8 @@ fn qax_certificate_epoch_1117() {
     let target = match arg(3, "qrom128").as_str() {
         "qrom128" => BinTarget::Qrom128,
         "classical128" => BinTarget::Classical128,
+        "common128" => BinTarget::Common128,
+        "everyday80" => BinTarget::Everyday80,
         t => panic!("target {t}"),
     };
     let reps: usize = arg(4, "3").parse().expect("reps");
@@ -68,7 +79,10 @@ fn qax_certificate_epoch_1117() {
     assert!(cert.reaches_fast_threshold(&table));
     let voters = table.len();
     let stakes: Vec<u64> = table.iter().map(|r| r.1).collect();
-    let bits: Vec<bool> = if which == "fast" { cert.bits.clone() } else { vec![true; voters] };
+    let robust = which == "robust";
+    let signing: Vec<bool> = if which == "fast" { cert.bits.clone() } else { vec![true; voters] };
+    // In `robust`, the voters whose vote is included: not absent, not changed.
+    let bits: Vec<bool> = (0..voters).map(|i| signing[i] && !(robust && matches!(i % 5, 1 | 2))).collect();
     let signers = bits.iter().filter(|&&b| b).count();
     println!("epoch 1117: {voters} ranked voters, {signers} signing ({which}), slot {}, preset n={} w={} v={} target={} height={}, {hash:?}, {target:?}",
         cert.slot, params.n, params.w(), params.v, params.target, params.height);
@@ -89,16 +103,23 @@ fn qax_certificate_epoch_1117() {
     });
     let roster = Roster { keys: keyed.iter().map(|k| k.0.clone()).collect(), stakes: stakes.clone() };
     let payload = cert.block_id;
-    let ranks: Vec<usize> = (0..voters).filter(|&i| bits[i]).collect();
-    let votes: Vec<(usize, Vec<u8>)> = dsig_field::par::map_range(ranks.len(), 1, |j| {
-        let i = ranks[j];
+    // Absent voters send nothing; changed voters send their vote with a chain value's byte flipped.
+    let senders: Vec<usize> = (0..voters).filter(|&i| signing[i] && !(robust && i % 5 == 1)).collect();
+    let votes: Vec<(usize, Vec<u8>)> = dsig_field::par::map_range(senders.len(), 1, |j| {
+        let i = senders[j];
         let (key, path) = &keyed[i];
-        (i, kps[i].sign_with_path(&key[params.n..], path, 0, cert.slot, &payload, 1 << 30).expect("a counter"))
+        let mut sig = kps[i].sign_with_path(&key[params.n..], path, 0, cert.slot, &payload, 1 << 30).expect("a counter");
+        if robust && i % 5 == 2 {
+            sig[8 + 3] ^= 1;
+        }
+        (i, sig)
     });
+    let ranks: Vec<usize> = (0..voters).filter(|&i| bits[i]).collect();
     println!("keys and votes: {:.2} s (setup, not measured further)", t0.elapsed().as_secs_f64());
 
     let t = Instant::now();
-    let (stmt, sigs) = collect(params, KINDS, &roster, cert.slot, 0, &payload, &votes, 4, 5).expect("the signers reach 4/5");
+    let (num, den) = if robust { (3, 5) } else { (4, 5) };
+    let (stmt, sigs) = collect(params, KINDS, &roster, cert.slot, 0, &payload, &votes, num, den).expect("the included voters reach the threshold");
     let collect_s = t.elapsed().as_secs_f64();
     assert_eq!(stmt.bits, bits);
     let (signed, total) = roster.tally(&stmt.bits);
@@ -107,6 +128,28 @@ fn qax_certificate_epoch_1117() {
     assert_eq!(perms, signers * params.calls_full(qax::NOTAR_MSG_LEN));
     println!("stake {signed} of {total} ({:.2}%); {} calls, {perms} permutations (padded {}); aggregator's native verification of {} votes: {collect_s:.3} s",
         100.0 * signed as f64 / total as f64, calls.len(), perms.next_power_of_two(), votes.len());
+    if robust {
+        // The same votes at 4/5: accepted exactly when the included stake reaches it.
+        let at45 = collect(params, KINDS, &roster, cert.slot, 0, &payload, &votes, 4, 5);
+        assert_eq!(at45.is_ok(), 5 * signed >= 4 * total, "4/5 over the valid votes");
+        // Drop the heaviest included voters until the stake is under 3/5: no certificate.
+        let mut by_stake = ranks.clone();
+        by_stake.sort_by_key(|&i| std::cmp::Reverse(stakes[i]));
+        let mut kept = signed;
+        let mut dropped = std::collections::HashSet::new();
+        for &i in &by_stake {
+            if 5 * kept < 3 * total {
+                break;
+            }
+            kept -= u128::from(stakes[i]);
+            dropped.insert(i);
+        }
+        let fewer: Vec<(usize, Vec<u8>)> = votes.iter().filter(|(i, _)| !dropped.contains(i)).cloned().collect();
+        assert!(collect(params, KINDS, &roster, cert.slot, 0, &payload, &fewer, 3, 5).is_err(), "under 3/5 is refused");
+        println!("robust: {} absent, {} changed votes excluded, {} included at {:.2}% of stake; 4/5 {}; dropping the {} heaviest leaves {:.2}% and is refused",
+            (0..voters).filter(|i| i % 5 == 1).count(), (0..voters).filter(|i| i % 5 == 2).count(), signers,
+            100.0 * signed as f64 / total as f64, if at45.is_ok() { "reached" } else { "refused" }, dropped.len(), 100.0 * kept as f64 / total as f64);
+    }
 
     let mut prove_times = Vec::new();
     let mut verify_times = Vec::new();
