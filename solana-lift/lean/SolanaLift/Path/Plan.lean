@@ -30,6 +30,75 @@ set_option autoImplicit false
 /-- The last instance of a plan `I :: rest`. -/
 abbrev planLast (I : Inst) (rest : List Inst) : Inst := (I :: rest).getLast (List.cons_ne_nil _ _)
 
+/-! ## Instances as the receiver builds them
+
+A run's plan and the segment census (`SegCensus`) build every instance with `Inst.ofRun` and
+every entry after the first with `nextSt` / `nextEnv`, so each is an `Inst` of which `Inst.Ok`
+holds (`Inst.ofRun_ok`) and each entry holds what the instance before it stopped with
+(`same_next`). -/
+
+instance Cond.holdsDec (ρ : Env) : (c : Cond) → Decidable (c.holds ρ)
+  | .jcc w32 jc a b t => inferInstanceAs (Decidable (evalJcc w32 jc (a.eval ρ) (b.eval ρ) = t))
+  | .call c => inferInstanceAs (Decidable (ρ.crypto.sha256 (c.msgBytes ρ) = c.digest ρ ∧
+      c.curve.eval ρ = (if ρ.crypto.onCurve (c.digest ρ) then 1 else 0)))
+
+/-- A condition, decided under `ρ`. -/
+def condHolds (ρ : Env) (c : Cond) : Bool := decide (c.holds ρ)
+
+theorem condHolds_holds {ρ : Env} {c : Cond} (h : condHolds ρ c = true) : c.holds ρ :=
+  of_decide_eq_true h
+
+/-- The instance of a segment's run from `σ` with the branch directions `hints`: `segRun`'s
+outcome and conditions, under `ρ0` with the words of the run's call records (`withCalls`), when
+every condition holds there. -/
+def Inst.ofRun (cx : Ctx) (budget : Nat) (σ : St) (ρ0 : Env) (stop : Nat → Bool) (n : Nat)
+    (hints : List Bool) : Except String Inst :=
+  match segRun cx stop budget n σ hints with
+  | .error e => .error e
+  | .ok (out, _, conds) =>
+    if conds.all (condHolds (withCalls cx.crypto ρ0 conds)) then
+      .ok { σ, ρ := withCalls cx.crypto ρ0 conds, stop, n, hints, out, conds }
+    else .error "a condition of the segment does not hold"
+
+/-- **An instance `Inst.ofRun` gives ran, with its conditions holding.** -/
+theorem Inst.ofRun_ok {cx : Ctx} {budget : Nat} {σ : St} {ρ0 : Env} {stop : Nat → Bool} {n : Nat}
+    {hints : List Bool} {I : Inst} (h : Inst.ofRun cx budget σ ρ0 stop n hints = .ok I) :
+    I.Ok cx budget := by
+  unfold Inst.ofRun at h
+  cases hr : segRun cx stop budget n σ hints with
+  | error e => rw [hr] at h; cases h
+  | ok r =>
+    obtain ⟨out, h', conds⟩ := r
+    rw [hr] at h
+    dsimp only at h
+    split at h
+    · rename_i hc
+      cases h
+      exact ⟨⟨h', hr⟩, fun x hx => condHolds_holds (List.all_eq_true.1 hc x hx)⟩
+    · cases h
+
+/-- The entry of the instance after one that stopped in `t`: `absStC` of `t`, its link words
+numbered after the sysvar words `pre`, taking the address values `gs`. -/
+def nextSt (pre : List UInt64) (t : St) (gs : List UInt64) : St :=
+  { absStC pre.length t with guesses := gs }
+
+/-- The environment of that entry: the sysvar words `pre`, then the link words, each the value
+`t` holds under `ρ` (`linkValsC`). -/
+def nextEnv (pre : List UInt64) (ρ : Env) (t : St) : Env :=
+  { ρ with vars := pre ++ linkValsC ρ t }
+
+theorem _root_.Trjitt.Decompile.Sym.Same.withGuesses {cx : Ctx} {ρ ρ' : Env} {σ σ' : St} (h : Same cx ρ ρ' σ σ')
+    (gs : List UInt64) : Same cx ρ ρ' σ { σ' with guesses := gs } :=
+  ⟨h.pc, h.nsym, h.regs, h.nframes, h.frames, h.used, fun r hr j => by
+    have := h.cells r hr j
+    cases r <;> exact this⟩
+
+/-- **The link between consecutive instances**: the entry `nextSt` under `nextEnv` holds what
+`t` holds under `ρ`, so `Linked` holds of an instance that stopped in `t` and the next. -/
+theorem same_next (cx : Ctx) (ρ : Env) (t : St) (pre gs : List UInt64) (hsz : t.regs.size = 11) :
+    Same cx ρ (nextEnv pre ρ t) t (nextSt pre t gs) :=
+  (absStC_same cx ρ t pre hsz).withGuesses gs
+
 /-- A segment instance that reaches the outermost exit charged at most its budget. -/
 theorem segRun_exit_used {cx : Ctx} {stop : Nat → Bool} {budget n : Nat} {σ : St}
     {hints h' : List Bool} {t : St} {cs : List Cond}

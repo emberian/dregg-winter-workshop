@@ -1,6 +1,6 @@
 import SolanaLift.Path.RunDump
 import SolanaLift.Path.RunLift
-import SolanaLift.Path.Bridge
+import SolanaLift.Path.Plan
 import SolanaLift.Path.Shape
 import PanZk.Zkvm.LaneBytes
 
@@ -128,11 +128,6 @@ def condStr : Cond → String
   | .jcc w32 c a b t =>
     s!"{if w32 then "jmp32" else "jmp64"} {reprStr c} ({eStr a}) ({eStr b}) taken={t}"
   | .call c => s!"call record: {c.msg.length} message bytes, results from var {c.out}"
-
-def condHolds (ρ : Env) : Cond → Bool
-  | .jcc w32 jc a b t => evalJcc w32 jc (a.eval ρ) (b.eval ρ) == t
-  | .call c => (ρ.crypto.sha256 (c.msgBytes ρ)).data == (c.digest ρ).data &&
-      c.curve.eval ρ == (if ρ.crypto.onCurve (c.digest ρ) then 1 else 0)
 
 /-- The multiplications and divisions of an expression tree, each node once per occurrence. -/
 partial def mulsOf : E → Nat
