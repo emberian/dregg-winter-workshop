@@ -77,7 +77,19 @@ fn run<E: ChallengeField>(params: &BinPcsParams, words: &[u64], reps: usize) -> 
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    measure(&std::env::args().skip(1).collect::<Vec<_>>());
+}
+
+/// The same run from a test harness (the integrator builds examples as test binaries):
+/// `FIELD192_ARGS="both both 3 24 28" <binary> --ignored --exact measure_from_env --nocapture`.
+#[test]
+#[ignore]
+fn measure_from_env() {
+    let args = std::env::var("FIELD192_ARGS").expect("FIELD192_ARGS");
+    measure(&args.split_whitespace().map(String::from).collect::<Vec<_>>());
+}
+
+fn measure(args: &[String]) {
     assert!(args.len() >= 4, "usage: <192|320|both> <offchain|chain|both> <reps> <bit_vars>...");
     let widths: &[usize] = match args[0].as_str() {
         "192" => &[192],
