@@ -766,6 +766,100 @@ theorem parent_spec (cd : Bytes) {lvl N E r cp i : Nat} {d : Bytes} {G : Nat →
               idx := fun x hx => P.idx x (by simp [hx]) }
     · rw [tv _ (by omega) (by omega) (by omega), yv _ (by omega), xv _ (by omega)]
 
+/-! ## One level's pass -/
+
+/-- The pass state, with the level's result `spec` read off what is left. -/
+def PassInv (cd : Bytes) (w : World) (lvl N E lv0 : Nat)
+    (spec : Option (List (Nat × Bytes) × List Bytes)) (s : Frame.State) : Prop :=
+  ∃ G Out Rem r cp, Line w G [] s ∧ PState lvl N E G Out Rem r cp ∧
+    spec = (passRows lvl Rem (sibsAt cd cp E)).map (fun (l, s) => (Out ++ l, s)) ∧ val G 1184 = lv0
+
+section Pass
+variable {fns : Array EvmFn} {ctx : CallContext} {rank hidden : Nat}
+  {R : Except Fault Frame.Exit → Prop} {w : World}
+
+/-- **A level's pass**: the loop of parents runs `passRows` to the end of the level's rows. -/
+theorem pass_line (hR : NoFinOk R) {cv cds : Nat} (hc : CtxVals ctx cv cds)
+    (hfn : fns[10]? = some Zku1.fKNode) (hrank : 10 < rank) {lvl N E lv0 : Nat}
+    {spec : Option (List (Nat × Bytes) × List Bytes)} :
+    EvmHoare fns ctx rank hidden (PassInv ctx.calldata w lvl N E lv0 spec)
+      (fun s => ∃ G Out r cp, Line w G [] s ∧ PState lvl N E G Out [] r cp ∧
+        spec = some (Out, sibsAt ctx.calldata cp E) ∧ val G 1184 = lv0) R
+      (EvmDsl.whileDo (EvmDsl.eLt (ld 0x420) (ld 0x400)) parentS) := by
+  let cd := ctx.calldata
+  refine hoare_while hR.haltOk hR.err (Ib := fun s => ∃ G Out i d rest r cp, Line w G [] s ∧
+      PState lvl N E G Out ((i, d) :: rest) r cp ∧
+      spec = (passRows lvl ((i, d) :: rest) (sibsAt cd cp E)).map (fun (l, s) => (Out ++ l, s)) ∧
+      val G 1184 = lv0)
+    (fun s t ⟨G, Out, Rem, r, cp, hs, P, hsp, hl⟩ k e =>
+      ⟨G, Out, Rem, r, cp, line_stable _ _ _ s t hs k e, P, hsp, hl⟩) ?_ ?_
+  · intro s ⟨G, Out, Rem, r, cp, hs, P, hsp, hl⟩
+    have kc : krun cv cds cd (EvmDsl.eLt (ld 0x420) (ld 0x400)) (G, []) =
+        some (G, [if val G 1056 < val G 1024 then 1 else 0]) := rfl
+    have h := (krun_sound (fns := fns) (rank := rank) (hidden := hidden) (w := w) hR.haltOk hc _ kc) s hs
+    revert h
+    cases evalStmt fns ctx rank (EvmDsl.eLt (ld 0x420) (ld 0x400)) hidden s with
+    | halt o => exact id
+    | cont t =>
+      intro ht
+      have hc' := P.count
+      rw [P.rp, P.stop] at ht
+      refine branch_line (fun hne u hu => ?_) (fun h0 u hu => ?_) ht
+      · rcases Rem with _ | ⟨⟨i, d⟩, rest⟩
+        · simp at hc'; subst hc'; simp at hne
+        · exact ⟨G, Out, i, d, rest, r, cp, hu, P, hsp, hl⟩
+      · rcases Rem with _ | ⟨⟨i, d⟩, rest⟩
+        · refine ⟨G, Out, r, cp, hu, P, ?_, hl⟩
+          rw [hsp]; simp [passRows]
+        · simp at hc' h0; omega
+  · intro s ⟨G, Out, i, d, rest, r, cp, hs, P, hsp, hl⟩
+    refine Tactics.hoare_weaken (fun _ h => h) (fun t ht => ?_) (fun _ h => h)
+      (parent_line (w := w) (hidden := hidden) hR hc hfn hrank G) s hs
+    obtain ⟨hok, ht⟩ := ht
+    obtain ⟨o, rest2, r2, cp2, hstep, P2, h1184⟩ := parent_spec cd P hok
+    refine ⟨parentMem cd G, Out ++ [o], rest2, r2, cp2, ht, P2, ?_, by rw [h1184, hl]⟩
+    rw [hsp, hstep]
+    cases passRows lvl rest2 (sibsAt cd cp2 E) with
+    | none => rfl
+    | some p => obtain ⟨l, s⟩ := p; simp
+
+end Pass
+
+theorem passRows_idx (lvl B : Nat) : ∀ (L : List (Nat × Bytes)) (S : List Bytes) l s',
+    passRows lvl L S = some (l, s') → (∀ x ∈ L, x.1 < B) → ∀ x ∈ l, x.1 < B
+  | [], S, l, s', h, _ => by simp [passRows] at h; obtain ⟨rfl, -⟩ := h; simp
+  | [(i, d)], [], l, s', h, _ => by simp [passRows] at h
+  | [(i, d)], s :: ss, l, s', h, hb => by
+    simp [passRows] at h; obtain ⟨rfl, -⟩ := h
+    intro x hx; simp at hx; subst hx
+    have := hb (i, d) (by simp); simp [one]; omega
+  | (i, d) :: (j, e) :: rest, S, l, s', h, hb => by
+    have hi := hb (i, d) (by simp)
+    simp only at hi
+    by_cases hj : j = i ^^^ 1
+    · rw [passRows_pair lvl i j d e rest S hj] at h
+      obtain ⟨⟨l', s''⟩, h', he⟩ := Option.map_eq_some_iff.mp h
+      simp only [Prod.mk.injEq] at he
+      obtain ⟨rfl, rfl⟩ := he
+      intro x hx
+      simp only [List.mem_cons] at hx
+      rcases hx with rfl | hx
+      · simp; omega
+      · exact passRows_idx lvl B rest S l' _ h' (fun y hy => hb y (by simp [hy])) x hx
+    · cases S with
+      | nil => simp [passRows, hj] at h
+      | cons s ss =>
+        rw [passRows_sib lvl i d s _ ss (fun j' e' r' h' hj' => hj (by
+          injection h' with h1 _; injection h1 with h3 _; rw [h3]; exact hj'))] at h
+        obtain ⟨⟨l', s''⟩, h', he⟩ := Option.map_eq_some_iff.mp h
+        simp only [Prod.mk.injEq] at he
+        obtain ⟨rfl, rfl⟩ := he
+        intro x hx
+        simp only [List.mem_cons] at hx
+        rcases hx with rfl | hx
+        · simp [one]; omega
+        · exact passRows_idx lvl B ((j, e) :: rest) ss l' _ h' (fun y hy => hb y (List.mem_cons_of_mem _ hy)) x hx
+
 #assert_std_axioms climb_rows climbAll_rows rootFromOpening_rows
 
 end Dreggference.Evm.Jsp2TreeCall
