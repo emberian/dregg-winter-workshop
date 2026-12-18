@@ -2426,6 +2426,20 @@ fn verify_slab_circuit_layout(
     if !plan.shout_cos.is_empty() || !plan.call_cos.is_empty() {
         return verify_hiding_rust(&plan, &statement, profile, dest, proof);
     }
+    let runs = hiding_runs(&plan, proof)?;
+    laps.lap("verify: plan");
+    verify_hiding_flat(&plan.layout, &plan.shapes(), &proof.opening, TRANSCRIPT_TAG, &statement, profile, dest, runs)?;
+    laps.lap("verify: compiled sequence and opening");
+    Ok(())
+}
+
+/// The flat verifier's runs of a hiding proof on `plan` (no lookups, no Keccak-f calls), in the
+/// prover's order: the word rows, each multiplier, each arx program, the wiring.
+#[allow(clippy::type_complexity)]
+fn hiding_runs<'p>(
+    plan: &SlabCircuitPlan<'_>,
+    proof: &'p SlabCircuitProof,
+) -> Result<Vec<crate::flat_lean::FlatRun<'p, crate::hidden::Recorder<'p>>>, SlabCircuitError> {
     let layout = &plan.layout;
     let mut runs = vec![hidden_run(&plan.word_co, layout, &proof.and_proof, |x| plan.word_co.flat_run(layout, x)).map_err(SlabCircuitError::WordOps)?];
     for (co, x) in plan.mul_cos.iter().zip(&proof.mul_proofs) {
@@ -2435,10 +2449,7 @@ fn verify_slab_circuit_layout(
         runs.push(hidden_run(co, layout, x, |x| co.flat_run(layout, x)).map_err(SlabCircuitError::Arx)?);
     }
     runs.push(hidden_run(&plan.wiring, layout, &proof.wiring_proof, |x| plan.wiring.flat_run(false, layout, x)).map_err(SlabCircuitError::Wiring)?);
-    laps.lap("verify: plan");
-    verify_hiding_flat(layout, &plan.shapes(), &proof.opening, TRANSCRIPT_TAG, &statement, profile, dest, runs)?;
-    laps.lap("verify: compiled sequence and opening");
-    Ok(())
+    Ok(runs)
 }
 
 /// One coprocessor's hiding run of the flat verifier: its run on the proof's padded payload
@@ -3835,6 +3846,55 @@ mod tests {
         assert!(verify_slab_circuit(&c, &[], b"pure-and", BinZkProfile::Everyday80, dsig_binfield::Destination::Offchain, &tampered).is_err());
     }
 
+    /// The hiding verifier of a plan without lookups runs the compiled sequence (`FlatC.verify`,
+    /// ending `2`): the word rows' run with its one product checked by `SealC.check`, the wiring,
+    /// the hiding claim batch and the bank fold, then the opening. Refused: a padded product wire,
+    /// cross term or opened value changed by one (the product check's two facts are bank queries,
+    /// folded into the word claim the opening checks), the claim batch's final value changed, a
+    /// claim descriptor naming another scratch value or draw range, a run whose declared products
+    /// are not its bank block's.
+    #[test]
+    fn hiding_verifier_runs_the_compiled_sequence() {
+        let mut b = b"SLBC".to_vec();
+        for v in [1u32, 3, 0, 1, 0, 0, 0] {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        b.extend([word(0), word(1), word(2)].concat());
+        let c = LoadedSlabCircuit::from_slbc_bytes(&b).unwrap();
+        let w = vec![0xAAAA_5555_1234_5678u64, 0xF0F0_0F0F_8765_4321u64, 0xAAAA_5555_1234_5678u64 & 0xF0F0_0F0F_8765_4321u64];
+        let (profile, dest, ctx) = (BinZkProfile::Everyday80, dsig_binfield::Destination::Offchain, b"flat".as_slice());
+        let proof = prove_slab_circuit(&c, &[], &w, ctx, profile, dest, &mut XofRng::from_seed([0x4F; 32])).unwrap();
+        let plan = c.build_instance_plan(&[], false).unwrap();
+        assert!(plan.shout_cos.is_empty() && plan.call_cos.is_empty(), "the compiled path");
+        assert!(proof.and_proof.products().len() == 1, "one product to check");
+        assert_eq!(verify_slab_circuit(&c, &[], ctx, profile, dest, &proof), Ok(()));
+
+        let changed = |f: &dyn Fn(&mut SlabCircuitProof)| {
+            let mut p = proof.clone();
+            f(&mut p);
+            verify_slab_circuit(&c, &[], ctx, profile, dest, &p)
+        };
+        assert!(changed(&|p| p.and_proof.tamper_for_test(|_, w, _, _| w[0] += BinExt::ONE)).is_err());
+        assert!(changed(&|p| p.and_proof.tamper_for_test(|_, _, x, _| x[0] += BinExt::ONE)).is_err());
+        assert!(changed(&|p| p.and_proof.tamper_for_test(|_, _, _, z| z[0] += BinExt::ONE)).is_err());
+        assert!(changed(&|p| {
+            let ZkSlabOpening::Uniform(o) = &mut p.opening;
+            o.batch.value += BinExt::ONE;
+        })
+        .is_err());
+
+        let statement = c.statement_bytes(&[], ctx);
+        let flat = |f: &dyn Fn(&mut Vec<crate::flat_lean::FlatRun<'_, crate::hidden::Recorder<'_>>>)| {
+            let mut runs = hiding_runs(&plan, &proof).unwrap();
+            f(&mut runs);
+            verify_hiding_flat(&plan.layout, &plan.shapes(), &proof.opening, TRANSCRIPT_TAG, &statement, profile, dest, runs)
+        };
+        assert_eq!(flat(&|_| {}), Ok(()));
+        assert_eq!(flat(&|r| r[0].claims[0].j += 1), Err(SlabCircuitError::Refused));
+        assert_eq!(flat(&|r| r[0].claims[0].b += 1), Err(SlabCircuitError::Refused));
+        assert!(flat(&|r| r[0].hid.prods += 1).is_err());
+    }
+
     /// Whole-proof zero knowledge for a full [`LoadedSlabCircuit`] (`WordAndCo` + `IntMulCo` +
     /// two `SelfShoutCo`s + `Wiring`) under `ZKU1`: two distinct valid witnesses
     /// sharing the same `pub_io` produce the EXACT SAME complete proof view (every coprocessor's
@@ -4792,13 +4852,10 @@ mod tests {
     /// the verifier's operations (`ext` products, `p12` Keccak-p[1600,12] permutations, `zero`
     /// checks of the compiled receivers) in all; with `DSIG_SLAB_TRACE=1` and `DSIG_PCS_TRACE=1`
     /// the same counts by stage. Counts need `--features opcount`; without it they are zero.
-    /// `SOLANA_COUNT_BATCH=1` opens the claims through the claim batch instead of directly.
-    #[test]
-    #[ignore = "needs SOLANA_STEP_DIR holding the emitted bank step circuit"]
-    fn bank_step_transparent_counts() {
-        use dsig_binfield::pcs::BinPcsParams;
-        use dsig_field::opcount::{OPS, Op, snapshot};
-        use std::time::Instant;
+    /// The bank step of `SOLANA_STEP_DIR` (stem `SOLANA_STEP_STEM`, default
+    /// `solana_bank_step_open`): its stem, circuit, witness (run from the vector's placed words) and
+    /// public words, the circuit's output checked against the recorded bank hash.
+    fn bank_step() -> (String, LoadedSlabCircuit, Vec<u64>, Vec<u64>) {
         let stem = std::env::var("SOLANA_STEP_STEM").unwrap_or_else(|_| "solana_bank_step_open".into());
         let dirs = std::env::var("SOLANA_STEP_DIR").expect("SOLANA_STEP_DIR");
         let read = |name: &str| {
@@ -4824,6 +4881,52 @@ mod tests {
         let io: Vec<u64> = circuit.pub_io_words().iter().map(|&i| witness[i]).collect();
         let digest: Vec<u8> = io[io.len() - 8..].iter().flat_map(|&x| (x as u32).to_be_bytes()).collect();
         assert_eq!(digest, frozen, "the circuit's output is the recorded bank hash");
+        (stem, circuit, witness, io)
+    }
+
+    /// The bank step's hiding proof (Everyday80, off-chain rows), verified by the compiled sequence
+    /// (`FlatC.verify`, ending `2`); `SOLANA_COUNT_RUNS=n` then times `n` verifies by it and `n` by
+    /// the Rust sequence it replaced (`verify_hiding_rust`), alternating, the least wall time of
+    /// each (each with its plan).
+    #[test]
+    #[ignore = "needs SOLANA_STEP_DIR holding the emitted bank step circuit"]
+    fn bank_step_hiding_counts() {
+        use std::time::Instant;
+        let (stem, circuit, witness, io) = bank_step();
+        let (profile, dest, context) = (BinZkProfile::Everyday80, Destination::Offchain, b"dsig-slab/bank-step-counts".as_slice());
+        let t0 = Instant::now();
+        let proof = prove_slab_circuit(&circuit, &io, &witness, context, profile, dest, &mut XofRng::from_seed([0xB6; 32])).unwrap();
+        println!("{stem} hiding: prove {:.1} ms, {} B", t0.elapsed().as_secs_f64() * 1e3, proof.to_wire_bytes().len());
+        let plan = circuit.build_instance_plan(&io, false).unwrap();
+        assert!(plan.shout_cos.is_empty() && plan.call_cos.is_empty(), "the compiled path");
+        let t0 = Instant::now();
+        verify_slab_circuit(&circuit, &io, context, profile, dest, &proof).unwrap();
+        println!("{stem} hiding: verify {:.2} ms", t0.elapsed().as_secs_f64() * 1e3);
+        let runs: usize = std::env::var("SOLANA_COUNT_RUNS").map_or(0, |v| v.parse().expect("SOLANA_COUNT_RUNS"));
+        let (mut flat, mut rust) = (f64::INFINITY, f64::INFINITY);
+        for _ in 0..runs {
+            let t0 = Instant::now();
+            verify_slab_circuit(&circuit, &io, context, profile, dest, &proof).unwrap();
+            flat = flat.min(t0.elapsed().as_secs_f64() * 1e3);
+            let t0 = Instant::now();
+            let plan = circuit.build_instance_plan(&io, false).unwrap();
+            let statement = circuit.statement_bytes(&io, context);
+            verify_hiding_rust(&plan, &statement, profile, dest, &proof).unwrap();
+            rust = rust.min(t0.elapsed().as_secs_f64() * 1e3);
+        }
+        if runs > 0 {
+            println!("{stem} hiding: verify least of {runs}: compiled sequence {flat:.2} ms, Rust sequence {rust:.2} ms (each with its plan)");
+        }
+    }
+
+    /// `SOLANA_COUNT_BATCH=1` opens the claims through the claim batch instead of directly.
+    #[test]
+    #[ignore = "needs SOLANA_STEP_DIR holding the emitted bank step circuit"]
+    fn bank_step_transparent_counts() {
+        use dsig_binfield::pcs::BinPcsParams;
+        use dsig_field::opcount::{OPS, Op, snapshot};
+        use std::time::Instant;
+        let (stem, circuit, witness, io) = bank_step();
         let plan = circuit.build_plan(&io).unwrap();
         println!(
             "{stem}: {} words, {} rows, arx instances {:?}, table 2^{} logical, 2^{} committed; counting {}; threads {}",

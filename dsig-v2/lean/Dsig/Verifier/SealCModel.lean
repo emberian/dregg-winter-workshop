@@ -1,6 +1,7 @@
 import Dsig.Verifier.SealC
 import Dsig.Piop.Core
 import Dsig.Tactics.StdAxioms
+import Dsig.Tactics.FieldAlg
 
 /-! # What the compiled product check states
 
@@ -16,6 +17,9 @@ cross terms and opened values the proof sent, and the challenge `e` the transcri
 * `check_ok`: on words whose slot arithmetic does not wrap (`WordsOk`), the check accepts iff
   every product's two facts are zero; the scratch list is the products, the cross terms, `e`
   and the opened values.
+* `check_binds`: when the check accepts, each product's wire under the bank `W_j` is the product
+  of its factors, or `e` is the one value `(b α - X_j) / (W_j - a b)`, which is fixed by what the
+  transcript absorbed before `e` was drawn.
 * `fold_ok`: the bank fold (`SealC.fold`, `se_fold`) on `n ≥ 1` queries accepts iff
   `Σ_{i < n} e^i q_i = 0` (`psum`), `q_i` query `i`'s value under the bank and `e` the drawn `λ`.
 
@@ -225,6 +229,45 @@ theorem check_ok (hw : WordsOk env) :
     rw [Bool.true_and, UInt64.toNat_zero, allFrom_iff]
     exact ⟨fun h j hj => h j (Nat.zero_le _) hj, fun h j _ hj => h j hj⟩
 
+/-! ## The product check binds each product -/
+
+/-- The two facts of one product leave `e` one value when the wire is not the product: with
+`a e + α + z = 0` and `b z + W e + X = 0`, `e (W - a b) = b α - X`. -/
+theorem facts_bind {K : Type} [LawfulCommRing K] (a b α z W X e : K)
+    (h1 : add (add (mul a e) α) z = zero) (h2 : add (add (mul b z) (mul W e)) X = zero) :
+    mul e (sub W (mul a b)) = sub (mul b α) X := by
+  apply eq_of_sub_eq_zero
+  have : sub (mul e (sub W (mul a b))) (sub (mul b α) X)
+      = sub (add (add (mul b z) (mul W e)) X) (mul b (add (add (mul a e) α) z)) := by
+    field_alg
+  rw [this, h1, h2, mul_zero, sub_self]
+
+/-- **The compiled product check binds each product.** If `check` (what `se_seal` runs) accepts at
+the model from an empty scratch list, on words whose slot arithmetic does not wrap, then for each
+product `j` (slots from `s = base + sends + 3 j`) the padded wire's value under the bank,
+`W_j = w_j + b(s)`, is the product of the factors' values `a b`, or `e` is the one value
+`(b · b(s + 1) - X_j) / (W_j - a b)` with `X_j = x_j + b(s + 2)`. Every term of that value (the
+factors, the bank, the products and cross terms) is fixed before the transcript draws `e`, so the
+second case is the event `HiddenAlgebra.product_check_sound` bounds by `1 / |F|` per product.
+Hypotheses: `hw` by the caller's shape (the slots are bank slots); `h` the check's verdict. -/
+theorem check_binds {K : Type} [LawfulField K] (env : Env K) (hw : WordsOk env)
+    (h : (check (Model env) (⟨[], true⟩ : Tok env)).ok = true) (j : Nat) (hj : j < (env.w 2).toNat) :
+    let s := (env.w 0).toNat + (env.w 1).toNat + 3 * j
+    let W := add (m env 0 j) (env.bank s)
+    let ab := mul (env.fac j 0) (env.fac j 1)
+    W = ab ∨
+      env.e = mul (sub (mul (env.fac j 1) (env.bank (s + 1))) (add (m env 1 j) (env.bank (s + 2))))
+        (LawfulField.inv (sub W ab)) := by
+  intro s W ab
+  obtain ⟨h1, h2⟩ := (check_ok hw).1 h j hj
+  have hb := facts_bind (env.fac j 0) (env.fac j 1) (env.bank (s + 1)) (m env 2 j) W
+    (add (m env 1 j) (env.bank (s + 2))) env.e h1 h2
+  by_cases hW : W = ab
+  · exact Or.inl hW
+  · right
+    have hne : sub W ab ≠ zero := fun h0 => hW (eq_of_sub_eq_zero h0)
+    rw [← hb, mul_assoc, LawfulField.mul_inv_cancel _ hne, mul_one]
+
 /-! ## The bank fold -/
 
 /-- `λ^k`. -/
@@ -297,3 +340,4 @@ theorem fold_ok (hn : env.w 0 ≠ 0) :
 end Dsig.Verifier.SealCModel
 
 #assert_std_axioms Dsig.Verifier.SealCModel.check_ok Dsig.Verifier.SealCModel.fold_ok
+  Dsig.Verifier.SealCModel.facts_bind Dsig.Verifier.SealCModel.check_binds
