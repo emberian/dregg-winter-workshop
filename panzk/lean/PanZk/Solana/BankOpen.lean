@@ -26,6 +26,20 @@ different outputs (`ChangeOk`). Liveness of the images is not checked here: what
 openings to the chain's images is `Solana.Root`, which compares a chain of
 such steps with the chain of the images themselves (`Solana.OpenStep` makes a satisfying trace a
 `Solana.Root.Step`).
+
+## Old sides read from earlier banks
+
+A change may instead READ its old side (`Change.read`): the step holds the old image's root output
+words and its 256 lattice words as committed words (`readOut`, `readLat`) and subtracts those
+lattice words from the vector as an opened side's are, with no opening, no address rows and no
+compressions for that side. What binds those words is not this circuit but an earlier bank's
+opening of the same record: the step of the next slot holds a copy of this slot's after records
+(`recordWords` each; `stepCircuit`'s `prev` words) and its read sides are found among them, and
+`Solana.Root.Shape` needs only that each record is bound by SOME opening. A read side of a pair
+keeps the new side's opening as it is (the same chunks, the same closed chaining values, now read
+by the new side alone), and the pair's two root outputs still differ at `Change.diff`. A shape
+with no read side is laid out word for word as before; `stepCircuit_sound` states what a trace
+holds for such shapes (`Change.WF.noRead`).
 -/
 
 namespace PanZk.Solana.BankOpen
@@ -53,6 +67,8 @@ structure Change where
   new : Option Nat
   opened : List Nat
   diff : Nat
+  /-- The old side is read from an earlier bank's after records instead of opened. -/
+  read : Bool := false
   deriving Repr, DecidableEq
 
 /-- Both images present, of one length: a pair opening. -/
@@ -75,6 +91,9 @@ structure Change.WF (c : Change) : Prop where
   old : ∀ l, c.old = some l → 73 ≤ l ∧ l ≤ maxImage
   new : ∀ l, c.new = some l → 73 ≤ l ∧ l ≤ maxImage
   diff : c.diff < 24
+  /-- `stepCircuit_sound` speaks of opened sides; a read side's record is bound by an earlier
+  step's opening (module docs). -/
+  noRead : c.read = false
 
 /-- A change placed from word `b`: the closed chaining values of a pair from `cvb`, each present
 side's length and base, the address words `sb .. sb + 31`, a pair's difference carry `db`, the
@@ -83,6 +102,8 @@ structure Placed where
   change : Change
   cvb : Nat
   old : Option (Nat × Nat)
+  /-- A read old side's first word (`readOut`). -/
+  read : Option Nat
   new : Option (Nat × Nat)
   sb : Nat
   db : Nat
@@ -102,13 +123,25 @@ def sideEndAt (c : Change) (cvb : Nat) : Option Nat → Nat → Nat
   | none, b => b
   | some l, b => sideEnd l (c.skel l) b
 
+/-- A read old side from word `n`: its 24 root output words (`outVal`'s order), its 256 lattice
+words (four coordinates a word), then the accumulation of `LatticePack.laneBlock`. -/
+def readOut (n : Nat) : Nat := n
+def readLat (n : Nat) : Nat := n + 24
+def readAcc (n : Nat) : Nat := n + 280
+def readEnd (n : Nat) : Nat := n + 1048
+
+/-- The words of one after record a later step reads its old sides from: the 32 address bytes a
+word each, the image length, the 24 root output words and the 256 lattice words. -/
+def recordWords : Nat := 32 + 1 + 24 + 256
+
 def placeOne (c : Change) (more : Bool) (b : Nat) : Placed :=
   let bo := b + 8 * (match c.old with | some l => cvCount (c.skel l) | none => 0)
-  let nb := sideEndAt c b c.old bo
+  let nb := if c.read then readEnd bo else sideEndAt c b c.old bo
   let sb := sideEndAt c b c.new nb
   let db := sb + 32
   let ob := db + (if c.paired then 1 else 0)
-  ⟨c, b, c.old.map (·, bo), c.new.map (·, nb), sb, db, ob, ob + (if more then 32 else 0)⟩
+  ⟨c, b, if c.read then none else c.old.map (·, bo), if c.read then some bo else none,
+    c.new.map (·, nb), sb, db, ob, ob + (if more then 32 else 0)⟩
 
 def place : List Change → Nat → List Placed
   | [], _ => []
@@ -125,6 +158,13 @@ def termAt (p : Placed) (add : Bool) (acc : Nat × Nat) :
     Option (Nat × Nat) → List SlabAndRow × (Nat × Nat)
   | none => ([], acc)
   | some (l, b) => (sideRows l (p.skel l) cbase p.cvb add acc b, sideSumAcc l (p.skel l) b)
+
+/-- The old side's term: its opening's, or a read side's lattice words subtracted as one block. -/
+def oldAt (p : Placed) (acc : Nat × Nat) : List SlabAndRow × (Nat × Nat) :=
+  match p.read with
+  | some n => ((LatticePack.laneBlock false acc (readLat n) (readAcc n)).unrollAnd,
+      LatticePack.laneSumAcc (readAcc n))
+  | none => termAt p false acc p.old
 
 def termInstsAt (p : Placed) : Option (Nat × Nat) → List (List Nat × List Nat)
   | none => []
@@ -151,17 +191,29 @@ def outWord (o : OutLoc) (d : Nat) : Nat :=
 def outVal (o : Output) (d : Nat) : UInt32 :=
   if h : d < 8 then o.cv[d] else if h' : d - 8 < 16 then o.block[d - 8] else 0
 
-/-- A pair's two root outputs differ at word `diff`. -/
+/-- The 32-bit words `x` and `y` differ: the carry chain `c` of `x << 32 ⊕ y << 32` plus all ones
+carries out of bit 63. -/
+def neRows (x y c : Nat) : List SlabAndRow :=
+  [carryRow ((SlabLin.shift x (.sll 32)).xor (SlabLin.shift y (.sll 32)))
+      (SlabLin.const (BitVec.allOnes 64)) SlabLin.zero c,
+   SlabAndRow.eqLin (sr63 c) (SlabLin.const 1#64)]
+
+/-- A pair's two root outputs differ at word `diff` (a read old side's committed word). -/
 def diffRows (p : Placed) : List SlabAndRow :=
-  match p.old, p.new with
-  | some (l, b), some (l', b') =>
-    if p.change.paired then
-      [carryRow ((SlabLin.shift (outWord (p.side l b).loc.outLoc p.change.diff) (.sll 32)).xor
-          (SlabLin.shift (outWord (p.side l' b').loc.outLoc p.change.diff) (.sll 32)))
-        (SlabLin.const (BitVec.allOnes 64)) SlabLin.zero p.db,
-       SlabAndRow.eqLin (sr63 p.db) (SlabLin.const 1#64)]
-    else []
-  | _, _ => []
+  match p.read with
+  | some n => match p.new with
+    | some (l', b') =>
+      if p.change.paired then
+        neRows (readOut n + p.change.diff) (outWord (p.side l' b').loc.outLoc p.change.diff) p.db
+      else []
+    | none => []
+  | none =>
+    match p.old, p.new with
+    | some (l, b), some (l', b') =>
+      if p.change.paired then
+        neRows (outWord (p.side l b).loc.outLoc p.change.diff) (outWord (p.side l' b').loc.outLoc p.change.diff) p.db
+      else []
+    | _, _ => []
 
 /-- The address of `p` is below the address of `q`. -/
 def orderRows (p q : Placed) : List SlabAndRow :=
@@ -169,7 +221,7 @@ def orderRows (p q : Placed) : List SlabAndRow :=
     [SlabAndRow.eqLin (sr63 p.ob) (SlabLin.const 1#64)]
 
 def changeRows (acc : Nat × Nat) (p : Placed) : List SlabAndRow × (Nat × Nat) :=
-  let o := termAt p false acc p.old
+  let o := oldAt p acc
   let n := termAt p true o.2 p.new
   (o.1 ++ n.1 ++ keyRows p p.old ++ keyRows p p.new ++ diffRows p, n.2)
 
@@ -199,8 +251,13 @@ def termAtBlocks (p : Placed) (add : Bool) (acc : Nat × Nat) : Option (Nat × N
 def changeFixed (p : Placed) : List SlabAndRow :=
   termAtFixed p p.old ++ termAtFixed p p.new ++ keyRows p p.old ++ keyRows p p.new ++ diffRows p
 
+def oldBlocks (p : Placed) (acc : Nat × Nat) : List UniformRowBlock :=
+  match p.read with
+  | some n => [LatticePack.laneBlock false acc (readLat n) (readAcc n)]
+  | none => termAtBlocks p false acc p.old
+
 def changeBlocks (acc : Nat × Nat) (p : Placed) : List UniformRowBlock :=
-  termAtBlocks p false acc p.old ++ termAtBlocks p true (termAt p false acc p.old).2 p.new
+  oldBlocks p acc ++ termAtBlocks p true (oldAt p acc).2 p.new
 
 def stepFixed : List Placed → Nat × Nat → List SlabAndRow
   | [], _ => []
@@ -222,12 +279,23 @@ theorem termAt_cov (p : Placed) (add : Bool) (acc : Nat × Nat) (x : Option (Nat
     · exact .inl hr
     · exact .inr ⟨_, List.mem_singleton_self _, hr⟩
 
+theorem oldAt_cov (p : Placed) (acc : Nat × Nat) :
+    ∀ r ∈ (oldAt p acc).1, Cov (termAtFixed p p.old) (oldBlocks p acc) r := by
+  intro r hr
+  cases e : p.read with
+  | none =>
+    simp only [oldAt, oldBlocks, e] at hr ⊢
+    exact termAt_cov p false acc p.old r hr
+  | some n =>
+    simp only [oldAt, oldBlocks, e] at hr ⊢
+    exact .inr ⟨_, List.mem_singleton_self _, hr⟩
+
 theorem changeRows_cov (acc : Nat × Nat) (p : Placed) :
     ∀ r ∈ (changeRows acc p).1, Cov (changeFixed p) (changeBlocks acc p) r := by
   intro r hr
   simp only [changeRows, List.mem_append] at hr
   rcases hr with (((h | h) | h) | h) | h
-  · exact (termAt_cov _ _ _ _ r h).mono (fun x hx => by simp [changeFixed, hx])
+  · exact (oldAt_cov _ _ r h).mono (fun x hx => by simp [changeFixed, hx])
       (fun b hb => by simp [changeBlocks, hb])
   · exact (termAt_cov _ _ _ _ r h).mono (fun x hx => by simp [changeFixed, hx])
       (fun b hb => by simp [changeBlocks, hb])
@@ -340,11 +408,9 @@ theorem outWord_val (w : Nat → BitVec 64) (ol : OutLoc) (o : Output) (inv : Ou
   · simp only [lo, ↓reduceDIte, show d - 8 < 16 by omega]; exact inv.msg ⟨d - 8, by omega⟩
 
 theorem differ_of (w : Nat → BitVec 64) (x y c : Nat)
-    (h : ∀ r ∈ [carryRow ((SlabLin.shift x (.sll 32)).xor (SlabLin.shift y (.sll 32)))
-        (SlabLin.const (BitVec.allOnes 64)) SlabLin.zero c,
-       SlabAndRow.eqLin (sr63 c) (SlabLin.const 1#64)], r.Sat w) : u (w x) ≠ u (w y) := by
+    (h : ∀ r ∈ neRows x y c, r.Sat w) : u (w x) ≠ u (w y) := by
   intro same
-  simp only [List.mem_cons, List.mem_nil_iff, or_false, forall_eq_or_imp, forall_eq] at h
+  simp only [neRows, List.mem_cons, List.mem_nil_iff, or_false, forall_eq_or_imp, forall_eq] at h
   have cr := (carryRow_spec (fun i hi => by rw [eval_zero]; exact zero_bits i hi) h.1).1
   have t := (eqLin_sat_iff w _ _).1 h.2
   rw [eval_sr63, eval_const] at t
@@ -401,10 +467,14 @@ theorem changeRows_sound (w : Nat → BitVec 64) (hcb : ∀ r ∈ constRows cbas
       ((coordOf w acc i.val : Int) +
         (latOpt ((placeOne c more b).newSide w) i - latOpt ((placeOne c more b).oldSide w) i)) % 65536 := by
   let p := placeOne c more b
+  have nr := hc.noRead
+  have hr0 : p.read = none := by simp [p, placeOne, nr]
+  have eo : oldAt p acc = termAt p false acc p.old := by simp only [oldAt, hr0]
   simp only [changeRows, List.mem_append] at h
-  have ho : ∀ r ∈ (termAt p false acc p.old).1, r.Sat w := fun r hr => h r (.inl (.inl (.inl (.inl hr))))
+  have ho : ∀ r ∈ (termAt p false acc p.old).1, r.Sat w := fun r hr =>
+    h r (.inl (.inl (.inl (.inl (by rw [eo]; exact hr)))))
   have hn : ∀ r ∈ (termAt p true (termAt p false acc p.old).2 p.new).1, r.Sat w :=
-    fun r hr => h r (.inl (.inl (.inl (.inr hr))))
+    fun r hr => h r (.inl (.inl (.inl (.inr (by rw [eo]; exact hr)))))
   have hko : ∀ r ∈ keyRows p p.old, r.Sat w := fun r hr => h r (.inl (.inl (.inr hr)))
   have hkn : ∀ r ∈ keyRows p p.new, r.Sat w := fun r hr => h r (.inl (.inr hr))
   have hd : ∀ r ∈ diffRows p, r.Sat w := fun r hr => h r (.inr hr)
@@ -414,7 +484,7 @@ theorem changeRows_sound (w : Nat → BitVec 64) (hcb : ∀ r ∈ constRows cbas
   have hpn : ∀ y ∈ termRootAt p.new, PInstSat w y := fun y hy => hp y (List.mem_append_right _ hy)
   have lo : ∀ l b', p.old = some (l, b') → 73 ≤ l ∧ l ≤ maxImage := by
     intro l b' e
-    simp only [p, placeOne, Option.map_eq_some_iff] at e
+    simp only [p, placeOne, nr, Bool.false_eq_true, ↓reduceIte, Option.map_eq_some_iff] at e
     obtain ⟨l', e', q⟩ := e
     cases q
     exact hc.old _ e'
@@ -429,7 +499,7 @@ theorem changeRows_sound (w : Nat → BitVec 64) (hcb : ∀ r ∈ constRows cbas
   refine ⟨⟨?_, so.1, sn.1, ?_, ?_, ?_⟩, fun i => ?_⟩
   · rcases hc.present with o | n
     · left
-      simp only [Placed.oldSide, placeOne]
+      simp only [Placed.oldSide, placeOne, nr, Bool.false_eq_true, ↓reduceIte]
       cases e : c.old with
       | none => exact absurd e o
       | some l => simp [sideTree]
@@ -458,12 +528,12 @@ theorem changeRows_sound (w : Nat → BitVec 64) (hcb : ∀ r ∈ constRows cbas
       obtain ⟨h2, rfl⟩ := en
       subst h2; subst h1
       have paired : p.change.paired = true := by
-        simp only [p, placeOne, Option.map_eq_some_iff] at e1 e2
+        simp only [p, placeOne, nr, Bool.false_eq_true, ↓reduceIte, Option.map_eq_some_iff] at e1 e2
         obtain ⟨_, e1', q1⟩ := e1
         obtain ⟨_, e2', q2⟩ := e2
         cases q1; cases q2
         simp [p, placeOne, Change.paired, e1', e2']
-      simp only [diffRows, e1, e2, paired, ↓reduceIte] at hd
+      simp only [diffRows, hr0, e1, e2, paired, ↓reduceIte] at hd
       have ne := differ_of w _ _ _ hd
       obtain ⟨o, ho', io⟩ := side_root w hcb p l1 b1 (lo l1 b1 e1) false acc
         (by simpa [termAt, e1] using ho) (by simpa [termInstsAt, e1] using hbo)
@@ -480,7 +550,7 @@ theorem changeRows_sound (w : Nat → BitVec 64) (hcb : ∀ r ∈ constRows cbas
   · intro i hi
     rcases hc.present with o | n
     · cases e : p.old with
-      | none => exact absurd (by simpa [p, placeOne] using e) o
+      | none => exact absurd (by simpa [p, placeOne, nr] using e) o
       | some x =>
         obtain ⟨l, b'⟩ := x
         exact keyRows_bytes w p l b' (by rw [← e]; exact hko) i hi
@@ -492,8 +562,9 @@ theorem changeRows_sound (w : Nat → BitVec 64) (hcb : ∀ r ∈ constRows cbas
   · have a := so.2 i
     have a' := sn.2 i
     simp only [Bool.false_eq_true, ↓reduceIte] at a a'
-    change (coordOf w (termAt p true (termAt p false acc p.old).2 p.new).2 i.val : Int) =
+    change (coordOf w (termAt p true (oldAt p acc).2 p.new).2 i.val : Int) =
       ((coordOf w acc i.val : Int) + (latOpt (sideTree w p p.new) i - latOpt (sideTree w p p.old) i)) % 65536
+    rw [eo]
     omega
 
 /-! ## All changes -/
@@ -574,10 +645,11 @@ call block of `Blake3Arx.prog` running every side's compressions below the root,
 `Blake3Arx.prog` running the sides' root compressions. Public words as `BankStep.stepCircuit`:
 the 18 inner message words (parent bank hash, signature count, last blockhash) and the 8 words of
 the bank hash; the parent's vector is opened from the parent bank hash, the child's is bound by
-the bank hash. -/
-def stepCircuit (s : List Change) : Dsig.Compiler.SlabCall.Circuit where
+the bank hash. The last `prev` words, after the parent's opening, hold the after records of the
+parent bank (`recordWords` each) that read old sides are found among; no row reads them yet. -/
+def stepCircuit (s : List Change) (prev : Nat := 0) : Dsig.Compiler.SlabCall.Circuit where
   base :=
-    { numWords := openBase s + 800
+    { numWords := openBase s + 800 + prev
       pubIoWords := (List.range 18).map (BankSlab.innerMsg 0) ++
         (List.range 8).map (BankSlab.digestBase 0 + ·)
       andRows := constRows cbase ++ stepFixed (place s changesBase) parentAccA ++ BankStep.bankFixed ++

@@ -1,4 +1,6 @@
 import SolanaLift.Consensus.Emit
+import Std.Data.HashMap
+import Std.Data.HashSet
 
 /-!
 # A bank from Svm's replay of a block
@@ -134,5 +136,58 @@ def emitReplay (dir : System.FilePath) (files : List String) : IO UInt32 := do
         emitBankHash dir b
         if let some x := b.largestNew then emitTerm dir b x
   return refused
+
+/-- The slot of a replayed block and its after records: the address and new image of every change
+with a new side, in the file's order. Nothing is checked: these are the records of banks a step
+reads its old sides from, each of which was checked when its own step was written. -/
+def afterP : Parse (UInt64 × Array (ByteArray × ByteArray)) := do
+  unless (← bytesP 4) == "SBNK".toUTF8 do throw "not a bank change file"
+  unless leWord (← bytesP 4) 0 == 2 do throw "unknown bank change version"
+  let slot ← u64P
+  let _ ← bytesP (8 + 8 + 32 * 4 + 8 + 2048 * 2)
+  let count := (← u64P).toNat
+  let mut out : Array (ByteArray × ByteArray) := #[]
+  for _ in [0:count] do
+    let key ← bytesP 32
+    let _ ← sideP key
+    if let some x ← sideP key then out := out.push (key, x)
+  return (slot, out)
+
+/-- `OUT_DIR replay-lookup FILE PREV ...`: the bank of `FILE` with every old side that equals an
+after image of its address in one of the earlier banks `PREV ...` read instead of opened
+(`BankOpen.Change.read`), and the after records of the bank just before it (the latest `PREV`)
+held as the circuit's last words; written as `solana_bank_step_open_lookup` (`lookup<n>` for `n`
+earlier banks) with its run order. Prints how many old sides are read and from how many banks
+back. -/
+def emitReplayLookup (dir : System.FilePath) (file : String) (prevs : List String) : IO UInt32 := do
+  let (slot, b) ← IO.ofExcept (Bank.ofReplay (← IO.FS.readBinFile file))
+  let keys : Std.HashSet String := b.changes.foldl (fun m c => m.insert (hex c.key)) {}
+  let mut banks : Array (UInt64 × Array (ByteArray × ByteArray)) := #[]
+  for f in prevs do
+    banks := banks.push (← IO.ofExcept ((afterP.run (← IO.FS.readBinFile f)).run' 0))
+  banks := banks.qsort (·.1 < ·.1)
+  let some last := banks.back? | throw (IO.userError "replay-lookup needs an earlier bank")
+  unless last.1 < slot do throw (IO.userError s!"bank {last.1} is not before slot {slot}")
+  -- For every address of this bank, the earlier banks' after images of it, with their slots.
+  let mut after : Std.HashMap String (Array (UInt64 × ByteArray)) := {}
+  for (s, recs) in banks do
+    for (key, img) in recs do
+      let k := hex key
+      if keys.contains k then after := after.insert k ((after.getD k #[]).push (s, img))
+  let back (c : Change) : Option Nat := do
+    let x ← c.old
+    let hits := (after.getD (hex c.key) #[]).filter (·.2 == x)
+    let (s, _) ← hits.back?
+    return (slot - s).toNat
+  let mut hist : Array Nat := Array.replicate 65 0
+  let mut olds := 0
+  for c in b.changes do
+    if c.old.isSome then olds := olds + 1
+    if let some d := back c then hist := hist.modify (min d 64) (· + 1)
+  let reads := hist.foldl (· + ·) 0
+  IO.println s!"slot {slot}: {olds} old sides, {reads} equal an after image of their address in the {banks.size} earlier banks (slots {banks[0]!.1}..{last.1}); by slots back: {(List.range 65).filterMap fun d => if hist[d]! = 0 then none else some (d, hist[d]!)}"
+  let tag := if banks.size == 1 then "lookup" else s!"lookup{banks.size}"
+  emitOpenStep dir b tag (fun c => (back c).isSome) last.2
+  return 0
 
 end SolanaLift.Consensus
