@@ -56,7 +56,7 @@ use crate::layout::Layout;
 use crate::slab::{Bits, Claim};
 
 pub(crate) const LABEL_PRODUCTS: &[u8] = b"dsig-spine/hidden/products";
-const LABEL_OPENED: &[u8] = b"dsig-spine/hidden/opened";
+pub(crate) const LABEL_OPENED: &[u8] = b"dsig-spine/hidden/opened";
 
 /// A value of the verifier's algebra: sums and multiples by public scalars.
 pub trait Val: Clone + From<BinExt> + core::ops::Add<Output = Self> + core::ops::Mul<BinExt, Output = Self> {
@@ -1667,7 +1667,8 @@ impl<'a> Recorder<'a> {
         Hid::padded(self.products[j], self.product_slots(j)[0])
     }
 
-    /// The product check's two linear queries per product, with `e` drawn after `w'` and `t'`.
+    /// The product check's two linear queries per product, with `e` drawn after `w'` and `t'`:
+    /// the prover's replay of what the verifier's compiled check ([`crate::seal_lean`]) states.
     fn check_products(&mut self, cross: &[BinExt], opened: &[BinExt], e: BinExt) {
         for j in 0..self.factors.len() {
             let [_, s_alpha, s_t] = self.product_slots(j);
@@ -1714,8 +1715,10 @@ impl<'a> Recorder<'a> {
         Some(((core::mem::take(&mut self.products), cross, opened), self.queries))
     }
 
-    /// Verifier: finish after the coprocessor's verifier. The block's linear queries, or `None`
-    /// when the proof does not have the declared shape or a public check failed.
+    /// Verifier: finish after the coprocessor's verifier: the product check compiled from Lean
+    /// (`Dsig.Verifier.SealC.check`, [`crate::seal_lean`]) on the proof's products, cross terms and
+    /// opened values. The block's linear queries, or `None` when the proof does not have the
+    /// declared shape or a public check failed.
     pub fn seal_verifier(mut self, cross: &[BinExt], opened: &[BinExt], t: &mut BinTranscript) -> Option<Vec<SparseQuery>> {
         let n = self.shape.products;
         if self.bad || self.sent != self.shape.sends || self.factors.len() != n || cross.len() != n || opened.len() != n {
@@ -1725,14 +1728,19 @@ impl<'a> Recorder<'a> {
         if products.len() != n {
             return None;
         }
-        if n > 0 {
-            t.absorb_ext(LABEL_PRODUCTS, products);
-            t.absorb_ext(LABEL_PRODUCTS, cross);
-            let e = t.challenge_ext();
-            t.absorb_ext(LABEL_OPENED, opened);
-            self.check_products(cross, opened, e);
+        let words = [self.base as u64, self.shape.sends as u64, n as u64];
+        let sent: Vec<BinExt> = products.iter().chain(cross).chain(opened).copied().collect();
+        (crate::seal_lean::check(&mut self, t, &words, &sent) && !self.bad).then_some(self.queries)
+    }
+
+    /// Factor `i` (`0` or `1`) of product `j`, in the order the run multiplied.
+    pub(crate) fn factor(&self, j: usize, i: u64) -> Option<Hid> {
+        let (a, b) = self.factors.get(j)?;
+        match i {
+            0 => Some(a.clone()),
+            1 => Some(b.clone()),
+            _ => None,
         }
-        (!self.bad).then_some(self.queries)
     }
 }
 
@@ -1933,19 +1941,23 @@ mod tests {
         assert!(relation(&mut rec, &mut shadow, &sent));
         let ((products, cross, opened), prover_queries) = rec.seal_prover(&mut tp).unwrap();
 
+        let holds = |queries: &[SparseQuery]| queries.iter().all(|q| q.terms.iter().fold(BinExt::ZERO, |a, &(s, k)| a + k * pads[s - base]) == q.value);
+        if skip {
+            return holds(&prover_queries);
+        }
         let mut tv = BinTranscript::new(b"toy");
         let mut rec = Recorder::verifier(base, shape, &products);
-        rec.skip_product_check = skip;
         assert!(relation(&mut rec, &mut tv, &sent));
         let queries = rec.seal_verifier(&cross, &opened, &mut tv).unwrap();
         assert_eq!(queries, prover_queries);
         assert_eq!(tp.challenge_ext(), tv.challenge_ext(), "the transcripts agree");
-        queries.iter().all(|q| q.terms.iter().fold(BinExt::ZERO, |a, &(s, k)| a + k * pads[s - base]) == q.value)
+        holds(&queries)
     }
 
     /// A true product passes. A false one is refused whether the prover sends the true product
-    /// (the relation's own check fails) or forges it to `z` (the product check fails). With the
-    /// product check off the forged product is accepted: that check is what binds a product.
+    /// (the relation's own check fails) or forges it to `z` (the verifier's compiled product check
+    /// fails). The prover's queries with the product check's second fact left out hold of the
+    /// forged product: that fact is what binds a product.
     #[test]
     fn a_false_product_fails_the_product_check_and_passes_without_it() {
         let mut rng = XofRng::from_seed([3; 32]);

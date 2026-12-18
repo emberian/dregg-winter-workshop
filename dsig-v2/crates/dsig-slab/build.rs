@@ -112,4 +112,13 @@ fn main() {
         &[("fl_verify", "uint64_t %(uint64_t,uint64_t)"), ("fl_words_ok", "uint64_t %(uint64_t)")],
         "dsig_flat",
     );
+    // The hiding product check after each receiver's hiding run
+    // (dsig-v2/lean/Dsig/Verifier/SealC.lean); `src/seal_lean.rs` supplies its operations over the
+    // multiplier's arena.
+    lean_c_link::link(
+        &std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("../../lean"),
+        "Dsig/Verifier/SealC.lean",
+        &[("se_seal", "uint64_t %(uint64_t,uint64_t)")],
+        "slab_seal",
+    );
 }

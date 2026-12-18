@@ -1,0 +1,225 @@
+import Dsig.Verifier.SealC
+import Dsig.Piop.Core
+import Dsig.Tactics.StdAxioms
+
+/-! # What the compiled product check states
+
+`Dsig.Verifier.SealC.check` (`se_seal`) at a model whose handles are field elements: the value
+of each carried handle under the mask bank `b` (a factor's value, a slot's pad), the products,
+cross terms and opened values the proof sent, and the challenge `e` the transcript drew.
+
+* `Env`, `St`, `model`: the model instance. `factor j i` is factor `i` of product `j` under the
+  bank, `slot s` is `b s`, `recv` pushes the proof's message, `draw` pushes `e`, `assertZero`
+  accumulates whether its value is zero.
+* `opensAt`, `tiesAt`: product `j`'s two facts in the field, `a e + b(s + 1) + z_j` and
+  `b z_j + (w_j + b s) e + (x_j + b(s + 2))` with `s = base + sends + 3 j`.
+* `check_ok`: on words whose slot arithmetic does not wrap (`WordsOk`), the check accepts iff
+  every product's two facts are zero; the scratch list is the products, the cross terms, `e`
+  and the opened values.
+
+The theorem is about the definition `se_seal` runs, at this model. That the facts being zero
+under the bank binds each product (`w_j` is `a b` except when `e` is one of few values) is
+`Dsig.Crypto.HiddenAlgebra`'s product check; the bank is what the opening proves. -/
+
+namespace Dsig.Verifier.SealCModel
+
+open Dsig.Verifier.SealC (checkFrom check opens ties sub_succ_lt)
+open Dsig.Piop CommRingOps LawfulCommRing
+
+set_option autoImplicit false
+
+variable {F : Type} [LawfulCommRing F]
+
+/-- The environment: the run's words (`base, sends, p`), the proof's messages by tag (`0` the
+products, `1` the cross terms, `2` the opened values), the drawn `e`, the factors' values under
+the bank by product and side, and the bank. -/
+structure Env (F : Type) where
+  w : UInt64 → UInt64
+  msg : Nat → List F
+  e : F
+  fac : Nat → Nat → F
+  bank : Nat → F
+
+/-- The scratch list and whether every check so far held. -/
+structure St (F : Type) where
+  s : List F
+  ok : Bool
+
+abbrev Model (_ : Env F) : Type := F
+abbrev Tok (_ : Env F) : Type := St F
+
+noncomputable instance model (env : Env F) : SealC.Ops (Model env) (Tok env) where
+  mul a b := (mul a b : F)
+  add a b := (add a b : F)
+  word := env.w
+  get t i := t.s.getD i.toNat zero
+  recv t tag k := { t with s := t.s ++ (List.range k.toNat).map fun i => (env.msg tag.toNat).getD i zero }
+  draw t := { t with s := t.s ++ [env.e] }
+  assertZero t h := { t with ok := t.ok && @decide ((h : F) = zero) (Classical.propDecidable _) }
+  factor j i := env.fac j.toNat i.toNat
+  slot s := env.bank s.toNat
+
+variable {env : Env F}
+
+/-- Entry `i` of message `tag`, zero past it. -/
+def m (env : Env F) (tag i : Nat) : F := (env.msg tag).getD i zero
+
+/-- Product `j`'s first fact under the bank, its slots from `o = base + sends`. -/
+def opensAt (env : Env F) (o j : Nat) : F :=
+  add (add (mul (env.fac j 0) env.e) (env.bank (o + 3 * j + 1))) (m env 2 j)
+
+/-- Product `j`'s second fact under the bank. -/
+def tiesAt (env : Env F) (o j : Nat) : F :=
+  add (add (mul (env.fac j 1) (m env 2 j)) (mul (add (m env 0 j) (env.bank (o + 3 * j))) env.e))
+    (add (m env 1 j) (env.bank (o + 3 * j + 2)))
+
+/-- The slot arithmetic of the words does not wrap: `base + sends + 3 p + 2` and `3 p + 1` fit
+in a word. -/
+def WordsOk (env : Env F) : Prop :=
+  (env.w 0).toNat + (env.w 1).toNat + 3 * (env.w 2).toNat + 2 < 2 ^ 64
+
+/-- The scratch list the check reads: the products, the cross terms, `e`, the opened values. -/
+def scr (env : Env F) (p : Nat) : List F :=
+  (List.range p).map (m env 0) ++ (List.range p).map (m env 1) ++ [env.e] ++ (List.range p).map (m env 2)
+
+theorem scr_get_lo (p j : Nat) (hj : j < p) : (scr env p).getD j zero = m env 0 j := by
+  simp [scr, List.getD_eq_getElem?_getD, List.getElem?_append_left, hj, List.length_range]
+
+theorem scr_get_mid (p j : Nat) (hj : j < p) : (scr env p).getD (p + j) zero = m env 1 j := by
+  simp only [scr, List.getD_eq_getElem?_getD, List.append_assoc]
+  rw [List.getElem?_append_right (by simp)]
+  simp [List.getElem?_append_left, hj]
+
+theorem scr_get_e (p : Nat) : (scr env p).getD (2 * p) zero = env.e := by
+  simp only [scr, List.getD_eq_getElem?_getD, List.append_assoc]
+  rw [List.getElem?_append_right (by simp; omega)]
+  rw [List.getElem?_append_right (by simp; omega)]
+  simp [show 2 * p - p - p = 0 by omega]
+
+theorem scr_get_hi (p j : Nat) (hj : j < p) : (scr env p).getD (2 * p + 1 + j) zero = m env 2 j := by
+  simp only [scr, List.getD_eq_getElem?_getD, List.append_assoc]
+  rw [List.getElem?_append_right (by simp; omega)]
+  rw [List.getElem?_append_right (by simp; omega)]
+  rw [List.getElem?_append_right (by simp; omega)]
+  simp [show 2 * p + 1 + j - p - p - 1 = j by omega, hj]
+
+/-- Each product's facts in order from `j`, as `checkFrom` states them. -/
+noncomputable def allFrom (env : Env F) (o p : Nat) (j : Nat) : Bool :=
+  if j < p then
+    (@decide (opensAt env o j = zero) (Classical.propDecidable _) &&
+      @decide (tiesAt env o j = zero) (Classical.propDecidable _)) && allFrom env o p (j + 1)
+  else true
+termination_by p - j
+
+theorem allFrom_iff (o p j : Nat) :
+    allFrom env o p j = true ↔ ∀ k, j ≤ k → k < p → opensAt env o k = zero ∧ tiesAt env o k = zero := by
+  induction h : p - j generalizing j with
+  | zero =>
+    rw [allFrom, if_neg (by omega)]
+    exact ⟨fun _ k hk hk' => absurd hk' (by omega), fun _ => rfl⟩
+  | succ n ih =>
+    rw [allFrom, if_pos (by omega)]
+    simp only [Bool.and_eq_true, decide_eq_true_eq]
+    rw [ih (j + 1) (by omega)]
+    constructor
+    · rintro ⟨⟨h1, h2⟩, hr⟩ k hk hk'
+      rcases Nat.eq_or_lt_of_le hk with rfl | hlt
+      · exact ⟨h1, h2⟩
+      · exact hr k hlt hk'
+    · intro hall
+      exact ⟨hall j (Nat.le_refl _) (by omega), fun k hk hk' => hall k (by omega) hk'⟩
+
+theorem u_toNat_add {a b : UInt64} (h : a.toNat + b.toNat < 2 ^ 64) : (a + b).toNat = a.toNat + b.toNat := by
+  rw [UInt64.toNat_add]; exact Nat.mod_eq_of_lt h
+
+theorem u_toNat_mul {a b : UInt64} (h : a.toNat * b.toNat < 2 ^ 64) : (a * b).toNat = a.toNat * b.toNat := by
+  rw [UInt64.toNat_mul]; exact Nat.mod_eq_of_lt h
+
+/-- **The loop**: from `j ≤ p`, on the scratch list `scr env p`, `checkFrom` keeps the list and
+accumulates `allFrom`. -/
+theorem checkFrom_eq (hw : WordsOk env) (j : UInt64) (t : Tok env) (hs : t.s = scr env (env.w 2).toNat)
+    (hj : j.toNat ≤ (env.w 2).toNat) :
+    checkFrom (Model env) (env.w 0 + env.w 1) (env.w 2) j t
+      = { t with ok := t.ok && allFrom env ((env.w 0).toNat + (env.w 1).toNat) (env.w 2).toNat j.toNat } := by
+  have hp := (env.w 2).toNat_lt
+  induction h : (env.w 2).toNat - j.toNat generalizing j t with
+  | zero =>
+    have hge : ¬ j < env.w 2 := fun hlt => by have := UInt64.lt_iff_toNat_lt.1 hlt; omega
+    rw [checkFrom]; simp only [hge, dif_neg, not_false_eq_true]
+    rw [allFrom, if_neg (show ¬ j.toNat < (env.w 2).toNat by omega)]; simp
+  | succ n ih =>
+    have hlt : j < env.w 2 := UInt64.lt_iff_toNat_lt.2 (by omega)
+    have hj1 : (j + 1).toNat = j.toNat + 1 := u_toNat_add (by simp; omega)
+    rw [checkFrom]; simp only [hlt, dif_pos]
+    unfold WordsOk at hw
+    have e3j : (3 * j).toNat = 3 * j.toNat := u_toNat_mul (by simp; omega)
+    have eo : (env.w 0 + env.w 1).toNat = (env.w 0).toNat + (env.w 1).toNat := u_toNat_add (by omega)
+    have es : (env.w 0 + env.w 1 + 3 * j).toNat = (env.w 0).toNat + (env.w 1).toNat + 3 * j.toNat := by
+      rw [u_toNat_add (by rw [eo, e3j]; omega), eo, e3j]
+    have es1 : (env.w 0 + env.w 1 + 3 * j + 1).toNat = (env.w 0).toNat + (env.w 1).toNat + 3 * j.toNat + 1 := by
+      rw [u_toNat_add (by rw [es]; simp; omega), es]; simp
+    have es2 : (env.w 0 + env.w 1 + 3 * j + 2).toNat = (env.w 0).toNat + (env.w 1).toNat + 3 * j.toNat + 2 := by
+      rw [u_toNat_add (by rw [es]; simp; omega), es]; simp
+    have e2p : (2 * env.w 2).toNat = 2 * (env.w 2).toNat := u_toNat_mul (by simp; omega)
+    have ez : (2 * env.w 2 + 1 + j).toNat = 2 * (env.w 2).toNat + 1 + j.toNat := by
+      rw [u_toNat_add (by rw [u_toNat_add (by rw [e2p]; simp; omega), e2p]; simp; omega),
+        u_toNat_add (by rw [e2p]; simp; omega), e2p]; simp
+    have epj : (env.w 2 + j).toNat = (env.w 2).toNat + j.toNat := u_toNat_add (by omega)
+    have hpj : j.toNat < (env.w 2).toNat := by omega
+    have ho : (opens (H := Model env) (T := Tok env) (env.w 0 + env.w 1 + 3 * j) (SealC.Ops.get t (2 * env.w 2))
+        (SealC.Ops.get t (2 * env.w 2 + 1 + j)) j : Model env)
+        = opensAt env ((env.w 0).toNat + (env.w 1).toNat) j.toNat := by
+      show add (add (mul (env.fac j.toNat 0) (t.s.getD (2 * env.w 2).toNat zero))
+        (env.bank (env.w 0 + env.w 1 + 3 * j + 1).toNat)) (t.s.getD (2 * env.w 2 + 1 + j).toNat zero) = _
+      rw [hs, e2p, scr_get_e, ez, scr_get_hi _ _ hpj, es1]; rfl
+    have ht : (ties (H := Model env) (T := Tok env) (env.w 0 + env.w 1 + 3 * j) (SealC.Ops.get t (2 * env.w 2))
+        (SealC.Ops.get t (2 * env.w 2 + 1 + j)) (SealC.Ops.get t j) (SealC.Ops.get t (env.w 2 + j)) j : Model env)
+        = tiesAt env ((env.w 0).toNat + (env.w 1).toNat) j.toNat := by
+      show add (add (mul (env.fac j.toNat 1) (t.s.getD (2 * env.w 2 + 1 + j).toNat zero))
+          (mul (add (t.s.getD j.toNat zero) (env.bank (env.w 0 + env.w 1 + 3 * j).toNat))
+            (t.s.getD (2 * env.w 2).toNat zero)))
+        (add (t.s.getD (env.w 2 + j).toNat zero) (env.bank (env.w 0 + env.w 1 + 3 * j + 2).toNat)) = _
+      rw [hs, e2p, scr_get_e, ez, scr_get_hi _ _ hpj, scr_get_lo _ _ hpj, epj, scr_get_mid _ _ hpj, es, es2]; rfl
+    rw [ih (j + 1) _ (by simp [SealC.Ops.assertZero, hs]) (by omega) (by omega)]
+    simp only [ho, ht]
+    simp only [SealC.Ops.assertZero, hj1]
+    conv => rhs; rw [allFrom, if_pos hpj]
+    simp only [Bool.and_assoc]
+
+/-- **What the compiled product check accepts**: from an empty scratch list, on words whose slot
+arithmetic does not wrap, `check` accepts iff every product's two facts are zero under the bank;
+with no product it changes nothing. -/
+theorem check_eq (t : Tok env) :
+    check (Model env) t = if env.w 2 == 0 then t else
+      checkFrom (Model env) (env.w 0 + env.w 1) (env.w 2) 0
+        (SealC.Ops.recv (Model env) (SealC.Ops.draw (Model env) (SealC.Ops.recv (Model env)
+          (SealC.Ops.recv (Model env) t 0 (env.w 2)) 1 (env.w 2))) 2 (env.w 2)) := rfl
+
+/-- **What the compiled product check accepts**: from an empty scratch list, on words whose slot
+arithmetic does not wrap, `check` accepts iff every product's two facts are zero under the bank;
+with no product it changes nothing. -/
+theorem check_ok (hw : WordsOk env) :
+    (check (Model env) (⟨[], true⟩ : Tok env)).ok = true ↔
+      ∀ j, j < (env.w 2).toNat →
+        opensAt env ((env.w 0).toNat + (env.w 1).toNat) j = zero ∧
+          tiesAt env ((env.w 0).toNat + (env.w 1).toNat) j = zero := by
+  rw [check_eq]
+  by_cases h0 : env.w 2 == 0
+  · have hp : (env.w 2).toNat = 0 := by
+      have := beq_iff_eq.1 h0; rw [this]; rfl
+    rw [if_pos h0]
+    exact ⟨fun _ j hj => absurd hj (by omega), fun _ => rfl⟩
+  · rw [if_neg h0]
+    have hs : (SealC.Ops.recv (Model env) (SealC.Ops.draw (Model env) (SealC.Ops.recv (Model env)
+        (SealC.Ops.recv (Model env) (⟨[], true⟩ : Tok env) 0 (env.w 2)) 1 (env.w 2))) 2 (env.w 2)).s
+        = scr env (env.w 2).toNat := by
+      simp only [SealC.Ops.recv, SealC.Ops.draw, scr, List.nil_append, List.append_assoc]
+      rfl
+    rw [checkFrom_eq hw 0 _ hs (by simp)]
+    show (true && allFrom env _ _ (0 : UInt64).toNat) = true ↔ _
+    rw [Bool.true_and, UInt64.toNat_zero, allFrom_iff]
+    exact ⟨fun h j hj => h j (Nat.zero_le _) hj, fun h j _ hj => h j hj⟩
+
+end Dsig.Verifier.SealCModel
+
+#assert_std_axioms Dsig.Verifier.SealCModel.check_ok
