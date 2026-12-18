@@ -132,8 +132,10 @@ fn qax_certificate_epoch_1117() {
     let calls = stmt.calls(&roster, &qax::trace_certificate(&stmt, &roster, &sigs).expect("trace").0).expect("calls");
     let perms = total_permutations(&calls);
     assert_eq!(perms, signers * params.calls_full(qax::NOTAR_MSG_LEN));
-    println!("stake {signed} of {total} ({:.2}%); {} calls, {perms} permutations (padded {}); aggregator's native verification of {} votes: {collect_s:.3} s",
-        100.0 * signed as f64 / total as f64, calls.len(), perms.next_power_of_two(), votes.len());
+    let blocks = dsig_keccak_gkr::instance_blocks(perms.max(4));
+    let (&(last, v), logs) = (blocks.last().expect("a block"), blocks.iter().map(|&(_, v)| v).collect::<Vec<_>>());
+    println!("stake {signed} of {total} ({:.2}%); {} calls, {perms} permutations (GKR blocks 2^{logs:?}, {} instances); aggregator's native verification of {} votes: {collect_s:.3} s",
+        100.0 * signed as f64 / total as f64, calls.len(), last + (1 << v), votes.len());
     if robust {
         // The same votes at 4/5: accepted exactly when the included stake reaches it.
         let at45 = collect(params, KINDS, &roster, cert.slot, 0, &payload, &votes, 4, 5);
