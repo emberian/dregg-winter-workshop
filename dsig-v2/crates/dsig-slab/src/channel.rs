@@ -1430,8 +1430,9 @@ pub struct ChannelProof {
     pub emit: Vec<ChannelPortProof>,
     /// One leaf/column reduction proof per active receive port (in descriptor order).
     pub recv: Vec<ChannelPortProof>,
-    /// One proof per batch port (emit batches, then receive batches).
-    pub batches: Vec<ChannelBatchProof>,
+    /// One proof per emit batch port and per receive batch port.
+    pub emit_batches: Vec<ChannelBatchProof>,
+    pub recv_batches: Vec<ChannelBatchProof>,
     /// One reduction per segment the batch ports' claims are on, in order of first use.
     pub runs: Vec<RunSegProof>,
 }
@@ -1442,8 +1443,9 @@ impl ChannelProof {
             + self.emit.iter().map(ChannelPortProof::byte_len).sum::<usize>()
             + self.recv.iter().map(ChannelPortProof::byte_len).sum::<usize>()
             + self
-                .batches
+                .emit_batches
                 .iter()
+                .chain(&self.recv_batches)
                 .map(|b| BIN_EXT_BYTES * (1 + b.leaf_rounds.iter().map(Vec::len).sum::<usize>() + b.values.len()))
                 .sum::<usize>()
             + self.runs.iter().map(|r| BIN_EXT_BYTES * (2 * r.word_rounds.len() + 2 * r.bit_rounds.len() + 2)).sum::<usize>()
@@ -1469,13 +1471,15 @@ impl ChannelProof {
             p.write_to(&mut w);
         }
         // Batch ports are an optional section: a proof without them encodes as before.
-        if !self.batches.is_empty() || !self.runs.is_empty() {
-            w.count(self.batches.len());
-            for b in &self.batches {
-                w.ext(b.prod);
-                w.rounds(&b.leaf_rounds);
-                w.count(b.values.len());
-                w.exts(&b.values);
+        if !self.emit_batches.is_empty() || !self.recv_batches.is_empty() || !self.runs.is_empty() {
+            for side in [&self.emit_batches, &self.recv_batches] {
+                w.count(side.len());
+                for b in side {
+                    w.ext(b.prod);
+                    w.rounds(&b.leaf_rounds);
+                    w.count(b.values.len());
+                    w.exts(&b.values);
+                }
             }
             w.count(self.runs.len());
             for r in &self.runs {
@@ -1511,15 +1515,17 @@ impl ChannelProof {
         for _ in 0..n_recv {
             recv.push(ChannelPortProof::read_from(&mut r)?);
         }
-        let (mut batches, mut runs) = (Vec::new(), Vec::new());
+        let (mut emit_batches, mut recv_batches, mut runs) = (Vec::new(), Vec::new(), Vec::new());
         if r.remaining() > 0 {
-            let n_b = r.count_within(usize::MAX, BIN_EXT_BYTES)?;
-            for _ in 0..n_b {
-                let prod = r.ext()?;
-                let leaf_rounds = r.rounds()?;
-                let n_v = r.count()?;
-                let values = r.exts(n_v)?;
-                batches.push(ChannelBatchProof { prod, leaf_rounds, values });
+            for side in [&mut emit_batches, &mut recv_batches] {
+                let n_b = r.count_within(usize::MAX, BIN_EXT_BYTES)?;
+                for _ in 0..n_b {
+                    let prod = r.ext()?;
+                    let leaf_rounds = r.rounds()?;
+                    let n_v = r.count()?;
+                    let values = r.exts(n_v)?;
+                    side.push(ChannelBatchProof { prod, leaf_rounds, values });
+                }
             }
             let n_r = r.count_within(usize::MAX, 2 * BIN_EXT_BYTES)?;
             for _ in 0..n_r {
@@ -1535,7 +1541,7 @@ impl ChannelProof {
             }
         }
         r.finish()?;
-        Some(Self { gkr, emit, recv, batches, runs })
+        Some(Self { gkr, emit, recv, emit_batches, recv_batches, runs })
     }
 }
 
@@ -2040,7 +2046,10 @@ impl Coprocessor for ChannelCo {
         let sent_recv_prods = tx.send(LABEL_PRODS, &recv_prods);
 
         if all_leaves.is_empty() {
-            return Ok((ChannelProof { gkr: None, emit: Vec::new(), recv: Vec::new(), batches: Vec::new(), runs: Vec::new() }, Vec::new()));
+            return Ok((
+                ChannelProof { gkr: None, emit: Vec::new(), recv: Vec::new(), emit_batches: Vec::new(), recv_batches: Vec::new(), runs: Vec::new() },
+                Vec::new(),
+            ));
         }
 
         let (gkr, leaf_claims) = prove_ragged_grand_product_in(all_leaves, &all_prods, LABEL_GKR, tx)?;
@@ -2097,7 +2106,8 @@ impl Coprocessor for ChannelCo {
         };
         claims.extend(run_claims);
 
-        Ok((ChannelProof { gkr: Some(gkr), emit: emit_proofs, recv: recv_proofs, batches: batch_proofs, runs }, claims))
+        let recv_batches = batch_proofs.split_off(self.emit_batches.len());
+        Ok((ChannelProof { gkr: Some(gkr), emit: emit_proofs, recv: recv_proofs, emit_batches: batch_proofs, recv_batches, runs }, claims))
     }
 
     fn verify_in<A: Algebra>(
@@ -2115,10 +2125,10 @@ impl Coprocessor for ChannelCo {
         }
 
         let batches = self.batches();
-        if proof.batches.len() != batches.len() {
+        if proof.emit_batches.len() != self.emit_batches.len() || proof.recv_batches.len() != self.recv_batches.len() {
             return Err(ChannelError::ProofShape);
         }
-        let (emit_bp, recv_bp) = proof.batches.split_at(self.emit_batches.len());
+        let (emit_bp, recv_bp) = (&proof.emit_batches, &proof.recv_batches);
         let raw_emit_prods: Vec<BinExt> =
             proof.emit.iter().map(|p| p.port_prod).chain(emit_bp.iter().map(|b| b.prod)).collect();
         let raw_recv_prods: Vec<BinExt> =
@@ -2181,7 +2191,7 @@ impl Coprocessor for ChannelCo {
         }
         let mut seg_claims = Vec::new();
         for ((b, bp), (rho_r, leaf_val)) in
-            batches.iter().zip(&proof.batches).zip(emit_batch_claims.iter().chain(recv_batch_claims))
+            batches.iter().zip(proof.emit_batches.iter().chain(&proof.recv_batches)).zip(emit_batch_claims.iter().chain(recv_batch_claims))
         {
             seg_claims.extend(Self::verify_batch_leaf_in(b, &alpha_pows, gamma, rho_r, leaf_val.clone(), bp, a, t)?);
         }
@@ -2275,7 +2285,7 @@ mod tests {
     fn a_batch_port_balances_the_same_tuples_committed_row_by_row() {
         let (layout, table, co) = batch_fixture();
         let proof = run_transparent(&co, &layout, &table).unwrap();
-        assert_eq!(proof.batches.len(), 1);
+        assert_eq!(proof.emit_batches.len(), 1);
         assert_eq!(proof.runs.len(), 1, "one reduction for the run's segment");
         let bytes = proof.to_bytes();
         assert_eq!(ChannelProof::from_bytes(&bytes), Some(proof));
