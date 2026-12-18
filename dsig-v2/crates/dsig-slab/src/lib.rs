@@ -56,6 +56,7 @@ mod claim_batch_lean;
 pub mod circuit;
 pub mod deferred;
 pub mod ext5;
+mod flat_lean;
 #[cfg(feature = "vulkan")]
 pub mod gpu;
 pub mod hidden;

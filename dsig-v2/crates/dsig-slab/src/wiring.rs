@@ -1235,7 +1235,7 @@ impl Wiring {
     /// Absorb the constraints, draw the challenges and expand the prover's weights (tests).
     #[cfg(test)]
     fn weights(&self, layout: &Layout, t: &mut BinTranscript) -> Result<WiringChallenges, WiringError> {
-        let (r, _) = self.challenges_in(layout, &mut PublicHeader::new(t), None)?;
+        let (r, _) = self.challenges_in(layout, &mut PublicHeader::new(t), false)?;
         self.weights_for(r)
     }
 
@@ -1266,29 +1266,24 @@ impl Wiring {
     /// (`Dsig.Verifier.WiringC.muOf`); the returned arena evaluates this statement's target and
     /// `W~` at `r`.
     fn challenges_in(
-        &self, layout: &Layout, h: &mut PublicHeader<'_>, recipe: Option<&[u8; 32]>,
+        &self, layout: &Layout, h: &mut PublicHeader<'_>, generated: bool,
     ) -> Result<(Vec<BinExt>, Arena), WiringError> {
         let mut arena = Arena::for_statement(words(self, layout.bit_vars()));
         // `None`: a block of more than 62 variables, or more than `2^63` constraint indices.
         let mu = arena.mu().ok_or(WiringError::Position)?;
-        self.header_in(layout, h, recipe)?;
+        self.header_in(layout, h, generated)?;
         Ok((h.draw_challenges(mu), arena))
     }
 
     /// Check the statement against the layout and absorb it into `h` (shared by prover and
     /// verifier, transparent and hiding runs): what the transcript holds before the `mu`
-    /// challenges are drawn.
-    fn header_in(&self, layout: &Layout, h: &mut PublicHeader<'_>, recipe: Option<&[u8; 32]>) -> Result<(), WiringError> {
+    /// challenges are drawn. A generated wiring ([`Self::generated`]) absorbs the one word
+    /// [`WIREGEN2`] in place of its lists.
+    fn header_in(&self, layout: &Layout, h: &mut PublicHeader<'_>, generated: bool) -> Result<(), WiringError> {
         self.validate_bounds(layout)?;
         self.check_evaluable(layout.bit_vars())?;
-        if let Some(key) = recipe {
-            // The 40-byte recipe header, flat or compact: an explicit flat header is
-            // 16 + 16 e + 9 f bytes and a compact one at least 72, so neither is 40 bytes long.
-            // Labels are documentary, so the domain tag must be absorbed as data.
-            let mut header = [0u8; 40];
-            header[..8].copy_from_slice(b"WIREGEN1");
-            header[8..].copy_from_slice(key);
-            h.absorb_header(LABEL_COMPACT, &header);
+        if generated {
+            h.absorb_word(LABEL_COMPACT, WIREGEN2);
         } else if self.is_legacy_flat() {
             let mut bytes = Vec::with_capacity(16 + 16 * self.equal.len() + 9 * self.fixed.len());
             bytes.extend_from_slice(&(self.equal.len() as u64).to_le_bytes());
@@ -1730,21 +1725,24 @@ impl Coprocessor for Wiring {
     }
 
     fn prove_in(&self, table: &Bits<'_>, rng: &mut XofRng, tx: &mut Tx<'_>) -> Result<(WiringProof, Vec<Claim>), WiringError> {
-        self.prove_bound(None, table, rng, tx)
+        self.prove_bound(false, table, rng, tx)
     }
 
     fn verify_in<A: Algebra>(
         &self, layout: &Layout, proof: &WiringProof, a: &mut A, t: &mut BinTranscript,
     ) -> Result<Vec<(Vec<BinExt>, A::V)>, WiringError> {
-        self.verify_bound(None, layout, proof, a, t)
+        self.verify_bound(false, layout, proof, a, t)
     }
 }
 
+/// The header word of a generated wiring ([`Wiring::generated`]): `"WIREGEN2"` read as a
+/// little-endian word.
+pub const WIREGEN2: u64 = u64::from_le_bytes(*b"WIREGEN2");
+
 /// Transparent compact wiring derived from a public, versioned statement.
-/// See [`Wiring::generated_by`] for the required binding invariant.
+/// See [`Wiring::generated`] for the required binding invariant.
 pub struct GeneratedWiring<'a> {
     wiring: &'a Wiring,
-    key: [u8; 32],
 }
 
 impl CoProver for GeneratedWiring<'_> {
@@ -1752,7 +1750,7 @@ impl CoProver for GeneratedWiring<'_> {
     type Error = WiringError;
 
     fn prove(&self, table: &Bits<'_>, rng: &mut XofRng, t: &mut BinTranscript) -> Result<(WiringProof, Vec<Claim>), WiringError> {
-        self.wiring.prove_bound(Some(&self.key), table, rng, &mut Tx::plain(t))
+        self.wiring.prove_bound(true, table, rng, &mut Tx::plain(t))
     }
 }
 
@@ -1761,19 +1759,19 @@ impl CoVerifier for GeneratedWiring<'_> {
     type Error = WiringError;
 
     fn verify(&self, layout: &Layout, proof: &WiringProof, t: &mut BinTranscript) -> Result<Vec<Claim>, WiringError> {
-        self.wiring.verify_bound(Some(&self.key), layout, proof, &mut Plain, t)
+        self.wiring.verify_bound(true, layout, proof, &mut Plain, t)
     }
 }
 
 impl Wiring {
-    /// Use the 32-byte statement digest as the recipe for the public wiring.
-    /// The verifier MUST derive this wiring deterministically from the same
-    /// statement (including the compiler version) that it hashes to obtain
-    /// `key`. Never take a key or constraint list on trust from a prover.
-    /// This changes only transcript framing. Bounds, challenge placement,
-    /// weights, constants and all arithmetic checks still use the full lists.
-    pub fn generated_by(&self, key: [u8; 32]) -> GeneratedWiring<'_> {
-        GeneratedWiring { wiring: self, key }
+    /// The public wiring with the header word [`WIREGEN2`] in place of its lists: for a wiring
+    /// the verifier derives deterministically from what the transcript already bound (a
+    /// transparent slab proof's statement, absorbed with the commitment, determines its plan).
+    /// Never take a constraint list on trust from a prover. This changes only transcript
+    /// framing: bounds, challenge placement, weights, constants and every arithmetic check still
+    /// use the full lists.
+    pub fn generated(&self) -> GeneratedWiring<'_> {
+        GeneratedWiring { wiring: self }
     }
 
     /// The parameters of the Lean verifier family `wiring` (`PanZk.Zkvm.TransparentWiring`) for
@@ -1831,10 +1829,10 @@ impl Wiring {
         out
     }
 
-    fn prove_bound(&self, recipe: Option<&[u8; 32]>, table: &Bits<'_>, _rng: &mut XofRng, tx: &mut Tx<'_>) -> Result<(WiringProof, Vec<Claim>), WiringError> {
+    fn prove_bound(&self, generated: bool, table: &Bits<'_>, _rng: &mut XofRng, tx: &mut Tx<'_>) -> Result<(WiringProof, Vec<Claim>), WiringError> {
         let n = table.layout.bit_vars();
         let mut phase = crate::slab::PhaseTimer::start();
-        let (r, _) = tx.bind_public_header(|h| self.challenges_in(table.layout, h, recipe))?;
+        let (r, _) = tx.bind_public_header(|h| self.challenges_in(table.layout, h, generated))?;
         phase.lap("wiring: header and challenges");
         let ch = self.weights_for(r)?;
         phase.lap("wiring: challenges and weights");
@@ -2131,14 +2129,14 @@ impl Wiring {
 
     fn verify_bound<A: Algebra>(
         &self,
-        recipe: Option<&[u8; 32]>,
+        generated: bool,
         layout: &Layout,
         proof: &WiringProof,
         a: &mut A,
         t: &mut BinTranscript,
     ) -> Result<Vec<(Vec<BinExt>, A::V)>, WiringError> {
         let n = layout.bit_vars();
-        self.header_in(layout, &mut PublicHeader::new(t), recipe)?;
+        self.header_in(layout, &mut PublicHeader::new(t), generated)?;
         let cover = cover(layout);
         let touched = self.touched_blocks(&cover);
         let blocks: Vec<(usize, usize)> = (0..cover.len()).filter(|&i| touched[i]).map(|i| cover[i]).collect();
@@ -2163,6 +2161,58 @@ impl Wiring {
             at += vars;
         }
         Ok(claims)
+    }
+}
+
+impl GeneratedWiring<'_> {
+    /// This wiring's run of the flat verifier (`crate::flat_lean`): the header word [`WIREGEN2`],
+    /// the receiver's words with the touched blocks appended (`a` the words before them, `b` their
+    /// number), and each block's claim, its value (the receiver pushes the blocks' values last) at
+    /// its `vars` draws (the receiver draws the blocks' points last, in order) followed by the
+    /// block's selector bits ([`block_table_point`]).
+    pub(crate) fn flat_run(&self, layout: &Layout, proof: &WiringProof) -> Result<crate::flat_lean::FlatRun, WiringError> {
+        use crate::flat_lean::{ClaimAt, FlatRun, Kind};
+        let w = self.wiring;
+        let n = layout.bit_vars();
+        let mut header = Vec::new();
+        let mut h = PublicHeader::recording(&mut header);
+        w.header_in(layout, &mut h, true)?;
+        if h.drew() {
+            return Err(WiringError::Shape);
+        }
+        let cover = cover(layout);
+        let touched = w.touched_blocks(&cover);
+        let blocks: Vec<(usize, usize)> = (0..cover.len()).filter(|&i| touched[i]).map(|i| cover[i]).collect();
+        if proof.parts.len() != blocks.len() || blocks.iter().zip(&proof.parts).any(|(&(_, vars), part)| part.rounds.len() != vars) {
+            return Err(WiringError::Shape);
+        }
+        let mut words = words(w, n);
+        let bw = words.len();
+        words.extend(blocks.iter().flat_map(|&(off, vars)| [off as u64, vars as u64]));
+        let mut sent: Vec<BinExt> = proof.parts.iter().map(|p| p.sum).collect();
+        for part in &proof.parts {
+            sent.extend(part.rounds.iter().flatten());
+            sent.push(part.value);
+        }
+        let nb = blocks.len();
+        let mut back: usize = blocks.iter().map(|&(_, vars)| vars).sum();
+        let mut claims = Vec::with_capacity(nb);
+        for (i, &(off, vars)) in blocks.iter().enumerate() {
+            let (j, b, v) = ((nb - 1 - i) as u64, back as u64, vars as u64);
+            claims.push(ClaimAt { j, b, n: v, b2: 0, n2: 0, sel: (off >> vars) as u64, m: (n - vars) as u64 });
+            back -= vars;
+        }
+        Ok(FlatRun {
+            kind: Kind::Wiring,
+            receive: crate::wiring_lean::receive_raw::<Plain>,
+            a: bw as u64,
+            b: nb as u64,
+            header,
+            claims,
+            words,
+            labels: crate::wiring_lean::LABELS,
+            sent,
+        })
     }
 }
 
@@ -2794,7 +2844,7 @@ mod compact_wiring_tests {
             dsig_field::par::threads(),
         );
         let mut t = BinTranscript::new(b"bank-step-wiring");
-        let (r, mut arena) = w.challenges_in(layout, &mut PublicHeader::new(&mut t), None).unwrap();
+        let (r, mut arena) = w.challenges_in(layout, &mut PublicHeader::new(&mut t), false).unwrap();
         let mu = r.len();
         let blocks = cover(layout);
         let touched = w.touched_blocks(&blocks);
@@ -2884,7 +2934,7 @@ mod compact_wiring_tests {
         );
         let run = |hidden: bool, count: bool| {
             let mut t = BinTranscript::new(b"bank-step-hiding-wiring");
-            w.header_in(layout, &mut PublicHeader::new(&mut t), None).unwrap();
+            w.header_in(layout, &mut PublicHeader::new(&mut t), false).unwrap();
             let (public, carried) = if hidden {
                 let mut rec = crate::hidden::Recorder::prover(0, shape, &pads);
                 let mut arena = RecvArena::new(&mut rec, &mut t, LABELS, &sent, &words);

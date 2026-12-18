@@ -5203,6 +5203,17 @@ impl Coprocessor for WordAndCo<'_> {
         t: &mut BinTranscript,
     ) -> Result<Vec<(Vec<BinExt>, A::V)>, WordOpsError> {
         self.bind_header(layout, &mut PublicHeader::new(t))?;
+        let sent = self.sent(proof)?;
+        let (rho, val) = crate::word_rows_lean::receive(a, t, self.system, 0, crate::word_rows_lean::LABELS, &sent)
+            .ok_or(WordOpsError::Refused)?;
+        Ok(vec![(layout.lift(self.seg, &rho), val)])
+    }
+}
+
+impl WordAndCo<'_> {
+    /// The proof's values in the order `WordRowsC.receive` takes them: the outer rounds, the
+    /// finals, the inner rounds, the segment's value.
+    fn sent(&self, proof: &WordAndProof) -> Result<Vec<BinExt>, WordOpsError> {
         let outer = BIT_VARS + self.system.transparent_row_vars();
         if proof.outer.len() != outer
             || proof.outer.iter().any(|m| m.len() != 3)
@@ -5210,18 +5221,32 @@ impl Coprocessor for WordAndCo<'_> {
         {
             return Err(WordOpsError::ProofShape);
         }
-        let sent: Vec<BinExt> = proof
-            .outer
-            .iter()
-            .flatten()
-            .chain(&proof.finals)
-            .chain(proof.inner.iter().flatten())
-            .chain([&proof.seg_val])
-            .copied()
-            .collect();
-        let (rho, val) = crate::word_rows_lean::receive(a, t, self.system, 0, crate::word_rows_lean::LABELS, &sent)
-            .ok_or(WordOpsError::Refused)?;
-        Ok(vec![(layout.lift(self.seg, &rho), val)])
+        Ok(proof.outer.iter().flatten().chain(&proof.finals).chain(proof.inner.iter().flatten()).chain([&proof.seg_val]).copied().collect())
+    }
+
+    /// This coprocessor's run of the flat verifier (`crate::flat_lean`): the header's words and
+    /// the claim of [`Coprocessor::verify_in`], the segment's value (pushed last) at the inner
+    /// sum-check's point, the receiver's last `6 + word_vars` draws.
+    pub(crate) fn flat_run(&self, layout: &Layout, proof: &WordAndProof) -> Result<crate::flat_lean::FlatRun, WordOpsError> {
+        use crate::flat_lean::{ClaimAt, FlatRun, Kind};
+        let mut header = Vec::new();
+        let mut h = PublicHeader::recording(&mut header);
+        self.bind_header(layout, &mut h)?;
+        if h.drew() {
+            return Err(WordOpsError::Refused);
+        }
+        let inner = BIT_VARS + self.system.transparent_word_vars();
+        Ok(FlatRun {
+            kind: Kind::WordRows,
+            receive: crate::word_rows_lean::receive_raw::<Plain>,
+            a: 0,
+            b: 0,
+            header,
+            claims: vec![ClaimAt::lifted(layout, self.seg, 0, (inner, inner), (0, 0))],
+            words: crate::word_rows_lean::words(self.system, 0),
+            labels: crate::word_rows_lean::LABELS,
+            sent: self.sent(proof)?,
+        })
     }
 }
 

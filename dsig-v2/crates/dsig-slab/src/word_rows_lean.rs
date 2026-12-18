@@ -155,10 +155,7 @@ pub(crate) fn receive<A: Algebra>(
 ) -> Option<(Vec<BinExt>, A::V)> {
     let words = words(sys, lanes);
     let mut arena = RecvArena::new(alg, tx, labels, sent, &words);
-    arena.set_point([]);
-    // SAFETY: the compiled code reaches the arena only through the operations above, each given
-    // `cx`; the arena is not otherwise used until the call returns.
-    let t = call(&mut arena, |cx| unsafe { wr_receive(cx, 0) });
+    let t = receive_raw(&mut arena, &words, 0, 0);
     if arena.failed() || !arena.all_received() || t == 0 || t != arena.scratch().len() as u64 {
         return None;
     }
@@ -173,6 +170,15 @@ pub(crate) fn receive<A: Algebra>(
     let h = arena.scratch()[t as usize - 1];
     let value = arena.carried(h);
     (!arena.failed()).then_some((rho, value))
+}
+
+/// `WordRowsC.receive` (`wr_receive`) on `arena`, from an empty scratch list and point: the token
+/// after it. The flat verifier's run of a word-rows coprocessor (`crate::flat_lean::Receive`).
+pub(crate) fn receive_raw<A: Algebra>(arena: &mut RecvArena<'_, A>, _words: &[u64], _a: u64, _b: u64) -> u64 {
+    arena.set_point([]);
+    // SAFETY: the compiled code reaches the arena only through the operations above, each given
+    // `cx`; the arena is not otherwise used until the call returns.
+    call(arena, |cx| unsafe { wr_receive(cx, 0) })
 }
 
 /// The flat rows' table in the layout `WordRowsC`'s module doc fixes: `[n, oC, oO, oT]`, the

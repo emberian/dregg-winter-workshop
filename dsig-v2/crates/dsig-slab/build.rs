@@ -102,4 +102,14 @@ fn main() {
         ],
         "slab_word_rows",
     );
+    // The transparent slab verifier's sequence (dsig-v2/lean/Dsig/Verifier/FlatC.lean, what it
+    // computes proved by `Dsig.Verifier.FlatCModel` and `Dsig.Verifier.FlatCDraws`): it binds the
+    // statement and runs the receivers above in order on one transcript; `src/flat_lean.rs`
+    // supplies its operations.
+    lean_c_link::link(
+        &std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("../../lean"),
+        "Dsig/Verifier/FlatC.lean",
+        &[("fl_verify", "uint64_t %(uint64_t,uint64_t)"), ("fl_words_ok", "uint64_t %(uint64_t)")],
+        "dsig_flat",
+    );
 }

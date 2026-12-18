@@ -681,9 +681,7 @@ pub(crate) fn receive<A: Algebra>(
     mm: usize,
 ) -> Option<Received<A::V>> {
     let mut arena = Arena::new(alg, tx, labels, sent, words);
-    // SAFETY: the compiled code reaches the arena only through the operations below, each given
-    // `cx`; the arena is not otherwise used until the call returns.
-    let t = arena.call(|cx| unsafe { im_receive(cx, 0) });
+    let t = receive_raw(&mut arena, words, 0, 0);
     let tail = 2 + 12 + m + mm;
     if arena.failed || arena.at != sent.len() || t != arena.scratch.len() as u64 || (t as usize) < tail {
         return None;
@@ -693,6 +691,14 @@ pub(crate) fn receive<A: Algebra>(
     let seg_point: Vec<BinExt> = hs[2..2 + 6 + m].iter().map(|&h| arena.public(h)).collect();
     let mask_point: Vec<BinExt> = hs[2 + 6 + m..].iter().map(|&h| arena.public(h)).collect();
     (!arena.failed).then_some(Received { seg_val, mask_val, seg_point, mask_point })
+}
+
+/// `IntMulC.receive` (`im_receive`) on `arena`: the token after it. The flat verifier's run of a
+/// multiplier (`crate::flat_lean::Receive`).
+pub(crate) fn receive_raw<A: Algebra>(arena: &mut Arena<'_, A>, _words: &[u64], _a: u64, _b: u64) -> u64 {
+    // SAFETY: the compiled code reaches the arena only through the operations below, each given
+    // `cx`; the arena is not otherwise used until the call returns.
+    arena.call(|cx| unsafe { im_receive(cx, 0) })
 }
 
 /// The operations of one evaluation, behind the address the compiled code carries.

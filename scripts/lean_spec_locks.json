@@ -733,20 +733,23 @@
     },
     "dsig-v2/lean/Dsig/Verifier/FlatC.lean": {
       "namespace": "Dsig.Verifier.FlatC",
-      "linked_by": null,
+      "linked_by": "dsig-v2/crates/dsig-slab/build.rs",
       "model_files": [
-        "dsig-v2/lean/Dsig/Verifier/FlatCModel.lean"
+        "dsig-v2/lean/Dsig/Verifier/FlatCModel.lean",
+        "dsig-v2/lean/Dsig/Verifier/FlatCDraws.lean"
       ],
       "models": "Every operation at Dsig.Verifier.FlatCModel.model: the transcript as FlatFS's log, each run the receiver's compiled Lean receive at its logging instance (FlatFS.wiring_st and siblings: on st it is the receiver's model run).",
-      "leaves_to_rust": [],
+      "leaves_to_rust": [
+        {"source": "dsig-v2/crates/dsig-slab/src/flat_lean.rs", "text": "The flat statement's words are the Rust caller's: the binding words (transparent_binding), each run's header words (its coprocessor's public header in recording mode), its receiver's statement words and proof values, and its claims' descriptors (each coprocessor's flat_run). That they are the plan's is a precondition of the caller, as each receiver's header is."}
+      ],
       "ops": [
-        {"lean": "cWord", "symbol": "fl_word", "rust": null, "member": "Dsig.Verifier.FlatC.Ops.word", "model": "Dsig.Verifier.FlatCModel.model", "meaning": "word i of the flat statement (the binding words, the run table, each run's record), zero past them"},
-        {"lean": "cAbsorbWord", "symbol": "fl_absorb_word", "rust": null, "member": "Dsig.Verifier.FlatC.Ops.absorbWord", "model": "Dsig.Verifier.FlatCModel.model", "meaning": "absorb the word into the shared BinTranscript (absorb_word); the model logs it"},
-        {"lean": "cAlign", "symbol": "fl_align", "rust": null, "member": "Dsig.Verifier.FlatC.Ops.align", "model": "Dsig.Verifier.FlatCModel.model", "meaning": "BinTranscript::align: close the pending block where the opening starts"},
-        {"lean": "cRun", "symbol": "fl_run", "rust": null, "member": "Dsig.Verifier.FlatC.Ops.run", "model": "Dsig.Verifier.FlatCModel.model", "meaning": "run k: the compiled receiver of the kind (0 wr_receive, 1 im_receive, 2 ax_receive, 3 sw_wiring_receive with a b) over run k's words and proof values on the shared transcript; the model runs the same Lean receive at its logging instance (FlatFS)"},
-        {"lean": "cClaim", "symbol": "fl_claim", "rust": null, "member": "Dsig.Verifier.FlatC.Ops.claim", "model": "Dsig.Verifier.FlatCModel.model", "meaning": "append the last run's scratch entry j from the end as a claim at the run's drawn challenges b .. b+n then the low m bits of sel"},
-        {"lean": "cBatch", "symbol": "fl_batch", "rust": null, "member": "Dsig.Verifier.FlatC.Ops.batch", "model": "Dsig.Verifier.FlatCModel.model", "meaning": "the compiled claim batch (cb_receive, not deferred) on every claim collected, claim points as its point and values as its scratch; refused unless each point has the view's bit_vars coordinates"},
-        {"lean": "cFail", "symbol": "fl_fail", "rust": null, "member": "Dsig.Verifier.FlatC.Ops.fail", "model": "Dsig.Verifier.FlatCModel.model", "meaning": "mark the evaluation failed"}
+        {"lean": "cWord", "symbol": "fl_word", "rust": "dsig-v2/crates/dsig-slab/src/flat_lean.rs::fl_word", "member": "Dsig.Verifier.FlatC.Ops.word", "model": "Dsig.Verifier.FlatCModel.model", "meaning": "word i of the flat statement (the binding words, the run table, each run's record), zero past them"},
+        {"lean": "cAbsorbWord", "symbol": "fl_absorb_word", "rust": "dsig-v2/crates/dsig-slab/src/flat_lean.rs::fl_absorb_word", "member": "Dsig.Verifier.FlatC.Ops.absorbWord", "model": "Dsig.Verifier.FlatCModel.model", "meaning": "absorb the word into the shared BinTranscript (absorb_word); the model logs it"},
+        {"lean": "cAlign", "symbol": "fl_align", "rust": "dsig-v2/crates/dsig-slab/src/flat_lean.rs::fl_align", "member": "Dsig.Verifier.FlatC.Ops.align", "model": "Dsig.Verifier.FlatCModel.model", "meaning": "BinTranscript::align: close the pending block where the opening starts"},
+        {"lean": "cRun", "symbol": "fl_run", "rust": "dsig-v2/crates/dsig-slab/src/flat_lean.rs::fl_run", "member": "Dsig.Verifier.FlatC.Ops.run", "model": "Dsig.Verifier.FlatCModel.model", "meaning": "run k: the compiled receiver of the kind (0 wr_receive, 1 im_receive, 2 ax_receive, 3 sw_wiring_receive with a b) over run k's words and proof values on the shared transcript; the model runs the same Lean receive at its logging instance (FlatFS)"},
+        {"lean": "cClaim", "symbol": "fl_claim", "rust": "dsig-v2/crates/dsig-slab/src/flat_lean.rs::fl_claim", "member": "Dsig.Verifier.FlatC.Ops.claim", "model": "Dsig.Verifier.FlatCModel.model", "meaning": "append the last run's scratch entry j from the end as a claim at the n run draws that start b before its last draw, then the n' that start b' before it, then the low m bits of sel"},
+        {"lean": "cBatch", "symbol": "fl_batch", "rust": "dsig-v2/crates/dsig-slab/src/flat_lean.rs::fl_batch", "member": "Dsig.Verifier.FlatC.Ops.batch", "model": "Dsig.Verifier.FlatCModel.model", "meaning": "the compiled claim batch (cb_receive, not deferred) on every claim collected, claim points as its point and values as its scratch; refused unless each point has the view's bit_vars coordinates"},
+        {"lean": "cFail", "symbol": "fl_fail", "rust": "dsig-v2/crates/dsig-slab/src/flat_lean.rs::fl_fail", "member": "Dsig.Verifier.FlatC.Ops.fail", "model": "Dsig.Verifier.FlatCModel.model", "meaning": "mark the evaluation failed"}
       ]
     }
   }
