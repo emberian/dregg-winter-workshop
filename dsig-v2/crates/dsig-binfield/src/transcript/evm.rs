@@ -1,4 +1,4 @@
-//! Native KECCAK256 frames for the EVM row experiment. See BinTranscript::new_evm.
+//! The chain transcript engine: native KECCAK256 frames (Lean `Dsig.Emit.KeccakChain`). See BinTranscript::new_evm.
 use dsig_field::keccak::{Sponge, keccak_f_batch, keccak256};
 use dsig_field::par;
 use std::sync::atomic::{AtomicU64, Ordering};

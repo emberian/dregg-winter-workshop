@@ -26,14 +26,12 @@ pub struct BinTranscript(Engine);
 #[derive(Clone)]
 enum Engine {
     Native(Duplex),
-    #[cfg(feature = "row-lab")]
     Evm(evm::Chain),
 }
 
-#[cfg(feature = "row-lab")]
 mod evm;
 
-#[cfg(all(feature = "row-lab", feature = "verification-trace"))]
+#[cfg(feature = "verification-trace")]
 pub use evm::EvmTranscriptCall;
 
 /// Bytes as little-endian words, the last one padded with zeros (no length word: for values of
@@ -56,7 +54,9 @@ impl BinTranscript {
         Self(Engine::Native(d))
     }
 
-    /// Experimental EVM row path. Same application word schedule as [`Self::new`].
+    /// The transcript of a proof a chain verifies (Lean `Dsig.Emit.KeccakChain`,
+    /// `BinPcsVerify.Transcript.chain`): the word schedule of [`Self::new`] on a native Keccak-256
+    /// hash chain, which the EVM's `KECCAK256` and Solana's `sol_keccak256` compute.
     /// Each block is the concatenation of two native KECCAK256 outputs on
     /// `limb || op || consumed || "DRGF1" || chain64 || pending`. Limb is byte
     /// 4 then 5. Op is byte 0 for draws, 1 for alignment. Consumed is the
@@ -67,14 +67,13 @@ impl BinTranscript {
     /// is drawn after eight consecutive words. Align closes any pending
     /// absorbs or draws and leaves the chain ready for another frame.
     ///
-    /// This differs from the P12 duplex and needs a separate Fiat–Shamir
-    /// analysis. The duplex-only state export and PoW accelerator do not apply.
-    #[cfg(feature = "row-lab")]
+    /// Its Fiat–Shamir statement is over Keccak-256 as a random oracle on these frames (the limb and
+    /// op bytes separate them from the Merkle suite's `0x1A`/`0x1B` headers). The duplex's state
+    /// export ([`Self::state`], [`Self::pow_base`]) does not apply.
     pub fn new_evm(context: &[u8]) -> Self {
         Self::with_evm_chain(context, evm::Chain::new())
     }
 
-    #[cfg(feature = "row-lab")]
     fn with_evm_chain(context: &[u8], chain: evm::Chain) -> Self {
         let mut t = Self(Engine::Evm(chain));
         t.absorb_word(b"format", FORMAT_WORD);
@@ -86,14 +85,12 @@ impl BinTranscript {
     pub const fn is_evm(&self) -> bool {
         match &self.0 {
             Engine::Native(_) => false,
-            #[cfg(feature = "row-lab")]
             Engine::Evm(_) => true,
         }
     }
 
     /// The current limb-4 frame: header, chain, and pending absorbed words.
     /// This is the next hash input if a draw needs a new output block.
-    #[cfg(feature = "row-lab")]
     pub fn evm_pending_frame(&self) -> Option<&[u8]> {
         match &self.0 {
             Engine::Native(_) => None,
@@ -134,7 +131,6 @@ impl BinTranscript {
     pub fn absorb_word(&mut self, _label: &[u8], word: u64) {
         match &mut self.0 {
             Engine::Native(d) => d.absorb(word),
-            #[cfg(feature = "row-lab")]
             Engine::Evm(d) => d.absorb(word),
         }
     }
@@ -191,7 +187,6 @@ impl BinTranscript {
     pub fn align(&mut self) {
         match &mut self.0 {
             Engine::Native(d) => d.align(),
-            #[cfg(feature = "row-lab")]
             Engine::Evm(d) => d.align(),
         };
     }
@@ -208,7 +203,6 @@ impl BinTranscript {
     pub fn state(&self) -> &State {
         match &self.0 {
             Engine::Native(d) => d.state(),
-            #[cfg(feature = "row-lab")]
             Engine::Evm(_) => panic!("P12 duplex state unavailable on an EVM transcript"),
         }
     }
@@ -218,7 +212,6 @@ impl BinTranscript {
     pub const fn pending_len(&self) -> usize {
         match &self.0 {
             Engine::Native(d) => d.pending_len(),
-            #[cfg(feature = "row-lab")]
             Engine::Evm(d) => d.pending_len(),
         }
     }
@@ -228,7 +221,6 @@ impl BinTranscript {
     pub const fn squeeze_pos(&self) -> Option<usize> {
         match &self.0 {
             Engine::Native(d) => d.squeeze_pos(),
-            #[cfg(feature = "row-lab")]
             Engine::Evm(d) => d.squeeze_pos(),
         }
     }
@@ -238,7 +230,6 @@ impl BinTranscript {
     pub fn draw_word(&mut self) -> u64 {
         match &mut self.0 {
             Engine::Native(d) => d.draw(),
-            #[cfg(feature = "row-lab")]
             Engine::Evm(d) => d.draw(),
         }
     }
@@ -280,7 +271,6 @@ impl BinTranscript {
     pub fn pow_base(&self) -> (State, usize) {
         match &self.0 {
             Engine::Native(d) => d.pow_base(),
-            #[cfg(feature = "row-lab")]
             Engine::Evm(_) => panic!("P12 duplex pow_base unavailable on an EVM transcript"),
         }
     }
@@ -291,7 +281,6 @@ impl BinTranscript {
     pub fn find_pow_nonce(&self, _label: &[u8], bits: u32, workers_override: Option<usize>) -> u64 {
         match &self.0 {
             Engine::Native(d) => d.find_pow_nonce(bits, workers_override),
-            #[cfg(feature = "row-lab")]
             Engine::Evm(d) => d.find_pow_nonce(bits, workers_override),
         }
     }
