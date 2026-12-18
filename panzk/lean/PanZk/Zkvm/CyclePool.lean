@@ -271,7 +271,7 @@ theorem resolve2_field (k : KeyList ι) (P : Pool A ι H O Pf) (e : Experiment A
     `P.pooled` (by construction); `closes` (`Closes`, the pool opening's
     part of the forest opening's knowledge soundness). -/
 theorem tree_residual (perm : List UInt64 → List UInt64) (e : Experiment A ι) (P : Pool A ι H O Pf)
-    (k : KeyList ι) (play : Play ι) (St : List Word → Prop) (b : CycleBase.BaseKey) (sk : StepKey)
+    (k : KeyList ι) {deg : Nat} (play : Play ι deg) (St : List Word → Prop) (b : CycleBase.BaseKey) (sk : StepKey)
     (t : CycleJoin.Tree) (hd : CycleJoin.Distinct k) (hst : ∀ s, b.Allows perm s → St s)
     (hs : 0 < b.p.stateOut.length) (hwidth : 224 ≤ b.leaf.getD 4 0) (pre : List ι)
     (hsel : k.sel = pre ++ CycleStep.treeSel) (hps : sk.geo.Below pre) (hp2 : t.j2.geo.Below pre) (hp4 : t.j4.geo.Below pre)

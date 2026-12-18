@@ -219,7 +219,7 @@ theorem chain_reaches {G : Combine} (perm : List UInt64 → List UInt64) (V : Ch
     `hk2`, `hk4` and arities `h2`, `h4`); `hgs`, `hgj`, `hRs`, `hRj` as `hg`,
     `hR` in `chain_residual`, for the Step key and the Join key. -/
 theorem tree_residual (perm : List UInt64 → List UInt64) (e : Experiment A ι) (V : ChildVerifier A ι)
-    (k : KeyList ι) (play : Play ι) (St : List Word → Prop) (b : CycleBase.BaseKey) (sk : StepKey) (t : Tree)
+    (k : KeyList ι) {deg : Nat} (play : Play ι deg) (St : List Word → Prop) (b : CycleBase.BaseKey) (sk : StepKey) (t : Tree)
     (R : Records A)
     (hd : Distinct k) (hst : ∀ s, b.Allows perm s → St s)
     (hs : 0 < b.p.stateOut.length) (hwidth : 224 ≤ b.leaf.getD 4 0) (pre : List ι)
