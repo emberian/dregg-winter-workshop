@@ -24,6 +24,10 @@ sub-banks (the banked JoinSplit key: ten Keccak chunk templates, each in three b
   `Ŝ j = Σ_m hi_m · strideSum r_k,m ρ_w[L..] (o_m / 2^L + j) s_m count_m` one sum per 16-word strip
   `j`: the verifier's strip sums (`strip_sum`, a slot's window), combined across the class, times
   one low factor per reference.
+* `constClass_eq`: the static part of `Block.constAt` (template constants times the instances'
+  prefix sum, `constBase · eqPrefixSum`) of blocks whose rows carry the same constants is the
+  leader's `constBase` once times the summed `hi_m · eqPrefixSum_m` (`crank_slir_const`: a static
+  block's sum covers every later static block with equal `consts` and `tpl_vars`).
 * `rotTable_eq_kernel`: the rotation table every class reads, built once per proof by the
   verifier's `rotation_kernel` (high bit first, doubling the table at each lower bit:
   `rotTable`), holds at `s < 64` the shift bilinear `kernel (Rotr64 s) r_j ρ_j`
@@ -38,7 +42,7 @@ namespace Dsig.Verifier.WordRowsSpec
 
 open Dsig.Piop Dsig.Piop.Twist CommRingOps LawfulCommRing
 open Dsig.Compiler.UniformRowBlockSound (eqVec eqVec_append eqVec_add_pow eqVec_cons_even
-  eqVec_cons_odd)
+  eqVec_cons_odd eqPrefixSum)
 open Dsig.Sheetpan (srcBit)
 open Dsig.Verifier.WiringSpec (sumList)
 open Dsig.Verifier.WiringSums (strideSum)
@@ -173,6 +177,44 @@ theorem classRefSum_tile (ms : List Member) (rI ρW : List F) (L l0 c : Nat) (o 
       rw [hword, Nat.mul_add_div (Nat.two_pow_pos L)]
     simp only [Block.refSum, hm]
     rw [strideSum_tile _ ρW L _ _ _ hL, hmod, hdiv]
+    field_alg
+
+/-! ## Shared template constants -/
+
+/-- `Block.constBase` reads a block's rows only through their constants. -/
+theorem constBase_of_consts (B C : Block) (hlen : B.rows.length = C.rows.length)
+    (hc : ∀ t s, ((B.rows.getD t {}).side s).const = ((C.rows.getD t {}).side s).const)
+    (sides rJ rT : List F) : B.constBase sides rJ rT = C.constBase sides rJ rT := by
+  unfold Block.constBase rowConst
+  rw [hlen]
+  apply sumTo_congr
+  intro t _
+  congr 1
+  apply sumTo_congr
+  intro s _
+  rw [hc t s]
+
+/-- **Blocks with the same constants share one constant sum.** For members whose rows carry the
+leader's constants and whose template variables are `tv`, the members' static constant parts
+`hi_m · (constBase_m · eqPrefixSum_m)` sum to the leader's `constBase` times the summed
+`hi_m · eqPrefixSum_m`. Who discharges the hypotheses: `crank_slir_const` (equal `consts` bytes
+and `tpl_vars`). -/
+theorem constClass_eq (L : Block) (tv : Nat) (sides rJ rI : List F) :
+    ∀ (ms : List Member), (∀ m ∈ ms, m.1.rows.length = L.rows.length) →
+      (∀ m ∈ ms, ∀ t s, ((m.1.rows.getD t {}).side s).const = ((L.rows.getD t {}).side s).const) →
+      (∀ m ∈ ms, m.2.tv = tv) →
+      sumList (ms.map fun m => mul (m.2.hi rI)
+          (mul (m.1.constBase sides rJ (m.2.rT rI)) (eqPrefixSum (m.2.rK rI) m.1.count))) =
+        mul (L.constBase sides rJ (rI.take tv))
+          (sumList (ms.map fun m => mul (m.2.hi rI) (eqPrefixSum (m.2.rK rI) m.1.count)))
+  | [], _, _, _ => by simp only [List.map_nil, sumList, mul_zero]
+  | m :: ms, hlen, hc, htv => by
+    simp only [List.map_cons, sumList]
+    rw [constClass_eq L tv sides rJ rI ms (fun x hx => hlen x (List.mem_cons_of_mem m hx))
+      (fun x hx => hc x (List.mem_cons_of_mem m hx)) (fun x hx => htv x (List.mem_cons_of_mem m hx)),
+      constBase_of_consts m.1 L (hlen m List.mem_cons_self) (hc m List.mem_cons_self)]
+    have hT : m.2.rT rI = rI.take tv := by simp only [Placed.rT, htv m List.mem_cons_self]
+    rw [hT]
     field_alg
 
 /-! ## The rotation table -/

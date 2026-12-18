@@ -128,7 +128,8 @@ equality-table parent (and a tiled table's tile factors), a chunk of 400 constan
 weight row and each of its wiring terms (more per term on a factored word table: a banked key
 with fewer flat terms than words, in every layout), a five-row Keccak chi cycle and the start of a run of
 them, a folded shift bucket, an `SLIR` work unit of a template-row run (`slirUnit`) or of a static
-block (`slirStatic`), a closing `SLIR` sub-step (`slirTail`); a rotation class (blocks with one
+block (`slirStatic`) and each later static block with the same constants it covers
+(`slirMember`), a closing `SLIR` sub-step (`slirTail`); a rotation class (blocks with one
 template the rotation kernel contracts together, `Dsig.Verifier.WordRowsShared`) pays its
 sub-step's start, per template term and per reference once, per member block `rotMember` and
 `rotStrip` for each instance of each 16-word strip sum (and each instance-table entry) it
@@ -163,6 +164,7 @@ structure MeterPrices where
   slirSetup : Nat := 20000
   slirUnit : Nat := 350
   slirStatic : Nat := 125
+  slirMember : Nat := 12000
   slirTail : Nat := 300000
   rotSetup : Nat := 80000
   rotTerm : Nat := 160
@@ -209,7 +211,7 @@ def MeterPrices.line (m : MeterPrices) : String :=
   s!"weightSetup={m.weightSetup} weightRow={m.weightRow} weightTerm={m.weightTerm} " ++
   s!"weightSparseTerm={m.weightSparseTerm} " ++
   s!"chiCycle={m.chiCycle} chiRun={m.chiRun} foldSetup={m.foldSetup} foldOp={m.foldOp} " ++
-  s!"slirSetup={m.slirSetup} slirUnit={m.slirUnit} slirStatic={m.slirStatic} slirTail={m.slirTail} " ++
+  s!"slirSetup={m.slirSetup} slirUnit={m.slirUnit} slirStatic={m.slirStatic} slirMember={m.slirMember} slirTail={m.slirTail} " ++
   s!"rotSetup={m.rotSetup} rotTerm={m.rotTerm} rotRef={m.rotRef} rotStrip={m.rotStrip} " ++
   s!"rotMember={m.rotMember} rotScan={m.rotScan} " ++
   s!"rotFill={m.rotFill} rotKernel={m.rotKernel} " ++
@@ -219,7 +221,7 @@ def MeterPrices.line (m : MeterPrices) : String :=
   s!"treeSetup={m.treeSetup} treeFiber={m.treeFiber} treeLevel={m.treeLevel}"
 
 /--
-info: solmeter budget=1250000 crank=6000 eqSetup=8000 eqParent=890 eqTile=110000 constSetup=15000 constChunk=29000 weightSetup=20000 weightRow=2600 weightTerm=220 weightSparseTerm=800 chiCycle=22000 chiRun=40000 foldSetup=85000 foldOp=24000 slirSetup=20000 slirUnit=350 slirStatic=125 slirTail=300000 rotSetup=80000 rotTerm=160 rotRef=2000 rotStrip=1000 rotMember=30000 rotScan=1500 rotFill=80000 rotKernel=280000 outer=200000 shout=1250000 pubInner=255000 innerFinal=90000 ringSwitch=480000 bfSumcheck=690000 bfWfinal=800000 tree0Leaves=800000 tree0Merkle=590000 finalCheck=300000 treeSetup=15000 treeFiber=2450 treeLevel=300
+info: solmeter budget=1250000 crank=6000 eqSetup=8000 eqParent=890 eqTile=110000 constSetup=15000 constChunk=29000 weightSetup=20000 weightRow=2600 weightTerm=220 weightSparseTerm=800 chiCycle=22000 chiRun=40000 foldSetup=85000 foldOp=24000 slirSetup=20000 slirUnit=350 slirStatic=125 slirMember=12000 slirTail=300000 rotSetup=80000 rotTerm=160 rotRef=2000 rotStrip=1000 rotMember=30000 rotScan=1500 rotFill=80000 rotKernel=280000 outer=200000 shout=1250000 pubInner=255000 innerFinal=90000 ringSwitch=480000 bfSumcheck=690000 bfWfinal=800000 tree0Leaves=800000 tree0Merkle=590000 finalCheck=300000 treeSetup=15000 treeFiber=2450 treeLevel=300
 -/
 #guard_msgs in
 #eval IO.println meter.line
