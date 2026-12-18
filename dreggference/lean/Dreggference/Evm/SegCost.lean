@@ -1118,8 +1118,10 @@ def entryTerms (P : Sym.PathSpec) (c k : SlabCircuit) : Array Nat × Nat := Id.r
 
 /-- The key of a branch-free template tree (`Sym.keyOf` of its path circuit: Keccak-f permutations
 as calls, then linear elimination, as `segKey` is) and the key's terms on each entry word
-(`entryTerms`); with `brk`, the `breakdown` of its path circuit before elimination. -/
-def lowerTmpl (t : Sym.Tree) (nHand : Option Nat) (cut : Option (Sym.Stuck × Nat)) (nw : Nat) (brk : Bool) : TStat :=
+(`entryTerms`); with `brk`, the `breakdown` of its path circuit before elimination; and `f` of the
+spec, its path circuit and the key's base (the path circuit where the Keccak lift refuses). -/
+def lowerTmplWith {α : Type} (f : Sym.PathSpec → SlabCircuit → SlabCircuit → α) (t : Sym.Tree)
+    (nHand : Option Nat) (cut : Option (Sym.Stuck × Nat)) (nw : Nat) (brk : Bool) : TStat × Option α :=
   match t.walk [] with
   | some (cs, t') =>
     let P := match cut with
@@ -1133,12 +1135,17 @@ def lowerTmpl (t : Sym.Tree) (nHand : Option Nat) (cut : Option (Sym.Stuck × Na
     | some _ =>
       let c1 := Sym.keyOf cc
       let (pt, pu) := entryTerms P cc c1.base
-      ⟨c1.base.andRows.length, c1.base.mulRows.length, terms c1.base, c1.base.numWords, bk, fails,
-        (c1.calls.map (·.instances)).sum, 0, P.nm, nw, pt, pu⟩
+      (⟨c1.base.andRows.length, c1.base.mulRows.length, terms c1.base, c1.base.numWords, bk, fails,
+        (c1.calls.map (·.instances)).sum, 0, P.nm, nw, pt, pu⟩, some (f P cc c1.base))
     | none =>
       let (pt, pu) := entryTerms P cc cc
-      ⟨cc.andRows.length, cc.mulRows.length, terms cc, cc.numWords, bk, fails, 0, 1, P.nm, nw, pt, pu⟩
-  | none => {}
+      (⟨cc.andRows.length, cc.mulRows.length, terms cc, cc.numWords, bk, fails, 0, 1, P.nm, nw, pt, pu⟩,
+        some (f P cc cc))
+  | none => ({}, none)
+
+/-- `lowerTmplWith` without the extra value. -/
+def lowerTmpl (t : Sym.Tree) (nHand : Option Nat) (cut : Option (Sym.Stuck × Nat)) (nw : Nat) (brk : Bool) : TStat :=
+  (lowerTmplWith (fun _ _ _ => ()) t nHand cut nw brk).1
 
 /-- The first branch along a tree's spine: its condition's shape and which side is `invalid`. -/
 def firstBranch : Sym.Tree → String

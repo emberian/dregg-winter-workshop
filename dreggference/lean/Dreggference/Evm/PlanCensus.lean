@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dreggference.Evm.SegCost
+import Dsig.Compiler.SlabPlanWeight
 
 /-!
 # `evm-plan-census`: what a block's proof plan costs at each region granularity
@@ -42,6 +43,13 @@ occurrences, exceeds `0.037 (terms a + terms b)` plus the derivation price unles
 cached), fused at every occurrence; until no pair pays. Runs of one symbol (loop bodies) are not
 fused: they are reported apart. Uncovered blocks never fuse. No cross-cut simplification is
 credited: a fused instance keeps its parts' rows and its template its parts' terms.
+
+**The plan key's receiver count.** Each lifted key is read as a `SlabPlan.Tmpl` (`planStat`; two
+adapters choose which public words are inputs) and the two sides of
+`SlabPlanWeight.planKey_evalCount` are evaluated with `Tmpl.pureRows`, `Tmpl.portRows`,
+`Tmpl.free`, `rowsTerms` and `mulProj` over the plan at basic blocks and at the copy and lane
+fusion fixed points (`planCount`), beside the same plan under a per-instance block reference
+(only the terms that read an input stay per instance). `--plan` runs only those two fusions.
 -/
 
 namespace Dreggference.Evm.PlanCensus
@@ -111,6 +119,92 @@ structure Atom where
   ports : Array (Nat × Nat) := #[]
 deriving Inhabited
 
+/-! ## A lifted template as a `SlabPlan.Tmpl`
+
+`SlabPlan.planKey` takes templates whose public words are their ports, the first `nin` the
+inputs. A lifted key's public words follow its spec's chunks (`PathSpec.size`: the base atoms,
+the storage records' keys then values, the handed-out words, the storage writes, the call data
+records, the entry memory records), four words each. The adapter reorders `pubIoWords` so the
+inputs come first and sets `nin`; rows, multiplication rows and words are the key's own, so every
+count below is the Lean definition's on the lifted key, and the only choice is which public words
+are inputs. Two adapters bracket it: `S` (0), the entry stack words alone (the census's ports);
+`R` (1), every public word the template does not compute: the base atoms (stack words, context,
+call data at fixed offsets) and every record word (storage, call data, memory). The handed-out
+words and storage writes are outputs in both. Calls are left out (`calls := []`): the count of
+`planKey_evalCount` reads the and-rows and multiplication rows only. -/
+
+/-- One template under the two adapters. Arrays are indexed by adapter: 0 `S`, 1 `R`. -/
+structure PStat where
+  /-- The key's public words are as many as its circuit's (the chunk positions hold). -/
+  ok : Bool := false
+  flat : Bool := true
+  readsIn : Bool := true
+  rowsN : Nat := 0
+  rowsT : Nat := 0
+  /-- `mulProj`. -/
+  mulP : Nat := 0
+  /-- `(pureRows).length`, `rowsTerms pureRows`, `(portRows).length`, `rowsTerms portRows`,
+  `free.length`, and the terms that read an input (what stays per instance under a per-instance
+  block reference). -/
+  pureN : Array Nat := #[0, 0]
+  pureT : Array Nat := #[0, 0]
+  portN : Array Nat := #[0, 0]
+  portT : Array Nat := #[0, 0]
+  free : Array Nat := #[0, 0]
+  refT : Array Nat := #[0, 0]
+  /-- `R`'s port rows: their terms, the entry depths they read, whether they read another input. -/
+  rows : Array (Nat × Array Nat × Bool) := #[]
+  /-- Terms reading each entry depth; terms reading another input. -/
+  depthT : Array Nat := #[]
+  otherT : Nat := 0
+deriving Inhabited
+
+open Dsig.Compiler.SlabPlanWeight (rowsTerms rowTerms mulProj) in
+/-- The template of spec `P` with path circuit `c` and key base `k` under both adapters. -/
+def planStat (P : Sym.PathSpec) (c k : Dsig.Compiler.SlabCircuit.SlabCircuit) : PStat := Id.run do
+  let pw := k.pubIoWords.toArray
+  if pw.size != c.pubIoWords.length then return {}
+  let nb := P.plan.base.length
+  let nl := P.plan.loads.length
+  let ncb := nb + 2 * nl + P.outs.length + P.fins.length
+  let mut depthOf : Std.HashMap Nat Nat := {}
+  let mut stackW : Array Nat := #[]
+  let mut otherW : Array Nat := #[]
+  let mut restW : Array Nat := #[]
+  for j in [0:pw.size / 4] do
+    let ws := ((List.range 4).filterMap fun q => pw[4 * j + q]?).toArray
+    let depth : Option Nat := if j < nb then
+        match P.plan.base[j]? with
+        | some (.obs i) => if i < Seg.ownBase then some i else none
+        | _ => none
+      else none
+    match depth with
+    | some i =>
+      stackW := stackW ++ ws
+      for x in ws do depthOf := depthOf.insert x i
+    | none => if j < nb + 2 * nl || j ≥ ncb then otherW := otherW ++ ws else restW := restW ++ ws
+  let other : Std.HashSet Nat := otherW.foldl (·.insert ·) {}
+  let mk (ins outs : Array Nat) : Dsig.Compiler.SlabPlan.Tmpl :=
+    { key := { base := { k with pubIoWords := (ins ++ outs).toList }, calls := [] }, nin := ins.size }
+  let tms := #[mk stackW (otherW ++ restW), mk (stackW ++ otherW) restW]
+  let mut depthT : Array Nat := Array.replicate (depthOf.fold (fun a _ i => max a (i + 1)) 0) 0
+  let mut otherT := 0
+  for r in k.andRows do
+    for l in [r.a, r.b, r.c] do
+      for (x, _) in l.terms do
+        if let some i := depthOf[x]? then depthT := depthT.modify i (· + 1)
+        else if other.contains x then otherT := otherT + 1
+  let sT := depthT.foldl (· + ·) 0
+  let rows := (tms[1]!).portRows.toArray.map fun r =>
+    let ws := Dsig.Compiler.SlabCall.rowWords r
+    (rowTerms r, (ws.filterMap fun x => depthOf[x]?).eraseDups.toArray, ws.any other.contains)
+  return { ok := true, flat := Dsig.Compiler.SlabPlan.flatKey (tms[0]!).key,
+           readsIn := Dsig.Compiler.SlabPlan.readsIn (tms[0]!).key,
+           rowsN := k.andRows.length, rowsT := rowsTerms k.andRows, mulP := mulProj (tms[0]!),
+           pureN := tms.map (·.pureRows.length), pureT := tms.map fun t => rowsTerms t.pureRows,
+           portN := tms.map (·.portRows.length), portT := tms.map fun t => rowsTerms t.portRows,
+           free := tms.map (·.free.length), refT := #[sT, sT + otherT], rows, depthT, otherT }
+
 /-- One cut rule's executions, by the walker. -/
 structure RuleAcc where
   execs : Nat := 0
@@ -137,9 +231,15 @@ structure W where
   /-- Slots: the creating atom + 1 (0: below the frame's entry), the parent slot + 1 (0: none). -/
   slotAtom : Array Nat := #[]
   slotPar : Array Nat := #[]
+  /-- A slot a code constant made (`PUSH`, `PC`, `CODESIZE`), and the values of ports whose word
+  is one (the plan's constant pool, stack ports only). -/
+  slotConst : Array Bool := #[]
+  constVals : Std.HashSet Nat := {}
   frames : Nat := 0
   tmpls : Std.HashMap UInt64 TStat := {}
   tmplInstrs : Std.HashMap UInt64 Nat := {}
+  /-- Each template's key as a `SlabPlan.Tmpl` under the two adapters (`planStat`). -/
+  pstat : Std.HashMap UInt64 PStat := {}
   lifted : Std.HashMap (Nat × Nat) (Option UInt64) := {}
   tables : Std.HashMap Nat Sym.Code := {}
   cache : CostCache := {}
@@ -209,7 +309,8 @@ def stepFrame (feats : List Sym.Feature) (w : W) (fr : FrameRec) : W := Id.run d
         match tmplOf cfg c start with
         | .tree key t nHand _ nw cut =>
           if !w.tmpls.contains key then
-            w := { w with tmpls := w.tmpls.insert key (lowerTmpl t nHand cut nw false),
+            let (ts, ps) := lowerTmplWith planStat t nHand cut nw false
+            w := { w with tmpls := w.tmpls.insert key ts, pstat := w.pstat.insert key (ps.getD {}),
                           tmplInstrs := w.tmplInstrs.insert key (j - i) }
           w := { w with lifted := w.lifted.insert (h, start) (some key) }
           pure (some key)
@@ -233,7 +334,9 @@ def stepFrame (feats : List Sym.Feature) (w : W) (fr : FrameRec) : W := Id.run d
     let mut ports : Array (Nat × Nat) := #[]
     let mut slotAtom := w.slotAtom
     let mut slotPar := w.slotPar
-    w := { w with slotAtom := #[], slotPar := #[] }
+    let mut slotConst := w.slotConst
+    let mut constVals := w.constVals
+    w := { w with slotAtom := #[], slotPar := #[], slotConst := #[], constVals := {} }
     let mut readers := 0
     let mut reads := 0
     for q in [i:j] do
@@ -249,6 +352,7 @@ def stepFrame (feats : List Sym.Feature) (w : W) (fr : FrameRec) : W := Id.run d
           low := low.push slotAtom.size
           slotAtom := slotAtom.push 0
           slotPar := slotPar.push 0
+          slotConst := slotConst.push false
         stack := low ++ stack
       let n := stack.size
       if b ≥ 0x80 && b ≤ 0x8f then
@@ -256,6 +360,7 @@ def stepFrame (feats : List Sym.Feature) (w : W) (fr : FrameRec) : W := Id.run d
         stack := stack.push slotAtom.size
         slotAtom := slotAtom.push (g + 1)
         slotPar := slotPar.push (src + 1)
+        slotConst := slotConst.push false
       else if b ≥ 0x90 && b ≤ 0x9f then
         stack := stack.swapIfInBounds (n - 1) (n - 1 - (b - 0x8f))
       else if b == 0x50 then
@@ -275,13 +380,21 @@ def stepFrame (feats : List Sym.Feature) (w : W) (fr : FrameRec) : W := Id.run d
             while dd < entry.size && entry[entry.size - 1 - dd]! != s do
               dd := dd + 1
             ports := ports.push (s, dd)
+            -- a port whose word an earlier block pushed from its code: linked to a constant
+            let mut root := s
+            while slotPar[root]! != 0 do
+              root := slotPar[root]! - 1
+            if slotConst[root]! then
+              if let some v := (runs[q]?).bind (·.state.machine.stack[o]?) then
+                constVals := constVals.insert v.toNat
         stack := stack.shrink (n - ar)
         for _ in [0:p] do
           stack := stack.push slotAtom.size
           slotAtom := slotAtom.push (g + 1)
           slotPar := slotPar.push 0
-    w := { w with slotAtom, slotPar, readers := w.readers + readers, reads := w.reads + reads,
-                  atoms := w.atoms.push { a with ports } }
+          slotConst := slotConst.push (codeConst b)
+    w := { w with slotAtom, slotPar, slotConst, constVals, readers := w.readers + readers,
+                  reads := w.reads + reads, atoms := w.atoms.push { a with ports } }
     i := j
     x := x + 1
   if x != bbSegs.size then w := { w with misaligned := w.misaligned + 1 }
@@ -391,6 +504,9 @@ def atomHash (k : UInt64) : UInt64 := mixHash k 0x9e3779b97f4a7c15
 structure Fixed where
   /-- Rules in use: hash ↦ (span in basic blocks, instances). -/
   rules : Std.HashMap UInt64 (Nat × Nat) := {}
+  /-- The regions: a region starts at each live atom; its symbol. -/
+  alive : Array Bool := #[]
+  sym : Array Nat := #[]
 deriving Inhabited
 
 def bucket (n : Nat) : String :=
@@ -607,7 +723,150 @@ def repair (atoms : Array Atom) (aTerms : Array (Array (Nat × Float))) (slotAto
   let hs := hist.toArray.qsort fun x y => x.1 < y.1
   say s!"   rule length (basic blocks spanned): templates / instances: {", ".intercalate (hs.toList.map fun (b, (t, u)) => s!"{bucket (2 ^ b)} {fmt t}/{fmt u}")}"
   runsReport "   at the fixed point: " alive sym nxt ext np slotAtom slotPar starts none_
-  return fx
+  return { fx with alive, sym }
+
+/-! ## The plan key's receiver count (`SlabPlanWeight.planKey_evalCount`) -/
+
+/-- One adapter's count over a plan: the two sides of `planKey_evalCount` and the same plan under
+a per-instance block reference. -/
+structure PC where
+  insts : Nat := 0
+  tmpls : Nat := 0
+  /-- Terms of the templates' slot-only rows, once per distinct template. -/
+  pureT : Nat := 0
+  /-- Per instance: terms of the rows that read an input port, and `mulProj`. -/
+  portT : Nat := 0
+  mulP : Nat := 0
+  /-- Strided sums (one per slot word of a template with slot-only rows), by the mode the
+  compiled `WiringC.strideSum` takes: the automaton, or term by term over the instance count. -/
+  sums : Nat := 0
+  sumsAuto : Nat := 0
+  sumsTerm : Nat := 0
+  sumsTermCount : Nat := 0
+  /-- Under a per-instance block reference: each template's terms that read no input, once; per
+  instance the terms that read an input; strided sums of every template's slot words. -/
+  refTmplT : Nat := 0
+  refInstT : Nat := 0
+  refSums : Nat := 0
+deriving Inhabited
+
+/-- The odd part of a stride and whether the compiled strided sum takes it term by term. -/
+def termByTerm (stride count : Nat) : Bool :=
+  if stride == 0 then false else
+    let s := stride / (stride &&& (2 ^ 64 - stride))
+    s > 256 && s > count / 4
+
+/-- The count of a plan whose regions start at the live atoms (`alive`), each an instance of the
+template `sym` names, made of the basic blocks up to the next live atom of its frame. A region
+whose first block has no template is left out (the cold tier). An input port of a block is
+internal to its region when the slot pass resolves its word inside the region; a row then reads
+an input of the region's template when it reads an external depth (or, under `R`, another
+input); the rows of a block that read only internal ports join the template's slot-only rows. -/
+def planCount (atoms : Array Atom) (pstat : Std.HashMap UInt64 PStat) (slotAtom slotPar : Array Nat)
+    (alive : Array Bool) (sym : Array Nat) : Array PC := Id.run do
+  let n := atoms.size
+  let mut acc : Array PC := #[{}, {}]
+  -- per distinct template: instances; per adapter (pure terms, slot words, reference template
+  -- terms, has slot-only rows)
+  let mut bySym : Std.HashMap Nat (Nat × Array (Nat × Nat × Nat × Bool)) := {}
+  for s in [0:n] do
+    if !alive[s]! then continue
+    let a0 := atoms[s]!
+    if !a0.cov then continue
+    let mut e := s + 1
+    while e < n && atoms[e]!.frame == a0.frame && !alive[e]! do e := e + 1
+    let mut portT := #[0, 0]
+    let mut inner := #[0, 0]
+    let mut ref := #[0, 0]
+    let mut pureT := #[0, 0]
+    let mut free := #[0, 0]
+    let mut pureAny := #[false, false]
+    let mut rowsT := 0
+    let mut mulP := 0
+    let mut innerPorts := 0
+    for g in [s:e] do
+      let a := atoms[g]!
+      let p := (pstat[a.key]?).getD {}
+      let mut ext : Std.HashSet Nat := {}
+      let mut known : Std.HashSet Nat := {}
+      for (σ, d) in a.ports do
+        known := known.insert d
+        if (resolve slotAtom slotPar s σ).isSome then ext := ext.insert d
+        else innerPorts := innerPorts + 1
+      let isExt (d : Nat) : Bool := ext.contains d || !known.contains d
+      for (t, ds, oth) in p.rows do
+        let x := ds.any isExt
+        if !ds.isEmpty then
+          if x then portT := portT.modify 0 (· + t) else inner := inner.modify 0 (· + t)
+        if oth || x then portT := portT.modify 1 (· + t) else inner := inner.modify 1 (· + t)
+      let refS := (List.range p.depthT.size).foldl (fun acc d => if isExt d then acc + p.depthT[d]! else acc) 0
+      ref := #[ref[0]! + refS, ref[1]! + refS + p.otherT]
+      for X in [0:2] do
+        pureT := pureT.modify X (· + p.pureT[X]!)
+        free := free.modify X (· + p.free[X]!)
+        pureAny := pureAny.modify X (· || p.pureN[X]! > 0)
+      rowsT := rowsT + p.rowsT
+      mulP := mulP + p.mulP
+    for X in [0:2] do
+      acc := acc.modify X fun c =>
+        { c with insts := c.insts + 1, portT := c.portT + portT[X]!, mulP := c.mulP + mulP,
+                 refInstT := c.refInstT + ref[X]! }
+    let k := sym[s]!
+    match bySym[k]? with
+    | some (u, v) => bySym := bySym.insert k (u + 1, v)
+    | none =>
+      bySym := bySym.insert k (1, (List.range 2).toArray.map fun X =>
+        (pureT[X]! + inner[X]!, free[X]! + 4 * innerPorts, rowsT - ref[X]!, pureAny[X]! || inner[X]! > 0))
+  for (_, (u, v)) in bySym.toList do
+    for X in [0:2] do
+      let (pt, fr, rt, any) := v[X]!
+      acc := acc.modify X fun c =>
+        let tb := termByTerm fr u
+        { c with
+          tmpls := c.tmpls + 1, pureT := c.pureT + pt, refTmplT := c.refTmplT + rt,
+          refSums := c.refSums + fr,
+          sums := c.sums + (if any then fr else 0),
+          sumsAuto := c.sumsAuto + (if any && !tb then fr else 0),
+          sumsTerm := c.sumsTerm + (if any && tb then fr else 0),
+          sumsTermCount := c.sumsTermCount + (if any && tb then fr * u else 0) }
+  return acc
+
+def adapterName (X : Nat) : String := if X == 0 then "S (entry stack words are the inputs)" else "R (every word the template does not compute is an input)"
+
+def planLines (what : String) (pcs : Array PC) (pool : Nat) : IO Unit := do
+  say s!"PLAN KEY COUNT, {what}"
+  for c in pcs, X in [0:2] do
+    let landed := c.pureT + pool + c.portT + c.mulP
+    let refT := c.refTmplT + pool + c.refInstT + c.mulP
+    say s!"   {adapterName X}: {fmt c.insts} instances of {fmt c.tmpls} templates"
+    say s!"      landed (planKey_evalCount): pure rows' terms once per template {fmt c.pureT} + pool {fmt pool} + per instance: port rows' terms {fmt c.portT} + mulProj {fmt c.mulP} + pins 0 = evalTerms {fmt landed} = {ms (usTerm * landed.toFloat)} ms; evalSums {fmt c.sums} (automaton {fmt c.sumsAuto}, term by term {fmt c.sumsTerm} over {fmt c.sumsTermCount} instance terms)"
+    say s!"      per-instance block reference: template terms reading no input once {fmt c.refTmplT} + pool {fmt pool} + per instance: terms reading an input {fmt c.refInstT} + mulProj {fmt c.mulP} = {fmt refT} = {ms (usTerm * refT.toFloat)} ms; strided sums {fmt c.refSums}"
+    say s!"      landed / reference: {f1 (100 * landed.toFloat / (max refT 1).toFloat)}%; per-instance terms {fmt (c.portT + c.mulP)} against {fmt (c.refInstT + c.mulP)}"
+
+/-- Shares of a template's rows and terms that are port rows, over the covered instances. -/
+def shareLines (cov : Array Atom) (pstat : Std.HashMap UInt64 PStat) : IO Unit := do
+  for X in [0:2] do
+    let mut hr : Array Nat := Array.replicate 11 0
+    let mut ht : Array Nat := Array.replicate 11 0
+    let mut pr := 0
+    let mut ar := 0
+    let mut pt := 0
+    let mut allT := 0
+    for a in cov do
+      let p := (pstat[a.key]?).getD {}
+      let br := if p.rowsN == 0 then 0 else 10 * p.portN[X]! / p.rowsN
+      let bt := if p.rowsT == 0 then 0 else 10 * p.portT[X]! / p.rowsT
+      hr := hr.modify br (· + 1)
+      ht := ht.modify bt (· + 1)
+      pr := pr + p.portN[X]!
+      ar := ar + p.rowsN
+      pt := pt + p.portT[X]!
+      allT := allT + p.rowsT
+    let bins (h : Array Nat) : String := ", ".intercalate ((List.range 11).map fun b =>
+      s!"{if b == 10 then "100%" else s!"{10 * b}-{10 * b + 10}%"} {pct h[b]! cov.size}")
+    say s!"   {adapterName X}: port rows {pct pr ar} of rows, port-row terms {pct pt allT} of terms, over instances"
+    say s!"      instances by their template's share of port rows: {bins hr}"
+    say s!"      instances by their template's share of terms in port rows: {bins ht}"
 
 /-! ## The report -/
 
@@ -639,11 +898,13 @@ def baseLines (b : Base) (meanT : Float) : List String :=
    s!"   totals ms with derivation by size (0 / 70 / 640 per {f1 meanT} terms): " ++
      " | ".intercalate (scaled.map fun t => "/".intercalate (t.map ms))]
 
-def run (dirs : List String) : IO UInt32 := do
+def run (dirs : List String) (planOnly : Bool) : IO UInt32 := do
   let mut prevKeys : Array (Std.HashSet UInt64) := #[{}, {}, {}, {}]
   let mut prevBb : Std.HashSet UInt64 := {}
-  let settings : List (Hand × Float) := hands.flatMap fun h => derivs.map fun d => (h, d)
-  let mut caches : Array (Std.HashSet UInt64) := Array.replicate 9 {}
+  let settings : List (Hand × Float) := if planOnly then [(.copy, 0), (.lane, 0)]
+    else hands.flatMap fun h => derivs.map fun d => (h, d)
+  let ns := settings.length
+  let mut caches : Array (Std.HashSet UInt64) := Array.replicate ns {}
   let mut blockNo := 0
   for dir in dirs do
     let t0 ← IO.monoMsNow
@@ -725,18 +986,30 @@ def run (dirs : List String) : IO UInt32 := do
     -- fusion
     say "\nFUSION (Re-Pair from basic blocks; trajectory at every power of two of fusions)"
     let mut fixeds : Array Fixed := #[]
-    for (h, d) in settings, si in [0:9] do
+    -- the plan key at basic blocks
+    let keyIds : Std.HashMap UInt64 Nat := covKeys.fold (fun m k => m.insert k m.size) {}
+    let bbSym := atoms.map fun a => (keyIds[a.key]?).getD 0
+    let nUnknown := covKeys.fold (fun a k => if ((w.pstat[k]?).map (·.ok)).getD false then a else a + 1) 0
+    let nFlat := covKeys.fold (fun a k => if ((w.pstat[k]?).map (·.flat)).getD false then a else a + 1) 0
+    let nIn := covKeys.fold (fun a k => if ((w.pstat[k]?).map (·.readsIn)).getD false then a else a + 1) 0
+    say s!"\nPLAN KEY (SlabPlan.planKey, counted with Tmpl.pureRows, Tmpl.portRows, Tmpl.free, rowsTerms, mulProj on each lifted key): templates whose public words do not follow their spec (counted as no rows) {nUnknown}, their instances {fmt (cov.foldl (fun s a => if ((w.pstat[a.key]?).map (·.ok)).getD false then s else s + 1) 0)}, not flat {nFlat}, reading past numWords {nIn}; uncovered blocks (the cold tier, not counted) {fmt (atoms.size - cov.size)}; constant pool (distinct values of stack ports an earlier block pushed from its code) {fmt w.constVals.size}"
+    planLines "basic blocks" (planCount atoms w.pstat w.slotAtom w.slotPar (Array.replicate atoms.size true) bbSym) w.constVals.size
+    say "SHARE OF PORT ROWS (each covered instance weighted by one)"
+    shareLines cov w.pstat
+    for (h, d) in settings, si in [0:ns] do
       let t1 ← IO.monoMsNow
       let fx ← repair atoms aTerms w.slotAtom w.slotPar h d caches[si]! instTot
       say s!"   ({(← IO.monoMsNow) - t1} ms)"
       fixeds := fixeds.push fx
+      if d == 0 && (h == .copy || h == .lane) then
+        planLines s!"fusion fixed point ({h.name}, cached)" (planCount atoms w.pstat w.slotAtom w.slotPar fx.alive fx.sym) w.constVals.size
     -- across blocks
     if blockNo > 0 then
       let bbHit := covKeys.fold (fun a k => if prevBb.contains k then a + 1 else a) 0
       let bbHitI := cov.foldl (fun a x => if prevBb.contains x.key then a + 1 else a) 0
       say s!"\nACROSS BLOCKS (dictionaries of the {blockNo} earlier block(s) on the command line):"
       say s!"   basic-block templates already in the dictionary: {fmt bbHit} of {fmt covKeys.size} ({pct bbHit covKeys.size}), by executed instances {fmt bbHitI} of {fmt cov.size} ({pct bbHitI cov.size})"
-      for (h, d) in settings, si in [0:9] do
+      for (h, d) in settings, si in [0:ns] do
         let fx := fixeds[si]!
         let c := caches[si]!
         let (hit, hitI, all, allI) := fx.rules.fold (fun (a, b, c', d') k (_, u) =>
@@ -747,7 +1020,7 @@ def run (dirs : List String) : IO UInt32 := do
     prevBb := covKeys.fold (fun s k => s.insert k) prevBb
     for k in [1:4] do
       prevKeys := prevKeys.modify k fun s => (w.rules[k]!).keys.fold (fun s key _ => s.insert key) s
-    for si in [0:9] do
+    for si in [0:ns] do
       caches := caches.modify si fun s => (fixeds[si]!).rules.fold (fun s k _ => s.insert k) s
     blockNo := blockNo + 1
   return 0
@@ -755,7 +1028,9 @@ def run (dirs : List String) : IO UInt32 := do
 end Dreggference.Evm.PlanCensus
 
 def main (args : List String) : IO UInt32 := do
-  if args.isEmpty then
-    IO.eprintln "usage: evm-plan-census <recording dir>..."
+  let planOnly := args.contains "--plan"
+  let dirs := args.filter (· != "--plan")
+  if dirs.isEmpty then
+    IO.eprintln "usage: evm-plan-census [--plan] <recording dir>... (--plan: fusion only at (copy, cached) and (lane, cached))"
     return 2
-  Dreggference.Evm.PlanCensus.run args
+  Dreggference.Evm.PlanCensus.run dirs planOnly
