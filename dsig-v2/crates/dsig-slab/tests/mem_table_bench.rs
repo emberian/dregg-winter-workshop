@@ -5,13 +5,15 @@
 //! Run: `cargo test -p dsig-slab --test mem_table_bench -- --ignored --nocapture` (threads from
 //! `DSIG_THREADS`). It prints the channel's prover and verifier time, proof bytes and claims per
 //! shape. The order rows (two AND rows and two words per access) are the publisher's rows,
-//! priced by the row and word prices of `slab_floor_bench`.
+//! priced by the row and word prices of `slab_floor_bench`. The `pairs` shapes order two
+//! accesses of a lane together (`mem_table::PairGroup`: times and sources as 32-bit fields, one
+//! checker word and one row per access); their line is the channel's price on that layout.
 
 use std::time::Instant;
 
 use dsig_binfield::BinTranscript;
 use dsig_field::rng::XofRng;
-use dsig_slab::mem_table::{AccessGroup, EntryGroup, Lanes, MemTable};
+use dsig_slab::mem_table::{AccCore, AccessGroup, EntryGroup, Lanes, MemTable, PairGroup};
 use dsig_slab::{Bits, CoProver, CoVerifier, Layout};
 
 struct Shape {
@@ -142,6 +144,79 @@ fn bench(s: &Shape, reps: usize) {
     );
 }
 
+/// The same table with every two accesses of an operation in one lane, ordered as a pair.
+fn bench_pairs(name: &str, keys: usize, accesses: usize, reps: usize) {
+    let (er, lr) = (rows(keys), rows(accesses / 2));
+    let layout = Layout::new(&[("init", 6 + 2 + er.trailing_zeros() as usize), ("pairs", 6 + 4 + lr.trailing_zeros() as usize), ("fin", 6 + 2 + er.trailing_zeros() as usize)]).unwrap();
+    let lanes = |name: &str, rows: usize, word_vars: usize| Lanes { seg: layout.id(name).unwrap(), rows, word_vars };
+    let entry = |l: Lanes, time: Option<usize>| EntryGroup { lanes: l, en: 0, key: vec![1], val: vec![2], time };
+    let core = |o: usize| AccCore { en: o, key: vec![o + 1], rd: vec![o + 2], wr: vec![o + 3] };
+    let pair = PairGroup { lanes: lanes("pairs", lr, 4), a: core(0), b: core(4), time: 8, src: 9, carry: 10 };
+    let table = MemTable::new(1, 1, vec![entry(lanes("init", er, 2), None)], vec![], vec![entry(lanes("fin", er, 2), Some(3))])
+        .unwrap()
+        .with_pairs(vec![pair.clone()])
+        .unwrap();
+    let mut rng = XofRng::from_seed([0x4d; 32]);
+    let key_of = |i: usize| 0x9E37_79B9_7F4A_7C15u64.wrapping_mul(i as u64 + 1).rotate_left(1);
+    let mut mem: Vec<u64> = (0..keys).map(|_| rng.next_u64()).collect();
+    let mut words = vec![0u64; layout.words()];
+    let put = |words: &mut Vec<u64>, l: &Lanes, r: usize, at: usize, row: &[u64]| {
+        for (j, &x) in row.iter().enumerate() {
+            words[l.word(&layout, r, at + j)] = x;
+        }
+    };
+    let (init_l, fin_l) = (table.init[0].lanes, table.fin[0].lanes);
+    for (i, &v) in mem.iter().enumerate() {
+        put(&mut words, &init_l, i, 0, &[1, key_of(i), v]);
+    }
+    for r in 0..lr {
+        let t = 2 * r as u64 + 1;
+        put(&mut words, &pair.lanes, r, pair.time, &[t | t << 32]);
+        if 2 * r >= accesses {
+            continue;
+        }
+        let ka = (rng.next_u64() as usize) % keys;
+        let kb = (ka + 1 + (rng.next_u64() as usize) % (keys - 1)) % keys;
+        for (side, (o, k)) in [(0usize, ka), (4usize, kb)].into_iter().enumerate() {
+            let rd = mem[k];
+            let wr = if (2 * r + side) % 3 == 0 { rng.next_u64() } else { rd };
+            mem[k] = wr;
+            put(&mut words, &pair.lanes, r, o, &[1, key_of(k), rd, wr]);
+        }
+    }
+    for (i, &v) in mem.iter().enumerate() {
+        put(&mut words, &fin_l, i, 0, &[1, key_of(i), v]);
+    }
+    let tf = Instant::now();
+    table.fill(&layout, &mut words).unwrap();
+    let fill_ms = tf.elapsed().as_secs_f64() * 1e3;
+    table.check(&layout, &words).unwrap();
+    let co = table.channel().unwrap();
+    let bits = Bits { layout: &layout, words: &words };
+    let mut best = f64::INFINITY;
+    let (mut verify_ms, mut bytes) = (0.0, 0);
+    for rep in 0..reps {
+        let mut t = BinTranscript::new(b"mem-table-bench");
+        let t0 = Instant::now();
+        let (p, c) = co.prove(&bits, &mut XofRng::from_seed([0x4e; 32]), &mut t).unwrap();
+        best = best.min(t0.elapsed().as_secs_f64() * 1e3);
+        if rep == 0 {
+            let mut tv = BinTranscript::new(b"mem-table-bench");
+            let tv0 = Instant::now();
+            assert_eq!(co.verify(&layout, &p, &mut tv).unwrap(), c);
+            verify_ms = tv0.elapsed().as_secs_f64() * 1e3;
+            bytes = p.to_bytes().len();
+        }
+    }
+    let leaves = 2 * (er + 2 * lr);
+    println!(
+        "BENCH mem_table {name:<10} pairs keys={keys} accesses={accesses} leaves={leaves} prove={best:.2} ms ({:.2} us/access, {:.3} us/leaf) \
+         verify={verify_ms:.2} ms bytes={bytes} fill={fill_ms:.2} ms checker words/access=1 rows/access=1",
+        best * 1e3 / accesses as f64,
+        best * 1e3 / leaves as f64,
+    );
+}
+
 #[test]
 #[ignore = "price measurement; run with --ignored --nocapture"]
 fn mem_table_prices_on_consumer_shapes() {
@@ -155,5 +230,8 @@ fn mem_table_prices_on_consumer_shapes() {
     ];
     for s in &shapes {
         bench(s, reps);
+    }
+    for log in [14, 16, 18] {
+        bench_pairs(&format!("sbpf-2^{log}"), 1 << (log - 2), 1 << log, reps);
     }
 }
