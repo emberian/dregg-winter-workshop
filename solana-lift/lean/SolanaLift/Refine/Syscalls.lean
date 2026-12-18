@@ -335,8 +335,8 @@ theorem translate_stack_slice {cfgT : AgaveConfig} (hgap : cfgT.enableStackFrame
         · cases ho
     · cases ho
 
-/-- **Reads.** A slice trjitt's handler reads is a slice `Svm` translates for
-    reading, holding the same bytes. -/
+/-- **Reads.** A slice trjitt's handler reads, in any region (the further input regions
+    included), is a slice `Svm` translates for reading, holding the same bytes. -/
 theorem read_slice {cfgT : AgaveConfig} (hgap : cfgT.enableStackFrameGaps = cfg.stackGaps)
     (hfs : cfgT.stackFrameSize = 4096) (hm : MemRel cfg j s) {vaddr len : UInt64}
     {buf : ByteArray} {off : Nat} (hz : len ≠ 0) (h : resolveReadSlice cfgT j vaddr len = some (buf, off)) :
@@ -385,6 +385,18 @@ theorem read_slice {cfgT : AgaveConfig} (hgap : cfgT.enableStackFrameGaps = cfg.
       by have := hw.small; omega, fun i hi => ?_⟩
     show s.rodata.get! (k + off + i) = _
     rw [hw.bytes (off + i) (by omega), Nat.add_assoc]
+  split at h
+  · rename_i idx o hf
+    cases h
+    obtain ⟨hlt, hoff, -⟩ := findExtRegionIdx_bounds hf
+    rw [← inputAt_succ] at hoff
+    have hi : idx + 1 < s.input.size := by rw [hm.count]; omega
+    obtain ⟨ht, hfit⟩ := translate_inputAt hm hi hoff hlen false nofun
+    have hr := hm.input (idx + 1) hi
+    have hsm := hr.small
+    refine ⟨_, ht, nofun, ?_, by omega, fun i _ => ?_⟩
+    · rw [bytes_inputAt hm hi, hr.data]; exact hfit
+    · rw [bytes_inputAt hm hi]; rfl
   · cases h
 
 /-- **Writes.** A slice trjitt's handler writes is a slice `Svm` translates
