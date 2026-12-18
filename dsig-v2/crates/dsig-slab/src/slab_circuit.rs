@@ -2472,12 +2472,47 @@ fn verify_transparent_opened(
     if !plan.shout_cos.is_empty() || !plan.call_cos.is_empty() {
         return verify_transparent_rust(&plan, &statement, params, proof, direct);
     }
+    let flat = transparent_flat(&plan, &statement, &params, proof, direct)?;
+    laps.lap("verify: plan");
+    let (mut t, verdict) = crate::flat_lean::verify(&flat.binding, flat.runs, flat.batch).ok_or(SlabCircuitError::Refused)?;
+    laps.lap("verify: compiled sequence");
+    let claims = match verdict.reduced {
+        Some(reduced) => vec![reduced],
+        None => verdict.claims,
+    };
+    // The opening's parameters and root are among the binding words the compiled sequence
+    // absorbed; `bind_with` on a scratch transcript only makes the token that says so.
+    let commitment = &proof.opening.commitment;
+    let bound = dsig_binfield::pcs::BoundStatement::bind_with(&params, commitment, &mut BinTranscript::new(b""), b"", b"", |_| {}, |_| {});
+    dsig_binfield::pcs::verify_bound(&bound, commitment, &claims, &proof.opening.pcs, &mut t)
+        .map_err(|e| SlabCircuitError::Opening(OpeningError::Pcs(e)))?;
+    laps.lap("verify: opening");
+    Ok(())
+}
+
+/// The flat statement of a transparent proof ([`crate::flat_lean::verify`]'s arguments).
+struct TransparentFlat {
+    binding: Vec<u64>,
+    runs: Vec<crate::flat_lean::FlatRun>,
+    /// The claim batch's statement words and proof values, when the claims are batched.
+    batch: Option<(Vec<u64>, Vec<dsig_binfield::BinExt>)>,
+}
+
+/// The flat statement of `proof` on `plan` (no lookups, no Keccak-f calls): the binding words,
+/// each coprocessor's run in the prover's order, and with the claim batch (`!direct`, and two
+/// claims or more or a tiled table) its words and proof values. Refuses the opening's parameters
+/// where `SlabVerifier::new_with_params` would, and a claim count the ending cannot take.
+fn transparent_flat(
+    plan: &SlabCircuitPlan<'_>,
+    statement: &[u8],
+    params: &BinPcsParams,
+    proof: &SlabCircuitTransparentProof,
+    direct: bool,
+) -> Result<TransparentFlat, SlabCircuitError> {
     let layout = &plan.layout;
-    // What `SlabVerifier::new_with_params` checks of the opening's parameters before binding them.
-    if !params.target.is_deployable() || params.canonical().ok().as_ref() != Some(&params) || params.bit_vars != layout.committed_vars() {
+    if !params.target.is_deployable() || params.canonical().ok().as_ref() != Some(params) || params.bit_vars != layout.committed_vars() {
         return Err(SlabCircuitError::Transparent(SlabError::Pcs(dsig_binfield::pcs::BinPcsError::Shape)));
     }
-    let commitment = &proof.opening.commitment;
     let mut runs = vec![plan.word_co.flat_run(layout, &proof.word_proof).map_err(SlabCircuitError::WordOps)?];
     for (co, x) in plan.mul_cos.iter().zip(&proof.mul_proofs) {
         runs.push(co.flat_run(layout, x).map_err(SlabCircuitError::IntMul)?);
@@ -2496,21 +2531,8 @@ fn verify_transparent_opened(
     if direct && (layout.is_tiled() || claims == 0 || claims > dsig_binfield::pcs::MAX_CLAIMS) {
         return Err(SlabCircuitError::Opening(OpeningError::Batch(crate::claim_batch::ClaimBatchError::Shape)));
     }
-    let binding = transparent_binding(layout, &params, &statement, commitment);
-    laps.lap("verify: plan");
-    let (mut t, verdict) = crate::flat_lean::verify(&binding, runs, batch).ok_or(SlabCircuitError::Refused)?;
-    laps.lap("verify: compiled sequence");
-    let claims = match verdict.reduced {
-        Some(reduced) => vec![reduced],
-        None => verdict.claims,
-    };
-    // The opening's parameters and root are among the binding words the compiled sequence
-    // absorbed; `bind_with` on a scratch transcript only makes the token that says so.
-    let bound = dsig_binfield::pcs::BoundStatement::bind_with(&params, commitment, &mut BinTranscript::new(b""), b"", b"", |_| {}, |_| {});
-    dsig_binfield::pcs::verify_bound(&bound, commitment, &claims, &proof.opening.pcs, &mut t)
-        .map_err(|e| SlabCircuitError::Opening(OpeningError::Pcs(e)))?;
-    laps.lap("verify: opening");
-    Ok(())
+    let binding = transparent_binding(layout, params, statement, &proof.opening.commitment);
+    Ok(TransparentFlat { binding, runs, batch })
 }
 
 /// The words a transparent proof binds before its first coprocessor, in the order
@@ -4303,6 +4325,50 @@ mod tests {
             load(&with_block(u32::MAX, &fixed, template_and())),
             Err(SlabCircuitError::Unsupported("unrolled circuit has 2^32 or more terms"))
         );
+    }
+
+    /// The transparent proof's batched ending through the compiled sequence (`FlatC.verify` ending
+    /// with the claim batch, `fl_batch`), on the one-block SHA-256 arx circuit (word rows, one arx
+    /// program, the generated wiring) at Everyday80 on the off-chain rows. The proof verifies, and
+    /// the direct ending does not take it. The compiled sequence refuses a changed claim batch round
+    /// or final value, and a flat statement whose claim reads another segment's point (`sel`),
+    /// draws one earlier (`b`), or another scratch value (`j`).
+    #[test]
+    fn transparent_batched_ending_runs_the_compiled_claim_batch() {
+        const SLCL: &[u8] = include_bytes!("../descriptors/sha256_one_block.slcl");
+        const IV: [u64; 8] = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+        let c = LoadedSlabCircuit::from_slcl_bytes(SLCL).unwrap();
+        let mut w = vec![0u64; c.num_words()];
+        w[..8].copy_from_slice(&IV);
+        (w[8], w[23]) = (0x61626380, 0x18);
+        c.fill_arx(&mut w);
+        let io: Vec<u64> = c.pub_io_words().iter().map(|&i| w[i]).collect();
+        let (target, dest, ctx) = (BinTarget::Everyday80, Destination::Offchain, b"ctx".as_slice());
+        let proof = prove_transparent_opened(&c, &io, &w, ctx, target, dest, &mut XofRng::from_seed([0x3B; 32]), false).unwrap();
+        assert!(proof.opening.batch.is_some());
+        assert_eq!(verify_transparent_opened(&c, &io, ctx, target, dest, &proof, false), Ok(()));
+        assert!(verify_transparent_opened(&c, &io, ctx, target, dest, &proof, true).is_err());
+
+        let mut round = proof.clone();
+        round.opening.batch.as_mut().unwrap().rounds[0][1] ^= BinExt::ONE;
+        assert_eq!(verify_transparent_opened(&c, &io, ctx, target, dest, &round, false), Err(SlabCircuitError::Refused));
+        let mut value = proof.clone();
+        value.opening.batch.as_mut().unwrap().value ^= BinExt::ONE;
+        assert_eq!(verify_transparent_opened(&c, &io, ctx, target, dest, &value, false), Err(SlabCircuitError::Refused));
+
+        let plan = c.build_plan(&io).unwrap();
+        let statement = c.statement_bytes(&io, ctx);
+        let params = transparent_params(&plan.layout, target, dest).unwrap();
+        let run = |change: &dyn Fn(&mut crate::flat_lean::ClaimAt)| {
+            let mut f = transparent_flat(&plan, &statement, &params, &proof, false).unwrap();
+            let at = f.runs.iter_mut().flat_map(|r| &mut r.claims).find(|a| a.m > 0).expect("a claim on a proper segment");
+            change(at);
+            crate::flat_lean::verify(&f.binding, f.runs, f.batch).map(|(_, v)| v.reduced.is_some())
+        };
+        assert_eq!(run(&|_| {}), Some(true));
+        assert_eq!(run(&|a| a.sel ^= 1), None);
+        assert_eq!(run(&|a| a.b += 1), None);
+        assert_eq!(run(&|a| a.j += 1), None);
     }
 
     /// The Solana bank step's transparent proof (`SOLANA_STEP_DIR/{SOLANA_STEP_STEM}.{slcl,vec,slrn}`,
