@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
-import PanZk.Solana.Poh
+import Solana.AlpenglowRun
 import Solana.Consensus
 
 /-!
@@ -9,6 +9,9 @@ What a receiver that holds a certified `(slot, shred version, BlockId)` reads fr
 the bank hash, the producer's time, the last blockhash, and the parent. This is
 `consensus/src/footer.rs` stated in Lean, checked against Agave 4.5.0 (`solana-ledger`,
 `solana-entry`, `solana-runtime` 4.5.0).
+
+The definitions are in `Solana.AlpenglowRun`, which a compiled receiver imports without any
+circuit; this module states and proves what they establish.
 
 ## The trees (`solana-ledger` `shred/merkle_tree.rs`, `shred/merkle.rs`, `blockstore.rs`)
 
@@ -81,188 +84,6 @@ open PanZk.Passkey (sha256)
 open PanZk.Solana (leBytes leBytes_length leBytes_injective)
 
 set_option autoImplicit false
-
-abbrev Bytes := List UInt8
-
-/-! ## Hashes -/
-
-/-- `SOLANA_MERKLE_SHREDS_` in ASCII. -/
-def shredsTag : Bytes := [83, 79, 76, 65, 78, 65, 95, 77, 69, 82, 75, 76, 69, 95, 83, 72, 82, 69, 68, 83, 95]
-
-/-- `MERKLE_HASH_PREFIX_LEAF`, `b"\x00SOLANA_MERKLE_SHREDS_LEAF"`. -/
-def leafPrefix : Bytes := 0 :: shredsTag ++ [76, 69, 65, 70]
-/-- `MERKLE_HASH_PREFIX_NODE`, `b"\x01SOLANA_MERKLE_SHREDS_NODE"`. -/
-def nodePrefix : Bytes := 1 :: shredsTag ++ [78, 79, 68, 69]
-
-#guard leafPrefix == 0 :: "SOLANA_MERKLE_SHREDS_LEAF".toUTF8.toList
-#guard nodePrefix == 1 :: "SOLANA_MERKLE_SHREDS_NODE".toUTF8.toList
-
-theorem nodePrefix_length : nodePrefix.length = 26 := by decide
-theorem leafPrefix_length : leafPrefix.length = 26 := by decide
-
-/-- The 20 bytes a node reads of a child. -/
-def tr (h : Bytes) : Bytes := h.take 20
-
-/-- `join_nodes`. -/
-def pair (l r : Bytes) : Bytes := sha256 (nodePrefix ++ tr l ++ tr r)
-
-/-- An explicit collision of SHA-256 truncated to 20 bytes. -/
-def Collision20 : Prop := ∃ x y : Bytes, x ≠ y ∧ tr (sha256 x) = tr (sha256 y)
-
-theorem sha256_length (m : Bytes) : (sha256 m).length = 32 := PanZk.Solana.Poh.sha256_length m
-
-theorem tr_length {x : Bytes} (h : 20 ≤ x.length) : (tr x).length = 20 := by
-  simp [tr]; omega
-
-theorem sha_tr {x y : Bytes} (h : tr (sha256 x) = tr (sha256 y)) : x = y ∨ Collision20 := by
-  by_cases e : x = y
-  · exact .inl e
-  · exact .inr ⟨x, y, e, h⟩
-
-theorem pair_length (l r : Bytes) : (pair l r).length = 32 := sha256_length _
-
-theorem pair_pre_length {l r : Bytes} (hl : 20 ≤ l.length) (hr : 20 ≤ r.length) :
-    (nodePrefix ++ tr l ++ tr r).length = 66 := by
-  simp [nodePrefix_length, tr_length hl, tr_length hr]
-
-/-- Equal truncated parents: equal truncated children, or a collision. -/
-theorem pair_inv {l r l' r' : Bytes} (hl : 20 ≤ l.length) (hl' : 20 ≤ l'.length)
-    (e : tr (pair l r) = tr (pair l' r')) : (tr l = tr l' ∧ tr r = tr r') ∨ Collision20 := by
-  rcases sha_tr e with p | c
-  · have len : (nodePrefix ++ tr l).length = (nodePrefix ++ tr l').length := by
-      simp [tr_length hl, tr_length hl']
-    obtain ⟨a, b⟩ := List.append_inj p len
-    exact .inl ⟨(List.append_inj a rfl).2, b⟩
-  · exact .inr c
-
-/-! ## Shreds -/
-
-/-- A data shred without its signatures: the 24 header bytes after the leader signature, the
-body (`size - 88` bytes), the chained root, and the path of six 20-byte siblings. -/
-structure Packet where
-  header : Bytes
-  body : Bytes
-  chained : Bytes
-  path : List Bytes
-
-def byteAt (b : Bytes) (i : Nat) : Nat := (b.getD i 0).toNat
-
-def le16At (b : Bytes) (i : Nat) : Nat := byteAt b i + 256 * byteAt b (i + 1)
-
-/-- Little-endian number of a byte string. -/
-def leNat (b : Bytes) : Nat := b.foldr (fun x acc => x.toNat + 256 * acc) 0
-
-/-- Data capacity of a chained Merkle data shred with six proof entries. -/
-def capacity (variant : Nat) : Option Nat :=
-  if variant = 0x96 then some 963 else if variant = 0xb6 then some 899 else none
-
-/-- The leaf's preimage, the data region restored with its zero padding. -/
-def leafPreimage (cap : Nat) (p : Packet) : Bytes :=
-  leafPrefix ++ p.header ++ (p.body ++ List.replicate (cap - p.body.length) 0 ++ p.chained)
-
-/-- From a node at position `pos` up through its siblings. -/
-def foldPath : Nat → Bytes → List Bytes → Bytes
-  | _, node, [] => node
-  | pos, node, s :: ss => foldPath (pos / 2) (if pos % 2 = 0 then pair node s else pair s node) ss
-
-/-- The header checks of `footer.rs::packet_root`. -/
-def Packet.ok (slot version index : Nat) (completion : Option Nat) (cap : Nat) (p : Packet) : Bool :=
-  p.header.length == 24 && p.chained.length == 32 && p.path.length == 6 &&
-    p.path.all (·.length == 20) &&
-    (p.header.drop 1).take 8 == leBytes 8 slot && (p.header.drop 9).take 4 == leBytes 4 index &&
-    (p.header.drop 13).take 2 == leBytes 2 version &&
-    (p.header.drop 15).take 4 == leBytes 4 (index - index % 32) &&
-    le16At p.header 19 != 0 && decide (le16At p.header 19 ≤ slot) &&
-    (match completion with
-      | none => true
-      | some f => f == byteAt p.header 21 / 64 * 64) &&
-    decide (le16At p.header 22 ≤ 88 + cap) && p.body.length + 88 == le16At p.header 22
-
-/-- The FEC-set root a data shred proves, and its body. -/
-def packet (slot version index : Nat) (completion : Option Nat) (p : Packet) : Option (Bytes × Bytes) :=
-  match capacity (byteAt p.header 0) with
-  | none => none
-  | some cap =>
-    if p.ok slot version index completion cap then
-      some (foldPath (index % 32) (sha256 (leafPreimage cap p)) p.path, p.body)
-    else none
-
-/-! ## The BlockId tree -/
-
-def upLevel : List Bytes → List Bytes
-  | [] => []
-  | [a] => [pair a a]
-  | a :: b :: rest => pair a b :: upLevel rest
-
-theorem upLevel_length : ∀ l : List Bytes, (upLevel l).length = (l.length + 1) / 2
-  | [] => rfl
-  | [_] => by simp [upLevel]
-  | _ :: _ :: rest => by
-    simp only [upLevel, List.length_cons, upLevel_length rest]
-    omega
-
-def upRoot (l : List Bytes) : Bytes :=
-  if _h : l.length ≤ 1 then l.headD [] else upRoot (upLevel l)
-termination_by l.length
-decreasing_by rw [upLevel_length]; omega
-
-/-- The parent leaf. -/
-def link (parentSlot : Nat) (parent : Bytes) (count : Nat) : Bytes :=
-  sha256 (leBytes 8 parentSlot ++ parent ++ leBytes 4 count)
-
-/-- `MAX_DATA_SHREDS_PER_SLOT / 32` FEC sets at most. -/
-def maxFecSets : Nat := 1024
-
-/-! ## The opening -/
-
-structure Opening where
-  bank : Bytes
-  last : Bytes
-  producerNs : Nat
-  parentSlot : Nat
-  parent : Bytes
-  deriving DecidableEq, Repr
-
-/-- The footer marker and the final tick entry batch. -/
-def fields (parentSlot : Nat) (parent marker entry : Bytes) : Option Opening :=
-  if decide (58 ≤ marker.length) && marker.take 11 == [0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0] &&
-      le16At marker 11 + 13 == marker.length && byteAt marker 13 == 1 &&
-      entry.length == 56 && entry.take 8 == leBytes 8 1 && (entry.drop 8).take 8 == leBytes 8 1 &&
-      entry.drop 48 == List.replicate 8 0 then
-    some ⟨(marker.drop 14).take 32, (entry.drop 16).take 32, leNat ((marker.drop 46).take 8),
-      parentSlot, parent⟩
-  else none
-
-/-- What the receiver is given besides the certified triple. -/
-structure Witness where
-  fecRoots : List Bytes
-  before : Packet
-  first : Packet
-  stop : Packet
-  tick : Packet
-  last : Packet
-  parentSlot : Nat
-  parent : Bytes
-
-/-- The upper tree's leaves. -/
-def leaves (w : Witness) (prev mr tk : Bytes) : List Bytes :=
-  w.fecRoots ++ [prev, mr, tk, link w.parentSlot w.parent (w.fecRoots.length + 3)]
-
-/-- **`footer.rs::open`.** -/
-def opens (slot version : Nat) (block : Bytes) (w : Witness) : Option Opening :=
-  let count := w.fecRoots.length + 3
-  let start := (count - 2) * 32
-  match packet slot version (start - 1) (some 0x40) w.before,
-      packet slot version start (some 0) w.first,
-      packet slot version (start + 31) (some 0x40) w.stop,
-      packet slot version (start + 32) (some 0) w.tick,
-      packet slot version (start + 63) (some 0xc0) w.last with
-  | some (prev, _), some (mr, marker), some (er, _), some (tk, entry), some (lr, _) =>
-    if count ≤ maxFecSets ∧ (∀ x ∈ w.fecRoots, x.length = 20) ∧ w.parentSlot < slot ∧
-        w.parentSlot < 2 ^ 64 ∧ w.parent.length = 32 ∧ mr = er ∧ tk = lr ∧
-        upRoot (leaves w prev mr tk) = block
-    then fields w.parentSlot w.parent marker entry else none
-  | _, _, _, _, _ => none
 
 theorem opens_some {slot version : Nat} {block : Bytes} {w : Witness} {o : Opening}
     (h : opens slot version block w = some o) :
@@ -619,18 +440,6 @@ handed the witness: `runChecks w` are Votor's checks as it runs them, with the B
 and no succession. `run_finalizes`: what that receiver receives, `Consensus.alpenglow` with this
 module's opening finalizes, so one evaluation of `Votor.receive (runChecks w)` on a certificate,
 the epoch's voters and an opening is a finalized bank hash under `alpenglow_safe`'s regime. -/
-
-/-- The target a witness opens at a certified `(slot, shred version, BlockId)`. -/
-def target (network slot version block : Nat) (w : Witness) : Option Votor.Target :=
-  (opens slot version (PanZk.Passkey.beBytes 32 block) w).map fun o =>
-    ⟨network, version, slot, block, PanZk.Passkey.beNat o.bank, PanZk.Passkey.beNat o.last, o.producerNs⟩
-
-/-- Votor's checks with the opening computed from the witness `w`. -/
-def runChecks (w : Witness) : Votor.Checks where
-  bls v keys sig := (v.payload.map fun msg =>
-    Dsig.Bls12381.blsVerify msg (keys.map (PanZk.Passkey.beBytes 48)) (PanZk.Passkey.beBytes 96 sig)).getD false
-  opens t _ := target t.network t.slot t.version t.block w == some t
-  transition _ _ := false
 
 /-- **What the run receiver receives is finalized.** -/
 theorem run_finalizes (transition : Votor.Schedule → Votor.Schedule → Prop) {w : Witness}

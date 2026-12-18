@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Solana.Chain
+import Solana.AlpenglowRun
 import Dsig.Curves.Ed25519
 import Dsig.Bls12381.Pairing
 import Dsig.Sidecar.Bls.Receive
@@ -310,15 +311,6 @@ is the schedule's ranked voters with the certificate's bitmap (`keyTable (ranks 
 included keys are exactly the keys Votor selects (`included_keyTable`), so the receiver's check is
 `circuitChecks`' BLS check of Votor's vote (`received_bls`). The ranked voters are Svm's
 `Alpenglow.ranked` (`SolanaLift.Consensus.Ranked.ranks_schedule`). -/
-
-/-- The key table of an aggregate over the ranked voters `vs` with bitmap `bits`: every voter's
-48-byte key in rank order with its bit, a voter past the bitmap's end with bit `false` (Base2's
-missing suffix, `Votor.select`). Its keys are the ranked voters' whatever the bitmap's length, so
-one epoch proof on them serves every certificate of the epoch. -/
-def keyTable : List Voter → List Bool → List (List UInt8 × Bool)
-  | [], _ => []
-  | v :: vs, [] => (PanZk.Passkey.beBytes 48 v.key, false) :: keyTable vs []
-  | v :: vs, b :: bs => (PanZk.Passkey.beBytes 48 v.key, b) :: keyTable vs bs
 
 /-- The table's keys are the ranked voters' keys. -/
 theorem keyTable_keys : ∀ (vs : List Voter) (bits : List Bool),
