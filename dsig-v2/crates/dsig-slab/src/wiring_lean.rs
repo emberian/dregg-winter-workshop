@@ -34,6 +34,20 @@
 //! multiplier's [`crate::intmul_lean::Arena`] in the mode of an [`Algebra`], whose kernel contract
 //! is `crate::intmul_lean`'s, with `coord(i)` the `i`-th challenge drawn, `eq(b, n, i)` read on
 //! them and the labels of [`LABELS`].
+//!
+//! What a hiding run ([`crate::hidden::Recorder`]) carries, in order: the touched blocks' shares
+//! (message 0, one recv of all of them), then per block in cover order its rounds' `[c0, c2]`
+//! (message 1) and its value (message 2); the [`crate::wiring::WiringProof`] bytes hold the same
+//! values part by part. The checks are, in order, `target + sum of shares` and then each block's
+//! last claim against its value times `W~`, once every block is received. `W~` and the
+//! target are public, so no product: the hidden proof's products, cross terms and opened values
+//! are empty. This is the order the Rust receiver had before `WiringC.receive` replaced it (the
+//! rounds between the checks record no query).
+//! A hiding run's values take the next pad slots in the order received, and the checks become
+//! linear queries in the order stated; the Lean reader of hiding slab proofs
+//! (`Dsig.Spine.UniformZkByteVerify`, word, wiring and claim batch) replays these orders, and the
+//! pinned hiding proof bytes
+//! (`tests/uniform_zk_byte_verify_kat.rs`) change when they change.
 use dsig_binfield::{BinExt, BinTranscript};
 use dsig_field::Field;
 

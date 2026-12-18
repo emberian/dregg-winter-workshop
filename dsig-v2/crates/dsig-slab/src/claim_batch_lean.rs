@@ -18,6 +18,16 @@
 //! with `t_i` claim `i`'s terms (`Layout::terms`) weighed at the committed point, and
 //! `batchWeight_eq_weightAt'` that this is `ClaimBatch.weightAt` of the claims' linear claims,
 //! the weight `claim_batch_sound` is about. A failed evaluation has no result.
+//!
+//! What a hiding run ([`Padded`]) carries, in order: the claim count and each claim's public part
+//! (bound, not sent), the rounds' `[c0, c2]` at the pad slots from `batch_base`, and `m~(r)` in
+//! the clear. One check, the last round's claim against `m~(r)` times the weight, which is one
+//! bank query; no product.
+//! A hiding run's values take the next pad slots in the order received, and the checks become
+//! linear queries in the order stated; the Lean reader of hiding slab proofs
+//! (`Dsig.Spine.UniformZkByteVerify`, word, wiring and claim batch) replays these orders, and the
+//! pinned hiding proof bytes
+//! (`tests/uniform_zk_byte_verify_kat.rs`) change when they change.
 use dsig_binfield::zk_masks::SparseQuery;
 use dsig_binfield::{BinExt, BinTranscript};
 

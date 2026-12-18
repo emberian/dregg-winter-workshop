@@ -5,8 +5,8 @@ import Dsig.Compiler.SlabCircuit
 # `Dsig.Spine.UniformZkByteCodec` — Wire Parsers, Mask-Bank Algebra & Coprocessor Evaluators for `ZKU1`
 
 Total, zero-Mathlib executable building blocks matching `dsig-slab`'s hiding `ZKU1` `SlabCircuitProof`
-wire format (`SLP1` + `HiddenProof<WordAndProof>` + `HiddenProof<WiringProof>` + `ZKU1` `ZkUniformOpening`)
-and coprocessor verifier evaluators (`WordAndCo`, `Wiring`, `ClaimBatch`, `ReservedLayout`).
+wire format (`SLP1` + `HiddenProof<WordAndProof>` + the multiplication, lookup and arx proofs'
+counts, each `0` + `HiddenProof<WiringProof>` + `ZKU1` `ZkUniformOpening`) and coprocessor verifier evaluators (`WordAndCo`, `Wiring`, `ClaimBatch`, `ReservedLayout`).
 -/
 
 namespace Dsig.Spine.UniformZkByteCodec
