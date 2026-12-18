@@ -243,7 +243,8 @@ theorem merkleStage_model (tree hh k fb : Nat) (htree : tree < 2 ^ 64) (hh32 : h
     (hb : tk.ws.length + tk.ds.length + 70 * 2 ^ 26 < 2 ^ 39) (eh : UInt64) (heh : eh.toNat < tk.ds.length) :
     ∃ ws' ds', merkleStage (H := W) (UInt64.ofNat tree) (UInt64.ofNat hh) (UInt64.ofNat pre.length)
         (UInt64.ofNat qs.length) (UInt64.ofNat fb) (UInt64.ofNat k) eh tk =
-      { tk with ok := tk.ok && decide (stageRootOk words pf tree hh fb k qs tk.s (tk.ds.getD eh.toNat [])), ws := tk.ws ++ ws', ds := tk.ds ++ ds' } := by
+      { tk with ok := tk.ok && decide (stageRootOk words pf tree hh fb k qs tk.s (tk.ds.getD eh.toNat [])), ws := tk.ws ++ ws', ds := tk.ds ++ ds' } ∧
+      ws'.length + ds'.length < 2 ^ 35 := by
   obtain ⟨ws1, ds1, he, hrep, hl⟩ := leaves_model words pf claims tree fb k pre qs X tk hws htree hk (by omega) hfb (by omega)
   have hw1 := hrep.length
   rw [length_leafsAt] at hw1
@@ -253,9 +254,9 @@ theorem merkleStage_model (tree hh k fb : Nat) (htree : tree < 2 ^ 64) (hh32 : h
     { tk with ws := tk.ws ++ ws1, ds := tk.ds ++ ds1 } (by simp) hrep (leafsAt_lt _ _ _) (by rw [length_leafsAt]; exact hq24)
     (by simp; omega) eh (by simp; omega)
   rw [length_leafsAt] at hrc
-  obtain ⟨ws', ds', hrc⟩ := hrc
+  obtain ⟨ws', ds', hrc, hb'⟩ := hrc
   rw [hrc]
-  refine ⟨ws1 ++ ws', ds1 ++ ds', ?_⟩
+  refine ⟨ws1 ++ ws', ds1 ++ ds', ?_, by simp only [List.length_append]; omega⟩
   simp only [getD_append_left _ _ _ _ heh, List.append_assoc]
 
 end model
