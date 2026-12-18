@@ -4,23 +4,31 @@ import RvLift.Arx.Sound
 /-!
 # A whole run from its plan
 
-`plan_sound`: if the receiver's `expand` of a plan over an ELF succeeds and ends at the exit call
-with code `0` and the whole public output written (`AState.exits`), and every instance's words are
-in its program's relation with its input words given by its links and its pinned output words as
-pinned, then the machine run from the ELF's initial state halts with exit code `0` and its output is
-exactly the public output.
+The RISC-V machine is an interface of the plan protocol `Dsig.Compiler.SlabPlan` (`iface`: the
+receiver's abstract states `AState` and `Desc`), and lifted segments are a tier over it
+(`liftTier`: a region is a `Seg`, its instances are `segNext`'s, each one the lifted program
+proved by its `ArxCo` instance, `progRel`). `liftTier`'s `sound` is `expandReps_sound`: if the
+instances of one segment hold, the run passes from a state the old abstract state describes to one
+the new one describes (`inst_sound`, from `lift_out`).
 
-Who discharges the hypotheses: `imageOk` is checked by `Elf.parse`; `expand` and `exits` are
-computed by the receiver; for each instance `k`, `Rel` of its program on (inputs, advice, outputs)
-is what that program's `ArxCo` proves for every instance of its coprocessor, the inputs being the
-links' values is the slab's wiring (an input word equal to an earlier output word, or fixed to a
-constant), and the pins are fixed words of the same wiring.
+`tier_run`: for every tier over `iface` and every plan, if the receiver's `Tier.expand` from
+`AState.init` ends at the exit call with code `0` and the whole public output written
+(`AState.exits`) and every instance holds, then the machine run from the ELF's initial state halts
+with exit code `0` and its output is exactly the public output; a corollary of `Tier.plan_run`.
+`plan_sound` is `tier_run` at `liftTier`.
+
+Who discharges the hypotheses: `imageOk` is checked by `Elf.parse`; the expansion and `exits` are
+computed by the receiver; for each instance `k`, its program's relation on (inputs, some advice,
+outputs) is what that program's `ArxCo` proves (`RvLift.Arx.arxTmpl_rel` for an instance of its
+template in a plan's key), the inputs being the links' values is the key's wiring (an input word
+renamed onto an earlier output word or a constant's pool word, `SlabPlan.planKey_sat`), and the
+pins are rows of the same key.
 -/
 
 namespace RvLift.Arx
 
 open RvLift RvLift.Isa Dsig.Compiler.Arx
-open Dsig.Compiler.SlabPlan (AVal Outs)
+open Dsig.Compiler.SlabPlan (AVal Outs Inst Iface Tier)
 
 /-- The machine state `s` is what `A` says, given every instance's output words `W`, and its
 output is the first `A.outLen` bytes of `pub`. -/
@@ -364,85 +372,70 @@ theorem inst_sound (he : e.imageOk = true) (hd : Desc e pub W A s) {cfg : Cfg} (
 
 end
 
-/-! ## The whole plan -/
+/-! ## The segment tier -/
 
-/-- Instance `k`'s words are in its program's relation with its links' values as inputs (`adv k`
-the advice words, `W k` the outputs), and its pinned output words hold. -/
-def InstOk (W : Outs) (adv : List (List Word)) (k : Nat) (x : Inst) : Prop :=
-  Rel x.prog (x.links.map (AVal.eval W)) (adv.getD k []) ((List.range x.prog.outputs.length).map (W k)) ∧
-    ∀ q ∈ x.pins, W k q.1 = q.2
+/-- What an instance's `ArxCo` proof establishes of its program: its words are in the program's
+relation for some advice words, with its linked inputs and its outputs. -/
+def progRel : Dsig.Compiler.SlabPlan.Rel (Prog 64) :=
+  fun p ins outs => ∃ adv, Rel p ins adv ((List.range p.outputs.length).map outs)
 
-/-- Every instance of the list is `InstOk`. -/
-def AllOk (W : Outs) (adv : List (List Word)) (F : List Inst) : Prop := ∀ j x, F[j]? = some x → InstOk W adv j x
-
-theorem AllOk.prefix {W : Outs} {adv : List (List Word)} {l F : List Inst} (h : l <+: F) (hF : AllOk W adv F) : AllOk W adv l := by
-  obtain ⟨t, rfl⟩ := h
-  intro j x hx
-  apply hF j x
-  have hj : j < l.length := by
-    rcases Nat.lt_or_ge j l.length with h | h
-    · exact h
-    · rw [List.getElem?_eq_none h] at hx; cases hx
-  rw [List.getElem?_append_left hj, hx]
-
-theorem expandReps_prefix {e : Elf} {pub : List (BitVec 8)} {gi : Nat} {g : Seg} {cfg : Cfg} {L : Lifted} :
-    ∀ (r k : Nat) (A : AState) (acc : Array Inst) {res : Nat × AState × Array Inst},
-      expandReps e pub gi g cfg L r k A acc = some res →
-      acc.toList <+: res.2.2.toList ∧ res.2.2.toList.length = acc.toList.length + r ∧ res.1 = k + r
-  | 0, k, A, acc, res, h => by
-    simp only [expandReps, Option.some.injEq] at h; subst h
-    exact ⟨List.prefix_refl _, rfl, rfl⟩
-  | r + 1, k, A, acc, res, h => by
-    simp only [expandReps] at h
-    split at h
-    · simp only [Option.bind_eq_bind, Option.bind_eq_some_iff] at h
-      obtain ⟨ls, _, ps, _, A', _, h⟩ := h
-      obtain ⟨h1, h2, h3⟩ := expandReps_prefix r (k + 1) A' _ h
-      refine ⟨List.IsPrefix.trans ⟨_, (Array.toList_push ..).symm⟩ h1, ?_, by omega⟩
-      rw [h2, Array.toList_push, List.length_append]; simp; omega
-    · cases h
-
-theorem expandReps_sound {e : Elf} (he : e.imageOk = true) {pub : List (BitVec 8)} {W : Outs} {adv : List (List Word)}
-    {gi : Nat} {g : Seg} {cfg : Cfg} (hcode : cfg.code = e.codeWord) (hsrcs : cfg.srcs = g.srcs) {L0 : Lifted}
+theorem expandReps_sound {e : Elf} (he : e.imageOk = true) {pub : List (BitVec 8)} {W : Outs}
+    {g : Seg} {cfg : Cfg} (hcode : cfg.code = e.codeWord) (hsrcs : cfg.srcs = g.srcs) {L0 : Lifted}
     (hL : lift cfg g.pc g.n g.dirs = some L0) :
-    ∀ (r k : Nat) (A : AState) (acc : Array Inst) {res : Nat × AState × Array Inst},
-      expandReps e pub gi g cfg L0.flat r k A acc = some res → acc.toList.length = k →
-      AllOk W adv res.2.2.toList → ∀ s, Desc e pub W A s → Desc e pub W res.2.1 (run (r * g.n) s).2
-  | 0, k, A, acc, res, h, _, _, s, hd => by
-    simp only [expandReps, Option.some.injEq] at h; subst h
+    ∀ (r k : Nat) (A A' : AState) (xs : List (Inst (Prog 64))),
+      expandReps e pub g cfg L0.flat r k A = some (A', xs) →
+      (∀ j (h : j < xs.length), (xs[j]).Ok progRel W (k + j)) →
+      ∀ s, Desc e pub W A s → Desc e pub W A' (run (r * g.n) s).2
+  | 0, k, A, A', xs, h, _, s, hd => by
+    simp only [expandReps, Option.some.injEq, Prod.mk.injEq] at h
+    obtain ⟨rfl, rfl⟩ := h
     simpa [run, runFrom] using hd
-  | r + 1, k, A, acc, res, h, hk, hall, s, hd => by
+  | r + 1, k, A, A', xs, h, hok, s, hd => by
     simp only [expandReps] at h
     split at h
     · rename_i hc
-      simp only [Option.bind_eq_bind, Option.bind_eq_some_iff] at h
-      obtain ⟨ls, hls, ps, hps, A', hnx, h⟩ := h
-      obtain ⟨h1, _, _⟩ := expandReps_prefix r (k + 1) A' _ h
-      have hok := AllOk.prefix h1 hall k ⟨gi, L0.flat.prog, ls, ps⟩ (by rw [Array.toList_push, List.getElem?_append_right (by omega), hk]; simp)
-      obtain ⟨hrel, hpin⟩ := hok
-      have hd' := inst_sound he hd hcode hL hc hnx hps (by rw [hsrcs]; exact hls) hrel hpin
-      have := expandReps_sound he hcode hsrcs hL r (k + 1) A' _ h (by rw [Array.toList_push]; simp [hk]) hall _ hd'
-      rwa [show (r + 1) * g.n = g.n + r * g.n by rw [Nat.succ_mul, Nat.add_comm], run_add]
+      split at h
+      · rename_i ls ps A1 hls hps hnx
+        obtain ⟨⟨A2, ys⟩, hy, he2⟩ := Option.map_eq_some_iff.1 h
+        simp only [Prod.mk.injEq] at he2
+        obtain ⟨rfl, rfl⟩ := he2
+        obtain ⟨⟨adv, hrel⟩, hpin⟩ := hok 0 (by simp)
+        simp only [List.getElem_cons_zero, Nat.add_zero] at hrel hpin
+        have hd' := inst_sound he hd hcode hL hc hnx hps (by rw [hsrcs]; exact hls) hrel hpin
+        have := expandReps_sound he hcode hsrcs hL r (k + 1) A1 A2 ys hy (fun j hj => by
+          have := hok (j + 1) (by simp; omega)
+          simpa [Nat.add_assoc, Nat.add_comm 1 j] using this) _ hd'
+        rwa [show (r + 1) * g.n = g.n + r * g.n by rw [Nat.succ_mul, Nat.add_comm], run_add]
+      · cases h
     · cases h
 
-theorem go_sound {e : Elf} (he : e.imageOk = true) {pub : List (BitVec 8)} {W : Outs} {adv : List (List Word)} :
-    ∀ (gs : List Seg) (gi k : Nat) (A : AState) (Ls : Array Lifted) (acc : Array Inst)
-      {res : Array Lifted × Array Inst × AState},
-      expand.go e pub gs gi k A Ls acc = some res → acc.toList.length = k →
-      acc.toList <+: res.2.1.toList ∧ (AllOk W adv res.2.1.toList → ∀ s, Desc e pub W A s →
-        ∃ N, Desc e pub W res.2.2 (run N s).2)
-  | [], gi, k, A, Ls, acc, res, h, _ => by
-    simp only [expand.go, Option.some.injEq] at h; subst h
-    exact ⟨List.prefix_refl _, fun _ s hd => ⟨0, by simpa [run, runFrom] using hd⟩⟩
-  | g :: gs, gi, k, A, Ls, acc, res, h, hk => by
-    simp only [expand.go, Option.bind_eq_bind, Option.bind_eq_some_iff] at h
-    obtain ⟨L0, hL, ⟨k', A', acc'⟩, hx, h⟩ := h
-    obtain ⟨p1, p2, p3⟩ := expandReps_prefix _ _ _ _ hx
-    obtain ⟨q1, q2⟩ := go_sound he gs (gi + 1) k' A' _ acc' h (by simp only at p2 p3; rw [p2, hk, p3])
-    refine ⟨p1.trans q1, fun hall s hd => ?_⟩
-    have hd' := expandReps_sound he (cfg := segCfg e A g) rfl rfl hL g.reps k A acc hx hk (AllOk.prefix q1 hall) s hd
-    obtain ⟨N, hN⟩ := q2 hall _ hd'
-    exact ⟨g.reps * g.n + N, by rw [run_add]; exact hN⟩
+/-- The run from `s` passes through `s'`. -/
+def Leads (s s' : State) : Prop := ∃ n, (run n s).2 = s'
+
+theorem Leads.refl (s : State) : Leads s s := ⟨0, rfl⟩
+
+theorem Leads.trans {s₁ s₂ s₃ : State} : Leads s₁ s₂ → Leads s₂ s₃ → Leads s₁ s₃
+  | ⟨a, ha⟩, ⟨b, hb⟩ => ⟨a + b, by rw [run_add, ha, hb]⟩
+
+/-- The RISC-V machine's interface to the plan protocol: the receiver's abstract states, and
+`Desc`. -/
+def iface (e : Elf) (pub : List (BitVec 8)) : Iface State := ⟨AState, fun A W s => Desc e pub W A s⟩
+
+/-- **The segment tier.** A region is a segment (`Seg`); it expands by `segNext` (its region lifted
+once at the abstract state where it starts, then its `reps` instances), and each instance's
+template is the lifted program, proved by its `ArxCo` instance (`progRel`). `sound` is
+`expandReps_sound`, which rests on `inst_sound` and `lift_out`. -/
+def liftTier {e : Elf} (he : e.imageOk = true) (pub : List (BitVec 8)) :
+    Tier Leads (iface e pub) (Prog 64) progRel where
+  Region := Seg
+  next := segNext e pub
+  sound := by
+    intro A k g A' xs hn W s hok hd
+    simp only [segNext] at hn
+    split at hn
+    · rename_i L hL
+      exact ⟨_, ⟨_, rfl⟩, expandReps_sound he rfl rfl hL g.reps k A A' xs hn hok s hd⟩
+    · cases hn
 
 theorem init_desc (e : Elf) (pub : List (BitVec 8)) (W : Outs) :
     Desc e pub W (AState.init e) (e.initState []) := by
@@ -458,31 +451,20 @@ theorem init_desc (e : Elf) (pub : List (BitVec 8)) (W : Outs) :
     · have : r ≠ 2 := fun h => h2 (by rw [h]; rfl)
       simp [h2, this, AVal.eval]
 
-/-- **The whole run.** If the receiver's `expand` of `plan` over the ELF succeeds and ends at the
-exit call with code `0` and all of `pub` written, and every instance `k` is `InstOk` (its program's
-relation holds on its links' values, advice `adv k` and outputs `W k`, and its pinned outputs hold),
-then the machine run from the ELF's initial state halts with exit code `0` and has written exactly
-`pub`. -/
-theorem plan_sound {e : Elf} (he : e.imageOk = true) {pub : List (BitVec 8)} {plan : List Seg}
-    {Ls : Array Lifted} {insts : Array Inst} {Af : AState} (hx : expand e pub plan = some (Ls, insts, Af))
-    (hex : Af.exits e pub = true) (W : Outs) (adv : List (List Word))
-    (hok : ∀ k (h : k < insts.size), InstOk W adv k insts[k]) :
-    ∃ N, (run N (e.initState [])).2.status = .halted 0 ∧ (run N (e.initState [])).2.output = pub := by
-  have hall : AllOk W adv insts.toList := by
-    intro j x hx
-    obtain ⟨hj, rfl⟩ := List.getElem?_eq_some_iff.1 hx
-    exact hok j (by simpa using hj)
-  obtain ⟨_, h2⟩ := go_sound (W := W) (adv := adv) he plan 0 0 (AState.init e) #[] #[] hx rfl
-  obtain ⟨N, hd⟩ := h2 hall _ (init_desc e pub W)
+
+/-- At the exit call with code `0` and all of `pub` written, one step halts with code `0` and the
+output `pub`. -/
+theorem exits_halts {e : Elf} (he : e.imageOk = true) {pub : List (BitVec 8)} {W : Outs} {A : AState}
+    {s : State} (hd : Desc e pub W A s) (hex : A.exits e pub = true) :
+    (run 1 s).2.status = .halted 0 ∧ (run 1 s).2.output = pub := by
   simp only [AState.exits, Bool.and_eq_true] at hex
   obtain ⟨⟨⟨⟨⟨hal, hdec⟩, h7⟩, h0⟩, hlen⟩, hlog⟩ := hex
   have hdec := beq_iff_eq.1 hdec
   have h7 := beq_iff_eq.1 h7
   have h0 := beq_iff_eq.1 h0
   have hlen := beq_iff_eq.1 hlen
-  have hlog : ∀ r ∈ Af.log, r.overlaps Af.pc 4 = false := fun r hr => by
+  have hlog : ∀ r ∈ A.log, r.overlaps A.pc 4 = false := fun r hr => by
     simpa using List.all_eq_true.1 hlog r hr
-  generalize hsdef : (run N (e.initState [])).2 = s at hd
   have hf : Fetched s .ecall := by
     refine ⟨hd.running, by rw [hd.pc]; exact hal, ?_⟩
     show decode (s.mem.read32 s.pc) = _
@@ -490,15 +472,46 @@ theorem plan_sound {e : Elf} (he : e.imageOk = true) {pub : List (BitVec 8)} {pl
     exact hdec
   have hs := step_exit hf (by rw [hd.regs, h7]; rfl)
   have h1 : (run 1 s).2 = step s := by simp [run, runFrom, hd.running]
-  refine ⟨N + 1, ?_, ?_⟩
-  · rw [run_add, hsdef, h1, hs]
+  refine ⟨?_, ?_⟩
+  · rw [h1, hs]
     show State.status _ = _
     simp only [hd.regs, h0]; rfl
-  · rw [run_add, hsdef, h1, hs]
+  · rw [h1, hs]
     show s.output = _
     rw [hd.output, hlen, List.take_length]
 
-#assert_std_axioms plan_sound go_sound expandReps_sound inst_sound srcOf_ok byteC_ok symA_ok overlaps_of_span
-  codeSpan_mem run_add init_desc
+/-- **A plan of any tier over the RISC-V interface is a run.** For every tier `t` over `iface e pub`
+(the segment tier, the one-instruction tier, their sum) and every plan: if the receiver's
+`t.expand` from `AState.init e` gives the final abstract state `Af` and its instances, `Af` is the
+exit call with code `0` and all of `pub` written (`AState.exits`), and every instance holds of the
+outputs `W`, then the machine run from the ELF's initial state halts with exit code `0` and has
+written exactly `pub`. A corollary of `Dsig.Compiler.SlabPlan.Tier.plan_run`. Who discharges the
+hypotheses: `he` is checked by `Elf.parse`; `hx` and `hex` are the receiver's computations; `hok`
+is `planKey_sat` of a witness of the plan's key. -/
+theorem tier_run {e : Elf} (he : e.imageOk = true) {pub : List (BitVec 8)} {T : Type}
+    {rel : Dsig.Compiler.SlabPlan.Rel T} (t : Tier Leads (iface e pub) T rel) {plan : List t.Region}
+    {Af : AState} {insts : List (Inst T)} (hx : t.expand (AState.init e) 0 plan = some (Af, insts))
+    (hex : Af.exits e pub = true) (W : Outs) (hok : ∀ k (h : k < insts.length), (insts[k]).Ok rel W k) :
+    ∃ N, (run N (e.initState [])).2.status = .halted 0 ∧ (run N (e.initState [])).2.output = pub := by
+  obtain ⟨_, ⟨n, rfl⟩, hd⟩ := t.plan_run Leads.refl (fun _ _ _ => Leads.trans) plan _ 0 Af insts hx W _
+    (fun j hj => by simpa using hok j hj) (init_desc e pub W)
+  obtain ⟨h1, h2⟩ := exits_halts he hd hex
+  exact ⟨n + 1, by rw [run_add]; exact h1, by rw [run_add]; exact h2⟩
+
+/-- **The whole run.** If the receiver's expansion of `plan` by the segment tier succeeds and ends
+at the exit call with code `0` and all of `pub` written, and every instance's words are in its
+program's relation (`progRel`: some advice words, its links' values as inputs, `W k` as outputs) with
+its pinned outputs as pinned, then the machine run from the ELF's initial state halts with exit code
+`0` and has written exactly `pub`. `tier_run` at `liftTier`. -/
+theorem plan_sound {e : Elf} (he : e.imageOk = true) {pub : List (BitVec 8)} {plan : List Seg}
+    {Af : AState} {insts : List (Inst (Prog 64))}
+    (hx : (liftTier he pub).expand (AState.init e) 0 plan = some (Af, insts))
+    (hex : Af.exits e pub = true) (W : Outs)
+    (hok : ∀ k (h : k < insts.length), (insts[k]).Ok progRel W k) :
+    ∃ N, (run N (e.initState [])).2.status = .halted 0 ∧ (run N (e.initState [])).2.output = pub :=
+  tier_run he (liftTier he pub) hx hex W hok
+
+#assert_std_axioms plan_sound tier_run exits_halts liftTier expandReps_sound inst_sound srcOf_ok byteC_ok
+  symA_ok overlaps_of_span codeSpan_mem run_add init_desc conds_le
 
 end RvLift.Arx

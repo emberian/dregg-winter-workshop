@@ -9,13 +9,14 @@ lift each segment's region into an `Arx.Prog 64` (`RvLift.Arx.lift`, with every 
 the abstract state knows as a constant: `RvLift.Arx.segCfg`), and write `OUTDIR/seg<i>.arxp` and
 `OUTDIR/plan.txt`: the ELF's SHA-256, the public output, per segment its region and sources, per
 instance its links and pins. It checks that the receiver's `RvLift.Arx.expand` computes the same
-instances from the plan and that the run ends at the exit call with code `0` and the whole output
-(`RvLift.Arx.AState.exits`), which is what `RvLift.Arx.plan_sound` needs.
+instances from the plan (`Tier.expand` of the segment tier `RvLift.Arx.liftTier`) and that the run
+ends at the exit call with code `0` and the whole output (`RvLift.Arx.AState.exits`), which is what
+`RvLift.Arx.plan_sound` and `RvLift.Arx.whole_received` need.
 -/
 
 open RvLift RvLift.Isa RvLift.Arx RvLift.Run
 open Dsig.Compiler.Arx (Op Prog encode)
-open Dsig.Compiler.SlabPlan (AVal)
+open Dsig.Compiler.SlabPlan (AVal Inst Tier)
 
 /-- The register an instruction writes. -/
 def writes : Instr → Option Reg
@@ -151,7 +152,8 @@ def statesAt (c : DCache) (s0 : IState) (ts : Array Nat) : Array IState := Id.ru
 after them, or the registers and bytes on which an instance's state disagrees with the constants
 `L` was lifted with, or why the instances cannot be expanded. -/
 def tryReps (e : Elf) (pub : List (BitVec 8)) (g : Seg) (cfg : Cfg) (L : Lifted) :
-    Nat → Nat → AState → Array Inst → Except String (Sum (List Reg × List Word) (AState × Array Inst))
+    Nat → Nat → AState → Array (Inst (Prog 64)) →
+      Except String (Sum (List Reg × List Word) (AState × Array (Inst (Prog 64))))
   | 0, _, A, acc => .ok (.inr (A, acc))
   | r + 1, k, A, acc => do
     if A.pc != g.pc then throw s!"instance {k}: the abstract pc {A.pc.toHex} is not the region's {g.pc.toHex}"
@@ -165,14 +167,14 @@ def tryReps (e : Elf) (pub : List (BitVec 8)) (g : Seg) (cfg : Cfg) (L : Lifted)
     let some ls := A.links e g.srcs | throw s!"instance {k}: an input word has no source"
     let some ps := A.pins L pub | throw s!"instance {k}: an output byte is not the public output's"
     let some A' := A.next L k | throw s!"instance {k}: a value of the final state is not known to the receiver"
-    tryReps e pub g cfg L r (k + 1) A' (acc.push ⟨0, L.prog, ls, ps⟩)
+    tryReps e pub g cfg L r (k + 1) A' (acc.push ⟨L.prog, ls, ps⟩)
 
 /-- The segment for a region whose first instance starts in abstract state `A` and machine state
 `s`: every register and byte `A` knows is taken as a constant, except those on which a later
 instance disagrees (`tryReps`), found by lifting again. -/
 partial def segOf (e : Elf) (c : DCache) (pub : List (BitVec 8)) (A : AState) (s : IState)
     (pc : Word) (n reps : Nat) (dirs : List Bool) (k : Nat) (dReg : List Reg) (dByte : List Word) :
-    Except String (Seg × Lifted × AState × Array Inst) := do
+    Except String (Seg × Lifted × AState × Array (Inst (Prog 64))) := do
   let known := (List.finRange 32).filterMap fun r =>
     if r.val ≠ 0 && !dReg.contains r then match A.reg r with
       | .const v => some (r, v)
@@ -263,10 +265,13 @@ def whole (path outDir : String) (unroll : Option Nat) (target : Nat) : IO UInt3
   let t4 ← IO.monoMsNow
   unless A.exits elf pub do IO.eprintln "the plan's final state is not the exit call with code 0 and the whole output"; return 1
   -- the receiver's computation from the ELF and the plan gives the same instances
-  match expand elf pub segs.toList with
-  | some (_, insts, A'') =>
-    unless insts.size == k && A'' == A do IO.eprintln "expand disagrees with the emitter"; return 1
-  | none => IO.eprintln "expand fails on the plan"; return 1
+  if he : elf.imageOk = true then
+    match (liftTier he pub).expand (AState.init elf) 0 segs.toList with
+    | some (A'', insts) =>
+      let A'' : AState := A''
+      unless insts.length == k && A'' == A do IO.eprintln "expand disagrees with the emitter"; return 1
+    | none => IO.eprintln "expand fails on the plan"; return 1
+  else IO.eprintln "the ELF's segments overlap or do not fit"; return 1
   let t5 ← IO.monoMsNow
   IO.FS.writeFile (outDir ++ "/plan.txt") ("\n".intercalate plan.toList ++ "\n")
   for l in summary do IO.println l
