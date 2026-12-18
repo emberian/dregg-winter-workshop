@@ -4892,3 +4892,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod rounding_window;

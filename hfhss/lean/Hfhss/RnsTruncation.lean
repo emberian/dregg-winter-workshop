@@ -120,6 +120,16 @@ theorem wrap_free_deployed (vb : Nat) (hvb : vb ≤ 58) : 2 * ((2 : Int) ^ vb + 
   have : 2 * ((2 : Int) ^ 58 + 3 * 2 ^ 119) ≤ M := by decide
   omega
 
+/-- The same for `vb ≤ 66`, the bound of the wrap-count stage in `threshold_decrypt.rs`
+    (`mpc_round_authenticated_phase`) over every `q` that `ThresholdDecryptParams::new` accepts: it truncates at
+    `s_w = wrap_shift ≤ 61` with `vb_w = s_w + 5`. For `Q5` and `Q_PT6`, `vb_w ≤ 58` and [`wrap_free_deployed`] is
+    enough; only `q > 2^53 / 50` goes above it. Covers the no-wrap hypothesis only; the stage's input bound and its result
+    are not stated here. -/
+theorem wrap_free_wrap_stage (vb : Nat) (hvb : vb ≤ 66) : 2 * ((2 : Int) ^ vb + 3 * 2 ^ 119) ≤ M := by
+  have h66 : (2 : Int) ^ vb ≤ 2 ^ 66 := two_pow_mono _ _ hvb
+  have : 2 * ((2 : Int) ^ 66 + 3 * 2 ^ 119) ≤ M := by decide
+  omega
+
 /-- One more mask bit breaks it: `2 (2^48 + 3 · 2^120) > M`. -/
 theorem wrap_free_fails_at_120 : M < 2 * ((2 : Int) ^ 48 + 3 * 2 ^ 120) := by decide
 
