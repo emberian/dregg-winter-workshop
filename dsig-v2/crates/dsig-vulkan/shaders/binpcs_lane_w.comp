@@ -17,7 +17,6 @@
 //   2: ACCUM_U — `out_buf[c] ^= block_scales[c >> lo_vars] * eq_lo[c & lo_mask]` (for multi-claim K > 1).
 //   3: APPLY_PHI_INPLACE — `out_buf[c] = phi_alpha(out_buf[c])` (for multi-claim K > 1).
 //   4: ADD_WORD_DUAL — `out_buf[row_off + deposit_bits(idx, mask)] ^= aux[idx]` (`idx in 0..wd_len`).
-//   5: BUILD_W_ACCUM — mode 1 adding into `out_buf` instead of writing it (several claims' maps).
 
 #include "include/binext_bitsliced.glsl"
 
@@ -148,7 +147,7 @@ void main() {
         return;
     }
 
-    if (pc.mode == 1u || pc.mode == 2u || pc.mode == 5u) {
+    if (pc.mode == 1u || pc.mode == 2u) {
         uint n_words = pc.p1;
         uint lo_vars = pc.p2;
         uint lo_len = 1u << lo_vars;
@@ -198,13 +197,6 @@ void main() {
                     [[unroll]] for (uint c = 0u; c < 5u; ++c) {
                         out_buf[out_base + 2u * c] = phi_lo[c];
                         out_buf[out_base + 2u * c + 1u] = phi_hi[c];
-                    }
-                } else if (pc.mode == 5u) {
-                    uint phi_lo[5], phi_hi[5];
-                    apply_phi_nibble(pr_lo, pr_hi, phi_lo, phi_hi);
-                    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
-                        out_buf[out_base + 2u * c] ^= phi_lo[c];
-                        out_buf[out_base + 2u * c + 1u] ^= phi_hi[c];
                     }
                 } else {
                     [[unroll]] for (uint c = 0u; c < 5u; ++c) {

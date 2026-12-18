@@ -370,6 +370,10 @@ pub trait StageColumns {
         let nb = es.len();
         par::map_range(lanes.len() * nb, 1, |ab| contract(&lanes[ab / nb], es[ab % nb], phi))
     }
+    /// [`Self::contracts`] of each `(lanes, es)`, in one pass where the state can share it.
+    fn contracts_many(&self, items: &[(&[[BinExt; 64]], &[BinExt])], phi: &PhiLut, pows: &[BinExt; 320]) -> Vec<Vec<BinExt>> {
+        items.iter().map(|(lanes, es)| self.contracts(lanes, es, phi, pows)).collect()
+    }
 }
 
 /// [`StageColumns`] on the host, the tables' passes through their [`StageCoeffs`].
@@ -517,12 +521,13 @@ pub fn run<S: StageColumns>(
     let es_refs: Vec<&[BinExt]> = es.iter().map(Vec::as_slice).collect();
     // Gamma[b][b'] = sum_h p(h, b) W(h, b').
     let mut gamma = vec![BinExt::ZERO; kk * kk];
-    for (c, e) in claims.iter().zip(&es) {
-        for (cb, &f) in c.banks.iter().zip(&factors) {
-            let part = cols.contracts(&cb.lanes, e, phi, pows);
-            for (g, &x) in gamma.iter_mut().zip(&part) {
-                *g ^= scaled(c.outside, scaled(f, x));
-            }
+    let items: Vec<(&[[BinExt; 64]], &[BinExt])> =
+        claims.iter().zip(&es).flat_map(|(c, e)| c.banks.iter().map(move |cb| (cb.lanes.as_slice(), e.as_slice()))).collect();
+    let parts = cols.contracts_many(&items, phi, pows);
+    let outer = claims.iter().flat_map(|c| factors.iter().map(move |&f| (c.outside, f)));
+    for (part, (outside, f)) in parts.iter().zip(outer) {
+        for (g, &x) in gamma.iter_mut().zip(part) {
+            *g ^= scaled(outside, scaled(f, x));
         }
     }
     if let Some(ws) = words {
