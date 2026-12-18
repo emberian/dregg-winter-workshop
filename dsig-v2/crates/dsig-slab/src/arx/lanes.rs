@@ -208,26 +208,76 @@ impl Rows {
     }
 
     /// The program as the words `arx_operands.comp` (`dsig-vulkan`) runs for [`Rows::eval`] on
-    /// the device, one invocation a group: a header (`width, inputs, advice, ops, places, kp,
-    /// sa, sb`, the masks `shl1, top, one` as two words each, and the offsets of the ops and the
-    /// terms), each input and advice word's place (`in_b << 31 | bit`), each op as eight words
-    /// (`kind | advice index << 8, i, j, k`, two 64-bit constants), each `lin` term as four (`kind
-    /// << 24 | source, shift`, its mask).
+    /// the device, one invocation a group, with its registers allocated to at most `max_slots`
+    /// slots (a register's slot is free after its last read; an op's result may take the slot of
+    /// an operand it reads last), or `None` when more are live at once. The words: a header
+    /// (`width, inputs, advice, ops, slots, kp, sa, sb`, the masks `shl1, top, one` as two words
+    /// each, the offsets of the ops and the terms), each input and advice word's place (`in_b << 31
+    /// | bit`), each input's slot, each op as ten words (`kind | result slot << 8`, advice index,
+    /// the slots `i, j, k` or `k` a shift, two 64-bit constants, one word of padding), each `lin`
+    /// term as four (`kind << 24 | source slot, shift`, its mask). `0x00ff_ffff` is no slot.
     #[cfg(feature = "vulkan")]
-    pub(super) fn device_program(&self, kp: usize) -> Vec<u32> {
+    pub(super) fn device_program(&self, kp: usize, max_slots: usize) -> Option<Vec<u32>> {
         const HEADER: usize = 16;
         const NONE: u32 = 0x00ff_ffff;
         let lo_hi = |x: u64| [x as u32, (x >> 32) as u32];
+        // The registers an op reads (`eval`: a product or copy reads only its advice word).
+        let reads = |n: usize| -> Vec<u32> {
+            let mut r = match self.ins[n] {
+                Ins::Add(i, j) | Ins::Sub(i, j) | Ins::Ltu(i, j) => vec![i, j],
+                Ins::AddC(i, _) | Ins::AndC(i, _) | Ins::Sar(i, ..) => vec![i],
+                Ins::AndX(i, j, k) => vec![i, j, k],
+                Ins::Lin(_, from, to) => self.terms[from as usize..to as usize]
+                    .iter()
+                    .map(|t| match *t {
+                        Term::Id(src) | Term::Rot(src, ..) | Term::Shr(src, ..) | Term::Shl(src, ..) => src,
+                    })
+                    .collect(),
+                Ins::Mul(..) | Ins::MulHi(..) | Ins::Copy(_) => vec![],
+            };
+            r.sort_unstable();
+            r.dedup();
+            r
+        };
+        let regs = self.inputs + self.ins.len();
+        let mut last = vec![usize::MAX; regs];
+        for n in 0..self.ins.len() {
+            for r in reads(n) {
+                last[r as usize] = n;
+            }
+        }
+        let mut slot = vec![NONE; regs];
+        let (mut free, mut slots) = (Vec::<u32>::new(), 0u32);
+        let mut alloc = |free: &mut Vec<u32>| free.pop().unwrap_or_else(|| { slots += 1; slots - 1 });
+        for r in 0..self.inputs {
+            if last[r] != usize::MAX {
+                slot[r] = alloc(&mut free);
+            }
+        }
+        for n in 0..self.ins.len() {
+            for r in reads(n) {
+                if last[r as usize] == n {
+                    free.push(slot[r as usize]);
+                }
+            }
+            let d = self.inputs + n;
+            if last[d] != usize::MAX {
+                slot[d] = alloc(&mut free);
+            }
+        }
+        if slots as usize > max_slots {
+            return None;
+        }
         let n_places = self.inputs + self.advice;
-        let ops_at = HEADER + n_places;
-        let terms_at = ops_at + 8 * self.ins.len();
+        let ops_at = HEADER + n_places + self.inputs;
+        let terms_at = ops_at + 10 * self.ins.len();
         let mut out = Vec::with_capacity(terms_at + 4 * self.terms.len());
         out.extend([
             self.width as u32,
             self.inputs as u32,
             self.advice as u32,
             self.ins.len() as u32,
-            n_places as u32,
+            slots,
             kp as u32,
             self.sa as u32,
             self.sb as u32,
@@ -239,22 +289,25 @@ impl Rows {
         for pl in &self.places[..n_places] {
             out.push(((pl.in_b as u32) << 31) | pl.bit as u32);
         }
-        for (ins, &at) in self.ins.iter().zip(&self.advice_of) {
+        out.extend(&slot[..self.inputs]);
+        let sl = |r: u32| slot[r as usize];
+        for (n, (ins, &at)) in self.ins.iter().zip(&self.advice_of).enumerate() {
             let at = if at == u32::MAX { NONE } else { at };
             let (kind, i, j, k, c, d) = match *ins {
-                Ins::Add(i, j) => (0, i, j, 0, 0, 0),
-                Ins::AddC(i, c) => (1, i, 0, 0, c, 0),
+                Ins::Add(i, j) => (0, sl(i), sl(j), 0, 0, 0),
+                Ins::AddC(i, c) => (1, sl(i), 0, 0, c, 0),
                 Ins::Lin(c, from, to) => (2, from, to, 0, c, 0),
-                Ins::AndX(i, j, k) => (3, i, j, k, 0, 0),
+                Ins::AndX(i, j, k) => (3, sl(i), sl(j), sl(k), 0, 0),
                 Ins::Mul(..) | Ins::MulHi(..) | Ins::Copy(_) => (4, 0, 0, 0, 0, 0),
-                Ins::Sub(i, j) => (5, i, j, 0, 0, 0),
-                Ins::Ltu(i, j) => (6, i, j, 0, 0, 0),
-                Ins::AndC(i, c) => (7, i, 0, 0, c, 0),
-                Ins::Sar(i, k, keep, fill) => (8, i, 0, k, keep, fill),
+                Ins::Sub(i, j) => (5, sl(i), sl(j), 0, 0, 0),
+                Ins::Ltu(i, j) => (6, sl(i), sl(j), 0, 0, 0),
+                Ins::AndC(i, c) => (7, sl(i), 0, 0, c, 0),
+                Ins::Sar(i, k, keep, fill) => (8, sl(i), 0, k, keep, fill),
             };
-            out.extend([kind | (at << 8), i, j, k]);
+            out.extend([kind | (slot[self.inputs + n] << 8), at, i, j, k]);
             out.extend(lo_hi(c));
             out.extend(lo_hi(d));
+            out.push(0);
         }
         for t in &self.terms {
             let (kind, src, k, m) = match *t {
@@ -263,10 +316,10 @@ impl Rows {
                 Term::Shr(src, k, m) => (2, src, k, m),
                 Term::Shl(src, k, m) => (3, src, k, m),
             };
-            out.extend([(kind << 24) | src, k]);
+            out.extend([(kind << 24) | sl(src), k]);
             out.extend(lo_hi(m));
         }
-        out
+        Some(out)
     }
 
     pub(super) fn scratch(&self) -> Scratch {

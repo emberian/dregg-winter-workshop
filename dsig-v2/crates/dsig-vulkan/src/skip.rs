@@ -25,6 +25,8 @@ pub const SKIP_BLOCK_ROWS: usize = 256;
 /// Points of the coset `Lambda`.
 pub const SKIP_POINTS: usize = 128;
 const MAX_GROUPS: usize = 320;
+/// Register slots `arx_operands.comp` holds in shared memory for each invocation.
+pub const ARX_OPERAND_SLOTS: usize = 120;
 
 /// The skip domain's tables, as `dsig_slab::skip::SkipDomain` builds them: `lde_lo[v]`, `lde_hi[v]`
 /// the 128 values on `Lambda` of a row whose low byte is `v` and `v << 4` (the rest zero), and
@@ -81,20 +83,18 @@ impl<D: Deref<Target = Device>> GpuSkip<D> {
     }
 
     /// The operand rows of an ARX program on the device: `program` (`dsig_slab::arx`'s
-    /// `Rows::device_program`, for `kp` constraint words a group) evaluated on the `groups` groups
-    /// of the sub-slot segments `seg_a`, `seg_b`; `kp groups / 2` rows of two words (a power of
-    /// two, at least one block).
+    /// `Rows::device_program`, for `kp` constraint words a group and at most [`ARX_OPERAND_SLOTS`]
+    /// register slots) evaluated on the `groups` groups of the sub-slot segments `seg_a`, `seg_b`;
+    /// `kp groups / 2` rows of two words (a power of two, at least one block).
     pub fn from_program(dev: D, program: &[u32], seg_a: &[u64], seg_b: &[u64], groups: usize, kp: usize, tables: &SkipTables) -> Result<Self, Error> {
         let words_a = kp * groups;
         let rows = words_a / 2;
-        if words_a % 2 != 0 || !rows.is_power_of_two() || rows < SKIP_BLOCK_ROWS || program.len() < 16 || program[5] as usize != kp {
-            return Err(Error::Shape(format!("an ARX operand table of {kp} words for {groups} groups is not 2^v >= 256 rows of two words")));
+        if words_a % 2 != 0 || !rows.is_power_of_two() || rows < SKIP_BLOCK_ROWS || program.len() < 16 || program[5] as usize != kp || program[4] as usize > ARX_OPERAND_SLOTS {
+            return Err(Error::Shape(format!("an ARX operand table of {kp} words for {groups} groups is not 2^v >= 256 rows of two words, or its program has too many slots")));
         }
-        let regs_per_group = (program[1] + program[3] + program[2]) as u64;
         let words = dev.buffer(2 * words_a as u64 * 8)?;
         let segs = dev.buffer(((seg_a.len() + seg_b.len()).max(1) * 8) as u64)?;
         let prog = dev.buffer(4 * program.len() as u64)?;
-        let regs = dev.buffer(regs_per_group * groups as u64 * 8)?;
         let table_words = tables.as_u32s();
         let tables = dev.buffer(4 * table_words.len() as u64)?;
         let mut steps = vec![
@@ -105,9 +105,9 @@ impl<D: Deref<Target = Device>> GpuSkip<D> {
             Step::TimerStart,
             Step::Dispatch(
                 Kernel::ArxOperands,
-                vec![&prog, &segs, &regs, &words],
+                vec![&prog, &segs, &words],
                 [to_u32(groups, "groups")?, to_u32(seg_a.len(), "sub-slot A words")?, to_u32(words_a, "operand words")?, 0],
-                to_u32(groups.div_ceil(64), "groups")?,
+                to_u32(groups.div_ceil(32), "groups")?,
             ),
             Step::TimerStop,
         ];

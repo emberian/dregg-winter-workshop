@@ -220,7 +220,7 @@ const KERNELS: [(&[u8], usize, Option<u32>, bool, bool); 43] = [
     (include_bytes!("../shaders/binext_mul_bench_table.spv"), 3, None, false, false),
     (include_bytes!("../shaders/binext_mul_bench_table1.spv"), 3, None, false, false),
     (include_bytes!("../shaders/binext_mul_bench_shared.spv"), 3, None, false, false),
-    (include_bytes!("../shaders/arx_operands.spv"), 4, None, false, false),
+    (include_bytes!("../shaders/arx_operands.spv"), 3, None, false, false),
 ];
 
 pub(crate) fn spirv_words(bytes: &[u8]) -> Vec<u32> {

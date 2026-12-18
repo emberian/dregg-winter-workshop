@@ -697,6 +697,8 @@ fn the_device_operand_rows_give_the_cpu_proof() {
             let (proof, claims) = co.prove_in(&Bits { layout: &layout, words: &words }, &mut XofRng::from_seed([3; 32]), &mut tx).unwrap();
             (proof, claims, tp.challenge_ext())
         };
+        let slots = lanes::Rows::new(p).device_program(kp, usize::MAX).expect("a program")[4];
+        println!("w {} kp {kp} n {n}: {} ops in {slots} register slots", p.width, p.ops.len());
         let cpu = prove();
         let (gpu, stats) = try_with_gpu(&service.client(), prove).expect("a GPU scope");
         assert_eq!(stats.skip_regions, 1, "w {} n {n}: the part ran on the GPU", p.width);
