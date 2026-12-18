@@ -20,8 +20,9 @@ root = "RvRunMain"
 name = "dsig"
 path = "../../dsig-v2/lean"
 
-# Lifts a region of an ELF into an Arx program and writes its ARXP bytes:
-# `rv-arx PROGRAM.elf PC N OUT.arxp` (RvLift.Arx.lift, proved by RvLift.Arx.lift_sound).
+# Cuts a guest's run into lifted segments and writes each segment's ARXP program and the plan that
+# links them: `rv-arx whole PROGRAM.elf OUTDIR [--unroll K]` (RvLift.Arx.expand, proved by
+# RvLift.Arx.plan_sound).
 [[lean_exe]]
 name = "rv-arx"
 root = "RvArxMain"

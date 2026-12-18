@@ -1,16 +1,16 @@
 import RvLift
 
 /-!
-`rv-arx PROGRAM.elf PC N OUT.arxp`: run the program until it first reaches `PC`, lift the region of
-`N` instructions it executes from there into an `Arx.Prog 64` (`RvLift.Arx.lift`, proved by
-`RvLift.Arx.lift_sound`), write its `ARXP` bytes (`Dsig.Compiler.Arx.encode`) to `OUT.arxp`, and
-print its counts: inputs, ops by kind, advice words, outputs, condition registers, and advice
-words per executed instruction, and the chain links of a loop body.
-
-The run chooses what `lift` is given (`RvLift.Elf.cfgOf`): the directions of the branches on the
-path, the stack pointer at `PC` as a known register, the registers read before the path writes
-them, and the eight bytes at each load address that the path reads before storing there and that
-are not read-only. `lift` checks every use.
+`rv-arx whole PROGRAM.elf OUTDIR [--unroll K] [--target T]`: run the guest from its ELF's entry to
+its exit call, cut the run into segments (a loop head is a pc a backward transfer reaches twice or
+more; runs of equal loop bodies longer than 4,096 instructions become instances of the body unrolled
+`K` times, or enough times to reach `T` instructions; everything else joins into single instances),
+lift each segment's region into an `Arx.Prog 64` (`RvLift.Arx.lift`, with every register and byte
+the abstract state knows as a constant: `RvLift.Arx.segCfg`), and write `OUTDIR/seg<i>.arxp` and
+`OUTDIR/plan.txt`: the ELF's SHA-256, the public output, per segment its region and sources, per
+instance its links and pins. It checks that the receiver's `RvLift.Arx.expand` computes the same
+instances from the plan and that the run ends at the exit call with code `0` and the whole output
+(`RvLift.Arx.AState.exits`), which is what `RvLift.Arx.plan_sound` needs.
 -/
 
 open RvLift RvLift.Isa RvLift.Arx RvLift.Run
@@ -57,24 +57,6 @@ def walk (e : Elf) (c : DCache) (known : Reg → Bool) (rom : UInt64 → Bool) :
     let s' := stepI c s
     if let .branch .. := i then w := { w with dirs := w.dirs.push (s'.pc != s.pc + 4) }
     walk e c known rom n s' w
-
-/-- Run from the start until the pc is `pc`. -/
-def runTo (c : DCache) (pc : UInt64) : Nat → IState → Option IState
-  | 0, _ => none
-  | n + 1, s => if s.pc == pc then some s else if s.status != .running then none else runTo c pc n (stepI c s)
-
-def hexWord (s : String) : Option Word :=
-  let t := if s.startsWith "0x" then s.drop 2 else s
-  t.foldl (fun acc c => acc.bind fun a =>
-    let d := if c.isDigit then some (c.toNat - '0'.toNat)
-      else if 'a' ≤ c ∧ c ≤ 'f' then some (c.toNat - 'a'.toNat + 10)
-      else if 'A' ≤ c ∧ c ≤ 'F' then some (c.toNat - 'A'.toNat + 10) else none
-    d.map fun d => a * 16 + d) (some 0) |>.map (BitVec.ofNat 64)
-
-def opKind : Op 64 → String
-  | .add .. => "add" | .addc .. => "addc" | .lin .. => "lin" | .andx .. => "andx" | .mul .. => "mul"
-  | .mulhi .. => "mulhi" | .copy .. => "copy" | .sub .. => "sub" | .ltu .. => "ltu" | .andc .. => "andc"
-  | .sar .. => "sar"
 
 /-! ## The whole run: `rv-arx whole PROGRAM.elf OUTDIR [--unroll K] [--target T]` -/
 
@@ -292,52 +274,12 @@ def whole (path outDir : String) (unroll : Option Nat) (target : Nat) : IO UInt3
   return 0
 
 def main (args : List String) : IO UInt32 := do
-  if let "whole" :: path :: outDir :: rest := args then
-    let rec opts : List String → Option Nat → Nat → Option (Option Nat × Nat)
-      | [], u, t => some (u, t)
-      | "--unroll" :: v :: r, _, t => v.toNat?.bind fun k => opts r (some k) t
-      | "--target" :: v :: r, u, _ => v.toNat?.bind fun t => opts r u t
-      | _, _, _ => none
-    let some (u, t) := opts rest none 370 | IO.eprintln "usage: rv-arx whole PROGRAM.elf OUTDIR [--unroll K] [--target T]"; return 2
-    return ← whole path outDir u t
-  let [path, pcS, nS, out] := args
-    | IO.eprintln "usage: rv-arx PROGRAM.elf PC N OUT.arxp | rv-arx whole PROGRAM.elf OUTDIR [--unroll K] [--target T]"; return 2
-  let some pc := hexWord pcS | IO.eprintln s!"PC {pcS}"; return 2
-  let some n := nS.toNat? | IO.eprintln s!"N {nS}"; return 2
-  let elf ← match Elf.parse (← IO.FS.readBinFile path) with
-    | .ok e => pure e
-    | .error e => IO.eprintln s!"{path}: {e}"; return 2
-  let s0 := elf.initI []
-  let cache := elf.codeCache s0.mem
-  let some s := runTo cache (UInt64.ofBitVec pc) 100000000 s0
-    | IO.eprintln s!"the program does not reach {pc.toHex}"; return 1
-  let (w, _) ← match walk elf cache (· == 2) (fun x => (elf.romByte x.toBitVec).isSome) n s {} with
-    | .ok r => pure r
-    | .error e => IO.eprintln e; return 1
-  let dirs := w.dirs.toList
-  let cfg := elf.cfgOf w.srcs.toList [(2, (s.reg 2).toBitVec)]
-  let some L := lift cfg pc n dirs
-    | IO.eprintln "the region does not lift (an instruction or operand the lifter does not take)"; return 1
-  let p := L.prog
-  IO.FS.writeBinFile out (encode p)
-  let kinds := ["add", "addc", "sub", "ltu", "andx", "lin", "andc", "sar", "mul", "mulhi", "copy"]
-  let counts := kinds.map fun k => s!"{k} {(p.ops.filter (opKind · == k)).length}"
-  let adv := p.adviceWords
-  IO.println s!"region {pc.toHex} instructions {n} exit {L.fin.pc.toHex} branches {dirs.length}"
-  IO.println s!"inputs {p.inputs} (registers {(w.srcs.toList.filter fun | .reg _ => true | _ => false).length}, memory words {(w.srcs.toList.filter fun | .mem _ => true | _ => false).length})"
-  IO.println s!"ops {p.ops.length}: {", ".intercalate counts}"
-  IO.println s!"advice words {adv}, outputs {p.outputs.length} (conditions {L.fin.conds.size}), committed words {p.inputs + adv + p.outputs.length}"
-  IO.println s!"advice words per instruction {adv * 1000 / n} / 1000, committed words per instruction {(p.inputs + adv + p.outputs.length) * 1000 / n} / 1000"
-  -- The chain links of a loop body: input `j` is next fed by the output carrying the value of its
-  -- register, or of the newest eight-byte store at its address.
-  let outIdx (y : Sym) : Option Nat := match y with
-    | .reg i _ => if i ∈ p.outputs then some (p.outputs.idxOf i) else none
-    | _ => none
-  let links := (w.srcs.toList.zipIdx).filterMap fun (src, j) => match src with
-    | .reg r => (outIdx (L.fin.rd r)).map fun q => s!"{q}:{j}"
-    | .mem a => match L.fin.log.reverse.find? (fun r => r.a == a && r.w == .sd) with
-      | some r => (outIdx r.y).map fun q => s!"{q}:{j}"
-      | none => none
-  IO.println s!"chain {",".intercalate links} ones {L.fin.conds.size}"
-  IO.println s!"wrote {out} ({(encode p).size} bytes)"
-  return 0
+  let usage := "usage: rv-arx whole PROGRAM.elf OUTDIR [--unroll K] [--target T]"
+  let "whole" :: path :: outDir :: rest := args | IO.eprintln usage; return 2
+  let rec opts : List String → Option Nat → Nat → Option (Option Nat × Nat)
+    | [], u, t => some (u, t)
+    | "--unroll" :: v :: r, _, t => v.toNat?.bind fun k => opts r (some k) t
+    | "--target" :: v :: r, u, _ => v.toNat?.bind fun t => opts r u t
+    | _, _, _ => none
+  let some (u, t) := opts rest none 370 | IO.eprintln usage; return 2
+  whole path outDir u t
