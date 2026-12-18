@@ -503,6 +503,7 @@ impl<'a, A: Algebra> Arena<'a, A> {
     }
 
     pub(crate) fn assert_zero(&mut self, tk: u64, h: u64) -> u64 {
+        dsig_field::opcount::count(dsig_field::opcount::Op::ZeroCheck, 1);
         let ok = match self.val(h) {
             Slot::Pub(x) => x == BinExt::ZERO,
             Slot::Hid(v) => self.alg.zero(v),
