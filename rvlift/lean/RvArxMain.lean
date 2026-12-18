@@ -25,12 +25,6 @@ def codeAt (e : Elf) (pc : Word) : BitVec 32 :=
     BitVec.ofNat 32 (b 0 + 256 * b 1 + 65536 * b 2 + 16777216 * b 3)
   | none => 0
 
-/-- Registers an instruction reads. -/
-def reads : Instr → List Reg
-  | .rtype _ _ a b | .rtypew _ _ a b | .branch _ a b _ | .store _ a b _ | .mul _ _ a b | .mulw _ _ a b => [a, b]
-  | .itype _ _ a _ | .shiftiop _ _ a _ | .shiftiwop _ _ a _ | .addiw _ a _ | .jalr _ a _ | .load _ _ a _ => [a]
-  | _ => []
-
 /-- The register an instruction writes. -/
 def writes : Instr → Option Reg
   | .rtype _ d _ _ | .itype _ d _ _ | .shiftiop _ d _ _ | .rtypew _ d _ _ | .shiftiwop _ d _ _ | .addiw d _ _
@@ -49,7 +43,7 @@ def walk (code : Word → BitVec 32) : Nat → Word → List Bool → Walk → E
   | n + 1, pc, dirs, w => do
     let some i := decode (code pc) | .error s!"no instruction at {pc.toHex}"
     let mut w := w
-    for r in reads i do
+    for r in instrReads i do
       if r != 0 && r != 2 && !w.written.contains r && !w.srcs.contains (.reg r) then
         w := { w with srcs := w.srcs.push (.reg r) }
     match i with
