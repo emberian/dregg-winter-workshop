@@ -453,14 +453,15 @@ theorem root_base (seg : Nat → BitVec 64) (g : R) (n k x : Nat) (hk : k < S.K)
 
 /-- **A row that is not satisfied has two different roots.** At row `x < count` the
 variable-base root and the linear root are `varRoot` and `linRoot` of `Shape.row x`; for a
-generator of order `2^320 - 1` they differ exactly when the row does not hold. -/
-theorem root_ne (seg : Nat → BitVec 64) {g : R} (hord : HasOrder g order) (n : Nat)
-    (hn : S.count ≤ 2 ^ n) (x : Nat) (hx : x < S.count) (hbad : ¬ (S.row x).Sat seg) :
+generator of order `2^bits - 1` they differ exactly when the row does not hold in the field of
+`bits` bits. -/
+theorem root_ne (seg : Nat → BitVec 64) {g : R} {bits : Nat} (hb : 0 < bits) (hord : HasOrder g (order bits))
+    (n : Nat) (hn : S.count ≤ 2 ^ n) (x : Nat) (hx : x < S.count) (hbad : ¬ (S.row x).Sat bits seg) :
     lay (S.varLeaf seg g n) n S.kb x ≠ lay ((S.lin seg g).leaf n) n S.kc x := by
   have hxn : x < 2 ^ n := Nat.lt_of_lt_of_le hx hn
   rw [S.root_var seg g n x hxn, S.root_lin seg g n x hxn, ← S.prodsVal_row seg x hx,
     ← S.linsVal_row seg x hx, ← prodSum_prodBits, ← linSum_linBits, ← varRoot_pow, ← linRoot_pow]
-  exact fun h => hbad ((sumRow_sat_iff_roots hord (S.row x) seg).1 h)
+  exact fun h => hbad ((sumRow_sat_iff_roots hb hord (S.row x) seg).1 h)
 
 /-! ### The leaf claims as sums over the runs' bits -/
 

@@ -78,9 +78,9 @@ theorem recvAccepts_eq (env : Env F) (hP : IntMulC.planOk (Model env) = true) (s
     rw [hok.2 (by rw [hr]; rfl), Bool.true_and, hs, readFinal_eq _ _ _ _ _ _ _ hX hY]
 
 /-- **The compiled multiplier receiver is sound.** Let the statement words `env.w` pass `planOk`,
-the field have characteristic two (`h2`) and the generator `env.g` have the order the plan's
-exponents need (`hord`), and let the committed words `seg` leave some row of some group
-unsatisfied (`hbad`: the statement is false). Then for every strategy `env.P` and every
+the field have characteristic two (`h2`) and the generator `env.g` have order `2^bits - 1`
+(`hord`), and let the committed words `seg` leave some row of some group unsatisfied in the field
+of `bits` bits (`hbad`: the statement is false). Then for every strategy `env.P` and every
 duplicate-free challenge set `S`, at most `errorNumerator n m mm kb G K D0 D1 · |S|^(N-1)` of
 the `|S|^N` challenge tuples make `IntMulC.receive` accept with evaluation claims that the
 committed segment and mask satisfy (`recvAccepts`), for every committed mask `mbit` and basis.
@@ -88,50 +88,52 @@ committed segment and mask satisfy (`recvAccepts`), for every committed mask `mb
 What stays assumed and who discharges it:
 * `hP`: the receiver itself (`IntMulCo::batch` refuses a statement that fails
   `intmul_lean::plan_ok`, the compiled `IntMulC.planOk`).
-* `h2`: the field, `Dsig.Piop.Twist.binExt_char2` for `BinExt320`.
-* `hord`: the generator, `Dsig.Spine.IntMulOrder.generator_hasOrder` for the receiver's
-  `generator` (as in `Plan.chain_count_generator`).
+* `h2`, `hb`, `hord`: the challenge field (`receive_count_field`: `ChallengeField.char2`,
+  `bits_pos`, `generator_hasOrder` for the receiver's generator, as in `chain_count_field`).
 * `recvAccepts`' claims are discharged by the polynomial commitment's openings of the segment
   and the mask at `(θ, ρ_w)` and `(θ, ρ_m)`, outside this theorem.
 * The model: this is `receive` over `IntMulCSound.model` (field arithmetic, the strategy's
   messages, the challenges); the Rust runs the same definition compiled (`im_receive`, through
   the `IntMulC.Ops` externs `dsig_slab::intmul_lean` implements), and that the externs compute
   the model's operations is a correspondence these files do not prove. -/
-theorem receive_count (env : Env F) (h2 : Char2 F) (hord : HasOrder env.g order)
+theorem receive_count (env : Env F) (h2 : Char2 F) {bits : Nat} (hb : 0 < bits)
+    (hord : HasOrder env.g (order bits))
     (hP : IntMulC.planOk (Model env) = true) (seg : Nat → BitVec 64) (mbit : Nat → Bool)
     (hbad : ∃ g, g < (decode env.w).G ∧ ∃ x, x < ((decode env.w).grp g).count ∧
-      ¬ (((decode env.w).grp g).row x).Sat seg)
+      ¬ (((decode env.w).grp g).row x).Sat bits seg)
     (S : List F) (hS : S.Nodup) :
     ((tuples S ((decode env.w).chain seg env.g env.basis mbit).N).filter
         (fun rs => recvAccepts { env with ch := rs } seg mbit)).length
       ≤ errorNumerator (decode env.w).n (decode env.w).m (decode env.w).mm (decode env.w).kb (decode env.w).G
           (decode env.w).K (decode env.w).D0 (decode env.w).D1
         * S.length ^ (((decode env.w).chain seg env.g env.basis mbit).N - 1) := by
-  have hc := (decode env.w).chain_count' seg env.g env.basis mbit h2 hord (planOk_OK hP) hbad S hS env.P
+  have hc := (decode env.w).chain_count' seg env.g env.basis mbit h2 hb hord (planOk_OK hP) hbad S hS env.P
   refine Nat.le_trans (Nat.le_of_eq ?_) hc
   congr 1
   apply List.filter_congr
   intro rs hrs
   exact recvAccepts_eq { env with ch := rs } hP seg mbit (tuples_length S _ rs hrs)
 
-/-- **`receive_count` over `GF(2^320)` with the receiver's generator**: the field's
-characteristic and the generator's order discharged (`binExt_char2`, `generator_hasOrder`); what
-remains is `planOk`, the false statement, the challenge set, and the commitment's openings and
-the extern correspondence named in `receive_count`. -/
-theorem receive_count_binExt (env : Env Dsig.BinField.BinExt320) (hg : env.g = Dsig.Spine.IntMulOrder.generator)
+open Dsig.BinField (ChallengeField) in
+/-- **`receive_count` over a challenge field with its generator** (`bin320`: `GF(2^320)`, `1 + XY`;
+`bin192`: `GF(2^192)`, `X^3 + Z`): the field's characteristic and the generator's order
+discharged by the field; what remains is `planOk`, the false statement (rows meant in the field
+of `F.bits` bits), the challenge set, and the commitment's openings and the extern
+correspondence named in `receive_count`. -/
+theorem receive_count_field (F : ChallengeField) (env : Env F.E) (hg : env.g = F.generator)
     (hP : IntMulC.planOk (Model env) = true) (seg : Nat → BitVec 64) (mbit : Nat → Bool)
     (hbad : ∃ g, g < (decode env.w).G ∧ ∃ x, x < ((decode env.w).grp g).count ∧
-      ¬ (((decode env.w).grp g).row x).Sat seg)
-    (S : List Dsig.BinField.BinExt320) (hS : S.Nodup) :
+      ¬ (((decode env.w).grp g).row x).Sat F.bits seg)
+    (S : List F.E) (hS : S.Nodup) :
     ((tuples S ((decode env.w).chain seg env.g env.basis mbit).N).filter
         (fun rs => recvAccepts { env with ch := rs } seg mbit)).length
       ≤ errorNumerator (decode env.w).n (decode env.w).m (decode env.w).mm (decode env.w).kb (decode env.w).G
           (decode env.w).K (decode env.w).D0 (decode env.w).D1
         * S.length ^ (((decode env.w).chain seg env.g env.basis mbit).N - 1) :=
-  receive_count env binExt_char2 (by rw [hg]; exact Dsig.Spine.IntMulOrder.generator_hasOrder) hP seg mbit hbad S hS
+  receive_count env F.char2 F.bits_pos (by rw [hg]; exact F.generator_hasOrder) hP seg mbit hbad S hS
 
 end Dsig.Verifier.IntMulCReceiveSound
 
-#assert_std_axioms Dsig.Verifier.IntMulCReceiveSound.receive_count Dsig.Verifier.IntMulCReceiveSound.receive_count_binExt
+#assert_std_axioms Dsig.Verifier.IntMulCReceiveSound.receive_count Dsig.Verifier.IntMulCReceiveSound.receive_count_field
   Dsig.Verifier.IntMulCReceiveSound.recvAccepts_eq
   Dsig.Verifier.IntMulCReceiveSound.readFinal_eq

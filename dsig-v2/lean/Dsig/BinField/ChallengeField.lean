@@ -13,8 +13,9 @@ and instantiated at both:
 * `m`, the modulus over `GF2_64`, and its irreducibility (`irreducible`, Ben-Or);
 * `bits = 64 * deg m`, the field's width (the Rust `ChallengeField::BITS`; `words F = deg m` is
   `WORDS`);
-* `generator` with `HasOrder generator (2^bits - 1)`, the multiplier's generator (the Rust
-  generator of `dsig_binfield::ChallengeField`), certified by `Dsig.Spine.IntMulOrder` and
+* `generator` with `HasOrder generator (order bits)`, `order bits = 2^bits - 1`
+  (`Dsig.Compiler.SlabSum.order`): the multiplier's generator (the Rust generator of
+  `dsig_binfield::ChallengeField`), certified by `Dsig.Spine.IntMulOrder` and
   `Dsig.Spine.IntMulOrder192`.
 
 Derived, for every field: the carrier `F.E = K F.m` as an integral domain (`K.domain`) and a
@@ -45,7 +46,7 @@ structure ChallengeField where
   irreducible : Irreducible m.low
   /-- The multiplier's generator. -/
   generator : K m
-  generator_hasOrder : HasOrder generator (2 ^ bits - 1)
+  generator_hasOrder : HasOrder generator (Dsig.Compiler.SlabSum.order bits)
 
 namespace ChallengeField
 
@@ -92,17 +93,10 @@ theorem bits_pos : 0 < F.bits := by
   rw [F.bits_eq]; have := F.m.pos; omega
 
 /-- The order of the multiplicative group, `2^bits - 1`, in whose exponent the multiplier
-argues. -/
-def order : Nat := 2 ^ F.bits - 1
+argues (`Dsig.Compiler.SlabSum.order`). -/
+abbrev order : Nat := Dsig.Compiler.SlabSum.order F.bits
 
-theorem order_pos : 0 < F.order := by
-  have h : 2 ≤ 2 ^ F.bits := by
-    have := F.bits_pos
-    calc 2 = 2 ^ 1 := rfl
-      _ ≤ 2 ^ F.bits := Nat.pow_le_pow_right (by decide) this
-  unfold order; omega
-
-theorem generator_hasOrder' : HasOrder F.generator F.order := F.generator_hasOrder
+theorem order_pos : 0 < F.order := Dsig.Compiler.SlabSum.order_pos F.bits_pos
 
 end ChallengeField
 
@@ -140,6 +134,6 @@ example : (ChallengeField.instLawfulIntegralDomain bin192 : LawfulIntegralDomain
 
 #assert_std_axioms ChallengeField.length_elems ChallengeField.nodup_elems ChallengeField.mem_elems
   ChallengeField.char2 ChallengeField.bits_pos ChallengeField.order_pos
-  ChallengeField.generator_hasOrder' ChallengeField.instLawfulField bin320 bin192
+  ChallengeField.instLawfulField bin320 bin192
 
 end Dsig.BinField

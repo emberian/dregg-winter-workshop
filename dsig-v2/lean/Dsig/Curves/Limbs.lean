@@ -55,9 +55,11 @@ inductive MulRow where
   | sum (r : SumRow)
   deriving Repr, Inhabited
 
+/-- What a row means. The curve circuits' sum rows are written for the multiplier over
+`GF(2^320)` (`Dsig.BinField.bin320`): a sum row means its congruence modulo `2^320 - 1`. -/
 def MulRow.Sat : MulRow → (Nat → BitVec 64) → Prop
   | .m64 r, w => r.Sat w
-  | .sum r, w => r.Sat w
+  | .sum r, w => r.Sat 320 w
 
 /-- A circuit fragment: AND rows, multiplication rows and the witness steps of its fresh words. -/
 structure Piece where

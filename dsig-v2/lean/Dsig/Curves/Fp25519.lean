@@ -76,7 +76,7 @@ def rowN (a b : List Nat) (base : Nat) : SumRow :=
   ⟨[⟨1, run (a.take 2) 128, run (b.take 2) 128⟩, ⟨2 ^ 128, run (a.take 2) 72, run (b.drop 2) 72⟩,
       ⟨2 ^ 128, run (a.drop 2) 72, run (b.take 2) 72⟩],
     [⟨1, run (fieldMulOut base) 200⟩, ⟨2 ^ 200, run (tWords base) 74⟩,
-      ⟨negWeight 19, run ((qWords base).take 4) 200⟩]⟩
+      ⟨negWeight 320 19, run ((qWords base).take 4) 200⟩]⟩
 
 /-- **The field multiplication fragment.** Inputs: the words `a` and `b` (four each). -/
 def fieldMul (a b : List Nat) (base : Nat) : Piece :=
@@ -149,9 +149,9 @@ theorem fieldMul_sound {a0 a1 a2 a3 b0 b1 b2 b3 base : Nat}
     (h : (fieldMul [a0, a1, a2, a3] [b0, b1, b2, b3] base).Sat w) :
     ∃ k, val4 w a0 a1 a2 a3 * val4 w b0 b1 b2 b3 =
       val4 w base (base + 1) (base + 2) (base + 3) + p * k := by
-  have hM : (rowM [a0, a1, a2, a3] [b0, b1, b2, b3] base).Sat w :=
+  have hM : (rowM [a0, a1, a2, a3] [b0, b1, b2, b3] base).Sat 320 w :=
     h.2 (.sum _) (List.mem_cons_self ..)
-  have hN : (rowN [a0, a1, a2, a3] [b0, b1, b2, b3] base).Sat w :=
+  have hN : (rowN [a0, a1, a2, a3] [b0, b1, b2, b3] base).Sat 320 w :=
     h.2 (.sum _) (List.mem_cons_of_mem _ (List.mem_singleton_self _))
   -- The values.
   obtain ⟨A0, hA0⟩ : ∃ v, v = wordsVal w [a0, a1] := ⟨_, rfl⟩
@@ -190,7 +190,7 @@ theorem fieldMul_sound {a0 a1 a2 a3 b0 b1 b2 b3 base : Nat}
     rw [show (2 : Nat) ^ 256 = 2 ^ 200 * 2 ^ 56 by rw [← Nat.pow_add], Nat.mul_assoc,
       Nat.add_mul_mod_self_left]
   -- Row M: `a b ≡ p q + r` modulo the order.
-  have rM : ((A0 + 2 ^ 128 * A1) * (B0 + 2 ^ 128 * B1)) % order = (p * Q + R) % order := by
+  have rM : ((A0 + 2 ^ 128 * A1) * (B0 + 2 ^ 128 * B1)) % order 320 = (p * Q + R) % order 320 := by
     have := hM
     simp only [SumRow.Sat, rowM, Dsig.Compiler.SlabSum.prodsVal_cons, Dsig.Compiler.SlabSum.prodsVal_nil,
       Dsig.Compiler.SlabSum.linsVal_cons, Dsig.Compiler.SlabSum.linsVal_nil, run_val, hva, hvb, hvr,
@@ -207,9 +207,9 @@ theorem fieldMul_sound {a0 a1 a2 a3 b0 b1 b2 b3 base : Nat}
       ← hB1, ← hR, ← hT, ← hQ4, Nat.mod_eq_of_lt lA0, Nat.mod_eq_of_lt lB0] at this
     have e : (1 * (A0 * B0) + (2 ^ 128 * (A0 % 2 ^ 72 * (B1 % 2 ^ 72)) +
         (2 ^ 128 * (A1 % 2 ^ 72 * (B0 % 2 ^ 72)) + 0))) = P := by rw [hP]; omega
-    rw [e, show 1 * (R % 2 ^ 200) + (2 ^ 200 * T + (negWeight 19 * (Q4 % 2 ^ 200) + 0)) =
-      (R % 2 ^ 200 + 2 ^ 200 * T) + negWeight 19 * (Q4 % 2 ^ 200) by grind] at this
-    have hs := Dsig.Compiler.SlabSum.sat_neg this
+    rw [e, show 1 * (R % 2 ^ 200) + (2 ^ 200 * T + (negWeight 320 19 * (Q4 % 2 ^ 200) + 0)) =
+      (R % 2 ^ 200 + 2 ^ 200 * T) + negWeight 320 19 * (Q4 % 2 ^ 200) by grind] at this
+    have hs := Dsig.Compiler.SlabSum.sat_neg (by decide) this
     -- Both sides are below the order.
     have l72 : ∀ x y : Nat, x % 2 ^ 72 * (y % 2 ^ 72) < 2 ^ 144 := fun x y => by
       have := Nat.mul_lt_mul'' (Nat.mod_lt x (Nat.two_pow_pos 72)) (Nat.mod_lt y (Nat.two_pow_pos 72))
@@ -236,9 +236,9 @@ theorem fieldMul_sound {a0 a1 a2 a3 b0 b1 b2 b3 base : Nat}
       rw [← Nat.pow_add] at h2
       have : (2 : Nat) ^ 200 + 2 ^ 274 ≤ 2 ^ 275 := by decide
       omega
-    have ho : (2 : Nat) ^ 275 < order := by decide +kernel
-    rwa [Nat.mod_eq_of_lt (show P + 19 * (Q4 % 2 ^ 200) < order by omega),
-      Nat.mod_eq_of_lt (show R % 2 ^ 200 + 2 ^ 200 * T < order by omega)] at hs
+    have ho : (2 : Nat) ^ 275 < order 320 := by decide +kernel
+    rwa [Nat.mod_eq_of_lt (show P + 19 * (Q4 % 2 ^ 200) < order 320 by omega),
+      Nat.mod_eq_of_lt (show R % 2 ^ 200 + 2 ^ 200 * T < order 320 by omega)] at hs
   -- Modulo `2^200`: `a b ≡ p q + r`.
   have low : ((A0 + 2 ^ 128 * A1) * (B0 + 2 ^ 128 * B1)) % 2 ^ 200 = (p * Q + R) % 2 ^ 200 := by
     have e200 : (2 : Nat) ^ 200 = 2 ^ 128 * 2 ^ 72 := by rw [← Nat.pow_add]
@@ -265,10 +265,10 @@ theorem fieldMul_sound {a0 a1 a2 a3 b0 b1 b2 b3 base : Nat}
   have eq : (A0 + 2 ^ 128 * A1) * (B0 + 2 ^ 128 * B1) = p * Q + R := by
     apply Dsig.Compiler.SlabSum.eq_of_row_and_low _ _ rM low
     · have h := Nat.mul_lt_mul'' lA lB
-      have e : (2 : Nat) ^ 256 * 2 ^ 256 ≤ order * 2 ^ 200 := by decide +kernel
+      have e : (2 : Nat) ^ 256 * 2 ^ 256 ≤ order 320 * 2 ^ 200 := by decide +kernel
       exact Nat.lt_of_lt_of_le h e
     · have h1 : p * Q ≤ p * (2 ^ 258 - 1) := Nat.mul_le_mul_left _ (Nat.le_sub_one_of_lt lQ)
-      have e : p * (2 ^ 258 - 1) + 2 ^ 256 ≤ order * 2 ^ 200 := by decide +kernel
+      have e : p * (2 ^ 258 - 1) + 2 ^ 256 ≤ order 320 * 2 ^ 200 := by decide +kernel
       exact Nat.lt_of_lt_of_le (Nat.add_lt_add_of_le_of_lt h1 lR) e
   refine ⟨Q, ?_⟩
   have va : val4 w a0 a1 a2 a3 = A0 + 2 ^ 128 * A1 := by
@@ -293,11 +293,11 @@ end Sound
 four-word `r` are below `(2^320 - 1) * 2^200`. -/
 theorem p25519_sides_lt {a b q r : Nat} (ha : a < 2 ^ 256) (hb : b < 2 ^ 256) (hq : q < 2 ^ 258)
     (hr : r < 2 ^ 256) :
-    a * b < order * 2 ^ 200 ∧ q * p + r < order * 2 ^ 200 := by
+    a * b < order 320 * 2 ^ 200 ∧ q * p + r < order 320 * 2 ^ 200 := by
   have h1 : a * b < 2 ^ 256 * 2 ^ 256 := Nat.mul_lt_mul'' ha hb
   have h2 : q * p ≤ 2 ^ 258 * p := Nat.mul_le_mul_right _ (Nat.le_of_lt hq)
-  have e1 : (2 : Nat) ^ 256 * 2 ^ 256 ≤ order * 2 ^ 200 := by decide +kernel
-  have e2 : (2 : Nat) ^ 258 * p + 2 ^ 256 ≤ order * 2 ^ 200 := by decide +kernel
+  have e1 : (2 : Nat) ^ 256 * 2 ^ 256 ≤ order 320 * 2 ^ 200 := by decide +kernel
+  have e2 : (2 : Nat) ^ 258 * p + 2 ^ 256 ≤ order 320 * 2 ^ 200 := by decide +kernel
   exact ⟨Nat.lt_of_lt_of_le h1 e1, Nat.lt_of_lt_of_le (Nat.add_lt_add_of_le_of_lt h2 hr) e2⟩
 
 /-- A quotient of a four-word product by `p` fits its 258 bits, so every pair of four-word

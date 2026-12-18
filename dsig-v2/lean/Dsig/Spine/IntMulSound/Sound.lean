@@ -14,10 +14,11 @@ statement:
   segment and mask on which some row of some group is not satisfied, the challenge tuples from a
   duplicate-free `S` on which the receiver accepts and both evaluation claims are true of the
   committed tables number at most `errorNumerator · |S|^(N - 1)` of the `|S|^N` tuples.**
-* `chain_count_generator`: the same for `GF(2^320)` and the generator `1 + XY` of the Rust,
-  whose order is `Dsig.Spine.IntMulOrder.generator_hasOrder`.
+* `chain_count_field`: the same over a challenge field (`Dsig.BinField.ChallengeField`, `GF(2^320)`
+  or `GF(2^192)`) with its generator, whose order is the field's certificate.
 -/
 import Dsig.Spine.IntMulSound.Compose
+import Dsig.BinField.ChallengeField
 
 namespace Dsig.Spine.IntMulSound
 
@@ -702,8 +703,8 @@ theorem chain_sound (h2 : Char2 R) (hP : P.OK) :
     sG (fun _ h => h)
 
 /-- A row of some group that is not satisfied makes the receiver's input claim false. -/
-theorem input_false {gen : R} (hord : HasOrder gen order) (hP : P.OK)
-    (hbad : ∃ g, g < P.G ∧ ∃ x, x < (P.grp g).count ∧ ¬ ((P.grp g).row x).Sat seg) :
+theorem input_false {gen : R} {bits : Nat} (hb : 0 < bits) (hord : HasOrder gen (order bits))
+    (hP : P.OK) (hbad : ∃ g, g < P.G ∧ ∃ x, x < (P.grp g).count ∧ ¬ ((P.grp g).row x).Sat bits seg) :
     (true && (List.range P.G).all fun g =>
       allZero ((P.tree0 seg gen).rootDiff g) (P.tree0 seg gen).n) = false := by
   obtain ⟨g, hg, x, hx, hbadx⟩ := hbad
@@ -714,7 +715,7 @@ theorem input_false {gen : R} (hord : HasOrder gen order) (hP : P.OK)
     simp only [Trees.root, tree0, d0, show 2 * g % 2 = 0 by omega, show (2 * g + 1) % 2 = 1 by omega,
       show 2 * g / 2 = g by omega, show (2 * g + 1) / 2 = g by omega, ite_true, Nat.one_ne_zero,
       ite_false, P.cols_leaf seg gen g hg] at e
-    exact (P.grp g).root_ne seg hord P.n hn x hx hbadx e
+    exact (P.grp g).root_ne seg hb hord P.n hn x hx hbadx e
   have hf := allZero_false_of_ne _ (P.tree0 seg gen).n x (Nat.lt_of_lt_of_le hx hn) hne
   rw [Bool.true_and]
   cases hall : (List.range P.G).all fun g => allZero ((P.tree0 seg gen).rootDiff g) (P.tree0 seg gen).n with
@@ -724,22 +725,22 @@ theorem input_false {gen : R} (hord : HasOrder gen order) (hP : P.OK)
     rw [hf] at this
     cases this
 
-/-- **The multiplier's soundness, counted.** For a generator `gen` of order `2^320 - 1`, every
+/-- **The multiplier's soundness, counted.** For a generator `gen` of order `2^bits - 1`, every
 plan passing the shape check, every committed segment `seg` on which some row of some group is
-not satisfied, every committed mask, every prover strategy `Pr` and every duplicate-free list
+not satisfied in the field of `bits` bits, every committed mask, every prover strategy `Pr` and every duplicate-free list
 `S` of challenge values: the challenge tuples on which the receiver accepts and both evaluation
 claims it hands to the commitment are true of the committed tables number at most
-`errorNumerator · |S|^N / |S|`. Hypotheses: `h2` by `Dsig.Piop.Twist.binExt_char2`, `hord` by
-`Dsig.Spine.IntMulOrder.generator_hasOrder` (both in `chain_count_generator`); `hP` is the shape
-check of `IntMulCo::new`, decidable for a concrete plan. -/
-theorem chain_count (h2 : Char2 R) (hord : HasOrder gen order) (hP : P.OK)
-    (hbad : ∃ g, g < P.G ∧ ∃ x, x < (P.grp g).count ∧ ¬ ((P.grp g).row x).Sat seg)
+`errorNumerator · |S|^N / |S|`. Hypotheses: `h2`, `hb` and `hord` by the challenge field
+(`Dsig.BinField.ChallengeField.char2`, `bits_pos`, `generator_hasOrder`, in `chain_count_field`);
+`hP` is the shape check of `IntMulCo::new`, decidable for a concrete plan. -/
+theorem chain_count (h2 : Char2 R) {bits : Nat} (hb : 0 < bits) (hord : HasOrder gen (order bits))
+    (hP : P.OK) (hbad : ∃ g, g < P.G ∧ ∃ x, x < (P.grp g).count ∧ ¬ ((P.grp g).row x).Sat bits seg)
     (S : List R) (hS : S.Nodup) (Pr : Strat R) :
     ((tuples S (P.chain seg gen basis mbit).N).filter
         ((P.chain seg gen basis mbit).accepts (P.finalOut seg mbit) Pr ())).length * S.length
       ≤ errorNumerator P.n P.m P.mm P.kb P.G P.K P.D0 P.D1 * S.length ^ (P.chain seg gen basis mbit).N := by
   have h := Red.count (P.chain_sound seg gen basis mbit h2 hP) S hS Pr ()
-    (P.input_false seg hord hP hbad)
+    (P.input_false seg hb hord hP hbad)
   rwa [P.chain_degSum] at h
 
 theorem chain_N : 6 ≤ (P.chain seg gen basis mbit).N := by
@@ -750,14 +751,14 @@ theorem chain_N : 6 ≤ (P.chain seg gen basis mbit).N := by
 /-- **The multiplier's soundness, counted**, as a fraction of the `|S|^N` challenge tuples: at
 most `errorNumerator · |S|^(N - 1)` of them make the receiver accept with true evaluation
 claims. Hypotheses as for `chain_count`. -/
-theorem chain_count' (h2 : Char2 R) (hord : HasOrder gen order) (hP : P.OK)
-    (hbad : ∃ g, g < P.G ∧ ∃ x, x < (P.grp g).count ∧ ¬ ((P.grp g).row x).Sat seg)
+theorem chain_count' (h2 : Char2 R) {bits : Nat} (hb : 0 < bits) (hord : HasOrder gen (order bits))
+    (hP : P.OK) (hbad : ∃ g, g < P.G ∧ ∃ x, x < (P.grp g).count ∧ ¬ ((P.grp g).row x).Sat bits seg)
     (S : List R) (hS : S.Nodup) (Pr : Strat R) :
     ((tuples S (P.chain seg gen basis mbit).N).filter
         ((P.chain seg gen basis mbit).accepts (P.finalOut seg mbit) Pr ())).length
       ≤ errorNumerator P.n P.m P.mm P.kb P.G P.K P.D0 P.D1
           * S.length ^ ((P.chain seg gen basis mbit).N - 1) := by
-  have h := P.chain_count seg gen basis mbit h2 hord hP hbad S hS Pr
+  have h := P.chain_count seg gen basis mbit h2 hb hord hP hbad S hS Pr
   obtain ⟨N', hN'⟩ : ∃ N', (P.chain seg gen basis mbit).N = N' + 1 :=
     ⟨(P.chain seg gen basis mbit).N - 1, by have := P.chain_N seg gen basis mbit; omega⟩
   rw [hN'] at h ⊢
@@ -772,19 +773,19 @@ end Tables
 
 end Plan
 
-open Dsig.BinField (BinExt320) in
-/-- **The multiplier over `GF(2^320)` with the Rust's generator `1 + XY`.** `chain_count'` with
-the characteristic and the generator's order discharged:
-`Dsig.Piop.Twist.binExt_char2` and `Dsig.Spine.IntMulOrder.generator_hasOrder`. -/
-theorem chain_count_generator (P : Plan) (hP : P.OK) (seg : Nat → BitVec 64)
-    (basis : Nat → BinExt320) (mbit : Nat → Bool)
-    (hbad : ∃ g, g < P.G ∧ ∃ x, x < (P.grp g).count ∧ ¬ ((P.grp g).row x).Sat seg)
-    (S : List BinExt320) (hS : S.Nodup) (Pr : Strat BinExt320) :
-    ((tuples S (P.chain seg Dsig.Spine.IntMulOrder.generator basis mbit).N).filter
-        ((P.chain seg Dsig.Spine.IntMulOrder.generator basis mbit).accepts (P.finalOut seg mbit) Pr ())).length
+open Dsig.BinField (ChallengeField) in
+/-- **The multiplier over a challenge field with its generator** (`1 + XY` in `GF(2^320)`,
+`X^3 + Z` in `GF(2^192)`): `chain_count'` at `R = F.E`, `gen = F.generator`, rows meant in the
+field of `F.bits` bits, with the characteristic and the generator's order discharged by the
+field (`ChallengeField.char2`, `bits_pos`, `generator_hasOrder`). -/
+theorem chain_count_field (F : ChallengeField) (P : Plan) (hP : P.OK) (seg : Nat → BitVec 64)
+    (basis : Nat → F.E) (mbit : Nat → Bool)
+    (hbad : ∃ g, g < P.G ∧ ∃ x, x < (P.grp g).count ∧ ¬ ((P.grp g).row x).Sat F.bits seg)
+    (S : List F.E) (hS : S.Nodup) (Pr : Strat F.E) :
+    ((tuples S (P.chain seg F.generator basis mbit).N).filter
+        ((P.chain seg F.generator basis mbit).accepts (P.finalOut seg mbit) Pr ())).length
       ≤ errorNumerator P.n P.m P.mm P.kb P.G P.K P.D0 P.D1
-          * S.length ^ ((P.chain seg Dsig.Spine.IntMulOrder.generator basis mbit).N - 1) :=
-  P.chain_count' seg _ basis mbit Dsig.Piop.Twist.binExt_char2 Dsig.Spine.IntMulOrder.generator_hasOrder
-    hP hbad S hS Pr
+          * S.length ^ ((P.chain seg F.generator basis mbit).N - 1) :=
+  P.chain_count' seg _ basis mbit F.char2 F.bits_pos F.generator_hasOrder hP hbad S hS Pr
 
 end Dsig.Spine.IntMulSound

@@ -59,9 +59,10 @@ structure CurveCircuit where
   sums : List SumRow := []
   deriving Repr, Inhabited
 
-/-- Satisfaction: the slab circuit's, and every sum row. -/
+/-- Satisfaction: the slab circuit's, and every sum row's in the field of 320 bits
+(`Dsig.Curves.MulRow.Sat`). -/
 def CurveCircuit.Sat (c : CurveCircuit) (pubIo : List (BitVec 64)) (w : Nat → BitVec 64) : Prop :=
-  c.slab.Sat pubIo w ∧ ∀ r ∈ c.sums, r.Sat w
+  c.slab.Sat pubIo w ∧ ∀ r ∈ c.sums, r.Sat 320 w
 
 /-- `SLBC` v4 (`encodeSlbc4`), or plain `SLBC` without sum rows. -/
 def encodeCurveCircuit (c : CurveCircuit) : ByteArray := encodeSlbc4 c.slab c.sums
