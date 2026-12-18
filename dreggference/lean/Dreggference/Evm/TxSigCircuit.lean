@@ -15,7 +15,9 @@ import Dreggference.Evm.TxPlainCircuit
   limbs (word 9), the `e` the `sidecar` prover's statement links to;
 * the address of the published key `(Q_x, Q_y)` (words 7, 8): Keccak-256 of its 64 big-endian
   bytes, whose low 20 bytes are the published sender's (word 0);
-* low `s` (word 10 at most `n / 2`).
+* low `s` (word 10 at most `n / 2`);
+* `r` and the parity `v` as words 11 and 12, with no row: with the key, the digest and `s` they
+  are the integers the parity link ties to the sidecar's copy (`TxSigLink`).
 
 `signingHash_1559`: Jaune's `Transaction.signingHash` of such a transaction is Keccak-256 of
 `payload1559` of its fields (through `rlp_item_bytes`, `rlp_list`: Jaune's RLP encoder is
@@ -301,10 +303,12 @@ theorem linsVal_bigLins (w : Nat → BitVec 64) (x : Nat) (hx : x < 2 ^ 256) : l
 /-- The mask of bytes 4-7 of a 64-bit word. -/
 def hiMask : BitVec 64 := BitVec.allOnes 64 <<< 32
 
-/-- Public words: 0 sender, 1 target, 2 value, 3 fee cap, 4 priority fee, 5 nonce, 6 gas limit,
-7 and 8 the key's coordinates, 9 the signing hash (four limbs each; the sidecar's linked
-`Q_x ‖ Q_y ‖ e`), 10 `s`. -/
-def sigBody (S : SigShape) (pub : WVec 44) : SlabM Unit := do
+/-- Public words (four limbs each, least significant first): 0 sender, 1 target, 2 value, 3 fee
+cap, 4 priority fee, 5 nonce, 6 gas limit, 7 and 8 the key's coordinates, 9 the signing hash, 10
+`s`, 11 `r`, 12 the parity `v`. Words 7, 8, 9, 11, 10, 12 are the sidecar's linked integers
+`Q_x, Q_y, e, r, s, v` (`TxSigLink.sigVals`): the receiver computes the parity link's MACs from them,
+so the circuit spends no row on `r` and `v`. -/
+def sigBody (S : SigShape) (pub : WVec 52) : SlabM Unit := do
   let mN ← Sym.wordMsgW (Sym.chunk pub.words 5)
   fieldCheckW mN S.nonce
   let mP ← Sym.wordMsgW (Sym.chunk pub.words 4)
@@ -334,15 +338,15 @@ def sigBody (S : SigShape) (pub : WVec 44) : SlabM Unit := do
     ⟨(mS.getD 1 default).lin.xor (a.words.getD 1 default).lin, SlabLin.const hiMask, SlabLin.zero⟩]
   leW (Sym.chunk pub.words 10) (bigLins (secp256k1.curveOrder / 2))
 
-def sigM (S : SigShape) : SlabM (WVec 44) := do
-  let pub ← allocPubVec 44
+def sigM (S : SigShape) : SlabM (WVec 52) := do
+  let pub ← allocPubVec 52
   sigBody S pub
   return pub
 
 /-- The signing-hash and sender circuit of the shape `S`. -/
 def sigCircuit (S : SigShape) : SlabCircuit := SlabM.build (sigM S)
 
-theorem sigBody_noPub (S : SigShape) (pub : WVec 44) : Sym.NoPub (sigBody S pub) := by
+theorem sigBody_noPub (S : SigShape) (pub : WVec 52) : Sym.NoPub (sigBody S pub) := by
   unfold sigBody
   refine Sym.NoPub.bind (Sym.wordMsgW_noPub _) fun _ => ?_
   refine Sym.NoPub.bind (fieldCheckW_noPub _ _) fun _ => ?_
@@ -426,15 +430,15 @@ theorem run32_eval (w : Nat → BitVec 64) (ws : List Nat) (hl : ws.length = 4) 
   simp only [Seg.eval, List.drop_zero]
   rw [List.take_of_length_le (by rw [wordBytes_length, hl])]
 
-theorem sigBody_sound (w : Nat → BitVec 64) (S : SigShape) (hS : S.ok = true) (pub : WVec 44) :
+theorem sigBody_sound (w : Nat → BitVec 64) (S : SigShape) (hS : S.ok = true) (pub : WVec 52) :
     SlabSound w (sigBody S pub) (fun _ => SigOk S (pub.words.map (·.val w))) := by
   simp only [SigShape.ok, Bool.and_eq_true, decide_eq_true_eq] at hS
   obtain ⟨⟨⟨⟨⟨hN, hP⟩, hF⟩, hG⟩, hV⟩, hcid⟩ := hS
-  have hPl : pub.words.length = 44 := pub.len_eq
-  have hc : ∀ i, i < 11 → (Sym.chunk pub.words i).length = 4 := fun i hi => Sym.chunk_length _ _ (by omega)
+  have hPl : pub.words.length = 52 := pub.len_eq
+  have hc : ∀ i, i < 13 → (Sym.chunk pub.words i).length = 4 := fun i hi => Sym.chunk_length _ _ (by omega)
   have hv : ∀ i, linsVal w (Sym.chunk pub.words i) = Sym.pubNat (pub.words.map (·.val w)) i :=
     Sym.linsVal_chunk w _
-  have hu : ∀ i, i < 11 → u256Of ((Sym.chunk pub.words i).map (·.eval w)) =
+  have hu : ∀ i, i < 13 → u256Of ((Sym.chunk pub.words i).map (·.eval w)) =
       Nat.toU256 (Sym.pubNat (pub.words.map (·.val w)) i) := by
     intro i hi; rw [← hv, ← toU256_toNat (u256Of _), ← (holds_u256Of w _ (hc i hi)).2]
   unfold sigBody
@@ -542,13 +546,13 @@ theorem sigBody_sound (w : Nat → BitVec 64) (S : SigShape) (hS : S.ok = true) 
 theorem sigM_sound (w : Nat → BitVec 64) (S : SigShape) (hS : S.ok = true) :
     SlabSoundPub w (sigM S) (fun pub => pub.vals w) (fun pub => SigOk S (pub.words.map (·.val w))) := by
   unfold sigM
-  refine SlabSoundPub.then_priv (allocPubVec_pubSound w 44) ?_ (fun _ _ => ?_) ?_
+  refine SlabSoundPub.then_priv (allocPubVec_pubSound w 52) ?_ (fun _ _ => ?_) ?_
   · intro pub s
     exact (Sym.NoPub.bind (sigBody_noPub S pub) fun _ => Sym.NoPub.pure _) s
   · simp only [SlabM.run_bind, SlabM.run_pure]
   · intro pub _
     exact (sigBody_sound w S hS pub).step fun _ h =>
-      SlabSound.pure w pub (P := fun r : WVec 44 => SigOk S (r.words.map (·.val w))) h
+      SlabSound.pure w pub (P := fun r : WVec 52 => SigOk S (r.words.map (·.val w))) h
 
 /-- **What an accepted signature circuit says, on its public words.** -/
 theorem sig_proved (S : SigShape) (hS : S.ok = true) {pubIo : List (BitVec 64)} {w : Nat → BitVec 64}
