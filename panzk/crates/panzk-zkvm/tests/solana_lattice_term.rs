@@ -545,7 +545,9 @@ fn prove_bank_step(stem: &str, label: &str) {
 /// counts over their difference in runs. Under `DSIG_SLAB_TRACE=1` each verify prints its stages
 /// (`verify: plan`, `bind`, `word rows`, each `multiplier`, `shout`, `arx program`, `call`,
 /// `wiring`, `claim batch`, `bank fold`), and under `DSIG_PCS_TRACE=1` the opening's parts.
-/// `$SOLANA_STEP_STEM` picks the step (default `solana_bank_step`).
+/// `$SOLANA_STEP_STEM` picks the step (default `solana_bank_step`). `$SOLANA_STEP_WITNESS` names a
+/// file the witness words are written to (little-endian), for a test binary of an older commit
+/// that cannot run the step's run order to prove the same trace.
 #[test]
 #[ignore = "needs SOLANA_STEP_DIR holding the emitted bank step circuit"]
 fn bank_step_verify_timed() {
@@ -558,6 +560,9 @@ fn bank_step_verify_timed() {
     let io: Vec<u64> = circuit.pub_io_words().iter().map(|&i| witness[i]).collect();
     let digest: Vec<u8> = io[io.len() - 8..].iter().flat_map(|&x| (x as u32).to_be_bytes()).collect();
     assert_eq!(digest, frozen[..], "circuit output is Agave's frozen bank hash");
+    if let Ok(path) = std::env::var("SOLANA_STEP_WITNESS") {
+        std::fs::write(path, witness.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+    }
     let profile = BinZkProfile::Everyday80;
     let dest = dsig_binfield::Destination::Offchain;
     let saved = std::env::var("SOLANA_STEP_PROOF").ok();
