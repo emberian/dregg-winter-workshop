@@ -37,23 +37,25 @@ fn guard_msgs_lines(src: &str) -> Vec<&str> {
 
 fn line(m: &MeterPrices) -> String {
     let MeterPrices {
-        budget, crank, eq_setup, eq_parent, const_setup, const_chunk, weight_setup, weight_row,
-        weight_term, fold_setup, fold_op, slir_setup, slir_unit, slir_static, slir_tail, rot_setup,
+        budget, crank, eq_setup, eq_parent, eq_tile, const_setup, const_chunk, weight_setup,
+        weight_row, weight_term, weight_sparse_term, chi_cycle, chi_run, fold_setup, fold_op, slir_setup, slir_unit, slir_static, slir_tail, rot_setup,
         rot_term, rot_ref, rot_ref_count, rot_fill, rot_kernel, outer, shout, pub_inner,
-        inner_final, ring_switch, bf_sumcheck, bf_wfinal, tree0_leaves, tree0_merkle, inner_tree,
-        final_check,
+        inner_final, ring_switch, bf_sumcheck, bf_wfinal, tree0_leaves, tree0_merkle, final_check,
+        tree_setup, tree_fiber, tree_level,
     } = m;
     format!(
         "solmeter budget={budget} crank={crank} eqSetup={eq_setup} eqParent={eq_parent} \
-         constSetup={const_setup} constChunk={const_chunk} weightSetup={weight_setup} \
-         weightRow={weight_row} weightTerm={weight_term} foldSetup={fold_setup} foldOp={fold_op} \
+         eqTile={eq_tile} constSetup={const_setup} constChunk={const_chunk} \
+         weightSetup={weight_setup} weightRow={weight_row} weightTerm={weight_term} \
+         weightSparseTerm={weight_sparse_term} \
+         chiCycle={chi_cycle} chiRun={chi_run} foldSetup={fold_setup} foldOp={fold_op} \
          slirSetup={slir_setup} slirUnit={slir_unit} slirStatic={slir_static} slirTail={slir_tail} \
          rotSetup={rot_setup} rotTerm={rot_term} rotRef={rot_ref} rotRefCount={rot_ref_count} \
          rotFill={rot_fill} rotKernel={rot_kernel} \
          outer={outer} shout={shout} pubInner={pub_inner} innerFinal={inner_final} \
          ringSwitch={ring_switch} bfSumcheck={bf_sumcheck} bfWfinal={bf_wfinal} \
-         tree0Leaves={tree0_leaves} tree0Merkle={tree0_merkle} innerTree={inner_tree} \
-         finalCheck={final_check}"
+         tree0Leaves={tree0_leaves} tree0Merkle={tree0_merkle} finalCheck={final_check} \
+         treeSetup={tree_setup} treeFiber={tree_fiber} treeLevel={tree_level}"
     )
 }
 

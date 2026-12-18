@@ -21,16 +21,23 @@ pub struct MeterPrices {
     pub budget: u64,
     /// Every crank: instruction entry, the key's view, the stage's checks.
     pub crank: u64,
-    /// Start of an equality-table sub-step; each parent the table expands.
+    /// Start of an equality-table sub-step; each parent the table expands; the tile factors a
+    /// tiled table's first sub-step builds.
     pub eq_setup: u64,
     pub eq_parent: u64,
+    pub eq_tile: u64,
     /// Start of a constant-row sub-step; each chunk of [`CONST_UNIT`] constant work units.
     pub const_setup: u64,
     pub const_chunk: u64,
-    /// Start of a flat weight sub-step; each AND row, and each wiring term of the row.
+    /// Start of a flat weight sub-step; each AND row, and each wiring term of the row; each
+    /// five-row Keccak chi cycle, and the start of a run of them (with its closing output dot).
     pub weight_setup: u64,
     pub weight_row: u64,
     pub weight_term: u64,
+    /// Each wiring term of a compact stage's sparse word table, on top of `weight_term`.
+    pub weight_sparse_term: u64,
+    pub chi_cycle: u64,
+    pub chi_run: u64,
     /// Start of the weight fold; each non-empty shift bucket it folds.
     pub fold_setup: u64,
     pub fold_op: u64,
@@ -61,8 +68,12 @@ pub struct MeterPrices {
     pub bf_wfinal: u64,
     pub tree0_leaves: u64,
     pub tree0_merkle: u64,
-    pub inner_tree: u64,
     pub final_check: u64,
+    /// An inner-tree sub-step: its start, then per entry it opens a fiber's fold and a hash
+    /// for each level of the tree's height.
+    pub tree_setup: u64,
+    pub tree_fiber: u64,
+    pub tree_level: u64,
 }
 
 /// Constant work units (`const_sum_rows`' count) per metered constant chunk.
@@ -76,21 +87,25 @@ pub const METER: MeterPrices = MeterPrices {
     crank: 6_000,
     eq_setup: 8_000,
     eq_parent: 890,
+    eq_tile: 110_000,
     const_setup: 15_000,
-    const_chunk: 24_000,
-    weight_setup: 15_000,
-    weight_row: 2_450,
+    const_chunk: 29_000,
+    weight_setup: 20_000,
+    weight_row: 2_600,
     weight_term: 220,
+    weight_sparse_term: 800,
+    chi_cycle: 22_000,
+    chi_run: 40_000,
     fold_setup: 85_000,
-    fold_op: 16_000,
+    fold_op: 24_000,
     slir_setup: 20_000,
     slir_unit: 350,
     slir_static: 125,
     slir_tail: 300_000,
-    rot_setup: 110_000,
+    rot_setup: 80_000,
     rot_term: 160,
-    rot_ref: 1_700,
-    rot_ref_count: 24,
+    rot_ref: 2_000,
+    rot_ref_count: 30,
     rot_fill: 80_000,
     rot_kernel: 280_000,
     outer: 200_000,
@@ -100,10 +115,12 @@ pub const METER: MeterPrices = MeterPrices {
     ring_switch: 480_000,
     bf_sumcheck: 690_000,
     bf_wfinal: 800_000,
-    tree0_leaves: 870_000,
+    tree0_leaves: 800_000,
     tree0_merkle: 590_000,
-    inner_tree: 1_020_000,
     final_check: 300_000,
+    tree_setup: 15_000,
+    tree_fiber: 2_450,
+    tree_level: 300,
 };
 
 /// The meter of one crank. A fixed crank (`budget = None`) answers yes to every unit and stops
@@ -145,6 +162,14 @@ impl Units {
             None => true,
             Some(budget) => !self.started || self.spent.saturating_add(price) <= budget,
         }
+    }
+
+    /// Whether `price` fits, without charging it; a price that does not fit ends the crank.
+    #[inline(always)]
+    pub(crate) fn affords(&mut self, price: u64) -> bool {
+        let fits = self.fits(price);
+        self.out |= !fits;
+        fits
     }
 
     /// Charge work that has run or must run (a phase's closing step).

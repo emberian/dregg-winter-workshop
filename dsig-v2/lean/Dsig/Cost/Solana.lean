@@ -124,39 +124,46 @@ def costsOf (prices : Dsig.Cost.Circuit.Prices) (s : Dsig.Cost.Circuit.Shape) (o
 /-- Compute-unit prices of the verifier's counted crank meter, in the order of `dsig-solana-wire`
 `meter::MeterPrices`. `budget` is what a crank alone in its transaction passes; `crank` is charged
 to every crank; each metered sub-step pays its start (`*Setup`) and then its units: an
-equality-table parent, a chunk of 400 constant work units, a weight row and each of its wiring
-terms, a folded shift bucket, an `SLIR` work unit of a template-row run (`slirUnit`) or of a static
+equality-table parent (and a tiled table's tile factors), a chunk of 400 constant work units, a
+weight row and each of its wiring terms (more per term on a compact stage's sparse word table), a five-row Keccak chi cycle and the start of a run of
+them, a folded shift bucket, an `SLIR` work unit of a template-row run (`slirUnit`) or of a static
 block (`slirStatic`), a closing `SLIR` sub-step (`slirTail`); a block the rotation kernel contracts
 whole pays per term, per reference and per reference and instance, plus `rotFill` when its
-template and instance tables change and `rotKernel` when a run of rotation blocks starts. The
-rest price whole sub-steps.
+template and instance tables change and `rotKernel` when a run of rotation blocks starts. An inner
+tree pays its start and, per entry it opens, a fiber's fold and a hash per level of the tree's
+height. The rest price whole sub-steps.
 
 Calibrated on 2026-12-17 against each sub-step's consumed compute (the verifier's `meter-log`
 feature logs both) on a local Agave 4.5.0 validator with Devnet's feature set, cranking the banked
-D12 JoinSplit key (640,801 B) with the opening of `baf26878d` (98 queries); each price is at or
-above every measured sub-step it covers. `slirUnit` and `slirTail` (template-row runs and closing
-steps, which that key does not take) keep the `slbc.rs` estimate of about 350 CU a unit; `shout`
+D12 JoinSplit key (640,801 B) and the flat D12 JoinSplit key (2,820,996 B, whose rows include
+Keccak chi cycles) with the opening of `b430f32eb` (98 queries); each price is at or above every
+measured sub-step it covers. `slirUnit` and `slirTail` (template-row runs and closing
+steps, which those keys do not take) keep the `slbc.rs` estimate of about 350 CU a unit; `shout`
 is not measured and equals the budget, so a `ShoutRead` step runs only as a crank's first unit. -/
 structure MeterPrices where
   budget : Nat := 1250000
   crank : Nat := 6000
   eqSetup : Nat := 8000
   eqParent : Nat := 890
+  eqTile : Nat := 110000
   constSetup : Nat := 15000
-  constChunk : Nat := 24000
-  weightSetup : Nat := 15000
-  weightRow : Nat := 2450
+  constChunk : Nat := 29000
+  weightSetup : Nat := 20000
+  weightRow : Nat := 2600
   weightTerm : Nat := 220
+  weightSparseTerm : Nat := 800
+  chiCycle : Nat := 22000
+  chiRun : Nat := 40000
   foldSetup : Nat := 85000
-  foldOp : Nat := 16000
+  foldOp : Nat := 24000
   slirSetup : Nat := 20000
   slirUnit : Nat := 350
   slirStatic : Nat := 125
   slirTail : Nat := 300000
-  rotSetup : Nat := 110000
+  rotSetup : Nat := 80000
   rotTerm : Nat := 160
-  rotRef : Nat := 1700
-  rotRefCount : Nat := 24
+  rotRef : Nat := 2000
+  rotRefCount : Nat := 30
   rotFill : Nat := 80000
   rotKernel : Nat := 280000
   outer : Nat := 200000
@@ -166,10 +173,12 @@ structure MeterPrices where
   ringSwitch : Nat := 480000
   bfSumcheck : Nat := 690000
   bfWfinal : Nat := 800000
-  tree0Leaves : Nat := 870000
+  tree0Leaves : Nat := 800000
   tree0Merkle : Nat := 590000
-  innerTree : Nat := 1020000
   finalCheck : Nat := 300000
+  treeSetup : Nat := 15000
+  treeFiber : Nat := 2450
+  treeLevel : Nat := 300
   deriving Repr
 
 def meter : MeterPrices := {}
@@ -183,23 +192,27 @@ example : meter.budget * 10 ≤ txLimit * 9 := by decide
 /-- Every measured whole sub-step fits a crank's budget, so a crank that starts with it can also
 continue into it. -/
 example : [meter.outer, meter.pubInner, meter.innerFinal, meter.ringSwitch, meter.bfSumcheck,
-    meter.bfWfinal, meter.tree0Leaves, meter.tree0Merkle, meter.innerTree,
-    meter.finalCheck].all (fun p => meter.crank + p ≤ meter.budget) := by decide
+    meter.bfWfinal, meter.tree0Leaves, meter.tree0Merkle, meter.finalCheck,
+    -- the tallest inner tree of the Solana pool's opening: 98 queries, height 17
+    meter.treeSetup + 98 * (meter.treeFiber + meter.treeLevel * 17)].all
+    (fun p => meter.crank + p ≤ meter.budget) := by decide
 
 def MeterPrices.line (m : MeterPrices) : String :=
   s!"solmeter budget={m.budget} crank={m.crank} eqSetup={m.eqSetup} eqParent={m.eqParent} " ++
-  s!"constSetup={m.constSetup} constChunk={m.constChunk} weightSetup={m.weightSetup} " ++
-  s!"weightRow={m.weightRow} weightTerm={m.weightTerm} foldSetup={m.foldSetup} foldOp={m.foldOp} " ++
+  s!"eqTile={m.eqTile} constSetup={m.constSetup} constChunk={m.constChunk} " ++
+  s!"weightSetup={m.weightSetup} weightRow={m.weightRow} weightTerm={m.weightTerm} " ++
+  s!"weightSparseTerm={m.weightSparseTerm} " ++
+  s!"chiCycle={m.chiCycle} chiRun={m.chiRun} foldSetup={m.foldSetup} foldOp={m.foldOp} " ++
   s!"slirSetup={m.slirSetup} slirUnit={m.slirUnit} slirStatic={m.slirStatic} slirTail={m.slirTail} " ++
   s!"rotSetup={m.rotSetup} rotTerm={m.rotTerm} rotRef={m.rotRef} rotRefCount={m.rotRefCount} " ++
   s!"rotFill={m.rotFill} rotKernel={m.rotKernel} " ++
   s!"outer={m.outer} shout={m.shout} pubInner={m.pubInner} innerFinal={m.innerFinal} " ++
   s!"ringSwitch={m.ringSwitch} bfSumcheck={m.bfSumcheck} bfWfinal={m.bfWfinal} " ++
-  s!"tree0Leaves={m.tree0Leaves} tree0Merkle={m.tree0Merkle} innerTree={m.innerTree} " ++
-  s!"finalCheck={m.finalCheck}"
+  s!"tree0Leaves={m.tree0Leaves} tree0Merkle={m.tree0Merkle} finalCheck={m.finalCheck} " ++
+  s!"treeSetup={m.treeSetup} treeFiber={m.treeFiber} treeLevel={m.treeLevel}"
 
 /--
-info: solmeter budget=1250000 crank=6000 eqSetup=8000 eqParent=890 constSetup=15000 constChunk=24000 weightSetup=15000 weightRow=2450 weightTerm=220 foldSetup=85000 foldOp=16000 slirSetup=20000 slirUnit=350 slirStatic=125 slirTail=300000 rotSetup=110000 rotTerm=160 rotRef=1700 rotRefCount=24 rotFill=80000 rotKernel=280000 outer=200000 shout=1250000 pubInner=255000 innerFinal=90000 ringSwitch=480000 bfSumcheck=690000 bfWfinal=800000 tree0Leaves=870000 tree0Merkle=590000 innerTree=1020000 finalCheck=300000
+info: solmeter budget=1250000 crank=6000 eqSetup=8000 eqParent=890 eqTile=110000 constSetup=15000 constChunk=29000 weightSetup=20000 weightRow=2600 weightTerm=220 weightSparseTerm=800 chiCycle=22000 chiRun=40000 foldSetup=85000 foldOp=24000 slirSetup=20000 slirUnit=350 slirStatic=125 slirTail=300000 rotSetup=80000 rotTerm=160 rotRef=2000 rotRefCount=30 rotFill=80000 rotKernel=280000 outer=200000 shout=1250000 pubInner=255000 innerFinal=90000 ringSwitch=480000 bfSumcheck=690000 bfWfinal=800000 tree0Leaves=800000 tree0Merkle=590000 finalCheck=300000 treeSetup=15000 treeFiber=2450 treeLevel=300
 -/
 #guard_msgs in
 #eval IO.println meter.line
