@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: Apache-2.0 OR MIT
-import Solana.SlotReceipt
+import Solana.SlotReceive
 
 /-!
 # `slot-receive`: the receiver of a slot's receipt, compiled
