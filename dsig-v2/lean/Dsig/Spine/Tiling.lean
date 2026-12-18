@@ -148,14 +148,6 @@ theorem mle_one_fn : ∀ (z : List R), mle z (fun _ => (one : R)) = one
     simp only [mle, mle_one_fn z]
     field_alg
 
-theorem mle_sub_fn : ∀ (ρ : List R) (f g : List Bool → R),
-    mle ρ (fun bs => sub (f bs) (g bs)) = sub (mle ρ f) (mle ρ g)
-  | [], _, _ => rfl
-  | _ :: ρ, f, g => by
-    simp only [mle, mle_sub_fn ρ (fun bs => f (false :: bs)) (fun bs => g (false :: bs)),
-      mle_sub_fn ρ (fun bs => f (true :: bs)) (fun bs => g (true :: bs))]
-    field_alg
-
 theorem mle_mul_right_fn (c : R) (ρ : List R) (f : List Bool → R) :
     mle ρ (fun bs => mul (f bs) c) = mul (mle ρ f) c := by
   rw [mle_congr_len ρ _ (fun bs => mul c (f bs)) (fun _ _ => LawfulCommRing.mul_comm _ _), mle_mul_left_fn,
