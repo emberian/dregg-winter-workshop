@@ -18,5 +18,9 @@ dsig-slab = { path = "../dsig-slab" }
 dsig-whir = { path = "../dsig-whir" }
 dsig-ring-switch = { path = "../dsig-ring-switch" }
 
+[dev-dependencies]
+# The epoch's rank map and a captured certificate's bitmap for the qAx certificate benchmark.
+dsig-sidecar = { path = "../dsig-sidecar" }
+
 [lints]
 workspace = true

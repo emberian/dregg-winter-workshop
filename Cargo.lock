@@ -2275,6 +2275,7 @@ dependencies = [
  "dsig-keccak-gkr",
  "dsig-piop",
  "dsig-ring-switch",
+ "dsig-sidecar",
  "dsig-slab",
  "dsig-whir",
 ]
