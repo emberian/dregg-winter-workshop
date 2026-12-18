@@ -94,13 +94,13 @@ theorem wordEval_eq (h2 : Char2 F) (K : Key) (x : WPt F) (v : F × F × F)
   · cases h
 
 /-- The receiver's evaluation of a plan's key: from the library and the instances. -/
-def planEval {T : Type} (lib : T → Option Tmpl) (insts : List (Inst T)) (x : WPt F) :
-    Option (F × F × F) :=
-  (planKey lib insts).bind fun K => wordEval K x
+def planEval {T : Type} (lib : T → Option Tmpl) (insts : List (Inst T)) (x : WPt F)
+    (lay : Layout := .exact) : Option (F × F × F) :=
+  (planKey lib insts lay).bind fun K => wordEval K x
 
-theorem planEval_hw (h2 : Char2 F) {T : Type} (lib : T → Option Tmpl) (insts : List (Inst T))
-    (x : WPt F) (v : F × F × F) (h : planEval lib insts x = some v) :
-    ∃ K, planKey lib insts = some K ∧ wordWiring K x = v := by
+theorem planEval_hw (h2 : Char2 F) {T : Type} {lay : Layout} (lib : T → Option Tmpl)
+    (insts : List (Inst T)) (x : WPt F) (v : F × F × F) (h : planEval lib insts x lay = some v) :
+    ∃ K, planKey lib insts lay = some K ∧ wordWiring K x = v := by
   unfold planEval at h
   obtain ⟨K, hK, hv⟩ := Option.bind_eq_some_iff.1 h
   exact ⟨K, hK, wordEval_eq h2 K x v hv⟩
@@ -113,19 +113,19 @@ with the key entering through its word-row values (the verifier of `dsig_slab::s
 receiver's evaluation and check. -/
 theorem plan_received_words (h2 : Char2 F) {State : Type} {Leads : State → State → Prop}
     {R : Rels} {I : Iface State} {T : Type} {lib : T → Option Tmpl}
-    {tier : Tier Leads I T (libRel R lib)}
+    {tier : Tier Leads I T (libRel R lib)} {lay : Layout}
     (refl : ∀ s, Leads s s) (trans : ∀ s₁ s₂ s₃, Leads s₁ s₂ → Leads s₂ s₃ → Leads s₁ s₃)
     {Proof : Type} {Bad : Prop} {point : List Word → Proof → WPt F}
     {check : List Word → Proof → F × F × F → Prop}
     (sound : ∀ K pub π, check pub π (wordWiring K (point pub π)) → Bad ∨ K.proves R pub)
     {c : I.A × List tier.Region} {pub : List Word} {π : Proof} {v : F × F × F}
-    (hval : ((tier.expand c.1 0 c.2).bind fun r => planEval lib r.2 (point pub π)) = some v)
+    (hval : ((tier.expand c.1 0 c.2).bind fun r => planEval lib r.2 (point pub π) lay) = some v)
     (hcheck : check pub π v) :
     Bad ∨ ∀ s, (∀ W, I.Desc c.1 W s) →
       ∃ a' insts W s', tier.expand c.1 0 c.2 = some (a', insts) ∧ Leads s s' ∧ I.Desc a' W s' ∧
         ∀ k (hk : k < insts.length), (insts[k]).Ok (libRel R lib) W k := by
-  refine plan_received refl trans sound (weight := fun c x =>
-    (tier.expand c.1 0 c.2).bind fun r => planEval lib r.2 x) ?_ hval hcheck
+  refine plan_received (lay := lay) refl trans sound (weight := fun c x =>
+    (tier.expand c.1 0 c.2).bind fun r => planEval lib r.2 x lay) ?_ hval hcheck
   intro c x v hv
   obtain ⟨r, hr, hv⟩ := Option.bind_eq_some_iff.1 hv
   obtain ⟨K, hK, hw⟩ := planEval_hw h2 lib r.2 x v hv
@@ -294,8 +294,8 @@ theorem posOf_isSome {α : Type} [DecidableEq α] (x : α) (l : List α) :
     simp [he ▸ List.getElem_mem hl]
 
 /-- A group block takes one strided sum per word of the template's slot. -/
-theorem groupBlock_sums (g : Tmpl × List Nat × Nat) :
-    blockSums (blockOf (groupBlock g)) = g.1.free.length := by
+theorem groupBlock_sums (lay : Layout) (g : Tmpl × List Nat × Nat) :
+    blockSums (blockOf (groupBlock lay g)) = g.1.free.length := by
   simp only [blockSums, blockOf, groupBlock, List.filter_map, List.length_map]
   generalize hF : g.1.free = fr
   have hfr : fr = (List.range g.1.key.base.numWords).filter fun x => !g.1.ins.contains x := by
@@ -356,12 +356,12 @@ template, `SlabPlan.parts_groups`); one term per constant of the pool; and per i
 of its template's rows that read an input port, one term per pin, and the projection terms of its
 template's multiplication rows. Its strided instance sums: one per slot word of each template
 that has rows reading only its slot. -/
-theorem planKey_evalCount {T : Type} {lib : T → Option Tmpl} {insts : List (Inst T)}
-    {L : List (Tmpl × List Nat × Nat)} {ss : List SlabPlan.Slot} (h : planParts lib insts = some (L, ss)) :
-    (keyOf (constPool insts) L ss).base.wordSys.evalTerms =
+theorem planKey_evalCount {T : Type} {lib : T → Option Tmpl} {insts : List (Inst T)} {lay : Layout}
+    {L : List (Tmpl × List Nat × Nat)} {ss : List SlabPlan.Slot} (h : planParts lib insts lay = some (L, ss)) :
+    (keyOf lay (constPool insts) L ss).base.wordSys.evalTerms =
       (L.map fun g => rowsTerms g.1.pureRows).sum + (constPool insts).length +
         (ss.map fun s => rowsTerms s.tm.portRows + s.rows.length + mulProj s.tm).sum ∧
-    (keyOf (constPool insts) L ss).base.wordSys.evalSums =
+    (keyOf lay (constPool insts) L ss).base.wordSys.evalSums =
       ((L.filter fun g => !g.1.pureRows.isEmpty).map fun g => g.1.free.length).sum := by
   have P := parts_ok h
   obtain ⟨_, hne⟩ := parts_groups h
@@ -374,16 +374,16 @@ theorem planKey_evalCount {T : Type} {lib : T → Option Tmpl} {insts : List (In
     rw [hr]
     simp only [rowsTerms, List.map_map, Function.comp_def, rowTerms_eqConst, List.length_map]
     exact sum_one_map _
-  have hreads : (keyOf (constPool insts) L ss).base.allShoutReads = [] := by
+  have hreads : (keyOf lay (constPool insts) L ss).base.allShoutReads = [] := by
     simp [keyOf, SlabCircuit.allShoutReads, UniformRowBlock.unrollReads, groupBlock]
     intro _ _ _ _ _ he _ _
     subst he
     rfl
   have hblocks : ∀ (c : Block → Nat),
-      ((keyOf (constPool insts) L ss).base.wordSys.blocks.map fun B =>
+      ((keyOf lay (constPool insts) L ss).base.wordSys.blocks.map fun B =>
         if B.count = 0 ∨ B.rows = [] then 0 else c B).sum =
-      ((L.filter fun g => (groupBlock g).count != 0 && !(groupBlock g).templateAndRows.isEmpty).map
-        fun g => c (blockOf (groupBlock g))).sum := by
+      ((L.filter fun g => (groupBlock lay g).count != 0 && !(groupBlock lay g).templateAndRows.isEmpty).map
+        fun g => c (blockOf (groupBlock lay g))).sum := by
     intro c
     simp only [SlabCircuit.wordSys, keyOf, List.map_map, List.filter_map]
     apply congrArg List.sum
@@ -393,12 +393,12 @@ theorem planKey_evalCount {T : Type} {lib : T → Option Tmpl} {insts : List (In
     simp only [Function.comp, Bool.and_eq_true, bne_iff_ne, ne_eq, Bool.not_eq_true',
       List.isEmpty_eq_false_iff] at hp
     simp [blockOf, hp.1, hp.2]
-  have hkeep : ∀ g ∈ L, ((groupBlock g).count != 0 && !(groupBlock g).templateAndRows.isEmpty) =
+  have hkeep : ∀ g ∈ L, ((groupBlock lay g).count != 0 && !(groupBlock lay g).templateAndRows.isEmpty) =
       !g.1.pureRows.isEmpty := by
     intro g hg
     have : g.2.1.length ≠ 0 := by simpa using hne g hg
     simp [groupBlock, this]
-  have hA : rowsTerms (keyOf (constPool insts) L ss).base.andRows = (constPool insts).length +
+  have hA : rowsTerms (keyOf lay (constPool insts) L ss).base.andRows = (constPool insts).length +
       (ss.map fun s => rowsTerms s.tm.portRows + s.rows.length).sum := by
     simp only [keyOf]
     rw [rowsTerms_append, rowsTerms_pool]
@@ -410,7 +410,7 @@ theorem planKey_evalCount {T : Type} {lib : T → Option Tmpl} {insts : List (In
     intro s hs
     rw [← rowsTerms, rowsTerms_append, rowsTerms_ren, hpins s hs]
     rfl
-  have hM : (((keyOf (constPool insts) L ss).base.mulRows.flatMap
+  have hM : (((keyOf lay (constPool insts) L ss).base.mulRows.flatMap
       fun m => [m.lhs, m.rhs, m.lo, m.hi]).map projCost).sum = (ss.map fun s => mulProj s.tm).sum := by
     simp only [keyOf]
     rw [sum_flatMap, sum_flatMap]
@@ -438,14 +438,14 @@ theorem planKey_evalCount {T : Type} {lib : T → Option Tmpl} {insts : List (In
       rw [hkeep g hg] at hq
       simp only [Bool.not_eq_false', List.isEmpty_iff] at hq
       simp [blockOf, blockTerms, groupBlock, hq])]
-    have hB : (L.map fun g => blockTerms (blockOf (groupBlock g))) =
+    have hB : (L.map fun g => blockTerms (blockOf (groupBlock lay g))) =
         L.map fun g => rowsTerms g.1.pureRows := by
       apply List.map_congr_left
       intro g _
       simp [blockTerms, blockOf, groupBlock, rowsTerms, Function.comp_def, nTerms_rowOf]
-    have hF : ((keyOf (constPool insts) L ss).base.wordSys.flat.map rowN).sum =
-        rowsTerms (keyOf (constPool insts) L ss).base.andRows +
-          (((keyOf (constPool insts) L ss).base.mulRows.flatMap
+    have hF : ((keyOf lay (constPool insts) L ss).base.wordSys.flat.map rowN).sum =
+        rowsTerms (keyOf lay (constPool insts) L ss).base.andRows +
+          (((keyOf lay (constPool insts) L ss).base.mulRows.flatMap
             fun m => [m.lhs, m.rhs, m.lo, m.hi]).map projCost).sum := by
       simp only [SlabCircuit.wordSys, hreads, List.flatMap_nil, List.append_nil, List.map_append,
         List.sum_append, fold_cost, List.map_nil, List.sum_nil, Nat.zero_add]
@@ -457,7 +457,7 @@ theorem planKey_evalCount {T : Type} {lib : T → Option Tmpl} {insts : List (In
     apply congrArg List.sum
     apply List.map_congr_left
     intro g _
-    exact groupBlock_sums g
+    exact groupBlock_sums lay g
 
 end Count
 
@@ -491,6 +491,13 @@ example : (planParts lib insts).map (fun p =>
       (p.2.map fun s => rowsTerms s.tm.portRows + s.rows.length + mulProj s.tm).sum,
      ((p.1.filter fun g => !g.1.pureRows.isEmpty).map fun g => g.1.free.length).sum)) =
     some (9, 2) := by decide
+
+/-- Under `Layout.pow2` the slot of two words keeps stride 2 and the group starts at word 2, the
+first multiple of 2 after the pool's one word: eight words, against seven laid out exactly. --/
+example : (planKey lib insts .pow2).map (fun K => (K.base.numWords, K.base.blocks.map (·.refs))) =
+    some (8, [[.index, .affine 2 2, .affine 3 2]]) := by decide
+example : (planKey lib insts).map (fun K => (K.base.numWords, K.base.blocks.map (·.refs))) =
+    some (7, [[.index, .affine 1 2, .affine 2 2]]) := by decide
 
 end Example
 
