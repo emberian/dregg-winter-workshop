@@ -97,9 +97,8 @@ the case with no digest at all: the claim names the code and the node computes t
 ## A block of members, and a registry known by its root
 
 One proof may cover many circuits (a block's templates), each run in lanes. `Canon.sum` and
-`Canon.lanes` build the block's rewriting from its templates', `lanes_weight` gives a member's
-wiring value from its template's, and `planned_block` is what a node establishes of every member
-when it computes each value from the member's code. A receiver that keeps no registry keeps its
+`Canon.lanes` build the block's rewriting from its templates', and `planned_block` is what a node
+establishes of every member when it computes each member's wiring value from the member's code. A receiver that keeps no registry keeps its
 root (`Registry.root`): the root moves only by an entry being added, `follow_reaches` is what
 following a list of proved moves establishes, and `root_accepts` what a claim shown under the
 root then means.
@@ -569,11 +568,19 @@ Three ways a node comes by the value, one definition of acceptance:
   structure varies with the instance (a Solana bank's: the code is a few numbers per account
   change, the key megabytes), because there the code is the whole of what varies.
 * the digest is a commitment and the evidence an opening at the point (`committed_child` with
-  `binding` the commitment's evaluation binding). An evaluator reads a key's words as loop
-  bounds and indices (`PanZk.Zkvm.KeyWeight`), which committed field values cannot be, so this
-  reading applies only to a family of keys with one public structure whose constants alone
-  differ: the structure is evaluated by the node, the constants are committed and opened. It is
-  not a way to hide a key's structure from the node.
+  `binding` the commitment's evaluation binding). An evaluator that reads a key's words as loop
+  bounds and indices (`PanZk.Zkvm.KeyWeight`, the compiled `Dsig.Verifier.WordRowsC`) cannot run
+  on committed values. What can be committed is the key's entry list: the word-row value is the
+  multilinear extension of the sparse matrix of `Key.wordEntries`
+  (`Dsig.Verifier.WordRowsSpec.WordSys.weight_eq_mle`), so a commitment to the entries' columns
+  (row, side, word, shift) determines it, and the evidence is a sum over the entries whose three
+  factors are read at the committed indices, ending in one opening. Only the entry count and the
+  variable counts stay public. Measured on a 64,202-entry key
+  (`dsig-slab/tests/key_table_cost.rs`): the table's own opening is 194 KB; several hundred keys
+  in ONE commitment open with one claim in 0.5 MB, but as separate commitments cost 97.5 KB
+  each; and reading the three factors with the lookup the crate has costs thirty times the proof
+  the key is for. So this reading waits on a lookup into tables the verifier evaluates, at about
+  the cost of one sum-check term per read.
 
 Who discharges the hypotheses: `sound` is the proof system's soundness with the key entering as
 this one value (for slab circuits, the verifier of `dsig_slab::slab_circuit`; for cycle nodes,
@@ -710,16 +717,21 @@ block's key is one value per distinct template and, per member, the count.
   `Canon`.
 * `Canon.lanes rep inst hrep` is the rewriting whose code is a template's code and a count: its
   key is `rep` of the template's key, and its specification says every lane's public words
-  (`inst`) satisfy the template's specification. `lanes_weight`: a node computes such a key's
-  value from the template's value, when `rep`'s value is a function `lift` of the template's value
-  at the point `low`.
+  (`inst`) satisfy the template's specification.
 * `planned_block` is `planned_child` for a list of members under one proof: every member's
   specification holds of its public words.
 
 Who discharges `Canon.lanes`'s `hrep`: the theorem of the repetition used
-(`Dreggference.Evm.TmplBlock.tmpl_sat` for `tmplCircuit` of a flat template). Who discharges
-`lanes_weight`'s `hlane`: the verifier's evaluator for uniform blocks (the strided sum of
-`Dsig.Verifier.WiringSums.strideSum`: its cost does not depend on the count). -/
+(`Dreggference.Evm.TmplBlock.tmplKey_sat` for `tmplKey` of a flat template).
+
+What a member in lanes costs the node: a key's word-row value is a sum over its entries
+(`Dsig.Verifier.WordRowsSpec`: `Key.wordEntries`, `Key.wordWeight`), and the entries of `n`
+instances of a template are summed in closed form, one strided sum per template term whatever
+the stride and the count (`Dsig.Verifier.WordRowsBlocks.block_eq`, `WordSys.weight_eq_items`). So
+the node's work for a member is the size of its template, and for a block the size of its
+distinct templates. The value of `n` lanes is not a function of the template's one value unless
+the lanes' word stride is a power of two, so no lemma here derives one from the other: `hw` of
+`planned_block` is discharged for the lane key itself. -/
 
 /-- Two rewritings side by side. -/
 def Canon.sum {R : Rels} {A B : Type} (CA : Canon R A) (CB : Canon R B) : Canon R (A ⊕ B) where
@@ -749,27 +761,6 @@ def Canon.lanes {R : Rels} {Code : Type} (C : Canon R Code) (rep : Key → Nat �
     rw [hk] at h
     cases h
     exact C.sound cn.1 k hk _ (hrep k cn.2 pub hp r hr)
-
-/-- **A member's value from its template's value.** If the node's `weight` gives the wiring value
-of a template's key, then `lift n x` of the template's value at `low n x` is the wiring value of
-the key of `n` lanes of it. Who discharges `hw`: as in `planned_child`, for the template. -/
-theorem lanes_weight {R : Rels} {Code Pt Val : Type} {C : Canon R Code} {rep : Key → Nat → Key}
-    {inst : Key → Nat → List Word → List Word}
-    {hrep : ∀ k n pub, (rep k n).proves R pub → ∀ r, r < n → k.proves R (inst k r pub)}
-    {wiring : Key → Pt → Val} {weight : Code → Pt → Option Val}
-    (hw : ∀ c x v, weight c x = some v → ∃ k, C.key c = some k ∧ wiring k x = v)
-    (lift : Nat → Pt → Val → Val) (low : Nat → Pt → Pt)
-    (hlane : ∀ k n x, wiring (rep k n) x = lift n x (wiring k (low n x))) :
-    ∀ (cn : Code × Nat) x v, (weight cn.1 (low cn.2 x)).map (lift cn.2 x) = some v →
-      ∃ k, (C.lanes rep inst hrep).key cn = some k ∧ wiring k x = v := by
-  intro cn x v h
-  cases hv : weight cn.1 (low cn.2 x) with
-  | none => simp [hv] at h
-  | some v₀ =>
-    obtain ⟨k, hk, e⟩ := hw cn.1 _ v₀ hv
-    refine ⟨rep k cn.2, by simp [Canon.lanes, hk], ?_⟩
-    rw [hlane, e]
-    simpa [hv] using h
 
 /-- The keys of a list of planned members: one per member, with its wiring value at the member's
 point. -/
@@ -805,9 +796,9 @@ list of members, each a code and its public words. The node computes each member
 at that member's point from its code, runs the rest of the batch verification with the values,
 and every member's specification then holds of its public words. Who discharges the hypotheses:
 `sound` is the batch proof system's soundness with each member's key entering as one value (the
-verifier of `dsig_slab::slab_circuit::verify_slab_circuit_batch`); `hw` as in `planned_child`
-(`lanes_weight` for a member in lanes); `hlen`, `hval` and `hcheck` are the node's computation
-and check. -/
+verifier of `dsig_slab::slab_circuit::verify_slab_circuit_batch`); `hw` as in `planned_child`,
+for each member's key (a template in lanes included); `hlen`, `hval` and `hcheck` are the node's
+computation and check. -/
 theorem planned_block {R : Rels} {Code : Type} {C : Canon R Code} {Proof Pt Val : Type} {Bad : Prop}
     {wiring : Key → Pt → Val} {points : List (List Word) → Proof → List Pt}
     {check : List (List Word) → Proof → List Val → Prop}
