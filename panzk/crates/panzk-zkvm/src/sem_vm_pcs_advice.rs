@@ -1,6 +1,6 @@
 //! Production witness advice for a receiver-registered uniform PCS opening book.
 use super::*;
-use dsig_binfield::merkle::{DigestWidth, bin_hash_node, hash_leaf_ext, hash_leaf_gf64};
+use dsig_binfield::merkle::{DigestWidth, bin_hash_field_leaf, bin_hash_node};
 use dsig_binfield::pcs::{dual_x_frob_tables, dual_y_frob_tables, final_codeword, powers_alpha, OpenedFibers, OpeningEncoding, RingFrobCoeffs, Subspaces};
 #[cfg(test)]
 use dsig_binfield::pcs::TreeOpening;
@@ -60,7 +60,8 @@ fn unhex(s: &str) -> Vec<u8> {
     (0..s.len() / 2).map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap()).collect()
 }
 
-/// A known-answer case: protocol label, descriptor words (as LE bytes), 48-byte root, claims
+/// A known-answer case: protocol label, descriptor words (as LE bytes), the root at the
+/// descriptor's digest width (`BinPcsParams::digest_width`, 32 or 48 bytes), claims
 /// `(z, v)` as bytes, proof bytes; and, for an opening inside a longer proof (`Binding::InProof`),
 /// the aligned 25-word `DuplexState` it resumes from instead of a fresh transcript on `proto`.
 #[derive(Clone)]
@@ -71,6 +72,16 @@ pub(super) struct Kat {
     pub(super) claims: Vec<(Vec<u8>, Vec<u8>)>,
     pub(super) proof: Vec<u8>,
     pub(super) bound_state: Option<[u64; 25]>,
+}
+
+#[cfg(test)]
+impl Kat {
+    /// The root as a [`BinDigest`]: its bytes, zero past its width.
+    pub(super) fn root_digest(&self) -> BinDigest {
+        let mut d = [0; BIN_DIGEST_BYTES];
+        d[..self.root.len()].copy_from_slice(&self.root);
+        d
+    }
 }
 
 #[cfg(test)]
@@ -220,7 +231,9 @@ pub(super) fn replay(k: &Kat, params: &BinPcsParams) -> (ReplayOut, Vec<Vec<u64>
 }
 
 fn replay_impl(k: &Kat, params: &BinPcsParams) -> (ReplayOut, Vec<Vec<u64>>) {
-    let pf = BinPcsProof::from_bytes(&k.proof, params.digest_width()).expect("a proof");
+    let width = params.digest_width();
+    let pf = BinPcsProof::from_bytes(&k.proof, width).expect("a proof");
+    assert_eq!(k.root.len(), width.bytes(), "the root takes the parameters' digest width");
     let mut d = match k.bound_state {
         Some(st) => WordDuplex::from_aligned(st),
         None => WordDuplex::new(&k.proto),
@@ -251,7 +264,7 @@ fn replay_impl(k: &Kat, params: &BinPcsParams) -> (ReplayOut, Vec<Vec<u64>>) {
             i += 1;
         }
         if s + 1 < params.fold_schedule.len() {
-            d.absorb_le_bytes(&pf.inner_roots[s]);
+            d.absorb_le_bytes(&pf.inner_roots[s][..width.bytes()]);
         }
     }
     d.absorb_exts(&pf.final_coeffs);
@@ -386,16 +399,16 @@ fn kat_of(
     Kat {
         proto,
         desc: p.descriptor_words().into_iter().flat_map(u64::to_le_bytes).collect(),
-        root: root.to_vec(),
+        root: root[..p.digest_width().bytes()].to_vec(),
         claims: claims.iter().map(|(z, v)| (z.iter().flat_map(|e| e.to_bytes()).collect(), v.to_bytes().to_vec())).collect(),
         proof: proof.to_bytes(),
         bound_state,
     }
 }
 
-/// The `sem_vm` proof of `recursive_tree` depth `depth`, and the `BinPcs` opening inside it under
-/// `encoding` with its aligned 25-word `DuplexState` (`SemVmProgram::binpcs_opening_input`).
-fn dwords(d: &BinDigest) -> [u64; 6] {
+/// A digest's three-cell slot in the arena: its words, zero from its width on (a [`BinDigest`] is
+/// zero past its width). The program reads the first `dw` (`SemVmQueryPhase.dCells`).
+fn slot(d: &BinDigest) -> [u64; 6] {
     core::array::from_fn(|i| u64::from_le_bytes(d[8 * i..8 * i + 8].try_into().unwrap()))
 }
 
@@ -404,7 +417,7 @@ fn ext_of(w: &[u64]) -> BinExt {
 }
 
 /// The addressed merged climb in the program's queue order.
-fn queue_climb(tree: u64, h: usize, leaves: &[(u64, BinDigest)], sibs: &[BinDigest]) -> (Vec<(u64, BinDigest)>, bool) {
+fn queue_climb(width: DigestWidth, tree: u64, h: usize, leaves: &[(u64, BinDigest)], sibs: &[BinDigest]) -> (Vec<(u64, BinDigest)>, bool) {
     let mut q: Vec<(u64, BinDigest)> = leaves.iter().map(|&(i, d)| ((1u64 << h) + i, d)).collect();
     let (mut hp, mut sp) = (0, 0);
     while hp < q.len() {
@@ -415,12 +428,12 @@ fn queue_climb(tree: u64, h: usize, leaves: &[(u64, BinDigest)], sibs: &[BinDige
         let index = parent - (1u64 << depth_from_root);
         let node = if hp + 1 < q.len() && q[hp + 1].0 == n ^ 1 {
             hp += 2;
-            bin_hash_node(DigestWidth::W48, tree, level, index, &d, &q[hp - 1].1)
+            bin_hash_node(width, tree, level, index, &d, &q[hp - 1].1)
         } else {
             let Some(s) = sibs.get(sp) else { break };
             sp += 1;
             hp += 1;
-            if n % 2 == 0 { bin_hash_node(DigestWidth::W48, tree, level, index, &d, s) } else { bin_hash_node(DigestWidth::W48, tree, level, index, s, &d) }
+            if n % 2 == 0 { bin_hash_node(width, tree, level, index, &d, s) } else { bin_hash_node(width, tree, level, index, s, &d) }
         };
         q.push((parent, node));
         if parent == 1 {
@@ -431,8 +444,9 @@ fn queue_climb(tree: u64, h: usize, leaves: &[(u64, BinDigest)], sibs: &[BinDige
 }
 
 /// Build the `2^(c + 1)`-slot addressed canopy heap (`heap[2^c + i] = canopy[i]`, `heap[1] = root`,
-/// `heap[node] = bin_hash_node(DigestWidth::W48, tree, h - depth, idx, heap[2*node], heap[2*node+1])`).
-fn build_canopy_heap(tree: u64, h: usize, c: usize, canopy: &[BinDigest]) -> Vec<[u64; 6]> {
+/// `heap[node] = bin_hash_node(width, tree, h - depth, idx, heap[2*node], heap[2*node+1])`), each
+/// node in its six-word slot.
+fn build_canopy_heap(width: DigestWidth, tree: u64, h: usize, c: usize, canopy: &[BinDigest]) -> Vec<[u64; 6]> {
     let mut heap = vec![[0u8; BIN_DIGEST_BYTES]; 1usize << (c + 1)];
     let base = 1usize << c;
     let take = canopy.len().min(base);
@@ -442,10 +456,10 @@ fn build_canopy_heap(tree: u64, h: usize, c: usize, canopy: &[BinDigest]) -> Vec
         let start = 1usize << d;
         for idx in 0..start {
             let node = start + idx;
-            heap[node] = bin_hash_node(DigestWidth::W48, tree, lvl, idx as u64, &heap[2 * node], &heap[2 * node + 1]);
+            heap[node] = bin_hash_node(width, tree, lvl, idx as u64, &heap[2 * node], &heap[2 * node + 1]);
         }
     }
-    heap.iter().map(dwords).collect()
+    heap.iter().map(slot).collect()
 }
 
 /// One stage's advice (covers both `Merged` and `CanopyPaths`).
@@ -470,6 +484,8 @@ struct Advice {
     field: Vec<[u64; 5]>,
     stmt: [u64; 4],
     sponge: Option<[u64; 25]>,
+    /// The bound root's slot: the root's words, then (when the caller knows the parent's
+    /// absorbed stream) the words after it up to five (`TransparentOpening.rootOffs`), zero past.
     bound_root: Option<[u64; 6]>,
     bound_claims: Vec<u64>,
 }
@@ -492,7 +508,7 @@ fn bound_claims_cell(qp: &QpPlan) -> usize {
 
 /// `SemVmQueryPhase.stmtDigest`: TurboSHAKE256 (domain `0x2E`, 32 bytes) of the 32-byte
 /// `paramsDigest` (`0x2D` hash of `k.desc`), the aligned 25-word starting state (for `.bound`
-/// openings), the 48-byte (6-word) root with no zero padding, and each claim's `(z, v)` bytes.
+/// openings), the root's `dw` words (`8 dw` bytes, no padding), and each claim's `(z, v)` bytes.
 fn stmt_digest(k: &Kat) -> [u64; 4] {
     let mut pd = [0u8; 32];
     dsig_field::keccak::turboshake256(&k.desc, DOMAIN_BINPCS_PARAMS, &mut pd);
@@ -512,6 +528,7 @@ fn stmt_digest(k: &Kat) -> [u64; 4] {
 
 fn encodable(pf: &BinPcsProof, p: &BinPcsParams, k: &Kat, n_claims: usize) -> bool {
     k.claims.len() == n_claims
+        && pf.digest_width == p.digest_width()
         && k.claims.iter().all(|(z, _)| z.len() == 40 * p.bit_vars)
         && pf.lane_evals.len() == n_claims
         && pf.sumcheck.len() == p.word_vars
@@ -605,6 +622,7 @@ fn advice(
     field: Vec<[u64; 5]>,
     k: &Kat,
 ) -> Advice {
+    let width = pf.digest_width;
     let mut stages = Vec::new();
     let fw = |f: &BinExt| -> [u64; 5] { core::array::from_fn(|i| f.0[i].0) };
     match qp.encoding {
@@ -620,7 +638,7 @@ fn advice(
                         .enumerate()
                         .map(|(j, &q)| {
                             let f: Vec<GF2_64> = (0..w).map(|t| GF2_64(base.get(j * w + t).copied().unwrap_or(0))).collect();
-                            (q, hash_leaf_gf64(0, q, &f))
+                            (q, bin_hash_field_leaf(width, 0, q, &f))
                         })
                         .collect();
                     (base, Vec::new(), leaves)
@@ -642,12 +660,12 @@ fn advice(
                                     }
                                 })
                                 .collect();
-                            (q, hash_leaf_ext(s as u64, q, &f))
+                            (q, bin_hash_field_leaf(width, s as u64, q, &f))
                         })
                         .collect();
                     (op.ext_fibers.iter().flat_map(|e| e.0.map(|x| x.0)).collect(), nq, leaves)
                 };
-                let (queue, _) = queue_climb(s as u64, h, &leaves, &op.siblings);
+                let (queue, _) = queue_climb(width, s as u64, h, &leaves, &op.siblings);
                 if s > 0 {
                     prev = list.clone();
                 }
@@ -657,8 +675,8 @@ fn advice(
                     nsib: op.siblings.len() as u64,
                     ncan: 0,
                     syms,
-                    sibs: op.siblings.iter().map(dwords).collect(),
-                    queue: queue.iter().map(|(n, d)| (*n, dwords(d))).collect(),
+                    sibs: op.siblings.iter().map(slot).collect(),
+                    queue: queue.iter().map(|(n, d)| (*n, slot(d))).collect(),
                     canopy_heap: Vec::new(),
                     list,
                     folds: folds[s].iter().map(fw).collect(),
@@ -680,9 +698,9 @@ fn advice(
                     nsib: op.siblings.len() as u64,
                     ncan: can.len() as u64,
                     syms,
-                    sibs: op.siblings.iter().map(dwords).collect(),
+                    sibs: op.siblings.iter().map(slot).collect(),
                     queue: Vec::new(),
-                    canopy_heap: build_canopy_heap(s as u64, h, c, can),
+                    canopy_heap: build_canopy_heap(width, s as u64, h, c, can),
                     list: Vec::new(),
                     folds: folds[s].iter().map(fw).collect(),
                 });
@@ -690,13 +708,14 @@ fn advice(
         }
     }
     let (bound_root, bound_claims) = if qp.is_bound {
-        let root: BinDigest = k.root.clone().try_into().unwrap();
+        let mut root = [0u64; 6];
+        root[..k.root.len() / 8].copy_from_slice(&bytes_to_words(&k.root));
         let mut cw = Vec::new();
         for (z, v) in &k.claims {
             cw.extend(bytes_to_words(z));
             cw.extend(bytes_to_words(v));
         }
-        (Some(dwords(&root)), cw)
+        (Some(root), cw)
     } else {
         (None, Vec::new())
     };
@@ -771,8 +790,15 @@ fn lay_out(mut a: Vec<u64>, qp: &QpPlan, adv: &Advice) -> Vec<u64> {
 /// emitter writes for it (`tx_bytes` from `encodeTxPlan`, `qp_bytes` from `encodeQpPlan`): its
 /// transcript words, the sorted query list, the statement digest, the aligned start `state`, the
 /// `root` and the claim `(point, value)`, each stage's opening, the final codeword and the field
-/// half's advice, then 64 zero words. `None` when the plans are not a bound merged opening of
-/// `p` or the proof does not have the plans' shape.
+/// half's advice, then 64 zero words. Every digest takes `p.digest_width()`.
+///
+/// The root's slot holds `root`'s `dw` words and then `after_root`: the parent's binding
+/// (`TransparentOpening.bindPairs`) compares five-word blocks of the slot with the parent's
+/// absorbed stream from the root's first word (`rootOffs`), so below five words the slot carries
+/// the `5 - dw` absorbed words after the root (one at 32 bytes; none at 48). An opening no parent
+/// binds passes zeros: the opening program reads only the root's words. `None` when the plans are
+/// not a bound merged opening of `p`, `after_root` is not `5 - dw` words long, or the proof does
+/// not have the plans' shape.
 pub(crate) struct BoundArena {
     pub(crate) words: Vec<u64>,
     /// The statement digest at the arena's statement cell.
@@ -787,6 +813,7 @@ pub(crate) fn bound_opening_arena(
     qp_bytes: &[u8],
     p: &BinPcsParams,
     root: &BinDigest,
+    after_root: &[u64],
     point: &[BinExt],
     value: BinExt,
     pf: &BinPcsProof,
@@ -798,7 +825,8 @@ pub(crate) fn bound_opening_arena(
     let tx = tx_plan(tx_bytes);
     let qp = qp_plan(qp_bytes);
     if !(tx.is_bound && qp.is_bound && qp.encoding == OpeningEncoding::Merged)
-        || p.queries != tx.nq || p.pow_bits as usize != qp.pow_bits {
+        || p.queries != tx.nq || p.pow_bits as usize != qp.pow_bits
+        || !p.digest_width().holds(root) || after_root.len() != 5usize.saturating_sub(p.digest_width().words()) {
         return None;
     }
     let k = kat_of(Vec::new(), p, root, &[(point.to_vec(), value)], pf, Some(state));
@@ -809,7 +837,9 @@ pub(crate) fn bound_opening_arena(
     let subs = Subspaces::coset(p.word_vars + p.log_inv_rate, p.word_vars + 1);
     let fcw = final_codeword(p, &pf.final_coeffs, &subs);
     let field = field_advice(p, pf, &k, &native, &subs);
-    let adv = advice(&qp, pf, &qs.s, &folds, &fcw, field, &k);
+    let mut adv = advice(&qp, pf, &qs.s, &folds, &fcw, field, &k);
+    let dw = p.digest_width().words();
+    adv.bound_root.as_mut().expect("a bound opening's root")[dw..dw + after_root.len()].copy_from_slice(after_root);
     let words = lay_out(arena(&rep, &tx, &qs), &qp, &adv);
     Some(BoundArena { words, stmt: adv.stmt, native })
 }

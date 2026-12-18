@@ -7476,9 +7476,10 @@ pub fn binpcs_params_digest(params: &BinPcsParams) -> [u64; 4] {
 
 /// `SemVmQueryPhase.stmtDigest` for an in-proof (`.bound`) opening: TurboSHAKE256 (domain
 /// [`dsig_field::keccak::DOMAIN_SEM_STATEMENT`], 32 bytes) of the 32-byte [`binpcs_params_digest`],
-/// the aligned 25-word starting duplex state, the 48-byte commitment root, and each claim's
-/// `(z, v)` bytes, as four little-endian words. The vp book computes this in-circuit from its
-/// compile-time `paramsDigestWords` and settles it as `settled_root`.
+/// the aligned 25-word starting duplex state, the commitment root's `params.digest_width()` bytes
+/// (`8 dw`, no padding), and each claim's `(z, v)` bytes, as four little-endian words. The vp
+/// book computes this in-circuit from its compile-time `paramsDigestWords` and settles it as
+/// `settled_root`.
 pub fn binpcs_opening_stmt_digest(
     params: &BinPcsParams,
     state: &DuplexState,
@@ -7490,7 +7491,7 @@ pub fn binpcs_opening_stmt_digest(
         .flat_map(|w| w.to_le_bytes())
         .collect();
     m.extend(state.iter().flat_map(|w| w.to_le_bytes()));
-    m.extend_from_slice(root);
+    m.extend_from_slice(&root[..params.digest_width().bytes()]);
     for (z, v) in claims {
         for e in z {
             m.extend_from_slice(&e.to_bytes());
