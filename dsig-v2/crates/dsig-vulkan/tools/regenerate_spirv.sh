@@ -44,7 +44,12 @@ for src in "$root"/shaders/*.comp; do
     name=$(basename "$src" .comp)
     case "$name" in
         # The sidecar's prime-field kernels: one module per field (shaders/include/montfp.glsl).
-        sidecar_node) ;;
+        sidecar_node|sidecar_xof) ;;
+        # Conversions to and from a device form other than MontFp's (montfp.glsl FP_CANONICAL).
+        sidecar_convert)
+            compile "${name}_fp25519" -DFIELD_FP25519=1
+            continue
+            ;;
         sidecar_*)
             compile "${name}_fp25519" -DFIELD_FP25519=1
             compile "${name}_bls381" -DFIELD_BLS381=1

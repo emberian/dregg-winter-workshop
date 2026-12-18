@@ -1180,7 +1180,7 @@ impl SidecarAccelerator for ServiceBaseFold {
             }
             DomainSource::Ecfft(plan) => Source::Ecfft((*plan).clone()),
         };
-        let (coeffs, mask, salts) = (Lent::new(job.coeffs), Lent::new(job.mask), Lent::new(job.salts));
+        let (coeffs, mask, salts) = (Lent::new(job.coeffs), Lent::new(job.mask), job.salts);
         let (layer, slots, fiber_log, mask_slots, salt_bytes, prefix, digest_bytes, keep_coeffs) =
             (job.layer, job.slots, job.fiber_log, job.mask_slots, job.salt_bytes, job.prefix, job.digest_bytes, job.keep_coeffs);
         let (root, id) = self.client.call(false, move |s| -> Result<(Vec<u8>, u64), String> {
@@ -1205,7 +1205,7 @@ impl SidecarAccelerator for ServiceBaseFold {
                     fiber_log,
                     mask: mask.get(),
                     mask_slots,
-                    salts: salts.get(),
+                    salts,
                     salt_bytes,
                     prefix,
                     digest_bytes,

@@ -74,7 +74,7 @@ pub struct EcfftWords {
 /// `TurboSHAKE256(prefix || fiber_i || mask_i || salt_i, DOMAIN_IDEAL_ORACLE, digest_bytes)`, with
 /// `fiber_i` the codeword's scalars `i 2^fiber_log .. (i + 1) 2^fiber_log`, `mask_i` scalar `i` of
 /// the mask codeword (the encoding of `mask` on the domain folded `layer + fiber_log` times, when
-/// `mask` is not empty) and `salt_i` bytes `i salt_bytes ..` of `salts`; every field element is
+/// `mask` is not empty) and `salt_i` bytes `i salt_bytes ..` of the salt stream; every field element is
 /// written canonically, little-endian. Internal nodes are
 /// `TurboSHAKE256(0x01 || left || right, DOMAIN_IDEAL_ORACLE, digest_bytes)`.
 pub struct CommitJob<'a> {
@@ -88,12 +88,21 @@ pub struct CommitJob<'a> {
     /// Montgomery words of the mask's coefficients (`mask_slots` base elements per scalar).
     pub mask: &'a [u64],
     pub mask_slots: usize,
-    pub salts: &'a [u8],
+    /// The salts' stream (none without salts).
+    pub salts: Option<SaltStream>,
     pub salt_bytes: usize,
     pub prefix: u8,
     pub digest_bytes: usize,
     /// Keep a copy of the coefficients beside the codeword, for [`DeviceCodeword::pair`].
     pub keep_coeffs: bool,
+}
+
+/// Salts drawn from a prover's coin stream: bytes `pos ..` of the stream of `seed`
+/// ([`dsig_field::rng::XofRng`], which a device computes from the seed).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SaltStream {
+    pub seed: [u64; 4],
+    pub pos: u64,
 }
 
 /// What a device returns for the queried leaves.

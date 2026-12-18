@@ -51,7 +51,7 @@ use dsig_field::par;
 use dsig_field::rng::XofRng;
 use dsig_field::Transcript;
 
-use crate::accel::{CommitJob, DeviceCodeword, DomainSource, DomainWords, PairWeights, SidecarAccelerator};
+use crate::accel::{CommitJob, DeviceCodeword, DomainSource, DomainWords, PairWeights, SaltStream, SidecarAccelerator};
 use crate::domain::{PairTwiddles, fold_scalar_in_place};
 use crate::field::{PrimeField, Scalar};
 use crate::linear_form::LinearForm;
@@ -792,8 +792,25 @@ pub struct CircleProverState<S: Scalar> {
     pub params: CircleBaseFoldParams,
     pub coeffs: Vec<S::Base>,
     pub mask_r: Vec<S>,
-    salts: Vec<u8>,
+    salts: Salts,
     codeword: Codeword<S>,
+}
+
+/// A commitment's salts: drawn into host memory, or a stretch of the coin stream that a device
+/// drew itself (the bytes the host would have drawn there).
+enum Salts {
+    Bytes(Vec<u8>),
+    Stream(SaltStream),
+}
+
+impl Salts {
+    /// Bytes `at .. at + out.len()` of the salts.
+    fn read(&self, at: usize, out: &mut [u8]) {
+        match self {
+            Salts::Bytes(b) => out.copy_from_slice(&b[at..at + out.len()]),
+            Salts::Stream(s) => XofRng::bytes_at(&s.seed, s.pos + at as u64, out),
+        }
+    }
 }
 
 /// A committed codeword and its tree: in host memory, or resident on the attached device.
@@ -876,7 +893,7 @@ fn device_commit<B: PrimeField>(
     fiber_log: usize,
     mask: &[B],
     mask_slots: usize,
-    salts: &[u8],
+    salts: Option<SaltStream>,
     salt_bytes: usize,
     prefix: u8,
     digest_bytes: usize,
@@ -1171,7 +1188,7 @@ pub fn commit<S: Scalar>(
     phase.mark("merkle");
     phase.print_as(|| format!("sidecar commit log_deg={} log_domain={} leaves={num_leaves}", params.log_deg, params.log_domain()));
     let codeword = Codeword::Host { code0, code_r, tree };
-    let state = CircleProverState { params: *params, coeffs, mask_r, salts, codeword };
+    let state = CircleProverState { params: *params, coeffs, mask_r, salts: Salts::Bytes(salts), codeword };
     Ok((state.commitment(), state))
 }
 
@@ -1185,7 +1202,12 @@ fn commit_on_device<S: Scalar>(
 ) -> Result<(CircleCommitment, CircleProverState<S>), BaseFoldError> {
     let mut phase = crate::sidecar::Phases::new();
     let mask_r: Vec<S> = (0..params.folded_deg()).map(|_| S::sample_rng(rng)).collect();
-    let salts = sample_salts(rng, params.num_leaves() * params.salt_bytes);
+    // The salts are the stream's next bytes, drawn on the device (`sample_salts`' bytes: a partial
+    // last word takes a whole one).
+    let (seed, pos) = rng.position();
+    let len = params.num_leaves() * params.salt_bytes;
+    rng.skip(len.div_ceil(8) as u64 * 8);
+    let salts = SaltStream { seed, pos };
     phase.mark("salts");
     let (root, resident) = device_commit(
         accel,
@@ -1196,7 +1218,7 @@ fn commit_on_device<S: Scalar>(
         params.fold0,
         &base_slots(&mask_r),
         S::BASE_SLOTS,
-        &salts,
+        Some(salts),
         params.salt_bytes,
         LEAF_PREFIX,
         params.digest_bytes,
@@ -1204,7 +1226,7 @@ fn commit_on_device<S: Scalar>(
     )?;
     phase.mark("device");
     phase.print_as(|| format!("sidecar commit (device) log_deg={} log_domain={}", params.log_deg, params.log_domain()));
-    let state = CircleProverState { params: *params, coeffs, mask_r, salts, codeword: Codeword::Device { root, resident } };
+    let state = CircleProverState { params: *params, coeffs, mask_r, salts: Salts::Stream(salts), codeword: Codeword::Device { root, resident } };
     Ok((state.commitment(), state))
 }
 
@@ -1482,7 +1504,7 @@ fn open_with<S: Scalar>(
                     s,
                     &[],
                     0,
-                    &[],
+                    None,
                     0,
                     FOLD_LEAF_PREFIX,
                     d,
@@ -1531,9 +1553,9 @@ fn open_with<S: Scalar>(
     let fiber_len = params.fiber_len();
     let s_bytes = params.salt_bytes;
 
-    let mut opened_salts = Vec::with_capacity(indices.len() * s_bytes);
-    for &idx in &indices {
-        opened_salts.extend_from_slice(&state.salts[idx * s_bytes..(idx + 1) * s_bytes]);
+    let mut opened_salts = vec![0u8; indices.len() * s_bytes];
+    for (k, &idx) in indices.iter().enumerate() {
+        state.salts.read(idx * s_bytes, &mut opened_salts[k * s_bytes..(k + 1) * s_bytes]);
     }
     let (opened_fibers, opened_r, merkle_siblings) = match &state.codeword {
         Codeword::Host { code0, code_r, tree } => {
