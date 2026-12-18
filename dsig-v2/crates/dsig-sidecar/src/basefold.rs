@@ -1321,6 +1321,7 @@ fn open_with<S: Scalar>(
     shifted_round: Option<usize>,
 ) -> Result<CircleBaseFoldProof<S>, BaseFoldError> {
     let params = &state.params;
+    let mut phase = crate::sidecar::Phases::new();
     let accel_now = crate::accel::active();
     let device_rounds = accel_now.is_some() && S::BASE_SLOTS == 1 && state.coeffs.len() >= 1 << 12;
     // The device builds the weights from a chain-free form; otherwise they are a host vector.
@@ -1340,6 +1341,7 @@ fn open_with<S: Scalar>(
     if device_terms.is_none() && weights.len() != state.coeffs.len() {
         return Err(BaseFoldError::Shape);
     }
+    phase.mark("weights");
     t.absorb(b"cbf/params", &params.descriptor());
     t.absorb(b"cbf/root", &state.root());
     S::absorb_slice(t, b"cbf/claim", &[claim]);
@@ -1369,6 +1371,7 @@ fn open_with<S: Scalar>(
         }
         _ => None,
     };
+    phase.mark("fold0 tables");
     let (mut cur_c, mut cur_w) = if let Some(mut pair) = device_pair {
         let three = |w: Vec<u64>| -> Result<[S; 3], BaseFoldError> {
             scalars_of_words::<S>(&w)?.try_into().map_err(|_| BaseFoldError::Accelerator("the device returned other than three sums".into()))
@@ -1388,6 +1391,7 @@ fn open_with<S: Scalar>(
                 sums = three(next)?;
             }
         }
+        phase.mark("fold0 rounds");
         let (c, w) = pair.tables().map_err(BaseFoldError::Accelerator)?;
         (scalars_of_words::<S>(&c)?, scalars_of_words::<S>(&w)?)
     } else {
@@ -1435,6 +1439,7 @@ fn open_with<S: Scalar>(
     }
     (cur_c, cur_w)
     };
+    phase.mark("fold0");
 
     // Mask claim `s_R = <R, W_folded>`.
     let mut mc_acc = S::wide_zero();
@@ -1492,10 +1497,12 @@ fn open_with<S: Scalar>(
             }
         };
         t.absorb(b"cbf/fold_root", &root);
+        phase.mark("round commit");
         let mut sumcheck = Vec::with_capacity(s);
         for _ in 0..s {
             sumcheck.push(sumcheck_round(&mut g, &mut cur_w, &mut g_claim, t)?);
         }
+        phase.mark("round sumcheck");
         rounds.push(CircleFoldRound { root, sumcheck, opened: Vec::new(), merkle_siblings: Vec::new() });
         round_trees.push(committed);
         layer += s;
@@ -1510,6 +1517,7 @@ fn open_with<S: Scalar>(
         None => grind_pow(&pow_seed, params.grind_bits),
     };
     t.absorb(b"cbf/pow_nonce", &pow_nonce.to_le_bytes());
+    phase.mark("grind");
 
     let indices = sample_query_indices(t, params.num_leaves(), params.queries);
     let fiber_len = params.fiber_len();
@@ -1562,6 +1570,8 @@ fn open_with<S: Scalar>(
         }
         pos = leaves;
     }
+    phase.mark("openings");
+    phase.print_as(|| format!("sidecar open log_deg={} device={}", params.log_deg, accel.is_some()));
 
     Ok(CircleBaseFoldProof {
         fold_sumcheck,
