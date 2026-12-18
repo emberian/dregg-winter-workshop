@@ -1,0 +1,17 @@
+//! Link the `BinPcs` opening's verifier compiled from dsig-v2/lean/Dsig/Verifier/BinPcsC.lean
+//! (its transcript replay proved equal to `Dsig.Spine.BinPcsVerify.coinsBound` by
+//! `Dsig.Verifier.BinPcsCCoins`); `src/lean_arena.rs` supplies the operations the compiled code
+//! calls. A host without the pinned Lean toolchain of dsig-v2/lean/lean-toolchain cannot build
+//! the crate.
+
+fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    lean_c_link::link(
+        // The manifest directory of this run, not of the build script's compilation: a target
+        // directory shared by two checkouts reuses one build script binary for both.
+        &std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("../../lean"),
+        "Dsig/Verifier/BinPcsC.lean",
+        &[("bp_words_ok", "uint64_t %(uint64_t)"), ("bp_coins_bound", "uint64_t %(uint64_t,uint64_t)")],
+        "binfield_binpcs",
+    );
+}

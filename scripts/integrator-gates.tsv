@@ -343,3 +343,4 @@ chain	panzk-zkvm	test:chain_cell	-	one_block_of_the_chain_is_a_cell_turn_a_fresh
 profile	dsig-sheetpan	lib	-	transition::wrap::tests::params_are_the_lean_recursion_rows	light	-	-
 solcost-bank	dreggference-wire	lib	std	pool5_banked banked_lean_coreceipt_fill banked_lean_pool5_spend pool5_spend_d2_dummy pool5_payword	light	-	-
 solcost-bank	dreggference-node	bin:dreggfi-devnetd	-	fresh_pool_checks_all_five_frozen_banked_pins	light	-	-
+lv-openc	dsig-binfield	lib	-	lean_arena::tests	light	-	-

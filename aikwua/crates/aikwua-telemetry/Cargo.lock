@@ -70,6 +70,7 @@ name = "dsig-binfield"
 version = "0.1.0"
 dependencies = [
  "dsig-field",
+ "lean-c-link",
 ]
 
 [[package]]
@@ -132,6 +133,10 @@ dependencies = [
  "libc",
  "wasi",
 ]
+
+[[package]]
+name = "lean-c-link"
+version = "0.1.0"
 
 [[package]]
 name = "libc"
