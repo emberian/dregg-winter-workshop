@@ -2618,6 +2618,10 @@ impl CoVerifier for IntMulCo {
     }
 }
 
+/// Prototype of the products argued over `F_q` and the bits in the exponent with public bases only
+/// (Binary Jolt's BitZ in this field), for measurement.
+#[cfg(test)]
+mod bitz_proto;
 
 #[cfg(test)]
 mod tests {
