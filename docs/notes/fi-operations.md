@@ -316,19 +316,25 @@ account overhead; SBPF v3 images built from the tree at 08:00 on 2026-12-17):
 | authority | court, 57,416 B | 0.148 |
 | authority | Ethereum fill adapter, 180,504 B | 0.465 |
 | authority | write buffer while a program deploys (returned) | up to 5.25 |
-| relayer | five verifier keys (spend, fill, PayWord, banked JoinSplit, association), 8,874,029 B | 22.852 |
+| relayer | five banked verifier keys (fill 743,848 B, JoinSplit 640,801, spend 644,609, PayWord 631,641, association 718,196; 3,379,515 B with their headers) | 8.704 |
 | relayer | the association publisher's roots account and 0.01 SOL | about 0.02 |
 | relayer | 3.0 SOL wrapped for the relay and 2.0 SOL seeding the swap pool | 5.0 |
 | relayer | pool, mints, token accounts, lookup table, swap accounts | about 0.1 |
 | relayer | operator rent and fees | 0.2 |
 
-The deploy (step 3) needs about 40.3 SOL: 10.49 on the authority (its
+The deploy (step 3) needs about 26.2 SOL: 10.49 on the authority (its
 peak is the verifier's program plus its write buffer, deployed first;
-8.45 stays in the four programs) and 29.8 on the relayer (the table, the
-JoinSplit's temporary proof stage, about 1.5, and fees). The JoinSplit
-key is the banked form (`POOL5_JOINSPLIT_SOLANA_FORM`, 640,801 B against
-the flat form's 2,820,996 B: 5.6 SOL less rent, and a JoinSplit verifies
-in 39.1M compute units against 90.5M). A 1 + 1 SOL float instead of
+8.45 stays in the four programs) and 15.7 on the relayer (the table, a
+proof stage, about 1.5, and fees). Every key is a banked form: the
+Keccak calls of its circuit in a chunked uniform-row bank the SLIR
+verifier lowers, proved in Lean to accept what the flat circuit accepts
+(`POOL5_JOINSPLIT_SOLANA_FORM`; `PanZk.Pool.PoolBanked` for the other
+four). The flat keys were 2,820,996 B (JoinSplit), 2,600,526 (spend),
+2,810,064 (PayWord), 1,705,554 (fill) and 1,116,792 (association): the
+banked set needs 14.1 SOL less rent than the flat spend, fill, PayWord
+and association keys and 5.6 less for the JoinSplit. In LiteSVM each
+banked key verifies in 31-38.6M compute units and 81-85 transactions
+(`pool_key_costs_litesvm`). A 1 + 1 SOL float instead of
 3 + 2 needs 3 less.
 
 The 2026-12-13 deployment returns 37.2 SOL to `B1Hby…tsmY`, which held
