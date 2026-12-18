@@ -360,3 +360,4 @@ keccakfloor	dsig-keccak-gkr	lib	-	tail:: octet layer::tests::	light	-	-
 sf-bundle	panzk-zkvm	test:solana_slot	-	slot_receipt_binds_its_parts	heavy	DSIG_THREADS=1 SOLANA_BLOCK_DIR=/tank/lanes/solblock:/home/ember/mdpool/solblock SLOT_RECEIVE=/tank/lanes/dww-integ/src/panzk/lean/.lake/build/bin/slot-receive	--ignored --exact --nocapture
 f192-rust	dsig-binfield	lib	-	ext::k192::tests	light	-	-
 f192-rust	dsig-binfield	lib	-	ext::k192::tests	light	DSIG_CLMUL=portable	-
+f192-rust	dsig-binfield	lib	-	pcs::tests::opening_at_192_verifies_and_refuses_a_changed_claim pcs::tests::ring_weight_matches_its_dense_sum_at_192 pcs::tests::ring_switch_dual_bases_at_both_fields	light	-	-
