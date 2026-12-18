@@ -61,7 +61,8 @@ theorem sysOk_cmpOnFrame {ks : List UInt32} {cfg : AgaveConfig} {sv : Trjitt.Svm
     fun hm t hc' hcost hpre => ?_,
     fun key id size n cost hty hm t hc' hcost hout hloc b hf hsz => ?_,
     fun hm t hc' hcost hout hdst buf o hres hov b hf => ?_, fun hm t hc' hcost => ?_,
-    fun hm t hc' hcost hd seeds pid hr hsz => ?_⟩
+    fun hm t hc' hcost hd seeds pid hr hsz => ?_,
+    fun hm t hc' hd seeds pid hr k hh hf hsz hcost ho hb hap => ?_⟩
   · rw [cmpOnFrame_ne (by decide)]; exact h.memcpy hm t hc' hcost hpre
   · rw [cmpOnFrame_ne (by decide)]; exact h.memmove hm t hc' hcost hpre
   · rw [cmpOnFrame_ne (by decide)]; exact h.memset hm t hc' hcost hpre
@@ -77,6 +78,7 @@ theorem sysOk_cmpOnFrame {ks : List UInt32} {cfg : AgaveConfig} {sv : Trjitt.Svm
   · rw [cmpOnFrame_ne (by decide)]; exact h.getSysvar hm t hc' hcost hout hdst buf o hres hov b hf
   · rw [cmpOnFrame_ne (by decide)]; exact h.stackHeight hm t hc' hcost
   · rw [cmpOnFrame_ne (by decide)]; exact h.create hm t hc' hcost hd seeds pid hr hsz
+  · rw [cmpOnFrame_ne (by decide)]; exact h.find hm t hc' hd seeds pid hr k hh hf hsz hcost ho hb hap
 
 /-- The symbolic executor's assumption holds of `memLogHandler` on `memLogSymKeys`. -/
 theorem sysOk_memLog (c : SyscallCfg) (hal : c.checkAligned = true) :
