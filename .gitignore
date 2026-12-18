@@ -931,5 +931,14 @@ dreggference/web/public/*.wasm
 /panzk/crates/panzk-zkvm/descriptors/solana_bank_hash.vec
 /panzk/crates/panzk-zkvm/descriptors/solana_fold_join.vec
 /panzk/crates/panzk-zkvm/descriptors/solana_fold_light.script
+/panzk/crates/panzk-zkvm/descriptors/solana_bank_step.shape
+/panzk/crates/panzk-zkvm/descriptors/solana_bank_step.slcl
+/panzk/crates/panzk-zkvm/descriptors/solana_bank_step.vec
+/panzk/crates/panzk-zkvm/descriptors/solana_bank_step.slrn
+/panzk/crates/panzk-zkvm/descriptors/solana_bank_step_open.slcl
+/panzk/crates/panzk-zkvm/descriptors/solana_bank_step_open.vec
+/panzk/crates/panzk-zkvm/descriptors/solana_bank_step_open.slrn
+/panzk/crates/panzk-zkvm/descriptors/solana_lattice_term_131170.slcl
+/panzk/crates/panzk-zkvm/descriptors/solana_lattice_term_131170.vec
 /panzk/crates/panzk-zkvm/descriptors/infer_nano_step.ports
 /panzk/crates/panzk-zkvm/descriptors/infer_nano_step.slbc
