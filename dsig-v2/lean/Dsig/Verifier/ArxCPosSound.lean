@@ -232,6 +232,48 @@ theorem positions_model (node pin : Nat → E) (w : UInt64 → UInt64) (P : List
       rfl hz
   · rw [hv2]
 
-#assert_std_axioms skip_strat pos_run vec_app posOut_ret positions_model
+/-- **Soundness of the compiled ArxCo receiver, counted, positions phase included.** For
+statement words `w` the compiled `ArxC.wordsOk` accepts and committed slot tables `A`, `B`
+(sub-slot A and B of each part) whose rows `tabC` do not all satisfy `A ∧ B = C`
+(`regOk (vsOf w) (tabC …) = false`), and any prover messages `P`: among the challenge tuples
+`rs` of length `N₁ + 1 + (sa + hv)` drawn from a duplicate-free list `S`, those on which
+**`ArxC.receive` accepts** at the model (the challenges `rs`, then any `R`) and **the claims it
+returns hold on the committed tables** (`retOk` of its result list: each returned value is the
+table's extension at the returned point) are at most a
+`((V - d) + (M - 1) + 255 + 3V + (3M - 1) + 2 (sa + hv)) / |S|` fraction.
+
+The theorem is about `ArxC.receive`, the definition the native receiver runs, at the model
+instance. Hypotheses, and who discharges them: `hp`, `hn0`, `hn1`, `hnd` are the kernel contract
+of `ax_pin_pt` and `ax_node` (`arx::lean::tests::the_kernels_return_the_lean_constants`; the
+skip points are `skipPoint` in the environment, the contract of `ax_skip_pt`); `hok` is the
+compiled `wordsOk` the Rust caller runs before `receive`; `hS` is the challenge set; `ht` is the
+case the count is about. Not covered: Fiat–Shamir, the hiding mode, and that the committed
+tables are the ones the commitment opens (the caller's claims on `A`, `B`). -/
+theorem receive_sound_full (node pin : Nat → E) (w : UInt64 → UInt64) (P : List E → Nat → List E) (R : List E)
+    (A B : Nat → Nat → Bool)
+    (hp : ∀ i, i < 8 → pin i = pinPoint.getD i zero) (hn0 : node 0 = zero) (hn1 : node 1 = one)
+    (hnd : NodesDistinct node 4) (hok : ArxC.wordsOk (Wd w) = true)
+    (S : List E) (hS : S.Nodup) (ht : regOk (vsOf w) (ArxCPos.tabC (cfgOf w A B)) = false) :
+    ((tuples S (nOuter w + (1 + ((cfgOf w A B).sa + (cfgOf w A B).hv)))).filter (fun rs =>
+        (ArxC.receive (H := Model (⟨node, skipPoint, pin, w, P, rs ++ R⟩ : Env E)) ⟨[], 0, 0, true⟩).ok &&
+          retOk w A B (ArxC.receive (H := Model (⟨node, skipPoint, pin, w, P, rs ++ R⟩ : Env E)) ⟨[], 0, 0, true⟩).s)).length
+        * S.length
+      ≤ (((nV w - min 8 (nV w)) + (nM w - 1) + 255 + 3 * nV w) +
+          ((3 * nM w - 1) + 2 * ((cfgOf w A B).sa + (cfgOf w A B).hv)))
+        * S.length ^ (nOuter w + (1 + ((cfgOf w A B).sa + (cfgOf w A B).hv))) := by
+  have hc := ArxCPos.fullRed_count (cfgOf w A B) (cfg_wf w hok A B) S hS
+    (stratFull ⟨node, skipPoint, pin, w, P, []⟩ A B) ht
+  have hN : (ArxCPos.fullRed (cfgOf w A B)).N = nOuter w + (1 + ((cfgOf w A B).sa + (cfgOf w A B).hv)) := by
+    rw [ArxCPos.fullRed_N]; rfl
+  rw [hN, show (cfgOf w A B).vs.length = nM w from vsOf_length w] at hc
+  refine Nat.le_trans (Nat.mul_le_mul_right _ (length_filter_mono _ _ _ fun rs hrs hacc => ?_)) hc
+  have hlen := tuples_length S _ rs hrs
+  simp only [Bool.and_eq_true] at hacc
+  obtain ⟨q, hq, hpo⟩ := positions_model node pin w P rs R A B hp hn0 hn1 hnd hok (by rw [hlen, hN]) hacc.1
+  unfold Red.accepts
+  rw [hq]
+  exact hpo.trans hacc.2
+
+#assert_std_axioms skip_strat pos_run vec_app posOut_ret positions_model receive_sound_full
 
 end Dsig.Verifier.ArxCPosSound
