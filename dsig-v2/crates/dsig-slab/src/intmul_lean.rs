@@ -85,9 +85,13 @@ enum Slot<V> {
 /// not use, whose message fails the evaluation.
 pub(crate) type Labels = &'static [Option<(&'static [u8], bool)>];
 
-/// The state of one evaluation of compiled code in the mode of `A`: its values (zero and one
-/// first, then every value the code makes), its scratch list of handles, the statement's words,
-/// the proof's values in the order the code receives them, the transcript and the mode.
+/// The state of one evaluation of compiled code in the mode of `A`: its values, its scratch list
+/// of handles, the statement's words, the proof's values in the order the code receives them, the
+/// transcript and the mode. Public values (zero and one first) and values the mode carries are
+/// kept apart: a handle with [`HID`] set names a carried value, any other a public one, so an
+/// operation on two public values reads and writes field elements only and costs in every mode
+/// what it costs in the evaluator's arena (`crate::lean_arena`), the hiding prover's replay
+/// included.
 pub(crate) struct Arena<'a, A: Algebra> {
     alg: &'a mut A,
     tx: &'a mut BinTranscript,
@@ -95,7 +99,8 @@ pub(crate) struct Arena<'a, A: Algebra> {
     sent: &'a [BinExt],
     at: usize,
     words: &'a [u64],
-    vals: Vec<Slot<A::V>>,
+    pubs: Vec<BinExt>,
+    hids: Vec<A::V>,
     scratch: Vec<u64>,
     failed: bool,
     /// The first handle of the table of `eq(x[b .. b + n], .)`, keyed by `(b, n)`, and how often
@@ -122,6 +127,9 @@ pub(crate) struct Arena<'a, A: Algebra> {
 /// No handle yet.
 const NO_H: u64 = u64::MAX;
 
+/// The bit of a handle that names a value the mode carries; the rest is its index among those.
+const HID: u64 = 1 << 63;
+
 /// The handles of zero and one in every evaluation.
 pub(crate) const ZERO_H: u64 = 0;
 pub(crate) const ONE_H: u64 = 1;
@@ -135,7 +143,8 @@ impl<'a, A: Algebra> Arena<'a, A> {
             sent,
             at: 0,
             words,
-            vals: vec![Slot::Pub(BinExt::ZERO), Slot::Pub(BinExt::ONE)],
+            pubs: vec![BinExt::ZERO, BinExt::ONE],
+            hids: Vec::new(),
             scratch: Vec::new(),
             failed: false,
             eq: HashMap::new(),
@@ -210,9 +219,9 @@ impl<'a, A: Algebra> Arena<'a, A> {
         }
         self.ceq_reads[slot] = self.ceq_reads[slot].saturating_add(1);
         let run = &self.coords[b as usize..(b + n) as usize];
-        if self.ceq_reads[slot] >= EQ_TABLE_AFTER && self.vals.len() + (1usize << n) < u32::MAX as usize {
-            let start = self.vals.len();
-            self.vals.extend(eq_table(run).into_iter().map(Slot::Pub));
+        if self.ceq_reads[slot] >= EQ_TABLE_AFTER && self.pubs.len() + (1usize << n) < u32::MAX as usize {
+            let start = self.pubs.len();
+            self.pubs.extend(eq_table(run));
             self.ceq[slot] = start as u32;
             return start as u64 + i;
         }
@@ -264,16 +273,19 @@ impl<'a, A: Algebra> Arena<'a, A> {
         if h == ZERO_H {
             return 1;
         }
-        match self.val(h) {
-            Slot::Pub(x) => u8::from(x == BinExt::ZERO),
-            Slot::Hid(_) => 0,
+        if h & HID == 0 {
+            return u8::from(self.pub_at(h) == BinExt::ZERO);
         }
+        if (h & !HID) as usize >= self.hids.len() {
+            self.failed = true;
+        }
+        0
     }
 
     /// Push a value the caller holds (a claim's value, as the mode carries it) onto the scratch
     /// list before the compiled code runs; the token after it.
     pub(crate) fn push_carried(&mut self, v: A::V) -> u64 {
-        let h = self.push_val(Slot::Hid(v));
+        let h = self.push_hid(v);
         self.scratch.push(h);
         self.scratch.len() as u64
     }
@@ -285,21 +297,41 @@ impl<'a, A: Algebra> Arena<'a, A> {
         self.scratch.len() as u64
     }
 
-    fn push_val(&mut self, v: Slot<A::V>) -> u64 {
-        self.vals.push(v);
-        (self.vals.len() - 1) as u64
+    fn push_hid(&mut self, v: A::V) -> u64 {
+        self.hids.push(v);
+        (self.hids.len() - 1) as u64 | HID
     }
 
     pub(crate) fn pubv(&mut self, x: BinExt) -> u64 {
         if x == BinExt::ZERO {
             return ZERO_H;
         }
-        self.push_val(Slot::Pub(x))
+        self.pubs.push(x);
+        (self.pubs.len() - 1) as u64
+    }
+
+    /// The value of the public handle `h`; a handle that names no value fails the evaluation.
+    fn pub_at(&mut self, h: u64) -> BinExt {
+        match self.pubs.get(h as usize) {
+            Some(&x) => x,
+            None => {
+                self.failed = true;
+                BinExt::ZERO
+            }
+        }
+    }
+
+    /// Whether `h` names a value.
+    fn names(&self, h: u64) -> bool {
+        if h & HID == 0 { (h as usize) < self.pubs.len() } else { ((h & !HID) as usize) < self.hids.len() }
     }
 
     fn val(&mut self, h: u64) -> Slot<A::V> {
-        match self.vals.get(h as usize) {
-            Some(v) => v.clone(),
+        if h & HID == 0 {
+            return Slot::Pub(self.pub_at(h));
+        }
+        match self.hids.get((h & !HID) as usize) {
+            Some(v) => Slot::Hid(v.clone()),
             None => {
                 self.failed = true;
                 Slot::Pub(BinExt::ZERO)
@@ -319,39 +351,54 @@ impl<'a, A: Algebra> Arena<'a, A> {
     }
 
     pub(crate) fn add(&mut self, a: u64, b: u64) -> u64 {
+        if (a | b) & HID == 0 {
+            #[cfg(test)]
+            {
+                self.public_ops += 1;
+            }
+            let (x, y) = (self.pub_at(a), self.pub_at(b));
+            return if x == BinExt::ZERO {
+                b
+            } else if y == BinExt::ZERO {
+                a
+            } else {
+                self.pubv(x ^ y)
+            };
+        }
         #[cfg(test)]
-        self.count(a, b);
+        {
+            self.carried_ops += 1;
+        }
         match (self.val(a), self.val(b)) {
             (Slot::Pub(x), _) if x == BinExt::ZERO => b,
             (_, Slot::Pub(y)) if y == BinExt::ZERO => a,
             (Slot::Pub(x), Slot::Pub(y)) => self.pubv(x ^ y),
-            (Slot::Pub(x), Slot::Hid(v)) | (Slot::Hid(v), Slot::Pub(x)) => self.push_val(Slot::Hid(v + A::V::from(x))),
-            (Slot::Hid(u), Slot::Hid(v)) => self.push_val(Slot::Hid(u + v)),
-        }
-    }
-
-    /// Count an operation on `a` and `b` (tests).
-    #[cfg(test)]
-    fn count(&mut self, a: u64, b: u64) {
-        let public = |h: u64| matches!(self.vals.get(h as usize), Some(Slot::Pub(_)) | None);
-        if public(a) && public(b) {
-            self.public_ops += 1;
-        } else {
-            self.carried_ops += 1;
+            (Slot::Pub(x), Slot::Hid(v)) | (Slot::Hid(v), Slot::Pub(x)) => self.push_hid(v + A::V::from(x)),
+            (Slot::Hid(u), Slot::Hid(v)) => self.push_hid(u + v),
         }
     }
 
     pub(crate) fn mul(&mut self, a: u64, b: u64) -> u64 {
+        if (a | b) & HID == 0 {
+            #[cfg(test)]
+            {
+                self.public_ops += 1;
+            }
+            let (x, y) = (self.pub_at(a), self.pub_at(b));
+            return if x == BinExt::ZERO || y == BinExt::ZERO { ZERO_H } else { self.pubv(x * y) };
+        }
         #[cfg(test)]
-        self.count(a, b);
+        {
+            self.carried_ops += 1;
+        }
         match (self.val(a), self.val(b)) {
             (Slot::Pub(x), _) if x == BinExt::ZERO => ZERO_H,
             (_, Slot::Pub(y)) if y == BinExt::ZERO => ZERO_H,
             (Slot::Pub(x), Slot::Pub(y)) => self.pubv(x * y),
-            (Slot::Pub(x), Slot::Hid(v)) | (Slot::Hid(v), Slot::Pub(x)) => self.push_val(Slot::Hid(v * x)),
+            (Slot::Pub(x), Slot::Hid(v)) | (Slot::Hid(v), Slot::Pub(x)) => self.push_hid(v * x),
             (Slot::Hid(u), Slot::Hid(v)) => {
                 let p = self.alg.mul(u, v);
-                self.push_val(Slot::Hid(p))
+                self.push_hid(p)
             }
         }
     }
@@ -387,14 +434,14 @@ impl<'a, A: Algebra> Arena<'a, A> {
         }
         let reads = self.eq_reads.entry((b, n)).or_insert(0);
         *reads = reads.saturating_add(1);
-        if *reads >= EQ_TABLE_AFTER && self.vals.len() + (1usize << n) < u32::MAX as usize {
+        if *reads >= EQ_TABLE_AFTER && self.pubs.len() + (1usize << n) < u32::MAX as usize {
             let mut point = Vec::with_capacity(n as usize);
             for k in b..b + n {
                 let h = self.scratch[k as usize];
                 point.push(self.public(h));
             }
-            let start = self.vals.len();
-            self.vals.extend(eq_table(&point).into_iter().map(Slot::Pub));
+            let start = self.pubs.len();
+            self.pubs.extend(eq_table(&point));
             self.eq.insert((b, n), start as u32);
             return start as u64 + i;
         }
@@ -408,7 +455,7 @@ impl<'a, A: Algebra> Arena<'a, A> {
     }
 
     pub(crate) fn push(&mut self, tk: u64, h: u64) -> u64 {
-        if tk != self.scratch.len() as u64 || (h as usize) >= self.vals.len() {
+        if tk != self.scratch.len() as u64 || !self.names(h) {
             self.failed = true;
             return self.scratch.len() as u64;
         }
@@ -434,7 +481,7 @@ impl<'a, A: Algebra> Arena<'a, A> {
             }
         } else {
             for v in self.alg.recv(self.tx, label, msg) {
-                let h = self.push_val(Slot::Hid(v));
+                let h = self.push_hid(v);
                 self.scratch.push(h);
             }
         }
@@ -447,7 +494,8 @@ impl<'a, A: Algebra> Arena<'a, A> {
             return self.scratch.len() as u64;
         }
         let r = self.tx.challenge_ext();
-        let h = self.push_val(Slot::Pub(r));
+        self.pubs.push(r);
+        let h = (self.pubs.len() - 1) as u64;
         self.scratch.push(h);
         self.coords.push(r);
         self.coord_h.push(h);
