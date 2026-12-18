@@ -49,12 +49,14 @@ use dsig_field::duplex::{DuplexTap, PowGrindAccelerator, swap_duplex_tap};
 use dsig_field::keccak::State;
 use dsig_keccak_gkr::rmfe::PRODUCT_BITS;
 use dsig_keccak_gkr::{DeviceTrace, KeccakGkrAccelerator, Variant};
+use dsig_sidecar::accel::{BaseFoldAccelerator, CommitJob, DeviceCodeword, DeviceOpening, DomainWords};
 
 use crate::binpcs::{BinPcsGpuStats, GpuBinPcsAccelerator};
 use crate::keccak_gkr::{GpuKeccakGkrAccelerator, GpuKeccakTrace, KeccakGkrGpuStats};
 use crate::pointer_link::{GpuPointerLinkRowSumcheck, PointerLinkRowStats, RowRoundEval, RowTailTables};
 use crate::sumcheck::{GpuDenseSumcheck, SumcheckStats, WeightStreams};
 use crate::skip::{GpuSkip, SKIP_POINTS, SkipTables};
+use crate::sidecar::{BaseFoldGpuStats, GpuBaseFold, GpuCodeword};
 use crate::zerocheck::GpuZerocheck;
 use crate::{Device, DeviceInfo, Error, TransferStats};
 
@@ -107,6 +109,9 @@ pub struct Server {
     /// The Keccak GKR kernels' accelerator, made on first use, and the traces it holds.
     keccak_gkr: Option<GpuKeccakGkrAccelerator>,
     keccak_traces: HashMap<u64, GpuKeccakTrace>,
+    /// The sidecar's BaseFold kernels, made on first use, and the codewords they hold.
+    sidecar: Option<Rc<GpuBaseFold>>,
+    sidecar_codewords: HashMap<u64, GpuCodeword>,
 }
 
 impl Server {
@@ -213,6 +218,8 @@ impl GpuService {
                     rows: HashMap::new(),
                     keccak_gkr: None,
                     keccak_traces: HashMap::new(),
+                    sidecar: None,
+                    sidecar_codewords: HashMap::new(),
                 };
                 while let Some(job) = server.next_job() {
                     job(&mut server);
@@ -894,6 +901,31 @@ impl ServiceZerocheck {
     pub fn download(&self) -> Result<([Vec<BinExt>; 3], f64), Error> {
         self.with(|z| z.download().map(|t| (t, z.kernel_ms())))
     }
+
+    /// [`GpuZerocheck::start_words_weighted`] on the service's device.
+    pub fn start_words_weighted(client: &GpuClient, a: &[u64], b: &[u64], c: &[u64], eq6: &[BinExt; 64], e: &[BinExt]) -> Result<Self, Error> {
+        let (la, lb, lc, le, eq6) = (Lent::new(a), Lent::new(b), Lent::new(c), Lent::new(e), *eq6);
+        // SAFETY: the lender blocks in `call` until this job has finished.
+        Self::start(client, a.len(), move |dev| unsafe { GpuZerocheck::start_words_weighted(dev, la.get(), lb.get(), lc.get(), &eq6, le.get()) })
+    }
+
+    /// [`GpuZerocheck::sums_weighted`], queued.
+    pub fn sums_weighted(&mut self) -> Pending<Result<Option<[BinExt; 4]>, Error>> {
+        let id = self.id;
+        self.client.spawn(true, move |s| s.zero.get_mut(&id).expect("zerocheck session live").sums_weighted().map(Some))
+    }
+
+    /// [`GpuZerocheck::bind_weighted`], queued; the length halves at once.
+    pub fn bind_weighted(&mut self, r: BinExt, next: bool) -> Pending<Result<Option<[BinExt; 4]>, Error>> {
+        let id = self.id;
+        self.len /= 2;
+        self.client.spawn(true, move |s| s.zero.get_mut(&id).expect("zerocheck session live").bind_weighted(r, next))
+    }
+
+    /// [`Self::download`] of a weighted session, with its weight table [`GpuZerocheck::weight`].
+    pub fn download_weighted(&self) -> Result<([Vec<BinExt>; 3], Vec<BinExt>, f64), Error> {
+        self.with(|z| Ok((z.download()?, z.weight()?, z.kernel_ms())))
+    }
 }
 
 impl Drop for ServiceZerocheck {
@@ -1058,4 +1090,107 @@ impl Drop for ServicePointerLinkRowSumcheck {
             s.rows.remove(&id);
         });
     }
+}
+
+// ------------------------------------------------------------------------------------------------
+// The sidecar's BaseFold commitment
+// ------------------------------------------------------------------------------------------------
+
+impl Server {
+    fn sidecar(&mut self) -> Rc<GpuBaseFold> {
+        self.sidecar.get_or_insert_with(|| Rc::new(GpuBaseFold::new(self.dev.clone()))).clone()
+    }
+}
+
+impl GpuClient {
+    /// What the sidecar's BaseFold kernels ran on the service's device so far (every client's).
+    pub fn sidecar_stats(&self) -> BaseFoldGpuStats {
+        self.call(true, |s| s.sidecar.as_ref().map(|a| a.stats()).unwrap_or_default())
+    }
+}
+
+/// The [`BaseFoldAccelerator`] proxy of a prover thread: each commitment is a job on the service
+/// thread, whose codeword stays there (in VRAM) until the prover's handle drops.
+pub struct ServiceBaseFold {
+    client: GpuClient,
+}
+
+impl ServiceBaseFold {
+    pub fn new(client: &GpuClient) -> Self {
+        Self { client: client.clone() }
+    }
+}
+
+impl BaseFoldAccelerator for ServiceBaseFold {
+    fn commit(&self, job: &CommitJob<'_>) -> Result<(Vec<u8>, Box<dyn DeviceCodeword>), String> {
+        let field = job.field;
+        let (key, log_size) = (job.domain.key, job.domain.log_size);
+        let tw0: Vec<Lent<u64>> = job.domain.tw0.iter().map(|t| Lent::new(t)).collect();
+        let tw1: Option<Vec<Lent<u64>>> = job.domain.tw1.as_ref().map(|t| t.iter().map(|x| Lent::new(x)).collect());
+        let (coeffs, mask, salts) = (Lent::new(job.coeffs), Lent::new(job.mask), Lent::new(job.salts));
+        let (layer, slots, fiber_log, mask_slots, salt_bytes, prefix, digest_bytes) =
+            (job.layer, job.slots, job.fiber_log, job.mask_slots, job.salt_bytes, job.prefix, job.digest_bytes);
+        let (root, id) = self.client.call(false, move |s| -> Result<(Vec<u8>, u64), String> {
+            // SAFETY: the lender blocks in `call` until this job has finished.
+            let job = unsafe {
+                CommitJob {
+                    field,
+                    domain: DomainWords {
+                        key,
+                        log_size,
+                        tw0: tw0.iter().map(|t| t.get()).collect(),
+                        tw1: tw1.as_ref().map(|t| t.iter().map(|x| x.get()).collect()),
+                    },
+                    layer,
+                    coeffs: coeffs.get(),
+                    slots,
+                    fiber_log,
+                    mask: mask.get(),
+                    mask_slots,
+                    salts: salts.get(),
+                    salt_bytes,
+                    prefix,
+                    digest_bytes,
+                }
+            };
+            let cw = s.sidecar().commit(&job).map_err(|e| format!("GPU BaseFold commitment: {e}"))?;
+            let id = s.id();
+            let root = cw.root().to_vec();
+            s.sidecar_codewords.insert(id, cw);
+            Ok((root, id))
+        })?;
+        Ok((root, Box::new(ServiceCodeword { client: self.client.clone(), id })))
+    }
+}
+
+struct ServiceCodeword {
+    client: GpuClient,
+    id: u64,
+}
+
+impl Drop for ServiceCodeword {
+    fn drop(&mut self) {
+        let id = self.id;
+        self.client.post(true, move |s| {
+            s.sidecar_codewords.remove(&id);
+        });
+    }
+}
+
+impl DeviceCodeword for ServiceCodeword {
+    fn open(&self, leaves: &[usize]) -> Result<DeviceOpening, String> {
+        let (id, leaves) = (self.id, Lent::new(leaves));
+        self.client.call(false, move |s| {
+            let cw = s.sidecar_codewords.get(&id).expect("sidecar codeword live on the GPU service");
+            // SAFETY: the lender blocks in `call` until this job has finished.
+            s.sidecar.as_ref().expect("made with the codeword").open(cw, unsafe { leaves.get() }).map_err(|e| format!("GPU BaseFold opening: {e}"))
+        })
+    }
+}
+
+/// Run `f` with `client`'s GPU committing every sidecar BaseFold codeword on this thread
+/// ([`dsig_sidecar::accel`]): a field without kernels is an error inside the scope, not a host
+/// fallback.
+pub fn with_sidecar_service<R>(client: &GpuClient, f: impl FnOnce() -> R) -> R {
+    dsig_sidecar::accel::with_basefold_accelerator(Rc::new(ServiceBaseFold::new(client)), f)
 }

@@ -1,0 +1,61 @@
+#version 460
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+
+// Element-wise prime-field operations for the differential tests and the product-rate roofline
+// (dsig_vulkan::sidecar::fp_ops): out[i] = a[i] op b[i] on Montgomery elements of FP_LIMBS
+// 32-bit limbs.
+//   op 0: a b R^-1 (MontFp's product)    op 1: a + b    op 2: a - b
+//   op 3: a R^-1 (the canonical value of a Montgomery element)
+//   op 4: a b^iters (iters dependent products: the product rate)
+
+#include "include/montfp.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer A { uint a[]; };
+layout(std430, set = 0, binding = 1) readonly buffer B { uint b[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer Out { uint o[]; };
+
+layout(push_constant) uniform Push {
+    uint n;
+    uint op;
+    uint iters;
+    uint pad;
+} pc;
+
+void op(uint i) {
+    uint x[FP_LIMBS];
+    uint y[FP_LIMBS];
+    uint r[FP_LIMBS];
+    [[unroll]] for (int k = 0; k < FP_LIMBS; ++k) {
+        x[k] = a[i * FP_LIMBS + k];
+        y[k] = b[i * FP_LIMBS + k];
+    }
+    if (pc.op == 0u) {
+        fp_mul(x, y, r);
+    } else if (pc.op == 1u) {
+        fp_add(x, y, r);
+    } else if (pc.op == 2u) {
+        fp_sub(x, y, r);
+    } else if (pc.op == 3u) {
+        fp_from_mont(x, r);
+    } else {
+        r = x;
+        for (uint k = 0u; k < pc.iters; ++k) {
+            fp_mul(r, y, r);
+        }
+    }
+    [[unroll]] for (int k = 0; k < FP_LIMBS; ++k) {
+        o[i * FP_LIMBS + k] = r[k];
+    }
+}
+
+// Grid-stride: the dispatch may be capped below one thread per item.
+void main() {
+    uint stride = gl_NumWorkGroups.x * 64u;
+    for (uint i = gl_GlobalInvocationID.x; i < pc.n; i += stride) {
+        op(i);
+    }
+}
