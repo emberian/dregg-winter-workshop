@@ -45,6 +45,10 @@ mod proof;
 mod prover;
 pub mod rmfe;
 #[cfg(target_arch = "x86_64")]
+mod gf2p8;
+#[cfg(target_arch = "x86_64")]
+mod products_gfni;
+#[cfg(target_arch = "x86_64")]
 mod skip_gfni;
 mod sumcheck;
 mod verifier;
