@@ -213,16 +213,81 @@ theorem LoadsHold.upTo_le {w : Nat → BitVec 64} {env : Env} {L : Loads} {S T :
   obtain ⟨hx, hd⟩ := List.mem_filter.1 hx
   exact List.mem_filter.2 ⟨hx, by simp only [decide_eq_true_eq] at hd ⊢; omega⟩
 
+/-! ## Words that are `0` or `1` -/
+
+/-- The limbs of a word that is `0` or `1` are its low limb and three zeros. -/
+theorem Holds.flag {w : Nat → BitVec 64} {x : List SlabLin} {v : U256} (hx : Holds w x v)
+    (hv : v = 0 ∨ v = 1) :
+    ∃ x0 x1 x2 x3, x = [x0, x1, x2, x3] ∧ x1.eval w = 0#64 ∧ x2.eval w = 0#64 ∧ x3.eval w = 0#64 ∧
+      x0.eval w = (if v = 0 then 0#64 else 1#64) := by
+  obtain ⟨hl, hv'⟩ := hx
+  match x, hl with
+  | [x0, x1, x2, x3], _ =>
+    have h1 := (x1.eval w).isLt
+    have h2 := (x2.eval w).isLt
+    have h3 := (x3.eval w).isLt
+    have h0 := (x0.eval w).isLt
+    have hval : v.toNat = 0 ∨ v.toNat = 1 := by
+      rcases hv with rfl | rfl
+      · exact Or.inl rfl
+      · exact Or.inr rfl
+    have hsum : (x0.eval w).toNat + 2 ^ 64 * ((x1.eval w).toNat + 2 ^ 64 * ((x2.eval w).toNat +
+        2 ^ 64 * ((x3.eval w).toNat + 2 ^ 64 * 0))) = v.toNat := hv'
+    refine ⟨x0, x1, x2, x3, rfl, ?_, ?_, ?_, ?_⟩
+    · apply BitVec.eq_of_toNat_eq; rw [BitVec.toNat_zero]; omega
+    · apply BitVec.eq_of_toNat_eq; rw [BitVec.toNat_zero]; omega
+    · apply BitVec.eq_of_toNat_eq; rw [BitVec.toNat_zero]; omega
+    · rcases hv with rfl | rfl
+      · rw [if_pos rfl]; apply BitVec.eq_of_toNat_eq
+        have : (0 : U256).toNat = 0 := rfl
+        rw [BitVec.toNat_zero]; omega
+      · rw [if_neg (by decide)]; apply BitVec.eq_of_toNat_eq
+        have : (1 : U256).toNat = 1 := rfl
+        rw [show (1#64).toNat = 1 from rfl]; omega
+
+/-- `ISZERO` of a word that is `0` or `1`: its low limb with the low bit flipped (wiring). -/
+def flipFlag : List SlabLin → List SlabLin
+  | x0 :: rest => x0.xor (SlabLin.const 1#64) :: rest
+  | [] => []
+
+theorem flipFlag_holds {w : Nat → BitVec 64} {x : List SlabLin} {v : U256} (hx : Holds w x v)
+    (hv : v = 0 ∨ v = 1) : Holds w (flipFlag x) (U256.eqCheck v 0) := by
+  obtain ⟨x0, x1, x2, x3, rfl, e1, e2, e3, e0⟩ := hx.flag hv
+  refine ⟨rfl, ?_⟩
+  show ((x0.xor (SlabLin.const 1#64)).eval w).toNat + 2 ^ 64 * ((x1.eval w).toNat + 2 ^ 64 *
+    ((x2.eval w).toNat + 2 ^ 64 * ((x3.eval w).toNat + 2 ^ 64 * 0))) = _
+  rw [eval_xor, eval_const, e0, e1, e2, e3]
+  rcases hv with rfl | rfl <;> rfl
+
+/-- `EQ` of two words that are `0` or `1`: the low limbs' XOR with the low bit flipped
+(wiring). -/
+def eqFlags : List SlabLin → List SlabLin → List SlabLin
+  | x0 :: rest, y0 :: _ => (x0.xor y0).xor (SlabLin.const 1#64) :: rest
+  | _, _ => []
+
+theorem eqFlags_holds {w : Nat → BitVec 64} {x y : List SlabLin} {u v : U256} (hx : Holds w x u)
+    (hy : Holds w y v) (hu : u = 0 ∨ u = 1) (hv : v = 0 ∨ v = 1) :
+    Holds w (eqFlags x y) (U256.eqCheck u v) := by
+  obtain ⟨x0, x1, x2, x3, rfl, e1, e2, e3, e0⟩ := hx.flag hu
+  obtain ⟨y0, y1, y2, y3, rfl, -, -, -, f0⟩ := hy.flag hv
+  refine ⟨rfl, ?_⟩
+  show (((x0.xor y0).xor (SlabLin.const 1#64)).eval w).toNat + 2 ^ 64 * ((x1.eval w).toNat + 2 ^ 64 *
+    ((x2.eval w).toNat + 2 ^ 64 * ((x3.eval w).toNat + 2 ^ 64 * 0))) = _
+  rw [eval_xor, eval_xor, eval_const, e0, f0, e1, e2, e3]
+  rcases hu with rfl | rfl <;> rcases hv with rfl | rfl <;> rfl
+
 /-! ## One node over its operands' limbs -/
 
-/-- A one-operand operation on its operand's limbs `x`. -/
-def op1L : Op1 → List SlabLin → SlabM (List SlabLin)
-  | .iszero, x => do
-    let f ← isZeroW x
-    return flagLins f
-  | .not, x => pure (notLins x)
-  | .clz, x => clzL x
-  | .blobhash, _ | .blockhash, _ => do failW; pure (litLins 0)
+/-- A one-operand operation of `a` on its limbs `x`. `ISZERO` of a word that is `0` or `1` by
+its form (`Expr.isFlag`) is its low bit flipped, wiring. -/
+def op1L : Op1 → Expr → List SlabLin → SlabM (List SlabLin)
+  | .iszero, a, x =>
+    if a.isFlag then pure (flipFlag x) else do
+      let f ← isZeroW x
+      return flagLins f
+  | .not, _, x => pure (notLins x)
+  | .clz, _, x => clzL x
+  | .blobhash, _, _ | .blockhash, _, _ => do failW; pure (litLins 0)
 
 /-- A builder's limbs with no division hint. -/
 @[inline] def noH (m : SlabM (List SlabLin)) : SlabM (List SlabLin × List DivHint) := do
@@ -265,9 +330,9 @@ def op2L : Op2 → Expr → Expr → List SlabLin → List SlabLin → SlabM (Li
   | .gt, _, _, x, y => noH do
     let r ← subW y x
     return flagLins r.2
-  | .eq, _, _, x, y => noH do
+  | .eq, a, b, x, y => noH (if a.isFlag && b.isFlag then pure (eqFlags x y) else do
     let f ← isZeroW (List.zipWith SlabLin.xor x y)
-    return flagLins f
+    return flagLins f)
   | .and, _, _, x, y => noH (andW x y)
   | .xor, _, _, x, y => noH (pure (List.zipWith SlabLin.xor x y))
   | .or, _, _, x, y => noH do
@@ -516,7 +581,7 @@ def compileE (L : Loads) (m : Memo) (e : Expr) : SlabM (List SlabLin × Memo) :=
     | .lit n => pure (litLins n, m)
     | .op1 o a => do
       let ra ← compileE L m a
-      let r ← op1L o ra.1
+      let r ← op1L o a ra.1
       return (r, ra.2.add (.op1 o a) r [])
     | .op2 o a b =>
       match hc : chkMul? o a b with
@@ -820,10 +885,12 @@ theorem argsW_sound (w : Nat → BitVec 64) (env : Env) (L : Loads) (hL : LoadsH
 
 theorem op1L_sound (w : Nat → BitVec 64) (env : Env) (o : Op1) (a : Expr) {x : List SlabLin}
     (hx : Holds w x (a.eval env)) :
-    SlabSound w (op1L o x) (fun r => Holds w r ((Expr.op1 o a).eval env)) := by
+    SlabSound w (op1L o a x) (fun r => Holds w r ((Expr.op1 o a).eval env)) := by
   cases o with
   | iszero =>
     rw [op1L]
+    split
+    · next hf => exact SlabSound.pure w _ (flipFlag_holds hx (Expr.isFlag_eval hf env))
     apply (isZeroW_sound w x).step; intro f ⟨_, hfv⟩
     apply SlabSound.pure
     show Holds w (flagLins f) (U256.eqCheck (a.eval env) 0)
@@ -882,6 +949,10 @@ theorem op2L_sound (w : Nat → BitVec 64) (env : Env) (o : Op2) (a b : Expr)
     simpa [GT.gt] using this
   | eq =>
     rw [op2L]; apply noH_holds
+    split
+    · next hf =>
+      simp only [Bool.and_eq_true] at hf
+      exact SlabSound.pure w _ (eqFlags_holds hx hy (Expr.isFlag_eval hf.1 env) (Expr.isFlag_eval hf.2 env))
     apply (isZeroW_sound w _).step; intro f ⟨_, hfv⟩
     apply SlabSound.pure
     show Holds w (flagLins f) (U256.eqCheck (a.eval env) (b.eval env))
@@ -1853,9 +1924,12 @@ termination_by (sizeOf h, 2 + l)
 end
 /-! ## Public words -/
 
-theorem op1L_noPub (o : Op1) (x : List SlabLin) : NoPub (op1L o x) := by
+theorem op1L_noPub (o : Op1) (a : Expr) (x : List SlabLin) : NoPub (op1L o a x) := by
   cases o with
-  | iszero => exact NoPub.bind (NoPub.of (isZeroW_pubIoRev _)) fun _ => NoPub.pure _
+  | iszero =>
+    simp only [op1L]; split
+    · exact NoPub.pure _
+    · exact NoPub.bind (NoPub.of (isZeroW_pubIoRev _)) fun _ => NoPub.pure _
   | not => exact NoPub.pure _
   | clz => exact NoPub.of (fun s => by simp [op1L, clzL])
   | blobhash | blockhash => exact NoPub.bind failW_noPub fun _ => NoPub.pure _
@@ -1865,7 +1939,11 @@ theorem op2L_noPub (o : Op2) (a b : Expr) (x y : List SlabLin) : NoPub (op2L o a
   case add => exact noH_noPub (NoPub.of (addW_pubIoRev _ _))
   case sub | lt | gt =>
     exact noH_noPub (NoPub.bind (NoPub.of (subW_pubIoRev _ _)) fun _ => NoPub.pure _)
-  case eq => exact noH_noPub (NoPub.bind (NoPub.of (isZeroW_pubIoRev _)) fun _ => NoPub.pure _)
+  case eq =>
+    exact noH_noPub (by
+      split
+      · exact NoPub.pure _
+      · exact NoPub.bind (NoPub.of (isZeroW_pubIoRev _)) fun _ => NoPub.pure _)
   case and => exact noH_noPub (NoPub.of (andW_pubIoRev _ _))
   case xor => exact noH_noPub (NoPub.pure _)
   case or => exact noH_noPub (NoPub.bind (NoPub.of (andW_pubIoRev _ _)) fun _ => NoPub.pure _)
@@ -1953,7 +2031,7 @@ theorem compileE_noPub (L : Loads) (m : Memo) (e : Expr) : NoPub (compileE L m e
   · split
     · exact NoPub.pure _
     · exact NoPub.bind (compileE_noPub L m _) fun _ =>
-        NoPub.bind (op1L_noPub _ _) fun _ => NoPub.pure _
+        NoPub.bind (op1L_noPub _ _ _) fun _ => NoPub.pure _
     · split
       · next x y sw hc =>
         have := chkMul?_size hc
