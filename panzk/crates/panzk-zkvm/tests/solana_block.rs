@@ -95,6 +95,9 @@ enum Status {
     Proved,
     StandIn,
     NotProved,
+    /// Prover work a slot needs that this run does not perform (a witness written by a Lean
+    /// emitter), with its time measured where it runs.
+    Outside,
 }
 
 impl Status {
@@ -103,6 +106,7 @@ impl Status {
             Status::Proved => "PROVED",
             Status::StandIn => "STAND-IN",
             Status::NotProved => "NOT PROVED YET",
+            Status::Outside => "MEASURED ELSEWHERE",
         }
     }
 }
@@ -203,14 +207,18 @@ fn finality(slot: u64, rows: &mut Vec<Row>) {
 
     let profile = CircleP256Profile::Everyday80;
     let mut rng = XofRng::from_seed([0x5b; 32]);
+    let t = Instant::now();
     let epoch = BlsEpoch::new::<FpBls381>(n, profile).unwrap();
+    let ep_setup = t.elapsed().as_secs_f64() * 1e3;
     let key_copies = parse_witnesses(&sidecar_circuit("alpenglow_keys_1117.wit"), epoch.keys.circuit.in_size).unwrap();
     reset_peak();
     let t = Instant::now();
     let (_, eproof, tstate) = epoch.prove::<FpBls381>(&key_copies, &mut rng).unwrap();
-    let (ep_ms, ep_mb) = (t.elapsed().as_secs_f64() * 1e3, peak_mb());
+    let (ep_ms, ep_mb) = (t.elapsed().as_secs_f64() * 1e3 + ep_setup, peak_mb());
 
+    let t = Instant::now();
     let prover = BlsCertificate::new::<FpBls381>(n, profile).unwrap();
+    let cert_setup = t.elapsed().as_secs_f64() * 1e3;
     let cert_copies =
         parse_witnesses(&sidecar_circuit(&format!("alpenglow_cert_{certified}_notarize.wit")), prover.cert.circuit.in_size).unwrap();
     let pairing_copy =
@@ -264,7 +272,24 @@ fn finality(slot: u64, rows: &mut Vec<Row>) {
         bytes: Some(eproof.byte_len(&r_epoch.keys)),
         peak_mb: ep_mb,
         core_s: ep_ms / 1e3 * th / EPOCH_SLOTS,
-        note: "epoch 1117's rank map from the carrier's epoch stakes; shared by every certificate of the epoch".into(),
+        note: format!(
+            "epoch 1117's rank map from the carrier's epoch stakes; shared by every certificate of the epoch; prove includes setup ({:.1} s); \
+             the certificate prover's setup ({:.1} s) is once per epoch too",
+            ep_setup / 1e3,
+            cert_setup / 1e3
+        ),
+    });
+    rows.push(Row {
+        part: "finality: certificate witnesses",
+        statement: "Dsig.Sidecar.Bls.Cert.Witness.chain; Dsig.Sidecar.Bls.PairingWitness",
+        instances: format!("{n} certificate copies and one pairing copy"),
+        status: Status::Outside,
+        prove_ms: None,
+        verify_ms: None,
+        bytes: None,
+        peak_mb: None,
+        core_s: 55.7 / 2.0,
+        note: "alpenglow-cert-emit wrote the epoch's key copies and two certificates' in 55.7 s (Mac): at most half of that a certificate".into(),
     });
 }
 
@@ -340,12 +365,14 @@ fn signatures(slot: u64, rows: &mut Vec<Row>) -> (usize, usize) {
     let n = copies.len();
     assert_eq!(n, items.len(), "one input vector per signature of the slot");
     let profile = CircleP256Profile::Everyday80;
-    let sc = ed25519::batch::<Fp25519>(n, profile).unwrap();
-    let mut rng = XofRng::from_seed([0x25; 32]);
     reset_peak();
     let t = Instant::now();
+    let sc = ed25519::batch::<Fp25519>(n, profile).unwrap();
+    let setup_ms = t.elapsed().as_secs_f64() * 1e3;
+    let mut rng = XofRng::from_seed([0x25; 32]);
+    let t = Instant::now();
     let (pubs, proof) = sc.prove::<Fp25519>(&copies, &mut rng).unwrap();
-    let (p_ms, mb) = (t.elapsed().as_secs_f64() * 1e3, peak_mb());
+    let (p_ms, mb) = (t.elapsed().as_secs_f64() * 1e3 + setup_ms, peak_mb());
     let receiver = ed25519::batch::<Fp25519>(n, profile).unwrap();
     let t = Instant::now();
     if status == Status::Proved {
@@ -368,7 +395,26 @@ fn signatures(slot: u64, rows: &mut Vec<Row>) -> (usize, usize) {
         bytes: Some(proof.byte_len(&receiver)),
         peak_mb: mb,
         core_s: p_ms / 1e3 * threads() as f64,
-        note: format!("{what}; k by the receiver over {msg_bytes} message bytes; {}", profile.name()),
+        note: format!(
+            "{what}; prove includes the batch's setup at this size ({:.1} s); k by the receiver over {msg_bytes} message bytes; {}",
+            setup_ms / 1e3,
+            profile.name()
+        ),
+    });
+    // `sidecar-emit ed25519-wire` wrote 1,664 vectors (slots 482,658,242 and 482,658,308) in 85.6 s
+    // on the Mac (compiled Lean, one thread, 2.0 GB).
+    let per_sig = 85.6 / 1664.0;
+    rows.push(Row {
+        part: "signatures: witnesses",
+        statement: "Dsig.Sidecar.Ed25519.Witness.witness",
+        instances: format!("{n} input vectors of 3,343 elements"),
+        status: Status::Outside,
+        prove_ms: None,
+        verify_ms: None,
+        bytes: None,
+        peak_mb: None,
+        core_s: per_sig * n as f64,
+        note: format!("sidecar-emit ed25519-wire, {:.0} ms a signature (85.6 s for 1,664, Mac, one thread)", per_sig * 1e3),
     });
     (txs, n)
 }
@@ -449,11 +495,19 @@ fn bank(slot: u64, rows: &mut Vec<Row>) {
             bytes: Some(b),
             peak_mb: mb,
             core_s: p / 1e3 * th,
-            note: format!(
-                "the slot's whole change table from Svm's replay, {how}, {words} words, one transparent proof (Everyday80, off-chain rows); \
-                 witness {:.1} s more (row solver compile over the unrolled rows), not in core-s",
-                w / 1e3
-            ),
+            note: format!("the slot's whole change table from Svm's replay, {how}, {words} words, one transparent proof (Everyday80, off-chain rows)"),
+        });
+        rows.push(Row {
+            part: "bank: witness",
+            statement: "-",
+            instances: format!("{words} words"),
+            status: Status::Proved,
+            prove_ms: Some(w),
+            verify_ms: None,
+            bytes: None,
+            peak_mb: None,
+            core_s: w / 1e3 * th,
+            note: "generic solver setup (CompiledWordWitness compiled over the unrolled rows, then run); a run order from the step's definitions removes it".into(),
         });
         return;
     }
@@ -467,9 +521,10 @@ fn bank(slot: u64, rows: &mut Vec<Row>) {
         ));
         return;
     };
-    let (p, v, b, mb, arx, _, _) = bank_proof(&slcl, &vec);
+    let (p, v, b, mb, arx, _, w) = bank_proof(&slcl, &vec);
     let n: usize = arx.iter().sum();
     let per = p / 1e3 * th / n as f64;
+    let wper = w / 1e3 * th / n as f64;
     rows.push(Row {
         part: "bank: lattice hash and bank hash",
         statement: "Solana.OpenStep.stepCircuit_step",
@@ -485,6 +540,21 @@ fn bank(slot: u64, rows: &mut Vec<Row>) {
              {REF_BLAKE3_WHOLE} compressions, {:.0} core-s; the slot's bank step is not in SOLANA_BLOCK_DIR",
             per * 1e6,
             per * REF_BLAKE3_WHOLE as f64,
+        ),
+    });
+    rows.push(Row {
+        part: "bank: witness",
+        statement: "-",
+        instances: format!("for {REF_BLAKE3_OPENED} compressions"),
+        status: Status::StandIn,
+        prove_ms: Some(w),
+        verify_ms: None,
+        bytes: None,
+        peak_mb: None,
+        core_s: wper * REF_BLAKE3_OPENED as f64,
+        note: format!(
+            "generic solver setup on the private bank ({:.0} us a compression), scaled; a run order removes it; slot 482,658,308's own: 75.3 s (hashco, bench core)",
+            wper * 1e6
         ),
     });
 }
@@ -572,13 +642,15 @@ fn print_table(slot: u64, txs: usize, sigs: usize, rows: &[Row]) {
     let proved = sum(&|r| r.status == Status::Proved);
     let stand = sum(&|r| r.status == Status::StandIn);
     let est = sum(&|r| r.status == Status::NotProved);
+    let outside = sum(&|r| r.status == Status::Outside);
     let unpriced: Vec<&str> = rows.iter().filter(|r| r.status == Status::NotProved && r.core_s == 0.0).map(|r| r.part).collect();
-    let total = proved + stand + est;
+    let total = proved + stand + est + outside;
     let bytes: usize = rows.iter().filter_map(|r| r.bytes).sum();
     let verify: f64 = rows.iter().filter(|r| r.part != "finality: epoch key table").filter_map(|r| r.verify_ms).sum();
     let latency = rows.iter().filter(|r| r.part != "finality: epoch key table").filter_map(|r| r.prove_ms).fold(0.0f64, f64::max) / 1e3;
     println!(
-        "core-seconds per slot: {total:.1} = proved {proved:.1} + stand-in {stand:.1} + estimated {est:.1}; unpriced: {unpriced:?}"
+        "core-seconds per slot: {total:.1} = proved {proved:.1} + stand-in {stand:.1} + measured elsewhere {outside:.1} + estimated {est:.1}; \
+         every wall second a prover spends per slot counts, witnesses and setup included; unpriced: {unpriced:?}"
     );
     println!(
         "cores to keep up with {SLOT_SECONDS} s slots: {:.0} (proved parts alone {:.1}); proofs measured {bytes} B, receiver {verify:.1} ms a slot",
