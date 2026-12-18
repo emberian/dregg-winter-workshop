@@ -50,7 +50,6 @@ const MODE_BUILD_W_SINGLE: u32 = 1;
 const MODE_ACCUM_U: u32 = 2;
 const MODE_APPLY_PHI_INPLACE: u32 = 3;
 const MODE_ADD_WORD_DUAL: u32 = 4;
-const MODE_BUILD_W_ACCUM: u32 = 5;
 
 const MODE_SC_MSG_EXT: u32 = 2;
 const MODE_SC_FOLD_EXT: u32 = 3;
@@ -945,51 +944,25 @@ impl GpuBinProverState {
         }
     }
 
-    /// The first stage's block lanes ([`StageCoeffs::banks`]) of the words in VRAM: one pass,
-    /// `binpcs_first_stage` mode 0, downloading `2^k x 64` lanes.
-    fn gpu_banks(&self, hi: &StreamingEq, k: usize) -> Result<Vec<[BinExt; 64]>, Error> {
+    /// The first stage's block lanes of the words in VRAM under each of `his`
+    /// ([`StageCoeffs::banks_many`]): one BANKS pass (`binpcs_first_stage` mode 0) for all of them,
+    /// downloading `his.len() x 2^k x 64` lanes.
+    fn gpu_banks_many(&self, his: &[&StreamingEq], k: usize) -> Result<Vec<Vec<[BinExt; 64]>>, Error> {
         let kk = 1usize << k;
         let h_len = (1usize << self.params.word_vars) >> k;
-        if hi.total_len() != h_len {
-            return Err(Error::Shape(format!("block weights of {} rows for {h_len} blocks", hi.total_len())));
+        if his.is_empty() {
+            return Ok(Vec::new());
         }
-        let lo_len = hi.lo_len();
-        let n_blocks = h_len / lo_len;
-        let eq = pack_eq_subsets(hi);
-        let scales: Vec<BinExt> = (0..n_blocks).map(|b| hi.block_scale(b)).collect();
-        let sc = pack_exts_u32(&scales);
-        let q_groups = kk.div_ceil(4);
-        let n_bgroups = n_blocks.min(BANKS_BLOCK_GROUPS);
-        let out_bytes = (kk * 64 * BIN_EXT_BYTES) as u64;
-        let eq_buf = self.dev.buffer((eq.len() * 4) as u64)?;
-        let sc_buf = self.dev.buffer((sc.len() * 4) as u64)?;
+        let bw = BanksWeights::new(&self.dev, his, h_len)?;
+        let out_bytes = (his.len() * kk * 64 * BIN_EXT_BYTES) as u64;
         let out_buf = self.dev.buffer(out_bytes)?;
-        let steps = [
-            Step::Upload(&eq_buf, u32s_as_bytes(&eq)),
-            Step::Upload(&sc_buf, u32s_as_bytes(&sc)),
-            Step::Zero(&out_buf, out_bytes),
-            Step::TimerStart,
-            Step::Dispatch8(
-                Kernel::BinPcsFirstStage,
-                vec![&self.coeffs_buf, &eq_buf, &sc_buf, &out_buf],
-                [
-                    0,
-                    to_u32(n_blocks, "n_blocks")?,
-                    to_u32(kk, "stride")?,
-                    to_u32(lo_len, "lo_len")?,
-                    to_u32(q_groups, "q_groups")?,
-                    to_u32(n_bgroups, "n_bgroups")?,
-                    0,
-                    0,
-                ],
-                to_u32(q_groups * n_bgroups, "groups")?,
-            ),
-            Step::TimerStop,
-            Step::Download(&out_buf, 0, out_bytes),
-        ];
+        let mut steps = vec![Step::Zero(&out_buf, out_bytes), Step::TimerStart];
+        bw.dispatches(&self.dev, &self.coeffs_buf, &out_buf, kk, &mut steps)?;
+        steps.push(Step::TimerStop);
+        steps.push(Step::Download(&out_buf, 0, out_bytes));
         let lanes = self.dev.run_with(&steps, |slices| unpack_exts_bytes(slices[0]))?;
         self.record_kernel_ms();
-        Ok(lanes.chunks_exact(64).map(|c| c.try_into().expect("64 lanes")).collect())
+        Ok(lanes.chunks_exact(kk * 64).map(|c| c.chunks_exact(64).map(|l| l.try_into().expect("64 lanes")).collect()).collect())
     }
 
     /// The first stage's block dots ([`StageCoeffs::block_dots`]) of the words in VRAM:
@@ -1159,7 +1132,8 @@ impl GpuBinProverState {
         // 1. The lanes, from block lanes of the words in VRAM ([`first_stage`]): their sum over
         //    the block positions is the lanes the transcript absorbs.
         let k0 = params.fold_schedule[0];
-        let banks: Vec<ClaimBanks> = claims.iter().map(|(z, _)| ClaimBanks::new(self, z, k0)).collect();
+        let zs: Vec<&[BinExt]> = claims.iter().map(|(z, _)| z.as_slice()).collect();
+        let banks = ClaimBanks::many(self, &zs, k0);
         let mut lane_evals = Vec::with_capacity(claims.len());
         for bank in &banks {
             let s_vec = bank.lanes();
@@ -1616,6 +1590,8 @@ struct GpuColumns<'a> {
     phi_lut: std::cell::RefCell<Option<Buffer>>,
     /// The blocks a word claim reads `tau` at, as uploaded for the GATHER kernel.
     at_idx: Option<(Vec<usize>, Buffer)>,
+    /// The claims' block weights, uploaded at the first column.
+    banks: Option<BanksWeights>,
 }
 
 const MODE_FS_BANKS: u32 = 0;
@@ -1627,14 +1603,9 @@ const MODE_FS_TAU: u32 = 2;
 const MODE_FS_DELTA: u32 = 3;
 const MODE_FS_CONTRACT: u32 = 4;
 const MODE_FS_GATHER: u32 = 5;
-
-/// A block-weight table ([`StreamingEq`]) packed for the BANKS and BUILD_W kernels: its low table,
-/// its block scales, `lo_len` and `lo_vars`.
-fn pack_block_weights(hi: &StreamingEq) -> (Vec<u32>, Vec<u32>, usize, usize) {
-    let n_blocks = hi.total_len() / hi.lo_len();
-    let scales: Vec<BinExt> = (0..n_blocks).map(|b| hi.block_scale(b)).collect();
-    (pack_exts_u32(hi.lo_table()), pack_exts_u32(&scales), hi.lo_len(), hi.lo_vars())
-}
+const MODE_FS_FOLDED_W: u32 = 6;
+/// Values `h` a FOLDED_W workgroup takes (four an invocation), fewer when a block is shorter.
+const FOLDED_W_SPAN: usize = 1024;
 
 /// `binpcs_first_stage` mode 5: `out[i]` the `len` u32 of entry `idx[i]` of `tab` (BinExt
 /// entries, `len = 10`) or of `words` read as u32 pairs (`from_words`, blocks of `len / 2` words).
@@ -1648,39 +1619,92 @@ fn gather_dispatch<'b>(words: &'b Buffer, tab: &'b Buffer, idx: &'b Buffer, out:
     ))
 }
 
-/// `binpcs_first_stage` mode 4: `out[a |e| + b] = contract(lanes[a], e[b])` for `n_a` lanes of 64
-/// BinExt each, one workgroup per lane and 32 scalars.
-fn contract_dispatch<'b>(lut: &'b Buffer, lanes: &'b Buffer, e: &'b Buffer, out: &'b Buffer, n_a: usize, n_b: usize) -> Result<Step<'b>, Error> {
+/// `binpcs_first_stage` mode 4: `out[a n_b + b] = contract(lanes[a], e[a / per][b])` for `n_a` lanes
+/// of 64 BinExt each (every `per` of them one claim's, with its own `n_b` scalars), one workgroup
+/// per lane and 32 scalars.
+fn contract_dispatch<'b>(lut: &'b Buffer, lanes: &'b Buffer, e: &'b Buffer, out: &'b Buffer, n_a: usize, n_b: usize, per: usize) -> Result<Step<'b>, Error> {
     Ok(Step::Dispatch8(
         Kernel::BinPcsFirstStage,
         vec![lut, lanes, e, out],
-        [MODE_FS_CONTRACT, to_u32(n_a, "lanes")?, to_u32(n_b, "scalars")?, 0, 0, 0, 0, 0],
+        [MODE_FS_CONTRACT, to_u32(n_a, "lanes")?, to_u32(n_b, "scalars")?, to_u32(per.max(1), "lanes a claim")?, 0, 0, 0, 0],
         to_u32(n_a * n_b.div_ceil(32), "groups")?,
     ))
 }
 
-/// The subset sums of a block weight's low table four entries at a time, the BANKS kernel's
-/// `tab`: `out[(g 16 + x) 5 + l]` (a u64 as two u32) is limb `l` of the sum of `eq_lo[4 g + i]`
-/// over the bits `i` of `x` (entries past the table count as zero).
-fn pack_eq_subsets(hi: &StreamingEq) -> Vec<u32> {
-    let lo = hi.lo_table();
-    let groups = lo.len().div_ceil(4);
-    let mut out = vec![0u32; groups * 16 * 5 * 2];
-    for g in 0..groups {
-        for x in 1..16usize {
-            let i = x.trailing_zeros() as usize;
-            let prev = x & (x - 1);
-            let e = lo.get(4 * g + i).copied().unwrap_or(BinExt::ZERO);
-            for l in 0..5 {
-                let at = ((g * 16 + prev) * 5 + l) * 2;
-                let v = (u64::from(out[at]) | (u64::from(out[at + 1]) << 32)) ^ e.0[l].0;
-                let to = ((g * 16 + x) * 5 + l) * 2;
-                out[to] = v as u32;
-                out[to + 1] = (v >> 32) as u32;
-            }
+/// Claims' block weights in VRAM for the BANKS kernel (`binpcs_first_stage` mode 0): claim `c`'s
+/// `hi_c(h) = eq[c][h mod lo_len] scales[c][h / lo_len]`, one split for all claims. An eq or
+/// monomial table factors over any split of its bits, `hi(r + b L) = hi(r) hi(b L) / hi(0)`, so
+/// when every `hi(0)` is one the blocks are as long as gives at most [`BANKS_BLOCK_GROUPS`] of them
+/// (one block, one scaling, a workgroup); otherwise they are the tables' own low blocks.
+struct BanksWeights {
+    eq: Buffer,
+    scales: Buffer,
+    lo_len: usize,
+    n_blocks: usize,
+    claims: usize,
+    /// The tables these are, by address and length (a stage passes the same ones every round).
+    of: Vec<(usize, usize)>,
+}
+
+impl BanksWeights {
+    fn new(dev: &Device, his: &[&StreamingEq], h_len: usize) -> Result<Self, Error> {
+        let lo0 = his.first().map_or(1, |hi| hi.lo_len());
+        if his.iter().any(|hi| hi.total_len() != h_len || hi.lo_len() != lo0) {
+            return Err(Error::Shape(format!("block weights of one split over {h_len} blocks")));
         }
+        let resplit = his.iter().all(|hi| hi.eval_at(0) == BinExt::ONE);
+        let lo_len = if resplit { (h_len / BANKS_BLOCK_GROUPS).clamp(lo0, h_len) } else { lo0 };
+        let n_blocks = h_len / lo_len;
+        let eq: Vec<BinExt> = dsig_field::par::map_range(his.len() * lo_len, 1 << 10, |i| {
+            let (hi, r) = (his[i / lo_len], i % lo_len);
+            if resplit { hi.eval_at(r) } else { hi.lo_table()[r] }
+        });
+        let scales: Vec<BinExt> = dsig_field::par::map_range(his.len() * n_blocks, 1 << 8, |i| {
+            let (hi, b) = (his[i / n_blocks], i % n_blocks);
+            if resplit { hi.eval_at(b * lo_len) } else { hi.block_scale(b) }
+        });
+        let (eq_words, sc_words) = (pack_exts_u32(&eq), pack_exts_u32(&scales));
+        let (eq_buf, sc_buf) = (dev.buffer((eq_words.len() * 4) as u64)?, dev.buffer((sc_words.len() * 4) as u64)?);
+        dev.run_with(&[Step::Upload(&eq_buf, u32s_as_bytes(&eq_words)), Step::Upload(&sc_buf, u32s_as_bytes(&sc_words))], |_| ())?;
+        let of = his.iter().map(|hi| (*hi as *const StreamingEq as usize, hi.total_len())).collect();
+        Ok(Self { eq: eq_buf, scales: sc_buf, lo_len, n_blocks, claims: his.len(), of })
     }
-    out
+
+    fn is_of(&self, his: &[&StreamingEq]) -> bool {
+        his.len() == self.of.len() && his.iter().zip(&self.of).all(|(hi, &(at, len))| (*hi as *const StreamingEq as usize, hi.total_len()) == (at, len))
+    }
+
+    /// The BANKS dispatches of every claim over `words` (`n_blocks lo_len` rows of `stride`
+    /// u64), adding into `out` (`claims x stride x 64` BinExt, zeroed by the caller): as many
+    /// claims a dispatch as the device's workgroup count allows.
+    fn dispatches<'b>(&'b self, dev: &Device, words: &'b Buffer, out: &'b Buffer, stride: usize, steps: &mut Vec<Step<'b>>) -> Result<(), Error> {
+        let q_groups = stride.div_ceil(4);
+        let n_bgroups = self.n_blocks.min(BANKS_BLOCK_GROUPS);
+        let per_claim = q_groups * n_bgroups;
+        let max_groups = dev.info().max_work_group_count_x as usize;
+        let chunk = (max_groups / per_claim).max(1);
+        let mut c0 = 0;
+        while c0 < self.claims {
+            let n = chunk.min(self.claims - c0);
+            steps.push(Step::Dispatch8(
+                Kernel::BinPcsFirstStage,
+                vec![words, &self.eq, &self.scales, out],
+                [
+                    MODE_FS_BANKS,
+                    to_u32(self.n_blocks, "n_blocks")?,
+                    to_u32(stride, "stride")?,
+                    to_u32(self.lo_len, "lo_len")?,
+                    to_u32(q_groups, "q_groups")?,
+                    to_u32(n_bgroups, "n_bgroups")?,
+                    to_u32(c0, "first claim")?,
+                    0,
+                ],
+                to_u32(n * per_claim, "groups")?,
+            ));
+            c0 += n;
+        }
+        Ok(())
+    }
 }
 
 impl<'a> GpuColumns<'a> {
@@ -1689,7 +1713,7 @@ impl<'a> GpuColumns<'a> {
         let bytes = (h_len * BIN_EXT_BYTES) as u64;
         let (l, tau, delta) = (st.dev.buffer(bytes)?, st.dev.buffer(bytes)?, st.dev.buffer(bytes)?);
         st.dev.run_with(&[Step::Zero(&delta, bytes)], |_| ())?;
-        Ok(Self { st, k, h_len, factors: [BinExt::ONE], l, tau, delta, pending: None, phi_lut: std::cell::RefCell::new(None), at_idx: None })
+        Ok(Self { st, k, h_len, factors: [BinExt::ONE], l, tau, delta, pending: None, phi_lut: std::cell::RefCell::new(None), at_idx: None, banks: None })
     }
 
     fn fail(e: Error) -> ! {
@@ -1733,6 +1757,9 @@ impl<'a> GpuColumns<'a> {
             let buf = self.st.dev.buffer((idx.len() * 4) as u64)?;
             self.at_idx = Some((at.to_vec(), buf));
         }
+        if self.banks.as_ref().is_none_or(|bw| !bw.is_of(his)) {
+            self.banks = if his.is_empty() { None } else { Some(BanksWeights::new(&self.st.dev, his, self.h_len)?) };
+        }
         let lut = self.phi_lut(pows)?;
         let dev = &self.st.dev;
         let h = to_u32(self.h_len, "blocks")?;
@@ -1742,25 +1769,14 @@ impl<'a> GpuColumns<'a> {
         let sc_buf = dev.buffer((sc_words.len().max(1) * 4) as u64)?;
         let beta_buf = dev.buffer(BIN_EXT_BYTES as u64)?;
         let dummy = dev.buffer(16)?;
-        let packed: Vec<(Vec<u32>, Vec<u32>, usize, usize, Vec<u32>)> = his
-            .iter()
-            .zip(es)
-            .map(|(hi, e)| {
-                let (_, bs, lo_len, lo_vars) = pack_block_weights(hi);
-                (pack_eq_subsets(hi), bs, lo_len, lo_vars, pack_exts_u32(e))
-            })
-            .collect();
-        let lanes_bytes = (5 * 64 * BIN_EXT_BYTES) as u64;
-        let mut tables = Vec::with_capacity(his.len());
-        for ((eq, bs, _, _, e), es) in packed.iter().zip(es) {
-            tables.push((
-                dev.buffer((eq.len() * 4) as u64)?,
-                dev.buffer((bs.len() * 4) as u64)?,
-                dev.buffer(lanes_bytes)?,
-                dev.buffer((e.len() * 4) as u64)?,
-                dev.buffer((5 * es.len() * BIN_EXT_BYTES) as u64)?,
-            ));
+        let kk = 1usize << self.k;
+        if es.iter().any(|e| e.len() != kk) {
+            return Err(Error::Shape(format!("a claim's scalars for {kk} block positions")));
         }
+        let e_words = pack_exts_u32(&es.iter().flat_map(|e| e.iter().copied()).collect::<Vec<_>>());
+        let lanes_bytes = (his.len() * 5 * 64 * BIN_EXT_BYTES) as u64;
+        let (lanes, e_buf) = (dev.buffer(lanes_bytes.max(16))?, dev.buffer((e_words.len().max(1) * 4) as u64)?);
+        let limbs_out = dev.buffer((his.len() * 5 * kk * BIN_EXT_BYTES).max(16) as u64)?;
         let groups = groups_capped(dev, self.h_len.div_ceil(256))?;
         let mut steps = vec![Step::Upload(&row_buf, u32s_as_bytes(&row))];
         if !sc_words.is_empty() {
@@ -1774,11 +1790,9 @@ impl<'a> GpuColumns<'a> {
         if let (Some(idx), Some(buf)) = (&new_idx, at_idx) {
             steps.push(Step::Upload(buf, u32s_as_bytes(idx)));
         }
-        for ((eq, bs, _, _, e), (eq_buf, bs_buf, lanes, e_buf, _)) in packed.iter().zip(&tables) {
-            steps.push(Step::Upload(eq_buf, u32s_as_bytes(eq)));
-            steps.push(Step::Upload(bs_buf, u32s_as_bytes(bs)));
-            steps.push(Step::Upload(e_buf, u32s_as_bytes(e)));
-            steps.push(Step::Zero(lanes, lanes_bytes));
+        if !his.is_empty() {
+            steps.push(Step::Upload(&e_buf, u32s_as_bytes(&e_words)));
+            steps.push(Step::Zero(&lanes, lanes_bytes));
         }
         steps.push(Step::TimerStart);
         if beta.is_some() {
@@ -1796,58 +1810,59 @@ impl<'a> GpuColumns<'a> {
             [MODE_FS_TAU, h, 0, to_u32(lg_pairs, "lg_pairs")?, 0, 0, 0, 0],
             groups,
         ));
-        for ((_, _, lo_len, _, _), (eq_buf, bs_buf, lanes, _, _)) in packed.iter().zip(&tables) {
-            let n_blocks = self.h_len / lo_len;
-            let n_bgroups = n_blocks.min(BANKS_BLOCK_GROUPS);
-            steps.push(Step::Dispatch8(
-                Kernel::BinPcsFirstStage,
-                vec![&self.tau, eq_buf, bs_buf, lanes],
-                [MODE_FS_BANKS, to_u32(n_blocks, "n_blocks")?, 5, to_u32(*lo_len, "lo_len")?, 2, to_u32(n_bgroups, "n_bgroups")?, 0, 0],
-                to_u32(2 * n_bgroups, "groups")?,
-            ));
-        }
-        for ((_, _, lanes, e_buf, out), e) in tables.iter().zip(es) {
-            steps.push(contract_dispatch(&lut, lanes, e_buf, out, 5, e.len())?);
+        if let Some(bw) = &self.banks {
+            bw.dispatches(dev, &self.tau, &lanes, 5, &mut steps)?;
+            steps.push(contract_dispatch(&lut, &lanes, &e_buf, &limbs_out, his.len() * 5, kk, 5)?);
         }
         if let (Some(out), Some(idx)) = (&at_out, at_idx) {
             steps.push(gather_dispatch(&dummy, &self.tau, idx, out, at.len(), 10, false, dev)?);
         }
         steps.push(Step::TimerStop);
         steps.push(Step::Download(&self.l, ((self.h_len - 1) * BIN_EXT_BYTES) as u64, BIN_EXT_BYTES as u64));
-        for (_, _, _, _, out) in &tables {
-            steps.push(Step::Download(out, 0, out.size()));
-        }
+        steps.push(Step::Download(&limbs_out, 0, (his.len() * 5 * kk * BIN_EXT_BYTES) as u64));
         if let Some(out) = &at_out {
             steps.push(Step::Download(out, 0, out.size()));
         }
+        let claims = his.len();
         let col = dev.run_with(&steps, |slices| {
             let last = unpack_exts_bytes(slices[0])[0];
-            let limbs = (0..tables.len()).map(|c| unpack_exts_bytes(slices[1 + c])).collect();
-            let at = if at_out.is_none() { Vec::new() } else { unpack_exts_bytes(slices[1 + tables.len()]) };
+            let limbs = unpack_exts_bytes(slices[1]).chunks_exact(5 * kk).take(claims).map(<[BinExt]>::to_vec).collect();
+            let at = if at_out.is_none() { Vec::new() } else { unpack_exts_bytes(slices[2]) };
             Column { last, limbs, at }
         })?;
         self.st.record_kernel_ms();
         Ok(col)
     }
 
-    fn contracts_on_device(&self, lanes: &[[BinExt; 64]], es: &[BinExt], pows: &[BinExt; 320]) -> Result<Vec<BinExt>, Error> {
+    /// `contract(lanes[a], es[b])` of each `(lanes, es)` item (one claim's lanes and scalars), all
+    /// items one CONTRACT dispatch when they have one shape.
+    fn contracts_on_device(&self, items: &[(&[[BinExt; 64]], &[BinExt])], pows: &[BinExt; 320]) -> Result<Vec<Vec<BinExt>>, Error> {
+        let Some(&(l0, e0)) = items.first() else { return Ok(Vec::new()) };
+        let (n_a, n_b) = (l0.len(), e0.len());
+        if items.iter().any(|(l, e)| l.len() != n_a || e.len() != n_b) {
+            return items.iter().map(|&item| Ok(self.contracts_on_device(&[item], pows)?.remove(0))).collect();
+        }
+        if n_a == 0 || n_b == 0 {
+            return Ok(vec![Vec::new(); items.len()]);
+        }
         let lut = self.phi_lut(pows)?;
         let dev = &self.st.dev;
-        let flat: Vec<BinExt> = lanes.iter().flatten().copied().collect();
-        let (l_words, e_words) = (pack_exts_u32(&flat), pack_exts_u32(es));
-        let out_bytes = (lanes.len() * es.len() * BIN_EXT_BYTES) as u64;
+        let flat: Vec<BinExt> = items.iter().flat_map(|(l, _)| l.iter().flatten().copied()).collect();
+        let es: Vec<BinExt> = items.iter().flat_map(|(_, e)| e.iter().copied()).collect();
+        let (l_words, e_words) = (pack_exts_u32(&flat), pack_exts_u32(&es));
+        let out_bytes = (items.len() * n_a * n_b * BIN_EXT_BYTES) as u64;
         let (l_buf, e_buf, out) = (dev.buffer((l_words.len() * 4) as u64)?, dev.buffer((e_words.len() * 4) as u64)?, dev.buffer(out_bytes)?);
         let steps = [
             Step::Upload(&l_buf, u32s_as_bytes(&l_words)),
             Step::Upload(&e_buf, u32s_as_bytes(&e_words)),
             Step::TimerStart,
-            contract_dispatch(&lut, &l_buf, &e_buf, &out, lanes.len(), es.len())?,
+            contract_dispatch(&lut, &l_buf, &e_buf, &out, items.len() * n_a, n_b, n_a)?,
             Step::TimerStop,
             Step::Download(&out, 0, out_bytes),
         ];
         let v = dev.run_with(&steps, |slices| unpack_exts_bytes(slices[0]))?;
         self.st.record_kernel_ms();
-        Ok(v)
+        Ok(v.chunks_exact(n_a * n_b).map(<[BinExt]>::to_vec).collect())
     }
 
     #[allow(clippy::type_complexity)]
@@ -1868,17 +1883,17 @@ impl<'a> GpuColumns<'a> {
         let beta_buf = dev.buffer(BIN_EXT_BYTES as u64)?;
         let dummy = dev.buffer(16)?;
         let groups = groups_capped(dev, self.h_len.div_ceil(256))?;
-        let packed: Vec<(Vec<u32>, Vec<u32>, usize, usize, Vec<u32>)> = psis
-            .iter()
-            .map(|(images, hi)| {
-                let (eq, bs, lo_len, lo_vars) = pack_block_weights(hi);
-                (eq, bs, lo_len, lo_vars, pack_phi_nibble_lut(images))
-            })
-            .collect();
-        let mut tables = Vec::with_capacity(packed.len());
-        for (eq, bs, _, _, lut) in &packed {
-            tables.push((dev.buffer((eq.len() * 4) as u64)?, dev.buffer((bs.len() * 4) as u64)?, dev.buffer((lut.len() * 4) as u64)?));
-        }
+        // The folded weight's claims: their block weights (the stage's, when these are its claims'),
+        // their psi tables in one buffer.
+        let his: Vec<&StreamingEq> = psis.iter().map(|(_, hi)| *hi).collect();
+        let fresh = match &self.banks {
+            Some(bw) if bw.is_of(&his) => None,
+            _ if his.is_empty() => None,
+            _ => Some(BanksWeights::new(dev, &his, self.h_len)?),
+        };
+        let weights = fresh.as_ref().or(self.banks.as_ref()).filter(|_| !his.is_empty());
+        let luts: Vec<u32> = psis.iter().flat_map(|(images, _)| pack_phi_nibble_lut(images)).collect();
+        let lut_buf = dev.buffer((luts.len().max(1) * 4) as u64)?;
         // A word claim's weight: its values at the submasks of the union of their blocks, in
         // increasing order (WordStage::weight), added by deposit.
         let mask = adds.iter().fold(0usize, |m, &(b, _)| m | b);
@@ -1900,15 +1915,15 @@ impl<'a> GpuColumns<'a> {
         if let Some(beta) = &beta {
             steps.push(Step::Upload(&beta_buf, u32s_as_bytes(beta)));
         }
-        for ((eq, bs, _, _, lut), (eq_buf, bs_buf, lut_buf)) in packed.iter().zip(&tables) {
-            steps.push(Step::Upload(eq_buf, u32s_as_bytes(eq)));
-            steps.push(Step::Upload(bs_buf, u32s_as_bytes(bs)));
-            steps.push(Step::Upload(lut_buf, u32s_as_bytes(lut)));
+        if !luts.is_empty() {
+            steps.push(Step::Upload(&lut_buf, u32s_as_bytes(&luts)));
         }
         if !adds.is_empty() {
             steps.push(Step::Upload(&add_buf, u32s_as_bytes(&add_words)));
         }
-        steps.push(Step::Zero(&w, bytes));
+        if weights.is_none() {
+            steps.push(Step::Zero(&w, bytes));
+        }
         steps.push(Step::Zero(&out_msg, (4 * BIN_EXT_BYTES) as u64));
         steps.push(Step::TimerStart);
         if beta.is_some() {
@@ -1920,13 +1935,13 @@ impl<'a> GpuColumns<'a> {
             [MODE_FS_BLOCK_DOT, h, to_u32(1 << self.k, "stride")?, 0, 1, 0, 0, 0],
             groups,
         ));
-        let w_groups = groups_capped(dev, self.h_len.div_ceil(64))?;
-        for ((_, _, _, lo_vars, _), (eq_buf, bs_buf, lut_buf)) in packed.iter().zip(&tables) {
+        if let Some(bw) = weights {
+            let span = bw.lo_len.min(FOLDED_W_SPAN);
             steps.push(Step::Dispatch8(
-                Kernel::BinPcsLaneW,
-                vec![&dummy, eq_buf, bs_buf, &w, lut_buf],
-                [MODE_BUILD_W_ACCUM, h, *lo_vars as u32, 0, 0, 0, 0, 0],
-                w_groups,
+                Kernel::BinPcsFirstStage,
+                vec![&lut_buf, &bw.eq, &bw.scales, &w],
+                [MODE_FS_FOLDED_W, h, 0, to_u32(bw.lo_len, "lo_len")?, to_u32(bw.n_blocks, "n_blocks")?, to_u32(bw.claims, "claims")?, 0, 0],
+                to_u32(self.h_len.div_ceil(span), "groups")?,
             ));
         }
         if !adds.is_empty() {
@@ -1989,7 +2004,11 @@ impl StageColumns for GpuColumns<'_> {
     }
 
     fn contracts(&self, lanes: &[[BinExt; 64]], es: &[BinExt], _phi: &PhiLut, pows: &[BinExt; 320]) -> Vec<BinExt> {
-        self.contracts_on_device(lanes, es, pows).unwrap_or_else(|e| Self::fail(e))
+        self.contracts_on_device(&[(lanes, es)], pows).unwrap_or_else(|e| Self::fail(e)).pop().expect("one item")
+    }
+
+    fn contracts_many(&self, items: &[(&[[BinExt; 64]], &[BinExt])], _phi: &PhiLut, pows: &[BinExt; 320]) -> Vec<Vec<BinExt>> {
+        self.contracts_on_device(items, pows).unwrap_or_else(|e| Self::fail(e))
     }
 }
 
@@ -1999,7 +2018,12 @@ impl StageCoeffs for GpuBinProverState {
     }
 
     fn banks(&self, hi: &StreamingEq, k: usize) -> Vec<[BinExt; 64]> {
-        self.gpu_banks(hi, k).unwrap_or_else(|e| panic!("Vulkan first-stage block lanes failed inside explicit GPU accelerator (no silent CPU fallback): {e}"))
+        self.banks_many(&[hi], k).pop().expect("one claim's lanes")
+    }
+
+    fn banks_many(&self, his: &[&StreamingEq], k: usize) -> Vec<Vec<[BinExt; 64]>> {
+        self.gpu_banks_many(his, k)
+            .unwrap_or_else(|e| panic!("Vulkan first-stage block lanes failed inside explicit GPU accelerator (no silent CPU fallback): {e}"))
     }
 
     fn block_dots(&self, row: &[BinExt], from: usize, k: usize) -> Vec<BinExt> {
