@@ -2458,8 +2458,28 @@ pub(crate) fn accumulate_step_weights_sides(
 /// Dense only when the terms can touch at least one eighth of a row. Keep dense arithmetic on
 /// the common high-occupancy rows, including the vectorized final contraction.
 enum WordCoefficients {
-    Sparse(std::collections::BTreeMap<usize, BinExt>),
-    Dense(Vec<BinExt>),
+    Sparse(SparseRow),
+    Dense(dsig_field::arena::Buf<BinExt>),
+}
+
+/// A sparse shift's words in increasing order, each once, and their coefficients (a coefficient
+/// may be zero where contributions cancel).
+#[derive(Default)]
+struct SparseRow {
+    words: Vec<usize>,
+    values: Vec<BinExt>,
+}
+
+impl SparseRow {
+    fn len(&self) -> usize {
+        self.words.len()
+    }
+
+    /// The entries whose words lie in `lo .. hi`.
+    fn range(&self, lo: usize, hi: usize) -> impl Iterator<Item = (usize, BinExt)> + '_ {
+        let (a, b) = (self.words.partition_point(|&w| w < lo), self.words.partition_point(|&w| w < hi));
+        self.words[a..b].iter().copied().zip(self.values[a..b].iter().copied())
+    }
 }
 
 impl WordCoefficients {
@@ -2472,7 +2492,7 @@ impl WordCoefficients {
                 }
             }
             Self::Sparse(row) => {
-                for (&i, &v) in row {
+                for (i, v) in row.range(0, usize::MAX) {
                     if v != BinExt::ZERO { visit(i, v); }
                 }
             }
@@ -2484,7 +2504,7 @@ impl WordCoefficients {
         match self {
             Self::Dense(row) => wts[..take].copy_from_slice(&row[lo..lo + take]),
             Self::Sparse(row) => {
-                for (&w, &v) in row.range(lo..lo + take) {
+                for (w, v) in row.range(lo, lo + take) {
                     wts[w - lo] = v;
                 }
             }
@@ -2497,7 +2517,7 @@ impl WordCoefficients {
         match self {
             Self::Dense(row) => mul_add_slice(factor, &row[off..off + dest.len()], dest),
             Self::Sparse(row) => {
-                for (&w, &c) in row.range(off..off + dest.len()) {
+                for (w, c) in row.range(off, off + dest.len()) {
                     if c != BinExt::ZERO {
                         dest[w - off] ^= factor * c;
                     }
@@ -2630,25 +2650,29 @@ fn flat_word_coefficients(
     });
     let combine = |acc: &Sides| scaled[0] * acc[0] ^ scaled[1] * acc[1] ^ scaled[2] * acc[2];
 
-    let dense_ops: Vec<Vec<BinExt>> = par::map_range(kd, 1, |d| {
-        let mut row = vec![BinExt::ZERO; num_words];
-        for (task, (dense, _)) in parts.iter().enumerate() {
-            let (w0, w1) = range(task);
-            for w in w0..w1 {
-                let at = ((w - w0) * kd + d) * 3;
-                row[w] = combine(&[dense[at], dense[at + 1], dense[at + 2]]);
-            }
-        }
-        row
-    });
-    let mut dense_ops: Vec<Option<Vec<BinExt>>> = dense_ops.into_iter().map(Some).collect();
-    let mut sparse_ops: Vec<BTreeMap<usize, BinExt>> = vec![BTreeMap::new(); ks];
+    let mut dense_ops: Vec<Option<dsig_field::arena::Buf<BinExt>>> = (0..kd)
+        .map(|d| {
+            Some(dsig_field::arena::fill(num_words, BinExt::ZERO, 1 << 14, |off, chunk| {
+                for (task, (dense, _)) in parts.iter().enumerate() {
+                    let (w0, w1) = range(task);
+                    for w in w0.max(off)..w1.min(off + chunk.len()) {
+                        let at = ((w - w0) * kd + d) * 3;
+                        chunk[w - off] = combine(&[dense[at], dense[at + 1], dense[at + 2]]);
+                    }
+                }
+            }))
+        })
+        .collect();
+    // The tasks' word ranges increase with the task, so their entries joined in task order are
+    // in increasing order of word.
+    let mut sparse_ops: Vec<SparseRow> = (0..ks).map(|_| SparseRow::default()).collect();
     for (_, sparse) in parts {
         for (into, from) in sparse_ops.iter_mut().zip(sparse) {
-            into.extend(from.iter().map(|(&w, acc)| (w, combine(acc))));
+            into.words.extend(from.keys());
+            into.values.extend(from.values().map(combine));
         }
     }
-    let mut sparse_ops: Vec<Option<BTreeMap<usize, BinExt>>> = sparse_ops.into_iter().map(Some).collect();
+    let mut sparse_ops: Vec<Option<SparseRow>> = sparse_ops.into_iter().map(Some).collect();
     ops.into_iter()
         .zip(class)
         .map(|(op, c)| {
@@ -2706,6 +2730,7 @@ fn factor_word_step_weights(
             q_ops[oi] = q;
         }
     }
+    phase.lap("step weights: flat rows");
 
     // The blocks' affine references: per block the instance weights `block_scale eq(r, .)`, and
     // per reference and shift a coefficient `c`, adding `c s_r` at word `off + r stride`.
@@ -2764,22 +2789,41 @@ fn factor_word_step_weights(
         }
     }
     jobs.resize_with(q_ops.len(), Vec::new);
-    phase.lap("step weights: flat rows and block references");
-    // A shift whose terms touch at least an eighth of the words is held dense and filled across
-    // the pool by ranges of words; the others stay sparse, one task each. The words a shift
-    // touches are counted exactly, on a bitmap of the words, before anything is written.
+    phase.lap("step weights: block references");
+    // A shift whose terms touch at least an eighth of the words is held dense, filled across the
+    // pool by ranges of words; the others stay sparse, one task each. The words a shift touches
+    // are counted exactly on a bitmap of the words before anything is written; a sparse shift's
+    // entries are then placed by rank in that bitmap, so its row comes out in order of word
+    // with no search or sort.
     let dense_at = num_words.div_ceil(8);
-    let touched: Vec<usize> = par::map_range(q_ops.len(), 1, |oi| {
+    let apply_jobs = |js: &[RefJob], w0: usize, chunk: &mut [BinExt]| {
+        let w1 = w0 + chunk.len();
+        for j in js {
+            let s = &inst_weights[j.block];
+            if j.stride == 0 {
+                if (w0..w1).contains(&j.off) {
+                    chunk[j.off - w0] ^= j.c * s.iter().fold(BinExt::ZERO, |a, &x| a ^ x);
+                }
+                continue;
+            }
+            // Instances `r` with `w0 <= off + r stride < w1`.
+            let r0 = w0.saturating_sub(j.off).div_ceil(j.stride);
+            let r1 = w1.saturating_sub(j.off).div_ceil(j.stride).min(j.count);
+            for (r, &sr) in s.iter().enumerate().take(r1).skip(r0) {
+                chunk[j.off + r * j.stride - w0] ^= sr * j.c;
+            }
+        }
+    };
+    let sparse_rows: Vec<Option<SparseRow>> = par::map_range(q_ops.len(), 1, |oi| {
         let (q, js) = (&q_ops[oi], &jobs[oi]);
         let at_least = js.iter().map(|j| if j.stride == 0 { 1 } else { j.count }).max().unwrap_or(0);
-        if matches!(q, WordCoefficients::Dense(_)) || js.is_empty() || at_least >= dense_at {
-            return at_least;
+        let WordCoefficients::Sparse(flat) = q else { return None };
+        if js.is_empty() || at_least >= dense_at {
+            return None;
         }
         let mut seen = vec![0u64; num_words.div_ceil(64)];
         let mut mark = |w: usize| seen[w / 64] |= 1 << (w % 64);
-        if let WordCoefficients::Sparse(row) = q {
-            row.keys().for_each(|&w| mark(w));
-        }
+        flat.words.iter().for_each(|&w| mark(w));
         for j in js {
             for (r, &sr) in inst_weights[j.block].iter().enumerate() {
                 if sr != BinExt::ZERO {
@@ -2787,66 +2831,59 @@ fn factor_word_step_weights(
                 }
             }
         }
-        seen.iter().map(|x| x.count_ones() as usize).sum()
-    });
-    let mut q_ops: Vec<WordCoefficients> = q_ops
-        .into_iter()
-        .zip(touched)
-        .map(|(q, touched)| {
-            match q {
-                WordCoefficients::Sparse(row) if touched >= dense_at => {
-                    let mut dense = vec![BinExt::ZERO; num_words];
-                    row.into_iter().for_each(|(w, v)| dense[w] = v);
-                    WordCoefficients::Dense(dense)
-                }
-                q => q,
+        let mut before = Vec::with_capacity(seen.len());
+        let mut n = 0usize;
+        for &x in &seen {
+            before.push(n);
+            n += x.count_ones() as usize;
+        }
+        if n >= dense_at {
+            return None;
+        }
+        let rank = |w: usize| before[w / 64] + (seen[w / 64] & ((1u64 << (w % 64)) - 1)).count_ones() as usize;
+        let mut row = SparseRow { words: Vec::with_capacity(n), values: vec![BinExt::ZERO; n] };
+        for (i, &x) in seen.iter().enumerate() {
+            let mut bits = x;
+            while bits != 0 {
+                row.words.push(64 * i + bits.trailing_zeros() as usize);
+                bits &= bits - 1;
             }
-        })
-        .collect();
-    phase.lap("step weights: words each shift touches");
-    for (q, js) in q_ops.iter_mut().zip(&jobs) {
-        let WordCoefficients::Dense(row) = q else { continue };
+        }
+        for (&w, &v) in flat.words.iter().zip(&flat.values) {
+            row.values[rank(w)] ^= v;
+        }
+        for j in js {
+            for (r, &sr) in inst_weights[j.block].iter().enumerate() {
+                if sr != BinExt::ZERO {
+                    row.values[rank(j.off + r * j.stride)] ^= sr * j.c;
+                }
+            }
+        }
+        Some(row)
+    });
+    phase.lap("step weights: words each shift touches, sparse shifts");
+    for ((q, js), sparse) in q_ops.iter_mut().zip(&jobs).zip(sparse_rows) {
         if js.is_empty() {
             continue;
         }
-        par::for_each_chunk_mut(row, 1 << 14, |w0, chunk| {
-            let w1 = w0 + chunk.len();
-            for j in js {
-                let s = &inst_weights[j.block];
-                if j.stride == 0 {
-                    if (w0..w1).contains(&j.off) {
-                        chunk[j.off - w0] ^= j.c * s.iter().fold(BinExt::ZERO, |a, &x| a ^ x);
+        if let Some(row) = sparse {
+            *q = WordCoefficients::Sparse(row);
+            continue;
+        }
+        match q {
+            WordCoefficients::Dense(row) => par::for_each_chunk_mut(row, 1 << 14, |w0, chunk| apply_jobs(js, w0, chunk)),
+            WordCoefficients::Sparse(flat) => {
+                let flat = core::mem::take(flat);
+                *q = WordCoefficients::Dense(dsig_field::arena::fill(num_words, BinExt::ZERO, 1 << 14, |w0, chunk| {
+                    for (w, v) in flat.range(w0, w0 + chunk.len()) {
+                        chunk[w - w0] = v;
                     }
-                    continue;
-                }
-                // Instances `r` with `w0 <= off + r stride < w1`.
-                let r0 = w0.saturating_sub(j.off).div_ceil(j.stride);
-                let r1 = w1.saturating_sub(j.off).div_ceil(j.stride).min(j.count);
-                for (r, &sr) in s.iter().enumerate().take(r1).skip(r0) {
-                    chunk[j.off + r * j.stride - w0] ^= sr * j.c;
-                }
-            }
-        });
-    }
-    phase.lap("step weights: dense shifts");
-    let sparse: Vec<usize> = (0..q_ops.len()).filter(|&oi| matches!(q_ops[oi], WordCoefficients::Sparse(_)) && !jobs[oi].is_empty()).collect();
-    let filled: Vec<WordCoefficients> = par::map_range(sparse.len(), 1, |k| {
-        let WordCoefficients::Sparse(row) = &q_ops[sparse[k]] else { unreachable!("a sparse shift") };
-        let mut row = row.clone();
-        for j in &jobs[sparse[k]] {
-            for (r, &sr) in inst_weights[j.block].iter().enumerate() {
-                let v = sr * j.c;
-                if v != BinExt::ZERO {
-                    *row.entry(j.off + r * j.stride).or_insert(BinExt::ZERO) ^= v;
-                }
+                    apply_jobs(js, w0, chunk);
+                }));
             }
         }
-        WordCoefficients::Sparse(row)
-    });
-    for (oi, q) in sparse.into_iter().zip(filled) {
-        q_ops[oi] = q;
     }
-    phase.lap("step weights: sparse shifts");
+    phase.lap("step weights: dense shifts");
 
     // Only the word-outer SIMD path needs the transpose.
     let mut word_terms = Vec::new();
@@ -5954,7 +5991,8 @@ mod tests {
             *sparse.entry(j).or_insert(BinExt::ZERO) ^= beta.mul_node(i + 1);
             dense[j] ^= beta.mul_node(i + 1);
         }
-        let (sparse, dense) = (WordCoefficients::Sparse(sparse), WordCoefficients::Dense(dense));
+        let sparse = SparseRow { words: sparse.keys().copied().collect(), values: sparse.values().copied().collect() };
+        let (sparse, dense) = (WordCoefficients::Sparse(sparse), WordCoefficients::Dense(dsig_field::arena::copied(&dense)));
         for (off, len) in [(0, 128), (5, 64), (64, 64), (100, 3)] {
             let (mut got, mut want) = (vec![BinExt::ONE; len], vec![BinExt::ONE; len]);
             sparse.add_scaled_at(beta, off, &mut got);
