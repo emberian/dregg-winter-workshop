@@ -2948,12 +2948,13 @@ def recursiveClaimFoldBook : SemBook :=
 /-! ## 8. Artifacts -/
 
 /-- Encode the query phase plan:
-`[qpHdr, powBits, encTag, isBound, nStages]` followed per stage by `(k, h, canopy, rootPos)`. -/
+`[qpHdr, powBits, encTag, isBound, nStages]` followed per stage by `(k, h, canopy, rootPos, dw)`, `dw`
+the words of the stage's Merkle digests. -/
 def encodeQpPlan (ar : TxArena) (powBits : Nat) (enc : OpeningEncoding) (isBound : Bool)
     (sts : List QpStage) : ByteArray :=
   let ba := [qpHdr ar, powBits, enc.tag, if isBound then 1 else 0, sts.length].foldl
     (fun ba x => pushU64 ba (BitVec.ofNat 64 x)) ByteArray.empty
-  sts.foldl (fun ba st => [st.k, st.h, st.canopy, st.rootPos].foldl
+  sts.foldl (fun ba st => [st.k, st.h, st.canopy, st.rootPos, st.dw].foldl
     (fun ba x => pushU64 ba (BitVec.ofNat 64 x)) ba) ba
 
 /-- Every check of the field half off (for forged field-advice tooth tests). -/
