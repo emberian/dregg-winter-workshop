@@ -5129,9 +5129,13 @@ impl Coprocessor for WordAndCo<'_> {
         const ROWS_JOB: usize = 1 << 12;
         let sys = self.system;
         let full_flat = sys.blocks.is_empty() && sys.consts.len() == rows_pad;
-        let mut a_words = par::fill_vec(rows_pad, 0u64, ROWS_JOB, |_, _| {});
-        let mut b_words = par::fill_vec(rows_pad, 0u64, ROWS_JOB, |_, _| {});
-        let mut c_words = par::fill_vec(rows_pad, 0u64, ROWS_JOB, |_, _| {});
+        // Zeroed pages from the allocator, written row by row below: no huge-page advice. Huge pages
+        // buy nothing here (each side is written once and read once), and on a host whose memory
+        // is fragmented every advised fault stalls in compaction: on hbox the three 32 MB sides took
+        // 1.2 s at one thread that way (24,579 faults), against 0.11 s for all the rows' words.
+        let mut a_words = vec![0u64; rows_pad];
+        let mut b_words = vec![0u64; rows_pad];
+        let mut c_words = vec![0u64; rows_pad];
         if crate::slab::trace_enabled() {
             let flat = sys.row_offs.get(3 * sys.consts.len()).copied().unwrap_or(0);
             let block_terms: usize = sys.blocks.iter().map(|b| b.count * b.terms.len()).sum();
