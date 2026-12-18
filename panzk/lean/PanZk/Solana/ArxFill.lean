@@ -134,7 +134,7 @@ theorem insts_of_order (len cb b : Nat) (img : List UInt8) (hcb : cb + constWord
     ∀ x ∈ termInsts len cb b, InstSat w x := by
   obtain ⟨ord, inb⟩ := h
   have lay : imageBase b = b ∧ imageBase b + len / 4 + 2 ≤ levelBase len b ∧
-      levelBase len b ≤ accBase len b ∧ accBase len b + 512 = xconstBase len b := by
+      levelBase len b ≤ accBase len b ∧ accBase len b + 256 = xconstBase len b := by
     refine ⟨rfl, ?_, ?_, ?_⟩ <;>
       simp only [imageBase, packBase, rootBase, levelBase, chunkBase, accBase, xconstBase, imageWords,
         compWords] <;> omega

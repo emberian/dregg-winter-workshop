@@ -493,7 +493,7 @@ def sidePack (rb : Nat) : Nat := rb
 def sideRoot (rb : Nat) : Nat := sidePack rb + 13
 def sideAcc (len : Nat) (S : Skel) (b : Nat) : Nat := (sideLay len S b).ctr + S.opens
 /-- The first word after the side. -/
-def sideEnd (len : Nat) (S : Skel) (b : Nat) : Nat := sideAcc len S b + 512
+def sideEnd (len : Nat) (S : Skel) (b : Nat) : Nat := sideAcc len S b + 256
 
 /-- The new accumulator of a side: its sum words. -/
 def sideSumAcc (len : Nat) (S : Skel) (b : Nat) : Nat × Nat := LatticePack.laneSumAcc (sideAcc len S b)
@@ -504,7 +504,7 @@ def sideFixed (len : Nat) (S : Skel) (cb cvb rb b : Nat) : List SlabAndRow :=
 
 /-- Its accumulation into the accumulator `A` as one block (`LatticePack.laneBlock`). -/
 def sideBlock (len : Nat) (S : Skel) (add : Bool) (A : Nat × Nat) (rb b : Nat) : UniformRowBlock :=
-  LatticePack.laneBlock add (.words A) (sideRoot rb) (sideAcc len S b) true
+  LatticePack.laneBlock add A (sideRoot rb) (sideAcc len S b)
 
 /-- The AND rows of one side added (`add`) to or subtracted from the accumulator `A`: the fixed
 rows and the block's rows. -/
@@ -579,7 +579,7 @@ theorem sideRows_sound (len : Nat) (S : Skel) (cb cvb : Nat) (hl : 0 < len) (hc 
   have root := rootP_sound w cb (const_word cb w hk)
     _ (sidePack rb) (sideRoot rb) (fun r hr => h r (.inl (.inr hr))) hp o inv
   intro i
-  have acc := LatticePack.laneBlock_sound_words add A (sideRoot rb) (sideAcc len S b) w
+  have acc := LatticePack.laneBlock_sound add A (sideRoot rb) (sideAcc len S b) w
     (fun r hr => h r (.inr hr)) i.val i.isLt
   rw [root i] at acc
   exact acc

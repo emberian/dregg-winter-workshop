@@ -22,8 +22,8 @@ beside `LatticeSlab.readsWritten` checks both on thirteen lengths).
   trace whose image words carry these holds the image.
 * `constRows_complete`, `maskRows_complete`, `xconstRows_complete`.
 * `packVals`, `rootVals`, `root_complete`: the packed root inputs and outputs from the values of the
-  words the root output names (`locVal`); the accumulation's are `LatticePack.laneCarry`,
-  `laneSum` and `laneBlock_complete`.
+  words the root output names (`locVal`); the accumulation's are `LatticePack.laneSum` and
+  `laneBlock_complete`.
 -/
 
 namespace PanZk.Solana.TermComplete
