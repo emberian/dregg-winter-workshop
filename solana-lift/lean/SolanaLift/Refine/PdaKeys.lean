@@ -1,4 +1,5 @@
 import SolanaLift.Refine.SysvarKeys
+import SolanaLift.SvmCrypto
 
 /-!
 # trjitt's program-address derivations are the runtime's
@@ -14,6 +15,8 @@ configuration computes the hash and the curve decision as the runtime does (`svm
   offset (`pdaOnFrame`, the placement the symbolic executor's rule makes).
 * `sha256_size`: the runtime's SHA-256 returns 32 bytes. `translate_setBytes`: rewriting a
   region's bytes at their size translates every address as before.
+* `pdaOnFrame`: a derivation stops unless its seed descriptors lie on the stack or the heap, the
+  placement the symbolic executor's rule makes; `sysOk_pdaOnFrame` keeps the executor's assumption.
 * `create_keyRel`: `KeyRel` for `sol_create_program_address`.
 * For the search: `Sys.Ret.translateMut_bumpOut` (its two destinations), `Sys.Ret.findLoop_none`,
   `Sys.Ret.findLoop_some` (the runtime's loop over 255 candidates with its early return),
@@ -384,9 +387,6 @@ end Sys
 
 /-! ## The derivation keys -/
 
-/-- The hash and curve decision of the runtime (`Svm.derivePda`). -/
-def svmCrypto : Crypto := { sha256 := Svm.Crypto.Sha256.hash, onCurve := Svm.Crypto.Ed25519.isOnCurve }
-
 theorem key_create (f : Svm.FeatureSet) :
     Svm.syscallByKey f false SYS_SOL_CREATE_PROGRAM_ADDRESS = some "sol_create_program_address" := by
   unfold Svm.syscallByKey Svm.registeredSyscalls
@@ -415,6 +415,49 @@ def pdaOnFrame (cfg : AgaveConfig) (sys : SyscallHandler) : SyscallHandler := fu
   if (key = SYS_SOL_CREATE_PROGRAM_ADDRESS ∨ key = SYS_SOL_TRY_FIND_PROGRAM_ADDRESS) ∧ pdaSlot cfg t = false then
     .halt .syscallAbort t
   else sys key t
+
+theorem pdaOnFrame_ne {cfg : AgaveConfig} {sys : SyscallHandler} {key : UInt32}
+    (h1 : key ≠ SYS_SOL_CREATE_PROGRAM_ADDRESS) (h2 : key ≠ SYS_SOL_TRY_FIND_PROGRAM_ADDRESS) (t : VmState) :
+    pdaOnFrame cfg sys key t = sys key t := by
+  unfold pdaOnFrame
+  rw [ite_eq_right (fun h => h.1.elim h1 h2)]
+
+/-- A derivation whose descriptors the symbolic executor placed (`PdaDescsOk`) passes `pdaOnFrame`. -/
+theorem pdaOnFrame_of_descs {cfg : AgaveConfig} {sys : SyscallHandler} {key : UInt32} {t : VmState}
+    (hd : Decompile.Sym.PdaDescsOk cfg t) : pdaOnFrame cfg sys key t = sys key t := by
+  have hs : pdaSlot cfg t = true := by
+    unfold pdaSlot
+    by_cases hz : t.getReg 2 = 0
+    · simp [hz]
+    · obtain ⟨d, off, hl, hd', -⟩ := hd hz
+      rw [hl]; rcases hd' with rfl | rfl <;> simp
+  unfold pdaOnFrame
+  rw [ite_eq_right (fun h => by rw [hs] at h; exact absurd h.2 (by decide))]
+
+/-- `pdaOnFrame` keeps the executor's assumption: its rules for the derivations place the seed
+descriptors on the stack or the heap. -/
+theorem sysOk_pdaOnFrame {ks : List UInt32} {cfg : AgaveConfig} {sv : SysvarTable}
+    {height : Nat} {cr : Crypto} {sys : SyscallHandler} (h : Decompile.Sym.SysOkOn ks cfg sv height cr sys) :
+    Decompile.Sym.SysOkOn ks cfg sv height cr (pdaOnFrame cfg sys) := by
+  refine ⟨fun hm t hc' hcost hpre => ?_, fun hm t hc' hcost hpre => ?_,
+    fun hm t hc' hcost hpre => ?_, fun hm t hc' hcost hz h1 h2 h4 => ?_,
+    fun hm t hc' hcost hpre => ?_,
+    fun key id size n cost hty hm t hc' hcost hout hloc b hf hsz => ?_,
+    fun hm t hc' hcost hout hdst buf o hres hov b hf => ?_, fun hm t hc' hcost => ?_,
+    fun hm t hc' hcost hd seeds pid hr hsz => ?_,
+    fun hm t hc' hd seeds pid hr k hh hf hsz hcost ho hb hap => ?_⟩
+  · rw [pdaOnFrame_ne (by decide) (by decide)]; exact h.memcpy hm t hc' hcost hpre
+  · rw [pdaOnFrame_ne (by decide) (by decide)]; exact h.memmove hm t hc' hcost hpre
+  · rw [pdaOnFrame_ne (by decide) (by decide)]; exact h.memset hm t hc' hcost hpre
+  · rw [pdaOnFrame_ne (by decide) (by decide)]; exact h.memcmp hm t hc' hcost hz h1 h2 h4
+  · rw [pdaOnFrame_ne (by decide) (by decide)]; exact h.log hm t hc' hcost hpre
+  · rw [pdaOnFrame_ne (by rcases hty with ⟨rfl, -⟩ | ⟨rfl, -⟩ <;> decide)
+      (by rcases hty with ⟨rfl, -⟩ | ⟨rfl, -⟩ <;> decide)]
+    exact h.typed key id size n cost hty hm t hc' hcost hout hloc b hf hsz
+  · rw [pdaOnFrame_ne (by decide) (by decide)]; exact h.getSysvar hm t hc' hcost hout hdst buf o hres hov b hf
+  · rw [pdaOnFrame_ne (by decide) (by decide)]; exact h.stackHeight hm t hc' hcost
+  · rw [pdaOnFrame_of_descs hd]; exact h.create hm t hc' hcost hd seeds pid hr hsz
+  · rw [pdaOnFrame_of_descs hd]; exact h.find hm t hc' hd seeds pid hr k hh hf hsz hcost ho hb hap
 
 theorem pdaSlot_spec {cfg : AgaveConfig} {t : VmState} (h : pdaSlot cfg t = true) (hz : t.getReg 2 ≠ 0) :
     ∃ d off, locateWrite cfg t.mem (t.getReg 1) (t.getReg 2 * 16) = some (d, off) ∧ (d = .stack ∨ d = .heap) := by
