@@ -1505,14 +1505,3 @@ def runLibTime (contracts : System.FilePath) (dir : String) (names : List String
   return 0
 
 end Dreggference.Evm.SegCost
-
-def main (args : List String) : IO UInt32 := do
-  if let "--lift" :: contracts :: dirs := args then
-    return ← Dreggference.Evm.SegCost.runLift contracts dirs
-  if let "--libtime" :: contracts :: dir :: names := args then
-    return ← Dreggference.Evm.SegCost.runLibTime contracts dir names
-  let (heavy, dirs) := args.partition (·.startsWith "0x")
-  if dirs.isEmpty then
-    IO.eprintln "usage: evm-seg-cost <recording dir>... [0x<address prefix>...]"
-    return 2
-  Dreggference.Evm.SegCost.run dirs heavy
