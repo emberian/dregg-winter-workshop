@@ -78,14 +78,14 @@ fn run<E: ChallengeField>(bits: usize) {
     let mut out = vec![E::ZERO; N];
     let x = a[0];
     let rows: [(&str, (f64, f64)); 8] = [
-        ("chain", time(|| drop(black_box(chain(black_box(x), black_box(&b)))))),
+        ("chain", time(|| { black_box(chain(black_box(x), black_box(&b))); })),
         ("each", time(|| each(black_box(&a), black_box(&b), black_box(&mut out)))),
-        ("sum", time(|| drop(black_box(sum(black_box(&a), black_box(&b)))))),
+        ("sum", time(|| { black_box(sum(black_box(&a), black_box(&b))); })),
         ("each64", time(|| each64(black_box(&a), black_box(&g), black_box(&mut out)))),
-        ("square", time(|| drop(black_box(squares(black_box(x), N))))),
+        ("square", time(|| { black_box(squares(black_box(x), N)); })),
         ("mul_slice", time(|| mul_slice(black_box(&a), black_box(&b), black_box(&mut out)))),
-        ("dot", time(|| drop(black_box(dot(black_box(&a), black_box(&b)))))),
-        ("dot_gf64", time(|| drop(black_box(dot_gf64(black_box(&a), black_box(&g)))))),
+        ("dot", time(|| { black_box(dot(black_box(&a), black_box(&b))); })),
+        ("dot_gf64", time(|| { black_box(dot_gf64(black_box(&a), black_box(&g))); })),
     ];
     for (name, (ns, instr)) in rows {
         println!("{bits}\t{name}\t{ns:.2}\t{instr:.1}");
