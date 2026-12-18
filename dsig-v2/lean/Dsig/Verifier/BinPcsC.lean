@@ -46,6 +46,8 @@ module, over the same operations.
   words as an element, pushed on the scratch list), `drawWord t` (one drawn word, read back with
   `drawn`): `BinTranscript`'s `align`, `absorb_word`, `absorb_ext`, `challenge_ext`, `draw_word`.
 * `assertZero t h`: the evaluation is refused unless `h` is zero; the token unchanged.
+* `claim k i`: the claims the opening is checked against: `k = 0` their number, `k = 1` the
+  number of coordinates of claim `i`'s point; zero past them.
 
 The token is `len t + 2^32 lenW t` in the compiled instance, so the two lengths are read off it.
 -/
@@ -70,6 +72,7 @@ set_option autoImplicit false
 @[extern "bp_draw_word", never_extract] opaque cDrawWord : UInt64 → UInt64 → UInt64
 @[extern "bp_drawn", never_extract] opaque cDrawn : UInt64 → UInt64 → UInt64
 @[extern "bp_assert_zero", never_extract] opaque cAssertZero : UInt64 → UInt64 → UInt64 → UInt64
+@[extern "bp_claim", never_extract] opaque cClaim : UInt64 → UInt64 → UInt64 → UInt64
 
 /-- The operations the code is written over: handles `H`, tokens `T`. -/
 class Ops (H : Type) (T : outParam Type) where
@@ -91,6 +94,7 @@ class Ops (H : Type) (T : outParam Type) where
   drawWord : T → T
   drawn : T → UInt64
   assertZero : T → H → T
+  claim : UInt64 → UInt64 → UInt64
 
 /-- A handle of the evaluation whose state the caller passes as `cx`. -/
 def Hd (_ : UInt64) : Type := UInt64
@@ -117,6 +121,7 @@ instance instHd (cx : UInt64) : Ops (Hd cx) (Tk cx) where
   drawWord := cDrawWord cx
   drawn := cDrawn cx
   assertZero := cAssertZero cx
+  claim := cClaim cx
 
 theorem pred_lt {j : UInt64} (h : 0 < j) : (j - 1).toNat < j.toNat := by
   have h' : 0 < j.toNat := UInt64.lt_iff_toNat_lt.1 h
@@ -146,6 +151,7 @@ decreasing_by exact sub_succ_lt h
 @[inline] def bitVars (H : Type) {T : Type} [Ops H T] : UInt64 := rd H 1
 @[inline] def logInvRate (H : Type) {T : Type} [Ops H T] : UInt64 := rd H 2
 @[inline] def queries (H : Type) {T : Type} [Ops H T] : UInt64 := rd H 3
+@[inline] def powBits (H : Type) {T : Type} [Ops H T] : UInt64 := rd H 5
 @[inline] def finalVars (H : Type) {T : Type} [Ops H T] : UInt64 := rd H 6
 @[inline] def nStages (H : Type) {T : Type} [Ops H T] : UInt64 := rd H 9
 /-- Stage `j`'s number of folds. -/
@@ -165,10 +171,12 @@ decreasing_by exact sub_succ_lt h
 @[inline] def queryBits (H : Type) {T : Type} [Ops H T] : UInt64 := d0 H - fold H 0
 
 /-- The statement is a parameter set the code computes on exactly: `6 ≤ bitVars ≤ 70`, the rate
-and every count small, `finalVars ≤ wordVars`, at most 64 stages of at most 64 folds each, a
-stage-`0` fiber index of fewer than 64 bits, fewer than `2^24` queries. -/
+and every count small, `finalVars ≤ wordVars` and `finalVars ≤ 32`, `powBits ≤ 63`, one to 64
+stages of at most 64 folds each, a stage-`0` fiber index of fewer than 64 bits, fewer than `2^24`
+queries. -/
 def wordsOk (H : Type) {T : Type} [Ops H T] : Bool :=
   6 ≤ bitVars H && bitVars H ≤ 70 && logInvRate H ≤ 63 && finalVars H ≤ wordVars H
+    && finalVars H ≤ 32 && powBits H ≤ 63 && 1 ≤ nStages H
     && nStages H ≤ 64 && allFrom (nStages H) (fun j => fold H j ≤ 64) 0
     && fold H 0 ≤ d0 H && queryBits H < 64 && queries H < 0x1000000
 
@@ -267,6 +275,27 @@ no phase pushes either past `2^31`, so the compiled token `len t + 2^32 lenW t` 
 evaluation is refused. -/
 def coinsBoundChecked (t : T) : T :=
   if wordsOk H && room (H := H) t then coinsBound (H := H) t else Ops.assertZero t (Ops.one : H)
+
+/-! ## The checks before and after the coins -/
+
+/-- `BinPcsVerify.claimsBad` negated: one to 1,024 claims, each at a point of `bitVars`
+coordinates. -/
+def claimsOk (H : Type) {T : Type} [Ops H T] : Bool :=
+  let K := Ops.claim H 0 0
+  1 ≤ K && K ≤ 1024 && allFrom K (fun i => Ops.claim H 1 i == bitVars H) 0
+
+/-- `BinPcsVerify.shapeBad` negated: the proof's lengths are the row's (a lane list per claim, a
+sum-check round per word variable, a fold term per fold, an inner root per stage but the last,
+`2^finalVars + 1` final coefficients, an opening per stage). -/
+def shapeOk (H : Type) {T : Type} [Ops H T] : Bool :=
+  Ops.pword H 0 0 == Ops.claim H 0 0 && Ops.pword H 0 1 == wordVars H
+    && Ops.pword H 0 3 == nStages H - 1 && Ops.pword H 0 2 == totalFolds H
+    && Ops.pword H 0 4 == (1 <<< finalVars H) + 1 && Ops.pword H 0 5 == nStages H
+
+/-- The grinding checks on the grinding word `w`: no nonce without grinding, `w`'s low `powBits`
+bits zero, and no canopies (the merged encoding). -/
+def powOk (H : Type) {T : Type} [Ops H T] (w : UInt64) : Bool :=
+  (powBits H != 0 || Ops.pword H 1 0 == 0) && w % (1 <<< powBits H) == 0 && Ops.pword H 0 6 == 0
 
 end ops
 

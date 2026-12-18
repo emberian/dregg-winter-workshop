@@ -19,7 +19,9 @@
 //!   returns it; anything else fails the evaluation, as does a list reaching `2^32` entries;
 //! * `align`, `absorb_word`, `absorb_ext`, `draw_ext`, `draw_word` are `BinTranscript`'s;
 //!   `drawn` is the last word `draw_word` drew;
-//! * `assert_zero(t, h)` fails the evaluation unless `h`'s value is zero.
+//! * `assert_zero(t, h)` fails the evaluation unless `h`'s value is zero;
+//! * `claim(0, _)` is the number of claims, `claim(1, i)` the number of coordinates of claim
+//!   `i`'s point, zero past them (`BinPcsCModel.claimM`).
 //!
 //! A failed evaluation has no result.
 // The compiled verifier replaces `verify_inner`'s covered path at the switch; until then only
@@ -44,6 +46,7 @@ pub(crate) struct Arena<'a> {
     scratch: Vec<u64>,
     scratch_w: Vec<u64>,
     words: &'a [u64],
+    claims: &'a [(Vec<BinExt>, BinExt)],
     proof: &'a BinPcsProof,
     t: &'a mut BinTranscript,
     last: u64,
@@ -51,13 +54,19 @@ pub(crate) struct Arena<'a> {
 }
 
 impl<'a> Arena<'a> {
-    /// An evaluation of the statement `words` on `proof`, drawing from `t`.
-    pub(crate) fn new(words: &'a [u64], proof: &'a BinPcsProof, t: &'a mut BinTranscript) -> Self {
+    /// An evaluation of the statement `words` and `claims` on `proof`, drawing from `t`.
+    pub(crate) fn new(
+        words: &'a [u64],
+        claims: &'a [(Vec<BinExt>, BinExt)],
+        proof: &'a BinPcsProof,
+        t: &'a mut BinTranscript,
+    ) -> Self {
         Self {
             vals: vec![BinExt::ZERO, BinExt::ONE],
             scratch: Vec::new(),
             scratch_w: Vec::new(),
             words,
+            claims,
             proof,
             t,
             last: 0,
@@ -314,6 +323,16 @@ unsafe extern "C" fn bp_drawn(cx: u64, _t: u64) -> u64 {
 }
 
 #[unsafe(no_mangle)]
+unsafe extern "C" fn bp_claim(cx: u64, k: u64, i: u64) -> u64 {
+    let a = unsafe { arena(cx) };
+    match k {
+        0 => a.claims.len() as u64,
+        1 => a.claims.get(i as usize).map_or(0, |(z, _)| z.len() as u64),
+        _ => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
 unsafe extern "C" fn bp_assert_zero(cx: u64, t: u64, h: u64) -> u64 {
     unsafe { arena(cx) }.assert_zero(t, h)
 }
@@ -321,7 +340,7 @@ unsafe extern "C" fn bp_assert_zero(cx: u64, t: u64, h: u64) -> u64 {
 /// Whether the compiled code takes the statement `words` (`BinPcsC.wordsOk`).
 pub(crate) fn words_ok(words: &[u64], proof: &BinPcsProof) -> bool {
     let mut t = BinTranscript::new(b"dsig-binfield/binpcs-lean/words");
-    let mut a = Arena::new(words, proof, &mut t);
+    let mut a = Arena::new(words, &[], proof, &mut t);
     // SAFETY: the compiled code reaches the arena only through the operations above, each given
     // `cx`; the arena is not otherwise used until the call returns.
     let ok = a.call(|cx| unsafe { bp_words_ok(cx) });
@@ -332,8 +351,13 @@ pub(crate) fn words_ok(words: &[u64], proof: &BinPcsProof) -> bool {
 /// `bp_coins_bound`) on `proof` at the statement `words`, drawing from `t`. The arena after it:
 /// on its scratch list `eta`, `alpha` and every round's pair (a tail round's as `(r, 0)`), on its
 /// word list the grinding word and the drawn stage-0 fiber indices.
-pub(crate) fn coins_bound<'a>(words: &'a [u64], proof: &'a BinPcsProof, t: &'a mut BinTranscript) -> Arena<'a> {
-    let mut a = Arena::new(words, proof, t);
+pub(crate) fn coins_bound<'a>(
+    words: &'a [u64],
+    claims: &'a [(Vec<BinExt>, BinExt)],
+    proof: &'a BinPcsProof,
+    t: &'a mut BinTranscript,
+) -> Arena<'a> {
+    let mut a = Arena::new(words, claims, proof, t);
     // SAFETY: as in `words_ok`.
     let tk = a.call(|cx| unsafe { bp_coins_bound(cx, 0) });
     if tk != a.token() {
@@ -383,7 +407,7 @@ mod tests {
             let desc = params.descriptor_words();
             assert!(words_ok(&desc, &proof), "n = {n} {target:?}: the code takes the descriptor");
             let mut tl = start.clone();
-            let a = coins_bound(&desc, &proof, &mut tl);
+            let a = coins_bound(&desc, &claims, &proof, &mut tl);
             assert!(!a.failed(), "n = {n} {target:?}");
             let s = a.scratch_values().expect("handles");
             let total_folds = params.word_vars - params.final_vars;
@@ -430,7 +454,7 @@ mod tests {
         assert!(!words_ok(&desc, &proof));
         let start = BinTranscript::new(b"binpcs-lean/coins");
         let mut t = start.clone();
-        assert!(coins_bound(&desc, &proof, &mut t).failed());
+        assert!(coins_bound(&desc, &[], &proof, &mut t).failed());
         assert_eq!(t.state(), start.state());
     }
 }
