@@ -71,6 +71,8 @@ pub const CHAIN9: &[u8] = include_bytes!("../descriptors/chain9.spg");
 pub const CHAIN10: &[u8] = include_bytes!("../descriptors/chain10.spg");
 /// `Dsig.Sheetpan.Leaf.template`: what a cycle's leaf key fixes besides its work.
 pub const LEAF: &[u8] = include_bytes!("../descriptors/leaf.spg");
+/// `Dsig.Sheetpan.Carry.template`: the carry a verified leaf publishes from its receivers' slots.
+pub const CARRY: &[u8] = include_bytes!("../descriptors/carry.spg");
 /// `Dsig.Sheetpan.Forest.head`: the claim, index rounds and weights of one opening of several tables.
 pub const FOREST_HEAD: &[u8] = include_bytes!("../descriptors/forest_head.spg");
 /// `Dsig.Sheetpan.Forest.fibers`: the tables' folded stage-0 fibers combined by the index weights.
