@@ -897,8 +897,8 @@ fn bin_pcs_wire_len(pcs: &BinPcsProof) -> usize {
 impl QromJortsBatchProof {
     pub fn byte_len(&self) -> usize {
         let cp_len = BIN_DIGEST_BYTES
-            + 2 * 8
-            + self.commit_proof.gkr.proof_size_bytes()
+            + (2 + self.commit_proof.gkr.len()) * 8
+            + self.commit_proof.gkr_size_bytes()
             + bin_pcs_wire_len(&self.commit_proof.pcs);
         20 + self.hints.len() * JortsHint::BYTES + self.wiring.byte_len() + cp_len
     }

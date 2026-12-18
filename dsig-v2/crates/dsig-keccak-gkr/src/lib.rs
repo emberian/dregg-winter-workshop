@@ -68,7 +68,10 @@ pub use accel::{DeviceTrace, KeccakGkrAccelerator, with_keccak_gkr_accelerator};
 /// The layer-level verifier, for circuits that verify a proof one layer at a time.
 pub use layer::{Claim, GkrAlgebra, GkrChannel, LayerProof, Shape, iota_shift, verify_layer};
 pub use layers::{forward_linear_chi, wiring_vector_sides};
-pub use layout::{ROW_VARS, ROWS, STATE_BITS, Variant, WORDS_PER_STATE, boundary_words, stacked_boundary_words};
+pub use layout::{
+    MIN_BLOCK_VARS, ROW_VARS, ROWS, STATE_BITS, Variant, WORDS_PER_STATE, boundary_words, instance_blocks, stacked_boundary_words,
+    table_instances,
+};
 pub use proof::{COMPACT_TAG, QUARTER_TAG, GkrProof, compact_gkr_element_count, gkr_element_count, quarter_gkr_element_count};
 pub use power::generates;
 pub use prover::{

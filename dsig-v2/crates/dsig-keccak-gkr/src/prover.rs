@@ -12,7 +12,7 @@ use dsig_field::par;
 
 use crate::layer::{Claim, GkrChannel, Shape, iota_shift, prove_layer_with};
 use crate::accel::DeviceTrace;
-use crate::layout::{ROW_VARS, ROWS, STATE_BITS, Trace, Variant, stacked_boundary_words};
+use crate::layout::{ROW_VARS, ROWS, STATE_BITS, Trace, Variant, instance_blocks, stacked_boundary_words, table_instances};
 use crate::profile::{Phase, report, time};
 use crate::proof::{GkrProof, Mode};
 use crate::sumcheck::fold_instances_bitsliced;
@@ -31,22 +31,31 @@ pub struct BoundaryStates {
     pub claims: Vec<BoundaryClaim>,
 }
 
-/// Complete self-contained Keccak batch proof with committed `Input || Output` boundary PCS.
+/// Complete self-contained Keccak batch proof with committed `Input || Output` boundary PCS: one
+/// GKR proof per block of the batch ([`crate::instance_blocks`]; one for a power-of-two count),
+/// one commitment and one opening of every block's boundary claims.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BatchCommitProof {
     pub commitment: BinCommitment,
-    pub gkr: GkrProof,
+    pub gkr: Vec<GkrProof>,
     pub pcs: BinPcsProof,
 }
 
+/// Most GKR blocks a [`BatchCommitProof`] decodes (a count has at most nine digits in its window).
+const MAX_BLOCKS: usize = 64;
+
 impl BatchCommitProof {
     pub fn to_bytes(&self) -> Vec<u8> {
-        let gkr_bytes = self.gkr.to_bytes();
+        let gkr_bytes: Vec<Vec<u8>> = self.gkr.iter().map(GkrProof::to_bytes).collect();
         let pcs_bytes = self.pcs.to_bytes();
-        let mut w = Writer::with_capacity(BIN_DIGEST_BYTES + 2 * COUNT_BYTES + gkr_bytes.len() + pcs_bytes.len());
+        let gkr_len: usize = gkr_bytes.iter().map(|b| COUNT_BYTES + b.len()).sum();
+        let mut w = Writer::with_capacity(BIN_DIGEST_BYTES + 2 * COUNT_BYTES + gkr_len + pcs_bytes.len());
         w.digest_at(self.pcs.digest_width, &self.commitment.root);
         w.count(gkr_bytes.len());
-        w.part(&gkr_bytes);
+        for b in &gkr_bytes {
+            w.count(b.len());
+            w.part(b);
+        }
         w.count(pcs_bytes.len());
         w.part(&pcs_bytes);
         w.finish()
@@ -57,8 +66,12 @@ impl BatchCommitProof {
     pub fn from_bytes(bytes: &[u8], digest_width: dsig_binfield::merkle::DigestWidth) -> Option<Self> {
         let mut r = Reader::new(bytes);
         let root = r.digest_at(digest_width)?;
-        let gkr_len = r.count()?;
-        let gkr = GkrProof::from_bytes(r.part(gkr_len)?)?;
+        let blocks = r.count_within(MAX_BLOCKS, COUNT_BYTES)?;
+        let mut gkr = Vec::with_capacity(blocks);
+        for _ in 0..blocks {
+            let len = r.count()?;
+            gkr.push(GkrProof::from_bytes(r.part(len)?)?);
+        }
         let pcs_len = r.count()?;
         if r.remaining() != pcs_len {
             return None;
@@ -66,6 +79,21 @@ impl BatchCommitProof {
         let pcs = BinPcsProof::from_bytes(r.rest(), digest_width)?;
         Some(Self { commitment: BinCommitment { root }, gkr, pcs })
     }
+
+    /// Bytes of the GKR proofs, every block's.
+    pub fn gkr_size_bytes(&self) -> usize {
+        self.gkr.iter().map(GkrProof::proof_size_bytes).sum()
+    }
+}
+
+/// `point` lifted from block `(offset, v)` of a table of `2^table_vars` instances to the table,
+/// with the top `Input || Output` selector `io`: the block's instance variables, then the bits of
+/// `offset >> v`, least significant first.
+pub(crate) fn lift_block_point(point: &[BinExt], offset: usize, v: usize, table_vars: usize, io: BinExt) -> Vec<BinExt> {
+    let mut z = point.to_vec();
+    z.extend((0..table_vars - v).map(|j| if (offset >> (v + j)) & 1 == 1 { BinExt::ONE } else { BinExt::ZERO }));
+    z.push(io);
+    z
 }
 
 pub(crate) fn bind_params(
@@ -199,12 +227,20 @@ pub fn prove_committed(
 /// [`prove_committed`] with further multilinear claims on the same committed table batched into
 /// its single `BinPcs` opening.
 ///
+/// `inputs` may have any length. The GKR runs once per block ([`crate::instance_blocks`]); the
+/// last block's instances past `inputs` permute the zero state. Every block's inputs and outputs
+/// sit at their own instance offsets of one [`stacked_boundary_words`] table of
+/// [`crate::table_instances`] instances, zero past the blocks, and each block's two boundary
+/// claims are lifted to it by the block's selector bits ([`lift_block_point`]). A power-of-two
+/// count is one block: the table, the transcript and the claims are those of one batch.
+///
 /// After the GKR, `extra(transcript, stacked, outputs)` runs on the GKR transcript with the
 /// committed `Input || Output` bit table (`stacked`, the [`stacked_boundary_words`] layout:
-/// `ROW_VARS + log2(B)` row-and-instance variables, then the top variable `0 = Input`,
-/// `1 = Output`) and returns claims `(z, table~(z))` plus its own proof data. The opening then
-/// covers `[Output, Input, extra...]` in that order, so the verifier side
-/// ([`crate::verify_committed_with`]) must derive the same claims from the same transcript state.
+/// `ROW_VARS + log2(table_instances)` row-and-instance variables, then the top variable `0 = Input`,
+/// `1 = Output`) and the outputs of `inputs`, and returns claims `(z, table~(z))` plus its own
+/// proof data. The opening then covers every block's `[Output, Input]`, in block order, then
+/// `extra...`, so the verifier side ([`crate::verify_committed_with`]) must derive the same claims
+/// from the same transcript state.
 pub fn prove_committed_with<X, E: From<BinPcsError>>(
     variant: Variant,
     inputs: &[State],
@@ -215,22 +251,54 @@ pub fn prove_committed_with<X, E: From<BinPcsError>>(
 ) -> Result<(Vec<State>, BatchCommitProof, X), E> {
     assert!(!variant.mixed(), "prove_committed uses direct midpoint-free variants");
     let count = inputs.len();
-    let log_b = count.trailing_zeros() as usize;
-    let bit_vars = ROW_VARS + log_b + 1;
+    if count == 0 {
+        return Err(BinPcsError::Size.into());
+    }
+    let blocks = instance_blocks(count);
+    let table = table_instances(count);
+    let table_vars = table.trailing_zeros() as usize;
+    let bit_vars = ROW_VARS + table_vars + 1;
     let pcs_params = BinPcsParams::for_destination(bit_vars, target, dest)?;
 
-    let (trace, outputs, _, device) = time(Phase::Trace, || Trace::build_proving(variant, inputs));
-    let stacked = time(Phase::Commit, || stacked_boundary_words(inputs, &outputs));
+    let &(last, last_vars) = blocks.last().expect("a block");
+    let covered = last + (1 << last_vars);
+    let mut padded = Vec::new();
+    let ins: &[State] = if covered == count {
+        inputs
+    } else {
+        padded.extend_from_slice(inputs);
+        padded.resize(covered, [0u64; 25]);
+        &padded
+    };
+    let traces: Vec<_> = blocks
+        .iter()
+        .map(|&(offset, v)| time(Phase::Trace, || Trace::build_proving(variant, &ins[offset..offset + (1 << v)])))
+        .collect();
+    let mut outputs: Vec<State> = traces.iter().flat_map(|(_, out, _, _)| out.iter().copied()).collect();
+    let stacked = time(Phase::Commit, || {
+        if table == covered {
+            stacked_boundary_words(ins, &outputs)
+        } else {
+            let mut tin = ins.to_vec();
+            tin.resize(table, [0u64; 25]);
+            let mut tout = outputs.clone();
+            tout.resize(table, [0u64; 25]);
+            stacked_boundary_words(&tin, &tout)
+        }
+    });
+    outputs.truncate(count);
     let (commitment, pcs_state) = time(Phase::Commit, || pcs::commit(&pcs_params, &stacked));
     transcript.absorb_small(b"keccak-bin-gkr/target", &[target.transcript_tag()]);
 
-    let (gkr, top_point, bottom_point) = prove_trace_inner(variant, &commitment.root, &trace, device.as_deref(), transcript);
-    let (out_val, in_val) = (gkr.top[0], gkr.below[0]);
-    let mut out_pt = top_point;
-    out_pt.push(BinExt::ONE);
-    let mut in_pt = bottom_point;
-    in_pt.push(BinExt::ZERO);
-    let mut pcs_claims = vec![(out_pt, out_val), (in_pt, in_val)];
+    let mut gkr = Vec::with_capacity(blocks.len());
+    let mut pcs_claims = Vec::with_capacity(2 * blocks.len());
+    for (&(offset, v), (trace, _, _, device)) in blocks.iter().zip(&traces) {
+        let (proof, top_point, bottom_point) = prove_trace_inner(variant, &commitment.root, trace, device.as_deref(), transcript);
+        pcs_claims.push((lift_block_point(&top_point, offset, v, table_vars, BinExt::ONE), proof.top[0]));
+        pcs_claims.push((lift_block_point(&bottom_point, offset, v, table_vars, BinExt::ZERO), proof.below[0]));
+        gkr.push(proof);
+    }
+    drop(traces);
     let (more, x) = extra(transcript, &stacked, &outputs)?;
     if more.iter().any(|(z, _)| z.len() != bit_vars) {
         return Err(BinPcsError::Claims.into());
