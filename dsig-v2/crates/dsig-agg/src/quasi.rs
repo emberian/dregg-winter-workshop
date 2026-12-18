@@ -649,15 +649,15 @@ pub fn append_share_calls(calls: &mut Vec<Call>, committee: &QuasiCommittee, par
         let adrs = key.adrs(WOTS_HASH).with_chain(i as u32);
         let mut prev = None;
         for from in x as usize..DIGIT_MAX {
-            let cur = prev.map_or(Seg::Free(N), Seg::Digest);
+            let cur = prev.map_or(Seg::Free(N), |c| Seg::Digest(c, N));
             calls.push(Call { data: vec![prefix(&vk.pk_seed, &adrs.with_hash(from as u32)), cur], expect: None });
             prev = Some(calls.len() - 1);
         }
-        ends.push(prev.map_or(Seg::Free(N), Seg::Digest));
+        ends.push(prev.map_or(Seg::Free(N), |c| Seg::Digest(c, N)));
     }
     let mut leaf = vec![prefix(&vk.pk_seed, &key.adrs(WOTS_PK))];
     leaf.extend(ends);
-    calls.push(Call { data: leaf, expect: Some(vk.ots_pk) });
+    calls.push(Call { data: leaf, expect: Some(vk.ots_pk.to_vec()) });
     Ok(())
 }
 

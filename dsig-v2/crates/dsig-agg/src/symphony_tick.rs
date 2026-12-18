@@ -337,7 +337,7 @@ pub mod sphincs_calls {
             msg.extend_from_slice(m);
             msg.extend_from_slice(&(i as u32).to_be_bytes());
             let exp: sphincs::Digest = full[32 * i..32 * i + N].try_into().unwrap();
-            calls.push(Call { data: vec![Seg::Const(msg)], expect: Some(exp) });
+            calls.push(Call { data: vec![Seg::Const(msg)], expect: Some(exp.to_vec()) });
         }
 
         // 2. FORS openings (`FORS_TREES` trees of height `FORS_HEIGHT`, then `T_k`).
@@ -346,7 +346,7 @@ pub mod sphincs_calls {
             calls.push(Call { data: vec![prefix(pk_seed, &node_adrs(idx, c, 0, s)), Seg::Free(N)], expect: None });
             let mut cur = calls.len() - 1;
             for z in 0..FORS_HEIGHT {
-                let children = if (s >> z) & 1 == 0 { [Seg::Digest(cur), Seg::Free(N)] } else { [Seg::Free(N), Seg::Digest(cur)] };
+                let children = if (s >> z) & 1 == 0 { [Seg::Digest(cur, N), Seg::Free(N)] } else { [Seg::Free(N), Seg::Digest(cur, N)] };
                 let mut data = vec![prefix(pk_seed, &node_adrs(idx, c, z + 1, s >> (z + 1)))];
                 data.extend(children);
                 calls.push(Call { data, expect: None });
@@ -355,7 +355,7 @@ pub mod sphincs_calls {
             fors_roots.push(cur);
         }
         let mut fk = vec![prefix(pk_seed, &fors_adrs(idx, FORS_ROOTS))];
-        fk.extend(fors_roots.into_iter().map(Seg::Digest));
+        fk.extend(fors_roots.into_iter().map(|c| Seg::Digest(c, N)));
         calls.push(Call { data: fk, expect: None });
         let mut signed_call = calls.len() - 1;
 
@@ -363,22 +363,22 @@ pub mod sphincs_calls {
         for (layer, x) in codewords.iter().enumerate() {
             let key = OtsKey::of_index(layer, idx);
             calls.push(Call {
-                data: vec![prefix(pk_seed, &key.adrs(WOTS_ENC)), Seg::Digest(signed_call), Seg::Free(4)],
-                expect: Some(hint.encodings[layer]),
+                data: vec![prefix(pk_seed, &key.adrs(WOTS_ENC)), Seg::Digest(signed_call, N), Seg::Free(4)],
+                expect: Some(hint.encodings[layer].to_vec()),
             });
             let mut ends = Vec::with_capacity(V);
             for (i, &xi) in x.iter().enumerate() {
                 let adrs = key.adrs(WOTS_HASH).with_chain(i as u32);
                 let mut prev: Option<usize> = None;
                 for from in xi as usize..CHAIN_LEN - 1 {
-                    let cur = prev.map_or(Seg::Free(N), Seg::Digest);
+                    let cur = prev.map_or(Seg::Free(N), |c| Seg::Digest(c, N));
                     calls.push(Call { data: vec![prefix(pk_seed, &adrs.with_hash(from as u32)), cur], expect: None });
                     prev = Some(calls.len() - 1);
                 }
                 ends.push(prev);
             }
             let mut leaf_data = vec![prefix(pk_seed, &key.adrs(WOTS_PK))];
-            leaf_data.extend(ends.iter().map(|e| e.map_or(Seg::Free(N), Seg::Digest)));
+            leaf_data.extend(ends.iter().map(|e| e.map_or(Seg::Free(N), |c| Seg::Digest(c, N))));
             calls.push(Call { data: leaf_data, expect: None });
             let mut cur = calls.len() - 1;
             let e = key.leaf as usize;
@@ -389,10 +389,10 @@ pub mod sphincs_calls {
                     .with_type(TREE)
                     .with_tree_height(z as u32 + 1)
                     .with_tree_index((e >> (z + 1)) as u32);
-                let children = if (e >> z) & 1 == 0 { [Seg::Digest(cur), Seg::Free(N)] } else { [Seg::Free(N), Seg::Digest(cur)] };
+                let children = if (e >> z) & 1 == 0 { [Seg::Digest(cur, N), Seg::Free(N)] } else { [Seg::Free(N), Seg::Digest(cur, N)] };
                 let mut data = vec![prefix(pk_seed, &adrs)];
                 data.extend(children);
-                let expect = (layer + 1 == LAYERS && z + 1 == height).then_some(pk.root);
+                let expect = (layer + 1 == LAYERS && z + 1 == height).then(|| pk.root.to_vec());
                 calls.push(Call { data, expect });
                 cur = calls.len() - 1;
             }

@@ -51,11 +51,11 @@ fn main() {
                 .data
                 .iter()
                 .map(|s| match s {
-                    Seg::Digest(d) => Seg::Digest(d - from + base),
+                    Seg::Digest(d, n) => Seg::Digest(d - from + base, *n),
                     other => other.clone(),
                 })
                 .collect();
-            calls.push(Call { data, expect: c.expect });
+            calls.push(Call { data, expect: c.expect.clone() });
         }
         inputs.extend_from_slice(&states5[k * VERIFY_PERMUTATIONS..(k + 1) * VERIFY_PERMUTATIONS]);
         hints.push(hints5[k]);

@@ -558,7 +558,7 @@ pub fn append_jorts_calls(
     msg_prefix.extend_from_slice(message);
     calls.push(Call {
         data: vec![Seg::Const(msg_prefix), Seg::Free(JORTS_RAND_LEN)],
-        expect: Some(hint.digest),
+        expect: Some(hint.digest.to_vec()),
     });
 
     // 2. WOTS+C chain calls (68 perms total): each chain runs from `digits[i]` to `CHAIN_LEN - 1`.
@@ -570,7 +570,7 @@ pub fn append_jorts_calls(
             prefix.extend_from_slice(pp);
             prefix.extend_from_slice(&chain_adrs(e, from));
             let val_seg = match prev {
-                Some(c) => Seg::Digest(c),
+                Some(c) => Seg::Digest(c, JORTS_N),
                 None => Seg::Free(JORTS_N),
             };
             calls.push(Call {
@@ -590,7 +590,7 @@ pub fn append_jorts_calls(
     leaf_segs.push(Seg::Const(leaf_prefix));
     for slot in end_calls {
         leaf_segs.push(match slot {
-            Some(c) => Seg::Digest(c),
+            Some(c) => Seg::Digest(c, JORTS_N),
             None => Seg::Free(JORTS_N),
         });
     }
@@ -603,13 +603,13 @@ pub fn append_jorts_calls(
         prefix.extend_from_slice(pp);
         prefix.extend_from_slice(&node_adrs(z + 1, e >> (z + 1)));
         let (l_seg, r_seg) = if ((e >> z) & 1) == 0 {
-            (Seg::Digest(cur), Seg::Free(JORTS_N))
+            (Seg::Digest(cur, JORTS_N), Seg::Free(JORTS_N))
         } else {
-            (Seg::Free(JORTS_N), Seg::Digest(cur))
+            (Seg::Free(JORTS_N), Seg::Digest(cur, JORTS_N))
         };
         calls.push(Call {
             data: vec![Seg::Const(prefix), l_seg, r_seg],
-            expect: (z + 1 == JORTS_HEIGHT).then_some(pk.merkle_root),
+            expect: (z + 1 == JORTS_HEIGHT).then(|| pk.merkle_root.to_vec()),
         });
         cur = calls.len() - 1;
     }

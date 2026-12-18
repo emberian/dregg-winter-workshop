@@ -4,8 +4,8 @@
 //! `(s, Keccak-f(s))`. It says nothing about how the permutations are connected. This module
 //! proves the connections: a verification is described as a list of Keccak-256 calls
 //! ([`Call`]), each call's message a sequence of public bytes, copies of an earlier call's
-//! truncated 16-byte digest, and free witness bytes ([`Seg`]); optionally the call's digest must
-//! equal a public value. [`prove`] and [`verify`] then show that the committed table satisfies
+//! digest truncated to whole lanes (8, 16, 24 or 32 bytes), and free witness bytes ([`Seg`]);
+//! optionally the call's digest, truncated the same way, must equal a public value. [`prove`] and [`verify`] then show that the committed table satisfies
 //! every resulting linear equation over `GF(2)`. The relation is the Lean-proved
 //! `wots_merkle_wiring` descriptor loaded by [`wots_merkle_descriptor`]; both sides absorb its pin
 //! before the call-graph statement. The call list only fills the descriptor's public columns
@@ -16,9 +16,10 @@
 //! * block 0 of a call: the input state is the padded message block with a zero capacity;
 //! * block `b >= 1`: the input state is the previous block's output state XOR the padded block
 //!   (the sponge chaining);
-//! * a [`Seg::Digest`] byte equals the corresponding output byte (bytes `0..16`) of the last
+//! * a [`Seg::Digest`] byte equals the corresponding output byte (bytes `0..32`) of the last
 //!   permutation of the call it names;
-//! * a call with `expect` has its truncated digest (output bytes `0..16`) equal to `expect`.
+//! * a call with `expect` has its truncated digest (output bytes `0..expect.len()`) equal to
+//!   `expect`.
 //!
 //! Free bytes are left unconstrained. Every constrained table bit `x` (an "anchor") has exactly
 //! one equation `e_x = T[x] + c_x + sum_{y in S_x} T[y] = 0`, and the verifier checks
@@ -37,7 +38,7 @@
 //! * lane family `(L, m)`: `Y(lo) = eq(s_lo, lo)` on the bytes of mask `m` in lane `L`, and
 //!   `X(hi)` puts `eq(s_hi, (in, p))` on every permutation `p` anchoring lane `L` with mask `m`,
 //!   and the same weight on `(out, p - 1)` when `p` continues a sponge;
-//! * digest lane `l in {0, 1}`: `Y(64 l + i) = eq(s_lo[0..6], i)`, and `X(out, q)` collects
+//! * digest lane `l in {0, 1, 2, 3}` (as many as the statement reads): `Y(64 l + i) = eq(s_lo[0..6], i)`, and `X(out, q)` collects
 //!   `eq(s_hi, (in, p)) eq(s_lo[6..11], L)` for every copy of lane `l` of `q`'s output into lane
 //!   `L` of `p`, plus `eq(s_hi, (out, q)) eq(s_lo[6..11], l)` if `q`'s digest is expected.
 //!
@@ -64,8 +65,9 @@ pub(crate) mod zk;
 mod derive_kat;
 use relation::{KIN_COPY, KIN_IS_CONST, KIN_SPONGE, KOUT_DIGEST, KOUT_IS_ROOT, KOUT_NEXT, NO_BITS, PermInfo, Relation, Run, Runs, WiringPub};
 
-/// Bytes of a truncated digest (`n`).
-pub const DIGEST_BYTES: usize = 16;
+/// Output bytes a digest copy or an expected digest may read (Lean `digestBytes`): a whole
+/// Keccak-256 digest. Copies and expectations are its first 8, 16, 24 or 32 bytes.
+pub const DIGEST_BYTES: usize = 32;
 /// Row variables of a state in the boundary table (`2^11` bit slots).
 pub const ROW_VARS: usize = 11;
 const STATE_BYTES: usize = 200;
@@ -92,17 +94,19 @@ pub fn wots_merkle_descriptor() -> &'static PiopDescriptor {
 pub enum Seg {
     /// Public bytes.
     Const(Vec<u8>),
-    /// The 16-byte truncated digest of an earlier call (by index).
-    Digest(usize),
+    /// `Digest(call, bytes)`: the first `bytes` bytes of the digest of an earlier call (whole
+    /// lanes: a multiple of 8, at most [`DIGEST_BYTES`]).
+    Digest(usize, usize),
     /// `len` unconstrained witness bytes.
     Free(usize),
 }
 
-/// One Keccak-256 call: its message segments and, optionally, the digest it must produce.
+/// One Keccak-256 call: its message segments and, optionally, the first bytes its digest must
+/// have (whole lanes: a multiple of 8, at most [`DIGEST_BYTES`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Call {
     pub data: Vec<Seg>,
-    pub expect: Option<[u8; DIGEST_BYTES]>,
+    pub expect: Option<Vec<u8>>,
 }
 
 impl Call {
@@ -111,8 +115,7 @@ impl Call {
             .iter()
             .map(|s| match s {
                 Seg::Const(b) => b.len(),
-                Seg::Digest(_) => DIGEST_BYTES,
-                Seg::Free(n) => *n,
+                Seg::Digest(_, n) | Seg::Free(n) => *n,
             })
             .sum()
     }
@@ -135,9 +138,10 @@ impl Call {
                     out.extend_from_slice(&(b.len() as u64).to_le_bytes());
                     out.extend_from_slice(b);
                 }
-                Seg::Digest(c) => {
+                Seg::Digest(c, n) => {
                     out.push(1);
                     out.extend_from_slice(&(*c as u64).to_le_bytes());
+                    out.extend_from_slice(&(*n as u64).to_le_bytes());
                 }
                 Seg::Free(n) => {
                     out.push(2);
@@ -148,6 +152,7 @@ impl Call {
         match &self.expect {
             Some(d) => {
                 out.push(1);
+                out.extend_from_slice(&(d.len() as u64).to_le_bytes());
                 out.extend_from_slice(d);
             }
             None => out.push(0),
@@ -164,8 +169,10 @@ pub fn total_permutations(calls: &[Call]) -> usize {
 pub enum WiringError {
     /// A [`Seg::Digest`] names a call that is not earlier in the list.
     ForwardDigest { call: usize },
-    /// A digest copy does not occupy two whole, 8-byte-aligned lanes of its block.
+    /// A digest copy does not occupy whole, 8-byte-aligned lanes of its block.
     Unaligned { call: usize },
+    /// A digest copy or expected digest that is not 8, 16, 24 or 32 bytes.
+    DigestWidth { call: usize },
     /// The calls need more permutations than the table has instances.
     TooManyPermutations { needed: usize, instances: usize },
     /// The table length does not match the instance count.
@@ -205,11 +212,11 @@ impl WiringProof {
 // ------------------------------------------------------------------------------------------------
 
 /// One piece of a padded message: public bytes, a digest copy (`perm`: the source call's last
-/// permutation), or free bytes.
+/// permutation; `len` bytes), or free bytes.
 #[derive(Clone, Copy)]
 enum Piece<'a> {
     Const(&'a [u8]),
-    Copy(u32),
+    Copy(u32, usize),
     Free(usize),
     /// The first `n` bytes of the call's padding.
     Pad(usize),
@@ -219,8 +226,7 @@ impl Piece<'_> {
     fn len(&self) -> usize {
         match self {
             Piece::Const(b) => b.len(),
-            Piece::Copy(_) => DIGEST_BYTES,
-            Piece::Free(n) | Piece::Pad(n) => *n,
+            Piece::Copy(_, n) | Piece::Free(n) | Piece::Pad(n) => *n,
         }
     }
 }
@@ -256,28 +262,36 @@ fn emit(runs: &mut Runs, pool: &mut Vec<u8>, first: usize, start: usize, len: us
 
 /// Fill the public columns of `wots_merkle_wiring` for `calls`: input byte `c` of a block is a
 /// constant (the message, padding and zero capacity), a copy of digest byte `byte` of an earlier
-/// call, or free, and continuation blocks are marked `sponge`; output bytes `0..16` of a call's
-/// last permutation are a copy source if a later call copies the digest and expected if the
-/// call has `expect`, and every non-final block's output is marked `next`. The equations these
+/// call, or free, and continuation blocks are marked `sponge`; the first bytes of a call's last
+/// permutation's output are a copy source as far as a later call copies the digest and expected
+/// as far as the call's `expect` reaches, and every non-final block's output is marked `next`. The equations these
 /// columns select are the descriptor's ([`relation`]).
 fn public_columns(calls: &[Call], instances: usize) -> Result<WiringPub, WiringError> {
     public_columns_with_pad(calls, instances, 0x01)
 }
 
 fn public_columns_with_pad(calls: &[Call], instances: usize, pad_byte: u8) -> Result<WiringPub, WiringError> {
-    let mut copies = vec![0u32; calls.len()];
+    let lanes_ok = |n: usize| n % 8 == 0 && (8..=DIGEST_BYTES).contains(&n);
+    // Copies of each call's digest, and the bytes copied.
+    let mut copies = vec![(0u32, 0usize); calls.len()];
     for (ci, call) in calls.iter().enumerate() {
+        if call.expect.as_ref().is_some_and(|e| !lanes_ok(e.len())) {
+            return Err(WiringError::DigestWidth { call: ci });
+        }
         for s in &call.data {
-            if let Seg::Digest(c) = s {
+            if let Seg::Digest(c, n) = s {
                 if *c >= ci {
                     return Err(WiringError::ForwardDigest { call: ci });
                 }
-                copies[*c] += 1;
+                if !lanes_ok(*n) {
+                    return Err(WiringError::DigestWidth { call: ci });
+                }
+                copies[*c] = (copies[*c].0 + 1, *n);
             }
         }
     }
     // The descriptor's `digest` push multiplicity is a bit: a digest is copied at most once.
-    if let Some(call) = copies.iter().position(|&n| n > 1) {
+    if let Some(call) = copies.iter().position(|&(n, _)| n > 1) {
         return Err(WiringError::DigestReused { call });
     }
     let total = total_permutations(calls);
@@ -306,7 +320,7 @@ fn public_columns_with_pad(calls: &[Call], instances: usize, pad_byte: u8) -> Re
         for seg in &call.data {
             pieces.push(match seg {
                 Seg::Const(b) => Piece::Const(b),
-                Seg::Digest(c) => Piece::Copy(*last_perm.get(*c).ok_or(WiringError::ForwardDigest { call: ci })?),
+                Seg::Digest(c, n) => Piece::Copy(*last_perm.get(*c).ok_or(WiringError::ForwardDigest { call: ci })?, *n),
                 Seg::Free(len) => Piece::Free(*len),
             });
         }
@@ -325,7 +339,7 @@ fn public_columns_with_pad(calls: &[Call], instances: usize, pad_byte: u8) -> Re
                 let take = (piece.len() - off).min(RATE - c);
                 match piece {
                     Piece::Const(bytes) => emit(kin, &mut columns.bits, first, c, take, sponge | 1 << KIN_IS_CONST, 0, 0, Some(&bytes[off..off + take])),
-                    Piece::Copy(perm) => emit(kin, &mut columns.bits, first, c, take, sponge | 1 << KIN_COPY, perm, off as u8, None),
+                    Piece::Copy(perm, _) => emit(kin, &mut columns.bits, first, c, take, sponge | 1 << KIN_COPY, perm, off as u8, None),
                     Piece::Free(_) => emit(kin, &mut columns.bits, first, c, take, sponge, 0, 0, None),
                     Piece::Pad(_) => emit(kin, &mut columns.bits, first, c, take, sponge | 1 << KIN_IS_CONST, 0, 0, Some(&pad[off..off + take])),
                 }
@@ -346,18 +360,26 @@ fn public_columns_with_pad(calls: &[Call], instances: usize, pad_byte: u8) -> Re
             if b + 1 < blocks {
                 kout.runs.push(Run { start: 0, len: STATE_BYTES as u8, flags: 1 << KOUT_NEXT, link_byte: 0, link: (p + 1) as u32, bits: NO_BITS });
             } else {
-                let mut flags = 0;
-                if copies[ci] == 1 {
-                    flags |= 1 << KOUT_DIGEST;
-                }
-                let mut bits = NO_BITS;
-                if let Some(e) = &call.expect {
-                    flags |= 1 << KOUT_IS_ROOT;
-                    bits = columns.bits.len() as u32;
-                    columns.bits.extend_from_slice(e);
-                }
-                if flags != 0 {
-                    kout.runs.push(Run { start: 0, len: DIGEST_BYTES as u8, flags, link_byte: 0, link: 0, bits });
+                // Bytes `0..copied` are a copy source, bytes `0..expected` expected: one run per
+                // stretch with the same flags.
+                let copied = if copies[ci].0 == 1 { copies[ci].1 } else { 0 };
+                let expected = call.expect.as_ref().map_or(0, Vec::len);
+                let (lo, hi) = (copied.min(expected), copied.max(expected));
+                for (start, end) in [(0, lo), (lo, hi)] {
+                    if start == end {
+                        continue;
+                    }
+                    let mut flags = 0;
+                    if start < copied {
+                        flags |= 1 << KOUT_DIGEST;
+                    }
+                    let mut bits = NO_BITS;
+                    if let Some(e) = call.expect.as_ref().filter(|_| start < expected) {
+                        flags |= 1 << KOUT_IS_ROOT;
+                        bits = columns.bits.len() as u32;
+                        columns.bits.extend_from_slice(&e[start..end]);
+                    }
+                    kout.runs.push(Run { start: start as u8, len: (end - start) as u8, flags, link_byte: 0, link: 0, bits });
                 }
             }
         }
@@ -494,12 +516,13 @@ type FamilyIndex = HashMap<(usize, (u32, bool), (u32, bool)), Vec<usize>>;
 
 struct Layout {
     lane_families: Vec<LaneFamily>,
-    digest: [DigestFamily; 2],
+    /// One family per digest lane the statement reads, from lane 0 to the highest.
+    digest: Vec<DigestFamily>,
 }
 
 impl Layout {
     fn families(&self) -> usize {
-        self.lane_families.len() + 2
+        self.lane_families.len() + self.digest.len()
     }
 }
 
@@ -536,7 +559,7 @@ fn analyze_with_pad(
     let columns = public_columns_with_pad(calls, instances, pad_byte)?;
     // Members by `(lane, byte mask)`, at `lane * 256 + mask`.
     let mut by_key: Vec<Vec<(u32, bool)>> = vec![Vec::new(); LANES * 256];
-    let mut digest: [DigestFamily; 2] = Default::default();
+    let mut digest: Vec<DigestFamily> = Vec::new();
     let mut constant = BinExt::ZERO;
     let mut overflow = false;
     // The constant term of a permutation, on the worker that derived its equations.
@@ -553,7 +576,7 @@ fn analyze_with_pad(
         }
         let mut out_acc = BinExt::ZERO;
         if let Some(e) = &info.expect {
-            for (c, &v) in e.iter().enumerate() {
+            for (c, &v) in e[..8 * info.expect_lanes as usize].iter().enumerate() {
                 out_acc ^= lut.at(c, v);
             }
         }
@@ -569,11 +592,15 @@ fn analyze_with_pad(
                 by_key[lane * 256 + m as usize].push((info.perm, info.chain));
             }
         }
+        let lanes = info.copies.iter().map(|&(_, _, sl)| sl as usize + 1).chain([info.expect_lanes as usize]).max().unwrap_or(0);
+        if digest.len() < lanes {
+            digest.resize_with(lanes, DigestFamily::default);
+        }
         for &(dl, sp, sl) in &info.copies {
             digest[sl as usize].copies.push((info.perm, dl, sp));
         }
         if info.expect.is_some() {
-            for d in &mut digest {
+            for d in &mut digest[..info.expect_lanes as usize] {
                 d.expects.push(info.perm);
             }
         }
@@ -786,7 +813,7 @@ fn dense_y(layout: &Layout, tab: &Tables) -> Vec<Vec<BinExt>> {
             y
         })
         .collect();
-    for l in 0..2 {
+    for l in 0..layout.digest.len() {
         let mut y = vec![BinExt::ZERO; rows];
         y[64 * l..64 * l + 64].copy_from_slice(&tab.eq_lo6);
         out.push(y);
@@ -808,7 +835,7 @@ fn eval_y(layout: &Layout, tab: &Tables, r_lo: &[BinExt]) -> Vec<BinExt> {
             })
         })
         .collect();
-    for l in 0..2 {
+    for l in 0..layout.digest.len() {
         out.push((0..64).fold(BinExt::ZERO, |a, i| a ^ (tab.eq_lo6[i] * eq_r[64 * l + i])));
     }
     out
@@ -839,7 +866,7 @@ fn dense_u(layout: &Layout, tab: &Tables, words: &[u64], rows_hi: usize) -> Vec<
                 }
                 row[g] = acc;
             }
-            for l in 0..2 {
+            for l in 0..layout.digest.len() {
                 row[lanes + l] =
                     (0..8).fold(BinExt::ZERO, |a, b| a ^ tab.lane_lut[b][state_byte(words, hi, 8 * l + b)]);
             }
@@ -1175,7 +1202,7 @@ fn check_direct_with(rel: &Relation, calls: &[Call], words: &[u64], instances: u
             }
         }
         if let Some(e) = &info.expect
-            && (0..DIGEST_BYTES).any(|c| byte(instances + p, c) != e[c])
+            && (0..8 * info.expect_lanes as usize).any(|c| byte(instances + p, c) != e[c])
         {
             bad = true;
         }
@@ -1254,14 +1281,14 @@ pub mod xmss_calls {
         let base = calls.len();
         let msg_adrs = Adrs::new(0, pk.tree).with_type(XMSS_MSG).with_key_pair(hint.leaf);
         calls.push(Call { data: vec![prefix(seed, &msg_adrs), Seg::Const(m.to_vec())], expect: None });
-        calls.push(Call { data: vec![prefix(seed, &key.adrs(WOTS_ENC)), Seg::Digest(base), Seg::Free(4)], expect: Some(hint.encoding) });
+        calls.push(Call { data: vec![prefix(seed, &key.adrs(WOTS_ENC)), Seg::Digest(base, 16), Seg::Free(4)], expect: Some(hint.encoding.to_vec()) });
         let mut ends = Vec::with_capacity(V);
         for (i, &xi) in x.iter().enumerate() {
             let adrs = key.adrs(WOTS_HASH).with_chain(i as u32);
             let mut prev: Option<usize> = None;
             for from in xi as usize..CHAIN_LEN - 1 {
                 let cur = match prev {
-                    Some(c) => Seg::Digest(c),
+                    Some(c) => Seg::Digest(c, 16),
                     None => Seg::Free(16),
                 };
                 calls.push(Call { data: vec![prefix(seed, &adrs.with_hash(from as u32)), cur], expect: None });
@@ -1270,7 +1297,7 @@ pub mod xmss_calls {
             ends.push(prev);
         }
         let mut leaf_data = vec![prefix(seed, &key.adrs(WOTS_PK))];
-        leaf_data.extend(ends.iter().map(|e| e.map_or(Seg::Free(16), Seg::Digest)));
+        leaf_data.extend(ends.iter().map(|e| e.map_or(Seg::Free(16), |c| Seg::Digest(c, 16))));
         calls.push(Call { data: leaf_data, expect: None });
         let mut cur = calls.len() - 1;
         for z in 0..XMSS_HEIGHT {
@@ -1279,10 +1306,10 @@ pub mod xmss_calls {
                 .with_type(TREE)
                 .with_tree_height(z as u32 + 1)
                 .with_tree_index((e >> (z + 1)) as u32);
-            let children = if (e >> z) & 1 == 0 { [Seg::Digest(cur), Seg::Free(16)] } else { [Seg::Free(16), Seg::Digest(cur)] };
+            let children = if (e >> z) & 1 == 0 { [Seg::Digest(cur, 16), Seg::Free(16)] } else { [Seg::Free(16), Seg::Digest(cur, 16)] };
             let mut data = vec![prefix(seed, &adrs)];
             data.extend(children);
-            let expect = (z + 1 == XMSS_HEIGHT).then_some(pk.root);
+            let expect = (z + 1 == XMSS_HEIGHT).then(|| pk.root.to_vec());
             calls.push(Call { data, expect });
             cur = calls.len() - 1;
         }
@@ -1334,10 +1361,10 @@ mod tests {
             let base = calls.len();
             calls.extend(one.iter().map(|c| Call {
                 data: c.data.iter().map(|s| match s {
-                    Seg::Digest(d) => Seg::Digest(d + base),
+                    Seg::Digest(d, n) => Seg::Digest(d + base, *n),
                     s => s.clone(),
                 }).collect(),
-                expect: c.expect,
+                expect: c.expect.clone(),
             }));
         }
         calls
@@ -1606,8 +1633,9 @@ mod tests {
                 match &info.expect {
                     None => assert!((0..STATE_BYTES).all(|c| !root(c))),
                     Some(e) => {
-                        assert!((0..DIGEST_BYTES).all(root));
-                        assert!((0..DIGEST_BYTES).all(|c| e[c] == byte(1, p, c).bits));
+                        let n = 8 * info.expect_lanes as usize;
+                        assert!(n <= DIGEST_BYTES && (0..DIGEST_BYTES).all(|c| root(c) == (c < n)));
+                        assert!((0..n).all(|c| e[c] == byte(1, p, c).bits));
                     }
                 }
                 checked += 1;
@@ -1715,7 +1743,7 @@ mod tests {
             for seg in &call.data {
                 match seg {
                     Seg::Const(b) => msg.extend_from_slice(b),
-                    Seg::Digest(c) => msg.extend_from_slice(&digests[*c]),
+                    Seg::Digest(c, n) => msg.extend_from_slice(&digests[*c][..*n]),
                     Seg::Free(_) => panic!("free bytes have no value"),
                 }
             }
@@ -1733,7 +1761,7 @@ mod tests {
                 keccak_f(&mut st);
             }
             let bytes: Vec<u8> = st.iter().flat_map(|w| w.to_le_bytes()).collect();
-            digests.push(bytes[..DIGEST_BYTES].try_into().expect("16 bytes"));
+            digests.push(bytes[..DIGEST_BYTES].try_into().expect("32 bytes"));
         }
         (states, digests)
     }
@@ -1745,11 +1773,11 @@ mod tests {
     fn a_message_starting_with_the_previous_digest_proves() {
         let mut calls = vec![
             Call { data: vec![Seg::Const(b"abc".to_vec())], expect: None },
-            Call { data: vec![Seg::Digest(0), Seg::Const(vec![7; 20])], expect: None },
-            Call { data: vec![Seg::Digest(1), Seg::Const(vec![9; 150])], expect: None },
+            Call { data: vec![Seg::Digest(0, 16), Seg::Const(vec![7; 20])], expect: None },
+            Call { data: vec![Seg::Digest(1, 16), Seg::Const(vec![9; 150])], expect: None },
         ];
         let (states, digests) = sponge_trace(&calls);
-        calls[2].expect = Some(digests[2]);
+        calls[2].expect = Some(digests[2][..16].to_vec());
         let instances = total_permutations(&calls).next_power_of_two();
         let words = table(&states, instances);
         check_direct(&calls, &words, instances).unwrap();
@@ -1760,6 +1788,39 @@ mod tests {
         let words = table(&forged, instances);
         assert!(check_direct(&calls, &words, instances).is_err());
         assert!(roundtrip(&calls, &words, instances).is_err());
+    }
+
+    /// Copies of three and four lanes and expected digests of three and four lanes (qAx's
+    /// 24-byte values and roots and its 32-byte message digest): the statement proves; a changed
+    /// bit in a copy's third lane, or an expected byte changed in the fourth lane, is rejected.
+    #[test]
+    fn three_and_four_lane_digests_prove() {
+        let mut calls = vec![
+            Call { data: vec![Seg::Const(vec![1; 40])], expect: None },
+            Call { data: vec![Seg::Const(vec![2; 40]), Seg::Digest(0, 24)], expect: None },
+            Call { data: vec![Seg::Const(vec![3; 8]), Seg::Digest(1, 32), Seg::Const(vec![4; 100])], expect: None },
+        ];
+        let (states, digests) = sponge_trace(&calls);
+        calls[1].expect = Some(digests[1][..24].to_vec());
+        calls[2].expect = Some(digests[2].to_vec());
+        let instances = total_permutations(&calls).next_power_of_two();
+        assert_eq!(instances, 4);
+        let words = table(&states, instances);
+        check_direct(&calls, &words, instances).unwrap();
+        roundtrip(&calls, &words, instances).unwrap();
+        // Byte 56 of permutation 1's input is byte 16 of call 0's copied digest (lane 7, from lane 2).
+        let mut changed = states.clone();
+        changed[1][7] ^= 1;
+        let words = table(&changed, instances);
+        assert!(check_direct(&calls, &words, instances).is_err());
+        assert!(roundtrip(&calls, &words, instances).is_err());
+        let words = table(&states, instances);
+        calls[2].expect.as_mut().unwrap()[28] ^= 1;
+        assert!(check_direct(&calls, &words, instances).is_err());
+        assert!(roundtrip(&calls, &words, instances).is_err());
+        // Widths that are not whole lanes are refused.
+        calls[2].expect.as_mut().unwrap().truncate(20);
+        assert_eq!(check_direct(&calls, &words, instances), Err(WiringError::DigestWidth { call: 2 }));
     }
 
     #[test]
