@@ -339,6 +339,9 @@ struct Times {
     /// per pair).
     r0_materialized: f64,
     r0_masked: f64,
+    /// The forest with no leaf stored ([`fixed_tree`]'s public trees): build and reduction.
+    public_build: f64,
+    public_gkr: f64,
 }
 
 /// The first round's `[sum w a0 b0, sum w a1 b1, sum w (a0 + a1)(b0 + b1)]` of the leaf layer of a
@@ -487,14 +490,38 @@ fn run(n: usize, k: usize, seed: u8) -> Times {
         assert_eq!(root[j], g_pow_wide(*t), "column {j}'s root is g^(T_j)");
     }
 
+    // The forest's reduction on a transcript of its own, so that the run with public leaves below
+    // can be compared with it message by message.
     let t0 = Instant::now();
-    let kappa = tx.draw_challenges(n - k);
+    let mut tf = BinTranscript::new(b"bitz-proto-forest");
+    let mut ftx = Tx::plain(&mut tf);
+    let kappa = ftx.draw_challenges(n - k);
     let y0 = dot(&eq_table(&kappa), &root);
-    let sent = tx.send(LABEL_ROOT, &[y0]);
-    levels.push(root);
+    let sent = ftx.send(LABEL_ROOT, &[y0]);
+    levels.push(root.clone());
     let mut trees = vec![levels];
-    let (_proof, leaves) = prove_batch(&mut trees, kappa, &sent, LABEL_TREES_ROUND, LABEL_TREES_CHILDREN, &mut tx);
+    let (proof_stored, leaves) = prove_batch(&mut trees, &[None], kappa, &sent, LABEL_TREES_ROUND, LABEL_TREES_CHILDREN, &mut ftx);
     let forest_gkr_ms = t0.elapsed().as_secs_f64() * 1e3;
+    drop(trees);
+
+    // The same forest with no leaf stored: level 1 from four values a column, the leaf layer's
+    // first round from masked sums, its first fold from four values a column.
+    let t0 = Instant::now();
+    let (mut plevels, proot, public) = fixed_tree(&fixed, depth, cols, &mut spare);
+    let public_build = t0.elapsed().as_secs_f64() * 1e3;
+    assert!(public && proot == root, "the public forest's roots");
+    let t0 = Instant::now();
+    let mut tf2 = BinTranscript::new(b"bitz-proto-forest");
+    let mut ftx2 = Tx::plain(&mut tf2);
+    let kappa2 = ftx2.draw_challenges(n - k);
+    let sent2 = ftx2.send(LABEL_ROOT, &[y0]);
+    plevels.push(proot);
+    let mut ptrees = vec![plevels];
+    let (proof_public, pleaves) =
+        prove_batch(&mut ptrees, &[Some(fixed.as_slice())], kappa2, &sent2, LABEL_TREES_ROUND, LABEL_TREES_CHILDREN, &mut ftx2);
+    let public_gkr = t0.elapsed().as_secs_f64() * 1e3;
+    assert_eq!(proof_public, proof_stored, "the public forest's messages");
+    assert!(pleaves[0].point == leaves[0].point && pleaves[0].columns == leaves[0].columns, "the public forest's leaf claim");
 
     // 6. The leaf columns are linear in the bits: `column(y) = 1 + (B_y + 1) bitEval(y)`.
     let t0 = Instant::now();
@@ -517,6 +544,8 @@ fn run(n: usize, k: usize, seed: u8) -> Times {
         partial_sums: partial_ms,
         r0_materialized,
         r0_masked,
+        public_build,
+        public_gkr,
     }
 }
 
@@ -535,7 +564,7 @@ fn bitz_prototype_prices() {
         let per = |ms: f64| ms * 1e3 / (1u64 << n) as f64;
         let total = t.to_fq + t.zero_check + t.bases + t.leaves_build + t.forest_gkr + t.column_evals + t.partial_sums;
         println!(
-            "bitz prototype 2^{n} rows k={k} ({} columns): us/row to_fq {:.3} zero_check {:.3} bases {:.3} leaves+build {:.3} forest_gkr {:.3} column_evals {:.3} partial_sums {:.3} total {:.3} | leaf layer round 0: materialized {:.3} masked {:.3} | threads {}",
+            "bitz prototype 2^{n} rows k={k} ({} columns): us/row to_fq {:.3} zero_check {:.3} bases {:.3} leaves+build {:.3} forest_gkr {:.3} column_evals {:.3} partial_sums {:.3} total {:.3} | leaf layer round 0: materialized {:.3} masked {:.3} | public leaves: build {:.3} gkr {:.3} | threads {}",
             1usize << (n - k),
             per(t.to_fq),
             per(t.zero_check),
@@ -547,6 +576,8 @@ fn bitz_prototype_prices() {
             per(total),
             per(t.r0_materialized),
             per(t.r0_masked),
+            per(t.public_build),
+            per(t.public_gkr),
             par::threads()
         );
     }
