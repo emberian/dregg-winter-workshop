@@ -47,8 +47,7 @@ def layerC (t0 : Tok) (tb d steps src baseJ st : UInt64) (a b : W) (u : UInt64) 
   let hi := Ops.get (H := W) t0 (src + 2 * u + 1)
   let x := twiddleC (H := W) t0 tb d steps st (baseJ + u)
   let y := pointC (H := W) t0 tb d steps (st + 1) (baseJ + u)
-  Ops.add (H := W) lo (Ops.mul (H := W) (Ops.add (H := W) (Ops.add (H := W) (Ops.ofG (H := W) x) a) (Ops.mulG (H := W) b y))
-    (Ops.add (H := W) lo hi))
+  Ops.foldPair (H := W) lo hi x y a b
 
 /-- **One compiled fold layer** pushes `layerAt` of entries `u, …, u + n - 1`. -/
 theorem foldLayer_model (t0 : Tok) (d : Nat) (hd : d < 2 ^ 20) (L : List (GF2_64 × List GF2_64))
@@ -78,10 +77,8 @@ theorem foldLayer_model (t0 : Tok) (d : Nat) (hd : d < 2 ^ 20) (L : List (GF2_64
   rw [ofNat_lin, ofNat_p1, ofNat_add, ofNat_p1, m_get, m_get, toNat_small (by omega), toNat_small (by omega),
     twiddleC_model words pf claims t0 d hd L hL hLn pre X hws hb st (by omega),
     pointC_model words pf claims t0 d hd L hL hLn pre X hws hb (st + 1) hst, toNat_small (by omega)]
-  show add _ (mul (add (add (Dsig.Crypto.RingSwitchSubfield.ofLimb0 (GF2_64.ofNat (gw _).toNat)) _)
-    (Spine.BinPcsVerify.mulG _ (GF2_64.ofNat (gw _).toNat))) _) = _
+  show foldPair _ _ (GF2_64.ofNat (gw _).toNat) (GF2_64.ofNat (gw _).toNat) _ _ = _
   rw [gw_toNat, gw_toNat, ofNat_val, ofNat_val]
-  rfl
 
 omit [Permutation] in
 theorem sub1_ofNat {a : Nat} (h1 : 1 ≤ a) (ha : a < 2 ^ 64) : UInt64.ofNat a - 1 = UInt64.ofNat (a - 1) :=

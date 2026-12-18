@@ -61,7 +61,8 @@ that pushes returns the token, its value pushed last.
   `2` fold terms, `3` inner roots, `4` final coefficients, `5` openings, `6` canopies), `k = 1` the
   grinding nonce, `k = 2` word `i % 8` (little-endian) of inner root `i / 8`; zero past them.
 * `push`, `get`, `len`: the scratch list of handles (only grows; `get t i` is entry `i` for
-  `i < len t`). `pushW`, `getW`, `lenW`: the scratch list of words, the same way.
+  `i < len t`). `pushW`, `getW`, `lenW`: the scratch list of words, the same way; `xorBits t b j n
+  acc` is `acc` xor the words `b + i` for the set bits `i < n` of `j` (`Subspaces::twiddle`'s sum).
 * `align`, `absorbWord t w`, `absorbExt t h` (its five limbs, `c₀` first), `drawExt t` (five drawn
   words as an element, pushed on the scratch list), `drawWord t` (one drawn word, read back with
   `drawn`): `BinTranscript`'s `align`, `absorb_word`, `absorb_ext`, `challenge_ext`, `draw_word`.
@@ -71,7 +72,8 @@ that pushes returns the token, its value pushed last.
   coordinate `j` and value as handles, zero past them.
 * `mul`, `add`: the field `GF(2^320)`; `mulG h g` its product with the `GF(2^64)` word `g`
   (`BinExt::mul_gf64`), `ofG g` the word as an element (`from_gf64`), `mulY h` the product with
-  `Y` (`mul_y`), `sq h` the square (`square`, the product `mul h h`), `bit h k` bit `k` of `h` (`BinExt::bit`, zero from `k = 320`); `gmul a b` the
+  `Y` (`mul_y`), `sq h` the square (`square`, the product `mul h h`), `foldPair lo hi x y a b`
+  the fold of a pair `lo + (x + a + b y)(lo + hi)` at the words `x`, `y` (`pcs::fold_pair`), `bit h k` bit `k` of `h` (`BinExt::bit`, zero from `k = 320`); `gmul a b` the
   product of two words in `GF(2^64)`, `ginv a` the inverse of `a` (`GF2_64::inverse`, zero at
   zero).
 
@@ -105,6 +107,8 @@ set_option autoImplicit false
 @[extern "bp_of_g", never_extract] opaque cOfG : UInt64 → UInt64 → UInt64
 @[extern "bp_mul_y", never_extract] opaque cMulY : UInt64 → UInt64 → UInt64
 @[extern "bp_sq", never_extract] opaque cSq : UInt64 → UInt64 → UInt64
+@[extern "bp_fold_pair", never_extract] opaque cFoldPair : UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64
+@[extern "bp_xor_bits", never_extract] opaque cXorBits : UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64
 @[extern "bp_bit", never_extract] opaque cBit : UInt64 → UInt64 → UInt64 → UInt64
 @[extern "bp_gmul", never_extract] opaque cGmul : UInt64 → UInt64 → UInt64 → UInt64
 @[extern "bp_cpt", never_extract] opaque cCpt : UInt64 → UInt64 → UInt64 → UInt64
@@ -145,6 +149,8 @@ class Ops (H : Type) (T : outParam Type) where
   ofG : UInt64 → H
   mulY : H → H
   sq : H → H
+  foldPair : H → H → UInt64 → UInt64 → H → H → H
+  xorBits : T → UInt64 → UInt64 → UInt64 → UInt64 → UInt64
   bit : H → UInt64 → UInt64
   gmul : UInt64 → UInt64 → UInt64
   cpt : UInt64 → UInt64 → H
@@ -190,6 +196,8 @@ instance instHd (cx : UInt64) : Ops (Hd cx) (Tk cx) where
   ofG := cOfG cx
   mulY := cMulY cx
   sq := cSq cx
+  foldPair := cFoldPair cx
+  xorBits := cXorBits cx
   bit := cBit cx
   gmul := cGmul cx
   cpt := cCpt cx
@@ -819,20 +827,13 @@ decreasing_by exact pred_lt h
 pushed on the word list. -/
 def twTable (t : T) : T := twRows (H := H) (d0 H) 0 (wordVars H + 1) 0 (xPowW (d0 H)) t
 
-/-- `acc` plus the entries `rb + 1 + i, …` (`n` of them) of the table whose bit is set in `j`. -/
-def twAcc (t0 : T) (rb j i n acc : UInt64) : UInt64 :=
-  if _h : 0 < n then
-    twAcc t0 rb j (i + 1) (n - 1) (if (j >>> i) &&& 1 == 1 then acc ^^^ Ops.getW (H := H) t0 (rb + 1 + i) else acc)
-  else acc
-termination_by n.toNat
-decreasing_by exact pred_lt _h
-
-/-- `Subspaces::twiddle(step, j)` read from the table at `tb` (`d + 1` words a row, `steps` rows);
-zero past the last step. -/
+/-- `Subspaces::twiddle(step, j)` read from the table at `tb` (`d + 1` words a row, `steps` rows):
+the row's offset plus its basis entries at the set bits of `j` (`xorBits`); zero past the last
+step. -/
 @[inline] def twiddleC (t0 : T) (tb d steps step j : UInt64) : UInt64 :=
   if step < steps then
     let rb := tb + step * (d + 1)
-    twAcc (H := H) t0 rb j 0 (if d < 64 then d else 64) (Ops.getW (H := H) t0 rb)
+    Ops.xorBits (H := H) t0 (rb + 1) j (if d < 64 then d else 64) (Ops.getW (H := H) t0 rb)
   else 0
 
 /-- `Subspaces::point(step, idx)`: `(idx & 1) + twiddle(step, idx >> 1)`. -/
@@ -991,8 +992,7 @@ def foldLayer (t0 : T) (tb d steps src baseJ st : UInt64) (a b : H) (u n : UInt6
     let hi := Ops.get (H := H) t0 (src + 2 * u + 1)
     let x := twiddleC (H := H) t0 tb d steps st (baseJ + u)
     let y := pointC (H := H) t0 tb d steps (st + 1) (baseJ + u)
-    foldLayer t0 tb d steps src baseJ st a b (u + 1) (n - 1)
-      (Ops.push t (Ops.add lo (Ops.mul (Ops.add (Ops.add (Ops.ofG (H := H) x) a) (Ops.mulG b y)) (Ops.add lo hi))))
+    foldLayer t0 tb d steps src baseJ st a b (u + 1) (n - 1) (Ops.push t (Ops.foldPair lo hi x y a b))
   else t
 termination_by n.toNat
 decreasing_by exact pred_lt h
@@ -1198,24 +1198,24 @@ than `(finalVars + 1) 2^(logInvRate - 1)`. -/
 @[inline] def fcWhole (H : Type) {T : Type} [Ops H T] (np : UInt64) : Bool :=
   1 ≤ logInvRate H && logInvRate H < 32 && ((finalVars H + 1) <<< (logInvRate H - 1)) < np
 
-/-- The last stage's fiber indices from word `pq` (`np` of them) and their folds' scratch indices
-from word `pfi` pushed (`pq`, `np`, `pfi`, in that order), then the final codeword's check: with
-many positions (`fcWhole`) the codeword whole (`fcFill`, `fcLayers`) read at them (`finalAtGo`),
-else the final polynomial's low coefficients pushed and the point form at each (`finalGo`). -/
+/-- The final codeword's check for the last stage's fiber indices from word `pq` (`np` of them)
+and their folds' scratch indices from word `pfi`: with many positions (`fcWhole`) the codeword whole
+(`fcFill`, `fcLayers`) read at them (`finalAtGo`), else the final polynomial's low coefficients
+pushed and the point form at each (`finalGo`); then `pq`, `np`, `pfi` pushed, in that order, last. -/
 def finalCheck (tb steps pq np pfi : UInt64) (t : T) : T :=
-  let t := Ops.pushW (H := H) (Ops.pushW (H := H) (Ops.pushW (H := H) t pq) np) pfi
-  if fcWhole H np then
-    let fv := finalVars H
-    let dF := fv + logInvRate H
-    let src := Ops.len (H := H) t
-    let t := fcFill (H := H) (fv + 1) ((1 : UInt64) <<< (dF - (fv + 1))) 0 ((1 : UInt64) <<< (fv + 1)) t
-    let t := fcLayers (H := H) tb (d0 H) dF (totalFolds H) src (fv + 1) t
-    let N := (1 : UInt64) <<< dF
-    finalAtGo (H := H) (Ops.len (H := H) t - N) N pq pfi 0 np t
-  else
-    let cb := Ops.len (H := H) t
-    let t := pushExts (H := H) 3 0 ((1 : UInt64) <<< finalVars H) t
-    finalGo (H := H) tb steps cb pq pfi 0 np t
+  let t := if fcWhole H np then
+      let fv := finalVars H
+      let dF := fv + logInvRate H
+      let src := Ops.len (H := H) t
+      let t := fcFill (H := H) (fv + 1) ((1 : UInt64) <<< (dF - (fv + 1))) 0 ((1 : UInt64) <<< (fv + 1)) t
+      let t := fcLayers (H := H) tb (d0 H) dF (totalFolds H) src (fv + 1) t
+      let N := (1 : UInt64) <<< dF
+      finalAtGo (H := H) (Ops.len (H := H) t - N) N pq pfi 0 np t
+    else
+      let cb := Ops.len (H := H) t
+      let t := pushExts (H := H) 3 0 ((1 : UInt64) <<< finalVars H) t
+      finalGo (H := H) tb steps cb pq pfi 0 np t
+  Ops.pushW (H := H) (Ops.pushW (H := H) (Ops.pushW (H := H) t pq) np) pfi
 
 /-- **The stages after `0`** (`rebuildGo`, with `merkleGo`'s check of each): stages `s, …,
 s + n - 1`, the height before stage `s` `d`, its first round `step`, the previous stage's fiber

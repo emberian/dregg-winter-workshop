@@ -17,6 +17,8 @@
 //!   `push_w(t, w)` append when `t` is the current token, `get(t, i)` and `get_w(t, i)` read an
 //!   entry below the token's length, and a transcript operation takes the current token and
 //!   returns it; anything else fails the evaluation, as does a list reaching `2^32` entries;
+//!   `xor_bits(t, b, j, n, acc)` is `acc` xor the words `b + i` for the set bits `i < n` of `j`,
+//!   each read as `get_w(t, b + i)` reads it;
 //! * `align`, `absorb_word`, `absorb_ext`, `draw_ext`, `draw_word` are `BinTranscript`'s;
 //!   `drawn` is the last word `draw_word` drew;
 //! * `assert_zero(t, h)` fails the evaluation unless `h`'s value is zero;
@@ -24,7 +26,8 @@
 //!   `i`'s point, zero past them (`BinPcsCModel.claimM`); `cpt(i, j)` and `cval(i)` are claim
 //!   `i`'s coordinate `j` and value as handles, zero past them;
 //! * `mul`, `add`, `mul_g` (`BinExt::mul_gf64` by a word), `of_g` (`BinExt::from_gf64`), `mul_y`,
-//!   `sq` (`BinExt::square`) make the handle of the value they compute; `bit(h, k)` is bit `k` of `h`'s value
+//!   `sq` (`BinExt::square`), `fold_pair(lo, hi, x, y, a, b)` (`pcs::fold_pair` at the words `x`,
+//!   `y`) make the handle of the value they compute; `bit(h, k)` is bit `k` of `h`'s value
 //!   (`BinExt::bit`, zero from `k = 320`); `gmul` is `GF2_64`'s product of two words, `ginv`
 //!   its inverse of a word (zero at zero);
 //! * digests are handles into the digest list, which only grows: `leaf_gf(t, tree, idx, i, n)`
@@ -77,6 +80,8 @@ pub(crate) struct Arena<'a> {
     pub(crate) products: [u64; 3],
     /// Squares in `GF(2^320)` (`sq`).
     pub(crate) squares: u64,
+    /// Folds of a pair (`fold_pair`).
+    pub(crate) fold_pairs: u64,
     /// Inverses in `GF(2^64)` (`ginv`).
     pub(crate) inverses: u64,
     /// Leaf and node hashes (`leaf_gf`, `leaf_ext`, `node`).
@@ -104,6 +109,7 @@ impl<'a> Arena<'a> {
             failed: false,
             products: [0; 3],
             squares: 0,
+            fold_pairs: 0,
             inverses: 0,
             hashes: 0,
         }
@@ -296,6 +302,30 @@ impl<'a> Arena<'a> {
         self.squares += 1;
         let v = self.value(a).square();
         self.make(v)
+    }
+
+    fn fold_pair(&mut self, lo: u64, hi: u64, x: u64, y: u64, a: u64, b: u64) -> u64 {
+        self.fold_pairs += 1;
+        let v = crate::pcs::fold_pair(self.value(lo), self.value(hi), GF2_64(x), GF2_64(y), self.value(a), self.value(b));
+        self.make(v)
+    }
+
+    fn xor_bits(&mut self, t: u64, b: u64, j: u64, n: u64, acc: u64) -> u64 {
+        let len = (t >> 32).min(self.scratch_w.len() as u64);
+        let mut rest = if n < 64 { j & ((1u64 << n) - 1) } else { j };
+        let mut acc = acc;
+        while rest != 0 {
+            let i = u64::from(rest.trailing_zeros());
+            match b.checked_add(i).filter(|&k| k < len) {
+                Some(k) => acc ^= self.scratch_w[k as usize],
+                None => {
+                    self.failed = true;
+                    return 0;
+                }
+            }
+            rest &= rest - 1;
+        }
+        acc
     }
 
     fn mul_y(&mut self, a: u64) -> u64 {
@@ -528,6 +558,16 @@ unsafe extern "C" fn bp_mul_y(cx: u64, a: u64) -> u64 {
 #[unsafe(no_mangle)]
 unsafe extern "C" fn bp_sq(cx: u64, a: u64) -> u64 {
     unsafe { arena(cx) }.sq(a)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn bp_fold_pair(cx: u64, lo: u64, hi: u64, x: u64, y: u64, a: u64, b: u64) -> u64 {
+    unsafe { arena(cx) }.fold_pair(lo, hi, x, y, a, b)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn bp_xor_bits(cx: u64, t: u64, b: u64, j: u64, n: u64, acc: u64) -> u64 {
+    unsafe { arena(cx) }.xor_bits(t, b, j, n, acc)
 }
 
 #[unsafe(no_mangle)]
@@ -1138,7 +1178,7 @@ mod tests {
             // codeword, compiled whole.
             let mut best = [f64::INFINITY; 6];
             let mut counts = ([0u64; 3], 0u64, [0u64; 3], 0u64);
-            let mut whole = ([0u64; 3], 0u64, 0u64, 0u64);
+            let mut whole = ([0u64; 3], 0u64, 0u64, 0u64, 0u64);
             for r in 0..runs {
                 eprintln!("[opening 2^{n} {target:?} {dest:?} run {r}]");
                 let t = Instant::now();
@@ -1189,14 +1229,14 @@ mod tests {
                 let a = compiled_verify_bound(&desc, &claims, &proof, comm.root, &mut tl);
                 best[5] = best[5].min(ms(t));
                 assert!(!a.failed(), "the compiled verifier takes an honest opening");
-                whole = (a.products, a.squares, a.inverses, a.hashes);
+                whole = (a.products, a.squares, a.fold_pairs, a.inverses, a.hashes);
             }
             println!(
                 "opening 2^{n} {target:?} {dest:?} {k} claims (word_vars {}, rate 1/{}, folds {:?}, {} queries, pow {}): \
                  Rust verify_bound {:.3} ms; compiled before the query phase {:.3} ms ({:?} products, {} inverses); \
                  compiled twiddle table + query sort {:.3} ms; compiled query phase {:.3} ms ({:?} products, {} hashes); \
                  Rust final_codeword at the last positions {:.3} ms; compiled verifier whole {:.3} ms \
-                 ({:?} products, {} squares, {} inverses, {} hashes)",
+                 ({:?} products, {} squares, {} fold_pairs, {} inverses, {} hashes)",
                 params.word_vars,
                 1usize << params.log_inv_rate,
                 params.fold_schedule,
@@ -1216,6 +1256,7 @@ mod tests {
                 whole.1,
                 whole.2,
                 whole.3,
+                whole.4,
             );
         }
     }

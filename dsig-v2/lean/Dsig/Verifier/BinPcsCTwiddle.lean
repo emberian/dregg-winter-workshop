@@ -317,12 +317,13 @@ theorem twiddleC_model (t0 : Tok) (d : Nat) (hd : d < 2 ^ 20) (L : List (GF2_64 
       · have : ¬ UInt64.ofNat d < 64 := fun h2 => e (by have := UInt64.lt_iff_toNat_lt.1 h2; rw [toNat_small (by omega)] at this; exact this)
         simp only [this, ↓reduceIte]; rw [Nat.min_eq_right (by omega)]; rfl
     rw [hmn]
-    have hF : ∀ i n acc, twAcc (H := W) t0 (UInt64.ofNat (pre.length + step * (d + 1))) j i n acc =
-        if 0 < n then twAcc (H := W) t0 (UInt64.ofNat (pre.length + step * (d + 1))) j (i + 1) (n - 1)
+    have hF : ∀ i n acc, xorBitsM t0.ws (UInt64.ofNat (pre.length + step * (d + 1)) + 1) j i n acc =
+        if 0 < n then xorBitsM t0.ws (UInt64.ofNat (pre.length + step * (d + 1)) + 1) j (i + 1) (n - 1)
           (if (j >>> i) &&& 1 == 1 then acc ^^^ Ops.getW (H := W) t0 (UInt64.ofNat (pre.length + step * (d + 1)) + 1 + i) else acc)
         else acc := by
-      intro i n acc; rw [twAcc]; rfl
-    rw [acc_loop (fun i n acc => twAcc (H := W) t0 (UInt64.ofNat (pre.length + step * (d + 1))) j i n acc) _ hF (min d 64) 0
+      intro i n acc; rw [xorBitsM]; rfl
+    show xorBitsM t0.ws (UInt64.ofNat (pre.length + step * (d + 1)) + 1) j 0 _ _ = _
+    rw [acc_loop (fun i n acc => xorBitsM t0.ws (UInt64.ofNat (pre.length + step * (d + 1)) + 1) j i n acc) _ hF (min d 64) 0
       (gw o) (by simp; omega), UInt64.toNat_zero, ← List.range_eq_range', zipIdx_foldl, ← List.range_eq_range']
     -- both sides over `range (min tw.length 64)`
     let stepM : GF2_64 → Nat → GF2_64 := fun acc i => if j.toNat.testBit i then add acc (tw.getD i zero) else acc
