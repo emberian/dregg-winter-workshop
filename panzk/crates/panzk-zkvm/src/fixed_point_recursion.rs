@@ -1800,8 +1800,16 @@ impl ClosedFixedPointRecursiveProver {
                         // Final channel's alpha immediately precedes its cross pad.
                         masks - 2 * bits - 2
                     } else {
-                        // Entry sends 56 words followed by product, alpha, cross.
-                        57
+                        // FpBank.checkRegistered reads, for each run with products,
+                        // the pair of slots that closes the run: the last product's
+                        // alpha and its cross pad (a run holds its sends, then pad,
+                        // alpha, cross per product). The first such run's alpha.
+                        let mut before = 0;
+                        child.trace.coprocessors.iter().find_map(|c| {
+                            let slots = (c.sends + 3 * c.products).max(1);
+                            before += slots;
+                            (c.products > 0).then(|| before - 2)
+                        }).expect("a registered leaf has a run with products")
                     };
                     let mut changed = arena.clone();
                     changed[end - 5 * (masks - slot)] ^= 1;
