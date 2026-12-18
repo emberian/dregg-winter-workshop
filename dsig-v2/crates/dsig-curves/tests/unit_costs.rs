@@ -131,7 +131,14 @@ fn transparent<C>(layout: &Layout, words: Vec<u64>, co: &C) -> (f64, f64, f64, f
 where
     C: dsig_slab::CoProver + dsig_slab::CoVerifier<Proof = <C as dsig_slab::CoProver>::Proof>,
 {
-    let target = BinTarget::Everyday80;
+    transparent_at(BinTarget::Everyday80, layout, words, co)
+}
+
+/// [`transparent`] at `target`.
+fn transparent_at<C>(target: BinTarget, layout: &Layout, words: Vec<u64>, co: &C) -> (f64, f64, f64, f64)
+where
+    C: dsig_slab::CoProver + dsig_slab::CoVerifier<Proof = <C as dsig_slab::CoProver>::Proof>,
+{
     let mut t = BinTranscript::new(b"unit-costs");
     let t0 = Instant::now();
     let mut sp = SlabProver::commit(layout.clone(), words, target, dsig_binfield::Destination::Offchain, b"stmt", &mut t).unwrap();
@@ -204,5 +211,43 @@ fn measure_keccak_permutations() {
             (commit + cop + open) * 1e3 / n as f64,
             machine()
         );
+    }
+}
+
+/// `IntMulCo` alone on `2^log_n` rows `a * b = c` of [`MulShape::WORD`] (four words a row, each row
+/// its own words), transparently at `Everyday80` and `Common128`: commit, the coprocessor, opening
+/// and verification. With `DSIG_SLAB_TRACE=1` the coprocessor's phases print to stderr
+/// (`intmul trees`, `trees from the root`, `base trees built`, `frobenius step`, `base trees`,
+/// `bits and gathers`), the decomposition the Binary Jolt BitZ comparison reads
+/// (`~/.dww-xbus/bjmul/STATE.md`).
+#[test]
+#[ignore = "measurement: run on a quiet machine with --ignored --nocapture"]
+fn measure_intmul_word_rows() {
+    use dsig_slab::{IntMulCo, MulShape};
+    for log_n in [12usize, 14, 16] {
+        let rows = 1usize << log_n;
+        let shape = MulShape::WORD;
+        let rw = shape.row_words();
+        let layout = Layout::new(&[("w", 6 + (rows * rw).trailing_zeros() as usize), ("mask", shape.mask_segment_vars())]).unwrap();
+        let co = IntMulCo::new(&layout, "w", "mask", shape, (0..(rows * rw) as u32).collect()).unwrap();
+        let mut rng = XofRng::from_seed([3; 32]);
+        let mut words = vec![0u64; layout.words()];
+        let base = layout.word_range(co.seg).start;
+        for x in 0..rows {
+            let (a, b) = (rng.next_u64(), rng.next_u64());
+            let c = u128::from(a) * u128::from(b);
+            words[base + rw * x..base + rw * (x + 1)].copy_from_slice(&[a, b, c as u64, (c >> 64) as u64]);
+        }
+        co.fill_mask(&layout, &mut words, &mut rng);
+        for target in [BinTarget::Everyday80, BinTarget::Common128] {
+            let (commit, cop, open, verify) = transparent_at(target, &layout, words.clone(), &co);
+            println!(
+                "64x64 multiplication row (IntMulCo alone), {target:?}, 2^{log_n} rows, table 2^{} bits: commit {commit:.1} ms, coprocessor {cop:.1} ms ({:.2} us/row), open {open:.1} ms, total {:.2} us/row, verify {verify:.1} ms | {}",
+                layout.bit_vars(),
+                cop * 1e3 / rows as f64,
+                (commit + cop + open) * 1e3 / rows as f64,
+                machine()
+            );
+        }
     }
 }
