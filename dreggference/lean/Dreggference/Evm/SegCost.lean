@@ -26,6 +26,8 @@ and, for each cut rule, measures each segment execution's hand-off.
   branch and the target of every jump inside.
 * `loop+call` (rule B'): rule B, and a segment also ends after every `CALL`, `CALLCODE`,
   `DELEGATECALL`, `STATICCALL`, `CREATE` and `CREATE2`.
+* `frame`: one segment per frame, keyed as rule B (`evm-plan-census` asks for it; `rules` does not
+  list it).
 
 **Stack hand-off.** Each segment execution runs an abstract stack whose entries are `inp j` (the
 word at depth `j` of the stack the segment started with), `const` (a word the segment computed
@@ -136,12 +138,16 @@ inductive Rule where
   | bb
   | loop
   | loopCall
+  /-- One segment per frame (the whole path), keyed by the code and the frame's pc sequence;
+  not among `rules` (the census tools that want it ask for it). -/
+  | frame
 deriving BEq, Inhabited
 
 def Rule.name : Rule → String
   | .bb => "bb (A)"
   | .loop => "loop (B)"
   | .loopCall => "loop+call (B')"
+  | .frame => "whole frame"
 
 def rules : List Rule := [.bb, .loop, .loopCall]
 
@@ -304,6 +310,7 @@ def frameSegs (rule : Rule) (h : Nat) (fr : FrameRec) (iw : Array Nat) : Array E
         | .bb => prevJump || b == 0x5b
         | .loop => o.visited.contains r.pc
         | .loopCall => o.visited.contains r.pc || prevCall
+        | .frame => false
     if cut then
       if let some o := cur then
         let (e, p) := o.close rule h prod out.size (out.map (·.key))
@@ -1073,15 +1080,45 @@ structure TStat where
   /-- Memory table records: reads (`PathSpec.nm`) and writes (`Seg.memRecs`). -/
   mreads : Nat := 0
   mwrites : Nat := 0
+  /-- The key's terms that read each entry stack word, by entry depth (`entryTerms`). -/
+  portTerms : Array Nat := #[]
+  /-- Keys whose public words are not as many as their circuit's (their `portTerms` are unknown). -/
+  portsUnknown : Nat := 0
 deriving Inhabited
+
+def addArr (a b : Array Nat) : Array Nat :=
+  (Array.range (max a.size b.size)).map fun i => a.getD i 0 + b.getD i 0
 
 def TStat.add (a b : TStat) : TStat :=
   ⟨a.ands + b.ands, a.muls + b.muls, a.terms + b.terms, a.words + b.words, Brk.merge a.brk b.brk,
-    a.fails + b.fails, a.calls + b.calls, a.refused + b.refused, a.mreads + b.mreads, a.mwrites + b.mwrites⟩
+    a.fails + b.fails, a.calls + b.calls, a.refused + b.refused, a.mreads + b.mreads, a.mwrites + b.mwrites,
+    addArr a.portTerms b.portTerms, a.portsUnknown + b.portsUnknown⟩
+
+/-- The terms of the key `k` (the circuit `c` of the spec `P`, eliminated) that read each entry
+stack word, by entry depth: an entry word is a chunk `j` of the spec's base that is `obs i` with
+`i < Seg.ownBase` (depth `i`), its four public words `4 j .. 4 j + 3` in `c` and the same positions
+of `k`'s public words; and 1 where `k` has not as many public words as `c` (no terms counted). -/
+def entryTerms (P : Sym.PathSpec) (c k : SlabCircuit) : Array Nat × Nat := Id.run do
+  let pw := k.pubIoWords.toArray
+  if pw.size != c.pubIoWords.length then return (#[], 1)
+  let mut depthOf : Std.HashMap Nat Nat := {}
+  let mut d := 0
+  for e in P.plan.base, j in [0:P.plan.base.length] do
+    if let .obs i := e then
+      if i < Seg.ownBase then
+        d := max d (i + 1)
+        for q in [0:4] do
+          if let some w := pw[4 * j + q]? then depthOf := depthOf.insert w i
+  let mut out := Array.replicate d 0
+  for r in k.andRows do
+    for l in [r.a, r.b, r.c] do
+      for (w, _) in l.terms do
+        if let some i := depthOf[w]? then out := out.modify i (· + 1)
+  return (out, 0)
 
 /-- The key of a branch-free template tree (`Sym.keyOf` of its path circuit: Keccak-f permutations
-as calls, then linear elimination, as `segKey` is); with `brk`, the `breakdown` of its path circuit
-before elimination. -/
+as calls, then linear elimination, as `segKey` is) and the key's terms on each entry word
+(`entryTerms`); with `brk`, the `breakdown` of its path circuit before elimination. -/
 def lowerTmpl (t : Sym.Tree) (nHand : Option Nat) (cut : Option (Sym.Stuck × Nat)) (nw : Nat) (brk : Bool) : TStat :=
   match t.walk [] with
   | some (cs, t') =>
@@ -1095,9 +1132,12 @@ def lowerTmpl (t : Sym.Tree) (nHand : Option Nat) (cut : Option (Sym.Stuck × Na
     match PanZk.Keccak.KeccakCall.liftKeccak cc with
     | some _ =>
       let c1 := Sym.keyOf cc
+      let (pt, pu) := entryTerms P cc c1.base
       ⟨c1.base.andRows.length, c1.base.mulRows.length, terms c1.base, c1.base.numWords, bk, fails,
-        (c1.calls.map (·.instances)).sum, 0, P.nm, nw⟩
-    | none => ⟨cc.andRows.length, cc.mulRows.length, terms cc, cc.numWords, bk, fails, 0, 1, P.nm, nw⟩
+        (c1.calls.map (·.instances)).sum, 0, P.nm, nw, pt, pu⟩
+    | none =>
+      let (pt, pu) := entryTerms P cc cc
+      ⟨cc.andRows.length, cc.mulRows.length, terms cc, cc.numWords, bk, fails, 0, 1, P.nm, nw, pt, pu⟩
   | none => {}
 
 /-- The first branch along a tree's spine: its condition's shape and which side is `invalid`. -/

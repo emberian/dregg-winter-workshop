@@ -229,6 +229,13 @@ root = "Dreggference.Evm.SegRangesMain"
 name = "evm-rewrite-census"
 root = "Dreggference.Evm.RewriteCensus"
 
+# The plan census on recorded blocks: the cost of a block's proof at each region granularity
+# (basic blocks, loops, whole frames, one instruction) and how far greedy fusion of adjacent
+# basic blocks moves it, at stated prices.
+[[lean_exe]]
+name = "evm-plan-census"
+root = "Dreggference.Evm.PlanCensus"
+
 # The S03 and ExitP opening verifiers' gas under Jaune, per module as osaka.json records it, and
 # the fold and Merkle kernels at the layouts osaka.json measured (Dreggference.Evm.Cost).
 [[lean_exe]]
