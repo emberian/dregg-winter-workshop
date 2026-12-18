@@ -458,14 +458,37 @@ def outDiff (x y : ByteArray) : Nat := Id.run do
   return 0
 
 /-- The change table's shape as `BankOpen.stepCircuit` takes it: a change of one length opens the
-chunks that differ (the address's chunks are opened by the circuit); any other side is whole. -/
-def openShape (b : Bank) : List BankOpen.Change :=
+chunks that differ (the address's chunks are opened by the circuit); any other side is whole. An
+old side `read` holds is read from an earlier bank's after records instead (`BankOpen.Change.read`). -/
+def openShape (b : Bank) (read : Change → Bool := fun _ => false) : List BankOpen.Change :=
   b.changes.toList.map fun c =>
+    let r := c.old.isSome && read c
     match c.old, c.new with
     | some x, some y =>
-      if x.size == y.size then ⟨some x.size, some y.size, diffChunks x y, outDiff x y⟩
-      else ⟨some x.size, some y.size, [], 0⟩
-    | _, _ => ⟨c.old.map (·.size), c.new.map (·.size), [], 0⟩
+      if x.size == y.size then ⟨some x.size, some y.size, diffChunks x y, outDiff x y, r⟩
+      else ⟨some x.size, some y.size, [], 0, r⟩
+    | _, _ => ⟨c.old.map (·.size), c.new.map (·.size), [], 0, r⟩
+
+/-- An image's root output (one pass over the image): its 24 root output words (`rootWords`'s
+order) and its lattice hash, the 2048-byte extended output. -/
+def rootRecord (img : ByteArray) : Array UInt32 × ByteArray :=
+  let o := Svm.Crypto.Blake3.subtree 64 img 0 img.size 0
+  (o.cv.toArray ++ o.block.toArray, o.rootBytes 2048)
+
+/-- A read old side's words from `n` (`BankOpen.readOut`, `readLat`): the root output words, then
+the lattice hash four coordinates a word. -/
+def Vec.readSide (v : Vec) (img : ByteArray) (n : Nat) : Vec :=
+  let (out, lat) := rootRecord img
+  (v.fill 24 (BankOpen.readOut n + ·) (fun i => (out[i]!).toUInt64)).fill 256 (BankOpen.readLat n + ·)
+    (packedWord lat)
+
+/-- After record `j` of the region from `base` (`BankOpen.recordWords` each): the address bytes a
+word each, the image length, the root output words, the lattice words. -/
+def Vec.record (v : Vec) (base j : Nat) (key img : ByteArray) : Vec :=
+  let (out, lat) := rootRecord img
+  let at_ := base + BankOpen.recordWords * j
+  let v := (v.fill 32 (at_ + ·) (fun i => (key.get! i).toUInt64)).put (at_ + 32) img.size.toUInt64
+  (v.fill 24 (at_ + 33 + ·) (fun i => (out[i]!).toUInt64)).fill 256 (at_ + 57 + ·) (packedWord lat)
 
 /-- The closed subtrees of a skeleton over `n` chunks from chunk `a`, in the order
 `TreeSlab.emit` gives them chaining value words. -/
@@ -499,10 +522,13 @@ def Vec.closed (v : Vec) (img : ByteArray) (S : TreeSlab.Skel) (n cvb : Nat) : V
 /-- `BankOpen.stepCircuit` of the whole bank and its vector: every side's open chunks, every pair's
 closed chaining values, the parent coordinates, the message words of the bank hash and of the
 parent opening, then the frozen bank hash. With a `tag`, the files are
-`solana_bank_step_open_<tag>.{slcl,vec}`. -/
-def emitOpenStep (dir : System.FilePath) (b : Bank) (tag : String := "") : IO Unit := do
-  let s := openShape b
-  let c := BankOpen.stepCircuit s
+`solana_bank_step_open_<tag>.{slcl,vec}`. An old side `read` holds is read (its root output and
+lattice words; a read side with no new side also its address bytes), and `prev` (address, image)
+are the after records the circuit's last words hold. -/
+def emitOpenStep (dir : System.FilePath) (b : Bank) (tag : String := "")
+    (read : Change → Bool := fun _ => false) (prev : Array (ByteArray × ByteArray) := #[]) : IO Unit := do
+  let s := openShape b read
+  let c := BankOpen.stepCircuit s (BankOpen.recordWords * prev.size)
   let stem := if tag.isEmpty then "solana_bank_step_open" else s!"solana_bank_step_open_{tag}"
   IO.FS.writeBinFile (dir / s!"{stem}.slcl") (encodeCircuit c)
   let h ← IO.FS.Handle.mk (dir / s!"{stem}.vec") .write
@@ -516,10 +542,19 @@ def emitOpenStep (dir : System.FilePath) (b : Bank) (tag : String := "") : IO Un
     if let (some x, some (l, base)) := (ch.old, p.old) then
       v ← (v.side x (p.side l base)).drain h
       if p.change.paired then v ← (v.closed x (p.skel l) (Blake3.chunks l) p.cvb).drain h
+    if let (some x, some n) := (ch.old, p.read) then
+      v ← (v.readSide x n).drain h
+      if p.change.paired then v ← (v.closed x (p.skel x.size) (Blake3.chunks x.size) p.cvb).drain h
+      if ch.new.isNone then v := v.fill 32 (p.sb + ·) (fun i => (ch.key.get! i).toUInt64)
     if let (some x, some (l, base)) := (ch.new, p.new) then v ← (v.side x (p.side l base)).drain h
+  let pb := BankOpen.openBase s + 800
+  for j in [0:prev.size] do
+    let (key, img) := prev[j]!
+    v ← (v.record pb j key img).drain h
   h.write (v.finish b.frozen)
   let pairs := s.filter (·.paired)
-  IO.println s!"bank step with tree openings {tag}, {b.changes.size} changes ({pairs.length} pairs, {pairs.foldl (fun n c => n + c.opened.length) 0} changed chunks): {stats c}"
+  let reads := s.filter (·.read)
+  IO.println s!"bank step with tree openings {tag}, {b.changes.size} changes ({pairs.length} pairs, {pairs.foldl (fun n c => n + c.opened.length) 0} changed chunks; {reads.length} old sides read, {(reads.filter (·.paired)).length} of them pairs; {prev.size} after records of earlier banks held, {BankOpen.recordWords * prev.size} words): {stats c}"
   emitRun (dir / s!"{stem}.slrn") c (Dsig.Compiler.SlabCall.arxFns (BankOpen.stepCalls s)) v.words
 
 open PanZk.Solana.FoldJoin in

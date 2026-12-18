@@ -567,18 +567,18 @@ chunks the change opens and, for a pair of one length, a word where the two diff
 abbrev OpenShape := List PanZk.Solana.BankOpen.Change
 
 /-- The check of one change of an `OpenShape`: it has a side, each image is 73 bytes to Agave's
-largest, and the differing word is within the circuit's 24. -/
+largest, the differing word is within the circuit's 24, and its old side is opened, not read. -/
 def openChangeOk (c : PanZk.Solana.BankOpen.Change) : Bool :=
   (c.old.isSome || c.new.isSome) &&
     (match c.old with | none => true | some l => decide (73 ≤ l ∧ l ≤ maxImage)) &&
     (match c.new with | none => true | some l => decide (73 ≤ l ∧ l ≤ maxImage)) &&
-    decide (c.diff < 24)
+    decide (c.diff < 24) && !c.read
 
 theorem openChangeOk_wf {c : PanZk.Solana.BankOpen.Change} (h : openChangeOk c = true) : c.WF := by
-  obtain ⟨o, n, op, d⟩ := c
-  simp only [openChangeOk, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at h
-  obtain ⟨⟨⟨hp, ho⟩, hn⟩, hd⟩ := h
-  refine ⟨?_, ?_, ?_, hd⟩
+  obtain ⟨o, n, op, d, r⟩ := c
+  simp only [openChangeOk, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, Bool.not_eq_true'] at h
+  obtain ⟨⟨⟨⟨hp, ho⟩, hn⟩, hd⟩, hr⟩ := h
+  refine ⟨?_, ?_, ?_, hd, hr⟩
   · rcases hp with hp | hp
     · left; intro e; simp [show o = none from e] at hp
     · right; intro e; simp [show n = none from e] at hp
