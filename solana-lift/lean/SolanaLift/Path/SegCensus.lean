@@ -211,7 +211,7 @@ def isJcc : Option Insn → Bool
 the sysvar words for the run's first, `nextSt` / `nextEnv` of `c.τ` for every later one. -/
 def Fixed.entry (F : Fixed) (c : CS) : St × Env :=
   if c.first then (runSt F.prog F.sh [], spaceEnv F.prog F.space F.pre)
-  else (nextSt F.pre c.τ [], nextEnv F.pre c.env c.τ)
+  else (nextSt F.pre.length c.τ [], nextEnv F.pre c.env c.τ)
 
 /-- The variables a spec reads, by where the entry's words come from: sysvar words (below
 `F.pre.length`), registers and saved registers, stored values (below the entry's `nvar`), and
