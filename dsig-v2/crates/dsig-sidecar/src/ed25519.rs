@@ -12,16 +12,45 @@
 //! `verify_strict` of each exact signature (`Dsig.Sidecar.Link.public_verifyStrict`); the first
 //! 768 are the bits a MAC links to the binary side's hash circuit.
 //!
-//! Witnesses come from the Lean witness generator (`Dsig.Sidecar.Ed25519.Witness.witness`), as
-//! `inSize` field elements of 32 little-endian bytes per signature (`circuits/*.wit`).
+//! A signature's input vector is computed here from its key, signature and message ([`witness`]):
+//! the public bits, then the circuit's run order (`circuits/ed25519.qrun`, Lean
+//! `Dsig.Sidecar.Ed25519Run.order`, run by [`crate::run`]), which reproduces every input the circuit
+//! holds on (`Ed25519Run.run_eq`). `circuits/*.wit` hold the Lean witness generator's vectors
+//! (`Dsig.Sidecar.Ed25519.Witness.witness`), `inSize` field elements of 32 little-endian bytes per
+//! signature, against which the tests check it.
 
 use crate::basefold::{BatchRate, CircleP256Profile};
 use crate::field::{PrimeField, Scalar};
 use crate::fields::Fp25519;
+use crate::run::RunOrder;
 use crate::sidecar::{Sidecar, SidecarError};
+use std::sync::OnceLock;
 
 /// The circuit, `QCR1` bytes (FNV-1a-64 7442926522887037539, pinned by `#guard` in Lean).
 pub const ED25519_QCIR: &[u8] = include_bytes!("../circuits/ed25519.qcir");
+
+/// The run order of one signature's input vector (`QRN1`, `Dsig.Sidecar.Ed25519Run.artifact`).
+pub const ED25519_QRUN: &[u8] = include_bytes!("../circuits/ed25519.qrun");
+
+/// The loaded run order.
+pub fn run_order() -> &'static RunOrder<Fp25519> {
+    static ORDER: OnceLock<RunOrder<Fp25519>> = OnceLock::new();
+    ORDER.get_or_init(|| RunOrder::from_bytes(ED25519_QRUN).expect("circuits/ed25519.qrun"))
+}
+
+/// One signature's input vector without the one (slots `1 .. IN_SIZE`, as [`parse_witnesses`]
+/// gives): `k = SHA-512(R || A || msg) mod L`, the 1,024 public bits, then the run order. If the
+/// signature does not verify, the vector is one the circuit does not hold on, and proving fails.
+pub fn witness(key: &[u8; 32], sig: &[u8; 64], msg: &[u8]) -> Vec<Fp25519> {
+    let k = challenge(key, sig, msg);
+    let one = <Fp25519 as PrimeField>::ONE;
+    let start: Vec<Fp25519> = core::iter::once(one)
+        .chain(public_bits(key, sig, &k).into_iter().map(|b| if b { one } else { <Fp25519 as PrimeField>::ZERO }))
+        .collect();
+    let mut v = run_order().run(&start).expect("the run order's start is slot 0 and the public bits");
+    v.remove(0);
+    v
+}
 
 /// Input slots of one signature, the one included.
 pub const IN_SIZE: usize = 1936;
@@ -189,6 +218,33 @@ mod tests {
     /// `challenge` is the `k` the Lean witness generator (`Dsig.Curves.Spec.challenge`) wrote into
     /// each vector's public bits: RFC 8032 test 1 (empty message), the mainnet signature and
     /// `TEST SHA(abc)`.
+    /// The run order gives the Lean witness generator's vectors, byte for byte: RFC 8032 test 1,
+    /// the mainnet signature and `TEST SHA(abc)` (`ed25519_vectors.wit`).
+    #[test]
+    fn run_order_gives_the_lean_vectors() {
+        let order = run_order();
+        assert_eq!((order.in_size, order.start.len(), order.steps.len()), (IN_SIZE, PUBLIC_BITS + 1, 143));
+        let tv1_key = hex32("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a");
+        let tv1_sig = hex64("e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b");
+        let main_key = hex32("aef8393c06d3b045a9071f237def201a60572a2bd620057ec5fad7aff9388d4a");
+        let main_msg = unhex("01000103aef8393c06d3b045a9071f237def201a60572a2bd620057ec5fad7aff9388d4a8e19d6490e8744874bdbb235b4238919213ad0a2e7558d5c4ab301896c7d3aa6000000000000000000000000000000000000000000000000000000000000000063bde822657e0fd826dff4800505298c6f451472aecd70e21cec1caaa870b16101020200010c02000000466a2c0100000000");
+        let main_sig = hex64("edf6eb48764f28246db961a22584d7519185c890f78964fb47df97c42980c1bb578e73a17cd98d2ce6bb5bc7240548c515b3281518901e6a4e8fcd6382cde104");
+        let abc_key = hex32("ec172b93ad5e563bf4932c70e1245034c35467ef2efd4d64ebf819683467e2bf");
+        let abc_msg = unhex("ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f");
+        let abc_sig = hex64("dc2a4459e7369633a52b1bf277839a00201009a3efbf3ecb69bea2186c26b58909351fc9ac90b3ecfdfbc7c66431e0303dca179c138ac17ad9bef1177331a704");
+        let ours = [witness(&tv1_key, &tv1_sig, &[]), witness(&main_key, &main_sig, &main_msg), witness(&abc_key, &abc_sig, &abc_msg)];
+        let lean = parse_witnesses(VECTORS_WIT).unwrap();
+        for (a, b) in ours.iter().zip(&lean) {
+            assert_eq!(a, b);
+        }
+        // Another message: k changes, the ladder no longer ends at R, and the batch does not prove.
+        let other = witness(&main_key, &main_sig, &main_msg[1..]);
+        let sc = batch::<Fp25519>(1, CircleP256Profile::Everyday80, crate::Destination::Offchain).unwrap();
+        let mut rng = XofRng::from_seed([0x26; 32]);
+        assert!(matches!(sc.prove::<Fp25519>(&[other], &mut rng), Err(SidecarError::Witness(_))));
+        sc.prove::<Fp25519>(&ours[1..2], &mut rng).unwrap();
+    }
+
     #[test]
     fn challenge_is_the_witness_k() {
         let copies = parse_witnesses(VECTORS_WIT).unwrap();
