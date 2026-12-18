@@ -66,6 +66,65 @@ def slotVars (reads : List (ByteArray × Nat × ByteArray)) : List UInt64 :=
     (List.range n).map fun w =>
       (List.range 8).foldl (fun x i => x ||| ((d.get! (8 * w + i)).toUInt64 <<< (8 * i).toUInt64)) 0
 
+/-- The little-endian words of a sysvar's data `d` at the shape `sh` (`(sh.size + 7) / 8` of them;
+a byte past the data's end is zero). -/
+def svWords (sh : SvShape) (d : ByteArray) : List UInt64 :=
+  (List.range ((sh.size + 7) / 8)).map fun w => readU64LE d (8 * w)
+
+/-- The words of `Env.vars` holding a sysvar table's data in the layout of `slotSysvars`: what the
+receiver computes from the bank's sysvar cache (`tableOf`). -/
+def slotWords (sv : SvmSyscalls.SysvarTable) : List UInt64 :=
+  slotSysvars.flatMap fun sh => svWords sh ((sv.find sh.id).getD ByteArray.empty)
+
+/-- Shapes laid out one after another from word `b`. -/
+def Laid : List SvShape → Nat → Prop
+  | [], _ => True
+  | sh :: L, b => sh.base = b ∧ Laid L (b + (sh.size + 7) / 8)
+
+theorem slotSysvars_laid : Laid slotSysvars 0 := by
+  refine ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, trivial⟩
+
+theorem laid_getD (f : SvShape → List UInt64) (hf : ∀ sh, (f sh).length = (sh.size + 7) / 8) :
+    ∀ (L : List SvShape) (pre : List UInt64), Laid L pre.length → ∀ sh ∈ L, ∀ w, w < (sh.size + 7) / 8 →
+      (pre ++ L.flatMap f).getD (sh.base + w) 0 = (f sh).getD w 0
+  | [], _, _, _, h, _, _ => by cases h
+  | sh' :: L, pre, ⟨hb, hl⟩, sh, hm, w, hw => by
+    rw [List.flatMap_cons, ← List.append_assoc]
+    rcases List.mem_cons.mp hm with rfl | hm
+    · rw [List.append_assoc, hb, List.getD_eq_getElem?_getD, List.getElem?_append_right (by omega),
+        Nat.add_sub_cancel_left, List.getElem?_append_left (by rw [hf]; exact hw),
+        ← List.getD_eq_getElem?_getD]
+    · exact laid_getD f hf L (pre ++ f sh') (by rw [List.length_append, hf]; exact hl) sh hm w hw
+
+theorem svWords_getD (sh : SvShape) (d : ByteArray) {w : Nat} (hw : w < (sh.size + 7) / 8) :
+    (svWords sh d).getD w 0 = readU64LE d (8 * w) := by
+  simp [svWords, List.getD_eq_getElem?_getD, hw]
+
+/-- **The sysvar words of a lift are the table's.** For a table that holds each sysvar of
+`slotSysvars` at its size (the runtime's cache does: Svm `SysvarCache.byId` at full slot hashes and
+stake history), the words `slotWords` of the table are what `SvRel` asks of a lifted path's
+environment, for every input space. Who discharges `hsz`: the receiver, of the bank's cache
+(`tableOf`, `find_tableOf`). -/
+theorem svRel_slot {sv : SvmSyscalls.SysvarTable}
+    (hsz : ∀ sh ∈ slotSysvars, ∃ d, sv.find sh.id = some d ∧ d.size = sh.size)
+    {cx : Ctx} (hcx : cx.sysvars = slotSysvars) {ρ : Env} (hv : ρ.vars = slotWords sv) :
+    SvRel cx ρ sv := by
+  intro sh hm
+  rw [hcx] at hm
+  obtain ⟨d, hd, hs⟩ := hsz sh hm
+  refine ⟨d, hd, hs, fun j hj => ?_⟩
+  have hw : j / 8 < (sh.size + 7) / 8 := by omega
+  have hg := laid_getD (fun sh => svWords sh ((sv.find sh.id).getD ByteArray.empty))
+    (fun sh => by simp [svWords]) slotSysvars [] slotSysvars_laid sh hm (j / 8) hw
+  rw [List.nil_append, hd, Option.getD_some, svWords_getD sh d hw] at hg
+  simp only [SvShape.byte, E.eval, hv]
+  rw [show slotWords sv = slotSysvars.flatMap _ from rfl] at *
+  rw [hg]
+  have := bsel_rd d .b8 (8 * (j / 8)) (j % 8) (by rw [show (MemWidth.b8.bytes).toNat = 8 from rfl]; omega)
+  simp only [readInput] at this
+  rw [this, show 8 * (j / 8) + j % 8 = j by omega]
+  simp
+
 /-- The executor's context for runs of shape `sh` whose space bytes at the offsets of `known`
 are fixed, reading the sysvars `svs` (`slotSysvars` for a lift) as words of `Env.vars`. -/
 def runCtx (image : LoadedElf) (prog : VerifiedProgram) (sh : RunShape)
