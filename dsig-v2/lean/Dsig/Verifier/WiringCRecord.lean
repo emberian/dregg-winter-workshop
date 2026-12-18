@@ -254,12 +254,116 @@ theorem runAt_hom (acc : H₁) (t : T₁) (tb wb n p len : UInt64) :
 theorem bitsAt_hom (v len : UInt64) : φ (bitsAt (H := H₁) v len) = bitsAt (H := H₂) v len := by
   unfold bitsAt; simp only [sumIf_hom hφ, hφ.eq]
 
+theorem diagTable_hom (t : T₁) (rb xb : UInt64) :
+    ψ (diagTable (H := H₁) t rb xb) = diagTable (H := H₂) (ψ t) rb xb := by
+  unfold diagTable
+  apply loop_map
+  · intro a i
+    simp only [hφ.push, apply_ite φ, zero_hom hφ, hφ.add, hφ.mul, hφ.eq, top_hom hφ]
+  · rfl
+
+theorem band_hom (t : T₁) (td xb nx : UInt64) :
+    ∀ (m ok x : UInt64) (acc : H₁), φ (band t td xb nx ok x m acc) = band (ψ t) td xb nx ok x m (φ acc) := by
+  suffices H : ∀ M (m ok x : UInt64) (acc : H₁), m.toNat = M →
+      φ (band t td xb nx ok x m acc) = band (ψ t) td xb nx ok x m (φ acc) from
+    fun m ok x acc => H _ m ok x acc rfl
+  intro M
+  induction M using Nat.strongRecOn with
+  | _ M ih =>
+  intro m ok x acc hM
+  conv => lhs; rw [band]
+  conv => rhs; rw [band]
+  by_cases h : 0 < m
+  · simp only [h, ↓reduceDIte]
+    generalize (if m ≤ 64 - (x &&& 63) then m else 64 - (x &&& 63)) = s
+    by_cases hs : 1 ≤ s ∧ s ≤ m
+    · rw [dite_eq_left hs, dite_eq_left hs, ih _ (by rw [← hM]; exact sub_lt_of_le hs.1 hs.2) _ _ _ _ rfl]
+      congr 1
+      simp only [apply_ite φ, hφ.add, hφ.mul, hφ.get, hφ.eq]
+      simp only [← hφ.eq, hφ.isZero]
+    · rw [dite_eq_right hs, dite_eq_right hs]
+  · simp only [h, ↓reduceDIte]
+
+theorem recPos_hom (o rs k e : UInt64) : recPos H₁ o rs k e = recPos H₂ o rs k e := by
+  simp only [recPos, rd_hom hφ]
+
+theorem recLen_hom (o rs k : UInt64) : recLen H₁ o rs k = recLen H₂ o rs k := by
+  simp only [recLen, rd_hom hφ]
+
+theorem stretchN_hom (o rs kend p0 q0 len dp dq : UInt64) :
+    ∀ k j, stretchN H₁ o rs kend p0 q0 len dp dq k j = stretchN H₂ o rs kend p0 q0 len dp dq k j := by
+  suffices H : ∀ D (k j : UInt64), kend.toNat - k.toNat = D →
+      stretchN H₁ o rs kend p0 q0 len dp dq k j = stretchN H₂ o rs kend p0 q0 len dp dq k j from
+    fun k j => H _ k j rfl
+  intro D
+  induction D with
+  | zero =>
+    intro k j hD
+    have h : ¬ k < kend := fun h => by have := UInt64.lt_iff_toNat_lt.1 h; omega
+    conv => lhs; rw [stretchN]
+    conv => rhs; rw [stretchN]
+    simp only [h, ↓reduceDIte]
+  | succ D ih =>
+    intro k j hD
+    have h : k < kend := UInt64.lt_iff_toNat_lt.2 (by omega)
+    have hk1 : (k + 1).toNat = k.toNat + 1 := by
+      rw [UInt64.toNat_add]; have := kend.toNat_lt; simp only [UInt64.reduceToNat]; omega
+    conv => lhs; rw [stretchN]
+    conv => rhs; rw [stretchN]
+    simp only [h, ↓reduceDIte, recPos_hom hφ, recLen_hom hφ]
+    split
+    · rw [ih _ _ (by omega)]
+    · rfl
+
+theorem sideAt_hom (t : T₁) (tb wb n d p len ok m : UInt64) :
+    φ (sideAt (H := H₁) t tb wb n d p len ok m) = sideAt (H := H₂) (ψ t) tb wb n d p len ok m := by
+  unfold sideAt
+  simp only [apply_ite φ, mulz_hom hφ, band_hom hφ, hφ.get, hφ.add, zero_hom hφ]
+
+theorem grp_hom (t : T₁) (tb wb n o rs kend : UInt64) :
+    ∀ (k : UInt64) (acc : H₁), φ (grp t tb wb n o rs k kend acc) = grp (ψ t) tb wb n o rs k kend (φ acc) := by
+  suffices H : ∀ D (k : UInt64) (acc : H₁), (kend - k).toNat = D →
+      φ (grp t tb wb n o rs k kend acc) = grp (ψ t) tb wb n o rs k kend (φ acc) from
+    fun k acc => H _ k acc rfl
+  intro D
+  induction D using Nat.strongRecOn with
+  | _ D ih =>
+  intro k acc hD
+  conv => lhs; rw [grp]
+  conv => rhs; rw [grp]
+  by_cases h : k < kend
+  · simp only [h, ↓reduceDIte, recPos_hom hφ, recLen_hom hφ, stretchN_hom hφ]
+    generalize recPos H₂ o rs k 0 = p
+    generalize recPos H₂ o rs k 1 = q
+    generalize recLen H₂ o rs k = len
+    generalize (decide (k + 1 < kend) && recLen H₂ o rs (k + 1) == len) = more
+    generalize (if more = true then recPos H₂ o rs (k + 1) 0 - p else 64) = dp
+    generalize (if more = true then recPos H₂ o rs (k + 1) 1 - q else 64) = dq
+    generalize (if more = true then stretchN H₂ o rs kend p q len dp dq (k + 2) 2 else 1) = m
+    by_cases hC : (decide (1 ≤ len) && decide (p < pow2 62) && decide (q < pow2 62) && unitOk dp p len &&
+        unitOk dq q len) = true
+    · rw [ite_eq_left hC, ite_eq_left hC]
+      by_cases hm : 1 ≤ m ∧ m ≤ kend - k
+      · rw [dite_eq_left hm, dite_eq_left hm, ih _ (by rw [← hD]; exact sub_add_lt h hm.1 hm.2) _ _ rfl]
+        congr 1
+        simp only [apply_ite φ, hφ.add, sideAt_hom hφ]
+        simp only [← sideAt_hom hφ, hφ.isZero]
+      · rw [dite_eq_right hm, dite_eq_right hm]
+    · rw [ite_eq_right hC, ite_eq_right hC, ih _ (by rw [← hD]; exact sub_succ_lt h) _ _ rfl, hφ.addEqMul,
+        runAt_hom hφ, runAt_hom hφ, zero_hom hφ]
+  · simp only [h, ↓reduceDIte]
+
+theorem sumRuns_hom (t : T₁) (tb wb n o rs c kV : UInt64) :
+    φ (sumRuns (H := H₁) t tb wb n o rs c kV) = sumRuns (H := H₂) (ψ t) tb wb n o rs c kV := by
+  unfold sumRuns
+  simp only [sumEq_hom hφ, grp_hom hφ, zero_hom hφ]
+
 theorem listAt_hom (tgt : Bool) (t : T₁) (tb wb n j bV kV : UInt64) :
     φ (listAt tgt t tb wb n j bV kV) = listAt tgt (ψ t) tb wb n j bV kV := by
   obtain ⟨h1, h2, h3, h4, h5, -, -, -⟩ := offsets_hom hφ
   unfold listAt
   simp only [apply_ite φ, zero_hom hφ, sumEq_hom hφ, sumIf_hom hφ, sum_hom hφ, hφ.eq, hφ.add, hφ.mul,
-    hφ.get, bitsAt_hom hφ, runAt_hom hφ, rd_hom hφ, cnt_hom hφ, h1, h2, h3, h4, h5]
+    hφ.get, bitsAt_hom hφ, runAt_hom hφ, rd_hom hφ, cnt_hom hφ, h1, h2, h3, h4, h5, sumRuns_hom hφ]
 
 theorem blockAt_hom (tgt : Bool) (t : T₁) (mu n tb c6 c7 o6 o7 o8 j base : UInt64) :
     ψ (blockAt (H := H₁) tgt t mu n tb c6 c7 o6 o7 o8 j base) =
@@ -302,7 +406,8 @@ theorem evalAt_hom (tgt : Bool) (t : T₁) (mu n : UInt64) :
   split
   · simp only [apply_ite ψ, hφ.push, sumIf_hom hφ, sum_hom hφ, hφ.eq, hφ.add, hφ.mul, rd_hom hφ, cnt_hom hφ,
       h1]
-  · rw [walk_hom hφ, zero_hom hφ, apply_ite ψ, runTable_hom hφ]
+  · rw [walk_hom hφ, zero_hom hφ]
+    simp only [apply_ite ψ, runTable_hom hφ, diagTable_hom hφ]
 
 end hom
 
@@ -374,13 +479,14 @@ theorem evalHom {I : Interp F} {x : List F} (hI : AtPoint I x) (w : UInt64 → U
     first `μ` coordinates, the table point `ρ` in the `n` after them) and leaves `I` reading it,
     replaying `recordWeight w n` gives, at its result register, `(decode w).weightAt r ρ`.
     Hypotheses: `WordsOk w` and `(decode w).ok` (the receiver checks both on the words),
-    `6 ≤ n ≤ 64` (the caller's point), `AtPoint I x` (the caller's reading of the point). -/
-theorem record_eval {I : Interp F} {x : List F} (hI : AtPoint I x) (w : UInt64 → UInt64) (hw : WordsOk w)
-    (hok : (decode w).ok) (n : UInt64) (hn6 : 6 ≤ n.toNat) (hn : n.toNat ≤ 64) :
+    `6 ≤ n ≤ 64` (the caller's point), `AtPoint I x` (the caller's reading of the point), `Char2 F`
+    (the field is `GF(2^320)`). -/
+theorem record_eval (h2 : Char2 F) {I : Interp F} {x : List F} (hI : AtPoint I x) (w : UInt64 → UInt64)
+    (hw : WordsOk w) (hok : (decode w).ok) (n : UInt64) (hn6 : 6 ≤ n.toNat) (hn : n.toNat ≤ 64) :
     (replay I (recordWeight w n).1).getD (recordWeight w n).2 CommRingOps.zero =
       (decode w).weightAt (vec x 0 (muOf (TreeOf w))) (vec x (muOf (TreeOf w)) n) := by
   have hH := evalHom hI w
-  obtain ⟨tl, e1, -, e3⟩ := evalAt_weight_eq (env := envAt x w) hw hok [] n (by simp) hn6 hn
+  obtain ⟨tl, e1, -, e3⟩ := evalAt_weight_eq (env := envAt x w) hw hok h2 [] n (by simp) hn6 hn
   rw [← muOf_hom hH] at e1 e3
   have e2 := evalAt_hom hH false #[] (muOf (TreeOf w)) n
   simp only [Array.toList_empty, List.map_nil] at e2

@@ -37,10 +37,11 @@ def weightRows (w : UInt64 → UInt64) (n : UInt64) (inp : Leaf → Nat) (maxT n
     holds and slot `inp (.coord i)` holds coordinate `i` of the point `x` (zero past it), the form
     of the result register is `(decode w).weightAt r ρ` in `F`'s operations. Hypotheses:
     `Decode.Lawful` and `d.ext 1 0 0 0 0 = 1` (the `BinExt320` reading), `hx` (the caller lays the
-    point out), `WordsOk w` and `(decode w).ok` (the receiver checks them on the words), and
-    `6 ≤ n ≤ 64`. -/
+    point out), `WordsOk w` and `(decode w).ok` (the receiver checks them on the words),
+    `6 ≤ n ≤ 64`, and characteristic two (`h2`, which `BinExt320` has). -/
 theorem weightRows_spec {F : Type} [CommRing F] {d : Decode F} {seg : Seg} (ps : List Nat)
-    (hd : d.Lawful) (hone : d.ext 1 0 0 0 0 = 1) (inp : Leaf → Nat) (maxT n0 : Nat) (x : List F)
+    (hd : d.Lawful) (hone : d.ext 1 0 0 0 0 = 1) (h2 : @Dsig.Piop.Twist.Char2 F (lawful F))
+    (inp : Leaf → Nat) (maxT n0 : Nat) (x : List F)
     (hx : ∀ i : UInt64, X d seg (inp (.coord i)) = x.getD i.toNat 0)
     (w : UInt64 → UInt64) (hw : WordsOk w) (hok : (decode w).ok) (n : UInt64) (hn6 : 6 ≤ n.toNat)
     (hn : n.toNat ≤ 64)
@@ -50,7 +51,7 @@ theorem weightRows_spec {F : Type} [CommRing F] {d : Decode F} {seg : Seg} (ps :
         (@vec F (lawful F) x (muOf (TreeOf w)) n) := by
   have hI : @AtPoint F (lawful F) (slotInterp d seg inp) x := hx
   rw [weightRows, rows_slots ps hd hone inp maxT n0 _ h]
-  exact @record_eval F (lawful F) _ x hI w hw hok n hn6 hn
+  exact @record_eval F (lawful F) h2 _ x hI w hw hok n hn6 hn
 
 #assert_std_axioms weightRows_spec
 
