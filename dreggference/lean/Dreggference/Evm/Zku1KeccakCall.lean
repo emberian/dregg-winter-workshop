@@ -197,6 +197,10 @@ def krun (cv cds : Nat) (cd : Bytes) : EvmStmt → PS → Option PS
   | .seq a b, σ => (krun cv cds cd a σ).bind (krun cv cds cd b)
   | _, _ => none
 
+theorem krun_pushNat (cv cds : Nat) (cd : Bytes) (k : Nat) (F : Nat → UInt8) (st : List Nat) :
+    krun cv cds cd (EvmDsl.pushNat k) (F, st) = some (F, k % 2 ^ 256 :: st) := by
+  rw [← prun_pushNat cd k F st]; unfold EvmDsl.pushNat EvmDsl.pushWord; split <;> rfl
+
 section Sound
 variable {fns : Array EvmFn} {ctx : CallContext} {rank hidden : Nat}
   {R : Except Fault Frame.Exit → Prop} {w : World}
@@ -344,18 +348,43 @@ theorem keccakHeader_length (d : UInt8) (t l i : Nat) (b : UInt8) :
     (keccakHeader d t l i b).length = 26 := by
   simp [keccakHeader, be64_length]
 
-/-- The header word's bytes: the 26-byte Keccak header and six zero bytes. -/
-theorem word_hdrW {t l i : Nat} (ht : t < 2 ^ 64) (hl : l < 2 ^ 64) (hi : i < 2 ^ 64) :
-    word (hdrW t l i) = keccakHeader 0x1B t l i 0 ++ List.replicate 6 0 := by
-  have hv : hdrW t l i < 2 ^ 256 := by rw [hdrW_eq ht hl hi]; omega
+/-- A header word's bytes: the 26-byte Keccak header (branch `0`) and six zero bytes. -/
+theorem word_hdr (d : UInt8) {t l i : Nat} (ht : t < 2 ^ 64) (hl : l < 2 ^ 64) (hi : i < 2 ^ 64) :
+    word (d.toNat * 2 ^ 248 + t * 2 ^ 184 + l * 2 ^ 120 + i * 2 ^ 56) =
+      keccakHeader d t l i 0 ++ List.replicate 6 0 := by
+  have hd := d.toNat_lt
+  have hv : d.toNat * 2 ^ 248 + t * 2 ^ 184 + l * 2 ^ 120 + i * 2 ^ 56 < 2 ^ 256 := by omega
   apply toNat_inj (by rw [word_length, List.length_append, keccakHeader_length]; rfl)
-  rw [toNat_word hv, hdrW_eq ht hl hi, toNat_append, keccakHeader]
+  rw [toNat_word hv, toNat_append, keccakHeader]
   simp only [toNat_append, be64_length, toNat_be64, List.length_replicate,
     List.length_cons, List.length_nil]
-  rw [show Bytes.toNat (List.replicate 6 0) = 0 from rfl, show Bytes.toNat [(0x1B : UInt8)] = 27 from rfl,
+  rw [show Bytes.toNat (List.replicate 6 0) = 0 from rfl,
+    show Bytes.toNat [d] = d.toNat by rw [toNat_cons']; show d.toNat * 256 ^ 0 + 0 = _; simp,
     show Bytes.toNat [(0 : UInt8)] = 0 from rfl, Nat.mod_eq_of_lt ht, Nat.mod_eq_of_lt hl,
     Nat.mod_eq_of_lt hi]
   omega
+
+/-- The node header word's bytes. -/
+theorem word_hdrW {t l i : Nat} (ht : t < 2 ^ 64) (hl : l < 2 ^ 64) (hi : i < 2 ^ 64) :
+    word (hdrW t l i) = keccakHeader 0x1B t l i 0 ++ List.replicate 6 0 := by
+  rw [hdrW_eq ht hl hi]; exact word_hdr 0x1B ht hl hi
+
+/-- The leaf header word `kLeafHeader` stores. -/
+def lhdW (t i : Nat) : Nat := (0x1A <<< 248 ||| (t <<< 184) % 2 ^ 256) ||| (i <<< 56) % 2 ^ 256
+
+theorem word_lhdW {t i : Nat} (ht : t < 2 ^ 64) (hi : i < 2 ^ 64) :
+    word (lhdW t i) = keccakHeader 0x1A t 0 i 0 ++ List.replicate 6 0 := by
+  have e : lhdW t i = (0x1A : UInt8).toNat * 2 ^ 248 + t * 2 ^ 184 + 0 * 2 ^ 120 + i * 2 ^ 56 := by
+    unfold lhdW
+    have e0 : (0x1A <<< 248 : Nat) = 2 ^ 248 * 26 := by decide
+    have e1 : (t <<< 184) % 2 ^ 256 = 2 ^ 184 * t := by rw [Nat.shiftLeft_eq]; omega
+    have e3 : (i <<< 56) % 2 ^ 256 = 2 ^ 56 * i := by rw [Nat.shiftLeft_eq]; omega
+    rw [e0, e1, e3, ← Nat.two_pow_add_eq_or_of_lt (show 2 ^ 184 * t < 2 ^ 248 by omega),
+      show 2 ^ 248 * 26 + 2 ^ 184 * t = 2 ^ 184 * (2 ^ 64 * 26 + t) by omega,
+      ← Nat.two_pow_add_eq_or_of_lt (show 2 ^ 56 * i < 2 ^ 184 by omega)]
+    show _ = 26 * 2 ^ 248 + _ + _ + _
+    omega
+  rw [e]; exact word_hdr 0x1A ht (by decide) hi
 
 theorem keccak256_take {m : Bytes} : (Dsig.Emit.keccak256 m).take 32 = (Bytes.keccak m).toBytes := by
   rw [Keccak256Jaune.keccak256_eq_jaune, List.take_of_length_le (by rw [U256.length_toBytes])]
@@ -540,6 +569,198 @@ theorem node_body {cv : Nat} (hc : CtxVals ctx cv 164) (hcv : cv = 0)
 
 end Node
 
+/-! ## Arguments: the tree and index, a `bytes` argument, the leaf -/
+
+theorem le_flag {a b : Nat} (h : a ≤ b) : (if (if b < a then 1 else 0) = 0 then 1 else 0) ≠ 0 := by
+  simp [Nat.not_lt.mpr h]
+
+theorem lt_flag {a b : Nat} (h : a < b) : (if a < b then 1 else 0) ≠ 0 := by simp [h]
+
+section Args
+variable {ctx : CallContext} {R : Except Fault Frame.Exit → Prop} {w : World}
+
+/-- Memory after `kTreeIndex`. -/
+def tiMem (cd : Bytes) (G : Nat → UInt8) : Nat → UInt8 :=
+  upd (upd G 128 (word (cw cd 4))) 224 (word (cw cd 36))
+
+theorem ti_line (hR : HaltOk R) {cv cds : Nat} (hc : CtxVals ctx cv cds) {rank hidden : Nat}
+    (h4 : cw ctx.calldata 4 < 2 ^ 64) (h36 : cw ctx.calldata 36 < 2 ^ 64) (G : Nat → UInt8) :
+    EvmHoare zku1Prog.fns ctx rank hidden (Line w G []) (Line w (tiMem ctx.calldata G) []) R
+      Zku1.kTreeIndex := by
+  have s1 : krun cv cds ctx.calldata (Zku1.ksw kTREE (Zku1.kcd (EvmDsl.pushNat 4))) (G, []) =
+      some (upd G 128 (word (cw ctx.calldata 4)), []) := rfl
+  have s2 : krun cv cds ctx.calldata (Zku1.ksw kIDX (Zku1.kcd (EvmDsl.pushNat 36)))
+      (upd G 128 (word (cw ctx.calldata 4)), []) = some (tiMem ctx.calldata G, []) := rfl
+  have c : krun cv cds ctx.calldata (Zku1.klt64 (EvmDsl.eOr (Zku1.kld kTREE) (Zku1.kld kIDX)))
+      (tiMem ctx.calldata G, []) = some (tiMem ctx.calldata G,
+        [if (val (tiMem ctx.calldata G) 128 ||| val (tiMem ctx.calldata G) 224) >>> 64 = 0
+          then 1 else 0]) := rfl
+  have v1 : val (tiMem ctx.calldata G) 128 = cw ctx.calldata 4 := by
+    rw [tiMem, val_upd_apart _ _ (word_length _) (by omega), val_upd_same _ _ (cw_lt _ _)]
+  have v2 : val (tiMem ctx.calldata G) 224 = cw ctx.calldata 36 := by
+    rw [tiMem, val_upd_same _ _ (cw_lt _ _)]
+  exact hoare_seq (krun_line hR hc s1) (hoare_seq (krun_line hR hc s2) (kneed_line hR hc c (by
+    rw [v1, v2, Nat.shiftRight_eq_div_pow, Nat.div_eq_of_lt (Nat.or_lt_two_pow h4 h36)]; decide)))
+
+/-- Memory after `kBytesArg _ pv lv _`: the offset word at `kA`, the length at `lv`, the data
+pointer at `pv`. -/
+def baMem (off len pv lv : Nat) (G : Nat → UInt8) : Nat → UInt8 :=
+  upd (upd (upd G 352 (word off)) lv (word len)) pv (word (off + 36))
+
+/-- `kBytesArg k pv lv M` on a well-formed `bytes` head word `k`: offset `off` below `2^32`, length
+`len ≤ M`, the data inside the call data. The `e*` are the straight-line steps, each `rfl` at an
+instance. -/
+theorem ba_line (hR : HaltOk R) {cv cds : Nat} (hc : CtxVals ctx cv cds) {rank hidden : Nat}
+    {k pv lv M : Nat}
+    (hlv : 352 + 32 ≤ lv ∨ lv + 32 ≤ 352) (hpl : lv + 32 ≤ pv ∨ pv + 32 ≤ lv)
+    (e1 : ∀ F, krun cv cds ctx.calldata (Zku1.ksw kA (Zku1.kcd (EvmDsl.pushNat (4 + 32 * k)))) (F, []) =
+      some (upd F 352 (word (cw ctx.calldata (4 + 32 * k))), []))
+    (e2 : ∀ F, krun cv cds ctx.calldata (EvmDsl.eLt (Zku1.kld kA) (EvmDsl.pushNat (2 ^ 32))) (F, []) =
+      some (F, [if val F 352 < 2 ^ 32 then 1 else 0]))
+    (e3 : ∀ F, krun cv cds ctx.calldata
+      (EvmDsl.eLe (EvmDsl.eAdd (Zku1.kld kA) (EvmDsl.pushNat 36)) EvmDsl.eCalldataSize) (F, []) =
+      some (F, [if (if cds < (val F 352 + 36) % 2 ^ 256 then 1 else 0) = 0 then 1 else 0]))
+    (e4 : ∀ F, krun cv cds ctx.calldata
+      (Zku1.ksw lv (Zku1.kcd (EvmDsl.eAdd (Zku1.kld kA) (EvmDsl.pushNat 4)))) (F, []) =
+      some (upd F lv (word (cw ctx.calldata ((val F 352 + 4) % 2 ^ 256))), []))
+    (e5 : ∀ F, krun cv cds ctx.calldata (EvmDsl.eLe (Zku1.kld lv) (EvmDsl.pushNat M)) (F, []) =
+      some (F, [if (if M < val F lv then 1 else 0) = 0 then 1 else 0]))
+    (e6 : ∀ F, krun cv cds ctx.calldata (Zku1.ksw pv (EvmDsl.eAdd (Zku1.kld kA) (EvmDsl.pushNat 36)))
+      (F, []) = some (upd F pv (word ((val F 352 + 36) % 2 ^ 256)), []))
+    (e7 : ∀ F, krun cv cds ctx.calldata
+      (EvmDsl.eLe (EvmDsl.eAdd (Zku1.kld pv) (Zku1.kld lv)) EvmDsl.eCalldataSize) (F, []) =
+      some (F, [if (if cds < (val F pv + val F lv) % 2 ^ 256 then 1 else 0) = 0 then 1 else 0]))
+    {off len : Nat} (hoff : cw ctx.calldata (4 + 32 * k) = off)
+    (hlen : cw ctx.calldata (off + 4) = len) (h32 : off < 2 ^ 32) (hcds : off + 36 + len ≤ cds)
+    (hM : len ≤ M) (hcdsl : cds < 2 ^ 256) (G : Nat → UInt8) :
+    EvmHoare zku1Prog.fns ctx rank hidden (Line w G []) (Line w (baMem off len pv lv G) []) R
+      (Zku1.kBytesArg k pv lv M) := by
+  have hl : len < 2 ^ 256 := hlen ▸ cw_lt _ _
+  let F1 := upd G 352 (word off)
+  let F2 := upd F1 lv (word len)
+  have v1 : val F1 352 = off := val_upd_same _ _ (by omega)
+  have v2 : val F2 352 = off := by rw [val_upd_apart _ _ (word_length _) (by omega), v1]
+  have v2l : val F2 lv = len := val_upd_same _ _ hl
+  have v3p : val (baMem off len pv lv G) pv = off + 36 := val_upd_same _ _ (by omega)
+  have v3l : val (baMem off len pv lv G) lv = len := by
+    rw [baMem, val_upd_apart _ _ (word_length _) (by omega), v2l]
+  have s1 : krun cv cds ctx.calldata (Zku1.ksw kA (Zku1.kcd (EvmDsl.pushNat (4 + 32 * k)))) (G, []) =
+      some (F1, []) := by rw [e1, hoff]
+  have s4 : krun cv cds ctx.calldata
+      (Zku1.ksw lv (Zku1.kcd (EvmDsl.eAdd (Zku1.kld kA) (EvmDsl.pushNat 4)))) (F1, []) =
+      some (F2, []) := by rw [e4, v1, Nat.mod_eq_of_lt (by omega), hlen]
+  have s6 : krun cv cds ctx.calldata (Zku1.ksw pv (EvmDsl.eAdd (Zku1.kld kA) (EvmDsl.pushNat 36)))
+      (F2, []) = some (baMem off len pv lv G, []) := by
+    rw [e6, v2, Nat.mod_eq_of_lt (by omega)]; rfl
+  exact hoare_seq (krun_line hR hc s1)
+    (hoare_seq (kneed_line hR hc (e2 F1) (by rw [v1]; exact lt_flag h32))
+    (hoare_seq (kneed_line hR hc (e3 F1) (by rw [v1, Nat.mod_eq_of_lt (by omega)]; exact le_flag (by omega)))
+    (hoare_seq (krun_line hR hc s4)
+    (hoare_seq (kneed_line hR hc (e5 F2) (by rw [v2l]; exact le_flag hM))
+    (hoare_seq (krun_line hR hc s6)
+    (kneed_line hR hc (e7 _) (by rw [v3p, v3l, Nat.mod_eq_of_lt (by omega)]; exact le_flag (by omega))))))))
+
+/-- `kBytesArg 2 kLP kLL kMaxLeaf`: the leaf bytes. -/
+theorem ba_leaf (hR : HaltOk R) {cv cds : Nat} (hc : CtxVals ctx cv cds) {rank hidden : Nat}
+    {off len : Nat} (hoff : cw ctx.calldata 68 = off) (hlen : cw ctx.calldata (off + 4) = len)
+    (h32 : off < 2 ^ 32) (hcds : off + 36 + len ≤ cds) (hM : len ≤ kMaxLeaf) (hcdsl : cds < 2 ^ 256)
+    (G : Nat → UInt8) :
+    EvmHoare zku1Prog.fns ctx rank hidden (Line w G []) (Line w (baMem off len 384 416 G) []) R
+      (Zku1.kBytesArg 2 kLP kLL kMaxLeaf) :=
+  ba_line (k := 2) (pv := kLP) (lv := kLL) (M := kMaxLeaf) hR hc (by decide) (by decide) (fun _ => rfl) (fun _ => rfl) (fun _ => rfl) (fun _ => rfl)
+    (fun _ => rfl) (fun _ => rfl) (fun _ => rfl) hoff hlen h32 hcds hM hcdsl G
+
+/-- `kBytesArg 3 kPTR kN (32 * kMaxPath)`: the siblings. -/
+theorem ba_path (hR : HaltOk R) {cv cds : Nat} (hc : CtxVals ctx cv cds) {rank hidden : Nat}
+    {off len : Nat} (hoff : cw ctx.calldata 100 = off) (hlen : cw ctx.calldata (off + 4) = len)
+    (h32 : off < 2 ^ 32) (hcds : off + 36 + len ≤ cds) (hM : len ≤ 32 * kMaxPath)
+    (hcdsl : cds < 2 ^ 256) (G : Nat → UInt8) :
+    EvmHoare zku1Prog.fns ctx rank hidden (Line w G []) (Line w (baMem off len 320 288 G) []) R
+      (Zku1.kBytesArg 3 kPTR kN (32 * kMaxPath)) :=
+  ba_line (k := 3) (pv := kPTR) (lv := kN) (M := 32 * kMaxPath) hR hc (by decide) (by decide) (fun _ => rfl) (fun _ => rfl) (fun _ => rfl) (fun _ => rfl)
+    (fun _ => rfl) (fun _ => rfl) (fun _ => rfl) hoff hlen h32 hcds hM hcdsl G
+
+theorem ti_v128 (cd : Bytes) (G : Nat → UInt8) : val (tiMem cd G) 128 = cw cd 4 := by
+  rw [tiMem, val_upd_apart _ _ (word_length _) (by omega), val_upd_same _ _ (cw_lt _ _)]
+
+theorem ti_v224 (cd : Bytes) (G : Nat → UInt8) : val (tiMem cd G) 224 = cw cd 36 := by
+  rw [tiMem, val_upd_same _ _ (cw_lt _ _)]
+
+theorem ba_apart {off len pv lv a : Nat} (G : Nat → UInt8) (h1 : a + 32 ≤ 352 ∨ 352 + 32 ≤ a)
+    (h2 : a + 32 ≤ lv ∨ lv + 32 ≤ a) (h3 : a + 32 ≤ pv ∨ pv + 32 ≤ a) :
+    val (baMem off len pv lv G) a = val G a := by
+  rw [baMem, val_upd_apart _ _ (word_length _) h3, val_upd_apart _ _ (word_length _) h2,
+    val_upd_apart _ _ (word_length _) h1]
+
+theorem ba_pv {off len pv lv : Nat} (G : Nat → UInt8) (h : off + 36 < 2 ^ 256) :
+    val (baMem off len pv lv G) pv = off + 36 := val_upd_same _ _ h
+
+theorem ba_lv {off len pv lv : Nat} (G : Nat → UInt8) (h : len < 2 ^ 256)
+    (hpl : lv + 32 ≤ pv ∨ pv + 32 ≤ lv) : val (baMem off len pv lv G) lv = len := by
+  rw [baMem, val_upd_apart _ _ (word_length _) hpl, val_upd_same _ _ h]
+
+theorem fee_line {ctx : CallContext} {R : Except Fault Frame.Exit → Prop} {w : World}
+    (hR : HaltOk R) {cds : Nat} (hc : CtxVals ctx 0 cds) {rank hidden : Nat} (G : Nat → UInt8) :
+    EvmHoare zku1Prog.fns ctx rank hidden (Line w G []) (Line w G []) R
+      (Zku1.kneed (EvmDsl.eIsZero EvmDsl.eCallvalue)) :=
+  kneed_line hR hc (show krun 0 cds ctx.calldata (EvmDsl.eIsZero EvmDsl.eCallvalue) (G, []) =
+    some (G, [1]) from rfl) (by decide)
+
+theorem min_line {ctx : CallContext} {R : Except Fault Frame.Exit → Prop} {w : World}
+    (hR : HaltOk R) {cv cds : Nat} (hc : CtxVals ctx cv cds) {rank hidden : Nat} (n : Nat)
+    (hn : n < 2 ^ 256) (h : n ≤ cds) (G : Nat → UInt8) :
+    EvmHoare zku1Prog.fns ctx rank hidden (Line w G []) (Line w G []) R
+      (Zku1.kneed (EvmDsl.eGe EvmDsl.eCalldataSize (EvmDsl.pushNat n))) := by
+  have e : krun cv cds ctx.calldata (EvmDsl.eGe EvmDsl.eCalldataSize (EvmDsl.pushNat n)) (G, []) =
+      some (G, [if (if cds < n % 2 ^ 256 then 1 else 0) = 0 then 1 else 0]) := by
+    simp only [EvmDsl.eGe, EvmDsl.eIsZero, EvmDsl.eLt, EvmDsl.binOp, EvmDsl.unOp, EvmDsl.seqList,
+      krun, krun_pushNat, Option.bind_some]
+    rfl
+  rw [Nat.mod_eq_of_lt hn] at e
+  exact kneed_line hR hc e (le_flag h)
+
+/-- `retWord a` returns the 32 bytes at `a`. -/
+theorem ret_line {ctx : CallContext} {w : World} {cv cds : Nat} (hc : CtxVals ctx cv cds)
+    {rank : Nat} {F : Nat → UInt8} {a : Nat} (ha : a < 2 ^ 256) {out : Bytes} (h : rd F a 32 = out) :
+    EvmHoare zku1Prog.fns ctx rank 0 (Line w F []) (fun _ => False) (ViewExit out w)
+      (Zku1.retWord a) := by
+  have hR := viewExit_haltOk out w
+  have r1 : krun cv cds ctx.calldata (EvmDsl.pushNat 32) (F, []) = some (F, [32]) := rfl
+  have r2 : krun cv cds ctx.calldata (EvmDsl.pushNat a) (F, [32]) = some (F, [a, 32]) := by
+    rw [krun_pushNat, Nat.mod_eq_of_lt ha]
+  exact hoare_seq (krun_sound hR hc _ r1) (hoare_seq (krun_sound hR hc _ r2) (line_ret h))
+
+/-- Memory after `kLeaf`. -/
+def leafMem (cd : Bytes) (F : Nat → UInt8) : Nat → UInt8 :=
+  let F1 := upd F 448 (word (lhdW (val F 128) (val F 224)))
+  let F2 := upd F1 474 (cd.sliceD (val F1 384) (val F1 416) 0)
+  upd F2 32 (word (Bytes.keccak (rd F2 448 ((val F2 416 + 26) % 2 ^ 256))).toNat)
+
+set_option maxRecDepth 100000 in
+theorem leaf_run (cv cds : Nat) (cd : Bytes) (F : Nat → UInt8) :
+    krun cv cds cd Zku1.kLeaf (F, []) = some (leafMem cd F, []) := rfl
+
+/-- The leaf routine's digest: `hashLeaf (.keccak 32)` of the tree and index words and the `kLL`
+call-data bytes at `kLP`. -/
+theorem leaf_hash (cd : Bytes) (F : Nat → UInt8) {t i p L : Nat} (ht : val F 128 = t)
+    (hi : val F 224 = i) (hp : val F 384 = p) (hL : val F 416 = L) (ht' : t < 2 ^ 64)
+    (hi' : i < 2 ^ 64) (hL' : L + 26 < 2 ^ 256) :
+    rd (leafMem cd F) 32 32 = hashLeaf (.keccak 32) t i (cd.sliceD p L 0) := by
+  let F1 := upd F 448 (word (lhdW (val F 128) (val F 224)))
+  have a384 : val F1 384 = p := by rw [val_upd_apart _ _ (word_length _) (by omega), hp]
+  have a416 : val F1 416 = L := by rw [val_upd_apart _ _ (word_length _) (by omega), hL]
+  have b416 : val (upd F1 474 (cd.sliceD p L 0)) 416 = L := by
+    rw [val, rd_upd_apart _ _ _ _ _ (by omega)]; exact a416
+  simp only [leafMem]
+  rw [a384, a416, b416, rd_upd_word, Nat.mod_eq_of_lt hL', Nat.add_comm, rd_split,
+    rd_upd_apart _ _ _ _ _ (by omega), rd_upd_prefix _ _ _ _ (by rw [word_length]; omega),
+    show 448 + 26 = 474 from rfl, rd_upd_prefix _ _ _ _ (by rw [sliceD_length]),
+    List.take_of_length_le (show (cd.sliceD p L 0).length ≤ L by rw [sliceD_length]), ht, hi, word_lhdW ht' hi', word_keccak, hashLeaf,
+    keccakDigest, ite_eq_left (by decide), keccak256_take,
+    List.take_left' (keccakHeader_length _ _ _ _ _)]
+
+end Args
+
 theorem node_route : ∃ L fb, zku1Prog.main = EvmDsl.selectorDispatch L fb ∧
     firstMatch (selVal "binHashNode(uint256,uint256,uint256,bytes32,bytes32)") L =
       some (Zku1.kPay hKNode) :=
@@ -598,5 +819,122 @@ theorem binHashNode_call (code : ByteArray) (hComp : zku1Prog.compile = .ok code
   exact selector_of _ _ (by simp [w32_length, hl, hr])
 
 #assert_std_axioms binHashNode_call
+
+/-! ## `binHashLeaf` -/
+
+section Leaf
+variable {ctx : CallContext} {w : World}
+
+theorem leaf_body {cds : Nat} (hc : CtxVals ctx 0 cds) (h100 : 100 ≤ cds) (hcdsl : cds < 2 ^ 256)
+    (h4 : cw ctx.calldata 4 < 2 ^ 64) (h36 : cw ctx.calldata 36 < 2 ^ 64) {off len : Nat}
+    (hoff : cw ctx.calldata 68 = off) (hlen : cw ctx.calldata (off + 4) = len) (h32 : off < 2 ^ 32)
+    (hin : off + 36 + len ≤ cds) (hM : len ≤ kMaxLeaf) (G : Nat → UInt8) :
+    EvmHoare zku1Prog.fns ctx zku1Prog.fns.size 0 (Line w G []) (fun _ => False)
+      (ViewExit (hashLeaf (.keccak 32) (cw ctx.calldata 4) (cw ctx.calldata 36)
+        (ctx.calldata.sliceD (off + 36) len 0)) w) (Zku1.kPay hKLeaf) := by
+  have hR := viewExit_haltOk (hashLeaf (.keccak 32) (cw ctx.calldata 4) (cw ctx.calldata 36)
+    (ctx.calldata.sliceD (off + 36) len 0)) w
+  have hl : len < 2 ^ 256 := hlen ▸ cw_lt _ _
+  have out : rd (leafMem ctx.calldata (baMem off len 384 416 (tiMem ctx.calldata G))) 32 32 =
+      hashLeaf (.keccak 32) (cw ctx.calldata 4) (cw ctx.calldata 36)
+        (ctx.calldata.sliceD (off + 36) len 0) :=
+    leaf_hash _ _ (by rw [ba_apart _ (by omega) (by omega) (by omega), ti_v128])
+      (by rw [ba_apart _ (by omega) (by omega) (by omega), ti_v224]) (ba_pv _ (by omega))
+      (ba_lv _ hl (by omega)) h4 h36 (by omega)
+  exact hoare_seq (fee_line hR hc G) (hoare_seq (min_line hR hc 100 (by decide) h100 G)
+    (hoare_seq (ti_line hR hc h4 h36 G) (hoare_seq (ba_leaf hR hc hoff hlen h32 hin hM hcdsl _)
+    (hoare_seq (krun_line hR hc (leaf_run 0 cds _ _)) (ret_line hc (by decide) out)))))
+
+end Leaf
+
+theorem sel_ne {a b : String} (h : (abiSelector32 a).toNat ≠ (abiSelector32 b).toNat) :
+    selVal a ≠ selVal b := by
+  intro e
+  have := congrArg U256.toNat e
+  rw [selVal_eq, selVal_eq, U256.toNat_toU256_of_lt
+      (Nat.lt_of_lt_of_le (abiSelector32 a).toNat_lt (by decide)),
+    U256.toNat_toU256_of_lt (Nat.lt_of_lt_of_le (abiSelector32 b).toNat_lt (by decide))] at this
+  exact h this
+
+set_option maxRecDepth 100000 in
+theorem sels_distinct :
+    [(abiSelector32 "binHashNode(uint256,uint256,uint256,bytes32,bytes32)").toNat,
+      (abiSelector32 "binHashLeaf(uint256,uint256,bytes)").toNat,
+      (abiSelector32 "binPathRoot(uint256,uint256,bytes,bytes)").toNat,
+      (abiSelector32 "binVerifyPath(uint256,uint256,bytes,bytes,bytes32)").toNat].Nodup := by
+  decide
+
+theorem leaf_route : ∃ L fb, zku1Prog.main = EvmDsl.selectorDispatch L fb ∧
+    firstMatch (selVal "binHashLeaf(uint256,uint256,bytes)") L = some (Zku1.kPay hKLeaf) := by
+  refine ⟨_, _, rfl, ?_⟩
+  have d := sels_distinct
+  simp only [List.nodup_cons, List.mem_cons, not_or] at d
+  unfold firstMatch
+  rw [ite_eq_right (sel_ne d.1.1)]
+  unfold firstMatch
+  exact ite_eq_left rfl
+
+theorem abiEnc_one (a b : Nat) (d : Bytes) :
+    Zku1.abiEnc [a, b] [Zku1.bytesArgOf d] =
+      Zku1.w32 a ++ Zku1.w32 b ++ Zku1.w32 96 ++ Zku1.w32 d.length ++ Zku1.pad32 d := by
+  simp [Zku1.abiEnc, Zku1.bytesArgOf]
+
+theorem pad32_length (d : Bytes) : (Zku1.pad32 d).length = d.length + (32 - d.length % 32) % 32 := by
+  simp [Zku1.pad32]
+
+/-- `binHashLeaf`'s call data: the selector and the canonical ABI encoding of `(tree, index, leaf)`. -/
+def leafCall (tree idx : Nat) (leaf : Bytes) : Bytes :=
+  Zku1.sel "binHashLeaf(uint256,uint256,bytes)" ++ Zku1.abiEnc [tree, idx] [Zku1.bytesArgOf leaf]
+
+/-- **`binHashLeaf` of the emitted bytecode, on every input.** Run the bytes `EvmProg.compile`
+returns for `zku1Prog` in Jaune from `pc = 0` with an empty stack and any memory, gas and world, on
+the canonical ABI call data of `binHashLeaf(tree, index, leaf)` with zero value. The frame either
+halts exceptionally (out of gas, a stack limit) or returns exactly `hashLeaf (.keccak 32) tree index
+leaf`, the binary system's Keccak Merkle leaf at 32-byte digests (domain `0x1A`, level `0`, the
+leaf bytes as the payload), with the world unchanged; it never reverts. The caller's call data
+discharges every hypothesis: tree and index below `2^64`, a leaf of at most `kMaxLeaf` bytes, no
+value. -/
+theorem binHashLeaf_call (code : ByteArray) (hComp : zku1Prog.compile = .ok code)
+    (ctx : CallContext) (hCode : ctx.code = code) (tree idx : Nat) (leaf : Bytes)
+    (ht : tree < 2 ^ 64) (hi : idx < 2 ^ 64) (hL : leaf.length ≤ kMaxLeaf)
+    (hcd : ctx.calldata = leafCall tree idx leaf) (hval : ctx.value = 0)
+    (s : Frame.State) (hEmpty : s.machine.stack = []) :
+    ViewExit (hashLeaf (.keccak 32) tree idx leaf) s.world (Frame.run ⟨0, ctx, s⟩) := by
+  have hL' : leaf.length ≤ 2048 := hL
+  have hcd' : ctx.calldata = Zku1.sel "binHashLeaf(uint256,uint256,bytes)" ++ (Zku1.w32 tree ++
+      (Zku1.w32 idx ++ (Zku1.w32 96 ++ (Zku1.w32 leaf.length ++ Zku1.pad32 leaf)))) := by
+    rw [hcd, leafCall, abiEnc_one]; simp only [List.append_assoc]
+  have hpad := pad32_length leaf
+  have hlen : ctx.calldata.length = 132 + (Zku1.pad32 leaf).length := by
+    simp [hcd', sel_length, w32_length]; omega
+  have hc : CtxVals ctx 0 ctx.calldata.length := ⟨by rw [hval]; try rfl, Nat.mod_eq_of_lt (by omega)⟩
+  have e4 : ctx.calldata.sliceD 4 32 0 = Zku1.w32 tree := by
+    rw [hcd', slice_skip, slice_head]
+    all_goals (try simp [sel_length, w32_length])
+  have e36 : ctx.calldata.sliceD 36 32 0 = Zku1.w32 idx := by
+    rw [hcd', slice_skip, slice_skip, slice_head]
+    all_goals (try simp [sel_length, w32_length])
+  have e68 : ctx.calldata.sliceD 68 32 0 = Zku1.w32 96 := by
+    rw [hcd', slice_skip, slice_skip, slice_skip, slice_head]
+    all_goals (try simp [sel_length, w32_length])
+  have e100 : ctx.calldata.sliceD (96 + 4) 32 0 = Zku1.w32 leaf.length := by
+    rw [hcd', slice_skip, slice_skip, slice_skip, slice_skip, slice_head]
+    all_goals (try simp [sel_length, w32_length])
+  have e132 : ctx.calldata.sliceD (96 + 36) leaf.length 0 = leaf := by
+    rw [hcd', slice_skip, slice_skip, slice_skip, slice_skip, slice_skip, Zku1.pad32, slice_head]
+    all_goals (try simp [sel_length, w32_length])
+  have c4 : cw ctx.calldata 4 = tree := by rw [cw, e4, toNat_w32 (by omega)]
+  have c36 : cw ctx.calldata 36 = idx := by rw [cw, e36, toNat_w32 (by omega)]
+  have c68 : cw ctx.calldata 68 = 96 := by rw [cw, e68, toNat_w32 (by decide)]
+  have c100 : cw ctx.calldata (96 + 4) = leaf.length := by rw [cw, e100, toNat_w32 (by omega)]
+  have body := leaf_body (w := s.world) hc (by omega) (by omega) (by rw [c4]; exact ht)
+    (by rw [c36]; exact hi) c68 c100 (by decide) (by omega) hL
+  rw [c4, c36, e132] at body
+  refine Tactics.hoare_to_jaune_run hComp hCode viewExit_obs (fun _ f => f.elim)
+    (main_line (viewExit_haltOk _ _) hc leaf_route (by omega) ?_ body) s hEmpty ⟨rfl, hEmpty⟩
+  rw [hcd']
+  exact selector_of _ _ (by simp [w32_length]; omega)
+
+#assert_std_axioms binHashLeaf_call
 
 end Dreggference.Evm.Zku1KeccakCall
