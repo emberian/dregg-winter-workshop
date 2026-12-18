@@ -26,17 +26,19 @@ two on pseudorandom inputs; their equality as functions is not proved.
   `ORDER_FACTORS`), each prime by a Pocklington chain checked by
   `Dsig.Sidecar.Prime.checkChain`; so every prime dividing the order is one of them.
 * `generator^(order / q) ≠ 1` for each of the sixteen primes, by kernel evaluation of the
-  sixteen powers in one declaration (`cofactor_powN_ne`).
+  sixteen powers in one declaration (`cofactor_ne`); `hasOrder_of_cert` puts the four together
+  for any field and any representation the powers are evaluated in, and
+  `Dsig.Spine.IntMulOrder192` applies it to `GF(2^192)`.
 
 Kernel evaluation of the ring's own `mul` costs about 0.15 s and 28 MB per product (the
 `List`-polynomial product and remainder of `Dsig.BinField.Quot`, over 64-step carryless
 products). `mulK` (schoolbook with the reduction `Y^5 = Y^2 + 1` written out) and `sqK` (the
-Frobenius map `(Σ c_i Y^i)^2 = Σ c_i^2 Y^(2i)`) are proved equal to `mul`, and `powS`,
-square-and-multiply over them, equal to `npow`. The kernel evaluates `powS` on spread words
-(`Dsig.BinField.GF64Spread`): `enc` spreads each coefficient word, a coefficient product is one
-integer product and a mask (`mulP`), and each coefficient of a product is reduced once
-(`redS`). `mulN`, `sqN` and `powN` are `mulL`, `sqL` and `powS` on spread words
-(`mulN_enc`, `sqN_enc`, `powN_enc`); the sixteen powers of up to 318 bits take under two seconds.
+Frobenius map `(Σ c_i Y^i)^2 = Σ c_i^2 Y^(2i)`) are proved equal to `mul`. The kernel evaluates
+the powers on spread words (`Dsig.BinField.GF64Spread`): `enc` spreads each coefficient word, a
+coefficient product is one integer product and a mask (`mulP`), and each coefficient of a product
+is reduced once (`redS`). `mulN` and `sqN` are `mulL` and `sqL` on spread words (`mulN_enc`,
+`sqN_enc`), and `powGoW sqN mulN` is square-and-multiply over them, carried back to `npow` by
+`powGoW_map`; the sixteen powers of up to 318 bits take under two seconds.
 -/
 import Dsig.BinField.BinExt
 import Dsig.BinField.GF64Spread
@@ -57,7 +59,7 @@ open Dsig.BinField.GF64 (spread spread_xor mulP redS redS_xor redS_mulP_spread)
 
 /-- **An element of order `M`.** If `x^M = 1` and no `x^(M/q)` with `q` a prime divisor of `M`
 is `1`, then `x^k = 1` exactly for the multiples of `M`. Hypotheses: for `generator`, `h1` by
-`generator_pow_order` and `hq` by `generator_cofactor_ne_one` through `prime_dvd_order`. -/
+`generator_pow_order` and `hq` through `hasOrder_of_cert`. -/
 theorem hasOrder_of_cofactors {R : Type} [LawfulCommRing R] {x : R} {M : Nat} (hM : 0 < M)
     (h1 : npow x M = one) (hq : ∀ q, IsPrime q → q ∣ M → npow x (M / q) ≠ one) :
     HasOrder x M := by
@@ -87,6 +89,63 @@ theorem hasOrder_of_cofactors {R : Type} [LawfulCommRing R] {x : R} {M : Nat} (h
     exact hmul s
   intro k
   rw [hiff, hdM]
+
+/-! ## Powers through a representation
+
+The kernel evaluates a power with its own squaring and product on a representation of the
+field (spread words), not with the ring's `mul`. `powGoW` is `Dsig.BinField.powGo` over given
+operations; `powGoW_map` carries it through any map that sends the ring's operations to them, and
+`hasOrder_of_cert` is the order argument with the cofactor powers evaluated there. -/
+
+/-- Square-and-multiply over the operations `sq` and `mulW`, as `Dsig.BinField.powGo`. -/
+def powGoW {α : Type} (sq : α → α) (mulW : α → α → α) : Nat → α → Nat → α → α
+  | 0, _, _, acc => acc
+  | k + 1, b, e, acc => powGoW sq mulW k (sq b) (e / 2) (if e % 2 = 1 then mulW acc b else acc)
+
+theorem powGo_eq_powGoW {R : Type} [CommRingOps R] :
+    ∀ (k : Nat) (b : R) (e : Nat) (acc : R), powGo k b e acc = powGoW (fun a => mul a a) mul k b e acc
+  | 0, _, _, _ => rfl
+  | k + 1, b, e, acc => by rw [powGo, powGoW]; exact powGo_eq_powGoW k _ _ _
+
+/-- A map that sends `sq`, `mulW` to `sq'`, `mulW'` sends their powers to powers. -/
+theorem powGoW_map {α β : Type} (f : α → β) {sq : α → α} {mulW : α → α → α} {sq' : β → β}
+    {mulW' : β → β → β} (hsq : ∀ a, f (sq a) = sq' (f a)) (hmul : ∀ a b, f (mulW a b) = mulW' (f a) (f b)) :
+    ∀ (k : Nat) (b : α) (e : Nat) (acc : α),
+      f (powGoW sq mulW k b e acc) = powGoW sq' mulW' k (f b) e (f acc)
+  | 0, _, _, _ => rfl
+  | k + 1, b, e, acc => by
+    rw [powGoW, powGoW, powGoW_map f hsq hmul k, hsq]
+    congr 1
+    split
+    · exact hmul acc b
+    · rfl
+
+/-- **An element of order `M` from a factorization and cofactor powers evaluated in a
+representation.** `enc` carries the ring's squaring and product to `sqW` and `mulW`
+(`hsq`, `hmul`); if `g^M = 1`, `fs` is a factorization of `M` into primes, and for every prime
+`q` of it the power `g^(M/q)` evaluated as `powGoW sqW mulW` is not `enc 1`, then `g` has order
+`M`. Hypotheses: per field, `hsq`/`hmul` by the representation's lemmas, `h1` by Fermat over the
+field's elements, `hprod`/`hprime` by the factorization and its primality chain, `hcof` by one
+kernel evaluation. -/
+theorem hasOrder_of_cert {R β : Type} [LawfulCommRing R] (enc : R → β) (sqW : β → β)
+    (mulW : β → β → β) (hsq : ∀ a, sqW (enc a) = enc (mul a a))
+    (hmul : ∀ a b, mulW (enc a) (enc b) = enc (mul a b)) {g : R} {M : Nat} (hM : 0 < M)
+    (h1 : npow g M = one) (fs : List (Nat × Nat)) (hprod : Dsig.Sidecar.Prime.prodPow fs = M)
+    (hprime : ∀ f ∈ fs, IsPrime f.1)
+    (hcof : ∀ f ∈ fs, powGoW sqW mulW ((M / f.1).log2 + 1) (enc g) (M / f.1) (enc one) ≠ enc one) :
+    HasOrder g M :=
+  hasOrder_of_cofactors hM h1 fun q hq hd h => by
+    rw [← hprod] at hd
+    obtain ⟨f, hf, hqf⟩ := hq.dvd_prodPow hd
+    have hqe : q = f.1 := hq.eq_of_dvd (hprime f hf) hqf
+    subst hqe
+    apply hcof f hf
+    have e := powGoW_map enc (sq := fun a => mul a a) (mulW := mul) (fun a => (hsq a).symm)
+      (fun a b => (hmul a b).symm) ((M / f.1).log2 + 1) g (M / f.1) one
+    rw [← powGo_eq_powGoW] at e
+    change enc (powBin g (M / f.1)) = _ at e
+    rw [powBin_eq, h] at e
+    exact e.symm
 
 /-! ## Fast products in `BinExt320` -/
 
@@ -177,23 +236,6 @@ theorem mul_eq_mulK (a b : BinExt320) : mul a b = mulK a b := by
       List.getLastD, zero_add, add_zero, mul_zero, mul_one, neg_char2 gf_char2]
     refine ⟨?_, ?_, ?_, ?_, ?_⟩ <;> ac_rfl
 
-/-- Square-and-multiply over `sqK` and `mulK`, as `Dsig.BinField.powGo`. -/
-def powGoS : Nat → BinExt320 → Nat → BinExt320 → BinExt320
-  | 0, _, _, acc => acc
-  | k + 1, b, e, acc => powGoS k (sqK b) (e / 2) (if e % 2 = 1 then mulK acc b else acc)
-
-theorem powGoS_eq : ∀ (k : Nat) (b : BinExt320) (e : Nat) (acc : BinExt320),
-    powGoS k b e acc = powGo k b e acc
-  | 0, _, _, _ => rfl
-  | k + 1, b, e, acc => by rw [powGoS, powGo, ← mul_self_eq_sqK, ← mul_eq_mulK, powGoS_eq k]
-
-/-- `a^e`, the power the kernel evaluates. -/
-def powS (a : BinExt320) (e : Nat) : BinExt320 := powGoS (e.log2 + 1) a e one
-
-theorem powS_eq (a : BinExt320) (e : Nat) : powS a e = npow a e := by
-  rw [powS, powGoS_eq, ← powBin_eq]
-  rfl
-
 /-! ## The factorization of `2^320 - 1` -/
 
 /-- The prime factorization of `2^320 - 1`, the Rust `ORDER_FACTORS`. -/
@@ -237,13 +279,6 @@ theorem orderFactors_prime : ∀ f ∈ orderFactors, IsPrime f.1 := by
   rw [← hen]
   exact Dsig.Sidecar.Prime.checkChain_sound orderChain_check (by simp) e he
 
-/-- Every prime dividing `2^320 - 1` is one of `orderFactors`. -/
-theorem prime_dvd_order {q : Nat} (hq : IsPrime q) (hd : q ∣ order) :
-    ∃ f ∈ orderFactors, q = f.1 := by
-  rw [← prodPow_orderFactors] at hd
-  obtain ⟨f, hf, hqf⟩ := hq.dvd_prodPow hd
-  exact ⟨f, hf, hq.eq_of_dvd (orderFactors_prime f hf) hqf⟩
-
 /-! ## The generator -/
 
 /-- `1 + X Y`, the Rust `GENERATOR = BinExt([GF2_64(1), GF2_64(2), 0, 0, 0])`. -/
@@ -265,8 +300,8 @@ mask (`mulP`), and each coefficient of an element is reduced once (`redS`, which
 `xor`-linear). `enc a` is the list of spread coefficient words of `a`; `mulN` and `sqN` are
 `mulL` and `sqL` on it, written with the `Nat` functions the kernel computes directly. -/
 
-/-- The coefficient words of an element, spread. -/
-def enc (a : BinExt320) : List Nat := a.1.map fun c => spread c.val
+/-- The coefficient words of an element of `GF2_64[Y]/(m)`, spread. -/
+def enc {m : Modulus GF2_64} (a : K m) : List Nat := a.1.map fun c => spread c.val
 
 /-- `sqL` on spread words. -/
 def sqN : List Nat → List Nat
@@ -317,41 +352,22 @@ theorem mulN_enc (a b : BinExt320) : mulN (enc a) (enc b) = enc (mulK a b) := by
   | [a0, a1, a2, a3, a4], _, [b0, b1, b2, b3, b4], _ =>
     simp only [enc, mulK, mulL, mulN, List.map, spread_add_val, spread_mul_val, nat_xor, redS_xor]
 
-/-- `powGoS` on spread words. -/
-def powGoN : Nat → List Nat → Nat → List Nat → List Nat
-  | 0, _, _, acc => acc
-  | k + 1, b, e, acc => powGoN k (sqN b) (e / 2) (if e % 2 = 1 then mulN acc b else acc)
-
-theorem powGoN_enc : ∀ (k : Nat) (b : BinExt320) (e : Nat) (acc : BinExt320),
-    powGoN k (enc b) e (enc acc) = enc (powGoS k b e acc)
-  | 0, _, _, _ => rfl
-  | k + 1, b, e, acc => by
-    rw [powGoN, powGoS, sqN_enc, ← powGoN_enc k]
-    congr 1
-    split
-    · exact mulN_enc acc b
-    · rfl
-
-/-- `a^e` on spread words, the power the kernel evaluates. -/
-def powN (a : List Nat) (e : Nat) : List Nat := powGoN (e.log2 + 1) a e (enc one)
-
-theorem powN_enc (a : BinExt320) (e : Nat) : powN (enc a) e = enc (powS a e) := powGoN_enc _ _ _ _
-
-/-- The sixteen cofactor powers `generator^(order / q)`, evaluated on spread words. -/
-theorem cofactor_powN_ne :
-    ∀ f ∈ orderFactors, powN (enc generator) (order / f.1) ≠ enc one := by
+/-- The sixteen cofactor powers `generator^(order / q)`, evaluated on spread words in one
+declaration. -/
+theorem cofactor_ne : ∀ f ∈ orderFactors,
+    powGoW sqN mulN ((order / f.1).log2 + 1) (enc generator) (order / f.1) (enc (one : BinExt320)) ≠ enc (one : BinExt320) := by
   decide +kernel
-
-/-- `generator^(order / q) ≠ 1` for each prime `q` of the factorization. -/
-theorem generator_cofactor_ne_one : ∀ f ∈ orderFactors, npow generator (order / f.1) ≠ one :=
-  fun f hf h => cofactor_powN_ne f hf (by rw [powN_enc, powS_eq, h])
 
 /-- **The generator has order `2^320 - 1`.** `generator^k = 1` exactly when `2^320 - 1` divides
 `k`: the hypothesis `HasOrder g order` of `Dsig.Spine.IntMulExponent.sumRow_sat_iff_roots`,
 `row_exact` and `wide_row_exact` for `g = generator`. -/
 theorem generator_hasOrder : HasOrder generator order :=
-  hasOrder_of_cofactors Dsig.Compiler.SlabSum.order_pos generator_pow_order fun q hq hd => by
-    obtain ⟨f, hf, rfl⟩ := prime_dvd_order hq hd
-    exact generator_cofactor_ne_one f hf
+  hasOrder_of_cert enc sqN mulN (fun a => by rw [sqN_enc, mul_self_eq_sqK])
+    (fun a b => by rw [mulN_enc, mul_eq_mulK]) Dsig.Compiler.SlabSum.order_pos generator_pow_order
+    orderFactors prodPow_orderFactors orderFactors_prime cofactor_ne
+
+#assert_std_axioms hasOrder_of_cofactors powGo_eq_powGoW powGoW_map hasOrder_of_cert
+  mul_self_eq_sqK mul_eq_mulK sqN_enc mulN_enc prodPow_orderFactors orderFactors_prime
+  generator_pow_order generator_hasOrder
 
 end Dsig.Spine.IntMulOrder
