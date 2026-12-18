@@ -456,7 +456,7 @@ noncomputable def resFn (t3 : Tok env) : Tok env :=
   let t32 := IntMulC.pushAll (H := Model env) t31 (6 + IntMulC.mOf (Model env)) fun t' q =>
     if q < 6 then IntMulC.Ops.get t' (IntMulC.Ops.len (H := Model env) (bT17 env t3) + q)
     else IntMulC.Ops.get t' (IntMulC.Ops.len (H := Model env) (bT20 env t3) + (q - 6))
-  IntMulC.pushAll (H := Model env) t32 (6 + IntMulC.depth (5 * IntMulC.lbTot (Model env))) fun t' q =>
+  IntMulC.pushAll (H := Model env) t32 (6 + IntMulC.depth (IntMulC.dOf (Model env) * IntMulC.lbTot (Model env))) fun t' q =>
     if q < 6 then IntMulC.Ops.get t' (IntMulC.Ops.len (H := Model env) (bT17 env t3) + q)
     else IntMulC.Ops.get t' (IntMulC.Ops.len (H := Model env) (bT25 env t3) + (q - 6))
 

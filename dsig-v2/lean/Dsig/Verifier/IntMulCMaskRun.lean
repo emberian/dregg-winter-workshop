@@ -41,30 +41,33 @@ theorem flatMapL_blocks (len : Nat → Nat) (B : Nat → List F) : ∀ K,
       List.flatMap_map]
 
 omit [DecidableEq F] in
-theorem flatMap5_length (h : Nat → Nat → F) : ∀ N,
-    ((List.range N).flatMap fun c => (List.range 5).map (h c)).length = 5 * N
+theorem flatMapW_length (w : Nat) (h : Nat → Nat → F) : ∀ N,
+    ((List.range N).flatMap fun c => (List.range w).map (h c)).length = w * N
   | 0 => rfl
   | N + 1 => by
-    rw [List.range_succ (n := N), List.flatMap_append, List.flatMap_singleton, List.length_append, flatMap5_length h N]
-    simp; omega
+    rw [List.range_succ (n := N), List.flatMap_append, List.flatMap_singleton, List.length_append,
+      flatMapW_length w h N]
+    simp [Nat.mul_succ]
 
 omit [DecidableEq F] in
-theorem flatMap5_getD (h : Nat → Nat → F) : ∀ N c u, c < N → u < 5 →
-    ((List.range N).flatMap fun c => (List.range 5).map (h c)).getD (u + 5 * c) zero = h c u
+theorem flatMapW_getD (w : Nat) (h : Nat → Nat → F) : ∀ N c u, c < N → u < w →
+    ((List.range N).flatMap fun c => (List.range w).map (h c)).getD (u + w * c) zero = h c u
   | 0, _, _, hc, _ => absurd hc (Nat.not_lt_zero _)
   | N + 1, c, u, hc, hu => by
     rw [List.range_succ (n := N), List.flatMap_append, List.flatMap_singleton]
     rcases Nat.lt_succ_iff_lt_or_eq.1 hc with hc | hc
-    · rw [getD_left _ _ _ (by rw [flatMap5_length]; omega), flatMap5_getD h N c u hc hu]
+    · have hle : w * (c + 1) ≤ w * N := Nat.mul_le_mul_left _ hc
+      rw [Nat.mul_succ] at hle
+      rw [getD_left _ _ _ (by rw [flatMapW_length]; omega), flatMapW_getD w h N c u hc hu]
     · subst hc
-      rw [show u + 5 * c = ((List.range c).flatMap fun c => (List.range 5).map (h c)).length + u by
-        rw [flatMap5_length]; omega, getD_mid, IntMulCSound.getD_range_map _ _ _ hu]
+      rw [show u + w * c = ((List.range c).flatMap fun c => (List.range w).map (h c)).length + u by
+        rw [flatMapW_length]; omega, getD_mid, IntMulCSound.getD_range_map _ _ _ hu]
 
-theorem blockOff_mul5 (len : Nat → Nat) : ∀ K, blockOff (fun i => 5 * len i) K = 5 * blockOff len K
+theorem blockOff_mul (w : Nat) (len : Nat → Nat) : ∀ K, blockOff (fun i => w * len i) K = w * blockOff len K
   | 0 => rfl
   | K + 1 => by
-    show blockOff (fun i => 5 * len i) K + 5 * len K = 5 * (blockOff len K + len K)
-    rw [blockOff_mul5 len K, Nat.mul_add]
+    show blockOff (fun i => w * len i) K + w * len K = w * (blockOff len K + len K)
+    rw [blockOff_mul w len K, Nat.mul_add]
 
 end Lists
 
@@ -82,7 +85,7 @@ noncomputable def maskW (y : LeafC F) (η : F) (θ : List F) (c u : Nat) : F :=
 /-- Column `i` of product `k` of group `g`: its word `u`'s weight as `maskCols` sums it. -/
 theorem maskW_cols (y : LeafC F) (η : F) (θ : List F) (hθ : θ.length = 6) (g k i u : Nat)
     (hg : g < (decode env.w).G) (hk : k < ((decode env.w).grp g).K) (hi : i < ((decode env.w).grp g).lb k)
-    (hu : u < 5) :
+    (hu : u < (decode env.w).d) :
     maskW env y η θ ((decode env.w).cOff g + (blockOff ((decode env.w).grp g).lb k + i)) u
       = add (sumTo (fun j => mul (eqTab θ j) (mul (npow η (2 * (decode env.w).K + (decode env.w).G + g))
             (mul (eqTab (rhoOf (decode env.w).n (lcX3 y) g) (blockOff ((decode env.w).grp g).lb k + i))
@@ -100,8 +103,8 @@ theorem maskW_cols (y : LeafC F) (η : F) (θ : List F) (hθ : θ.length = 6) (g
   have e3 : 2 * c / 2 = c := by omega
   have e4 : (2 * c + 1) / 2 = c := by omega
   congr 1 <;> apply sumTo_congr <;> intro j hj' <;>
-    simp only [Runs.wTab, Plan.maskRuns, Dsig.Verifier.IntMulCDyn.decode_d, e1, e2, e3, e4, hc, hj,
-      show j + 64 * u < 64 * 5 by omega, ite_true,
+    simp only [Runs.wTab, Plan.maskRuns, e1, e2, e3, e4, hc, hj,
+      show j + 64 * u < 64 * (decode env.w).d by omega, ite_true,
       Nat.one_ne_zero, ite_false]
 
 end Weights
@@ -137,22 +140,29 @@ theorem omegaMask_eq (mbit : Nat → Bool) : ∃ L : List F,
   have hth := hR.th
   have hep := hR.ep
   generalize hBF : ((List.range (maxDepth (jG env) (decode env.w).G)).flatMap fun j =>
-    (List.range 5).map (basisFold env θ j)) = BF
-  have hBFl : BF.length = 5 * maxDepth (jG env) (decode env.w).G := by
-    rw [← hBF]; exact flatMap5_length _ _
-  have hMWl := flatMap5_length (maskW env y η θ) (decode env.w).LB
-  generalize hMW : ((List.range (decode env.w).LB).flatMap fun c => (List.range 5).map (maskW env y η θ c)) = MW at hMWl
+    (List.range (decode env.w).d).map (basisFold env θ j)) = BF
+  have hBFl : BF.length = (decode env.w).d * maxDepth (jG env) (decode env.w).G := by
+    rw [← hBF]; exact flatMapW_length _ _ _
+  have hMWl := flatMapW_length (decode env.w).d (maskW env y η θ) (decode env.w).LB
+  generalize hMW : ((List.range (decode env.w).LB).flatMap fun c => (List.range (decode env.w).d).map (maskW env y η θ c)) = MW at hMWl
+  have hD : (decode env.w).d ≤ 5 := hW.d_le
+  have hD' : wd env.w 3 ≤ 5 := hW.d_le
+  have hDJ : (decode env.w).d * maxDepth (jG env) (decode env.w).G ≤ 5 * maxDepth (jG env) (decode env.w).G :=
+    Nat.mul_le_mul_right _ hD
+  have hDLB : (decode env.w).d * (decode env.w).LB ≤ 5 * (decode env.w).LB := Nat.mul_le_mul_right _ hD
   refine ⟨BF ++ MW, ?_, by simp only [List.length_append, hBFl, hMWl]; omega⟩
   unfold IntMulC.omegaMask
   dsimp only
-  rw [hjM, len_def, basisTab_eq t _ _ (by rw [u_ofNat (by omega)]; exact hth.1)]
-  rw [u_ofNat (show thN < 2 ^ 64 by omega), hth.2, u_ofNat (show maxDepth (jG env) (decode env.w).G < 2 ^ 64 by omega), hBF]
+  rw [hjM, dOf_at, len_def, basisTab_eq t _ _ _ (by rw [u_ofNat (by omega)]; exact hD')
+    (by rw [u_ofNat (by omega)]; exact hth.1)]
+  rw [u_ofNat (show thN < 2 ^ 64 by omega), hth.2, u_ofNat (show maxDepth (jG env) (decode env.w).G < 2 ^ 64 by omega),
+    u_ofNat (show wd env.w 3 < 2 ^ 64 by omega), ← Dsig.Verifier.IntMulCDyn.decode_d, hBF]
   have hMWb : ((List.range (decode env.w).G).flatMap fun g => (List.range ((decode env.w).LBg g)).flatMap
-      fun i => (List.range 5).map (maskW env y η θ ((decode env.w).cOff g + i))) = MW := by
-    rw [← hMW]; exact flatMapL_blocks (decode env.w).LBg (fun c => (List.range 5).map (maskW env y η θ c)) _
+      fun i => (List.range (decode env.w).d).map (maskW env y η θ ((decode env.w).cOff g + i))) = MW := by
+    rw [← hMW]; exact flatMapL_blocks (decode env.w).LBg (fun c => (List.range (decode env.w).d).map (maskW env y η θ c)) _
   rw [gOf_eq (env := env)]
   rw [loop_blocks (env := env) _ _ _ (fun g => (List.range ((decode env.w).LBg g)).flatMap
-      fun i => (List.range 5).map (maskW env y η θ ((decode env.w).cOff g + i))) ?hf]
+      fun i => (List.range (decode env.w).d).map (maskW env y η θ ((decode env.w).cOff g + i))) ?hf]
   case hf =>
     intro g hg
     rw [u_ofNat (by omega)] at hg
@@ -163,11 +173,11 @@ theorem omegaMask_eq (mbit : Nat → Bool) : ∃ L : List F,
       hs0 (2 * g) (by omega), gOf_eq (env := env), nOf_eq (env := env), kbG_eq hW g hg, kb_eq hW, kTot_eq hW, lit2]
     simp only [← UInt64.ofNat_add, ← UInt64.ofNat_mul]
     have hB : ((List.range ((decode env.w).grp g).K).flatMap fun k => (List.range (((decode env.w).grp g).lb k)).flatMap
-        fun i => (List.range 5).map (maskW env y η θ ((decode env.w).cOff g + (blockOff ((decode env.w).grp g).lb k + i))))
-        = (List.range ((decode env.w).LBg g)).flatMap fun i => (List.range 5).map (maskW env y η θ ((decode env.w).cOff g + i)) :=
-      flatMapL_blocks ((decode env.w).grp g).lb (fun i => (List.range 5).map (maskW env y η θ ((decode env.w).cOff g + i))) _
+        fun i => (List.range (decode env.w).d).map (maskW env y η θ ((decode env.w).cOff g + (blockOff ((decode env.w).grp g).lb k + i))))
+        = (List.range ((decode env.w).LBg g)).flatMap fun i => (List.range (decode env.w).d).map (maskW env y η θ ((decode env.w).cOff g + i)) :=
+      flatMapL_blocks ((decode env.w).grp g).lb (fun i => (List.range (decode env.w).d).map (maskW env y η θ ((decode env.w).cOff g + i))) _
     rw [loop_blocks (env := env) _ _ _ (fun k => (List.range (((decode env.w).grp g).lb k)).flatMap
-      fun i => (List.range 5).map (maskW env y η θ ((decode env.w).cOff g + (blockOff ((decode env.w).grp g).lb k + i)))) ?hk]
+      fun i => (List.range (decode env.w).d).map (maskW env y η θ ((decode env.w).cOff g + (blockOff ((decode env.w).grp g).lb k + i)))) ?hk]
     case hk =>
       intro k hk
       rw [u_ofNat (by omega)] at hk
@@ -183,18 +193,19 @@ theorem omegaMask_eq (mbit : Nat → Bool) : ∃ L : List F,
         lbOf_eq hW g hg k hk, colOf_eq hW g hg k (Nat.le_of_lt hk)]
       -- the list so far
       have hXg : ((List.range g).flatMap fun g => (List.range ((decode env.w).LBg g)).flatMap
-          fun i => (List.range 5).map (maskW env y η θ ((decode env.w).cOff g + i))).length = 5 * (decode env.w).cOff g := by
-        rw [flatMap_len, show 5 * (decode env.w).cOff g = 5 * blockOff (decode env.w).LBg g from rfl, ← blockOff_mul5]
-        exact blockOff_congr _ _ _ fun i _ => flatMap5_length (fun i' => maskW env y η θ ((decode env.w).cOff i + i')) _
+          fun i => (List.range (decode env.w).d).map (maskW env y η θ ((decode env.w).cOff g + i))).length = (decode env.w).d * (decode env.w).cOff g := by
+        rw [flatMap_len, show (decode env.w).d * (decode env.w).cOff g = (decode env.w).d * blockOff (decode env.w).LBg g from rfl,
+          ← blockOff_mul]
+        exact blockOff_congr _ _ _ fun i _ => flatMapW_length (decode env.w).d (fun i' => maskW env y η θ ((decode env.w).cOff i + i')) _
       have hXk : ((List.range k).flatMap fun k => (List.range (((decode env.w).grp g).lb k)).flatMap
-          fun i => (List.range 5).map (maskW env y η θ ((decode env.w).cOff g + (blockOff ((decode env.w).grp g).lb k + i)))).length
-          = 5 * blockOff ((decode env.w).grp g).lb k := by
-        rw [flatMap_len, ← blockOff_mul5]
+          fun i => (List.range (decode env.w).d).map (maskW env y η θ ((decode env.w).cOff g + (blockOff ((decode env.w).grp g).lb k + i)))).length
+          = (decode env.w).d * blockOff ((decode env.w).grp g).lb k := by
+        rw [flatMap_len, ← blockOff_mul]
         exact blockOff_congr _ _ _ fun i _ =>
-          flatMap5_length (fun i' => maskW env y η θ ((decode env.w).cOff g + (blockOff ((decode env.w).grp g).lb i + i'))) _
+          flatMapW_length (decode env.w).d (fun i' => maskW env y η θ ((decode env.w).cOff g + (blockOff ((decode env.w).grp g).lb i + i'))) _
       generalize hX : t.s ++ BF ++ _ ++ _ = X
-      have hXl : X.length = t.s.length + 5 * maxDepth (jG env) (decode env.w).G + 5 * (decode env.w).cOff g
-          + 5 * blockOff ((decode env.w).grp g).lb k := by
+      have hXl : X.length = t.s.length + (decode env.w).d * maxDepth (jG env) (decode env.w).G
+          + (decode env.w).d * (decode env.w).cOff g + (decode env.w).d * blockOff ((decode env.w).grp g).lb k := by
         rw [← hX]; simp only [List.length_append, hBFl, hXg, hXk]
       have hpX : t.s ++ BF <+: X := by rw [← hX, List.append_assoc]; exact List.prefix_append _ _
       have hpt : t.s <+: X := (List.prefix_append _ _).trans hpX
@@ -204,9 +215,13 @@ theorem omegaMask_eq (mbit : Nat → Bool) : ∃ L : List F,
       have hd0 : (decode env.w).d0 (2 * g) = ((decode env.w).grp g).kb := by
         unfold Plan.d0; simp only [show 2 * g % 2 = 0 by omega, ite_true, show 2 * g / 2 = g by omega]
       rw [hd0] at hlp
-      rw [maskCols_basisTab t (St.mk X t.d t.ok) (UInt64.ofNat thN) (UInt64.ofNat (maxDepth (jG env) (decode env.w).G))
-        _ _ _ _ _ _ _ _ _ (by simp (disch := omega) only [u_ofNat]; omega)
-        (by rw [basisTab_eq t _ _ (by simp (disch := omega) only [u_ofNat]; omega)]
+      have hDc : (decode env.w).d * (decode env.w).cOff g ≤ 5 * (decode env.w).cOff g := Nat.mul_le_mul_right _ hD
+      have hDb : (decode env.w).d * blockOff ((decode env.w).grp g).lb k ≤ 5 * blockOff ((decode env.w).grp g).lb k :=
+        Nat.mul_le_mul_right _ hD
+      rw [maskCols_basisTab t (St.mk X t.d t.ok) (UInt64.ofNat thN) (UInt64.ofNat (decode env.w).d)
+        (UInt64.ofNat (maxDepth (jG env) (decode env.w).G))
+        _ _ _ _ _ _ _ _ _ (by rw [u_ofNat (by omega)]; exact hD) (by simp (disch := omega) only [u_ofNat]; omega)
+        (by rw [basisTab_eq t _ _ _ (by rw [u_ofNat (by omega)]; exact hD) (by simp (disch := omega) only [u_ofNat]; omega)]
             simp (disch := omega) only [u_ofNat]; rw [hth.2, hBF]; exact hpX)
         (by simp (disch := omega) only [u_ofNat]; omega) (by simp (disch := omega) only [u_ofNat]; omega)
         (by simp (disch := omega) only [u_ofNat]; omega) (by simp (disch := omega) only [u_ofNat]; omega)
@@ -241,24 +256,24 @@ theorem omegaMask_eq (mbit : Nat → Bool) : ∃ L : List F,
       simp only [Nat.add_assoc]
     rw [u_ofNat (by omega), hB]
     simp only [List.range_succ (n := g), List.flatMap_append, List.flatMap_singleton, List.append_assoc]
-  rw [u_ofNat (show (decode env.w).G < 2 ^ 64 by omega), hMWb, mm_eq hW, lbTot_eq hW, len_def,
-    show (5 : UInt64) * UInt64.ofNat (decode env.w).LB = UInt64.ofNat (5 * (decode env.w).LB) by
-      rw [UInt64.ofNat_mul]; rfl]
-  have hl1 : (t.s ++ BF).length = t.s.length + 5 * maxDepth (jG env) (decode env.w).G := by
+  have hmmE := mm_eq hW
+  rw [dOf_at, lbTot_eq hW, ← UInt64.ofNat_mul, ← Dsig.Verifier.IntMulCDyn.decode_d] at hmmE
+  rw [u_ofNat (show (decode env.w).G < 2 ^ 64 by omega), hMWb, lbTot_eq hW, ← UInt64.ofNat_mul, hmmE, len_def]
+  have hl1 : (t.s ++ BF).length = t.s.length + (decode env.w).d * maxDepth (jG env) (decode env.w).G := by
     rw [List.length_append, hBFl]
-  have hwm : (UInt64.ofNat (t.s ++ BF).length).toNat + (UInt64.ofNat (5 * (decode env.w).LB)).toNat < 2 ^ 64 := by
+  have hwm : (UInt64.ofNat (t.s ++ BF).length).toNat + (UInt64.ofNat ((decode env.w).d * (decode env.w).LB)).toNat < 2 ^ 64 := by
     rw [u_ofNat (by omega), u_ofNat (by omega)]; omega
   rw [maskGather_eq _ _ _ _ _ hwm]
   simp only [u_ofNat (show (t.s ++ BF).length < 2 ^ 64 by omega), u_ofNat (show rmN < 2 ^ 64 by omega),
-    u_ofNat (show (decode env.w).mm < 2 ^ 64 by omega), u_ofNat (show 5 * (decode env.w).LB < 2 ^ 64 by omega)]
+    u_ofNat (show (decode env.w).mm < 2 ^ 64 by omega), u_ofNat (show (decode env.w).d * (decode env.w).LB < 2 ^ 64 by omega)]
   rw [vec_left _ _ _ _ (by omega), vec_left _ _ _ _ hrm.1, hrm.2,
-    maskOmega_mle _ _ _ _ _ _ _ hρ, Dsig.Verifier.IntMulCDyn.decode_d, sumTo_split]
+    maskOmega_mle _ _ _ _ _ _ _ hρ, sumTo_split]
   simp only [List.append_assoc, St.mk.injEq, List.append_cancel_left_eq, List.cons.injEq, and_true]
   apply sumTo_congr
   intro c hc
   apply sumTo_congr
   intro u hu
-  rw [← List.append_assoc, getD_mid, ← hMW, flatMap5_getD _ _ _ _ hc hu, Nat.add_comm u]
+  rw [← List.append_assoc, getD_mid, ← hMW, flatMapW_getD _ _ _ _ _ hc hu, Nat.add_comm u]
   rfl
 
 end Mask

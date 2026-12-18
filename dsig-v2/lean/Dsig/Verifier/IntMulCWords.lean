@@ -150,6 +150,8 @@ structure WordsOk : Prop where
   m_le : wd w 1 ≤ 40
   G_lt : wd w 2 < 2 ^ 10
   G_pos : 1 ≤ wd w 2
+  d_pos : 1 ≤ wd w 3
+  d_le : wd w 3 ≤ 5
   grp : ∀ g, g < wd w 2 → GrpOk w (wd w 0) (wd w 1) (grpAt w g)
 
 end Words
@@ -166,7 +168,8 @@ theorem rdk (o k : Nat) : env.w (UInt64.ofNat o + UInt64.ofNat k) = UInt64.ofNat
 theorem nOf_at : IntMulC.nOf (Model env) = UInt64.ofNat (wd env.w 0) := w_ofNat env.w 0
 theorem mOf_at : IntMulC.mOf (Model env) = UInt64.ofNat (wd env.w 1) := w_ofNat env.w 1
 theorem gOf_at : IntMulC.gOf (Model env) = UInt64.ofNat (wd env.w 2) := w_ofNat env.w 2
-theorem grp_at (g : Nat) : IntMulC.grp (Model env) (UInt64.ofNat g) = UInt64.ofNat (grpAt env.w g) := rdk 3 g
+theorem dOf_at : IntMulC.dOf (Model env) = UInt64.ofNat (wd env.w 3) := w_ofNat env.w 3
+theorem grp_at (g : Nat) : IntMulC.grp (Model env) (UInt64.ofNat g) = UInt64.ofNat (grpAt env.w g) := rdk 4 g
 theorem cntOf_at (o : Nat) : IntMulC.cntOf (Model env) (UInt64.ofNat o) = UInt64.ofNat (wd env.w o) := w_ofNat _ _
 theorem kOf_at (o : Nat) : IntMulC.kOf (Model env) (UInt64.ofNat o) = UInt64.ofNat (wd env.w (o + 1)) := rdk o 1
 theorem jOf_at (o : Nat) : IntMulC.jOf (Model env) (UInt64.ofNat o) = UInt64.ofNat (wd env.w (o + 2)) := rdk o 2
@@ -347,13 +350,17 @@ theorem planOk_words (h : IntMulC.planOk (Model env) = true) : WordsOk env.w := 
   obtain ⟨c10, c12, c20, c40', c40, c320, c1, c0⟩ := lits
   unfold IntMulC.planOk at h
   simp only [Bool.and_eq_true, decide_eq_true_eq] at h
-  obtain ⟨⟨⟨⟨hn, hm⟩, hG⟩, hG1⟩, hl⟩ := h
+  obtain ⟨⟨⟨⟨⟨⟨hn, hm⟩, hG⟩, hG1⟩, hd1⟩, hd5⟩, hl⟩ := h
   rw [nOf_at, UInt64.le_iff_toNat_le, u_ofNat (wd_lt _ _), c40] at hn
   rw [mOf_at, UInt64.le_iff_toNat_le, u_ofNat (wd_lt _ _), c40] at hm
   rw [gOf_at, UInt64.lt_iff_toNat_lt, u_ofNat (wd_lt _ _), c10] at hG
   rw [gOf_at, UInt64.le_iff_toNat_le, u_ofNat (wd_lt _ _), c1] at hG1
+  rw [dOf_at, UInt64.le_iff_toNat_le, u_ofNat (wd_lt _ _), c1] at hd1
+  rw [dOf_at, UInt64.le_iff_toNat_le, u_ofNat (wd_lt _ _), show (5 : UInt64).toNat = 5 from rfl] at hd5
+  have h64d : (64 * UInt64.ofNat (wd env.w 3)).toNat = 64 * wd env.w 3 := by
+    rw [show (64 : UInt64) = UInt64.ofNat 64 from rfl, ← UInt64.ofNat_mul, u_ofNat (by omega)]
   rw [gOf_at, loop_all _ (wd_lt _ _) _ (fun _ => rfl)] at hl
-  refine ⟨hn, hm, hG, hG1, fun g hg => ?_⟩
+  refine ⟨hn, hm, hG, hG1, hd1, hd5, fun g hg => ?_⟩
   have hg' := hl g hg
   simp only [Bool.and_eq_true, decide_eq_true_eq, Bool.true_and, grp_at] at hg'
   have ho : grpAt env.w g < 2 ^ 64 := wd_lt _ _
@@ -366,9 +373,10 @@ theorem planOk_words (h : IntMulC.planOk (Model env) = true) : WordsOk env.w := 
   have hab : ∀ k, k < wd env.w (o + 1) → (1 ≤ laN env.w o k ∧ laN env.w o k ≤ 320) ∧ (1 ≤ lbN env.w o k ∧ lbN env.w o k ≤ 320) := by
     intro k hk
     have := hla k hk
-    simp only [Bool.and_eq_true, decide_eq_true_eq, Bool.true_and, prodAt_at, laOf_at, lbOf_at,
-      UInt64.lt_iff_toNat_lt, UInt64.le_iff_toNat_le, tw, c320, c1] at this
-    exact ⟨⟨this.1.1.1, this.1.1.2⟩, this.1.2, this.2⟩
+    simp only [Bool.and_eq_true, decide_eq_true_eq, Bool.true_and, prodAt_at, laOf_at, lbOf_at, dOf_at,
+      UInt64.lt_iff_toNat_lt, UInt64.le_iff_toNat_le, tw, h64d, c1] at this
+    have h320 : 64 * wd env.w 3 ≤ 320 := by omega
+    exact ⟨⟨this.1.1.1, Nat.le_trans this.1.1.2 h320⟩, this.1.2, Nat.le_trans this.2 h320⟩
   have hc : ∀ j, j < wd env.w (o + 2) → 1 ≤ lcN env.w o j ∧ lcN env.w o j ≤ 2 ^ 12 := by
     intro j hj
     have := hlc j hj
@@ -659,15 +667,18 @@ theorem lbTot_eq : IntMulC.lbTot (Model env) = UInt64.ofNat (decode env.w).LB :=
 theorem kb_eq : IntMulC.depth (IntMulC.lbTot (Model env)) = UInt64.ofNat (decode env.w).kb := by
   rw [lbTot_eq hW, depth_eq _ (by have := LB_le hW; omega)]; rfl
 
-theorem mm_eq : IntMulC.depth (5 * IntMulC.lbTot (Model env)) = UInt64.ofNat (decode env.w).mm := by
-  rw [lbTot_eq hW, show (5 : UInt64) = UInt64.ofNat 5 from rfl, ← UInt64.ofNat_mul,
-    depth_eq _ (by have := LB_le hW; omega)]; rfl
+theorem dLB_le : wd env.w 3 * (decode env.w).LB ≤ 5 * (320 * 2 ^ 10 * 2 ^ 10) :=
+  Nat.mul_le_mul hW.d_le (LB_le hW)
+
+theorem mm_eq : IntMulC.depth (IntMulC.dOf (Model env) * IntMulC.lbTot (Model env))
+    = UInt64.ofNat (decode env.w).mm := by
+  rw [lbTot_eq hW, dOf_at, ← UInt64.ofNat_mul, depth_eq _ (by have := dLB_le hW; omega)]; rfl
 
 theorem kb_le' : (decode env.w).kb ≤ 29 := depth_le _ _ (by have := LB_le hW; omega) (by omega)
 theorem mm_le : (decode env.w).mm ≤ 32 := by
   show Dsig.Spine.IntMulSound.depth ((decode env.w).d * (decode env.w).LB) ≤ 32
   rw [Dsig.Verifier.IntMulCDyn.decode_d]
-  exact depth_le _ _ (by have := LB_le hW; omega) (by omega)
+  exact depth_le _ _ (by have := dLB_le hW; omega) (by omega)
 
 theorem colOf_eq (g : Nat) (hg : g < (decode env.w).G) (k : Nat) (hk : k ≤ ((decode env.w).grp g).K) :
     IntMulC.colOf (Model env) (UInt64.ofNat g) (UInt64.ofNat k)

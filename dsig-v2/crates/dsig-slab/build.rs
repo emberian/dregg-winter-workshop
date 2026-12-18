@@ -54,10 +54,10 @@ fn main() {
             ("im_run_a", "uint64_t %(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t)"),
             ("im_run_b", "uint64_t %(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t)"),
             ("im_run_c", "uint64_t %(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t)"),
-            ("im_basis_tab", "uint64_t %(uint64_t,uint64_t,uint64_t,uint64_t)"),
+            ("im_basis_tab", "uint64_t %(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t)"),
             (
                 "im_mask_cols",
-                "uint64_t %(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t)",
+                "uint64_t %(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t)",
             ),
             (
                 "im_gather_listed",

@@ -13,14 +13,16 @@ are a type class specialised at each use and are `never_extract`.
 
 ## The operations
 
-* `mul`, `add`, `sub`, `zero`, `one`: the field `GF(2^320)`.
+* `mul`, `add`, `sub`, `zero`, `one`: the challenge field `GF(2^(64 d))`, `d` the statement's
+  width word (`5`: `GF(2^320)`; `3`: `GF(2^192)`).
 * `isZero h`: true only if `h` is zero (it may answer false for a zero, and does for a value
   the receiver does not see in the clear).
 * `frob h j`: `h^(2^j)`, `j` squarings (`intmul::frobenius`). Only public values are squared.
-* `gpow o`: `g^u` for the generator `g` of order `2^320 - 1` and the weight `u` whose five
-  little-endian 64-bit limbs are the statement's words `o .. o + 4` (`intmul::pow_weight`).
+* `gpow o`: `g^u` for the field's generator `g` (of order `2^(64 d) - 1`) and the weight `u`
+  whose five little-endian 64-bit limbs are the statement's words `o .. o + 4`
+  (`intmul::pow_weight`).
 * `basis t j`: `basis(t)^(2^j)`, `basis(t)` the field element with only bit `t` set
-  (`intmul::basis_frobenius`), for `t, j < 320`.
+  (`intmul::basis_frobenius`), for `t, j < 64 d`.
 * `eqIdx t b n i`: `eq((x_b, …, x_(b+n-1)), i)`, the `x` the scratch entries `b .. b + n` below
   the token `t`, the low variable first: the product over `u < n` of `x_(b+u)` for a set bit `u`
   of `i` and `1 - x_(b+u)` for a clear one (`poly::eq_table`; an implementation serves it from
@@ -61,8 +63,8 @@ vector is a first scratch position and a length. `eq(ρ, i)` reads `i` low bit f
   the `W` words of a run, `coef` given as a function of the bit.
 * `runA`, `runB`, `runC`: `runFold` with the coefficients of an `a_k` (`eq(ρ_a, s) (G_s + 1)`),
   a `b_k` (`W_(c0+s)(r2)`) and a linear run (`eq(ρ_c, leaf + s) (H_s + 1)`).
-* `basisTab t th J`: for `j < J` and `u < 5`, `Σ_{j' < 64} eq(θ, j') basis(64 u + j')^(2^j)`.
-* `maskCols t bt eA eC rb kv i0 gb kb c0 lb`: the five mask word weights of each column
+* `basisTab t th d J`: for `j < J` and `u < d`, `Σ_{j' < 64} eq(θ, j') basis(64 u + j')^(2^j)`.
+* `maskCols t bt d eA eC rb kv i0 gb kb c0 lb`: the `d` mask word weights of each column
   `c0 + i`, `i < lb`: `a basis-fold(0) + c basis-fold(j)` with `a = η_A eq(ρ_v, i0 + i)` and
   `c = η_C eq(γ, c0 + i)`, `j = lb - 1 - i`.
 * `gatherListed t rw m xb nr count rat stride off W wb`: `Σ_{u < W} w_u Σ_{x < count}
@@ -257,21 +259,21 @@ the coefficient `eq(ρ_c, leaf + s) (H_s + 1)` for `s < lc` (`Shape.coefC`). -/
   runFold (H := H) t1 th eb W fun t' s =>
     if s < lc then Ops.eqIdx t' rb kc (leaf + s) ⊠ (Ops.get t' (pb + s) ⊞ one) else zero
 
-/-- The basis folds, pushed: for `j < J` and `u < 5`, entry `tb + 5 j + u` is
+/-- The basis folds, pushed: for `j < J` and `u < d`, entry `tb + d j + u` is
 `Σ_{j' < 64} eq(θ, j') basis(64 u + j')^(2^j)`. -/
-@[specialize] def basisTab (t : T) (th J : UInt64) : T :=
+@[specialize] def basisTab (t : T) (th d J : UInt64) : T :=
   loop J (fun (t' : T) j =>
-    pushAll (H := H) t' 5 fun t'' u => sum 64 fun j' => Ops.eqIdx t'' th 6 j' ⊠ Ops.basis (64 * u + j') j) 0 t
+    pushAll (H := H) t' d fun t'' u => sum 64 fun j' => Ops.eqIdx t'' th 6 j' ⊠ Ops.basis (64 * u + j') j) 0 t
 
-/-- The mask word weights of the columns `c0 + i`, `i < lb`, of one product, pushed five per
+/-- The mask word weights of the columns `c0 + i`, `i < lb`, of one product, pushed `d` per
 column: word `u` of column `c0 + i` is `a_i bt(0, u) + c_i bt(lb - 1 - i, u)` with
 `a_i = η_A eq(ρ_v, i0 + i)` and `c_i = η_C eq(γ, c0 + i)`, `bt` the basis folds at `bt`, `η_A`
 and `η_C` the entries `eA` and `eC`. -/
-@[specialize] def maskCols (t : T) (bt eA eC rb kv i0 gb kb c0 lb : UInt64) : T :=
+@[specialize] def maskCols (t : T) (bt d eA eC rb kv i0 gb kb c0 lb : UInt64) : T :=
   loop lb (fun (t' : T) i =>
-    pushAll (H := H) t' 5 fun t'' u =>
+    pushAll (H := H) t' d fun t'' u =>
       (Ops.get t'' eA ⊠ Ops.eqIdx t'' rb kv (i0 + i)) ⊠ Ops.get t'' (bt + u)
-        ⊞ (Ops.get t'' eC ⊠ Ops.eqIdx t'' gb kb (c0 + i)) ⊠ Ops.get t'' (bt + 5 * (lb - 1 - i) + u)) 0 t
+        ⊞ (Ops.get t'' eC ⊠ Ops.eqIdx t'' gb kb (c0 + i)) ⊠ Ops.get t'' (bt + d * (lb - 1 - i) + u)) 0 t
 
 /-! ## The gathers -/
 
@@ -312,7 +314,8 @@ The words `word i` of a multiplier statement (`IntMulCo`, one instance of `G` ro
 | 0 | `n`, the row variables |
 | 1 | `m`, the segment's word variables |
 | 2 | `G`, the groups |
-| `3 + g` | the first word `o` of group `g`'s record |
+| 3 | `d`, the challenge field's width in 64-bit words (`5` or `3`) |
+| `4 + g` | the first word `o` of group `g`'s record |
 
 Group record at `o`: `count`, `K`, `J`, the kind (0 listed, 1 strided), `at`, then for a strided
 group `s`, `i`, `hi`, `P` (four words, zero for a listed one), then `K` products of seven words
@@ -344,7 +347,9 @@ variable (H : Type) {T : Type} [Ops H T]
 @[inline] def nOf : UInt64 := rd H 0
 @[inline] def mOf : UInt64 := rd H 1
 @[inline] def gOf : UInt64 := rd H 2
-@[inline] def grp (g : UInt64) : UInt64 := rd H (3 + g)
+/-- The challenge field's width in words: a mask column's words, a run's most bits `64 d`. -/
+@[inline] def dOf : UInt64 := rd H 3
+@[inline] def grp (g : UInt64) : UInt64 := rd H (4 + g)
 @[inline] def cntOf (o : UInt64) : UInt64 := rd H o
 @[inline] def kOf (o : UInt64) : UInt64 := rd H (o + 1)
 @[inline] def jOf (o : UInt64) : UInt64 := rd H (o + 2)
@@ -412,13 +417,13 @@ caps are written as literals: a power of a `UInt64` compiles to a call into the 
 def planOk : Bool :=
   let n := nOf H
   let m := mOf H
-  n ≤ 40 && m ≤ 40 && gOf H < 1024 && 1 ≤ gOf H &&
+  n ≤ 40 && m ≤ 40 && gOf H < 1024 && 1 ≤ gOf H && 1 ≤ dOf H && dOf H ≤ 5 &&
   (loop (gOf H) (fun ok g =>
     let o := grp H g
     let rw := rowW H o
     ok && o < 1099511627776 && kOf H o < 1024 && jOf H o < 1024 && 1 ≤ kOf H o && 1 ≤ jOf H o &&
-      (loop (kOf H o) (fun ok' k => ok' && 1 ≤ laOf H (prodAt o k) && laOf H (prodAt o k) ≤ 320
-        && 1 ≤ lbOf H (prodAt o k) && lbOf H (prodAt o k) ≤ 320) 0 true) &&
+      (loop (kOf H o) (fun ok' k => ok' && 1 ≤ laOf H (prodAt o k) && laOf H (prodAt o k) ≤ 64 * dOf H
+        && 1 ≤ lbOf H (prodAt o k) && lbOf H (prodAt o k) ≤ 64 * dOf H) 0 true) &&
       (loop (jOf H o) (fun ok' j => ok' && 1 ≤ lcOf H (linAt H o j) && lcOf H (linAt H o j) ≤ 4096) 0 true) &&
       (if kindOf H o == 0 then
         cntOf H o ≤ (1 <<< n) && atOf H o < 1099511627776 &&
@@ -651,24 +656,25 @@ weights at `θ`, then its gather over the group's rows at the run's row point (`
     loop (2 * kOf H (grp H g) + jOf H (grp H g)) (fun (t'' : T) r =>
       gatherRun (H := H) sb0 sb1 r2B wcB thB epB rwB t'' g r) 0 t') 0 (Ops.push t (zero : H))
 
-/-- `Ω_M~(ρ_m)`, pushed: the basis folds, every column's five mask word weights, the gather. -/
+/-- `Ω_M~(ρ_m)`, pushed: the basis folds, every column's `d` mask word weights, the gather. -/
 @[specialize] def omegaMask (t : T) (sb0 thB epB gB rmB : UInt64) : T :=
   let n := nOf H
   let gN := gOf H
   let kN := kTot H
   let lb := lbTot H
+  let d := dOf H
   let jM := maxW gN fun g => lbMax H (grp H g)
   let bt := Ops.len (H := H) t
-  let t1 := basisTab (H := H) t thB jM
+  let t1 := basisTab (H := H) t thB d jM
   let wm := Ops.len (H := H) t1
   let t2 := loop gN (fun (t' : T) g =>
     let o := grp H g
     loop (kOf H o) (fun (t'' : T) k =>
       let i0 := sumW k fun k' => lbOf H (prodAt o k')
-      maskCols (H := H) t'' bt (epB + 2 * kN + gN + g) (epB + 2 * kN + 2 * gN)
+      maskCols (H := H) t'' bt d (epB + 2 * kN + gN + g) (epB + 2 * kN + 2 * gN)
         (leafPt sb0 n (2 * gN) (dMax H false) (2 * g) + n) (kbG H o) i0 gB (depth lb) (colOf H g k)
         (lbOf H (prodAt o k))) 0 t') 0 t1
-  maskGather (H := H) t2 rmB (depth (5 * lb)) wm (5 * lb)
+  maskGather (H := H) t2 rmB (depth (d * lb)) wm (d * lb)
 
 /-- The receiver of `IntMulCo::verify_in` (protocol v3). The last `2 + 12 + m + mm` entries
 are its result: the segment's value and the mask's, then the segment's point `θ ++ ρ_w` and the
@@ -686,7 +692,7 @@ value. A statement that fails `planOk` fails the evaluation at once. -/
   let kN := kTot H
   let lb := lbTot H
   let kb := depth lb
-  let mm := depth (5 * lb)
+  let mm := depth (dOf H * lb)
   -- 1. the root and the first batch
   let r0B := Ops.len (H := H) t
   let t1 := loop n (fun (t' : T) _ => Ops.draw (H := H) t') 0 t
@@ -798,11 +804,11 @@ end dyn
 @[export im_run_c] def runCC (cx t th eb rb kc wo leaf lc W : UInt64) : UInt64 :=
   runC (H := Hd cx) (T := Tk cx) t th eb rb kc wo leaf lc W
 
-@[export im_basis_tab] def basisTabC (cx t th J : UInt64) : UInt64 :=
-  basisTab (H := Hd cx) (T := Tk cx) t th J
+@[export im_basis_tab] def basisTabC (cx t th d J : UInt64) : UInt64 :=
+  basisTab (H := Hd cx) (T := Tk cx) t th d J
 
-@[export im_mask_cols] def maskColsC (cx t bt eA eC rb kv i0 gb kb c0 lb : UInt64) : UInt64 :=
-  maskCols (H := Hd cx) (T := Tk cx) t bt eA eC rb kv i0 gb kb c0 lb
+@[export im_mask_cols] def maskColsC (cx t bt d eA eC rb kv i0 gb kb c0 lb : UInt64) : UInt64 :=
+  maskCols (H := Hd cx) (T := Tk cx) t bt d eA eC rb kv i0 gb kb c0 lb
 
 @[export im_gather_listed] def gatherListedC (cx t rw m xb nr count rat stride off W wb : UInt64) : UInt64 :=
   gatherListed (H := Hd cx) (T := Tk cx) t rw m xb nr count rat stride off W wb
