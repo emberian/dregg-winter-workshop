@@ -452,4 +452,333 @@ theorem MessageOp.step_inv {X : Address → Prop} {w0 : State} (ctx : CallContex
   | create => exact create_inv _ _ h hr hl
   | create2 => exact create2_inv _ _ h hr hl
 
+/-! ### One step of a running frame -/
+
+/-- What one step leaves: the next state or the exit keeps the invariants, a spawned child is
+`FrameOk` with a checkpoint that loses no nonce or code. -/
+def StepOk (X : Address → Prop) (w0 : State) : Step → Prop
+  | .next _ s => SOk X w0 s
+  | .exit e => SOk X w0 e.state
+  | .spawn child _ _ => FrameOk X child ∧ Mono w0 child.checkpoint.world.state
+
+theorem Step.ofHalt_inv {X : Address → Prop} {w0 : State} {pc : Nat}
+    {x : Except (ExceptionalHalt × Frame.State) Frame.State}
+    (h : Walk (SOk X w0) (SOk X w0) x) : StepOk X w0 (Step.ofHalt pc x) := by
+  cases x with
+  | error e => cases e; exact h
+  | ok _ => exact h
+
+theorem OutOk.toStep {X : Address → Prop} {w0 : State} {pc : Nat} {o : MessageOp.Outcome}
+    (h : OutOk X w0 o) : StepOk X w0 (o.toStep pc) := by
+  cases o with
+  | done _ => exact Step.ofHalt_inv h
+  | spawn _ _ => exact h
+
+theorem NextOp.step_inv {X : Address → Prop} {w0 : State} {r : Frame.Running}
+    (h : SOk X w0 r.state) (hr : Rules r.context.block.rules)
+    (hl : Live r.state.world.state r.context.recipient) (op : Jaune.NextOp) :
+    StepOk X w0 (NextOp.step r op) := by
+  cases op with
+  | plain p => exact Step.ofHalt_inv (Family.step_inv (PlainOp.family p) (x := r) h hl)
+  | message m => exact OutOk.toStep (MessageOp.step_inv _ _ h hr hl m)
+  | push xs _ => exact Step.ofHalt_inv (Family.step_inv _ h hl)
+  | dupn imm | swapn imm | exchange imm => exact Step.ofHalt_inv (Family.step_inv _ h hl)
+
+/-- An instruction other than the implicit `STOP` past the end lies inside the code. -/
+theorem getOp_next {code : ByteArray} {pc : Nat} {n : NextOp}
+    (h : ByteArray.getOp code pc = some (.next n)) : code.size ≠ 0 := by
+  unfold ByteArray.getOp at h
+  split at h
+  · rename_i hpc; omega
+  · cases h
+
+theorem RunOk.sok {X : Address → Prop} {r : Frame.Running} (h : RunOk X r) :
+    SOk X r.state.world.state r.state := Inv.base h.1 h.2.1
+
+theorem step_inv {X : Address → Prop} {r : Frame.Running} (h : RunOk X r) {out : Step}
+    (hs : step r = .ok out) : StepOk X r.state.world.state out := by
+  have h0 := h.sok
+  unfold step at hs
+  cases hg : r.getOp with
+  | none => rw [hg] at hs; cases hs; exact h0
+  | some op =>
+    rw [hg] at hs
+    cases op with
+    | next n =>
+      cases hs
+      exact NextOp.step_inv h0 h.2.2.1 (h.2.2.2 (getOp_next hg)) n
+    | jump j =>
+      cases hs
+      have hj := JumpOp.stepCore_inv r.pc r.context h0 j
+      unfold Step.ofJump JumpOp.step
+      split
+      · rename_i e he
+        split at he
+        · rename_i e' he'; rw [he'] at hj; cases he; exact hj
+        · cases he
+      · rename_i x he
+        split at he
+        · cases he
+        · rename_i p he'; rw [he'] at hj; cases he; exact hj
+    | halt l =>
+      dsimp only at hs
+      cases he : HaltOp.step r.context r.state l with
+      | error f => rw [he] at hs; cases hs
+      | ok exit => rw [he] at hs; cases hs; exact HaltOp.step_inv _ h0 h.2.2.1 l he
+
+/-! ### Entry, settlement, resumption -/
+
+/-- A write under the erasing rule, with the monotone part read against the base `w0`. -/
+theorem inv_writeErase0 {X : Address → Prop} {w0 w : State} (a : Address) (f : Account → Account)
+    (h : Inv X w0 w)
+    (hmono : ((w0.get a).nonce ≠ 0 → (f (w.get a)).nonce ≠ 0) ∧
+      ((w0.get a).code.size ≠ 0 → (f (w.get a)).code.size ≠ 0))
+    (hst : ¬ X a → (f (w.get a)).nonce = 0 → (f (w.get a)).code.size = 0 →
+      (f (w.get a)).storage = .empty) :
+    Inv X w0 (w.writeAccount .erase a f) := by
+  have hs := getElem?_writeErase_self w a f
+  have hother : ∀ b, b ≠ a → (w.writeAccount .erase a f)[b]? = w[b]? :=
+    fun b hb => getElem?_writeAccount_ne w _ hb f
+  obtain ⟨h1, h2, h3⟩ := h
+  have hget : ∀ b, b ≠ a → (w.writeAccount .erase a f).get b = w.get b :=
+    fun b hb => get_congr (hother b hb)
+  by_cases he : (f (w.get a)).isEmpty
+  · rw [if_pos he] at hs
+    obtain ⟨hc, hn, _⟩ := he
+    refine ⟨?_, ?_, ?_⟩
+    · intro b acc hb
+      by_cases hba : b = a
+      · subst hba; rw [hs] at hb; cases hb
+      · rw [hother b hba] at hb; exact h1 b acc hb
+    · intro b hx
+      by_cases hba : b = a
+      · subst hba; rw [get_of_none hs]; intros; rfl
+      · rw [hget b hba]; exact h2 b hx
+    · intro b
+      by_cases hba : b = a
+      · subst hba
+        exact ⟨fun h1 => absurd hn (hmono.1 h1), fun h1 => absurd hc (hmono.2 h1)⟩
+      · rw [hget b hba]; exact h3 b
+  · rw [if_neg he] at hs
+    refine ⟨?_, ?_, ?_⟩
+    · intro b acc hb
+      by_cases hba : b = a
+      · subst hba; rw [hs] at hb; cases hb; exact he
+      · rw [hother b hba] at hb; exact h1 b acc hb
+    · intro b hx
+      by_cases hba : b = a
+      · subst hba; rw [get_of_some hs]; exact hst hx
+      · rw [hget b hba]; exact h2 b hx
+    · intro b
+      by_cases hba : b = a
+      · subst hba; rw [get_of_some hs]; exact hmono
+      · rw [hget b hba]; exact h3 b
+
+theorem settle_inv {X : Address → Prop} {f : Frame} (hf : FrameOk X f) {e : Frame.Exit}
+    (he : SOk X f.checkpoint.world.state e.state)
+    (hn : f.message.kind = .create →
+      (e.state.world.state.get f.message.context.recipient).nonce ≠ 0)
+    {r : Frame.Result} (h : settle f e = .ok r) : ResOk X f.checkpoint.world.state r := by
+  cases e with
+  | halted reason s => cases h; trivial
+  | reverted bytes s => cases h; trivial
+  | finished bytes s =>
+    have hk := hf.2.2.2
+    cases hkind : f.message.kind with
+    | call =>
+      simp only [settle, hkind] at h
+      cases h; exact he
+    | create =>
+      simp only [settle, hkind] at h
+      rw [hkind] at hk
+      have hn' := hn hkind
+      split at h
+      · rename_i t ht
+        unfold depositCode at ht
+        cases hd : chargeDeposit _ _ _ with
+        | error p => rw [hd] at ht; cases ht
+        | ok w =>
+          rw [hd] at ht
+          cases ht; cases h
+          have hw := chargeDeposit_world hd
+          show Inv X _ (State.setCode w.world.state _ _)
+          rw [hw]
+          have hn0 : (f.checkpoint.world.state.get f.message.context.recipient).nonce = 0 :=
+            if hc : _ = (0 : UInt64) then hc else absurd (.inl hc) hk
+          have hc0 : (f.checkpoint.world.state.get f.message.context.recipient).code.size = 0 :=
+            if hc : _ = 0 then hc else absurd (.inr hc) hk
+          unfold State.setCode
+          refine inv_writeErase0 _ _ he ⟨fun h1 => absurd hn0 h1, fun h1 => absurd hc0 h1⟩ ?_
+          intro _ h0; exact absurd h0 hn'
+      · cases h; trivial
+
+/-- What entering a frame gives: a running frame that is `RunOk`, from a world that loses no
+nonce or code since the checkpoint (a creation's recipient has a nonce), or a result. -/
+def EntryOk (X : Address → Prop) (f : Frame) : Frame.Entry → Prop
+  | .run r => RunOk X r ∧ Mono f.checkpoint.world.state r.state.world.state ∧
+      (f.message.kind = .create →
+        (r.state.world.state.get f.message.context.recipient).nonce ≠ 0) ∧
+      r.context = f.message.context
+  | .done (.ok res) => ResOk X f.checkpoint.world.state res
+  | .done (.error _) => True
+
+theorem runPrecompile_world {r : Frame.Running} {a : Address} {e : Frame.Exit}
+    (h : runPrecompile r a = .ok e) : e.state.world = r.state.world := by
+  unfold runPrecompile Frame.Exit.ofPrecompileResult at h
+  split at h
+  · cases h; rfl
+  · split at h <;> cases h <;> rfl
+
+theorem enterWith_inv {X : Address → Prop} {f : Frame} (hf : FrameOk X f) (start : Frame.State) :
+    EntryOk X f (enterWith f start) := by
+  obtain ⟨h1, h2, hr, hk⟩ := hf
+  -- the entered world: the checkpoint's, set up for a creation
+  have hent : Inv X f.checkpoint.world.state f.enteredWorld.state ∧
+      (f.message.kind = .create → (f.enteredWorld.state.get f.message.context.recipient).nonce ≠ 0) ∧
+      (f.message.kind = .call → f.message.context.code.size ≠ 0 →
+        Live f.enteredWorld.state f.message.context.recipient) := by
+    unfold Frame.enteredWorld
+    cases hkind : f.message.kind with
+    | call =>
+      simp only [hkind] at hk ⊢
+      exact ⟨Inv.base h1 h2, (fun h => by cases h), fun _ => hk⟩
+    | create =>
+      simp only [hkind] at hk ⊢
+      have := inv_createSetUp (Inv.base (X := X) h1 h2) hk
+      exact ⟨this.1, fun _ => this.2, (fun h => by cases h)⟩
+  unfold enterWith
+  dsimp only
+  split
+  · trivial
+  · rename_i world hw
+    have hT : Inv X f.enteredWorld.state world.state :=
+      inv_transfer (Inv.base hent.1.1 hent.1.2.1) hw
+    have hW : Inv X f.checkpoint.world.state world.state := hT.rebase hent.1.2.2
+    have hnon : f.message.kind = .create →
+        (world.state.get f.message.context.recipient).nonce ≠ 0 :=
+      fun hc => (hT.2.2 _).1 (hent.2.1 hc)
+    have hrun : RunOk X (Frame.entered f start world) := by
+      refine ⟨hW.1, hW.2.1, hr, ?_⟩
+      show f.message.context.code.size ≠ 0 → Live world.state f.message.context.recipient
+      intro hc
+      cases hkind : f.message.kind with
+      | call => exact hT.2.2.live (hent.2.2 hkind hc)
+      | create => exact .inl (hnon hkind)
+    have hentry : EntryOk X f (.run (Frame.entered f start world)) :=
+      ⟨hrun, hW.2.2, hnon, rfl⟩
+    split
+    · split
+      · cases he : runPrecompile (Frame.entered f start world) _ with
+        | error fault => trivial
+        | ok e =>
+          change EntryOk X f (.done (settle f e))
+          have hew := runPrecompile_world he
+          cases hs : settle f e with
+          | error fault => trivial
+          | ok r =>
+            refine settle_inv ⟨h1, h2, hr, hk⟩ ?_ ?_ hs
+            · show Inv X _ e.state.world.state; rw [hew]; exact hW
+            · intro hc; rw [hew]; exact hnon hc
+      · exact hentry
+    · exact hentry
+
+theorem resume_inv {X : Address → Prop} {w0 : State} {rules : ForkRules} {p : Pending}
+    {saved : Frame.State} {r : Frame.Result} (hs : SOk X w0 saved) (hr : ResOk X w0 r) {x}
+    (h : resume rules p saved r = .ok x) : Walk (SOk X w0) (SOk X w0) x := by
+  unfold resume at h
+  simp only [bind, Except.bind, pure, Except.pure] at h
+  repeat' split at h
+  all_goals cases h
+  all_goals first | exact hs | exact hr
+
+/-- **A frame run keeps the invariants**: from a `RunOk` running frame, the exit state's world
+keeps `NoEmpty` and `StorInv X` and loses no nonce or code. -/
+theorem Frame.runFueled_inv {X : Address → Prop} (fuel : Nat) (run : Frame.Running)
+    (hi : RunOk X run) {e : Frame.Exit} (h : (Frame.runFueled run fuel).run = some (.ok e)) :
+    SOk X run.state.world.state e.state := by
+  induction fuel generalizing run e with
+  | zero => nomatch h
+  | succ fuel ih =>
+    rw [Frame.runFueled] at h
+    rcases hs : step run with fault | exit | ⟨pc, s⟩ | ⟨child, p, pc⟩ <;> rw [hs] at h
+    · cases h
+    · cases h; exact step_inv hi hs
+    · have hst : SOk X run.state.world.state s := step_inv hi hs
+      have hrun : RunOk X ⟨pc, run.context, s⟩ :=
+        ⟨hst.1, hst.2.1, hi.2.2.1, fun hc => hst.2.2.live (hi.2.2.2 hc)⟩
+      exact (ih ⟨pc, run.context, s⟩ hrun h).rebase hst.2.2
+    · have hsp : FrameOk X child ∧ Mono run.state.world.state child.checkpoint.world.state :=
+        step_inv hi hs
+      have hf := hsp.1
+      have hent := enterWith_inv hf child.startState
+      have resultOk : ∀ res, (match enter child with
+          | .done result => some result
+          | .run cr => (Frame.runFueled cr fuel).run.map (· >>= settle child)) = some (.ok res) →
+            ResOk X child.checkpoint.world.state res := by
+        intro res hres
+        change EntryOk X child (enter child) at hent
+        rcases he : enter child with cr | result <;> simp only [he] at hres hent
+        · rcases hx : (Frame.runFueled cr fuel).run with _ | err | exit <;> rw [hx] at hres
+          · cases hres
+          · cases hres
+          · have hex := ih cr hent.1 hx
+            refine settle_inv hf (hex.rebase hent.2.1) ?_ (Option.some.inj hres)
+            intro hc
+            rw [← hent.2.2.2]
+            exact (hex.2.2 _).1 (by rw [hent.2.2.2]; exact hent.2.2.1 hc)
+        · cases hres; exact hent
+      dsimp only at h
+      split at h
+      · cases h
+      · cases h
+      · rename_i res he
+        have hr := resultOk res he
+        have hck : SOk X child.checkpoint.world.state child.checkpoint :=
+          Inv.base hf.1 hf.2.1
+        split at h
+        · cases h
+        · rename_i reason s hres
+          cases h
+          exact (resume_inv hck hr hres : SOk X _ s).rebase hsp.2
+        · rename_i s hres
+          have hs' : SOk X child.checkpoint.world.state s := resume_inv hck hr hres
+          have hrun : RunOk X ⟨pc, run.context, s⟩ :=
+            ⟨hs'.1, hs'.2.1, hi.2.2.1,
+              fun hc => hs'.2.2.live (hsp.2.live (hi.2.2.2 hc))⟩
+          exact (ih ⟨pc, run.context, s⟩ hrun h).rebase (hsp.2.trans hs'.2.2)
+
+theorem Frame.run_inv {X : Address → Prop} {run : Frame.Running} (h : RunOk X run)
+    {e : Frame.Exit} (he : Frame.run run = .ok e) : SOk X run.state.world.state e.state :=
+  Frame.runFueled_inv _ run h ((Frame.runFueled_run_sufficientFuel run).trans (congrArg some he))
+
+/-- **A top-level frame keeps the invariants**: from a `FrameOk` frame, the world it commits
+(the result's on success, the checkpoint's otherwise) keeps `NoEmpty` and `StorInv X` and loses
+no nonce or code. -/
+theorem Frame.runTop_inv {X : Address → Prop} {f : Frame} (hf : FrameOk X f) {r : Frame.Result}
+    (h : (Frame.runTop f).map Frame.TopResult.result = .ok r) :
+    Inv X f.checkpoint.world.state (f.worldAfter r).state := by
+  have hr : ResOk X f.checkpoint.world.state r := by
+    rw [Frame.runTop_eq] at h
+    have hi := enterWith_inv hf f.checkpoint
+    cases he : enterWith f f.checkpoint with
+    | done result => rw [he] at h hi; cases h; exact hi
+    | run run =>
+      rw [he] at h hi
+      dsimp only at h
+      cases hx : Frame.run run with
+      | error fault => rw [hx] at h; cases h
+      | ok exit =>
+        rw [hx] at h
+        have hex := Frame.run_inv hi.1 hx
+        refine settle_inv hf (hex.rebase hi.2.1) ?_ h
+        intro hc
+        rw [← hi.2.2.2]
+        exact (hex.2.2 _).1 (by rw [hi.2.2.2]; exact hi.2.2.1 hc)
+  unfold Frame.worldAfter
+  split
+  · exact hr
+  · exact Inv.base hf.1 hf.2.1
+
+#assert_std_axioms Frame.runTop_inv
+
 end Dreggference.Evm.StateInv
