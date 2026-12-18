@@ -52,7 +52,7 @@ pub mod template;
 
 pub use basefold::{
     BaseFoldError, BatchRate, CircleBaseFoldParams, CircleBaseFoldProof, CircleCommitment, CircleFoldRound,
-    CircleP256Profile,
+    CircleP256Profile, Destination,
 };
 pub use field::{PrimeField, Scalar};
 pub use fp256::{Fp256, Fp256Ext2};

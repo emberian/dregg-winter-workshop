@@ -430,7 +430,7 @@ impl Phases {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Opening {
     /// The multi-round batch schedules ([`CircleBaseFoldParams::batch_at`]) at a rate, at any
-    /// size; production uses [`BatchRate::Sixteenth`].
+    /// size: a proof's destination's ([`BatchRate::for_destination`]), or a rate to measure.
     Batch(BatchRate),
     /// The one-round schedules of a single P-256 signature over the circle domain
     /// ([`CircleBaseFoldParams::for_profile`], `log_deg` 12 or 13: the sizes
@@ -482,20 +482,16 @@ impl<S: Scalar> SidecarProof<S> {
 impl<B: PrimeField> Sidecar<B> {
     /// Lay out `n` copies of `circuit` (from its `QCR1` bytes) at `profile`, choosing the smallest
     /// `log_deg` whose pads and the GKR masks of scalar field `S` fit below the copies' regions. The
-    /// opening is the multi-round batch schedule ([`CircleBaseFoldParams::batch`], checked in Lean
-    /// by `Dsig.Crypto.EcfftSchedules` for every admitted size).
-    pub fn new<S: Scalar<Base = B>>(qcr1: &[u8], n: usize, profile: CircleP256Profile) -> Result<Self, SidecarError> {
-        Self::build::<S>(qcr1, n, profile, false, Opening::Batch(BatchRate::Sixteenth))
-    }
-
-    /// [`Self::new`] with the batch opening at `rate`.
-    pub fn new_at_rate<S: Scalar<Base = B>>(
+    /// opening is the multi-round batch schedule at `rate`: the proof's [`crate::Destination`]
+    /// ([`CircleBaseFoldParams::batch`], checked in Lean by `Dsig.Crypto.EcfftSchedules` for every
+    /// admitted size) or, to measure, a [`BatchRate`].
+    pub fn new<S: Scalar<Base = B>>(
         qcr1: &[u8],
         n: usize,
         profile: CircleP256Profile,
-        rate: BatchRate,
+        rate: impl Into<BatchRate>,
     ) -> Result<Self, SidecarError> {
-        Self::build::<S>(qcr1, n, profile, false, Opening::Batch(rate))
+        Self::build::<S>(qcr1, n, profile, false, Opening::Batch(rate.into()))
     }
 
     /// One copy of `circuit` over the circle domain with the one-round opening
@@ -1017,6 +1013,7 @@ impl<B: PrimeField> Sidecar<B> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Destination;
     use crate::fields::{Fp25519, Fp25519Ext2};
     use crate::qcir::tests::{flat_toy_bytes, toy_bytes};
 
@@ -1063,8 +1060,8 @@ mod tests {
     }
 
     fn roundtrip_one<S: Scalar<Base = Fp25519>>(bytes: &[u8], slots: &[u64], profile: CircleP256Profile) {
-        for n in [1, 5, 8] {
-            let sc = Sidecar::<Fp25519>::new::<S>(bytes, n, profile).unwrap();
+        for (n, dest) in [(1, Destination::Chain), (5, Destination::Offchain), (8, Destination::Chain), (8, Destination::Offchain)] {
+            let sc = Sidecar::<Fp25519>::new::<S>(bytes, n, profile, dest).unwrap();
             let copies: Vec<Vec<Fp25519>> = (0..n).map(|_| slots.iter().map(|&v| Fp25519::from_u64(v)).collect()).collect();
             let mut rng = XofRng::from_seed([0x5c; 32]);
             let (pubs, proof) = sc.prove::<S>(&copies, &mut rng).unwrap();
@@ -1152,7 +1149,7 @@ mod tests {
     fn qcr1_sidecar_chain_pin_links_consecutive_copies() {
         let chain = ChainPin { ins: vec![1], outs: vec![3], init: vec![Fp25519::from_u64(5)] };
         for n in [1, 3, 4] {
-            let sc = Sidecar::<Fp25519>::new::<Fp25519>(&step_bytes(), n, CircleP256Profile::Everyday80)
+            let sc = Sidecar::<Fp25519>::new::<Fp25519>(&step_bytes(), n, CircleP256Profile::Everyday80, Destination::Offchain)
                 .unwrap()
                 .with_chain(chain.clone())
                 .unwrap();
@@ -1171,7 +1168,7 @@ mod tests {
                 assert!(matches!(sc.prove_chained::<Fp25519>(&bad, &[fin], &mut rng), Err(SidecarError::Witness(_))));
             }
         }
-        let sc = Sidecar::<Fp25519>::new::<Fp25519>(&step_bytes(), 2, CircleP256Profile::Everyday80).unwrap();
+        let sc = Sidecar::<Fp25519>::new::<Fp25519>(&step_bytes(), 2, CircleP256Profile::Everyday80, Destination::Offchain).unwrap();
         assert!(sc.with_chain(ChainPin { ins: vec![1], outs: vec![1], init: vec![Fp25519::ZERO] }).is_err());
     }
 }

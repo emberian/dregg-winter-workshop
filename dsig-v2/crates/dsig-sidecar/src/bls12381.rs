@@ -196,18 +196,14 @@ pub fn chain_end(apk: &G1Coords) -> [FpBls381; 3] {
     [ZERO, apk[0], apk[1]]
 }
 
-/// An epoch's prover of `n` table keys at `profile`, committing their decoded table.
-pub fn epoch_batch<S: Scalar<Base = FpBls381>>(n: usize, profile: CircleP256Profile) -> Result<Sidecar<FpBls381>, SidecarError> {
-    epoch_batch_at::<S>(n, profile, BatchRate::Sixteenth)
-}
-
-/// [`epoch_batch`] with the batch opening at `rate`.
-pub fn epoch_batch_at<S: Scalar<Base = FpBls381>>(
+/// An epoch's prover of `n` table keys at `profile`, committing their decoded table, its opening
+/// at `rate`: the proof's [`crate::Destination`] or, to measure, a [`BatchRate`].
+pub fn epoch_batch<S: Scalar<Base = FpBls381>>(
     n: usize,
     profile: CircleP256Profile,
-    rate: BatchRate,
+    rate: impl Into<BatchRate>,
 ) -> Result<Sidecar<FpBls381>, SidecarError> {
-    let sc = Sidecar::new_at_rate::<S>(BLS_KEY_QCIR, n, profile, rate)?.with_table(TablePin { slots: KEY_TABLE.to_vec() })?;
+    let sc = Sidecar::new::<S>(BLS_KEY_QCIR, n, profile, rate)?.with_table(TablePin { slots: KEY_TABLE.to_vec() })?;
     if sc.circuit.pub_bits.len() != KEY_PUBLIC_BITS {
         return Err(SidecarError::Layout);
     }
@@ -215,18 +211,13 @@ pub fn epoch_batch_at<S: Scalar<Base = FpBls381>>(
 }
 
 /// A certificate's prover over a table of `n` rows at `profile`, chained from `O`, its rows on the
-/// epoch's table.
-pub fn cert_batch<S: Scalar<Base = FpBls381>>(n: usize, profile: CircleP256Profile) -> Result<Sidecar<FpBls381>, SidecarError> {
-    cert_batch_at::<S>(n, profile, BatchRate::Sixteenth)
-}
-
-/// [`cert_batch`] with the batch opening at `rate`.
-pub fn cert_batch_at<S: Scalar<Base = FpBls381>>(
+/// epoch's table, its opening at `rate`.
+pub fn cert_batch<S: Scalar<Base = FpBls381>>(
     n: usize,
     profile: CircleP256Profile,
-    rate: BatchRate,
+    rate: impl Into<BatchRate>,
 ) -> Result<Sidecar<FpBls381>, SidecarError> {
-    let sc = Sidecar::new_at_rate::<S>(BLS_CERT_QCIR, n, profile, rate)?
+    let sc = Sidecar::new::<S>(BLS_CERT_QCIR, n, profile, rate)?
         .with_chain(ChainPin { ins: CHAIN_INS.to_vec(), outs: CHAIN_OUTS.to_vec(), init: vec![ONE, ZERO, ZERO] })?
         .with_table(TablePin { slots: CERT_TABLE.to_vec() })?;
     if sc.circuit.pub_bits != [1] {
@@ -235,14 +226,9 @@ pub fn cert_batch_at<S: Scalar<Base = FpBls381>>(
     Ok(sc)
 }
 
-/// The prover of one pairing check at `profile`.
-pub fn pairing<S: Scalar<Base = FpBls381>>(profile: CircleP256Profile) -> Result<Sidecar<FpBls381>, SidecarError> {
-    pairing_at::<S>(profile, BatchRate::Sixteenth)
-}
-
-/// [`pairing`] with the batch opening at `rate`.
-pub fn pairing_at<S: Scalar<Base = FpBls381>>(profile: CircleP256Profile, rate: BatchRate) -> Result<Sidecar<FpBls381>, SidecarError> {
-    let sc = Sidecar::new_at_rate::<S>(BLS_PAIRING_QCIR, 1, profile, rate)?;
+/// The prover of one pairing check at `profile`, its opening at `rate`.
+pub fn pairing<S: Scalar<Base = FpBls381>>(profile: CircleP256Profile, rate: impl Into<BatchRate>) -> Result<Sidecar<FpBls381>, SidecarError> {
+    let sc = Sidecar::new::<S>(BLS_PAIRING_QCIR, 1, profile, rate)?;
     if sc.circuit.pub_bits.len() != PAIRING_PUBLIC_BITS {
         return Err(SidecarError::Layout);
     }
@@ -272,8 +258,14 @@ pub struct EthEpoch<S: Scalar> {
 }
 
 impl BlsEpoch {
-    pub fn new<S: Scalar<Base = FpBls381>>(n: usize, profile: CircleP256Profile) -> Result<Self, SidecarError> {
-        Ok(Self { keys: epoch_batch::<S>(n, profile)? })
+    /// The epoch prover of `n` keys, its opening at `rate`: the proof's [`crate::Destination`] or,
+    /// to measure, a [`BatchRate`]. Its receiver lays it out with the same.
+    pub fn new<S: Scalar<Base = FpBls381>>(
+        n: usize,
+        profile: CircleP256Profile,
+        rate: impl Into<BatchRate>,
+    ) -> Result<Self, SidecarError> {
+        Ok(Self { keys: epoch_batch::<S>(n, profile, rate)? })
     }
 
     /// Prove the key copies (one per table key); returns the keys their public bits spell, the
@@ -352,8 +344,14 @@ pub struct BlsCertificate {
 }
 
 impl BlsCertificate {
-    pub fn new<S: Scalar<Base = FpBls381>>(n: usize, profile: CircleP256Profile) -> Result<Self, SidecarError> {
-        Ok(Self { cert: cert_batch::<S>(n, profile)?, pairing: pairing::<S>(profile)? })
+    /// The certificate and pairing provers over a table of `n` rows, their openings at `rate`.
+    pub fn new<S: Scalar<Base = FpBls381>>(
+        n: usize,
+        profile: CircleP256Profile,
+        rate: impl Into<BatchRate>,
+    ) -> Result<Self, SidecarError> {
+        let rate = rate.into();
+        Ok(Self { cert: cert_batch::<S>(n, profile, rate)?, pairing: pairing::<S>(profile, rate)? })
     }
 
     /// Prove the certificate copies (one per table row) on the epoch's table and the pairing copy.
@@ -623,7 +621,7 @@ mod tests {
     /// verify; a changed committed slot stops the prover.
     #[test]
     fn bls_pairing_sidecar_proves_the_sepolia_aggregate() {
-        let sc = pairing::<FpBls381>(CircleP256Profile::Everyday80).unwrap();
+        let sc = pairing::<FpBls381>(CircleP256Profile::Everyday80, crate::Destination::Offchain).unwrap();
         assert_eq!(sc.circuit.pub_bits, (1..=PAIRING_PUBLIC_BITS).collect::<Vec<_>>());
         let copies = parse_witnesses(PAIRING_WIT, sc.circuit.in_size).unwrap();
         assert_eq!(copies.len(), 1);
@@ -655,7 +653,7 @@ mod tests {
     fn bls_epoch_and_certificate_on_eight_sepolia_keys() {
         let n = 8;
         let profile = CircleP256Profile::Everyday80;
-        let epoch = BlsEpoch::new::<FpBls381>(n, profile).unwrap();
+        let epoch = BlsEpoch::new::<FpBls381>(n, profile, crate::Destination::Offchain).unwrap();
         assert_eq!(epoch.keys.circuit.pub_bits, (1..=KEY_PUBLIC_BITS).collect::<Vec<_>>());
         let key_copies = parse_witnesses(KEYS8_WIT, epoch.keys.circuit.in_size).unwrap();
         let mut rng = XofRng::from_seed([0xb2; 32]);
@@ -668,7 +666,7 @@ mod tests {
         other_keys[2][47] ^= 1;
         assert!(epoch.verify(&other_keys, &eproof).is_err());
 
-        let sc = cert_batch::<FpBls381>(n, profile).unwrap();
+        let sc = cert_batch::<FpBls381>(n, profile, crate::Destination::Offchain).unwrap();
         assert_eq!(sc.circuit.pub_bits, vec![1]);
         let copies = parse_witnesses(CERT8_WIT, sc.circuit.in_size).unwrap();
         assert_eq!(copies.len(), n);
@@ -699,7 +697,7 @@ mod tests {
             Ok((p, pr)) => sc.verify_on_table(&p, &fin, &later_table.commitment, &pr).is_err(),
         });
 
-        let cert = BlsCertificate::new::<FpBls381>(n, profile).unwrap();
+        let cert = BlsCertificate::new::<FpBls381>(n, profile, crate::Destination::Offchain).unwrap();
         let pairing_copy = parse_witnesses(PAIRING_WIT, cert.pairing.circuit.in_size).unwrap().remove(0);
         assert!(matches!(cert.prove::<FpBls381>(&table, &copies, &pairing_copy, &mut rng), Err(SidecarError::Witness(_))));
     }
@@ -781,8 +779,8 @@ mod tests {
                 .unwrap_or_else(|_| panic!("circuits/{name}: run scripts/emit-all"))
         };
         let profile = CircleP256Profile::Everyday80;
-        let epoch = BlsEpoch::new::<FpBls381>(512, profile).unwrap();
-        let cert = BlsCertificate::new::<FpBls381>(512, profile).unwrap();
+        let epoch = BlsEpoch::new::<FpBls381>(512, profile, crate::Destination::Offchain).unwrap();
+        let cert = BlsCertificate::new::<FpBls381>(512, profile, crate::Destination::Offchain).unwrap();
         let key_copies = parse_witnesses(&read("bls_keys_sepolia.wit"), epoch.keys.circuit.in_size).unwrap();
         let cert_copies = parse_witnesses(&read("bls_cert_sepolia.wit"), cert.cert.circuit.in_size).unwrap();
         let pairing_copy = parse_witnesses(PAIRING_WIT, cert.pairing.circuit.in_size).unwrap().remove(0);
@@ -909,8 +907,8 @@ mod tests {
         assert_eq!(n, 644);
 
         let profile = CircleP256Profile::Everyday80;
-        let epoch = BlsEpoch::new::<FpBls381>(n, profile).unwrap();
-        let cert = BlsCertificate::new::<FpBls381>(n, profile).unwrap();
+        let epoch = BlsEpoch::new::<FpBls381>(n, profile, crate::Destination::Offchain).unwrap();
+        let cert = BlsCertificate::new::<FpBls381>(n, profile, crate::Destination::Offchain).unwrap();
         let key_copies = parse_witnesses(&read("alpenglow_keys_1117.wit"), epoch.keys.circuit.in_size).unwrap();
         let mut rng = XofRng::from_seed([0xa1; 32]);
         reset_peak();

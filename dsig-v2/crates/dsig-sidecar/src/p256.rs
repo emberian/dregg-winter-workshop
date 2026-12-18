@@ -27,15 +27,15 @@
 //! One signature, standalone or linked, opens with the one-round schedules of the circle domain
 //! ([`Opening::OneRound`]: `log_deg` 12, or 13 at rate `1/256` for `Standard128`), which
 //! `Dsig.Crypto.CircleP256` checks. A batch of several signatures ([`batch`]) opens with the
-//! sidecar's batch schedule at the smallest `log_deg` whose pads and masks fit below the copies;
-//! every admitted size is checked in Lean by
-//! `Dsig.Crypto.EcfftSchedules.batch_schedules_checked_every_size`.
+//! sidecar's batch schedule of its destination at the smallest `log_deg` whose pads and masks fit
+//! below the copies; every admitted size is checked in Lean by
+//! `Dsig.Crypto.EcfftSchedules.destination_batch_checked_every_size`.
 
 use std::sync::OnceLock;
 
 use dsig_field::rng::XofRng;
 
-use crate::basefold::CircleP256Profile;
+use crate::basefold::{BatchRate, CircleP256Profile};
 use crate::field::{PrimeField, Scalar};
 use crate::fp256::{Fp256, Fp256Ext2, P256_ORDER_N, limbs_ge};
 use crate::linked::{SidecarLinkedCommitted, SidecarLinkedPhase2, SidecarLinkedProof};
@@ -227,9 +227,14 @@ pub fn public_bits(qx: &[u8; 32], qy: &[u8; 32], e: &[u8; 32]) -> Vec<bool> {
     crate::mac_link::shared_bits(qx, qy, e).to_vec()
 }
 
-/// A standalone prover for `n` P-256 signatures at `profile`.
-pub fn batch<S: Scalar<Base = Fp256>>(n: usize, profile: CircleP256Profile) -> Result<Sidecar<Fp256>, SidecarError> {
-    Sidecar::new::<S>(P256_QCIR, n, profile)
+/// A standalone prover for `n` P-256 signatures at `profile`, its opening at `rate`: the proof's
+/// [`crate::Destination`] or, to measure, a [`BatchRate`].
+pub fn batch<S: Scalar<Base = Fp256>>(
+    n: usize,
+    profile: CircleP256Profile,
+    rate: impl Into<BatchRate>,
+) -> Result<Sidecar<Fp256>, SidecarError> {
+    Sidecar::new::<S>(P256_QCIR, n, profile, rate)
 }
 
 /// A standalone proof of one signature, at either profile.
@@ -537,7 +542,7 @@ mod tests {
 
     fn standalone<S: Scalar<Base = Fp256>>(profile: CircleP256Profile) {
         let (qx, qy, e, r, s) = rfc6979();
-        let sc = batch::<S>(2, profile).unwrap();
+        let sc = batch::<S>(2, profile, crate::Destination::Offchain).unwrap();
         assert_eq!((sc.circuit.in_size, sc.circuit.pub_bits.len()), (IN_SIZE, PUBLIC_BITS));
         assert_eq!((sc.circuit.link_start, sc.circuit.link_count), (1, PUBLIC_BITS));
         let (pq, pk) = (witness(&qx, &qy, &e, &r, &s).unwrap(), parse_witnesses(PASSKEY_WIT).unwrap().remove(0));

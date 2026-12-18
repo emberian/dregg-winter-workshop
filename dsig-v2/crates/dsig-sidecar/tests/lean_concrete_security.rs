@@ -3,7 +3,7 @@
 //! `lean/Dsig/Crypto/EcfftSchedules.lean` (the multi-round batch schedules), so the Rust parameters
 //! are the inputs of the Lean `[BCIKS20]` / `[CDHZ25]` soundness theorems.
 
-use dsig_sidecar::{BatchRate, CircleBaseFoldParams, CircleP256Profile};
+use dsig_sidecar::{BatchRate, CircleBaseFoldParams, CircleP256Profile, Destination};
 
 const LEAN_SRC: &str = include_str!("../../../lean/Dsig/Crypto/CircleP256.lean");
 const LEAN_ECFFT_SRC: &str = include_str!("../../../lean/Dsig/Crypto/EcfftSchedules.lean");
@@ -98,51 +98,56 @@ fn deployed_params_match_lean_guard_msgs_verbatim() {
     );
 }
 
-/// The batch constructor at the largest size against the Lean batch schedules: rate, fibers,
-/// queries, list size, and the multi-round schedule with its count of later rounds.
+/// The batch constructor against the Lean batch schedules at both destinations: rate, fibers,
+/// queries, list size, and the multi-round schedule with its count of later rounds; the sizes each
+/// admits; and the size P-256's one-signature sidecar lays out at.
 #[test]
 fn batch_deployed_params_match_lean_ecfft_schedules() {
     use CircleP256Profile::{Everyday80, Standard128};
+    use Destination::{Chain, Offchain};
     let lean_lines = all_guard_lines(LEAN_ECFFT_SRC);
-    let expected = [
-        expected_line("ecfft25519-batch-everyday80", CircleBaseFoldParams::batch(Everyday80, 22)),
-        expected_line("ecfft25519-batch-standard128", CircleBaseFoldParams::batch(Standard128, 22)),
-        expected_line("ecfft-bls381-batch-everyday80", CircleBaseFoldParams::batch(Everyday80, 22)),
-        expected_line("ecfft-bls381-batch-standard128", CircleBaseFoldParams::batch(Standard128, 22)),
-        expected_line("circle-p256-batch-everyday80", CircleBaseFoldParams::batch(Everyday80, 12)),
-        expected_line("circle-p256-batch-standard128", CircleBaseFoldParams::batch(Standard128, 13)),
-        // `rateSchedules`: the BLS12-381 batch at `log_deg = 22` and each rate.
-        expected_line("ecfft-bls381-batch-everyday80-rate2", CircleBaseFoldParams::batch_at(Everyday80, 22, BatchRate::Quarter)),
-        expected_line("ecfft-bls381-batch-standard128-rate2", CircleBaseFoldParams::batch_at(Standard128, 22, BatchRate::Quarter)),
-        expected_line("ecfft-bls381-batch-everyday80-rate3", CircleBaseFoldParams::batch_at(Everyday80, 22, BatchRate::Eighth)),
-        expected_line("ecfft-bls381-batch-standard128-rate3", CircleBaseFoldParams::batch_at(Standard128, 22, BatchRate::Eighth)),
-        expected_line("ecfft-bls381-batch-everyday80-rate4", CircleBaseFoldParams::batch_at(Everyday80, 22, BatchRate::Sixteenth)),
-        expected_line("ecfft-bls381-batch-standard128-rate4", CircleBaseFoldParams::batch_at(Standard128, 22, BatchRate::Sixteenth)),
-    ];
+    // `p256BatchLogDeg80`, `p256BatchLogDeg128`.
+    let p256_log_deg = |profile, dest| match (profile, dest) {
+        (Everyday80, Chain) => 12,
+        (Everyday80, Offchain) => 13,
+        (Standard128, Chain) => 13,
+        (Standard128, Offchain) => 14,
+    };
+    let mut expected = Vec::new();
+    // `batchSchedules`.
+    for (dest, code) in [(Chain, "chain"), (Offchain, "offchain")] {
+        for (family, log_deg) in [("ecfft25519", None), ("ecfft-bls381", None), ("circle-p256", Some(()))] {
+            for (profile, tier) in [(Everyday80, "everyday80"), (Standard128, "standard128")] {
+                let log_deg = if log_deg.is_some() { p256_log_deg(profile, dest) } else { 22 };
+                expected.push(expected_line(&format!("{family}-batch-{tier}-{code}"), CircleBaseFoldParams::batch(profile, log_deg, dest)));
+            }
+        }
+    }
+    // `rateSchedules`: the BLS12-381 batch at `log_deg = 22` and each rate.
+    for (rate, r) in [(BatchRate::Quarter, 2), (BatchRate::Eighth, 3), (BatchRate::Sixteenth, 4)] {
+        expected.push(expected_line(&format!("ecfft-bls381-batch-everyday80-rate{r}"), CircleBaseFoldParams::batch_at(Everyday80, 22, rate)));
+        expected.push(expected_line(&format!("ecfft-bls381-batch-standard128-rate{r}"), CircleBaseFoldParams::batch_at(Standard128, 22, rate)));
+    }
     assert_eq!(lean_lines.len(), expected.len(), "descriptor line count mismatch");
     for (got, want) in lean_lines.iter().zip(expected.iter()) {
         assert_eq!(*got, want.as_str(), "batch Rust params drifted from the Lean schedules");
     }
-    // The sizes Lean checks (`batch_schedules_checked_every_size`) are the ones Rust admits.
-    for log_deg in 11..=22 {
-        assert!(CircleBaseFoldParams::batch(Everyday80, log_deg).validate().is_ok(), "{log_deg}");
-        assert_eq!(CircleBaseFoldParams::batch(Standard128, log_deg).validate().is_ok(), log_deg >= 12, "{log_deg}");
-    }
-    // And at the other rates (`rate_schedules_checked_every_size`, `rate_schedules_smallest_size`):
-    // `Everyday80` from 12, `Standard128` from 12 at `1/8` and 13 at `1/4`.
-    for log_deg in 11..=22 {
-        for rate in [BatchRate::Eighth, BatchRate::Quarter] {
-            assert_eq!(CircleBaseFoldParams::batch_at(Everyday80, log_deg, rate).validate().is_ok(), log_deg >= 12, "{log_deg}");
+    // The sizes Lean checks (`destination_batch_checked_every_size`, from `batchMinLogDeg80` /
+    // `batchMinLogDeg128`; `destination_batch_smallest_size`) are the ones Rust admits.
+    for log_deg in 10..=22 {
+        for (dest, min80, min128) in [(Chain, 11, 12), (Offchain, 12, 13)] {
+            assert_eq!(CircleBaseFoldParams::batch(Everyday80, log_deg, dest).validate().is_ok(), log_deg >= min80, "{log_deg}");
+            assert_eq!(CircleBaseFoldParams::batch(Standard128, log_deg, dest).validate().is_ok(), log_deg >= min128, "{log_deg}");
         }
-        assert_eq!(
-            CircleBaseFoldParams::batch_at(Standard128, log_deg, BatchRate::Eighth).validate().is_ok(),
-            log_deg >= 12,
-            "{log_deg}"
-        );
-        assert_eq!(
-            CircleBaseFoldParams::batch_at(Standard128, log_deg, BatchRate::Quarter).validate().is_ok(),
-            log_deg >= 13,
-            "{log_deg}"
-        );
+        // Rate `1/8` (`rate_schedules_checked_every_size`, `rate_schedules_smallest_size`): from 12.
+        assert_eq!(CircleBaseFoldParams::batch_at(Everyday80, log_deg, BatchRate::Eighth).validate().is_ok(), log_deg >= 12, "{log_deg}");
+        assert_eq!(CircleBaseFoldParams::batch_at(Standard128, log_deg, BatchRate::Eighth).validate().is_ok(), log_deg >= 12, "{log_deg}");
+    }
+    // P-256's one-signature sidecar lays out at the pinned size.
+    for dest in [Chain, Offchain] {
+        let e80 = dsig_sidecar::p256::batch::<dsig_sidecar::Fp256>(1, Everyday80, dest).unwrap();
+        assert_eq!(e80.params, CircleBaseFoldParams::batch(Everyday80, p256_log_deg(Everyday80, dest), dest), "{dest:?}");
+        let s128 = dsig_sidecar::p256::batch::<dsig_sidecar::Fp256Ext2>(1, Standard128, dest).unwrap();
+        assert_eq!(s128.params, CircleBaseFoldParams::batch(Standard128, p256_log_deg(Standard128, dest), dest), "{dest:?}");
     }
 }

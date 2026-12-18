@@ -207,7 +207,7 @@ fn basefold_commit_roofline() {
     let Some(svc) = service("basefold_roofline") else { return };
     let client = svc.client();
     let log_deg: usize = std::env::var("ROOFLINE_LOG_DEG").ok().and_then(|v| v.parse().ok()).unwrap_or(22);
-    let params = CircleBaseFoldParams::batch(CircleP256Profile::Everyday80, log_deg);
+    let params = CircleBaseFoldParams::batch(CircleP256Profile::Everyday80, log_deg, dsig_sidecar::Destination::Chain);
     let mut rng = XofRng::from_seed([0x11; 32]);
     let coeffs: Vec<Fp25519> = (0..1usize << log_deg).map(|_| <Fp25519 as PrimeField>::sample_rng(&mut rng)).collect();
     let n = 1usize << params.log_domain();
@@ -249,7 +249,7 @@ fn basefold_on_vulkan_has_the_host_proof() {
     let Some(svc) = service("basefold") else { return };
     let client = svc.client();
     for log_deg in 11..=15usize {
-        let params = CircleBaseFoldParams::batch(CircleP256Profile::Everyday80, log_deg);
+        let params = CircleBaseFoldParams::batch(CircleP256Profile::Everyday80, log_deg, dsig_sidecar::Destination::Chain);
         if params.validate().is_err() {
             continue;
         }
@@ -289,7 +289,7 @@ fn ed25519_batch_on_vulkan_has_the_cpu_proof_bytes() {
     let real = ed25519::parse_witnesses(&std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e} (scripts/emit-all dsig)"))).unwrap();
     let n: usize = std::env::var("ED25519_N").ok().and_then(|v| v.parse().ok()).unwrap_or(16);
     let copies: Vec<Vec<Fp25519>> = (0..n).map(|i| real[i % real.len()].clone()).collect();
-    let sc = ed25519::batch::<Fp25519>(n, CircleP256Profile::Everyday80).unwrap();
+    let sc = ed25519::batch::<Fp25519>(n, CircleP256Profile::Everyday80, dsig_sidecar::Destination::Offchain).unwrap();
     let prove = || {
         let mut rng = XofRng::from_seed([0x25; 32]);
         let t = Instant::now();
@@ -331,8 +331,8 @@ fn bls_certificate_on_vulkan_has_the_cpu_proof_bytes() {
     let read = |name: &str| std::fs::read(format!("{circuits}/{name}")).unwrap_or_else(|e| panic!("{name}: {e} (scripts/emit-all dsig)"));
     let n = 644;
     let profile = CircleP256Profile::Everyday80;
-    let epoch = BlsEpoch::new::<FpBls381>(n, profile).unwrap();
-    let cert = BlsCertificate::new::<FpBls381>(n, profile).unwrap();
+    let epoch = BlsEpoch::new::<FpBls381>(n, profile, dsig_sidecar::Destination::Offchain).unwrap();
+    let cert = BlsCertificate::new::<FpBls381>(n, profile, dsig_sidecar::Destination::Offchain).unwrap();
     let keys = parse_witnesses(&read("alpenglow_keys_1117.wit"), epoch.keys.circuit.in_size).unwrap();
     let cert_copies = parse_witnesses(&read("alpenglow_cert_482658308_notarize.wit"), cert.cert.circuit.in_size).unwrap();
     let pairing = parse_witnesses(&read("alpenglow_pairing_482658308_notarize.wit"), cert.pairing.circuit.in_size).unwrap().remove(0);
