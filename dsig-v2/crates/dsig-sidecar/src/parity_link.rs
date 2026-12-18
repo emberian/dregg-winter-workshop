@@ -26,10 +26,10 @@
 //! `p`, and both are below `p`, so over the integers (`parity_of_eq`, `link_bits_revealed`;
 //! `link_sound` composes the whole link). `Dsig.Sidecar.ParityLinkSound` proves that the claim
 //! [`claim`] forms, batched with the GKR's in the opening, is `link_sound`'s equation
-//! (`claim_hcheck`, `link_claim_sound`, with [`crate::sidecar::InputLayout`]'s regions in closed
-//! form), and for secp256k1 composes the opening and [`check_sums`] to `Secp256k1.Linked` over
-//! `GF(2^128)` (`secp256k1_link_sound_gf128`). The link reveals the sums, so it does not hide the
-//! linked bits; there is no mask.
+//! (`claim_hcheck`, `link_claim_sound`, with [`crate::sidecar::InputLayout`]'s regions as
+//! `Succinct.regions`, the `n` committed copies), and for secp256k1 composes the opening and
+//! [`check_sums`] to `Secp256k1.Linked` over `GF(2^128)` (`secp256k1_link_sound_gf128`). The link
+//! reveals the sums, so it does not hide the linked bits; there is no mask.
 
 use dsig_field::Transcript;
 use dsig_field::keccak::{DOMAIN_IDEAL_ORACLE, turboshake256};
@@ -221,10 +221,38 @@ fn cube_digits(val: usize, f: usize, bits: usize, op: impl Fn(usize) -> LiftOp) 
         .collect()
 }
 
-/// The weights `W(i) = Σ_c γ_c Ã(p(i))[c]` on `V_D` of one repetition: one block per region of
-/// the input layout, its linked slots in subcubes on the low digits, the copies `c < n` in
-/// subcubes on the copy digits, the region's index fixed above.
+/// Put `ops` before the first digit's ops (Lean `SuccinctChain.prefixD`); a list without digits
+/// takes only no ops.
+fn prefix(ds: &mut [Digit], mut ops: Vec<LiftOp>) {
+    let Some(d) = ds.first_mut() else {
+        assert!(ops.is_empty(), "ops on no digit");
+        return;
+    };
+    match d {
+        Digit::Free(z, o) => {
+            let mut z2 = ops.clone();
+            z2.append(z);
+            *z = z2;
+            ops.append(o);
+            *o = ops;
+        }
+        Digit::Fixed(_, f) => {
+            ops.append(f);
+            *f = ops;
+        }
+    }
+}
+
+/// The weights `W(i) = Σ_c γ_c Ã(p(i))[c]` on `V_D` of one repetition (Lean
+/// `SuccinctChain.chainBlock`, `chainBlock_weight`): one block per region of the input layout,
+/// which holds slots `lo .. lo + 2^e` of the committed copies `c0 .. c0 + 2^m`. Its linked slots
+/// are subcubes on the low `e` digits; its one high digit list is the `m` copy digits, all free,
+/// then the region's index fixed, with the ops of `c0`'s digits `m .. log_copies` prefixed to the
+/// first index digit and those of `lo`'s digits `e .. lb` to the first high digit: the ops of
+/// position `2^lb (c0 + c) + lo + u`'s digits, lowest first. The layout commits exactly the
+/// shape's `n` copies.
 pub fn chain_term<S: Scalar>(shape: &ParityShape, layout: &InputLayout, betas: &[u128], gamma: &[S]) -> ChainTerm<S> {
+    assert_eq!(layout.copies, shape.n, "the layout commits the linked copies");
     let lb = shape.log_block;
     let op = |d: usize| if d < 7 { LiftOp::Shift(d as u32) } else { LiftOp::Mul(betas[d - 6]) };
     let cols0 = columns(betas[0]);
@@ -248,30 +276,15 @@ pub fn chain_term<S: Scalar>(shape: &ParityShape, layout: &InputLayout, betas: &
             continue;
         }
         let low: Vec<Vec<Digit>> = dyadic(a - r.lo, b - r.lo).into_iter().map(|(v, f)| cube_digits(v, f, e, op)).collect();
-        let mid: Vec<LiftOp> = (e..lb).filter(|&d| (r.lo >> d) & 1 == 1).map(op).collect();
-        let above = e + lc;
+        let m = r.log_group;
+        let above = e + m;
         let base_hi = r.base >> above;
-        let high: Vec<Vec<Digit>> = dyadic(0, shape.n)
-            .into_iter()
-            .map(|(v, f)| {
-                let mut ds = cube_digits(v, f, lc, |t| op(lb + t));
-                ds.extend((0..layout.log_len - above).map(|t| Digit::Fixed((base_hi >> t) & 1 == 1, vec![])));
-                let prefix = |ops: &mut Vec<LiftOp>| {
-                    let mut v = mid.clone();
-                    v.append(ops);
-                    *ops = v;
-                };
-                match &mut ds[0] {
-                    Digit::Free(z, o) => {
-                        prefix(z);
-                        prefix(o);
-                    }
-                    Digit::Fixed(_, ops) => prefix(ops),
-                }
-                ds
-            })
-            .collect();
-        blocks.push(ChainBlock { low, high });
+        let mut index: Vec<Digit> = (0..layout.log_len - above).map(|t| Digit::Fixed((base_hi >> t) & 1 == 1, vec![])).collect();
+        prefix(&mut index, (m..lc).filter(|&t| (r.c0 >> t) & 1 == 1).map(|t| op(lb + t)).collect());
+        let mut high = cube_digits(0, m, m, |t| op(lb + t));
+        high.extend(index);
+        prefix(&mut high, (e..lb).filter(|&d| (r.lo >> d) & 1 == 1).map(op).collect());
+        blocks.push(ChainBlock { low, high: vec![high] });
     }
     ChainTerm { row, blocks }
 }
@@ -364,13 +377,19 @@ mod tests {
     }
 
     /// The chain term's materialized weights against the lift computed position by position, and
-    /// its fold against folding the materialized weights, on a small layout.
+    /// its fold against folding the materialized weights, on small layouts of `n` committed copies
+    /// (`n` not a power of two, so the copies fall in groups of several sizes).
     fn chain_matches<S: Scalar<Base = FpSecp256k1>>() {
+        // (in_size, log_block, log_copies, n, log_len, link_start, link_count)
+        for (in_size, lb, lc, n, l, ls, lcount) in
+            [(300, 9, 2, 3, 13, 5, 265), (300, 9, 3, 7, 13, 0, 300), (77, 7, 3, 5, 10, 1, 70), (100, 7, 4, 11, 11, 3, 97)]
+        {
+            chain_matches_on::<S>(InputLayout::new(in_size, lb, lc, n, l).unwrap(), ParityShape::new(CircleP256Profile::Everyday80, lb, lc, n, ls, lcount).unwrap());
+        }
+    }
+
+    fn chain_matches_on<S: Scalar<Base = FpSecp256k1>>(layout: InputLayout, shape: ParityShape) {
         let mut rng = XofRng::from_seed([0x52; 32]);
-        // 3 copies of a 300-slot circuit (log_block 9, 4 copy blocks), linked slots 5 .. 270.
-        let layout = InputLayout::new(300, 9, 2, 13).unwrap();
-        let profile = CircleP256Profile::Everyday80;
-        let shape = ParityShape::new(profile, 9, 2, 3, 5, 265).unwrap();
         let betas = challenges(b"chain", 1, shape.k);
         let gamma: Vec<S> = (0..128).map(|_| S::sample_rng(&mut rng)).collect();
         let term = chain_term(&shape, &layout, &betas[0], &gamma);
@@ -393,30 +412,13 @@ mod tests {
             }
         }
         assert_eq!(w, want);
-        for big_m in [0usize, 3, 9, 11, layout.log_len - 3, layout.log_len] {
+        for big_m in [0usize, 3, 9, 11, layout.log_len - 3, layout.log_len].into_iter().filter(|&m| m <= layout.log_len) {
             let rs: Vec<S> = (0..big_m).map(|_| S::sample_rng(&mut rng)).collect();
             let mut dense = w.clone();
             for &r in &rs {
                 fold_scalar_in_place(&mut dense, r);
             }
             assert_eq!(form.fold_eval(&rs), dense, "M = {big_m}");
-        }
-    }
-
-    /// `InputLayout::new`'s regions are the closed form `Dsig.Sidecar.ParityLinkSound.regions`
-    /// states: bit `e` of `in_size` holds slots from `in_size >> (e + 1) << (e + 1)` at base
-    /// `2^log_len - (in_size >> e) << (e + log_copies)`, largest first.
-    #[test]
-    fn input_layout_regions_are_the_lean_closed_form() {
-        for (in_size, lb, lc, l) in [(300, 9, 2, 13), (1943, 11, 9, 22), (769, 10, 0, 12), (1, 0, 3, 5), (1024, 10, 1, 12)] {
-            let layout = InputLayout::new(in_size, lb, lc, l).unwrap();
-            let want: Vec<(usize, usize, usize)> = (0..=lb)
-                .rev()
-                .filter(|&e| (in_size >> e) & 1 == 1)
-                .map(|e| (in_size >> (e + 1) << (e + 1), e, (1usize << l) - ((in_size >> e) << (e + lc))))
-                .collect();
-            let got: Vec<(usize, usize, usize)> = layout.regions.iter().map(|r| (r.lo, r.log_size, r.base)).collect();
-            assert_eq!(got, want, "in_size {in_size}");
         }
     }
 
