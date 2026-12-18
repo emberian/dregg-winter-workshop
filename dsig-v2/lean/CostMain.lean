@@ -4,6 +4,7 @@ import Dsig.Cost.Profile
 import Dsig.Cost.LevelRates
 import Dsig.Cost.FieldWidth
 import Dsig.ConcreteSecurity.CommonRows
+import Dsig.Cost.Join
 
 /-!
 `cost-model`: the Lean cost model of the proof system, run compiled.
@@ -26,6 +27,9 @@ import Dsig.ConcreteSecurity.CommonRows
   192, 256 and 320 bits the least query count meeting the tier or the term that rules it out, with
   the bytes at that symbol width (`Dsig.Cost.FieldWidth`); the largest numerator a term outside the
   opening may have per tier and width, and those terms' numerators.
+* `cost-model join`: the bits of a receipt that joins several proofs, by public inputs, by a claim
+  that crosses proofs with and without terminal checks and seals, by the naive union and by a
+  recursion tree, at Classical128 and Everyday80 (`Dsig.Cost.Join`).
 * `cost-model profile-grind from to`: chain rows of `everyday80` and `common128` at most 16, 24 and
   30 grinding bits, on a 12-core prover and on a single-thread one.
 * `cost-model profile-rows-write from to`: writes the `common128` rows, transparent and hiding,
@@ -512,6 +516,9 @@ def main (args : List String) : IO UInt32 := do
   | ["profile", a, b] => profileCmd a.toNat! b.toNat!
   | ["field-width", a, b] => fieldWidthCmd a.toNat! b.toNat!
   | ["profile-grind", a, b] => profileGrindCmd a.toNat! b.toNat!
+  | ["join"] => do
+    for l in Dsig.Cost.Join.table do IO.println l
+    return 0
   | ["profile-rows-write", a, b] => profileRowsWriteCmd a.toNat! b.toNat!
   | ["everyday-rows-write", a, b] => everydayRowsWriteCmd a.toNat! b.toNat!
   | ["plan-table-write"] => planTableWriteCmd
@@ -525,4 +532,4 @@ def main (args : List String) : IO UInt32 := do
     for l in PlanTable.shapeLines a.toNat! b.toNat! do IO.println l
     return 0
   | "best" :: a :: b :: t :: rate :: pows => bestCmd a.toNat! b.toNat! (parseTarget t) rate.toNat! (pows.map String.toNat!)
-  | _ => IO.eprintln "usage: cost-model rows | plan-table-write | plan-table-shapes from to | plan-table-exact | hiding [from to] | hiding-rows from to | levels [from to] | levels-best from to | profile from to | hiding-rows-write | best from to c|q rate pow..."; return 2
+  | _ => IO.eprintln "usage: cost-model rows | join | plan-table-write | plan-table-shapes from to | plan-table-exact | hiding [from to] | hiding-rows from to | levels [from to] | levels-best from to | profile from to | hiding-rows-write | best from to c|q rate pow..."; return 2
