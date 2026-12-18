@@ -886,6 +886,9 @@ pub(crate) struct Engine {
     cmd: VkCommandBuffer,
     fence: VkFence,
     query_pool: VkQueryPool,
+    /// `DSIG_VK_PROF`: device milliseconds and dispatches per `(kernel, mode)` (the first push
+    /// word), from a timestamp before and after each dispatch, printed when the engine drops.
+    prof: Option<core::cell::RefCell<std::collections::BTreeMap<(usize, u32), (u64, f64)>>>,
     pool: core::cell::RefCell<BufferPool>,
     staging: core::cell::RefCell<Staging>,
     ring: core::cell::RefCell<Ring>,
@@ -946,7 +949,16 @@ fn loader_candidates() -> Result<(Vec<std::ffi::CString>, bool), VulkanError> {
     Ok((out, false))
 }
 
+/// Dispatches a job times one by one under `DSIG_VK_PROF` (two timestamps each).
+const PROF_DISPATCHES: u32 = 1024;
+
 impl Engine {
+    /// Timestamp queries a job may write: the kernel timer's two, and two a dispatch under
+    /// `DSIG_VK_PROF`.
+    fn query_count(&self) -> u32 {
+        if self.prof.is_some() { 2 + 2 * PROF_DISPATCHES } else { 2 }
+    }
+
     /// Load the Vulkan loader, pick a hardware GPU with `shaderInt64` and a compute queue, and
     /// build every kernel pipeline in `spirv`.
     pub(crate) fn open(spirv: &[KernelSpec<'_>]) -> Result<Self, VulkanError> {
@@ -1376,6 +1388,7 @@ impl Engine {
             cmd: null_mut(),
             fence: 0,
             query_pool: 0,
+            prof: std::env::var_os("DSIG_VK_PROF").map(|_| core::cell::RefCell::new(std::collections::BTreeMap::new())),
             pool: core::cell::RefCell::new(BufferPool { free: Vec::new(), free_bytes: 0 }),
             staging: core::cell::RefCell::new(Staging { buffer: 0, memory: 0, size: 0, mapped: null_mut(), dirty: 0 }),
             ring: core::cell::RefCell::new(Ring::EMPTY),
@@ -1514,7 +1527,7 @@ impl Engine {
                 p_next: null(),
                 flags: 0,
                 query_type: VK_QUERY_TYPE_TIMESTAMP,
-                query_count: 2,
+                query_count: self.query_count(),
                 pipeline_statistics: 0,
             };
             check("vkCreateQueryPool", unsafe { (fns.create_query_pool)(d, &qpci, null(), &mut self.query_pool) })?;
@@ -1985,8 +1998,10 @@ impl Engine {
             };
             check("vkBeginCommandBuffer", (f.begin_command_buffer)(cmd, &bi))?;
             if self.query_pool != 0 {
-                (f.cmd_reset_query_pool)(cmd, self.query_pool, 0, 2);
+                (f.cmd_reset_query_pool)(cmd, self.query_pool, 0, self.query_count());
             }
+            let profiling = self.prof.is_some() && self.query_pool != 0;
+            let mut profiled: Vec<(usize, u32)> = Vec::new();
             let barrier = VkMemoryBarrier {
                 s_type: VK_STRUCTURE_TYPE_MEMORY_BARRIER,
                 p_next: null(),
@@ -2086,8 +2101,16 @@ impl Engine {
                         (f.cmd_bind_pipeline)(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline);
                         (f.cmd_bind_descriptor_sets)(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p.layout, 0, 1, &set, 0, null());
                         (f.cmd_push_constants)(cmd, p.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, PUSH_BYTES as u32, push.as_ptr().cast());
+                        let prof_at = (profiling && *groups > 0 && profiled.len() < PROF_DISPATCHES as usize).then(|| 2 + 2 * profiled.len() as u32);
+                        if let Some(q) = prof_at {
+                            (f.cmd_write_timestamp)(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, self.query_pool, q);
+                        }
                         if *groups > 0 {
                             (f.cmd_dispatch)(cmd, *groups, 1, 1);
+                        }
+                        if let Some(q) = prof_at {
+                            (f.cmd_write_timestamp)(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, self.query_pool, q + 1);
+                            profiled.push((*kernel, u32::from_le_bytes([push[0], push[1], push[2], push[3]])));
                         }
                     }
                     Op::TimestampBegin => {
@@ -2131,6 +2154,28 @@ impl Engine {
                 check("vkGetQueryPoolResults", rc)?;
                 kernel_ns = Some(ts[1].wrapping_sub(ts[0]) as f64 * period);
             }
+            if let (Some(prof), Some(period)) = (&self.prof, self.info.timestamp_period_ns)
+                && !profiled.is_empty()
+            {
+                let mut ts = vec![0u64; 2 * profiled.len()];
+                let rc = (f.get_query_pool_results)(
+                    d,
+                    self.query_pool,
+                    2,
+                    ts.len() as u32,
+                    ts.len() * 8,
+                    ts.as_mut_ptr().cast(),
+                    8,
+                    VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT,
+                );
+                check("vkGetQueryPoolResults", rc)?;
+                let mut m = prof.borrow_mut();
+                for (i, key) in profiled.iter().enumerate() {
+                    let e = m.entry(*key).or_insert((0, 0.0));
+                    e.0 += 1;
+                    e.1 += ts[2 * i + 1].wrapping_sub(ts[2 * i]) as f64 * period / 1e6;
+                }
+            }
             let out = {
                 let borrowed: Vec<&[u8]> = downloads_at
                     .iter()
@@ -2147,6 +2192,16 @@ impl Engine {
 
 impl Drop for Engine {
     fn drop(&mut self) {
+        if let Some(prof) = &self.prof {
+            let m = prof.borrow();
+            let total: f64 = m.values().map(|v| v.1).sum();
+            eprintln!("[vk-prof] {} on {}: {total:.3} ms in {} dispatches", m.len(), self.info.name, m.values().map(|v| v.0).sum::<u64>());
+            let mut rows: Vec<_> = m.iter().collect();
+            rows.sort_by(|a, b| b.1.1.total_cmp(&a.1.1));
+            for ((k, mode), (n, ms)) in rows {
+                eprintln!("[vk-prof] kernel {k:>3} mode {mode:>3}  {n:>7} dispatches  {ms:>10.3} ms");
+            }
+        }
         // SAFETY: handles are destroyed once, children before parents, after the device is idle.
         unsafe {
             let d = self.device;
