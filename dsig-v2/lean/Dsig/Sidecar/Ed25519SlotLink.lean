@@ -8,7 +8,8 @@ The slot batch (`Dsig.Sidecar.Ed25519Slot`) takes the values of its copies' link
 hypotheses: each signature copy's `R_enc | k` bits (slots `1 .. 1024`) and each key copy's `A_enc`
 bits (slots `1 .. 512`). Both proofs open the parity link's claim on their committed vector
 (`ParityLinkSound.link_claim_sound`), which ties the linked slots of `n` stacked copies to the
-binary side's bits. `copy_link_sound` is that theorem for any stacked circuit over
+binary side's bits. The committed vector holds only those `n` copies (`Succinct.regions`: regions
+of `2^e` slots times `2^m` copies, `inSize · n < 2^L` slots); `CopyPlaced` reads them there. `copy_link_sound` is that theorem for any stacked circuit over
 `GF(2^255 - 19)` whose linked slots hold bits; `sig_link_sound` and `key_link_sound` are its two
 instances, and `ed25519_slot_verifyStrict_linked` composes them with `ed25519_slot_verifyStrict`:
 the hypotheses left are the binary side's (its integers are the signatures' bytes, its key rows are
@@ -44,10 +45,12 @@ def linkBitOf (lb n ls le : Nat) (bits : Nat → Nat → Bool) (q : Nat) : Nat :
   if q / 2 ^ lb < n ∧ ls ≤ q % 2 ^ lb ∧ q % 2 ^ lb < le then (bits (q / 2 ^ lb) (q % 2 ^ lb)).toNat else 0
 
 /-- `V_D` holds copy `c`'s slot `s` (`ls ≤ s < le`) at the committed index of
-`InputLayout::slot(c, s)` (the GKR reads its input layer through the same layout). -/
+`InputLayout::slot(c, s)`: in region `ρ` of the layout of the `n` committed copies
+(`Succinct.regions`), copy `c0 + cc`'s slot `lo + u` at `base + u + 2^e cc`. The GKR reads its
+input layer through the same layout (`Succinct.input_claim`). -/
 def CopyPlaced (c : QCircuit p) (isz lb lc L n ls le : Nat) (V input : Nat → Fin p) : Prop :=
-  ∀ ρ ∈ regions isz lb lc L, ∀ cc u, cc < n → u < 2 ^ ρ.e → ls ≤ ρ.lo + u → ρ.lo + u < le →
-    V (ρ.base + u + 2 ^ ρ.e * cc) = sblock c c.lgStride cc input (ρ.lo + u)
+  ∀ ρ ∈ regions isz lb n lc L, ∀ cc u, cc < 2 ^ ρ.m → u < 2 ^ ρ.e → ls ≤ ρ.lo + u → ρ.lo + u < le →
+    V (ρ.base + u + 2 ^ ρ.e * cc) = sblock c c.lgStride (ρ.c0 + cc) input (ρ.lo + u)
 
 variable {G : Type} [Lean.Grind.Field G] [DecidableEq G] [Lean.Grind.IsCharP G 2] (R : BitRep G)
 
@@ -82,7 +85,7 @@ through which the GKR reads `V_D`; `hin`, `hfit`, `hn`, `hle` the shape (`Parity
 `linkBitOf lb n ls le bits`. -/
 theorem copy_link_sound (univ : List G) (hnd : univ.Nodup) (univK : List (Fin p)) (hndK : univK.Nodup)
     (c : QCircuit p) (isz lb lc L n Rn ls le : Nat) (hk7 : 7 ≤ lb + lc)
-    (hk17 : lb + lc ≤ 24) (hin : isz ≤ 2 ^ lb) (hfit : isz * 2 ^ lc < 2 ^ L) (hn : n ≤ 2 ^ lc)
+    (hk17 : lb + lc ≤ 24) (hin : isz ≤ 2 ^ lb) (hfit : isz * n < 2 ^ L) (hn : n ≤ 2 ^ lc)
     (hle : le ≤ isz)
     (A : List (List G)) (hA : A ∈ prodN (prodN univ (lb + lc - 7 + 1)) Rn)
     (γ : List (Fin p)) (hγ : γ ∈ prodN univK (128 * Rn)) (γ' : Fin p) (hγ' : γ' ∈ univK)
@@ -106,11 +109,14 @@ theorem copy_link_sound (univ : List G) (hnd : univ.Nodup) (univK : List (Fin p)
       Nat.mod_eq_of_lt hs]⟩
   have hVx : Placed isz lb lc L n ls le V (slotBitOf c lb n ls le input) := by
     intro ρ hρ cc u hc hu h1 h2
+    obtain ⟨-, -, -, -, -, hc0n, -⟩ := regions_ok
+      (by rw [Nat.pow_succ]; have := Nat.two_pow_pos lb; omega)
+      (by rw [Nat.pow_succ]; have := Nat.two_pow_pos lc; omega) hfit hρ
     have hs : ρ.lo + u < 2 ^ lb := Nat.lt_of_lt_of_le h2 (Nat.le_trans hle hin)
-    obtain ⟨hd, hm⟩ := hpos cc (ρ.lo + u) hs
+    obtain ⟨hd, hm⟩ := hpos (ρ.c0 + cc) (ρ.lo + u) hs
     rw [hV ρ hρ cc u hc hu h1 h2]
     unfold slotBitOf
-    rw [hd, hm, ite_eq_left ⟨hc, h1, h2⟩, natCast_val]
+    rw [hd, hm, ite_eq_left ⟨by omega, h1, h2⟩, natCast_val]
   have hx0 : ∀ q, ¬ LinkedPos lb n ls le q → slotBitOf c lb n ls le input q = 0 := by
     intro q hq
     unfold slotBitOf
@@ -202,7 +208,7 @@ theorem linked_slot_bits {lam : Nat} {link : Nat × Nat} {pub : List Nat} {extra
 linked slots `1 .. 1024`. Hypotheses and events as in `copy_link_sound`. -/
 theorem sig_link_sound (lam : Nat) (hl : lam ≤ 128) (univ : List G) (hnd : univ.Nodup)
     (univK : List (Fin p)) (hndK : univK.Nodup) (lc L Ns Rn : Nat) (hlc : lc ≤ 13)
-    (hfit : Ed25519Sig.inSize lam * 2 ^ lc < 2 ^ L) (hNs : 0 < Ns) (hn : Ns ≤ 2 ^ lc)
+    (hfit : Ed25519Sig.inSize lam * Ns < 2 ^ L) (hNs : 0 < Ns) (hn : Ns ≤ 2 ^ lc)
     (A : List (List G)) (hA : A ∈ prodN (prodN univ (11 + lc - 7 + 1)) Rn)
     (γ : List (Fin p)) (hγ : γ ∈ prodN univK (128 * Rn)) (γ' : Fin p) (hγ' : γ' ∈ univK)
     {inS : Nat → Fin p}
@@ -235,7 +241,7 @@ theorem sig_link_sound (lam : Nat) (hl : lam ≤ 128) (univ : List G) (hnd : uni
 slots `1 .. 512`. Hypotheses and events as in `copy_link_sound`. -/
 theorem key_link_sound (univ : List G) (hnd : univ.Nodup)
     (univK : List (Fin p)) (hndK : univK.Nodup) (lc L Nk Rn : Nat) (hlc : lc ≤ 12)
-    (hfit : (Ed25519Sig.inSize 254 + 688) * 2 ^ lc < 2 ^ L) (hNk : 0 < Nk) (hn : Nk ≤ 2 ^ lc)
+    (hfit : (Ed25519Sig.inSize 254 + 688) * Nk < 2 ^ L) (hNk : 0 < Nk) (hn : Nk ≤ 2 ^ lc)
     (A : List (List G)) (hA : A ∈ prodN (prodN univ (12 + lc - 7 + 1)) Rn)
     (γ : List (Fin p)) (hγ : γ ∈ prodN univK (128 * Rn)) (γ' : Fin p) (hγ' : γ' ∈ univK)
     {inK : Nat → Fin p}

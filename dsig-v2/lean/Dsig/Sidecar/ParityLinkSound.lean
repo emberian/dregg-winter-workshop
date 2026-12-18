@@ -20,11 +20,12 @@ that the claim the verifier checks is `hcheck`, and composes the link from the o
 `linked.rs` adds it to the GKR's claim under a fresh `γ'`: the opening proves
 `⟨w_G + γ' W, V_D⟩ = c_G + γ' Σ_m γ_m S_m`.
 
-* `regions`: `InputLayout::new`'s regions (one per set bit `e ≤ lb` of the input size, slots
-  `lo .. lo + 2^e` from the sum of the larger digits, stacked down from `2^L`); `region_ok` gives
-  the alignment `chainBlock_weight` asks for, and `regions_cover` that the regions' slots are
-  `0 .. inSize` once each.
-* `block_sum`: one region's block against `V_D` is the sum, over copies `c < n` and the region's
+* The regions are `Succinct.regions inSize lb n lc L`, `InputLayout::new`'s: `V_D` holds only the
+  `n` committed copies, slots `lo .. lo + 2^e` of copies `c0 .. c0 + 2^m` per region (one per
+  binary digit `2^e` of the input size times binary digit `2^m` of `n`). `Succinct.regions_ok`
+  gives the alignment `chainBlock_weight` asks for, and `Succinct.regions_cover` that the regions
+  hold every copy `c < n`'s slots `0 .. inSize` once.
+* `block_sum`: one region's block against `V_D` is the sum, over its copies `c0 + c` and its
   linked slots, of the lift's weight times the committed slot (`chainBlock_weight`,
   `chainBlock_outside`).
 * `rep_sum`: one repetition's chain term against `V_D` is `Σ_c γ_c primeSum_c(x)` when `V_D` holds
@@ -47,15 +48,14 @@ that the claim the verifier checks is `hcheck`, and composes the link from the o
 
 ## What the Rust computes and this module states
 
-* `regions` is the closed form of `InputLayout::new`'s loop: the region of bit `e` starts at
-  `inSize / 2^(e+1) · 2^(e+1)` (the larger digits) and its base is `2^L - inSize / 2^e · 2^(e+lc)`
-  (the regions of the digits `≥ e`, stacked down). The Rust lists them largest first, as
-  `regions` does; the claim sums over them.
+* `Succinct.regions` is the closed form of `InputLayout::new`: the cells of the digits of the
+  input size and of `n`, larger first (a stable sort), stacked down from `2^L`; `sidecar.rs`'s
+  tests compare the Rust's regions with it.
 * `chainBlock` (`Dsig.Sidecar.SuccinctChain`) is `chain_term`'s block, with `dyadic` and
   `cubeDigits` transcribed from `parity_link::dyadic` and `cube_digits`; a region with no linked
   slot gets an empty low list and weighs `0`, where the Rust skips it. This correspondence is by
   reading; `parity_link`'s test `chain_term_materializes_the_lift_and_folds_in_closed_form`
-  compares the Rust's weights with the lift position by position.
+  compares the Rust's weights with the lift position by position on a layout of `n = 3` copies.
 * The verifier evaluates `W` only through `LinearForm::fold_eval` (`ChainTerm::fold_into`), whose
   two branches are `SuccinctChain.foldAll_block_ge` and `foldAll_block_lt`. The prover's
   `ChainTerm::materialize_into` computes the same weights with its shift-digit shortcut; that
@@ -87,79 +87,6 @@ theorem fsum_eq_lsum (f : Nat → F) : ∀ n, fsum n f = lsum (List.range n) f
 
 end sums
 
-/-! ## `InputLayout`'s regions -/
-
-/-- A region of `InputLayout` (`sidecar.rs`, `Region`): slots `lo .. lo + 2^e` of every copy, copy
-`c`'s slot `lo + u` at committed index `base + u + 2^e c`. -/
-structure Region where
-  lo : Nat
-  e : Nat
-  base : Nat
-
-/-- **`InputLayout::new(inSize, lb, lc, L)`'s regions**, largest first: one per set bit `e ≤ lb`
-of `inSize`, its slots after those of the larger digits, its base below theirs. -/
-def regions (inSize lb lc L : Nat) : List Region :=
-  ((List.range (lb + 1)).reverse.filter fun e => inSize.testBit e).map fun e =>
-    ⟨inSize / 2 ^ (e + 1) * 2 ^ (e + 1), e, 2 ^ L - inSize / 2 ^ e * 2 ^ (e + lc)⟩
-
-/-- **Every region is aligned** as `chainBlock_weight` asks, when the regions lie above slot `0`
-of `2^L` (`inSize 2^lc < 2^L`; `InputLayout::new` checks `≤`, and `Sidecar::build` puts the pads
-and masks below the regions). -/
-theorem region_ok {inSize lb lc L : Nat} (hfit : inSize * 2 ^ lc < 2 ^ L)
-    {ρ : Region} (hρ : ρ ∈ regions inSize lb lc L) :
-    ρ.e ≤ lb ∧ ρ.lo % 2 ^ ρ.e = 0 ∧ ρ.lo + 2 ^ ρ.e ≤ inSize ∧ ρ.base % 2 ^ (ρ.e + lc) = 0 ∧
-      ρ.base < 2 ^ L ∧ ρ.e + lc < L := by
-  obtain ⟨e, he, hb, rfl⟩ : ∃ e, e < lb + 1 ∧ inSize.testBit e = true ∧
-      ρ = ⟨inSize / 2 ^ (e + 1) * 2 ^ (e + 1), e, 2 ^ L - inSize / 2 ^ e * 2 ^ (e + lc)⟩ := by
-    simp only [regions, List.mem_map, List.mem_filter, List.mem_reverse, List.mem_range] at hρ
-    obtain ⟨e, ⟨he, hb⟩, rfl⟩ := hρ
-    exact ⟨e, he, hb, rfl⟩
-  simp only
-  have hbit : inSize / 2 ^ e % 2 = 1 := by
-    rw [Nat.testBit_eq_decide_div_mod_eq] at hb
-    simpa using hb
-  generalize hQ : inSize / 2 ^ (e + 1) = Q
-  have hq : inSize / 2 ^ e = 2 * Q + 1 := by
-    rw [← hQ, Nat.pow_succ, ← Nat.div_div_eq_div_mul]
-    omega
-  have hE := Nat.two_pow_pos e
-  have hdm : inSize / 2 ^ e * 2 ^ e ≤ inSize := Nat.div_mul_le_self _ _
-  rw [hq] at hdm
-  have hlo : Q * 2 ^ (e + 1) = 2 * Q * 2 ^ e := by rw [Nat.pow_succ]; grind
-  have hlo2 : (2 * Q + 1) * 2 ^ e = 2 * Q * 2 ^ e + 2 ^ e := by grind
-  have hpow : 2 ^ (e + lc) = 2 ^ e * 2 ^ lc := Nat.pow_add 2 e lc
-  have hM : (2 * Q + 1) * 2 ^ (e + lc) ≤ inSize * 2 ^ lc := by
-    rw [hpow, ← Nat.mul_assoc]; exact Nat.mul_le_mul_right _ hdm
-  have hEi : 2 ^ e ≤ inSize := by
-    have : 2 ^ e ≤ (2 * Q + 1) * 2 ^ e := Nat.le_mul_of_pos_left _ (by omega)
-    omega
-  have hEL : 2 ^ (e + lc) < 2 ^ L := by
-    rw [hpow]
-    exact Nat.lt_of_le_of_lt (Nat.mul_le_mul_right _ hEi) hfit
-  have heL : e + lc < L := (Nat.pow_lt_pow_iff_right (by decide)).1 hEL
-  have h2L : 2 ^ L = 2 ^ (L - (e + lc)) * 2 ^ (e + lc) := by
-    rw [← Nat.pow_add, Nat.sub_add_cancel (Nat.le_of_lt heL)]
-  have hM1 : 2 ^ (e + lc) ≤ (2 * Q + 1) * 2 ^ (e + lc) := Nat.le_mul_of_pos_left _ (by omega)
-  refine ⟨by omega, ?_, ?_, ?_, ?_, heL⟩
-  · rw [hlo, Nat.mul_mod_left]
-  · omega
-  · rw [hq, h2L, ← Nat.sub_mul, Nat.mul_mod_left]
-  · rw [hq]
-    generalize (2 * Q + 1) * 2 ^ (e + lc) = X at hM hM1 ⊢
-    have := Nat.two_pow_pos (e + lc)
-    omega
-
-/-- **The regions hold slots `0 .. inSize` once each.** -/
-theorem regions_cover {F : Type} [Lean.Grind.CommRing F] (f : Nat → F) (inSize lb lc L : Nat)
-    (hin : inSize < 2 ^ (lb + 1)) :
-    lsum (regions inSize lb lc L) (fun ρ => lsum (List.range (2 ^ ρ.e)) fun u => f (ρ.lo + u)) =
-      lsum (List.range inSize) f := by
-  unfold regions
-  rw [lsum_map, lsum_filter, lsum_reverse]
-  have := digits_cover f (lb + 1) inSize 0 hin
-  simp only [Nat.zero_add] at this
-  exact this
-
 /-! ## One region's block against `V_D` -/
 
 section block
@@ -171,63 +98,53 @@ def liftW (β0 : G) (βs : List G) (γ : Nat → F) (p : Nat) : F :=
   lsum (List.range 128) fun c => γ c * ((R.lift β0 βs p c : Nat) : F)
 
 /-- **One region's block against `V_D`**: the sum over every committed index is the sum over the
-copies `c < n` and the region's linked slots `lo + u` of the lift's weight on position
-`2^lb c + lo + u` times the committed slot `base + u + 2^e c`. -/
-theorem block_sum (β0 : G) (βs : List G) (γ : Nat → F) (V : Nat → F) (L lb lc n ls le lo e base : Nat)
-    (hk : lb + lc = 7 + βs.length) (he : e ≤ lb) (hlo : lo % 2 ^ e = 0) (hlob : lo + 2 ^ e ≤ 2 ^ lb)
-    (hbase : base % 2 ^ (e + lc) = 0) (hbL : base < 2 ^ L) (hL : e + lc < L) (hn : n ≤ 2 ^ lc) :
+region's copies `c0 + c` (`c < 2^m`) and its linked slots `lo + u` of the lift's weight on position
+`2^lb (c0 + c) + lo + u` times the committed slot `base + u + 2^e c`. The hypotheses are the
+region's shape (`Succinct.regions_ok`) and the positions' width (`ParityShape::new`). -/
+theorem block_sum (β0 : G) (βs : List G) (γ : Nat → F) (V : Nat → F) (L lb lc ls le : Nat) (r : Region)
+    (hk : lb + lc = 7 + βs.length) (he : r.e ≤ lb) (hlo : r.lo % 2 ^ r.e = 0) (hlob : r.lo + 2 ^ r.e ≤ 2 ^ lb)
+    (hm : r.m ≤ lc) (hc0 : r.c0 % 2 ^ r.m = 0) (hc0n : r.c0 + 2 ^ r.m ≤ 2 ^ lc)
+    (hbase : r.base % 2 ^ (r.e + r.m) = 0) (hbL : r.base < 2 ^ L) (hL : r.e + r.m < L) :
     lsum (List.range (2 ^ L)) (fun i =>
-        blockVal (liftRow R β0 γ) (chainBlock R βs L lb lc n ls le lo e base) i * V i) =
-      lsum (List.range n) fun c => lsum (List.range (2 ^ e)) fun u =>
-        if ls ≤ lo + u ∧ lo + u < le then liftW R β0 βs γ (2 ^ lb * c + lo + u) * V (base + u + 2 ^ e * c)
+        blockVal (liftRow R β0 γ) (chainBlock R βs L lb lc ls le r) i * V i) =
+      lsum (List.range (2 ^ r.m)) fun c => lsum (List.range (2 ^ r.e)) fun u =>
+        if ls ≤ r.lo + u ∧ r.lo + u < le then
+          liftW R β0 βs γ (2 ^ lb * (r.c0 + c) + r.lo + u) * V (r.base + u + 2 ^ r.e * c)
         else 0 := by
-  let f : Nat → F := fun i => blockVal (liftRow R β0 γ) (chainBlock R βs L lb lc n ls le lo e base) i * V i
-  have hQ : base = 2 ^ (e + lc) * (base / 2 ^ (e + lc)) := (Nat.mul_div_cancel' (Nat.dvd_of_mod_eq_zero hbase)).symm
-  have hQL : base / 2 ^ (e + lc) < 2 ^ (L - (e + lc)) := by
+  let f : Nat → F := fun i => blockVal (liftRow R β0 γ) (chainBlock R βs L lb lc ls le r) i * V i
+  have hQ : r.base = 2 ^ (r.e + r.m) * (r.base / 2 ^ (r.e + r.m)) :=
+    (Nat.mul_div_cancel' (Nat.dvd_of_mod_eq_zero hbase)).symm
+  have hQL : r.base / 2 ^ (r.e + r.m) < 2 ^ (L - (r.e + r.m)) := by
     rw [Nat.div_lt_iff_lt_mul (Nat.two_pow_pos _), ← Nat.pow_add, Nat.sub_add_cancel (Nat.le_of_lt hL)]; exact hbL
-  have h2L : 2 ^ (e + lc) * 2 ^ (L - (e + lc)) = 2 ^ L := by rw [← Nat.pow_add, Nat.add_sub_cancel' (Nat.le_of_lt hL)]
-  have s1 := lsum_range_mul f (2 ^ (e + lc)) (2 ^ (L - (e + lc)))
+  have h2L : 2 ^ (r.e + r.m) * 2 ^ (L - (r.e + r.m)) = 2 ^ L := by
+    rw [← Nat.pow_add, Nat.add_sub_cancel' (Nat.le_of_lt hL)]
+  have s1 := lsum_range_mul f (2 ^ (r.e + r.m)) (2 ^ (L - (r.e + r.m)))
   rw [h2L] at s1
-  have s2 : ∀ q, q < 2 ^ (L - (e + lc)) →
-      lsum (List.range (2 ^ (e + lc))) (fun j => f (j + 2 ^ (e + lc) * q)) =
-        if q = base / 2 ^ (e + lc) then lsum (List.range (2 ^ (e + lc))) (fun j => f (j + base)) else 0 := by
+  have s2 : ∀ q, q < 2 ^ (L - (r.e + r.m)) →
+      lsum (List.range (2 ^ (r.e + r.m))) (fun j => f (j + 2 ^ (r.e + r.m) * q)) =
+        if q = r.base / 2 ^ (r.e + r.m) then lsum (List.range (2 ^ (r.e + r.m))) (fun j => f (j + r.base)) else 0 := by
     intro q _
-    by_cases hq : q = base / 2 ^ (e + lc)
+    by_cases hq : q = r.base / 2 ^ (r.e + r.m)
     · rw [ite_eq_left hq, hq, ← hQ]
     · rw [ite_eq_right hq]
       refine Eq.trans (lsum_congr _ (fun _ => (0 : F)) _ fun j hj => ?_) (lsum_zero _)
       have hj' := List.mem_range.1 hj
-      have hd : (j + 2 ^ (e + lc) * q) / 2 ^ (e + lc) = q := by
+      have hd : (j + 2 ^ (r.e + r.m) * q) / 2 ^ (r.e + r.m) = q := by
         rw [Nat.add_mul_div_left _ _ (Nat.two_pow_pos _), Nat.div_eq_of_lt hj', Nat.zero_add]
       show blockVal _ _ _ * _ = 0
-      rw [chainBlock_outside R β0 βs γ L lb lc n ls le lo e base _ hbL (Nat.le_of_lt hL) (by omega) (by rw [hd]; exact hq)]
+      rw [chainBlock_outside R β0 βs γ L lb lc ls le r _ hbL hL (by rw [hd]; exact hq)]
       grind
   rw [s1, lsum_congr _ _ _ fun q hq => s2 q (List.mem_range.1 hq), lsum_range_ite _ _ _, ite_eq_left hQL]
-  have s3 := lsum_range_mul (fun j => f (j + base)) (2 ^ e) (2 ^ lc)
+  have s3 := lsum_range_mul (fun j => f (j + r.base)) (2 ^ r.e) (2 ^ r.m)
   rw [← Nat.pow_add] at s3
   rw [s3]
-  have s4 : ∀ c, c < 2 ^ lc →
-      lsum (List.range (2 ^ e)) (fun u => f (u + 2 ^ e * c + base)) =
-        if c < n then lsum (List.range (2 ^ e)) (fun u =>
-          if ls ≤ lo + u ∧ lo + u < le then liftW R β0 βs γ (2 ^ lb * c + lo + u) * V (base + u + 2 ^ e * c)
-          else 0) else 0 := by
-    intro c hc
-    have hw : ∀ u, u < 2 ^ e → f (u + 2 ^ e * c + base) =
-        if c < n ∧ ls ≤ lo + u ∧ lo + u < le then
-          liftW R β0 βs γ (2 ^ lb * c + lo + u) * V (base + u + 2 ^ e * c) else 0 := by
-      intro u hu
-      show blockVal _ _ _ * _ = _
-      rw [show u + 2 ^ e * c + base = base + u + 2 ^ e * c by omega,
-        chainBlock_weight R β0 βs γ L lb lc n ls le lo e base u c hk he hlo hlob hbase hbL (Nat.le_of_lt hL)
-          (by omega) hn hu hc]
-      unfold liftW
-      split <;> grind
-    rw [lsum_congr _ _ _ fun u hu => hw u (List.mem_range.1 hu)]
-    by_cases hcn : c < n
-    · simp only [hcn, true_and, ↓reduceIte]
-    · simp only [hcn, false_and, ↓reduceIte]
-      exact lsum_zero _
-  rw [lsum_congr _ _ _ fun c hc => s4 c (List.mem_range.1 hc), lsum_range_lt _ _ _ hn]
+  refine lsum_congr _ _ _ fun c hc => lsum_congr _ _ _ fun u hu => ?_
+  show blockVal _ _ _ * _ = _
+  rw [show u + 2 ^ r.e * c + r.base = r.base + u + 2 ^ r.e * c by omega,
+    chainBlock_weight R β0 βs γ L lb lc ls le r u c hk he hlo hlob hm hc0 hc0n hbase hbL hL
+      (List.mem_range.1 hu) (List.mem_range.1 hc)]
+  unfold liftW
+  split <;> grind
 
 end block
 
@@ -240,48 +157,50 @@ variable {F : Type} [Lean.Grind.CommRing F] {G : Type} [Lean.Grind.Field G] (R :
 /-- Position `p = 2^lb c + s` is linked: copy `c < n`, slot `ls ≤ s < le`. -/
 def LinkedPos (lb n ls le p : Nat) : Prop := p / 2 ^ lb < n ∧ ls ≤ p % 2 ^ lb ∧ p % 2 ^ lb < le
 
-/-- `V_D` holds the bit `x p` at the committed slot of every linked position. -/
+/-- `V_D` holds the bit `x p` at the committed slot of every linked position: in region `r`, copy
+`c0 + c`'s slot `lo + u` at `base + u + 2^e c`. -/
 def Placed (inSize lb lc L n ls le : Nat) (V : Nat → F) (x : Nat → Nat) : Prop :=
-  ∀ ρ ∈ regions inSize lb lc L, ∀ c u, c < n → u < 2 ^ ρ.e → ls ≤ ρ.lo + u → ρ.lo + u < le →
-    V (ρ.base + u + 2 ^ ρ.e * c) = ((x (2 ^ lb * c + (ρ.lo + u)) : Nat) : F)
+  ∀ r ∈ regions inSize lb n lc L, ∀ c u, c < 2 ^ r.m → u < 2 ^ r.e → ls ≤ r.lo + u → r.lo + u < le →
+    V (r.base + u + 2 ^ r.e * c) = ((x (2 ^ lb * (r.c0 + c) + (r.lo + u)) : Nat) : F)
 
 /-- **One repetition's chain term against `V_D`.** If `V_D` holds `x` at the linked slots and `x`
 vanishes off them, the chain term of every region, against `V_D`, is `Σ_c γ_c primeSum_c(x)`. -/
 theorem rep_sum (β0 : G) (βs : List G) (γ : Nat → F) (V : Nat → F) (x : Nat → Nat)
     (inSize lb lc L n ls le : Nat) (hk : lb + lc = 7 + βs.length) (hin : inSize ≤ 2 ^ lb)
-    (hfit : inSize * 2 ^ lc < 2 ^ L) (hn : n ≤ 2 ^ lc) (hle : le ≤ inSize)
+    (hfit : inSize * n < 2 ^ L) (hn : n ≤ 2 ^ lc) (hle : le ≤ inSize)
     (hV : Placed inSize lb lc L n ls le V x) (hx0 : ∀ p, ¬ LinkedPos lb n ls le p → x p = 0) :
     lsum (List.range (2 ^ L)) (fun i => chainVal (liftRow R β0 γ)
-        ((regions inSize lb lc L).map fun ρ => chainBlock R βs L lb lc n ls le ρ.lo ρ.e ρ.base) i * V i) =
+        ((regions inSize lb n lc L).map fun r => chainBlock R βs L lb lc ls le r) i * V i) =
       lsum (List.range 128) fun c => γ c * ((R.primeSum β0 βs x c : Nat) : F) := by
+  have hin' : inSize < 2 ^ (lb + 1) := by rw [Nat.pow_succ]; have := Nat.two_pow_pos lb; omega
+  have hn' : n < 2 ^ (lc + 1) := by rw [Nat.pow_succ]; have := Nat.two_pow_pos lc; omega
   -- the blocks one by one
   have a1 : lsum (List.range (2 ^ L)) (fun i => chainVal (liftRow R β0 γ)
-        ((regions inSize lb lc L).map fun ρ => chainBlock R βs L lb lc n ls le ρ.lo ρ.e ρ.base) i * V i) =
-      lsum (regions inSize lb lc L) fun ρ => lsum (List.range (2 ^ L)) fun i =>
-        blockVal (liftRow R β0 γ) (chainBlock R βs L lb lc n ls le ρ.lo ρ.e ρ.base) i * V i := by
+        ((regions inSize lb n lc L).map fun r => chainBlock R βs L lb lc ls le r) i * V i) =
+      lsum (regions inSize lb n lc L) fun r => lsum (List.range (2 ^ L)) fun i =>
+        blockVal (liftRow R β0 γ) (chainBlock R βs L lb lc ls le r) i * V i := by
     simp only [chainVal, lsum_mul_right, lsum_map]
     exact lsum_comm _ _ _
   -- each block by `block_sum`, then the committed bits
   let h : Nat → Nat → F := fun c s =>
     if ls ≤ s ∧ s < le then liftW R β0 βs γ (2 ^ lb * c + s) * ((x (2 ^ lb * c + s) : Nat) : F) else 0
-  have a2 : ∀ ρ ∈ regions inSize lb lc L, lsum (List.range (2 ^ L)) (fun i =>
-        blockVal (liftRow R β0 γ) (chainBlock R βs L lb lc n ls le ρ.lo ρ.e ρ.base) i * V i) =
-      lsum (List.range n) fun c => lsum (List.range (2 ^ ρ.e)) fun u => h c (ρ.lo + u) := by
-    intro ρ hρ
-    obtain ⟨he, hlo, hlos, hbase, hbL, hL⟩ := region_ok hfit hρ
-    rw [block_sum R β0 βs γ V L lb lc n ls le ρ.lo ρ.e ρ.base hk he hlo (by omega) hbase hbL hL hn]
+  have a2 : ∀ r ∈ regions inSize lb n lc L, lsum (List.range (2 ^ L)) (fun i =>
+        blockVal (liftRow R β0 γ) (chainBlock R βs L lb lc ls le r) i * V i) =
+      lsum (List.range (2 ^ r.m)) fun c => lsum (List.range (2 ^ r.e)) fun u => h (r.c0 + c) (r.lo + u) := by
+    intro r hr
+    obtain ⟨he, hm, hlo, hlos, hc0, hc0n, hbase, hbL, hL⟩ := regions_ok hin' hn' hfit hr
+    rw [block_sum R β0 βs γ V L lb lc ls le r hk he hlo (by omega) hm hc0 (by omega) hbase
+      (by have := Nat.two_pow_pos (r.e + r.m); omega) hL]
     refine lsum_congr _ _ _ fun c hc => lsum_congr _ _ _ fun u hu => ?_
     simp only [h]
-    by_cases hP : ls ≤ ρ.lo + u ∧ ρ.lo + u < le
-    · rw [ite_eq_left hP, ite_eq_left hP, hV ρ hρ c u (List.mem_range.1 hc) (List.mem_range.1 hu) hP.1 hP.2,
+    by_cases hP : ls ≤ r.lo + u ∧ r.lo + u < le
+    · rw [ite_eq_left hP, ite_eq_left hP, hV r hr c u (List.mem_range.1 hc) (List.mem_range.1 hu) hP.1 hP.2,
         Nat.add_assoc]
     · rw [ite_eq_right hP, ite_eq_right hP]
-  rw [a1, lsum_congr _ _ _ a2, lsum_comm]
-  -- the regions cover the slots
-  have a3 : ∀ c, lsum (regions inSize lb lc L) (fun ρ => lsum (List.range (2 ^ ρ.e)) fun u => h c (ρ.lo + u)) =
-      lsum (List.range (2 ^ lb)) (h c) := by
+  -- the regions cover the copies' slots
+  rw [a1, lsum_congr _ _ _ a2, regions_cover h inSize lb n lc L hin' hn']
+  have a3 : ∀ c, lsum (List.range inSize) (h c) = lsum (List.range (2 ^ lb)) (h c) := by
     intro c
-    rw [regions_cover (h c) inSize lb lc L (by have := Nat.two_pow_pos lb; rw [Nat.pow_succ]; omega)]
     obtain ⟨d, hd⟩ : ∃ d, 2 ^ lb = inSize + d := ⟨2 ^ lb - inSize, by omega⟩
     rw [hd, lsum_range_add, lsum_congr (fun s => h c (inSize + s)) (fun _ => (0 : F)) (List.range d) fun s _ => by
       simp only [h, show ¬ (ls ≤ inSize + s ∧ inSize + s < le) by omega, ↓reduceIte], lsum_zero]
@@ -330,7 +249,8 @@ multiplications of `β_{r,1} .. β_{r,k}`. -/
 def linkWeights (A : List (List G)) (γ : List F) (inSize lb lc L n ls le Rn : Nat) (i : Nat) : F :=
   lsum (List.range Rn) fun r =>
     chainVal (liftRow R ((A.getD r []).headD 0) fun c => γ.getD (128 * r + c) 0)
-      ((regions inSize lb lc L).map fun ρ => chainBlock R (A.getD r []).tail L lb lc n ls le ρ.lo ρ.e ρ.base) i
+      ((regions inSize lb n lc L).map fun ρ => chainBlock R (A.getD r []).tail L lb lc ls le ρ) i
+
 
 /-- **The claim's value** (`parity_link::claim`): `Σ_m γ_m S_m`, `S_{128 r + c} = S r c`. -/
 def linkValue (γ : List F) (S : Nat → Nat → Nat) (Rn : Nat) : F :=
@@ -344,7 +264,7 @@ def primeSumM (A : List (List G)) (x : Nat → Nat) (m : Nat) : Nat :=
 Σ_m γ_m primeSum_m(x)`. -/
 theorem weights_sum (A : List (List G)) (γ : List F) (V : Nat → F) (x : Nat → Nat)
     (inSize lb lc L n ls le k Rn : Nat) (hA : ∀ r, r < Rn → (A.getD r []).tail.length = k)
-    (hk : lb + lc = 7 + k) (hin : inSize ≤ 2 ^ lb) (hfit : inSize * 2 ^ lc < 2 ^ L) (hn : n ≤ 2 ^ lc)
+    (hk : lb + lc = 7 + k) (hin : inSize ≤ 2 ^ lb) (hfit : inSize * n < 2 ^ L) (hn : n ≤ 2 ^ lc)
     (hle : le ≤ inSize) (hV : Placed inSize lb lc L n ls le V x)
     (hx0 : ∀ p, ¬ LinkedPos lb n ls le p → x p = 0) :
     lsum (List.range (2 ^ L)) (fun i => linkWeights R A γ inSize lb lc L n ls le Rn i * V i) =
@@ -364,7 +284,7 @@ slots and `⟨linkWeights, V_D⟩ = linkValue`, the `γ`-combination of the equa
 `primeSum_m(x) = S_m` vanishes. -/
 theorem claim_hcheck {K : Type} [Lean.Grind.Field K] (A : List (List G)) (γ : List K) (V : Nat → K) (x : Nat → Nat) (S : Nat → Nat → Nat)
     (inSize lb lc L n ls le k Rn : Nat) (hA : ∀ r, r < Rn → (A.getD r []).tail.length = k)
-    (hk : lb + lc = 7 + k) (hin : inSize ≤ 2 ^ lb) (hfit : inSize * 2 ^ lc < 2 ^ L) (hn : n ≤ 2 ^ lc)
+    (hk : lb + lc = 7 + k) (hin : inSize ≤ 2 ^ lb) (hfit : inSize * n < 2 ^ L) (hn : n ≤ 2 ^ lc)
     (hle : le ≤ inSize) (hV : Placed inSize lb lc L n ls le V x)
     (hx0 : ∀ p, ¬ LinkedPos lb n ls le p → x p = 0)
     (hclaim : lsum (List.range (2 ^ L)) (fun i => linkWeights R A γ inSize lb lc L n ls le Rn i * V i) =
@@ -435,7 +355,7 @@ theorem link_claim_sound {K : Type} [Lean.Grind.Field K] [DecidableEq K] {P : Na
     (A : List (List G)) (hA : A ∈ prodN (prodN univ (k + 1)) Rn)
     (γ : List K) (hγ : γ ∈ prodN univK (128 * Rn)) (γ' : K) (hγ' : γ' ∈ univK)
     (inSize lb lc L n ls le : Nat) (hk : lb + lc = 7 + k) (hin : inSize ≤ 2 ^ lb)
-    (hfit : inSize * 2 ^ lc < 2 ^ L) (hn : n ≤ 2 ^ lc) (hle : le ≤ inSize)
+    (hfit : inSize * n < 2 ^ L) (hn : n ≤ 2 ^ lc) (hle : le ≤ inSize)
     (V : Nat → K) (x x' : Nat → Nat) (hV : Placed inSize lb lc L n ls le V x)
     (hx0 : ∀ p, ¬ LinkedPos lb n ls le p → x p = 0)
     (hx : ∀ p, p < 2 ^ (7 + k) → x p ≤ 1) (hx' : ∀ p, p < 2 ^ (7 + k) → x' p ≤ 1)
@@ -591,16 +511,18 @@ abbrev secpField : Lean.Grind.Field K := primeField p_prime
 attribute [local instance] secpField
 
 /-- The secp256k1 sidecar's `V_D` holds copy `c`'s slot `s` (`1 ≤ s ≤ 1281`, the linked slots) at
-the committed index of `InputLayout::slot(c, s)`: the GKR reads its input layer through the same
-layout (`Succinct.regionVal_at`). -/
+the committed index of `InputLayout::slot(c, s)`: in region `ρ`, copy `c0 + c`'s slot `lo + u` at
+`base + u + 2^e c`. The GKR reads its input layer through the same layout
+(`Succinct.regionVal_at`, `Succinct.input_claim`). -/
 def SecpPlaced (lc L n : Nat) (V : Nat → K) (input : Nat → K) : Prop :=
-  ∀ ρ ∈ regions inSize 11 lc L, ∀ c u, c < n → u < 2 ^ ρ.e → 1 ≤ ρ.lo + u → ρ.lo + u < 1282 →
-    V (ρ.base + u + 2 ^ ρ.e * c) = sblock circuit circuit.lgStride c input (ρ.lo + u)
+  ∀ ρ ∈ regions inSize 11 n lc L, ∀ c u, c < 2 ^ ρ.m → u < 2 ^ ρ.e → 1 ≤ ρ.lo + u → ρ.lo + u < 1282 →
+    V (ρ.base + u + 2 ^ ρ.e * c) = sblock circuit circuit.lgStride (ρ.c0 + c) input (ρ.lo + u)
 
 theorem p_eq_secpP : p = secpP := by decide
 
 /-- **The secp256k1 sidecar's parity link, from the opening**: `n` copies at link positions
-`2^11 c + s`, `2^lc` copy blocks (`k = lc + 4 ≤ 17`: the revealed sums fit in 128 bits, `bound_lt_two128`), in `2^L` committed slots. If the batch holds
+`2^11 c + s`, `n ≤ 2^lc` (`k = lc + 4 ≤ 17`: the revealed sums fit in 128 bits,
+`bound_lt_two128`), the `n` copies' `inSize · n` slots committed in `2^L`. If the batch holds
 with every copy's slot `0` one, `V_D` holds the copies' slots, the verifier's checks pass and the
 opening proves the `γ'`-batched claim, then the copies are `Linked` to the binary side's
 integers `vals`, or a challenge lies in one of the counted sets of `link_claim_sound`.
@@ -610,7 +532,7 @@ Who discharges each hypothesis: `h`, `hones` the GKR and the slot-0 pins
 `hfit`, `hn` the shape (`ParityShape::new`, `InputLayout::new`, `Sidecar::build`); the rest as in
 `link_claim_sound`, with the binary side's bits `linkBit vals n`. -/
 theorem secp256k1_link_sound (univ : List G) (hnd : univ.Nodup) (univK : List K) (hndK : univK.Nodup)
-    (lc L n Rn : Nat) (hlc : lc ≤ 13) (hfit : inSize * 2 ^ lc < 2 ^ L) (hn0 : 0 < n) (hn : n ≤ 2 ^ lc)
+    (lc L n Rn : Nat) (hlc : lc ≤ 13) (hfit : inSize * n < 2 ^ L) (hn0 : 0 < n) (hn : n ≤ 2 ^ lc)
     (A : List (List G)) (hA : A ∈ prodN (prodN univ (lc + 4 + 1)) Rn)
     (γ : List K) (hγ : γ ∈ prodN univK (128 * Rn)) (γ' : K) (hγ' : γ' ∈ univK)
     {input : Nat → K} (h : (stack n circuit circuit.lgStride).Holds input)
@@ -643,11 +565,13 @@ theorem secp256k1_link_sound (univ : List G) (hnd : univ.Nodup) (univK : List K)
     intro c s hs; omega
   have hVx : Placed inSize 11 lc L n 1 1282 V (slotBit n input) := by
     intro ρ hρ c u hc hu h1 h2
+    obtain ⟨-, -, -, -, -, hc0n, -⟩ := regions_ok (by rw [hin]; decide)
+      (by rw [Nat.pow_succ]; have := Nat.two_pow_pos lc; omega) hfit hρ
     have hs : ρ.lo + u < 2 ^ 11 := by omega
-    obtain ⟨hd, hm⟩ := hpos c (ρ.lo + u) hs
+    obtain ⟨hd, hm⟩ := hpos (ρ.c0 + c) (ρ.lo + u) hs
     rw [hV ρ hρ c u hc hu h1 h2]
     unfold slotBit
-    rw [hd, hm, ite_eq_left ⟨hc, h1, by omega⟩, natCast_val]
+    rw [hd, hm, ite_eq_left ⟨by omega, h1, by omega⟩, natCast_val]
   have hx0 : ∀ q, ¬ LinkedPos 11 n 1 1282 q → slotBit n input q = 0 := by
     intro q hq
     unfold slotBit
@@ -762,7 +686,7 @@ copies are `Linked` to the binary side's integers, or the MAC challenge lies in 
 `((k+1) 2^(128 k))^R` of the `2^(128 (k+1) R)` (`k = lc + 4`), or `γ` or `γ'` in the counted sets of
 `link_claim_sound`. Who discharges each hypothesis: as in `secp256k1_link_sound`. -/
 theorem secp256k1_link_sound_gf128 (univK : List K) (hndK : univK.Nodup)
-    (lc L n Rn : Nat) (hlc : lc ≤ 13) (hfit : inSize * 2 ^ lc < 2 ^ L) (hn0 : 0 < n) (hn : n ≤ 2 ^ lc)
+    (lc L n Rn : Nat) (hlc : lc ≤ 13) (hfit : inSize * n < 2 ^ L) (hn0 : 0 < n) (hn : n ≤ 2 ^ lc)
     (A : List (List GF2_128)) (hA : A ∈ prodN (prodN GF2_128.elems (lc + 4 + 1)) Rn)
     (γ : List K) (hγ : γ ∈ prodN univK (128 * Rn)) (γ' : K) (hγ' : γ' ∈ univK)
     {input : Nat → K} (h : (stack n circuit circuit.lgStride).Holds input)
