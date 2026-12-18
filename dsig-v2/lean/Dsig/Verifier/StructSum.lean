@@ -44,7 +44,7 @@ namespace Dsig.Verifier.StructSum
 
 open Dsig.Piop Dsig.Piop.Twist CommRingOps LawfulCommRing
 open Dsig.Compiler.UniformRowBlockSound (eqVec eqVec_append eqVec_add_pow eqPrefixSum
-  eqPrefixSum_sound evalAffineClusterSum evalAffineClusterSum_sound)
+  eqPrefixSum_sound evalAffineClusterSum evalAffineClusterSum_sound sumTo_comm_local)
 open Dsig.Verifier.WiringSpec (sumList sumList_map_congr)
 open Dsig.Verifier.WordRowsSpec (sumList_append sumList_flatMap sumList_range sumList_mul_left)
 
@@ -119,7 +119,7 @@ def bound : Term F Nat → Nat × Nat
   | .scale _ s => bound s
   | .union s t => (max (bound s).1 (bound t).1, max (bound s).2 (bound t).2)
   | .grid ma mb hi lo =>
-    ((bound hi).1 * 2 ^ ma + (bound lo).1, (bound hi).2 * 2 ^ mb + (bound lo).2)
+    (((bound hi).1 - 1) * 2 ^ ma + (bound lo).1, ((bound hi).2 - 1) * 2 ^ mb + (bound lo).2)
 
 /-! ## The closed forms -/
 
@@ -254,9 +254,8 @@ theorem bound_spec : ∀ (s : Term F Nat), ∀ x ∈ unroll s, x.a < (bound s).1
     have h1 := bound_spec hi h hh
     have h2 := bound_spec lo l hl
     simp only [bound]
-    have e1 := Nat.mul_le_mul_right (2 ^ ma) (show h.a + 1 ≤ (bound hi).1 by omega)
-    have e2 := Nat.mul_le_mul_right (2 ^ mb) (show h.b + 1 ≤ (bound hi).2 by omega)
-    rw [Nat.add_mul, Nat.one_mul] at e1 e2
+    have e1 := Nat.mul_le_mul_right (2 ^ ma) (show h.a ≤ (bound hi).1 - 1 by omega)
+    have e2 := Nat.mul_le_mul_right (2 ^ mb) (show h.b ≤ (bound hi).2 - 1 by omega)
     generalize 2 ^ ma = A at *
     generalize 2 ^ mb = B at *
     exact ⟨by omega, by omega⟩
@@ -639,8 +638,255 @@ theorem runsTerm_eval (h2 : Char2 F) (W : Wiring) (hok : W.ok) (r ρ : List F)
 
 end Wiring
 
+/-! ## Sums over unrolled terms -/
+
+section UnrollSums
+
+variable {F : Type} [LawfulCommRing F]
+
+theorem unroll_unions : ∀ (L : List (Term F Nat)), unroll (Term.unions L) = L.flatMap unroll
+  | [] => rfl
+  | [s] => by simp [Term.unions]
+  | s :: t :: ss => by
+    show unroll s ++ unroll (Term.unions (t :: ss)) = _
+    rw [unroll_unions (t :: ss)]
+    simp only [List.flatMap_cons]
+
+theorem sumList_unroll_prog (φ : Item F → F) (a da b db n : Nat) :
+    sumList ((unroll (.prog a da b db n)).map φ) = sumTo (fun k => φ ⟨one, a + k * da, b + k * db⟩) n := by
+  simp only [unroll, List.map_map]
+  rw [sumList_range]
+  rfl
+
+theorem sumList_unroll_grid (φ : Item F → F) (ma mb : Nat) (hi lo : Term F Nat) :
+    sumList ((unroll (.grid ma mb hi lo)).map φ) = sumList ((unroll hi).map fun h =>
+      sumList ((unroll lo).map fun l => φ ⟨mul h.coef l.coef, h.a * 2 ^ ma + l.a, h.b * 2 ^ mb + l.b⟩)) := by
+  simp only [unroll]
+  rw [sumList_flatMap]
+  simp only [List.map_map]
+  rfl
+
+theorem sumList_unroll_union (φ : Item F → F) (s t : Term F Nat) :
+    sumList ((unroll (.union s t)).map φ) = add (sumList ((unroll s).map φ)) (sumList ((unroll t).map φ)) := by
+  simp only [unroll, List.map_append, sumList_append]
+
+theorem sumList_unroll_unions (φ : Item F → F) (L : List (Term F Nat)) :
+    sumList ((unroll (Term.unions L)).map φ) = sumList (L.map fun s => sumList ((unroll s).map φ)) := by
+  rw [unroll_unions, sumList_flatMap]
+
+theorem sumList_map_range {α : Type} (n : Nat) (g : Nat → α) (φ : α → F) :
+    sumList (((List.range n).map g).map φ) = sumTo (fun k => φ (g k)) n := by
+  rw [List.map_map, sumList_range]; rfl
+
+end UnrollSums
+
+/-! ## Instance: the port copies of one template group of a call block
+
+`dsig_slab::slab_circuit::lower_arx` equates every port of every instance of a call block's
+family with its slot word: for a family of fewer than 64 instances in one part of the
+coprocessor, one run per instance and port, in that order, appended to the key's word copies
+(64-bit runs, `arx2` with adjacent halves) or subword copies (`arx`, `w`-bit runs at a 32-bit
+slot pitch). `Fam` is such a family: instance `i`'s port `p` copies `w` bits from witness unit
+`off_p + i·stride_p` (units of `2^gs` bits) to slot unit `d0 + i·2^pq + p` (units of `2^gd`
+bits; the ports of an instance are consecutive slot words and an instance's slot is a power of
+two, `ArxCo::word_position`). `Fam.runs` is the list of runs, instance-major; that `lower_arx`
+appends exactly this list is the Rust's, read from its source.
+
+* Before: the runs are records `j0 .. j0 + n·P` of a block (`P` ports), record `j0 + i·P + p` for
+  instance `i`, port `p`. `fam_before` states their flat sum; with `runItems_append` and
+  `placed_items` it is the family's share of `Wiring.weightAt`, and `runsTerm` over them is the
+  term whose `eval` is today's, one record at a time.
+* After (a proposal, not made): the constraint index laid out as `(instance, port)`, port `p` of
+  instance `i` at record `p + 2^pv·i` of a block at `c · 2^(6 + pv + iv)`. `famAfter` is the term:
+  per port, the instances' witness side is one progression (a range sum for a broadcast port, one
+  carry automaton otherwise) against `eq(r_port, p)`; the slot side of the whole family is one
+  grid of the instances' diagonal and the ports' diagonal. `fam_after`: its `eval` is the flat
+  sum of the proposed layout's items. -/
+
+section Family
+
+open Dsig.Verifier.WiringSpec (Run copyRun)
+
+/-- One template group's family of a call block whose ports are copies of `w` bits. -/
+structure Fam where
+  /-- Instances. -/
+  n : Nat
+  /-- Bits a port copies. -/
+  w : Nat
+  /-- The witness side's unit, `2^gs` bits. -/
+  gs : Nat
+  /-- The slot side's unit, `2^gd` bits. -/
+  gd : Nat
+  /-- Per port `(off, stride)`: instance `i` reads witness unit `off + i·stride`. -/
+  ports : List (Nat × Nat)
+  /-- Instance `0`'s port `0` slot unit. -/
+  d0 : Nat
+  /-- An instance's slot is `2^pq` slot units. -/
+  pq : Nat
+  deriving DecidableEq, Repr
+
+def Fam.off (f : Fam) (p : Nat) : Nat := (f.ports.getD p (0, 0)).1
+def Fam.stride (f : Fam) (p : Nat) : Nat := (f.ports.getD p (0, 0)).2
+
+/-- The bit position instance `i`'s port `p` copies from. -/
+def Fam.src (f : Fam) (i p : Nat) : Nat := (f.off p + i * f.stride p) * 2 ^ f.gs
+
+/-- The bit position it copies to. -/
+def Fam.dst (f : Fam) (i p : Nat) : Nat := (f.d0 + i * 2 ^ f.pq + p) * 2 ^ f.gd
+
+/-- The family's runs, instance by instance, port by port. -/
+def Fam.runs (f : Fam) : List Run :=
+  (List.range f.n).flatMap fun i => (List.range f.ports.length).map fun p => copyRun (f.src i p) (f.dst i p) f.w
+
+variable {F : Type} [LawfulCommRing F]
+
+/-- Port `p` of instance `i` as record `j` of a block at `base` with six bit variables: both sides. -/
+def copyAt (f : Fam) (base j i p : Nat) : List (Item F) :=
+  sideItems 6 base j (f.src i p) f.w ++ sideItems 6 base j (f.dst i p) f.w
+
+/-- Today's records: port `p` of instance `i` at record `j0 + i·P + p`. -/
+def beforeSum (r ρ : List F) (f : Fam) (base j0 : Nat) : F :=
+  sumTo (fun i => sumTo (fun p => flatSum r ρ (copyAt f base (j0 + i * f.ports.length + p) i p))
+    f.ports.length) f.n
+
+/-- The proposed records: port `p` of instance `i` at record `p + 2^pv·i`. -/
+def afterSum (r ρ : List F) (f : Fam) (base pv : Nat) : F :=
+  sumTo (fun i => sumTo (fun p => flatSum r ρ (copyAt f base (p + 2 ^ pv * i) i p))
+    f.ports.length) f.n
+
+theorem flatSum_runItems_ports (r ρ : List F) (f : Fam) (base i : Nat) : ∀ (P j : Nat),
+    flatSum r ρ (runItems 6 base j ((List.range P).map fun p => copyRun (f.src i p) (f.dst i p) f.w)) =
+      sumTo (fun p => flatSum r ρ (copyAt f base (j + p) i p)) P
+  | 0, j => rfl
+  | P + 1, j => by
+    rw [List.range_succ, List.map_append, runItems_append, flatSum_append,
+      flatSum_runItems_ports r ρ f base i P j, List.length_map, List.length_range]
+    show _ = add _ _
+    congr 1
+    simp only [List.map_cons, List.map_nil, runItems, copyRun, copyAt, flatSum_append, flatSum_nil,
+      add_zero]
+
+theorem length_ports_runs (f : Fam) (i : Nat) :
+    ((List.range f.ports.length).map fun p => copyRun (f.src i p) (f.dst i p) f.w).length =
+      f.ports.length := by
+  simp
+
+theorem flatSum_runItems_fam (r ρ : List F) (f : Fam) (base j0 : Nat) : ∀ (n : Nat),
+    flatSum r ρ (runItems 6 base j0 ((List.range n).flatMap fun i =>
+        (List.range f.ports.length).map fun p => copyRun (f.src i p) (f.dst i p) f.w)) =
+      sumTo (fun i => sumTo (fun p => flatSum r ρ (copyAt f base (j0 + i * f.ports.length + p) i p))
+        f.ports.length) n
+  | 0 => rfl
+  | n + 1 => by
+    rw [List.range_succ, List.flatMap_append, runItems_append, flatSum_append,
+      flatSum_runItems_fam r ρ f base j0 n, List.flatMap_singleton, flatSum_runItems_ports]
+    have hlen : ((List.range n).flatMap fun i =>
+        (List.range f.ports.length).map fun p => copyRun (f.src i p) (f.dst i p) f.w).length =
+        n * f.ports.length := by
+      induction n with
+      | zero => simp
+      | succ m ih =>
+        rw [List.range_succ, List.flatMap_append, List.length_append, ih, List.flatMap_singleton,
+          length_ports_runs, Nat.succ_mul]
+    rw [hlen]
+    rfl
+
+/-- **Today's records of a family.** The flat sum of the family's runs as records from `j0` is
+`beforeSum`. With `runItems_append` and `placed_items`, it is the family's share of
+`Wiring.weightAt` when the key's word or subword copies hold `Fam.runs` from record `j0`. -/
+theorem fam_before (r ρ : List F) (f : Fam) (base j0 : Nat) :
+    flatSum r ρ (runItems 6 base j0 f.runs) = beforeSum r ρ f base j0 :=
+  flatSum_runItems_fam r ρ f base j0 f.n
+
+/-- The proposed layout's term: per port the instances' witness side, the family's slot side as
+one grid, each over the bits of a run, in the block at `c · 2^(6 + pv + iv)`. `wv` is where the
+block selector splits the position (the table's word variables). -/
+def famAfter (f : Fam) (c pv iv wv : Nat) : Term F Nat :=
+  .union
+    (.grid 6 f.gs (.grid (pv + iv) wv (Term.point c 0) (Term.unions ((List.range f.ports.length).map
+        fun p => .grid pv 0 (.prog 0 1 (f.off p) (f.stride p) f.n) (Term.point p 0))))
+      (.prog 0 1 0 1 f.w))
+    (.grid 6 f.gd (.grid (pv + iv) wv (Term.point c 0)
+        (.grid pv f.pq (.prog 0 1 (f.d0 / 2 ^ f.pq) 1 f.n) (.prog 0 1 (f.d0 % 2 ^ f.pq) 1 f.ports.length)))
+      (.prog 0 1 0 1 f.w))
+
+theorem sumTo_one (g : Nat → F) : sumTo g 1 = g 0 := zero_add _
+
+/-- **The proposed layout's term is its items' sum.** For every family, every block selector and
+every split, `eval` of `famAfter` is the flat sum of the proposed records: port `p` of instance
+`i` at record `p + 2^pv·i` of the block at `c · 2^(pv + iv) · 2^6`. Who discharges `h2`: the field. -/
+theorem fam_after (h2 : Char2 F) (r ρ : List F) (f : Fam) (c pv iv wv : Nat) :
+    eval r ρ (famAfter f c pv iv wv) = afterSum r ρ f (c * 2 ^ (pv + iv) * 2 ^ 6) pv := by
+  rw [eval_eq h2]
+  unfold flatSum famAfter afterSum copyAt
+  simp only [sumList_unroll_union, sumList_unroll_grid, sumList_unroll_prog, sumList_unroll_unions,
+    sumList_map_range, Term.point, sumTo_one, flatSum, sideItems, List.map_append, sumList_append]
+  simp only [sumTo_add]
+  have ea : ∀ i p b, ((c + 0 * 0) * 2 ^ (pv + iv) + ((0 + i * 1) * 2 ^ pv + (p + 0 * 0))) * 2 ^ 6 +
+      (0 + b * 1) = c * 2 ^ (pv + iv) * 2 ^ 6 + (b + 2 ^ 6 * (p + 2 ^ pv * i)) := by
+    intro i p b
+    simp only [Nat.mul_zero, Nat.add_zero, Nat.zero_add, Nat.mul_one]
+    generalize 2 ^ (pv + iv) = A
+    generalize 2 ^ pv = B
+    generalize 2 ^ 6 = C
+    simp only [Nat.mul_add, Nat.mul_comm, Nat.mul_left_comm]
+    omega
+  have ea' : ∀ i p b, ((c + 0 * 0) * 2 ^ (pv + iv) + ((0 + i * 1) * 2 ^ pv + (0 + p * 1))) * 2 ^ 6 +
+      (0 + b * 1) = c * 2 ^ (pv + iv) * 2 ^ 6 + (b + 2 ^ 6 * (p + 2 ^ pv * i)) := by
+    intro i p b
+    rw [← ea i p b]
+    simp only [Nat.mul_zero, Nat.add_zero, Nat.zero_add, Nat.mul_one]
+  have es : ∀ i p b, ((0 + 0 * 0) * 2 ^ wv + ((f.off p + i * f.stride p) * 2 ^ 0 + (0 + 0 * 0))) *
+      2 ^ f.gs + (0 + b * 1) = f.src i p + b := by
+    intro i p b
+    simp only [Fam.src, Nat.mul_zero, Nat.add_zero, Nat.zero_add, Nat.mul_one, Nat.zero_mul,
+      Nat.pow_zero]
+  have ed : ∀ i p b, ((0 + 0 * 0) * 2 ^ wv + ((f.d0 / 2 ^ f.pq + i * 1) * 2 ^ f.pq +
+      (f.d0 % 2 ^ f.pq + p * 1))) * 2 ^ f.gd + (0 + b * 1) = f.dst i p + b := by
+    intro i p b
+    simp only [Fam.dst, Nat.mul_zero, Nat.add_zero, Nat.zero_add, Nat.mul_one, Nat.zero_mul]
+    have hin : f.d0 / 2 ^ f.pq * 2 ^ f.pq + i * 2 ^ f.pq + (f.d0 % 2 ^ f.pq + p) =
+        f.d0 + i * 2 ^ f.pq + p := by
+      have := Nat.div_add_mod f.d0 (2 ^ f.pq)
+      rw [Nat.mul_comm] at this
+      omega
+    rw [Nat.add_mul (f.d0 / 2 ^ f.pq) i, hin]
+  have hc : mul (mul one (mul one one)) one = (one : F) := by rw [one_mul, one_mul, mul_one]
+  congr 1
+  · rw [sumTo_comm_local]
+    apply sumTo_congr; intro i _
+    apply sumTo_congr; intro p _
+    apply sumTo_congr; intro b _
+    simp only [Item.weight, hc, ea, es]
+  · apply sumTo_congr; intro i _
+    apply sumTo_congr; intro p _
+    apply sumTo_congr; intro b _
+    simp only [Item.weight, hc, ea', ed]
+
+/-- A family shaped like the bank step's `arx2` groups: 32 instances, 22 ports (12 words broadcast,
+two strided singles, 8 output words at stride 8), 64-bit runs, a slot of 32 words. -/
+def arx2Ports : List (Nat × Nat) :=
+  (List.range 12).map (fun t => (5000 + t, 0)) ++ [(1096, 1), (7000, 3)] ++
+    (List.range 8).map (fun t => (20000 + t, 8))
+
+def arx2Fam : Fam := ⟨32, 64, 6, 6, arx2Ports, 2 ^ 20, 5⟩
+
+/- Today's records, one at a time (`runsTerm`, at points of 30 and 31 coordinates): 704 copies, two
+sides each, an `eq` pair and a bit factor per side. -/
+#guard calls (F := Dsig.BinField.BinExt320) 30 31 (runsTerm 6 (2 ^ 15) 6 0 arx2Fam.runs) ==
+  { eqs := 2816, automata := 1408, muls := 2816 }
+
+/- The proposed layout (`famAfter`): 14 automata over five instance or port coordinates, 12 range
+sums (two prefix runs each) for the broadcast ports, 72 `eq`s. Every grid and progression takes
+its closed form. -/
+#guard calls (F := Dsig.BinField.BinExt320) 30 31 (famAfter arx2Fam 3 5 5 25) ==
+  { eqs := 72, prefixes := 24, automata := 14, muls := 75 }
+
+end Family
+
 end Dsig.Verifier.StructSum
 
 #assert_std_axioms Dsig.Verifier.StructSum.eval_eq Dsig.Verifier.StructSum.bound_spec
   Dsig.Verifier.StructSum.eval_grid_sum Dsig.Verifier.StructSum.placed_items
-  Dsig.Verifier.StructSum.runsTerm_eval
+  Dsig.Verifier.StructSum.runsTerm_eval Dsig.Verifier.StructSum.fam_before
+  Dsig.Verifier.StructSum.fam_after
