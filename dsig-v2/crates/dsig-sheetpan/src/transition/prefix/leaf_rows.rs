@@ -33,21 +33,52 @@ const CONST_LANES_VARS: u64 = 4;
 /// Words of a slot (`LeafLay.limbs` reads five of them).
 const SLOT_WORDS: usize = 8;
 
+/// A coordinate of the recorded point: a slot of `leafrows` (a challenge the flat proof drew), or
+/// a constant bit (a block's selector bits, `WiringC.Focus`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Coord {
+    Slot(usize),
+    Bit(bool),
+}
+
 /// What a verified leaf's key fixes: the recorded rows as an emitted piece over `leafrows`, where
 /// the recorded point and the carried value sit, and which deferred map the carry claims.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Recorded {
     /// The rows' template (`.spg`) and its parameter words.
-    pub rows: Vec<u8>,
-    pub params: Vec<u64>,
+    rows: Vec<u8>,
+    params: Vec<u64>,
     /// Variables of the `leafrows` segment: `9` bits a slot, so `2^(vars - 9)` slots.
-    pub vars: usize,
-    /// The slots of the recorded point's coordinates, in the order the deferred map reads them.
-    pub point: Vec<usize>,
+    vars: usize,
+    /// The recorded point's coordinates, in the order the deferred map reads them.
+    point: Vec<Coord>,
     /// The slot of the carried value.
-    pub value: usize,
+    value: usize,
     /// The deferred map the carry claims (`Deferred::index`).
-    pub flat: usize,
+    flat: usize,
+}
+
+impl Recorded {
+    /// The recorded rows `rows` (an `.spg` of one row region, `leaf-rows`) at parameters
+    /// `params`, whose carry claims deferred map `flat` at `point` with the value in slot
+    /// `value`. The `leafrows` segment has the region's variables.
+    pub fn new(rows: Vec<u8>, params: Vec<u64>, point: Vec<Coord>, value: usize, flat: usize) -> Result<Self, String> {
+        let vars = Template::decode(&rows)?
+            .piece(&params)?
+            .region_segment_vars()
+            .ok_or("the recorded rows are not one row region")?;
+        let slots = 1usize << (vars - 9);
+        let past = |s: usize| s >= slots;
+        if past(value) || point.iter().any(|c| matches!(*c, Coord::Slot(s) if past(s))) {
+            return Err("a recorded slot past the leaf rows segment".into());
+        }
+        Ok(Self { rows, params, vars, point, value, flat })
+    }
+
+    /// Variables of the `leafrows` segment.
+    pub fn vars(&self) -> usize {
+        self.vars
+    }
 }
 
 /// The `leafrows` variables of a registration whose leaf is verified.
@@ -85,8 +116,11 @@ fn sources(form: Form, rec: &Recorded) -> Result<Vec<u64>, String> {
         return Err("the recorded point is longer than the queried coordinates".into());
     }
     let mut src = vec![0u64; super::WIDTH];
-    for (i, &slot) in rec.point.iter().enumerate() {
-        src[i] = slot as u64 + 2;
+    for (i, c) in rec.point.iter().enumerate() {
+        src[i] = match *c {
+            Coord::Slot(slot) => slot as u64 + 2,
+            Coord::Bit(b) => b as u64,
+        };
     }
     src[sel2] = 1;
     src[form.lo()] = (rec.flat & 1) as u64;

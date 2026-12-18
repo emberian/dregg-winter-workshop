@@ -12,7 +12,7 @@ use dsig_binfield::{BinExt as E, GF2_64, pcs::forest};
 
 #[path = "leaf_rows.rs"]
 pub(super) mod leaf_rows;
-pub use leaf_rows::Recorded;
+pub use leaf_rows::{Coord, Recorded};
 
 const WIDTH: usize = 224;
 const B: usize = WIDTH - 2;

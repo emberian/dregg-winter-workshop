@@ -12,7 +12,8 @@ template over one segment (Gates addressing: slot `s` is lane `s / 512`, slot `s
 (`bw`) and `b` (`nB`), then the statement words the receiver reads, each eight bytes little-endian.
 The layout (`leafLay`): slot `0` the zero slot (`zeroRow`); the recording's `n`-th received value
 (event order, `WiringCRecvRecord.recordedEvents`) at slot `1 + n`; challenge `d` at slot
-`1 + R + d` (`R` received values); the rows' registers from `1 + R + D` (`D` challenges). On a
+`1 + R + d` (`R` received values); slot `1 + R + D` (`D` challenges) the value the leaf carries
+(a block's weight, which these rows do not read yet); the rows' registers from `2 + R + D`. On a
 table on which these rows hold, with the received values and challenges in those slots,
 `Dsig.Verifier.LeafSound.wiring_leaf` says the compiled `WiringC.receive` accepts at the model the
 slots hold. It prints `R D slots laneVars rows checks`.
@@ -53,8 +54,8 @@ def main (args : List String) : IO UInt32 := do
     let r := (recvList ev).size
     let d := LeafLay.draws ev
     let inp := LeafSound.wiringInp L w bw nB
-    let st := WiringCRecvRows.receiveRows w bw nB inp 8 (1 + r + d)
-    let checks := WiringCRecvRows.receiveChecks w bw nB inp 8 (1 + r + d)
+    let st := WiringCRecvRows.receiveRows w bw nB inp 8 (2 + r + d)
+    let checks := WiringCRecvRows.receiveChecks w bw nB inp 8 (2 + r + d)
     let rows := (#[LeafLay.zeroRow 0] ++ st.rows ++ checks).toList
     let lanes := laneVarsFor st.next
     let t : Gen.Tmpl := .one (.region

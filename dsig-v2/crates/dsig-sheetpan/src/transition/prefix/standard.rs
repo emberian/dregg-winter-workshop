@@ -613,4 +613,4 @@ fn cycle_layout(programs: cycle::Programs<'_>, vars: usize) -> Result<Layout, St
 
 #[path = "cycle.rs"]
 pub(super) mod cycle;
-pub use cycle::{Accepted, Count, Cycle, Deferred, Held, Recorded, Size};
+pub use cycle::{Accepted, Coord, Count, Cycle, Deferred, Held, Recorded, Size};

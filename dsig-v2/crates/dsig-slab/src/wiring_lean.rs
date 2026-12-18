@@ -62,7 +62,6 @@ unsafe extern "C" {
         cx: u64, t: u64, rkb: u64, k: u64, rbb: u64, b: u64, wb: u64, n: u64, start: u64, stride: u64, count: u64, width: u64,
     ) -> u64;
     fn sw_wiring_mu(cx: u64) -> u64;
-    #[cfg(test)]
     fn sw_wiring_weight(cx: u64, t: u64, mu: u64, n: u64) -> u64;
     #[cfg(test)]
     fn sw_wiring_target(cx: u64, t: u64, mu: u64) -> u64;
@@ -413,7 +412,6 @@ impl Arena {
     /// `W~(rho)` at the constraint point `r` (`WiringC.evalAt false`,
     /// `WiringSpec.Wiring.weightAt`); `None` when `r` is not `mu` challenges, `rho` has more
     /// than 64 coordinates or the evaluation failed.
-    #[cfg(test)]
     pub(crate) fn weight(&mut self, mu: usize, r: &[BinExt], rho: &[BinExt]) -> Option<BinExt> {
         if r.len() != mu || rho.len() > 64 {
             return None;
@@ -435,6 +433,51 @@ impl Arena {
         // SAFETY: as in `receive`.
         let t = call(self, |cx| unsafe { sw_wiring_target(cx, 0, mu as u64) });
         self.result(t)
+    }
+}
+
+/// The weight `W~` of one wiring statement, the compiled evaluator `WiringC.evalAt false`
+/// (`WiringC.wiringWeightC`) that the wiring's receiver checks each block's last claim with:
+/// `WiringCEval.evalAt_weight_eq` makes it `WiringSpec.Wiring.weightAt` for words that satisfy
+/// `WordsOk`. It is read at a whole point `r ‖ ρ`: the statement's `mu` challenges, then the
+/// table's `n` coordinates (a block's challenges, then its selector bits). A verified cycle leaf
+/// carries one block's evaluation as a claim, which the cycle's final receiver decides by calling
+/// this (`dsig_sheetpan`'s `Deferred`).
+pub struct WiringWeight {
+    arena: std::sync::Mutex<Arena>,
+    mu: usize,
+    n: usize,
+}
+
+impl WiringWeight {
+    /// The weight of the statement whose words are `words` (a [`crate::slab_circuit::ReceiverRun`]'s
+    /// or [`Wiring::receiver_statement`]'s); `None` when its blocks cannot be placed or its table
+    /// has 64 variables or more (`WiringC.recvOk`).
+    pub fn new(words: Vec<u64>) -> Option<Self> {
+        let n = *words.first()?;
+        let mut arena = Arena::for_statement(words);
+        let mu = arena.mu()?;
+        (n < 64).then(|| Self { arena: std::sync::Mutex::new(arena), mu, n: n as usize })
+    }
+
+    /// The challenges `r` the statement draws first (`WiringC.muOf`).
+    pub fn mu(&self) -> usize {
+        self.mu
+    }
+
+    /// The table's variables (statement word 0).
+    pub fn table_vars(&self) -> usize {
+        self.n
+    }
+
+    /// `W~(r ‖ ρ)` at `point = r ‖ ρ` of `mu + n` coordinates; `None` for another length or a
+    /// failed evaluation.
+    pub fn at(&self, point: &[BinExt]) -> Option<BinExt> {
+        if point.len() != self.mu + self.n {
+            return None;
+        }
+        let mut arena = self.arena.lock().ok()?;
+        arena.weight(self.mu, &point[..self.mu], &point[self.mu..])
     }
 }
 
