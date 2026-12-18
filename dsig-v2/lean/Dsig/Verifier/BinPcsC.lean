@@ -14,9 +14,17 @@ The module imports nothing beyond the prelude (`lean-c-link` compiles it on its 
 
 ## What is compiled so far
 
-The transcript's replay of an opening inside a proof (`BinPcsVerify.coinsBound`): `coinsBound`.
-The checks (`colsOk`, the sum-check's last claim, grinding) and the query phase follow in this
-module, over the same operations.
+* The transcript's replay of an opening inside a proof (`BinPcsVerify.coinsBound`): `coinsBound`.
+* The checks before the query phase: the claims and the proof's lengths (`claimsOk`, `shapeOk`),
+  the ring-switching column checks (`colsC`, `colsOk`), the sum-check's last claim (`sumcheckC`,
+  `sumcheckOk`: `claimGo` from `sigmaOf`, against `finalEvalOf` times `wEvalOf`, with
+  `RingFrobCoeffs` built from `powersAlpha`, the trace-dual basis `dualW` and `dualYw` written
+  here as Lean literals), and the grinding checks (`powOk`): `algebra`, exported as
+  `bp_algebra`.
+* The query phase follows in this module, over the same operations.
+
+Values the code computes and reads back later are pushed on the scratch list; a computation
+that pushes returns the token, its value pushed last.
 
 ## The operations
 
@@ -47,7 +55,12 @@ module, over the same operations.
   `drawn`): `BinTranscript`'s `align`, `absorb_word`, `absorb_ext`, `challenge_ext`, `draw_word`.
 * `assertZero t h`: the evaluation is refused unless `h` is zero; the token unchanged.
 * `claim k i`: the claims the opening is checked against: `k = 0` their number, `k = 1` the
-  number of coordinates of claim `i`'s point; zero past them.
+  number of coordinates of claim `i`'s point; zero past them. `cpt i j`, `cval i`: claim `i`'s
+  coordinate `j` and value as handles, zero past them.
+* `mul`, `add`: the field `GF(2^320)`; `mulG h g` its product with the `GF(2^64)` word `g`
+  (`BinExt::mul_gf64`), `ofG g` the word as an element (`from_gf64`), `mulY h` the product with
+  `Y` (`mul_y`), `bit h k` bit `k` of `h` (`BinExt::bit`, zero from `k = 320`); `gmul a b` the
+  product of two words in `GF(2^64)`.
 
 The token is `len t + 2^32 lenW t` in the compiled instance, so the two lengths are read off it.
 -/
@@ -73,6 +86,15 @@ set_option autoImplicit false
 @[extern "bp_drawn", never_extract] opaque cDrawn : UInt64 → UInt64 → UInt64
 @[extern "bp_assert_zero", never_extract] opaque cAssertZero : UInt64 → UInt64 → UInt64 → UInt64
 @[extern "bp_claim", never_extract] opaque cClaim : UInt64 → UInt64 → UInt64 → UInt64
+@[extern "bp_mul", never_extract] opaque cMul : UInt64 → UInt64 → UInt64 → UInt64
+@[extern "bp_add", never_extract] opaque cAdd : UInt64 → UInt64 → UInt64 → UInt64
+@[extern "bp_mul_g", never_extract] opaque cMulG : UInt64 → UInt64 → UInt64 → UInt64
+@[extern "bp_of_g", never_extract] opaque cOfG : UInt64 → UInt64 → UInt64
+@[extern "bp_mul_y", never_extract] opaque cMulY : UInt64 → UInt64 → UInt64
+@[extern "bp_bit", never_extract] opaque cBit : UInt64 → UInt64 → UInt64 → UInt64
+@[extern "bp_gmul", never_extract] opaque cGmul : UInt64 → UInt64 → UInt64 → UInt64
+@[extern "bp_cpt", never_extract] opaque cCpt : UInt64 → UInt64 → UInt64 → UInt64
+@[extern "bp_cval", never_extract] opaque cCval : UInt64 → UInt64 → UInt64
 
 /-- The operations the code is written over: handles `H`, tokens `T`. -/
 class Ops (H : Type) (T : outParam Type) where
@@ -95,6 +117,15 @@ class Ops (H : Type) (T : outParam Type) where
   drawn : T → UInt64
   assertZero : T → H → T
   claim : UInt64 → UInt64 → UInt64
+  mul : H → H → H
+  add : H → H → H
+  mulG : H → UInt64 → H
+  ofG : UInt64 → H
+  mulY : H → H
+  bit : H → UInt64 → UInt64
+  gmul : UInt64 → UInt64 → UInt64
+  cpt : UInt64 → UInt64 → H
+  cval : UInt64 → H
 
 /-- A handle of the evaluation whose state the caller passes as `cx`. -/
 def Hd (_ : UInt64) : Type := UInt64
@@ -122,6 +153,15 @@ instance instHd (cx : UInt64) : Ops (Hd cx) (Tk cx) where
   drawn := cDrawn cx
   assertZero := cAssertZero cx
   claim := cClaim cx
+  mul := cMul cx
+  add := cAdd cx
+  mulG := cMulG cx
+  ofG := cOfG cx
+  mulY := cMulY cx
+  bit := cBit cx
+  gmul := cGmul cx
+  cpt := cCpt cx
+  cval := cCval cx
 
 theorem pred_lt {j : UInt64} (h : 0 < j) : (j - 1).toNat < j.toNat := by
   have h' : 0 < j.toNat := UInt64.lt_iff_toNat_lt.1 h
@@ -170,14 +210,21 @@ decreasing_by exact sub_succ_lt h
 /-- The bits of a stage-`0` fiber index: `d0 - folds[0]`. -/
 @[inline] def queryBits (H : Type) {T : Type} [Ops H T] : UInt64 := d0 H - fold H 0
 
+/-- `acc` plus the folds of stages `j, …, j + n - 1`. -/
+def sumFolds (H : Type) {T : Type} [Ops H T] (j n acc : UInt64) : UInt64 :=
+  if h : 0 < n then sumFolds H (j + 1) (n - 1) (acc + fold H j) else acc
+termination_by n.toNat
+decreasing_by exact pred_lt h
+
 /-- The statement is a parameter set the code computes on exactly: `6 ≤ bitVars ≤ 70`, the rate
-and every count small, `finalVars ≤ wordVars` and `finalVars ≤ 32`, `powBits ≤ 63`, one to 64
-stages of at most 64 folds each, a stage-`0` fiber index of fewer than 64 bits, fewer than `2^24`
-queries. -/
+and every count small, `finalVars ≤ wordVars` and `finalVars ≤ 16`, `powBits ≤ 63`, one to 64
+stages of at most 64 folds each that together fold `wordVars - finalVars` variables, a
+stage-`0` fiber index of fewer than 64 bits, fewer than `2^24` queries. -/
 def wordsOk (H : Type) {T : Type} [Ops H T] : Bool :=
   6 ≤ bitVars H && bitVars H ≤ 70 && logInvRate H ≤ 63 && finalVars H ≤ wordVars H
-    && finalVars H ≤ 32 && powBits H ≤ 63 && 1 ≤ nStages H
+    && finalVars H ≤ 16 && powBits H ≤ 63 && 1 ≤ nStages H
     && nStages H ≤ 64 && allFrom (nStages H) (fun j => fold H j ≤ 64) 0
+    && sumFolds H 0 (nStages H) 0 == totalFolds H
     && fold H 0 ≤ d0 H && queryBits H < 64 && queries H < 0x1000000
 
 section ops
@@ -297,6 +344,392 @@ bits zero, and no canopies (the merged encoding). -/
 def powOk (H : Type) {T : Type} [Ops H T] (w : UInt64) : Bool :=
   (powBits H != 0 || Ops.pword H 1 0 == 0) && w % (1 <<< powBits H) == 0 && Ops.pword H 0 6 == 0
 
+/-! ## The column checks (`BinPcsVerify.colsOk`) -/
+
+/-- `mle [z_lvl, …, z_5] (bs ↦ lane (off + stride · bitsNat bs))` for claim `i`'s point `z` and
+its lanes: the first coordinate left selects the lane index's lowest bit left
+(`laneDot (z.take 6) (laneEvalsOf pf i)` at `lvl = off = 0`, `stride = 1`). -/
+def laneMle (i lvl off stride : UInt64) : H :=
+  if h : lvl < 6 then
+    let m0 := laneMle i (lvl + 1) off (2 * stride)
+    let m1 := laneMle i (lvl + 1) (off + stride) (2 * stride)
+    Ops.add m0 (Ops.mul (Ops.cpt (H := H) i lvl) (Ops.add m1 m0))
+  else Ops.pext (H := H) 0 (64 * i + off)
+termination_by (6 - lvl).toNat
+decreasing_by all_goals exact sub_succ_lt h
+
+/-- The column checks of claims `i, …, i + n - 1`: claim `i`'s lanes against its value. -/
+def colsGo (i n : UInt64) (t : T) : T :=
+  if h : 0 < n then
+    colsGo (i + 1) (n - 1) (Ops.assertZero t (Ops.add (laneMle (H := H) i 0 0 1) (Ops.cval (H := H) i)))
+  else t
+termination_by n.toNat
+decreasing_by exact pred_lt h
+
+/-- **The ring-switching column checks** (`BinPcsVerify.colsOk`): for every claim,
+`sum_u eq(z_lo, u) s_u` is its value. -/
+def colsC (t : T) : T := colsGo (H := H) 0 (Ops.claim H 0 0) t
+
+/-! ## The sum-check's last claim (`BinPcsVerify.sumcheckOk`) -/
+
+/-- `rlc eta` of lane `u` of claims `i, …, i + n - 1`: `lane(i, u) + eta (…)`. -/
+def combGo (eta : H) (u i n : UInt64) : H :=
+  if h : 0 < n then Ops.add (Ops.pext (H := H) 0 (64 * i + u)) (Ops.mul eta (combGo eta u (i + 1) (n - 1)))
+  else Ops.zero
+termination_by n.toNat
+decreasing_by exact pred_lt h
+
+/-- Push the combined lanes `u, …, u + n - 1` of the `K` claims. -/
+def pushComb (eta : H) (K u n : UInt64) (t : T) : T :=
+  if h : 0 < n then pushComb eta K (u + 1) (n - 1) (Ops.push t (combGo (H := H) eta u 0 K)) else t
+termination_by n.toNat
+decreasing_by exact pred_lt h
+
+/-- Bit `k` of the entries `b + u, …, b + u + n - 1` of the scratch list, packed from the lowest:
+`packBits`. -/
+def packGo (t0 : T) (b k u n : UInt64) : UInt64 :=
+  if h : 0 < n then Ops.bit (Ops.get (H := H) t0 (b + u)) k + 2 * packGo t0 b k (u + 1) (n - 1) else 0
+termination_by n.toNat
+decreasing_by exact pred_lt h
+
+/-- `sum_j alpha^j c_(k + j)` over `j < n`, `c_k` the `GF(2^64)` word of bit `k` of the 64
+combined lanes at `b` (`ring_sigma`, as `sigma`'s Horner form). -/
+def sigGo (t0 : T) (b : UInt64) (alpha : H) (k n : UInt64) : H :=
+  if h : 0 < n then
+    Ops.add (Ops.ofG (H := H) (packGo (H := H) t0 b k 0 64)) (Ops.mul alpha (sigGo t0 b alpha (k + 1) (n - 1)))
+  else Ops.zero
+termination_by n.toNat
+decreasing_by exact pred_lt h
+
+/-- The sum-check's claim after rounds `i, …, i + n - 1` from `c` (`claimGo`): round `i` reads
+its message `(c0, c2)` and the coins at `cb + 2 i`; the claim becomes
+`q(a) = c0 + a (c + c2 + a c2)`, plus `b (e0 + a e1)` in a fold round (`i < tf`). -/
+def claimLoop (t0 : T) (cb tf i n : UInt64) (c : H) : H :=
+  if h : 0 < n then
+    let a := Ops.get (H := H) t0 (cb + 2 * i)
+    let c2 := Ops.pext (H := H) 1 (2 * i + 1)
+    let q := Ops.add (Ops.pext (H := H) 1 (2 * i)) (Ops.mul a (Ops.add (Ops.add c c2) (Ops.mul a c2)))
+    let c' := if i < tf then
+        Ops.add q (Ops.mul (Ops.get (H := H) t0 (cb + 2 * i + 1))
+          (Ops.add (Ops.pext (H := H) 2 (2 * i)) (Ops.mul a (Ops.pext (H := H) 2 (2 * i + 1)))))
+      else q
+    claimLoop t0 cb tf (i + 1) (n - 1) c'
+  else c
+termination_by n.toNat
+decreasing_by exact pred_lt h
+
+/-- Push the final polynomial's coefficients `i, …, i + n - 1`. -/
+def pushFin (i n : UInt64) (t : T) : T :=
+  if h : 0 < n then pushFin (i + 1) (n - 1) (Ops.push t (Ops.pext (H := H) 3 i)) else t
+termination_by n.toNat
+decreasing_by exact pred_lt h
+
+/-- Entries `i, …, i + n - 1` of `butterfly half` of the block at `b`: entry `i` itself in the
+low half of its pair of halves, else plus the entry `half` before it. -/
+def bflyGo (t0 : T) (b half i n : UInt64) (t : T) : T :=
+  if h : 0 < n then
+    let x := Ops.get (H := H) t0 (b + i)
+    let v := if i % (2 * half) < half then x else Ops.add x (Ops.get (H := H) t0 (b + i - half))
+    bflyGo t0 b half (i + 1) (n - 1) (Ops.push t v)
+  else t
+termination_by n.toNat
+decreasing_by exact pred_lt h
+
+/-- `hcLayers n half` of the block of `N` entries at `b`, each layer pushed after the one before. -/
+def hcGo (b N half n : UInt64) (t : T) : T :=
+  if h : 0 < n then hcGo (b + N) N (2 * half) (n - 1) (bflyGo (H := H) t b half 0 N t) else t
+termination_by n.toNat
+decreasing_by exact pred_lt h
+
+/-- One step of `mleEval` at `r`: entries `j, …, j + n - 1` of the pairs of the block at `b`,
+`v[2j] + r (v[2j + 1] + v[2j])`. -/
+def mleLayer (t0 : T) (b : UInt64) (r : H) (j n : UInt64) (t : T) : T :=
+  if h : 0 < n then
+    let x := Ops.get (H := H) t0 (b + 2 * j)
+    mleLayer t0 b r (j + 1) (n - 1) (Ops.push t (Ops.add x (Ops.mul r (Ops.add (Ops.get (H := H) t0 (b + 2 * j + 1)) x))))
+  else t
+termination_by n.toNat
+decreasing_by exact pred_lt h
+
+/-- `mleEval` of the block of `N` entries at `b` (the last pushed) at the coins' first
+coordinates `j, …, j + n - 1` (`rb + 2 j`); its value pushed last. -/
+def mleGo (rb j n b N : UInt64) (t : T) : T :=
+  if h : 0 < n then
+    mleGo rb (j + 1) (n - 1) (b + N) (N / 2) (mleLayer (H := H) t b (Ops.get (H := H) t (rb + 2 * j)) 0 (N / 2) t)
+  else Ops.push t (if N == 0 then Ops.zero else Ops.get (H := H) t b)
+termination_by n.toNat
+decreasing_by exact pred_lt h
+
+/-- `P_low~(r_tail)` (`finalEvalOf`): the final polynomial's `N = 2^fv` low coefficients, their
+`hcTransform`, its `mleEval` at the `n` coordinates from `rb`; pushed last. -/
+def finalEvalC (rb fv n : UInt64) (t : T) : T :=
+  let N := (1 : UInt64) <<< fv
+  let b := Ops.len (H := H) t
+  let t := pushFin (H := H) 0 N t
+  let t := hcGo (H := H) b N 1 fv t
+  mleGo (H := H) rb 0 n (b + N * fv) N t
+
+/-! ### `W~(r')` (`wEvalOf`, `RingFrobCoeffs`) -/
+
+/-- Word `u` of `dualBasis` (`gf64::dual_basis`), `u < 64`. -/
+def dualW (u : UInt64) : UInt64 :=
+  if u == 0 then 0x2aaaaaaaaaaaaaa9
+  else if u == 1 then 0xbffffffffffffff0
+  else if u == 2 then 0x5ffffffffffffff8
+  else if u == 3 then 0x555555555555555
+  else if u == 4 then 0xa80000000000000e
+  else if u == 5 then 0x5400000000000007
+  else if u == 6 then 0xaa0000000000000e
+  else if u == 7 then 0x5500000000000007
+  else if u == 8 then 0xaa8000000000000e
+  else if u == 9 then 0x5540000000000007
+  else if u == 10 then 0xaaa000000000000e
+  else if u == 11 then 0x5550000000000007
+  else if u == 12 then 0xaaa800000000000e
+  else if u == 13 then 0x5554000000000007
+  else if u == 14 then 0xaaaa00000000000e
+  else if u == 15 then 0x5555000000000007
+  else if u == 16 then 0xaaaa80000000000e
+  else if u == 17 then 0x5555400000000007
+  else if u == 18 then 0xaaaaa0000000000e
+  else if u == 19 then 0x5555500000000007
+  else if u == 20 then 0xaaaaa8000000000e
+  else if u == 21 then 0x5555540000000007
+  else if u == 22 then 0xaaaaaa000000000e
+  else if u == 23 then 0x5555550000000007
+  else if u == 24 then 0xaaaaaa800000000e
+  else if u == 25 then 0x5555554000000007
+  else if u == 26 then 0xaaaaaaa00000000e
+  else if u == 27 then 0x5555555000000007
+  else if u == 28 then 0xaaaaaaa80000000e
+  else if u == 29 then 0x5555555400000007
+  else if u == 30 then 0xaaaaaaaa0000000e
+  else if u == 31 then 0x5555555500000007
+  else if u == 32 then 0xaaaaaaaa8000000e
+  else if u == 33 then 0x5555555540000007
+  else if u == 34 then 0xaaaaaaaaa000000e
+  else if u == 35 then 0x5555555550000007
+  else if u == 36 then 0xaaaaaaaaa800000e
+  else if u == 37 then 0x5555555554000007
+  else if u == 38 then 0xaaaaaaaaaa00000e
+  else if u == 39 then 0x5555555555000007
+  else if u == 40 then 0xaaaaaaaaaa80000e
+  else if u == 41 then 0x5555555555400007
+  else if u == 42 then 0xaaaaaaaaaaa0000e
+  else if u == 43 then 0x5555555555500007
+  else if u == 44 then 0xaaaaaaaaaaa8000e
+  else if u == 45 then 0x5555555555540007
+  else if u == 46 then 0xaaaaaaaaaaaa000e
+  else if u == 47 then 0x5555555555550007
+  else if u == 48 then 0xaaaaaaaaaaaa800e
+  else if u == 49 then 0x5555555555554007
+  else if u == 50 then 0xaaaaaaaaaaaaa00e
+  else if u == 51 then 0x5555555555555007
+  else if u == 52 then 0xaaaaaaaaaaaaa80e
+  else if u == 53 then 0x5555555555555407
+  else if u == 54 then 0xaaaaaaaaaaaaaa0e
+  else if u == 55 then 0x5555555555555507
+  else if u == 56 then 0xaaaaaaaaaaaaaa8e
+  else if u == 57 then 0x5555555555555547
+  else if u == 58 then 0xaaaaaaaaaaaaaaae
+  else if u == 59 then 0x5555555555555557
+  else if u == 60 then 0xaaaaaaaaaaaaaaa6
+  else if u == 61 then 0x5555555555555553
+  else if u == 62 then 0xaaaaaaaaaaaaaaa4
+  else 0x5555555555555552
+/-- Squaring in `F_2[Y]/(Y^5 + Y^2 + 1)` on 5-bit masks (`sqF32`). -/
+@[inline] def sqF32w (m : UInt64) : UInt64 :=
+  (if m &&& 1 != 0 then 1 else 0) ^^^ (if m &&& 2 != 0 then 4 else 0) ^^^ (if m &&& 4 != 0 then 16 else 0)
+    ^^^ (if m &&& 8 != 0 then 10 else 0) ^^^ (if m &&& 16 != 0 then 13 else 0)
+
+/-- Entry `v` of `dualYFrob b` (`dual_y_frob[b][v]`), `b, v < 5`. -/
+def dualYw (b v : UInt64) : UInt64 :=
+  let m : UInt64 := if v == 0 then 23 else if v == 1 then 25 else if v == 2 then 9 else if v == 3 then 22 else 11
+  let m := if 0 < b then sqF32w m else m
+  let m := if 1 < b then sqF32w m else m
+  let m := if 2 < b then sqF32w m else m
+  if 3 < b then sqF32w m else m
+
+/-- Push `cur, cur alpha, …` (`n` entries): `powList`. -/
+def powGo (alpha cur : H) (n : UInt64) (t : T) : T :=
+  if h : 0 < n then powGo alpha (Ops.mul cur alpha) (n - 1) (Ops.push t cur) else t
+termination_by n.toNat
+decreasing_by exact pred_lt h
+
+/-- Push the words `dualW u, …` on the word list (`n` entries). -/
+def pushDual (u n : UInt64) (t : T) : T :=
+  if h : 0 < n then pushDual (u + 1) (n - 1) (Ops.pushW (H := H) t (dualW u)) else t
+termination_by n.toNat
+decreasing_by exact pred_lt h
+
+/-- Push the squares of the words `wb + u, …` (`n` entries). -/
+def pushSq (t0 : T) (wb u n : UInt64) (t : T) : T :=
+  if h : 0 < n then
+    let x := Ops.getW (H := H) t0 (wb + u)
+    pushSq t0 wb (u + 1) (n - 1) (Ops.pushW (H := H) t (Ops.gmul H x x))
+  else t
+termination_by n.toNat
+decreasing_by exact pred_lt h
+
+/-- `acc + sum_u pows[u] · w[u]` over `u` from `u` (`n` terms), the powers at `bP`, the words at
+`wb`, summed from the left (`esum`). -/
+def dotG (t0 : T) (bP wb u n : UInt64) (acc : H) : H :=
+  if _h : 0 < n then
+    dotG t0 bP wb (u + 1) (n - 1) (Ops.add acc (Ops.mulG (Ops.get (H := H) t0 (bP + u)) (Ops.getW (H := H) t0 (wb + u))))
+  else acc
+termination_by n.toNat
+decreasing_by exact pred_lt _h
+
+/-- `s_tab[a]` for `n` values of `a` (`sum_u pows[u] dual_u^(2^a)`), the words
+`dual_u^(2^a)` at `wb`; the next row of words is pushed as their squares. -/
+def sTabGo (bP wb n : UInt64) (t : T) : T :=
+  if h : 0 < n then
+    let t := Ops.push t (dotG (H := H) t bP wb 0 64 Ops.zero)
+    let wb' := Ops.lenW (H := H) t
+    sTabGo bP wb' (n - 1) (pushSq (H := H) t wb 0 64 t)
+  else t
+termination_by n.toNat
+decreasing_by exact pred_lt h
+
+/-- `acc` plus `Y^d x` for every `d` from `d` (`n` values) whose bit is set in the mask `m`,
+`x = Y^d pows[64 v]`. -/
+def tInner (x : H) (m d n : UInt64) (acc : H) : H :=
+  if h : 0 < n then
+    tInner (Ops.mulY x) m (d + 1) (n - 1) (if (m >>> d) &&& 1 == 1 then Ops.add acc x else acc)
+  else acc
+termination_by n.toNat
+decreasing_by exact pred_lt h
+
+/-- `t_tab[b]` summed over `v` from `v` (`n` values). -/
+def tOuter (t0 : T) (bP b v n : UInt64) (acc : H) : H :=
+  if h : 0 < n then tOuter t0 bP b (v + 1) (n - 1) (tInner (H := H) (Ops.get (H := H) t0 (bP + 64 * v)) (dualYw b v) 0 5 acc)
+  else acc
+termination_by n.toNat
+decreasing_by exact pred_lt h
+
+/-- Push `t_tab[b], …` (`n` entries). -/
+def pushT (bP b n : UInt64) (t : T) : T :=
+  if h : 0 < n then pushT bP (b + 1) (n - 1) (Ops.push t (tOuter (H := H) t bP b 0 5 Ops.zero)) else t
+termination_by n.toNat
+decreasing_by exact pred_lt h
+
+/-- Push the coefficients `c_i = t_tab[i % 5] s_tab[i % 64]`, `i` from `i` (`n` entries). -/
+def pushCoef (t0 : T) (bT bS i n : UInt64) (t : T) : T :=
+  if h : 0 < n then
+    pushCoef t0 bT bS (i + 1) (n - 1) (Ops.push t (Ops.mul (Ops.get (H := H) t0 (bT + i % 5)) (Ops.get (H := H) t0 (bS + i % 64))))
+  else t
+termination_by n.toNat
+decreasing_by exact pred_lt h
+
+/-- **`RingFrobCoeffs::new(powers_alpha(alpha))`** (`frobCoeffs (powersAlpha alpha)`): the 320
+coefficients pushed last, in order. -/
+def frobCoeffsC (alpha : H) (t : T) : T :=
+  let bP := Ops.len (H := H) t
+  let t := powGo (H := H) alpha Ops.one 320 t
+  let wb := Ops.lenW (H := H) t
+  let t := pushDual (H := H) 0 64 t
+  let bS := Ops.len (H := H) t
+  let t := sTabGo (H := H) bP wb 64 t
+  let bT := Ops.len (H := H) t
+  let t := pushT (H := H) bP 0 5 t
+  pushCoef (H := H) t bT bS 0 320 t
+
+/-- Push `add one (r_j)` for the coins' first coordinates `j, …` (`n` entries, `rb + 2 j`). -/
+def pushOnePlus (t0 : T) (rb j n : UInt64) (t : T) : T :=
+  if h : 0 < n then pushOnePlus t0 rb (j + 1) (n - 1) (Ops.push t (Ops.add Ops.one (Ops.get (H := H) t0 (rb + 2 * j)))) else t
+termination_by n.toNat
+decreasing_by exact pred_lt h
+
+/-- Push coordinates `j, …` of claim `i`'s point (`n` entries). -/
+def pushPt (i j n : UInt64) (t : T) : T :=
+  if h : 0 < n then pushPt i (j + 1) (n - 1) (Ops.push t (Ops.cpt (H := H) i j)) else t
+termination_by n.toNat
+decreasing_by exact pred_lt h
+
+/-- `p · prod_j (o_j + z_j)` over `j` from `j` (`n` factors) from the left, `o` at `ob`, `z` at `zb`. -/
+def prodGo (t0 : T) (ob zb j n : UInt64) (p : H) : H :=
+  if _h : 0 < n then
+    prodGo t0 ob zb (j + 1) (n - 1) (Ops.mul p (Ops.add (Ops.get (H := H) t0 (ob + j)) (Ops.get (H := H) t0 (zb + j))))
+  else p
+termination_by n.toNat
+decreasing_by exact pred_lt _h
+
+/-- Push the squares of the entries `zb + j, …` (`n` entries). -/
+def pushSqE (t0 : T) (zb j n : UInt64) (t : T) : T :=
+  if h : 0 < n then
+    let x := Ops.get (H := H) t0 (zb + j)
+    pushSqE t0 zb (j + 1) (n - 1) (Ops.push t (Ops.mul x x))
+  else t
+termination_by n.toNat
+decreasing_by exact pred_lt h
+
+/-- `RingFrobCoeffs::eval` without its zero test, from term `i` (`n` terms): `acc` plus
+`c_i w^(2^i) prod_j (1 + r'_j + z_j^(2^i))`, the coefficients at `cb`, `1 + r'` at `ob`, the
+`m` coordinates `z^(2^i)` at `zb`, `w^(2^i)` as `w`; the sum pushed last. -/
+def frobGo (cb ob m i n : UInt64) (w : H) (zb : UInt64) (acc : H) (t : T) : T :=
+  if h : 0 < n then
+    let acc := Ops.add acc (Ops.mul (Ops.get (H := H) t (cb + i)) (prodGo (H := H) t ob zb 0 m w))
+    let zb' := Ops.len (H := H) t
+    frobGo cb ob m (i + 1) (n - 1) (Ops.mul w w) zb' acc (pushSqE (H := H) t zb 0 m t)
+  else Ops.push t acc
+termination_by n.toNat
+decreasing_by exact pred_lt h
+
+/-- `acc` plus the claims' `RingFrobCoeffs::eval(r', z_i[6..], ep eta^j)` from claim `i`
+(`n` claims); the sum pushed last. -/
+def claimsW (cb ob m : UInt64) (eta : H) (i n : UInt64) (ep acc : H) (t : T) : T :=
+  if h : 0 < n then
+    let zb := Ops.len (H := H) t
+    let t := pushPt (H := H) i 6 m t
+    let t := frobGo (H := H) cb ob m 0 320 ep zb Ops.zero t
+    let f := Ops.get (H := H) t (Ops.len (H := H) t - 1)
+    claimsW cb ob m eta (i + 1) (n - 1) (Ops.mul ep eta) (Ops.add acc f) t
+  else Ops.push t acc
+termination_by n.toNat
+decreasing_by exact pred_lt h
+
+/-- **`W~(r')`** (`wEvalOf claims eta alpha r'`), `r'` the `m` coins' first coordinates from `rb`;
+pushed last. -/
+def wEvalC (eta alpha : H) (rb m : UInt64) (t : T) : T :=
+  let t := frobCoeffsC (H := H) alpha t
+  let cb := Ops.len (H := H) t - 320
+  let ob := Ops.len (H := H) t
+  let t := pushOnePlus (H := H) t rb 0 m t
+  claimsW (H := H) cb ob m eta 0 (Ops.claim H 0 0) Ops.one Ops.zero t
+
+/-- **The sum-check's last claim** (`BinPcsVerify.sumcheckOk`), the coins pushed from `c0` on
+(`eta`, `alpha`, then a pair per round): `claimGo` from `sigma` equals
+`P_low~(r_tail) W~(r')`. -/
+def sumcheckC (c0 : UInt64) (t : T) : T :=
+  let eta := Ops.get (H := H) t c0
+  let alpha := Ops.get (H := H) t (c0 + 1)
+  let wv := wordVars H
+  let tf := totalFolds H
+  let b := Ops.len (H := H) t
+  let t := pushComb (H := H) eta (Ops.claim H 0 0) 0 64 t
+  let fin := claimLoop (H := H) t (c0 + 2) tf 0 wv (sigGo (H := H) t b alpha 0 320)
+  let t := finalEvalC (H := H) (c0 + 2 + 2 * tf) (finalVars H) (wv - tf) t
+  let fe := Ops.get (H := H) t (Ops.len (H := H) t - 1)
+  let t := wEvalC (H := H) eta alpha (c0 + 2) wv t
+  Ops.assertZero t (Ops.add fin (Ops.mul fe (Ops.get (H := H) t (Ops.len (H := H) t - 1))))
+
+/-! ## The checks before the query phase -/
+
+/-- The checks of `verifyBound` before the query phase, on a statement and proof the code takes:
+the coins (`coinsBound`), the column checks, the sum-check's last claim, the grinding checks. -/
+def algebra (t : T) : T :=
+  let c0 := Ops.len (H := H) t
+  let w0 := Ops.lenW (H := H) t
+  let t := colsC (H := H) (coinsBound (H := H) t)
+  let t := sumcheckC (H := H) c0 t
+  if powOk H (Ops.getW (H := H) t w0) then t else Ops.assertZero t (Ops.one : H)
+
+/-- `algebra` when the code takes the statement (`wordsOk`), the claims (`claimsOk`) and the
+proof's lengths (`shapeOk`) and the token has `room`; else the evaluation is refused. -/
+def algebraChecked (t : T) : T :=
+  if wordsOk H && room (H := H) t && claimsOk H && shapeOk H then algebra (H := H) t
+  else Ops.assertZero t (Ops.one : H)
+
 end ops
 
 /-! ## Exports -/
@@ -308,5 +741,10 @@ end ops
 them (`coinsBoundChecked`: words the code does not take refuse the evaluation at once). -/
 @[export bp_coins_bound] def coinsBoundC (cx t : UInt64) : UInt64 :=
   coinsBoundChecked (H := Hd cx) (T := Tk cx) t
+
+/-- The checks of an opening inside a proof before its query phase (`algebraChecked`) from the
+token `t`; the token after them. -/
+@[export bp_algebra] def algebraC (cx t : UInt64) : UInt64 :=
+  algebraChecked (H := Hd cx) (T := Tk cx) t
 
 end Dsig.Verifier.BinPcsC

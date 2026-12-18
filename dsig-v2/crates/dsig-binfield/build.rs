@@ -11,7 +11,11 @@ fn main() {
         // directory shared by two checkouts reuses one build script binary for both.
         &std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("../../lean"),
         "Dsig/Verifier/BinPcsC.lean",
-        &[("bp_words_ok", "uint64_t %(uint64_t)"), ("bp_coins_bound", "uint64_t %(uint64_t,uint64_t)")],
+        &[
+            ("bp_words_ok", "uint64_t %(uint64_t)"),
+            ("bp_coins_bound", "uint64_t %(uint64_t,uint64_t)"),
+            ("bp_algebra", "uint64_t %(uint64_t,uint64_t)"),
+        ],
         "binfield_binpcs",
     );
 }

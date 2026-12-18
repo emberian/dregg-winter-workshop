@@ -15,7 +15,9 @@ meaning the theorems are about, in terms of `Dsig.Spine.BinPcsVerify`:
   as the compiled instance reads `BinPcsProof` (`pextM`, `pwordM`: `getD` with the zero default
   past what the proof holds); the transcript operations are `BinPcsVerify.Transcript`'s
   `align`, `absorbWord`, `absorbExt`, `challengeExt`, `drawWord`; `assertZero` clears `ok` unless
-  the value is zero.
+  the value is zero; the field operations are `E`'s (`mulG`, `mulY` and `ofLimb0` of the model,
+  a word read as `GF2_64.ofNat`), `bit a k` is `extBit a k`, `gmul` is `GF2_64`'s product, and
+  `cpt i j`, `cval i` are claim `i`'s coordinate `j` and value (zero past them).
 
 The statement the opening's verifier runs on is `BinPcsVerify.descriptorWords ms r`; `rowOk r` is
 the condition on the row under which the code's own check `BinPcsC.wordsOk` takes it
@@ -105,6 +107,15 @@ instance instModel [Permutation] (words : List Nat) (pf : Proof) (claims : List 
   drawn t := t.last
   assertZero t h := { t with ok := t.ok && decide ((show E from h) = zero) }
   claim := claimM claims
+  mul a b := (mul (show E from a) (show E from b) : E)
+  add a b := (add (show E from a) (show E from b) : E)
+  mulG a g := Spine.BinPcsVerify.mulG (show E from a) (GF2_64.ofNat g.toNat)
+  ofG g := Dsig.Crypto.RingSwitchSubfield.ofLimb0 (GF2_64.ofNat g.toNat)
+  mulY a := Spine.BinPcsVerify.mulY (show E from a)
+  bit a k := if Dsig.Spine.extBit (show E from a) k.toNat then 1 else 0
+  gmul a b := UInt64.ofNat (mul (GF2_64.ofNat a.toNat) (GF2_64.ofNat b.toNat)).val
+  cpt i j := ((claims.getD i.toNat ([], zero)).1.getD j.toNat zero : E)
+  cval i := ((claims.getD i.toNat ([], zero)).2 : E)
 
 /-! ## The row the statement names -/
 
@@ -114,7 +125,8 @@ def rowOk (r : Row) : Bool :=
     && decide (r.finalVars ≤ r.bitVars - 6) && decide (r.folds.length ≤ 64) && r.folds.all (· ≤ 64)
     && decide (r.folds.headD 0 ≤ r.bitVars - 6 + r.logInvRate)
     && decide (r.bitVars - 6 + r.logInvRate - r.folds.headD 0 < 64) && decide (r.queries < 2 ^ 24)
-    && decide (r.finalVars ≤ 32) && decide (r.powBits ≤ 63) && decide (1 ≤ r.folds.length)
+    && decide (r.finalVars ≤ 16) && decide (r.powBits ≤ 63) && decide (1 ≤ r.folds.length)
+    && decide (r.folds.sum = r.bitVars - 6 - r.finalVars)
 
 structure RowOk (r : Row) : Prop where
   bv6 : 6 ≤ r.bitVars
@@ -126,14 +138,15 @@ structure RowOk (r : Row) : Prop where
   f0 : r.folds.headD 0 ≤ r.bitVars - 6 + r.logInvRate
   bits : r.bitVars - 6 + r.logInvRate - r.folds.headD 0 < 64
   q : r.queries < 2 ^ 24
-  fv32 : r.finalVars ≤ 32
+  fv16 : r.finalVars ≤ 16
   pow : r.powBits ≤ 63
   nst1 : 1 ≤ r.folds.length
+  sum : r.folds.sum = r.bitVars - 6 - r.finalVars
 
 theorem RowOk.of {r : Row} (h : rowOk r = true) : RowOk r := by
   simp only [rowOk, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at h
-  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩, h6⟩, h7⟩, h8⟩, h9⟩, h10⟩, h11⟩, h12⟩ := h
-  exact ⟨h1, h2, h3, h4, h5, fun k hk => by simpa using h6 k hk, h7, h8, h9, h10, h11, h12⟩
+  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩, h6⟩, h7⟩, h8⟩, h9⟩, h10⟩, h11⟩, h12⟩, h13⟩ := h
+  exact ⟨h1, h2, h3, h4, h5, fun k hk => by simpa using h6 k hk, h7, h8, h9, h10, h11, h12, h13⟩
 
 /-- Every row a descriptor may name has `rowOk`. -/
 theorem descriptorRows_rowOk : descriptorRows.all rowOk = true := by decide +kernel
