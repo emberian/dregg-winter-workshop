@@ -57,6 +57,13 @@ const LABEL_LEAF_FINALS: &[u8] = b"dsig-spine/channel/leaf-finals";
 const LABEL_COL_SC: &[u8] = b"dsig-spine/channel/col-sc";
 const LABEL_COL_FINAL: &[u8] = b"dsig-spine/channel/col-final";
 const LABEL_BITS: &[u8] = b"dsig-spine/channel/field-bits";
+const LABEL_BATCH: &[u8] = b"dsig-spine/channel/batch";
+const LABEL_BATCH_SC: &[u8] = b"dsig-spine/channel/batch-sc";
+const LABEL_BATCH_VALUES: &[u8] = b"dsig-spine/channel/batch-values";
+const LABEL_RUN_SC: &[u8] = b"dsig-spine/channel/run-sc";
+const LABEL_RUN_FINAL: &[u8] = b"dsig-spine/channel/run-final";
+const LABEL_RUN_BITS: &[u8] = b"dsig-spine/channel/run-bits";
+const LABEL_RUN_SEG: &[u8] = b"dsig-spine/channel/run-seg";
 
 const PROOF_MAGIC: &[u8; 4] = b"CHN2";
 const MAX_ROW_STRIDE_VARS: usize = 30;
@@ -1130,6 +1137,241 @@ fn verify_ragged_grand_product_in<A: Algebra>(
 }
 
 // ------------------------------------------------------------------------------------------------
+// Batch ports: rows whose fields are public keys, a broadcast word or a run's words
+// ------------------------------------------------------------------------------------------------
+
+/// A field of a batch port's rows (Lean `Dsig.Piop.MemBatch`, weights `Dsig.Piop.BatchWeights`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BatchField {
+    /// Row `i` carries the public word `base + (i << stride_log)` (mod `2^64`).
+    Key { base: u64, stride_log: u32 },
+    /// Every row carries word `word` of segment `seg`.
+    Word { seg: SegId, word: usize },
+    /// Row `i` carries word `at + i` of segment `seg` (zero past the segment's end).
+    Run { seg: SegId, at: usize },
+}
+
+/// A **batch port**: `2^row_vars` rows, enabled exactly below `n` (public), whose tuple fields
+/// are [`BatchField`]s: a span's accesses as one port, with no committed tuple per row. The
+/// verifier computes the enable and key fields' extensions itself (Lean `prefixW`, `keyDotP`);
+/// a broadcast word and a run are linear claims on their segments, reduced per segment by one
+/// sum-check over its words (weights `shiftEqP` for a run at any offset, Lean `mle_shift`) and
+/// one over the 64 bits of a word.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChannelBatch {
+    pub n: usize,
+    pub row_vars: usize,
+    pub fields: Vec<BatchField>,
+}
+
+impl ChannelBatch {
+    fn validate_in_layout(&self, layout: &Layout) -> Result<(), ChannelError> {
+        if self.row_vars > MAX_ROW_VARS || self.n > 1usize << self.row_vars {
+            return Err(ChannelError::PortShape);
+        }
+        for f in &self.fields {
+            match *f {
+                BatchField::Key { stride_log, .. } if stride_log >= 64 => return Err(ChannelError::PortShape),
+                BatchField::Word { seg, word } => {
+                    let s = layout.segments().get(seg.0).ok_or(ChannelError::PortShape)?;
+                    if s.vars < 6 || word >= 1usize << (s.vars - 6) {
+                        return Err(ChannelError::PortShape);
+                    }
+                }
+                BatchField::Run { seg, .. } => {
+                    let s = layout.segments().get(seg.0).ok_or(ChannelError::PortShape)?;
+                    if s.vars < 6 {
+                        return Err(ChannelError::PortShape);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn absorb(&self, t: &mut PublicHeader<'_>) {
+        t.absorb_count(LABEL_BATCH, self.n);
+        t.absorb_word(LABEL_BATCH, self.row_vars as u64);
+        t.absorb_count(LABEL_BATCH, self.fields.len());
+        for f in &self.fields {
+            let (tag, a, b) = match *f {
+                BatchField::Key { base, stride_log } => (0u64, base, stride_log as u64),
+                BatchField::Word { seg, word } => (1, seg.0 as u64, word as u64),
+                BatchField::Run { seg, at } => (2, seg.0 as u64, at as u64),
+            };
+            t.absorb_words(LABEL_BATCH, &[tag, a, b]);
+        }
+    }
+
+    fn field_word(f: &BatchField, table: &Bits<'_>, i: usize) -> u64 {
+        match *f {
+            BatchField::Key { base, stride_log } => base.wrapping_add((i as u64).wrapping_shl(stride_log)),
+            BatchField::Word { seg, word } => table.segment(seg)[word],
+            BatchField::Run { seg, at } => table.segment(seg).get(at + i).copied().unwrap_or(0),
+        }
+    }
+
+    /// The rows' enables, tuple values and leaves, and the product of the leaves.
+    fn eval_rows(&self, table: &Bits<'_>, alpha_pows: &[BinExt], gamma: BinExt) -> (Vec<bool>, Vec<BinExt>, Vec<BinExt>, BinExt) {
+        let rows = 1usize << self.row_vars;
+        let mut ens = vec![false; rows];
+        let mut ts = vec![BinExt::ZERO; rows];
+        let mut leaves = vec![BinExt::ONE; rows];
+        let mut prod = BinExt::ONE;
+        for i in 0..rows {
+            let mut t = BinExt::ZERO;
+            for (idx, f) in self.fields.iter().enumerate() {
+                let w = Self::field_word(f, table, i);
+                if w != 0 {
+                    t ^= alpha_pows[idx].mul_gf64(GF2_64(w));
+                }
+            }
+            ts[i] = t;
+            if i < self.n {
+                ens[i] = true;
+                leaves[i] = gamma ^ t;
+                prod *= leaves[i];
+            }
+        }
+        (ens, ts, leaves, prod)
+    }
+}
+
+/// `x^j` in the extension: bit `j` of a word.
+fn bit_ext(j: usize) -> BinExt {
+    BinExt::ONE.mul_gf64(GF2_64(1u64 << j))
+}
+
+/// A word in the extension.
+fn word_ext(w: u64) -> BinExt {
+    BinExt::ONE.mul_gf64(GF2_64(w))
+}
+
+/// `eq(w, k)` at `k`'s bits (least significant first), zero for `k >= 2^|w|` (Lean `eqAt`).
+fn eq_at(w: &[BinExt], k: u128) -> BinExt {
+    if w.len() < 128 && k >> w.len() != 0 {
+        return BinExt::ZERO;
+    }
+    w.iter().enumerate().fold(BinExt::ONE, |acc, (b, &wb)| acc * if (k >> b) & 1 == 1 { wb } else { BinExt::ONE ^ wb })
+}
+
+/// `Σ_{l < n} eq(z, l)` (Lean `Tiling.prefixW`).
+fn eq_prefix(z: &[BinExt], n: u128) -> BinExt {
+    match z.split_first() {
+        None => if n == 0 { BinExt::ZERO } else { BinExt::ONE },
+        Some((&z0, z)) => {
+            let b = eq_prefix(z, n / 2);
+            if n % 2 == 1 { b ^ ((BinExt::ONE ^ z0) * eq_at(z, n / 2)) } else { b }
+        }
+    }
+}
+
+/// `(W₀, W₁)`, `W_c = Σ_{i < 2^|z|} eq(z, i) eq(w, s + i + c)` (Lean `BatchWeights.shiftEqP`).
+fn shift_eq_p(z: &[BinExt], w: &[BinExt], s: u128) -> (BinExt, BinExt) {
+    match z.split_first() {
+        None => (eq_at(w, s), eq_at(w, s + 1)),
+        Some((&z0, z)) => {
+            let (w0, wt) = match w.split_first() {
+                Some((&a, t)) => (a, t),
+                None => (BinExt::ZERO, w),
+            };
+            let g = shift_eq_p(z, wt, s / 2);
+            let pick = |c: u128| if c == 0 { g.0 } else { g.1 };
+            let eqb = |t: u128| if t % 2 == 1 { w0 } else { BinExt::ONE ^ w0 };
+            let at = |c: u128| {
+                let (t0, t1) = (s % 2 + c, s % 2 + 1 + c);
+                ((BinExt::ONE ^ z0) * eqb(t0) * pick(t0 / 2)) ^ (z0 * eqb(t1) * pick(t1 / 2))
+            };
+            (at(0), at(1))
+        }
+    }
+}
+
+/// `Σ_j β_j bit_j(n)` (Lean `BatchWeights.bitDot`).
+fn bit_dot(beta: &[BinExt], n: u128) -> BinExt {
+    beta.iter().enumerate().fold(BinExt::ZERO, |acc, (j, &b)| if j < 128 && (n >> j) & 1 == 1 { acc ^ b } else { acc })
+}
+
+/// `(K₀, K₁)`, `K_c = Σ_{i < 2^|z|} eq(z, i) bitDot β (s + i + c)` (Lean `BatchWeights.keyDotP`).
+fn key_dot_p(z: &[BinExt], beta: &[BinExt], s: u128) -> (BinExt, BinExt) {
+    match (z.split_first(), beta.split_first()) {
+        (None, _) => (bit_dot(beta, s), bit_dot(beta, s + 1)),
+        (Some(_), None) => (BinExt::ZERO, BinExt::ZERO),
+        (Some((&z0, z)), Some((&b0, beta))) => {
+            let g = key_dot_p(z, beta, s / 2);
+            let pick = |c: u128| if c == 0 { g.0 } else { g.1 };
+            let bit = |t: u128| (if t % 2 == 1 { b0 } else { BinExt::ZERO }) ^ pick(t / 2);
+            let at = |c: u128| ((BinExt::ONE ^ z0) * bit(s % 2 + c)) ^ (z0 * bit(s % 2 + 1 + c));
+            (at(0), at(1))
+        }
+    }
+}
+
+/// The extension at `z` of the public keys `base + (i << stride_log)` as field elements: the low
+/// `stride_log` bits are `base`'s, the rest `base >> stride_log` plus the row (Lean `mle_keys`).
+fn key_weight(z: &[BinExt], base: u64, stride_log: u32) -> BinExt {
+    let sl = stride_log as usize;
+    let beta: Vec<BinExt> = (0..64).map(bit_ext).collect();
+    let low = if sl == 0 { 0 } else { base & ((1u64 << sl) - 1) };
+    bit_dot(&beta[..sl], low as u128) ^ key_dot_p(z, &beta[sl..], (base >> sl) as u128).0
+}
+
+/// One batch port's proof: its product, its leaf sum-check, and the value at the leaf point of
+/// each field that is not a public key (in field order).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChannelBatchProof {
+    pub prod: BinExt,
+    pub leaf_rounds: Vec<Vec<BinExt>>,
+    pub values: Vec<BinExt>,
+}
+
+/// One segment's reduction of the batch ports' linear claims on it: a sum-check over its words,
+/// the words' extension at its point, a sum-check over the 64 bits, and the segment's value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunSegProof {
+    pub word_rounds: Vec<[BinExt; 2]>,
+    pub word_val: BinExt,
+    pub bit_rounds: Vec<[BinExt; 2]>,
+    pub seg_val: BinExt,
+}
+
+/// A linear claim of a batch port on a segment: a broadcast word, or a run at `at` read with the
+/// row point `z`.
+#[derive(Clone, Debug)]
+enum SegClaim {
+    Word(usize),
+    Run(usize, Vec<BinExt>),
+}
+
+impl SegClaim {
+    /// Its weight at the segment's word point `w` (Lean `eqAt`, `shiftEqP`).
+    fn weight(&self, w: &[BinExt]) -> BinExt {
+        match self {
+            SegClaim::Word(k) => eq_at(w, *k as u128),
+            SegClaim::Run(at, z) => shift_eq_p(z, w, *at as u128).0,
+        }
+    }
+}
+
+/// The segments the batches' claims are on, in order of first use, with each claim's index.
+fn claim_segments(batches: &[&ChannelBatch]) -> Vec<SegId> {
+    let mut segs: Vec<SegId> = Vec::new();
+    for b in batches {
+        for f in &b.fields {
+            let s = match *f {
+                BatchField::Word { seg, .. } | BatchField::Run { seg, .. } => seg,
+                BatchField::Key { .. } => continue,
+            };
+            if !segs.contains(&s) {
+                segs.push(s);
+            }
+        }
+    }
+    segs
+}
+
+// ------------------------------------------------------------------------------------------------
 // Transparent coprocessor (`ChannelCo` / `RaggedChannelCo`)
 // ------------------------------------------------------------------------------------------------
 
@@ -1188,6 +1430,10 @@ pub struct ChannelProof {
     pub emit: Vec<ChannelPortProof>,
     /// One leaf/column reduction proof per active receive port (in descriptor order).
     pub recv: Vec<ChannelPortProof>,
+    /// One proof per batch port (emit batches, then receive batches).
+    pub batches: Vec<ChannelBatchProof>,
+    /// One reduction per segment the batch ports' claims are on, in order of first use.
+    pub runs: Vec<RunSegProof>,
 }
 
 impl ChannelProof {
@@ -1195,6 +1441,12 @@ impl ChannelProof {
         self.gkr.as_ref().map_or(0, RaggedGrandProductProof::byte_len)
             + self.emit.iter().map(ChannelPortProof::byte_len).sum::<usize>()
             + self.recv.iter().map(ChannelPortProof::byte_len).sum::<usize>()
+            + self
+                .batches
+                .iter()
+                .map(|b| BIN_EXT_BYTES * (1 + b.leaf_rounds.iter().map(Vec::len).sum::<usize>() + b.values.len()))
+                .sum::<usize>()
+            + self.runs.iter().map(|r| BIN_EXT_BYTES * (2 * r.word_rounds.len() + 2 * r.bit_rounds.len() + 2)).sum::<usize>()
     }
 
     /// Canonical little-endian binary encoding (`b"CHN2"` magic).
@@ -1215,6 +1467,27 @@ impl ChannelProof {
         w.count(self.recv.len());
         for p in &self.recv {
             p.write_to(&mut w);
+        }
+        // Batch ports are an optional section: a proof without them encodes as before.
+        if !self.batches.is_empty() || !self.runs.is_empty() {
+            w.count(self.batches.len());
+            for b in &self.batches {
+                w.ext(b.prod);
+                w.rounds(&b.leaf_rounds);
+                w.count(b.values.len());
+                w.exts(&b.values);
+            }
+            w.count(self.runs.len());
+            for r in &self.runs {
+                for rounds in [&r.word_rounds, &r.bit_rounds] {
+                    w.count(rounds.len());
+                    for pair in rounds {
+                        w.exts(pair);
+                    }
+                }
+                w.ext(r.word_val);
+                w.ext(r.seg_val);
+            }
         }
         w.finish()
     }
@@ -1238,8 +1511,31 @@ impl ChannelProof {
         for _ in 0..n_recv {
             recv.push(ChannelPortProof::read_from(&mut r)?);
         }
+        let (mut batches, mut runs) = (Vec::new(), Vec::new());
+        if r.remaining() > 0 {
+            let n_b = r.count_within(usize::MAX, BIN_EXT_BYTES)?;
+            for _ in 0..n_b {
+                let prod = r.ext()?;
+                let leaf_rounds = r.rounds()?;
+                let n_v = r.count()?;
+                let values = r.exts(n_v)?;
+                batches.push(ChannelBatchProof { prod, leaf_rounds, values });
+            }
+            let n_r = r.count_within(usize::MAX, 2 * BIN_EXT_BYTES)?;
+            for _ in 0..n_r {
+                let mut pairs = || -> Option<Vec<[BinExt; 2]>> {
+                    let n = r.count()?;
+                    Some(r.exts(n.checked_mul(2)?)?.chunks_exact(2).map(|c| [c[0], c[1]]).collect())
+                };
+                let word_rounds = pairs()?;
+                let bit_rounds = pairs()?;
+                let word_val = r.ext()?;
+                let seg_val = r.ext()?;
+                runs.push(RunSegProof { word_rounds, word_val, bit_rounds, seg_val });
+            }
+        }
         r.finish()?;
-        Some(Self { gkr, emit, recv })
+        Some(Self { gkr, emit, recv, batches, runs })
     }
 }
 
@@ -1249,6 +1545,9 @@ impl ChannelProof {
 pub struct ChannelCo {
     pub emit: Vec<ChannelPort>,
     pub recv: Vec<ChannelPort>,
+    /// Batch ports on the emit side and on the receive side ([`ChannelBatch`]).
+    pub emit_batches: Vec<ChannelBatch>,
+    pub recv_batches: Vec<ChannelBatch>,
 }
 
 /// Alias highlighting that [`ChannelCo`] runs one batched `OnePad_ν` ragged grand-product GKR
@@ -1261,7 +1560,18 @@ impl ChannelCo {
         for p in emit.iter().chain(recv.iter()) {
             p.validate_geometry()?;
         }
-        Ok(Self { emit, recv })
+        Ok(Self { emit, recv, emit_batches: Vec::new(), recv_batches: Vec::new() })
+    }
+
+    /// The same channel with batch ports on each side.
+    pub fn with_batches(mut self, emit: Vec<ChannelBatch>, recv: Vec<ChannelBatch>) -> Self {
+        self.emit_batches = emit;
+        self.recv_batches = recv;
+        self
+    }
+
+    fn batches(&self) -> Vec<&ChannelBatch> {
+        self.emit_batches.iter().chain(&self.recv_batches).collect()
     }
 
     fn bind(&self, layout: &Layout, t: &mut PublicHeader<'_>) -> Result<(Vec<BinExt>, BinExt), ChannelError> {
@@ -1276,9 +1586,19 @@ impl ChannelCo {
         for p in &self.recv {
             p.absorb(LABEL_CHANNEL, t);
         }
+        let batches = self.batches();
+        if !batches.is_empty() {
+            t.absorb_count(LABEL_BATCH, self.emit_batches.len());
+            t.absorb_count(LABEL_BATCH, self.recv_batches.len());
+            for b in &batches {
+                b.validate_in_layout(layout)?;
+                b.absorb(t);
+            }
+        }
         let alpha = t.draw_challenge();
         let gamma = t.draw_challenge();
-        let alpha_pows = alpha_powers(alpha, max_tuple_width(&self.emit, &self.recv));
+        let width = batches.iter().map(|b| b.fields.len()).fold(max_tuple_width(&self.emit, &self.recv), usize::max);
+        let alpha_pows = alpha_powers(alpha, width);
         Ok((alpha_pows, gamma))
     }
 
@@ -1403,6 +1723,199 @@ impl ChannelCo {
     }
 }
 
+impl ChannelCo {
+    /// A batch port's leaf sum-check from the GKR's leaf claim `(rho_r, leaf_val)`: the
+    /// non-key fields' values at the leaf point are sent; their linear claims are returned.
+    fn prove_batch_leaf_in(
+        b: &ChannelBatch,
+        table: &Bits<'_>,
+        gamma: BinExt,
+        ens: Vec<bool>,
+        ts: Vec<BinExt>,
+        prod: BinExt,
+        rho_r: &[BinExt],
+        tx: &mut Tx<'_>,
+    ) -> (ChannelBatchProof, Vec<(SegId, SegClaim, BinExt)>) {
+        let g1 = gamma ^ BinExt::ONE;
+        let a_vec: Vec<BinExt> = ens.into_iter().map(BinExt::from_bit).collect();
+        let b_vec: Vec<BinExt> = ts.into_iter().map(|tv| g1 ^ tv).collect();
+        let mut oracle = BilinearOracle { e: eq_table(rho_r), a: a_vec, b: b_vec };
+        let mut leaf_rounds = Vec::with_capacity(b.row_vars);
+        let mut r_star = Vec::with_capacity(b.row_vars);
+        for _ in 0..b.row_vars {
+            let msg = encode_round_evals(&oracle.round_evals());
+            leaf_rounds.push(tx.send(LABEL_BATCH_SC, &msg));
+            let r = tx.draw_challenge();
+            r_star.push(r);
+            oracle.bind(r);
+        }
+        let eq_r = eq_table(&r_star);
+        let mut values = Vec::new();
+        let mut claims = Vec::new();
+        for f in &b.fields {
+            match *f {
+                BatchField::Key { .. } => {}
+                BatchField::Word { seg, word } => {
+                    let v = word_ext(table.segment(seg)[word]);
+                    values.push(v);
+                    claims.push((seg, SegClaim::Word(word), v));
+                }
+                BatchField::Run { seg, at } => {
+                    let words = table.segment(seg);
+                    let v = eq_r
+                        .iter()
+                        .enumerate()
+                        .fold(BinExt::ZERO, |acc, (i, &e)| acc ^ e.mul_gf64(GF2_64(words.get(at + i).copied().unwrap_or(0))));
+                    values.push(v);
+                    claims.push((seg, SegClaim::Run(at, r_star.clone()), v));
+                }
+            }
+        }
+        let sent = tx.send(LABEL_BATCH_VALUES, &values);
+        for (c, v) in claims.iter_mut().zip(&sent) {
+            c.2 = *v;
+        }
+        (ChannelBatchProof { prod, leaf_rounds, values: sent }, claims)
+    }
+
+    /// The batch ports' claims reduced per segment: a random combination, a sum-check over the
+    /// segment's words, then one over a word's bits, ending at one point of the segment.
+    fn prove_runs_in(
+        table: &Bits<'_>,
+        segs: &[SegId],
+        claims: &[(SegId, SegClaim, BinExt)],
+        tx: &mut Tx<'_>,
+    ) -> (Vec<RunSegProof>, Vec<Claim>) {
+        let lambdas = tx.draw_challenges(claims.len());
+        let mut proofs = Vec::with_capacity(segs.len());
+        let mut out = Vec::with_capacity(segs.len());
+        for &seg in segs {
+            let words = table.segment(seg);
+            let m = table.layout.segment(seg).vars - 6;
+            let mut wv = vec![BinExt::ZERO; 1 << m];
+            for ((s, c, _), &l) in claims.iter().zip(&lambdas) {
+                if *s != seg {
+                    continue;
+                }
+                match c {
+                    SegClaim::Word(k) => wv[*k] ^= l,
+                    SegClaim::Run(at, z) => {
+                        for (i, e) in eq_table(z).into_iter().enumerate() {
+                            if let Some(x) = wv.get_mut(at + i) {
+                                *x ^= l * e;
+                            }
+                        }
+                    }
+                }
+            }
+            let av: Vec<BinExt> = words.iter().map(|&x| word_ext(x)).collect();
+            let (word_rounds, rho_w, word_val) = prove_quad_tx(wv, av, LABEL_RUN_SC, tx);
+            let word_val = tx.send(LABEL_RUN_FINAL, &[word_val])[0];
+            let rows = ChannelPort { seg, num_rows: 1 << m, row_stride_vars: 6, en_bit_offset: 0, word_offsets: Vec::new(), word_bits: Vec::new() };
+            let m_col = fold_rows_to_cols(&rows, words, &eq_table(&rho_w));
+            let w_col: Vec<BinExt> = (0..64).map(bit_ext).collect();
+            let (bit_rounds, rho_b, seg_val) = prove_quad_tx(w_col, m_col, LABEL_RUN_BITS, tx);
+            let seg_val = tx.send(LABEL_RUN_SEG, &[seg_val])[0];
+            let mut point = rho_b;
+            point.extend_from_slice(&rho_w);
+            out.push((table.layout.lift(seg, &point), seg_val));
+            proofs.push(RunSegProof { word_rounds, word_val, bit_rounds, seg_val });
+        }
+        (proofs, out)
+    }
+
+    /// The verifier's side of [`Self::prove_batch_leaf_in`]: the leaf check with the enable and
+    /// key fields evaluated publicly, and the batch's linear claims.
+    #[allow(clippy::too_many_arguments)]
+    fn verify_batch_leaf_in<A: Algebra>(
+        b: &ChannelBatch,
+        alpha_pows: &[BinExt],
+        gamma: BinExt,
+        rho_r: &[BinExt],
+        leaf_val: A::V,
+        proof: &ChannelBatchProof,
+        a: &mut A,
+        t: &mut BinTranscript,
+    ) -> Result<Vec<(SegId, SegClaim, A::V)>, ChannelError> {
+        let g1 = gamma ^ BinExt::ONE;
+        let target = leaf_val + A::V::from(BinExt::ONE);
+        let (r_star, f_leaf) =
+            hidden::verify_rounds(a, t, LABEL_BATCH_SC, target, &proof.leaf_rounds, b.row_vars, 3).ok_or(ChannelError::ProofShape)?;
+        let n_values = b.fields.iter().filter(|f| !matches!(f, BatchField::Key { .. })).count();
+        if proof.values.len() != n_values {
+            return Err(ChannelError::ProofShape);
+        }
+        let values = a.recv(t, LABEL_BATCH_VALUES, &proof.values);
+        let mut t_val = A::V::from(g1);
+        let mut claims = Vec::with_capacity(n_values);
+        let mut vi = values.into_iter();
+        for (idx, f) in b.fields.iter().enumerate() {
+            match *f {
+                BatchField::Key { base, stride_log } => t_val = t_val + A::V::from(alpha_pows[idx] * key_weight(&r_star, base, stride_log)),
+                BatchField::Word { seg, word } => {
+                    let v = vi.next().ok_or(ChannelError::ProofShape)?;
+                    t_val = t_val + v.clone() * alpha_pows[idx];
+                    claims.push((seg, SegClaim::Word(word), v));
+                }
+                BatchField::Run { seg, at } => {
+                    let v = vi.next().ok_or(ChannelError::ProofShape)?;
+                    t_val = t_val + v.clone() * alpha_pows[idx];
+                    claims.push((seg, SegClaim::Run(at, r_star.clone()), v));
+                }
+            }
+        }
+        let en = eq_prefix(&r_star, b.n as u128);
+        if !a.zero(t_val * (eq_eval(rho_r, &r_star) * en) + f_leaf) {
+            return Err(ChannelError::LeafFinal);
+        }
+        Ok(claims)
+    }
+
+    fn verify_runs_in<A: Algebra>(
+        layout: &Layout,
+        segs: &[SegId],
+        claims: Vec<(SegId, SegClaim, A::V)>,
+        proofs: &[RunSegProof],
+        a: &mut A,
+        t: &mut BinTranscript,
+    ) -> Result<Vec<(Vec<BinExt>, A::V)>, ChannelError> {
+        if proofs.len() != segs.len() {
+            return Err(ChannelError::ProofShape);
+        }
+        let lambdas: Vec<BinExt> = (0..claims.len()).map(|_| t.challenge_ext()).collect();
+        let mut out = Vec::with_capacity(segs.len());
+        for (&seg, p) in segs.iter().zip(proofs) {
+            let m = layout.segment(seg).vars - 6;
+            let mut target = A::V::from(BinExt::ZERO);
+            for ((s, _, v), &l) in claims.iter().zip(&lambdas) {
+                if *s == seg {
+                    target = target + v.clone() * l;
+                }
+            }
+            let (rho_w, f) = hidden::verify_quad_rounds(a, t, LABEL_RUN_SC, target, &p.word_rounds, m).ok_or(ChannelError::ProofShape)?;
+            let word_val = a.recv(t, LABEL_RUN_FINAL, &[p.word_val]).remove(0);
+            let weight = claims
+                .iter()
+                .zip(&lambdas)
+                .filter(|((s, _, _), _)| *s == seg)
+                .fold(BinExt::ZERO, |acc, ((_, c, _), &l)| acc ^ (l * c.weight(&rho_w)));
+            if !a.zero(word_val.clone() * weight + f) {
+                return Err(ChannelError::LinearFinal);
+            }
+            let (rho_b, f2) = hidden::verify_quad_rounds(a, t, LABEL_RUN_BITS, word_val, &p.bit_rounds, 6).ok_or(ChannelError::ProofShape)?;
+            let seg_val = a.recv(t, LABEL_RUN_SEG, &[p.seg_val]).remove(0);
+            let wbit = eq_table(&rho_b).iter().enumerate().fold(BinExt::ZERO, |acc, (j, &e)| acc ^ (e * bit_ext(j)));
+            if !a.zero(seg_val.clone() * wbit + f2) {
+                return Err(ChannelError::LinearFinal);
+            }
+            let mut point = rho_b;
+            point.extend_from_slice(&rho_w);
+            out.push((layout.lift(seg, &point), seg_val));
+        }
+        Ok(out)
+    }
+}
+
 impl CoProver for ChannelCo {
     type Proof = ChannelProof;
     type Error = ChannelError;
@@ -1434,11 +1947,11 @@ impl Coprocessor for ChannelCo {
     type Proof = ChannelProof;
     type Error = ChannelError;
 
-    fn hidden_shape(&self, _layout: &Layout) -> HiddenShape {
+    fn hidden_shape(&self, layout: &Layout) -> HiddenShape {
         let active_emit: Vec<&ChannelPort> = self.emit.iter().filter(|p| p.is_active()).collect();
         let active_recv: Vec<&ChannelPort> = self.recv.iter().filter(|p| p.is_active()).collect();
-        let n_emit = active_emit.len();
-        let n_recv = active_recv.len();
+        let n_emit = active_emit.len() + self.emit_batches.len();
+        let n_recv = active_recv.len() + self.recv_batches.len();
         let n_ports = n_emit + n_recv;
         if n_ports == 0 {
             return HiddenShape { sends: 0, products: 0 };
@@ -1447,6 +1960,7 @@ impl Coprocessor for ChannelCo {
             .iter()
             .chain(&active_recv)
             .map(|p| p.row_vars())
+            .chain(self.batches().iter().map(|b| b.row_vars))
             .max()
             .unwrap_or(0);
         let kappa = n_ports.next_power_of_two().trailing_zeros() as usize;
@@ -1460,7 +1974,16 @@ impl Coprocessor for ChannelCo {
             .iter()
             .chain(&active_recv)
             .map(|p| 1 + 3 * p.row_vars() + 2 + 2 * p.row_stride_vars + 1)
-            .sum();
+            .sum::<usize>()
+            + self
+                .batches()
+                .iter()
+                .map(|b| 1 + 3 * b.row_vars + b.fields.iter().filter(|f| !matches!(f, BatchField::Key { .. })).count())
+                .sum::<usize>()
+            + claim_segments(&self.batches())
+                .iter()
+                .map(|&s| 2 * (layout.segment(s).vars - 6) + 1 + 2 * 6 + 1)
+                .sum::<usize>();
         let products = n_emit.saturating_sub(1) + n_recv.saturating_sub(1) + n_max + n_ports;
         HiddenShape { sends: gkr_sends + port_sends, products }
     }
@@ -1486,6 +2009,14 @@ impl Coprocessor for ChannelCo {
             all_prods.push(prod);
             emit_data.push((ens, ts));
         }
+        let mut batch_data = Vec::with_capacity(self.emit_batches.len() + self.recv_batches.len());
+        for b in &self.emit_batches {
+            let (ens, ts, leaves, prod) = b.eval_rows(table, &alpha_pows, gamma);
+            emit_prods.push(prod);
+            all_leaves.push(leaves);
+            all_prods.push(prod);
+            batch_data.push((ens, ts));
+        }
 
         let mut recv_data = Vec::with_capacity(active_recv.len());
         let mut recv_prods = Vec::with_capacity(active_recv.len());
@@ -1496,12 +2027,19 @@ impl Coprocessor for ChannelCo {
             all_prods.push(prod);
             recv_data.push((ens, ts));
         }
+        for b in &self.recv_batches {
+            let (ens, ts, leaves, prod) = b.eval_rows(table, &alpha_pows, gamma);
+            recv_prods.push(prod);
+            all_leaves.push(leaves);
+            all_prods.push(prod);
+            batch_data.push((ens, ts));
+        }
 
         let sent_emit_prods = tx.send(LABEL_PRODS, &emit_prods);
         let sent_recv_prods = tx.send(LABEL_PRODS, &recv_prods);
 
         if all_leaves.is_empty() {
-            return Ok((ChannelProof { gkr: None, emit: Vec::new(), recv: Vec::new() }, Vec::new()));
+            return Ok((ChannelProof { gkr: None, emit: Vec::new(), recv: Vec::new(), batches: Vec::new(), runs: Vec::new() }, Vec::new()));
         }
 
         let (gkr, leaf_claims) = prove_ragged_grand_product_in(all_leaves, &all_prods, LABEL_GKR, tx)?;
@@ -1510,7 +2048,9 @@ impl Coprocessor for ChannelCo {
         let mut recv_proofs = Vec::with_capacity(active_recv.len());
         let mut claims = Vec::with_capacity(active_emit.len() + active_recv.len());
 
-        let (emit_leaf_claims, recv_leaf_claims) = leaf_claims.split_at(active_emit.len());
+        let (emit_leaf_claims, rest) = leaf_claims.split_at(active_emit.len());
+        let (emit_batch_claims, rest) = rest.split_at(self.emit_batches.len());
+        let (recv_leaf_claims, recv_batch_claims) = rest.split_at(active_recv.len());
         for (((&port, (ens, ts)), &sent_prod), (rho_r, leaf_val)) in active_emit
             .iter()
             .zip(emit_data)
@@ -1534,7 +2074,29 @@ impl Coprocessor for ChannelCo {
             claims.push(claim);
         }
 
-        Ok((ChannelProof { gkr: Some(gkr), emit: emit_proofs, recv: recv_proofs }, claims))
+        let batches = self.batches();
+        let batch_prods: Vec<BinExt> = sent_emit_prods[active_emit.len()..]
+            .iter()
+            .chain(&sent_recv_prods[active_recv.len()..])
+            .copied()
+            .collect();
+        let mut batch_proofs = Vec::with_capacity(batches.len());
+        let mut seg_claims = Vec::new();
+        for (((b, (ens, ts)), prod), (rho_r, _)) in
+            batches.iter().zip(batch_data).zip(batch_prods).zip(emit_batch_claims.iter().chain(recv_batch_claims))
+        {
+            let (bp, cs) = Self::prove_batch_leaf_in(b, table, gamma, ens, ts, prod, rho_r, tx);
+            batch_proofs.push(bp);
+            seg_claims.extend(cs);
+        }
+        let (runs, run_claims) = if batches.is_empty() {
+            (Vec::new(), Vec::new())
+        } else {
+            Self::prove_runs_in(table, &claim_segments(&batches), &seg_claims, tx)
+        };
+        claims.extend(run_claims);
+
+        Ok((ChannelProof { gkr: Some(gkr), emit: emit_proofs, recv: recv_proofs, batches: batch_proofs, runs }, claims))
     }
 
     fn verify_in<A: Algebra>(
@@ -1551,8 +2113,15 @@ impl Coprocessor for ChannelCo {
             return Err(ChannelError::ProofShape);
         }
 
-        let raw_emit_prods: Vec<BinExt> = proof.emit.iter().map(|p| p.port_prod).collect();
-        let raw_recv_prods: Vec<BinExt> = proof.recv.iter().map(|p| p.port_prod).collect();
+        let batches = self.batches();
+        if proof.batches.len() != batches.len() {
+            return Err(ChannelError::ProofShape);
+        }
+        let (emit_bp, recv_bp) = proof.batches.split_at(self.emit_batches.len());
+        let raw_emit_prods: Vec<BinExt> =
+            proof.emit.iter().map(|p| p.port_prod).chain(emit_bp.iter().map(|b| b.prod)).collect();
+        let raw_recv_prods: Vec<BinExt> =
+            proof.recv.iter().map(|p| p.port_prod).chain(recv_bp.iter().map(|b| b.prod)).collect();
         let emit_prods = a.recv(t, LABEL_PRODS, &raw_emit_prods);
         let recv_prods = a.recv(t, LABEL_PRODS, &raw_recv_prods);
 
@@ -1573,7 +2142,7 @@ impl Coprocessor for ChannelCo {
             return Err(ChannelError::ProductMismatch);
         }
 
-        if active_emit.is_empty() && active_recv.is_empty() {
+        if active_emit.is_empty() && active_recv.is_empty() && batches.is_empty() {
             if proof.gkr.is_some() {
                 return Err(ChannelError::ProofShape);
             }
@@ -1585,8 +2154,10 @@ impl Coprocessor for ChannelCo {
 
         let all_depths: Vec<usize> = active_emit
             .iter()
-            .chain(active_recv.iter())
             .map(|p| p.row_vars())
+            .chain(self.emit_batches.iter().map(|b| b.row_vars))
+            .chain(active_recv.iter().map(|p| p.row_vars()))
+            .chain(self.recv_batches.iter().map(|b| b.row_vars))
             .collect();
         let mut all_prods = Vec::with_capacity(emit_prods.len() + recv_prods.len());
         all_prods.extend(emit_prods);
@@ -1596,7 +2167,9 @@ impl Coprocessor for ChannelCo {
         // returned `(rho_r, leaf_val)` claim is checked against its committed segment via
         // `verify_port_leaf_in` (degree-3 row sumcheck + degree-2 column sumcheck -> slab claim).
         let leaf_claims = verify_ragged_grand_product_in(&all_depths, &all_prods, LABEL_GKR, gkr, a, t)?;
-        let (emit_leaf_claims, recv_leaf_claims) = leaf_claims.split_at(active_emit.len());
+        let (emit_leaf_claims, rest) = leaf_claims.split_at(active_emit.len());
+        let (emit_batch_claims, rest) = rest.split_at(self.emit_batches.len());
+        let (recv_leaf_claims, recv_batch_claims) = rest.split_at(active_recv.len());
 
         let mut claims = Vec::with_capacity(active_emit.len() + active_recv.len());
         for ((&port, pp), (rho_r, leaf_val)) in active_emit.iter().zip(&proof.emit).zip(emit_leaf_claims) {
@@ -1604,6 +2177,19 @@ impl Coprocessor for ChannelCo {
         }
         for ((&port, pp), (rho_r, leaf_val)) in active_recv.iter().zip(&proof.recv).zip(recv_leaf_claims) {
             claims.push(Self::verify_port_leaf_in(port, layout, &alpha_pows, gamma, rho_r, leaf_val.clone(), pp, a, t)?);
+        }
+        let mut seg_claims = Vec::new();
+        for ((b, bp), (rho_r, leaf_val)) in
+            batches.iter().zip(&proof.batches).zip(emit_batch_claims.iter().chain(recv_batch_claims))
+        {
+            seg_claims.extend(Self::verify_batch_leaf_in(b, &alpha_pows, gamma, rho_r, leaf_val.clone(), bp, a, t)?);
+        }
+        if batches.is_empty() {
+            if !proof.runs.is_empty() {
+                return Err(ChannelError::ProofShape);
+            }
+        } else {
+            claims.extend(Self::verify_runs_in(layout, &claim_segments(&batches), seg_claims, &proof.runs, a, t)?);
         }
         Ok(claims)
     }
@@ -1652,6 +2238,79 @@ mod tests {
         }
         v.finish(&opening, &mut tv).unwrap();
         Ok(proof)
+    }
+
+    /// A batch port (public keys `base + 8 i`, a run at the unaligned offset 5, a broadcast word)
+    /// against a port of the same tuples committed row by row: 13 rows of 16 enabled.
+    fn batch_fixture() -> (Layout, Vec<u64>, ChannelCo) {
+        let layout = Layout::new(&[("src", 12), ("dst", 12)]).unwrap();
+        let (src, dst) = (layout.id("src").unwrap(), layout.id("dst").unwrap());
+        let mut table = vec![0u64; layout.words()];
+        let mut rng = XofRng::from_seed([0x5B; 32]);
+        let s0 = layout.word_range(src).start;
+        for w in 0..64 {
+            table[s0 + w] = rng.next_u64();
+        }
+        let base = 0x4_0000_1003u64;
+        for i in 0..16usize {
+            let words = [base.wrapping_add(8 * i as u64), table[s0 + 5 + i], table[s0 + 63]];
+            set_word_row(&mut table, &layout, dst, 2, i, i < 13, &words);
+        }
+        let batch = ChannelBatch {
+            n: 13,
+            row_vars: 4,
+            fields: vec![
+                BatchField::Key { base, stride_log: 3 },
+                BatchField::Run { seg: src, at: 5 },
+                BatchField::Word { seg: src, word: 63 },
+            ],
+        };
+        let recv = ChannelPort::from_word_layout(dst, 16, 2, 0, 0, &[1, 2, 3]).unwrap();
+        let co = ChannelCo::new(vec![], vec![recv]).unwrap().with_batches(vec![batch], vec![]);
+        (layout, table, co)
+    }
+
+    #[test]
+    fn a_batch_port_balances_the_same_tuples_committed_row_by_row() {
+        let (layout, table, co) = batch_fixture();
+        let proof = run_transparent(&co, &layout, &table).unwrap();
+        assert_eq!(proof.batches.len(), 1);
+        assert_eq!(proof.runs.len(), 1, "one reduction for the run's segment");
+        let bytes = proof.to_bytes();
+        assert_eq!(ChannelProof::from_bytes(&bytes), Some(proof));
+    }
+
+    #[test]
+    fn a_batch_port_against_a_different_word_unbalances() {
+        let (layout, mut table, co) = batch_fixture();
+        let dst = layout.id("dst").unwrap();
+        let at = layout.word_range(dst).start + (7 << 2) + 2;
+        table[at] ^= 1 << 9;
+        assert_eq!(run_transparent(&co, &layout, &table).err(), Some(ChannelError::ProductMismatch));
+    }
+
+    #[test]
+    fn a_batch_ports_weights_are_their_extensions() {
+        let mut rng = XofRng::from_seed([0x5C; 32]);
+        let mut ext = || BinExt(std::array::from_fn(|_| GF2_64(rng.next_u64())));
+        let z: Vec<BinExt> = (0..4).map(|_| ext()).collect();
+        let w: Vec<BinExt> = (0..6).map(|_| ext()).collect();
+        let eq_z = eq_table(&z);
+        for (s, base) in [(0u128, 0u64), (5, 0x4_0000_1003), (61, u64::MAX - 40)] {
+            let want: BinExt = (0..16).fold(BinExt::ZERO, |acc, i| acc ^ (eq_z[i] * eq_at(&w, s + i as u128)));
+            assert_eq!(shift_eq_p(&z, &w, s).0, want, "shiftEqP at {s}");
+            let keys: BinExt =
+                (0..16u64).fold(BinExt::ZERO, |acc, i| acc ^ eq_z[i as usize].mul_gf64(GF2_64(base.wrapping_add(i << 3))));
+            assert_eq!(key_weight(&z, base, 3), keys, "keyDotP at {base:#x}");
+        }
+        let pre: BinExt = (0..11).fold(BinExt::ZERO, |acc, i| acc ^ eq_z[i]);
+        assert_eq!(eq_prefix(&z, 11), pre);
+    }
+
+    #[test]
+    fn a_batch_port_runs_in_the_hiding_mode() {
+        let (layout, table, co) = batch_fixture();
+        crate::hidden::harness::run(&layout, &table, &co, crate::hidden::harness::Variant::default()).expect("hiding roundtrip");
     }
 
     #[test]
