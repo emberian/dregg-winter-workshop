@@ -21,6 +21,8 @@ loop a tail call, and every effect goes through a token. It imports nothing beyo
 * `factor j i`: the carried value of factor `i ∈ {0, 1}` of the run's product `j`, in the order the
   receiver multiplied.
 * `slot s`: the carried value of bank slot `s` alone.
+* `query i`: the carried value of the bank query `i` the hiding verifier recorded (each states
+  that its value is zero under the bank), in the order recorded.
 
 ## The words
 
@@ -33,7 +35,14 @@ loop a tail call, and every effect goes through a token. It imports nothing beyo
 Product `j`'s slots are `s = base + sends + 3 j` (its wire's pad), `s + 1` (`α_j`) and `s + 2`
 (`τ_j`, the cross term's pad). With `a, b` its factors, `w_j` the product, `x_j` the cross term,
 `z_j` the opened value: `a e + slot(s + 1) + z_j = 0` and
-`b z_j + (w_j + slot s) e + (x_j + slot(s + 2)) = 0`. -/
+`b z_j + (w_j + slot s) e + (x_j + slot(s + 2)) = 0`.
+
+## The bank fold
+
+`fold` ends the hiding verifier: on the words `[n]`, `n` the number of bank queries recorded by
+every run, its product check and the claim batch, it draws `λ` (none when `n = 0`) and states one
+fact, `Σ_{i < n} λ^i q_i = 0`; for a carried sum that is the one bank query the opening proves as a
+word claim (`dsig-slab` `zk::fold_bank_queries`'s order: query `0` at `λ^0`). -/
 
 namespace Dsig.Verifier.SealC
 
@@ -48,6 +57,7 @@ set_option autoImplicit false
 @[extern "se_assert_zero", never_extract] opaque cAssertZero : UInt64 → UInt64 → UInt64 → UInt64
 @[extern "se_factor", never_extract] opaque cFactor : UInt64 → UInt64 → UInt64 → UInt64
 @[extern "se_slot", never_extract] opaque cSlot : UInt64 → UInt64 → UInt64
+@[extern "se_query", never_extract] opaque cQuery : UInt64 → UInt64 → UInt64
 
 /-- The operations the check is written over: handles `H`, scratch tokens `T`. -/
 class Ops (H : Type) (T : outParam Type) where
@@ -60,6 +70,7 @@ class Ops (H : Type) (T : outParam Type) where
   assertZero : T → H → T
   factor : UInt64 → UInt64 → H
   slot : UInt64 → H
+  query : UInt64 → H
 
 /-- A handle of the evaluation whose state the caller passes as `cx`. -/
 def Hd (_ : UInt64) : Type := UInt64
@@ -68,7 +79,7 @@ def Hd (_ : UInt64) : Type := UInt64
 def Tk (_ : UInt64) : Type := UInt64
 
 instance instHd (cx : UInt64) : Ops (Hd cx) (Tk cx) :=
-  ⟨cMul cx, cAdd cx, cWord cx, cGet cx, cRecv cx, cDraw cx, cAssertZero cx, cFactor cx, cSlot cx⟩
+  ⟨cMul cx, cAdd cx, cWord cx, cGet cx, cRecv cx, cDraw cx, cAssertZero cx, cFactor cx, cSlot cx, cQuery cx⟩
 
 theorem sub_succ_lt {i n : UInt64} (h : i < n) : (n - (i + 1)).toNat < (n - i).toNat := by
   have h' : i.toNat < n.toNat := UInt64.lt_iff_toNat_lt.1 h
@@ -117,11 +128,32 @@ def check (H : Type) {T : Type} [Ops H T] (t : T) : T :=
   let t1 := Ops.draw H (Ops.recv H (Ops.recv H t 0 p) 1 p)
   checkFrom H (Ops.word H 0 + Ops.word H 1) p 0 (Ops.recv H t1 2 p)
 
+/-- The queries `i .. n` folded onto `acc`, query `i` at `pw` and each next one at `λ` times it:
+`acc + Σ_{i ≤ j < n} pw λ^(j - i) q_j`. -/
+def foldFrom (H : Type) {T : Type} [Ops H T] (n : UInt64) (lam : H) (i : UInt64) (acc pw : H) : H :=
+  if _h : i < n then
+    foldFrom H n lam (i + 1) (Ops.add acc (Ops.mul pw (Ops.query (T := T) i))) (Ops.mul pw lam)
+  else acc
+termination_by (n - i).toNat
+decreasing_by exact sub_succ_lt _h
+
+/-- **The bank fold**: nothing when no query was recorded; else draw `λ` and state
+`q_0 + λ q_1 + ... + λ^(n-1) q_(n-1) = 0`. -/
+def fold (H : Type) {T : Type} [Ops H T] (t : T) : T :=
+  let n := Ops.word H 0
+  if n == 0 then t else
+  let t1 := Ops.draw H t
+  let lam : H := Ops.get t1 0
+  Ops.assertZero t1 (foldFrom H n lam 1 (Ops.query (T := T) 0) lam)
+
 end ops
 
-/-! ## Export -/
+/-! ## Exports -/
 
 /-- The product check of the evaluation `cx` from the token `t` (`check`); the token after it. -/
 @[export se_seal] def sealC (cx t : UInt64) : UInt64 := check (Hd cx) (T := Tk cx) t
+
+/-- The bank fold of the evaluation `cx` from the empty scratch list `t` (`fold`); the token after it. -/
+@[export se_fold] def foldC (cx t : UInt64) : UInt64 := fold (Hd cx) (T := Tk cx) t
 
 end Dsig.Verifier.SealC

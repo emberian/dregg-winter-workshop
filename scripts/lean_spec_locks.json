@@ -748,20 +748,23 @@
         "dsig-v2/lean/Dsig/Verifier/FlatCModel.lean",
         "dsig-v2/lean/Dsig/Verifier/FlatCDraws.lean"
       ],
-      "models": "Every operation at Dsig.Verifier.FlatCModel.model: the transcript as FlatFS's log, each run the receiver's compiled Lean receive at its logging instance (FlatFS.wiring_st and siblings: on st it is the receiver's model run).",
+      "models": "Every operation at Dsig.Verifier.FlatCModel.model, the transparent mode: the transcript as FlatFS's log, each run the receiver's compiled Lean receive at its logging instance (FlatFS.wiring_st and siblings: on st it is the receiver's model run), sealRun nothing (its receivers multiply values in the clear), the hiding ending refused (hbatch and fold fail there); the hiding mode's operations are SealC's (se_seal, se_fold, SealCModel.check_ok, fold_ok) and the claim batch's in the Padded mode.",
       "leaves_to_rust": [
         {
           "source": "dsig-v2/crates/dsig-slab/src/flat_lean.rs",
-          "text": "The flat statement's words are the Rust caller's: the binding words (transparent_binding), each run's header words (its coprocessor's public header in recording mode), its receiver's statement words and proof values, and its claims' descriptors (each coprocessor's flat_run). That they are the plan's is a precondition of the caller, as each receiver's header is."
+          "text": "The flat statement's words are the Rust caller's: the binding words (transparent_binding, zk::uniform_statement_words), each run's header words (its coprocessor's public header in recording mode), its receiver's statement words and proof values, its bank block and shape, and its claims' descriptors (each coprocessor's flat_run). That they are the plan's is a precondition of the caller, as each receiver's header is."
         }
       ],
       "ops": [
         {"lean": "cWord", "symbol": "fl_word", "rust": "dsig-v2/crates/dsig-slab/src/flat_lean.rs::fl_word", "member": "Dsig.Verifier.FlatC.Ops.word", "model": "Dsig.Verifier.FlatCModel.model", "meaning": "word i of the flat statement (the binding words, the run table, each run's record), zero past them"},
         {"lean": "cAbsorbWord", "symbol": "fl_absorb_word", "rust": "dsig-v2/crates/dsig-slab/src/flat_lean.rs::fl_absorb_word", "member": "Dsig.Verifier.FlatC.Ops.absorbWord", "model": "Dsig.Verifier.FlatCModel.model", "meaning": "absorb the word into the shared BinTranscript (absorb_word); the model logs it"},
         {"lean": "cAlign", "symbol": "fl_align", "rust": "dsig-v2/crates/dsig-slab/src/flat_lean.rs::fl_align", "member": "Dsig.Verifier.FlatC.Ops.align", "model": "Dsig.Verifier.FlatCModel.model", "meaning": "BinTranscript::align: close the pending block where the opening starts"},
-        {"lean": "cRun", "symbol": "fl_run", "rust": "dsig-v2/crates/dsig-slab/src/flat_lean.rs::fl_run", "member": "Dsig.Verifier.FlatC.Ops.run", "model": "Dsig.Verifier.FlatCModel.model", "meaning": "run k: the compiled receiver of the kind (0 wr_receive, 1 im_receive, 2 ax_receive, 3 sw_wiring_receive with a b) over run k's words and proof values on the shared transcript; the model runs the same Lean receive at its logging instance (FlatFS)"},
+        {"lean": "cRun", "symbol": "fl_run", "rust": "dsig-v2/crates/dsig-slab/src/flat_lean.rs::fl_run", "member": "Dsig.Verifier.FlatC.Ops.run", "model": "Dsig.Verifier.FlatCModel.model", "meaning": "run k: the compiled receiver of the kind (0 wr_receive, 1 im_receive, 2 ax_receive, 3 sw_wiring_receive with a b) over run k's words and proof values on the shared transcript, in the mode's algebra (hiding: Recorder::verifier of the bank block base with sends values and prods products; transparent: Plain, refused unless the three are zero); the model runs the same Lean receive at its logging instance (FlatFS)"},
+        {"lean": "cSeal", "symbol": "fl_seal", "rust": "dsig-v2/crates/dsig-slab/src/flat_lean.rs::fl_seal", "member": "Dsig.Verifier.FlatC.Ops.sealRun", "model": "Dsig.Verifier.FlatCModel.model", "meaning": "the last run's product check: hiding, Recorder::seal_verifier (the compiled SealC.check) with its bank queries kept in order; transparent, nothing (the model: nothing)"},
         {"lean": "cClaim", "symbol": "fl_claim", "rust": "dsig-v2/crates/dsig-slab/src/flat_lean.rs::fl_claim", "member": "Dsig.Verifier.FlatC.Ops.claim", "model": "Dsig.Verifier.FlatCModel.model", "meaning": "append the last run's scratch entry j from the end as a claim at the n run draws that start b before its last draw, then the n' that start b' before it, then the low m bits of sel"},
         {"lean": "cBatch", "symbol": "fl_batch", "rust": "dsig-v2/crates/dsig-slab/src/flat_lean.rs::fl_batch", "member": "Dsig.Verifier.FlatC.Ops.batch", "model": "Dsig.Verifier.FlatCModel.model", "meaning": "the compiled claim batch (cb_receive, not deferred) on every claim collected, claim points as its point and values as its scratch; refused unless each point has the view's bit_vars coordinates"},
+        {"lean": "cHBatch", "symbol": "fl_hbatch", "rust": "dsig-v2/crates/dsig-slab/src/flat_lean.rs::fl_hbatch", "member": "Dsig.Verifier.FlatC.Ops.hbatch", "model": "Dsig.Verifier.FlatCModel.model", "meaning": "the compiled claim batch (cb_receive, not deferred) in the Padded mode of the bank slots from base on every claim collected (refused when there is none), its one bank query kept after the runs'; the transparent model fails"},
+        {"lean": "cFold", "symbol": "fl_fold", "rust": "dsig-v2/crates/dsig-slab/src/flat_lean.rs::fl_fold", "member": "Dsig.Verifier.FlatC.Ops.fold", "model": "Dsig.Verifier.FlatCModel.model", "meaning": "the compiled bank fold (se_fold, SealC.fold) of every bank query kept, in order; its one query, refused unless on slots below nm, is what the opening proves as a word claim; the transparent model fails"},
         {"lean": "cFail", "symbol": "fl_fail", "rust": "dsig-v2/crates/dsig-slab/src/flat_lean.rs::fl_fail", "member": "Dsig.Verifier.FlatC.Ops.fail", "model": "Dsig.Verifier.FlatCModel.model", "meaning": "mark the evaluation failed"}
       ]
     },
@@ -771,7 +774,7 @@
       "model_files": [
         "dsig-v2/lean/Dsig/Verifier/SealCModel.lean"
       ],
-      "models": "Every operation at Dsig.Verifier.SealCModel.model: each handle's value under the mask bank (a factor's value, a slot's pad, the proof's messages, the drawn e); check_ok says the check accepts iff each product's two facts are zero there.",
+      "models": "Every operation at Dsig.Verifier.SealCModel.model: each handle's value under the mask bank (a factor's value, a slot's pad, a query's value, the proof's messages, the drawn e); check_ok says the check accepts iff each product's two facts are zero there, fold_ok that the bank fold accepts iff the sum of e^i q_i is zero there.",
       "leaves_to_rust": [
         {
           "source": "dsig-v2/crates/dsig-slab/src/seal_lean.rs",
@@ -787,7 +790,8 @@
         {"lean": "cDraw", "symbol": "se_draw", "rust": "dsig-v2/crates/dsig-slab/src/seal_lean.rs::se_draw", "member": "Dsig.Verifier.SealC.Ops.draw", "model": "Dsig.Verifier.SealCModel.model", "meaning": "the transcript's next challenge e, pushed"},
         {"lean": "cAssertZero", "symbol": "se_assert_zero", "rust": "dsig-v2/crates/dsig-slab/src/seal_lean.rs::se_assert_zero", "member": "Dsig.Verifier.SealC.Ops.assertZero", "model": "Dsig.Verifier.SealCModel.model", "meaning": "Algebra::zero of the value: a carried value records the bank query; a public nonzero fails the evaluation; the model accumulates whether its value is zero"},
         {"lean": "cFactor", "symbol": "se_factor", "rust": "dsig-v2/crates/dsig-slab/src/seal_lean.rs::se_factor", "member": "Dsig.Verifier.SealC.Ops.factor", "model": "Dsig.Verifier.SealCModel.model", "meaning": "factor i of the run's product j as the recorder holds it (Recorder::factor); the model is its value under the bank"},
-        {"lean": "cSlot", "symbol": "se_slot", "rust": "dsig-v2/crates/dsig-slab/src/seal_lean.rs::se_slot", "member": "Dsig.Verifier.SealC.Ops.slot", "model": "Dsig.Verifier.SealCModel.model", "meaning": "Hid::slot(s): bank slot s alone; the model is the bank's value at s"}
+        {"lean": "cSlot", "symbol": "se_slot", "rust": "dsig-v2/crates/dsig-slab/src/seal_lean.rs::se_slot", "member": "Dsig.Verifier.SealC.Ops.slot", "model": "Dsig.Verifier.SealCModel.model", "meaning": "Hid::slot(s): bank slot s alone; the model is the bank's value at s"},
+        {"lean": "cQuery", "symbol": "se_query", "rust": "dsig-v2/crates/dsig-slab/src/seal_lean.rs::se_query", "member": "Dsig.Verifier.SealC.Ops.query", "model": "Dsig.Verifier.SealCModel.model", "meaning": "the bank query i recorded (c + sum coeff bank[slot], as a Hid) in the bank fold; the product check has none and fails; the model is the query's value under the bank"}
       ]
     }
   }

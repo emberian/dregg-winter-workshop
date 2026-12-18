@@ -102,23 +102,23 @@ fn main() {
         ],
         "slab_word_rows",
     );
-    // The transparent slab verifier's sequence (dsig-v2/lean/Dsig/Verifier/FlatC.lean, what it
-    // computes proved by `Dsig.Verifier.FlatCModel` and `Dsig.Verifier.FlatCDraws`): it binds the
-    // statement and runs the receivers above in order on one transcript; `src/flat_lean.rs`
-    // supplies its operations.
+    // The slab verifier's sequence, transparent and hiding (dsig-v2/lean/Dsig/Verifier/FlatC.lean,
+    // what it computes proved by `Dsig.Verifier.FlatCModel` and `Dsig.Verifier.FlatCDraws`): it
+    // binds the statement and runs the receivers above in order on one transcript;
+    // `src/flat_lean.rs` supplies its operations.
     lean_c_link::link(
         &std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("../../lean"),
         "Dsig/Verifier/FlatC.lean",
         &[("fl_verify", "uint64_t %(uint64_t,uint64_t)"), ("fl_words_ok", "uint64_t %(uint64_t)")],
         "dsig_flat",
     );
-    // The hiding product check after each receiver's hiding run
-    // (dsig-v2/lean/Dsig/Verifier/SealC.lean); `src/seal_lean.rs` supplies its operations over the
-    // multiplier's arena.
+    // The hiding product check after each receiver's hiding run, and the bank fold that ends the
+    // hiding verifier (dsig-v2/lean/Dsig/Verifier/SealC.lean); `src/seal_lean.rs` supplies their
+    // operations over the multiplier's arena.
     lean_c_link::link(
         &std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("../../lean"),
         "Dsig/Verifier/SealC.lean",
-        &[("se_seal", "uint64_t %(uint64_t,uint64_t)")],
+        &[("se_seal", "uint64_t %(uint64_t,uint64_t)"), ("se_fold", "uint64_t %(uint64_t,uint64_t)")],
         "slab_seal",
     );
 }

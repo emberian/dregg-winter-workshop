@@ -2166,19 +2166,25 @@ impl Wiring {
     }
 }
 
-impl GeneratedWiring<'_> {
-    /// This wiring's run of the flat verifier (`crate::flat_lean`): the header word [`WIREGEN2`],
-    /// the receiver's words with the touched blocks appended (`a` the words before them, `b` their
-    /// number), and each block's claim, its value (the receiver pushes the blocks' values last) at
-    /// its `vars` draws (the receiver draws the blocks' points last, in order) followed by the
-    /// block's selector bits ([`block_table_point`]).
-    pub(crate) fn flat_run(&self, layout: &Layout, proof: &WiringProof) -> Result<crate::flat_lean::FlatRun, WiringError> {
-        use crate::flat_lean::{ClaimAt, FlatRun, Kind};
-        let w = self.wiring;
+impl Wiring {
+    /// This wiring's run of the flat verifier (`crate::flat_lean`): its header's words (the word
+    /// [`WIREGEN2`] when `generated`, else its lists), the receiver's words with the touched blocks
+    /// appended (`a` the words before them, `b` their number), and each block's claim, its value
+    /// (the receiver pushes the blocks' values last) at its `vars` draws (the receiver draws the
+    /// blocks' points last, in order) followed by the block's selector bits
+    /// ([`block_table_point`]).
+    pub(crate) fn flat_run<'p, A: Algebra>(
+        &self,
+        generated: bool,
+        layout: &Layout,
+        proof: &WiringProof,
+    ) -> Result<crate::flat_lean::FlatRun<'p, A>, WiringError> {
+        use crate::flat_lean::{ClaimAt, FlatRun, HidRun, Kind};
+        let w = self;
         let n = layout.bit_vars();
         let mut header = Vec::new();
         let mut h = PublicHeader::recording(&mut header);
-        w.header_in(layout, &mut h, true)?;
+        w.header_in(layout, &mut h, generated)?;
         if h.drew() {
             return Err(WiringError::Shape);
         }
@@ -2206,7 +2212,7 @@ impl GeneratedWiring<'_> {
         }
         Ok(FlatRun {
             kind: Kind::Wiring,
-            receive: crate::wiring_lean::receive_raw::<Plain>,
+            receive: crate::wiring_lean::receive_raw::<A>,
             a: bw as u64,
             b: nb as u64,
             header,
@@ -2214,6 +2220,7 @@ impl GeneratedWiring<'_> {
             words,
             labels: crate::wiring_lean::LABELS,
             sent,
+            hid: HidRun::default(),
         })
     }
 }
