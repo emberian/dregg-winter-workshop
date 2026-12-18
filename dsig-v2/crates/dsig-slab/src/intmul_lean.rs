@@ -395,8 +395,12 @@ impl<'a, A: Algebra> Arena<'a, A> {
             (Slot::Pub(x), _) if x == BinExt::ZERO => ZERO_H,
             (_, Slot::Pub(y)) if y == BinExt::ZERO => ZERO_H,
             (Slot::Pub(x), Slot::Pub(y)) => self.pubv(x * y),
-            (Slot::Pub(x), Slot::Hid(v)) | (Slot::Hid(v), Slot::Pub(x)) => self.push_hid(v * x),
+            (Slot::Pub(x), Slot::Hid(v)) | (Slot::Hid(v), Slot::Pub(x)) => {
+                dsig_field::opcount::count(dsig_field::opcount::Op::ReceivedMul, 1);
+                self.push_hid(v * x)
+            }
             (Slot::Hid(u), Slot::Hid(v)) => {
+                dsig_field::opcount::count(dsig_field::opcount::Op::ReceivedMul, 1);
                 let p = self.alg.mul(u, v);
                 self.push_hid(p)
             }

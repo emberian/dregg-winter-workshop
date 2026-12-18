@@ -21,13 +21,26 @@ pub enum Op {
     /// Zero checks of a compiled receiver (`assertZero`): each is one check row when the receiver
     /// is recorded as cycle rows.
     ZeroCheck,
+    /// Products of a compiled receiver with an operand that depends on a received value (a
+    /// carried value of the receiver's arena): the products that stay rows when a verified leaf
+    /// leaves the key's weights, which depend on the challenges alone, to its receiver.
+    ReceivedMul,
 }
 
-pub const OPS: [Op; 8] =
-    [Op::ExtMul, Op::ExtScalarMul, Op::ExtSquare, Op::BaseMul, Op::Clmul, Op::Permutation12, Op::Permutation24, Op::ZeroCheck];
+pub const OPS: [Op; 9] = [
+    Op::ExtMul,
+    Op::ExtScalarMul,
+    Op::ExtSquare,
+    Op::BaseMul,
+    Op::Clmul,
+    Op::Permutation12,
+    Op::Permutation24,
+    Op::ZeroCheck,
+    Op::ReceivedMul,
+];
 
 /// The short names [`fmt_counts`] prints, in the order of [`OPS`].
-const NAMES: [&str; OPS.len()] = ["ext", "ext*base", "ext^2", "base", "clmul", "p12", "p24", "zero"];
+const NAMES: [&str; OPS.len()] = ["ext", "ext*base", "ext^2", "base", "clmul", "p12", "p24", "zero", "recv*"];
 
 /// The nonzero counts of `counts` (in the order of [`OPS`]) as `name n` pairs, for trace lines.
 pub fn fmt_counts(counts: &[u64; OPS.len()], f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
