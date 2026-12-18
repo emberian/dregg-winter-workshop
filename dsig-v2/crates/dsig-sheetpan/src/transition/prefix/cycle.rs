@@ -1358,6 +1358,29 @@ impl Cycle {
         public
     }
 }
+/// Print, under `DSIG_SLAB_TRACE`, each segment of a node's table: its bits, the bits of its
+/// nonzero words, and the bits up to its last nonzero word.
+fn trace_occupancy(kind: u64, layout: &Layout, words: &[u64]) {
+    let (mut size, mut nonzero, mut reach) = (0usize, 0usize, 0usize);
+    for s in layout.segments() {
+        let range = (s.offset >> 6)..((s.offset >> 6) + (1usize << s.vars.saturating_sub(6)));
+        let seg = &words[range];
+        let n = seg.iter().filter(|&&w| w != 0).count();
+        let last = seg.iter().rposition(|&w| w != 0).map_or(0, |i| i + 1);
+        eprintln!(
+            "[cycle] kind {kind} segment {:<10} 2^{} bits, nonzero words {} ({} bits), to last nonzero word {} bits",
+            s.name, s.vars, n, 64 * n, 64 * last
+        );
+        size += 1 << s.vars;
+        nonzero += 64 * n;
+        reach += 64 * last;
+    }
+    eprintln!(
+        "[cycle] kind {kind} table 2^{} bits: segments {size} bits, nonzero {nonzero} bits, to last nonzero word {reach} bits",
+        layout.bit_vars()
+    );
+}
+
 /// How the last node of a receipt is opened.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Ending {
@@ -1558,6 +1581,9 @@ impl Cycle {
     fn hold(&self, node: Node, seed: [u8; 32]) -> Result<Held, StepError> {
         let (kind, count) = (node.kind, node.count);
         let (key, id, head, public, words) = self.frame(node, seed)?;
+        if dsig_slab::slab::trace_enabled() {
+            trace_occupancy(kind, &key.layout, &words);
+        }
         let proof = key
             .prove_held(&public, words, seed)
             .map_err(StepError::Prover)?;
