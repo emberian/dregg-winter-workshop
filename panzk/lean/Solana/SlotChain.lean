@@ -372,7 +372,7 @@ open PanZk.Zkvm.CycleCounter (Counter value)
 open PanZk.Solana.FoldJoin (joinCircuit joinPorts)
 
 variable {ι A : Type} {L : Leaf} {H : Compress} {G : Combine} {k : PanZk.Zkvm.CycleKeyList.KeyList ι}
-  {p : Play ι} {e : Experiment A ι} {a : A} {f : Frame} {κ : Kind} {count : Counter}
+  {deg : Nat} {p : Play ι deg} {e : Experiment A ι} {a : A} {f : Frame} {κ : Kind} {count : Counter}
   {coins : List PanZk.Zkvm.LineFold.E}
 
 /-- **An accepted cycle receipt of whole-image slot leaves is a chain of banks.** A registration
@@ -382,9 +382,10 @@ front-end theorem `hc`, with no Step relation and the fold's
 Join program: an accepted receipt of size `value count` outside the failure event ends at state
 words that decode to a chain of `value count + 1` banks, a `Chain.Receipt` of that many blocks from
 any checkpoint at its `h0` to its `h`, or a SHA-256 collision is exhibited. Who discharges the
-hypotheses: `res` and `clean` are `CycleSound.reaches`' premises, unchanged (`res.base` for a
-verified leaf is `CycleBase`'s; the other fields as `Residual` names them); `ok` is the receiver's
-acceptance; `hst` the registration's start. -/
+hypotheses: `res` and `clean` are `CycleSound.reaches`' premises, at any line degree (`res` for
+slot leaves under the bank fold's Join keys is `Solana.SlotLeaf.slot_residual`, whose `base` is
+`SlotLeaf.slot_base`; `clean`'s failures are counted by `SlotLeaf.slot_failures`); `ok` is the
+receiver's acceptance; `hst` the registration's start. -/
 theorem slots_reached {c : BankCircuit} (hc : c.Whole)
     (res : Residual (fun _ _ _ => False) (JoinRelation joinCircuit joinPorts) L H G k p e)
     (ok : Decision k e a f κ count coins)
