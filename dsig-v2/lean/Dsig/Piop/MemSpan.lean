@@ -17,24 +17,27 @@ initial memory to the final one. Distinct keys may share a time (an operation's 
 `run_append` splits a run at any point, so an operation's meaning composes with the ones around it.
 
 **Spans.** A range operation whose length is data (EVM `CALLDATACOPY`, `RETURNDATACOPY`, `MCOPY`,
-`LOG`, `KECCAK256`; sBPF `memcpy`, `memset`, `memcmp`, syscall slices) expands to one lane per word,
-`n` lanes, `n` a word of the request. Word `j` is at key `src j` (or `dst j`): the lanes compute the
-keys (`base + stride * j` in the request's layout); this module needs only the key functions. A
-span owns the times `t0 + 1 .. t0 + 2 n` of its operation's window.
+`LOG`, `KECCAK256`; sBPF `memcpy`, `memmove`, `memset`, `memcmp`, syscall slices) expands to one
+lane per word, `n` lanes, `n` a word of the request. Word `j` is at key `src j` (or `dst j`) at
+time `tm j` (or `tr j`, `tw j`): the lanes compute keys and times in the request's layout (a base
+plus the lane index, sub-times inside the operation's window); this module needs only the
+functions. The meanings do not depend on the times, only on the order of the list.
 
-* `readSpan`: lane `j` reads `v j` at `src j` (time `t0 + j + 1`); `run_readSpan`: the run leaves
-  memory unchanged and each `v j` is the memory's word at `src j`.
-* `writeSpan`: lane `j` writes `w j` at `dst j`, reading the word it replaces; `run_writeSpan`: the
-  memory after is `writeLoop`, the words written in lane order.
-* `copySpan`: lane `j` reads `v j` at `src j` (time `t0 + 2 j + 1`) and writes it at `dst j` (time
-  `t0 + 2 j + 2`); `run_copySpan`: the memory after is `copyLoop`, the forward copy loop
-  `m[dst j := m(src j)]` for `j = 0 .. n - 1` (`memcpy`; `memmove` and `MCOPY` when the ranges are
-  disjoint or `dst` is below `src`), and each `v j` is the word the loop copies. `copyLoop_src`:
-  when no destination word is a source word, the words copied are the initial memory's.
+* `readSpan`: lane `j` reads `v j` at `src j`; `run_readSpan`: memory is unchanged and each `v j`
+  is the memory's word at `src j`.
+* `writeSpan`: lane `j` writes `w j` at `dst j`, reading the word it replaces; `run_writeSpan`:
+  the memory after is `writeLoop`, the words written in lane order (`memset`, a slice written).
+* `copySpan`: lane `j` reads `v j` at `src j`, then writes it at `dst j`; `run_copySpan`: the
+  memory after is `copyLoop`, the forward loop `m[dst j := m(src j)]` (`memcpy`), and each `v j` is
+  the word the loop copies; `run_copySpan_disjoint`: with no destination among the sources, the
+  words copied are the initial memory's.
+* `moveSpan`: every source word read, then every destination word written (a copy through a
+  temporary); `run_moveSpan`: the words read are the memory's before the move and the memory after
+  is them written at the destinations (`memmove`, `MCOPY`, `CALLDATACOPY` between regions).
 * A compare (`memcmp`) is two read spans; its result is the lanes' rows over the words read.
 
-`*_sorted` give each span's times, strictly increasing inside `(t0, t0 + 2 n]`, for the
-consumer's proof that its whole trace is listed in time order.
+`mem_*Span` and `*Span_sorted` give each span's times from its lanes' times, for the consumer's
+proof that its whole trace is listed in time order.
 -/
 
 namespace Dsig.Piop.MemCheck
@@ -147,23 +150,27 @@ theorem run_of_valid {init fin : List (K × V)} {acc : List (Access K V)} (hv : 
 
 /-! ## Spans -/
 
-/-- A read span: lane `j` reads `v j` at `src j`, at time `t0 + j + 1`. -/
-def readSpan (src : Nat → K) (t0 : Nat) (v : Nat → V) : Nat → List (Access K V)
+/-- A read span: lane `j` reads `v j` at `src j`, at time `tm j`. -/
+def readSpan (src : Nat → K) (tm : Nat → Nat) (v : Nat → V) : Nat → List (Access K V)
   | 0 => []
-  | n + 1 => readSpan src t0 v n ++ [⟨src n, t0 + n + 1, 0, v n, v n⟩]
+  | n + 1 => readSpan src tm v n ++ [⟨src n, tm n, 0, v n, v n⟩]
 
 /-- A write span: lane `j` writes `w j` at `dst j`, reading the word `old j` it replaces, at time
-`t0 + j + 1`. -/
-def writeSpan (dst : Nat → K) (t0 : Nat) (w old : Nat → V) : Nat → List (Access K V)
+`tm j`. -/
+def writeSpan (dst : Nat → K) (tm : Nat → Nat) (w old : Nat → V) : Nat → List (Access K V)
   | 0 => []
-  | n + 1 => writeSpan dst t0 w old n ++ [⟨dst n, t0 + n + 1, 0, old n, w n⟩]
+  | n + 1 => writeSpan dst tm w old n ++ [⟨dst n, tm n, 0, old n, w n⟩]
 
-/-- A copy span: lane `j` reads `v j` at `src j` (time `t0 + 2 j + 1`) and writes it at `dst j`
-(time `t0 + 2 j + 2`), reading the word `old j` it replaces. -/
-def copySpan (src dst : Nat → K) (t0 : Nat) (v old : Nat → V) : Nat → List (Access K V)
+/-- A copy span: lane `j` reads `v j` at `src j` (time `tr j`) and writes it at `dst j` (time
+`tw j`), reading the word `old j` it replaces. -/
+def copySpan (src dst : Nat → K) (tr tw : Nat → Nat) (v old : Nat → V) : Nat → List (Access K V)
   | 0 => []
-  | n + 1 => copySpan src dst t0 v old n ++
-      [⟨src n, t0 + 2 * n + 1, 0, v n, v n⟩, ⟨dst n, t0 + 2 * n + 2, 0, old n, v n⟩]
+  | n + 1 => copySpan src dst tr tw v old n ++ [⟨src n, tr n, 0, v n, v n⟩, ⟨dst n, tw n, 0, old n, v n⟩]
+
+/-- A move span: every source word read (times `tr j`), then every destination word written with
+them (times `tw j`): a copy through a temporary. -/
+def moveSpan (src dst : Nat → K) (tr tw : Nat → Nat) (v old : Nat → V) (n : Nat) : List (Access K V) :=
+  readSpan src tr v n ++ writeSpan dst tw v old n
 
 /-- The words written in lane order. -/
 def writeLoop (m : K → Option V) (dst : Nat → K) (w : Nat → V) : Nat → K → Option V
@@ -176,12 +183,12 @@ def copyLoop (m : K → Option V) (src dst : Nat → K) : Nat → K → Option V
   | n + 1 => upd (copyLoop m src dst n) (dst n) (copyLoop m src dst n (src n))
 
 /-- **A read span's meaning**: memory is unchanged and every word read is memory's word. -/
-theorem run_readSpan (src : Nat → K) (t0 : Nat) (v : Nat → V) : ∀ (n : Nat) (m m' : K → Option V),
-    Run m (readSpan src t0 v n) m' ↔ m' = m ∧ ∀ j < n, m (src j) = some (v j)
+theorem run_readSpan (src : Nat → K) (tm : Nat → Nat) (v : Nat → V) : ∀ (n : Nat) (m m' : K → Option V),
+    Run m (readSpan src tm v n) m' ↔ m' = m ∧ ∀ j < n, m (src j) = some (v j)
   | 0, m, m' => by simp [readSpan, Run]
   | n + 1, m, m' => by
     rw [readSpan, run_append]
-    simp only [run_single, run_readSpan src t0 v n]
+    simp only [run_single, run_readSpan src tm v n]
     constructor
     · rintro ⟨m1, ⟨rfl, h⟩, hr, rfl⟩
       refine ⟨upd_eq_self hr, fun j hj => ?_⟩
@@ -194,13 +201,13 @@ theorem run_readSpan (src : Nat → K) (t0 : Nat) (v : Nat → V) : ∀ (n : Nat
 
 /-- **A write span's meaning**: the memory after is the words written in lane order, and each
 lane read the word it replaced. -/
-theorem run_writeSpan (dst : Nat → K) (t0 : Nat) (w old : Nat → V) : ∀ (n : Nat) (m m' : K → Option V),
-    Run m (writeSpan dst t0 w old n) m' ↔
+theorem run_writeSpan (dst : Nat → K) (tm : Nat → Nat) (w old : Nat → V) : ∀ (n : Nat) (m m' : K → Option V),
+    Run m (writeSpan dst tm w old n) m' ↔
       m' = writeLoop m dst w n ∧ ∀ j < n, writeLoop m dst w j (dst j) = some (old j)
   | 0, m, m' => by simp [writeSpan, writeLoop, Run]
   | n + 1, m, m' => by
     rw [writeSpan, run_append]
-    simp only [run_single, run_writeSpan dst t0 w old n]
+    simp only [run_single, run_writeSpan dst tm w old n]
     constructor
     · rintro ⟨m1, ⟨rfl, h⟩, hr, rfl⟩
       refine ⟨rfl, fun j hj => ?_⟩
@@ -212,14 +219,14 @@ theorem run_writeSpan (dst : Nat → K) (t0 : Nat) (w old : Nat → V) : ∀ (n 
 
 /-- **A copy span's meaning**: the memory after is the forward copy loop, each word read is the
 word the loop copies, and each write read the word it replaced. -/
-theorem run_copySpan (src dst : Nat → K) (t0 : Nat) (v old : Nat → V) : ∀ (n : Nat) (m m' : K → Option V),
-    Run m (copySpan src dst t0 v old n) m' ↔
+theorem run_copySpan (src dst : Nat → K) (tr tw : Nat → Nat) (v old : Nat → V) : ∀ (n : Nat) (m m' : K → Option V),
+    Run m (copySpan src dst tr tw v old n) m' ↔
       m' = copyLoop m src dst n ∧
         ∀ j < n, copyLoop m src dst j (src j) = some (v j) ∧ copyLoop m src dst j (dst j) = some (old j)
   | 0, m, m' => by simp [copySpan, copyLoop, Run]
   | n + 1, m, m' => by
     rw [copySpan, run_append]
-    simp only [Run, run_copySpan src dst t0 v old n]
+    simp only [Run, run_copySpan src dst tr tw v old n]
     constructor
     · rintro ⟨m1, ⟨rfl, h⟩, hr, hw, rfl⟩
       rw [upd_eq_self hr] at hw ⊢
@@ -232,6 +239,19 @@ theorem run_copySpan (src dst : Nat → K) (t0 : Nat) (v old : Nat → V) : ∀ 
       refine ⟨_, ⟨rfl, fun j hj => h j (by omega)⟩, hr, ?_, ?_⟩
       · rw [upd_eq_self hr]; exact hw
       · rw [upd_eq_self hr, copyLoop, hr]
+
+/-- **A move span's meaning** (`memmove`, `MCOPY`, a copy between distinct regions): every word
+read is the memory's word at its source before the move, and the memory after is those words
+written at the destinations in lane order; each write read the word it replaced. -/
+theorem run_moveSpan (src dst : Nat → K) (tr tw : Nat → Nat) (v old : Nat → V) (n : Nat) (m m' : K → Option V) :
+    Run m (moveSpan src dst tr tw v old n) m' ↔
+      (∀ j < n, m (src j) = some (v j)) ∧ m' = writeLoop m dst v n ∧
+        ∀ j < n, writeLoop m dst v j (dst j) = some (old j) := by
+  rw [moveSpan, run_append]
+  simp only [run_readSpan, run_writeSpan]
+  constructor
+  · rintro ⟨m1, ⟨rfl, hr⟩, hm, hw⟩; exact ⟨hr, hm, hw⟩
+  · rintro ⟨hr, hm, hw⟩; exact ⟨m, ⟨rfl, hr⟩, hm, hw⟩
 
 /-- With no destination word among the source words, the copy loop copies the initial memory's
 words. -/
@@ -246,67 +266,91 @@ theorem copyLoop_src (m : K → Option V) (src dst : Nat → K) (n : Nat)
 
 /-- **Disjoint copy**: with no destination word among the source words, every word read is the
 initial memory's word at its source. -/
-theorem run_copySpan_disjoint {src dst : Nat → K} {t0 : Nat} {v old : Nat → V} {n : Nat}
+theorem run_copySpan_disjoint {src dst : Nat → K} {tr tw : Nat → Nat} {v old : Nat → V} {n : Nat}
     {m m' : K → Option V} (hd : ∀ i < n, ∀ j < n, dst i ≠ src j)
-    (h : Run m (copySpan src dst t0 v old n) m') : ∀ j < n, m (src j) = some (v j) := by
+    (h : Run m (copySpan src dst tr tw v old n) m') : ∀ j < n, m (src j) = some (v j) := by
   intro j hj
   rw [← copyLoop_src m src dst n hd j hj j (Nat.le_refl _)]
-  exact (((run_copySpan src dst t0 v old n m m').1 h).2 j hj).1
+  exact (((run_copySpan src dst tr tw v old n m m').1 h).2 j hj).1
 
-/-! ## Span times -/
+/-! ## Span times
 
-theorem readSpan_time (src : Nat → K) (t0 : Nat) (v : Nat → V) :
-    ∀ (n : Nat) (a : Access K V), a ∈ readSpan src t0 v n → t0 < a.time ∧ a.time ≤ t0 + n
+Each span's accesses are its lanes' accesses at the lanes' times, in lane order; the consumer
+proves its whole trace is listed in time order from these and its operation windows. -/
+
+theorem mem_readSpan (src : Nat → K) (tm : Nat → Nat) (v : Nat → V) :
+    ∀ (n : Nat) (a : Access K V), a ∈ readSpan src tm v n → ∃ j < n, a.time = tm j
   | 0, _, h => by simp [readSpan] at h
   | n + 1, a, h => by
     rw [readSpan, List.mem_append] at h
     rcases h with h | h
-    · have := readSpan_time src t0 v n a h; omega
-    · simp at h; subst h; simp; omega
+    · obtain ⟨j, hj, he⟩ := mem_readSpan src tm v n a h; exact ⟨j, by omega, he⟩
+    · simp at h; subst h; exact ⟨n, by omega, rfl⟩
 
-theorem readSpan_sorted (src : Nat → K) (t0 : Nat) (v : Nat → V) :
-    ∀ n, (readSpan src t0 v n).Pairwise fun a b => a.time < b.time
-  | 0 => List.Pairwise.nil
-  | n + 1 => by
-    rw [readSpan, List.pairwise_append]
-    refine ⟨readSpan_sorted src t0 v n, by simp, fun a ha b hb => ?_⟩
-    have := readSpan_time src t0 v n a ha
-    simp at hb; subst hb; simp; omega
-
-theorem writeSpan_time (dst : Nat → K) (t0 : Nat) (w old : Nat → V) :
-    ∀ (n : Nat) (a : Access K V), a ∈ writeSpan dst t0 w old n → t0 < a.time ∧ a.time ≤ t0 + n
+theorem mem_writeSpan (dst : Nat → K) (tm : Nat → Nat) (w old : Nat → V) :
+    ∀ (n : Nat) (a : Access K V), a ∈ writeSpan dst tm w old n → ∃ j < n, a.time = tm j
   | 0, _, h => by simp [writeSpan] at h
   | n + 1, a, h => by
     rw [writeSpan, List.mem_append] at h
     rcases h with h | h
-    · have := writeSpan_time dst t0 w old n a h; omega
-    · simp at h; subst h; simp; omega
+    · obtain ⟨j, hj, he⟩ := mem_writeSpan dst tm w old n a h; exact ⟨j, by omega, he⟩
+    · simp at h; subst h; exact ⟨n, by omega, rfl⟩
 
-theorem writeSpan_sorted (dst : Nat → K) (t0 : Nat) (w old : Nat → V) :
-    ∀ n, (writeSpan dst t0 w old n).Pairwise fun a b => a.time < b.time
-  | 0 => List.Pairwise.nil
-  | n + 1 => by
-    rw [writeSpan, List.pairwise_append]
-    refine ⟨writeSpan_sorted dst t0 w old n, by simp, fun a ha b hb => ?_⟩
-    have := writeSpan_time dst t0 w old n a ha
-    simp at hb; subst hb; simp; omega
-
-theorem copySpan_time (src dst : Nat → K) (t0 : Nat) (v old : Nat → V) :
-    ∀ (n : Nat) (a : Access K V), a ∈ copySpan src dst t0 v old n → t0 < a.time ∧ a.time ≤ t0 + 2 * n
+theorem mem_copySpan (src dst : Nat → K) (tr tw : Nat → Nat) (v old : Nat → V) :
+    ∀ (n : Nat) (a : Access K V), a ∈ copySpan src dst tr tw v old n → ∃ j < n, a.time = tr j ∨ a.time = tw j
   | 0, _, h => by simp [copySpan] at h
   | n + 1, a, h => by
     rw [copySpan, List.mem_append] at h
     rcases h with h | h
-    · have := copySpan_time src dst t0 v old n a h; omega
-    · simp at h; rcases h with rfl | rfl <;> simp <;> omega
+    · obtain ⟨j, hj, he⟩ := mem_copySpan src dst tr tw v old n a h; exact ⟨j, by omega, he⟩
+    · simp at h; rcases h with rfl | rfl
+      · exact ⟨n, by omega, .inl rfl⟩
+      · exact ⟨n, by omega, .inr rfl⟩
 
-theorem copySpan_sorted (src dst : Nat → K) (t0 : Nat) (v old : Nat → V) :
-    ∀ n, (copySpan src dst t0 v old n).Pairwise fun a b => a.time < b.time
+/-- A read (or write) span at strictly increasing lane times is listed in time order. -/
+theorem readSpan_sorted (src : Nat → K) (tm : Nat → Nat) (v : Nat → V) (htm : ∀ i j, i < j → tm i < tm j) :
+    ∀ n, (readSpan src tm v n).Pairwise fun a b => a.time < b.time
+  | 0 => List.Pairwise.nil
+  | n + 1 => by
+    rw [readSpan, List.pairwise_append]
+    refine ⟨readSpan_sorted src tm v htm n, by simp, fun a ha b hb => ?_⟩
+    obtain ⟨j, hj, he⟩ := mem_readSpan src tm v n a ha
+    simp at hb; subst hb; rw [he]; exact htm j n hj
+
+theorem writeSpan_sorted (dst : Nat → K) (tm : Nat → Nat) (w old : Nat → V) (htm : ∀ i j, i < j → tm i < tm j) :
+    ∀ n, (writeSpan dst tm w old n).Pairwise fun a b => a.time < b.time
+  | 0 => List.Pairwise.nil
+  | n + 1 => by
+    rw [writeSpan, List.pairwise_append]
+    refine ⟨writeSpan_sorted dst tm w old htm n, by simp, fun a ha b hb => ?_⟩
+    obtain ⟨j, hj, he⟩ := mem_writeSpan dst tm w old n a ha
+    simp at hb; subst hb; rw [he]; exact htm j n hj
+
+/-- A copy span whose lane `j` reads before it writes, and writes before lane `j + 1` reads, is
+listed in time order. -/
+theorem copySpan_sorted (src dst : Nat → K) (tr tw : Nat → Nat) (v old : Nat → V)
+    (hrw : ∀ j, tr j < tw j) (hwr : ∀ i j, i < j → tw i < tr j) :
+    ∀ n, (copySpan src dst tr tw v old n).Pairwise fun a b => a.time < b.time
   | 0 => List.Pairwise.nil
   | n + 1 => by
     rw [copySpan, List.pairwise_append]
-    refine ⟨copySpan_sorted src dst t0 v old n, by simp, fun a ha b hb => ?_⟩
-    have := copySpan_time src dst t0 v old n a ha
-    simp at hb; rcases hb with rfl | rfl <;> simp <;> omega
+    refine ⟨copySpan_sorted src dst tr tw v old hrw hwr n, by simpa using hrw n, fun a ha b hb => ?_⟩
+    obtain ⟨j, hj, he⟩ := mem_copySpan src dst tr tw v old n a ha
+    have h1 := hwr j n hj
+    have h2 := hrw j
+    have h3 := hrw n
+    simp at hb
+    rcases hb with rfl | rfl <;> rcases he with he | he <;> simp only [he] <;> omega
+
+/-- A move span whose reads all precede its writes, each half at strictly increasing lane times,
+is listed in time order. -/
+theorem moveSpan_sorted (src dst : Nat → K) (tr tw : Nat → Nat) (v old : Nat → V) (n : Nat)
+    (hr : ∀ i j, i < j → tr i < tr j) (hw : ∀ i j, i < j → tw i < tw j) (hrw : ∀ i j, tr i < tw j) :
+    (moveSpan src dst tr tw v old n).Pairwise fun a b => a.time < b.time := by
+  rw [moveSpan, List.pairwise_append]
+  refine ⟨readSpan_sorted src tr v hr n, writeSpan_sorted dst tw v old hw n, fun a ha b hb => ?_⟩
+  obtain ⟨i, _, hi⟩ := mem_readSpan src tr v n a ha
+  obtain ⟨j, _, hj⟩ := mem_writeSpan dst tw v old n b hb
+  rw [hi, hj]; exact hrw i j
 
 end Dsig.Piop.MemCheck
