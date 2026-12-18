@@ -159,7 +159,7 @@ def ClimbOut (sibs : List Bytes) (half sz : Nat) (tk tk' : Tok) : Option (List (
       Rep (tk.ds ++ ds') L' ws' ∧ rest = sibs.drop sc' ∧ sc' ≤ sibs.length ∧
       (∀ e ∈ L', half ≤ e.1 ∧ e.1 < 2 ^ 64) ∧ L'.length ≤ sz ∧ ds'.length ≤ 2 * sz
   | none => ∃ ws' ds', tk' = { tk with ok := false, ws := tk.ws ++ ws' ++ [stopW], ds := tk.ds ++ ds' } ∧
-      ws'.length ≤ 2 * sz
+      ws'.length ≤ 2 * sz ∧ ds'.length ≤ 2 * sz
 
 /-- `climbGo` at the model, its arguments numbers. -/
 abbrev cg (t0 : Tok) (tree lvl half lb s i n sc : Nat) (tk : Tok) : Tok :=
@@ -237,9 +237,9 @@ theorem lone_step (t0 : Tok) (tree lvl half lb s : Nat) (htree : tree < 2 ^ 64) 
     cases hc : climb (suiteW words) tree lvl half tl (List.drop (sc + 1) (sibsOf pf s)) with
     | none =>
       rw [hc] at hI
-      obtain ⟨ws', ds', he, hwl⟩ := hI
+      obtain ⟨ws', ds', he, hwl, hdl⟩ := hI
       exact ⟨[UInt64.ofNat (n0 / 2), UInt64.ofNat (tk.ds.length + 1)] ++ ws', [sv, hv] ++ ds', by rw [he]; simp [stepTok],
-        by simp; omega⟩
+        by simp; omega, by simp; omega⟩
     | some p =>
       obtain ⟨L', r'⟩ := p
       rw [hc] at hI
@@ -260,7 +260,7 @@ theorem lone_step (t0 : Tok) (tree lvl half lb s : Nat) (htree : tree < 2 ^ 64) 
     simp only [hn, ↓reduceIte]
     rw [m_pushW, m_refuse]
     rw [hsc', List.drop_length, climb_lone _ _ _ _ _ _ _ _ hnp]
-    exact ⟨[], [], by simp, by simp⟩
+    exact ⟨[], [], by simp, by simp, by simp⟩
 
 /-- The token after a pair's step: the parent's digest pushed, then its index and handle. -/
 def pairTok (tk : Tok) (hv : Bytes) (P : UInt64) : Tok :=
@@ -311,9 +311,9 @@ theorem pair_step (t0 : Tok) (tree lvl half lb s : Nat) (htree : tree < 2 ^ 64) 
   cases hc : climb (suiteW words) tree lvl half rest (List.drop sc (sibsOf pf s)) with
   | none =>
     rw [hc] at hI
-    obtain ⟨ws', ds', he, hwl⟩ := hI
+    obtain ⟨ws', ds', he, hwl, hdl⟩ := hI
     exact ⟨[UInt64.ofNat (n0 / 2), UInt64.ofNat tk.ds.length] ++ ws', [hv] ++ ds', by rw [he]; simp [pairTok],
-      by simp; omega⟩
+      by simp; omega, by simp; omega⟩
   | some p =>
     obtain ⟨L', r'⟩ := p
     rw [hc] at hI
@@ -419,9 +419,9 @@ def AllOut (sibs : List Bytes) (bnd : Nat) (tk tk' : Tok) : Option (List (Nat ×
   | some (L', rest) => ∃ (ws' : List UInt64) (ds' : List Bytes) (hd : UInt64) (sc' : Nat),
       tk' = { tk with ws := tk.ws ++ ws' ++ [hd, UInt64.ofNat sc'], ds := tk.ds ++ ds' } ∧
       (tk.ds ++ ds').getD hd.toNat [] = (L'.headD (0, [])).2 ∧ rest = sibs.drop sc' ∧ sc' ≤ sibs.length ∧
-      ws'.length + 2 < bnd
+      ws'.length + 2 < bnd ∧ ds'.length < bnd
   | none => ∃ ws' ds', tk' = { tk with ok := false, ws := tk.ws ++ ws' ++ [stopW], ds := tk.ds ++ ds' } ∧
-      ws'.length + 1 < bnd
+      ws'.length + 1 < bnd ∧ ds'.length < bnd
 
 /-- **The compiled climb of `rem` levels is `BinPcsVerify.climbAll`**, from a level of up to
 `2^24` entries whose heap indices are at least `2^rem` (the leaves' at height `rem`). -/
@@ -443,7 +443,7 @@ theorem climbAll_model (tree s : Nat) (htree : tree < 2 ^ 64) (hs : s < 2 ^ 64)
       subst he
       have g1 := getW_at words pf claims tk A _ B hws 1 (by simp) (by omega)
       rw [ofNat_p1, g1]
-      exact ⟨[], [], h, sc, by simp [m_pushW], by simpa using hhd, rfl, hsc, by simp⟩
+      exact ⟨[], [], h, sc, by simp [m_pushW], by simpa using hhd, rfl, hsc, by simp, by simp⟩
   | rem + 1, lvl, L, sc, A, wsL, B, tk, hws, hR, hne, hL24, hrem, hlvl, hL, hb, hsc => by
     obtain ⟨hp, hsub⟩ := toNat_ofNat_succ_pred (n := rem) (by omega)
     rw [climbAllC]
@@ -459,14 +459,14 @@ theorem climbAll_model (tree s : Nat) (htree : tree < 2 ^ 64) (hs : s < 2 ^ 64)
     cases hc : climb (suiteW words) tree lvl (2 ^ rem) L (List.drop sc (sibsOf pf s)) with
     | none =>
       rw [hc] at hcg
-      obtain ⟨ws', ds', he, hwl⟩ := hcg
+      obtain ⟨ws', ds', he, hwl, hdl⟩ := hcg
       rw [he]
       simp only [m_lenW, m_getW, List.length_append, List.length_singleton]
       have hX : (UInt64.ofNat (tk.ws.length + ws'.length + 1) - 1).toNat = tk.ws.length + ws'.length := by
         rw [← ofNat_p1, show ∀ x : UInt64, x + 1 - 1 = x from fun x => by simp, toNat_small (by omega)]
       rw [hX, show (tk.ws ++ ws' ++ [stopW]).getD (tk.ws.length + ws'.length) 0 = stopW by simp]
       simp only [beq_self_eq_true, ↓reduceIte]
-      exact ⟨ws', ds', rfl, by omega⟩
+      exact ⟨ws', ds', rfl, by omega, by omega⟩
     | some p =>
       obtain ⟨L', r'⟩ := p
       rw [hc] at hcg
@@ -496,14 +496,14 @@ theorem climbAll_model (tree s : Nat) (htree : tree < 2 ^ 64) (hs : s < 2 ^ 64)
       cases hca : climbAll (suiteW words) tree rem (lvl + 1) L' (List.drop sc' (sibsOf pf s)) with
       | none =>
         rw [hca] at hIH
-        obtain ⟨ws'', ds'', he', hw''⟩ := hIH
-        exact ⟨ws' ++ [UInt64.ofNat sc'] ++ ws'', ds' ++ ds'', by rw [he']; simp, by simp; omega⟩
+        obtain ⟨ws'', ds'', he', hw'', hd''⟩ := hIH
+        exact ⟨ws' ++ [UInt64.ofNat sc'] ++ ws'', ds' ++ ds'', by rw [he']; simp, by simp; omega, by simp; omega⟩
       | some q =>
         obtain ⟨L'', r''⟩ := q
         rw [hca] at hIH
-        obtain ⟨ws'', ds'', hd, sc'', he', hgd, hr'', hsc'', hw''⟩ := hIH
+        obtain ⟨ws'', ds'', hd, sc'', he', hgd, hr'', hsc'', hw'', hd''⟩ := hIH
         exact ⟨ws' ++ [UInt64.ofNat sc'] ++ ws'', ds' ++ ds'', hd, sc'', by rw [he']; simp,
-          by simpa [List.append_assoc] using hgd, hr'', hsc'', by simp; omega⟩
+          by simpa [List.append_assoc] using hgd, hr'', hsc'', by simp; omega, by simp; omega⟩
 
 /-! ## The root of an opening (`BinPcsVerify.rootFromOpening`) -/
 
@@ -643,7 +643,8 @@ theorem rootCheck_model (tree hh : Nat) (htree : tree < 2 ^ 64) (hh32 : hh < 2 ^
     ∃ ws' ds', rootCheck (H := W) (UInt64.ofNat tree) (UInt64.ofNat hh) (UInt64.ofNat A.length)
         (UInt64.ofNat L.length) eh tk =
       { tk with ok := tk.ok && decide (rootFromOpening (suiteW words) tree hh L (sibsOf pf tree) =
-          some (tk.ds.getD eh.toNat [])), ws := tk.ws ++ ws', ds := tk.ds ++ ds' } := by
+          some (tk.ds.getD eh.toNat [])), ws := tk.ws ++ ws', ds := tk.ds ++ ds' } ∧
+      ws'.length + ds'.length < 2 ^ 34 := by
   have hlen := congrArg List.length hws
   simp only [List.length_append] at hlen
   have hRl := hR.length
@@ -652,7 +653,7 @@ theorem rootCheck_model (tree hh : Nat) (htree : tree < 2 ^ 64) (hh32 : hh < 2 ^
   match L, wsL, hR, hL, hL24, hRl with
   | [], _, _, _, _, _ =>
     simp only [List.length_nil, show (UInt64.ofNat 0 == 0) = true from rfl, Bool.true_or, ↓reduceIte, m_refuse]
-    exact ⟨[], [], by simp [rootFromOpening]⟩
+    exact ⟨[], [], by simp [rootFromOpening], by simp⟩
   | (n0, d) :: tl, wsL, hR, hL, hL24, hRl =>
     simp only [List.length_cons] at hL24 hRl
     have hm0 : (UInt64.ofNat (tl.length + 1) == 0) = false := by rw [beq0_ofNat (by omega)]; simp
@@ -679,7 +680,7 @@ theorem rootCheck_model (tree hh : Nat) (htree : tree < 2 ^ 64) (hh32 : hh < 2 ^
           subst h1 h2
           simp only [h3, List.length_nil, Nat.zero_add, beq_self_eq_true, Bool.and_self, ↓reduceIte]
           rw [m_assertDigEq]
-          refine ⟨[], [], ?_⟩
+          refine ⟨[], [], ?_, by simp⟩
           rw [List.getD_eq_getElem?_getD] at hhd
           simp [rootFromOpening, increasing, hhd]
         · have hc' : ((tl.length + 1 == 1) && (n0 == 0) && ((sibsOf pf tree).length == 0)) = false := by
@@ -692,7 +693,7 @@ theorem rootCheck_model (tree hh : Nat) (htree : tree < 2 ^ 64) (hh32 : hh < 2 ^
               ↓reduceIte]
             refine if_neg (fun hc2 => hc ⟨List.length_eq_zero_iff.1 (by simpa using hc2.1), by simpa using hc2.2.1,
               List.isEmpty_iff.1 hc2.2.2⟩)
-          refine ⟨[], [], ?_⟩
+          refine ⟨[], [], ?_, by simp⟩
           simp [hmodel]
       · have hR' : Rep tk.ds ((n0, d) :: tl) (UInt64.ofNat n0 :: h :: rest) := ⟨h, rest, rfl, hhl, hhd, hrest⟩
         have hhz : (UInt64.ofNat hh == 0) = false := by rw [beq0_ofNat (by omega)]; simpa using hh0
@@ -712,7 +713,7 @@ theorem rootCheck_model (tree hh : Nat) (htree : tree < 2 ^ 64) (hh32 : hh < 2 ^
         · have hc : decide (64 ≤ UInt64.ofNat hh) = true :=
             decide_eq_true (UInt64.le_iff_toNat_le.2 (by rw [toNat_small (by omega)]; exact hbig))
           simp only [hc, Bool.true_or, ↓reduceIte, m_refuse, hbig, true_or]
-          exact ⟨[], [], by simp⟩
+          exact ⟨[], [], by simp, by simp⟩
         have hc : decide (64 ≤ UInt64.ofNat hh) = false :=
           decide_eq_false (fun h' => hbig (by have := UInt64.le_iff_toNat_le.1 h'; rwa [toNat_small (by omega)] at this))
         have hsh : (UInt64.ofNat qL >>> UInt64.ofNat hh != 0) = (qL >>> hh != 0) := by
@@ -755,17 +756,17 @@ theorem rootCheck_model (tree hh : Nat) (htree : tree < 2 ^ 64) (hh32 : hh < 2 ^
               ((2 ^ hh + n0, d) :: List.map (fun x => (2 ^ hh + x.fst, x.snd)) tl) (sibsOf pf tree) with
           | none =>
             rw [hc] at hca
-            obtain ⟨ws', ds', he, hw'⟩ := hca
+            obtain ⟨ws', ds', he, hw', hd'⟩ := hca
             have hw1 := hr1.length
             simp only [List.length_map, List.length_cons] at hw1
             subst he
             rw [lastW words pf claims _ (tk.ws ++ ws1 ++ ws') stopW (by simp) (by simp; omega)]
             simp only [beq_self_eq_true, ↓reduceIte]
-            exact ⟨ws1 ++ ws' ++ [stopW], ds', by simp [hc]⟩
+            exact ⟨ws1 ++ ws' ++ [stopW], ds', by simp [hc], by simp; omega⟩
           | some p =>
             obtain ⟨level, rest'⟩ := p
             rw [hc] at hca
-            obtain ⟨ws', ds', hd, sc', he, hgd, hr', hsc', hw'⟩ := hca
+            obtain ⟨ws', ds', hd, sc', he, hgd, hr', hsc', hw', hd'⟩ := hca
             have hw1 := hr1.length
             simp only [List.length_map, List.length_cons] at hw1
             subst he
@@ -784,7 +785,7 @@ theorem rootCheck_model (tree hh : Nat) (htree : tree < 2 ^ 64) (hh32 : hh < 2 ^
               simp only [beq_self_eq_true, ↓reduceIte]
               rw [prevW words pf claims _ (tk.ws ++ ws1 ++ ws') hd (UInt64.ofNat (sibsOf pf tree).length) (by simp)
                 (by simp; omega), m_assertDigEq]
-              refine ⟨ws1 ++ ws' ++ [hd, UInt64.ofNat (sibsOf pf tree).length], ds', ?_⟩
+              refine ⟨ws1 ++ ws' ++ [hd, UInt64.ofNat (sibsOf pf tree).length], ds', ?_, by simp; omega⟩
               simp only [List.append_assoc, List.cons_append, List.nil_append]
               rw [getD_append_left _ _ _ _ heh, hgd]
               simp [List.headD_eq_head?_getD, hc]
@@ -794,14 +795,14 @@ theorem rootCheck_model (tree hh : Nat) (htree : tree < 2 ^ 64) (hh32 : hh < 2 ^
               subst hr'
               have hb' : (sc' == (sibsOf pf tree).length) = false := by simpa using hsn
               simp only [hb', Bool.false_eq_true, ↓reduceIte, m_refuse]
-              exact ⟨ws1 ++ ws' ++ [hd, UInt64.ofNat sc'], ds', by simp [hc]⟩
+              exact ⟨ws1 ++ ws' ++ [hd, UInt64.ofNat sc'], ds', by simp [hc], by simp; omega⟩
         · have hq' : (qL >>> hh != 0) = true := by simpa using hq
           simp only [hq', ↓reduceIte, m_refuse, hq, not_false_eq_true]
-          exact ⟨[], [], by simp [hq]⟩
+          exact ⟨[], [], by simp [hq], by simp⟩
     · simp only [Bool.not_eq_true] at hinc
       simp only [hinc, Bool.not_false, ↓reduceIte, m_refuse]
       exact ⟨[], [], by
-        simp only [rootFromOpening, List.isEmpty_cons, hinc, Bool.not_false, Bool.or_true, ↓reduceIte]; simp⟩
+        simp only [rootFromOpening, List.isEmpty_cons, hinc, Bool.not_false, Bool.or_true, ↓reduceIte]; simp, by simp⟩
 
 #assert_std_axioms climbGo_model climbAll_model climb_ne_nil incrGo_model pushHeap_model rootCheck_model
 
