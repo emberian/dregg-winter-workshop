@@ -122,6 +122,20 @@ pub(crate) fn statement(binding: &[u64], runs: &[FlatRun], batched: bool) -> Vec
     out
 }
 
+/// One receiver's run as the flat verifier made it: its record's kind, `a` and `b`, the statement
+/// words it read, the proof values it received in order and the challenges it drew in order. A
+/// verified cycle leaf lays these into the slots of the receiver's recorded rows
+/// (`Dsig.Verifier.LeafLay`: the recording's events are the receiver's own, in this order).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReceiverRun {
+    pub kind: u64,
+    pub a: u64,
+    pub b: u64,
+    pub words: Vec<u64>,
+    pub received: Vec<BinExt>,
+    pub drawn: Vec<BinExt>,
+}
+
 /// What the flat verifier hands to the opening: the claims collected, and the claim batch's
 /// reduced claim when it ran.
 pub(crate) struct Verdict {
@@ -142,6 +156,8 @@ struct Flat {
     drawn: Vec<BinExt>,
     claims: Vec<Claim>,
     reduced: Option<Claim>,
+    /// Each receiver's run, when asked for ([`verify_logged`]).
+    log: Option<Vec<ReceiverRun>>,
 }
 
 /// Run `FlatC.verify` on the flat statement of `binding` and `runs` (and, with `batch`, the claim
@@ -152,6 +168,24 @@ pub(crate) fn verify(
     runs: Vec<FlatRun>,
     batch: Option<(Vec<u64>, Vec<BinExt>)>,
 ) -> Option<(BinTranscript, Verdict)> {
+    verify_with(binding, runs, batch, false).map(|(t, v, _)| (t, v))
+}
+
+/// [`verify`], with each receiver's run ([`ReceiverRun`]) in the order run.
+pub(crate) fn verify_logged(
+    binding: &[u64],
+    runs: Vec<FlatRun>,
+    batch: Option<(Vec<u64>, Vec<BinExt>)>,
+) -> Option<(BinTranscript, Verdict, Vec<ReceiverRun>)> {
+    verify_with(binding, runs, batch, true).map(|(t, v, log)| (t, v, log.unwrap_or_default()))
+}
+
+fn verify_with(
+    binding: &[u64],
+    runs: Vec<FlatRun>,
+    batch: Option<(Vec<u64>, Vec<BinExt>)>,
+    log: bool,
+) -> Option<(BinTranscript, Verdict, Option<Vec<ReceiverRun>>)> {
     let words = statement(binding, &runs, batch.is_some());
     let mut f = Flat {
         words,
@@ -163,6 +197,7 @@ pub(crate) fn verify(
         drawn: Vec::new(),
         claims: Vec::new(),
         reduced: None,
+        log: log.then(Vec::new),
     };
     let cx = &mut f as *mut Flat as usize as u64;
     // SAFETY: the compiled code reaches `f` only through the operations below, each given `cx`,
@@ -175,7 +210,7 @@ pub(crate) fn verify(
     if f.failed || f.batch.is_some() != f.reduced.is_some() {
         return None;
     }
-    Some((f.tx, Verdict { claims: f.claims, reduced: f.reduced }))
+    Some((f.tx, Verdict { claims: f.claims, reduced: f.reduced }, f.log))
 }
 
 impl Flat {
@@ -184,7 +219,7 @@ impl Flat {
     }
 
     fn run(&mut self, k: u64, kind: u64, a: u64, b: u64) {
-        let Flat { runs, tx, out, drawn, failed, .. } = self;
+        let Flat { runs, tx, out, drawn, failed, log, .. } = self;
         let Some(run) = runs.get(k as usize).filter(|r| r.kind as u64 == kind) else {
             *failed = true;
             return;
@@ -201,6 +236,9 @@ impl Flat {
         *drawn = arena.point().to_vec();
         if arena.failed() {
             *failed = true;
+        }
+        if let Some(log) = log {
+            log.push(ReceiverRun { kind, a, b, words: run.words.clone(), received: run.sent.clone(), drawn: drawn.clone() });
         }
     }
 
