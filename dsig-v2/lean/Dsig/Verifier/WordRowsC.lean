@@ -36,7 +36,10 @@ a block's instances has one definition.
   `oE + 3 e`: its row, its side and its shift index (`WordRowsSpec.Entry`, the instance left out).
 * block `b`: five words at `oBlocks + 5 b`: `count`, `idxBase`, `nRefs`, `oRefs`, and the address of
   its template; ref `c` is three words at `oRefs + 3 c`: kind (`0` affine, `1` index), `off`,
-  `stride`.
+  `stride`. The `.index` refs come first: kinds do not increase with `c` (`wordsOk` checks it), so
+  the constant offset's scan of the `.index` codes (`indexWAt`) stops at the first affine one. The
+  writer numbers a block's codes so (`word_rows_lean::words` renames them consistently in the refs
+  and the template, which leaves every weight unchanged).
 
 A template is stored by code, not by row, because the step weight needs each code's coefficient
 `Σ_{entries of code c} eq(r_t, row) · side · kernel(shift)` (`refCoeff`), and the constant offset the
@@ -122,6 +125,13 @@ theorem sub_succ_lt {i n : UInt64} (h : i < n) : (n - (i + 1)).toNat < (n - i).t
 /-- `f (… (f acc i) …) (n - 1)`. -/
 @[specialize] def loop {α : Type} (n : UInt64) (f : α → UInt64 → α) (i : UInt64) (acc : α) : α :=
   if h : i < n then loop n f (i + 1) (f acc i) else acc
+termination_by (n - i).toNat
+decreasing_by exact sub_succ_lt h
+
+/-- `loop` over the indices from `i` up to the first `j` with `p j` false. -/
+@[specialize] def loopWhile {α : Type} (n : UInt64) (p : UInt64 → Bool) (f : α → UInt64 → α) (i : UInt64)
+    (acc : α) : α :=
+  if h : i < n then (if p i then loopWhile n p f (i + 1) (f acc i) else acc) else acc
 termination_by (n - i).toNat
 decreasing_by exact sub_succ_lt h
 
@@ -420,12 +430,11 @@ decreasing_by exact sub_succ_lt h
   else if count == pow2 iv then indexFullRun t zb iv base pb 0 one zero zero zero
   else indexGenRun t zb iv base count pb 0 zero zero one zero zero zero zero zero
 
-/-- `indexW[src]`: the template's `.index` terms' profile at bit `src`, profiles from `pb`. -/
+/-- `indexW[src]`: the template's `.index` terms' profile at bit `src`, profiles from `pb`. The
+`.index` codes come first (`wordsOk`), so the scan stops at the first affine code. -/
 @[specialize] def indexWAt (t : T) (pb sb a tv nRefs oRefs src : UInt64) : H :=
-  loop nRefs (fun acc c =>
-    if rd H (oRefs + 3 * c) == 1 then
-      groupFold a c (fun acc e => entryAdd sb tv e acc (Ops.get t (pb + 64 * rd H (e + 2) + src))) acc
-    else acc) 0 zero
+  loopWhile nRefs (fun c => rd H (oRefs + 3 * c) == 1) (fun acc c =>
+    groupFold a c (fun acc e => entryAdd sb tv e acc (Ops.get t (pb + 64 * rd H (e + 2) + src))) acc) 0 zero
 
 /-- Whether a code of `c ≥ c0` is an `.index` ref. -/
 def hasIndex (H : Type) {T : Type} [Ops H T] (oRefs nRefs c : UInt64) : Bool :=
@@ -528,8 +537,9 @@ each term's shift index below `nOps` and its word below `nW`. -/
 @[inline] def affineOk (off stride count wc : UInt64) : Bool :=
   off < wc && (count ≤ 1 || stride ≤ (wc - 1 - off) / (count - 1))
 
-/-- `WordRowsCWords.WordsOk`: what makes the index arithmetic over the words exact, and what
-`WordSystem::validate` requires of word and code bounds (`WordRowsSpec.WordSys.ok`). -/
+/-- `WordRowsCWords.WordsOk`: what makes the index arithmetic over the words exact, what
+`WordSystem::validate` requires of word and code bounds (`WordRowsSpec.WordSys.ok`), and a block's
+`.index` refs before its affine ones. -/
 def wordsOk (H : Type) {T : Type} [Ops H T] : Bool :=
   rd H 1 < big && rd H 3 < big && rd H 4 < big && rd H 6 < big &&
     tableOk H (rd H 1) (rd H 0) (rd H 5) (rd H 2) &&
@@ -542,7 +552,9 @@ def wordsOk (H : Type) {T : Type} [Ops H T] : Bool :=
           rd H (rd H (rd H 6 + 5 * b + 3) + 3 * c) ≤ 1 &&
             (rd H (rd H (rd H 6 + 5 * b + 3) + 3 * c) == 1 || rd H (rd H 6 + 5 * b) == 0 ||
               affineOk (rd H (rd H (rd H 6 + 5 * b + 3) + 3 * c + 1)) (rd H (rd H (rd H 6 + 5 * b + 3) + 3 * c + 2))
-                (rd H (rd H 6 + 5 * b)) (rd H 0))
+                (rd H (rd H 6 + 5 * b)) (rd H 0)) &&
+            (rd H (rd H 6 + 5 * b + 2) ≤ c + 1 ||
+              rd H (rd H (rd H 6 + 5 * b + 3) + 3 * c + 3) ≤ rd H (rd H (rd H 6 + 5 * b + 3) + 3 * c))
 
 /-- The word variables `WordSys.wordVars` (`transparent_word_vars`): `ceil_log2` of the word
 count. -/

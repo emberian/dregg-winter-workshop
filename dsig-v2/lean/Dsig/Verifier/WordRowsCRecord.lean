@@ -75,6 +75,25 @@ theorem loop_map {α β : Type} (g : α → β) (n : UInt64) (f : α → UInt64 
     rw [loop_unfold n f i acc, loop_unfold n f' i (g acc)]
     simp only [hi, ↓reduceIte]
 
+/-- `g` carried through a `loopWhile` whose step `g` commutes with. -/
+theorem loopWhile_map {α β : Type} (g : α → β) (n : UInt64) (p : UInt64 → Bool) (f : α → UInt64 → α)
+    (f' : β → UInt64 → β) (h : ∀ a i, g (f a i) = f' (g a) i) (i : UInt64) (acc : α) (acc' : β)
+    (ha : g acc = acc') : g (loopWhile n p f i acc) = loopWhile n p f' i acc' := by
+  subst ha
+  induction i, acc using loopWhile.induct n p f with
+  | case1 i acc hi hpi ih =>
+    conv => lhs; rw [loopWhile]
+    conv => rhs; rw [loopWhile]
+    simp only [hi, ↓reduceDIte, hpi, ↓reduceIte, ih, h]
+  | case2 i acc hi hpi =>
+    conv => lhs; rw [loopWhile]
+    conv => rhs; rw [loopWhile]
+    simp only [hi, ↓reduceDIte, hpi, Bool.false_eq_true, ↓reduceIte]
+  | case3 i acc hi =>
+    conv => lhs; rw [loopWhile]
+    conv => rhs; rw [loopWhile]
+    simp only [hi, ↓reduceDIte]
+
 section hom
 
 variable {H₁ T₁ H₂ T₂ : Type} [Ops H₁ T₁] [Ops H₂ T₂] {φ : H₁ → H₂} {ψ : T₁ → T₂} (hφ : Hom φ ψ)
@@ -308,10 +327,9 @@ theorem indexAuto_hom (t : T₁) (zb iv base count pb : UInt64) :
 theorem indexWAt_hom (t : T₁) (pb sb a tv nRefs oRefs src : UInt64) :
     φ (indexWAt t pb sb a tv nRefs oRefs src) = indexWAt (H := H₂) (ψ t) pb sb a tv nRefs oRefs src := by
   unfold indexWAt
-  refine loop_map φ _ _ _ (fun acc c => ?_) 0 _ _ (zero_hom hφ)
-  simp only [rd_hom hφ, apply_ite φ]
-  congr 1
-  exact groupFold_hom hφ _ _ _ _ (fun acc e => by simp only [entryAdd_hom hφ, hφ.get]) _
+  simp only [rd_hom hφ]
+  exact loopWhile_map φ _ _ _ _ (fun acc c =>
+    groupFold_hom hφ _ _ _ _ (fun acc e => by simp only [entryAdd_hom hφ, hφ.get]) _) 0 _ _ (zero_hom hφ)
 
 theorem hasIndex_hom (oRefs nRefs c : UInt64) : hasIndex H₁ oRefs nRefs c = hasIndex H₂ oRefs nRefs c := by
   conv => lhs; rw [hasIndex]

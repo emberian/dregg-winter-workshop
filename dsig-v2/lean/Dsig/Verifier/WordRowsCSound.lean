@@ -63,6 +63,43 @@ theorem loop_eq {α : Type} (n : UInt64) (f : α → UInt64 → α) (acc : α) :
     loop n f 0 acc = (List.range n.toNat).foldl (fun a k => f a (UInt64.ofNat k)) acc := by
   rw [loop_from]; simp [List.range_eq_range']
 
+/-- A loop whose steps from `i` on leave the accumulator as it is returns it. -/
+theorem loop_idle {α : Type} (n : UInt64) (f : α → UInt64 → α) (i : UInt64) (acc : α)
+    (h : ∀ j : UInt64, i ≤ j → j < n → f acc j = acc) : loop n f i acc = acc := by
+  induction i, acc using loop.induct n f with
+  | case1 i acc hi ih =>
+    have e1 := h i (UInt64.le_refl i) hi
+    have hi' : i.toNat < n.toNat := UInt64.lt_iff_toNat_lt.1 hi
+    have hn : n.toNat < 2 ^ 64 := n.toNat_lt
+    have e : (i + 1).toNat = i.toNat + 1 := by rw [UInt64.toNat_add]; simp; omega
+    rw [loop, dite_eq_left_of_eq_true (eq_true hi), ih (fun j hj hjn => by
+      rw [e1]; exact h j (UInt64.le_iff_toNat_le.2 (by have := UInt64.le_iff_toNat_le.1 hj; omega)) hjn), e1]
+  | case2 i acc hi => rw [loop, dite_eq_right_of_eq_false (eq_false hi)]
+
+/-- **`loopWhile` is the loop that skips the indices `p` refuses**, when `p` holds of every index
+below one it holds of: past the first index `p` refuses there is none it accepts. -/
+theorem loopWhile_eq {α : Type} (n : UInt64) (p : UInt64 → Bool) (f : α → UInt64 → α) (i : UInt64) (acc : α)
+    (hp : ∀ j k : UInt64, j ≤ k → k < n → p k = true → p j = true) :
+    loopWhile n p f i acc = loop n (fun a k => if p k then f a k else a) i acc := by
+  induction i, acc using loopWhile.induct n p f with
+  | case1 i acc hi hpi ih =>
+    rw [loopWhile, dite_eq_left_of_eq_true (eq_true hi), ite_eq_left_iff.mpr (fun h => absurd hpi h), ih]
+    conv => rhs; rw [loop]
+    simp only [hi, ↓reduceDIte, hpi, ↓reduceIte]
+  | case2 i acc hi hpi =>
+    rw [loopWhile, dite_eq_left_of_eq_true (eq_true hi)]
+    conv => rhs; rw [loop]
+    simp only [hi, ↓reduceDIte, hpi, Bool.false_eq_true, ↓reduceIte]
+    refine (loop_idle n _ (i + 1) acc fun j hj hjn => ?_).symm
+    have hi' : i.toNat < n.toNat := UInt64.lt_iff_toNat_lt.1 hi
+    have hn : n.toNat < 2 ^ 64 := n.toNat_lt
+    have e : (i + 1).toNat = i.toNat + 1 := by rw [UInt64.toNat_add]; simp; omega
+    have hij : i ≤ j := UInt64.le_iff_toNat_le.2 (by have := UInt64.le_iff_toNat_le.1 hj; omega)
+    have hpj : p j ≠ true := fun hpj => hpi (hp i j hij hjn hpj)
+    simp only [hpj, Bool.false_eq_true, ↓reduceIte]
+  | case3 i acc hi =>
+    rw [loopWhile, dite_eq_right_of_eq_false (eq_false hi), loop, dite_eq_right_of_eq_false (eq_false hi)]
+
 /-! ## The compiled strided sum only appends -/
 
 variable {F : Type} [LawfulCommRing F]
