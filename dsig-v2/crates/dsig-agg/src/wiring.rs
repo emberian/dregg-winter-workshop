@@ -59,6 +59,7 @@ use dsig_field::{Fp, par};
 use dsig_piop::ir::ColumnKind;
 use dsig_piop::{PiopDescriptor, Witness};
 
+mod hi;
 mod relation;
 pub(crate) mod zk;
 #[cfg(test)]
@@ -502,12 +503,11 @@ fn wots_merkle_relation() -> &'static Relation {
     RELATION.get_or_init(|| Relation::from_descriptor(wots_merkle_descriptor()).expect("the pinned descriptor is a wiring relation"))
 }
 
-/// A lane family: the `(lane, byte mask)` pairs sharing one `X`, and `X`'s members
-/// `(perm, chain)` (weight `eq(s_hi, (in, perm))` on `(in, perm)`, and on `(out, perm - 1)` if
-/// `chain`).
+/// A lane family: the `(lane, byte mask)` keys anchored by exactly the same permutations, which
+/// share one `X` (weight `eq(s_hi, (in, p))` on `(in, p)` for every member `p`, and on
+/// `(out, p - 1)` too when `p` continues a sponge).
 struct LaneFamily {
     lanes: Vec<(u8, u8)>,
-    members: Vec<(u32, bool)>,
 }
 
 /// The `X` terms of digest lane `l`: copies `(dest perm, dest lane, src perm)` and expected
@@ -518,11 +518,40 @@ struct DigestFamily {
     expects: Vec<u32>,
 }
 
-/// Lane families by `(member count, first member, last member)`.
-type FamilyIndex = HashMap<(usize, (u32, bool), (u32, bool)), Vec<usize>>;
+/// Permutations by template: the anchored-byte masks of every lane and the chain bit. A key
+/// `(lane, mask)` is anchored by the permutations of the templates whose mask at `lane` is
+/// `mask`, so a lane family is a set of templates, and a permutation's families are its
+/// template's.
+struct Templates {
+    /// The template of each permutation of the statement, in order.
+    of: Vec<u32>,
+    chain: Vec<bool>,
+    /// The lane families of template `t`, ascending: `fams[first[t]..first[t + 1]]`.
+    first: Vec<u32>,
+    fams: Vec<u32>,
+}
+
+impl Templates {
+    #[inline]
+    fn families(&self, t: u32) -> &[u32] {
+        &self.fams[self.first[t as usize] as usize..self.first[t as usize + 1] as usize]
+    }
+
+    /// The lane families of permutation `p` and its chain bit.
+    #[inline]
+    fn of_perm(&self, p: usize) -> (&[u32], bool) {
+        let t = self.of[p];
+        (self.families(t), self.chain[t as usize])
+    }
+
+    fn count(&self) -> usize {
+        self.chain.len()
+    }
+}
 
 struct Layout {
     lane_families: Vec<LaneFamily>,
+    templates: Templates,
     /// One family per digest lane the statement reads, from lane 0 to the highest.
     digest: Vec<DigestFamily>,
 }
@@ -531,60 +560,57 @@ impl Layout {
     fn families(&self) -> usize {
         self.lane_families.len() + self.digest.len()
     }
-}
 
-/// Families of `calls` (and, with `s`, the constant term `sum_x eq(s, x) c_x`).
-/// The tables the constant term is read from: the prover has the byte tables (one lookup per
-/// byte), the verifier only the nibble tables (two).
-#[derive(Clone, Copy)]
-enum ConstLut<'a> {
-    Byte(&'a [[BinExt; 256]]),
-    Nibble(&'a [[BinExt; 16]]),
-}
-
-impl ConstLut<'_> {
-    #[inline]
-    fn at(self, c: usize, v: u8) -> BinExt {
-        match self {
-            ConstLut::Byte(t) => t[c][v as usize],
-            ConstLut::Nibble(t) => t[2 * c][(v & 15) as usize] ^ t[2 * c + 1][(v >> 4) as usize],
-        }
+    fn perms(&self) -> usize {
+        self.templates.of.len()
     }
 }
 
-fn analyze(rel: &Relation, calls: &[Call], instances: usize, consts: Option<(ConstLut<'_>, &[BinExt])>) -> Result<(Layout, BinExt), WiringError> {
+/// `sum_c lut(c, v_c)` for the nibble tables `nib[2c + h][v] = byte weight of nibble h of v`.
+#[inline]
+fn nibble_at(nib: &[[BinExt; 16]], c: usize, v: u8) -> BinExt {
+    nib[2 * c][(v & 15) as usize] ^ nib[2 * c + 1][(v >> 4) as usize]
+}
+
+fn analyze(rel: &Relation, calls: &[Call], instances: usize, consts: Option<(&[[BinExt; 16]], &[BinExt])>) -> Result<(Layout, BinExt), WiringError> {
     analyze_with_pad(rel, calls, instances, 0x01, consts)
 }
 
+/// Families of `calls` (and, with the nibble tables and `eq(s_hi, .)`, the constant term
+/// `sum_x eq(s, x) c_x`).
 fn analyze_with_pad(
     rel: &Relation,
     calls: &[Call],
     instances: usize,
     pad_byte: u8,
-    consts: Option<(ConstLut<'_>, &[BinExt])>,
+    consts: Option<(&[[BinExt; 16]], &[BinExt])>,
 ) -> Result<(Layout, BinExt), WiringError> {
+    let st = crate::stages::Stages::start();
     let columns = public_columns_with_pad(calls, instances, pad_byte)?;
-    // Members by `(lane, byte mask)`, at `lane * 256 + mask`.
-    let mut by_key: Vec<Vec<(u32, bool)>> = vec![Vec::new(); LANES * 256];
+    st.mark("a.columns");
+    let mut index: HashMap<([u8; LANES], bool), u32> = HashMap::new();
+    let mut masks: Vec<[u8; LANES]> = Vec::new();
+    let mut chain: Vec<bool> = Vec::new();
+    let mut of: Vec<u32> = Vec::with_capacity(columns.perms);
     let mut digest: Vec<DigestFamily> = Vec::new();
     let mut constant = BinExt::ZERO;
     let mut overflow = false;
     // The constant term of a permutation, on the worker that derived its equations.
     let constant_of = |info: &PermInfo| -> BinExt {
-        let Some((lut, eq_hi)) = consts else { return BinExt::ZERO };
+        let Some((nib, eq_hi)) = consts else { return BinExt::ZERO };
         if info.perm as usize >= instances {
             return BinExt::ZERO;
         }
         let mut acc = BinExt::ZERO;
         for (c, &v) in info.consts.iter().enumerate() {
             if v != 0 {
-                acc ^= lut.at(c, v);
+                acc ^= nibble_at(nib, c, v);
             }
         }
         let mut out_acc = BinExt::ZERO;
         if let Some(e) = &info.expect {
             for (c, &v) in e[..8 * info.expect_lanes as usize].iter().enumerate() {
-                out_acc ^= lut.at(c, v);
+                out_acc ^= nibble_at(nib, c, v);
             }
         }
         (eq_hi[info.perm as usize] * acc) ^ (eq_hi[instances + info.perm as usize] * out_acc)
@@ -594,11 +620,12 @@ fn analyze_with_pad(
             overflow = true;
             return;
         }
-        for (lane, &m) in info.masks.iter().enumerate() {
-            if m != 0 {
-                by_key[lane * 256 + m as usize].push((info.perm, info.chain));
-            }
-        }
+        let t = *index.entry((info.masks, info.chain)).or_insert_with(|| {
+            masks.push(info.masks);
+            chain.push(info.chain);
+            (chain.len() - 1) as u32
+        });
+        of.push(t);
         let lanes = info.copies.iter().map(|&(_, _, sl)| sl as usize + 1).chain([info.expect_lanes as usize]).max().unwrap_or(0);
         if digest.len() < lanes {
             digest.resize_with(lanes, DigestFamily::default);
@@ -613,26 +640,52 @@ fn analyze_with_pad(
         }
         constant ^= c;
     })?;
+    st.mark("a.derive");
     if overflow || total > instances {
         return Err(WiringError::TooManyPermutations { needed: total, instances });
     }
-    // Merge lane keys with identical members; order families by their smallest key.
-    let keys = by_key.into_iter().enumerate().filter(|(_, members)| !members.is_empty()).map(|(k, members)| (((k / 256) as u8, (k % 256) as u8), members));
-    // Candidates by a cheap fingerprint (length and ends), then by comparing the member lists:
-    // hashing the lists themselves costs more than the rest of the layout.
-    let mut index: FamilyIndex = HashMap::new();
-    let mut lane_families: Vec<LaneFamily> = Vec::new();
-    for (key, members) in keys {
-        let candidates = index.entry((members.len(), members[0], members[members.len() - 1])).or_default();
-        match candidates.iter().find(|&&f| lane_families[f].members == members) {
-            Some(&f) => lane_families[f].lanes.push(key),
-            None => {
-                candidates.push(lane_families.len());
-                lane_families.push(LaneFamily { lanes: vec![key], members });
+    // Two keys anchored by the same permutations are anchored by the same templates (each
+    // permutation has one template, each template a permutation): one family per distinct set of
+    // templates, in the order of its smallest key, its keys ascending.
+    let mut key_templates: Vec<Vec<u32>> = vec![Vec::new(); LANES * 256];
+    for (t, m) in masks.iter().enumerate() {
+        for (lane, &mask) in m.iter().enumerate() {
+            if mask != 0 {
+                key_templates[lane * 256 + mask as usize].push(t as u32);
             }
         }
     }
-    Ok((Layout { lane_families, digest }, constant))
+    let mut family_of: HashMap<Vec<u32>, usize> = HashMap::new();
+    let mut lane_families: Vec<LaneFamily> = Vec::new();
+    let mut fams_of: Vec<Vec<u32>> = vec![Vec::new(); chain.len()];
+    for (k, ts) in key_templates.into_iter().enumerate() {
+        if ts.is_empty() {
+            continue;
+        }
+        let key = ((k / 256) as u8, (k % 256) as u8);
+        let f = match family_of.get(&ts) {
+            Some(&f) => f,
+            None => {
+                let f = lane_families.len();
+                lane_families.push(LaneFamily { lanes: Vec::new() });
+                for &t in &ts {
+                    fams_of[t as usize].push(f as u32);
+                }
+                family_of.insert(ts, f);
+                f
+            }
+        };
+        lane_families[f].lanes.push(key);
+    }
+    let mut first = Vec::with_capacity(fams_of.len() + 1);
+    first.push(0u32);
+    let mut fams = Vec::new();
+    for f in fams_of {
+        fams.extend(f);
+        first.push(fams.len() as u32);
+    }
+    st.mark("a.families");
+    Ok((Layout { lane_families, templates: Templates { of, chain, first, fams }, digest }, constant))
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -648,13 +701,9 @@ struct Tables {
     eq_lane: Vec<BinExt>,
     /// `eq(s_hi, .)` over `(instance, side)`.
     eq_hi: Vec<BinExt>,
-    /// `byte_lut[c][v] = sum of eq(s_lo, 8c + q) over the set bits q of v` (state bytes; the
-    /// prover's table walk only, empty for the verifier).
-    byte_lut: Vec<[BinExt; 256]>,
-    /// The same over the 8 bytes of one lane with `eq_lo6`.
-    lane_lut: Vec<[BinExt; 256]>,
-    /// `nibble_lut[2c + h][v] = byte_lut[c][v << 4h]` for `v < 16`: the constant term, from a
-    /// table that stays in cache (`byte_lut[c][v] = nibble_lut[2c][v & 15] + nibble_lut[2c+1][v >> 4]`).
+    /// `nibble_lut[2c + h][v]`: the sum of `eq(s_lo, 8c + 4h + q)` over the set bits `q` of
+    /// `v < 16`, so a state byte `v` at `c` weighs `nibble_lut[2c][v & 15] + nibble_lut[2c + 1][v >> 4]`
+    /// (tables that stay in cache).
     nibble_lut: Vec<[BinExt; 16]>,
 }
 
@@ -668,22 +717,13 @@ fn subset_lut<const N: usize>(weights: &[BinExt]) -> [BinExt; N] {
 }
 
 impl Tables {
-    /// `prover`: also the byte tables of the prover's walk over the committed table.
-    fn new(s: &[BinExt], prover: bool) -> Self {
+    fn new(s: &[BinExt]) -> Self {
         let eq_lo = eq_table(&s[..ROW_VARS]);
         let eq_lo6 = eq_table(&s[..6]);
         let eq_lane = eq_table(&s[6..ROW_VARS]);
         let eq_hi = eq_table(&s[ROW_VARS..]);
-        let (byte_lut, lane_lut) = if prover {
-            (
-                (0..STATE_BYTES).map(|c| subset_lut(&eq_lo[8 * c..8 * c + 8])).collect(),
-                (0..8).map(|b| subset_lut(&eq_lo6[8 * b..8 * b + 8])).collect(),
-            )
-        } else {
-            (Vec::new(), Vec::new())
-        };
         let nibble_lut = (0..2 * STATE_BYTES).map(|h| subset_lut(&eq_lo[4 * h..4 * h + 4])).collect();
-        Self { eq_lo, eq_lo6, eq_lane, eq_hi, byte_lut, lane_lut, nibble_lut }
+        Self { eq_lo, eq_lo6, eq_lane, eq_hi, nibble_lut }
     }
 }
 
@@ -707,12 +747,14 @@ fn bind_statement_with_pad(t: &mut BinTranscript, rel: &Relation, calls: &[Call]
 /// Visit the high-coordinate coefficients of one family. Multiple edges can contribute
 /// to the same position in the digest families.
 fn visit_x(layout: &Layout, tab: &Tables, instances: usize, g: usize, mut add: impl FnMut(usize, BinExt)) {
-    if let Some(fam) = layout.lane_families.get(g) {
-        for &(p, chain) in &fam.members {
-            let p = p as usize;
-            add(p, tab.eq_hi[p]);
-            if chain {
-                add(instances + p - 1, tab.eq_hi[p]);
+    if g < layout.lane_families.len() {
+        for p in 0..layout.perms() {
+            let (fams, chain) = layout.templates.of_perm(p);
+            if fams.binary_search(&(g as u32)).is_ok() {
+                add(p, tab.eq_hi[p]);
+                if chain {
+                    add(instances + p - 1, tab.eq_hi[p]);
+                }
             }
         }
     } else {
@@ -729,6 +771,7 @@ fn visit_x(layout: &Layout, tab: &Tables, instances: usize, g: usize, mut add: i
 }
 
 /// `X_g(hi)` for every family as a hi-major table.
+#[cfg(test)]
 fn dense_x(layout: &Layout, tab: &Tables, instances: usize) -> Vec<BinExt> {
     let families = layout.families();
     let mut x = vec![BinExt::ZERO; 2 * instances * families];
@@ -738,32 +781,57 @@ fn dense_x(layout: &Layout, tab: &Tables, instances: usize) -> Vec<BinExt> {
     x
 }
 
-/// `X_g~(r_hi)` for every family, from the members alone.
+/// `X_g~(r_hi)` for every family. A member `p` of a lane family contributes
+/// `eq_hi[p] (eq_r[p] + [chain] eq_r[instances + p - 1])`, which depends on `p` alone: summed per
+/// template, then per family over its templates. A digest copy into lane `dl` contributes
+/// `eq_lane[dl] eq_hi[dp] eq_r[instances + sp]`: summed per destination lane, then weighed.
 fn eval_x(layout: &Layout, tab: &Tables, eq_r: &[BinExt], instances: usize) -> Vec<BinExt> {
-    // A member `(p, chain)` contributes `eq_hi[p] * (eq_r[p] + [chain] eq_r[instances + p - 1])`;
-    // both products depend on `p` only, so they are formed once per permutation, not per family.
-    let own: Vec<BinExt> = (0..instances).map(|p| tab.eq_hi[p] * eq_r[p]).collect();
-    let prev: Vec<BinExt> = (0..instances).map(|p| tab.eq_hi[p] * eq_r[instances + p - 1]).collect();
-    let mut out: Vec<BinExt> = layout
-        .lane_families
-        .iter()
-        .map(|fam| {
-            fam.members.iter().fold(BinExt::ZERO, |acc, &(p, chain)| {
-                let p = p as usize;
-                if chain { acc ^ own[p] ^ prev[p] } else { acc ^ own[p] }
-            })
-        })
-        .collect();
+    let tm = &layout.templates;
+    let xor = |mut a: Vec<BinExt>, b: Vec<BinExt>| {
+        a.iter_mut().zip(b).for_each(|(x, y)| *x ^= y);
+        a
+    };
+    let per_template = par::fold_range(
+        layout.perms(),
+        4096,
+        || vec![BinExt::ZERO; tm.count()],
+        |mut acc, p| {
+            let t = tm.of[p] as usize;
+            let w = if tm.chain[t] { eq_r[p] ^ eq_r[instances + p - 1] } else { eq_r[p] };
+            acc[t] ^= tab.eq_hi[p] * w;
+            acc
+        },
+        xor,
+    );
+    let mut out = vec![BinExt::ZERO; layout.lane_families.len()];
+    for (t, &v) in per_template.iter().enumerate() {
+        for &g in tm.families(t as u32) {
+            out[g as usize] ^= v;
+        }
+    }
     for (l, fam) in layout.digest.iter().enumerate() {
-        let mut acc = BinExt::ZERO;
-        for &(dp, dl, sp) in &fam.copies {
-            acc ^= tab.eq_hi[dp as usize] * tab.eq_lane[dl as usize] * eq_r[instances + sp as usize];
-        }
-        for &p in &fam.expects {
-            let hi = instances + p as usize;
-            acc ^= tab.eq_hi[hi] * tab.eq_lane[l] * eq_r[hi];
-        }
-        out.push(acc);
+        let by_lane = par::fold_range(
+            fam.copies.len(),
+            4096,
+            || vec![BinExt::ZERO; LANES],
+            |mut acc, i| {
+                let (dp, dl, sp) = fam.copies[i];
+                acc[dl as usize] ^= tab.eq_hi[dp as usize] * eq_r[instances + sp as usize];
+                acc
+            },
+            xor,
+        );
+        let expects = par::fold_range(
+            fam.expects.len(),
+            4096,
+            || BinExt::ZERO,
+            |acc, i| {
+                let hi = instances + fam.expects[i] as usize;
+                acc ^ (tab.eq_hi[hi] * eq_r[hi])
+            },
+            |a, b| a ^ b,
+        );
+        out.push(by_lane.iter().zip(&tab.eq_lane).fold(tab.eq_lane[l] * expects, |a, (&v, &e)| a ^ (e * v)));
     }
     out
 }
@@ -853,71 +921,51 @@ fn state_byte(words: &[u64], hi: usize, c: usize) -> usize {
     ((words[hi * WORDS_PER_STATE + c / 8] >> (8 * (c % 8))) & 0xFF) as usize
 }
 
-/// `U_g(hi) = <Y_g, T(hi, .)>` for every family, hi-major.
-fn dense_u(layout: &Layout, tab: &Tables, words: &[u64], rows_hi: usize) -> Vec<BinExt> {
-    let g_count = layout.families();
-    let lanes = layout.lane_families.len();
-    let mut u = vec![BinExt::ZERO; rows_hi * g_count];
-    for_each_rows_mut(&mut u, g_count, 256, |first, part| {
-        for (k, row) in part.chunks_exact_mut(g_count).enumerate() {
-            let hi = first + k;
-            for (g, fam) in layout.lane_families.iter().enumerate() {
-                let mut acc = BinExt::ZERO;
-                for &(lane, m) in &fam.lanes {
-                    for b in 0..8 {
-                        if (m >> b) & 1 == 1 {
-                            let c = 8 * lane as usize + b;
-                            acc ^= tab.byte_lut[c][state_byte(words, hi, c)];
-                        }
-                    }
-                }
-                row[g] = acc;
-            }
-            for l in 0..layout.digest.len() {
-                row[lanes + l] =
-                    (0..8).fold(BinExt::ZERO, |a, b| a ^ tab.lane_lut[b][state_byte(words, hi, 8 * l + b)]);
-            }
-        }
-    });
-    u
+/// The 8x8 bit matrix whose row `k` is byte `k` of `x`, transposed: bit `i` of byte `k` goes to
+/// bit `k` of byte `i`.
+#[inline]
+fn transpose8(mut x: u64) -> u64 {
+    let mut t = (x ^ (x >> 7)) & 0x00AA_00AA_00AA_00AA;
+    x ^= t ^ (t << 7);
+    t = (x ^ (x >> 14)) & 0x0000_CCCC_0000_CCCC;
+    x ^= t ^ (t << 14);
+    t = (x ^ (x >> 28)) & 0x0000_0000_F0F0_F0F0;
+    x ^ t ^ (t << 28)
 }
 
-/// Run `f(first_row, rows)` over contiguous whole rows (`width` entries each) of `data` in
-/// parallel; at least `min_rows` rows per worker.
-fn for_each_rows_mut<T: Send>(data: &mut [T], width: usize, min_rows: usize, f: impl Fn(usize, &mut [T]) + Sync) {
-    let rows = data.len() / width;
-    let workers = par::threads().min(rows.div_ceil(min_rows.max(1))).max(1);
-    if workers == 1 {
-        f(0, data);
-        return;
-    }
-    let per = rows.div_ceil(workers);
-    std::thread::scope(|s| {
-        for (k, part) in data.chunks_mut(per * width).enumerate() {
-            let f = &f;
-            s.spawn(move || f(k * per, part));
-        }
-    });
-}
-
-/// `T~(hi = r_hi, lo)` for every row `lo`.
-fn table_at_hi(words: &[u64], eq_r: &[BinExt]) -> Vec<BinExt> {
-    let rows_hi = eq_r.len();
+/// `sum_{hi in rows} w(hi) T(hi, lo)` for every row `lo`. Eight table rows at a time: the subset
+/// sums of their eight weights, and for each `lo` the byte of their eight bits picks one.
+fn weighted_rows(words: &[u64], rows: std::ops::Range<usize>, w: &(impl Fn(usize) -> BinExt + Sync)) -> Vec<BinExt> {
+    let groups = rows.len().div_ceil(8);
     par::fold_range(
-        rows_hi,
-        64,
+        groups,
+        16,
         || vec![BinExt::ZERO; 1 << ROW_VARS],
-        |mut acc, hi| {
-            let w = eq_r[hi];
-            if w == BinExt::ZERO {
+        |mut acc, k| {
+            let base = rows.start + 8 * k;
+            let n = (rows.end - base).min(8);
+            let ws: [BinExt; 8] = core::array::from_fn(|i| if i < n { w(base + i) } else { BinExt::ZERO });
+            if ws.iter().all(|&x| x == BinExt::ZERO) {
                 return acc;
             }
-            for (j, &word) in words[hi * WORDS_PER_STATE..(hi + 1) * WORDS_PER_STATE].iter().enumerate() {
-                let mut bits = word;
-                while bits != 0 {
-                    let b = bits.trailing_zeros() as usize;
-                    acc[64 * j + b] ^= w;
-                    bits &= bits - 1;
+            let sums: [BinExt; 256] = subset_lut(&ws);
+            for j in 0..WORDS_PER_STATE {
+                let x: [u64; 8] = core::array::from_fn(|i| if i < n { words[(base + i) * WORDS_PER_STATE + j] } else { 0 });
+                if x.iter().all(|&v| v == 0) {
+                    continue;
+                }
+                for b in 0..8 {
+                    let m = x.iter().enumerate().fold(0u64, |m, (i, &v)| m | ((v >> (8 * b)) & 0xFF) << (8 * i));
+                    if m == 0 {
+                        continue;
+                    }
+                    let m = transpose8(m);
+                    for i in 0..8 {
+                        let v = (m >> (8 * i)) as u8;
+                        if v != 0 {
+                            acc[64 * j + 8 * b + i] ^= sums[v as usize];
+                        }
+                    }
                 }
             }
             acc
@@ -927,6 +975,11 @@ fn table_at_hi(words: &[u64], eq_r: &[BinExt]) -> Vec<BinExt> {
             a
         },
     )
+}
+
+/// `sum_hi weights[hi] T(hi, lo)` for every row `lo` (`T~(hi = r_hi, lo)` for `eq(r_hi, .)`).
+fn table_at_hi(words: &[u64], weights: &[BinExt]) -> Vec<BinExt> {
+    weighted_rows(words, 0..weights.len(), &|hi| weights[hi])
 }
 
 /// Next round claim `p(r)` of `p(X) = c0 + c1 X + c2 X^2` with `p(0) + p(1) = claim`.
@@ -989,54 +1042,20 @@ fn prove_with_pad(
     let st = crate::stages::Stages::start();
     let s = bind_statement_with_pad(t, rel, calls, instances, pad_byte);
     st.mark("w.bind");
-    let tab = Tables::new(&s, true);
+    let tab = Tables::new(&s);
     st.mark("w.tables");
-    let (layout, constant) = analyze_with_pad(rel, calls, instances, pad_byte, Some((ConstLut::Byte(&tab.byte_lut), &tab.eq_hi)))?;
+    let (layout, constant) = analyze_with_pad(rel, calls, instances, pad_byte, Some((&tab.nibble_lut, &tab.eq_hi)))?;
     st.mark("w.analyze");
-    let g_count = layout.families();
-    let rows_hi = 2 * instances;
-    let n_hi = rows_hi.trailing_zeros() as usize;
-
-    let mut x = dense_x(&layout, &tab, instances);
-    st.mark("w.dense_x");
-    let mut u = dense_u(&layout, &tab, words, rows_hi);
-    st.mark("w.dense_u");
-    let mut claim = constant;
-    let mut hi_rounds = Vec::with_capacity(n_hi);
-    let mut r_hi = Vec::with_capacity(n_hi);
-    for _ in 0..n_hi {
-        let half = x.len() / (2 * g_count);
-        // Per row pair: `c0 += <x_0, u_0>`, `c2 += <x_0 + x_1, u_0 + u_1>`, each a lazily
-        // reduced dot product over the families.
-        let (c0, c2, _, _) = par::fold_range(
-            half,
-            256,
-            || (BinExt::ZERO, BinExt::ZERO, vec![BinExt::ZERO; g_count], vec![BinExt::ZERO; g_count]),
-            |(mut c0, mut c2, mut dx, mut du), h| {
-                let (a, b) = (2 * h * g_count, (2 * h + 1) * g_count);
-                let (x0, x1) = (&x[a..a + g_count], &x[b..b + g_count]);
-                let (u0, u1) = (&u[a..a + g_count], &u[b..b + g_count]);
-                c0 ^= dot(x0, u0);
-                for g in 0..g_count {
-                    dx[g] = x0[g] ^ x1[g];
-                    du[g] = u0[g] ^ u1[g];
-                }
-                c2 ^= dot(&dx, &du);
-                (c0, c2, dx, du)
-            },
-            |p, q| (p.0 ^ q.0, p.1 ^ q.1, p.2, p.3),
-        );
-        t.absorb_ext(b"wiring/hi-round", &[c0, c2]);
-        let r = t.challenge_ext();
-        claim = round_next(claim, [c0, c2], r);
-        hi_rounds.push([c0, c2]);
-        r_hi.push(r);
-        x = fold_rows(&x, g_count, r);
-        u = fold_rows(&u, g_count, r);
+    let hp = hi::HiProver::new(&layout, &tab, words, instances);
+    let (hi_rounds, r_hi, family_evals) = hp.rounds(t, &st);
+    #[cfg(debug_assertions)]
+    {
+        let claim = hi_rounds.iter().zip(&r_hi).fold(constant, |c, (&rp, &r)| round_next(c, rp, r));
+        let xs = eval_x(&layout, &tab, &eq_table(&r_hi), instances);
+        debug_assert_eq!(dot(&xs, &family_evals), claim, "the hi rounds end at sum_g X_g~ U_g~");
     }
-    st.mark("w.hi_rounds");
-    let family_evals = u;
-    debug_assert_eq!(family_evals.len(), g_count);
+    #[cfg(not(debug_assertions))]
+    let _ = constant;
     t.absorb_ext(b"wiring/family-evals", &family_evals);
     let gamma = t.challenge_ext();
 
@@ -1050,7 +1069,7 @@ fn prove_with_pad(
     }
     let mut weight = y_weight(&layout, &tab, &gammas);
     st.mark("w.y_weight");
-    let mut tr = table_at_hi(words, &eq_table(&r_hi));
+    let mut tr = hp.table_at(&r_hi);
     st.mark("w.table_at_hi");
     let mut lo_rounds = Vec::with_capacity(ROW_VARS);
     let mut r_lo = Vec::with_capacity(ROW_VARS);
@@ -1069,26 +1088,11 @@ fn prove_with_pad(
         tr = dsig_binfield::poly::fold(&tr, r);
     }
     let table_eval = tr[0];
-    st.mark(&format!("w.lo_rounds g={g_count}"));
+    st.mark(&format!("w.lo_rounds g={}", layout.families()));
     debug_assert_eq!(weight[0] * table_eval, claim2);
     t.absorb_ext(b"wiring/table-eval", &[table_eval]);
     let point: Vec<BinExt> = r_lo.into_iter().chain(r_hi).collect();
     Ok((WiringProof { hi_rounds, family_evals, lo_rounds, table_eval }, (point, table_eval)))
-}
-
-fn fold_rows(v: &[BinExt], width: usize, r: BinExt) -> Vec<BinExt> {
-    let half = v.len() / (2 * width);
-    let mut out = vec![BinExt::ZERO; half * width];
-    for_each_rows_mut(&mut out, width, 256, |first, part| {
-        for (k, row) in part.chunks_exact_mut(width).enumerate() {
-            let h = first + k;
-            let (a, b) = (&v[2 * h * width..(2 * h + 1) * width], &v[(2 * h + 1) * width..(2 * h + 2) * width]);
-            for ((o, &a), &b) in row.iter_mut().zip(a).zip(b) {
-                *o = a ^ (r * (a ^ b));
-            }
-        }
-    });
-    out
 }
 
 /// Verify the wiring of `calls` over a committed table of `instances` states, replaying
@@ -1139,9 +1143,9 @@ fn verify_with_pad(
     let st = crate::stages::Stages::start();
     let s = bind_statement_with_pad(t, rel, calls, instances, pad_byte);
     st.mark("vw.bind");
-    let tab = Tables::new(&s, false);
+    let tab = Tables::new(&s);
     st.mark("vw.tables");
-    let (layout, constant) = analyze_with_pad(rel, calls, instances, pad_byte, Some((ConstLut::Nibble(&tab.nibble_lut), &tab.eq_hi)))?;
+    let (layout, constant) = analyze_with_pad(rel, calls, instances, pad_byte, Some((&tab.nibble_lut, &tab.eq_hi)))?;
     st.mark("vw.analyze");
     let n_hi = (2 * instances).trailing_zeros() as usize;
     if proof.hi_rounds.len() != n_hi || proof.family_evals.len() != layout.families() || proof.lo_rounds.len() != ROW_VARS {
@@ -1402,7 +1406,7 @@ mod tests {
         let calls = many_xmss_calls(32);
         let instances = total_permutations(&calls).next_power_of_two();
         let s: Vec<BinExt> = (0..ROW_VARS + instances.trailing_zeros() as usize + 1).map(|i| BinExt::basis(3 * i + 2) + BinExt::ONE).collect();
-        let tab = Tables::new(&s, true);
+        let tab = Tables::new(&s);
         let (layout, _) = analyze(wots_merkle_relation(), &calls, instances, None).unwrap();
         let gammas: Vec<BinExt> = (0..layout.families()).map(|g| BinExt::basis(g + 5) + BinExt::Y).collect();
         let mut want = vec![BinExt::ZERO; 1 << ROW_VARS];
@@ -1420,7 +1424,7 @@ mod tests {
         let instances = total_permutations(&calls).next_power_of_two();
         let n_hi = instances.trailing_zeros() as usize + 1;
         let s: Vec<BinExt> = (0..ROW_VARS + n_hi).map(|i| BinExt::basis(3 * i + 2) + BinExt::ONE).collect();
-        let tab = Tables::new(&s, false);
+        let tab = Tables::new(&s);
         let (layout, _) = analyze(wots_merkle_relation(), &calls, instances, None).unwrap();
         let r: Vec<BinExt> = (0..n_hi).map(|i| BinExt::basis(2 * i + 7) + BinExt::Y).collect();
         let eq_r = eq_table(&r);
@@ -1428,16 +1432,124 @@ mod tests {
         let g_count = layout.families();
         let want: Vec<BinExt> = (0..g_count).map(|g| (0..2 * instances).fold(BinExt::ZERO, |a, hi| a ^ (eq_r[hi] * x[hi * g_count + g]))).collect();
         assert_eq!(eval_x(&layout, &tab, &eq_r, instances), want);
-        assert!(layout.lane_families.iter().any(|f| f.members.iter().any(|m| m.1)));
+        assert!(layout.templates.chain.iter().any(|&c| c));
+    }
+
+    /// The hi rounds of a plain dense sumcheck: `X` from `visit_x`, `U_g(hi) = <Y_g, T(hi, .)>`
+    /// from the formed `Y_g` and the table's bits, both folded round by round.
+    fn dense_hi_rounds(layout: &Layout, tab: &Tables, words: &[u64], instances: usize, t: &mut BinTranscript) -> (Vec<[BinExt; 2]>, Vec<BinExt>, Vec<BinExt>) {
+        let g = layout.families();
+        let mut x = dense_x(layout, tab, instances);
+        let ys = dense_y(layout, tab);
+        let by_lo: Vec<Vec<(usize, BinExt)>> =
+            (0..1 << ROW_VARS).map(|lo| ys.iter().enumerate().filter(|(_, y)| y[lo] != BinExt::ZERO).map(|(f, y)| (f, y[lo])).collect()).collect();
+        let mut u = vec![BinExt::ZERO; 2 * instances * g];
+        for hi in 0..2 * instances {
+            for (lo, ws) in by_lo.iter().enumerate() {
+                if words[hi * WORDS_PER_STATE + lo / 64] >> (lo % 64) & 1 == 1 {
+                    for &(f, y) in ws {
+                        u[hi * g + f] ^= y;
+                    }
+                }
+            }
+        }
+        let fold = |v: &[BinExt], r: BinExt| -> Vec<BinExt> {
+            v.chunks_exact(2 * g).flat_map(|p| (0..g).map(move |f| p[f] ^ (r * (p[f] ^ p[g + f])))).collect()
+        };
+        let (mut rounds, mut rs) = (Vec::new(), Vec::new());
+        while x.len() > g {
+            let (mut c0, mut c2) = (BinExt::ZERO, BinExt::ZERO);
+            for (xp, up) in x.chunks_exact(2 * g).zip(u.chunks_exact(2 * g)) {
+                for f in 0..g {
+                    c0 ^= xp[f] * up[f];
+                    c2 ^= (xp[f] ^ xp[g + f]) * (up[f] ^ up[g + f]);
+                }
+            }
+            t.absorb_ext(b"wiring/hi-round", &[c0, c2]);
+            let r = t.challenge_ext();
+            rounds.push([c0, c2]);
+            rs.push(r);
+            x = fold(&x, r);
+            u = fold(&u, r);
+        }
+        (rounds, rs, u)
+    }
+
+    /// The hi rounds formed from the table and folded from the stored level are the dense
+    /// sumcheck's, round for round: on the 128-instance fixture (a tail of zero inputs and
+    /// `Keccak-f(0)` outputs), on 16 signatures with chained permutations, with the rows past the
+    /// permutations all distinct (no repeated tail), and on tables of 4 and 8 instances (fewer
+    /// levels than the stored one).
+    #[test]
+    fn hi_rounds_are_the_dense_sumcheck() {
+        let (one, trace1) = fixture();
+        let sigs = 16;
+        let many = many_xmss_calls(sigs);
+        let many_trace: Vec<State> = (0..sigs).flat_map(|_| trace1.iter().copied()).collect();
+        let small = vec![
+            Call { data: vec![Seg::Const(vec![1; 40])], expect: None },
+            Call { data: vec![Seg::Const(vec![2; 40]), Seg::Digest(0, 24)], expect: None },
+            Call { data: vec![Seg::Const(vec![3; 8]), Seg::Digest(1, 32), Seg::Const(vec![4; 100])], expect: Some(vec![5; 32]) },
+        ];
+        let (small_states, _) = sponge_trace(&small[..2]);
+        let small_states: Vec<State> = small_states.into_iter().chain([[7u64; 25]]).collect();
+        let mut cases = vec![
+            (one.clone(), table(&trace1, 128), 128),
+            (many.clone(), table(&many_trace, total_permutations(&many).next_power_of_two()), total_permutations(&many).next_power_of_two()),
+            (small.clone(), table(&small_states, 4), 4),
+            (small, table(&small_states, 8), 8),
+        ];
+        // Distinct rows past the permutations, on both sides.
+        let mut distinct = table(&trace1, 128);
+        for (i, w) in distinct.iter_mut().enumerate() {
+            if (i / WORDS_PER_STATE) % 128 >= trace1.len() {
+                *w ^= (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            }
+        }
+        cases.push((one, distinct, 128));
+        for (calls, words, instances) in cases {
+            let rel = wots_merkle_relation();
+            let mut t = BinTranscript::new(b"wiring-hi");
+            let s = bind_statement(&mut t, rel, &calls, instances);
+            let tab = Tables::new(&s);
+            let (layout, _) = analyze(rel, &calls, instances, Some((&tab.nibble_lut, &tab.eq_hi))).unwrap();
+            let mut tw = t.clone();
+            let want = dense_hi_rounds(&layout, &tab, &words, instances, &mut t);
+            let got = hi::HiProver::new(&layout, &tab, &words, instances).rounds(&mut tw, &crate::stages::Stages::start());
+            assert_eq!(got, want, "instances {instances}");
+        }
+    }
+
+    /// `transpose8` moves bit `i` of byte `k` to bit `k` of byte `i`, and `weighted_rows` over a
+    /// range that is not a multiple of eight is the bit-by-bit sum.
+    #[test]
+    fn weighted_rows_is_the_bitwise_sum() {
+        for (k, i) in (0..8).flat_map(|k| (0..8).map(move |i| (k, i))) {
+            assert_eq!(transpose8(1 << (8 * k + i)), 1 << (8 * i + k));
+        }
+        let (_, trace) = fixture();
+        let words = table(&trace, 128);
+        let w = |hi: usize| BinExt::basis(hi % 300) + BinExt::Y * BinExt::basis(hi % 7);
+        let rows = 3..203;
+        let mut want = vec![BinExt::ZERO; 1 << ROW_VARS];
+        for hi in rows.clone() {
+            for (lo, x) in want.iter_mut().enumerate() {
+                if words[hi * WORDS_PER_STATE + lo / 64] >> (lo % 64) & 1 == 1 {
+                    *x ^= w(hi);
+                }
+            }
+        }
+        assert_eq!(weighted_rows(&words, rows, &w), want);
     }
 
     #[test]
-    fn nibble_table_is_the_byte_table() {
+    fn nibble_tables_weigh_each_byte() {
         let s: Vec<BinExt> = (0..ROW_VARS + 8).map(|i| BinExt::basis(3 * i + 1) + BinExt::ONE).collect();
-        let tab = Tables::new(&s, true);
+        let tab = Tables::new(&s);
         for c in 0..STATE_BYTES {
-            for v in 0..256 {
-                assert_eq!(tab.byte_lut[c][v], tab.nibble_lut[2 * c][v & 15] + tab.nibble_lut[2 * c + 1][v >> 4]);
+            for v in 0..256usize {
+                let want = (0..8).filter(|q| v >> q & 1 == 1).fold(BinExt::ZERO, |a, q| a ^ tab.eq_lo[8 * c + q]);
+                assert_eq!(nibble_at(&tab.nibble_lut, c, v as u8), want);
             }
         }
     }
