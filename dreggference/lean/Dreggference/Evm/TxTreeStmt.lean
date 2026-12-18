@@ -603,9 +603,9 @@ def preSampleA : Transaction.Admitted :=
 intrinsic gas `ig`, whose target `t` has no code and holds the words `Te` at the frame's entry
 (after the value transfer), the top-level frame finishes at once with the view it started on,
 gas left `gasLimit − ig`, no refund and no logs, and the touched-account sweep has nothing to do
-when `Te` is not the empty account's words. -/
+when `Te` is not the empty account's words or the fork has no sweep (Paris on). -/
 theorem emptyRuns {block : BlockContext} {tx : Jaune.Transaction} {t : Address} (ig : Nat) (Te : AcctW)
-    (hTe : Te ≠ emptyW) :
+    (hTe : Te ≠ emptyW ∨ block.rules.settlement.touchedSweep = false) :
     RootRuns block tx t ByteArray.empty (fun a => a.intrinsicGas = ig) [.rd (.acct t) (.acct Te)]
       (.finished (tx.gasLimit - ig) 0 []) := by
   intro st bout index a g hc _ hA hcode hs
@@ -617,7 +617,6 @@ theorem emptyRuns {block : BlockContext} {tx : Jaune.Transaction} {t : Address} 
     have hcode' : st.getCode t = ByteArray.empty := hcode
     show (st.getCode t).size = 0
     rw [hcode']; rfl
-  have hnE : ¬ ((entryState block st a tx t).world.state.get t).isEmpty := not_isEmpty_of_view hc hv hTe
   refine ⟨[], entryState block st a tx t, TxPlain.run_empty _ _ hctx, hg.symm, ?_, rfl, rfl, ?_, ?_⟩
   · show tx.gasLimit - a.intrinsicGas = _
     rw [hA]
@@ -628,7 +627,9 @@ theorem emptyRuns {block : BlockContext} {tx : Jaune.Transaction} {t : Address} 
       simp only [Frame.State.recordTouch, Frame.State.withSubstate]
       rw [if_neg]
       simp only [Bool.and_true, Bool.and_eq_true, decide_eq_true_eq, not_and]
-      exact fun _ h => hnE h.2
+      rcases hTe with hTe | hts
+      · exact fun _ h => not_isEmpty_of_view hc hv hTe h.2
+      · intro h; rw [hts] at h; cases h
     rw [hT] at hx
     simp [entryState] at hx
 
@@ -636,13 +637,14 @@ theorem emptyRuns {block : BlockContext} {tx : Jaune.Transaction} {t : Address} 
 `emptyRuns`, for any call data, value, access list, blob fee, and sender, target and coinbase
 equal or not. Its accesses are `txAcc`'s with the frame reading the target's words `Te` at entry.
 Who discharges the hypotheses: as in `rootStmt`; `hig`, admission's intrinsic gas (`hadmit`
-gives it as `A`); `hTe`, that the target is not left empty (a check on words). -/
+gives it as `A`); `hTe`, that the target is not left empty (a check on words) or that the fork
+has no touched-account sweep (every fork from Paris on: the frame's touch then records nothing). -/
 def noCodeStmt {block : BlockContext} {tx : Jaune.Transaction} (snd t : Address)
     (m : OutW) (p ig : Nat) (S T Sf Cf Te : AcctW) (reads writes : List (Key × Val))
     (hsg : block.rules.stateGas = none) (hto : tx.type.to? = some t)
     (hauth : tx.authorizationList = []) (hpre : ¬ block.rules.isPrecompile t)
     (hne : tx.value.toU256 ≠ 0 → (credit T tx.value.toU256).balance ≠ 0) (hTc : T.code = kec [])
-    (hTe : Te ≠ emptyW)
+    (hTe : Te ≠ emptyW ∨ block.rules.settlement.touchedSweep = false)
     (hadmit : ∀ (st : State) (bout : BlockOutput), ¬ Collision → m.Holds bout →
       acctW (st.get snd) = S → ∃ a, Transaction.admit block st bout tx m.txs = .ok a ∧
         a.sender = snd ∧ a.effectiveGasPrice = p ∧ a.intrinsicGas = ig)

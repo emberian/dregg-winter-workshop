@@ -53,6 +53,7 @@ structure TxShape where
   sameST : Bool
   coinbaseST : Bool
   leftEmpty : Bool
+  sweep : Bool
   tmplFork : Bool
   lowTarget : Bool
   kind : String
@@ -106,6 +107,7 @@ def shape (block : BlockContext) (st : State) (tx : Jaune.Transaction) : TxShape
     sameST := t.isSome && t == snd
     coinbaseST := snd == some block.coinbase || t == some block.coinbase
     leftEmpty := tCode.size == 0 && tAcc.nonce.toNat == 0 && tAcc.balance.toNat + tx.value == 0
+    sweep := block.rules.settlement.touchedSweep
     tmplFork := block.fork == .prague || block.fork == .osaka || block.fork == .bpo1 || block.fork == .bpo2
     lowTarget := match t with | some a => a.toNat < 65536 | none => false
     kind := txKind tx }
@@ -120,7 +122,7 @@ def classifyTx (s : TxShape) : String × List String :=
   if s.precompile then (if s.delegatedTarget then ("delStmt", []) else ("preStmt", [])) else
   if s.delegatedTarget then ("delStmt", []) else
   if s.code then ("rootStmt", []) else
-  if s.leftEmpty then ("none", ["noCodeStmt hTe: target left empty"]) else
+  if s.leftEmpty && s.sweep then ("none", ["noCodeStmt hTe: target left empty on a sweeping fork"]) else
   let plainFails :=
     (if s.sameST || s.coinbaseST then ["sender, target, coinbase not distinct"] else []) ++
     (if s.blob then ["blob fee"] else [])
@@ -216,6 +218,14 @@ def run (dir : System.FilePath) : IO UInt32 := do
     | .error e => throw (IO.userError s!"decode: {e.render}")
   let ops := Body.operations block txs [] r.withdrawals
   IO.println s!"block {r.number} fork {repr r.fork}: {ops.length} operations"
+  let accts := state.toList
+  let present := accts.filter fun (_, acc) => decide acc.isEmpty
+  let holders := accts.filter fun (_, acc) =>
+    acc.nonce == 0 && acc.code.size == 0 && !acc.storage.isEmpty
+  IO.println s!"pre-state invariants over {accts.length} accounts: NoEmpty {present.isEmpty} \
+    ({present.length} present empty), StorInv with X empty {holders.isEmpty} \
+    ({holders.length} without nonce or code holding storage)"
+  for (a, _) in present ++ holders do IO.println s!"  0x{a.toHex}"
   let mut p := Body.Prefix.init state
   let mut table : Std.HashMap String Nat := {}
   let mut noteT : Std.HashMap String Nat := {}
