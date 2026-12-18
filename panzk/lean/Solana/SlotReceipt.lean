@@ -342,8 +342,9 @@ statement `st` and
   those proofs' soundness error;
 * `bank`: a trace satisfies the bank step of shape `s` on `st.pubIo`: discharged by
   `verify_slab_circuit_transparent` of the slot's key (the circuit `BankOpen.stepCircuit s` emits) on
-  `st.pubIo`, up to its soundness error; `hs`: the shape's changes are well formed, which the key's
-  emitter (`solana-consensus-emit`) checks;
+  `st.pubIo`, up to its soundness error; `hs`: the shape's changes are well formed, and `hr`: they
+  open their old sides rather than read them (the key's circuit holds no PREV records), both of which
+  the key's emitter (`solana-consensus-emit`) checks;
 * `hE`: `G1` membership by the endomorphism test (`DsigReal.Bls12381Group.endoG1`, in `dsig_real`),
 
 then Votor's receiver with `runChecks` (`blsVerify` on the aggregate, the opening computed) accepts
@@ -355,8 +356,8 @@ theorem receive_sound (hE : Dsig.Bls12381.EndoG1) {h : Held} {r : SlotReceipt} {
     (ok : receive h r = some st)
     (cert : Dsig.Sidecar.Bls.Received st.payload (Consensus.keyTable (ranks h.schedule) r.cert.notar.bits)
       st.signature)
-    {s : List PanZk.Solana.BankOpen.Change} (hs : ∀ c ∈ s, c.WF) {w : Nat → BitVec 64}
-    (bank : (PanZk.Solana.BankOpen.stepCircuit s).Sat st.pubIo w) :
+    {s : List PanZk.Solana.BankOpen.Change} (hs : ∀ c ∈ s, c.WF) (hr : ∀ c ∈ s, c.read = none)
+    {w : Nat → BitVec 64} (bank : (PanZk.Solana.BankOpen.stepCircuit s).Sat st.pubIo w) :
     Votor.receive (AlpenglowBlock.runChecks r.opening) h.schedule [] r.cert ⟨st.target, 0⟩ = some st.target ∧
     Chain.Opens ⟨h.parent, st.target.slot⟩ (Step.parentState w) ∧
     Root.Chain (Step.parentState w) [OpenStep.blockOf w s] (OpenStep.childState w s) ∧
@@ -382,7 +383,8 @@ theorem receive_sound (hE : Dsig.Bls12381.EndoG1) {h : Held} {r : SlotReceipt} {
     simpa [Consensus.checks, AlpenglowBlock.runChecks] using b
   · obtain ⟨x, xl, hx⟩ := PanZk.Solana.BankOpen.stepCircuit_opens (s := s) (w := w) (h := bank)
     exact ⟨top, x, xl, by rw [← top]; exact hx⟩
-  · exact Root.Chain.snoc (Root.Chain.nil _) (OpenStep.stepCircuit_step s hs _ w bank)
+  · exact Root.Chain.snoc (Root.Chain.nil _) (OpenStep.stepCircuit_step s 0 hs
+      (fun c hc k e => by rw [hr c hc] at e; cases e) _ w bank Carried.good_nil)
   · show (PanZk.Solana.BankSlab.innerOf w 0).drop 40 = _
     rw [inner, ← fin, List.drop_append_of_le_length (by simp [plen, l8]), List.drop_eq_nil_of_le (by simp [plen, l8])]
     simp

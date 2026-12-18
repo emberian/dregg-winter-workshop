@@ -116,7 +116,8 @@ theorem wholeStep_whole : wholeStep.Whole := by
 theorem openStep_roots : openStep.Roots := by
   intro p ⟨shape, w, ok, sat⟩
   simp only [BankKey.openShapeOk, List.all_eq_true] at ok
-  obtain ⟨pr, cr, d, st, op⟩ := BankKey.open_pub (fun c hc => BankKey.openChangeOk_wf (ok c hc)) sat
+  obtain ⟨pr, cr, d, st, op⟩ := BankKey.open_pub (fun c hc => BankKey.openChangeOk_wf (ok c hc))
+    (fun c hc => BankKey.openChangeOk_read (ok c hc)) sat
   exact ⟨⟨parentHash p, pr⟩, ⟨childHash p, cr⟩, [⟨BankKey.signatures p, BankKey.lastHash p, d⟩],
     rfl, rfl, Root.Chain.snoc (Root.Chain.nil _) st, rfl, fun _ => op⟩
 
