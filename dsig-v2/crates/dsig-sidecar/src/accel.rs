@@ -1,14 +1,20 @@
-//! A device for the BaseFold commitment ([`crate::basefold`]): the codewords of [`commit`] and of
-//! the later rounds of [`open`] are encoded, hashed into their Merkle trees and kept on the
-//! device; the host receives the roots, and on opening the queried fibers and their Octopus
-//! siblings. Proof bytes are those of the host prover: the device computes the same Montgomery
-//! elements, the same leaf messages and the same TurboSHAKE256 digests.
+//! A device for the sidecar prover's two heavy parts, with proof bytes those of the host prover:
 //!
-//! The accelerator is attached to a thread by scope ([`with_basefold_accelerator`]). Inside a
-//! scope every commitment of a field the device serves runs there and a field it does not serve
-//! is an error ([`BaseFoldError::Accelerator`](crate::basefold::BaseFoldError)); outside a scope
-//! the host computes everything. A device implementation lives in `dsig-vulkan`
-//! (`dsig_vulkan::sidecar`).
+//! * the BaseFold commitment ([`crate::basefold`]): the codewords of [`commit`] and of the later
+//!   rounds of [`open`] are encoded, hashed into their Merkle trees and kept on the device; the
+//!   host receives the roots, and on opening the queried fibers and their Octopus siblings. The
+//!   device computes the same Montgomery elements, the same leaf messages and the same
+//!   TurboSHAKE256 digests.
+//! * the GKR's tables ([`crate::quad_gkr`]): each layer's output weights, its phase tables
+//!   `A_j` and `H_j` from the circuit's wiring, and the sumcheck rounds over them (sums and folds)
+//!   run on the device, the layer values resident there; the host receives each round's three
+//!   sums and the last pair, and runs the protocol (masks, transcript) itself.
+//!
+//! The accelerator is attached to a thread by scope ([`with_sidecar_accelerator`]). Inside a
+//! scope every commitment and GKR of a field the device serves runs there, and a field it does
+//! not serve is an error ([`BaseFoldError::Accelerator`](crate::basefold::BaseFoldError),
+//! [`GkrError::Accelerator`](crate::quad_gkr::GkrError)); outside a scope the host computes
+//! everything. A device implementation lives in `dsig-vulkan` (`dsig_vulkan::sidecar`).
 //!
 //! [`commit`]: crate::basefold::commit
 //! [`open`]: crate::basefold::open
@@ -88,19 +94,86 @@ pub trait DeviceCodeword: Send + Sync {
     fn open(&self, leaves: &[usize]) -> Result<DeviceOpening, String>;
 }
 
-/// A device that commits codewords ([`CommitJob`]).
-pub trait BaseFoldAccelerator {
+/// One GKR layer's wiring for the device, per copy (copy `c`'s outputs are `c 2^log_out ..`, its
+/// inputs `c 2^log_in ..`), in two compressed sparse forms.
+///
+/// A weight source `w` is an output index of the copy, or `CHECK | k` for zero check `k`, whose
+/// weight is `W[o1] z1^k + W[o2] z2^k`. A coefficient code is `0` for `1`, `1` for `-1`, and
+/// `2 + i` for `coeffs[i]`.
+///
+/// * phase 1, by left input `u`: `A[u] = Σ_groups w(src) Σ_terms coeff V[right]`, the groups of
+///   `u` at `p1_groups[3 p1_start[u] .. 3 p1_start[u + 1]]` as `(src, term start, term count)`,
+///   terms `(right, code)` pairs in `p1_terms`;
+/// * phase 2, by right input `v`: `H[v] = Σ_groups w(src) Σ_terms coeff E[left]`, likewise with
+///   terms `(left, code)`.
+pub struct GkrWiring<'a> {
+    pub log_out: usize,
+    pub log_in: usize,
+    pub o1: u32,
+    pub o2: u32,
+    pub p1_start: &'a [u32],
+    pub p1_groups: &'a [u32],
+    pub p1_terms: &'a [u32],
+    pub p2_start: &'a [u32],
+    pub p2_groups: &'a [u32],
+    pub p2_terms: &'a [u32],
+    /// Montgomery words of the coefficients other than `±1`.
+    pub coeffs: &'a [u64],
+    /// Montgomery words of `z1^k`, `z2^k`.
+    pub z1: &'a [u64],
+    pub z2: &'a [u64],
+}
+
+/// The weight source bit of a zero check in [`GkrWiring`].
+pub const CHECK: u32 = 1 << 31;
+
+/// One GKR proof's layers: `layers[j]` maps `values[j + 1]` to `values[j]`, `copies` copies of
+/// each layer's wiring, `2^log_copies` copy blocks.
+pub struct GkrJob<'a> {
+    pub field: DeviceField,
+    pub copies: usize,
+    pub log_copies: usize,
+    pub layers: Vec<GkrWiring<'a>>,
+    /// Montgomery words of every layer's values, `values[j]` of `2^(log_out_j + log_copies)`
+    /// elements (`values[D]` the input layer).
+    pub values: Vec<&'a [u64]>,
+}
+
+/// A GKR's tables resident on the device. Every element is a Montgomery word group of the field
+/// (scalars are base-field elements here). A table of weights or equalities is given as terms
+/// `lo_t ⊗ hi_t`: entry `i` is `Σ_t lo_t[i mod 2^log_lo] hi_t[i >> log_lo]`.
+pub trait DeviceGkr: Send + Sync {
+    /// Layer `j`'s output weights `W` from its terms.
+    fn weights(&mut self, j: usize, log_lo: usize, terms: &[(&[u64], &[u64])]) -> Result<(), String>;
+    /// The phase-1 tables of layer `j`: `f = A_j` from `W` and `V_{j+1}`, `v = V_{j+1}`.
+    fn phase1(&mut self, j: usize) -> Result<(), String>;
+    /// The phase-2 tables of layer `j`: `f = H_j` from `W` and the equality table `E` given as
+    /// terms, `v = V_{j+1}`.
+    fn phase2(&mut self, j: usize, log_lo: usize, eq: &[(&[u64], &[u64])]) -> Result<(), String>;
+    /// `(Σ f0 v0, Σ f1 v1, Σ (2 f1 - f0)(2 v1 - v0))` over the pairs of the current tables.
+    fn sums(&mut self) -> Result<Vec<u64>, String>;
+    /// Fold both tables by `r` (`x0 + r (x1 - x0)` per pair) and return the folded tables' sums
+    /// (empty when they hold one entry).
+    fn fold_sums(&mut self, r: &[u64]) -> Result<Vec<u64>, String>;
+    /// `(f0, f1, v0, v1)` of tables of two entries.
+    fn pair(&mut self) -> Result<Vec<u64>, String>;
+}
+
+/// A device that commits codewords ([`CommitJob`]) and runs GKR tables ([`GkrJob`]).
+pub trait SidecarAccelerator {
     /// The root of the job's tree and the resident codeword.
     fn commit(&self, job: &CommitJob<'_>) -> Result<(Vec<u8>, Box<dyn DeviceCodeword>), String>;
+    /// A GKR session over the job's layers.
+    fn gkr(&self, job: &GkrJob<'_>) -> Result<Box<dyn DeviceGkr>, String>;
 }
 
 thread_local! {
-    static ACTIVE: RefCell<Option<Rc<dyn BaseFoldAccelerator>>> = const { RefCell::new(None) };
+    static ACTIVE: RefCell<Option<Rc<dyn SidecarAccelerator>>> = const { RefCell::new(None) };
 }
 
 /// Run `f` with `accel` committing every BaseFold codeword on this thread.
-pub fn with_basefold_accelerator<R>(accel: Rc<dyn BaseFoldAccelerator>, f: impl FnOnce() -> R) -> R {
-    struct Guard(Option<Rc<dyn BaseFoldAccelerator>>);
+pub fn with_sidecar_accelerator<R>(accel: Rc<dyn SidecarAccelerator>, f: impl FnOnce() -> R) -> R {
+    struct Guard(Option<Rc<dyn SidecarAccelerator>>);
     impl Drop for Guard {
         fn drop(&mut self) {
             let prev = self.0.take();
@@ -113,6 +186,6 @@ pub fn with_basefold_accelerator<R>(accel: Rc<dyn BaseFoldAccelerator>, f: impl 
 }
 
 /// The accelerator attached to this thread, if any.
-pub(crate) fn active() -> Option<Rc<dyn BaseFoldAccelerator>> {
+pub(crate) fn active() -> Option<Rc<dyn SidecarAccelerator>> {
     ACTIVE.with(|slot| slot.borrow().clone())
 }

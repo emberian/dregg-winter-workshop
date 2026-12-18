@@ -49,14 +49,14 @@ use dsig_field::duplex::{DuplexTap, PowGrindAccelerator, swap_duplex_tap};
 use dsig_field::keccak::State;
 use dsig_keccak_gkr::rmfe::PRODUCT_BITS;
 use dsig_keccak_gkr::{DeviceTrace, KeccakGkrAccelerator, Variant};
-use dsig_sidecar::accel::{BaseFoldAccelerator, CommitJob, DeviceCodeword, DeviceOpening, DomainWords};
+use dsig_sidecar::accel::{CommitJob, DeviceCodeword, DeviceGkr, DeviceOpening, DomainWords, GkrJob, GkrWiring, SidecarAccelerator};
 
 use crate::binpcs::{BinPcsGpuStats, GpuBinPcsAccelerator};
 use crate::keccak_gkr::{GpuKeccakGkrAccelerator, GpuKeccakTrace, KeccakGkrGpuStats};
 use crate::pointer_link::{GpuPointerLinkRowSumcheck, PointerLinkRowStats, RowRoundEval, RowTailTables};
 use crate::sumcheck::{GpuDenseSumcheck, SumcheckStats, WeightStreams};
 use crate::skip::{GpuSkip, SKIP_POINTS, SkipTables};
-use crate::sidecar::{BaseFoldGpuStats, GpuBaseFold, GpuCodeword};
+use crate::sidecar::{BaseFoldGpuStats, GkrGpuStats, GpuBaseFold, GpuCodeword, GpuGkr};
 use crate::zerocheck::GpuZerocheck;
 use crate::{Device, DeviceInfo, Error, TransferStats};
 
@@ -112,6 +112,9 @@ pub struct Server {
     /// The sidecar's BaseFold kernels, made on first use, and the codewords they hold.
     sidecar: Option<Rc<GpuBaseFold>>,
     sidecar_codewords: HashMap<u64, GpuCodeword>,
+    sidecar_gkrs: HashMap<u64, GpuGkr>,
+    /// Counters of the GKR sessions that have ended.
+    sidecar_gkr_done: GkrGpuStats,
 }
 
 impl Server {
@@ -220,6 +223,8 @@ impl GpuService {
                     keccak_traces: HashMap::new(),
                     sidecar: None,
                     sidecar_codewords: HashMap::new(),
+                    sidecar_gkrs: HashMap::new(),
+                    sidecar_gkr_done: GkrGpuStats::default(),
                 };
                 while let Some(job) = server.next_job() {
                     job(&mut server);
@@ -1107,9 +1112,25 @@ impl GpuClient {
     pub fn sidecar_stats(&self) -> BaseFoldGpuStats {
         self.call(true, |s| s.sidecar.as_ref().map(|a| a.stats()).unwrap_or_default())
     }
+
+    /// What the sidecar's GKR sessions ran on the service's device so far (every client's).
+    pub fn sidecar_gkr_stats(&self) -> GkrGpuStats {
+        self.call(true, |s| {
+            let mut t = s.sidecar_gkr_done;
+            for g in s.sidecar_gkrs.values() {
+                let st = g.stats();
+                t.sessions += st.sessions;
+                t.upload_ms += st.upload_ms;
+                t.upload_bytes += st.upload_bytes;
+                t.jobs += st.jobs;
+                t.job_ms += st.job_ms;
+            }
+            t
+        })
+    }
 }
 
-/// The [`BaseFoldAccelerator`] proxy of a prover thread: each commitment is a job on the service
+/// The [`SidecarAccelerator`] proxy of a prover thread: each commitment is a job on the service
 /// thread, whose codeword stays there (in VRAM) until the prover's handle drops.
 pub struct ServiceBaseFold {
     client: GpuClient,
@@ -1121,7 +1142,7 @@ impl ServiceBaseFold {
     }
 }
 
-impl BaseFoldAccelerator for ServiceBaseFold {
+impl SidecarAccelerator for ServiceBaseFold {
     fn commit(&self, job: &CommitJob<'_>) -> Result<(Vec<u8>, Box<dyn DeviceCodeword>), String> {
         let field = job.field;
         let (key, log_size) = (job.domain.key, job.domain.log_size);
@@ -1161,6 +1182,126 @@ impl BaseFoldAccelerator for ServiceBaseFold {
         })?;
         Ok((root, Box::new(ServiceCodeword { client: self.client.clone(), id })))
     }
+
+    fn gkr(&self, job: &GkrJob<'_>) -> Result<Box<dyn DeviceGkr>, String> {
+        struct LentWiring {
+            log_out: usize,
+            log_in: usize,
+            o1: u32,
+            o2: u32,
+            arrays: [Lent<u32>; 6],
+            words: [Lent<u64>; 3],
+        }
+        let (field, copies, log_copies) = (job.field, job.copies, job.log_copies);
+        let layers: Vec<LentWiring> = job
+            .layers
+            .iter()
+            .map(|l| LentWiring {
+                log_out: l.log_out,
+                log_in: l.log_in,
+                o1: l.o1,
+                o2: l.o2,
+                arrays: [l.p1_start, l.p1_groups, l.p1_terms, l.p2_start, l.p2_groups, l.p2_terms].map(Lent::new),
+                words: [l.coeffs, l.z1, l.z2].map(Lent::new),
+            })
+            .collect();
+        let values: Vec<Lent<u64>> = job.values.iter().map(|v| Lent::new(v)).collect();
+        let id = self.client.call(false, move |s| -> Result<u64, String> {
+            // SAFETY: the lender blocks in `call` until this job has finished.
+            let job = unsafe {
+                GkrJob {
+                    field,
+                    copies,
+                    log_copies,
+                    layers: layers
+                        .iter()
+                        .map(|l| GkrWiring {
+                            log_out: l.log_out,
+                            log_in: l.log_in,
+                            o1: l.o1,
+                            o2: l.o2,
+                            p1_start: l.arrays[0].get(),
+                            p1_groups: l.arrays[1].get(),
+                            p1_terms: l.arrays[2].get(),
+                            p2_start: l.arrays[3].get(),
+                            p2_groups: l.arrays[4].get(),
+                            p2_terms: l.arrays[5].get(),
+                            coeffs: l.words[0].get(),
+                            z1: l.words[1].get(),
+                            z2: l.words[2].get(),
+                        })
+                        .collect(),
+                    values: values.iter().map(|v| v.get()).collect(),
+                }
+            };
+            let g = GpuGkr::new(s.dev.clone(), &job).map_err(|e| format!("GPU GKR session: {e}"))?;
+            let id = s.id();
+            s.sidecar_gkrs.insert(id, g);
+            Ok(id)
+        })?;
+        Ok(Box::new(ServiceGkr { client: self.client.clone(), id }))
+    }
+}
+
+/// A prover thread's handle to a [`GpuGkr`] on the service thread; each call is a short job.
+struct ServiceGkr {
+    client: GpuClient,
+    id: u64,
+}
+
+impl ServiceGkr {
+    fn with<T: Send + 'static>(&self, f: impl FnOnce(&mut GpuGkr) -> Result<T, crate::Error> + Send + 'static) -> Result<T, String> {
+        let id = self.id;
+        self.client.call(true, move |s| f(s.sidecar_gkrs.get_mut(&id).expect("GKR session live on the GPU service")).map_err(|e| format!("GPU GKR: {e}")))
+    }
+}
+
+impl Drop for ServiceGkr {
+    fn drop(&mut self) {
+        let id = self.id;
+        self.client.post(true, move |s| {
+            if let Some(g) = s.sidecar_gkrs.remove(&id) {
+                let st = g.stats();
+                let t = &mut s.sidecar_gkr_done;
+                t.sessions += st.sessions;
+                t.upload_ms += st.upload_ms;
+                t.upload_bytes += st.upload_bytes;
+                t.jobs += st.jobs;
+                t.job_ms += st.job_ms;
+            }
+        });
+    }
+}
+
+impl DeviceGkr for ServiceGkr {
+    fn weights(&mut self, j: usize, log_lo: usize, terms: &[(&[u64], &[u64])]) -> Result<(), String> {
+        let terms: Vec<(Lent<u64>, Lent<u64>)> = terms.iter().map(|(a, b)| (Lent::new(a), Lent::new(b))).collect();
+        // SAFETY: the lender blocks in `call` until this job has finished.
+        self.with(move |g| g.weights(j, log_lo, &terms.iter().map(|(a, b)| unsafe { (a.get(), b.get()) }).collect::<Vec<_>>()))
+    }
+
+    fn phase1(&mut self, j: usize) -> Result<(), String> {
+        self.with(move |g| g.phase1(j))
+    }
+
+    fn phase2(&mut self, j: usize, log_lo: usize, eq: &[(&[u64], &[u64])]) -> Result<(), String> {
+        let eq: Vec<(Lent<u64>, Lent<u64>)> = eq.iter().map(|(a, b)| (Lent::new(a), Lent::new(b))).collect();
+        // SAFETY: the lender blocks in `call` until this job has finished.
+        self.with(move |g| g.phase2(j, log_lo, &eq.iter().map(|(a, b)| unsafe { (a.get(), b.get()) }).collect::<Vec<_>>()))
+    }
+
+    fn sums(&mut self) -> Result<Vec<u64>, String> {
+        self.with(|g| g.sums())
+    }
+
+    fn fold_sums(&mut self, r: &[u64]) -> Result<Vec<u64>, String> {
+        let r = r.to_vec();
+        self.with(move |g| g.fold_sums(&r))
+    }
+
+    fn pair(&mut self) -> Result<Vec<u64>, String> {
+        self.with(|g| g.pair())
+    }
 }
 
 struct ServiceCodeword {
@@ -1188,9 +1329,9 @@ impl DeviceCodeword for ServiceCodeword {
     }
 }
 
-/// Run `f` with `client`'s GPU committing every sidecar BaseFold codeword on this thread
-/// ([`dsig_sidecar::accel`]): a field without kernels is an error inside the scope, not a host
-/// fallback.
+/// Run `f` with `client`'s GPU committing every sidecar BaseFold codeword and running every
+/// sidecar GKR's tables on this thread ([`dsig_sidecar::accel`]): a field without kernels is an
+/// error inside the scope, not a host fallback.
 pub fn with_sidecar_service<R>(client: &GpuClient, f: impl FnOnce() -> R) -> R {
-    dsig_sidecar::accel::with_basefold_accelerator(Rc::new(ServiceBaseFold::new(client)), f)
+    dsig_sidecar::accel::with_sidecar_accelerator(Rc::new(ServiceBaseFold::new(client)), f)
 }

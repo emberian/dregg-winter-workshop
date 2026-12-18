@@ -51,7 +51,7 @@ use dsig_field::par;
 use dsig_field::rng::XofRng;
 use dsig_field::Transcript;
 
-use crate::accel::{BaseFoldAccelerator, CommitJob, DeviceCodeword, DomainWords};
+use crate::accel::{SidecarAccelerator, CommitJob, DeviceCodeword, DomainWords};
 use crate::domain::{FoldDomain, PairTwiddles, fold_scalar_in_place};
 use crate::field::{PrimeField, Scalar};
 use crate::linear_form::LinearForm;
@@ -855,7 +855,7 @@ fn scalars_of_words<S: Scalar>(words: &[u64]) -> Result<Vec<S>, BaseFoldError> {
 /// mask codeword's scalars (`mask_slots` each) and the salts when given.
 #[allow(clippy::too_many_arguments)]
 fn device_commit<B: PrimeField>(
-    accel: &dyn BaseFoldAccelerator,
+    accel: &dyn SidecarAccelerator,
     domain: &'static FoldDomain<B>,
     layer: usize,
     coeffs: &[B],
@@ -1167,7 +1167,7 @@ pub fn commit<S: Scalar>(
 /// [`commit`] on the attached device: the same randomness drawn in the same order, the codewords
 /// and the tree computed and kept on the device.
 fn commit_on_device<S: Scalar>(
-    accel: &dyn BaseFoldAccelerator,
+    accel: &dyn SidecarAccelerator,
     params: &CircleBaseFoldParams,
     coeffs: Vec<S::Base>,
     rng: &mut XofRng,

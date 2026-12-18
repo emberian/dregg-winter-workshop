@@ -1,0 +1,47 @@
+#version 460
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+
+// A table given as terms lo_t (x) hi_t (dsig_sidecar::accel::DeviceGkr::weights):
+//   out[i] = sum_{t < terms} lo_t[i mod 2^log_lo] * hi_t[i >> log_lo],
+// the terms stored one after another in Tabs as lo_t (2^log_lo elements) then hi_t.
+
+#include "include/montfp.glsl"
+#include "include/fp_vec.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) writeonly buffer Out { uvec4 o[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Tabs { uvec4 tabs[]; };
+
+layout(push_constant) uniform Push {
+    uint n;
+    uint log_lo;
+    uint terms;
+    uint hi_len;
+} pc;
+
+void entry(uint i) {
+    uint lo_len = 1u << pc.log_lo;
+    uint stride = lo_len + pc.hi_len;
+    uint acc[FP_LIMBS];
+    fp_zero(acc);
+    for (uint t = 0u; t < pc.terms; ++t) {
+        uint a[FP_LIMBS];
+        uint b[FP_LIMBS];
+        FP_LOAD(tabs, t * stride + (i & (lo_len - 1u)), a);
+        FP_LOAD(tabs, t * stride + lo_len + (i >> pc.log_lo), b);
+        uint p[FP_LIMBS];
+        fp_mul(a, b, p);
+        fp_add(acc, p, acc);
+    }
+    FP_STORE(o, i, acc);
+}
+
+void main() {
+    uint stride = gl_NumWorkGroups.x * 64u;
+    for (uint i = gl_GlobalInvocationID.x; i < pc.n; i += stride) {
+        entry(i);
+    }
+}
