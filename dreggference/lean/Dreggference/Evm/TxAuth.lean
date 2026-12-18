@@ -595,7 +595,7 @@ theorem topRuns_auth {block : BlockContext} {st : State} {bout : BlockOutput}
     (hdel : block.rules.delegatedCodeAddress ((acp block st a tx t ws).world.state.getCode t) = dl) {pc : Bool}
     (hpc : pc = true ↔ dl = none ∧ block.rules.isPrecompile t)
     (hadm : Transaction.admit block st bout tx index = .ok a) :
-    TopRuns block st a tx t (atop block st a tx t ws dl) (aexit t pc (arunning block st a tx t ws dl))
+    TopRuns (prepared block st a tx t) (atop block st a tx t ws dl) (aexit t pc (arunning block st a tx t ws dl))
       (aroot pc (arunning block st a tx t ws dl)) (authR block.rules ws) := by
   -- the loop
   have happ : TopLevel.applyAuthorizations (prepared block st a tx t).input =
