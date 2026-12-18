@@ -1,4 +1,5 @@
 import Dsig.Sidecar.Ed25519Witness
+import Dsig.Sidecar.Ed25519Run
 import Dsig.Sidecar.Secp256k1Witness
 import Dsig.Sidecar.P256Witness
 import Dsig.Sidecar.Bls.PairingWitness
@@ -8,7 +9,9 @@ import Dsig.Sidecar.Bls.CertWitness
 every signature of captured blocks, `emitWire`): writes the prime-field sidecar circuits (`.qcir`, format in
 `Dsig.Sidecar.QuadCircuit`) that `dsig-v2/crates/dsig-sidecar` loads, by default into
 `../crates/dsig-sidecar/circuits`. Each circuit's length and FNV-1a digest are pinned by
-`#guard`s next to its definition. `ed25519_tv1.wit` is the input vector of RFC 8032's first test
+`#guard`s next to its definition. `ed25519.qrun` is the Ed25519 circuit's run order
+(`Dsig.Sidecar.Ed25519Run`, `QRN1`), from which the prover computes a signature's input vector from
+its 1,024 public bits (`dsig-sidecar` checks it gives `ed25519_vectors.wit`'s three vectors). `ed25519_tv1.wit` is the input vector of RFC 8032's first test
 vector (1936 field elements, 32 little-endian bytes each), on which the circuit holds;
 `ed25519_vectors.wit` the input vectors of that test, a Solana mainnet transaction signature and
 RFC 8032 `TEST SHA(abc)`, one after another. `secp256k1_ecdsa.qcir` is the secp256k1 ECDSA and
@@ -33,8 +36,8 @@ each certificate's chain ends at the aggregate of its included keys. -/
 
 open Dsig.Sidecar
 
-def artifacts : List (String × ByteArray) :=
-  [("ed25519.qcir", Ed25519.artifact)] ++
+def artifacts (_ : Unit) : List (String × ByteArray) :=
+  [("ed25519.qcir", Ed25519.artifact), ("ed25519.qrun", Ed25519Run.artifact)] ++
     (Ed25519.Witness.tv1.map fun a => [("ed25519_tv1.wit", encodeWitness a)]).getD [] ++
     (Ed25519.Witness.vectors.map fun vs =>
       [("ed25519_vectors.wit", vs.foldl (fun b a => b ++ encodeWitness a) ByteArray.empty)]).getD [] ++
@@ -159,7 +162,7 @@ def main (args : List String) : IO UInt32 := do
     return ← go pairs
   let dir := args.headD "../crates/dsig-sidecar/circuits"
   IO.FS.createDirAll dir
-  for (name, bytes) in artifacts ++ (← blsKeys ()) do
+  for (name, bytes) in artifacts () ++ (← blsKeys ()) do
     IO.FS.writeBinFile (dir ++ "/" ++ name) bytes
     IO.println s!"{name} {bytes.size} fnv1a64 {fnv1a64 bytes}"
   return 0
