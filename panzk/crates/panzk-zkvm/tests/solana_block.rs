@@ -353,15 +353,12 @@ fn signatures(slot: u64, rows: &mut Vec<Row>) -> (usize, usize) {
     let (txs, sigs) = wire_signatures(&repo(&format!("consensus/solcap/mainnet/block-{slot}.wire")));
     let items: Vec<([u8; 32], [u8; 64], [u8; 32])> =
         sigs.iter().map(|(key, sig, msg)| (*key, *sig, ed25519::challenge(key, sig, msg))).collect();
-    let own = std::fs::read(format!("{}/../../../dsig-v2/crates/dsig-sidecar/circuits/ed25519_{slot}.wit", manifest())).ok();
-    let (status, copies, what) = match &own {
-        Some(w) => (Status::Proved, ed25519::parse_witnesses(w).unwrap(), format!("the signatures of the slot's {txs} transactions")),
-        None => {
-            let real = ed25519::parse_witnesses(&sidecar_circuit("ed25519_vectors.wit")).unwrap();
-            let copies: Vec<Vec<Fp25519>> = (0..items.len()).map(|i| real[i % real.len()].clone()).collect();
-            (Status::StandIn, copies, format!("copies of ed25519_vectors.wit at the slot's signature count; ed25519_{slot}.wit not emitted"))
-        }
-    };
+    // The input vectors, from the Lean-emitted run order (`ed25519::witness`, Lean
+    // `Dsig.Sidecar.Ed25519Run.run_eq`), on one thread: a prover pays this every slot.
+    let t = Instant::now();
+    let copies: Vec<Vec<Fp25519>> = sigs.iter().map(|(key, sig, msg)| ed25519::witness(key, sig, msg)).collect();
+    let wit_ms = t.elapsed().as_secs_f64() * 1e3;
+    let (status, what) = (Status::Proved, format!("the signatures of the slot's {txs} transactions"));
     let n = copies.len();
     assert_eq!(n, items.len(), "one input vector per signature of the slot");
     let profile = CircleP256Profile::Everyday80;
@@ -415,20 +412,17 @@ fn signatures(slot: u64, rows: &mut Vec<Row>) -> (usize, usize) {
             profile.name()
         ),
     });
-    // `sidecar-emit ed25519-wire` wrote the 1,664 vectors of slots 482,658,242 and 482,658,308 for
-    // the 1,936-slot circuit in 65.5 s on the Mac (compiled Lean, one thread, the emitter of 2026-12-18 05:20).
-    let per_sig = 65.5 / 1664.0;
     rows.push(Row {
         part: "signatures: witnesses",
-        statement: "Dsig.Sidecar.Ed25519.Witness.witness",
+        statement: "Dsig.Sidecar.Ed25519Run.run_eq",
         instances: format!("{n} input vectors of {} elements", ed25519::IN_SIZE),
-        status: Status::Outside,
-        prove_ms: None,
+        status: Status::Proved,
+        prove_ms: Some(wit_ms),
         verify_ms: None,
         bytes: None,
         peak_mb: None,
-        core_s: per_sig * n as f64,
-        note: format!("sidecar-emit ed25519-wire, {:.0} ms a signature (65.5 s for 1,664, Mac, one thread)", per_sig * 1e3),
+        core_s: wit_ms / 1e3,
+        note: format!("ed25519::witness (the Lean-emitted run order ed25519.qrun) on one thread, {:.2} ms a signature", wit_ms / n as f64),
     });
     (txs, n)
 }
@@ -842,8 +836,9 @@ struct SlotWork<'a> {
     table: &'a dsig_sidecar::sidecar::TableState<FpBls381>,
     cert_copies: Vec<Vec<FpBls381>>,
     pairing_copy: Vec<FpBls381>,
-    /// The signature batches: each prover and its copies.
-    sigs: Vec<(dsig_sidecar::sidecar::Sidecar<Fp25519>, Vec<Vec<Fp25519>>)>,
+    /// The signature batches: each prover and its signatures (key, signature, message), whose
+    /// input vectors each proof computes again.
+    sigs: Vec<(dsig_sidecar::sidecar::Sidecar<Fp25519>, Vec<([u8; 32], [u8; 64], Vec<u8>)>)>,
     bank: LoadedSlabCircuit,
     bank_io: Vec<u64>,
     bank_index: Vec<usize>,
@@ -859,7 +854,14 @@ impl SlotWork<'_> {
         let t = Instant::now();
         let (cproof, sproofs) = in_sidecar_scope(|| {
             let (_, cproof) = self.cert.prove::<FpBls381>(self.table, &self.cert_copies, &self.pairing_copy, &mut rng).unwrap();
-            let sproofs: Vec<_> = self.sigs.iter().map(|(sc, copies)| sc.prove::<Fp25519>(copies, &mut rng).unwrap()).collect();
+            let sproofs: Vec<_> = self
+                .sigs
+                .iter()
+                .map(|(sc, items)| {
+                    let copies: Vec<Vec<Fp25519>> = items.iter().map(|(k, s, m)| ed25519::witness(k, s, m)).collect();
+                    sc.prove::<Fp25519>(&copies, &mut rng).unwrap()
+                })
+                .collect();
             (cproof, sproofs)
         });
         let (target, dest) = (BinTarget::Everyday80, Destination::Offchain);
@@ -930,13 +932,6 @@ fn consecutive_slots_in_parallel_keep_a_finite_lag() {
     let cert = BlsCertificate::new::<FpBls381>(n, profile, dsig_sidecar::Destination::Offchain).unwrap();
 
     let (_, sigs) = wire_signatures(&repo(&format!("consensus/solcap/mainnet/block-{slot}.wire")));
-    let sig_copies = match std::fs::read(format!("{}/../../../dsig-v2/crates/dsig-sidecar/circuits/ed25519_{slot}.wit", manifest())) {
-        Ok(w) => ed25519::parse_witnesses(&w).unwrap(),
-        Err(_) => {
-            let real = ed25519::parse_witnesses(&sidecar_circuit("ed25519_vectors.wit")).unwrap();
-            (0..sigs.len()).map(|i| real[i % real.len()].clone()).collect()
-        }
-    };
     let at = |name: &str| from_dirs("SOLANA_BLOCK_DIR", &format!("{slot}/{name}"));
     let own = ["solana_bank_step_open", "solana_bank_step"]
         .into_iter()
@@ -963,11 +958,11 @@ fn consecutive_slots_in_parallel_keep_a_finite_lag() {
             .remove(0),
         sigs: {
             let mut parts = 1;
-            while ed25519::batch::<Fp25519>(sig_copies.len().div_ceil(parts), profile, dsig_sidecar::Destination::Offchain).is_err() {
+            while ed25519::batch::<Fp25519>(sigs.len().div_ceil(parts), profile, dsig_sidecar::Destination::Offchain).is_err() {
                 parts += 1;
             }
-            sig_copies
-                .chunks(sig_copies.len().div_ceil(parts))
+            sigs
+                .chunks(sigs.len().div_ceil(parts))
                 .map(|c| (ed25519::batch::<Fp25519>(c.len(), profile, dsig_sidecar::Destination::Offchain).unwrap(), c.to_vec()))
                 .collect()
         },
