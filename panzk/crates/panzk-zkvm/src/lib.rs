@@ -71,6 +71,9 @@ pub mod settlement_wire;
 pub mod simd_jit;
 #[cfg(feature = "full")]
 pub mod soonvar;
+/// One receipt per Solana slot and its receiver (prototype: the Lean receiver runs as a child process).
+#[cfg(feature = "full")]
+pub mod solana_slot;
 /// The sorted-gap nullifier tree, stateless delta-ring accumulator, and Varghese hierarchical
 /// clock wheels live in `dsig-sheetpan`, whose block proofs weld them to the receipt chain;
 /// every `panzk_zkvm::{sorted_gap_nft, stateless_gap, clock_wheel}` path resolves through here.

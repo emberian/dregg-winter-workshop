@@ -14,6 +14,11 @@
 //! bank hash states exactly the account images Svm's execution of the blocks changed, up to a
 //! SHA-256, lattice or BLAKE3 collision, under `alpenglow_safe`'s premises.
 //!
+//! The same parts as one object per slot, received by one receiver that derives every proof's
+//! public input from the receipt's shared fields (the certified bank hash and last blockhash, the
+//! block's proof of history, the signatures it mixes in), are `panzk_zkvm::solana_slot` and its
+//! test `tests/solana_slot.rs` (`slot_receipt_binds_its_parts`); this file prices each part.
+//!
 //! Each part runs the prover that exists for it, then a receiver built afresh checks the proof
 //! from its own inputs (keys from the epoch's stakes, bits and signature from the footer, `H`
 //! hashed by the receiver, the bank's public words). A part is one of:
@@ -58,7 +63,8 @@ use dsig_field::rng::XofRng;
 use dsig_sidecar::basefold::CircleP256Profile;
 use dsig_sidecar::bls12381::alpenglow::{FastCertificate, rank_map, solcap_rows};
 use dsig_sidecar::bls12381::witness::pairing_copy;
-use dsig_sidecar::bls12381::{cert_copies as cert_copies_of, BlsCertificate, BlsCertificatePublic, BlsEpoch, G2Coords, g2_from_uncompressed, parse_witnesses};
+use dsig_sidecar::bls12381::{cert_copies as cert_copies_of, BlsCertificate, BlsCertificatePublic, BlsEpoch, G2Coords, parse_witnesses};
+use panzk_zkvm::solana_slot::{Prover, hash_to_g2, wire_transactions};
 use dsig_sidecar::ed25519;
 use dsig_sidecar::fields::{Fp25519, FpBls381};
 use dsig_slab::slab_circuit::{
@@ -75,7 +81,6 @@ const CERTIFICATES: [(u64, u64); 2] = [(482_658_308, 482_658_310), (482_658_395,
 const SLOT_SECONDS: f64 = 0.4;
 const EPOCH_SLOTS: f64 = 432_000.0;
 const CONTEXT: &[u8] = b"panzk-zkvm/tests/solana_block";
-const DST_POP: &[u8] = b"BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_";
 
 /// Slot 482,658,242's counts that no file of another slot gives (`docs/notes/solana-keep-up.md`,
 /// counted by `svmexec` from its capture): sBPF instructions executed, and BLAKE3 compressions of
@@ -173,19 +178,6 @@ fn sidecar_circuit(name: &str) -> Vec<u8> {
 fn from_dirs(var: &str, name: &str) -> Option<Vec<u8>> {
     let dirs = std::env::var(var).ok()?;
     dirs.split(':').map(|d| std::path::Path::new(d).join(name)).find(|p| p.is_file()).map(|p| std::fs::read(p).unwrap())
-}
-
-/// The receiver's own `H = hash_to_curve(m, DST_POP)`.
-fn hash_to_g2(msg: &[u8]) -> G2Coords {
-    let mut p = blst::blst_p2::default();
-    let mut a = blst::blst_p2_affine::default();
-    let mut ser = [0u8; 192];
-    unsafe {
-        blst::blst_hash_to_g2(&mut p, msg.as_ptr(), msg.len(), DST_POP.as_ptr(), DST_POP.len(), core::ptr::null(), 0);
-        blst::blst_p2_to_affine(&mut a, &p);
-        blst::blst_p2_affine_serialize(ser.as_mut_ptr(), &a);
-    }
-    g2_from_uncompressed(&ser).unwrap()
 }
 
 /// The epoch's key table and the slot's fast certificate: the epoch proved once on the 644 key
@@ -295,51 +287,10 @@ fn finality(slot: u64, rows: &mut Vec<Row>) {
     });
 }
 
-/// A compact-u16 at `i`: the value and the index after it.
-fn short_vec(t: &[u8], i: usize) -> (usize, usize) {
-    let (mut v, mut j) = (0usize, i);
-    for shift in [0, 7, 14] {
-        let b = t[j] as usize;
-        j += 1;
-        v |= (b & 0x7f) << shift;
-        if b < 0x80 {
-            break;
-        }
-    }
-    (v, j)
-}
-
-/// Every signature of a block in `SVMWIRE1` form (`consensus/solcap/src/blockctx.rs` `wire`),
-/// in block order, as the receiver reads them: signer key, signature `R || S`, and the signed
-/// message. Legacy and v0 put a short-vec of signatures before the message; v1 (prefix `0x81`,
-/// SIMD-0385) the message first, its keys at byte 42, then its `header[0]` signatures
-/// (`consensus/solcap/src/tx.rs`). Also the transaction count.
+/// Every signature of a block in `SVMWIRE1` form, in block order (signer key, signature `R || S`,
+/// signed message), and the transaction count: `solana_slot`'s readings of the wire.
 fn wire_signatures(b: &[u8]) -> (usize, Vec<([u8; 32], [u8; 64], Vec<u8>)>) {
-    assert_eq!(&b[..8], b"SVMWIRE1");
-    let (mut o, mut txs, mut out) = (8, 0, Vec::new());
-    while o < b.len() {
-        let n = u16::from_le_bytes([b[o], b[o + 1]]) as usize;
-        let t = &b[o + 2..o + 2 + n];
-        o += 2 + n;
-        txs += 1;
-        let key = |at: usize| -> [u8; 32] { t[at..at + 32].try_into().unwrap() };
-        let sig = |at: usize| -> [u8; 64] { t[at..at + 64].try_into().unwrap() };
-        if t[0] == 0x81 {
-            let (nsig, nkeys) = (t[1] as usize, t[41] as usize);
-            assert!(nsig <= nkeys);
-            let m = t.len() - 64 * nsig;
-            out.extend((0..nsig).map(|j| (key(42 + 32 * j), sig(m + 64 * j), t[..m].to_vec())));
-        } else {
-            let (nsig, p) = short_vec(t, 0);
-            let m = p + 64 * nsig;
-            let h = if t[m] == 0x80 { m + 1 } else { m };
-            assert_eq!(t[h] as usize, nsig, "the header counts the transaction's signatures");
-            let (nkeys, q) = short_vec(t, h + 3);
-            assert!(nsig <= nkeys);
-            out.extend((0..nsig).map(|j| (key(q + 32 * j), sig(p + 64 * j), t[m..].to_vec())));
-        }
-    }
-    (txs, out)
+    (wire_transactions(b).unwrap().len(), Prover::wire_signatures(b).unwrap())
 }
 
 /// The slot's Ed25519 signatures as one batch of the sidecar's circuit
