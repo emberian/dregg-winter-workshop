@@ -295,7 +295,8 @@ fn the_case(sh: &Shape, k: &Kat, honest_folds: Option<&[Vec<BinExt>]>) -> Option
     if !encodable(&pf, &p, k, n_claims) {
         return None;
     }
-    let qp = qp_plan(sh.qp);
+    let qp = qp_plan(sh.qp).expect("a query-phase plan");
+    assert!(qp.has_width(p.digest_width()), "{}: the plan's digests take the parameters' width", sh.name);
     assert_eq!(qp.pow_bits, p.pow_bits as usize);
     assert_eq!(qp.encoding, p.encoding);
     assert_eq!(plan.is_bound, qp.is_bound);
@@ -489,8 +490,8 @@ fn query_phase_run_proves_and_each_check_refuses_its_forgery() {
     let e = exec(&r.prog, a0.clone());
     assert_eq!(e.statement.outcome, SemOutcome::Ok);
     prove_verify(&r.prog, &e, "").unwrap();
-    let k = 1usize << r.qp.stages[0].0;
-    let h = r.qp.stages[0].1;
+    let k = 1usize << r.qp.stages[0].k;
+    let h = r.qp.stages[0].h;
     let mut forgeries: Vec<(&str, Vec<u64>, &[u8])> = Vec::new();
     // 1. Base word changed, queue still honest.
     let mut adv = r.adv.clone();

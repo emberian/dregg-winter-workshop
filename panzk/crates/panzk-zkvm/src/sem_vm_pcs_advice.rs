@@ -367,25 +367,52 @@ pub(super) fn sampled(native: &[Vec<u64>], plan: &TxPlan) -> Vec<u64> {
     native[native.len() - plan.nq..].iter().map(|w| w[0] & ((1u64 << plan.bits) - 1)).collect()
 }
 
+/// One stage of a query-phase plan (`SemVmQueryPhase.QpStage`): fold arity `k`, tree height `h`,
+/// canopy depth and the digest's words `dw` (the plan's `rootPos`, the root's word in the
+/// transcript's absorbed stream, is the program's own and the layout does not read it).
+struct QpStage {
+    k: usize,
+    h: usize,
+    canopy: usize,
+    dw: usize,
+}
+
 struct QpPlan {
     hdr: usize,
     pow_bits: usize,
     encoding: OpeningEncoding,
     is_bound: bool,
-    stages: Vec<(usize, usize, usize, usize)>,
+    stages: Vec<QpStage>,
 }
 
-fn qp_plan(b: &[u8]) -> QpPlan {
+impl QpPlan {
+    /// Whether every stage's digests take `width` (the opening's `BinPcsParams::digest_width`).
+    fn has_width(&self, width: DigestWidth) -> bool {
+        self.stages.iter().all(|st| st.dw == width.words())
+    }
+}
+
+/// `SemVmQueryPhase.encodeQpPlan`: `[qpHdr, powBits, encTag, isBound, nStages]`, then per stage
+/// `(k, h, canopy, rootPos, dw)`. `None` when the bytes are not such a plan.
+fn qp_plan(b: &[u8]) -> Option<QpPlan> {
+    if b.len() % 8 != 0 {
+        return None;
+    }
     let w: Vec<usize> = b.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap()) as usize).collect();
-    let encoding = match w[2] {
+    let encoding = match *w.get(2)? {
         0 => OpeningEncoding::Merged,
         1 => OpeningEncoding::CanopyPaths,
-        x => panic!("unknown encoding tag {x}"),
+        _ => return None,
     };
-    let is_bound = w[3] != 0;
     let n = w[4];
-    let stages = (0..n).map(|s| (w[5 + 4 * s], w[6 + 4 * s], w[7 + 4 * s], w[8 + 4 * s])).collect();
-    QpPlan { hdr: w[0], pow_bits: w[1], encoding, is_bound, stages }
+    if w.len() != 5 + 5 * n {
+        return None;
+    }
+    let stages = w[5..]
+        .chunks_exact(5)
+        .map(|s| QpStage { k: s[0], h: s[1], canopy: s[2], dw: s[4] })
+        .collect();
+    Some(QpPlan { hdr: w[0], pow_bits: w[1], encoding, is_bound: w[3] != 0, stages })
 }
 
 fn kat_of(
@@ -628,7 +655,7 @@ fn advice(
     match qp.encoding {
         OpeningEncoding::Merged => {
             let mut prev: Vec<u64> = qs_sorted.to_vec();
-            for (s, &(kf, h, _, _)) in qp.stages.iter().enumerate() {
+            for (s, &QpStage { k: kf, h, .. }) in qp.stages.iter().enumerate() {
                 let op = &pf.openings[s];
                 let w = 1usize << kf;
                 let (syms, list, leaves): (Vec<u64>, Vec<u64>, Vec<(u64, BinDigest)>) = if s == 0 {
@@ -684,7 +711,7 @@ fn advice(
             }
         }
         OpeningEncoding::CanopyPaths => {
-            for (s, &(_, h, c, _)) in qp.stages.iter().enumerate() {
+            for (s, &QpStage { h, canopy: c, .. }) in qp.stages.iter().enumerate() {
                 let op = &pf.openings[s];
                 let can = &pf.canopies[s];
                 let syms = if s == 0 {
@@ -823,8 +850,9 @@ pub(crate) fn bound_opening_arena(
         return None;
     }
     let tx = tx_plan(tx_bytes);
-    let qp = qp_plan(qp_bytes);
+    let qp = qp_plan(qp_bytes)?;
     if !(tx.is_bound && qp.is_bound && qp.encoding == OpeningEncoding::Merged)
+        || !qp.has_width(p.digest_width()) || qp.stages.len() != p.fold_schedule.len()
         || p.queries != tx.nq || p.pow_bits as usize != qp.pow_bits
         || !p.digest_width().holds(root) || after_root.len() != 5usize.saturating_sub(p.digest_width().words()) {
         return None;
@@ -954,7 +982,7 @@ fn field_lanes(p: &BinPcsParams, k_claims: usize) -> [usize; 8] {
 #[cfg(test)]
 fn canopy_expected_activations(plan: &TxPlan, qp: &QpPlan, p: &BinPcsParams, k_claims: usize) -> Vec<usize> {
     let mut want = vec![1, plan.lanes];
-    for &(_, h, c, _) in &qp.stages {
+    for &QpStage { h, canopy: c, .. } in &qp.stages {
         want.push(plan.nq);
         if c > 0 {
             want.push((1usize << c) - 1);

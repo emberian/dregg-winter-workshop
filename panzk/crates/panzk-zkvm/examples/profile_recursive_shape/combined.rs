@@ -43,7 +43,8 @@ impl Opening {
         let n = p.fold_schedule.len();
         let nq = p.queries;
         if tx.len() < 14
-            || qp.len() != 5 + 4 * n
+            || qp.len() != 5 + 5 * n
+            || (0..n).any(|s| qp[9 + 5 * s] != p.digest_width().words())
             || qp[0] != tx[7]
             || qp[0] > 65536
             || qp[1..5] != [p.pow_bits as usize, 0, 1, n]
