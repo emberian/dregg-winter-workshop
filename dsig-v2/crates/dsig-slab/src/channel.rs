@@ -13,7 +13,8 @@
 //!
 //! Each [`ChannelPort`] points directly into an existing committed segment `seg`: row `r` carries an
 //! enable bit `en(r) in {0, 1}` at `(r << row_stride_vars) | en_bit_offset` and `W` 64-bit tuple
-//! words `w_t(r)` at `(r << row_stride_vars) | (word_offsets[t] + j)` (`j in 0..64`). Inactive
+//! words `w_t(r)` at `(r << row_stride_vars) | (word_offsets[t] + j)` (`j in 0..word_bits[t]`, 64 unless
+//! the port names fewer: a field of a 32-bit half is Lean `SlabMemory.Sel`). Inactive
 //! regions (`num_rows == 0`) contribute the empty product `BinExt::ONE` with 0 prover work and 0
 //! segment claims.
 //!
@@ -55,6 +56,7 @@ const LABEL_LEAF_SC: &[u8] = b"dsig-spine/channel/leaf-sc";
 const LABEL_LEAF_FINALS: &[u8] = b"dsig-spine/channel/leaf-finals";
 const LABEL_COL_SC: &[u8] = b"dsig-spine/channel/col-sc";
 const LABEL_COL_FINAL: &[u8] = b"dsig-spine/channel/col-final";
+const LABEL_BITS: &[u8] = b"dsig-spine/channel/field-bits";
 
 const PROOF_MAGIC: &[u8; 4] = b"CHN2";
 const MAX_ROW_STRIDE_VARS: usize = 30;
@@ -99,8 +101,11 @@ pub struct ChannelPort {
     pub row_stride_vars: usize,
     /// Bit offset of `en(r)` within a row (`< 1 << row_stride_vars`).
     pub en_bit_offset: usize,
-    /// Bit offsets within a row of the `W` 64-bit tuple words (each `off + 64 <= 1 << row_stride_vars`).
+    /// Bit offsets within a row of the `W` tuple fields (each `off + bits <= 1 << row_stride_vars`).
     pub word_offsets: Vec<usize>,
+    /// Bits of each tuple field, `1..=64`: field `t` is the bits `off_t .. off_t + bits_t`, read as a
+    /// word whose higher bits are zero.
+    pub word_bits: Vec<u8>,
 }
 
 impl ChannelPort {
@@ -112,7 +117,40 @@ impl ChannelPort {
         en_bit_offset: usize,
         word_offsets: Vec<usize>,
     ) -> Result<Self, ChannelError> {
-        let port = Self { seg, num_rows, row_stride_vars, en_bit_offset, word_offsets };
+        let word_bits = vec![64; word_offsets.len()];
+        let port = Self { seg, num_rows, row_stride_vars, en_bit_offset, word_offsets, word_bits };
+        port.validate_geometry()?;
+        Ok(port)
+    }
+
+    /// The same port with fields of `bits` bits each (`1..=64`, one per tuple field).
+    pub fn with_word_bits(mut self, bits: Vec<u8>) -> Result<Self, ChannelError> {
+        self.word_bits = bits;
+        self.validate_geometry()?;
+        Ok(self)
+    }
+
+    /// A word-aligned port whose fields are `(word, first bit, bits)`: a whole word is
+    /// `(word, 0, 64)`, its high half `(word, 32, 32)`.
+    pub fn from_word_fields(
+        seg: SegId,
+        num_rows: usize,
+        word_vars: usize,
+        en_word: usize,
+        en_bit: usize,
+        fields: &[(usize, usize, u8)],
+    ) -> Result<Self, ChannelError> {
+        let port = Self::from_word_layout(seg, num_rows, word_vars, en_word, en_bit, &[])?;
+        let mut word_offsets = Vec::with_capacity(fields.len());
+        let mut word_bits = Vec::with_capacity(fields.len());
+        for &(w, lo, bits) in fields {
+            if lo + bits as usize > 64 {
+                return Err(ChannelError::PortShape);
+            }
+            word_offsets.push(w.checked_shl(6).and_then(|b| b.checked_add(lo)).ok_or(ChannelError::PortShape)?);
+            word_bits.push(bits);
+        }
+        let port = Self { word_offsets, word_bits, ..port };
         port.validate_geometry()?;
         Ok(port)
     }
@@ -135,7 +173,7 @@ impl ChannelPort {
 
     /// Convenience constructor for an inactive region (`num_rows == 0`, 0 prover work, 0 claims).
     pub fn inactive(seg: SegId) -> Self {
-        Self { seg, num_rows: 0, row_stride_vars: 0, en_bit_offset: 0, word_offsets: Vec::new() }
+        Self { seg, num_rows: 0, row_stride_vars: 0, en_bit_offset: 0, word_offsets: Vec::new(), word_bits: Vec::new() }
     }
 
     /// Convenience constructor for a word-aligned segment (such as [`crate::word_ops::SimdWordAndCo`])
@@ -201,8 +239,11 @@ impl ChannelPort {
         if self.en_bit_offset >= stride_bits {
             return Err(ChannelError::PortShape);
         }
-        for &off in &self.word_offsets {
-            if off.checked_add(64).is_none_or(|end| end > stride_bits) {
+        if self.word_bits.len() != self.word_offsets.len() {
+            return Err(ChannelError::PortShape);
+        }
+        for (&off, &bits) in self.word_offsets.iter().zip(&self.word_bits) {
+            if bits == 0 || bits > 64 || off.checked_add(bits as usize).is_none_or(|end| end > stride_bits) {
                 return Err(ChannelError::PortShape);
             }
         }
@@ -233,6 +274,12 @@ impl ChannelPort {
         for &off in &self.word_offsets {
             t.absorb_word(label, off as u64);
         }
+        if self.word_bits.iter().any(|&b| b != 64) {
+            t.absorb_count(LABEL_BITS, self.word_bits.len());
+            for &b in &self.word_bits {
+                t.absorb_word(LABEL_BITS, b as u64);
+            }
+        }
     }
 }
 
@@ -241,15 +288,13 @@ fn read_bit(words: &[u64], idx: usize) -> bool {
     ((words[idx >> 6] >> (idx & 63)) & 1) == 1
 }
 
+/// The `bits` bits at `bit_off` as a word (higher bits zero); reads no word past the field.
 #[inline]
-fn read_u64_at(words: &[u64], bit_off: usize) -> u64 {
+fn read_field(words: &[u64], bit_off: usize, bits: u8) -> u64 {
     let w = bit_off >> 6;
     let shift = bit_off & 63;
-    if shift == 0 {
-        words[w]
-    } else {
-        (words[w] >> shift) | (words[w + 1] << (64 - shift))
-    }
+    let raw = if shift + bits as usize <= 64 { words[w] >> shift } else { (words[w] >> shift) | (words[w + 1] << (64 - shift)) };
+    if bits >= 64 { raw } else { raw & ((1u64 << bits) - 1) }
 }
 
 fn alpha_powers(alpha: BinExt, count: usize) -> Vec<BinExt> {
@@ -299,8 +344,8 @@ fn eval_port_rows(
                 let row_base = r << stride;
                 let en = read_bit(seg_words, row_base | port.en_bit_offset);
                 let mut t_val = BinExt::ZERO;
-                for (idx, &word_off) in port.word_offsets.iter().enumerate() {
-                    let w = read_u64_at(seg_words, row_base | word_off);
+                for (idx, (&word_off, &bits)) in port.word_offsets.iter().zip(&port.word_bits).enumerate() {
+                    let w = read_field(seg_words, row_base | word_off, bits);
                     if w != 0 {
                         t_val ^= alpha_pows[idx].mul_gf64(GF2_64(w));
                     }
@@ -334,15 +379,15 @@ fn eval_col_weight(rho_col: &[BinExt], beta: BinExt, alpha_pows: &[BinExt], port
         None
     };
     let mut tuple_sum = BinExt::ZERO;
-    for (idx, &off) in port.word_offsets.iter().enumerate() {
-        let w_eval = if (off & 63) == 0 {
+    for (idx, (&off, &bits)) in port.word_offsets.iter().zip(&port.word_bits).enumerate() {
+        let w_eval = if (off & 63) == 0 && bits == 64 {
             if let Some(dot) = aligned_basis_dot {
                 eq_at_index(&rho_col[6..], off >> 6) * dot
             } else {
                 BinExt::ZERO
             }
         } else {
-            (0..64usize).fold(BinExt::ZERO, |sum, j| sum ^ eq_at_index(rho_col, off + j).mul_gf64(GF2_64(1u64 << j)))
+            (0..bits as usize).fold(BinExt::ZERO, |sum, j| sum ^ eq_at_index(rho_col, off + j).mul_gf64(GF2_64(1u64 << j)))
         };
         tuple_sum ^= alpha_pows[idx] * w_eval;
     }
@@ -1284,9 +1329,9 @@ impl ChannelCo {
         let col_size = 1usize << port.row_stride_vars;
         let mut w_col = vec![BinExt::ZERO; col_size];
         w_col[port.en_bit_offset] ^= BinExt::ONE;
-        for (idx, &off) in port.word_offsets.iter().enumerate() {
+        for (idx, (&off, &bits)) in port.word_offsets.iter().zip(&port.word_bits).enumerate() {
             let ba = beta * alpha_pows[idx];
-            for j in 0..64usize {
+            for j in 0..bits as usize {
                 w_col[off + j] ^= ba.mul_gf64(GF2_64(1u64 << j));
             }
         }

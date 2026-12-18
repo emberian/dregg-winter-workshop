@@ -31,6 +31,15 @@
 //! [`MemTable::check`] says, without a proof, whether the published words are consistent memory
 //! and which read is not.
 //!
+//! **Accesses ordered in pairs** ([`PairGroup`]; Lean `MemLayout.pairs`, `pairRows`): two accesses
+//! of one lane whose times are below `2^32` publish their times as the halves of one word `time`
+//! (`a` bits `0 .. 31`, `b` bits `32 .. 63`); the checker's `src` word holds both sources, one per
+//! half, and its `carry` word the carries of `time + !src` in each half. The publisher's rows are
+//! `pairRows time src carry`: one carry row with the half-local shift `sll32 1` and one row asking
+//! each half's carry out to be one, so `src < time` in each half. The channel reads the times and
+//! sources as 32-bit fields. Per access that is one checker word and one row, where an access
+//! ordered alone takes two of each.
+//!
 //! **Cells the table supplies** ([`ZeroCells`]; Lean `MemLayout.valid_of_sat_zero`,
 //! `zero_nodup_of_lane_rows`): a memory that starts at zero on a region (svmexec's stack and
 //! heap) needs no publisher for those keys. Every enabled access of a one-word key in the region
@@ -111,6 +120,78 @@ pub struct AccessGroup {
     pub gap: usize,
 }
 
+/// The publisher's words of an access other than its time (Lean `AccCore`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccCore {
+    pub en: usize,
+    pub key: Vec<usize>,
+    pub rd: Vec<usize>,
+    pub wr: Vec<usize>,
+}
+
+/// Two accesses of a lane ordered together (Lean `PairPorts`): their times are the halves of the
+/// publisher's word `time`, their sources the halves of the checker's word `src`, and `carry` is
+/// the checker's carry word of both comparisons.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PairGroup {
+    pub lanes: Lanes,
+    pub a: AccCore,
+    pub b: AccCore,
+    pub time: usize,
+    pub src: usize,
+    pub carry: usize,
+}
+
+/// The carry word of a pair (Lean `pairCarry`): per 32-bit half, bit `i` is the carry out of bit
+/// `i` of `time + !src`.
+pub fn pair_carry(time: u64, src: u64) -> u64 {
+    let half = |t: u32, x: u32| -> u32 {
+        let y = !x;
+        let s = t.wrapping_add(y);
+        let cin = t ^ y ^ s;
+        (t & y) | (cin & (t ^ y))
+    };
+    half(time as u32, src as u32) as u64 | (half((time >> 32) as u32, (src >> 32) as u32) as u64) << 32
+}
+
+/// Which bits of a word a field takes (Lean `SlabMemory.Sel`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Half {
+    Full,
+    Lo,
+    Hi,
+}
+
+impl Half {
+    fn of(self, x: u64) -> u64 {
+        match self {
+            Half::Full => x,
+            Half::Lo => x & 0xFFFF_FFFF,
+            Half::Hi => x >> 32,
+        }
+    }
+
+    /// `(first bit, bits)` of the field in its word.
+    fn bits(self) -> (usize, u8) {
+        match self {
+            Half::Full => (0, 64),
+            Half::Lo => (0, 32),
+            Half::Hi => (32, 32),
+        }
+    }
+}
+
+/// An access as fields (Lean `AccF`): a group of [`MemTable::acc`] or one side of a pair.
+struct AccView<'a> {
+    lanes: &'a Lanes,
+    en: usize,
+    key: &'a [usize],
+    rd: &'a [usize],
+    wr: &'a [usize],
+    time: (usize, Half),
+    src: (usize, Half),
+}
+
 /// A key field: one-word keys `k` with `(k >> shift) & mask == value` (Lean `fieldRow`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KeyField {
@@ -147,6 +228,7 @@ pub struct MemTable {
     pub vw: usize,
     pub init: Vec<EntryGroup>,
     pub acc: Vec<AccessGroup>,
+    pub pairs: Vec<PairGroup>,
     pub fin: Vec<EntryGroup>,
     pub zero: Option<ZeroCells>,
 }
@@ -171,7 +253,33 @@ impl MemTable {
         if !ok {
             return Err(MemTableError::Shape);
         }
-        Ok(Self { kw, vw, init, acc, fin, zero: None })
+        Ok(Self { kw, vw, init, acc, pairs: Vec::new(), fin, zero: None })
+    }
+
+    /// The same table with accesses ordered in pairs ([`PairGroup`]).
+    pub fn with_pairs(mut self, pairs: Vec<PairGroup>) -> Result<Self, MemTableError> {
+        let core_ok = |c: &AccCore| c.key.len() == self.kw && c.rd.len() == self.vw && c.wr.len() == self.vw;
+        if !pairs.iter().all(|p| core_ok(&p.a) && core_ok(&p.b) && (p.lanes.rows == 0 || p.lanes.rows.is_power_of_two())) {
+            return Err(MemTableError::Shape);
+        }
+        self.pairs = pairs;
+        Ok(self)
+    }
+
+    /// Every access as fields, in Lean `MemLayout.accs` order: the groups, then each pair's `a`
+    /// and `b`. Errors name an access by its index here and its row.
+    fn views(&self) -> Vec<AccView<'_>> {
+        let mut v: Vec<AccView<'_>> = self
+            .acc
+            .iter()
+            .map(|g| AccView { lanes: &g.lanes, en: g.en, key: &g.key, rd: &g.rd, wr: &g.wr, time: (g.time, Half::Full), src: (g.src, Half::Full) })
+            .collect();
+        for p in &self.pairs {
+            for (c, h) in [(&p.a, Half::Lo), (&p.b, Half::Hi)] {
+                v.push(AccView { lanes: &p.lanes, en: c.en, key: &c.key, rd: &c.rd, wr: &c.wr, time: (p.time, h), src: (p.src, h) });
+            }
+        }
+        v
     }
 
     /// The same table with cells it supplies at value zero on the region `cells.field` (one-word
@@ -198,12 +306,19 @@ impl MemTable {
         if let Some(z) = &self.zero {
             emit.push(port(&z.lanes, z.en, cat(&[&[z.key], &vec![z.zero; self.vw]]))?);
         }
-        for g in &self.acc {
-            emit.push(port(&g.lanes, g.en, cat(&[&g.key, &g.wr, &[g.time]]))?);
+        let fields = |l: &Lanes, en: usize, words: &[usize], last: (usize, Half)| {
+            let mut f: Vec<(usize, usize, u8)> = words.iter().map(|&j| (j, 0, 64)).collect();
+            let (lo, bits) = last.1.bits();
+            f.push((last.0, lo, bits));
+            ChannelPort::from_word_fields(l.seg, l.rows, l.word_vars, en, 0, &f).map_err(MemTableError::Channel)
+        };
+        let views = self.views();
+        for v in &views {
+            emit.push(fields(v.lanes, v.en, &cat(&[v.key, v.wr]), v.time)?);
         }
         let mut recv = Vec::new();
-        for g in &self.acc {
-            recv.push(port(&g.lanes, g.en, cat(&[&g.key, &g.rd, &[g.src]]))?);
+        for v in &views {
+            recv.push(fields(v.lanes, v.en, &cat(&[v.key, v.rd]), v.src)?);
         }
         for g in &self.fin {
             let time = g.time.ok_or(MemTableError::Shape)?;
@@ -223,15 +338,15 @@ impl MemTable {
     /// one key at one time.
     fn accesses_by_key(&self, layout: &Layout, words: &[u64]) -> Result<HashMap<Vec<u64>, Vec<(u64, Loc)>>, MemTableError> {
         let mut by_key: HashMap<Vec<u64>, Vec<(u64, Loc)>> = HashMap::new();
-        for (g, grp) in self.acc.iter().enumerate() {
-            let l = &grp.lanes;
+        for (g, v) in self.views().iter().enumerate() {
+            let l = v.lanes;
             for r in 0..l.rows {
-                let time = words[l.word(layout, r, grp.time)];
+                let time = v.time.1.of(words[l.word(layout, r, v.time.0)]);
                 if time == 0 {
                     return Err(MemTableError::ZeroTime { group: g, row: r });
                 }
-                if words[l.word(layout, r, grp.en)] & 1 == 1 {
-                    by_key.entry(Self::read(layout, words, l, r, &grp.key)).or_default().push((time, (g, r)));
+                if words[l.word(layout, r, v.en)] & 1 == 1 {
+                    by_key.entry(Self::read(layout, words, l, r, v.key)).or_default().push((time, (g, r)));
                 }
             }
         }
@@ -302,21 +417,31 @@ impl MemTable {
     /// always.
     pub fn fill(&self, layout: &Layout, words: &mut [u64]) -> Result<(), MemTableError> {
         let by_key = self.accesses_by_key(layout, words)?;
-        for grp in &self.acc {
-            let l = &grp.lanes;
-            for r in 0..l.rows {
-                let time = words[l.word(layout, r, grp.time)];
-                words[l.word(layout, r, grp.src)] = 0;
-                words[l.word(layout, r, grp.gap)] = time - 1;
-            }
-        }
+        let views = self.views();
+        // Each access's source time, zero for a disabled access or a key's first.
+        let mut src: Vec<Vec<u64>> = views.iter().map(|v| vec![0; v.lanes.rows]).collect();
         for list in by_key.values() {
             let mut prev = 0u64;
             for &(time, (g, r)) in list {
-                let grp = &self.acc[g];
-                words[grp.lanes.word(layout, r, grp.src)] = prev;
-                words[grp.lanes.word(layout, r, grp.gap)] = time - 1 - prev;
+                src[g][r] = prev;
                 prev = time;
+            }
+        }
+        for (g, grp) in self.acc.iter().enumerate() {
+            let l = &grp.lanes;
+            for r in 0..l.rows {
+                let time = words[l.word(layout, r, grp.time)];
+                words[l.word(layout, r, grp.src)] = src[g][r];
+                words[l.word(layout, r, grp.gap)] = time - 1 - src[g][r];
+            }
+        }
+        for (k, p) in self.pairs.iter().enumerate() {
+            let (ga, gb) = (self.acc.len() + 2 * k, self.acc.len() + 2 * k + 1);
+            let l = &p.lanes;
+            for r in 0..l.rows {
+                let x = src[ga][r] | src[gb][r] << 32;
+                words[l.word(layout, r, p.src)] = x;
+                words[l.word(layout, r, p.carry)] = pair_carry(words[l.word(layout, r, p.time)], x);
             }
         }
         for grp in &self.fin {
@@ -335,10 +460,7 @@ impl MemTable {
             for (r, &(key, en)) in keys.iter().enumerate() {
                 let next = keys.get(r + 1).map_or(0, |&(k, _)| k);
                 let (val, time) = match by_key.get(&vec![key]).and_then(|v| v.last()) {
-                    Some(&(time, (g, ar))) => {
-                        let grp = &self.acc[g];
-                        (Self::read(layout, words, &grp.lanes, ar, &grp.wr), time)
-                    }
+                    Some(&(time, (g, ar))) => (Self::read(layout, words, views[g].lanes, ar, views[g].wr), time),
                     None => (vec![0; self.vw], 0),
                 };
                 words[l.word(layout, r, z.en)] = en as u64;
@@ -364,6 +486,7 @@ impl MemTable {
         if let Some(z) = &self.zero {
             Self::zero_keys(z, &by_key, &initial)?;
         }
+        let views = self.views();
         let mut last: HashMap<&Vec<u64>, Vec<u64>> = HashMap::new();
         for (key, list) in &by_key {
             let supplied = self.zero.as_ref().is_some_and(|z| z.field.holds(key[0])).then(|| vec![0; self.vw]);
@@ -372,11 +495,11 @@ impl MemTable {
                 return Err(MemTableError::NoInitial { group, row });
             };
             for &(_, (g, r)) in list {
-                let grp = &self.acc[g];
-                if Self::read(layout, words, &grp.lanes, r, &grp.rd) != cur {
+                let v = &views[g];
+                if Self::read(layout, words, v.lanes, r, v.rd) != cur {
                     return Err(MemTableError::Read { group: g, row: r });
                 }
-                cur = Self::read(layout, words, &grp.lanes, r, &grp.wr);
+                cur = Self::read(layout, words, v.lanes, r, v.wr);
             }
             last.insert(key, cur);
         }
@@ -643,6 +766,107 @@ mod tests {
         let init = f.table.init[0].lanes;
         f.words[init.word(&f.layout, 3, 1)] = 0x2_0000_1000;
         assert!(matches!(f.table.check(&f.layout, &f.words), Err(MemTableError::InitialInRegion { .. })));
+    }
+
+    /// Accesses ordered in pairs: one-word keys and values, lanes of 16 words
+    /// (`en_a, key_a, rd_a, wr_a, en_b, key_b, rd_b, wr_b, time, src, carry`); both accesses of a
+    /// lane are one operation at time `2 * lane + 1` (both halves of `time`), of distinct keys.
+    fn pair_fixture(log_keys: usize, log_lanes: usize, seed: u64) -> Fixture {
+        let (nk, nl) = (1usize << log_keys, 1usize << log_lanes);
+        let layout = Layout::new(&[("init", 6 + 2 + log_keys), ("pairs", 6 + 4 + log_lanes), ("fin", 6 + 2 + log_keys)]).unwrap();
+        let lanes = |name: &str, rows: usize, word_vars: usize| Lanes { seg: layout.id(name).unwrap(), rows, word_vars };
+        let entry = |l: Lanes, time: Option<usize>| EntryGroup { lanes: l, en: 0, key: vec![1], val: vec![2], time };
+        let core = |o: usize| AccCore { en: o, key: vec![o + 1], rd: vec![o + 2], wr: vec![o + 3] };
+        let pair = PairGroup { lanes: lanes("pairs", nl, 4), a: core(0), b: core(4), time: 8, src: 9, carry: 10 };
+        let table = MemTable::new(1, 1, vec![entry(lanes("init", nk, 2), None)], vec![], vec![entry(lanes("fin", nk, 2), Some(3))])
+            .unwrap()
+            .with_pairs(vec![pair.clone()])
+            .unwrap();
+        let mut rng = XofRng::from_seed([seed as u8; 32]);
+        let key_of = |i: usize| 0x9E37_79B9_7F4A_7C15u64.wrapping_mul(i as u64 + 1) ^ seed;
+        let mut mem: Vec<u64> = (0..nk).map(|_| rng.next_u64()).collect();
+        let mut words = vec![0u64; layout.words()];
+        let (init, fin) = (table.init[0].lanes, table.fin[0].lanes);
+        for (i, &v) in mem.iter().enumerate() {
+            for (j, x) in [1, key_of(i), v].into_iter().enumerate() {
+                words[init.word(&layout, i, j)] = x;
+            }
+        }
+        // Every fourth access is disabled, every third writes.
+        let pl = pair.lanes;
+        for r in 0..nl {
+            let t = 2 * r as u64 + 1;
+            words[pl.word(&layout, r, pair.time)] = t | t << 32;
+            let ka = (rng.next_u64() as usize) % nk;
+            let kb = (ka + 1 + (rng.next_u64() as usize) % (nk - 1)) % nk;
+            for (side, (o, k)) in [(0usize, ka), (4usize, kb)].into_iter().enumerate() {
+                let a = 2 * r + side;
+                let en = a % 4 != 3;
+                let rd = if en { mem[k] } else { rng.next_u64() };
+                let wr = if en && a % 3 == 0 { rng.next_u64() } else { rd };
+                if en {
+                    mem[k] = wr;
+                }
+                for (j, x) in [en as u64, key_of(k), rd, wr].into_iter().enumerate() {
+                    words[pl.word(&layout, r, o + j)] = x;
+                }
+            }
+        }
+        for (i, &v) in mem.iter().enumerate() {
+            for (j, x) in [1, key_of(i), v].into_iter().enumerate() {
+                words[fin.word(&layout, i, j)] = x;
+            }
+        }
+        table.fill(&layout, &mut words).unwrap();
+        Fixture { layout, table, words }
+    }
+
+    /// Lean `pairRows`'s carry row, per 32-bit half: `(t ^ L) & (!x ^ L) = c ^ L` with
+    /// `L = c << 1` inside each half.
+    fn pair_rows_hold(t: u64, x: u64, c: u64) -> bool {
+        let l = (c << 1) & 0xFFFF_FFFE_FFFF_FFFE;
+        let carry_row = ((t ^ l) & (!x ^ l)) ^ (c ^ l) == 0;
+        let top_row = (c >> 31) & 0x1_0000_0001 == 0x1_0000_0001;
+        carry_row && top_row
+    }
+
+    #[test]
+    fn pair_carry_satisfies_the_pair_rows_exactly_when_each_half_is_ordered() {
+        let mut rng = XofRng::from_seed([21; 32]);
+        for i in 0..4096u64 {
+            let (t, x) = (rng.next_u64(), rng.next_u64());
+            let (t, x) = if i % 2 == 0 { (t, x) } else { (t, (x & 0xFFFF_FFFF_0000_0000) | (t & 0xFFFF_FFFF).saturating_sub(1 + (x & 7))) };
+            let ordered = (x as u32) < (t as u32) && ((x >> 32) as u32) < ((t >> 32) as u32);
+            assert_eq!(pair_rows_hold(t, x, pair_carry(t, x)), ordered, "t={t:#x} x={x:#x}");
+        }
+    }
+
+    #[test]
+    fn paired_accesses_fill_one_source_and_one_carry_word_and_prove() {
+        let f = pair_fixture(5, 8, 23);
+        f.table.check(&f.layout, &f.words).unwrap();
+        let p = &f.table.pairs[0];
+        for r in 0..p.lanes.rows {
+            let w = |j| f.words[p.lanes.word(&f.layout, r, j)];
+            assert!(pair_rows_hold(w(p.time), w(p.src), w(p.carry)), "pairRows hold in lane {r}");
+        }
+        roundtrip(&f);
+    }
+
+    #[test]
+    fn a_paired_read_of_an_older_value_unbalances_the_channel() {
+        let mut f = pair_fixture(5, 7, 29);
+        let p = f.table.pairs[0].clone();
+        let r = (0..p.lanes.rows)
+            .find(|&r| {
+                let w = |j| f.words[p.lanes.word(&f.layout, r, j)];
+                w(p.b.en) & 1 == 1 && w(p.src) >> 32 != 0
+            })
+            .unwrap();
+        f.words[p.lanes.word(&f.layout, r, p.b.rd[0])] ^= 1;
+        assert!(matches!(f.table.check(&f.layout, &f.words), Err(MemTableError::Read { .. })));
+        f.table.fill(&f.layout, &mut f.words).unwrap();
+        assert_eq!(prove_channel(&f), Err(ChannelError::ProductMismatch));
     }
 
     #[test]
