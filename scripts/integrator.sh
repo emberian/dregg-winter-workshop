@@ -53,6 +53,9 @@ log() { printf '%s %s\n' "$(date '+%H:%M:%S')" "$*" >> "$ST/serve.log"; }
 # ---------------------------------------------------------------------------------------------
 hdest() { case $1 in hbox) echo hbox ;; persvati) echo persvati-lan ;; esac; }
 hroot() { case $1 in hbox) echo /home/hbox/lanes/dww-integ ;; persvati) echo /home/ember/mdpool/dww-integ ;; esac; }
+# Build output (cargo targets, per-request binaries): on hbox under /tank (1.1 TB), never on the root
+# disk, which the integrator's targets (181 GB) took under its floor for seven hours on 2026-12-18.
+hout() { case $1 in hbox) echo /tank/lanes/dww-integ/integ ;; persvati) echo /home/ember/mdpool/dww-integ ;; esac; }
 hfloor() { case $1 in hbox) echo 60 ;; persvati) echo 60 ;; esac; }   # GB free on / below which no job starts
 SSHO=(-o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=4
   -o ControlMaster=auto -o "ControlPath=$ST/cm-%h" -o ControlPersist=10m)
@@ -89,22 +92,42 @@ disk_wait() { # box
 }
 
 # Run a command on a box detached; wait; copy its log back. Sets RC and PEAK (MiB).
+job_run() { # logs-dir id: the body of a job, inside its cgroup
+  cat <<EOF
+cg=/sys/fs/cgroup\$(cut -d: -f3 /proc/self/cgroup 2>/dev/null)
+mapfile -d '' -t A < $1/$2.argv
+"\${A[@]}"; rc=\$?
+cat "\$cg/memory.peak" > $1/$2.peak 2>/dev/null
+grep oom_kill "\$cg/memory.events" > $1/$2.oom 2>/dev/null
+exit \$rc
+EOF
+}
+job_sh() { # box id memcap: the job's environment, slot and memory cap around its body
+  local h=$1 R; R=$(hroot "$h")
+  cat <<EOF
+export PATH=\$HOME/.cargo/bin:\$HOME/.elan/bin:\$HOME/.local/bin:\$HOME/.foundry/bin:\$PATH
+cd ${JOB_DIR:-$R/wt}
+export CARGO_TARGET_DIR=${JOB_TARGET:-$(hout "$h")/target} CARGO_TERM_COLOR=never RUSTC_WRAPPER=\$HOME/.cargo/bin/sccache ${JOB_ENV:-}
+SWARM_MEM_MAX=$3 ${JOB_SLOT:+\$HOME/.local/bin/swarm-slot --lane integrator --slot $JOB_SLOT --jobs ${JOB_JOBS:-8} }swarm-build bash $R/logs/rust/$2.run
+EOF
+}
 # rjob <box> <id> <memcap> <time limit> <command words...>; JOB_TARGET, JOB_DIR, JOB_ENV optional.
 # JOB_SLOT names the integrator's reserved build slot on the box (~/swarm/bin/swarm-slot: lanes share
 # three slots of 8 jobs per box; the integrator's builds take integ-* slots beside them, JOB_JOBS jobs
 # each).
 rjob() {
   local h=$1 id=$2 cap=$3 tl=$4; shift 4
-  local R Lh cmd deadline
+  local R Lh deadline
   R=$(hroot "$h"); Lh=$R/logs/rust
   disk_wait "$h"
-  cmd="export PATH=\$HOME/.cargo/bin:\$HOME/.elan/bin:\$HOME/.local/bin:\$HOME/.foundry/bin:\$PATH
-cd ${JOB_DIR:-$R/wt}
-export CARGO_TARGET_DIR=${JOB_TARGET:-$R/target} CARGO_TERM_COLOR=never RUSTC_WRAPPER=\$HOME/.cargo/bin/sccache ${JOB_ENV:-}
-SWARM_MEM_MAX=$cap ${JOB_SLOT:+\$HOME/.local/bin/swarm-slot --lane integrator --slot $JOB_SLOT --jobs ${JOB_JOBS:-8} }swarm-build bash -c 'cg=/sys/fs/cgroup\$(cut -d: -f3 /proc/self/cgroup); mapfile -d \"\" -t A < $Lh/$id.argv; \"\${A[@]}\"; rc=\$?; cat \$cg/memory.peak > $Lh/$id.peak 2>/dev/null; grep oom_kill \$cg/memory.events > $Lh/$id.oom 2>/dev/null; exit \$rc'"
-  # The command's words travel NUL-separated in <id>.argv and run as an array: no shell re-reads them.
+  # Three files: <id>.argv (the command's words, NUL-separated, run as an array: no shell re-reads
+  # them), <id>.run (runs them inside the job's cgroup and records peak memory and OOM kills) and
+  # <id>.sh (environment, then swarm-slot and swarm-build around `bash <id>.run`). The words after
+  # swarm-build hold no `$`: systemd-run (259 on persvati) expands ${...} and $NAME in its arguments,
+  # which emptied "${A[@]}" there from 18:34 on 2026-12-17 to 07:40 on 2026-12-18.
   printf '%s\0' "$@" | hssh "$h" "mkdir -p $Lh && cat > $Lh/$id.argv" || { local e=$?; RC=255; PEAK=0; log "rjob $h $id: writing its argv failed (exit $e)"; return; }
-  printf '%s\n' "$cmd" | hssh "$h" "mkdir -p $Lh && cat > $Lh/$id.sh" || { local e=$?; RC=255; PEAK=0; log "rjob $h $id: writing the job script failed (exit $e)"; return; }
+  { job_run "$Lh" "$id" | hssh "$h" "cat > $Lh/$id.run" && job_sh "$h" "$id" "$cap" | hssh "$h" "cat > $Lh/$id.sh"; } \
+    || { local e=$?; RC=255; PEAK=0; log "rjob $h $id: writing the job script failed (exit $e)"; return; }
   # The PID file holds timeout's PID, which leads the job's process group: kill -- -<pid> stops it.
   # Only nohup is backgrounded: `cd X && nohup ... &` would background the whole list in a subshell
   # that keeps ssh's channel open and waits for the job, so the launch returned only when the job
@@ -169,7 +192,7 @@ lock_resolve() { # box
   local h=$1 W L before after moved
   W=$(hroot "$h")/wt; L=$(hroot "$h")/logs/rust
   log "lock: resolving Cargo.lock on $h"
-  hssh "$h" "cd $W && flock $W.sync-lock sh -c 'cp Cargo.lock $L/Cargo.lock.before && CARGO_TARGET_DIR=$(hroot "$h")/target-misc timeout 600 \$HOME/.cargo/bin/cargo metadata --format-version 1 > /dev/null 2> $L/lock-resolve.err; cp Cargo.lock $L/Cargo.lock.resolved; cp $L/Cargo.lock.before Cargo.lock'" < /dev/null
+  hssh "$h" "cd $W && flock $W.sync-lock sh -c 'cp Cargo.lock $L/Cargo.lock.before && CARGO_TARGET_DIR=$(hout "$h")/target-misc timeout 600 \$HOME/.cargo/bin/cargo metadata --format-version 1 > /dev/null 2> $L/lock-resolve.err; cp Cargo.lock $L/Cargo.lock.resolved; cp $L/Cargo.lock.before Cargo.lock'" < /dev/null
   hssh "$h" "cat $L/Cargo.lock.resolved" < /dev/null > "$ST/Cargo.lock.resolved"
   hssh "$h" "cat $L/Cargo.lock.before" < /dev/null > "$ST/Cargo.lock.before"
   cmp -s "$ST/Cargo.lock.before" "$ST/Cargo.lock.resolved" && { log "lock: nothing to add"; return; }
@@ -389,7 +412,7 @@ gate_builds() { # cycle: one `cargo test --no-run` per crate with all its gated 
       [ -n "$all" ] && sels=""
       gk=$(kid_of "$g")
       # shellcheck disable=SC2086
-      JOB_DIR=$(hroot "$h")/${WT:-wt} JOB_SLOT=integ-$fam JOB_TARGET=$tdir JOB_ENV=$TEST_ENV rjob "$h" "gb-$cyc-$gk" 18G 2h $g $sels --no-run --message-format=json-render-diagnostics
+      JOB_DIR=$(hroot "$h")/${WT:-wt} JOB_SLOT=integ-build JOB_JOBS=16 JOB_TARGET=$tdir JOB_ENV=$TEST_ENV rjob "$h" "gb-$cyc-$gk" 18G 2h $g $sels --no-run --message-format=json-render-diagnostics
       brc=$RC
       printf 'group\t%s\t%s\n' "$gk" "$brc" >> "$ST/pb.$cyc"; progress "$cyc"
       for k in $(awk -F'\t' -v g="$g" '$1==g{print $2}' "$ST/groups.$cyc" | tr ' ' '\001'); do
@@ -399,7 +422,7 @@ gate_builds() { # cycle: one `cargo test --no-run` per crate with all its gated 
         # One failing target stops cargo for the crate: then each gated target builds alone.
         if [ "$brc" != 0 ] && [ -n "$sels" ] && [ "$(wc -w <<< "$sels")" -gt 1 ]; then
           # shellcheck disable=SC2086
-          JOB_DIR=$(hroot "$h")/${WT:-wt} JOB_SLOT=integ-$fam JOB_TARGET=$tdir JOB_ENV=$TEST_ENV rjob "$h" "gb-$cyc-$kid" 18G 2h $k --no-run --message-format=json-render-diagnostics
+          JOB_DIR=$(hroot "$h")/${WT:-wt} JOB_SLOT=integ-build JOB_JOBS=16 JOB_TARGET=$tdir JOB_ENV=$TEST_ENV rjob "$h" "gb-$cyc-$kid" 18G 2h $k --no-run --message-format=json-render-diagnostics
           exes_for "$ST/logs/gb-$cyc-$kid.log" "$k" > "$ST/exes.$kid"
           echo "$RC" > "$ST/buildrc.$kid"; echo "gb-$cyc-$kid" > "$ST/buildlog.$kid"
           printf 'target\t%s\t%s\n' "$kid" "$RC" >> "$ST/pb.$cyc"; progress "$cyc"
@@ -407,9 +430,10 @@ gate_builds() { # cycle: one `cargo test --no-run` per crate with all its gated 
       done
     done
   }
-  build_family a "$(hroot hbox)/target-test" & local pa=$!
-  build_family b "$(hroot hbox)/target-test-b" & local pb=$!
-  wait "$pa" "$pb"
+  # One test target, the two families one after the other at 16 jobs: two targets in parallel built
+  # every shared crate (dsig-slab, panzk-zkvm and their dependencies) twice and took 148 GB.
+  build_family a "$(hout hbox)/target-test"
+  build_family b "$(hout hbox)/target-test"
 }
 
 gate_cmd() { # gid -> the bash snippet that runs its executables on the box that built them
@@ -457,7 +481,7 @@ bin_out() { # gid cycle kid
   local gid=$1 cyc=$2 kid=$3 h line lane crate dir rel d pd exes
   h=$(cat "$ST/buildhost.$kid"); line=$(gget "$gid" line); lane=${line%%	*}; crate=$(cut -f2 <<< "$line")
   case "$crate" in path:*) rel=${crate#path:} ;; *) rel=$(crate_dir_rel "$crate") ;; esac
-  d=$(hroot "$h")/bins/$lane-$cyc-${gid:0:6}; pd=$(hroot persvati)/bins/$lane-$cyc-${gid:0:6}
+  d=$(hout "$h")/bins/$lane-$cyc-${gid:0:6}; pd=$(hout persvati)/bins/$lane-$cyc-${gid:0:6}
   exes=$(tr '\n' ' ' < "$ST/exes.$kid")
   if hssh "$h" "mkdir -p $d && cp $exes $d/" < /dev/null \
     && { [ "$h" = persvati ] || hssh "$h" "tar -C $d -cf - ." < /dev/null | hssh persvati "mkdir -p $pd && tar -C $pd -xf -"; }; then
@@ -542,7 +566,7 @@ sbf_build() { # cycle
   # declare the workspace's rust 1.99.1, above the platform tools' 1.89). weth-transfer-rs (a
   # standalone workspace, the Rust twin the Lean sBPF WETH program is compared with) and voice-cell-rs
   # (the same for the voice cell) are SBPFv3 too.
-  JOB_SLOT=integ-sbf JOB_JOBS=4 JOB_TARGET=$P/target-sbf JOB_ENV=CARGO_BUILD_JOBS=4 rjob hbox "sbf-$1" 16G 1h bash -c "S=\$HOME/.local/share/solana/install/active_release/bin/cargo-build-sbf; mkdir -p $P/sbf/current; bad=; for m in dreggference/crates/dreggference-program dsig-v2/crates/dsig-solana-sbf dreggference/crates/dreggference-col-dispute qsag/crates/qsag-solana-sbf dreggference/crates/weth-transfer-rs dreggference/crates/voice-cell-rs; do rm -rf $P/sbf/next && mkdir -p $P/sbf/next && echo \"==== \$m\" && x= && case \$m in qsag/*) x=\"--arch v3 -- --locked --ignore-rust-version\" ;; */weth-transfer-rs|*/voice-cell-rs) x=\"--arch v3 -- --locked\" ;; esac && \$S --manifest-path \$m/Cargo.toml --sbf-out-dir $P/sbf/next \$x && cp $P/sbf/next/*.so $P/sbf/current/ || bad=\"\$bad \$m\"; done; echo \"failed:\$bad\"; [ -z \"\$bad\" ]"
+  JOB_SLOT=integ-sbf JOB_JOBS=4 JOB_TARGET=$(hout hbox)/target-sbf JOB_ENV=CARGO_BUILD_JOBS=4 rjob hbox "sbf-$1" 16G 1h bash -c "S=\$HOME/.local/share/solana/install/active_release/bin/cargo-build-sbf; mkdir -p $P/sbf/current; bad=; for m in dreggference/crates/dreggference-program dsig-v2/crates/dsig-solana-sbf dreggference/crates/dreggference-col-dispute qsag/crates/qsag-solana-sbf dreggference/crates/weth-transfer-rs dreggference/crates/voice-cell-rs; do rm -rf $P/sbf/next && mkdir -p $P/sbf/next && echo \"==== \$m\" && x= && case \$m in qsag/*) x=\"--arch v3 -- --locked --ignore-rust-version\" ;; */weth-transfer-rs|*/voice-cell-rs) x=\"--arch v3 -- --locked\" ;; esac && \$S --manifest-path \$m/Cargo.toml --sbf-out-dir $P/sbf/next \$x && cp $P/sbf/next/*.so $P/sbf/current/ || bad=\"\$bad \$m\"; done; echo \"failed:\$bad\"; [ -z \"\$bad\" ]"
   echo "$( [ "$RC" = 0 ] && echo green || echo "red ($(grep -m1 '^failed:' "$ST/logs/sbf-$1.log"))" ) $1 $ST/logs/sbf-$1.log" > "$ST/sbf.txt"
 }
 
@@ -555,7 +579,7 @@ web_build() {
   local R id; R=$(hroot hbox); id=web-$(date +%Y%m%d-%H%M%S)
   mkdir "$ST/web.lock" 2>/dev/null || return 0
   sync_to hbox "$R/web-src" > /dev/null
-  JOB_SLOT=integ-web JOB_JOBS=2 JOB_DIR=$R/web-src/dreggference/web JOB_TARGET=$R/target-web rjob hbox "$id" 24G 2h \
+  JOB_SLOT=integ-web JOB_JOBS=2 JOB_DIR=$R/web-src/dreggference/web JOB_TARGET=$(hout hbox)/target-web rjob hbox "$id" 24G 2h \
     bash -c 'bash scripts/build-wasm.sh && bash scripts/build-explorer.sh && sh buyer-wasm/build.sh'
   if [ "$RC" = 0 ]; then
     rsync -rc --include '*.wasm' --include confidential-buyer.json --include 'finality/***' --exclude '*' \
@@ -569,7 +593,7 @@ web_build() {
 
 fast_gate() { # cycle: scripts/fast_gate.sh on hbox
   local id=fg-$1
-  JOB_SLOT=integ-fastgate JOB_TARGET=$(hroot hbox)/target-test JOB_ENV="$TEST_ENV $RUN_ENV" rjob hbox "$id" 24G 1h bash scripts/fast_gate.sh
+  JOB_SLOT=integ-fastgate JOB_TARGET=$(hout hbox)/target-test JOB_ENV="$TEST_ENV $RUN_ENV" rjob hbox "$id" 24G 1h bash scripts/fast_gate.sh
   { echo "$( [ "$RC" = 0 ] && echo green || echo red ) $1 $ST/logs/$id.log"; grep -E '^FAIL' "$ST/logs/$id.log"; } > "$ST/fastgate.txt"
 }
 
@@ -629,7 +653,7 @@ box_status() {
   for h in hbox persvati; do
     # The shared sccache server runs outside every job's cgroup (lanes on the box use it too), and
     # per-request binaries older than a day go.
-    hssh "$h" "SCCACHE_IDLE_TIMEOUT=0 \$HOME/.cargo/bin/sccache --start-server > /dev/null 2>&1; find $(hroot "$h")/bins -mindepth 1 -maxdepth 1 -mmin +1440 -exec rm -rf {} + 2>/dev/null" < /dev/null > /dev/null 2>&1
+    hssh "$h" "SCCACHE_IDLE_TIMEOUT=0 \$HOME/.cargo/bin/sccache --start-server > /dev/null 2>&1; find $(hout "$h")/bins -mindepth 1 -maxdepth 1 -mmin +1440 -exec rm -rf {} + 2>/dev/null" < /dev/null > /dev/null 2>&1
     read -r l f < <(hssh "$h" "cut -d' ' -f1 /proc/loadavg; df -B1G --output=avail / | tail -1" < /dev/null 2>/dev/null | tr '\n' ' ')
     top=""
     if [ -n "$l" ] && [ "${l%%.*}" -ge 48 ]; then
@@ -716,7 +740,7 @@ head_export() { # sha
 # attributed (head_attrib).
 head_check() { # cycle sha
   local id=hc-$1
-  JOB_SLOT=integ-a JOB_TARGET=$(hroot hbox)/target-test JOB_ENV=$TEST_ENV rjob hbox "$id" 16G 1h \
+  JOB_SLOT=integ-build JOB_JOBS=16 JOB_TARGET=$(hout hbox)/target-test JOB_ENV=$TEST_ENV rjob hbox "$id" 16G 1h \
     cargo check --locked --workspace --all-targets --keep-going --message-format=short
   echo "$id" > "$ST/head-check-id"; echo "$RC" > "$ST/head-check-rc"
   head_attrib "$2" "$ST/logs/$id.log"
@@ -1061,7 +1085,7 @@ check_request() { # from crate target withs
     sync_to hbox "$(hroot hbox)/wt-check" "$tdir" > /dev/null
     c="cargo check --locked --message-format=short -p $crate $sel"   # crate and deps: validated member names
     [ -n "$deps" ] && c="$c && cargo check --locked --message-format=short --keep-going $deps --lib"
-    JOB_DIR=$(hroot hbox)/wt-check JOB_SLOT=integ-checkreq JOB_JOBS=12 JOB_TARGET=$(hroot hbox)/target-check rjob hbox "$id" 16G 30m bash -c "$c"
+    JOB_DIR=$(hroot hbox)/wt-check JOB_SLOT=integ-checkreq JOB_JOBS=12 JOB_TARGET=$(hout hbox)/target-check rjob hbox "$id" 16G 30m bash -c "$c"
   }
   rmdir "$ST/check.lock"
   errs=$(errors_of "$ST/logs/$id.log"); n=$(grep -cE '^[^ ]+:[0-9]+:[0-9]+: error' <<< "$errs")
@@ -1148,6 +1172,17 @@ selftest() ( # a subshell: it points ST at a scratch directory
     out=$(printf '%s\0' printf '%s' "$x" | { mapfile -d "" -t A; "${A[@]}"; })
     [ "$out" = "$x" ] || { echo "selftest FAIL: argv '$x' -> '$out'"; fails=$((fails + 1)); }
   done
+  # Job files: nothing after swarm-build that systemd-run would expand, and the body runs a hostile
+  # argument vector exactly (here with the Mac's bash 3 lacking mapfile -d, under a bash 5 if present).
+  out=$(JOB_SLOT=integ-x job_sh persvati st-1 1G | tail -1)
+  [[ "${out#*swarm-build}" != *'$'* ]] || { echo "selftest FAIL: a \$ after swarm-build: $out"; fails=$((fails + 1)); }
+  local B; for B in /opt/homebrew/bin/bash /usr/local/bin/bash; do [ -x "$B" ] && break; done
+  if [ -x "$B" ]; then
+    printf '%s\0' printf '[%s]' "it's" '(x);`y`$(z)' > "$ST/st-1.argv"
+    job_run "$ST" st-1 > "$ST/st-1.run"
+    out=$("$B" "$ST/st-1.run" 2>&1)
+    [ "$out" = "[it's][(x);\`y\`\$(z)]" ] || { echo "selftest FAIL: job body ran '$out'"; fails=$((fails + 1)); }
+  fi
   rm -rf "$ST"
   [ "$fails" = 0 ] && echo "selftest: ok" || { echo "selftest: $fails failure(s)"; exit 1; }
 )
