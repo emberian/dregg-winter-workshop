@@ -17,5 +17,10 @@ comparison-params = []
 [dependencies]
 dsig-field = { path = "../dsig-field" }
 
+[build-dependencies]
+# Compiles dsig-v2/lean/Dsig/Verifier/BinPcsC.lean, the opening's verifier: a host without the
+# Lean toolchain of dsig-v2/lean/lean-toolchain cannot build this crate.
+lean-c-link = { path = "../lean-c-link" }
+
 [lints]
 workspace = true

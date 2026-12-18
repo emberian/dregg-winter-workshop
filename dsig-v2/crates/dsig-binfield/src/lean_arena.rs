@@ -1,0 +1,436 @@
+//! One evaluation of the compiled `BinPcs` opening verifier, `Dsig.Verifier.BinPcsC`
+//! (dsig-v2/lean/Dsig/Verifier/BinPcsC.lean, compiled and linked by `build.rs`): the state its
+//! operations `bp_*` act on, reached through the address every call carries as its first
+//! argument, so the compiled code keeps no global state.
+//!
+//! The Lean proofs (`Dsig.Verifier.BinPcsCCoins`) are about the instance whose operations are
+//! `Dsig.Spine.BinPcsVerify`'s (`Dsig.Verifier.BinPcsCModel.instModel`). What the operations here
+//! must do for a theorem there to describe a run here:
+//!
+//! * handles name `GF(2^320)` values that never change: `zero`, `one`, and every value an
+//!   operation makes (`pext`, `draw_ext`); a handle that names no value fails the evaluation;
+//! * `word(i)`: word `i` of the statement (the parameters' `descriptor_words`), zero past them;
+//! * `pext(k, i)`, `pword(k, i)`: the proof's values and words by kind, zero past what it holds
+//!   (`BinPcsCModel.pextM`, `pwordM`); the parsed proof is what `BinPcsVerify.decodeProof`
+//!   reads, the one precondition the theorems name;
+//! * the token is `len + 2^32 lenW` of the two scratch lists, which only grow: `push(t, h)` and
+//!   `push_w(t, w)` append when `t` is the current token, `get(t, i)` and `get_w(t, i)` read an
+//!   entry below the token's length, and a transcript operation takes the current token and
+//!   returns it; anything else fails the evaluation, as does a list reaching `2^32` entries;
+//! * `align`, `absorb_word`, `absorb_ext`, `draw_ext`, `draw_word` are `BinTranscript`'s;
+//!   `drawn` is the last word `draw_word` drew;
+//! * `assert_zero(t, h)` fails the evaluation unless `h`'s value is zero.
+//!
+//! A failed evaluation has no result.
+// The compiled verifier replaces `verify_inner`'s covered path at the switch; until then only
+// the test beside the Rust replay runs it.
+#![cfg(test)]
+
+use crate::merkle::BinDigest;
+use crate::{BinExt, BinPcsProof, BinTranscript};
+
+unsafe extern "C" {
+    fn bp_words_ok(cx: u64) -> u64;
+    fn bp_coins_bound(cx: u64, t: u64) -> u64;
+}
+
+const ZERO_H: u64 = 0;
+const ONE_H: u64 = 1;
+const LOW: u64 = 0xffff_ffff;
+
+/// The state of one evaluation.
+pub(crate) struct Arena<'a> {
+    vals: Vec<BinExt>,
+    scratch: Vec<u64>,
+    scratch_w: Vec<u64>,
+    words: &'a [u64],
+    proof: &'a BinPcsProof,
+    t: &'a mut BinTranscript,
+    last: u64,
+    failed: bool,
+}
+
+impl<'a> Arena<'a> {
+    /// An evaluation of the statement `words` on `proof`, drawing from `t`.
+    pub(crate) fn new(words: &'a [u64], proof: &'a BinPcsProof, t: &'a mut BinTranscript) -> Self {
+        Self {
+            vals: vec![BinExt::ZERO, BinExt::ONE],
+            scratch: Vec::new(),
+            scratch_w: Vec::new(),
+            words,
+            proof,
+            t,
+            last: 0,
+            failed: false,
+        }
+    }
+
+    pub(crate) fn failed(&self) -> bool {
+        self.failed
+    }
+
+    /// The scratch list's values (`None` once a handle names no value).
+    pub(crate) fn scratch_values(&self) -> Option<Vec<BinExt>> {
+        self.scratch.iter().map(|&h| self.vals.get(h as usize).copied()).collect()
+    }
+
+    pub(crate) fn scratch_words(&self) -> &[u64] {
+        &self.scratch_w
+    }
+
+    fn token(&self) -> u64 {
+        self.scratch.len() as u64 | (self.scratch_w.len() as u64) << 32
+    }
+
+    fn make(&mut self, v: BinExt) -> u64 {
+        if v == BinExt::ZERO {
+            return ZERO_H;
+        }
+        self.vals.push(v);
+        (self.vals.len() - 1) as u64
+    }
+
+    fn value(&mut self, h: u64) -> BinExt {
+        match self.vals.get(h as usize) {
+            Some(&v) => v,
+            None => {
+                self.failed = true;
+                BinExt::ZERO
+            }
+        }
+    }
+
+    /// A transcript operation's token: the current one, else the evaluation fails.
+    fn current(&mut self, t: u64) -> bool {
+        let ok = t == self.token();
+        self.failed |= !ok;
+        ok
+    }
+
+    fn pext(&mut self, k: u64, i: u64) -> u64 {
+        let p = self.proof;
+        let i = i as usize;
+        let v = match k {
+            0 => p.lane_evals.get(i / 64).map(|l| l[i % 64]),
+            1 => p.sumcheck.get(i / 2).map(|m| m[i % 2]),
+            2 => p.fold_terms.get(i / 2).map(|m| m[i % 2]),
+            3 => p.final_coeffs.get(i).copied(),
+            _ => None,
+        };
+        self.make(v.unwrap_or(BinExt::ZERO))
+    }
+
+    fn pword(&self, k: u64, i: u64) -> u64 {
+        let p = self.proof;
+        match k {
+            0 => (match i {
+                0 => p.lane_evals.len(),
+                1 => p.sumcheck.len(),
+                2 => p.fold_terms.len(),
+                3 => p.inner_roots.len(),
+                4 => p.final_coeffs.len(),
+                5 => p.openings.len(),
+                6 => p.canopies.len(),
+                _ => 0,
+            }) as u64,
+            1 => p.pow_nonce,
+            2 => p.inner_roots.get(i as usize / 8).map_or(0, |d: &BinDigest| {
+                let w = (i % 8) as usize * 8;
+                u64::from_le_bytes(d[w..w + 8].try_into().expect("eight bytes"))
+            }),
+            _ => 0,
+        }
+    }
+
+    fn push(&mut self, t: u64, h: u64) -> u64 {
+        if t != self.token() || h as usize >= self.vals.len() || self.scratch.len() as u64 >= LOW {
+            self.failed = true;
+            return self.token();
+        }
+        self.scratch.push(h);
+        self.token()
+    }
+
+    fn get(&mut self, t: u64, i: u64) -> u64 {
+        if i >= t & LOW || (t & LOW) as usize > self.scratch.len() {
+            self.failed = true;
+            return ZERO_H;
+        }
+        self.scratch[i as usize]
+    }
+
+    fn push_w(&mut self, t: u64, w: u64) -> u64 {
+        if t != self.token() || self.scratch_w.len() as u64 >= LOW {
+            self.failed = true;
+            return self.token();
+        }
+        self.scratch_w.push(w);
+        self.token()
+    }
+
+    fn get_w(&mut self, t: u64, i: u64) -> u64 {
+        if i >= t >> 32 || (t >> 32) as usize > self.scratch_w.len() {
+            self.failed = true;
+            return 0;
+        }
+        self.scratch_w[i as usize]
+    }
+
+    fn align(&mut self, t: u64) -> u64 {
+        if self.current(t) {
+            self.t.align();
+        }
+        t
+    }
+
+    fn absorb_word(&mut self, t: u64, w: u64) -> u64 {
+        if self.current(t) {
+            self.t.absorb_word(b"binpcs/lean", w);
+        }
+        t
+    }
+
+    fn absorb_ext(&mut self, t: u64, h: u64) -> u64 {
+        let v = self.value(h);
+        if self.current(t) {
+            self.t.absorb_ext(b"binpcs/lean", &[v]);
+        }
+        t
+    }
+
+    fn draw_ext(&mut self, t: u64) -> u64 {
+        if !self.current(t) {
+            return t;
+        }
+        let v = self.t.challenge_ext();
+        let h = self.make(v);
+        self.push(t, h)
+    }
+
+    fn draw_word(&mut self, t: u64) -> u64 {
+        if self.current(t) {
+            self.last = self.t.draw_word();
+        }
+        t
+    }
+
+    fn assert_zero(&mut self, t: u64, h: u64) -> u64 {
+        if self.value(h) != BinExt::ZERO {
+            self.failed = true;
+        }
+        t
+    }
+
+    /// Run `f` with the address the compiled code passes back to every operation.
+    fn call(&mut self, f: impl FnOnce(u64) -> u64) -> u64 {
+        let cx = self as *mut Self as usize as u64;
+        f(cx)
+    }
+}
+
+/// The arena an evaluation's compiled code was given.
+///
+/// # Safety
+/// `cx` is the address [`Arena::call`] passed for the duration of its call into the compiled
+/// code, and nothing else borrows the arena meanwhile.
+unsafe fn arena<'b>(cx: u64) -> &'b mut Arena<'b> {
+    unsafe { &mut *(cx as usize as *mut Arena<'b>) }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn bp_zero(_cx: u64) -> u64 {
+    ZERO_H
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn bp_one(_cx: u64) -> u64 {
+    ONE_H
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn bp_word(cx: u64, i: u64) -> u64 {
+    let a = unsafe { arena(cx) };
+    a.words.get(i as usize).copied().unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn bp_pext(cx: u64, k: u64, i: u64) -> u64 {
+    unsafe { arena(cx) }.pext(k, i)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn bp_pword(cx: u64, k: u64, i: u64) -> u64 {
+    unsafe { arena(cx) }.pword(k, i)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn bp_push(cx: u64, t: u64, h: u64) -> u64 {
+    unsafe { arena(cx) }.push(t, h)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn bp_get(cx: u64, t: u64, i: u64) -> u64 {
+    unsafe { arena(cx) }.get(t, i)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn bp_push_w(cx: u64, t: u64, w: u64) -> u64 {
+    unsafe { arena(cx) }.push_w(t, w)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn bp_get_w(cx: u64, t: u64, i: u64) -> u64 {
+    unsafe { arena(cx) }.get_w(t, i)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn bp_align(cx: u64, t: u64) -> u64 {
+    unsafe { arena(cx) }.align(t)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn bp_absorb_word(cx: u64, t: u64, w: u64) -> u64 {
+    unsafe { arena(cx) }.absorb_word(t, w)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn bp_absorb_ext(cx: u64, t: u64, h: u64) -> u64 {
+    unsafe { arena(cx) }.absorb_ext(t, h)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn bp_draw_ext(cx: u64, t: u64) -> u64 {
+    unsafe { arena(cx) }.draw_ext(t)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn bp_draw_word(cx: u64, t: u64) -> u64 {
+    unsafe { arena(cx) }.draw_word(t)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn bp_drawn(cx: u64, _t: u64) -> u64 {
+    unsafe { arena(cx) }.last
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn bp_assert_zero(cx: u64, t: u64, h: u64) -> u64 {
+    unsafe { arena(cx) }.assert_zero(t, h)
+}
+
+/// Whether the compiled code takes the statement `words` (`BinPcsC.wordsOk`).
+pub(crate) fn words_ok(words: &[u64], proof: &BinPcsProof) -> bool {
+    let mut t = BinTranscript::new(b"dsig-binfield/binpcs-lean/words");
+    let mut a = Arena::new(words, proof, &mut t);
+    // SAFETY: the compiled code reaches the arena only through the operations above, each given
+    // `cx`; the arena is not otherwise used until the call returns.
+    let ok = a.call(|cx| unsafe { bp_words_ok(cx) });
+    ok == 1 && !a.failed
+}
+
+/// Run the compiled replay of an opening inside a proof (`BinPcsC.coinsBound`, the export
+/// `bp_coins_bound`) on `proof` at the statement `words`, drawing from `t`. The arena after it:
+/// on its scratch list `eta`, `alpha` and every round's pair (a tail round's as `(r, 0)`), on its
+/// word list the grinding word and the drawn stage-0 fiber indices.
+pub(crate) fn coins_bound<'a>(words: &'a [u64], proof: &'a BinPcsProof, t: &'a mut BinTranscript) -> Arena<'a> {
+    let mut a = Arena::new(words, proof, t);
+    // SAFETY: as in `words_ok`.
+    let tk = a.call(|cx| unsafe { bp_coins_bound(cx, 0) });
+    if tk != a.token() {
+        a.failed = true;
+    }
+    a
+}
+
+mod tests {
+    use super::*;
+    use crate::pcs::{BinPcsParams, BoundStatement, commit, open_bound_with_coins, verify_bound};
+    use crate::poly::mle_eval_bits;
+    use crate::{BinTarget, GF2_64};
+    use dsig_field::rng::SplitMix64;
+
+    fn rand_ext(rng: &mut SplitMix64) -> BinExt {
+        BinExt([(); 5].map(|_| GF2_64(rng.next_u64())))
+    }
+
+    /// The compiled replay draws what the prover drew and leaves the transcript where the Rust
+    /// verifier leaves it, on openings at plan-table shapes (one and two stages, one and several
+    /// claims, with and without grinding).
+    #[test]
+    fn compiled_coins_bound_match_the_rust_replay() {
+        for (n, target, k, seed) in [
+            (14usize, BinTarget::Qrom128, 1usize, 1u64),
+            (16, BinTarget::Classical128, 3, 2),
+            (18, BinTarget::Everyday80, 2, 3),
+            (20, BinTarget::Common128, 1, 4),
+        ] {
+            let mut rng = SplitMix64::new(seed);
+            let params = BinPcsParams::for_target(n, target).expect("a plan-table shape");
+            let words: Vec<u64> = (0..1usize << params.word_vars).map(|_| rng.next_u64()).collect();
+            let (comm, state) = commit(&params, &words);
+            let claims: Vec<(Vec<BinExt>, BinExt)> = (0..k)
+                .map(|_| {
+                    let z: Vec<BinExt> = (0..n).map(|_| rand_ext(&mut rng)).collect();
+                    let v = mle_eval_bits(&words, &z);
+                    (z, v)
+                })
+                .collect();
+            let bound = BoundStatement::new(&params, &comm);
+            let start = BinTranscript::new(b"binpcs-lean/coins");
+            let (proof, coins) =
+                open_bound_with_coins(&bound, &state, &claims, None, &mut start.clone()).expect("honest opening");
+
+            let desc = params.descriptor_words();
+            assert!(words_ok(&desc, &proof), "n = {n} {target:?}: the code takes the descriptor");
+            let mut tl = start.clone();
+            let a = coins_bound(&desc, &proof, &mut tl);
+            assert!(!a.failed(), "n = {n} {target:?}");
+            let s = a.scratch_values().expect("handles");
+            let total_folds = params.word_vars - params.final_vars;
+            assert_eq!(s.len(), 2 + 2 * params.word_vars);
+            assert_eq!((s[0], s[1]), (coins.eta, coins.ring_alpha));
+            let folds: Vec<(BinExt, BinExt)> = (0..total_folds).map(|j| (s[2 + 2 * j], s[3 + 2 * j])).collect();
+            assert_eq!(folds, coins.folds);
+            assert!((total_folds..params.word_vars).all(|j| s[3 + 2 * j] == BinExt::ZERO));
+            let ws = a.scratch_words();
+            assert_eq!(ws.len(), 1 + params.queries);
+            if params.pow_bits > 0 {
+                assert_eq!(ws[0] & ((1u64 << params.pow_bits) - 1), 0, "the grinding word passes");
+            }
+            let mut q: Vec<usize> = ws[1..].iter().map(|&x| x as usize).collect();
+            q.sort_unstable();
+            q.dedup();
+            assert_eq!(q, coins.queries);
+            drop(a);
+
+            let mut tr = start.clone();
+            assert_eq!(verify_bound(&bound, &comm, &claims, &proof, &mut tr), Ok(()));
+            assert_eq!(tl.state(), tr.state(), "n = {n} {target:?}: the transcript ends where the Rust's does");
+            assert_eq!((tl.pending_len(), tl.squeeze_pos()), (tr.pending_len(), tr.squeeze_pos()));
+        }
+    }
+
+    /// A descriptor word the code does not take refuses the evaluation before it draws anything.
+    #[test]
+    fn compiled_coins_bound_refuse_a_descriptor_out_of_range() {
+        let params = BinPcsParams::for_target(14, BinTarget::Qrom128).expect("a plan-table shape");
+        let proof = BinPcsProof {
+            lane_evals: Vec::new(),
+            sumcheck: Vec::new(),
+            fold_terms: Vec::new(),
+            inner_roots: Vec::new(),
+            final_coeffs: Vec::new(),
+            openings: Vec::new(),
+            pow_nonce: 0,
+            canopies: Vec::new(),
+            digest_width: params.digest_width(),
+        };
+        let mut desc = params.descriptor_words();
+        desc[1] = 71;
+        assert!(!words_ok(&desc, &proof));
+        let start = BinTranscript::new(b"binpcs-lean/coins");
+        let mut t = start.clone();
+        assert!(coins_bound(&desc, &proof, &mut t).failed());
+        assert_eq!(t.state(), start.state());
+    }
+}

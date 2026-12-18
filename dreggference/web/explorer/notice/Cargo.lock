@@ -27,6 +27,7 @@ name = "dsig-binfield"
 version = "0.1.0"
 dependencies = [
  "dsig-field",
+ "lean-c-link",
 ]
 
 [[package]]

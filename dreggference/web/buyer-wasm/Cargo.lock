@@ -452,6 +452,7 @@ name = "dsig-binfield"
 version = "0.1.0"
 dependencies = [
  "dsig-field",
+ "lean-c-link",
 ]
 
 [[package]]
@@ -646,6 +647,10 @@ dependencies = [
  "cfg-if",
  "cpufeatures 0.3.1",
 ]
+
+[[package]]
+name = "lean-c-link"
+version = "0.1.0"
 
 [[package]]
 name = "libc"

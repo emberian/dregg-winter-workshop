@@ -20,6 +20,7 @@ pub mod cosnark_zoda;
 pub mod ext;
 pub mod geometric;
 pub mod gf64;
+mod lean_arena;
 pub mod merkle;
 pub mod pcs;
 pub mod pcs_plan;
