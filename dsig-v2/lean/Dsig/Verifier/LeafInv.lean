@@ -2,10 +2,11 @@ import Dsig.Verifier.WiringCRecvRecord
 import Dsig.Verifier.WordRowsCRecvRecord
 import Dsig.Verifier.ClaimBatchCRecv
 import Dsig.Verifier.LeafLay
+import Dsig.Verifier.IntMulCRecord
 
 /-! # The recorded receivers draw their challenges in order
 
-For the wiring's, the word rows' and the claim batch's recorded receivers, the draw events of
+For the wiring's, the word rows', the claim batch's and the multiplier's recorded receivers, the draw events of
 `recordedEvents` are `draw 0, draw 1, …, draw (D - 1)` in order, `D` the final token's count
 (`*_draws`): the transcript's `drawn` words are then the challenge slots' limbs challenge by
 challenge (`LeafLay.drawn_range`).
@@ -216,6 +217,62 @@ theorem claimBatch_draws (w : UInt64 → UInt64) (K : UInt64) (defer : Bool) (in
 
 end claimBatch
 
-#assert_std_axioms wiring_draws wordRows_draws claimBatch_draws
+/-! ## The multiplier -/
+
+section intMul
+
+open Dsig.Verifier.IntMulC
+
+instance instIntMul (w : UInt64 → UInt64) : IntMulC.Ops (ITree w) ITok where
+  mul := mkMul
+  add := mkAdd
+  sub := mkSub
+  zero := zeroT
+  one := oneT
+  isZero _ := false
+  frob h j := mkFrob h j.toNat
+  gpow o := .leaf (.cst 0 o 0)
+  basis t j := .leaf (.cst 1 t j)
+  eqIdx t b n i := IntMulCRecord.eqTabT ((List.range n.toNat).map fun k => t.1.s.getD (b.toNat + k) zeroT) i.toNat
+  word := w
+  push t h := ⟨{ t.1 with s := t.1.s.push h }, t.2⟩
+  get t i := t.1.s.getD i.toNat zeroT
+  len t := UInt64.ofNat t.1.s.size
+  recv := irecv
+  draw := idraw
+  assertZero t h := ⟨{ t.1 with asserts := t.1.asserts.push h }, t.2⟩
+
+theorem intMulHom (w : UInt64 → UInt64) :
+    IntMulCRecord.Hom (H₁ := ITree w) (T₁ := ITok) (H₂ := TreeOf w) (T₂ := RTok) (fun x => x) Subtype.val where
+  mul _ _ := rfl
+  add _ _ := rfl
+  sub _ _ := rfl
+  zero := rfl
+  one := rfl
+  frob _ _ := rfl
+  gpow _ := rfl
+  basis _ _ := rfl
+  eqIdx _ _ _ _ := rfl
+  word _ := rfl
+  push _ _ := rfl
+  get _ _ := rfl
+  len _ := rfl
+  recv _ _ _ := rfl
+  draw _ := rfl
+  assertZero _ _ := rfl
+
+/-- **The multiplier's recorded receiver draws its challenges in order.** -/
+theorem intMul_draws (w : UInt64 → UInt64) :
+    drawIdx (IntMulCRecord.recordedEvents w) = List.range (draws (IntMulCRecord.recordedEvents w)) := by
+  have e := IntMulCRecord.receive_hom (intMulHom w) (⟨RTok.start #[], inv_start _⟩ : ITok)
+  have h : Inv (receive (H := TreeOf w) (RTok.start #[])) := by
+    rw [← e]
+    exact (receive (H := ITree w) (⟨RTok.start #[], inv_start _⟩ : ITok)).2
+  unfold draws IntMulCRecord.recordedEvents
+  rw [h, List.length_range]
+
+end intMul
+
+#assert_std_axioms wiring_draws wordRows_draws claimBatch_draws intMul_draws
 
 end Dsig.Verifier.LeafInv
