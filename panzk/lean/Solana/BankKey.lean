@@ -542,9 +542,11 @@ def RootBank : SlabKey.Statement := fun p =>
 /-- **One tree-opened bank, on its public words.** A satisfying trace of the tree-opened circuit
 of a well-formed shape makes `RootBank` of its public words, with the trace's vectors and the
 root records of its openings. -/
-theorem open_pub {s : List PanZk.Solana.BankOpen.Change} (hs : ∀ c ∈ s, c.WF) {p : List Word}
+theorem open_pub {s : List PanZk.Solana.BankOpen.Change} (hs : ∀ c ∈ s, c.WF)
+    (hr : ∀ c ∈ s, c.read = none) {p : List Word}
     {w : Nat → Word} (h : (PanZk.Solana.BankOpen.stepCircuit s).Sat p w) : RootBank p := by
-  have st := OpenStep.stepCircuit_step s hs p w h
+  have st := OpenStep.stepCircuit_step s 0 hs (fun c hc k e => by rw [hr c hc] at e; cases e) p w h
+    Carried.good_nil
   obtain ⟨x, xl, hx⟩ := PanZk.Solana.BankOpen.stepCircuit_opens s 0 p w h
   have hi := inner_eq (c := (PanZk.Solana.BankOpen.stepCircuit s).base) rfl h.1
   have hch := childHash_eq (c := (PanZk.Solana.BankOpen.stepCircuit s).base) rfl h.1
@@ -567,18 +569,25 @@ chunks the change opens and, for a pair of one length, a word where the two diff
 abbrev OpenShape := List PanZk.Solana.BankOpen.Change
 
 /-- The check of one change of an `OpenShape`: it has a side, each image is 73 bytes to Agave's
-largest, the differing word is within the circuit's 24, and its old side is opened, not read. -/
+largest, the differing word is within the circuit's 24, and its old side is opened, not read: the
+key's circuit holds no PREV records (`stepCircuit s 0`), and `RootBank` is a statement on public
+words alone. A step that reads old sides states its `Root.Step` under a good PREV table
+(`OpenStep.stepCircuit_step`), which the seam between two slot proofs discharges. -/
 def openChangeOk (c : PanZk.Solana.BankOpen.Change) : Bool :=
   (c.old.isSome || c.new.isSome) &&
     (match c.old with | none => true | some l => decide (73 ≤ l ∧ l ≤ maxImage)) &&
     (match c.new with | none => true | some l => decide (73 ≤ l ∧ l ≤ maxImage)) &&
     decide (c.diff < 24) && c.read.isNone
 
+theorem openChangeOk_read {c : PanZk.Solana.BankOpen.Change} (h : openChangeOk c = true) : c.read = none := by
+  simp only [openChangeOk, Bool.and_eq_true, Option.isNone_iff_eq_none] at h
+  exact h.2
+
 theorem openChangeOk_wf {c : PanZk.Solana.BankOpen.Change} (h : openChangeOk c = true) : c.WF := by
   obtain ⟨o, n, op, d, r⟩ := c
   simp only [openChangeOk, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, Option.isNone_iff_eq_none] at h
   obtain ⟨⟨⟨⟨hp, ho⟩, hn⟩, hd⟩, hr⟩ := h
-  refine ⟨?_, ?_, ?_, hd, hr⟩
+  refine ⟨?_, ?_, ?_, hd, fun k e => by simp [hr] at e⟩
   · rcases hp with hp | hp
     · left; intro e; simp [show o = none from e] at hp
     · right; intro e; simp [show n = none from e] at hp
@@ -613,7 +622,7 @@ def openCanon (R : SlabKey.Rels) (hR : ArxRels R) : SlabKey.Canon R OpenShape wh
       subst hk
       simp only [openShapeOk, List.all_eq_true] at ok
       refine SlabKey.refines_of_circuit R _ ?_ _ fun p w hsat =>
-        open_pub (fun c hc => openChangeOk_wf (ok c hc)) hsat
+        open_pub (fun c hc => openChangeOk_wf (ok c hc)) (fun c hc => openChangeOk_read (ok c hc)) hsat
       intro b hb i o
       simp only [PanZk.Solana.BankOpen.stepCircuit,
         List.mem_cons, List.not_mem_nil, or_false] at hb

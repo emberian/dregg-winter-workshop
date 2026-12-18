@@ -277,7 +277,7 @@ exhibited.
 Who discharges the hypotheses: `run` through `trusted` and `fin` as in
 `received_roots_are_execution`; `parent`: the receiver, which holds the checkpoint's bank hash as
 its parent; `ok`: the receiver's evaluation (`slot-receive`, `panzk-zkvm` `solana_slot`); `cert`,
-`bank`, `hs`, `hE` as in `Solana.SlotReceipt.receive_sound` (the epoch and certificate proofs, the
+`bank`, `hs`, `hr`, `hE` as in `Solana.SlotReceipt.receive_sound` (the epoch and certificate proofs, the
 bank step's proof on its emitted key, the key's emitter, `DsigReal.Bls12381Group.endoG1`);
 `canonical`, `noCollision`, `discipline`: Alpenglow's safety premises (`AlpenglowBlock.alpenglow_safe`). -/
 theorem slot_is_execution (hE : Dsig.Bls12381.EndoG1) {sched : List (Nat × Svm.Block)} {b : Svm.SlotBank}
@@ -297,8 +297,8 @@ theorem slot_is_execution (hE : Dsig.Bls12381.EndoG1) {sched : List (Nat × Svm.
     (ok : Solana.SlotReceipt.receive rh r = some st) (parent : rh.parent = cp.bank)
     (cert : Dsig.Sidecar.Bls.Received st.payload
       (Solana.Consensus.keyTable (Solana.Votor.ranks rh.schedule) r.cert.notar.bits) st.signature)
-    {s : List PanZk.Solana.BankOpen.Change} (hs : ∀ c ∈ s, c.WF) {w : Nat → BitVec 64}
-    (bank : (PanZk.Solana.BankOpen.stepCircuit s).Sat st.pubIo w)
+    {s : List PanZk.Solana.BankOpen.Change} (hs : ∀ c ∈ s, c.WF) (hr : ∀ c ∈ s, c.read = none)
+    {w : Nat → BitVec 64} (bank : (PanZk.Solana.BankOpen.stepCircuit s).Sat st.pubIo w)
     {e : (Solana.Consensus.alpenglow Solana.AlpenglowBlock.opensTarget transition).Evidence}
     (fin : (Solana.Consensus.alpenglow Solana.AlpenglowBlock.opensTarget transition).Finalizes (rh.schedule, [])
       e st.target.slot (final b h os).hash)
@@ -310,7 +310,7 @@ theorem slot_is_execution (hE : Dsig.Bls12381.EndoG1) {sched : List (Nat × Svm.
         (∃ k : Nat, ∃ y : Solana.Root.Block, ∃ x : Block, [Solana.OpenStep.blockOf w s][k]? = some y ∧
           xs[k]? = some x ∧ Solana.Root.Relation y.delta (Solana.Root.block x).delta) ∨
         PanZk.Solana.Blake3.Collision) := by
-  obtain ⟨received, ⟨oh, x, xl, hx⟩, hc, ends, _⟩ := Solana.SlotReceipt.receive_sound hE ok cert hs bank
+  obtain ⟨received, ⟨oh, x, xl, hx⟩, hc, ends, _⟩ := Solana.SlotReceipt.receive_sound hE ok cert hs hr bank
   have o : Opens cp (Solana.Step.parentState w) := ⟨oh.trans parent, x, xl, parent ▸ hx⟩
   exact received_roots_are_execution (held := (rh.schedule, [])) run finished noFork₀ sig₀ size₀ within
     trusted canonical noCollision discipline received fin o hc ends len

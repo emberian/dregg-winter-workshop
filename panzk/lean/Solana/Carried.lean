@@ -25,8 +25,8 @@ collision or a lattice relation between root records.
 
 Who discharges what, for the emitted bank step (`PanZk.Solana.BankOpen.stepCircuit` with read
 sides):
-* that a step's after records are `Good`: the step's own soundness (`BankOpen.stepCircuit_sound`:
-  each new side's opening binds its record, and the term rows compute its coordinates);
+* that a step's after records are `Good`: the step's own soundness (`OpenStep.stepCircuit_after`:
+  each new side's opening binds its record, and its root compressions write its coordinates);
 * that each record of the step's output table is a record of its input table or one of its after
   records: the output table's windows checked equal to their source windows inside the proof
   (`dsig_slab::window::WindowCo`, `Dsig.Piop.SpanWindow`);
@@ -34,7 +34,8 @@ sides):
   which holds both tables open and checks the two regions equal at one point drawn after both
   commitments (seat `slotfold`);
 * that a read side's record is a record of the input table: the circuit's layout, where the read
-  side's rows read that record's words in place.
+  side's rows read that record's words in place (`OpenStep.read_mem`), and `OpenStep.stepCircuit_step`
+  takes the input table's goodness as its hypothesis.
 -/
 
 namespace Solana.Carried
