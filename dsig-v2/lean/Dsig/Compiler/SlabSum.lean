@@ -1,4 +1,5 @@
 import Dsig.Compiler.SlabCircuit
+import Dsig.Tactics.StdAxioms
 
 /-!
 # `Dsig.Compiler.SlabSum` — sums of products of committed bit runs, modulo `2^bits - 1`
@@ -178,6 +179,61 @@ theorem SumRow.exact {bits : Nat} {row : SumRow} {w : Nat → BitVec 64}
   have h' : prodsVal w row.prods % order bits = linsVal w row.lins % order bits := h
   rwa [Nat.mod_eq_of_lt h1, Nat.mod_eq_of_lt h2] at h'
 
+/-- **Whether a row is exact in the field of `bits` bits**: neither side can reach
+`2^bits - 1` on any witness, so `SumRow.Sat bits` is the equation over the naturals
+(`SumRow.exact_of_exactAt`). It reads only the row's shape (`SumRow.exactAt_shape`): every weight
+and bit count. A row that is not exact at the tier's width means a congruence; it is sound only
+with a completion of its own (as `Dsig.Curves.Fp25519.fieldMul`'s two rows are at 320 bits), or
+split into exact rows. -/
+def SumRow.ExactAt (bits : Nat) (row : SumRow) : Bool :=
+  decide (prodsMax row.prods < order bits) && decide (linsMax row.lins < order bits)
+
+theorem SumRow.exact_of_exactAt {bits : Nat} {row : SumRow} {w : Nat → BitVec 64}
+    (he : row.ExactAt bits = true) (h : row.Sat bits w) : prodsVal w row.prods = linsVal w row.lins := by
+  simp only [SumRow.ExactAt, Bool.and_eq_true, decide_eq_true_eq] at he
+  exact SumRow.exact he.1 he.2 h
+
+/-- `prodsMax` from the shape's `(weight, aBits, bBits)` triples. -/
+def shapeProdsMax : List (Nat × Nat × Nat) → Nat
+  | [] => 0
+  | (u, a, b) :: ts => u * ((2 ^ a - 1) * (2 ^ b - 1)) + shapeProdsMax ts
+
+/-- `linsMax` from the shape's `(weight, bits)` pairs. -/
+def shapeLinsMax : List (Nat × Nat) → Nat
+  | [] => 0
+  | (u, c) :: ts => u * (2 ^ c - 1) + shapeLinsMax ts
+
+/-- Exactness from a shape alone (`SumRow.shape`): what the Rust `SumShape` carries. -/
+def shapeExactAt (bits : Nat) (sh : List (Nat × Nat × Nat) × List (Nat × Nat)) : Bool :=
+  decide (shapeProdsMax sh.1 < order bits) && decide (shapeLinsMax sh.2 < order bits)
+
+theorem shapeProdsMax_map : ∀ ts : List ProdTerm,
+    shapeProdsMax (ts.map fun t => (t.weight, t.a.bits, t.b.bits)) = prodsMax ts
+  | [] => rfl
+  | t :: ts => by simp only [List.map_cons, shapeProdsMax, prodsMax, shapeProdsMax_map ts]
+
+theorem shapeLinsMax_map : ∀ ts : List LinTerm,
+    shapeLinsMax (ts.map fun t => (t.weight, t.run.bits)) = linsMax ts
+  | [] => rfl
+  | t :: ts => by simp only [List.map_cons, shapeLinsMax, linsMax, shapeLinsMax_map ts]
+
+/-- **Exactness is a property of the shape.** -/
+theorem SumRow.exactAt_shape (bits : Nat) (row : SumRow) : row.ExactAt bits = shapeExactAt bits row.shape := by
+  simp only [SumRow.ExactAt, shapeExactAt, SumRow.shape, shapeProdsMax_map, shapeLinsMax_map]
+
+/-! Shapes at the two widths. `64 × 64 → 128` is exact in both fields; `128 × 128 → 256` (the
+curve circuits' `widePiece`), Poly1305's `130 × 130` and every single product of `a + b ≥ 192` bits
+are exact at `320` bits and not at `192`: in an Everyday80 proof they are split into products of
+`a + b ≤ 191` bits, or carry a completion (`Dsig.Curves.Fp25519.fieldMul`'s rows are exact at
+neither width and are completed modulo `2^200` at `320`). -/
+example : shapeExactAt 192 ([(1, 64, 64)], [(1, 128)]) = true := by decide +kernel
+example : shapeExactAt 192 ([(1, 95, 96)], [(1, 191)]) = true := by decide +kernel
+example : shapeExactAt 192 ([(1, 96, 96)], [(1, 192)]) = false := by decide +kernel
+example : shapeExactAt 192 ([(1, 128, 128)], [(1, 256)]) = false := by decide +kernel
+example : shapeExactAt 320 ([(1, 128, 128)], [(1, 256)]) = true := by decide +kernel
+example : shapeExactAt 320 ([(1, 130, 130)], [(1, 260)]) = true := by decide +kernel
+example : shapeExactAt 192 ([(1, 130, 130)], [(1, 260)]) = false := by decide +kernel
+
 /-! ## A term on the other side -/
 
 /-- The weight that puts `u * run` on the left when written on the right, in the field of
@@ -318,5 +374,8 @@ def encodeSlbc4 (s : SlabCircuit) (sums : List SumRow) : ByteArray :=
   let buf := s.shoutReads.foldl encodeRead buf
   let buf := s.blocks.foldl encodeBlock buf
   sums.foldl encodeSumRow buf
+
+#assert_std_axioms SumRow.exact_of_exactAt SumRow.exactAt_shape shapeProdsMax_map shapeLinsMax_map
+  SumRow.product_sound order_pos order_lt
 
 end Dsig.Compiler.SlabSum
