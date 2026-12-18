@@ -1,4 +1,5 @@
 import RvLift.Arx.Image
+import Dsig.Compiler.SlabPlan
 
 /-!
 # A whole run as a sequence of lifted instances
@@ -7,7 +8,8 @@ A guest's run from its ELF's initial state is cut into **instances**: each is on
 (`RvLift.Arx.lift`), proved by one `ArxCo` instance of its program; a loop body (unrolled) is the
 same region for many instances in a row. Between instances the receiver knows the machine state
 only abstractly (`AState`): the pc, and for each register and each store record either a constant
-or an output word of an earlier instance (`AVal.out k q`: output `q` of instance `k`). Every byte of
+or an output word of an earlier instance (`Dsig.Compiler.SlabPlan.AVal`, the plan protocol's:
+`AVal.out k q` is output `q` of instance `k`, read in the instances' outputs `Outs`). Every byte of
 memory that no record holding an output word covers is a constant the receiver knows
 (`AState.byteC`): the ELF's image under the constant stores.
 
@@ -26,22 +28,7 @@ condition registers to `1`, output bytes to the public output) and the abstract 
 namespace RvLift.Arx
 
 open RvLift RvLift.Isa Dsig.Compiler.Arx
-
-/-- What the receiver knows about a value between instances. -/
-inductive AVal where
-  | const (c : Word)
-  /-- Output word `q` of instance `k`. -/
-  | out (k q : Nat)
-  deriving DecidableEq, Repr, Inhabited
-
-/-- The value, given every instance's output words. -/
-def AVal.eval (outs : List (List Word)) : AVal → Word
-  | .const c => c
-  | .out k q => (outs.getD k []).getD q 0
-
-def AVal.isConst : AVal → Bool
-  | .const _ => true
-  | _ => false
+open Dsig.Compiler.SlabPlan (AVal Outs)
 
 structure AState where
   pc : Word

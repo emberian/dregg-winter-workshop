@@ -15,6 +15,7 @@ instances from the plan and that the run ends at the exit call with code `0` and
 
 open RvLift RvLift.Isa RvLift.Arx RvLift.Run
 open Dsig.Compiler.Arx (Op Prog encode)
+open Dsig.Compiler.SlabPlan (AVal)
 
 /-- The register an instruction writes. -/
 def writes : Instr → Option Reg
