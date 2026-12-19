@@ -51,6 +51,11 @@ use dsig_slab::{
 };
 use panzk_zkvm::word_ivc::cycle::StepProgram;
 
+// Every large table on transparent huge pages (`dsig_field::huge_alloc`): the provers' fresh
+// tables fault once per 2 MiB (fail_lanes at 2^30 bits on persvati: a third of the page faults,
+// 5% of the proving time at 1 and 3 threads).
+dsig_field::huge_pages_allocator!();
+
 pub const STATEMENT: &[u8] = b"panzk-zkvm/checked-lanes/v1";
 pub const SEG: &str = "lanes";
 /// The multiplier's mask segment, when the lanes have multiplication rows.
@@ -508,6 +513,10 @@ pub struct Cost {
     pub mul_bytes: usize,
     pub wiring_bytes: usize,
     pub opening_bytes: usize,
+    /// The first 8 bytes of a challenge the prover's transcript draws after the opening: it has
+    /// absorbed every message, so two proofs of one statement with equal fingerprints sent the same
+    /// messages (a prover change that should not change the proof keeps it).
+    pub fingerprint: u64,
 }
 
 impl Cost {
@@ -575,6 +584,7 @@ where
     let s = Instant::now();
     let opening = sp.open(&mut t).map_err(|e| format!("open {e:?}"))?;
     cost.open = s.elapsed();
+    cost.fingerprint = u64::from_le_bytes(t.challenge_bytes32()[..8].try_into().unwrap());
     cost.lanes_bytes = bytes(&lanes);
     cost.mul_bytes = muls.as_ref().map_or(0, |m| m.byte_len());
     cost.links_bytes = links.as_ref().map_or(0, |l| l.byte_len());
@@ -746,6 +756,7 @@ where
     let s = Instant::now();
     let opening = zp.open_uniform(&mut t).map_err(|e| format!("open {e:?}"))?;
     cost.open = s.elapsed();
+    cost.fingerprint = u64::from_le_bytes(t.challenge_bytes32()[..8].try_into().unwrap());
     cost.lanes_bytes = hidden_bytes(&lanes);
     cost.mul_bytes = muls.as_ref().map_or(0, hidden_bytes);
     cost.links_bytes = links.as_ref().map_or(0, hidden_bytes);
@@ -831,7 +842,12 @@ pub fn lanes_cost(
         let wired = wiring(n);
         let mut best: Option<Cost> = None;
         let mut all = vec![];
-        for _ in 0..reps {
+        for rep in 0..reps {
+            // With `DSIG_PAR_TRACE=1` the thread pool's calls of the last repetition (its proof and
+            // verification) are printed by call site after its line.
+            if rep + 1 == reps {
+                dsig_field::par::trace_reset();
+            }
             let c = prove_in(tpl, form, mode, &l, words.clone(), None, wired.as_ref()).unwrap();
             all.push(c.prove().as_secs_f64() * 1e3);
             if best.is_none_or(|b| c.prove() < b.prove()) {
@@ -842,7 +858,7 @@ pub fn lanes_cost(
         let ms = |d: Duration| d.as_secs_f64() * 1e3;
         let peak = peak_rss_kib().map_or("n/a".into(), |k| format!("{:.1} MiB", k as f64 / 1024.0));
         eprintln!(
-            "LANES template={label} form={form:?} mode={mode:?} target={target:?} threads={threads} n={n} committed_bits=2^{} prove_ms={:.3} commit_ms={:.3} lanes_ms={:.3} mul_ms={:.3} links_ms={:.3} wiring_ms={:.3} open_ms={:.3} verify_ms={:.3} verify_links_ms={:.3} bytes={} (lanes {} mul {} links {} wiring {} opening {}) solve_ms={:.3} fill_ms={:.3} peak_rss={peak} reps_ms={all:.3?} us_per_lane={:.3}",
+            "LANES template={label} form={form:?} mode={mode:?} target={target:?} threads={threads} n={n} committed_bits=2^{} prove_ms={:.3} commit_ms={:.3} lanes_ms={:.3} mul_ms={:.3} links_ms={:.3} wiring_ms={:.3} open_ms={:.3} verify_ms={:.3} verify_links_ms={:.3} bytes={} (lanes {} mul {} links {} wiring {} opening {}) solve_ms={:.3} fill_ms={:.3} peak_rss={peak} reps_ms={all:.3?} us_per_lane={:.3} fingerprint={:016x}",
             layout.bit_vars(),
             ms(b.prove()),
             ms(b.commit),
@@ -862,6 +878,10 @@ pub fn lanes_cost(
             ms(solve),
             ms(fill),
             ms(b.prove()) * 1e3 / n as f64,
+            b.fingerprint,
         );
+        if let Some(calls) = dsig_field::par::trace_summary() {
+            eprintln!("{calls}");
+        }
     }
 }
