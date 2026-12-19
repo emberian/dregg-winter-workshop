@@ -1102,3 +1102,41 @@ fn shared_segment_batches_roundtrip_and_keep_all_terminals() {
     wrong[host_word(&f, 1, 0, 2)] ^= 1;
     assert!(check(&f, wrong).is_err());
 }
+
+/// The claim batch of a one-lane host's gathers read from its words ([`prove_lane_gathers_in`])
+/// sends what the batch over its bits' table sends ([`PointerLinkCo::prove_batch_in`]): the same
+/// rounds, final value and claim, and the transcripts agree afterwards; for a segment of one word
+/// and one of 64, gathers of one to forty terms (several on one word), the `en` gather's point
+/// `0` and drawn points.
+fn lane_gathers_match_the_bits_batch_at<E: ChallengeField>() {
+    let layout = Layout::new(&[("pad", 7), ("host", 12), ("small", 6)]).unwrap();
+    let mut rng = XofRng::from_seed([0x51; 32]);
+    let words: Vec<u64> = (0..layout.words()).map(|_| rng.next_u64()).collect();
+    let table = Bits { layout: &layout, words: &words };
+    let mut t = BinTranscript::new(b"lane-gathers");
+    for name in ["host", "small"] {
+        let seg = layout.id(name).unwrap();
+        let vars = layout.segment(seg).vars;
+        for terms in [1usize, 3, 40] {
+            let claims: Vec<(Gather<E>, E)> = (0..3)
+                .map(|i| {
+                    let low = if i == 0 { vec![E::ZERO; BIT_VARS] } else { t.challenge_fields(BIT_VARS) };
+                    let terms = (0..terms).map(|_| (t.challenge_field(), rng.next_u64() as usize & ((1 << (vars - BIT_VARS)) - 1))).collect();
+                    (Gather { low, terms }, t.challenge_field())
+                })
+                .collect();
+            let g = SegClaims { seg, vars, lo: vars, shared: Vec::new(), claims };
+            let (mut a, mut b) = (t.clone(), t.clone());
+            let bits = PointerLinkCo::prove_batch_in(&table, &g, None, &mut Tx::plain(&mut a));
+            let lanes = prove_lane_gathers_in(&table, &g, &mut Tx::plain(&mut b));
+            assert_eq!(lanes, bits, "{name} {terms} terms");
+            assert_eq!(a.challenge_field::<E>(), b.challenge_field::<E>(), "{name} {terms} terms");
+        }
+    }
+}
+
+#[test]
+fn lane_gathers_match_the_bits_batch() {
+    lane_gathers_match_the_bits_batch_at::<BinExt>();
+    lane_gathers_match_the_bits_batch_at::<dsig_binfield::BinExt192>();
+}

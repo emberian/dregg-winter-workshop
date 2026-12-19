@@ -1441,6 +1441,105 @@ fn part_values<E: ChallengeField>(p: &TargetPart, lanes: &[E], eq_b: &[E]) -> Ve
         .collect()
 }
 
+/// [`PointerLinkCo::prove_batch_in`] for the gathers of a host of one lane (no shared block, the
+/// free variables a word's 6 bits then the word): the same messages, read from the host's words
+/// with no table of its bits. Claim `i` weighs bit `b` of word `q` by `beta^i eq(low_i, b) W_i(q)`,
+/// `W_i(q)` the sum of its terms' coefficients at `q`. In the six bit rounds, with `r` the bound
+/// bits, round `j`'s `h(0)` is `sum_i beta^i eq(low_i<j, r) (1 + low_ij) A_i(0)` and its leading
+/// coefficient `sum_i beta^i eq(low_i<j, r) (A_i(0) + A_i(1))` (`eq(l, 0) + eq(l, 1) = 1`), where
+/// `A_i(X) = sum_q W_i(q) sum_{z, b'} eq(r, z) eq(low_i>j, b') bit_(z, X, b')(q)`: per word a claim
+/// reads, one byte-table read ([`WordBitMap`]) per `X`. The weights and the segment are then
+/// tables over the words (`2^-6` of the bits), `W(q) = sum_i beta^i eq(low_i, r) W_i(q)` and
+/// `m(q) = sum_b eq(r, b) bit_b(q)`, and the rounds go on as [`pair_products_c02`] passes.
+pub(crate) fn prove_lane_gathers_in<E: ChallengeField>(
+    table: &Bits<'_>,
+    g: &SegClaims<E, Gather<E>, E>,
+    tx: &mut Tx<'_, E>,
+) -> (ClaimBatchProof<E>, Claim<E>) {
+    debug_assert!(g.shared.is_empty() && g.lo == g.vars && g.vars >= BIT_VARS);
+    let words = table.segment(g.seg);
+    let beta = tx.draw_challenge();
+    let free = g.free_vars();
+    let mut claim = g.target(beta);
+    let mut rounds = Vec::with_capacity(free);
+    let mut x: Vec<E> = Vec::with_capacity(free);
+    // Per claim: `beta^i`, its bit point and the words it reads with their summed coefficients.
+    let mut scale = E::ONE;
+    let mut reads: Vec<(E, &[E], Vec<(usize, E)>)> = Vec::with_capacity(g.claims.len());
+    for (l, _) in &g.claims {
+        debug_assert_eq!(l.low.len(), BIT_VARS);
+        let mut at: Vec<(usize, E)> = l.terms.iter().map(|&(c, q)| (q, c)).collect();
+        at.sort_unstable_by_key(|&(q, _)| q);
+        at.dedup_by(|later, kept| {
+            let same = later.0 == kept.0;
+            if same {
+                kept.1 ^= later.1;
+            }
+            same
+        });
+        reads.push((scale, &l.low, at));
+        scale *= beta;
+    }
+    for j in 0..BIT_VARS {
+        let eq_r = eq_table(&x[..j]);
+        let (mut h0, mut c2) = (E::ZERO, E::ZERO);
+        for (s, low, at) in &reads {
+            let eq_hi = eq_table(&low[j + 1..]);
+            let (mut u0, mut u1) = ([E::ZERO; 64], [E::ZERO; 64]);
+            for (hi, &eh) in eq_hi.iter().enumerate() {
+                for (z, &ez) in eq_r.iter().enumerate() {
+                    let at_bit = z | (hi << (j + 1));
+                    u0[at_bit] = ez * eh;
+                    u1[at_bit | (1 << j)] = ez * eh;
+                }
+            }
+            let (l0, l1) = (WordBitMap::new(&u0), WordBitMap::new(&u1));
+            let (mut a0, mut a1) = (E::ZERO, E::ZERO);
+            for &(q, c) in at {
+                a0 ^= c * l0.eval(words[q]);
+                a1 ^= c * l1.eval(words[q]);
+            }
+            let pre = *s * eq_eval(&low[..j], &x[..j]);
+            h0 ^= pre * (E::ONE ^ low[j]) * a0;
+            c2 ^= pre * (a0 ^ a1);
+        }
+        let sent = tx.send(LABEL_BATCH, &[h0, at_node2_claim(claim, h0, c2)]);
+        let r = tx.draw_challenge();
+        rounds.push(sent);
+        x.push(r);
+        claim = h0 ^ (r * ((claim ^ c2) ^ (r * c2)));
+    }
+    let n = 1usize << (free - BIT_VARS);
+    let mut w = vec![E::ZERO; n];
+    for (s, low, at) in &reads {
+        let f = *s * eq_eval(low, &x);
+        for &(q, c) in at {
+            w[q] ^= f * c;
+        }
+    }
+    let eq_bits = eq_table(&x);
+    let lut = WordBitMap::new(&core::array::from_fn(|b| eq_bits[b]));
+    let mut m: Vec<E> = Vec::with_capacity(n);
+    let mut eights = words[..n].chunks_exact(8);
+    for c in &mut eights {
+        m.extend(lut.eval8(c.try_into().expect("eight words")));
+    }
+    m.extend(eights.remainder().iter().map(|&q| lut.eval(q)));
+    for _ in BIT_VARS..free {
+        let [h0, c2] = pair_products_c02(&w, &m);
+        let sent = tx.send(LABEL_BATCH, &[h0, at_node2_claim(claim, h0, c2)]);
+        let r = tx.draw_challenge();
+        rounds.push(sent);
+        x.push(r);
+        claim = h0 ^ (r * ((claim ^ c2) ^ (r * c2)));
+        w = fold(&w, r);
+        m = fold(&m, r);
+    }
+    let value = tx.send(LABEL_BATCH_FINAL, &[m[0]])[0];
+    let claim_out = (table.layout.lift(g.seg, &g.point(&x)), m[0]);
+    (ClaimBatchProof { rounds, value }, claim_out)
+}
+
 impl PointerLinkCo {
     /// Chunk widths of a `w`-bit pointer packed in 64 bits: the fewest chunks with
     /// `sum 2^w_i <= 64`, as even as possible, widest first. `w` in `1..=32`.
@@ -2174,10 +2273,14 @@ impl<E: ChallengeField> Coprocessor<E> for PointerLinkCo<E> {
                 tx,
             );
             // Recover per-coordinate finals directly from `m_host` (which `host_batch` reuses!),
-            // avoiding `nc` full row tables and their `fold` passes.
+            // avoiding `nc` full row tables and their `fold` passes. A host of one lane has no
+            // `m_host`: its coordinates are its words compressed, and its claim batch reads the
+            // words ([`prove_lane_gathers_in`]).
             let (pi, rho) = point.split_at(h.port_vars());
             let eq_pi = eq_table(pi);
-            let m_host = fold_shared(table.segment(h.seg), h.lane_vars + h.stride_vars, h.stride_vars, rho);
+            let one_lane = h.lane_vars == 0 && !self.shared_batches;
+            let host = table.segment(h.seg);
+            let m_host = if one_lane { Vec::new() } else { fold_shared(host, h.lane_vars + h.stride_vars, h.stride_vars, rho) };
             let mut coords_vals = vec![E::ZERO; nc];
             for (p_idx, port) in h.ports.iter().enumerate() {
                 let ep = eq_pi[p_idx];
@@ -2185,8 +2288,12 @@ impl<E: ChallengeField> Coprocessor<E> for PointerLinkCo<E> {
                     continue;
                 }
                 for (c, w_idx) in port.coord_words().enumerate() {
-                    let base = w_idx << BIT_VARS;
-                    coords_vals[c] ^= ep * dot(&eq_b, &m_host[base..base + 64]);
+                    coords_vals[c] ^= ep * if one_lane {
+                        compress(&eq_b, host[w_idx])
+                    } else {
+                        let base = w_idx << BIT_VARS;
+                        dot(&eq_b, &m_host[base..base + 64])
+                    };
                 }
             }
             debug_assert_eq!(
@@ -2208,7 +2315,11 @@ impl<E: ChallengeField> Coprocessor<E> for PointerLinkCo<E> {
                 let empty = ClaimBatchProof { rounds: Vec::new(), value: E::ZERO };
                 (empty.clone(), empty)
             } else {
-                let (host_batch, hc) = Self::prove_batch_in(table, &host_g, Some(m_host), tx);
+                let (host_batch, hc) = if one_lane {
+                    prove_lane_gathers_in(table, &host_g, tx)
+                } else {
+                    Self::prove_batch_in(table, &host_g, Some(m_host), tx)
+                };
                 let (ptr_batch, pc) = Self::prove_batch_in(table, &ptr_g, None, tx);
                 claims.extend([hc, pc]);
                 (host_batch, ptr_batch)
