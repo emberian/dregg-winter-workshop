@@ -114,7 +114,7 @@ def run (dir : System.FilePath) (tx : Nat) (out : Option String) : IO UInt32 := 
   for fr in frames do
     let some _ := keys[fr.frame]? | continue
     let some c0 := fr.runs[0]? | continue
-    let (n, why) := accCheck frames keys fr c0
+    let (n, why) := accCheck c0 (linkedAcc frames keys fr c0)
     if let some w := why then
       accBad := accBad + 1
       allOk := false
@@ -139,15 +139,25 @@ def run (dir : System.FilePath) (tx : Nat) (out : Option String) : IO UInt32 := 
   return if allOk then 0 else 1
 
 
+/-- Add one to a tally. -/
+def bump (m : Std.HashMap String Nat) (s : String) : Std.HashMap String Nat := m.insert s (m.getD s 0 + 1)
+
 /-- `emit-evm-tx --checks <dir>`: for every transaction of the recorded block, every frame that runs
 code: its meter from its entry gauge with its run's gas words against Jaune's gas (`gasCheck`), its
-accesses replayed on the view of its entry world (`accCheck`), and the root's linked result against
-Jaune's run. No witness is solved. One line per transaction that runs code, then the totals. -/
+accesses replayed on the view of its entry world (`accCheck`), the nodes of its path at which
+`Tree.Linked` is `False` by definition (`falseKinds`), the other clauses of `Tree.Linked` that do not
+hold along its linked run (`linkedWhy`), the view its accesses replay to against the world Jaune's
+run leaves where it finishes (`viewCheck`), and the root's linked result against Jaune's run. A frame
+is covered when none of these fails. No witness is solved. One line per transaction that runs code,
+then the totals and the tallies by kind and by clause (each frame counted once per kind or clause). -/
 def checkBlock (dir : System.FilePath) : IO UInt32 := do
   let r ← load dir
   let state ← liftE "pre-state" (preState r)
   let feats := features r.fork
   let tot ← IO.mkRef ((0, 0, 0, 0, 0, 0) : Nat × Nat × Nat × Nat × Nat × Nat)
+  let kinds ← IO.mkRef ({} : Std.HashMap String Nat)
+  let clauses ← IO.mkRef ({} : Std.HashMap String Nat)
+  let cover ← IO.mkRef ((0, 0, 0, 0, 0) : Nat × Nat × Nat × Nat × Nat)
   let _ ← replay r state (fun _ ev => modify (·.note ev)) (fun _ => ({} : Acc))
     fun (t : TxRun) (acc : Acc) => do
       let frames := acc.frames
@@ -162,18 +172,39 @@ def checkBlock (dir : System.FilePath) : IO UInt32 := do
           if s1 - s0 > 2000 then IO.eprintln s!"tx {t.index} frame {fr.frame}: key {s1 - s0} ms"
       let mut gasBad := 0
       let mut accBad := 0
+      let mut falseN := 0
+      let mut clauseN := 0
+      let mut viewN := 0
+      let mut covered := 0
       let mut why : List String := []
       for fr in frames do
         let some k := keys[fr.frame]? | continue
         let some c0 := fr.runs[0]? | continue
         let s0 ← IO.monoMsNow
-        if let some w := gasCheck fr k then
+        let gw := gasCheck fr k
+        if let some w := gw then
           gasBad := gasBad + 1
           why := s!"frame {fr.frame} gas: {w}" :: why
         let s1 ← IO.monoMsNow
-        if let (_, some w) := accCheck frames keys fr c0 then
+        let ev := evalFrame frames keys fr c0
+        let aw := (accCheck c0 (ev.map (·.acc))).2
+        if let some w := aw then
           accBad := accBad + 1
           why := s!"frame {fr.frame} accesses: {w}" :: why
+        let fk := (k.plan.map fun p => falseKinds p.path).getD []
+        if !fk.isEmpty then
+          falseN := falseN + 1
+          kinds.modify fun m => fk.eraseDups.foldl bump m
+        let own := ((ev.map (·.why)).getD ["no statement"]).filter fun s => !(fk.contains s)
+        if !own.isEmpty then
+          clauseN := clauseN + 1
+          clauses.modify fun m => own.eraseDups.foldl bump m
+          why := s!"frame {fr.frame} links: {own.eraseDups}" :: why
+        let vw := ev.bind fun l => viewCheck c0.state l.acc (realFrom fr c0)
+        if let some w := vw then
+          viewN := viewN + 1
+          why := s!"frame {fr.frame} view: {w}" :: why
+        if gw.isNone && aw.isNone && fk.isEmpty && own.isEmpty && vw.isNone then covered := covered + 1
         let s2 ← IO.monoMsNow
         if s2 - s0 > 2000 then IO.eprintln s!"tx {t.index} frame {fr.frame}: meter {s1 - s0} ms, accesses {s2 - s1} ms"
       let rootEq := match frames[0]?, (frames[0]?.bind (·.runs[0]?)) with
@@ -182,14 +213,23 @@ def checkBlock (dir : System.FilePath) : IO UInt32 := do
           lk == resKey (realFrom top r0) && lk != "off"
         | _, _ => false
       IO.println s!"tx {t.index}: {keys.size} code frames, meter differs {gasBad}, accesses fail {accBad}, \
-        linked root {if rootEq then "equal" else "DIFFERENT"} ({(← IO.monoMsNow) - t0} ms)"
+        Linked False by definition {falseN}, other link clauses fail {clauseN}, view differs {viewN}, \
+        covered {covered}, linked root {if rootEq then "equal" else "DIFFERENT"} ({(← IO.monoMsNow) - t0} ms)"
       for w in why.reverse.take 4 do IO.println s!"  {w}"
       (← IO.getStdout).flush
       tot.modify fun (a, b, c, d, e, f) =>
         (a + 1, b + keys.size, c + gasBad, d + accBad, e + (if rootEq then 1 else 0), f)
+      cover.modify fun (a, b, c, d, e) =>
+        (a + falseN, b + clauseN, c + viewN, d + covered, e + (if covered == keys.size && rootEq then 1 else 0))
   let (ntx, nfr, gb, ab, eq, _) ← tot.get
+  let (fN, cN, vN, cov, txCov) ← cover.get
   IO.println s!"block {r.number}: {ntx} transactions that run code, {nfr} code frames; meter differs on {gb}, \
     accesses fail on {ab}; linked root equals Jaune's run on {eq} of {ntx}"
+  IO.println s!"block {r.number} links: Linked False by definition on {fN} frames, other link clauses fail on {cN}, \
+    replayed view differs from Jaune's on {vN}; frames covered {cov} of {nfr}; transactions whose every frame is \
+    covered and whose root equals Jaune's {txCov} of {ntx}"
+  for (s, n) in (← kinds.get).toList do IO.println s!"  frames with a {s} node: {n}"
+  for (s, n) in (← clauses.get).toList do IO.println s!"  frames failing clause {s}: {n}"
   return if gb == 0 && ab == 0 && eq == ntx then 0 else 1
 
 end Dreggference.Evm.TxEmit
