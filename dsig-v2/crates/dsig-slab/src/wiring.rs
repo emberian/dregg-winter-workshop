@@ -85,6 +85,72 @@ pub struct FixedWordSlice {
     pub values: Vec<u64>,
 }
 
+/// A family of port copies (Lean `Dsig.Verifier.StructSum.Fam`): for every instance `i < n` and
+/// port `p < ports.len()`, the `w` bits from [`Self::src`]`(i, p) = (off_p + i stride_p) 2^gs`
+/// equal the `w` bits from [`Self::dst`]`(i, p) = (d0 + i 2^pq + p) 2^gd`: a coprocessor's ports,
+/// read off its witness words at `ports[p] = (off_p, stride_p)` (in units of `2^gs` bits) and
+/// placed at consecutive units of its instances' slots (`2^pq` units of `2^gd` bits a slot).
+/// Its constraints are numbered by `(instance, port)`: port `p` of instance `i` is record
+/// `p + 2^pv i` of the family's block (`pv = ceil log2 ports.len()`), its bits the record's six
+/// low index variables (`StructSum.fam_after`), so the receiver sums a family in closed form.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CopyFamily {
+    pub n: usize,
+    pub w: usize,
+    pub gs: usize,
+    pub gd: usize,
+    pub ports: Vec<(usize, usize)>,
+    pub d0: usize,
+    pub pq: usize,
+}
+
+impl CopyFamily {
+    /// The first bit instance `i`'s port `p` copies from.
+    pub fn src(&self, i: usize, p: usize) -> usize {
+        let (off, stride) = self.ports[p];
+        (off + i * stride) << self.gs
+    }
+
+    /// The first bit it copies to.
+    pub fn dst(&self, i: usize, p: usize) -> usize {
+        (self.d0 + (i << self.pq) + p) << self.gd
+    }
+
+    /// `pv`: the record index's port variables.
+    pub fn port_vars(&self) -> usize {
+        ceil_log2(self.ports.len())
+    }
+
+    /// One past the last record index used (`(n - 1) 2^pv + ports.len()`; records of absent
+    /// ports, `p >= ports.len()`, hold no constraint).
+    fn records(&self) -> usize {
+        if self.n == 0 || self.ports.is_empty() { 0 } else { ((self.n - 1) << self.port_vars()) + self.ports.len() }
+    }
+
+    /// Whether the family's runs are inside the table (`size` bits) and its arithmetic does not
+    /// overflow: at least one instance, port and bit, at most 64 bits a run.
+    fn in_bounds(&self, size: usize) -> bool {
+        if self.n == 0 || self.ports.is_empty() || self.w == 0 || self.w > 64 || self.gs >= 64 || self.gd >= 64 || self.pq >= 64 {
+            return false;
+        }
+        let last = self.n - 1;
+        let end = |unit: Option<usize>, g: usize| unit.and_then(|u| u.checked_mul(1usize.checked_shl(g as u32)?)).and_then(|b| b.checked_add(self.w));
+        let src_ok = self.ports.iter().all(|&(off, stride)| {
+            end(last.checked_mul(stride).and_then(|x| x.checked_add(off)), self.gs).is_some_and(|e| e <= size)
+        });
+        let dst_unit = last.checked_mul(1usize.checked_shl(self.pq as u32).unwrap_or(0)).and_then(|x| x.checked_add(self.d0)).and_then(|x| x.checked_add(self.ports.len() - 1));
+        src_ok && end(dst_unit, self.gd).is_some_and(|e| e <= size)
+    }
+}
+
+/// A family's words in [`Wiring::bind_explicit`]'s and [`Wiring::transparent_shape`]'s order:
+/// `n w gs gd d0 pq P`, then each port's `off stride`.
+fn family_words(f: &CopyFamily) -> Vec<u64> {
+    let mut out = [f.n, f.w, f.gs, f.gd, f.d0, f.pq, f.ports.len()].map(|v| v as u64).to_vec();
+    out.extend(f.ports.iter().flat_map(|&(off, stride)| [off as u64, stride as u64]));
+    out
+}
+
 /// Copy and constant constraints on table positions.
 ///
 /// Individual bit constraints live in `equal` and `fixed`; 64-bit word copies/constants, short bit
@@ -108,6 +174,8 @@ pub struct Wiring {
     pub strided_zeros: Vec<StridedZero>,
     /// Compact strided 64-bit constant word slices.
     pub fixed_word_slices: Vec<FixedWordSlice>,
+    /// Port-copy families, each summed by the receiver in closed form.
+    pub families: Vec<CopyFamily>,
 }
 
 /// One touched block's share of the wiring sum and its sumcheck.
@@ -803,6 +871,7 @@ enum BlockKind {
     StridedCopy(usize),
     StridedZero(usize),
     FixedWordSlice(usize),
+    Family(usize),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -846,6 +915,7 @@ impl Wiring {
             && self.strided_copies.is_empty()
             && self.strided_zeros.is_empty()
             && self.fixed_word_slices.is_empty()
+            && self.families.is_empty()
     }
 
     /// Build aligned power-of-2 sub-cube placements (largest-first) for compact mode. Prover code:
@@ -898,6 +968,13 @@ impl Wiring {
                 let kv = ceil_log2(fs.values.len());
                 let vars = 6usize.checked_add(kv).ok_or(WiringError::Position)?;
                 items.push((BlockKind::FixedWordSlice(idx), 6, kv, vars));
+            }
+        }
+        for (idx, f) in self.families.iter().enumerate() {
+            if f.records() > 0 && f.w > 0 {
+                let kv = f.port_vars().checked_add(ceil_log2(f.n)).ok_or(WiringError::Position)?;
+                let vars = 6usize.checked_add(kv).ok_or(WiringError::Position)?;
+                items.push((BlockKind::Family(idx), 6, kv, vars));
             }
         }
         // Largest-first guarantees `cursor` is aligned to `1 << vars`.
@@ -1127,6 +1204,19 @@ impl Wiring {
                 }
             }
         }
+        for f in &self.families {
+            if !f.in_bounds(size) {
+                return false;
+            }
+            for i in 0..f.n {
+                for p in 0..f.ports.len() {
+                    let (sp, dp) = (f.src(i, p), f.dst(i, p));
+                    if (0..f.w).any(|b| table.bit(sp + b) != table.bit(dp + b)) {
+                        return false;
+                    }
+                }
+            }
+        }
         true
     }
 
@@ -1171,6 +1261,12 @@ impl Wiring {
         }
         for fs in &self.fixed_word_slices {
             mark_progression(cover, &mut t, fs.start_bit, fs.stride_words << 6, fs.values.len(), 64);
+        }
+        for f in &self.families {
+            for p in 0..f.ports.len() {
+                mark_progression(cover, &mut t, f.src(0, p), f.ports[p].1 << f.gs, f.n, f.w);
+                mark_progression(cover, &mut t, f.dst(0, p), 1usize << (f.pq + f.gd), f.n, f.w);
+            }
         }
         t
     }
@@ -1225,6 +1321,9 @@ impl Wiring {
                 return Err(WiringError::Position);
             }
         }
+        if self.families.iter().any(|f| !f.in_bounds(size)) {
+            return Err(WiringError::Position);
+        }
         for fs in &self.fixed_word_slices {
             if (fs.start_bit & 63) != 0 {
                 return Err(WiringError::Position);
@@ -1263,7 +1362,7 @@ impl Wiring {
             self.subword_copies.len(),
             self.subword_fixed.len(),
         ];
-        let descriptors = self.strided_copies.len() + self.strided_zeros.len() + self.fixed_word_slices.len();
+        let descriptors = self.strided_copies.len() + self.strided_zeros.len() + self.fixed_word_slices.len() + self.families.len();
         if !(6..=64).contains(&bit_vars) || lists.iter().any(|&n| n as u64 >= 1 << 32) || descriptors >= 1 << 16 {
             return Err(WiringError::Shape);
         }
@@ -1404,6 +1503,16 @@ impl Wiring {
                 bytes.extend_from_slice(&v.to_le_bytes());
             }
         }
+        // The families after the nine lists, led by their nonzero count, so a wiring without
+        // families binds the bytes it bound before they existed.
+        if !self.families.is_empty() {
+            bytes.extend_from_slice(&(self.families.len() as u64).to_le_bytes());
+            for f in &self.families {
+                for v in family_words(f) {
+                    bytes.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+        }
         h.absorb_header(LABEL_COMPACT, &bytes);
     }
 
@@ -1460,6 +1569,7 @@ impl Wiring {
             BlockKind::StridedCopy(idx) => self.strided_copies[idx].count,
             BlockKind::StridedZero(idx) => self.strided_zeros[idx].count,
             BlockKind::FixedWordSlice(idx) => self.fixed_word_slices[idx].values.len(),
+            BlockKind::Family(idx) => self.families[idx].records(),
         }
     }
 
@@ -1598,6 +1708,20 @@ impl Wiring {
                 let w0 = fs.start_bit >> 6;
                 for k in ks.start..ks.end.min(fs.values.len()) {
                     target.run((w0 + k * fs.stride_words) << 6, 64, coef(k), eq6);
+                }
+            }
+            BlockKind::Family(idx) => {
+                let f = &self.families[idx];
+                let eq6 = eq_r6.expect("six challenges");
+                let pv = f.port_vars();
+                for k in ks.start..ks.end.min(f.records()) {
+                    let (i, p) = (k >> pv, k & ((1 << pv) - 1));
+                    if p >= f.ports.len() {
+                        continue;
+                    }
+                    let e = coef(k);
+                    send_run(target, f.src(i, p), f.w, e, eq6);
+                    send_run(target, f.dst(i, p), f.w, e, eq6);
                 }
             }
         }
@@ -1837,6 +1961,10 @@ impl Wiring {
         for fs in &self.fixed_word_slices {
             out.extend([fs.start_bit as u64, fs.stride_words as u64, fs.values.len() as u64]);
             out.extend(&fs.values);
+        }
+        if !self.families.is_empty() {
+            out.push(self.families.len() as u64);
+            out.extend(self.families.iter().flat_map(family_words));
         }
         out
     }
@@ -2789,6 +2917,66 @@ mod compact_wiring_tests {
 
         assert!(w.holds(&Bits { layout: &layout, words: &words }));
         (layout, w, words, tamper_bits)
+    }
+
+    /// A family's weights, numbered `(instance, port)` (`StructSum.fam_after`'s layout), give
+    /// `sum_x W(x) m(x) = 0` exactly when every copy holds: on a satisfying table, and not after
+    /// one copied bit is flipped on either side, in a broadcast port (stride 0) or a strided one,
+    /// for 32- and 64-bit units and a port count that is not a power of two.
+    #[test]
+    fn family_weights_vanish_exactly_on_satisfying_tables() {
+        let layout = Layout::new(&[("words", 14), ("slots", 14)]).unwrap();
+        let (sw, ss) = (layout.word_range(layout.id("words").unwrap()), layout.word_range(layout.id("slots").unwrap()));
+        let mut rng = XofRng::from_seed([0x5f; 32]);
+        let mut words: Vec<u64> = (0..layout.words()).map(|_| rng.next_u64()).collect();
+        // 5 instances of 3 input ports read as the low 32 bits of witness words (a broadcast
+        // word, a stride-16 word, a stride-1 word) into 32-bit units of 8-unit slots, and 6
+        // instances of 2 ports of 64 bits at word stride 4 into 64-bit units of 4-unit slots.
+        let fams = [
+            CopyFamily { n: 5, w: 32, gs: 6, gd: 5, ports: vec![(sw.start + 3, 0), (sw.start + 40, 16), (sw.start + 200, 1)], d0: (ss.start << 1) + 16, pq: 3 },
+            CopyFamily { n: 6, w: 64, gs: 6, gd: 6, ports: vec![(sw.start + 100, 4), (sw.start + 101, 4)], d0: ss.start + 64, pq: 2 },
+        ];
+        let set = |words: &mut [u64], pos: usize, bit: bool| {
+            if bit { words[pos >> 6] |= 1 << (pos & 63) } else { words[pos >> 6] &= !(1 << (pos & 63)) }
+        };
+        let get = |words: &[u64], pos: usize| (words[pos >> 6] >> (pos & 63)) & 1 == 1;
+        for f in &fams {
+            for i in 0..f.n {
+                for p in 0..f.ports.len() {
+                    for b in 0..f.w {
+                        let v = get(&words, f.src(i, p) + b);
+                        set(&mut words, f.dst(i, p) + b, v);
+                    }
+                }
+            }
+        }
+        let w = Wiring { families: fams.to_vec(), ..Wiring::default() };
+        assert!(w.validate_bounds(&layout).is_ok());
+        let total = |w: &Wiring, words: &[u64]| {
+            let ch = w.weights_for(BinTranscript::new(b"family-weights").challenge_exts(w.place_compact_blocks().unwrap().1)).unwrap();
+            let mut s = BinExt::ZERO;
+            w.for_each_weight(&ch, |pos, e| {
+                if get(words, pos) {
+                    s ^= e;
+                }
+            });
+            s
+        };
+        assert!(w.holds(&Bits { layout: &layout, words: &words }));
+        assert_eq!(total(&w, &words), BinExt::ZERO);
+        let flips = [fams[0].src(0, 0) + 31, fams[0].dst(4, 1) + 7, fams[0].dst(2, 2), fams[1].src(5, 1) + 63, fams[1].dst(3, 0) + 40];
+        for pos in flips {
+            let mut bad = words.clone();
+            let v = get(&bad, pos);
+            set(&mut bad, pos, !v);
+            assert!(!w.holds(&Bits { layout: &layout, words: &bad }), "flip at {pos}");
+            assert_ne!(total(&w, &bad), BinExt::ZERO, "flip at {pos}");
+        }
+        // The placement: each family a block of 6 + pv + iv variables.
+        let (placed, mu) = w.place_compact_blocks().unwrap();
+        let vars: Vec<usize> = placed.iter().map(|b| b.4).collect();
+        assert_eq!(vars, vec![6 + 2 + 3, 6 + 1 + 3]);
+        assert_eq!(mu, 12);
     }
 
     #[test]
