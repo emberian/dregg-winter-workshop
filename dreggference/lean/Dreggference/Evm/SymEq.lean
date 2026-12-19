@@ -13,10 +13,13 @@ definition compiled after this module use them wherever it decides such an equal
 cut data in `Seg.planTree`, the duplicates `Seg.pubWords` drops); the kernel and every proof are
 unchanged, since both decide one proposition.
 
-`Mem.byteFast` is `Mem.byte` with a write's extent read off its byte string's static size
-(`Data.size`, `Data.length_bytes`) instead of its evaluated bytes, so a read passes over the writes
-that do not cover it without evaluating their bytes; `csimp` makes it the compiled `Mem.byte` of
-every later definition (`memWord`, the published memory records, the receiver's memory checks).
+`Expr.evalF`, `Data.bytesF`, `Store.evalF`, `Mem.byteF` are the evaluators with a write's extent
+read off its byte string's static size (`Data.size`, `Data.length_bytes`) instead of its evaluated
+bytes, so a read passes over the writes that do not cover it without evaluating their bytes, and a
+memory read's base evaluated once for its bytes; they call each other, so the fast read holds
+inside an expression's memory words too (`.word (.mem ..)`, which `Mem.byte` alone, called from
+`Data.bytes` compiled in `Sym`, did not). `csimp` makes them the compiled evaluators of every later
+definition (`Tree.run`, the published words, the receiver's checks).
 -/
 
 namespace Dreggference.Evm.Sym
@@ -152,31 +155,111 @@ theorem Mem.beqP_eq (a b : Mem) : a.beqP b = decide (a = b) :=
   Bool.eq_iff_iff.mpr ⟨fun h => decide_eq_true (@of_decide_eq_true _ (Mem.decEqP a b) h),
     fun h => @decide_eq_true _ (Mem.decEqP a b) (of_decide_eq_true h)⟩
 
-/-! ## Memory bytes, compiled -/
+/-! ## Evaluation, compiled -/
 
-/-- `Mem.byte`, a write's extent read off its byte string's static size. -/
-def Mem.byteFast (env : Env) : Mem → Nat → UInt8
+open Jaune
+
+mutual
+/-- `Expr.eval`, compiled through `Data.bytesF` and `Mem.byteF`. -/
+def Expr.evalF (env : Env) : Expr → U256
+  | .lit n => n.toU256
+  | .arg b off => Bytes.toU256 (env.ctx.calldata.sliceD ((b.evalF env).toNat + off) 32 0)
+  | .env e => e.read env.ctx
+  | .obs i => env.obs i
+  | .op1 o a => o.fn env.ctx (a.evalF env)
+  | .op2 o a b => o.fn (a.evalF env) (b.evalF env)
+  | .op3 o a b c => o.fn (a.evalF env) (b.evalF env) (c.evalF env)
+  | .keccak ws => (ws.bytesF env).keccak
+  | .load h k => h.evalF env (k.evalF env)
+  | .word d => Bytes.toU256 (d.bytesF env)
+  | .rdsize j => (env.rd j).length.toU256
+  | .keccakR h x l =>
+    let base := (x.evalF env).toNat
+    Bytes.keccak ((List.range (l.evalF env).toNat).map (fun k => h.byteF env (base + k)))
+/-- `Data.bytes`, a memory read's base evaluated once. -/
+def Data.bytesF (env : Env) : Data → Bytes
+  | .nil => []
+  | .cons w ws => (w.evalF env).toBytes ++ ws.bytesF env
+  | .part e s l ws => (e.evalF env).toBytes.sliceD s l 0 ++ ws.bytesF env
+  | .cd b o l ws => env.ctx.calldata.sliceD ((b.evalF env).toNat + o) l 0 ++ ws.bytesF env
+  | .lit bs ws => bs ++ ws.bytesF env
+  | .rd j o l ws => (env.rd j).sliceD o l 0 ++ ws.bytesF env
+  | .zeros l ws => List.replicate l 0 ++ ws.bytesF env
+  | .mem h c o l ws =>
+    let base := (c.evalF env).toNat + o
+    (List.range l).map (fun k => h.byteF env (base + k)) ++ ws.bytesF env
+def Store.evalF (env : Env) : Store → U256 → U256
+  | .init => env.store
+  | .write h k v => fun x => if x = k.evalF env then v.evalF env else h.evalF env x
+/-- `Mem.byte`, a write's extent read off its byte string's static size (`Data.size`), so a read
+passes over the writes that do not cover it without evaluating their bytes. -/
+def Mem.byteF (env : Env) : Mem → Nat → UInt8
   | .zero, _ => 0
   | .entry b, j => env.mem b j
   | .write h c o d, j =>
-    let base := (c.eval env).toNat + o
-    if base ≤ j ∧ j < base + d.size then (d.bytes env).getD (j - base) 0 else h.byteFast env j
+    let base := (c.evalF env).toNat + o
+    if base ≤ j ∧ j < base + d.size then (d.bytesF env).getD (j - base) 0 else h.byteF env j
   | .copy h c s o l, j =>
-    let dst := (c.eval env).toNat
-    if dst ≤ j ∧ j < dst + s.count env (l.eval env).toNat then
-      s.byte env (h.byteFast env) ((o.eval env).toNat + (j - dst))
-    else h.byteFast env j
+    let dst := (c.evalF env).toNat
+    if dst ≤ j ∧ j < dst + s.count env (l.evalF env).toNat then
+      s.byte env (h.byteF env) ((o.evalF env).toNat + (j - dst))
+    else h.byteF env j
+end
 
-theorem Mem.byteFast_eq (env : Env) : ∀ (h : Mem) (j : Nat), h.byteFast env j = h.byte env j
+mutual
+theorem Expr.evalF_eq (env : Env) : ∀ e : Expr, e.evalF env = e.eval env
+  | .lit _ => rfl
+  | .arg b _ => by simp only [Expr.evalF, Expr.eval, Expr.evalF_eq env b]
+  | .env _ => rfl
+  | .obs _ => rfl
+  | .op1 _ a => by simp only [Expr.evalF, Expr.eval, Expr.evalF_eq env a]
+  | .op2 _ a b => by simp only [Expr.evalF, Expr.eval, Expr.evalF_eq env a, Expr.evalF_eq env b]
+  | .op3 _ a b c => by
+    simp only [Expr.evalF, Expr.eval, Expr.evalF_eq env a, Expr.evalF_eq env b, Expr.evalF_eq env c]
+  | .keccak ws => by simp only [Expr.evalF, Expr.eval, Data.bytesF_eq env ws]
+  | .load h k => by simp only [Expr.evalF, Expr.eval, Store.evalF_eq env h, Expr.evalF_eq env k]
+  | .word d => by simp only [Expr.evalF, Expr.eval, Data.bytesF_eq env d]
+  | .rdsize _ => rfl
+  | .keccakR h x l => by
+    have e : h.byteF env = h.byte env := funext (Mem.byteF_eq env h)
+    simp only [Expr.evalF, Expr.eval, Expr.evalF_eq env x, Expr.evalF_eq env l, e]
+theorem Data.bytesF_eq (env : Env) : ∀ d : Data, d.bytesF env = d.bytes env
+  | .nil => rfl
+  | .cons w ws => by simp only [Data.bytesF, Data.bytes, Expr.evalF_eq env w, Data.bytesF_eq env ws]
+  | .part e _ _ ws => by simp only [Data.bytesF, Data.bytes, Expr.evalF_eq env e, Data.bytesF_eq env ws]
+  | .cd b _ _ ws => by simp only [Data.bytesF, Data.bytes, Expr.evalF_eq env b, Data.bytesF_eq env ws]
+  | .lit _ ws => by simp only [Data.bytesF, Data.bytes, Data.bytesF_eq env ws]
+  | .rd _ _ _ ws => by simp only [Data.bytesF, Data.bytes, Data.bytesF_eq env ws]
+  | .zeros _ ws => by simp only [Data.bytesF, Data.bytes, Data.bytesF_eq env ws]
+  | .mem h c _ _ ws => by
+    have e : h.byteF env = h.byte env := funext (Mem.byteF_eq env h)
+    simp only [Data.bytesF, Data.bytes, Expr.evalF_eq env c, Data.bytesF_eq env ws, e]
+theorem Store.evalF_eq (env : Env) : ∀ h : Store, h.evalF env = h.eval env
+  | .init => rfl
+  | .write h k v => by
+    funext x
+    simp only [Store.evalF, Store.eval, Expr.evalF_eq env k, Expr.evalF_eq env v, Store.evalF_eq env h]
+theorem Mem.byteF_eq (env : Env) : ∀ (h : Mem) (j : Nat), h.byteF env j = h.byte env j
   | .zero, _ => rfl
   | .entry _, _ => rfl
   | .write h c o d, j => by
-    simp only [Mem.byteFast, Mem.byte, Data.length_bytes, Mem.byteFast_eq env h j]
+    simp only [Mem.byteF, Mem.byte, Data.length_bytes, Expr.evalF_eq env c, Data.bytesF_eq env d,
+      Mem.byteF_eq env h j]
   | .copy h c s o l, j => by
-    have e : h.byteFast env = h.byte env := funext (Mem.byteFast_eq env h)
-    simp only [Mem.byteFast, Mem.byte, e]
+    have e : h.byteF env = h.byte env := funext (Mem.byteF_eq env h)
+    simp only [Mem.byteF, Mem.byte, Expr.evalF_eq env c, Expr.evalF_eq env o, Expr.evalF_eq env l, e]
+end
 
-@[csimp] theorem Mem.byte_eq_byteFast : @Mem.byte = @Mem.byteFast := by
-  funext env h j; exact (Mem.byteFast_eq env h j).symm
+@[csimp] theorem Expr.eval_eq_evalF : @Expr.eval = @Expr.evalF := by
+  funext env e; exact (Expr.evalF_eq env e).symm
+
+@[csimp] theorem Data.bytes_eq_bytesF : @Data.bytes = @Data.bytesF := by
+  funext env d; exact (Data.bytesF_eq env d).symm
+
+@[csimp] theorem Store.eval_eq_evalF : @Store.eval = @Store.evalF := by
+  funext env h; exact (Store.evalF_eq env h).symm
+
+@[csimp] theorem Mem.byte_eq_byteF : @Mem.byte = @Mem.byteF := by
+  funext env h j; exact (Mem.byteF_eq env h j).symm
 
 end Dreggference.Evm.Sym
