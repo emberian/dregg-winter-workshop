@@ -10,6 +10,10 @@ of every word, as a `SlabCall.Gadget` of the coprocessor `arxCo2 Blake3Arx.prog`
 (28 inputs, 336 carry words, 440 materialised registers, 16 outputs) and 792 rows per slot.
 `blake3Gadget_sound`: when the rows hold, each lane's output words are `compress` of that lane's
 inputs. The instance lives here because `Blake3Arx` is in `panzk`, which requires `dsig`.
+
+This is the row form that predates the packed call (`SlabCallArx.arxCoPacked`, tag `arx2`, which
+the bank step runs). No emitter lifts circuits to calls of `arxCo2` (tag `arx-lanes2`); it stays as
+an unemitted research form.
 -/
 
 namespace PanZk.Solana.Blake3ArxRows

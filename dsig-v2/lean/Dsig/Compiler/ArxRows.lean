@@ -982,9 +982,15 @@ word, instance 1 the high 32 bits: the outputs' low halves are `prog.eval` of th
 halves (this conjunct is `arxCo 32 prog`'s relation), and the same for the high halves. A
 circuit packs two instances' words into one port word per pair (`BitVec.append hi lo`), so one
 call, and one slot of `gadget32` rows, is two compressions; a cycle block instance built from
-this gadget is one slot of two compressions. -/
+this gadget is one slot of two compressions.
+
+Its tag is `arx-lanes2`, not `arx2`: `arx2` is `SlabCallArx.arxCoPacked` (two values of one
+instance per word, half as many ports), the form `dsig_slab::slab_circuit` runs and the bank step
+uses. No emitter in `scripts/artifacts.tsv` lifts a circuit to calls of `arxCo2` (`sha256Gadget`,
+`PanZk.Solana.Blake3ArxRows.blake3Gadget`), and the Rust registry has no arm for `arx-lanes2`: it
+is an unemitted research form. -/
 def arxCo2 (prog : Prog 32) : Coprocessor where
-  tag := "arx2"
+  tag := "arx-lanes2"
   params := (encode prog).data.toList
   ins := prog.inputs
   outs := prog.outputs.length

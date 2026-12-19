@@ -35,28 +35,10 @@ set_option autoImplicit false
 
 /-! ## 1. `Keccak-f[1600]` -/
 
-/-- Round constant `k` of `Keccak-f[1600]`. -/
-def rcF (k : Nat) : BitVec 64 := (keccakRC.getD k 0).toBitVec
-
-/-- The first `n` rounds of `Keccak-f[1600]`. -/
-def keccakFRounds (n : Nat) (s : Nat → BitVec 64) : Nat → BitVec 64 :=
-  (List.range n).foldl (fun st k => keccakRoundBV (rcF k) st) s
-
-/-- `Keccak-f[1600]` on 25 limbs. -/
-def keccakF (s : Nat → BitVec 64) : Nat → BitVec 64 := keccakFRounds 24 s
-
-theorem keccakFRounds_succ (n : Nat) (s : Nat → BitVec 64) :
-    keccakFRounds (n + 1) s = keccakRoundBV (rcF n) (keccakFRounds n s) := by
-  unfold keccakFRounds
-  rw [List.range_succ, List.foldl_append]
-  rfl
-
-theorem keccakFRounds_congr {s t : Nat → BitVec 64} (h : ∀ j, j < 25 → s j = t j) :
-    ∀ n i, i < 25 → keccakFRounds n s i = keccakFRounds n t i
-  | 0, i, hi => h i hi
-  | n + 1, i, _ => by
-    rw [keccakFRounds_succ, keccakFRounds_succ]
-    exact keccakRoundBV_congr _ (fun j hj => keccakFRounds_congr h n j hj) i
+/-! `Keccak-f[1600]` itself is `Dsig.Compiler.SlabKeccak`'s (`rcF`, `keccakFRounds`, `keccakF`), so
+that `Dsig.Verifier.SlbcCheckCSound` can state what the compiled check decides of a `keccak-f1600`
+call; these names stand for it. -/
+export Dsig.Compiler.SlabKeccak (rcF keccakFRounds keccakF keccakFRounds_succ keccakFRounds_congr)
 
 /-- 600 chi rows: the 24 rounds of `Keccak-f[1600]` over the 25 states at `base ..< base + 625`. -/
 def emitKeccakF (base : Nat) : List SlabAndRow :=
