@@ -34,6 +34,9 @@ What the receiver checks and who discharges it (`SegChain`):
   names at the positions below the jump's operands.
 * `Link.mem`, `Link.size`: the read/write table: the next instance's entry snapshot is the memory
   at the cut (the template's memory term at the instance's base) and its size.
+* `Link.rd`: the next instance's entry return data `env.rd base'` is the return data the cut names
+  (`SymState.rd` of the template's cut, a function of the code: the instance's own entry return
+  data, or the return data of a call it made), which the receiver sets in the frame's environment.
 -/
 
 namespace Dreggference.Evm.Seg
@@ -101,7 +104,8 @@ def Handoff.Words (w : Nat → U256) (next : Nat) : Handoff → Prop
 and any tree `k` that describes the run from the next instance's entry, describes the run. Who
 discharges: `hc` the code's table; `hcode` and `hlen` the receiver's computation from the code and
 the stages; `hpub` `segKey_inst`'s outputs; `hw` the receiver's comparison of the route words with
-the target and zero; `hwords` the batch's links; `hmem` and `hsize` the read/write table. -/
+the target and zero; `hwords` the batch's links; `hmem` and `hsize` the read/write table; `hrd` the
+return data link. -/
 theorem hand_cont {env : Env} {getOp : Nat → Option Jaune.Op} {jumpOk : Nat → Bool}
     (hc : Reads env.ctx.code getOp jumpOk) {σ : SymState} {b depth kk : Nat} {hand : Handoff}
     {b' start' d' : Nat} {pub : Nat → U256} {k : Tree}
@@ -111,19 +115,21 @@ theorem hand_cont {env : Env} {getOp : Nat → Option Jaune.Op} {jumpOk : Nat �
     (hw : hand.Words (fun j => (routeAt b depth σ j).eval env b pub) start')
     (hwords : ∀ j, j < d' → env.obs (b' + j) = (routeAt b depth σ (hand.drop + j)).eval env b pub)
     (hmem : env.mem b' = σ.mem.byte env) (hsize : env.msize b' = σ.msize.eval env)
+    (hrd : ∃ j, σ.rd = some j ∧ env.rd b' = env.rd j)
     (hk : Cont env (segEntryAt b' start' d') k) :
     Cont env (σ.extend (extAtoms b depth kk)) (hand.node k) := by
   have hL : (σ.stack ++ extAtoms b depth kk).length = hand.drop + d' := by
     simp [extAtoms, hlen]
   have hword := fun j hj => route_eval (k := kk) env hpub j hj
   have link : ∀ (σx : SymState), σx.stack = (σ.stack ++ extAtoms b depth kk).drop hand.drop →
-      σx.mem = σ.mem → σx.msize = σ.msize → ∀ s, Match env σx s → Match env (segEntryAt b' start' d') s :=
-    fun σx hx hxm hxs s hm =>
-      link_drop hlen hx hpub hwords (hxm ▸ hmem) (hxs ▸ hsize) hm
+      σx.mem = σ.mem → σx.msize = σ.msize → σx.rd = σ.rd → ∀ s, Match env σx s →
+      Match env (segEntryAt b' start' d') s :=
+    fun σx hx hxm hxs hxr s hm =>
+      link_drop hlen hx hpub hwords (hxm ▸ hmem) (hxs ▸ hsize) (hxr ▸ hrd) hm
   cases hand with
   | fall =>
     have hpc : start' = σ.pc := by simpa [Handoff.codeOk] using hcode
-    exact Cont.of_match hpc (link _ (by simp [SymState.extend, Handoff.drop]) rfl rfl) hk
+    exact Cont.of_match hpc (link _ (by simp [SymState.extend, Handoff.drop]) rfl rfl rfl) hk
   | jump =>
     simp only [Handoff.codeOk, Bool.and_eq_true, decide_eq_true_eq] at hcode
     obtain ⟨⟨hop, hj⟩, hW⟩ := hcode
@@ -143,7 +149,7 @@ theorem hand_cont {env : Env} {getOp : Nat → Option Jaune.Op} {jumpOk : Nat �
     refine jump_cont hat (σ := σ.extend (extAtoms b depth kk)) hst hm.len hd hjd ?_ s hm
     rw [Nat.mod_eq_of_lt hW]
     have hlink : ∀ P s, Match env { σ.extend (extAtoms b depth kk) with pc := P, stack := rest } s →
-        Match env (segEntryAt b' start' d') s := fun P => link _ (by simp [hst, Handoff.drop]) rfl rfl
+        Match env (segEntryAt b' start' d') s := fun P => link _ (by simp [hst, Handoff.drop]) rfl rfl rfl
     exact Cont.of_match (σ' := segEntryAt b' start' d') rfl (hlink _) hk
   | jumpi taken =>
     obtain ⟨dx, c, rest, hst⟩ : ∃ dx c rest, σ.stack ++ extAtoms b depth kk = dx :: c :: rest := by
@@ -160,7 +166,7 @@ theorem hand_cont {env : Env} {getOp : Nat → Option Jaune.Op} {jumpOk : Nat �
       have h1 := hword 1 (by rw [hL]; simp only [Handoff.drop]; omega)
       simpa only [hst, List.getElem_cons_succ, List.getElem_cons_zero] using h1
     have hlink : ∀ P s, Match env { σ.extend (extAtoms b depth kk) with pc := P, stack := rest } s →
-        Match env (segEntryAt b' start' d') s := fun P => link _ (by simp [hst, Handoff.drop]) rfl rfl
+        Match env (segEntryAt b' start' d') s := fun P => link _ (by simp [hst, Handoff.drop]) rfl rfl rfl
     cases taken with
     | true =>
       simp only [Handoff.codeOk, Bool.and_eq_true, decide_eq_true_eq] at hcode
@@ -272,6 +278,8 @@ structure Link (code : ByteArray) (env : Env) (s s' : Stage) (p : SegPlan) (st :
   mem : env.mem s'.base = st.state.mem.byte (env.comap (s.base + ·))
   /-- And its size. -/
   size : env.msize s'.base = st.state.msize.eval (env.comap (s.base + ·))
+  /-- The next instance's entry return data is the return data the cut names. -/
+  rd : ∃ j, st.state.rd = some j ∧ env.rd s'.base = env.rd (s.base + j)
 
 /-- **The receiver's checks of a frame of instances**: every stage's instance, every hand-off, and
 the last block ends the frame. -/
@@ -356,6 +364,9 @@ theorem chain_cont {feats : List Feature} {code : ByteArray} {env : Env} (hcode 
         (by simp only [hroute]; exact hl.words)
         (by rw [hs']; show _ = (st.state.mem.rename _).byte env; rw [Mem.byte_rename]; exact hl.mem)
         (by rw [hs']; show _ = (st.state.msize.rename _).eval env; rw [Size.eval_rename]; exact hl.size)
+        (by
+          obtain ⟨j, hj, he⟩ := hl.rd
+          exact ⟨s.base + j, by rw [hs']; simp [SymState.rename, hj], he⟩)
         (chain_cont hcode hf rest s' k (fun x hx => hacc x (List.mem_cons_of_mem _ hx)) hrest
           (fun x hx => hms x (List.mem_cons_of_mem _ hx)) hk)
       have h2 := hcont (s.depth - p.depth) (by have := hi.deep; have := hi.room; omega) _ hh

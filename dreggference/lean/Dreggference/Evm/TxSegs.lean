@@ -13,7 +13,8 @@ basic-block instances (`CallTree.FrameKey.segs`, `Seg.segStmt`) do, on the recor
   its start pc, an atom base (`stride` apart), the frame's stack depth at the block, and the
   hand-off (the next block follows, or the block's `JUMP` or `JUMPI` with the side the run takes);
 * builds the frame's environment from the run (`frameEnv`): each instance's handed-in words are the
-  stack at the block's entry, its snapshot the memory there, its own observations the words its
+  stack at the block's entry, its snapshot the memory there, its entry return data (`Env.rd` at its
+  base) the return data there, its own observations the words its
   observing instructions left (numbered as the lifter numbers them, by lifting the instance one
   instruction at a time), with no storage (`segStmt`'s environment);
 * per instance: the template's plan (`segPlan`), the room (`Inst.deep`, `Inst.room`), the public
@@ -21,8 +22,8 @@ basic-block instances (`CallTree.FrameKey.segs`, `Seg.segStmt`) do, on the recor
   public words against the template's key (`segKey`);
 * per hand-off, what `Seg.Link` asks: the code (`Handoff.codeOk`), the depths, the jump target and
   condition read through the route map from the instance's published words (`cutPub`), every
-  handed-in word of the next instance against its route's word, and the next snapshot against the
-  cut's memory and size;
+  handed-in word of the next instance against its route's word, the next snapshot against the
+  cut's memory and size, and the next entry return data against the return data the cut names;
 * the composed tree (`chainTree`) run in the environment from the frame's first state, against
   Jaune's run of the frame.
 
@@ -167,7 +168,8 @@ def instWords (cfg : Cfg) (c : Code) (runs : Array Frame.Running) (w : Words) (b
   let mut w := w
   for k in [0:st.length] do
     w := { w with obs := w.obs.insert (b + k) (st.getD k 0) }
-  w := { w with mem := w.mem.insert b r.state.machine.memory }
+  w := { w with mem := w.mem.insert b r.state.machine.memory,
+                rd := w.rd.insert b r.state.machine.returnData }
   let mut σ := segEntryAt b r.pc st.length
   let last := if hand.drop > 0 then j - 1 else j
   for q in [i:last] do
@@ -463,8 +465,11 @@ def frameSegs (feats : List Feature) (fr : FrameRec) (solve : Bool) (tm : Tmpls)
       let (handOk, tHand) ← timed fun _ => handWordsB rw s'.start s.hand
       let (wordsOk, tWords) ← timed fun _ =>
         (List.range s'.depth).all fun j => env.obs (s'.base + j) == rw (s.hand.drop + j)
-      if codeOk && lenOk && handOk && wordsOk then f := { f with linksOk := f.linksOk + 1 }
-      else f := f.note s!"link: code {codeOk} depth {lenOk} jump words {handOk} handed-in words {wordsOk}"
+      let rdOk := match st.state.rd with
+        | some j => env.rd s'.base == env.rd (s.base + j)
+        | none => false
+      if codeOk && lenOk && handOk && wordsOk && rdOk then f := { f with linksOk := f.linksOk + 1 }
+      else f := f.note s!"link: code {codeOk} depth {lenOk} jump words {handOk} handed-in words {wordsOk} return data {rdOk}"
       let envI := env.comap (s.base + ·)
       let sz := env.msize s'.base
       let (memOk, tMem) ← timed fun _ =>

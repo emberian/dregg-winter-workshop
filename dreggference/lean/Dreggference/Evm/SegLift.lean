@@ -24,8 +24,10 @@ stack are the deeper entry words in place.
 (`Expr.obs j` for the word at depth `j`: the words handed in); the memory is the environment's
 snapshot (`Mem.entry`, `Env.mem`) and its size the snapshot's size (`Size.entry`, `Env.msize`), so
 an access at any offset word is a read of that memory or a write over it; the recipient's storage
-is read as observations (`called`, as after a call); the return data is unknown; the segment's
-own observations are numbered from `ownBase`.
+is read as observations (`called`, as after a call); the return data is the environment's
+`Env.rd b` (the return data the block starts with: a call's in an earlier block, linked at the
+hand-off as the memory is), so a `RETURNDATACOPY` after the block that called reads it; the
+segment's own observations are numbered from `ownBase`.
 
 **What a template depends on.** The code and the start pc. The template is lifted at the depth
 the block reaches (`segDepth`, a walk of the block's instructions); a lift from a deeper entry
@@ -52,7 +54,7 @@ def stackAtoms (b depth : Nat) : List Expr := (List.range depth).map fun j => Ex
 whose segments share one environment takes its own `b`. -/
 def segEntryAt (b pc depth : Nat) : SymState :=
   { pc, stack := stackAtoms b depth, mem := .entry b, msize := .entry b,
-    store := .init, obs := b + ownBase, rd := none, called := true }
+    store := .init, obs := b + ownBase, rd := some b, called := true }
 
 /-- **The segment entry** a template is lifted from: atoms numbered from zero. -/
 def segEntry (pc depth : Nat) : SymState := segEntryAt 0 pc depth
