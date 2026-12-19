@@ -50,6 +50,7 @@ pub(super) fn build_public_tree<E: MulField>(cols: &[FixedCol<'_, E>], k: usize,
     // The lowest stored level: nodes over `2^virt` leaves `s + m 2^(k - virt)`.
     let stride = 1usize << (k - virt);
     let stored_cols = cols.len().min(stride);
+    let zeros = vec![0u64; rows];
     let mut level = spare.take(stored_cols * rows);
     par::for_each_aligned_chunk_mut(&mut level, rows, 1, |at, chunk| {
         for (q, node) in chunk.chunks_mut(rows).enumerate() {
@@ -61,8 +62,9 @@ pub(super) fn build_public_tree<E: MulField>(cols: &[FixedCol<'_, E>], k: usize,
                     tab[subset | (1 << m)] = tab[subset] * c;
                 }
             }
+            let src: [(&[u64], u32); 4] = core::array::from_fn(|m| if m < 1 << virt { col_bits(cols, s + m * stride, &zeros) } else { (&zeros[..], 0) });
             for (x, v) in node.iter_mut().enumerate() {
-                let i = (0..1usize << virt).fold(0usize, |acc, m| acc | (leaf_bit(cols, s + m * stride, x) << m));
+                let i = bit_at(src[0].0[x], src[0].1) | (bit_at(src[1].0[x], src[1].1) << 1) | (bit_at(src[2].0[x], src[2].1) << 2) | (bit_at(src[3].0[x], src[3].1) << 3);
                 *v = tab[i];
             }
         }
@@ -171,10 +173,17 @@ pub(super) const fn public_levels(k: usize) -> usize {
     if k >= 3 { 2 } else { 1 }
 }
 
-/// Bit of leaf `slot` at row `x`, zero past the stored columns.
+/// Leaf `slot`'s words and bit, a column past the stored ones reading `zeros` (a slice of zero
+/// words at least as long as the rows), so the loops read bits with no branch or lookup.
 #[inline(always)]
-fn leaf_bit<E>(cols: &[FixedCol<'_, E>], slot: usize, x: usize) -> usize {
-    cols.get(slot).map_or(0, |c| ((c.word[x] >> c.bit) & 1) as usize)
+fn col_bits<'a, E>(cols: &'a [FixedCol<'a, E>], slot: usize, zeros: &'a [u64]) -> (&'a [u64], u32) {
+    cols.get(slot).map_or((zeros, 0), |c| (c.word, c.bit as u32))
+}
+
+/// Bit `b` of `v`.
+#[inline(always)]
+fn bit_at(v: u64, b: u32) -> usize {
+    ((v >> b) & 1) as usize
 }
 
 /// The four values of level-1 node `s` of a tree of `2 half` leaf columns: the product of leaves
@@ -231,6 +240,7 @@ pub(super) const fn pattern_rounds(cur: usize, n: usize) -> usize {
 /// bits of its two pairs of rows, so the column pair's quads fall in 256 buckets.
 pub(super) fn public_round1<E: MulField>(cols: &[FixedCol<'_, E>], rows: usize, point: &[E], r0: E) -> [E; 3] {
     let n = rows.trailing_zeros() as usize;
+    let zeros = vec![0u64; rows];
     let e_row = eq_table(&point[2..n]);
     let e_slot = eq_table(&point[n..]);
     let half = e_slot.len();
@@ -240,11 +250,17 @@ pub(super) fn public_round1<E: MulField>(cols: &[FixedCol<'_, E>], rows: usize, 
         || [E::ZERO; 3],
         |acc, s| {
             let (ta, tb) = (fold_table(cols, s, r0), fold_table(cols, s + half, r0));
-            let pair = |slot: usize, x: usize| leaf_bit(cols, slot, x) | (leaf_bit(cols, slot, x + 1) << 1);
-            let mut w = vec![E::ZERO; 256];
-            for (q, &e) in e_row.iter().enumerate() {
-                let x = 4 * q;
-                let i = pair(s, x) | (pair(s, x + 2) << 2) | (pair(s + half, x) << 4) | (pair(s + half, x + 2) << 6);
+            let ((wa, ba), (wb, bb)) = (col_bits(cols, s, &zeros), col_bits(cols, s + half, &zeros));
+            let mut w = [E::ZERO; 256];
+            for ((qa, qb), &e) in wa.chunks_exact(4).zip(wb.chunks_exact(4)).zip(&e_row) {
+                let i = bit_at(qa[0], ba)
+                    | (bit_at(qa[1], ba) << 1)
+                    | (bit_at(qa[2], ba) << 2)
+                    | (bit_at(qa[3], ba) << 3)
+                    | (bit_at(qb[0], bb) << 4)
+                    | (bit_at(qb[1], bb) << 5)
+                    | (bit_at(qb[2], bb) << 6)
+                    | (bit_at(qb[3], bb) << 7);
                 w[i] ^= e;
             }
             add3(acc, scale3(e_slot[s], sums_256(&w, &ta, &tb)))
@@ -257,15 +273,16 @@ pub(super) fn public_round1<E: MulField>(cols: &[FixedCol<'_, E>], rows: usize, 
 /// `F[p0] + r1 (F[p0] + F[p1])`, `F` its [`fold_table`] and `p0`, `p1` its two pairs' bits.
 pub(super) fn prefold_public_twice<E: MulField>(cols: &[FixedCol<'_, E>], rows: usize, r0: E, r1: E, dst: &mut [E]) {
     let qr = rows / 4;
+    let zeros = vec![0u64; rows];
     debug_assert_eq!(dst.len(), cols.len() * qr);
     par::for_each_aligned_chunk_mut(dst, qr, 1, |at, chunk| {
         for (k, out) in chunk.chunks_mut(qr).enumerate() {
             let s = at / qr + k;
             let f = fold_table(cols, s, r0);
             let g: [E; 16] = core::array::from_fn(|i| f[i & 3] ^ (r1 * (f[i & 3] ^ f[i >> 2])));
-            let pair = |x: usize| leaf_bit(cols, s, x) | (leaf_bit(cols, s, x + 1) << 1);
-            for (q, v) in out.iter_mut().enumerate() {
-                *v = g[pair(4 * q) | (pair(4 * q + 2) << 2)];
+            let (wa, ba) = col_bits(cols, s, &zeros);
+            for (v, qa) in out.iter_mut().zip(wa.chunks_exact(4)) {
+                *v = g[bit_at(qa[0], ba) | (bit_at(qa[1], ba) << 1) | (bit_at(qa[2], ba) << 2) | (bit_at(qa[3], ba) << 3)];
             }
         }
     });
@@ -276,6 +293,7 @@ pub(super) fn prefold_public_twice<E: MulField>(cols: &[FixedCol<'_, E>], rows: 
 /// two leaf bits, so a pair of rows falls in one of 256 buckets by its eight bits.
 pub(super) fn public_round0_level1<E: MulField>(cols: &[FixedCol<'_, E>], rows: usize, point: &[E]) -> [E; 3] {
     let n = rows.trailing_zeros() as usize;
+    let zeros = vec![0u64; rows];
     let e_row = eq_table(&point[1..n]);
     let e_slot = eq_table(&point[n..]);
     let quarter = e_slot.len();
@@ -286,11 +304,25 @@ pub(super) fn public_round0_level1<E: MulField>(cols: &[FixedCol<'_, E>], rows: 
         || [E::ZERO; 3],
         |acc, s| {
             let (ta, tb) = (level1_table(cols, s, half), level1_table(cols, s + quarter, half));
-            let node = |slot: usize, x: usize| leaf_bit(cols, slot, x) | (leaf_bit(cols, slot + half, x) << 1);
-            let mut w = vec![E::ZERO; 256];
-            for (xp, &e) in e_row.iter().enumerate() {
-                let (x0, x1) = (2 * xp, 2 * xp + 1);
-                let i = node(s, x0) | (node(s, x1) << 2) | (node(s + quarter, x0) << 4) | (node(s + quarter, x1) << 6);
+            let (alo, ahi) = (col_bits(cols, s, &zeros), col_bits(cols, s + half, &zeros));
+            let (blo, bhi) = (col_bits(cols, s + quarter, &zeros), col_bits(cols, s + quarter + half, &zeros));
+            let mut w = [E::ZERO; 256];
+            for ((((pal, pah), pbl), pbh), &e) in alo
+                .0
+                .chunks_exact(2)
+                .zip(ahi.0.chunks_exact(2))
+                .zip(blo.0.chunks_exact(2))
+                .zip(bhi.0.chunks_exact(2))
+                .zip(&e_row)
+            {
+                let i = bit_at(pal[0], alo.1)
+                    | (bit_at(pah[0], ahi.1) << 1)
+                    | (bit_at(pal[1], alo.1) << 2)
+                    | (bit_at(pah[1], ahi.1) << 3)
+                    | (bit_at(pbl[0], blo.1) << 4)
+                    | (bit_at(pbh[0], bhi.1) << 5)
+                    | (bit_at(pbl[1], blo.1) << 6)
+                    | (bit_at(pbh[1], bhi.1) << 7);
                 w[i] ^= e;
             }
             add3(acc, scale3(e_slot[s], sums_256(&w, &ta, &tb)))
@@ -303,14 +335,15 @@ pub(super) fn public_round0_level1<E: MulField>(cols: &[FixedCol<'_, E>], rows: 
 /// of rows folds to `T[p0] + r (T[p0] + T[p1])`, sixteen values by its four bits.
 pub(super) fn prefold_public_level1<E: MulField>(cols: &[FixedCol<'_, E>], rows: usize, half: usize, r: E, dst: &mut [E]) {
     let hr = rows / 2;
+    let zeros = vec![0u64; rows];
     par::for_each_aligned_chunk_mut(dst, hr, 1, |at, chunk| {
         for (q, out) in chunk.chunks_mut(hr).enumerate() {
             let s = at / hr + q;
             let t = level1_table(cols, s, half);
             let f: [E; 16] = core::array::from_fn(|i| t[i & 3] ^ (r * (t[i & 3] ^ t[i >> 2])));
-            for (xp, v) in out.iter_mut().enumerate() {
-                let node = |x: usize| leaf_bit(cols, s, x) | (leaf_bit(cols, s + half, x) << 1);
-                *v = f[node(2 * xp) | (node(2 * xp + 1) << 2)];
+            let ((wl, bl), (wh, bh)) = (col_bits(cols, s, &zeros), col_bits(cols, s + half, &zeros));
+            for ((v, pl), ph) in out.iter_mut().zip(wl.chunks_exact(2)).zip(wh.chunks_exact(2)) {
+                *v = f[bit_at(pl[0], bl) | (bit_at(ph[0], bh) << 1) | (bit_at(pl[1], bl) << 2) | (bit_at(ph[1], bh) << 3)];
             }
         }
     });
