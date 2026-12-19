@@ -57,19 +57,19 @@ use dsig_field::Field;
 use dsig_field::poly::{horner, interpolate_at};
 use dsig_field::sumcheck::{decode_round_evals, encode_round_evals};
 
-use crate::ext::BinExt;
+use crate::ext::{BinExt, ChallengeField};
 use crate::transcript::BinTranscript;
 
 /// The mask `g = sum_k g_k(x_k) prod_{j != k} x_j`; `polys[k]` are the coefficients of `g_k`
 /// (`polys[k][c]` multiplies `X^c`).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Char2Mask {
-    pub polys: Vec<Vec<BinExt>>,
+pub struct Char2Mask<E = BinExt> {
+    pub polys: Vec<Vec<E>>,
 }
 
-impl Char2Mask {
+impl<E: ChallengeField> Char2Mask<E> {
     /// A mask with `g_k` of degree `degrees[k]`, coefficients from `sample`.
-    pub fn random(degrees: &[usize], mut sample: impl FnMut() -> BinExt) -> Self {
+    pub fn random(degrees: &[usize], mut sample: impl FnMut() -> E) -> Self {
         Self { polys: degrees.iter().map(|&d| (0..=d).map(|_| sample()).collect()).collect() }
     }
 
@@ -78,40 +78,40 @@ impl Char2Mask {
     }
 
     /// `g_k(0) + g_k(1)`.
-    fn sum01(&self, k: usize) -> BinExt {
+    fn sum01(&self, k: usize) -> E {
         let p = &self.polys[k];
-        p[0] + horner(p, BinExt::ONE)
+        p[0] + horner(p, E::ONE)
     }
 
     /// `G = sum_x g(x) = sum_k (g_k(0) + g_k(1))`.
-    pub fn hypercube_sum(&self) -> BinExt {
-        (0..self.vars()).fold(BinExt::ZERO, |a, k| a + self.sum01(k))
+    pub fn hypercube_sum(&self) -> E {
+        (0..self.vars()).fold(E::ZERO, |a, k| a + self.sum01(k))
     }
 
     /// `g_k(x)`.
-    pub fn eval_univariate(&self, k: usize, x: BinExt) -> BinExt {
+    pub fn eval_univariate(&self, k: usize, x: E) -> E {
         horner(&self.polys[k], x)
     }
 
     /// `g(point)`.
-    pub fn value(&self, point: &[BinExt]) -> BinExt {
+    pub fn value(&self, point: &[E]) -> E {
         assert_eq!(point.len(), self.vars());
-        let evals: Vec<BinExt> = point.iter().enumerate().map(|(k, &r)| self.eval_univariate(k, r)).collect();
+        let evals: Vec<E> = point.iter().enumerate().map(|(k, &r)| self.eval_univariate(k, r)).collect();
         mask_value(point, &evals)
     }
 }
 
 /// `g(r) = sum_k e_k prod_{j != k} r_j` from the per-round values `e_k = g_k(r_k)`.
-pub fn mask_value(point: &[BinExt], evals: &[BinExt]) -> BinExt {
+pub fn mask_value<E: ChallengeField>(point: &[E], evals: &[E]) -> E {
     assert_eq!(point.len(), evals.len());
     let n = point.len();
     // suffix[k] = prod_{j >= k} r_j
-    let mut suffix = vec![BinExt::ONE; n + 1];
+    let mut suffix = vec![E::ONE; n + 1];
     for k in (0..n).rev() {
         suffix[k] = suffix[k + 1] * point[k];
     }
-    let mut prefix = BinExt::ONE;
-    let mut acc = BinExt::ZERO;
+    let mut prefix = E::ONE;
+    let mut acc = E::ZERO;
     for k in 0..n {
         acc += evals[k] * prefix * suffix[k + 1];
         prefix *= point[k];
@@ -201,9 +201,9 @@ impl ZkSumcheckProof {
 /// The linear queries `g_k(r_k) = e_k` on the mask commitment that [`verify`] leaves to its
 /// caller.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MaskQueries {
-    pub point: Vec<BinExt>,
-    pub evals: Vec<BinExt>,
+pub struct MaskQueries<E = BinExt> {
+    pub point: Vec<E>,
+    pub evals: Vec<E>,
 }
 
 /// Prove `sum_x f(x) = claim` (the honest claim, absorbed before `rho`) with the mask `mask` (degrees `degrees`, which must equal the
