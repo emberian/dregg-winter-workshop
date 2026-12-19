@@ -4,6 +4,7 @@ import Dreggference.Evm.SegFrame
 import Dreggference.Evm.SymCallLink
 import Dreggference.Evm.TxAccess
 import Dreggference.Evm.SymLoads
+import Dreggference.Evm.SymMeter
 
 /-!
 # A transaction's call tree: frame statements linked through their call records
@@ -271,8 +272,38 @@ inductive FrameKey where
   | path (shape : Shape) (pubIo : List (BitVec 64))
   | segs (stages : List Seg.Stage)
 
+/-- How a frame ends, in the words its caller and the transaction's settlement read: finished
+with its gas left and refund counter, reverted with its gas left, or halted. -/
+inductive FrameEnd where
+  | finished (gasLeft : Nat) (refund : Int)
+  | reverted (gasLeft : Nat)
+  | halted
+
+/-- A frame's published gas words: its gas words (`Sym.GasWords`, read by its meter), the gauge it
+enters with (its gas given; the recipient's warm keys and storage, compared with the state only at
+the keys its storage instructions read before its first call; refund counter zero, as Jaune's
+`Frame.startState` sets it), the original storage its `SSTORE`s price against, and its ending
+(bridge6-gas-rows.txt lists the words in the order the lowering publishes them). -/
+structure FrameGas where
+  gas : GasWords := {}
+  gauge0 : Gauge := ⟨0, fun _ => false, fun _ => 0, 0⟩
+  orig : U256 → U256 := fun _ => 0
+  fend : FrameEnd := .halted
+
+/-- **A frame's gas words are its meter's**: on its tree and environment the meter covers every
+node, and from the entry gauge it ends as the published ending says (`none` for a halt; the gas
+left, and for a finish the refund counter, otherwise). Who discharges it: the frame circuit's gas
+rows (the lowering), which check each node's price against one running gas word. -/
+def FrameGas.Meters (fg : FrameGas) (t : Tree) (env : Env) : Prop :=
+  t.metered = true ∧
+  match fg.fend with
+  | .finished gl rf => ∃ G, t.meter env.ctx.block.rules fg.orig env fg.gauge0 = some G ∧ G.gas = gl ∧ G.refund = rf
+  | .reverted gl => ∃ G, t.meter env.ctx.block.rules fg.orig env fg.gauge0 = some G ∧ G.gas = gl
+  | .halted => t.meter env.ctx.block.rules fg.orig env fg.gauge0 = none
+
 /-- A frame's circuit, the environment's observations, return data and memory snapshots, with its
-children's, and the words the block's table gives its accesses (`CallTreeAcc.Tree.acc`). -/
+children's, the words the block's table gives its accesses (`CallTreeAcc.Tree.acc`), and its gas
+words. -/
 structure KeyFrame where
   feats : List Feature
   code : ByteArray
@@ -286,6 +317,8 @@ structure KeyFrame where
   /-- The frame's part of the block's read/write table of memory, where its instances' memory
   accesses are records (`Seg.MemTable`). -/
   mtab : Seg.MemTable := {}
+  /-- The frame's published gas words. -/
+  gw : FrameGas := {}
 
 /-- The frame's circuits accept the published words: the path's key, or every instance's template
 key. -/
@@ -294,19 +327,46 @@ def KeyFrame.Accepted (k : KeyFrame) : Prop :=
   | .path sh pubIo => ∃ w, (pathKey k.feats k.code sh).Sat pubIo w
   | .segs stages => Seg.Accepted k.feats k.code stages
 
-noncomputable def KeyFrame.stmt (k : KeyFrame) : Frame.Running → Option (Tree × Env) :=
-  match k.key with
-  | .path sh pubIo => keyStmt k.feats k.code sh pubIo k.obs k.rd
-  | .segs stages => Seg.segStmt k.feats k.code stages k.obs k.rd k.mem k.msize k.mtab
+/-- The statement of a frame's circuit: it applies to a running frame whose gas left and refund
+counter are the published entry gauge's, and the environment carries the frame's gas words. -/
+noncomputable def KeyFrame.stmt (k : KeyFrame) : Frame.Running → Option (Tree × Env) := fun cr =>
+  if cr.state.machine.gasLeft = k.gw.gauge0.gas ∧ cr.state.substate.refund = k.gw.gauge0.refund then
+    ((match k.key with
+      | .path sh pubIo => keyStmt k.feats k.code sh pubIo k.obs k.rd
+      | .segs stages => Seg.segStmt k.feats k.code stages k.obs k.rd k.mem k.msize k.mtab) cr).map
+      fun (p : Tree × Env) => (p.1, { p.2 with gas := k.gw.gas })
+  else none
 
 /-- **An accepted frame's statement is its frame's.** Who discharges `hk`: the verification of the
 frame's proof against its path key, or of every instance's proof against its template's key. -/
 theorem KeyFrame.stmt_sound {k : KeyFrame} (hk : k.Accepted) :
     ∀ cr t env, k.stmt cr = some (t, env) → (Res.of (Frame.run cr)).Agrees (t.run env (strip cr.state)) := by
-  obtain ⟨feats, code, key, obs, rd, mem, msize, words, mtab⟩ := k
-  cases key with
-  | path sh pubIo => exact keyStmt_sound hk obs rd
-  | segs stages => exact Seg.segStmt_sound hk obs rd mem msize mtab
+  intro cr t env h
+  unfold KeyFrame.stmt at h
+  split at h
+  · obtain ⟨⟨t0, env0⟩, h0, he⟩ := Option.map_eq_some_iff.mp h
+    simp only [Prod.mk.injEq] at he
+    obtain ⟨rfl, rfl⟩ := he
+    rw [Tree.run_gas]
+    obtain ⟨feats, code, key, obs, rd, mem, msize, words, mtab, gw⟩ := k
+    cases key with
+    | path sh pubIo => exact keyStmt_sound hk obs rd cr t0 env0 h0
+    | segs stages => exact Seg.segStmt_sound hk obs rd mem msize mtab cr t0 env0 h0
+  · cases h
+
+/-- A frame's statement applies at its published gas given and refund counter. -/
+theorem KeyFrame.stmt_gauge {k : KeyFrame} {cr : Frame.Running} {t : Tree} {env : Env}
+    (h : k.stmt cr = some (t, env)) :
+    cr.state.machine.gasLeft = k.gw.gauge0.gas ∧ cr.state.substate.refund = k.gw.gauge0.refund ∧
+      env.gas = k.gw.gas := by
+  unfold KeyFrame.stmt at h
+  split at h
+  · rename_i hg
+    obtain ⟨⟨t0, env0⟩, _, he⟩ := Option.map_eq_some_iff.mp h
+    simp only [Prod.mk.injEq] at he
+    obtain ⟨_, rfl⟩ := he
+    exact ⟨hg.1, hg.2, rfl⟩
+  · cases h
 
 /-- A path statement is read in its frame's context. -/
 theorem keyStmt_env {feats : List Feature} {code : ByteArray} {sh : Shape} {pubIo : List (BitVec 64)}
@@ -325,10 +385,16 @@ theorem keyStmt_env {feats : List Feature} {code : ByteArray} {sh : Shape} {pubI
 /-- A frame's statement is read in its frame's context. -/
 theorem keyFrame_env {k : KeyFrame} {cr : Frame.Running} {t : Tree} {env : Env}
     (h : k.stmt cr = some (t, env)) : env.ctx = cr.context := by
-  obtain ⟨feats, code, key, obs, rd, mem, msize, words, mtab⟩ := k
-  cases key with
-  | path sh pubIo => exact keyStmt_env h
-  | segs stages => exact Seg.segStmt_env h
+  unfold KeyFrame.stmt at h
+  split at h
+  · obtain ⟨⟨t0, env0⟩, h0, he⟩ := Option.map_eq_some_iff.mp h
+    simp only [Prod.mk.injEq] at he
+    obtain ⟨_, rfl⟩ := he
+    obtain ⟨feats, code, key, obs, rd, mem, msize, words, mtab, gw⟩ := k
+    cases key with
+    | path sh pubIo => dsimp only at h0; exact (keyStmt_env h0 : env0.ctx = _)
+    | segs stages => dsimp only at h0; exact (Seg.segStmt_env h0 : env0.ctx = _)
+  · cases h
 
 /-- A call tree of frame circuits (path templates or chains of basic-block instances). -/
 inductive KeyTree where
@@ -607,7 +673,7 @@ theorem keyTree_run_eq (T : KeyTree) (hacc : T.Accepted) (cr : Frame.Running) {t
     rfl
   exact (keyTree_sound _ hacc cr _ hres).eq (Tree.runWith_ne_off _ env t _ hobs)
 
-#assert_std_axioms CallTree.res_sound keyStmt_sound KeyFrame.stmt_sound keyFrame_env KeyTree.sound keyTree_sound Tree.runWith_ne_off
+#assert_std_axioms CallTree.res_sound keyStmt_sound KeyFrame.stmt_sound KeyFrame.stmt_gauge keyFrame_env KeyTree.sound keyTree_sound Tree.runWith_ne_off
   keyTree_run_eq
 
 end Dreggference.Evm.Sym
