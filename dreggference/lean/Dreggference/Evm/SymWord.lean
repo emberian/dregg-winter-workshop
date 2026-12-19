@@ -374,4 +374,47 @@ theorem byteLen_go_of_bounds : ∀ (n k v : Nat), n ≤ k → v < 256 ^ n → (n
         rw [Nat.le_div_iff_mul_le (by decide)]
         simpa [Nat.pow_succ] using hlo'
 
+theorem byteLen_go_succ (k v : Nat) :
+    byteLen.go (k + 1) v = (if v = 0 then 0 else 1) + byteLen.go k (v / 256) := by
+  simp only [byteLen.go]
+  split
+  · rename_i h; subst h
+    cases k <;> simp [byteLen.go]
+  · omega
+
+theorem iszero2_toNat (env : Env) (y : Expr) :
+    ((Expr.op1 .iszero (.op1 .iszero y)).eval env).toNat = if (y.eval env).toNat = 0 then 0 else 1 := by
+  have e : ∀ a : U256, (a.eqCheck 0).toNat = if a.toNat = 0 then 1 else 0 := by
+    intro a
+    unfold U256.eqCheck
+    by_cases h : a = 0
+    · rw [if_pos h, if_pos (U256.toNat_eq_zero.mpr h)]; rfl
+    · rw [if_neg h, if_neg (fun h' => h (U256.toNat_eq_zero.mp h'))]; rfl
+  show ((((y.eval env).eqCheck 0)).eqCheck 0).toNat = _
+  rw [e, e]
+  split <;> simp_all
+
+/-- `byteLenE k y` is `byteLen.go k` of `y`'s value. -/
+theorem byteLenE_eval (env : Env) : ∀ (k : Nat) (y : Expr), k ≤ 32 →
+    ((byteLenE k y).eval env).toNat = byteLen.go k (y.eval env).toNat
+  | 0, _, _ => by simp [byteLenE, Expr.eval, lit_toNat, byteLen.go]
+  | k + 1, y, hk => by
+    have ih := byteLenE_eval env k (.op2 .shr (.lit 8) y) (by omega)
+    have hs : ((Expr.op2 .shr (.lit 8) y).eval env).toNat = (y.eval env).toNat / 256 := by
+      show ((y.eval env) >>> (Nat.toU256 8).toNat).toNat = _
+      rw [U256.toNat_shiftRight, lit_toNat, Nat.shiftRight_eq_div_pow]; rfl
+    rw [hs] at ih
+    show ((Expr.op1 .iszero (.op1 .iszero y)).eval env +
+      (byteLenE k (.op2 .shr (.lit 8) y)).eval env).toNat = _
+    rw [U256.toNat_add, iszero2_toNat, ih, byteLen_go_succ]
+    have := byteLen_go_le k ((y.eval env).toNat / 256)
+    apply Nat.mod_eq_of_lt
+    have : (32 : Nat) + 1 < W := by decide
+    split <;> omega
+
+/-- The word `byteLenE 32 x` is the number of significant bytes of `x`: what `EXP` pays for. -/
+theorem byteLenE_eval32 (env : Env) (x : Expr) :
+    ((byteLenE 32 x).eval env).toNat = byteLen (x.eval env).toNat :=
+  byteLenE_eval env 32 x (Nat.le_refl _)
+
 end Dreggference.Evm.Sym
