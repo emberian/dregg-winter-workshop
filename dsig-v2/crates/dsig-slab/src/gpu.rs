@@ -767,3 +767,19 @@ pub(crate) fn record_pointer_link_row_stats(session_stats: PointerLinkRowStats) 
         s.pointer_link_row_gpu_kernel_ms += session_stats.gpu_kernel_ms;
     });
 }
+
+/// Reserve the device memory of one slab proof on this thread's [`try_with_gpu`] scope before its
+/// device work starts (`None` outside a scope). A slab proof's coprocessors size their device
+/// sessions from block plans and entry counts they build during the proof, so no formula bounds
+/// its peak before it starts: it reserves the whole card ([`PhaseBytes::CARD`]), waiting until
+/// no other phase holds memory. Sidecar phases run beside each other and beside the slab
+/// prover's host work.
+pub(crate) fn reserve_proof(phase: &'static str) -> Option<dsig_vulkan::service::Reservation> {
+    use dsig_vulkan::service::PhaseBytes;
+    let client = scoped_client()?;
+    Some(
+        client
+            .reserve(PhaseBytes { phase, own: PhaseBytes::CARD, shared: Vec::new() })
+            .unwrap_or_else(|e| panic!("Vulkan reservation failed inside try_with_gpu scope: {e}")),
+    )
+}

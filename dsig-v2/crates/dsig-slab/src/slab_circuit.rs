@@ -2261,6 +2261,8 @@ fn prove_slab_circuit_layout(
     let shapes = plan.shapes();
     let statement = circuit.statement_bytes(pub_io, context);
     let data = circuit.fill_table_words(&plan, witness, &statement, rng)?;
+    #[cfg(feature = "vulkan")]
+    let _reservation = crate::gpu::reserve_proof("slab proof");
 
     for _ in 0..MAX_GP_RETRIES {
         let mut t = BinTranscript::new(TRANSCRIPT_TAG);
@@ -2646,6 +2648,9 @@ fn prove_transparent_opened(
     laps.lap("transparent: plan");
     let statement = circuit.statement_bytes(pub_io, context);
     let params = transparent_params(&plan.layout, target, dest)?;
+    // The table's ARX slots are written on the device, so the reservation starts before it.
+    #[cfg(feature = "vulkan")]
+    let _reservation = crate::gpu::reserve_proof("slab transparent proof");
     #[cfg(feature = "vulkan")]
     let (data, resident) = circuit.fill_table_words_resident(&plan, witness, &statement, rng, direct)?;
     #[cfg(not(feature = "vulkan"))]
@@ -3042,6 +3047,8 @@ pub fn prove_slab_circuit_batch(
     let circuits: Vec<&LoadedSlabCircuit> = items.iter().map(|item| item.circuit).collect();
     fill_arx_slots(&circuits, witnesses, &plan.arx_cos, &plan.layout, &mut data)?;
 
+    #[cfg(feature = "vulkan")]
+    let _reservation = crate::gpu::reserve_proof("slab batch proof");
     for _ in 0..MAX_GP_RETRIES {
         let mut t = BinTranscript::new(BATCH_TRANSCRIPT_TAG);
         let mut prover =
