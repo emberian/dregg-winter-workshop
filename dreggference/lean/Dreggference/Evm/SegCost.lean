@@ -1384,8 +1384,8 @@ def liftFrame (feats : List Sym.Feature) (tables : Std.HashMap Nat Sym.Code) (lb
         if fits then
           let mut hist := lb.offHist
           let mut nz := 0
-          for b in bs do
-            let v := (b.eval env).toNat % 32
+          for bv in Seg.evals env bs do
+            let v := bv.toNat % 32
             hist := hist.insert v (hist.getD v 0 + 1)
             if v != 0 then nz := nz + 1
           lb := { lb with shapesOf := lb.shapesOf.insert tk ((lb.shapesOf.getD tk {}).insert sk),
