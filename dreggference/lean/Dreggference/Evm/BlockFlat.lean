@@ -101,7 +101,8 @@ who discharges it:
     `hdet` holds the links with each frame's gas rows and the gas words the replay does not settle
     (`KeyTree.Linked` with `CallTreeGas.Tree.GasRest`: original words, the callees' account words,
     the call records' child endings), that the tree's accesses are `evs` (`KeyTree.acc`), and a
-    finished result's logs and no self-destruct (`RootEnd.Rest`); the touched-account sweep is
+    finished result's logs (`RootEnd.Rest`; that it schedules no self-destruct is
+    `CallTreeEnd.KeyTree.res_noSD`); the touched-account sweep is
     asked only of forks that sweep (`SweepNeeds`). Built towards it: a path frame's environment is
     a function of its published words (`CallTree.keyStmt`, `SymLoads`); every instruction a frame
     runs reads the world's state only at the keys its accesses record or the recipient's existence
@@ -110,7 +111,7 @@ who discharges it:
     `SymWarm`), and the replay of a frame's accesses, words and warmth, gives every warmth,
     current-word and cold-bit clause of its gas-word match (`CallTreeGas.Tree.acc_gas`). Open: the
     accesses and links described by the published
-    words alone, `RootEnd.Rest` from the frames' logs and metered trees); none
+    words alone, `RootEnd.Rest` from the frames' published logs); none
     for a codeless
     target (`TxTreeStmt.emptyRuns` is proved); for a delegating target, the delegate's frame; for
     a precompile target (`preStmt`), the precompile's run at entry, a circuit per precompile (none
