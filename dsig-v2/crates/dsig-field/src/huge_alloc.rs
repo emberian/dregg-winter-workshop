@@ -82,8 +82,26 @@ fn advise(p: *mut u8, l: Layout) {
     let _ = (p, l);
 }
 
-// SAFETY: every block comes from `System` with the layout `block(l)`, and is given back to
-// `System` with the same layout (`block` depends only on `l`, which the caller passes again).
+/// Advise the whole huge pages inside `size` bytes from `p` (an unaligned block).
+#[inline]
+fn advise_interior(p: *mut u8, size: usize) {
+    #[cfg(target_os = "linux")]
+    if !p.is_null() && enabled() {
+        let start = (p as usize).next_multiple_of(HUGE);
+        let end = (p as usize + size) & !(HUGE - 1);
+        if end > start {
+            // SAFETY: `start .. end` lies inside the block; the advice changes how its pages are
+            // backed, not their contents.
+            unsafe { libc::madvise(start as *mut libc::c_void, end - start, libc::MADV_HUGEPAGE) };
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (p, size);
+}
+
+// SAFETY: every block comes from `System`, with the layout `block(l)` (or, zeroed, with `l`), and
+// is given back to `System` with `block(l)` (`block` depends only on `l`, which the caller passes
+// again); on Unix `System` frees both with `free`.
 unsafe impl GlobalAlloc for HugeAlloc {
     #[inline]
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
@@ -94,12 +112,20 @@ unsafe impl GlobalAlloc for HugeAlloc {
         p
     }
 
+    /// A large zeroed block keeps the system allocator's own layout: `calloc` maps fresh zero
+    /// pages without writing them, where an aligned allocation would be zeroed by one pass on the
+    /// calling thread before the advice could apply. Its whole huge pages are advised; it is given
+    /// back through the same `free` as an aligned block (`System`'s `dealloc` on Unix frees any
+    /// alignment with `free`).
     #[inline]
     unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
-        let b = block(l);
+        if block(l) == l {
+            // SAFETY: as in `alloc`.
+            return unsafe { System.alloc_zeroed(l) };
+        }
         // SAFETY: as in `alloc`.
-        let p = unsafe { System.alloc_zeroed(b) };
-        advise(p, b);
+        let p = unsafe { System.alloc_zeroed(l) };
+        advise_interior(p, l.size());
         p
     }
 
