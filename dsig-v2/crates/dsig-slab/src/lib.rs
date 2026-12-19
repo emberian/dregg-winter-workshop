@@ -18,8 +18,6 @@
 //!   rank-1 lane-collapsed [`SimdWordAndCo`], and ragged multi-region [`RaggedSimdWordAndCo`].
 //! * [`intmul`]: integer multiplication rows over committed words, in place, argued in the
 //!   exponent of `GF(2^320)^*` ([`IntMulCo`]).
-//! * [`self_shout`]: read-only lookups into a committed write-once arena segment, no Twist
-//!   ([`SelfShoutCo`]).
 //! * [`channel`]: zero-extra-column char-2 UFD multiplicative multiset channels ([`ChannelCo`]).
 //! * [`piop`]: a `dsig-piop` descriptor whose committed columns are bit columns of a segment,
 //!   its `Ext5` evaluation claims bridged by [`dsig_ring_switch::bitz_bridge`].
@@ -71,7 +69,6 @@ pub mod micro_voleith;
 pub mod piop;
 pub mod quad;
 pub mod pointer_link;
-pub mod self_shout;
 pub mod skip;
 pub mod slab;
 pub mod slab_circuit;
@@ -113,7 +110,6 @@ pub use micro_voleith::{
     MicroVoleithError, MicroVoleithProfile, MicroVoleithProof, MicroVoleithProver,
 };
 pub use pointer_link::{LinkHost, LinkPort, LinkTarget, PointerLinkCo, PointerLinkError, PointerLinkProof, TargetPart};
-pub use self_shout::{SelfShoutCo, SelfShoutError, SelfShoutProof, ShoutDigitBase};
 pub use slab_circuit::{
     LoadedSlabCircuit, SLAB_CIRCUIT_TRANSCRIPT_TAG, SlabCircuitError,
     SlabCircuitPlan, SlabCircuitProof, decode_coprocessor_proofs, encode_coprocessor_proofs,

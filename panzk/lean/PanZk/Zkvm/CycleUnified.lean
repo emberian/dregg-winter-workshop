@@ -4,7 +4,7 @@ import Dsig.Verifier.UnifiedDyn
 
 /-! # A cycle child's verifier with its unified argument in split form
 
-A cycle child is verified by its KeccakCo GKR, its SelfShoutCo lookup, its
+A cycle child is verified by its KeccakCo GKR, its PointerLinkCo lookup, its
 `UnifiedStepCo` argument (whose prior claims are those coprocessors' claims)
 and the BinPcs opening of the unified argument's table claim. Only the
 unified argument reads the child key's static values, and those are what the

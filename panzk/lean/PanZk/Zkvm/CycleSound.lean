@@ -945,7 +945,7 @@ abbrev StepField (R : List Word → List Word → List Word → Prop) (H : Compr
       on its own tape. `CyclePool.resolve2_field` proves it for every
       experiment whose `pooled` is `CyclePool.Pool.pooled` (per child a
       recorded held proof: its unified argument at the proposed answers with
-      the key read at the fresh point, its KeccakCo and SelfShoutCo, leaving
+      the key read at the fresh point, its KeccakCo and PointerLinkCo, leaving
       its table claim; and one forest opening of all their roots at those
       claims), from `CycleUnified.Registered` (through `CycleUnified.split`)
       and `CyclePool.PoolExtraction`. `CyclePool.pool_extraction` derives

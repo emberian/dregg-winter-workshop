@@ -46,8 +46,7 @@ are `0, 1, x, x + 1` with `x = from_gf64(2)`. Lane `start + k` holds
 Parameter words: `0` lane variables, `1` start, `2` count.
 
 `deg2l`: the degree-two rounds `[p0, p2]` of `dsig_field::sumcheck`
-(`reduce_round` at degree 2, nodes `0, 1, x`; `SelfShoutCo`'s `k` and
-linear rounds). Lane `start + k` holds
+(`reduce_round` at degree 2, nodes `0, 1, x`). Lane `start + k` holds
 `0: claim, 1: p0, 2: p2, 3: r, 4: c2, 5: claim x, 6: (r^2 + r) c2`:
 
     (claim x) = claim x

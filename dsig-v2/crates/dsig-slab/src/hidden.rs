@@ -876,46 +876,6 @@ impl<E: crate::intmul::MulField> ApprovedHidingPayload for crate::intmul::IntMul
     }
 }
 
-impl payload_seal::Sealed for crate::self_shout::SelfShoutProof {}
-impl ApprovedHidingPayload for crate::self_shout::SelfShoutProof {
-    fn payload_field_count(&self) -> Option<usize> {
-        let d = self.prod_finals.len();
-        if d == 0
-            || !self.k_rounds.iter().all(|r| r.len() == 2)
-            || !self.prod_rounds.iter().all(|r| r.len() == d + 1)
-            || !self.lin_rounds.iter().all(|r| r.len() == 2)
-        {
-            return None;
-        }
-        let k = self.k_rounds.len().checked_mul(2)?;
-        let prod = self.prod_rounds.len().checked_mul(d.checked_add(1)?)?;
-        let oh = match &self.one_hot {
-            None => 0usize,
-            Some((rounds, _)) => {
-                if !rounds.iter().all(|r| r.len() == 3) {
-                    return None;
-                }
-                rounds.len().checked_mul(3)?.checked_add(6)?
-            }
-        };
-        let lin = self.lin_rounds.len().checked_mul(2)?;
-        1usize
-            .checked_add(k)?
-            .checked_add(2)?
-            .checked_add(prod)?
-            .checked_add(d)?
-            .checked_add(oh)?
-            .checked_add(lin)?
-            .checked_add(1)
-    }
-
-    fn matches_hidden_shape(&self, shape: HiddenShape) -> bool {
-        let d = self.prod_finals.len();
-        let expected_products = d.checked_add(if self.one_hot.is_some() { 3 } else { 0 });
-        d > 0 && expected_products == Some(shape.products) && self.payload_field_count() == Some(shape.sends)
-    }
-}
-
 impl payload_seal::Sealed for dsig_twist::TwistProof {}
 impl ApprovedHidingPayload for dsig_twist::TwistProof {
     fn payload_field_count(&self) -> Option<usize> {
@@ -2096,7 +2056,6 @@ mod tests {
         crate::zk::assert_hiding::<HiddenProof<crate::binext_mul::SimdBinExtMulProof>>();
         crate::zk::assert_hiding::<HiddenProof<crate::wiring::WiringProof>>();
         crate::zk::assert_hiding::<HiddenProof<crate::intmul::IntMulProof>>();
-        crate::zk::assert_hiding::<HiddenProof<crate::self_shout::SelfShoutProof>>();
         crate::zk::assert_hiding::<HiddenProof<dsig_twist::TwistProof>>();
         crate::zk::assert_hiding::<HiddenProof<dsig_twist::TwistContinuationProof>>();
         crate::zk::assert_hiding::<HiddenProof<FieldPayload>>();

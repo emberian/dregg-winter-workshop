@@ -36,7 +36,7 @@ verifier in split form and proves `resolve` from two hypotheses kept outside
 Who discharges the hypotheses. `Split` is stated over the parameter `V`; it
 is instantiated by the compiled child verifier when its split into a
 proof-dependent part and static answers is stated per coprocessor (for a
-cycle child: KeccakCo, SelfShoutCo, `UnifiedStepCo::verify_with` and the
+cycle child: KeccakCo, PointerLinkCo, `UnifiedStepCo::verify_with` and the
 BinPcs opening), with `accepts` that verifier and `dyn` its proof-dependent
 part, together with the registration fact that the key list's maps are
 `KeyWeight.Key.maps` of the registered keys (`CycleDegree.Evaluated`), whose
