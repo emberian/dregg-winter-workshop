@@ -1603,6 +1603,137 @@ mod tests {
         }
     }
 
+    /// A bare opening (`pcs::verify`, `pcs::verify_with_words`, full fibers) runs the compiled
+    /// entry with the bare binding (`BinPcsC.bindBare`), which decides as the Rust replay
+    /// (`verify_replay` with `Binding::Bare`) does: at plan-table shapes it takes the honest
+    /// opening, with and without a word claim, and leaves the transcript where the replay leaves
+    /// it; and each changed statement or proof is a refusal of the replay, of the compiled entry
+    /// alone and of `pcs::verify` / `verify_with_words` (`BinPcsError::Refused`, or for other
+    /// parameters any refusal of the receiver's own checks): a changed root, a
+    /// changed claim point, a changed claim value, the other destination's parameters for the same
+    /// size and target, and with a word claim the nine changes of
+    /// `verify_bound_with_words_decides_as_the_rust_replay`.
+    #[test]
+    fn verify_bare_decides_as_the_rust_replay() {
+        use crate::pcs::{open, open_with_words, verify, verify_with_words};
+        for (n, target, dest, k, seed) in [
+            (14usize, BinTarget::Qrom128, Destination::Offchain, 1usize, 71u64),
+            (18, BinTarget::Everyday80, Destination::Chain, 2, 72),
+            (20, BinTarget::Common128, Destination::Offchain, 1, 73),
+        ] {
+            let mut rng = SplitMix64::new(seed);
+            let params = BinPcsParams::for_destination(n, target, dest).expect("a plan-table shape");
+            let words: Vec<u64> = (0..1usize << params.word_vars).map(|_| rng.next_u64()).collect();
+            let (comm, state) = commit(&params, &words);
+            let claims: Vec<(Vec<BinExt>, BinExt)> = (0..k)
+                .map(|_| {
+                    let z: Vec<BinExt> = (0..n).map(|_| rand_ext(&mut rng)).collect();
+                    let v = mle_eval_bits(&words, &z);
+                    (z, v)
+                })
+                .collect();
+            let mask = (1usize << params.word_vars) - 1;
+            let mut terms: Vec<(usize, BinExt)> = (0..7).map(|i| ((i * 41 + 5) & mask, rand_ext(&mut rng))).collect();
+            terms.push((terms[2].0, rand_ext(&mut rng)));
+            let value_of = |terms: &[(usize, BinExt)]| terms.iter().fold(BinExt::ZERO, |acc, &(i, w)| acc + w.mul_gf64(GF2_64(words[i])));
+            let wc = WordClaim { value: value_of(&terms), terms };
+            let start = BinTranscript::new(b"binpcs-lean/bare");
+            let plain = open(&params, &state, &claims, &mut start.clone()).expect("honest opening");
+            let with_wc = open_with_words(&params, &state, &claims, &wc, &mut start.clone()).expect("honest opening");
+
+            // The honest openings: accepted, the transcript where the replay leaves it.
+            for (c, p) in [(None, &plain), (Some(&wc), &with_wc)] {
+                let mut tr = start.clone();
+                assert_eq!(verify_replay(Binding::Bare, &params, &comm, &claims, c, p, FiberWire::Full, &mut tr), Ok(()));
+                let mut tv = start.clone();
+                let got = match c {
+                    Some(w) => verify_with_words(&params, &comm, &claims, w, p, &mut tv),
+                    None => verify(&params, &comm, &claims, p, &mut tv),
+                };
+                assert_eq!(got, Ok(()), "n = {n} {target:?}: word claim {}", c.is_some());
+                assert_eq!(tv.state(), tr.state(), "n = {n} {target:?}: the transcript ends where the replay's does");
+                let mut tl = start.clone();
+                assert!(!compiled_verify_bound(&statement_words(&params, Binding::Bare, c), &claims, p, comm.root, &mut tl).failed());
+            }
+
+            // Changed statements and proofs: (what, parameters, root, claims, word claim, proof).
+            type Case = (&'static str, BinPcsParams, BinDigest, Vec<(Vec<BinExt>, BinExt)>, Option<WordClaim>, BinPcsProof);
+            let mut cases: Vec<Case> = Vec::new();
+            for (c, p) in [(None, &plain), (Some(wc.clone()), &with_wc)] {
+                let mut root = comm.root;
+                root[3] ^= 1;
+                cases.push(("root", params.clone(), root, claims.clone(), c.clone(), p.clone()));
+                let mut cl = claims.clone();
+                cl[0].0[n - 1] += BinExt::ONE;
+                cases.push(("claim point", params.clone(), comm.root, cl, c.clone(), p.clone()));
+                let mut cl = claims.clone();
+                cl[k - 1].1 += BinExt::ONE;
+                cases.push(("claim value", params.clone(), comm.root, cl, c.clone(), p.clone()));
+                let other = if dest == Destination::Chain { Destination::Offchain } else { Destination::Chain };
+                if let Ok(q) = BinPcsParams::for_destination(n, target, other)
+                    && q.descriptor_words() != params.descriptor_words()
+                {
+                    cases.push(("other destination's parameters", q, comm.root, claims.clone(), c.clone(), p.clone()));
+                }
+            }
+            let with = |c: WordClaim| (Some(c), with_wc.clone());
+            let mut wcases: Vec<(&str, Option<WordClaim>, BinPcsProof)> = Vec::new();
+            let (c, p) = with(WordClaim { value: wc.value + BinExt::ONE, ..wc.clone() });
+            wcases.push(("word claim value", c, p));
+            let mut c = wc.clone();
+            c.terms[1].1 += BinExt::ONE;
+            let (c, p) = with(c);
+            wcases.push(("weight", c, p));
+            let mut c = wc.clone();
+            c.terms[0].0 ^= 1;
+            let (c, p) = with(c);
+            wcases.push(("index", c, p));
+            let mut c = wc.clone();
+            c.terms[3].0 = 1 << params.word_vars;
+            let (c, p) = with(c);
+            wcases.push(("index past the words", c, p));
+            let mut c = wc.clone();
+            c.terms.remove(4);
+            let (c, p) = with(c);
+            wcases.push(("term dropped", c, p));
+            let mut c = wc.clone();
+            c.terms.remove(4);
+            c.value = value_of(&c.terms);
+            let (c, p) = with(c);
+            wcases.push(("term dropped with the value of the rest", c, p));
+            let mut p = with_wc.clone();
+            p.sumcheck[params.word_vars - 1][0] += BinExt::ONE;
+            wcases.push(("last sum-check message", Some(wc.clone()), p));
+            wcases.push(("claim dropped from the statement", None, with_wc.clone()));
+            wcases.push(("claim added to the statement", Some(wc.clone()), plain.clone()));
+            for (what, c, p) in wcases {
+                cases.push((what, params.clone(), comm.root, claims.clone(), c, p));
+            }
+            for (what, q, root, cl, c, p) in &cases {
+                let cm = BinCommitment { root: *root };
+                let rust = verify_replay(Binding::Bare, q, &cm, cl, c.as_ref(), p, FiberWire::Full, &mut start.clone());
+                assert!(rust.is_err(), "n = {n} {target:?}: the Rust replay takes a changed {what}");
+                let mut tl = start.clone();
+                assert!(
+                    compiled_verify_bound(&statement_words(q, Binding::Bare, c.as_ref()), cl, p, *root, &mut tl).failed(),
+                    "n = {n} {target:?}: the compiled entry takes a changed {what} ({rust:?})"
+                );
+                let got = match c {
+                    Some(w) => verify_with_words(q, &cm, cl, w, p, &mut start.clone()),
+                    None => verify(q, &cm, cl, p, &mut start.clone()),
+                };
+                // Other parameters may fail the receiver's own checks before the compiled entry
+                // (`BinPcsError::Shape`: the proof's digests at another width); every other change
+                // is refused by the compiled entry.
+                if q.descriptor_words() == params.descriptor_words() {
+                    assert_eq!(got, Err(BinPcsError::Refused), "n = {n} {target:?}: a changed {what}");
+                } else {
+                    assert!(got.is_err(), "n = {n} {target:?}: a changed {what}");
+                }
+            }
+        }
+    }
+
     /// The compiled opening's phases timed beside the Rust replay (ignored; a measurement). For each
     /// shape of `$OPENING_SHAPES` (`n:target:dest:claims`, comma separated; default the
     /// `Everyday80` chain rows at `2^18` bits with two claims and the off-chain rows at `2^27` bits,
