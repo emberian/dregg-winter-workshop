@@ -1,4 +1,5 @@
 import Dsig.Spine.IntMulExponent
+import Dsig.Sidecar.Prime
 
 /-!
 # `Dsig.Spine.IntMulBitz` — the integer facts under a BitZ front for the multiplier
@@ -16,7 +17,9 @@ integer facts that chain needs, independent of the sum-checks that produce its c
   `A_j = sum_y e_y bit_y`;
 * `query_of_columns`: if every column's root equals `g^(T_j)` for the sent `T_j`, both exponents
   below `M`, and the sent sums satisfy `sum_j c_j T_j = u (mod q)`, then the partial sums do
-  (`A_j = T_j` by `npow_inj_of_lt`), which is the integer query of the zero-check's claims.
+  (`A_j = T_j` by `npow_inj_of_lt`), which is the integer query of the zero-check's claims;
+* `q_prime`: the prototype's fixed prime `q = 2^176 - 233` is prime (a Pocklington chain checked
+  by the kernel, `Dsig.Sidecar.Prime.check_sound`), and every 64 x 64 row's sides stay below it.
 -/
 
 namespace Dsig.Spine.IntMulBitz
@@ -97,7 +100,40 @@ theorem query_of_columns {g : R} {M q u C : Nat} (h : HasOrder g M) (c A T : Nat
 
 end Domain
 
+/-! ## The fixed prime -/
+
+/-- The prototype's prime `2^176 - 233` (`dsig_slab::intmul::bitz_proto`'s `Q`). -/
+def q : Nat := 2 ^ 176 - 233
+
+/-- Its certificate: `q - 1 = 2 * 19 * 100390812696683 * 25107395873362030653452226162419112763`,
+the last factor alone above `sqrt q`, each prime by Pocklington over an earlier entry. -/
+def qCert : Dsig.Sidecar.Prime.Cert where
+  n := q
+  chain := [
+    .trial 743,
+    .trial 443,
+    .pock 346923047 2 [(743, 1), (443, 1)],
+    .trial 673,
+    .trial 47,
+    .pock 4048769 2 [(673, 1), (47, 1)],
+    .pock 31739402406753630086760110993 2 [(346923047, 1), (4048769, 1)],
+    .pock 2348715778099768626420248213483 2 [(31739402406753630086760110993, 1)],
+    .pock 597795139841953110796481575295693161 2 [(2348715778099768626420248213483, 1)],
+    .pock 25107395873362030653452226162419112763 2 [(597795139841953110796481575295693161, 1)],
+    .pock q 2 [(25107395873362030653452226162419112763, 1)]]
+
+theorem q_prime : Dsig.Sidecar.Prime.IsPrime q :=
+  Dsig.Sidecar.Prime.check_sound (c := qCert) (by decide +kernel)
+
+/-- Both sides of a `64 x 64 -> 128` row stay below `q`, so a row modulo `q` is the row. -/
+theorem word_row_exact {a b c : List Nat} {w : Nat → BitVec 64} (ha : a.length = 1) (hb : b.length = 1)
+    (hc : c.length = 2) (h : prodsVal w (SumRow.product a b c).prods % q = linsVal w (SumRow.product a b c).lins % q) :
+    prodsVal w (SumRow.product a b c).prods = linsVal w (SumRow.product a b c).lins := by
+  apply SumRow.exact_mod _ _ h
+  · simp only [SumRow.product, prodsMax, ha, hb]; decide
+  · simp only [SumRow.product, linsMax, hc]; decide
+
 end Dsig.Spine.IntMulBitz
 
 #assert_std_axioms Dsig.Spine.IntMulBitz.SumRow.exact_mod Dsig.Spine.IntMulBitz.leafProd_npow
-  Dsig.Spine.IntMulBitz.query_of_columns
+  Dsig.Spine.IntMulBitz.query_of_columns Dsig.Spine.IntMulBitz.q_prime Dsig.Spine.IntMulBitz.word_row_exact
