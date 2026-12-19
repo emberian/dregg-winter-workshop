@@ -208,10 +208,11 @@ theorem foldFrom_tail (ty : Nat → (Nat → E) → Nat → E) (tf : Nat) :
 /-- The word's monomial coefficients, in the extension's first limb. -/
 def coeffs0 (wv : Nat) (w : Nat → GF2_64) : Nat → E := mob wv fun y => ofLimb0 (w y)
 
-/-- The ring-switching weight's multilinear extension at the coins `pref`, at the hypercube point
-`y` of the rounds left. -/
-def wAt (wv : Nat) (claims : List (Claim E)) (η α : E) (pref : List (E × E)) (y : Nat) : E :=
-  mle (pref.map Prod.fst ++ cube (wv - pref.length) y) (wf wv claims η α)
+/-- The multilinear extension of a weight table `t` (the ring-switching weight `wf`, with a word
+claim's terms batched in or not) at the coins `pref`, at the hypercube point `y` of the rounds
+left. -/
+def wAt (wv : Nat) (t : List Bool → E) (pref : List (E × E)) (y : Nat) : E :=
+  mle (pref.map Prod.fst ++ cube (wv - pref.length) y) t
 
 /-- The parts of a round polynomial `q(X) = Σ_y (F0 + X G)(W0 + X (W1 - W0))`, coefficient by
 coefficient, at the point `y`. -/
@@ -235,19 +236,20 @@ theorem eval_sumPoly (n : Nat) (a : E) : ∀ parts : List (Nat → E),
     rw [ih, rsum_add', rsum_mul']
 
 /-- **The honest member of the word `w`** for the round operator `ty` and its high coefficient
-`tyH`, at `wv` word variables, `tf` fold rounds and `fv` final variables. -/
+`tyH`, at `wv` word variables, `tf` fold rounds and `fv` final variables, against the weight table
+`wt η α` (`wf` for evaluation claims; `claimWeight` with a word claim). -/
 def honestMember (ty : Nat → (Nat → E) → Nat → E) (tyH : Nat → (Nat → E) → E) (wv tf fv : Nat)
-    (claims : List (Claim E)) (w : Nat → GF2_64) : (BinPcsMember bin320) :=
+    (wt : E → E → List Bool → E) (w : Nat → GF2_64) : (BinPcsMember bin320) :=
   let P := fun pref => foldFrom ty tf 0 (coeffs0 wv w) pref
   let k := fun (pref : List (E × E)) => wv - (pref.length + 1)
   let F0 := fun (pref : List (E × E)) y => evalM (fun j => P pref (2 * j)) (cube (k pref) y)
   let G := fun (pref : List (E × E)) y => evalM (fun j => P pref (2 * j + 1)) (cube (k pref) y)
   let T := fun (pref : List (E × E)) y => evalM (ty pref.length (P pref)) (cube (k pref) y)
-  let W0 := fun η α (pref : List (E × E)) y => wAt wv claims η α pref (2 * y)
-  let W1 := fun η α (pref : List (E × E)) y => wAt wv claims η α pref (2 * y + 1)
+  let W0 := fun η α (pref : List (E × E)) y => wAt wv (wt η α) pref (2 * y)
+  let W1 := fun η α (pref : List (E × E)) y => wAt wv (wt η α) pref (2 * y + 1)
   { wTable := w
     Tsum := fun η α pref => rsum (2 ^ (wv - pref.length)) fun y =>
-      mul (evalM (P pref) (cube (wv - pref.length) y)) (wAt wv claims η α pref y)
+      mul (evalM (P pref) (cube (wv - pref.length) y)) (wAt wv (wt η α) pref y)
     Q := fun η α pref => sumPoly (2 ^ k pref) (qParts (F0 pref) (G pref) (W0 η α pref) (W1 η α pref))
     E := fun η α pref => sumPoly (2 ^ k pref) (eParts (T pref) (W0 η α pref) (W1 η α pref))
     trueP := fun rs => P rs 0
@@ -256,25 +258,23 @@ def honestMember (ty : Nat → (Nat → E) → Nat → E) (tyH : Nat → (Nat �
 
 /-! ## It is honest -/
 
-theorem wAt_nil (wv : Nat) (claims : List (Claim E)) (η α : E) (y : Nat) (hy : y < 2 ^ wv) :
-    wAt wv claims η α [] y = trueWeight wv claims η α y := by
+theorem wAt_nil (wv : Nat) (t : List Bool → E) (y : Nat) :
+    wAt wv t [] y = t (lsbBits wv y) := by
   unfold wAt cube
   simp only [List.map_nil, List.nil_append, List.length_nil, Nat.sub_zero]
   rw [mle_bits]
-  unfold wf
-  rw [bitsNat_lsbBits wv y hy]
 
-theorem wAt_full (wv : Nat) (claims : List (Claim E)) (η α : E) (rs : List (E × E))
-    (h : rs.length = wv) : wAt wv claims η α rs 0 = mle (rs.map Prod.fst) (wf wv claims η α) := by
+theorem wAt_full (wv : Nat) (t : List Bool → E) (rs : List (E × E))
+    (h : rs.length = wv) : wAt wv t rs 0 = mle (rs.map Prod.fst) t := by
   unfold wAt
   rw [h, Nat.sub_self]
   show mle (rs.map Prod.fst ++ []) _ = _
   rw [List.append_nil]
 
-theorem wAt_split (wv : Nat) (claims : List (Claim E)) (η α : E) (pref : List (E × E)) (y : Nat)
+theorem wAt_split (wv : Nat) (t : List Bool → E) (pref : List (E × E)) (y : Nat)
     (h : pref.length < wv) (b : Bool) :
-    wAt wv claims η α pref (2 * y + (if b then 1 else 0)) =
-      mle ((pref.map Prod.fst ++ [bit b]) ++ cube (wv - (pref.length + 1)) y) (wf wv claims η α) := by
+    wAt wv t pref (2 * y + (if b then 1 else 0)) =
+      mle ((pref.map Prod.fst ++ [bit b]) ++ cube (wv - (pref.length + 1)) y) t := by
   unfold wAt cube
   rw [show wv - pref.length = (wv - (pref.length + 1)) + 1 by omega]
   cases b
@@ -285,55 +285,61 @@ theorem wAt_split (wv : Nat) (claims : List (Claim E)) (η α : E) (pref : List 
     rw [lsbBits_odd]
     simp only [List.map_cons, List.append_assoc, List.cons_append, List.nil_append]
 
-theorem wAt_snoc (wv : Nat) (claims : List (Claim E)) (η α : E) (pref : List (E × E)) (x : E × E)
+theorem wAt_snoc (wv : Nat) (t : List Bool → E) (pref : List (E × E)) (x : E × E)
     (y : Nat) (h : pref.length < wv) :
-    wAt wv claims η α (pref ++ [x]) y =
-      add (wAt wv claims η α pref (2 * y))
-        (mul x.1 (sub (wAt wv claims η α pref (2 * y + 1)) (wAt wv claims η α pref (2 * y)))) := by
-  have h0 := wAt_split wv claims η α pref y h false
-  have h1 := wAt_split wv claims η α pref y h true
+    wAt wv t (pref ++ [x]) y =
+      add (wAt wv t pref (2 * y))
+        (mul x.1 (sub (wAt wv t pref (2 * y + 1)) (wAt wv t pref (2 * y)))) := by
+  have h0 := wAt_split wv t pref y h false
+  have h1 := wAt_split wv t pref y h true
   simp only [Bool.false_eq_true, ↓reduceIte, Nat.add_zero] at h0 h1
   rw [h0, h1]
   unfold wAt
   simp only [List.map_append, List.map_cons, List.map_nil, List.length_append, List.length_singleton]
-  exact mle_interp (wf wv claims η α) x.1 (pref.map Prod.fst) _
+  exact mle_interp t x.1 (pref.map Prod.fst) _
 
-/-- **Every word's member is honest, for every round operator.** At a shape with
-`finalVars ≤ wordVars`, for claims on `6 + wordVars` variables, the member of any word `w` with any
-`β` operator `ty` and high term `tyH` is `Honest` for the verifier's `finalEvalOf` and `wEvalOf`. -/
-theorem honestMember_honest (p : BinPcsShape) (hfv : p.finalVars ≤ p.wordVars)
-    (claims : List (Claim E)) (hcl : ∀ cl ∈ claims, cl.1.length = 6 + p.wordVars)
-    (ty : Nat → (Nat → E) → Nat → E) (tyH : Nat → (Nat → E) → E) (w : Nat → GF2_64) :
-    (honestMember ty tyH p.wordVars p.totalFolds p.finalVars claims w).Honest p claims none
-      (finalEvalOf p.finalVars) (wEvalOf claims) := by
+/-- **Every word's member is honest against any weight table, for every round operator.** At a
+shape with `finalVars ≤ wordVars`, the member of any word `w` with any `β` operator `ty` and high
+term `tyH`, against a weight table `wt` whose sum against the word is the batch the verifier starts
+from (`hstart`) and whose multilinear extension is the verifier's `wEval` (`hend`), is `Honest`
+for `finalEvalOf` and `wEval`. -/
+theorem honestMember_honest_of (p : BinPcsShape) (hfv : p.finalVars ≤ p.wordVars)
+    (claims : List (Claim E)) (wc : Option (WordClaimOn E)) (wt : E → E → List Bool → E)
+    (wEval : E → E → List E → E) (w : Nat → GF2_64)
+    (hstart : ∀ η α, rsum (2 ^ p.wordVars) (fun y => mul (ofLimb0 (w y)) (wt η α (lsbBits p.wordVars y))) =
+      withWord claims.length η
+        (query 320 (2 ^ p.wordVars) (fun k y => extBit (combinedHiWeight p.wordVars claims η y) k)
+          (fun y => ofLimb0 (w y)) α) (wc.map fun x => wordTrue w x.1))
+    (hend : ∀ η α (rs : List (E × E)), rs.length = p.wordVars →
+      mle (rs.map Prod.fst) (wt η α) = wEval η α (rs.map Prod.fst))
+    (ty : Nat → (Nat → E) → Nat → E) (tyH : Nat → (Nat → E) → E) :
+    (honestMember ty tyH p.wordVars p.totalFolds p.finalVars wt w).Honest p claims wc
+      (finalEvalOf p.finalVars) wEval := by
   have htf : p.totalFolds + p.finalVars = p.wordVars := by unfold BinPcsShape.totalFolds; omega
   let wv := p.wordVars
   let P := fun pref => foldFrom ty p.totalFolds 0 (coeffs0 wv w) pref
   refine ⟨fun η α => ?_, fun η α rs hrs => ?_, fun _ _ _ _ => by simp [honestMember, sumPoly, qParts],
     fun _ _ _ _ => by simp [honestMember, sumPoly, eParts], fun η α pref hp => ?_,
     fun η α pref x hp => ?_, fun rs hrs => ?_⟩
-  · -- The sum-check starts at the ring-switched claim.
+  · -- The sum-check starts at the batch.
     show rsum (2 ^ (wv - 0)) _ = _
-    rw [query_eq_rsum_trueWeight, Nat.sub_zero]
+    rw [Nat.sub_zero]
+    refine Eq.trans ?_ (hstart η α)
     refine rsum_congr' _ fun y hy => ?_
-    show mul (evalM (coeffs0 wv w) (cube wv y)) (wAt wv claims η α [] y) = _
-    rw [wAt_nil _ _ _ _ _ hy]
+    show mul (evalM (coeffs0 wv w) (cube wv y)) (wAt wv (wt η α) [] y) = _
+    rw [wAt_nil]
     unfold coeffs0
     rw [evalM_mob _ _ _ hy]
-    rfl
   · -- It ends at `trueP · wEval`.
     show rsum (2 ^ (wv - rs.length)) _ = _
     rw [hrs, Nat.sub_self]
-    show add zero (mul (evalM (P rs) (cube 0 0)) (wAt wv claims η α rs 0)) = _
-    rw [wAt_full _ _ _ _ _ hrs, wEvalOf_eq_mle claims η α _ (by
-      intro cl hc; rw [List.length_map, hrs]; exact hcl cl hc)]
-    unfold wf
-    rw [List.length_map, hrs, zero_add]
+    show add zero (mul (evalM (P rs) (cube 0 0)) (wAt wv (wt η α) rs 0)) = _
+    rw [wAt_full _ _ _ hrs, hend η α rs hrs, zero_add]
     rfl
   · -- `q(0) + q(1)` is the current partial sum.
     show add ((sumPoly _ _).eval zero) ((sumPoly _ _).eval one) =
       rsum (2 ^ (wv - pref.length)) fun y =>
-        mul (evalM (P pref) (cube (wv - pref.length) y)) (wAt wv claims η α pref y)
+        mul (evalM (P pref) (cube (wv - pref.length) y)) (wAt wv (wt η α) pref y)
     rw [eval_sumPoly, eval_sumPoly, ← rsum_add']
     rw [show wv - pref.length = (wv - (pref.length + 1)) + 1 by omega, Nat.pow_succ, Nat.mul_comm,
       rsum_even_odd, ← rsum_add']
@@ -345,7 +351,7 @@ theorem honestMember_honest (p : BinPcsShape) (hfv : p.finalVars ≤ p.wordVars)
     have hl : (pref ++ [x]).length = pref.length + 1 := by simp
     show rsum (2 ^ (wv - (pref ++ [x]).length)) (fun y =>
         mul (evalM (P (pref ++ [x])) (cube (wv - (pref ++ [x]).length) y))
-          (wAt wv claims η α (pref ++ [x]) y)) = affNext _ (sumPoly _ _) (sumPoly _ _) x.1 x.2
+          (wAt wv (wt η α) (pref ++ [x]) y)) = affNext _ (sumPoly _ _) (sumPoly _ _) x.1 x.2
     rw [hl]
     have hP : P (pref ++ [x]) = foldStep ty p.totalFolds pref.length (P pref) x :=
       foldFrom_snoc ty p.totalFolds pref x _
@@ -355,13 +361,13 @@ theorem honestMember_honest (p : BinPcsShape) (hfv : p.finalVars ≤ p.wordVars)
     · simp only [hf, decide_true, ↓reduceIte]
       rw [eval_sumPoly, eval_sumPoly, ← rsum_mul', ← rsum_add']
       refine rsum_congr' _ fun y _ => ?_
-      rw [evalM_add, evalM_add, evalM_mul, evalM_mul, wAt_snoc _ _ _ _ _ _ _ hp]
+      rw [evalM_add, evalM_add, evalM_mul, evalM_mul, wAt_snoc _ _ _ _ _ hp]
       simp only [qParts, eParts, List.map_cons, List.map_nil, UniPoly.evalCoeffs]
       field_alg
     · simp only [hf, decide_false, Bool.false_eq_true, ↓reduceIte]
       rw [eval_sumPoly]
       refine rsum_congr' _ fun y _ => ?_
-      rw [evalM_add, evalM_mul, wAt_snoc _ _ _ _ _ _ _ hp]
+      rw [evalM_add, evalM_mul, wAt_snoc _ _ _ _ _ hp]
       simp only [qParts, List.map_cons, List.map_nil, UniPoly.evalCoeffs]
       field_alg
   · -- The final polynomial's low coefficients evaluate to `trueP`.
@@ -377,6 +383,126 @@ theorem honestMember_honest (p : BinPcsShape) (hfv : p.finalVars ≤ p.wordVars)
       conv => lhs; rw [← List.take_append_drop p.totalFolds rs]
       rw [foldFrom_append, Nat.zero_add, List.length_take, Nat.min_eq_left (by omega)]
     rw [hsplit, foldFrom_tail ty _ _ _ _ (Nat.le_refl _), List.map_drop]
+
+/-- **Every word's member is honest, for every round operator.** At a shape with
+`finalVars ≤ wordVars`, for claims on `6 + wordVars` variables, the member of any word `w` with any
+`β` operator `ty` and high term `tyH` is `Honest` for the verifier's `finalEvalOf` and `wEvalOf`:
+`honestMember_honest_of` at the weight `wf`. -/
+theorem honestMember_honest (p : BinPcsShape) (hfv : p.finalVars ≤ p.wordVars)
+    (claims : List (Claim E)) (hcl : ∀ cl ∈ claims, cl.1.length = 6 + p.wordVars)
+    (ty : Nat → (Nat → E) → Nat → E) (tyH : Nat → (Nat → E) → E) (w : Nat → GF2_64) :
+    (honestMember ty tyH p.wordVars p.totalFolds p.finalVars (wf p.wordVars claims) w).Honest p claims
+      none (finalEvalOf p.finalVars) (wEvalOf claims) := by
+  refine honestMember_honest_of p hfv claims none (wf p.wordVars claims) (wEvalOf claims) w
+    (fun η α => ?_) (fun η α rs hrs => ?_) ty tyH
+  · show _ = query 320 _ _ _ α
+    rw [query_eq_rsum_trueWeight]
+    refine rsum_congr' _ fun y hy => ?_
+    unfold wf
+    rw [bitsNat_lsbBits _ y hy]
+  · rw [wEvalOf_eq_mle claims η α _ (by
+      intro cl hc; rw [List.length_map, hrs]; exact hcl cl hc), List.length_map, hrs]
+    rfl
+
+/-! ## With a word claim
+
+The word claim's terms are a second weight: `Σ_j w_j [y = idx_j]` on the cube (`wordInd`). Its sum
+against the word is `wordTrue`, so the member against `claimWeight` (the ring-switching weight
+with the word's terms batched in at `η^K`) starts where the verifier with the word claim does. -/
+
+/-- The word claim's terms as a weight table: `Σ_j w_j [bitsNat bs = idx_j]`. -/
+def wordInd (terms : List (Nat × E)) (bs : List Bool) : E :=
+  terms.foldl (fun acc t => add acc (mul t.2 (ind (decide (bitsNat bs = t.1))))) zero
+
+/-- The weight table with an optional word claim batched in: `wf + η^K Σ_j w_j [· = idx_j]`. -/
+def claimWeight (wv : Nat) (claims : List (Claim E)) (wc : Option (WordClaimOn E)) (η α : E)
+    (bs : List Bool) : E :=
+  withWord claims.length η (wf wv claims η α bs) (wc.map fun x => wordInd x.1 bs)
+
+theorem rsum_mul_ind (P : Nat → E) (i : Nat) :
+    ∀ n, i < n → rsum n (fun y => mul (P y) (ind (decide (y = i)))) = P i
+  | 0, h => absurd h (Nat.not_lt_zero _)
+  | n + 1, h => by
+    show add (rsum n _) (mul (P n) (ind (decide (n = i)))) = P i
+    by_cases hi : i = n
+    · subst hi
+      have h0 : rsum i (fun y => mul (P y) (ind (decide (y = i)))) = zero := by
+        rw [rsum_congr' (g := fun _ => zero) i fun y hy => by
+          rw [show decide (y = i) = false from decide_eq_false (by omega)]
+          exact mul_zero _]
+        exact rsum_zero' i
+      rw [h0, decide_eq_true rfl]
+      show add zero (mul (P i) one) = P i
+      rw [zero_add, mul_one]
+    · rw [rsum_mul_ind P i n (by omega), decide_eq_false (Ne.symm hi)]
+      show add (P i) (mul (P n) zero) = P i
+      rw [mul_zero, add_zero]
+
+theorem rsum_wordInd (P : Nat → E) (n : Nat) :
+    ∀ (terms : List (Nat × E)) (A : Nat → E), (∀ t ∈ terms, t.1 < n) →
+      rsum n (fun y => mul (P y)
+          (terms.foldl (fun acc t => add acc (mul t.2 (ind (decide (y = t.1))))) (A y))) =
+        terms.foldl (fun acc t => add acc (mul t.2 (P t.1))) (rsum n fun y => mul (P y) (A y))
+  | [], _, _ => rfl
+  | t :: ts, A, h => by
+    simp only [List.foldl_cons]
+    rw [rsum_wordInd P n ts (fun y => add (A y) (mul t.2 (ind (decide (y = t.1)))))
+      (fun t' ht' => h t' (List.mem_cons_of_mem _ ht'))]
+    congr 1
+    have hsplit : (fun y => mul (P y) (add (A y) (mul t.2 (ind (decide (y = t.1)))))) =
+        fun y => add (mul (P y) (A y)) (mul t.2 (mul (P y) (ind (decide (y = t.1))))) :=
+      funext fun y => by field_alg
+    rw [hsplit, rsum_add', rsum_mul', rsum_mul_ind P t.1 n (h t List.mem_cons_self)]
+
+/-- **The weight with a word claim starts at the verifier's batch.** For indices on the cube, the
+sum of the word against `claimWeight` is the ring-switched claim with `η^K wordTrue` batched in. -/
+theorem claimWeight_start (wv : Nat) (claims : List (Claim E)) (wc : Option (WordClaimOn E))
+    (hidx : ∀ x ∈ wc, ∀ t ∈ x.1, t.1 < 2 ^ wv) (w : Nat → GF2_64) (η α : E) :
+    rsum (2 ^ wv) (fun y => mul (ofLimb0 (w y)) (claimWeight wv claims wc η α (lsbBits wv y))) =
+      withWord claims.length η
+        (query 320 (2 ^ wv) (fun k y => extBit (combinedHiWeight wv claims η y) k)
+          (fun y => ofLimb0 (w y)) α) (wc.map fun x => wordTrue w x.1) := by
+  rw [query_eq_rsum_trueWeight]
+  have hwf : ∀ y, y < 2 ^ wv → wf wv claims η α (lsbBits wv y) = trueWeight wv claims η α y := fun y hy => by
+    unfold wf; rw [bitsNat_lsbBits _ y hy]
+  cases wc with
+  | none =>
+    exact rsum_congr' _ fun y hy => by
+      show mul _ (wf wv claims η α (lsbBits wv y)) = _
+      rw [hwf y hy]
+  | some x =>
+    have hi : ∀ y, y < 2 ^ wv → wordInd x.1 (lsbBits wv y) =
+        x.1.foldl (fun acc t => add acc (mul t.2 (ind (decide (y = t.1))))) zero := fun y hy => by
+      unfold wordInd; rw [bitsNat_lsbBits _ y hy]
+    rw [rsum_congr' (g := fun y => add (mul (ofLimb0 (w y)) (trueWeight wv claims η α y))
+        (mul (etaPow η claims.length) (mul (ofLimb0 (w y))
+          (x.1.foldl (fun acc t => add acc (mul t.2 (ind (decide (y = t.1))))) (zero : E))))) _
+      fun y hy => by
+        show mul _ (add (wf wv claims η α (lsbBits wv y)) (mul _ (wordInd x.1 (lsbBits wv y)))) = _
+        rw [hwf y hy, hi y hy]
+        field_alg]
+    rw [rsum_add', rsum_mul', rsum_wordInd (fun y => ofLimb0 (w y)) _ x.1 (fun _ => zero)
+      (hidx x rfl)]
+    have h0 : (rsum (2 ^ wv) fun y => mul (ofLimb0 (w y)) (zero : E)) = zero := by
+      rw [rsum_congr' (g := fun _ => zero) _ fun y _ => mul_zero _]; exact rsum_zero' _
+    rw [h0]
+    rfl
+
+/-- **The member with a word claim is honest.** At a shape with `finalVars ≤ wordVars`, for a word
+claim whose indices are on the cube (what `WordClaim.valid` checks), the member of any word `w`
+against `claimWeight` is `Honest` for `finalEvalOf` and any `wEval` that is the multilinear
+extension of `claimWeight` (`hend`: `BinPcsCWcVerify.mle_claimWeight` for the verifier's
+`wEvalOfWords`). -/
+theorem claimWeight_honest (p : BinPcsShape) (hfv : p.finalVars ≤ p.wordVars)
+    (claims : List (Claim E)) (wc : Option (WordClaimOn E))
+    (hidx : ∀ x ∈ wc, ∀ t ∈ x.1, t.1 < 2 ^ p.wordVars) (wEval : E → E → List E → E)
+    (hend : ∀ η α (rs : List (E × E)), rs.length = p.wordVars →
+      mle (rs.map Prod.fst) (claimWeight p.wordVars claims wc η α) = wEval η α (rs.map Prod.fst))
+    (ty : Nat → (Nat → E) → Nat → E) (tyH : Nat → (Nat → E) → E) (w : Nat → GF2_64) :
+    (honestMember ty tyH p.wordVars p.totalFolds p.finalVars (claimWeight p.wordVars claims wc) w).Honest
+      p claims wc (finalEvalOf p.finalVars) wEval :=
+  honestMember_honest_of p hfv claims wc _ wEval w
+    (fun η α => claimWeight_start p.wordVars claims wc hidx w η α) hend ty tyH
 
 /-! ## The deployed operator: `low(Y p_o)` -/
 
@@ -422,7 +548,7 @@ def yHigh (wv : Nat) (lead : List GF2_64) (step : Nat) (p : Nat → E) : E :=
 /-- **The member `pcs::open` folds**: every word's honest member with the deployed operator. -/
 def deployedMember (r : Row) (w : Nat → GF2_64) (claims : List (Claim E)) : (BinPcsMember bin320) :=
   honestMember (yOp (leading r)) (yHigh (wordVars r) (leading r)) r.shape.wordVars r.shape.totalFolds
-    r.finalVars claims w
+    r.finalVars (wf r.shape.wordVars claims) w
 
 /-- **The final polynomial `pcs::open` sends** at the fold coins `rFold`: the folded coefficients
 and the high one (claim-independent). -/
@@ -443,6 +569,7 @@ theorem honestMembers_deployed (r : Row) (hfv : r.finalVars ≤ r.shape.wordVars
     HonestMembers r (deployedMember r) (deployedFold r) :=
   fun w claims hcl => ⟨honestMember_honest r.shape hfv claims hcl _ _ w, rfl, rfl⟩
 
-#assert_std_axioms evalM_mob monoSum_map_range foldFrom_tail honestMember_honest honestMembers_deployed
+#assert_std_axioms evalM_mob monoSum_map_range foldFrom_tail honestMember_honest_of honestMember_honest
+  honestMembers_deployed rsum_mul_ind rsum_wordInd claimWeight_start claimWeight_honest
 
 end Dsig.Spine.OpeningHonest
