@@ -155,18 +155,49 @@ signature Merkle roots 1.6, the Ed25519 link 1.05, BlockId opening 0.05: **31.6 
 one host thread (30.7 s on the CPU alone). **Throughput**, from
 `consecutive_slots_in_parallel_keep_a_finite_lag` (each slot's work computed again, then its
 proofs received; the throughput is over the second half of the finishes with every slot queued
-at once):
+at once), measured at 9aff18483 on 2026-12-19, 14:57 to 16:13: a `measure`-profile binary built
+on hbox from an export of that commit (its tracked files under `dsig-v2/crates` and
+`panzk/crates` compared blob by blob with the commit's), the 2^32-bit bank step of
+`/tank/lanes/solblock`, the RX 6750 XT in the COMPUTE power profile, hbox's load 0.1 to 4.1 at
+the starts and ends of the runs. One worker proves 6 slots a stream (the rate is over the last 3
+finishes), two and four prove 8 (the last 4). Each setup ran twice on RADV and three times on
+AMDVLK, each run a new process, and a cell holds every run's figure. The threads are the
+process's pool, which the workers share.
 
-| setup | slots/s | a slot under load | boxes for 400 ms slots (proved parts) | log |
-|---|---|---|---|---|
-| GPU, 1 worker, 16 threads, test profile, receiver in the worker | 0.120 queued at once; arrivals every 6.64 s keep a flat lag of 7 s | 8.6 s, of which about 2.3 s is the receiver's checks | 17 to 21 | `q4.log` |
-| GPU, 1 worker, 16 threads, 6feb10283, test profile, receiver in the worker | 0.136; arrivals every 9.2 s keep a lag of 9 s | 7.9 s | 18 | `gpu-stream-2/old-g1/gpu-w1.log` (load 21-29) |
-| GPU, 2 workers, 15 threads, 6feb10283, test profile, receiver in the worker | 0.156 in one run (13.0 s a slot under load, queue busy 23%, 12.84 of 12.87 GB at the peak); out of device memory in the next | 13.0 s | 16, when it fits | `gpu-stream-2/g1-w2.log` (load 34), `old-g1/gpu-w2.log` |
-| GPU, 4 or 8 workers, 6feb10283, test profile | none: out of device memory in an Ed25519 GKR session | | | `old-g1/gpu-w4.log`, `gpu-w8.log` |
-| CPU, 2 workers, 16 threads, profile not recorded | 0.034 | 56.5 s | 73 | `c2.log` |
+| GPU driver, workers, pool threads | slots/s proved and received | slots/s proved only | a slot under load, received | phases' wait for room, received stream | boxes for 400 ms slots (proved and received) | logs in `gpu-lin/` |
+|---|---|---|---|---|---|---|
+| RADV, 1, 16 | 0.259, 0.255 | 0.311, 0.308 | 3.9 s | none | 9.7 | `s1-radv-w1-t16-r{1,2}.log` |
+| RADV, 2, 8 | 0.399, 0.389 | 0.414, 0.441 | 4.9 to 5.0 s | 7.1, 7.3 s | 6.3 | `s1-radv-w2-t8-r{1,2}.log` |
+| RADV, 4, 4 | 0.487, 0.483 | 0.481, 0.503 | 7.6 to 7.7 s | 27.1, 26.6 s | 5.2 | `s1-radv-w4-t4-r{1,2}.log` |
+| RADV, 1, 1 | 0.242, 0.249 | 0.289, 0.303 | 4.0 to 4.1 s | none | 10.2 | `s1-radv-w1-t1-r{1,2}.log` |
+| RADV, 2, 1 | 0.397, 0.379 | 0.357, 0.371 | 5.1 to 5.2 s | 9.0, 8.4 s | 6.4 | `s1-radv-w2-t1-r{1,2}.log` |
+| RADV, 4, 1 | 0.457, 0.462 | 0.412, 0.432 | 8.1 to 8.3 s | 31.8, 30.8 s | 5.4 | `s1-radv-w4-t1-r{1,2}.log` |
+| AMDVLK, 1, 16 | 0.256, 0.244, 0.249 | 0.262, 0.242, 0.266 | 3.9 s | none | 10.0 | `s1-amdvlk-w1-t16-r{1,2,3}.log` |
+| AMDVLK, 2, 8 | 0.311, 0.328, 0.365 | 0.272, 0.263, 0.245 | 5.4 to 6.4 s | 12.9, 11.1, 8.2 s | 6.8 to 8.0 | `s1-amdvlk-w2-t8-r{1,2,3}.log` |
+| AMDVLK, 4, 4 | 0.408, 0.451, 0.348 | 0.312, 0.438, 0.375 | 8.5 to 9.1 s | 34.2, 32.1, 33.5 s | 5.5 to 7.2 | `s1-amdvlk-w4-t4-r{1,2,3}.log` |
+| AMDVLK, 1, 1 | 0.239, 0.252, 0.236 | 0.232, 0.276, 0.219 | 4.0 to 4.2 s | none | 10.3 | `s1-amdvlk-w1-t1-r{1,2,3}.log` |
+| AMDVLK, 2, 1 | 0.333, 0.291, 0.319 | 0.274, 0.252, 0.281 | 6.1 to 6.5 s | 11.7, 12.4, 11.9 s | 7.5 to 8.6 | `s1-amdvlk-w2-t1-r{1,2,3}.log` |
+| AMDVLK, 4, 1 | 0.343, 0.312, 0.316 | 0.289, 0.353, 0.304 | 9.9 to 10.7 s | 41.4, 42.7, 38.9 s | 7.3 to 8.0 | `s1-amdvlk-w4-t1-r{1,2,3}.log` |
+| CPU, 2 workers, 16 threads, dc3a2eb87 on 12-18, profile not recorded | 0.034 | | 56.5 s | | 73 | `gpu-stream/c2.log` |
 
-With one worker the GPU service's queue holds work 16 to 18% of the time (2,707 jobs in 31.5 s,
-its thread busy 20%): the card waits on the host parts. Since 7878bdf9c every device buffer is
+On RADV the two runs of a setup differ by at most 5% received and 7% proved only, so its steps
+from one worker to two (0.257 to 0.394) and to four (0.485) are measured. The pool's size is
+not: one thread instead of 16 costs 1 to 5% received, no more than the runs differ, and 4 to
+15% proved only. Leaving the receiver out gains RADV 20% at one worker and nothing measurable at two
+or four. On AMDVLK the three runs spread by up to 30% received and 40% proved only (4 workers, 4
+threads: 0.348 to 0.451 and 0.312 to 0.438), and its bank proof alone takes 1.84 to 3.01 s where
+RADV's takes 1.48 to 1.52 s with 4 to 16 threads and 1.62 to 1.81 s with one: AMDVLK equals
+RADV at one worker and its figures do not separate two workers from four. A slot alone on RADV
+with 16 threads takes 3.64 to 3.67 s with the receiver (certificate 225 to 242 ms, Ed25519
+inputs 161 to 164, Ed25519 proof 624 to 669, bank witness 483, bank proof 1,477 to 1,504,
+receive 639 to 643). With arrivals every 1.25 / throughput the lag stays flat: 3.5 to 4.1 s at
+one worker (arrivals every 4.8 to 4.9 s), 3.7 to 6.2 s at four (every 2.6 s). A `cargo test`
+binary's times are not these: since 99664c52f the test profile runs the whole compiled witness
+check before each bank proof (`prover_check` under debug assertions), 6.8 s on this step.
+
+With one worker the GPU service's queue holds work 38 to 41% of the received stream (3,741 jobs
+in 23 to 25 s, its thread busy 46 to 50%): the card waits on the host parts. Since 7878bdf9c
+every device buffer is
 charged to the account of the proof phase that allocated it, and each phase reserves its bytes
 before its device work starts: a sidecar proof (Ed25519 batch, epoch table, certificate, pairing)
 its peak from exact formulas (on slot 482,658,308 the Ed25519 batch reserves 4.62 GB and peaks at
@@ -180,17 +211,21 @@ allocation would pass the capacity, the device-local heap less a 64th), the side
 twiddle domains (evicted least recently used unless an open phase holds them), and buffers a
 closed phase left behind, which count as fixed until freed. A thread with no reservation gets
 only the room the accounts leave, and an allocation past it is `OverEstimate` at once (phase "no
-phase"), not a wait. At bf6386287 the stream passes at 1, 2 and 4 workers on AMDVLK and RADV
-(8 not run). At 4 workers the slab proofs waited 63 to 117 s in all for the card
-over 18 reservations and the GPU was busy 28 to 47% of the run: the whole-card reservation now
-bounds the throughput. The measure-profile figures at bf6386287 differ between its commit message
-(load 37-50) and a re-run of the same commit (load 45-70) by up to a factor of two, from runs of 4
-to 8 slots; they say that it fits, not how fast. A refused job cannot wait for memory on the
+phase"), not a wait. At 9aff18483 the stream passes at 1, 2 and 4 workers on RADV and AMDVLK
+with no `OverEstimate`, `NoRoom` or `DeviceFull` in the 30 runs above (8 workers not run). The
+whole-card reservation bounds the throughput: on RADV at 4 workers and 4 threads the slab proofs
+hold the card 1.4 s each and wait 33 s in all for it over 18 reservations, a slot's bank proof
+takes 3.6 to 3.8 s under load against 1.5 s alone, and the queue holds work 67 to 68% of the
+stream. bf6386287's commit message gives 0.254 / 0.284 slots/s at 2 workers and 8 threads and a
+re-run of that commit 0.122 to 0.140 / 0.152 to 0.213, and neither is that commit on a quiet
+box: the message's binary was built from a working tree with 53 files modified by other lanes
+and ran 4 slots (a rate over 2 finishes) at load 27 to 37, and the re-run was the committed tree
+at load 45 to 70. A refused job cannot wait for memory on the
 service thread, since two provers each holding sessions would wait on each
-other. Even with them fitting, the gain is bounded by the host: at 18% of the queue a slot one
-card's kernels and transfers would serve about five workers' slots (1.3 s of queue a slot), so 2.5 slots/s need the
-device time of about 3.3 cards, and the host parts of the provers and witnesses set the box
-count. The workers x threads sweep on the CPU (1, 2, 4 workers) was not run.
+other. Were every phase to fit beside the others, the queue would still bound one card: a slot
+keeps it holding work 1.4 to 1.5 s (40% of 3.86 s at one worker, 67% of 2.05 s at four), so
+2.5 slots/s need the device time of 3.4 to 3.9 cards, and the host parts of the provers and
+witnesses set the box count. The workers x threads sweep on the CPU (1, 2, 4 workers) was not run.
 
 Before and after each change, on the rows it moves (the earlier figures are the table above
 and sb2's run of 0676114da at load 8; today's are `q3.log`, one host thread):
