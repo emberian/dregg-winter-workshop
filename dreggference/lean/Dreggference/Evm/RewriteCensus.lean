@@ -736,7 +736,7 @@ unsafe def censusTmplImpl (t : Sym.Tree) (cut : Option (Sym.Stuck × Nat)) : TC 
   | none => {}
   | some (cs, t') => Id.run do
     let P := match cut with
-      | some (st, depth) => Seg.cutSpec cs t' st depth
+      | some (st, depth) => Seg.cutSpec [] cs t' st depth
       | none => Sym.specOf cs t'
     let (pub, s0) := (allocPubVec P.size).run SlabSt.empty
     let L := P.loadsOf pub.words

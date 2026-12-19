@@ -1123,12 +1123,13 @@ as calls, then linear elimination, as `segKey` is) and the key's terms on each e
 (`entryTerms`); with `brk`, the `breakdown` of its path circuit before elimination; and `f` of the
 spec, its path circuit and the key's base (the path circuit where the Keccak lift refuses). -/
 def lowerTmplWith {α : Type} (f : Sym.PathSpec → SlabCircuit → SlabCircuit → α) (t : Sym.Tree)
-    (nHand : Option Nat) (cut : Option (Sym.Stuck × Nat)) (nw : Nat) (brk : Bool) : TStat × Option α :=
-  match t.walk [] with
+    (nHand : Option Nat) (cut : Option (Sym.Stuck × Nat)) (nw : Nat) (brk : Bool) (sp : Sym.MemShape := []) :
+    TStat × Option α :=
+  match t.walk t.lanes with
   | some (cs, t') =>
     let P := match cut with
-      | some (st, depth) => Seg.cutSpec cs t' st depth
-      | none => Sym.specOf cs t'
+      | some (st, depth) => Seg.cutSpec sp cs t' st depth
+      | none => Sym.specOf cs t' [] false [] [] sp
     let cc := ((Sym.lowerPath P).run SlabSt.empty).2.toCircuit
     let fails := (cc.andRows.filter (· == Sym.failRow)).length
     let bk := if brk then breakdown P (2 * t'.allWrites.length) nHand else {}
@@ -1146,8 +1147,9 @@ def lowerTmplWith {α : Type} (f : Sym.PathSpec → SlabCircuit → SlabCircuit 
   | none => ({}, none)
 
 /-- `lowerTmplWith` without the extra value. -/
-def lowerTmpl (t : Sym.Tree) (nHand : Option Nat) (cut : Option (Sym.Stuck × Nat)) (nw : Nat) (brk : Bool) : TStat :=
-  (lowerTmplWith (fun _ _ _ => ()) t nHand cut nw brk).1
+def lowerTmpl (t : Sym.Tree) (nHand : Option Nat) (cut : Option (Sym.Stuck × Nat)) (nw : Nat) (brk : Bool)
+    (sp : Sym.MemShape := []) : TStat :=
+  (lowerTmplWith (fun _ _ _ => ()) t nHand cut nw brk sp).1
 
 /-- The first branch along a tree's spine: its condition's shape and which side is `invalid`. -/
 def firstBranch : Sym.Tree → String
@@ -1177,19 +1179,19 @@ def leafKind : Sym.Tree → String
 directions, an ending, at a cut the ending's data, `cutOk`, `recsOk`; where the block ends the frame
 `snapOk`), then a lowered row no witness satisfies; `none` where the template has a key a witness
 can satisfy (`fails` is the circuit's count of `Sym.failRow`). -/
-def keyWhy (t : Sym.Tree) (cut : Option (Sym.Stuck × Nat)) (fails : Nat) : Option String :=
-  match t.walk [] with
+def keyWhy (t : Sym.Tree) (cut : Option (Sym.Stuck × Nat)) (fails : Nat) (sp : Sym.MemShape := []) : Option String :=
+  match t.walk t.lanes with
   | none => some s!"no walk: {firstBranch t}"
   | some (cs, t') => match t'.ends with
     | none => some s!"no ending: {leafKind t'}"
     | some (_, d, _) =>
       let refused := match cut with
-        | none => if Seg.snapOk (Sym.specOf cs t' []) then none else some "snapOk: a record or request not of the entry memory"
+        | none => if Seg.snapOk (Sym.specOf cs t' [] false [] [] sp) then none else some "snapOk: a record or request not of the entry memory"
         | some (st, depth) =>
-          if !(decide (d = Seg.cutData st.state depth)) then some "the ending's data is not the cut's"
+          if !(decide (d = Seg.cutData sp st.state depth)) then some "the ending's data is not the cut's"
           else if !(decide (Seg.memRoot st.state.mem = .entry 0)) then some "cutOk: the cut memory is not over the entry memory"
-          else if !Seg.cutOk st.state.mem then some "cutOk: a record displacement not below 2^127"
-          else if !Seg.recsOk (Seg.cutSpec cs t' st depth) st.state.mem then
+          else if !Seg.cutOk sp st.state.mem then some "cutOk: a record displacement not below 2^127"
+          else if !Seg.recsOk (Seg.cutSpec sp cs t' st depth) st.state.mem then
             some "recsOk: a record or request not of a prefix of the cut memory"
           else none
       match refused with
@@ -1209,9 +1211,24 @@ def tmplOf (cfg : Sym.Cfg) (c : Sym.Code) (start : Nat) : Tmpl :=
   | .ok t => .tree (treeKey false 7 t) t none [] 0 none
   | .error st =>
     if st.why == .fuel then
-      let t := st.pre (Seg.cutLeaf st.state depth)
-      .tree (treeKey false 7 t) t (some (Seg.pubWords 0 depth st.state.stack).length) (Seg.memBases st.state.mem) (Seg.memRecs st.state.mem).length (some (st, depth))
+      let t := st.pre (Seg.cutLeaf [] st.state depth)
+      .tree (treeKey false 7 t) t (some (Seg.pubWords 0 depth st.state.stack).length) (Seg.memBases st.state.mem) (Seg.memRecs [] st.state.mem).length (some (st, depth))
     else .stop (stopKey st) st.pc (match st.why with | .literal p => some p | _ => none)
+
+/-- An execution's environment at its block's entry, as a template instance at base 0 reads it: its
+stack words as the handed-in words, its memory as the snapshot, its return data. Words the block's
+own observing instructions return read as zero here (`TxSegs.instWords` numbers them by lifting the
+block), so a shape word that is one of them gets offset zero in this count. -/
+def execEnv (ctx : CallContext) (r : Frame.Running) : Sym.Env :=
+  let st := r.state.machine.stack
+  { ctx, store := fun _ => 0, obs := fun n => st.getD n 0, rd := fun _ => r.state.machine.returnData,
+    mem := fun _ k => mb r.state.machine.memory k, msize := fun _ => r.state.machine.memory.size }
+
+/-- The template tree of a shape: at a cut, the tree before the cut followed by the shape's cut leaf. -/
+def shapeTree (t : Sym.Tree) (cut : Option (Sym.Stuck × Nat)) (sp : Sym.MemShape) : Sym.Tree :=
+  match cut with
+  | some (st, depth) => st.pre (Seg.cutLeaf sp st.state depth)
+  | none => t
 
 /-- Per distinct template: instances, instances with a link, linked ports. -/
 structure TUse where
@@ -1258,6 +1275,17 @@ structure LiftBook where
   stopAt : Std.HashMap (Nat × Nat × Nat × Nat) (String × Nat × Nat) := {}
   /-- The words the executions have at those operands: per (stop, code, start), each value's count. -/
   stopVals : Std.HashMap (String × Nat × Nat) (Std.HashMap Nat Nat) := {}
+  /-- Per template (code, start) key: its tree and cut, and its computed memory bases with the words
+  its shape names (`Seg.shapeWordsOf`). The distinct templates (`tmpls`) are keyed by template and
+  the offsets of its shape words. -/
+  tdefs : Std.HashMap UInt64 (Sym.Tree × Option Nat × Nat × Option (Sym.Stuck × Nat) × List Sym.Expr × List Sym.Expr) := {}
+  /-- The shapes each template takes. -/
+  shapesOf : Std.HashMap UInt64 (Std.HashSet UInt64) := {}
+  /-- Executed computed memory bases (each distinct base of an executed template once per
+  execution), those whose offset in its word is not zero at run time, and the offsets' histogram. -/
+  baseAcc : Nat := 0
+  baseNZ : Nat := 0
+  offHist : Std.HashMap Nat Nat := {}
 deriving Inhabited
 
 /-- Lift and lower every executed basic block of a frame; `segs` are the frame's rule-A segment
@@ -1296,10 +1324,9 @@ def liftFrame (feats : List Sym.Feature) (tables : Std.HashMap Nat Sym.Code) (lb
       | none =>
         match tmplOf cfg c start with
         | .tree key t nHand _ nw cut =>
-          if !lb.tmpls.contains key then
-            lb := { lb with tmpls := lb.tmpls.insert key (lowerTmpl t nHand cut nw true), fcTmpl := lb.fcTmpl.add fc }
-            if let some why := keyWhy t cut ((lb.tmpls[key]?).map (·.fails) |>.getD 0) then
-              lb := { lb with noKey := lb.noKey.insert key why }
+          if !lb.tdefs.contains key then
+            let (bs, ws) := Seg.shapeWordsOf (Seg.segDepth c.getOp start) t (cut.map (·.1))
+            lb := { lb with tdefs := lb.tdefs.insert key (t, nHand, nw, cut, bs, ws), fcTmpl := lb.fcTmpl.add fc }
           lb := { lb with lifted := lb.lifted.insert k (some key) }
           pure (some key)
         | .stop why pc pos =>
@@ -1317,6 +1344,29 @@ def liftFrame (feats : List Sym.Feature) (tables : Std.HashMap Nat Sym.Code) (lb
           let kk := (why, h, start)
           let m := lb.stopVals.getD kk {}
           lb := { lb with stopVals := lb.stopVals.insert kk (m.insert w.toNat (m.getD w.toNat 0 + 1)) }
+    -- the instance's shape: its template's shape words with their offsets in its run
+    let mut skey : Option UInt64 := none
+    if let some tk := key then
+      if let some (t, nHand, nw, cut, bs, ws) := lb.tdefs[tk]? then
+        let env := execEnv fr.ctx r
+        let sp := Seg.shapeIn ws env
+        let sk := mixHash tk (hash (sp.map (·.2)))
+        if !lb.tmpls.contains sk then
+          let tsp := shapeTree t cut sp
+          lb := { lb with tmpls := lb.tmpls.insert sk (lowerTmpl tsp nHand cut nw true sp) }
+          if let some why := keyWhy tsp cut ((lb.tmpls[sk]?).map (·.fails) |>.getD 0) sp then
+            lb := { lb with noKey := lb.noKey.insert sk why }
+        if fits then
+          let mut hist := lb.offHist
+          let mut nz := 0
+          for b in bs do
+            let v := (b.eval env).toNat % 32
+            hist := hist.insert v (hist.getD v 0 + 1)
+            if v != 0 then nz := nz + 1
+          lb := { lb with shapesOf := lb.shapesOf.insert tk ((lb.shapesOf.getD tk {}).insert sk),
+                          baseAcc := lb.baseAcc + bs.length, baseNZ := lb.baseNZ + nz, offHist := hist }
+        skey := some sk
+    let key := skey
     if let some key := (if fits then key else none) then
       let e := segs.getD x { key := 0 }
       let u := lb.use.getD key {}
@@ -1460,6 +1510,15 @@ def runLift (contracts : System.FilePath) (dirs : List String) : IO UInt32 := do
     IO.println s!"templates with no key: {fmt lb.noKey.size}; covered executions and their instructions by reason:"
     for (k, (e, i)) in (lb.noKeyLanes.toArray.qsort fun a b => a.2.2 > b.2.2).extract 0 16 do
       IO.println s!"   {k}\t{fmt e}\t{fmt i}"
+    let tps := lb.tdefs.fold (fun a _ v => a + (if v.2.2.2.2.1.isEmpty then 0 else 1)) 0
+    let nbs := lb.tdefs.fold (fun a _ v => a + v.2.2.2.2.1.length) 0
+    let ndec := lb.tdefs.fold (fun a _ v => a + (v.2.2.2.2.1.filter fun b => (Sym.lowFive [] b).isSome).length) 0
+    let nws := lb.tdefs.fold (fun a _ v => a + v.2.2.2.2.2.length) 0
+    let mxw := lb.tdefs.fold (fun a _ v => max a v.2.2.2.2.2.length) 0
+    let mxs := lb.shapesOf.fold (fun a _ v => max a v.size) 0
+    let multi := lb.shapesOf.fold (fun a _ v => a + (if v.size > 1 then 1 else 0)) 0
+    IO.println s!"memory bases (Sym.MemShape): templates (code, start) {fmt lb.tdefs.size}, with a computed base {fmt tps}; computed bases {fmt nbs}, decided by their form alone (lowFive []) {fmt ndec}; shape words named {fmt nws} (most in one template {mxw}); distinct (template, shape) {fmt lb.tmpls.size}; templates with more than one shape {fmt multi}, most shapes of one template {mxs}"
+    IO.println s!"executed computed bases (each distinct base once per execution): {fmt lb.baseAcc}, offset not zero at run time {fmt lb.baseNZ} ({pct lb.baseNZ lb.baseAcc}); offsets: {((lb.offHist.toArray.qsort fun a b => a.2 > b.2).toList.map fun (v, c) => s!"{v}x{c}")}"
     IO.println s!"covered executions whose template has no word: {fmt (lb.emptyLanes.fold (fun a _ v => a + v) 0)}; by block:"
     for (k, v) in (lb.emptyLanes.toArray.qsort fun a b => a.2 > b.2).extract 0 12 do
       IO.println s!"   {k}\t{fmt v}"
@@ -1493,14 +1552,14 @@ def libTime (feats : List Sym.Feature) (name : String) (code : ByteArray) : IO U
     let r := Seg.segLift cfg c.getOp c.jumpOk start depth
     let t? : Option Sym.Tree := match r with
       | .ok t => some t
-      | .error st => if st.why == .fuel then some (st.pre (Seg.cutLeaf st.state depth)) else none
+      | .error st => if st.why == .fuel then some (st.pre (Seg.cutLeaf [] st.state depth)) else none
     if t?.isNone then IO.print ""
     let t1 ← IO.monoNanosNow
     let some t := t? | continue
     let k := treeKey false 7 t
     if k == 12345 then IO.print "!"
     let t2 ← IO.monoNanosNow
-    let some (cs, t') := t.walk [] | continue
+    let some (cs, t') := t.walk t.lanes | continue
     let P := Sym.specOf cs t'
     if P.outs.length == 12345 then IO.print "!"
     let t3 ← IO.monoNanosNow

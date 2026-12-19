@@ -7,7 +7,7 @@ import Dreggference.Evm.SymRename
 
 The instance of a segment template at atom base `b` (`segEntryAt b`) is the template's entry
 shifted by `b` (`segEntry_rename`), so its lift is the template's lift shifted (`Sym.lift_rename`,
-`segLiftAt_rename`). `segKey_inst`: a witness of `segKey feats code start` whose public words the
+`segLiftAt_rename`). `segKey_inst`: a witness of `segKey feats code start sp` whose public words the
 receiver checks against an instance's environment read at base `b` (`KeyHyp` under
 `env.comap (b + ·)`) gives, in the frame's environment `env`, the instance's outputs (the
 template's outputs shifted), its lift (the template's lift shifted), and the instance's
@@ -33,7 +33,7 @@ theorem segLiftAt_rename (cfg : Cfg) (getOp : Nat → Option Jaune.Op) (jumpOk :
   have := lift_rename b cfg getOp jumpOk (blockLen getOp start) (segEntry start depth)
   rwa [segEntry_rename] at this
 
-/-- **A template's key serves every instance.** If a witness satisfies the template's path circuit `segPath feats code start`
+/-- **A template's key serves every instance.** If a witness satisfies the template's path circuit `segPath feats code start sp`
 with public words `pubIo`, then for the plan `p` it was built from and for every atom base `b` and
 every environment `env` of a frame that runs `code` at a fork with `feats`, where the receiver
 checks the published words against the instance's environment read at base `b`
@@ -53,10 +53,10 @@ for `segKey_sound`; `KeyHyp` under `env.comap (b + ·)` is the receiver's check 
 published words: its handed-in words `env.obs (b + j)` (the links), its entry memory snapshot
 `env.mem b` (the read/write table), the words its own observing instructions returned
 `env.obs (b + ownBase + i)`; the room by the frame's stack depth at the block. -/
-theorem segKey_inst {feats : List Feature} {code : ByteArray} {start : Nat}
+theorem segKey_inst {feats : List Feature} {code : ByteArray} {start : Nat} {sp : MemShape}
     {pubIo : List (BitVec 64)} {w : Nat → BitVec 64}
-    (hsat : (segPath feats code start).Sat pubIo w) :
-    ∃ p, segPlan feats code start = some p ∧ p.depth = segDepth (codeTable code).getOp start ∧
+    (hsat : (segPath feats code start sp).Sat pubIo w) :
+    ∃ p, segPlan feats code start sp = some p ∧ p.depth = segDepth (codeTable code).getOp start ∧
       ∀ (b : Nat) (env : Env), env.ctx.code = code →
         (∀ f ∈ feats, f.get env.ctx.block.rules.opcodes = true) →
         KeyHyp p.spec pubIo (env.comap (b + ·)) →

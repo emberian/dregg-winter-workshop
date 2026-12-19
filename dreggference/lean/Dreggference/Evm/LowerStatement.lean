@@ -185,16 +185,16 @@ its guards define, the conditions it checks, its outputs, its records (`recordKe
 the word after the path's writes), and the atoms and entry reads of all of them, each distinct
 node planned once. -/
 def specOf (cs : List (Expr × Bool)) (t : Tree) (bs : List Expr := []) (rec : Bool := false)
-    (ostg : List (Option Nat) := []) (bstg : List Nat := []) : PathSpec :=
+    (ostg : List (Option Nat) := []) (bstg : List Nat := []) (shape : MemShape := []) : PathSpec :=
   let outs := outsOf t
   let sp := splitConds t.bound [] cs
   let dfd := sp.1.map Prod.fst
   let roots := sp.1.map Prod.snd ++ sp.2.map Prod.fst ++ bs ++ outs ++ t.touched
-  let pl := (roots.foldl (fun st e => e.planS dfd rec st) (({} : Plan), ([] : List Expr))).1
+  let pl := (roots.foldl (fun st e => e.planS shape dfd rec st) (({} : Plan), ([] : List Expr))).1
   let keys := recordKeys t pl.loads
   { plan := { pl with loads := keys },
     defs := sp.1, conds := sp.2, outs := outs, fins := keys.map fun k => .load t.finalStore k,
-    bases := bs, ostg := ostg, bstg := bstg }
+    bases := bs, ostg := ostg, bstg := bstg, shape := shape }
 
 theorem mem_addP {l : List Expr} {x : Expr} (y : Expr) (h : x ∈ l) : x ∈ addP l y := by
   unfold addP; split
@@ -234,8 +234,8 @@ theorem CondsCover.of_eq {P : PathSpec} {cs : List (Expr × Bool)} (h : P.conds 
     CondsCover P cs := fun _ hc _ => h ▸ hc
 
 theorem specOf_cover (cs : List (Expr × Bool)) (t : Tree) (bs : List Expr := []) (rec : Bool := false)
-    (ostg : List (Option Nat) := []) (bstg : List Nat := []) :
-    CondsCover (specOf cs t bs rec ostg bstg) cs :=
+    (ostg : List (Option Nat) := []) (bstg : List Nat := []) (shape : MemShape := []) :
+    CondsCover (specOf cs t bs rec ostg bstg shape) cs :=
   fun env hc hd => splitConds_cover t.bound env [] cs hc hd
 
 /-- The path of `t` along the branch directions `ds`. -/

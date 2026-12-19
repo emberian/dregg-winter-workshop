@@ -98,13 +98,6 @@ def addMem (l : List (Mem × Option Expr × Nat)) (x : Mem × Option Expr × Nat
 def addReq (l : List (Mem × Expr × Expr)) (x : Mem × Expr × Expr) : List (Mem × Expr × Expr) :=
   if l.any (fun p => p.1.beqP x.1 && p.2.1.beqP x.2.1 && p.2.2.beqP x.2.2) then l else l ++ [x]
 
-/-- A memory access's base: a literal as a displacement over base zero, any other word as the base
-(`memBase`). -/
-def baseForm (b : Expr) : Option Expr × Nat :=
-  match b.litOf? with
-  | some n => (none, n % W)
-  | none => (some b, 0)
-
 /-- The displacements of the aligned words that hold `l` bytes from displacement `c`. -/
 def winDisps (c l : Nat) : List Nat :=
   (List.range ((c % 32 + l + 31) / 32)).map fun j => 32 * (c / 32) + 32 * j
@@ -118,12 +111,10 @@ def formSame? (bo : Option Expr) (D : Nat) (wb : Option Expr) (W : Nat) : Option
   | _, _ => none
 
 /-- Whether the word of form `(bo, D)` is undecided against a window word of the write of `d` at
-`c + o`: its form neither equals nor differs from one of them (the lowering would select on it). A word of a whole-word write at a base not known to be aligned,
-read at that base's aligned word (`ualA`), is computed from the word beneath (`merge0`, `merge1`),
-not read as a record of the memory after the write. -/
-def undecided (bo : Option Expr) (D : Nat) (c : Expr) (o : Nat) (d : Data) : Bool :=
-  (List.range (winCount (((baseForm c).2 + o) % 32) d.size)).any fun k =>
-    (formSame? bo D (baseForm c).1 (32 * (((baseForm c).2 + o) / 32) + 32 * k)).isNone
+`c + o`: its form neither equals nor differs from one of them (the lowering would select on it). -/
+def undecided (sp : MemShape) (bo : Option Expr) (D : Nat) (c : Expr) (o : Nat) (d : Data) : Bool :=
+  (List.range (winCount (((baseSplit sp c).2 + o) % 32) d.size)).any fun k =>
+    (formSame? bo D (baseSplit sp c).1 (32 * (((baseSplit sp c).2 + o) / 32) + 32 * k)).isNone
 
 /-- The offsets into a piece at byte `p` of a write's bytes, `l` long, that the write's window words
 read from, for a write whose bytes start at byte `s` of its first window word: zero, and each
@@ -135,102 +126,98 @@ def winOffs (s p l : Nat) : List Nat :=
 mutual
 /-- Plan `e` with the observations `dfd` defined by guards: add its atoms and entry reads to
 the plan, visiting each node once (`st.2` are the nodes visited). -/
-def Expr.planS (dfd : List Nat) (rec : Bool) (e : Expr) (st : Plan × List Expr) : Plan × List Expr :=
+def Expr.planS (sp : MemShape) (dfd : List Nat) (rec : Bool) (e : Expr) (st : Plan × List Expr) : Plan × List Expr :=
   if st.2.any (·.beqP e) then st else
   match e with
   | .lit _ => (st.1, e :: st.2)
   | .env _ | .rdsize _ | .arg (.lit _) _ => ({ st.1 with base := addP st.1.base e }, e :: st.2)
   | .arg b o =>
-    let st' := b.planS dfd rec (st.1, e :: st.2)
+    let st' := b.planS sp dfd rec (st.1, e :: st.2)
     ({ st'.1 with cds := addCd st'.1.cds (b, o) }, st'.2)
   | .obs i =>
     if i ∈ dfd then (st.1, e :: st.2) else ({ st.1 with base := addP st.1.base e }, e :: st.2)
-  | .op1 _ a => a.planS dfd rec (st.1, e :: st.2)
-  | .op2 _ a b => b.planS dfd rec (a.planS dfd rec (st.1, e :: st.2))
-  | .op3 _ a b c => c.planS dfd rec (b.planS dfd rec (a.planS dfd rec (st.1, e :: st.2)))
-  | .keccak d => d.planS dfd rec (st.1, e :: st.2)
-  | .load h x => h.planLoad dfd rec x (x.planS dfd rec (st.1, e :: st.2))
+  | .op1 _ a => a.planS sp dfd rec (st.1, e :: st.2)
+  | .op2 _ a b => b.planS sp dfd rec (a.planS sp dfd rec (st.1, e :: st.2))
+  | .op3 _ a b c => c.planS sp dfd rec (b.planS sp dfd rec (a.planS sp dfd rec (st.1, e :: st.2)))
+  | .keccak d => d.planS sp dfd rec (st.1, e :: st.2)
+  | .load h x => h.planLoad sp dfd rec x (x.planS sp dfd rec (st.1, e :: st.2))
   | .word d => match d with
     | .rd _ _ 32 .nil => ({ st.1 with base := addP st.1.base e }, e :: st.2)
-    | .mem h b 0 32 .nil =>
-      if b.unal then h.planWords dfd rec (some (ualA b)) [0, 32] (b.planS dfd rec (st.1, e :: st.2))
-      else (Data.mem h b 0 32 .nil).planS dfd rec (st.1, e :: st.2)
-    | d => d.planS dfd rec (st.1, e :: st.2)
+    | d => d.planS sp dfd rec (st.1, e :: st.2)
   | .keccakR h x l =>
-    let st' := l.planS dfd rec (x.planS dfd rec (st.1, e :: st.2))
+    let st' := l.planS sp dfd rec (x.planS sp dfd rec (st.1, e :: st.2))
     ({ st'.1 with reqs := addReq st'.1.reqs (h, x, l) }, st'.2)
-def Data.planS (dfd : List Nat) (rec : Bool) : Data → Plan × List Expr → Plan × List Expr
+def Data.planS (sp : MemShape) (dfd : List Nat) (rec : Bool) : Data → Plan × List Expr → Plan × List Expr
   | .nil, st => st
-  | .cons x xs, st => xs.planS dfd rec (x.planS dfd rec st)
-  | .part x _ _ xs, st => xs.planS dfd rec (x.planS dfd rec st)
+  | .cons x xs, st => xs.planS sp dfd rec (x.planS sp dfd rec st)
+  | .part x _ _ xs, st => xs.planS sp dfd rec (x.planS sp dfd rec st)
   | .cd (.lit n) o l xs, st =>
     let b := (List.range ((l + 31) / 32)).foldl (fun b k => addP b (.arg (.lit n) (o + 32 * k))) st.1.base
-    xs.planS dfd rec ({ st.1 with base := b }, st.2)
+    xs.planS sp dfd rec ({ st.1 with base := b }, st.2)
   | .cd b o l xs, st =>
-    let st' := b.planS dfd rec st
+    let st' := b.planS sp dfd rec st
     let c := (List.range ((l + 31) / 32)).foldl (fun c k => addCd c (b, o + 32 * k)) st'.1.cds
-    xs.planS dfd rec ({ st'.1 with cds := c }, st'.2)
+    xs.planS sp dfd rec ({ st'.1 with cds := c }, st'.2)
   | .rd j o l xs, st =>
     let b := (List.range ((l + 31) / 32)).foldl
       (fun b k => addP b (.word (.rd j (o + 32 * k) 32 .nil))) st.1.base
-    xs.planS dfd rec ({ st.1 with base := b }, st.2)
-  | .lit _ xs, st | .zeros _ xs, st => xs.planS dfd rec st
+    xs.planS sp dfd rec ({ st.1 with base := b }, st.2)
+  | .lit _ xs, st | .zeros _ xs, st => xs.planS sp dfd rec st
   | .mem h b c l xs, st =>
-    let st' := match b.litOf? with | some _ => st | none => b.planS dfd rec st
-    xs.planS dfd rec (h.planWords dfd rec (baseForm b).1 (winDisps ((baseForm b).2 + c) l) st')
+    let st' := match b.litOf? with | some _ => st | none => b.planS sp dfd rec st
+    xs.planS sp dfd rec (h.planWords sp dfd rec (baseSplit sp b).1 (winDisps ((baseSplit sp b).2 + c) l) st')
 /-- Plan what the lowering reads for a write of `d` over the window words of its memory: its
 pieces' words at every offset a window word starts at (`winOffs`), `s` being the byte of the first
 window word the write starts at and `p` the byte of the piece in `d`. -/
-def Data.planWin (dfd : List Nat) (rec : Bool) (s : Nat) : Data → Nat → Plan × List Expr → Plan × List Expr
+def Data.planWin (sp : MemShape) (dfd : List Nat) (rec : Bool) (s : Nat) : Data → Nat → Plan × List Expr → Plan × List Expr
   | .nil, _, st => st
-  | .cons x xs, p, st => xs.planWin dfd rec s (p + 32) (x.planS dfd rec st)
-  | .part x _ l xs, p, st => xs.planWin dfd rec s (p + l) (x.planS dfd rec st)
+  | .cons x xs, p, st => xs.planWin sp dfd rec s (p + 32) (x.planS sp dfd rec st)
+  | .part x _ l xs, p, st => xs.planWin sp dfd rec s (p + l) (x.planS sp dfd rec st)
   | .cd b o l xs, p, st =>
     match b.litOf? with
     | some n =>
       let bs := (winOffs s p l).foldl (fun bs a => addP bs (.arg (.lit n) (o + a))) st.1.base
-      xs.planWin dfd rec s (p + l) ({ st.1 with base := bs }, st.2)
+      xs.planWin sp dfd rec s (p + l) ({ st.1 with base := bs }, st.2)
     | none =>
-      let st' := b.planS dfd rec st
+      let st' := b.planS sp dfd rec st
       let c := (winOffs s p l).foldl (fun c a => addCd c (b, o + a)) st'.1.cds
-      xs.planWin dfd rec s (p + l) ({ st'.1 with cds := c }, st'.2)
+      xs.planWin sp dfd rec s (p + l) ({ st'.1 with cds := c }, st'.2)
   | .rd j o l xs, p, st =>
     let bs := (winOffs s p l).foldl (fun bs a => addP bs (.word (.rd j (o + a) 32 .nil))) st.1.base
-    xs.planWin dfd rec s (p + l) ({ st.1 with base := bs }, st.2)
-  | .lit bs xs, p, st => xs.planWin dfd rec s (p + bs.length) st
-  | .zeros l xs, p, st => xs.planWin dfd rec s (p + l) st
+    xs.planWin sp dfd rec s (p + l) ({ st.1 with base := bs }, st.2)
+  | .lit bs xs, p, st => xs.planWin sp dfd rec s (p + bs.length) st
+  | .zeros l xs, p, st => xs.planWin sp dfd rec s (p + l) st
   | .mem h b c l xs, p, st =>
-    let st' := match b.litOf? with | some _ => st | none => b.planS dfd rec st
-    xs.planWin dfd rec s (p + l) (h.planWords dfd rec (baseForm b).1 (winDisps ((baseForm b).2 + c) l) st')
+    let st' := match b.litOf? with | some _ => st | none => b.planS sp dfd rec st
+    xs.planWin sp dfd rec s (p + l) (h.planWords sp dfd rec (baseSplit sp b).1 (winDisps ((baseSplit sp b).2 + c) l) st')
 /-- Plan the memory words at the displacements `ds` over the base `bo`: the entry records they
 reach (a memory a copy of a length that is not a literal wrote, `Mem.copy`, is read through
 records too: the frame's table holds the copy's words), and what each write over them reads, as `memWordW` reads them: with `rec`, a word whose form
 is undecided against a window word of a write is a record of the memory up to that write (a read of
 the table at that time); else a write decided to miss the word is passed over, one decided to fill
 it gives it from its data alone (`winHit`), and any other is read through. -/
-def Mem.planWords (dfd : List Nat) (rec : Bool) (bo : Option Expr) (ds : List Nat) :
+def Mem.planWords (sp : MemShape) (dfd : List Nat) (rec : Bool) (bo : Option Expr) (ds : List Nat) :
     Mem → Plan × List Expr → Plan × List Expr
   | .zero, st => st
   | .entry b, st => (ds.foldl (fun pl d => { pl with mems := addMem pl.mems (.entry b, bo, d) }) st.1, st.2)
   | .copy h c s o l, st =>
     (ds.foldl (fun pl d => { pl with mems := addMem pl.mems (.copy h c s o l, bo, d) }) st.1, st.2)
   | .write h c o d, st =>
-    let uh := (unalV? c o d).isSome && optBeqP bo (some (ualA c))
-    let here := if rec && !uh then ds.filter (fun D => undecided bo D c o d) else []
-    let rest := if rec && !uh then ds.filter (fun D => !undecided bo D c o d) else ds
-    let hit := fun D => winHit ⟨bo.map (·, []), D⟩ c o d
+    let here := if rec then ds.filter (fun D => undecided sp bo D c o d) else []
+    let rest := if rec then ds.filter (fun D => !undecided sp bo D c o d) else ds
+    let hit := fun D => winHit sp ⟨bo.map (·, []), D⟩ c o d
     let down := rest.filter fun D => match hit D with | .cover _ => false | _ => true
     let opn := rest.any fun D => match hit D with | .open => true | _ => false
     let dat := rest.any fun D => match hit D with | .miss => false | _ => true
     let st0 := (here.foldl (fun pl D => { pl with mems := addMem pl.mems (.write h c o d, bo, D) }) st.1, st.2)
-    let st1 := if opn then (match c.litOf? with | some _ => st0 | none => c.planS dfd rec st0) else st0
-    let st2 := if dat then d.planWin dfd rec (((baseForm c).2 + o) % 32) 0 st1 else st1
+    let st1 := if opn then (match c.litOf? with | some _ => st0 | none => c.planS sp dfd rec st0) else st0
+    let st2 := if dat then d.planWin sp dfd rec (((baseSplit sp c).2 + o) % 32) 0 st1 else st1
     match down with
     | [] => st2
-    | _ :: _ => h.planWords dfd rec bo down st2
-def Store.planLoad (dfd : List Nat) (rec : Bool) : Store → Expr → Plan × List Expr → Plan × List Expr
+    | _ :: _ => h.planWords sp dfd rec bo down st2
+def Store.planLoad (sp : MemShape) (dfd : List Nat) (rec : Bool) : Store → Expr → Plan × List Expr → Plan × List Expr
   | .init, x, st => ({ st.1 with loads := addP st.1.loads x }, st.2)
-  | .write h k v, x, st => h.planLoad dfd rec x (v.planS dfd rec (k.planS dfd rec st))
+  | .write h k v, x, st => h.planLoad sp dfd rec x (v.planS sp dfd rec (k.planS sp dfd rec st))
 end
 
 /-! ## Public chunks -/
@@ -291,13 +278,13 @@ def checkOuts (L : Loads) (m : Memo) : Inputs → SlabM Memo
     assertLins r.1 c
     checkOuts L r.2 rest
 
-/-- Check each word to be a multiple of 32 below `2^128` (`checkBaseW`, three rows), through the
-memo; returns the memo. -/
+/-- Check each word to be below `2^128` with its low five bits its offset in the shape
+(`checkBaseW`, three rows), through the memo; returns the memo. -/
 def checkBases (L : Loads) (m : Memo) : List Expr → SlabM Memo
   | [] => pure m
   | c :: rest => do
     let r ← compileE L m c
-    checkBaseW r.1
+    checkBaseW r.1 (L.shape.off c)
     checkBases L r.2 rest
 
 /-- Check each branch condition's direction, through the memo; returns the memo. -/
@@ -329,6 +316,9 @@ structure PathSpec where
   ostg : List (Option Nat) := []
   /-- The stage of each checked base, as `ostg` (every base listed is staged). -/
   bstg : List Nat := []
+  /-- The template's shape (`MemShape`): the offset of each computed base in its aligned word is
+  decided from it (`MemShape.off`), and the circuit checks each base's low five bits against it. -/
+  shape : MemShape := []
   deriving DecidableEq
 
 /-- The elements of `l` whose index from `i` satisfies `p`. -/
@@ -409,7 +399,7 @@ def PathSpec.nrb (P : PathSpec) : Nat := P.nmb + 2 * P.nm
 def PathSpec.loadsOf (P : PathSpec) (pub : List WWord) : Loads :=
   { st := mkLoads pub P.nb (P.nb + P.nl) P.plan.loads, cd := mkCds pub P.ncb (P.ncb + P.nc) P.plan.cds,
     mem := mkMems pub P.nmb (P.nmb + P.nm) P.plan.mems,
-    req := mkReqs pub P.nrb (P.nrb + P.nr) (P.nrb + 2 * P.nr) P.plan.reqs }
+    req := mkReqs pub P.nrb (P.nrb + P.nr) (P.nrb + 2 * P.nr) P.plan.reqs, shape := P.shape }
 
 /-- The bases and outputs of stage `s`, through the memo, reading only the memory records of
 memories at most `s` writes over their root; then the later stages. -/
@@ -462,7 +452,7 @@ theorem pathBody_run (P : PathSpec) (pub : WVec P.size) (s : SlabSt) :
 
 /-- The entry records a spec of one output plans, and whether its circuit lowers every operation. -/
 def memProbe (e : Expr) : Nat × Bool :=
-  let pl := (e.planS [] true (({} : Plan), ([] : List Expr))).1
+  let pl := (e.planS [] [] true (({} : Plan), ([] : List Expr))).1
   let P : PathSpec := { plan := pl, defs := [], conds := [], outs := [e] }
   (pl.mems.length, lowered (SlabM.build (lowerPath P)))
 
@@ -473,6 +463,23 @@ addresses); 32 bytes at the literal 36 are two records, the words at 32 and 64. 
 #guard memProbe (.word (.mem (.write (.entry 0) (.obs 1) 0 (.cons (.obs 2) .nil)) (.obs 0) 0 32 .nil)) == (1, true)
 #guard memProbe (.word (.mem (.entry 0) (.lit 0) 36 32 .nil)) == (2, true)
 #guard memProbe (.keccak (.mem (.write (.entry 0) (.obs 1) 4 (.part (.obs 2) 28 4 .nil)) (.obs 0) 0 64 .nil)) == (2, true)
+
+/-- `memProbe` for a template of shape `sp`. -/
+def memProbeS (sp : MemShape) (e : Expr) : Nat × Bool :=
+  let pl := (e.planS sp [] true (({} : Plan), ([] : List Expr))).1
+  let P : PathSpec := { plan := pl, defs := [], conds := [], outs := [e], shape := sp }
+  (pl.mems.length, lowered (SlabM.build (lowerPath P)))
+
+/- With the base `obs 0` at offset 4 in its word, its 32 bytes are two records of the aligned words
+they overlap; at offset 0 one; a 32-byte write at that base is merged into both words it overlaps,
+read beneath it as the two entry records. The offset of a base computed from a named word is decided
+from its form: `and(add(x, 31), not(31))` is aligned whatever `x` is, `x + 36` has `x`'s offset plus 4. -/
+#guard memProbeS [(.obs 0, 4)] (.word (.mem (.entry 0) (.obs 0) 0 32 .nil)) == (2, true)
+#guard memProbeS [(.obs 0, 0)] (.word (.mem (.entry 0) (.obs 0) 0 32 .nil)) == (1, true)
+#guard memProbeS [(.obs 0, 4)] (.word (.mem (.write (.entry 0) (.obs 0) 0 (.cons (.obs 2) .nil)) (.obs 0) 0 32 .nil)) == (2, true)
+#guard lowFive [] (.op2 .and (.op2 .add (.obs 0) (.lit 31)) (.lit (2 ^ 256 - 32))) == some 0
+#guard lowFive [(.obs 0, 4)] (.op2 .add (.obs 0) (.lit 36)) == some 8
+#guard lowFive [] (.op2 .add (.obs 0) (.lit 36)) == none
 
 /-! ## Soundness -/
 
@@ -532,13 +539,13 @@ theorem checkOuts_sound (w : Nat → BitVec 64) (env : Env) (L : Loads) (hL : Lo
 theorem checkBases_sound (w : Nat → BitVec 64) (env : Env) (L : Loads) (hL : LoadsHold w env L) :
     ∀ (m : Memo), MemoHold w env m → ∀ cs : List Expr,
       SlabSound w (checkBases L m cs) (fun m' =>
-        (∀ c ∈ cs, (c.eval env).toNat % 32 = 0 ∧ (c.eval env).toNat < 2 ^ 128) ∧
+        (∀ c ∈ cs, (c.eval env).toNat % 32 = L.shape.off c ∧ (c.eval env).toNat < 2 ^ 128) ∧
         MemoHold w env m' ∧ m.keys ⊆ m'.keys)
   | _, hm, [] => SlabSound.pure w _ ⟨fun _ h => (by cases h), hm, List.Subset.refl _⟩
   | m, hm, c :: rest => by
     unfold checkBases
     apply (compileE_sound w env L hL m hm c).step; intro r hr
-    apply (checkBaseW_sound w hr.holds).step; intro _ hb
+    apply (checkBaseW_sound w (L.shape.off c) (MemShape.off_lt _ _) hr.holds).step; intro _ hb
     refine (checkBases_sound w env L hL r.2 hr.memo rest).weaken
       fun m' ⟨hr', hm', hk'⟩ => ⟨fun c' h => ?_, hm', hr.keys.trans hk'⟩
     rcases List.mem_cons.mp h with h | h
@@ -658,8 +665,8 @@ structure PathConcl (w : Nat → BitVec 64) (env : Env) (P : PathSpec) (pub : Li
     linsVal w kc = (k.eval env).toNat
   outs : ∀ e c, (e, c) ∈ mkIns pub (P.nb + 2 * P.nl) P.outs → linsVal w c = (e.eval env).toNat
   fins : ∀ e c, (e, c) ∈ mkIns pub P.nf P.fins → linsVal w c = (e.eval env).toNat
-  /-- The checked words are multiples of 32 below `2^128`. -/
-  bases : ∀ c ∈ P.bases, (c.eval env).toNat % 32 = 0 ∧ (c.eval env).toNat < 2 ^ 128
+  /-- The checked words are below `2^128` with their offsets in the shape. -/
+  bases : ∀ c ∈ P.bases, (c.eval env).toNat % 32 = P.shape.off c ∧ (c.eval env).toNat < 2 ^ 128
 
 /-- `PathHyp` with the memory records only of memories at most `T` writes over their root. -/
 structure PathHypTo (w : Nat → BitVec 64) (env : Env) (P : PathSpec) (pub : List WWord) (T : Nat) : Prop where
@@ -682,7 +689,7 @@ theorem PathHyp.to {w : Nat → BitVec 64} {env : Env} {P : PathSpec} {pub : Lis
 `T` writes over their root are right: every base and output of stage at most `T` is right. -/
 structure StagedConcl (w : Nat → BitVec 64) (env : Env) (P : PathSpec) (pub : List WWord) (T : Nat) : Prop where
   bases : ∀ (j s : Nat) (c : Expr), P.bstg[j]? = some s → s ≤ T → P.bases[j]? = some c →
-    (c.eval env).toNat % 32 = 0 ∧ (c.eval env).toNat < 2 ^ 128
+    (c.eval env).toNat % 32 = P.shape.off c ∧ (c.eval env).toNat < 2 ^ 128
   outs : ∀ (j s : Nat) (e : Expr), P.ostg[j]?.join = some s → s ≤ T → P.outs[j]? = some e →
     linsVal w (chunk pub (P.nb + 2 * P.nl + j)) = (e.eval env).toNat
 
@@ -740,7 +747,7 @@ theorem mkIns_len (pub : List WWord) (P : PathSpec) (hlen : pub.length = P.size)
 /-- What stage `s` checks: its bases are multiples of 32 below `2^128` and its outputs are right. -/
 def StageOk (w : Nat → BitVec 64) (env : Env) (P : PathSpec) (pub : List WWord) (s : Nat) : Prop :=
   (∀ c ∈ selAt (fun j => P.bstg[j]? == some s) 0 P.bases,
-    (c.eval env).toNat % 32 = 0 ∧ (c.eval env).toNat < 2 ^ 128) ∧
+    (c.eval env).toNat % 32 = P.shape.off c ∧ (c.eval env).toNat < 2 ^ 128) ∧
   (∀ e c, (e, c) ∈ selAt (fun j => P.ostg[j]?.join == some s) 0 (mkIns pub (P.nb + 2 * P.nl) P.outs) →
     linsVal w c = (e.eval env).toNat)
 
@@ -907,7 +914,7 @@ theorem checkBases_noPub (L : Loads) : ∀ (m : Memo) (cs : List Expr), NoPub (c
   | m, c :: rest => by
     unfold checkBases
     exact NoPub.bind (compileE_noPub L m c) fun r =>
-      NoPub.bind (NoPub.of (checkBaseW_pubIoRev _)) fun _ => checkBases_noPub L r.2 rest
+      NoPub.bind (NoPub.of (checkBaseW_pubIoRev _ _)) fun _ => checkBases_noPub L r.2 rest
 
 theorem checkConds_noPub (L : Loads) : ∀ (m : Memo) (cs : List (Expr × Bool)),
     NoPub (checkConds L m cs)
