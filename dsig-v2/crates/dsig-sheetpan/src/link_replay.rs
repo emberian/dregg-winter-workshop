@@ -405,4 +405,30 @@ mod tests {
         let (child, co, cw) = child(7);
         check("tuple_link_13_7", &child, &co, &cw);
     }
+
+    /// The recursive step's canopy lookup on its own layout: `2^18` arena
+    /// words, each query lane's seventeen ports reading some of them.
+    #[test]
+    fn canopy_replay_matches_the_native_verifier() {
+        use crate::circuit_layout::{CANOPY_Q_EN_WORD, CANOPY_Q_PORTS, STEP_Q, build_step_layout, verifier_coprocessors};
+        let (layout, segs) = build_step_layout();
+        let (_, co) = verifier_coprocessors(&layout, &segs);
+        let mut words = vec![0u64; layout.words()];
+        let mut rng = BinTranscript::new(b"canopy-replay");
+        let arena = layout.word_range(segs.canopy).start;
+        for j in 0..1 << 18 {
+            words[arena + j] = rng.draw_word();
+        }
+        let reads = layout.word_range(segs.canopy_q).start;
+        for q in 0..STEP_Q {
+            for p in 0..CANOPY_Q_PORTS {
+                let addr = (rng.draw_word() as usize) & ((1 << 18) - 1);
+                words[reads + 64 * q + 2 * p] = words[arena + addr];
+                words[reads + 64 * q + 2 * p + 1] = addr as u64;
+            }
+            words[reads + 64 * q + CANOPY_Q_EN_WORD] = 1;
+        }
+        co.fill_pointers(&layout, &mut words);
+        check("canopy_link", &layout, &co, &words);
+    }
 }

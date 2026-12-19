@@ -587,6 +587,18 @@ impl TranscriptRecorder {
         (self.state, self.call_outputs.len())
     }
 
+    /// The duplex this recorder mirrors, as [`dsig_field::Duplex::export`] writes it: a
+    /// `BinTranscript` from these words continues the recorded schedule exactly.
+    pub(crate) fn duplex_words(&self) -> [u64; 44] {
+        let mut out = [0u64; 44];
+        out[..25].copy_from_slice(&self.state);
+        out[25..41].copy_from_slice(&self.pending);
+        out[41] = self.len as u64;
+        out[42] = u64::from(self.squeezing);
+        out[43] = self.pos as u64;
+        out
+    }
+
     /// Permutation calls recorded so far.
     pub(crate) fn calls(&self) -> usize {
         self.call_inputs.len()

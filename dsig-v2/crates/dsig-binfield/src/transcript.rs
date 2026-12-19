@@ -104,6 +104,11 @@ impl BinTranscript {
         Self(Engine::Native(Duplex::from_aligned_state(state)))
     }
 
+    /// The transcript whose duplex [`Self::device_duplex`] exported, at any point of its schedule.
+    pub fn from_device_duplex(words: &[u64; 44]) -> Option<Self> {
+        Duplex::import(words).map(|d| Self(Engine::Native(d)))
+    }
+
     /// `GF(2^64)` elements, one word each.
     #[inline]
     pub fn absorb_gf64(&mut self, _label: &[u8], values: &[GF2_64]) {

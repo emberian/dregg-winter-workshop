@@ -1,5 +1,5 @@
 //! Compiler translating every algebraic verification equation of the parent `SpineStep`
-//! (`SimdWordAndCo`, `KeccakCo`, `SelfShoutCo`, `UnifiedStepCo` including `BinExtShout`,
+//! (`SimdWordAndCo`, `KeccakCo`, `UnifiedStepCo` including `BinExtShout`,
 //! `RingFrobGkr`, `Radix4FftGkr`, `TranscriptCheckSpec`, `SqueezeCheckSpec`, and `BinPcs::verify_bound`)
 //! into a static multi-bank [`EvalVmProgram`].
 
@@ -12,10 +12,9 @@ use dsig_slab::word_ops::{ShiftOp, WordSystem};
 use dsig_slab::{Layout, SegId};
 
 use crate::circuit_layout::{
-    ParentSlots, STEP_BIT_VARS, STEP_BSHOUT_D, STEP_BSHOUT_DV, STEP_CANOPY_D, STEP_CANOPY_DV,
-    STEP_CANOPY_LOG_K, STEP_CANOPY_LOG_N, STEP_CANOPY_VAL_BITS, STEP_D0, STEP_D_FINAL,
+    ParentSlots, STEP_BIT_VARS, STEP_BSHOUT_D, STEP_BSHOUT_DV, STEP_D0, STEP_D_FINAL,
     KECCAK_IN_ROUNDS, KECCAK_PACK_ROUNDS, STEP_FINAL_VARS, STEP_KECCAK_LOG_INSTANCES, STEP_R4FFT_LAYERS, STEP_TOTAL_FOLDS,
-    STEP_WORD_VARS, StepSegs, SumcheckMap,
+    STEP_NUM_PRIOR_CLAIMS, STEP_WORD_VARS, StepSegs, SumcheckMap,
 };
 use crate::keccak_gkr::KECCAK_GKR_LAYERS;
 use crate::ring_frob_gkr::{RF_FROB_COUNT, RF_I_VARS, RF_LAYER_WIRES, RF_WORD_VARS};
@@ -498,100 +497,10 @@ fn compile_with_wiring(
         vm.assert_eq_if_nz(slots.kg_f_in, f_in);
     }
 
-    // --------------------------------------------------------------------------------------------
-    // 3. Parent Coprocessor 2: `SelfShoutCo` (`canopy`, `canopy_q`, `log_k=18, log_n=12, val_bits=6, Base4`)
-    // --------------------------------------------------------------------------------------------
-    let ss_r_k = SumcheckMap::deg2_chals(sc.ss_k, STEP_CANOPY_LOG_K);
-    let ss_zp = SumcheckMap::deg3_chals(sc.ss_oh, STEP_CANOPY_DV + STEP_CANOPY_LOG_N);
-    let ss_rho_q = SumcheckMap::deg2_chals(sc.ss_lin, 7 + STEP_CANOPY_LOG_N);
-    {
-        // `k_rounds`: init == `ss_read`, final == `ss_t_val * ss_e_val`.
-        vm.assert_eq_if_nz(SumcheckMap::deg2_init(sc.ss_k), slots.ss_read);
-        let k_rhs = vm.mul(slots.ss_t_val, slots.ss_e_val);
-        vm.assert_eq_if_nz(SumcheckMap::deg2_final(sc.ss_k, STEP_CANOPY_LOG_K), k_rhs);
-
-        // `prod_rounds` (deg-(d+1) in `alg_aux`, mirrored to `ss_prod_final_eval` + `ss_prod_r_i`):
-        let eq_ti_ri = vm.eq_eval(&slots.ss_tau_i, &slots.ss_prod_r_i);
-        let prod_f = vm.prod(&slots.ss_prod_finals);
-        let prod_rhs = vm.mul(eq_ti_ri, prod_f);
-        vm.assert_eq_if_nz(slots.ss_prod_final_eval, prod_rhs);
-
-        // `one_hot` (deg-3, `d = STEP_CANOPY_D = 9`, `dv = STEP_CANOPY_DV = 4`):
-        vm.assert_zero_if_nz(SumcheckMap::deg2_init(sc.ss_oh));
-        let z_m = &ss_zp[..STEP_CANOPY_DV];
-        let z_i = &ss_zp[STEP_CANOPY_DV..];
-        let e_m = vm.eq_shifted_range(&slots.ss_tau_m, z_m, 0, 0, STEP_CANOPY_D);
-        let e_i = vm.eq_eval(&slots.ss_tau_i2, z_i);
-        let e_oh = vm.mul(e_m, e_i);
-        let oh_p = vm.one_hot_poly(&slots.ss_oh_finals, slots.ss_beta);
-        let oh_rhs = vm.mul(e_oh, oh_p);
-        vm.assert_eq_if_nz(SumcheckMap::deg2_final(sc.ss_oh, STEP_CANOPY_DV + STEP_CANOPY_LOG_N), oh_rhs);
-
-        // `lin_rounds` (`qv = 7 + 12 = 19`):
-        let g = slots.ss_gamma;
-        let lin_len = 1 + STEP_CANOPY_D + 6;
-        let mut g_pows = Vec::with_capacity(lin_len);
-        let mut gp = vm.one();
-        for _ in 0..lin_len {
-            g_pows.push(gp);
-            gp = vm.mul(gp, g);
-        }
-        let mut lin_vals = Vec::with_capacity(lin_len);
-        lin_vals.push(slots.ss_read);
-        lin_vals.extend_from_slice(&slots.ss_prod_finals);
-        lin_vals.extend_from_slice(&slots.ss_oh_finals);
-        let lin_target = vm.dot(&g_pows, &lin_vals);
-        vm.assert_eq_if_nz(SumcheckMap::deg2_init(sc.ss_lin), lin_target);
-
-        // Factored `SelfShoutCo::weight_eval` (`vals = 64`, `d = STEP_CANOPY_D`, `ind_col = 64 + 4*m + u`, `addr_col = 64 + 4*d + b`).
-        let rho_col6 = &ss_rho_q[..6];
-        let rho_col_hi = ss_rho_q[6];
-        let rho_row = &ss_rho_q[7..];
-
-        let eq_ti_row = vm.eq_eval(&slots.ss_tau_i, rho_row);
-        let eq_tj_col = vm.eq_eval(&slots.ss_tau_j, rho_col6);
-        let w_val_raw = vm.mul(eq_ti_row, eq_tj_col);
-        let w_val = vm.mul_one_xor(w_val_raw, rho_col_hi);
-
-        let eq_col_lo = vm.eq_table(rho_col6); // 64 entries (`0..54` cover cols `64..118`!)
-        let mut prod_a = Vec::with_capacity(STEP_CANOPY_D);
-        let mut prod_b = Vec::with_capacity(STEP_CANOPY_D);
-        for m in 0..STEP_CANOPY_D {
-            let eq_m = vm.eq_table(&ss_r_k[2 * m..2 * m + 2]);
-            let col = vm.dot(&eq_m, &eq_col_lo[4 * m..4 * m + 4]);
-            prod_a.push(g_pows[1 + m]);
-            prod_b.push(col);
-        }
-        let prod_cols = vm.dot(&prod_a, &prod_b);
-
-        let eq_zm = vm.eq_table(z_m);
-        let mut oh_a = Vec::with_capacity(6);
-        let mut oh_b = Vec::with_capacity(6);
-        for c_idx in 0..6usize {
-            let cols_c: Vec<SlotId> = (0..STEP_CANOPY_D)
-                .map(|m| {
-                    if c_idx < 4 {
-                        eq_col_lo[4 * m + c_idx]
-                    } else {
-                        eq_col_lo[4 * STEP_CANOPY_D + 2 * m + (c_idx - 4)]
-                    }
-                })
-                .collect();
-            let col = vm.dot(&eq_zm[..STEP_CANOPY_D], &cols_c);
-            oh_a.push(g_pows[1 + STEP_CANOPY_D + c_idx]);
-            oh_b.push(col);
-        }
-        let oh_cols = vm.dot(&oh_a, &oh_b);
-
-        let eq_ri_row = vm.eq_eval(&slots.ss_prod_r_i, rho_row);
-        let eq_zi_row = vm.eq_eval(z_i, rho_row);
-        let hi_sum = vm.dot(&[eq_ri_row, eq_zi_row], &[prod_cols, oh_cols]);
-        let w_ss = vm.fma(rho_col_hi, hi_sum, w_val);
-        let lin_rhs = vm.mul(w_ss, slots.ss_value);
-        vm.assert_eq_if_nz(SumcheckMap::deg2_final(sc.ss_lin, 7 + STEP_CANOPY_LOG_N), lin_rhs);
-        #[cfg(test)]
-        eprintln!("[VM-PROF] after 1..3 (batch+keccak+canopy): {}", vm.usage_summary());
-    }
+    // 3. Parent Coprocessor 2, the canopy lookup, is the `canopy_ss` region's rows (Lean
+    //    `TransparentSheetpan.region_sound`); its three claims are priors 3..5 below.
+    #[cfg(test)]
+    eprintln!("[VM-PROF] after 1..2 (batch+keccak): {}", vm.usage_summary());
 
     // --------------------------------------------------------------------------------------------
     // 4. Parent Coprocessor 3: `UnifiedStepCo`
@@ -827,7 +736,7 @@ fn compile_with_wiring(
         a_cur = vm.mul(a_cur, slots.uni_alpha_in);
         v
     };
-    let sc_prior: [SlotId; 5] = core::array::from_fn(|_| next_a(&mut vm));
+    let sc_prior: [SlotId; STEP_NUM_PRIOR_CLAIMS] = core::array::from_fn(|_| next_a(&mut vm));
     let sc_word: Vec<SlotId> = (0..spec.word_regions.len()).map(|_| next_a(&mut vm)).collect();
     let sc_be: Vec<SlotId> = (0..spec.binext_regions.len()).map(|_| next_a(&mut vm)).collect();
     let sc_link = next_a(&mut vm);
@@ -860,14 +769,9 @@ fn compile_with_wiring(
         let mut target_a = Vec::with_capacity(32);
         let mut target_b = Vec::with_capacity(32);
 
-        // 5 prior claim values.
-        let prior_vals = [
-            slots.batch_seg_val,
-            slots.keccak_top,
-            slots.keccak_below,
-            slots.ss_t_val,
-            slots.ss_value,
-        ];
+        // The prior claim values.
+        let [c0, c1, c2] = slots.canopy_values;
+        let prior_vals = [slots.batch_seg_val, slots.keccak_top, slots.keccak_below, c0, c1, c2];
         {
             target_a.extend(sc_prior);
             target_b.extend(prior_vals);
@@ -1069,7 +973,7 @@ fn compile_with_wiring(
     {
         let mut w_terms: Vec<SlotId> = Vec::with_capacity(32);
 
-        // (i) 5 prior claims weights (`sc_prior[i] * seg_sel * eq_eval(z_local, rho_local)`).
+        // (i) The prior claims' weights (`sc_prior[i] * seg_sel * eq_eval(z_local, rho_local)`).
         {
             // Prior 0: `batch` (`batch_rho_step || batch_r_outer[lane_start..]`)
             let mut z0 = Vec::with_capacity(18);
@@ -1096,21 +1000,14 @@ fn compile_with_wiring(
             let s2 = vm.mul(sc_prior[2], sel_k);
             w_terms.push(vm.mul(s2, eq2_h));
 
-            // Prior 3: `canopy` arena (`ss_tau_j[val_bits] || ss_r_k[log_k]`)
-            let c_vars = STEP_CANOPY_VAL_BITS + STEP_CANOPY_LOG_K;
-            let mut z3 = Vec::with_capacity(c_vars);
-            z3.extend_from_slice(&slots.ss_tau_j);
-            z3.extend_from_slice(&ss_r_k);
-            let eq3 = vm.eq_eval(&z3, &uni_rho[..c_vars]);
-            let sel3 = seg_selector_eq(&mut vm, layout, segs.canopy, &uni_rho);
-            let s3 = vm.mul(sc_prior[3], sel3);
-            w_terms.push(vm.mul(s3, eq3));
-
-            // Prior 4: `canopy_q` (`ss_rho_q[19]`)
-            let eq4 = vm.eq_eval(&ss_rho_q, &uni_rho[..19]);
-            let sel4 = seg_selector_eq(&mut vm, layout, segs.canopy_q, &uni_rho);
-            let s4 = vm.mul(sc_prior[4], sel4);
-            w_terms.push(vm.mul(s4, eq4));
+            // Priors 3..5: the canopy lookup's arena, query and pointer claims.
+            for (k, seg) in [segs.canopy, segs.canopy_q, segs.canopy_ptr].into_iter().enumerate() {
+                let z = &slots.canopy_points[k];
+                let eq = vm.eq_eval(z, &uni_rho[..z.len()]);
+                let sel = seg_selector_eq(&mut vm, layout, seg, &uni_rho);
+                let s = vm.mul(sc_prior[3 + k], sel);
+                w_terms.push(vm.mul(s, eq));
+            }
         }
 
         // (ii) 5 word regions weights (`StructuredWordCo::eval_region_weight` + `b_cross`, grouped by destination key!).
@@ -1226,7 +1123,15 @@ fn compile_with_wiring(
                 vm.eq_table(r_row)
             };
             let r_lane = &uni_r_outer[rv..rv + reg.lane_vars];
-            let eq_rho_slot: &[SlotId] = if reg.slot_vars == 9 { &eq_kg_slot } else { &eq_uni_rho_slot3 };
+            let eq_rho_slot_other;
+            let eq_rho_slot: &[SlotId] = match reg.slot_vars {
+                9 => &eq_kg_slot,
+                3 => &eq_uni_rho_slot3,
+                v => {
+                    eq_rho_slot_other = vm.eq_table(&uni_rho[SLOT_BIT_VARS..SLOT_BIT_VARS + v]);
+                    &eq_rho_slot_other
+                }
+            };
             let seg_w = eval_binext_region_weight_vm(
                 &mut vm,
                 reg,
