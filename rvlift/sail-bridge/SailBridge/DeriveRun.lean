@@ -132,4 +132,10 @@ derive_sem bgeu (rs1 rs2 : Reg) (imm : BitVec 13) :
   execute_BTYPE imm (.Regidx (rbits rs2)) (.Regidx (rbits rs1)) .BGEU
   table sem (.branch .bgeu rs1 rs2 imm)
 
+/-! ## Loads -/
+
+derive_sem ld (rd rs1 : Reg) (imm : BitVec 12) :
+  execute_LOAD imm (.Regidx (rbits rs1)) (.Regidx (rbits rd)) false 8
+  table sem (.load .ld rd rs1 imm)
+
 end RvLift.SailBridge.Derived
