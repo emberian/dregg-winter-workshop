@@ -378,6 +378,37 @@ def timed {α : Type} (f : Unit → α) : IO (α × Nat) := do
 /-- Milliseconds of nanoseconds. -/
 def ms (ns : Nat) : Nat := ns / 1000000
 
+/-- The first part of `keyHypB` that does not hold, by name and index (for the report). -/
+def keyHypWhy (P : PathSpec) (pubV : List (BitVec 64)) (env : Env) : String :=
+  if let some (i, _) := P.defs.find? fun (i, e) => env.obs i != e.eval env then s!"definition {i}" else
+  if let some j := (List.range P.plan.base.length).find? (fun j => match P.plan.base[j]? with
+      | some e => pubNat pubV j != (e.eval env).toNat
+      | none => false) then s!"atom {j}" else
+  if let some j := (List.range P.nl).find? (fun j =>
+      (env.store (Nat.toU256 (pubNat pubV (P.nb + j)))).toNat != pubNat pubV (P.nb + P.nl + j)) then
+    s!"storage read {j}" else
+  if let some j := (List.range P.nc).find? (fun j => match P.plan.cds[j]? with
+      | some (_, o) => (Bytes.toU256 (env.ctx.calldata.sliceD (pubNat pubV (P.ncb + j) + o) 32 0)).toNat !=
+          pubNat pubV (P.ncb + P.nc + j)
+      | none => false) then s!"call data record {j}" else
+  if let some j := (List.range P.nm).find? (fun j => match P.plan.mems[j]? with
+      | some (h, _, _) => (memWord env h (pubNat pubV (P.nmb + j))).toNat != pubNat pubV (P.nmb + P.nm + j)
+      | none => false) then
+    s!"memory record {j} at {pubNat pubV (P.nmb + j)}: memory {(match P.plan.mems[j]? with
+      | some (h, _, _) => (memWord env h (pubNat pubV (P.nmb + j))).toNat | none => 0)}, published {pubNat pubV (P.nmb + P.nm + j)}" else
+  if let some j := (List.range P.nr).find? (fun j => match P.plan.reqs[j]? with
+      | some (h, _, _) =>
+        (Bytes.keccak (memBytes env h (pubNat pubV (P.nrb + j)) (pubNat pubV (P.nrb + P.nr + j)))).toNat !=
+          pubNat pubV (P.nrb + 2 * P.nr + j)
+      | none => false) then
+    let a := pubNat pubV (P.nrb + j)
+    let l := pubNat pubV (P.nrb + P.nr + j)
+    let hm := match P.plan.reqs[j]? with | some (h, _, _) => some h | none => none
+    s!"range request {j} of {P.nr}: offset {a}, length {l}, hash of the memory \
+      {hm.map fun h => (Bytes.keccak (memBytes env h a l)).toNat}, published {pubNat pubV (P.nrb + 2 * P.nr + j)}, \
+      outs {P.outs.length}, request memory is entry {hm.map fun h => h.beqP (.entry 0)}"
+  else "none"
+
 /-- One frame as a chain of instances, checked on its run. -/
 def frameSegs (feats : List Feature) (fr : FrameRec) (solve : Bool) (tm : Tmpls) (verbose : Bool := false)
     (circ : Nat → Bool := fun _ => false) (keep : Bool := false) : IO (FrameSegs × Tmpls) := do
@@ -435,7 +466,10 @@ def frameSegs (feats : List Feature) (fr : FrameRec) (solve : Bool) (tm : Tmpls)
       let (pubV, tPub) ← timed fun _ => (pubWords p.spec envI).flatMap limbs64
       stages := stages.set! k { s with pubIo := pubV }
       let (hyp, tHyp) ← timed fun _ => keyHypB p.spec pubV envI
-      if hyp then f := { f with hyp := f.hyp + 1 } else f := f.note "KeyHyp"
+      if hyp then f := { f with hyp := f.hyp + 1 }
+      else
+        f := f.note "KeyHyp"
+        IO.eprintln s!"frame {fr.frame} stage {k} (pc {s.start}): KeyHyp: {keyHypWhy p.spec pubV envI}"
       if solve then inst := inst.push (k, s.start, p, pubV)
       -- the write bases the circuit checks (`PathSpec.bases`): multiples of 32 below 2^128
       for c in p.mbases do
