@@ -87,6 +87,8 @@ sp-leanverifier	dsig-sheetpan	lib	-	fft_layer_finals_match_native masked_digit_a
 sp-leanverifier	dsig-sheetpan	test:cycle	-	mixer_cycle_registration_digests	light	-	--nocapture
 sp-leanverifier	dsig-sheetpan	test:lean_pieces	-	-	light	-	-
 sp-ssp1	dsig-sheetpan	test:counter_receipt	-	-	heavy	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
+sp-ssp1	dsig-sheetpan	test:flat_sheetpan_ivc	-	-	heavy	DSIG_THREADS=8 RAYON_NUM_THREADS=8	--nocapture
+sp-ssp1	dsig-sheetpan	lib	-	batch_replay:: eq_tables_are_shared_by_point_not_by_length circuit::tests:: parent_compiler_reports_first_exhausted_resource	light	-	-
 sp-ssp1	dsig-sheetpan	test:permutation	-	-	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
 sp-ssp1	dsig-sheetpan	test:transition	-	-	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
 sp-ssp1	dsig-sheetpan	test:transition_capacity	-	-	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture

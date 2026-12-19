@@ -256,7 +256,7 @@ pub fn prove_sheetpan_step_from_witness(
     )
     .map_err(|e| StepError::Prover(format!("commit_with_params failed: {e:?}")))?;
 
-    let batch_co = SimdWordAndCo::new(&vk.layout, "batch", &vk.batch_sys, vk.slots.batch_tau_l.len())
+    let batch_co = SimdWordAndCo::new(&vk.layout, "batch", &vk.batch_sys, crate::circuit_layout::batch_lane_vars(&vk.batch_sys))
         .map_err(|e| StepError::Prover(format!("batch_co init failed: {e:?}")))?;
     let batch = sp
         .run(&batch_co, &mut rng, &mut t)
@@ -344,7 +344,7 @@ pub fn verify_sheetpan_step(vk: &StepVk, proof: &SheetpanStepProof) -> Result<()
     )
     .map_err(|e| StepError::Verifier(format!("new_with_params failed: {e:?}")))?;
 
-    let batch_co = SimdWordAndCo::new(&vk.layout, "batch", &vk.batch_sys, vk.slots.batch_tau_l.len())
+    let batch_co = SimdWordAndCo::new(&vk.layout, "batch", &vk.batch_sys, crate::circuit_layout::batch_lane_vars(&vk.batch_sys))
         .map_err(|e| StepError::Verifier(format!("batch_co init failed: {e:?}")))?;
     sv.run(&batch_co, &proof.batch, &mut t)
         .map_err(|e| StepError::Verifier(format!("batch verify failed: {e:?}")))?;
@@ -398,7 +398,7 @@ pub fn prove_sheetpan_outerlab_tip(
     )
     .map_err(|e| StepError::Prover(format!("outerlab commit failed: {e:?}")))?;
 
-    let batch_co = SimdWordAndCo::new(&vk.layout, "batch", &vk.batch_sys, vk.slots.batch_tau_l.len())
+    let batch_co = SimdWordAndCo::new(&vk.layout, "batch", &vk.batch_sys, crate::circuit_layout::batch_lane_vars(&vk.batch_sys))
         .map_err(|e| StepError::Prover(format!("batch_co init failed: {e:?}")))?;
     let batch = sp
         .run(&batch_co, &mut rng, &mut t)
@@ -451,7 +451,7 @@ pub fn verify_sheetpan_outerlab_tip(
     )
     .map_err(|e| StepError::Verifier(format!("outerlab verifier init failed: {e:?}")))?;
 
-    let batch_co = SimdWordAndCo::new(&vk.layout, "batch", &vk.batch_sys, vk.slots.batch_tau_l.len())
+    let batch_co = SimdWordAndCo::new(&vk.layout, "batch", &vk.batch_sys, crate::circuit_layout::batch_lane_vars(&vk.batch_sys))
         .map_err(|e| StepError::Verifier(format!("batch_co init failed: {e:?}")))?;
     sv.run(&batch_co, &proof.batch, &mut t)
         .map_err(|e| StepError::Verifier(format!("outerlab batch verify failed: {e:?}")))?;

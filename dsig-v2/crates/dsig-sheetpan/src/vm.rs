@@ -2308,6 +2308,40 @@ mod tests {
         assert_eq!(err.resource, "constants");
     }
 
+    /// Every region's row weight reads `eq(r[..rv])`; the builder computes one table per point.
+    /// Two regions of the same row variables and different points get their own tables (the
+    /// values of each point's), and a repeated point costs nothing.
+    #[test]
+    fn eq_tables_are_shared_by_point_not_by_length() {
+        let layout = Layout::new(&[("arena", 22)]).unwrap();
+        let seg = layout.id("arena").unwrap();
+        let geom = EvalVmGeometry::single_segment(seg, 10, 8, 4, 16, 480, 496, 128, 624, 128, 752, 256, 0, 0, 7, 0);
+        let mut vm = EvalVmBuilder::new(geom);
+        let (a, b): (Vec<SlotId>, Vec<SlotId>) = ((0..4).collect(), (4..8).collect());
+        let ta = vm.eq_table(&a);
+        let used = vm.used_mul2_lanes();
+        assert_eq!(vm.eq_table(&a), ta);
+        assert_eq!(vm.used_mul2_lanes(), used);
+        let tb = vm.eq_table(&b);
+        assert!(vm.used_mul2_lanes() > used);
+        assert!(ta.iter().zip(&tb).all(|(x, y)| x != y));
+        let program = vm.try_finish().unwrap();
+        let mut rng = SplitMix64::new(7);
+        let mut table = vec![0u64; layout.words()];
+        let point: Vec<BinExt> = (0..8).map(|_| BinExt([(); 5].map(|_| GF2_64(rng.next_u64())))).collect();
+        let arena = &mut table[layout.word_range(seg)];
+        for (i, &v) in point.iter().enumerate() {
+            RowBinExtRegion::write_slot(arena, 3, i >> 3, i & 7, v);
+        }
+        program.execute(&layout, &mut table);
+        let arena = &table[layout.word_range(seg)];
+        let read = |t: &[SlotId]| -> Vec<BinExt> {
+            t.iter().map(|&s| RowBinExtRegion::read_slot(arena, 3, s as usize >> 3, s as usize & 7)).collect()
+        };
+        assert_eq!(read(&ta), dsig_binfield::poly::eq_table(&point[..4]));
+        assert_eq!(read(&tb), dsig_binfield::poly::eq_table(&point[4..]));
+    }
+
     #[test]
     fn exhausted_dot_bank_can_spill_before_rejecting() {
         // Three products fit as one Mul2 and two Fma2 operations. A reused

@@ -25,6 +25,9 @@
 //! The emitted program lifts with every selector zero, so the coordinates
 //! past a segment's own are not the child's: the caller lifts by the child
 //! layout.
+//!
+//! The emitted rows and schedule are a [`Replay`], which
+//! [`crate::batch_replay`] shares for the step's batch coprocessor.
 use crate::lean_piece::Template;
 use crate::structured::RowBinExtRegion as Region;
 use crate::transcript_tape::{SqueezeDstSpan, TranscriptRecorder};
@@ -64,31 +67,35 @@ enum Ev {
     Draw(usize),
 }
 
-/// One emitted shape: the program's rows and its schedule.
-struct Shape {
+/// One emitted replay (`SPS1`): the rows of one region over the slots of
+/// one segment (slot `c` is words `8c .. 8c + 4`), the order in which the
+/// step's transcript replays a proof into them (absorb these slots, absorb
+/// this public word, draw into that slot), and the exported slots. The
+/// shape words name what the rows verify: a pointer link's shape here, a
+/// word system's receiver statement in `batch_replay`.
+pub(crate) struct Replay {
     template: Template,
-    /// `PointerLinkCo::transparent_shape`, selectors zero.
-    shape: Vec<u64>,
-    lane_vars: usize,
+    pub(crate) shape: Vec<u64>,
     events: Vec<Ev>,
-    exports: Vec<usize>,
+    pub(crate) exports: Vec<usize>,
+    vars: usize,
 }
 
-impl Shape {
-    fn decode(spg: &[u8], sps: &[u8]) -> R<Self> {
+impl Replay {
+    pub(crate) fn decode(spg: &[u8], sps: &[u8]) -> R<Self> {
         if sps.len() % 8 != 0 {
-            return Err("link schedule length".into());
+            return Err("replay schedule length".into());
         }
         let ws: Vec<u64> = sps.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
         let mut it = ws.into_iter();
-        let mut next = || it.next().ok_or_else(|| "short link schedule".to_string());
+        let mut next = || it.next().ok_or_else(|| "short replay schedule".to_string());
         if next()? != MAGIC {
             return Err("not an SPS1 schedule".into());
         }
         let n = next()? as usize;
         let shape = (0..n).map(|_| next()).collect::<R<Vec<_>>>()?;
         let _cells = next()?;
-        let lane_vars = next()? as usize;
+        let _lane_vars = next()?;
         let n = next()? as usize;
         let mut events = Vec::with_capacity(n);
         for _ in 0..n {
@@ -97,25 +104,115 @@ impl Shape {
                 0 => Ev::Absorb { cell: a as usize, n: b as usize },
                 1 => Ev::Word(a),
                 2 => Ev::Draw(a as usize),
-                _ => return Err("link schedule step".into()),
+                _ => return Err("replay schedule step".into()),
             });
         }
         let n = next()? as usize;
         let exports = (0..n).map(|_| next().map(|c| c as usize)).collect::<R<Vec<_>>>()?;
         if next().is_ok() {
-            return Err("link schedule has trailing words".into());
+            return Err("replay schedule has trailing words".into());
         }
-        Ok(Self { template: Template::decode(spg)?, shape, lane_vars, events, exports })
+        let template = Template::decode(spg)?;
+        let vars = template.piece(&[])?.region_segment_vars().ok_or("a replay is one row region")?;
+        Ok(Self { template, shape, events, exports, vars })
     }
 
-    fn segment_vars(&self) -> usize {
-        9 + 6 + self.lane_vars
+    /// Variables of the replay segment.
+    pub(crate) fn segment_vars(&self) -> usize {
+        self.vars
+    }
+
+    /// Replay the proof's values `sent` (in the order its verifier receives
+    /// them) into segment `seg`'s words `words`: every absorbed value and
+    /// drawn challenge in its slot. The caller has recorded what precedes.
+    pub(crate) fn record(
+        &self,
+        seg: SegId,
+        rec: &mut TranscriptRecorder,
+        dst: &mut Vec<SqueezeDstSpan>,
+        sent: Vec<E>,
+        words: &mut [u64],
+    ) -> R<()> {
+        if words.len() != 1 << (self.vars - 6) {
+            return Err("replay segment".into());
+        }
+        let absorbed: usize = self.events.iter().map(|e| if let Ev::Absorb { n, .. } = e { *n } else { 0 }).sum();
+        if sent.len() != absorbed {
+            return Err("replayed proof shape".into());
+        }
+        words.fill(0);
+        let mut values = sent.into_iter();
+        for &e in &self.events {
+            match e {
+                Ev::Absorb { cell, n } => {
+                    let vs: Vec<E> = values.by_ref().take(n).collect();
+                    for (j, &v) in vs.iter().enumerate() {
+                        Region::write_slot(words, 0, cell + j, 0, v);
+                    }
+                    rec.absorb_witness_exts(seg, cell * 8, &vs);
+                }
+                Ev::Word(w) => rec.absorb_const_words(&[w]),
+                Ev::Draw(cell) => {
+                    dst.push(SqueezeDstSpan {
+                        sqz_word_offset: rec.squeezed_words(),
+                        sqz_word_stride: 0,
+                        seg,
+                        base_word: cell * 8,
+                        stride_words: 0,
+                        count: 1,
+                        elem_words: 5,
+                    });
+                    Region::write_slot(words, 0, cell, 0, rec.challenge_ext().0);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Register the rows over segment `seg` and write the slots they
+    /// define, after [`Self::record`].
+    pub(crate) fn install(&self, seg: SegId, layout: &Layout, words: &mut [u64], spec: &mut UnifiedStepSpec) -> R<()> {
+        if layout.segment(seg).vars != self.vars {
+            return Err("replay segment".into());
+        }
+        self.template.piece(&[])?.install(layout, &[seg], words, spec)
+    }
+
+    /// [`Self::record`] and [`Self::install`] on a table of the replay
+    /// segment alone: the segment's words, every slot written.
+    pub(crate) fn replay(&self, seg: SegId, rec: &mut TranscriptRecorder, dst: &mut Vec<SqueezeDstSpan>, sent: Vec<E>) -> R<Vec<u64>> {
+        let (one, alone) = self.alone()?;
+        let mut words = vec![0; one.words()];
+        // The recorder names the step's segment; only the words are the alone table's.
+        self.record(seg, rec, dst, sent, &mut words)?;
+        self.template.piece(&[])?.install(&one, &[alone], &mut words, &mut scratch())?;
+        Ok(words)
+    }
+
+    /// The region of the rows, over segment `seg` of `layout`.
+    pub(crate) fn region(&self, seg: SegId, layout: &Layout) -> R<Region> {
+        let (one, alone) = self.alone()?;
+        let mut spec = scratch();
+        self.template.piece(&[])?.install(&one, &[alone], &mut vec![0; one.words()], &mut spec)?;
+        let (Some(mut region), true) = (spec.binext_regions.pop(), spec.binext_regions.is_empty()) else {
+            return Err("a replay is one region".into());
+        };
+        region.seg = seg;
+        region.validate(layout).map_err(|e| format!("replay region: {e:?}"))?;
+        Ok(region)
+    }
+
+    /// A layout of the replay segment alone, and its id.
+    fn alone(&self) -> R<(Layout, SegId)> {
+        let one = Layout::new(&[("replay", self.vars)]).map_err(|e| format!("{e:?}"))?;
+        let seg = one.id("replay").ok_or("replay segment")?;
+        Ok((one, seg))
     }
 }
 
-fn shapes() -> &'static [R<Shape>] {
-    static SHAPES_LOADED: OnceLock<Vec<R<Shape>>> = OnceLock::new();
-    SHAPES_LOADED.get_or_init(|| SHAPES.iter().map(|(_, spg, sps)| Shape::decode(spg, sps)).collect())
+fn shapes() -> &'static [R<Replay>] {
+    static SHAPES_LOADED: OnceLock<Vec<R<Replay>>> = OnceLock::new();
+    SHAPES_LOADED.get_or_init(|| SHAPES.iter().map(|(_, spg, sps)| Replay::decode(spg, sps)).collect())
 }
 
 /// A link's shape with its segment selectors zero, as the emitter writes it.
@@ -170,14 +267,14 @@ impl LinkReplay {
         Ok(Self { seg, shape, segs: [part.seg, host.seg, host.ptr_seg], bit_vars })
     }
 
-    fn shape(&self) -> &'static Shape {
+    fn replay_of(&self) -> &'static Replay {
         shapes()[self.shape].as_ref().expect("emitted link shape")
     }
 
     /// Variables of the replay segment of the emitted shape `name`.
     pub fn segment_vars(name: &str) -> R<usize> {
         let k = SHAPES.iter().position(|s| s.0 == name).ok_or("no emitted link shape of this name")?;
-        shapes()[k].as_ref().map(Shape::segment_vars).map_err(Clone::clone)
+        shapes()[k].as_ref().map(Replay::segment_vars).map_err(Clone::clone)
     }
 
     /// Replay the child's transcript of its lookup into the segment's
@@ -190,51 +287,13 @@ impl LinkReplay {
         proof: &PointerLinkProof,
         words: &mut [u64],
     ) -> R<()> {
-        let s = self.shape();
-        if words.len() != 1 << (s.segment_vars() - 6) {
-            return Err("link replay segment".into());
-        }
-        let sent = proof.sent_in_order(false);
-        let absorbed: usize = s.events.iter().map(|e| if let Ev::Absorb { n, .. } = e { *n } else { 0 }).sum();
-        if sent.len() != absorbed {
-            return Err("pointer link proof shape".into());
-        }
-        words.fill(0);
-        let mut values = sent.into_iter();
-        for &e in &s.events {
-            match e {
-                Ev::Absorb { cell, n } => {
-                    let vs: Vec<E> = values.by_ref().take(n).collect();
-                    for (j, &v) in vs.iter().enumerate() {
-                        Region::write_slot(words, 0, cell + j, 0, v);
-                    }
-                    rec.absorb_witness_exts(self.seg, cell * 8, &vs);
-                }
-                Ev::Word(w) => rec.absorb_const_words(&[w]),
-                Ev::Draw(cell) => {
-                    dst.push(SqueezeDstSpan {
-                        sqz_word_offset: rec.squeezed_words(),
-                        sqz_word_stride: 0,
-                        seg: self.seg,
-                        base_word: cell * 8,
-                        stride_words: 0,
-                        count: 1,
-                        elem_words: 5,
-                    });
-                    Region::write_slot(words, 0, cell, 0, rec.challenge_ext().0);
-                }
-            }
-        }
-        Ok(())
+        self.replay_of().record(self.seg, rec, dst, proof.sent_in_order(false), words)
     }
 
     /// Register the rows over the replay segment and write the cells they
     /// define, after [`Self::record`].
     pub fn install(&self, layout: &Layout, words: &mut [u64], spec: &mut UnifiedStepSpec) -> R<()> {
-        if layout.segment(self.seg).vars != self.shape().segment_vars() {
-            return Err("link replay segment".into());
-        }
-        self.shape().template.piece(&[])?.install(layout, &[self.seg], words, spec)
+        self.replay_of().install(self.seg, layout, words, spec)
     }
 
     /// [`Self::record`] and [`Self::install`] on a table of the replay
@@ -245,37 +304,18 @@ impl LinkReplay {
         dst: &mut Vec<SqueezeDstSpan>,
         proof: &PointerLinkProof,
     ) -> R<Vec<u64>> {
-        let (one, seg) = self.alone()?;
-        let mut words = vec![0; one.words()];
-        self.record(rec, dst, proof, &mut words)?;
-        self.shape().template.piece(&[])?.install(&one, &[seg], &mut words, &mut scratch())?;
-        Ok(words)
+        self.replay_of().replay(self.seg, rec, dst, proof.sent_in_order(false))
     }
 
     /// The region of the replay's rows, over segment `self.seg` of `layout`.
     pub fn region(&self, layout: &Layout) -> R<Region> {
-        let (one, seg) = self.alone()?;
-        let mut spec = scratch();
-        self.shape().template.piece(&[])?.install(&one, &[seg], &mut vec![0; one.words()], &mut spec)?;
-        let (Some(mut region), true) = (spec.binext_regions.pop(), spec.binext_regions.is_empty()) else {
-            return Err("a link replay is one region".into());
-        };
-        region.seg = self.seg;
-        region.validate(layout).map_err(|e| format!("link replay region: {e:?}"))?;
-        Ok(region)
-    }
-
-    /// A layout of the replay segment alone, and its id.
-    fn alone(&self) -> R<(Layout, SegId)> {
-        let one = Layout::new(&[("replay", self.shape().segment_vars())]).map_err(|e| format!("{e:?}"))?;
-        let seg = one.id("replay").ok_or("replay segment")?;
-        Ok((one, seg))
+        self.replay_of().region(self.seg, layout)
     }
 
     /// Per claim (target part, host, pointer segment): the child segment,
     /// the replay cells of its segment coordinates and the cell of its value.
     pub fn claims(&self, child: &Layout) -> [(SegId, Vec<usize>, usize); 3] {
-        let ex = &self.shape().exports;
+        let ex = &self.replay_of().exports;
         let n = self.bit_vars + 1;
         std::array::from_fn(|k| {
             let seg = self.segs[k];
@@ -285,7 +325,7 @@ impl LinkReplay {
     }
 }
 
-fn scratch() -> UnifiedStepSpec {
+pub(crate) fn scratch() -> UnifiedStepSpec {
     UnifiedStepSpec {
         word_regions: vec![],
         binext_regions: vec![],
@@ -428,8 +468,9 @@ mod tests {
     /// words, each query lane's seventeen ports reading some of them.
     #[test]
     fn canopy_replay_matches_the_native_verifier() {
-        use crate::circuit_layout::{CANOPY_Q_EN_WORD, CANOPY_Q_PORTS, STEP_Q, build_step_layout, verifier_coprocessors};
-        let (layout, segs) = build_step_layout();
+        use crate::circuit_layout::{CANOPY_Q_EN_WORD, CANOPY_Q_PORTS, STEP_Q, batchrows_vars, build_step_layout, verifier_coprocessors};
+        let receipt = crate::receipt_step::receipt_slot_word_system();
+        let (layout, segs) = build_step_layout(batchrows_vars(&receipt).unwrap());
         let (_, co) = verifier_coprocessors(&layout, &segs);
         let mut words = vec![0u64; layout.words()];
         let mut rng = BinTranscript::new(b"canopy-replay");

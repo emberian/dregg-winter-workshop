@@ -1621,6 +1621,24 @@ impl WordSystem {
         (prod, lin)
     }
 
+    /// The statement `WordRowsC.receive` reads for this system with `lane_vars` lane variables:
+    /// the words of [`Self::split_linear`]'s two parts, what [`SimdWordAndCo`]'s verifier passes
+    /// to the compiled receiver. `leaf-rows wordrows` records the receiver on these words.
+    pub fn receiver_words(&self, lane_vars: usize) -> Vec<u64> {
+        let (prod, lin) = self.split_linear();
+        crate::word_rows_lean::words_lin(&prod, &lin, lane_vars)
+    }
+
+    /// Pad to `w` words and `w / 2` rows (zero rows appended), `w` the least power of two at least
+    /// `min_words`, the words and twice the rows: the square shape a recursive step registers.
+    pub fn pad_square(&mut self, min_words: usize) {
+        let width = min_words.max(self.word_count).max(2 * self.num_rows()).next_power_of_two();
+        self.word_count = width;
+        while self.num_rows() < width / 2 {
+            self.push_lin(&WordLin::zero(), &WordLin::zero(), &WordLin::zero());
+        }
+    }
+
     /// Number of word index variables for [`WordAndCo`] (`>= 0`).
     pub fn word_vars(&self) -> usize {
         self.transparent_word_vars()
@@ -1711,7 +1729,8 @@ impl WordSystem {
         buf
     }
 
-    fn digest(&self) -> [u8; 32] {
+    /// The 32-byte digest [`SimdWordAndCo::new`] and [`WordAndCo::new`] absorb.
+    pub fn digest(&self) -> [u8; 32] {
         let buf = self.canonical_digest_bytes();
         let mut out = [0u8; 32];
         dsig_field::keccak::turboshake256(&buf, dsig_field::keccak::DOMAIN_GATE_TABLE, &mut out);
@@ -5327,6 +5346,14 @@ impl<'a> SimdWordAndCo<'a> {
         t.absorb_word(LABEL_SIMD, self.lane_vars as u64);
         t.absorb_word(LABEL_SIMD, self.seg.0 as u64);
         Ok(())
+    }
+
+    /// The words the header absorbs, in order: what a recursive verifier replaying this
+    /// coprocessor's transcript absorbs before the compiled receiver's messages.
+    pub fn header_words(&self, layout: &Layout) -> Result<Vec<u64>, WordOpsError> {
+        let mut out = Vec::new();
+        self.bind_header(layout, &mut PublicHeader::recording(&mut out))?;
+        Ok(out)
     }
 
     fn bind(&self, layout: &Layout, t: &mut PublicHeader<'_>) -> Result<SimdChallenges, WordOpsError> {

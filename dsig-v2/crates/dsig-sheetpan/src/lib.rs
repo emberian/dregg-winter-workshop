@@ -51,6 +51,7 @@
 
 mod key_weight;
 pub mod weight_sink;
+pub mod batch_replay;
 pub mod block;
 pub mod bshout;
 pub mod circuit;

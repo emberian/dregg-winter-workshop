@@ -18,8 +18,8 @@ use dsig_slab::{Bits, KeccakCo, Layout, PointerLinkCo, SegId};
 use crate::bshout::{BinExtShoutSpec, BinExtShoutValRange};
 use crate::circuit_layout::{
     AUX_BSHOUT_PROD_BASE, CANOPY_CONST_BLOCK_BITS, CANOPY_DEPTH,
-    CANOPY_LEAVES, CANOPY_PROG_BASE, CANOPY_Q_EN_WORD, CANOPY_Q_PORTS, CANOPY_Q_STRIDE_VARS, CANOPY_TLI_WORDS, CANOPY_VM_BASE_LANE,
-    CANOPY_VM_LANES, CANOPY0_ARENA_BASE, CANOPY1_ARENA_BASE, CONST_SLOT7_LANES, CTRL_BASE_MASK,
+    CANOPY_LEAVES, CANOPY_PROG_BASE, CANOPY_Q_EN_WORD, CANOPY_Q_PORTS, CANOPY_Q_STRIDE_VARS, CANOPY_TLI_WORDS, CANOPY_WORDS,
+    CANOPY0_ARENA_BASE, CANOPY1_ARENA_BASE, CONST_SLOT7_LANES, CTRL_BASE_MASK,
     CTRL_H_CARRY, CTRL_NZ_BIT, CTRL_NZ_MASK, CTRL_OR1, CTRL_OR2, CTRL_OR4, CTRL_OR8, CTRL_OR16,
     CTRL_OR32, CTRL_POW_NONCE, CTRL_POW_SQZ, CTRL_PREV_STATE, CTRL_TX_CARRY, CTRL_ZERO_WORD,
     FOLD0_VM_BASE, FOLD0_VM_LANES, KECCAK_IN_ROUNDS, KECCAK_PACK_ROUNDS, KG_VM_BASE_LANE,
@@ -34,12 +34,12 @@ use crate::circuit_layout::{
     SW_W_L_SH, SW_W_L_T0, SW_W_L_T1, SW_W_OFF1, SW_W_POS0, SW_W_POS0_SH, SW_W_POS1, SW_W_QCARRY,
     SW_W_QIDX, SW_W_RAW_Q, SW_W_TOP0, SW_W_TOP1, SW_W_TW0_BASE, SW_W_TW0_SUB, SW_W_TW5_ALIGNED,
     SW_W_TW5_POS0, SW_W_TW5_T0, SW_W_TW5_T1, SW_W_TW5_T2, StepGadgets, StepSegs, WF_PAIR_BASE,
-    canopy_replay, verifier_coprocessors, genesis_dummy_for_batch, build_step_layout, build_step_pcs_params,
-    genesis_zero_subtree_siblings, record_parent_transcript,
+    batch_coprocessor, batchrows_vars, canopy_replay, verifier_coprocessors, genesis_dummy_parent,
+    build_step_layout, build_step_pcs_params, genesis_zero_subtree_siblings, record_parent_transcript,
 };
 use crate::circuit_vm::try_compile_parent_verifier_vm;
 #[cfg(test)]
-use crate::{circuit_layout::build_fixed_coprocessors, circuit_vm::compile_parent_verifier_vm};
+use crate::circuit_vm::compile_parent_verifier_vm;
 use crate::fft_gkr::{eval_additive_fft_layers, write_planar_cw};
 use crate::gadgets::{
     extract_ring_frob_factors,
@@ -221,7 +221,7 @@ fn compute_add1_carry(x: u64) -> u64 {
 }
 
 /// Build the fixed multi-bank [`EvalVmGeometry`] across `alg_main`, `fold0`, `alg_aux`,
-/// co-resident `keccak_gkr` & `canopy` tails, and `alg_vm1..3`.
+/// the co-resident `keccak_gkr` tail, and `alg_vm1..4`.
 fn build_vm_geometry(segs: &StepSegs, slots: &ParentSlots) -> EvalVmGeometry {
     let mut mirror_cur = slots.vm_lane_start;
     let mut alloc_mirror = |n: usize| -> usize {
@@ -244,9 +244,17 @@ fn build_vm_geometry(segs: &StepSegs, slots: &ParentSlots) -> EvalVmGeometry {
     const VM3_XOR7: (usize, usize) = (640, 1280);
     const VM3_FMA2: (usize, usize) = (1920, 1536);
     const VM3_DOT2: (usize, usize) = (3456, 640);
+    // `alg_vm4` (`4,096` lanes): `Dot2Pair` `0..1,024`, `Dot2` `1,024..2,816`, `Xor7`
+    // `2,816..3,584`, `Fma2` `3,584..4,096`, sized for the word systems with emitted batch rows
+    // (the permutation's `2,026` rows the largest). Every lane of a bank is a static `bshout` query
+    // batch whose address `P_PROG` hashes from `canopy`.
+    const VM4_DOT2_PAIR: (usize, usize) = (0, 1024);
+    const VM4_DOT2: (usize, usize) = (1024, 1792);
+    const VM4_XOR7: (usize, usize) = (2816, 768);
+    const VM4_FMA2: (usize, usize) = (3584, 512);
 
-    // External `Dot2` (`4,096` in `alg_vm2`, every lane of `fold0` above `FOLD0_VM_BASE`, and
-    // `640` in `alg_vm3`).
+    // External `Dot2` (`4,096` in `alg_vm2`, every lane of `fold0` above `FOLD0_VM_BASE`, `640` in
+    // `alg_vm3` and `1,792` in `alg_vm4`).
     let ext_dot2 = vec![
         VmLaneBank {
             seg: segs.alg_vm2,
@@ -269,16 +277,23 @@ fn build_vm_geometry(segs: &StepSegs, slots: &ParentSlots) -> EvalVmGeometry {
             num_lanes: VM3_DOT2.1,
             mirror_lane_start: alloc_mirror(VM3_DOT2.1 / 8),
         },
+        VmLaneBank {
+            seg: segs.alg_vm4,
+            lane_vars: 12,
+            lane_start: VM4_DOT2.0,
+            num_lanes: VM4_DOT2.1,
+            mirror_lane_start: alloc_mirror(VM4_DOT2.1 / 8),
+        },
     ];
 
-    // External `Dot2Pair` (`1,024` in `canopy` + `512` in `alg_vm3` = `1,536` lanes -> `192` mirrors).
+    // External `Dot2Pair` (`1,024` in `alg_vm4` + `512` in `alg_vm3` = `1,536` lanes -> `192` mirrors).
     let ext_dot2_pair = vec![
         VmLaneBank {
-            seg: segs.canopy,
+            seg: segs.alg_vm4,
             lane_vars: 12,
-            lane_start: CANOPY_VM_BASE_LANE,
-            num_lanes: CANOPY_VM_LANES,
-            mirror_lane_start: alloc_mirror(CANOPY_VM_LANES / 8),
+            lane_start: VM4_DOT2_PAIR.0,
+            num_lanes: VM4_DOT2_PAIR.1,
+            mirror_lane_start: alloc_mirror(VM4_DOT2_PAIR.1 / 8),
         },
         VmLaneBank {
             seg: segs.alg_vm3,
@@ -307,23 +322,41 @@ fn build_vm_geometry(segs: &StepSegs, slots: &ParentSlots) -> EvalVmGeometry {
         },
     ];
 
-    // External `Xor7` (`1,280` in `alg_vm3` -> `160` mirrors).
-    let ext_xor7 = vec![VmLaneBank {
-        seg: segs.alg_vm3,
-        lane_vars: 12,
-        lane_start: VM3_XOR7.0,
-        num_lanes: VM3_XOR7.1,
-        mirror_lane_start: alloc_mirror(VM3_XOR7.1 / 8),
-    }];
+    // External `Xor7` (`1,280` in `alg_vm3` and `768` in `alg_vm4` -> `256` mirrors).
+    let ext_xor7 = vec![
+        VmLaneBank {
+            seg: segs.alg_vm3,
+            lane_vars: 12,
+            lane_start: VM3_XOR7.0,
+            num_lanes: VM3_XOR7.1,
+            mirror_lane_start: alloc_mirror(VM3_XOR7.1 / 8),
+        },
+        VmLaneBank {
+            seg: segs.alg_vm4,
+            lane_vars: 12,
+            lane_start: VM4_XOR7.0,
+            num_lanes: VM4_XOR7.1,
+            mirror_lane_start: alloc_mirror(VM4_XOR7.1 / 8),
+        },
+    ];
 
-    // External `Fma2` (`1,536` in `alg_vm3` -> `384` mirrors).
-    let ext_fma2 = vec![VmLaneBank {
-        seg: segs.alg_vm3,
-        lane_vars: 12,
-        lane_start: VM3_FMA2.0,
-        num_lanes: VM3_FMA2.1,
-        mirror_lane_start: alloc_mirror(VM3_FMA2.1 / 4),
-    }];
+    // External `Fma2` (`1,536` in `alg_vm3` and `512` in `alg_vm4` -> `512` mirrors).
+    let ext_fma2 = vec![
+        VmLaneBank {
+            seg: segs.alg_vm3,
+            lane_vars: 12,
+            lane_start: VM3_FMA2.0,
+            num_lanes: VM3_FMA2.1,
+            mirror_lane_start: alloc_mirror(VM3_FMA2.1 / 4),
+        },
+        VmLaneBank {
+            seg: segs.alg_vm4,
+            lane_vars: 12,
+            lane_start: VM4_FMA2.0,
+            num_lanes: VM4_FMA2.1,
+            mirror_lane_start: alloc_mirror(VM4_FMA2.1 / 4),
+        },
+    ];
 
     // Local banks in the remaining `alg_main` lanes (`mirror_cur .. 8,192`).
     let mut local_cur = mirror_cur;
@@ -378,21 +411,24 @@ impl StepVk {
     /// verifier. The application digest enters the transcript constants
     /// hashed in P_PROG. The links enter the independently hashed spec.
     pub(crate) fn build_application(application: Option<(WordSystem, &TransitionPorts, &[HashPort])>) -> Result<Self, StepError> {
-        let (layout, segs) = build_step_layout();
-        let pcs_params = build_step_pcs_params();
-        let (keccak_co, canopy_co) = verifier_coprocessors(&layout, &segs);
         let (batch_sys, ports, hashes) = match application {
             Some((sys, ports, hashes)) => (sys, Some(ports), hashes),
             None => (crate::receipt_step::receipt_slot_word_system(), None, &[][..]),
         };
-        let lane_vars = 12 - batch_sys.transparent_word_vars();
-        let slots = ParentSlots::for_batch(lane_vars);
+        // The batch replay's rows are emitted per registered word system.
+        let batchrows = batchrows_vars(&batch_sys)
+            .map_err(|_| StepError::BadStatement("no emitted batch rows for this word system"))?;
+        let (layout, segs) = build_step_layout(batchrows);
+        let pcs_params = build_step_pcs_params();
+        let (keccak_co, canopy_co) = verifier_coprocessors(&layout, &segs);
+        let slots = ParentSlots::build();
         let gadgets = StepGadgets::build(&segs);
         let geom = build_vm_geometry(&segs, &slots);
 
         // 1. Replay the dummy parent transcript to capture exact static word-duplex call schedule,
         //    `const_runs`, `witness_spans`, and `squeeze_dst_spans`.
-        let dummy_parent = genesis_dummy_for_batch([0u8; DIGEST_BYTES], lane_vars);
+        let dummy_parent = genesis_dummy_parent([0u8; DIGEST_BYTES], &layout, &segs, &batch_sys)
+            .map_err(|_| StepError::BadStatement("no emitted batch rows for this word system"))?;
         let trace = record_parent_transcript(
             &layout,
             &segs,
@@ -401,7 +437,7 @@ impl StepVk {
             &slots,
             &[0u8; DIGEST_BYTES],
             &dummy_parent,
-            false,
+            None,
         )
         .expect("dummy parent transcript");
 
@@ -455,10 +491,10 @@ impl StepVk {
         let const_words_in_canopy = geom.max_consts() * 8;
         let total_prog_words = const_words_len + CANOPY_TLI_WORDS + pw_words + const_words_in_canopy;
         assert!(
-            CANOPY_PROG_BASE + total_prog_words <= CANOPY_VM_BASE_LANE * 64,
+            CANOPY_PROG_BASE + total_prog_words <= CANOPY_WORDS,
             "canopy prog overflow: {} > {}",
             CANOPY_PROG_BASE + total_prog_words,
-            CANOPY_VM_BASE_LANE * 64
+            CANOPY_WORDS
         );
         let n_prog = total_prog_words / 16;
 
@@ -471,13 +507,13 @@ impl StepVk {
         let application_lanes = ports.map_or(0, |p| p.lanes);
         let word_regions = build_word_regions(&segs, &kp, &subs, const_words_len, pw_lanes, hashes.len() * application_lanes);
 
-        // 4. Build ALL 11 `RowBinExtRegion`s (`fold0`, `alg_main`, `alg_aux`, `keccak_gkr` KA/KB, `keccak_gkr_vm`, `canopy_vm`, `alg_vm1..3`, `canopy_ss`).
-        let binext_regions = build_binext_regions(&layout, &segs, &slots, &gadgets, &geom, &subs, &g0_invs)
+        // 4. Build ALL 12 `RowBinExtRegion`s (`fold0`, `alg_main`, `alg_aux`, `keccak_gkr` KA/KB, `keccak_gkr_vm`, `alg_vm1..4`, `canopy_ss`, `batchrows`).
+        let binext_regions = build_binext_regions(&layout, &segs, &slots, &gadgets, &geom, &subs, &g0_invs, &batch_sys)
             .map_err(StepError::Prover)?;
 
         // 5. Build ALL `LinkRangeRule`s and `LinkTripleRule`s (squeezed words handled by `SqueezeCheckSpec`!).
         let (link_ranges, link_triples) =
-            build_links(&layout, &segs, &slots, &gadgets, &geom, &kp, const_words_len, pw_words, ports);
+            build_links(&layout, &segs, &slots, &gadgets, &geom, &kp, const_words_len, pw_words, ports, &batch_sys);
 
         let mut link_ranges = link_ranges;
         // Each port owns a consecutive array of permutation slots. The
@@ -490,7 +526,7 @@ impl StepVk {
                 (STEP_KECCAK_INSTANCES * 32, port.output.iter().copied().zip(0..4).collect()),
             ] {
                 link_ranges.push(LinkRangeRule {
-                    src_seg: segs.batch, src_word_base: 0, src_stride_log: 12 - lane_vars,
+                    src_seg: segs.batch, src_word_base: 0, src_stride_log: batch_sys.transparent_word_vars(),
                     dst_seg: segs.keccak, dst_word_base: base + offset, dst_stride_log: 5,
                     count: application_lanes, word_pairs: pairs,
                 });
@@ -558,7 +594,7 @@ impl StepVk {
         assert_eq!(pv, STEP_MIN_LINK_DIMS[2], "link p_vars exceeded ceiling ({pv})");
 
         // 8. Compile static `EvalVmProgram` against the frozen `spec`!
-        let vm_program = try_compile_parent_verifier_vm(&layout, &segs, &batch_sys, &slots, &spec, geom)
+        let vm_program = try_compile_parent_verifier_vm(&layout, &segs, &slots, &spec, geom)
             .map_err(StepError::Capacity)?;
 
         // 9. Pack `[const_words || canopy_tli || P_w || const_pool]` into `prog_words`, compute
@@ -1358,9 +1394,10 @@ fn build_word_regions(
     vec![k_reg, w_reg, wf_reg, cq_reg, bi_reg]
 }
 
-/// Build the 11 [`RowBinExtRegion`]s (`fold0`, `alg_main`, `alg_aux`, `keccak_gkr`'s `KA` and `KB`,
-/// `keccak_gkr_vm`, `canopy_vm`, `alg_vm1`, `alg_vm2`, `alg_vm3`, and the parent's canopy lookup
-/// replay in `canopy_ss`).
+/// Build the 12 [`RowBinExtRegion`]s (`fold0`, `alg_main`, `alg_aux`, `keccak_gkr`'s `KA` and `KB`,
+/// `keccak_gkr_vm`, `alg_vm1..4`, the parent's canopy lookup replay in `canopy_ss`,
+/// and the parent's batch proof replay in `batchrows`).
+#[allow(clippy::too_many_arguments)]
 fn build_binext_regions(
     layout: &Layout,
     segs: &StepSegs,
@@ -1369,6 +1406,7 @@ fn build_binext_regions(
     geom: &EvalVmGeometry,
     subs: &Subspaces,
     g0_invs: &[GF2_64],
+    batch_sys: &WordSystem,
 ) -> Result<Vec<RowBinExtRegion>, String> {
     let sc = &slots.sc;
 
@@ -1441,15 +1479,7 @@ fn build_binext_regions(
     geom.emit_rows_for_region(&mut r_kg_vm);
     assert!(r_kg_vm.rows.len() <= 8, "keccak_gkr_vm rows: {}", r_kg_vm.rows.len());
 
-    // 5. `canopy_vm` (co-resident external VM tail on `segs.canopy`: lanes `3072..4096`).
-    let mut r_can_vm = RowBinExtRegion::new(segs.canopy, 12, 3);
-    r_can_vm.min_row_vars = 3;
-    r_can_vm.tail_lane_start = CANOPY_VM_BASE_LANE;
-    r_can_vm.tail_lane_end = 4096;
-    geom.emit_rows_for_region(&mut r_can_vm);
-    assert!(r_can_vm.rows.len() <= 8, "canopy_vm rows: {}", r_can_vm.rows.len());
-
-    // 6..8. `alg_vm1..3`.
+    // 5..8. `alg_vm1..4`.
     let mut r_vm1 = RowBinExtRegion::new(segs.alg_vm1, 13, 3);
     r_vm1.min_row_vars = 2;
     geom.emit_rows_for_region(&mut r_vm1);
@@ -1465,10 +1495,18 @@ fn build_binext_regions(
     geom.emit_rows_for_region(&mut r_vm3);
     assert!(r_vm3.rows.len() <= 16, "alg_vm3 rows: {}", r_vm3.rows.len());
 
+    let mut r_vm4 = RowBinExtRegion::new(segs.alg_vm4, 12, 3);
+    r_vm4.min_row_vars = 4;
+    geom.emit_rows_for_region(&mut r_vm4);
+    assert!(r_vm4.rows.len() <= 16, "alg_vm4 rows: {}", r_vm4.rows.len());
+
     // 9. The parent's canopy lookup, verified by the rows Lean lowers from its transparent verifier.
     let r_canopy = canopy_replay(layout, segs).region(layout)?;
 
-    Ok(vec![r_fold0, r_main, r_aux, r_ka, r_kb, r_kg_vm, r_can_vm, r_vm1, r_vm2, r_vm3, r_canopy])
+    // 10. The parent's batch proof, verified by the rows Lean records from the compiled receiver.
+    let r_batch = batch_coprocessor(layout, segs, batch_sys)?.1.region(layout)?;
+
+    Ok(vec![r_fold0, r_main, r_aux, r_ka, r_kb, r_kg_vm, r_vm1, r_vm2, r_vm3, r_vm4, r_canopy, r_batch])
 }
 
 fn link_receipt_chain(lr: &mut Vec<LinkRangeRule>, segs: &StepSegs, kp: &KeccakPlan, k_out_base: usize) {
@@ -1646,6 +1684,7 @@ fn build_links(
     const_words_len: usize,
     pw_words: usize,
     ports: Option<&TransitionPorts>,
+    batch_sys: &WordSystem,
 ) -> (Vec<LinkRangeRule>, Vec<LinkTripleRule>) {
     let mut lr = Vec::new();
     let mut lt = Vec::new();
@@ -1676,7 +1715,7 @@ fn build_links(
 
     // 2. Only these links depend on the application.
     match ports {
-        Some(ports) => ports.link(&mut lr, segs.batch, segs.words, 12 - slots.batch_tau_l.len(),
+        Some(ports) => ports.link(&mut lr, segs.batch, segs.words, batch_sys.transparent_word_vars(),
             SW_CTRL_LANE * 32 + CTRL_PREV_STATE, SW_SELF_WORDS_LANE * 32 + 11),
         None => link_receipt_chain(&mut lr, segs, kp, k_out_base),
     }
@@ -2044,6 +2083,34 @@ fn build_links(
         }
     }
 
+    //    - The parent's batch claim: its point's coordinates and value from the batch replay's
+    //      export slots to the `alg_main` slots the `EvalVm` reads, a rule per run of slots
+    //      consecutive on both sides.
+    {
+        let (_, low, value) = batch_coprocessor(layout, segs, batch_sys).expect("emitted batch rows").1.claim();
+        let src: Vec<usize> = low.into_iter().chain([value]).collect();
+        let dst: Vec<usize> = slots.batch_point.iter().chain([&slots.batch_value]).map(|&s| s as usize).collect();
+        assert_eq!(src.len(), dst.len(), "batch claim coordinates");
+        let mut k = 0;
+        while k < src.len() {
+            let mut n = 1;
+            while k + n < src.len() && src[k + n] == src[k] + n && dst[k + n] == dst[k] + n {
+                n += 1;
+            }
+            lr.push(LinkRangeRule {
+                src_seg: segs.batchrows,
+                src_word_base: src[k] * 8,
+                src_stride_log: 3,
+                dst_seg: segs.alg_main,
+                dst_word_base: dst[k] * 8,
+                dst_stride_log: 3,
+                count: n,
+                word_pairs: (0..5).map(|w| (w, w)).collect(),
+            });
+            k += n;
+        }
+    }
+
     // 8. Layer 0 & Layer 1 BaseFold twiddles, fold challenges, and Stage 0 -> Stage 1 fiber copy!
     lr.push(LinkRangeRule {
         src_seg: segs.words,
@@ -2382,7 +2449,8 @@ pub(crate) fn synthesize_application(
         if *prev_state != stmt.genesis_state || stmt.total_txs != BATCH_LANES as u64 {
             return Err(StepError::BadStatement("invalid genesis statement"));
         }
-        owned_dummy = genesis_dummy_for_batch(vk.step_vk_digest, vk.slots.batch_tau_l.len());
+        owned_dummy = genesis_dummy_parent(vk.step_vk_digest, &vk.layout, &vk.segs, &vk.batch_sys)
+            .map_err(|_| StepError::BadStatement("no emitted batch rows for this word system"))?;
         &owned_dummy
     } else {
         let p = parent_opt.ok_or(StepError::BadParent("height >= 1 requires parent proof"))?;
@@ -2410,7 +2478,7 @@ pub(crate) fn synthesize_application(
         &vk.slots,
         &vk.spec_digest,
         parent,
-        stmt.height == 0,
+        (stmt.height == 0).then_some(batch),
     )
     .map_err(StepError::BadParent)?;
     let kp = &vk.keccak_plan;
@@ -2835,6 +2903,7 @@ pub(crate) fn synthesize_application(
         }
         vk.canopy_co.fill_pointers(layout, &mut words);
         words[layout.word_range(segs.canopy_ss)].copy_from_slice(&trace.canopy_cells);
+        words[layout.word_range(segs.batchrows)].copy_from_slice(&trace.batch_cells);
     }
 
     // 9. Fill bit-transpose (`S_WORDS` `200..648`) & `SigmaLayout` (`alg_aux`).
@@ -2981,9 +3050,6 @@ pub(crate) fn synthesize_application(
         for (i, &le) in parent.opening.pcs.lane_evals[0].iter().enumerate() {
             RowBinExtRegion::write_slot(am, 3, slots.lane_evals_lane_start + (i >> 3), i & 7, le);
         }
-        for k in 0..3 { write_slot(am, slots.batch_finals[k], parent.batch.finals[k]); }
-        write_slot(am, slots.batch_seg_val, parent.batch.seg_val);
-
         write_slot(am, slots.keccak_top, keccak.top()[0]);
         write_slot(am, slots.keccak_below, keccak.below()[0]);
         for i in 0..16 {
@@ -2994,6 +3060,8 @@ pub(crate) fn synthesize_application(
         write_slot(am, slots.kg_top_f, kg_first[0].f);
         write_slot(am, slots.kg_f_in, kg_f_in);
 
+        for (&s, &x) in slots.batch_point.iter().zip(&trace.batch_claim.0) { write_slot(am, s, x); }
+        write_slot(am, slots.batch_value, trace.batch_claim.1);
         for (k, (point, value)) in trace.canopy_claims.iter().enumerate() {
             for (&s, &x) in slots.canopy_points[k].iter().zip(point) { write_slot(am, s, x); }
             write_slot(am, slots.canopy_values[k], *value);
@@ -3042,29 +3110,6 @@ pub(crate) fn synthesize_application(
         // 11d. Fill ALL 5 collapsed SumcheckChain blocks + boundary lanes in `alg_main`!
         let rd = |am: &[u64], s: SlotId| RowBinExtRegion::read_slot(am, 3, (s as usize) >> 3, (s as usize) & 7);
 
-        // `batch_outer` & `batch_inner`
-        let batch_outer_fin = fill_sumcheck_deg3(am, sc.batch_outer, BinExt::ZERO, &parent.batch.outer, &trace.batch_r_outer);
-        let batch_init_inner = {
-            let g = rd(am, slots.batch_gamma);
-            let g2 = g.square();
-            let eq_rj = dsig_binfield::poly::eq_table(&trace.batch_r_outer[..6]);
-            let eq_ri = dsig_binfield::poly::eq_table(&trace.batch_r_outer[6..17 - slots.batch_tau_l.len()]);
-            let mut cs = BinExt::ZERO;
-            for i in 0..vk.batch_sys.num_rows() {
-                let [ca, cb, cc] = vk.batch_sys.consts[i];
-                let cbs = |c: u64| {
-                    let mut x = c;
-                    let mut a = BinExt::ZERO;
-                    while x != 0 { a ^= eq_rj[x.trailing_zeros() as usize]; x &= x - 1; }
-                    a
-                };
-                cs ^= eq_ri[i] * (cbs(ca) ^ (g * cbs(cb)) ^ (g2 * cbs(cc)));
-            }
-            let [va, vb, vc] = parent.batch.finals;
-            va ^ (g * vb) ^ (g2 * vc) ^ cs
-        };
-        let batch_inner_fin = fill_sumcheck_deg2(am, sc.batch_inner, batch_init_inner, &parent.batch.inner, &trace.batch_rho_step);
-
         // The Keccak GKR layers' pack (Gruen) and position (deg-3 monomial) chains, and the input reduction.
         let mut kg_pack_fins = [BinExt::ZERO; KECCAK_GKR_LAYERS];
         for l in 0..KECCAK_GKR_LAYERS {
@@ -3101,8 +3146,7 @@ pub(crate) fn synthesize_application(
                 cur_vals = rf_p.layers[d].finals.clone();
             }
         }
-        // Deg-3 block boundary lanes (`batch_outer -> uni_outer -> bshout_oh -> rf_layers[0..5]`).
-        fill_sumcheck_deg3_boundary(am, sc.batch_outer + 17, batch_outer_fin, BinExt::ZERO);
+        // Deg-3 block boundary lanes (`uni_outer -> bshout_oh -> rf_layers[0..5]`).
         fill_sumcheck_deg3_boundary(am, sc.uni_outer + crate::circuit_layout::STEP_OUTER_VARS, uni_outer_fin, BinExt::ZERO);
         fill_sumcheck_deg3_boundary(am, sc.bshout_oh + STEP_BSHOUT_DV + STEP_BSHOUT_LOG_N, bshout_oh_fin, rf_layer_inits[0]);
         for d in 0..4usize {
@@ -3164,8 +3208,7 @@ pub(crate) fn synthesize_application(
             .collect();
         fill_sumcheck_deg2(am, sc.pcs_ring_sc, sigma_val, &chain_msgs, &trace.pcs_r_prime);
 
-        // Deg-2 block boundary lanes (`batch_inner -> keccak_in -> bshout_k -> rf_sc0 -> uni_inner -> pcs_ring_sc`).
-        fill_sumcheck_deg2_boundary(am, sc.batch_inner + trace.batch_rho_step.len(), batch_inner_fin, kg_in_init);
+        // Deg-2 block boundary lanes (`keccak_in -> bshout_k -> rf_sc0 -> uni_inner -> pcs_ring_sc`).
         fill_sumcheck_deg2_boundary(am, sc.keccak_in + KECCAK_IN_ROUNDS, kg_end_in, bs_p.read);
         fill_sumcheck_deg2_boundary(am, sc.bshout_k + STEP_BSHOUT_LOG_K, bshout_k_fin, rf_p.w_eval);
         fill_sumcheck_deg2_boundary(am, sc.rf_sc0 + RF_I_VARS, rf_sc0_fin, uni_inner_init);
@@ -3235,7 +3278,7 @@ fn compute_uni_inner_init(
 
     let mut target = BinExt::ZERO;
     let canopy = trace.canopy_claims.iter().map(|c| c.1);
-    for v in [parent.batch.seg_val, parent.keccak.top()[0], parent.keccak.below()[0]].into_iter().chain(canopy) {
+    for v in [trace.batch_claim.1, parent.keccak.top()[0], parent.keccak.below()[0]].into_iter().chain(canopy) {
         target ^= next_a() * v;
     }
 
@@ -3490,15 +3533,15 @@ mod tests {
 
     #[test]
     fn measure_vm_demand() {
-        let (layout, segs) = build_step_layout();
+        let batch_sys = crate::receipt_step::receipt_slot_word_system();
+        let (layout, segs) = build_step_layout(batchrows_vars(&batch_sys).unwrap());
         let pcs_params = build_step_pcs_params();
-        let (batch_sys, _, _) = build_fixed_coprocessors(&layout, &segs);
         let slots = ParentSlots::build();
         let gadgets = StepGadgets::build(&segs);
         let geom = build_vm_geometry(&segs, &slots);
-        let dummy_parent = crate::circuit_layout::build_genesis_dummy_parent([0u8; DIGEST_BYTES]);
+        let dummy_parent = genesis_dummy_parent([0u8; DIGEST_BYTES], &layout, &segs, &batch_sys).unwrap();
         let trace = record_parent_transcript(
-            &layout, &segs, &pcs_params, &batch_sys, &slots, &[0u8; DIGEST_BYTES], &dummy_parent, false,
+            &layout, &segs, &pcs_params, &batch_sys, &slots, &[0u8; DIGEST_BYTES], &dummy_parent, None,
         ).unwrap();
         let t_calls = trace.recorded.call_inputs.len();
         let (const_words_table, const_words_vec) = ConstWordsTable::from_const_runs(
@@ -3516,8 +3559,8 @@ mod tests {
         let subs = Subspaces::coset(STEP_D0, STEP_WORD_VARS + 1);
         let g0_invs = subspace_g0_invs(STEP_D0, STEP_WORD_VARS + 1);
         let word_regions = build_word_regions(&segs, &kp, &subs, const_words_len, pw_lanes, 0);
-        let binext_regions = build_binext_regions(&layout, &segs, &slots, &gadgets, &geom, &subs, &g0_invs).unwrap();
-        let (link_ranges, link_triples) = build_links(&layout, &segs, &slots, &gadgets, &geom, &kp, const_words_len, pw_words, None);
+        let binext_regions = build_binext_regions(&layout, &segs, &slots, &gadgets, &geom, &subs, &g0_invs, &batch_sys).unwrap();
+        let (link_ranges, link_triples) = build_links(&layout, &segs, &slots, &gadgets, &geom, &kp, const_words_len, pw_words, None, &batch_sys);
         let spec = UnifiedStepSpec {
             word_regions,
             binext_regions,
@@ -3560,7 +3603,7 @@ mod tests {
             nz_bit_lane: slots.nz_bit_lane,
             nz_bit_slot: slots.nz_bit_slot as u32,
         };
-        let prog = compile_parent_verifier_vm(&layout, &segs, &batch_sys, &slots, &spec, huge_geom);
+        let prog = compile_parent_verifier_vm(&layout, &segs, &slots, &spec, huge_geom);
         let mul2_l = prog.mul2_ops.iter().map(Vec::len).sum::<usize>().div_ceil(2);
         let dot2_l = prog.dot2_ops[0].len();
         let dot2p_l = prog.dot2_pair_ops[0].len();
