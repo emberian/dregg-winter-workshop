@@ -177,7 +177,7 @@ theorem frameRuns_rootRuns {block : BlockContext} {tx : Jaune.Transaction} {snd 
   · rw [hgl, hig']; rfl
   · rw [hrf]; show (0 : Int) + _ = _; exact Int.zero_add _
   · rw [hwo.selfDestructs]; exact emptyAddressSet_toList
-  · intro x hx; rw [htouch] at hx; cases hx
+  · intro _ x hx; rw [htouch] at hx; cases hx
 
 /-- **A contract call whose frame a frame circuit gives inhabits `TxStmt`**: `rootStmt` of the
 frame's `RootRuns` (`frameRuns_rootRuns`), with reads and writes the net reads and surviving writes
