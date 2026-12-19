@@ -30,6 +30,13 @@
 //!
 //! Not yet a protocol of the crate: the test checks every message against a prover that stores
 //! every level, and the measurement runs it on the multi-level BitZ shapes of `bitz_proto`.
+//!
+//! Measured 2026-12-19 (persvati bench core, one thread, `2^16` WORD rows, `bitz_levels_prices`;
+//! us a row, this reduction against [`prove_batch`] on the same forests): at `GF(2^192)` the
+//! forests' reduction 2.49 against 4.23 and their build 0.24 against 0.46 at `k = 6` (the whole
+//! multi-level run 3.20 against 5.15), 2.37 against 4.15 at `k = 4` (3.03 against 5.07); at
+//! `GF(2^320)`, `k = 4`, 4.34 against 7.23 (5.19 against 8.54). Kept on that measurement; the
+//! loops are scalar per block and single-threaded.
 
 use super::*;
 
