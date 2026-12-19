@@ -1185,17 +1185,20 @@ theorem planKey_map {T T' : Type} (f : T' → T) (lib : T → Option Tmpl) (inst
   | none => rfl
   | some tms => simp only [Option.map_some, Option.bind_some, place_map]
 
-/-! ## The aligned layout's blocks take one instance sum each
+/-! ## The aligned layouts' blocks take one instance sum per piece
 
-`StructSum.blockTerm` splits a block's codes at bit `s`: codes whose stride `2^s` divides share an
-instance sum when they share the key `(off / 2^s, stride / 2^s)` (`StructSum.groupTerm_eval`).
-Under `Layout.pow2` every slot word of a group lies at `roundUp P base + rank + j · P` with
-`rank < P = 2^e`, so at split `e` all of a block's affine codes have one key: its `blockTerm` is one
-group, one instance sum per template, and its other codes are index codes. -/
+`StructSum.blockTerm` splits each affine code of a block at its own exponent (`Nat.log2` of its
+stride): a code whose stride is `2^e` has the key `(e, off / 2^e, 1)`, and the codes of one key
+share an instance sum (`StructSum.groupTerm_eval`). Under a layout that starts every piece at a
+multiple of its power-of-two size (`Layout.pow2`, `Layout.pieces`) a rank in a piece of size `2^e`
+starting at `a` lies at `a + rank + j · 2^e` with `rank < 2^e`, so its key is the piece's,
+`(e, a / 2^e, 1)` (`pieceKeys`): a block's keys are its pieces' (`aligned_codeKeys`), one for
+`Layout.pow2` (`pow2_codeKeys`) and at most one per binary digit of the slot's size for
+`Layout.pieces` (`pieces_codeKeys`), and its other codes are index codes. -/
 
 section Aligned
 
-open Dsig.Verifier.StructSum (codeKey codeKeys uniq)
+open Dsig.Verifier.StructSum (codeKey codeKeys uniq mem_uniq nodup_uniq)
 
 /-- The exponent of `Layout.pow2`'s stride for a slot of `n` words. -/
 def pow2Exp (n : Nat) : Nat := if n ≤ 1 then 0 else Nat.log2 (n - 1) + 1
@@ -1209,22 +1212,120 @@ theorem pow2Above_eq (n : Nat) (h : 0 < n) : pow2Above n = 2 ^ pow2Exp n := by
 
 theorem roundUp_mul (s b : Nat) (hs : 0 < s) : ∃ q, roundUp s b = q * s := by
   unfold roundUp
-  rw [if_neg (by omega)]
+  rw [ite_eq_right (by omega)]
   exact ⟨_, rfl⟩
 
-theorem pow2_ref (g : Tmpl × List Nat × Nat) {i r : Nat} (hi : i < g.1.key.base.numWords)
-    (hr : posOf i g.1.free = some r) :
-    (groupBlock .pow2 g).refs[i]? =
-      some (.affine (roundUp (pow2Above g.1.free.length) g.2.2 + r) (pow2Above g.1.free.length)) := by
-  have hrl : r < pow2Above g.1.free.length :=
-    Nat.lt_of_lt_of_le (posOf_spec _ _ _ hr).1 (le_pow2Above _)
-  simp [groupBlock, List.getElem?_map, List.getElem?_range hi, hr, Layout.at, Layout.pow2, pieceAt, hrl]
+/-- The keys of the pieces `ps` of `c` instances laid out from `b`, one per piece: its size's
+exponent, its start in units of its size, and stride one. -/
+def pieceKeys (al : Nat → Nat → Nat) : List Nat → Nat → Nat → List (Nat × Nat × Nat)
+  | [], _, _ => []
+  | p :: ps, c, b => (Nat.log2 p, al p b / p, 1) :: pieceKeys al ps c (al p b + c * p)
+
+theorem length_pieceKeys (al : Nat → Nat → Nat) : ∀ (ps : List Nat) (c b : Nat),
+    (pieceKeys al ps c b).length = ps.length
+  | [], _, _ => rfl
+  | p :: ps, c, b => by simp only [pieceKeys, List.length_cons, length_pieceKeys al ps]
+
+/-- A rank's offset and stride in power-of-two pieces on aligned starts: the stride is a power of
+two, and the key at its exponent is its piece's. -/
+theorem pieceAt_key : ∀ (ps : List Nat) (c b r : Nat), (∀ p ∈ ps, ∃ e, p = 2 ^ e) → r < ps.sum →
+    (pieceAt roundUp ps c b r).2 % 2 ^ Nat.log2 (pieceAt roundUp ps c b r).2 = 0 ∧
+      (Nat.log2 (pieceAt roundUp ps c b r).2,
+        (pieceAt roundUp ps c b r).1 / 2 ^ Nat.log2 (pieceAt roundUp ps c b r).2,
+        (pieceAt roundUp ps c b r).2 / 2 ^ Nat.log2 (pieceAt roundUp ps c b r).2) ∈
+          pieceKeys roundUp ps c b
+  | [], _, _, _, _, hr => absurd hr (Nat.not_lt_zero _)
+  | p :: ps, c, b, r, hp, hr => by
+    simp only [pieceAt]
+    split
+    · next hrp =>
+      obtain ⟨e, rfl⟩ := hp p List.mem_cons_self
+      have hpos : 0 < 2 ^ e := Nat.two_pow_pos e
+      obtain ⟨q, hq⟩ := roundUp_mul (2 ^ e) b hpos
+      have h1 : (roundUp (2 ^ e) b + r) / 2 ^ e = roundUp (2 ^ e) b / 2 ^ e := by
+        rw [hq, Nat.add_comm, Nat.add_mul_div_right _ _ hpos, Nat.div_eq_of_lt hrp, Nat.zero_add,
+          Nat.mul_div_cancel _ hpos]
+      simp only [Nat.log2_two_pow, Nat.mod_self, Nat.div_self hpos, pieceKeys, h1, true_and]
+      exact List.mem_cons_self
+    · next hrp =>
+      have ih := pieceAt_key ps c (roundUp p b + c * p) (r - p)
+        (fun x hx => hp x (List.mem_cons_of_mem _ hx)) (by simp only [List.sum_cons] at hr; omega)
+      exact ⟨ih.1, List.mem_cons_of_mem _ ih.2⟩
+
+/-- A slot word's code under a layout aligned by `roundUp`. -/
+theorem aligned_ref (lay : Layout) (hal : lay.align = roundUp) (g : Tmpl × List Nat × Nat) {i r : Nat}
+    (hi : i < g.1.key.base.numWords) (hr : posOf i g.1.free = some r) :
+    (groupBlock lay g).refs[i]? = some (.affine
+      (pieceAt roundUp (lay.sizes g.1.free.length) g.2.1.length g.2.2 r).1
+      (pieceAt roundUp (lay.sizes g.1.free.length) g.2.1.length g.2.2 r).2) := by
+  simp [groupBlock, List.getElem?_map, List.getElem?_range hi, hr, Layout.at, hal]
+
+/-- A slot word's code has its piece's key. -/
+theorem aligned_key (lay : Layout) (hal : lay.align = roundUp) (g : Tmpl × List Nat × Nat)
+    (hp : ∀ p ∈ lay.sizes g.1.free.length, ∃ e, p = 2 ^ e) {i r : Nat}
+    (hi : i < g.1.key.base.numWords) (hr : posOf i g.1.free = some r) :
+    ∃ κ ∈ pieceKeys roundUp (lay.sizes g.1.free.length) g.2.1.length g.2.2,
+      codeKey (groupBlock lay g).refs Nat.log2 i = some κ := by
+  have hrn : r < (lay.sizes g.1.free.length).sum :=
+    Nat.lt_of_lt_of_le (posOf_spec _ _ _ hr).1 (lay.le_sizes _)
+  obtain ⟨h1, h2⟩ := pieceAt_key _ g.2.1.length g.2.2 r hp hrn
+  refine ⟨_, h2, ?_⟩
+  unfold codeKey
+  rw [aligned_ref lay hal g hi hr]
+  simp only [h1, ↓reduceIte]
+
+/-- **A block's keys under an aligned layout are its pieces'.** For a layout that starts every
+piece at a multiple of its size (`hal`) and a slot cut into powers of two (`hp`): every code of
+the group's block with a key has one of the pieces' keys, the block has at most as many keys as
+the slot has pieces, and a code with no key is not affine. With `StructSum.blockTerm_weightAt`
+and `groupTerm_eval` the block's step weight takes one instance sum per key. Who discharges the
+hypotheses: the layout (`rfl` and its sizes, as in `pow2_codeKeys` and `pieces_codeKeys`). -/
+theorem aligned_codeKeys (lay : Layout) (hal : lay.align = roundUp) (g : Tmpl × List Nat × Nat)
+    (hp : ∀ p ∈ lay.sizes g.1.free.length, ∃ e, p = 2 ^ e) :
+    (∀ c κ, codeKey (groupBlock lay g).refs Nat.log2 c = some κ →
+        κ ∈ pieceKeys roundUp (lay.sizes g.1.free.length) g.2.1.length g.2.2) ∧
+      (codeKeys (groupBlock lay g).refs Nat.log2).length ≤ (lay.sizes g.1.free.length).length ∧
+      ∀ c, codeKey (groupBlock lay g).refs Nat.log2 c = none →
+        ∀ off st, (groupBlock lay g).refs[c]? ≠ some (.affine off st) := by
+  have hcase : ∀ c, (∃ κ ∈ pieceKeys roundUp (lay.sizes g.1.free.length) g.2.1.length g.2.2,
+        codeKey (groupBlock lay g).refs Nat.log2 c = some κ) ∨
+      (codeKey (groupBlock lay g).refs Nat.log2 c = none ∧
+        ∀ off st, (groupBlock lay g).refs[c]? ≠ some (.affine off st)) := by
+    intro c
+    by_cases hc : c < g.1.key.base.numWords
+    · cases hpc : posOf c g.1.free with
+      | none =>
+        right
+        have hidx : (groupBlock lay g).refs[c]? = some .index := by
+          simp [groupBlock, List.getElem?_map, List.getElem?_range hc, hpc]
+        exact ⟨by unfold codeKey; rw [hidx], fun off st h => by rw [hidx] at h; cases h⟩
+      | some r => exact Or.inl (aligned_key lay hal g hp hc hpc)
+    · right
+      have hnone : (groupBlock lay g).refs[c]? = none :=
+        List.getElem?_eq_none (by simp only [groupBlock, List.length_map, List.length_range]; omega)
+      exact ⟨by unfold codeKey; rw [hnone], fun off st h => by rw [hnone] at h; cases h⟩
+  have hmem : ∀ c κ, codeKey (groupBlock lay g).refs Nat.log2 c = some κ →
+      κ ∈ pieceKeys roundUp (lay.sizes g.1.free.length) g.2.1.length g.2.2 := by
+    intro c κ h
+    rcases hcase c with ⟨κ', hm, he⟩ | ⟨hn, _⟩
+    · rw [he] at h; cases h; exact hm
+    · rw [hn] at h; cases h
+  refine ⟨hmem, ?_, fun c h => ?_⟩
+  · rw [← length_pieceKeys roundUp _ g.2.1.length g.2.2]
+    apply (nodup_uniq _).length_le_of_subset
+    intro κ hκ
+    obtain ⟨c, _, hc⟩ := List.mem_filterMap.1 ((mem_uniq κ _).1 hκ)
+    exact hmem c κ hc
+  · rcases hcase c with ⟨κ', _, he⟩ | ⟨_, hna⟩
+    · rw [he] at h; cases h
+    · exact hna
 
 theorem posOf_head {α : Type} [DecidableEq α] : ∀ (l : List α) (h : 0 < l.length), posOf l[0] l = some 0
   | [], h => absurd h (by simp)
   | y :: ys, _ => by simp [posOf]
 
-theorem uniq_const {κ : Nat × Nat} : ∀ (l : List (Nat × Nat)), (∀ x ∈ l, x = κ) → κ ∈ l → uniq l = [κ]
+theorem uniq_const {K : Type} [DecidableEq K] {κ : K} : ∀ (l : List K), (∀ x ∈ l, x = κ) → κ ∈ l →
+    uniq l = [κ]
   | [], _, h => by cases h
   | x :: xs, hall, _ => by
     have hx : x = κ := hall x List.mem_cons_self
@@ -1241,69 +1342,70 @@ theorem uniq_const {κ : Nat × Nat} : ∀ (l : List (Nat × Nat)), (∀ x ∈ l
       subst hnil
       rfl
 
-/-- **Under `Layout.pow2` a group's block is one group of codes at its stride's exponent.** For a
-template with slot words: every code of `groupBlock .pow2 g` with a key has the key
-`(roundUp P base / P, 1)`, the block's keys are that one key, and a code with no key is not
-affine. With `StructSum.blockTerm_weightAt` and `groupTerm_eval` the block's step weight takes one
+/-- **Under `Layout.pow2` a group's block is one group of codes.** For a template with slot words:
+the keys of `groupBlock .pow2 g`, each code at its stride's exponent, are the one key
+`(e, roundUp P base / P, 1)`, `P = 2^e` the slot's stride, and a code with no key is not affine.
+With `StructSum.blockTerm_weightAt` and `groupTerm_eval` the block's step weight takes one
 instance sum. -/
 theorem pow2_codeKeys (g : Tmpl × List Nat × Nat) (hn : 0 < g.1.free.length) :
-    codeKeys (groupBlock .pow2 g).refs (pow2Exp g.1.free.length) =
-        [(roundUp (pow2Above g.1.free.length) g.2.2 / pow2Above g.1.free.length, 1)] ∧
-      ∀ c, codeKey (groupBlock .pow2 g).refs (pow2Exp g.1.free.length) c = none →
+    codeKeys (groupBlock .pow2 g).refs Nat.log2 =
+        [(pow2Exp g.1.free.length,
+          roundUp (pow2Above g.1.free.length) g.2.2 / pow2Above g.1.free.length, 1)] ∧
+      ∀ c, codeKey (groupBlock .pow2 g).refs Nat.log2 c = none →
         ∀ off st, (groupBlock .pow2 g).refs[c]? ≠ some (.affine off st) := by
   have hP := pow2Above_eq _ hn
-  generalize hPd : pow2Above g.1.free.length = P at hP
-  have hPpos : 0 < P := by rw [hP]; exact Nat.two_pow_pos _
-  obtain ⟨q, hq⟩ := roundUp_mul P g.2.2 hPpos
-  have hkey : ∀ c, codeKey (groupBlock .pow2 g).refs (pow2Exp g.1.free.length) c = none ∨
-      codeKey (groupBlock .pow2 g).refs (pow2Exp g.1.free.length) c = some (roundUp P g.2.2 / P, 1) := by
-    intro c
-    unfold codeKey
-    by_cases hc : c < g.1.key.base.numWords
-    · cases hp : posOf c g.1.free with
-      | none =>
-        left
-        simp [groupBlock, List.getElem?_map, List.getElem?_range hc, hp]
-      | some r =>
-        right
-        have hrl : r < P := hPd ▸ Nat.lt_of_lt_of_le (posOf_spec _ _ _ hp).1 (le_pow2Above _)
-        have h1 : (q * P + r) / P = q := by
-          rw [Nat.add_comm, Nat.add_mul_div_right _ _ hPpos, Nat.div_eq_of_lt hrl, Nat.zero_add]
-        rw [pow2_ref g hc hp, hPd, ← hP]
-        simp only [Nat.mod_self, ↓reduceIte, hq, Nat.div_self hPpos, h1, Nat.mul_div_cancel _ hPpos]
-    · left
-      simp [groupBlock, List.getElem?_map, List.getElem?_range, hc]
-  refine ⟨?_, fun c hc off st he => ?_⟩
-  · apply uniq_const
-    · intro x hx
-      obtain ⟨c, _, hcx⟩ := List.mem_filterMap.1 hx
-      rcases hkey c with h | h <;> rw [h] at hcx <;> cases hcx
-      rfl
-    · obtain ⟨hl, h0⟩ : ∃ h : 0 < g.1.free.length, True := ⟨hn, trivial⟩
-      have hf0 : g.1.free[0] < g.1.key.base.numWords :=
-        List.mem_range.1 (List.mem_filter.1 (List.getElem_mem hl)).1
-      have hp0 : posOf g.1.free[0] g.1.free = some 0 := posOf_head _ hl
-      apply List.mem_filterMap.2
-      refine ⟨g.1.free[0], List.mem_range.2 (by simp only [groupBlock, List.length_map, List.length_range]; exact hf0), ?_⟩
-      unfold codeKey
-      rw [pow2_ref g hf0 hp0, hPd, ← hP]
-      simp only [Nat.mod_self, ↓reduceIte, hq, Nat.div_self hPpos, Nat.add_zero, Nat.mul_div_cancel _ hPpos]
-  · unfold codeKey at hc
-    rw [he] at hc
-    have : st % 2 ^ pow2Exp g.1.free.length ≠ 0 := by
-      intro h0
-      simp only [h0, ↓reduceIte] at hc
-      cases hc
-    by_cases hi : c < g.1.key.base.numWords
-    · cases hp : posOf c g.1.free with
-      | none =>
-        simp [groupBlock, List.getElem?_map, List.getElem?_range hi, hp] at he
-      | some r =>
-        rw [pow2_ref g hi hp, hPd] at he
-        simp only [Option.some.injEq, BlockRef.affine.injEq] at he
-        rw [← he.2, ← hP, Nat.mod_self] at this
-        exact this rfl
-    · simp [groupBlock, List.getElem?_map, List.getElem?_range, hi] at he
+  have hp : ∀ p ∈ Layout.pow2.sizes g.1.free.length, ∃ e, p = 2 ^ e := by
+    intro p hpm
+    have : p = pow2Above g.1.free.length := List.mem_singleton.1 hpm
+    exact ⟨_, this ▸ hP⟩
+  obtain ⟨hmem, _, hnone⟩ := aligned_codeKeys .pow2 rfl g hp
+  have hks : pieceKeys roundUp (Layout.pow2.sizes g.1.free.length) g.2.1.length g.2.2 =
+      [(pow2Exp g.1.free.length,
+        roundUp (pow2Above g.1.free.length) g.2.2 / pow2Above g.1.free.length, 1)] := by
+    show [(Nat.log2 (pow2Above g.1.free.length), _, 1)] = _
+    rw [hP, Nat.log2_two_pow]
+  rw [hks] at hmem
+  refine ⟨?_, hnone⟩
+  apply uniq_const
+  · intro x hx
+    obtain ⟨c, _, hcx⟩ := List.mem_filterMap.1 hx
+    exact List.mem_singleton.1 (hmem c x hcx)
+  · have hf0 : g.1.free[0] < g.1.key.base.numWords :=
+      List.mem_range.1 (List.mem_filter.1 (List.getElem_mem hn)).1
+    obtain ⟨κ, hκ, he⟩ := aligned_key .pow2 rfl g hp hf0 (posOf_head _ hn)
+    rw [hks] at hκ
+    rw [List.mem_singleton.1 hκ] at he
+    exact List.mem_filterMap.2 ⟨g.1.free[0], List.mem_range.2 (by
+      simp only [groupBlock, List.length_map, List.length_range]; exact hf0), he⟩
+
+theorem bitPieces_pow : ∀ (e n : Nat), ∀ p ∈ bitPieces e n, ∃ k, p = 2 ^ k
+  | 0, _, _, h => by simp [bitPieces] at h
+  | e + 1, n, p, h => by
+    rw [bitPieces, List.mem_append] at h
+    rcases h with h | h
+    · split at h
+      · exact ⟨e, List.mem_singleton.1 h⟩
+      · cases h
+    · exact bitPieces_pow e n p h
+
+/-- **Under `Layout.pieces` a group's block has at most one group of codes per piece.** The slot
+of `n` words is cut into the powers of two of `n`'s binary digits: every code of
+`groupBlock .pieces g` with a key, each code at its stride's exponent, has the key of its piece
+(`pieceKeys`: the piece's exponent and its start in units of its size), the block has at most as
+many keys as `n` has binary digits set, and a code with no key is not affine. With
+`StructSum.blockTerm_weightAt` and `groupTerm_eval` the block's step weight takes one instance sum
+per piece. -/
+theorem pieces_codeKeys (g : Tmpl × List Nat × Nat) :
+    (∀ c κ, codeKey (groupBlock .pieces g).refs Nat.log2 c = some κ →
+        κ ∈ pieceKeys roundUp (binPieces g.1.free.length) g.2.1.length g.2.2) ∧
+      (codeKeys (groupBlock .pieces g).refs Nat.log2).length ≤ (binPieces g.1.free.length).length ∧
+      ∀ c, codeKey (groupBlock .pieces g).refs Nat.log2 c = none →
+        ∀ off st, (groupBlock .pieces g).refs[c]? ≠ some (.affine off st) :=
+  aligned_codeKeys .pieces rfl g (bitPieces_pow _ _)
+
+/-- A slot of 18 words is pieces of 16 and 2: two keys for its group, whatever its instances. -/
+example : binPieces 18 = [16, 2] ∧
+    pieceKeys roundUp (binPieces 18) 100 4090 = [(4, 256, 1), (1, 2848, 1)] := by decide
 
 end Aligned
 
@@ -1325,4 +1427,5 @@ end Dsig.Compiler.SlabPlanC
   Dsig.Compiler.SlabPlanC.planEvalC_eq Dsig.Compiler.SlabPlanC.poolC_spec
   Dsig.Compiler.SlabPlanC.GSt.fold_spec Dsig.Compiler.SlabPlanC.placeC_eq
   Dsig.Compiler.SlabPlanC.keyOfC_eq Dsig.Compiler.SlabPlanC.planKey_map
-  Dsig.Compiler.SlabPlanC.pow2_codeKeys
+  Dsig.Compiler.SlabPlanC.pow2_codeKeys Dsig.Compiler.SlabPlanC.aligned_codeKeys
+  Dsig.Compiler.SlabPlanC.pieces_codeKeys
