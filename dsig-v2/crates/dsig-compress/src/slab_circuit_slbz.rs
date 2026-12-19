@@ -3,7 +3,7 @@
 //! ([`LoadedSlabCircuit`]).
 //!
 //! Connects the single-source [`LoadedSlabCircuit`] lowering in `dsig-slab` (`WordAndCo`,
-//! `IntMulCo`, tuple-batched `SelfShoutCo`, and `Wiring` via `run_hidden`, zero `b = 1` blinding
+//! `IntMulCo`, the lookups' indexed `PointerLinkCo`s, and `Wiring` via `run_hidden`, zero `b = 1` blinding
 //! half) directly to [`ZkSlabLaBinius71Prover`] / [`ZkSlabLaBinius71Verifier`].
 
 use dsig_binfield::BinTranscript;
@@ -11,7 +11,7 @@ use dsig_field::rng::XofRng;
 use dsig_lattice_pcs::ring71::SecurityTier;
 use dsig_slab::hidden::HiddenProof;
 use dsig_slab::intmul::{IntMulError, IntMulProof};
-use dsig_slab::self_shout::{SelfShoutError, SelfShoutProof};
+use dsig_slab::pointer_link::{PointerLinkError, PointerLinkProof};
 use dsig_slab::slab_circuit::{
     LoadedSlabCircuit, SLAB_CIRCUIT_TRANSCRIPT_TAG, SlabCircuitError, decode_coprocessor_proofs,
     encode_coprocessor_proofs,
@@ -40,7 +40,7 @@ pub enum SlabCircuitSlbzError {
     ProofShape,
     WordOps(WordOpsError),
     IntMul(IntMulError),
-    Shout(SelfShoutError),
+    Shout(PointerLinkError),
     Wiring(WiringError),
     Slab(ZkSlabLaBinius71Error<core::convert::Infallible>),
 }
@@ -93,7 +93,7 @@ fn hidden_mul_bytes(p: &HiddenProof<IntMulProof>) -> usize {
     p.inner().byte_len() + p.added_bytes()
 }
 
-fn hidden_shout_bytes(p: &HiddenProof<SelfShoutProof>) -> usize {
+fn hidden_shout_bytes(p: &HiddenProof<PointerLinkProof>) -> usize {
     p.inner().byte_len() + p.added_bytes()
 }
 
@@ -109,7 +109,7 @@ pub struct SlabCircuitSlbzProof {
     pub tier: SecurityTier,
     pub and_proof: HiddenProof<WordAndProof>,
     pub mul_proofs: Vec<HiddenProof<IntMulProof>>,
-    pub shout_proofs: Vec<HiddenProof<SelfShoutProof>>,
+    pub shout_proofs: Vec<HiddenProof<PointerLinkProof>>,
     pub wiring_proof: HiddenProof<WiringProof>,
     pub opening: SlabLaBinius71ZkProof,
 }

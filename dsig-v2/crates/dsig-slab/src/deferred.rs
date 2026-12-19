@@ -133,7 +133,7 @@ use crate::arx::{ArxCo, ArxError, ArxProgram, ArxProof};
 use crate::intmul::IntMulProof;
 use crate::keccak_in_place::KeccakInPlaceProof;
 use crate::layout::{Layout, LayoutError, SegId};
-use crate::self_shout::SelfShoutProof;
+use crate::pointer_link::PointerLinkProof;
 use crate::slab::{Claim, SlabError, SlabOpening, SlabProver, SlabVerifier};
 use crate::slab_circuit::{CallCo, LoadedSlabCircuit, SlabCircuitError, SlabCircuitPlan};
 use crate::wiring::WiringProof;
@@ -200,7 +200,7 @@ fn table_err(program: usize) -> impl FnOnce(SlabError<ArxError>) -> DeferredErro
 pub struct DeferredMainProof {
     pub word: WordAndProof,
     pub muls: Vec<IntMulProof>,
-    pub shouts: Vec<SelfShoutProof>,
+    pub shouts: Vec<PointerLinkProof>,
     /// One per Keccak-f call coprocessor of the plan.
     pub calls: Vec<KeccakInPlaceProof>,
     pub wiring: WiringProof,
@@ -234,7 +234,7 @@ impl DeferredMainProof {
         put(w, &self.word.to_bytes());
         for (n, parts) in [
             (self.muls.len(), self.muls.iter().map(IntMulProof::to_bytes).collect::<Vec<_>>()),
-            (self.shouts.len(), self.shouts.iter().map(SelfShoutProof::to_bytes).collect()),
+            (self.shouts.len(), self.shouts.iter().map(PointerLinkProof::to_bytes).collect()),
             (self.calls.len(), self.calls.iter().map(KeccakInPlaceProof::to_bytes).collect()),
         ] {
             w.count(n);
@@ -251,7 +251,7 @@ impl DeferredMainProof {
         let [muls, shouts, calls] = shape.coprocessors;
         let word = WordAndProof::from_bytes(get(r)?)?;
         let muls = get_all(r, muls, IntMulProof::from_bytes)?;
-        let shouts = get_all(r, shouts, SelfShoutProof::from_bytes)?;
+        let shouts = get_all(r, shouts, PointerLinkProof::from_bytes)?;
         let calls = get_all(r, calls, KeccakInPlaceProof::from_bytes)?;
         let wiring = WiringProof::from_bytes(get(r)?)?;
         if r.count()? != shape.ports {

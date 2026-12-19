@@ -860,39 +860,7 @@ mod hiding {
     }
 
     fn sent_for(proof: &PointerLinkProof, shared: bool) -> Vec<BinExt> {
-        let mut log = Vec::new();
-        log.push(proof.rv);
-        log.extend(proof.index_rounds.iter().flatten().copied());
-        log.extend(&proof.t_vals);
-        log.push(proof.access);
-        for b in &proof.target_batches {
-            log.extend(b.rounds.iter().flatten().copied());
-            log.push(b.value);
-        }
-        for h in &proof.hosts {
-            log.push(h.access);
-            log.push(h.rv);
-        }
-        for h in &proof.hosts {
-            log.extend(h.row_rounds.iter().flatten().copied());
-            log.push(h.en);
-            log.extend(&h.coords);
-            log.extend(&h.chunk);
-            log.extend(&h.mirror);
-            if !shared {
-                log.extend(h.host_batch.rounds.iter().flatten().copied());
-                log.push(h.host_batch.value);
-                log.extend(h.ptr_batch.rounds.iter().flatten().copied());
-                log.push(h.ptr_batch.value);
-            }
-        }
-        if shared {
-            log.extend(proof.hosts[0].host_batch.rounds.iter().flatten().copied());
-            for h in &proof.hosts {
-                log.extend([h.host_batch.value, h.ptr_batch.value]);
-            }
-        }
-        log
+        proof.sent_in_order(shared)
     }
 
     #[test]
