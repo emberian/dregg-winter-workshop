@@ -730,34 +730,31 @@ fn claim_batch_field_count(b: &crate::pointer_link::ClaimBatchProof) -> Option<u
 impl payload_seal::Sealed for crate::adjacent_link::AdjacentLinkProof {}
 impl ApprovedHidingPayload for crate::adjacent_link::AdjacentLinkProof {
     fn payload_field_count(&self) -> Option<usize> {
-        if self.hosts.is_empty() {
+        if self.groups.is_empty() {
             return None;
         }
         let mut total = 0usize;
-        for h in &self.hosts {
-            if !h.shift_rounds.iter().all(|r| r.len() == 3) || !h.lane_rounds.iter().all(|r| r.len() == 2) {
+        for g in &self.groups {
+            if !g.shift_rounds.iter().all(|r| r.len() == 3) || !g.lane_rounds.iter().all(|r| r.len() == 2) {
                 return None;
             }
-            let shift_r = h.shift_rounds.len().checked_mul(3)?;
-            let lane_r = h.lane_rounds.len().checked_mul(2)?;
-            let batch = claim_batch_field_count(&h.batch)?;
-            let src_batch = match &h.src_batch {
-                Some(b) => claim_batch_field_count(b)?,
-                None => 0,
-            };
             total = total
-                .checked_add(shift_r)?
-                .checked_add(h.shift_vals.len())?
-                .checked_add(lane_r)?
-                .checked_add(h.lane_vals.len())?
-                .checked_add(batch)?
-                .checked_add(src_batch)?;
+                .checked_add(g.shift_rounds.len().checked_mul(3)?)?
+                .checked_add(g.shift_vals.len())?
+                .checked_add(g.lane_rounds.len().checked_mul(2)?)?
+                .checked_add(claim_batch_field_count(&g.batch)?)?;
+            for s in &g.sources {
+                if !s.lane_rounds.iter().all(|r| r.len() == 2) {
+                    return None;
+                }
+                total = total.checked_add(s.lane_rounds.len().checked_mul(2)?)?.checked_add(claim_batch_field_count(&s.batch)?)?;
+            }
         }
         Some(total)
     }
 
     fn matches_hidden_shape(&self, shape: HiddenShape) -> bool {
-        shape.products >= self.hosts.len() && self.payload_field_count() == Some(shape.sends)
+        shape.products >= self.groups.len() && self.payload_field_count() == Some(shape.sends)
     }
 }
 

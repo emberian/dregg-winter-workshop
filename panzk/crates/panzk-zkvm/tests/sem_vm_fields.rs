@@ -237,6 +237,6 @@ fn field_rows_prove_verify_and_refuse_tamper_in_hiding_mode() {
     adj.verify(&exec_adj.statement, &proof_adj, &SemHidingPolicy::new(BinZkProfile::Everyday80, dsig_binfield::Destination::Offchain)).unwrap();
 
     let mut bad_adj = proof_adj;
-    bad_adj.adjacent.as_mut().unwrap().tamper_for_test(|inner, _, _, _| inner.hosts[0].shift_vals[0] += BinExt::ONE);
+    bad_adj.adjacent.as_mut().unwrap().tamper_for_test(|inner, _, _, _| inner.groups[0].shift_vals[0] += BinExt::ONE);
     assert!(adj.verify(&exec_adj.statement, &bad_adj, &SemHidingPolicy::new(BinZkProfile::Everyday80, dsig_binfield::Destination::Offchain)).is_err());
 }

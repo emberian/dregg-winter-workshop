@@ -1,6 +1,9 @@
 import Dsig.Piop.PointerLinkSound
 import Dsig.Piop.PointerLinkRows
 import Dsig.Piop.TwistClosedForms
+import Dsig.Piop.TwistSharedAlg
+import Dsig.Spine.LinearBatch
+import Dsig.Spine.Tiling
 import Dsig.Tactics.StdAxioms
 
 /-! # `PanZk.Zkvm.PortChecks` — the adjacent and aligned links of `dsig-slab`
@@ -1965,4 +1968,898 @@ end AdjacentPortsAsRowsTeeth
   tooth_adj_rows_honest tooth_adj_rows_bad_port tooth_adj_rows_second_chain
   tooth_adj_rows_char2_two_ports_breaks
 
+/-! ## 7. One check per segment (`AdjacentLinkCo` groups)
+
+`AdjacentLinkCo` groups the hosts of one segment read with one geometry and runs ONE shift check
+over the group's rows `x = p + 2^pv · u`: every host's ports padded to the group's `pv` port
+variables (`P_j ≤ 2^pv`), and every host's defect (`adjRowsShiftDefect` with its own pointer `σ`
+into its own entries, and for a chain host its chain defect) batched by independent weights `w`
+(the Rust `μ_k`, `μ_c,k`, drawn after the bind, in the order of `GHost.comps`). The compression
+`γ` is the link's, as long as the widest record (`C`); a host of fewer columns reads its first
+ones, which is the defect of its tuples padded with zero words (`portDefect_pad`).
+
+* `adjRows_shift_rejects`: one host's misread port leaves its shift defect zero on at most
+  `((6 + C) + (pv + m)) / |S|` of `(τ_b, γ, τ)`, any `σ`, any `entry`, records of `≤ C` columns.
+* `adjRows_chain_rejects`: a chain host's broken chain leaves its chain defect zero on at most
+  `m / |S|` of them.
+* `batch_rejects`: a random linear combination of a list of values one of which is nonzero
+  vanishes on at most `1 / |S|` of the weights (`Twist.Shared.affine_zero_count`).
+* `group_defect_rejects`: if some host of the group is broken (`GHost.Broken`), the group defect
+  vanishes on at most `((6 + C) + (pv + m) + 1) / |S|` of the coins `(τ_b, γ, τ, w)`.
+* `group_defect_complete`: if no host is broken, it is zero at every coin.
+* `group_check_sound`: the one degree-3 sum-check over the group's rows composed with it. The
+  sum-check is the one over the prover's tables as `Twist.Term`s (`groupTerms`): it starts at the
+  group defect (`cubeSum_groupTerms`) and ends at `Σ_i w_i` of the hosts' finals (`groupFinal`, the
+  Rust `shift_final_eval`) on the tables' extensions (`evalMle_groupTerms`, `groupTrueVals`), so
+  `Twist.sumcheck_sound_terms` carries it with no oracle taken as a hypothesis. -/
+
+section Groups
+
+variable {R : Type} [LawfulIntegralDomain R] [DecidableEq R]
+
+omit [DecidableEq R] in
+theorem dotList_replicate_zero : ∀ (γ : List R) (k : Nat), dotList γ (List.replicate k zero) = zero
+  | [], _ => by cases ‹Nat› <;> rfl
+  | _ :: _, 0 => rfl
+  | c :: γ, k + 1 => by
+    show add (mul c zero) (dotList γ (List.replicate k zero)) = zero
+    rw [dotList_replicate_zero γ k, LawfulCommRing.mul_zero, add_zero]
+
+omit [DecidableEq R] in
+theorem dotList_append_zeros : ∀ (γ xs : List R) (k : Nat),
+    dotList γ (xs ++ List.replicate k zero) = dotList γ xs
+  | [], xs, k => by cases xs <;> cases k <;> rfl
+  | _ :: γ, [], k => by rw [List.nil_append, dotList_replicate_zero]; rfl
+  | c :: γ, x :: xs, k => by
+    show add (mul c x) (dotList γ (xs ++ List.replicate k zero)) = add (mul c x) (dotList γ xs)
+    rw [dotList_append_zeros γ xs k]
+
+omit [DecidableEq R] in
+/-- Zero words past a tuple add nothing to its compressed coordinate, whatever `γ`. -/
+theorem coord_pad (τb γ : List R) (ws : List Nat) (k : Nat) :
+    coord τb γ (ws ++ List.replicate k 0) = coord τb γ ws := by
+  unfold coord
+  rw [linComb_eq_dot, linComb_eq_dot, List.map_append, List.map_replicate, compress_zero,
+    dotList_append_zeros]
+
+omit [DecidableEq R] in
+/-- **Padding.** Two tuples padded with the same zero words have the defect of the tuples: a host
+of `C_j` columns read with the link's `γ` of `C ≥ C_j` coins. -/
+theorem portDefect_pad (τb γ : List R) (e p : List Nat) (k : Nat) :
+    portDefect τb γ (e ++ List.replicate k 0) (p ++ List.replicate k 0) = portDefect τb γ e p := by
+  unfold portDefect
+  rw [coord_pad, coord_pad]
+
+/-- **One host's shift defect over the group's rows rejects** (any pointer `σ`, any entries, a
+record of at most `C` columns read with `C` coins `γ`): if an enabled port `p₀ < P` of lane `u₀`
+reads a tuple other than `entry (σ u₀)`, the defect vanishes on at most `((6 + C) + (pv + m))` of
+every `|S|` of the coins `(τ_b, γ, τ)`. -/
+theorem adjRows_shift_rejects (S : List R) (hS : S.Nodup) (pv m P C : Nat) (hP : P ≤ 2 ^ pv)
+    (en : Nat → Nat → R) (port : Nat → Nat → List Nat) (σ : Nat → Nat) (entry : Nat → List Nat)
+    (p₀ u₀ : Nat) (hp : p₀ < P) (hu : u₀ < 2 ^ m) (hen : en p₀ u₀ ≠ zero)
+    (hlp : (port p₀ u₀).length ≤ C) (hle : (entry (σ u₀)).length = (port p₀ u₀).length)
+    (hwp : ∀ x ∈ port p₀ u₀, x < 2 ^ 64) (hwe : ∀ x ∈ entry (σ u₀), x < 2 ^ 64)
+    (hbad : entry (σ u₀) ≠ port p₀ u₀) :
+    ((tuples S ((6 + C) + (pv + m))).filter (fun y => decide
+        (adjRowsShiftDefect pv m P 0 en port σ entry
+          ((y.take (6 + C)).take 6) ((y.take (6 + C)).drop 6) (y.drop (6 + C)) = zero))).length
+        * S.length
+      ≤ ((6 + C) + (pv + m)) * S.length ^ ((6 + C) + (pv + m)) := by
+  let k := C - (port p₀ u₀).length
+  let e' := entry (σ u₀) ++ List.replicate k 0
+  let p' := port p₀ u₀ ++ List.replicate k 0
+  have hlp' : p'.length = C := by
+    show (port p₀ u₀ ++ List.replicate k 0).length = C
+    rw [List.length_append, List.length_replicate]; omega
+  have hle' : e'.length = p'.length := by
+    show (entry (σ u₀) ++ List.replicate k 0).length = (port p₀ u₀ ++ List.replicate k 0).length
+    rw [List.length_append, List.length_append, hle]
+  have hpad : ∀ (l : List Nat), (∀ x ∈ l, x < 2 ^ 64) → ∀ x ∈ l ++ List.replicate k 0, x < 2 ^ 64 := by
+    intro l hl x hx
+    rcases List.mem_append.mp hx with hx | hx
+    · exact hl x hx
+    · rw [List.eq_of_mem_replicate hx]; decide
+  have hne' : e' ≠ p' := fun h => hbad (List.append_inj_left h hle)
+  have hpd := port_defect_rejects S hS e' p' hle' (hpad _ hwe) (hpad _ hwp) hne'
+  rw [hlp'] at hpd
+  have hp' : p₀ < 2 ^ pv := Nat.lt_of_lt_of_le hp hP
+  have hx0 : p₀ + 2 ^ pv * u₀ < 2 ^ (pv + m) := by
+    rw [Nat.pow_add]
+    calc p₀ + 2 ^ pv * u₀ < 2 ^ pv + 2 ^ pv * u₀ := by omega
+      _ = 2 ^ pv * (u₀ + 1) := by rw [Nat.mul_add, Nat.mul_one, Nat.add_comm]
+      _ ≤ 2 ^ pv * 2 ^ m := Nat.mul_le_mul_left _ hu
+  have hmod : (p₀ + 2 ^ pv * u₀) % 2 ^ pv = p₀ := by
+    rw [Nat.add_mul_mod_self_left, Nat.mod_eq_of_lt hp']
+  have hdiv : (p₀ + 2 ^ pv * u₀) / 2 ^ pv = u₀ := by
+    rw [Nat.add_mul_div_left _ _ (Nat.two_pow_pos pv), Nat.div_eq_of_lt hp', Nat.zero_add]
+  refine count_compose S (6 + C) (pv + m) (6 + C) (pv + m)
+    (fun a => decide (portDefect (a.take 6) (a.drop 6) e' p' = zero)) _ hpd (fun a ha hAa => ?_)
+  have hla := tuples_length S (6 + C) a ha
+  have hpd_ne : portDefect (a.take 6) (a.drop 6) (entry (σ u₀)) (port p₀ u₀) ≠ zero := by
+    intro h0
+    have h0' : portDefect (a.take 6) (a.drop 6) e' p' = zero := by
+      show portDefect _ _ (entry (σ u₀) ++ List.replicate k 0) (port p₀ u₀ ++ List.replicate k 0) = zero
+      rw [portDefect_pad]; exact h0
+    rw [decide_eq_true h0'] at hAa
+    exact absurd hAa (by decide)
+  have hcg : (tuples S (pv + m)).filter (fun τ => decide
+        (adjRowsShiftDefect pv m P 0 en port σ entry
+          (((a ++ τ).take (6 + C)).take 6) (((a ++ τ).take (6 + C)).drop 6)
+          ((a ++ τ).drop (6 + C)) = zero))
+      = (tuples S (pv + m)).filter (fun τ => decide
+        (adjRowsShiftDefect pv m P 0 en port σ entry (a.take 6) (a.drop 6) τ = zero)) := by
+    apply List.filter_congr
+    intro τ _
+    rw [← hla, List.take_left, List.drop_left]
+  rw [hcg]
+  refine mle_zero_count S hS _ (pv + m) ⟨p₀ + 2 ^ pv * u₀, hx0, ?_⟩
+  show mul (portRows pv P en (p₀ + 2 ^ pv * u₀))
+    (portDefect (a.take 6) (a.drop 6) (entry (σ ((p₀ + 2 ^ pv * u₀) / 2 ^ pv)))
+      (port ((p₀ + 2 ^ pv * u₀) % 2 ^ pv) ((p₀ + 2 ^ pv * u₀) / 2 ^ pv))) ≠ zero
+  rw [portRows_at pv P en p₀ u₀ hp hP, hmod, hdiv]
+  exact LawfulIntegralDomain.mul_ne_zero hen hpd_ne
+
+/-- **A chain host's broken chain rejects**: an active lane `u₀ + 1` after a lane whose enables do
+not sum to one leaves the chain defect `mle (chainTerm ..) τ_u` zero on at most `m` of every
+`|S|` of the coins `(τ_b, γ, τ)`. -/
+theorem adjRows_chain_rejects (S : List R) (hS : S.Nodup) (pv m P C : Nat) (en : Nat → Nat → R)
+    (act : Nat → R) (u₀ : Nat) (hu : u₀ + 1 < 2 ^ m) (hact : act (u₀ + 1) ≠ zero)
+    (he : rowEnSum P en u₀ ≠ one) :
+    ((tuples S ((6 + C) + (pv + m))).filter (fun y => decide
+        (mle (chainTerm m act (rowEnSum P en)) ((y.drop (6 + C)).drop pv) = zero))).length * S.length
+      ≤ m * S.length ^ ((6 + C) + (pv + m)) := by
+  have hterm : chainTerm m act (rowEnSum P en) u₀ ≠ zero := by
+    unfold chainTerm nextTab
+    rw [ite_eq_left hu]
+    exact LawfulIntegralDomain.mul_ne_zero hact (fun h => he (eq_of_sub_eq_zero h).symm)
+  have hnone : ∀ n, ((tuples S n).filter (fun _ => false)).length * S.length ≤ 0 * S.length ^ n := by
+    intro n
+    have hf : (tuples S n).filter (fun _ => false) = [] := by
+      induction tuples S n with
+      | nil => rfl
+      | cons _ _ ih => simp [List.filter, ih]
+    simp [hf]
+  have hstep : ∀ a, a ∈ tuples S (6 + C) →
+      ((tuples S (pv + m)).filter (fun τ => decide
+          (mle (chainTerm m act (rowEnSum P en)) (((a ++ τ).drop (6 + C)).drop pv) = zero))).length
+        * S.length
+      ≤ m * S.length ^ (pv + m) := by
+    intro a ha
+    have hla := tuples_length S (6 + C) a ha
+    have hcg1 : (tuples S (pv + m)).filter (fun τ => decide
+          (mle (chainTerm m act (rowEnSum P en)) (((a ++ τ).drop (6 + C)).drop pv) = zero))
+        = (tuples S (pv + m)).filter (fun τ => decide
+          (mle (chainTerm m act (rowEnSum P en)) (τ.drop pv) = zero)) := by
+      apply List.filter_congr; intro τ _; rw [← hla, List.drop_left]
+    rw [hcg1]
+    have hsub := count_compose S pv m 0 m (fun _ => false)
+      (fun τ => decide (mle (chainTerm m act (rowEnSum P en)) (τ.drop pv) = zero)) (hnone pv)
+      (fun τπ hπ _ => by
+        have hlπ := tuples_length S pv τπ hπ
+        have hcg2 : (tuples S m).filter (fun τu => decide
+              (mle (chainTerm m act (rowEnSum P en)) ((τπ ++ τu).drop pv) = zero))
+            = (tuples S m).filter (fun τu => decide
+              (mle (chainTerm m act (rowEnSum P en)) τu = zero)) := by
+          apply List.filter_congr; intro τu _; rw [← hlπ, List.drop_left]
+        rw [hcg2]
+        exact mle_zero_count S hS (chainTerm m act (rowEnSum P en)) m ⟨u₀, by omega, hterm⟩)
+    simpa using hsub
+  have hfull := count_compose S (6 + C) (pv + m) 0 m (fun _ => false)
+    (fun y => decide (mle (chainTerm m act (rowEnSum P en)) ((y.drop (6 + C)).drop pv) = zero))
+    (hnone (6 + C)) (fun a ha _ => hstep a ha)
+  simpa using hfull
+
+/-- **A random combination rejects.** If at every first-stage coin `y` the value `c y` is one of
+the list `comps y` (of `nw` values) and `c y` vanishes on at most `X` of every `|S|` of the `y`,
+the combination `Σ_i w_i (comps y)_i` vanishes on at most `X + 1` of every `|S|` of the `(y, w)`. -/
+theorem batch_rejects (S : List R) (hS : S.Nodup) (a nw X : Nat) (comps : List R → List R)
+    (hlen : ∀ y, (comps y).length = nw) (c : List R → R) (hc : ∀ y, c y ∈ comps y)
+    (hA : ((tuples S a).filter (fun y => decide (c y = zero))).length * S.length ≤ X * S.length ^ a) :
+    ((tuples S (a + nw)).filter (fun z => decide
+        (linComb zero (comps (z.take a)) (z.drop a) = zero))).length * S.length
+      ≤ (X + 1) * S.length ^ (a + nw) := by
+  refine count_compose S a nw X 1 (fun y => decide (c y = zero)) _ hA (fun y hy hAy => ?_)
+  have hly := tuples_length S a y hy
+  have hne : c y ≠ zero := by
+    intro h0; rw [decide_eq_true h0] at hAy; exact absurd hAy (by decide)
+  have hcg : (tuples S nw).filter (fun s => decide
+        (linComb zero (comps ((y ++ s).take a)) ((y ++ s).drop a) = zero))
+      = (tuples S nw).filter (fun s => decide (linComb zero (comps y) s = zero)) := by
+    apply List.filter_congr; intro s _; rw [← hly, List.take_left, List.drop_left]
+  rw [hcg, Nat.one_mul]
+  have h := Dsig.Piop.Twist.Shared.affine_zero_count S hS (comps y) zero ⟨c y, hc y, hne⟩
+  rwa [hlen y] at h
+
+/-- A host of a group: `P` ports (`en`, the tuple each reads), the entry each lane's ports must
+hold (`entry (σ u)`), and for a chain host the active-lane table `act` (`AdjacentHost::chain`). -/
+structure GHost (R : Type) where
+  P : Nat
+  en : Nat → Nat → R
+  port : Nat → Nat → List Nat
+  σ : Nat → Nat
+  entry : Nat → List Nat
+  act : Option (Nat → R)
+
+/-- A host's defects over the group's rows, in its weights' order: the shift defect, then for a
+chain host the chain defect at `τ_u = τ.drop pv`. -/
+def GHost.comps (pv m : Nat) (h : GHost R) (τb γ τ : List R) : List R :=
+  adjRowsShiftDefect pv m h.P 0 h.en h.port h.σ h.entry τb γ τ ::
+    (match h.act with
+     | some act => [mle (chainTerm m act (rowEnSum h.P h.en)) (τ.drop pv)]
+     | none => [])
+
+/-- A host's weights: `μ_k`, and `μ_c,k` for a chain host. -/
+def GHost.weights (h : GHost R) : Nat :=
+  match h.act with
+  | some _ => 2
+  | none => 1
+
+/-- A host is broken: an enabled port reads a tuple other than its target entry, or (a chain host)
+an active lane follows a lane whose port enables do not sum to one. -/
+def GHost.Broken (m C : Nat) (h : GHost R) : Prop :=
+  (∃ p₀ u₀, p₀ < h.P ∧ u₀ < 2 ^ m ∧ h.en p₀ u₀ ≠ zero ∧ (h.port p₀ u₀).length ≤ C
+      ∧ (h.entry (h.σ u₀)).length = (h.port p₀ u₀).length
+      ∧ (∀ x ∈ h.port p₀ u₀, x < 2 ^ 64) ∧ (∀ x ∈ h.entry (h.σ u₀), x < 2 ^ 64)
+      ∧ h.entry (h.σ u₀) ≠ h.port p₀ u₀)
+  ∨ (∃ act, h.act = some act ∧ ∃ u₀, u₀ + 1 < 2 ^ m ∧ act (u₀ + 1) ≠ zero ∧ rowEnSum h.P h.en u₀ ≠ one)
+
+/-- The group's defects at the first-stage coins `y = τ_b ++ γ ++ τ` (`6`, `C`, `pv + m`). -/
+def groupComps (pv m C : Nat) (hs : List (GHost R)) (y : List R) : List R :=
+  hs.flatMap fun h => h.comps pv m ((y.take (6 + C)).take 6) ((y.take (6 + C)).drop 6) (y.drop (6 + C))
+
+/-- The group's weights. -/
+def groupWeights (hs : List (GHost R)) : Nat := (hs.map GHost.weights).sum
+
+/-- **The group defect** at the coins `z = τ_b ++ γ ++ τ ++ w`: `Σ_i w_i D_i`. -/
+def groupDefect (pv m C : Nat) (hs : List (GHost R)) (z : List R) : R :=
+  linComb zero (groupComps pv m C hs (z.take ((6 + C) + (pv + m)))) (z.drop ((6 + C) + (pv + m)))
+
+omit [DecidableEq R] in
+theorem groupComps_length (pv m C : Nat) (hs : List (GHost R)) (y : List R) :
+    (groupComps pv m C hs y).length = groupWeights hs := by
+  unfold groupComps groupWeights
+  rw [List.length_flatMap]
+  congr 1
+  apply List.map_congr_left
+  intro h _
+  unfold GHost.comps GHost.weights
+  cases h.act <;> rfl
+
+/-- **The group check rejects.** If some host of the group is broken, the group defect vanishes
+on at most `(6 + C) + (pv + m) + 1` of every `|S|` of the coins `(τ_b, γ, τ, w)`. -/
+theorem group_defect_rejects (S : List R) (hS : S.Nodup) (pv m C : Nat) (hs : List (GHost R))
+    (hP : ∀ h ∈ hs, h.P ≤ 2 ^ pv) (hbad : ∃ h ∈ hs, h.Broken m C) :
+    ((tuples S (((6 + C) + (pv + m)) + groupWeights hs)).filter (fun z => decide
+        (groupDefect pv m C hs z = zero))).length * S.length
+      ≤ (((6 + C) + (pv + m)) + 1) * S.length ^ (((6 + C) + (pv + m)) + groupWeights hs) := by
+  obtain ⟨h, hh, hb⟩ := hbad
+  have hlen := groupComps_length pv m C hs
+  rcases hb with ⟨p₀, u₀, hp, hu, hen, hlp, hle, hwp, hwe, hne⟩ | ⟨act, hact, u₀, hu, ha, he⟩
+  · refine batch_rejects S hS _ _ _ (groupComps pv m C hs) hlen
+      (fun y => adjRowsShiftDefect pv m h.P 0 h.en h.port h.σ h.entry
+        ((y.take (6 + C)).take 6) ((y.take (6 + C)).drop 6) (y.drop (6 + C)))
+      (fun y => List.mem_flatMap.mpr ⟨h, hh, List.mem_cons_self ..⟩)
+      (adjRows_shift_rejects S hS pv m h.P C (hP h hh) h.en h.port h.σ h.entry p₀ u₀ hp hu hen hlp
+        hle hwp hwe hne)
+  · have hb := batch_rejects S hS _ _ _ (groupComps pv m C hs) hlen
+      (fun y => mle (chainTerm m act (rowEnSum h.P h.en)) ((y.drop (6 + C)).drop pv))
+      (fun y => List.mem_flatMap.mpr ⟨h, hh, by
+        unfold GHost.comps; rw [hact]; exact List.mem_cons_of_mem _ (List.mem_singleton_self _)⟩)
+      (adjRows_chain_rejects S hS pv m h.P C h.en act u₀ hu ha he)
+    exact Nat.le_trans hb (Nat.mul_le_mul_right _ (by omega))
+
+/-- **The group check is complete**: if no enabled port of any host misreads and every chain
+holds, the group defect is zero at every coin. -/
+theorem group_defect_complete (pv m C : Nat) (hs : List (GHost R))
+    (hok : ∀ h ∈ hs, ∀ p u, p < h.P → u < 2 ^ m → h.en p u ≠ zero → h.port p u = h.entry (h.σ u))
+    (hchain : ∀ h ∈ hs, ∀ act, h.act = some act →
+      ∀ u, u + 1 < 2 ^ m → act (u + 1) ≠ zero → rowEnSum h.P h.en u = one)
+    (z : List R) (hz : z.length = ((6 + C) + (pv + m)) + groupWeights hs) :
+    groupDefect pv m C hs z = zero := by
+  unfold groupDefect
+  apply Dsig.Piop.Twist.Shared.linComb_allZero
+  intro d hd
+  unfold groupComps at hd
+  obtain ⟨h, hh, hd⟩ := List.mem_flatMap.mp hd
+  have hτ : ((z.take ((6 + C) + (pv + m))).drop (6 + C)).length = pv + m := by
+    rw [List.length_drop, List.length_take, hz]; omega
+  generalize ((z.take ((6 + C) + (pv + m))).drop (6 + C)) = τ at hd hτ
+  unfold GHost.comps at hd
+  rcases List.mem_cons.mp hd with rfl | hd
+  · unfold adjRowsShiftDefect
+    rw [mle_congr τ (w := fun _ => (zero : R)) ?_, mle_const]
+    intro x hx
+    rw [hτ, Nat.pow_add] at hx
+    have hdiv : x / 2 ^ pv < 2 ^ m := Nat.div_lt_of_lt_mul hx
+    unfold portRows
+    by_cases hp : x % 2 ^ pv < h.P
+    · rw [ite_eq_left hp]
+      by_cases he : h.en (x % 2 ^ pv) (x / 2 ^ pv) = zero
+      · rw [he, LawfulCommRing.zero_mul]
+      · rw [hok h hh _ _ hp hdiv he]
+        unfold portDefect
+        rw [LawfulCommRing.sub_self, LawfulCommRing.mul_zero]
+    · rw [ite_eq_right hp, LawfulCommRing.zero_mul]
+  · cases hact : h.act with
+    | none => rw [hact] at hd; exact absurd hd (List.not_mem_nil)
+    | some act =>
+      rw [hact, List.mem_singleton] at hd
+      subst hd
+      rw [mle_congr (τ.drop pv) (w := fun _ => (zero : R)) ?_, mle_const]
+      intro u _
+      unfold chainTerm nextTab
+      by_cases hu : u + 1 < 2 ^ m
+      · rw [ite_eq_left hu]
+        by_cases ha : act (u + 1) = zero
+        · rw [ha, LawfulCommRing.zero_mul]
+        · rw [hchain h hh act hact u hu ha, LawfulCommRing.sub_self, LawfulCommRing.mul_zero]
+      · rw [ite_eq_right hu, LawfulCommRing.zero_mul]
+
+/-- The values the shift check ends with for one host: `(en, P, N, E)` (`E` read for a chain host
+alone). -/
+abbrev GVals (R : Type) := R × R × R × R
+
+/-- A host's finals at `ρ` on its sent values (the Rust `shift_final_eval`, per weight):
+`eq(τ, ρ) en (N - P)`, and for a chain host `eq(τ_u, ρ_u) E (δ₀(π) - en)`, `δ₀(π) = eq(0…0, π)`
+(the Rust `eq_at_index(pi, 0)`). -/
+def GHost.finals (pv : Nat) (h : GHost R) (τ ρ : List R) (v : GVals R) : List R :=
+  mul (eqPoints τ ρ) (mul v.1 (sub v.2.2.1 v.2.1)) ::
+    (match h.act with
+     | some _ => [mul (eqPoints (τ.drop pv) (ρ.drop pv))
+         (mul v.2.2.2 (sub (eqPoints (List.replicate pv zero) (ρ.take pv)) v.1))]
+     | none => [])
+
+/-- **The group's final** at the coins `z` and the point `ρ` on the sent values, one per host:
+`Σ_i w_i` of the hosts' finals. -/
+def groupFinal (pv m C : Nat) (hs : List (GHost R)) (z ρ : List R) (vals : List (GVals R)) : R :=
+  linComb zero ((hs.zip vals).flatMap fun hv =>
+      hv.1.finals pv ((z.take ((6 + C) + (pv + m))).drop (6 + C)) ρ hv.2)
+    (z.drop ((6 + C) + (pv + m)))
+
+/-- The group's verifier at the coins `z` and the challenges `ρ`: the degree-3 sum-check from `0`
+(prover strategy `Prv z`) passes every round and ends at the group's final on the values the
+prover sends. -/
+def groupAccepts (pv m C : Nat) (hs : List (GHost R)) (Prv : List R → List R → UniPoly R)
+    (vals : List R → List R → List (GVals R)) (z ρ : List R) : Bool :=
+  match scRun (Prv z) (fun _ => 3) [] zero ρ with
+  | some c => decide (c = groupFinal pv m C hs z ρ (vals z ρ))
+  | none => false
+
+/-! ### The tables the prover's shift check runs on -/
+
+/-- `en` over the group's rows (`0` on padding rows). -/
+def GHost.enT (pv : Nat) (h : GHost R) : Nat → R := portRows pv h.P h.en
+
+/-- `P`, the ports' compressed tuples, over the rows (`0` on padding rows). -/
+def GHost.portT (pv : Nat) (h : GHost R) (τb γ : List R) : Nat → R :=
+  portRows pv h.P (fun p u => coord τb γ (h.port p u))
+
+/-- `N`, the compressed target entry of the row's lane, broadcast across the port variables. -/
+def GHost.entryT (pv : Nat) (h : GHost R) (τb γ : List R) : Nat → R :=
+  fun x => coord τb γ (h.entry (h.σ (x / 2 ^ pv)))
+
+/-- `E`, the next lane's active bit, broadcast across the port variables. -/
+def actT (pv m : Nat) (act : Nat → R) : Nat → R := fun x => nextTab m act (x / 2 ^ pv)
+
+/-- **A host's summand as terms** of the one sum-check (`Twist.Term`, products of tables): with
+the weights `w`, `μ eq(τ, ·) en N - μ eq(τ, ·) en P`, and for a chain host
+`μ_c eq(τ_u, ·) E δ₀ - μ_c eq(τ_u, ·) E en`. -/
+def GHost.terms (pv m : Nat) (h : GHost R) (τb γ τ w : List R) : List (Term R) :=
+  [(w.getD 0 zero, [Factor.full (eqTab τ), Factor.full (h.enT pv), Factor.full (h.entryT pv τb γ)]),
+   (neg (w.getD 0 zero), [Factor.full (eqTab τ), Factor.full (h.enT pv), Factor.full (h.portT pv τb γ)])] ++
+    (match h.act with
+     | some act =>
+       [(w.getD 1 zero, [Factor.full (fun x => eqTab (τ.drop pv) (x / 2 ^ pv)), Factor.full (actT pv m act),
+          Factor.full (fun x => eqTab (List.replicate pv zero) (x % 2 ^ pv))]),
+        (neg (w.getD 1 zero), [Factor.full (fun x => eqTab (τ.drop pv) (x / 2 ^ pv)), Factor.full (actT pv m act),
+          Factor.full (h.enT pv)])]
+     | none => [])
+
+/-- The group's terms: each host's with its own weights. -/
+def groupTerms (pv m : Nat) : List (GHost R) → List R → List R → List R → List R → List (Term R)
+  | [], _, _, _, _ => []
+  | h :: hs, τb, γ, τ, w => h.terms pv m τb γ τ w ++ groupTerms pv m hs τb γ τ (w.drop h.weights)
+
+/-- The values an honest prover sends: the tables' extensions at `ρ`. -/
+def GHost.trueVals (pv m : Nat) (h : GHost R) (τb γ ρ : List R) : GVals R :=
+  (mle (h.enT pv) ρ, mle (h.portT pv τb γ) ρ, mle (h.entryT pv τb γ) ρ,
+    match h.act with
+    | some act => mle (actT pv m act) ρ
+    | none => zero)
+
+/-- The honest values of the group at the coins `z` and the point `ρ`. -/
+def groupTrueVals (pv m C : Nat) (hs : List (GHost R)) (z ρ : List R) : List (GVals R) :=
+  hs.map fun h => h.trueVals pv m (((z.take ((6 + C) + (pv + m))).take (6 + C)).take 6)
+    (((z.take ((6 + C) + (pv + m))).take (6 + C)).drop 6) ρ
+
+omit [DecidableEq R] in
+theorem dotList_append : ∀ (a b w : List R),
+    dotList w (a ++ b) = add (dotList w a) (dotList (w.drop a.length) b)
+  | [], b, w => by rw [List.nil_append, List.length_nil, List.drop_zero]; cases w <;> exact (zero_add _).symm
+  | _ :: _, b, [] => by cases b <;> exact (zero_add _).symm
+  | x :: a, b, c :: w => by
+    show add (mul c x) (dotList w (a ++ b)) = add (add (mul c x) (dotList w a)) (dotList (w.drop a.length) b)
+    rw [dotList_append a b w, add_assoc]
+
+omit [DecidableEq R] in
+theorem linComb_append (a b w : List R) :
+    linComb zero (a ++ b) w = add (linComb zero a w) (linComb zero b (w.drop a.length)) := by
+  rw [linComb_eq_dot, linComb_eq_dot, linComb_eq_dot, zero_add, zero_add, zero_add, dotList_append]
+
+omit [DecidableEq R] in
+theorem linComb_one (w : List R) (s : R) : linComb zero [s] w = mul (w.getD 0 zero) s := by
+  cases w with
+  | nil => show zero = mul zero s; rw [LawfulCommRing.zero_mul]
+  | cons c w => show add zero (mul c s) = mul c s; rw [zero_add]
+
+omit [DecidableEq R] in
+theorem linComb_two (w : List R) (s t : R) :
+    linComb zero [s, t] w = add (mul (w.getD 0 zero) s) (mul (w.getD 1 zero) t) := by
+  rw [show [s, t] = [s] ++ [t] from rfl, linComb_append, linComb_one, linComb_one]
+  cases w with
+  | nil => rfl
+  | cons c w => cases w <;> rfl
+
+omit [DecidableEq R] in
+theorem cubeSum_append' (a b : List (Term R)) (n : Nat) :
+    cubeSum (a ++ b) n = add (cubeSum a n) (cubeSum b n) := by
+  unfold cubeSum
+  rw [← sumTo_add]
+  exact sumTo_congr _ (fun x _ => evalTerms_append a b x)
+
+omit [DecidableEq R] in
+/-- A lane table broadcast across `k` low variables reads only the high point. -/
+theorem mle_high (f : Nat → R) (k : Nat) (ρ : List R) (hk : k ≤ ρ.length) :
+    mle (fun x => f (x / 2 ^ k)) ρ = mle f (ρ.drop k) := by
+  have h := mle_blocks (fun x => f (x / 2 ^ k)) (ρ.take k) (ρ.drop k)
+  rw [List.take_append_drop] at h
+  rw [h]
+  have hl : (ρ.take k).length = k := by rw [List.length_take]; omega
+  congr 1
+  funext K
+  rw [mle_congr (ρ.take k) (w := fun _ => f K) (fun u hu => by
+    rw [hl] at hu
+    show f ((K * 2 ^ (ρ.take k).length + u) / 2 ^ k) = f K
+    rw [hl, Nat.add_comm, Nat.add_mul_div_right _ _ (Nat.two_pow_pos k), Nat.div_eq_of_lt hu, Nat.zero_add]),
+    mle_const]
+
+omit [DecidableEq R] in
+/-- A port table repeated across the lanes reads only the low point. -/
+theorem mle_low (g : Nat → R) (k : Nat) (ρ : List R) (hk : k ≤ ρ.length) :
+    mle (fun x => g (x % 2 ^ k)) ρ = mle g (ρ.take k) := by
+  have h := mle_blocks (fun x => g (x % 2 ^ k)) (ρ.take k) (ρ.drop k)
+  rw [List.take_append_drop] at h
+  rw [h]
+  have hl : (ρ.take k).length = k := by rw [List.length_take]; omega
+  rw [mle_congr (ρ.drop k) (w := fun _ => mle g (ρ.take k)) (fun K _ => by
+    apply mle_congr
+    intro u hu
+    rw [hl] at hu
+    show g ((K * 2 ^ (ρ.take k).length + u) % 2 ^ k) = g u
+    rw [hl, Nat.add_comm, Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt hu]), mle_const]
+
+omit [DecidableEq R] in
+theorem prodAt_three (a b c : Factor R) (x : Nat) :
+    prodAt [a, b, c] x = mul (a.tab x) (mul (b.tab x) (mul (c.tab x) one)) := rfl
+
+omit [DecidableEq R] in
+theorem prodMle_three (a b c : Factor R) (ρ : List R) :
+    prodMle [a, b, c] ρ = mul (mle a.tab ρ) (mul (mle b.tab ρ) (mul (mle c.tab ρ) one)) := rfl
+
+/-- **A host's terms sum to its defects**, combined by its weights. -/
+theorem GHost.cubeSum_terms (pv m : Nat) (h : GHost R) (hP : h.P ≤ 2 ^ pv) (τb γ τ w : List R)
+    (hτ : τ.length = pv + m) :
+    cubeSum (h.terms pv m τb γ τ w) (pv + m) = linComb zero (h.comps pv m τb γ τ) w := by
+  have hshift : cubeSum [(w.getD 0 zero, [Factor.full (eqTab τ), Factor.full (h.enT pv),
+        Factor.full (h.entryT pv τb γ)]),
+      (neg (w.getD 0 zero), [Factor.full (eqTab τ), Factor.full (h.enT pv), Factor.full (h.portT pv τb γ)])]
+        (pv + m)
+      = mul (w.getD 0 zero) (adjRowsShiftDefect pv m h.P 0 h.en h.port h.σ h.entry τb γ τ) := by
+    unfold cubeSum adjRowsShiftDefect
+    rw [← hτ, ← sum_eq_mul_eq_mle, ← sumTo_mul_left]
+    apply sumTo_congr
+    intro x _
+    show add (mul _ (prodAt _ x)) (add (mul _ (prodAt _ x)) zero) = _
+    rw [prodAt_three, prodAt_three]
+    simp only [Factor.full, GHost.enT, GHost.portT, GHost.entryT, portRows]
+    split
+    · unfold portDefect; field_alg
+    · field_alg
+  have hchain : ∀ act : Nat → R,
+      cubeSum [(w.getD 1 zero, [Factor.full (fun x => eqTab (τ.drop pv) (x / 2 ^ pv)), Factor.full (actT pv m act),
+          Factor.full (fun x => eqTab (List.replicate pv zero) (x % 2 ^ pv))]),
+        (neg (w.getD 1 zero), [Factor.full (fun x => eqTab (τ.drop pv) (x / 2 ^ pv)), Factor.full (actT pv m act),
+          Factor.full (h.enT pv)])] (pv + m)
+      = mul (w.getD 1 zero) (mle (chainTerm m act (rowEnSum h.P h.en)) (τ.drop pv)) := by
+    intro act
+    have hu : (τ.drop pv).length = m := by rw [List.length_drop]; omega
+    rw [← adjRowsChain_cube_eq pv m h.P hP h.en act (τ.drop pv) hu]
+    unfold cubeSum
+    rw [← sumTo_mul_left]
+    apply sumTo_congr
+    intro x _
+    show add (mul _ (prodAt _ x)) (add (mul _ (prodAt _ x)) zero) = _
+    rw [prodAt_three, prodAt_three]
+    simp only [Factor.full, actT, GHost.enT]
+    unfold adjRowsChainRow
+    rw [eqTab_zeros pv (x % 2 ^ pv) (Nat.mod_lt _ (Nat.two_pow_pos pv))]
+    have hind : (ind 0 (x % 2 ^ pv) : R) = if x % 2 ^ pv = 0 then one else zero := by
+      unfold ind; simp [bitVal]
+    rw [hind]
+    field_alg
+  unfold GHost.terms GHost.comps
+  cases hact : h.act with
+  | none =>
+    simp only [List.append_nil]
+    rw [hshift, linComb_one]
+  | some act =>
+    rw [cubeSum_append', hshift, hchain act, linComb_two]
+
+omit [DecidableEq R] in
+theorem GHost.comps_length (pv m : Nat) (h : GHost R) (τb γ τ : List R) :
+    (h.comps pv m τb γ τ).length = h.weights := by
+  unfold GHost.comps GHost.weights
+  cases h.act <;> rfl
+
+/-- **The group's terms sum to the group defect** (the start of the one sum-check). -/
+theorem cubeSum_groupTerms (pv m C : Nat) (hs : List (GHost R)) (hP : ∀ h ∈ hs, h.P ≤ 2 ^ pv)
+    (z : List R) (hz : z.length = ((6 + C) + (pv + m)) + groupWeights hs) :
+    cubeSum (groupTerms pv m hs (((z.take ((6 + C) + (pv + m))).take (6 + C)).take 6)
+        (((z.take ((6 + C) + (pv + m))).take (6 + C)).drop 6) ((z.take ((6 + C) + (pv + m))).drop (6 + C))
+        (z.drop ((6 + C) + (pv + m)))) (pv + m)
+      = groupDefect pv m C hs z := by
+  unfold groupDefect groupComps
+  have hτ : ((z.take ((6 + C) + (pv + m))).drop (6 + C)).length = pv + m := by
+    rw [List.length_drop, List.length_take, hz]; omega
+  generalize (((z.take ((6 + C) + (pv + m))).take (6 + C)).take 6) = τb
+  generalize (((z.take ((6 + C) + (pv + m))).take (6 + C)).drop 6) = γ
+  generalize ((z.take ((6 + C) + (pv + m))).drop (6 + C)) = τ at hτ
+  generalize z.drop ((6 + C) + (pv + m)) = w
+  clear hz
+  induction hs generalizing w with
+  | nil =>
+    show cubeSum [] (pv + m) = linComb zero [] w
+    rw [show linComb zero ([] : List R) w = zero by cases w <;> rfl]
+    exact sumTo_eq_zero _ (fun _ _ => rfl)
+  | cons h hs ih =>
+    show cubeSum (h.terms pv m τb γ τ w ++ groupTerms pv m hs τb γ τ (w.drop h.weights)) (pv + m) = _
+    rw [List.flatMap_cons, cubeSum_append', linComb_append, GHost.comps_length,
+      GHost.cubeSum_terms pv m h (hP h List.mem_cons_self) τb γ τ w hτ,
+      ih (fun h' hh' => hP h' (List.mem_cons_of_mem _ hh')) (w.drop h.weights)]
+
+omit [DecidableEq R] in
+/-- **A host's terms end at its finals on the honest values.** -/
+theorem GHost.evalMle_terms (pv m : Nat) (h : GHost R) (τb γ τ w ρ : List R)
+    (hτ : τ.length = pv + m) (hρ : ρ.length = pv + m) :
+    evalMle (h.terms pv m τb γ τ w) ρ = linComb zero (h.finals pv τ ρ (h.trueVals pv m τb γ ρ)) w := by
+  have heq : mle (eqTab τ) ρ = eqPoints τ ρ := mle_eqTab τ ρ (by rw [hτ, hρ])
+  have hshift : evalMle [(w.getD 0 zero, [Factor.full (eqTab τ), Factor.full (h.enT pv),
+        Factor.full (h.entryT pv τb γ)]),
+      (neg (w.getD 0 zero), [Factor.full (eqTab τ), Factor.full (h.enT pv), Factor.full (h.portT pv τb γ)])] ρ
+      = mul (w.getD 0 zero) (mul (eqPoints τ ρ)
+          (mul (mle (h.enT pv) ρ) (sub (mle (h.entryT pv τb γ) ρ) (mle (h.portT pv τb γ) ρ)))) := by
+    show add (mul _ (prodMle _ ρ)) (add (mul _ (prodMle _ ρ)) zero) = _
+    rw [prodMle_three, prodMle_three]
+    simp only [Factor.full]
+    rw [heq]
+    field_alg
+  unfold GHost.terms GHost.finals GHost.trueVals
+  cases hact : h.act with
+  | none =>
+    simp only [List.append_nil]
+    rw [hshift, linComb_one]
+  | some act =>
+    have hU : mle (fun x => eqTab (τ.drop pv) (x / 2 ^ pv)) ρ = eqPoints (τ.drop pv) (ρ.drop pv) := by
+      rw [mle_high _ pv ρ (by omega), mle_eqTab _ _ (by rw [List.length_drop, List.length_drop, hτ, hρ])]
+    have hZ : mle (fun x => eqTab (List.replicate pv zero) (x % 2 ^ pv)) ρ
+        = eqPoints (List.replicate pv zero) (ρ.take pv) := by
+      rw [mle_low _ pv ρ (by omega), mle_eqTab _ _ (by rw [List.length_replicate, List.length_take]; omega)]
+    rw [evalMle_append, hshift, linComb_two]
+    congr 1
+    show add (mul _ (prodMle _ ρ)) (add (mul _ (prodMle _ ρ)) zero) = _
+    rw [prodMle_three, prodMle_three]
+    simp only [Factor.full]
+    rw [hU, hZ]
+    field_alg
+
+omit [DecidableEq R] in
+theorem GHost.finals_length (pv : Nat) (h : GHost R) (τ ρ : List R) (v : GVals R) :
+    (h.finals pv τ ρ v).length = h.weights := by
+  unfold GHost.finals GHost.weights
+  cases h.act <;> rfl
+
+omit [DecidableEq R] in
+/-- **The group's terms end at the group's final on the honest values.** -/
+theorem evalMle_groupTerms (pv m C : Nat) (hs : List (GHost R)) (z ρ : List R)
+    (hz : z.length = ((6 + C) + (pv + m)) + groupWeights hs) (hρ : ρ.length = pv + m) :
+    evalMle (groupTerms pv m hs (((z.take ((6 + C) + (pv + m))).take (6 + C)).take 6)
+        (((z.take ((6 + C) + (pv + m))).take (6 + C)).drop 6) ((z.take ((6 + C) + (pv + m))).drop (6 + C))
+        (z.drop ((6 + C) + (pv + m)))) ρ
+      = groupFinal pv m C hs z ρ (groupTrueVals pv m C hs z ρ) := by
+  unfold groupFinal groupTrueVals
+  have hτ : ((z.take ((6 + C) + (pv + m))).drop (6 + C)).length = pv + m := by
+    rw [List.length_drop, List.length_take, hz]; omega
+  generalize (((z.take ((6 + C) + (pv + m))).take (6 + C)).take 6) = τb
+  generalize (((z.take ((6 + C) + (pv + m))).take (6 + C)).drop 6) = γ
+  generalize ((z.take ((6 + C) + (pv + m))).drop (6 + C)) = τ at hτ
+  generalize z.drop ((6 + C) + (pv + m)) = w
+  clear hz
+  induction hs generalizing w with
+  | nil => show zero = linComb zero [] w; cases w <;> rfl
+  | cons h hs ih =>
+    show evalMle (h.terms pv m τb γ τ w ++ groupTerms pv m hs τb γ τ (w.drop h.weights)) ρ = _
+    rw [List.map_cons, List.zip_cons_cons, List.flatMap_cons, evalMle_append, linComb_append,
+      GHost.finals_length, GHost.evalMle_terms pv m h τb γ τ w ρ hτ hρ, ih (w.drop h.weights)]
+
+omit [DecidableEq R] in
+theorem groupTerms_valid (pv m : Nat) : ∀ (hs : List (GHost R)) (τb γ τ w : List R),
+    TermsValid (groupTerms pv m hs τb γ τ w) ∧ ∀ t ∈ groupTerms pv m hs τb γ τ w, ∀ i, termDeg t i ≤ 3
+  | [], _, _, _, _ => ⟨fun _ h => absurd h List.not_mem_nil, fun _ h => absurd h List.not_mem_nil⟩
+  | h :: hs, τb, γ, τ, w => by
+    have ih := groupTerms_valid pv m hs τb γ τ (w.drop h.weights)
+    have hh : TermsValid (h.terms pv m τb γ τ w) ∧ ∀ t ∈ h.terms pv m τb γ τ w, ∀ i, termDeg t i ≤ 3 := by
+      unfold GHost.terms
+      cases h.act with
+      | none =>
+        refine ⟨fun t ht f hf => ?_, fun t ht i => ?_⟩
+        · simp only [List.append_nil, List.mem_cons, List.not_mem_nil, or_false] at ht
+          rcases ht with rfl | rfl <;>
+            (simp only [List.mem_cons, List.not_mem_nil, or_false] at hf; rcases hf with rfl | rfl | rfl <;>
+              exact Factor.full_valid _)
+        · simp only [List.append_nil, List.mem_cons, List.not_mem_nil, or_false] at ht
+          rcases ht with rfl | rfl <;> simp [termDeg, Factor.full]
+      | some act =>
+        refine ⟨fun t ht f hf => ?_, fun t ht i => ?_⟩
+        · simp only [List.cons_append, List.nil_append, List.mem_cons, List.not_mem_nil, or_false] at ht
+          rcases ht with rfl | rfl | rfl | rfl <;>
+            (simp only [List.mem_cons, List.not_mem_nil, or_false] at hf; rcases hf with rfl | rfl | rfl <;>
+              exact Factor.full_valid _)
+        · simp only [List.cons_append, List.nil_append, List.mem_cons, List.not_mem_nil, or_false] at ht
+          rcases ht with rfl | rfl | rfl | rfl <;> simp [termDeg, Factor.full]
+    refine ⟨fun t ht => ?_, fun t ht => ?_⟩
+    · rcases List.mem_append.mp ht with ht | ht
+      · exact hh.1 t ht
+      · exact ih.1 t ht
+    · rcases List.mem_append.mp ht with ht | ht
+      · exact hh.2 t ht
+      · exact ih.2 t ht
+
+/-- **Soundness of the group check** (ONE shift check for every host of a segment). If some host
+of the group is broken, the coins and challenges `(z, ρ) ∈ S^n × S^(pv + m)` on which the verifier
+accepts and the values the prover sends at `ρ` are the tables' extensions there
+(`groupTrueVals`) number at most `(((6 + C) + (pv + m) + 1) + 3 (pv + m)) · |S|^(n + pv + m) / |S|`,
+`n` the coins `(τ_b, γ, τ, w)`. The sum-check is the one over the group's terms (`groupTerms`, what
+the prover's tables are): its start is the group defect (`cubeSum_groupTerms`) and its end the
+group's final on the honest values (`evalMle_groupTerms`); `Twist.sumcheck_sound_terms` carries it. -/
+theorem group_check_sound (S : List R) (hS : S.Nodup) (pv m C : Nat) (hs : List (GHost R))
+    (hP : ∀ h ∈ hs, h.P ≤ 2 ^ pv) (hbad : ∃ h ∈ hs, h.Broken m C)
+    (Prv : List R → List R → UniPoly R) (vals : List R → List R → List (GVals R)) :
+    ((tuples S ((((6 + C) + (pv + m)) + groupWeights hs) + (pv + m))).filter (fun w =>
+        groupAccepts pv m C hs Prv vals (w.take (((6 + C) + (pv + m)) + groupWeights hs))
+          (w.drop (((6 + C) + (pv + m)) + groupWeights hs))
+        && decide (vals (w.take (((6 + C) + (pv + m)) + groupWeights hs))
+            (w.drop (((6 + C) + (pv + m)) + groupWeights hs))
+          = groupTrueVals pv m C hs (w.take (((6 + C) + (pv + m)) + groupWeights hs))
+            (w.drop (((6 + C) + (pv + m)) + groupWeights hs))))).length * S.length
+      ≤ ((((6 + C) + (pv + m)) + 1) + (pv + m) * 3)
+          * S.length ^ ((((6 + C) + (pv + m)) + groupWeights hs) + (pv + m)) := by
+  have hA := group_defect_rejects S hS pv m C hs hP hbad
+  refine count_compose S _ (pv + m) _ ((pv + m) * 3) _ _ hA (fun z hz hAz => ?_)
+  have hlz := tuples_length S _ z hz
+  let ts := groupTerms pv m hs (((z.take ((6 + C) + (pv + m))).take (6 + C)).take 6)
+    (((z.take ((6 + C) + (pv + m))).take (6 + C)).drop 6) ((z.take ((6 + C) + (pv + m))).drop (6 + C))
+    (z.drop ((6 + C) + (pv + m)))
+  have hvd := groupTerms_valid pv m hs (((z.take ((6 + C) + (pv + m))).take (6 + C)).take 6)
+    (((z.take ((6 + C) + (pv + m))).take (6 + C)).drop 6) ((z.take ((6 + C) + (pv + m))).drop (6 + C))
+    (z.drop ((6 + C) + (pv + m)))
+  have hclaim : (zero : R) ≠ cubeSum ts (pv + m) := by
+    show zero ≠ cubeSum (groupTerms _ _ _ _ _ _ _) _
+    rw [cubeSum_groupTerms pv m C hs hP z hlz]
+    intro h0
+    rw [decide_eq_true h0.symm] at hAz
+    exact absurd hAz (by decide)
+  have hsc := sumcheck_sound_terms S hS (pv + m) ts hvd.1 (fun _ => 3) (fun t ht i => hvd.2 t ht i)
+    (Prv z) zero hclaim
+  rw [degSum_const _ 3 (pv + m) 0 (fun _ _ => rfl)] at hsc
+  refine Nat.le_trans (Nat.mul_le_mul_right S.length (length_filter_mono (tuples S (pv + m)) _ _
+    (fun ρ hρ hacc => ?_))) hsc
+  have hρl := tuples_length S (pv + m) ρ hρ
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at hacc
+  rw [← hlz, List.take_left, List.drop_left] at hacc
+  obtain ⟨hacc, htrue⟩ := hacc
+  unfold groupAccepts at hacc
+  split at hacc
+  · rename_i c hrun
+    have hc := of_decide_eq_true hacc
+    apply decide_eq_true
+    show scRun (Prv z) (fun _ => 3) [] zero ρ = some (evalMle (groupTerms _ _ _ _ _ _ _) ρ)
+    rw [hrun, hc, htrue, evalMle_groupTerms pv m C hs z ρ hlz hρl]
+  · exact absurd hacc (by decide)
+
+end Groups
+
+section GroupTeeth
+
+/-- Two hosts on one segment of two lanes (`m = 1`), one port each (`pv = 0`): a local successor
+link and a broadcast of row `0` of a public table, the second's port wrong at lane `1`. -/
+def gEn : Nat → Nat → Int := fun _ u => if u = 0 then 1 else 0
+def gPort : Nat → Nat → List Nat := fun _ u => if u = 0 then [9] else [0]
+def gRec : Nat → List Nat := fun u => if u = 1 then [9] else [5]
+def gHosts (bad : Bool) : List (GHost Int) :=
+  [{ P := 1, en := gEn, port := gPort, σ := (· + 1), entry := nextRec 1 1 gRec, act := none },
+   { P := 1, en := fun _ _ => 1, port := fun _ _ => [if bad then 6 else 7], σ := fun _ => 0,
+     entry := fun _ => [7], act := none }]
+
+/-- Both honest: zero at these coins. -/
+theorem tooth_group_holds :
+    groupDefect 0 1 1 (gHosts false) [0, 0, 0, 0, 0, 0, 1, 0, 1, 1] = (0 : Int) := by
+  decide
+
+/-- The second host's port wrong: the first host's defect is zero, and with the second's weight
+`1` the group defect is not. -/
+theorem tooth_group_second_host_breaks :
+    groupDefect 0 1 1 (gHosts true) [0, 0, 0, 0, 0, 0, 1, 0, 1, 0] = (0 : Int)
+      ∧ groupDefect 0 1 1 (gHosts true) [0, 0, 0, 0, 0, 0, 1, 0, 1, 1] ≠ (0 : Int) := by
+  decide
+
+end GroupTeeth
+
+#assert_std_axioms dotList_append_zeros coord_pad portDefect_pad adjRows_shift_rejects
+  adjRows_chain_rejects batch_rejects groupComps_length group_defect_rejects group_defect_complete
+  dotList_append linComb_append mle_high mle_low GHost.cubeSum_terms cubeSum_groupTerms
+  GHost.evalMle_terms evalMle_groupTerms groupTerms_valid group_check_sound tooth_group_holds tooth_group_second_host_breaks
+
 end PanZk.Zkvm.PortChecks
+
+/-! ## 8. The group's lane batch: ONE linear claim on the segment
+
+After the group's shift check every value it ends with that is read on the group's own segment
+(each host's `en~(π, ρ)` and `P~(π, ρ)`, a record's `N~(ρ)` and a chain host's `E~(ρ)`) is a
+linear claim on that segment: the sum over the lanes `u` of a *lane weight* `W(ρ, u)` times a
+*gather* `L` of lane `u`'s words. The lane weights are `S_s(ρ, u)` (`s = 0` is `eq(ρ, u)`, the
+host's own lane; `s ≥ 1` the record `s` lanes on, `succ_sum`/`shift_sum`) and `[u = r]` (one row
+`r`). `AdjacentLinkCo` batches them by powers of one `β`, runs the lane sum-check over the lane
+variables and hands its reduced claim to ONE word batch over the lane's bit and word variables at
+the lane point `ρ₂`, whose weight is `Σ_i β^i W_i~(ρ, ρ₂) L_i`: one degree-2 sum-check of one batch
+of linear claims on the segment, lane variables first. It is
+`Dsig.Spine.LinearBatch.linear_batch_sound_evals` with those weights:
+
+* `LaneW.mle_table`: the lane weight's extension at `ρ₂` is what the receiver evaluates:
+  `shiftEval s ρ ρ₂` (the Rust `shift_eval`; `shiftEval_zero`: at `s = 0` it is `eq(ρ, ρ₂)`, the
+  Rust `eq_eval`), or `eqAt ρ₂ r` (`eq_at_index`).
+* `LaneClaim.mle_weight`: the weight `W(lane bits) · L(word and bit bits)` on the segment (lane
+  variables first) has the extension `W~(ρ, ρ₂) · L~(x)` at `ρ₂ ++ x`.
+* `adjacent_lane_batch_sound`: if some value the shift check ended with is not its linear claim's
+  true value, the coins `(β, (ρ₂, x))` on which the receiver accepts the lane and word rounds and
+  the segment's value at the final point is the one the prover sends number at most
+  `((K - 1) |S| + |S| · 2 (m + k)) · |S|^(m + k) / |S|`, `K` the values, `k` the lane's bit and word
+  variables. The gathers' evaluators are the pointer link's (`hL`). -/
+
+namespace PanZk.Zkvm.PortChecks.LaneBatch
+
+open Dsig.Piop Dsig.Category Dsig.Spine Dsig.Spine.ClaimBatch Dsig.Spine.LinearBatch Dsig.Crypto.RingSwitchSubfield
+open Dsig.Piop.Twist hiding mle
+open CommRingOps LawfulCommRing
+
+set_option autoImplicit false
+
+variable {R : Type} [LawfulIntegralDomain R] [DecidableEq R]
+
+theorem lsbBits_eq_bitsOf : ∀ (n y : Nat), lsbBits n y = bitsOf n y
+  | 0, _ => rfl
+  | n + 1, y => by
+    simp only [lsbBits, bitsOf, lsbBits_eq_bitsOf n (y / 2)]
+    by_cases h : y % 2 = 1 <;> simp [h]
+
+omit [DecidableEq R] in
+/-- At `s = 0` the carry automaton is `eq`: the Rust `eq_eval` of the host's own lane. -/
+theorem shiftW_zero : ∀ (x y : List R), x.length = y.length → shiftW 0 x y false = eqPoints x y
+  | [], [], _ => rfl
+  | [], _ :: _, h => by simp at h
+  | _ :: _, [], h => by simp at h
+  | a :: x, b :: y, h => by
+    have ih := shiftW_zero x y (by simpa using h)
+    show (if ((0 % 2 == 1) == false) = true then mul (eqBit a b) (shiftW (0 / 2) x y false) else _) = _
+    simp only [Nat.zero_mod, Nat.zero_div]
+    rw [ite_eq_left (by decide), ih]
+    rfl
+
+omit [DecidableEq R] in
+theorem shiftEval_zero (x y : List R) (h : x.length = y.length) : shiftEval 0 x y = eqPoints x y := by
+  unfold shiftEval
+  rw [ite_eq_left (Nat.two_pow_pos _), shiftW_zero x y h]
+
+/-- A lane weight: the record `s` lanes on (`S_s(ρ, u)`, `s = 0` the lane itself), or one row. -/
+inductive LaneW where
+  | shift (s : Nat)
+  | row (r : Nat)
+
+/-- The lane weight on the lane bits. -/
+def LaneW.table (ρ : List R) : LaneW → List Bool → R
+  | .shift s => fun bs => shiftEval s ρ (bs.map bitVal)
+  | .row r => fun bs => if bitsNat bs = r then one else zero
+
+/-- What the receiver evaluates at the lane batch's end (`LaneW::eval`). -/
+def LaneW.eval (ρ ρ₂ : List R) : LaneW → R
+  | .shift s => shiftEval s ρ ρ₂
+  | .row r => Tiling.eqAt ρ₂ r
+
+/-- **The receiver's lane weights are the weights' extensions.** -/
+theorem LaneW.mle_table (w : LaneW) (ρ ρ₂ : List R) (h : ρ.length = ρ₂.length) :
+    mle ρ₂ (w.table ρ) = w.eval ρ ρ₂ := by
+  cases w with
+  | row r => exact Tiling.mle_eqInd ρ₂ r
+  | shift s =>
+    show mle ρ₂ (fun bs => shiftEval s ρ (bs.map bitVal)) = shiftEval s ρ ρ₂
+    rw [mle_eq_twist]
+    unfold shiftEval
+    by_cases hs : s < 2 ^ ρ.length
+    · simp only [hs, ite_true, lsbBits_eq_bitsOf, ← h]
+      exact mle_shiftTab s false ρ ρ₂ h
+    · simp only [hs, ite_false]
+      exact Twist.mle_const zero ρ₂
+
+/-- A value of the lane batch: its lane weight, its gather `L` over a lane's `k` bit and word
+variables with the receiver's evaluator `evL`, and the value the shift check ended with. -/
+structure LaneClaim (R : Type) where
+  w : LaneW
+  L : List Bool → R
+  evL : List R → R
+  v : R
+
+/-- Its linear claim on the segment, lane variables first (`W(ρ, lane) · L(word, bit)`), with the
+receiver's evaluator `W~(ρ, ρ₂) · L~(x)` at `ρ₂ ++ x`. -/
+def LaneClaim.toW (ρ : List R) (m : Nat) (c : LaneClaim R) : WClaim R × (List R → R) :=
+  (⟨fun bs => mul (c.w.table ρ (bs.take m)) (c.L (bs.drop m)), c.v⟩,
+    fun pt => mul (c.w.eval ρ (pt.take m)) (c.evL (pt.drop m)))
+
+/-- **The segment weight's extension is the receiver's product.** -/
+theorem LaneClaim.mle_weight (ρ : List R) (m k : Nat) (hρ : ρ.length = m) (c : LaneClaim R)
+    (hL : ∀ x : List R, x.length = k → mle x c.L = c.evL x) (pt : List R) (hpt : pt.length = m + k) :
+    mle pt (c.toW ρ m).1.w = (c.toW ρ m).2 pt := by
+  show mle pt (fun bs => mul (c.w.table ρ (bs.take m)) (c.L (bs.drop m)))
+    = mul (c.w.eval ρ (pt.take m)) (c.evL (pt.drop m))
+  have hlo : (pt.take m).length = m := by rw [List.length_take]; omega
+  have hhi : (pt.drop m).length = k := by rw [List.length_drop]; omega
+  have hsplit : ∀ f : List Bool → R, mle pt f = mle (pt.take m ++ pt.drop m) f := fun f => by
+    rw [List.take_append_drop]
+  rw [hsplit, mle_append_split]
+  rw [mle_congr_len (pt.take m) _ (fun bsLo => mul (c.w.table ρ bsLo) (mle (pt.drop m) c.L)) (fun bsLo hbs => by
+    rw [hlo] at hbs
+    have h1 : ∀ bsHi : List Bool, (bsLo ++ bsHi).take m = bsLo := fun bsHi => List.take_left' hbs
+    have h2 : ∀ bsHi : List Bool, (bsLo ++ bsHi).drop m = bsHi := fun bsHi => List.drop_left' hbs
+    simp only [h1, h2]
+    exact mle_mul_left_fn _ (pt.drop m) c.L)]
+  rw [Tiling.mle_mul_right_fn, LaneW.mle_table c.w ρ (pt.take m) (by rw [hρ, hlo]), hL _ hhi]
+
+/-- **Soundness of the group's lane batch** (ONE lane sum-check and ONE word batch on the
+segment). If some value the group's shift check ended with is not its linear claim's true value
+on the segment `seg` (lane variables first), the coins `(β, (ρ₂, x))` on which the receiver
+accepts the `m + k` rounds and the segment's value at `ρ₂ ++ x` is the one the prover sends number
+at most `((K - 1) |S| + |S| · 2 (m + k)) · |S|^(m + k) / |S|`. -/
+theorem adjacent_lane_batch_sound (S : List R) (hS : S.Nodup) (m k : Nat) (ρ : List R)
+    (hρ : ρ.length = m) (seg : List Bool → R) (claims : List (LaneClaim R))
+    (hL : ∀ c ∈ claims, ∀ x : List R, x.length = k → mle x c.L = c.evL x)
+    (hfalse : ∃ c ∈ claims, ¬ (c.toW ρ m).1.Holds (m + k) seg)
+    (P : R → List R → UniPoly R) (e : R → List R → R) :
+    ((coinPairs S (tuples S (m + k))).filter (fun p =>
+        accepts pw ((claims.map (LaneClaim.toW ρ m)).map Prod.fst) P e
+          (fun g pt => comb (pw g) ((claims.map (LaneClaim.toW ρ m)).map fun c => c.2 pt)) p.1 p.2
+        && decide (mle p.2 seg = e p.1 p.2))).length * S.length
+      ≤ ((claims.length - 1) * S.length + S.length * ((m + k) * 2)) * S.length ^ (m + k) := by
+  refine linear_batch_sound_evals S S hS (m + k) seg (claims.map (LaneClaim.toW ρ m)) pw
+    (claims.length - 1)
+    (fun a b ha hb => by
+      rw [List.length_map] at ha hb
+      exact powers_bat S hS claims.length a b ha hb)
+    (fun c hc pt hpt => by
+      obtain ⟨c', hc', rfl⟩ := List.mem_map.mp hc
+      exact LaneClaim.mle_weight ρ m k hρ c' (hL c' hc') pt hpt)
+    (by
+      obtain ⟨c, hc, hb⟩ := hfalse
+      exact ⟨c.toW ρ m, List.mem_map.mpr ⟨c, hc, rfl⟩, hb⟩) P e
+
+#assert_std_axioms lsbBits_eq_bitsOf shiftW_zero shiftEval_zero LaneW.mle_table LaneClaim.mle_weight
+  adjacent_lane_batch_sound
+
+end PanZk.Zkvm.PortChecks.LaneBatch
