@@ -465,7 +465,7 @@ noncomputable def zku1CoinSpace (r : Row) (N rowVars : Nat) : List (Zku1StmtCoin
 def binPcsPowAccepts (r : Row) (root : Bytes) (claims : List (Claim E)) (pf : Proof)
     (cOpen : Zku1OpenCoin) : Bool :=
   (cOpen.1 % 2 ^ r.powBits == 0) &&
-    binPcsVerifyAt bin320 r.shape claims (laneEvalsOf pf) (ringPOf r claims pf) (finalOf pf)
+    binPcsVerifyAt bin320 r.shape claims none (laneEvalsOf pf) (ringPOf r claims none pf) (finalOf pf)
       (finalEvalOf r.finalVars) (wEvalOf claims) (baseFoldOf (.turboShake r.target.digestBytes) r root pf)
       cOpen.2.1.1 cOpen.2.1.2 cOpen.2.2.1 cOpen.2.2.2
 
@@ -583,7 +583,7 @@ variable (u : UniformPlanSpec) (hValid : u.Valid)
   (traceCollision : Prop) (hnocoll : ¬ traceCollision)
   (members : List (BinPcsMember bin320))
   (hhonest : ∀ cStmt, ∀ m ∈ members,
-    m.Honest u.row.shape (claimsOf cStmt) (finalEvalOf u.row.finalVars) (wEvalOf (claimsOf cStmt)))
+    m.Honest u.row.shape (claimsOf cStmt) none (finalEvalOf u.row.finalVars) (wEvalOf (claimsOf cStmt)))
   (hbf : ∀ cStmt η α, CWYZ26_AffineBaseFoldSound bin320 u.row.shape
     (baseFoldOf (.turboShake u.row.target.digestBytes) u.row root (pfOf cStmt) η α) (members.map BinPcsMember.trueFinal) traceCollision)
 

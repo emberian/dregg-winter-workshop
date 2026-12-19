@@ -472,7 +472,7 @@ theorem foldPart_snd (r : Row) (pref : OpTx) :
 /-- One member's sum-check round: from a claim that is not the member's partial sum, at most
 `2 q` of the `q^2` coin pairs make the next claim the member's. -/
 theorem flip_member (r : Row) (claims : List (Claim E)) (fe : List E → List E → E)
-    (we : E → E → List E → E) (m : (BinPcsMember bin320)) (hm : m.Honest r.shape claims fe we)
+    (we : E → E → List E → E) (m : (BinPcsMember bin320)) (hm : m.Honest r.shape claims none fe we)
     (pref : OpTx) (h1 : 1 ≤ pref.length) (hj : pref.length - 1 < wordVars r) (msg : OpMsg)
     (hdead : claimGo (mergedProof r pref) (totalFolds r) 0
         (sigmaOf (mergedProof r pref) claims.length (coinAt pref 0).toPair.1 (coinAt pref 0).toPair.2)
@@ -519,7 +519,7 @@ theorem openStateFs_snoc (r : Row) (claims : List (Claim E)) (ms : List (BinPcsM
 
 /-- The sum-check's live coins, every member at once. -/
 theorem live_count (r : Row) (claims : List (Claim E)) (members : List (BinPcsMember bin320))
-    (hhon : ∀ m ∈ members, m.Honest r.shape claims (finalEvalOf r.finalVars) (wEvalOf claims))
+    (hhon : ∀ m ∈ members, m.Honest r.shape claims none (finalEvalOf r.finalVars) (wEvalOf claims))
     (pref : OpTx) (h1 : 1 ≤ pref.length) (hj : pref.length - 1 < wordVars r)
     (hlive : liveSC r claims members pref = false) (msg : OpMsg) :
     ((coinPairs BinExt320.elems BinExt320.elems).filter fun x =>
@@ -750,7 +750,7 @@ theorem openStateFs_flip (r : Row) (hr : r.shapeOk = true) (N : Nat → Nat)
   obtain ⟨hK, hclb⟩ := claims_facts r claims hcb'
   have hclLen : ∀ cl ∈ claims, cl.1.length = 6 + r.shape.wordVars := fun cl hcl => by
     rw [hclb cl hcl]; show r.bitVars = 6 + (r.bitVars - 6); omega
-  have hhon : ∀ m ∈ members, m.Honest r.shape claims (finalEvalOf r.finalVars) (wEvalOf claims) := by
+  have hhon : ∀ m ∈ members, m.Honest r.shape claims none (finalEvalOf r.finalVars) (wEvalOf claims) := by
     intro m hm
     obtain ⟨w, _, rfl⟩ := List.mem_map.mp hm
     exact (hmem w claims hclLen).1

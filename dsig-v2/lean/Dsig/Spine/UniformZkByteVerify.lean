@@ -968,7 +968,7 @@ theorem verifyUniformSlabZkBytes_sound_exists_sat
         Dsig.Spine.UniformZkVerifySound.Zku1ClaimBinding v.plan.toUniformPlanSpec c P
           (pubIoToBitVecs pubIo) claimsOf pubIoEval andTermEval ∧
         (∀ cs, ∀ m ∈ members,
-          m.Honest v.plan.row.shape (claimsOf cs) (finalEvalOf v.plan.row.finalVars)
+          m.Honest v.plan.row.shape (claimsOf cs) none (finalEvalOf v.plan.row.finalVars)
             (wEvalOf (claimsOf cs))) ∧
         (∀ cs η α, Dsig.Spine.CWYZ26_AffineBaseFoldSound bin320 v.plan.row.shape
           (baseFoldOf (.turboShake v.plan.row.target.digestBytes) v.plan.row v.wire.opening.root (pfOf cs) η α)

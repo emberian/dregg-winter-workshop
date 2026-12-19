@@ -291,7 +291,121 @@ theorem verifyBoundAll_words_model (hr : rowOk r = true) (hdb : ms.db ∈ digest
 
 end entry
 
+/-! ## What an accept with a word claim establishes, and how often it can happen
+
+`verifyWordsAt` accepts only when the checks `Dsig.Spine.binPcsVerifyAt` counts accept with the
+word claim batched in (`withWord`: `σ + η^K value` and `W~(r') + η^K V~(r')`), so
+`Row.OpeningSound` bounds the coins on which the compiled entry with a word claim accepts. -/
+
+section sound
+
+open Dsig.Spine (binPcsVerifyAt withWord WordClaimOn BinPcsMember wordTrue wordCount
+  CWYZ26_AffineBaseFoldSound coinPairs committedBitTable)
+open Dsig.Piop.Twist (tuples)
+open Dsig.ConcreteSecurity (Frac words)
+
+/-- The word claim as the soundness model reads it: its terms and its value. -/
+def wcOn (wc : WordClaim) : WordClaimOn E := (wc.terms, wc.value)
+
+/-- `W~(r')` with the word claim, as `sumcheckOkWithWords` forms it: `wEvalOf` plus `η^K V~(r')`. -/
+def wEvalOfWords (claims : List (List E × E)) (wc : WordClaim) (η α : E) (rp : List E) : E :=
+  withWord claims.length η (wEvalOf claims η α rp) (some (wc.mle rp))
+
+/-- **An accept of the verifier with a word claim is an accept of the soundness model.** If
+`verifyWordsAt` accepts at a plan-table row `r` and the coins `c`, the grinding word passes and
+`binPcsVerifyAt` accepts at the row's shape and those coins with the word claim (`wcOn wc`), the
+prover strategy read from the proof (`ringPOf` from `σ + η^K value`) and the verifier's
+`wEvalOfWords`. `BinPcsVerify.verifyAt_accept_binPcsVerifyAt` is the same statement without a
+word claim; both are `BinPcsVerify.checks_accept_binPcsVerifyAt`. -/
+theorem verifyWordsAt_accept [Permutation] (ms : MerkleSuite) (r : Row) (root : Bytes)
+    (claims : List (List E × E)) (wc : WordClaim) (pf : Proof) (c : Coins)
+    (h : verifyWordsAt ms r root claims wc pf c = .ok ()) :
+    (c.powWord % 2 ^ r.powBits == 0 &&
+      binPcsVerifyAt bin320 r.shape claims (some (wcOn wc)) (laneEvalsOf pf)
+        (ringPOf r claims (some wc.value) pf) (finalOf pf) (finalEvalOf r.finalVars)
+        (wEvalOfWords claims wc) (baseFoldOf ms r root pf) c.eta c.alpha c.rs c.qIdx) = true := by
+  unfold verifyWordsAt at h
+  split at h; · cases h
+  split at h; · cases h
+  split at h; · cases h
+  rename_i hsh
+  split at h; · cases h
+  rename_i hcols
+  split at h; · cases h
+  rename_i hsc
+  split at h; · cases h
+  split at h; · cases h
+  rename_i hpow
+  split at h; · cases h
+  have hsc' : sumcheckOkWithWords r claims (some wc) pf c = true := by simpa using hsc
+  unfold sumcheckOkWithWords at hsc'
+  exact checks_accept_binPcsVerifyAt ms r root claims (some (wcOn wc)) (wEvalOfWords claims wc) pf c
+    (by simpa using hsh) (by simpa using hcols) (of_decide_eq_true hsc') (by simpa using hpow) h
+
+/-- **The bound verifier with a word claim** (the hiding opening's): `verifyWordsAt_accept` at the
+coins `coinsBound` draws. -/
+theorem verifyBoundWords_accept [Permutation] (ms : MerkleSuite) (r : Row) (root : Bytes)
+    (claims : List (List E × E)) (wc : WordClaim) (pf : Proof) (t : Transcript)
+    (h : verifyBoundWords ms r root claims wc pf t = .ok ()) :
+    let c := coinsBound ms r pf t
+    (c.powWord % 2 ^ r.powBits == 0 &&
+      binPcsVerifyAt bin320 r.shape claims (some (wcOn wc)) (laneEvalsOf pf)
+        (ringPOf r claims (some wc.value) pf) (finalOf pf) (finalEvalOf r.finalVars)
+        (wEvalOfWords claims wc) (baseFoldOf ms r root pf) c.eta c.alpha c.rs c.qIdx) = true :=
+  verifyWordsAt_accept ms r root claims wc pf _ h
+
+/-- The code's check of the word claim leaves room for it in the batch: `wcBad` false (`wcOk`,
+`wcOk_model`) means fewer than `1024` evaluation claims, so `K + 1 ≤ Row.maxClaims`. -/
+theorem batch_le_maxClaims_of_wcBad (r : Row) (claims : List (List E × E)) (wc : WordClaim)
+    (h : wcBad r claims.length (some wc) = false) :
+    claims.length + wordCount (some (wcOn wc)) ≤ Dsig.ConcreteSecurity.BinPcsPlan.Row.maxClaims := by
+  simp only [wcBad, Bool.not_eq_false', WordClaim.valid, Bool.and_eq_true, decide_eq_true_eq] at h
+  show claims.length + 1 ≤ 1024
+  omega
+
+/-- **`binPcs_opening_sound` with a word claim, about the verifier that runs.** At every row
+whose opening statement holds (`Row.OpeningSound`: the hiding rows, `hidingRows_opening`, and every
+uniform plan's row, `uniformPlanCandidates_valid`) at `GF(2^320)`, for the evaluation claims and
+the word claim of an opening (`hK`: `batch_le_maxClaims_of_wcBad`, the code's own `wcOk`), with
+the verifier's pieces in `binPcsVerifyAt` (those `verifyWordsAt_accept` shows an accept reaches)
+and the proof's messages as the prover strategy: the grinding check and the soundness model accept
+on at most `2^-openingBits` of the joint grinding words and coins, under `[CWYZ26]` for the query
+phase `baseFoldOf`, honest list members for `finalEvalOf` and `wEvalOfWords`, every member false on
+some evaluation claim or on the word claim, and no Merkle collision. The batch is charged for
+`K + 1` claims. -/
+theorem verifyWords_opening_sound [Permutation] (ms : MerkleSuite) (r : Row) (hr : r.OpeningSound)
+    (h320 : r.target.fieldBits = 320) (root : Bytes) (pf : Proof)
+    (N : Nat) (hN : 0 < N) (claims : List (List E × E)) (wc : WordClaim)
+    (hK : claims.length + wordCount (some (wcOn wc)) ≤ Dsig.ConcreteSecurity.BinPcsPlan.Row.maxClaims)
+    (hclLen : ∀ cl ∈ claims, cl.1.length = 6 + r.shape.wordVars)
+    (merkleCollision : Prop) (members : List (BinPcsMember bin320))
+    (hhonest : ∀ m ∈ members, m.Honest r.shape claims (some (wcOn wc)) (finalEvalOf r.finalVars)
+      (wEvalOfWords claims wc))
+    (hbf : ∀ η α, CWYZ26_AffineBaseFoldSound bin320 r.shape (baseFoldOf ms r root pf η α)
+      (members.map BinPcsMember.trueFinal) merkleCollision)
+    (hfalse : ∀ m ∈ members, (∃ cl ∈ claims, ¬ Dsig.Spine.Claim.Holds (committedBitTable m.wTable) cl) ∨
+      wc.value ≠ wordTrue m.wTable wc.terms)
+    (hnocoll : ¬ merkleCollision) :
+    let p := r.shape
+    let S := BinExt320.elems
+    let AllCoins := coinPairs (coinPairs S S)
+      (coinPairs (tuples (coinPairs S S) p.wordVars) (words p.numFibers p.queries))
+    let AllCoinsPow := coinPairs (List.range (N * 2 ^ r.powBits)) AllCoins
+    let accPow := AllCoinsPow.filter fun c =>
+      (c.1 % 2 ^ r.powBits == 0) &&
+      binPcsVerifyAt bin320 p claims (some (wcOn wc)) (laneEvalsOf pf)
+        (ringPOf r claims (some wc.value) pf) (finalOf pf) (finalEvalOf r.finalVars)
+        (wEvalOfWords claims wc) (baseFoldOf ms r root pf) c.2.1.1 c.2.1.2 c.2.2.1 c.2.2.2
+    Frac.ofDiv accPow.length AllCoinsPow.length ≤ Frac.twoNeg r.openingBits :=
+  hr bin320 h320.symm N hN claims (some (wcOn wc)) hK hclLen
+    (laneEvalsOf pf) (ringPOf r claims (some wc.value) pf) (finalOf pf) (finalEvalOf r.finalVars)
+    (wEvalOfWords claims wc) (baseFoldOf ms r root pf) merkleCollision members hhonest hbf
+    (fun m hm => (hfalse m hm).imp id fun h => ⟨wcOn wc, rfl, h⟩) hnocoll
+
+end sound
+
 #assert_std_axioms verifyBoundWords_turboShake verifyWordsAt_isOk sumcheckWC_model algebraWC_model
-  verifyBoundWC_model wcPresent_words verifyBoundAll_words_model
+  verifyBoundWC_model wcPresent_words verifyBoundAll_words_model verifyWordsAt_accept
+  verifyBoundWords_accept batch_le_maxClaims_of_wcBad verifyWords_opening_sound
 
 end Dsig.Verifier.BinPcsCWcVerify

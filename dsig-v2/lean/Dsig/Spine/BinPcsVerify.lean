@@ -954,10 +954,11 @@ def claimGo (pf : Proof) (tf : Nat) : Nat → E → List (E × E) → E
       (affNext (decide (i < tf)) (qOf c (pf.sumcheck.getD i (zero, zero)))
         (eOf (pf.terms.getD i (zero, zero))) x.1 x.2) xs
 
-/-- The prover's messages as a strategy: after the coins `pref`, the round's `(q, e)`. -/
-def ringPOf (r : Row) (claims : List (Claim E)) (pf : Proof) (η α : E) (pref : List (E × E)) :
+/-- The prover's messages as a strategy: after the coins `pref`, the round's `(q, e)`, the claims
+starting at `sigma` with the word claim's value `wv` batched in (`withWord`). -/
+def ringPOf (r : Row) (claims : List (Claim E)) (wv : Option E) (pf : Proof) (η α : E) (pref : List (E × E)) :
     UniPoly E × UniPoly E :=
-  (qOf (claimGo pf (totalFolds r) 0 (sigmaOf pf claims.length η α) pref)
+  (qOf (claimGo pf (totalFolds r) 0 (withWord claims.length η (sigmaOf pf claims.length η α) wv) pref)
       (pf.sumcheck.getD pref.length (zero, zero)),
     eOf (pf.terms.getD pref.length (zero, zero)))
 
@@ -1161,36 +1162,52 @@ theorem sigmaOf_eq (pf : Proof) (K : Nat) (η α : E) :
   unfold sigmaOf
   simp only [hrow]
 
-/-- **An accept of the verifier's checks is an accept of the soundness model.** If `verifyAt`
-accepts a proof at a plan-table row `r` and the coins `c`, then the grinding word passes and
-`binPcsVerifyAt` accepts at the row's shape and those coins, with the prover strategy read from
-the proof (`laneEvalsOf`, `ringPOf`, `finalOf`) and the verifier's own evaluations
-(`finalEvalOf`, `wEvalOf`) and query phase (`baseFoldOf`); the final polynomial's length, which
-`binPcsVerifyAt` checks, is the one `shapeBad` passed. This is the predicate
+/-- **The checks that accept are an accept of the soundness model.** At a plan-table row `r` and
+the coins `c`, with a word claim `wc` or none: if the proof's lengths pass (`shapeBad`), the column
+checks pass, the sum-check run on the proof's messages from the batch with the word claim's value
+ends at `P_low~(r_tail) · wEval(r')`, the grinding word passes and the query phase accepts, then the
+grinding check and `binPcsVerifyAt` accept at the row's shape and those coins, with the prover
+strategy read from the proof (`laneEvalsOf`, `ringPOf`, `finalOf`) and the verifier's
+`finalEvalOf`, `wEval` and query phase (`baseFoldOf`). -/
+theorem checks_accept_binPcsVerifyAt [Permutation] (ms : MerkleSuite) (r : Row) (root : Bytes)
+    (claims : List (Claim E)) (wc : Option (WordClaimOn E)) (wEval : E → E → List E → E)
+    (pf : Proof) (c : Coins) (hshape : shapeBad r claims pf = false) (hcols : colsOk claims pf = true)
+    (hsc : claimGo pf (totalFolds r) 0
+        (withWord claims.length c.eta (sigmaOf pf claims.length c.eta c.alpha) (wc.map Prod.snd)) c.rs =
+      mul (finalEvalOf r.finalVars pf.final ((c.rs.map Prod.fst).drop (totalFolds r)))
+        (wEval c.eta c.alpha (c.rs.map Prod.fst)))
+    (hpow : c.powWord % 2 ^ r.powBits = 0)
+    (hq0 : queryPhase ms r root pf (c.rs.take (totalFolds r)) pf.final c.qIdx = .ok ()) :
+    (c.powWord % 2 ^ r.powBits == 0 &&
+      binPcsVerifyAt bin320 r.shape claims wc (laneEvalsOf pf) (ringPOf r claims (wc.map Prod.snd) pf)
+        (finalOf pf) (finalEvalOf r.finalVars) wEval (baseFoldOf ms r root pf)
+        c.eta c.alpha c.rs c.qIdx) = true := by
+  have hlen : pf.final.length = 2 ^ r.finalVars + 1 :=
+    Classical.byContradiction fun hne => by simp [shapeBad, hne] at hshape
+  have hq : baseFoldOf ms r root pf c.eta c.alpha (c.rs.take (totalFolds r)) pf.final c.qIdx = true := by
+    unfold baseFoldOf; rw [hq0]
+  simp only [Bool.and_eq_true, beq_iff_eq]
+  refine ⟨hpow, ?_⟩
+  simp only [binPcsVerifyAt, Bool.and_eq_true, decide_eq_true_eq]
+  refine ⟨⟨⟨hcols, ?_⟩, hlen⟩, hq⟩
+  rw [← sigmaOf_eq]
+  have hrun := affRun_claimGo pf (totalFolds r)
+    (withWord claims.length c.eta (sigmaOf pf claims.length c.eta c.alpha) (wc.map Prod.snd)) c.rs []
+  simp only [List.nil_append] at hrun
+  exact hrun.trans (congrArg some hsc)
+
+/-- **An accept of the verifier's checks is an accept of the soundness model**, without a word
+claim: `checks_accept_binPcsVerifyAt` at `none` and `wEvalOf`. This is the predicate
 `Row.OpeningSound` bounds over the grinding words and coins. -/
 theorem verifyAt_accept_binPcsVerifyAt [Permutation] (ms : MerkleSuite) (r : Row) (root : Bytes) (claims : List (Claim E))
     (pf : Proof) (c : Coins) (h : verifyAt ms r root claims pf c = .ok ()) :
     (c.powWord % 2 ^ r.powBits == 0 &&
-      binPcsVerifyAt bin320 r.shape claims (laneEvalsOf pf) (ringPOf r claims pf) (finalOf pf)
+      binPcsVerifyAt bin320 r.shape claims none (laneEvalsOf pf) (ringPOf r claims none pf) (finalOf pf)
         (finalEvalOf r.finalVars) (wEvalOf claims) (baseFoldOf ms r root pf)
         c.eta c.alpha c.rs c.qIdx) = true := by
   obtain ⟨_, hshape, hcols', hsc', _, hpow', _, hq0⟩ := (verifyAt_ok_iff ms r root claims pf c).1 h
-  have hlen : pf.final.length = 2 ^ r.finalVars + 1 :=
-    Classical.byContradiction fun hne => by simp [shapeBad, hne] at hshape
-  have hsc'' : claimGo pf (totalFolds r) 0 (sigmaOf pf claims.length c.eta c.alpha) c.rs =
-      mul (finalEvalOf r.finalVars pf.final ((c.rs.map Prod.fst).drop (totalFolds r)))
-        (wEvalOf claims c.eta c.alpha (c.rs.map Prod.fst)) :=
-    of_decide_eq_true hsc'
-  have hq : baseFoldOf ms r root pf c.eta c.alpha (c.rs.take (totalFolds r)) pf.final c.qIdx = true := by
-    unfold baseFoldOf; rw [hq0]
-  simp only [Bool.and_eq_true, beq_iff_eq]
-  refine ⟨hpow', ?_⟩
-  simp only [binPcsVerifyAt, Bool.and_eq_true, decide_eq_true_eq]
-  refine ⟨⟨⟨hcols', ?_⟩, hlen⟩, hq⟩
-  rw [← sigmaOf_eq]
-  have hrun := affRun_claimGo pf (totalFolds r) (sigmaOf pf claims.length c.eta c.alpha) c.rs []
-  simp only [List.nil_append] at hrun
-  exact hrun.trans (congrArg some hsc'')
+  exact checks_accept_binPcsVerifyAt ms r root claims none (wEvalOf claims) pf c hshape hcols'
+    (of_decide_eq_true hsc') hpow' hq0
 
 /-- **An accept of the bare verifier is an accept of the soundness model**, at the coins its
 transcript drew (`coins`): `verifyAt_accept_binPcsVerifyAt` at them. -/
@@ -1198,7 +1215,7 @@ theorem verify_accept_binPcsVerifyAt [Permutation] (ms : MerkleSuite) (r : Row) 
     (pf : Proof) (t : Transcript) (h : verify ms r root claims pf t = .ok ()) :
     let c := coins ms r root claims pf t
     (c.powWord % 2 ^ r.powBits == 0 &&
-      binPcsVerifyAt bin320 r.shape claims (laneEvalsOf pf) (ringPOf r claims pf) (finalOf pf)
+      binPcsVerifyAt bin320 r.shape claims none (laneEvalsOf pf) (ringPOf r claims none pf) (finalOf pf)
         (finalEvalOf r.finalVars) (wEvalOf claims) (baseFoldOf ms r root pf)
         c.eta c.alpha c.rs c.qIdx) = true :=
   verifyAt_accept_binPcsVerifyAt ms r root claims pf _ h
@@ -1209,7 +1226,7 @@ theorem verifyBound_accept_binPcsVerifyAt [Permutation] (ms : MerkleSuite) (r : 
     (pf : Proof) (t : Transcript) (h : verifyBound ms r root claims pf t = .ok ()) :
     let c := coinsBound ms r pf t
     (c.powWord % 2 ^ r.powBits == 0 &&
-      binPcsVerifyAt bin320 r.shape claims (laneEvalsOf pf) (ringPOf r claims pf) (finalOf pf)
+      binPcsVerifyAt bin320 r.shape claims none (laneEvalsOf pf) (ringPOf r claims none pf) (finalOf pf)
         (finalEvalOf r.finalVars) (wEvalOf claims) (baseFoldOf ms r root pf)
         c.eta c.alpha c.rs c.qIdx) = true :=
   verifyAt_accept_binPcsVerifyAt ms r root claims pf _ h
@@ -1229,7 +1246,7 @@ theorem verify_opening_sound [Permutation] (ms : MerkleSuite) (r : Row) (hr : r.
     (N : Nat) (hN : 0 < N) (claims : List (Claim E)) (hK : claims.length ≤ Dsig.ConcreteSecurity.BinPcsPlan.Row.maxClaims)
     (hclLen : ∀ cl ∈ claims, cl.1.length = 6 + r.shape.wordVars)
     (merkleCollision : Prop) (members : List (BinPcsMember bin320))
-    (hhonest : ∀ m ∈ members, m.Honest r.shape claims (finalEvalOf r.finalVars) (wEvalOf claims))
+    (hhonest : ∀ m ∈ members, m.Honest r.shape claims none (finalEvalOf r.finalVars) (wEvalOf claims))
     (hbf : ∀ η α, CWYZ26_AffineBaseFoldSound bin320 r.shape (baseFoldOf ms r root pf η α)
       (members.map BinPcsMember.trueFinal) merkleCollision)
     (hfalse : ∀ m ∈ members, ∃ cl ∈ claims, ¬ cl.Holds (committedBitTable m.wTable))
@@ -1241,13 +1258,13 @@ theorem verify_opening_sound [Permutation] (ms : MerkleSuite) (r : Row) (hr : r.
     let AllCoinsPow := coinPairs (List.range (N * 2 ^ r.powBits)) AllCoins
     let accPow := AllCoinsPow.filter fun c =>
       (c.1 % 2 ^ r.powBits == 0) &&
-      binPcsVerifyAt bin320 p claims (laneEvalsOf pf) (ringPOf r claims pf) (finalOf pf)
+      binPcsVerifyAt bin320 p claims none (laneEvalsOf pf) (ringPOf r claims none pf) (finalOf pf)
         (finalEvalOf r.finalVars) (wEvalOf claims) (baseFoldOf ms r root pf)
         c.2.1.1 c.2.1.2 c.2.2.1 c.2.2.2
     Frac.ofDiv accPow.length AllCoinsPow.length ≤ Frac.twoNeg r.openingBits :=
-  hr bin320 h320.symm N hN claims hK hclLen
-    (laneEvalsOf pf) (ringPOf r claims pf) (finalOf pf) (finalEvalOf r.finalVars) (wEvalOf claims)
-    (baseFoldOf ms r root pf) merkleCollision members hhonest hbf hfalse hnocoll
+  hr bin320 h320.symm N hN claims none hK hclLen
+    (laneEvalsOf pf) (ringPOf r claims none pf) (finalOf pf) (finalEvalOf r.finalVars) (wEvalOf claims)
+    (baseFoldOf ms r root pf) merkleCollision members hhonest hbf (fun m hm => Or.inl (hfalse m hm)) hnocoll
 
 /-! ## The verifier over a permutation
 
@@ -1275,7 +1292,8 @@ theorem coinsBound_eq_coinsBoundP : @coinsBound Permutation.keccak = coinsBoundP
   rw [coinsBoundP, ← Dsig.Emit.Duplex.keccak_eq_of]
 
 #assert_std_axioms le_48_of_mem_digestWidths dvd_8_of_mem_digestWidths digestBytes_mem_digestWidths
-  widthOfCode_widthCode coinsBound_eq_coins verifyAt_ok_iff verifyBound_ok_iff verifyAt_accept_binPcsVerifyAt
+  widthOfCode_widthCode coinsBound_eq_coins verifyAt_ok_iff verifyBound_ok_iff checks_accept_binPcsVerifyAt
+  verifyAt_accept_binPcsVerifyAt
   verify_accept_binPcsVerifyAt verifyBound_accept_binPcsVerifyAt verify_opening_sound verifyBound_eq_verifyBoundP coinsBound_eq_coinsBoundP
 
 end Dsig.Spine.BinPcsVerify
