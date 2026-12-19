@@ -15,7 +15,7 @@ open Dsig.Spine.BinPcsVerify Dsig.Crypto.RingSwitchSubfield
 
 private theorem cancelG (x : GF2_64) : add x x = zero := GF2_64.ext (Nat.xor_self _)
 
-private theorem lift_add (a b : GF2_64) : ofLimb0 (add a b) = add (ofLimb0 a) (ofLimb0 b) := by
+private theorem lift_add (a b : GF2_64) : (ofLimb0 (add a b) : E) = add (ofLimb0 a) (ofLimb0 b) := by
   apply K.ext
   show [add a b, zero, zero, zero, zero] =
     [add a b, add zero zero, add zero zero, add zero zero, add zero zero]

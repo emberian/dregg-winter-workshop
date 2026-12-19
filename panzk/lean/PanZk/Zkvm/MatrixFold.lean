@@ -119,16 +119,7 @@ theorem one_step (S : List R) (nd : S.Nodup) (pos : 0 < S.length)
       subst y
       simp [Step.out, h, foldOutputClaim, hn, none]
     | cons y ys =>
-      let W := fun a => foldWeight a s.inputs
-      let G := fun a p => (remaining_deg n M (W a) p).choose
-      have hg (a p) := (remaining_deg n M (W a) p).choose_spec
       have B := fold_public_matrix_claims_sound_count S nd pos n M s.inputs width bad
-        (fun a => remaining n M (W a)) G
-        (fun a => remaining_start n M a s.inputs)
-        (fun a p x _ => ((hg a p).2 x).symm)
-        (fun a p _ => (hg a p).1)
-        (fun a p hp => remaining_split n M (W a) p hp)
-        (fun a p hp => remaining_end n M (W a) p hp)
         s.rounds s.value
       cases he : s.emptyRounds with
       | true => simp [Step.ok, h, he, foldAcceptsExact, none]
