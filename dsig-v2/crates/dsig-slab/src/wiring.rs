@@ -829,6 +829,15 @@ fn mask_u64_bits(len: u8) -> u64 {
 
 impl Wiring {
     /// True when only the flat bit-level `equal`/`fixed` lists are populated.
+    /// Whether, inside a GPU scope, this wiring's packed blocks go to the device (where it reads
+    /// their words from a resident table): not for a flat legacy wiring, nor a table of more than
+    /// `2^32` bits. A segment is one block of the cover ([`cover`]); the prover reads a touched
+    /// block's words on the host when it is not packed or its blocks stay on the host.
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn blocks_on_device(&self, layout: &Layout) -> bool {
+        !self.is_legacy_flat() && layout.bit_vars() <= 32
+    }
+
     fn is_legacy_flat(&self) -> bool {
         self.word_copies.is_empty()
             && self.fixed_words.is_empty()
@@ -1700,6 +1709,9 @@ fn block_table_point(point: &[BinExt], off: usize, vars: usize, n: usize) -> Vec
     point.iter().copied().chain((0..n - vars).map(|i| BinExt::from_bit((sel >> i) & 1 == 1))).collect()
 }
 
+/// Variables of the smallest block the prover keeps packed ([`packed_blocks`]).
+pub(crate) const PACKED_MIN_VARS: usize = 16;
+
 /// The touched blocks the prover keeps packed: every one of at least `2^16` bits. A packed block's
 /// weights are a record of its bits and runs, filled in the same single walk of the constraints as
 /// every other block's, and its matrix and sum-check cost what its words and records hold; a dense
@@ -1708,7 +1720,7 @@ fn block_table_point(point: &[BinExt], off: usize, vars: usize, n: usize) -> Vec
 fn packed_blocks(cover: &[(usize, usize)], blocks: &[usize]) -> Vec<bool> {
     let mut selected = vec![false; cover.len()];
     for &i in blocks {
-        selected[i] = cover[i].1 >= 16;
+        selected[i] = cover[i].1 >= PACKED_MIN_VARS;
     }
     selected
 }
@@ -2469,7 +2481,8 @@ impl CoProver for WordWiring {
         }
 
         // Rounds 6..n: word-index sumcheck at 1/64 table size.
-        let (_, value) = crate::quad::c02_rounds_on_words(w_word, &table.words[..num_words], &eq6, |[c0, c2]| {
+        let start = crate::quad::RoundStart::of(t);
+        let (_, value) = crate::quad::c02_rounds_on_words(w_word, &table.words[..num_words], &eq6, start, |[c0, c2]| {
             t.absorb_ext(LABEL_WORD_WIRING_ROUND, &[c0, c2]);
             let r = t.challenge_ext();
             claim = c0 ^ (r * ((claim ^ c2) ^ (r * c2)));

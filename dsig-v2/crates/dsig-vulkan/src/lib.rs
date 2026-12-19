@@ -241,6 +241,8 @@ pub(crate) enum Kernel {
     BinPcsLaneW192 = 79,
     BinPcsSumcheck192 = 80,
     BinPcsFirstStage192 = 81,
+    DuplexRound = 82,
+    DuplexRound192 = 83,
 }
 
 /// A kernel written for both challenge fields (its source includes `shaders/include/bx_width.glsl`
@@ -252,6 +254,7 @@ pub(crate) enum Wide {
     BinPcsLaneW,
     BinPcsSumcheck,
     BinPcsFirstStage,
+    DuplexRound,
 }
 
 impl Wide {
@@ -273,13 +276,15 @@ impl Wide {
             (Self::BinPcsSumcheck, true) => Kernel::BinPcsSumcheck192,
             (Self::BinPcsFirstStage, false) => Kernel::BinPcsFirstStage,
             (Self::BinPcsFirstStage, true) => Kernel::BinPcsFirstStage192,
+            (Self::DuplexRound, false) => Kernel::DuplexRound,
+            (Self::DuplexRound, true) => Kernel::DuplexRound192,
         }
     }
 }
 
 /// `(SPIR-V, storage-buffer bindings, required subgroup size, requires subgroup32, requires KHR_coopmat int8)`
 /// per [`Kernel`], compiled by `tools/regenerate_spirv.sh`.
-const KERNELS: [(&[u8], usize, Option<u32>, bool, bool); 82] = [
+const KERNELS: [(&[u8], usize, Option<u32>, bool, bool); 84] = [
     (include_bytes!("../shaders/keccak_trace.spv"), 3, None, false, false),
     (include_bytes!("../shaders/merkle_leaf.spv"), 2, None, false, false),
     (include_bytes!("../shaders/merkle_node.spv"), 1, None, false, false),
@@ -362,6 +367,8 @@ const KERNELS: [(&[u8], usize, Option<u32>, bool, bool); 82] = [
     (include_bytes!("../shaders/binpcs_lane_w_192.spv"), 5, Some(32), true, false),
     (include_bytes!("../shaders/binpcs_sumcheck_192.spv"), 6, Some(32), true, false),
     (include_bytes!("../shaders/binpcs_first_stage_192.spv"), 4, Some(32), true, false),
+    (include_bytes!("../shaders/duplex_round.spv"), 4, None, false, false),
+    (include_bytes!("../shaders/duplex_round_192.spv"), 4, None, false, false),
 ];
 
 pub(crate) fn spirv_words(bytes: &[u8]) -> Vec<u32> {
@@ -398,6 +405,70 @@ impl TransferStats {
 fn traffic_trace() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("DSIG_VK_TRAFFIC").is_some_and(|v| v != "0"))
+}
+
+unsafe extern "C" {
+    fn atexit(f: extern "C" fn()) -> i32;
+}
+
+/// `DSIG_VK_JOBS`: every job the host waited on, by the line that ran it, over the process: count,
+/// wall and timed kernel milliseconds, bytes up and down; printed to stderr at exit, the lines with
+/// the most wall time first. Where the host waits on the device, and how often.
+type JobTable = std::collections::BTreeMap<(&'static str, u32), [f64; 5]>;
+static JOBS: std::sync::Mutex<Option<JobTable>> = std::sync::Mutex::new(None);
+/// Under `DSIG_VK_JOBS`, the calls a prover thread waited on the GPU service for, by calling line:
+/// count and wall milliseconds from sending to the answer (queueing on the service included).
+static CALLS: std::sync::Mutex<Option<JobTable>> = std::sync::Mutex::new(None);
+
+/// Count one wait of a prover thread on the service under `DSIG_VK_JOBS`.
+pub(crate) fn count_call(at: &'static std::panic::Location<'static>, t0: std::time::Instant) {
+    let wall = t0.elapsed().as_secs_f64() * 1e3;
+    let mut g = CALLS.lock().unwrap_or_else(|e| e.into_inner());
+    let row = g.get_or_insert_with(JobTable::new).entry((at.file(), at.line())).or_insert([0.0; 5]);
+    row[0] += 1.0;
+    row[1] += wall;
+}
+
+pub(crate) fn jobs_table_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("DSIG_VK_JOBS").is_some_and(|v| v != "0");
+        if on {
+            *JOBS.lock().unwrap_or_else(|e| e.into_inner()) = Some(JobTable::new());
+            // SAFETY: registers a plain function with the C runtime once.
+            unsafe { atexit(print_jobs) };
+        }
+        on
+    })
+}
+
+extern "C" fn print_jobs() {
+    let guard = JOBS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(t) = guard.as_ref() else { return };
+    let sum = |i: usize| t.values().map(|v| v[i]).sum::<f64>();
+    eprintln!("[vk-jobs] {} jobs, {:.1} ms wall, {:.1} ms kernels, {} B up, {} B down", sum(0), sum(1), sum(2), sum(3), sum(4));
+    let mut rows: Vec<_> = t.iter().collect();
+    rows.sort_by(|a, b| b.1[1].total_cmp(&a.1[1]));
+    for ((file, line), v) in rows {
+        eprintln!(
+            "[vk-jobs] {:>7} jobs {:>10.2} ms wall {:>10.2} ms kernels {:>8.3} ms/job {:>12} B up {:>12} B down  {file}:{line}",
+            v[0],
+            v[1],
+            v[2],
+            v[1] / v[0],
+            v[3],
+            v[4]
+        );
+    }
+    drop(guard);
+    let guard = CALLS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(t) = guard.as_ref() else { return };
+    eprintln!("[vk-calls] {} waits on the service, {:.1} ms wall", t.values().map(|v| v[0]).sum::<f64>(), t.values().map(|v| v[1]).sum::<f64>());
+    let mut rows: Vec<_> = t.iter().collect();
+    rows.sort_by(|a, b| b.1[1].total_cmp(&a.1[1]));
+    for ((file, line), v) in rows {
+        eprintln!("[vk-calls] {:>7} waits {:>10.2} ms wall {:>8.3} ms/wait  {file}:{line}", v[0], v[1], v[1] / v[0]);
+    }
 }
 
 /// An open GPU with every kernel pipeline built and a persistent VRAM buffer pool.
@@ -442,6 +513,8 @@ pub(crate) enum Step<'a> {
     Upload(&'a Buffer, &'a [u8]),
     UploadAt(&'a Buffer, u64, &'a [u8]),
     Zero(&'a Buffer, u64),
+    /// Zero `size` bytes of the buffer from byte `offset` (both multiples of 4).
+    ZeroAt(&'a Buffer, u64, u64),
     Copy(&'a Buffer, u64, &'a Buffer, u64, u64),
     Dispatch(Kernel, Vec<&'a Buffer>, [u32; 4], u32),
     Dispatch8(Kernel, Vec<&'a Buffer>, [u32; 8], u32),
@@ -612,12 +685,14 @@ impl Device {
         self.transfers.set(traffic);
         let moved = traffic.since(&before);
         let traced = (traffic_trace() && moved.upload_bytes + moved.download_bytes >= 1 << 16).then(std::time::Instant::now);
+        let counted = jobs_table_on().then(std::time::Instant::now);
         let ops: Vec<Op<'_>> = steps
             .iter()
             .map(|s| match s {
                 Step::Upload(b, data) => Op::Upload { dst: &b.raw, offset: 0, data },
                 Step::UploadAt(b, offset, data) => Op::Upload { dst: &b.raw, offset: *offset, data },
                 Step::Zero(b, size) => Op::Fill { dst: &b.raw, offset: 0, size: *size, value: 0 },
+                Step::ZeroAt(b, offset, size) => Op::Fill { dst: &b.raw, offset: *offset, size: *size, value: 0 },
                 Step::Copy(src, src_off, dst, dst_off, size) => Op::Copy {
                     src: &src.raw,
                     src_offset: *src_off,
@@ -652,6 +727,20 @@ impl Device {
         })?;
         if ts.is_some() {
             self.last_kernel_ns.set(ts);
+        }
+        if let Some(t0) = counted {
+            let at = std::panic::Location::caller();
+            let wall = t0.elapsed().as_secs_f64() * 1e3;
+            let kernel = ts.map_or(0.0, |ns| ns / 1e6);
+            let mut g = JOBS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(t) = g.as_mut() {
+                let row = t.entry((at.file(), at.line())).or_insert([0.0; 5]);
+                row[0] += 1.0;
+                row[1] += wall;
+                row[2] += kernel;
+                row[3] += moved.upload_bytes as f64;
+                row[4] += moved.download_bytes as f64;
+            }
         }
         if let Some(t0) = traced {
             let at = std::panic::Location::caller();

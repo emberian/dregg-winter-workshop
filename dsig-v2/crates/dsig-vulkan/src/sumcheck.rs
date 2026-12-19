@@ -777,6 +777,153 @@ impl<D: Deref<Target = Device>> GpuDenseSumcheck<D> {
     }
 }
 
+/// Where the challenges of a dense session's device rounds come from ([`GpuDenseSumcheck::run_rounds`]).
+#[derive(Clone)]
+pub enum RoundChallenges {
+    /// Drawn on the device from the transcript the host's rounds would write: the word duplex as
+    /// the host holds it ([`dsig_field::Duplex::export`]), and the pads the channel adds to each
+    /// sent element, two a round (`c0`'s, then `c2`'s) from the session's next round on, or none
+    /// when the messages are sent as computed. A round absorbs `[c0 + p, c2 + p']` (ten words) and
+    /// draws its challenge (five words), as `Tx::send_pair` then `Tx::draw_challenge` do.
+    Duplex { duplex: [u64; 44], pads: Vec<BinExt> },
+    /// Given in advance, one a round from the session's next round on (rounds replayed at a
+    /// known point).
+    Given(Vec<BinExt>),
+}
+
+/// The rounds [`GpuDenseSumcheck::run_rounds`] ran: each round's message `[c0, c2]` as computed
+/// (before pads), the challenge the device took after it, the duplex after the last round (as it
+/// was, for given challenges), and the tables at the challenges (at most the session's tail
+/// threshold of entries) for the host to finish.
+pub struct DeviceRounds {
+    pub messages: Vec<[BinExt; 2]>,
+    pub challenges: Vec<BinExt>,
+    pub duplex: [u64; 44],
+    pub tail: (Vec<BinExt>, Vec<BinExt>),
+    /// The session's statistics after the rounds.
+    pub stats: SumcheckStats,
+}
+
+/// The round-sums layout of `aux` in [`GpuDenseSumcheck::run_rounds`]: the challenge in u32 words
+/// `0..10`, the folding dispatch's `[c0, c1, c2]` in `10..40`.
+const RUN_R: u32 = 0;
+const RUN_SUMS: u32 = 10;
+
+impl<D: Deref<Target = Device>> GpuDenseSumcheck<D> {
+    /// Every round left on the device in ONE submission, each round's challenge taken there
+    /// (`duplex_round.comp`, from the transcript or the given list `t`): the round's sums, the
+    /// challenge, the fold by it fused with the next round's sums, and after the last device round
+    /// the fold to the tail and the tail's download. The host then replays the rounds on its
+    /// transcript from [`DeviceRounds::messages`] (its challenges must equal
+    /// [`DeviceRounds::challenges`]) and finishes on [`DeviceRounds::tail`]. The session is spent.
+    /// A session already on the host returns no rounds and its tables.
+    pub fn run_rounds(&mut self, t: &RoundChallenges) -> Result<DeviceRounds, Error> {
+        let (duplex, pads, given) = match t {
+            RoundChallenges::Duplex { duplex, pads } => (*duplex, pads.as_slice(), false),
+            RoundChallenges::Given(rs) => ([0u64; 44], rs.as_slice(), true),
+        };
+        let state = core::mem::replace(&mut self.state, DenseState::Cpu { w: Vec::new(), m: Vec::new() });
+        let DenseState::Gpu { w_cur, m_cur, w_next, m_next, aux, len, skip_c1, pending_c012 } = state else {
+            let DenseState::Cpu { w, m } = state else { unreachable!() };
+            return Ok(DeviceRounds { messages: Vec::new(), challenges: Vec::new(), duplex, tail: (w, m), stats: self.stats });
+        };
+        let thr = self.tail_threshold;
+        let (mut rounds, mut tail_len) = (0usize, len);
+        while tail_len > thr {
+            tail_len /= 2;
+            rounds += 1;
+        }
+        let per_round = if given { 1 } else { 2 };
+        if (given || !pads.is_empty()) && pads.len() < per_round * rounds {
+            return Err(Error::Shape(format!("device rounds: {} pads or challenges for {rounds} rounds", pads.len())));
+        }
+        let elem = BIN_EXT_BYTES as u64;
+        let dx = self.dev.buffer(44 * 8)?;
+        let pad_buf = self.dev.buffer((per_round * rounds).max(1) as u64 * elem)?;
+        let log = self.dev.buffer((3 * rounds) as u64 * elem)?;
+        let flags = if skip_c1 { FLAG_SKIP_C1 } else { 0 };
+        let mut cached = [0u32; 40];
+        if let Some(c) = pending_c012 {
+            for (i, &e) in c.iter().enumerate() {
+                encode_ext_u32s(e, &mut cached[RUN_SUMS as usize + 10 * i..RUN_SUMS as usize + 10 * (i + 1)]);
+            }
+        }
+        let mut steps = vec![Step::Upload(&dx, words_as_bytes(&duplex))];
+        if !pads.is_empty() {
+            steps.push(Step::Upload(&pad_buf, binexts_as_bytes(&pads[..per_round * rounds])));
+        }
+        if pending_c012.is_some() {
+            steps.push(Step::Upload(&aux, u32s_as_bytes(&cached)));
+        } else {
+            steps.push(Step::Zero(&aux, 160));
+        }
+        steps.push(Step::TimerStart);
+        // Round 0's sums, unless a fused start or an earlier call left them on the host: mode 1
+        // writes them at the front of `aux`.
+        let mut sums_at = RUN_SUMS;
+        if pending_c012.is_none() {
+            let pairs = len / 2;
+            steps.push(Step::Dispatch(
+                Kernel::SlabSumcheck,
+                vec![&w_cur, &m_cur, &w_next, &m_next, &aux],
+                [to_u32(pairs, "pairs")?, MODE_PAIR_PRODUCTS, 0, flags],
+                sg_groups(pairs, MAX_ATOMIC_GROUPS)?,
+            ));
+            sums_at = 0;
+        }
+        let source = if given { 2 } else { u32::from(!pads.is_empty()) };
+        let (mut src, mut dst) = ((&w_cur, &m_cur), (&w_next, &m_next));
+        let mut cur = len;
+        for round in 0..rounds {
+            steps.push(Step::Dispatch8(
+                crate::Wide::DuplexRound.at::<BinExt>(),
+                vec![&dx, &aux, &pad_buf, &log],
+                [to_u32(round, "round")?, sums_at, 20, 2, RUN_R, RUN_SUMS, 30, source],
+                1,
+            ));
+            let next = cur / 2;
+            if next > thr {
+                let next_pairs = next / 2;
+                steps.push(Step::Dispatch(
+                    Kernel::SlabSumcheck,
+                    vec![src.0, src.1, dst.0, dst.1, &aux],
+                    [to_u32(next_pairs, "next_pairs")?, MODE_CHIMERA_FOLD_AND_PAIR, 0, flags],
+                    sg_groups(next_pairs, MAX_ATOMIC_GROUPS)?,
+                ));
+                core::mem::swap(&mut src, &mut dst);
+                sums_at = RUN_SUMS;
+            } else {
+                steps.push(Step::Dispatch(
+                    Kernel::SlabSumcheck,
+                    vec![src.0, src.1, dst.0, dst.1, &aux],
+                    [to_u32(next, "next_len")?, MODE_CHIMERA_FOLD_ONLY, 0, 0],
+                    sg_groups(next, 65535)?,
+                ));
+            }
+            cur = next;
+        }
+        debug_assert_eq!(cur, tail_len);
+        let tail_bytes = tail_len as u64 * elem;
+        let log_bytes = (3 * rounds) as u64 * elem;
+        steps.push(Step::TimerStop);
+        steps.push(Step::Download(&log, 0, log_bytes));
+        steps.push(Step::Download(&dx, 0, 44 * 8));
+        steps.push(Step::Download(dst.0, 0, tail_bytes));
+        steps.push(Step::Download(dst.1, 0, tail_bytes));
+        let (logged, duplex, w, m) = self.dev.run_with(&steps, |slices| {
+            let words = crate::copy_bytes_to_words(slices[1]);
+            (copy_bytes_to_binexts(slices[0]), words, copy_bytes_to_binexts(slices[2]), copy_bytes_to_binexts(slices[3]))
+        })?;
+        drop(steps);
+        self.stats.gpu_rounds += rounds;
+        self.stats.gpu_kernel_ms += self.dev.last_kernel_ms().unwrap_or(0.0);
+        self.stats.bytes_downloaded += log_bytes + 44 * 8 + 2 * tail_bytes;
+        let messages = logged.chunks_exact(3).map(|c| [c[0], c[1]]).collect();
+        let challenges = logged.chunks_exact(3).map(|c| c[2]).collect();
+        Ok(DeviceRounds { messages, challenges, duplex: duplex.try_into().expect("44 duplex words"), tail: (w, m), stats: self.stats })
+    }
+}
+
 impl<D: Deref<Target = Device>> RoundOracle for GpuDenseSumcheck<D> {
     fn round_evals(&mut self, degree: usize) -> Vec<BinExt> {
         assert_eq!(degree, 2);

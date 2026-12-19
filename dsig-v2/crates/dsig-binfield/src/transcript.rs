@@ -207,6 +207,16 @@ impl BinTranscript {
         }
     }
 
+    /// The words a device continuing this transcript starts from ([`Duplex::export`]); `None`
+    /// for an EVM chain, which only the host runs.
+    #[inline]
+    pub fn device_duplex(&self) -> Option<[u64; 44]> {
+        match &self.0 {
+            Engine::Native(d) => Some(d.export()),
+            Engine::Evm(_) => None,
+        }
+    }
+
     /// Number of pending un-flushed absorbed words in the underlying [`Duplex`].
     #[inline]
     pub const fn pending_len(&self) -> usize {

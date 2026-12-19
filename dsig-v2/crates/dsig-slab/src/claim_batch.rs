@@ -507,10 +507,7 @@ fn prove_claim_batch_with_gammas<V: ClaimView + ?Sized>(
     t: &mut BinTranscript,
 ) -> Result<(ClaimBatchProof, Vec<BinExt>), ClaimBatchError> {
     let mut tx = Tx::plain(t);
-    let (rounds, point, value, _) = prove_claim_batch_core(view, words, claims.iter().map(|(z, _)| z.as_slice()), gammas, |msg| {
-        let sent = tx.send_pair(LABEL_ROUND, msg);
-        (sent, tx.draw_challenge())
-    })?;
+    let (rounds, point, value, _) = prove_claim_batch_core(view, words, claims.iter().map(|(z, _)| z.as_slice()), gammas, SentRounds(&mut tx))?;
     t.absorb_ext(LABEL_FINAL, &[value]);
     Ok((ClaimBatchProof { rounds, value }, point))
 }
@@ -550,10 +547,7 @@ pub fn prove_claim_batch_hidden<V: ClaimView + ?Sized>(
     let gammas = powers(gamma, claims.len());
     let (rounds, point, value, w_at) = {
         let mut tx = Tx::padded(t, pads);
-        let res = prove_claim_batch_core(view, words, claims.iter().map(|(z, _)| z.as_slice()), &gammas, |msg| {
-            let sent = tx.send_pair(LABEL_ROUND, msg);
-            (sent, tx.draw_challenge())
-        })?;
+        let res = prove_claim_batch_core(view, words, claims.iter().map(|(z, _)| z.as_slice()), &gammas, SentRounds(&mut tx))?;
         debug_assert!(tx.used_exactly(2 * nc));
         res
     };
@@ -665,13 +659,8 @@ pub(crate) fn claim_batch_clear_rounds_at<V: ClaimView + ?Sized>(
     gammas: &[BinExt],
     point: &[BinExt],
 ) -> (Vec<[BinExt; 2]>, BinExt) {
-    let mut idx = 0usize;
-    let (rounds, _, value, _) = prove_claim_batch_core(view, words, claim_points.iter().copied(), gammas, |msg| {
-        let r = point[idx];
-        idx += 1;
-        (msg, r)
-    })
-    .expect("valid shape for claim_batch_clear_rounds_at");
+    let (rounds, _, value, _) = prove_claim_batch_core(view, words, claim_points.iter().copied(), gammas, RoundsAt { point, next: 0 })
+        .expect("valid shape for claim_batch_clear_rounds_at");
     (rounds, value)
 }
 
@@ -694,12 +683,56 @@ fn expand_points<'a, V: ClaimView + ?Sized>(
     Ok(out)
 }
 
+/// Where a claim batch's rounds go: each round's message in, what the proof carries and the
+/// challenge out ([`Self::step`]), and how a device continues the rounds for the next `rounds`
+/// rounds without the host ([`crate::quad::RoundStart`]; `None` when only the host can).
+trait BatchRounds {
+    fn step(&mut self, msg: [BinExt; 2]) -> ([BinExt; 2], BinExt);
+    #[cfg(feature = "vulkan")]
+    fn start(&self, rounds: usize) -> Option<crate::quad::RoundStart>;
+}
+
+/// The rounds sent on a prover's channel under [`LABEL_ROUND`], each challenge drawn after its round.
+struct SentRounds<'a, 't>(&'a mut Tx<'t>);
+
+impl BatchRounds for SentRounds<'_, '_> {
+    fn step(&mut self, msg: [BinExt; 2]) -> ([BinExt; 2], BinExt) {
+        let sent = self.0.send_pair(LABEL_ROUND, msg);
+        (sent, self.0.draw_challenge())
+    }
+
+    #[cfg(feature = "vulkan")]
+    fn start(&self, rounds: usize) -> Option<crate::quad::RoundStart> {
+        self.0.round_start(rounds)
+    }
+}
+
+/// The rounds at a fixed point, its coordinates taken in order; messages kept as computed.
+#[cfg(test)]
+struct RoundsAt<'a> {
+    point: &'a [BinExt],
+    next: usize,
+}
+
+#[cfg(test)]
+impl BatchRounds for RoundsAt<'_> {
+    fn step(&mut self, msg: [BinExt; 2]) -> ([BinExt; 2], BinExt) {
+        self.next += 1;
+        (msg, self.point[self.next - 1])
+    }
+
+    #[cfg(feature = "vulkan")]
+    fn start(&self, rounds: usize) -> Option<crate::quad::RoundStart> {
+        Some(crate::quad::RoundStart::Given(self.point.get(self.next..self.next + rounds)?.to_vec()))
+    }
+}
+
 fn prove_claim_batch_core<'a, V: ClaimView + ?Sized>(
     view: &V,
     words: &[u64],
     claim_points: impl IntoIterator<Item = &'a [BinExt]>,
     gammas: &[BinExt],
-    mut step_round: impl FnMut([BinExt; 2]) -> ([BinExt; 2], BinExt),
+    mut ch: impl BatchRounds,
 ) -> Result<(Vec<[BinExt; 2]>, Vec<BinExt>, BinExt, BinExt), ClaimBatchError> {
     let nc = view.committed_vars();
     let terms = expand_points(view, claim_points, gammas)?;
@@ -747,7 +780,7 @@ fn prove_claim_batch_core<'a, V: ClaimView + ?Sized>(
             let [p0, p2] = pair_products_c02(w, s);
             [x0 ^ p0, x2 ^ p2]
         });
-        let (sent, r) = step_round(msg);
+        let (sent, r) = ch.step(msg);
         rounds.push(sent);
         point.push(r);
         for (w, s) in &mut tables {
@@ -783,8 +816,9 @@ fn prove_claim_batch_core<'a, V: ClaimView + ?Sized>(
                 Some((base, 1usize << kt, StreamingEq::new(&terms[i].point[..kt]), scales[i]))
             })
             .collect();
-        if let Some((weight, value)) = crate::quad::gpu_rounds_on_streams(|| weight_streams(&streams, n), words, &eq6, |msg| {
-            let (sent, r) = step_round(msg);
+        let start = ch.start(n.trailing_zeros() as usize);
+        if let Some((weight, value)) = crate::quad::gpu_rounds_on_streams(|| weight_streams(&streams, n), words, &eq6, start, |msg| {
+            let (sent, r) = ch.step(msg);
             rounds.push(sent);
             point.push(r);
             r
@@ -811,7 +845,7 @@ fn prove_claim_batch_core<'a, V: ClaimView + ?Sized>(
     }
     let mut dd = d;
     for _ in 0..k {
-        let (sent, r) = step_round(gamma_message(&gm, dd));
+        let (sent, r) = ch.step(gamma_message(&gm, dd));
         rounds.push(sent);
         point.push(r);
         gm = gamma_fold(&gm, dd, r);
@@ -833,7 +867,7 @@ fn prove_claim_batch_core<'a, V: ClaimView + ?Sized>(
     drop(staged);
     let mut msg = if k_tab.len() >= 2 { pair_products_c02(&k_tab, &m_tab) } else { [BinExt::ZERO; 2] };
     for _ in k..nc - LANE_VARS {
-        let (sent, r) = step_round(msg);
+        let (sent, r) = ch.step(msg);
         rounds.push(sent);
         point.push(r);
         let half = k_tab.len() / 2;

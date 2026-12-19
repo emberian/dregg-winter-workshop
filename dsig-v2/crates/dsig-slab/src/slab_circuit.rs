@@ -551,12 +551,20 @@ fn fill_arx_slots(
 }
 
 /// Every group's [`crate::gpu::ArxRun`] of `arx_cos` (the device's [`fill_arx_slots`]): each
-/// instance's input values and output port values as codes `2 word + half` of its circuit's
-/// witness (`u32::MAX` for a padding instance's zero inputs); `None` when a program does not fit
-/// the kernel or a witness is too long for the codes.
+/// instance's input values and output port values as codes `2 word + half` of the table words
+/// from `witness_at`, where its circuit's witness lies (the start of the word segment,
+/// [`WordAndCo::fill`]), so the device reads the witness from the resident table (`u32::MAX` for a
+/// padding instance's zero inputs); `None` when a program does not fit the kernel or the table is
+/// too long for the codes.
 #[cfg(feature = "vulkan")]
-fn arx_device_runs(circuits: &[&LoadedSlabCircuit], witnesses: &[&[u64]], arx_cos: &[ArxCo<'_>], layout: &Layout) -> Option<Vec<crate::gpu::ArxRun>> {
-    if circuits.len() != 1 || witnesses[0].len() >= 1 << 31 {
+fn arx_device_runs(
+    circuits: &[&LoadedSlabCircuit],
+    witnesses: &[&[u64]],
+    arx_cos: &[ArxCo<'_>],
+    layout: &Layout,
+    witness_at: usize,
+) -> Option<Vec<crate::gpu::ArxRun>> {
+    if circuits.len() != 1 || witness_at + witnesses[0].len() >= 1 << 31 {
         return None;
     }
     let mut runs = Vec::with_capacity(arx_cos.len());
@@ -581,7 +589,11 @@ fn arx_device_runs(circuits: &[&LoadedSlabCircuit], witnesses: &[&[u64]], arx_co
                 let (c, k) = group.blocks[j];
                 let b = &circuits[c].arx[k];
                 let ports = if side == 0 { &b.instances[i - firsts[j]].0 } else { &b.instances[i - firsts[j]].1 };
-                if b.packed { (0..n).map(|v| (2 * ports[v / 2] + v % 2) as u32).collect() } else { (0..n).map(|v| (2 * ports[v]) as u32).collect() }
+                if b.packed {
+                    (0..n).map(|v| (2 * (witness_at + ports[v / 2]) + v % 2) as u32).collect()
+                } else {
+                    (0..n).map(|v| (2 * (witness_at + ports[v])) as u32).collect()
+                }
             });
             per.concat()
         };
@@ -595,6 +607,15 @@ fn arx_device_runs(circuits: &[&LoadedSlabCircuit], witnesses: &[&[u64]], arx_co
         });
     }
     Some(runs)
+}
+
+/// The table words of every ARX coprocessor's sub-slot segments, sorted: the device writes them
+/// (`arx_run.comp`), so the resident table's upload leaves them out and zeroes them there.
+#[cfg(feature = "vulkan")]
+fn arx_slot_words(arx_cos: &[ArxCo<'_>], layout: &Layout) -> Vec<(usize, usize)> {
+    let mut words: Vec<(usize, usize)> = arx_cos.iter().flat_map(|co| co.segment_words(layout)).collect();
+    words.sort_unstable();
+    words
 }
 
 /// The first block (circuit by circuit) with an instance the device marked failing in `fails`
@@ -1984,10 +2005,14 @@ impl LoadedSlabCircuit {
 
     /// [`Self::fill_table_words`] inside a GPU scope: once its other segments are written the
     /// table goes to the device, which writes the arx slots there from the witness and checks
-    /// them (`arx_run.comp`, [`fill_arx_slots`] bit for bit), and the slots come back to the host
-    /// copy; the resident table is returned for the commitment. Without a scope, under a tiled
-    /// layout, or for a program the kernel does not fit, the host writes the slots and the guard is
-    /// `None`.
+    /// them (`arx_run.comp`, [`fill_arx_slots`] bit for bit); the resident table is returned for
+    /// the commitment. The host copy gets back only the slots a host reader takes: all of them
+    /// when the opening batches the claims over the whole table (`direct` false), else the
+    /// segments of parts whose operand rows or folds stay on the host
+    /// ([`ArxCo::host_segment_words`]) and those the wiring reads there
+    /// ([`Wiring::blocks_on_device`]); the other slots stay zero on the host and every device job
+    /// reads them from the resident table. Without a scope, under a tiled layout, or for a program
+    /// the kernel does not fit, the host writes the slots and the guard is `None`.
     #[cfg(feature = "vulkan")]
     fn fill_table_words_resident(
         &self,
@@ -1995,23 +2020,27 @@ impl LoadedSlabCircuit {
         witness: &[u64],
         statement: &[u8],
         rng: &mut XofRng,
+        direct: bool,
     ) -> Result<(Vec<u64>, Option<crate::gpu::ResidentGuard>), SlabCircuitError> {
         let mut data = self.fill_host_words(plan, witness, statement, rng);
         let mut laps = crate::slab::PhaseTimer::start();
         if !plan.layout.is_tiled()
             && !plan.arx_cos.is_empty()
-            && let Some(runs) = arx_device_runs(&[self], &[witness], &plan.arx_cos, &plan.layout)
-            && let Some(guard) = crate::gpu::maybe_resident_table(&data)
+            && let Some(runs) = arx_device_runs(&[self], &[witness], &plan.arx_cos, &plan.layout, plan.layout.word_range(plan.word_co.seg).start)
+            && let Some(guard) = crate::gpu::maybe_resident_table(&data, &arx_slot_words(&plan.arx_cos, &plan.layout))
         {
             laps.lap("table words: on the device");
-            let fails = crate::gpu::arx_runs(&guard, witness, &runs);
+            let fails = crate::gpu::arx_runs(&guard, &runs);
             laps.lap("table words: arx slots on the device");
+            let wiring_device = plan.wiring.blocks_on_device(&plan.layout);
+            let wiring_reads = |seg| !wiring_device || plan.layout.segment(seg).vars < crate::wiring::PACKED_MIN_VARS;
             for co in &plan.arx_cos {
-                for (at, len) in co.segment_words(&plan.layout) {
+                let host = if direct { co.host_segment_words(&plan.layout, wiring_reads) } else { co.segment_words(&plan.layout) };
+                for (at, len) in host {
                     crate::gpu::download_resident(&guard, at, &mut data[at..at + len]);
                 }
             }
-            laps.lap("table words: arx slots copied back");
+            laps.lap("table words: arx slots the host reads copied back");
             arx_failures(&[self], &fails)?;
             return Ok((data, Some(guard)));
         }
@@ -2595,7 +2624,7 @@ fn prove_transparent_opened(
     let statement = circuit.statement_bytes(pub_io, context);
     let params = transparent_params(&plan.layout, target, dest)?;
     #[cfg(feature = "vulkan")]
-    let (data, resident) = circuit.fill_table_words_resident(&plan, witness, &statement, rng)?;
+    let (data, resident) = circuit.fill_table_words_resident(&plan, witness, &statement, rng, direct)?;
     #[cfg(not(feature = "vulkan"))]
     let data = circuit.fill_table_words(&plan, witness, &statement, rng)?;
     laps.lap("transparent: table words");

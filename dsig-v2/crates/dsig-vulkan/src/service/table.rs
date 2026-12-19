@@ -41,14 +41,34 @@ pub struct ServiceTable {
 }
 
 impl ServiceTable {
-    /// Upload `words` to the service's device.
-    pub fn upload(client: &GpuClient, words: &[u64]) -> Result<Self, Error> {
-        let lent = Lent::new(words);
+    /// Upload `words` to the service's device, except the ranges `zero` (`(first word, words)`,
+    /// sorted and disjoint), which the device fills with zeros: words the host never wrote and a
+    /// device job writes there (a slab table's ARX slots, `arx_run.comp`), so they need not cross
+    /// the bus.
+    pub fn upload(client: &GpuClient, words: &[u64], zero: &[(usize, usize)]) -> Result<Self, Error> {
+        let mut gaps = Vec::with_capacity(zero.len() + 1);
+        let mut at = 0usize;
+        for &(z, len) in zero {
+            if z < at || z + len > words.len() {
+                return Err(Error::Shape(format!("zero ranges of a resident table: ({z}, {len}) after word {at} of {}", words.len())));
+            }
+            debug_assert!(words[z..z + len].iter().all(|&w| w == 0), "a zero range of a resident table holds words");
+            gaps.push((at, z - at));
+            at = z + len;
+        }
+        gaps.push((at, words.len() - at));
+        let (lent, zero) = (Lent::new(words), zero.to_vec());
         let id = client.call(false, move |s| -> Result<u64, Error> {
             // SAFETY: the lender blocks in `call` until this job has finished.
             let words = unsafe { lent.get() };
             let buf = s.dev.buffer((words.len().max(1) * 8) as u64)?;
-            s.dev.run_with(&[crate::Step::Upload(&buf, crate::words_as_bytes(words))], |_| ())?;
+            let mut steps: Vec<crate::Step<'_>> = gaps
+                .iter()
+                .filter(|g| g.1 > 0)
+                .map(|&(at, len)| crate::Step::UploadAt(&buf, (at * 8) as u64, crate::words_as_bytes(&words[at..at + len])))
+                .collect();
+            steps.extend(zero.iter().filter(|z| z.1 > 0).map(|&(at, len)| crate::Step::ZeroAt(&buf, (at * 8) as u64, (len * 8) as u64)));
+            s.dev.run_with(&steps, |_| ())?;
             let id = s.id();
             s.tables.insert(id, Rc::new(buf));
             Ok(id)

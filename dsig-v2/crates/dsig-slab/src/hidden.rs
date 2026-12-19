@@ -529,6 +529,65 @@ impl<'a, E: ChallengeField> Tx<'a, E> {
     }
 }
 
+/// The device continuation of a channel ([`crate::quad::RoundStart`]): the device's rounds are
+/// `GF(2^320)` rounds, so a channel over another field has none.
+impl<E: ChallengeField> Tx<'_, E> {
+    /// How a device continues this channel for `rounds` rounds of [`Self::send_pair`] then
+    /// [`Self::draw_challenge`] ([`crate::quad::RoundStart`]): the transcript's duplex words and the
+    /// next `2 rounds` pads (none on the transparent channel). `None` where only the host can run
+    /// them: an EVM transcript, a channel that ran short or has fewer pads left, an explaining one.
+    pub fn round_start(&self, rounds: usize) -> Option<crate::quad::RoundStart> {
+        if !is_320::<E>() {
+            return None;
+        }
+        let duplex = self.t.device_duplex()?;
+        if self.short {
+            return None;
+        }
+        let pads = match &self.pads {
+            Pads::Plain => Vec::new(),
+            Pads::Committed(pads) => as_320(pads.get(self.next..self.next.checked_add(2 * rounds)?)?)?.to_vec(),
+            #[cfg(test)]
+            Pads::Recording { pads, .. } => as_320(pads.get(self.next..self.next.checked_add(2 * rounds)?)?)?.to_vec(),
+            #[cfg(any(test, feature = "hiding-check"))]
+            Pads::Explained { .. } => return None,
+        };
+        Some(crate::quad::RoundStart::Duplex { duplex, pads })
+    }
+}
+
+/// Whether the challenge field `E` is `GF(2^320)`, the field of the device's sessions
+/// (`crate::gpu`) and of [`crate::quad::RoundStart`]. The provers are written over `E`; where one
+/// hands values to the device it asks this, a test each instance decides when it is compiled, so a
+/// `GF(2^320)` prover keeps its device paths and a prover over another field runs every round on
+/// the host. [`as_320`], [`to_320`] and [`from_320`] hand the values over unchanged.
+pub(crate) fn is_320<E: ChallengeField>() -> bool {
+    core::any::TypeId::of::<E>() == core::any::TypeId::of::<BinExt>()
+}
+
+/// `x` as `GF(2^320)` elements when `E` is `BinExt` ([`is_320`]).
+pub(crate) fn as_320<E: ChallengeField>(x: &[E]) -> Option<&[BinExt]> {
+    // SAFETY: `E` and `BinExt` are the same type, so the slice is a `BinExt` slice of its length.
+    is_320::<E>().then(|| unsafe { core::slice::from_raw_parts(x.as_ptr().cast::<BinExt>(), x.len()) })
+}
+
+/// `x` as a `GF(2^320)` element when `E` is `BinExt` ([`is_320`]).
+#[cfg_attr(not(feature = "vulkan"), allow(dead_code))]
+pub(crate) fn to_320<E: ChallengeField>(x: E) -> Option<BinExt> {
+    (&x as &dyn core::any::Any).downcast_ref::<BinExt>().copied()
+}
+
+/// A value the device computed, at the prover's field `E`. The device is only reached when `E` is
+/// `BinExt` ([`is_320`]), so this is `x` itself.
+#[cfg_attr(not(feature = "vulkan"), allow(dead_code))]
+pub(crate) fn from_320<T: 'static, U: 'static>(x: T) -> U {
+    let mut slot = Some(x);
+    (&mut slot as &mut dyn core::any::Any)
+        .downcast_mut::<Option<U>>()
+        .and_then(Option::take)
+        .expect("device values exist only at GF(2^320), the field the device runs")
+}
+
 mod payload_seal {
     pub trait Sealed {}
 }
