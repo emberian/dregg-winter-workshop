@@ -255,11 +255,11 @@ theorem foldl_range_trunc {α : Type} (f : α → Nat → α) (acc : α) (k : Na
       exact foldl_range_trunc f acc k n (by omega) fun i h1 h2 => h i h1 (by omega)
 
 omit [Permutation] in
-theorem zipIdx_foldl {α : Type} (f : α → GF2_64 × Nat → α) : ∀ (tw : List GF2_64) (k : Nat) (acc : α),
-    (tw.zipIdx k).foldl f acc = (List.range' k tw.length).foldl (fun acc i => f acc (tw.getD (i - k) zero, i)) acc
+theorem zipIdx_foldl {α β : Type} (d : β) (f : α → β × Nat → α) : ∀ (tw : List β) (k : Nat) (acc : α),
+    (tw.zipIdx k).foldl f acc = (List.range' k tw.length).foldl (fun acc i => f acc (tw.getD (i - k) d, i)) acc
   | [], _, _ => rfl
   | a :: tw, k, acc => by
-    rw [List.zipIdx_cons, List.foldl_cons, zipIdx_foldl f tw (k + 1), List.length_cons, List.range'_succ,
+    rw [List.zipIdx_cons, List.foldl_cons, zipIdx_foldl d f tw (k + 1), List.length_cons, List.range'_succ,
       List.foldl_cons, Nat.sub_self]
     apply foldl_congr'
     intro i hi b
@@ -324,7 +324,7 @@ theorem twiddleC_model (t0 : Tok) (d : Nat) (hd : d < 2 ^ 20) (L : List (GF2_64 
       intro i n acc; rw [xorBitsM]; rfl
     show xorBitsM t0.ws (UInt64.ofNat (pre.length + step * (d + 1)) + 1) j 0 _ _ = _
     rw [acc_loop (fun i n acc => xorBitsM t0.ws (UInt64.ofNat (pre.length + step * (d + 1)) + 1) j i n acc) _ hF (min d 64) 0
-      (gw o) (by simp; omega), UInt64.toNat_zero, ← List.range_eq_range', zipIdx_foldl, ← List.range_eq_range']
+      (gw o) (by simp; omega), UInt64.toNat_zero, ← List.range_eq_range', zipIdx_foldl zero, ← List.range_eq_range']
     -- both sides over `range (min tw.length 64)`
     let stepM : GF2_64 → Nat → GF2_64 := fun acc i => if j.toNat.testBit i then add acc (tw.getD i zero) else acc
     have hjl : j.toNat < 2 ^ 64 := UInt64.toNat_lt j
