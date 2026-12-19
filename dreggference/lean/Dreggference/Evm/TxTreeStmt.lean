@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
-import Dreggference.Evm.CallTreeAcc
+import Dreggference.Evm.CallTreeGas
 import Dreggference.Evm.TxEnvelope
 import Dreggference.Evm.TxAuth
 
@@ -26,7 +26,7 @@ that the touched-account sweep would change; reverted with its gas left; or halt
 the refund capped by the fork's quotient and the gas used at least the call data floor
 (`settleTransactionGas`), and the touched-account sweep. The one-frame case is
 `TxCallStmt.callStmt` (a frame circuit's `FrameRuns`); a call tree's root statement is
-`KeyTree`'s through `CallTreeAcc.keyTree_acc_run`.
+`KeyTree`'s through `CallTreeGas.keyTree_acc_run`.
 -/
 
 namespace Dreggference.Evm.TxTreeStmt
@@ -677,6 +677,20 @@ def noCodeStmt {block : BlockContext} {tx : Jaune.Transaction} (snd t : Address)
 
 /-! ## A call tree as the top-level frame -/
 
+/-- **The transaction's accessed sets when its top-level frame starts** (EIP-2929, EIP-2930), as a
+warm view: the access list's addresses and the coinbase from Shanghai, the fork's precompiles, the
+sender and the target (`TxEnvelope.warmAddresses`), and the access list's storage keys
+(`TxEnvelope.warmKeys`). A function of the block, the transaction and its sender. -/
+def txWarm (block : BlockContext) (a : Transaction.Admitted) (tx : Jaune.Transaction) (t : Address) :
+    Key → Bool
+  | .acct x => decide (x ∈ warmAddresses block a tx t)
+  | .slot x k => decide ((x, k) ∈ warmKeys tx)
+
+/-- The top-level frame starts with the transaction's accessed sets. -/
+theorem warmOf_entryState (block : BlockContext) (st : State) (a : Transaction.Admitted)
+    (tx : Jaune.Transaction) (t : Address) : warmOf (entryState block st a tx t).substate = txWarm block a tx t := by
+  funext x; cases x <;> rfl
+
 /-- The transaction's ending words are the root frame's published ending: the same kind, and for a
 finish or a revert the same gas left (and for a finish the same refund counter). A check on
 published words. -/
@@ -696,33 +710,37 @@ def RootEnd.Rest : RootEnd → Res → Prop
 
 /-- **A call tree of accepted keys is the transaction's top-level frame.** For every state the
 transaction is admitted on whose target has the code, the root frame is `⟨0, context, entryState⟩`;
-if on each such state on whose entry view the accesses `evs` replay, the tree's frames are linked
-with their gas words, its accesses are `evs`, and a finished result has the published logs and no
-self-destruct (`hdet`), then `RootRuns` holds: the frame's run is
-the composed result (`CallTreeAcc.keyTree_acc_run`), it ends as the root's published ending says
-(its kind, gas left and refund, from each frame's meter: `FrameGas.Meters`, `meter_runWith`), and a
-finished run leaves the view `evs` replays to.
+if the accesses `evs` replay on the transaction's initial accessed sets (`hw`, warmth), and on each
+such state on whose entry view `evs` replay the tree's frames are linked with their gas rows and
+residual gas words, its accesses are `evs`, and a finished result has the published logs and no
+self-destruct (`hdet`), then `RootRuns` holds: the frame's run is the composed result
+(`CallTreeGas.keyTree_acc_run`), it ends as the root's published ending says (its kind, gas left
+and refund, from each frame's meter: `FrameGas.Meters`, `meter_runWith`, whose gas-word match the
+replay gives, `Tree.acc_gas`), and a finished run leaves the view `evs` replays to.
 
 Who discharges the hypotheses: `hp`, `hts`, the fork (EIP-2929 access, one gas dimension, no
-touched-account sweep: every fork from Paris on); `hacc`, the
-verification of each frame's proof against its key; `hend`, the transaction's ending words against
-the root frame's published ending (a check on published words); `hdet` is the call tree's frame
+touched-account sweep: every fork from Paris on); `hacc`, the verification of each frame's proof
+against its key; `hend`, the transaction's ending words against the root frame's published ending
+(a check on published words); `hw`, the block's read/write table: the warmth the touches of `evs`
+publish replays from the transaction's accessed sets (`txWarm`, computed from the access list, the
+fork's precompiles, the coinbase, the sender and the target); `hdet` is the call tree's frame
 condition: on every admitted state on which the published accesses replay, the links
 (`KeyTree.Linked`: guards, the observed words' table and code links, the call records; per frame
-its gas rows, `FrameGas.Meters`, and its gas words' match with the run, `Tree.GasMatch`), the
-accesses (`KeyTree.acc` is `evs`) and `RootEnd.Rest` of the composed result. The recorded run of a
-transaction is an instance on its own pre-state; the theorem that discharges it on every such state
-is not built. What it still needs: the frames' accesses and links described by their published
-words alone (children by call index, a child's context from its caller's call record), so that
-`KeyTree.acc` and `KeyTree.Linked` are the same on every state on which the accesses replay; the
-walk that derives `Tree.GasMatch`'s warmth, current-word and cold-bit clauses from the warm replay
-of the accesses (`Acc.touch`, `Acc.wsteps`, with Jaune's accessed sets as `SymWarm` states them);
-and `RootEnd.Rest` from the frames' published logs and their metered trees (no `SELFDESTRUCT`
-runs). -/
+its gas rows, `FrameGas.Meters`, and the gas words the replay does not settle,
+`CallTreeGas.Tree.GasRest`: the original word of every stored slot, the callees' emptiness and
+delegation, the calls' entry failures and child endings), the accesses (`KeyTree.acc` is `evs`) and
+`RootEnd.Rest` of the composed result. The recorded run of a transaction is an instance on its own
+pre-state; the theorem that discharges it on every such state is not built. What it still needs:
+the frames' accesses and links described by their published words alone (gas control on the gauge,
+children by call index, a child's context from its caller's call record, the callees' account words
+from the table), so that `KeyTree.acc` and `KeyTree.Linked` are the same on every state on which
+the accesses replay; and `RootEnd.Rest` from the frames' published logs and their metered trees (no
+`SELFDESTRUCT` runs). -/
 theorem keyTree_rootRuns {block : BlockContext} {tx : Jaune.Transaction} {t : Address} {code : ByteArray}
     {A : Transaction.Admitted → Prop} {evs : List Acc} {o : RootEnd} (hp : Priced block.rules)
     (hts : block.rules.settlement.touchedSweep = false)
     (T : KeyTree) (hacc : T.Accepted) (hend : o.OfEnd T.gw.fend)
+    (hw : ∀ a, A a → ∃ w', Acc.wsteps (txWarm block a tx t) evs = some w')
     (hdet : ∀ (st : State) (bout : BlockOutput) (index : Nat) (a : Transaction.Admitted), ¬ Collision →
       Transaction.admit block st bout tx index = .ok a → A a → st.getCode t = code →
       ∀ g, Acc.steps (view (entryState block st a tx t).world.state) evs = some g →
@@ -734,7 +752,9 @@ theorem keyTree_rootRuns {block : BlockContext} {tx : Jaune.Transaction} {t : Ad
   intro st bout index a g hc hadm hA hcode hs
   rw [arunning_nil] at hcode
   obtain ⟨hl, ha, hrest⟩ := hdet st bout index a hc hadm hA hcode g hs
-  obtain ⟨r, hr, hrun, hv, hfe⟩ := keyTree_acc_run hc T hacc _ hp hl ha hs
+  obtain ⟨w', hw'⟩ := hw a hA
+  rw [← warmOf_entryState block st] at hw'
+  obtain ⟨r, hr, hrun, hv, hfe⟩ := keyTree_acc_run hc T hacc _ hp hl ha hs hw'
   have hok := hrest r hr
   generalize T.gw.fend = fe at hend hfe
   cases o with
@@ -753,7 +773,7 @@ theorem keyTree_rootRuns {block : BlockContext} {tx : Jaune.Transaction} {t : Ad
           simp only [Res.of, Res.finished.injEq] at hrun
           obtain ⟨rfl, rfl⟩ := hrun
           rw [← arunning_nil] at hf
-          exact ⟨out', e, hf, hv _ (strip e) rfl, hgl, hrf'.trans hrf.symm, hL, hsd,
+          exact ⟨out', e, hf, (hv _ (strip e) rfl).1, hgl, hrf'.trans hrf.symm, hL, hsd,
             fun h => by rw [hts] at h; cases h⟩
         | reverted _ _ => cases hrun
         | halted _ _ => cases hrun
@@ -792,8 +812,9 @@ theorem keyTree_rootRuns {block : BlockContext} {tx : Jaune.Transaction} {t : Ad
     | reverted _ => exact hend.elim
 
 /-- **A transaction whose code runs as a call tree inhabits `TxStmt`**: `rootStmt` of the call
-tree's `RootRuns` (`keyTree_rootRuns`). Who discharges the hypotheses: as in `rootStmt` and
-`keyTree_rootRuns`; `hp`, `hts`, the fork. -/
+tree's `RootRuns` (`keyTree_rootRuns`), with the admission `A` and the sender `snd`. Who discharges
+the hypotheses: as in `rootStmt` and `keyTree_rootRuns`; `hp`, `hts`, the fork; `hw`, the table's
+warmth: `evs` replays from the accessed sets of the transaction sent by `snd` (`txWarm`). -/
 def treeStmt {block : BlockContext} {tx : Jaune.Transaction} (snd t : Address)
     (code : ByteArray) (m : OutW) (p : Nat) (S T Sf Cf : AcctW) (evs : List Acc) (o : RootEnd)
     (A : Transaction.Admitted → Prop) (reads writes : List (Key × Val)) (D' : Bytes) (K : KeyTree)
@@ -805,6 +826,7 @@ def treeStmt {block : BlockContext} {tx : Jaune.Transaction} (snd t : Address)
       acctW (st.get snd) = S → ∃ a, Transaction.admit block st bout tx m.txs = .ok a ∧
         a.sender = snd ∧ a.effectiveGasPrice = p ∧ A a)
     (hacc : K.Accepted) (hend : o.OfEnd K.gw.fend)
+    (hw : ∀ a : Transaction.Admitted, a.sender = snd → ∃ w', Acc.wsteps (txWarm block a tx t) evs = some w')
     (hdet : ∀ (st : State) (bout : BlockOutput) (index : Nat) (a : Transaction.Admitted), ¬ Collision →
       Transaction.admit block st bout tx index = .ok a → A a → st.getCode t = code →
       ∀ g, Acc.steps (view (entryState block st a tx t).world.state) evs = some g →
@@ -818,9 +840,12 @@ def treeStmt {block : BlockContext} {tx : Jaune.Transaction} (snd t : Address)
       (p - block.baseFeePerGas)).toU256 ≠ emptyW)
     (hdep : depOf o.logs m.deps = .ok D') :
     TxStmt X block tx m.txs :=
-  rootStmt snd t code m p S T Sf Cf evs o A reads writes D' hp.stateGas hto hauth hpre hne hdel hTc hadmit
-    (keyTree_rootRuns hp hts K hacc hend hdet) hnet hSf hCf hdep
+  rootStmt snd t code m p S T Sf Cf evs o (fun a => A a ∧ a.sender = snd) reads writes D' hp.stateGas hto hauth
+    hpre hne hdel hTc
+    (fun st bout hc hm hS => (hadmit st bout hc hm hS).elim fun a ⟨h1, h2, h3, h4⟩ => ⟨a, h1, h2, h3, h4, h2⟩)
+    (keyTree_rootRuns hp hts K hacc hend (fun a hA => hw a hA.2)
+      (fun st bout index a hc hadm hA => hdet st bout index a hc hadm hA.1)) hnet hSf hCf hdep
 
-#assert_std_axioms keyTree_rootRuns treeStmt
+#assert_std_axioms warmOf_entryState keyTree_rootRuns treeStmt
 
 end Dreggference.Evm.TxTreeStmt

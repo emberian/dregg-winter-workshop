@@ -20,9 +20,10 @@ an `SSTORE`'s slot; the cold bit of an observed account; at a call, the delegati
 emptiness, whether it fails at entry, and the child's gas left and refund. The gauge's warm keys
 and storage after a call (`GasWords.warm`, `GasWords.cur`) and the original storage are compared
 with the state only at the keys the frame then reads, so every condition is a word of one key at
-one point of the transaction. Who discharges it: the read/write table (warmth and the storage words
-at the keys read) and the children's own statements (a child's gas left is its meter's, by
-induction over the call tree).
+one point of the transaction. Who discharges it: the replay of the frame's accesses, words and
+warmth (`CallTreeGas.Tree.acc_gas` derives every warmth, current-word and cold-bit clause from it,
+leaving `CallTreeGas.Tree.GasRest`), and the children's own statements (a child's gas left is its
+meter's, by induction over the call tree).
 -/
 
 namespace Dreggference.Evm.Sym
@@ -466,7 +467,8 @@ def Tree.GasMatch (sub : Frame → Option (Except Fault Frame.Result)) (env : En
       ∀ G', G.sstore env.ctx.block.rules orig (key.eval env) (val.eval env) = some G' →
         k.GasMatch sub env orig cend G' e'
   | .log topics data k, G, e =>
-    k.GasMatch sub env orig cend G (e.addLog ⟨env.ctx.recipient, topics.map (·.eval env), data.bytes env⟩)
+    env.ctx.isStatic = false →
+      k.GasMatch sub env orig cend G (e.addLog ⟨env.ctx.recipient, topics.map (·.eval env), data.bytes env⟩)
   | .branch c nz z, G, e =>
     if c.eval env = 0 then z.GasMatch sub env orig cend G e else nz.GasMatch sub env orig cend G e
   | .guard _ _ k, G, e => k.GasMatch sub env orig cend G e
@@ -475,7 +477,8 @@ def Tree.GasMatch (sub : Frame → Option (Except Fault Frame.Result)) (env : En
       expCosts (sz.eval env) (rs.map fun r => ((r.1.eval env).toNat, (r.2.eval env).toNat))
     c ≤ e.machine.gasLeft → k.GasMatch sub env orig cend { G with gas := G.gas - c } (setGas e (e.machine.gasLeft - c))
   | .logR topics h x l k, G, e =>
-    k.GasMatch sub env orig cend G (e.addLog ⟨env.ctx.recipient, topics.map (·.eval env), Mem.range env h x l⟩)
+    env.ctx.isStatic = false →
+      k.GasMatch sub env orig cend G (e.addLog ⟨env.ctx.recipient, topics.map (·.eval env), Mem.range env h x l⟩)
   | .eff op args out k, G, e =>
     (∀ i, out = [i] → (op = .balance ∨ op = .extcodehash ∨ op = .extcodesize) →
       env.gas.cold i = decide (((args.map (Expr.eval env)).headD 0).toAddress ∉ e.substate.accessedAddresses)) ∧
@@ -509,7 +512,7 @@ def Tree.GasMatch (sub : Frame → Option (Except Fault Frame.Result)) (env : En
 /-- **Each child the run reaches ends as published**, node by node along the run of `t` from `e`
 with children settled by `sub`: every spawned child's settled result is a result whose gas left and
 refund are `cend child` (`CallEnds`). Who discharges it: the children's own statements, along the
-run (`CallTreeAcc.Tree.acc_view`, from the children's accesses replaying). -/
+run (`CallTreeGas.Tree.acc_gas`, from the children's accesses replaying). -/
 def Tree.ChildEnds (sub : Frame → Option (Except Fault Frame.Result)) (env : Env) (cend : Frame → Nat × Int) :
     Tree → Frame.State → Prop
   | .charge n k, e => n ≤ e.machine.gasLeft → k.ChildEnds sub env cend (setGas e (e.machine.gasLeft - n))
@@ -834,9 +837,10 @@ counter the meter gives from `G`. `G`'s warm keys and storage and `orig` need ag
 only at the keys the run's `SLOAD` and `SSTORE` instructions read (`Tree.GasMatch`). Who discharges
 the hypotheses: `hp`, the block's fork; `hmt`, the receiver, evaluating `Tree.metered` on the tree;
 `hg`, `hr`, the frame's entry (its gas given, its refund counter); `hm`, the read/write table (cold
-bits, current and original words) and the call records (a call's `cgas`, `cref` against its
+bits, current and original words; `CallTreeGas.Tree.acc_gas` derives it from the replay of the
+frame's accesses and `Tree.GasRest`) and the call records (a call's `cgas`, `cref` against its
 child's published ending); `hce`, the children's own statements along the run
-(`CallTreeAcc.Tree.acc_view`). -/
+(`CallTreeGas.Tree.acc_gas`). -/
 theorem Tree.meter_runWith (sub : Frame → Option (Except Fault Frame.Result)) (env : Env)
     (hp : Priced env.ctx.block.rules) (orig : U256 → U256) (cend : Frame → Nat × Int) :
     ∀ (t : Tree) (G : Gauge) (e : Frame.State), t.metered = true → G.gas = e.machine.gasLeft →
@@ -928,7 +932,7 @@ theorem Tree.meter_runWith (sub : Frame → Option (Except Fault Frame.Result)) 
     | true => simp only [ite_true]; exact MeterOk.halted _
     | false =>
       simp only [Bool.false_eq_true, ite_false]
-      exact ih _ _ hmt hg hr hm (hce hs)
+      exact ih _ _ hmt hg hr (hm hs) (hce hs)
   | logR ts h x l k ih =>
     intro G e hmt hg hr hm hce
     simp only [Tree.metered] at hmt
@@ -937,7 +941,7 @@ theorem Tree.meter_runWith (sub : Frame → Option (Except Fault Frame.Result)) 
     | true => simp only [ite_true]; exact MeterOk.halted _
     | false =>
       simp only [Bool.false_eq_true, ite_false]
-      exact ih _ _ hmt hg hr hm (hce hs)
+      exact ih _ _ hmt hg hr (hm hs) (hce hs)
   | branch c nz z ihnz ihz =>
     intro G e hmt hg hr hm hce
     simp only [Tree.metered, Bool.and_eq_true] at hmt
