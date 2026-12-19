@@ -19,22 +19,6 @@ private theorem eqOfAnd₃ {α β γ : Type} [BEq α] [BEq β] [BEq γ]
   obtain ⟨hb, hc⟩ := splitAnd hbc
   exact ⟨beq_iff_eq.mp ha, beq_iff_eq.mp hb, beq_iff_eq.mp hc⟩
 
-theorem otName_beq (a b : OTName) : (a == b) = (a.comps == b.comps) :=
-  rfl
-
-instance : LawfulBEq OTName where
-  rfl {a} := by
-    rw [otName_beq]
-    exact BEq.rfl
-  eq_of_beq {a b} h := by
-    have hc : a.comps = b.comps := by
-      rw [otName_beq] at h
-      exact beq_iff_eq.mp h
-    cases a
-    cases b
-    cases hc
-    rfl
-
 instance : LawfulBEq TyProvKey where
   rfl {a} := by
     cases a

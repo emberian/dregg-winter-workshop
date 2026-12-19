@@ -21,6 +21,22 @@ structure OTName where
   comps : List String
   deriving DecidableEq, Repr, BEq, Hashable
 
+theorem otName_beq (a b : OTName) : (a == b) = (a.comps == b.comps) :=
+  rfl
+
+instance : LawfulBEq OTName where
+  rfl {a} := by
+    rw [otName_beq]
+    exact BEq.rfl
+  eq_of_beq {a b} h := by
+    have hc : a.comps = b.comps := by
+      rw [otName_beq] at h
+      exact beq_iff_eq.mp h
+    cases a
+    cases b
+    cases hc
+    rfl
+
 def OTName.pp (n : OTName) : String :=
   match n.comps with
   | [] => "<global>"
@@ -101,6 +117,153 @@ mutual
     | app (f a : Term) (ty : HolType)
     | abs (bty : HolType) (body : Term) (ty : HolType)
 end
+
+/-! ## Structural equality
+
+The deriving handler does not take this nested mutual block, so equality is a Boolean function
+with its correctness lemmas, and `DecidableEq HolType` is built from `tyBeq_iff`. -/
+
+mutual
+def tyBeq : HolType → HolType → Bool
+  | .mk i k, .mk i' k' => i == i' && tyKindBeq k k'
+def tyKindBeq : TyKind → TyKind → Bool
+  | .var n, .var n' => n == n'
+  | .op n p as, .op n' p' as' => n == n' && tyProvBeq p p' && tyListBeq as as'
+  | _, _ => false
+def tyProvBeq : TyProv → TyProv → Bool
+  | .undef, .undef => true
+  | .def pr vs, .def pr' vs' => tmBeq pr pr' && vs == vs'
+  | _, _ => false
+def tyListBeq : List HolType → List HolType → Bool
+  | [], [] => true
+  | t :: ts, t' :: ts' => tyBeq t t' && tyListBeq ts ts'
+  | _, _ => false
+def cProvBeq : CProv → CProv → Bool
+  | .undef, .undef => true
+  | .def r, .def r' => tmBeq r r'
+  | .abs n p, .abs n' p' => n == n' && tyProvBeq p p'
+  | .rep n p, .rep n' p' => n == n' && tyProvBeq p p'
+  | _, _ => false
+def tmBeq : Term → Term → Bool
+  | .mk i k, .mk i' k' => i == i' && kindBeq k k'
+def kindBeq : TKind → TKind → Bool
+  | .const n p ty, .const n' p' ty' => n == n' && cProvBeq p p' && tyBeq ty ty'
+  | .fvar n ty, .fvar n' ty' => n == n' && tyBeq ty ty'
+  | .bvar i ty, .bvar i' ty' => i == i' && tyBeq ty ty'
+  | .app f a ty, .app f' a' ty' => tmBeq f f' && tmBeq a a' && tyBeq ty ty'
+  | .abs b x ty, .abs b' x' ty' => tyBeq b b' && tmBeq x x' && tyBeq ty ty'
+  | _, _ => false
+end
+
+mutual
+theorem tyBeq_eq : (a b : HolType) → tyBeq a b = true → a = b
+  | .mk i k, .mk i' k', h => by
+    simp only [tyBeq, Bool.and_eq_true, beq_iff_eq] at h
+    rw [h.1, tyKindBeq_eq k k' h.2]
+theorem tyKindBeq_eq : (a b : TyKind) → tyKindBeq a b = true → a = b
+  | .var n, .var n', h => by
+    simp only [tyKindBeq, beq_iff_eq] at h
+    rw [h]
+  | .op n p as, .op n' p' as', h => by
+    simp only [tyKindBeq, Bool.and_eq_true, beq_iff_eq] at h
+    rw [h.1.1, tyProvBeq_eq p p' h.1.2, tyListBeq_eq as as' h.2]
+  | .var _, .op _ _ _, h => by simp [tyKindBeq] at h
+  | .op _ _ _, .var _, h => by simp [tyKindBeq] at h
+theorem tyProvBeq_eq : (a b : TyProv) → tyProvBeq a b = true → a = b
+  | .undef, .undef, _ => rfl
+  | .def pr vs, .def pr' vs', h => by
+    simp only [tyProvBeq, Bool.and_eq_true, beq_iff_eq] at h
+    rw [tmBeq_eq pr pr' h.1, h.2]
+  | .undef, .def _ _, h => by simp [tyProvBeq] at h
+  | .def _ _, .undef, h => by simp [tyProvBeq] at h
+theorem tyListBeq_eq : (a b : List HolType) → tyListBeq a b = true → a = b
+  | [], [], _ => rfl
+  | t :: ts, t' :: ts', h => by
+    simp only [tyListBeq, Bool.and_eq_true] at h
+    rw [tyBeq_eq t t' h.1, tyListBeq_eq ts ts' h.2]
+  | [], _ :: _, h => by simp [tyListBeq] at h
+  | _ :: _, [], h => by simp [tyListBeq] at h
+theorem cProvBeq_eq : (a b : CProv) → cProvBeq a b = true → a = b
+  | .undef, .undef, _ => rfl
+  | .def r, .def r', h => by
+    simp only [cProvBeq] at h
+    rw [tmBeq_eq r r' h]
+  | .abs n p, .abs n' p', h => by
+    simp only [cProvBeq, Bool.and_eq_true, beq_iff_eq] at h
+    rw [h.1, tyProvBeq_eq p p' h.2]
+  | .rep n p, .rep n' p', h => by
+    simp only [cProvBeq, Bool.and_eq_true, beq_iff_eq] at h
+    rw [h.1, tyProvBeq_eq p p' h.2]
+  | .undef, .def _, h | .undef, .abs _ _, h | .undef, .rep _ _, h
+  | .def _, .undef, h | .def _, .abs _ _, h | .def _, .rep _ _, h
+  | .abs _ _, .undef, h | .abs _ _, .def _, h | .abs _ _, .rep _ _, h
+  | .rep _ _, .undef, h | .rep _ _, .def _, h | .rep _ _, .abs _ _, h => by
+    simp [cProvBeq] at h
+theorem tmBeq_eq : (a b : Term) → tmBeq a b = true → a = b
+  | .mk i k, .mk i' k', h => by
+    simp only [tmBeq, Bool.and_eq_true, beq_iff_eq] at h
+    rw [h.1, kindBeq_eq k k' h.2]
+theorem kindBeq_eq : (a b : TKind) → kindBeq a b = true → a = b
+  | .const n p ty, .const n' p' ty', h => by
+    simp only [kindBeq, Bool.and_eq_true, beq_iff_eq] at h
+    rw [h.1.1, cProvBeq_eq p p' h.1.2, tyBeq_eq ty ty' h.2]
+  | .fvar n ty, .fvar n' ty', h => by
+    simp only [kindBeq, Bool.and_eq_true, beq_iff_eq] at h
+    rw [h.1, tyBeq_eq ty ty' h.2]
+  | .bvar i ty, .bvar i' ty', h => by
+    simp only [kindBeq, Bool.and_eq_true, beq_iff_eq] at h
+    rw [h.1, tyBeq_eq ty ty' h.2]
+  | .app f a ty, .app f' a' ty', h => by
+    simp only [kindBeq, Bool.and_eq_true] at h
+    rw [tmBeq_eq f f' h.1.1, tmBeq_eq a a' h.1.2, tyBeq_eq ty ty' h.2]
+  | .abs b x ty, .abs b' x' ty', h => by
+    simp only [kindBeq, Bool.and_eq_true] at h
+    rw [tyBeq_eq b b' h.1.1, tmBeq_eq x x' h.1.2, tyBeq_eq ty ty' h.2]
+  | .const .., .fvar .., h | .const .., .bvar .., h | .const .., .app .., h
+  | .const .., .abs .., h | .fvar .., .const .., h | .fvar .., .bvar .., h
+  | .fvar .., .app .., h | .fvar .., .abs .., h | .bvar .., .const .., h
+  | .bvar .., .fvar .., h | .bvar .., .app .., h | .bvar .., .abs .., h
+  | .app .., .const .., h | .app .., .fvar .., h | .app .., .bvar .., h
+  | .app .., .abs .., h | .abs .., .const .., h | .abs .., .fvar .., h
+  | .abs .., .bvar .., h | .abs .., .app .., h => by simp [kindBeq] at h
+end
+
+mutual
+theorem tyBeq_refl : (a : HolType) → tyBeq a a = true
+  | .mk i k => by simp only [tyBeq, beq_self_eq_true, tyKindBeq_refl k, Bool.and_self]
+theorem tyKindBeq_refl : (a : TyKind) → tyKindBeq a a = true
+  | .var n => by simp only [tyKindBeq, beq_self_eq_true]
+  | .op n p as => by
+    simp only [tyKindBeq, beq_self_eq_true, tyProvBeq_refl p, tyListBeq_refl as, Bool.and_self]
+theorem tyProvBeq_refl : (a : TyProv) → tyProvBeq a a = true
+  | .undef => by simp only [tyProvBeq]
+  | .def pr vs => by simp only [tyProvBeq, tmBeq_refl pr, beq_self_eq_true, Bool.and_self]
+theorem tyListBeq_refl : (a : List HolType) → tyListBeq a a = true
+  | [] => by simp only [tyListBeq]
+  | t :: ts => by simp only [tyListBeq, tyBeq_refl t, tyListBeq_refl ts, Bool.and_self]
+theorem cProvBeq_refl : (a : CProv) → cProvBeq a a = true
+  | .undef => by simp only [cProvBeq]
+  | .def r => by simp only [cProvBeq, tmBeq_refl r]
+  | .abs n p => by simp only [cProvBeq, beq_self_eq_true, tyProvBeq_refl p, Bool.and_self]
+  | .rep n p => by simp only [cProvBeq, beq_self_eq_true, tyProvBeq_refl p, Bool.and_self]
+theorem tmBeq_refl : (a : Term) → tmBeq a a = true
+  | .mk i k => by simp only [tmBeq, beq_self_eq_true, kindBeq_refl k, Bool.and_self]
+theorem kindBeq_refl : (a : TKind) → kindBeq a a = true
+  | .const n p ty => by
+    simp only [kindBeq, beq_self_eq_true, cProvBeq_refl p, tyBeq_refl ty, Bool.and_self]
+  | .fvar n ty => by simp only [kindBeq, beq_self_eq_true, tyBeq_refl ty, Bool.and_self]
+  | .bvar i ty => by simp only [kindBeq, beq_self_eq_true, tyBeq_refl ty, Bool.and_self]
+  | .app f a ty => by simp only [kindBeq, tmBeq_refl f, tmBeq_refl a, tyBeq_refl ty, Bool.and_self]
+  | .abs b x ty => by simp only [kindBeq, tyBeq_refl b, tmBeq_refl x, tyBeq_refl ty, Bool.and_self]
+end
+
+theorem tmBeq_iff {a b : Term} : tmBeq a b = true ↔ a = b :=
+  ⟨tmBeq_eq a b, fun h => h ▸ tmBeq_refl a⟩
+
+theorem tyBeq_iff {a b : HolType} : tyBeq a b = true ↔ a = b :=
+  ⟨tyBeq_eq a b, fun h => h ▸ tyBeq_refl a⟩
+
+instance : DecidableEq HolType := fun _ _ => decidable_of_iff _ tyBeq_iff
 
 def HolType.id : HolType → Nat
   | .mk i _ => i

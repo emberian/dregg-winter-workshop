@@ -45,8 +45,6 @@ open PanZk.ZkLean.SemVmBookSound
 open PanZk.Zkvm.SemVmRefine
 open PanZk.Zkvm.SemBookWP (Heap)
 
-noncomputable section
-
 set_option autoImplicit false
 
 /-! ## 1. `HolToLean` Symbol Mapping & Syntactic Translation into `PanZk.ZkLean.Expr` -/
@@ -109,10 +107,7 @@ where
     holTyToLean M (arrowAt i a b) = .forallE (holTyToLean M a) (holTyToLean M b) := by
   simp [arrowAt, arrowName, holTyToLean]
 
-open Classical in
-/-- Extract `α` when `ty` has the exact HOL equality type shape `α → α → bool`. The test `α = α'`
-is decided classically (`HolType` has no decision procedure for equality in the tree), so this and
-the translations through it are not compiled. -/
+/-- Extract `α` when `ty` has the exact HOL equality type shape `α → α → bool`. -/
 def extractEqDom? : HolType → Option HolType
   | .mk _ (.op n1 .undef [α, .mk _ (.op n2 .undef [α', .mk _ (.op nb .undef [])])]) =>
     if n1 = arrowName ∧ n2 = arrowName ∧ nb = boolName ∧ α = α' then some α else none
@@ -667,8 +662,6 @@ theorem zkHol_to_zkLean_bus_bridge_sound
         rw [← hPayEq]
         exact hReflectBridge hDeriv
       exact ⟨hDeriv, hModels, hPayEq.symm, hLeanStep hHypInh⟩
-
-end
 
 end PanZk.ZkHol.HolToLeanBridge
 

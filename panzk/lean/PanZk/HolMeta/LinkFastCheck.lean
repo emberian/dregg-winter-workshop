@@ -22,43 +22,6 @@ namespace PanZk.HolMeta
 open PanZk.OpenTheory
 open Std
 
-/-! ## Structural equality is reflexive -/
-
-mutual
-theorem tyBeq_refl : (a : HolType) → tyBeq a a = true
-  | .mk i k => by simp only [tyBeq, beq_self_eq_true, tyKindBeq_refl k, Bool.and_self]
-theorem tyKindBeq_refl : (a : TyKind) → tyKindBeq a a = true
-  | .var n => by simp only [tyKindBeq, beq_self_eq_true]
-  | .op n p as => by
-    simp only [tyKindBeq, beq_self_eq_true, tyProvBeq_refl p, tyListBeq_refl as, Bool.and_self]
-theorem tyProvBeq_refl : (a : TyProv) → tyProvBeq a a = true
-  | .undef => by simp only [tyProvBeq]
-  | .def pr vs => by simp only [tyProvBeq, tmBeq_refl pr, beq_self_eq_true, Bool.and_self]
-theorem tyListBeq_refl : (a : List HolType) → tyListBeq a a = true
-  | [] => by simp only [tyListBeq]
-  | t :: ts => by simp only [tyListBeq, tyBeq_refl t, tyListBeq_refl ts, Bool.and_self]
-theorem cProvBeq_refl : (a : CProv) → cProvBeq a a = true
-  | .undef => by simp only [cProvBeq]
-  | .def r => by simp only [cProvBeq, tmBeq_refl r]
-  | .abs n p => by simp only [cProvBeq, beq_self_eq_true, tyProvBeq_refl p, Bool.and_self]
-  | .rep n p => by simp only [cProvBeq, beq_self_eq_true, tyProvBeq_refl p, Bool.and_self]
-theorem tmBeq_refl : (a : Term) → tmBeq a a = true
-  | .mk i k => by simp only [tmBeq, beq_self_eq_true, kindBeq_refl k, Bool.and_self]
-theorem kindBeq_refl : (a : TKind) → kindBeq a a = true
-  | .const n p ty => by
-    simp only [kindBeq, beq_self_eq_true, cProvBeq_refl p, tyBeq_refl ty, Bool.and_self]
-  | .fvar n ty => by simp only [kindBeq, beq_self_eq_true, tyBeq_refl ty, Bool.and_self]
-  | .bvar i ty => by simp only [kindBeq, beq_self_eq_true, tyBeq_refl ty, Bool.and_self]
-  | .app f a ty => by simp only [kindBeq, tmBeq_refl f, tmBeq_refl a, tyBeq_refl ty, Bool.and_self]
-  | .abs b x ty => by simp only [kindBeq, tyBeq_refl b, tmBeq_refl x, tyBeq_refl ty, Bool.and_self]
-end
-
-theorem tmBeq_iff {a b : Term} : tmBeq a b = true ↔ a = b :=
-  ⟨tmBeq_eq a b, fun h => h ▸ tmBeq_refl a⟩
-
-theorem tyBeq_iff {a b : HolType} : tyBeq a b = true ↔ a = b :=
-  ⟨tyBeq_eq a b, fun h => h ▸ tyBeq_refl a⟩
-
 /-- In a well-formed store, interned terms have the same id exactly when
 they erase alike. -/
 theorem id_eq_iff {g : Store} (hg : StoreOk g) {a b : Term} (ha : tmImage g a)
