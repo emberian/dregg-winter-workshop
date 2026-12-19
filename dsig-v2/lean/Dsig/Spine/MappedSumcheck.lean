@@ -1,4 +1,5 @@
 import Dsig.Piop.TwistSumcheck
+import Dsig.Spine.IntMulSound
 import Dsig.Tactics.StdAxioms
 
 /-!
@@ -18,6 +19,10 @@ many listed challenges map into any list of `B` residues (`hfib`, `F * B.length`
   mapped by `φ` before the round polynomial is evaluated.
 * `sumcheck_flip_boundM`: the count, from `Dsig.Piop.Twist.sumcheck_round_agree_le` over an
   enumeration `enumQ` of `Q`.
+* `scRedM`, `scRedM_sound`: the sum-check of a sum of products of tables over `Q`
+  (`Dsig.Spine.IntMulSound.scRed` with mapped challenges) as a counted reduction over the drawn
+  challenges, `F * D i` flips per round, so `Dsig.Spine.IntMulSound.Red.comp` chains it with the
+  reductions over the challenge field.
 -/
 
 namespace Dsig.Spine.MappedSumcheck
@@ -135,6 +140,86 @@ theorem sumcheck_flip_boundM (enumQ : List Q) (henum : enumQ.Nodup) (hall : ∀ 
       simp only [scStepM, ite_eq_right hchk]
       exact decide_eq_false (fun h => by cases h)
 
+/-! ## The sum-check of a sum of products of tables, as a counted reduction -/
+
+open Dsig.Spine.IntMulSound
+
+/-- The sum-check over `Q` of `Σ_{y ∈ {0,1}^N} ts(y)` from the claim `c`, the round messages of
+step `k` (decoded from the drawn messages by `dec`), the round degrees `D`, each challenge read by
+`φ`: it ends in the claim `c'` on the terms at the mapped challenges. -/
+def scRedM {X : Type} (φ : C → Q) (dec : List C → List Q) (k N : Nat) (D : Nat → Nat) (ts : X → List (Term Q))
+    (ok : X → Bool) : Red C (X × Q) (X × List C × Q) where
+  N := N
+  deg := D
+  run P xc rs := (scRunM (fun pref => ⟨dec (P pref k)⟩) D φ [] xc.2 rs).map (fun c' => (xc.1, rs, c'))
+  live P xc pref := ok xc.1 && decide (scRunM (fun pref => ⟨dec (P pref k)⟩) D φ [] xc.2 pref
+    = some (cubeSum (foldTermsAll (ts xc.1) (pref.map φ)) (N - pref.length)))
+
+/-- The claim of the sum-check: `c` is the sum over the cube. -/
+def scInM {X : Type} (N : Nat) (ts : X → List (Term Q)) (ok : X → Bool) (xc : X × Q) : Bool :=
+  ok xc.1 && decide (xc.2 = cubeSum (ts xc.1) N)
+
+/-- The claim it ends in: `c'` is the summand at the mapped challenges. -/
+def scOutM {X : Type} (φ : C → Q) (N : Nat) (ts : X → List (Term Q)) (ok : X → Bool) (o : X × List C × Q) :
+    Bool :=
+  ok o.1 && decide (o.2.1.length = N) && decide (o.2.2 = evalMle (ts o.1) (o.2.1.map φ))
+
+/-- **The mapped sum-check is sound with `F * D i` flips** (its `deg` scaled by `F`), for drawn
+challenges of which at most `F * B.length` map into any list `B` of elements of `Q`. -/
+theorem scRedM_sound {X : Type} (enumQ : List Q) (henum : enumQ.Nodup) (hall : ∀ x : Q, x ∈ enumQ)
+    (φ : C → Q) (F : Nat)
+    (hfib : ∀ S : List C, S.Nodup → ∀ B : List Q, (S.filter (fun r => B.contains (φ r))).length ≤ F * B.length)
+    (dec : List C → List Q) (k N : Nat) (D : Nat → Nat) (ts : X → List (Term Q)) (ok : X → Bool)
+    (hvalid : ∀ x, TermsValid (ts x)) (hD : ∀ x t, t ∈ ts x → ∀ i, termDeg t i ≤ D i) :
+    ({ scRedM φ dec k N D ts ok with deg := fun i => F * D i } : Red C (X × Q) (X × List C × Q)).Sound
+      (scInM N ts ok) (scOutM φ N ts ok) where
+  start P xc hl := by
+    simp only [scRedM, Bool.and_eq_true, scRunM, List.length_nil, Nat.sub_zero, List.map_nil, foldTermsAll] at hl
+    simp only [scInM, Bool.and_eq_true, decide_eq_true_eq]
+    exact ⟨hl.1, Option.some.inj (of_decide_eq_true hl.2)⟩
+  finish P xc rs hlen hacc := by
+    simp only [Red.accepts, scRedM] at hacc hlen
+    simp only [scRedM, Bool.and_eq_true, decide_eq_true_eq]
+    revert hacc
+    cases hrun : scRunM (fun pref => (⟨dec (P pref k)⟩ : UniPoly Q)) D φ [] xc.2 rs with
+    | none => intro h; cases h
+    | some c' =>
+      intro hacc
+      simp only [Option.map_some, scOutM, Bool.and_eq_true, decide_eq_true_eq] at hacc
+      refine ⟨hacc.1.1, ?_⟩
+      rw [hacc.2, hlen, Nat.sub_self, ← evalTerms_foldTermsAll]
+      show some _ = some (add zero _)
+      rw [LawfulCommRing.zero_add]
+  flip S hS P xc pref hlen hdead := by
+    simp only [scRedM] at hlen hdead ⊢
+    cases hok : ok xc.1 with
+    | false => simp only [Bool.false_and]; exact filter_false_length S _
+    | true =>
+      simp only [hok, Bool.true_and] at hdead ⊢
+      exact sumcheck_flip_boundM enumQ henum hall φ S F (hfib S hS) N D
+        (fun pref => cubeSum (foldTermsAll (ts xc.1) (pref.map φ)) (N - pref.length))
+        (fun pref => roundPoly (foldTermsAll (ts xc.1) (pref.map φ)) (N - pref.length - 1))
+        (fun pref r hlen => by
+          show (roundPoly (foldTermsAll (ts xc.1) (pref.map φ)) (N - pref.length - 1)).eval (φ r)
+            = cubeSum (foldTermsAll (ts xc.1) ((pref ++ [r]).map φ)) (N - (pref ++ [r]).length)
+          rw [roundPoly_eval (foldTermsAll_valid _ (hvalid xc.1)), List.map_append, List.map_cons, List.map_nil,
+            foldTermsAll_snoc]
+          congr 1
+          simp only [List.length_append, List.length_cons, List.length_nil]
+          omega)
+        (fun pref hlen => by
+          obtain ⟨m, hm⟩ : ∃ m, N - pref.length = m + 1 := ⟨N - pref.length - 1, by omega⟩
+          show add ((roundPoly (foldTermsAll (ts xc.1) (pref.map φ)) (N - pref.length - 1)).eval zero)
+              ((roundPoly (foldTermsAll (ts xc.1) (pref.map φ)) (N - pref.length - 1)).eval one)
+            = cubeSum (foldTermsAll (ts xc.1) (pref.map φ)) (N - pref.length)
+          rw [roundPoly_eval (foldTermsAll_valid _ (hvalid xc.1)), roundPoly_eval (foldTermsAll_valid _ (hvalid xc.1)),
+            hm, cubeSum_succ, show m + 1 - 1 = m by omega])
+        (fun pref _ => roundPoly_length _ _ _ (fun t ht => by
+          have := foldTermsAll_deg (D := D) (pref.map φ) (s := 0)
+            (fun t ht i => by rw [Nat.zero_add]; exact hD xc.1 t ht i) t ht 0
+          simpa only [Nat.zero_add, Nat.add_zero, List.length_map] using this))
+        _ xc.2 pref hlen (by simpa only [scLiveM] using hdead)
+
 end Dsig.Spine.MappedSumcheck
 
-#assert_std_axioms Dsig.Spine.MappedSumcheck.sumcheck_flip_boundM
+#assert_std_axioms Dsig.Spine.MappedSumcheck.sumcheck_flip_boundM Dsig.Spine.MappedSumcheck.scRedM_sound
