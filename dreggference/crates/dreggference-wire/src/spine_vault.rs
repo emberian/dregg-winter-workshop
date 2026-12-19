@@ -3754,6 +3754,175 @@ mod tests {
         assert!(object_lane_obligation(&VAULT, &v.rules, &b.fields, 1, &b.object_answer(0, &admitted())).is_err());
     }
 
+    /// `f` under its own tip root, as `ASSERT_SPINE_TIP` requires.
+    fn rooted(f: SpineTipFields) -> SpineTipFields {
+        SpineTipFields { tip_root: spine_tip_root(&f), ..f }
+    }
+
+    /// `b` edited, with its leaves, both lane commitments and its tip root made again.
+    fn recommitted(b: &SpineBlock, edit: impl FnOnce(&mut SpineBlock)) -> SpineBlock {
+        let mut b = b.clone();
+        edit(&mut b);
+        b.leaves = core::array::from_fn(|i| b.lanes[i].leaf(i as u8));
+        (b.fields.receipts_commitment, b.fields.lane_vk_commitment) =
+            lane_commitments(&b.fields.prev_tip_root, &b.leaves);
+        b.fields = rooted(b.fields);
+        b
+    }
+
+    /// The witness for inserting `nf` into `t` by splitting `low` at `slot`, with both paths made
+    /// for that claim, whether or not `t` holds `low` there.
+    fn claim_gap(t: &SpineNftTree, slot: u64, low: GapLeaf, nf: [u8; 32]) -> NftGapWitness {
+        let mut split = t.clone();
+        split.set(slot, GapLeaf { lo: low.lo, hi: nf });
+        let n = t.next_free();
+        NftGapWitness { pre_root: t.root(), pre_next_free: n, low_slot: slot, low, low_path: t.path(slot), append_path: split.path(n) }
+    }
+
+    #[test]
+    fn a_gap_witness_neither_reinserts_a_spent_nullifier_nor_drops_one() {
+        let spent = [0x44; 32];
+        let mut t = SpineNftTree::new();
+        t.insert(&spent).unwrap();
+        let (below, above) = (GapLeaf { lo: [0; 32], hi: spent }, GapLeaf { lo: spent, hi: NFT_KEY_MAX });
+        // The same construction is an insertion for a key that is in the gap.
+        let fresh = [0x60; 32];
+        let honest = claim_gap(&t, 1, above, fresh);
+        assert_eq!(t.clone().insert(&fresh), Some(honest));
+        assert!(honest.apply(&t.state(), &fresh).is_some());
+        // The two live gaps the spent key ends, and a gap over it that the tree does not hold.
+        for (slot, low) in [(1, above), (0, below), (0, GapLeaf::GENESIS)] {
+            assert_eq!(claim_gap(&t, slot, low, spent).apply(&t.state(), &spent), None, "{low:?}");
+        }
+        // Siblings of a tree without the spent key would drop it from the state after the step.
+        let erased = NftGapWitness { append_path: SpineNftTree::new().path(t.next_free()), ..honest };
+        assert_eq!(erased.apply(&t.state(), &fresh), None);
+    }
+
+    #[test]
+    fn a_nullifier_step_is_answered_only_from_the_tips_own_lanes() {
+        let (b, v) = block();
+        let genesis = v.finalized_nft_root;
+        // A tip whose lane ends on another state than its insertion reaches.
+        let moved = recommitted(&b, |b| b.lanes[0].post_nft_state = [0x5A; 32]);
+        assert!(verify_nft_gap_step(&moved.fields, &genesis, 0, &moved.nft_gap_evidence(0)).is_err());
+        // `skipped` leaves out lane 0's nullifier. It answers steps 0 and 1 of its own tip, not of
+        // `b`'s.
+        let skipped = recommitted(&b, |b| {
+            let mut t = SpineNftTree::new();
+            b.lanes[0].nullifier = [0; 32];
+            b.lanes[0].post_nft_state = t.state();
+            b.gap_witnesses[0] = None;
+            b.gap_witnesses[1] = t.insert(&b.lanes[1].nullifier);
+            b.lanes[1].post_nft_state = t.state();
+        });
+        for i in 0..2 {
+            assert_eq!(verify_nft_gap_step(&skipped.fields, &genesis, i, &skipped.nft_gap_evidence(i as usize)), Ok(()));
+        }
+        assert!(verify_nft_gap_step(&b.fields, &genesis, 0, &skipped.nft_gap_evidence(0)).is_err());
+        // A tip that does insert lane 0's nullifier, with a lane 1 that steps from before it: the
+        // previous lane that would explain lane 1 is not the tip's.
+        let forgets = recommitted(&skipped, |s| s.lanes[0] = b.lanes[0]);
+        let mut ev = skipped.nft_gap_evidence(1);
+        ev[..SpineLane::OPENING_LEN].copy_from_slice(&forgets.opening(1).to_bytes());
+        assert!(verify_nft_gap_step(&forgets.fields, &genesis, 1, &ev).is_err());
+        // The seal's state is the tip's.
+        let seal = SPINE_SEAL_LANE as u8;
+        let other_root = rooted(SpineTipFields { nft_root: [0x0F; 32], ..b.fields });
+        assert!(verify_nft_gap_step(&other_root, &genesis, seal, &b.nft_gap_evidence(SPINE_SEAL_LANE)).is_err());
+    }
+
+    #[test]
+    fn an_outbox_step_is_answered_only_by_the_payout_its_own_lane_commits_to() {
+        for rail in [outbox_rail::POOL_QUAD, outbox_rail::PREFIX_SPINE_SLBC] {
+            let v = ZkSpineVault::genesis(rules_on(rail), 1).unwrap();
+            let build = |objects: &[SpineObject]| {
+                let (mut quad, mut slbc) = (pool(), SpineOutboxTree::new());
+                let tree: &mut dyn SpineOutboxAppend = if rail == outbox_rail::POOL_QUAD { &mut quad } else { &mut slbc };
+                SpineBlock::build(&VAULT, &v, objects, &seal_nf_for(&v), &mut SpineNftTree::new(), tree).unwrap()
+            };
+            let state = v.finalized_outbox_state();
+            let step = |tip: &SpineTipFields, i: usize, ev: &[u8]| {
+                verify_outbox_append_step(&VAULT, &v.rules, tip, &state, i as u8, ev)
+            };
+            let b = build(&objects());
+            // The outbox leaf differs from the payout the lane commits to in its recipient only.
+            let mut to_other = objects();
+            to_other[0].payout.as_mut().unwrap().recipient = [0xC9; 32];
+            let other = build(&to_other);
+            assert_eq!(step(&other.fields, 0, &other.outbox_append_evidence(0)), Ok(()));
+            let diverted = recommitted(&other, |o| o.lanes[0].payout_commitment = b.lanes[0].payout_commitment);
+            assert!(step(&diverted.fields, 0, &diverted.outbox_append_evidence(0)).is_err());
+            // A lane that commits to a payout but names no amount, so the outbox skips it.
+            let unpaid = recommitted(&b, |b| {
+                b.lanes[0].payout_lamports = 0;
+                b.lanes[0].post_outbox_state = state;
+                b.fields.payouts_total -= 1_000;
+            });
+            assert!(verify_header_fold(&unpaid.fields, &unpaid.header_fold_evidence()).is_err());
+            let ev = [&unpaid.opening(0).to_bytes()[..], &[0; SpineLane::OPENING_LEN]].concat();
+            assert!(step(&unpaid.fields, 0, &ev).is_err());
+            // A lane of another tip, as the step's lane and as the one before it.
+            assert!(step(&b.fields, 0, &other.outbox_append_evidence(0)).is_err());
+            let forgets = recommitted(&other, |o| o.lanes[0] = b.lanes[0]);
+            let mut ev = other.outbox_append_evidence(1);
+            assert_eq!(step(&other.fields, 1, &ev), Ok(()));
+            ev[..SpineLane::OPENING_LEN].copy_from_slice(&forgets.opening(1).to_bytes());
+            assert!(step(&forgets.fields, 1, &ev).is_err());
+            // The seal's state is the tip's.
+            let other_count = rooted(SpineTipFields { outbox_count: 5, ..b.fields });
+            assert!(step(&other_count, SPINE_SEAL_LANE, &b.outbox_append_evidence(SPINE_SEAL_LANE)).is_err());
+
+            // Siblings of another outbox would drop the payouts already made.
+            let q = pay(1, 2_000).unwrap();
+            let append = |w: &[u8], pre: &[u8; 32]| {
+                outbox_leaf_append(rail, &VAULT, &q.recipient, q.amount_lamports, &q.payout_nonce, pre, w)
+            };
+            let first = &b.outbox_witnesses[0].as_ref().unwrap()[OUTBOX_PAYOUT_FIELDS_LEN..];
+            let second = &b.outbox_witnesses[1].as_ref().unwrap()[OUTBOX_PAYOUT_FIELDS_LEN..];
+            let paid = b.lanes[0].post_outbox_state;
+            assert_eq!(append(second, &paid), Some(b.lanes[1].post_outbox_state));
+            assert_eq!(append(first, &paid), None, "the witness of another outbox state");
+            // A witness is the root, the count, then the siblings.
+            let siblings = if rail == outbox_rail::POOL_QUAD { 32 + 8 } else { 50 + 8 };
+            let mut dropped = second.to_vec();
+            dropped[siblings..].copy_from_slice(&first[siblings..]);
+            assert_eq!(append(&dropped, &paid), None);
+        }
+    }
+
+    #[test]
+    fn a_header_fold_binds_both_lane_commitments_and_five_seal_rules() {
+        let (b, _) = block();
+        let fold = |b: &SpineBlock| verify_header_fold(&b.fields, &b.header_fold_evidence());
+        // Other lanes that pass the header fold for their own tip, with the same payouts.
+        let other = recommitted(&b, |b| b.lanes[0].payout_commitment = [0x5A; 32]);
+        assert_eq!(fold(&other), Ok(()));
+        let ev = other.header_fold_evidence();
+        let receipts = rooted(SpineTipFields { receipts_commitment: b.fields.receipts_commitment, ..other.fields });
+        assert!(verify_header_fold(&receipts, &ev).is_err());
+        let lanes = rooted(SpineTipFields { lane_vk_commitment: b.fields.lane_vk_commitment, ..other.fields });
+        assert!(verify_header_fold(&lanes, &ev).is_err());
+        // No object proof covers the seal, so it may not carry a key, pay, or move the agent, and
+        // it ends where the tip says.
+        let edits: [fn(&mut SpineBlock); 5] = [
+            |b| b.lanes[SPINE_SEAL_LANE].vk_digest = [0xA0; 32],
+            |b| {
+                b.lanes[SPINE_SEAL_LANE].payout_lamports = 1;
+                b.fields.payouts_total += 1;
+            },
+            |b| b.lanes[SPINE_SEAL_LANE].payout_commitment = [0x5A; 32],
+            |b| {
+                b.lanes[SPINE_SEAL_LANE].post_agent_state = [0x5A; 32];
+                b.fields.agent_state_root = [0x5A; 32];
+            },
+            |b| b.fields.nft_root = [0x5A; 32],
+        ];
+        for (k, edit) in edits.into_iter().enumerate() {
+            assert!(fold(&recommitted(&b, edit)).is_err(), "seal edit {k}");
+        }
+    }
+
     #[test]
     fn tip_admission_and_finalization_track_height_lineage_outbox_and_liability() {
         let (b, mut v) = block();
