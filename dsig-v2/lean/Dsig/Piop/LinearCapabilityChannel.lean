@@ -507,7 +507,7 @@ theorem ufd_rejects_double_mint (xStar : BinExt320) :
     simp [activeCaps] at hlen
   refine ⟨fun heq => hne ((ufd_grand_product_multiset_sound _ _).mp heq), ?_⟩
   exact Nat.le_trans (ufd_channel_eval_sound_bound_field Dsig.BinField.bin320 [] [(true, xStar), (true, xStar)] hne).1
-    (by simp [activeCaps]; exact Nat.le_of_eq rfl)
+    (by simp [activeCaps])
 
 /-- **Direct UFD Refutation of the Triple-Spend Attack (`ufd_rejects_triple_spend`).**
 In sharp contrast to `triple_spend_binExt320_logup_forges` (where naive char-2 LogUp accepts with
@@ -524,7 +524,7 @@ theorem ufd_rejects_triple_spend (v : BinExt320) :
     simp [activeCaps] at hlen
   refine ⟨fun heq => hne ((ufd_grand_product_multiset_sound _ _).mp heq), ?_⟩
   exact Nat.le_trans (ufd_channel_eval_sound_bound_field Dsig.BinField.bin320 [(true, v)] [(true, v), (true, v), (true, v)] hne).1
-    (by simp [activeCaps]; exact Nat.le_of_eq rfl)
+    (by simp [activeCaps])
 
 end Dsig.Piop.LinearCapabilityChannel
 

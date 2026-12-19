@@ -92,7 +92,7 @@ def abstractAccepts (c : Case) : Option Bool := do
   let pf ← decodeProof ms.db c.proof
   let cn := coins ms r c.root c.claims pf (Transcript.new c.proto)
   pure (cn.powWord % 2 ^ r.powBits == 0 &&
-    binPcsVerifyAt r.shape c.claims (laneEvalsOf pf) (ringPOf r c.claims pf) (finalOf pf)
+    binPcsVerifyAt bin320 r.shape c.claims (laneEvalsOf pf) (ringPOf r c.claims pf) (finalOf pf)
       (finalEvalOf r.finalVars) (wEvalOf c.claims) (baseFoldOf ms r c.root pf) cn.eta cn.alpha cn.rs cn.qIdx)
 
 def eqAt (pt : List E) (y : Nat) : E :=

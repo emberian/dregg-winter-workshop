@@ -222,7 +222,7 @@ theorem CWYZ26_of_rounds (p : BinPcsShape)
     (h : ¬ merkleCollision → ∃ bad goodFib,
       FoldRoundSound (M := Unit) p (foldN p) trueFinals (fun tx fin q => accepts (tx.map Prod.snd) fin q) bad goodFib ∧
       QueryRoundSound p trueFinals bad goodFib) :
-    CWYZ26_AffineBaseFoldSound p accepts trueFinals merkleCollision := by
+    CWYZ26_AffineBaseFoldSound bin320 p accepts trueFinals merkleCollision := by
   refine ⟨hl, fun hmc finalOf => ?_⟩
   obtain ⟨bad, goodFib, ⟨hb0, hflip, hq⟩, hcount⟩ := h hmc
   let toTx : List (E × E) → List (Unit × (E × E)) := fun rf => rf.map ((), ·)
@@ -244,7 +244,8 @@ theorem CWYZ26_of_rounds (p : BinPcsShape)
         (show accepts ((toTx rf).map Prod.snd) (finalOf rf) qIdx = true by rw [hsnd]; exact hacc)
   · have hc := rbr_count_adaptive (coinPairs BinExt320.elems BinExt320.elems) bad p.totalFolds (foldN p) hflip hb0 (fun _ => ())
     rw [length_coins2] at hc
-    refine Nat.le_trans (Nat.le_of_eq ?_) (Nat.le_trans hc (Nat.mul_le_mul_right _ (foldN_sum p)))
+    refine Nat.le_trans (Nat.le_of_eq ?_) (Nat.le_trans hc (Nat.mul_le_mul_right _
+      (Nat.le_trans (foldN_sum p) (Nat.le_of_eq (BinPcsShape.mcaNumAt_320 p).symm))))
     congr 2
     exact List.filter_congr fun cs _ => by rw [transcriptOf_const]
   · by_cases hg : good rf = true
@@ -331,7 +332,7 @@ theorem ring_switch_split (wordVars : Nat) (wTable : Nat → GF2_64)
       unfold combinedHiWeight
       rw [List.map_map]
       rfl
-    apply binPcs_ring_switch_sound wordVars wTable (combinedHiWeight wordVars claims η)
+    apply binPcs_ring_switch_sound bin320 wordVars wTable (combinedHiWeight wordVars claims η)
       (combinedProverLane claims.length laneEvals η)
     exact ⟨u₀, hu₀, by rw [← htrueComb]; exact hneEta⟩
   refine ⟨badEta, badAlpha, hEta, hAlpha, fun η α _ hα => ?_⟩

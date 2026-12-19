@@ -42,7 +42,7 @@ theorem quarterResearchOpening (r : Row) (hr : r ∈ quarterResearchRows) :
   simp only [Bool.and_eq_true, decide_eq_true_eq] at h
   have h128 := List.all_eq_true.mp
     (by decide : quarterResearchRows.all (fun r => decide (128 ≤ r.soundnessBits)) = true) r hr
-  exact ⟨Row.openingSound_of_bounds r.target.fieldBits_eq_320 (Row.rbr_le_of_levelOk h.1.1.2) h.2,
+  exact ⟨Row.openingSound_of_bounds (Row.rbr_le_of_levelOk h.1.1.2) h.2,
     Row.soundness_le_of_levelOk h.1.1.2 (of_decide_eq_true h128)⟩
 
 #assert_std_axioms quarterResearchOpening

@@ -1162,7 +1162,7 @@ theorem verify_accept_binPcsVerifyAt [Permutation] (ms : MerkleSuite) (r : Row) 
     (pf : Proof) (t : Transcript) (h : verify ms r root claims pf t = .ok ()) :
     let c := coins ms r root claims pf t
     (c.powWord % 2 ^ r.powBits == 0 &&
-      binPcsVerifyAt r.shape claims (laneEvalsOf pf) (ringPOf r claims pf) (finalOf pf)
+      binPcsVerifyAt bin320 r.shape claims (laneEvalsOf pf) (ringPOf r claims pf) (finalOf pf)
         (finalEvalOf r.finalVars) (wEvalOf claims) (baseFoldOf ms r root pf)
         c.eta c.alpha c.rs c.qIdx) = true := by
   dsimp only
@@ -1214,13 +1214,15 @@ verifier's own pieces in `binPcsVerifyAt` (those `verify_accept_binPcsVerifyAt` 
 soundness model accept on at most `2^-184` (classical) or `2^-256` (QROM) of the joint grinding
 words and coins, under `[CWYZ26]` for the query phase `baseFoldOf`, honest list members for the
 verifier's `finalEvalOf` and `wEvalOf`, every member false on some claim, and no Merkle
-collision. -/
-theorem verify_opening_sound [Permutation] (ms : MerkleSuite) (r : Row) (hr : r.OpeningSound) (root : Bytes) (pf : Proof)
+collision. This verifier reads `GF(2^320)` elements (`h320`: the row's target is at `320` bits;
+`Row.OpeningSound` is read at `bin320`). -/
+theorem verify_opening_sound [Permutation] (ms : MerkleSuite) (r : Row) (hr : r.OpeningSound)
+    (h320 : r.target.fieldBits = 320) (root : Bytes) (pf : Proof)
     (N : Nat) (hN : 0 < N) (claims : List (Claim E)) (hK : claims.length ≤ Dsig.ConcreteSecurity.BinPcsPlan.Row.maxClaims)
     (hclLen : ∀ cl ∈ claims, cl.1.length = 6 + r.shape.wordVars)
-    (merkleCollision : Prop) (members : List BinPcsMember)
+    (merkleCollision : Prop) (members : List (BinPcsMember bin320))
     (hhonest : ∀ m ∈ members, m.Honest r.shape claims (finalEvalOf r.finalVars) (wEvalOf claims))
-    (hbf : ∀ η α, CWYZ26_AffineBaseFoldSound r.shape (baseFoldOf ms r root pf η α)
+    (hbf : ∀ η α, CWYZ26_AffineBaseFoldSound bin320 r.shape (baseFoldOf ms r root pf η α)
       (members.map BinPcsMember.trueFinal) merkleCollision)
     (hfalse : ∀ m ∈ members, ∃ cl ∈ claims, ¬ cl.Holds (committedBitTable m.wTable))
     (hnocoll : ¬ merkleCollision) :
@@ -1231,11 +1233,11 @@ theorem verify_opening_sound [Permutation] (ms : MerkleSuite) (r : Row) (hr : r.
     let AllCoinsPow := coinPairs (List.range (N * 2 ^ r.powBits)) AllCoins
     let accPow := AllCoinsPow.filter fun c =>
       (c.1 % 2 ^ r.powBits == 0) &&
-      binPcsVerifyAt p claims (laneEvalsOf pf) (ringPOf r claims pf) (finalOf pf)
+      binPcsVerifyAt bin320 p claims (laneEvalsOf pf) (ringPOf r claims pf) (finalOf pf)
         (finalEvalOf r.finalVars) (wEvalOf claims) (baseFoldOf ms r root pf)
         c.2.1.1 c.2.1.2 c.2.2.1 c.2.2.2
     Frac.ofDiv accPow.length AllCoinsPow.length ≤ Frac.twoNeg r.openingBits :=
-  hr N hN claims hK hclLen
+  hr bin320 h320.symm N hN claims hK hclLen
     (laneEvalsOf pf) (ringPOf r claims pf) (finalOf pf) (finalEvalOf r.finalVars) (wEvalOf claims)
     (baseFoldOf ms r root pf) merkleCollision members hhonest hbf hfalse hnocoll
 

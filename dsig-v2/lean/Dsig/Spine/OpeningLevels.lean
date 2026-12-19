@@ -210,7 +210,7 @@ theorem level_of_rounds (lr : LevelRow)
       FoldRoundSound (M := Unit) (lr.segs.getD s noRow).shape (lr.foldNums s) (trueFinals s)
         (fun tx fin q => accepts s (tx.map Prod.snd) fin q) bad goodFib ∧
       QueryRoundSound (lr.segs.getD s noRow).shape (trueFinals s) bad goodFib) :
-    ∀ s, CWYZ26_AffineBaseFoldSound (lr.segs.getD s noRow).shape (accepts s) (trueFinals s) merkleCollision :=
+    ∀ s, CWYZ26_AffineBaseFoldSound bin320 (lr.segs.getD s noRow).shape (accepts s) (trueFinals s) merkleCollision :=
   fun s => CWYZ26_of_rounds _ (accepts s) (trueFinals s) merkleCollision (hl s) (h s)
 
 /-- `Σ_s` over a list of rows. -/

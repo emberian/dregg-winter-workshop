@@ -131,7 +131,7 @@ is the constant `g` (monomial coefficients `g, 0, …, 0`), every fold of it is 
 zero coefficients after it, and the sum-check's true partial sums are `g` times the weight's
 partial sums (`partialW`); the round polynomials are linear and the `β` terms vanish, as the
 Rust prover's `e = (<low(Y p_o), ·>)` does when `p_o = 0`. -/
-def constMember (wv fv : Nat) (claims : List (Claim E)) (g : GF2_64) : BinPcsMember where
+def constMember (wv fv : Nat) (claims : List (Claim E)) (g : GF2_64) : (BinPcsMember bin320) where
   wTable := fun _ => g
   Tsum η α pref := mul (ofLimb0 g) (partialW wv claims η α pref)
   Q η α pref := ⟨[mul (ofLimb0 g) (partialW wv claims η α (pref ++ [(zero, zero)])),
@@ -241,7 +241,7 @@ theorem constTable_holds (g : GF2_64) (z : List E) (hz : 6 ≤ z.length) :
 /-! ## D. Completeness: an honest member's prover passes the checks before the query phase -/
 
 theorem affRun_honest (p : BinPcsShape) (claims : List (Claim E)) (finalEval : List E → List E → E)
-    (wEval : E → E → List E → E) (m : BinPcsMember) (hm : m.Honest p claims finalEval wEval) (η α : E) :
+    (wEval : E → E → List E → E) (m : (BinPcsMember bin320)) (hm : m.Honest p claims finalEval wEval) (η α : E) :
     ∀ (rs pref : List (E × E)), pref.length + rs.length = p.wordVars →
       affRun (fun pref => (m.Q η α pref, m.E η α pref)) p.totalFolds pref (m.Tsum η α pref) rs =
         some (m.Tsum η α (pref ++ rs))
@@ -296,7 +296,7 @@ theorem honest_sigma (wv : Nat) (claims : List (Claim E)) (hcl : ∀ cl ∈ clai
     rfl
   rw [hlane, query_eq_sigma_row]
   unfold sigma
-  rw [cl_congr 320 _ _ (fun k _ => packedRow_eq_ring_row wTable (combinedHiWeight wv claims η) k (2 ^ wv))]
+  rw [cl_congr 320 _ _ (fun k _ => packedRow_eq_ring_row bin320 wTable (combinedHiWeight wv claims η) k (2 ^ wv))]
 
 /-- **Completeness of the opening's checks for an honest member.** For any member `m` that is
 `Honest` for the evaluations `finalEval`, `wEval`, whose folds have `2^finalVars + 1` coefficients,
@@ -307,12 +307,12 @@ does, on the member's own folded final polynomial. -/
 theorem binPcsVerifyAt_complete (p : BinPcsShape) (claims : List (Claim E))
     (hcl : ∀ cl ∈ claims, cl.1.length = 6 + p.wordVars)
     (finalEval : List E → List E → E) (wEval : E → E → List E → E)
-    (m : BinPcsMember) (hm : m.Honest p claims finalEval wEval)
+    (m : (BinPcsMember bin320)) (hm : m.Honest p claims finalEval wEval)
     (hlen : ∀ rFold, (m.trueFinal rFold).length = 2 ^ p.finalVars + 1)
     (htrue : ∀ cl ∈ claims, cl.Holds (committedBitTable m.wTable))
     (baseFoldAccepts : E → E → List (E × E) → List E → List Nat → Bool)
     (η α : E) (rs : List (E × E)) (qIdx : List Nat) (hrs : rs.length = p.wordVars) :
-    binPcsVerifyAt p claims (fun i u => trueLane m.wTable ((claims.getD i ([], zero)).1.drop 6) u)
+    binPcsVerifyAt bin320 p claims (fun i u => trueLane m.wTable ((claims.getD i ([], zero)).1.drop 6) u)
       (fun η α pref => (m.Q η α pref, m.E η α pref)) (fun _ _ rFold => m.trueFinal rFold)
       finalEval wEval baseFoldAccepts η α rs qIdx =
     baseFoldAccepts η α (rs.take p.totalFolds) (m.trueFinal (rs.take p.totalFolds)) qIdx := by
@@ -344,7 +344,7 @@ theorem const_complete (p : BinPcsShape) (hfv : p.finalVars ≤ p.wordVars) (cla
     (baseFoldAccepts : E → E → List (E × E) → List E → List Nat → Bool)
     (η α : E) (rs : List (E × E)) (qIdx : List Nat) (hrs : rs.length = p.wordVars) :
     let m := constMember p.wordVars p.finalVars claims g
-    binPcsVerifyAt p claims (fun i u => trueLane m.wTable ((claims.getD i ([], zero)).1.drop 6) u)
+    binPcsVerifyAt bin320 p claims (fun i u => trueLane m.wTable ((claims.getD i ([], zero)).1.drop 6) u)
       (fun η α pref => (m.Q η α pref, m.E η α pref)) (fun _ _ rFold => m.trueFinal rFold)
       (finalEvalOf p.finalVars) (wEvalOf claims) baseFoldAccepts η α rs qIdx =
     baseFoldAccepts η α (rs.take p.totalFolds) (m.trueFinal (rs.take p.totalFolds)) qIdx :=
@@ -365,13 +365,13 @@ paper's Theorem 4.10, see the header. -/
 theorem CWYZ26_honest_branch (p : BinPcsShape)
     (accepts : List (E × E) → List E → List Nat → Bool) (tf : List (E × E) → List E)
     (hl : 1 ≤ p.listBound) (merkleCollision : Prop) :
-    CWYZ26_AffineBaseFoldSound p (fun rFold fin qIdx => accepts rFold fin qIdx && decide (fin = tf rFold))
+    CWYZ26_AffineBaseFoldSound bin320 p (fun rFold fin qIdx => accepts rFold fin qIdx && decide (fin = tf rFold))
       [tf] merkleCollision := by
   refine ⟨hl, fun _ finalOf => ⟨fun _ => false, fun _ _ => false, fun rFold qIdx _ _ hne hacc => ?_, ?_,
     fun _ _ => ?_⟩⟩
   · simp only [Bool.and_eq_true, decide_eq_true_eq] at hacc
     exact absurd hacc.2 (hne tf List.mem_cons_self)
-  · have h0 : (Dsig.Piop.Twist.tuples (coinPairs BinExt320.elems BinExt320.elems) p.totalFolds).filter
+  · have h0 : (Dsig.Piop.Twist.tuples (coinPairs bin320.elems bin320.elems) p.totalFolds).filter
         (fun _ => false) = [] := List.filter_eq_nil_iff.mpr fun _ _ h => Bool.noConfusion h
     rw [h0, List.length_nil, Nat.zero_mul]; exact Nat.zero_le _
   · have h0 : (List.range p.numFibers).countP (fun _ => false) = 0 :=
@@ -392,6 +392,10 @@ theorem CWYZ26_honest_branch_accepts (accepts : List (E × E) → List E → Lis
 theorem shipped_finalVars_le : ∀ r ∈ shippedRows, r.shape.finalVars ≤ r.shape.wordVars := by
   decide
 
+/-- The shipped rows' challenge field is `GF(2^320)`, the field this verifier reads. -/
+theorem shippedRows_fieldBits : ∀ r ∈ shippedRows, r.target.fieldBits = 320 := by
+  decide
+
 /-- **`verify_opening_sound` with the member built.** At every plan-table row, for a committed
 constant table `g` and claims at least one of which is false of it, the verifier that runs accepts
 on at most `2^-openingBits` of the grinding words and coins, at every digest width `ms`, under
@@ -403,7 +407,7 @@ theorem verify_opening_sound_const (ms : MerkleSuite) (r : Row) (hr : r ∈ ship
     (hclLen : ∀ cl ∈ claims, cl.1.length = 6 + r.shape.wordVars) (g : GF2_64)
     (hfalse : ∃ cl ∈ claims, ¬ cl.Holds (committedBitTable fun _ => g))
     (merkleCollision : Prop)
-    (hbf : ∀ η α, CWYZ26_AffineBaseFoldSound r.shape (baseFoldOf ms r root pf η α)
+    (hbf : ∀ η α, CWYZ26_AffineBaseFoldSound bin320 r.shape (baseFoldOf ms r root pf η α)
       [(constMember r.shape.wordVars r.shape.finalVars claims g).trueFinal] merkleCollision)
     (hnocoll : ¬ merkleCollision) :
     let p := r.shape
@@ -414,12 +418,13 @@ theorem verify_opening_sound_const (ms : MerkleSuite) (r : Row) (hr : r ∈ ship
     let AllCoinsPow := coinPairs (List.range (N * 2 ^ r.powBits)) AllCoins
     let accPow := AllCoinsPow.filter fun c =>
       (c.1 % 2 ^ r.powBits == 0) &&
-      binPcsVerifyAt p claims (laneEvalsOf pf) (ringPOf r claims pf) (finalOf pf)
+      binPcsVerifyAt bin320 p claims (laneEvalsOf pf) (ringPOf r claims pf) (finalOf pf)
         (finalEvalOf r.finalVars) (wEvalOf claims) (baseFoldOf ms r root pf)
         c.2.1.1 c.2.1.2 c.2.2.1 c.2.2.2
     Dsig.ConcreteSecurity.Frac.ofDiv accPow.length AllCoinsPow.length ≤
       Dsig.ConcreteSecurity.Frac.twoNeg r.openingBits :=
-  verify_opening_sound ms r (Dsig.ConcreteSecurity.BinPcsPlan.shippedRows_opening_sound r hr) root pf N hN claims hK hclLen merkleCollision
+  verify_opening_sound ms r (Dsig.ConcreteSecurity.BinPcsPlan.shippedRows_opening_sound r hr)
+    (shippedRows_fieldBits r hr) root pf N hN claims hK hclLen merkleCollision
     [constMember r.shape.wordVars r.shape.finalVars claims g]
     (fun m hm => by
       rw [List.mem_singleton.mp hm]

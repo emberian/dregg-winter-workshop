@@ -44,7 +44,8 @@ trees of fold `1` then `2` in the committed view, at most `200` queries (`TierLa
 namespace Dsig.ConcreteSecurity.SolanaOpening
 
 open Dsig.ConcreteSecurity
-open Dsig.ConcreteSecurity.BinPcsAffine (level listBound? levelBound levelB johnsonList agreementBits)
+open Dsig.ConcreteSecurity.BinPcsAffine (level listBound? levelBound levelB johnsonList agreementBits
+  levelBoundAt mcaSumAt)
 
 set_option exponentiation.threshold 8192
 
@@ -53,21 +54,6 @@ def logQ : Nat := 192
 
 /-- The ring switch's degree in its challenge (`phi_alpha`, 64 terms). -/
 def ringSwitchDeg : Nat := 63
-
-/-- Theorem 4.10's numerator `N` (`eps <= N / q^2`) at `q = 2^logF`: `BinPcsAffine.levelBound`'s,
-whose `l_B q` term is taken at `2^320`, with that term at `2^logF`. -/
-def levelBoundAt (logF n d a m bigD : Nat) : Option Nat := do
-  let big ← levelBound n d a m bigD
-  let lB ← johnsonList n (levelB n d a) (d + 1)
-  return big - lB * 2 ^ BinPcsAffine.logField + lB * 2 ^ logF
-
-/-- `sum_(j = 1)^k N_j` at `q = 2^logF`, when every level's bound exists. -/
-def mcaSumAt (logF w r f c m bigD : Nat) : Option Nat :=
-  (List.range (w - f)).foldl
-    (fun acc i => match acc, level w r f c (i + 1) with
-      | some s, some (n, d, a) => (levelBoundAt logF n d a m bigD).map (s + ·)
-      | _, _ => none)
-    (some 0)
 
 /-- The targets. -/
 inductive Target

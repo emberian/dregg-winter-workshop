@@ -83,13 +83,15 @@ def rowBits (u : UniformPlanSpec) : Nat := u.row.shape.wordVars - u.f0
 
 /-- Structural validity of a hiding `ZKU1` plan: a row whose opening statement holds
 (`Row.OpeningSound`), `J ≥ 16` uniform rows
-strictly fewer than `2^f0`, and pad block strictly smaller than a row. -/
+strictly fewer than `2^f0`, pad block strictly smaller than a row, and a row whose target's challenge
+field is `GF(2^320)`, the field this analysis reads (`Target.fieldBits = 320`). -/
 def Valid (u : UniformPlanSpec) : Prop :=
   u.row.OpeningSound ∧
   u.f0 ≤ u.row.shape.wordVars ∧
   uniformMinRows ≤ u.uniformRows ∧
   u.uniformRows < u.totalRows ∧
-  u.padBits < u.rowBits
+  u.padBits < u.rowBits ∧
+  u.row.target.fieldBits = 320
 
 /-- `UniformPlan::code_index`: move the row index `tableIdx / 2^rowBits` to the low `f0` bits. -/
 def codeIndex (u : UniformPlanSpec) (tableIdx : Nat) : Nat :=
@@ -463,7 +465,7 @@ noncomputable def zku1CoinSpace (r : Row) (N rowVars : Nat) : List (Zku1StmtCoin
 def binPcsPowAccepts (r : Row) (root : Bytes) (claims : List (Claim E)) (pf : Proof)
     (cOpen : Zku1OpenCoin) : Bool :=
   (cOpen.1 % 2 ^ r.powBits == 0) &&
-    binPcsVerifyAt r.shape claims (laneEvalsOf pf) (ringPOf r claims pf) (finalOf pf)
+    binPcsVerifyAt bin320 r.shape claims (laneEvalsOf pf) (ringPOf r claims pf) (finalOf pf)
       (finalEvalOf r.finalVars) (wEvalOf claims) (baseFoldOf (.turboShake r.target.digestBytes) r root pf)
       cOpen.2.1.1 cOpen.2.1.2 cOpen.2.2.1 cOpen.2.2.2
 
@@ -579,10 +581,10 @@ variable (u : UniformPlanSpec) (hValid : u.Valid)
   (hclLen : ∀ cStmt, ∀ cl ∈ claimsOf cStmt, cl.1.length = 6 + u.row.shape.wordVars)
   (hBind : Zku1ClaimBinding u c P pubIo claimsOf pubIoEval andTermEval)
   (traceCollision : Prop) (hnocoll : ¬ traceCollision)
-  (members : List BinPcsMember)
+  (members : List (BinPcsMember bin320))
   (hhonest : ∀ cStmt, ∀ m ∈ members,
     m.Honest u.row.shape (claimsOf cStmt) (finalEvalOf u.row.finalVars) (wEvalOf (claimsOf cStmt)))
-  (hbf : ∀ cStmt η α, CWYZ26_AffineBaseFoldSound u.row.shape
+  (hbf : ∀ cStmt η α, CWYZ26_AffineBaseFoldSound bin320 u.row.shape
     (baseFoldOf (.turboShake u.row.target.digestBytes) u.row root (pfOf cStmt) η α) (members.map BinPcsMember.trueFinal) traceCollision)
 
 include hValid hPubLen hRows hN hK hclLen hBind hnocoll hhonest hbf in
@@ -633,7 +635,7 @@ theorem uniformZkVerify_unsat_prob_le
   let auxOk : (Nat → BitVec 64) → Bool := fun w =>
     @decide ((∀ r ∈ c.mulRows, r.Sat w) ∧ (∀ rd ∈ c.allShoutReads, rd.Sat c.shoutTables w))
       (Classical.propDecidable _)
-  let badStmtOf : BinPcsMember → Zku1StmtCoin → Bool := fun m cs =>
+  let badStmtOf : (BinPcsMember bin320) → Zku1StmtCoin → Bool := fun m cs =>
     let w := extractUniformWitness u P m.wTable
     auxOk w && decide (pubIoPoly c pubIo w cs.1 = zero) &&
       andSumcheckAccepts c w andP cs.2.1 cs.2.2
@@ -716,7 +718,7 @@ theorem uniformZkVerify_unsat_prob_le
         have hall : badStmtAll cs = true := List.any_eq_true.mpr ⟨m, hm, hbm⟩
         rw [hgood] at hall
         exact absurd hall (by decide)
-      have hopen := verify_opening_sound (.turboShake u.row.target.digestBytes) u.row hValid.1 root (pfOf cs) N hN (claimsOf cs) (hK cs)
+      have hopen := verify_opening_sound (.turboShake u.row.target.digestBytes) u.row hValid.1 hValid.2.2.2.2.2 root (pfOf cs) N hN (claimsOf cs) (hK cs)
         (hclLen cs) traceCollision members (hhonest cs) (hbf cs) hfalseClaims hnocoll
       have hsub : (AllOpen.filter fun cOpen =>
             zku1VerifyAt u root claimsOf pfOf andP pubIoEval andTermEval (cs, cOpen)).length ≤
