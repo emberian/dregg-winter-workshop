@@ -132,6 +132,10 @@ where
     /// and how often that run was read before it had one.
     ceq: Vec<u32>,
     ceq_reads: Vec<u8>,
+    /// `(b, n, i, handle)` of the last `coord_eq` read of more than `EQ_BITS` coordinates, `i`
+    /// masked to `n` bits: consecutive stretches of one instance read the same high unit, and a
+    /// repeated read returns the handle of the same value without a product or a new value.
+    ceq_last: (u64, u64, u64, u64),
     /// Gather buffers of `dot`.
     gx: Vec<E>,
     gy: Vec<E>,
@@ -183,6 +187,7 @@ impl<'a, E: MulField, A: Algebra<E>> Arena<'a, A, E> {
             coord_h: Vec::new(),
             ceq: Vec::new(),
             ceq_reads: Vec::new(),
+            ceq_last: (NO_H, 0, 0, ZERO_H),
             gx: Vec::new(),
             gy: Vec::new(),
             #[cfg(test)]
@@ -200,6 +205,7 @@ impl<'a, E: MulField, A: Algebra<E>> Arena<'a, A, E> {
         self.coord_h.resize(self.coords.len(), NO_H);
         self.ceq.clear();
         self.ceq_reads.clear();
+        self.ceq_last = (NO_H, 0, 0, ZERO_H);
     }
 
     /// The point: its input coordinates, then the challenges drawn so far.
@@ -231,14 +237,22 @@ impl<'a, E: MulField, A: Algebra<E>> Arena<'a, A, E> {
             return self.fail();
         }
         if n > EQ_BITS {
+            let i = if n == 64 { i } else { i & ((1u64 << n) - 1) };
+            let (lb, ln, li, lh) = self.ceq_last;
+            if lb == b && ln == n && li == i {
+                return lh;
+            }
             let hi = self.coord_eq(b + EQ_BITS, n - EQ_BITS, i >> EQ_BITS);
             let hv = self.public(hi);
-            if hv == E::ZERO {
-                return ZERO_H;
-            }
-            let lo = self.coord_eq(b, EQ_BITS, i);
-            let lv = self.public(lo);
-            return self.pubv(lv * hv);
+            let h = if hv == E::ZERO {
+                ZERO_H
+            } else {
+                let lo = self.coord_eq(b, EQ_BITS, i);
+                let lv = self.public(lo);
+                self.pubv(lv * hv)
+            };
+            self.ceq_last = (b, n, i, h);
+            return h;
         }
         let i = if n == 0 { 0 } else { i & ((1u64 << n) - 1) };
         let slot = b as usize * (EQ_BITS as usize + 1) + n as usize;
