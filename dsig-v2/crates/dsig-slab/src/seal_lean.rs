@@ -24,10 +24,11 @@
 //!
 //! That the run received exactly its `sends` values and made exactly its `p` products is checked by the caller (`Recorder::seal_verifier`) before the check runs.
 use dsig_binfield::zk_masks::SparseQuery;
-use dsig_binfield::{BinExt, BinTranscript};
+use dsig_binfield::BinTranscript;
 
 use crate::claim_batch_lean::Padded;
 use crate::hidden::{Hid, LABEL_OPENED, LABEL_PRODUCTS, Recorder};
+use crate::intmul::MulField;
 use crate::intmul_lean::{Arena, Labels};
 
 unsafe extern "C" {
@@ -42,7 +43,7 @@ const LABELS: Labels = &[Some((LABEL_PRODUCTS, true)), Some((LABEL_PRODUCTS, tru
 /// Run the compiled product check of the run `rec` recorded, on its words `[base, sends, p]` and
 /// `sent` (products, cross terms, opened values); its queries are appended to `rec`'s. Whether the
 /// evaluation accepted.
-pub(crate) fn check(rec: &mut Recorder<'_>, t: &mut BinTranscript, words: &[u64; 3], sent: &[BinExt]) -> bool {
+pub(crate) fn check<E: MulField>(rec: &mut Recorder<'_, E>, t: &mut BinTranscript, words: &[u64; 3], sent: &[E]) -> bool {
     let mut arena = Arena::new(rec, t, LABELS, sent, words);
     let tk = {
         let mut ops: &mut dyn SealOps = &mut arena;
@@ -58,9 +59,9 @@ pub(crate) fn check(rec: &mut Recorder<'_>, t: &mut BinTranscript, words: &[u64;
 /// on `t` when there is one: `None` when the evaluation failed (the fold a public value that is
 /// not zero), else its one bank query, `None` inside when there was no query or the fold is a
 /// public zero.
-pub(crate) fn fold(t: &mut BinTranscript, queries: &[SparseQuery]) -> Option<Option<SparseQuery>> {
+pub(crate) fn fold<E: MulField>(t: &mut BinTranscript, queries: &[SparseQuery<E>]) -> Option<Option<SparseQuery<E>>> {
     let words = [queries.len() as u64];
-    let mut alg = Padded::new(0);
+    let mut alg = Padded::<E>::new(0);
     let mut arena = Arena::new(&mut alg, t, &[], &[], &words);
     let tk = {
         let mut cx = Fold { arena: &mut arena, queries };
@@ -80,9 +81,9 @@ pub(crate) fn fold(t: &mut BinTranscript, queries: &[SparseQuery]) -> Option<Opt
 
 /// The bank fold's evaluation: an arena in the claim batch's hiding mode and the queries `se_query`
 /// reads.
-struct Fold<'x, 'a> {
-    arena: &'x mut Arena<'a, Padded>,
-    queries: &'x [SparseQuery],
+struct Fold<'x, 'a, E: MulField> {
+    arena: &'x mut Arena<'a, Padded<E>, E>,
+    queries: &'x [SparseQuery<E>],
 }
 
 /// The operations of one evaluation, behind the address the compiled code carries.
@@ -99,7 +100,7 @@ trait SealOps {
     fn op_query(&mut self, i: u64) -> u64;
 }
 
-impl SealOps for Arena<'_, Recorder<'_>> {
+impl<E: MulField> SealOps for Arena<'_, Recorder<'_, E>, E> {
     fn op_mul(&mut self, a: u64, b: u64) -> u64 {
         self.mul(a, b)
     }
@@ -138,7 +139,7 @@ impl SealOps for Arena<'_, Recorder<'_>> {
     }
 }
 
-impl SealOps for Fold<'_, '_> {
+impl<E: MulField> SealOps for Fold<'_, '_, E> {
     fn op_mul(&mut self, a: u64, b: u64) -> u64 {
         self.arena.mul(a, b)
     }

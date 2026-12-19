@@ -259,30 +259,30 @@ impl<'p, E: MulField> Mode<'p, E> for Plain {
     }
 }
 
-impl<'p> Mode<'p> for Recorder<'p> {
-    fn for_run(run: &FlatRun<'p, Self>, base: u64, sends: u64, prods: u64) -> Option<Self> {
+impl<'p, E: MulField> Mode<'p, E> for Recorder<'p, E> {
+    fn for_run(run: &FlatRun<'p, Self, E>, base: u64, sends: u64, prods: u64) -> Option<Self> {
         let shape = HiddenShape { sends: usize::try_from(sends).ok()?, products: usize::try_from(prods).ok()? };
         Some(Recorder::verifier(usize::try_from(base).ok()?, shape, run.hid.products))
     }
 
-    fn seal(self, run: &FlatRun<'p, Self>, tx: &mut BinTranscript) -> Option<Vec<SparseQuery>> {
+    fn seal(self, run: &FlatRun<'p, Self, E>, tx: &mut BinTranscript) -> Option<Vec<SparseQuery<E>>> {
         self.seal_verifier(run.hid.cross, run.hid.opened, tx)
     }
 
-    fn batch(_: &[(Vec<BinExt>, Self::V)], _: &[u64], _: &[BinExt], _: &mut BinTranscript) -> Option<Claim> {
+    fn batch(_: &[(Vec<E>, Self::V)], _: &[u64], _: &[E], _: &mut BinTranscript) -> Option<Claim<E>> {
         None
     }
 
     fn hbatch(
-        claims: &[(Vec<BinExt>, Self::V)],
+        claims: &[(Vec<E>, Self::V)],
         words: &[u64],
-        sent: &[BinExt],
+        sent: &[E],
         base: usize,
         tx: &mut BinTranscript,
-    ) -> Option<(Claim, Option<SparseQuery>)> {
-        let points: Vec<&[BinExt]> = claims.iter().map(|(z, _)| z.as_slice()).collect();
+    ) -> Option<(Claim<E>, Option<SparseQuery<E>>)> {
+        let points: Vec<&[E]> = claims.iter().map(|(z, _)| z.as_slice()).collect();
         let values = claims.iter().map(|(_, v)| v.clone()).collect();
-        let mut alg = Padded::new(base);
+        let mut alg = Padded::<E>::new(base);
         let r = crate::claim_batch_lean::receive(&mut alg, tx, words, &points, values, None, sent)?;
         if alg.bad() || alg.queries.len() > 1 {
             return None;
@@ -290,7 +290,7 @@ impl<'p> Mode<'p> for Recorder<'p> {
         Some(((r.point, r.value), alg.queries.pop()))
     }
 
-    fn fold(tx: &mut BinTranscript, queries: &[SparseQuery]) -> Option<Option<SparseQuery>> {
+    fn fold(tx: &mut BinTranscript, queries: &[SparseQuery<E>]) -> Option<Option<SparseQuery<E>>> {
         crate::seal_lean::fold(tx, queries)
     }
 }
@@ -341,11 +341,11 @@ pub(crate) fn verify_logged<E: MulField>(
 
 /// Run `FlatC.verify` in the hiding mode (ending `2`): every run on its recorder with its product
 /// check, the hiding claim batch, the bank fold.
-pub(crate) fn verify_hiding<'p>(
+pub(crate) fn verify_hiding<'p, E: MulField>(
     binding: &[u64],
-    runs: Vec<FlatRun<'p, Recorder<'p>>>,
-    ending: Ending,
-) -> Option<(BinTranscript, Verdict<crate::hidden::Hid>)> {
+    runs: Vec<FlatRun<'p, Recorder<'p, E>, E>>,
+    ending: Ending<E>,
+) -> Option<(BinTranscript, Verdict<crate::hidden::Hid<E>, E>)> {
     if !matches!(ending, Ending::Hiding { .. }) {
         return None;
     }
