@@ -497,7 +497,7 @@ impl<B: PrimeField, S: Scalar<Base = B>> InputMap<S> for SidecarInput<'_, B> {
     }
 }
 
-/// The prover's phase times, printed to stderr when `SIDECAR_TRACE` is set.
+/// The prover's and the verifier's phase times, printed to stderr when `SIDECAR_TRACE` is set.
 pub(crate) struct Phases {
     on: bool,
     last: std::time::Instant,
@@ -1175,6 +1175,7 @@ impl<B: PrimeField> Sidecar<B> {
         if self.linked.is_some() || self.table.is_some() == matches!(check, TableCheck::Off) {
             return Err(SidecarError::Layout);
         }
+        let mut phase = Phases::new();
         self.check_fin(fin)?;
         let mut t = self.transcript(pub_bits, fin);
         t.absorb(b"root", &proof.commitment.root);
@@ -1204,8 +1205,10 @@ impl<B: PrimeField> Sidecar<B> {
         let z2 = B::sample_transcript(&mut t);
         let (z1p, z2p) = build_z_powers(self.template.num_checks(), z1, z2);
         let layers = make_layer_views(&self.template, &z1p, &z2p);
+        phase.mark("statement and layers");
         let mut lin =
             quad_gkr::verify_layers(&self.input_map(pub_bits, fin), &layers, self.gkr_mask_base, &proof.gkr, &mut t)?;
+        phase.mark("gkr");
         let mut table_parts = None;
         if let (Some(tc), Some(to)) = (&table, &proof.table) {
             let (rho, gpow) = self.table_challenges::<S>(&mut t);
@@ -1214,13 +1217,18 @@ impl<B: PrimeField> Sidecar<B> {
             self.add_table_rows(&mut lin, &rho, &gpow, to.u, lambda);
             table_parts = Some((tc, to, rho, gpow));
         }
+        phase.mark("table rows");
         basefold::verify(&self.params, &proof.commitment, &lin.form, lin.claim, &proof.basefold, &mut t)?;
+        phase.mark("open");
         if let Some((tc, to, rho, gpow)) = table_parts {
             let (_, tl) = self.table.as_ref().expect("a table");
             let mu = S::sample_transcript(&mut t);
             let form = self.table_form(&rho, &gpow, &tc.zeta, mu);
+            phase.mark("table form");
             basefold::verify(&tl.params, &tc.root, &form, to.u + mu * tc.value, &to.opening, &mut t)?;
+            phase.mark("table open");
         }
+        phase.print_as(|| format!("sidecar verify n={} log_deg={}", self.n, self.params.log_deg));
         Ok(match check {
             TableCheck::Commit => table,
             _ => None,
