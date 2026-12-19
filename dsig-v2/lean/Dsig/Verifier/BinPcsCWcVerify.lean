@@ -1,4 +1,5 @@
 import Dsig.Verifier.BinPcsCWcLoops
+import Dsig.Spine.OpeningHonest
 
 /-!
 # The one entry `BinPcsC.verifyBoundAll` on a statement with a word claim
@@ -402,10 +403,141 @@ theorem verifyWords_opening_sound [Permutation] (ms : MerkleSuite) (r : Row) (hr
     (wEvalOfWords claims wc) (baseFoldOf ms r root pf) merkleCollision members hhonest hbf
     (fun m hm => (hfalse m hm).imp id fun h => ⟨wcOn wc, rfl, h⟩) hnocoll
 
+/-! ### The honest member with a word claim
+
+`hhonest` of `verifyWords_opening_sound` has an instance at every word: the member `pcs::open`
+folds (`OpeningHonest.honestMember` with the deployed operator) against `claimWeight`, the
+ring-switching weight with the word claim's terms batched in. Its sum starts at the verifier's
+batch (`OpeningHonest.claimWeight_start`) and its weight extends to `wEvalOfWords`
+(`mle_claimWeight`, through `eqAtIndex` being the extension of an index's indicator). -/
+
+open Dsig.Spine.UniformZkByteCodec (eqAtIndex)
+open LawfulCommRing
+open Dsig.Crypto.RingSwitchSubfield (ind)
+open Dsig.Spine (bitsNat)
+open Dsig.Category (mle)
+open Dsig.Spine.BinPcsVerifyEval (mle_add' mle_mul' mle_zero' wEvalOf_eq_mle)
+open Dsig.Spine.OpeningHonest (wordInd claimWeight claimWeight_honest honestMember yOp yHigh leading)
+
+/-- Factors of `eqAtIndex` from position `k`: `Π_t (if bit (k + t) of i then x_t else 1 + x_t)`. -/
+theorem zipIdx_foldl_mul (i : Nat) : ∀ (l : List E) (k : Nat) (a : E),
+    (l.zipIdx k).foldl (fun acc (p : E × Nat) => mul acc (if i.testBit p.2 then p.1 else add one p.1)) a =
+      mul a ((l.zipIdx k).foldl (fun acc (p : E × Nat) => mul acc (if i.testBit p.2 then p.1 else add one p.1)) one)
+  | [], _, a => by simp [mul_one]
+  | x :: l, k, a => by
+    simp only [List.zipIdx_cons, List.foldl_cons]
+    rw [zipIdx_foldl_mul i l (k + 1), zipIdx_foldl_mul i l (k + 1) (mul one _), one_mul, mul_assoc]
+
+theorem zipIdx_foldl_shift : ∀ (l : List E) (k i : Nat),
+    (l.zipIdx (k + 1)).foldl (fun acc (p : E × Nat) => mul acc (if i.testBit p.2 then p.1 else add one p.1)) one =
+      (l.zipIdx k).foldl (fun acc (p : E × Nat) => mul acc (if (i / 2).testBit p.2 then p.1 else add one p.1)) one
+  | [], _, _ => rfl
+  | x :: l, k, i => by
+    simp only [List.zipIdx_cons, List.foldl_cons]
+    rw [zipIdx_foldl_mul i l (k + 1 + 1), zipIdx_foldl_mul (i / 2) l (k + 1), zipIdx_foldl_shift l (k + 1) i,
+      Nat.testBit_div_two]
+
+theorem eqAtIndex_cons (r : E) (rs : List E) (i : Nat) :
+    eqAtIndex (r :: rs) i = mul (if i.testBit 0 then r else add one r) (eqAtIndex rs (i / 2)) := by
+  unfold eqAtIndex
+  simp only [List.zipIdx, List.zipIdx_cons, List.foldl_cons]
+  rw [zipIdx_foldl_mul i rs 1, zipIdx_foldl_shift rs 0 i, one_mul]
+
+/-- **The indicator of `i` extends to `eqAtIndex`.** -/
+theorem mle_ind_eqAtIndex : ∀ (rp : List E) (i : Nat), i < 2 ^ rp.length →
+    mle rp (fun bs => ind (decide (bitsNat bs = i))) = eqAtIndex rp i
+  | [], i, h => by
+    have : i = 0 := by simp at h; omega
+    subst this; rfl
+  | r :: rs, i, h => by
+    have hlt : i / 2 < 2 ^ rs.length := by rw [List.length_cons, Nat.pow_succ] at h; omega
+    have ih := mle_ind_eqAtIndex rs (i / 2) hlt
+    rw [eqAtIndex_cons]
+    simp only [mle]
+    by_cases hb : i % 2 = 1
+    · have hf : (fun bs => (ind (decide (bitsNat (false :: bs) = i)) : E)) = fun _ => zero := funext fun bs => by
+        simp only [bitsNat, Bool.false_eq_true, ↓reduceIte]
+        rw [decide_eq_false (by omega)]; rfl
+      have ht : (fun bs => (ind (decide (bitsNat (true :: bs) = i)) : E)) =
+          fun bs => ind (decide (bitsNat bs = i / 2)) := funext fun bs => by
+        simp only [bitsNat, ↓reduceIte]
+        congr 1; exact decide_eq_decide.mpr ⟨fun e => by omega, fun e => by omega⟩
+      rw [hf, ht, mle_zero', ih, show i.testBit 0 = true by simp [Nat.testBit_zero, hb]]
+      simp only [↓reduceIte]
+      field_alg
+    · have hf : (fun bs => (ind (decide (bitsNat (false :: bs) = i)) : E)) =
+          fun bs => ind (decide (bitsNat bs = i / 2)) := funext fun bs => by
+        simp only [bitsNat, Bool.false_eq_true, ↓reduceIte]
+        congr 1; exact decide_eq_decide.mpr ⟨fun e => by omega, fun e => by omega⟩
+      have ht : (fun bs => (ind (decide (bitsNat (true :: bs) = i)) : E)) = fun _ => zero := funext fun bs => by
+        simp only [bitsNat, ↓reduceIte]
+        rw [decide_eq_false (by omega)]; rfl
+      rw [hf, ht, mle_zero', ih, show i.testBit 0 = false by simp [Nat.testBit_zero]; omega]
+      simp only [Bool.false_eq_true, ↓reduceIte]
+      have hn : sub zero (eqAtIndex rs (i / 2)) = eqAtIndex rs (i / 2) := by
+        rw [show sub zero (eqAtIndex rs (i / 2)) = neg (eqAtIndex rs (i / 2)) by field_alg, neg_eq]
+      rw [hn]
+      field_alg
+
+theorem mle_wordInd (rp : List E) : ∀ (terms : List (Nat × E)) (A : List Bool → E),
+    (∀ t ∈ terms, t.1 < 2 ^ rp.length) →
+    mle rp (fun bs => terms.foldl (fun acc t => add acc (mul t.2 (ind (decide (bitsNat bs = t.1))))) (A bs)) =
+      terms.foldl (fun acc t => add acc (mul t.2 (eqAtIndex rp t.1))) (mle rp A)
+  | [], _, _ => rfl
+  | t :: ts, A, h => by
+    simp only [List.foldl_cons]
+    rw [mle_wordInd rp ts (fun bs => add (A bs) (mul t.2 (ind (decide (bitsNat bs = t.1)))))
+      (fun t' ht' => h t' (List.mem_cons_of_mem _ ht')), mle_add', mle_mul',
+      mle_ind_eqAtIndex rp t.1 (h t List.mem_cons_self)]
+
+/-- **The weight with the word claim extends to the verifier's `wEvalOfWords`.** -/
+theorem mle_claimWeight (claims : List (List E × E)) (wc : WordClaim) (rp : List E)
+    (hidx : ∀ t ∈ wc.terms, t.1 < 2 ^ rp.length) (hcl : ∀ cl ∈ claims, cl.1.length = 6 + rp.length)
+    (η α : E) :
+    mle rp (claimWeight rp.length claims (some (wcOn wc)) η α) = wEvalOfWords claims wc η α rp := by
+  show mle rp (fun bs => add (Dsig.Spine.BinPcsVerifySound.wf rp.length claims η α bs)
+      (mul (Dsig.Spine.etaPow η claims.length) (wordInd wc.terms bs))) =
+    add (wEvalOf claims η α rp) (mul (Dsig.Spine.etaPow η claims.length) (wc.mle rp))
+  rw [mle_add', mle_mul', wEvalOf_eq_mle claims η α rp hcl]
+  have h := mle_wordInd rp wc.terms (fun _ => zero) hidx
+  rw [mle_zero'] at h
+  exact congrArg (fun z => add _ (mul _ z)) h
+
+/-- The code's check of the word claim puts its indices on the cube: `wcBad` false (`wcOk`). -/
+theorem idx_lt_of_wcBad (r : Row) (claims : List (List E × E)) (wc : WordClaim)
+    (h : wcBad r claims.length (some wc) = false) : ∀ t ∈ wc.terms, t.1 < 2 ^ r.shape.wordVars := by
+  simp only [wcBad, Bool.not_eq_false', WordClaim.valid, Bool.and_eq_true, List.all_eq_true,
+    decide_eq_true_eq] at h
+  intro t ht
+  exact h.1.2 t ht
+
+/-- The member `pcs::open` folds for the word `w`, against the weight with the word claim. -/
+def deployedWordMember (r : Row) (w : Nat → GF2_64) (claims : List (List E × E)) (wc : WordClaim) :
+    Dsig.Spine.BinPcsMember bin320 :=
+  honestMember (yOp (leading r)) (yHigh (wordVars r) (leading r)) r.shape.wordVars r.shape.totalFolds
+    r.finalVars (claimWeight r.shape.wordVars claims (some (wcOn wc))) w
+
+/-- **`hhonest` of `verifyWords_opening_sound` holds at the member of every word.** At a row
+whose final polynomial has at most as many variables as the word (the hypothesis of
+`OpeningHonest.honestMembers_deployed`), for claims on `6 + wordVars` variables and a word claim
+the code accepts (`idx_lt_of_wcBad`). -/
+theorem deployedWordMember_honest (r : Row) (hfv : r.finalVars ≤ r.shape.wordVars)
+    (claims : List (List E × E)) (hcl : ∀ cl ∈ claims, cl.1.length = 6 + r.shape.wordVars)
+    (wc : WordClaim) (hidx : ∀ t ∈ wc.terms, t.1 < 2 ^ r.shape.wordVars) (w : Nat → GF2_64) :
+    (deployedWordMember r w claims wc).Honest r.shape claims (some (wcOn wc)) (finalEvalOf r.finalVars)
+      (wEvalOfWords claims wc) :=
+  claimWeight_honest r.shape hfv claims (some (wcOn wc)) (fun x hx t ht => by cases hx; exact hidx t ht)
+    (wEvalOfWords claims wc) (fun η α rs hrs => by
+      have h := mle_claimWeight claims wc (rs.map Prod.fst) (by rw [List.length_map, hrs]; exact hidx)
+        (by rw [List.length_map, hrs]; exact hcl) η α
+      rw [List.length_map, hrs] at h
+      exact h) _ _ w
+
 end sound
 
 #assert_std_axioms verifyBoundWords_turboShake verifyWordsAt_isOk sumcheckWC_model algebraWC_model
   verifyBoundWC_model wcPresent_words verifyBoundAll_words_model verifyWordsAt_accept
-  verifyBoundWords_accept batch_le_maxClaims_of_wcBad verifyWords_opening_sound
+  verifyBoundWords_accept batch_le_maxClaims_of_wcBad verifyWords_opening_sound eqAtIndex_cons
+  mle_ind_eqAtIndex mle_wordInd mle_claimWeight idx_lt_of_wcBad deployedWordMember_honest
 
 end Dsig.Verifier.BinPcsCWcVerify
