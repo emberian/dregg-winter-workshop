@@ -2898,6 +2898,11 @@ impl<E: MulField> CoVerifier<E> for IntMulCo<E> {
 #[cfg(test)]
 mod bitz_proto;
 
+/// Prototype of ember's CRT multiply (two exponent checks of 64-bit order, `GF(2^64)^*` and the
+/// torus of `GF(2^128)^*`), priced against this coprocessor, for measurement.
+#[cfg(test)]
+mod crt_proto;
+
 #[cfg(test)]
 mod tests {
     use super::*;
