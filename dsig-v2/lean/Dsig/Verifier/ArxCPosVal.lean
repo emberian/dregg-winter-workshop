@@ -24,6 +24,84 @@ section recv
 
 variable (env : Env E) (A B : Nat → Nat → Bool)
 
+/-- **The key part at the row point** (`ArxC.keyCst`): on a state `t` whose list holds the
+Lagrange bit weights at `bw`, `γ` at `g` and the row point at `sB`, the key part pushes the side
+tables at the zero slot (`10 w` entries) and then the constant `ArxCPos.cstC`, `f(0)` of the
+decoded program, leaving the rest of the state as it was. About `ArxC.keyCst`, the definition the
+native receiver runs, at the model instance. Hypotheses: `hok` the compiled `wordsOk`; `hs` the
+kernel contract of `ax_skip_pt`; the rest are discharged by `receive_val` from `outer`'s list
+(`outerList_facts`). -/
+theorem key_cst (hok : ArxC.wordsOk (Wd env.w) = true) (hs : env.skipPt = Dsig.Compiler.ArxSkip.skipPoint)
+    (hlen : nOuter env.w ≤ env.ch.length) (t : Tok env) (bw g sB : UInt64)
+    (hbwU : bw.toNat = nV env.w + 908) (hsBU : sB.toNat = 6 * nV env.w + 1165)
+    (hgU : g.toNat < t.s.length) (hsB : 7 * nV env.w + 1165 ≤ t.s.length) (hsmall : t.s.length < 2 ^ 20)
+    (hg : t.s.getD g.toNat zero = gamL env)
+    (hbw : ∀ j, j < 128 → t.s.getD (bw.toNat + j) zero = bwOf env (foL env A B).c.lam j)
+    (hpts : ∀ k, k < nV env.w → t.s.getD (sB.toNat + k) zero = chAt env (nV env.w - min (nV env.w) 8 + 2 + k)) :
+    ∃ mid : List E, mid.length = 10 * wdOf env.w ∧ ArxC.keyCst (H := Model env) t bw g sB =
+      ({ t with s := t.s ++ mid ++ [ArxCPos.cstC (cfgOf env.w A B) (foL env A B).c.lam (gamL env)
+        ((foL env A B).r.take (cfgOf env.w A B).kv1)] } : St E) := by
+  obtain ⟨hM1, hM64, hV104, hvm, hv0⟩ := words_facts env.w hok
+  have wf := Dsig.Verifier.ArxCPosModel.cfg_wf env.w hok A B
+  have hW := wdOf_pos env.w hok
+  have hwv : (ArxC.wOf (Model env)).toNat = wdOf env.w := rfl
+  have hWW : W env = wdOf env.w := rfl
+  have hkvu : (ArxC.kvOf (Model env) - 1).toNat = (cfgOf env.w A B).kv1 := rfl
+  have hkv1 : (cfgOf env.w A B).kv1 ≤ nV env.w := by
+    have := wf.hkv 0 (by simp [cfgOf, vsOf_length]; omega)
+    rwa [show Dsig.Compiler.ArxSkipSound.rv (cfgOf env.w A B).vs 0 = nV env.w from by
+      show Dsig.Compiler.ArxSkipSound.rv (vsOf env.w) 0 = _; rw [rv_vsOf env.w 0 (by omega), hv0]] at this
+  obtain ⟨hFr, -, -, -⟩ := foL_facts env A B hlen
+  unfold ArxC.keyCst
+  simp only [len_def]
+  generalize hst : ArxC.sideTabs (H := Model env) t bw g 0 0 = ts
+  generalize hcs : ArxC.cstSum (H := Model env) ts (UInt64.ofNat t.s.length + 2 * ArxC.wOf (Model env)) sB
+    (ArxC.kvOf (Model env) - 1) = cs
+  have es := (sideTabs_eq env hok t bw g 0 0 (by omega) (by rw [hbwU]; omega) hgU (by simp)).symm.trans hst
+  rw [hg, hbwU, show (0 : UInt64).toNat = 0 from rfl] at es
+  have hcs2 : (cs : E) = ArxCPos.cstC (cfgOf env.w A B) (foL env A B).c.lam (gamL env)
+      ((foL env A B).r.take (cfgOf env.w A B).kv1) := by
+    rw [← hcs, ← es, Dsig.Verifier.ArxCPosModel.cstOk env.w hok env rfl _ _ _ _
+      (fun jj b => baseV env t.s (nV env.w + 908) 0 0 (jj * wdOf env.w + b)) (gamL env)
+      (by simp [hWW]; omega) (by simp [hwv, hWW]; omega)
+      (fun i jj b hi hjj hb => by
+        have := side_entry env hok t.s (nV env.w + 908) 0 0 (gamL env) [] i jj b hi hjj hb
+        rw [List.append_nil] at this
+        have hidx : (UInt64.ofNat t.s.length + 2 * ArxC.wOf (Model env)).toNat = t.s.length + 2 * wdOf env.w := by
+          rw [UInt64.toNat_add, UInt64.toNat_mul, hwv, u_ofNat (by omega)]
+          simp only [UInt64.reduceToNat]
+          rw [Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)]
+        rw [hidx]; exact this)
+      (by rw [hsBU, hkvu]; simp [hWW]; omega)]
+    rw [hsBU, hkvu]
+    have hv : vec (t.s ++ (List.range (2 * W env)).map (baseV env t.s (nV env.w + 908) 0 0) ++
+        (List.range (8 * W env)).map (fun i => mul (sideC (gamL env) (i / (2 * W env))) (baseV env
+          t.s (nV env.w + 908) 0 0 (i % (2 * W env)))))
+        (6 * nV env.w + 1165) (cfgOf env.w A B).kv1 = (foL env A B).r.take (cfgOf env.w A B).kv1 := by
+      rw [hFr]
+      refine vec_eq _ _ _ _ (by simp [ptsL]; omega) fun k hk => ?_
+      rw [getD_left _ _ _ (by simp [hWW]; omega), getD_left _ _ _ (by omega), ← hsBU, hpts k (by omega),
+        List.getD_eq_getElem?_getD, List.getElem?_take]
+      simp [ptsL, show k < nV env.w by omega, chAt, hk]
+    have hbw' : ∀ j, j < 128 → t.s.getD (nV env.w + 908 + j) zero = bwOf env (foL env A B).c.lam j :=
+      fun j hj => by rw [← hbwU]; exact hbw j hj
+    have hb0 : ∀ jj b, jj < 2 → b < wdOf env.w →
+        baseV env t.s (nV env.w + 908) 0 0 (jj * wdOf env.w + b) =
+          ArxCPos.baseAt (cfgOf env.w A B) (foL env A B).c.lam [] jj b := fun jj b hjj hb => by
+      rw [baseV_at env A B hok hs _ _ _ _ _ hbw' jj b hjj hb]
+      rfl
+    rw [fOf_congr_base _ _ _ _ hb0]
+    dsimp only
+    rw [hv]
+    unfold ArxCPos.cstC
+    refine (ArxCPos.fOf_lin (cfgOf env.w A B) (fun h => eqTab [] h) (fun h => ArxCPos.baseH (cfgOf env.w A B).w
+      (foL env A B).c.lam h) (gamL env) _ (fun _ => false) _).trans ?_
+    exact sumTo_congr _ fun h _ => one_mul _
+  rw [← es, push_def, hcs2]
+  exact ⟨(List.range (2 * W env)).map (baseV env t.s (nV env.w + 908) 0 0) ++
+    (List.range (8 * W env)).map (fun i => mul (sideC (gamL env) (i / (2 * W env)))
+      (baseV env t.s (nV env.w + 908) 0 0 (i % (2 * W env)))), by simp [hWW]; omega, by simp only [List.append_assoc]⟩
+
 theorem receive_val (hok : ArxC.wordsOk (Wd env.w) = true) (hs : env.skipPt = Dsig.Compiler.ArxSkip.skipPoint)
     (hlen : nOuter env.w + 1 + PP env.w ≤ env.ch.length) :
     (ArxC.receive (H := Model env) ⟨[], 0, 0, true⟩).ok =
@@ -67,12 +145,11 @@ theorem receive_val (hok : ArxC.wordsOk (Wd env.w) = true) (hs : env.skipPt = Ds
     simp only [UInt64.toNat_add, UInt64.toNat_mul, UInt64.toNat_ofNat', hVu, UInt64.reduceToNat]; omega
   have hdnN : (UInt64.ofNat 0 + ArxC.rowVars (H := Model env) + 130).toNat = nV env.w + 130 := by
     simp only [UInt64.toNat_add, UInt64.toNat_ofNat', hVu, UInt64.reduceToNat]; omega
-  generalize ht12 : ArxC.sideTabs (H := Model env) (⟨X10 ++ [env.ch.getD (nOuter env.w) zero], nOuter env.w + 1,
+  generalize ht12 : ArxC.keyCst (H := Model env) (⟨X10 ++ [env.ch.getD (nOuter env.w) zero], nOuter env.w + 1,
       1 + nV env.w + nM env.w, ok1⟩ : St E) (UInt64.ofNat 0 + ArxC.rowVars (H := Model env) + 130 + 7 + ArxC.lagBW)
-      (UInt64.ofNat X10.length) 0 0 = t12
-  generalize hcst : ArxC.cstSum (H := Model env) t12 (UInt64.ofNat (X10 ++ [env.ch.getD (nOuter env.w) zero]).length +
-      2 * ArxC.wOf (Model env)) (UInt64.ofNat 0 + ArxC.rowVars (H := Model env) + 130 + 7 + 1027 + 1 + 5 * ArxC.rowVars (H := Model env))
-      (ArxC.kvOf (Model env) - 1) = cst
+      (UInt64.ofNat X10.length) (UInt64.ofNat 0 + ArxC.rowVars (H := Model env) + 130 + 7 + 1027 + 1 +
+        5 * ArxC.rowVars (H := Model env)) = t12
+  generalize hcst : ArxC.top (H := Model env) t12 = cst
   generalize htg : ArxC.Ops.add (H := Model env) (ArxC.sum (H := Model env) (ArxC.parts (Model env)) fun m =>
       ArxC.Ops.mul (H := Model env) (ArxC.pow (H := Model env) (ArxC.Ops.mul (H := Model env)
         (ArxC.Ops.mul (H := Model env) (gamL env) (gamL env)) (gamL env)) m) cst)
@@ -104,65 +181,45 @@ theorem receive_val (hok : ArxC.wordsOk (Wd env.w) = true) (hs : env.skipPt = Ds
       show Dsig.Compiler.ArxSkipSound.rv (vsOf env.w) 0 = _; rw [rv_vsOf env.w 0 (by omega), hv0]] at this
   have hkvu : (ArxC.kvOf (Model env) - 1).toNat = (cfgOf env.w A B).kv1 := rfl
   obtain ⟨hFr, hFlam, -, hFfin⟩ := foL_facts env A B (by omega)
-  -- `γ`'s side tables
+  -- the key part at the row point
   have hγ12 : (X10 ++ [env.ch.getD (nOuter env.w) zero]).getD (UInt64.ofNat X10.length).toNat zero = gamL env := by
     rw [u_ofNat (by omega), show X10.length = X10.length + 0 from rfl, getD_mid]; rfl
-  have e12 := (sideTabs_eq env hok ⟨X10 ++ [env.ch.getD (nOuter env.w) zero], nOuter env.w + 1, 1 + nV env.w + nM env.w,
-    ok1⟩ (UInt64.ofNat 0 + ArxC.rowVars (H := Model env) + 130 + 7 + ArxC.lagBW) (UInt64.ofNat X10.length) 0 0
-    (by simp; omega) (by simp only [List.length_append, List.length_singleton]; rw [hbwN]; omega)
-    (by simp only [List.length_append, List.length_singleton]; rw [u_ofNat (by omega)]; omega) (by simp)).symm.trans ht12
-  rw [hγ12, hbwN, show (0 : UInt64).toNat = 0 from rfl] at e12
   have hWW : W env = wdOf env.w := rfl
-  have hl12 : t12.s.length = X10.length + 1 + 10 * wdOf env.w := by rw [← e12]; simp [hWW]; omega
-  have hp12 : ∀ i, i < X10.length + 1 → t12.s.getD i zero = (X10 ++ [env.ch.getD (nOuter env.w) zero]).getD i zero :=
-    fun i hi => by
-      rw [← e12]; dsimp only
-      rw [getD_left _ _ _ (by simp [hWW]; omega), getD_left _ _ _ (by simp; omega)]
-  have hd12 : t12.d = nOuter env.w + 1 := by rw [← e12]
-  have hn12 : t12.n = 1 + nV env.w + nM env.w := by rw [← e12]
-  have hok12 : t12.ok = ok1 := by rw [← e12]
+  have hX1 : (X10 ++ [env.ch.getD (nOuter env.w) zero]).length = X10.length + 1 := by simp
   have hbw11 : ∀ j, j < 128 → (X10 ++ [env.ch.getD (nOuter env.w) zero]).getD (nV env.w + 908 + j) zero =
       bwOf env (chAt env (nV env.w - min (nV env.w) 8 + 1)) j := fun j hj => by
     rw [getD_left _ _ _ (by omega)]; exact hXbw j hj
+  obtain ⟨mid, hmidl, hk12⟩ := key_cst env A B hok hs (by omega)
+    (⟨X10 ++ [env.ch.getD (nOuter env.w) zero], nOuter env.w + 1, 1 + nV env.w + nM env.w, ok1⟩ : St E)
+    (UInt64.ofNat 0 + ArxC.rowVars (H := Model env) + 130 + 7 + ArxC.lagBW) (UInt64.ofNat X10.length)
+    (UInt64.ofNat 0 + ArxC.rowVars (H := Model env) + 130 + 7 + 1027 + 1 + 5 * ArxC.rowVars (H := Model env))
+    hbwN hsBN (by show _ < (X10 ++ _).length; rw [hX1, u_ofNat (by omega)]; omega)
+    (by show _ ≤ (X10 ++ _).length; rw [hX1]; omega) (by show (X10 ++ _).length < _; rw [hX1]; omega) hγ12
+    (fun j hj => by rw [hbwN, hbw11 j hj, hFlam])
+    (fun k hk => by rw [hsBN, getD_left _ _ _ (by omega), hXpts k hk])
+  rw [hk12] at ht12
+  have hs12 : t12.s = X10 ++ [env.ch.getD (nOuter env.w) zero] ++ mid ++
+      [ArxCPos.cstC (cfgOf env.w A B) (foL env A B).c.lam (gamL env) ((foL env A B).r.take (cfgOf env.w A B).kv1)] := by
+    rw [← ht12]
+  have hl12 : t12.s.length = X10.length + 1 + 10 * wdOf env.w + 1 := by
+    rw [hs12]; simp only [List.length_append, List.length_singleton, hmidl]
+  have hp12 : ∀ i, i < X10.length + 1 → t12.s.getD i zero = (X10 ++ [env.ch.getD (nOuter env.w) zero]).getD i zero :=
+    fun i hi => by
+      rw [hs12, List.append_assoc, getD_left _ _ _ (by rw [hX1]; exact hi)]
+  have hd12 : t12.d = nOuter env.w + 1 := by rw [← ht12]
+  have hn12 : t12.n = 1 + nV env.w + nM env.w := by rw [← ht12]
+  have hok12 : t12.ok = ok1 := by rw [← ht12]
   have hcst2 : cst = ArxCPos.cstC (cfgOf env.w A B) (chAt env (nV env.w - min (nV env.w) 8 + 1)) (gamL env)
       ((foL env A B).r.take (cfgOf env.w A B).kv1) := by
-    rw [← hcst, ← e12, Dsig.Verifier.ArxCPosModel.cstOk env.w hok env rfl _ _ _ _
-      (fun jj b => baseV env (X10 ++ [env.ch.getD (nOuter env.w) zero]) (nV env.w + 908) 0 0
-        (jj * wdOf env.w + b)) (gamL env) (by simp [hWW]; omega) (by simp [hwv, hWW]; omega)
-      (fun i jj b hi hjj hb => by
-        have := side_entry env hok (X10 ++ [env.ch.getD (nOuter env.w) zero]) (nV env.w + 908) 0 0 (gamL env) [] i jj b
-          hi hjj hb
-        rw [List.append_nil] at this
-        have hidx : (UInt64.ofNat (X10 ++ [env.ch.getD (nOuter env.w) zero]).length + 2 * ArxC.wOf (Model env)).toNat
-            = (X10 ++ [env.ch.getD (nOuter env.w) zero]).length + 2 * wdOf env.w := by
-          rw [UInt64.toNat_add, UInt64.toNat_mul, hwv, u_ofNat (by simp; omega)]
-          simp only [UInt64.reduceToNat, List.length_append, List.length_singleton]
-          rw [Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)]
-        rw [hidx]; exact this)
-      (by rw [hsBN, hkvu]; simp [hWW]; omega)]
-    rw [hsBN, hkvu]
-    have hv : vec ((X10 ++ [env.ch.getD (nOuter env.w) zero]) ++ (List.range (2 * W env)).map (baseV env
-        (X10 ++ [env.ch.getD (nOuter env.w) zero]) (nV env.w + 908) 0 0) ++
-        (List.range (8 * W env)).map (fun i => mul (sideC (gamL env) (i / (2 * W env))) (baseV env
-          (X10 ++ [env.ch.getD (nOuter env.w) zero]) (nV env.w + 908) 0 0 (i % (2 * W env)))))
-        (6 * nV env.w + 1165) (cfgOf env.w A B).kv1 = (foL env A B).r.take (cfgOf env.w A B).kv1 := by
-      rw [hFr]
-      refine vec_eq _ _ _ _ (by simp [ptsL]; omega) fun k hk => ?_
-      rw [getD_left _ _ _ (by simp [hWW]; omega), getD_left _ _ _ (by simp; omega), getD_left _ _ _ (by omega),
-        hXpts k (by omega), List.getD_eq_getElem?_getD, List.getElem?_take]
-      simp [ptsL, show k < nV env.w by omega, chAt, hk]
-    have hb0 : ∀ jj b, jj < 2 → b < wdOf env.w →
-        baseV env (X10 ++ [env.ch.getD (nOuter env.w) zero]) (nV env.w + 908) 0 0 (jj * wdOf env.w + b) =
-          ArxCPos.baseAt (cfgOf env.w A B) (chAt env (nV env.w - min (nV env.w) 8 + 1)) [] jj b := fun jj b hjj hb => by
-      rw [baseV_at env A B hok hs _ _ _ _ _ hbw11 jj b hjj hb]
-      rfl
-    rw [fOf_congr_base _ _ _ _ hb0]
-    dsimp only
-    rw [hv]
-    unfold ArxCPos.cstC
-    refine (ArxCPos.fOf_lin (cfgOf env.w A B) (fun h => eqTab [] h) (fun h => ArxCPos.baseH (cfgOf env.w A B).w
-      (chAt env (nV env.w - min (nV env.w) 8 + 1)) h) (gamL env) _ (fun _ => false) _).trans ?_
-    exact sumTo_congr _ fun h _ => one_mul _
+    rw [← hcst, ← hFlam]
+    unfold ArxC.top
+    rw [get_def, len_def, UInt64.toNat_sub_of_le _ _ (by
+      apply UInt64.le_iff_toNat_le.2; rw [u_ofNat (by omega)]; simp only [UInt64.reduceToNat]; omega),
+      u_ofNat (by omega), hl12, hs12]
+    rw [show X10.length + 1 + 10 * wdOf env.w + 1 - (1 : UInt64).toNat =
+      (X10 ++ [env.ch.getD (nOuter env.w) zero] ++ mid).length + 0 by
+        simp only [List.length_append, List.length_singleton, hmidl, UInt64.reduceToNat]; omega, getD_mid]
+    rfl
   have hPb : (ArxC.saOf (Model env) + ArxC.hvOf (Model env)).toNat ≤ 41 := by rw [hPu]; unfold PP; omega
   have hPb' : PP env.w ≤ 41 := by unfold PP; omega
   have hMv : (ArxC.parts (Model env)).toNat = (cfgOf env.w A B).vs.length := by
@@ -244,7 +301,7 @@ theorem receive_val (hok : ArxC.wordsOk (Wd env.w) = true) (hs : env.skipPt = Ds
   have hl14 : t14.s.length = t13.s.length + PP env.w := by rw [hs14, List.length_append, hrhoL]
   have hl15 : t15.s.length = t14.s.length + ArxCPos.per (cfgOf env.w A B) * nM env.w := by
     rw [hs15, List.length_append, hvl]
-  clear hX10 ho hXden hXfin hok1 hγ hdnN ht12 hcst2 hcst htg ht13 ht14 ht15 hFfin hγ12 e12 hd12 hn12 hok12 hPb hMv e13
+  clear hX10 ho hXden hXfin hok1 hγ hdnN ht12 hcst2 hcst htg ht13 ht14 ht15 hFfin hγ12 hk12 hs12 hd12 hn12 hok12 hPb hMv e13
     hfl13 e14 hd14 hn14 hok14 hperu hvm hsa40 hok' wf hkvu hkv1 hsb hPu hVu hFr hWp
   have hX15 : ∀ i, i < X10.length + 1 →
       t15.s.getD i zero = (X10 ++ [env.ch.getD (nOuter env.w) zero]).getD i zero := fun i hi => by
@@ -267,6 +324,6 @@ theorem receive_val (hok : ArxC.wordsOk (Wd env.w) = true) (hs : env.skipPt = Ds
 
 end recv
 
-#assert_std_axioms receive_val
+#assert_std_axioms key_cst receive_val
 
 end Dsig.Verifier.ArxCPosVal
