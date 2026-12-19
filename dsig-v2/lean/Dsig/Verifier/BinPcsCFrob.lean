@@ -157,9 +157,9 @@ def sTabM (pows : List E) (a : Nat) : E :=
 theorem sTabGo_model (bP : Nat) (P : List E) (hbP32 : bP + 64 < 2 ^ 32) :
     ∀ (n a : Nat) (tk : Tok) (wpre : List UInt64), tk.ws = wpre ++ row a → bP + 64 ≤ tk.s.length →
       (∀ u < 64, tk.s.getD (bP + u) zero = P.getD u zero) → wpre.length + 64 * (n + 1) < 2 ^ 32 →
-      ∃ wsx, sTabGo (H := W) (UInt64.ofNat bP) (UInt64.ofNat wpre.length) (UInt64.ofNat n) tk =
+      ∃ wsx, wsx.length = 64 * n ∧ sTabGo (H := W) (UInt64.ofNat bP) (UInt64.ofNat wpre.length) (UInt64.ofNat n) tk =
         { tk with s := tk.s ++ (List.range' a n).map (sTabM P), ws := tk.ws ++ wsx }
-  | 0, a, tk, wpre, _, _, _, _ => ⟨[], by rw [sTabGo]; simp only [not_lt_zero', ↓reduceDIte]; simp⟩
+  | 0, a, tk, wpre, _, _, _, _ => ⟨[], rfl, by rw [sTabGo]; simp only [not_lt_zero', ↓reduceDIte]; simp⟩
   | n + 1, a, tk, wpre, hws, hbP, hP, hwl => by
     obtain ⟨hp, hs⟩ := toNat_ofNat_succ_pred (n := n) (by omega)
     rw [sTabGo]
@@ -205,7 +205,7 @@ theorem sTabGo_model (bP : Nat) (P : List E) (hbP32 : bP + 64 < 2 ^ 32) :
       rw [m_lenW]; show UInt64.ofNat tk.ws.length = _; rw [hws]
     rw [hlw, sqW_model words pf claims ({ tk with s := tk.s ++ [sTabM P a] } : Tok) wpre a hws (by omega)]
     have hrl : (row a).length = 64 := by simp [row]
-    obtain ⟨wsx, hwsx⟩ := sTabGo_model bP P hbP32 n (a + 1)
+    obtain ⟨wsx, hwl, hwsx⟩ := sTabGo_model bP P hbP32 n (a + 1)
       { ({ tk with s := tk.s ++ [sTabM P a] } : Tok) with ws := ({ tk with s := tk.s ++ [sTabM P a] } : Tok).ws ++ row (a + 1) }
       (wpre ++ row a) (by show tk.ws ++ row (a + 1) = _; rw [hws])
       (by simp; omega)
@@ -213,7 +213,7 @@ theorem sTabGo_model (bP : Nat) (P : List E) (hbP32 : bP + 64 < 2 ^ 32) :
         show (tk.s ++ [sTabM P a]).getD (bP + u) zero = _
         rw [getD_prefix _ _ _ (by omega), hP u hu])
       (by simp [hrl]; omega)
-    refine ⟨row (a + 1) ++ wsx, hwsx.trans ?_⟩
+    refine ⟨row (a + 1) ++ wsx, by rw [List.length_append, hwl]; simp only [row, List.length_map, List.length_range]; omega, hwsx.trans ?_⟩
     simp only [List.append_assoc, List.range'_succ, List.map_cons, List.singleton_append]
 
 /-- **The compiled `Y`-multiples summed under a mask** (`t_tab`'s inner sum). -/
@@ -380,10 +380,10 @@ theorem frobCoeffs_toList (α : E) :
   simp only [Option.map_some, Option.getD_some, tTabM, sTabM, hg]
 
 /-- **The compiled `RingFrobCoeffs::new(powers_alpha(alpha))`** pushes, last, the 320
-coefficients of `frobCoeffs (powersAlpha alpha)`, after 389 other values, and appends to the word
-list. -/
+coefficients of `frobCoeffs (powersAlpha alpha)`, after 389 other values, and appends 4,160 words to
+the word list. -/
 theorem frobCoeffsC_model (alpha : W) (tk : Tok) (hl : tk.s.length < 2 ^ 30) (hw : tk.ws.length < 2 ^ 30) :
-    ∃ mid wsx, mid.length = 389 ∧ frobCoeffsC (H := W) alpha tk =
+    ∃ mid wsx, mid.length = 389 ∧ wsx.length = 4160 ∧ frobCoeffsC (H := W) alpha tk =
       { tk with s := tk.s ++ mid ++ (frobCoeffs (powersAlpha (show E from alpha))).toList, ws := tk.ws ++ wsx } := by
   have h1 : BinPcsC.powGo (H := W) alpha Ops.one 320 tk = { tk with s := tk.s ++ powList 320 one (show E from alpha) } :=
     powGo_model words pf claims alpha 320 Ops.one tk (by decide)
@@ -392,7 +392,7 @@ theorem frobCoeffsC_model (alpha : W) (tk : Tok) (hl : tk.s.length < 2 ^ 30) (hw
   have hPl : P.length = 320 := by rw [← hPd]; exact powList_length 320 _ _
   have h2 : pushDual (H := W) 0 64 ({ tk with s := tk.s ++ P } : Tok) = { tk with s := tk.s ++ P, ws := tk.ws ++ row 0 } := by
     rw [pushDual_model, row_zero]
-  obtain ⟨wsx, h3⟩ := sTabGo_model words pf claims tk.s.length P (by omega) 64 0
+  obtain ⟨wsx, hwl3, h3⟩ := sTabGo_model words pf claims tk.s.length P (by omega) 64 0
     { tk with s := tk.s ++ P, ws := tk.ws ++ row 0 } tk.ws rfl (by simp [hPl])
     (fun u hu => by show (tk.s ++ _).getD (tk.s.length + u) zero = _; rw [getD_block]) (by omega)
   generalize hSd : (List.range' 0 64).map (sTabM P) = S at h3
@@ -417,7 +417,7 @@ theorem frobCoeffsC_model (alpha : W) (tk : Tok) (hl : tk.s.length < 2 ^ 30) (hw
         show tk.s.length + 320 + a = (tk.s ++ P).length + a by simp [hPl], getD_block, ← hSd,
         List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_range' ha]
       simp)
-  refine ⟨P ++ S ++ T, row 0 ++ wsx, by simp [hPl, hSl, hTl], ?_⟩
+  refine ⟨P ++ S ++ T, row 0 ++ wsx, by simp [hPl, hSl, hTl], by simp [row, hwl3], ?_⟩
   unfold frobCoeffsC
   dsimp only
   rw [m_len]

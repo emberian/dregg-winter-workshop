@@ -401,14 +401,14 @@ name), every proof whose lane lists hold 64 values each and whose lane and final
 are below `2^24` (what `BinPcsProof::from_bytes` gives; the shape checks refuse anything else
 before the coins are used), and every token: `BinPcsC.coinsBound` pushes `eta`, `alpha` and every
 round's pair of the coins `BinPcsVerify.coinsBound` draws from the token's transcript, appends the
-grinding word and the query indices to the word list, and checks nothing. -/
+grinding word and the query indices to the word list, checks nothing and leaves the digest list. -/
 theorem coinsBound_model (ms : MerkleSuite) (r : Row) (hr : rowOk r = true) (hdb : ms.db ∈ digestWidths)
     (hfit : ∀ l ∈ pf.lanes, l.length = 64) (hL : pf.lanes.length < 2 ^ 24) (hF : pf.final.length < 2 ^ 24)
     (tk : Tok) :
     let c := Spine.BinPcsVerify.coinsBound ms r pf tk.tr
     let tk' := BinPcsC.coinsBound (H := V (descriptorWords ms r) pf claims) tk
     tk'.s = tk.s ++ c.eta :: c.alpha :: pairsFlat c.rs ∧
-      tk'.ws = tk.ws ++ (c.powWord :: c.qIdx).map UInt64.ofNat ∧ tk'.ok = tk.ok := by
+      tk'.ws = tk.ws ++ (c.powWord :: c.qIdx).map UInt64.ofNat ∧ tk'.ok = tk.ok ∧ tk'.ds = tk.ds := by
   have hr' := RowOk.of hr
   have hnst := hr'.nst
   have hK : (pwordM pf 0 0).toNat = pf.lanes.length :=
@@ -487,7 +487,7 @@ theorem coinsBound_model (ms : MerkleSuite) (r : Row) (hr : rowOk r = true) (hdb
   rw [coinsBound_eq]
   dsimp only
   rw [hcb, e8, e9, hqb, queries_model ms r pf claims hr']
-  refine ⟨?_, ?_, rfl⟩
+  refine ⟨?_, ?_, rfl, rfl⟩
   · show tk.s ++ [ee.1] ++ [aa.1] ++ pairsFlat fs.1 ++ pairsFlat ts.1 = _
     rw [pairsFlat_append]
     simp only [List.append_assoc, List.cons_append]

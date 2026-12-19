@@ -164,7 +164,7 @@ theorem coinsBound_model_of_decode (hdb : ms.db ∈ digestWidths) (tk : Tok) :
     let c := Spine.BinPcsVerify.coinsBound ms r pf tk.tr
     let tk' := BinPcsC.coinsBound (H := V (descriptorWords ms r) pf claims) tk
     tk'.s = tk.s ++ c.eta :: c.alpha :: BinPcsCCoins.pairsFlat c.rs ∧
-      tk'.ws = tk.ws ++ (c.powWord :: c.qIdx).map UInt64.ofNat ∧ tk'.ok = tk.ok :=
+      tk'.ws = tk.ws ++ (c.powWord :: c.qIdx).map UInt64.ofNat ∧ tk'.ok = tk.ok ∧ tk'.ds = tk.ds :=
   have hf := decodeProof_fits db bytes pf hdec
   BinPcsCCoins.coinsBound_model (pf := pf) (claims := claims) ms r hr hdb hf.lanes64 (by have := hf.lanes; omega)
     (by have := hf.final; omega) tk
