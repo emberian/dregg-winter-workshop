@@ -35,11 +35,12 @@
 use dsig_binfield::ext::{dot, pair_products_c02};
 use dsig_binfield::poly::{eq_at_index, eq_eval, eq_table, fold};
 use dsig_binfield::wire::{COUNT_BYTES, Reader, Writer};
-use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript};
+use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript, ChallengeField};
 use dsig_field::par;
 use dsig_field::rng::XofRng;
 
 use crate::hidden::{Algebra, Coprocessor, HiddenShape, Plain, PublicHeader, Tx};
+use crate::intmul::MulField;
 use crate::layout::Layout;
 use crate::lean_arena::Arena;
 use crate::slab::{Claim, CoProver, CoVerifier, Bits};
@@ -180,24 +181,24 @@ pub struct Wiring {
 
 /// One touched block's share of the wiring sum and its sumcheck.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WiringPart {
+pub struct WiringPart<E: ChallengeField = BinExt> {
     /// `s_B = sum_{x in B} W(x) m(x)`.
-    pub sum: BinExt,
-    pub rounds: Vec<[BinExt; 2]>,
+    pub sum: E,
+    pub rounds: Vec<[E; 2]>,
     /// `m~(rho_B || sel_B)`.
-    pub value: BinExt,
+    pub value: E,
 }
 
 /// One [`WiringPart`] per touched block of the cover, in cover order.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WiringProof {
-    pub parts: Vec<WiringPart>,
+pub struct WiringProof<E: ChallengeField = BinExt> {
+    pub parts: Vec<WiringPart<E>>,
 }
 
-impl WiringProof {
+impl<E: ChallengeField> WiringProof<E> {
     /// Field elements of the proof, in bytes.
     pub fn byte_len(&self) -> usize {
-        self.parts.iter().map(|p| dsig_binfield::BIN_EXT_BYTES * (2 * p.rounds.len() + 2)).sum()
+        self.parts.iter().map(|p| E::BYTES * (2 * p.rounds.len() + 2)).sum()
     }
 
     /// Length of [`Self::to_bytes`]: [`Self::byte_len`] plus the word counts.
@@ -206,7 +207,7 @@ impl WiringProof {
     }
 
     /// `count(parts)`, then per part `count(rounds)`, `sum`, each round's `c0, c2`, `value`,
-    /// every element as [`BinExt::to_bytes`] (40 bytes, five little-endian limbs).
+    /// every element as [`ChallengeField::to_bytes`] (`E::BYTES` bytes, little-endian limbs).
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut w = Writer::with_capacity(self.wire_len());
         w.count(self.parts.len());
@@ -221,22 +222,29 @@ impl WiringProof {
         w.finish()
     }
 
-    /// The inverse of [`Self::to_bytes`]. Every 40-byte string is a field element, so the
-    /// encoding is canonical once the length is exact; a short or long input is refused.
-    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+    /// The inverse of [`Self::to_bytes`]. Every `E::BYTES`-byte string is a field element, so
+    /// the encoding is canonical once the length is exact; a short or long input is refused.
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
         let mut r = Reader::new(bytes);
-        let parts = r.count_within(usize::MAX, COUNT_BYTES + 2 * BIN_EXT_BYTES)?;
+        let parts = r.count_within(usize::MAX, COUNT_BYTES + 2 * E::BYTES)?;
         let mut out = Vec::with_capacity(parts);
         for _ in 0..parts {
-            let rounds = r.count_within(usize::MAX, 2 * BIN_EXT_BYTES)?;
-            let sum = r.ext()?;
-            let flat = r.exts(rounds.checked_mul(2)?)?;
+            let rounds = r.count_within(usize::MAX, 2 * E::BYTES)?;
+            let sum = r.field()?;
+            let flat = r.fields(rounds.checked_mul(2)?)?;
             let rounds = flat.chunks_exact(2).map(|c| [c[0], c[1]]).collect();
-            let value = r.ext()?;
+            let value = r.field()?;
             out.push(WiringPart { sum, rounds, value });
         }
         r.finish()?;
         Some(Self { parts: out })
+    }
+}
+
+impl WiringProof {
+    /// [`WiringProof::decode`] at `GF(2^320)`.
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        Self::decode(bytes)
     }
 }
 
@@ -324,25 +332,23 @@ fn mark_progression(cover: &[(usize, usize)], touched: &mut [bool], start: usize
 /// `b < len`, a run inside one word (`pos % 64 + len <= 64`). `weights` is always
 /// `eq(r[..k], .)` for the walk's one point `r`, so runs with the same offset in their word,
 /// length and `weights.len()` have the same bit weights.
-trait WeightTarget {
-    fn bit(&mut self, pos: usize, c: Coef);
-    fn run(&mut self, pos: usize, len: usize, c: Coef, weights: &[BinExt]);
+trait WeightTarget<E: ChallengeField> {
+    fn bit(&mut self, pos: usize, c: Coef<E>);
+    fn run(&mut self, pos: usize, len: usize, c: Coef<E>, weights: &[E]);
 }
 
 /// A coefficient of the walk: its value `e`, and `src = (b << 32) | k` when `e` is constraint
 /// `k`'s own weight in compact block `b`, `e = Sources::e(src)`, which a packed record keeps in
-/// place of the value ([`Coef::EXPLICIT`] for a value with another factor).
+/// place of the value ([`COEF_EXPLICIT`] for a value with another factor).
 #[derive(Clone, Copy)]
-struct Coef {
-    e: BinExt,
+struct Coef<E: ChallengeField = BinExt> {
+    e: E,
     src: u64,
 }
 
-impl Coef {
-    const EXPLICIT: u64 = u64::MAX;
-
-    fn explicit(e: BinExt) -> Self {
-        Self { e, src: Self::EXPLICIT }
+impl<E: ChallengeField> Coef<E> {
+    fn explicit(e: E) -> Self {
+        Self { e, src: COEF_EXPLICIT }
     }
 }
 
@@ -350,14 +356,14 @@ impl Coef {
 /// `hi_scale_b eq(r_k, k) = lo[b][k mod 2^lo_vars[b]] hi[b][k >> lo_vars[b]]`, the block's
 /// `hi_scale` multiplied into its high table.
 #[derive(Default)]
-struct Sources {
-    lo: Vec<Vec<BinExt>>,
-    hi: Vec<Vec<BinExt>>,
+struct Sources<E: ChallengeField = BinExt> {
+    lo: Vec<Vec<E>>,
+    hi: Vec<Vec<E>>,
     lo_vars: Vec<u32>,
 }
 
-impl Sources {
-    fn new(r: &[BinExt], blocks: &[PlacedBlock]) -> Self {
+impl<E: ChallengeField> Sources<E> {
+    fn new(r: &[E], blocks: &[PlacedBlock<E>]) -> Self {
         let mut out = Self::default();
         for blk in blocks {
             let r_k = &r[blk.b_vars..blk.vars];
@@ -377,17 +383,20 @@ impl Sources {
     }
 
     #[inline(always)]
-    fn e(&self, src: u64) -> BinExt {
+    fn e(&self, src: u64) -> E {
         let (b, i, j) = self.split(src);
         self.lo[b][i] * self.hi[b][j]
     }
 }
 
+/// [`Coef::src`] of a value with another factor than a constraint's own weight.
+const COEF_EXPLICIT: u64 = u64::MAX;
+
 /// The bit pattern of a run: its offset in its word, its length and its weight table's size.
 type RunShape = (usize, usize, usize);
 
 /// A run, or each of its bits when it crosses a word.
-fn send_run(target: &mut impl WeightTarget, pos: usize, len: usize, c: Coef, weights: &[BinExt]) {
+fn send_run<E: ChallengeField>(target: &mut impl WeightTarget<E>, pos: usize, len: usize, c: Coef<E>, weights: &[E]) {
     if pos % 64 + len <= 64 {
         target.run(pos, len, c, weights);
     } else {
@@ -404,11 +413,11 @@ fn send_run(target: &mut impl WeightTarget, pos: usize, len: usize, c: Coef, wei
 /// as an index `EXPLICIT_INDEX | i` into `values`. At the point of the six rounds a bit `b` weighs
 /// `eq[b]` and a run `sum_b weights[b] eq[o + b]`.
 #[derive(Default)]
-struct PackedRecord {
+struct PackedRecord<E: ChallengeField = BinExt> {
     /// Per group, its entries' words and sources.
     by_group: Vec<(Vec<u32>, Vec<u64>)>,
-    values: Vec<BinExt>,
-    shapes: Vec<(RunShape, Vec<BinExt>)>,
+    values: Vec<E>,
+    shapes: Vec<(RunShape, Vec<E>)>,
     /// The shape index of each run `(o, len, 64)` at `65 o + len` (`u32::MAX` before its first).
     eq6_shapes: Vec<u32>,
 }
@@ -419,15 +428,15 @@ const EXPLICIT_INDEX: u64 = 1 << 63;
 /// The factors of a record's entries, each entry the product of two of them: every block's low
 /// table, then high tables (one per block, or one per group and block), then one, then the
 /// explicit values.
-struct Factors {
-    table: Vec<BinExt>,
+struct Factors<E: ChallengeField = BinExt> {
+    table: Vec<E>,
     lo_at: Vec<u32>,
     one_at: u32,
     explicit_at: u32,
 }
 
-impl Factors {
-    fn new(sources: &Sources) -> Self {
+impl<E: ChallengeField> Factors<E> {
+    fn new(sources: &Sources<E>) -> Self {
         let mut table = Vec::new();
         let lo_at = sources
             .lo
@@ -441,22 +450,22 @@ impl Factors {
     }
 
     /// One and then the explicit values close the table.
-    fn close(mut self, explicit: Vec<BinExt>) -> Self {
+    fn close(mut self, explicit: Vec<E>) -> Self {
         self.one_at = self.table.len() as u32;
         self.explicit_at = self.one_at + 1;
-        self.table.push(BinExt::ONE);
+        self.table.push(E::ONE);
         self.table.extend(explicit);
         assert!(self.table.len() <= u32::MAX as usize, "factor tables indexed by u32");
         self
     }
 }
 
-impl PackedRecord {
-    fn bit(&mut self, word: usize, bit: usize, c: Coef) {
+impl<E: ChallengeField> PackedRecord<E> {
+    fn bit(&mut self, word: usize, bit: usize, c: Coef<E>) {
         self.push(word, bit, c);
     }
 
-    fn run(&mut self, word: usize, shape: RunShape, c: Coef, weights: &[BinExt]) {
+    fn run(&mut self, word: usize, shape: RunShape, c: Coef<E>, weights: &[E]) {
         let slot = (shape.2 == 64).then(|| 65 * shape.0 + shape.1);
         if let Some(i) = slot {
             if self.eq6_shapes.is_empty() {
@@ -479,14 +488,14 @@ impl PackedRecord {
         self.push(word, 64 + at, c);
     }
 
-    fn push(&mut self, word: usize, group: usize, c: Coef) {
-        if c.e == BinExt::ZERO {
+    fn push(&mut self, word: usize, group: usize, c: Coef<E>) {
+        if c.e == E::ZERO {
             return;
         }
         if self.by_group.len() <= group {
             self.by_group.resize_with(group + 1, Default::default);
         }
-        let src = if c.src == Coef::EXPLICIT {
+        let src = if c.src == COEF_EXPLICIT {
             self.values.push(c.e);
             EXPLICIT_INDEX | (self.values.len() - 1) as u64
         } else {
@@ -502,13 +511,13 @@ impl PackedRecord {
     }
 
     #[inline(always)]
-    fn value(&self, src: u64, sources: &Sources) -> BinExt {
+    fn value(&self, src: u64, sources: &Sources<E>) -> E {
         if src & EXPLICIT_INDEX != 0 { self.values[(src & !EXPLICIT_INDEX) as usize] } else { sources.e(src) }
     }
 
     /// The records of `parts` (one block's, from tasks of the walk) as one: groups in order of
     /// group, run shapes merged by shape.
-    fn merged(parts: &[PackedRecord]) -> Self {
+    fn merged(parts: &[PackedRecord<E>]) -> Self {
         let mut out = Self::default();
         let remaps: Vec<Vec<usize>> = parts
             .iter()
@@ -590,8 +599,8 @@ impl PackedRecord {
     /// `(o, len, 64)` weighs `eq6[..len]`, a raw group from [`crate::gpu::RAW_OTHER`] on is this
     /// record's shape.
     #[cfg(feature = "vulkan")]
-    fn raw_shapes(&self, raw: &[u32], eq6: &[BinExt]) -> Vec<(RunShape, Vec<BinExt>)> {
-        let other: Vec<&(RunShape, Vec<BinExt>)> = self.shapes.iter().filter(|(shape, _)| shape.2 != 64).collect();
+    fn raw_shapes(&self, raw: &[u32], eq6: &[E]) -> Vec<(RunShape, Vec<E>)> {
+        let other: Vec<&(RunShape, Vec<E>)> = self.shapes.iter().filter(|(shape, _)| shape.2 != 64).collect();
         raw[64..]
             .iter()
             .map(|&r| {
@@ -608,18 +617,18 @@ impl PackedRecord {
 
     /// The block's `64 x 64` matrix `T[b][j] = sum W(64 word + b) bit_j(words[word])` over the
     /// entries, across the pool ([`matrix`]).
-    fn cross(&self, words: &[u64], sources: &Sources) -> Vec<BinExt> {
+    fn cross(&self, words: &[u64], sources: &Sources<E>) -> Vec<E> {
         matrix(&self.cross_sums(words, sources), &self.shapes)
     }
 
     /// Each group's 64 cross sums across the pool.
-    fn cross_sums(&self, words: &[u64], sources: &Sources) -> Vec<BinExt> {
+    fn cross_sums(&self, words: &[u64], sources: &Sources<E>) -> Vec<E> {
         let mut sums = Vec::with_capacity(64 * self.by_group.len());
         for (g_words, srcs) in &self.by_group {
             let col = dsig_field::par::fold_range(
                 g_words.len(),
                 1 << 12,
-                || [BinExt::ZERO; 64],
+                || [E::ZERO; 64],
                 |mut col, k| {
                     let e = self.value(srcs[k], sources);
                     let mut bits = words[g_words[k] as usize];
@@ -640,7 +649,7 @@ impl PackedRecord {
     }
 
     /// Each group's weight at `eq = eq(point, .)` of the six bit variables ([`group_scales`]).
-    fn scales(&self, eq: &[BinExt; 64]) -> Vec<BinExt> {
+    fn scales(&self, eq: &[E; 64]) -> Vec<E> {
         let mut scales = group_scales(eq, &self.shapes);
         scales.truncate(self.by_group.len());
         scales
@@ -652,11 +661,11 @@ impl PackedRecord {
     /// 2^lo_vars]`, with a table `scale_g hi[b]` for each group and block that occur; an explicit
     /// value `v` weighs `scale_g v`. The device holding the block computes the same weights as
     /// `(hi[b][..] lo[b][..]) scale_g` from the entries of its cross sums.
-    fn bind(&self, eq: &[BinExt; 64], n_words: usize, sources: &Sources) -> Vec<BinExt> {
+    fn bind(&self, eq: &[E; 64], n_words: usize, sources: &Sources<E>) -> Vec<E> {
         let scales = self.scales(eq);
         let n_blocks = sources.lo.len();
         // Per group, the blocks its sources come from, and its explicit values scaled.
-        let per_group: Vec<(Vec<u64>, Vec<(usize, BinExt)>)> = self
+        let per_group: Vec<(Vec<u64>, Vec<(usize, E)>)> = self
             .by_group
             .iter()
             .enumerate()
@@ -697,15 +706,15 @@ impl PackedRecord {
                 }
             }
         }
-        let scaled: Vec<Vec<BinExt>> = dsig_field::par::map_range(pairs.len(), 1, |p| {
+        let scaled: Vec<Vec<E>> = dsig_field::par::map_range(pairs.len(), 1, |p| {
             let (g, b) = pairs[p];
             sources.hi[b].iter().map(|&x| scales[g] * x).collect()
         });
         scaled.iter().for_each(|t| factors.table.extend_from_slice(t));
-        let mut explicit = vec![BinExt::ZERO; self.values.len()];
+        let mut explicit = vec![E::ZERO; self.values.len()];
         per_group.into_iter().flat_map(|(_, x)| x).for_each(|(i, v)| explicit[i] = v);
         let factors = factors.close(explicit);
-        let mut w = vec![BinExt::ZERO; n_words];
+        let mut w = vec![E::ZERO; n_words];
         for (g, (words, srcs)) in self.by_group.iter().enumerate() {
             let values = dsig_field::par::map_range(words.len(), 1 << 12, |k| {
                 let src = srcs[k];
@@ -727,22 +736,22 @@ impl PackedRecord {
 
 /// Each group's weight at `eq = eq(point, .)` of the six bit variables: a bit `b` weighs
 /// `eq[b]`, a run shape `sum_b weights[b] eq[o + b]` (bits first, then `shapes` in order).
-fn group_scales(eq: &[BinExt; 64], shapes: &[(RunShape, Vec<BinExt>)]) -> Vec<BinExt> {
+fn group_scales<E: ChallengeField>(eq: &[E; 64], shapes: &[(RunShape, Vec<E>)]) -> Vec<E> {
     eq.iter().copied().chain(shapes.iter().map(|&((o, len, _), ref w)| dot(w, &eq[o..o + len]))).collect()
 }
 
 /// A packed block's `64 x 64` matrix from its groups' 64 cross sums each (bits first, then
 /// `shapes` in order): a bit's sums are its row, and a run shape's bit weights spread its sums
 /// over its rows.
-fn matrix(sums: &[BinExt], shapes: &[(RunShape, Vec<BinExt>)]) -> Vec<BinExt> {
-    let mut t = vec![BinExt::ZERO; 64 * 64];
+fn matrix<E: ChallengeField>(sums: &[E], shapes: &[(RunShape, Vec<E>)]) -> Vec<E> {
+    let mut t = vec![E::ZERO; 64 * 64];
     for (row, col) in t.chunks_exact_mut(64).zip(sums.chunks_exact(64)) {
         row.copy_from_slice(col);
     }
     for (s, ((o, _, _), weights)) in shapes.iter().enumerate() {
         let Some(col) = sums.get(64 * (64 + s)..64 * (65 + s)) else { continue };
         for (b, &x) in weights.iter().enumerate() {
-            if x != BinExt::ZERO {
+            if x != E::ZERO {
                 let row = &mut t[(o + b) * 64..][..64];
                 for (j, &sum) in col.iter().enumerate() {
                     row[j] ^= x * sum;
@@ -756,8 +765,8 @@ fn matrix(sums: &[BinExt], shapes: &[(RunShape, Vec<BinExt>)]) -> Vec<BinExt> {
 /// The factor table of a proof's packed blocks on the device: every compact block's low table,
 /// then every high table, then one, then each packed block's explicit values.
 #[cfg(feature = "vulkan")]
-struct SharedFactors {
-    table: Vec<BinExt>,
+struct SharedFactors<E: ChallengeField> {
+    table: Vec<E>,
     lo_at: Vec<u32>,
     hi_at: Vec<u32>,
     one_at: u32,
@@ -765,14 +774,14 @@ struct SharedFactors {
 }
 
 #[cfg(feature = "vulkan")]
-impl SharedFactors {
-    fn new<'a>(sources: &Sources, explicit: impl Iterator<Item = &'a [BinExt]>) -> Self {
+impl<E: ChallengeField> SharedFactors<E> {
+    fn new<'a>(sources: &Sources<E>, explicit: impl Iterator<Item = &'a [E]>) -> Self {
         let (lo_at, hi_at) = Self::layout(sources);
         let mut table = Vec::new();
         sources.lo.iter().for_each(|t| table.extend_from_slice(t));
         sources.hi.iter().for_each(|t| table.extend_from_slice(t));
         let one_at = table.len() as u32;
-        table.push(BinExt::ONE);
+        table.push(E::ONE);
         let explicit_at = explicit
             .map(|v| {
                 table.extend_from_slice(v);
@@ -784,9 +793,9 @@ impl SharedFactors {
     }
 
     /// Where each compact block's low and high tables start.
-    fn layout(sources: &Sources) -> (Vec<u32>, Vec<u32>) {
+    fn layout(sources: &Sources<E>) -> (Vec<u32>, Vec<u32>) {
         let mut at = 0usize;
-        let mut starts = |tables: &[Vec<BinExt>]| -> Vec<u32> {
+        let mut starts = |tables: &[Vec<E>]| -> Vec<u32> {
             tables
                 .iter()
                 .map(|t| {
@@ -802,7 +811,7 @@ impl SharedFactors {
 
     /// The two factors of an entry of packed block `slot` with source `src`.
     #[inline(always)]
-    fn ab(&self, slot: usize, src: u64, sources: &Sources) -> (u32, u32) {
+    fn ab(&self, slot: usize, src: u64, sources: &Sources<E>) -> (u32, u32) {
         if src & EXPLICIT_INDEX != 0 {
             (self.explicit_at[slot] + (src & !EXPLICIT_INDEX) as u32, self.one_at)
         } else {
@@ -815,31 +824,31 @@ impl SharedFactors {
 /// A packed block the device holds: the proof's blocks there, its slot among them and its run
 /// shapes in the device's group order.
 #[cfg(feature = "vulkan")]
-struct OnDevice<'a> {
+struct OnDevice<'a, E: ChallengeField> {
     gpu: &'a crate::gpu::WiringGpu,
     slot: usize,
-    shapes: Vec<(RunShape, Vec<BinExt>)>,
+    shapes: Vec<(RunShape, Vec<E>)>,
 }
 
 #[cfg(not(feature = "vulkan"))]
-type OnDevice<'a> = (core::convert::Infallible, core::marker::PhantomData<&'a ()>);
+type OnDevice<'a, E> = (core::convert::Infallible, core::marker::PhantomData<(&'a (), E)>);
 
 /// The weights `e_i = eq(r, i)` of [`Wiring`], as the product of two half tables
 /// (`O(2^(mu/2))` field elements instead of `2^mu`).
-struct EqWeights {
-    lo: Vec<BinExt>,
-    hi: Vec<BinExt>,
+struct EqWeights<E: ChallengeField = BinExt> {
+    lo: Vec<E>,
+    hi: Vec<E>,
     lo_vars: usize,
 }
 
-impl EqWeights {
-    fn new(r: &[BinExt]) -> Self {
+impl<E: ChallengeField> EqWeights<E> {
+    fn new(r: &[E]) -> Self {
         let lo_vars = r.len() / 2;
         Self { lo: eq_table(&r[..lo_vars]), hi: eq_table(&r[lo_vars..]), lo_vars }
     }
 
     #[inline(always)]
-    fn at(&self, i: usize) -> BinExt {
+    fn at(&self, i: usize) -> E {
         self.lo[i & ((1 << self.lo_vars) - 1)] * self.hi[i >> self.lo_vars]
     }
 }
@@ -851,10 +860,10 @@ fn ceil_log2(n: usize) -> usize {
 
 /// Safe `eq_at_index`: returns `ZERO` if `idx >= 2^{r.len()}`.
 #[inline]
-fn eq_at_index_safe(r: &[BinExt], idx: usize) -> BinExt {
+fn eq_at_index_safe<E: ChallengeField>(r: &[E], idx: usize) -> E {
     let n = r.len();
     if n < usize::BITS as usize && idx >= (1usize << n) {
-        return BinExt::ZERO;
+        return E::ZERO;
     }
     eq_at_index(r, idx)
 }
@@ -875,20 +884,20 @@ enum BlockKind {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct PlacedBlock {
+struct PlacedBlock<E: ChallengeField = BinExt> {
     kind: BlockKind,
     b_vars: usize,
     vars: usize,
-    hi_scale: BinExt,
+    hi_scale: E,
 }
 
 /// The prover's weights ([`Wiring::weights_for`]): the flat bit-level numbering when only
 /// `equal`/`fixed` are populated, else aligned power-of-2 sub-cubes for the compact descriptors.
-struct WiringChallenges {
-    r: Vec<BinExt>,
-    legacy_e: Option<EqWeights>,
-    blocks: Vec<PlacedBlock>,
-    sources: Sources,
+struct WiringChallenges<E: ChallengeField = BinExt> {
+    r: Vec<E>,
+    legacy_e: Option<EqWeights<E>>,
+    blocks: Vec<PlacedBlock<E>>,
+    sources: Sources<E>,
 }
 
 #[inline]
@@ -1373,14 +1382,14 @@ impl Wiring {
     /// verifier, transparent and hiding runs). `mu` is the compiled evaluator's
     /// (`Dsig.Verifier.WiringC.muOf`); the returned arena evaluates this statement's target and
     /// `W~` at `r`.
-    fn challenges_in(
+    fn challenges_in<E: ChallengeField>(
         &self, layout: &Layout, h: &mut PublicHeader<'_>, generated: bool,
-    ) -> Result<(Vec<BinExt>, Arena), WiringError> {
+    ) -> Result<(Vec<E>, Arena), WiringError> {
         let mut arena = Arena::for_statement(words(self, layout.bit_vars()));
         // `None`: a block of more than 62 variables, or more than `2^63` constraint indices.
         let mu = arena.mu().ok_or(WiringError::Position)?;
         self.header_in(layout, h, generated)?;
-        Ok((h.draw_challenges(mu), arena))
+        Ok((h.draw_fields(mu), arena))
     }
 
     /// The prover's [`Self::challenges_in`]: the same header, and as many challenges as the
@@ -1388,13 +1397,13 @@ impl Wiring {
     /// the statement's words that the receiver's compiled `WiringC.muOf` reads (a vector the size
     /// of every list). A placement that disagrees with `muOf` draws a different number of
     /// challenges than the receiver, which then refuses the proof.
-    fn prover_challenges(&self, layout: &Layout, h: &mut PublicHeader<'_>, generated: bool) -> Result<Vec<BinExt>, WiringError> {
+    fn prover_challenges<E: ChallengeField>(&self, layout: &Layout, h: &mut PublicHeader<'_>, generated: bool) -> Result<Vec<E>, WiringError> {
         if self.is_legacy_flat() {
             return self.challenges_in(layout, h, generated).map(|(r, _)| r);
         }
         let (_, mu) = self.place_compact_blocks()?;
         self.header_in(layout, h, generated)?;
-        Ok(h.draw_challenges(mu))
+        Ok(h.draw_fields(mu))
     }
 
     /// Check the statement against the layout and absorb it into `h` (shared by prover and
@@ -1428,7 +1437,7 @@ impl Wiring {
     /// The prover's weights at the challenges `r`: the constraint numbering of
     /// [`Self::place_compact_blocks`] (or the flat one), which must take the `r.len()` variables
     /// the evaluator's placement takes.
-    fn weights_for(&self, r: Vec<BinExt>) -> Result<WiringChallenges, WiringError> {
+    fn weights_for<E: ChallengeField>(&self, r: Vec<E>) -> Result<WiringChallenges<E>, WiringError> {
         if self.is_legacy_flat() {
             let e = EqWeights::new(&r);
             return Ok(WiringChallenges { r, legacy_e: Some(e), blocks: Vec::new(), sources: Sources::default() });
@@ -1538,7 +1547,7 @@ impl Wiring {
     #[cfg(test)]
     fn for_each_weight(&self, ch: &WiringChallenges, emit: impl FnMut(usize, BinExt)) {
         struct Bits<F>(F);
-        impl<F: FnMut(usize, BinExt)> WeightTarget for Bits<F> {
+        impl<F: FnMut(usize, BinExt)> WeightTarget<BinExt> for Bits<F> {
             fn bit(&mut self, pos: usize, c: Coef) {
                 (self.0)(pos, c.e);
             }
@@ -1554,7 +1563,7 @@ impl Wiring {
     /// Every public weight, a run of bits inside one word at a time where the weight of its bit
     /// `b` is `e eq(r[..k], b)` (word and subword copies and constants, word slices, strided rules
     /// whose runs stay inside a word), else one bit at a time.
-    fn for_each_weight_split(&self, ch: &WiringChallenges, target: &mut impl WeightTarget) {
+    fn for_each_weight_split<E: ChallengeField>(&self, ch: &WiringChallenges<E>, target: &mut impl WeightTarget<E>) {
         if let Some(e) = &ch.legacy_e {
             for (i, &(p, q)) in self.equal.iter().enumerate() {
                 target.bit(p, Coef::explicit(e.at(i)));
@@ -1590,7 +1599,7 @@ impl Wiring {
     /// Constraint `k`'s weight `hi_scale eq(r_k, k)` in compact block `b`, with its source for a
     /// packed record.
     #[inline(always)]
-    fn coef(ch: &WiringChallenges, b: usize, k: usize) -> Coef {
+    fn coef<E: ChallengeField>(ch: &WiringChallenges<E>, b: usize, k: usize) -> Coef<E> {
         let lv = ch.sources.lo_vars[b];
         let e = ch.sources.lo[b][k & ((1 << lv) - 1)] * ch.sources.hi[b][k >> lv];
         if k >> 32 == 0 && b >> 31 == 0 { Coef { e, src: ((b as u64) << 32) | k as u64 } } else { Coef::explicit(e) }
@@ -1600,9 +1609,9 @@ impl Wiring {
     /// its compact block's factors in [`SharedFactors`]; a list whose block weighs nothing is
     /// empty. Positions fit 32 bits in a table of at most `2^32` bits.
     #[cfg(feature = "vulkan")]
-    fn copy_lists(&self, ch: &WiringChallenges) -> (Vec<u32>, Vec<u32>, [(u32, u32, u32); 2]) {
+    fn copy_lists<E: ChallengeField>(&self, ch: &WiringChallenges<E>) -> (Vec<u32>, Vec<u32>, [(u32, u32, u32); 2]) {
         let (lo_at, hi_at) = SharedFactors::layout(&ch.sources);
-        let block = |kind: BlockKind| ch.blocks.iter().position(|b| b.kind == kind && b.hi_scale != BinExt::ZERO);
+        let block = |kind: BlockKind| ch.blocks.iter().position(|b| b.kind == kind && b.hi_scale != E::ZERO);
         let factors = |b: Option<usize>| b.map_or((0, 0, 0), |b| (lo_at[b], hi_at[b], ch.sources.lo_vars[b]));
         let (bw, bs) = (block(BlockKind::WordCopies), block(BlockKind::SubwordCopies));
         let mut words = vec![0u32; if bw.is_some() { 2 * self.word_copies.len() } else { 0 }];
@@ -1629,7 +1638,7 @@ impl Wiring {
     /// One run of a copy the device left to the host: list `0` (word copies) or `1` (subword
     /// copies), side `0` (the first position) or `1`, constraint `k`, as
     /// [`Self::for_each_weight_in`] sends it.
-    fn copy_run(&self, ch: &WiringChallenges, list: u8, side: u8, k: usize, eq_r6: Option<&[BinExt]>, target: &mut impl WeightTarget) {
+    fn copy_run<E: ChallengeField>(&self, ch: &WiringChallenges<E>, list: u8, side: u8, k: usize, eq_r6: Option<&[E]>, target: &mut impl WeightTarget<E>) {
         let eq6 = eq_r6.expect("six challenges");
         let kind = if list == 0 { BlockKind::WordCopies } else { BlockKind::SubwordCopies };
         let b = ch.blocks.iter().position(|b| b.kind == kind).expect("a copy list's compact block");
@@ -1645,16 +1654,16 @@ impl Wiring {
 
     /// [`Self::for_each_weight_split`] on constraints `ks` of block `b` of `ch` (compact
     /// numbering); `eq_r6` is `eq(r[..6], .)`.
-    fn for_each_weight_in(
+    fn for_each_weight_in<E: ChallengeField>(
         &self,
-        ch: &WiringChallenges,
+        ch: &WiringChallenges<E>,
         b: usize,
         ks: core::ops::Range<usize>,
-        eq_r6: Option<&[BinExt]>,
-        target: &mut impl WeightTarget,
+        eq_r6: Option<&[E]>,
+        target: &mut impl WeightTarget<E>,
     ) {
         let blk = &ch.blocks[b];
-        if blk.hi_scale == BinExt::ZERO || ks.is_empty() {
+        if blk.hi_scale == E::ZERO || ks.is_empty() {
             return;
         }
         let r_b = &ch.r[..blk.b_vars];
@@ -1746,9 +1755,9 @@ impl Wiring {
     // This answers the first six rounds without expanding either bit table.
     // The block's weights then come from `record`, bound at the six rounds' point: equal
     // positions add, including cancellations.
-    fn packed_sumcheck_in(
-        words: &[u64], mut cross: Vec<BinExt>, device: Option<OnDevice<'_>>, record: PackedRecord, sources: &Sources, tx: &mut Tx<'_>,
-    ) -> (Vec<[BinExt; 2]>, Vec<BinExt>, BinExt) {
+    fn packed_sumcheck_in<E: ChallengeField>(
+        words: &[u64], mut cross: Vec<E>, device: Option<OnDevice<'_, E>>, record: PackedRecord<E>, sources: &Sources<E>, tx: &mut Tx<'_, E>,
+    ) -> (Vec<[E; 2]>, Vec<E>, E) {
         assert!(words.len().is_power_of_two());
         let n = words.len().trailing_zeros() as usize + 6;
         let mut rounds = Vec::with_capacity(n);
@@ -1756,7 +1765,7 @@ impl Wiring {
         for k in 0..6 {
             let width = 64 >> k;
             let at = |i: usize, j: usize| cross[i * width + j];
-            let (mut c0, mut c2) = (BinExt::ZERO, BinExt::ZERO);
+            let (mut c0, mut c2) = (E::ZERO, E::ZERO);
             for i in (0..width).step_by(2) {
                 c0 ^= at(i, i);
                 c2 ^= at(i, i) ^ at(i, i + 1) ^ at(i + 1, i) ^ at(i + 1, i + 1);
@@ -1775,7 +1784,7 @@ impl Wiring {
                 }
             }
         }
-        let eq: [BinExt; 64] = eq_table(&point).try_into().unwrap();
+        let eq: [E; 64] = eq_table(&point).try_into().unwrap();
         let mut phase = crate::slab::PhaseTimer::start();
         if let Some(device) = device {
             #[cfg(feature = "vulkan")]
@@ -1804,12 +1813,12 @@ impl Wiring {
         (rounds, point, value)
     }
 
-    fn block_sumcheck_in(
-        words: &[u64], w: Vec<BinExt>, tx: &mut Tx<'_>,
-    ) -> (Vec<[BinExt; 2]>, Vec<BinExt>, BinExt) {
+    fn block_sumcheck_in<E: ChallengeField>(
+        words: &[u64], w: Vec<E>, tx: &mut Tx<'_, E>,
+    ) -> (Vec<[E; 2]>, Vec<E>, E) {
         let n = w.len().trailing_zeros() as usize;
         // Round 0 reads the block as bits.
-        let (mut c0, mut c2) = (BinExt::ZERO, BinExt::ZERO);
+        let (mut c0, mut c2) = (E::ZERO, E::ZERO);
         for (j, pair) in w.chunks_exact(2).enumerate() {
             let bits = (words[j / 32] >> (2 * (j % 32))) & 3;
             if bits & 1 == 1 {
@@ -1825,15 +1834,15 @@ impl Wiring {
         let r = tx.draw_challenge();
         point.push(r);
         // `lo + r (lo + hi)` for the bit pair `lo | hi << 1`.
-        let folded = [BinExt::ZERO, BinExt::ONE ^ r, r, BinExt::ONE];
-        let m: Vec<BinExt> =
+        let folded = [E::ZERO, E::ONE ^ r, r, E::ONE];
+        let m: Vec<E> =
             (0..1usize << (n - 1)).map(|j| folded[((words[j / 32] >> (2 * (j % 32))) & 3) as usize]).collect();
         Self::finish_block(fold(&w, r), m, rounds, point, tx)
     }
 
-    fn finish_block(
-        w: Vec<BinExt>, m: Vec<BinExt>, mut rounds: Vec<[BinExt; 2]>, mut point: Vec<BinExt>, tx: &mut Tx<'_>,
-    ) -> (Vec<[BinExt; 2]>, Vec<BinExt>, BinExt) {
+    fn finish_block<E: ChallengeField>(
+        w: Vec<E>, m: Vec<E>, mut rounds: Vec<[E; 2]>, mut point: Vec<E>, tx: &mut Tx<'_, E>,
+    ) -> (Vec<[E; 2]>, Vec<E>, E) {
         let (sent, bound, value) = crate::quad::prove_c02_rounds(w, m, LABEL_ROUND, tx);
         rounds.extend(sent);
         point.extend(bound);
@@ -1842,9 +1851,9 @@ impl Wiring {
 }
 
 /// `point || sel`, the table point of a block point: `sel` the block's offset bits.
-fn block_table_point(point: &[BinExt], off: usize, vars: usize, n: usize) -> Vec<BinExt> {
+fn block_table_point<E: ChallengeField>(point: &[E], off: usize, vars: usize, n: usize) -> Vec<E> {
     let sel = off >> vars;
-    point.iter().copied().chain((0..n - vars).map(|i| BinExt::from_bit((sel >> i) & 1 == 1))).collect()
+    point.iter().copied().chain((0..n - vars).map(|i| if (sel >> i) & 1 == 1 { E::ONE } else { E::ZERO })).collect()
 }
 
 /// Variables of the smallest block the prover keeps packed ([`packed_blocks`]).
@@ -1891,24 +1900,34 @@ pub const WIREGEN2: u64 = u64::from_le_bytes(*b"WIREGEN2");
 
 /// Transparent compact wiring derived from a public, versioned statement.
 /// See [`Wiring::generated`] for the required binding invariant.
-pub struct GeneratedWiring<'a> {
+pub struct GeneratedWiring<'a, E: MulField = BinExt> {
     wiring: &'a Wiring,
+    /// The challenge field the proof runs over ([`Self::over`]).
+    field: core::marker::PhantomData<E>,
 }
 
-impl CoProver for GeneratedWiring<'_> {
-    type Proof = WiringProof;
+impl<'a, E: MulField> GeneratedWiring<'a, E> {
+    /// The same generated wiring over the challenge field `F` ([`Wiring::generated`] makes it
+    /// over `GF(2^320)`): the constraints and the header are the field's alone.
+    pub fn over<F: MulField>(self) -> GeneratedWiring<'a, F> {
+        GeneratedWiring { wiring: self.wiring, field: core::marker::PhantomData }
+    }
+}
+
+impl<E: MulField> CoProver<E> for GeneratedWiring<'_, E> {
+    type Proof = WiringProof<E>;
     type Error = WiringError;
 
-    fn prove(&self, table: &Bits<'_>, rng: &mut XofRng, t: &mut BinTranscript) -> Result<(WiringProof, Vec<Claim>), WiringError> {
+    fn prove(&self, table: &Bits<'_>, rng: &mut XofRng, t: &mut BinTranscript) -> Result<(WiringProof<E>, Vec<Claim<E>>), WiringError> {
         self.wiring.prove_bound(true, table, rng, &mut Tx::plain(t))
     }
 }
 
-impl CoVerifier for GeneratedWiring<'_> {
-    type Proof = WiringProof;
+impl<E: MulField> CoVerifier<E> for GeneratedWiring<'_, E> {
+    type Proof = WiringProof<E>;
     type Error = WiringError;
 
-    fn verify(&self, layout: &Layout, proof: &WiringProof, t: &mut BinTranscript) -> Result<Vec<Claim>, WiringError> {
+    fn verify(&self, layout: &Layout, proof: &WiringProof<E>, t: &mut BinTranscript) -> Result<Vec<Claim<E>>, WiringError> {
         self.wiring.verify_bound(true, layout, proof, &mut Plain, t)
     }
 }
@@ -1921,7 +1940,7 @@ impl Wiring {
     /// framing: bounds, challenge placement, weights, constants and every arithmetic check still
     /// use the full lists.
     pub fn generated(&self) -> GeneratedWiring<'_> {
-        GeneratedWiring { wiring: self }
+        GeneratedWiring { wiring: self, field: core::marker::PhantomData }
     }
 
     /// The parameters of the Lean verifier family `wiring` (`PanZk.Zkvm.TransparentWiring`) for
@@ -1983,7 +2002,7 @@ impl Wiring {
         out
     }
 
-    fn prove_bound(&self, generated: bool, table: &Bits<'_>, _rng: &mut XofRng, tx: &mut Tx<'_>) -> Result<(WiringProof, Vec<Claim>), WiringError> {
+    fn prove_bound<E: MulField>(&self, generated: bool, table: &Bits<'_>, _rng: &mut XofRng, tx: &mut Tx<'_, E>) -> Result<(WiringProof<E>, Vec<Claim<E>>), WiringError> {
         let n = table.layout.bit_vars();
         let mut phase = crate::slab::PhaseTimer::start();
         let r = tx.bind_public_header(|h| self.prover_challenges(table.layout, h, generated))?;
@@ -1994,7 +2013,7 @@ impl Wiring {
         // With a device, it takes the copy lists and marks the blocks they meet (inside an
         // explicit scope; [`crate::gpu::maybe_wiring_touch`]); the host marks the rest.
         #[cfg(feature = "vulkan")]
-        let mut gpu = if ch.legacy_e.is_none() && n <= 32 {
+        let mut gpu = if crate::hidden::is_320::<E>() && ch.legacy_e.is_none() && n <= 32 {
             let cover32: Vec<(u32, u32)> = cover.iter().map(|&(off, vars)| (off as u32, (off + (1 << vars) - 1) as u32)).collect();
             crate::gpu::maybe_wiring_touch(table.words.len(), || self.copy_lists(&ch), &cover32)
         } else {
@@ -2032,19 +2051,19 @@ impl Wiring {
         // constraints into its own tables and records, which are then added up block by block
         // (every weight is a sum, so the split does not change it).
         let sizes: Vec<usize> = blocks.iter().map(|&i| if packed[i] { 0 } else { 1 << cover[i].1 }).collect();
-        struct Sort<'a> {
+        struct Sort<'a, E: ChallengeField> {
             cover: &'a [(usize, usize)],
             slot: &'a [usize],
             packed: &'a [bool],
             sizes: &'a [usize],
             /// Per unpacked block, its bit table once a weight lands in it.
-            w: Vec<Option<Vec<BinExt>>>,
+            w: Vec<Option<Vec<E>>>,
             /// Per packed block, its weights for binding after the six rounds.
-            records: Vec<PackedRecord>,
+            records: Vec<PackedRecord<E>>,
             last: usize,
             stray: bool,
         }
-        impl Sort<'_> {
+        impl<E: ChallengeField> Sort<'_, E> {
             fn block(&mut self, pos: usize) -> usize {
                 let (off, vars) = self.cover[self.last];
                 if pos < off || pos >= off + (1 << vars) {
@@ -2053,13 +2072,13 @@ impl Wiring {
                 self.last
             }
 
-            fn table(&mut self, j: usize) -> &mut [BinExt] {
+            fn table(&mut self, j: usize) -> &mut [E] {
                 let n = self.sizes[j];
-                self.w[j].get_or_insert_with(|| vec![BinExt::ZERO; n])
+                self.w[j].get_or_insert_with(|| vec![E::ZERO; n])
             }
         }
-        impl WeightTarget for Sort<'_> {
-            fn bit(&mut self, pos: usize, c: Coef) {
+        impl<E: ChallengeField> WeightTarget<E> for Sort<'_, E> {
+            fn bit(&mut self, pos: usize, c: Coef<E>) {
                 let last = self.block(pos);
                 match self.slot[last] {
                     usize::MAX => self.stray = true,
@@ -2070,7 +2089,7 @@ impl Wiring {
                     }
                 }
             }
-            fn run(&mut self, pos: usize, len: usize, c: Coef, weights: &[BinExt]) {
+            fn run(&mut self, pos: usize, len: usize, c: Coef<E>, weights: &[E]) {
                 let last = self.block(pos);
                 let (off, vars) = self.cover[last];
                 if pos + len > off + (1 << vars) {
@@ -2124,7 +2143,7 @@ impl Wiring {
         };
         #[cfg(not(feature = "vulkan"))]
         let device_lists: Option<Vec<(u8, u8, u32)>> = None;
-        let parts: Vec<Sort<'_>> = if ch.legacy_e.is_some() {
+        let parts: Vec<Sort<'_, E>> = if ch.legacy_e.is_some() {
             let mut sort = new_sort();
             self.for_each_weight_split(&ch, &mut sort);
             vec![sort]
@@ -2134,7 +2153,7 @@ impl Wiring {
             let lens: Vec<usize> = ch
                 .blocks
                 .iter()
-                .map(|b| if b.hi_scale == BinExt::ZERO || on_device(b.kind) { 0 } else { self.block_len(b.kind) })
+                .map(|b| if b.hi_scale == E::ZERO || on_device(b.kind) { 0 } else { self.block_len(b.kind) })
                 .collect();
             let per = lens.iter().sum::<usize>().div_ceil(4 * par::threads()).max(1 << 12);
             let mut pieces: Vec<Vec<(usize, core::ops::Range<usize>)>> = vec![Vec::new()];
@@ -2172,8 +2191,8 @@ impl Wiring {
         };
         phase.lap("wiring: weight walk");
         let stray = parts.iter().any(|p| p.stray);
-        let mut w_parts: Vec<Vec<Vec<BinExt>>> = (0..blocks.len()).map(|_| Vec::new()).collect();
-        let mut rec_parts: Vec<Vec<PackedRecord>> = (0..blocks.len()).map(|_| Vec::new()).collect();
+        let mut w_parts: Vec<Vec<Vec<E>>> = (0..blocks.len()).map(|_| Vec::new()).collect();
+        let mut rec_parts: Vec<Vec<PackedRecord<E>>> = (0..blocks.len()).map(|_| Vec::new()).collect();
         for part in parts {
             for (j, t) in part.w.into_iter().enumerate() {
                 w_parts[j].extend(t);
@@ -2184,10 +2203,10 @@ impl Wiring {
                 }
             }
         }
-        let summed: Vec<(Vec<BinExt>, PackedRecord)> = par::map_range(blocks.len(), 1, |j| {
+        let summed: Vec<(Vec<E>, PackedRecord<E>)> = par::map_range(blocks.len(), 1, |j| {
             let mut tables = w_parts[j].iter();
             let w = match tables.next() {
-                None => vec![BinExt::ZERO; sizes[j]],
+                None => vec![E::ZERO; sizes[j]],
                 Some(first) => {
                     let mut w = first.clone();
                     for t in tables {
@@ -2204,14 +2223,14 @@ impl Wiring {
             // `touched_blocks` and `for_each_weight` disagree: a bug here, never the prover's input.
             return Err(WiringError::Shape);
         }
-        let (mut w, records): (Vec<Vec<BinExt>>, Vec<PackedRecord>) = summed.into_iter().unzip();
+        let (mut w, records): (Vec<Vec<E>>, Vec<PackedRecord<E>>) = summed.into_iter().unzip();
         let block_words = |i: usize| {
             let (off, vars) = cover[i];
             &table.words[off >> 6..(off + (1 << vars)) >> 6]
         };
         // Each packed block's run shapes in its device group order, once the device holds it.
         #[cfg_attr(not(feature = "vulkan"), allow(unused_mut))]
-        let mut device_shapes: Vec<Option<Vec<(RunShape, Vec<BinExt>)>>> = (0..blocks.len()).map(|_| None).collect();
+        let mut device_shapes: Vec<Option<Vec<(RunShape, Vec<E>)>>> = (0..blocks.len()).map(|_| None).collect();
         #[cfg(feature = "vulkan")]
         if let Some((g, _)) = gpu.as_ref().filter(|_| !packed_js.is_empty()) {
             let factors = SharedFactors::new(&ch.sources, packed_js.iter().map(|&j| records[j].values.as_slice()));
@@ -2222,11 +2241,11 @@ impl Wiring {
                 .enumerate()
                 .map(|(p, &j)| crate::gpu::BlockPlan { words: ranges[p].words(), host: records[j].host_groups(|src| factors.ab(p, src, &ch.sources)), expand: None })
                 .collect();
-            if let Some(placed) = crate::gpu::wiring_place(g, plans, &factors.table) {
+            if let Some(placed) = crate::hidden::as_320(&factors.table).and_then(|table| crate::gpu::wiring_place(g, plans, table)) {
                 let eq6 = eq_r6.as_deref().unwrap_or(&[]);
                 for (&j, block) in packed_js.iter().zip(placed) {
                     let shapes = records[j].raw_shapes(&block.raw, eq6);
-                    w[j] = matrix(&block.sums, &shapes);
+                    w[j] = matrix(&crate::hidden::from_320::<Vec<BinExt>, Vec<E>>(block.sums), &shapes);
                     device_shapes[j] = Some(shapes);
                 }
             }
@@ -2238,11 +2257,11 @@ impl Wiring {
         }
         phase.lap("wiring: block matrices");
 
-        let sums: Vec<BinExt> = blocks
+        let sums: Vec<E> = blocks
             .iter()
             .zip(&w)
             .map(|(&i, wb)| {
-                let mut acc = BinExt::ZERO;
+                let mut acc = E::ZERO;
                 if packed[i] {
                     return wb.chunks_exact(64).enumerate().fold(acc, |a, (j, row)| a ^ row[j]);
                 }
@@ -2267,7 +2286,7 @@ impl Wiring {
                 #[cfg(feature = "vulkan")]
                 let device = shapes.map(|shapes| OnDevice { gpu: &gpu.as_ref().expect("a placed block's device").0, slot: pslot[j], shapes });
                 #[cfg(not(feature = "vulkan"))]
-                let device: Option<OnDevice> = {
+                let device: Option<OnDevice<'_, E>> = {
                     let _ = (j, shapes);
                     None
                 };
@@ -2283,21 +2302,21 @@ impl Wiring {
         Ok((WiringProof { parts }, claims))
     }
 
-    fn verify_bound<A: Algebra>(
+    fn verify_bound<E: MulField, A: Algebra<E>>(
         &self,
         generated: bool,
         layout: &Layout,
-        proof: &WiringProof,
+        proof: &WiringProof<E>,
         a: &mut A,
         t: &mut BinTranscript,
-    ) -> Result<Vec<(Vec<BinExt>, A::V)>, WiringError> {
+    ) -> Result<Vec<(Vec<E>, A::V)>, WiringError> {
         let n = layout.bit_vars();
         self.header_in(layout, &mut PublicHeader::new(t), generated)?;
         let (blocks, words, bw) = self.receiver_words(layout);
         if proof.parts.len() != blocks.len() || blocks.iter().zip(&proof.parts).any(|(&(_, vars), part)| part.rounds.len() != vars) {
             return Err(WiringError::Shape);
         }
-        let mut sent: Vec<BinExt> = proof.parts.iter().map(|p| p.sum).collect();
+        let mut sent: Vec<E> = proof.parts.iter().map(|p| p.sum).collect();
         for part in &proof.parts {
             sent.extend(part.rounds.iter().flatten());
             sent.push(part.value);
@@ -2344,12 +2363,12 @@ impl Wiring {
     /// (the receiver pushes the blocks' values last) at its `vars` draws (the receiver draws the
     /// blocks' points last, in order) followed by the block's selector bits
     /// ([`block_table_point`]).
-    pub(crate) fn flat_run<'p, A: Algebra>(
+    pub(crate) fn flat_run<'p, E: MulField, A: Algebra<E>>(
         &self,
         generated: bool,
         layout: &Layout,
-        proof: &WiringProof,
-    ) -> Result<crate::flat_lean::FlatRun<'p, A>, WiringError> {
+        proof: &WiringProof<E>,
+    ) -> Result<crate::flat_lean::FlatRun<'p, A, E>, WiringError> {
         use crate::flat_lean::{ClaimAt, FlatRun, HidRun, Kind};
         let w = self;
         let n = layout.bit_vars();
@@ -2363,7 +2382,7 @@ impl Wiring {
         if proof.parts.len() != blocks.len() || blocks.iter().zip(&proof.parts).any(|(&(_, vars), part)| part.rounds.len() != vars) {
             return Err(WiringError::Shape);
         }
-        let mut sent: Vec<BinExt> = proof.parts.iter().map(|p| p.sum).collect();
+        let mut sent: Vec<E> = proof.parts.iter().map(|p| p.sum).collect();
         for part in &proof.parts {
             sent.extend(part.rounds.iter().flatten());
             sent.push(part.value);
@@ -3343,7 +3362,7 @@ mod block_wiring_tests {
             words: usize,
             rec: PackedRecord,
         }
-        impl WeightTarget for Recorder {
+        impl WeightTarget<BinExt> for Recorder {
             fn bit(&mut self, pos: usize, c: Coef) {
                 let local = pos.wrapping_sub(self.off) / 64;
                 if local < self.words {
