@@ -751,7 +751,7 @@ theorem coinsBound_runT (r : Row) (W : Nat → BitVec 64) (offs : StreamOffsets)
       mkCoins r (fun k => ((runT ((coinsO r offs).map (OEv.inst W)) (Dsig.Spine.BinPcsVerify.bindBound t)).1.getD k 0).toNat)
         ((List.range r.queries).map fun i => qv (Dsig.Spine.BinPcsVerify.d0 r - r.folds.headD 0)
           ((runT ((coinsO r offs).map (OEv.inst W)) (Dsig.Spine.BinPcsVerify.bindBound t)).1.getD (coinWords r + i) 0)) := by
-  unfold coinsBound
+  unfold coinsBound Dsig.Spine.BinPcsVerify.coinsFrom
   generalize Dsig.Spine.BinPcsVerify.bindBound t = t0
   obtain ⟨L1, L2⟩ := lanes_runT W offs t0
   dsimp only [Dsig.Spine.BinPcsVerify.MerkleSuite.db]
