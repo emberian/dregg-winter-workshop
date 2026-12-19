@@ -178,6 +178,21 @@ impl ClaimView for Identity {
     }
 }
 
+/// A linear claim's weight `W` on the committed table as the claim batch's prover reads it: a
+/// family of words (its *blocks*) with, per block, the bit weights `W(64 y + u)`.
+///
+/// * [`LinearFamily::lanes`]: the `64 x 64` matrix `T[u'][u] = sum_y W(64 y + u') bit_u(m(y))`
+///   on the committed words (row `u'` the weight's bit position, column `u` the table's), from which
+///   the six in-word rounds run on the groups `(delta_u', T[u'])`.
+/// * [`LinearFamily::bind`]: after them, at `rho`, the word weights
+///   `kappa(y) = sum_u' eq(rho, u') W(64 y + u')` over each block, as `(first word, weights)`.
+///
+/// The verifier evaluates `W~` at the batch's end point itself; the family is the prover's.
+pub trait LinearFamily: Send + Sync {
+    fn lanes(&self) -> &[BinExt];
+    fn bind(&self, eq6: &[BinExt; 1 << LANE_VARS]) -> Vec<(usize, Vec<BinExt>)>;
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClaimBatchProof {
     /// `(c0, c2)` of each round polynomial, variable `0` first.
@@ -507,7 +522,7 @@ fn prove_claim_batch_with_gammas<V: ClaimView + ?Sized>(
     t: &mut BinTranscript,
 ) -> Result<(ClaimBatchProof, Vec<BinExt>), ClaimBatchError> {
     let mut tx = Tx::plain(t);
-    let (rounds, point, value, _) = prove_claim_batch_core(view, words, claims.iter().map(|(z, _)| z.as_slice()), gammas, |msg| {
+    let (rounds, point, value, _) = prove_claim_batch_core(view, words, claims.iter().map(|(z, _)| z.as_slice()), gammas, &[], |msg| {
         let sent = tx.send_pair(LABEL_ROUND, msg);
         (sent, tx.draw_challenge())
     })?;
@@ -550,7 +565,7 @@ pub fn prove_claim_batch_hidden<V: ClaimView + ?Sized>(
     let gammas = powers(gamma, claims.len());
     let (rounds, point, value, w_at) = {
         let mut tx = Tx::padded(t, pads);
-        let res = prove_claim_batch_core(view, words, claims.iter().map(|(z, _)| z.as_slice()), &gammas, |msg| {
+        let res = prove_claim_batch_core(view, words, claims.iter().map(|(z, _)| z.as_slice()), &gammas, &[], |msg| {
             let sent = tx.send_pair(LABEL_ROUND, msg);
             (sent, tx.draw_challenge())
         })?;
@@ -666,7 +681,7 @@ pub(crate) fn claim_batch_clear_rounds_at<V: ClaimView + ?Sized>(
     point: &[BinExt],
 ) -> (Vec<[BinExt; 2]>, BinExt) {
     let mut idx = 0usize;
-    let (rounds, _, value, _) = prove_claim_batch_core(view, words, claim_points.iter().copied(), gammas, |msg| {
+    let (rounds, _, value, _) = prove_claim_batch_core(view, words, claim_points.iter().copied(), gammas, &[], |msg| {
         let r = point[idx];
         idx += 1;
         (msg, r)
@@ -699,6 +714,7 @@ fn prove_claim_batch_core<'a, V: ClaimView + ?Sized>(
     words: &[u64],
     claim_points: impl IntoIterator<Item = &'a [BinExt]>,
     gammas: &[BinExt],
+    families: &[(&dyn LinearFamily, BinExt)],
     mut step_round: impl FnMut([BinExt; 2]) -> ([BinExt; 2], BinExt),
 ) -> Result<(Vec<[BinExt; 2]>, Vec<BinExt>, BinExt, BinExt), ClaimBatchError> {
     let nc = view.committed_vars();
@@ -741,6 +757,23 @@ fn prove_claim_batch_core<'a, V: ClaimView + ?Sized>(
         group_of.push(g);
     }
     let mut tables: Vec<(Vec<BinExt>, Vec<BinExt>)> = groups.into_iter().map(|(lane, s)| (lane_table(&lane), s)).collect();
+    // The families' groups: bit position `u'` weighs `delta_u'` in the word, and its lanes are row
+    // `u'` of the families' matrices, scaled by their coefficients.
+    if !families.is_empty() {
+        let mut rows = vec![BinExt::ZERO; 1 << (2 * LANE_VARS)];
+        for (f, c) in families {
+            let t = f.lanes();
+            assert_eq!(t.len(), rows.len(), "a family's lanes are a 64 x 64 matrix");
+            mul_add_slice(*c, t, &mut rows);
+        }
+        for (u, row) in rows.chunks_exact(1 << LANE_VARS).enumerate() {
+            if row.iter().any(|&x| x != BinExt::ZERO) {
+                let mut delta = vec![BinExt::ZERO; 1 << LANE_VARS];
+                delta[u] = BinExt::ONE;
+                tables.push((delta, row.to_vec()));
+            }
+        }
+    }
     let mut scratch = (vec![BinExt::ZERO; 1 << (LANE_VARS - 1)], vec![BinExt::ZERO; 1 << (LANE_VARS - 1)]);
     for _ in 0..LANE_VARS {
         let msg = tables.iter().fold([BinExt::ZERO; 2], |[x0, x2], (w, s)| {
@@ -773,7 +806,7 @@ fn prove_claim_batch_core<'a, V: ClaimView + ?Sized>(
     // On the GPU the device builds `K'` from the terms' streams and `M` from the words, and runs
     // every word round.
     #[cfg(feature = "vulkan")]
-    if nc - LANE_VARS >= 2 {
+    if nc - LANE_VARS >= 2 && families.is_empty() {
         let streams: Vec<Option<(usize, usize, StreamingEq, BinExt)>> = (0..terms.len())
             .map(|i| {
                 if scales[i] == BinExt::ZERO {
@@ -809,6 +842,54 @@ fn prove_claim_batch_core<'a, V: ClaimView + ?Sized>(
             }
         }
     }
+    // The families' word weights at `rho`: `Gamma[b][b'] += kappa(h, b) M(h, b')` over their blocks,
+    // `M(h, b')` read through the byte table of `eq(rho, .)`.
+    let bound: Vec<(usize, Vec<BinExt>)> = families
+        .iter()
+        .flat_map(|(f, c)| {
+            let c = *c;
+            f.bind(&eq6).into_iter().map(move |(base, mut w)| {
+                w.iter_mut().for_each(|x| *x *= c);
+                (base, w)
+            })
+        })
+        .collect();
+    if !bound.is_empty() {
+        let lut = ByteLut::new(&eq6);
+        let add = |mut a: Vec<BinExt>, b: Vec<BinExt>| {
+            a.iter_mut().zip(b).for_each(|(x, y)| *x ^= y);
+            a
+        };
+        for (base, w) in &bound {
+            let (h0, h1) = (base >> k, (base + w.len()).div_ceil(d));
+            let part = par::fold_range(
+                h1 - h0,
+                1 << 10,
+                || vec![BinExt::ZERO; d * d],
+                |mut acc, i| {
+                    let h = h0 + i;
+                    let lo = (h << k).max(*base);
+                    let hi = ((h + 1) << k).min(base + w.len());
+                    let mut mrow = [BinExt::ZERO; 1 << STAGE_VARS];
+                    for (b2, m) in mrow.iter_mut().enumerate().take(d) {
+                        *m = lut.eval(words[(h << k) + b2]);
+                    }
+                    for y in lo..hi {
+                        let kv = w[y - base];
+                        if kv != BinExt::ZERO {
+                            let b = y & (d - 1);
+                            for b2 in 0..d {
+                                acc[b * d + b2] ^= kv * mrow[b2];
+                            }
+                        }
+                    }
+                    acc
+                },
+                add,
+            );
+            gm = add(gm, part);
+        }
+    }
     let mut dd = d;
     for _ in 0..k {
         let (sent, r) = step_round(gamma_message(&gm, dd));
@@ -831,6 +912,15 @@ fn prove_claim_batch_core<'a, V: ClaimView + ?Sized>(
         .collect();
     let mut k_tab = stage_k(n >> k, &staged);
     drop(staged);
+    for (base, w) in &bound {
+        for (i, &kv) in w.iter().enumerate() {
+            if kv != BinExt::ZERO {
+                let y = base + i;
+                k_tab[y >> k] ^= kv * ek[y & (d - 1)];
+            }
+        }
+    }
+    drop(bound);
     let mut msg = if k_tab.len() >= 2 { pair_products_c02(&k_tab, &m_tab) } else { [BinExt::ZERO; 2] };
     for _ in k..nc - LANE_VARS {
         let (sent, r) = step_round(msg);
@@ -975,6 +1065,82 @@ pub fn verify_claim_batch_bound_deferred(
         acc.defer(crate::carried_public::PublicMatrixClaim { matrix_id, kind: kind.clone(), point: full_pt, claimed_val: tv });
     }
     Ok((point, value))
+}
+
+/// A linear claim's weight extension `W~` at a point of the committed table, the verifier's own
+/// evaluation (`None` refuses).
+pub type WeightAt<'a> = &'a (dyn Fn(&[BinExt]) -> Option<BinExt> + Sync);
+
+/// The claim batch over point claims and linear claims on an untiled committed table `words`:
+/// the point claims' values and then the linear claims' values are absorbed, `gamma` drawn, and
+/// the one sum-check runs on the claims' terms and the families' blocks together. Returns the
+/// proof, the point `r` and every claim's weight at `r` (point claims first), which
+/// [`verify_claim_batch_linear`] hands the compiled receiver in its deferred form and then checks
+/// against its own evaluations.
+#[allow(clippy::type_complexity)]
+pub fn prove_claim_batch_linear(
+    bound: &BoundClaims,
+    words: &[u64],
+    claims: &[BinClaim],
+    linear: &[(&dyn LinearFamily, WeightAt<'_>, BinExt)],
+    t: &mut BinTranscript,
+) -> Result<(ClaimBatchProof, Vec<BinExt>, Vec<BinExt>), ClaimBatchError> {
+    if !words.len().is_power_of_two() || (claims.is_empty() && linear.is_empty()) {
+        return Err(ClaimBatchError::Shape);
+    }
+    let nc = words.len().trailing_zeros() as usize + LANE_VARS;
+    if claims.iter().any(|(z, _)| z.len() != nc) {
+        return Err(ClaimBatchError::Shape);
+    }
+    let all: Vec<BinClaim> = claims.iter().cloned().chain(linear.iter().map(|(_, _, v)| (Vec::new(), *v))).collect();
+    let gamma = bind_claims_bound(bound, t, &all);
+    let g = powers(gamma, all.len());
+    let fams: Vec<(&dyn LinearFamily, BinExt)> = linear.iter().zip(&g[claims.len()..]).map(|((f, _, _), &c)| (*f, c)).collect();
+    let mut tx = Tx::plain(t);
+    let (rounds, point, value, _) =
+        prove_claim_batch_core(&Identity(nc), words, claims.iter().map(|(z, _)| z.as_slice()), &g[..claims.len()], &fams, |msg| {
+            let sent = tx.send_pair(LABEL_ROUND, msg);
+            (sent, tx.draw_challenge())
+        })?;
+    t.absorb_ext(LABEL_FINAL, &[value]);
+    let mut weights: Vec<BinExt> = claims.iter().map(|(z, _)| dsig_binfield::poly::eq_eval(z, &point)).collect();
+    for (_, w, _) in linear {
+        weights.push(w(&point).ok_or(ClaimBatchError::Shape)?);
+    }
+    Ok((ClaimBatchProof { rounds, value }, point, weights))
+}
+
+/// Verify [`prove_claim_batch_linear`] on a committed table of `nc` variables: the compiled
+/// receiver (`ClaimBatchC.receive`, deferred form) checks the rounds and the last one against the
+/// claims' weights `weights`, then each weight is checked against the verifier's own evaluation at
+/// the returned point: `eq(z_i, r)` for a point claim, `W~(r)` for a linear claim.
+pub fn verify_claim_batch_linear(
+    _bound: &BoundClaims,
+    nc: usize,
+    claims: &[BinClaim],
+    linear: &[(WeightAt<'_>, BinExt)],
+    proof: &ClaimBatchProof,
+    weights: &[BinExt],
+    t: &mut BinTranscript,
+) -> Result<BinClaim, ClaimBatchError> {
+    let k = claims.len() + linear.len();
+    if nc <= LANE_VARS || k == 0 || proof.rounds.len() != nc || weights.len() != k || claims.iter().any(|(z, _)| z.len() != nc) {
+        return Err(ClaimBatchError::Shape);
+    }
+    let zero = vec![BinExt::ZERO; nc];
+    let points: Vec<&[BinExt]> = claims.iter().map(|(z, _)| z.as_slice()).chain(linear.iter().map(|_| zero.as_slice())).collect();
+    let values: Vec<BinExt> = claims.iter().map(|(_, v)| *v).chain(linear.iter().map(|(_, v)| *v)).collect();
+    let words = [1, nc as u64, nc as u64, 0, 0, 0];
+    let r = crate::claim_batch_lean::receive(&mut Plain, t, &words, &points, values, Some(weights), &sent(proof))
+        .ok_or(ClaimBatchError::FinalCheck)?;
+    let own = claims
+        .iter()
+        .map(|(z, _)| Some(dsig_binfield::poly::eq_eval(z, &r.point)))
+        .chain(linear.iter().map(|(w, _)| w(&r.point)));
+    if own.zip(weights).any(|(o, &w)| o != Some(w)) {
+        return Err(ClaimBatchError::FinalCheck);
+    }
+    Ok((r.point, r.value))
 }
 
 #[cfg(test)]

@@ -153,6 +153,49 @@ pub trait CoVerifier<E: ChallengeField = BinExt> {
     fn verify(&self, layout: &Layout, proof: &Self::Proof, t: &mut BinTranscript) -> Result<Vec<Claim<E>>, Self::Error>;
 }
 
+/// A coprocessor's linear claim `sum_x W(x) m(x) = value` on the (untiled) table, prover side:
+/// the weight as the claim batch reads it, and its extension, which the batch's weights at its
+/// end point are taken from.
+pub struct LinClaim {
+    pub family: Box<dyn crate::claim_batch::LinearFamily>,
+    pub weight: Box<dyn Fn(&[BinExt]) -> Option<BinExt> + Send + Sync>,
+    pub value: BinExt,
+}
+
+/// A linear claim, verifier side: its value and the verifier's own evaluator of `W~`.
+pub struct LinCheck {
+    pub weight: Box<dyn Fn(&[BinExt]) -> Option<BinExt> + Send + Sync>,
+    pub value: BinExt,
+}
+
+/// The proving half of a coprocessor that ends in linear claims.
+pub trait LinCoProver {
+    type Proof;
+    type Error;
+    fn prove(&self, table: &Bits<'_>, rng: &mut XofRng, t: &mut BinTranscript) -> Result<(Self::Proof, Vec<LinClaim>), Self::Error>;
+}
+
+/// The verifying half of a coprocessor that ends in linear claims.
+pub trait LinCoVerifier {
+    type Proof;
+    type Error;
+    fn verify(&self, layout: &Layout, proof: &Self::Proof, t: &mut BinTranscript) -> Result<Vec<LinCheck>, Self::Error>;
+}
+
+/// An opening whose claim batch carried linear claims: the opening and every claim's weight at
+/// the batch's end point (point claims first), which the verifier checks against its own
+/// evaluations (`claim_batch::verify_claim_batch_linear`).
+pub struct LinearOpening {
+    pub opening: SlabOpening,
+    pub weights: Vec<BinExt>,
+}
+
+impl LinearOpening {
+    pub fn byte_len(&self) -> usize {
+        self.opening.byte_len() + COUNT_BYTES + self.weights.len() * dsig_binfield::BIN_EXT_BYTES
+    }
+}
+
 /// The root, the claim batch (with two claims or more) and the one `BinPcs` opening.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SlabOpening {
@@ -308,6 +351,8 @@ pub struct SlabProver {
     dense: Option<Vec<u64>>,
     state: BinProverState,
     claims: Vec<Claim>,
+    /// The linear claims ([`Self::run_linear`]).
+    lin: Vec<LinClaim>,
     bound_claims: BoundClaims,
     runs: u64,
     /// The table's device copy inside a GPU scope, freed with the prover.
@@ -420,6 +465,7 @@ impl SlabProver {
             dense,
             state,
             claims: Vec::new(),
+            lin: Vec::new(),
             bound_claims: BoundClaims::empty(),
             runs: 0,
             #[cfg(feature = "vulkan")]
@@ -459,6 +505,48 @@ impl SlabProver {
         Ok(proof)
     }
 
+    /// Run a coprocessor that ends in linear claims; they enter the claim batch with the point
+    /// claims ([`Self::open_linear`]). An untiled layout only.
+    pub fn run_linear<C: LinCoProver>(&mut self, c: &C, rng: &mut XofRng, t: &mut BinTranscript) -> Result<C::Proof, SlabError<C::Error>> {
+        if self.layout.is_tiled() {
+            return Err(SlabError::ClaimShape);
+        }
+        t.absorb_word(LABEL_RUN, self.runs);
+        self.runs += 1;
+        let table = Bits { layout: &self.layout, words: &self.words };
+        let start = Span::now();
+        let (proof, lin) = c.prove(&table, rng, t).map_err(SlabError::Coprocessor)?;
+        if trace_enabled() {
+            trace(core::any::type_name::<C>(), start, format_args!("+{} linear claims", lin.len()));
+        }
+        self.lin.extend(lin);
+        Ok(proof)
+    }
+
+    /// Batch the point claims and the linear claims into one claim and open it.
+    pub fn open_linear(self, t: &mut BinTranscript) -> Result<LinearOpening, BinPcsError> {
+        if self.lin.is_empty() || self.layout.is_tiled() {
+            return Err(BinPcsError::Claims);
+        }
+        let start = Span::now();
+        let linear: Vec<(&dyn crate::claim_batch::LinearFamily, crate::claim_batch::WeightAt<'_>, BinExt)> =
+            self.lin.iter().map(|l| (l.family.as_ref(), &*l.weight as crate::claim_batch::WeightAt<'_>, l.value)).collect();
+        let (batch, point, weights) =
+            crate::claim_batch::prove_claim_batch_linear(&self.bound_claims, &self.words, &self.claims, &linear, t).map_err(|_| BinPcsError::Claims)?;
+        if trace_enabled() {
+            trace("claim batch", start, format_args!("{} claims + {} linear -> 1", self.claims.len(), self.lin.len()));
+        }
+        drop(linear);
+        t.align();
+        let claims = vec![(point, batch.value)];
+        let start = Span::now();
+        let pcs = pcs::open_bound(&self.bound, &self.state, &claims, t)?;
+        if trace_enabled() {
+            trace("open", start, format_args!("1 claim"));
+        }
+        Ok(LinearOpening { opening: SlabOpening { commitment: self.state.commitment().clone(), batch: Some(batch), pcs }, weights })
+    }
+
     /// The committed table: the dense table of the pieces when the layout is tiled, else the
     /// logical table.
     pub fn committed_words(&self) -> &[u64] {
@@ -495,6 +583,9 @@ impl SlabProver {
     /// starts its opening. Nothing a coprocessor accepted is established until an opening of
     /// this root, alone or with other tables ([`pcs::forest`]), accepts exactly these claims.
     pub fn defer(self, t: &mut BinTranscript) -> Result<Deferred, BinPcsError> {
+        if !self.lin.is_empty() {
+            return Err(BinPcsError::Claims);
+        }
         let (batch, claims) = consolidate(&self.layout, self.committed_words(), &self.claims, &self.bound_claims, t)?;
         t.align();
         Ok(Deferred { batch, claims, state: self.state, bound: self.bound })
@@ -550,6 +641,7 @@ pub struct SlabVerifier {
     bound: BoundStatement,
     commitment: BinCommitment,
     claims: Vec<Claim>,
+    lin: Vec<LinCheck>,
     bound_claims: BoundClaims,
     runs: u64,
 }
@@ -586,7 +678,7 @@ impl SlabVerifier {
             return Err(SlabError::Pcs(BinPcsError::Shape));
         }
         let bound = bind(&layout, &pcs_params, statement, commitment, t);
-        Ok(Self { layout, params: pcs_params, bound, commitment: commitment.clone(), claims: Vec::new(), bound_claims: BoundClaims::empty(), runs: 0 })
+        Ok(Self { layout, params: pcs_params, bound, commitment: commitment.clone(), claims: Vec::new(), lin: Vec::new(), bound_claims: BoundClaims::empty(), runs: 0 })
     }
 
     pub fn layout(&self) -> &Layout {
@@ -657,7 +749,48 @@ impl SlabVerifier {
 
     /// Check the one opening of every collected claim. Until this returns `Ok`, nothing a
     /// coprocessor accepted is established.
+    /// Replay a coprocessor that ends in linear claims ([`SlabProver::run_linear`]).
+    pub fn run_linear<C: LinCoVerifier>(&mut self, c: &C, proof: &C::Proof, t: &mut BinTranscript) -> Result<(), SlabError<C::Error>> {
+        if self.layout.is_tiled() {
+            return Err(SlabError::ClaimShape);
+        }
+        t.absorb_word(LABEL_RUN, self.runs);
+        self.runs += 1;
+        let lin = c.verify(&self.layout, proof, t).map_err(SlabError::Coprocessor)?;
+        self.lin.extend(lin);
+        Ok(())
+    }
+
+    /// Check an opening made by [`SlabProver::open_linear`].
+    pub fn finish_linear(self, opening: &LinearOpening, t: &mut BinTranscript) -> Result<(), OpeningError> {
+        let o = &opening.opening;
+        if o.commitment != self.commitment {
+            return Err(OpeningError::Commitment);
+        }
+        let batch = o.batch.as_ref().ok_or(OpeningError::Batch(ClaimBatchError::Shape))?;
+        if self.lin.is_empty() || self.layout.is_tiled() {
+            return Err(OpeningError::Batch(ClaimBatchError::Shape));
+        }
+        let linear: Vec<(crate::claim_batch::WeightAt<'_>, BinExt)> =
+            self.lin.iter().map(|l| (&*l.weight as crate::claim_batch::WeightAt<'_>, l.value)).collect();
+        let claim = crate::claim_batch::verify_claim_batch_linear(
+            &self.bound_claims,
+            self.layout.committed_vars(),
+            &self.claims,
+            &linear,
+            batch,
+            &opening.weights,
+            t,
+        )
+        .map_err(OpeningError::Batch)?;
+        t.align();
+        Ok(pcs::verify_bound(&self.bound, &self.commitment, &[claim], &o.pcs, t)?)
+    }
+
     pub fn finish(self, opening: &SlabOpening, t: &mut BinTranscript) -> Result<(), OpeningError> {
+        if !self.lin.is_empty() {
+            return Err(OpeningError::Batch(ClaimBatchError::Shape));
+        }
         let claims = self.opening_claims(opening, t)?;
         Ok(pcs::verify_bound(&self.bound, &self.commitment, &claims, &opening.pcs, t)?)
     }

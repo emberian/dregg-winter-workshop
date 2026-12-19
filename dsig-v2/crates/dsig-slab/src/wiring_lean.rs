@@ -63,7 +63,6 @@ unsafe extern "C" {
     ) -> u64;
     fn sw_wiring_mu(cx: u64) -> u64;
     fn sw_wiring_weight(cx: u64, t: u64, mu: u64, n: u64) -> u64;
-    #[cfg(test)]
     fn sw_wiring_target(cx: u64, t: u64, mu: u64) -> u64;
     fn sw_wiring_receive(cx: u64, t: u64, bw: u64, nb: u64) -> u64;
     fn sw_stride_sum(cx: u64, t: u64, zb: u64, k: u64, wb: u64, n: u64, base: u64, stride: u64, count: u64) -> u64;
@@ -424,7 +423,6 @@ impl Arena {
 
     /// The target at the constraint point `r` (`WiringC.evalAt true`,
     /// `WiringSpec.Wiring.target`).
-    #[cfg(test)]
     pub(crate) fn target(&mut self, mu: usize, r: &[BinExt]) -> Option<BinExt> {
         if r.len() != mu {
             return None;
