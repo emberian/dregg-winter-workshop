@@ -797,6 +797,46 @@
         {"lean": "cSlot", "symbol": "se_slot", "rust": "dsig-v2/crates/dsig-slab/src/seal_lean.rs::se_slot", "member": "Dsig.Verifier.SealC.Ops.slot", "model": "Dsig.Verifier.SealCModel.model", "meaning": "Hid::slot(s): bank slot s alone; the model is the bank's value at s"},
         {"lean": "cQuery", "symbol": "se_query", "rust": "dsig-v2/crates/dsig-slab/src/seal_lean.rs::se_query", "member": "Dsig.Verifier.SealC.Ops.query", "model": "Dsig.Verifier.SealCModel.model", "meaning": "the bank query i recorded (c + sum coeff bank[slot], as a Hid) in the bank fold; the product check has none and fails; the model is the query's value under the bank"}
       ]
+    },
+    "dsig-v2/lean/Dsig/Verifier/SlbcCheckC.lean": {
+      "namespace": "Dsig.Verifier.SlbcCheckC",
+      "linked_by": "dsig-v2/crates/dsig-slab/build.rs",
+      "model_files": [
+        "dsig-v2/lean/Dsig/Verifier/SlbcCheckCSound.lean"
+      ],
+      "models": "Every operation at Dsig.Verifier.SlbcCheckCSound.instM: byte p is byte p of the list (zero past its end), wit i is witness word i, pub k is public word k (zero past the end); check_iff_sat says check on the bytes of an SLBC v1 circuit without tables accepts iff SlabCircuit.Sat holds of the circuit, the public words and the witness.",
+      "leaves_to_rust": [
+        {
+          "source": "dsig-v2/crates/dsig-slab/src/witness_proof.rs",
+          "text": "That `slbc` are the circuit's own bytes, the pinned ones its Lean emitter wrote, is the caller's to ensure."
+        }
+      ],
+      "ops": [
+        {
+          "lean": "cByte",
+          "symbol": "sc_byte",
+          "rust": "dsig-v2/crates/dsig-slab/src/witness_proof.rs::sc_byte",
+          "member": "Dsig.Verifier.SlbcCheckC.Src.byte",
+          "model": "Dsig.Verifier.SlbcCheckCSound.instM",
+          "meaning": "byte p of the circuit's SLBC bytes, zero past their end"
+        },
+        {
+          "lean": "cWit",
+          "symbol": "sc_wit",
+          "rust": "dsig-v2/crates/dsig-slab/src/witness_proof.rs::sc_wit",
+          "member": "Dsig.Verifier.SlbcCheckC.Src.wit",
+          "model": "Dsig.Verifier.SlbcCheckCSound.instM",
+          "meaning": "witness word i, zero past the witness"
+        },
+        {
+          "lean": "cPub",
+          "symbol": "sc_pub",
+          "rust": "dsig-v2/crates/dsig-slab/src/witness_proof.rs::sc_pub",
+          "member": "Dsig.Verifier.SlbcCheckC.Src.pub",
+          "model": "Dsig.Verifier.SlbcCheckCSound.instM",
+          "meaning": "public word k, zero past the public words"
+        }
+      ]
     }
   }
 }

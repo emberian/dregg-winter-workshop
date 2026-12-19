@@ -81,6 +81,7 @@ pub mod twist;
 pub mod window;
 pub mod wiring;
 mod wiring_lean;
+pub mod witness_proof;
 pub mod word_ops;
 mod word_rows_lean;
 pub mod zk;
