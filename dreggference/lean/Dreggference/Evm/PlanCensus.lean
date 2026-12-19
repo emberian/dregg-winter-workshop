@@ -50,6 +50,10 @@ adapters choose which public words are inputs) and the two sides of
 `Tmpl.free`, `rowsTerms` and `mulProj` over the plan at basic blocks and at the copy and lane
 fusion fixed points (`planCount`), beside the same plan under a per-instance block reference
 (only the terms that read an input stay per instance). `--plan` runs only those two fusions.
+
+**The registry.** `--reuse` measures only the cross-block template dictionary (`reuseRun`): per
+block, the share of templates and executions an earlier block on the command line already derived,
+and the dictionary's size as it grows.
 -/
 
 namespace Dreggference.Evm.PlanCensus
@@ -950,6 +954,78 @@ def baseLines (b : Base) (meanT : Float) : List String :=
    s!"   totals ms with derivation by size (0 / 70 / 640 per {f1 meanT} terms): " ++
      " | ".intercalate (scaled.map fun t => "/".intercalate (t.map ms))]
 
+/-- One recorded block as the registry sees it: per basic-block template of a covered execution,
+its executions and their instructions. -/
+structure RegBlock where
+  num : Nat := 0
+  instrs : Nat := 0
+  ms : Nat := 0
+  uses : Std.HashMap UInt64 (Nat × Nat) := {}
+deriving Inhabited
+
+/-- The registry table over `bs` from index `s` on: each block against the dictionary of the
+blocks from `s` to the one before it (the cumulative cache), and against the block just before
+only; the dictionary's size after the block (distinct templates, their key terms, AND rows and
+words, as `TStat` counts them after Keccak-f calls and linear elimination); then the templates
+and executions by the number of these blocks a template occurs in. -/
+def regTable (bs : Array RegBlock) (tmpls : Std.HashMap UInt64 TStat) (s : Nat) : IO Unit := do
+  let n := bs.size - s
+  say s!"\nREGISTRY from block {(bs[s]!).num} ({n} blocks)"
+  say "REUSE\tblock\tinstructions\tcovered executions\tcovered instructions\tdistinct templates\tnew templates\ttemplates cached\texecutions cached\tinstructions cached\ttemplates in the previous block\texecutions in the previous block\tnew templates' terms\tdictionary templates\tdictionary terms\tdictionary AND\tdictionary words"
+  let mut dict : Std.HashSet UInt64 := {}
+  let mut dT := 0
+  let mut dA := 0
+  let mut dW := 0
+  let mut seenIn : Std.HashMap UInt64 (Nat × Nat) := {}
+  for i in [s:bs.size] do
+    let b := bs[i]!
+    let prev : Std.HashMap UInt64 (Nat × Nat) := if i == s then {} else (bs[i - 1]!).uses
+    let (ex, ins, hitT, hitE, hitN, prevT, prevE, newT) := b.uses.fold
+      (fun (ex, ins, hT, hE, hN, pT, pE, nT) k (e, m) =>
+        let hit := dict.contains k
+        let inPrev := prev.contains k
+        (ex + e, ins + m, hT + b2n hit, hE + (if hit then e else 0), hN + (if hit then m else 0),
+         pT + b2n inPrev, pE + (if inPrev then e else 0),
+         nT + (if hit then 0 else ((tmpls[k]?).map (·.terms)).getD 0)))
+      (0, 0, 0, 0, 0, 0, 0, 0)
+    for (k, (e, _)) in b.uses.toList do
+      if !dict.contains k then
+        let t := (tmpls[k]?).getD {}
+        dT := dT + t.terms
+        dA := dA + t.ands
+        dW := dW + t.words
+        dict := dict.insert k
+      let (c, x) := seenIn.getD k (0, 0)
+      seenIn := seenIn.insert k (c + 1, x + e)
+    let c (a d : Nat) : String := if i == s then "-" else pct a d
+    let nd := b.uses.size
+    say s!"REUSE\t{b.num}\t{fmt b.instrs}\t{fmt ex}\t{fmt ins} ({pct ins b.instrs})\t{fmt nd}\t{fmt (nd - hitT)}\t{c hitT nd}\t{c hitE ex}\t{c hitN ins}\t{c prevT nd}\t{c prevE ex}\t{fmt newT}\t{fmt dict.size}\t{fmt dT}\t{fmt dA}\t{fmt dW}"
+  say s!"TEMPLATES BY BLOCKS OCCURRED IN (of {n}): blocks\ttemplates\texecutions"
+  for k in [1:n + 1] do
+    let (t, e) := seenIn.fold (fun (t, e) _ (c, x) => if c == k then (t + 1, e + x) else (t, e)) (0, 0)
+    say s!"BY\t{k}\t{fmt t}\t{fmt e}"
+
+/-- `--reuse [--from <block>]...`: the cross-block template registry over the recordings in the
+order given (`regTable`), from the first block and from each `--from` block. No fusion and no
+plan key. -/
+def reuseRun (dirs : List String) (froms : List Nat) : IO UInt32 := do
+  let mut bs : Array RegBlock := #[]
+  let mut tmpls : Std.HashMap UInt64 TStat := {}
+  for dir in dirs do
+    let t0 ← IO.monoMsNow
+    let (num, w) ← walk dir
+    let cov := w.atoms.filter (·.cov)
+    let uses : Std.HashMap UInt64 (Nat × Nat) :=
+      cov.foldl (fun m x => let (e, i) := m.getD x.key (0, 0); m.insert x.key (e + 1, i + x.instrs)) {}
+    for (k, _) in uses.toList do
+      if !tmpls.contains k then tmpls := tmpls.insert k ((w.tmpls[k]?).getD {})
+    let ms := (← IO.monoMsNow) - t0
+    say s!"walked block {num}: {fmt w.instrs} instructions, {fmt w.atoms.size} basic-block executions, {fmt cov.size} covered by a lifted template, of {fmt uses.size} templates, {ms} ms"
+    bs := bs.push { num, instrs := w.instrs, ms, uses }
+  for s in 0 :: ((froms.filterMap fun f => bs.findIdx? (·.num == f)).filter (· != 0)) do
+    regTable bs tmpls s
+  return 0
+
 def run (dirs : List String) (planOnly : Bool) : IO UInt32 := do
   let mut prevKeys : Array (Std.HashSet UInt64) := #[{}, {}, {}, {}]
   let mut prevBb : Std.HashSet UInt64 := {}
@@ -1079,10 +1155,18 @@ def run (dirs : List String) (planOnly : Bool) : IO UInt32 := do
 
 end Dreggference.Evm.PlanCensus
 
+/-- The block numbers after each `--from`, and the arguments without the flags. -/
+def splitArgs : List String → List Nat × List String
+  | "--from" :: b :: rest => let (f, d) := splitArgs rest; ((b.toNat?).toList ++ f, d)
+  | a :: rest => let (f, d) := splitArgs rest; (f, if a == "--plan" || a == "--reuse" then d else a :: d)
+  | [] => ([], [])
+
 def main (args : List String) : IO UInt32 := do
   let planOnly := args.contains "--plan"
-  let dirs := args.filter (· != "--plan")
+  let reuse := args.contains "--reuse"
+  let (froms, dirs) := splitArgs args
   if dirs.isEmpty then
-    IO.eprintln "usage: evm-plan-census [--plan] <recording dir>... (--plan: fusion only at (copy, cached) and (lane, cached))"
+    IO.eprintln "usage: evm-plan-census [--plan | --reuse [--from <block>]...] <recording dir>... (--plan: fusion only at (copy, cached) and (lane, cached); --reuse: the cross-block template registry only, from the first block and from each --from block)"
     return 2
-  Dreggference.Evm.PlanCensus.run dirs planOnly
+  if reuse then Dreggference.Evm.PlanCensus.reuseRun dirs froms
+  else Dreggference.Evm.PlanCensus.run dirs planOnly
