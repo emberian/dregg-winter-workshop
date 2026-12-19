@@ -126,6 +126,20 @@ dreggference/posters/*.png
 dreggference/posters/*.pdf
 dreggference/web/public/*.wasm
 
+# Ethereum mainnet block recordings kept in github.com/emberian/eth-mainnet-block-recordings
+# (with ethcap); the blocks tracked under consensus/ethcap/mainnet stay here for their readers.
+/consensus/ethcap/mainnet/26661076/
+/consensus/ethcap/mainnet/26664656/
+/consensus/ethcap/mainnet/26664657/
+/consensus/ethcap/mainnet/26664658/
+/consensus/ethcap/mainnet/26664659/
+/consensus/ethcap/mainnet/26664660/
+/consensus/ethcap/mainnet/26664661/
+/consensus/ethcap/mainnet/26664662/
+/consensus/ethcap/mainnet/26664663/
+/consensus/ethcap/mainnet/26664664/
+/consensus/ethcap/mainnet/26664665/
+
 # emit-all (small): written by scripts/emit-all, listed in scripts/artifacts.tsv
 /rvlift/guests/elf/rv64/fib
 /rvlift/guests/elf/rv64/sha2chain
