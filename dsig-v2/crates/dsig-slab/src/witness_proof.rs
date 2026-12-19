@@ -7,8 +7,8 @@
 //! `Dsig.Verifier.SlbcCheckC.check`, compiled to C from `dsig-v2/lean/Dsig/Verifier/SlbcCheckC.lean`
 //! and linked by `build.rs`, on the circuit's `SLBC` bytes, the public words and the witness.
 //! `Dsig.Verifier.SlbcCheckCSound.check_iff_sat` proves that on the bytes of a circuit `c`
-//! (`encodeSlabCircuitSlbc c`, an `SLBC` v1 circuit without lookup tables, every count and index
-//! within the format) the check accepts exactly when `SlabCircuit.Sat c pub_io w` holds, `w` the
+//! (`encodeSlabCircuitSlbc c`, an `SLBC` v1 or v2 circuit without lookup tables or reads, every
+//! count and index within the format) the check accepts exactly when `SlabCircuit.Sat c pub_io w` holds, `w` the
 //! witness read as zero past its end. Nothing else is trusted: no transcript, no hash, no
 //! soundness error. The check reads a word past the witness as zero, as `Sat` does.
 //! That `slbc` are the circuit's own bytes, the pinned ones its Lean emitter wrote, is the caller's to ensure.
@@ -70,11 +70,12 @@ unsafe extern "C" fn sc_pub(cx: u64, k: u64) -> u64 {
     usize::try_from(k).ok().and_then(|k| r.pub_io.get(k)).copied().unwrap_or(0)
 }
 
-/// Whether the compiled check decides circuits of this header: `SLBC` v1 with no lookup tables
-/// and no reads (the header words at bytes 24 and 28 zero). The check refuses any other header.
+/// Whether the compiled check decides circuits of this header: `SLBC` v1, or v2 (uniform row
+/// blocks), with no lookup tables and no reads (the header words at bytes 24 and 28 zero). The
+/// check refuses any other header, and a block with template reads.
 pub fn lean_checkable(slbc: &[u8]) -> bool {
     let word = |at: usize| slbc.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().expect("four bytes")));
-    slbc.starts_with(b"SLBC") && word(4) == Some(1) && word(24) == Some(0) && word(28) == Some(0)
+    slbc.starts_with(b"SLBC") && matches!(word(4), Some(1 | 2)) && word(24) == Some(0) && word(28) == Some(0)
 }
 
 /// The compiled Lean check (`Dsig.Verifier.SlbcCheckC.check`) on the circuit's bytes, its public
@@ -296,6 +297,73 @@ mod tests {
         }
     }
 
+    /// An `SLBC` v2 circuit of one uniform row block, written byte by byte as the Lean encoder
+    /// writes it: four instances of two template rows, `x & y = z` on affine references and
+    /// `ones & (100 + r) = t` on an index reference. Its words are `x`, `y`, `z`, `t`, four each.
+    fn block_circuit() -> Vec<u8> {
+        let mut b = Vec::new();
+        let u32w = |b: &mut Vec<u8>, v: u32| b.extend_from_slice(&v.to_le_bytes());
+        b.extend_from_slice(b"SLBC");
+        for v in [2, 16, 0, 0, 0, 0, 0, 1] {
+            u32w(&mut b, v);
+        }
+        for v in [4, 100, 5, 2, 0] {
+            u32w(&mut b, v);
+        }
+        for (off, stride) in [(0, 1), (4, 1), (8, 1)] {
+            b.push(0);
+            u32w(&mut b, off);
+            u32w(&mut b, stride);
+        }
+        b.push(1);
+        b.push(0);
+        u32w(&mut b, 12);
+        u32w(&mut b, 1);
+        let lin = |b: &mut Vec<u8>, c: u64, code: Option<u32>| {
+            b.extend_from_slice(&c.to_le_bytes());
+            b.extend_from_slice(&(code.is_some() as u32).to_le_bytes());
+            if let Some(k) = code {
+                b.extend_from_slice(&k.to_le_bytes());
+                b.extend_from_slice(&[0, 0]);
+            }
+        };
+        lin(&mut b, 0, Some(0));
+        lin(&mut b, 0, Some(1));
+        lin(&mut b, 0, Some(2));
+        lin(&mut b, !0, None);
+        lin(&mut b, 0, Some(3));
+        lin(&mut b, 0, Some(4));
+        b
+    }
+
+    /// The compiled check and `check_witness` agree on the block circuit's witness and on every
+    /// witness with one word changed.
+    #[test]
+    fn lean_check_agrees_with_check_witness_on_a_block_circuit() {
+        let slbc = block_circuit();
+        let circuit = LoadedSlabCircuit::from_slbc_bytes(&slbc).expect("the Rust loader reads it");
+        let x = [0xF0F0_1234u64, 7, !0, 0x8000_0000_0000_0001];
+        let y = [0xFF00_FF00u64, 5, 0x1234, !0];
+        let mut witness: Vec<u64> = x.iter().chain(&y).copied().collect();
+        witness.extend(x.iter().zip(&y).map(|(a, b)| a & b));
+        witness.extend((0..4).map(|r| 100 + r));
+        assert!(lean_checkable(&slbc));
+        assert!(circuit.check_witness(&[], &witness).is_ok());
+        assert!(lean_check(&slbc, &[], &witness));
+        let mut refused = 0;
+        for i in 0..witness.len() {
+            for flip in [1u64 << (i % 64), !0] {
+                let mut w = witness.clone();
+                w[i] ^= flip;
+                let rust = circuit.check_witness(&[], &w).is_ok();
+                assert_eq!(lean_check(&slbc, &[], &w), rust, "word {i} flip {flip:#x}");
+                refused += usize::from(!rust);
+            }
+        }
+        // Every complemented word breaks its row; a one-bit change of x or y can leave x & y alone.
+        assert!(refused >= witness.len(), "{refused}");
+    }
+
     /// Bytes past the circuit's end, a truncated circuit and another header are refused.
     #[test]
     fn lean_check_refuses_other_bytes() {
@@ -304,9 +372,13 @@ mod tests {
         longer.push(0);
         assert!(!lean_check(&longer, &pub_io, &witness));
         assert!(!lean_check(&slbc[..slbc.len() - 1], &pub_io, &witness));
+        let mut v3 = slbc.to_vec();
+        v3[4] = 3;
+        assert!(!lean_checkable(&v3) && !lean_check(&v3, &pub_io, &witness));
+        // A v1 circuit relabelled v2 declares no blocks: refused.
         let mut v2 = slbc.to_vec();
         v2[4] = 2;
-        assert!(!lean_checkable(&v2) && !lean_check(&v2, &pub_io, &witness));
+        assert!(!lean_check(&v2, &pub_io, &witness));
     }
 
     /// The witness proof round-trips its bytes and verifies; the chooser takes the witness for the

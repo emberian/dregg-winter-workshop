@@ -1,5 +1,6 @@
 import Dsig.Verifier.SlbcCheckC
 import Dsig.Compiler.SlabCircuitCodec
+import Dsig.Compiler.SlabGadgets
 import Dsig.Tactics.StdAxioms
 
 /-! # The compiled witness check decides `SlabCircuit.Sat`
@@ -9,17 +10,19 @@ its rows on a witness. Here it runs at a model instance (`Model`, `M`): the byte
 witness a function `Nat → BitVec 64` and the public words a list, read as the C caller's
 `sc_byte`, `sc_wit` and `sc_pub` read them (zero past the end).
 
-`check_iff_sat`: for a circuit `c` written as `SLBC` v1 without lookup tables (`blocks`,
-`shoutTables` and `shoutReads` empty), every count and index within the format (`FitsU32`),
-`check` on the bytes `specBytes c` with their length and the public word count answers `true`
-exactly when `c.Sat pub w`. `check_encode_iff_sat` is the same for the encoder's bytes
+`check_iff_sat`: for a circuit `c` without lookup tables or reads (`shoutTables`, `shoutReads` and
+every block's template reads empty; `SLBC` v1, or v2 with uniform row blocks), every count and
+index within the format (`FitsU32`), `check` on the bytes `specBytes c` with their length and the
+public word count answers `true` exactly when `c.Sat pub w`. `check_encode_iff_sat` is the same for the encoder's bytes
 (`encodeSlabCircuitSlbc c`, the bytes the Lean emitters write).
 
 The route: each shift operation's scalar code is its `SlabShiftOp.eval` (`sll_ok` .. `rsm_ok`;
 the run mask through `maskGo_bit`), the high word of a product is the product's quotient by
 `2^64` (`mulHi_ok`), the reads at a position whose bytes are known give the encoded values
 (`at_u32`, `at_u64`, `at_op`, `at_terms`, `at_lin`), and each section's loop gives the position
-after the section exactly when its rows hold and `bad` otherwise (`at_and`, `at_mul`, `at_pub`).
+after the section exactly when its rows hold and `bad` otherwise (`at_and`, `at_mul`, `at_pub`,
+`at_blocks`). A block's instance reads through its references (`at_view`), and
+`SlabGadgets.UniformRowBlock.instAnd_sat` turns its unrolled rows into rows on that view.
 -/
 
 namespace Dsig.Verifier.SlbcCheckCSound
@@ -505,7 +508,7 @@ theorem ofNat_succ_sub (n : Nat) (h : n + 1 < 2 ^ 64) : UInt64.ofNat (n + 1) - 1
   apply UInt64.toNat_inj.1
   rw [UInt64.toNat_sub_of_le _ _ (by rw [UInt64.le_iff_toNat_le]; simp; omega)]; simp; omega
 
-theorem linGo_zero (C : Type) [Src C] (q acc : UInt64) : linGo C q acc 0 = acc := by
+theorem linGo_zero (C : Type) [Src C] (md rp nr ib r q acc : UInt64) : linGo C md rp nr ib r q acc 0 = acc := by
   rw [linGo]; simp
 
 theorem linSkip_zero (C : Type) [Src C] (q : UInt64) : linSkip C q 0 = q := by
@@ -514,15 +517,20 @@ theorem linSkip_zero (C : Type) [Src C] (q : UInt64) : linSkip C q 0 = q := by
 @[simp] theorem len_u32 (v : Nat) : (u32Bytes v).length = 4 := rfl
 @[simp] theorem len_u64 (c : BitVec 64) : (u64Bytes c).length = 8 := rfl
 
+/-- What a term index reads, as a function of the index: `termVal md rp nr ib r` reads `v`. -/
+def Reads (C : Type) [Src C] (md rp nr ib r : UInt64) (v : Nat → BitVec 64) : Prop :=
+  ∀ k, k < 2 ^ 32 → termVal C md rp nr ib r (UInt64.ofNat k) = UInt64.ofBitVec (v k)
+
 section model3
 
 variable (m : Model) (hb : m.bytes.length < 2 ^ 64 - 1)
 include hb
 
-theorem at_terms (ts : List (Nat × SlabShiftOp)) (hts : ∀ t ∈ ts, t.1 < 2 ^ 32) (hn : ts.length < 2 ^ 32) :
+theorem at_terms (md rp nr ib r : UInt64) (v : Nat → BitVec 64) (hv : Reads (M m) md rp nr ib r v)
+    (ts : List (Nat × SlabShiftOp)) (hts : ∀ t ∈ ts, t.1 < 2 ^ 32) (hn : ts.length < 2 ^ 32) :
     ∀ (q acc : UInt64) (l : List UInt8), At m q (ts.flatMap termBytes ++ l) →
-      linGo (M m) q acc (UInt64.ofNat ts.length)
-          = UInt64.ofBitVec (ts.foldl (fun a t => a ^^^ t.2.eval (m.w t.1)) acc.toBitVec)
+      linGo (M m) md rp nr ib r q acc (UInt64.ofNat ts.length)
+          = UInt64.ofBitVec (ts.foldl (fun a t => a ^^^ t.2.eval (v t.1)) acc.toBitVec)
         ∧ (linSkip (M m) q (UInt64.ofNat ts.length)).toNat = q.toNat + (ts.flatMap termBytes).length := by
   induction ts with
   | nil =>
@@ -546,16 +554,14 @@ theorem at_terms (ts : List (Nat × SlabShiftOp)) (hts : ∀ t ∈ ts, t.1 < 2 ^
     rw [hlen]
     rw [linGo, dite_f (ofNat_succ_ne _ (by simp at hn; omega)), ofNat_succ_sub _ (by simp at hn; omega),
       linSkip, dite_f (ofNat_succ_ne _ (by simp at hn; omega)), ofNat_succ_sub _ (by simp at hn; omega)]
-    obtain ⟨g1, g2⟩ := ih' _ (acc ^^^ opEval (M m) (q + 4) (Src.wit (M m) (u32At (M m) q))) l hrest
+    obtain ⟨g1, g2⟩ := ih' _ (acc ^^^ opEval (M m) (q + 4) (termVal (M m) md rp nr ib r (u32At (M m) q))) l hrest
     refine ⟨?_, ?_⟩
-    · rw [g1, List.foldl_cons, UInt64.toBitVec_xor, hu, (hop _).1]
-      congr 2
-      show acc.toBitVec ^^^ (UInt64.ofBitVec (t.2.eval (UInt64.ofBitVec (m.w (UInt64.ofNat t.1).toNat)).toBitVec)).toBitVec = _
-      simp; congr 3; omega
+    · rw [g1, List.foldl_cons, UInt64.toBitVec_xor, hu, hv _ ht, (hop _).1]
     · rw [g2]; simp only [List.flatMap_cons, termBytes, List.length_append, len_u32]; omega
 
-theorem at_lin (lin : SlabLin) (hf : lin.FitsU32) (p : UInt64) (l : List UInt8) (h : At m p (linBytes lin ++ l)) :
-    linVal (M m) p = UInt64.ofBitVec (lin.eval m.w)
+theorem at_lin (md rp nr ib r : UInt64) (v : Nat → BitVec 64) (hv : Reads (M m) md rp nr ib r v)
+    (lin : SlabLin) (hf : lin.FitsU32) (p : UInt64) (l : List UInt8) (h : At m p (linBytes lin ++ l)) :
+    linVal (M m) md rp nr ib r p = UInt64.ofBitVec (lin.eval v)
       ∧ (linEnd (M m) p).toNat = p.toNat + (linBytes lin).length := by
   have hl := at_len m h
   simp only [linBytes, List.length_append, List.append_assoc, len_u32, len_u64] at h hl
@@ -565,7 +571,7 @@ theorem at_lin (lin : SlabLin) (hf : lin.FitsU32) (p : UInt64) (l : List UInt8) 
   have hn := at_u32 m hb hf.1 h8
   have hp12 : (p + 12).toNat = p.toNat + 12 := pos_add p 12 12 rfl (by simp at hl; omega)
   have h12 := (at_split m (l1 := u32Bytes lin.terms.length) h8).2 (p + 12) (by rw [hp12, hp8]; simp [u32Bytes])
-  obtain ⟨g1, g2⟩ := at_terms m hb lin.terms hf.2 hf.1 (p + 12) (u64At (M m) p) l h12
+  obtain ⟨g1, g2⟩ := at_terms m hb md rp nr ib r v hv lin.terms hf.2 hf.1 (p + 12) (u64At (M m) p) l h12
   unfold linVal linEnd
   rw [hn, g1, g2, hc, hp12]
   refine ⟨?_, by simp only [linBytes, List.length_append, len_u32, len_u64]; omega⟩
@@ -596,7 +602,7 @@ theorem mul_check (a b lo hi : UInt64) :
 theorem not_bad_of_lt (p : UInt64) (h : p.toNat < 2 ^ 64 - 1) : ¬ p = bad := by
   intro e; rw [e] at h; exact absurd h (by decide)
 
-theorem andGo_zero (C : Type) [Src C] (p : UInt64) (hp : ¬ p = bad) : andGo C p 0 = p := by
+theorem andGo_zero (C : Type) [Src C] (md rp nr ib rr p : UInt64) (hp : ¬ p = bad) : andGo C md rp nr ib rr p 0 = p := by
   rw [andGo]; simp [hp]
 
 theorem mulGo_zero (C : Type) [Src C] (p : UInt64) (hp : ¬ p = bad) : mulGo C p 0 = p := by
@@ -613,66 +619,72 @@ instance (r : SlabAndRow) (w : Nat → BitVec 64) : Decidable (r.Sat w) := by
 instance (r : SlabMul64Row) (w : Nat → BitVec 64) : Decidable (r.Sat w) := by
   unfold SlabMul64Row.Sat; infer_instance
 
+theorem reads0 (m : Model) : Reads (M m) 0 0 0 0 0 m.w := by
+  intro k hk
+  show Src.wit (M m) (UInt64.ofNat k) = _
+  show UInt64.ofBitVec (m.w (UInt64.ofNat k).toNat) = _
+  congr 2; simp; omega
+
 section model4
 
 variable (m : Model) (hb : m.bytes.length < 2 ^ 64 - 1)
 include hb
 
-theorem lin3 {p : UInt64} {x y z : SlabLin} {l : List UInt8} (hx : x.FitsU32) (hy : y.FitsU32) (hz : z.FitsU32)
+theorem lin3 (md rp nr ib rr : UInt64) (v : Nat → BitVec 64) (hv : Reads (M m) md rp nr ib rr v) {p : UInt64} {x y z : SlabLin} {l : List UInt8} (hx : x.FitsU32) (hy : y.FitsU32) (hz : z.FitsU32)
     (h : At m p (linBytes x ++ linBytes y ++ linBytes z ++ l)) :
-    linVal (M m) p = UInt64.ofBitVec (x.eval m.w)
-      ∧ linVal (M m) (linEnd (M m) p) = UInt64.ofBitVec (y.eval m.w)
-      ∧ linVal (M m) (linEnd (M m) (linEnd (M m) p)) = UInt64.ofBitVec (z.eval m.w)
+    linVal (M m) md rp nr ib rr p = UInt64.ofBitVec (x.eval v)
+      ∧ linVal (M m) md rp nr ib rr (linEnd (M m) p) = UInt64.ofBitVec (y.eval v)
+      ∧ linVal (M m) md rp nr ib rr (linEnd (M m) (linEnd (M m) p)) = UInt64.ofBitVec (z.eval v)
       ∧ (linEnd (M m) (linEnd (M m) (linEnd (M m) p))).toNat
           = p.toNat + (linBytes x).length + (linBytes y).length + (linBytes z).length
       ∧ At m (linEnd (M m) (linEnd (M m) (linEnd (M m) p))) l := by
   simp only [List.append_assoc] at h
-  obtain ⟨a1, a2⟩ := at_lin m hb x hx p _ h
+  obtain ⟨a1, a2⟩ := at_lin m hb md rp nr ib rr v hv x hx p _ h
   have h2 := (at_split m h).2 _ a2
-  obtain ⟨b1, b2⟩ := at_lin m hb y hy _ _ h2
+  obtain ⟨b1, b2⟩ := at_lin m hb md rp nr ib rr v hv y hy _ _ h2
   have h3 := (at_split m h2).2 _ b2
-  obtain ⟨c1, c2⟩ := at_lin m hb z hz _ _ h3
+  obtain ⟨c1, c2⟩ := at_lin m hb md rp nr ib rr v hv z hz _ _ h3
   have h4 := (at_split m h3).2 _ c2
   refine ⟨a1, b1, c1, by rw [c2, b2, a2], h4⟩
 
-theorem at_and (rows : List SlabAndRow) (hf : ∀ r ∈ rows, r.FitsU32) (hn : rows.length < 2 ^ 32) :
+theorem at_and (md rp nr ib rr : UInt64) (v : Nat → BitVec 64) (hv : Reads (M m) md rp nr ib rr v) (rows : List SlabAndRow) (hf : ∀ r ∈ rows, r.FitsU32) (hn : rows.length < 2 ^ 32) :
     ∀ (p : UInt64) (l : List UInt8), At m p (rows.flatMap andRowBytes ++ l) →
-      andGo (M m) p (UInt64.ofNat rows.length) =
-        if ∀ r ∈ rows, r.Sat m.w then UInt64.ofNat (p.toNat + (rows.flatMap andRowBytes).length) else bad := by
+      andGo (M m) md rp nr ib rr p (UInt64.ofNat rows.length) =
+        if ∀ r ∈ rows, r.Sat v then UInt64.ofNat (p.toNat + (rows.flatMap andRowBytes).length) else bad := by
   induction rows with
   | nil =>
     intro p l h
     have hl := at_len m h
-    simp [andGo_zero _ p (not_bad_of_lt p (by simp at hl; omega))]
+    simp [andGo_zero _ md rp nr ib rr p (not_bad_of_lt p (by simp at hl; omega))]
   | cons r rows ih =>
     intro p l h
     have hl := at_len m h
     have hfr := hf r (by simp)
     simp only [List.flatMap_cons, andRowBytes, List.append_assoc] at h
     have hl' := at_len m h
-    obtain ⟨e1, e2, e3, e4, e5⟩ := lin3 m hb hfr.1 hfr.2.1 hfr.2.2 (by simpa only [List.append_assoc] using h)
+    obtain ⟨e1, e2, e3, e4, e5⟩ := lin3 m hb md rp nr ib rr v hv hfr.1 hfr.2.1 hfr.2.2 (by simpa only [List.append_assoc] using h)
     have hlen : (r :: rows).length = rows.length + 1 := rfl
     rw [hlen, andGo, ite_f (by simpa using not_bad_of_lt p (by simp [linBytes] at hl'; omega)),
       dite_f (ofNat_succ_ne _ (by simp at hn; omega)), ofNat_succ_sub _ (by simp at hn; omega)]
     simp only [e1, e2, e3]
-    have hsat : (((UInt64.ofBitVec (r.a.eval m.w) &&& UInt64.ofBitVec (r.b.eval m.w)) ^^^ UInt64.ofBitVec (r.c.eval m.w)) == 0)
-        = decide (r.Sat m.w) := by
-      rw [show (UInt64.ofBitVec (r.a.eval m.w) &&& UInt64.ofBitVec (r.b.eval m.w)) ^^^ UInt64.ofBitVec (r.c.eval m.w)
-        = UInt64.ofBitVec ((r.a.eval m.w &&& r.b.eval m.w) ^^^ r.c.eval m.w) from rfl, beq_zero_ofBV]; rfl
+    have hsat : (((UInt64.ofBitVec (r.a.eval v) &&& UInt64.ofBitVec (r.b.eval v)) ^^^ UInt64.ofBitVec (r.c.eval v)) == 0)
+        = decide (r.Sat v) := by
+      rw [show (UInt64.ofBitVec (r.a.eval v) &&& UInt64.ofBitVec (r.b.eval v)) ^^^ UInt64.ofBitVec (r.c.eval v)
+        = UInt64.ofBitVec ((r.a.eval v &&& r.b.eval v) ^^^ r.c.eval v) from rfl, beq_zero_ofBV]; rfl
     rw [hsat]
-    by_cases hs : r.Sat m.w
+    by_cases hs : r.Sat v
     · simp only [hs, decide_true, ite_true]
       rw [ih (fun r' hr' => hf r' (by simp [hr'])) (by simp at hn; omega) _ l e5]
-      by_cases ha : ∀ r' ∈ rows, r'.Sat m.w
-      · have : ∀ r' ∈ r :: rows, r'.Sat m.w := fun r' hr' => by
+      by_cases ha : ∀ r' ∈ rows, r'.Sat v
+      · have : ∀ r' ∈ r :: rows, r'.Sat v := fun r' hr' => by
           rcases List.mem_cons.1 hr' with e | e
           · rw [e]; exact hs
           · exact ha r' e
         rw [ite_t ha, ite_t this, e4]
         congr 1; simp [andRowBytes]; omega
-      · have : ¬ ∀ r' ∈ r :: rows, r'.Sat m.w := fun hall => ha (fun r' e => hall r' (List.mem_cons_of_mem _ e))
+      · have : ¬ ∀ r' ∈ r :: rows, r'.Sat v := fun hall => ha (fun r' e => hall r' (List.mem_cons_of_mem _ e))
         rw [ite_f ha, ite_f this]
-    · have : ¬ ∀ r' ∈ r :: rows, r'.Sat m.w := fun hall => hs (hall r List.mem_cons_self)
+    · have : ¬ ∀ r' ∈ r :: rows, r'.Sat v := fun hall => hs (hall r List.mem_cons_self)
       simp only [hs, decide_false]
       rw [ite_f this]; rfl
 
@@ -690,8 +702,8 @@ theorem at_mul (rows : List SlabMul64Row) (hf : ∀ r ∈ rows, r.FitsU32) (hn :
     have hfr := hf r (by simp)
     simp only [List.flatMap_cons, mulRowBytes, List.append_assoc] at h
     have hl' := at_len m h
-    obtain ⟨e1, e2, e3, e4, e5⟩ := lin3 m hb hfr.1 hfr.2.1 hfr.2.2.1 (by simpa only [List.append_assoc] using h)
-    obtain ⟨f1, f2⟩ := at_lin m hb r.hi hfr.2.2.2 _ _ e5
+    obtain ⟨e1, e2, e3, e4, e5⟩ := lin3 m hb 0 0 0 0 0 m.w (reads0 m) hfr.1 hfr.2.1 hfr.2.2.1 (by simpa only [List.append_assoc] using h)
+    obtain ⟨f1, f2⟩ := at_lin m hb 0 0 0 0 0 m.w (reads0 m) r.hi hfr.2.2.2 _ _ e5
     have e6 := (at_split m e5).2 _ f2
     have hlen : (r :: rows).length = rows.length + 1 := rfl
     rw [hlen, mulGo, ite_f (by simpa using not_bad_of_lt p (by simp [linBytes] at hl'; omega)),
@@ -720,11 +732,11 @@ theorem at_mul (rows : List SlabMul64Row) (hf : ∀ r ∈ rows, r.FitsU32) (hn :
 
 end model4
 
-theorem pubGo_stop (C : Type) [Src C] (i n : UInt64) (h : ¬ i < n) : pubGo C i n = true := by
+theorem pubGo_stop (C : Type) [Src C] (base i n : UInt64) (h : ¬ i < n) : pubGo C base i n = true := by
   rw [pubGo]; simp [h]
 
-theorem pubGo_step (C : Type) [Src C] (i n : UInt64) (h : i < n) :
-    pubGo C i n = (Src.wit C (u32At C (32 + 4 * i)) == Src.pub C i && pubGo C (i + 1) n) := by
+theorem pubGo_step (C : Type) [Src C] (base i n : UInt64) (h : i < n) :
+    pubGo C base i n = (Src.wit C (u32At C (base + 4 * i)) == Src.pub C i && pubGo C base (i + 1) n) := by
   rw [pubGo]; simp only [h, dite_true]; split <;> simp_all
 
 theorem flatMap_u32_len (l : List Nat) : (l.flatMap u32Bytes).length = 4 * l.length := by
@@ -743,21 +755,23 @@ section model5
 variable (m : Model) (hb : m.bytes.length < 2 ^ 64 - 1)
 include hb
 
-theorem at_pub (pubs : List Nat) (hp : ∀ i ∈ pubs, i < 2 ^ 32) (hn : pubs.length < 2 ^ 32) (rest : List UInt8)
-    (h : At m 32 (pubs.flatMap u32Bytes ++ rest)) :
+theorem at_pub (base : UInt64) (pubs : List Nat) (hp : ∀ i ∈ pubs, i < 2 ^ 32) (hn : pubs.length < 2 ^ 32)
+    (rest : List UInt8) (h : At m base (pubs.flatMap u32Bytes ++ rest)) :
     ∀ j i, i + j = pubs.length →
-      pubGo (M m) (UInt64.ofNat i) (UInt64.ofNat pubs.length)
+      pubGo (M m) base (UInt64.ofNat i) (UInt64.ofNat pubs.length)
         = decide (∀ k (hk : k < pubs.length), i ≤ k → m.w pubs[k] = m.pub.getD k 0) := by
   intro j
   induction j with
   | zero =>
     intro i hi
-    rw [pubGo_stop _ _ _ (by rw [UInt64.lt_iff_toNat_lt]; simp <;> omega)]
+    rw [pubGo_stop _ _ _ _ (by rw [UInt64.lt_iff_toNat_lt]; simp <;> omega)]
     symm; apply decide_eq_true; intro k hk hik; omega
   | succ j ih =>
     intro i hi
     have hlt : UInt64.ofNat i < UInt64.ofNat pubs.length := by rw [UInt64.lt_iff_toNat_lt]; simp <;> omega
-    rw [pubGo_step _ _ _ hlt]
+    have hlb := at_len m h
+    rw [List.length_append, flatMap_u32_len] at hlb
+    rw [pubGo_step _ _ _ _ hlt]
     have hi1 : UInt64.ofNat i + 1 = UInt64.ofNat (i + 1) := by
       apply UInt64.toNat_inj.1; simp <;> omega
     rw [hi1, ih (i + 1) (by omega)]
@@ -772,9 +786,10 @@ theorem at_pub (pubs : List Nat) (hp : ∀ i ∈ pubs, i < 2 ^ 32) (hn : pubs.le
         congrArg (List.flatMap u32Bytes) e
       rw [e2, List.flatMap_append, List.flatMap_cons, List.append_assoc, List.append_assoc]
     rw [hsplit] at h
-    have hpos : (32 + 4 * UInt64.ofNat i : UInt64).toNat = 32 + ((pubs.take i).flatMap u32Bytes).length := by
-      rw [flatMap_u32_len]; simp [UInt64.toNat_add, UInt64.toNat_mul]; omega
-    have hat := (at_split m h).2 _ (by rw [hpos]; simp)
+    have hpos : (base + 4 * UInt64.ofNat i : UInt64).toNat = base.toNat + ((pubs.take i).flatMap u32Bytes).length := by
+      rw [flatMap_u32_len, UInt64.toNat_add, UInt64.toNat_mul]; simp
+      rw [Nat.mod_eq_of_lt (by omega), Nat.min_eq_left (by omega)]
+    have hat := (at_split m h).2 _ hpos
     rw [at_u32 m hb (hp _ (List.getElem_mem _)) hat]
     have hw : Src.wit (M m) (UInt64.ofNat pubs[i]) = UInt64.ofBitVec (m.w pubs[i]) := by
       show UInt64.ofBitVec (m.w (UInt64.ofNat pubs[i]).toNat) = _
@@ -796,17 +811,6 @@ theorem at_pub (pubs : List Nat) (hp : ∀ i ∈ pubs, i < 2 ^ 32) (hn : pubs.le
 
 end model5
 
-/-! ## The check on a circuit's bytes -/
-
-theorem pos32 (e : Nat) (he : e < 2 ^ 32) : (32 + 4 * UInt64.ofNat e).toNat = 32 + 4 * e := by
-  rw [UInt64.toNat_add, UInt64.toNat_mul]; simp; omega
-
-/-- The bytes of a v1 circuit without tables, as the sections `check` reads. -/
-theorem specBytes_v1 (c : SlabCircuit) (hblk : c.blocks = []) (htab : c.shoutTables = []) (hrd : c.shoutReads = []) :
-    specBytes c = u32Bytes 1128418387 ++ u32Bytes 1 ++ u32Bytes c.numWords ++ u32Bytes c.pubIoWords.length
-      ++ u32Bytes c.andRows.length ++ u32Bytes c.mulRows.length ++ u32Bytes 0 ++ u32Bytes 0
-      ++ (c.pubIoWords.flatMap u32Bytes ++ (c.andRows.flatMap andRowBytes ++ (c.mulRows.flatMap mulRowBytes ++ []))) := by
-  simp [specBytes, hblk, htab, hrd]
 
 theorem u32_ne (a b : Nat) (ha : a < 2 ^ 32) (hb : b < 2 ^ 32) : (UInt64.ofNat a == UInt64.ofNat b) = decide (a = b) := by
   rw [Bool.eq_iff_iff, beq_iff_eq, decide_eq_true_eq]
@@ -814,117 +818,463 @@ theorem u32_ne (a b : Nat) (ha : a < 2 ^ 32) (hb : b < 2 ^ 32) : (UInt64.ofNat a
   · intro h; have := congrArg UInt64.toNat h; simp at this; omega
   · intro h; rw [h]
 
-/-- On the bytes of a v1 circuit without lookup tables, every count and index within the format,
-`check` with the byte count and the number of public words decides `SlabCircuit.Sat`. -/
+/-! ## Blocks -/
+
+theorem refSkip_zero (C : Type) [Src C] (q : UInt64) : refSkip C q 0 = q := by
+  rw [refSkip]; simp
+
+theorem rowSkip_zero (C : Type) [Src C] (p : UInt64) : rowSkip C p 0 = p := by
+  rw [rowSkip]; simp
+
+theorem blockGo_zero (C : Type) [Src C] (p : UInt64) (hp : ¬ p = bad) : blockGo C p 0 = p := by
+  rw [blockGo]; simp [hp]
+
+theorem blockGo_bad (C : Type) [Src C] (k : UInt64) : blockGo C bad k = bad := by
+  rw [blockGo]; simp
+
+theorem instOk_stop (C : Type) [Src C] (p0 nAnd rp nr ib r count : UInt64) (h : ¬ r < count) :
+    instOk C p0 nAnd rp nr ib r count = true := by
+  rw [instOk]; simp [h]
+
+theorem instOk_step (C : Type) [Src C] (p0 nAnd rp nr ib r count : UInt64) (h : r < count) :
+    instOk C p0 nAnd rp nr ib r count
+      = (!(andGo C 1 rp nr ib r p0 nAnd == bad) && instOk C p0 nAnd rp nr ib (r + 1) count) := by
+  rw [instOk]; simp only [h, dite_true]; split <;> simp_all
+
+theorem len_ref (ref : BlockRef) : (blockRefBytes ref).length = match ref with | .affine _ _ => 9 | .index => 1 := by
+  cases ref <;> simp [blockRefBytes, u32Bytes]
+
+section model6
+
+variable (m : Model) (hb : m.bytes.length < 2 ^ 64 - 1)
+include hb
+
+omit hb in
+theorem at_ref {q : UInt64} {ref : BlockRef} {l : List UInt8} (h : At m q (blockRefBytes ref ++ l)) :
+    (refLen (M m) q).toNat = (blockRefBytes ref).length := by
+  cases ref with
+  | affine off stride =>
+    have b0 := at_nth m h 0 (by simp [blockRefBytes]) q (by simp)
+    simp [blockRefBytes] at b0
+    simp [refLen, b0, blockRefBytes, u32Bytes]
+  | index =>
+    have b0 := at_nth m h 0 (by simp [blockRefBytes]) q (by simp)
+    simp [blockRefBytes] at b0
+    simp [refLen, b0, blockRefBytes]
+
+theorem at_refSkip (refs : List BlockRef) (hn : refs.length < 2 ^ 32) :
+    ∀ (j : Nat) (q : UInt64) (l : List UInt8), j ≤ refs.length → At m q (refs.flatMap blockRefBytes ++ l) →
+      (refSkip (M m) q (UInt64.ofNat j)).toNat = q.toNat + ((refs.take j).flatMap blockRefBytes).length := by
+  induction refs with
+  | nil => intro j q l hj _; simp at hj; subst hj; simp [refSkip_zero]
+  | cons ref refs ih =>
+    intro j q l hj h
+    cases j with
+    | zero => simp [refSkip_zero]
+    | succ j =>
+      have hl := at_len m h
+      simp only [List.flatMap_cons, List.length_append, List.append_assoc] at h hl
+      have hr := at_ref m h
+      have hq : (q + refLen (M m) q).toNat = q.toNat + (blockRefBytes ref).length := by
+        rw [UInt64.toNat_add, hr, Nat.mod_eq_of_lt (by omega)]
+      have h2 := (at_split m h).2 _ hq
+      have hj' : j + 1 < 2 ^ 64 := by simp at hj hn; omega
+      rw [refSkip, dite_f (ofNat_succ_ne _ hj'), ofNat_succ_sub _ hj',
+        ih (by simp at hn; omega) j _ l (by simp at hj; omega) h2, hq]
+      simp; omega
+
+theorem at_view (b : UniformRowBlock) (hf : b.FitsU32) (r : Nat) (hr : r < 2 ^ 32) (rp : UInt64) (l : List UInt8)
+    (h : At m rp (b.refs.flatMap blockRefBytes ++ l)) :
+    Reads (M m) 1 rp (UInt64.ofNat b.refs.length) (UInt64.ofNat b.idxBase) (UInt64.ofNat r) (b.view r m.w) := by
+  obtain ⟨hc, hib, hnr, hrf, -⟩ := hf
+  intro k hk
+  show (if (1 : UInt64) == 0 then _ else viewVal (M m) rp _ _ _ _) = _
+  simp only [show ((1 : UInt64) == 0) = false from rfl, Bool.false_eq_true, ite_false, viewVal]
+  by_cases hkr : k < b.refs.length
+  · have hlt : UInt64.ofNat k < UInt64.ofNat b.refs.length := by rw [UInt64.lt_iff_toNat_lt]; simp; omega
+    rw [ite_t hlt]
+    have hsplit : b.refs.flatMap blockRefBytes ++ l = (b.refs.take k).flatMap blockRefBytes
+        ++ (blockRefBytes b.refs[k] ++ ((b.refs.drop (k + 1)).flatMap blockRefBytes ++ l)) := by
+      have e : b.refs = b.refs.take k ++ b.refs[k] :: b.refs.drop (k + 1) := by
+        have e' := List.take_append_drop k b.refs
+        rw [List.drop_eq_getElem_cons (by omega)] at e'
+        exact e'.symm
+      have e2 : b.refs.flatMap blockRefBytes = (b.refs.take k ++ b.refs[k] :: b.refs.drop (k + 1)).flatMap blockRefBytes :=
+        congrArg (List.flatMap blockRefBytes) e
+      rw [e2, List.flatMap_append, List.flatMap_cons, List.append_assoc, List.append_assoc]
+    have hq := at_refSkip m hb b.refs hnr k rp l (by omega) h
+    rw [hsplit] at h
+    have hat := (at_split m h).2 _ hq
+    have hv : b.view r m.w k = b.refs[k].value b.idxBase r m.w := by
+      simp [UniformRowBlock.view, List.getElem?_eq_getElem hkr]
+    rw [hv]
+    have hfk := hrf b.refs[k] (List.getElem_mem hkr)
+    generalize b.refs[k] = ref at hat hfk
+    generalize refSkip (M m) rp (UInt64.ofNat k) = q at hat ⊢
+    cases ref with
+    | affine off stride =>
+      have hl := at_len m hat
+      simp [blockRefBytes, u32Bytes] at hl
+      have b0 := at_nth m hat 0 (by simp [blockRefBytes]) q (by simp)
+      simp [blockRefBytes] at b0
+      rw [b0, ite_t (by decide)]
+      have hat' : At m q ([0] ++ (u32Bytes off ++ (u32Bytes stride ++ ((b.refs.drop (k + 1)).flatMap blockRefBytes ++ l))))
+        := by simpa [blockRefBytes] using hat
+      have hat5 : At m q (([0] ++ u32Bytes off) ++ (u32Bytes stride ++ ((b.refs.drop (k + 1)).flatMap blockRefBytes ++ l)))
+        := by simpa [blockRefBytes] using hat
+      have h1 := (at_split m hat').2 (q + 1) (by rw [UInt64.toNat_add]; simp; omega)
+      have hoff := at_u32 m hb hfk.1 h1
+      have h5 := (at_split m hat5).2 (q + 5) (by rw [UInt64.toNat_add]; simp [u32Bytes]; omega)
+      have hstr := at_u32 m hb hfk.2 (by simpa using h5)
+      rw [hoff, hstr]
+      show UInt64.ofBitVec (m.w (UInt64.ofNat off + UInt64.ofNat r * UInt64.ofNat stride).toNat) = _
+      simp only [BlockRef.value]
+      congr 2
+      have hrs := prod_le r stride hr hfk.2
+      have ho : off < 2 ^ 32 := hfk.1
+      rw [UInt64.toNat_add, UInt64.toNat_mul]; simp; omega
+    | index =>
+      have b0 := at_nth m hat 0 (by simp [blockRefBytes]) q (by simp)
+      simp [blockRefBytes] at b0
+      rw [b0, ite_f (by decide)]
+      simp only [BlockRef.value]
+      apply UInt64.toBitVec_inj.1
+      apply BitVec.eq_of_toNat_eq
+      simp <;> omega
+  · have hlt : ¬ UInt64.ofNat k < UInt64.ofNat b.refs.length := by rw [UInt64.lt_iff_toNat_lt]; simp; omega
+    rw [ite_f hlt]
+    have hv : b.view r m.w k = 0#64 := by
+      simp [UniformRowBlock.view, List.getElem?_eq_none (by omega : b.refs.length ≤ k)]
+    rw [hv]; rfl
+
+theorem at_rowSkip (rows : List SlabAndRow) (hf : ∀ r ∈ rows, r.FitsU32) (hn : rows.length < 2 ^ 32) :
+    ∀ (p : UInt64) (l : List UInt8), At m p (rows.flatMap andRowBytes ++ l) →
+      (rowSkip (M m) p (UInt64.ofNat rows.length)).toNat = p.toNat + (rows.flatMap andRowBytes).length := by
+  induction rows with
+  | nil => intro p l _; simp [rowSkip_zero]
+  | cons r rows ih =>
+    intro p l h
+    have hfr := hf r (by simp)
+    simp only [List.flatMap_cons, andRowBytes, List.append_assoc] at h
+    obtain ⟨-, -, -, e4, e5⟩ := lin3 m hb 0 0 0 0 0 m.w (reads0 m) hfr.1 hfr.2.1 hfr.2.2
+      (by simpa only [List.append_assoc] using h)
+    have hlen : (r :: rows).length = rows.length + 1 := rfl
+    rw [hlen, rowSkip, dite_f (ofNat_succ_ne _ (by simp at hn; omega)), ofNat_succ_sub _ (by simp at hn; omega),
+      ih (fun r' hr' => hf r' (by simp [hr'])) (by simp at hn; omega) _ l e5, e4]
+    simp [andRowBytes]; omega
+
+open Classical in
+theorem at_inst (b : UniformRowBlock) (hf : b.FitsU32) (rp p0 : UInt64) (l l' : List UInt8)
+    (hrefs : At m rp (b.refs.flatMap blockRefBytes ++ l)) (hrows : At m p0 (b.templateAndRows.flatMap andRowBytes ++ l')) :
+    ∀ j r, r + j = b.count →
+      instOk (M m) p0 (UInt64.ofNat b.templateAndRows.length) rp (UInt64.ofNat b.refs.length) (UInt64.ofNat b.idxBase)
+          (UInt64.ofNat r) (UInt64.ofNat b.count)
+        = decide (∀ r', r ≤ r' → r' < b.count → ∀ row ∈ b.templateAndRows, row.Sat (b.view r' m.w)) := by
+  have hc := hf.1
+  intro j
+  induction j with
+  | zero =>
+    intro r hr
+    rw [instOk_stop _ _ _ _ _ _ _ _ (by rw [UInt64.lt_iff_toNat_lt]; simp <;> omega)]
+    symm; apply decide_eq_true; intro r' h1 h2; omega
+  | succ j ih =>
+    intro r hr
+    have hlt : UInt64.ofNat r < UInt64.ofNat b.count := by rw [UInt64.lt_iff_toNat_lt]; simp <;> omega
+    rw [instOk_step _ _ _ _ _ _ _ _ hlt]
+    have hr1 : UInt64.ofNat r + 1 = UInt64.ofNat (r + 1) := by apply UInt64.toNat_inj.1; simp <;> omega
+    rw [hr1, ih (r + 1) (by omega),
+      at_and m hb 1 rp _ _ _ (b.view r m.w) (at_view m hb b hf r (by omega) rp l hrefs) b.templateAndRows
+        hf.2.2.2.2.2.1 hf.2.2.2.2.1 p0 l' hrows]
+    have hbad : ∀ x : Nat, x < 2 ^ 64 - 1 → (UInt64.ofNat x == bad) = false := by
+      intro x hx; rw [beq_eq_false_iff_ne]; intro e
+      have := congrArg UInt64.toNat e; simp [bad] at this; omega
+    have hl := at_len m hrows
+    by_cases hs : ∀ row ∈ b.templateAndRows, row.Sat (b.view r m.w)
+    · rw [ite_t hs, hbad _ (by simp at hl ⊢; omega)]
+      apply Bool.eq_iff_iff.2
+      simp only [Bool.not_false, Bool.true_and, decide_eq_true_eq]
+      constructor
+      · intro h r' h1 h2
+        by_cases e : r' = r
+        · subst e; exact hs
+        · exact h r' (by omega) h2
+      · intro h r' h1 h2; exact h r' (by omega) h2
+    · rw [ite_f hs]
+      simp only [beq_self_eq_true, Bool.not_true, Bool.false_and]
+      symm; apply decide_eq_false
+      intro h; exact hs (h r (Nat.le_refl _) (by omega))
+
+
+/-- What a block asks of a witness: no template reads, and every template row on every
+instance's view (`UniformRowBlock.Sat` without reads). -/
+def BlockOk (b : UniformRowBlock) (w : Nat → BitVec 64) : Prop :=
+  b.templateShoutReads = [] ∧ ∀ r, r < b.count → ∀ row ∈ b.templateAndRows, row.Sat (b.view r w)
+
+open Classical in
+theorem at_blocks (blks : List UniformRowBlock) (hf : ∀ b ∈ blks, b.FitsU32) (hn : blks.length < 2 ^ 32) :
+    ∀ (p : UInt64) (l : List UInt8), At m p (blks.flatMap blockBytes ++ l) →
+      blockGo (M m) p (UInt64.ofNat blks.length) =
+        if ∀ b ∈ blks, BlockOk b m.w then UInt64.ofNat (p.toNat + (blks.flatMap blockBytes).length) else bad := by
+  induction blks with
+  | nil =>
+    intro p l h
+    have hl := at_len m h
+    simp [blockGo_zero _ p (not_bad_of_lt p (by simp at hl; omega))]
+  | cons b blks ih =>
+    intro p l h
+    have hfb := hf b (by simp)
+    have hfb' := hfb
+    obtain ⟨hc, hib, hnr, hrf, hna, haf, hnd, -⟩ := hfb
+    simp only [List.flatMap_cons, blockBytes, List.append_assoc] at h
+    have hl := at_len m h
+    simp only [List.length_append, len_u32] at hl
+    have hlen : (b :: blks).length = blks.length + 1 := rfl
+    rw [hlen, blockGo, ite_f (by simpa using not_bad_of_lt p (by omega)),
+      dite_f (ofNat_succ_ne _ (by simp at hn; omega)), ofNat_succ_sub _ (by simp at hn; omega)]
+    dsimp only
+    have e4 := pos_add p 4 4 rfl (by omega)
+    have e8 := pos_add p 8 8 rfl (by omega)
+    have e12 := pos_add p 12 12 rfl (by omega)
+    have e16 := pos_add p 16 16 rfl (by omega)
+    have e20 := pos_add p 20 20 rfl (by omega)
+    have r0 := at_u32 m hb hc h
+    have h4 := (at_split m (l1 := u32Bytes b.count) h).2 (p + 4) (by rw [e4]; simp)
+    have r4 := at_u32 m hb hib h4
+    have h8 := (at_split m (l1 := u32Bytes b.idxBase) h4).2 (p + 8) (by rw [e8, e4]; simp)
+    have r8 := at_u32 m hb hnr h8
+    have h12 := (at_split m (l1 := u32Bytes b.refs.length) h8).2 (p + 12) (by rw [e12, e8]; simp)
+    have r12 := at_u32 m hb hna h12
+    have h16 := (at_split m (l1 := u32Bytes b.templateAndRows.length) h12).2 (p + 16) (by rw [e16, e12]; simp)
+    have r16 := at_u32 m hb hnd h16
+    have h20 := (at_split m (l1 := u32Bytes b.templateShoutReads.length) h16).2 (p + 20) (by rw [e20, e16]; simp)
+    have hp0 := at_refSkip m hb b.refs hnr b.refs.length (p + 20) _ (Nat.le_refl _) h20
+    rw [List.take_length] at hp0
+    have hrows := (at_split m h20).2 _ hp0
+    have hinst := at_inst m hb b hfb' (p + 20) _ _ _ h20 hrows b.count 0 (by omega)
+    rw [r0, r4, r8, r12, r16, show (0 : UInt64) = UInt64.ofNat 0 from rfl, hinst]
+    by_cases hrd : b.templateShoutReads = []
+    · rw [hrd] at hrows hl
+      simp only [hrd, List.length_nil, show (UInt64.ofNat 0 == UInt64.ofNat 0) = true from rfl, Bool.true_and]
+      have hok : (∀ r', 0 ≤ r' → r' < b.count → ∀ row ∈ b.templateAndRows, row.Sat (b.view r' m.w))
+          ↔ BlockOk b m.w := ⟨fun h => ⟨hrd, fun r hr => h r (Nat.zero_le _) hr⟩, fun h r _ hr => h.2 r hr⟩
+      by_cases hA : BlockOk b m.w
+      · rw [decide_eq_true (hok.2 hA), ite_t rfl]
+        simp only [List.flatMap_nil, List.nil_append] at hrows
+        have hq := at_rowSkip m hb b.templateAndRows haf hna _ _ hrows
+        have hrest := (at_split m hrows).2 _ hq
+        rw [ih (fun b' hb' => hf b' (by simp [hb'])) (by simp at hn; omega) _ l hrest]
+        by_cases hall : ∀ b' ∈ blks, BlockOk b' m.w
+        · have : ∀ b' ∈ b :: blks, BlockOk b' m.w := fun b' hb' => by
+            rcases List.mem_cons.1 hb' with e | e
+            · rw [e]; exact hA
+            · exact hall b' e
+          rw [ite_t hall, ite_t this, hq, hp0, e20]
+          congr 1; simp [blockBytes, hrd]; omega
+        · have : ¬ ∀ b' ∈ b :: blks, BlockOk b' m.w := fun h' => hall (fun b' e => h' b' (List.mem_cons_of_mem _ e))
+          rw [ite_f hall, ite_f this]
+      · have : ¬ ∀ b' ∈ b :: blks, BlockOk b' m.w := fun h' => hA (h' b List.mem_cons_self)
+        rw [decide_eq_false (fun h' => hA (hok.1 h')), ite_f (by simp), ite_f this]
+    · have hne : (UInt64.ofNat b.templateShoutReads.length == UInt64.ofNat 0) = false := by
+        rw [u32_ne _ _ hnd (by decide)]; simpa using hrd
+      have : ¬ ∀ b' ∈ b :: blks, BlockOk b' m.w := fun h' => hrd (h' b List.mem_cons_self).1
+      rw [hne, Bool.false_and, ite_f (by simp), ite_f this]
+
+end model6
+
+/-! ## The check on a circuit's bytes -/
+
+theorem posHdr (hdr e : Nat) (hh : hdr ≤ 36) (he : e < 2 ^ 32) :
+    (UInt64.ofNat hdr + 4 * UInt64.ofNat e).toNat = hdr + 4 * e := by
+  rw [UInt64.toNat_add, UInt64.toNat_mul]; simp; omega
+
+/-- The header of a circuit without tables, as the bytes `check` reads before the public words. -/
+def hdrBytes (c : SlabCircuit) : List UInt8 :=
+  u32Bytes 1128418387 ++ u32Bytes (if c.blocks.isEmpty then 1 else 2) ++ u32Bytes c.numWords
+    ++ u32Bytes c.pubIoWords.length ++ u32Bytes c.andRows.length ++ u32Bytes c.mulRows.length ++ u32Bytes 0
+    ++ u32Bytes 0 ++ (if c.blocks.isEmpty then [] else u32Bytes c.blocks.length)
+
+theorem specBytes_split (c : SlabCircuit) (htab : c.shoutTables = []) (hrd : c.shoutReads = []) :
+    specBytes c = hdrBytes c ++ (c.pubIoWords.flatMap u32Bytes ++ (c.andRows.flatMap andRowBytes
+      ++ (c.mulRows.flatMap mulRowBytes ++ (c.blocks.flatMap blockBytes ++ [])))) := by
+  simp [specBytes, hdrBytes, htab, hrd]
+
+theorem hdrBytes_len (c : SlabCircuit) : (hdrBytes c).length = if c.blocks.isEmpty then 32 else 36 := by
+  unfold hdrBytes; split <;> simp
+
+open Classical in
+/-- On the bytes of a circuit without lookup tables or reads, every count and index within the
+format, `check` with the byte count and the number of public words decides `SlabCircuit.Sat`. -/
 theorem check_iff_sat (c : SlabCircuit) (pub : List (BitVec 64)) (w : Nat → BitVec 64) (hfit : c.FitsU32)
-    (hblk : c.blocks = []) (htab : c.shoutTables = []) (hrd : c.shoutReads = [])
+    (htab : c.shoutTables = []) (hrd : c.shoutReads = []) (hbr : ∀ b ∈ c.blocks, b.templateShoutReads = [])
     (hlen : (specBytes c).length < 2 ^ 64 - 1) (hpub : pub.length < 2 ^ 32) :
     check (M ⟨specBytes c, w, pub⟩) (UInt64.ofNat (specBytes c).length) (UInt64.ofNat pub.length) = true
       ↔ c.Sat pub w := by
-  obtain ⟨hnw, hnp, hpi, hna, haf, hnm, hmf, -, -, -, -, -, -⟩ := hfit
+  obtain ⟨hnw, hnp, hpi, hna, haf, hnm, hmf, -, -, -, -, hnb, hbf⟩ := hfit
   let m : Model := ⟨specBytes c, w, pub⟩
   have hb : m.bytes.length < 2 ^ 64 - 1 := hlen
   have h0 : At m 0 (specBytes c ++ []) := ⟨[], [], by simp [m], rfl⟩
-  rw [specBytes_v1 c hblk htab hrd] at h0
-  simp only [List.append_assoc] at h0
+  rw [specBytes_split c htab hrd] at h0
+  have hdl := hdrBytes_len c
   -- the header words
   have hd : ∀ (k : Nat) (v : Nat) (pre post : List UInt8), v < 2 ^ 32 → pre.length = 4 * k →
       At m 0 (pre ++ (u32Bytes v ++ post)) → u32At (M m) (UInt64.ofNat (4 * k)) = UInt64.ofNat v := by
     intro k v pre post hv hpre h
     have := at_len m h; simp at this
     exact at_u32 m hb hv ((at_split m h).2 _ (by simp [hpre]; omega))
+  have hver : c.blocks.isEmpty = true ∨ c.blocks.isEmpty = false := by cases c.blocks.isEmpty <;> simp
+  have h0' : At m 0 (hdrBytes c ++ (c.pubIoWords.flatMap u32Bytes ++ (c.andRows.flatMap andRowBytes
+      ++ (c.mulRows.flatMap mulRowBytes ++ (c.blocks.flatMap blockBytes ++ []))))) := by
+    simpa only [List.append_assoc, List.nil_append] using h0
+  unfold hdrBytes at h0
+  simp only [List.append_assoc] at h0
   have r0 := at_u32 m hb (by decide) h0
-  have r4 := hd 1 1 (u32Bytes 1128418387) _ (by decide) rfl h0
-  have r12 := hd 3 c.pubIoWords.length (u32Bytes 1128418387 ++ u32Bytes 1 ++ u32Bytes c.numWords) _ hnp rfl
+  have r4 := hd 1 (if c.blocks.isEmpty then 1 else 2) (u32Bytes 1128418387) _ (by split <;> decide) rfl h0
+  have r12 := hd 3 c.pubIoWords.length (u32Bytes 1128418387 ++ u32Bytes (if c.blocks.isEmpty then 1 else 2)
+    ++ u32Bytes c.numWords) _ hnp rfl (by simpa only [List.append_assoc] using h0)
+  have r16 := hd 4 c.andRows.length (u32Bytes 1128418387 ++ u32Bytes (if c.blocks.isEmpty then 1 else 2)
+    ++ u32Bytes c.numWords ++ u32Bytes c.pubIoWords.length) _ hna rfl (by simpa only [List.append_assoc] using h0)
+  have r20 := hd 5 c.mulRows.length (u32Bytes 1128418387 ++ u32Bytes (if c.blocks.isEmpty then 1 else 2)
+    ++ u32Bytes c.numWords ++ u32Bytes c.pubIoWords.length ++ u32Bytes c.andRows.length) _ hnm rfl
     (by simpa only [List.append_assoc] using h0)
-  have r16 := hd 4 c.andRows.length (u32Bytes 1128418387 ++ u32Bytes 1 ++ u32Bytes c.numWords
-    ++ u32Bytes c.pubIoWords.length) _ hna rfl (by simpa only [List.append_assoc] using h0)
-  have r20 := hd 5 c.mulRows.length (u32Bytes 1128418387 ++ u32Bytes 1 ++ u32Bytes c.numWords
-    ++ u32Bytes c.pubIoWords.length ++ u32Bytes c.andRows.length) _ hnm rfl (by simpa only [List.append_assoc] using h0)
-  have r24 := hd 6 0 (u32Bytes 1128418387 ++ u32Bytes 1 ++ u32Bytes c.numWords
+  have r24 := hd 6 0 (u32Bytes 1128418387 ++ u32Bytes (if c.blocks.isEmpty then 1 else 2) ++ u32Bytes c.numWords
     ++ u32Bytes c.pubIoWords.length ++ u32Bytes c.andRows.length ++ u32Bytes c.mulRows.length) _ (by decide) rfl
     (by simpa only [List.append_assoc] using h0)
-  have r28 := hd 7 0 (u32Bytes 1128418387 ++ u32Bytes 1 ++ u32Bytes c.numWords
+  have r28 := hd 7 0 (u32Bytes 1128418387 ++ u32Bytes (if c.blocks.isEmpty then 1 else 2) ++ u32Bytes c.numWords
     ++ u32Bytes c.pubIoWords.length ++ u32Bytes c.andRows.length ++ u32Bytes c.mulRows.length ++ u32Bytes 0) _
     (by decide) rfl (by simpa only [List.append_assoc] using h0)
-  -- the sections
-  have hsec := (at_split m (l1 := u32Bytes 1128418387 ++ u32Bytes 1 ++ u32Bytes c.numWords
-    ++ u32Bytes c.pubIoWords.length ++ u32Bytes c.andRows.length ++ u32Bytes c.mulRows.length ++ u32Bytes 0
-    ++ u32Bytes 0) (by simpa only [List.append_assoc] using h0)).2 32 (by simp)
-  have hpubs := at_pub m hb c.pubIoWords hpi hnp _ hsec c.pubIoWords.length 0 (by omega)
-  have hands := (at_split m hsec).2 (32 + 4 * UInt64.ofNat c.pubIoWords.length)
-    (by rw [flatMap_u32_len, pos32 _ hnp]; simp)
-  have hand := at_and m hb c.andRows haf hna _ _ hands
-  have hmuls := (at_split m hands).2 (UInt64.ofNat ((32 + 4 * UInt64.ofNat c.pubIoWords.length).toNat
-    + (c.andRows.flatMap andRowBytes).length)) (by
-      have := at_len m hands
-      simp only [List.length_append] at this
-      rw [pos32 _ hnp] at this ⊢
-      rw [UInt64.toNat_ofNat', Nat.mod_eq_of_lt (by omega)])
-  have hmul := at_mul m hb c.mulRows hmf hnm _ _ hmuls
-  have hl := at_len m hmuls
-  simp only [List.length_append, List.length_nil, Nat.add_zero] at hl
-  -- the verdict
-  have hlenv : (specBytes c).length = 32 + 4 * c.pubIoWords.length + (c.andRows.flatMap andRowBytes).length
-      + (c.mulRows.flatMap mulRowBytes).length := by
-    rw [specBytes_v1 c hblk htab hrd]; simp only [List.length_append, flatMap_u32_len, len_u32, List.length_nil]; omega
-  have hlenb : ¬ UInt64.ofNat (specBytes c).length = bad := by
-    intro e; have := congrArg UInt64.toNat e; simp [bad] at this; omega
   simp only [show UInt64.ofNat (4 * 1) = 4 from rfl, show UInt64.ofNat (4 * 3) = 12 from rfl,
     show UInt64.ofNat (4 * 4) = 16 from rfl, show UInt64.ofNat (4 * 5) = 20 from rfl,
     show UInt64.ofNat (4 * 6) = 24 from rfl, show UInt64.ofNat (4 * 7) = 28 from rfl] at r4 r12 r16 r20 r24 r28
-  show check (M m) _ _ = true ↔ _
-  unfold check
-  rw [r0, r4, r12, r16, r20, r24, r28, u32_ne _ _ hnp hpub]
-  simp only [show (UInt64.ofNat 1128418387 == magic) = true from rfl, show (UInt64.ofNat 1 == 1) = true from rfl,
-    show (UInt64.ofNat 0 == 0) = true from rfl, Bool.true_and]
-  have hbf : (bad == UInt64.ofNat (specBytes c).length) = false := by
+  -- the version, the header length and the block count as `check` computes them
+  have hvh : ∃ hdrN : Nat, hdrN ≤ 36 ∧ (hdrBytes c).length = hdrN
+      ∧ (if u32At (M m) 4 == 2 then (36 : UInt64) else 32) = UInt64.ofNat hdrN
+      ∧ (if u32At (M m) 4 == 2 then u32At (M m) 32 else 0) = UInt64.ofNat c.blocks.length
+      ∧ (u32At (M m) 4 == 1 || (u32At (M m) 4 == 2 && (if u32At (M m) 4 == 2 then u32At (M m) 32 else 0) != 0)) = true := by
+    rw [r4]
+    cases hbe : c.blocks.isEmpty
+    · have hne : c.blocks ≠ [] := by intro e; simp [e] at hbe
+      have hpre : (u32Bytes 1128418387 ++ u32Bytes 2 ++ u32Bytes c.numWords ++ u32Bytes c.pubIoWords.length
+          ++ u32Bytes c.andRows.length ++ u32Bytes c.mulRows.length ++ u32Bytes 0 ++ u32Bytes 0).length = 4 * 8 := rfl
+      have r32 := hd 8 c.blocks.length _ _ hnb hpre
+        (by simpa only [hbe, Bool.false_eq_true, ite_false, List.append_assoc] using h0)
+      simp only [show UInt64.ofNat (4 * 8) = 32 from rfl] at r32
+      refine ⟨36, by omega, by rw [hdl, hbe]; rfl, by simp, by simp [r32], ?_⟩
+      have hnz : (UInt64.ofNat c.blocks.length != 0) = true := by
+        rw [bne_iff_ne, ne_eq]; intro e; have := congrArg UInt64.toNat e; simp at this
+        exact hne (List.eq_nil_of_length_eq_zero (by omega))
+      simp only [r32, Bool.false_eq_true, ite_false, show (UInt64.ofNat 2 == 1) = false from rfl,
+        show (UInt64.ofNat 2 == 2) = true from rfl, ite_true, Bool.false_or, Bool.true_and, hnz]
+    · have he : c.blocks = [] := by simpa using hbe
+      refine ⟨32, by omega, by rw [hdl, hbe]; rfl, by simp, by simp [he], by simp⟩
+  obtain ⟨hdrN, hhN, hhl, hhdr, hnbk, hvok⟩ := hvh
+  -- the sections
+  have hsec := (at_split m h0').2 (UInt64.ofNat hdrN) (by simp; omega)
+  have hpubs := at_pub m hb _ c.pubIoWords hpi hnp _ hsec c.pubIoWords.length 0 (by omega)
+  have hands := (at_split m hsec).2 (UInt64.ofNat hdrN + 4 * UInt64.ofNat c.pubIoWords.length)
+    (by rw [flatMap_u32_len, posHdr _ _ hhN hnp]; simp; omega)
+  have hand := at_and m hb 0 0 0 0 0 m.w (reads0 m) c.andRows haf hna _ _ hands
+  have hp2 : (UInt64.ofNat ((UInt64.ofNat hdrN + 4 * UInt64.ofNat c.pubIoWords.length).toNat
+      + (c.andRows.flatMap andRowBytes).length)).toNat
+      = hdrN + 4 * c.pubIoWords.length + (c.andRows.flatMap andRowBytes).length := by
+    have := at_len m hands
+    simp only [List.length_append] at this
+    rw [posHdr _ _ hhN hnp] at this ⊢
+    rw [UInt64.toNat_ofNat', Nat.mod_eq_of_lt (by omega)]
+  have hmuls := (at_split m hands).2 _ (by rw [hp2, posHdr _ _ hhN hnp])
+  have hmul := at_mul m hb c.mulRows hmf hnm _ _ hmuls
+  have hp3 : (UInt64.ofNat ((UInt64.ofNat ((UInt64.ofNat hdrN + 4 * UInt64.ofNat c.pubIoWords.length).toNat
+      + (c.andRows.flatMap andRowBytes).length)).toNat + (c.mulRows.flatMap mulRowBytes).length)).toNat
+      = hdrN + 4 * c.pubIoWords.length + (c.andRows.flatMap andRowBytes).length
+        + (c.mulRows.flatMap mulRowBytes).length := by
+    have := at_len m hmuls
+    simp only [List.length_append] at this
+    rw [hp2] at this ⊢
+    rw [UInt64.toNat_ofNat', Nat.mod_eq_of_lt (by omega)]
+  have hblks := (at_split m hmuls).2 _ (by rw [hp3, hp2])
+  have hblk := at_blocks m hb c.blocks hbf hnb _ _ hblks
+  have hl := at_len m hblks
+  simp only [List.length_append, List.length_nil, Nat.add_zero] at hl
+  have hlenv : (specBytes c).length = hdrN + 4 * c.pubIoWords.length + (c.andRows.flatMap andRowBytes).length
+      + (c.mulRows.flatMap mulRowBytes).length + (c.blocks.flatMap blockBytes).length := by
+    rw [specBytes_split c htab hrd]; simp only [List.length_append, flatMap_u32_len, List.length_nil]; omega
+  have hlenb : ¬ UInt64.ofNat (specBytes c).length = bad := by
+    intro e; have := congrArg UInt64.toNat e; simp [bad] at this; omega
+  have hbf' : (bad == UInt64.ofNat (specBytes c).length) = false := by
     rw [beq_eq_false_iff_ne]; exact fun e => hlenb e.symm
+  -- what `Sat` asks
   have hsat : c.Sat pub w ↔ pub.length = c.pubIoWords.length
       ∧ (∀ k (hk : k < c.pubIoWords.length), w c.pubIoWords[k] = pub.getD k 0)
-      ∧ (∀ r ∈ c.andRows, r.Sat w) ∧ (∀ r ∈ c.mulRows, r.Sat w) := by
+      ∧ (∀ r ∈ c.andRows, r.Sat w) ∧ (∀ r ∈ c.mulRows, r.Sat w) ∧ (∀ b ∈ c.blocks, BlockOk b w) := by
     unfold SlabCircuit.Sat
-    simp only [SlabCircuit.allAndRows, SlabCircuit.allShoutReads, hblk, hrd, List.flatMap_nil, List.nil_append,
-      List.not_mem_nil, false_imp_iff, implies_true, and_true]
+    have hrows : (∀ r ∈ c.allAndRows, r.Sat w) ↔ (∀ r ∈ c.andRows, r.Sat w) ∧ ∀ b ∈ c.blocks, BlockOk b w := by
+      simp only [SlabCircuit.allAndRows, List.mem_append, List.mem_flatMap, UniformRowBlock.unrollAnd, List.mem_map,
+        List.mem_range]
+      constructor
+      · intro h
+        refine ⟨fun r hr => h r (Or.inr hr), fun b hb => ⟨hbr b hb, fun i hi row hrow => ?_⟩⟩
+        exact (Dsig.Compiler.SlabGadgets.UniformRowBlock.instAnd_sat b i w row).1 (h _ (Or.inl ⟨b, hb, i, hi, row, hrow, rfl⟩))
+      · rintro ⟨h1, h2⟩ r (⟨b, hb, i, hi, row, hrow, rfl⟩ | hr)
+        · exact (Dsig.Compiler.SlabGadgets.UniformRowBlock.instAnd_sat b i w row).2 ((h2 b hb).2 i hi row hrow)
+        · exact h1 r hr
+    have hreads : ∀ rd ∈ c.allShoutReads, rd.Sat c.shoutTables w := by
+      intro rd hrd'
+      simp only [SlabCircuit.allShoutReads, hrd, List.append_nil, List.mem_flatMap, UniformRowBlock.unrollReads,
+        List.mem_map, List.mem_range] at hrd'
+      obtain ⟨b, hb, i, -, rd', hrd'', -⟩ := hrd'
+      rw [hbr b hb] at hrd''; simp at hrd''
+    rw [hrows]
     constructor
-    · rintro ⟨e1, e2, e3, e4⟩
+    · rintro ⟨e1, e2, ⟨e3, e5⟩, e4, -⟩
       exact ⟨e1, fun k hk => by rw [e2 k (by omega) hk]; simp [List.getD_eq_getElem?_getD, show k < pub.length by omega],
-        e3, e4⟩
-    · rintro ⟨e1, e2, e3, e4⟩
-      exact ⟨e1, fun k hk hkw => by rw [e2 k hkw]; simp [List.getD_eq_getElem?_getD, hk], e3, e4⟩
+        e3, e4, e5⟩
+    · rintro ⟨e1, e2, e3, e4, e5⟩
+      exact ⟨e1, fun k hk hkw => by rw [e2 k hkw]; simp [List.getD_eq_getElem?_getD, hk], ⟨e3, e5⟩, e4, hreads⟩
+  -- the verdict
+  show check (M m) _ _ = true ↔ _
+  unfold check
+  dsimp only
+  rw [hvok, hhdr, hnbk, r0, r12, r16, r20, r24, r28, u32_ne _ _ hnp hpub]
+  simp only [show (UInt64.ofNat 1128418387 == magic) = true from rfl, show (UInt64.ofNat 0 == 0) = true from rfl,
+    Bool.true_and]
   rw [hsat]
   by_cases hpl : c.pubIoWords.length = pub.length
   · simp only [show pub.length = c.pubIoWords.length from hpl.symm, true_and]
-    rw [show (0 : UInt64) = UInt64.ofNat 0 from rfl, hpubs, hand]
+    rw [show pubGo (M m) (UInt64.ofNat hdrN) 0 = pubGo (M m) (UInt64.ofNat hdrN) (UInt64.ofNat 0) from rfl,
+      hpubs, hand]
     by_cases ha : ∀ r ∈ c.andRows, r.Sat w
     · rw [ite_t ha, hmul]
       by_cases hm : ∀ r ∈ c.mulRows, r.Sat w
-      · rw [ite_t hm]
-        have hpos : (UInt64.ofNat ((32 + 4 * UInt64.ofNat c.pubIoWords.length).toNat
-            + (c.andRows.flatMap andRowBytes).length)).toNat + (c.mulRows.flatMap mulRowBytes).length
-            = (specBytes c).length := by
-          rw [pos32 _ hnp, UInt64.toNat_ofNat', Nat.mod_eq_of_lt (by omega)]; omega
-        rw [hpos]
-        simp only [beq_self_eq_true, Bool.true_and, Bool.and_eq_true, decide_eq_true_iff, bne_iff_ne, ne_eq, true_and]
-        exact ⟨fun h => ⟨fun k hk => h.1 k hk (Nat.zero_le _), ha, hm⟩, fun h => ⟨fun k hk _ => h.1 k hk, hlenb⟩⟩
-      · rw [ite_f hm]
-        simp only [hbf, Bool.false_and, Bool.and_false]
-        exact ⟨fun h => absurd h (by decide), fun h => absurd h.2.2 hm⟩
-    · rw [ite_f ha, mulGo_bad]
-      simp only [hbf, Bool.false_and, Bool.and_false]
+      · rw [ite_t hm, hblk]
+        by_cases hk : ∀ b ∈ c.blocks, BlockOk b w
+        · rw [ite_t hk]
+          have hpos : (UInt64.ofNat ((UInt64.ofNat ((UInt64.ofNat hdrN + 4 * UInt64.ofNat c.pubIoWords.length).toNat
+              + (c.andRows.flatMap andRowBytes).length)).toNat + (c.mulRows.flatMap mulRowBytes).length)).toNat
+              + (c.blocks.flatMap blockBytes).length = (specBytes c).length := by
+            rw [hp3, hlenv]
+          rw [hpos]
+          simp only [beq_self_eq_true, Bool.true_and, Bool.and_eq_true, decide_eq_true_iff, bne_iff_ne, ne_eq, true_and]
+          exact ⟨fun h => ⟨fun k hk => h.1 k hk (Nat.zero_le _), ha, hm, hk⟩, fun h => ⟨fun k hk _ => h.1 k hk, hlenb⟩⟩
+        · rw [ite_f hk]
+          simp only [hbf', Bool.false_and, Bool.and_false]
+          exact ⟨fun h => absurd h (by decide), fun h => absurd h.2.2.2 hk⟩
+      · rw [ite_f hm, blockGo_bad]
+        simp only [hbf', Bool.false_and, Bool.and_false]
+        exact ⟨fun h => absurd h (by decide), fun h => absurd h.2.2.1 hm⟩
+    · rw [ite_f ha, mulGo_bad, blockGo_bad]
+      simp only [hbf', Bool.false_and, Bool.and_false]
       exact ⟨fun h => absurd h (by decide), fun h => absurd h.2.1 ha⟩
   · simp only [hpl, decide_false, Bool.false_and]
     simp [Ne.symm hpl]
 
 /-- `check_iff_sat` on the encoder's bytes. -/
 theorem check_encode_iff_sat (c : SlabCircuit) (pub : List (BitVec 64)) (w : Nat → BitVec 64) (hfit : c.FitsU32)
-    (hblk : c.blocks = []) (htab : c.shoutTables = []) (hrd : c.shoutReads = [])
+    (htab : c.shoutTables = []) (hrd : c.shoutReads = []) (hbr : ∀ b ∈ c.blocks, b.templateShoutReads = [])
     (hlen : (toL (encodeSlabCircuitSlbc c)).length < 2 ^ 64 - 1) (hpub : pub.length < 2 ^ 32) :
     check (M ⟨toL (encodeSlabCircuitSlbc c), w, pub⟩) (UInt64.ofNat (toL (encodeSlabCircuitSlbc c)).length)
         (UInt64.ofNat pub.length) = true
       ↔ c.Sat pub w := by
   rw [toL_encode] at hlen ⊢
-  exact check_iff_sat c pub w hfit hblk htab hrd hlen hpub
+  exact check_iff_sat c pub w hfit htab hrd hbr hlen hpub
 
 #assert_std_axioms check_iff_sat check_encode_iff_sat
 
