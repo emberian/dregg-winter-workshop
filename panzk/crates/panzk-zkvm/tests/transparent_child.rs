@@ -10,7 +10,7 @@ use dsig_field::Duplex;
 use dsig_field::duplex::{DUPLEX_RATE, with_duplex_tap};
 use panzk_zkvm::sem_vm::{SemOutcome, SemVmError, SemVmProgram};
 use panzk_zkvm::transparent_child::{
-    EXPORT_WORDS, RunCursor, TransparentChild, TransparentChildTrace, q22_leaf_child, run_book_on_trace,
+    EXPORT_WORDS, RunCursor, TransparentChild, TransparentChildTrace, q22_leaf_child, run_book_on_trace, static_reads_child,
 };
 
 fn fixture() -> &'static (TransparentChild<'static>, TransparentChildTrace) {
@@ -24,6 +24,20 @@ fn fixture() -> &'static (TransparentChild<'static>, TransparentChildTrace) {
 
 fn fixture_dir() -> PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("artifacts/sem_vm/transparent_q22")
+}
+
+/// The static-reads child ([`static_reads_child`]) and its recorded trace.
+fn static_reads() -> &'static (TransparentChild<'static>, TransparentChildTrace) {
+    static FIXTURE: OnceLock<(TransparentChild<'static>, TransparentChildTrace)> = OnceLock::new();
+    FIXTURE.get_or_init(|| {
+        let child = static_reads_child().unwrap();
+        let trace = child.record().unwrap();
+        (child, trace)
+    })
+}
+
+fn static_reads_dir() -> PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("artifacts/sem_vm/transparent_static_reads")
 }
 
 /// A trace of a duplex driven directly: `ops` absorbs a word (`Some`) or draws one (`None`).
@@ -309,18 +323,24 @@ fn transparent_leaf_trace_follows_the_proof() {
 #[test]
 fn transparent_fixture_files_match() {
     let (child, trace) = fixture();
+    fixture_files_match(&fixture_dir(), "", child, trace);
+}
+
+/// [`transparent_fixture_files_match`] for a child and its fixture directory; `which` is the
+/// recorder example's child argument, with its trailing space.
+fn fixture_files_match(dir: &std::path::Path, which: &str, child: &TransparentChild<'_>, trace: &TransparentChildTrace) {
     for (name, text) in child.fixture_files(trace).unwrap() {
-        let path = fixture_dir().join(name);
+        let path = dir.join(name);
         let committed = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         let line = committed.lines().zip(text.lines()).position(|(a, b)| a != b);
         assert!(
             committed == text,
             "{name} differs from the recorder at line {:?}; rewrite with \
-             `transparent_child_fixture dump <dir>`",
+             `transparent_child_fixture dump {which}<dir>`",
             line.map(|l| l + 1)
         );
     }
-    let Ok(runs) = std::fs::read_to_string(fixture_dir().join("runs.txt")) else { return };
+    let runs = std::fs::read_to_string(dir.join("runs.txt")).unwrap_or_else(|e| panic!("{}: {e}", dir.join("runs.txt").display()));
     for line in runs.lines() {
         let tokens: Vec<&str> = line.split_whitespace().collect();
         let [run, family, words @ ..] = &tokens[..] else { continue };
@@ -359,15 +379,20 @@ fn number(token: &str) -> u64 {
 /// `scripts/emit-all panzk/transparent-q22`.
 #[test]
 fn emitted_run_regions_follow_the_trace() {
-    let dir = fixture_dir();
+    let (child, trace) = fixture();
+    regions_follow_the_trace(&fixture_dir(), "panzk/transparent-q22", child, trace);
+}
+
+/// [`emitted_run_regions_follow_the_trace`] for a child, its trace and its fixture directory,
+/// whose book and manifest the emit job `job` writes. The manifest's lines, by step name.
+fn regions_follow_the_trace(dir: &std::path::Path, job: &str, child: &TransparentChild<'_>, trace: &TransparentChildTrace) -> Vec<String> {
     let manifest = std::fs::read_to_string(dir.join("manifest.txt"))
-        .unwrap_or_else(|e| panic!("{}: {e}; run `scripts/emit-all panzk/transparent-q22`", dir.join("manifest.txt").display()));
+        .unwrap_or_else(|e| panic!("{}: {e}; run `scripts/emit-all {job}`", dir.join("manifest.txt").display()));
     let book_path = dir.join("transparent_runs.sembook");
     let book_bytes = std::fs::read(&book_path).unwrap_or_else(|e| panic!("{}: {e}", book_path.display()));
     let book = SemVmProgram::from_lean_book_bytes(&book_bytes).unwrap();
-    let (child, trace) = fixture();
     let exports = trace.exports().0;
-    let opening = opening_arena(child, trace, &child.proof.opening.pcs).expect("the opening's arena");
+    let opening = opening_arena(dir, child, trace, &child.proof.opening.pcs).expect("the opening's arena");
     let traps = |w: usize, bit: usize, selector: u64| {
         let mut changed = trace.clone();
         changed.absorbed[w] ^= 1 << (bit % 64);
@@ -382,6 +407,7 @@ fn emitted_run_regions_follow_the_trace() {
     };
 
     let mut lines = 0;
+    let mut names = Vec::new();
     let mut failures = Vec::new();
     for (n, line) in manifest.lines().enumerate() {
         let tokens = tokens(line);
@@ -391,6 +417,7 @@ fn emitted_run_regions_follow_the_trace() {
         lines += 1;
         let selector = number(&tokens[0]);
         let name = &tokens[1];
+        names.push(name.clone());
         match run_book_on_trace(&book, trace, &exports, &opening, selector) {
             Ok(SemOutcome::Ok) => {}
             other => failures.push(format!("line {} ({name}): the recorded trace ended {other:?}", n + 1)),
@@ -426,16 +453,43 @@ fn emitted_run_regions_follow_the_trace() {
     }
     eprintln!("{lines} manifest lines run, {} failures", failures.len());
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+    names
+}
+
+/// The recorder's files of the static-reads child are the committed ones, and its `runs.txt`
+/// names the recorder's runs.
+#[test]
+fn static_reads_fixture_files_match() {
+    let (child, trace) = static_reads();
+    fixture_files_match(&static_reads_dir(), "static_reads ", child, trace);
+}
+
+/// A group of several hosts through the Lean-emitted verifier. The static-reads child's adjacent
+/// link has a group of more than one host (its shift check ends in more than one host's values)
+/// and a host whose records are read on another segment; the emitted step of that run
+/// (`PanZk.Zkvm.TransparentFlow.verifyGroup`) ends `Ok` on the native verifier's recorded
+/// transcript and in a trap when a word the run absorbs is changed, as do the header, the closing
+/// step and the replay.
+#[test]
+fn a_group_of_hosts_follows_the_trace() {
+    let (child, trace) = static_reads();
+    let link = child.proof.inner.adjacent.as_ref().expect("the child has an adjacent link");
+    // One host sends three values, or four with the chain check.
+    assert!(link.groups.iter().any(|g| g.shift_vals.len() > 4), "no group of several hosts");
+    assert!(link.groups.iter().any(|g| g.shift_vals.len() > 4 && !g.sources.is_empty()), "no read of another segment in a group of several hosts");
+    let names = regions_follow_the_trace(&static_reads_dir(), "panzk/transparent-static-reads", child, trace);
+    assert!(names.iter().any(|n| n == "adjacent_link"), "the manifest has no adjacent_link step: {names:?}");
 }
 
 /// The opening's arena for the opening proof `pcs`, from the plans the emitter wrote next to the
 /// book.
 fn opening_arena(
+    dir: &std::path::Path,
     child: &TransparentChild<'_>,
     trace: &TransparentChildTrace,
     pcs: &dsig_binfield::BinPcsProof,
 ) -> Result<Vec<u64>, SemVmError> {
-    let read = |name: &str| std::fs::read(fixture_dir().join(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
+    let read = |name: &str| std::fs::read(dir.join(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
     child.opening_arena(trace, pcs, &read("opening.txplan"), &read("opening.qpplan"))
 }
 
@@ -457,7 +511,7 @@ fn whole_book_runs_the_opening_on_the_leaf() {
     let (child, trace) = fixture();
     let exports = trace.exports().0;
     let pcs = &child.proof.opening.pcs;
-    let opening = opening_arena(child, trace, pcs).expect("the opening's arena");
+    let opening = opening_arena(&fixture_dir(), child, trace, pcs).expect("the opening's arena");
     let run = |trace: &TransparentChildTrace, exports: &[u64], opening: &[u64], selector| {
         run_book_on_trace(&book, trace, exports, opening, selector)
     };
@@ -512,7 +566,7 @@ fn whole_book_runs_the_opening_on_the_leaf() {
     let mut sibling = pcs.clone();
     sibling.openings[0].siblings[0][0] ^= 1;
     for (what, changed) in [("an opening proof with a changed leaf word", leaf), ("one with a changed sibling", sibling)] {
-        match opening_arena(child, trace, &changed) {
+        match opening_arena(&fixture_dir(), child, trace, &changed) {
             Ok(arena) => failures.extend(trap(what, run(trace, &exports, &arena, OPENING))),
             Err(e) => failures.push(format!("{what}: no arena ({e:?})")),
         }
