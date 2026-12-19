@@ -395,7 +395,7 @@ fn sparse_blocks_preserve_both_terminal_evaluations() {
         let mut t = BinTranscript::new(b"sparse-terminal");
         for gamma in [t.challenge_exts(claims.len()), vec![BinExt::ZERO; claims.len()]] {
             let (_, r, value, weight) = prove_claim_batch_core(
-                &Identity(n), &words, claims.iter().map(|c| c.0.as_slice()), &gamma, SentRounds(&mut Tx::plain(&mut t)),
+                &Identity(n), &words, claims.iter().map(|c| c.0.as_slice()), &gamma, &[], SentRounds(&mut Tx::plain(&mut t)),
             ).unwrap();
             let expected = claims.iter().zip(&gamma).fold(BinExt::ZERO, |acc, ((z, _), g)| acc ^ *g * eq_eval(z, &r));
             assert_eq!(weight, expected);

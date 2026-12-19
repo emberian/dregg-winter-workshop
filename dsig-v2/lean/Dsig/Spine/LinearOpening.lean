@@ -20,6 +20,21 @@ claim the opening receives is false of every listed table and the opening's boun
 The opening's prover strategy and the list's members (whose true sums depend on the claim) are
 functions of `(g, ρ)`; their tables are the same list at every `(g, ρ)` (`hmem`). `spine` form:
 `linear_spine_binPcs_sound` takes coprocessor contracts per listed table instead of `hfalse`.
+
+**The Rust this describes.** `crates/dsig-slab/src/slab.rs`, `SlabProver::open_linear` and
+`SlabVerifier::finish_linear`: `claim_batch::prove_claim_batch_linear` /
+`verify_claim_batch_linear` over the point claims and the linear claims, then one
+`pcs::open_bound` / `pcs::verify_bound` of the reduced claim. The ordinary ending
+(`SlabProver::open`, point claims only) is the same composition with `ClaimBatch.claim_batch_sound`
+in place of the linear batch (`LinearBatch.claim_batch_sound_of_linear`).
+
+**Not proved here.** The claim list is fixed: a claim whose weight depends on coins drawn before
+the batch (the wiring's `r`) is covered for the batch alone by
+`Dsig.Spine.WiringLinear.wiring_linear_batch_sound`, and its composition with the opening (a third
+coin stage over `r`) is stated nowhere. The receivers are the model ones (`LinearBatch.accepts`,
+`binPcs_opening_sound`'s): that `verify_claim_batch_linear`, which checks weights carried beside
+the proof against its own Rust evaluations, is that model is not a theorem, and neither is the
+Fiat-Shamir step.
 -/
 import Dsig.Spine.LinearBatch
 

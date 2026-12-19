@@ -31,6 +31,13 @@
 //!
 //! Round messages are `[c0, c2]` of `g(X) = c0 + c1 X + c2 X^2`; in characteristic 2,
 //! `g(0) + g(1) = c1 + c2`, so `c1 = claim + c2`.
+//!
+//! **One linear claim.** [`LinearWiring`] hands the claim batch the sum `sum_x W(x) m(x) = target`
+//! as it stands, with no block sums and no block sum-checks (`Dsig.Spine.WiringLinear`). No plan
+//! selects it: on a `2^24`-bit table with 82K strided copies it proves in 52 ms against 51 ms for
+//! the block sum-checks, with 5.4 KB less proof (persvati bench core, one thread), and it will be
+//! selected by a receiver that evaluates the batch's families itself, which no compiled receiver
+//! does yet.
 
 use dsig_binfield::ext::{dot, pair_products_c02};
 use dsig_binfield::poly::{eq_at_index, eq_eval, eq_table, fold};
@@ -43,7 +50,7 @@ use crate::hidden::{Algebra, Coprocessor, HiddenShape, Plain, PublicHeader, Tx};
 use crate::intmul::MulField;
 use crate::layout::Layout;
 use crate::lean_arena::Arena;
-use crate::slab::{Claim, CoProver, CoVerifier, Bits};
+use crate::slab::{Bits, Claim, CoProver, CoVerifier, LinCheck, LinClaim, LinCoProver, LinCoVerifier};
 use crate::wiring_lean::words;
 
 const LABEL: &[u8] = b"dsig-spine/wiring";
@@ -2080,6 +2087,122 @@ impl Wiring {
         }
 
         let packed = packed_blocks(&cover, &blocks);
+        // The packed blocks in order, and each one's slot among them.
+        let packed_js: Vec<usize> = (0..blocks.len()).filter(|&j| packed[blocks[j]]).collect();
+        let mut pslot = vec![usize::MAX; blocks.len()];
+        for (p, &j) in packed_js.iter().enumerate() {
+            pslot[j] = p;
+        }
+        let eq_r6 = (ch.r.len() >= 6).then(|| eq_table(&ch.r[..6]));
+        // The device counts the copy lists' runs into the packed blocks and builds their entries
+        // itself; the host walks the other constraints and the runs the device left to it.
+        #[cfg(feature = "vulkan")]
+        let device_lists: Option<Vec<(u8, u8, u32)>> = match gpu.as_mut() {
+            Some((g, _)) if g.lists => {
+                let slots: Vec<Option<u32>> = (0..cover.len()).map(|i| (slot[i] != usize::MAX && packed[i]).then(|| pslot[slot[i]] as u32)).collect();
+                let over = crate::gpu::wiring_count(g, &slots, packed_js.len());
+                phase.lap("wiring: copy runs counted on the device");
+                over.map(|o| o.into_iter().map(|x| (x.list, x.side, x.k)).collect())
+            }
+            _ => None,
+        };
+        #[cfg(not(feature = "vulkan"))]
+        let device_lists: Option<Vec<(u8, u8, u32)>> = None;
+        let (mut w, records) = self.walk_blocks(&ch, &cover, &blocks, &packed, &slot, device_lists.as_deref(), eq_r6.as_deref())?;
+        phase.lap("wiring: weight walk");
+        let block_words = |i: usize| {
+            let (off, vars) = cover[i];
+            &table.words[off >> 6..(off + (1 << vars)) >> 6]
+        };
+        // Each packed block's run shapes in its device group order, once the device holds it.
+        #[cfg_attr(not(feature = "vulkan"), allow(unused_mut))]
+        let mut device_shapes: Vec<Option<Vec<(RunShape, Vec<E>)>>> = (0..blocks.len()).map(|_| None).collect();
+        #[cfg(feature = "vulkan")]
+        if let Some((g, _)) = gpu.as_ref().filter(|_| !packed_js.is_empty()) {
+            let factors = SharedFactors::new(&ch.sources, packed_js.iter().map(|&j| records[j].values.as_slice()));
+            // A block's words are read from the prover's resident table when it has one.
+            let ranges: Vec<crate::gpu::TableRange<'_>> = packed_js.iter().map(|&j| crate::gpu::table_range(block_words(blocks[j]))).collect();
+            let plans: Vec<crate::gpu::BlockPlan<'_>> = packed_js
+                .iter()
+                .enumerate()
+                .map(|(p, &j)| crate::gpu::BlockPlan { words: ranges[p].words(), host: records[j].host_groups(|src| factors.ab(p, src, &ch.sources)), expand: None })
+                .collect();
+            if let Some(placed) = crate::hidden::as_320(&factors.table).and_then(|table| crate::gpu::wiring_place(g, plans, table)) {
+                let eq6 = eq_r6.as_deref().unwrap_or(&[]);
+                for (&j, block) in packed_js.iter().zip(placed) {
+                    let shapes = records[j].raw_shapes(&block.raw, eq6);
+                    w[j] = matrix(&crate::hidden::from_320::<Vec<BinExt>, Vec<E>>(block.sums), &shapes);
+                    device_shapes[j] = Some(shapes);
+                }
+            }
+        }
+        for (j, &i) in blocks.iter().enumerate() {
+            if packed[i] && device_shapes[j].is_none() {
+                w[j] = records[j].cross(block_words(i), &ch.sources);
+            }
+        }
+        phase.lap("wiring: block matrices");
+
+        let sums: Vec<E> = blocks
+            .iter()
+            .zip(&w)
+            .map(|(&i, wb)| {
+                let mut acc = E::ZERO;
+                if packed[i] {
+                    return wb.chunks_exact(64).enumerate().fold(acc, |a, (j, row)| a ^ row[j]);
+                }
+                for (k, &word) in block_words(i).iter().enumerate() {
+                    let mut bits = word;
+                    while bits != 0 {
+                        acc ^= wb[(k << 6) | bits.trailing_zeros() as usize];
+                        bits &= bits - 1;
+                    }
+                }
+                acc
+            })
+            .collect();
+        let sent_sums = tx.send(LABEL_PARTS, &sums);
+        phase.lap("wiring: block sums");
+
+        let mut parts = Vec::with_capacity(blocks.len());
+        let mut claims = Vec::with_capacity(blocks.len());
+        for (j, ((((&i, wb), record), shapes), sent_sum)) in blocks.iter().zip(w).zip(records).zip(device_shapes).zip(sent_sums).enumerate() {
+            let (off, vars) = cover[i];
+            let (rounds, point, value) = if packed[i] {
+                #[cfg(feature = "vulkan")]
+                let device = shapes.map(|shapes| OnDevice { gpu: &gpu.as_ref().expect("a placed block's device").0, slot: pslot[j], shapes });
+                #[cfg(not(feature = "vulkan"))]
+                let device: Option<OnDevice<'_, E>> = {
+                    let _ = (j, shapes);
+                    None
+                };
+                Self::packed_sumcheck_in(block_words(i), wb, device, record, &ch.sources, tx)
+            } else {
+                Self::block_sumcheck_in(block_words(i), wb, tx)
+            };
+            let sent_value = tx.send(LABEL_VALUE, &[value])[0];
+            claims.push((block_table_point(&point, off, vars, n), value));
+            parts.push(WiringPart { sum: sent_sum, rounds, value: sent_value });
+        }
+        phase.lap("wiring: block sum-checks");
+        Ok((WiringProof { parts }, claims))
+    }
+
+    /// The walk of the weights into the touched blocks `blocks` of `cover`: per block, its bit table
+    /// (a block that is not packed) or its record (a packed one), summed over the walk's tasks.
+    /// `device_lists`: the copy runs a device counted, walked here run by run. Shared by the block
+    /// sum-checks ([`Self::prove_bound`]) and the linear claim ([`LinearWiring`]).
+    #[allow(clippy::too_many_arguments)]
+    fn walk_blocks<E: ChallengeField>(
+        &self,
+        ch: &WiringChallenges<E>,
+        cover: &[(usize, usize)],
+        blocks: &[usize],
+        packed: &[bool],
+        slot: &[usize],
+        device_lists: Option<&[(u8, u8, u32)]>,
+        eq_r6: Option<&[E]>,
+    ) -> Result<(Vec<Vec<E>>, Vec<PackedRecord<E>>), WiringError> {
         // Each block's weights: a block's own bit table, or for a packed block the record of its
         // bits and runs, from which its 64 x 64 matrix `T[b][j] = sum W(64 word + b) bit_j(m(word))`
         // is computed across the pool ([`PackedRecord::cross`]) and its word weights are bound
@@ -2158,27 +2281,6 @@ impl Wiring {
             last: 0,
             stray: false,
         };
-        // The packed blocks in order, and each one's slot among them.
-        let packed_js: Vec<usize> = (0..blocks.len()).filter(|&j| packed[blocks[j]]).collect();
-        let mut pslot = vec![usize::MAX; blocks.len()];
-        for (p, &j) in packed_js.iter().enumerate() {
-            pslot[j] = p;
-        }
-        let eq_r6 = (ch.r.len() >= 6).then(|| eq_table(&ch.r[..6]));
-        // The device counts the copy lists' runs into the packed blocks and builds their entries
-        // itself; the host walks the other constraints and the runs the device left to it.
-        #[cfg(feature = "vulkan")]
-        let device_lists: Option<Vec<(u8, u8, u32)>> = match gpu.as_mut() {
-            Some((g, _)) if g.lists => {
-                let slots: Vec<Option<u32>> = (0..cover.len()).map(|i| (slot[i] != usize::MAX && packed[i]).then(|| pslot[slot[i]] as u32)).collect();
-                let over = crate::gpu::wiring_count(g, &slots, packed_js.len());
-                phase.lap("wiring: copy runs counted on the device");
-                over.map(|o| o.into_iter().map(|x| (x.list, x.side, x.k)).collect())
-            }
-            _ => None,
-        };
-        #[cfg(not(feature = "vulkan"))]
-        let device_lists: Option<Vec<(u8, u8, u32)>> = None;
         let parts: Vec<Sort<'_, E>> = if ch.legacy_e.is_some() {
             let mut sort = new_sort();
             self.for_each_weight_split(&ch, &mut sort);
@@ -2225,7 +2327,6 @@ impl Wiring {
             }
             parts
         };
-        phase.lap("wiring: weight walk");
         let stray = parts.iter().any(|p| p.stray);
         let mut w_parts: Vec<Vec<Vec<E>>> = (0..blocks.len()).map(|_| Vec::new()).collect();
         let mut rec_parts: Vec<Vec<PackedRecord<E>>> = (0..blocks.len()).map(|_| Vec::new()).collect();
@@ -2254,88 +2355,11 @@ impl Wiring {
             (w, PackedRecord::merged(&rec_parts[j]))
         });
         drop((w_parts, rec_parts));
-        phase.lap("wiring: records merged");
         if stray {
             // `touched_blocks` and `for_each_weight` disagree: a bug here, never the prover's input.
             return Err(WiringError::Shape);
         }
-        let (mut w, records): (Vec<Vec<E>>, Vec<PackedRecord<E>>) = summed.into_iter().unzip();
-        let block_words = |i: usize| {
-            let (off, vars) = cover[i];
-            &table.words[off >> 6..(off + (1 << vars)) >> 6]
-        };
-        // Each packed block's run shapes in its device group order, once the device holds it.
-        #[cfg_attr(not(feature = "vulkan"), allow(unused_mut))]
-        let mut device_shapes: Vec<Option<Vec<(RunShape, Vec<E>)>>> = (0..blocks.len()).map(|_| None).collect();
-        #[cfg(feature = "vulkan")]
-        if let Some((g, _)) = gpu.as_ref().filter(|_| !packed_js.is_empty()) {
-            let factors = SharedFactors::new(&ch.sources, packed_js.iter().map(|&j| records[j].values.as_slice()));
-            // A block's words are read from the prover's resident table when it has one.
-            let ranges: Vec<crate::gpu::TableRange<'_>> = packed_js.iter().map(|&j| crate::gpu::table_range(block_words(blocks[j]))).collect();
-            let plans: Vec<crate::gpu::BlockPlan<'_>> = packed_js
-                .iter()
-                .enumerate()
-                .map(|(p, &j)| crate::gpu::BlockPlan { words: ranges[p].words(), host: records[j].host_groups(|src| factors.ab(p, src, &ch.sources)), expand: None })
-                .collect();
-            if let Some(placed) = crate::hidden::as_320(&factors.table).and_then(|table| crate::gpu::wiring_place(g, plans, table)) {
-                let eq6 = eq_r6.as_deref().unwrap_or(&[]);
-                for (&j, block) in packed_js.iter().zip(placed) {
-                    let shapes = records[j].raw_shapes(&block.raw, eq6);
-                    w[j] = matrix(&crate::hidden::from_320::<Vec<BinExt>, Vec<E>>(block.sums), &shapes);
-                    device_shapes[j] = Some(shapes);
-                }
-            }
-        }
-        for (j, &i) in blocks.iter().enumerate() {
-            if packed[i] && device_shapes[j].is_none() {
-                w[j] = records[j].cross(block_words(i), &ch.sources);
-            }
-        }
-        phase.lap("wiring: block matrices");
-
-        let sums: Vec<E> = blocks
-            .iter()
-            .zip(&w)
-            .map(|(&i, wb)| {
-                let mut acc = E::ZERO;
-                if packed[i] {
-                    return wb.chunks_exact(64).enumerate().fold(acc, |a, (j, row)| a ^ row[j]);
-                }
-                for (k, &word) in block_words(i).iter().enumerate() {
-                    let mut bits = word;
-                    while bits != 0 {
-                        acc ^= wb[(k << 6) | bits.trailing_zeros() as usize];
-                        bits &= bits - 1;
-                    }
-                }
-                acc
-            })
-            .collect();
-        let sent_sums = tx.send(LABEL_PARTS, &sums);
-        phase.lap("wiring: block sums");
-
-        let mut parts = Vec::with_capacity(blocks.len());
-        let mut claims = Vec::with_capacity(blocks.len());
-        for (j, ((((&i, wb), record), shapes), sent_sum)) in blocks.iter().zip(w).zip(records).zip(device_shapes).zip(sent_sums).enumerate() {
-            let (off, vars) = cover[i];
-            let (rounds, point, value) = if packed[i] {
-                #[cfg(feature = "vulkan")]
-                let device = shapes.map(|shapes| OnDevice { gpu: &gpu.as_ref().expect("a placed block's device").0, slot: pslot[j], shapes });
-                #[cfg(not(feature = "vulkan"))]
-                let device: Option<OnDevice<'_, E>> = {
-                    let _ = (j, shapes);
-                    None
-                };
-                Self::packed_sumcheck_in(block_words(i), wb, device, record, &ch.sources, tx)
-            } else {
-                Self::block_sumcheck_in(block_words(i), wb, tx)
-            };
-            let sent_value = tx.send(LABEL_VALUE, &[value])[0];
-            claims.push((block_table_point(&point, off, vars, n), value));
-            parts.push(WiringPart { sum: sent_sum, rounds, value: sent_value });
-        }
-        phase.lap("wiring: block sum-checks");
-        Ok((WiringProof { parts }, claims))
+        Ok(summed.into_iter().unzip())
     }
 
     fn verify_bound<E: MulField, A: Algebra<E>>(
@@ -2461,6 +2485,139 @@ impl CoVerifier for Wiring {
 
     fn verify(&self, layout: &Layout, proof: &WiringProof, t: &mut BinTranscript) -> Result<Vec<Claim>, WiringError> {
         self.verify_in(layout, proof, &mut Plain, t)
+    }
+}
+
+/// The wiring as one linear claim of the slab's claim batch (`Dsig.Spine.WiringLinear`), over
+/// `GF(2^320)`: the constraints are absorbed and `r` drawn as [`Wiring`] does, and nothing more is
+/// sent. The claim is `sum_x W_r(x) m(x) = target(r)`; the batch's one sum-check carries it with
+/// every other claim ([`crate::claim_batch::prove_claim_batch_linear`]), and the verifier evaluates
+/// `W_r~` at the batch's end point by the compiled `WiringC.evalAt` (`WiringCEval.evalAt_mle`,
+/// `wiring_linear_hev`). Every constraint kind [`Wiring`] has goes through it, port-copy families
+/// included: the weights are the block sum-checks' own ([`Wiring::walk_blocks`]) and the evaluator
+/// is the receiver's. If a constraint fails, the claim is false except at `mu / |E|` of the points
+/// `r` (`wiring_linear_zero_test`). Not selected by any plan (the module documentation says why).
+pub struct LinearWiring<'a>(pub &'a Wiring);
+
+/// The wiring's weight for the claim batch's prover: its touched blocks of the cover, each a bit
+/// table or a packed record, and the sum of their `64 x 64` matrices.
+struct WiringFamily {
+    lanes: Vec<BinExt>,
+    blocks: Vec<FamilyBlock>,
+    sources: Sources,
+}
+
+enum FamilyBlock {
+    Bits { off: usize, vars: usize, w: Vec<BinExt> },
+    Packed { word0: usize, words: usize, record: PackedRecord },
+}
+
+impl crate::claim_batch::LinearFamily for WiringFamily {
+    fn lanes(&self) -> &[BinExt] {
+        &self.lanes
+    }
+
+    fn bind(&self, e: &[BinExt; 64]) -> Vec<(usize, Vec<BinExt>)> {
+        par::map_range(self.blocks.len(), 1, |j| match &self.blocks[j] {
+            FamilyBlock::Bits { off, vars, w } => {
+                let w0 = off >> 6;
+                let mut k = vec![BinExt::ZERO; ((off + (1 << vars) - 1) >> 6) - w0 + 1];
+                for (i, &x) in w.iter().enumerate() {
+                    if x != BinExt::ZERO {
+                        let p = off + i;
+                        k[(p >> 6) - w0] ^= x * e[p & 63];
+                    }
+                }
+                (w0, k)
+            }
+            FamilyBlock::Packed { word0, words, record } => (*word0, record.bind(e, *words, &self.sources)),
+        })
+    }
+}
+
+impl Wiring {
+    /// `W_r~` at a point of the table, from the compiled evaluator ([`crate::wiring_lean::WiringWeight`]).
+    #[allow(clippy::type_complexity)]
+    fn weight_at(&self, bit_vars: usize, r: Vec<BinExt>) -> Result<Box<dyn Fn(&[BinExt]) -> Option<BinExt> + Send + Sync>, WiringError> {
+        let ww = crate::wiring_lean::WiringWeight::new(words(self, bit_vars)).ok_or(WiringError::Position)?;
+        Ok(Box::new(move |point: &[BinExt]| {
+            let full: Vec<BinExt> = r.iter().chain(point).copied().collect();
+            ww.at(&full)
+        }))
+    }
+}
+
+impl LinCoProver for LinearWiring<'_> {
+    type Proof = ();
+    type Error = WiringError;
+
+    fn prove(&self, table: &Bits<'_>, _rng: &mut XofRng, t: &mut BinTranscript) -> Result<((), Vec<LinClaim>), WiringError> {
+        let w = self.0;
+        let layout = table.layout;
+        let mut phase = crate::slab::PhaseTimer::start();
+        let (r, mut arena) = w.challenges_in::<BinExt>(layout, &mut PublicHeader::new(t), false)?;
+        let value = arena.target(r.len(), &r).ok_or(WiringError::Final)?;
+        let ch = w.weights_for(r.clone())?;
+        phase.lap("linear wiring: header, challenges and target");
+        let cover = cover(layout);
+        let touched = w.touched_blocks(&cover);
+        let blocks: Vec<usize> = (0..cover.len()).filter(|&i| touched[i]).collect();
+        let mut slot = vec![usize::MAX; cover.len()];
+        for (j, &i) in blocks.iter().enumerate() {
+            slot[i] = j;
+        }
+        let packed = packed_blocks(&cover, &blocks);
+        let eq_r6 = (ch.r.len() >= 6).then(|| eq_table(&ch.r[..6]));
+        let (wt, records) = w.walk_blocks(&ch, &cover, &blocks, &packed, &slot, None, eq_r6.as_deref())?;
+        phase.lap("linear wiring: weight walk");
+        // Each block's matrix `T[u'][u] = sum W(64 word + u') bit_u(m(word))`.
+        let mats: Vec<Vec<BinExt>> = par::map_range(blocks.len(), 1, |j| {
+            let (off, vars) = cover[blocks[j]];
+            if packed[blocks[j]] {
+                return records[j].cross(&table.words[off >> 6..(off + (1 << vars)) >> 6], &ch.sources);
+            }
+            let mut lanes = vec![BinExt::ZERO; 64 * 64];
+            for (i, &x) in wt[j].iter().enumerate() {
+                if x != BinExt::ZERO {
+                    let p = off + i;
+                    let row = &mut lanes[(p & 63) * 64..][..64];
+                    let mut bits = table.words[p >> 6];
+                    while bits != 0 {
+                        row[bits.trailing_zeros() as usize] ^= x;
+                        bits &= bits - 1;
+                    }
+                }
+            }
+            lanes
+        });
+        let mut lanes = vec![BinExt::ZERO; 64 * 64];
+        for m in &mats {
+            lanes.iter_mut().zip(m).for_each(|(a, b)| *a ^= *b);
+        }
+        let fam_blocks: Vec<FamilyBlock> = blocks
+            .iter()
+            .zip(wt.into_iter().zip(records))
+            .map(|(&i, (bits, record))| {
+                let (off, vars) = cover[i];
+                if packed[i] { FamilyBlock::Packed { word0: off >> 6, words: 1 << (vars - 6), record } } else { FamilyBlock::Bits { off, vars, w: bits } }
+            })
+            .collect();
+        phase.lap("linear wiring: block matrices");
+        let weight = w.weight_at(layout.bit_vars(), r)?;
+        let family = WiringFamily { lanes, blocks: fam_blocks, sources: ch.sources };
+        Ok(((), vec![LinClaim { family: Box::new(family), weight, value }]))
+    }
+}
+
+impl LinCoVerifier for LinearWiring<'_> {
+    type Proof = ();
+    type Error = WiringError;
+
+    fn verify(&self, layout: &Layout, _proof: &(), t: &mut BinTranscript) -> Result<Vec<LinCheck>, WiringError> {
+        let (r, mut arena) = self.0.challenges_in::<BinExt>(layout, &mut PublicHeader::new(t), false)?;
+        let value = arena.target(r.len(), &r).ok_or(WiringError::Final)?;
+        let weight = self.0.weight_at(layout.bit_vars(), r)?;
+        Ok(vec![LinCheck { weight, value }])
     }
 }
 
@@ -3700,5 +3857,178 @@ mod block_wiring_tests {
                 .chain(p.parts.iter().flat_map(|part| part.rounds.iter().flatten().copied().chain(core::iter::once(part.value))))
                 .collect()
         });
+    }
+}
+
+#[cfg(test)]
+mod linear_wiring_tests {
+    use super::*;
+    use crate::slab::{LinearOpening, SlabProver, SlabVerifier};
+    use dsig_binfield::poly::mle_eval_bits;
+    use dsig_binfield::{BinPcsError, BinTarget, Destination, GF2_64};
+
+    fn point(layout: &Layout, salt: u64) -> Vec<BinExt> {
+        (0..layout.bit_vars()).map(|i| BinExt::from_gf64(GF2_64::new(salt ^ ((i as u64 + 1) << 7)))).collect()
+    }
+
+    /// Prove `w` on `words` as a linear claim, with one external point claim beside it.
+    fn prove(layout: &Layout, w: &Wiring, words: &[u64]) -> Result<(Claim, LinearOpening), String> {
+        let mut rng = XofRng::from_seed([7; 32]);
+        let z = point(layout, 0x9e37_79b9);
+        let claim = (z.clone(), mle_eval_bits(words, &z));
+        let mut tp = BinTranscript::new(b"linear-wiring");
+        let mut sp = SlabProver::commit(layout.clone(), words.to_vec(), BinTarget::Everyday80, Destination::Offchain, b"lw", &mut tp).unwrap();
+        sp.push_claims([claim.clone()], &mut tp).unwrap();
+        sp.run_linear(&LinearWiring(w), &mut rng, &mut tp).map_err(|e| format!("prove {e:?}"))?;
+        Ok((claim, sp.open_linear(&mut tp).map_err(|e| format!("open {e:?}"))?))
+    }
+
+    fn verify(layout: &Layout, w: &Wiring, claim: &Claim, opening: &LinearOpening) -> Result<(), String> {
+        let mut tv = BinTranscript::new(b"linear-wiring");
+        let mut sv = SlabVerifier::new(layout.clone(), &opening.opening.commitment, BinTarget::Everyday80, Destination::Offchain, b"lw", &mut tv).unwrap();
+        sv.push_claims([claim.clone()], &mut tv).unwrap();
+        sv.run_linear(&LinearWiring(w), &(), &mut tv).map_err(|e| format!("verify run {e:?}"))?;
+        sv.finish_linear(opening, &mut tv).map_err(|e| format!("finish {e:?}"))
+    }
+
+    fn round_trip(layout: &Layout, w: &Wiring, words: &[u64]) -> Result<(), String> {
+        let (claim, opening) = prove(layout, w, words)?;
+        verify(layout, w, &claim, &opening)
+    }
+
+    /// Every constraint kind, a port-copy family among them, on blocks below the packed size: the
+    /// table that holds verifies, a flip of any one constrained bit is refused at the batch, and
+    /// so is a moved weight beside the proof.
+    #[test]
+    fn linear_wiring_accepts_what_holds_and_refuses_each_flipped_bit() {
+        let (layout, w, words, tamper) = super::compact_wiring_tests::rich_fixture_for_blocks();
+        assert!(!w.families.is_empty() && w.holds(&Bits { layout: &layout, words: &words }));
+        let (claim, opening) = prove(&layout, &w, &words).unwrap();
+        verify(&layout, &w, &claim, &opening).expect("the table that holds verifies");
+        for i in 0..opening.weights.len() {
+            let mut moved = LinearOpening { opening: opening.opening.clone(), weights: opening.weights.clone() };
+            moved.weights[i] ^= BinExt::ONE;
+            assert_eq!(verify(&layout, &w, &claim, &moved), Err("finish Batch(FinalCheck)".into()), "weight {i}");
+        }
+        for &pos in &tamper {
+            let mut bad = words.clone();
+            bad[pos >> 6] ^= 1 << (pos & 63);
+            assert!(!w.holds(&Bits { layout: &layout, words: &bad }));
+            assert_eq!(round_trip(&layout, &w, &bad), Err("finish Batch(FinalCheck)".into()), "bit {pos}");
+        }
+    }
+
+    /// Copies, a strided copy and a constant on blocks of `2^18` bits, which the walk keeps as
+    /// packed records.
+    #[test]
+    fn linear_wiring_on_packed_blocks() {
+        let layout = Layout::new(&[("a", 18), ("b", 18), ("c", 12)]).unwrap();
+        let mut rng = XofRng::from_seed([0x31; 32]);
+        let mut words: Vec<u64> = (0..layout.words()).map(|_| rng.next_u64()).collect();
+        let (ra, rb) = (layout.word_range(layout.id("a").unwrap()), layout.word_range(layout.id("b").unwrap()));
+        let mut w = Wiring::default();
+        for k in 0..900 {
+            words[rb.start + 3 + k] = words[ra.start + 5 + k];
+        }
+        w.equal_word_slice((ra.start + 5) << 6, (rb.start + 3) << 6, 900);
+        for k in 0..37 {
+            let (sp, dp) = (((ra.start + 1200) << 6) + 128 * k + 3, ((rb.start + 1500) << 6) + 192 * k + 61);
+            for b in 0..17 {
+                let bit = (words[(sp + b) >> 6] >> ((sp + b) & 63)) & 1;
+                words[(dp + b) >> 6] = (words[(dp + b) >> 6] & !(1 << ((dp + b) & 63))) | (bit << ((dp + b) & 63));
+            }
+        }
+        w.equal_strided(((ra.start + 1200) << 6) + 3, 128, ((rb.start + 1500) << 6) + 61, 192, 37, 17);
+        words[ra.start + 3000] = 0x0123_4567_89ab_cdef;
+        w.fix_word((ra.start + 3000) << 6, 0x0123_4567_89ab_cdef, 64);
+        assert!(w.holds(&Bits { layout: &layout, words: &words }));
+        round_trip(&layout, &w, &words).expect("the table that holds verifies");
+        for pos in [((rb.start + 400) << 6) + 9, ((rb.start + 1500) << 6) + 192 * 20 + 70, ((ra.start + 3000) << 6) + 33] {
+            let mut bad = words.clone();
+            bad[pos >> 6] ^= 1 << (pos & 63);
+            assert!(!w.holds(&Bits { layout: &layout, words: &bad }));
+            assert_eq!(round_trip(&layout, &w, &bad), Err("finish Batch(FinalCheck)".into()), "bit {pos}");
+        }
+    }
+
+    /// A linear claim leaves a prover only through `open_linear` and is discharged only by
+    /// `finish_linear`: the plain endings refuse with their claim errors.
+    #[test]
+    fn plain_endings_refuse_a_pending_linear_claim() {
+        let (layout, w, words, _) = super::compact_wiring_tests::rich_fixture_for_blocks();
+        let mut rng = XofRng::from_seed([9; 32]);
+        let mut tp = BinTranscript::new(b"linear-wiring");
+        let mut sp = SlabProver::commit(layout.clone(), words.clone(), BinTarget::Everyday80, Destination::Offchain, b"lw", &mut tp).unwrap();
+        sp.run_linear(&LinearWiring(&w), &mut rng, &mut tp).unwrap();
+        assert_eq!(sp.open(&mut tp).err(), Some(BinPcsError::Claims));
+        let (claim, opening) = prove(&layout, &w, &words).unwrap();
+        let mut tv = BinTranscript::new(b"linear-wiring");
+        let mut sv = SlabVerifier::new(layout.clone(), &opening.opening.commitment, BinTarget::Everyday80, Destination::Offchain, b"lw", &mut tv).unwrap();
+        sv.push_claims([claim], &mut tv).unwrap();
+        sv.run_linear(&LinearWiring(&w), &(), &mut tv).unwrap();
+        assert_eq!(sv.finish(&opening.opening, &mut tv), Err(crate::slab::OpeningError::Batch(crate::claim_batch::ClaimBatchError::Shape)));
+    }
+
+    /// Wall time of the block sum-checks against the linear claim on one table of
+    /// `2^LINEAR_WIRING_BITS` bits (default 24) with strided copies over half of it, each path
+    /// from its run to its opening, the linear one verified.
+    #[test]
+    #[ignore]
+    fn linear_wiring_cost() {
+        let bits: usize = std::env::var("LINEAR_WIRING_BITS").ok().and_then(|v| v.parse().ok()).unwrap_or(24);
+        let layout = Layout::new(&[("a", bits - 1), ("b", bits - 1)]).unwrap();
+        let mut rng = XofRng::from_seed([0x55; 32]);
+        let mut words: Vec<u64> = (0..layout.words()).map(|_| rng.next_u64()).collect();
+        let (ra, rb) = (layout.word_range(layout.id("a").unwrap()), layout.word_range(layout.id("b").unwrap()));
+        let half = ra.len() / 2;
+        let mut w = Wiring::default();
+        for k in 0..half {
+            words[rb.start + k] = words[ra.start + 2 * k];
+        }
+        w.equal_strided(ra.start << 6, 128, rb.start << 6, 64, half, 64);
+        for k in 0..half / 4 {
+            let (sp, dp) = (((ra.start + 2 * k + 1) << 6) + 5, ((rb.start + half + k) << 6) + 11);
+            for b in 0..40 {
+                let bit = (words[(sp + b) >> 6] >> ((sp + b) & 63)) & 1;
+                words[(dp + b) >> 6] = (words[(dp + b) >> 6] & !(1 << ((dp + b) & 63))) | (bit << ((dp + b) & 63));
+            }
+        }
+        w.equal_strided(((ra.start + 1) << 6) + 5, 128, ((rb.start + half) << 6) + 11, 64, half / 4, 40);
+        assert!(w.holds(&Bits { layout: &layout, words: &words }));
+        let z = point(&layout, 0x51);
+        let claim = (z.clone(), mle_eval_bits(&words, &z));
+        let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1e3;
+        for rep in 0..3 {
+            let mut tp = BinTranscript::new(b"lw-cost");
+            let mut sp = SlabProver::commit(layout.clone(), words.clone(), BinTarget::Everyday80, Destination::Offchain, b"lw", &mut tp).unwrap();
+            sp.push_claims([claim.clone()], &mut tp).unwrap();
+            let t0 = std::time::Instant::now();
+            let proof = sp.run(&w, &mut rng, &mut tp).unwrap();
+            let run = ms(t0);
+            let t0 = std::time::Instant::now();
+            let opening = sp.open(&mut tp).unwrap();
+            let (open, bytes) = (ms(t0), opening.byte_len() + proof.byte_len());
+
+            let mut tp = BinTranscript::new(b"lw-cost");
+            let mut sp = SlabProver::commit(layout.clone(), words.clone(), BinTarget::Everyday80, Destination::Offchain, b"lw", &mut tp).unwrap();
+            sp.push_claims([claim.clone()], &mut tp).unwrap();
+            let t0 = std::time::Instant::now();
+            sp.run_linear(&LinearWiring(&w), &mut rng, &mut tp).unwrap();
+            let lrun = ms(t0);
+            let t0 = std::time::Instant::now();
+            let lin = sp.open_linear(&mut tp).unwrap();
+            let lopen = ms(t0);
+            let mut tv = BinTranscript::new(b"lw-cost");
+            let mut sv = SlabVerifier::new(layout.clone(), &lin.opening.commitment, BinTarget::Everyday80, Destination::Offchain, b"lw", &mut tv).unwrap();
+            sv.push_claims([claim.clone()], &mut tv).unwrap();
+            let t0 = std::time::Instant::now();
+            sv.run_linear(&LinearWiring(&w), &(), &mut tv).unwrap();
+            sv.finish_linear(&lin, &mut tv).unwrap();
+            eprintln!(
+                "LINEAR_WIRING rep={rep} bits={bits} blocks: run_ms={run:.2} open_ms={open:.2} bytes={bytes} linear: run_ms={lrun:.2} open_ms={lopen:.2} verify_ms={:.2} bytes={}",
+                ms(t0),
+                lin.byte_len(),
+            );
+        }
     }
 }

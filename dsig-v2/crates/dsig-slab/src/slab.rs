@@ -12,7 +12,7 @@ use dsig_binfield::merkle::DigestWidth;
 use dsig_binfield::{BinExt, BinTarget, BinTranscript, ChallengeField, Destination};
 use dsig_field::rng::XofRng;
 
-use crate::claim_batch::{BoundClaims, ClaimBatchError, ClaimBatchProof, prove_claim_batch_bound_in, verify_claim_batch_bound_in};
+use crate::claim_batch::{BoundClaims, ClaimBatchError, ClaimBatchProof, LinearFamily, WeightAt, prove_claim_batch_bound_in, verify_claim_batch_bound_in};
 use crate::layout::{Layout, PaddingError, SegId};
 
 /// `P~(z) = v` on the whole logical table (`z.len() == layout.bit_vars()`), over the challenge
@@ -151,6 +151,50 @@ pub trait CoVerifier<E: ChallengeField = BinExt> {
     /// Replay the prover's transcript. If every returned claim is true of the committed table,
     /// the coprocessor's relation holds on its segments up to its own soundness error.
     fn verify(&self, layout: &Layout, proof: &Self::Proof, t: &mut BinTranscript) -> Result<Vec<Claim<E>>, Self::Error>;
+}
+
+/// A coprocessor's linear claim `sum_x W(x) m(x) = value` on the (untiled) table, prover side:
+/// the weight as the claim batch reads it ([`LinearFamily`]) and its extension `W~`, from which
+/// the batch's weight at its end point is taken.
+pub struct LinClaim<E: ChallengeField = BinExt> {
+    pub family: Box<dyn LinearFamily<E>>,
+    pub weight: Box<dyn Fn(&[E]) -> Option<E> + Send + Sync>,
+    pub value: E,
+}
+
+/// A linear claim, verifier side: its value and the verifier's own evaluator of `W~`.
+pub struct LinCheck<E: ChallengeField = BinExt> {
+    pub weight: Box<dyn Fn(&[E]) -> Option<E> + Send + Sync>,
+    pub value: E,
+}
+
+/// The proving half of a coprocessor that ends in linear claims ([`SlabProver::run_linear`]).
+pub trait LinCoProver<E: ChallengeField = BinExt> {
+    type Proof;
+    type Error;
+    fn prove(&self, table: &Bits<'_>, rng: &mut XofRng, t: &mut BinTranscript) -> Result<(Self::Proof, Vec<LinClaim<E>>), Self::Error>;
+}
+
+/// The verifying half of a coprocessor that ends in linear claims ([`SlabVerifier::run_linear`]).
+pub trait LinCoVerifier<E: ChallengeField = BinExt> {
+    type Proof;
+    type Error;
+    fn verify(&self, layout: &Layout, proof: &Self::Proof, t: &mut BinTranscript) -> Result<Vec<LinCheck<E>>, Self::Error>;
+}
+
+/// An opening whose claim batch carried linear claims ([`SlabProver::open_linear`]): the opening
+/// and every claim's weight at the batch's end point (point claims first). The verifier checks
+/// each weight against its own evaluation ([`crate::claim_batch::verify_claim_batch_linear`]);
+/// they are carried beside the proof until a receiver evaluates the families in its own arena.
+pub struct LinearOpening<E: ChallengeField = BinExt> {
+    pub opening: SlabOpening<E>,
+    pub weights: Vec<E>,
+}
+
+impl<E: ChallengeField> LinearOpening<E> {
+    pub fn byte_len(&self) -> usize {
+        self.opening.byte_len() + COUNT_BYTES + self.weights.len() * E::BYTES
+    }
 }
 
 /// The root, the claim batch (with two claims or more) and the one `BinPcs` opening, over the
@@ -319,6 +363,8 @@ pub struct SlabProver<E: ChallengeField = BinExt> {
     dense: Option<Vec<u64>>,
     state: BinProverState,
     claims: Vec<Claim<E>>,
+    /// The linear claims ([`Self::run_linear`]); they leave only through [`SlabProver::open_linear`].
+    lin: Vec<LinClaim<E>>,
     bound_claims: BoundClaims,
     runs: u64,
     /// The table's device copy inside a GPU scope, freed with the prover.
@@ -387,9 +433,36 @@ impl SlabProver {
     /// starts its opening. Nothing a coprocessor accepted is established until an opening of
     /// this root, alone or with other tables ([`pcs::forest`]), accepts exactly these claims.
     pub fn defer(self, t: &mut BinTranscript) -> Result<Deferred, BinPcsError> {
+        if !self.lin.is_empty() {
+            return Err(BinPcsError::Claims);
+        }
         let (batch, claims) = consolidate(&self.layout, self.committed_words(), &self.claims, &self.bound_claims, t)?;
         t.align();
         Ok(Deferred { batch, claims, state: self.state, bound: self.bound })
+    }
+
+    /// Batch the point claims and the linear claims into one claim and open it
+    /// ([`crate::claim_batch::prove_claim_batch_linear`]); an untiled layout with at least one linear
+    /// claim, else [`BinPcsError::Claims`]. Checked by [`SlabVerifier::finish_linear`].
+    pub fn open_linear(self, t: &mut BinTranscript) -> Result<LinearOpening, BinPcsError> {
+        if self.lin.is_empty() || self.layout.is_tiled() {
+            return Err(BinPcsError::Claims);
+        }
+        let start = Span::now();
+        let linear: Vec<(&dyn LinearFamily, WeightAt<'_>, BinExt)> = self.lin.iter().map(|l| (l.family.as_ref(), &*l.weight as WeightAt<'_>, l.value)).collect();
+        let (batch, point, weights) =
+            crate::claim_batch::prove_claim_batch_linear(&self.bound_claims, &self.words, &self.claims, &linear, t).map_err(|_| BinPcsError::Claims)?;
+        if trace_enabled() {
+            trace("claim batch", start, format_args!("{} claims + {} linear -> 1", self.claims.len(), self.lin.len()));
+        }
+        drop(linear);
+        t.align();
+        let start = Span::now();
+        let pcs = pcs::open_bound(&self.bound, &self.state, &[(point, batch.value)], t)?;
+        if trace_enabled() {
+            trace("open", start, format_args!("1 claim"));
+        }
+        Ok(LinearOpening { opening: SlabOpening { commitment: self.state.commitment().clone(), batch: Some(batch), pcs }, weights })
     }
 
     /// Open every collected claim together and also return each stage's `2^min(canopy_depth, height)`
@@ -399,6 +472,9 @@ impl SlabProver {
         canopy_depth: usize,
         t: &mut BinTranscript,
     ) -> Result<(SlabOpening, Vec<Vec<dsig_binfield::BinDigest>>), BinPcsError> {
+        if !self.lin.is_empty() {
+            return Err(BinPcsError::Claims);
+        }
         let (batch, claims) = consolidate(&self.layout, self.committed_words(), &self.claims, &self.bound_claims, t)?;
         let (pcs, canopies) = pcs::open_bound_with_canopy(&self.bound, &self.state, &claims, canopy_depth, t)?;
         Ok((SlabOpening { commitment: self.state.commitment().clone(), batch, pcs }, canopies))
@@ -406,6 +482,9 @@ impl SlabProver {
 
     /// Open every collected claim together using an external consensus PoW payload.
     pub fn open_with_external_pow(self, external_pow: &[u8], t: &mut BinTranscript) -> Result<SlabOpening, BinPcsError> {
+        if !self.lin.is_empty() {
+            return Err(BinPcsError::Claims);
+        }
         let (batch, claims) = consolidate(&self.layout, self.committed_words(), &self.claims, &self.bound_claims, t)?;
         let pcs = pcs::open_bound_with_external_pow(&self.bound, &self.state, &claims, external_pow, t)?;
         Ok(SlabOpening { commitment: self.state.commitment().clone(), batch, pcs })
@@ -416,7 +495,7 @@ impl<E: ChallengeField> SlabProver<E> {
     /// This prover over the challenge field `F`, before any coprocessor has run: the commitment
     /// and the bound statement are the field's alone.
     pub fn over<F: ChallengeField>(self) -> SlabProver<F> {
-        assert!(self.claims.is_empty() && self.runs == 0, "a slab prover's field is chosen before its first run");
+        assert!(self.claims.is_empty() && self.lin.is_empty() && self.runs == 0, "a slab prover's field is chosen before its first run");
         SlabProver {
             layout: self.layout,
             params: self.params,
@@ -425,6 +504,7 @@ impl<E: ChallengeField> SlabProver<E> {
             dense: self.dense,
             state: self.state,
             claims: Vec::new(),
+            lin: Vec::new(),
             bound_claims: self.bound_claims,
             runs: 0,
             #[cfg(feature = "vulkan")]
@@ -486,6 +566,7 @@ impl<E: ChallengeField> SlabProver<E> {
             dense,
             state,
             claims: Vec::new(),
+            lin: Vec::new(),
             bound_claims: BoundClaims::empty(),
             runs: 0,
             #[cfg(feature = "vulkan")]
@@ -525,6 +606,24 @@ impl<E: ChallengeField> SlabProver<E> {
         Ok(proof)
     }
 
+    /// Run a coprocessor that ends in linear claims; they enter the claim batch with the point
+    /// claims ([`SlabProver::open_linear`]). An untiled layout only ([`SlabError::ClaimShape`]).
+    pub fn run_linear<C: LinCoProver<E>>(&mut self, c: &C, rng: &mut XofRng, t: &mut BinTranscript) -> Result<C::Proof, SlabError<C::Error>> {
+        if self.layout.is_tiled() {
+            return Err(SlabError::ClaimShape);
+        }
+        t.absorb_word(LABEL_RUN, self.runs);
+        self.runs += 1;
+        let table = Bits { layout: &self.layout, words: &self.words };
+        let start = Span::now();
+        let (proof, lin) = c.prove(&table, rng, t).map_err(SlabError::Coprocessor)?;
+        if trace_enabled() {
+            trace(core::any::type_name::<C>(), start, format_args!("+{} linear claims", lin.len()));
+        }
+        self.lin.extend(lin);
+        Ok(proof)
+    }
+
     /// The committed table: the dense table of the pieces when the layout is tiled, else the
     /// logical table.
     pub fn committed_words(&self) -> &[u64] {
@@ -539,7 +638,7 @@ impl<E: ChallengeField> SlabProver<E> {
     /// weight at each claim's point. Not for a tiled layout, whose claims are linear claims on
     /// the committed table ([`BinPcsError::Claims`]). Checked by [`SlabVerifier::finish_direct`].
     pub fn open_direct(self, t: &mut BinTranscript) -> Result<SlabOpening<E>, BinPcsError> {
-        if self.layout.is_tiled() || self.claims.is_empty() || self.claims.len() > pcs::MAX_CLAIMS {
+        if self.layout.is_tiled() || self.claims.is_empty() || self.claims.len() > pcs::MAX_CLAIMS || !self.lin.is_empty() {
             return Err(BinPcsError::Claims);
         }
         t.align();
@@ -584,6 +683,8 @@ pub struct SlabVerifier<E: ChallengeField = BinExt> {
     bound: BoundStatement,
     commitment: BinCommitment,
     claims: Vec<Claim<E>>,
+    /// The linear claims ([`Self::run_linear`]); only [`SlabVerifier::finish_linear`] discharges them.
+    lin: Vec<LinCheck<E>>,
     bound_claims: BoundClaims,
     runs: u64,
 }
@@ -620,20 +721,21 @@ impl SlabVerifier {
             return Err(SlabError::Pcs(BinPcsError::Shape));
         }
         let bound = bind(&layout, &pcs_params, statement, commitment, t);
-        Ok(Self { layout, params: pcs_params, bound, commitment: commitment.clone(), claims: Vec::new(), bound_claims: BoundClaims::empty(), runs: 0 })
+        Ok(Self { layout, params: pcs_params, bound, commitment: commitment.clone(), claims: Vec::new(), lin: Vec::new(), bound_claims: BoundClaims::empty(), runs: 0 })
     }
 }
 
 impl<E: ChallengeField> SlabVerifier<E> {
     /// This verifier over the challenge field `F`, before any coprocessor has run.
     pub fn over<F: ChallengeField>(self) -> SlabVerifier<F> {
-        assert!(self.claims.is_empty() && self.runs == 0, "a slab verifier's field is chosen before its first run");
+        assert!(self.claims.is_empty() && self.lin.is_empty() && self.runs == 0, "a slab verifier's field is chosen before its first run");
         SlabVerifier {
             layout: self.layout,
             params: self.params,
             bound: self.bound,
             commitment: self.commitment,
             claims: Vec::new(),
+            lin: Vec::new(),
             bound_claims: self.bound_claims,
             runs: 0,
         }
@@ -690,6 +792,18 @@ impl<E: ChallengeField> SlabVerifier<E> {
         Ok(())
     }
 
+    /// Replay a coprocessor that ends in linear claims ([`SlabProver::run_linear`]).
+    pub fn run_linear<C: LinCoVerifier<E>>(&mut self, c: &C, proof: &C::Proof, t: &mut BinTranscript) -> Result<(), SlabError<C::Error>> {
+        if self.layout.is_tiled() {
+            return Err(SlabError::ClaimShape);
+        }
+        t.absorb_word(LABEL_RUN, self.runs);
+        self.runs += 1;
+        let lin = c.verify(&self.layout, proof, t).map_err(SlabError::Coprocessor)?;
+        self.lin.extend(lin);
+        Ok(())
+    }
+
     /// Run a custom (for example deferred/holographic) verifier closure under the exact same
     /// coprocessor run counter absorption as [`Self::run`].
     pub fn run_custom<X>(
@@ -711,7 +825,7 @@ impl<E: ChallengeField> SlabVerifier<E> {
         if opening.commitment != self.commitment {
             return Err(OpeningError::Commitment);
         }
-        if self.layout.is_tiled() || opening.batch.is_some() || self.claims.is_empty() || self.claims.len() > pcs::MAX_CLAIMS {
+        if self.layout.is_tiled() || opening.batch.is_some() || self.claims.is_empty() || self.claims.len() > pcs::MAX_CLAIMS || !self.lin.is_empty() {
             return Err(OpeningError::Batch(ClaimBatchError::Shape));
         }
         t.align();
@@ -721,6 +835,33 @@ impl<E: ChallengeField> SlabVerifier<E> {
 
 /// The batched endings: the claim batch runs over `GF(2^320)`.
 impl SlabVerifier {
+    /// Check an opening made by [`SlabProver::open_linear`]: the claim batch over the point claims
+    /// and the linear claims, every claim's weight at its end point checked against this
+    /// verifier's own evaluation, then the one opening.
+    pub fn finish_linear(self, opening: &LinearOpening, t: &mut BinTranscript) -> Result<(), OpeningError> {
+        let o = &opening.opening;
+        if o.commitment != self.commitment {
+            return Err(OpeningError::Commitment);
+        }
+        let batch = o.batch.as_ref().ok_or(OpeningError::Batch(ClaimBatchError::Shape))?;
+        if self.lin.is_empty() || self.layout.is_tiled() {
+            return Err(OpeningError::Batch(ClaimBatchError::Shape));
+        }
+        let linear: Vec<(WeightAt<'_>, BinExt)> = self.lin.iter().map(|l| (&*l.weight as WeightAt<'_>, l.value)).collect();
+        let claim = crate::claim_batch::verify_claim_batch_linear(
+            &self.bound_claims,
+            self.layout.committed_vars(),
+            &self.claims,
+            &linear,
+            batch,
+            &opening.weights,
+            t,
+        )
+        .map_err(OpeningError::Batch)?;
+        t.align();
+        Ok(pcs::verify_bound(&self.bound, &self.commitment, &[claim], &o.pcs, t)?)
+    }
+
     /// Check the one opening of every collected claim. Until this returns `Ok`, nothing a
     /// coprocessor accepted is established.
     pub fn finish(self, opening: &SlabOpening, t: &mut BinTranscript) -> Result<(), OpeningError> {
@@ -759,6 +900,9 @@ impl SlabVerifier {
     ) -> Result<Vec<Claim>, OpeningError> {
         if opening.commitment != self.commitment {
             return Err(OpeningError::Commitment);
+        }
+        if !self.lin.is_empty() {
+            return Err(OpeningError::Batch(ClaimBatchError::Shape));
         }
         let claims = match (batched(&self.layout, &self.claims), opening.batch.as_ref()) {
             (false, None) => {
@@ -815,6 +959,9 @@ impl SlabVerifier {
     /// [`Self::opening_claims`] of a table handed over unopened ([`SlabProver::defer`]): the
     /// claims an opening of this verifier's root must prove, from the claim batch alone.
     pub fn deferred_claims(&self, batch: Option<&ClaimBatchProof>, t: &mut BinTranscript) -> Result<Vec<Claim>, OpeningError> {
+        if !self.lin.is_empty() {
+            return Err(OpeningError::Batch(ClaimBatchError::Shape));
+        }
         let claims = consolidated(&self.layout, &self.claims, &self.bound_claims, batch, t)?;
         t.align();
         Ok(claims)
