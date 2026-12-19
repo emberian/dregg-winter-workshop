@@ -57,9 +57,11 @@ the write's words are right whenever the reads before it are (`segKey_staged`). 
 the table's times give: a segment's operations are its reads of the memory with `k` writes, then
 its write `k + 1`, for `k = 0, 1, ...` (`Seg.instSteps`).
 
-The circuit checks every write base that is not zero to be a multiple of 32 below `2^128`
-(`memBases`, three rows each, in the stage of the first write at that base: `PathSpec.bases`,
-`baseStg`), so the record addresses are aligned and exactly cover the written words; a template
+The circuit checks every write base that is not zero to be below `2^128` with its offset in the
+template's shape (`MemShape.off`; `memBases`, three rows each, in the stage of the first write at that
+base: `PathSpec.bases`, `baseStg`), and a write's records are at the aligned words its bytes cover from
+the base less its offset (`wBase`, `wDs`), so the record addresses are aligned and exactly cover the
+written words; a template
 whose cut memory is not over its entry memory, whose literal record displacements are not below
 `2^127`, or that reads a memory that is not one of its cut memory's prefixes, has no key (`cutOk`,
 `recsOk`); a template that ends the frame reads only its entry memory (`snapOk`). -/
@@ -74,12 +76,13 @@ def memRoot : Mem → Mem
 def winDs (o : Nat) (d : Data) : List Nat :=
   if d.size = 0 then [] else (List.range (winCount (o % 32) d.size)).map fun k => 32 * (o / 32) + 32 * k
 
-/-- The base a write's records are at: a whole-word write at a base not known to be aligned
-(`unalV?`) records the two aligned words it overlaps, from that base's aligned word (`ualA`). -/
-def wBase (c : Expr) (o : Nat) (d : Data) : Expr := if (unalV? c o d).isSome then ualA c else c
+/-- The base a write's records are at: the aligned word of its base, the base less its offset in
+the template's shape (`alignB`, `MemShape.off`). -/
+def wBase (sp : MemShape) (c : Expr) : Expr := alignB c (sp.off c)
 
-/-- The displacements of a write's records from `wBase`. -/
-def wDs (c : Expr) (o : Nat) (d : Data) : List Nat := if (unalV? c o d).isSome then [0, 32] else winDs o d
+/-- The displacements of a write's records from `wBase`: the aligned words its bytes cover from
+the base's offset plus its own displacement. -/
+def wDs (sp : MemShape) (c : Expr) (o : Nat) (d : Data) : List Nat := winDs (sp.off c + o) d
 
 /-- The writes of a memory over its root, oldest first, each with the memory it is over. -/
 def memWrites : Mem → List (Mem × Expr × Nat × Data)
@@ -119,19 +122,19 @@ def recWord (h : Mem) (c : Expr) (D : Nat) : Expr :=
 
 /-- One write's records: for each aligned word it covers, its address word and its word after the
 write. -/
-def writeRecs (w : Mem × Expr × Nat × Data) : List (Expr × Expr) :=
-  (wDs w.2.1 w.2.2.1 w.2.2.2).map fun D =>
-    (addrWord (wBase w.2.1 w.2.2.1 w.2.2.2) D, recWord (wMem w) (wBase w.2.1 w.2.2.1 w.2.2.2) D)
+def writeRecs (sp : MemShape) (w : Mem × Expr × Nat × Data) : List (Expr × Expr) :=
+  (wDs sp w.2.1 w.2.2.1 w.2.2.2).map fun D =>
+    (addrWord (wBase sp w.2.1) D, recWord (wMem w) (wBase sp w.2.1) D)
 
 /-- **The memory write records of a cut**: each write's records, oldest write first. -/
-def memRecs (h : Mem) : List (Expr × Expr) := (memWrites h).flatMap writeRecs
+def memRecs (sp : MemShape) (h : Mem) : List (Expr × Expr) := (memWrites h).flatMap (writeRecs sp)
 
 /-- The record words in order: each record's address, then its word. -/
-def memFlat (h : Mem) : List Expr := (memRecs h).flatMap fun r => [r.1, r.2]
+def memFlat (sp : MemShape) (h : Mem) : List Expr := (memRecs sp h).flatMap fun r => [r.1, r.2]
 
 /-- The record words with the stage of their write (the number of writes before it). -/
-def memFlatS (h : Mem) : List (Expr × Nat) :=
-  (memWrites h).flatMap fun w => (writeRecs w).flatMap fun r => [(r.1, w.1.depth), (r.2, w.1.depth)]
+def memFlatS (sp : MemShape) (h : Mem) : List (Expr × Nat) :=
+  (memWrites h).flatMap fun w => (writeRecs sp w).flatMap fun r => [(r.1, w.1.depth), (r.2, w.1.depth)]
 
 /-- The least stage of `e` in `l`. -/
 def minStage (l : List (Expr × Nat)) (e : Expr) : Nat :=
@@ -145,25 +148,23 @@ def isZeroBase : Expr → Bool
 
 /-- The bases of a memory's nonempty writes that are not zero, each once. -/
 def memBases : Mem → List Expr
-  | .write h c o d =>
+  | .write h c _ d =>
     let l := memBases h
-    if d.size = 0 ∨ isZeroBase (wBase c o d) = true ∨ l.any (·.beqP (wBase c o d)) = true then l
-    else l ++ [wBase c o d]
+    if d.size = 0 ∨ isZeroBase c = true ∨ l.any (·.beqP c) = true then l else l ++ [c]
   | _ => []
 
 /-- The bases of the nonempty writes that are not zero, with the stage of their write. -/
 def memBasesS (h : Mem) : List (Expr × Nat) :=
   (memWrites h).filterMap fun w =>
-    if w.2.2.2.size = 0 ∨ isZeroBase (wBase w.2.1 w.2.2.1 w.2.2.2) = true then none
-    else some (wBase w.2.1 w.2.2.1 w.2.2.2, w.1.depth)
+    if w.2.2.2.size = 0 ∨ isZeroBase w.2.1 = true then none else some (w.2.1, w.1.depth)
 
 /-- The stage of each base of `memBases`: its first write's. -/
 def baseStg (h : Mem) : List Nat := (memBases h).map (minStage (memBasesS h))
 
 /-- A cut memory the frame's table can take: over the entry memory, its literal displacements below
 `2^127`. -/
-def cutOk (h : Mem) : Bool :=
-  decide (memRoot h = .entry 0) && (memWrites h).all fun w => (wDs w.2.1 w.2.2.1 w.2.2.2).all fun D => D + 32 < 2 ^ 127
+def cutOk (sp : MemShape) (h : Mem) : Bool :=
+  decide (memRoot h = .entry 0) && (memWrites h).all fun w => (wDs sp w.2.1 w.2.2.1 w.2.2.2).all fun D => D + 32 < 2 ^ 127
 
 /-- Every memory record, and every range request, is a read of one of the cut memory's prefixes. -/
 def recsOk (P : PathSpec) (h : Mem) : Bool :=
@@ -179,20 +180,20 @@ def snapOk (P : PathSpec) : Bool := P.plan.mems.all (·.1.beqP (.entry 0)) && P.
 
 /-- **The words a template publishes at its cut**: the computed stack words (`pubWords`), then the
 computed words of its memory records. -/
-def segOuts (σ : SymState) (depth : Nat) : List Expr :=
-  pubWords 0 depth σ.stack ++ pubWords 0 depth (memFlat σ.mem)
+def segOuts (sp : MemShape) (σ : SymState) (depth : Nat) : List Expr :=
+  pubWords 0 depth σ.stack ++ pubWords 0 depth (memFlat sp σ.mem)
 
 /-- The stage of each output of a template that reaches its cut with `nw` storage writes: the
 storage writes and stack words in the last pass, each memory record word in the stage of its first
 write. -/
-def segStg (σ : SymState) (depth nw : Nat) : List (Option Nat) :=
+def segStg (sp : MemShape) (σ : SymState) (depth nw : Nat) : List (Option Nat) :=
   List.replicate (2 * nw + (pubWords 0 depth σ.stack).length) none ++
-    (pubWords 0 depth (memFlat σ.mem)).map fun e => some (minStage (memFlatS σ.mem) e)
+    (pubWords 0 depth (memFlat sp σ.mem)).map fun e => some (minStage (memFlatS sp σ.mem) e)
 
 /-- The leaf a template ends with at its cut: it returns the published words (so that the path
 lowering outputs them). -/
-def cutLeaf (σ : SymState) (depth : Nat) : Tree :=
-  let out := segOuts σ depth
+def cutLeaf (sp : MemShape) (σ : SymState) (depth : Nat) : Tree :=
+  let out := segOuts sp σ depth
   .ret (out.foldr (fun e d => Data.cons e d) Data.nil) (32 * out.length)
 
 /-- What a segment key is built from: the lowered tree, the cut where the block reaches one
@@ -212,11 +213,11 @@ structure SegPlan where
   data : Data
 
 /-- The data a template returns at its cut (`cutLeaf`). -/
-def cutData (σ : SymState) (depth : Nat) : Data := (segOuts σ depth).foldr (fun e d => Data.cons e d) Data.nil
+def cutData (sp : MemShape) (σ : SymState) (depth : Nat) : Data := (segOuts sp σ depth).foldr (fun e d => Data.cons e d) Data.nil
 
 /-- The spec of a template's path that reaches its cut `st`: records at writes, staged records. -/
-def cutSpec (cs : List (Expr × Bool)) (t' : Tree) (st : Stuck) (depth : Nat) : PathSpec :=
-  specOf cs t' (memBases st.state.mem) true (segStg st.state depth t'.allWrites.length) (baseStg st.state.mem)
+def cutSpec (sp : MemShape) (cs : List (Expr × Bool)) (t' : Tree) (st : Stuck) (depth : Nat) : PathSpec :=
+  specOf cs t' (memBases st.state.mem) true (segStg sp st.state depth t'.allWrites.length) (baseStg st.state.mem) sp
 
 /-- The sides a template's path takes at its branches: past a branch one of whose sides is an
 exceptional halt that no gas avoids (`.invalid`: `RETURNDATACOPY` past the end of the return data,
@@ -233,7 +234,7 @@ def _root_.Dreggference.Evm.Sym.Tree.lanes : Tree → List Bool
 
 /-- Walk a tree along its lanes (`Tree.lanes`), require an ending and plan it; at a cut, require
 that the path ends with the cut's data. -/
-def planTree (depth : Nat) (t : Tree) (c : Option Stuck) : Option SegPlan :=
+def planTree (sp : MemShape) (depth : Nat) (t : Tree) (c : Option Stuck) : Option SegPlan :=
   match t.walk t.lanes with
   | none => none
   | some (cs, t') =>
@@ -241,29 +242,29 @@ def planTree (depth : Nat) (t : Tree) (c : Option Stuck) : Option SegPlan :=
     | none => none
     | some (_, d, _) =>
       match c with
-      | none => if snapOk (specOf cs t' []) then some ⟨depth, t, c, cs, [], t', specOf cs t' [], d⟩ else none
+      | none => if snapOk (specOf cs t' [] false [] [] sp) then some ⟨depth, t, c, cs, [], t', specOf cs t' [] false [] [] sp, d⟩ else none
       | some st =>
-        if d = cutData st.state depth ∧ cutOk st.state.mem = true ∧
-            recsOk (cutSpec cs t' st depth) st.state.mem = true then
-          some ⟨depth, t, c, cs, memBases st.state.mem, t', cutSpec cs t' st depth, d⟩
+        if d = cutData sp st.state depth ∧ cutOk sp st.state.mem = true ∧
+            recsOk (cutSpec sp cs t' st depth) st.state.mem = true then
+          some ⟨depth, t, c, cs, memBases st.state.mem, t', cutSpec sp cs t' st depth, d⟩
         else none
 
 /-- Lift the block of `code` at `start` from the segment entry and plan it; `none` where the
 block has no template. -/
-def segPlan (feats : List Feature) (code : ByteArray) (start : Nat) : Option SegPlan :=
+def segPlan (feats : List Feature) (code : ByteArray) (start : Nat) (sp : MemShape) : Option SegPlan :=
   let depth := segDepth (codeTable code).getOp start
   match segLift (keyCfg feats code) (codeTable code).getOp (codeTable code).jumpOk start depth with
-  | .ok t => planTree depth t none
-  | .error st => if st.why = .fuel then planTree depth (st.pre (cutLeaf st.state depth)) (some st) else none
+  | .ok t => planTree sp depth t none
+  | .error st => if st.why = .fuel then planTree sp depth (st.pre (cutLeaf sp st.state depth)) (some st) else none
 
-theorem planTree_spec {depth : Nat} {t : Tree} {c : Option Stuck} {p : SegPlan}
-    (h : planTree depth t c = some p) :
+theorem planTree_spec {sp : MemShape} {depth : Nat} {t : Tree} {c : Option Stuck} {p : SegPlan}
+    (h : planTree sp depth t c = some p) :
     p.depth = depth ∧ p.tree = t ∧ p.cut = c ∧ t.walk t.lanes = some (p.conds, p.path) ∧
       (CondsCover p.spec p.conds ∧ p.spec.bases = p.mbases ∧ p.spec.outs = outsOf p.path) ∧
       (∃ o n, p.path.ends = some (o, p.data, n)) ∧
       (c = none → p.mbases = [] ∧ snapOk p.spec = true) ∧
-      ∀ st, c = some st → p.data = cutData st.state depth ∧ p.mbases = memBases st.state.mem ∧
-        p.spec = cutSpec p.conds p.path st depth ∧ cutOk st.state.mem = true ∧
+      ∀ st, c = some st → p.data = cutData p.spec.shape st.state depth ∧ p.mbases = memBases st.state.mem ∧
+        p.spec = cutSpec p.spec.shape p.conds p.path st depth ∧ cutOk p.spec.shape st.state.mem = true ∧
         recsOk p.spec st.state.mem = true := by
   unfold planTree at h
   split at h
@@ -276,18 +277,34 @@ theorem planTree_spec {depth : Nat} {t : Tree} {c : Option Stuck} {p : SegPlan}
       · split at h
         · rename_i hs
           cases h
-          exact ⟨rfl, rfl, rfl, hw, ⟨specOf_cover cs t' [], rfl, rfl⟩, ⟨o, n, he⟩, (fun _ => ⟨rfl, hs⟩),
+          exact ⟨rfl, rfl, rfl, hw, ⟨specOf_cover cs t' [] false [] [] sp, rfl, rfl⟩, ⟨o, n, he⟩, (fun _ => ⟨rfl, hs⟩),
             (fun st h => by cases h)⟩
         · cases h
       · split at h
         · rename_i st hd
           cases h
-          exact ⟨rfl, rfl, rfl, hw, ⟨specOf_cover cs t' _ _ _ _, rfl, rfl⟩,
+          exact ⟨rfl, rfl, rfl, hw, ⟨specOf_cover cs t' _ _ _ _ _, rfl, rfl⟩,
             ⟨o, n, he⟩, (fun h => by cases h), (fun st' h => by cases h; exact ⟨hd.1, rfl, rfl, hd.2.1, hd.2.2⟩)⟩
         · cases h
 
-theorem segPlan_spec {feats : List Feature} {code : ByteArray} {start : Nat}
-    {p : SegPlan} (h : segPlan feats code start = some p) :
+/-- A plan's spec carries the shape it was planned with. -/
+theorem planTree_shape {sp : MemShape} {depth : Nat} {t : Tree} {c : Option Stuck} {p : SegPlan}
+    (h : planTree sp depth t c = some p) : p.spec.shape = sp := by
+  unfold planTree at h
+  split at h
+  · cases h
+  · split at h
+    · cases h
+    · split at h
+      · split at h
+        · cases h; rfl
+        · cases h
+      · split at h
+        · cases h; rfl
+        · cases h
+
+theorem segPlan_spec {feats : List Feature} {code : ByteArray} {start : Nat} {sp : MemShape}
+    {p : SegPlan} (h : segPlan feats code start sp = some p) :
     p.depth = segDepth (codeTable code).getOp start ∧
     p.tree.walk p.tree.lanes = some (p.conds, p.path) ∧
     (CondsCover p.spec p.conds ∧ p.spec.bases = p.mbases ∧ p.spec.outs = outsOf p.path) ∧
@@ -296,9 +313,9 @@ theorem segPlan_spec {feats : List Feature} {code : ByteArray} {start : Nat}
     | none => segLift (keyCfg feats code) (codeTable code).getOp (codeTable code).jumpOk start p.depth = .ok p.tree ∧
         p.mbases = [] ∧ snapOk p.spec = true
     | some st => segLift (keyCfg feats code) (codeTable code).getOp (codeTable code).jumpOk start p.depth = .error st ∧
-        st.why = .fuel ∧ p.tree = st.pre (cutLeaf st.state p.depth) ∧ p.data = cutData st.state p.depth ∧
-        (p.mbases = memBases st.state.mem ∧ p.spec = cutSpec p.conds p.path st p.depth) ∧
-        (cutOk st.state.mem = true ∧ recsOk p.spec st.state.mem = true) := by
+        st.why = .fuel ∧ p.tree = st.pre (cutLeaf p.spec.shape st.state p.depth) ∧ p.data = cutData p.spec.shape st.state p.depth ∧
+        (p.mbases = memBases st.state.mem ∧ p.spec = cutSpec p.spec.shape p.conds p.path st p.depth) ∧
+        (cutOk p.spec.shape st.state.mem = true ∧ recsOk p.spec st.state.mem = true) := by
   unfold segPlan at h
   dsimp only at h
   split at h
@@ -312,14 +329,25 @@ theorem segPlan_spec {feats : List Feature} {code : ByteArray} {start : Nat}
       obtain ⟨h0, h1, h2, h3, h4, h5, -, h6⟩ := planTree_spec h
       refine ⟨h0, h1 ▸ h3, h4, h5, trivial, ?_⟩
       obtain ⟨hd, hm, hsp, hok, hr⟩ := h6 st rfl
-      rw [h2, h0]; exact ⟨ht, hf, h1, hd, ⟨hm, hsp⟩, ⟨hok, hr⟩⟩
+      have h1' : p.tree = st.pre (cutLeaf p.spec.shape st.state (segDepth (codeTable code).getOp start)) := by rw [planTree_shape h]; exact h1
+      rw [h2, h0]; exact ⟨ht, hf, h1', hd, ⟨hm, hsp⟩, ⟨hok, hr⟩⟩
+    · cases h
+
+theorem segPlan_shape {feats : List Feature} {code : ByteArray} {start : Nat} {sp : MemShape}
+    {p : SegPlan} (h : segPlan feats code start sp = some p) : p.spec.shape = sp := by
+  unfold segPlan at h
+  dsimp only at h
+  split at h
+  · exact planTree_shape h
+  · split at h
+    · exact planTree_shape h
     · cases h
 
 /-- **The circuit of a segment template**: the key of the plan's path circuit (`keyOf`: Keccak-f
 permutations as `keccak-f1600` calls, then linear elimination), or `noKey`. A function of the code
 and the start pc. -/
-def segKey (feats : List Feature) (code : ByteArray) (start : Nat) : Dsig.Compiler.SlabCall.Circuit :=
-  match segPlan feats code start with
+def segKey (feats : List Feature) (code : ByteArray) (start : Nat) (sp : MemShape) : Dsig.Compiler.SlabCall.Circuit :=
+  match segPlan feats code start sp with
   | some p => keyOf (SlabM.build (lowerPath p.spec))
   | none => ⟨noKey, []⟩
 
@@ -327,18 +355,18 @@ def segKey (feats : List Feature) (code : ByteArray) (start : Nat) : Dsig.Compil
 block has no template). Its key `segKey` is this circuit with its Keccak-f permutations as calls,
 eliminated; a witness of the key gives one of the path circuit (`segPath_of_key`), and so does a
 witness of a stack of its instances (`SegStack.stack_sat`). The segment theorems start from it. -/
-def segPath (feats : List Feature) (code : ByteArray) (start : Nat) : SlabCircuit :=
-  match segPlan feats code start with
+def segPath (feats : List Feature) (code : ByteArray) (start : Nat) (sp : MemShape) : SlabCircuit :=
+  match segPlan feats code start sp with
   | some p => SlabM.build (lowerPath p.spec)
   | none => noKey
 
 /-- A witness of a template's key gives a witness of its path circuit on the same public words. -/
-theorem segPath_of_key {feats : List Feature} {code : ByteArray} {start : Nat}
-    {pubIo : List (BitVec 64)} {w : Nat → BitVec 64} (hsat : (segKey feats code start).Sat pubIo w) :
-    ∃ w', (segPath feats code start).Sat pubIo w' := by
+theorem segPath_of_key {feats : List Feature} {code : ByteArray} {start : Nat} {sp : MemShape}
+    {pubIo : List (BitVec 64)} {w : Nat → BitVec 64} (hsat : (segKey feats code start sp).Sat pubIo w) :
+    ∃ w', (segPath feats code start sp).Sat pubIo w' := by
   unfold segKey at hsat
   unfold segPath
-  cases hp : segPlan feats code start with
+  cases hp : segPlan feats code start sp with
   | none =>
     rw [hp] at hsat
     exact absurd ((Dsig.Compiler.SlabCall.Circuit.sat_base _ _ _).1 hsat) (noKey_unsat pubIo w)
@@ -347,7 +375,7 @@ theorem segPath_of_key {feats : List Feature} {code : ByteArray} {start : Nat}
     exact keyOf_carries _ pubIo _ (fun w h => ⟨w, h⟩) w hsat
 
 /-- **A segment template's circuit, against Jaune's run, for every code and start.** If a witness
-satisfies the template's path circuit `segPath feats code start` with public words `pubIo`, the key was built from a plan `p`
+satisfies the template's path circuit `segPath feats code start sp` with public words `pubIo`, the key was built from a plan `p`
 (the receiver recomputes it with `segPlan`), lifted at `p.depth = segDepth` of the code's table,
 and for every environment whose call runs `code` at a fork with the extensions `feats` and whose
 words are `pubIo` (`KeyHyp`):
@@ -356,7 +384,7 @@ words are `pubIo` (`KeyHyp`):
 * the lowered tree runs as the planned branch-free path;
 * where the block reaches its cut `st` (a fuel stop), the lowered tree is the template's tree
   before the cut followed by `cutLeaf` and the path returns exactly `cutData` (so the outputs end
-  with `segOuts st.state p.depth`: the computed stack words, then the computed words of the memory
+  with `segOuts p.spec.shape st.state p.depth`: the computed stack words, then the computed words of the memory
   records), the cut memory's write bases are multiples of 32 below `2^128` (`memBases`); and for every
   `k` with `p.depth + k + blockLen ≤ 1024`, the template tree followed by any tree that describes
   the run from the cut state with the `k` deeper entry words below its stack describes the run
@@ -374,25 +402,25 @@ returned, the call data records (the frame's call data), its `defs` by `Env.with
 (`defsHold_withDefs`); the room `p.depth + k + blockLen ≤ 1024` by the frame's stack depth at the
 block; the continuation by the next stage's statement (`SegChain.chain_cont`). A frame state with
 `p.depth + k` stack words is the segment entry in the environment built from it (`entry_match`). -/
-theorem segKey_sound {feats : List Feature} {code : ByteArray} {start : Nat}
+theorem segKey_sound {feats : List Feature} {code : ByteArray} {start : Nat} {sp : MemShape}
     {pubIo : List (BitVec 64)} {w : Nat → BitVec 64}
-    (hsat : (segPath feats code start).Sat pubIo w) :
-    ∃ p, segPlan feats code start = some p ∧ p.depth = segDepth (codeTable code).getOp start ∧
+    (hsat : (segPath feats code start sp).Sat pubIo w) :
+    ∃ p, segPlan feats code start sp = some p ∧ p.depth = segDepth (codeTable code).getOp start ∧
       ∀ env : Env, env.ctx.code = code → (∀ f ∈ feats, f.get env.ctx.block.rules.opcodes = true) →
         KeyHyp p.spec pubIo env →
         (∀ j e, p.spec.outs[j]? = some e →
           pubNat pubIo (p.spec.nb + 2 * p.spec.nl + j) = (e.eval env).toNat) ∧
         (∀ e0, p.tree.run env e0 = p.path.run env e0) ∧
         match p.cut with
-        | some st => p.tree = st.pre (cutLeaf st.state p.depth) ∧ p.data = cutData st.state p.depth ∧
-            (∀ c ∈ memBases st.state.mem, (c.eval env).toNat % 32 = 0 ∧ (c.eval env).toNat < 2 ^ 128) ∧
+        | some st => p.tree = st.pre (cutLeaf p.spec.shape st.state p.depth) ∧ p.data = cutData p.spec.shape st.state p.depth ∧
+            (∀ c ∈ memBases st.state.mem, (c.eval env).toNat % 32 = p.spec.shape.off c ∧ (c.eval env).toNat < 2 ^ 128) ∧
             ∀ k, p.depth + k + blockLen (codeTable code).getOp start ≤ 1024 → ∀ kt,
               Cont env (st.state.extend (extAtoms 0 p.depth k)) kt →
               Cont env (segEntry start (p.depth + k)) (st.pre kt)
         | none => ∀ k, p.depth + k + blockLen (codeTable code).getOp start ≤ 1024 →
             Cont env (segEntry start (p.depth + k)) p.path := by
   unfold segPath at hsat
-  cases hp : segPlan feats code start with
+  cases hp : segPlan feats code start sp with
   | none =>
     rw [hp] at hsat
     exact absurd hsat (noKey_unsat pubIo w)
@@ -439,7 +467,7 @@ theorem KeyRest.hyp {P : PathSpec} {pubIo : List (BitVec 64)} {env : Env} (r : K
     (m : MemsHold P pubIo env) (q : ReqsHold P pubIo env) : KeyHyp P pubIo env :=
   ⟨r.defs, r.atoms, r.reads, r.cds, m, q⟩
 
-/-- **A segment template's staged checks.** If a witness satisfies the template's path circuit `segPath feats code start` with
+/-- **A segment template's staged checks.** If a witness satisfies the template's path circuit `segPath feats code start sp` with
 public words `pubIo`, the key was built from the plan `p`, and for every environment whose call runs
 `code` at a fork with the extensions `feats`, whose words pass the receiver's checks but for the
 memory records (`KeyRest`), and every `T`: if the memory records of memories at most `T` writes over
@@ -451,18 +479,18 @@ Who discharges the hypotheses: `hsat` the proof's verification (of the key throu
 `segPath_of_key`, or of a stack of instances through `SegStack.stack_sat`); the code and features as for
 `segKey_sound`; `KeyRest` the receiver's links, call data and storage checks; `MemsHoldTo` the
 frame's read/write table for the accesses before the stage's write (`Seg.chain_mems`). -/
-theorem segKey_staged {feats : List Feature} {code : ByteArray} {start : Nat}
+theorem segKey_staged {feats : List Feature} {code : ByteArray} {start : Nat} {sp : MemShape}
     {pubIo : List (BitVec 64)} {w : Nat → BitVec 64}
-    (hsat : (segPath feats code start).Sat pubIo w) :
-    ∃ p, segPlan feats code start = some p ∧
+    (hsat : (segPath feats code start sp).Sat pubIo w) :
+    ∃ p, segPlan feats code start sp = some p ∧
       ∀ env : Env, KeyRest p.spec pubIo env → ∀ T, MemsHoldTo p.spec pubIo env T →
         ReqsHoldTo p.spec pubIo env T →
         (∀ (j s : Nat) (e : Expr), p.spec.ostg[j]?.join = some s → s ≤ T → p.spec.outs[j]? = some e →
           pubNat pubIo (p.spec.nb + 2 * p.spec.nl + j) = (e.eval env).toNat) ∧
         (∀ (j s : Nat) (c : Expr), p.spec.bstg[j]? = some s → s ≤ T → p.spec.bases[j]? = some c →
-          (c.eval env).toNat % 32 = 0 ∧ (c.eval env).toNat < 2 ^ 128) := by
+          (c.eval env).toNat % 32 = p.spec.shape.off c ∧ (c.eval env).toNat < 2 ^ 128) := by
   unfold segPath at hsat
-  cases hp : segPlan feats code start with
+  cases hp : segPlan feats code start sp with
   | none =>
     rw [hp] at hsat
     exact absurd hsat (noKey_unsat pubIo w)
@@ -479,30 +507,116 @@ theorem segKey_staged {feats : List Feature} {code : ByteArray} {start : Nat}
     rw [← linsVal_chunk w pub.words]
     exact hc.outs j s e hj hs he
 
-theorem cutData_toList (σ : SymState) (depth : Nat) : (cutData σ depth).toList = segOuts σ depth := by
+theorem cutData_toList (sp : MemShape) (σ : SymState) (depth : Nat) : (cutData sp σ depth).toList = segOuts sp σ depth := by
   unfold cutData
-  induction segOuts σ depth with
+  induction segOuts sp σ depth with
   | nil => rfl
   | cons e l ih => simp [Data.toList, ih]
 
 /-- The plan's outputs are the path's storage writes (key, then value) and the words of its
 ending's data. -/
-theorem segPlan_outs {feats : List Feature} {code : ByteArray} {start : Nat}
-    {p : SegPlan} (h : segPlan feats code start = some p) :
+theorem segPlan_outs {feats : List Feature} {code : ByteArray} {start : Nat} {sp : MemShape}
+    {p : SegPlan} (h : segPlan feats code start sp = some p) :
     p.spec.outs = outsOf p.path :=
   (segPlan_spec h).2.2.1.2.2
 
 /-- **At a cut, the published words end with `segOuts`**: the path's storage writes (key, then
 value), then the computed stack words (`pubWords`) and the computed memory record words. So `pubWords`' word `i`
 is output `2 * (number of writes) + i`, which `segKey_sound` gives as a published word. -/
-theorem segPlan_outs_cut {feats : List Feature} {code : ByteArray} {start : Nat}
-    {p : SegPlan} {st : Stuck} (h : segPlan feats code start = some p) (hc : p.cut = some st) :
-    p.spec.outs = (p.path.allWrites.flatMap fun (k, v) => [k, v]) ++ segOuts st.state p.depth := by
+theorem segPlan_outs_cut {feats : List Feature} {code : ByteArray} {start : Nat} {sp : MemShape}
+    {p : SegPlan} {st : Stuck} (h : segPlan feats code start sp = some p) (hc : p.cut = some st) :
+    p.spec.outs = (p.path.allWrites.flatMap fun (k, v) => [k, v]) ++ segOuts p.spec.shape st.state p.depth := by
   obtain ⟨-, -, -, ⟨o, n, he⟩, -, hcut⟩ := segPlan_spec h
   rw [hc] at hcut
   rw [segPlan_outs h]
   unfold outsOf
   rw [he, hcut.2.2.2.1]
   simp [cutData_toList]
+
+/-! ## A template's shape words
+
+The shape of an instance is the template's variant for the offsets of its computed memory bases in
+their aligned words. It names a few words of the template (`shapeWords`) with their offsets in the
+instance's run; the offset of every base is then decided from the bases' form (`lowFive`), and the
+circuit checks each base against it (`checkBaseW`). Two instances share a key when their templates
+and the offsets of the named words agree. The theorems hold for every shape; this choice only
+decides which variant an instance is proved against. -/
+
+/-- A computed memory base added to the bases found (`acc.1`), unless it is a literal or there. -/
+def addBase (b : Expr) (acc : List Expr × List Expr) : List Expr × List Expr :=
+  match b with
+  | .lit _ => acc
+  | _ => if acc.1.any (·.beqP b) then acc else (acc.1 ++ [b], acc.2)
+
+mutual
+/-- The computed memory bases in an expression graph, each once (`acc.1`), with the nodes visited
+(`acc.2`, pointer equality first). -/
+partial def exprBases (e : Expr) (acc : List Expr × List Expr) : List Expr × List Expr :=
+  if acc.2.any (·.beqP e) then acc else
+  let acc := (acc.1, e :: acc.2)
+  match e with
+  | .arg b _ => exprBases b acc
+  | .op1 _ a => exprBases a acc
+  | .op2 _ a b => exprBases b (exprBases a acc)
+  | .op3 _ a b c => exprBases c (exprBases b (exprBases a acc))
+  | .keccak d | .word d => dataBases d acc
+  | .load h k => storeBases h (exprBases k acc)
+  | .keccakR h x l => memBasesIn h (exprBases l (exprBases x acc))
+  | _ => acc
+partial def dataBases : Data → List Expr × List Expr → List Expr × List Expr
+  | .nil, acc => acc
+  | .cons x xs, acc | .part x _ _ xs, acc => dataBases xs (exprBases x acc)
+  | .cd b _ _ xs, acc => dataBases xs (exprBases b acc)
+  | .lit _ xs, acc | .rd _ _ _ xs, acc | .zeros _ xs, acc => dataBases xs acc
+  | .mem h b _ _ xs, acc => dataBases xs (memBasesIn h (addBase b (exprBases b acc)))
+partial def storeBases : Store → List Expr × List Expr → List Expr × List Expr
+  | .init, acc => acc
+  | .write h k v, acc => storeBases h (exprBases v (exprBases k acc))
+partial def memBasesIn : Mem → List Expr × List Expr → List Expr × List Expr
+  | .write h c _ d, acc => memBasesIn h (dataBases d (addBase c (exprBases c acc)))
+  | .copy h c _ o l, acc => memBasesIn h (exprBases l (exprBases o (exprBases c acc)))
+  | _, acc => acc
+end
+
+/-- The words to name so that `lowFiveF f` decides `e`: none where it decides it already; through a
+sum, difference, product or conjunction, its operands' (a conjunction or product with an operand of
+residue zero needs none); through a left shift by a literal, the shifted word's; else `e` itself. -/
+def needWords : Nat → Expr → List Expr
+  | 0, e => if (lowFiveF 0 [] e).isSome then [] else [e]
+  | f + 1, e =>
+    if (lowFiveF (f + 1) [] e).isSome then [] else
+    match e with
+    | .op2 .add a b | .op2 .sub a b | .op2 .mul a b | .op2 .and a b => needWords f a ++ needWords f b
+    | .op2 .shl (.lit _) b => needWords f b
+    | _ => [e]
+
+/-- The computed memory bases of a planned path: of its outputs, conditions, definitions, record
+writes and checked bases. -/
+def specBases (P : PathSpec) : List Expr :=
+  let roots := P.outs ++ P.conds.map (·.1) ++ P.defs.map (·.2) ++ P.fins ++ P.bases
+  (roots.foldl (fun acc e => exprBases e acc) ([], [])).1
+
+/-- The computed memory bases of a template tree's path (planned with the empty shape) and the
+words its shape names for them (`needWords` of each, each once); none where the tree has no walk. -/
+def shapeWordsOf (depth : Nat) (t : Tree) (c : Option Stuck) : List Expr × List Expr :=
+  match t.walk t.lanes with
+  | none => ([], [])
+  | some (cs, t') =>
+    let P := match c with
+      | none => specOf cs t'
+      | some st => cutSpec [] cs t' st depth
+    let bs := specBases P
+    (bs, bs.foldl (fun ws b => (needWords 12 b).foldl (fun ws e => addP ws e) ws) [])
+
+/-- **The words a template's shape names**, for the block of `code` at `start` (`shapeWordsOf`). -/
+def shapeWords (feats : List Feature) (code : ByteArray) (start : Nat) : List Expr :=
+  let depth := segDepth (codeTable code).getOp start
+  match segLift (keyCfg feats code) (codeTable code).getOp (codeTable code).jumpOk start depth with
+  | .ok t => (shapeWordsOf depth t none).2
+  | .error st => if st.why = .fuel then (shapeWordsOf depth (st.pre (cutLeaf [] st.state depth)) (some st)).2 else []
+
+/-- An instance's shape: the template's shape words with their offsets in the instance's
+environment. -/
+def shapeIn (ws : List Expr) (env : Env) : MemShape := ws.map fun e => (e, (e.eval env).toNat % 32)
 
 end Dreggference.Evm.Seg

@@ -288,8 +288,11 @@ structure Tmpl where
   plan : Option SegPlan
   readable : Bool := false
 
-/-- The templates of one code, by start pc. -/
-abbrev Tmpls := Std.HashMap Nat Tmpl
+/-- The templates of one code: the words each block's shape names (`Seg.shapeWords`), by start pc,
+and the plans by start pc and the offsets of those words (`MemShape`). -/
+structure Tmpls where
+  words : Std.HashMap Nat (List Expr) := {}
+  plans : Std.HashMap (Nat × List Nat) Tmpl := {}
 
 /-- What one frame gave. -/
 structure FrameSegs where
@@ -442,14 +445,21 @@ def frameSegs (feats : List Feature) (fr : FrameRec) (solve : Bool) (tm : Tmpls)
   let mut tm := tm
   let mut inst : Array (Nat × Nat × SegPlan × List (BitVec 64)) := #[]
   for k in [0:stages.size] do
+    -- the instance's shape: its block's shape words with their offsets in its run
+    let ws ← match tm.words[stages[k]!.start]? with
+      | some ws => pure ws
+      | none => pure (Seg.shapeWords feats code stages[k]!.start)
+    tm := { tm with words := tm.words.insert stages[k]!.start ws }
+    stages := stages.set! k { stages[k]! with shape := Seg.shapeIn ws (env.comap (stages[k]!.base + ·)) }
     let s := stages[k]!
-    let (T, tPlan) ← match tm[s.start]? with
+    let tk := (s.start, s.shape.map (·.2))
+    let (T, tPlan) ← match tm.plans[tk]? with
       | some T => pure (T, 0)
       | none => timed fun _ =>
-        let plan := segPlan feats code s.start
+        let plan := segPlan feats code s.start s.shape
         let rd := plan.any readable
         { plan, readable := rd : Tmpl }
-    tm := tm.insert s.start T
+    tm := { tm with plans := tm.plans.insert tk T }
     match T.plan with
     | none => plans := plans.push none; f := f.note "no template"
     | some p =>
@@ -474,9 +484,9 @@ def frameSegs (feats : List Feature) (fr : FrameRec) (solve : Bool) (tm : Tmpls)
       -- the write bases the circuit checks (`PathSpec.bases`): multiples of 32 below 2^128
       for c in p.mbases do
         let v := (c.eval envI).toNat
-        if v % 32 != 0 || v ≥ 2 ^ 128 then
-          f := f.note s!"a write base is not a multiple of 32 below 2^128"
-          IO.eprintln s!"frame {fr.frame} stage {k} (pc {s.start}): write base {v} (mod 32: {v % 32})"
+        if v % 32 != p.spec.shape.off c || v ≥ 2 ^ 128 then
+          f := f.note s!"a write base is not below 2^128 with its offset in the shape"
+          IO.eprintln s!"frame {fr.frame} stage {k} (pc {s.start}): write base {v} (mod 32: {v % 32}, shape offset {p.spec.shape.off c})"
       slow s!"stage {k} (pc {s.start})" [("plan", tPlan), ("public words", tPub), ("KeyHyp", tHyp)]
   if solve then
     let ((res, tl), tSolve) ← timed fun _ => solveAll inst circ keep
@@ -554,7 +564,7 @@ def frameSegs (feats : List Feature) (fr : FrameRec) (solve : Bool) (tm : Tmpls)
     f := { f with real := resKey (realFrom fr r0) }
     if unread then f := { f with composed := "not read: a stage too large" } else
     let tmF := tm
-    let (ct, tTree) ← timed fun _ => chainTreeOf cfg c (fun st => (tmF[st]?).bind (·.plan)) stages.toList
+    let (ct, tTree) ← timed fun _ => chainTreeOf cfg c (fun st sp => (tmF.plans[(st, sp.map (·.2))]?).bind (·.plan)) stages.toList
     match ct with
     | some t =>
       let (res, tRun) ← timed fun _ => resKey (t.run env (strip r0.state))
