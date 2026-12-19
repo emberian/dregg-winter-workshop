@@ -590,11 +590,13 @@ def needWords : Nat → Expr → List Expr
     | .op2 .shl (.lit _) b => needWords f b
     | _ => [e]
 
-/-- The computed memory bases of a planned path: of its outputs, conditions, definitions, record
-writes and checked bases. -/
+/-- The computed memory bases of a planned path: the checked bases themselves (`PathSpec.bases`,
+the cut memory's write bases, which no read of the path need reach), and the bases inside its
+outputs, conditions, definitions, record writes and checked bases (the reads' bases and those of
+the writes of the memories they read). -/
 def specBases (P : PathSpec) : List Expr :=
   let roots := P.outs ++ P.conds.map (·.1) ++ P.defs.map (·.2) ++ P.fins ++ P.bases
-  (roots.foldl (fun acc e => exprBases e acc) ([], [])).1
+  (P.bases.foldl (fun acc b => addBase b acc) (roots.foldl (fun acc e => exprBases e acc) ([], []))).1
 
 /-- The computed memory bases of a template tree's path (planned with the empty shape) and the
 words its shape names for them (`needWords` of each, each once); none where the tree has no walk. -/
@@ -618,5 +620,10 @@ def shapeWords (feats : List Feature) (code : ByteArray) (start : Nat) : List Ex
 /-- An instance's shape: the template's shape words with their offsets in the instance's
 environment. -/
 def shapeIn (ws : List Expr) (env : Env) : MemShape := ws.map fun e => (e, (e.eval env).toNat % 32)
+
+/- `MSTORE` at the handed-in word, then a `JUMPDEST`: the block's only computed base is the write's,
+which no read reaches, and its shape names that word. -/
+#guard (shapeWords [] ⟨#[0x52, 0x5b, 0x00]⟩ 0).length == 1 &&
+  (shapeWords [] ⟨#[0x52, 0x5b, 0x00]⟩ 0).any (·.beqP (.obs 0))
 
 end Dreggference.Evm.Seg
