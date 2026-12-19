@@ -136,7 +136,49 @@ theorem word_row_exact {a b c : List Nat} {w : Nat → BitVec 64} (ha : a.length
   · simp only [SumRow.product, prodsMax, ha, hb]; decide
   · simp only [SumRow.product, linsMax, hc]; decide
 
+/-! ## The zero-check's residual over `F_q` -/
+
+section Residual
+
+open Dsig.Spine.PrimeField
+
+variable {p : Nat} [PrimeModulus p]
+
+/-- A row's product side as the zero-check's tables give it over `Z/p`: `sum_k w_k A_k B_k`, each
+factor the residue of its value. -/
+def prodsQ (w : Nat → BitVec 64) : List ProdTerm → PField p
+  | [] => PField.ofNat 0
+  | t :: ts => CommRingOps.add (CommRingOps.mul (PField.ofNat t.weight)
+      (CommRingOps.mul (PField.ofNat (t.a.val w)) (PField.ofNat (t.b.val w)))) (prodsQ w ts)
+
+/-- A row's linear side over `Z/p`: `sum_j w_j C_j`. -/
+def linsQ (w : Nat → BitVec 64) : List LinTerm → PField p
+  | [] => PField.ofNat 0
+  | t :: ts => CommRingOps.add (CommRingOps.mul (PField.ofNat t.weight) (PField.ofNat (t.run.val w))) (linsQ w ts)
+
+theorem prodsQ_eq (w : Nat → BitVec 64) : ∀ ts : List ProdTerm, (prodsQ w ts : PField p) = PField.ofNat (prodsVal w ts)
+  | [] => rfl
+  | t :: ts => by rw [prodsQ, prodsQ_eq w ts, prodsVal_cons, PField.ofNat_add, PField.ofNat_mul, PField.ofNat_mul]
+
+theorem linsQ_eq (w : Nat → BitVec 64) : ∀ ts : List LinTerm, (linsQ w ts : PField p) = PField.ofNat (linsVal w ts)
+  | [] => rfl
+  | t :: ts => by rw [linsQ, linsQ_eq w ts, linsVal_cons, PField.ofNat_add, PField.ofNat_mul]
+
+/-- **A row is its zero-check residual vanishing.** The residual `sum_k w_k A_k B_k - sum_j w_j C_j`
+over `Z/p` of a row whose two sides stay below `p` is zero exactly when the row holds over the
+naturals: the zero-check's table vanishes on every row exactly when every row holds. Hypotheses:
+`hl`, `hr` closed terms for a concrete shape (`by decide`), as in `SumRow.exact_mod`. -/
+theorem residual_zero_iff {row : SumRow} {w : Nat → BitVec 64} (hl : prodsMax row.prods < p)
+    (hr : linsMax row.lins < p) :
+    CommRingOps.sub (prodsQ w row.prods : PField p) (linsQ w row.lins) = CommRingOps.zero
+      ↔ prodsVal w row.prods = linsVal w row.lins := by
+  rw [LawfulIntegralDomain.sub_eq_zero_iff, prodsQ_eq, linsQ_eq, PField.ofNat_eq_iff]
+  exact ⟨SumRow.exact_mod hl hr, fun h => by rw [h]⟩
+
+end Residual
+
 end Dsig.Spine.IntMulBitz
 
 #assert_std_axioms Dsig.Spine.IntMulBitz.SumRow.exact_mod Dsig.Spine.IntMulBitz.leafProd_npow
   Dsig.Spine.IntMulBitz.query_of_columns Dsig.Spine.IntMulBitz.q_prime Dsig.Spine.IntMulBitz.word_row_exact
+  Dsig.Spine.IntMulBitz.residual_zero_iff
