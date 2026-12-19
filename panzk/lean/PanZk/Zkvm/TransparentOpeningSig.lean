@@ -382,6 +382,7 @@ theorem ofWords_row (heap : BitVec 64 → BitVec 64 × BitVec 64) (cb w : BitVec
   apply Subtype.ext
   have hz : Dsig.BinField.GF2_64.ofNat 0 = CommRingOps.zero := rfl
   simp only [hz, List.cons.injEq, and_true]
+  refine ⟨?_, rfl⟩
   apply Dsig.BinField.GF2_64.ext
   apply Nat.eq_of_testBit_eq
   intro u
