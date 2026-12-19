@@ -1,5 +1,6 @@
 import Dsig.Spine.IntMulBitz
 import Dsig.BinField.BinExt
+import Dsig.Spine.MappedSumcheck
 
 /-!
 # `Dsig.Spine.IntMulBitzLift` — challenges of `Z / q` drawn as `GF(2^320)` elements
@@ -15,6 +16,9 @@ challenges are `d` residues then has at most `2^145 d` bad drawn elements:
   residue. On the fibre of `r` the low part is `r` or `r + q` (it is below `2^176 < 2 q`), and the
   low part with the other 144 bits determines the element (`toNat_inj`).
 * `bad_count`: at most `2^145 * B.length` of them map into a list `B` of residues.
+* `zeroCheck_flip`: so a sum-check over `Z / q` run on drawn challenges (`MappedSumcheck.scLiveM`
+  with `phiQ`) flips on at most `2^145 * degAt` of the challenges of any duplicate-free list
+  (`MappedSumcheck.sumcheck_flip_boundM` over the enumeration `enumQ` of `Z / q`).
 -/
 
 namespace Dsig.Spine.IntMulBitzLift
@@ -33,6 +37,16 @@ theorem nodup_map_of_injOn {α : Type} (f : α → Nat) :
     rw [List.nodup_cons] at hnd
     rw [List.map_cons, List.nodup_cons]
     refine ⟨fun hm => ?_, nodup_map_of_injOn f hnd.2 fun x hx y hy => hinj x (.tail _ hx) y (.tail _ hy)⟩
+    obtain ⟨b, hb, he⟩ := List.mem_map.mp hm
+    exact hnd.1 (hinj b (.tail _ hb) a List.mem_cons_self he ▸ hb)
+
+theorem nodup_map_of_injOn' {α β : Type} {f : α → β} :
+    ∀ {l : List α}, l.Nodup → (∀ x ∈ l, ∀ y ∈ l, f x = f y → x = y) → (l.map f).Nodup
+  | [], _, _ => List.nodup_nil
+  | a :: as, hnd, hinj => by
+    rw [List.nodup_cons] at hnd
+    rw [List.map_cons, List.nodup_cons]
+    refine ⟨fun hm => ?_, nodup_map_of_injOn' hnd.2 fun x hx y hy => hinj x (.tail _ hx) y (.tail _ hy)⟩
     obtain ⟨b, hb, he⟩ := List.mem_map.mp hm
     exact hnd.1 (hinj b (.tail _ hb) a List.mem_cons_self he ▸ hb)
 
@@ -184,6 +198,52 @@ theorem bad_count (S : List BinExt320) (hS : S.Nodup) :
     rw [List.length_cons, Nat.mul_succ]
     omega
 
+/-! ## Sum-checks over `Z / q` on drawn challenges -/
+
+open Dsig.Spine.PrimeField Dsig.Spine.MappedSumcheck Dsig.Piop.Twist
+
+/-- A drawn element as an element of `Z / q`. -/
+def phiQ (c : BinExt320) : PField q := PField.ofNat (low c)
+
+theorem phiQ_val (c : BinExt320) : (phiQ c).val = phi c := rfl
+
+/-- Every element of `Z / q`, once. -/
+def enumQ : List (PField q) := (List.range q).map PField.ofNat
+
+theorem enumQ_nodup : enumQ.Nodup :=
+  nodup_map_of_injOn' (List.nodup_range) fun x hx y hy he => by
+    have hx' := List.mem_range.mp hx
+    have hy' := List.mem_range.mp hy
+    have := congrArg PField.val he
+    simp only [PField.ofNat_val, Nat.mod_eq_of_lt hx', Nat.mod_eq_of_lt hy'] at this
+    exact this
+
+theorem mem_enumQ (x : PField q) : x ∈ enumQ :=
+  List.mem_map.mpr ⟨x.val, List.mem_range.mpr x.isLt, PField.ext (by rw [PField.ofNat_val, PField.val_of_lt])⟩
+
+/-- At most `2^145` per element of `B` of the drawn challenges map into `B`. -/
+theorem fib_phiQ (S : List BinExt320) (hS : S.Nodup) (B : List (PField q)) :
+    (S.filter (fun r => B.contains (phiQ r))).length ≤ 2 ^ 145 * B.length := by
+  have h := bad_count S hS (B.map PField.val)
+  rw [List.length_map] at h
+  refine Nat.le_trans (length_filter_mono' S _ _ fun r _ hr => ?_) h
+  have hm : phiQ r ∈ B := List.contains_iff_mem.mp hr
+  exact List.contains_iff_mem.mpr (List.mem_map.mpr ⟨phiQ r, hm, phiQ_val r⟩)
+
+/-- **A sum-check over `Z / q` on drawn challenges flips on at most `2^145 * degAt` of them.** -/
+theorem zeroCheck_flip (S : List BinExt320) (hS : S.Nodup) (N : Nat) (degAt : Nat → Nat)
+    (Tsum : List BinExt320 → PField q) (G : List BinExt320 → UniPoly (PField q))
+    (hG : ∀ pref r, pref.length < N → (G pref).eval (phiQ r) = Tsum (pref ++ [r]))
+    (hGz : ∀ pref, pref.length < N →
+      CommRingOps.add ((G pref).eval CommRingOps.zero) ((G pref).eval CommRingOps.one) = Tsum pref)
+    (hdeg : ∀ pref, pref.length < N → (G pref).coeffs.length ≤ degAt pref.length + 1)
+    (P : List BinExt320 → UniPoly (PField q)) (claim : PField q) (pref : List BinExt320) (hlen : pref.length < N)
+    (hdead : scLiveM P degAt phiQ Tsum claim pref = false) :
+    (S.filter (fun r => scLiveM P degAt phiQ Tsum claim (pref ++ [r]))).length ≤ 2 ^ 145 * degAt pref.length :=
+  sumcheck_flip_boundM enumQ enumQ_nodup mem_enumQ phiQ S (2 ^ 145) (fib_phiQ S hS) N degAt Tsum G hG hGz hdeg
+    P claim pref hlen hdead
+
 end Dsig.Spine.IntMulBitzLift
 
 #assert_std_axioms Dsig.Spine.IntMulBitzLift.fibre_count Dsig.Spine.IntMulBitzLift.bad_count
+  Dsig.Spine.IntMulBitzLift.zeroCheck_flip
