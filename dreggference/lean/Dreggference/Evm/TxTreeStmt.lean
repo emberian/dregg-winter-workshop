@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
-import Dreggference.Evm.CallTreeGas
+import Dreggference.Evm.CallTreeEnd
 import Dreggference.Evm.TxEnvelope
 import Dreggference.Evm.TxAuth
 
@@ -700,23 +700,24 @@ def RootEnd.OfEnd : RootEnd → FrameEnd → Prop
   | .halted, .halted => True
   | _, _ => False
 
-/-- What settlement reads of a finished root result beyond its kind, gas left and refund: its logs
-are the published ones and no account was scheduled for self-destruction. Nothing for a revert or a
-halt. (The touched-account sweep needs nothing on a fork without it: `SweepNeeds`.) -/
+/-- What settlement reads of a finished root result beyond its kind, gas left and refund that the
+call tree's statements do not yet give: its logs are the published ones. Nothing for a revert or a
+halt. (That no account was scheduled for self-destruction is a theorem, `CallTreeEnd.KeyTree.res_noSD`;
+the touched-account sweep needs nothing on a fork without it: `SweepNeeds`.) -/
 def RootEnd.Rest : RootEnd → Res → Prop
-  | .finished _ _ L, r => ∀ out s, r = .finished out s → s.substate.logs = L ∧
-      s.substate.selfDestructs.toList = []
+  | .finished _ _ L, r => ∀ out s, r = .finished out s → s.substate.logs = L
   | _, _ => True
 
 /-- **A call tree of accepted keys is the transaction's top-level frame.** For every state the
 transaction is admitted on whose target has the code, the root frame is `⟨0, context, entryState⟩`;
 if the accesses `evs` replay on the transaction's initial accessed sets (`hw`, warmth), and on each
 such state on whose entry view `evs` replay the tree's frames are linked with their gas rows and
-residual gas words, its accesses are `evs`, and a finished result has the published logs and no
-self-destruct (`hdet`), then `RootRuns` holds: the frame's run is the composed result
-(`CallTreeGas.keyTree_acc_run`), it ends as the root's published ending says (its kind, gas left
-and refund, from each frame's meter: `FrameGas.Meters`, `meter_runWith`, whose gas-word match the
-replay gives, `Tree.acc_gas`), and a finished run leaves the view `evs` replays to.
+residual gas words, its accesses are `evs`, and a finished result has the published logs (`hdet`),
+then `RootRuns` holds: the frame's run is the composed result (`CallTreeGas.keyTree_acc_run`), it
+ends as the root's published ending says (its kind, gas left and refund, from each frame's meter:
+`FrameGas.Meters`, `meter_runWith`, whose gas-word match the replay gives, `Tree.acc_gas`), a
+finished run leaves the view `evs` replays to, and it schedules no self-destruct
+(`CallTreeEnd.KeyTree.res_noSD`: the linked frames are metered and create nothing).
 
 Who discharges the hypotheses: `hp`, `hts`, the fork (EIP-2929 access, one gas dimension, no
 touched-account sweep: every fork from Paris on); `hacc`, the verification of each frame's proof
@@ -734,8 +735,8 @@ pre-state; the theorem that discharges it on every such state is not built. What
 the frames' accesses and links described by their published words alone (gas control on the gauge,
 children by call index, a child's context from its caller's call record, the callees' account words
 from the table), so that `KeyTree.acc` and `KeyTree.Linked` are the same on every state on which
-the accesses replay; and `RootEnd.Rest` from the frames' published logs and their metered trees (no
-`SELFDESTRUCT` runs). -/
+the accesses replay; and `RootEnd.Rest`, the logs, as a function of the frames' published words
+(each frame's `LOG` nodes in its environment, a successful child's logs after its own). -/
 theorem keyTree_rootRuns {block : BlockContext} {tx : Jaune.Transaction} {t : Address} {code : ByteArray}
     {A : Transaction.Admitted → Prop} {evs : List Acc} {o : RootEnd} (hp : Priced block.rules)
     (hts : block.rules.settlement.touchedSweep = false)
@@ -763,7 +764,8 @@ theorem keyTree_rootRuns {block : BlockContext} {tx : Jaune.Transaction} {t : Ad
     | finished gl' rf' =>
       obtain ⟨rfl, hrf⟩ := hend
       obtain ⟨out, s, rfl, hgl, hrf'⟩ := hfe
-      obtain ⟨hL, hsd⟩ := hok out s rfl
+      have hL := hok out s rfl
+      have hsd := toList_nil_of_noSD (KeyTree.res_noSD T _ _ hp hl hr (noSD_empty rfl) out s rfl)
       cases hf : Frame.run ⟨0, context block st a tx t, entryState block st a tx t⟩ with
       | error _ => rw [hf] at hrun; cases hrun
       | ok x =>
