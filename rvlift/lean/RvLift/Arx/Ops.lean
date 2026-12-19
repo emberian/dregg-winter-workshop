@@ -301,13 +301,13 @@ theorem add_res {x y : Sym} {p : B × Sym} (h : b.add x y = some p) (hx : x.Ok (
       exact Res.emit hl _ _ _ (by simp [evalOp, Sym.val]) (mask_ones _)
 
 theorem getD_push (op : AOp) :
-    (B.vals inp ⟨b.nin, b.ops.push op⟩).getD (b.nin + b.ops.size) 0 = evalOp (b.vals inp) op := by
+    (B.vals inp ⟨b.nin, b.ops.push op, b.memo⟩).getD (b.nin + b.ops.size) 0 = evalOp (b.vals inp) op := by
   have := B.push_vals inp b op
   simp only [B.push] at this
   rw [this, ← B.vals_length hl]; simp
 
 theorem getD_push_lt (op : AOp) {j : Nat} (h : j < (b.vals inp).length) :
-    (B.vals inp ⟨b.nin, b.ops.push op⟩).getD j 0 = (b.vals inp).getD j 0 := by
+    (B.vals inp ⟨b.nin, b.ops.push op, b.memo⟩).getD j 0 = (b.vals inp).getD j 0 := by
   have := B.push_vals inp b op
   simp only [B.push] at this
   rw [this]; exact getD_append_lt h
@@ -322,6 +322,74 @@ theorem push_get_lt (op : AOp) {j : Nat} (h : j < (b.vals inp).length) :
 
 theorem push_len (op : AOp) : ((b.push op).1.vals inp).length = (b.vals inp).length + 1 := by
   rw [B.push_vals]; simp
+
+/-! ### An op already written -/
+
+omit hl in
+/-- The register of the `k`-th op holds that op's value over all the registers, when the op reads
+only registers before its own. -/
+theorem evalOps_getD_of_get {vs : List Word} {ops : List AOp} {k : Nat} {op : AOp}
+    (hk : ops[k]? = some op) (hw : op.WF (vs.length + k)) :
+    vs.length + k < (evalOps vs ops).length ∧
+      (evalOps vs ops).getD (vs.length + k) 0 = evalOp (evalOps vs ops) op := by
+  obtain ⟨hlt, he⟩ := List.getElem?_eq_some_iff.1 hk
+  have hs : ops = ops.take k ++ op :: ops.drop (k + 1) := by
+    conv => lhs; rw [← List.take_append_drop k ops, List.drop_eq_getElem_cons hlt, he]
+  have hP : (evalOps vs (ops.take k)).length = vs.length + k := by
+    rw [evalOps_length, List.length_take, Nat.min_eq_left (Nat.le_of_lt hlt)]
+  obtain ⟨t, ht, -⟩ := evalOps_prefix (ops.drop (k + 1))
+    (evalOps vs (ops.take k) ++ [evalOp (evalOps vs (ops.take k)) op])
+  have hv : evalOps vs ops = evalOps vs (ops.take k) ++ (evalOp (evalOps vs (ops.take k)) op :: t) := by
+    rw [congrArg (evalOps vs) hs, evalOps_append]; simp only [evalOps]; rw [ht]; simp
+  rw [hv]
+  refine ⟨by simp only [List.length_append, List.length_cons]; omega, ?_⟩
+  rw [← hP, evalOp_append (hP ▸ hw)]
+  simp
+
+/-- `B.holds`: the register holds the op's value. -/
+theorem B.holds_get {r : Nat} {op : AOp} (h : b.holds r op = true) :
+    r < (b.vals inp).length ∧ (b.vals inp).getD r 0 = evalOp (b.vals inp) op := by
+  simp only [B.holds, Bool.and_eq_true, decide_eq_true_eq] at h
+  obtain ⟨⟨hr, hk⟩, hw⟩ := h
+  have hk' : b.ops.toList[r - b.nin]? = some op := by rw [Array.getElem?_toList]; exact hk
+  have e : inp.length + (r - b.nin) = r := by omega
+  have := evalOps_getD_of_get (vs := inp) hk' (by rw [e]; exact hw)
+  rw [e] at this
+  exact this
+
+omit hl in
+theorem B.find_holds {op : AOp} {r : Nat} (h : b.find op = some r) : b.holds r op = true := by
+  unfold B.find at h
+  cases hm : b.memo[op]? with
+  | none => rw [hm] at h; simp at h
+  | some r' =>
+    rw [hm] at h
+    simp only [Option.filter] at h
+    split at h
+    · rename_i hh; cases h; exact hh
+    · simp at h
+
+omit hl in
+theorem B.note_vals (op : AOp) (r : Nat) : (b.note op r).vals inp = b.vals inp := rfl
+
+omit hl in
+theorem B.note_ext (op : AOp) (r : Nat) : b.Ext (b.note op r) := ⟨rfl, [], by simp [B.note]⟩
+
+omit hl in
+theorem B.note_nin (op : AOp) (r : Nat) : (b.note op r).nin = b.nin := rfl
+
+/-- `B.share`: the register holds `op`'s value over the registers before it. -/
+theorem share_res (op : AOp) :
+    b.Ext (b.share op).1 ∧ (b.share op).2 < ((b.share op).1.vals inp).length ∧
+      ((b.share op).1.vals inp).getD (b.share op).2 0 = evalOp (b.vals inp) op := by
+  unfold B.share
+  split
+  · rename_i r hr
+    obtain ⟨l, v⟩ := B.holds_get hl (B.find_holds hr)
+    exact ⟨B.Ext.refl _, l, v⟩
+  · refine ⟨(B.push_ext _ _).trans (B.note_ext _ _), ?_, ?_⟩
+    · rw [B.note_vals, push_len hl, B.push_idx hl]; omega
+    · rw [B.note_vals, push_get hl]
 
 theorem asReg_res {x : Sym} {b' : B} {i : Nat} (h : b.asReg x = some (b', i)) (hx : x.Ok (b.vals inp)) :
     b.Ext b' ∧ i < (b'.vals inp).length ∧ (b'.vals inp).getD i 0 = x.val s0 (b.vals inp) := by
