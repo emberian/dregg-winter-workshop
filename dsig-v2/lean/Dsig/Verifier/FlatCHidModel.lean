@@ -1,5 +1,5 @@
 import Dsig.Verifier.FlatCHid
-import Dsig.Verifier.FlatCModel
+import Dsig.Verifier.FlatCBind
 import Dsig.Verifier.SealCModel
 
 /-! # The flat verifier in the hiding mode reduces to the clear run
@@ -28,6 +28,8 @@ proves as a word claim.
 * `verify_hid_spec`: the two together: acceptance and the fold's word claim give the clear run's
   acceptance, except on that event of `λ`.
 
+* `verify_hid_absorbs`: the hiding run's log absorbs whatever the caller lays in the binding words,
+  at its offset (`FlatCModel.bindLog_slice`).
 * `se_check`, `products_bind`: each run's product check, evaluated under the bank, is its run at
   `SealCModel`; so with acceptance and every query zero, each run's padded product wire is the
   product of its factors, or that run's `e` is the one value `SealCModel.check_binds` names.
@@ -848,7 +850,77 @@ theorem products_bind (hw : FlatC.wordsOk (HTk E) = true) (h2 : E.w 0 = 2)
 
 end products
 
+/-! ## The hiding run's transcript absorbs the binding -/
+
+section hidlog
+
+variable (E : HFlatEnv F) (b : Nat → F)
+
+theorem fold_hruns_log (rs : List (HRunRes F)) (t : HFlatSt F) :
+    (rs.foldl (fun t rr => hrunApply rr t) t).log = t.log ++ rs.flatMap (·.log) := by
+  induction rs generalizing t with
+  | nil => simp
+  | cons rr rs ih =>
+    simp only [List.foldl_cons, List.flatMap_cons]
+    rw [ih]
+    simp only [hrunApply, List.append_assoc]
+
+theorem hfinish_log (t : HFlatSt F) : ∃ rest, (hfinish E t).log = t.log ++ rest := by
+  simp only [hfinish, FlatC.Ops.align, FlatC.Ops.fold, hbatchSt]
+  split
+  · exact ⟨(hbatchRun E t.claims).log ++ (foldOf E (t.qs ++ (hbatchRun E t.claims).st.qs)).log,
+      by simp only [List.append_assoc]⟩
+  · exact ⟨_, rfl⟩
+
+theorem finish_same_log (t u : HFlatSt F) (h : Same t u) : (hfinish E t).log = (hfinish E u).log := by
+  obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9⟩ := h
+  simp only [hfinish, FlatC.Ops.align, FlatC.Ops.fold, hbatchSt, h1, h2, h5, h6]
+  split <;> rfl
+
+/-- **The hiding run's log starts with the binding words absorbed** (the same words as the clear
+environment's `bindLog`: the binding depends on the flat words alone). -/
+theorem verify_hid_log_bind (hw : FlatC.wordsOk (HTk E) = true) (h2 : E.w 0 = 2) :
+    ∃ rest, (FlatC.verify (T := HTk E) HFlatSt.init).log = FlatCModel.bindLog (E.clear b) ++ rest := by
+  have hr : FlatC.verify (T := HTk E) HFlatSt.init =
+      FlatC.Ops.align (T := HTk E) (FlatC.finish (T := HTk E) (E.w 0) (3 + E.w 1 + E.w 2)
+        (FlatC.runsFrom (T := HTk E) (3 + E.w 1) (E.w 2) 0
+          (FlatC.absorbFrom (T := HTk E) 3 (E.w 1) 0 HFlatSt.init))) := by
+    simp only [FlatC.verify, hw, Bool.not_true, Bool.false_eq_true, ↓reduceIte, FlatC.rd]
+    rfl
+  have hf : ∀ t : HFlatSt F, FlatC.Ops.align (T := HTk E) (FlatC.finish (T := HTk E) (E.w 0)
+      (3 + E.w 1 + E.w 2) t) = hfinish E t := by
+    intro t
+    have hb1 : (E.w 0 == 1) = false := by rw [h2]; decide
+    have hb2 : (E.w 0 == 2) = true := by rw [h2]; decide
+    simp only [FlatC.finish, hb1, hb2, Bool.false_eq_true, ↓reduceIte, hfinish]
+    rfl
+  rw [hr, hf, absorbFrom_eq]
+  let A : HFlatSt F := { (HFlatSt.init : HFlatSt F) with
+    log := HFlatSt.init.log ++ ((idx 0 (E.w 1)).map fun j => .absorb (E.w (3 + j))) }
+  have hs := runsFrom_same E (3 + E.w 1) (E.w 2) 0 A A (same_refl A)
+  rw [finish_same_log E _ _ hs]
+  obtain ⟨rest, hrest⟩ := hfinish_log E
+    ((idx 0 (E.w 2)).foldl (fun t k => hrunApply (hrunRes E (E.w (3 + E.w 1 + k)) k) t) A)
+  rw [hrest]
+  have hfl := fold_hruns_log ((idx 0 (E.w 2)).map fun k => hrunRes E (E.w (3 + E.w 1 + k)) k) A
+  rw [List.foldl_map] at hfl
+  rw [hfl]
+  exact ⟨_, by simp only [A, HFlatSt.init, List.nil_append, List.append_assoc]; rfl⟩
+
+/-- **The hiding verifier's transcript absorbs what the caller lays in the binding**: as
+`FlatCModel.verify_absorbs`, for the hiding sequence. `h` is the caller's layout of the binding
+words (`zk::uniform_statement_words`), a condition on the flat words alone. -/
+theorem verify_hid_absorbs (hw : FlatC.wordsOk (HTk E) = true) (h2 : E.w 0 = 2) (o : Nat) (ws : List UInt64)
+    (h : FlatCModel.StmtAt (E.clear b) o ws) :
+    ∃ pre post : List (TOp F),
+      (FlatC.verify (T := HTk E) HFlatSt.init).log = pre ++ ws.map TOp.absorb ++ post ∧ pre.length = o := by
+  obtain ⟨rest, hr⟩ := verify_hid_log_bind E b hw h2
+  obtain ⟨pre, post, he, hp⟩ := FlatCModel.bindLog_slice (E.clear b) o ws h
+  exact ⟨pre, post ++ rest, by rw [hr, he]; simp only [List.append_assoc], hp⟩
+
+end hidlog
+
 #assert_std_axioms hrun_clear run_rel runs_rel_list verify_hid_eq verify_hid_clear foldOf_zero verify_hid_spec
-  se_check products_bind
+  se_check products_bind verify_hid_log_bind verify_hid_absorbs
 
 end Dsig.Verifier.FlatCHidModel
