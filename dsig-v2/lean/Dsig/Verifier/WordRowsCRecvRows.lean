@@ -15,11 +15,11 @@ with the lane variables in word 7 (`tinyLanes`), rows with forms of at most 8 te
 
 | lanes | steps | products | sums | asserted | rows | check rows | events (recv / draw) |
 |---|---|---|---|---|---|---|---|
-| `0` | 982 | 589 | 284 | 2 | 603 | 2 | 54 / 31 |
-| `1` | 1,010 | 602 | 293 | 2 | 616 | 2 | 57 / 33 |
+| `0` | 970 | 577 | 284 | 2 | 591 | 2 | 54 / 31 |
+| `1` | 998 | 590 | 293 | 2 | 604 | 2 | 57 / 33 |
 
-The step weight alone is 403 products, the constant offset 33 and the row weight 18
-(`WordRowsCRows`); the rest are the rounds and the two checks.
+`tiny` has no linear rows, so these are the product rows' step weight (403 products) and constant
+offset (33; `WordRowsCRows`), the rounds and the two checks.
 -/
 
 namespace Dsig.Verifier.WordRowsCRecvRows
@@ -92,18 +92,18 @@ theorem receiveRows_ok {F : Type} [Field F] {d : Decode F} {seg : Seg} (ps : Lis
 
 /-! ## Cost on `tiny` -/
 
-/-- `tiny`'s words (`WordRowsCRows.tinyWords`) with the lane variables `L` in word 7, every
-    offset after it moved by one. -/
+/-- `tiny`'s words (`WordRowsCRows.tinyWords`) with the lane variables `L` in word 7 and no linear
+    rows (word 8 is `0`), every offset after them moved by two. -/
 def tinyLanes (L : UInt64) : List UInt64 :=
-  [10, 4, 1, 1, 8, 12, 27, L, 0, 2, 5, 257, 1, 16, 19, 23, 5, 0, 0, 0, 1, 1, 2, 1, 0, 2, 3,
-    3, 7, 2, 32, 38, 1, 0, 0, 0, 4, 2, 2, 42, 48, 51, 0, 1, 0, 0, 0, 0, 0, 1, 3,
+  [10, 4, 1, 1, 9, 13, 28, L, 0, 0, 2, 5, 257, 1, 17, 20, 24, 5, 0, 0, 0, 1, 1, 2, 1, 0, 2, 3,
+    3, 7, 2, 33, 39, 1, 0, 0, 0, 4, 2, 2, 43, 49, 52, 0, 1, 0, 0, 0, 0, 0, 1, 3,
     0, 1, 2, 0, 0, 0, 1, 2, 1]
 
 def tinyLW (L : UInt64) (i : UInt64) : UInt64 := (tinyLanes L).getD i.toNat 0
 
 #guard wordsOk (TreeOf (tinyLW 0)) && wordsOk (TreeOf (tinyLW 1))
 #guard rowVarsOf (TreeOf (tinyLW 1)) == 4 && wordVarsOf (TreeOf (tinyLW 1)) == 4 && lanesOf (TreeOf (tinyLW 1)) == 1
-#guard recvOk (TreeOf (tinyLW 0)) && recvOk (TreeOf (tinyLW 1))
+#guard recvOk (TreeOf (tinyLW 0)) && recvOk (TreeOf (tinyLW 1)) && linOf (TreeOf (tinyLW 1)) == 0
 /- The relocated words carry the same system: the step weight records as `tiny`'s. -/
 #guard counts (WordRowsCRecord.recordWeight (tinyLW 1) 4 4).1 == (576, 403, 150)
 
@@ -127,7 +127,7 @@ def recvCost (L : UInt64) : (Nat × Nat) × (Nat × Nat × Nat) × Nat × Nat ×
     (ev.countP fun e => match e with | .recv .. => true | _ => false,
      ev.countP fun e => match e with | .draw _ => true | _ => false))
 
-#guard recvCost 0 == ((2, 1), (982, 589, 284), 603, 2, (54, 31))
-#guard recvCost 1 == ((2, 1), (1010, 602, 293), 616, 2, (57, 33))
+#guard recvCost 0 == ((2, 1), (970, 577, 284), 591, 2, (54, 31))
+#guard recvCost 1 == ((2, 1), (998, 590, 293), 604, 2, (57, 33))
 
 end Dsig.Verifier.WordRowsCRecvRows

@@ -11,8 +11,9 @@ receiver's included, carries its run (`receive_hom`), as `ClaimBatchCRecv.receiv
   `node`, and agrees on the one value the receiver inverts (`invArg`, a constant of the field:
   the recording instance reads it as a constant, `WordRowsCRecvRecord`).
 * `focusHom_lift`: a `Hom` of the run's operations is one of the operations at a focused point
-  (`WordRowsC.instFocus`), so `weightAt_hom`, `constAt_hom` and `rowDotAt_hom` carry the
-  weights the receiver evaluates there.
+  (`WordRowsC.instFocus`), and `shiftHom_lift` one of the operations over the words from an offset
+  on (`WordRowsC.instShifted`, the linear rows' statement), so `weightAt_hom` and `constAt_hom`
+  carry the weights the receiver evaluates there.
 * `receive_hom`: the receiver. Its first check `recvOk` reads only the statement's words; the
   theorem takes that the two instances agree on it (`hrecv`), which for two instances whose
   `word` is the same function holds by `rfl`. -/
@@ -124,6 +125,30 @@ theorem focusHom_lift :
 
 end focus
 
+section shifted
+
+variable {H₁ T₁ H₂ T₂ : Type} [Ops H₁ T₁] [Ops H₂ T₂] {φ : H₁ → H₂} {ψ : T₁ → T₂} (hφ : Hom φ ψ) (b : UInt64)
+include hφ
+
+/-- A `Hom` is one of the operations over the words from `b` on (`WordRowsC.instShifted`). -/
+theorem shiftHom_lift :
+    Hom (H₁ := Shifted H₁ b) (T₁ := T₁) (H₂ := Shifted H₂ b) (T₂ := T₂) φ ψ where
+  mul a c := hφ.mul (H₁ := H₁) (H₂ := H₂) a c
+  add a c := hφ.add (H₁ := H₁) (H₂ := H₂) a c
+  zero := hφ.zero
+  one := hφ.one
+  coord i := hφ.coord i
+  eq c n i := hφ.eq c n i
+  word i := hφ.word (b + i)
+  push t h := hφ.push t h
+  get t i := hφ.get t i
+  len t := hφ.len t
+  isZero h := hφ.isZero h
+  addEqMul a h c n i := hφ.addEqMul a h c n i
+  strideSum t zb K wb n base stride count := hφ.strideSum t zb K wb n base stride count
+
+end shifted
+
 section hom
 
 variable {H₁ T₁ H₂ T₂ : Type} [RecvOps H₁ T₁] [RecvOps H₂ T₂] {φ : H₁ → H₂} {ψ : T₁ → T₂} (hφ : RHom φ ψ)
@@ -194,12 +219,21 @@ theorem receive_hom (hrecv : recvOk H₁ = recvOk H₂) (t : T₁) :
   have hrv : rowVarsOf H₁ = rowVarsOf H₂ := WordRowsCRecord.rowVarsOf_hom hφ.toHom
   have hwv : wordVarsOf H₁ = wordVarsOf H₂ := by unfold wordVarsOf; rw [WordRowsCRecord.rd_hom hφ.toHom]
   have hl : lanesOf H₁ = lanesOf H₂ := WordRowsCRecord.rd_hom hφ.toHom 7
-  extract_lets rv wv n N t1 a t2 fB t3 fa fb fc t4 γ t5 row t6 t7 t8 t9 vB t10 v t11 t12
-    rv' wv' n' N' t1' a' t2' fB' t3' fa' fb' fc' t4' γ' t5' row' t6' t7' t8' t9' vB' t10' v' t11' t12'
+  have hb : linOf H₁ = linOf H₂ := WordRowsCRecord.rd_hom hφ.toHom 8
+  have hnL : linVars H₁ = linVars H₂ := by
+    unfold linVars
+    rw [← hb, WordRowsCRecord.rowVarsOf_hom (shiftHom_lift hφ.toHom (linOf H₁))]
+  extract_lets rv wv n N b nL t1 a t2 fB t3 fa fb fc t4 G t5 γ γ3 t6 t7 cP t7L t8 t9 vB t10 v ρB t11 wP t11L t12
+    rv' wv' n' N' b' nL' t1' a' t2' fB' t3' fa' fb' fc' t4' G' t5' γ' γ3' t6' t7' cP' t7L' t8' t9' vB' t10' v' ρB' t11'
+    wP' t11L' t12'
   have erv : rv = rv' := hrv
   have ewv : wv = wv' := hwv
+  have eb : b = b' := hb
+  have enL : nL = nL' := hnL
   have en : n = n' := by simp only [n, n', erv]
   have eN : N = N' := by simp only [N, N', en, hl]
+  have eG : G = G' := by simp only [G, G', eN, enL]
+  have eρB : ρB = ρB' := by simp only [ρB, ρB', eG]
   have h1 : ψ t1 = t1' := by
     simp only [t1, t1', hφ.push, drawN_hom hφ, eN, WordRowsCRecord.zero_hom hφ.toHom]
   have ha : φ a = a' := hφ.node 2
@@ -212,37 +246,47 @@ theorem receive_hom (hrecv : recvOk H₁ = recvOk H₂) (t : T₁) :
   have hfa : φ fa = fa' := by simp only [fa, fa', hφ.get, h3, hfB]
   have hfb : φ fb = fb' := by simp only [fb, fb', hφ.get, h3, hfB]
   have hfc : φ fc = fc' := by simp only [fc, fc', hφ.get, h3, hfB]
-  have h4 : ψ t4 = t4' := by simp only [t4, t4', hφ.draw, h3]
-  have hγ : φ γ = γ' := by simp only [γ, γ', WordRowsCRecord.top_hom hφ.toHom, h4]
-  have h5 : ψ t5 = t5' := by
-    simp only [t5, t5']
-    rw [WordRowsCRecord.rowDotAt_hom (focusHom_lift hφ.toHom 6 rv (N + 6) (2 * rv) 0 0), h4, erv, eN]
-  have hrow : φ row = row' := by
-    simp only [row, row']
-    rw [WordRowsCRecord.top_hom hφ.toHom, h5]
+  have h4 : ψ t4 = t4' := by simp only [t4, t4', drawN_hom hφ, h3, enL]
+  have h5 : ψ t5 = t5' := by simp only [t5, t5', hφ.draw, h4]
+  have hγ : φ γ = γ' := by simp only [γ, γ', WordRowsCRecord.top_hom hφ.toHom, h5]
+  have hγ3 : φ γ3 = γ3' := by simp only [γ3, γ3', hφ.mul, hγ]
   have h6 : ψ t6 = t6' := by
     simp only [t6, t6', hφ.assertZero, h5, hφ.add, hφ.mul, hφ.get, hfB, hfa, hfb, hfc, eqJ_hom hφ, eqRun_hom hφ,
-      hrow, eN, en, hl]
+      eN, en, hl, erv]
   have h7 : ψ t7 = t7' := by
     simp only [t7, t7']
-    rw [WordRowsCRecord.constAt_hom (focusHom_lift hφ.toHom N n N n (2 * N) 3), h6, erv, eN, en]
+    rw [WordRowsCRecord.constAt_hom (focusHom_lift hφ.toHom N n N n G 3), h6, erv, eN, en, eG]
+  have hcP : φ cP = cP' := by simp only [cP, cP', WordRowsCRecord.top_hom hφ.toHom, h7]
+  have h7L : ψ t7L = t7L' := by
+    simp only [t7L, t7L', ← eb]
+    split
+    · rw [hφ.push, h7, WordRowsCRecord.zero_hom hφ.toHom]
+    · rw [WordRowsCRecord.constAt_hom (shiftHom_lift (focusHom_lift hφ.toHom (2 * N) nL (2 * N) nL G 3) b),
+        h7, eN, enL, eG, eb]
   have h8 : ψ t8 = t8' := by
-    simp only [t8, t8', hφ.push, hφ.add, hφ.mul, hfa, hfb, hfc, hγ, WordRowsCRecord.top_hom hφ.toHom, h7]
+    simp only [t8, t8', hφ.push, hφ.add, hφ.mul, hfa, hfb, hfc, hγ, hγ3, hcP, WordRowsCRecord.top_hom hφ.toHom, h7L]
   have h9 : ψ t9 = t9' := by simp only [t9, t9', quadRounds_hom hφ, h8, ewv]
   have hvB : vB = vB' := by simp only [vB, vB', ← h9, hφ.len]
   have h10 : ψ t10 = t10' := by simp only [t10, t10', hφ.recv, h9]
   have hv : φ v = v' := by simp only [v, v', hφ.get, h10, hvB]
   have h11 : ψ t11 = t11' := by
     simp only [t11, t11']
-    rw [WordRowsCRecord.weightAt_hom (focusHom_lift hφ.toHom N n (2 * N + 1) (n + 6 + wv) (2 * N) 3), h10, erv,
-      ewv, eN, en]
+    rw [WordRowsCRecord.weightAt_hom (focusHom_lift hφ.toHom N n ρB (n + 6 + wv) G 3), h10, erv,
+      ewv, eN, en, eρB, eG]
+  have hwP : φ wP = wP' := by simp only [wP, wP', WordRowsCRecord.top_hom hφ.toHom, h11]
+  have h11L : ψ t11L = t11L' := by
+    simp only [t11L, t11L', ← eb]
+    split
+    · rw [hφ.push, h11, WordRowsCRecord.zero_hom hφ.toHom]
+    · rw [WordRowsCRecord.weightAt_hom (shiftHom_lift (focusHom_lift hφ.toHom (2 * N) nL ρB (nL + 6 + wv)
+        G 3) b), h11, eN, enL, eρB, ewv, eG, eb]
   have h12 : ψ t12 = t12' := by
-    simp only [t12, t12', hφ.assertZero, h11, ← hφ.len, apply_ite φ, hφ.add, hφ.mul, hφ.get, hvB, hv,
+    simp only [t12, t12', hφ.assertZero, h11L, ← hφ.len, apply_ite φ, hφ.add, hφ.mul, hφ.get, hvB, hv, hwP, hγ3,
       WordRowsCRecord.top_hom hφ.toHom, WordRowsCRecord.one_hom hφ.toHom]
   rw [hφ.push, h12, hv]
 
 end hom
 
-#assert_std_axioms focusHom_lift receive_hom
+#assert_std_axioms focusHom_lift shiftHom_lift receive_hom
 
 end Dsig.Verifier.WordRowsCRecv

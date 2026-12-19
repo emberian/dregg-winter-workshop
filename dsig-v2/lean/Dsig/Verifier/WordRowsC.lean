@@ -28,6 +28,7 @@ recording instance (measured in `WordRowsCRows`' last section), so no count is c
 | 3 | `nB`: the blocks |
 | 4, 5, 6 | the offsets of the shifts, the flat rows' table and the block records |
 | 7 | `lanes`: the lane variables of the receiver (`0` for `WordAndCo`; `SimdWordAndCo`'s `lane_vars`) |
+| 8 | where the linear rows' statement starts, `0` when there is none: a second system over the same words, laid out as this one with its offsets its own (`Shifted`) |
 
 * shifts: `nOps` packed `ShiftOp`s; a term names its shift by its index here.
 * the flat rows' table at `a`: `[n, oC, oO, oT]`, then side `s` of row `i` has the constant
@@ -627,8 +628,9 @@ end ops
 system in one segment, word `7`) run it in both modes. The header is the caller's: it absorbs
 the system's digest (or nothing, for a system the statement already binds), for the lanes their
 count, and the segment's index. That those absorbed bytes and the words evaluated here are one system is a
-precondition of the Rust caller, as for `WiringC.receive`; the words are `word_rows_lean::words`
-of the system the digest names.
+precondition of the Rust caller, as for `WiringC.receive`; the words are `word_rows_lean::words_lin`
+of the system the digest names, split by `WordSystem::split_linear` (`WordRowsSplit.splitLin`,
+which loses no false row): the product rows' words, then, when there are any, the linear rows'.
 
 With `n = 6 + rv` (`rv` the row variables, `wv` the word variables, `lv` the lane variables) and
 `N = n + lv`, it
@@ -638,23 +640,31 @@ With `n = 6 + rv` (`rv` the row variables, `wv` the word variables, `lv` the lan
   values at the nodes `0, a, a + 1` with `a = node 2`; the value at `1` is the claim less the value
   at `0`, `sumcheck::decode_round_evals`), the next claim the interpolant at the round's challenge
   (`cubicNext`); the challenges are `r = (r_j, r_i, r_l)`;
-* receives the finals `A B C` (message `1`) and draws `γ`;
-* checks `f_outer + (A B + C) · eq(τ_j, r_j) · rowDot(τ_i, r_i) · eq(τ_l, r_l) = 0`, the row
-  weight `rowDotAt` at `τ_i ‖ r_i` (`Focus`), `eq(x, y) = Π (1 + x + y)` in characteristic two
-  (`eqJ`, `eqRun`);
-* from the target `A + γ B + γ² C + C(r)`, the constant offset `constAt` at `r` and the sides
-  `1, γ, γ²`, runs `6 + wv` rounds of degree two (message `2`, each `[c0, c2]`, `roundNext`), whose
-  challenges are `ρ = (ρ_j, ρ_w)`;
-* receives the segment's value `v` (message `3`) and checks `f_inner + v · W(r, ρ) = 0`, the step
-  weight `weightAt` at `r ‖ ρ` and the sides `1, γ, γ²`; a scratch list of `2 ^ 58` entries or
-  more after the step weight (whose strided sums stop there, `blockRefs`) fails the evaluation.
+* receives the finals `A B C` (message `1`);
+* draws the linear rows' point `τ'`, `nL = 6 + rv'` coordinates over their row variables `rv'`
+  (none without a linear statement, `linVars`), then `γ`;
+* checks `f_outer + (A B + C) · eq(τ_j, r_j) · eq(τ_i, r_i) · eq(τ_l, r_l) = 0`, every row of the
+  row space weighed (a row no item places has zero sides), `eq(x, y) = Π (1 + x + y)` in
+  characteristic two (`eqJ`, `eqRun`);
+* from the target `A + γ B + γ² C + C(r) + γ³ C'(τ')`, the constant offsets `constAt` of the
+  product rows at `r` and of the linear rows at `τ'` (the linear statement read through `Shifted`,
+  its point through `Focus`), the sides `1, γ, γ²`, runs `6 + wv` rounds of degree two (message
+  `2`, each `[c0, c2]`, `roundNext`), whose challenges are `ρ = (ρ_j, ρ_w)`;
+* receives the segment's value `v` (message `3`) and checks
+  `f_inner + v · (W(r, ρ) + γ³ W'(τ', ρ)) = 0`, the step weights `weightAt` of both statements at
+  the sides `1, γ, γ²`; a scratch list of `2 ^ 58` entries or more after them (whose strided sums
+  stop there, `blockRefs`) fails the evaluation.
+
+A linear row says `C = 0` (its `A` or `B` side is zero, so its product is): its `C` side's
+multilinear extension at the random point `τ'`, with the lanes folded at `r_l`, must be zero, so
+the linear rows cost no outer round and the zero-check runs over the product rows alone.
 
 It ends by pushing `v`; the segment's claim is `(ρ ‖ r_l, v)`: the lanes are folded at the outer
-point (`Σ_l eq(r_l, l) = 1`, so the inner rounds and both weights are those of one lane). The
+point (`Σ_l eq(r_l, l) = 1`, so the inner rounds and the weights are those of one lane). The
 point is the challenges in the order drawn: `τ` (coordinates `0 .. N`), `r` (`N .. 2 N`, its lane
-part from `N + n`), `γ` (`2 N`), `ρ` (from `2 N + 1`).
-Words the evaluator refuses (`wordsOk`), rows that cannot be placed, more than 63 row variables
-or more than 64 lane variables fail the evaluation at once. -/
+part from `N + n`), `τ'` (`2 N .. 2 N + nL`), `γ` (`2 N + nL`), `ρ` (from `2 N + nL + 1`).
+Words the evaluator refuses (`wordsOk`, `linOk`), rows that cannot be placed, more than 63 row
+variables or more than 64 lane variables fail the evaluation at once. -/
 
 @[extern "wr_recv", never_extract] opaque cRecv : UInt64 → UInt64 → UInt64 → UInt64 → UInt64
 @[extern "wr_draw", never_extract] opaque cDraw : UInt64 → UInt64 → UInt64
@@ -764,6 +774,32 @@ instance instFocus (a1 n1 a2 n2 g ns : UInt64) : Ops (Focus H a1 n1 a2 n2 g ns) 
 
 end focus
 
+/-- The statement read from word `b` on: word `i` is word `b + i`. The linear rows' statement
+(word `8`) is a word system in the same layout from there, its offsets its own. -/
+def Shifted (H : Type) (_b : UInt64) : Type := H
+
+section shifted
+
+variable {H T : Type} [Ops H T]
+
+/-- The operations of `H` with every word read `b` further on. -/
+instance instShifted (b : UInt64) : Ops (Shifted H b) T where
+  mul a c := (Ops.mul (H := H) a c : H)
+  add a c := (Ops.add (H := H) a c : H)
+  zero := (Ops.zero : H)
+  one := (Ops.one : H)
+  coord i := (Ops.coord i : H)
+  eq c n i := (Ops.eq c n i : H)
+  word i := Ops.word H (b + i)
+  push t h := Ops.push (H := H) t h
+  get t i := (Ops.get (H := H) t i : H)
+  len t := Ops.len (H := H) t
+  isZero h := Ops.isZero (H := H) h
+  addEqMul a h c n i := (Ops.addEqMul a h c n i : H)
+  strideSum t zb K wb n base stride count := Ops.strideSum (H := H) t zb K wb n base stride count
+
+end shifted
+
 section recv
 
 variable {H T : Type} [RecvOps H T]
@@ -827,10 +863,27 @@ characteristic two. -/
 /-- The lane variables (word `7`). -/
 @[inline] def lanesOf (H : Type) {T : Type} [Ops H T] : UInt64 := rd H 7
 
+/-- Where the linear rows' statement starts (word `8`); `0` when there is none. -/
+@[inline] def linOf (H : Type) {T : Type} [Ops H T] : UInt64 := rd H 8
+
+/-- The linear rows' variables: six bit variables and their row variables, `0` with no linear
+statement. -/
+@[inline] def linVars (H : Type) {T : Type} [Ops H T] : UInt64 :=
+  if linOf H == 0 then 0 else 6 + rowVarsOf (Shifted H (linOf H))
+
+/-- The linear rows' statement, when there is one, is a word system the receiver evaluates
+exactly over the same words: `wordsOk`, placed rows of at most 63 variables, the word variables of
+the product rows'. -/
+@[inline] def linOk (H : Type) {T : Type} [Ops H T] : Bool :=
+  linOf H == 0 ||
+    (wordsOk (Shifted H (linOf H)) && rowVarsOf (Shifted H (linOf H)) < 64 &&
+      wordVarsOf (Shifted H (linOf H)) == wordVarsOf H)
+
 /-- The words and rows are ones the receiver evaluates exactly: `wordsOk`, placed rows of at most
-63 variables, at most 64 word variables and 64 lane variables. -/
+63 variables, at most 64 word variables and 64 lane variables, and the linear rows' statement
+(`linOk`). -/
 @[inline] def recvOk (H : Type) {T : Type} [Ops H T] : Bool :=
-  wordsOk H && rowVarsOf H < 64 && wordVarsOf H ≤ 64 && lanesOf H ≤ 64
+  wordsOk H && rowVarsOf H < 64 && wordVarsOf H ≤ 64 && lanesOf H ≤ 64 && linOk H
 
 /-- The word coprocessors' receiver (above), `2^lanes` lanes of the system. -/
 def receive (t : T) : T :=
@@ -839,6 +892,8 @@ def receive (t : T) : T :=
   let wv := wordVarsOf H
   let n := 6 + rv
   let N := n + lanesOf H
+  let b := linOf H
+  let nL := linVars H
   let t1 := Ops.push (drawN (H := H) N t) (zero : H)
   let a : H := RecvOps.node (T := T) 2
   let t2 := cubicRounds (H := H) (RecvOps.inv (T := T) (a ⊠ a ⊞ a)) a N t1
@@ -847,21 +902,29 @@ def receive (t : T) : T :=
   let fa : H := Ops.get t3 fB
   let fb : H := Ops.get t3 (fB + 1)
   let fc : H := Ops.get t3 (fB + 2)
-  let t4 := RecvOps.draw (H := H) t3
-  let γ : H := top (H := H) t4
-  let t5 := rowDotAt (H := Focus H 6 rv (N + 6) (2 * rv) 0 0) t4 rv
-  let row : H := top (H := H) t5
+  let t4 := drawN (H := H) nL t3
+  let G := 2 * N + nL
+  let t5 := RecvOps.draw (H := H) t4
+  let γ : H := top (H := H) t5
+  let γ3 : H := γ ⊠ γ ⊠ γ
   let t6 := RecvOps.assertZero t5 (Ops.get t5 (fB - 1) ⊞
-    (fa ⊠ fb ⊞ fc) ⊠ (eqJ (H := H) N ⊠ row ⊠ eqRun (H := H) n (N + n) (lanesOf H)))
-  let t7 := constAt (H := Focus H N n N n (2 * N) 3) t6 rv
-  let t8 := Ops.push t7 (fa ⊞ γ ⊠ fb ⊞ (γ ⊠ γ) ⊠ fc ⊞ top (H := H) t7)
+    (fa ⊠ fb ⊞ fc) ⊠ (eqJ (H := H) N ⊠ eqRun (H := H) 6 (N + 6) rv ⊠ eqRun (H := H) n (N + n) (lanesOf H)))
+  let t7 := constAt (H := Focus H N n N n G 3) t6 rv
+  let cP : H := top (H := H) t7
+  let t7L := if b == 0 then Ops.push t7 (zero : H)
+    else constAt (H := Shifted (Focus H (2 * N) nL (2 * N) nL G 3) b) t7 (nL - 6)
+  let t8 := Ops.push t7L (fa ⊞ γ ⊠ fb ⊞ (γ ⊠ γ) ⊠ fc ⊞ cP ⊞ γ3 ⊠ top (H := H) t7L)
   let t9 := quadRounds (H := H) (6 + wv) t8
   let vB := Ops.len (H := H) t9
   let t10 := RecvOps.recv (H := H) t9 3 1
   let v : H := Ops.get t10 vB
-  let t11 := weightAt (H := Focus H N n (2 * N + 1) (n + 6 + wv) (2 * N) 3) t10 rv wv
-  let t12 := RecvOps.assertZero t11
-    (if Ops.len (H := H) t11 < pow2 58 then Ops.get t11 (vB - 1) ⊞ v ⊠ top (H := H) t11 else one)
+  let ρB := G + 1
+  let t11 := weightAt (H := Focus H N n ρB (n + 6 + wv) G 3) t10 rv wv
+  let wP : H := top (H := H) t11
+  let t11L := if b == 0 then Ops.push t11 (zero : H)
+    else weightAt (H := Shifted (Focus H (2 * N) nL ρB (nL + 6 + wv) G 3) b) t11 (nL - 6) wv
+  let t12 := RecvOps.assertZero t11L
+    (if Ops.len (H := H) t11L < pow2 58 then Ops.get t11L (vB - 1) ⊞ v ⊠ (wP ⊞ γ3 ⊠ top (H := H) t11L) else one)
   Ops.push t12 v
 
 end recv
