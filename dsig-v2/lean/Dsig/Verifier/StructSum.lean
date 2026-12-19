@@ -38,7 +38,13 @@ term whose numbers are functions of per-slot data `σ` (instance counts, bases, 
 whose structure, strides, split widths and coefficients are the key's; `Shape.fill` gives the
 term of a slot, and `eval_eq` holds of every fill; `eval_grid_sum` evaluates a part shared by
 every slot once. `calls` counts what `eval` takes: `eq` evaluations, prefix runs, carry automata
-and products, branch by branch on the same conditions. -/
+and products, branch by branch on the same conditions.
+
+Instances, each through `eval_eq`: a placed wiring block's runs (`placed_items`, `runsTerm_eval`:
+today's statement as a term); one call-block family's port copies, today's records (`fam_before`)
+and an `(instance, port)` layout (`fam_after`, a proposal); a uniform row block over its codes,
+grouped by power-of-two stride so a group takes one instance sum (`blockTerm_eval`,
+`blockTerm_weightAt`, `groupTerm_eval`). -/
 
 namespace Dsig.Verifier.StructSum
 
@@ -884,9 +890,348 @@ its closed form. -/
 
 end Family
 
+/-! ## Instance: a uniform row block, its codes grouped
+
+`WordRowsBlocks.Block.weightAt` evaluates a block as `hi · Σ_c refCoeff c · refSum c`, one
+`strideSum` of the instances per affine code (`block_eq`). The plan's key lays a template's slot
+words at `base + j·stride + rank` (`SlabPlan.groupBlock`); with a power-of-two stride `2^s`
+(`SlabPlan.Layout.pow2`) the codes of a slot share their instance sum and differ only in their low
+`s` bits. Here the block is a term over `(instance, word)` at `(r_K, ρ_W)`:
+
+* a code whose stride is a multiple of `2^s` belongs to the group `(off / 2^s, stride / 2^s)`
+  (`codeKey`); a group is one `grid 0 s`: the instances' progression `(k, B + k·t)` at the high
+  bits, against the codes' coefficients times `eq(ρ_lo, off mod 2^s)` (`groupTerm`). Its product
+  form needs nothing (the low part always fits), so `eval` takes one instance sum per group
+  (`groupTerm_eval`);
+* every other affine code is its own progression (`restTerm`).
+
+`blockTerm_eval`: for every block, every split `s` and every coefficient function, `eval` of
+`blockTerm` is `Σ_c coef c · refSum c`; with `refCoeff` it is `Block.weightAt` divided by `hi`
+(`blockTerm_weightAt`), so by `block_eq` the sum of the block's entries. The general theorem
+replaces `block_eq`'s per-code instance sums by per-group ones; the entries-to-codes regrouping
+(`regroup`, `block_factor`) is reused through `Block.weightAt`. `strideSum_pow` is the split of
+one strided sum the group's form rests on, at the level of `WiringSums.strideSum`. -/
+
+section UniformBlock
+
+open Dsig.Compiler.SlabCircuit (BlockRef)
+open Dsig.Verifier.WordRowsSpec (Block Placed)
+open Dsig.Verifier.WiringSums (strideSum)
+
+/-- The distinct elements of a list, each once. -/
+def uniq {K : Type} [DecidableEq K] : List K → List K
+  | [] => []
+  | x :: xs => if x ∈ uniq xs then uniq xs else x :: uniq xs
+
+theorem mem_uniq {K : Type} [DecidableEq K] (x : K) : ∀ (l : List K), x ∈ uniq l ↔ x ∈ l
+  | [] => Iff.rfl
+  | y :: ys => by
+    have ih := mem_uniq x ys
+    unfold uniq
+    split
+    · next h =>
+      rw [ih, List.mem_cons]
+      constructor
+      · exact Or.inr
+      · rintro (rfl | h')
+        · exact ih.1 h
+        · exact h'
+    · simp only [List.mem_cons, ih]
+
+theorem nodup_uniq {K : Type} [DecidableEq K] : ∀ (l : List K), (uniq l).Nodup
+  | [] => List.nodup_nil
+  | y :: ys => by
+    unfold uniq
+    split
+    · exact nodup_uniq ys
+    · next h => exact List.nodup_cons.2 ⟨h, nodup_uniq ys⟩
+
+/-- The offset of an affine code (zero otherwise). -/
+def refOff (refs : List BlockRef) (c : Nat) : Nat :=
+  match refs[c]? with
+  | some (.affine off _) => off
+  | _ => 0
+
+/-- The group of an affine code at split `s`: `(off / 2^s, stride / 2^s)` when `2^s` divides its
+stride. -/
+def codeKey (refs : List BlockRef) (s c : Nat) : Option (Nat × Nat) :=
+  match refs[c]? with
+  | some (.affine off stride) => if stride % 2 ^ s = 0 then some (off / 2 ^ s, stride / 2 ^ s) else none
+  | _ => none
+
+/-- The groups of a block's codes, each once. -/
+def codeKeys (refs : List BlockRef) (s : Nat) : List (Nat × Nat) :=
+  uniq ((List.range refs.length).filterMap (codeKey refs s))
+
+variable {F : Type} [LawfulCommRing F]
+
+/-- A code's instances as a progression `(k, off + k·stride)`; nothing for an index code. -/
+def codeTerm (refs : List BlockRef) (count c : Nat) : Term F Nat :=
+  match refs[c]? with
+  | some (.affine off stride) => .prog 0 1 off stride count
+  | _ => Term.nil
+
+/-- A group `κ = (B, t)`: the instances' progression `(k, B + k·t)` above bit `s` of the word,
+against `Σ_c coef c · eq(ρ_lo, off_c mod 2^s)` over the group's codes. -/
+def groupTerm (refs : List BlockRef) (s count : Nat) (coef : Nat → F) (κ : Nat × Nat) : Term F Nat :=
+  .grid 0 s (.prog 0 1 κ.1 κ.2 count)
+    (Term.unions (((List.range refs.length).filter fun c => decide (codeKey refs s c = some κ)).map
+      fun c => .scale (coef c) (Term.point 0 (refOff refs c % 2 ^ s))))
+
+/-- The codes in no group, each its own progression. -/
+def restTerm (refs : List BlockRef) (s count : Nat) (coef : Nat → F) : Term F Nat :=
+  Term.unions (((List.range refs.length).filter fun c => decide (codeKey refs s c = none)).map
+    fun c => .scale (coef c) (codeTerm refs count c))
+
+/-- A block's instances over its codes: the groups, then the rest. -/
+def blockTerm (B : Block) (s : Nat) (coef : Nat → F) : Term F Nat :=
+  .union (Term.unions ((codeKeys B.refs s).map (groupTerm B.refs s B.count coef)))
+    (restTerm B.refs s B.count coef)
+
+theorem sumList_unroll_scale (φ : Item F → F) (c : F) (s : Term F Nat) :
+    sumList ((unroll (.scale c s)).map φ) = sumList ((unroll s).map fun x => φ ⟨mul c x.coef, x.a, x.b⟩) := by
+  simp only [unroll, List.map_map]; rfl
+
+theorem sumList_filter_range (p : Nat → Bool) (g : Nat → F) : ∀ n,
+    sumList (((List.range n).filter p).map g) = sumTo (fun c => if p c then g c else zero) n
+  | 0 => rfl
+  | n + 1 => by
+    rw [List.range_succ, List.filter_append, List.map_append, sumList_append,
+      sumList_filter_range p g n]
+    show _ = add _ _
+    congr 1
+    by_cases h : p n
+    · simp only [List.filter, h, List.map_cons, List.map_nil, sumList, ↓reduceIte,
+        LawfulCommRing.add_zero]
+    · simp [h, List.filter, sumList]
+
+/-- A list of distinct keys holding `g c` sums an indicator to one term. -/
+theorem sumList_keys {K : Type} [DecidableEq K] (keys : List K) (hk : keys.Nodup) (o : Option K)
+    (ho : ∀ κ, o = some κ → κ ∈ keys) (v : F) :
+    sumList (keys.map fun κ => if o = some κ then v else zero) = if o = none then zero else v := by
+  induction keys with
+  | nil =>
+    cases o with
+    | none => rfl
+    | some κ => exact absurd (ho κ rfl) (List.not_mem_nil)
+  | cons k ks ih =>
+    obtain ⟨hk1, hks⟩ := List.nodup_cons.1 hk
+    simp only [List.map_cons, sumList]
+    by_cases hko : o = some k
+    · subst hko
+      rw [ite_eq_left rfl, sumList_map_congr ks _ (fun _ => zero) (fun κ hκ => by
+          rw [ite_eq_right (fun h => hk1 (by cases h; exact hκ))]),
+        sumList_eq_zero ks, add_zero]
+      simp
+    · rw [ite_eq_right hko, zero_add]
+      exact ih hks fun κ hκ => by
+        rcases List.mem_cons.1 (ho κ hκ) with h | h
+        · exact absurd (h ▸ hκ) hko
+        · exact h
+where
+  sumList_eq_zero : ∀ (l : List K), sumList (l.map fun _ => (zero : F)) = zero
+    | [] => rfl
+    | _ :: l => by simp only [List.map_cons, sumList]; rw [sumList_eq_zero l, add_zero]
+
+/-- A code's instance sum, as `Block.refSum` reads it. -/
+theorem flatSum_codeTerm (rK ρW : List F) (B : Block) (c : Nat) :
+    flatSum rK ρW (unroll (codeTerm B.refs B.count c)) = B.refSum rK ρW c := by
+  unfold codeTerm Block.refSum
+  cases h : B.refs[c]? with
+  | none => rfl
+  | some ref =>
+    cases ref with
+    | index => rfl
+    | affine off stride =>
+      simp only
+      rw [flatSum_prog]
+      exact sumTo_congr _ fun k _ => by rw [Nat.zero_add, Nat.mul_one]
+
+omit [LawfulCommRing F] in
+theorem bound_unions (A B : Nat) : ∀ (L : List (Term F Nat)),
+    (∀ t ∈ L, (bound t).1 ≤ A ∧ (bound t).2 ≤ B) →
+      (bound (Term.unions L)).1 ≤ A ∧ (bound (Term.unions L)).2 ≤ B
+  | [], _ => by simp [Term.unions, Term.nil, bound]
+  | [t], h => h t List.mem_cons_self
+  | t :: u :: L, h => by
+    have h1 := h t List.mem_cons_self
+    have h2 := bound_unions A B (u :: L) fun x hx => h x (List.mem_cons_of_mem _ hx)
+    have e : Term.unions (t :: u :: L) = Term.union t (Term.unions (u :: L)) := rfl
+    rw [e]
+    simp only [bound]
+    omega
+
+theorem codeKey_some {refs : List BlockRef} {s c : Nat} {κ : Nat × Nat} (h : codeKey refs s c = some κ) :
+    ∃ off stride, refs[c]? = some (.affine off stride) ∧ stride % 2 ^ s = 0 ∧
+      κ = (off / 2 ^ s, stride / 2 ^ s) := by
+  unfold codeKey at h
+  split at h
+  · next off stride heq =>
+    split at h
+    · next hs => exact ⟨off, stride, heq, hs, (Option.some_inj.1 h).symm⟩
+    · cases h
+  · cases h
+
+theorem unroll_points (coef : Nat → F) (r : Nat → Nat) (L : List Nat) :
+    unroll (Term.unions (L.map fun c => .scale (coef c) (Term.point 0 (r c)))) =
+      L.map fun c => (⟨mul (coef c) one, 0 + 0 * 0, r c + 0 * 0⟩ : Item F) := by
+  rw [unroll_unions]
+  induction L with
+  | nil => rfl
+  | cons c L ih =>
+    rw [List.map_cons, List.flatMap_cons, ih, List.map_cons]
+    simp [unroll, Term.point, List.range_one]
+
+theorem flatSum_groupTerm (rK ρW : List F) (B : Block) (s : Nat) (coef : Nat → F) (κ : Nat × Nat) :
+    flatSum rK ρW (unroll (groupTerm B.refs s B.count coef κ)) =
+      sumTo (fun c => if codeKey B.refs s c = some κ then mul (coef c) (B.refSum rK ρW c) else zero)
+        B.refs.length := by
+  unfold flatSum groupTerm
+  rw [sumList_unroll_grid, unroll_points]
+  simp only [sumList_unroll_prog, List.map_map, sumList_filter_range]
+  rw [sumTo_comm_local]
+  apply sumTo_congr
+  intro c _
+  simp only [Function.comp, decide_eq_true_eq]
+  split
+  · next hκ =>
+    obtain ⟨off, stride, heq, hs, rfl⟩ := codeKey_some hκ
+    have hro : refOff B.refs c = off := by simp [refOff, heq]
+    have hrs : B.refSum rK ρW c = strideSum rK ρW off stride B.count := by simp [Block.refSum, heq]
+    rw [hrs, hro]
+    unfold strideSum
+    rw [← sumTo_mul_left]
+    apply sumTo_congr
+    intro k _
+    have e : (off / 2 ^ s + k * (stride / 2 ^ s)) * 2 ^ s + (off % 2 ^ s + 0 * 0) = off + k * stride := by
+      have h1 := Nat.div_add_mod off (2 ^ s)
+      have h2 := Nat.div_mul_cancel (Nat.dvd_of_mod_eq_zero hs)
+      rw [Nat.add_mul, Nat.mul_assoc, h2]
+      rw [Nat.mul_comm] at h1
+      omega
+    have e2 : (0 + k * 1) * 2 ^ 0 + (0 + 0 * 0) = k := by simp
+    simp only [Item.weight, e, e2]
+    field_alg
+  · exact sumTo_eq_zero _ fun _ _ => rfl
+
+theorem flatSum_restTerm (rK ρW : List F) (B : Block) (s : Nat) (coef : Nat → F) :
+    flatSum rK ρW (unroll (restTerm B.refs s B.count coef)) =
+      sumTo (fun c => if codeKey B.refs s c = none then mul (coef c) (B.refSum rK ρW c) else zero)
+        B.refs.length := by
+  unfold restTerm
+  unfold flatSum
+  rw [sumList_unroll_unions, List.map_map, sumList_filter_range]
+  apply sumTo_congr
+  intro c _
+  simp only [Function.comp, decide_eq_true_eq]
+  split
+  · rw [sumList_unroll_scale]
+    have := flatSum_scale rK ρW (coef c) (unroll (codeTerm (F := F) B.refs B.count c))
+    unfold flatSum at this
+    rw [List.map_map] at this
+    refine Eq.trans this ?_
+    have h2 := flatSum_codeTerm rK ρW B c
+    unfold flatSum at h2
+    rw [h2]
+  · rfl
+
+/-- **A block over its codes, grouped, is `Σ_c coef c · refSum c`**, for every block, every split
+and every coefficient function. Who discharges `h2`: the field. -/
+theorem blockTerm_eval (h2 : Char2 F) (B : Block) (s : Nat) (coef : Nat → F) (rK ρW : List F) :
+    eval rK ρW (blockTerm B s coef) =
+      sumTo (fun c => mul (coef c) (B.refSum rK ρW c)) B.refs.length := by
+  rw [eval_eq h2]
+  unfold blockTerm
+  unfold flatSum
+  rw [sumList_unroll_union, sumList_unroll_unions, List.map_map]
+  have hg : ∀ κ, (fun x => sumList ((unroll x).map (Item.weight rK ρW))) (groupTerm B.refs s B.count coef κ) =
+      sumTo (fun c => if codeKey B.refs s c = some κ then mul (coef c) (B.refSum rK ρW c) else zero)
+        B.refs.length := fun κ => flatSum_groupTerm rK ρW B s coef κ
+  rw [show ((fun x => sumList ((unroll x).map (Item.weight rK ρW))) ∘ groupTerm B.refs s B.count coef) =
+    _ from funext hg]
+  have hr := flatSum_restTerm rK ρW B s coef
+  unfold flatSum at hr
+  rw [hr, ← Dsig.Verifier.WordRowsSpec.sumTo_sumList, ← sumTo_add]
+  apply sumTo_congr
+  intro c hc
+  rw [sumList_keys (codeKeys B.refs s) (nodup_uniq _) (codeKey B.refs s c) (fun κ hκ => by
+      unfold codeKeys
+      rw [mem_uniq, List.mem_filterMap]
+      exact ⟨c, List.mem_range.2 hc, hκ⟩)]
+  cases codeKey B.refs s c <;> simp [zero_add, add_zero]
+
+/-- **The block's closed form through the grouped term.** `hi` times `eval` of `blockTerm` with
+the template's coefficients `refCoeff` is `Block.weightAt`, which `block_eq` proves equal to the
+sum of the block's entries. Who discharges `h2`: the field. -/
+theorem blockTerm_weightAt (h2 : Char2 F) (B : Block) (P : Placed) (s : Nat) (sides rJ rI ρJ ρW : List F) :
+    mul (P.hi rI) (eval (P.rK rI) ρW (blockTerm B s (B.refCoeff sides rJ ρJ (P.rT rI)))) =
+      B.weightAt P sides rJ rI ρJ ρW := by
+  rw [blockTerm_eval h2]
+  rfl
+
+/-- **A group takes one instance sum.** `eval` of a group is its instances' progression at the
+high bits times its codes' coefficients against `eq(ρ_lo, off mod 2^s)`, with no condition: the
+low part always fits. -/
+theorem groupTerm_eval (refs : List BlockRef) (s count : Nat) (coef : Nat → F) (κ : Nat × Nat)
+    (rK ρW : List F) :
+    eval rK ρW (groupTerm refs s count coef κ) =
+      mul (evalProg rK (ρW.drop s) 0 1 κ.1 κ.2 count)
+        (eval [] (ρW.take s) (Term.unions (((List.range refs.length).filter
+          fun c => decide (codeKey refs s c = some κ)).map
+            fun c => .scale (coef c) (Term.point 0 (refOff refs c % 2 ^ s))))) := by
+  have hb : ∀ (L : List Nat), (bound (F := F) (Term.unions (L.map fun c =>
+      Term.scale (coef c) (Term.point 0 (refOff refs c % 2 ^ s))))).1 ≤ 1 ∧
+      (bound (F := F) (Term.unions (L.map fun c =>
+      Term.scale (coef c) (Term.point 0 (refOff refs c % 2 ^ s))))).2 ≤ 2 ^ s := by
+    intro L
+    apply bound_unions
+    intro t ht
+    obtain ⟨c, _, rfl⟩ := List.mem_map.1 ht
+    have hm := Nat.mod_lt (refOff refs c) (Nat.two_pow_pos s)
+    simp only [bound, Term.point, Nat.one_ne_zero, ↓reduceIte, Nat.sub_self, Nat.zero_mul,
+      Nat.add_zero]
+    omega
+  have hok : gridOk rK.length ρW.length 0 s (Term.unions (((List.range refs.length).filter
+      fun c => decide (codeKey refs s c = some κ)).map
+        fun c => Term.scale (coef c) (Term.point (F := F) 0 (refOff refs c % 2 ^ s)))) = true := by
+    have := hb ((List.range refs.length).filter fun c => decide (codeKey refs s c = some κ))
+    simp only [gridOk, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, Nat.pow_zero]
+    exact ⟨Or.inl this.1, Or.inl this.2⟩
+  show (if gridOk _ _ _ _ _ then _ else _) = _
+  rw [ite_eq_left hok, List.drop_zero, List.take_zero]
+  rfl
+
+/-- One strided sum split at bit `s`: with a stride `t·2^s` and an offset `B·2^s + r`, `r < 2^s`, it
+is `eq(ρ_lo, r)` times the strided sum of `B` and `t` at `ρ`'s high coordinates. -/
+theorem strideSum_pow (z ρ : List F) (B r t s count : Nat) (hr : r < 2 ^ s) :
+    strideSum z ρ (B * 2 ^ s + r) (t * 2 ^ s) count =
+      mul (eqVec (ρ.take s) r) (strideSum z (ρ.drop s) B t count) := by
+  unfold strideSum
+  rw [← sumTo_mul_left]
+  apply sumTo_congr
+  intro k _
+  rw [show B * 2 ^ s + r + k * (t * 2 ^ s) = (B + k * t) * 2 ^ s + r by
+    rw [Nat.add_mul, Nat.mul_assoc]; omega, eqVec_split_at ρ s r _ (Or.inl hr)]
+  field_alg
+
+/-- A block shaped like a plan template's group under `Layout.pow2`: 100 instances, 20 codes at
+`4096 + rank` with stride 32. -/
+def pow2Block : Block := ⟨100, 0, (List.range 20).map fun i => .affine (4096 + i) 32, []⟩
+
+/- Split at bit 5 the 20 codes are one group: one instance sum and 20 `eq`s of five coordinates.
+Unsplit (`s = 0`) each code is its own group: 20 instance sums, as `Block.weightAt` takes today. -/
+#guard calls (F := Dsig.BinField.BinExt320) 7 20 (blockTerm pow2Block 5 fun _ => one) ==
+  { eqs := 40, automata := 1, muls := 41 }
+#guard calls (F := Dsig.BinField.BinExt320) 7 20 (blockTerm pow2Block 0 fun _ => one) ==
+  { eqs := 40, automata := 20, muls := 60 }
+
+end UniformBlock
+
 end Dsig.Verifier.StructSum
 
 #assert_std_axioms Dsig.Verifier.StructSum.eval_eq Dsig.Verifier.StructSum.bound_spec
   Dsig.Verifier.StructSum.eval_grid_sum Dsig.Verifier.StructSum.placed_items
   Dsig.Verifier.StructSum.runsTerm_eval Dsig.Verifier.StructSum.fam_before
-  Dsig.Verifier.StructSum.fam_after
+  Dsig.Verifier.StructSum.fam_after Dsig.Verifier.StructSum.blockTerm_eval
+  Dsig.Verifier.StructSum.blockTerm_weightAt Dsig.Verifier.StructSum.groupTerm_eval
+  Dsig.Verifier.StructSum.strideSum_pow
