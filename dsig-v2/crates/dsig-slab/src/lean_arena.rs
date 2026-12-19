@@ -1,4 +1,4 @@
-//! One evaluation of compiled Lean scalar code over `GF(2^320)` handles and a scratch list: the
+//! One evaluation of compiled Lean scalar code over handles of a challenge field `E` and a scratch list: the
 //! state and the operations that the evaluators of `Dsig.Verifier.WiringC` (`sw_*`,
 //! [`crate::wiring_lean`]) and `Dsig.Verifier.WordRowsC` (`wr_*`, [`crate::word_rows_lean`]) call
 //! (the receivers run over the multiplier's arena, `crate::intmul_lean`). Each `extern "C"`
@@ -10,7 +10,7 @@
 //! compiled code to its specification at the instance whose operations are the field's own and
 //! whose scratch list is a list; what these operations must do for that to describe a run is:
 //!
-//! * `mul`, `add`: the product and the sum in `GF(2^320)` (a handle of an equal value when an
+//! * `mul`, `add`: the product and the sum in `E` (a handle of an equal value when an
 //!   operand is zero: values never change, so any handle of the value will do); `zero`, `one`:
 //!   its constants; `is_zero(h)`: whether `h`'s value is zero (the compiled code skips a product
 //!   then; the models' test is equality with zero); `coord(i)`: coordinate `i` of the point, zero
@@ -25,7 +25,7 @@
 //!   value marks the evaluation [`Arena::failed`], and a failed evaluation has no result. So a
 //!   result is what the Lean functions mean: they never see an entry other than the one pushed at
 //!   that index.
-use dsig_binfield::BinExt;
+use dsig_binfield::{BinExt, ChallengeField};
 use dsig_binfield::poly::eq_table;
 
 /// `eq` reads of up to this many coordinates are served from one table; longer reads
@@ -38,8 +38,8 @@ const NONE: u32 = u32::MAX;
 /// The values of one evaluation: the point (handles `0 .. coords`), zero and one, then every
 /// value the compiled code makes; its scratch list of handles; and the statement's words.
 #[derive(Default)]
-pub(crate) struct Arena {
-    vals: Vec<BinExt>,
+pub(crate) struct Arena<E: ChallengeField = BinExt> {
+    vals: Vec<E>,
     coords: usize,
     scratch: Vec<u64>,
     pub(crate) failed: bool,
@@ -70,19 +70,19 @@ pub(crate) struct Counts {
     pub add_eq_mul: u64,
 }
 
-impl Arena {
+impl<E: ChallengeField> Arena<E> {
     /// An arena for the statement whose words are `words`.
     pub(crate) fn for_statement(words: Vec<u64>) -> Self {
         Self { words, ..Self::default() }
     }
 
     /// Start an evaluation at `point`: its coordinates, then zero and one; an empty scratch list.
-    pub(crate) fn reset(&mut self, point: impl IntoIterator<Item = BinExt>) {
+    pub(crate) fn reset(&mut self, point: impl IntoIterator<Item = E>) {
         self.vals.clear();
         self.vals.extend(point);
         self.coords = self.vals.len();
-        self.vals.push(BinExt::ZERO);
-        self.vals.push(BinExt::ONE);
+        self.vals.push(E::ZERO);
+        self.vals.push(E::ONE);
         self.scratch.clear();
         self.failed = false;
         self.eq.clear();
@@ -93,7 +93,7 @@ impl Arena {
 
     /// The value of the scratch list's last entry after a kernel returned the token `t`; `None`
     /// when the evaluation failed.
-    pub(crate) fn result(&mut self, t: u64) -> Option<BinExt> {
+    pub(crate) fn result(&mut self, t: u64) -> Option<E> {
         if self.failed || t == 0 || t != self.scratch.len() as u64 {
             return None;
         }
@@ -106,24 +106,24 @@ impl Arena {
         self.coords as u64
     }
 
-    fn push(&mut self, e: BinExt) -> u64 {
+    fn push(&mut self, e: E) -> u64 {
         self.vals.push(e);
         (self.vals.len() - 1) as u64
     }
 
     /// The value of handle `h`; a handle that names no value fails the evaluation.
-    fn get(&mut self, h: u64) -> BinExt {
+    fn get(&mut self, h: u64) -> E {
         match self.vals.get(h as usize) {
             Some(&e) => e,
             None => {
                 self.failed = true;
-                BinExt::ZERO
+                E::ZERO
             }
         }
     }
 
-    fn coord_value(&self, i: u64) -> BinExt {
-        if (i as usize) < self.coords { self.vals[i as usize] } else { BinExt::ZERO }
+    fn coord_value(&self, i: u64) -> E {
+        if (i as usize) < self.coords { self.vals[i as usize] } else { E::ZERO }
     }
 
     /// `prod_{u < n} (bit u of i ? x_{b+u} : 1 + x_{b+u})`, coordinates past the point reading
@@ -138,7 +138,7 @@ impl Arena {
             // a position outside the block the factor is exactly zero and so is the product.
             let hi = self.eq_at(b.wrapping_add(EQ_BITS), n - EQ_BITS, i >> EQ_BITS);
             let hv = self.get(hi);
-            if hv == BinExt::ZERO {
+            if hv == E::ZERO {
                 return self.zero();
             }
             let lo = self.eq_at(b, EQ_BITS, i);
@@ -168,10 +168,10 @@ impl Arena {
         {
             self.counts.eq_products += 1;
         }
-        let mut v = BinExt::ONE;
+        let mut v = E::ONE;
         for u in 0..n {
             let x = self.coord_value(b.wrapping_add(u));
-            v = v * if (i >> u) & 1 == 1 { x } else { BinExt::ONE ^ x };
+            v = v * if (i >> u) & 1 == 1 { x } else { E::ONE ^ x };
         }
         self.push(v)
     }
@@ -183,7 +183,7 @@ impl Arena {
             self.counts.mul += 1;
         }
         let (x, y) = (self.get(a), self.get(b));
-        if x == BinExt::ZERO || y == BinExt::ZERO {
+        if x == E::ZERO || y == E::ZERO {
             return self.zero();
         }
         self.push(x * y)
@@ -196,10 +196,10 @@ impl Arena {
             self.counts.add += 1;
         }
         let (x, y) = (self.get(a), self.get(b));
-        if x == BinExt::ZERO {
+        if x == E::ZERO {
             return b;
         }
-        if y == BinExt::ZERO {
+        if y == E::ZERO {
             return a;
         }
         self.push(x ^ y)
@@ -207,12 +207,12 @@ impl Arena {
 
     /// The value `eq(b, n, i)` without making a handle for it when `n` is above `EQ_BITS`: the high
     /// coordinates first, zero without the low read when they give zero.
-    fn eq_value(&mut self, b: u64, n: u64, i: u64) -> BinExt {
+    fn eq_value(&mut self, b: u64, n: u64, i: u64) -> E {
         if n > EQ_BITS && n <= 64 {
             let hi = self.eq_at(b.wrapping_add(EQ_BITS), n - EQ_BITS, i >> EQ_BITS);
             let hv = self.get(hi);
-            if hv == BinExt::ZERO {
-                return BinExt::ZERO;
+            if hv == E::ZERO {
+                return E::ZERO;
             }
             let lo = self.eq_at(b, EQ_BITS, i);
             return self.get(lo) * hv;
@@ -230,11 +230,11 @@ impl Arena {
         }
         let av = self.get(a);
         let hv = self.get(h);
-        if hv == BinExt::ZERO {
+        if hv == E::ZERO {
             return a;
         }
         let e = self.eq_value(b, n, i);
-        if e == BinExt::ZERO {
+        if e == E::ZERO {
             return a;
         }
         self.push(av ^ hv * e)
@@ -251,7 +251,7 @@ impl Arena {
             return 1;
         }
         match self.vals.get(h as usize) {
-            Some(&v) => u8::from(v == BinExt::ZERO),
+            Some(&v) => u8::from(v == E::ZERO),
             None => {
                 self.failed = true;
                 0

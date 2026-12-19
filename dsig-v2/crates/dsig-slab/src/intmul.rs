@@ -2814,17 +2814,17 @@ impl<E: MulField> Coprocessor<E> for IntMulCo<E> {
     }
 }
 
-impl IntMulCo<BinExt> {
+impl<E: MulField> IntMulCo<E> {
     /// This coprocessor's run of the flat verifier (`crate::flat_lean`): the header's words and
     /// the two claims of [`Coprocessor::verify_in`], described from the end of the receiver's
     /// draws, which are the bit batching's six (`theta`), the segment gather's `m` (`rho_w`) and
     /// the mask gather's `mm` (`rho_m`): the segment's value at `theta ‖ rho_w`, the mask's at
     /// `theta ‖ rho_m`, the values pushed before the two points.
-    pub(crate) fn flat_run<'p, A: Algebra>(
+    pub(crate) fn flat_run<'p, A: Algebra<E>>(
         &self,
         layout: &Layout,
-        proof: &IntMulProof,
-    ) -> Result<crate::flat_lean::FlatRun<'p, A>, IntMulError> {
+        proof: &IntMulProof<E>,
+    ) -> Result<crate::flat_lean::FlatRun<'p, A, E>, IntMulError> {
         use crate::flat_lean::{ClaimAt, FlatRun, HidRun, Kind};
         let mut header = Vec::new();
         let mut h = PublicHeader::recording(&mut header);
@@ -2837,7 +2837,7 @@ impl IntMulCo<BinExt> {
         let theta = mm + m + 6;
         Ok(FlatRun {
             kind: Kind::Multiplier,
-            receive: intmul_lean::receive_raw::<A, BinExt>,
+            receive: intmul_lean::receive_raw::<A, E>,
             a: 0,
             b: 0,
             header,

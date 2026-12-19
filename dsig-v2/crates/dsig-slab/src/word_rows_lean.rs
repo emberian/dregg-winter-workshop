@@ -29,9 +29,10 @@
 //! (`Dsig.Spine.UniformZkByteVerify`, word, wiring and claim batch) replays these orders, and the
 //! pinned hiding proof bytes
 //! (`tests/uniform_zk_byte_verify_kat.rs`) change when they change.
-use dsig_binfield::{BinExt, BinTranscript};
+use dsig_binfield::{BinExt, BinTranscript, ChallengeField};
 
 use crate::hidden::Algebra;
+use crate::intmul::MulField;
 use crate::intmul_lean::{Arena as RecvArena, Labels};
 use crate::lean_arena::Arena;
 use crate::wiring_lean::{call, ops};
@@ -145,14 +146,14 @@ pub(crate) const LABELS_SIMD: Labels = &[
 /// point's lane coordinates) and the segment's value as the mode carries it; `None` when the
 /// evaluation failed: words the code refuses, a check that did not hold, a proof of too few or
 /// too many values.
-pub(crate) fn receive<A: Algebra>(
+pub(crate) fn receive<E: MulField, A: Algebra<E>>(
     alg: &mut A,
     tx: &mut BinTranscript,
     sys: &WordSystem,
     lanes: usize,
     labels: Labels,
-    sent: &[BinExt],
-) -> Option<(Vec<BinExt>, A::V)> {
+    sent: &[E],
+) -> Option<(Vec<E>, A::V)> {
     let words = words(sys, lanes);
     let mut arena = RecvArena::new(alg, tx, labels, sent, &words);
     let t = receive_raw(&mut arena, &words, 0, 0);
@@ -174,7 +175,7 @@ pub(crate) fn receive<A: Algebra>(
 
 /// `WordRowsC.receive` (`wr_receive`) on `arena`, from an empty scratch list and point: the token
 /// after it. The flat verifier's run of a word-rows coprocessor (`crate::flat_lean::Receive`).
-pub(crate) fn receive_raw<A: Algebra>(arena: &mut RecvArena<'_, A>, _words: &[u64], _a: u64, _b: u64) -> u64 {
+pub(crate) fn receive_raw<A: Algebra<E>, E: MulField>(arena: &mut RecvArena<'_, A, E>, _words: &[u64], _a: u64, _b: u64) -> u64 {
     arena.set_point([]);
     // SAFETY: the compiled code reaches the arena only through the operations above, each given
     // `cx`; the arena is not otherwise used until the call returns.
@@ -282,13 +283,13 @@ pub(crate) fn words(sys: &WordSystem, lanes: usize) -> Vec<u64> {
 
 /// A word system's public weights by the compiled evaluator: the verifiers of `crate::word_ops`
 /// build one per system and verification, and a `None` from any method is their refusal.
-pub(crate) struct WordRowsEval {
-    arena: Arena,
+pub(crate) struct WordRowsEval<E: ChallengeField = BinExt> {
+    arena: Arena<E>,
     rv: usize,
     wv: usize,
 }
 
-impl WordRowsEval {
+impl<E: ChallengeField> WordRowsEval<E> {
     /// The evaluator of `sys`; `None` when its words fail the compiled `wordsOk`
     /// (`WordRowsCWords.WordsOk`: every count and offset below `2^40`, and the word and code
     /// bounds of `WordSystem::validate`) or its rows cannot be placed (`rowVarsOf` = 255). These
@@ -321,7 +322,7 @@ impl WordRowsEval {
 
     /// `Σ_s sides[s] W_s(r_j, r_i, ρ_j, ρ_w)` (`eval_step_weight_sides`); `None` when a point
     /// has the wrong number of coordinates or the evaluation failed.
-    pub(crate) fn step_weight(&mut self, r_j: &[BinExt], r_i: &[BinExt], rho_j: &[BinExt], rho_w: &[BinExt], sides: [BinExt; 3]) -> Option<BinExt> {
+    pub(crate) fn step_weight(&mut self, r_j: &[E], r_i: &[E], rho_j: &[E], rho_w: &[E], sides: [E; 3]) -> Option<E> {
         if r_j.len() != 6 || r_i.len() != self.rv || rho_j.len() != 6 || rho_w.len() != self.wv {
             return None;
         }
@@ -333,7 +334,7 @@ impl WordRowsEval {
     }
 
     /// The constant offset `Σ_s sides[s] C_s(r_j, r_i)` (`compute_const_sum_sides`).
-    pub(crate) fn const_sum(&mut self, r_j: &[BinExt], r_i: &[BinExt], sides: [BinExt; 3]) -> Option<BinExt> {
+    pub(crate) fn const_sum(&mut self, r_j: &[E], r_i: &[E], sides: [E; 3]) -> Option<E> {
         if r_j.len() != 6 || r_i.len() != self.rv {
             return None;
         }
@@ -348,7 +349,7 @@ impl WordRowsEval {
     /// `WordSys.rowDot`), which the receiver computes inside itself; the tests check the compiled
     /// export against the sum.
     #[cfg(test)]
-    pub(crate) fn row_dot(&mut self, tau_i: &[BinExt], r_i: &[BinExt]) -> Option<BinExt> {
+    pub(crate) fn row_dot(&mut self, tau_i: &[E], r_i: &[E]) -> Option<E> {
         if tau_i.len() != self.rv || r_i.len() != self.rv {
             return None;
         }
@@ -505,14 +506,14 @@ mod tests {
             0, 1, 0, 0, 0, 2,
         ];
         assert_eq!(words(&sys, 0), lit);
-        let ev = WordRowsEval::new(&sys).expect("placed");
+        let ev = WordRowsEval::<BinExt>::new(&sys).expect("placed");
         assert_eq!((ev.row_vars(), ev.word_vars()), (2, 2));
         // The same system with its affine reference numbered first: the compiled `wordsOk`
         // refuses the order (`WordRowsCWordsValue.affineFirst` is these words).
         let mut affine_first = lit;
         affine_first[42..48].copy_from_slice(&[0, 1, 2, 1, 0, 0]);
         affine_first[58..64].copy_from_slice(&[0, 0, 2, 0, 1, 0]);
-        let mut arena = Arena::for_statement(affine_first.to_vec());
+        let mut arena = Arena::<BinExt>::for_statement(affine_first.to_vec());
         arena.reset([]);
         // SAFETY: as in `WordRowsEval::new`.
         assert_eq!(call(&mut arena, |cx| u64::from(unsafe { wr_words_ok(cx) })), 0);
@@ -528,7 +529,7 @@ mod tests {
         blk.push_lin(&lin(&[(0, ShiftOp::Id)]), &lin(&[(1, ShiftOp::Id)]), &lin(&[]));
         sys.push_block(blk);
         assert!(sys.validate().is_err());
-        assert!(WordRowsEval::new(&sys).is_none());
+        assert!(WordRowsEval::<BinExt>::new(&sys).is_none());
     }
 
     /// A system shaped like a block-state EVM circuit's uniform blocks (300 blocks of 8 to 15
@@ -696,7 +697,7 @@ mod tests {
                 .fold(f64::INFINITY, f64::min)
         };
         let build = fastest(&mut || {
-            std::hint::black_box(WordRowsEval::new(sys));
+            std::hint::black_box(WordRowsEval::<BinExt>::new(sys));
         });
         let mut ev = WordRowsEval::new(sys).expect("placed");
         assert_eq!(ev.row_vars(), sys.transparent_row_vars());
