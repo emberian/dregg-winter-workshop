@@ -7,7 +7,7 @@ import Dsig.Verifier.WiringCRecv
 the wiring's weight `W~(r ‖ ρ_B ‖ bits(sel_B))`, which it evaluates (`evalAt` at the block's
 `Focus`). A verified cycle leaf records the receiver as rows, and that evaluation is nearly all of
 its products. `receiveD wd dj` is the same receiver with block `dj`'s weight the handle `wd` in place
-of its evaluation: the leaf's rows read `wd` from a slot (`WiringCDeferRecord`), and the leaf's carry
+of its evaluation: the leaf's rows read `wd` from a slot (`WiringCDeferRows`), and the leaf's carry
 claims that slot's value as the weight at block `dj`'s point, which the cycle's final receiver
 decides by evaluating the weight once (`Dsig.Sheetpan.Carry.template`, `SlotLeaf.slot_base`).
 
