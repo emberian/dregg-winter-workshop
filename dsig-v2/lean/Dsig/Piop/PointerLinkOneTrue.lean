@@ -30,7 +30,7 @@ committed words (`One.Tables`) and the challenges, and the identities that tie t
 * `twoTerms`, `rowTerms`, `evalWith_rowTerms`: the summands of the index side, the batches and the
   row side as sum-check terms.
 
-These are the identities of the end theorem `pointer_link_sound`, which is not yet in the tree.
+These are the identities the junctions of `PointerLinkOneChain.chain_sound` use.
 -/
 
 namespace Dsig.Piop.PointerLink

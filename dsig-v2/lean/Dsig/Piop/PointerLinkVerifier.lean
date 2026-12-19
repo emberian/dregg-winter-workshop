@@ -60,10 +60,10 @@ places a segment in the table; that step is the caller's).
 whose every chunk is one-hot, and every enabled port (bit 0 of its `en` word) reads the entry `σ`:
 its value words are the entry's columns (the zero record past the part) and its address word is `σ`.
 
-**Status.** This file is the model and the statement's ingredients. The end theorem
-`pointer_link_sound` (round by round, `Dsig.Spine.IntMulSound.Red`, with the counted bound
-`errorNumerator` as its corollary) is not yet in the tree; its identities are in
-`PointerLinkOneTrue` and `PointerLinkOneSound`.
+**The theorem.** This file is the model. `PointerLinkOneChain.chain_sound`: the verifier as twelve
+reductions (`Dsig.Spine.IntMulSound.Red`), sound round by round. `PointerLinkOneEnd.pointer_link_sound`:
+the counted bound `errorNumerator / |S|` as its corollary; `PointerLinkOneBinExt`: over `GF(2^320)`,
+with an instance. The identities are in `PointerLinkOneTrue` and `PointerLinkOneSound`.
 
 **Not modelled.** Several hosts or parts, `shared_batches` (SemVM's links), targets that are not
 indexed, the description `bind` absorbs when the link is not bound, Fiat-Shamir (challenges are the
