@@ -98,13 +98,14 @@ who discharges it:
     words; `CallTreeAcc.keyTree_acc_run` proves the composed result ends so, from each frame's
     gas rows `FrameGas.Meters` and `SymMeter.Tree.meter_runWith`); `hdet` holds the links with
     each frame's gas rows and gas-word match (`KeyTree.Linked`), that the tree's accesses are
-    `evs` (`KeyTree.acc`), and a finished result's logs, no self-destruct and `SweepOk`
-    (`RootEnd.Rest`). Built towards it: a path frame's environment is a function of its
+    `evs` (`KeyTree.acc`), and a finished result's logs and no self-destruct (`RootEnd.Rest`);
+    the touched-account sweep is asked only of forks that sweep (`SweepNeeds`). Built towards it: a path frame's environment is a function of its
     published words (`CallTree.keyStmt`, `SymLoads`); every instruction a frame runs reads the
     world's state only at the keys its accesses record or the recipient's existence
     (`CallTreeSwap`, `CallTreeAcc.step_swap`); two states on which one frame's accesses replay
     run it alike (`CallTreeSwap.Tree.acc_re`). Open: the accesses and links described by the
-    published words alone, warmth as a word of the replay, `RootEnd.Rest` from `StateOk`); none
+    published words alone, warmth as a word of the replay, `RootEnd.Rest` from the frames' logs and
+    metered trees); none
     for a codeless
     target (`TxTreeStmt.emptyRuns` is proved); for a delegating target, the delegate's frame; for
     a precompile target (`preStmt`), the precompile's run at entry, a circuit per precompile (none
