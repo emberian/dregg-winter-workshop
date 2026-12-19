@@ -30,7 +30,7 @@ many listed challenges map into any list of `B` residues (`hfib`, `F * B.length`
   reductions over the challenge field.
 * `stageRedM`, `stageRedM_sound`, `stageOutM_final`: a stage of the proof machine
   (`Dsig.Spine.Stage.stageRed`) whose families are over `Q`, its coins and challenges drawn in `C`
-  and read through `φ`: the BitZ front's zero-check over `F_q` is a family of such a stage, and the
+  and read through `φ`, its claim a context the families are built from (carried through): the BitZ front's zero-check over `F_q` is a family of such a stage, and the
   stage chains with the stages over the challenge field by `Red.comp_sound`.
 -/
 
@@ -343,62 +343,72 @@ noncomputable def stageCtxM (b N : Nat) (D : Nat → Nat) (o : List (Family Q) �
 
 /-- **The stage over `Q`, its coins and challenges drawn in `C` and read through `φ`**
 (`Dsig.Spine.Stage.stageRed` with `zeroRedM` and `scRedM`): `F` flips per coin and `F * D i` per
-round. The prover's round messages are tag `1`, decoded by `dec`. -/
-noncomputable def stageRedM (φ : C → Q) (dec : List C → List Q) (F b N : Nat) (D : Nat → Nat) :
-    Red C (List (Family Q)) ((List (Family Q) × List C) × List C × Q) :=
-  ({ zeroRedM φ b diffTab (stageOkB b N D) with deg := fun _ => F * 1 } :
-      Red C (List (Family Q)) (List (Family Q) × List C)).comp
-    ((Red.step 0 (fun o _ => some (o, comb (coefEq (o.2.map φ)) (o.1.map (·.claim))))
-        (fun o => stageOkB b N D o.1 && decide (o.2.length = b) && decide (mle (diffTab o.1) (o.2.map φ) = zero))).comp
-      ({ scRedM φ dec 1 N D (stageTermsM φ b N D) (stageCtxM b N D) with deg := fun i => F * D i } :
-        Red C ((List (Family Q) × List C) × Q) ((List (Family Q) × List C) × List C × Q)))
+round. The claim is a context `x` (the challenges and messages before the stage, carried through)
+whose families are `fams x`. The prover's round messages are tag `1`, decoded by `dec`. -/
+noncomputable def stageRedM {X : Type} (φ : C → Q) (dec : List C → List Q) (F b N : Nat) (D : Nat → Nat)
+    (fams : X → List (Family Q)) : Red C X ((X × List C) × List C × Q) :=
+  ({ zeroRedM φ b (fun x => diffTab (fams x)) (fun x => stageOkB b N D (fams x)) with deg := fun _ => F * 1 } :
+      Red C X (X × List C)).comp
+    ((Red.step 0 (fun o _ => some (o, comb (coefEq (o.2.map φ)) ((fams o.1).map (·.claim))))
+        (fun o => stageOkB b N D (fams o.1) && decide (o.2.length = b)
+          && decide (mle (diffTab (fams o.1)) (o.2.map φ) = zero))).comp
+      ({ scRedM φ dec 1 N D (fun o : (X × List C) => stageTermsM φ b N D (fams o.1, o.2))
+          (fun o => stageCtxM b N D (fams o.1, o.2)) with deg := fun i => F * D i } :
+        Red C ((X × List C) × Q) ((X × List C) × List C × Q)))
 
 /-- The stage's input claim: the families are ones it takes and every claim holds. -/
 noncomputable def stageInM (b N : Nat) (D : Nat → Nat) (fams : List (Family Q)) : Bool :=
   stageOkB b N D fams && allZero (diffTab fams) b
 
+/-- The stage's output claim on the context `x`, the coins, the point and the final claim. -/
+noncomputable def stageOutM {X : Type} (φ : C → Q) (b N : Nat) (D : Nat → Nat) (fams : X → List (Family Q))
+    (o : (X × List C) × List C × Q) : Bool :=
+  scOutM φ N (fun o : (X × List C) => stageTermsM φ b N D (fams o.1, o.2))
+    (fun o => stageCtxM b N D (fams o.1, o.2)) o
+
 /-- **The mapped stage is round-by-round sound**, for drawn challenges of which at most
 `F * B.length` map into any list `B` of residues (`Dsig.Spine.IntMulBitzLift.fib_phiQ` at
 `GF(2^320)`). Hypotheses: `enumQ` enumerates `Q`; `hD1` the round degrees cover the selector. -/
-theorem stageRedM_sound (enumQ : List Q) (henum : enumQ.Nodup) (hall : ∀ x : Q, x ∈ enumQ)
+theorem stageRedM_sound {X : Type} (enumQ : List Q) (henum : enumQ.Nodup) (hall : ∀ x : Q, x ∈ enumQ)
     (φ : C → Q) (F : Nat)
     (hfib : ∀ S : List C, S.Nodup → ∀ B : List Q, (S.filter (fun r => B.contains (φ r))).length ≤ F * B.length)
-    (dec : List C → List Q) (b N : Nat) (D : Nat → Nat) (hD1 : ∀ i, 1 ≤ D i) :
-    (stageRedM φ dec F b N D).Sound (stageInM b N D)
-      (scOutM φ N (stageTermsM φ b N D) (stageCtxM b N D)) := by
-  refine Red.comp_sound (zeroRedM_sound enumQ henum hall φ F hfib b diffTab (stageOkB b N D))
-    (Red.comp_sound (midB := scInM N (stageTermsM φ b N D) (stageCtxM b N D)) ?_ ?_)
+    (dec : List C → List Q) (b N : Nat) (D : Nat → Nat) (hD1 : ∀ i, 1 ≤ D i) (fams : X → List (Family Q)) :
+    (stageRedM φ dec F b N D fams).Sound (fun x => stageInM b N D (fams x)) (stageOutM φ b N D fams) := by
+  refine Red.comp_sound (zeroRedM_sound enumQ henum hall φ F hfib b (fun x => diffTab (fams x))
+      (fun x => stageOkB b N D (fams x)))
+    (Red.comp_sound (midB := scInM N (fun o : (X × List C) => stageTermsM φ b N D (fams o.1, o.2))
+      (fun o => stageCtxM b N D (fams o.1, o.2))) ?_ ?_)
   · refine Red.step_sound_of_iff 0 _ _ _ (fun o => ?_)
-    show (stageCtxM b N D o && decide (comb (coefEq (o.2.map φ)) (o.1.map (·.claim)) = cubeSum (stageTermsM φ b N D o) N))
-      = (stageOkB b N D o.1 && decide (o.2.length = b) && decide (mle (diffTab o.1) (o.2.map φ) = zero))
+    show (stageCtxM b N D (fams o.1, o.2) && decide (comb (coefEq (o.2.map φ)) ((fams o.1).map (·.claim))
+        = cubeSum (stageTermsM φ b N D (fams o.1, o.2)) N))
+      = (stageOkB b N D (fams o.1) && decide (o.2.length = b) && decide (mle (diffTab (fams o.1)) (o.2.map φ) = zero))
     unfold stageCtxM stageTermsM
-    cases hb : stageOkB b N D o.1 with
+    cases hb : stageOkB b N D (fams o.1) with
     | false => rfl
     | true =>
-      have hok := (stageOkB_iff b N D o.1).1 hb
+      have hok := (stageOkB_iff b N D (fams o.1)).1 hb
       simp only [Bool.true_and, ite_true]
       congr 1
-      exact decide_eq_decide.mpr (batched_iff_zero b N D (o.1, o.2.map φ) hok)
-  · refine scRedM_sound enumQ henum hall φ F hfib dec 1 N D (stageTermsM φ b N D) (stageCtxM b N D)
-      (fun o => ?_) (fun o t ht i => ?_)
+      exact decide_eq_decide.mpr (batched_iff_zero b N D (fams o.1, o.2.map φ) hok)
+  · refine scRedM_sound enumQ henum hall φ F hfib dec 1 N D _ _ (fun o => ?_) (fun o t ht i => ?_)
     · unfold stageTermsM
       split
       · rename_i hb
-        exact batchTerms_valid _ _ (fun f hf => ((((stageOkB_iff b N D o.1).1 hb).2 f hf).2).1)
+        exact batchTerms_valid _ _ (fun f hf => ((((stageOkB_iff b N D _).1 hb).2 f hf).2).1)
       · intro t ht; exact absurd ht List.not_mem_nil
     · unfold stageTermsM at ht
       split at ht
       · rename_i hb
-        exact batchTerms_deg D hD1 _ _ (fun f hf => ((((stageOkB_iff b N D o.1).1 hb).2 f hf).2).2) t ht i
+        exact batchTerms_deg D hD1 _ _ (fun f hf => ((((stageOkB_iff b N D _).1 hb).2 f hf).2).2) t ht i
       · exact absurd ht List.not_mem_nil
 
 /-- **What the mapped stage's output claim says**: the final value is the batch of each family's
 selector times its true value at its prefix of the mapped point. -/
-theorem stageOutM_final (φ : C → Q) (b N : Nat) (D : Nat → Nat) (o : (List (Family Q) × List C) × List C × Q)
-    (hout : scOutM φ N (stageTermsM φ b N D) (stageCtxM b N D) o = true) :
-    o.2.2 = finalBatch (coefEq (o.1.2.map φ)) o.1.1 (o.2.1.map φ)
-      (o.1.1.map fun f => evalMle f.terms ((o.2.1.map φ).take f.vars)) := by
-  unfold scOutM stageCtxM at hout
+theorem stageOutM_final {X : Type} (φ : C → Q) (b N : Nat) (D : Nat → Nat) (fams : X → List (Family Q))
+    (o : (X × List C) × List C × Q) (hout : stageOutM φ b N D fams o = true) :
+    o.2.2 = finalBatch (coefEq (o.1.2.map φ)) (fams o.1.1) (o.2.1.map φ)
+      ((fams o.1.1).map fun f => evalMle f.terms ((o.2.1.map φ).take f.vars)) := by
+  unfold stageOutM scOutM stageCtxM at hout
   simp only [Bool.and_eq_true, decide_eq_true_eq] at hout
   obtain ⟨⟨⟨hb, _⟩, hlen⟩, hval⟩ := hout
   have hok := (stageOkB_iff b N D _).1 hb
