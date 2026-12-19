@@ -7,9 +7,10 @@
 //! `Dsig.Verifier.SlbcCheckC.check`, compiled to C from `dsig-v2/lean/Dsig/Verifier/SlbcCheckC.lean`
 //! and linked by `build.rs`, on the circuit's `SLBC` bytes, the public words and the witness.
 //! `Dsig.Verifier.SlbcCheckCSound.check_iff_sat` proves that on the bytes of a circuit `c`
-//! (`encodeSlabCircuitSlbc c`, an `SLBC` v1 or v2 circuit without lookup tables or reads, every
-//! count and index within the format) the check accepts exactly when `SlabCircuit.Sat c pub_io w` holds, `w` the
-//! witness read as zero past its end. Nothing else is trusted: no transcript, no hash, no
+//! (`encodeSlabCircuitSlbc c`, an `SLBC` v1 or v2 circuit: public words, AND and multiplication
+//! rows, lookup tables and reads, uniform row blocks with template reads; every count and index
+//! within the format, every witness-slice table inside the witness) the check accepts exactly when
+//! `SlabCircuit.Sat c pub_io w` holds, `w` the witness read as zero past its end. Nothing else is trusted: no transcript, no hash, no
 //! soundness error. The check reads a word past the witness as zero, as `Sat` does.
 //! That `slbc` are the circuit's own bytes, the pinned ones its Lean emitter wrote, is the caller's to ensure.
 //!
@@ -71,11 +72,9 @@ unsafe extern "C" fn sc_pub(cx: u64, k: u64) -> u64 {
 }
 
 /// Whether the compiled check decides circuits of this header: `SLBC` v1, or v2 (uniform row
-/// blocks), with no lookup tables and no reads (the header words at bytes 24 and 28 zero). The
-/// check refuses any other header, and a block with template reads.
+/// blocks). The check refuses any other header (v4 sum rows, `SLCL` calls).
 pub fn lean_checkable(slbc: &[u8]) -> bool {
-    let word = |at: usize| slbc.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().expect("four bytes")));
-    slbc.starts_with(b"SLBC") && matches!(word(4), Some(1 | 2)) && word(24) == Some(0) && word(28) == Some(0)
+    slbc.starts_with(b"SLBC") && matches!(slbc.get(4..8), Some([1 | 2, 0, 0, 0]))
 }
 
 /// The compiled Lean check (`Dsig.Verifier.SlbcCheckC.check`) on the circuit's bytes, its public
@@ -362,6 +361,106 @@ mod tests {
         }
         // Every complemented word breaks its row; a one-bit change of x or y can leave x & y alone.
         assert!(refused >= witness.len(), "{refused}");
+    }
+
+    /// An `SLBC` v2 circuit with both kinds of lookup table and reads flat and in a block, written
+    /// byte by byte as the Lean encoder writes it. Table 0 is public, four entries of two words
+    /// (`10 + i`, `20 + i`); table 1 is the witness slice of words 0 to 3. Public word 4 is the
+    /// address of a flat read of table 0 into words 5 and 6; word 7 addresses a flat read of
+    /// table 1 into word 8. Two instances of a block read table 1 at word `9 + 2r` into word
+    /// `10 + 2r` and table 0 at the index `1 + r` into words `13 + 2r` and `14 + 2r`, beside one
+    /// template AND row `x & x = x`.
+    fn table_circuit() -> Vec<u8> {
+        let mut b = Vec::new();
+        let u32w = |b: &mut Vec<u8>, v: u32| b.extend_from_slice(&v.to_le_bytes());
+        let lin = |b: &mut Vec<u8>, k: u32| {
+            b.extend_from_slice(&0u64.to_le_bytes());
+            b.extend_from_slice(&1u32.to_le_bytes());
+            b.extend_from_slice(&k.to_le_bytes());
+            b.extend_from_slice(&[0, 0]);
+        };
+        let read = |b: &mut Vec<u8>, tid: u32, addr: u32, vals: &[u32]| {
+            b.extend_from_slice(&tid.to_le_bytes());
+            b.extend_from_slice(&(vals.len() as u32).to_le_bytes());
+            lin(b, addr);
+            vals.iter().for_each(|&v| lin(b, v));
+        };
+        b.extend_from_slice(b"SLBC");
+        for v in [2, 17, 1, 0, 0, 2, 2, 1, 4] {
+            u32w(&mut b, v);
+        }
+        for v in [2, 2] {
+            u32w(&mut b, v);
+        }
+        b.push(0);
+        for i in 0..4u64 {
+            b.extend_from_slice(&(10 + i).to_le_bytes());
+            b.extend_from_slice(&(20 + i).to_le_bytes());
+        }
+        for v in [2, 1] {
+            u32w(&mut b, v);
+        }
+        b.push(1);
+        u32w(&mut b, 0);
+        read(&mut b, 0, 4, &[5, 6]);
+        read(&mut b, 1, 7, &[8]);
+        for v in [2, 1, 5, 1, 2] {
+            u32w(&mut b, v);
+        }
+        for (k, (off, stride)) in [(9, 2), (10, 2), (0, 0), (13, 2), (14, 2)].into_iter().enumerate() {
+            if k == 2 {
+                b.push(1);
+            } else {
+                b.push(0);
+                u32w(&mut b, off);
+                u32w(&mut b, stride);
+            }
+        }
+        for _ in 0..3 {
+            lin(&mut b, 0);
+        }
+        read(&mut b, 1, 0, &[1]);
+        read(&mut b, 0, 2, &[3, 4]);
+        b
+    }
+
+    /// The compiled check and `check_witness` agree on the table circuit's witness, on every
+    /// witness with one word changed and on addresses past a table.
+    #[test]
+    fn lean_check_agrees_with_check_witness_on_tables_and_reads() {
+        let slbc = table_circuit();
+        let circuit = LoadedSlabCircuit::from_slbc_bytes(&slbc).expect("the Rust loader reads it");
+        let witness = vec![111, 222, 333, 444, 3, 13, 23, 2, 333, 1, 222, 3, 444, 11, 21, 12, 22];
+        let pub_io = [3];
+        assert!(lean_checkable(&slbc));
+        assert!(circuit.check_witness(&pub_io, &witness).is_ok());
+        assert!(lean_check(&slbc, &pub_io, &witness));
+        let mut refused = 0;
+        for i in 0..witness.len() {
+            for flip in [1u64 << (i % 64), !0, 4] {
+                let mut w = witness.clone();
+                w[i] ^= flip;
+                let rust = circuit.check_witness(&[w[4]], &w).is_ok();
+                assert_eq!(lean_check(&slbc, &[w[4]], &w), rust, "word {i} flip {flip:#x}");
+                refused += usize::from(!rust);
+            }
+        }
+        assert!(refused >= 2 * witness.len(), "{refused}");
+        // The slice table follows its words: change word 2 and the reads of entry 2 with it.
+        let mut w = witness.clone();
+        w[2] = 7;
+        w[8] = 7;
+        assert!(circuit.check_witness(&pub_io, &w).is_ok() && lean_check(&slbc, &pub_io, &w));
+        // Address 4 is past both tables, whatever the values read.
+        for (addr, vals) in [(4usize, [5usize, 6]), (7, [8, 8]), (9, [10, 10])] {
+            let mut w = witness.clone();
+            w[addr] = 4;
+            for v in vals {
+                w[v] = 0;
+            }
+            let p = [w[4]];
+            assert!(circuit.check_witness(&p, &w).is_err() && !lean_check(&slbc, &p, &w), "address word {addr}");
+        }
     }
 
     /// Bytes past the circuit's end, a truncated circuit and another header are refused.
