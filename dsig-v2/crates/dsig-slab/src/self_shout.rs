@@ -6,13 +6,13 @@
 //! timestamp columns. [`SelfShoutCo`] implements both transparent (`CoProver` / `CoVerifier`) and
 //! hiding ([`crate::hidden::Coprocessor`]) modes through one shared implementation.
 
-use dsig_binfield::poly::{eq_eval, eq_table, fold};
+use dsig_binfield::poly::{WordBitMap, eq_eval, eq_table, fold};
 use dsig_binfield::wire::{Reader, Writer};
 use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript};
 use dsig_field::Field;
 use dsig_field::par;
 use dsig_field::rng::XofRng;
-use dsig_field::sumcheck::{bind, pair_products, prove_multivariate_with, prove_product_with};
+use dsig_field::sumcheck::{bind, pair_products, prove_product_with};
 
 use crate::hidden::{self, Algebra, Coprocessor, HiddenShape, Plain, PublicHeader, Tx};
 use crate::layout::{Layout, SegId};
@@ -600,6 +600,86 @@ fn prove_deg2_packed_bits(
     (point, fin[1])
 }
 
+/// The `Base4` one-hot zerocheck `sum_x t0(x) one_hot_poly(tc_0(x) .. tc_5(x), beta)`: the
+/// messages and the end of `prove_multivariate_with(vec![t0, tc..], 3, ..)`, which they equal
+/// value for value, computed without its per-point closure. Pairs where `t0` vanishes on both
+/// halves (the padded digits) add nothing and are skipped; in the first round, where the six
+/// columns are bits, the polynomial at the three message nodes is read from a table of the 4,096
+/// patterns of their pairs.
+fn prove_one_hot(
+    t0: Vec<BinExt>,
+    tc: [Vec<BinExt>; 6],
+    beta: BinExt,
+    mut send: impl FnMut(&[BinExt]) -> BinExt,
+) -> (Vec<BinExt>, Vec<BinExt>) {
+    const NODES: [u64; 3] = [0, 2, 3];
+    let at = |lo: BinExt, hi: BinExt, u: u64| if u == 0 { lo } else { lo ^ (lo ^ hi).mul_node(u) };
+    let mut tables: Vec<Vec<BinExt>> = core::iter::once(t0).chain(tc).collect();
+    let vars = tables[0].len().trailing_zeros() as usize;
+    let bits = tables[1..].iter().all(|t| t.iter().all(|&x| x == BinExt::ZERO || x == BinExt::ONE));
+    let mut point = Vec::with_capacity(vars);
+    for round in 0..vars {
+        let half = tables[0].len() / 2;
+        let tabs = &tables;
+        let msg: [BinExt; 3] = if round == 0 && bits {
+            let pat: Vec<[BinExt; 3]> = (0..1usize << 12)
+                .map(|k| {
+                    NODES.map(|u| {
+                        let v: [BinExt; 6] = core::array::from_fn(|c| {
+                            let (lo, hi) = (BinExt::from_bit(k >> (2 * c) & 1 == 1), BinExt::from_bit(k >> (2 * c + 1) & 1 == 1));
+                            at(lo, hi, u)
+                        });
+                        one_hot_poly(&v, beta)
+                    })
+                })
+                .collect();
+            par::fold_range(
+                half,
+                1 << 10,
+                || [BinExt::ZERO; 3],
+                |mut acc, j| {
+                    let (a0, a1) = (tabs[0][2 * j], tabs[0][2 * j + 1]);
+                    if a0 == BinExt::ZERO && a1 == BinExt::ZERO {
+                        return acc;
+                    }
+                    let mut k = 0usize;
+                    for c in 0..6 {
+                        k |= usize::from(tabs[1 + c][2 * j] == BinExt::ONE) << (2 * c);
+                        k |= usize::from(tabs[1 + c][2 * j + 1] == BinExt::ONE) << (2 * c + 1);
+                    }
+                    for (n, &u) in NODES.iter().enumerate() {
+                        acc[n] ^= at(a0, a1, u) * pat[k][n];
+                    }
+                    acc
+                },
+                |x, y| [x[0] ^ y[0], x[1] ^ y[1], x[2] ^ y[2]],
+            )
+        } else {
+            par::fold_range(
+                half,
+                1 << 9,
+                || [BinExt::ZERO; 3],
+                |mut acc, j| {
+                    let (a0, a1) = (tabs[0][2 * j], tabs[0][2 * j + 1]);
+                    if a0 == BinExt::ZERO && a1 == BinExt::ZERO {
+                        return acc;
+                    }
+                    for (n, &u) in NODES.iter().enumerate() {
+                        let v: [BinExt; 6] = core::array::from_fn(|c| at(tabs[1 + c][2 * j], tabs[1 + c][2 * j + 1], u));
+                        acc[n] ^= at(a0, a1, u) * one_hot_poly(&v, beta);
+                    }
+                    acc
+                },
+                |x, y| [x[0] ^ y[0], x[1] ^ y[1], x[2] ^ y[2]],
+            )
+        };
+        let r = send(&msg);
+        bind(&mut tables, r);
+        point.push(r);
+    }
+    (point, tables.into_iter().map(|t| t[0]).collect())
+}
+
 impl SelfShoutCo {
     fn target_in<A: Algebra>(
         &self,
@@ -733,6 +813,94 @@ impl SelfShoutCo {
         w * pad
     }
 
+    /// The weight of [`Self::weight_table`] as a sum of at most three products: per term the row
+    /// point `p` (`a(i) = eq(p, i)` over the `log_n` row variables) and the column table `b` of
+    /// `2^cv` entries, `W(i, c) = sum_t a_t(i) b_t(c)`.
+    fn weight_factors(&self, plan: &LinearPlan) -> Vec<(Vec<BinExt>, Vec<BinExt>)> {
+        let (cv, tw, vbv, vals) = (self.cv(), self.tuple_words, self.val_bit_vars, self.vals());
+        let (et_j, et_w) = (eq_table(&plan.tau_j), eq_table(&plan.tau_w));
+        let mut vcol = vec![BinExt::ZERO; 1 << cv];
+        for comp in 0..tw {
+            for j in 0..vals {
+                vcol[(comp << vbv) | j] = et_w[comp] * et_j[j];
+            }
+        }
+        let mut out = vec![(plan.tau_i.clone(), vcol)];
+        let mut g = plan.gamma;
+        let mut dcol = vec![BinExt::ZERO; 1 << cv];
+        for m in 0..self.d() {
+            for (col, wt) in self.digit_weights(&plan.r_k, m).0 {
+                dcol[col] ^= g * wt;
+            }
+            g *= plan.gamma;
+        }
+        out.push((plan.r_i.clone(), dcol));
+        if let Some((z_m, z_i)) = &plan.z {
+            let ez_m = eq_table(z_m);
+            let mut ocol = vec![BinExt::ZERO; 1 << cv];
+            for c in 0..6 {
+                for m in 0..self.d() {
+                    ocol[self.one_hot_col(c, m)] ^= g * ez_m[m];
+                }
+                g *= plan.gamma;
+            }
+            out.push((z_i.clone(), ocol));
+        }
+        out
+    }
+
+    /// The linear sum-check `sum_x W(x) q(x)` over the query segment (`x = i << cv | c`, the
+    /// column variables first), sending exactly what [`prove_deg2_packed_bits`] sends on
+    /// [`Self::weight_table`], without a table of the segment's size. With `W = sum_t a_t(i)
+    /// b_t(c)` ([`Self::weight_factors`]): the column rounds run on `b_t` and
+    /// `S_t(c) = sum_i a_t(i) q(i, c)` (one [`fold_shared`] pass over the segment per term, the
+    /// pair sums and folds being linear in `q`), and the row rounds on
+    /// `W'(i) = sum_t b_t~(rho_c) a_t(i)` and `q~(rho_c, i)`. A row of fewer than 64 bits (no
+    /// such query segment in use) takes the dense path.
+    fn prove_linear(&self, plan: &LinearPlan, q: &[u64], mut send: impl FnMut(&[BinExt]) -> BinExt) -> (Vec<BinExt>, BinExt) {
+        let (cv, qv, n) = (self.cv(), self.qv(), 1usize << self.log_n);
+        if cv < 6 {
+            return prove_deg2_packed_bits(self.weight_table(plan), q, send);
+        }
+        debug_assert_eq!(qv, cv + self.log_n);
+        let factors = self.weight_factors(plan);
+        let mut tables: Vec<Vec<BinExt>> = Vec::with_capacity(2 * factors.len());
+        for (p, b) in &factors {
+            tables.push(b.clone());
+            tables.push(crate::pointer_link::fold_shared(q, qv, cv, p));
+        }
+        let mut point = Vec::with_capacity(qv);
+        for _ in 0..cv {
+            let mut s = [BinExt::ZERO; 3];
+            for pair in tables.chunks_exact(2) {
+                let ps = pair_products(&pair[0], &pair[1]);
+                for (x, y) in s.iter_mut().zip(ps) {
+                    *x ^= y;
+                }
+            }
+            let r = send(&deg2_evals_from_pair_products(s));
+            bind(&mut tables, r);
+            point.push(r);
+        }
+        let betas: Vec<BinExt> = tables.chunks_exact(2).map(|pair| pair[0][0]).collect();
+        let rows: Vec<Vec<BinExt>> = factors.iter().map(|(p, _)| eq_table(p)).collect();
+        let w_rows: Vec<BinExt> =
+            par::map_range(n, 1 << 10, |i| rows.iter().zip(&betas).fold(BinExt::ZERO, |acc, (a, &beta)| acc ^ (beta * a[i])));
+        let eq_c = eq_table(&point);
+        let maps: Vec<WordBitMap> =
+            eq_c.chunks_exact(64).map(|c| WordBitMap::new(c.try_into().expect("64 weights"))).collect();
+        let wpr = maps.len();
+        let q_rows: Vec<BinExt> = par::map_range(n, 1 << 10, |i| {
+            maps.iter().enumerate().fold(BinExt::ZERO, |acc, (k, m)| {
+                let word = q[i * wpr + k];
+                if word == 0 { acc } else { acc ^ m.eval(word) }
+            })
+        });
+        let (rest, fin) = prove_deg2_product(w_rows, q_rows, send);
+        point.extend(rest);
+        (point, fin[1])
+    }
+
     fn arena_claim_point(&self, layout: &Layout, tau_j: &[BinExt], tau_w: &[BinExt], r_k: &[BinExt]) -> Vec<BinExt> {
         let point: Vec<BinExt> = tau_j.iter().chain(tau_w).chain(r_k).copied().collect();
         layout.lift_sub(self.arena_seg, &point, 0)
@@ -761,6 +929,7 @@ impl Coprocessor for SelfShoutCo {
         let q = table.segment(self.query_seg);
         let (cv, n, d, vbv, tw, wv) = (self.cv(), 1usize << self.log_n, self.d(), self.val_bit_vars, self.tuple_words, self.wv());
         let (et_j, et_w, et_i) = (eq_table(&tau_j), eq_table(&tau_w), eq_table(&tau_i));
+        let mut phase = crate::slab::PhaseTimer::start();
 
         let vals = self.vals();
         let read = par::fold_range(
@@ -790,6 +959,7 @@ impl Coprocessor for SelfShoutCo {
             |a, b| a ^ b,
         );
         let sent_read = tx.send(LABEL_READ, &[read])[0];
+        phase.lap("shout: read value");
 
         let k_size = 1usize << self.log_k;
         let t_tau: Vec<BinExt> = par::map_range(k_size, 256, |k| {
@@ -891,10 +1061,12 @@ impl Coprocessor for SelfShoutCo {
             }
             e
         };
+        phase.lap("shout: arena and access tables");
         let mut k_rounds = Vec::with_capacity(self.log_k);
         let (r_k, fin) = prove_deg2_product(t_tau, e, tx.rounds(LABEL_K, &mut k_rounds));
         let (t_val, e_val) = (fin[0], fin[1]);
         let sent_te = tx.send(LABEL_K_FINALS, &[t_val, e_val]);
+        phase.lap("shout: arena sum-check");
 
         let mut tables = vec![et_i.clone()];
         for m in 0..d {
@@ -903,10 +1075,12 @@ impl Coprocessor for SelfShoutCo {
                 cols.iter().filter(|&&(col, _)| bit(q, (i << cv) | col)).fold(c, |acc, &(_, wt)| acc ^ wt)
             }));
         }
+        phase.lap("shout: digit tables");
         let mut prod_rounds = Vec::with_capacity(self.log_n);
         let (r_i, fin) = prove_product_with(tables, tx.rounds(LABEL_PROD, &mut prod_rounds));
         let prod_finals = fin[1..].to_vec();
         let sent_prod_finals = tx.send(LABEL_PROD_FINALS, &prod_finals);
+        phase.lap("shout: product sum-check");
 
         let (one_hot, sent_one_hot, z) = if self.base == ShoutDigitBase::Base4 {
             let dv = self.digit_vars();
@@ -938,16 +1112,8 @@ impl Coprocessor for SelfShoutCo {
                     }
                 });
             }
-            let mut tables = Vec::with_capacity(7);
-            tables.push(t0);
-            tables.extend(tc);
             let mut rounds = Vec::with_capacity(dv + self.log_n);
-            let (zp, fin) = prove_multivariate_with(
-                tables,
-                3,
-                move |v: &[BinExt]| v[0] * one_hot_poly(&v[1..], beta),
-                tx.rounds(LABEL_OH, &mut rounds),
-            );
+            let (zp, fin) = prove_one_hot(t0, tc, beta, tx.rounds(LABEL_OH, &mut rounds));
             let finals: [BinExt; 6] = core::array::from_fn(|c| fin[1 + c]);
             let sent_finals: [BinExt; 6] = tx.send(LABEL_OH_FINALS, &finals).try_into().expect("six finals");
             (Some(finals), Some((rounds, sent_finals)), Some((zp[..dv].to_vec(), zp[dv..].to_vec())))
@@ -955,12 +1121,13 @@ impl Coprocessor for SelfShoutCo {
             (None, None, None)
         };
 
+        phase.lap("shout: one-hot zerocheck");
         let gamma = tx.draw_challenge();
         let plan = LinearPlan { tau_j: tau_j.clone(), tau_w: tau_w.clone(), tau_i, r_k: r_k.clone(), r_i, z, gamma };
         let _target = self.target_in::<Plain>(&plan, read, &prod_finals, one_hot.as_ref().map(|f| f.as_slice()));
-        let w = self.weight_table(&plan);
         #[cfg(debug_assertions)]
         {
+            let w = self.weight_table(&plan);
             let got = par::fold_range(
                 w.len(),
                 1 << 12,
@@ -971,8 +1138,9 @@ impl Coprocessor for SelfShoutCo {
             debug_assert_eq!(got, _target);
         }
         let mut lin_rounds = Vec::with_capacity(self.qv());
-        let (rho, value) = prove_deg2_packed_bits(w, q, tx.rounds(LABEL_LIN, &mut lin_rounds));
+        let (rho, value) = self.prove_linear(&plan, q, tx.rounds(LABEL_LIN, &mut lin_rounds));
         let sent_value = tx.send(LABEL_VALUE, &[value])[0];
+        phase.lap("shout: linear sum-check over the queries");
 
         let claims = vec![
             (self.arena_claim_point(table.layout, &tau_j, &tau_w, &r_k), t_val),
@@ -1121,6 +1289,87 @@ mod tests {
         co.fill_arena(&layout, &arena, &mut words);
         co.fill_queries(&layout, &queries, &mut words);
         Setup { layout, co, words, arena, queries }
+    }
+
+    /// The word-wise linear sum-check ([`SelfShoutCo::prove_linear`]) sends what the dense one
+    /// sends on the full weight table and ends at the same point and value: Base2 and Base4, one
+    /// and several tuple words, random plans and arbitrary bits on the query segment (the
+    /// identity is algebraic, honest reads are not needed), challenges taken from the messages.
+    #[test]
+    fn the_word_wise_linear_sum_check_sends_the_dense_messages() {
+        let shapes = [
+            (8, 6, 1, ShoutDigitBase::Base2),
+            (8, 6, 1, ShoutDigitBase::Base4),
+            (12, 7, 3, ShoutDigitBase::Base2),
+            (10, 5, 2, ShoutDigitBase::Base4),
+            (3, 4, 1, ShoutDigitBase::Base2),
+        ];
+        for (seed, &(log_k, log_n, tw, base)) in shapes.iter().enumerate() {
+            let layout = Layout::new(&[
+                ("arena", SelfShoutCo::tuple_arena_vars(log_k, 6, tw)),
+                ("reads", SelfShoutCo::tuple_query_vars(log_k, log_n, 6, tw, base)),
+            ])
+            .unwrap();
+            let co = SelfShoutCo::new_tuple(&layout, "arena", "reads", log_k, log_n, 6, tw, base).unwrap();
+            let mut rng = XofRng::from_seed([seed as u8 + 40; 32]);
+            let mut ext = || BinExt([(); 5].map(|_| dsig_binfield::GF2_64(rng.next_u64())));
+            let mut pts = |k: usize| (0..k).map(|_| ext()).collect::<Vec<_>>();
+            let z = (base == ShoutDigitBase::Base4).then(|| (pts(co.digit_vars()), pts(log_n)));
+            let plan = LinearPlan {
+                tau_j: pts(6),
+                tau_w: pts(co.wv()),
+                tau_i: pts(log_n),
+                r_k: pts(log_k),
+                r_i: pts(log_n),
+                z,
+                gamma: pts(1)[0],
+            };
+            let mut wrng = XofRng::from_seed([seed as u8 + 90; 32]);
+            let q: Vec<u64> = (0..1usize << (co.qv() - 6)).map(|_| wrng.next_u64()).collect();
+            let run = |dense: bool| {
+                let mut msgs = Vec::new();
+                let send = |m: &[BinExt]| {
+                    msgs.push(m.to_vec());
+                    m.iter().fold(BinExt::ONE, |acc, &x| acc * (x + BinExt::ONE)) + BinExt::from_bit(msgs.len() & 1 == 1)
+                };
+                let (pt, v) = if dense { prove_deg2_packed_bits(co.weight_table(&plan), &q, send) } else { co.prove_linear(&plan, &q, send) };
+                (msgs, pt, v)
+            };
+            assert_eq!(run(false), run(true), "shape {log_k} {log_n} {tw} {base:?}");
+        }
+    }
+
+    /// [`prove_one_hot`] sends what the generic degree-3 prover sends and ends at the same
+    /// point and values, on bit columns (the first round's pattern table) with zero rows of `t0`
+    /// (padded digits), and on columns that are not bits.
+    #[test]
+    fn the_one_hot_prover_sends_the_generic_messages() {
+        for (seed, (vars, as_bits)) in [(9usize, true), (6, true), (7, false)].into_iter().enumerate() {
+            let mut rng = XofRng::from_seed([seed as u8 + 7; 32]);
+            let mut ext = || BinExt([(); 5].map(|_| dsig_binfield::GF2_64(rng.next_u64())));
+            let n = 1usize << vars;
+            let t0: Vec<BinExt> = (0..n).map(|x| if x % 8 >= 5 { BinExt::ZERO } else { ext() }).collect();
+            let tc: [Vec<BinExt>; 6] = core::array::from_fn(|c| {
+                (0..n).map(|x| if as_bits { BinExt::from_bit((x * 7 + c * 13 + x / 3) % 5 < 2) } else { BinExt::from_bit(x % 3 == c % 3) + BinExt::from_bit(x % 2 == 1) }).collect()
+            });
+            let beta = ext();
+            let tc = if as_bits { tc } else { tc.map(|t| t.into_iter().map(|v| v * beta + BinExt::ONE).collect()) };
+            let run = |generic: bool| {
+                let mut msgs = Vec::new();
+                let send = |m: &[BinExt]| {
+                    msgs.push(m.to_vec());
+                    m.iter().fold(BinExt::ONE, |acc, &x| acc * (x + BinExt::ONE)) + BinExt::from_bit(msgs.len() & 1 == 1)
+                };
+                let (pt, fin) = if generic {
+                    let tables: Vec<Vec<BinExt>> = core::iter::once(t0.clone()).chain(tc.clone()).collect();
+                    dsig_field::sumcheck::prove_multivariate_with(tables, 3, move |v: &[BinExt]| v[0] * one_hot_poly(&v[1..], beta), send)
+                } else {
+                    prove_one_hot(t0.clone(), tc.clone(), beta, send)
+                };
+                (msgs, pt, fin)
+            };
+            assert_eq!(run(false), run(true), "vars {vars} bits {as_bits}");
+        }
     }
 
     fn run(s: &Setup, words: &[u64]) -> (Outcome, usize) {

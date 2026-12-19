@@ -820,6 +820,7 @@ impl AdjacentLinkCo {
         let (pv, nc) = (h.port_vars(), h.cols());
         let rows = 1usize << h.row_vars();
         let port_stride = 1usize << pv;
+        let mut phase = crate::slab::PhaseTimer::start();
         let gamma_luts: Vec<_> = coins.gamma[..nc].iter().map(|&g| scaled_lut(eq_b, g)).collect();
         let compressed = |w: &[u64], words: &[usize]| -> BinExt {
             words.iter().zip(&gamma_luts).fold(BinExt::ZERO, |acc, (&x, l)| acc ^ l.eval(w[x]))
@@ -849,6 +850,7 @@ impl AdjacentLinkCo {
             };
             tabs[3][base..base + port_stride].fill(n_u);
         }
+        phase.lap("adjacent static: shift tables");
         let mut shift_rounds = Vec::with_capacity(h.row_vars());
         let (point, fin) = prove_multivariate_with(
             tabs,
@@ -860,8 +862,11 @@ impl AdjacentLinkCo {
         // `[en~(pi, rho), P~(pi, rho), N~(rho)]` — 3 values regardless of `P` and `C`.
         let shift_at = [fin[1], fin[2], fin[3]];
         let shift_vals = tx.send(LABEL_SHIFT_FINALS, &shift_at);
+        phase.lap("adjacent static: shift sum-check");
         let m = fold_shared(seg, h.lane_vars + h.stride_vars, h.stride_vars, rho);
+        phase.lap("adjacent static: host folded at the lane point");
         let (batch, claim) = PointerLinkCo::prove_batch_in(table, &Self::host_claims(h, coins, pi, rho, &shift_at), Some(m), tx);
+        phase.lap("adjacent static: host word batch");
         let Some(src) = h.src() else {
             // A public table: the verifier computes `N(rho)` itself.
             let hp = AdjacentHostProof { shift_rounds, shift_vals, lane_rounds: vec![], lane_vals: vec![], batch, src_batch: None };
@@ -881,6 +886,7 @@ impl AdjacentLinkCo {
                 let lane_vals = tx.send(LABEL_LANE_FINALS, &[a_rho2]);
                 let ms = fold_shared(sseg, src.lane_vars + src.stride_vars, src.stride_vars, &rho2);
                 let (src_batch, sclaim) = PointerLinkCo::prove_batch_in(table, &Self::record_claims(h, coins, &rho2, a_rho2), Some(ms), tx);
+                phase.lap("adjacent static: source lane sum-check, fold and batch");
                 (AdjacentHostProof { shift_rounds, shift_vals, lane_rounds, lane_vals, batch, src_batch: Some(src_batch) }, vec![claim, sclaim])
             }
             StaticTarget::Row(r) => {
@@ -1014,6 +1020,7 @@ impl Coprocessor for AdjacentLinkCo {
                 claims.extend(cs);
                 continue;
             };
+            let mut phase = crate::slab::PhaseTimer::start();
             let seg = table.segment(h.seg);
             let (lanes, lw) = (1usize << h.lane_vars, 1usize << (h.stride_vars - BIT_VARS));
             let (pv, nc) = (h.port_vars(), h.cols());
@@ -1051,6 +1058,7 @@ impl Coprocessor for AdjacentLinkCo {
                     tabs[6][base] = BinExt::ONE;
                 }
             }
+            phase.lap("adjacent: shift tables");
             let mu_c = coins.mu_chain[k];
             let mut shift_rounds = Vec::with_capacity(h.row_vars());
             let (point, fin) = prove_multivariate_with(
@@ -1068,6 +1076,7 @@ impl Coprocessor for AdjacentLinkCo {
             let (pi, rho) = point.split_at(pv);
             let shift_at = &fin[1..1 + h.values()];
             let shift_vals = tx.send(LABEL_SHIFT_FINALS, shift_at);
+            phase.lap("adjacent: shift sum-check");
 
             // 2. The lane batch: `X(u)` combines gathered `en` and gathered `P` at `pi`; `Y(u)`
             // combines `A(u)` (and `a(u)` for a chain host).
@@ -1110,6 +1119,7 @@ impl Coprocessor for AdjacentLinkCo {
                 }
                 y_tab[u] = y;
             }
+            phase.lap("adjacent: lane tables");
             let mut lane_rounds = Vec::with_capacity(h.lane_vars);
             let (rho2, _) = prove_multivariate_with(
                 vec![eq_table(rho), x_tab, shift_table(rho, shift), y_tab],
@@ -1117,8 +1127,10 @@ impl Coprocessor for AdjacentLinkCo {
                 |v: &[BinExt]| (v[0] * v[1]) ^ (v[2] * v[3]),
                 tx.rounds(LABEL_LANE, &mut lane_rounds),
             );
+            phase.lap("adjacent: lane sum-check");
             // Gathered values at `(pi, rho2)`, from the segment folded at `rho2`.
             let m = fold_shared(seg, h.lane_vars + h.stride_vars, h.stride_vars, &rho2);
+            phase.lap("adjacent: host folded at the lane point");
             let en_val = h.ports.iter().enumerate().fold(BinExt::ZERO, |acc, (p, port)| acc ^ (eq_pi[p] * m[port.en_word << BIT_VARS]));
             let p_val = h.ports.iter().enumerate().fold(BinExt::ZERO, |acc, (p, port)| {
                 let pv_p = port.val_words.iter().zip(&coins.gamma[..nc]).fold(BinExt::ZERO, |s, (&wd, &gc)| {
@@ -1136,6 +1148,7 @@ impl Coprocessor for AdjacentLinkCo {
             // 3. The word batch over gathered claims.
             let g_claims = Self::word_claims(h, &coins, pi, &rho2, &lane_at);
             let (batch, claim) = PointerLinkCo::prove_batch_in(table, &g_claims, Some(m), tx);
+            phase.lap("adjacent: word batch");
             claims.push(claim);
             hosts.push(AdjacentHostProof { shift_rounds, shift_vals, lane_rounds, lane_vals, batch, src_batch: None });
         }

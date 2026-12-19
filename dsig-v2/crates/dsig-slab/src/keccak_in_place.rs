@@ -640,6 +640,7 @@ impl Coprocessor for KeccakInPlaceCo {
             let r0 = h.draw_challenges(ROW_VARS + n + self.segment_vars());
             Ok((blocks, n, r0))
         })?;
+        let mut phase = crate::slab::PhaseTimer::start();
         let count = 1usize << n;
         let segments = 1 << self.segment_vars();
         let mut inputs = vec![[0; STATE_WORDS]; count * segments];
@@ -654,6 +655,7 @@ impl Coprocessor for KeccakInPlaceCo {
                 }
             }
         }
+        phase.lap("keccak in place: inputs gathered");
         let (boundary, gkr) = if self.mode == BatchMode::Quarter {
             prove_quarter_with_r0(&inputs, &r0, &mut TxGkrChannel(tx))
         } else if self.mode == BatchMode::Compact {
@@ -664,9 +666,11 @@ impl Coprocessor for KeccakInPlaceCo {
             let (states, proof) = prove_with_r0(self.variant, &inputs, &r0, &mut TxGkrChannel(tx));
             (states.claims, proof)
         };
+        phase.lap("keccak in place: GKR");
         if self.mode != BatchMode::Separate {
             let g = self.shared_claims(&blocks, n, &boundary);
             let (batch, claim) = PointerLinkCo::prove_batch_in(table, &g, None, tx);
+            phase.lap("keccak in place: shared host batch");
             return Ok((KeccakInPlaceProof { gkr, vals: vec![], batches: vec![batch] }, vec![claim]));
         }
         let mut all_vals = Vec::with_capacity(boundary.len());
@@ -704,6 +708,7 @@ impl Coprocessor for KeccakInPlaceCo {
             }
             all_vals.push(sent_vals);
         }
+        phase.lap("keccak in place: boundary gathers, host folds and batches");
         Ok((KeccakInPlaceProof { gkr, vals: all_vals, batches }, claims))
     }
 
