@@ -558,4 +558,424 @@ theorem le_maxDepth (d : Nat → Nat) : ∀ T t, t < T → d t ≤ maxDepth d T
 
 end Batch
 
+/-! ## Gates of arity `2^a`
+
+A layer of the batch may multiply `2^a` children at once, `a` levels of the binary trees in one
+sum-check (`a = 2`: the four-child gates of Binary Jolt's product circuit, half the layers). Layer
+`l` of arity `2^a` (`Trees.layerA`):
+
+1. `β_l` and the batched claim, as in `Trees.layer`;
+2. the sum-check over the `n + l` variables of
+   `Σ_y eq(p_l, y) Σ_{t active} β_l^t Π_{c < 2^a} k_{t,c}(y)`, `k_{t,c}(y)` the node
+   `y + 2^(n+l) c` of tree `t`'s level `l + a`; degree `2^a + 1` in each variable (`scRedC`);
+3. the children `k_{t,c}~(y*)`, `2^a` values per active tree, checked against
+   `eq(p_l, y*) Σ_t β_l^t Π_c k_{t,c}~`;
+4. `a` challenges `λ` for all active trees: the `2^a` values of a tree are a table on `a`
+   variables whose extension at `λ` is the next value, `p_{l+a} = y* ++ λ` (`vzeroRed` on the
+   differences from the true children: one flip a coordinate).
+
+A layer's flips are `(T - 1) + (2^a + 1)(n + l) + a` (`Trees.layerA_degSum`): at `a = 2`,
+`(T - 1) + 5 (n + l) + 2` against `2 (T - 1) + 6 (n + l) + 5` for the same two levels by binary
+gates (`Trees.layer_degSum` twice). The claims
+before and after are those of the binary layers (`Trees.inAt l`, `Trees.inAt (l + a)`), so a
+batch may be reduced by any schedule of arities; `batchTreeRedA` runs `k` layers of one arity,
+for trees whose depths are multiples of `a` (a shallower tree is padded with leaves `1`). -/
+
+section Arity
+
+variable {R : Type} [LawfulIntegralDomain R] [DecidableEq R]
+
+omit [DecidableEq R] in
+theorem prodTo_mul (f g : Nat → R) : ∀ n,
+    prodTo (fun i => mul (f i) (g i)) n = mul (prodTo f n) (prodTo g n)
+  | 0 => (one_mul _).symm
+  | n + 1 => by
+    show mul (prodTo (fun i => mul (f i) (g i)) n) (mul (f n) (g n))
+      = mul (mul (prodTo f n) (f n)) (mul (prodTo g n) (g n))
+    rw [prodTo_mul f g n, mul_assoc, mul_assoc, mul_left_comm' (prodTo g n)]
+
+omit [DecidableEq R] in
+theorem prodTo_add (f : Nat → R) (m : Nat) : ∀ n,
+    prodTo f (m + n) = mul (prodTo f m) (prodTo (fun i => f (m + i)) n)
+  | 0 => (mul_one _).symm
+  | n + 1 => by
+    show mul (prodTo f (m + n)) (f (m + n)) = mul (prodTo f m) (mul (prodTo (fun i => f (m + i)) n) (f (m + n)))
+    rw [prodTo_add f m n, mul_assoc]
+
+omit [DecidableEq R] in
+/-- **A node is the product of its `2^a` descendants `a` levels down**: node `y` of the layer on
+`d` variables is the product of the nodes `y + 2^d c`, `c < 2^a`, of the layer on `d + a`. -/
+theorem lay_split (L : Nat → R) (d : Nat) : ∀ (a k y : Nat),
+    prodTo (fun c => lay L (d + a) k (y + 2 ^ d * c)) (2 ^ a) = lay L d (k + a) y
+  | 0, k, y => by
+    show mul one (lay L d k (y + 2 ^ d * 0)) = lay L d k y
+    rw [one_mul, Nat.mul_zero, Nat.add_zero]
+  | a + 1, k, y => by
+    have ih := lay_split L d a (k + 1) y
+    rw [show k + (a + 1) = k + 1 + a by omega, ← ih, Nat.pow_succ, Nat.mul_two, prodTo_add,
+      ← prodTo_mul]
+    apply prodTo_congr
+    intro c _
+    show mul (lay L (d + a + 1) k (y + 2 ^ d * c)) (lay L (d + a + 1) k (y + 2 ^ d * (2 ^ a + c)))
+      = mul (lay L (d + a + 1) k (y + 2 ^ d * c)) (lay L (d + a + 1) k (y + 2 ^ d * c + 2 ^ (d + a)))
+    rw [Nat.mul_add, ← Nat.pow_add, show y + (2 ^ (d + a) + 2 ^ d * c) = y + 2 ^ d * c + 2 ^ (d + a) by omega]
+
+/-- The summand of a layer of arity `2^a`: `eq(pt, y) · Π_{c < 2^a} child_c(y)`. -/
+def levelTermsA (L : Nat → R) (d k a : Nat) (pt : List R) : List (Term R) :=
+  [(one, Factor.full (eqTab pt) ::
+    (List.range (2 ^ a)).map fun c => Factor.full (fun y => lay L (d + a) k (y + 2 ^ d * c)))]
+
+omit [DecidableEq R] in
+theorem cubeSum_levelTermsA (L : Nat → R) (d k a : Nat) (pt : List R) (h : pt.length = d) :
+    cubeSum (levelTermsA L d k a pt) d = mle (lay L d (k + a)) pt := by
+  rw [← sum_eq_mul_eq_mle, h]
+  apply sumTo_congr
+  intro y _
+  show add (mul one (mul (eqTab pt y) (prodAt ((List.range (2 ^ a)).map fun c =>
+      Factor.full (fun y => lay L (d + a) k (y + 2 ^ d * c))) y))) zero = mul (eqTab pt y) (lay L d (k + a) y)
+  rw [one_mul, add_zero, prodAt_range, ← lay_split L d a k y]
+  rfl
+
+omit [DecidableEq R] in
+/-- At the end of its sum-check a layer's summand is `eq(pt, rs)` times the product of the
+children's values, child `c` the fold of the level below at index `c`. -/
+theorem evalMle_levelTermsA (L : Nat → R) (d k a : Nat) (pt rs : List R) (h : rs.length = d) :
+    evalMle (levelTermsA L d k a pt) rs
+      = mul (mle (eqTab pt) rs) (prodTo (fun c => foldAll (lay L (d + a) k) rs c) (2 ^ a)) := by
+  show add (mul one (mul (mle (eqTab pt) rs) (prodMle ((List.range (2 ^ a)).map fun c =>
+      Factor.full (fun y => lay L (d + a) k (y + 2 ^ d * c))) rs))) zero = _
+  rw [one_mul, add_zero, prodMle_range]
+  congr 1
+  apply prodTo_congr
+  intro c _
+  rw [foldAll_eq_mle_low, h]
+  rfl
+
+omit [DecidableEq R] in
+theorem levelTermsA_valid (L : Nat → R) (d k a : Nat) (pt : List R) :
+    TermsValid (levelTermsA L d k a pt) := by
+  intro t ht f hf
+  simp only [levelTermsA, List.mem_singleton] at ht
+  subst ht
+  simp only [List.mem_cons, List.mem_map] at hf
+  rcases hf with rfl | ⟨c, _, rfl⟩ <;> exact Factor.full_valid _
+
+omit [DecidableEq R] in
+theorem levelTermsA_deg (L : Nat → R) (d k a : Nat) (pt : List R) :
+    ∀ t, t ∈ levelTermsA L d k a pt → ∀ i, termDeg t i ≤ 2 ^ a + 1 := by
+  intro t ht i
+  simp only [levelTermsA, List.mem_singleton] at ht
+  subst ht
+  refine Nat.le_trans (List.length_filter_le _ _) ?_
+  simp
+
+namespace Trees
+
+variable (F : Trees R)
+
+/-- The summand of the layer of arity `2^a` at level `l` for the first `t` trees. -/
+def termsA (a l : Nat) (p : List R) (β : R) : Nat → List (Term R)
+  | 0 => []
+  | t + 1 => termsA a l p β t ++
+      (if l < F.d t then scaleTerms (npow β t) (levelTermsA (F.L t) (F.n + l) (F.d t - l - a) a p)
+       else [])
+
+/-- The children's check of the layer on the message of `2^a` values per active tree, in index
+order (child `c` of the tree of rank `ρ` at position `2^a ρ + c`):
+`c' = eq(p, y*) Σ_{t active} β^t Π_c k_{t,c}`. -/
+def checkA (a l : Nat) (o : (BT R × R) × List R × R) (msg : List R) :
+    Option (((BT R × R) × List R) × (Nat → Nat → R)) :=
+  if o.2.1.length = F.n + l ∧ o.2.2 = mul (eqPoints o.1.1.1 o.2.1)
+      (sumTo (fun t => if l < F.d t then mul (npow o.1.2 t)
+        (prodTo (fun c => msg.getD (2 ^ a * F.rank l t + c) zero) (2 ^ a)) else zero) F.T)
+  then some ((o.1, o.2.1), fun t c => msg.getD (2 ^ a * F.rank l t + c) zero)
+  else none
+
+/-- The true children of tree `t` at `y*`: the fold of its level `l + a`, a table on the `a` new
+variables (the sent values themselves for a tree that is not active). -/
+def kidTrue (a l : Nat) (x : ((BT R × R) × List R) × (Nat → Nat → R)) (t : Nat) : Nat → R :=
+  if l < F.d t then foldAll (lay (F.L t) (F.n + l + a) (F.d t - l - a)) x.1.2 else x.2 t
+
+/-- The sent children's differences from the true ones. -/
+def kidDiff (a l : Nat) (x : ((BT R × R) × List R) × (Nat → Nat → R)) (t : Nat) : Nat → R :=
+  fun c => sub (x.2 t c) (F.kidTrue a l x t c)
+
+/-- What the children's reduction carries: the old state's carried claims and the length of `y*`. -/
+def okK (l : Nat) (x : ((BT R × R) × List R) × (Nat → Nat → R)) : Bool :=
+  F.okL l x.1.1.1 && decide (x.1.2.length = F.n + l)
+
+/-- The next state: `p_{l+a} = y* ++ λ`, each tree's value the extension of its sent children at
+`λ`, and the leaf claims of the trees whose last layer this was. -/
+def nextA (a l : Nat) (o : (((BT R × R) × List R) × (Nat → Nat → R)) × List R) (_ : List R) :
+    Option (BT R) :=
+  if o.1.1.1.1.1.length = F.n + l ∧ o.2.length = a then
+    some (o.1.1.2 ++ o.2, fun t => mle (o.1.2 t) o.2, fun t =>
+      if F.d t = l + a then (o.1.1.2 ++ o.2, mle (o.1.2 t) o.2) else o.1.1.1.1.2.2 t)
+  else none
+
+/-- **Layer `l` of the batch with gates of arity `2^a`**: `β`, the sum-check of degree `2^a + 1`
+over `n + l` variables (round messages of step `tagR`), the children (step `tagC`), `a` line
+challenges. -/
+def layerA (a tagR tagC l : Nat) : Red R (BT R) (BT R) :=
+  ((((powRed F.T (F.defects l) (F.okL l)).comp
+    (Red.step 0 (fun c (_ : List R) => some (c, F.target l c.1 c.2))
+      (fun c => F.okL l c.1 && decide (UniPoly.eval ⟨F.defects l c.1⟩ c.2 = zero)))).comp
+    (scRedC tagR (F.n + l) (2 ^ a + 1) (fun c : BT R × R => F.termsA a l c.1.1 c.2 F.T)
+      (fun c => F.okL l c.1))).comp
+    (Red.step tagC (F.checkA a l) (scOut (F.n + l) (fun c : BT R × R => F.termsA a l c.1.1 c.2 F.T)
+      (fun c => F.okL l c.1)))).comp
+    ((vzeroRed a F.T (F.kidDiff a l) (F.okK l)).comp
+      (Red.step 0 (F.nextA a l) (fun o => F.okK l o.1 && decide (o.2.length = a)
+        && (List.range F.T).all (fun t => decide (mle (F.kidDiff a l o.1 t) o.2 = zero)))))
+
+omit [DecidableEq R] in
+theorem cubeSum_termsA (a l : Nat) (p : List R) (β : R) (hp : p.length = F.n + l)
+    (hfit : ∀ t, t < F.T → l < F.d t → l + a ≤ F.d t) : ∀ T', T' ≤ F.T →
+    cubeSum (F.termsA a l p β T') (F.n + l)
+      = sumTo (fun t => if l < F.d t then
+          mul (npow β t) (mle (lay (F.L t) (F.n + l) (F.d t - l)) p) else zero) T'
+  | 0, _ => cubeSum_nil _
+  | t + 1, hT => by
+    rw [termsA, cubeSum_append', cubeSum_termsA a l p β hp hfit t (by omega)]
+    show _ = add _ _
+    congr 1
+    dsimp only
+    split
+    · next h =>
+      have := hfit t (by omega) h
+      rw [cubeSum_scale, cubeSum_levelTermsA _ _ _ _ p hp,
+        show F.d t - l - a + a = F.d t - l by omega]
+    · exact cubeSum_nil _
+
+omit [DecidableEq R] in
+theorem evalMle_termsA (a l : Nat) (p ρ : List R) (β : R) (hp : p.length = F.n + l)
+    (hρ : ρ.length = F.n + l) : ∀ T',
+    evalMle (F.termsA a l p β T') ρ
+      = sumTo (fun t => if l < F.d t then mul (npow β t) (mul (eqPoints p ρ)
+          (prodTo (fun c => foldAll (lay (F.L t) (F.n + l + a) (F.d t - l - a)) ρ c) (2 ^ a))) else zero) T'
+  | 0 => rfl
+  | t + 1 => by
+    rw [termsA, evalMle_append, evalMle_termsA a l p ρ β hp hρ t]
+    show _ = add _ _
+    congr 1
+    dsimp only
+    split
+    · next h =>
+      rw [evalMle_scale, evalMle_levelTermsA _ _ _ _ p ρ hρ, mle_eqTab _ _ (by rw [hp, hρ])]
+    · rfl
+
+omit [DecidableEq R] in
+theorem termsA_valid (a l : Nat) (p : List R) (β : R) : ∀ T', TermsValid (F.termsA a l p β T')
+  | 0 => fun t ht => by cases ht
+  | t + 1 => fun t' ht f hf => by
+    rw [termsA, List.mem_append] at ht
+    rcases ht with ht | ht
+    · exact termsA_valid a l p β t t' ht f hf
+    · split at ht
+      · obtain ⟨t'', ht'', he⟩ := scaleTerms_mem ht
+        rw [he] at hf
+        exact levelTermsA_valid _ _ _ _ p t'' ht'' f hf
+      · cases ht
+
+omit [DecidableEq R] in
+theorem termsA_deg (a l : Nat) (p : List R) (β : R) :
+    ∀ T' t, t ∈ F.termsA a l p β T' → ∀ i, termDeg t i ≤ 2 ^ a + 1
+  | 0 => fun t ht => by cases ht
+  | t + 1 => fun t' ht i => by
+    rw [termsA, List.mem_append] at ht
+    rcases ht with ht | ht
+    · exact termsA_deg a l p β t t' ht i
+    · split at ht
+      · obtain ⟨t'', ht'', he⟩ := scaleTerms_mem ht
+        have := levelTermsA_deg (F.L t) (F.n + l) (F.d t - l - a) a p t'' ht'' i
+        simpa only [termDeg, he] using this
+      · cases ht
+
+omit [DecidableEq R] in
+theorem eval_defectsA (a l : Nat) (x : BT R) (β : R) (hp : x.1.length = F.n + l)
+    (hfit : ∀ t, t < F.T → l < F.d t → l + a ≤ F.d t) :
+    UniPoly.eval ⟨F.defects l x⟩ β
+      = sub (F.target l x β) (cubeSum (F.termsA a l x.1 β F.T) (F.n + l)) := by
+  show UniPoly.evalCoeffs _ β = _
+  rw [defects, evalCoeffs_range, F.cubeSum_termsA a l x.1 β hp hfit F.T (Nat.le_refl _), target,
+    ← sumTo_sub']
+  apply sumTo_congr
+  intro t _
+  split
+  · rw [LawfulCommRing.mul_sub]
+  · rw [LawfulCommRing.mul_zero, LawfulCommRing.sub_self]
+
+/-- **One layer of gates of arity `2^a`.** False claims at level `l` leave false claims at level
+`l + a` except on at most `(T - 1) + (2^a + 1)(n + l) + a` of the layer's challenge values, round
+by round. Hypotheses: `ha` a layer takes at least one level; `hfit` every active tree has `a` more
+levels (the batch's depths are multiples of `a`: `batchTreeRedA_sound`). -/
+theorem layerA_sound (a tagR tagC l : Nat) (ha : 0 < a)
+    (hfit : ∀ t, t < F.T → l < F.d t → l + a ≤ F.d t) :
+    (F.layerA a tagR tagC l).Sound (F.inAt l) (F.inAt (l + a)) := by
+  have pw := powRed_sound (R := R) F.T (F.defects l) (F.okL l) (fun x => by simp [defects])
+  have st := Red.step_sound (R := R) 0 (fun c (_ : List R) => some (c, F.target l c.1 c.2))
+    (fun c : BT R × R => F.okL l c.1 && decide (UniPoly.eval ⟨F.defects l c.1⟩ c.2 = zero))
+    (scIn (F.n + l) (fun c : BT R × R => F.termsA a l c.1.1 c.2 F.T) (fun c => F.okL l c.1))
+    (fun c _ b hb hout => by
+      cases hb
+      simp only [scIn, Bool.and_eq_true, decide_eq_true_eq] at hout
+      simp only [Bool.and_eq_true, decide_eq_true_eq]
+      refine ⟨hout.1, ?_⟩
+      have hp : c.1.1.length = F.n + l := by
+        have := hout.1
+        simp only [okL, Bool.and_eq_true, decide_eq_true_eq] at this
+        exact this.1
+      rw [F.eval_defectsA a l c.1 c.2 hp hfit, ← hout.2, LawfulCommRing.sub_self])
+  have sc := scRedC_sound (R := R) tagR (F.n + l) (2 ^ a + 1) (Nat.succ_pos _)
+    (fun c : BT R × R => F.termsA a l c.1.1 c.2 F.T) (fun c => F.okL l c.1)
+    (fun c => F.termsA_valid a l _ _ _) (fun c t ht i => F.termsA_deg a l _ _ _ t ht i)
+  have ch := Red.step_sound (R := R) tagC (F.checkA a l)
+    (scOut (F.n + l) (fun c : BT R × R => F.termsA a l c.1.1 c.2 F.T) (fun c => F.okL l c.1))
+    (fun x => F.okK l x && (List.range F.T).all (fun t => allZero (F.kidDiff a l x t) a))
+    (fun o msg b hb hout => by
+      simp only [checkA] at hb
+      split at hb
+      · next hc =>
+        cases hb
+        simp only [okK, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true, List.mem_range] at hout
+        obtain ⟨⟨hok, hρ⟩, hab⟩ := hout
+        have hp : o.1.1.1.length = F.n + l := by
+          have := hok
+          simp only [okL, Bool.and_eq_true, decide_eq_true_eq] at this
+          exact this.1
+        simp only [scOut, Bool.and_eq_true, decide_eq_true_eq]
+        refine ⟨⟨hok, hc.1⟩, ?_⟩
+        rw [hc.2, F.evalMle_termsA a l _ _ _ hp hc.1, ← sumTo_mul_left']
+        apply sumTo_congr
+        intro t ht
+        by_cases hact : l < F.d t
+        · rw [ite_eq_left hact, ite_eq_left hact, mul_left_comm']
+          congr 2
+          apply prodTo_congr
+          intro c hc'
+          have h := (allZero_iff _ _).1 (hab t ht) c hc'
+          have h' := eq_of_sub_eq_zero h
+          simp only [kidTrue, hact, ite_true] at h'
+          exact h'
+        · rw [ite_eq_right hact, ite_eq_right hact, LawfulCommRing.mul_zero]
+      · cases hb)
+  have vz := vzeroRed_sound (R := R) a F.T (F.kidDiff a l) (F.okK l)
+  have nx := Red.step_sound (R := R) 0 (F.nextA a l)
+    (fun o : (((BT R × R) × List R) × (Nat → Nat → R)) × List R => F.okK l o.1 && decide (o.2.length = a)
+      && (List.range F.T).all (fun t => decide (mle (F.kidDiff a l o.1 t) o.2 = zero)))
+    (F.inAt (l + a))
+    (fun o msg b hb hout => by
+      simp only [nextA] at hb
+      split at hb
+      · next hpl =>
+        cases hb
+        obtain ⟨hlen, hall⟩ := (F.inAt_iff (l + a) _).1 hout
+        simp only [List.length_append] at hlen
+        have hy : o.1.1.2.length = F.n + l := by omega
+        simp only [okK, okL, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true, List.mem_range]
+        refine ⟨⟨⟨⟨hpl.1, fun t ht => ?_⟩, hy⟩, hpl.2⟩, fun t ht => ?_⟩
+        · -- the trees finished before level `l`
+          split
+          · rfl
+          · next hl =>
+            have h := (hall t ht).2 (by omega)
+            simp only at h
+            rwa [ite_eq_right (by omega)] at h
+        · show mle (fun c => sub (o.1.2 t c) (F.kidTrue a l o.1 t c)) o.2 = zero
+          rw [mle_sub]
+          by_cases hact : l < F.d t
+          · have hfit' := hfit t ht hact
+            have hk : mle (F.kidTrue a l o.1 t) o.2
+                = mle (lay (F.L t) (F.n + l + a) (F.d t - l - a)) (o.1.1.2 ++ o.2) := by
+              simp only [kidTrue, hact, ite_true]
+              show foldAll (foldAll _ o.1.1.2) o.2 0 = foldAll _ (o.1.1.2 ++ o.2) 0
+              rw [foldAll_append]
+            rw [hk]
+            by_cases hl' : l + a < F.d t
+            · have h := (hall t ht).1 hl'
+              simp only at h
+              rw [h, show F.n + (l + a) = F.n + l + a by omega,
+                show F.d t - (l + a) = F.d t - l - a by omega, LawfulCommRing.sub_self]
+            · have hd : F.d t = l + a := by omega
+              have h := (hall t ht).2 hl'
+              simp only [hd, ite_true, treeIn, Bool.and_eq_true, decide_eq_true_eq] at h
+              rw [h.2, hd, show F.n + (l + a) = F.n + l + a by omega,
+                show l + a - l - a = 0 by omega, LawfulCommRing.sub_self]
+          · simp only [kidTrue, hact, ite_false]
+            exact LawfulCommRing.sub_self _
+      · cases hb)
+  exact Red.comp_sound (Red.comp_sound (Red.comp_sound (Red.comp_sound pw st) sc) ch)
+    (Red.comp_sound vz nx)
+
+theorem layerA_degSum (a tagR tagC l : Nat) :
+    degSum (F.layerA a tagR tagC l).deg 0 (F.layerA a tagR tagC l).N
+      = (F.T - 1) + (2 ^ a + 1) * (F.n + l) + a := by
+  simp only [layerA, Red.comp_degSum]
+  show degSum (fun _ => F.T - 1) 0 1 + degSum _ 0 0 + degSum (fun _ => 2 ^ a + 1) 0 (F.n + l)
+    + degSum _ 0 0 + (degSum (fun _ => 1) 0 a + degSum _ 0 0) = _
+  rw [degSum_const _ (2 ^ a + 1) (F.n + l) 0 (fun _ _ => rfl), degSum_const _ 1 a 0 (fun _ _ => rfl)]
+  simp only [degSum]
+  rw [Nat.mul_comm (F.n + l)]
+  omega
+
+end Trees
+
+/-- **The batched tree GKR with gates of arity `2^a`**: `k` layers of the batch `F` from level
+`l`, each taking `a` levels. -/
+def batchTreeRedA (F : Trees R) (a tagR tagC : Nat) : Nat → Nat → Red R (BT R) (BT R)
+  | l, 0 => Red.step 0 (fun x (_ : List R) => some x) (F.inAt l)
+  | l, k + 1 => (F.layerA a tagR tagC l).comp (batchTreeRedA F a tagR tagC (l + a) k)
+
+/-- **The batched tree GKR with gates of arity `2^a`.** For trees whose depths are multiples of
+`a`, from a level `l` that is one: a false claim at level `l` leaves a false claim at level
+`l + a k`, round by round. Hypotheses: `ha` by the arity parameter; `hdiv` by the plan (a tree
+padded with leaves `1` to a multiple of `a` levels); `hl` by the schedule (`l = 0` at the roots). -/
+theorem batchTreeRedA_sound (F : Trees R) (a tagR tagC : Nat) (ha : 0 < a)
+    (hdiv : ∀ t, t < F.T → a ∣ F.d t) :
+    ∀ k l, a ∣ l → (batchTreeRedA F a tagR tagC l k).Sound (F.inAt l) (F.inAt (l + a * k))
+  | 0, l, _ => Red.step_sound_of_iff 0 (fun x => x) (F.inAt l) (F.inAt (l + a * 0)) fun _ => rfl
+  | k + 1, l, hl => by
+    have hfit : ∀ t, t < F.T → l < F.d t → l + a ≤ F.d t := by
+      intro t ht hlt
+      obtain ⟨u, hu⟩ := hl
+      obtain ⟨v, hv⟩ := hdiv t ht
+      rw [hu, hv] at hlt ⊢
+      have huv : u < v := Nat.lt_of_mul_lt_mul_left hlt
+      calc a * u + a = a * (u + 1) := by rw [Nat.mul_succ]
+        _ ≤ a * v := Nat.mul_le_mul_left a huv
+    have h := Red.comp_sound (F.layerA_sound a tagR tagC l ha hfit)
+      (batchTreeRedA_sound F a tagR tagC ha hdiv k (l + a) (Nat.dvd_add hl (Nat.dvd_refl a)))
+    rw [show l + a + a * k = l + a * (k + 1) by rw [Nat.mul_succ]; omega] at h
+    exact h
+
+/-- The flips of `k` layers of arity `2^a` from a level with `d` variables. -/
+def batchNumA (T a : Nat) : Nat → Nat → Nat
+  | _, 0 => 0
+  | d, k + 1 => (T - 1) + (2 ^ a + 1) * d + a + batchNumA T a (d + a) k
+
+theorem batchTreeRedA_degSum (F : Trees R) (a tagR tagC : Nat) :
+    ∀ k l, degSum (batchTreeRedA F a tagR tagC l k).deg 0 (batchTreeRedA F a tagR tagC l k).N
+      = batchNumA F.T a (F.n + l) k
+  | 0, _ => rfl
+  | k + 1, l => by
+    simp only [batchTreeRedA]
+    rw [Red.comp_degSum, F.layerA_degSum, batchTreeRedA_degSum F a tagR tagC k (l + a),
+      ← Nat.add_assoc]
+    rfl
+
+/-- **The batched tree GKR with gates of arity `2^a`, counted.** For false claims at level `l`
+and any prover strategy, the challenge tuples on which every check of `k` layers passes and the
+claims at level `l + a k` are true are at most a `batchNumA T a (n + l) k / |S|` fraction of all
+tuples. Hypotheses as in `batchTreeRedA_sound`. -/
+theorem batchTreeA_count (F : Trees R) (S : List R) (hS : S.Nodup) (a tagR tagC k l : Nat)
+    (ha : 0 < a) (hdiv : ∀ t, t < F.T → a ∣ F.d t) (hl : a ∣ l)
+    (P : Strat R) (x : BT R) (hfalse : F.inAt l x = false) :
+    ((tuples S (batchTreeRedA F a tagR tagC l k).N).filter
+        ((batchTreeRedA F a tagR tagC l k).accepts (F.inAt (l + a * k)) P x)).length * S.length
+      ≤ batchNumA F.T a (F.n + l) k * S.length ^ (batchTreeRedA F a tagR tagC l k).N := by
+  have h := Red.count (batchTreeRedA_sound F a tagR tagC ha hdiv k l hl) S hS P x hfalse
+  rwa [batchTreeRedA_degSum] at h
+
+end Arity
+
 end Dsig.Spine.IntMulSound
