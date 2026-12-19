@@ -1215,13 +1215,36 @@ def tmplOf (cfg : Sym.Cfg) (c : Sym.Code) (start : Nat) : Tmpl :=
       .tree (treeKey false 7 t) t (some (Seg.pubWords 0 depth st.state.stack).length) (Seg.memBases st.state.mem) (Seg.memRecs [] st.state.mem).length (some (st, depth))
     else .stop (stopKey st) st.pc (match st.why with | .literal p => some p | _ => none)
 
+/-- The block's own observations as the lifter numbers them, lifting the block at `start` one
+instruction at a time from the segment entry at base 0 (as `TxSegs.instWords` numbers an
+instance's): each observation's number and the instruction of the block, counted from its first,
+that returned it. The block's closing `JUMP` or `JUMPI` observes nothing and is not lifted. -/
+def ownObs (cfg : Sym.Cfg) (c : Sym.Code) (start : Nat) : List (Nat × Nat) := Id.run do
+  let mut σ := Seg.segEntry start (Seg.segDepth c.getOp start)
+  let mut out : Array (Nat × Nat) := #[]
+  for q in [0:Seg.blockLen c.getOp start] do
+    match Sym.lift cfg c.getOp c.jumpOk none 1 σ with
+    | .ok _ => break
+    | .error s =>
+      if s.why != .fuel then break
+      for k in [σ.obs:s.state.obs] do out := out.push (k, q)
+      σ := s.state
+  return out.toList
+
 /-- An execution's environment at its block's entry, as a template instance at base 0 reads it: its
-stack words as the handed-in words, its memory as the snapshot, its return data. Words the block's
-own observing instructions return read as zero here (`TxSegs.instWords` numbers them by lifting the
-block), so a shape word that is one of them gets offset zero in this count. -/
-def execEnv (ctx : CallContext) (r : Frame.Running) : Sym.Env :=
+stack words as the handed-in words, its memory as the snapshot, its return data; each of the
+block's own observations (`ownObs`, `own`) the word the run's instruction left on the stack and
+the return data it made (the block's entry `r` is instruction `i` of the frame's run `runs`). -/
+def execEnv (ctx : CallContext) (r : Frame.Running) (runs : Array Frame.Running) (i : Nat)
+    (own : List (Nat × Nat)) : Sym.Env :=
   let st := r.state.machine.stack
-  { ctx, store := fun _ => 0, obs := fun n => st.getD n 0, rd := fun _ => r.state.machine.returnData,
+  let stepOf (n : Nat) : Option (Frame.Running × Frame.Running) :=
+    (own.lookup n).bind fun q => match runs[i + q]?, runs[i + q + 1]? with
+      | some r0, some r1 => some (r0, r1)
+      | _, _ => none
+  { ctx, store := fun _ => 0,
+    obs := fun n => if n < Seg.ownBase then st.getD n 0 else ((stepOf n).bind fun (_, r1) => r1.state.machine.stack.head?).getD 0,
+    rd := fun n => if n < Seg.ownBase then r.state.machine.returnData else ((stepOf n).map fun (r0, r1) => Sym.runBytes r0 r1).getD [],
     mem := fun _ k => mb r.state.machine.memory k, msize := fun _ => r.state.machine.memory.size }
 
 /-- The template tree of a shape: at a cut, the tree before the cut followed by the shape's cut leaf. -/
@@ -1249,6 +1272,8 @@ structure LiftBook where
   tmpls : Std.HashMap UInt64 TStat := {}
   /-- Per (code, start) the template key, or none. -/
   lifted : Std.HashMap (Nat × Nat × Nat × Nat) (Option UInt64) := {}
+  /-- Per (code, start) its block's own observations (`ownObs`). -/
+  own : Std.HashMap (Nat × Nat × Nat × Nat) (List (Nat × Nat)) := {}
   /-- Rows of the executions' instances. -/
   inst : TStat := {}
   /-- Executions whose stack is shallower than the block's depth or leaves no room for it. -/
@@ -1327,7 +1352,7 @@ def liftFrame (feats : List Sym.Feature) (tables : Std.HashMap Nat Sym.Code) (lb
           if !lb.tdefs.contains key then
             let (bs, ws) := Seg.shapeWordsOf (Seg.segDepth c.getOp start) t (cut.map (·.1))
             lb := { lb with tdefs := lb.tdefs.insert key (t, nHand, nw, cut, bs, ws), fcTmpl := lb.fcTmpl.add fc }
-          lb := { lb with lifted := lb.lifted.insert k (some key) }
+          lb := { lb with lifted := lb.lifted.insert k (some key), own := lb.own.insert k (ownObs cfg c start) }
           pure (some key)
         | .stop why pc pos =>
           if let some p := pos then lb := { lb with stopAt := lb.stopAt.insert k (why, pc, p) }
@@ -1348,7 +1373,7 @@ def liftFrame (feats : List Sym.Feature) (tables : Std.HashMap Nat Sym.Code) (lb
     let mut skey : Option UInt64 := none
     if let some tk := key then
       if let some (t, nHand, nw, cut, bs, ws) := lb.tdefs[tk]? then
-        let env := execEnv fr.ctx r
+        let env := execEnv fr.ctx r runs i (lb.own.getD k [])
         let sp := Seg.shapeIn ws env
         let sk := mixHash tk (hash (sp.map (·.2)))
         if !lb.tmpls.contains sk then
