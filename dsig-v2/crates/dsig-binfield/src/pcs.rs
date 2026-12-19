@@ -2727,7 +2727,7 @@ fn lane_evals_by<E: ChallengeField>(n_rows: usize, stride: usize, word: impl Fn(
 /// over the words for as many weights as a block's partial sums keep in cache, each group of 64
 /// rows read and transposed once for all of them; `out[i][q]` are the lanes of word `q` of a row
 /// under `eqs[i]`.
-pub(crate) fn lane_evals_multi<E: ChallengeField>(n_rows: usize, stride: usize, word: impl Fn(usize) -> u64 + Sync, eqs: &[&StreamingEq<E>]) -> Vec<Vec<[E; 64]>> {
+pub fn lane_evals_multi<E: ChallengeField>(n_rows: usize, stride: usize, word: impl Fn(usize) -> u64 + Sync, eqs: &[&StreamingEq<E>]) -> Vec<Vec<[E; 64]>> {
     assert!(!eqs.is_empty(), "one weight at least");
     assert!(eqs.iter().all(|e| e.total_len() == n_rows), "one row per point of the high cube");
     assert!(stride >= 1, "at least one word per row");
