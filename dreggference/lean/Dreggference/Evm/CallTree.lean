@@ -291,15 +291,94 @@ structure FrameGas where
   fend : FrameEnd := .halted
 
 /-- **A frame's gas words are its meter's**: on its tree and environment the meter covers every
-node, and from the entry gauge it ends as the published ending says (`none` for a halt; the gas
-left, and for a finish the refund counter, otherwise). Who discharges it: the frame circuit's gas
-rows (the lowering), which check each node's price against one running gas word. -/
+node, and from the entry gauge it ends as the published ending says: `none` for a halt; for a finish
+a path that reaches a return or stop (`Tree.kind`) with the gas left and refund counter; for a revert
+a path that reaches a revert with the gas left. Who discharges it: the frame circuit's gas rows (the
+lowering), which check each node's price against one running gas word, and its ending's kind. -/
 def FrameGas.Meters (fg : FrameGas) (t : Tree) (env : Env) : Prop :=
   t.metered = true ∧
   match fg.fend with
-  | .finished gl rf => ∃ G, t.meter env.ctx.block.rules fg.orig env fg.gauge0 = some G ∧ G.gas = gl ∧ G.refund = rf
-  | .reverted gl => ∃ G, t.meter env.ctx.block.rules fg.orig env fg.gauge0 = some G ∧ G.gas = gl
+  | .finished gl rf => t.kind env = some true ∧
+      ∃ G, t.meter env.ctx.block.rules fg.orig env fg.gauge0 = some G ∧ G.gas = gl ∧ G.refund = rf
+  | .reverted gl => t.kind env = some false ∧
+      ∃ G, t.meter env.ctx.block.rules fg.orig env fg.gauge0 = some G ∧ G.gas = gl
   | .halted => t.meter env.ctx.block.rules fg.orig env fg.gauge0 = none
+
+/-- A result that ends as a published ending says. -/
+def FrameEnd.Res : FrameEnd → Res → Prop
+  | .finished gl rf, r => ∃ out s, r = .finished out s ∧ s.machine.gasLeft = gl ∧ s.substate.refund = rf
+  | .reverted gl, r => ∃ out s, r = .reverted out s ∧ s.machine.gasLeft = gl
+  | .halted, r => ∃ v, r = .halted v
+
+/-- What a published ending hands its caller: the gas left, and what it adds to the caller's refund
+counter (a finish's counter; nothing after a revert or a halt, which hands back no gas). -/
+def FrameEnd.words : FrameEnd → Nat × Int
+  | .finished gl rf => (gl, rf)
+  | .reverted gl => (gl, 0)
+  | .halted => (0, 0)
+
+/-- **A metered frame's run ends as its published ending says.** Without state gas: where the
+frame's gas words are its meter's (`Meters`) and the meter is the gas of the run from the entry gauge
+(`SymMeter.Tree.meter_runWith`), a run that is not `off` finishes, reverts or halts as `fend`
+says, with its gas left and refund. -/
+theorem FrameGas.res {fg : FrameGas} {t : Tree} {env : Env} {sub : Frame → Option (Except Fault Frame.Result)}
+    {e : Frame.State} (hsg : env.ctx.block.rules.stateGas = none) (hM : fg.Meters t env)
+    (hmo : MeterOk (t.meter env.ctx.block.rules fg.orig env fg.gauge0) (t.runWith sub env e))
+    (hoff : t.runWith sub env e ≠ .off) : fg.fend.Res (t.runWith sub env e) := by
+  obtain ⟨hmt, hf⟩ := hM
+  have hk := Tree.kind_runWith sub env hsg t e hmt
+  generalize t.runWith sub env e = r at hmo hoff hk
+  cases hfe : fg.fend with
+  | finished gl rf =>
+    rw [hfe] at hf
+    obtain ⟨hkind, G, hG, hgl, hrf⟩ := hf
+    rw [hG] at hmo
+    rcases hmo with h | ⟨out, s, hr | hr, hg, hrr⟩
+    · exact absurd h hoff
+    · exact ⟨out, s, hr, hg.trans hgl, hrr.trans hrf⟩
+    · subst hr; rw [hkind] at hk; simp [Res.kind] at hk
+  | reverted gl =>
+    rw [hfe] at hf
+    obtain ⟨hkind, G, hG, hgl⟩ := hf
+    rw [hG] at hmo
+    rcases hmo with h | ⟨out, s, hr | hr, hg, _⟩
+    · exact absurd h hoff
+    · subst hr; rw [hkind] at hk; simp [Res.kind] at hk
+    · exact ⟨out, s, hr, hg.trans hgl⟩
+  | halted =>
+    rw [hfe] at hf
+    rw [hf] at hmo
+    rcases hmo with h | h
+    · exact absurd h hoff
+    · exact h
+
+/-- **A call child that ends as published hands its caller the published words.** Without state
+gas, a call child whose result ends as `fe` says settles to a result (not a fault) whose gas left
+and refund are `fe.words`. -/
+theorem FrameEnd.settled {fe : FrameEnd} {r : Sym.Res} {child : Frame} {x : Except Fault Frame.Result}
+    (hk : child.message.kind = .call) (hsg : child.message.context.block.rules.stateGas = none)
+    (hr : fe.Res r) (hx : Res.settled child r = some x) :
+    ∃ res, x = .ok res ∧ res.gasLeft = fe.words.1 ∧ refundOf res = fe.words.2 := by
+  cases fe with
+  | finished gl rf =>
+    obtain ⟨out, s, rfl, hg, hrf⟩ := hr
+    simp only [Res.settled, Jaune.settle, hk, Option.some.injEq] at hx
+    subst hx
+    refine ⟨_, rfl, ?_, ?_⟩
+    · simp only [Frame.Result.ofSuccess, Frame.Result.gasLeft, FrameEnd.words]
+      rw [← hg]; unfold Frame.State.recordTouch; split <;> rfl
+    · simp only [Frame.Result.ofSuccess, refundOf, FrameEnd.words]
+      rw [← hrf]; unfold Frame.State.recordTouch; split <;> rfl
+  | reverted gl =>
+    obtain ⟨out, s, rfl, hg⟩ := hr
+    simp only [Res.settled, Jaune.settle, hsg, Option.some.injEq] at hx
+    subst hx
+    exact ⟨_, rfl, hg, rfl⟩
+  | halted =>
+    obtain ⟨v, rfl⟩ := hr
+    simp only [Res.settled, Option.some.injEq] at hx
+    subst hx
+    exact ⟨_, rfl, rfl, rfl⟩
 
 /-- A frame's circuit, the environment's observations, return data and memory snapshots, with its
 children's, the words the block's table gives its accesses (`CallTreeAcc.Tree.acc`), and its gas
@@ -674,6 +753,7 @@ theorem keyTree_run_eq (T : KeyTree) (hacc : T.Accepted) (cr : Frame.Running) {t
   exact (keyTree_sound _ hacc cr _ hres).eq (Tree.runWith_ne_off _ env t _ hobs)
 
 #assert_std_axioms CallTree.res_sound keyStmt_sound KeyFrame.stmt_sound KeyFrame.stmt_gauge keyFrame_env KeyTree.sound keyTree_sound Tree.runWith_ne_off
+  FrameGas.res FrameEnd.settled
   keyTree_run_eq
 
 end Dreggference.Evm.Sym
