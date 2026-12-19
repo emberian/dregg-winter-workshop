@@ -1102,17 +1102,15 @@ fn bit_mask(word: u64, j: usize) -> u64 {
 
 /// `v` under an all-ones `mask`, zero under a zero one.
 #[inline(always)]
-fn masked<E: MulField>(mask: u64, mut v: E) -> E {
-    for w in v.words_mut() {
-        w.0 &= mask;
-    }
-    v
+fn masked<E: MulField>(mask: u64, v: E) -> E {
+    // The bits are the witness's, as good as random: a select, never a branch.
+    core::hint::select_unpredictable(mask != 0, v, E::ZERO)
 }
 
 /// `sel(bit, v)`: `v` under an all-ones `mask`, one under a zero one.
 #[inline(always)]
 fn select<E: MulField>(mask: u64, v: E) -> E {
-    E::ONE ^ masked(mask, v ^ E::ONE)
+    core::hint::select_unpredictable(mask != 0, v, E::ONE)
 }
 
 /// `col[x] = sel(bit j of words[x], v)`.
@@ -1238,6 +1236,11 @@ fn fixed_leaves<E: MulField>(rows: usize, cols: &[FixedCol<'_, E>], spare: &mut 
 }
 
 /// `sum_{x < count} eq[x] bit[x, s]` for every bit `s` of the run's words `words`.
+///
+/// Eight rows at a time: the 256 subset sums of their `eq` weights are one table, and each bit
+/// position reads the entry of its eight bits (an 8 x 8 bit transpose per byte of the words), so a
+/// word costs eight table reads a row and no branch on a bit; the table, 255 sums, is shared by
+/// every word of the run.
 fn column_evals<E: MulField>(words: &[Vec<u64>], eq: &[E], count: usize) -> Vec<E> {
     let chunk = 64usize;
     par::fold_range(
@@ -1245,10 +1248,28 @@ fn column_evals<E: MulField>(words: &[Vec<u64>], eq: &[E], count: usize) -> Vec<
         1,
         || vec![E::ZERO; 64 * words.len()],
         |mut acc, c| {
-            for x in c * chunk..((c + 1) * chunk).min(count) {
+            let (lo, hi) = (c * chunk, ((c + 1) * chunk).min(count));
+            let mut tab = [E::ZERO; 256];
+            for x0 in (lo..hi).step_by(8) {
+                let k = (hi - x0).min(8);
+                for i in 0..k {
+                    let (e, h) = (eq[x0 + i], 1usize << i);
+                    for b in 0..h {
+                        tab[h + b] = tab[b] ^ e;
+                    }
+                }
+                tab[1 << k..].fill(E::ZERO);
                 for (u, word) in words.iter().enumerate() {
-                    for (j, slot) in acc[64 * u..64 * u + 64].iter_mut().enumerate() {
-                        *slot ^= masked(bit_mask(word[x], j), eq[x]);
+                    let rows = &word[x0..x0 + k];
+                    for p in 0..8 {
+                        // Byte `i` is row `i`'s byte `p`; after the transpose byte `q` holds bit
+                        // `8 p + q` of the eight rows.
+                        let m = rows.iter().enumerate().fold(0u64, |m, (i, &w)| m | (((w >> (8 * p)) & 0xFF) << (8 * i)));
+                        let t = transpose8(m);
+                        let out = &mut acc[64 * u + 8 * p..64 * u + 8 * p + 8];
+                        for (q, slot) in out.iter_mut().enumerate() {
+                            *slot ^= tab[((t >> (8 * q)) & 0xFF) as usize];
+                        }
                     }
                 }
             }
@@ -1259,6 +1280,18 @@ fn column_evals<E: MulField>(words: &[Vec<u64>], eq: &[E], count: usize) -> Vec<
             p
         },
     )
+}
+
+/// The transpose of the 8 x 8 bit matrix whose row `i` is byte `i` (bit `j` of byte `i` to bit `i`
+/// of byte `j`).
+#[inline(always)]
+fn transpose8(mut x: u64) -> u64 {
+    let t = (x ^ (x >> 7)) & 0x00AA_00AA_00AA_00AA;
+    x ^= t ^ (t << 7);
+    let t = (x ^ (x >> 14)) & 0x0000_CCCC_0000_CCCC;
+    x ^= t ^ (t << 14);
+    let t = (x ^ (x >> 28)) & 0x0000_0000_F0F0_F0F0;
+    x ^ t ^ (t << 28)
 }
 
 impl<E: MulField> IntMulCo<E> {
@@ -3348,6 +3381,29 @@ mod tests {
             }
         }
         assert_eq!(pow_weight::<E>(&mul_order(d, &w, &[v, 0, 0, 0, 0])), by_squaring);
+    }
+
+    /// [`column_evals`] against the sum over rows and bits, at counts that end inside a group of
+    /// eight rows and inside a task of 64.
+    fn column_evals_at<E: MulField>() {
+        let mut rng = XofRng::from_seed([0xce; 32]);
+        for count in [1usize, 7, 8, 13, 64, 77, 200] {
+            let words: Vec<Vec<u64>> = (0..2).map(|_| (0..count + 3).map(|_| rng.next_u64()).collect()).collect();
+            let eq: Vec<E> = (0..count + 3).map(|_| E::from_channel(&mut BinTranscript::new(&rng.next_u64().to_le_bytes()))).collect();
+            let got = column_evals(&words, &eq, count);
+            for (u, word) in words.iter().enumerate() {
+                for j in 0..64 {
+                    let want = (0..count).fold(E::ZERO, |acc, x| if (word[x] >> j) & 1 == 1 { acc ^ eq[x] } else { acc });
+                    assert_eq!(got[64 * u + j], want, "{} bits: count {count} word {u} bit {j}", E::BITS);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn column_evals_are_the_sums_of_the_rows_bits() {
+        column_evals_at::<BinExt>();
+        column_evals_at::<BinExt192>();
     }
 
     #[test]
