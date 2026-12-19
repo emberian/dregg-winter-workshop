@@ -1383,6 +1383,20 @@ impl Wiring {
         Ok((h.draw_challenges(mu), arena))
     }
 
+    /// The prover's [`Self::challenges_in`]: the same header, and as many challenges as the
+    /// placement its weights number the constraints by ([`Self::place_compact_blocks`]), without
+    /// the statement's words that the receiver's compiled `WiringC.muOf` reads (a vector the size
+    /// of every list). A placement that disagrees with `muOf` draws a different number of
+    /// challenges than the receiver, which then refuses the proof.
+    fn prover_challenges(&self, layout: &Layout, h: &mut PublicHeader<'_>, generated: bool) -> Result<Vec<BinExt>, WiringError> {
+        if self.is_legacy_flat() {
+            return self.challenges_in(layout, h, generated).map(|(r, _)| r);
+        }
+        let (_, mu) = self.place_compact_blocks()?;
+        self.header_in(layout, h, generated)?;
+        Ok(h.draw_challenges(mu))
+    }
+
     /// Check the statement against the layout and absorb it into `h` (shared by prover and
     /// verifier, transparent and hiding runs): what the transcript holds before the `mu`
     /// challenges are drawn. A generated wiring ([`Self::generated`]) absorbs the one word
@@ -1972,7 +1986,7 @@ impl Wiring {
     fn prove_bound(&self, generated: bool, table: &Bits<'_>, _rng: &mut XofRng, tx: &mut Tx<'_>) -> Result<(WiringProof, Vec<Claim>), WiringError> {
         let n = table.layout.bit_vars();
         let mut phase = crate::slab::PhaseTimer::start();
-        let (r, _) = tx.bind_public_header(|h| self.challenges_in(table.layout, h, generated))?;
+        let r = tx.bind_public_header(|h| self.prover_challenges(table.layout, h, generated))?;
         phase.lap("wiring: header and challenges");
         let ch = self.weights_for(r)?;
         phase.lap("wiring: challenges and weights");
