@@ -72,7 +72,7 @@ theorem map_range_getD {α : Type} (l : List α) (d : α) : (List.range l.length
   intro j h1 h2
   simp [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem h2]
 
-variable [Permutation] (words : List Nat) (pf : Proof) (claims : List (List E × E))
+variable [Permutation] (words : List Nat) (pf : Proof) (claims : List (List E × E)) {Xw : List Nat}
 
 local notation "W" => V words pf claims
 
@@ -320,11 +320,11 @@ section row
 variable (ms : MerkleSuite) (r : Row) (hr : RowOk r) (hdb : ms.db ∈ digestWidths)
 include hr hdb
 
-local notation "WR" => V (descriptorWords ms r) pf claims
+local notation "WR" => V (descriptorWords ms r ++ Xw) pf claims
 
 omit hr in
 theorem digestWords_model : (digestBytes WR >>> 3).toNat = ms.db / 8 := by
-  rw [UInt64.toNat_shiftRight, widthOf_model ms r pf claims hdb]
+  rw [UInt64.toNat_shiftRight, widthOf_model ms r pf claims Xw hdb]
   simp [Nat.shiftRight_eq_div_pow]
 
 /-- The stages from `j` on (the suffix `L` of the row's schedule): the model's `foldStages`, its
@@ -345,14 +345,14 @@ theorem stages_model : ∀ (L : List Nat) (j i n : UInt64) (tk : Tok),
     have hpred := toNat_pred h
     have hp := pos_toNat h
     have hk : (fold WR j).toNat = k := by
-      rw [fold_model ms r pf claims hr j (by omega), List.getD_eq_getElem?_getD]
+      rw [fold_model (Xw := Xw) ms r pf claims hr j (by omega), List.getD_eq_getElem?_getD]
       have : r.folds[j.toNat]? = some k := by
         rw [← List.head?_drop, ← hL]; rfl
       rw [this]; rfl
     have hk64 : k ≤ 64 := by have := hr.folds k (List.mem_of_mem_drop (hL ▸ List.mem_cons_self)); omega
     rw [stages]
     simp only [h, ↓reduceDIte]
-    rw [foldRounds_model (descriptorWords ms r) pf claims _ _ _ (by rw [hk]; omega), hk]
+    rw [foldRounds_model (descriptorWords ms r ++ Xw) pf claims _ _ _ (by rw [hk]; omega), hk]
     have hik : (i + fold WR j).toNat = i.toNat + k := by
       rw [UInt64.toNat_add, hk]; omega
     have hj1 : (j + 1).toNat = j.toNat + 1 := toNat_succ (by omega)
@@ -367,9 +367,9 @@ theorem stages_model : ∀ (L : List Nat) (j i n : UInt64) (tk : Tok),
     · have h1' : j.toNat + 1 < r.folds.length := by
         have := UInt64.lt_iff_toNat_lt.1 h1; simp at this; omega
       simp only [h1, ↓reduceIte, h1']
-      rw [absorbRoot_model (descriptorWords ms r) pf claims j 0 _ _ (by omega) (by have := le_48_of_mem_digestWidths hdb; rw [digestWords_model pf claims ms r hdb]; simp; omega)]
+      rw [absorbRoot_model (descriptorWords ms r ++ Xw) pf claims j 0 _ _ (by omega) (by have := le_48_of_mem_digestWidths hdb; rw [digestWords_model (Xw := Xw) pf claims ms r hdb]; simp; omega)]
       rw [stages_model ks (j + 1) (i + fold WR j) (n - 1) _ hL' hn' hjn' hi']
-      rw [hj1, hik, digestWords_model pf claims ms r hdb]
+      rw [hj1, hik, digestWords_model (Xw := Xw) pf claims ms r hdb]
       simp only [Transcript.absorbDigest, List.range_eq_range', pairsFlat_append, List.append_assoc]
       rfl
     · have h1' : ¬ j.toNat + 1 < r.folds.length := by
@@ -406,7 +406,7 @@ theorem coinsBound_model (ms : MerkleSuite) (r : Row) (hr : rowOk r = true) (hdb
     (hfit : ∀ l ∈ pf.lanes, l.length = 64) (hL : pf.lanes.length < 2 ^ 24) (hF : pf.final.length < 2 ^ 24)
     (tk : Tok) :
     let c := Spine.BinPcsVerify.coinsBound ms r pf tk.tr
-    let tk' := BinPcsC.coinsBound (H := V (descriptorWords ms r) pf claims) tk
+    let tk' := BinPcsC.coinsBound (H := V (descriptorWords ms r ++ Xw) pf claims) tk
     tk'.s = tk.s ++ c.eta :: c.alpha :: pairsFlat c.rs ∧
       tk'.ws = tk.ws ++ (c.powWord :: c.qIdx).map UInt64.ofNat ∧ tk'.ok = tk.ok ∧ tk'.ds = tk.ds := by
   have hr' := RowOk.of hr
@@ -418,22 +418,22 @@ theorem coinsBound_model (ms : MerkleSuite) (r : Row) (hr : rowOk r = true) (hdb
   have hN : (pwordM pf 1 0) = UInt64.ofNat pf.nonce := rfl
   -- the tokens `BinPcsC.coinsBound` passes through, at the model
   let t1 : Tok := { tk with tr := tk.tr.align }
-  have e1 : Ops.align (H := (V (descriptorWords ms r) pf claims)) tk = t1 := rfl
-  have e2 : absorbLanes (H := (V (descriptorWords ms r) pf claims)) 0 (pwordM pf 0 0) t1 = { t1 with tr := absorbLaneLists t1.tr pf.lanes } := by
-    have := absorbLanes_model (descriptorWords ms r) pf claims hfit hL 0 (pwordM pf 0 0) t1 (by rw [hK]; simp)
+  have e1 : Ops.align (H := (V (descriptorWords ms r ++ Xw) pf claims)) tk = t1 := rfl
+  have e2 : absorbLanes (H := (V (descriptorWords ms r ++ Xw) pf claims)) 0 (pwordM pf 0 0) t1 = { t1 with tr := absorbLaneLists t1.tr pf.lanes } := by
+    have := absorbLanes_model (descriptorWords ms r ++ Xw) pf claims hfit hL 0 (pwordM pf 0 0) t1 (by rw [hK]; simp)
     rw [hK, show (0 : UInt64).toNat = 0 from rfl, ← List.range_eq_range', map_range_getD] at this
     exact this
   let ee := (absorbLaneLists t1.tr pf.lanes).challengeExt
   let aa := ee.2.challengeExt
   let t3 : Tok := { tk with tr := aa.2, s := tk.s ++ [ee.1] ++ [aa.1] }
-  have e3 : Ops.drawExt (H := (V (descriptorWords ms r) pf claims)) (Ops.drawExt (H := (V (descriptorWords ms r) pf claims)) { t1 with tr := absorbLaneLists t1.tr pf.lanes }) = t3 := rfl
+  have e3 : Ops.drawExt (H := (V (descriptorWords ms r ++ Xw) pf claims)) (Ops.drawExt (H := (V (descriptorWords ms r ++ Xw) pf claims)) { t1 with tr := absorbLaneLists t1.tr pf.lanes }) = t3 := rfl
   let fs := foldStages ms.db pf r.folds.length r.folds 0 0 aa.2
-  have e4 : stages (H := (V (descriptorWords ms r) pf claims)) 0 0 (nStages (V (descriptorWords ms r) pf claims)) t3 = { t3 with tr := fs.2, s := t3.s ++ pairsFlat fs.1 } :=
-    stages_model pf claims ms r hr' hdb r.folds 0 0 (nStages (V (descriptorWords ms r) pf claims)) t3 rfl (by rw [nStages_model ms r pf claims hr'])
-      (by rw [nStages_model ms r pf claims hr']; simp) (by decide)
+  have e4 : stages (H := (V (descriptorWords ms r ++ Xw) pf claims)) 0 0 (nStages (V (descriptorWords ms r ++ Xw) pf claims)) t3 = { t3 with tr := fs.2, s := t3.s ++ pairsFlat fs.1 } :=
+    stages_model (Xw := Xw) pf claims ms r hr' hdb r.folds 0 0 (nStages (V (descriptorWords ms r ++ Xw) pf claims)) t3 rfl (by rw [nStages_model (Xw := Xw) ms r pf claims hr'])
+      (by rw [nStages_model (Xw := Xw) ms r pf claims hr']; simp) (by decide)
   let t4 : Tok := { t3 with tr := fs.2, s := t3.s ++ pairsFlat fs.1 }
-  have e5 : absorbExts (H := (V (descriptorWords ms r) pf claims)) 3 0 (pwordM pf 0 4) t4 = { t4 with tr := fs.2.absorbExts pf.final } := by
-    have := absorbExts_model (descriptorWords ms r) pf claims 3 0 (pwordM pf 0 4) t4 (by rw [hFl]; simp; omega)
+  have e5 : absorbExts (H := (V (descriptorWords ms r ++ Xw) pf claims)) 3 0 (pwordM pf 0 4) t4 = { t4 with tr := fs.2.absorbExts pf.final } := by
+    have := absorbExts_model (descriptorWords ms r ++ Xw) pf claims 3 0 (pwordM pf 0 4) t4 (by rw [hFl]; simp; omega)
     rw [hFl, show (0 : UInt64).toNat = 0 from rfl, ← List.range_eq_range'] at this
     rw [this]
     have hl : (List.range pf.final.length).map (fun m => pextM pf 3 (UInt64.ofNat m)) = pf.final := by
@@ -446,47 +446,47 @@ theorem coinsBound_model (ms : MerkleSuite) (r : Row) (hr : rowOk r = true) (hdb
     rw [hl]
   let t5 : Tok := { t4 with tr := fs.2.absorbExts pf.final }
   let ts := runRounds (tailRound pf) (Spine.BinPcsVerify.totalFolds r) r.finalVars t5.tr
-  have e6 : tailRounds (H := (V (descriptorWords ms r) pf claims)) (BinPcsC.totalFolds (V (descriptorWords ms r) pf claims)) (finalVars (V (descriptorWords ms r) pf claims)) t5 =
+  have e6 : tailRounds (H := (V (descriptorWords ms r ++ Xw) pf claims)) (BinPcsC.totalFolds (V (descriptorWords ms r ++ Xw) pf claims)) (finalVars (V (descriptorWords ms r ++ Xw) pf claims)) t5 =
       { t5 with tr := ts.2, s := t5.s ++ pairsFlat ts.1 } := by
-    have := tailRounds_model (descriptorWords ms r) pf claims (BinPcsC.totalFolds (V (descriptorWords ms r) pf claims)) (finalVars (V (descriptorWords ms r) pf claims)) t5
+    have := tailRounds_model (descriptorWords ms r ++ Xw) pf claims (BinPcsC.totalFolds (V (descriptorWords ms r ++ Xw) pf claims)) (finalVars (V (descriptorWords ms r ++ Xw) pf claims)) t5
       (by have h1 : r.wordVars ≤ 64 := (show r.bitVars - 6 ≤ 64 by have := hr'.bv70; omega)
           have h2 : r.finalVars ≤ r.wordVars := hr'.fv
-          rw [totalFolds_model ms r pf claims hr', finalVars_model ms r pf claims hr']; omega)
-    rw [totalFolds_model ms r pf claims hr', finalVars_model ms r pf claims hr'] at this
+          rw [totalFolds_model (Xw := Xw) ms r pf claims hr', finalVars_model (Xw := Xw) ms r pf claims hr']; omega)
+    rw [totalFolds_model (Xw := Xw) ms r pf claims hr', finalVars_model (Xw := Xw) ms r pf claims hr'] at this
     exact this
   let t6 : Tok := { t5 with tr := ts.2, s := t5.s ++ pairsFlat ts.1 }
   let ww := (ts.2.absorbWord pf.nonce).drawWord
-  have e7 : Ops.drawWord (H := (V (descriptorWords ms r) pf claims)) (Ops.absorbWord (H := (V (descriptorWords ms r) pf claims)) t6 (pwordM pf 1 0)) =
+  have e7 : Ops.drawWord (H := (V (descriptorWords ms r ++ Xw) pf claims)) (Ops.absorbWord (H := (V (descriptorWords ms r ++ Xw) pf claims)) t6 (pwordM pf 1 0)) =
       { t6 with tr := ww.2, last := UInt64.ofNat ww.1 } := by
     erw [m_absorbWord, m_drawWord]
     simp only [hN, absorbWord_ofNat_toNat]
     rfl
   let t7 : Tok := { t6 with tr := ww.2, last := UInt64.ofNat ww.1 }
-  have e8 : Ops.pushW (H := (V (descriptorWords ms r) pf claims)) t7 (Ops.drawn (H := (V (descriptorWords ms r) pf claims)) t7) = { t7 with ws := tk.ws ++ [UInt64.ofNat ww.1] } := rfl
+  have e8 : Ops.pushW (H := (V (descriptorWords ms r ++ Xw) pf claims)) t7 (Ops.drawn (H := (V (descriptorWords ms r ++ Xw) pf claims)) t7) = { t7 with ws := tk.ws ++ [UInt64.ofNat ww.1] } := rfl
   let t8 : Tok := { t7 with ws := tk.ws ++ [UInt64.ofNat ww.1] }
-  have hqb : (queryBits (V (descriptorWords ms r) pf claims)).toNat = Spine.BinPcsVerify.d0 r - r.folds.headD 0 := queryBits_model ms r pf claims hr'
-  obtain ⟨l, e9⟩ := sampleQueries_model (descriptorWords ms r) pf claims (queryBits (V (descriptorWords ms r) pf claims)) (by rw [hqb]; exact hr'.bits)
-    (queries (V (descriptorWords ms r) pf claims)) t8
-  have hT : (Ops.drawWord (H := (V (descriptorWords ms r) pf claims)) (Ops.absorbWord (H := (V (descriptorWords ms r) pf claims))
-        (tailRounds (H := (V (descriptorWords ms r) pf claims)) (BinPcsC.totalFolds (V (descriptorWords ms r) pf claims)) (finalVars (V (descriptorWords ms r) pf claims))
-          (absorbExts (H := (V (descriptorWords ms r) pf claims)) 3 0 (pwordM pf 0 4) (stages (H := (V (descriptorWords ms r) pf claims)) 0 0 (nStages (V (descriptorWords ms r) pf claims))
-            (Ops.drawExt (H := (V (descriptorWords ms r) pf claims)) (Ops.drawExt (H := (V (descriptorWords ms r) pf claims)) (absorbLanes (H := (V (descriptorWords ms r) pf claims)) 0 (pwordM pf 0 0) (Ops.align (H := (V (descriptorWords ms r) pf claims)) tk)))))))
+  have hqb : (queryBits (V (descriptorWords ms r ++ Xw) pf claims)).toNat = Spine.BinPcsVerify.d0 r - r.folds.headD 0 := queryBits_model (Xw := Xw) ms r pf claims hr'
+  obtain ⟨l, e9⟩ := sampleQueries_model (descriptorWords ms r ++ Xw) pf claims (queryBits (V (descriptorWords ms r ++ Xw) pf claims)) (by rw [hqb]; exact hr'.bits)
+    (queries (V (descriptorWords ms r ++ Xw) pf claims)) t8
+  have hT : (Ops.drawWord (H := (V (descriptorWords ms r ++ Xw) pf claims)) (Ops.absorbWord (H := (V (descriptorWords ms r ++ Xw) pf claims))
+        (tailRounds (H := (V (descriptorWords ms r ++ Xw) pf claims)) (BinPcsC.totalFolds (V (descriptorWords ms r ++ Xw) pf claims)) (finalVars (V (descriptorWords ms r ++ Xw) pf claims))
+          (absorbExts (H := (V (descriptorWords ms r ++ Xw) pf claims)) 3 0 (pwordM pf 0 4) (stages (H := (V (descriptorWords ms r ++ Xw) pf claims)) 0 0 (nStages (V (descriptorWords ms r ++ Xw) pf claims))
+            (Ops.drawExt (H := (V (descriptorWords ms r ++ Xw) pf claims)) (Ops.drawExt (H := (V (descriptorWords ms r ++ Xw) pf claims)) (absorbLanes (H := (V (descriptorWords ms r ++ Xw) pf claims)) 0 (pwordM pf 0 0) (Ops.align (H := (V (descriptorWords ms r ++ Xw) pf claims)) tk)))))))
         (pwordM pf 1 0))) = t7 := by
     rw [e1, e2, e3, e4, e5, e6, e7]
-  have hcb : BinPcsC.coinsBound (H := (V (descriptorWords ms r) pf claims)) tk =
-      sampleQueries (H := (V (descriptorWords ms r) pf claims)) (queryBits (V (descriptorWords ms r) pf claims)) (queries (V (descriptorWords ms r) pf claims)) (Ops.pushW (H := (V (descriptorWords ms r) pf claims)) (Ops.drawWord (H := (V (descriptorWords ms r) pf claims)) (Ops.absorbWord (H := (V (descriptorWords ms r) pf claims))
-        (tailRounds (H := (V (descriptorWords ms r) pf claims)) (BinPcsC.totalFolds (V (descriptorWords ms r) pf claims)) (finalVars (V (descriptorWords ms r) pf claims))
-          (absorbExts (H := (V (descriptorWords ms r) pf claims)) 3 0 (pwordM pf 0 4) (stages (H := (V (descriptorWords ms r) pf claims)) 0 0 (nStages (V (descriptorWords ms r) pf claims))
-            (Ops.drawExt (H := (V (descriptorWords ms r) pf claims)) (Ops.drawExt (H := (V (descriptorWords ms r) pf claims)) (absorbLanes (H := (V (descriptorWords ms r) pf claims)) 0 (pwordM pf 0 0) (Ops.align (H := (V (descriptorWords ms r) pf claims)) tk)))))))
-        (pwordM pf 1 0))) (Ops.drawn (H := (V (descriptorWords ms r) pf claims)) (Ops.drawWord (H := (V (descriptorWords ms r) pf claims)) (Ops.absorbWord (H := (V (descriptorWords ms r) pf claims))
-        (tailRounds (H := (V (descriptorWords ms r) pf claims)) (BinPcsC.totalFolds (V (descriptorWords ms r) pf claims)) (finalVars (V (descriptorWords ms r) pf claims))
-          (absorbExts (H := (V (descriptorWords ms r) pf claims)) 3 0 (pwordM pf 0 4) (stages (H := (V (descriptorWords ms r) pf claims)) 0 0 (nStages (V (descriptorWords ms r) pf claims))
-            (Ops.drawExt (H := (V (descriptorWords ms r) pf claims)) (Ops.drawExt (H := (V (descriptorWords ms r) pf claims)) (absorbLanes (H := (V (descriptorWords ms r) pf claims)) 0 (pwordM pf 0 0) (Ops.align (H := (V (descriptorWords ms r) pf claims)) tk)))))))
+  have hcb : BinPcsC.coinsBound (H := (V (descriptorWords ms r ++ Xw) pf claims)) tk =
+      sampleQueries (H := (V (descriptorWords ms r ++ Xw) pf claims)) (queryBits (V (descriptorWords ms r ++ Xw) pf claims)) (queries (V (descriptorWords ms r ++ Xw) pf claims)) (Ops.pushW (H := (V (descriptorWords ms r ++ Xw) pf claims)) (Ops.drawWord (H := (V (descriptorWords ms r ++ Xw) pf claims)) (Ops.absorbWord (H := (V (descriptorWords ms r ++ Xw) pf claims))
+        (tailRounds (H := (V (descriptorWords ms r ++ Xw) pf claims)) (BinPcsC.totalFolds (V (descriptorWords ms r ++ Xw) pf claims)) (finalVars (V (descriptorWords ms r ++ Xw) pf claims))
+          (absorbExts (H := (V (descriptorWords ms r ++ Xw) pf claims)) 3 0 (pwordM pf 0 4) (stages (H := (V (descriptorWords ms r ++ Xw) pf claims)) 0 0 (nStages (V (descriptorWords ms r ++ Xw) pf claims))
+            (Ops.drawExt (H := (V (descriptorWords ms r ++ Xw) pf claims)) (Ops.drawExt (H := (V (descriptorWords ms r ++ Xw) pf claims)) (absorbLanes (H := (V (descriptorWords ms r ++ Xw) pf claims)) 0 (pwordM pf 0 0) (Ops.align (H := (V (descriptorWords ms r ++ Xw) pf claims)) tk)))))))
+        (pwordM pf 1 0))) (Ops.drawn (H := (V (descriptorWords ms r ++ Xw) pf claims)) (Ops.drawWord (H := (V (descriptorWords ms r ++ Xw) pf claims)) (Ops.absorbWord (H := (V (descriptorWords ms r ++ Xw) pf claims))
+        (tailRounds (H := (V (descriptorWords ms r ++ Xw) pf claims)) (BinPcsC.totalFolds (V (descriptorWords ms r ++ Xw) pf claims)) (finalVars (V (descriptorWords ms r ++ Xw) pf claims))
+          (absorbExts (H := (V (descriptorWords ms r ++ Xw) pf claims)) 3 0 (pwordM pf 0 4) (stages (H := (V (descriptorWords ms r ++ Xw) pf claims)) 0 0 (nStages (V (descriptorWords ms r ++ Xw) pf claims))
+            (Ops.drawExt (H := (V (descriptorWords ms r ++ Xw) pf claims)) (Ops.drawExt (H := (V (descriptorWords ms r ++ Xw) pf claims)) (absorbLanes (H := (V (descriptorWords ms r ++ Xw) pf claims)) 0 (pwordM pf 0 0) (Ops.align (H := (V (descriptorWords ms r ++ Xw) pf claims)) tk)))))))
         (pwordM pf 1 0))))) := rfl
   rw [hT] at hcb
   rw [coinsBound_eq]
   dsimp only
-  rw [hcb, e8, e9, hqb, queries_model ms r pf claims hr']
+  rw [hcb, e8, e9, hqb, queries_model (Xw := Xw) ms r pf claims hr']
   refine ⟨?_, ?_, rfl, rfl⟩
   · show tk.s ++ [ee.1] ++ [aa.1] ++ pairsFlat fs.1 ++ pairsFlat ts.1 = _
     rw [pairsFlat_append]
@@ -501,7 +501,7 @@ theorem coinsBound_model (ms : MerkleSuite) (r : Row) (hr : rowOk r = true) (hdb
 /-- The compiled sum of the folds of stages `j, …, j + n - 1`. -/
 theorem sumFolds_model (ms : MerkleSuite) (r : Row) (hr' : RowOk r) :
     ∀ (n : Nat) (j acc : UInt64), j.toNat + n ≤ r.folds.length → acc.toNat + 64 * n < 2 ^ 64 →
-      (sumFolds (V (descriptorWords ms r) pf claims) j (UInt64.ofNat n) acc).toNat =
+      (sumFolds (V (descriptorWords ms r ++ Xw) pf claims) j (UInt64.ofNat n) acc).toNat =
         acc.toNat + ((r.folds.drop j.toNat).take n).sum
   | 0, j, acc, _, _ => by
     rw [sumFolds]; simp
@@ -513,13 +513,13 @@ theorem sumFolds_model (ms : MerkleSuite) (r : Row) (hr' : RowOk r) :
       rw [toNat_pred hn, toNat_ofNat_lt (by omega), toNat_ofNat_lt (by omega)]; rfl
     have hlt : j.toNat < r.folds.length := by omega
     have hnst := hr'.nst
-    have hf := fold_model ms r pf claims hr' j (by have := hr'.nst; omega)
+    have hf := fold_model (Xw := Xw) ms r pf claims hr' j (by have := hr'.nst; omega)
     have hk : r.folds.getD j.toNat 0 = r.folds[j.toNat] := by
       rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hlt]; rfl
     have hk64 : r.folds[j.toNat] ≤ 64 := by have := hr'.folds _ (List.getElem_mem hlt); omega
     rw [hk] at hf
     rw [sumFolds, dite_cond_eq_true (eq_true hn), hpred]
-    have hacc' : (acc + fold (V (descriptorWords ms r) pf claims) j).toNat = acc.toNat + r.folds[j.toNat] := by
+    have hacc' : (acc + fold (V (descriptorWords ms r ++ Xw) pf claims) j).toNat = acc.toNat + r.folds[j.toNat] := by
       rw [UInt64.toNat_add, hf]; exact Nat.mod_eq_of_lt (by omega)
     rw [sumFolds_model ms r hr' n (j + 1) _ (by rw [toNat_succ (by omega)]; omega)
       (by rw [hacc']; omega), hacc', toNat_succ (by omega)]
@@ -528,52 +528,52 @@ theorem sumFolds_model (ms : MerkleSuite) (r : Row) (hr' : RowOk r) :
 
 /-- **The code's own check takes the descriptor of every row with `rowOk`.** -/
 theorem wordsOk_model (ms : MerkleSuite) (r : Row) (hr : rowOk r = true) :
-    wordsOk (V (descriptorWords ms r) pf claims) = true := by
+    wordsOk (V (descriptorWords ms r ++ Xw) pf claims) = true := by
   have hr' := RowOk.of hr
-  have hbv := bitVars_model ms r pf claims hr'
-  have hwv := wordVars_model ms r pf claims hr'
-  have hd0 := d0_model ms r pf claims hr'
-  have hf0 := fold_model ms r pf claims hr' 0 (by decide)
+  have hbv := bitVars_model (Xw := Xw) ms r pf claims hr'
+  have hwv := wordVars_model (Xw := Xw) ms r pf claims hr'
+  have hd0 := d0_model (Xw := Xw) ms r pf claims hr'
+  have hf0 := fold_model (Xw := Xw) ms r pf claims hr' 0 (by have := hr'.nst1; simp; omega)
   have hhd : r.folds.getD (0 : UInt64).toNat 0 = r.folds.headD 0 := by cases r.folds <;> rfl
   rw [hhd] at hf0
-  have hqb := queryBits_model ms r pf claims hr'
-  have hns := nStages_model ms r pf claims hr'
-  have c1 : (6 : UInt64) ≤ bitVars (V (descriptorWords ms r) pf claims) := UInt64.le_iff_toNat_le.2 (by rw [hbv]; exact hr'.bv6)
-  have c2 : bitVars (V (descriptorWords ms r) pf claims) ≤ 70 := UInt64.le_iff_toNat_le.2 (by rw [hbv]; exact hr'.bv70)
-  have c3 : logInvRate (V (descriptorWords ms r) pf claims) ≤ 63 :=
-    UInt64.le_iff_toNat_le.2 (by rw [logInvRate_model ms r pf claims hr']; exact hr'.lir)
-  have c4 : finalVars (V (descriptorWords ms r) pf claims) ≤ BinPcsC.wordVars (V (descriptorWords ms r) pf claims) :=
-    UInt64.le_iff_toNat_le.2 (by rw [finalVars_model ms r pf claims hr', hwv]; exact hr'.fv)
-  have c4b : finalVars (V (descriptorWords ms r) pf claims) ≤ 16 :=
-    UInt64.le_iff_toNat_le.2 (by rw [finalVars_model ms r pf claims hr']; exact hr'.fv16)
-  have c6b : (sumFolds (V (descriptorWords ms r) pf claims) 0 (nStages (V (descriptorWords ms r) pf claims)) 0 ==
-      BinPcsC.totalFolds (V (descriptorWords ms r) pf claims)) = true := by
-    have hsum := sumFolds_model pf claims ms r hr' r.folds.length 0 0 (by simp)
+  have hqb := queryBits_model (Xw := Xw) ms r pf claims hr'
+  have hns := nStages_model (Xw := Xw) ms r pf claims hr'
+  have c1 : (6 : UInt64) ≤ bitVars (V (descriptorWords ms r ++ Xw) pf claims) := UInt64.le_iff_toNat_le.2 (by rw [hbv]; exact hr'.bv6)
+  have c2 : bitVars (V (descriptorWords ms r ++ Xw) pf claims) ≤ 70 := UInt64.le_iff_toNat_le.2 (by rw [hbv]; exact hr'.bv70)
+  have c3 : logInvRate (V (descriptorWords ms r ++ Xw) pf claims) ≤ 63 :=
+    UInt64.le_iff_toNat_le.2 (by rw [logInvRate_model (Xw := Xw) ms r pf claims hr']; exact hr'.lir)
+  have c4 : finalVars (V (descriptorWords ms r ++ Xw) pf claims) ≤ BinPcsC.wordVars (V (descriptorWords ms r ++ Xw) pf claims) :=
+    UInt64.le_iff_toNat_le.2 (by rw [finalVars_model (Xw := Xw) ms r pf claims hr', hwv]; exact hr'.fv)
+  have c4b : finalVars (V (descriptorWords ms r ++ Xw) pf claims) ≤ 16 :=
+    UInt64.le_iff_toNat_le.2 (by rw [finalVars_model (Xw := Xw) ms r pf claims hr']; exact hr'.fv16)
+  have c6b : (sumFolds (V (descriptorWords ms r ++ Xw) pf claims) 0 (nStages (V (descriptorWords ms r ++ Xw) pf claims)) 0 ==
+      BinPcsC.totalFolds (V (descriptorWords ms r ++ Xw) pf claims)) = true := by
+    have hsum := sumFolds_model (Xw := Xw) pf claims ms r hr' r.folds.length 0 0 (by simp)
       (by have := hr'.nst; simp; omega)
-    have hn : nStages (V (descriptorWords ms r) pf claims) = UInt64.ofNat r.folds.length := rfl
+    have hn : nStages (V (descriptorWords ms r ++ Xw) pf claims) = UInt64.ofNat r.folds.length := rfl
     rw [hn]
     apply beq_iff_eq.2
     apply UInt64.toNat_inj.1
-    rw [hsum, totalFolds_model ms r pf claims hr']
+    rw [hsum, totalFolds_model (Xw := Xw) ms r pf claims hr']
     simp only [UInt64.toNat_zero, Nat.zero_add, List.drop_zero, List.take_length]
     rw [hr'.sum]; rfl
-  have c4c : powBits (V (descriptorWords ms r) pf claims) ≤ 63 :=
-    UInt64.le_iff_toNat_le.2 (by rw [powBits_model ms r pf claims hr']; exact hr'.pow)
-  have c4d : (1 : UInt64) ≤ nStages (V (descriptorWords ms r) pf claims) := UInt64.le_iff_toNat_le.2 (by rw [hns]; exact hr'.nst1)
-  have c5 : nStages (V (descriptorWords ms r) pf claims) ≤ 64 := UInt64.le_iff_toNat_le.2 (by rw [hns]; exact hr'.nst)
-  have c6 : allFrom (nStages (V (descriptorWords ms r) pf claims)) (fun j => fold (V (descriptorWords ms r) pf claims) j ≤ 16) 0 = true := by
+  have c4c : powBits (V (descriptorWords ms r ++ Xw) pf claims) ≤ 63 :=
+    UInt64.le_iff_toNat_le.2 (by rw [powBits_model (Xw := Xw) ms r pf claims hr']; exact hr'.pow)
+  have c4d : (1 : UInt64) ≤ nStages (V (descriptorWords ms r ++ Xw) pf claims) := UInt64.le_iff_toNat_le.2 (by rw [hns]; exact hr'.nst1)
+  have c5 : nStages (V (descriptorWords ms r ++ Xw) pf claims) ≤ 64 := UInt64.le_iff_toNat_le.2 (by rw [hns]; exact hr'.nst)
+  have c6 : allFrom (nStages (V (descriptorWords ms r ++ Xw) pf claims)) (fun j => fold (V (descriptorWords ms r ++ Xw) pf claims) j ≤ 16) 0 = true := by
     apply allFrom_true
     intro j _ hj
     rw [hns] at hj
-    have hle : (fold (V (descriptorWords ms r) pf claims) j).toNat ≤ 16 := by
-      rw [fold_model ms r pf claims hr' j (by have := hr'.nst; omega), List.getD_eq_getElem?_getD,
+    have hle : (fold (V (descriptorWords ms r ++ Xw) pf claims) j).toNat ≤ 16 := by
+      rw [fold_model (Xw := Xw) ms r pf claims hr' j (by have := hr'.nst; omega), List.getD_eq_getElem?_getD,
         List.getElem?_eq_getElem hj]
       exact hr'.folds _ (List.getElem_mem hj)
     exact decide_eq_true (UInt64.le_iff_toNat_le.2 hle)
-  have c7 : fold (V (descriptorWords ms r) pf claims) 0 ≤ BinPcsC.d0 (V (descriptorWords ms r) pf claims) := UInt64.le_iff_toNat_le.2 (by rw [hf0, hd0]; exact hr'.f0)
-  have c8 : BinPcsC.d0 (V (descriptorWords ms r) pf claims) < 64 := UInt64.lt_iff_toNat_lt.2 (by rw [hd0]; exact hr'.d0)
-  have c9 : queries (V (descriptorWords ms r) pf claims) < 0x1000000 :=
-    UInt64.lt_iff_toNat_lt.2 (by rw [queries_model ms r pf claims hr']; exact hr'.q)
+  have c7 : fold (V (descriptorWords ms r ++ Xw) pf claims) 0 ≤ BinPcsC.d0 (V (descriptorWords ms r ++ Xw) pf claims) := UInt64.le_iff_toNat_le.2 (by rw [hf0, hd0]; exact hr'.f0)
+  have c8 : BinPcsC.d0 (V (descriptorWords ms r ++ Xw) pf claims) < 64 := UInt64.lt_iff_toNat_lt.2 (by rw [hd0]; exact hr'.d0)
+  have c9 : queries (V (descriptorWords ms r ++ Xw) pf claims) < 0x1000000 :=
+    UInt64.lt_iff_toNat_lt.2 (by rw [queries_model (Xw := Xw) ms r pf claims hr']; exact hr'.q)
   simp only [wordsOk, c1, c2, c3, c4, c4b, c4c, c4d, c5, c6, c6b, c7, c8, c9, decide_true, Bool.and_self]
 
 omit [Permutation] in
@@ -629,10 +629,10 @@ than `2^31`, so the compiled instance's token `len + 2^32 lenW` is exact through
 theorem coinsBound_room (ms : MerkleSuite) (r : Row) (hr : rowOk r = true) (hdb : ms.db ∈ digestWidths)
     (hfit : ∀ l ∈ pf.lanes, l.length = 64) (hL : pf.lanes.length < 2 ^ 24) (hF : pf.final.length < 2 ^ 24)
     (tk : Tok) (h1 : tk.s.length < 2 ^ 30) (h2 : tk.ws.length < 2 ^ 30) :
-    (BinPcsC.coinsBound (H := V (descriptorWords ms r) pf claims) tk).s.length < 2 ^ 31 ∧
-      (BinPcsC.coinsBound (H := V (descriptorWords ms r) pf claims) tk).ws.length < 2 ^ 31 := by
+    (BinPcsC.coinsBound (H := V (descriptorWords ms r ++ Xw) pf claims) tk).s.length < 2 ^ 31 ∧
+      (BinPcsC.coinsBound (H := V (descriptorWords ms r ++ Xw) pf claims) tk).ws.length < 2 ^ 31 := by
   have hr' := RowOk.of hr
-  obtain ⟨hs, hws, -⟩ := coinsBound_model pf claims ms r hr hdb hfit hL hF tk
+  obtain ⟨hs, hws, -⟩ := coinsBound_model (Xw := Xw) pf claims ms r hr hdb hfit hL hF tk
   rw [hs, hws, coinsBound_eq]
   dsimp only
   have hsum := sum_le_of_le r.folds 64 (fun k hk => by have := hr'.folds k hk; omega)
@@ -645,10 +645,10 @@ theorem coinsBound_room (ms : MerkleSuite) (r : Row) (hr : rowOk r = true) (hdb 
 /-- **The export runs the replay**: on the descriptor of a row with `rowOk` and a token with
 `room`, `coinsBoundChecked` (the export `bp_coins_bound`) is `coinsBound`. -/
 theorem coinsBoundChecked_model (ms : MerkleSuite) (r : Row) (hr : rowOk r = true) (tk : Tok)
-    (hroom : room (H := V (descriptorWords ms r) pf claims) tk = true) :
-    coinsBoundChecked (H := V (descriptorWords ms r) pf claims) tk = BinPcsC.coinsBound (H := V (descriptorWords ms r) pf claims) tk := by
+    (hroom : room (H := V (descriptorWords ms r ++ Xw) pf claims) tk = true) :
+    coinsBoundChecked (H := V (descriptorWords ms r ++ Xw) pf claims) tk = BinPcsC.coinsBound (H := V (descriptorWords ms r ++ Xw) pf claims) tk := by
   unfold coinsBoundChecked
-  rw [wordsOk_model pf claims ms r hr, hroom]
+  rw [wordsOk_model (Xw := Xw) pf claims ms r hr, hroom]
   rfl
 
 #assert_std_axioms absorbExts_model absorbLanes_model absorbRoot_model foldRounds_model tailRounds_model

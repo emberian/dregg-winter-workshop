@@ -60,7 +60,7 @@ abbrev fcAtP (tws : Subspaces) (r : Row) (fc : List E) (pos : Nat) : E :=
 
 section words
 
-variable [Permutation] (words : List Nat) (pf : Proof) (claims : List (List E × E))
+variable [Permutation] (words : List Nat) (pf : Proof) (claims : List (List E × E)) {Xw : List Nat}
 
 local notation "W" => V words pf claims
 
@@ -156,9 +156,9 @@ end words
 
 section row
 
-variable [Permutation] (ms : MerkleSuite) (r : Row) (pf : Proof) (claims : List (List E × E))
+variable [Permutation] (ms : MerkleSuite) (r : Row) (pf : Proof) (claims : List (List E × E)) {Xw : List Nat}
 
-local notation "W" => V (descriptorWords ms r) pf claims
+local notation "W" => V (descriptorWords ms r ++ Xw) pf claims
 
 theorem consts_eq (hr : RowOk r) :
     BinPcsC.finalVars W = UInt64.ofNat r.finalVars ∧ BinPcsC.totalFolds W = UInt64.ofNat (totalFolds r) ∧
@@ -166,12 +166,12 @@ theorem consts_eq (hr : RowOk r) :
       logInvRate W = UInt64.ofNat r.logInvRate := by
   have := hr.bv70; have := hr.fv; have := hr.d0; have := hr.lir
   refine ⟨?_, ?_, ?_, ?_, ?_⟩ <;> apply UInt64.toNat_inj.1
-  · rw [finalVars_model ms r pf claims hr, toNat_small (by omega)]
-  · rw [totalFolds_model ms r pf claims hr, toNat_small (by show r.bitVars - 6 - r.finalVars < _; omega)]; rfl
-  · rw [d0_model ms r pf claims hr, toNat_small (show d0 r < 2 ^ 64 by show r.bitVars - 6 + r.logInvRate < _; omega)]; rfl
-  · rw [wordVars_model ms r pf claims hr, toNat_small (by show r.bitVars - 6 - r.finalVars + r.finalVars < _; omega)]
+  · rw [finalVars_model (Xw := Xw) ms r pf claims hr, toNat_small (by omega)]
+  · rw [totalFolds_model (Xw := Xw) ms r pf claims hr, toNat_small (by show r.bitVars - 6 - r.finalVars < _; omega)]; rfl
+  · rw [d0_model (Xw := Xw) ms r pf claims hr, toNat_small (show d0 r < 2 ^ 64 by show r.bitVars - 6 + r.logInvRate < _; omega)]; rfl
+  · rw [wordVars_model (Xw := Xw) ms r pf claims hr, toNat_small (by show r.bitVars - 6 - r.finalVars + r.finalVars < _; omega)]
     show r.bitVars - 6 = r.bitVars - 6 - r.finalVars + r.finalVars; omega
-  · rw [logInvRate_model ms r pf claims hr, toNat_small (by omega)]
+  · rw [logInvRate_model (Xw := Xw) ms r pf claims hr, toNat_small (by omega)]
 
 /-- **The compiled point-form check** (`finalGo`) at the last stage's positions `i, …, i + n - 1`
 (words from `pq`) against their folds (scratch indices from `pfi`), the final polynomial's low
@@ -198,7 +198,7 @@ theorem finalGo_model (hr : RowOk r) (L : List (GF2_64 × List GF2_64)) (hL : �
   | n + 1, i, t, hin, hq24, hws, hcb, hcbl, hpq, hp64, hpql, hfi, hfo, hpfil, hwl, hroom => by
     have hfv16 := hr.fv16; have hd064 := hr.d0; have hbv := hr.bv70; have hfvw := hr.fv
     obtain ⟨hp, hs⟩ := toNat_ofNat_succ_pred (n := n) (by omega)
-    obtain ⟨efv, etf, ed0, ewv, -⟩ := consts_eq ms r pf claims hr
+    obtain ⟨efv, etf, ed0, ewv, -⟩ := consts_eq (Xw := Xw) ms r pf claims hr
     have hi : i < lq.length := by omega
     have hpos : Ops.getW (H := W) t (UInt64.ofNat pq + UInt64.ofNat i) = UInt64.ofNat (lq.getD i 0) := by
       rw [ofNat_add, m_getW, toNat_small (by omega)]; exact hpq i hi
@@ -208,18 +208,18 @@ theorem finalGo_model (hr : RowOk r) (L : List (GF2_64 × List GF2_64)) (hL : �
     simp only [hp, ↓reduceDIte]
     rw [hs, hpos, efv, etf, ed0, ewv, BinPcsCClimb.shl_ofNat (by omega)]
     have hd0 : d0 r < 2 ^ 20 := by show r.bitVars - 6 + r.logInvRate < _; omega
-    obtain ⟨mid, hml, hm⟩ := fcSteps_model (descriptorWords ms r) pf claims (d0 r) hd0 L hL hLn pre X hb r.finalVars
+    obtain ⟨mid, hml, hm⟩ := fcSteps_model (descriptorWords ms r ++ Xw) pf claims (d0 r) hd0 L hL hLn pre X hb r.finalVars
       (totalFolds r) (lq.getD i 0) cb t (fun k => pf.final.getD k zero) hws hcb hcbl
       (by have := Nat.pow_le_pow_right (show 0 < 2 by decide) (show r.finalVars + 1 ≤ 17 by omega); omega)
       (by show r.bitVars - 6 - r.finalVars + r.finalVars < _; omega) hposlt
     rw [hm]
     generalize hF : fcAtF L.toArray (totalFolds r) r.finalVars (lq.getD i 0) (fun k => pf.final.getD k zero) = F at *
-    have hlast := BinPcsCAlgebra.get_last' ms r pf claims { t with s := t.s ++ mid ++ [F] } (t.s ++ mid) F rfl
+    have hlast := BinPcsCAlgebra.get_last' (Xw := Xw) ms r pf claims { t with s := t.s ++ mid ++ [F] } (t.s ++ mid) F rfl
       (by simp only [List.length_append]; have := Nat.pow_le_pow_right (show 0 < 2 by decide) (show r.finalVars + 1 ≤ 17 by omega); omega)
     rw [hlast]
     have hhi : pextM pf 3 (UInt64.ofNat (2 ^ r.finalVars)) = pf.final.getD (2 ^ r.finalVars) zero := by
       simp [pextM, toNat_small (show 2 ^ r.finalVars < 2 ^ 64 from Nat.pow_lt_pow_right (by decide) (by omega))]
-    have hpt := BinPcsCTwiddle.pointC_model (descriptorWords ms r) pf claims ({ t with s := t.s ++ mid ++ [F] } : Tok)
+    have hpt := BinPcsCTwiddle.pointC_model (descriptorWords ms r ++ Xw) pf claims ({ t with s := t.s ++ mid ++ [F] } : Tok)
       (d0 r) hd0 L hL hLn pre X hws hb (totalFolds r + r.finalVars)
       (by show r.bitVars - 6 - r.finalVars + r.finalVars < _; omega) (UInt64.ofNat (lq.getD i 0) >>> UInt64.ofNat r.finalVars)
     have hshr : (UInt64.ofNat (lq.getD i 0) >>> UInt64.ofNat r.finalVars).toNat = lq.getD i 0 / 2 ^ r.finalVars := by

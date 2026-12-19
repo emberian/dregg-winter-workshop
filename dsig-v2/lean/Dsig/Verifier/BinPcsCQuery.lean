@@ -208,9 +208,9 @@ theorem shr_succ_mul {p k : Nat} (hp : p < 2 ^ 64) (hk : k ≤ 64) : (p >>> k + 
 
 section model
 
-variable [Permutation] (ms : MerkleSuite) (r : Row) (pf : Proof) (claims : List (List E × E))
+variable [Permutation] (ms : MerkleSuite) (r : Row) (pf : Proof) (claims : List (List E × E)) {Xw : List Nat}
 
-local notation "W" => V (descriptorWords ms r) pf claims
+local notation "W" => V (descriptorWords ms r ++ Xw) pf claims
 
 theorem m_pword45 (s : Nat) (hs : s < 2 ^ 64) :
     Ops.pword W 4 (UInt64.ofNat s) = UInt64.ofNat (pf.openings.getD s default).base.length ∧
@@ -221,6 +221,7 @@ theorem m_pword45 (s : Nat) (hs : s < 2 ^ 64) :
   · show pwordM pf 5 (UInt64.ofNat s) = _
     simp [pwordM, toNat_small hs, List.getD_eq_getElem?_getD]
 
+variable (Xw) in
 /-- **What `finalCheck_model` states**, in the form `stagesC_model` takes it: the final check at
 the last stage's positions `lq` (words from `pq`, below `2^(finalVars + logInvRate)`, the final
 codeword's length) and folds `lf` (scratch indices
@@ -252,7 +253,7 @@ within the lemmas' ceilings, and `FinalCheckSpec` (`finalCheck_model`). -/
 theorem stagesC_model (hr : RowOk r) (hfit : Fits pf) (L : List (GF2_64 × List GF2_64))
     (hL : ∀ p ∈ L, p.2.length ≤ d0 r) (hLn : L.length < 2 ^ 20) (pre : List UInt64) (hpre : pre.length < 2 ^ 40)
     (c0 T : Nat) (fc : Array (E × E)) (hT : c0 + 3 + 2 * T < 2 ^ 40) (hT20 : T + 1 < 2 ^ 20)
-    (fin : List Nat → List E → Bool) (hfin : FinalCheckSpec ms r pf claims pre (d0 r) L fin) :
+    (fin : List Nat → List E → Bool) (hfin : FinalCheckSpec ms r pf claims Xw pre (d0 r) L fin) :
     ∀ (ks : List Nat) (s d step pq pfi : Nat) (prev : List Nat) (folds : List E) (t : Tok) (X : List UInt64),
       ks = r.folds.drop s → 1 ≤ s → step + ks.sum ≤ T → ks.sum ≤ d → d < 64 →
       d = r.finalVars + r.logInvRate + ks.sum → (∀ x ∈ prev, x < 2 ^ d) →
@@ -268,11 +269,11 @@ theorem stagesC_model (hr : RowOk r) (hfit : Fits pf) (L : List (GF2_64 × List 
       (stagesC (H := W) (UInt64.ofNat c0) (UInt64.ofNat pre.length) (UInt64.ofNat L.length) (UInt64.ofNat s)
           (UInt64.ofNat ks.length) (UInt64.ofNat d) (UInt64.ofNat step) (UInt64.ofNat pq) (UInt64.ofNat prev.length)
           (UInt64.ofNat pfi) t).ok =
-        (t.ok && stagesOk (suiteW (descriptorWords ms r)) L.toArray fc pf fin ks s d step prev folds) := by
+        (t.ok && stagesOk (suiteW (descriptorWords ms r ++ Xw)) L.toArray fc pf fin ks s d step prev folds) := by
   have hd0 : BinPcsC.d0 W = UInt64.ofNat (d0 r) := by
     apply UInt64.toNat_inj.1
     have hd0e : Spine.BinPcsVerify.d0 r = r.bitVars - 6 + r.logInvRate := rfl
-    rw [d0_model ms r pf claims hr, toNat_small (by have := hr.d0; omega), hd0e]
+    rw [d0_model (Xw := Xw) ms r pf claims hr, toNat_small (by have := hr.d0; omega), hd0e]
   intro ks
   induction ks with
   | nil =>
@@ -301,7 +302,7 @@ theorem stagesC_model (hr : RowOk r) (hfit : Fits pf) (L : List (GF2_64 × List 
       rw [List.tail_cons, List.tail_drop] at this; exact this
     have hfold : fold W (UInt64.ofNat s) = UInt64.ofNat k := by
       apply UInt64.toNat_inj.1
-      rw [fold_model ms r pf claims hr _ (by rw [toNat_small (by omega)]; omega), toNat_small (by omega),
+      rw [fold_model (Xw := Xw) ms r pf claims hr _ (by rw [toNat_small (by omega)]; omega), toNat_small (by omega),
         toNat_small (by omega), hkget]
     obtain ⟨hp, hsub⟩ := toNat_ofNat_succ_pred (n := ks.length) (by omega)
     rw [stagesC]
@@ -312,7 +313,7 @@ theorem stagesC_model (hr : RowOk r) (hfit : Fits pf) (L : List (GF2_64 × List 
       simp only [List.length_map] at hi
       rw [hpv i hi, BinPcsCStages.getD_at _ _ _ hi, BinPcsCStages.getD_at _ _ _ (by simpa using hi), List.getElem_map])
       (by simp; omega)
-    have hnq := BinPcsCStages.nextQGo_model (descriptorWords ms r) pf claims t (t.ws.take pq) (prev.map UInt64.ofNat)
+    have hnq := BinPcsCStages.nextQGo_model (descriptorWords ms r ++ Xw) pf claims t (t.ws.take pq) (prev.map UInt64.ofNat)
       (t.ws.drop (pq + (prev.map UInt64.ofNat).length)) hsplit k (by omega) (by simp; omega) prev.length 0 t (by simp)
     simp only [List.length_take, List.length_map, List.drop_zero, Nat.min_eq_left (show pq ≤ t.ws.length by omega)] at hnq
     rw [map_shr prev hp64 k, show UInt64.ofNat 0 = (0 : UInt64) from rfl] at hnq
@@ -340,7 +341,7 @@ theorem stagesC_model (hr : RowOk r) (hfit : Fits pf) (L : List (GF2_64 × List 
     simp only [m_lenW, m_len, List.length_append, List.length_map]
     rw [BinPcsCClimb.sub_ofNat (a := t.ws.length + Q.length) (b := t.ws.length) (by omega) (by omega),
       Nat.add_sub_cancel_left, BinPcsCMerkle.shl_ofNat' (by omega) (by omega)]
-    obtain ⟨hpw4, hpw5⟩ := m_pword45 ms r pf claims s (by omega)
+    obtain ⟨hpw4, hpw5⟩ := m_pword45 (Xw := Xw) ms r pf claims s (by omega)
     have hop : pf.openings.getD s default ∈ pf.openings ∨ pf.openings.getD s default = default := by
       rw [List.getD_eq_getElem?_getD]
       cases h : pf.openings[s]? with
@@ -378,7 +379,7 @@ theorem stagesC_model (hr : RowOk r) (hfit : Fits pf) (L : List (GF2_64 × List 
         have := BinPcsCClimb.getD_append_at t.ws (Q.map UInt64.ofNat) [] 0 i (by simpa using hi)
         rw [List.append_nil] at this
         rw [this, BinPcsCStages.getD_at _ _ _ (by simpa using hi), BinPcsCStages.getD_at _ _ _ hi, List.getElem_map]
-      have hfill := BinPcsCStages.fillGo_model (descriptorWords ms r) pf claims
+      have hfill := BinPcsCStages.fillGo_model (descriptorWords ms r ++ Xw) pf claims
         { t with ws := t.ws ++ Q.map UInt64.ofNat } s k t.ws.length pq pfi Q prev folds hs (by omega) (by omega)
         hrdQ hQb (by omega) (by omega)
         (fun i hi => by
@@ -397,7 +398,7 @@ theorem stagesC_model (hr : RowOk r) (hfit : Fits pf) (L : List (GF2_64 × List 
       simp only [BinPcsCClimb.m_lenD, BinPcsCMerkle.m_iroot]
       rw [BinPcsCClimb.sub_ofNat (a := d) (b := k) (by omega) (by omega),
         show (UInt64.ofNat s - 1).toNat = s - 1 by rw [BinPcsCFold.sub1_ofNat hs (by omega), toNat_small (by omega)]]
-      obtain ⟨ws1, ds1, hms, hb1⟩ := BinPcsCMerkle.merkleStage_model (descriptorWords ms r) pf claims s (d - k) k t.s.length
+      obtain ⟨ws1, ds1, hms, hb1⟩ := BinPcsCMerkle.merkleStage_model (descriptorWords ms r ++ Xw) pf claims s (d - k) k t.s.length
         (by omega) (by omega) (by omega) (by simp only [BinPcsCClimb.sibsOf]; omega) t.ws (Q.map UInt64.ofNat) []
         { tr := t.tr, s := t.s ++ F, ws := t.ws ++ List.map UInt64.ofNat Q, last := t.last, ok := t.ok,
           ds := t.ds ++ [pf.roots.getD (s - 1) []] } (by simp) (by simp; omega) (by simp; omega) (by simp; omega)
@@ -406,15 +407,15 @@ theorem stagesC_model (hr : RowOk r) (hfit : Fits pf) (L : List (GF2_64 × List 
       rw [hms]
       have hroot : (t.ds ++ [pf.roots.getD (s - 1) []]).getD (UInt64.ofNat t.ds.length).toNat [] = pf.roots.getD (s - 1) [] := by
         rw [toNat_small (by omega)]; simp
-      have hrok : decide (BinPcsCMerkle.stageRootOk (descriptorWords ms r) pf s (d - k) t.s.length k (List.map UInt64.ofNat Q)
+      have hrok : decide (BinPcsCMerkle.stageRootOk (descriptorWords ms r ++ Xw) pf s (d - k) t.s.length k (List.map UInt64.ofNat Q)
           (t.s ++ F) ((t.ds ++ [pf.roots.getD (s - 1) []]).getD (UInt64.ofNat t.ds.length).toNat [])) =
-          rootOkOf (suiteW (descriptorWords ms r)) pf k s d prev folds := by
+          rootOkOf (suiteW (descriptorWords ms r ++ Xw)) pf k s d prev folds := by
         unfold rootOkOf fibersOf
-        rw [hQ, hF, hroot, BinPcsCMerkle.leaves_eq_model_ext (suiteW (descriptorWords ms r)) pf t.s F [] s k (by omega) Q hQ64 hFl,
+        rw [hQ, hF, hroot, BinPcsCMerkle.leaves_eq_model_ext (suiteW (descriptorWords ms r ++ Xw)) pf t.s F [] s k (by omega) Q hQ64 hFl,
           List.append_nil]
       rw [hrok, hd0, BinPcsCClimb.ofNat_p1, ofNat_add step k]
-      generalize hok : (t.ok && rootOkOf (suiteW (descriptorWords ms r)) pf k s d prev folds) = okv
-      have hfg := BinPcsCStages.foldsGo_model (descriptorWords ms r) pf claims (d0 r)
+      generalize hok : (t.ok && rootOkOf (suiteW (descriptorWords ms r ++ Xw)) pf k s d prev folds) = okv
+      have hfg := BinPcsCStages.foldsGo_model (descriptorWords ms r ++ Xw) pf claims (d0 r)
         (by have := hr.d0; show r.bitVars - 6 + r.logInvRate < 2 ^ 20; omega) L hL hLn pre hpre c0 k step fc hk16
         (by omega) (by omega) t.ws.length t.s.length Q (fun j => (F.drop (j * 2 ^ k)).take (2 ^ k))
         (fun q hq => by have h1 := hQb q hq; have h2 := Nat.two_pow_pos k; rw [Nat.add_mul, Nat.one_mul] at h1; omega)

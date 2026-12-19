@@ -78,7 +78,7 @@ theorem rowWords_getD (d : Nat) : ∀ (L : List (GF2_64 × List GF2_64)) (step k
       ← List.getD_eq_getElem?_getD]
     exact ih
 
-variable [Permutation] (words : List Nat) (pf : Proof) (claims : List (List E × E))
+variable [Permutation] (words : List Nat) (pf : Proof) (claims : List (List E × E)) {Xw : List Nat}
 
 local notation "W" => V words pf claims
 
@@ -187,22 +187,22 @@ theorem twRows_model (d : Nat) (hd : d < 2 ^ 20) :
 /-- **The compiled twiddle table**: `twTable` pushes the rows of `twBases (d0 r) (wordVars r + 1)`. -/
 theorem twTable_model (ms : MerkleSuite) (r : Row) (hr : rowOk r = true) (pf : Proof) (claims : List (List E × E))
     (tk : Tok) (hl : tk.ws.length < 2 ^ 30) :
-    twTable (H := V (descriptorWords ms r) pf claims) tk =
+    twTable (H := V (descriptorWords ms r ++ Xw) pf claims) tk =
       { tk with ws := tk.ws ++ rowWords (Spine.BinPcsVerify.d0 r) (twBases (Spine.BinPcsVerify.d0 r) (Spine.BinPcsVerify.wordVars r + 1)).toList } := by
   have hr' := RowOk.of hr
   have hbv := hr'.bv70
   have hlir := hr'.lir
   have hd0e : Spine.BinPcsVerify.d0 r = r.bitVars - 6 + r.logInvRate := rfl
   have hwve : Spine.BinPcsVerify.wordVars r = r.bitVars - 6 := rfl
-  have hd0 : BinPcsC.d0 (V (descriptorWords ms r) pf claims) = UInt64.ofNat (Spine.BinPcsVerify.d0 r) := by
-    apply UInt64.toNat_inj.1; rw [d0_model ms r pf claims hr', toNat_small (by omega)]; exact hd0e.symm
-  have hwv : BinPcsC.wordVars (V (descriptorWords ms r) pf claims) + 1 = UInt64.ofNat (Spine.BinPcsVerify.wordVars r + 1) := by
+  have hd0 : BinPcsC.d0 (V (descriptorWords ms r ++ Xw) pf claims) = UInt64.ofNat (Spine.BinPcsVerify.d0 r) := by
+    apply UInt64.toNat_inj.1; rw [d0_model (Xw := Xw) ms r pf claims hr', toNat_small (by omega)]; exact hd0e.symm
+  have hwv : BinPcsC.wordVars (V (descriptorWords ms r ++ Xw) pf claims) + 1 = UInt64.ofNat (Spine.BinPcsVerify.wordVars r + 1) := by
     rw [← ofNat_add_one]; congr 1
-    apply UInt64.toNat_inj.1; rw [wordVars_model ms r pf claims hr', toNat_small (by omega)]; exact hwve.symm
+    apply UInt64.toNat_inj.1; rw [wordVars_model (Xw := Xw) ms r pf claims hr', toNat_small (by omega)]; exact hwve.symm
   have hdl : Spine.BinPcsVerify.d0 r < 2 ^ 20 := by omega
   unfold twTable
   rw [hd0, hwv, xPowW_eq _ (by omega), show (0 : UInt64) = UInt64.ofNat 0 from rfl]
-  rw [twRows_model (descriptorWords ms r) pf claims (Spine.BinPcsVerify.d0 r) hdl (Spine.BinPcsVerify.wordVars r + 1) 0
+  rw [twRows_model (descriptorWords ms r ++ Xw) pf claims (Spine.BinPcsVerify.d0 r) hdl (Spine.BinPcsVerify.wordVars r + 1) 0
     (UInt64.ofNat 0) ((List.range (Spine.BinPcsVerify.d0 r)).map xPow) (xPow (Spine.BinPcsVerify.d0 r)) tk
     (by simp) (by omega)
     (fun i hi => by
