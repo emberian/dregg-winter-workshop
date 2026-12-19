@@ -5,8 +5,9 @@
 //!
 //! `COPROC` lists the runs, comma separated:
 //!
-//! * `shout:<log_k>:<log_n>:<2|4>`: [`SelfShoutCo`], `2^log_n` reads of 64-bit values into an
-//!   arena of `2^log_k`, digit base 2 or 4.
+//! * `link:<log_k>:<log_n>`: [`PointerLinkCo`] on an indexed one-word arena of `2^log_k` entries,
+//!   read by one host of `2^log_n` lanes with one enabled port each (`en`, address, value): the
+//!   lookups a slab circuit's shout tables run.
 //! * `channel:<row_vars>:<tuple words>`: [`ChannelCo`], one emit and one receive port of
 //!   `2^row_vars` rows each (the receive rows a permutation of the emit rows), every row enabled.
 //! * `adjacent:<lane_vars>:<stride_vars>`: [`AdjacentLinkCo`] in the shape the svmexec lanes run
@@ -17,7 +18,7 @@
 //!   64 words).
 //!
 //! ```sh
-//! DSIG_SLAB_TRACE=1 COPROC=shout:16:16:2,shout:16:16:4 DSIG_THREADS=1 \
+//! DSIG_SLAB_TRACE=1 COPROC=link:16:16,channel:16:2 DSIG_THREADS=1 \
 //!   cargo test --profile measure -p dsig-slab --test coproc_phases -- --ignored --nocapture
 //! ```
 
@@ -32,7 +33,8 @@ use dsig_slab::adjacent_link::{PublicTable, RecordSource, StaticTarget};
 use dsig_slab::channel::{ChannelCo, ChannelPort};
 use dsig_slab::keccak_in_place::{KeccakInPlaceCo, PermHost, PermPort};
 use dsig_slab::{
-    AdjacentHost, AdjacentLinkCo, Bits, CoProver, CoVerifier, KeccakCo, Layout, LinkPort, SelfShoutCo, ShoutDigitBase,
+    AdjacentHost, AdjacentLinkCo, Bits, CoProver, CoVerifier, KeccakCo, Layout, LinkHost, LinkPort, LinkTarget,
+    PointerLinkCo,
 };
 
 fn reps() -> usize {
@@ -69,27 +71,23 @@ where
     );
 }
 
-fn shout(log_k: usize, log_n: usize, base: ShoutDigitBase) {
-    let vbv = 6;
-    let layout = Layout::new(&[
-        ("arena", SelfShoutCo::arena_vars(log_k, vbv)),
-        ("reads", SelfShoutCo::query_vars(log_k, log_n, vbv, base)),
-    ])
-    .expect("layout");
-    let co = SelfShoutCo::new(&layout, "arena", "reads", log_k, log_n, vbv, base).expect("co");
+fn link(log_k: usize, log_n: usize) {
+    let stride_vars = 8;
+    let layout = Layout::new(&[("arena", log_k + 6), ("host", log_n + stride_vars), ("ptr", log_n + 6)]).expect("layout");
+    let id = |n: &str| layout.id(n).unwrap();
+    let host = LinkHost { seg: id("host"), lane_vars: log_n, stride_vars, ptr_seg: id("ptr"), ports: vec![LinkPort::indexed(0, 1, 2)] };
+    let co = PointerLinkCo::new(&layout, LinkTarget::words(id("arena"), log_k), vec![host]).expect("co");
     let mut rng = SplitMix64::new((log_k * 64 + log_n) as u64);
     let arena: Vec<u64> = (0..1usize << log_k).map(|_| rng.next_u64()).collect();
-    let queries: Vec<(usize, u64)> = (0..1usize << log_n)
-        .map(|_| {
-            let a = (rng.next_u64() as usize) & ((1 << log_k) - 1);
-            (a, arena[a])
-        })
-        .collect();
     let mut words = vec![0u64; layout.words()];
-    co.fill_arena(&layout, &arena, &mut words);
-    co.fill_queries(&layout, &queries, &mut words);
-    let b = if base == ShoutDigitBase::Base2 { 2 } else { 4 };
-    run(&format!("shout k=2^{log_k} n=2^{log_n} base {b}"), &co, &layout, &words, |p: &dsig_slab::SelfShoutProof| p.byte_len());
+    words[layout.word_range(id("arena"))].copy_from_slice(&arena);
+    let (h0, lw) = (layout.word_range(id("host")).start, 1usize << (stride_vars - 6));
+    for u in 0..1usize << log_n {
+        let a = (rng.next_u64() as usize) & ((1 << log_k) - 1);
+        words[h0 + u * lw..h0 + u * lw + 3].copy_from_slice(&[1, a as u64, arena[a]]);
+    }
+    co.fill_pointers(&layout, &mut words);
+    run(&format!("link k=2^{log_k} n=2^{log_n}"), &co, &layout, &words, |p: &dsig_slab::PointerLinkProof| p.byte_len());
 }
 
 fn channel(row_vars: usize, width: usize) {
@@ -226,12 +224,12 @@ fn inplace(log_n: usize) {
 #[test]
 #[ignore = "measurement; run with --ignored --nocapture and COPROC set"]
 fn coproc_phases() {
-    let list = std::env::var("COPROC").unwrap_or_else(|_| "shout:8:10:2,channel:10:2,adjacent:8:13,keccak:6,inplace:6".into());
+    let list = std::env::var("COPROC").unwrap_or_else(|_| "link:8:10,channel:10:2,adjacent:8:13,keccak:6,inplace:6".into());
     for item in list.split(',') {
         let f: Vec<&str> = item.split(':').collect();
         let num = |i: usize| f[i].parse::<usize>().expect("a number");
         match f[0] {
-            "shout" => shout(num(1), num(2), if num(3) == 4 { ShoutDigitBase::Base4 } else { ShoutDigitBase::Base2 }),
+            "link" => link(num(1), num(2)),
             "channel" => channel(num(1), num(2)),
             "adjacent" => adjacent(num(1), num(2)),
             "keccak" => keccak(num(1)),

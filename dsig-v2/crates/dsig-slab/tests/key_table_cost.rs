@@ -18,7 +18,7 @@
 //!   one opening; then `k` separately committed tables in one `pcs::forest` opening.
 //! * `key_book_opening`: `k` tables in ONE commitment (a book), opened once with one claim per
 //!   table at the common point (`KEYCOST_BOOK=64,640` by default).
-//! * `key_lookup_cost`: the prover's lookups with the crate's own argument ([`SelfShoutCo`]): `N`
+//! * `key_lookup_cost`: the prover's lookups with the crate's own argument ([`PointerLinkCo`] on an indexed arena): `N`
 //!   reads into a table of `2^13` and into one of `2^8`, and the degree-3 sum-check over `N`.
 //!
 //! Run on persvati, one thread under `bench-mode exec --cpu 1` and again at `DSIG_THREADS=16`:
@@ -37,7 +37,7 @@ use dsig_slab::slab_circuit::{CallCo, CallProof};
 use dsig_slab::word_ops::WordSystem;
 use dsig_slab::zk::ZkSlabVerifier;
 use dsig_slab::{
-    Layout, LoadedSlabCircuit, PublicMatrixOracle, SLAB_CIRCUIT_TRANSCRIPT_TAG, SelfShoutCo, ShoutDigitBase,
+    Layout, LoadedSlabCircuit, PublicMatrixOracle, SLAB_CIRCUIT_TRANSCRIPT_TAG, LinkHost, LinkPort, LinkTarget, PointerLinkCo,
     SlabProver, SlabVerifier, WordSystemConstOracle, WordSystemWiringOracle, prove_slab_circuit,
     verify_slab_circuit,
 };
@@ -472,28 +472,25 @@ fn key_book_opening() {
     }
 }
 
-/// `2^log_n` reads into an arena of `2^log_k` 64-bit entries with [`SelfShoutCo`], transparent:
-/// (commit ms, prove ms including commit and opening, verify ms, proof + opening bytes).
+/// `2^log_n` reads into an arena of `2^log_k` 64-bit entries with an indexed [`PointerLinkCo`]
+/// (one host lane per read: `en`, address, value), transparent: (commit ms, prove ms including
+/// commit and opening, verify ms, proof + opening bytes).
 fn shout_cost(log_k: usize, log_n: usize, reps: usize) -> (f64, f64, f64, usize) {
-    let base = ShoutDigitBase::Base2;
-    let vbv = 6;
-    let layout = Layout::new(&[
-        ("arena", SelfShoutCo::arena_vars(log_k, vbv)),
-        ("reads", SelfShoutCo::query_vars(log_k, log_n, vbv, base)),
-    ])
-    .expect("layout");
-    let co = SelfShoutCo::new(&layout, "arena", "reads", log_k, log_n, vbv, base).expect("co");
+    let stride_vars = 8;
+    let layout = Layout::new(&[("arena", log_k + 6), ("host", log_n + stride_vars), ("ptr", log_n + 6)]).expect("layout");
+    let id = |n: &str| layout.id(n).expect("segment");
+    let host = LinkHost { seg: id("host"), lane_vars: log_n, stride_vars, ptr_seg: id("ptr"), ports: vec![LinkPort::indexed(0, 1, 2)] };
+    let co = PointerLinkCo::new(&layout, LinkTarget::words(id("arena"), log_k), vec![host]).expect("co");
     let mut rng = XofRng::from_seed([log_k as u8; 32]);
     let arena: Vec<u64> = (0..1usize << log_k).map(|_| rng.next_u64()).collect();
-    let queries: Vec<(usize, u64)> = (0..1usize << log_n)
-        .map(|_| {
-            let a = (rng.next_u64() as usize) & ((1 << log_k) - 1);
-            (a, arena[a])
-        })
-        .collect();
     let mut words = vec![0u64; layout.words()];
-    co.fill_arena(&layout, &arena, &mut words);
-    co.fill_queries(&layout, &queries, &mut words);
+    words[layout.word_range(id("arena"))].copy_from_slice(&arena);
+    let (h0, lw) = (layout.word_range(id("host")).start, 1usize << (stride_vars - 6));
+    for u in 0..1usize << log_n {
+        let a = (rng.next_u64() as usize) & ((1 << log_k) - 1);
+        words[h0 + u * lw..h0 + u * lw + 3].copy_from_slice(&[1, a as u64, arena[a]]);
+    }
+    co.fill_pointers(&layout, &mut words);
     let (commit_ms, _) = least(reps, || {
         SlabProver::commit(layout.clone(), words.clone(), BinTarget::Everyday80, dsig_binfield::Destination::Chain, b"keycost", &mut BinTranscript::new(OPEN_TAG))
             .expect("commit")
@@ -528,7 +525,7 @@ fn key_lookup_cost() {
     for log_k in [13usize, 8] {
         let (c, p, v, b) = shout_cost(log_k, log_n, reps);
         eprintln!(
-            "KEYCOST shout threads {} | 2^{log_n} reads (N {}) into 2^{log_k} entries, Base2, 64-bit values | commit {c:.1} ms | prove (commit+reads+open) {p:.1} ms | verify {v:.2} ms | {b} B",
+            "KEYCOST shout threads {} | 2^{log_n} reads (N {}) into 2^{log_k} entries, indexed pointer link, 64-bit values | commit {c:.1} ms | prove (commit+reads+open) {p:.1} ms | verify {v:.2} ms | {b} B",
             threads(),
             kt.n()
         );
