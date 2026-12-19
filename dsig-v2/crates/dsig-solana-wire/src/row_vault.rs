@@ -2,6 +2,7 @@
 //! domain, native lamports and independent nullifier registry. Neither
 //! an EVM root nor an observation of an EVM spend funds this ledger.
 use crate::{keccak::Keccak256Oracle, row_stage::STATEMENT};
+use core::ops::Range;
 
 pub const DEPOSIT: u8 = 25;
 pub const SPEND: u8 = 26;
@@ -42,17 +43,56 @@ pub const CIRCUIT: [u8; 50] = [
     0x64, 0x24,
 ];
 
+/// The slab statement (dsig-slab `LoadedSlabCircuit::statement_bytes`, Lean
+/// `Dsig.Verifier.SlabStatement.statementWords`) is whole little-endian words:
+/// the tag padded to five words, the circuit digest as seven words, the
+/// count 44, the 44 public words, the context's byte count 64, the context
+/// (VK, then the spend digest). Public word `i` is statement word `13 + i`.
+pub const PUBLIC: Range<usize> = 104..456;
+/// Where the spend digest, the context's second half, starts.
+pub const DIGEST_AT: usize = 496;
+/// The bytes before the public words: tag, circuit digest, count.
+pub const HEAD: [u8; 104] = head();
+/// The bytes between the public words and the spend digest: the context's
+/// byte count, then the VK.
+pub const MID: [u8; 40] = mid();
+
+const fn head() -> [u8; 104] {
+    let tag = b"dsig-slab/slab-circuit/statement/v2";
+    let mut h = [0; 104];
+    let mut i = 0;
+    while i < tag.len() {
+        h[i] = tag[i];
+        i += 1;
+    }
+    i = 0;
+    while i < CIRCUIT.len() {
+        h[40 + i] = CIRCUIT[i];
+        i += 1;
+    }
+    h[96] = 44;
+    h
+}
+
+const fn mid() -> [u8; 40] {
+    let mut m = [0; 40];
+    m[0] = 64;
+    let mut i = 0;
+    while i < VK.len() {
+        m[8 + i] = VK[i];
+        i += 1;
+    }
+    m
+}
+
 /// Reconstruct the exact transcript statement from the browser's public
 /// fields and spend digest. The verifier checks the digest again on SBF.
 pub fn statement(public: &[u8; 352], digest: &[u8; 32]) -> [u8; STATEMENT] {
     let mut s = [0; STATEMENT];
-    s[..35].copy_from_slice(b"dsig-slab/slab-circuit/statement/v1");
-    s[35..85].copy_from_slice(&CIRCUIT);
-    s[85..89].copy_from_slice(&44u32.to_le_bytes());
-    s[89..441].copy_from_slice(public);
-    s[441..445].copy_from_slice(&64u32.to_le_bytes());
-    s[445..477].copy_from_slice(&VK);
-    s[477..].copy_from_slice(digest);
+    s[..PUBLIC.start].copy_from_slice(&HEAD);
+    s[PUBLIC].copy_from_slice(public);
+    s[PUBLIC.end..DIGEST_AT].copy_from_slice(&MID);
+    s[DIGEST_AT..].copy_from_slice(digest);
     s
 }
 pub fn scope(

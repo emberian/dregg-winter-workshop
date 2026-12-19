@@ -32,7 +32,7 @@ fn eval(frames: &[u8], statement: &[u8]) -> Vec<u8> {
 #[test]
 fn hidden_matches_forward() {
     let f = data(78 * 64);
-    let scratch = eval(&f, &data(509));
+    let scratch = eval(&f, &data(crate::row_stage::STATEMENT));
     let v = data(139 * 40);
     let send = |i: usize| F::read_le(&v, 40 * i);
     let scale = [send(111), send(112), send(113), send(114)];
@@ -99,7 +99,7 @@ fn matches_dense_book() {
         output.stdout
     };
     assert_eq!(&book[..4], b"JSP2");
-    let statement = data(509);
+    let statement = data(crate::row_stage::STATEMENT);
     let f = data(78 * 64);
     let s = eval(&f, &statement);
     let r = draws::<18>(&f, 12, 64);

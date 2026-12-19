@@ -23,11 +23,11 @@ contract Jsp2WhirPublicTest is TestBase {
         bytes memory statement = vm.readFileBinary("test/fixtures/jsp2-statement.bin");
         bytes memory pub = new bytes(352);
         bytes32 descriptor;
-        require(statement.length == 509);
+        require(statement.length == 528);
         assembly ("memory-safe") {
-            mcopy(add(pub, 32), add(statement, 121), 352)
-            descriptor := mload(add(statement, 477))
-            sstore(digest.slot, mload(add(statement, 509)))
+            mcopy(add(pub, 32), add(statement, 136), 352)
+            descriptor := mload(add(statement, 496))
+            sstore(digest.slot, mload(add(statement, 528)))
         }
         words = pub;
         context = keccak256(abi.encode(bytes32("jsp2/u32/v1"), descriptor, digest, VK));

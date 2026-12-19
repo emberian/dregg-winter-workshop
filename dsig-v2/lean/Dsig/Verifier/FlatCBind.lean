@@ -1,4 +1,5 @@
 import Dsig.Verifier.FlatCModel
+import Dsig.Verifier.SlabStatement
 
 /-! # The flat verifier's transcript absorbs the statement
 
@@ -13,27 +14,25 @@ any challenge is drawn.
   condition on the flat statement's words alone, decidable from them.
 * `bindLog_slice`: under `StmtAt E o ws`, `bindLog E = pre ++ ws.map absorb ++ post` with `pre` of
   length `o`.
-* `stmtWords digest pub ctx`: the statement as whole words: the key's digest words, the count of
-  public words, the public words, the count of context words, the context words. `stmtWords_pub`,
-  `stmtWords_digest`: public word `i` is word `digest.length + 1 + i`, the digest is the first
-  words. `bindLog_statement` is `bindLog_slice` at it, and `bindLog_pub` reads public word `i` at
-  log position `o + digest.length + 1 + i`.
+* `stmtWords digest pub ctx` (`Dsig.Verifier.SlabStatement`): the statement after its tag as whole
+  words: the key's digest words, the count of public words, the public words, the context's byte
+  length, the context's words. `stmtWords_pub`, `stmtWords_digest`: public word `i` is word
+  `digest.length + 1 + i`, the digest is the first words. `bindLog_statement` is `bindLog_slice` at
+  it, and `bindLog_pub` reads public word `i` at log position `o + digest.length + 1 + i`.
 * `verify_log_bind`, `verify_absorbs`: the log of the whole run starts with `bindLog E`, so the
   run's transcript absorbs `ws` at offset `o` before its first draw.
 
-Who discharges `StmtAt`: the Rust that builds the flat words. For ANY word list it lays down the
-slice theorem applies as is, to today's layout too: `LoadedSlabCircuit::statement_bytes` is a byte
-string (a 35-byte tag, the 50-byte digest, a four-byte count, the public words, a four-byte
-length, the context), absorbed as a length word and little-endian words, so today a public word
-straddles two absorbed words and `StmtAt` holds of those packed words, not of `stmtWords`.
-`stmtWords` is the layout a verified leaf reads (public word `i` one absorbed word); the Rust
-statement moves to it with its parsers (`dsig-solana-wire` `row_prefix.rs`, `row_vault.rs`,
-`Dsig.Spine.UniformZkByteVerify` and its vectors) in one change. -/
+Who discharges `StmtAt`: the Rust that builds the flat words. `LoadedSlabCircuit::statement_bytes`
+is `wordsBytes (statementWords digest pub ctx)` (`SlabStatement`), absorbed as a header, so the
+binding words hold `headerWords (statementWords ..)`; `Dsig.Verifier.FlatCStmt` derives `StmtAt` at
+`stmtWords` from the layout of the binding words that `transparent_binding` and
+`zk::uniform_statement_words` lay down. -/
 
 namespace Dsig.Verifier.FlatCModel
 
 open Dsig.Piop CommRingOps LawfulCommRing
 open Dsig.Verifier.FlatFS
+open Dsig.Verifier.SlabStatement (stmtWords stmtWords_length stmtWords_pub)
 
 set_option autoImplicit false
 
@@ -91,33 +90,11 @@ theorem bindLog_slice (E : FlatEnv F) (o : Nat) (ws : List UInt64) (h : StmtAt E
     rw [h1, List.append_assoc, List.take_append_drop, List.take_append_drop]
   · simp [bindLog_eq]; omega
 
-/-- **The statement as whole words**: the key's digest words, the number of public words, the
-public words, the number of context words, the context words. -/
-def stmtWords (digest pub ctx : List UInt64) : List UInt64 :=
-  digest ++ [UInt64.ofNat pub.length] ++ pub ++ [UInt64.ofNat ctx.length] ++ ctx
-
-theorem stmtWords_length (digest pub ctx : List UInt64) :
-    (stmtWords digest pub ctx).length = digest.length + 1 + pub.length + 1 + ctx.length := by
-  simp [stmtWords]; omega
-
-/-- The digest is the statement's first words. -/
-theorem stmtWords_digest (digest pub ctx : List UInt64) :
-    (stmtWords digest pub ctx).take digest.length = digest := by
-  simp [stmtWords, List.append_assoc]
-
-/-- Public word `i` is statement word `digest.length + 1 + i`. -/
-theorem stmtWords_pub (digest pub ctx : List UInt64) (i : Nat) (hi : i < pub.length) :
-    (stmtWords digest pub ctx)[digest.length + 1 + i]? = some pub[i] := by
-  simp only [stmtWords, List.append_assoc]
-  rw [List.getElem?_append_right (by omega)]
-  rw [show digest.length + 1 + i - digest.length = i + 1 by omega]
-  simp [List.getElem?_append_left, hi]
-
 /-- **The binding absorbs the statement.** If the binding words carry `stmtWords digest pub ctx`
-at offset `o` (`StmtAt`: the caller's layout; see the module doc for what today's Rust lays
-down), the binding's log is `o` entries, then the statement's words absorbed in order, then the
+at offset `o` (`StmtAt`: the caller's layout, which `Dsig.Verifier.FlatCStmt` derives from the
+Rust binding words), the binding's log is `o` entries, then the statement's words absorbed in order, then the
 rest. About the definition that runs, at its model. -/
-theorem bindLog_statement (E : FlatEnv F) (digest pub ctx : List UInt64) (o : Nat)
+theorem bindLog_statement (E : FlatEnv F) (digest pub : List UInt64) (ctx : List UInt8) (o : Nat)
     (h : StmtAt E o (stmtWords digest pub ctx)) :
     ∃ pre post : List (TOp F),
       bindLog E = pre ++ (stmtWords digest pub ctx).map TOp.absorb ++ post ∧ pre.length = o :=
@@ -125,7 +102,7 @@ theorem bindLog_statement (E : FlatEnv F) (digest pub ctx : List UInt64) (o : Na
 
 /-- Under the same layout, log entry `o + digest.length + 1 + i` of the binding is public word
 `i` absorbed. -/
-theorem bindLog_pub (E : FlatEnv F) (digest pub ctx : List UInt64) (o : Nat)
+theorem bindLog_pub (E : FlatEnv F) (digest pub : List UInt64) (ctx : List UInt8) (o : Nat)
     (h : StmtAt E o (stmtWords digest pub ctx)) (i : Nat) (hi : i < pub.length) :
     (bindLog E)[o + (digest.length + 1 + i)]? = some (.absorb pub[i]) := by
   obtain ⟨pre, post, he, hp⟩ := bindLog_statement E digest pub ctx o h
@@ -171,7 +148,7 @@ theorem verify_absorbs (E : FlatEnv F) (hw : FlatC.wordsOk (MTk E) = true) (o : 
   refine ⟨pre, post ++ rest, by rw [hr, he]; simp only [List.append_assoc], hp, ?_⟩
   rw [he, List.append_assoc, List.take_left' hp]
 
-#assert_std_axioms idx_eq bindLog_eq bindLog_slice stmtWords_pub stmtWords_digest bindLog_statement
+#assert_std_axioms idx_eq bindLog_eq bindLog_slice bindLog_statement
   bindLog_pub verify_log_bind verify_absorbs
 
 end Dsig.Verifier.FlatCModel

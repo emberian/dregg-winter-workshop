@@ -145,7 +145,9 @@ const LANE16_ONES: u64 = 0x0001_0001_0001_0001;
 const MAX_CALL_PORT_WORDS: usize = 1 << 26;
 const WORD_OUT_OF_RANGE: &str = "term word index out of range";
 const CODE_OUT_OF_RANGE: &str = "template code out of range";
-const STATEMENT_TAG: &[u8] = b"dsig-slab/slab-circuit/statement/v1";
+const STATEMENT_TAG: &[u8] = b"dsig-slab/slab-circuit/statement/v2";
+/// [`STATEMENT_TAG`] padded to whole words.
+const STATEMENT_TAG_WORDS: usize = STATEMENT_TAG.len().div_ceil(8);
 const TRANSCRIPT_TAG: &[u8] = b"dsig-slab/slab-circuit/transcript/v1";
 /// The label under which a slab-circuit prover binds its generator to what it proves.
 const PROVER_RNG_TAG: &[u8] = b"dsig-slab/slab-circuit/prover-rng/v1";
@@ -1963,18 +1965,26 @@ impl LoadedSlabCircuit {
         PointerLinkCo::new(layout, target, vec![host]).map(PointerLinkCo::bound).map_err(SlabCircuitError::Shout)
     }
 
-    /// Canonical statement bytes `(STATEMENT_TAG || digest50 || pub_io || context)` absorbed before
-    /// the first Fiat-Shamir challenge.
+    /// The statement both transcripts absorb before the first Fiat-Shamir challenge, as whole
+    /// little-endian words (Lean `Dsig.Verifier.SlabStatement.statementWords`): [`STATEMENT_TAG`]
+    /// zero-padded to five words, `digest50` as seven words, `pub_io.len()`, the public words
+    /// (public word `i` is word `13 + i`), `context.len()` in bytes, the context zero-padded to
+    /// whole words. Absorbed as a header byte string, so each public word is one absorbed word.
     pub fn statement_bytes(&self, pub_io: &[u64], context: &[u8]) -> Vec<u8> {
-        let mut stmt = Vec::with_capacity(STATEMENT_TAG.len() + DIGEST_BYTES + 8 + 8 * pub_io.len() + context.len());
+        let words = STATEMENT_TAG_WORDS + 7 + 1 + pub_io.len() + 1 + context.len().div_ceil(8);
+        let mut stmt = Vec::with_capacity(8 * words);
         stmt.extend_from_slice(STATEMENT_TAG);
-        stmt.extend_from_slice(&self.digest50);
-        stmt.extend_from_slice(&(pub_io.len() as u32).to_le_bytes());
+        stmt.resize(8 * STATEMENT_TAG_WORDS, 0);
+        for word in dsig_field::keccak::digest50_to_words(&self.digest50) {
+            stmt.extend_from_slice(&word.to_le_bytes());
+        }
+        stmt.extend_from_slice(&(pub_io.len() as u64).to_le_bytes());
         for word in pub_io {
             stmt.extend_from_slice(&word.to_le_bytes());
         }
-        stmt.extend_from_slice(&(context.len() as u32).to_le_bytes());
+        stmt.extend_from_slice(&(context.len() as u64).to_le_bytes());
         stmt.extend_from_slice(context);
+        stmt.resize(8 * words, 0);
         stmt
     }
 

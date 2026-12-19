@@ -40,18 +40,18 @@ contract QuarterInstrumentTest is QuarterQueries, QuarterTerminal {
     }
 
     function profile(bytes calldata input, bool canonical) external view returns (bytes32) {
-        require(input.length == 96899);
-        bytes calldata st = input[:509];
-        bytes calldata p = input[509:94165];
-        bytes calldata initial = input[94165:94405];
-        require(keccak256(st) == 0x0880957e2ead4856028efacf3e0ebe9985584bb82eda6ebb53f71f8cea4dfc24, "statement pin");
+        require(input.length == 96918);
+        bytes calldata st = input[:528];
+        bytes calldata p = input[528:94184];
+        bytes calldata initial = input[94184:94424];
+        require(keccak256(st) == 0x19abcbedb960275526cac281f5e20130304ddeace2d0f7036843daae0b50df50, "statement pin");
         require(keccak256(p[:25952]) == 0x3d5c562275f593970428d846a3b32bf2b0ce661ac3c227f252ddc985907f5363, "prefix pin");
         require(keccak256(initial) == 0x4064a852343803fce999b88546e8350a1cba77d85138497ad65b9cb714e64496, "terminal pin");
         (bool ok, bytes memory got) = address(0xB174).staticcall(abi.encodeWithSignature(
-            "jsp2Statement(bytes32,bytes32,bytes)",bytes32(st[445:477]),bytes32(st[477:]),bytes.concat(st[89:441],p)));
+            "jsp2Statement(bytes32,bytes32,bytes)",bytes32(st[464:496]),bytes32(st[496:]),bytes.concat(st[104:456],p)));
         require(ok && keccak256(got) == keccak256(st), "statement");
         (bool good, bytes memory tree) = address(0xB175).staticcall(
-            abi.encodeWithSignature("jsp2Expand(bytes)",bytes.concat(p,input[94405:])));
+            abi.encodeWithSignature("jsp2Expand(bytes)",bytes.concat(p,input[94424:])));
         require(good && tree.length == 60000, "expand");
         uint256[135] memory a = check(bytes.concat(initial,p[25952:37864]),tree);
         this.replay(p,tree,a,canonical);

@@ -520,7 +520,7 @@ impl RowVault {
         known: u64,
         next: u64,
     ) -> Option<Instruction> {
-        let io = &statement[89..441];
+        let io = &statement[dsig_solana_wire::row_vault::PUBLIC];
         if stage.verifier != self.verifier
             || profile(stage.schedule) != profile(self.schedule)
             || io[..32] != self.scope()
@@ -622,7 +622,7 @@ impl RowFeeQuote {
         statement: &[u8; STATEMENT],
         capsule: Option<&[u8; 32]>,
     ) -> Option<()> {
-        let io = &statement[89..441];
+        let io = &statement[dsig_solana_wire::row_vault::PUBLIC];
         let dest = self.destination(stage.verifier)?;
         let memo = match capsule {
             Some(c) if v::padded_from(&HostKeccak256, io, 1) => {
@@ -750,7 +750,7 @@ impl RowExitQuote {
     }
 
     pub fn check(&self, stage: &RowStage, statement: &[u8; STATEMENT]) -> Option<()> {
-        let io = &statement[89..441];
+        let io = &statement[dsig_solana_wire::row_vault::PUBLIC];
         if stage.lease?.sponsor != self.fee.sponsor
             || stage.writer != self.fee.writer
             || expected(&HostKeccak256, stage.schedule, statement)? != stage.commitment

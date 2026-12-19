@@ -34,7 +34,8 @@ pub fn payload_start(data: &[u8]) -> Option<usize> {
         _ => None,
     }
 }
-pub const STATEMENT: usize = 509;
+/// The slab statement's length (`row_vault::statement`): 66 words.
+pub const STATEMENT: usize = 528;
 pub const MAX_PROOF: usize = 96_200;
 /// Peak live data is the bind preimage, the final 21 frames and metadata.
 /// Stage account layout only. The signed statement and proof wire are unchanged.

@@ -52,7 +52,8 @@ pub fn port_word(port: usize, state: usize, word: usize) -> usize {
     };
     start + word
 }
-use crate::row_vault::{CIRCUIT, VK};
+use crate::row_stage::STATEMENT;
+use crate::row_vault::{DIGEST_AT, HEAD, MID, PUBLIC};
 fn tier(schedule: Schedule) -> u8 {
     match schedule {
         Schedule::Everyday80 => 0,
@@ -65,12 +66,9 @@ fn validate(h: &impl Keccak256Oracle, schedule: Schedule, s: &[u8], p: &[u8]) ->
         Schedule::Everyday80 => b"JSPER42\0",
         Schedule::Standard128 => b"JSPQR56\0",
     };
-    if s.len() != 509
-        || &s[..35] != b"dsig-slab/slab-circuit/statement/v1"
-        || s[35..85] != CIRCUIT
-        || s[85..89] != 44u32.to_le_bytes()
-        || s[441..445] != 64u32.to_le_bytes()
-        || s[445..477] != VK
+    if s.len() != STATEMENT
+        || s[..PUBLIC.start] != HEAD
+        || s[PUBLIC.end..DIGEST_AT] != MID
         || p.len() < SUFFIX_OFFSET + 8
         || p.len() > 96200
         || p.len() % 8 != 0
@@ -79,7 +77,7 @@ fn validate(h: &impl Keccak256Oracle, schedule: Schedule, s: &[u8], p: &[u8]) ->
     {
         return None;
     }
-    let io = &s[89..441];
+    let io = &s[PUBLIC];
     if io[256..272] != [0; 16]
         || io[288..300] != [0; 12]
         || h.keccak256_slices(&[
@@ -87,7 +85,7 @@ fn validate(h: &impl Keccak256Oracle, schedule: Schedule, s: &[u8], p: &[u8]) ->
             &io[..256],
             &io[272..288],
             &io[300..],
-        ]) != s[477..]
+        ]) != s[DIGEST_AT..]
     {
         return None;
     }
@@ -192,9 +190,8 @@ fn initial(schedule: Schedule, s: &[u8], proof: &[u8], buf: &mut [u8]) {
         1,
     ]);
     p.header(b"words");
-    p.words(&[19, 0, 1, 1, 13, 6176, 0, 509]);
+    p.words(&[19, 0, 1, 1, 13, 6176, 0, STATEMENT as u64]);
     p.raw(s);
-    p.raw(&[0; 3]);
     p.word(tier);
     p.raw(&proof[21688..21736]);
     p.words(&[0, 0]);
@@ -277,7 +274,7 @@ pub fn replay(
     };
     t.frame[..8].copy_from_slice(b"\x04\0\0DRGF1");
     initial(schedule, statement, proof, buf);
-    t.draw(0, &buf[..1040]);
+    t.draw(0, &buf[..1056]);
     t.squeeze(11);
     t.draw(2, &proof[32..152]);
     t.batch(proof, 152, 120, 18);
@@ -288,7 +285,7 @@ pub fn replay(
     let mut p = Payload { buf, pos: 0 };
     p.raw(&proof[3968..4008]);
     p.words(&[1, 448, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 44]);
-    p.raw(&statement[89..441]);
+    p.raw(&statement[PUBLIC]);
     t.draw(5, &buf[..504]);
     t.squeeze(7);
     t.draw(4, &proof[4032..4152]);
@@ -452,7 +449,7 @@ pub fn step(
     scratch: &mut [u8],
 ) -> Option<bool> {
     let scratch = scratch.get_mut(..SCRATCH_BYTES)?;
-    if statement.len() != 509
+    if statement.len() != STATEMENT
         || proof.len() < SUFFIX_OFFSET
         || bank.len() != BANK_BYTES
         || scratch[META + 1] != tier(schedule)
@@ -590,7 +587,7 @@ mod tests {
             assert!(replay(&h, schedule, &statement, &proof, &mut scratch).is_none());
             proof[offset] ^= 1;
         }
-        for offset in [0, 35, 85, 89, 345, 377, 441, 445, 477] {
+        for offset in [0, 39, 40, 95, 96, 104, 360, 392, 456, 464, 496] {
             let mut bad = statement.clone();
             bad[offset] ^= 1;
             assert!(replay(&h, schedule, &bad, &proof, &mut scratch).is_none());
