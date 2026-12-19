@@ -11,7 +11,7 @@ use dsig_binfield::{BIN_DIGEST_BYTES, BinDigest, BinTranscript};
 use dsig_compress::{SecurityTier, SlabOuterLabParams, SlabOuterLabProof, SlabOuterLabProver, SlabOuterLabVerifier};
 use dsig_field::rng::XofRng;
 use dsig_keccak_gkr::GkrProof;
-use dsig_slab::self_shout::SelfShoutProof;
+use dsig_slab::PointerLinkProof;
 use dsig_slab::word_ops::{SimdWordAndCo, SimdWordAndProof};
 use dsig_slab::{SlabOpening, SlabProver, SlabVerifier};
 
@@ -30,7 +30,7 @@ pub const SHEETPAN_STEP_OUTERLAB_MAGIC: [u8; 4] = *b"SSA1";
 
 /// Pure-Keccak (`BinPcs` + `TurboShake12`) recursive IVC proof for one flat block-wide `SpineStep`.
 ///
-/// Carries the `SlabOpening`, the 4 coprocessor proofs (`SimdWordAndCo`, `KeccakCo`, `SelfShoutCo`,
+/// Carries the `SlabOpening`, the 4 coprocessor proofs (`SimdWordAndCo`, `KeccakCo`, the canopy lookup `PointerLinkCo`,
 /// `UnifiedStepCo`), and Top-`8` Merkle canopy leaves (`canopies`) for child recursive steps.
 /// [`verify_sheetpan_step`] checks both canopy vectors against the Stage 0 and Stage 1 Merkle roots
 /// so malformed canopies cannot poison height `h + 1` or malleate block digests.
@@ -40,7 +40,7 @@ pub struct SheetpanStepProof {
     pub opening: SlabOpening,
     pub batch: SimdWordAndProof,
     pub keccak: GkrProof,
-    pub canopy: SelfShoutProof,
+    pub canopy: PointerLinkProof,
     pub unified: UnifiedStepProof,
     /// Stage 0 and Stage 1 Top-`8` Merkle canopy leaves (`256` digests each) used when proving the
     /// next recursive step.
@@ -104,7 +104,7 @@ impl SheetpanStepProof {
         let opening = SlabOpening::from_bytes(take_part(&mut r)?)?;
         let batch = SimdWordAndProof::from_bytes(take_part(&mut r)?)?;
         let keccak = GkrProof::from_bytes(take_part(&mut r)?)?;
-        let canopy = SelfShoutProof::from_bytes(take_part(&mut r)?)?;
+        let canopy = PointerLinkProof::from_bytes(take_part(&mut r)?)?;
         let unified = UnifiedStepProof::from_bytes(take_part(&mut r)?)?;
         let mut take_canopy = || {
             let n = r.count_within(CANOPY_LEAVES, BIN_DIGEST_BYTES)?;
@@ -132,7 +132,7 @@ pub struct SheetpanOuterLabTipProof {
     pub outerlab: SlabOuterLabProof,
     pub batch: SimdWordAndProof,
     pub keccak: GkrProof,
-    pub canopy: SelfShoutProof,
+    pub canopy: PointerLinkProof,
     pub unified: UnifiedStepProof,
 }
 
@@ -171,7 +171,7 @@ impl SheetpanOuterLabTipProof {
         let outerlab = SlabOuterLabProof::from_bytes(&outerlab_params, take_part(&mut r)?)?;
         let batch = SimdWordAndProof::from_bytes(take_part(&mut r)?)?;
         let keccak = GkrProof::from_bytes(take_part(&mut r)?)?;
-        let canopy = SelfShoutProof::from_bytes(take_part(&mut r)?)?;
+        let canopy = PointerLinkProof::from_bytes(take_part(&mut r)?)?;
         let unified = UnifiedStepProof::from_bytes(take_part(&mut r)?)?;
         r.finish()?;
         Some(Self { stmt, outerlab, batch, keccak, canopy, unified })

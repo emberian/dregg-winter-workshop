@@ -7,13 +7,14 @@ use std::sync::OnceLock;
 
 use dsig_binfield::merkle::{bin_hash_node, bin_leaf_addr};
 use dsig_binfield::pcs::{BinCommitment, BinPcsParams, BinPcsProof, TreeOpening};
-use dsig_binfield::{BIN_DIGEST_BYTES, BinDigest, BinExt, BinTarget, GF2_64};
+use dsig_binfield::{BIN_DIGEST_BYTES, BinDigest, BinExt, BinTarget, BinTranscript, GF2_64};
+use dsig_field::rng::XofRng;
 use dsig_field::keccak::{DOMAIN_LEAF, Digest, hash_addressed_nodes_batch, keccak_p12, keccak_p12_batch};
 use dsig_field::par;
 use dsig_keccak_gkr::{GkrProof, Variant};
-use dsig_slab::self_shout::{SelfShoutCo, SelfShoutProof, ShoutDigitBase};
 use dsig_slab::word_ops::{SimdWordAndProof, WordSystem};
-use dsig_slab::{KeccakCo, Layout, SegId, SlabOpening};
+use dsig_slab::pointer_link::ClaimBatchProof;
+use dsig_slab::{Bits, CoProver, KeccakCo, Layout, LinkHost, LinkPort, LinkTarget, PointerLinkCo, PointerLinkProof, SegId, SlabOpening};
 
 use crate::bshout::BinExtShoutProof;
 use crate::fft_gkr::{Radix4FftGkrProof, Radix4FftGkrSpec, Radix4FftLayerProof};
@@ -21,10 +22,12 @@ use crate::gadgets::{
     EqTreeLayout, FinalMleLayout, Layer0BaseFoldLayout, Layer1BaseFoldLayout, SigmaLayout, SumcheckHighDegLayout,
 };
 use crate::keccak_gkr::{KECCAK_GKR_LAYERS, KeccakGkrLayout};
+use crate::link_replay::LinkReplay;
 use crate::ring_frob_gkr::{
     RF_I_VARS, RF_LAYER_WIRES, RingFrobGkrProof, RingFrobGkrSpec, RingFrobLayerProof,
 };
 use crate::receipt_step::receipt_slot_word_system;
+use crate::structured::RowBinExtRegion;
 use crate::stmt::{BATCH_LANE_VARS, BATCH_LANES, STEP_STMT_WORDS, StepStmt, digest_to_words};
 use crate::transcript_tape::{RecordedTranscript, SqueezeDstSpan, TranscriptRecorder};
 use crate::unified::UnifiedStepProof;
@@ -64,15 +67,21 @@ pub const CONST_SLOT7_LANES: usize = 32;
 /// the input reduction's `16`).
 pub const DEG2_FREE_LANES: usize = KECCAK_GKR_LAYERS * 12 - (KECCAK_IN_ROUNDS + 1);
 
-pub const STEP_CANOPY_LOG_K: usize = 18;
-pub const STEP_CANOPY_D: usize = STEP_CANOPY_LOG_K / 2; // 9
-pub const STEP_CANOPY_DV: usize = 4; // 2^4 = 16 >= 9
-pub const STEP_CANOPY_LOG_N: usize = 12;
-pub const STEP_CANOPY_VAL_BITS: usize = 6;
-/// `canopy_q` (`4,096` queries): slots `0..16` packed in lanes `q in 0..STEP_Q` (`query = 16*q + s`:
-/// `5` CW limbs + `6` Stage-0 canopy words + `5` Stage-1 canopy words `0..5`), and tail slot `16`
-/// (`Canopy1` word `5`) at `256`-aligned base `3328`!
-pub const CANOPY_Q_TAIL_BASES: [usize; 1] = [13 * 256];
+/// The `canopy` arena's words, the entries its lookup addresses.
+pub const STEP_CANOPY_ENTRY_VARS: usize = 18;
+/// `canopy_q`: lane `q < STEP_Q` of `128` lanes of `64` words holds the lookups of query `q`, one
+/// port each: the `5` codeword limbs, the `6` Stage-0 canopy words, then the `6` Stage-1 canopy
+/// words. Port `p` reads value word `2 p` at the arena word in address word `2 p + 1`.
+pub const CANOPY_Q_LANE_VARS: usize = 7;
+pub const CANOPY_Q_STRIDE_VARS: usize = 12;
+pub const CANOPY_Q_PORTS: usize = 17;
+/// The word of a `canopy_q` lane enabling all its ports, pinned to one on the query lanes.
+pub const CANOPY_Q_EN_WORD: usize = 2 * CANOPY_Q_PORTS;
+/// The canopy lookup's replay shape (`PanZk.Zkvm.TransparentSheetpanEmit.canopyLink`).
+pub const CANOPY_LINK: &str = "canopy_link";
+/// Variables of the segments of the canopy lookup's claims, in claim order: the arena, the
+/// queries, the pointers.
+pub const CANOPY_CLAIM_VARS: [usize; 3] = [24, 19, 18];
 
 pub const STEP_BSHOUT_LOG_K: usize = 16;
 pub const STEP_BSHOUT_D: usize = STEP_BSHOUT_LOG_K / 2; // 8
@@ -80,9 +89,9 @@ pub const STEP_BSHOUT_DV: usize = 3; // 2^3 = 8
 pub const STEP_BSHOUT_LOG_N: usize = 17;
 pub const STEP_BSHOUT_DYN_END: usize = STEP_Q; // 4-aligned
 
-pub const STEP_NUM_PRIOR_CLAIMS: usize = 5; // batch(1) + keccak(2) + canopy(2)
-pub const STEP_NUM_WORD_REGIONS: usize = 6; // keccak, words, wf_reg, cq_reg, cq_tail_reg, bshout_ind
-pub const STEP_NUM_BINEXT_REGIONS: usize = 10; // fold0, alg_main, alg_aux, keccak_gkr (KA, KB), keccak_gkr_vm, canopy_vm, alg_vm1, alg_vm2, alg_vm3
+pub const STEP_NUM_PRIOR_CLAIMS: usize = 6; // batch(1) + keccak(2) + canopy lookup(3)
+pub const STEP_NUM_WORD_REGIONS: usize = 5; // keccak, words, wf_reg, cq_reg, bshout_ind
+pub const STEP_NUM_BINEXT_REGIONS: usize = 11; // fold0, alg_main, alg_aux, keccak_gkr (KA, KB), keccak_gkr_vm, canopy_vm, alg_vm1, alg_vm2, alg_vm3, canopy_ss
 pub const STEP_OUTER_VARS: usize = 27; // max(keccak: 6+6+15=27)
 pub const STEP_MIN_LINK_DIMS: [usize; 3] = [8, 12, 5]; // shared (r_vars, l_vars, p_vars)
 
@@ -165,7 +174,6 @@ pub const CTRL_ZERO_WORD: usize = 17; // pinned to 0 (used by P_PROG / zero-cap 
 pub const AUX_FINAL_MLE_COEFFS: usize = 0; // 0..512 (4,096 coeffs)
 pub const AUX_FINAL_MLE_FOLD: usize = 512; // 512..1026
 pub const AUX_BSHOUT_PROD_BASE: usize = 1056; // 160 lanes (1056..1216, 32-aligned, deg=9)
-pub const AUX_CANOPY_PROD_BASE: usize = 1216; // 224 lanes (1216..1440, 32-aligned, deg=10)
 pub const AUX_RING_FROB_BASE: usize = 1472; // 256 lanes (1472..1728, 64-aligned)
 pub const AUX_SIGMA_BASE: usize = 2048; // 65 lanes (2048..2113)
 pub const AUX_VM_BASE: usize = 2176; // 1,920 external VM lanes (2176..4096, multiple of 8!)
@@ -189,7 +197,7 @@ pub struct ParentProofInput {
     pub opening: SlabOpening,
     pub batch: SimdWordAndProof,
     pub keccak: GkrProof,
-    pub canopy: SelfShoutProof,
+    pub canopy: PointerLinkProof,
     pub unified: UnifiedStepProof,
     /// Untrusted depth-`CANOPY_DEPTH` (`256` digests each) canopy nodes for Stage 0 and Stage 1.
     pub canopies: [Vec<BinDigest>; 2],
@@ -211,6 +219,10 @@ pub struct StepSegs {
     pub alg_vm2: SegId,
     pub alg_vm3: SegId,
     pub batch: SegId,
+    /// The replay of the parent's canopy lookup (`LinkReplay`).
+    pub canopy_ss: SegId,
+    /// The pointers of this step's canopy lookup.
+    pub canopy_ptr: SegId,
 }
 
 /// Build the canonical `bit_vars = 28` `SpineStep` [`Layout`] and [`StepSegs`].
@@ -229,6 +241,8 @@ pub fn build_step_layout() -> (Layout, StepSegs) {
         ("keccak_gkr", 23),
         ("canopy_q", 19),
         ("batch", 18),
+        ("canopy_ss", LinkReplay::segment_vars(CANOPY_LINK).expect("emitted canopy replay")),
+        ("canopy_ptr", CANOPY_CLAIM_VARS[2]),
     ])
     .expect("canonical bit_vars = 28 step layout");
     assert_eq!(layout.bit_vars(), STEP_BIT_VARS);
@@ -246,7 +260,10 @@ pub fn build_step_layout() -> (Layout, StepSegs) {
         alg_vm2: layout.id("alg_vm2").unwrap(),
         alg_vm3: layout.id("alg_vm3").unwrap(),
         batch: layout.id("batch").unwrap(),
+        canopy_ss: layout.id("canopy_ss").unwrap(),
+        canopy_ptr: layout.id("canopy_ptr").unwrap(),
     };
+    assert_eq!([segs.canopy, segs.canopy_q, segs.canopy_ptr].map(|s| layout.segment(s).vars), CANOPY_CLAIM_VARS);
     (layout, segs)
 }
 
@@ -284,12 +301,6 @@ pub struct SumcheckMap {
     pub deg2_free: usize,
     pub deg2_end: usize,
 
-    // Deg-2 Lagrange `[p0, p2]` block (`1,040..1,077`, `37` lanes, `slot 7` free).
-    pub deg2_lag_start: usize,
-    pub ss_k: usize,
-    pub ss_lin: usize,
-    pub deg2_lag_end: usize,
-
     // Gruen `[c1, c2]` block (`slot 7` free): the Keccak GKR layers' pack sum-checks.
     pub gruen_start: usize,
     pub keccak_pack: [usize; KECCAK_GKR_LAYERS],
@@ -303,7 +314,6 @@ pub struct SumcheckMap {
     // Deg-3 `[p0, p2, p3]` block (`1,377..1,503`, `126` lanes).
     pub deg3_start: usize,
     pub batch_outer: usize,
-    pub ss_oh: usize,
     pub uni_outer: usize,
     pub bshout_oh: usize,
     pub rf_layers: [usize; 5],
@@ -339,11 +349,6 @@ impl SumcheckMap {
         cur += DEG2_FREE_LANES - extra;
         let deg2_end = cur;
 
-        let deg2_lag_start = cur;
-        let ss_k = take(&mut cur, STEP_CANOPY_LOG_K);
-        let ss_lin = take(&mut cur, 7 + STEP_CANOPY_LOG_N);
-        let deg2_lag_end = cur;
-
         let gruen_start = cur;
         let keccak_pack = core::array::from_fn(|_| take(&mut cur, KECCAK_PACK_ROUNDS));
         let gruen_end = cur;
@@ -354,7 +359,6 @@ impl SumcheckMap {
 
         let deg3_start = cur;
         let batch_outer = take(&mut cur, 17);
-        let ss_oh = take(&mut cur, STEP_CANOPY_DV + STEP_CANOPY_LOG_N);
         let uni_outer = take(&mut cur, STEP_OUTER_VARS);
         let bshout_oh = take(&mut cur, STEP_BSHOUT_DV + STEP_BSHOUT_LOG_N);
         let rf_layers = core::array::from_fn(|_| take(&mut cur, RF_I_VARS));
@@ -374,10 +378,6 @@ impl SumcheckMap {
             pcs_ring_sc,
             deg2_free,
             deg2_end,
-            deg2_lag_start,
-            ss_k,
-            ss_lin,
-            deg2_lag_end,
             gruen_start,
             keccak_pack,
             gruen_end,
@@ -386,7 +386,6 @@ impl SumcheckMap {
             deg3m_end,
             deg3_start,
             batch_outer,
-            ss_oh,
             uni_outer,
             bshout_oh,
             rf_layers,
@@ -472,14 +471,10 @@ pub struct ParentSlots {
     pub kg_last_mu: [SlotId; 16],
     pub kg_f_in: SlotId,
 
-    pub ss_read: SlotId,
-    pub ss_t_val: SlotId,
-    pub ss_e_val: SlotId,
-    pub ss_prod_final_eval: SlotId,
-    pub ss_prod_r_i: Vec<SlotId>,
-    pub ss_prod_finals: [SlotId; STEP_CANOPY_D],
-    pub ss_oh_finals: [SlotId; 6],
-    pub ss_value: SlotId,
+    /// The parent's canopy lookup claims (arena, queries, pointers): each segment point and
+    /// value, linked from the replay's export cells.
+    pub canopy_points: [Vec<SlotId>; 3],
+    pub canopy_values: [SlotId; 3],
 
     pub uni_word_finals: [[SlotId; 3]; STEP_NUM_WORD_REGIONS],
     pub uni_be_finals: [[SlotId; 3]; STEP_NUM_BINEXT_REGIONS],
@@ -520,13 +515,6 @@ pub struct ParentSlots {
     pub batch_gamma: SlotId,
 
     pub keccak_r0: Vec<SlotId>, // 25
-
-    pub ss_tau_j: Vec<SlotId>, // 6
-    pub ss_tau_i: Vec<SlotId>, // 12
-    pub ss_tau_m: Vec<SlotId>, // 3
-    pub ss_tau_i2: Vec<SlotId>, // 12
-    pub ss_beta: SlotId,
-    pub ss_gamma: SlotId,
 
     pub uni_tau_outer: Vec<SlotId>, // 26
     pub uni_alpha_outer: SlotId,
@@ -627,14 +615,8 @@ impl ParentSlots {
         let kg_last_mu: [SlotId; 16] = alloc_n(&mut cur_slot, 16).try_into().unwrap();
         let kg_f_in = alloc1(&mut cur_slot);
 
-        let ss_read = alloc1(&mut cur_slot);
-        let ss_t_val = alloc1(&mut cur_slot);
-        let ss_e_val = alloc1(&mut cur_slot);
-        let ss_prod_final_eval = alloc1(&mut cur_slot);
-        let ss_prod_r_i = alloc_n(&mut cur_slot, STEP_CANOPY_LOG_N);
-        let ss_prod_finals: [SlotId; STEP_CANOPY_D] = alloc_n(&mut cur_slot, STEP_CANOPY_D).try_into().unwrap();
-        let ss_oh_finals: [SlotId; 6] = alloc_n(&mut cur_slot, 6).try_into().unwrap();
-        let ss_value = alloc1(&mut cur_slot);
+        let canopy_points = CANOPY_CLAIM_VARS.map(|vars| alloc_n(&mut cur_slot, vars));
+        let canopy_values = core::array::from_fn(|_| alloc1(&mut cur_slot));
 
         let uni_word_finals = core::array::from_fn(|_| [alloc1(&mut cur_slot), alloc1(&mut cur_slot), alloc1(&mut cur_slot)]);
         let uni_be_finals = core::array::from_fn(|_| [alloc1(&mut cur_slot), alloc1(&mut cur_slot), alloc1(&mut cur_slot)]);
@@ -675,13 +657,6 @@ impl ParentSlots {
         let batch_gamma = alloc1(&mut cur_slot);
 
         let keccak_r0 = alloc_n(&mut cur_slot, 11 + STEP_KECCAK_LOG_INSTANCES);
-
-        let ss_tau_j = alloc_n(&mut cur_slot, STEP_CANOPY_VAL_BITS);
-        let ss_tau_i = alloc_n(&mut cur_slot, STEP_CANOPY_LOG_N);
-        let ss_tau_m = alloc_n(&mut cur_slot, STEP_CANOPY_DV);
-        let ss_tau_i2 = alloc_n(&mut cur_slot, STEP_CANOPY_LOG_N);
-        let ss_beta = alloc1(&mut cur_slot);
-        let ss_gamma = alloc1(&mut cur_slot);
 
         let uni_tau_outer = alloc_n(&mut cur_slot, STEP_OUTER_VARS);
         let uni_alpha_outer = alloc1(&mut cur_slot);
@@ -779,14 +754,8 @@ impl ParentSlots {
             kg_top_f,
             kg_last_mu,
             kg_f_in,
-            ss_read,
-            ss_t_val,
-            ss_e_val,
-            ss_prod_final_eval,
-            ss_prod_r_i,
-            ss_prod_finals,
-            ss_oh_finals,
-            ss_value,
+            canopy_points,
+            canopy_values,
             uni_word_finals,
             uni_be_finals,
             bs_read,
@@ -819,12 +788,6 @@ impl ParentSlots {
             batch_tau_l,
             batch_gamma,
             keccak_r0,
-            ss_tau_j,
-            ss_tau_i,
-            ss_tau_m,
-            ss_tau_i2,
-            ss_beta,
-            ss_gamma,
             uni_tau_outer,
             uni_alpha_outer,
             bs_tau_i,
@@ -891,10 +854,10 @@ pub struct ParentTranscriptTrace {
     pub keccak_rho_x: Vec<Vec<BinExt>>,
     pub keccak_beta: Vec<BinExt>,
     pub keccak_rho_in: Vec<BinExt>,
-    pub ss_r_k: Vec<BinExt>,
-    pub ss_r_i: Vec<BinExt>,
-    pub ss_zp: Vec<BinExt>,
-    pub ss_rho_q: Vec<BinExt>,
+    /// The words of `canopy_ss`: the replay of the parent's canopy lookup, every cell written.
+    pub canopy_cells: Vec<u64>,
+    /// The parent's canopy lookup claims (arena, queries, pointers): segment point and value.
+    pub canopy_claims: [(Vec<BinExt>, BinExt); 3],
     pub uni_r_outer: Vec<BinExt>,
     pub bs_r_k: Vec<BinExt>,
     pub bs_r_i: Vec<BinExt>,
@@ -1042,16 +1005,9 @@ pub(crate) fn genesis_dummy_for_batch(step_vk_digest: Digest, lane_vars: usize) 
         seg_val: BinExt::ZERO,
     };
 
-    let canopy = SelfShoutProof {
-        read: BinExt::ZERO,
-        k_rounds: vec![vec![BinExt::ZERO; 2]; STEP_CANOPY_LOG_K],
-        t_val: BinExt::ZERO,
-        e_val: BinExt::ZERO,
-        prod_rounds: vec![vec![BinExt::ZERO; STEP_CANOPY_D + 1]; STEP_CANOPY_LOG_N],
-        prod_finals: vec![BinExt::ZERO; STEP_CANOPY_D],
-        one_hot: Some((vec![vec![BinExt::ZERO; 3]; STEP_CANOPY_DV + STEP_CANOPY_LOG_N], [BinExt::ZERO; 6])),
-        lin_rounds: vec![vec![BinExt::ZERO; 2]; 7 + STEP_CANOPY_LOG_N],
-        value: BinExt::ZERO,
+    let canopy = {
+        let (layout, segs) = build_step_layout();
+        verifier_coprocessors(&layout, &segs).1.zero_proof(&layout)
     };
 
     let unified = UnifiedStepProof {
@@ -1319,8 +1275,35 @@ pub(crate) fn record_unified_prefix(
     })
 }
 
+/// Whether two pointer link proofs have the same shape: every vector of the same length.
+fn same_link_shape(a: &PointerLinkProof, b: &PointerLinkProof) -> bool {
+    fn rows(a: &[Vec<BinExt>], b: &[Vec<BinExt>]) -> bool {
+        a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.len() == y.len())
+    }
+    fn batch(a: &ClaimBatchProof, b: &ClaimBatchProof) -> bool {
+        rows(&a.rounds, &b.rounds)
+    }
+    rows(&a.index_rounds, &b.index_rounds)
+        && a.t_vals.len() == b.t_vals.len()
+        && a.target_batches.len() == b.target_batches.len()
+        && a.target_batches.iter().zip(&b.target_batches).all(|(x, y)| batch(x, y))
+        && a.hosts.len() == b.hosts.len()
+        && a.hosts.iter().zip(&b.hosts).all(|(x, y)| {
+            rows(&x.row_rounds, &y.row_rounds)
+                && x.coords.len() == y.coords.len()
+                && x.chunk.len() == y.chunk.len()
+                && x.mirror.len() == y.mirror.len()
+                && batch(&x.host_batch, &y.host_batch)
+                && batch(&x.ptr_batch, &y.ptr_batch)
+        })
+}
+
 /// Replay the EXACT parent verifier `BinTranscript` byte-for-byte via [`TranscriptRecorder`],
 /// recording every `WitnessSpan`, `const_runs`, `refills`, and squeezed challenge word link!
+///
+/// The canopy lookup's rows hold whatever the height, so a genesis step (`genesis`), whose
+/// parent is the dummy, replays a proof of the lookup of the all-zero table made on this
+/// transcript in place of the dummy's.
 #[allow(clippy::too_many_arguments)]
 pub fn record_parent_transcript(
     layout: &Layout,
@@ -1330,22 +1313,17 @@ pub fn record_parent_transcript(
     slots: &ParentSlots,
     spec_digest_wit: &Digest,
     parent: &ParentProofInput,
+    genesis: bool,
 ) -> Result<ParentTranscriptTrace, &'static str> {
     // Reject malformed caller-supplied proof shapes before indexing them
     // in either transcript recording or the subsequent witness writes.
-    let rounds = |rows: &[Vec<BinExt>], n, width| {
-        rows.len() == n && rows.iter().all(|row| row.len() == width)
-    };
-    let c = &parent.canopy;
-    let (oh, _) = c.one_hot.as_ref().ok_or("missing Base4 one_hot")?;
-    if !rounds(&c.k_rounds, STEP_CANOPY_LOG_K, 2)
-        || !rounds(&c.prod_rounds, STEP_CANOPY_LOG_N, STEP_CANOPY_D + 1)
-        || c.prod_finals.len() != STEP_CANOPY_D
-        || !rounds(oh, STEP_CANOPY_DV + STEP_CANOPY_LOG_N, 3)
-        || !rounds(&c.lin_rounds, 7 + STEP_CANOPY_LOG_N, 2)
-        || parent.unified.inner.len() != STEP_BIT_VARS
-    {
+    if parent.unified.inner.len() != STEP_BIT_VARS {
         return Err("bad recursive region shape");
+    }
+    let (_, canopy_co) = verifier_coprocessors(layout, segs);
+    let canopy_link = canopy_replay(layout, segs);
+    if !same_link_shape(&parent.canopy, &canopy_co.zero_proof(layout)) {
+        return Err("bad parent canopy lookup shape");
     }
     let keccak = &parent.keccak;
     let lane_vars = slots.batch_tau_l.len();
@@ -1537,49 +1515,28 @@ pub fn record_parent_transcript(
     rec.absorb_witness_exts(segs.alg_main, slot_word(slots.keccak_below), keccak.below());
 
     // --------------------------------------------------------------------------------------------
-    // 3. Coprocessor 2 (`runs = 2`): SelfShoutCo(canopy, canopy_q, 18, 12, 6, Base4)
+    // 3. Coprocessor 2 (`runs = 2`): the canopy lookup (`PointerLinkCo`, bound), replayed into
+    //    `canopy_ss` by the rows Lean lowers from its transparent verifier.
     // --------------------------------------------------------------------------------------------
     rec.absorb_const_word(2);
-    rec.absorb_const_small(&[4u8, STEP_CANOPY_LOG_K as u8, STEP_CANOPY_LOG_N as u8, STEP_CANOPY_VAL_BITS as u8]);
-    rec.absorb_const_word(segs.canopy.0 as u64);
-    rec.absorb_const_word(segs.canopy_q.0 as u64);
-    let ss_tau_j_v = squeeze_vec(&mut rec, segs.alg_main, &slots.ss_tau_j);
-    let _ = squeeze_vec(&mut rec, segs.alg_main, &slots.ss_tau_i);
-    rec.absorb_witness_exts(segs.alg_main, slot_word(slots.ss_read), &[parent.canopy.read]);
-
-    let mut ss_r_k = Vec::with_capacity(STEP_CANOPY_LOG_K);
-    for (k, msg) in parent.canopy.k_rounds.iter().enumerate() {
-        rec.absorb_witness_exts(segs.alg_main, loc_word(slots.sc.ss_k + k, 1), msg);
-        ss_r_k.push(squeeze_to_loc(&mut rec, segs.alg_main, slots.sc.ss_k + k, 3));
-    }
-    rec.absorb_witness_exts(segs.alg_main, slot_word(slots.ss_t_val), &[parent.canopy.t_val, parent.canopy.e_val]);
-
-    let mut ss_r_i = Vec::with_capacity(STEP_CANOPY_LOG_N);
-    for (k, msg) in parent.canopy.prod_rounds.iter().enumerate() {
-        rec.absorb_witness_exts(segs.alg_aux, loc_word(AUX_CANOPY_PROD_BASE + k, 2), &msg[..6]);
-        rec.absorb_witness_exts(segs.alg_aux, loc_word(AUX_CANOPY_PROD_BASE + SumcheckHighDegLayout::STRIDE + k, 0), &msg[6..]);
-        ss_r_i.push(squeeze_to_loc(&mut rec, segs.alg_aux, AUX_CANOPY_PROD_BASE + k, 1));
-    }
-    rec.absorb_witness_exts(segs.alg_main, slot_word(slots.ss_prod_finals[0]), &parent.canopy.prod_finals);
-
-    let (ss_oh_rounds, ss_oh_finals) = parent.canopy.one_hot.as_ref().ok_or("missing Base4 one_hot")?;
-    let _ = squeeze_vec(&mut rec, segs.alg_main, &slots.ss_tau_m);
-    let _ = squeeze_vec(&mut rec, segs.alg_main, &slots.ss_tau_i2);
-    let _ = squeeze_to_slot(&mut rec, segs.alg_main, slots.ss_beta);
-    let mut ss_zp = Vec::with_capacity(STEP_CANOPY_DV + STEP_CANOPY_LOG_N);
-    for (k, msg) in ss_oh_rounds.iter().enumerate() {
-        rec.absorb_witness_exts(segs.alg_main, loc_word(slots.sc.ss_oh + k, 1), msg);
-        ss_zp.push(squeeze_to_loc(&mut rec, segs.alg_main, slots.sc.ss_oh + k, 4));
-    }
-    rec.absorb_witness_exts(segs.alg_main, slot_word(slots.ss_oh_finals[0]), ss_oh_finals);
-
-    let _ = squeeze_to_slot(&mut rec, segs.alg_main, slots.ss_gamma);
-    let mut ss_rho_q = Vec::with_capacity(7 + STEP_CANOPY_LOG_N);
-    for (k, msg) in parent.canopy.lin_rounds.iter().enumerate() {
-        rec.absorb_witness_exts(segs.alg_main, loc_word(slots.sc.ss_lin + k, 1), msg);
-        ss_rho_q.push(squeeze_to_loc(&mut rec, segs.alg_main, slots.sc.ss_lin + k, 3));
-    }
-    rec.absorb_witness_exts(segs.alg_main, slot_word(slots.ss_value), &[parent.canopy.value]);
+    let genesis_canopy;
+    let canopy_proof = if genesis {
+        let mut words = vec![0u64; layout.words()];
+        canopy_co.fill_pointers(layout, &mut words);
+        let mut t = BinTranscript::from_device_duplex(&rec.duplex_words()).ok_or("recorder duplex")?;
+        let table = Bits { layout, words: &words };
+        genesis_canopy = canopy_co.prove(&table, &mut XofRng::from_seed([0; 32]), &mut t).map_err(|_| "genesis canopy lookup")?.0;
+        &genesis_canopy
+    } else {
+        &parent.canopy
+    };
+    let canopy_cells = canopy_link
+        .replay(&mut rec, &mut squeeze_dst_spans.borrow_mut(), canopy_proof)
+        .map_err(|_| "parent canopy lookup shape")?;
+    let canopy_claims = canopy_link.claims(layout).map(|(_, low, value)| {
+        let cell = |c: usize| RowBinExtRegion::read_slot(&canopy_cells, 0, c, 0);
+        (low.iter().map(|&c| cell(c)).collect::<Vec<_>>(), cell(value))
+    });
 
     // --------------------------------------------------------------------------------------------
     // 4. Coprocessor 3 (`runs = 3`): UnifiedStepCo (folding 5 prior claims + Radix4FftGkr!)
@@ -1629,22 +1586,20 @@ pub fn record_parent_transcript(
         rec.absorb_const_exts(&sel_const_exts(segs.keccak, 12 + STEP_KECCAK_LOG_INSTANCES, 0));
         rec.absorb_witness_exts(segs.alg_main, slot_word(slots.keccak_below), keccak.below());
     }
-    // Prior claim 3: `canopy` arena
-    {
-        rec.absorb_witness_exts(segs.alg_main, slot_word(slots.ss_tau_j[0]), &ss_tau_j_v);
-        for k in 0..STEP_CANOPY_LOG_K {
-            rec.absorb_witness_exts(segs.alg_main, loc_word(slots.sc.ss_k + k, 3), &ss_r_k[k..k + 1]);
+    // Prior claims 3..5: the canopy lookup's arena, query and pointer claims, each segment point
+    // and value from the replay's export cells.
+    for ((seg, low, value), (point, v)) in canopy_link.claims(layout).iter().zip(&canopy_claims) {
+        let mut k = 0;
+        while k < low.len() {
+            let mut n = 1;
+            while k + n < low.len() && low[k + n] == low[k] + n {
+                n += 1;
+            }
+            rec.absorb_witness_exts(segs.canopy_ss, low[k] * 8, &point[k..k + n]);
+            k += n;
         }
-        rec.absorb_const_exts(&sel_const_exts(segs.canopy, STEP_CANOPY_VAL_BITS + STEP_CANOPY_LOG_K, 0));
-        rec.absorb_witness_exts(segs.alg_main, slot_word(slots.ss_t_val), &[parent.canopy.t_val]);
-    }
-    // Prior claim 4: `canopy_q`
-    {
-        for k in 0..(7 + STEP_CANOPY_LOG_N) {
-            rec.absorb_witness_exts(segs.alg_main, loc_word(slots.sc.ss_lin + k, 3), &ss_rho_q[k..k + 1]);
-        }
-        rec.absorb_const_exts(&sel_const_exts(segs.canopy_q, 19, 0));
-        rec.absorb_witness_exts(segs.alg_main, slot_word(slots.ss_value), &[parent.canopy.value]);
+        rec.absorb_const_exts(&sel_const_exts(*seg, layout.segment(*seg).vars, 0));
+        rec.absorb_witness_exts(segs.canopy_ss, value * 8, &[*v]);
     }
 
     let UnifiedPrefixChallenges {
@@ -1750,10 +1705,8 @@ pub fn record_parent_transcript(
         keccak_rho_x,
         keccak_beta,
         keccak_rho_in,
-        ss_r_k,
-        ss_r_i,
-        ss_zp,
-        ss_rho_q,
+        canopy_cells,
+        canopy_claims,
         uni_r_outer,
         bs_r_k,
         bs_r_i,
@@ -1773,28 +1726,35 @@ pub fn record_parent_transcript(
 }
 
 /// Construct the fixed standalone coprocessors shared between `prove_sheetpan_step` and `verify_sheetpan_step`.
-pub fn build_fixed_coprocessors(layout: &Layout, segs: &StepSegs) -> (WordSystem, KeccakCo, SelfShoutCo) {
+pub fn build_fixed_coprocessors(layout: &Layout, segs: &StepSegs) -> (WordSystem, KeccakCo, PointerLinkCo) {
     let (keccak, canopy) = verifier_coprocessors(layout, segs);
     (receipt_slot_word_system(), keccak, canopy)
 }
 
-pub(crate) fn verifier_coprocessors(layout: &Layout, segs: &StepSegs) -> (KeccakCo, SelfShoutCo) {
+pub(crate) fn verifier_coprocessors(layout: &Layout, segs: &StepSegs) -> (KeccakCo, PointerLinkCo) {
     let keccak_co = KeccakCo {
         variant: Variant::TurboShake12,
         seg: segs.keccak,
         instances: STEP_KECCAK_INSTANCES,
     };
-    let canopy_co = SelfShoutCo::new(
-        layout,
-        "canopy",
-        "canopy_q",
-        STEP_CANOPY_LOG_K,
-        STEP_CANOPY_LOG_N,
-        STEP_CANOPY_VAL_BITS,
-        ShoutDigitBase::Base4,
-    )
-    .expect("valid canopy SelfShoutCo");
+    // The statement binds the layout, so the lookup's description is not absorbed again.
+    let host = LinkHost {
+        seg: segs.canopy_q,
+        lane_vars: CANOPY_Q_LANE_VARS,
+        stride_vars: CANOPY_Q_STRIDE_VARS,
+        ptr_seg: segs.canopy_ptr,
+        ports: (0..CANOPY_Q_PORTS).map(|p| LinkPort::indexed(CANOPY_Q_EN_WORD, 2 * p + 1, 2 * p)).collect(),
+    };
+    let canopy_co = PointerLinkCo::new(layout, LinkTarget::words(segs.canopy, STEP_CANOPY_ENTRY_VARS), vec![host])
+        .expect("valid canopy lookup")
+        .bound();
     (keccak_co, canopy_co)
+}
+
+/// The replay, in `canopy_ss`, of a parent's canopy lookup: the lookup of this same layout.
+pub(crate) fn canopy_replay(layout: &Layout, segs: &StepSegs) -> LinkReplay {
+    let (_, canopy_co) = verifier_coprocessors(layout, segs);
+    LinkReplay::new(segs.canopy_ss, &canopy_co, layout).expect("emitted canopy lookup replay")
 }
 
 /// Permutations of the receipt chain in `S_KECCAK`: `BATCH_LANES` absorbs and two openings.
@@ -1952,7 +1912,6 @@ pub struct StepGadgets {
     pub layer1: Layer1BaseFoldLayout,
     pub final_mle: FinalMleLayout,
     pub bshout_prod: SumcheckHighDegLayout,
-    pub canopy_prod: SumcheckHighDegLayout,
     pub keccak_gkr: KeccakGkrLayout,
     pub ring_frob: RingFrobGkrSpec,
     pub fft_gkr: Radix4FftGkrSpec,
@@ -1978,11 +1937,6 @@ impl StepGadgets {
                 base_lane: AUX_BSHOUT_PROD_BASE,
                 count: STEP_BSHOUT_LOG_N,
                 deg: STEP_BSHOUT_D + 1,
-            },
-            canopy_prod: SumcheckHighDegLayout {
-                base_lane: AUX_CANOPY_PROD_BASE,
-                count: STEP_CANOPY_LOG_N,
-                deg: STEP_CANOPY_D + 1,
             },
             keccak_gkr: KeccakGkrLayout { seg: segs.keccak_gkr },
             ring_frob: RingFrobGkrSpec {

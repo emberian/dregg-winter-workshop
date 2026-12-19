@@ -570,18 +570,19 @@ fn flat_sheetpan_ivc_three_step_chain_outerlab_tip_and_adversarial_falsifiers() 
         );
     }
 
-    // 3g(iv). Forged Merkle canopy lookup in `canopy_q` (bypasses witness check, caught by `SelfShoutCo`!).
+    // 3g(iv). Forged Merkle canopy lookup in `canopy_q` (bypasses the witness check, caught by the
+    //         canopy lookup's pointer link).
     {
         let mut w_bad_cq = honest_words_1;
         let cq_base = vk.layout.word_range(vk.segs.canopy_q).start;
-        // Flip bit 0 of Stage 0 canopy lookup value (`slot 5`, word `10` of query lane 0).
+        // Flip bit 0 of the Stage 0 canopy lookup value (port `5`, word `10` of query lane 0).
         w_bad_cq[cq_base + 10] ^= 1;
 
         let forged = prove_sheetpan_step_from_witness(&vk, &pi_1.stmt, w_bad_cq, [0x44; 32])
             .expect("malicious prover produces syntactically formed proof");
         assert!(
             verify_sheetpan_step(&vk, &forged).is_err(),
-            "SelfShoutCo falsifier: verifier MUST reject forged canopy_q Merkle lookup value"
+            "canopy lookup falsifier: verifier MUST reject forged canopy_q Merkle lookup value"
         );
     }
 

@@ -274,6 +274,22 @@ impl Duplex {
         out
     }
 
+    /// The duplex [`Self::export`] wrote: any duplex, aligned or not, handed over whole. `None`
+    /// when the pending length or the squeeze position is out of range.
+    pub fn import(words: &[u64; 44]) -> Option<Self> {
+        let (len, pos) = (words[41] as usize, words[43] as usize);
+        if len > DUPLEX_BLOCK || pos > DUPLEX_RATE || words[42] > 1 {
+            return None;
+        }
+        Some(Self {
+            state: words[..25].try_into().unwrap(),
+            pending: words[25..41].try_into().unwrap(),
+            len,
+            squeezing: words[42] == 1,
+            pos,
+        })
+    }
+
     /// The duplex at `state`, absorbing, nothing pending: the duplex an aligned one hands over.
     pub const fn from_aligned_state(state: State) -> Self {
         Self { state, pending: [0; DUPLEX_BLOCK], len: 0, squeezing: false, pos: 0 }
@@ -418,6 +434,28 @@ mod tests {
     use super::*;
     use crate::keccak::turboshake256;
     use crate::rng::SplitMix64;
+
+    /// A duplex imported from its export continues exactly as the original, whether it was
+    /// handed over absorbing mid-block or squeezing mid-rate; out-of-range words are refused.
+    #[test]
+    fn import_continues_an_exported_duplex() {
+        let mut d = Duplex::new();
+        for (absorb, draw) in [(5usize, 0usize), (21, 3), (0, 20), (2, 1)] {
+            (0..absorb as u64).for_each(|w| d.absorb(w * 0x9e37));
+            (0..draw).for_each(|_| {
+                d.draw();
+            });
+            let mut e = Duplex::import(&d.export()).unwrap();
+            let mut f = d.clone();
+            f.absorb(7);
+            e.absorb(7);
+            let (x, y): ([u64; 40], [u64; 40]) = (core::array::from_fn(|_| f.draw()), core::array::from_fn(|_| e.draw()));
+            assert_eq!(x, y);
+        }
+        let mut bad = d.export();
+        bad[41] = 17;
+        assert!(Duplex::import(&bad).is_none());
+    }
 
     #[cfg(feature = "std")]
     #[test]

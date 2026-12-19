@@ -12,21 +12,20 @@ use dsig_binfield::{BinDigest, BinExt, GF2_64};
 use dsig_field::keccak::{
     DIGEST_BYTES, DOMAIN_GATE_TABLE, DOMAIN_LEAF, DOMAIN_NODE, DOMAIN_RECEIPT_CHAIN, Digest, hash_node, keccak_p,
 };
-use dsig_slab::self_shout::SelfShoutCo;
 use dsig_slab::word_ops::{ShiftOp, WordSystem};
-use dsig_slab::{Bits, KeccakCo, Layout, SegId};
+use dsig_slab::{Bits, KeccakCo, Layout, PointerLinkCo, SegId};
 
 use crate::bshout::{BinExtShoutSpec, BinExtShoutValRange};
 use crate::circuit_layout::{
-    AUX_BSHOUT_PROD_BASE, AUX_CANOPY_PROD_BASE, CANOPY_CONST_BLOCK_BITS, CANOPY_DEPTH,
-    CANOPY_LEAVES, CANOPY_PROG_BASE, CANOPY_Q_TAIL_BASES, CANOPY_TLI_WORDS, CANOPY_VM_BASE_LANE,
+    AUX_BSHOUT_PROD_BASE, CANOPY_CONST_BLOCK_BITS, CANOPY_DEPTH,
+    CANOPY_LEAVES, CANOPY_PROG_BASE, CANOPY_Q_EN_WORD, CANOPY_Q_PORTS, CANOPY_Q_STRIDE_VARS, CANOPY_TLI_WORDS, CANOPY_VM_BASE_LANE,
     CANOPY_VM_LANES, CANOPY0_ARENA_BASE, CANOPY1_ARENA_BASE, CONST_SLOT7_LANES, CTRL_BASE_MASK,
     CTRL_H_CARRY, CTRL_NZ_BIT, CTRL_NZ_MASK, CTRL_OR1, CTRL_OR2, CTRL_OR4, CTRL_OR8, CTRL_OR16,
     CTRL_OR32, CTRL_POW_NONCE, CTRL_POW_SQZ, CTRL_PREV_STATE, CTRL_TX_CARRY, CTRL_ZERO_WORD,
     FOLD0_VM_BASE, FOLD0_VM_LANES, KECCAK_IN_ROUNDS, KECCAK_PACK_ROUNDS, KG_VM_BASE_LANE,
     KG_VM_LANES, KeccakPlan, ParentProofInput, ParentSlots, ParentTranscriptTrace, RECEIPT_PERMS,
     STEP_BIT_VARS, STEP_BSHOUT_D, STEP_BSHOUT_DV, STEP_BSHOUT_DYN_END, STEP_BSHOUT_LOG_K,
-    STEP_BSHOUT_LOG_N, STEP_CANOPY_D, STEP_CANOPY_DV, STEP_D_FINAL, STEP_D0, STEP_FINAL_VARS,
+    STEP_BSHOUT_LOG_N, STEP_D_FINAL, STEP_D0, STEP_FINAL_VARS,
     STEP_HEIGHT0, STEP_KECCAK_INSTANCES, STEP_KECCAK_LOG_INSTANCES, STEP_LOG_INV_RATE,
     STEP_MERKLE0_LEVELS, STEP_MERKLE1_LEVELS, STEP_MIN_LINK_DIMS, STEP_POW_BITS, STEP_Q,
     STEP_R4FFT_LAYERS, STEP_TOTAL_FOLDS, STEP_WORD_VARS, SW_CTRL_LANE, SW_DIGESTS_LANE,
@@ -35,7 +34,7 @@ use crate::circuit_layout::{
     SW_W_L_SH, SW_W_L_T0, SW_W_L_T1, SW_W_OFF1, SW_W_POS0, SW_W_POS0_SH, SW_W_POS1, SW_W_QCARRY,
     SW_W_QIDX, SW_W_RAW_Q, SW_W_TOP0, SW_W_TOP1, SW_W_TW0_BASE, SW_W_TW0_SUB, SW_W_TW5_ALIGNED,
     SW_W_TW5_POS0, SW_W_TW5_T0, SW_W_TW5_T1, SW_W_TW5_T2, StepGadgets, StepSegs, WF_PAIR_BASE,
-    verifier_coprocessors, genesis_dummy_for_batch, build_step_layout, build_step_pcs_params,
+    canopy_replay, verifier_coprocessors, genesis_dummy_for_batch, build_step_layout, build_step_pcs_params,
     genesis_zero_subtree_siblings, record_parent_transcript,
 };
 use crate::circuit_vm::try_compile_parent_verifier_vm;
@@ -44,8 +43,7 @@ use crate::{circuit_layout::build_fixed_coprocessors, circuit_vm::compile_parent
 use crate::fft_gkr::{eval_additive_fft_layers, write_planar_cw};
 use crate::gadgets::{
     extract_ring_frob_factors,
-    fill_sumcheck_deg2, fill_sumcheck_deg2_boundary, fill_sumcheck_deg2_lagrange,
-    fill_sumcheck_deg2_lagrange_boundary, fill_sumcheck_deg3, fill_sumcheck_deg3_boundary,
+    fill_sumcheck_deg2, fill_sumcheck_deg2_boundary, fill_sumcheck_deg3, fill_sumcheck_deg3_boundary,
     fill_sumcheck_deg3_monomial, fill_sumcheck_deg3_monomial_boundary, fill_sumcheck_deg4_monomial,
     fill_sumcheck_deg4_monomial_boundary, fill_sumcheck_gruen, fill_sumcheck_gruen_boundary, subspace_g0_invs,
 };
@@ -78,7 +76,7 @@ pub struct StepVk {
     pub(crate) application_hashes: Vec<HashPort>,
     pub(crate) application_lanes: usize,
     pub keccak_co: KeccakCo,
-    pub canopy_co: SelfShoutCo,
+    pub canopy_co: PointerLinkCo,
     pub slots: ParentSlots,
     pub gadgets: StepGadgets,
     pub keccak_plan: KeccakPlan,
@@ -389,6 +387,7 @@ impl StepVk {
             &slots,
             &[0u8; DIGEST_BYTES],
             &dummy_parent,
+            false,
         )
         .expect("dummy parent transcript");
 
@@ -451,20 +450,20 @@ impl StepVk {
 
         let kp = KeccakPlan::build(t_calls, n_prog);
 
-        // 3. Build ALL 6 `StructWordRegion`s (`keccak`, `words`, `wf_reg`, `cq_reg`, `cq_tail_reg`, `bshout_ind`).
+        // 3. Build ALL 5 `StructWordRegion`s (`keccak`, `words`, `wf_reg`, `cq_reg`, `bshout_ind`).
         let subs = Subspaces::coset(STEP_D0, STEP_WORD_VARS + 1);
         let g0_invs = subspace_g0_invs(STEP_D0, STEP_WORD_VARS + 1);
 
         let application_lanes = ports.map_or(0, |p| p.lanes);
         let word_regions = build_word_regions(&segs, &kp, &subs, const_words_len, pw_lanes, hashes.len() * application_lanes);
 
-        // 4. Build ALL 10 `RowBinExtRegion`s (`fold0`, `alg_main`, `alg_aux`, `keccak_gkr` KA/KB, `keccak_gkr_vm`, `canopy_vm`, `alg_vm1..3`).
-        let binext_regions = build_binext_regions(&segs, &slots, &gadgets, &geom, &subs, &g0_invs)
+        // 4. Build ALL 11 `RowBinExtRegion`s (`fold0`, `alg_main`, `alg_aux`, `keccak_gkr` KA/KB, `keccak_gkr_vm`, `canopy_vm`, `alg_vm1..3`, `canopy_ss`).
+        let binext_regions = build_binext_regions(&layout, &segs, &slots, &gadgets, &geom, &subs, &g0_invs)
             .map_err(StepError::Prover)?;
 
         // 5. Build ALL `LinkRangeRule`s and `LinkTripleRule`s (squeezed words handled by `SqueezeCheckSpec`!).
         let (link_ranges, link_triples) =
-            build_links(&segs, &slots, &gadgets, &geom, &kp, const_words_len, pw_words, ports);
+            build_links(&layout, &segs, &slots, &gadgets, &geom, &kp, const_words_len, pw_words, ports);
 
         let mut link_ranges = link_ranges;
         // Each port owns a consecutive array of permutation slots. The
@@ -634,7 +633,7 @@ fn build_static_bshout_addrs(vm_program: &EvalVmProgram) -> Vec<usize> {
     addrs
 }
 
-/// Build the 6 [`StructWordRegion`]s (`keccak`, `words`, `wf_reg`, `cq_reg`, `cq_tail_reg`, `bshout_ind`).
+/// Build the 5 [`StructWordRegion`]s (`keccak`, `words`, `wf_reg`, `cq_reg`, `bshout_ind`).
 fn build_word_regions(
     segs: &StepSegs,
     kp: &KeccakPlan,
@@ -1279,70 +1278,38 @@ fn build_word_regions(
     assert!(wf_reg.rows.len() <= 8);
 
     // --------------------------------------------------------------------------------------------
-    // Region 3: `cq_reg` (16-packed slots `0..16` in `canopy_q`, `lane_vars = 8`, `word_vars = 5`, `row_vars = 5`)
+    // Region 3: `cq_reg` (`canopy_q`, `lane_vars = 7`, `word_vars = 6`): the address word of every
+    // port of a query lane is the arena word it reads, and the lane's ports are enabled.
     // --------------------------------------------------------------------------------------------
-    let cq_addr_shift = (4 * STEP_CANOPY_D) as u8; // 36 (`addr_col` starts at bit `64 + 4*d`!)
-    let mut cq_reg = StructWordRegion::new(segs.canopy_q, 8, 5);
+    let mut cq_reg = StructWordRegion::new(segs.canopy_q, 7, 6);
     cq_reg.min_row_vars = 5;
-    // Slots `0..5`: planar `CW[pos1]` limbs (`active_start = 0`, `lane_base = 0` -> 0 carry DP, grouped into 1 cross_group!).
+    let pos = |word: usize, op| CrossSegMask { seg: segs.words, lane_vars: 11, word_vars: 5, word_idx: word as u32, lane_base: 0, op };
+    // Ports `0..5`: planar `CW[pos1]` limbs.
     for limb in 0..5usize {
         cq_reg.push_cross_and(
             0,
             q,
             StructWordLin::from_const(u64::MAX),
-            CrossSegMask { seg: segs.words, lane_vars: 11, word_vars: 5, word_idx: SW_W_POS1 as u32, lane_base: 0, op: ShiftOp::Id },
+            pos(SW_W_POS1, ShiftOp::Id),
             0,
-            StructWordLin::zero()
-                .with_term(StructWordTerm::same((2 * limb + 1) as u32, ShiftOp::Srl(cq_addr_shift)))
-                .with_const((limb as u64) << STEP_D_FINAL),
+            StructWordLin::zero().with_term(StructWordTerm::same((2 * limb + 1) as u32, ShiftOp::Id)).with_const((limb as u64) << STEP_D_FINAL),
         );
     }
-    // Slots `5..11`: Stage 0 Canopy words `0..6` (48-byte digest).
-    for w in 0..6usize {
-        let s = 5 + w;
-        cq_reg.push_cross_and(
-            0,
-            q,
-            StructWordLin::from_const(u64::MAX),
-            CrossSegMask { seg: segs.words, lane_vars: 11, word_vars: 5, word_idx: SW_W_TOP0 as u32, lane_base: 0, op: ShiftOp::Sll(3) },
-            0,
-            StructWordLin::zero()
-                .with_term(StructWordTerm::same((2 * s + 1) as u32, ShiftOp::Srl(cq_addr_shift)))
-                .with_const((CANOPY0_ARENA_BASE + w) as u64),
-        );
+    // Ports `5..11`: Stage 0 Canopy words `0..6`; ports `11..17`: Stage 1 Canopy words `0..6`.
+    for (first, word, base) in [(5usize, SW_W_TOP0, CANOPY0_ARENA_BASE), (11, SW_W_TOP1, CANOPY1_ARENA_BASE)] {
+        for w in 0..6usize {
+            cq_reg.push_cross_and(
+                0,
+                q,
+                StructWordLin::from_const(u64::MAX),
+                pos(word, ShiftOp::Sll(3)),
+                0,
+                StructWordLin::zero().with_term(StructWordTerm::same((2 * (first + w) + 1) as u32, ShiftOp::Id)).with_const((base + w) as u64),
+            );
+        }
     }
-    // Slots `11..16`: Stage 1 Canopy words `0..5`.
-    for w in 0..5usize {
-        let s = 11 + w;
-        cq_reg.push_cross_and(
-            0,
-            q,
-            StructWordLin::from_const(u64::MAX),
-            CrossSegMask { seg: segs.words, lane_vars: 11, word_vars: 5, word_idx: SW_W_TOP1 as u32, lane_base: 0, op: ShiftOp::Sll(3) },
-            0,
-            StructWordLin::zero()
-                .with_term(StructWordTerm::same((2 * s + 1) as u32, ShiftOp::Srl(cq_addr_shift)))
-                .with_const((CANOPY1_ARENA_BASE + w) as u64),
-        );
-    }
+    cq_reg.push_xor(0, q, StructWordLin::same(CANOPY_Q_EN_WORD as u32).with_const(1));
     assert!(cq_reg.rows.len() <= 32);
-
-    // --------------------------------------------------------------------------------------------
-    // Region 4: `cq_tail_reg` (`256`-aligned 1-slot tail for Stage 1 Canopy word `5`, `lane_vars = 12`, `word_vars = 1`)
-    // --------------------------------------------------------------------------------------------
-    let mut cq_tail_reg = StructWordRegion::new(segs.canopy_q, 12, 1);
-    cq_tail_reg.min_row_vars = 2;
-    cq_tail_reg.push_cross_and(
-        CANOPY_Q_TAIL_BASES[0],
-        q,
-        StructWordLin::from_const(u64::MAX),
-        CrossSegMask { seg: segs.words, lane_vars: 11, word_vars: 5, word_idx: SW_W_TOP1 as u32, lane_base: 0, op: ShiftOp::Sll(3) },
-        0,
-        StructWordLin::zero()
-            .with_term(StructWordTerm::same(1, ShiftOp::Srl(cq_addr_shift)))
-            .with_const((CANOPY1_ARENA_BASE + 5) as u64),
-    );
-    assert!(cq_tail_reg.rows.len() <= 4);
 
     // --------------------------------------------------------------------------------------------
     // Region 5: `bshout_ind` (`lane_vars = STEP_BSHOUT_LOG_N - 2`, `word_vars = 2`, `row_vars = 4`) — binds 4-packed `P_w` (`H2`!)
@@ -1374,12 +1341,14 @@ fn build_word_regions(
     }
     assert!(bi_reg.rows.len() <= 16);
 
-    vec![k_reg, w_reg, wf_reg, cq_reg, cq_tail_reg, bi_reg]
+    vec![k_reg, w_reg, wf_reg, cq_reg, bi_reg]
 }
 
-/// Build the 10 [`RowBinExtRegion`]s (`fold0`, `alg_main`, `alg_aux`, `keccak_gkr`'s `KA` and `KB`,
-/// `keccak_gkr_vm`, `canopy_vm`, `alg_vm1`, `alg_vm2`, `alg_vm3`).
+/// Build the 11 [`RowBinExtRegion`]s (`fold0`, `alg_main`, `alg_aux`, `keccak_gkr`'s `KA` and `KB`,
+/// `keccak_gkr_vm`, `canopy_vm`, `alg_vm1`, `alg_vm2`, `alg_vm3`, and the parent's canopy lookup
+/// replay in `canopy_ss`).
 fn build_binext_regions(
+    layout: &Layout,
     segs: &StepSegs,
     slots: &ParentSlots,
     gadgets: &StepGadgets,
@@ -1402,9 +1371,8 @@ fn build_binext_regions(
     r_main.min_row_vars = 8;
     gadgets.layer1.emit_rows(&mut r_main, subs, g0_invs);
 
-    // Collapse ALL 46 parent sumcheck chains into 5 contiguous single-block emissions (`17` rows total)!
+    // Collapse every parent sumcheck chain into 5 contiguous single-block emissions!
     lean_piece::deg2_chain(&mut r_main, sc.deg2_start, sc.deg2_end - 1 - sc.deg2_start)?;
-    lean_piece::deg2l_chain(&mut r_main, sc.deg2_lag_start, sc.deg2_lag_end - 1 - sc.deg2_lag_start)?;
     lean_piece::gruen_chain(&mut r_main, sc.gruen_start, sc.gruen_end - 1 - sc.gruen_start)?;
     lean_piece::deg3m_chain(&mut r_main, sc.deg3m_start, sc.deg3m_end - 1 - sc.deg3m_start)?;
     lean_piece::deg3_chain(&mut r_main, sc.deg3_start, sc.deg3_end - 1 - sc.deg3_start)?;
@@ -1439,9 +1407,8 @@ fn build_binext_regions(
     let mut r_aux = RowBinExtRegion::new(segs.alg_aux, 12, 3);
     r_aux.min_row_vars = 8;
     gadgets.final_mle.emit_rows(&mut r_aux);
-    for hd in [gadgets.bshout_prod, gadgets.canopy_prod] {
-        lean_piece::high_deg_chain(&mut r_aux, hd.deg, hd.base_lane, hd.count)?;
-    }
+    let hd = gadgets.bshout_prod;
+    lean_piece::high_deg_chain(&mut r_aux, hd.deg, hd.base_lane, hd.count)?;
     gadgets.ring_frob.emit_rows(&mut r_aux);
     gadgets.sigma.emit_rows(&mut r_aux);
     geom.emit_rows_for_region(&mut r_aux);
@@ -1484,7 +1451,10 @@ fn build_binext_regions(
     geom.emit_rows_for_region(&mut r_vm3);
     assert!(r_vm3.rows.len() <= 16, "alg_vm3 rows: {}", r_vm3.rows.len());
 
-    Ok(vec![r_fold0, r_main, r_aux, r_ka, r_kb, r_kg_vm, r_can_vm, r_vm1, r_vm2, r_vm3])
+    // 9. The parent's canopy lookup, verified by the rows Lean lowers from its transparent verifier.
+    let r_canopy = canopy_replay(layout, segs).region(layout)?;
+
+    Ok(vec![r_fold0, r_main, r_aux, r_ka, r_kb, r_kg_vm, r_can_vm, r_vm1, r_vm2, r_vm3, r_canopy])
 }
 
 fn link_receipt_chain(lr: &mut Vec<LinkRangeRule>, segs: &StepSegs, kp: &KeccakPlan, k_out_base: usize) {
@@ -1651,7 +1621,9 @@ fn link_receipt_chain(lr: &mut Vec<LinkRangeRule>, segs: &StepSegs, kp: &KeccakP
 /// Build ALL `LinkRangeRule`s and `LinkTripleRule`s wiring every segment and gadget together
 /// (squeezed transcript words are bound directly by `SqueezeCheckSpec`!).
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn build_links(
+    layout: &Layout,
     segs: &StepSegs,
     slots: &ParentSlots,
     gadgets: &StepGadgets,
@@ -2002,51 +1974,61 @@ fn build_links(
         });
     }
 
-    // 7. `canopy_q` values (16-packed + 3-slot tail -> 5 compact rules instead of 17!):
-    //    - `CW[0..5]` (words `0, 2, 4, 6, 8` of lane `q`, stride 32) -> the layer-1 gadget's `cw` slot.
+    // 7. `canopy_q` values (port `p` reads into word `2 p` of query lane `q`, stride 64):
+    //    - `CW[0..5]` (ports `0..5`) -> the layer-1 gadget's `cw` slot.
     lr.push(LinkRangeRule {
         src_seg: segs.canopy_q,
         src_word_base: 0,
-        src_stride_log: 5,
+        src_stride_log: 6,
         dst_seg: segs.alg_main,
         dst_word_base: loc_word(gadgets.layer1.cw_base(), 0),
         dst_stride_log: 6,
         count: q,
         word_pairs: (0..5).map(|limb| (2 * limb, limb)).collect(),
     });
-    //    - `Canopy0[0..6]` (slots `5..11` -> words `10, 12, 14, 16, 18, 20`, stride 32) -> `keccak Out[m0[8]]`!
+    //    - `Canopy0[0..6]` (ports `5..11`) -> `keccak Out[m0[10]]`.
     lr.push(LinkRangeRule {
         src_seg: segs.canopy_q,
         src_word_base: 0,
-        src_stride_log: 5,
+        src_stride_log: 6,
         dst_seg: segs.keccak,
         dst_word_base: k_out_base + kp.m0_perm(STEP_MERKLE0_LEVELS - 1, 0) * 32,
         dst_stride_log: 5,
         count: q,
         word_pairs: (0..6).map(|w| (2 * (5 + w), w)).collect(),
     });
-    //    - `Canopy1[0..5]` (slots `11..16` -> words `22, 24, 26, 28, 30`, stride 32) -> `keccak Out[m1[6]][0..5]`!
+    //    - `Canopy1[0..6]` (ports `11..17`) -> `keccak Out[m1[6]]`.
     lr.push(LinkRangeRule {
         src_seg: segs.canopy_q,
         src_word_base: 0,
-        src_stride_log: 5,
+        src_stride_log: 6,
         dst_seg: segs.keccak,
         dst_word_base: k_out_base + kp.m1_perm(STEP_MERKLE1_LEVELS - 1, 0) * 32,
         dst_stride_log: 5,
         count: q,
-        word_pairs: (0..5).map(|w| (2 * (11 + w), w)).collect(),
+        word_pairs: (0..6).map(|w| (2 * (11 + w), w)).collect(),
     });
-    //    - `Canopy1[5]` (tail query at `CANOPY_Q_TAIL_BASES[0]`, stride 2) -> `keccak Out[m1[6]][5]`!
-    lr.push(LinkRangeRule {
-        src_seg: segs.canopy_q,
-        src_word_base: CANOPY_Q_TAIL_BASES[0] * 2,
-        src_stride_log: 1,
-        dst_seg: segs.keccak,
-        dst_word_base: k_out_base + kp.m1_perm(STEP_MERKLE1_LEVELS - 1, 0) * 32 + 5,
-        dst_stride_log: 5,
-        count: q,
-        word_pairs: vec![(0, 0)],
-    });
+
+    //    - The parent's canopy lookup claims: each coordinate and value from the replay's export
+    //      cells to the `alg_main` slots the `EvalVm` reads.
+    for ((_, low, value), (points, &v)) in canopy_replay(layout, segs)
+        .claims(layout)
+        .iter()
+        .zip(slots.canopy_points.iter().zip(&slots.canopy_values))
+    {
+        for (&cell, &dst) in low.iter().zip(points).chain([(value, &v)]) {
+            lr.push(LinkRangeRule {
+                src_seg: segs.canopy_ss,
+                src_word_base: 0,
+                src_stride_log: 0,
+                dst_seg: segs.alg_main,
+                dst_word_base: 0,
+                dst_stride_log: 0,
+                count: 1,
+                word_pairs: ext_pairs(cell, dst as usize),
+            });
+        }
+    }
 
     // 8. Layer 0 & Layer 1 BaseFold twiddles, fold challenges, and Stage 0 -> Stage 1 fiber copy!
     lr.push(LinkRangeRule {
@@ -2143,7 +2125,7 @@ fn build_links(
     link_ext(&mut lr, segs.alg_main, (slots.pcs_alpha as usize) >> 3, (slots.pcs_alpha as usize) & 7, segs.alg_aux, sa_l, sa_s);
     link_ext(&mut lr, segs.alg_aux, so_l, so_s, segs.alg_main, (slots.pcs_sigma_mirror as usize) >> 3, (slots.pcs_sigma_mirror as usize) & 7);
 
-    // 10. `FinalMleLayout`, `RingFrobGkr`, `SumcheckHighDeg` (`ss_prod`, `bs_prod`), and `KeccakGkrLayout` wires!
+    // 10. `FinalMleLayout`, `RingFrobGkr`, `SumcheckHighDeg` (`bs_prod`), and `KeccakGkrLayout` wires!
     for k in 0..STEP_FINAL_VARS {
         let (rl, rs) = gadgets.final_mle.r_hi_loc(k);
         link_ext(&mut lr, segs.alg_main, sc.pcs_ring_sc + STEP_TOTAL_FOLDS + k, 3, segs.alg_aux, rl, rs);
@@ -2169,13 +2151,7 @@ fn build_links(
     let (rw_l, rw_s) = gadgets.ring_frob.w_eval_loc();
     link_ext(&mut lr, segs.alg_aux, rw_l, rw_s, segs.alg_main, (slots.pcs_w_eval_mirror as usize) >> 3, (slots.pcs_w_eval_mirror as usize) & 7);
 
-    // `SumcheckHighDeg` (`ss_prod` & `bs_prod`): init claim, final eval, and `r_i` mirrors.
-    link_ext(&mut lr, segs.alg_main, (slots.ss_e_val as usize) >> 3, (slots.ss_e_val as usize) & 7, segs.alg_aux, AUX_CANOPY_PROD_BASE, 0);
-    link_ext(&mut lr, segs.alg_aux, AUX_CANOPY_PROD_BASE + gadgets.canopy_prod.count, 0, segs.alg_main, (slots.ss_prod_final_eval as usize) >> 3, (slots.ss_prod_final_eval as usize) & 7);
-    for k in 0..gadgets.canopy_prod.count {
-        let ds = slots.ss_prod_r_i[k];
-        link_ext(&mut lr, segs.alg_aux, AUX_CANOPY_PROD_BASE + k, 1, segs.alg_main, (ds as usize) >> 3, (ds as usize) & 7);
-    }
+    // `SumcheckHighDeg` (`bs_prod`): init claim, final eval, and `r_i` mirrors.
     link_ext(&mut lr, segs.alg_main, (slots.bs_e_val as usize) >> 3, (slots.bs_e_val as usize) & 7, segs.alg_aux, AUX_BSHOUT_PROD_BASE, 0);
     link_ext(&mut lr, segs.alg_aux, AUX_BSHOUT_PROD_BASE + gadgets.bshout_prod.count, 0, segs.alg_main, (slots.bs_prod_final_eval as usize) >> 3, (slots.bs_prod_final_eval as usize) & 7);
     for k in 0..gadgets.bshout_prod.count {
@@ -2420,6 +2396,7 @@ pub(crate) fn synthesize_application(
         &vk.slots,
         &vk.spec_digest,
         parent,
+        stmt.height == 0,
     )
     .map_err(StepError::BadParent)?;
     let kp = &vk.keccak_plan;
@@ -2806,35 +2783,44 @@ pub(crate) fn synthesize_application(
         vk.gadgets.layer1.fill(am_seg, &pos1s, &fibers1, &alphas1, &betas1, final_high[0], &cw_low, &subs, &g0_invs);
     }
 
-    // Populate `canopy_q` (`4,096` queries: 16-packed slots `0..16` at `16*q + s` + 1-slot tail at `CANOPY_Q_TAIL_BASES[0]`)!
+    // Populate `canopy_q`: port `p` of query lane `q` reads arena word `2 p + 1` into word `2 p`,
+    // every port of the lane enabled by word `CANOPY_Q_EN_WORD`; then the lookup's pointers.
     {
-        let mut cq_queries = vec![(0usize, cw[0].0[0].0); 1usize << crate::circuit_layout::STEP_CANOPY_LOG_N];
-        for q in 0..STEP_Q {
+        let mut ports = vec![[(0usize, 0u64); CANOPY_Q_PORTS]; STEP_Q];
+        for (q, lane) in ports.iter_mut().enumerate() {
             for limb in 0..5usize {
-                let addr = (limb << STEP_D_FINAL) | pos1s[q];
-                cq_queries[16 * q + limb] = (addr, cw[pos1s[q]].0[limb].0);
+                lane[limb] = ((limb << STEP_D_FINAL) | pos1s[q], cw[pos1s[q]].0[limb].0);
             }
             for w in 0..6usize {
-                cq_queries[16 * q + (5 + w)] = (CANOPY0_ARENA_BASE + (top0s[q] << 3) + w, m0_top_digests[q][w]);
+                lane[5 + w] = (CANOPY0_ARENA_BASE + (top0s[q] << 3) + w, m0_top_digests[q][w]);
+                lane[11 + w] = (CANOPY1_ARENA_BASE + (top1s[q] << 3) + w, m1_top_digests[q][w]);
             }
-            for w in 0..5usize {
-                cq_queries[16 * q + (11 + w)] = (CANOPY1_ARENA_BASE + (top1s[q] << 3) + w, m1_top_digests[q][w]);
-            }
-            cq_queries[CANOPY_Q_TAIL_BASES[0] + q] = (CANOPY1_ARENA_BASE + (top1s[q] << 3) + 5, m1_top_digests[q][5]);
         }
         if openings.is_some() {
-            // Verify every `canopy_q` lookup matches the committed `canopy` arena (`SelfShoutCo` witness consistency!).
+            // Every lookup reads the committed `canopy` arena.
             let arena_w = &words[layout.word_range(segs.canopy)];
-            for (q_idx, &(addr, val)) in cq_queries.iter().enumerate() {
-                if arena_w[addr] != val {
-                    return Err(StepError::WitnessCheck(format!(
-                        "canopy SelfShout lookup[{q_idx}] mismatch at addr={addr}: {val:#x} != {:#x}",
-                        arena_w[addr]
-                    )));
+            for (q, lane) in ports.iter().enumerate() {
+                for (p, &(addr, val)) in lane.iter().enumerate() {
+                    if arena_w[addr] != val {
+                        return Err(StepError::WitnessCheck(format!(
+                            "canopy lookup of query {q} port {p} mismatch at addr={addr}: {val:#x} != {:#x}",
+                            arena_w[addr]
+                        )));
+                    }
                 }
             }
         }
-        vk.canopy_co.fill_queries(layout, &cq_queries, &mut words);
+        let cq = &mut words[layout.word_range(segs.canopy_q)];
+        for (q, lane) in ports.iter().enumerate() {
+            let at = q << (CANOPY_Q_STRIDE_VARS - 6);
+            for (p, &(addr, val)) in lane.iter().enumerate() {
+                cq[at + 2 * p] = val;
+                cq[at + 2 * p + 1] = addr as u64;
+            }
+            cq[at + CANOPY_Q_EN_WORD] = 1;
+        }
+        vk.canopy_co.fill_pointers(layout, &mut words);
+        words[layout.word_range(segs.canopy_ss)].copy_from_slice(&trace.canopy_cells);
     }
 
     // 9. Fill bit-transpose (`S_WORDS` `200..648`) & `SigmaLayout` (`alg_aux`).
@@ -2882,7 +2868,7 @@ pub(crate) fn synthesize_application(
         vk.gadgets.sigma.fill(aux_seg, trace.pcs_alpha, &ck)
     };
 
-    // 10. Fill `FinalMleLayout` & `RingFrobGkr` & `SumcheckHighDeg` (`ss_prod`, `bs_prod`) in `alg_aux`!
+    // 10. Fill `FinalMleLayout` & `RingFrobGkr` & `SumcheckHighDeg` (`bs_prod`) in `alg_aux`!
     let final_mle_val = {
         let aux_seg = &mut words[layout.word_range(segs.alg_aux)];
         vk.gadgets.final_mle.fill(aux_seg, final_low, &trace.pcs_r_prime[STEP_TOTAL_FOLDS..])
@@ -2902,10 +2888,6 @@ pub(crate) fn synthesize_application(
         let (fl, fs) = vk.gadgets.ring_frob.f_alpha_loc();
         let f_alpha = RowBinExtRegion::read_slot(aux_seg, 3, fl, fs);
         (w_eval, f_alpha, t_tab)
-    };
-    let ss_prod_final = {
-        let aux_seg = &mut words[layout.word_range(segs.alg_aux)];
-        vk.gadgets.canopy_prod.fill(aux_seg, parent.canopy.e_val, &parent.canopy.prod_rounds, &trace.ss_r_i)
     };
     let bs_p = parent.unified.bshout.as_ref().unwrap();
     let bs_prod_final = {
@@ -2998,15 +2980,10 @@ pub(crate) fn synthesize_application(
         write_slot(am, slots.kg_top_f, kg_first[0].f);
         write_slot(am, slots.kg_f_in, kg_f_in);
 
-        write_slot(am, slots.ss_read, parent.canopy.read);
-        write_slot(am, slots.ss_t_val, parent.canopy.t_val);
-        write_slot(am, slots.ss_e_val, parent.canopy.e_val);
-        write_slot(am, slots.ss_prod_final_eval, ss_prod_final);
-        for k in 0..trace.ss_r_i.len() { write_slot(am, slots.ss_prod_r_i[k], trace.ss_r_i[k]); }
-        for k in 0..STEP_CANOPY_D { write_slot(am, slots.ss_prod_finals[k], parent.canopy.prod_finals[k]); }
-        let (ss_oh_rounds, ss_oh_finals) = parent.canopy.one_hot.as_ref().unwrap();
-        for k in 0..6 { write_slot(am, slots.ss_oh_finals[k], ss_oh_finals[k]); }
-        write_slot(am, slots.ss_value, parent.canopy.value);
+        for (k, (point, value)) in trace.canopy_claims.iter().enumerate() {
+            for (&s, &x) in slots.canopy_points[k].iter().zip(point) { write_slot(am, s, x); }
+            write_slot(am, slots.canopy_values[k], *value);
+        }
 
         for (m, fin) in parent.unified.word_finals.iter().enumerate() {
             for k in 0..3 { write_slot(am, slots.uni_word_finals[m][k], fin[k]); }
@@ -3091,20 +3068,6 @@ pub(crate) fn synthesize_application(
         let in_rounds: Vec<[BinExt; 2]> = keccak.bottom().chunks_exact(2).map(|c| [c[0], c[1]]).collect();
         kg_end_in = fill_sumcheck_deg2(am, sc.keccak_in, kg_in_init, &in_rounds, &trace.keccak_rho_in);
 
-        // `SelfShoutCo` (`ss_k`, `ss_oh`, `ss_lin`) + Deg-2 Lagrange boundary lane!
-        let ss_k_fin = fill_sumcheck_deg2_lagrange(am, sc.ss_k, parent.canopy.read, &parent.canopy.k_rounds, &trace.ss_r_k);
-        let ss_oh_fin = fill_sumcheck_deg3(am, sc.ss_oh, BinExt::ZERO, ss_oh_rounds, &trace.ss_zp);
-        let ss_lin_init = {
-            let g = rd(am, slots.ss_gamma);
-            let mut acc = parent.canopy.read;
-            let mut gp = g;
-            for &pf in &parent.canopy.prod_finals { acc ^= gp * pf; gp *= g; }
-            for &of in ss_oh_finals { acc ^= gp * of; gp *= g; }
-            acc
-        };
-        fill_sumcheck_deg2_lagrange_boundary(am, sc.ss_k + crate::circuit_layout::STEP_CANOPY_LOG_K, ss_k_fin, ss_lin_init);
-        fill_sumcheck_deg2_lagrange(am, sc.ss_lin, ss_lin_init, &parent.canopy.lin_rounds, &trace.ss_rho_q);
-
         // `UnifiedStepCo` merged outer, `bshout`, `ring_frob`, `r4fft`, `uni_inner`.
         let uni_outer_fin = fill_sumcheck_deg3(am, sc.uni_outer, BinExt::ZERO, &parent.unified.outer, &trace.uni_r_outer);
         let bshout_k_fin = fill_sumcheck_deg2(am, sc.bshout_k, bs_p.read, &bs_p.k_rounds, &trace.bs_r_k);
@@ -3124,9 +3087,8 @@ pub(crate) fn synthesize_application(
                 cur_vals = rf_p.layers[d].finals.clone();
             }
         }
-        // Deg-3 block boundary lanes (`batch_outer -> ss_oh -> uni_outer -> bshout_oh -> rf_layers[0..5]`).
+        // Deg-3 block boundary lanes (`batch_outer -> uni_outer -> bshout_oh -> rf_layers[0..5]`).
         fill_sumcheck_deg3_boundary(am, sc.batch_outer + 17, batch_outer_fin, BinExt::ZERO);
-        fill_sumcheck_deg3_boundary(am, sc.ss_oh + STEP_CANOPY_DV + crate::circuit_layout::STEP_CANOPY_LOG_N, ss_oh_fin, BinExt::ZERO);
         fill_sumcheck_deg3_boundary(am, sc.uni_outer + crate::circuit_layout::STEP_OUTER_VARS, uni_outer_fin, BinExt::ZERO);
         fill_sumcheck_deg3_boundary(am, sc.bshout_oh + STEP_BSHOUT_DV + STEP_BSHOUT_LOG_N, bshout_oh_fin, rf_layer_inits[0]);
         for d in 0..4usize {
@@ -3258,13 +3220,8 @@ fn compute_uni_inner_init(
     };
 
     let mut target = BinExt::ZERO;
-    for v in [
-        parent.batch.seg_val,
-        parent.keccak.top()[0],
-        parent.keccak.below()[0],
-        parent.canopy.t_val,
-        parent.canopy.value,
-    ] {
+    let canopy = trace.canopy_claims.iter().map(|c| c.1);
+    for v in [parent.batch.seg_val, parent.keccak.top()[0], parent.keccak.below()[0]].into_iter().chain(canopy) {
         target ^= next_a() * v;
     }
 
@@ -3527,7 +3484,7 @@ mod tests {
         let geom = build_vm_geometry(&segs, &slots);
         let dummy_parent = crate::circuit_layout::build_genesis_dummy_parent([0u8; DIGEST_BYTES]);
         let trace = record_parent_transcript(
-            &layout, &segs, &pcs_params, &batch_sys, &slots, &[0u8; DIGEST_BYTES], &dummy_parent,
+            &layout, &segs, &pcs_params, &batch_sys, &slots, &[0u8; DIGEST_BYTES], &dummy_parent, false,
         ).unwrap();
         let t_calls = trace.recorded.call_inputs.len();
         let (const_words_table, const_words_vec) = ConstWordsTable::from_const_runs(
@@ -3545,8 +3502,8 @@ mod tests {
         let subs = Subspaces::coset(STEP_D0, STEP_WORD_VARS + 1);
         let g0_invs = subspace_g0_invs(STEP_D0, STEP_WORD_VARS + 1);
         let word_regions = build_word_regions(&segs, &kp, &subs, const_words_len, pw_lanes, 0);
-        let binext_regions = build_binext_regions(&segs, &slots, &gadgets, &geom, &subs, &g0_invs).unwrap();
-        let (link_ranges, link_triples) = build_links(&segs, &slots, &gadgets, &geom, &kp, const_words_len, pw_words, None);
+        let binext_regions = build_binext_regions(&layout, &segs, &slots, &gadgets, &geom, &subs, &g0_invs).unwrap();
+        let (link_ranges, link_triples) = build_links(&layout, &segs, &slots, &gadgets, &geom, &kp, const_words_len, pw_words, None);
         let spec = UnifiedStepSpec {
             word_regions,
             binext_regions,

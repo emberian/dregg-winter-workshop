@@ -2231,7 +2231,7 @@ impl EvalVmBuilder {
         }
     }
 
-    /// Evaluate `one_hot_poly(&[r0, r1, r2, r3, a0, a1], beta)` matching `SelfShoutCo` and `BinExtShoutSpec`.
+    /// Evaluate `one_hot_poly(&[r0, r1, r2, r3, a0, a1], beta)` matching `BinExtShoutSpec`.
     pub fn one_hot_poly(&mut self, v: &[SlotId; 6], beta: SlotId) -> SlotId {
         let [r0, r1, r2, r3, a0, a1] = *v;
         let r23 = self.xor(r2, r3);
