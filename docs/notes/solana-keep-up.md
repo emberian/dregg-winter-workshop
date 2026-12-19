@@ -159,23 +159,34 @@ at once):
 
 | setup | slots/s | a slot under load | boxes for 400 ms slots (proved parts) | log |
 |---|---|---|---|---|
-| GPU, 1 worker, 16 threads | 0.120 queued at once; arrivals every 6.64 s keep a flat lag of 7 s | 8.6 s, of which about 2.3 s is the receiver's checks | 17 to 21 | `q4.log` |
-| GPU, 1 worker, 16 threads, 6feb10283 | 0.136; arrivals every 9.2 s keep a lag of 9 s | 7.9 s | 18 | `gpu-stream-2/old-g1/gpu-w1.log` (load 21-29) |
-| GPU, 2 workers, 15 threads, 6feb10283 | 0.156 in one run (13.0 s a slot under load, queue busy 23%, 12.84 of 12.87 GB at the peak); out of device memory in the next | 13.0 s | 16, when it fits | `gpu-stream-2/g1-w2.log` (load 34), `old-g1/gpu-w2.log` |
-| GPU, 4 or 8 workers, 6feb10283 | none: out of device memory in an Ed25519 GKR session | | | `old-g1/gpu-w4.log`, `gpu-w8.log` |
-| CPU, 2 workers, 16 threads | 0.034 | 56.5 s | 73 | `c2.log` |
+| GPU, 1 worker, 16 threads, test profile, receiver in the worker | 0.120 queued at once; arrivals every 6.64 s keep a flat lag of 7 s | 8.6 s, of which about 2.3 s is the receiver's checks | 17 to 21 | `q4.log` |
+| GPU, 1 worker, 16 threads, 6feb10283, test profile, receiver in the worker | 0.136; arrivals every 9.2 s keep a lag of 9 s | 7.9 s | 18 | `gpu-stream-2/old-g1/gpu-w1.log` (load 21-29) |
+| GPU, 2 workers, 15 threads, 6feb10283, test profile, receiver in the worker | 0.156 in one run (13.0 s a slot under load, queue busy 23%, 12.84 of 12.87 GB at the peak); out of device memory in the next | 13.0 s | 16, when it fits | `gpu-stream-2/g1-w2.log` (load 34), `old-g1/gpu-w2.log` |
+| GPU, 4 or 8 workers, 6feb10283, test profile | none: out of device memory in an Ed25519 GKR session | | | `old-g1/gpu-w4.log`, `gpu-w8.log` |
+| CPU, 2 workers, 16 threads, profile not recorded | 0.034 | 56.5 s | 73 | `c2.log` |
 
 With one worker the GPU service's queue holds work 16 to 18% of the time (2,707 jobs in 31.5 s,
-its thread busy 20%): the card waits on the host parts. Since 6feb10283 an allocation the device
-refuses first gives back the idle buffer pool, then the sidecar's least recently used resident
-domains that no proof holds, and only then fails; the pool keeps a quarter of the card's memory
-divided among the provers holding a scope, the domains at most half of it. That is not enough
-for several provers: their live working sets, not the caches, fill the card. Two bank steps'
-skip rows (about 4 GB each) or an Ed25519 GKR session beside its 4 GiB domain in use pass
-12.9 GB, so two workers fit in one run (0.156 slots/s, 15% over one) and not in the next, and
-four or eight never. Fitting them needs admission: a prover's GPU scope reserves its peak
-device memory before it starts (gpuprover's gpu-vram works on it); a refused job cannot wait
-for memory on the service thread, since two provers each holding sessions would wait on each
+its thread busy 20%): the card waits on the host parts. Since 7878bdf9c every device buffer is
+charged to the account of the proof phase that allocated it, and each phase reserves its bytes
+before its device work starts: a sidecar proof (Ed25519 batch, epoch table, certificate, pairing)
+its peak from exact formulas (on slot 482,658,308 the Ed25519 batch reserves 4.62 GB and peaks at
+4.62 GB with its domain resident), granted by the GPU service in arrival order when the card has
+room; an allocation past a phase's estimate is `OverEstimate`, a phase that can never fit is
+`NoRoom`. Since bf6386287 a slab proof (the bank step) has no formula and reserves the whole card:
+it waits until no other phase holds memory and then takes all the room there is, so slab proofs
+run one at a time and a sidecar phase that arrives after a waiting slab proof queues behind it.
+Outside every account sit the idle buffer pool (uncapped; evicted oldest first when an
+allocation would pass the capacity, the device-local heap less a 64th), the sidecar's resident
+twiddle domains (evicted least recently used unless an open phase holds them), and buffers a
+closed phase left behind, which count as fixed until freed. A thread with no reservation gets
+only the room the accounts leave, and an allocation past it is `OverEstimate` at once (phase "no
+phase"), not a wait. At bf6386287 the stream passes at 1, 2 and 4 workers on AMDVLK and RADV
+(8 not run). At 4 workers the slab proofs waited 63 to 117 s in all for the card
+over 18 reservations and the GPU was busy 28 to 47% of the run: the whole-card reservation now
+bounds the throughput. The measure-profile figures at bf6386287 differ between its commit message
+(load 37-50) and a re-run of the same commit (load 45-70) by up to a factor of two, from runs of 4
+to 8 slots; they say that it fits, not how fast. A refused job cannot wait for memory on the
+service thread, since two provers each holding sessions would wait on each
 other. Even with them fitting, the gain is bounded by the host: at 18% of the queue a slot one
 card's kernels and transfers would serve about five workers' slots (1.3 s of queue a slot), so 2.5 slots/s need the
 device time of about 3.3 cards, and the host parts of the provers and witnesses set the box
