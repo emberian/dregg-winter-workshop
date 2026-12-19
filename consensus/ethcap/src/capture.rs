@@ -53,6 +53,7 @@ fn take_proof(nodes: &mut Nodes, proof: &Value) -> Result<(), String> {
 
 pub fn record(
     endpoint: &str,
+    code_endpoint: &str,
     trace_endpoint: &str,
     proof_endpoints: &[String],
     block: Option<u64>,
@@ -61,6 +62,7 @@ pub fn record(
 ) -> Result<u64, String> {
     let mut rpc = Rpc::new(endpoint);
     let mut tracer = Rpc::new(trace_endpoint);
+    let mut coder = Rpc::new(code_endpoint);
     let head = u64::from_str_radix(rpc.call("eth_blockNumber", json!([]))?.as_str().ok_or("blockNumber")?.trim_start_matches("0x"), 16)
         .map_err(|e| e.to_string())?;
     // A few blocks behind the head, so the block is settled and N-1 is inside the proof window.
@@ -216,7 +218,7 @@ pub fn record(
     let calls: Vec<(String, Value)> =
         need.values().map(|a| ("eth_getCode".to_string(), json!([hex(a), qty(n - 1)]))).collect();
     let mut codes = BTreeMap::new();
-    for (c, h) in rpc.batch(&calls, 20)?.iter().zip(need.keys()) {
+    for (c, h) in coder.batch(&calls, 20)?.iter().zip(need.keys()) {
         let code = unhex(c.as_str().ok_or("code is not a string")?)?;
         if keccak(&code) != *h {
             return Err(format!("code for {} does not hash to it", hex(h)));
@@ -227,7 +229,7 @@ pub fn record(
     let dir = out.join(n.to_string());
     fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let provenance = format!(
-        "Ethereum mainnet block {n}, recorded at head {head}: headers, raw transactions, receipts and withdrawals, and code at {}, from {endpoint} (eth_getBlockByNumber, eth_getRawTransactionByBlockNumberAndIndex, eth_getBlockReceipts, eth_getCode); proofs at {} and {n} (eth_getProof) from {}; touched set from {trace_endpoint} debug_traceBlockByNumber prestateTracer plus the block's system accounts{}",
+        "Ethereum mainnet block {n}, recorded at head {head}: headers, raw transactions, receipts and withdrawals from {endpoint} (eth_getBlockByNumber, eth_getRawTransactionByBlockNumberAndIndex, eth_getBlockReceipts); code at {} from {code_endpoint} (eth_getCode); proofs at {} and {n} (eth_getProof) from {}; touched set from {trace_endpoint} debug_traceBlockByNumber prestateTracer plus the block's system accounts{}",
         n - 1,
         n - 1,
         proof_endpoints.join(", "),
@@ -240,7 +242,7 @@ pub fn record(
     let a = write_nodes(&dir.join("pre.nodes"), &pre)?;
     let b = write_nodes(&dir.join("post.nodes"), &post)?;
     let c = write_codes(&dir.join("codes.bin"), &codes)?;
-    eprintln!("pre.nodes {a} B, post.nodes {b} B, codes.bin {c} B; {} requests", rpc.requests + tracer.requests);
+    eprintln!("pre.nodes {a} B, post.nodes {b} B, codes.bin {c} B; {} requests", rpc.requests + tracer.requests + coder.requests);
     Ok(n)
 }
 
