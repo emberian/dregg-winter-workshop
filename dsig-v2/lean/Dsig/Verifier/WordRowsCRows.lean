@@ -3,12 +3,12 @@ import Dsig.Sheetpan.TraceRows
 
 /-! # The compiled word-row weights as rows of a cycle program
 
-`weightRows`, `constRows`, `rowDotRows` are `Dsig.Sheetpan.TraceRows.rowsOf` of the programs
+`weightRows` and `constRows` are `Dsig.Sheetpan.TraceRows.rowsOf` of the programs
 `WordRowsCRecord` records: `Gates` rows over the slots of `main`, coordinate `i` of the point in
-slot `inp (.coord i)`, fresh slots from `n0`. `weightRows_spec` (and the two beside it): on any
+slot `inp (.coord i)`, fresh slots from `n0`. `weightRows_spec` (and `constRows_spec`): on any
 table on which the rows hold and whose coordinate slots hold the point `x`, the result register's
 form is the value the compiled `WordRowsC` definition pushes at the model instance at `x`
-(`WordRowsCRecord.weightVal`, `constVal`, `rowDotVal`), so the word rows' own theorems about that
+(`WordRowsCRecord.weightVal`, `constVal`), so the word rows' own theorems about that
 definition carry to the rows unchanged.
 
 Cost (`#guard` below) on the word system of `WordRowsSpec`'s example `tiny` (a flat row and a
@@ -19,7 +19,6 @@ and 4 word variables), coordinate `i` in slot `i`:
 |---|---|---|---|---|---|---|
 | step weight | 576 | 403 | 150 | 403 | 417 | 465 |
 | constant offset | 65 | 33 | 19 | 33 | 33 | 34 |
-| row weight | 39 | 18 | 12 | 18 | 18 | 18 |
 
 The block's affine code's `strideSum` records as the wiring's carry automaton (`WiringC.strideSum`
 at `WiringCRecord.instTree`).
@@ -43,10 +42,6 @@ def weightRows (w : UInt64 → UInt64) (rv wv : UInt64) (inp : Leaf → Nat) (ma
 /-- The rows of the constant offset. -/
 def constRows (w : UInt64 → UInt64) (rv : UInt64) (inp : Leaf → Nat) (maxT n0 : Nat) : RSt :=
   rowsOf inp maxT n0 (recordConst w rv).1
-
-/-- The rows of the row weight. -/
-def rowDotRows (w : UInt64 → UInt64) (rv : UInt64) (inp : Leaf → Nat) (maxT n0 : Nat) : RSt :=
-  rowsOf inp maxT n0 (recordRowDot w rv).1
 
 section spec
 
@@ -79,32 +74,9 @@ theorem constRows_spec (w : UInt64 → UInt64) (rv : UInt64)
   rw [constRows, rows_slots ps hd hone inp maxT n0 _ h]
   exact @recordConst_eval F (lawful F) _ x (slotInterp_at inp x hx) w rv
 
-/-- **The rows compute the row weight.** As `weightRows_spec`. -/
-theorem rowDotRows_spec (w : UInt64 → UInt64) (rv : UInt64)
-    (h : AllHold (d := d) (w := seg) (ps := ps) (rowDotRows w rv inp maxT n0).rows.toList) :
-    fval d seg ((rowDotRows w rv inp maxT n0).forms.getD (recordRowDot w rv).2 Form.zero) =
-      @rowDotVal F (lawful F) x w rv := by
-  rw [rowDotRows, rows_slots ps hd hone inp maxT n0 _ h]
-  exact @recordRowDot_eval F (lawful F) _ x (slotInterp_at inp x hx) w rv
-
-/-- **The rows compute `WordSys.rowDot`.** On a table on which the rows of the row weight,
-    recorded at the statement's own row variables, hold and the coordinate slots hold
-    `τ_i ++ r_i`, the result register's form is `(decode w).rowDot τ_i r_i`. Hypotheses as
-    `WordRowsCRecord.recordRowDot_spec`, with the `BinExt320` reading. -/
-theorem rowDotRows_eq (w : UInt64 → UInt64) (hw : WordRowsCWords.WordsOk w)
-    (hrv : (rowVarsOf (TreeOf w)).toNat < 64) (τI rI : List F)
-    (hp : x = τI ++ rI ∧ τI.length = (WordRowsCWords.decode w).rowVars ∧
-      rI.length = (WordRowsCWords.decode w).rowVars)
-    (h : AllHold (d := d) (w := seg) (ps := ps) (rowDotRows w (rowVarsOf (TreeOf w)) inp maxT n0).rows.toList) :
-    fval d seg ((rowDotRows w (rowVarsOf (TreeOf w)) inp maxT n0).forms.getD
-        (recordRowDot w (rowVarsOf (TreeOf w))).2 Form.zero) =
-      @WordRowsSpec.WordSys.rowDot F (lawful F) (WordRowsCWords.decode w) τI rI := by
-  rw [rowDotRows, rows_slots ps hd hone inp maxT n0 _ h]
-  exact @recordRowDot_spec F (lawful F) _ x (slotInterp_at inp x hx) w hw hrv τI rI hp
-
 end spec
 
-#assert_std_axioms weightRows_spec constRows_spec rowDotRows_spec rowDotRows_eq
+#assert_std_axioms weightRows_spec constRows_spec
 
 /-! ## Cost on `WordRowsSpec`'s `tiny` -/
 
@@ -138,10 +110,8 @@ def coordSlots : Leaf → Nat
 
 #guard counts (recordWeight tinyW 4 4).1 == (576, 403, 150)
 #guard counts (recordConst tinyW 4).1 == (65, 33, 19)
-#guard counts (recordRowDot tinyW 4).1 == (39, 18, 12)
 #guard [64, 8, 2].map (fun m => cost (weightRows tinyW 4 4 coordSlots m 64) 64) == [(403, 403), (417, 417), (465, 465)]
 #guard [64, 8, 2].map (fun m => cost (constRows tinyW 4 coordSlots m 64) 64) == [(33, 33), (33, 33), (34, 34)]
-#guard [64, 8, 2].map (fun m => cost (rowDotRows tinyW 4 coordSlots m 64) 64) == [(18, 18), (18, 18), (18, 18)]
 
 /-! ## A block's affine reference sum: the automaton at every count
 

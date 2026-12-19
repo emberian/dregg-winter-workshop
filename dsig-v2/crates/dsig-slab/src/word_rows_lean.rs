@@ -1,10 +1,9 @@
 //! The word coprocessors' public weights and the receiver of one system's lanes, the Lean
 //! definitions compiled to C (`dsig-v2/lean/Dsig/Verifier/WordRowsC.lean`, linked by `build.rs`):
-//! the step weight `eval_step_weight_sides`, the constant offset `compute_const_sum_sides` and
-//! the row weight `eval_i_dot` of a [`WordSystem`], in the closed forms
-//! `Dsig.Verifier.WordRowsBlocks` proves equal to `Dsig.Verifier.WordRowsSpec`'s sums over the
-//! system's entries (`WordSys.weight_eq_items`, `WordSys.constSum_eq_items`,
-//! `WordSys.rowDot_eq_items`); and [`receive`], `WordRowsC.receive`, the whole verifier of
+//! the step weight `eval_step_weight_sides` and the constant offset `compute_const_sum_sides` of
+//! a [`WordSystem`], in the closed forms `Dsig.Verifier.WordRowsBlocks` proves equal to
+//! `Dsig.Verifier.WordRowsSpec`'s sums over the system's entries (`WordSys.weight_eq_items`,
+//! `WordSys.constSum_eq_items`); and [`receive`], `WordRowsC.receive`, the whole verifier of
 //! `crate::word_ops::WordAndCo` and `crate::word_ops::SimdWordAndCo` after their headers.
 //!
 //! The compiled code calls the operations `wr_mul`, ..., `wr_get`, `wr_add_eq_mul` and
@@ -44,8 +43,6 @@ unsafe extern "C" {
     fn wr_word_vars(cx: u64) -> u64;
     fn wr_weight(cx: u64, t: u64, rv: u64) -> u64;
     fn wr_const(cx: u64, t: u64, rv: u64) -> u64;
-    #[cfg(test)]
-    fn wr_row_dot(cx: u64, t: u64, rv: u64) -> u64;
     fn wr_receive(cx: u64, t: u64) -> u64;
 }
 
@@ -369,21 +366,6 @@ impl<E: ChallengeField> WordRowsEval<E> {
         self.arena.result(t)
     }
 
-    /// The row weight `Σ_{active row i} eq(τ_i, i) · eq(r_i, i)` (`eval_i_dot`,
-    /// `WordSys.rowDot`), which the receiver computes inside itself; the tests check the compiled
-    /// export against the sum.
-    #[cfg(test)]
-    pub(crate) fn row_dot(&mut self, tau_i: &[E], r_i: &[E]) -> Option<E> {
-        if tau_i.len() != self.rv || r_i.len() != self.rv {
-            return None;
-        }
-        self.arena.reset(tau_i.iter().chain(r_i).copied());
-        let rv = self.rv as u64;
-        // SAFETY: as in `new`.
-        let t = call(&mut self.arena, |cx| unsafe { wr_row_dot(cx, 0, rv) });
-        self.arena.result(t)
-    }
-
     #[cfg(test)]
     pub(crate) fn counts(&mut self) -> &mut crate::lean_arena::Counts {
         &mut self.arena.counts
@@ -461,7 +443,7 @@ mod tests {
         sys
     }
 
-    /// The compiled row weight, constant offset and step weight against their sums over every
+    /// The compiled constant offset and step weight against their sums over every
     /// placed row (`brute_word_weights`) on systems with flat rows only, blocks only and both;
     /// blocks whose counts and templates are and are not powers of two; every shift kind; index
     /// refs; and side weights that are general and unit.
@@ -483,14 +465,12 @@ mod tests {
             let mut ev = WordRowsEval::new(&sys).expect("placed");
             assert_eq!(ev.row_vars(), sys.transparent_row_vars());
             for trial in 0..4 {
-                let tau_i: Vec<BinExt> = (0..ev.row_vars()).map(|_| rand_ext(&mut rng)).collect();
                 let r_j: Vec<BinExt> = (0..6).map(|_| rand_ext(&mut rng)).collect();
                 let r_i: Vec<BinExt> = (0..ev.row_vars()).map(|_| rand_ext(&mut rng)).collect();
                 let rho_j: Vec<BinExt> = (0..6).map(|_| rand_ext(&mut rng)).collect();
                 let rho_w: Vec<BinExt> = (0..sys.transparent_word_vars()).map(|_| rand_ext(&mut rng)).collect();
                 let sides = if trial == 3 { [BinExt::ZERO, BinExt::ONE, BinExt::ZERO] } else { [0; 3].map(|_| rand_ext(&mut rng)) };
-                let (i_dot, konst, weight) = brute_word_weights(&sys, &tau_i, &r_i, &r_j, &rho_j, &rho_w, sides);
-                assert_eq!(ev.row_dot(&tau_i, &r_i), Some(i_dot), "row dot: {words} {flat} {blocks:?}");
+                let (konst, weight) = brute_word_weights(&sys, &r_i, &r_j, &rho_j, &rho_w, sides);
                 assert_eq!(ev.step_weight(&r_j, &r_i, &rho_j, &rho_w, sides), Some(weight), "weight: {words} {flat} {blocks:?}");
                 assert_eq!(ev.const_sum(&r_j, &r_i, sides), Some(konst), "const: {words} {flat} {blocks:?}");
                 cases += 1;
@@ -599,10 +579,9 @@ mod tests {
         let r_i: Vec<BinExt> = (0..ev.row_vars()).map(|_| rand_ext(&mut rng)).collect();
         let rho_j: Vec<BinExt> = (0..6).map(|_| rand_ext(&mut rng)).collect();
         let rho_w: Vec<BinExt> = (0..ev.word_vars()).map(|_| rand_ext(&mut rng)).collect();
-        let tau_i: Vec<BinExt> = (0..ev.row_vars()).map(|_| rand_ext(&mut rng)).collect();
         let gamma = rand_ext(&mut rng);
         let sides = [BinExt::ONE, gamma, gamma * gamma];
-        let (_, konst, weight) = brute_word_weights(&sys, &tau_i, &r_i, &r_j, &rho_j, &rho_w, sides);
+        let (konst, weight) = brute_word_weights(&sys, &r_i, &r_j, &rho_j, &rho_w, sides);
         *ev.counts() = Default::default();
         assert_eq!(ev.step_weight(&r_j, &r_i, &rho_j, &rho_w, sides), Some(weight));
         println!("compiled step weight: {:?}", *ev.counts());
@@ -726,39 +705,29 @@ mod tests {
         let mut ev = WordRowsEval::new(sys).expect("placed");
         assert_eq!(ev.row_vars(), sys.transparent_row_vars());
         let mut rng = XofRng::from_seed([0xb5; 32]);
-        let tau_i: Vec<BinExt> = (0..ev.row_vars()).map(|_| rand_ext(&mut rng)).collect();
         let r_j: Vec<BinExt> = (0..6).map(|_| rand_ext(&mut rng)).collect();
         let r_i: Vec<BinExt> = (0..ev.row_vars()).map(|_| rand_ext(&mut rng)).collect();
         let rho_j: Vec<BinExt> = (0..6).map(|_| rand_ext(&mut rng)).collect();
         let rho_w: Vec<BinExt> = (0..sys.transparent_word_vars()).map(|_| rand_ext(&mut rng)).collect();
         let gamma = rand_ext(&mut rng);
         let sides = [BinExt::ONE, gamma, gamma * gamma];
-        let (i_dot, konst, weight) = brute_word_weights(sys, &tau_i, &r_i, &r_j, &rho_j, &rho_w, sides);
+        let (konst, weight) = brute_word_weights(sys, &r_i, &r_j, &rho_j, &rho_w, sides);
         *ev.counts() = Default::default();
         assert_eq!(ev.step_weight(&r_j, &r_i, &rho_j, &rho_w, sides), Some(weight));
         println!("compiled step weight: {:?}", *ev.counts());
         *ev.counts() = Default::default();
         assert_eq!(ev.const_sum(&r_j, &r_i, sides), Some(konst));
         println!("compiled constant offset: {:?}", *ev.counts());
-        *ev.counts() = Default::default();
-        assert_eq!(ev.row_dot(&tau_i, &r_i), Some(i_dot));
-        println!("compiled row weight: {:?}", *ev.counts());
         let before = dsig_field::traffic::snapshot();
         ev.step_weight(&r_j, &r_i, &rho_j, &rho_w, sides);
         ev.const_sum(&r_j, &r_i, sides);
-        ev.row_dot(&tau_i, &r_i);
-        println!("step weight, constant offset and row weight, once: {}", dsig_field::traffic::snapshot().since(before));
+        println!("step weight and constant offset, once: {}", dsig_field::traffic::snapshot().since(before));
         let compiled_w = fastest(&mut || {
             std::hint::black_box(ev.step_weight(&r_j, &r_i, &rho_j, &rho_w, sides));
         });
         let compiled_c = fastest(&mut || {
             std::hint::black_box(ev.const_sum(&r_j, &r_i, sides));
         });
-        let compiled_d = fastest(&mut || {
-            std::hint::black_box(ev.row_dot(&tau_i, &r_i));
-        });
-        println!(
-            "compiled: evaluator built {build:.3} ms, step weight {compiled_w:.3} ms, constant offset {compiled_c:.3} ms, row weight {compiled_d:.3} ms"
-        );
+        println!("compiled: evaluator built {build:.3} ms, step weight {compiled_w:.3} ms, constant offset {compiled_c:.3} ms");
     }
 }

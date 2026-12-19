@@ -10,7 +10,7 @@ system by its zerocheck and the second, from statement word `8`, as a linear cla
 its own; `WordRowsCRunSound.receive_sound_lanes` counts its acceptances of a table one of whose
 lanes has a false product row or a linear row with a nonzero side.
 
-Here, `WordSys.splitLin` is that split, and `split_false` says it loses no false row: a false
+Here, `WordSys.splitLin` (`WordRowsSpec`) is that split, and `split_false` says it loses no false row: a false
 active row of the system is a false active row of the product part or a nonzero side of a row of
 the linear part, so `receive_sound_lanes`' hypothesis holds of a table that breaks the system.
 `split_false_lanes` is the same per lane.
@@ -30,21 +30,6 @@ open Dsig.Verifier.WiringSpec (sumList sumList_map_congr ceilLog2)
 open Dsig.Sheetpan (srcBit)
 
 set_option autoImplicit false
-
-/-! ## The split -/
-
-/-- A side with no terms and constant zero. -/
-def _root_.Dsig.Verifier.WordRowsSpec.Side.isZero (s : Side) : Bool := s.const == 0 && s.terms.isEmpty
-
-/-- A row a product does not constrain: its `A` or `B` side is zero, so it says `C = 0`. -/
-def _root_.Dsig.Verifier.WordRowsSpec.Row.linear (R : Row) : Bool := Side.isZero R.a || Side.isZero R.b
-
-/-- `WordSystem::split_linear`: the product rows (the flat rows that are not linear, and every
-block) and the linear rows, each kept as its `C` side, both over the system's words and in its
-order. -/
-def _root_.Dsig.Verifier.WordRowsSpec.WordSys.splitLin (S : WordSys) : WordSys × WordSys :=
-  ({ S with flat := S.flat.filter fun R => !R.linear },
-    ⟨S.wordCount, (S.flat.filter Row.linear).map fun R => ⟨{}, {}, R.c⟩, []⟩)
 
 /-! ## The active rows with their entries -/
 

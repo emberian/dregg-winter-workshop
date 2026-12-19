@@ -97,7 +97,6 @@ fn main() {
             ("wr_word_vars", "uint64_t %(uint64_t)"),
             ("wr_weight", "uint64_t %(uint64_t,uint64_t,uint64_t)"),
             ("wr_const", "uint64_t %(uint64_t,uint64_t,uint64_t)"),
-            ("wr_row_dot", "uint64_t %(uint64_t,uint64_t,uint64_t)"),
             ("wr_receive", "uint64_t %(uint64_t,uint64_t)"),
         ],
         "slab_word_rows",

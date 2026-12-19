@@ -1129,7 +1129,7 @@ open Dsig.Compiler.SlabPlanWeight (WPt wordEval planEval)
 
 /-- The receiver's evaluation of a plan's key, from the compiled key. -/
 def planEvalC {F : Type} [LawfulCommRing F] {T : Type} [BEq T] [Hashable T] (lay : Layout)
-    (lib : T → Option Tmpl) (insts : List (Inst T)) (x : WPt F) : Option (F × F × F) :=
+    (lib : T → Option Tmpl) (insts : List (Inst T)) (x : WPt F) : Option ((F × F) × (F × F)) :=
   (planKeyC lay lib insts).bind fun K => wordEval K x
 
 theorem planEvalC_eq {F : Type} [LawfulCommRing F] {T : Type} [BEq T] [Hashable T] [LawfulBEq T]
