@@ -1,4 +1,4 @@
-import Dsig.Verifier.BinPcsCFinalCheck
+import Dsig.Verifier.BinPcsCFinalWhole
 import Dsig.Verifier.BinPcsCAlgebra
 
 /-! # The compiled query phase and the compiled verifier decide as `BinPcsVerify`
@@ -25,7 +25,8 @@ open Dsig.Verifier.BinPcsCTwiddle (rowWords)
 open Dsig.Verifier.BinPcsCFits (Fits)
 open Dsig.Verifier.BinPcsCQuery (stagesOk FinalCheckSpec)
 open Dsig.Verifier.BinPcsCFinalAt (twBasesGo_length twBasesGo_tw twBases_facts)
-open Dsig.Verifier.BinPcsCFinalCheck (finOf pushExts_model WholeSpec finalCheck_model)
+open Dsig.Verifier.BinPcsCFinalCheck (finOf pushExts_model)
+open Dsig.Verifier.BinPcsCFinalWhole (finalCheck_model)
 open Dsig.Spine.BinPcsVerify
 open Dsig.Crypto.RingSwitchSubfield (ofLimb0)
 open Dsig.BinField Dsig.Piop CommRingOps
@@ -425,16 +426,12 @@ descriptor names), every claim list a machine holds, every proof `decodeProof` r
 (`BinPcsProof::from_bytes`, the named precondition the Rust discharges), every token with lists
 shorter than `2^29` (the Rust starts from empty lists and the root) and the root the digest `rh`
 names: `verifyBoundC` (export `bp_verify_bound`) keeps `ok` exactly when it was set and
-`verifyBound` accepts on the token's transcript.
-
-The hypothesis `hwhole` is the final codeword's check on its whole-codeword branch
-(`BinPcsCFinalCheck.WholeSpec`, for every word list before the twiddle table); its point-form
-branch is proved (`finalCheck_model`). -/
+`verifyBound` accepts on the token's transcript. The final codeword's check is proved on both
+of its branches (`BinPcsCFinalWhole.finalCheck_model`). -/
 theorem verifyBoundC_model (hr : rowOk r = true) (hdb : ms.db ∈ digestWidths) (bytes : Bytes)
     (hdec : decodeProof ms.db bytes = some pf) (hcs : claims.length < 2 ^ 64 ∧ ∀ cl ∈ claims, cl.1.length < 2 ^ 64)
     (root : Bytes) (tk : Tok) (hl : tk.s.length < 2 ^ 29) (hw : tk.ws.length < 2 ^ 29) (hds : tk.ds.length < 2 ^ 29)
-    (rh : UInt64) (hrh : rh.toNat < tk.ds.length) (hroot : tk.ds.getD rh.toNat [] = root)
-    (hwhole : ∀ pre : List UInt64, pre.length < 2 ^ 40 → WholeSpec ms r pf claims pre) :
+    (rh : UInt64) (hrh : rh.toNat < tk.ds.length) (hroot : tk.ds.getD rh.toNat [] = root) :
     (verifyBoundC (H := W) rh tk).ok = (tk.ok && (verifyBound ms r root claims pf tk.tr).isOk) := by
   have hr' := RowOk.of hr
   have hfit := BinPcsCFits.decodeProof_fits ms.db bytes pf hdec
@@ -523,7 +520,7 @@ theorem verifyBoundC_model (hr : rowOk r = true) (hdb : ms.db ∈ digestWidths) 
       -- the query phase
       have hq := queryStages_model ms r pf claims hr' hfit hdb root (c.rs.take (totalFolds r))
         (by simp [hcrs']; omega) c.qIdx (by omega) hqlt P (by omega)
-        (finalCheck_model ms r pf claims hr' hfinal P (by omega) (hwhole P (by omega))) tk.s.length
+        (finalCheck_model ms r pf claims hr' hfinal P (by omega)) tk.s.length
         (by have := hr'.bv70; omega) { T2 with ws := T2.ws ++ mid ++ sq.map UInt64.ofNat } (mid ++ sq.map UInt64.ofNat)
         (by show T2.ws ++ mid ++ _ = _; rw [hT2ws, hR]; simp)
         (fun rr hrr => by

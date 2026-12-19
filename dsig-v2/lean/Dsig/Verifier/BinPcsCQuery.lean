@@ -225,7 +225,7 @@ theorem m_pword45 (s : Nat) (hs : s < 2 ^ 64) :
 the last stage's positions `lq` (words from `pq`, below `2^(finalVars + logInvRate)`, the final
 codeword's length) and folds `lf` (scratch indices
 from `pfi`), with the twiddle table `rowWords D L` from word `pre.length`, keeps the evaluation's
-verdict exactly when `fin lq lf`. `finalCheck_model` (to prove) discharges it with `fin` the
+verdict exactly when `fin lq lf`. `BinPcsCFinalWhole.finalCheck_model` discharges it with `fin` the
 model's check against `finalCodeword`. -/
 def FinalCheckSpec (pre : List UInt64) (D : Nat) (L : List (GF2_64 × List GF2_64))
     (fin : List Nat → List E → Bool) : Prop :=
