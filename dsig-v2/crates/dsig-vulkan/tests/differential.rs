@@ -551,6 +551,91 @@ fn dense_session_on_words_has_the_cpu_messages() {
     }
 }
 
+/// A dense session's rounds run on the device in one submission, each challenge drawn there from
+/// the transcript (`GpuDenseSumcheck::run_rounds`), have the host loop's messages, challenges,
+/// duplex after the last device round and tail tables: transcripts with every pending length, in
+/// the middle of a squeeze and at its end, with and without pads, from a plain and a fused start,
+/// several table sizes and thresholds; and with given challenges the host's messages and tail.
+#[test]
+fn device_rounds_have_the_host_transcript() {
+    use dsig_binfield::ext::pair_products_c02;
+    use dsig_binfield::poly::fold;
+    use dsig_binfield::{BinExt, GF2_64};
+    use dsig_vulkan::sumcheck::{GpuDenseSumcheck, RoundChallenges};
+
+    let Some(dev) = gpu("device_rounds") else { return };
+    if !dev.info().has_subgroup_size_control_32 {
+        eprintln!("device_rounds: skipped (no subgroup size 32 control)");
+        return;
+    }
+    let mut rng = SplitMix64::new(0xD0_0B1E_u64);
+    let rand_ext = |rng: &mut SplitMix64| BinExt(core::array::from_fn(|_| GF2_64(rng.next_u64())));
+    // (log n, tail threshold, words absorbed before, words drawn before them, pads, fused start)
+    let mut cases = Vec::new();
+    for pending in 0..=17usize {
+        cases.push((11usize, 64usize, pending, 0usize, pending % 2 == 1, pending % 3 == 0));
+    }
+    for drawn in [1usize, 5, 16, 17, 18, 34] {
+        cases.push((10, 16, 0, drawn, drawn % 2 == 0, false));
+        cases.push((10, 16, 3, drawn, true, true));
+    }
+    cases.extend([(4, 2, 2, 0, false, false), (16, 1024, 7, 2, true, false), (20, 1024, 1, 0, false, true), (13, 2, 15, 3, true, true)]);
+    for (case, &(log_n, thresh, pending, drawn, padded, fused)) in cases.iter().enumerate() {
+        let n = 1usize << log_n;
+        let w: Vec<BinExt> = (0..n).map(|_| if rng.next_u64() % 4 == 0 { BinExt::ZERO } else { rand_ext(&mut rng) }).collect();
+        let m: Vec<BinExt> = (0..n).map(|_| rand_ext(&mut rng)).collect();
+        let mut t = BinTranscript::new(b"dsig-vulkan/device-rounds");
+        for _ in 0..drawn {
+            t.draw_word();
+        }
+        for _ in 0..pending {
+            t.absorb_word(b"w", rng.next_u64());
+        }
+        let pads: Vec<BinExt> = if padded { (0..2 * log_n).map(|_| rand_ext(&mut rng)).collect() } else { Vec::new() };
+        let start = RoundChallenges::Duplex { duplex: t.device_duplex().unwrap(), pads: pads.clone() };
+        // The host loop: message, padded message absorbed, challenge drawn, tables folded.
+        let (mut wc, mut mc) = (w.clone(), m.clone());
+        let (mut msgs, mut rs, mut duplexes, mut tables) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for round in 0..log_n {
+            let msg = pair_products_c02(&wc, &mc);
+            let sent = if padded { [msg[0] + pads[2 * round], msg[1] + pads[2 * round + 1]] } else { msg };
+            t.absorb_ext(b"round", &sent);
+            let r = t.challenge_ext();
+            wc = fold(&wc, r);
+            mc = fold(&mc, r);
+            msgs.push(msg);
+            rs.push(r);
+            duplexes.push(t.device_duplex().unwrap());
+            tables.push((wc.clone(), mc.clone()));
+        }
+        let mut session = if fused {
+            GpuDenseSumcheck::start_fused_round0_with_threshold(&dev, &w, &m, thresh).unwrap()
+        } else {
+            GpuDenseSumcheck::start_c02_with_threshold(&dev, &w, &m, thresh).unwrap()
+        };
+        let ran = session.run_rounds(&start).unwrap();
+        let k = ran.messages.len();
+        let at = format!("case {case}: log n {log_n}, threshold {thresh}, {pending} pending, {drawn} drawn, pads {padded}, fused {fused}");
+        assert_eq!(n >> k, if n <= thresh { n } else { (thresh + 1).next_power_of_two() / 2 }, "{at}: rounds on the device");
+        assert_eq!(ran.messages, msgs[..k], "{at}: messages");
+        assert_eq!(ran.challenges, rs[..k], "{at}: challenges");
+        if k > 0 {
+            assert_eq!(ran.duplex, duplexes[k - 1], "{at}: duplex after the last device round");
+            assert_eq!(ran.tail, tables[k - 1], "{at}: tail tables");
+        } else {
+            assert_eq!(ran.tail, (w.clone(), m.clone()), "{at}: host session tables");
+        }
+        // Given challenges: the same messages and tail, the transcript untouched.
+        let mut session = GpuDenseSumcheck::start_c02_with_threshold(&dev, &w, &m, thresh).unwrap();
+        let given = session.run_rounds(&RoundChallenges::Given(rs.clone())).unwrap();
+        assert_eq!(given.messages, msgs[..k], "{at}: messages at given challenges");
+        assert_eq!(given.challenges, rs[..k], "{at}: given challenges");
+        if k > 0 {
+            assert_eq!(given.tail, tables[k - 1], "{at}: tail at given challenges");
+        }
+    }
+}
+
 /// A session whose `w` the device builds from streams (blocks of `2^11` entries, streams over
 /// several blocks, partial last rows) and points (repeated indices, a run at one index) has the
 /// messages of the same table built on the host.
@@ -1167,8 +1252,18 @@ fn folded_slots_have_the_cpu_sums() {
         assert_eq!(got, want, "host words, {n} blocks of {slot_words}");
         // The same blocks 7 words into a resident table.
         let table: Vec<u64> = (0..7).map(|_| rng.next_u64()).chain(words[..slot_words * n].iter().copied()).collect();
-        let resident = ServiceTable::upload(&client, &table).unwrap();
+        let resident = ServiceTable::upload(&client, &table, &[]).unwrap();
         let (got, _) = fold_slots(&client, resident.slice(7, slot_words * n), slot_words, &eq).unwrap();
         assert_eq!(got, want, "resident words, {n} blocks of {slot_words}");
+        // Ranges the host left zero are zeroed on the device instead of crossing the bus.
+        let mut gapped = table.clone();
+        let zero = [(1usize, 2usize), (7 + slot_words * n / 2, slot_words * n / 4)];
+        for &(at, len) in &zero {
+            gapped[at..at + len].fill(0);
+        }
+        let resident = ServiceTable::upload(&client, &gapped, &zero).unwrap();
+        let mut back = vec![u64::MAX; gapped.len()];
+        resident.download_into(0, &mut back).unwrap();
+        assert_eq!(back, gapped, "zero ranges, {n} blocks of {slot_words}");
     }
 }

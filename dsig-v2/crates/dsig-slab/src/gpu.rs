@@ -280,12 +280,14 @@ thread_local! {
 /// prover's `Bits` (whose `words` are this same table), so coprocessors read their ranges on the
 /// device instead of uploading them. Only inside an explicit scope, and only from
 /// [`ZEROCHECK_GPU_MIN_ROWS`] words.
-pub(crate) fn maybe_resident_table(words: &[u64]) -> Option<ResidentGuard> {
+/// `zero` names ranges (`(first word, words)`, sorted) the host left zero and a device job
+/// writes, which the device zeroes instead of receiving them ([`ServiceTable::upload`]).
+pub(crate) fn maybe_resident_table(words: &[u64], zero: &[(usize, usize)]) -> Option<ResidentGuard> {
     if words.len() < ZEROCHECK_GPU_MIN_ROWS {
         return None;
     }
     let client = scoped_client()?;
-    let table = ServiceTable::upload(&client, words).unwrap_or_else(|e| panic!("Vulkan resident table upload failed inside try_with_gpu scope: {e}"));
+    let table = ServiceTable::upload(&client, words, zero).unwrap_or_else(|e| panic!("Vulkan resident table upload failed inside try_with_gpu scope: {e}"));
     let key = (words.as_ptr() as usize, words.len());
     RESIDENT.with(|r| r.borrow_mut().push((key.0, key.1, std::rc::Rc::new(table))));
     Some(ResidentGuard { key, thread: std::thread::current().id() })
@@ -346,16 +348,16 @@ pub(crate) struct ArxRun {
 }
 
 /// ARX programs' slots written into the resident table of `guard` on its device
-/// (`dsig_vulkan`'s `arx_run.comp`) from `witness`, uploaded once for all of them; per run the bits
-/// of the instances whose outputs differ from their port words.
-pub(crate) fn arx_runs(guard: &ResidentGuard, witness: &[u64], runs: &[ArxRun]) -> Vec<Vec<u32>> {
+/// (`dsig_vulkan`'s `arx_run.comp`), each instance's inputs read from the witness words the table
+/// holds (the runs' codes index the table); per run the bits of the instances whose outputs
+/// differ from their port words.
+pub(crate) fn arx_runs(guard: &ResidentGuard, runs: &[ArxRun]) -> Vec<Vec<u32>> {
     let client = scoped_client().expect("a resident table lives inside a scope");
     let table = guarded_table(guard);
     let fail = |e: dsig_vulkan::Error| -> ! { panic!("Vulkan ARX slots failed inside try_with_gpu scope: {e}") };
-    let wit = ServiceTable::upload(&client, witness).unwrap_or_else(|e| fail(e));
     runs.iter()
         .map(|r| {
-            let (bits, ms) = dsig_vulkan::service::arx_run(&client, &r.program, &wit, &r.codes_in, &r.codes_out, &table, &r.parts, r.instances, r.live)
+            let (bits, ms) = dsig_vulkan::service::arx_run(&client, &r.program, &table, &r.codes_in, &r.codes_out, &table, &r.parts, r.instances, r.live)
                 .unwrap_or_else(|e| fail(e));
             record_skip_kernel_ms(ms);
             bits
@@ -596,6 +598,18 @@ pub(crate) fn maybe_start_skip(a: &[u64], b: &[u64], tables: &SkipTables) -> Opt
 /// on the device of a scope from its sub-slot segments, from [`SKIP_GPU_MIN_ROWS`] rows; `program`
 /// gives the program's device words (`crate::arx`), `None` for a program whose live registers do
 /// not fit the kernel's slots.
+/// Whether ArxCo's operand rows of a part of `rows` rows are evaluated on the device
+/// ([`maybe_start_skip_program`], given a device program): inside a scope, from
+/// [`SKIP_GPU_MIN_ROWS`] rows.
+pub(crate) fn skip_rows_on_device(rows: usize) -> bool {
+    rows / 2 >= SKIP_GPU_MIN_ROWS && scoped_client().is_some()
+}
+
+/// Whether a segment of `bits` bits has its blocks folded on the device ([`maybe_fold_slots`]).
+pub(crate) fn fold_slots_on_device(bits: usize) -> bool {
+    bits >= FOLD_GPU_MIN_BITS && scoped_client().is_some()
+}
+
 pub(crate) fn maybe_start_skip_program(
     program: impl FnOnce() -> Option<Vec<u32>>,
     seg_a: &[u64],
@@ -603,7 +617,7 @@ pub(crate) fn maybe_start_skip_program(
     groups: usize,
     kp: usize,
 ) -> Option<ServiceSkip> {
-    if kp * groups / 2 < SKIP_GPU_MIN_ROWS {
+    if !skip_rows_on_device(kp * groups) {
         return None;
     }
     let client = scoped_client()?;
@@ -624,7 +638,7 @@ pub const FOLD_GPU_MIN_BITS: usize = 1 << 20;
 /// `slot_words` words of `seg` at the weights `eq`, read from the prover's resident table when it
 /// holds them. `None` outside a scope and below [`FOLD_GPU_MIN_BITS`].
 pub(crate) fn maybe_fold_slots(seg: &[u64], slot_words: usize, eq: &[BinExt]) -> Option<Vec<BinExt>> {
-    if eq.len() * slot_words * 64 < FOLD_GPU_MIN_BITS {
+    if !fold_slots_on_device(eq.len() * slot_words * 64) {
         return None;
     }
     let client = scoped_client()?;

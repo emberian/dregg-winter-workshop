@@ -7,8 +7,8 @@
 //! on the device, which returns the same messages; the folded tables stay in VRAM until the last
 //! `1,024` entries.
 
-use dsig_binfield::BinExt;
 use dsig_binfield::ext::pair_products_c02;
+use dsig_binfield::{BinExt, BinTranscript};
 use dsig_binfield::poly::{WordBitMap, fold};
 
 use crate::hidden::Tx;
@@ -165,79 +165,82 @@ fn message(w: &[BinExt], m: &[BinExt]) -> [BinExt; 2] {
     }
 }
 
+/// Where the challenges of a c02 sum-check come from, so that a device runs its rounds without a
+/// host round trip each (`dsig_vulkan::sumcheck::RoundChallenges`): the transcript the round
+/// closure writes, as its duplex words and the pads it adds to each sent element, two a round
+/// ([`Tx::round_start`], [`RoundStart::of`]); or the challenges, given in advance. The closure must
+/// write exactly that (absorb `[c0, c2]` plus the pads and draw one challenge, or return the given
+/// one): the host replays it on each message the device sent and checks its challenge is the
+/// device's.
+#[derive(Clone)]
+pub enum RoundStart {
+    Duplex { duplex: [u64; 44], pads: Vec<BinExt> },
+    Given(Vec<BinExt>),
+}
+
+impl RoundStart {
+    /// The rounds of a bare transcript (`absorb_ext(&[c0, c2])`, then `challenge_ext()`); `None` on
+    /// an EVM chain.
+    pub fn of(t: &BinTranscript) -> Option<Self> {
+        Some(Self::Duplex { duplex: t.device_duplex()?, pads: Vec::new() })
+    }
+
+    #[cfg(feature = "vulkan")]
+    fn device(self) -> dsig_vulkan::sumcheck::RoundChallenges {
+        match self {
+            Self::Duplex { duplex, pads } => dsig_vulkan::sumcheck::RoundChallenges::Duplex { duplex, pads },
+            Self::Given(rs) => dsig_vulkan::sumcheck::RoundChallenges::Given(rs),
+        }
+    }
+}
+
 /// Every round of the sum-check of `sum_x w(x) m(x)`: `round` receives each message, sends it
-/// and returns the challenge the round's variable is bound to. Returns `(w, m)` at the point.
-/// `w` and `m` have one equal power-of-two length.
-pub fn c02_rounds(w: Vec<BinExt>, m: Vec<BinExt>, mut round: impl FnMut([BinExt; 2]) -> BinExt) -> (BinExt, BinExt) {
+/// and returns the challenge the round's variable is bound to; `start` says how a device takes
+/// those challenges itself (`None`: only the host can, and the rounds run on the CPU). Returns
+/// `(w, m)` at the point. `w` and `m` have one equal power-of-two length.
+pub fn c02_rounds(w: Vec<BinExt>, m: Vec<BinExt>, start: Option<RoundStart>, mut round: impl FnMut([BinExt; 2]) -> BinExt) -> (BinExt, BinExt) {
     assert_eq!(w.len(), m.len());
     assert!(w.len().is_power_of_two());
     let vars = w.len().trailing_zeros() as usize;
     #[cfg(feature = "vulkan")]
-    let (w, m, vars) = match gpu_rounds(w, m, vars, &mut round) {
-        Ok(at_point) => return at_point,
-        Err(rest) => rest,
-    };
+    if let Some(start) = start
+        && let Some(session) = crate::gpu::maybe_start_dense_gpu(&w, &m)
+        && let Ok(at_point) = session_rounds(session, vars, start, &mut round)
+    {
+        return at_point;
+    }
+    #[cfg(not(feature = "vulkan"))]
+    let _ = start;
     cpu_rounds(&w, &m, vars, &mut round)
 }
 
-/// The rounds on the device when a GPU backend applies; otherwise, or after an automatic
-/// session's error, the tables folded at the challenges already bound and the rounds left.
-#[cfg(feature = "vulkan")]
-fn gpu_rounds(
-    mut w: Vec<BinExt>,
-    mut m: Vec<BinExt>,
-    vars: usize,
-    round: &mut impl FnMut([BinExt; 2]) -> BinExt,
-) -> Result<(BinExt, BinExt), (Vec<BinExt>, Vec<BinExt>, usize)> {
-    let Some(session) = crate::gpu::maybe_start_dense_gpu(&w, &m) else {
-        return Err((w, m, vars));
-    };
-    let (bound, start) = match session_rounds(session, vars, round) {
-        Ok(at_point) => return Ok(at_point),
-        Err(rest) => rest,
-    };
-    for &r in &bound {
-        w = fold(&w, r);
-        m = fold(&m, r);
-    }
-    Err((w, m, vars - start))
-}
-
-/// Every round on a started session: `(w, m)` at the point, or after an automatic session's
-/// error the challenges it bound and the first round not yet sent.
+/// Every round of a started session: on the device in one submission, each challenge taken there
+/// from `start`; then the host replays `round` on the device's messages (each challenge must be the
+/// device's) and finishes on the tail. `(w, m)` at the point, or `Err` (nothing sent) after an
+/// automatic session's error.
 #[cfg(feature = "vulkan")]
 fn session_rounds(
     (mut session, auto): (crate::gpu::ServiceDenseSumcheck, bool),
     vars: usize,
+    start: RoundStart,
     round: &mut impl FnMut([BinExt; 2]) -> BinExt,
-) -> Result<(BinExt, BinExt), (Vec<BinExt>, usize)> {
-    let mut bound = Vec::with_capacity(vars);
-    let mut resume = None;
-    for i in 0..vars {
-        let msg = match session.round_pair_products() {
-            Ok([c0, _, c2]) => [c0, c2],
-            Err(e) => {
-                assert!(auto, "Vulkan dense sum-check round failed inside a GPU scope: {e}");
-                resume = Some(i);
-                break;
-            }
-        };
-        let r = round(msg);
-        bound.push(r);
-        if let Err(e) = session.bind_checked(r) {
-            assert!(auto, "Vulkan dense sum-check bind failed inside a GPU scope: {e}");
-            resume = Some(i + 1);
-            break;
-        }
-    }
-    crate::gpu::record_dense_session_stats(session.stats());
-    match resume {
-        None => Ok(session.final_wm().expect("every variable bound")),
-        Some(start) => {
+) -> Result<(BinExt, BinExt), ()> {
+    let ran = session.run_rounds(start.device());
+    drop(session);
+    let device = match ran {
+        Ok(device) => device,
+        Err(e) => {
+            assert!(auto, "Vulkan dense sum-check rounds failed inside a GPU scope: {e}");
             crate::gpu::record_cpu_fallback();
-            Err((bound, start))
+            return Err(());
         }
+    };
+    crate::gpu::record_dense_session_stats(device.stats);
+    for (i, (&msg, &taken)) in device.messages.iter().zip(&device.challenges).enumerate() {
+        assert!(round(msg) == taken, "dense sum-check round {i}: the host's challenge is not the one the device drew");
     }
+    let (w, m) = device.tail;
+    Ok(cpu_rounds(&w, &m, vars - device.messages.len(), round))
 }
 
 /// [`c02_rounds`] sending each message on `tx` under `label` and drawing its challenge there
@@ -246,7 +249,8 @@ pub fn prove_c02_rounds(w: Vec<BinExt>, m: Vec<BinExt>, label: &[u8], tx: &mut T
     let vars = w.len().trailing_zeros() as usize;
     let mut rounds = Vec::with_capacity(vars);
     let mut point = Vec::with_capacity(vars);
-    let (_, value) = c02_rounds(w, m, |msg| {
+    let start = tx.round_start(vars);
+    let (_, value) = c02_rounds(w, m, start, |msg| {
         rounds.push(tx.send_pair(label, msg));
         let r = tx.draw_challenge();
         point.push(r);
@@ -259,52 +263,48 @@ pub fn prove_c02_rounds(w: Vec<BinExt>, m: Vec<BinExt>, label: &[u8], tx: &mut T
 /// `m[i] = sum_b bit_b(words[i]) eq6[b]`.
 /// On the GPU only the words cross the bus (`8 B` an entry instead of `40 B`) and the device
 /// expands them.
-pub fn c02_rounds_on_words(w: Vec<BinExt>, words: &[u64], eq6: &[BinExt; 64], mut round: impl FnMut([BinExt; 2]) -> BinExt) -> (BinExt, BinExt) {
+pub fn c02_rounds_on_words(
+    w: Vec<BinExt>,
+    words: &[u64],
+    eq6: &[BinExt; 64],
+    start: Option<RoundStart>,
+    mut round: impl FnMut([BinExt; 2]) -> BinExt,
+) -> (BinExt, BinExt) {
     assert_eq!(w.len(), words.len());
     assert!(w.len().is_power_of_two());
+    let vars = w.len().trailing_zeros() as usize;
     #[cfg(feature = "vulkan")]
-    if let Some(session) = crate::gpu::maybe_start_dense_gpu_on_words(&w, words, eq6) {
-        let vars = w.len().trailing_zeros() as usize;
-        let m = || word_values(words, eq6);
-        return match session_rounds(session, vars, &mut round) {
-            Ok(at_point) => at_point,
-            Err((bound, start)) => {
-                let (mut w, mut m) = (w, m());
-                for &r in &bound {
-                    w = fold(&w, r);
-                    m = fold(&m, r);
-                }
-                cpu_rounds(&w, &m, vars - start, &mut round)
-            }
-        };
+    if let Some(start) = start
+        && let Some(session) = crate::gpu::maybe_start_dense_gpu_on_words(&w, words, eq6)
+        && let Ok(at_point) = session_rounds(session, vars, start, &mut round)
+    {
+        return at_point;
     }
-    c02_rounds(w, word_values(words, eq6), &mut round)
+    #[cfg(not(feature = "vulkan"))]
+    let _ = start;
+    cpu_rounds(&w, &word_values(words, eq6), vars, &mut round)
 }
 
 /// The rounds of `sum_y w(y) m(y)` on the GPU with `w` built on the device from `streams` and
-/// `m` the `words` at `eq6`, when a GPU backend applies: `(w, m)` at the point, the messages as
-/// [`c02_rounds_on_words`] sends them. `None` (nothing sent) without a backend.
+/// `m` the `words` at `eq6`, when a GPU backend applies and `start` lets the device take the
+/// challenges: `(w, m)` at the point, the messages as [`c02_rounds_on_words`] sends them. `None`
+/// (nothing sent) otherwise.
 #[cfg(feature = "vulkan")]
 pub(crate) fn gpu_rounds_on_streams(
     streams: impl FnOnce() -> dsig_vulkan::sumcheck::WeightStreams,
     words: &[u64],
     eq6: &[BinExt; 64],
+    start: Option<RoundStart>,
     mut round: impl FnMut([BinExt; 2]) -> BinExt,
 ) -> Option<(BinExt, BinExt)> {
     let n = words.len();
     assert!(n.is_power_of_two());
+    let start = start?;
     let (session, auto, streams) = crate::gpu::maybe_start_dense_gpu_streams(n, streams, words, eq6)?;
     let vars = n.trailing_zeros() as usize;
-    Some(match session_rounds((session, auto), vars, &mut round) {
+    Some(match session_rounds((session, auto), vars, start, &mut round) {
         Ok(at_point) => at_point,
-        Err((bound, start)) => {
-            let (mut w, mut m) = (streams.to_vec(n), word_values(words, eq6));
-            for &r in &bound {
-                w = fold(&w, r);
-                m = fold(&m, r);
-            }
-            cpu_rounds(&w, &m, vars - start, &mut round)
-        }
+        Err(()) => cpu_rounds(&streams.to_vec(n), &word_values(words, eq6), vars, &mut round),
     })
 }
 
@@ -327,24 +327,18 @@ pub(crate) fn prove_c02_rounds_on_wiring_block(
     rounds: &mut Vec<[BinExt; 2]>,
     point: &mut Vec<BinExt>,
 ) -> Option<BinExt> {
-    let session = crate::gpu::maybe_start_wiring_sumcheck(gpu, slot, scales, eq6)?;
     let vars = words.len().trailing_zeros() as usize;
+    let start = tx.round_start(vars)?;
+    let session = crate::gpu::maybe_start_wiring_sumcheck(gpu, slot, scales, eq6)?;
     let mut round = |msg| {
         rounds.push(tx.send_pair(label, msg));
         let r = tx.draw_challenge();
         point.push(r);
         r
     };
-    Some(match session_rounds(session, vars, &mut round) {
+    Some(match session_rounds(session, vars, start, &mut round) {
         Ok((_, m)) => m,
-        Err((bound, start)) => {
-            let (mut w, mut m) = (w(), word_values(words, eq6));
-            for &r in &bound {
-                w = fold(&w, r);
-                m = fold(&m, r);
-            }
-            cpu_rounds(&w, &m, vars - start, &mut round).1
-        }
+        Err(()) => cpu_rounds(&w(), &word_values(words, eq6), vars, &mut round).1,
     })
 }
 
@@ -356,7 +350,13 @@ fn word_values(words: &[u64], eq6: &[BinExt; 64]) -> Vec<BinExt> {
 
 /// [`c02_rounds_on_words`] with `w` given as [`SparseWeights`]: on the GPU the device builds `w`
 /// from them, on the CPU they are written once into an arena buffer.
-pub fn c02_rounds_on_weights(w: SparseWeights, words: &[u64], eq6: &[BinExt; 64], mut round: impl FnMut([BinExt; 2]) -> BinExt) -> (BinExt, BinExt) {
+pub fn c02_rounds_on_weights(
+    w: SparseWeights,
+    words: &[u64],
+    eq6: &[BinExt; 64],
+    start: Option<RoundStart>,
+    mut round: impl FnMut([BinExt; 2]) -> BinExt,
+) -> (BinExt, BinExt) {
     assert_eq!(w.len(), words.len());
     assert!(w.len().is_power_of_two());
     if crate::slab::trace_enabled() {
@@ -366,11 +366,13 @@ pub fn c02_rounds_on_weights(w: SparseWeights, words: &[u64], eq6: &[BinExt; 64]
     #[cfg(feature = "vulkan")]
     let w = {
         let mut w = Some(w);
-        if let Some(at_point) = gpu_rounds_on_streams(|| w.take().expect("weights").into_device(), words, eq6, &mut round) {
+        if let Some(at_point) = gpu_rounds_on_streams(|| w.take().expect("weights").into_device(), words, eq6, start, &mut round) {
             return at_point;
         }
         w.expect("weights kept when no GPU backend applies")
     };
+    #[cfg(not(feature = "vulkan"))]
+    let _ = start;
     let vars = words.len().trailing_zeros() as usize;
     cpu_rounds(&w.dense(), &word_values(words, eq6), vars, &mut round)
 }
@@ -386,7 +388,8 @@ pub fn prove_c02_rounds_on_weights(
     rounds: &mut Vec<[BinExt; 2]>,
     point: &mut Vec<BinExt>,
 ) -> BinExt {
-    c02_rounds_on_weights(w, words, eq6, |msg| {
+    let start = tx.round_start(words.len().trailing_zeros() as usize);
+    c02_rounds_on_weights(w, words, eq6, start, |msg| {
         rounds.push(tx.send_pair(label, msg));
         let r = tx.draw_challenge();
         point.push(r);
@@ -406,7 +409,8 @@ pub fn prove_c02_rounds_on_words(
     rounds: &mut Vec<[BinExt; 2]>,
     point: &mut Vec<BinExt>,
 ) -> BinExt {
-    c02_rounds_on_words(w, words, eq6, |msg| {
+    let start = tx.round_start(words.len().trailing_zeros() as usize);
+    c02_rounds_on_words(w, words, eq6, start, |msg| {
         rounds.push(tx.send_pair(label, msg));
         let r = tx.draw_challenge();
         point.push(r);

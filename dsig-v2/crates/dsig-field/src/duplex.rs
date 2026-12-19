@@ -261,6 +261,19 @@ impl Duplex {
         &self.state
     }
 
+    /// The words a device running the same duplex starts from (`dsig_vulkan`'s device-driven
+    /// sum-check rounds): the 25 state words, the 16 pending words, the pending length, whether it
+    /// is squeezing (0 or 1) and the squeeze position.
+    pub fn export(&self) -> [u64; 44] {
+        let mut out = [0u64; 44];
+        out[..25].copy_from_slice(&self.state);
+        out[25..41].copy_from_slice(&self.pending);
+        out[41] = self.len as u64;
+        out[42] = u64::from(self.squeezing);
+        out[43] = self.pos as u64;
+        out
+    }
+
     /// The duplex at `state`, absorbing, nothing pending: the duplex an aligned one hands over.
     pub const fn from_aligned_state(state: State) -> Self {
         Self { state, pending: [0; DUPLEX_BLOCK], len: 0, squeezing: false, pos: 0 }

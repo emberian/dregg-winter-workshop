@@ -4563,7 +4563,8 @@ fn prove_word_inner_factored(
     if eq_rho_lane.is_none() {
         phase.lap("word inner: word tables");
         let (mut word_rounds, mut word_point) = (Vec::with_capacity(wv), Vec::with_capacity(wv));
-        let (_, seg_val) = crate::quad::c02_rounds_on_words(w_word, seg_words, &eq_j, |msg| {
+        let start = tx.round_start(seg_words.len().trailing_zeros() as usize);
+        let (_, seg_val) = crate::quad::c02_rounds_on_words(w_word, seg_words, &eq_j, start, |msg| {
             word_rounds.push(tx.send_pair(label, msg));
             let r = tx.draw_challenge();
             word_point.push(r);

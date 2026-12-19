@@ -398,7 +398,7 @@ impl SlabProver {
                 assert!(dense.is_none(), "a resident table is committed as it is: an untiled layout");
                 Some(guard)
             }
-            None if dense.is_none() => crate::gpu::maybe_resident_table(&words),
+            None if dense.is_none() => crate::gpu::maybe_resident_table(&words, &[]),
             None => None,
         };
         #[cfg(feature = "vulkan")]

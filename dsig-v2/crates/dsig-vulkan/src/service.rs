@@ -66,7 +66,7 @@ use dsig_sidecar::accel::{
 use crate::binpcs::{BinPcsGpuStats, GpuBinPcsAccelerator};
 use crate::keccak_gkr::{GpuKeccakGkrAccelerator, GpuKeccakTrace, KeccakGkrGpuStats};
 use crate::pointer_link::{GpuPointerLinkRowSumcheck, PointerLinkRowStats, RowRoundEval, RowTailTables};
-use crate::sumcheck::{GpuDenseSumcheck, SumcheckStats, WeightStreams};
+use crate::sumcheck::{DeviceRounds, GpuDenseSumcheck, RoundChallenges, SumcheckStats, WeightStreams};
 use crate::wiring::{BlockPlan, CopyLists, EntryCounts, PlacedBlock, WiringBlocks};
 use crate::skip::{GpuSkip, SKIP_POINTS, SkipTables};
 use crate::sidecar::{BaseFoldGpuStats, GkrGpuStats, GpuBaseFold, GpuCodeword, GpuGkr};
@@ -391,13 +391,20 @@ impl GpuClient {
     }
 
     /// Run `f` on the service thread and wait for its value (or its panic).
+    #[track_caller]
     fn call<T: Send + 'static>(&self, short: bool, f: impl FnOnce(&mut Server) -> T + Send + 'static) -> T {
+        let at = core::panic::Location::caller();
+        let counted = crate::jobs_table_on().then(|| (at, std::time::Instant::now()));
         let (tx, rx) = mpsc::channel::<Result<T, Box<dyn Any + Send>>>();
         self.send(short, move |s| {
             let _ = tx.send(catch_unwind(AssertUnwindSafe(|| f(s))));
         })
         .unwrap_or_else(|_| stopped());
-        match rx.recv() {
+        let got = rx.recv();
+        if let Some((at, t0)) = counted {
+            crate::count_call(at, t0);
+        }
+        match got {
             Ok(Ok(v)) => v,
             Ok(Err(p)) => resume_unwind(p),
             Err(_) => stopped(),
@@ -546,7 +553,9 @@ impl ServiceStats {
 
 /// Device memory one prover phase needs ([`GpuClient::reserve`]): the peak of its own buffers,
 /// and each shared resident object it uses (a sidecar twiddle domain) with the bytes of making it
-/// resident, counted only while it is not, and held for the phase once it is.
+/// resident, counted only while it is not, and held for the phase once it is. `own` of
+/// [`PhaseBytes::CARD`] reserves the whole card: the phase waits until no other is open and
+/// takes all the room there is (a phase whose peak no formula bounds yet).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PhaseBytes {
     pub phase: &'static str,
@@ -1098,6 +1107,7 @@ impl ServiceDenseSumcheck {
         Self::start(client, w, m, tail_threshold, GpuDenseSumcheck::start_fused_round0_with_threshold)
     }
 
+    #[track_caller]
     fn with<T: Send + 'static>(&self, f: impl FnOnce(&mut GpuDenseSumcheck<Rc<Device>>) -> T + Send + 'static) -> T {
         let id = self.id;
         self.client.call(true, move |s| f(s.dense.get_mut(&id).expect("dense session live")))
@@ -1109,6 +1119,12 @@ impl ServiceDenseSumcheck {
 
     pub fn bind_checked(&mut self, r: BinExt) -> Result<(), Error> {
         self.with(move |d| d.bind_checked(r))
+    }
+
+    /// [`GpuDenseSumcheck::run_rounds`] on the service's device: every device round in one
+    /// submission, the challenges drawn there from `t`.
+    pub fn run_rounds(&mut self, t: RoundChallenges) -> Result<DeviceRounds, Error> {
+        self.with(move |d| d.run_rounds(&t))
     }
 
     pub fn stats(&self) -> SumcheckStats {
@@ -1303,6 +1319,7 @@ impl ServiceZerocheck {
         Self::start(client, a.len(), move |s| unsafe { GpuZerocheck::start_words(s.dev.clone(), la.get(), lb.get(), lc.get(), &eq6) })
     }
 
+    #[track_caller]
     fn with<T: Send + 'static>(&self, f: impl FnOnce(&mut GpuZerocheck<Rc<Device>>) -> T + Send + 'static) -> T {
         let id = self.id;
         self.client.call(true, move |s| f(s.zero.get_mut(&id).expect("zerocheck session live")))

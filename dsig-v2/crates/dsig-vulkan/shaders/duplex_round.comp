@@ -1,0 +1,133 @@
+#version 460
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+
+// One round of a sum-check's Fiat-Shamir transcript on the device, between the dispatch that
+// left the round's sums in `aux` and the one that folds the tables by the round's challenge: the
+// word duplex of dsig_field::duplex (Keccak-p[1600, 12], capacity 512, 16-word blocks, 17 rate
+// words) absorbs the round's message and draws the challenge, as the host's transcript would.
+//
+// dx holds the duplex as dsig_field::Duplex::export writes it: 25 state words, 16 pending words,
+// the pending length, whether it is squeezing, the squeeze position. The message is pc.n_msg
+// field elements at aux[pc.msg_off + e pc.msg_stride] (u32 limb halves, low first), each plus its
+// pad (pads[(pc.round pc.n_msg + e) BX_L ..]) when pc.flags & 1; each element's BX_L limbs are
+// absorbed c0 first, then BX_L words are drawn as the challenge. The challenge goes to
+// aux[pc.r_off ..] (where the folding kernel reads it), aux[pc.zero_off .. + pc.zero_len] is
+// cleared for the next round's sums, and the log gets the message as computed and the challenge
+// ((pc.n_msg + 1) BX_L words a round). With pc.flags & 2 the challenges are given instead (a
+// replay at a known point): the round's is pads[pc.round BX_L ..], and the duplex is not used.
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+#include "include/bx_width.glsl"
+#include "include/keccak.glsl"
+
+layout(std430, set = 0, binding = 0) buffer BufDuplex { uint64_t dx[]; };
+layout(std430, set = 0, binding = 1) buffer BufAux { uint aux[]; };
+layout(std430, set = 0, binding = 2) readonly buffer BufPads { uint64_t pads[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer BufLog { uint64_t log_words[]; };
+
+layout(push_constant) uniform Push {
+    uint round;
+    uint msg_off;
+    uint msg_stride;
+    uint n_msg;
+    uint r_off;
+    uint zero_off;
+    uint zero_len;
+    uint flags;
+} pc;
+
+const uint DUPLEX_BLOCK = 16u;
+const uint DUPLEX_RATE = 17u;
+const uint64_t DOMAIN_DUPLEX = 0x30ul;
+const uint64_t PAD_TOP = 0x80ul << 56;
+
+uint64_t st[25];
+uint64_t pend[16];
+uint plen;
+bool squeezing;
+uint pos;
+
+// call(pend[0 .. k]): xor the words, the pad byte after them and 0x80 at byte 135, permute.
+void duplex_call(uint k) {
+    for (uint i = 0u; i < k; ++i) {
+        st[i] ^= pend[i];
+    }
+    st[k] ^= DOMAIN_DUPLEX;
+    st[DUPLEX_BLOCK] ^= PAD_TOP;
+    keccak_p(st, 12u);
+}
+
+void absorb(uint64_t w) {
+    if (squeezing) {
+        squeezing = false;
+        plen = 0u;
+    }
+    if (plen == DUPLEX_BLOCK) {
+        duplex_call(DUPLEX_BLOCK);
+        plen = 0u;
+    }
+    pend[plen] = w;
+    plen += 1u;
+}
+
+uint64_t draw() {
+    if (!squeezing) {
+        duplex_call(plen);
+        plen = 0u;
+        squeezing = true;
+        pos = 0u;
+    } else if (pos == DUPLEX_RATE) {
+        duplex_call(0u);
+        pos = 0u;
+    }
+    uint64_t w = st[pos];
+    pos += 1u;
+    return w;
+}
+
+void main() {
+    bool given = (pc.flags & 2u) != 0u;
+    [[unroll]] for (uint i = 0u; i < 25u; ++i) st[i] = dx[i];
+    [[unroll]] for (uint i = 0u; i < 16u; ++i) pend[i] = dx[25u + i];
+    plen = uint(dx[41]);
+    squeezing = dx[42] != 0ul;
+    pos = uint(dx[43]);
+
+    uint per_round = (pc.n_msg + 1u) * BX_LU;
+    uint at = pc.round * per_round;
+    for (uint e = 0u; e < pc.n_msg; ++e) {
+        uint off = pc.msg_off + e * pc.msg_stride;
+        for (uint c = 0u; c < BX_LU; ++c) {
+            uint64_t v = packUint2x32(uvec2(aux[off + 2u * c], aux[off + 2u * c + 1u]));
+            log_words[at + e * BX_LU + c] = v;
+            if ((pc.flags & 1u) != 0u) {
+                v ^= pads[(pc.round * pc.n_msg + e) * BX_LU + c];
+            }
+            if (!given) {
+                absorb(v);
+            }
+        }
+    }
+    for (uint c = 0u; c < BX_LU; ++c) {
+        uint64_t r = given ? pads[pc.round * BX_LU + c] : draw();
+        uvec2 h = unpackUint2x32(r);
+        aux[pc.r_off + 2u * c] = h.x;
+        aux[pc.r_off + 2u * c + 1u] = h.y;
+        log_words[at + pc.n_msg * BX_LU + c] = r;
+    }
+    for (uint i = 0u; i < pc.zero_len; ++i) {
+        aux[pc.zero_off + i] = 0u;
+    }
+
+    if (given) {
+        return;
+    }
+    [[unroll]] for (uint i = 0u; i < 25u; ++i) dx[i] = st[i];
+    [[unroll]] for (uint i = 0u; i < 16u; ++i) dx[25u + i] = pend[i];
+    dx[41] = uint64_t(plen);
+    dx[42] = squeezing ? 1ul : 0ul;
+    dx[43] = uint64_t(pos);
+}

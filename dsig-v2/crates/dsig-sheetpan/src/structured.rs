@@ -2749,7 +2749,8 @@ impl CoProver for StructuredLinkCo {
             }
         }
 
-        let (_, value) = dsig_slab::quad::c02_rounds_on_words(w_word, &table.words[..num_words], &eq6, |msg| {
+        let start = dsig_slab::quad::RoundStart::of(t);
+        let (_, value) = dsig_slab::quad::c02_rounds_on_words(w_word, &table.words[..num_words], &eq6, start, |msg| {
             t.absorb_ext(LABEL_SL_ROUND, &msg);
             let r = t.challenge_ext();
             _claim = quad_next_claim(_claim, msg, r);

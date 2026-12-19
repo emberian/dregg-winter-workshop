@@ -1229,6 +1229,37 @@ impl<'a> ArxCo<'a> {
             .collect()
     }
 
+    /// The words of this coprocessor's segments its prover reads on the host inside a GPU scope,
+    /// `(first word, words)`: a part's segments when its operand rows stay there
+    /// ([`Self::skip_region`]), a sub-slot segment whose fold stays there
+    /// ([`Self::fold_instances`]), and a segment `read_elsewhere` names (another reader on the
+    /// host). The device reads the rest from the resident table.
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn host_segment_words(&self, layout: &Layout, read_elsewhere: impl Fn(SegId) -> bool) -> Vec<(usize, usize)> {
+        let p = self.program;
+        let kp = 1usize << p.k_vars();
+        let (hv, (sa, sb)) = (p.half_vars(), p.sub);
+        let device_program = lanes::Rows::new(p).device_program(kp, crate::gpu::dsig_vulkan::skip::ARX_OPERAND_SLOTS).is_some();
+        let folded_there = |part: &ArxPart, sv: usize| sv >= 6 && crate::gpu::fold_slots_on_device(1usize << (self.group_vars(part) + sv));
+        let words = |seg: SegId| {
+            let r = layout.word_range(seg);
+            (r.start, r.len())
+        };
+        let mut out = Vec::new();
+        for part in &self.parts {
+            let rows_there = device_program && crate::gpu::skip_rows_on_device(kp * (part.instances / p.per_word()));
+            if !rows_there || !folded_there(part, sa + hv) || read_elsewhere(part.seg) {
+                out.push(words(part.seg));
+            }
+            if let Some(seg_b) = part.seg_b
+                && (!rows_there || sb.is_some_and(|sb| !folded_there(part, sb + hv)) || read_elsewhere(seg_b))
+            {
+                out.push(words(seg_b));
+            }
+        }
+        out
+    }
+
     /// Write arbitrary slot words (inputs, advice, outputs per instance) into the table `words`.
     pub fn write_slots(&self, layout: &Layout, words: &mut [u64], slots: &[Vec<u64>]) {
         let w = self.program.width;
