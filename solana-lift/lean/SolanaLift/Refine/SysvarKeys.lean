@@ -139,7 +139,8 @@ theorem sysOk_svOnFrame {ks : List UInt32} {cfg : AgaveConfig} {sv : SysvarTable
     fun key id size n cost hty hm t hc' hcost hout hloc b hf hsz => ?_,
     fun hm t hc' hcost hout hdst buf o hres hov b hf => ?_, fun hm t hc' hcost => ?_,
     fun hm t hc' hcost hd seeds pid hr hsz => ?_,
-    fun hm t hc' hd seeds pid hr k hh hf hsz hcost ho hb hap => ?_⟩
+    fun hm t hc' hd seeds pid hr k hh hf hsz hcost ho hb hap => ?_,
+    fun hm t hc' hcost hrd => ?_, fun hm t hc' hmax hd D dOff hres hfits hcost hread => ?_⟩
   · rw [svOnFrame_ne (by decide) (by decide)]; exact h.memcpy hm t hc' hcost hpre
   · rw [svOnFrame_ne (by decide) (by decide)]; exact h.memmove hm t hc' hcost hpre
   · rw [svOnFrame_ne (by decide) (by decide)]; exact h.memset hm t hc' hcost hpre
@@ -159,6 +160,8 @@ theorem sysOk_svOnFrame {ks : List UInt32} {cfg : AgaveConfig} {sv : SysvarTable
   · rw [svOnFrame_ne (by decide) (by decide)]; exact h.stackHeight hm t hc' hcost
   · rw [svOnFrame_ne (by decide) (by decide)]; exact h.create hm t hc' hcost hd seeds pid hr hsz
   · rw [svOnFrame_ne (by decide) (by decide)]; exact h.find hm t hc' hd seeds pid hr k hh hf hsz hcost ho hb hap
+  · rw [svOnFrame_ne (by decide) (by decide)]; exact h.logPubkey hm t hc' hcost hrd
+  · rw [svOnFrame_ne (by decide) (by decide)]; exact h.logData hm t hc' hmax hd D dOff hres hfits hcost hread
 
 /-! ## Runs under a context invariant -/
 

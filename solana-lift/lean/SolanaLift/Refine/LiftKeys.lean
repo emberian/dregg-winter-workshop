@@ -5,8 +5,9 @@ import SolanaLift.Refine.PdaKeys
 
 `liftHandler c` is trjitt's built-in handler under `c` on the keys whose runtime bodies are proved
 to match (`liftKeys`): the memory and log keys, the three sysvar getters, the two derivations and
-`sol_get_stack_height`, with `sol_memcmp_`'s result, the typed getters' destinations and the derivations' seed descriptors
-on the stack or the heap (`cmpOnFrame`, `svOnFrame`, `pdaOnFrame`).
+`sol_get_stack_height`, with `sol_memcmp_`'s result and the typed getters' destinations on the stack or the heap and the
+derivations' seed descriptors on the stack, the heap or the read-only image (`cmpOnFrame`,
+`svOnFrame`, `descsOnFrame`).
 
 * `sysOk_lift`: the symbolic executor's assumption holds of `liftHandler` on every key it has a
   rule for among `liftSymKeys`.
@@ -78,14 +79,14 @@ def liftSymKeys : List UInt32 :=
     SYS_SOL_CREATE_PROGRAM_ADDRESS, SYS_SOL_TRY_FIND_PROGRAM_ADDRESS, SYS_SOL_GET_STACK_HEIGHT]
 
 /-- trjitt's built-in handler under `c` on `liftKeys`, `sol_memcmp_`'s result, the typed getters'
-    destinations and the derivations' seed descriptors on the stack or the heap. -/
+    destinations on the stack or the heap, and the derivations' seed descriptors on the stack, the heap or the read-only image. -/
 def liftHandler (c : SyscallCfg) : SyscallHandler :=
-  restrict liftKeys (cmpOnFrame c.vm (svOnFrame c.vm (pdaOnFrame c.vm (solanaBuiltinSyscallHandler c))))
+  restrict liftKeys (cmpOnFrame c.vm (svOnFrame c.vm (descsOnFrame c.vm (solanaBuiltinSyscallHandler c))))
 
 /-- The symbolic executor's assumption holds of `liftHandler` on every key it has a rule for. -/
 theorem sysOk_lift (c : SyscallCfg) (hal : c.checkAligned = true) :
     Decompile.Sym.SysOkOn liftSymKeys c.vm c.sysvars c.stackHeight c.crypto (liftHandler c) :=
-  sysOk_restrict (sysOk_cmpOnFrame (sysOk_svOnFrame (sysOk_pdaOnFrame
+  sysOk_restrict (sysOk_cmpOnFrame (sysOk_svOnFrame (sysOk_descsOnFrame
     (Decompile.Sym.sys_ok_builtin_on _ c hal)))) (by
     intro k hk
     simp only [liftSymKeys, List.mem_cons, List.not_mem_nil, or_false] at hk
@@ -104,63 +105,64 @@ theorem keyRel_lift {p : Svm.Program} {c : SyscallCfg} (hcr : CfgRel c.vm p) (ha
   by_cases hsh : k = SYS_SOL_GET_STACK_HEIGHT
   · subst hsh
     exact keyRelOn_cmpOnFrame (by decide) (keyRelOn_svOnFrame (by decide) (by decide)
-      (keyRelOn_congr (fun t => (pdaOnFrame_ne (by decide) (by decide) t).symm)
+      (keyRelOn_congr (fun t => (descsOnFrame_ne (by decide) (by decide) (by decide) t).symm)
         ((stackHeight_keyRel f invoke).mono (fun _ _ h => h.height))))
   refine KeyRelOn.mono (P := fun _ env => SysvarCtx c env) (fun _ _ h => h.sysvars) ?_
-  have hpda : ∀ k, k ≠ SYS_SOL_CREATE_PROGRAM_ADDRESS → k ≠ SYS_SOL_TRY_FIND_PROGRAM_ADDRESS → ∀ t,
+  have hpda : ∀ k, k ≠ SYS_SOL_CREATE_PROGRAM_ADDRESS → k ≠ SYS_SOL_TRY_FIND_PROGRAM_ADDRESS →
+      k ≠ SYS_SOL_LOG_DATA → ∀ t,
       svOnFrame c.vm (solanaBuiltinSyscallHandler c) k t =
-        svOnFrame c.vm (pdaOnFrame c.vm (solanaBuiltinSyscallHandler c)) k t := by
-    intro k h3 h4 t
-    simp only [svOnFrame, pdaOnFrame_ne h3 h4]
+        svOnFrame c.vm (descsOnFrame c.vm (solanaBuiltinSyscallHandler c)) k t := by
+    intro k h3 h4 h5 t
+    simp only [svOnFrame, descsOnFrame_ne h3 h4 h5]
   have hsv : ∀ k, k ≠ SYS_SOL_GET_CLOCK_SYSVAR → k ≠ SYS_SOL_GET_RENT_SYSVAR →
-      k ≠ SYS_SOL_CREATE_PROGRAM_ADDRESS → k ≠ SYS_SOL_TRY_FIND_PROGRAM_ADDRESS → ∀ t,
+      k ≠ SYS_SOL_CREATE_PROGRAM_ADDRESS → k ≠ SYS_SOL_TRY_FIND_PROGRAM_ADDRESS → k ≠ SYS_SOL_LOG_DATA → ∀ t,
       cmpOnFrame c.vm (solanaBuiltinSyscallHandler c) k t =
-        cmpOnFrame c.vm (svOnFrame c.vm (pdaOnFrame c.vm (solanaBuiltinSyscallHandler c))) k t := by
-    intro k h1 h2 h3 h4 t
+        cmpOnFrame c.vm (svOnFrame c.vm (descsOnFrame c.vm (solanaBuiltinSyscallHandler c))) k t := by
+    intro k h1 h2 h3 h4 h5 t
     unfold cmpOnFrame
-    rw [svOnFrame_ne h1 h2, pdaOnFrame_ne h3 h4]
+    rw [svOnFrame_ne h1 h2, descsOnFrame_ne h3 h4 h5]
   have hm : ∀ k, k ≠ SYS_SOL_GET_CLOCK_SYSVAR → k ≠ SYS_SOL_GET_RENT_SYSVAR →
-      k ≠ SYS_SOL_CREATE_PROGRAM_ADDRESS → k ≠ SYS_SOL_TRY_FIND_PROGRAM_ADDRESS →
+      k ≠ SYS_SOL_CREATE_PROGRAM_ADDRESS → k ≠ SYS_SOL_TRY_FIND_PROGRAM_ADDRESS → k ≠ SYS_SOL_LOG_DATA →
       KeyRel p Eq k (cmpOnFrame c.vm (solanaBuiltinSyscallHandler c)) (Svm.syscallHandler f p.memCfg invoke) →
       KeyRelOn (fun _ env => SysvarCtx c env) p Eq k
-        (cmpOnFrame c.vm (svOnFrame c.vm (pdaOnFrame c.vm (solanaBuiltinSyscallHandler c))))
+        (cmpOnFrame c.vm (svOnFrame c.vm (descsOnFrame c.vm (solanaBuiltinSyscallHandler c))))
         (Svm.syscallHandler f p.memCfg invoke) :=
-    fun k h1 h2 h3 h4 hr => keyRelOn_congr (hsv k h1 h2 h3 h4) (KeyRel.on hr _)
+    fun k h1 h2 h3 h4 h5 hr => keyRelOn_congr (hsv k h1 h2 h3 h4 h5) (KeyRel.on hr _)
   have hs : ∀ k, k ≠ SYS_SOL_MEMCMP → k ≠ SYS_SOL_CREATE_PROGRAM_ADDRESS →
-      k ≠ SYS_SOL_TRY_FIND_PROGRAM_ADDRESS →
+      k ≠ SYS_SOL_TRY_FIND_PROGRAM_ADDRESS → k ≠ SYS_SOL_LOG_DATA →
       KeyRelOn (fun _ env => SysvarCtx c env) p Eq k (svOnFrame c.vm (solanaBuiltinSyscallHandler c))
         (Svm.syscallHandler f p.memCfg invoke) →
       KeyRelOn (fun _ env => SysvarCtx c env) p Eq k
-        (cmpOnFrame c.vm (svOnFrame c.vm (pdaOnFrame c.vm (solanaBuiltinSyscallHandler c))))
+        (cmpOnFrame c.vm (svOnFrame c.vm (descsOnFrame c.vm (solanaBuiltinSyscallHandler c))))
         (Svm.syscallHandler f p.memCfg invoke) :=
-    fun k h0 h3 h4 hr => keyRelOn_cmpOnFrame h0 (keyRelOn_congr (hpda k h3 h4) hr)
+    fun k h0 h3 h4 h5 hr => keyRelOn_cmpOnFrame h0 (keyRelOn_congr (hpda k h3 h4 h5) hr)
   have hd : ∀ k, k ≠ SYS_SOL_MEMCMP → k ≠ SYS_SOL_GET_CLOCK_SYSVAR → k ≠ SYS_SOL_GET_RENT_SYSVAR →
-      KeyRel p Eq k (pdaOnFrame c.vm (solanaBuiltinSyscallHandler c)) (Svm.syscallHandler f p.memCfg invoke) →
+      KeyRel p Eq k (descsOnFrame c.vm (solanaBuiltinSyscallHandler c)) (Svm.syscallHandler f p.memCfg invoke) →
       KeyRelOn (fun _ env => SysvarCtx c env) p Eq k
-        (cmpOnFrame c.vm (svOnFrame c.vm (pdaOnFrame c.vm (solanaBuiltinSyscallHandler c))))
+        (cmpOnFrame c.vm (svOnFrame c.vm (descsOnFrame c.vm (solanaBuiltinSyscallHandler c))))
         (Svm.syscallHandler f p.memCfg invoke) :=
     fun k h0 h1 h2 hr => keyRelOn_cmpOnFrame h0 (keyRelOn_svOnFrame h1 h2 (KeyRel.on hr _))
   simp only [liftKeys, memLogKeys, List.cons_append, List.nil_append, List.mem_cons, List.not_mem_nil,
     or_false] at hk
   rcases hk with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
-  · exact hm _ (by decide) (by decide) (by decide) (by decide)
+  · exact hm _ (by decide) (by decide) (by decide) (by decide) (by decide)
       (keyRel_cmpOnFrame (by decide) (memcpy_keyRel hcr f invoke))
-  · exact hm _ (by decide) (by decide) (by decide) (by decide)
+  · exact hm _ (by decide) (by decide) (by decide) (by decide) (by decide)
       (keyRel_cmpOnFrame (by decide) (log_keyRel hcr f invoke))
-  · exact hm _ (by decide) (by decide) (by decide) (by decide)
+  · exact hm _ (by decide) (by decide) (by decide) (by decide) (by decide)
       (keyRel_cmpOnFrame (by decide) (memmove_keyRel hcr f invoke))
-  · exact hm _ (by decide) (by decide) (by decide) (by decide)
+  · exact hm _ (by decide) (by decide) (by decide) (by decide) (by decide)
       (keyRel_cmpOnFrame (by decide) (memset_keyRel hcr f invoke))
-  · exact hm _ (by decide) (by decide) (by decide) (by decide) (memcmp_keyRel hcr hal f invoke)
-  · exact hm _ (by decide) (by decide) (by decide) (by decide)
+  · exact hm _ (by decide) (by decide) (by decide) (by decide) (by decide) (memcmp_keyRel hcr hal f invoke)
+  · exact hm _ (by decide) (by decide) (by decide) (by decide) (by decide)
       (keyRel_cmpOnFrame (by decide) (log64_keyRel f invoke))
-  · exact hm _ (by decide) (by decide) (by decide) (by decide)
+  · exact hm _ (by decide) (by decide) (by decide) (by decide) (by decide)
       (keyRel_cmpOnFrame (by decide) (logComputeUnits_keyRel f invoke))
-  · exact hm _ (by decide) (by decide) (by decide) (by decide)
+  · exact hm _ (by decide) (by decide) (by decide) (by decide) (by decide)
       (keyRel_cmpOnFrame (by decide) (logPubkey_keyRel hcr f invoke))
-  · exact hs _ (by decide) (by decide) (by decide) (clock_keyRel hcr f invoke)
-  · exact hs _ (by decide) (by decide) (by decide) (rent_keyRel hcr f invoke)
-  · exact hs _ (by decide) (by decide) (by decide) (getSysvar_keyRel hcr f hf invoke)
+  · exact hs _ (by decide) (by decide) (by decide) (by decide) (clock_keyRel hcr f invoke)
+  · exact hs _ (by decide) (by decide) (by decide) (by decide) (rent_keyRel hcr f invoke)
+  · exact hs _ (by decide) (by decide) (by decide) (by decide) (getSysvar_keyRel hcr f hf invoke)
   · exact hd _ (by decide) (by decide) (by decide) (create_keyRel hcr hal hcy f invoke)
   · exact hd _ (by decide) (by decide) (by decide) (find_keyRel hcr hal hcy f invoke)
   · exact absurd rfl hsh
