@@ -132,7 +132,7 @@ def kfBlock : HostedCircuit := ⟨kfCircuit, rfl⟩
 /-- **The hosted permutation computes `Keccak-f[1600]`.** A satisfying assignment of `kfCircuit`
 holds at words `600 .. 625` the 24-round permutation of words `0 .. 25`. -/
 theorem kfBlock_sound (w : Nat → BitVec 64) (h : kfCircuit.Sat w) :
-    ∀ i, i < 25 → w (600 + i) = PanZk.Keccak.Keccak256Slab.keccakF w i := by
+    ∀ i, i < 25 → w (600 + i) = Dsig.Compiler.SlabKeccak.keccakF w i := by
   have hp : PanZk.Keccak.Keccak256Slab.PermOk w 0 := fun r hr =>
     (PanZk.Zkvm.WordCompile.slabRowToWord_sat_iff r w).mp (h.1 _ (List.mem_map.mpr ⟨r, hr, rfl⟩))
   intro i hi

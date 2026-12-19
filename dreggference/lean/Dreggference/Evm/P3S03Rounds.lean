@@ -27,7 +27,7 @@ open Dsig.Piop Dsig.Piop.Twist CommRingOps LawfulCommRing
 open Dsig.Compiler.SlabCircuit Dsig.Compiler.SlabKeccak
 open Dreggference.Evm.P3S03Graph
 open Dreggference.Evm.P3S03Program (rowAt rowAt_round ports)
-open PanZk.Keccak.Keccak256Slab (rcF)
+open Dsig.Compiler.SlabKeccak (rcF)
 
 /-- The cells of S03's rounds: cell, successor cell and round constant. -/
 def s03Cells : List (Nat × Nat × BitVec 64) :=

@@ -517,8 +517,8 @@ theorem mapM_readOf {q r : Nat} (hq : q < 2) :
       cases rotation t.2 <;> simp
     rw [e]
 
-theorem rc_ok : ∀ r, r < 24 → PanZk.Keccak.Keccak256Slab.rcF r ≠ 0#64 ∧
-    PanZk.Keccak.Keccak256Slab.rcF r ≠ BitVec.allOnes 64 := by
+theorem rc_ok : ∀ r, r < 24 → Dsig.Compiler.SlabKeccak.rcF r ≠ 0#64 ∧
+    Dsig.Compiler.SlabKeccak.rcF r ≠ BitVec.allOnes 64 := by
   decide
 
 theorem litOf_ones (p r : Nat) : litOf p r (0#64 ^^^ BitVec.allOnes 64) = some .ones := by
@@ -535,7 +535,7 @@ theorem litOf_c {q r j : Nat} (_hq : q < 2) (hr : r < 24) :
   rw [BitVec.zero_xor, BitVec.zero_xor]
   by_cases e : j = 0
   · rw [ite_eq_left e, ite_eq_left e]
-    have hs : rcAt (22 + q) r = PanZk.Keccak.Keccak256Slab.rcF r := by
+    have hs : rcAt (22 + q) r = Dsig.Compiler.SlabKeccak.rcF r := by
       unfold rcAt short
       rw [show (18 ≤ 22 + q && 22 + q < 22) = false by simp]
       simp

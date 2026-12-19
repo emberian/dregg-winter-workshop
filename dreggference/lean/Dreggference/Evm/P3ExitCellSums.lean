@@ -30,7 +30,7 @@ open Dreggference.Evm.P3ExitTape (exitCells)
 open Dreggference.Evm.P3GateField (F)
 open Dreggference.Evm.P3PolyNorm (Px px_eq two_F)
 open Dreggference.Evm.P3ExitBlocksRun (rw mB portsW hi2 portsN sameR nextR extraN)
-open PanZk.Keccak.Keccak256Slab (rcF)
+open Dsig.Compiler.SlabKeccak (rcF)
 set_option autoImplicit false
 
 /-! ## The cells, by block -/

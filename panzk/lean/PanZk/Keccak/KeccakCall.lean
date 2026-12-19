@@ -7,7 +7,7 @@ import Dsig.Compiler.SlabPiece
 # `Keccak-f[1600]` as a declared coprocessor, and its 600-row slot as a gadget
 
 `keccakFCo` is the coprocessor a circuit calls for a full Keccak permutation: 25 input words,
-25 output words, `out = keccakF in` (`Keccak256Slab.keccakF`, which `keccakFArray_bridge`
+25 output words, `out = keccakF in` (`Dsig.Compiler.SlabKeccak.keccakF`, which `keccakFArray_bridge`
 identifies with the FIPS 202 reference). `dsig_slab::slab_circuit` runs the tag
 `keccak-f1600` with `KeccakInPlaceCo` (`Variant::Keccak24`) on the circuit's own words: the
 Keccak-GKR reads the 25 input and 25 output words where they are and commits nothing between
@@ -29,9 +29,6 @@ open Dsig.Compiler.SlabCircuit Dsig.Compiler.SlabCall Dsig.Compiler.SlabKeccak
 open PanZk.Keccak.Keccak256Slab
 
 set_option autoImplicit false
-
-/-! `keccakFCo` itself is `Dsig.Compiler.SlabCallKeccak`'s; this name stands for it. -/
-export Dsig.Compiler.SlabCall (keccakFCo)
 
 /-- The slot of `emitKeccakF`: state `n` of the permutation at words `25 n ..< 25 n + 25`. -/
 def keccakFSlot : Slot where

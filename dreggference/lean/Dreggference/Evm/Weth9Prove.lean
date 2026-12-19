@@ -498,7 +498,7 @@ theorem transferFromAllowanceRevert_proved {pubIo : List (BitVec 64)} {w : Nat â
 
 /-! ## The transfer circuit with its Keccak permutations as calls -/
 
-/-- `transferCircuit` with each of its two Keccak-f slots a call of `KeccakCall.keccakFCo`
+/-- `transferCircuit` with each of its two Keccak-f slots a call of `Dsig.Compiler.SlabCall.keccakFCo`
 (`KeccakCall.liftKeccak`). This is the circuit the prover runs. -/
 def transferCalls : Option Dsig.Compiler.SlabCall.Circuit := PanZk.Keccak.KeccakCall.liftKeccak transferCircuit
 

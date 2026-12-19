@@ -35,11 +35,6 @@ set_option autoImplicit false
 
 /-! ## 1. `Keccak-f[1600]` -/
 
-/-! `Keccak-f[1600]` itself is `Dsig.Compiler.SlabKeccak`'s (`rcF`, `keccakFRounds`, `keccakF`), so
-that `Dsig.Verifier.SlbcCheckCSound` can state what the compiled check decides of a `keccak-f1600`
-call; these names stand for it. -/
-export Dsig.Compiler.SlabKeccak (rcF keccakFRounds keccakF keccakFRounds_succ keccakFRounds_congr)
-
 /-- 600 chi rows: the 24 rounds of `Keccak-f[1600]` over the 25 states at `base ..< base + 625`. -/
 def emitKeccakF (base : Nat) : List SlabAndRow :=
   (List.range 24).flatMap fun k => roundRows (base + 25 * k) (rcF k)

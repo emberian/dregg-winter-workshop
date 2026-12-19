@@ -878,7 +878,7 @@ def blockKey (P : BlockPlan) : Option SlabKey.Key :=
 open Dsig.Compiler Dsig.Compiler.SlabCall PanZk.Keccak.KeccakCall in
 /-- **The block circuit as a recomputed key** (`SlabKey.Canon`): for every plan, a proof under
 `blockKey P` establishes `blockSpec P`. Who discharges `hR`: the node, whose prover for the name
-`keccak-f1600` enforces the Keccak-f permutation (`KeccakCall.keccakFCo.Rel`). -/
+`keccak-f1600` enforces the Keccak-f permutation (`Dsig.Compiler.SlabCall.keccakFCo.Rel`). -/
 def blockCanon (R : SlabKey.Rels)
     (hR : ∀ i o, R keccakFCo.tag keccakFCo.params i o ↔ keccakFCo.Rel i o) : SlabKey.Canon R BlockPlan where
   spec := blockSpec
@@ -989,7 +989,7 @@ def emitMerged (outDir name : String) (c : SlabCircuit) (inputWords : Nat) :
     ExceptT String IO (Dsig.Compiler.SlabCall.Cost × Dsig.Compiler.SlabCall.Cost × Dsig.Compiler.SlabCall.Cost) := do
   let some (c1, keep) := PanZk.Keccak.KeccakCall.liftKeccakWith c
     | throw s!"{name}: the Keccak lift refused the circuit"
-  let fn : String → List UInt8 → Bool := fun tag _ => tag == PanZk.Keccak.KeccakCall.keccakFCo.tag
+  let fn : String → List UInt8 → Bool := fun tag _ => tag == Dsig.Compiler.SlabCall.keccakFCo.tag
   let merged := Dsig.Compiler.SlabMerge.mergeCircuit fn c1
   let cm := merged.circuit
   let sim := merged.sim

@@ -18,7 +18,7 @@ open scoped Dreggference.Evm.P3OrdinaryTape
 open Dreggference.Evm.P3WideLine
 open Dreggference.Evm.P3PolyNorm
 open Dreggference.Evm.P3GateField (F)
-open PanZk.Keccak.Keccak256Slab (rcF)
+open Dsig.Compiler.SlabKeccak (rcF)
 set_option autoImplicit false
 
 /-! ## The block's parts -/

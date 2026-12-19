@@ -246,7 +246,7 @@ template's glue rows), and one Keccak-f call family per permutation of each temp
 its instances. -/
 def stateOf (B : BlockS) (L : List Entry) : Dsig.Compiler.SlabCall.Circuit :=
   { base := { SlabM.build (stateM B L) with blocks := L.map Entry.block }
-    calls := [⟨PanZk.Keccak.KeccakCall.keccakFCo, L.flatMap Entry.fams⟩] }
+    calls := [⟨Dsig.Compiler.SlabCall.keccakFCo, L.flatMap Entry.fams⟩] }
 
 def stateCircuit (B : BlockS) : Dsig.Compiler.SlabCall.Circuit := stateOf B B.lanes
 

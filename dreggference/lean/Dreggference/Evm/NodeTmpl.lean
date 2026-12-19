@@ -54,7 +54,8 @@ open Dreggference.Evm.TrieKey Dreggference.Evm.TrieAcct Dreggference.Evm.StateHo
 open Dreggference.Evm.TrieOpen Dreggference.Evm.BlockLeaf
 open Dsig.Compiler.SlabCircuit Dsig.Compiler.SlabGadgets Dsig.Compiler.SlabDsl
 open Dsig.Compiler.SlabKeccak
-open PanZk.Keccak.KeccakCall (keccakFCo keccakFSlot gadget)
+open PanZk.Keccak.KeccakCall (keccakFSlot gadget)
+open Dsig.Compiler.SlabCall (keccakFCo)
 open PanZk.Keccak.Keccak256Slab (emitKeccakF k256Blocks)
 open Dsig.Compiler
 set_option autoImplicit false

@@ -30,7 +30,7 @@ namespace Dreggference.Evm.KeccakBridge
 open Jaune Jaune.Keccak.FIPS
 open Dsig.Compiler.SlabKeccak (keccakRoundBV keccakRoundBV_bit stateBits)
 open Dsig.Emit.MlDsa (kn piSrc rhoSrc parB dB thB eB roundB keccakRC keccakRho)
-open PanZk.Keccak.Keccak256Slab (keccakF keccakFRounds keccakFRounds_succ)
+open Dsig.Compiler.SlabKeccak (keccakF keccakFRounds keccakFRounds_succ)
 
 set_option autoImplicit false
 
@@ -156,16 +156,15 @@ theorem rounds_ofLimbs (s : Nat → BitVec 64) :
 /-- **The circuit's `Keccak-f[1600]` is FIPS 202's `Keccak-p[1600, 24]`** on the state string
 of its 25 limbs. -/
 theorem keccakF_ofLimbs (s : Nat → BitVec 64) :
-    ofLimbs (PanZk.Keccak.Keccak256Slab.keccakF s) = keccakP 24 (ofLimbs s) := by
-  rw [PanZk.Keccak.Keccak256Slab.keccakF, rounds_ofLimbs s 24 (Nat.le_refl _), keccakP,
+    ofLimbs (Dsig.Compiler.SlabKeccak.keccakF s) = keccakP 24 (ofLimbs s) := by
+  rw [Dsig.Compiler.SlabKeccak.keccakF, rounds_ofLimbs s 24 (Nat.le_refl _), keccakP,
     List.range_eq_range']
   rfl
 
 /-! ## Padding -/
 
 open Dsig.Compiler.SlabKeccak (le8 byteOf byteOf_bit limbOfBytes limbOfBytes_bit blockBit byteAt)
-open PanZk.Keccak.Keccak256Slab (padAt k256Pad k256Last k256Blocks absorbLimbs spongeState
-  keccak256Words)
+open PanZk.Keccak.Keccak256Slab (padAt k256Pad k256Last k256Blocks absorbLimbs spongeState keccak256Words)
 
 /-- The bit string FIPS 202 absorbs for Keccak-256 of `msg`: `h2b(msg) ‖ pad10*1`. -/
 def paddedBits (msg : List UInt8) : List Bool := h2b msg ++ pad101 1088 (8 * msg.length)

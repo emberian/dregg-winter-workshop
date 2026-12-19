@@ -8,7 +8,7 @@ import PanZk.Keccak.KeccakCall
 `TrieCircuit.updateCircuit` and `acctCircuit` hash every opened node with
 `TrieKeccak.keccakLayW`, which writes each Keccak-f permutation as a 625-word slot of 600 rows.
 `updateCalls U` and `acctCalls U` are the same circuits after `KeccakCall.liftKeccak`: each slot
-is one call of `KeccakCall.keccakFCo` on its 25 input and 25 output words, and the 575 interior
+is one call of `Dsig.Compiler.SlabCall.keccakFCo` on its 25 input and 25 output words, and the 575 interior
 words are gone from the witness. Nothing in `TrieCircuit` changes: the theorems below are its
 theorems, carried by `KeccakCall.liftKeccak_carries`.
 

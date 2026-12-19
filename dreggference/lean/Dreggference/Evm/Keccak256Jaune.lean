@@ -18,7 +18,7 @@ Jaune's): the two Lean sponges agree lane by lane.
 * `lane_keccakRound` / `lane_keccakF1600`: a round of `Dsig.Emit.keccakRound` on a
   `KeccakState` is `SlabKeccak.keccakRoundBV` on its lanes (both are `roundB` bit by bit,
   `CallTree.ksBit_keccakRound`, `SlabKeccak.keccakRoundBV_bit`), so `keccakF1600` is
-  `Keccak256Slab.keccakF` on the lanes.
+  `Dsig.Compiler.SlabKeccak.keccakF` on the lanes.
 * `agree_stAt`: the byte sponge's state before block `k` (`OpeningExtractHonest.stAt`) has the
   lanes of `Keccak256Slab.spongeState (k256Pad msg) k`; `agree_inAt_last`: the last call's input
   (the last bytes, `0x01`, `0x80` at byte 135) has the lanes of the last `absorbLimbs`.
@@ -30,8 +30,8 @@ namespace Dreggference.Evm.Keccak256Jaune
 open Dsig.Emit Dsig.Emit.Duplex
 open Dsig.Compiler.SlabKeccak (keccakRoundBV keccakRoundBV_bit keccakRoundBV_congr stateBits
   limbOfBytes limbOfBytes_bit blockBit byteOf byteOf_bit le8)
-open PanZk.Keccak.Keccak256Slab (keccakF keccakFRounds keccakFRounds_succ keccakFRounds_congr
-  spongeState absorbLimbs k256Pad k256Blocks k256Last keccak256Words rcF)
+open PanZk.Keccak.Keccak256Slab (spongeState absorbLimbs k256Pad k256Blocks k256Last keccak256Words)
+open Dsig.Compiler.SlabKeccak (keccakF keccakFRounds keccakFRounds_succ keccakFRounds_congr rcF)
 open Dsig.Emit.MlDsa (keccakRC kn)
 
 set_option autoImplicit false
