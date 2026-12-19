@@ -541,7 +541,9 @@ partial def linkedAcc (frames : Array FrameRec) (keys : Std.HashMap Nat KeyRes) 
     | .done _ => []
     | .run cr' => ((pickKid frames keys feats fr child cr').bind fun kf => linkedAcc frames keys feats kf cr').getD []
   let wd := wordsRun sub env p.path (strip cr.state) {}
-  let env := { env with gas := gasWordsRun sub env p.path (strip cr.state) {} }
+  -- the gas words' cold bits are the run's; children settle as Jaune runs them (`realSub`), which the
+  -- linked results equal wherever `wordsRun`'s do
+  let env := { env with gas := gasWordsRun realSub env p.path (strip cr.state) {} }
   return p.path.acc subAcc sub wd env (origOf env.ctx cr.state) (gaugeOf env.ctx (strip cr.state)) (strip cr.state)
 
 /-- The first touch whose warmth the warm replay does not see, named with its nesting depth. -/
