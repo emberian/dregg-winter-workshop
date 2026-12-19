@@ -724,7 +724,7 @@ theorem tri_fold0K {β : Type} (E : Env) (tws : Subspaces) (st : SemVmQueryPhase
       ∀ t < fib.length, E.x (syms.getD t 0) = ofLimb0 (GF2_64.ofNat (E.w (fib.getD t 0)).toNat)
     let R2 : Nat → Nat → Prop := fun n e => R1 n e ∧ ∀ y ∈ syms, y < e
     have hR2 : Mono R2 := fun n e n' e' hn he ⟨h1, h2⟩ => ⟨hR1 n e n' e' hn he h1, fun y hy => by have := h2 y hy; omega⟩
-    let S := fib.map fun w => ofLimb0 (GF2_64.ofNat (E.w w).toNat)
+    let S : List BinExt320 := fib.map fun w => ofLimb0 (GF2_64.ofNat (E.w w).toNat)
     have hfold : CH → SY → Tri E (fun n e => R2 n e ∧ q < n ∧
         (∀ l < st.k, (chs.getD l (0, 0)).1 < e ∧ (chs.getD l (0, 0)).2 < e) ∧ ∀ y ∈ syms, y < e)
         (SemVmQueryPhase.foldSP tws st.step st.k st.h q chs syms)
