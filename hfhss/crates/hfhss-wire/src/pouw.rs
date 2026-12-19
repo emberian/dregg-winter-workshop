@@ -1326,8 +1326,13 @@ pub mod cbor {
         UnsupportedMajorType(u8),
         InvalidUtf8,
         UnsortedOrDuplicateMapKeys,
+        NestingTooDeep,
         SchemaMismatch(&'static str),
     }
+
+    /// Deepest array or map nesting `decode_deterministic` accepts. The proof
+    /// schema nests two levels; the limit keeps hostile input off the stack.
+    pub const MAX_NESTING_DEPTH: usize = 64;
 
     fn write_type_val(out: &mut Vec<u8>, major: u8, val: u64) {
         let hi = major << 5;
@@ -1392,9 +1397,11 @@ pub mod cbor {
         Ok(())
     }
 
+    /// Decodes one deterministic CBOR item. Arrays and maps nested deeper than
+    /// [`MAX_NESTING_DEPTH`] are refused with [`CborError::NestingTooDeep`].
     pub fn decode_deterministic(src: &[u8]) -> Result<CborVal, CborError> {
         let mut pos = 0usize;
-        let v = decode_item(src, &mut pos)?;
+        let v = decode_item(src, &mut pos, 0)?;
         if pos != src.len() {
             return Err(CborError::TrailingBytes);
         }
@@ -1449,8 +1456,11 @@ pub mod cbor {
         Ok((major, val))
     }
 
-    fn decode_item(src: &[u8], pos: &mut usize) -> Result<CborVal, CborError> {
+    fn decode_item(src: &[u8], pos: &mut usize, depth: usize) -> Result<CborVal, CborError> {
         let (major, val) = read_head(src, pos)?;
+        if matches!(major, 4 | 5) && depth >= MAX_NESTING_DEPTH {
+            return Err(CborError::NestingTooDeep);
+        }
         match major {
             0 => Ok(CborVal::Uint(val)),
             2 => {
@@ -1473,7 +1483,7 @@ pub mod cbor {
             4 => {
                 let mut items = Vec::with_capacity((val as usize).min(4096));
                 for _ in 0..val {
-                    items.push(decode_item(src, pos)?);
+                    items.push(decode_item(src, pos, depth + 1)?);
                 }
                 Ok(CborVal::Array(items))
             }
@@ -1482,7 +1492,7 @@ pub mod cbor {
                 let mut prev_key_bytes: Option<&[u8]> = None;
                 for _ in 0..val {
                     let k_start = *pos;
-                    let k = decode_item(src, pos)?;
+                    let k = decode_item(src, pos, depth + 1)?;
                     let k_bytes = &src[k_start..*pos];
                     if let Some(prev) = prev_key_bytes {
                         if prev >= k_bytes {
@@ -1490,7 +1500,7 @@ pub mod cbor {
                         }
                     }
                     prev_key_bytes = Some(k_bytes);
-                    let v = decode_item(src, pos)?;
+                    let v = decode_item(src, pos, depth + 1)?;
                     entries.push((k, v));
                 }
                 Ok(CborVal::Map(entries))
