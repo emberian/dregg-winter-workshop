@@ -214,6 +214,17 @@ fn print_split<S: dsig_sidecar::Scalar>(
         gkr + 2 * bf.fold_sumcheck.len() + 1 + rounds_sc + bf.final_poly.len() + bf.opened_fibers.len() + bf.opened_r.len() + rounds_open,
         bf.opened_salts.len(),
     );
+    // The shape `Dsig.Sidecar.VerifierArith.circuit` is emitted for: rounds a phase and whether the
+    // last round is cubic, layer by layer; the opening's `fold0` rounds, later rounds, final length.
+    let layers: Vec<String> =
+        proof.gkr.layers.iter().map(|l| format!("{}{}", l.phase1.deg2_rounds.len(), if l.phase1.last_cubic.is_some() { "c" } else { "" })).collect();
+    println!(
+        "split {label} n={n} | arith shape | layers {} | fold0 {} | rounds {} | final {}",
+        layers.join(","),
+        bf.fold_sumcheck.len(),
+        bf.rounds.iter().map(|r| r.sumcheck.len()).sum::<usize>(),
+        bf.final_poly.len(),
+    );
 }
 
 /// The batch rate a measurement proves at: `SIDECAR_RATE` (`4`, `8` or `16`), or the off-chain rate
