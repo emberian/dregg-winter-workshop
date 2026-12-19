@@ -663,9 +663,11 @@ impl AdjacentLinkCo {
         if ok { Ok(()) } else { Err(AdjacentLinkError::Segment) }
     }
 
-    /// For hosts and ports the caller's transcript has already bound (a statement that names the
-    /// whole program by one digest and carries the trace's shape): `bind` absorbs its label and
-    /// no description.
+    /// For hosts, ports and public tables the caller's transcript has already bound (a statement
+    /// that names the whole program by one digest, the rows of every public table among its
+    /// constants, and carries the trace's shape): `bind` absorbs its label and no description.
+    /// Without this, `bind` absorbs the description of every host, its ports and, for a public
+    /// table, every row, before any challenge is drawn.
     pub fn bound(mut self) -> Self {
         self.described = false;
         self
@@ -758,6 +760,11 @@ impl AdjacentLinkCo {
             for p in &h.ports {
                 desc.push(p.en_word as u64);
                 desc.extend(p.val_words.iter().map(|&w| w as u64));
+            }
+            // A public table's rows are the verifier's input (it computes `N~(rho)` from them):
+            // `rows.len()` rows of `record.len()` words each, both above.
+            if let RecordSource::Public(tbl) = &h.source {
+                desc.extend(tbl.rows.iter().flatten());
             }
         }
         t.absorb_words(LABEL, &desc);
@@ -2240,5 +2247,28 @@ mod tests {
             assert!(group_run(&layout2, &lie, &co2, true).is_err(), "{target:?}: a lie");
             assert_eq!(hidden_run(&layout2, &lie, &co2).unwrap_err(), "prove: Masks", "{target:?}");
         }
+    }
+
+    /// A described link binds its public tables' rows before any challenge: two links that
+    /// differ in one word of one row draw different challenges. A bound link absorbs none (its
+    /// caller's statement names them).
+    #[test]
+    fn a_described_link_binds_its_public_rows() {
+        let layout = Layout::new(&[("host", 3 + 9)]).unwrap();
+        let co = |word: u64, bound: bool| {
+            let tbl = PublicTable { lane_vars: 3, rows: vec![vec![1, 2, word]] };
+            let port = LinkPort { en_word: 3, addr_word: None, val_words: vec![3, 5, 6] };
+            let source = RecordSource::Public(std::sync::Arc::new(tbl));
+            let h = AdjacentHost { seg: SegId(0), lane_vars: 3, stride_vars: 9, target: StaticTarget::Shift(0), source, record: vec![0, 1, 2], ports: vec![port], chain: false };
+            let co = AdjacentLinkCo::new(&layout, vec![h]).unwrap();
+            if bound { co.bound() } else { co }
+        };
+        let tau_b = |co: &AdjacentLinkCo| {
+            let mut t = BinTranscript::new(b"bind");
+            co.bind(&layout, &mut PublicHeader::new(&mut t)).unwrap().1.tau_b
+        };
+        assert_ne!(tau_b(&co(7, false)), tau_b(&co(8, false)));
+        assert_eq!(tau_b(&co(7, false)), tau_b(&co(7, false)));
+        assert_eq!(tau_b(&co(7, true)), tau_b(&co(8, true)));
     }
 }
