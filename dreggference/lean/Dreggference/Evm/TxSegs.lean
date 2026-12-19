@@ -119,6 +119,11 @@ def solveAll (inst : Array (Nat × TKey × SegPlan × List (BitVec 64))) (circ :
         pure L
     low := low.insert key L
     let (ok, why, wit) := solveKey L pubV
+    -- a template whose lowering emitted `failRow` has no witness: say what it did not lower
+    let why := if !ok && L.circ.andRows.contains failRow then
+      let P := p.spec
+      s!"a row no witness satisfies (failRow); operations not lowered: \
+        {(sharedCost (P.defs.map Prod.snd ++ P.conds.map Prod.fst ++ P.outs ++ P.fins ++ P.bases)).missing}" else why
     out := out.push { key, stage, ok, why, pub := pubV, wit := if keep then wit else #[] }
   return (out, tmpl)
 
