@@ -10,7 +10,7 @@ defaultTargets = ["SailBridge"]
 [[lean_lib]]
 name = "RvLiftIsa"
 srcDir = "../lean"
-globs = ["RvLift.Isa.Machine", "RvLift.Isa.Instr", "RvLift.Isa.Decode", "RvLift.Isa.Exec"]
+globs = ["RvLift.Isa.Machine", "RvLift.Isa.Instr", "RvLift.Isa.Decode", "RvLift.Isa.Sem", "RvLift.Isa.Exec"]
 
 [[lean_lib]]
 name = "SailBridge"

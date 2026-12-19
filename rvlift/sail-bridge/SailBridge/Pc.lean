@@ -71,7 +71,7 @@ theorem auipc_agrees (σ : SState) (s : State) (h : Agrees σ s) (hpc : PcAgrees
     (imm : BitVec 20) :
     RetiresPc (execute_UTYPE imm (.Regidx (rbits rd)) .AUIPC) σ (exec (.utype .auipc rd imm) s) :=
   retiresPc_of_retires ⟨_, execute_AUIPC_eq σ s h hpc rd imm, retire_agrees h rd _ _ rfl⟩ hpc
-    (by simp [exec, State.setReg, State.nextPc]; split <;> rfl)
+    (by simp [exec, sem, Sem.run, Sem.apply, State.setReg, State.nextPc]; split <;> rfl)
 
 theorem access_aligned {t : BitVec 64} (ht : aligned4 t = true) :
     Sail.BitVec.access t 0 = 0#1 ∧ Sail.BitVec.access t 1 = 0#1 := by
@@ -127,8 +127,11 @@ theorem jal_agrees (σ : SState) (s : State) (h : Agrees σ s) (hpc : PcAgrees �
     RetiresPc (execute_JAL imm (.Regidx (rbits rd))) σ (exec (.jal rd imm) s) := by
   have hj := jump_to_eq σ (s.pc + imm.signExtend 64) hz ht
   refine ⟨jumpState σ rd (s.pc + 4) (s.pc + imm.signExtend 64), ?_,
-    jumpState_agrees h rd _ _ _ (by simp only [exec, ht, ite_true]; rfl)
-      (by simp only [exec, ht, ite_true]; rfl)⟩
+    jumpState_agrees h rd _ _ _
+      (by simp only [exec, sem, Sem.run, Sem.jumpTo, Sem.apply, Term.eval_pcPlus, ht, ite_true]
+          rfl)
+      (by simp only [exec, sem, Sem.run, Sem.jumpTo, Sem.apply, Term.eval_pcPlus, ht, ite_true]
+          rfl)⟩
   simp only [execute_JAL, get_next_pc, readReg_eq hpc.2, readReg_eq hpc.1, bind, EStateM.bind,
     pure, EStateM.pure, sign_extend, Sail.BitVec.signExtend, hj, RETIRE_SUCCESS, wX_bits_eq]
   rfl
@@ -150,8 +153,11 @@ theorem jalr_agrees (σ : SState) (s : State) (h : Agrees σ s) (hpc : PcAgrees 
     RetiresPc (execute_JALR imm (.Regidx (rbits rs1)) (.Regidx (rbits rd))) σ (exec (.jalr rd rs1 imm) s) := by
   have hj := jump_to_eq σ ((s.reg rs1 + imm.signExtend 64) &&& ~~~1) hz ht
   refine ⟨jumpState σ rd (s.pc + 4) ((s.reg rs1 + imm.signExtend 64) &&& ~~~1), ?_,
-    jumpState_agrees h rd _ _ _ (by simp only [exec, ht, ite_true]; rfl)
-      (by simp only [exec, ht, ite_true]; rfl)⟩
+    jumpState_agrees h rd _ _ _
+      (by simp only [exec, sem, Sem.run, Sem.jumpTo, Sem.apply, Term.eval, Term.eval_pcPlus,
+        Term.eval_addr, Op2.eval, ROp.eval, ht, ite_true]; rfl)
+      (by simp only [exec, sem, Sem.run, Sem.jumpTo, Sem.apply, Term.eval, Term.eval_pcPlus,
+        Term.eval_addr, Op2.eval, ROp.eval, ht, ite_true]; rfl)⟩
   simp only [execute_JALR, update_elp_state_eq σ hl, get_next_pc, readReg_eq hpc.2,
     rX_bits_eq σ s h, bind, EStateM.bind, pure, EStateM.pure, sign_extend, Sail.BitVec.signExtend,
     update_zero, hj, RETIRE_SUCCESS, wX_bits_eq]
@@ -174,15 +180,19 @@ theorem branch_agrees (σ : SState) (s : State) (h : Agrees σ s) (hpc : PcAgree
         simp [execute_BTYPE, sailBOp, rX_bits_eq σ s h, bind, EStateM.bind, pure, EStateM.pure,
           readReg_eq hpc.1, sign_extend, Sail.BitVec.signExtend, hj, zopz0zI_s, zopz0zKzJ_s,
           zopz0zI_u, zopz0zKzJ_u, BitVec.toNatInt, hcond]
-    · simp only [exec, jumpTo, hcond, ht hcond, ite_true]
+    · simp only [exec, sem, Sem.run, Sem.jumpTo, Sem.apply, Term.eval, Term.eval_pcPlus, hcond,
+        ht hcond, ite_true]
       exact agrees_insert_other h nextPC_ne_xreg _
-    · simp only [exec, jumpTo, hcond, ht hcond, ite_true, State.setPc]; simp
+    · simp only [exec, sem, Sem.run, Sem.jumpTo, Sem.apply, Term.eval, Term.eval_pcPlus, hcond,
+        ht hcond, ite_true, State.setPc]; simp
   · refine ⟨σ, ?_, ?_, ?_, rfl⟩
     · cases op <;> simp [BOp.cond, BitVec.slt, BitVec.ult] at hcond <;>
         simp [execute_BTYPE, sailBOp, rX_bits_eq σ s h, bind, EStateM.bind, pure, EStateM.pure,
           zopz0zI_s, zopz0zKzJ_s, zopz0zI_u, zopz0zKzJ_u, BitVec.toNatInt, hcond]
       all_goals (rw [if_neg (by omega)]; rfl)
-    · simp only [exec, hcond, Bool.false_eq_true, ite_false]; exact h
-    · simp only [exec, hcond, Bool.false_eq_true, ite_false, State.nextPc]; exact hpc.2
+    · simp only [exec, sem, Sem.run, Sem.apply, Term.eval, hcond, Bool.false_eq_true, ite_false]
+      exact h
+    · simp only [exec, sem, Sem.run, Sem.apply, Term.eval, hcond, Bool.false_eq_true, ite_false,
+        State.nextPc]; exact hpc.2
 
 end RvLift.SailBridge

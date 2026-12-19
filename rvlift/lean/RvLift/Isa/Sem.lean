@@ -1,5 +1,4 @@
-import RvLift.Isa.Exec
-import Dsig.Tactics.StdAxioms
+import RvLift.Isa.Instr
 
 /-!
 # One instruction's meaning as data
@@ -14,8 +13,40 @@ semantics' own function (`ROp.eval`, `IOp.eval`, `SOp.eval`, `SOp.evalW`, `RWOp.
 `addiwEval`, `MOp.eval`, `MWOp.eval`, `LOp.load`, `BOp.cond`), so the table has one entry per
 constructor of `Instr` (`utype` splits on `lui`/`auipc` inside its entry).
 
-`Sem.run` is the concrete interpreter of the datum, and `sem_run` is the bridge: for every
-instruction and every state, `(sem i).run s = exec i s`. Every arm holds by `rfl` after `cases`.
+`Sem.run` is the interpreter of the datum, and the machine's step is defined by it:
+`RvLift.Isa.exec i s := (sem i).run s`. So the table is the only statement of what an
+instruction does, as the manual describes it:
+
+* A taken jump or branch whose target is not a multiple of 4 stops the machine
+  (`Fault.jumpMisaligned`) before any write: the EF standard maps the
+  instruction-address-misaligned exception to abnormal termination. As in the manual, a
+  misaligned JAL/JALR does not write `rd`.
+* EBREAK stops the machine.
+* FENCE does nothing but advance the pc (one hart, no caches).
+* ECALL is the environment port `ecallExec` (below).
+
+## The ECALL interface
+
+The call number is `a7` (`x17`), the arguments `a0 a1 a2` (`x10 x11 x12`), with Linux's
+RISC-V numbering so that the EF standard's C interface (`read_input`, `write_output`,
+termination by exit code) maps onto calls a libc already makes. ZisK also halts with
+`a7 = 93`; SP1 and RISC Zero select calls through `t0`.
+
+* `a7 = 93`, exit: halt with exit code `a0` (0 is success, anything else is abnormal
+  termination with that code).
+* `a7 = 64`, write: with `a0 = 1`, append the `a2` bytes at `a1` to the public output.
+  Repeated writes concatenate (EF `write_output`). No register changes: a guest may keep
+  `a0 = 1` live across the call (as the census guests' `asm!` declares).
+* `a7 = 63`, read: with `a0 = 0`, copy the next `min a2 r` bytes of the private input
+  (`r` bytes remain) to memory at `a1` and set `a0` to that count; reading at the end
+  of the input copies nothing and returns 0. EF `read_input` is a guest runtime that
+  reads the whole input once into a buffer.
+* `a7 = 0x100`: a marker that guests use to delimit measured regions; it does nothing.
+* Any other `a7`, or another file descriptor, stops the machine (`Fault.ecall`).
+
+Every call but exit advances the pc by 4. Exit leaves the pc at the ECALL.
+
+## Reads and writes
 
 From the datum, as functions of it: the registers a meaning reads (`Sem.readRegs`, in the order
 the lifter forces them), whether it reads the pc, the loads it makes (`Term.loads`), the register
@@ -30,6 +61,43 @@ continuation, an environment port) is what a second machine instantiates.
 -/
 
 namespace RvLift.Isa
+
+/-- A 4-byte aligned address (IALIGN = 32). -/
+def aligned4 (a : Word) : Bool := a.extractLsb' 0 2 == 0
+
+namespace ABI
+def regA0 : Reg := 10
+def regA1 : Reg := 11
+def regA2 : Reg := 12
+def regA7 : Reg := 17
+def callExit : Word := 93
+def callWrite : Word := 64
+def callRead : Word := 63
+def callMarker : Word := 0x100
+/-- The initial stack pointer: guests whose `_start` does not set `sp` find it here. -/
+def initialSp : Word := 0x7ff00000
+end ABI
+
+open ABI in
+/-- The ECALL interface (module doc). -/
+def ecallExec (s : State) : State :=
+  let a7 := s.reg regA7
+  let a0 := s.reg regA0
+  let a1 := s.reg regA1
+  let a2 := s.reg regA2
+  if a7 = callExit then { s with status := .halted a0 }
+  else if a7 = callWrite then
+    if a0 = 1 then
+      { s with output := s.output ++ s.mem.readBytes a1 a2.toNat }.nextPc
+    else s.stop (.ecall s.pc a7 a0)
+  else if a7 = callRead then
+    if a0 = 0 then
+      let bytes := s.input.take a2.toNat
+      ({ s with mem := s.mem.writeBytes a1 bytes, input := s.input.drop a2.toNat }.setReg
+        regA0 (BitVec.ofNat 64 bytes.length)).nextPc
+    else s.stop (.ecall s.pc a7 a0)
+  else if a7 = callMarker then s.nextPc
+  else s.stop (.ecall s.pc a7 a0)
 
 /-- The bytes a store of this width writes. -/
 def SWidth.bytes : SWidth → Nat
@@ -132,6 +200,11 @@ def Term.pcPlus (c : Word) : Term := .bin (.r .add) .pc (.imm c)
 /-- `rs1 + sext(imm)`: an I-type or S-type address. -/
 def Term.addr (rs1 : Reg) (imm : BitVec 12) : Term := .un (.i .addi imm) (.reg rs1)
 
+theorem Term.eval_pcPlus (s : State) (c : Word) : (Term.pcPlus c).eval s = s.pc + c := rfl
+
+theorem Term.eval_addr (s : State) (rs1 : Reg) (imm : BitVec 12) :
+    (Term.addr rs1 imm).eval s = s.reg rs1 + imm.signExtend 64 := rfl
+
 /-- **The table**: one entry per constructor of `Instr`. -/
 def sem : Instr → Sem
   | .rtype op rd rs1 rs2 => { write := some (rd, .bin (.r op) (.reg rs1) (.reg rs2)) }
@@ -154,12 +227,6 @@ def sem : Instr → Sem
   | .fence => {}
   | .ecall => { next := .ecall }
   | .ebreak => { next := .ebreak }
-
-/-- **The bridge**: the table's meaning of every instruction is `exec`'s. -/
-theorem sem_run (i : Instr) (s : State) : (sem i).run s = exec i s := by
-  cases i with
-  | utype op => cases op <;> rfl
-  | _ => rfl
 
 /-! ## Reads and writes, from the datum -/
 
@@ -348,7 +415,5 @@ theorem Sem.run_frame (m : Sem) (hn : m.next ≠ .ecall ∧ m.next ≠ .ebreak) 
     · exact hn' _ ⟨h1, h2, h3, h4⟩ _
   · exact absurd ‹m.next = .ecall› hn.1
   · exact absurd ‹m.next = .ebreak› hn.2
-
-#assert_std_axioms sem_run Term.eval_congr Sem.run_frame
 
 end RvLift.Isa

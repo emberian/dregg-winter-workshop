@@ -13,8 +13,8 @@ register, the memory (the region's stores over the entry memory) and the output 
 `lift_out` restates it for the words an `ArxCo` instance commits. One instruction is one proof for
 every instruction (`liftCore_ok`): `Term.sym_ok` by induction on the meaning's terms from the
 operators' laws (`Op1.sym_res`, `Op2.sym_res`) and the memory's (`bytesAt_ok`), `effects_ok` and
-`commit_ok` for the write and the store, `liftSem_ok` for the continuation, and the bridge
-`RvLift.Isa.sem_run` from the meaning's run to the machine's step. Loads read stores through
+`commit_ok` for the write and the store, and `liftSem_ok` for the continuation; the machine's step
+is the meaning's run by definition (`RvLift.Isa.exec`). Loads read stores through
 `RvLift.Arx.Mem` (`bytesAt_ok`); `write` calls append bytes (`outByte_ok`, `writeOut_ok`).
 
 Sums the lifter keeps lazily (`Sym.off`) are written into registers where an operation reads them
@@ -1107,8 +1107,8 @@ theorem liftSem_ok (hinp : inp = cfg.srcs.map (srcVal s0)) {σ σ' : St} {m : Se
 /-- **One instruction in the lifter** (`liftCore`, its meaning's `St.liftSem`): the invariant is
 kept, and at every machine state the old lifter state describes that fetches the instruction,
 with the new state's condition registers `1` and its read-only bytes the entry memory's, the
-new state describes the machine's next step. `liftSem_ok` through the bridge `sem_run`, and
-`liftEcall_ok` for the environment call. -/
+new state describes the machine's next step. `liftSem_ok` for the meaning's run, which is the
+step (`exec`), and `liftEcall_ok` for the environment call. -/
 theorem liftCore_ok (hinp : inp = cfg.srcs.map (srcVal s0)) {σ σ' : St} {i : Instr} {dirs dirs' : List Bool}
     (h : OkInv cfg inp σ) (hl : liftCore cfg σ i dirs = some (σ', dirs')) :
     OkInv cfg inp σ' ∧ σ.Le σ' ∧ σ'.pcs = σ.pcs ∧
@@ -1125,10 +1125,11 @@ theorem liftCore_ok (hinp : inp = cfg.srcs.map (srcVal s0)) {σ σ' : St} {i : I
       | _ => simp_all [sem]
     obtain ⟨k1, k2, k3, k4⟩ := liftSem_ok hinp hm h hl
     refine ⟨k1, k2, k3, fun s ha hf hc hr => ?_⟩
-    rw [step_of_fetched hf, ← sem_run]
+    rw [step_of_fetched hf, exec]
     exact k4 s ha hc hr
 
 #assert_std_axioms Op1.sym_res Op2.sym_res Term.sym_ok effects_ok commit_ok liftEcall_ok liftSem_ok liftCore_ok
+#assert_std_axioms Term.eval_congr Sem.run_frame
 
 end sem
 
