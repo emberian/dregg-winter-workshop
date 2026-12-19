@@ -109,10 +109,10 @@ theorem linear_binPcs_sound (p : BinPcsShape) {C : Type} (Cs : List C) (coef : C
     (finalEval : List E → List E → E)
     (wEval : C → List E → E → E → List E → E)
     (baseFoldAccepts : E → E → List (E × E) → List E → List Nat → Bool)
-    (merkleCollision : Prop) (members : C → List E → List BinPcsMember)
+    (merkleCollision : Prop) (members : C → List E → List (BinPcsMember bin320))
     (hmem : ∀ g ρ, (members g ρ).map BinPcsMember.wTable = tables)
     (hhonest : ∀ g ρ, ∀ m ∈ members g ρ, m.Honest p [(ρ, e g ρ)] finalEval (wEval g ρ))
-    (hbf : ∀ g ρ η α, CWYZ26_AffineBaseFoldSound p (baseFoldAccepts η α)
+    (hbf : ∀ g ρ η α, CWYZ26_AffineBaseFoldSound bin320 p (baseFoldAccepts η α)
       ((members g ρ).map BinPcsMember.trueFinal) merkleCollision)
     (hnocoll : ¬ merkleCollision) :
     let S := BinExt320.elems
@@ -120,11 +120,11 @@ theorem linear_binPcs_sound (p : BinPcsShape) {C : Type} (Cs : List C) (coef : C
     let X := coinPairs Cs (tuples S n)
     let Y := coinPairs (coinPairs S S)
       (coinPairs (tuples (coinPairs S S) p.wordVars) (words p.numFibers p.queries))
-    let ε := binPcsSoundnessError p tables.length 1
+    let ε := binPcsSoundnessError 320 p tables.length 1
     let acc := (coinPairs X Y).filter fun xy =>
       accepts coef (claims.map Prod.fst) P e (fun g ρ => comb (coef g) (claims.map fun c => c.2 ρ))
           xy.1.1 xy.1.2 &&
-        binPcsVerifyAt p [(xy.1.2, e xy.1.1 xy.1.2)] (laneEvals xy.1.1 xy.1.2) (ringP xy.1.1 xy.1.2)
+        binPcsVerifyAt bin320 p [(xy.1.2, e xy.1.1 xy.1.2)] (laneEvals xy.1.1 xy.1.2) (ringP xy.1.1 xy.1.2)
           (finalOf xy.1.1 xy.1.2) finalEval (wEval xy.1.1 xy.1.2) baseFoldAccepts
           xy.2.1.1 xy.2.1.2 xy.2.2.1 xy.2.2.2
     acc.length * (ε.den * S.length)
@@ -144,7 +144,7 @@ theorem linear_binPcs_sound (p : BinPcsShape) {C : Type} (Cs : List C) (coef : C
   exact batch_then_open X Y tables
     (fun x => accepts coef (claims.map Prod.fst) P e (fun g ρ => comb (coef g) (claims.map fun c => c.2 ρ)) x.1 x.2)
     (fun t x => decide (mle x.2 (committedBitTable t) = e x.1 x.2))
-    (fun x c => binPcsVerifyAt p [(x.2, e x.1 x.2)] (laneEvals x.1 x.2) (ringP x.1 x.2)
+    (fun x c => binPcsVerifyAt bin320 p [(x.2, e x.1 x.2)] (laneEvals x.1 x.2) (ringP x.1 x.2)
       (finalOf x.1 x.2) finalEval (wEval x.1 x.2) baseFoldAccepts c.1.1 c.1.2 c.2.1 c.2.2)
     ε.num ε.den S.length ((B * S.length + Cs.length * (n * 2)) * S.length ^ n)
     (fun t ht => linear_batch_sound_evals Cs S BinExt320.nodup_elems n (committedBitTable t) claims
@@ -162,7 +162,7 @@ theorem linear_binPcs_sound (p : BinPcsShape) {C : Type} (Cs : List C) (coef : C
         have := hnone m.wTable ht
         rw [decide_eq_false_iff_not] at this
         exact this hh
-      have hop := binPcs_opening_sound p [(x.2, e x.1 x.2)] (fun cl hcl => by
+      have hop := binPcs_opening_sound bin320 p [(x.2, e x.1 x.2)] (fun cl hcl => by
           rw [List.mem_singleton.mp hcl]; exact hρlen)
         (laneEvals x.1 x.2) (ringP x.1 x.2) (finalOf x.1 x.2) finalEval (wEval x.1 x.2) baseFoldAccepts
         merkleCollision (members x.1 x.2) (hhonest x.1 x.2) (fun η α => hbf x.1 x.2 η α) hfalseM hnocoll
@@ -190,10 +190,10 @@ theorem linear_spine_binPcs_sound (p : BinPcsShape) {C : Type} (Cs : List C) (co
     (finalEval : List E → List E → E)
     (wEval : C → List E → E → E → List E → E)
     (baseFoldAccepts : E → E → List (E × E) → List E → List Nat → Bool)
-    (merkleCollision : Prop) (members : C → List E → List BinPcsMember)
+    (merkleCollision : Prop) (members : C → List E → List (BinPcsMember bin320))
     (hmem : ∀ g ρ, (members g ρ).map BinPcsMember.wTable = tables)
     (hhonest : ∀ g ρ, ∀ m ∈ members g ρ, m.Honest p [(ρ, e g ρ)] finalEval (wEval g ρ))
-    (hbf : ∀ g ρ η α, CWYZ26_AffineBaseFoldSound p (baseFoldAccepts η α)
+    (hbf : ∀ g ρ η α, CWYZ26_AffineBaseFoldSound bin320 p (baseFoldAccepts η α)
       ((members g ρ).map BinPcsMember.trueFinal) merkleCollision)
     (hnocoll : ¬ merkleCollision) :
     let S := BinExt320.elems
@@ -201,11 +201,11 @@ theorem linear_spine_binPcs_sound (p : BinPcsShape) {C : Type} (Cs : List C) (co
     let X := coinPairs Cs (tuples S n)
     let Y := coinPairs (coinPairs S S)
       (coinPairs (tuples (coinPairs S S) p.wordVars) (words p.numFibers p.queries))
-    let ε := binPcsSoundnessError p tables.length 1
+    let ε := binPcsSoundnessError 320 p tables.length 1
     let acc := (coinPairs X Y).filter fun xy =>
       accepts coef ((allLin cops).map Prod.fst) P e
           (fun g ρ => comb (coef g) ((allLin cops).map fun c => c.2 ρ)) xy.1.1 xy.1.2 &&
-        binPcsVerifyAt p [(xy.1.2, e xy.1.1 xy.1.2)] (laneEvals xy.1.1 xy.1.2) (ringP xy.1.1 xy.1.2)
+        binPcsVerifyAt bin320 p [(xy.1.2, e xy.1.1 xy.1.2)] (laneEvals xy.1.1 xy.1.2) (ringP xy.1.1 xy.1.2)
           (finalOf xy.1.1 xy.1.2) finalEval (wEval xy.1.1 xy.1.2) baseFoldAccepts
           xy.2.1.1 xy.2.1.2 xy.2.2.1 xy.2.2.2
     acc.length * (ε.den * S.length)

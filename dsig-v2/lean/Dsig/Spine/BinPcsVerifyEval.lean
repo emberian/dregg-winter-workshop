@@ -539,34 +539,34 @@ theorem mulG_eq (a : E) (s : G) : mulG a s = mul (ofLimb0 s) a := by
   funext c
   exact mul_comm c s
 
-theorem ofLimb0_mul (a b : G) : ofLimb0 (mul a b) = mul (ofLimb0 a) (ofLimb0 b) := by
+theorem ofLimb0_mul (a b : G) : (ofLimb0 (mul a b) : E) = mul (ofLimb0 a) (ofLimb0 b) := by
   apply K.ext
   rw [ofLimb0_mul_left]
   show [mul a b, zero, zero, zero, zero] = [mul a b, mul a zero, mul a zero, mul a zero, mul a zero]
   rw [mul_zero]
 
-theorem ofLimb0_add (a b : G) : ofLimb0 (add a b) = add (ofLimb0 a) (ofLimb0 b) := by
+theorem ofLimb0_add (a b : G) : (ofLimb0 (add a b) : E) = add (ofLimb0 a) (ofLimb0 b) := by
   apply K.ext
   show [add a b, zero, zero, zero, zero] = [add a b, add zero zero, add zero zero, add zero zero, add zero zero]
   rw [add_zero]
 
-theorem ofLimb0_one : ofLimb0 (one : G) = one := by decide
+theorem ofLimb0_one : (ofLimb0 (one : G) : E) = one := by decide
 
-theorem ofLimb0_ind (b : Bool) : ofLimb0 (ind b : G) = ind b := by
+theorem ofLimb0_ind (b : Bool) : (ofLimb0 (ind b : G) : E) = ind b := by
   cases b
   · rfl
   · exact ofLimb0_one
 
-theorem frob_ofLimb0 : ∀ (n : Nat) (g : G), sqIter (ofLimb0 g) n = ofLimb0 (sqIter g n)
+theorem frob_ofLimb0 : ∀ (n : Nat) (g : G), sqIter (ofLimb0 g : E) n = ofLimb0 (sqIter g n)
   | 0, _ => rfl
   | n + 1, g => by
-    show sqIter (mul (ofLimb0 g) (ofLimb0 g)) n = ofLimb0 (sqIter (mul g g) n)
+    show sqIter (mul (ofLimb0 g : E) (ofLimb0 g)) n = ofLimb0 (sqIter (mul g g) n)
     rw [← ofLimb0_mul, frob_ofLimb0 n (mul g g)]
 
-theorem ofLimb0_rsum (f : Nat → G) : ∀ n : Nat, ofLimb0 (rsum n f) = rsum n fun i => ofLimb0 (f i)
+theorem ofLimb0_rsum (f : Nat → G) : ∀ n : Nat, (ofLimb0 (rsum n f) : E) = rsum n fun i => ofLimb0 (f i)
   | 0 => rfl
   | n + 1 => by
-    show ofLimb0 (add (rsum n f) (f n)) = add (rsum n _) (ofLimb0 (f n))
+    show (ofLimb0 (add (rsum n f) (f n)) : E) = add (rsum n _) (ofLimb0 (f n))
     rw [ofLimb0_add, ofLimb0_rsum f n]
 
 /-! ### The trace of `GF(2^64)` and `dualBasis` -/

@@ -237,7 +237,7 @@ theorem eval_sumPoly (n : Nat) (a : E) : ∀ parts : List (Nat → E),
 /-- **The honest member of the word `w`** for the round operator `ty` and its high coefficient
 `tyH`, at `wv` word variables, `tf` fold rounds and `fv` final variables. -/
 def honestMember (ty : Nat → (Nat → E) → Nat → E) (tyH : Nat → (Nat → E) → E) (wv tf fv : Nat)
-    (claims : List (Claim E)) (w : Nat → GF2_64) : BinPcsMember :=
+    (claims : List (Claim E)) (w : Nat → GF2_64) : (BinPcsMember bin320) :=
   let P := fun pref => foldFrom ty tf 0 (coeffs0 wv w) pref
   let k := fun (pref : List (E × E)) => wv - (pref.length + 1)
   let F0 := fun (pref : List (E × E)) y => evalM (fun j => P pref (2 * j)) (cube (k pref) y)
@@ -420,7 +420,7 @@ def yHigh (wv : Nat) (lead : List GF2_64) (step : Nat) (p : Nat → E) : E :=
   mulG (p (2 * (2 ^ (wv - step - 1) - 1) + 1)) (yScale lead step (wv - step - 1))
 
 /-- **The member `pcs::open` folds**: every word's honest member with the deployed operator. -/
-def deployedMember (r : Row) (w : Nat → GF2_64) (claims : List (Claim E)) : BinPcsMember :=
+def deployedMember (r : Row) (w : Nat → GF2_64) (claims : List (Claim E)) : (BinPcsMember bin320) :=
   honestMember (yOp (leading r)) (yHigh (wordVars r) (leading r)) r.shape.wordVars r.shape.totalFolds
     r.finalVars claims w
 
@@ -431,7 +431,7 @@ def deployedFold (r : Row) (w : Nat → GF2_64) (rFold : List (E × E)) : List E
 
 /-- The members the verifier's own evaluations make honest: each word's member is `Honest` for
 `finalEvalOf` and `wEvalOf`, has the word as its table, and folds by `fold` (claim-independent). -/
-def HonestMembers (r : Row) (mem : (Nat → GF2_64) → List (Claim E) → BinPcsMember)
+def HonestMembers (r : Row) (mem : (Nat → GF2_64) → List (Claim E) → (BinPcsMember bin320))
     (fold : (Nat → GF2_64) → List (E × E) → List E) : Prop :=
   ∀ w claims, (∀ cl ∈ claims, cl.1.length = 6 + r.shape.wordVars) →
     (mem w claims).Honest r.shape claims (finalEvalOf r.finalVars) (wEvalOf claims) ∧

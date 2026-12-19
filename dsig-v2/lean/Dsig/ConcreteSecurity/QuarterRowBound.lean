@@ -53,7 +53,7 @@ def exceptions (p : Plan) : Frac :=
   Frac.ofDiv (height * (2 * p.multiplicity + 1)^3 * columns^2) (3 * p.degree)
 
 def foldError (p : Plan) : Frac := p.exceptions * Frac.twoNeg 320
-def checksError (p : Plan) : Frac := Frac.ofDiv (p.listBound * (2 + 319 + 2 * height)) binPcsFieldSize
+def checksError (p : Plan) : Frac := Frac.ofDiv (p.listBound * (2 + 319 + 2 * height)) (binPcsFieldSize 320)
 
 /-- Below threshold the agreement count is at most A−1. -/
 def sampling (p : Plan) : Frac := (Frac.ofDiv (p.threshold - 1) columns) ^ p.queries
@@ -98,7 +98,7 @@ end Plan
 def full : Plan := ⟨512 - 1, 12000, 14, 58⟩
 
 theorem parameters :
-    2^height = 32 ∧ columns = 2^18 ∧ binPcsFieldSize = 2^320 ∧
+    2^height = 32 ∧ columns = 2^18 ∧ (binPcsFieldSize 320) = 2^320 ∧
     full.valid ∧ full.listBound = 299 ∧ full.exceptions < 5466403516355 ∧ credit = 9 := by
   decide +kernel
 

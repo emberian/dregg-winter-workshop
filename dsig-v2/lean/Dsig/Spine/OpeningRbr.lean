@@ -129,7 +129,7 @@ def roundsOf (msgs : List Msg) (y : List (E × E)) : UniPoly E × UniPoly E :=
 `(η, α)`) and the sum-check rounds `rest`: live when `m0` passes the column checks and, for some
 member `m`, the sum-check run on `rest`'s messages and coins from the ring-switched claim ends at
 `m`'s true partial sum. -/
-def openState (folds : Nat) (claims : List (Claim E)) (members : List BinPcsMember) :
+def openState (folds : Nat) (claims : List (Claim E)) (members : List (BinPcsMember bin320)) :
     List (Msg × (E × E)) → Bool
   | [] => false
   | (m0, ηα) :: rest =>
@@ -161,7 +161,7 @@ def openErr (l K : Nat) (i : Nat) : Nat :=
 doomed prefix of at most `wordVars` rounds, whatever message the prover sends next, at most
 `openErr` coin pairs make `openState` live. -/
 theorem openState_flip (p : BinPcsShape) (claims : List (Claim E))
-    (hclLen : ∀ cl ∈ claims, cl.1.length = 6 + p.wordVars) (members : List BinPcsMember)
+    (hclLen : ∀ cl ∈ claims, cl.1.length = 6 + p.wordVars) (members : List (BinPcsMember bin320))
     (finalEval : List E → List E → E) (wEval : E → E → List E → E)
     (hhonest : ∀ m ∈ members, m.Honest p claims finalEval wEval)
     (hfalse : ∀ m ∈ members, ∃ cl ∈ claims, ¬ cl.Holds (committedBitTable m.wTable)) :
@@ -178,7 +178,7 @@ theorem openState_flip (p : BinPcsShape) (claims : List (Claim E))
             decide (sigOf claims.length msg.1 c.1 c.2 = m.Tsum c.1 c.2 [])).length * 1 ≤
             (claims.length - 1 + 319) * 2 ^ 320) := by
         intro m hm
-        obtain ⟨bad, hbad, hout⟩ := binPcs_ring_switch_bad p.wordVars m.wTable claims hclLen msg.1
+        obtain ⟨bad, hbad, hout⟩ := binPcs_ring_switch_bad bin320 p.wordVars m.wTable claims hclLen msg.1
           (fun η α => m.Tsum η α []) (hhonest m hm).1 hcols (hfalse m hm)
         rw [Nat.mul_one]
         refine Nat.le_trans (length_filter_mono _ _ _ fun c _ hc => ?_) hbad
@@ -263,7 +263,7 @@ functions of the coins before them) reaches a live `openState` after the ring sw
 `wordVars` sum-check rounds on at most `l (K - 1 + 319 + 2 wordVars) / 2^320` of the coin
 tuples. -/
 theorem openState_count (p : BinPcsShape) (claims : List (Claim E))
-    (hclLen : ∀ cl ∈ claims, cl.1.length = 6 + p.wordVars) (members : List BinPcsMember)
+    (hclLen : ∀ cl ∈ claims, cl.1.length = 6 + p.wordVars) (members : List (BinPcsMember bin320))
     (finalEval : List E → List E → E) (wEval : E → E → List E → E)
     (hhonest : ∀ m ∈ members, m.Honest p claims finalEval wEval)
     (hfalse : ∀ m ∈ members, ∃ cl ∈ claims, ¬ cl.Holds (committedBitTable m.wTable))

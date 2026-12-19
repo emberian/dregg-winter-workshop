@@ -137,7 +137,7 @@ theorem sumcheckC_model (hr : rowOk r = true) (hcl : claimsBad r claims = false)
       sigmaOf pf claims.length c.eta c.alpha := by
     rw [hsig, sigmaOf_eq]
     unfold sigma
-    have hcl : cl 320 (fun j => ofLimb0 (packedRow (fun u => tk2.s.getD (tk.s.length + u) zero) (0 + j))) =
+    have hcl : cl 320 (fun j => (ofLimb0 (packedRow (fun u => tk2.s.getD (tk.s.length + u) zero) (0 + j)) : E)) =
         cl 320 (fun k => ofLimb0 (packedRow (combinedProverLane claims.length (laneEvalsOf pf) c.eta) k)) := by
       apply congrArg (cl 320)
       funext j

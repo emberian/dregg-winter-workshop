@@ -109,7 +109,7 @@ def shortestFolds (ex : Expected) (wordVars rate finalVars stages : Nat) (exact 
 
 /-! ### The level at a known proximity analysis
 
-`Row.levelOk` runs the proximity analysis (`BinPcsPlan.proximityAt` at the target's field width)
+`Row.levelOk` runs the proximity analysis (`BinPcsShape.proximityAt` at the target's field width)
 twice each time it is asked, and the query search asks it at every count it tries.
 `levelOkAt r l mca` takes the analysis's list bound and MCA numerator at that width instead, and
 `levelOkAt_eq` shows it is `Row.levelOk` whenever they are the analysis's. -/
@@ -139,7 +139,7 @@ def levelOkAt (r : Row) (l mca : Nat) : Bool :=
 
 open Dsig.Spine in
 theorem rbrAt_eq {r : Row} {l mca : Nat}
-    (h : BinPcsPlan.proximityAt r.target.fieldBits r = some (l, mca)) :
+    (h : r.shape.proximityAt r.target.fieldBits = some (l, mca)) :
     rbrAt r l mca = r.rbr := by
   simp only [rbrAt, Row.rbr, BinPcsPlan.rbrAt, h, Option.getD_some]
 
@@ -150,7 +150,7 @@ theorem soundnessAt_rbr (r : Row) : soundnessAt r r.rbr = r.soundness := by
 /-- **`levelOkAt_eq`.** At the proximity analysis's list bound and MCA numerator, `levelOkAt` is
 `Row.levelOk`. -/
 theorem levelOkAt_eq {r : Row} {l mca : Nat}
-    (h : BinPcsPlan.proximityAt r.target.fieldBits r = some (l, mca)) :
+    (h : r.shape.proximityAt r.target.fieldBits = some (l, mca)) :
     levelOkAt r l mca = r.levelOk := by
   simp only [levelOkAt, Row.levelOk, rbrAt_eq h, soundnessAt_rbr]
 
@@ -161,7 +161,7 @@ def leastQueriesAt (r : Row) (l mca : Nat) : Option Nat :=
 
 /-- **`leastQueriesAt_eq`.** It is `leastQueries`: the query count is not an input of the analysis. -/
 theorem leastQueriesAt_eq {r : Row} {l mca : Nat}
-    (h : BinPcsPlan.proximityAt r.target.fieldBits r = some (l, mca)) :
+    (h : r.shape.proximityAt r.target.fieldBits = some (l, mca)) :
     leastQueriesAt r l mca = leastQueries r := by
   have hq : ∀ t, levelOkAt { r with queries := t } l mca = ({ r with queries := t } : Row).levelOk :=
     fun t => levelOkAt_eq h
@@ -207,7 +207,7 @@ def bestScheduleWith (wit : Array (Option Witness)) (n : Nat) (target : Target)
     let some wf := wit[final - 6]?.getD none | continue
     let total := w - final
     -- `[CWYZ26]` Theorem 4.10's numerator at the target's field width.
-    let some mca := Dsig.ConcreteSecurity.SolanaOpening.mcaSumAt target.fieldBits w rate final
+    let some mca := Dsig.ConcreteSecurity.BinPcsAffine.mcaSumAt target.fieldBits w rate final
       wf.agreement wf.mcaM wf.mcaD | continue
     let mut prevQ : Option Nat := none
     let mut prevEx : Option (Nat × Expected) := none

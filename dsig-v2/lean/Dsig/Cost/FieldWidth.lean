@@ -29,7 +29,7 @@ computed, not estimated.
 * `(b - 1) l` is the ring switch: the combined lanes' `b` bits as a polynomial of degree below `b`
   in `alpha` (`binPcs_ring_switch_sound`: at most `319` values of `alpha` at `b = 320`);
 * `2 l` the fold rounds' degree-2 sum-check (`affOk`);
-* `mca_b = SolanaOpening.mcaSumAt b`: `[CWYZ26]` Theorem 4.10's numerator `l_B q + D^2 + ...` at
+* `mca_b = BinPcsAffine.mcaSumAt b`: `[CWYZ26]` Theorem 4.10's numerator `l_B q + D^2 + ...` at
   every level with `q = 2^b` (its hypotheses do not involve `q`; `max(q, C(n, 2)) = q` needs
   `q >= 2^128`, true for every width here).
 
@@ -76,7 +76,7 @@ open Dsig.Spine (binPcsQueryTerm binPcsRbrErrorPow binPcsFieldSize classicalEnve
 
 /-! ## The opening's round-by-round error at width `b`
 
-`Dsig.ConcreteSecurity.BinPcsPlan.rbrAt` (with `proximityAt`), of which `Row.rbr` is the value at
+`Dsig.ConcreteSecurity.BinPcsPlan.rbrAt` (with `BinPcsShape.proximityAt`), of which `Row.rbr` is the value at
 the target's width. -/
 
 /-- The opening's round terms at `q = 2^b` from `(l, mca)`: the claim batch `l (K - 1)`, the ring
@@ -90,7 +90,7 @@ def termsAt (b : Nat) (lm : Nat × Nat) : List (String × Frac) :=
 /-- The largest of the round terms no query count lowers, by name (`none` when the analysis
 fails at the row's witness). -/
 def bindingTerm (b : Nat) (r : Row) : String :=
-  match proximityAt b r with
+  match r.shape.proximityAt b with
   | none => "no proximity witness"
   | some lm => ((termsAt b lm).foldl (fun (acc : String × Frac) x => if acc.2 < x.2 then x else acc)
       ("none", 0)).1
@@ -121,7 +121,7 @@ theorem levelOkAt_fieldBits (r : Row) : levelOkAt r.target.fieldBits r = r.level
 /-- **Below `rbrBits + 10` bits no query count meets the level.** The claim batch alone,
 `1023 l / 2^b`, exceeds `2^-rbrBits` when `2^b < 1023 · 2^rbrBits` and the analysis at `b` gives a
 list bound `l ≥ 1`. -/
-theorem rbrAt_gt_of_narrow (b : Nat) (r : Row) (l mca : Nat) (hp : proximityAt b r = some (l, mca))
+theorem rbrAt_gt_of_narrow (b : Nat) (r : Row) (l mca : Nat) (hp : r.shape.proximityAt b = some (l, mca))
     (hl : 1 ≤ l) (hb : 2 ^ b < 1023 * 2 ^ r.rbrBits) : ¬ rbrAt b r ≤ Frac.twoNeg r.rbrBits := by
   intro h
   unfold rbrAt at h
@@ -135,7 +135,7 @@ theorem rbrAt_gt_of_narrow (b : Nat) (r : Row) (l mca : Nat) (hp : proximityAt b
   omega
 
 theorem levelOkAt_false_of_narrow (b : Nat) (r : Row) (l mca : Nat)
-    (hp : proximityAt b r = some (l, mca)) (hl : 1 ≤ l) (hb : 2 ^ b < 1023 * 2 ^ r.rbrBits) :
+    (hp : r.shape.proximityAt b = some (l, mca)) (hl : 1 ≤ l) (hb : 2 ^ b < 1023 * 2 ^ r.rbrBits) :
     levelOkAt b r = false := by
   unfold levelOkAt
   simp only [Bool.and_eq_false_iff, decide_eq_false_iff_not]
@@ -143,7 +143,7 @@ theorem levelOkAt_false_of_narrow (b : Nat) (r : Row) (l mca : Nat)
 
 /-- **`Classical128` at `GF(2^192)`, `Qrom128` and `Qrom148` at `GF(2^256)`: no row, at any query
 count, grinding or schedule, meets the level** once its list holds a member. -/
-theorem narrow_fields_fail (r : Row) (b l mca : Nat) (hp : proximityAt b r = some (l, mca))
+theorem narrow_fields_fail (r : Row) (b l mca : Nat) (hp : r.shape.proximityAt b = some (l, mca))
     (hl : 1 ≤ l)
     (hw : (r.target = .classical128 ∧ b = 192) ∨ (r.target = .qrom128 ∧ b = 256) ∨
       (r.target = .qrom148 ∧ b = 256)) :

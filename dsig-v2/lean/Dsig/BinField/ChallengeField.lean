@@ -101,8 +101,10 @@ theorem order_pos : 0 < F.order := Dsig.Compiler.SlabSum.order_pos F.bits_pos
 end ChallengeField
 
 /-- **`GF(2^320) = GF2_64[Y]/(Y^5 + Y^2 + 1)`**, the strict tiers' field: `BinExt320` with the
-generator `1 + XY` (`Dsig.Spine.IntMulOrder.generator_hasOrder`). -/
-def bin320 : ChallengeField where
+generator `1 + XY` (`Dsig.Spine.IntMulOrder.generator_hasOrder`). Reducible, so that a statement
+over `F` read at `bin320` matches the existing `BinExt320` terms (`bin320.bits` is `320`,
+`bin320.E` is `BinExt320`) under the reducible transparency `rw` and `simp` use. -/
+abbrev bin320 : ChallengeField where
   m := mExt
   bits := 320
   bits_eq := rfl
@@ -111,8 +113,8 @@ def bin320 : ChallengeField where
   generator_hasOrder := Dsig.Spine.IntMulOrder.generator_hasOrder
 
 /-- **`GF(2^192) = GF2_64[Z]/(Z^3 + Z + 1)`**, Everyday80's field: `K192` with the generator
-`X^3 + Z` (`Dsig.Spine.IntMulOrder.F192.generator_hasOrder`). -/
-def bin192 : ChallengeField where
+`X^3 + Z` (`Dsig.Spine.IntMulOrder.F192.generator_hasOrder`). Reducible, as `bin320`. -/
+abbrev bin192 : ChallengeField where
   m := mK192
   bits := 192
   bits_eq := rfl

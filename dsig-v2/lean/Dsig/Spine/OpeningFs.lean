@@ -181,7 +181,7 @@ def pairCoins (tx : OpTx) : List (E × E) := (tx.drop 1).map (·.2.toPair)
 
 /-- After the ring switch and the sum-check rounds so far: the column checks pass and the
 sum-check's claim is some member's true partial sum. -/
-def liveSC (r : Row) (claims : List (Claim E)) (members : List BinPcsMember) (tx : OpTx) : Bool :=
+def liveSC (r : Row) (claims : List (Claim E)) (members : List (BinPcsMember bin320)) (tx : OpTx) : Bool :=
   let pf := mergedProof r tx
   let ηα := (coinAt tx 0).toPair
   colsOk claims pf && members.any fun m =>
@@ -191,7 +191,7 @@ def liveSC (r : Row) (claims : List (Claim E)) (members : List BinPcsMember) (tx
 /-- **The opening's state function.** False on the empty transcript and for claims the verifier
 refuses; through the sum-check rounds, `liveSC` or the fold rounds bad; at the end, the oracle
 verifier's accept. -/
-def openStateFs (r : Row) (claims : List (Claim E)) (members : List BinPcsMember)
+def openStateFs (r : Row) (claims : List (Claim E)) (members : List (BinPcsMember bin320))
     (bad : List (OpMsg × (E × E)) → Bool) (x0 : Nat → GF2_64) : OpTx → Bool
   | [] => false
   | tx@(_ :: _) => !claimsBad r claims &&
@@ -472,7 +472,7 @@ theorem foldPart_snd (r : Row) (pref : OpTx) :
 /-- One member's sum-check round: from a claim that is not the member's partial sum, at most
 `2 q` of the `q^2` coin pairs make the next claim the member's. -/
 theorem flip_member (r : Row) (claims : List (Claim E)) (fe : List E → List E → E)
-    (we : E → E → List E → E) (m : BinPcsMember) (hm : m.Honest r.shape claims fe we)
+    (we : E → E → List E → E) (m : (BinPcsMember bin320)) (hm : m.Honest r.shape claims fe we)
     (pref : OpTx) (h1 : 1 ≤ pref.length) (hj : pref.length - 1 < wordVars r) (msg : OpMsg)
     (hdead : claimGo (mergedProof r pref) (totalFolds r) 0
         (sigmaOf (mergedProof r pref) claims.length (coinAt pref 0).toPair.1 (coinAt pref 0).toPair.2)
@@ -509,7 +509,7 @@ theorem flip_member (r : Row) (claims : List (Claim E)) (fe : List E → List E 
   simp only [Nat.zero_add] at hx'
   exact decide_eq_true hx'
 
-theorem openStateFs_snoc (r : Row) (claims : List (Claim E)) (ms : List BinPcsMember)
+theorem openStateFs_snoc (r : Row) (claims : List (Claim E)) (ms : List (BinPcsMember bin320))
     (bad : List (OpMsg × (E × E)) → Bool) (x0 : Nat → GF2_64) (pref : OpTx) (e : OpMsg × OpCoin) :
     openStateFs r claims ms bad x0 (pref ++ [e]) = (!claimsBad r claims &&
       (if (pref ++ [e]).length ≤ 1 + wordVars r then
@@ -518,7 +518,7 @@ theorem openStateFs_snoc (r : Row) (claims : List (Claim E)) (ms : List BinPcsMe
   cases pref <;> rfl
 
 /-- The sum-check's live coins, every member at once. -/
-theorem live_count (r : Row) (claims : List (Claim E)) (members : List BinPcsMember)
+theorem live_count (r : Row) (claims : List (Claim E)) (members : List (BinPcsMember bin320))
     (hhon : ∀ m ∈ members, m.Honest r.shape claims (finalEvalOf r.finalVars) (wEvalOf claims))
     (pref : OpTx) (h1 : 1 ≤ pref.length) (hj : pref.length - 1 < wordVars r)
     (hlive : liveSC r claims members pref = false) (msg : OpMsg) :
@@ -539,7 +539,7 @@ theorem live_count (r : Row) (claims : List (Claim E)) (members : List BinPcsMem
   obtain ⟨hlanes, _⟩ := mergedProof_snoc_agree r pref (msg, OpCoin.pair (zero, zero)) h1 (by omega)
   have hSl : BinExt320.elems.length = 2 ^ 320 := BinExt320.length_elems
   -- The event, member by member.
-  let ev : BinPcsMember → E × E → Bool := fun m x =>
+  let ev : (BinPcsMember bin320) → E × E → Bool := fun m x =>
     decide (claimGo pf' (totalFolds r) 0 (sigmaOf pf' claims.length η α) (pairCoins pref ++ [x]) =
       m.Tsum η α (pairCoins pref ++ [x]))
   have hsub : ∀ x, liveSC r claims members (pref ++ [(msg, OpCoin.pair x)]) = true →
@@ -603,7 +603,7 @@ theorem coinAt_last (pref : OpTx) (e : OpMsg × OpCoin) : coinAt (pref ++ [e]) p
 fold rounds are not bad, the query coins `(w, qs)` the oracle verifier accepts number at most
 `2^(64 - powBits) (agreement / 2^20)^queries D^queries`, `D` the stage-`0` fibers. -/
 theorem query_count (r : Row) (hr : r.shapeOk = true) (N : Nat → Nat)
-    (mem : (Nat → GF2_64) → List (Claim E) → BinPcsMember)
+    (mem : (Nat → GF2_64) → List (Claim E) → (BinPcsMember bin320))
     (fold : (Nat → GF2_64) → List (E × E) → List E) (hmem : HonestMembers r mem fold)
     (x0 : Nat → GF2_64) (claims : List (Claim E)) (hcb : claimsBad r claims = false)
     (ws : List (Nat → GF2_64)) (bad : List (OpMsg × (E × E)) → Bool)
@@ -716,7 +716,7 @@ theorem query_count (r : Row) (hr : r.shapeOk = true) (N : Nat → Nat)
 which the state is false, whatever the next message, at most an `errOf r N i` fraction of round
 `i`'s coins makes it true. -/
 theorem openStateFs_flip (r : Row) (hr : r.shapeOk = true) (N : Nat → Nat)
-    (mem : (Nat → GF2_64) → List (Claim E) → BinPcsMember)
+    (mem : (Nat → GF2_64) → List (Claim E) → (BinPcsMember bin320))
     (fold : (Nat → GF2_64) → List (E × E) → List E) (hmem : HonestMembers r mem fold)
     (x0 : Nat → GF2_64) (claims : List (Claim E)) (hF : FalseFor r x0 claims)
     (ws : List (Nat → GF2_64)) (bad : List (OpMsg × (E × E)) → Bool)

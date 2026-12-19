@@ -3,11 +3,14 @@ import Dsig.Spine.Batch
 /-!
 # `Dsig.Spine.BinPcsBridge` — the round-by-round error of `BinPcs`, grinding, and the bridge to the verifier
 
-1. **The accounting's terms (`binPcsRbrErrorPow`, `binPcsSoundnessErrorPow`).** For a committed word
-   with `l` list members, `K` claims and `credit` grinding bits credited, the round-by-round error
-   `max(l (K - 1)/q, 319 l/q, 2 l/q, theta^t 2^-credit + mca/q^2)` (`accounting::rbr`) and the
-   interactive error `l (K - 1 + 319 + 2 w)/q + mca/q^2 + theta^t 2^-credit`
-   (`accounting::soundness_error`), `q = 2^320`, `theta = agreement / 2^20`.
+1. **The accounting's terms (`binPcsRbrErrorPow`, `binPcsSoundnessErrorPow`).** Over a challenge
+   field of `bits` bits, for a committed word with `l` list members, `K` claims and `credit`
+   grinding bits credited, the round-by-round error
+   `max(l (K - 1)/q, (bits - 1) l/q, 2 l/q, theta^t 2^-credit + mca_bits/q^2)` (`accounting::rbr`)
+   and the interactive error `l (K - 1 + (bits - 1) + 2 w)/q + mca_bits/q^2 + theta^t 2^-credit`
+   (`accounting::soundness_error`), `q = 2^bits`, `theta = agreement / 2^20`, `mca_bits` the folds'
+   MCA numerator at `q` (`BinPcsShape.mcaNumAt`): `bits = 320` for `GF(2^320)`, `192` for
+   `GF(2^192)`.
 2. **Bridge (`binPcsSoundnessErrorPow_le_rounds_mul_rbr`).** The interactive error is at most
    `3 + wordVars` times the round-by-round error: the batching round, the ring-switch round,
    `wordVars` sum-check rounds, and the query round, which carries the folds' MCA error.
@@ -15,7 +18,7 @@ import Dsig.Spine.Batch
    the interactive error by `2^-powBits` over the joint grinding words and verifier coins
    (`pow_pass_count`: exactly a `2^-b` fraction of words pass; `pow_query_product_count`: the PoW
    word and the coins are independent oracle outputs), so the accepting fraction is at most
-   `binPcsSoundnessErrorPow p credit l K` for any `credit ≤ powBits` (the QROM credits
+   `binPcsSoundnessErrorPow F.bits p credit l K` for any `credit ≤ powBits` (the QROM credits
    `⌊powBits / 2⌋`, Grover).
 4. **External "Prove-Your-Parent" PoW (`external_pow_zero_bits_replay`,
    `external_pow_fixed_rejects_zero_bits`, `external_pow_fixed_binds_header`).** If `ext` is
@@ -35,37 +38,38 @@ section Bridge
 set_option exponentiation.threshold 1024
 set_option maxRecDepth 200000
 
-/-- Per-round round-by-round error with the query round credited `credit` bits of grinding, for a
-committed word with `l` list members and `numClaims` claims (`accounting::rbr`):
-`max(l (K - 1)/q, 319 l/q, 2 l/q, theta^t 2^-credit + mca/q^2)`. -/
-def binPcsRbrErrorPow (p : BinPcsShape) (credit l numClaims : Nat) : Frac :=
-  let tBatch : Frac := ⟨l * (numClaims - 1), binPcsFieldSize, binPcsFieldSize_pos⟩
-  let tAlpha : Frac := ⟨319 * l, binPcsFieldSize, binPcsFieldSize_pos⟩
-  let tSc : Frac := ⟨2 * l, binPcsFieldSize, binPcsFieldSize_pos⟩
+/-- Per-round round-by-round error over a challenge field of `bits` bits with the query round
+credited `credit` bits of grinding, for a committed word with `l` list members and `numClaims`
+claims (`accounting::rbr`): `max(l (K - 1)/q, (bits - 1) l/q, 2 l/q, theta^t 2^-credit + mca_bits/q^2)`,
+`q = 2^bits`. -/
+def binPcsRbrErrorPow (bits : Nat) (p : BinPcsShape) (credit l numClaims : Nat) : Frac :=
+  let tBatch : Frac := ⟨l * (numClaims - 1), binPcsFieldSize bits, binPcsFieldSize_pos bits⟩
+  let tAlpha : Frac := ⟨(bits - 1) * l, binPcsFieldSize bits, binPcsFieldSize_pos bits⟩
+  let tSc : Frac := ⟨2 * l, binPcsFieldSize bits, binPcsFieldSize_pos bits⟩
   let tQueryMca : Frac := binPcsQueryTerm p * Frac.twoNeg credit +
-    ⟨p.mcaNum, 2 ^ 640, Nat.two_pow_pos 640⟩
+    ⟨p.mcaNumAt bits, 2 ^ (2 * bits), Nat.two_pow_pos (2 * bits)⟩
   Frac.max (Frac.max tBatch tAlpha) (Frac.max tSc tQueryMca)
 
-/-- The interactive error with `credit` bits of grinding (`accounting::soundness_error`):
-`l (K - 1 + 319 + 2 w)/q + mca/q^2 + theta^t 2^-credit`. -/
-def binPcsSoundnessErrorPow (p : BinPcsShape) (credit l numClaims : Nat) : Frac :=
-  ⟨l * (numClaims - 1 + 319 + 2 * p.wordVars), 2 ^ 320, Nat.two_pow_pos 320⟩ +
-    ⟨p.mcaNum, 2 ^ 640, Nat.two_pow_pos 640⟩ + binPcsQueryTerm p * Frac.twoNeg credit
+/-- The interactive error over a challenge field of `bits` bits with `credit` bits of grinding
+(`accounting::soundness_error`): `l (K - 1 + (bits - 1) + 2 w)/q + mca_bits/q^2 + theta^t 2^-credit`. -/
+def binPcsSoundnessErrorPow (bits : Nat) (p : BinPcsShape) (credit l numClaims : Nat) : Frac :=
+  ⟨l * (numClaims - 1 + (bits - 1) + 2 * p.wordVars), 2 ^ bits, Nat.two_pow_pos bits⟩ +
+    ⟨p.mcaNumAt bits, 2 ^ (2 * bits), Nat.two_pow_pos (2 * bits)⟩ + binPcsQueryTerm p * Frac.twoNeg credit
 
 private theorem frac_same_den_le {a b d : Nat} (hd : 0 < d) (h : a ≤ b) :
     (⟨a, d, hd⟩ : Frac) ≤ ⟨b, d, hd⟩ :=
   Nat.mul_le_mul_right d h
 
 /-- `binPcsRbrErrorPow` is monotone in the list size and the number of claims. -/
-theorem binPcsRbrErrorPow_mono (p : BinPcsShape) (credit : Nat) {l₁ l₂ K₁ K₂ : Nat}
+theorem binPcsRbrErrorPow_mono (bits : Nat) (p : BinPcsShape) (credit : Nat) {l₁ l₂ K₁ K₂ : Nat}
     (hl : l₁ ≤ l₂) (hK : K₁ ≤ K₂) :
-    binPcsRbrErrorPow p credit l₁ K₁ ≤ binPcsRbrErrorPow p credit l₂ K₂ := by
+    binPcsRbrErrorPow bits p credit l₁ K₁ ≤ binPcsRbrErrorPow bits p credit l₂ K₂ := by
   refine Dsig.Tactics.SoundnessBound.Frac.max_le_iff.mpr
     ⟨Dsig.Tactics.SoundnessBound.Frac.max_le_iff.mpr ⟨?_, ?_⟩,
      Dsig.Tactics.SoundnessBound.Frac.max_le_iff.mpr ⟨?_, ?_⟩⟩
   · exact Frac.le_trans (frac_same_den_le _ (Nat.mul_le_mul hl (Nat.sub_le_sub_right hK 1)))
       (Frac.le_trans (Whir.Frac.le_max_left _ _) (Whir.Frac.le_max_left _ _))
-  · exact Frac.le_trans (frac_same_den_le _ (Nat.mul_le_mul_left 319 hl))
+  · exact Frac.le_trans (frac_same_den_le _ (Nat.mul_le_mul_left (bits - 1) hl))
       (Frac.le_trans (Whir.Frac.le_max_right _ _) (Whir.Frac.le_max_left _ _))
   · exact Frac.le_trans (frac_same_den_le _ (Nat.mul_le_mul_left 2 hl))
       (Frac.le_trans (Whir.Frac.le_max_left _ _) (Whir.Frac.le_max_right _ _))
@@ -74,41 +78,47 @@ theorem binPcsRbrErrorPow_mono (p : BinPcsShape) (credit : Nat) {l₁ l₂ K₁ 
 /-- **Bridge (`binPcsSoundnessErrorPow_le_rounds_mul_rbr`).** The interactive error is at most
 `3 + wordVars` times the round-by-round error: one batching round, one ring-switch round,
 `wordVars` sum-check rounds, and the query round with the folds' MCA error. -/
-theorem binPcsSoundnessErrorPow_le_rounds_mul_rbr (p : BinPcsShape) (credit l K : Nat) :
-    binPcsSoundnessErrorPow p credit l K ≤
-      (⟨3 + p.wordVars, 1, Nat.one_pos⟩ : Frac) * binPcsRbrErrorPow p credit l K := by
-  have h1 : (⟨l * (K - 1), binPcsFieldSize, binPcsFieldSize_pos⟩ : Frac) ≤ binPcsRbrErrorPow p credit l K :=
+theorem binPcsSoundnessErrorPow_le_rounds_mul_rbr (bits : Nat) (p : BinPcsShape) (credit l K : Nat) :
+    binPcsSoundnessErrorPow bits p credit l K ≤
+      (⟨3 + p.wordVars, 1, Nat.one_pos⟩ : Frac) * binPcsRbrErrorPow bits p credit l K := by
+  have h1 : (⟨l * (K - 1), binPcsFieldSize bits, binPcsFieldSize_pos bits⟩ : Frac) ≤
+      binPcsRbrErrorPow bits p credit l K :=
     Frac.le_trans (Whir.Frac.le_max_left _ _) (Whir.Frac.le_max_left _ _)
-  have h2 : (⟨319 * l, binPcsFieldSize, binPcsFieldSize_pos⟩ : Frac) ≤ binPcsRbrErrorPow p credit l K :=
+  have h2 : (⟨(bits - 1) * l, binPcsFieldSize bits, binPcsFieldSize_pos bits⟩ : Frac) ≤
+      binPcsRbrErrorPow bits p credit l K :=
     Frac.le_trans (Whir.Frac.le_max_right _ _) (Whir.Frac.le_max_left _ _)
-  have h3 : (⟨2 * l, binPcsFieldSize, binPcsFieldSize_pos⟩ : Frac) ≤ binPcsRbrErrorPow p credit l K :=
+  have h3 : (⟨2 * l, binPcsFieldSize bits, binPcsFieldSize_pos bits⟩ : Frac) ≤
+      binPcsRbrErrorPow bits p credit l K :=
     Frac.le_trans (Whir.Frac.le_max_left _ _) (Whir.Frac.le_max_right _ _)
-  have h4 : binPcsQueryTerm p * Frac.twoNeg credit + ⟨p.mcaNum, 2 ^ 640, Nat.two_pow_pos 640⟩ ≤
-      binPcsRbrErrorPow p credit l K :=
+  have h4 : binPcsQueryTerm p * Frac.twoNeg credit +
+      ⟨p.mcaNumAt bits, 2 ^ (2 * bits), Nat.two_pow_pos (2 * bits)⟩ ≤ binPcsRbrErrorPow bits p credit l K :=
     Frac.le_trans (Whir.Frac.le_max_right _ _) (Whir.Frac.le_max_right _ _)
-  generalize binPcsRbrErrorPow p credit l K = e at h1 h2 h3 h4 ⊢
-  have hdef : binPcsSoundnessErrorPow p credit l K =
-      (⟨l * (K - 1 + 319 + 2 * p.wordVars), 2 ^ 320, Nat.two_pow_pos 320⟩ : Frac) +
-        ⟨p.mcaNum, 2 ^ 640, Nat.two_pow_pos 640⟩ + binPcsQueryTerm p * Frac.twoNeg credit := rfl
+  generalize binPcsRbrErrorPow bits p credit l K = e at h1 h2 h3 h4 ⊢
+  have hdef : binPcsSoundnessErrorPow bits p credit l K =
+      (⟨l * (K - 1 + (bits - 1) + 2 * p.wordVars), 2 ^ bits, Nat.two_pow_pos bits⟩ : Frac) +
+        ⟨p.mcaNumAt bits, 2 ^ (2 * bits), Nat.two_pow_pos (2 * bits)⟩ +
+        binPcsQueryTerm p * Frac.twoNeg credit := rfl
   rw [hdef]
   generalize binPcsQueryTerm p * Frac.twoNeg credit = a at h4 ⊢
   obtain ⟨en, ed, hed⟩ := e
   obtain ⟨an, ad, had⟩ := a
   rw [Frac.le_def] at h1 h2 h3 h4 ⊢
   simp only [binPcsFieldSize] at h1 h2 h3
-  show ((l * (K - 1 + 319 + 2 * p.wordVars) * 2 ^ 640 + p.mcaNum * 2 ^ 320) * ad +
-      an * (2 ^ 320 * 2 ^ 640)) * (1 * ed) ≤ (3 + p.wordVars) * en * (2 ^ 320 * 2 ^ 640 * ad)
-  change (an * 2 ^ 640 + p.mcaNum * ad) * ed ≤ en * (ad * 2 ^ 640) at h4
-  generalize (2 : Nat) ^ 320 = Q at h1 h2 h3 h4 ⊢
-  generalize (2 : Nat) ^ 640 = Q2 at h4 ⊢
+  show ((l * (K - 1 + (bits - 1) + 2 * p.wordVars) * 2 ^ (2 * bits) + p.mcaNumAt bits * 2 ^ bits) * ad +
+      an * (2 ^ bits * 2 ^ (2 * bits))) * (1 * ed) ≤
+    (3 + p.wordVars) * en * (2 ^ bits * 2 ^ (2 * bits) * ad)
+  change (an * 2 ^ (2 * bits) + p.mcaNumAt bits * ad) * ed ≤ en * (ad * 2 ^ (2 * bits)) at h4
+  generalize (2 : Nat) ^ (2 * bits) = Q2 at h4 ⊢
+  generalize (2 : Nat) ^ bits = Q at h1 h2 h3 h4 ⊢
   generalize p.wordVars = w
-  generalize p.mcaNum = mca at h4 ⊢
+  generalize p.mcaNumAt bits = mca at h4 ⊢
+  generalize bits - 1 = b1 at h2 ⊢
   have k1 := Nat.mul_le_mul_right (Q2 * ad) h1
   have k2 := Nat.mul_le_mul_right (Q2 * ad) h2
   have k3 := Nat.mul_le_mul_right (Q2 * ad) (Nat.mul_le_mul_left w h3)
   have k4 := Nat.mul_le_mul_left Q h4
-  calc ((l * (K - 1 + 319 + 2 * w) * Q2 + mca * Q) * ad + an * (Q * Q2)) * (1 * ed)
-      = l * (K - 1) * ed * (Q2 * ad) + 319 * l * ed * (Q2 * ad) + w * (2 * l * ed) * (Q2 * ad) +
+  calc ((l * (K - 1 + b1 + 2 * w) * Q2 + mca * Q) * ad + an * (Q * Q2)) * (1 * ed)
+      = l * (K - 1) * ed * (Q2 * ad) + b1 * l * ed * (Q2 * ad) + w * (2 * l * ed) * (Q2 * ad) +
           Q * ((an * Q2 + mca * ad) * ed) := by
         simp only [Nat.mul_add, Nat.add_mul, Nat.one_mul]; ac_rfl
     _ ≤ en * Q * (Q2 * ad) + en * Q * (Q2 * ad) + w * (en * Q) * (Q2 * ad) + Q * (en * (ad * Q2)) :=
@@ -218,11 +228,12 @@ private theorem frac_ofDiv_pow_scale (N P m L : Nat) (hN : 0 < N) (hP : 0 < P) (
 
 /-- Grinding of `b` bits scales the whole interactive error by `2^-b`; crediting only `c ≤ b` of
 them to the query term is weaker. -/
-private theorem twoNeg_mul_binPcsSoundnessError_le (p : BinPcsShape) {b c : Nat} (hcb : c ≤ b)
-    (l K : Nat) : Frac.twoNeg b * binPcsSoundnessError p l K ≤ binPcsSoundnessErrorPow p c l K := by
+private theorem twoNeg_mul_binPcsSoundnessError_le (bits : Nat) (p : BinPcsShape) {b c : Nat}
+    (hcb : c ≤ b) (l K : Nat) :
+    Frac.twoNeg b * binPcsSoundnessError bits p l K ≤ binPcsSoundnessErrorPow bits p c l K := by
   unfold binPcsSoundnessError binPcsSoundnessErrorPow
-  let poly : Frac := (⟨l * (K - 1 + 319 + 2 * p.wordVars), 2 ^ 320, Nat.two_pow_pos 320⟩ : Frac) +
-    ⟨p.mcaNum, 2 ^ 640, Nat.two_pow_pos 640⟩
+  let poly : Frac := (⟨l * (K - 1 + (bits - 1) + 2 * p.wordVars), 2 ^ bits, Nat.two_pow_pos bits⟩ : Frac) +
+    ⟨p.mcaNumAt bits, 2 ^ (2 * bits), Nat.two_pow_pos (2 * bits)⟩
   let qterm : Frac := binPcsQueryTerm p
   change Frac.twoNeg b * (poly + qterm) ≤ poly + qterm * Frac.twoNeg c
   obtain ⟨pn, pd, hpd⟩ := poly
@@ -245,44 +256,44 @@ private theorem twoNeg_mul_binPcsSoundnessError_le (p : BinPcsShape) {b c : Nat}
         simp only [Nat.mul_one, Nat.add_mul]; ac_rfl
 
 /-- **`binPcs_pow_opening_sound`.** `binPcs_opening_sound` with `powBits` bits of pre-query
-grinding, at any shape `p` and list `members`: over the joint space of `N · 2^powBits` oracle words
-(`0 < N`) and the verifier's coins, the words that pass the grinding check (`pow_pass_count`) and
-the coins on which `binPcsVerifyAt` accepts are independent (`pow_query_product_count`), so the
-accepting fraction is at most `binPcsSoundnessErrorPow p credit members.length K` for any
-`credit ≤ powBits`. -/
-theorem binPcs_pow_opening_sound (p : BinPcsShape) (powBits credit : Nat) (hcredit : credit ≤ powBits)
-    (N : Nat) (hN : 0 < N) (claims : List (Claim BinExt320))
+grinding, over any challenge field `F`, at any shape `p` and list `members`: over the joint space of
+`N · 2^powBits` oracle words (`0 < N`) and the verifier's coins, the words that pass the grinding
+check (`pow_pass_count`) and the coins on which `binPcsVerifyAt` accepts are independent
+(`pow_query_product_count`), so the accepting fraction is at most
+`binPcsSoundnessErrorPow F.bits p credit members.length K` for any `credit ≤ powBits`. -/
+theorem binPcs_pow_opening_sound (F : ChallengeField) (p : BinPcsShape) (powBits credit : Nat)
+    (hcredit : credit ≤ powBits) (N : Nat) (hN : 0 < N) (claims : List (Claim F.E))
     (hclLen : ∀ cl ∈ claims, cl.1.length = 6 + p.wordVars)
-    (laneEvals : Nat → Nat → BinExt320)
-    (ringP : BinExt320 → BinExt320 → List (BinExt320 × BinExt320) →
-      UniPoly BinExt320 × UniPoly BinExt320)
-    (finalOf : BinExt320 → BinExt320 → List (BinExt320 × BinExt320) → List BinExt320)
-    (finalEval : List BinExt320 → List BinExt320 → BinExt320)
-    (wEval : BinExt320 → BinExt320 → List BinExt320 → BinExt320)
-    (baseFoldAccepts : BinExt320 → BinExt320 → List (BinExt320 × BinExt320) → List BinExt320 →
+    (laneEvals : Nat → Nat → F.E)
+    (ringP : F.E → F.E → List (F.E × F.E) →
+      UniPoly F.E × UniPoly F.E)
+    (finalOf : F.E → F.E → List (F.E × F.E) → List F.E)
+    (finalEval : List F.E → List F.E → F.E)
+    (wEval : F.E → F.E → List F.E → F.E)
+    (baseFoldAccepts : F.E → F.E → List (F.E × F.E) → List F.E →
       List Nat → Bool)
-    (merkleCollision : Prop) (members : List BinPcsMember)
+    (merkleCollision : Prop) (members : List (BinPcsMember F))
     (hhonest : ∀ m ∈ members, m.Honest p claims finalEval wEval)
-    (hbf : ∀ η α, CWYZ26_AffineBaseFoldSound p (baseFoldAccepts η α)
+    (hbf : ∀ η α, CWYZ26_AffineBaseFoldSound F p (baseFoldAccepts η α)
       (members.map BinPcsMember.trueFinal) merkleCollision)
     (hfalse : ∀ m ∈ members, ∃ cl ∈ claims, ¬ cl.Holds (committedBitTable m.wTable))
     (hnocoll : ¬ merkleCollision) :
-    let S := BinExt320.elems
+    let S := F.elems
     let AllCoins := coinPairs (coinPairs S S)
       (coinPairs (tuples (coinPairs S S) p.wordVars) (words p.numFibers p.queries))
     let Sw := List.range (N * 2 ^ powBits)
     let AllCoinsPow := coinPairs Sw AllCoins
     let accPow := AllCoinsPow.filter fun c =>
       (c.1 % 2 ^ powBits == 0) &&
-      binPcsVerifyAt p claims laneEvals ringP finalOf finalEval wEval baseFoldAccepts
+      binPcsVerifyAt F p claims laneEvals ringP finalOf finalEval wEval baseFoldAccepts
         c.2.1.1 c.2.1.2 c.2.2.1 c.2.2.2
     Frac.ofDiv accPow.length AllCoinsPow.length ≤
-      binPcsSoundnessErrorPow p credit members.length claims.length := by
+      binPcsSoundnessErrorPow F.bits p credit members.length claims.length := by
   intro S AllCoins Sw AllCoinsPow accPow
-  have hsound := binPcs_opening_sound p claims hclLen laneEvals ringP finalOf finalEval wEval
+  have hsound := binPcs_opening_sound F p claims hclLen laneEvals ringP finalOf finalEval wEval
     baseFoldAccepts merkleCollision members hhonest hbf hfalse hnocoll
-  let qAcc := fun c : (BinExt320 × BinExt320) × (List (BinExt320 × BinExt320) × List Nat) =>
-    binPcsVerifyAt p claims laneEvals ringP finalOf finalEval wEval baseFoldAccepts
+  let qAcc := fun c : (F.E × F.E) × (List (F.E × F.E) × List Nat) =>
+    binPcsVerifyAt F p claims laneEvals ringP finalOf finalEval wEval baseFoldAccepts
       c.1.1 c.1.2 c.2.1 c.2.2
   have hprod : accPow.length = N * (AllCoins.filter qAcc).length := by
     have h1 := pow_query_product_count Sw AllCoins (fun w => w % 2 ^ powBits == 0) qAcc
@@ -295,9 +306,9 @@ theorem binPcs_pow_opening_sound (p : BinPcsShape) (powBits credit : Nat) (hcred
       (coinPairs (tuples (coinPairs S S) p.wordVars) (words p.numFibers p.queries))).length
     rw [length_coinPairs, length_coinPairs, length_coinPairs, length_tuples_eq, length_words,
       length_coinPairs]
-    have hSlen : S.length = 2 ^ 320 := BinExt320.length_elems
+    have hSlen : S.length = 2 ^ F.bits := F.length_elems
     rw [hSlen]
-    have hQpos : 0 < 2 ^ 320 := Nat.two_pow_pos 320
+    have hQpos : 0 < 2 ^ F.bits := Nat.two_pow_pos F.bits
     have hfib : 0 < p.numFibers ^ p.queries := Nat.pow_pos (Nat.two_pow_pos _)
     exact Nat.mul_pos (Nat.mul_pos hQpos hQpos)
       (Nat.mul_pos (Nat.pow_pos (Nat.mul_pos hQpos hQpos)) hfib)
@@ -307,10 +318,10 @@ theorem binPcs_pow_opening_sound (p : BinPcsShape) (powBits credit : Nat) (hcred
     exact frac_ofDiv_pow_scale N (2 ^ powBits) (AllCoins.filter qAcc).length AllCoins.length
       hN (Nat.two_pow_pos _) hApos
   have hstep1 : Frac.twoNeg powBits * Frac.ofDiv (AllCoins.filter qAcc).length AllCoins.length ≤
-      Frac.twoNeg powBits * binPcsSoundnessError p members.length claims.length :=
+      Frac.twoNeg powBits * binPcsSoundnessError F.bits p members.length claims.length :=
     frac_mul_le_mul (Frac.le_refl _) hsound
   exact Frac.le_trans hfrac (Frac.le_trans hstep1
-    (twoNeg_mul_binPcsSoundnessError_le p hcredit members.length claims.length))
+    (twoNeg_mul_binPcsSoundnessError_le F.bits p hcredit members.length claims.length))
 
 end PowOpening
 
@@ -352,7 +363,7 @@ end Pow
 /--
 info: [IACR-AUDIT PASS] Dsig.Spine.binPcsSoundnessErrorPow_le_rounds_mul_rbr | axioms: std | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
 [IACR-AUDIT PASS] Dsig.Spine.binPcsRbrErrorPow_mono | axioms: std | vacuity: clean | prop_hyps: 2 | pred_hyps: [none]
-[IACR-AUDIT PASS] Dsig.Spine.binPcs_pow_opening_sound | axioms: std | vacuity: clean | prop_hyps: 7 | pred_hyps: [Dsig.Spine.BinPcsMember.Honest, Dsig.Spine.BinPcsMember.wTable, Dsig.Spine.BinPcsShape.wordVars, Dsig.Spine.CWYZ26_AffineBaseFoldSound, Dsig.Spine.Claim.Holds, Dsig.Spine.committedBitTable, param:baseFoldAccepts, param:merkleCollision]
+[IACR-AUDIT PASS] Dsig.Spine.binPcs_pow_opening_sound | axioms: std | vacuity: clean | prop_hyps: 7 | pred_hyps: [Dsig.BinField.Irreducible, Dsig.Compiler.SlabSum.order, Dsig.Spine.BinPcsMember.Honest, Dsig.Spine.BinPcsMember.trueFinal, Dsig.Spine.BinPcsMember.wTable, Dsig.Spine.BinPcsShape.wordVars, Dsig.Spine.CWYZ26_AffineBaseFoldSound, Dsig.Spine.Claim.Holds, Dsig.Spine.IntMulExponent.HasOrder, Dsig.Spine.committedBitTable, param:baseFoldAccepts, param:merkleCollision, struct:Dsig.BinField.ChallengeField, struct:Dsig.BinField.Modulus]
 [IACR-AUDIT PASS] Dsig.Spine.pow_pass_count | axioms: std | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
 [IACR-AUDIT PASS] Dsig.Spine.pow_query_product_count | axioms: std | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
 [IACR-AUDIT PASS] Dsig.Spine.external_pow_zero_bits_replay | axioms: std | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]

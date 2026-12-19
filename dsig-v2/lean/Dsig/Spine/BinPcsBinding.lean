@@ -202,12 +202,13 @@ the case soundness is about; `hhonest` holds for every word's member
 query phase, open (what its proof takes: `BinPcsVerifySound`'s module doc; it is satisfiable on the
 honest branch, `BinPcsVerifySound.CWYZ26_honest_branch`). Fiat–Shamir is not a hypothesis here: the
 bound is over the interactive verifier's coins. -/
-theorem verify_opening_sound_or_collision (ms : MerkleSuite) (r : Row) (hr : r.OpeningSound) (root : Bytes) (pf : Proof)
+theorem verify_opening_sound_or_collision (ms : MerkleSuite) (r : Row) (hr : r.OpeningSound)
+    (h320 : r.target.fieldBits = 320) (root : Bytes) (pf : Proof)
     (N : Nat) (hN : 0 < N) (claims : List (Claim E))
     (hK : claims.length ≤ Dsig.ConcreteSecurity.BinPcsPlan.Row.maxClaims)
-    (hclLen : ∀ cl ∈ claims, cl.1.length = 6 + r.shape.wordVars) (members : List BinPcsMember)
+    (hclLen : ∀ cl ∈ claims, cl.1.length = 6 + r.shape.wordVars) (members : List (BinPcsMember bin320))
     (hhonest : ∀ m ∈ members, m.Honest r.shape claims (finalEvalOf r.finalVars) (wEvalOf claims))
-    (hbf : ∀ η α, CWYZ26_AffineBaseFoldSound r.shape (baseFoldOf ms r root pf η α)
+    (hbf : ∀ η α, CWYZ26_AffineBaseFoldSound bin320 r.shape (baseFoldOf ms r root pf η α)
       (members.map BinPcsMember.trueFinal) (MerkleCollision ms r root pf))
     (hfalse : ∀ m ∈ members, ∃ cl ∈ claims, ¬ cl.Holds (committedBitTable m.wTable)) :
     let p := r.shape
@@ -217,7 +218,7 @@ theorem verify_opening_sound_or_collision (ms : MerkleSuite) (r : Row) (hr : r.O
     let AllCoinsPow := coinPairs (List.range (N * 2 ^ r.powBits)) AllCoins
     let accPow := AllCoinsPow.filter fun c =>
       (c.1 % 2 ^ r.powBits == 0) &&
-      binPcsVerifyAt p claims (laneEvalsOf pf) (ringPOf r claims pf) (finalOf pf)
+      binPcsVerifyAt bin320 p claims (laneEvalsOf pf) (ringPOf r claims pf) (finalOf pf)
         (finalEvalOf r.finalVars) (wEvalOf claims) (baseFoldOf ms r root pf)
         c.2.1.1 c.2.1.2 c.2.2.1 c.2.2.2
     Frac.ofDiv accPow.length AllCoinsPow.length ≤ Frac.twoNeg r.openingBits ∨
@@ -225,7 +226,7 @@ theorem verify_opening_sound_or_collision (ms : MerkleSuite) (r : Row) (hr : r.O
   intro p S AllCoins AllCoinsPow accPow
   by_cases hc : MerkleCollision ms r root pf
   · exact .inr hc
-  · exact .inl (verify_opening_sound ms r hr root pf N hN claims hK hclLen (MerkleCollision ms r root pf)
+  · exact .inl (verify_opening_sound ms r hr h320 root pf N hN claims hK hclLen (MerkleCollision ms r root pf)
       members hhonest hbf hfalse hc)
 
 end Generic
@@ -256,10 +257,10 @@ theorem uniformZkVerify_sound_extracts_sat_or_collision
     (hK : ∀ cStmt, (claimsOf cStmt).length ≤ Dsig.ConcreteSecurity.BinPcsPlan.Row.maxClaims)
     (hclLen : ∀ cStmt, ∀ cl ∈ claimsOf cStmt, cl.1.length = 6 + u.row.shape.wordVars)
     (hBind : UniformZkVerifySound.Zku1ClaimBinding u c P pubIo claimsOf pubIoEval andTermEval)
-    (members : List BinPcsMember)
+    (members : List (BinPcsMember bin320))
     (hhonest : ∀ cStmt, ∀ m ∈ members,
       m.Honest u.row.shape (claimsOf cStmt) (finalEvalOf u.row.finalVars) (wEvalOf (claimsOf cStmt)))
-    (hbf : ∀ cStmt η α, CWYZ26_AffineBaseFoldSound u.row.shape
+    (hbf : ∀ cStmt η α, CWYZ26_AffineBaseFoldSound bin320 u.row.shape
       (baseFoldOf (.turboShake u.row.target.digestBytes) u.row root (pfOf cStmt) η α) (members.map BinPcsMember.trueFinal)
       (∃ cs, MerkleCollision (.turboShake u.row.target.digestBytes) u.row root (pfOf cs)))
     (hAbove :

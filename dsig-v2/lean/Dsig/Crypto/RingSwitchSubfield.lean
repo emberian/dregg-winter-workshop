@@ -1,4 +1,5 @@
-import Dsig.BinField.BinExt
+import Dsig.BinField.ChallengeField
+import Dsig.Tactics.StdAxioms
 
 /-!
 # `Dsig.Crypto.RingSwitchSubfield`
@@ -7,16 +8,17 @@ What the ring switch of `crates/dsig-binfield/src/zk_bitpcs.rs` certifies when t
 symbols are not lifted `GF(2^64)` words. The same ring switch closes the two table regions of the
 composed bridge (`crates/dsig-ring-switch/src/bitz_bridge/zk.rs`).
 
-The hiding opening commits a packed bit table as `GF(2^320)`-valued symbols `P(y)`, and the
-commitment does not force `P(y)` into the subfield `A = GF(2^64)`. The ring switch draws `α` after
-the lanes and checks one linear query:
+The hiding opening commits a packed bit table as symbols `P(y)` of the challenge field
+`F = GF2_64[Y]/(m)` (`Dsig.BinField.ChallengeField`: `GF(2^320)` for the strict tiers, `GF(2^192)`
+for Everyday80), and the commitment does not force `P(y)` into the subfield `A = GF(2^64)`. The
+ring switch draws `α` after the lanes and checks one linear query:
 
 ```text
 σ(α) = Σ_{k < N} α^k r_k   =   Σ_y P(y) φ_α(e_y),        φ_α(e) = Σ_{k < N} [bit_k e] α^k,
 ```
 
-with `N = 320`, `e_y = eq(z_hi, y)`, and `r_k` the prover's row `k`: the 64-bit word whose bit `u`
-is bit `k` of lane `u`, lifted to `GF(2^320)`. So every `r_k` is in `A` by construction (the Rust
+with `N = F.bits`, `e_y = eq(z_hi, y)`, and `r_k` the prover's row `k`: the 64-bit word whose bit
+`u` is bit `k` of lane `u`, lifted to `F`. So every `r_k` is in `A` by construction (the Rust
 builds `ck` as a `u64`). The right side is the polynomial in `α` with coefficients
 `Q_k = Σ_y [bit_k e_y] P(y)` (`query_eq_sigma_row`).
 
@@ -26,17 +28,19 @@ builds `ck` as a `u64`). The right side is the polynomial in `α` with coefficie
 * `ring_switch_sound_projection`: for any symbols `P` and any rows fixed by `π`, either the rows
   are those of `π ∘ P`, or fewer than `N` elements of any duplicate-free list of challenges pass the
   check (Schwartz–Zippel, `Dsig.Piop.schwartzZippel_roots_le_deg`).
-* At `BinExt320` (the model of the Rust `BinExt`), `π = proj` keeps the `Y^0` coefficient
-  (`proj_add`, `proj_zero`), its fixed points are exactly the images of `GF2_64` (`proj_fixed_iff`,
-  the Rust `BinExt::from_gf64`), and `binext_ring_switch_sound` bounds the passing challenges by
-  `319` of the `2^320`.
+* In `K m` (any modulus over `GF2_64`, the model of the Rust extension elements), `π = proj` keeps
+  the `Y^0` coefficient (`proj_add`, `proj_zero`), and its fixed points are exactly the images of
+  `GF2_64` (`proj_fixed_iff`, the Rust `from_gf64`); over a challenge field `F`,
+  `ring_switch_sound` bounds the passing challenges by `F.bits - 1` of the `2^F.bits`: `319` of
+  `2^320` at `bin320`, `191` of `2^192` at `bin192`.
 
 So a prover that commits symbols outside the subfield either has its lanes match the bit table
 `E(u, y) = bit_u(limb_0(P(y)))`, which is then the table the opening certifies (the lane-to-row
 transposition is the honest ring-switch identity, tested in Rust by
-`ring_query_at_matches_the_packed_table`), or is rejected except for at most `319` values of `α`.
-The extractor `limb_0` is fixed before any challenge, so the certified table does not depend on the
-claim point. The extracted table is binary by construction: booleanity is not a separate check.
+`ring_query_at_matches_the_packed_table`), or is rejected except for at most `F.bits - 1` values of
+`α`. The extractor `limb_0` is fixed before any challenge, so the certified table does not depend
+on the claim point. The extracted table is binary by construction: booleanity is not a separate
+check.
 
 Falsifier: `falsifier_rows_outside_subfield_pass`. Rows outside the subfield (which the Rust verifier
 cannot form) match a non-subfield symbol at every `α` while differing from the projected table's
@@ -208,49 +212,90 @@ end Projection
 
 end Generic
 
-/-! ## At `BinExt320` -/
+/-! ## In `K m` over `GF(2^64)`, and over a challenge field -/
 
-section BinExt
+section Limb0
 
 open Dsig.BinField
 
-/-- The model of `BinExt::from_gf64`: `c` in the `Y^0` coefficient. -/
-def ofLimb0 (c : GF2_64) : BinExt320 := ⟨[c, zero, zero, zero, zero], rfl⟩
+variable {m : Modulus GF2_64}
+
+/-- The model of `from_gf64`: `c` in the `Y^0` coefficient of `K m` (limb `0`), the other
+`deg m - 1` coefficients zero. -/
+def ofLimb0 (c : GF2_64) : K m :=
+  ⟨c :: List.replicate (m.low.length - 1) zero, by
+    rw [List.length_cons, List.length_replicate]; have := m.pos; omega⟩
 
 /-- The `GF(2^64)`-linear retraction onto the subfield: keep the `Y^0` coefficient (`limb 0` of the
-Rust `BinExt`). -/
-def proj (a : BinExt320) : BinExt320 := ofLimb0 (a.1.headD zero)
+Rust element). -/
+def proj (a : K m) : K m := ofLimb0 (a.1.headD zero)
+
+theorem coeff_ofLimb0 (c : GF2_64) : ∀ n : Nat,
+    coeff (ofLimb0 c : K m).1 n = if n = 0 then c else zero
+  | 0 => rfl
+  | n + 1 => coeff_replicate_zero _ n
 
 theorem headD_padd : ∀ p q : List GF2_64, (padd p q).headD zero = add (p.headD zero) (q.headD zero)
   | [], q => by simp only [padd, List.headD]; rw [zero_add]
   | a :: p, [] => by simp only [padd, List.headD]; rw [add_zero]
   | a :: p, b :: q => rfl
 
-theorem proj_add (a c : BinExt320) : proj (add a c) = add (proj a) (proj c) := by
+theorem proj_add (a c : K m) : proj (add a c) = add (proj a) (proj c) := by
   apply K.ext
-  show [(padd a.1 c.1).headD zero, zero, zero, zero, zero] =
-    padd [a.1.headD zero, zero, zero, zero, zero] [c.1.headD zero, zero, zero, zero, zero]
-  rw [headD_padd]
-  simp only [padd, add_zero]
+  refine eq_of_peq_of_length_eq ((proj (add a c)).2.trans (add (proj a) (proj c)).2.symm) fun n => ?_
+  show coeff (proj (add a c)).1 n = coeff (padd (proj a).1 (proj c).1) n
+  rw [coeff_padd]
+  simp only [proj, coeff_ofLimb0]
+  split
+  · exact headD_padd a.1 c.1
+  · rw [add_zero]
 
-theorem proj_zero : proj (zero : BinExt320) = zero := rfl
+theorem proj_zero : proj (zero : K m) = zero := by
+  apply K.ext
+  show (List.replicate m.low.length zero).headD zero :: List.replicate (m.low.length - 1) zero =
+    List.replicate m.low.length zero
+  obtain ⟨n, hn⟩ : ∃ n, m.low.length = n + 1 := ⟨_, (Nat.succ_pred_eq_of_pos m.pos).symm⟩
+  rw [hn]; rfl
 
 /-- The fixed points of `proj` are exactly the lifted `GF(2^64)` elements. -/
-theorem proj_fixed_iff (x : BinExt320) : proj x = x ↔ ∃ c, x = ofLimb0 c :=
+theorem proj_fixed_iff (x : K m) : proj x = x ↔ ∃ c, x = ofLimb0 c :=
   ⟨fun h => ⟨_, h.symm⟩, fun ⟨c, hc⟩ => by subst hc; rfl⟩
 
-/-- **The ring switch over `GF(2^320)`.** For any `GF(2^320)` symbols `P` and prover rows that are
-lifted `GF(2^64)` words, either the rows are those of the limb-0 table, or at most `319` of the
-`2^320` challenges `α` pass. -/
-theorem binext_ring_switch_sound (Y : Nat) (b : Nat → Nat → Bool) (P : Nat → BinExt320)
+end Limb0
+
+section Field
+
+open Dsig.BinField
+
+/-- **The ring switch over a challenge field.** For any `F`-valued symbols `P` and prover rows
+that are lifted `GF(2^64)` words, either the rows are those of the limb-0 table, or at most
+`bits - 1` of the `2^bits` challenges `α` pass (the check is a polynomial of degree below `bits`
+in `α`). -/
+theorem ring_switch_sound (F : ChallengeField) (Y : Nat) (b : Nat → Nat → Bool) (P : Nat → F.E)
     (c : Nat → GF2_64) :
-    (∀ k, k < 320 → ofLimb0 (c k) = row Y b (fun y => proj (P y)) k) ∨
-      (BinExt320.elems.filter fun α => decide (sigma 320 (fun k => ofLimb0 (c k)) α = query 320 Y b P α)).length
-        ≤ 319 := by
-  rcases ring_switch_sound_projection proj proj_add proj_zero 320 Y b P (fun k => ofLimb0 (c k))
-      (fun k _ => (proj_fixed_iff _).mpr ⟨c k, rfl⟩) BinExt320.elems BinExt320.nodup_elems with h | h
+    (∀ k, k < F.bits → ofLimb0 (c k) = row Y b (fun y => proj (P y)) k) ∨
+      (F.elems.filter fun α =>
+        decide (sigma F.bits (fun k => ofLimb0 (c k)) α = query F.bits Y b P α)).length
+        ≤ F.bits - 1 := by
+  rcases ring_switch_sound_projection proj proj_add proj_zero F.bits Y b P (fun k => ofLimb0 (c k))
+      (fun k _ => (proj_fixed_iff _).mpr ⟨c k, rfl⟩) F.elems F.nodup_elems with h | h
   · exact Or.inl h
   · exact Or.inr (by omega)
+
+/-- At `bin320` the ring switch is the statement over `GF(2^320)`: rows of `320` bits, at most
+`319` of the `2^320` challenges. -/
+example (Y : Nat) (b : Nat → Nat → Bool) (P : Nat → BinExt320) (c : Nat → GF2_64) :
+    (∀ k, k < 320 → ofLimb0 (c k) = row Y b (fun y => proj (P y)) k) ∨
+      (BinExt320.elems.filter fun α =>
+        decide (sigma 320 (fun k => ofLimb0 (c k)) α = query 320 Y b P α)).length ≤ 319 :=
+  ring_switch_sound bin320 Y b P c
+
+/-- At `bin192`: rows of `192` bits, at most `191` of the `2^192` challenges. -/
+example (Y : Nat) (b : Nat → Nat → Bool) (P : Nat → K192) (c : Nat → GF2_64) :
+    (∀ k, k < 192 → ofLimb0 (c k) = row Y b (fun y => proj (P y)) k) ∨
+      (K192.elems.filter fun α =>
+        decide (sigma 192 (fun k => ofLimb0 (c k)) α = query 192 Y b P α)).length ≤ 191 :=
+  ring_switch_sound bin192 Y b P c
 
 /-- **Falsifier: rows outside the subfield.** With one symbol `P = Y` (not a lifted word) and the row
 `r = Y`, the check passes at every `α`, yet `r` is not the projected table's row (`proj Y = 0`).
@@ -269,6 +314,9 @@ theorem falsifier_rows_outside_subfield_pass :
     exact congrArg (fun x => evalCoeffs [x] α) (hrow P).symm
   · rw [hrow]; decide
 
-end BinExt
+end Field
+
+#assert_std_axioms ring_switch_sound proj_add proj_zero proj_fixed_iff coeff_ofLimb0
+  falsifier_rows_outside_subfield_pass
 
 end Dsig.Crypto.RingSwitchSubfield

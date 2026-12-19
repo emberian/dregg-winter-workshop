@@ -22,23 +22,23 @@ Check (2m+1) sqrt(d n) ≤ 2m A by squaring. This avoids approximating roots.
 The original degree is d, hence dimension d+1. -/
 def term (c m j : Nat) : Nat :=
   match BinPcsAffine.level 14 9 8 c j with
-  | none => binPcsFieldSize
+  | none => (binPcsFieldSize 320)
   | some (n, d, a) =>
     if 1 ≤ d ∧ d + 1 < a ∧ a ≤ n ∧ 3 ≤ m ∧ (2*m + 1)^2 * d * n ≤ (2*m*a)^2
     then BinPcsAffine.ceilDiv ((2*m + 1)^3 * n^2) (3*d)
-    else binPcsFieldSize
+    else (binPcsFieldSize 320)
 
 /-- Sum the rounded exceptional counts over the common denominator q−1.
 An invalid level costs more than probability one and cannot pass. -/
 def affineError (c m : Nat) : Frac :=
   let total := [1, 2, 3, 4, 5, 6].foldl (fun e j => e + term c m j) 0
-  Frac.ofDiv total (binPcsFieldSize - 1)
+  Frac.ofDiv total ((binPcsFieldSize 320) - 1)
 
 /-- Same four round bounds as binPcsRbrErrorPow, with the alternative MCA sum. -/
 def rbr (c m queries grind : Nat) : Frac :=
-  let l := (BinPcsAffine.listBound? 14 9 8 c).getD binPcsFieldSize
+  let l := (BinPcsAffine.listBound? 14 9 8 c).getD (binPcsFieldSize 320)
   let p := { evmJoinSplit.shape with agreement := c, queries := queries }
-  let overQ := fun a => Frac.ofDiv (a * l) binPcsFieldSize
+  let overQ := fun a => Frac.ofDiv (a * l) (binPcsFieldSize 320)
   let tested := binPcsQueryTerm p * Frac.twoNeg (grind / 2) + affineError c m
   Frac.max (Frac.max (overQ (Row.maxClaims - 1)) (overQ 319)) (Frac.max (overQ 2) tested)
 

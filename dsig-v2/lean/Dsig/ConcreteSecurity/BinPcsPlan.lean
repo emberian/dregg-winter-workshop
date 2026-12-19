@@ -37,10 +37,12 @@ target (the row's count is the least `least_affine_queries` admits). The generat
 `Dsig.ConcreteSecurity.BinPcsShippedTeeth` checks that every row's agreement is inside the Johnson
 radius and outside unique decoding.
 
-`rows_opening_sound` is the verifier statement at each row's shape and grinding: under
-`CWYZ26_AffineBaseFoldSound` at the row's shape, for any committed word whose list members all
-fail some claim, the verifier accepts on at most `2^-184` (classical), `2^-256` (QROM) or `2^-276`
-(QROM-148) of the joint grinding words and coins. -/
+`rows_opening_sound` is the verifier statement at each row's shape and grinding, over any challenge
+field of the row's width `Target.fieldBits` (`Dsig.BinField.ChallengeField`; `bin320` and
+`bin192`): under `CWYZ26_AffineBaseFoldSound` at the row's shape, for any committed word whose list
+members all fail some claim, the verifier accepts on at most `2^-184` (classical), `2^-256` (QROM),
+`2^-276` (QROM-148), `2^-120` (common) or `2^-160` (Everyday80) of the joint grinding words and
+coins. -/
 
 namespace Dsig.ConcreteSecurity.BinPcsPlan
 
@@ -93,15 +95,10 @@ def Target.digestBytes : Target → Nat
 `Dsig.BinField.ChallengeField`): `320`, `GF(2^320)` (`Dsig.BinField.bin320`), for every target.
 `everyday80` moves to `192` (`Dsig.BinField.bin192`) in the switch commit; its rows meet their
 level there at their own query counts (`Dsig.Cost.FieldWidth.everyday80_chain_192`,
-`everyday80_offchain_192`). -/
+`everyday80_offchain_192`), and `Row.OpeningSound` is stated over any field of the target's width,
+so the switch is this line alone. -/
 def Target.fieldBits : Target → Nat
   | .classical128 | .qrom128 | .qrom148 | .common128 | .everyday80 => 320
-
-/-- Every target's field is `GF(2^320)` until the switch commit; `Row.OpeningSound` is the
-opening's model over `GF(2^320)`, and `Row.openingSound_of_meets` uses this. When `everyday80`
-moves to `192` this is false for it, and the opening's model is stated over the challenge field
-(`Dsig.BinField.ChallengeField`) instead. -/
-theorem Target.fieldBits_eq_320 (t : Target) : t.fieldBits = 320 := by cases t <;> rfl
 
 /-- One plan row (`BinPlan`). -/
 structure Row where
@@ -149,105 +146,45 @@ end Row
 The opening's accounting with the challenge field's size `q = 2^b`:
 `max(l (K - 1)/q, (b - 1) l/q, 2 l/q, theta^t 2^-credit + mca_b/q^2)`, where `l (K - 1)` is the
 claim batch, `(b - 1) l` the ring switch (the combined lanes' `b` bits as a polynomial of degree
-below `b` in `alpha`), `2 l` the fold rounds' sum-check, and `mca_b = SolanaOpening.mcaSumAt b`
+below `b` in `alpha`), `2 l` the fold rounds' sum-check, and `mca_b = BinPcsAffine.mcaSumAt b`
 `[CWYZ26]` Theorem 4.10's numerator at every level with `q = 2^b` (its hypotheses do not involve
 `q`; `max(q, C(n, 2)) = q` needs `q ≥ 2^128`, true for every width here). `Row.rbr` is `rbrAt` at
-the target's width `Target.fieldBits`; at `320` it is `binPcsRbrErrorPow` (`rbrAt_320`), the
-accounting the opening's model over `GF(2^320)` (`Dsig.Spine.Batch`) is proved against. -/
+the target's width `Target.fieldBits`; at every width `b` it is `binPcsRbrErrorPow b` (`rbrAt_eq`),
+the accounting the opening's model over a challenge field of `b` bits (`Dsig.Spine.Batch`) is
+proved against. -/
 
 section Width
 
 open Dsig.Spine (binPcsQueryTerm binPcsRbrErrorPow)
 
 
-theorem levelBoundAt_320 (n d a m bigD : Nat) :
-    SolanaOpening.levelBoundAt 320 n d a m bigD = BinPcsAffine.levelBound n d a m bigD := by
-  unfold SolanaOpening.levelBoundAt
-  cases h : BinPcsAffine.levelBound n d a m bigD with
-  | none => rfl
-  | some big =>
-    have hlB : ∃ lB, BinPcsAffine.johnsonList n (BinPcsAffine.levelB n d a) (d + 1) = some lB ∧
-        lB * 2 ^ 320 ≤ big := by
-      unfold BinPcsAffine.levelBound at h
-      dsimp only at h
-      split at h
-      · cases h
-      split at h
-      · cases h
-      split at h
-      · rename_i hb
-        cases hj : BinPcsAffine.johnsonList n (BinPcsAffine.levelB n d a) (d + 1) with
-        | none => rw [hj] at h; cases h
-        | some lB =>
-          rw [hj] at h
-          cases hi : BinPcsAffine.interpolationHolds n d a m bigD with
-          | none => rw [hi] at h; cases h
-          | some bigM =>
-            rw [hi] at h
-            simp only [Option.some.injEq] at h
-            refine ⟨lB, rfl, ?_⟩
-            rw [← h]
-            exact Nat.le_add_right_of_le (Nat.le_add_right _ _)
-      · cases h
-    obtain ⟨lB, hj, hle⟩ := hlB
-    simp only [Option.bind_eq_bind, Option.bind_some, hj, Option.pure_def, Option.some.injEq]
-    show big - lB * 2 ^ 320 + lB * 2 ^ 320 = big
-    exact Nat.sub_add_cancel hle
-
-theorem mcaSumAt_320 (w r f c m bigD : Nat) :
-    SolanaOpening.mcaSumAt 320 w r f c m bigD = BinPcsAffine.mcaSum w r f c m bigD := by
-  unfold SolanaOpening.mcaSumAt BinPcsAffine.mcaSum
-  congr 1
-  funext acc i
-  cases acc <;> cases BinPcsAffine.level w r f c (i + 1) <;> simp [levelBoundAt_320]
-
-/-! ## The opening's round-by-round error at width `b` -/
-
-/-- `BinPcsAffine.proximity` at `q = 2^b`: the list bound `l` (its hypotheses do not involve `q`)
-and `mca_b`. -/
-def proximityAt (b : Nat) (r : Row) : Option (Nat × Nat) :=
-  match r.shape.proximity with
-  | none => none
-  | some (l, _) => (SolanaOpening.mcaSumAt b r.shape.wordVars r.logInvRate r.finalVars r.agreement
-      r.mcaM r.mcaD).map fun mca => (l, mca)
-
-theorem proximityAt_320 (r : Row) : proximityAt 320 r = r.shape.proximity := by
-  unfold proximityAt
-  cases hp : r.shape.proximity with
-  | none => rfl
-  | some lm =>
-    obtain ⟨l, mca⟩ := lm
-    simp only
-    rw [mcaSumAt_320]
-    unfold Dsig.Spine.BinPcsShape.proximity BinPcsAffine.proximity at hp
-    split at hp
-    · cases hp
-    · split at hp
-      · rename_i l' mca' _ hm
-        simp only [Option.some.injEq, Prod.mk.injEq] at hp
-        obtain ⟨rfl, rfl⟩ := hp
-        simp only [Dsig.Spine.BinPcsShape.wordVars, Row.shape] at hm ⊢
-        rw [hm]; rfl
-      · cases hp
-
-/-- `binPcsRbrErrorPow` at `q = 2^b` (at the list bound and `mca` the analysis gives; `0` and `0`
-when it fails, as `listBound` and `mcaNum` are). -/
+/-- The opening's round-by-round error at `q = 2^b` (at the list bound and `mca_b` the analysis
+gives, `BinPcsShape.proximityAt`; `0` and `0` when it fails, as `listBound` and `mcaNumAt` are). -/
 def rbrAt (b : Nat) (r : Row) : Frac :=
-  let lm := (proximityAt b r).getD (0, 0)
+  let lm := (r.shape.proximityAt b).getD (0, 0)
   Frac.max (Frac.max ⟨lm.1 * (Row.maxClaims - 1), 2 ^ b, Nat.two_pow_pos b⟩
       ⟨(b - 1) * lm.1, 2 ^ b, Nat.two_pow_pos b⟩)
     (Frac.max ⟨2 * lm.1, 2 ^ b, Nat.two_pow_pos b⟩
       (binPcsQueryTerm r.shape * Frac.twoNeg r.credit + ⟨lm.2, 2 ^ (2 * b), Nat.two_pow_pos _⟩))
 
-/-- At `b = 320`, `rbrAt` is the opening's accounting `binPcsRbrErrorPow` over `GF(2^320)`. -/
-theorem rbrAt_320 (r : Row) :
-    rbrAt 320 r = binPcsRbrErrorPow r.shape r.credit r.shape.listBound Row.maxClaims := by
-  unfold rbrAt binPcsRbrErrorPow Dsig.Spine.BinPcsShape.listBound
-    Dsig.Spine.BinPcsShape.mcaNum
-  rw [proximityAt_320]
-  cases r.shape.proximity with
-  | none => simp only [Option.getD_none]; rfl
-  | some lm => simp only [Option.getD_some]; rfl
+/-- At every width `b`, `rbrAt` is the opening's accounting `binPcsRbrErrorPow b` over a field of
+`b` bits, at the row's list bound and `1024` claims. -/
+theorem rbrAt_eq (b : Nat) (r : Row) :
+    rbrAt b r = binPcsRbrErrorPow b r.shape r.credit r.shape.listBound Row.maxClaims := by
+  have key : (r.shape.proximityAt b).getD (0, 0) = (r.shape.listBound, r.shape.mcaNumAt b) := by
+    cases hp : r.shape.proximity with
+    | none =>
+      have h0 : r.shape.proximityAt b = none := by
+        unfold Dsig.Spine.BinPcsShape.proximityAt; rw [hp]
+      unfold Dsig.Spine.BinPcsShape.listBound Dsig.Spine.BinPcsShape.mcaNumAt
+      rw [h0, hp]; rfl
+    | some lm =>
+      obtain ⟨l, mca⟩ := lm
+      rw [Dsig.Spine.BinPcsShape.proximityAt_eq_some r.shape b hp]
+      unfold Dsig.Spine.BinPcsShape.listBound; rw [hp]; rfl
+  unfold rbrAt binPcsRbrErrorPow
+  dsimp only
+  rw [key]; rfl
 
 end Width
 
@@ -257,10 +194,10 @@ namespace Row
 target's field width. -/
 def rbr (r : Row) : Frac := rbrAt r.target.fieldBits r
 
-/-- In a field of `320` bits the row's error is the opening's accounting over `GF(2^320)`. -/
-theorem rbr_of_320 {r : Row} (h : r.target.fieldBits = 320) :
-    r.rbr = binPcsRbrErrorPow r.shape r.credit r.shape.listBound maxClaims := by
-  rw [rbr, h, rbrAt_320]
+/-- The row's error is the opening's accounting over a field of the target's width. -/
+theorem rbr_eq (r : Row) :
+    r.rbr = binPcsRbrErrorPow r.target.fieldBits r.shape r.credit r.shape.listBound maxClaims :=
+  rbrAt_eq _ r
 
 /-- The round-by-round level the targets are held to: `2^-192` classical, `2^-264` QROM, `2^-284`
 QROM-148 (`2^-(148 + 136)`), `2^-128` common, `2^-168` Everyday80 (`104 + 64`; its envelopes,
@@ -408,39 +345,39 @@ section Opening
 open Dsig.Spine
 open Dsig.BinField Dsig.Piop Dsig.Crypto.RingSwitchSubfield Dsig.Piop.Twist CommRingOps
 
-/-- **The verifier statement at a row.** For every list of at most `1024` claims on
-`6 + wordVars` variables, every prover strategy, every `N > 0` (the `N · 2^powBits` grinding
-words), and every committed word with list `members` (each with its honest sum-check data): if the
-strategy's BaseFold acceptance satisfies `CWYZ26_AffineBaseFoldSound` at the row's shape (which
-also bounds `members.length` by the row's list bound), every member fails some claim, and no Merkle
-collision occurs, the grinding check and `binPcsVerifyAt` together accept on at most a
-`2^-openingBits` fraction of the joint words and verifier coins. -/
+/-- **The verifier statement at a row.** Over every challenge field `F` of the row's width
+(`F.bits = Target.fieldBits`: `bin320`, and `bin192` for Everyday80 after the switch), for every
+list of at most `1024` claims on `6 + wordVars` variables, every prover strategy, every `N > 0` (the
+`N · 2^powBits` grinding words), and every committed word with list `members` (each with its honest
+sum-check data): if the strategy's BaseFold acceptance satisfies `CWYZ26_AffineBaseFoldSound` at the
+row's shape (which also bounds `members.length` by the row's list bound), every member fails some
+claim, and no Merkle collision occurs, the grinding check and `binPcsVerifyAt` together accept on at
+most a `2^-openingBits` fraction of the joint words and verifier coins. -/
 def Row.OpeningSound (r : Row) : Prop :=
-  ∀ (N : Nat) (_ : 0 < N) (claims : List (Claim BinExt320))
+  ∀ (F : ChallengeField) (_ : F.bits = r.target.fieldBits) (N : Nat) (_ : 0 < N)
+    (claims : List (Claim F.E))
     (_ : claims.length ≤ Row.maxClaims)
     (_ : ∀ cl ∈ claims, cl.1.length = 6 + r.shape.wordVars)
-    (laneEvals : Nat → Nat → BinExt320)
-    (ringP : BinExt320 → BinExt320 → List (BinExt320 × BinExt320) →
-      UniPoly BinExt320 × UniPoly BinExt320)
-    (finalOf : BinExt320 → BinExt320 → List (BinExt320 × BinExt320) → List BinExt320)
-    (finalEval : List BinExt320 → List BinExt320 → BinExt320)
-    (wEval : BinExt320 → BinExt320 → List BinExt320 → BinExt320)
-    (baseFoldAccepts : BinExt320 → BinExt320 → List (BinExt320 × BinExt320) → List BinExt320 →
-      List Nat → Bool)
-    (merkleCollision : Prop) (members : List BinPcsMember)
+    (laneEvals : Nat → Nat → F.E)
+    (ringP : F.E → F.E → List (F.E × F.E) → UniPoly F.E × UniPoly F.E)
+    (finalOf : F.E → F.E → List (F.E × F.E) → List F.E)
+    (finalEval : List F.E → List F.E → F.E)
+    (wEval : F.E → F.E → List F.E → F.E)
+    (baseFoldAccepts : F.E → F.E → List (F.E × F.E) → List F.E → List Nat → Bool)
+    (merkleCollision : Prop) (members : List (BinPcsMember F))
     (_ : ∀ m ∈ members, m.Honest r.shape claims finalEval wEval)
-    (_ : ∀ η α, CWYZ26_AffineBaseFoldSound r.shape (baseFoldAccepts η α)
+    (_ : ∀ η α, CWYZ26_AffineBaseFoldSound F r.shape (baseFoldAccepts η α)
       (members.map BinPcsMember.trueFinal) merkleCollision)
     (_ : ∀ m ∈ members, ∃ cl ∈ claims, ¬ cl.Holds (committedBitTable m.wTable))
     (_ : ¬ merkleCollision),
     let p := r.shape
-    let S := BinExt320.elems
+    let S := F.elems
     let AllCoins := coinPairs (coinPairs S S)
       (coinPairs (tuples (coinPairs S S) p.wordVars) (words p.numFibers p.queries))
     let AllCoinsPow := coinPairs (List.range (N * 2 ^ r.powBits)) AllCoins
     let accPow := AllCoinsPow.filter fun c =>
       (c.1 % 2 ^ r.powBits == 0) &&
-      binPcsVerifyAt p claims laneEvals ringP finalOf finalEval wEval baseFoldAccepts
+      binPcsVerifyAt F p claims laneEvals ringP finalOf finalEval wEval baseFoldAccepts
         c.2.1.1 c.2.1.2 c.2.2.1 c.2.2.2
     Frac.ofDiv accPow.length AllCoinsPow.length ≤ Frac.twoNeg r.openingBits
 
@@ -454,26 +391,28 @@ theorem Row.credit_le (r : Row) : r.credit ≤ r.powBits := by
 
 /-- The conditional verifier argument uses the error and round bounds.
 Keeping those premises explicit allows a research schedule to be checked
-without expanding the production constructor's accepted shapes. `h320`: the statement is the
-opening's model over `GF(2^320)`, so the row's error is taken at `320` bits. -/
-theorem Row.openingSound_of_bounds {r : Row} (h320 : r.target.fieldBits = 320)
+without expanding the production constructor's accepted shapes. The row's error is taken at its
+target's width, which is the width of every field the statement quantifies over. -/
+theorem Row.openingSound_of_bounds {r : Row}
     (herr : r.rbr ≤ Frac.twoNeg r.rbrBits)
     (hrounds : 3 + r.shape.wordVars ≤ 256) : r.OpeningSound := by
-  intro N hN claims hK hclLen laneEvals ringP finalOf finalEval wEval baseFoldAccepts
+  intro F hF N hN claims hK hclLen laneEvals ringP finalOf finalEval wEval baseFoldAccepts
     merkleCollision members hhonest hbf hfalse hnocoll
   intro p S AllCoins AllCoinsPow accPow
-  have hpow := binPcs_pow_opening_sound r.shape r.powBits r.credit r.credit_le N hN claims hclLen
+  have hpow := binPcs_pow_opening_sound F r.shape r.powBits r.credit r.credit_le N hN claims hclLen
     laneEvals ringP finalOf finalEval wEval baseFoldAccepts merkleCollision members hhonest hbf
     hfalse hnocoll
   have hl : members.length ≤ r.shape.listBound := by
     have h := (hbf zero zero).1
     rwa [List.length_map] at h
-  have hbridge := binPcsSoundnessErrorPow_le_rounds_mul_rbr r.shape r.credit members.length
+  have hbridge := binPcsSoundnessErrorPow_le_rounds_mul_rbr F.bits r.shape r.credit members.length
     claims.length
-  have hrbr : binPcsRbrErrorPow r.shape r.credit members.length claims.length ≤
+  have hrbr : binPcsRbrErrorPow F.bits r.shape r.credit members.length claims.length ≤
       Frac.twoNeg (r.openingBits + 8) := by
     rw [← Row.rbrBits_eq]
-    exact Frac.le_trans (binPcsRbrErrorPow_mono r.shape r.credit hl hK) (Row.rbr_of_320 h320 ▸ herr)
+    refine Frac.le_trans (binPcsRbrErrorPow_mono F.bits r.shape r.credit hl hK) ?_
+    rw [hF, ← Row.rbr_eq]
+    exact herr
   exact Frac.le_trans hpow (Frac.le_trans hbridge
     (rounds_mul_twoNeg _ r.openingBits hrounds _ hrbr))
 
@@ -482,8 +421,7 @@ theorem Row.openingSound_of_bounds {r : Row} (h320 : r.target.fieldBits = 320)
 the `CWYZ26` hypothesis) and the claim count, the bridge to the round-by-round error
 (`binPcsSoundnessErrorPow_le_rounds_mul_rbr`, `3 + wordVars` rounds), and the row's level. -/
 theorem Row.openingSound_of_meets {r : Row} (h : r.meets = true) : r.OpeningSound :=
-  Row.openingSound_of_bounds r.target.fieldBits_eq_320 (Row.rbr_le_of_meets h)
-    (Row.rounds_le_256_of_meets h)
+  Row.openingSound_of_bounds (Row.rbr_le_of_meets h) (Row.rounds_le_256_of_meets h)
 
 /-- **`rows_opening_sound`.** Every row of a list whose rows all `meet` has the verifier
 statement `Row.OpeningSound`. -/
@@ -493,6 +431,7 @@ theorem rows_opening_sound (rows : List Row) (h : rows.all Row.meets = true) :
 
 end Opening
 
-#assert_std_axioms Row.openingSound_of_meets rows_opening_sound
+#assert_std_axioms Row.openingSound_of_meets Row.openingSound_of_bounds rows_opening_sound Row.rbr_eq
+  rbrAt_eq
 
 end Dsig.ConcreteSecurity.BinPcsPlan

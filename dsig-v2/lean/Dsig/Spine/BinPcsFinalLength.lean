@@ -292,7 +292,7 @@ fibers at every fold coin. -/
 theorem CWYZ26_needs_zero_member (trueFinals : List (List (E × E) → List E))
     (hmiss : ∀ rFold, ∀ tf ∈ trueFinals, tf rFold ≠ List.replicate (2 ^ 6 + 1) zero)
     (merkleCollision : Prop) (hnc : ¬ merkleCollision) (η α : E) :
-    ¬ CWYZ26_AffineBaseFoldSound row13.shape (baseFoldOf (.turboShake 48) row13 zeroRoot zeroPf η α) trueFinals
+    ¬ CWYZ26_AffineBaseFoldSound bin320 row13.shape (baseFoldOf (.turboShake 48) row13 zeroRoot zeroPf η α) trueFinals
       merkleCollision := by
   rintro ⟨_, h⟩
   obtain ⟨badFold, goodFib, ha, hb, hc⟩ := h hnc fun _ => List.replicate (2 ^ 6 + 1) zero

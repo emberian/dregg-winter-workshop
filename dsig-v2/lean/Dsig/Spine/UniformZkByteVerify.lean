@@ -620,7 +620,8 @@ theorem UniformPlanConfig.planDeployableValid_implies_specValid (u : UniformPlan
     u.toUniformPlanSpec.Valid ∧ u.row.meets = true ∧ u.row.OpeningSound := by
   obtain ⟨hsh, _, hmeets, _, _⟩ := (UniformPlanConfig.planDeployableValid_iff u).mp h
   have hiff := (UniformPlanConfig.planShapeValid_iff u).mp hsh
-  refine ⟨⟨Row.openingSound_of_meets hmeets, hiff.2.1, hiff.2.2.1, hiff.2.2.2.1, hiff.2.2.2.2.2.1⟩,
+  have h320 : u.row.target.fieldBits = 320 := by cases u.row.target <;> rfl
+  refine ⟨⟨Row.openingSound_of_meets hmeets, hiff.2.1, hiff.2.2.1, hiff.2.2.2.1, hiff.2.2.2.2.2.1, h320⟩,
     hmeets, Row.openingSound_of_meets hmeets⟩
 
 theorem mkPlanFromRow_valid (r : Row) (tTag : Nat) (u : UniformPlanConfig)
@@ -946,7 +947,7 @@ theorem verifyUniformSlabZkBytes_sound_exists_sat
     (andTermEval : List E → List E → E)
     (cStmt₀ : Dsig.Spine.UniformZkVerifySound.Zku1StmtCoin)
     (traceCollision : Prop) (hnocoll : ¬ traceCollision)
-    (members : List Dsig.Spine.BinPcsMember)
+    (members : List (Dsig.Spine.BinPcsMember bin320))
     (hSoundCtx : ∀ v : Zku1Verified,
       verifyUniformSlabZkWith c pubIo ByteArray.empty none dest proofBytes = .ok v →
         v.plan.planDeployableValid = true ∧
@@ -965,7 +966,7 @@ theorem verifyUniformSlabZkBytes_sound_exists_sat
         (∀ cs, ∀ m ∈ members,
           m.Honest v.plan.row.shape (claimsOf cs) (finalEvalOf v.plan.row.finalVars)
             (wEvalOf (claimsOf cs))) ∧
-        (∀ cs η α, Dsig.Spine.CWYZ26_AffineBaseFoldSound v.plan.row.shape
+        (∀ cs η α, Dsig.Spine.CWYZ26_AffineBaseFoldSound bin320 v.plan.row.shape
           (baseFoldOf (.turboShake v.plan.row.target.digestBytes) v.plan.row v.wire.opening.root (pfOf cs) η α)
           (members.map Dsig.Spine.BinPcsMember.trueFinal) traceCollision) ∧
         (let AllZku1 := Dsig.Spine.UniformZkVerifySound.zku1CoinSpace v.plan.row N rowVars

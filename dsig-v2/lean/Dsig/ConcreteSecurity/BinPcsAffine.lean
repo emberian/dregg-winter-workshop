@@ -265,6 +265,97 @@ def proximity (w r f c m bigD : Nat) : Option (Nat × Nat) :=
     | some l, some mca => some (l, mca)
     | _, _ => none
 
+/-- Theorem 4.10's numerator `N` (`eps <= N / q^2`) at `q = 2^logF`: `levelBound`'s, whose `l_B q`
+term is taken at `2^logField`, with that term at `2^logF`. -/
+def levelBoundAt (logF n d a m bigD : Nat) : Option Nat := do
+  let big ← levelBound n d a m bigD
+  let lB ← johnsonList n (levelB n d a) (d + 1)
+  return big - lB * 2 ^ logField + lB * 2 ^ logF
+
+/-- `sum_(j = 1)^k N_j` at `q = 2^logF`, when every level's bound exists: the folds' MCA numerator
+over a challenge field of `logF` bits. -/
+def mcaSumAt (logF w r f c m bigD : Nat) : Option Nat :=
+  (List.range (w - f)).foldl
+    (fun acc i => match acc, level w r f c (i + 1) with
+      | some s, some (n, d, a) => (levelBoundAt logF n d a m bigD).map (s + ·)
+      | _, _ => none)
+    (some 0)
+
+/-- A level bound that exists has its Johnson list bound, at most the bound's `l_B q` term. -/
+theorem johnsonList_of_levelBound {n d a m bigD big : Nat} (h : levelBound n d a m bigD = some big) :
+    ∃ lB, johnsonList n (levelB n d a) (d + 1) = some lB ∧ lB * 2 ^ logField ≤ big := by
+  unfold levelBound at h
+  dsimp only at h
+  split at h
+  · cases h
+  split at h
+  · cases h
+  split at h
+  · cases hj : johnsonList n (levelB n d a) (d + 1) with
+    | none => rw [hj] at h; cases h
+    | some lB =>
+      rw [hj] at h
+      cases hi : interpolationHolds n d a m bigD with
+      | none => rw [hi] at h; cases h
+      | some bigM =>
+        rw [hi] at h
+        simp only [Option.some.injEq] at h
+        refine ⟨lB, rfl, ?_⟩
+        rw [← h]
+        exact Nat.le_add_right_of_le (Nat.le_add_right _ _)
+  · cases h
+
+theorem levelBoundAt_320 (n d a m bigD : Nat) : levelBoundAt 320 n d a m bigD = levelBound n d a m bigD := by
+  unfold levelBoundAt
+  cases h : levelBound n d a m bigD with
+  | none => rfl
+  | some big =>
+    obtain ⟨lB, hj, hle⟩ := johnsonList_of_levelBound h
+    simp only [Option.bind_eq_bind, Option.bind_some, hj, Option.pure_def, Option.some.injEq]
+    show big - lB * 2 ^ 320 + lB * 2 ^ 320 = big
+    exact Nat.sub_add_cancel hle
+
+/-- The bound at `q = 2^logF` exists exactly when Theorem 4.10's hypotheses hold, whatever `logF`. -/
+theorem levelBoundAt_isSome (logF n d a m bigD : Nat) :
+    (levelBoundAt logF n d a m bigD).isSome = (levelBound n d a m bigD).isSome := by
+  unfold levelBoundAt
+  cases h : levelBound n d a m bigD with
+  | none => rfl
+  | some big =>
+    obtain ⟨lB, hj, _⟩ := johnsonList_of_levelBound h
+    simp only [Option.bind_eq_bind, Option.bind_some, hj, Option.pure_def, Option.isSome_some]
+
+theorem foldl_isSome_congr {β : Type} (f g : Option Nat → β → Option Nat)
+    (hfg : ∀ a b i, a.isSome = b.isSome → (f a i).isSome = (g b i).isSome) :
+    ∀ (L : List β) (a b : Option Nat), a.isSome = b.isSome → (L.foldl f a).isSome = (L.foldl g b).isSome
+  | [], _, _, h => h
+  | i :: L, a, b, h => foldl_isSome_congr f g hfg L (f a i) (g b i) (hfg a b i h)
+
+/-- The folds' numerator at `q = 2^logF` exists exactly when it does at `2^logField`. -/
+theorem mcaSumAt_isSome (logF w r f c m bigD : Nat) :
+    (mcaSumAt logF w r f c m bigD).isSome = (mcaSum w r f c m bigD).isSome := by
+  unfold mcaSumAt mcaSum
+  refine foldl_isSome_congr _ _ (fun a b i h => ?_) _ _ _ rfl
+  cases a with
+  | none => cases b with
+    | none => rfl
+    | some _ => exact absurd h (by simp)
+  | some s => cases b with
+    | none => exact absurd h (by simp)
+    | some s' =>
+      cases level w r f c (i + 1) with
+      | none => rfl
+      | some x =>
+        obtain ⟨n, d, a⟩ := x
+        simp only [Option.isSome_map]
+        exact levelBoundAt_isSome logF n d a m bigD
+
+theorem mcaSumAt_320 (w r f c m bigD : Nat) : mcaSumAt 320 w r f c m bigD = mcaSum w r f c m bigD := by
+  unfold mcaSumAt mcaSum
+  congr 1
+  funext acc i
+  cases acc <;> cases level w r f c (i + 1) <;> simp [levelBoundAt_320]
+
 /-- **`[CWYZ26]` Remark 5.3's instance** (`remark_5_3_instance` in `accounting.rs`): `n = 2^20`,
 `d = 2^18`, `A = 576717`, `m = 3`, `D = 49` satisfy (4.5) with `M = 6`, in closed form and as sums;
 the paper's `B = 567980` has `l_B = 6`; one less multiplicity (`m = 2`, `D = 49`) fails. -/
@@ -282,6 +373,7 @@ theorem ceilSqrt_samples :
     IsCeilSqrt (2 ^ 127 * 3 + 12345) (ceilSqrt (2 ^ 127 * 3 + 12345)) := by
   decide +kernel
 
-#assert_std_axioms remark_5_3_instance ceilSqrt_samples interpolationHolds_isSome_eq_sums
+#assert_std_axioms remark_5_3_instance ceilSqrt_samples interpolationHolds_isSome_eq_sums levelBoundAt_320
+  mcaSumAt_320 johnsonList_of_levelBound levelBoundAt_isSome mcaSumAt_isSome
 
 end Dsig.ConcreteSecurity.BinPcsAffine

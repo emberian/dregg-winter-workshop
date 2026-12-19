@@ -48,14 +48,14 @@ def scalarMcaNum (r : Row) : Nat :=
 /-- The row's round-by-round error with the folds charged the scalar lower bound
 `scalarMcaNum / q` in place of `mca / q^2`. -/
 def rbrScalar (r : Row) : Frac :=
-  let q := Dsig.Spine.binPcsFieldSize
+  let q := (Dsig.Spine.binPcsFieldSize 320)
   let l := r.shape.listBound
   Frac.max
-    (Frac.max ⟨l * (maxClaims - 1), q, Dsig.Spine.binPcsFieldSize_pos⟩
-      ⟨319 * l, q, Dsig.Spine.binPcsFieldSize_pos⟩)
-    (Frac.max ⟨2 * l, q, Dsig.Spine.binPcsFieldSize_pos⟩
+    (Frac.max ⟨l * (maxClaims - 1), q, (Dsig.Spine.binPcsFieldSize_pos 320)⟩
+      ⟨319 * l, q, (Dsig.Spine.binPcsFieldSize_pos 320)⟩)
+    (Frac.max ⟨2 * l, q, (Dsig.Spine.binPcsFieldSize_pos 320)⟩
       (Dsig.Spine.binPcsQueryTerm r.shape * Frac.twoNeg r.credit +
-        ⟨r.scalarMcaNum, q, Dsig.Spine.binPcsFieldSize_pos⟩))
+        ⟨r.scalarMcaNum, q, (Dsig.Spine.binPcsFieldSize_pos 320)⟩))
 
 /-- The row's level and target with the scalar lower bound charged. -/
 def meetsScalar (r : Row) : Bool :=
