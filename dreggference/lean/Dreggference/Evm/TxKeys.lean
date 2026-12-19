@@ -157,7 +157,7 @@ def guardsOf : Tree → Nat → Nat
   | .branch _ nz z, n => guardsOf z (guardsOf nz n)
   | _, n => n
 
-/-- The frame's shape, plan, key circuit and, if `solve`, its witness. -/
+/-- The frame's shape, plan and public words; with `solve`, also its key circuit, row counts and witness. -/
 def keyFrame (feats : List Feature) (fr : FrameRec) (solve : Bool) : IO KeyRes := do
   let code := fr.ctx.code
   let some r0 := fr.runs[0]? | throw (IO.userError s!"frame {fr.frame}: no run")
@@ -182,9 +182,13 @@ def keyFrame (feats : List Feature) (fr : FrameRec) (solve : Bool) : IO KeyRes :
     | none => return { base with shape := sh }
     | some p =>
       let P := p.spec
+      let pubV := (pubWords P env).flatMap limbs64
+      -- without a witness to solve, the statement's words are all a check reads: no circuit is lowered
+      if !solve then
+        return { base with shape := sh, plan := some p, pubV := pubV, ordered := defsOrdered P.defs,
+                           hyp := keyHypB P pubV env }
       let r := (lowerPathH P).run SlabSt.empty
       let cc := r.2.toCircuit
-      let pubV := (pubWords P env).flatMap limbs64
       let sc := sharedCost (P.defs.map Prod.snd ++ P.conds.map Prod.fst ++ P.outs)
       -- the key the receiver computes (`pathKey`): the circuit with its permutations as calls,
       -- linearly eliminated (`keyOfWith_fst`)
@@ -205,7 +209,6 @@ def keyFrame (feats : List Feature) (fr : FrameRec) (solve : Bool) : IO KeyRes :
           ordered := defsOrdered P.defs
           hyp := keyHypB P pubV env
           missing := sc.missing }
-      if !solve then return kr
       match SlabSolve.solve cc r.1.2 (cc.pubIoWords.zip pubV) with
       | .error e => return { kr with sat := some false, failure := s!"solve: {e}" }
       | .ok wit =>
@@ -220,29 +223,6 @@ def keyFrame (feats : List Feature) (fr : FrameRec) (solve : Bool) : IO KeyRes :
 /-- The frames of the transaction whose parent is `fr`, with the instruction that opened them. -/
 def kidsOf (frames : Array FrameRec) (fr : FrameRec) : Array FrameRec :=
   frames.filter fun k => (k.parent.map (·.1)) == some fr.frame
-
-/-- `CallTree.res` of the recorded frames, computed: the frame's path tree at `cr`, if its
-statement applies there (`keyStmt`), read with each child's settled result from the child frame's
-own linked result. -/
-partial def linkedRes (frames : Array FrameRec) (keys : Std.HashMap Nat KeyRes) (feats : List Feature)
-    (fr : FrameRec) (cr : Frame.Running) : Option Res := do
-  let k ← keys[fr.frame]?
-  let p ← k.plan
-  let env := frameEnv p.spec cr k.env.obs k.env.rd
-  let applies := cr.pc == 0 && cr.state.machine.stack.isEmpty && cr.state.machine.memory.size == 0 &&
-    cr.context.code == k.bytes && keyHypB p.spec k.pubV env
-  if !applies then none
-  let kids := kidsOf frames fr
-  let sub : Frame → Option (Except Fault Frame.Result) := fun child =>
-    match enter child with
-    | .done r => some r
-    | .run cr' =>
-      -- the first child frame whose statement applies (`CallTree.first`)
-      (kids.toList.filter fun k => k.message.gas == child.message.gas &&
-          k.ctx.calldata == child.message.context.calldata &&
-          k.ctx.recipient == child.message.context.recipient).firstM (m := Option)
-        (fun kf => linkedRes frames keys feats kf cr') |>.bind (Res.settled child)
-  return p.path.runWith sub env (strip cr.state)
 
 /-- Every call node of a path tree, in order, with the environment's words. -/
 def callNodes : Tree → List (MessageOp × List Expr × Data × Nat)
@@ -462,8 +442,9 @@ transaction's net reads and writes (`Acc.net`): what `TxTreeStmt.keyTree_rootRun
 published accesses `evs`, evaluated on a recorded transaction. -/
 
 /-- The words the block's table gives a frame's accesses, read off its run from `e`: per
-observation, the view's word at the observed key; per call, the caller's and the callee's account
-words before the value moves. -/
+observation, the view's word at the observed key; per call, the caller's account word before the
+value moves and the callee's as the transfer reads it (after the caller's debit when they are the
+same account). -/
 def wordsRun (sub : Frame → Option (Except Fault Frame.Result)) (env : Env) :
     Tree → Frame.State → BlockLog.Words → BlockLog.Words
   | .charge n k, e, w =>
@@ -507,8 +488,13 @@ def wordsRun (sub : Frame → Option (Except Fault Frame.Result)) (env : Env) :
     | .done (.ok s) => wordsRun sub env k (strip s) w
     | .spawn child p =>
       let st := child.checkpoint.world.state
-      let w := { w with caller := setAt w.caller i (BlockLog.acctW (st.get child.message.context.caller)),
-                        callee := setAt w.callee i (BlockLog.acctW (st.get child.message.context.recipient)) }
+      let ctx := child.message.context
+      let Wc := BlockLog.acctW (st.get ctx.caller)
+      -- the recipient's word as the transfer reads it: after the caller's debit when they are one
+      -- account (`CALLCODE`, or a call to itself; `CallTreeAcc.xferAcc`)
+      let We := if ctx.recipient = ctx.caller then { Wc with balance := (Wc.balance.toU256 - ctx.value).toNat }
+        else BlockLog.acctW (st.get ctx.recipient)
+      let w := { w with caller := setAt w.caller i Wc, callee := setAt w.callee i We }
       match sub child with
       | none => w
       | some x =>
@@ -517,34 +503,140 @@ def wordsRun (sub : Frame → Option (Except Fault Frame.Result)) (env : Env) :
         | .error _ => w
   | _, _, w => w
 
-/-- The child frame of `fr` whose statement applies to a child's running frame (`CallTree.first`). -/
-def pickKid (frames : Array FrameRec) (keys : Std.HashMap Nat KeyRes) (feats : List Feature) (fr : FrameRec)
-    (child : Frame) (cr' : Frame.Running) : Option FrameRec :=
-  (kidsOf frames fr).toList.find? fun kf => kf.message.gas == child.message.gas &&
-    kf.ctx.calldata == child.message.context.calldata && kf.ctx.recipient == child.message.context.recipient &&
-    (linkedRes frames keys feats kf cr').isSome
-
-/-- `KeyTree.acc` of the recorded frames, computed, with the table's words read off the run. -/
-partial def linkedAcc (frames : Array FrameRec) (keys : Std.HashMap Nat KeyRes) (feats : List Feature)
-    (fr : FrameRec) (cr : Frame.Running) : Option (List BlockLog.Acc) := do
-  let k ← keys[fr.frame]?
+/-- A frame's statement at a running frame (`keyStmt`), decided: its plan and environment when the
+frame runs the keyed code from its first instruction with empty stack and memory and its words meet
+`KeyHyp`. -/
+def appliesAt (k : KeyRes) (cr : Frame.Running) : Option (PathPlan × Env) := do
   let p ← k.plan
   let env := frameEnv p.spec cr k.env.obs k.env.rd
-  let _ ← linkedRes frames keys feats fr cr
+  if cr.pc == 0 && cr.state.machine.stack.isEmpty && cr.state.machine.memory.size == 0 &&
+      cr.context.code == k.bytes && keyHypB p.spec k.pubV env then some (p, env) else none
+
+/-- The child frame of `fr` whose statement applies to a child's running frame (`CallTree.first`:
+the first, in the recorded order, with the child's gas, call data and recipient). -/
+def pickKid (frames : Array FrameRec) (keys : Std.HashMap Nat KeyRes) (fr : FrameRec) (child : Frame)
+    (cr' : Frame.Running) : Option FrameRec :=
+  (kidsOf frames fr).toList.find? fun kf => kf.message.gas == child.message.gas &&
+    kf.ctx.calldata == child.message.context.calldata && kf.ctx.recipient == child.message.context.recipient &&
+    ((keys[kf.frame]?).bind fun k => appliesAt k cr').isSome
+
+/-- A frame's statement evaluated at a running frame: its linked result (`CallTree.res`) and its
+accesses (`KeyTree.acc`). -/
+structure Linked where
+  res : Res
+  acc : List BlockLog.Acc
+
+/-- One child a frame's linked run opens: the child, its settled result and its accesses. -/
+structure KidRun where
+  child : Frame
+  x : Option (Except Fault Frame.Result)
+  acc : List BlockLog.Acc
+
+/-- The same child of one evaluation of its caller: within one run of the caller's tree two call
+nodes open children that differ in one of these words. -/
+def sameChild (a b : Frame) : Bool :=
+  a.message.gas == b.message.gas && a.checkpoint.machine.gasLeft == b.checkpoint.machine.gasLeft &&
+    a.message.context.calldata == b.message.context.calldata &&
+    a.message.context.recipient == b.message.context.recipient &&
+    a.message.context.caller == b.message.context.caller && a.message.context.value == b.message.context.value
+
+mutual
+/-- **A frame's statement evaluated once.** Every child the linked run of the frame's tree opens is
+evaluated once (`kidsRun`, in the run's order, each at the running frame the caller's tree computes);
+the result, the table's words (`wordsRun`), the gas words (`gasWordsRun`, children's results the
+linked ones) and the accesses (`Sym.Tree.acc`) then read the children from that list. -/
+partial def evalFrame (frames : Array FrameRec) (keys : Std.HashMap Nat KeyRes) (fr : FrameRec)
+    (cr : Frame.Running) : Option Linked := do
+  let k ← keys[fr.frame]?
+  let (p, env) ← appliesAt k cr
+  let e0 := strip cr.state
+  let kids := kidsRun frames keys fr env p.path e0 []
+  let find := fun (child : Frame) => kids.find? fun kr => sameChild kr.child child
   let sub : Frame → Option (Except Fault Frame.Result) := fun child =>
     match enter child with
     | .done r => some r
-    | .run cr' => (pickKid frames keys feats fr child cr').bind fun kf =>
-        (linkedRes frames keys feats kf cr').bind (Res.settled child)
+    | .run _ => (find child).bind (·.x)
   let subAcc : Frame → List BlockLog.Acc := fun child =>
     match enter child with
     | .done _ => []
-    | .run cr' => ((pickKid frames keys feats fr child cr').bind fun kf => linkedAcc frames keys feats kf cr').getD []
-  let wd := wordsRun sub env p.path (strip cr.state) {}
-  -- the gas words' cold bits are the run's; children settle as Jaune runs them (`realSub`), which the
-  -- linked results equal wherever `wordsRun`'s do
-  let env := { env with gas := gasWordsRun realSub env p.path (strip cr.state) {} }
-  return p.path.acc subAcc sub wd env (origOf env.ctx cr.state) (gaugeOf env.ctx (strip cr.state)) (strip cr.state)
+    | .run _ => ((find child).map (·.acc)).getD []
+  let wd := wordsRun sub env p.path e0 {}
+  let envG := { env with gas := gasWordsRun sub env p.path e0 {} }
+  return ⟨p.path.runWith sub env e0,
+    p.path.acc subAcc sub wd envG (origOf env.ctx cr.state) (gaugeOf env.ctx e0) e0⟩
+
+/-- The children the linked run of a frame's tree opens, each evaluated once, newest first. -/
+partial def kidsRun (frames : Array FrameRec) (keys : Std.HashMap Nat KeyRes) (fr : FrameRec) (env : Env) :
+    Tree → Frame.State → List KidRun → List KidRun
+  | .charge n k, e, a =>
+    if n ≤ e.machine.gasLeft then kidsRun frames keys fr env k (setGas e (e.machine.gasLeft - n)) a else a
+  | .grow n sz rs k, e, a =>
+    let c := n + expCosts (sz.eval env) (rs.map fun r => ((r.1.eval env).toNat, r.2))
+    if c ≤ e.machine.gasLeft then kidsRun frames keys fr env k (setGas e (e.machine.gasLeft - c)) a else a
+  | .growR n wd b len sz rs k, e, a =>
+    let c := n + wd * ceilDiv (len.eval env).toNat 32 + b * (len.eval env).toNat +
+      expCosts (sz.eval env) (rs.map fun r => ((r.1.eval env).toNat, (r.2.eval env).toNat))
+    if c ≤ e.machine.gasLeft then kidsRun frames keys fr env k (setGas e (e.machine.gasLeft - c)) a else a
+  | .sload key k, e, a =>
+    match effStep env.ctx .sload [key.eval env] e with
+    | .ok e' => kidsRun frames keys fr env k e' a
+    | .error _ => a
+  | .sstore key val k, e, a =>
+    match effStep env.ctx .sstore [key.eval env, val.eval env] e with
+    | .ok e' => kidsRun frames keys fr env k e' a
+    | .error _ => a
+  | .log ts d k, e, a => kidsRun frames keys fr env k (e.addLog ⟨env.ctx.recipient, ts.map (·.eval env), d.bytes env⟩) a
+  | .logR ts h x l k, e, a =>
+    kidsRun frames keys fr env k (e.addLog ⟨env.ctx.recipient, ts.map (·.eval env), Mem.range env h x l⟩) a
+  | .branch c nz z, e, a => if c.eval env = 0 then kidsRun frames keys fr env z e a else kidsRun frames keys fr env nz e a
+  | .guard _ _ k, e, a => kidsRun frames keys fr env k e a
+  | .eff op args _ k, e, a =>
+    match effRun env.ctx op (args.map (·.eval env)) e with
+    | .ok (e', _) => kidsRun frames keys fr env k e' a
+    | .error _ => a
+  | .extcopy args msize _ k, e, a =>
+    match PlainOp.stepCore 0 env.ctx (bareCall e (args.map (·.eval env)) (msize.eval env) 0 []) .extcodecopy with
+    | .ok s => kidsRun frames keys fr env k (strip s) a
+    | .error _ => a
+  | .call op args msize input _ _ k, e, a =>
+    let vs := args.map (·.eval env)
+    kidOut frames keys fr env k a (MessageOp.step env.ctx (bareCall e vs (msize.eval env) (callArg op vs 0) (input.bytes env)) op)
+  | .callR op args msize h _ k, e, a =>
+    let vs := args.map (·.eval env)
+    kidOut frames keys fr env k a (MessageOp.step env.ctx (bareCall e vs (msize.eval env) (callArg op vs 0)
+      ((List.range (callArg op vs 1)).map fun q => h.byte env (callArg op vs 0 + q))) op)
+  | _, _, a => a
+
+/-- A call node's outcome: a child opened is evaluated once and recorded, and the run goes on from
+the state its caller resumes with. -/
+partial def kidOut (frames : Array FrameRec) (keys : Std.HashMap Nat KeyRes) (fr : FrameRec) (env : Env)
+    (k : Tree) (a : List KidRun) : MessageOp.Outcome → List KidRun
+  | .done (.error _) => a
+  | .done (.ok s) => kidsRun frames keys fr env k (strip s) a
+  | .spawn child p =>
+    let (x, ca) : Option (Except Fault Frame.Result) × List BlockLog.Acc := match enter child with
+      | .done r => (some r, [])
+      | .run cr' => match (pickKid frames keys fr child cr').bind fun kf => evalFrame frames keys kf cr' with
+        | some l => (Res.settled child l.res, l.acc)
+        | none => (none, [])
+    let a := ⟨child, x, ca⟩ :: a
+    match x with
+    | none => a
+    | some x =>
+      match resumeCaller env.ctx.block.rules child p x with
+      | .ok s => kidsRun frames keys fr env k (strip s) a
+      | .error _ => a
+end
+
+/-- `CallTree.res` of the recorded frames, computed (`evalFrame`). -/
+def linkedRes (frames : Array FrameRec) (keys : Std.HashMap Nat KeyRes) (fr : FrameRec) (cr : Frame.Running) :
+    Option Res :=
+  (evalFrame frames keys fr cr).map (·.res)
+
+/-- `KeyTree.acc` of the recorded frames, computed, with the table's words read off the run (`evalFrame`). -/
+def linkedAcc (frames : Array FrameRec) (keys : Std.HashMap Nat KeyRes) (fr : FrameRec) (cr : Frame.Running) :
+    Option (List BlockLog.Acc) :=
+  (evalFrame frames keys fr cr).map (·.acc)
 
 /-- The first touch whose warmth the warm replay does not see, named with its nesting depth. -/
 partial def firstWarmFail (d : Nat) : (BlockLog.Key → Bool) → List BlockLog.Acc → Option String
@@ -556,7 +648,7 @@ partial def firstWarmFail (d : Nat) : (BlockLog.Key → Bool) → List BlockLog.
     match firstWarmFail (d + 1) w evs with
     | some m => some m
     | none => match BlockLog.Acc.wsteps w evs with
-      | some w' => firstWarmFail d (if keep then fun x => w x || w' x else w) es
+      | some w' => firstWarmFail d (if keep then w' else w) es
       | none => some s!"depth {d}: frame"
   | w, _ :: es => firstWarmFail d w es
 
@@ -568,9 +660,9 @@ partial def accCount : List BlockLog.Acc → Nat
 
 /-- The root's accesses replayed on the view of its entry world, and the transaction's net reads
 and writes: `none` when both succeed, else what fails. -/
-def accCheck (frames : Array FrameRec) (keys : Std.HashMap Nat KeyRes) (feats : List Feature)
-    (fr : FrameRec) (cr : Frame.Running) : Nat × Option String :=
-  match linkedAcc frames keys feats fr cr with
+def accCheck (frames : Array FrameRec) (keys : Std.HashMap Nat KeyRes) (fr : FrameRec) (cr : Frame.Running) :
+    Nat × Option String :=
+  match linkedAcc frames keys fr cr with
   | none => (0, some "no accesses (a statement does not apply)")
   | some evs =>
     let n := accCount evs
