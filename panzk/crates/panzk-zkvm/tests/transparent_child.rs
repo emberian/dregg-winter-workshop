@@ -355,14 +355,13 @@ fn number(token: &str) -> u64 {
 /// that share one region absorb their index and segment words unchecked; the line
 /// `<selector> pins <absorbed word>..` lists them) must trap under that step's selector
 /// instead; the step of pinned words ends `Ok` on the trace and traps when any word it
-/// lists is changed. The book and the manifest are read when the test runs.
+/// lists is changed. The book and the manifest are read when the test runs; both are written by
+/// `scripts/emit-all panzk/transparent-q22`.
 #[test]
 fn emitted_run_regions_follow_the_trace() {
     let dir = fixture_dir();
-    let Ok(manifest) = std::fs::read_to_string(dir.join("manifest.txt")) else {
-        eprintln!("no {}: nothing was run", dir.join("manifest.txt").display());
-        return;
-    };
+    let manifest = std::fs::read_to_string(dir.join("manifest.txt"))
+        .unwrap_or_else(|e| panic!("{}: {e}; run `scripts/emit-all panzk/transparent-q22`", dir.join("manifest.txt").display()));
     let book_path = dir.join("transparent_runs.sembook");
     let book_bytes = std::fs::read(&book_path).unwrap_or_else(|e| panic!("{}: {e}", book_path.display()));
     let book = SemVmProgram::from_lean_book_bytes(&book_bytes).unwrap();
