@@ -343,7 +343,7 @@ theorem transfer_success_gas (ctx : CallContext) (hcode : ctx.code = code) (args
     rw [U256.toNat_sub_eq_of_le _ _ hle, U256.toNat_zero] at this
     exact hnA (U256.toNat_inj _ _ (by omega))
   obtain ⟨g', hmeter, hgg, hgr⟩ := meter_transfer_pattern hpr hnet hsen (origOf ctx s)
-    { ctx, store := storeOf ctx s } kSender kSender kSender vDebit kRecipient kRecipient vCredit
+    { ctx, store := storeOf ctx s } hstat kSender kSender kSender vDebit kRecipient kRecipient vCredit
     484 191 16 107 16 1948 (gaugeOf ctx s) _ _ _ _ hkA hkA hkA hvA hkB hkB hvB (Ne.symm hab)
     hoA hoB hcA hcB hnewA hnewB hvA0 hnB pA pB hpA hpB (by show _ ≤ s.machine.gasLeft; omega)
   have hlf : transferPath.2.leaf.isSome = true := by rw [hleaf]; rfl

@@ -275,37 +275,124 @@ theorem effStep_sstore_gauge {ctx : CallContext} (hp : Priced ctx.block.rules) (
 #assert_std_axioms effStep_sload_gauge effStep_sstore_gauge
 
 
-/-! ## A branch-free tree -/
+/-! ## Every node -/
 
-/-- A branch-free tree on a gauge alone: `none` when the gas runs out (or the tree has a branch
-or an undefined instruction, which `Tree.leaf` excludes). `orig` is the recipient's storage at
-the start of the transaction. -/
+/-- A charge of `p` on a gauge, leaving `g'`'s other fields: out of gas below `p`. -/
+def Gauge.pay (g : Gauge) (p : Nat) (g' : Gauge := g) : Option Gauge :=
+  if p ≤ g.gas then some { g' with gas := g.gas - p } else none
+
+/-- Whether the fork defines a plain instruction, as its family's row says (`PlainOp.family`). -/
+def effAvail (rules : ForkRules) (op : PlainOp) : Bool :=
+  match PlainOp.family op with
+  | .read row => row.available rules.opcodes
+  | .word row => row.available rules.opcodes
+  | .store .transient => (TstoreRow.ofRules rules).available rules.opcodes
+  | _ => true
+
+/-- The account access price of Jaune's read rows and calls (`GasSchedule.accessCost`) for a key
+that was cold or warm. -/
+def acctPrice (rules : ForkRules) (cold : Bool) : Nat :=
+  if cold then rules.gas.coldAccountAccess else Gas.warmStorageReadCost
+
+/-- An observing instruction (`Tree.eff`) on a gauge, its operands `vs`, its observations `out`:
+`SLOAD` priced by the gauge's warmth of the slot, which it warms; `BALANCE`, `EXTCODESIZE`,
+`EXTCODEHASH` by the cold bit of their observation (`GasWords.cold`) and the fork's code read
+surcharge; the fixed prices of `SELFBALANCE`, `TLOAD`, `GAS`, `RETURNDATASIZE`, `TSTORE` (a static
+frame halts at `TSTORE`). An instruction the fork does not define halts. -/
+def effMeter (rules : ForkRules) (env : Env) (op : PlainOp) (vs : List U256) (out : List Nat) (g : Gauge) :
+    Option Gauge :=
+  if !effAvail rules op then none
+  else
+    match op with
+    | .sload => g.sload (vs.headD 0)
+    | .balance | .extcodehash => g.pay (acctPrice rules (env.gas.cold (out.headD 0)))
+    | .extcodesize => g.pay (acctPrice rules (env.gas.cold (out.headD 0)) + rules.gas.codeReadSurcharge)
+    | .selfbalance => g.pay Gas.low
+    | .tload => g.pay Gas.warmStorageReadCost
+    | .gas | .returndatasize => g.pay Gas.base
+    | .tstore => if env.ctx.isStatic then none else g.pay Gas.warmStorageReadCost
+    | _ => none
+
+/-- `EXTCODECOPY` of the operands `vs` (address, destination, offset, size) on a memory of `msize`
+bytes: the account's price by the cold bit of its observation `j`, the surcharge, the copy per word
+and the destination's extension. -/
+def extMeter (rules : ForkRules) (env : Env) (vs : List U256) (msize j : Nat) (g : Gauge) : Option Gauge :=
+  g.pay (acctPrice rules (env.gas.cold j) + rules.gas.codeReadSurcharge +
+    Gas.copy * ceilDiv (vs.getD 3 0).toNat 32 + expCosts msize [((vs.getD 1 0).toNat, (vs.getD 3 0).toNat)])
+
+/-- What a call instruction prices beyond the memory and the child's gas: the code address's
+access, the delegate's where its code delegates (`GasWords.dcold`), and for `CALL` and `CALLCODE`
+of a nonzero value the transfer, and for `CALL` the new account an empty callee becomes. -/
+def callExtra (rules : ForkRules) (env : Env) (op : MessageOp) (vs : List U256) (i : Nat) : Nat :=
+  let acc := acctPrice rules (env.gas.cold i) +
+    (match env.gas.dcold i with | none => 0 | some c => acctPrice rules c)
+  let value := vs.getD 2 0
+  match op with
+  | .call => acc + (if ¬ env.gas.empty i = true ∨ value = 0 then 0 else Gas.newAccount) +
+      (if value = 0 then 0 else rules.gas.callValue)
+  | .callcode => acc + (if value = 0 then 0 else rules.gas.callValue)
+  | _ => acc
+
+/-- The value a call instruction moves: `CALL`'s and `CALLCODE`'s operand, none otherwise. -/
+def callValue (op : MessageOp) (vs : List U256) : U256 :=
+  match op with
+  | .call | .callcode => vs.getD 2 0
+  | _ => 0
+
+/-- A call instruction (call `i`, operands `vs`, memory of `msize` bytes) on a gauge: Jaune's charge
+(`MessageCall.gasCostAndChildGas`: the memory extension of the input and output ranges, the extra
+of `callExtra`, the child's grant of at most all but one 64th of what is left, with the stipend for
+a value), a static frame's halt at a `CALL` of a value; then the caller's gas back: the grant when
+the call fails at entry (`GasWords.fail`), the child's gas left otherwise (`GasWords.cgas`); the
+refund the child adds (`GasWords.cref`), and the recipient's warm keys and storage after it
+(`GasWords.warm`, `GasWords.cur`). -/
+def callMeter (rules : ForkRules) (env : Env) (op : MessageOp) (vs : List U256) (msize i : Nat) (g : Gauge) :
+    Option Gauge :=
+  let ext := expCosts msize [(callArg op vs 0, callArg op vs 1), (callArg op vs 2, callArg op vs 3)]
+  let cs := MessageCall.gasCostAndChildGas (callValue op vs).toNat (vs.getD 0 0).toNat g.gas ext
+    (callExtra rules env op vs i)
+  if cs.1 + ext ≤ g.gas then
+    if op = .call ∧ env.ctx.isStatic = true ∧ vs.getD 2 0 ≠ 0 then none
+    else some ⟨g.gas - (cs.1 + ext) + (if env.gas.fail i then cs.2 else env.gas.cgas i),
+      env.gas.warm i, env.gas.cur i, g.refund + env.gas.cref i⟩
+  else none
+
+/-- **A tree on a gauge**: `none` when the run halts exceptionally, else the gauge it ends with.
+It follows the evaluated condition at a branch and goes on past a guard; it prices every
+instruction as Jaune does from the frame's words and its gas words (`Env.gas`); a static frame
+halts at `SSTORE`, `LOG` and `TSTORE`. `orig` is the recipient's storage at the start of the
+transaction. `SELFDESTRUCT` is not metered. -/
 def Tree.meter (rules : ForkRules) (orig : U256 → U256) (env : Env) : Tree → Gauge → Option Gauge
   | .charge n k, g => if n ≤ g.gas then k.meter rules orig env { g with gas := g.gas - n } else none
   | .grow n sz rs k, g =>
     if (n + expCosts (sz.eval env) (rs.map fun r => ((r.1.eval env).toNat, r.2))) ≤ g.gas then k.meter rules orig env { g with gas := g.gas - (n + expCosts (sz.eval env) (rs.map fun r => ((r.1.eval env).toNat, r.2))) } else none
   | .sload key k, g => (g.sload (key.eval env)).bind (k.meter rules orig env)
   | .sstore key val k, g =>
-    (g.sstore rules orig (key.eval env) (val.eval env)).bind (k.meter rules orig env)
-  | .log _ _ k, g => k.meter rules orig env g
+    if env.ctx.isStatic then none
+    else (g.sstore rules orig (key.eval env) (val.eval env)).bind (k.meter rules orig env)
+  | .log _ _ k, g => if env.ctx.isStatic then none else k.meter rules orig env g
   | .ret _ _, g => some g
   | .revert _ _, g => some g
   | .stop, g => some g
-  | .branch _ _ _, _ => none
-  | .guard _ _ _, _ => none
-  | .eff _ _ _ _, _ => none
-  | .extcopy _ _ _ _, _ => none
-  | .call _ _ _ _ _ _ _, _ => none
+  | .branch c nz z, g => if c.eval env = 0 then z.meter rules orig env g else nz.meter rules orig env g
+  | .guard _ _ k, g => k.meter rules orig env g
+  | .eff op args out k, g =>
+    (effMeter rules env op (args.map (·.eval env)) out g).bind (k.meter rules orig env)
+  | .extcopy args msize j k, g =>
+    (extMeter rules env (args.map (·.eval env)) (msize.eval env) j g).bind (k.meter rules orig env)
+  | .call op args msize _ i _ k, g =>
+    (callMeter rules env op (args.map (·.eval env)) (msize.eval env) i g).bind (k.meter rules orig env)
   | .selfdestruct _ _, _ => none
   | .invalid, _ => none
   | .growR n w b len sz rs k, g =>
     let c := n + w * ceilDiv (len.eval env).toNat 32 + b * (len.eval env).toNat +
       expCosts (sz.eval env) (rs.map fun r => ((r.1.eval env).toNat, (r.2.eval env).toNat))
     if c ≤ g.gas then k.meter rules orig env { g with gas := g.gas - c } else none
-  | .logR _ _ _ _ k, g => k.meter rules orig env g
+  | .logR _ _ _ _ k, g => if env.ctx.isStatic then none else k.meter rules orig env g
   | .retR _ _ _, g => some g
   | .revertR _ _ _, g => some g
-  | .callR _ _ _ _ _ _, _ => none
+  | .callR op args msize _ i k, g =>
+    (callMeter rules env op (args.map (·.eval env)) (msize.eval env) i g).bind (k.meter rules orig env)
 
 /-- **A branch-free tree halts exactly when its meter runs out.** In a frame that is not static,
 under priced rules: if the meter returns `none` the run halts exceptionally; if it returns a
@@ -356,7 +443,7 @@ theorem run_linear_gas (env : Env) (hp : Priced env.ctx.block.rules) (hst : env.
   | sstore key v k ih =>
     intro o d n hl e
     obtain ⟨hmap, horig⟩ := effStep_sstore_gauge hp hst (key.eval env) (v.eval env) e
-    simp only [Tree.run, Tree.meter]
+    simp only [Tree.run, Tree.meter, hst, Bool.false_eq_true, ite_false]
     cases hstep : effStep env.ctx .sstore [key.eval env, v.eval env] e with
     | error w =>
       rw [hstep] at hmap
@@ -459,8 +546,9 @@ def meterSpine (rules : ForkRules) (orig : U256 → U256) (env : Env) : List Ste
     if (n + expCosts (sz.eval env) (rs.map fun r => ((r.1.eval env).toNat, r.2))) ≤ g.gas then meterSpine rules orig env r { g with gas := g.gas - (n + expCosts (sz.eval env) (rs.map fun r => ((r.1.eval env).toNat, r.2))) } else none
   | .sload key :: r, g => (g.sload (key.eval env)).bind (meterSpine rules orig env r)
   | .sstore key v :: r, g =>
-    (g.sstore rules orig (key.eval env) (v.eval env)).bind (meterSpine rules orig env r)
-  | .log :: r, g => meterSpine rules orig env r g
+    if env.ctx.isStatic then none
+    else (g.sstore rules orig (key.eval env) (v.eval env)).bind (meterSpine rules orig env r)
+  | .log :: r, g => if env.ctx.isStatic then none else meterSpine rules orig env r g
 
 theorem meter_spine (rules : ForkRules) (orig : U256 → U256) (env : Env) :
     ∀ (t : Tree), t.leaf.isSome = true → ∀ g, t.meter rules orig env g = meterSpine rules orig env t.spine g
@@ -473,7 +561,9 @@ theorem meter_spine (rules : ForkRules) (orig : U256 → U256) (env : Env) :
     congr 1; funext g'; exact meter_spine rules orig env k h g'
   | .sstore key v k, h, g => by
     simp only [Tree.meter, Tree.spine, meterSpine]
-    congr 1; funext g'; exact meter_spine rules orig env k h g'
+    split
+    · rfl
+    · congr 1; funext g'; exact meter_spine rules orig env k h g'
   | .log _ _ k, h, g => by
     simp only [Tree.meter, Tree.spine, meterSpine, meter_spine rules orig env k h]
   | .ret _ _, _, _ => rfl
@@ -505,7 +595,8 @@ theorem ms_sload (rules : ForkRules) (orig : U256 → U256) (env : Env) (key : E
 /-- An `SSTORE` that changes a warm, nonzero, so far unchanged slot to another nonzero value,
 under net metering with the stipend sentry: 2,900 gas, no refund. -/
 theorem ms_sstore_reset {rules : ForkRules} (hpr : Priced rules) (hnet : rules.sstore.netMetering = true)
-    (hsen : rules.sstore.stipendSentry = true) (orig : U256 → U256) (env : Env) (key val : Expr)
+    (hsen : rules.sstore.stipendSentry = true) (orig : U256 → U256) (env : Env) (hst : env.ctx.isStatic = false)
+    (key val : Expr)
     (r : List Step) (g : Gauge) (k v : U256) (hk : key.eval env = k) (hv : val.eval env = v)
     (hw : g.warm k = true) (ho : orig k = g.cur k) (hc : g.cur k ≠ 0) (hn : v ≠ g.cur k) (hv0 : v ≠ 0)
     (h : 2900 ≤ g.gas) :
@@ -519,7 +610,8 @@ theorem ms_sstore_reset {rules : ForkRules} (hpr : Priced rules) (hnet : rules.s
     simp [SstoreRow.ofRules, hpr.stateGas, hsen, Gas.callStipend]
   have href : (SstoreRow.ofRules rules).refundCounter v (orig k) (g.cur k) g.refund = g.refund := by
     simp [SstoreRow.ofRules, hpr.stateGas, hpr.access, hnet, sstoreNewRefundCounter, ho, hc, Ne.symm hn, hv0]
-  simp only [meterSpine, Gauge.sstore, hk, hv, hw, Bool.not_true, hcost, hsentry, href]
+  simp only [meterSpine, hst, Bool.false_eq_true, ite_false, Gauge.sstore, hk, hv, hw, Bool.not_true, hcost,
+    hsentry, href]
   rw [if_neg (by omega), if_pos h]
   rfl
 
@@ -530,7 +622,8 @@ nonzero values: with at least the gas the charges, the two priced reads, the war
 the two resets need, the meter ends with exactly that much less gas and the same refund. -/
 theorem meter_transfer_pattern {rules : ForkRules} (hpr : Priced rules)
     (hnet : rules.sstore.netMetering = true) (hsen : rules.sstore.stipendSentry = true)
-    (orig : U256 → U256) (env : Env) (K1 K2 K3 V3 K4 K5 V5 : Expr) (c1 c2 c3 c4 c5 c6 : Nat) (g : Gauge)
+    (orig : U256 → U256) (env : Env) (hst : env.ctx.isStatic = false) (K1 K2 K3 V3 K4 K5 V5 : Expr)
+    (c1 c2 c3 c4 c5 c6 : Nat) (g : Gauge)
     (kA kB vA vB : U256) (h1 : K1.eval env = kA) (h2 : K2.eval env = kA) (h3 : K3.eval env = kA)
     (hv3 : V3.eval env = vA) (h4 : K4.eval env = kB) (h5 : K5.eval env = kB) (hv5 : V5.eval env = vB)
     (hne : kB ≠ kA) (hoA : orig kA = g.cur kA) (hoB : orig kB = g.cur kB)
@@ -547,16 +640,16 @@ theorem meter_transfer_pattern {rules : ForkRules} (hpr : Priced rules)
     ms_charge _ _ _ _ _ _ (by show c2 ≤ g.gas - c1 - pA; omega),
     ms_sload _ _ _ K2 _ _ kA h2 100 (by simp) (by show 100 ≤ g.gas - c1 - pA - c2; omega),
     ms_charge _ _ _ _ _ _ (by show c3 ≤ g.gas - c1 - pA - c2 - 100; omega),
-    ms_sstore_reset hpr hnet hsen _ _ K3 V3 _ _ kA vA h3 hv3 (by simp) (by exact hoA) (by exact hcA)
+    ms_sstore_reset hpr hnet hsen _ _ hst K3 V3 _ _ kA vA h3 hv3 (by simp) (by exact hoA) (by exact hcA)
       (by exact hnA) hvA
       (by show 2900 ≤ g.gas - c1 - pA - c2 - 100 - c3; omega),
     ms_charge _ _ _ _ _ _ (by show c4 ≤ g.gas - c1 - pA - c2 - 100 - c3 - 2900; omega),
     ms_sload _ _ _ K4 _ _ kB h4 pB (by simp [hne, hpB]) (by show pB ≤ g.gas - c1 - pA - c2 - 100 - c3 - 2900 - c4; omega),
     ms_charge _ _ _ _ _ _ (by show c5 ≤ g.gas - c1 - pA - c2 - 100 - c3 - 2900 - c4 - pB; omega),
-    ms_sstore_reset hpr hnet hsen _ _ K5 V5 _ _ kB vB h5 hv5 (by simp) (by simp [hne, hoB])
+    ms_sstore_reset hpr hnet hsen _ _ hst K5 V5 _ _ kB vB h5 hv5 (by simp) (by simp [hne, hoB])
       (by simp [hne, hcB]) (by simp [hne, hnB]) hvB
       (by show 2900 ≤ g.gas - c1 - pA - c2 - 100 - c3 - 2900 - c4 - pB - c5; omega)]
-  simp only [meterSpine]
+  simp only [meterSpine, hst, Bool.false_eq_true, ite_false]
   rw [if_pos (by show c6 ≤ g.gas - c1 - pA - c2 - 100 - c3 - 2900 - c4 - pB - c5 - 2900; omega)]
   refine ⟨_, rfl, ?_, rfl⟩
   show g.gas - c1 - pA - c2 - 100 - c3 - 2900 - c4 - pB - c5 - 2900 - c6 = _
