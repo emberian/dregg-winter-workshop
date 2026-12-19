@@ -39,6 +39,20 @@ theorem retiresPc_write {run : SailM ExecutionResult} {σ : SState} {s : State} 
   exact retiresPc_of_retires ⟨_, hrun, retire_agrees h rd _ _ rfl⟩ hpc
     (by simp only [State.nextPc, setReg_pc'])
 
+theorem sail_shl {n m : Nat} (a : BitVec n) (b : BitVec m) : Sail.shift_bits_left a b = a <<< b.toNat :=
+  BitVec.shiftLeft_eq' ..
+
+theorem sail_shr {n m : Nat} (a : BitVec n) (b : BitVec m) : Sail.shift_bits_right a b = a >>> b.toNat :=
+  BitVec.ushiftRight_eq' ..
+
+theorem sail_sar {n m : Nat} (a : BitVec n) (b : BitVec m) :
+    shift_bits_right_arith a b = a.sshiftRight b.toNat := by
+  simp [shift_bits_right_arith, BitVec.toNatInt]
+
+theorem sail_extractLsb_toNat {w : Nat} (x : BitVec w) (hi lo : Nat) :
+    (Sail.BitVec.extractLsb x hi lo).toNat = (x.toNat >>> lo) % 2 ^ (hi - lo + 1) :=
+  BitVec.extractLsb_toNat ..
+
 namespace Derive
 
 open Lean Meta Elab Command Tactic
@@ -52,9 +66,9 @@ def opDefs : Array Name :=
 /-- Laws between Sail's bit-vector primitives and the operators (a fixed library). -/
 def opLaws : Array Name :=
   #[``RvLift.SailBridge.sail_slt, ``RvLift.SailBridge.sail_sltu,
-    ``LeanRV64D.Functions.sign_extend, ``Sail.BitVec.signExtend, ``Sail.BitVec.extractLsb,
-    ``BitVec.extractLsb, ``LeanRV64D.Functions.log2_xlen, ``Sail.shift_bits_left, ``Sail.shift_bits_right,
-    ``LeanRV64D.Functions.shift_bits_right_arith, ``BitVec.toNatInt, ``BitVec.sshiftRight']
+    ``LeanRV64D.Functions.sign_extend, ``Sail.BitVec.signExtend, ``LeanRV64D.Functions.log2_xlen,
+    ``RvLift.SailBridge.sail_shl, ``RvLift.SailBridge.sail_shr, ``RvLift.SailBridge.sail_sar,
+    ``RvLift.SailBridge.sail_extractLsb_toNat, ``BitVec.sshiftRight']
 
 /-- Sail's monad plumbing and the register-write lemma (fixed). -/
 def sailDefs : Array Name :=
@@ -144,6 +158,9 @@ def allCands : TermElabM (Array Cand) := do
 
 def freeOf (st : Array Expr) (e : Expr) : Bool := !st.any fun x => e.containsFVar x.fvarId!
 
+/-- How many matches needed default transparency (reported per entry). -/
+initialize slowMatches : IO.Ref Nat ← IO.mkRef 0
+
 /-- Reify a word into a `RvLift.Isa.Term`: registers `s.reg r`, the pc, an operator code whose
 normal form matches (holes state-free), or a state-free constant. -/
 partial def reify (st : Array Expr) (s : Expr) (cs : Array Cand) (v : Expr) : TermElabM Expr := do
@@ -164,6 +181,7 @@ partial def reify (st : Array Expr) (s : Expr) (cs : Array Cand) (v : Expr) : Te
             return some (c.code.beta hs, os)
         return none
       if let some (code, os) := r? then
+        if tr == .default then slowMatches.modify (· + 1)
         let ts ← os.mapM (reify st s cs)
         return if c.arity == 1 then mkApp2 (mkConst ``RvLift.Isa.Term.un) code ts[0]!
           else mkApp3 (mkConst ``RvLift.Isa.Term.bin) code ts[0]! ts[1]!
@@ -216,7 +234,9 @@ open Lean Meta Elab Command Derive in
       let ex := nf.getAppArgs[3]!
       let σ' := nf.getAppArgs[4]!
       unless ex.isConstOf ``LeanRV64D.Functions.RETIRE_SUCCESS do throwError "derive_sem: result {ex}"
+      slowMatches.set 0
       let (semE, rd, t) ← reifyState #[σ, s] σ s cs σ'
+      let slow ← slowMatches.get
       let t3 ← IO.monoMsNow
       let semN := n.getId ++ `sem
       let semTy ← mkForallFVars ops (mkConst ``RvLift.Isa.Sem)
@@ -254,7 +274,7 @@ open Lean Meta Elab Command Derive in
       let eqV ← mkLambdaFVars ops (← mkEqRefl semApp)
       addDecl (.thmDecl { name := n.getId ++ `table, levelParams := [], type := eqT, value := eqV })
       let t6 ← IO.monoMsNow
-      logInfo m!"{n.getId}: sem = {semE}\ncodes {cs.size} in {t1 - t0} ms; normalise {t2 - t1} ms; reify {t3 - t2} ms; check {t4 - t3} ms; kernel retires {kms} ms (addDecl {t5 - t4} ms); table {t6 - t5} ms"
+      logInfo m!"{n.getId}: sem = {semE}\ncodes {cs.size} in {t1 - t0} ms; normalise {t2 - t1} ms; reify {t3 - t2} ms; check {t4 - t3} ms; kernel retires {kms} ms (addDecl {t5 - t4} ms); table {t6 - t5} ms; default-transparency matches {slow}"
   | _ => throwUnsupportedSyntax
 
 end RvLift.SailBridge
