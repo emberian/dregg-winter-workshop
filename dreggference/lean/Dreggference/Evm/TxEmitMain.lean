@@ -109,6 +109,18 @@ def run (dir : System.FilePath) (tx : Nat) (out : Option String) : IO UInt32 := 
       allOk := false
       IO.println s!"frame {fr.frame} gas: {why}"
   IO.println s!"frames whose meter differs from Jaune's gas: {gasBad} of {gasN}"
+  -- every code frame's accesses (`KeyTree.acc`), replayed on the view of its own entry world
+  let mut accBad := 0
+  for fr in frames do
+    let some _ := keys[fr.frame]? | continue
+    let some c0 := fr.runs[0]? | continue
+    let (n, why) := accCheck frames keys feats fr c0
+    if let some w := why then
+      accBad := accBad + 1
+      allOk := false
+      if accBad ≤ 8 then IO.println s!"frame {fr.frame} accesses ({n}): {w}"
+    else if fr.frame == 0 then IO.println s!"root accesses: {n}, replay on the entry view and are consistent"
+  IO.println s!"frames whose accesses do not replay: {accBad}"
   -- the root frame linked through every call record, against Jaune's run
   let some top := frames[0]? | return 1
   let some r0 := top.runs[0]? | return 1
@@ -126,6 +138,50 @@ def run (dir : System.FilePath) (tx : Nat) (out : Option String) : IO UInt32 := 
     else "NOT ALL CHECKS HOLD")
   return if allOk then 0 else 1
 
+
+/-- `emit-evm-tx --checks <dir>`: for every transaction of the recorded block, every frame that runs
+code: its meter from its entry gauge with its run's gas words against Jaune's gas (`gasCheck`), its
+accesses replayed on the view of its entry world (`accCheck`), and the root's linked result against
+Jaune's run. No witness is solved. One line per transaction that runs code, then the totals. -/
+def checkBlock (dir : System.FilePath) : IO UInt32 := do
+  let r ← load dir
+  let state ← liftE "pre-state" (preState r)
+  let feats := features r.fork
+  let tot ← IO.mkRef ((0, 0, 0, 0, 0, 0) : Nat × Nat × Nat × Nat × Nat × Nat)
+  let _ ← replay r state (fun _ ev => modify (·.note ev)) (fun _ => ({} : Acc))
+    fun (t : TxRun) (acc : Acc) => do
+      let frames := acc.frames
+      if !frames.any (·.ranCode) then return
+      let mut keys : Std.HashMap Nat KeyRes := {}
+      for fr in frames do
+        if fr.ranCode then keys := keys.insert fr.frame (← keyFrame feats fr false)
+      let mut gasBad := 0
+      let mut accBad := 0
+      let mut why : List String := []
+      for fr in frames do
+        let some k := keys[fr.frame]? | continue
+        let some c0 := fr.runs[0]? | continue
+        if let some w := gasCheck fr k then
+          gasBad := gasBad + 1
+          why := s!"frame {fr.frame} gas: {w}" :: why
+        if let (_, some w) := accCheck frames keys feats fr c0 then
+          accBad := accBad + 1
+          why := s!"frame {fr.frame} accesses: {w}" :: why
+      let rootEq := match frames[0]?, (frames[0]?.bind (·.runs[0]?)) with
+        | some top, some r0 =>
+          let lk := ((linkedRes frames keys feats top r0).map resKey).getD "none"
+          lk == resKey (realFrom top r0) && lk != "off"
+        | _, _ => false
+      IO.println s!"tx {t.index}: {keys.size} code frames, meter differs {gasBad}, accesses fail {accBad}, \
+        linked root {if rootEq then "equal" else "DIFFERENT"}"
+      for w in why.reverse.take 4 do IO.println s!"  {w}"
+      tot.modify fun (a, b, c, d, e, f) =>
+        (a + 1, b + keys.size, c + gasBad, d + accBad, e + (if rootEq then 1 else 0), f)
+  let (ntx, nfr, gb, ab, eq, _) ← tot.get
+  IO.println s!"block {r.number}: {ntx} transactions that run code, {nfr} code frames; meter differs on {gb}, \
+    accesses fail on {ab}; linked root equals Jaune's run on {eq} of {ntx}"
+  return if gb == 0 && ab == 0 && eq == ntx then 0 else 1
+
 end Dreggference.Evm.TxEmit
 
 /-- A transaction index, or `all`. -/
@@ -133,6 +189,7 @@ def txArg (s : String) : Option Nat := if s == "all" then none else some s.toNat
 
 def main (args : List String) : IO UInt32 := do
   match args with
+  | ["--checks", dir] => Dreggference.Evm.TxEmit.checkBlock dir
   | ["--segs", dir, tx, "--out", o] => Dreggference.Evm.TxSegs.run dir (txArg tx) true none (some o)
   | ["--segs", dir, tx] => Dreggference.Evm.TxSegs.run dir (txArg tx) true
   | ["--segs-nowit", dir, tx] => Dreggference.Evm.TxSegs.run dir (txArg tx) false
@@ -140,4 +197,4 @@ def main (args : List String) : IO UInt32 := do
   | ["--segs-nowit", dir, tx, fr] => Dreggference.Evm.TxSegs.run dir (txArg tx) false (some fr.toNat!)
   | [dir, tx] => Dreggference.Evm.TxEmit.run dir tx.toNat! none
   | [dir, tx, out] => Dreggference.Evm.TxEmit.run dir tx.toNat! (some out)
-  | _ => IO.eprintln "usage: emit-evm-tx <recording dir> <tx index> [<outDir>] | emit-evm-tx --segs[-nowit] <recording dir> <tx index>|all [<frame> | --out <dir>]"; return 2
+  | _ => IO.eprintln "usage: emit-evm-tx <recording dir> <tx index> [<outDir>] | emit-evm-tx --checks <recording dir> | emit-evm-tx --segs[-nowit] <recording dir> <tx index>|all [<frame> | --out <dir>]"; return 2

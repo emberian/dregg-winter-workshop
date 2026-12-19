@@ -2,7 +2,7 @@
 import Dreggference.Evm.Census
 import Dreggference.Evm.LowerCost
 import Dreggference.Evm.SlabSolve
-import Dreggference.Evm.CallTree
+import Dreggference.Evm.CallTreeAcc
 
 /-!
 # The frames of a recorded transaction as path templates, linked through their call records
@@ -397,6 +397,36 @@ def gasWordsRun (sub : Frame → Option (Except Fault Frame.Result)) (env : Env)
       (callWordsRun env vs i e w)
   | _, _, w => w
 
+
+/-- The first node the meter does not cover (`Tree.metered`), named. -/
+def unmetered : Tree → Option String
+  | .charge _ k | .grow _ _ _ k | .sload _ k | .sstore _ _ k | .log _ _ k | .guard _ _ k
+  | .growR _ _ _ _ _ _ k | .logR _ _ _ _ k => unmetered k
+  | .branch _ nz z => (unmetered nz).or (unmetered z)
+  | .eff op args out k =>
+    if effMetered op args.length out.length then unmetered k else some s!"eff {repr op} {args.length} {out.length}"
+  | .extcopy args _ _ k => if args.length == 4 then unmetered k else some "extcopy arity"
+  | .call op args _ _ _ _ k | .callR op args _ _ _ k =>
+    if callArity op == some args.length then unmetered k else some s!"call {repr op} {args.length}"
+  | .selfdestruct _ _ => some "selfdestruct"
+  | _ => none
+
+/-- The first access that does not replay on a view, named with its nesting depth. -/
+partial def firstFail (d : Nat) : (BlockLog.Key → BlockLog.Val) → List BlockLog.Acc → Option String
+  | _, [] => none
+  | f, .rd k v :: es =>
+    if f k = v then firstFail d f es
+    else some s!"depth {d}: read of {match k with | .acct a => s!"account {addrHex a}" | .slot a x => s!"slot {addrHex a} {x.toNat}"}: \
+      published {match v with | .word n => s!"{n}" | .acct w => s!"acct nonce {w.nonce} balance {w.balance}"}, view \
+      {match f k with | .word n => s!"{n}" | .acct w => s!"acct nonce {w.nonce} balance {w.balance}"}"
+  | f, .wr k v :: es => firstFail d (BlockLog.setV f k v) es
+  | f, .frame evs keep :: es =>
+    match firstFail (d + 1) f evs with
+    | some w => some w
+    | none => match BlockLog.Acc.steps f evs with
+      | some g => firstFail d (if keep then g else f) es
+      | none => some s!"depth {d}: frame"
+
 /-- The meter of a recorded frame against Jaune's run: `none` when they agree as `FrameGas.Meters`
 and `meter_runWith` say (with `Tree.metered` and the path's kind), else what differs. -/
 def gasCheck (fr : FrameRec) (k : KeyRes) : Option String := Id.run do
@@ -408,7 +438,7 @@ def gasCheck (fr : FrameRec) (k : KeyRes) : Option String := Id.run do
   let rules := env.ctx.block.rules
   let m := p.path.meter rules (origOf env.ctx c0.state) env (gaugeOf env.ctx c0.state)
   let kind := p.path.kind env
-  if !p.path.metered then return some "not metered"
+  if !p.path.metered then return some s!"not metered: {(unmetered p.path).getD "?"}"
   match m, realFrom fr c0 with
   | none, .halted _ => return none
   | some g, .finished _ s =>
@@ -419,5 +449,116 @@ def gasCheck (fr : FrameRec) (k : KeyRes) : Option String := Id.run do
     return some s!"reverted: meter gas {g.gas} kind {kind}; Jaune gas {s.machine.gasLeft}"
   | none, r => return some s!"meter halts; Jaune {resKey r}"
   | some g, r => return some s!"meter gas {g.gas}; Jaune {resKey r}"
+
+
+/-! ## A transaction's accesses, replayed on the recorded state
+
+`linkedAcc` is `CallTreeAcc.KeyTree.acc` for the recorded frames, computed: each frame's path
+tree's accesses along its run (`Tree.acc`), the words the table gives its observations and value
+transfers read off the run (`wordsRun`), each child's accesses those of its linked child frame.
+`accCheck` replays the root's on the view of its entry world (`Acc.steps`) and computes the
+transaction's net reads and writes (`Acc.net`): what `TxTreeStmt.keyTree_rootRuns` asks of the
+published accesses `evs`, evaluated on a recorded transaction. -/
+
+/-- The words the block's table gives a frame's accesses, read off its run from `e`: per
+observation, the view's word at the observed key; per call, the caller's and the callee's account
+words before the value moves. -/
+def wordsRun (sub : Frame → Option (Except Fault Frame.Result)) (env : Env) :
+    Tree → Frame.State → BlockLog.Words → BlockLog.Words
+  | .charge n k, e, w =>
+    if n ≤ e.machine.gasLeft then wordsRun sub env k (setGas e (e.machine.gasLeft - n)) w else w
+  | .grow n sz rs k, e, w =>
+    let c := n + expCosts (sz.eval env) (rs.map fun r => ((r.1.eval env).toNat, r.2))
+    if c ≤ e.machine.gasLeft then wordsRun sub env k (setGas e (e.machine.gasLeft - c)) w else w
+  | .growR n wd b len sz rs k, e, w =>
+    let c := n + wd * ceilDiv (len.eval env).toNat 32 + b * (len.eval env).toNat +
+      expCosts (sz.eval env) (rs.map fun r => ((r.1.eval env).toNat, (r.2.eval env).toNat))
+    if c ≤ e.machine.gasLeft then wordsRun sub env k (setGas e (e.machine.gasLeft - c)) w else w
+  | .sload key k, e, w =>
+    match effStep env.ctx .sload [key.eval env] e with
+    | .ok e' => wordsRun sub env k e' w
+    | .error _ => w
+  | .sstore key val k, e, w =>
+    match effStep env.ctx .sstore [key.eval env, val.eval env] e with
+    | .ok e' => wordsRun sub env k e' w
+    | .error _ => w
+  | .log ts d k, e, w => wordsRun sub env k (e.addLog ⟨env.ctx.recipient, ts.map (·.eval env), d.bytes env⟩) w
+  | .logR ts h x l k, e, w =>
+    wordsRun sub env k (e.addLog ⟨env.ctx.recipient, ts.map (·.eval env), Mem.range env h x l⟩) w
+  | .branch c nz z, e, w => if c.eval env = 0 then wordsRun sub env z e w else wordsRun sub env nz e w
+  | .guard _ _ k, e, w => wordsRun sub env k e w
+  | .eff op args out k, e, w =>
+    let vs := args.map (·.eval env)
+    let w := match obsKey env.ctx op vs, out with
+      | some key, [i] => { w with obs := setAt w.obs i (BlockLog.view e.world.state key) }
+      | _, _ => w
+    match effRun env.ctx op vs e with
+    | .ok (e', _) => wordsRun sub env k e' w
+    | .error _ => w
+  | .extcopy args msize _ k, e, w =>
+    match PlainOp.stepCore 0 env.ctx (bareCall e (args.map (·.eval env)) (msize.eval env) 0 []) .extcodecopy with
+    | .ok s => wordsRun sub env k (strip s) w
+    | .error _ => w
+  | .call op args msize input i _ k, e, w =>
+    let vs := args.map (·.eval env)
+    match MessageOp.step env.ctx (bareCall e vs (msize.eval env) (callArg op vs 0) (input.bytes env)) op with
+    | .done (.error _) => w
+    | .done (.ok s) => wordsRun sub env k (strip s) w
+    | .spawn child p =>
+      let st := child.checkpoint.world.state
+      let w := { w with caller := setAt w.caller i (BlockLog.acctW (st.get child.message.context.caller)),
+                        callee := setAt w.callee i (BlockLog.acctW (st.get child.message.context.recipient)) }
+      match sub child with
+      | none => w
+      | some x =>
+        match resumeCaller env.ctx.block.rules child p x with
+        | .ok s => wordsRun sub env k (strip s) w
+        | .error _ => w
+  | _, _, w => w
+
+/-- The child frame of `fr` whose statement applies to a child's running frame (`CallTree.first`). -/
+def pickKid (frames : Array FrameRec) (keys : Std.HashMap Nat KeyRes) (feats : List Feature) (fr : FrameRec)
+    (child : Frame) (cr' : Frame.Running) : Option FrameRec :=
+  (kidsOf frames fr).toList.find? fun kf => kf.message.gas == child.message.gas &&
+    kf.ctx.calldata == child.message.context.calldata && kf.ctx.recipient == child.message.context.recipient &&
+    (linkedRes frames keys feats kf cr').isSome
+
+/-- `KeyTree.acc` of the recorded frames, computed, with the table's words read off the run. -/
+partial def linkedAcc (frames : Array FrameRec) (keys : Std.HashMap Nat KeyRes) (feats : List Feature)
+    (fr : FrameRec) (cr : Frame.Running) : Option (List BlockLog.Acc) := do
+  let k ← keys[fr.frame]?
+  let p ← k.plan
+  let env := frameEnv p.spec cr k.env.obs k.env.rd
+  let _ ← linkedRes frames keys feats fr cr
+  let sub : Frame → Option (Except Fault Frame.Result) := fun child =>
+    match enter child with
+    | .done r => some r
+    | .run cr' => (pickKid frames keys feats fr child cr').bind fun kf =>
+        (linkedRes frames keys feats kf cr').bind (Res.settled child)
+  let subAcc : Frame → List BlockLog.Acc := fun child =>
+    match enter child with
+    | .done _ => []
+    | .run cr' => ((pickKid frames keys feats fr child cr').bind fun kf => linkedAcc frames keys feats kf cr').getD []
+  let wd := wordsRun sub env p.path (strip cr.state) {}
+  return p.path.acc subAcc sub wd env env.store (strip cr.state)
+
+/-- The number of accesses, frames counted with their contents. -/
+partial def accCount : List BlockLog.Acc → Nat
+  | [] => 0
+  | .frame evs _ :: es => 1 + accCount evs + accCount es
+  | _ :: es => 1 + accCount es
+
+/-- The root's accesses replayed on the view of its entry world, and the transaction's net reads
+and writes: `none` when both succeed, else what fails. -/
+def accCheck (frames : Array FrameRec) (keys : Std.HashMap Nat KeyRes) (feats : List Feature)
+    (fr : FrameRec) (cr : Frame.Running) : Nat × Option String :=
+  match linkedAcc frames keys feats fr cr with
+  | none => (0, some "no accesses (a statement does not apply)")
+  | some evs =>
+    let n := accCount evs
+    match BlockLog.Acc.steps (BlockLog.view cr.state.world.state) evs, BlockLog.Acc.net evs with
+    | some _, some (r, w) => (n, if false then some s!"{r.length} {w.length}" else none)
+    | none, _ => (n, some s!"the accesses do not replay on the entry view: {(firstFail 0 (BlockLog.view cr.state.world.state) evs).getD "?"}")
+    | some _, none => (n, some "the accesses replay but are not consistent in themselves")
 
 end Dreggference.Evm.TxKeys
