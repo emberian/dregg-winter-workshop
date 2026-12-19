@@ -430,7 +430,7 @@ mod tests {
         out
     }
 
-    fn check(name: &str, words: Vec<u64>, view: &dyn ClaimView, points: &[Vec<BinExt>], rng: &mut XofRng) {
+    fn check<V: ClaimView + ?Sized>(name: &str, words: Vec<u64>, view: &V, points: &[Vec<BinExt>], rng: &mut XofRng) {
         let mut tw = TilingWeight::new(words).unwrap_or_else(|| panic!("{name}: the compiled code accepts the words"));
         let rho: Vec<BinExt> = (0..view.committed_vars()).map(|_| rand_ext(rng)).collect();
         let gamma = rand_ext(rng);

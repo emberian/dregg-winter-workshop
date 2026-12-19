@@ -39,7 +39,7 @@
 //! and `prefix(z, n) = sum_{l < n} eq(z, l)` ([`Layout::terms`]; Lean `Dsig.Spine.Tiling`). The
 //! claim batch ([`crate::claim_batch`]) proves these linear claims on `W`.
 
-use dsig_binfield::{BinExt, ChallengeField};
+use dsig_binfield::ChallengeField;
 use dsig_field::par;
 
 use crate::claim_batch::{ClaimView, Term};
@@ -260,33 +260,33 @@ fn parts_disjoint(parts: &[Vec<Axis>]) -> bool {
 }
 
 /// `eq(z, k)` at the Boolean point of the bits of `k`.
-fn eq_bits(z: &[BinExt], k: u64) -> BinExt {
+fn eq_bits<E: ChallengeField>(z: &[E], k: u64) -> E {
     z.iter()
         .enumerate()
-        .fold(BinExt::ONE, |acc, (i, &r)| acc * if (k >> i) & 1 == 1 { r } else { BinExt::ONE ^ r })
+        .fold(E::ONE, |acc, (i, &r)| acc * if (k >> i) & 1 == 1 { r } else { E::ONE ^ r })
 }
 
 /// `(prefix(z, n), eq(z, n))` with `prefix(z, n) = sum_{l < min(n, 2^|z|)} eq(z, l)` and
 /// `eq(z, n) = 0` for `n >= 2^|z|`, in `O(|z|)`: with `n = 2q + b`, the `l < n` are the `l' < q`
 /// with either low bit, and for `b = 1` also `2q`. Lean: `Dsig.Spine.Tiling.prefixEq`.
-fn prefix_eq(z: &[BinExt], n: usize) -> (BinExt, BinExt) {
+fn prefix_eq<E: ChallengeField>(z: &[E], n: usize) -> (E, E) {
     match z.split_first() {
         None => {
             if n == 0 {
-                (BinExt::ZERO, BinExt::ONE)
+                (E::ZERO, E::ONE)
             } else {
-                (BinExt::ONE, BinExt::ZERO)
+                (E::ONE, E::ZERO)
             }
         }
         Some((&z0, rest)) => {
             let (p, e) = prefix_eq(rest, n >> 1);
-            if n & 1 == 1 { (p ^ ((BinExt::ONE ^ z0) * e), z0 * e) } else { (p, (BinExt::ONE ^ z0) * e) }
+            if n & 1 == 1 { (p ^ ((E::ONE ^ z0) * e), z0 * e) } else { (p, (E::ONE ^ z0) * e) }
         }
     }
 }
 
 /// `prefix(z, n) = sum_{l < n} eq(z, l)`.
-pub fn prefix_weight(z: &[BinExt], n: usize) -> BinExt {
+pub fn prefix_weight<E: ChallengeField>(z: &[E], n: usize) -> E {
     prefix_eq(z, n).0
 }
 
@@ -485,11 +485,11 @@ impl Layout {
     /// [`Layout::lift`] for the aligned sub-cube of segment `id` that has `point.len()` variables
     /// and index `sub` among the sub-cubes of that size: the segment's remaining variables are
     /// fixed to the bits of `sub`.
-    pub fn lift_sub(&self, id: SegId, point: &[BinExt], sub: usize) -> Vec<BinExt> {
+    pub fn lift_sub<E: ChallengeField>(&self, id: SegId, point: &[E], sub: usize) -> Vec<E> {
         let s = &self.segments[id.0];
         assert!(point.len() <= s.vars && sub < 1 << (s.vars - point.len()), "sub-cube inside the segment");
         let mut z = point.to_vec();
-        z.extend((0..s.vars - point.len()).map(|i| BinExt::from_bit((sub >> i) & 1 == 1)));
+        z.extend((0..s.vars - point.len()).map(|i| if (sub >> i) & 1 == 1 { E::ONE } else { E::ZERO }));
         self.lift(id, &z)
     }
 
@@ -609,10 +609,10 @@ impl Layout {
 
     /// The terms of the claim `P~(z) = v` on the committed table (`z` a logical table point):
     /// `P~(z) = sum_k coef_k W~(z_k)`. With no axis cut, the claim itself.
-    pub fn terms(&self, z: &[BinExt]) -> Vec<Term> {
+    pub fn terms<E: ChallengeField>(&self, z: &[E]) -> Vec<Term<E>> {
         assert_eq!(z.len(), self.bit_vars, "a logical table point");
         if !self.is_tiled() {
-            return vec![Term::eq(BinExt::ONE, z)];
+            return vec![Term::eq(E::ONE, z)];
         }
         terms_of(&self.segments, &self.parts, &self.pieces, &self.piece_range, self.committed_vars, z)
     }
@@ -920,8 +920,8 @@ fn split_piece(p: Piece) -> Option<(Piece, Piece)> {
     Some((lo, hi))
 }
 
-fn weight_and_point_of(parts: &[Vec<Vec<Axis>>], p: &Piece, z: &[BinExt]) -> (BinExt, Vec<BinExt>) {
-    let mut c = BinExt::ONE;
+fn weight_and_point_of<E: ChallengeField>(parts: &[Vec<Vec<Axis>>], p: &Piece, z: &[E]) -> (E, Vec<E>) {
+    let mut c = E::ONE;
     let mut pt = Vec::with_capacity(p.vars);
     pt.extend_from_slice(&z[..6]);
     let mut at = 6;
@@ -932,7 +932,7 @@ fn weight_and_point_of(parts: &[Vec<Vec<Axis>>], p: &Piece, z: &[BinExt]) -> (Bi
                 pt.extend_from_slice(&za[..free]);
                 c *= eq_bits(&za[free..], (offset >> free) as u64);
             }
-            Cover::Repeat { live } => c *= BinExt::ONE ^ prefix_weight(za, live),
+            Cover::Repeat { live } => c *= E::ONE ^ prefix_weight(za, live),
         }
         at += a.vars;
     }
@@ -981,28 +981,28 @@ fn shape_words_of(
     out
 }
 
-fn terms_of(
+fn terms_of<E: ChallengeField>(
     segments: &[Segment],
     parts: &[Vec<Vec<Axis>>],
     pieces: &[Piece],
     piece_range: &[core::ops::Range<usize>],
     committed_vars: usize,
-    z: &[BinExt],
-) -> Vec<Term> {
+    z: &[E],
+) -> Vec<Term<E>> {
     let mut out = Vec::new();
     for (s, seg) in segments.iter().enumerate() {
         let f = eq_bits(&z[seg.vars..], seg.offset_bits >> seg.vars);
-        if f == BinExt::ZERO {
+        if f == E::ZERO {
             continue;
         }
         for p in &pieces[piece_range[s].clone()] {
             let (c, mut point) = weight_and_point_of(parts, p, &z[..seg.vars]);
             let c = c * f;
-            if c == BinExt::ZERO {
+            if c == E::ZERO {
                 continue;
             }
             let sel = p.offset >> p.vars;
-            point.extend((0..committed_vars - p.vars).map(|i| BinExt::from_bit((sel >> i) & 1 == 1)));
+            point.extend((0..committed_vars - p.vars).map(|i| if (sel >> i) & 1 == 1 { E::ONE } else { E::ZERO }));
             out.push(Term::eq(c, &point));
         }
     }
@@ -1101,11 +1101,12 @@ impl ReservedLayout {
     }
 
     /// Write all placed pieces of `logical` (`logical.len() == logical().words()`) and all
-    /// `bank_values` (`5 * bank_values.len() == bank_words()`) into `out` (table-index order,
+    /// `bank_values`, each its field's [`ChallengeField::WORDS`] words in order
+    /// (`E::WORDS * bank_values.len() == bank_words()`), into `out` (table-index order,
     /// `out.len() == committed_words()`), leaving every reserved block untouched.
-    pub fn fill_committed_table(&self, logical: &[u64], bank_values: &[BinExt], out: &mut [u64]) -> Result<(), PaddingError> {
+    pub fn fill_committed_table<E: ChallengeField>(&self, logical: &[u64], bank_values: &[E], out: &mut [u64]) -> Result<(), PaddingError> {
         assert_eq!(logical.len(), self.logical.words(), "the logical table");
-        assert_eq!(bank_values.len() * 5, self.bank_words, "bank word count");
+        assert_eq!(bank_values.len() * E::WORDS, self.bank_words, "bank word count");
         assert_eq!(out.len(), self.committed_words(), "committed table word count");
 
         if self.logical.is_tiled() {
@@ -1145,7 +1146,7 @@ impl ReservedLayout {
         let mut at = 0usize;
         for r in &self.bank_ranges {
             for idx in r.clone() {
-                out[idx] = bank_values[at / 5].0[at % 5].0;
+                out[idx] = bank_values[at / E::WORDS].words()[at % E::WORDS].0;
                 at += 1;
             }
         }
@@ -1163,7 +1164,7 @@ impl ClaimView for ReservedLayout {
         self.committed_vars
     }
 
-    fn terms(&self, z: &[BinExt]) -> Vec<Term> {
+    fn terms<E: ChallengeField>(&self, z: &[E]) -> Vec<Term<E>> {
         assert_eq!(z.len(), self.logical.bit_vars, "a logical table point");
         terms_of(&self.logical.segments, &self.logical.parts, &self.pieces, &self.piece_range, self.committed_vars, z)
     }
@@ -1241,7 +1242,7 @@ impl ClaimView for Layout {
         self.committed_vars
     }
 
-    fn terms(&self, z: &[BinExt]) -> Vec<Term> {
+    fn terms<E: ChallengeField>(&self, z: &[E]) -> Vec<Term<E>> {
         Layout::terms(self, z)
     }
 
@@ -1254,7 +1255,7 @@ impl ClaimView for Layout {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dsig_binfield::GF2_64;
+    use dsig_binfield::{BinExt, GF2_64};
     use dsig_binfield::poly::mle_eval_bits;
     use dsig_field::rng::XofRng;
 
