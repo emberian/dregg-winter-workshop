@@ -330,29 +330,31 @@ pub(crate) fn gpu_rounds_on_streams(
 /// Returns `m` at the point, or `None` (nothing sent) when the session could not start.
 #[cfg(feature = "vulkan")]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn prove_c02_rounds_on_wiring_block(
+pub(crate) fn prove_c02_rounds_on_wiring_block<E: ChallengeField>(
     gpu: &crate::gpu::WiringGpu,
     slot: usize,
-    scales: &[BinExt],
+    scales: &[E],
     words: &[u64],
-    eq6: &[BinExt; 64],
-    w: impl FnOnce() -> Vec<BinExt>,
+    eq6: &[E; 64],
+    w: impl FnOnce() -> Vec<E>,
     label: &[u8],
-    tx: &mut Tx<'_>,
-    rounds: &mut Vec<[BinExt; 2]>,
-    point: &mut Vec<BinExt>,
-) -> Option<BinExt> {
+    tx: &mut Tx<'_, E>,
+    rounds: &mut Vec<[E; 2]>,
+    point: &mut Vec<E>,
+) -> Option<E> {
     let vars = words.len().trailing_zeros() as usize;
     let start = tx.round_start(vars)?;
-    let session = crate::gpu::maybe_start_wiring_sumcheck(gpu, slot, scales, eq6)?;
+    let (scales3, eq3) = (as_320(scales)?, as_320(eq6)?);
+    let session = crate::gpu::maybe_start_wiring_sumcheck(gpu, slot, scales3, eq3.try_into().expect("64 bit weights"))?;
     let mut round = |msg| {
         rounds.push(tx.send_pair(label, msg));
         let r = tx.draw_challenge();
         point.push(r);
         r
     };
-    Some(match session_rounds(session, vars, start, &mut round) {
-        Ok((_, m)) => m,
+    let ran = session_rounds(session, vars, start, &mut device_round(&mut round));
+    Some(match ran {
+        Ok((_, m)) => from_320(m),
         Err(()) => cpu_rounds(&w(), &word_values(words, eq6), vars, &mut round).1,
     })
 }
