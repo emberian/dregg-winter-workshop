@@ -68,6 +68,77 @@ theorem sail_extractLsb_toNat {w : Nat} (x : BitVec w) (hi lo : Nat) :
     (Sail.BitVec.extractLsb x hi lo).toNat = (x.toNat >>> lo) % 2 ^ (hi - lo + 1) :=
   BitVec.extractLsb_toNat ..
 
+/-- Sail's state after a jump to `t`: `nextPC := t`. -/
+abbrev nextPcState (σ : SState) (t : BitVec 64) : SState :=
+  { σ with regs := σ.regs.insert Register.nextPC t }
+
+/-- A meaning that links `rd := l` and jumps to an aligned `tt`, against a Sail run that sets
+`nextPC := tt.eval s`, writes `x_rd := l.eval s` and retires. -/
+theorem retiresPc_jump {run : SailM ExecutionResult} {σ : SState} {s : State} {m : Sem} {rd : Reg}
+    {l tt : Term} (hw : m.write = some (rd, l)) (hst : m.store = none) (hn : m.next = .jump tt)
+    (ha : aligned4 (tt.eval s) = true) (h : Agrees σ s)
+    (hrun : run σ = .ok RETIRE_SUCCESS (jumpState σ rd (l.eval s) (tt.eval s))) :
+    RetiresPc run σ (m.run s) := by
+  have e : m.run s = (s.setReg rd (l.eval s)).setPc (tt.eval s) := by
+    simp only [Sem.run, Sem.jumpTo, Sem.apply, hn, hst, hw, ha, ite_true]
+  rw [e]
+  exact ⟨_, hrun, jumpState_agrees h rd _ _ _ rfl rfl⟩
+
+/-- A meaning that branches on `op.cond a b` to an aligned `tt` (when taken), against a Sail
+run that, on the proposition `P` the condition normalises to, sets `nextPC := tt.eval s` and
+retires, and otherwise retires unchanged. -/
+theorem retiresPc_branch {run : SailM ExecutionResult} {σ : SState} {s : State} {m : Sem}
+    {op : BOp} {a b tt : Term} {P : Prop} [Decidable P]
+    (hw : m.write = none) (hst : m.store = none) (hn : m.next = .branch op a b tt)
+    (hP : (op.cond (a.eval s) (b.eval s) = true) = P)
+    (ha : op.cond (a.eval s) (b.eval s) = true → aligned4 (tt.eval s) = true)
+    (h : Agrees σ s) (hpc : PcAgrees σ s)
+    (hrun : run σ = if P then .ok RETIRE_SUCCESS
+        (nextPcState σ (tt.eval s))
+      else .ok RETIRE_SUCCESS σ) :
+    RetiresPc run σ (m.run s) := by
+  subst hP
+  by_cases hc : op.cond (a.eval s) (b.eval s) = true
+  · have e : m.run s = s.setPc (tt.eval s) := by
+      simp only [Sem.run, Sem.jumpTo, Sem.apply, hn, hst, hw, hc, ha hc, ite_true]
+    rw [e]; rw [if_pos hc] at hrun
+    exact ⟨_, hrun, agrees_insert_other h nextPC_ne_xreg _, by simp [State.setPc], rfl⟩
+  · have e : m.run s = s.nextPc := by
+      simp only [Sem.run, Sem.apply, hn, hst, hw, hc, Bool.false_eq_true, ite_false]
+    rw [e]; rw [if_neg hc] at hrun
+    exact ⟨σ, hrun, h, hpc.2, rfl⟩
+
+/-- The same, for a normal form whose `if` is on the negation of the condition. -/
+theorem retiresPc_branch_neg {run : SailM ExecutionResult} {σ : SState} {s : State} {m : Sem}
+    {op : BOp} {a b tt : Term} {P : Prop} [Decidable P]
+    (hw : m.write = none) (hst : m.store = none) (hn : m.next = .branch op a b tt)
+    (hP : (op.cond (a.eval s) (b.eval s) = true) = ¬P)
+    (ha : op.cond (a.eval s) (b.eval s) = true → aligned4 (tt.eval s) = true)
+    (h : Agrees σ s) (hpc : PcAgrees σ s)
+    (hrun : run σ = if P then .ok RETIRE_SUCCESS σ
+      else .ok RETIRE_SUCCESS (nextPcState σ (tt.eval s))) :
+    RetiresPc run σ (m.run s) :=
+  retiresPc_branch hw hst hn hP ha h hpc (by rw [ite_not]; exact hrun)
+
+theorem ite_run {ε σ α : Type} (P : Prop) [Decidable P] (f g : EStateM ε σ α) (x : σ) :
+    (if P then f else g) x = if P then f x else g x := by
+  split <;> rfl
+
+theorem sail_bool_to_bit (c : Bool) : zero_extend (m := 64) (bool_to_bit c) = Isa.bit c := by
+  cases c <;> rfl
+
+theorem sail_lt_s (a b : BitVec 64) : zopz0zI_s a b = a.slt b := by
+  simp only [zopz0zI_s, BitVec.slt]
+
+theorem sail_ge_s (a b : BitVec 64) : zopz0zKzJ_s a b = !a.slt b := by
+  simp only [zopz0zKzJ_s, BitVec.slt]; exact Bool.eq_iff_iff.2 (by simp [Int.not_lt])
+
+theorem sail_lt_u (a b : BitVec 64) : zopz0zI_u a b = a.ult b := by
+  simp only [zopz0zI_u, BitVec.ult, BitVec.toNatInt]; simp
+
+theorem sail_ge_u (a b : BitVec 64) : zopz0zKzJ_u a b = !a.ult b := by
+  simp only [zopz0zKzJ_u, BitVec.ult, BitVec.toNatInt]; exact Bool.eq_iff_iff.2 (by simp [Nat.not_lt])
+
 namespace Derive
 
 open Lean Meta Elab Command Tactic
@@ -80,11 +151,12 @@ register_option derive_sem.trace : Bool := {
 def opDefs : Array Name :=
   #[``RvLift.Isa.Op1.eval, ``RvLift.Isa.Op2.eval, ``RvLift.Isa.ROp.eval, ``RvLift.Isa.IOp.eval,
     ``RvLift.Isa.SOp.eval, ``RvLift.Isa.SOp.evalW, ``RvLift.Isa.RWOp.eval, ``RvLift.Isa.addiwEval,
-    ``RvLift.Isa.MOp.eval, ``RvLift.Isa.MWOp.eval]
+    ``RvLift.Isa.MOp.eval, ``RvLift.Isa.MWOp.eval, ``RvLift.Isa.BOp.cond]
 
 /-- Laws between Sail's bit-vector primitives and the operators (a fixed library). -/
 def opLaws : Array Name :=
-  #[``RvLift.SailBridge.sail_slt, ``RvLift.SailBridge.sail_sltu,
+  #[``RvLift.SailBridge.sail_bool_to_bit, ``RvLift.SailBridge.sail_lt_s, ``RvLift.SailBridge.sail_ge_s,
+    ``RvLift.SailBridge.sail_lt_u, ``RvLift.SailBridge.sail_ge_u, ``RvLift.SailBridge.update_zero,
     ``LeanRV64D.Functions.sign_extend, ``Sail.BitVec.signExtend, ``LeanRV64D.Functions.log2_xlen,
     ``RvLift.SailBridge.sail_shl, ``RvLift.SailBridge.sail_shr, ``RvLift.SailBridge.sail_sar,
     ``RvLift.SailBridge.sail_extractLsb_toNat, ``RvLift.SailBridge.toNat_mod_of_le,
@@ -93,14 +165,15 @@ def opLaws : Array Name :=
 
 /-- Sail's monad plumbing and the register-write lemma (fixed). -/
 def sailDefs : Array Name :=
-  #[``bind, ``EStateM.bind, ``pure, ``EStateM.pure, ``RvLift.SailBridge.wX_bits_eq,
+  #[``bind, ``EStateM.bind, ``pure, ``EStateM.pure, ``RvLift.SailBridge.wX_bits_eq, ``RvLift.SailBridge.ite_run,
+    ``LeanRV64D.Functions.RETIRE_SUCCESS,
     ``LeanRV64D.Functions.get_arch_pc, ``LeanRV64D.Functions.get_next_pc]
 
 /-- The fixed recipe, `conv => simp [...]`, on `e`; `extra` are further simp arguments as
 source text (they may name the local hypotheses). Returns the normal form and `e = nf`. -/
 def normalize (e : Expr) (extra : Array String) : TermElabM (Expr × Expr) := do
   let args := (opDefs ++ opLaws ++ sailDefs).map toString ++ extra
-  let src := "simp [" ++ ", ".intercalate args.toList ++ "]"
+  let src := "simp +contextual [" ++ ", ".intercalate args.toList ++ "]"
   let stx ← match Parser.runParserCategory (← getEnv) `conv src with
     | .ok s => pure s
     | .error err => throwError "derive_sem: recipe does not parse: {err}"
@@ -232,12 +305,130 @@ open Lean Parser.Term in
 syntax (name := deriveSemCmd) "derive_sem " ident ppSpace bracketedBinder*
   " : " term " table " term : command
 
+namespace Derive
+open Lean Meta Elab
+
+/-- A branch condition: `pat a b` is the normal form of `op.cond a b = true`, `prf a b` its
+equation. -/
+structure CondCand where
+  op : Expr
+  pat : Expr
+  prf : Expr
+
+initialize condCache : IO.Ref (Option (Array CondCand)) ← IO.mkRef none
+
+/-- Every branch condition, read off `BOp`. -/
+def allConds : TermElabM (Array CondCand) := do
+  if let some cs := ← condCache.get then return cs
+  let some (.inductInfo iv) := (← getEnv).find? ``RvLift.Isa.BOp | throwError "BOp"
+  let cs ← iv.ctors.toArray.mapM fun c => do
+    withLocalDeclD `a (mkConst ``RvLift.Isa.Word) fun a =>
+    withLocalDeclD `b (mkConst ``RvLift.Isa.Word) fun b => do
+      let e ← mkEq (mkApp3 (mkConst ``RvLift.Isa.BOp.cond) (mkConst c) a b) (mkConst ``Bool.true)
+      let (nf, p) ← normalize e #[]
+      return { op := mkConst c, pat := ← mkLambdaFVars #[a, b] nf,
+               prf := ← mkLambdaFVars #[a, b] p : CondCand }
+  condCache.set (some cs)
+  return cs
+
+/-- The jumps in a normal form: each `jump_to t _` with a closed target, with the conditions of
+the `if`s above it. -/
+partial def collectJumps (e : Expr) (guards : List Expr) : Array (List Expr × Expr) :=
+  if e.isAppOf ``LeanRV64D.Functions.jump_to && e.getAppNumArgs ≥ 1 && !e.getAppArgs[0]!.hasLooseBVars then
+    #[(guards, e.getAppArgs[0]!)]
+  else if e.isAppOfArity ``ite 5 && !e.getAppArgs[1]!.hasLooseBVars then
+    let a := e.getAppArgs
+    collectJumps a[3]! (guards ++ [a[1]!]) ++ collectJumps a[4]! (guards ++ [mkNot a[1]!])
+  else match e with
+    | .app f x => collectJumps f guards ++ collectJumps x guards
+    | .lam _ t b _ => collectJumps t guards ++ collectJumps b guards
+    | .mdata _ b => collectJumps b guards
+    | _ => #[]
+
+/-- `nextPcState σ ?t`, matched up to reducible unfolding. -/
+def matchJump (σ σJ : Expr) : MetaM (Option Expr) := withNewMCtxDepth do
+  let t ← mkFreshExprMVar (← mkAppM ``BitVec #[mkNatLit 64])
+  if ← withReducible (isDefEq (mkApp2 (mkConst ``RvLift.SailBridge.nextPcState) σ t) σJ) then
+    let t ← instantiateMVars t
+    if !t.hasMVar then return some t
+  return none
+
+def okState? (e : Expr) : Option Expr :=
+  if e.isAppOfArity ``EStateM.Result.ok 5 && (e.getAppArgs[3]!.isConstOf ``LeanRV64D.Functions.RETIRE_SUCCESS ||
+      e.getAppArgs[3]!.isAppOf ``ExecutionResult.Retire_Success)
+  then some e.getAppArgs[4]! else none
+
+/-- The reified meaning with what its proof needs. -/
+inductive Shape where
+  | write (rd t : Expr)
+  | jump (rd l tt t : Expr)
+  /-- `cc` the condition, `a b` its terms, `P` Sail's proposition. -/
+  | branch (cc : CondCand) (aT bT tt P : Expr) (neg : Bool)
+
+def reifyRun (st : Array Expr) (σ s : Expr) (cs : Array Cand) (bcs : Array CondCand) (nf : Expr) :
+    TermElabM Shape := do
+  if let some σ' := okState? nf then
+    if σ'.isAppOfArity ``RvLift.SailBridge.setX 3 then
+      let rd := σ'.appFn!.appArg!
+      let v := σ'.appArg!
+      let base := σ'.appFn!.appFn!.appArg!
+      if base == σ then return .write rd (← reify st s cs v)
+      if let some t := ← matchJump σ base then
+        return .jump rd (← reify st s cs v) (← reify st s cs t) t
+    throwError "derive_sem: unrecognised state{indentExpr σ'}"
+  if nf.isAppOfArity ``ite 5 then
+    let a := nf.getAppArgs
+    let P := a[1]!
+    if let (some σ1, some σ2) := (okState? a[3]!, okState? a[4]!) then
+      -- taken on `P` (jump first) or on `¬P` (stay first)
+      let cases : List (Expr × Expr × Bool) := [(σ1, σ2, false), (σ2, σ1, true)]
+      for (σJ, σE, neg) in cases do
+        if σE == σ then
+          if let some t := ← matchJump σ σJ then
+            let Pc := if neg then mkNot P else P
+            for cc in bcs do
+              let r? ← withNewMCtxDepth do
+                let x ← mkFreshExprMVar (mkConst ``RvLift.Isa.Word)
+                let y ← mkFreshExprMVar (mkConst ``RvLift.Isa.Word)
+                if ← withReducible (isDefEq (cc.pat.beta #[x, y]) Pc) then
+                  return some (← instantiateMVars x, ← instantiateMVars y)
+                return none
+              if let some (x, y) := r? then
+                return .branch cc (← reify st s cs x) (← reify st s cs y) (← reify st s cs t) P neg
+            throwError "derive_sem: no branch condition for{indentExpr Pc}"
+  throwError "derive_sem: not a retiring run{indentExpr nf}"
+
+def tT : Expr := mkConst ``RvLift.Isa.Term
+def evalT (s t : Expr) : Expr := mkApp2 (mkConst ``RvLift.Isa.Term.eval) s t
+
+def mkSem (w : Option (Expr × Expr)) (next : Expr) : MetaM Expr := do
+  let wT ← mkAppM ``Prod #[mkConst ``RvLift.Isa.Reg, tT]
+  let storeTy ← mkAppM ``Prod #[mkConst ``RvLift.Isa.SWidth, ← mkAppM ``Prod #[tT, tT]]
+  let wE ← match w with
+    | some (rd, t) => mkAppM ``Option.some #[← mkAppM ``Prod.mk #[rd, t]]
+    | none => mkAppOptM ``Option.none #[some wT]
+  mkAppM ``RvLift.Isa.Sem.mk #[wE, ← mkAppOptM ``Option.none #[some storeTy], next]
+
+/-- Bring the hypotheses `hA_i : guards → aligned4 t = true` into scope. -/
+def withAligned {α} (js : List (List Expr × Expr)) (k : Array Expr → TermElabM α) : TermElabM α :=
+  go js 0 #[]
+where
+  go : List (List Expr × Expr) → Nat → Array Expr → TermElabM α
+    | [], _, acc => k acc
+    | (gs, t) :: rest, i, acc => do
+      let al ← mkEq (mkApp (mkConst ``RvLift.Isa.aligned4) t) (mkConst ``Bool.true)
+      let ty := gs.foldr (fun g b => mkForall `_ .default g b) al
+      withLocalDeclD (Name.mkSimple s!"hA{i}") ty fun h => go rest (i + 1) (acc.push h)
+
+end Derive
+
 open Lean Meta Elab Command Derive in
 @[command_elab deriveSemCmd] def elabDeriveSem : CommandElab := fun stx => do
   match stx with
   | `(derive_sem $n $bs* : $run table $tbl) => liftTermElabM do
     let t0 ← IO.monoMsNow
     let cs ← allCands
+    let bcs ← allConds
     let t1 ← IO.monoMsNow
     Term.elabBinders bs fun ops => do
     withLocalDeclD `σ (mkConst ``RvLift.SailBridge.SState) fun σ =>
@@ -251,18 +442,25 @@ open Lean Meta Elab Command Derive in
       let runE ← instantiateMVars runE
       let lhs := mkApp runE σ
       let some execN := runE.getAppFn.constName? | throwError "derive_sem: run is not a constant application"
-      let (nf, p) ← normalize lhs #[toString execN, "RvLift.SailBridge.rX_bits_eq σ s h",
-        "RvLift.SailBridge.readReg_eq hpc.1", "RvLift.SailBridge.readReg_eq hpc.2"]
+      let base := #[toString execN, "RvLift.SailBridge.rX_bits_eq σ s h",
+        "RvLift.SailBridge.readReg_eq hpc.1", "RvLift.SailBridge.readReg_eq hpc.2",
+        "RvLift.SailBridge.update_elp_state_eq σ hl"]
+      let (nf1, p1) ← normalize lhs base
+      let js := (collectJumps nf1 []).toList
+      withAligned js fun hAs => do
+      let (nf, p) ← if js.isEmpty then pure (nf1, p1) else
+        normalize lhs (base ++ #["RvLift.SailBridge.jump_to_eq σ", "hz"] ++
+          (List.range hAs.size).toArray.map (s!"hA{·}"))
       let t2 ← IO.monoMsNow
       if (← getOptions).getBool `derive_sem.trace false then logInfo m!"normal form{indentExpr nf}"
-      unless nf.isAppOfArity ``EStateM.Result.ok 5 do
-        throwError "derive_sem: not a retiring run{indentExpr nf}"
-      let ex := nf.getAppArgs[3]!
-      let σ' := nf.getAppArgs[4]!
-      unless ex.isConstOf ``LeanRV64D.Functions.RETIRE_SUCCESS do throwError "derive_sem: result {ex}"
       slowMatches.set 0
-      let (semE, rd, t) ← reifyState #[σ, s] σ s cs σ'
+      let shape ← reifyRun #[σ, s] σ s cs bcs nf
       let slow ← slowMatches.get
+      let semE ← match shape with
+        | .write rd t => mkSem (some (rd, t)) (mkConst ``RvLift.Isa.Next.fall)
+        | .jump rd l tt _ => mkSem (some (rd, l)) (mkApp (mkConst ``RvLift.Isa.Next.jump) tt)
+        | .branch cc aT bT tt _ _ =>
+          mkSem none (mkApp4 (mkConst ``RvLift.Isa.Next.branch) cc.op aT bT tt)
       let t3 ← IO.monoMsNow
       let semN := n.getId ++ `sem
       let semTy ← mkForallFVars ops (mkConst ``RvLift.Isa.Sem)
@@ -274,16 +472,28 @@ open Lean Meta Elab Command Derive in
       let semApp := mkAppN (mkConst semN) ops
       let tgt := mkApp3 (mkConst ``RvLift.SailBridge.RetiresPc) runE σ
         (mkApp2 (mkConst ``RvLift.Isa.Sem.run) semApp s)
-      let rfl1 ← mkEqRefl (mkApp (mkConst ``RvLift.Isa.Sem.write) semApp)
-      let rfl2 ← mkEqRefl (mkApp (mkConst ``RvLift.Isa.Sem.store) semApp)
-      let rfl3 ← mkEqRefl (mkApp (mkConst ``RvLift.Isa.Sem.next) semApp)
-      let hrunT ← mkEq lhs (mkAppN nf.getAppFn (nf.getAppArgs.pop.push
-        (mkApp3 (mkConst ``RvLift.SailBridge.setX) σ rd (mkApp2 (mkConst ``RvLift.Isa.Term.eval) s t))))
-      unless ← isDefEq (← inferType p) hrunT do
-        throwError "derive_sem: the run's normal form is not the term's value{indentExpr (← inferType p)}{indentExpr hrunT}"
-      let prf := mkAppN (mkConst ``RvLift.SailBridge.retiresPc_write)
-        #[runE, σ, s, semApp, rd, t, rfl1, rfl2, rfl3, h, hpc, p]
-      let hyps := ops ++ #[σ, s, h, hpc, hz, hl]
+      let rflW ← mkEqRefl (mkApp (mkConst ``RvLift.Isa.Sem.write) semApp)
+      let rflS ← mkEqRefl (mkApp (mkConst ``RvLift.Isa.Sem.store) semApp)
+      let rflN ← mkEqRefl (mkApp (mkConst ``RvLift.Isa.Sem.next) semApp)
+      let prf ← match shape with
+        | .write rd t =>
+          pure <| mkAppN (mkConst ``RvLift.SailBridge.retiresPc_write)
+            #[runE, σ, s, semApp, rd, t, rflW, rflS, rflN, h, hpc, p]
+        | .jump rd l tt _ =>
+          pure <| mkAppN (mkConst ``RvLift.SailBridge.retiresPc_jump)
+            #[runE, σ, s, semApp, rd, l, tt, rflW, rflS, rflN, hAs[0]!, h, p]
+        | .branch cc aT bT tt P neg => do
+          let inst := nf.getAppArgs[2]!
+          let hP := cc.prf.beta #[evalT s aT, evalT s bT]
+          let ha ← withLocalDeclD `hc (← mkEq (mkApp3 (mkConst ``RvLift.Isa.BOp.cond) cc.op
+              (evalT s aT) (evalT s bT)) (mkConst ``Bool.true)) fun hc => do
+            mkLambdaFVars #[hc] (mkApp hAs[0]! (← mkEqMP hP hc))
+          pure <| mkAppN (mkConst (if neg then ``RvLift.SailBridge.retiresPc_branch_neg
+              else ``RvLift.SailBridge.retiresPc_branch))
+            #[runE, σ, s, semApp, cc.op, aT, bT, tt, P, inst, rflW, rflS, rflN, hP, ha, h, hpc, p]
+      let hyps := ops ++ #[σ, s, h, hpc, hz, hl] ++ hAs
+      let prfT ← inferType prf
+      unless ← isDefEq prfT tgt do throwError "derive_sem: proof of{indentExpr prfT}"
       let thmT ← mkForallFVars hyps tgt
       let thmV ← mkLambdaFVars hyps prf
       let t4 ← IO.monoMsNow
@@ -300,17 +510,7 @@ open Lean Meta Elab Command Derive in
       let eqV ← mkLambdaFVars ops (← mkEqRefl semApp)
       addDecl (.thmDecl { name := n.getId ++ `table, levelParams := [], type := eqT, value := eqV })
       let t6 ← IO.monoMsNow
-      logInfo m!"{n.getId}: sem = {semE}\ncodes {cs.size} in {t1 - t0} ms; normalise {t2 - t1} ms; reify {t3 - t2} ms; check {t4 - t3} ms; kernel retires {kms} ms (addDecl {t5 - t4} ms); table {t6 - t5} ms; default-transparency matches {slow}"
+      logInfo m!"{n.getId}: sem = {semE}\nhypotheses beyond the four: {← hAs.mapM fun x => (inferType x : MetaM Expr)}\ncodes {cs.size} in {t1 - t0} ms; normalise {t2 - t1} ms; reify {t3 - t2} ms; check {t4 - t3} ms; kernel retires {kms} ms (addDecl {t5 - t4} ms); table {t6 - t5} ms; default-transparency matches {slow}"
   | _ => throwUnsupportedSyntax
 
 end RvLift.SailBridge
-
-namespace RvLift.SailBridge.Derive
-open Lean Meta Elab Command in
-/-- Print the normal form of every operator code (the reifier's patterns). -/
-elab "#derive_sem_patterns" : command => liftTermElabM do
-  let cs := (← cands ``RvLift.Isa.Op1 ``RvLift.Isa.Op1.eval 1) ++
-    (← cands ``RvLift.Isa.Op2 ``RvLift.Isa.Op2.eval 2)
-  for c in cs do
-    logInfo m!"{c.code} ↦ {c.pat}"
-end RvLift.SailBridge.Derive

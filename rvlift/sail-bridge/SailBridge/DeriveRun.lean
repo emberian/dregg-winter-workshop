@@ -105,4 +105,31 @@ derive_sem auipc (rd : Reg) (imm : BitVec 20) :
   execute_UTYPE imm (.Regidx (rbits rd)) .AUIPC
   table sem (.utype .auipc rd imm)
 
+/-! ## Control flow -/
+
+derive_sem jal (rd : Reg) (imm : BitVec 21) :
+  execute_JAL imm (.Regidx (rbits rd))
+  table sem (.jal rd imm)
+derive_sem jalr (rd rs1 : Reg) (imm : BitVec 12) :
+  execute_JALR imm (.Regidx (rbits rs1)) (.Regidx (rbits rd))
+  table sem (.jalr rd rs1 imm)
+derive_sem beq (rs1 rs2 : Reg) (imm : BitVec 13) :
+  execute_BTYPE imm (.Regidx (rbits rs2)) (.Regidx (rbits rs1)) .BEQ
+  table sem (.branch .beq rs1 rs2 imm)
+derive_sem bne (rs1 rs2 : Reg) (imm : BitVec 13) :
+  execute_BTYPE imm (.Regidx (rbits rs2)) (.Regidx (rbits rs1)) .BNE
+  table sem (.branch .bne rs1 rs2 imm)
+derive_sem blt (rs1 rs2 : Reg) (imm : BitVec 13) :
+  execute_BTYPE imm (.Regidx (rbits rs2)) (.Regidx (rbits rs1)) .BLT
+  table sem (.branch .blt rs1 rs2 imm)
+derive_sem bge (rs1 rs2 : Reg) (imm : BitVec 13) :
+  execute_BTYPE imm (.Regidx (rbits rs2)) (.Regidx (rbits rs1)) .BGE
+  table sem (.branch .bge rs1 rs2 imm)
+derive_sem bltu (rs1 rs2 : Reg) (imm : BitVec 13) :
+  execute_BTYPE imm (.Regidx (rbits rs2)) (.Regidx (rbits rs1)) .BLTU
+  table sem (.branch .bltu rs1 rs2 imm)
+derive_sem bgeu (rs1 rs2 : Reg) (imm : BitVec 13) :
+  execute_BTYPE imm (.Regidx (rbits rs2)) (.Regidx (rbits rs1)) .BGEU
+  table sem (.branch .bgeu rs1 rs2 imm)
+
 end RvLift.SailBridge.Derived
