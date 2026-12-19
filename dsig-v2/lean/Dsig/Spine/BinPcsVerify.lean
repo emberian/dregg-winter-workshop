@@ -834,12 +834,18 @@ structure Coins where
   powWord : Nat
   qIdx : List Nat
 
-/-- `bind_pcs_statement` (bare opening, without a word claim): descriptor words, claim count,
-each claim's point and value, then the commitment root as `ms / 8` words. -/
-def bindStatement [Permutation] (ms : MerkleSuite) (r : Row) (root : Bytes) (claims : List (Claim E)) (t : Transcript) : Transcript :=
+/-- `bind_pcs_statement` (bare opening): descriptor words, claim count, each claim's point and
+value, the words `extra` (a word claim's count, terms and value, `UniformZkByteVerify.WordClaim`;
+none without one), then the commitment root as `ms / 8` words. -/
+def bindStatementWith [Permutation] (ms : MerkleSuite) (r : Row) (root : Bytes) (claims : List (Claim E))
+    (extra : List Nat) (t : Transcript) : Transcript :=
   let t := (t.absorbWords (descriptorWords ms r)).absorbWord claims.length
   let t := claims.foldl (fun t cl => (t.absorbExts cl.1).absorbExt cl.2) t
-  t.absorbDigest ms.db root
+  (t.absorbWords extra).absorbDigest ms.db root
+
+/-- `bind_pcs_statement` without a word claim. -/
+def bindStatement [Permutation] (ms : MerkleSuite) (r : Row) (root : Bytes) (claims : List (Claim E)) (t : Transcript) : Transcript :=
+  bindStatementWith ms r root claims [] t
 
 /-- `bind_statement` for an opening inside a proof (`Binding::InProof`): align to a block boundary
 and absorb nothing of the statement. -/
@@ -883,9 +889,10 @@ def sampleQueries [Permutation] (bits : Nat) : Nat → Transcript → List Nat �
     let (qs, t) := sampleQueries bits n t
     (q :: qs, t)
 
-/-- The transcript of `verify_inner` (bare, internal PoW), replayed from `t`. -/
-def coins [Permutation] (ms : MerkleSuite) (r : Row) (root : Bytes) (claims : List (Claim E)) (pf : Proof) (t : Transcript) : Coins :=
-  let t := bindStatement ms r root claims t
+/-- The coins of `verify_inner` drawn from `t`, the transcript after the statement is bound: the
+lanes, `eta` and `alpha`, the fold rounds stage by stage, the final polynomial, the tail rounds,
+the grinding nonce and word, the query indices. -/
+def coinsFrom [Permutation] (ms : MerkleSuite) (r : Row) (pf : Proof) (t : Transcript) : Coins :=
   let t := pf.lanes.foldl (fun t s => t.absorbExts s) t
   let (eta, t) := t.challengeExt
   let (alpha, t) := t.challengeExt
@@ -896,20 +903,16 @@ def coins [Permutation] (ms : MerkleSuite) (r : Row) (root : Bytes) (claims : Li
   let (qs, _) := sampleQueries (d0 r - r.folds.headD 0) r.queries t
   ⟨eta, alpha, fs ++ ts, w, qs⟩
 
+/-- The transcript of `verify_inner` (bare, internal PoW), replayed from `t`: the statement bound
+(`bindStatement`), then `coinsFrom`. -/
+def coins [Permutation] (ms : MerkleSuite) (r : Row) (root : Bytes) (claims : List (Claim E)) (pf : Proof) (t : Transcript) : Coins :=
+  coinsFrom ms r pf (bindStatement ms r root claims t)
+
 /-- The transcript of `verify_bound` (`Binding::InProof`): the duplex of the proof that holds the
 opening, aligned to a block boundary (`bindBound`) and with nothing of the statement absorbed, then
-the rounds and queries of `coins`. -/
+`coinsFrom`. -/
 def coinsBound [Permutation] (ms : MerkleSuite) (r : Row) (pf : Proof) (t : Transcript) : Coins :=
-  let t := bindBound t
-  let t := pf.lanes.foldl (fun t s => t.absorbExts s) t
-  let (eta, t) := t.challengeExt
-  let (alpha, t) := t.challengeExt
-  let (fs, t) := foldStages ms.db pf r.folds.length r.folds 0 0 t
-  let t := t.absorbExts pf.final
-  let (ts, t) := runRounds (tailRound pf) (totalFolds r) r.finalVars t
-  let (w, t) := (t.absorbWord pf.nonce).drawWord
-  let (qs, _) := sampleQueries (d0 r - r.folds.headD 0) r.queries t
-  ⟨eta, alpha, fs ++ ts, w, qs⟩
+  coinsFrom ms r pf (bindBound t)
 
 /-- A bound opening draws the coins of a bare one whose bound statement leaves the transcript
 where the alignment does. -/
@@ -992,48 +995,43 @@ def shapeBad (r : Row) (claims : List (Claim E)) (pf : Proof) : Bool :=
     pf.roots.length != r.folds.length - 1 || pf.terms.length != totalFolds r ||
     pf.final.length != 2 ^ r.finalVars + 1 || pf.openings.length != r.folds.length
 
+/-- **The verifier's checks at the coins `c`**: the claims and the proof's lengths, the column
+checks, the sum-check's last claim, the grinding checks, the query phase. `verify` and
+`verifyBound` are this at the coins their transcripts draw. -/
+def verifyAt [Permutation] (ms : MerkleSuite) (r : Row) (root : Bytes) (claims : List (Claim E)) (pf : Proof)
+    (c : Coins) : Except Err Unit :=
+  if claimsBad r claims then .error .claims else
+  if shapeBad r claims pf then .error .shape else
+  if !colsOk claims pf then .error .ringSwitch else
+  if !sumcheckOk r claims pf c then .error .sumcheck else
+  if r.powBits = 0 ∧ pf.nonce ≠ 0 then .error .shape else
+  if c.powWord % 2 ^ r.powBits != 0 then .error .pow else
+  if !pf.canopies.isEmpty then .error .shape else
+  queryPhase ms r root pf (c.rs.take (totalFolds r)) pf.final c.qIdx
+
 /-- **The verifier** (`verify_inner` without an external PoW header), at a plan-table row and
-digest width `ms`. -/
+digest width `ms`: `verifyAt` on the coins of the bare transcript (`coins`). -/
 def verify [Permutation] (ms : MerkleSuite) (r : Row) (root : Bytes) (claims : List (Claim E)) (pf : Proof)
     (t : Transcript) : Except Err Unit :=
-  if claimsBad r claims then .error .claims else
-  if shapeBad r claims pf then .error .shape else
-  let c := coins ms r root claims pf t
-  if !colsOk claims pf then .error .ringSwitch else
-  if !sumcheckOk r claims pf c then .error .sumcheck else
-  if r.powBits = 0 ∧ pf.nonce ≠ 0 then .error .shape else
-  if c.powWord % 2 ^ r.powBits != 0 then .error .pow else
-  if !pf.canopies.isEmpty then .error .shape else
-  queryPhase ms r root pf (c.rs.take (totalFolds r)) pf.final c.qIdx
+  verifyAt ms r root claims pf (coins ms r root claims pf t)
 
 /-- **The bound verifier** (`pcs::verify_bound`, the opening inside a proof under
-`Binding::InProof`): the checks of `verify`, on the coins the transcript `t` of the proof that
-holds the opening draws after aligning (`coinsBound`). The statement (root and claims) is not
-absorbed: the proof's transcript has bound it before. -/
+`Binding::InProof`): `verifyAt` on the coins the transcript `t` of the proof that holds the
+opening draws after aligning (`coinsBound`). The statement (root and claims) is not absorbed: the
+proof's transcript has bound it before. -/
 def verifyBound [Permutation] (ms : MerkleSuite) (r : Row) (root : Bytes) (claims : List (Claim E)) (pf : Proof)
     (t : Transcript) : Except Err Unit :=
-  if claimsBad r claims then .error .claims else
-  if shapeBad r claims pf then .error .shape else
-  let c := coinsBound ms r pf t
-  if !colsOk claims pf then .error .ringSwitch else
-  if !sumcheckOk r claims pf c then .error .sumcheck else
-  if r.powBits = 0 ∧ pf.nonce ≠ 0 then .error .shape else
-  if c.powWord % 2 ^ r.powBits != 0 then .error .pow else
-  if !pf.canopies.isEmpty then .error .shape else
-  queryPhase ms r root pf (c.rs.take (totalFolds r)) pf.final c.qIdx
+  verifyAt ms r root claims pf (coinsBound ms r pf t)
 
-/-- **What an accept of the bound verifier is**: each of its checks, on the coins `coinsBound`
-draws. -/
-theorem verifyBound_ok_iff [Permutation] (ms : MerkleSuite) (r : Row) (root : Bytes) (claims : List (Claim E))
-    (pf : Proof) (t : Transcript) :
-    verifyBound ms r root claims pf t = .ok () ↔
+/-- **What an accept of `verifyAt` is**: each of its checks at the coins `c`. -/
+theorem verifyAt_ok_iff [Permutation] (ms : MerkleSuite) (r : Row) (root : Bytes) (claims : List (Claim E))
+    (pf : Proof) (c : Coins) :
+    verifyAt ms r root claims pf c = .ok () ↔
       claimsBad r claims = false ∧ shapeBad r claims pf = false ∧ colsOk claims pf = true ∧
-      sumcheckOk r claims pf (coinsBound ms r pf t) = true ∧ (r.powBits = 0 → pf.nonce = 0) ∧
-      (coinsBound ms r pf t).powWord % 2 ^ r.powBits = 0 ∧ pf.canopies = [] ∧
-      queryPhase ms r root pf ((coinsBound ms r pf t).rs.take (totalFolds r)) pf.final
-        (coinsBound ms r pf t).qIdx = .ok () := by
-  unfold verifyBound
-  dsimp only
+      sumcheckOk r claims pf c = true ∧ (r.powBits = 0 → pf.nonce = 0) ∧
+      c.powWord % 2 ^ r.powBits = 0 ∧ pf.canopies = [] ∧
+      queryPhase ms r root pf (c.rs.take (totalFolds r)) pf.final c.qIdx = .ok () := by
+  unfold verifyAt
   constructor
   · intro h
     split at h; · cases h
@@ -1058,6 +1056,18 @@ theorem verifyBound_ok_iff [Permutation] (ms : MerkleSuite) (r : Row) (root : By
       ite_eq_right (by simp [hsc]), ite_eq_right (fun h => h.2 (hnz h.1)), ite_eq_right (by simp [hpow]),
       ite_eq_right (by simp [hcan])]
     exact hq
+
+/-- **What an accept of the bound verifier is**: each of its checks, on the coins `coinsBound`
+draws (`verifyAt_ok_iff` at them). -/
+theorem verifyBound_ok_iff [Permutation] (ms : MerkleSuite) (r : Row) (root : Bytes) (claims : List (Claim E))
+    (pf : Proof) (t : Transcript) :
+    verifyBound ms r root claims pf t = .ok () ↔
+      claimsBad r claims = false ∧ shapeBad r claims pf = false ∧ colsOk claims pf = true ∧
+      sumcheckOk r claims pf (coinsBound ms r pf t) = true ∧ (r.powBits = 0 → pf.nonce = 0) ∧
+      (coinsBound ms r pf t).powWord % 2 ^ r.powBits = 0 ∧ pf.canopies = [] ∧
+      queryPhase ms r root pf ((coinsBound ms r pf t).rs.take (totalFolds r)) pf.final
+        (coinsBound ms r pf t).qIdx = .ok () :=
+  verifyAt_ok_iff ms r root claims pf _
 
 /-- `verify` at the parameters the descriptor names, which must be the plan table's row for its size
 and target at the width it names (`BinPcsParams::canonical`), on the proof
@@ -1151,60 +1161,58 @@ theorem sigmaOf_eq (pf : Proof) (K : Nat) (η α : E) :
   unfold sigmaOf
   simp only [hrow]
 
-/-- **An accept of the computing verifier is an accept of the soundness model.** If `verify`
-accepts a proof at a plan-table row `r`, then at the coins its transcript drew (`coins`) the
-grinding word passes and `binPcsVerifyAt` accepts at the row's shape, with the prover strategy
-read from the proof (`laneEvalsOf`, `ringPOf`, `finalOf`) and the verifier's own evaluations
+/-- **An accept of the verifier's checks is an accept of the soundness model.** If `verifyAt`
+accepts a proof at a plan-table row `r` and the coins `c`, then the grinding word passes and
+`binPcsVerifyAt` accepts at the row's shape and those coins, with the prover strategy read from
+the proof (`laneEvalsOf`, `ringPOf`, `finalOf`) and the verifier's own evaluations
 (`finalEvalOf`, `wEvalOf`) and query phase (`baseFoldOf`); the final polynomial's length, which
 `binPcsVerifyAt` checks, is the one `shapeBad` passed. This is the predicate
 `Row.OpeningSound` bounds over the grinding words and coins. -/
+theorem verifyAt_accept_binPcsVerifyAt [Permutation] (ms : MerkleSuite) (r : Row) (root : Bytes) (claims : List (Claim E))
+    (pf : Proof) (c : Coins) (h : verifyAt ms r root claims pf c = .ok ()) :
+    (c.powWord % 2 ^ r.powBits == 0 &&
+      binPcsVerifyAt bin320 r.shape claims (laneEvalsOf pf) (ringPOf r claims pf) (finalOf pf)
+        (finalEvalOf r.finalVars) (wEvalOf claims) (baseFoldOf ms r root pf)
+        c.eta c.alpha c.rs c.qIdx) = true := by
+  obtain ⟨_, hshape, hcols', hsc', _, hpow', _, hq0⟩ := (verifyAt_ok_iff ms r root claims pf c).1 h
+  have hlen : pf.final.length = 2 ^ r.finalVars + 1 :=
+    Classical.byContradiction fun hne => by simp [shapeBad, hne] at hshape
+  have hsc'' : claimGo pf (totalFolds r) 0 (sigmaOf pf claims.length c.eta c.alpha) c.rs =
+      mul (finalEvalOf r.finalVars pf.final ((c.rs.map Prod.fst).drop (totalFolds r)))
+        (wEvalOf claims c.eta c.alpha (c.rs.map Prod.fst)) :=
+    of_decide_eq_true hsc'
+  have hq : baseFoldOf ms r root pf c.eta c.alpha (c.rs.take (totalFolds r)) pf.final c.qIdx = true := by
+    unfold baseFoldOf; rw [hq0]
+  simp only [Bool.and_eq_true, beq_iff_eq]
+  refine ⟨hpow', ?_⟩
+  simp only [binPcsVerifyAt, Bool.and_eq_true, decide_eq_true_eq]
+  refine ⟨⟨⟨hcols', ?_⟩, hlen⟩, hq⟩
+  rw [← sigmaOf_eq]
+  have hrun := affRun_claimGo pf (totalFolds r) (sigmaOf pf claims.length c.eta c.alpha) c.rs []
+  simp only [List.nil_append] at hrun
+  exact hrun.trans (congrArg some hsc'')
+
+/-- **An accept of the bare verifier is an accept of the soundness model**, at the coins its
+transcript drew (`coins`): `verifyAt_accept_binPcsVerifyAt` at them. -/
 theorem verify_accept_binPcsVerifyAt [Permutation] (ms : MerkleSuite) (r : Row) (root : Bytes) (claims : List (Claim E))
     (pf : Proof) (t : Transcript) (h : verify ms r root claims pf t = .ok ()) :
     let c := coins ms r root claims pf t
     (c.powWord % 2 ^ r.powBits == 0 &&
       binPcsVerifyAt bin320 r.shape claims (laneEvalsOf pf) (ringPOf r claims pf) (finalOf pf)
         (finalEvalOf r.finalVars) (wEvalOf claims) (baseFoldOf ms r root pf)
-        c.eta c.alpha c.rs c.qIdx) = true := by
-  dsimp only
-  unfold verify at h
-  dsimp only at h
-  split at h; · exact absurd h (by simp)
-  split at h; · exact absurd h (by simp)
-  rename_i hshape
-  split at h; · exact absurd h (by simp)
-  rename_i hcols
-  split at h; · exact absurd h (by simp)
-  rename_i hsc
-  split at h; · exact absurd h (by simp)
-  split at h; · exact absurd h (by simp)
-  rename_i hpow
-  split at h; · exact absurd h (by simp)
-  have hlen : pf.final.length = 2 ^ r.finalVars + 1 :=
-    Classical.byContradiction fun hne => hshape (by simp [shapeBad, hne])
-  have hcols' : colsOk claims pf = true := by simpa using hcols
-  have hsc' : sumcheckOk r claims pf (coins ms r root claims pf t) = true := by simpa using hsc
-  have hpow' : (coins ms r root claims pf t).powWord % 2 ^ r.powBits = 0 := by simpa using hpow
-  have hsc'' : claimGo pf (totalFolds r) 0
-      (sigmaOf pf claims.length (coins ms r root claims pf t).eta (coins ms r root claims pf t).alpha)
-      (coins ms r root claims pf t).rs =
-    mul (finalEvalOf r.finalVars pf.final
-        (((coins ms r root claims pf t).rs.map Prod.fst).drop (totalFolds r)))
-      (wEvalOf claims (coins ms r root claims pf t).eta (coins ms r root claims pf t).alpha
-        ((coins ms r root claims pf t).rs.map Prod.fst)) :=
-    of_decide_eq_true hsc'
-  have hq : baseFoldOf ms r root pf (coins ms r root claims pf t).eta (coins ms r root claims pf t).alpha
-      ((coins ms r root claims pf t).rs.take (totalFolds r)) pf.final (coins ms r root claims pf t).qIdx = true := by
-    unfold baseFoldOf; rw [h]
-  simp only [Bool.and_eq_true, beq_iff_eq]
-  refine ⟨hpow', ?_⟩
-  simp only [binPcsVerifyAt, Bool.and_eq_true, decide_eq_true_eq]
-  refine ⟨⟨⟨hcols', ?_⟩, hlen⟩, hq⟩
-  rw [← sigmaOf_eq]
-  have hrun := affRun_claimGo pf (totalFolds r)
-    (sigmaOf pf claims.length (coins ms r root claims pf t).eta (coins ms r root claims pf t).alpha)
-    (coins ms r root claims pf t).rs []
-  simp only [List.nil_append] at hrun
-  exact hrun.trans (congrArg some hsc'')
+        c.eta c.alpha c.rs c.qIdx) = true :=
+  verifyAt_accept_binPcsVerifyAt ms r root claims pf _ h
+
+/-- **An accept of the bound verifier is an accept of the soundness model**, at the coins the
+proof's transcript drew after aligning (`coinsBound`): `verifyAt_accept_binPcsVerifyAt` at them. -/
+theorem verifyBound_accept_binPcsVerifyAt [Permutation] (ms : MerkleSuite) (r : Row) (root : Bytes) (claims : List (Claim E))
+    (pf : Proof) (t : Transcript) (h : verifyBound ms r root claims pf t = .ok ()) :
+    let c := coinsBound ms r pf t
+    (c.powWord % 2 ^ r.powBits == 0 &&
+      binPcsVerifyAt bin320 r.shape claims (laneEvalsOf pf) (ringPOf r claims pf) (finalOf pf)
+        (finalEvalOf r.finalVars) (wEvalOf claims) (baseFoldOf ms r root pf)
+        c.eta c.alpha c.rs c.qIdx) = true :=
+  verifyAt_accept_binPcsVerifyAt ms r root claims pf _ h
 
 /-- **`binPcs_opening_sound` about the verifier that runs.** At every row whose opening statement
 holds (`Row.OpeningSound`: every shipped row, `shippedRows_opening_sound`, and every Everyday80 row,
@@ -1267,7 +1275,7 @@ theorem coinsBound_eq_coinsBoundP : @coinsBound Permutation.keccak = coinsBoundP
   rw [coinsBoundP, ← Dsig.Emit.Duplex.keccak_eq_of]
 
 #assert_std_axioms le_48_of_mem_digestWidths dvd_8_of_mem_digestWidths digestBytes_mem_digestWidths
-  widthOfCode_widthCode coinsBound_eq_coins verifyBound_ok_iff verify_accept_binPcsVerifyAt
-  verify_opening_sound verifyBound_eq_verifyBoundP coinsBound_eq_coinsBoundP
+  widthOfCode_widthCode coinsBound_eq_coins verifyAt_ok_iff verifyBound_ok_iff verifyAt_accept_binPcsVerifyAt
+  verify_accept_binPcsVerifyAt verifyBound_accept_binPcsVerifyAt verify_opening_sound verifyBound_eq_verifyBoundP coinsBound_eq_coinsBoundP
 
 end Dsig.Spine.BinPcsVerify

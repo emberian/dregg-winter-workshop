@@ -26,10 +26,11 @@ meaning the theorems are about, in terms of `Dsig.Spine.BinPcsVerify`:
   `cpt i j`, `cval i` are claim `i`'s coordinate `j` and value (zero past them); the digest
   kernels push `BinPcsVerify.hashLeafGf`, `hashLeafExt`, `hashNode` (in the suite the statement's
   word 7 names, `suiteW`), an inner root or a sibling the proof sends (the empty string past
-  them) on the digest list, and `assertDigEq` clears `ok` unless two digests are equal.
+  them) on the digest list, `assertDigEq` clears `ok` unless two digests are equal, and
+  `digWord t h i` is word `i` of digest `h` as `BinPcsVerify.absorbDigest` reads it.
 
 The statement the opening's verifier runs on starts with `BinPcsVerify.descriptorWords ms r`; the
-words after it (`Xw`) are empty or carry a claim on the committed words, and nothing that reads the
+words after it (`Xw`) are the binding word and the word claim's section, and nothing that reads the
 descriptor reads them. `rowOk r` is the condition on the row under which the code's own check
 `BinPcsC.wordsOk` takes it (`wordsOk_model`) and its `UInt64` reads are the row's numbers
 (`bitVars_model`, ...), for every `Xw`.
@@ -257,6 +258,7 @@ instance instModel [Permutation] (words : List Nat) (pf : Proof) (claims : List 
   sib t s j := { t with ds := t.ds ++ [(pf.openings.getD s.toNat default).sibs.getD j.toNat []] }
   lenD t := UInt64.ofNat t.ds.length
   assertDigEq t a b := { t with ok := t.ok && decide (t.ds.getD a.toNat [] = t.ds.getD b.toNat []) }
+  digWord t h i := UInt64.ofNat (leNat (((t.ds.getD h.toNat []).drop (8 * i.toNat)).take 8))
 
 /-! ## The row the statement names -/
 

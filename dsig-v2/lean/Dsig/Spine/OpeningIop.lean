@@ -503,7 +503,7 @@ theorem length_foldStages [Permutation] (db : Nat) (pf : Proof) (nStages : Nat) 
 
 theorem length_coinsBound_rs [Permutation] (ms : MerkleSuite) (r : Row) (pf : Proof) (t : Transcript) :
     (coinsBound ms r pf t).rs.length = r.folds.sum + r.finalVars := by
-  unfold coinsBound
+  unfold coinsBound coinsFrom
   try dsimp only
   generalize (pf.lanes.foldl (fun t s => t.absorbExts s) (bindBound t)).challengeExt = a
   obtain ⟨eta, t1⟩ := a

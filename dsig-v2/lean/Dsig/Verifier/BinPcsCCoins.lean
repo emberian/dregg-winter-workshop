@@ -1,20 +1,21 @@
 import Dsig.Verifier.BinPcsCModel
 
-/-! # The compiled replay of the opening's transcript is `BinPcsVerify.coinsBound`
+/-! # The compiled replay of the opening's transcript is `BinPcsVerify.coinsFrom`
 
 At the model instance (`BinPcsCModel.instModel`: the transcript `BinPcsVerify.Transcript` over any
 `Permutation`, the proof a `BinPcsVerify.Proof`, the statement the descriptor
-`descriptorWords ms r`), the compiled `BinPcsC.coinsBound` does what `BinPcsVerify.coinsBound`
-does, and pushes what it draws:
+`descriptorWords ms r` and any words after it), the compiled `BinPcsC.coinsAfter` does what
+`BinPcsVerify.coinsFrom` does from the token's transcript (the one the statement's binding left),
+and pushes what it draws:
 
-* `coinsBound_model`: for every Merkle suite of a digest width the wire has, every row with
+* `coinsAfter_model`: for every Merkle suite of a digest width the wire has, every row with
   `rowOk` (every row a descriptor may name, `descriptorRows_rowOk`), every proof whose lane lists
   hold 64 values each and whose lane and final-polynomial counts are below `2^24`, and every
   token: the scratch list gains `eta`, `alpha` and every round's pair of
-  `(coinsBound ms r pf t).rs` (`pairsFlat`), the word list gains the grinding word and the query
+  `(coinsFrom ms r pf t).rs` (`pairsFlat`), the word list gains the grinding word and the query
   indices `qIdx`, and no check is made.
-* `coinsBoundChecked_model`: the export's form: on a token with `room` the code's own check
-  (`wordsOk`) takes the descriptor of such a row, so the export runs `coinsBound`.
+* `coinsChecked_model`: the export's form: on a token with `room` the code's own check
+  (`wordsOk`) takes the descriptor of such a row, so the export runs the binding and `coinsAfter`.
 
 The proof's hypotheses are what `BinPcsProof::from_bytes` (`decodeProof`) gives: 64 lanes per
 claim by its type (`[BinExt; 64]`), counts below its limits (1,024 claims, 4,097 coefficients);
@@ -130,7 +131,7 @@ theorem lanes_read (hfit : ∀ l ∈ pf.lanes, l.length = 64) (hL : pf.lanes.len
   rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem (by rw [hlen] at h2; omega)]
   rfl
 
-/-- The lane lists absorbed in turn (`coinsBound`'s `pf.lanes.foldl`). -/
+/-- The lane lists absorbed in turn (`coinsFrom`'s `pf.lanes.foldl`). -/
 def absorbLaneLists (t : Transcript) (ls : List (List E)) : Transcript := ls.foldl (fun t s => t.absorbExts s) t
 
 /-- Absorbing the lanes of claims `i ..`: the model absorbs each claim's lane list in turn. -/
@@ -384,10 +385,10 @@ end row
 
 /-! ## The whole replay -/
 
-/-- `BinPcsVerify.coinsBound` with its intermediate transcripts named. -/
-theorem coinsBound_eq (ms : MerkleSuite) (r : Row) (t : Transcript) :
-    Spine.BinPcsVerify.coinsBound ms r pf t =
-      let e := (absorbLaneLists (bindBound t) pf.lanes).challengeExt
+/-- `BinPcsVerify.coinsFrom` with its intermediate transcripts named. -/
+theorem coinsFrom_eq (ms : MerkleSuite) (r : Row) (t : Transcript) :
+    Spine.BinPcsVerify.coinsFrom ms r pf t =
+      let e := (absorbLaneLists t pf.lanes).challengeExt
       let a := e.2.challengeExt
       let fs := foldStages ms.db pf r.folds.length r.folds 0 0 a.2
       let ts := runRounds (tailRound pf) (Spine.BinPcsVerify.totalFolds r) r.finalVars (fs.2.absorbExts pf.final)
@@ -395,18 +396,18 @@ theorem coinsBound_eq (ms : MerkleSuite) (r : Row) (t : Transcript) :
       let qs := Spine.BinPcsVerify.sampleQueries (Spine.BinPcsVerify.d0 r - r.folds.headD 0) r.queries w.2
       ⟨e.1, a.1, fs.1 ++ ts.1, w.1, qs.1⟩ := rfl
 
-/-- **The compiled replay is `BinPcsVerify.coinsBound`.** At the model instance, for every Merkle
+/-- **The compiled replay is `BinPcsVerify.coinsFrom`.** At the model instance, for every Merkle
 suite of a wire width, every row with `rowOk` (`descriptorRows_rowOk`: every row a descriptor may
 name), every proof whose lane lists hold 64 values each and whose lane and final-polynomial counts
 are below `2^24` (what `BinPcsProof::from_bytes` gives; the shape checks refuse anything else
-before the coins are used), and every token: `BinPcsC.coinsBound` pushes `eta`, `alpha` and every
-round's pair of the coins `BinPcsVerify.coinsBound` draws from the token's transcript, appends the
+before the coins are used), and every token: `BinPcsC.coinsAfter` pushes `eta`, `alpha` and every
+round's pair of the coins `BinPcsVerify.coinsFrom` draws from the token's transcript, appends the
 grinding word and the query indices to the word list, checks nothing and leaves the digest list. -/
-theorem coinsBound_model (ms : MerkleSuite) (r : Row) (hr : rowOk r = true) (hdb : ms.db ∈ digestWidths)
+theorem coinsAfter_model (ms : MerkleSuite) (r : Row) (hr : rowOk r = true) (hdb : ms.db ∈ digestWidths)
     (hfit : ∀ l ∈ pf.lanes, l.length = 64) (hL : pf.lanes.length < 2 ^ 24) (hF : pf.final.length < 2 ^ 24)
     (tk : Tok) :
-    let c := Spine.BinPcsVerify.coinsBound ms r pf tk.tr
-    let tk' := BinPcsC.coinsBound (H := V (descriptorWords ms r ++ Xw) pf claims) tk
+    let c := Spine.BinPcsVerify.coinsFrom ms r pf tk.tr
+    let tk' := BinPcsC.coinsAfter (H := V (descriptorWords ms r ++ Xw) pf claims) tk
     tk'.s = tk.s ++ c.eta :: c.alpha :: pairsFlat c.rs ∧
       tk'.ws = tk.ws ++ (c.powWord :: c.qIdx).map UInt64.ofNat ∧ tk'.ok = tk.ok ∧ tk'.ds = tk.ds := by
   have hr' := RowOk.of hr
@@ -416,17 +417,15 @@ theorem coinsBound_model (ms : MerkleSuite) (r : Row) (hr : rowOk r = true) (hdb
   have hFl : (pwordM pf 0 4).toNat = pf.final.length :=
     show (UInt64.ofNat pf.final.length).toNat = _ from toNat_ofNat_lt (by omega)
   have hN : (pwordM pf 1 0) = UInt64.ofNat pf.nonce := rfl
-  -- the tokens `BinPcsC.coinsBound` passes through, at the model
-  let t1 : Tok := { tk with tr := tk.tr.align }
-  have e1 : Ops.align (H := (V (descriptorWords ms r ++ Xw) pf claims)) tk = t1 := rfl
-  have e2 : absorbLanes (H := (V (descriptorWords ms r ++ Xw) pf claims)) 0 (pwordM pf 0 0) t1 = { t1 with tr := absorbLaneLists t1.tr pf.lanes } := by
-    have := absorbLanes_model (descriptorWords ms r ++ Xw) pf claims hfit hL 0 (pwordM pf 0 0) t1 (by rw [hK]; simp)
+  -- the tokens `BinPcsC.coinsAfter` passes through, at the model
+  have e2 : absorbLanes (H := (V (descriptorWords ms r ++ Xw) pf claims)) 0 (pwordM pf 0 0) tk = { tk with tr := absorbLaneLists tk.tr pf.lanes } := by
+    have := absorbLanes_model (descriptorWords ms r ++ Xw) pf claims hfit hL 0 (pwordM pf 0 0) tk (by rw [hK]; simp)
     rw [hK, show (0 : UInt64).toNat = 0 from rfl, ← List.range_eq_range', map_range_getD] at this
     exact this
-  let ee := (absorbLaneLists t1.tr pf.lanes).challengeExt
+  let ee := (absorbLaneLists tk.tr pf.lanes).challengeExt
   let aa := ee.2.challengeExt
   let t3 : Tok := { tk with tr := aa.2, s := tk.s ++ [ee.1] ++ [aa.1] }
-  have e3 : Ops.drawExt (H := (V (descriptorWords ms r ++ Xw) pf claims)) (Ops.drawExt (H := (V (descriptorWords ms r ++ Xw) pf claims)) { t1 with tr := absorbLaneLists t1.tr pf.lanes }) = t3 := rfl
+  have e3 : Ops.drawExt (H := (V (descriptorWords ms r ++ Xw) pf claims)) (Ops.drawExt (H := (V (descriptorWords ms r ++ Xw) pf claims)) { tk with tr := absorbLaneLists tk.tr pf.lanes }) = t3 := rfl
   let fs := foldStages ms.db pf r.folds.length r.folds 0 0 aa.2
   have e4 : stages (H := (V (descriptorWords ms r ++ Xw) pf claims)) 0 0 (nStages (V (descriptorWords ms r ++ Xw) pf claims)) t3 = { t3 with tr := fs.2, s := t3.s ++ pairsFlat fs.1 } :=
     stages_model (Xw := Xw) pf claims ms r hr' hdb r.folds 0 0 (nStages (V (descriptorWords ms r ++ Xw) pf claims)) t3 rfl (by rw [nStages_model (Xw := Xw) ms r pf claims hr'])
@@ -470,21 +469,21 @@ theorem coinsBound_model (ms : MerkleSuite) (r : Row) (hr : rowOk r = true) (hdb
   have hT : (Ops.drawWord (H := (V (descriptorWords ms r ++ Xw) pf claims)) (Ops.absorbWord (H := (V (descriptorWords ms r ++ Xw) pf claims))
         (tailRounds (H := (V (descriptorWords ms r ++ Xw) pf claims)) (BinPcsC.totalFolds (V (descriptorWords ms r ++ Xw) pf claims)) (finalVars (V (descriptorWords ms r ++ Xw) pf claims))
           (absorbExts (H := (V (descriptorWords ms r ++ Xw) pf claims)) 3 0 (pwordM pf 0 4) (stages (H := (V (descriptorWords ms r ++ Xw) pf claims)) 0 0 (nStages (V (descriptorWords ms r ++ Xw) pf claims))
-            (Ops.drawExt (H := (V (descriptorWords ms r ++ Xw) pf claims)) (Ops.drawExt (H := (V (descriptorWords ms r ++ Xw) pf claims)) (absorbLanes (H := (V (descriptorWords ms r ++ Xw) pf claims)) 0 (pwordM pf 0 0) (Ops.align (H := (V (descriptorWords ms r ++ Xw) pf claims)) tk)))))))
+            (Ops.drawExt (H := (V (descriptorWords ms r ++ Xw) pf claims)) (Ops.drawExt (H := (V (descriptorWords ms r ++ Xw) pf claims)) (absorbLanes (H := (V (descriptorWords ms r ++ Xw) pf claims)) 0 (pwordM pf 0 0) tk))))))
         (pwordM pf 1 0))) = t7 := by
-    rw [e1, e2, e3, e4, e5, e6, e7]
-  have hcb : BinPcsC.coinsBound (H := (V (descriptorWords ms r ++ Xw) pf claims)) tk =
+    rw [e2, e3, e4, e5, e6, e7]
+  have hcb : BinPcsC.coinsAfter (H := (V (descriptorWords ms r ++ Xw) pf claims)) tk =
       sampleQueries (H := (V (descriptorWords ms r ++ Xw) pf claims)) (queryBits (V (descriptorWords ms r ++ Xw) pf claims)) (queries (V (descriptorWords ms r ++ Xw) pf claims)) (Ops.pushW (H := (V (descriptorWords ms r ++ Xw) pf claims)) (Ops.drawWord (H := (V (descriptorWords ms r ++ Xw) pf claims)) (Ops.absorbWord (H := (V (descriptorWords ms r ++ Xw) pf claims))
         (tailRounds (H := (V (descriptorWords ms r ++ Xw) pf claims)) (BinPcsC.totalFolds (V (descriptorWords ms r ++ Xw) pf claims)) (finalVars (V (descriptorWords ms r ++ Xw) pf claims))
           (absorbExts (H := (V (descriptorWords ms r ++ Xw) pf claims)) 3 0 (pwordM pf 0 4) (stages (H := (V (descriptorWords ms r ++ Xw) pf claims)) 0 0 (nStages (V (descriptorWords ms r ++ Xw) pf claims))
-            (Ops.drawExt (H := (V (descriptorWords ms r ++ Xw) pf claims)) (Ops.drawExt (H := (V (descriptorWords ms r ++ Xw) pf claims)) (absorbLanes (H := (V (descriptorWords ms r ++ Xw) pf claims)) 0 (pwordM pf 0 0) (Ops.align (H := (V (descriptorWords ms r ++ Xw) pf claims)) tk)))))))
+            (Ops.drawExt (H := (V (descriptorWords ms r ++ Xw) pf claims)) (Ops.drawExt (H := (V (descriptorWords ms r ++ Xw) pf claims)) (absorbLanes (H := (V (descriptorWords ms r ++ Xw) pf claims)) 0 (pwordM pf 0 0) tk))))))
         (pwordM pf 1 0))) (Ops.drawn (H := (V (descriptorWords ms r ++ Xw) pf claims)) (Ops.drawWord (H := (V (descriptorWords ms r ++ Xw) pf claims)) (Ops.absorbWord (H := (V (descriptorWords ms r ++ Xw) pf claims))
         (tailRounds (H := (V (descriptorWords ms r ++ Xw) pf claims)) (BinPcsC.totalFolds (V (descriptorWords ms r ++ Xw) pf claims)) (finalVars (V (descriptorWords ms r ++ Xw) pf claims))
           (absorbExts (H := (V (descriptorWords ms r ++ Xw) pf claims)) 3 0 (pwordM pf 0 4) (stages (H := (V (descriptorWords ms r ++ Xw) pf claims)) 0 0 (nStages (V (descriptorWords ms r ++ Xw) pf claims))
-            (Ops.drawExt (H := (V (descriptorWords ms r ++ Xw) pf claims)) (Ops.drawExt (H := (V (descriptorWords ms r ++ Xw) pf claims)) (absorbLanes (H := (V (descriptorWords ms r ++ Xw) pf claims)) 0 (pwordM pf 0 0) (Ops.align (H := (V (descriptorWords ms r ++ Xw) pf claims)) tk)))))))
+            (Ops.drawExt (H := (V (descriptorWords ms r ++ Xw) pf claims)) (Ops.drawExt (H := (V (descriptorWords ms r ++ Xw) pf claims)) (absorbLanes (H := (V (descriptorWords ms r ++ Xw) pf claims)) 0 (pwordM pf 0 0) tk))))))
         (pwordM pf 1 0))))) := rfl
   rw [hT] at hcb
-  rw [coinsBound_eq]
+  rw [coinsFrom_eq]
   dsimp only
   rw [hcb, e8, e9, hqb, queries_model (Xw := Xw) ms r pf claims hr']
   refine ⟨?_, ?_, rfl, rfl⟩
@@ -626,14 +625,14 @@ theorem room_model (words : List Nat) (tk : Tok) (hs : tk.s.length < 2 ^ 64) (hw
 /-- **The packed token never carries.** From a token whose lists are shorter than `2^30` (what
 `room` checks, `room_model`), on a row with `rowOk`, the compiled replay leaves both lists shorter
 than `2^31`, so the compiled instance's token `len + 2^32 lenW` is exact throughout. -/
-theorem coinsBound_room (ms : MerkleSuite) (r : Row) (hr : rowOk r = true) (hdb : ms.db ∈ digestWidths)
+theorem coinsAfter_room (ms : MerkleSuite) (r : Row) (hr : rowOk r = true) (hdb : ms.db ∈ digestWidths)
     (hfit : ∀ l ∈ pf.lanes, l.length = 64) (hL : pf.lanes.length < 2 ^ 24) (hF : pf.final.length < 2 ^ 24)
     (tk : Tok) (h1 : tk.s.length < 2 ^ 30) (h2 : tk.ws.length < 2 ^ 30) :
-    (BinPcsC.coinsBound (H := V (descriptorWords ms r ++ Xw) pf claims) tk).s.length < 2 ^ 31 ∧
-      (BinPcsC.coinsBound (H := V (descriptorWords ms r ++ Xw) pf claims) tk).ws.length < 2 ^ 31 := by
+    (BinPcsC.coinsAfter (H := V (descriptorWords ms r ++ Xw) pf claims) tk).s.length < 2 ^ 31 ∧
+      (BinPcsC.coinsAfter (H := V (descriptorWords ms r ++ Xw) pf claims) tk).ws.length < 2 ^ 31 := by
   have hr' := RowOk.of hr
-  obtain ⟨hs, hws, -⟩ := coinsBound_model (Xw := Xw) pf claims ms r hr hdb hfit hL hF tk
-  rw [hs, hws, coinsBound_eq]
+  obtain ⟨hs, hws, -⟩ := coinsAfter_model (Xw := Xw) pf claims ms r hr hdb hfit hL hF tk
+  rw [hs, hws, coinsFrom_eq]
   dsimp only
   have hsum := sum_le_of_le r.folds 64 (fun k hk => by have := hr'.folds k hk; omega)
   have := hr'.nst; have := hr'.q; have := hr'.fv; have := hr'.bv70
@@ -643,16 +642,17 @@ theorem coinsBound_room (ms : MerkleSuite) (r : Row) (hr : rowOk r = true) (hdb 
   constructor <;> omega
 
 /-- **The export runs the replay**: on the descriptor of a row with `rowOk` and a token with
-`room`, `coinsBoundChecked` (the export `bp_coins_bound`) is `coinsBound`. -/
-theorem coinsBoundChecked_model (ms : MerkleSuite) (r : Row) (hr : rowOk r = true) (tk : Tok)
+`room`, `coinsChecked` (the export `bp_coins`) is the binding then `coinsAfter`. -/
+theorem coinsChecked_model (ms : MerkleSuite) (r : Row) (hr : rowOk r = true) (rh : UInt64) (tk : Tok)
     (hroom : room (H := V (descriptorWords ms r ++ Xw) pf claims) tk = true) :
-    coinsBoundChecked (H := V (descriptorWords ms r ++ Xw) pf claims) tk = BinPcsC.coinsBound (H := V (descriptorWords ms r ++ Xw) pf claims) tk := by
-  unfold coinsBoundChecked
+    coinsChecked (H := V (descriptorWords ms r ++ Xw) pf claims) rh tk =
+      BinPcsC.coinsAfter (H := V (descriptorWords ms r ++ Xw) pf claims) (bindC (H := V (descriptorWords ms r ++ Xw) pf claims) rh tk) := by
+  unfold coinsChecked
   rw [wordsOk_model (Xw := Xw) pf claims ms r hr, hroom]
   rfl
 
 #assert_std_axioms absorbExts_model absorbLanes_model absorbRoot_model foldRounds_model tailRounds_model
-  sampleQueries_model stages_model coinsBound_model sumFolds_model wordsOk_model room_model coinsBound_room
-  coinsBoundChecked_model
+  sampleQueries_model stages_model coinsAfter_model sumFolds_model wordsOk_model room_model coinsAfter_room
+  coinsChecked_model
 
 end Dsig.Verifier.BinPcsCCoins

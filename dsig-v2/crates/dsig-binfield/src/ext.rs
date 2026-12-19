@@ -130,13 +130,16 @@ pub trait ChallengeField:
     /// at every challenge field) opened at this one.
     fn accelerated(state: &dyn crate::pcs::AcceleratedBinProverState) -> &dyn crate::pcs::AcceleratedOpening<Self>;
 
-    /// The verifier of an opening inside a proof at this field, with an optional claim on the
-    /// committed words, in the fiber encoding `wire` ([`crate::pcs::verify_bound`] and
-    /// `verify_bound_with_words`): at [`BinExt`] the compiled Lean `Dsig.Verifier.BinPcsC`'s entry
-    /// ([`crate::lean_arena::verify_bound`]); at a field `BinPcsC` has no width for yet, the Rust
-    /// replay ([`crate::pcs::verify_bound_replay`]).
-    fn verify_bound_opening(
-        bound: &crate::pcs::BoundStatement,
+    /// The verifier of an opening at this field under `binding` (bare, or inside a proof that
+    /// bound a [`crate::pcs::BoundStatement`] before it), at the parameters `params`, with an
+    /// optional claim on the committed words, in the fiber encoding `wire` ([`crate::pcs::verify`],
+    /// `verify_with_words`, [`crate::pcs::verify_bound`], `verify_bound_with_words`): at [`BinExt`]
+    /// the compiled Lean `Dsig.Verifier.BinPcsC`'s entry ([`crate::lean_arena::verify_opening`]);
+    /// at a field `BinPcsC` has no width for yet, the Rust replay ([`crate::pcs::verify_replay`]).
+    #[allow(clippy::too_many_arguments)]
+    fn verify_opening(
+        binding: crate::pcs::Binding<'_>,
+        params: &crate::pcs::BinPcsParams,
         commitment: &crate::pcs::BinCommitment,
         claims: &[(Vec<Self>, Self)],
         words: Option<&crate::pcs::WordClaim<Self>>,
@@ -4130,8 +4133,9 @@ impl ChallengeField for BinExt {
         state
     }
 
-    fn verify_bound_opening(
-        bound: &crate::pcs::BoundStatement,
+    fn verify_opening(
+        binding: crate::pcs::Binding<'_>,
+        params: &crate::pcs::BinPcsParams,
         commitment: &crate::pcs::BinCommitment,
         claims: &[(Vec<Self>, Self)],
         words: Option<&crate::pcs::WordClaim<Self>>,
@@ -4139,7 +4143,7 @@ impl ChallengeField for BinExt {
         wire: crate::pcs::FiberWire,
         t: &mut crate::BinTranscript,
     ) -> Result<(), crate::pcs::BinPcsError> {
-        crate::lean_arena::verify_bound(bound, commitment, claims, words, proof, wire, t)
+        crate::lean_arena::verify_opening(binding, params, commitment, claims, words, proof, wire, t)
     }
 }
 

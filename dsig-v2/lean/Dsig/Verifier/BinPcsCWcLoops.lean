@@ -5,9 +5,10 @@ import Dsig.Spine.UniformZkByteVerify
 # The word claim's loops of the compiled `BinPcsC` verifier at the model instance
 
 `BinPcsC.verifyBoundWC` reads a claim on the committed words (`UniformZkByteVerify.WordClaim`)
-from the statement words after the descriptor (`wcWords`: one more than the number of terms;
-per term its index and its weight's five limbs; the value's five limbs). At the model instance
-over any `Permutation`, at the statement `descriptorWords ms r ++ wcWords wc`:
+from the statement words after the descriptor and the binding word `b` (`wcWords`: one more than
+the number of terms; per term its index and its weight's five limbs; the value's five limbs). At
+the model instance over any `Permutation`, at the statement `descriptorWords ms r ++ b :: wcWords wc`
+for any binding word `b`:
 
 * `extW_eq`: the Horner form `extW` of five statement words is the element whose limbs they are;
 * `etaPowGo_model`: `η^K` as the model's left fold;
@@ -38,7 +39,7 @@ open Dsig.Emit.Duplex (Permutation)
 /-- The five limbs of an element, `c₀` first, as words (the inverse of `BinPcsVerify.extOf`). -/
 def limbsOf (e : E) : List Nat := (List.range 5).map fun i => (limb e i).val
 
-/-- The word claim as statement words after the descriptor (`lean_arena::statement_words`): one
+/-- The word claim as statement words after the binding word (`lean_arena::statement_words`): one
 more than the number of terms; per term its index and its weight's limbs; the value's limbs. -/
 def wcWords (wc : WordClaim) : List Nat :=
   (1 + wc.terms.length) :: ((wc.terms.flatMap fun x => x.1 :: limbsOf x.2) ++ limbsOf wc.value)
@@ -242,9 +243,9 @@ theorem foldl_or_toNat : ∀ (L : List UInt64) (a : UInt64),
 
 section wcSec
 
-variable [Permutation] (ms : MerkleSuite) (r : Row) (pf : Proof) (claims : List (List E × E)) (wc : WordClaim)
+variable [Permutation] (ms : MerkleSuite) (r : Row) (pf : Proof) (claims : List (List E × E)) (wc : WordClaim) (b : Nat)
 
-local notation "WW" => V (descriptorWords ms r ++ wcWords wc) pf claims
+local notation "WW" => V (descriptorWords ms r ++ b :: wcWords wc) pf claims
 
 theorem base_add (k : Nat) (a : Nat) :
     wcBase WW + UInt64.ofNat k + UInt64.ofNat a = wcBase WW + UInt64.ofNat (k + a) := by
@@ -255,10 +256,10 @@ theorem base_term (k j : Nat) : wcBase WW + UInt64.ofNat k + 6 * UInt64.ofNat j 
 
 theorem word_at (hr : RowOk r) (k : Nat) (hk : k < 2 ^ 32) :
     Ops.word WW (wcBase WW + UInt64.ofNat k) = UInt64.ofNat ((wcWords wc).getD k 0) :=
-  BinPcsCWords.rd_after (Xw := wcWords wc) ms r pf claims hr k hk
+  (BinPcsCWords.rd_after (Xw := b :: wcWords wc) ms r pf claims hr k hk).trans (by rw [List.getD_cons_succ])
 
 theorem wcTerms_model (hr : RowOk r) (hn : wc.terms.length < 2 ^ 24) : wcTerms WW = UInt64.ofNat wc.terms.length := by
-  have h := word_at ms r pf claims wc hr 0 (by decide)
+  have h := word_at ms r pf claims wc b hr 0 (by decide)
   rw [show wcBase WW + UInt64.ofNat 0 = wcBase WW from UInt64.add_zero _, wcWords_head] at h
   show rd WW (wcBase WW) - 1 = _
   rw [rd, h, show 1 + wc.terms.length = wc.terms.length + 1 by omega, ← BinPcsCSigma.ofNat_add_one]
@@ -266,21 +267,21 @@ theorem wcTerms_model (hr : RowOk r) (hn : wc.terms.length < 2 ^ 24) : wcTerms W
 
 theorem wcIdx_model (hr : RowOk r) (hn : wc.terms.length < 2 ^ 24) (j : Nat) (hj : j < wc.terms.length) :
     Ops.word WW (wcBase WW + 1 + 6 * UInt64.ofNat j) = UInt64.ofNat (wc.terms.getD j (0, zero)).1 := by
-  rw [show (1 : UInt64) = UInt64.ofNat 1 from rfl, base_term, word_at ms r pf claims wc hr _ (by omega), wcWords_idx _ _ hj]
+  rw [show (1 : UInt64) = UInt64.ofNat 1 from rfl, base_term, word_at ms r pf claims wc b hr _ (by omega), wcWords_idx _ _ hj]
 
 theorem wcWeight_model (hr : RowOk r) (hn : wc.terms.length < 2 ^ 24) (j : Nat) (hj : j < wc.terms.length) :
     extW (H := WW) (wcBase WW + 2 + 6 * UInt64.ofNat j) 0 5 = (wc.terms.getD j (0, zero)).2 := by
   apply extW_eq
   intro m hm
-  rw [show (2 : UInt64) = UInt64.ofNat 2 from rfl, base_term, base_add, word_at ms r pf claims wc hr _ (by omega),
+  rw [show (2 : UInt64) = UInt64.ofNat 2 from rfl, base_term, base_add, word_at ms r pf claims wc b hr _ (by omega),
     show 2 + 6 * j + m = 1 + 6 * j + (1 + m) by omega, wcWords_w _ _ hj _ hm]
 
 theorem wcValue_model (hr : RowOk r) (hn : wc.terms.length < 2 ^ 24) :
     extW (H := WW) (wcBase WW + 1 + 6 * wcTerms WW) 0 5 = wc.value := by
-  rw [wcTerms_model ms r pf claims wc hr hn]
+  rw [wcTerms_model ms r pf claims wc b hr hn]
   apply extW_eq
   intro m hm
-  rw [show (1 : UInt64) = UInt64.ofNat 1 from rfl, base_term, base_add, word_at ms r pf claims wc hr _ (by omega),
+  rw [show (1 : UInt64) = UInt64.ofNat 1 from rfl, base_term, base_add, word_at ms r pf claims wc b hr _ (by omega),
     wcWords_v _ _ hm]
 
 /-- **The compiled `Σ_j w_j eq(r', idx_j)` is `WordClaim.mle`**, `r'` the coordinates at scratch
@@ -289,7 +290,7 @@ theorem wcMle_model (hr : RowOk r) (hn : wc.terms.length < 2 ^ 24) (hidx : ∀ x
     (t0 : Tok) (rb wv : Nat) (rp : List E) (hwv : wv ≤ 64) (hrp : rp.length = wv) (hrb : rb + 2 * wv < 2 ^ 64)
     (hget : ∀ j < wv, t0.s.getD (rb + 2 * j) zero = rp.getD j zero) :
     wcMleGo (H := WW) t0 (UInt64.ofNat rb) (UInt64.ofNat wv) (wcBase WW) 0 (wcTerms WW) Ops.zero = wc.mle rp := by
-  rw [wcTerms_model ms r pf claims wc hr hn, wcMleGo_model _ _ _ _ _ _ _ _ (by omega)]
+  rw [wcTerms_model ms r pf claims wc b hr hn, wcMleGo_model _ _ _ _ _ _ _ _ (by omega)]
   unfold WordClaim.mle
   rw [foldl_eq_range _ (0, zero) wc.terms]
   apply BinPcsCTwiddle.foldl_congr'
@@ -301,7 +302,7 @@ theorem wcMle_model (hr : RowOk r) (hn : wc.terms.length < 2 ^ 24) (hidx : ∀ x
       (show E from eqIdxGo (H := WW) t0 (UInt64.ofNat rb) (Ops.word WW (wcBase WW + 1 + 6 * UInt64.ofNat j)) 0
         (UInt64.ofNat wv) Ops.one)) =
     add (show E from a) (mul (wc.terms.getD j (0, zero)).2 (eqAtIndex rp (wc.terms.getD j (0, zero)).1))
-  rw [wcWeight_model ms r pf claims wc hr hn j hj, wcIdx_model ms r pf claims wc hr hn j hj,
+  rw [wcWeight_model ms r pf claims wc b hr hn j hj, wcIdx_model ms r pf claims wc b hr hn j hj,
     eqIdxGo_model _ _ _ _ _ _ _ (by omega) (by rw [toNat_small (by omega)]; omega)]
   unfold eqAtIndex
   rw [BinPcsCTwiddle.zipIdx_foldl zero, hrp, ← List.range_eq_range', toNat_small (n := rb) (by omega)]
@@ -318,7 +319,7 @@ theorem getD_mem_terms (j : Nat) (hj : j < wc.terms.length) : wc.terms.getD j (0
 
 theorem wcMask_model (hr : RowOk r) (hn : wc.terms.length < 2 ^ 24) (hidx : ∀ x ∈ wc.terms, x.1 < 2 ^ 64) :
     (wcMaskGo WW (wcBase WW) 0 (wcTerms WW) 0).toNat = wc.indexMask := by
-  rw [wcTerms_model ms r pf claims wc hr hn,
+  rw [wcTerms_model ms r pf claims wc b hr hn,
     acc_loop (fun i n a => wcMaskGo WW (wcBase WW) i n a) (fun j a => a ||| Ops.word WW (wcBase WW + 1 + 6 * j))
       (fun i n a => by rw [wcMaskGo]; rfl) _ 0 0 (by simp; omega)]
   rw [UInt64.toNat_zero, ← List.range_eq_range']
@@ -333,19 +334,19 @@ theorem wcMask_model (hr : RowOk r) (hn : wc.terms.length < 2 ^ 24) (hidx : ∀ 
   intro j hj
   rw [List.mem_range] at hj
   simp only [Function.comp]
-  rw [wcIdx_model ms r pf claims wc hr hn j hj, toNat_small (hidx _ (getD_mem_terms wc j hj))]
+  rw [wcIdx_model ms r pf claims wc b hr hn j hj, toNat_small (hidx _ (getD_mem_terms wc j hj))]
 
 /-- **The code's own check of the word claim is `WordClaim.valid`** (`wcBad` negated): for every
 claim of fewer than `2^24` terms whose indices are words, on a row with `RowOk` and fewer than
 `2^64` evaluation claims. -/
 theorem wcOk_model (hr : RowOk r) (hcl : claims.length < 2 ^ 64) (hn : wc.terms.length < 2 ^ 24)
     (hidx : ∀ x ∈ wc.terms, x.1 < 2 ^ 64) : wcOk WW = wc.valid r claims.length := by
-  have hwv := wordVars_model (Xw := wcWords wc) ms r pf claims hr
+  have hwv := wordVars_model (Xw := b :: wcWords wc) ms r pf claims hr
   have hbv := hr.bv70
   have hb6 := hr.bv6
   unfold wcOk WordClaim.valid
   have c1 : decide (wcTerms WW < 0x1000000) = true := by
-    rw [wcTerms_model ms r pf claims wc hr hn]
+    rw [wcTerms_model ms r pf claims wc b hr hn]
     exact decide_eq_true (UInt64.lt_iff_toNat_lt.2 (by rw [toNat_small (n := wc.terms.length) (by omega)]; exact hn))
   have c2 : decide (Ops.claim WW 0 0 < 1024) = decide (claims.length < 1024) := by
     show decide (UInt64.ofNat claims.length < 1024) = _
@@ -354,14 +355,14 @@ theorem wcOk_model (hr : RowOk r) (hcl : claims.length < 2 ^ 64) (hn : wc.terms.
         (Ops.word WW (wcBase WW + 1 + 6 * j) >>> BinPcsC.wordVars WW) == 0) 0 =
       wc.terms.all (fun x => decide (x.1 < 2 ^ Spine.BinPcsVerify.wordVars r)) := by
     apply Bool.eq_iff_iff.2
-    rw [BinPcsCChecks.allFrom_iff, List.all_eq_true, wcTerms_model ms r pf claims wc hr hn]
+    rw [BinPcsCChecks.allFrom_iff, List.all_eq_true, wcTerms_model ms r pf claims wc b hr hn]
     have hwvr : Spine.BinPcsVerify.wordVars r = r.bitVars - 6 := rfl
     have key : ∀ j < wc.terms.length, (decide (64 ≤ BinPcsC.wordVars WW) ||
         (Ops.word WW (wcBase WW + 1 + 6 * UInt64.ofNat j) >>> BinPcsC.wordVars WW) == 0) =
         decide ((wc.terms.getD j (0, zero)).1 < 2 ^ Spine.BinPcsVerify.wordVars r) := by
       intro j hj
       have hx := hidx _ (getD_mem_terms wc j hj)
-      rw [wcIdx_model ms r pf claims wc hr hn j hj, hwvr]
+      rw [wcIdx_model ms r pf claims wc b hr hn j hj, hwvr]
       generalize (wc.terms.getD j (0, zero)).1 = x at hx ⊢
       by_cases h64 : r.bitVars - 6 = 64
       · have : decide (64 ≤ BinPcsC.wordVars WW) = true :=
@@ -394,7 +395,7 @@ theorem wcOk_model (hr : RowOk r) (hcl : claims.length < 2 ^ 64) (hn : wc.terms.
       exact h _ (getD_mem_terms wc _ hj)
   have c4 : decide (popGo (wcMaskGo WW (wcBase WW) 0 (wcTerms WW) 0) 0 64 0 ≤ 22) = decide (popcountNat wc.indexMask ≤ 22) := by
     apply decide_eq_decide.2
-    rw [UInt64.le_iff_toNat_le, popcount_model, wcMask_model ms r pf claims wc hr hn hidx]
+    rw [UInt64.le_iff_toNat_le, popcount_model, wcMask_model ms r pf claims wc b hr hn hidx]
     rfl
   simp only [c1, c2, c3, c4, Bool.true_and]
 

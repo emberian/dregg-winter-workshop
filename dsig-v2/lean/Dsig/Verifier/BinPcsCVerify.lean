@@ -8,10 +8,12 @@ import Dsig.Verifier.BinPcsCAlgebra
 * **`queryStages_model`**: at the model instance (`instModel`, any `Permutation`), the compiled
   query phase (`BinPcsC.queryStages`, export `bp_query_stages`) keeps the evaluation's verdict
   exactly when `queryPhase` accepts, given the final check's statement `FinalCheckSpec`.
-* **`verifyBoundC_model`**: the compiled verifier (`BinPcsC.verifyBoundC`, export
-  `bp_verify_bound`) is not refused exactly when `BinPcsVerify.verifyBound` accepts, for every
-  Merkle suite of a wire width, every row with `rowOk`, every claim list a machine holds and every
-  proof `decodeProof` returns, given `FinalCheckSpec`. -/
+* **`verifyBoundC_model`**: the compiled verifier's branch without a word claim
+  (`BinPcsC.verifyBoundC`) is not refused exactly when `BinPcsVerify.verifyAt` accepts at the
+  coins `coinsFrom` draws from the transcript the statement's binding leaves, for every Merkle
+  suite of a wire width, every row with `rowOk`, every claim list a machine holds and every proof
+  `decodeProof` returns. The entry's theorems (`BinPcsCWords.verifyBoundAll_model`,
+  `BinPcsCBare.verifyBoundAll_bare_model`) instantiate the binding. -/
 
 namespace Dsig.Verifier.BinPcsCVerify
 
@@ -402,16 +404,16 @@ theorem sampleQueries_lt [Permutation] (bits : Nat) :
 theorem isOk_iff_unit {ε : Type} (e : Except ε Unit) : e.isOk = true ↔ e = .ok () := by
   cases e <;> simp [Except.isOk, Except.toBool]
 
-/-- `verifyBound`'s verdict on claims and a proof of the row's shape: the checks before the
-query phase, then `queryPhase`. -/
-theorem verifyBound_isOk [Permutation] (ms : MerkleSuite) (r : Row) (root : Bytes) (claims : List (List E × E))
-    (pf : Proof) (t : Transcript) (hcb : claimsBad r claims = false) (hsb : shapeBad r claims pf = false) :
-    (verifyBound ms r root claims pf t).isOk =
-      (decide (colsOk claims pf = true ∧ sumcheckOk r claims pf (coinsBound ms r pf t) = true ∧
-          (r.powBits = 0 → pf.nonce = 0) ∧ (coinsBound ms r pf t).powWord % 2 ^ r.powBits = 0 ∧ pf.canopies = []) &&
-        (queryPhase ms r root pf ((coinsBound ms r pf t).rs.take (totalFolds r)) pf.final (coinsBound ms r pf t).qIdx).isOk) := by
+/-- `verifyAt`'s verdict at the coins `c` on claims and a proof of the row's shape: the checks
+before the query phase, then `queryPhase`. -/
+theorem verifyAt_isOk [Permutation] (ms : MerkleSuite) (r : Row) (root : Bytes) (claims : List (List E × E))
+    (pf : Proof) (c : Coins) (hcb : claimsBad r claims = false) (hsb : shapeBad r claims pf = false) :
+    (verifyAt ms r root claims pf c).isOk =
+      (decide (colsOk claims pf = true ∧ sumcheckOk r claims pf c = true ∧
+          (r.powBits = 0 → pf.nonce = 0) ∧ c.powWord % 2 ^ r.powBits = 0 ∧ pf.canopies = []) &&
+        (queryPhase ms r root pf (c.rs.take (totalFolds r)) pf.final c.qIdx).isOk) := by
   apply Bool.eq_iff_iff.2
-  rw [isOk_iff_unit, verifyBound_ok_iff, Bool.and_eq_true, decide_eq_true_iff, isOk_iff_unit]
+  rw [isOk_iff_unit, verifyAt_ok_iff, Bool.and_eq_true, decide_eq_true_iff, isOk_iff_unit]
   simp only [hcb, hsb, true_and, and_assoc]
 
 section entry
@@ -434,7 +436,9 @@ def tailC (c0 w0 rh : UInt64) (t : Tok) : Tok :=
 
 theorem verifyBoundC_eq (rh : UInt64) (tk : Tok) :
     verifyBoundC (H := W) rh tk = if wordsOk W && room (H := W) tk && claimsOk W && shapeOk W then
-      tailC ms r pf claims Xw (Ops.len (H := W) tk) (Ops.lenW (H := W) tk) rh (algebra (H := W) tk) else refuse (H := W) tk := rfl
+      tailC ms r pf claims Xw (Ops.len (H := W) (bindC (H := W) rh tk)) (Ops.lenW (H := W) (bindC (H := W) rh tk)) rh
+        (algebra (H := W) (bindC (H := W) rh tk))
+      else refuse (H := W) tk := rfl
 
 /-- **The compiled verifier's part after the checks before the query phase decides as
 `queryPhase`.** At the model instance over any `Permutation`, on a row with `rowOk`, a suite of a
@@ -550,20 +554,23 @@ theorem tail_model (hr : rowOk r = true) (hdb : ms.db ∈ digestWidths) (bytes :
   show (T2.ok && _) = _
   rw [hT2ok]
 
-/-- **The compiled verifier decides as `BinPcsVerify.verifyBound`.** At the model instance over
-any `Permutation`, for every Merkle suite of a wire width, every row with `rowOk` (every row a
-descriptor names), every claim list a machine holds, every proof `decodeProof` returns
-(`BinPcsProof::from_bytes`, the named precondition the Rust discharges), every token with lists
-shorter than `2^29` (the Rust starts from empty lists and the root) and the root the digest `rh`
-names, and every statement that starts with the row's descriptor (`Xw` the words after it, which
-this branch does not read): `verifyBoundC` keeps `ok` exactly when it was set and `verifyBound`
-accepts on the token's transcript. The final codeword's check is proved on both of its branches
+/-- **The compiled verifier decides as `BinPcsVerify.verifyAt` at the coins of its binding.** At
+the model instance over any `Permutation`, for every Merkle suite of a wire width, every row with
+`rowOk` (every row a descriptor names), every claim list a machine holds, every proof
+`decodeProof` returns (`BinPcsProof::from_bytes`, the named precondition the Rust discharges),
+every token with lists shorter than `2^29` (the Rust starts from empty lists and the root), the
+root the digest `rh` names, every statement that starts with the row's descriptor (`Xw` the words
+after it) and the transcript `T` the statement's binding leaves on claims the code takes (`hb`,
+given by `BinPcsCWords.bindC_inProof` inside a proof and `BinPcsCBare.bindC_bare` for a bare
+opening): `verifyBoundC` keeps `ok` exactly when it was set and `verifyAt` accepts at the coins
+`coinsFrom` draws from `T`. The final codeword's check is proved on both of its branches
 (`BinPcsCFinalWhole.finalCheck_model`). -/
 theorem verifyBoundC_model (hr : rowOk r = true) (hdb : ms.db ∈ digestWidths) (bytes : Bytes)
     (hdec : decodeProof ms.db bytes = some pf) (hcs : claims.length < 2 ^ 64 ∧ ∀ cl ∈ claims, cl.1.length < 2 ^ 64)
     (root : Bytes) (tk : Tok) (hl : tk.s.length < 2 ^ 29) (hw : tk.ws.length < 2 ^ 29) (hds : tk.ds.length < 2 ^ 29)
-    (rh : UInt64) (hrh : rh.toNat < tk.ds.length) (hroot : tk.ds.getD rh.toNat [] = root) :
-    (verifyBoundC (H := W) rh tk).ok = (tk.ok && (verifyBound ms r root claims pf tk.tr).isOk) := by
+    (rh : UInt64) (hrh : rh.toNat < tk.ds.length) (hroot : tk.ds.getD rh.toNat [] = root) (T : Transcript)
+    (hb : claimsBad r claims = false → bindC (H := W) rh tk = { tk with tr := T }) :
+    (verifyBoundC (H := W) rh tk).ok = (tk.ok && (verifyAt ms r root claims pf (coinsFrom ms r pf T)).isOk) := by
   rw [verifyBoundC_eq, BinPcsCCoins.wordsOk_model (Xw := Xw) pf claims ms r hr,
     BinPcsCAlgebra.room_true (Xw := Xw) ms r pf claims tk (by omega) (by omega),
     BinPcsCChecks.claimsOk_model (Xw := Xw) ms r hr pf claims hcs.1 hcs.2,
@@ -571,29 +578,39 @@ theorem verifyBoundC_model (hr : rowOk r = true) (hdb : ms.db ∈ digestWidths) 
   cases hcb : claimsBad r claims
   · cases hsb : shapeBad r claims pf
     · simp only [Bool.not_false, Bool.and_self, ↓reduceIte]
-      rw [verifyBound_isOk ms r root claims pf tk.tr hcb hsb]
+      rw [verifyAt_isOk ms r root claims pf _ hcb hsb, hb hcb]
       have hfinal : pf.final.length = 2 ^ r.finalVars + 1 := by
         have h := hsb
         simp only [shapeBad, Bool.or_eq_false_iff, bne_eq_false_iff_eq] at h
         exact h.1.2
+      obtain ⟨tk0, htk0⟩ : ∃ tk0 : Tok, tk0 = { tk with tr := T } := ⟨_, rfl⟩
+      rw [← htk0]
+      have hl0 : tk0.s.length < 2 ^ 29 := by rw [htk0]; exact hl
+      have hw0 : tk0.ws.length < 2 ^ 29 := by rw [htk0]; exact hw
+      have hds0 : tk0.ds.length < 2 ^ 29 := by rw [htk0]; exact hds
+      have hrh0 : rh.toNat < tk0.ds.length := by rw [htk0]; exact hrh
+      have hroot0 : tk0.ds.getD rh.toNat [] = root := by rw [htk0]; exact hroot
+      have hok0 : tk0.ok = tk.ok := by rw [htk0]
+      have htr0 : tk0.tr = T := by rw [htk0]
       obtain ⟨tr', last', sx, wsx, hsxl, hwxl, he⟩ := BinPcsCAlgebra.algebra_model (Xw := Xw) ms r pf claims hr hdb bytes hdec hcs
-        hcb hsb tk hl hw
-      have hcrs := (BinPcsCAlgebra.coinsBound_facts ms r pf hr tk.tr).1
-      have hql : (coinsBound ms r pf tk.tr).qIdx.length = r.queries := by
-        rw [BinPcsCCoins.coinsBound_eq (pf := pf)]; exact BinPcsCCoins.sampleQueries_length _ _ _
-      have hqlt : ∀ q ∈ (coinsBound ms r pf tk.tr).qIdx, q < 2 ^ (d0 r - r.folds.headD 0) := by
-        rw [BinPcsCCoins.coinsBound_eq (pf := pf)]; exact sampleQueries_lt _ _ _
-      rw [he, m_len, m_lenW, tail_model ms r pf claims hr hdb bytes hdec root tk hl hw hds rh hrh hroot _ hcrs hql hqlt
-        hfinal tr' last' sx wsx hsxl hwxl, Bool.and_assoc]
+        hcb hsb tk0 hl0 hw0
+      rw [htr0] at he
+      have hcrs := (BinPcsCAlgebra.coinsFrom_facts ms r pf hr T).1
+      have hql : (coinsFrom ms r pf T).qIdx.length = r.queries := by
+        rw [BinPcsCCoins.coinsFrom_eq (pf := pf)]; exact BinPcsCCoins.sampleQueries_length _ _ _
+      have hqlt : ∀ q ∈ (coinsFrom ms r pf T).qIdx, q < 2 ^ (d0 r - r.folds.headD 0) := by
+        rw [BinPcsCCoins.coinsFrom_eq (pf := pf)]; exact sampleQueries_lt _ _ _
+      rw [he, m_len, m_lenW, tail_model ms r pf claims hr hdb bytes hdec root tk0 hl0 hw0 hds0 rh hrh0 hroot0 _ hcrs hql hqlt
+        hfinal tr' last' sx wsx hsxl hwxl, Bool.and_assoc, hok0]
     · simp only [Bool.not_false, Bool.not_true, Bool.and_false, Bool.false_eq_true, ↓reduceIte, BinPcsCClimb.m_refuse]
-      simp [verifyBound, hcb, hsb, Except.isOk, Except.toBool]
+      simp [verifyAt, hcb, hsb, Except.isOk, Except.toBool]
   · simp only [Bool.not_true, Bool.and_false, Bool.false_and, Bool.false_eq_true, ↓reduceIte, BinPcsCClimb.m_refuse]
-    simp [verifyBound, hcb, Except.isOk, Except.toBool]
+    simp [verifyAt, hcb, Except.isOk, Except.toBool]
 
 end entry
 
 #assert_std_axioms queryPhase_eq mem_sorted_queries length_sorted_queries
   map_range_getD pext4_eq fold0_eq d0_eq wv1_eq nStages_eq queryStages_model sampleQueries_lt
-  isOk_iff_unit verifyBound_isOk verifyBoundC_eq tail_model verifyBoundC_model
+  isOk_iff_unit verifyAt_isOk verifyBoundC_eq tail_model verifyBoundC_model
 
 end Dsig.Verifier.BinPcsCVerify
