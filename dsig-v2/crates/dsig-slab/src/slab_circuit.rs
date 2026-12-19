@@ -3772,7 +3772,10 @@ mod tests {
     /// carried value: a claim on another scratch value of the run passes the sequence, its claim
     /// batch's checks are bank queries, and the opening is what fails on the folded word claim
     /// (`FlatCHidModel.verify_hid_spec`); the sequence itself refuses only what it reads in the
-    /// clear (a descriptor past the run's values or draws, a bank block of another shape).
+    /// clear (a descriptor past the run's values or draws, a bank block of another shape). A claim
+    /// descriptor is not the prover's: each coprocessor's `flat_run` computes it from the plan and
+    /// the layout, whose descriptor words are among the binding words, and nothing of it is read
+    /// from the proof. The changed descriptors below stand for a verifier built on another plan.
     #[test]
     fn hiding_verifier_runs_the_compiled_sequence() {
         let mut b = b"SLBC".to_vec();
