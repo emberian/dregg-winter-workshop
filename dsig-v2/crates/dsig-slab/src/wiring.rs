@@ -2691,7 +2691,7 @@ mod codec_tests {
         let rounds = vec![vec![BinExt::ONE, BinExt::basis(7)], vec![BinExt::basis(300), BinExt::ZERO]];
         let mut w = Writer::new();
         w.rounds(&rounds);
-        w.rounds(&[]);
+        w.rounds::<BinExt>(&[]);
         let bytes = w.finish();
         assert_eq!(bytes.len(), 2 * super::COUNT_BYTES + 4 * 40 + 2 * super::COUNT_BYTES);
         let mut r = Reader::new(&bytes);
