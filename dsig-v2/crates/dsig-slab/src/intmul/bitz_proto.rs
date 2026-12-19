@@ -1,7 +1,17 @@
 //! Prototype, for measurement only: `64 x 64 -> 128` product rows argued the way Binary Jolt's
-//! multi-level BitZ argues them (paper sections 2.4 and 6), inside this crate's field. Not a
-//! protocol of the crate: there is no receiver and no Lean statement; the test checks that the
-//! honest prover's claims are consistent and times each phase.
+//! multi-level BitZ argues them (paper sections 2.4 and 6), inside this crate's fields. Not a
+//! protocol of the crate: there is no receiver; the tests check that the honest prover's claims
+//! are consistent and time each phase. The Lean model of the protocol is
+//! `Dsig.Spine.IntMulBitzChain` (`chainV4_count'`).
+//!
+//! Two runs: [`run`] (2026-12-18) is the single level below with its partial sums SENT, at
+//! `GF(2^320)`; [`run_levels`] (2026-12-19) is the multi-level protocol with the partial sums
+//! committed (their 256-bit expansions as the next level's bits, the slots at and above the
+//! field's bits with base `1`), at either field, its forests reduced by [`prove_batch`] or, slots
+//! first, by `forest::prove_forests`. Measured on persvati's bench core, one thread, `2^16` rows:
+//! [`run`] 11.5 us a row against the coprocessor's 13.1 then; [`run_levels`] with
+//! [`prove_batch`] 4.96 (`GF(2^192)`, `k = 6`) and 8.64 (`GF(2^320)`, `k = 4`) against 5.83 and
+//! 10.36, not counting the commitment of the partial sums, the parity claims or the linear stage.
 //!
 //! 1. **Products over `F_q`.** `q = 2^176 - 233` (prime). Every row's residual `a b - c` is below
 //!    `2^128 < q` in magnitude, so a row holds over the integers exactly when it holds modulo `q`.
@@ -588,11 +598,33 @@ fn level_forests<E: MulField>(
     spare: &mut Spare<E>,
     tx: &mut Tx<'_, E>,
     t: &mut LevelTimes,
+    slot_first: bool,
 ) {
     let g2 = E::g_pow2();
     let right: Vec<FixedCol<'_, E>> = (0..256)
         .map(|h| FixedCol { word: &limbs[h / 64], bit: h % 64, constant: if h < E::BITS { g2[h] } else { E::ONE } })
         .collect();
+    let cv = cols.trailing_zeros() as usize;
+    if slot_first {
+        // The forest reduction that binds the slots first (`forest`).
+        let lf = forest::Forest { words: left_words.iter().map(Vec::as_slice).collect(), bases: fixed.iter().map(|c| c.constant).collect() };
+        let rf = forest::Forest { words: limbs.iter().map(Vec::as_slice).collect(), bases: right.iter().map(|c| c.constant).collect() };
+        let t0 = Instant::now();
+        let built = [forest::build_forest(&lf, cv), forest::build_forest(&rf, cv)];
+        t.forest_build += t0.elapsed().as_secs_f64() * 1e3;
+        assert_eq!(built[0].roots(), built[1].roots(), "every column's partial sum is its committed expansion");
+        let t0 = Instant::now();
+        let kappa = tx.draw_challenges(cv);
+        let y = E::dot(&eq_table(&kappa), built[0].roots());
+        let sent = tx.send(LABEL_ROOT, &[y, y]);
+        let (_, leaves) = forest::prove_forests(&[lf, rf], &built, kappa, &sent, LABEL_TREES_ROUND, LABEL_TREES_CHILDREN, tx);
+        t.forest_gkr += t0.elapsed().as_secs_f64() * 1e3;
+        let t0 = Instant::now();
+        black_box(column_evals(left_words, &eq_table(&leaves[0].0[left_depth..]), cols));
+        black_box(column_evals(limbs, &eq_table(&leaves[1].0[8..]), cols));
+        t.column_evals += t0.elapsed().as_secs_f64() * 1e3;
+        return;
+    }
     let t0 = Instant::now();
     let (mut ll, lroot, lpub) = fixed_tree(fixed, left_depth, cols, spare);
     let (mut rl, rroot, rpub) = fixed_tree(&right, 8, cols, spare);
@@ -613,7 +645,6 @@ fn level_forests<E: MulField>(
     // The leaf claims are linear in the bits: one evaluation of every operand word at the leaf
     // point's column part.
     let t0 = Instant::now();
-    let cv = cols.trailing_zeros() as usize;
     black_box(column_evals(left_words, &eq_table(&leaves[0].point[..cv]), cols));
     black_box(column_evals(limbs, &eq_table(&leaves[1].point[..cv]), cols));
     t.column_evals += t0.elapsed().as_secs_f64() * 1e3;
@@ -630,7 +661,7 @@ fn reduce256(t: &[u64; 4]) -> Fq {
 /// then levels whose rows are the committed 256-bit expansions of `2^s` consecutive columns
 /// (`s <= 4`), down to at most 16 terminal columns, whose sums are checked against `u`. Every
 /// level's weighted sum is checked against `u` and every column's two roots against each other.
-fn run_levels<E: MulField>(n: usize, k: usize, seed: u8) -> LevelTimes {
+fn run_levels<E: MulField>(n: usize, k: usize, seed: u8, slot_first: bool) -> LevelTimes {
     let rows = 1usize << n;
     let cols0 = 1usize << (n - k);
     let mut rng = XofRng::from_seed([seed; 32]);
@@ -701,7 +732,7 @@ fn run_levels<E: MulField>(n: usize, k: usize, seed: u8) -> LevelTimes {
     times.columns.push(cols);
     let limbs = |sums: &[[u64; 4]]| -> Vec<Vec<u64>> { (0..4).map(|m| sums.iter().map(|t| t[m]).collect()).collect() };
     let lim0 = limbs(&sums);
-    level_forests(&fixed, &opnd, 8 + k, &lim0, cols, &mut spare, &mut tx, &mut times);
+    level_forests(&fixed, &opnd, 8 + k, &lim0, cols, &mut spare, &mut tx, &mut times, slot_first);
     drop(fixed);
 
     // Levels 1..: rows `h + 256 t` (bit `h` of the expansion of column `2^s j' + t`), columns `j'`.
@@ -761,7 +792,7 @@ fn run_levels<E: MulField>(n: usize, k: usize, seed: u8) -> LevelTimes {
         times.columns.push(cols);
         let lim = limbs(&sums);
         if cols > 1 {
-            level_forests(&fixed, &opnd, 8 + s, &lim, cols, &mut spare, &mut tx, &mut times);
+            level_forests(&fixed, &opnd, 8 + s, &lim, cols, &mut spare, &mut tx, &mut times, slot_first);
         }
         drop(fixed);
         prev_limbs = lim;
@@ -771,10 +802,12 @@ fn run_levels<E: MulField>(n: usize, k: usize, seed: u8) -> LevelTimes {
 
 #[test]
 fn bitz_levels_claims_hold() {
-    let t = run_levels::<BinExt192>(10, 2, 4);
-    assert!(t.columns.len() >= 2);
-    let t = run_levels::<BinExt>(10, 4, 5);
-    assert!(t.columns.len() >= 2);
+    for slot_first in [false, true] {
+        let t = run_levels::<BinExt192>(10, 2, 4, slot_first);
+        assert!(t.columns.len() >= 2);
+        let t = run_levels::<BinExt>(10, 4, 5, slot_first);
+        assert!(t.columns.len() >= 2);
+    }
 }
 
 /// `DSIG_THREADS=1 <lib test binary> bitz_levels_prices --ignored --nocapture`: per-row phase times
@@ -784,13 +817,14 @@ fn bitz_levels_claims_hold() {
 fn bitz_levels_prices() {
     let n = 16usize;
     let per = |ms: f64| ms * 1e3 / (1u64 << n) as f64;
-    fn line<E: MulField>(n: usize, k: usize, per: &dyn Fn(f64) -> f64) {
-        let _ = run_levels::<E>(n, k, 6);
-        let t = run_levels::<E>(n, k, 6);
+    fn line<E: MulField>(n: usize, k: usize, slot_first: bool, per: &dyn Fn(f64) -> f64) {
+        let _ = run_levels::<E>(n, k, 6, slot_first);
+        let t = run_levels::<E>(n, k, 6, slot_first);
         let total = t.zero_check + t.bases + t.partial_sums + t.forest_build + t.forest_gkr + t.column_evals;
         println!(
-            "bitz levels GF(2^{}) 2^{n} rows k={k}: us/row zero_check {:.3} bases {:.3} partial_sums {:.3} forest_build {:.3} forest_gkr {:.3} column_evals {:.3} total {:.3} | aux bits/row {:.2} | columns {:?} | threads {}",
+            "bitz levels GF(2^{}) 2^{n} rows k={k} {}: us/row zero_check {:.3} bases {:.3} partial_sums {:.3} forest_build {:.3} forest_gkr {:.3} column_evals {:.3} total {:.3} | aux bits/row {:.2} | columns {:?} | threads {}",
             E::BITS,
+            if slot_first { "slots first" } else { "columns first" },
             per(t.zero_check),
             per(t.bases),
             per(t.partial_sums),
@@ -804,10 +838,12 @@ fn bitz_levels_prices() {
         );
     }
     for k in [2usize, 4, 6, 8] {
-        line::<BinExt192>(n, k, &per);
+        line::<BinExt192>(n, k, false, &per);
+        line::<BinExt192>(n, k, true, &per);
     }
-    for k in [4usize, 8] {
-        line::<BinExt>(n, k, &per);
+    for k in [4usize, 6] {
+        line::<BinExt>(n, k, false, &per);
+        line::<BinExt>(n, k, true, &per);
     }
 }
 
