@@ -982,13 +982,16 @@ def Tree.Linked (subOk : Frame → Prop) (sub : Frame → Option (Except Fault F
 
 /-- **What a frame needs of its children**: every linked call child whose transfer leaves no
 account empty and whose accesses (transfer, then its own) replay on the view of its checkpoint's
-world is settled by `sub`, and a settled success leaves the world whose view the replay gives. -/
+world is settled by `sub` to a result whose gas left and refund are its published ending `cend`,
+and a settled success leaves the world whose view the replay gives. -/
 def ChildOk (subOk : Frame → Prop) (sub : Frame → Option (Except Fault Frame.Result))
-    (subAcc : Frame → List Acc) (block : BlockContext) : Prop :=
+    (subAcc : Frame → List Acc) (cend : Frame → Nat × Int) (block : BlockContext) : Prop :=
   ∀ (child : Frame) (Wc We : AcctW) (g : Key → Val), child.message.kind = .call →
     child.message.context.block = block → subOk child → XferOk child.message Wc We →
     Acc.steps (view child.checkpoint.world.state) (xferAcc child.message Wc We ++ subAcc child) = some g →
-    ∃ x, sub child = some x ∧ ∀ r, x = .ok r → r.failed = false → ∃ w, resWorld r = some w ∧ view w.state = g
+    ∃ x, sub child = some x ∧
+      (∀ r, x = .ok r → r.gasLeft = (cend child).1 ∧ refundOf r = (cend child).2) ∧
+      ∀ r, x = .ok r → r.failed = false → ∃ w, resWorld r = some w ∧ view w.state = g
 
 theorem resWorld_failed {r : Frame.Result} (h : r.failed = true) : resWorld r = none := by
   cases r <;> first | rfl | cases h
@@ -996,22 +999,23 @@ theorem resWorld_failed {r : Frame.Result} (h : r.failed = true) : resWorld r = 
 theorem steps_nil {f g : Key → Val} (h : Acc.steps f [] = some g) : g = f := by
   simp only [Acc.steps, Option.some.injEq] at h; exact h.symm
 
-/-- **A frame's accesses replaying on the view settle its observations, and its world.** Unless
-Keccak-256 has a collision, without state gas: along the linked run of `t` from `e`, if the
-frame's accesses replay on the view of `e`'s world to `g`, the residual links hold (`Tree.Linked`),
-and the children are settled as `ChildOk` says, then every observation of the run is the word
-Jaune's instruction returns (`Tree.Observed`), the run is not a fault, and where it finishes, the
-view of its world is `g`.
+/-- **A frame's accesses replaying on the view settle its observations, its children's endings and
+its world.** Unless Keccak-256 has a collision, without state gas: along the linked run of `t` from
+`e`, if the frame's accesses replay on the view of `e`'s world to `g`, the residual links hold
+(`Tree.Linked`), and the children are settled as `ChildOk` says, then every observation of the run
+is the word Jaune's instruction returns (`Tree.Observed`), every child the run reaches ends as
+`cend` says (`Tree.ChildEnds`, what `SymMeter.Tree.meter_runWith` needs of the children), the run
+is not a fault, and where it finishes, the view of its world is `g`.
 
 Who discharges the hypotheses: `hs`, the block's read/write table (the frame's accesses as table
 rows, valid as memory); `hl`, the frame-to-table links, the code table and the call records;
 `hch`, the children's own statements (`KeyTree.acc_view`). -/
 theorem Tree.acc_view (hc : ¬ Collision) {subOk : Frame → Prop} {sub : Frame → Option (Except Fault Frame.Result)}
-    {subAcc : Frame → List Acc} {wd : Words} {env : Env} (hsg : env.ctx.block.rules.stateGas = none)
-    (hch : ChildOk subOk sub subAcc env.ctx.block) :
+    {subAcc : Frame → List Acc} {cend : Frame → Nat × Int} {wd : Words} {env : Env}
+    (hsg : env.ctx.block.rules.stateGas = none) (hch : ChildOk subOk sub subAcc cend env.ctx.block) :
     ∀ (t : Tree) (cur : U256 → U256) (e : Frame.State) (g : Key → Val),
       t.Linked subOk sub wd env e → Acc.steps (view e.world.state) (t.acc subAcc sub wd env cur e) = some g →
-      t.Observed sub env e ∧ t.runWith sub env e ≠ .fault ∧
+      t.Observed sub env e ∧ t.ChildEnds sub env cend e ∧ t.runWith sub env e ≠ .fault ∧
         ∀ out s, t.runWith sub env e = .finished out s → view s.world.state = g := by
   intro t
   induction t with
@@ -1020,11 +1024,11 @@ theorem Tree.acc_view (hc : ¬ Collision) {subOk : Frame → Prop} {sub : Frame 
     simp only [Tree.acc] at hs
     by_cases hn : n ≤ e.machine.gasLeft
     · rw [if_pos hn] at hs
-      obtain ⟨ho, hf, hv⟩ := ih cur _ g (hl hn) hs
-      refine ⟨fun _ => ho, ?_, ?_⟩ <;> simp only [Tree.runWith, if_pos hn]
+      obtain ⟨ho, hce, hf, hv⟩ := ih cur _ g (hl hn) hs
+      refine ⟨fun _ => ho, fun _ => hce, ?_, ?_⟩ <;> simp only [Tree.runWith, if_pos hn]
       · exact hf
       · exact hv
-    · refine ⟨fun h => absurd h hn, ?_, ?_⟩ <;> simp only [Tree.runWith, if_neg hn]
+    · refine ⟨fun h => absurd h hn, fun h => absurd h hn, ?_, ?_⟩ <;> simp only [Tree.runWith, if_neg hn]
       · intro h; cases h
       · intro _ _ h; cases h
   | grow n sz rs k ih =>
@@ -1032,11 +1036,11 @@ theorem Tree.acc_view (hc : ¬ Collision) {subOk : Frame → Prop} {sub : Frame 
     simp only [Tree.acc] at hs
     by_cases hn : (n + expCosts (sz.eval env) (rs.map fun r => ((r.1.eval env).toNat, r.2))) ≤ e.machine.gasLeft
     · rw [if_pos hn] at hs
-      obtain ⟨ho, hf, hv⟩ := ih cur _ g (hl hn) hs
-      refine ⟨fun _ => ho, ?_, ?_⟩ <;> simp only [Tree.runWith, if_pos hn]
+      obtain ⟨ho, hce, hf, hv⟩ := ih cur _ g (hl hn) hs
+      refine ⟨fun _ => ho, fun _ => hce, ?_, ?_⟩ <;> simp only [Tree.runWith, if_pos hn]
       · exact hf
       · exact hv
-    · refine ⟨fun h => absurd h hn, ?_, ?_⟩ <;> simp only [Tree.runWith, if_neg hn]
+    · refine ⟨fun h => absurd h hn, fun h => absurd h hn, ?_, ?_⟩ <;> simp only [Tree.runWith, if_neg hn]
       · intro h; cases h
       · intro _ _ h; cases h
   | sload key k ih =>
@@ -1044,15 +1048,17 @@ theorem Tree.acc_view (hc : ¬ Collision) {subOk : Frame → Prop} {sub : Frame 
     simp only [Tree.acc] at hs
     cases he : effStep env.ctx .sload [key.eval env] e with
     | error v =>
-      refine ⟨fun e' h => (by rw [he] at h; cases h), ?_, ?_⟩ <;> simp only [Tree.runWith, he]
+      refine ⟨fun e' h => (by rw [he] at h; cases h), fun e' h => (by rw [he] at h; cases h), ?_, ?_⟩ <;>
+        simp only [Tree.runWith, he]
       · intro h; cases h
       · intro _ _ h; cases h
     | ok e' =>
       rw [he] at hs
       obtain ⟨_, hs'⟩ := steps_rd hs
       rw [← effStep_state he (by intro h; cases h)] at hs'
-      obtain ⟨ho, hf, hv⟩ := ih cur e' g (hl e' he) hs'
-      refine ⟨fun e'' h => (by rw [he] at h; cases h; exact ho), ?_, ?_⟩ <;> simp only [Tree.runWith, he]
+      obtain ⟨ho, hce, hf, hv⟩ := ih cur e' g (hl e' he) hs'
+      refine ⟨fun e'' h => (by rw [he] at h; cases h; exact ho), fun e'' h => (by rw [he] at h; cases h; exact hce),
+        ?_, ?_⟩ <;> simp only [Tree.runWith, he]
       · exact hf
       · exact hv
   | sstore key val k ih =>
@@ -1061,13 +1067,15 @@ theorem Tree.acc_view (hc : ¬ Collision) {subOk : Frame → Prop} {sub : Frame 
     rw [steps_selfRd] at hs
     cases he : effStep env.ctx .sstore [key.eval env, val.eval env] e with
     | error v =>
-      refine ⟨fun e' h => (by rw [he] at h; cases h), ?_, ?_⟩ <;> simp only [Tree.runWith, he]
+      refine ⟨fun e' h => (by rw [he] at h; cases h), fun e' h => (by rw [he] at h; cases h), ?_, ?_⟩ <;>
+        simp only [Tree.runWith, he]
       · intro h; cases h
       · intro _ _ h; cases h
     | ok e' =>
       rw [he, steps_wr, ← view_setStorageValue, ← effStep_sstore_state he] at hs
-      obtain ⟨ho, hf, hv⟩ := ih _ e' g (hl e' he) hs
-      refine ⟨fun e'' h => (by rw [he] at h; cases h; exact ho), ?_, ?_⟩ <;> simp only [Tree.runWith, he]
+      obtain ⟨ho, hce, hf, hv⟩ := ih _ e' g (hl e' he) hs
+      refine ⟨fun e'' h => (by rw [he] at h; cases h; exact ho), fun e'' h => (by rw [he] at h; cases h; exact hce),
+        ?_, ?_⟩ <;> simp only [Tree.runWith, he]
       · exact hf
       · exact hv
   | log topics data k ih =>
@@ -1075,29 +1083,30 @@ theorem Tree.acc_view (hc : ¬ Collision) {subOk : Frame → Prop} {sub : Frame 
     simp only [Tree.acc] at hs
     cases hst : env.ctx.isStatic with
     | true =>
-      refine ⟨fun h => (by rw [hst] at h; cases h), ?_, ?_⟩ <;> simp only [Tree.runWith, hst, ite_true]
+      refine ⟨fun h => (by rw [hst] at h; cases h), fun h => (by rw [hst] at h; cases h), ?_, ?_⟩ <;>
+        simp only [Tree.runWith, hst, ite_true]
       · intro h; cases h
       · intro _ _ h; cases h
     | false =>
       simp only [hst, Bool.false_eq_true, ite_false] at hs
-      obtain ⟨ho, hf, hv⟩ := ih cur _ g (hl hst) hs
-      refine ⟨fun _ => ho, ?_, ?_⟩ <;> simp only [Tree.runWith, hst, Bool.false_eq_true, ite_false]
+      obtain ⟨ho, hce, hf, hv⟩ := ih cur _ g (hl hst) hs
+      refine ⟨fun _ => ho, fun _ => hce, ?_, ?_⟩ <;> simp only [Tree.runWith, hst, Bool.false_eq_true, ite_false]
       · exact hf
       · exact hv
   | branch c nz z ihnz ihz =>
     intro cur e g hl hs
     simp only [Tree.acc] at hs
     simp only [Tree.Linked] at hl
-    simp only [Tree.Observed, Tree.runWith]
+    simp only [Tree.Observed, Tree.ChildEnds, Tree.runWith]
     by_cases h0 : c.eval env = 0
-    · rw [if_pos h0] at hs hl ⊢; rw [if_pos h0]; exact ihz cur e g hl hs
-    · rw [if_neg h0] at hs hl ⊢; rw [if_neg h0]; exact ihnz cur e g hl hs
+    · rw [if_pos h0] at hs hl ⊢; rw [if_pos h0, if_pos h0]; exact ihz cur e g hl hs
+    · rw [if_neg h0] at hs hl ⊢; rw [if_neg h0, if_neg h0]; exact ihnz cur e g hl hs
   | guard c d k ih =>
     intro cur e g hl hs
     obtain ⟨hd, hl⟩ := hl
     simp only [Tree.acc, if_pos hd] at hs
-    obtain ⟨ho, hf, hv⟩ := ih cur e g hl hs
-    refine ⟨⟨hd, ho⟩, ?_, ?_⟩ <;> simp only [Tree.runWith, if_pos hd]
+    obtain ⟨ho, hce, hf, hv⟩ := ih cur e g hl hs
+    refine ⟨⟨hd, ho⟩, hce, ?_, ?_⟩ <;> simp only [Tree.runWith, if_pos hd]
     · exact hf
     · exact hv
   | eff op args out k ih =>
@@ -1106,7 +1115,8 @@ theorem Tree.acc_view (hc : ¬ Collision) {subOk : Frame → Prop} {sub : Frame 
     simp only [Tree.acc] at hs
     cases he : effRun env.ctx op (args.map (·.eval env)) e with
     | error v =>
-      refine ⟨fun e' outs h => (by rw [he] at h; cases h), ?_, ?_⟩ <;> simp only [Tree.runWith, he]
+      refine ⟨fun e' outs h => (by rw [he] at h; cases h), fun e' outs h => (by rw [he] at h; cases h), ?_, ?_⟩ <;>
+        simp only [Tree.runWith, he]
       · intro h; cases h
       · intro _ _ h; cases h
     | ok p =>
@@ -1129,8 +1139,9 @@ theorem Tree.acc_view (hc : ¬ Collision) {subOk : Frame → Prop} {sub : Frame 
             obtain ⟨hrd, hs'⟩ := steps_rd hs
             exact ⟨by rw [effRun_obs hc hkey hrd hlink he]; rfl, hs'⟩
           · simp only [hkey] at hlink hs; exact ⟨hlink, by simpa using hs⟩
-      obtain ⟨ho, hf, hv⟩ := ih cur e' g hk hout.2
-      refine ⟨fun e'' outs' h => (by rw [he] at h; cases h; exact ⟨hout.1, ho⟩), ?_, ?_⟩ <;>
+      obtain ⟨ho, hce, hf, hv⟩ := ih cur e' g hk hout.2
+      refine ⟨fun e'' outs' h => (by rw [he] at h; cases h; exact ⟨hout.1, ho⟩),
+        fun e'' outs' h => (by rw [he] at h; cases h; exact hce), ?_, ?_⟩ <;>
         simp only [Tree.runWith, he, if_pos hout.1]
       · exact hf
       · exact hv
@@ -1142,7 +1153,8 @@ theorem Tree.acc_view (hc : ¬ Collision) {subOk : Frame → Prop} {sub : Frame 
     cases he : PlainOp.stepCore 0 env.ctx (bareCall e (args.map (·.eval env)) (msize.eval env) 0 []) .extcodecopy with
     | error p =>
       obtain ⟨_, s⟩ := p
-      refine ⟨fun s h => (by rw [he] at h; cases h), ?_, ?_⟩ <;> simp only [Tree.runWith, he]
+      refine ⟨fun s h => (by rw [he] at h; cases h), fun s h => (by rw [he] at h; cases h), ?_, ?_⟩ <;>
+        simp only [Tree.runWith, he]
       · intro h; cases h
       · intro _ _ h; cases h
     | ok s =>
@@ -1152,8 +1164,9 @@ theorem Tree.acc_view (hc : ¬ Collision) {subOk : Frame → Prop} {sub : Frame 
       have hw0 := stepCore_state he (by intro h; cases h)
       have hw : (strip s).world.state = e.world.state := hw0
       rw [← hw] at hs
-      obtain ⟨ho, hf, hv⟩ := ih cur _ g hk hs
-      refine ⟨fun s' h => (by rw [he] at h; cases h; exact ⟨hcp, ho⟩), ?_, ?_⟩ <;>
+      obtain ⟨ho, hce, hf, hv⟩ := ih cur _ g hk hs
+      refine ⟨fun s' h => (by rw [he] at h; cases h; exact ⟨hcp, ho⟩),
+        fun s' h => (by rw [he] at h; cases h; exact hce), ?_, ?_⟩ <;>
         simp only [Tree.runWith, he, if_pos hcp]
       · exact hf
       · exact hv
@@ -1164,20 +1177,20 @@ theorem Tree.acc_view (hc : ¬ Collision) {subOk : Frame → Prop} {sub : Frame 
       (bareCall e (args.map (·.eval env)) (msize.eval env) (callArg op (args.map (·.eval env)) 0) (input.bytes env))
     simp only [Tree.acc] at hs
     rw [steps_selfRd] at hs
-    simp only [Tree.Observed, Tree.runWith]
+    simp only [Tree.Observed, Tree.ChildEnds, Tree.runWith]
     have hctx := @MessageOp.step_spawn_context env.ctx
       (bareCall e (args.map (·.eval env)) (msize.eval env) (callArg op (args.map (·.eval env)) 0) (input.bytes env)) op
     generalize MessageOp.step env.ctx (bareCall e (args.map (·.eval env)) (msize.eval env)
       (callArg op (args.map (·.eval env)) 0) (input.bytes env)) op = o at hl hs hpost hctx ⊢
-    rcases o with (⟨_, s⟩ | s) | ⟨child, p⟩ <;> dsimp only at hl hs hpost ⊢
-    · refine ⟨trivial, ?_, ?_⟩
+    rcases o with (⟨_, s⟩ | s) | ⟨child, p⟩ <;> dsimp only [CallEnds] at hl hs hpost ⊢
+    · refine ⟨trivial, trivial, ?_, ?_⟩
       · intro h; cases h
       · intro _ _ h; cases h
     · obtain ⟨hloc, hk⟩ := hl
       have hw : (strip s).world.state = e.world.state := congrArg World.state hpost
       rw [← hw] at hs
-      obtain ⟨ho, hf, hv⟩ := ih cur _ g hk hs
-      refine ⟨⟨hloc, ho⟩, ?_, ?_⟩ <;> simp only [if_pos hloc]
+      obtain ⟨ho, hce, hf, hv⟩ := ih cur _ g hk hs
+      refine ⟨⟨hloc, ho⟩, hce, ?_, ?_⟩ <;> simp only [if_pos hloc]
       · exact hf
       · exact hv
     · obtain ⟨hcw, hkind⟩ := hpost
@@ -1185,14 +1198,19 @@ theorem Tree.acc_view (hc : ¬ Collision) {subOk : Frame → Prop} {sub : Frame 
       obtain ⟨g1, hs1, hs2⟩ := steps_frame hs
       have hcw' : child.checkpoint.world.state = e.world.state := congrArg World.state hcw
       rw [← hcw'] at hs1
-      obtain ⟨x, hx, hwld⟩ := hch child (wd.caller i) (wd.callee i) g1 hkind (hctx rfl).1 hsubOk hxok hs1
+      obtain ⟨x, hx, hgx, hwld⟩ := hch child (wd.caller i) (wd.callee i) g1 hkind (hctx rfl).1 hsubOk hxok hs1
       obtain ⟨⟨r, rfl⟩, hafter⟩ := hres _ hx
+      obtain ⟨hgl, hrf⟩ := hgx r rfl
       rw [hx] at hs2
       simp only [keepOf] at hs2
       cases hrc : resumeCaller env.ctx.block.rules child p (.ok r) with
       | error out =>
         obtain ⟨reason, st, rfl⟩ := resumeCaller_halted hsg hrc
-        refine ⟨⟨.ok r, hx, fun s h => (by rw [hrc] at h; cases h)⟩, ?_, ?_⟩ <;> simp only [hx, hrc, Res.of]
+        refine ⟨⟨.ok r, hx, fun s h => (by rw [hrc] at h; cases h)⟩,
+          fun x' hx' => (by
+            rw [hx] at hx'; cases hx'
+            exact ⟨⟨r, rfl, hgl, hrf⟩, fun s h => (by rw [hrc] at h; cases h)⟩), ?_, ?_⟩ <;>
+          simp only [hx, hrc, Res.of]
         · intro h; cases h
         · intro _ _ h; cases h
       | ok s' =>
@@ -1212,8 +1230,11 @@ theorem Tree.acc_view (hc : ¬ Collision) {subOk : Frame → Prop} {sub : Frame 
             show Acc.steps (view s'.world.state) _ = some g
             rw [hws, resWorld_failed hfl, Option.getD_none, hcw']
             simpa using hs2
-        obtain ⟨ho, hf, hv⟩ := ih cur _ g hk hview
-        refine ⟨⟨.ok r, hx, fun s h => (by rw [hrc] at h; cases h; exact ⟨hloc, ho⟩)⟩, ?_, ?_⟩ <;>
+        obtain ⟨ho, hce, hf, hv⟩ := ih cur _ g hk hview
+        refine ⟨⟨.ok r, hx, fun s h => (by rw [hrc] at h; cases h; exact ⟨hloc, ho⟩)⟩,
+          fun x' hx' => (by
+            rw [hx] at hx'; cases hx'
+            exact ⟨⟨r, rfl, hgl, hrf⟩, fun s h => (by rw [hrc] at h; cases h; exact hce)⟩), ?_, ?_⟩ <;>
           simp only [hx, hrc, if_pos hloc]
         · exact hf
         · exact hv
@@ -1221,25 +1242,25 @@ theorem Tree.acc_view (hc : ¬ Collision) {subOk : Frame → Prop} {sub : Frame 
     intro cur e g hl hs
     simp only [Tree.acc] at hs
     have := steps_nil hs
-    refine ⟨trivial, ?_, ?_⟩ <;> simp only [Tree.runWith]
+    refine ⟨trivial, trivial, ?_, ?_⟩ <;> simp only [Tree.runWith]
     · intro h; cases h
     · intro _ _ h; cases h; rw [this]
   | revert d len =>
     intro cur e g hl hs
-    refine ⟨trivial, ?_, ?_⟩ <;> simp only [Tree.runWith]
+    refine ⟨trivial, trivial, ?_, ?_⟩ <;> simp only [Tree.runWith]
     · intro h; cases h
     · intro _ _ h; cases h
   | stop =>
     intro cur e g hl hs
     simp only [Tree.acc] at hs
     have := steps_nil hs
-    refine ⟨trivial, ?_, ?_⟩ <;> simp only [Tree.runWith]
+    refine ⟨trivial, trivial, ?_, ?_⟩ <;> simp only [Tree.runWith]
     · intro h; cases h
     · intro _ _ h; cases h; rw [this]
   | selfdestruct _ _ => intro _ _ _ hl; exact hl.elim
   | invalid =>
     intro cur e g hl hs
-    refine ⟨trivial, ?_, ?_⟩ <;> simp only [Tree.runWith]
+    refine ⟨trivial, trivial, ?_, ?_⟩ <;> simp only [Tree.runWith]
     · intro h; cases h
     · intro _ _ h; cases h
   | growR n w b len sz rs k ih =>
@@ -1248,11 +1269,11 @@ theorem Tree.acc_view (hc : ¬ Collision) {subOk : Frame → Prop} {sub : Frame 
     by_cases hn : (n + w * ceilDiv (len.eval env).toNat 32 + b * (len.eval env).toNat +
         expCosts (sz.eval env) (rs.map fun r => ((r.1.eval env).toNat, (r.2.eval env).toNat))) ≤ e.machine.gasLeft
     · rw [if_pos hn] at hs
-      obtain ⟨ho, hf, hv⟩ := ih cur _ g (hl hn) hs
-      refine ⟨fun _ => ho, ?_, ?_⟩ <;> simp only [Tree.runWith, if_pos hn]
+      obtain ⟨ho, hce, hf, hv⟩ := ih cur _ g (hl hn) hs
+      refine ⟨fun _ => ho, fun _ => hce, ?_, ?_⟩ <;> simp only [Tree.runWith, if_pos hn]
       · exact hf
       · exact hv
-    · refine ⟨fun h => absurd h hn, ?_, ?_⟩ <;> simp only [Tree.runWith, if_neg hn]
+    · refine ⟨fun h => absurd h hn, fun h => absurd h hn, ?_, ?_⟩ <;> simp only [Tree.runWith, if_neg hn]
       · intro h; cases h
       · intro _ _ h; cases h
   | logR topics hm x l k ih =>
@@ -1260,13 +1281,14 @@ theorem Tree.acc_view (hc : ¬ Collision) {subOk : Frame → Prop} {sub : Frame 
     simp only [Tree.acc] at hs
     cases hst : env.ctx.isStatic with
     | true =>
-      refine ⟨fun h => (by rw [hst] at h; cases h), ?_, ?_⟩ <;> simp only [Tree.runWith, hst, ite_true]
+      refine ⟨fun h => (by rw [hst] at h; cases h), fun h => (by rw [hst] at h; cases h), ?_, ?_⟩ <;>
+        simp only [Tree.runWith, hst, ite_true]
       · intro h; cases h
       · intro _ _ h; cases h
     | false =>
       simp only [hst, Bool.false_eq_true, ite_false] at hs
-      obtain ⟨ho, hf, hv⟩ := ih cur _ g (hl hst) hs
-      refine ⟨fun _ => ho, ?_, ?_⟩ <;> simp only [Tree.runWith, hst, Bool.false_eq_true, ite_false]
+      obtain ⟨ho, hce, hf, hv⟩ := ih cur _ g (hl hst) hs
+      refine ⟨fun _ => ho, fun _ => hce, ?_, ?_⟩ <;> simp only [Tree.runWith, hst, Bool.false_eq_true, ite_false]
       · exact hf
       · exact hv
   | callR _ _ _ _ _ _ _ => intro _ _ _ hl; exact hl.elim
@@ -1376,15 +1398,38 @@ noncomputable def KeyTree.firstAcc : List KeyTree → Frame.Running → Option (
     | none => KeyTree.firstAcc ks cr
 end
 
+/-- A key tree's root frame's published gas words. -/
+def KeyTree.gw : KeyTree → FrameGas
+  | .node k _ => k.gw
+
+/-- The published ending of the first statement of the list that applies. -/
+noncomputable def KeyTree.firstEnd : List KeyTree → Frame.Running → Option FrameEnd
+  | [], _ => none
+  | k :: ks, cr => if (k.stmt cr).isSome then some k.gw.fend else KeyTree.firstEnd ks cr
+
+/-- **The ending a frame's call records publish for a child**: for a child that settles at entry (a
+precompile, an account without code, a call that fails at entry), Jaune's entry result's gas left
+and refund; for one that runs code, the published ending (`FrameEnd.words`) of the first child
+statement that applies to it. -/
+noncomputable def KeyTree.cend (kids : List KeyTree) (child : Frame) : Nat × Int :=
+  match enter child with
+  | .done (.ok r) => (r.gasLeft, refundOf r)
+  | .done (.error _) => (0, 0)
+  | .run cr => ((KeyTree.firstEnd kids cr).map FrameEnd.words).getD (0, 0)
+
 mutual
 /-- Every frame of the tree the run reaches is linked (`Tree.Linked`), each child by the first
-child statement that applies to it. -/
+child statement that applies to it, and its published gas words are its meter's (`FrameGas.Meters`)
+and its run's (`Tree.GasMatch`, with the children's published endings `KeyTree.cend`). -/
 def KeyTree.Linked : KeyTree → Frame.Running → Prop
   | .node k kids, cr => ∀ t env, k.stmt cr = some (t, env) →
       t.Linked (fun child => match enter child with
           | .done _ => True
           | .run cr' => KeyTree.FirstLinked kids cr')
-        (CallTree.sub (KeyTree.toCalls kids)) k.words env (strip cr.state)
+        (CallTree.sub (KeyTree.toCalls kids)) k.words env (strip cr.state) ∧
+      k.gw.Meters t env ∧
+      t.GasMatch (CallTree.sub (KeyTree.toCalls kids)) env k.gw.orig (KeyTree.cend kids) k.gw.gauge0
+        (strip cr.state)
 def KeyTree.FirstLinked : List KeyTree → Frame.Running → Prop
   | [], _ => False
   | k :: ks, cr => (k.stmt cr ≠ none ∧ k.Linked cr) ∨ (k.stmt cr = none ∧ KeyTree.FirstLinked ks cr)
@@ -1422,29 +1467,37 @@ theorem KeyTree.firstAcc_of_linked : ∀ (ks : List KeyTree) (cr : Frame.Running
       rw [this]
       exact KeyTree.firstAcc_of_linked ks cr h
 
+theorem KeyTree.stmt_isSome {k : KeyTree} {cr : Frame.Running} {t : Tree} {env : Env}
+    (h : k.stmt cr = some (t, env)) : (k.stmt cr).isSome = true := by rw [h]; rfl
+
 mutual
 /-- **A call tree's accesses replaying on the view settle every frame.** Unless Keccak-256 has a
-collision, without state gas: for a running frame a key tree applies to, if the tree's frames are
-linked and its accesses replay on the view of the frame's world to `g`, the call tree's result is
-neither `off` nor a fault, and where it finishes the view of its world is `g`. -/
+collision, under rules with EIP-2929 access and one gas dimension: for a running frame a key tree
+applies to, if the tree's frames are linked (with their gas words) and its accesses replay on the
+view of the frame's world to `g`, the call tree's result is neither `off` nor a fault, where it
+finishes the view of its world is `g`, and it ends as the root's published ending says
+(`FrameEnd.Res`: finished, reverted or halted, with the published gas left and refund). -/
 theorem KeyTree.acc_view (hc : ¬ Collision) : ∀ (T : KeyTree) (cr : Frame.Running) (evs : List Acc)
-    (g : Key → Val), cr.context.block.rules.stateGas = none → T.Linked cr → T.acc cr = some evs →
+    (g : Key → Val), Priced cr.context.block.rules → T.Linked cr → T.acc cr = some evs →
     Acc.steps (view cr.state.world.state) evs = some g →
     ∃ r, T.toCall.res cr = some r ∧ r ≠ .off ∧ r ≠ .fault ∧
-      ∀ out s, r = .finished out s → view s.world.state = g
-  | .node k kids, cr, evs, g, hsg, hl, ha, hs => by
+      (∀ out s, r = .finished out s → view s.world.state = g) ∧ T.gw.fend.Res r
+  | .node k kids, cr, evs, g, hp, hl, ha, hs => by
     simp only [KeyTree.acc] at ha
     obtain ⟨⟨t, env⟩, hst, hev⟩ := Option.map_eq_some_iff.mp ha
     subst hev
     have henv := keyFrame_env hst
-    have hsg' : env.ctx.block.rules.stateGas = none := by rw [henv]; exact hsg
+    have hp' : Priced env.ctx.block.rules := by rw [henv]; exact hp
+    have hsg' : env.ctx.block.rules.stateGas = none := hp'.stateGas
+    obtain ⟨hlk, hM, hGM⟩ := hl t env hst
     have hch : ChildOk (fun child => match enter child with
           | .done _ => True
           | .run cr' => KeyTree.FirstLinked kids cr')
         (CallTree.sub (KeyTree.toCalls kids))
         (fun child => match enter child with
           | .done _ => []
-          | .run cr' => (KeyTree.firstAcc kids cr').getD []) env.ctx.block := by
+          | .run cr' => (KeyTree.firstAcc kids cr').getD [])
+        (KeyTree.cend kids) env.ctx.block := by
       intro child Wc We g' hk hblk hx hok hs'
       dsimp only at hs' hx
       cases hen : enter child with
@@ -1452,10 +1505,11 @@ theorem KeyTree.acc_view (hc : ¬ Collision) : ∀ (T : KeyTree) (cr : Frame.Run
         rw [hen] at hs'
         dsimp only at hs'
         simp only [List.append_nil] at hs'
-        refine ⟨x, by simp only [CallTree.sub, hen], fun r hr hf => ?_⟩
-        subst hr
-        obtain ⟨w, ht, hw⟩ := enter_done_world hk hen hf
-        exact ⟨w, hw, view_transfer hc hok ht hs'⟩
+        refine ⟨x, by simp only [CallTree.sub, hen], fun r hr => ?_, fun r hr hf => ?_⟩
+        · subst hr; simp [KeyTree.cend, hen]
+        · subst hr
+          obtain ⟨w, ht, hw⟩ := enter_done_world hk hen hf
+          exact ⟨w, hw, view_transfer hc hok ht hs'⟩
       | run cr' =>
         rw [hen] at hs' hx
         dsimp only at hs' hx
@@ -1463,40 +1517,54 @@ theorem KeyTree.acc_view (hc : ¬ Collision) : ∀ (T : KeyTree) (cr : Frame.Run
         rw [hfa, Option.getD_some, steps_append] at hs'
         obtain ⟨g1, hs1, hs2⟩ := Option.bind_eq_some_iff.mp hs'
         have hv1 := view_transfer hc hok (enter_run_world hk hen) hs1
-        have hsgc : cr'.context.block.rules.stateGas = none := by
-          rw [(enter_run hen).2.1, hblk]; exact hsg'
+        have hpc : Priced cr'.context.block.rules := by
+          rw [(enter_run hen).2.1, hblk]; exact hp'
         rw [← hv1] at hs2
-        obtain ⟨r, hr, hoff, hfault, hfin⟩ := KeyTree.firstAcc_view hc kids cr' evs' g' hsgc hx hfa hs2
+        obtain ⟨r, hr, hoff, hfault, hfin, fe, hfe, hfr⟩ := KeyTree.firstAcc_view hc kids cr' evs' g' hpc hx hfa hs2
         have hsub : ∀ x, Res.settled child r = some x → CallTree.sub (KeyTree.toCalls kids) child = some x := by
           intro x hx'; simp only [CallTree.sub, hen, hr, Option.bind_some]; exact hx'
+        have hgas : ∀ x, Res.settled child r = some x → ∀ res, x = .ok res →
+            res.gasLeft = (KeyTree.cend kids child).1 ∧ refundOf res = (KeyTree.cend kids child).2 := by
+          intro x hx' res hres
+          obtain ⟨res', hres', h1, h2⟩ := FrameEnd.settled hk (by rw [hblk]; exact hsg') hfr hx'
+          rw [hres] at hres'
+          cases hres'
+          simp only [KeyTree.cend, hen, hfe, Option.map_some, Option.getD_some]
+          exact ⟨h1, h2⟩
         cases r with
         | finished out s =>
           obtain ⟨r0, hr0, _, hw0⟩ := settle_finished_world hk out s
-          refine ⟨.ok r0, hsub _ (by simp only [Res.settled, hr0]), fun r' hr' _ => ?_⟩
+          refine ⟨.ok r0, hsub _ (by simp only [Res.settled, hr0]), hgas _ (by simp only [Res.settled, hr0]),
+            fun r' hr' _ => ?_⟩
           cases hr'
           exact ⟨s.world, hw0, hfin out s rfl⟩
         | reverted out s =>
-          refine ⟨_, hsub _ rfl, fun r' hr' hf' => ?_⟩
+          refine ⟨_, hsub _ rfl, hgas _ rfl, fun r' hr' hf' => ?_⟩
           simp only [Jaune.settle, Except.ok.injEq] at hr'
           subst hr'; cases hf'
         | halted v =>
-          refine ⟨_, hsub _ rfl, fun r' hr' hf' => ?_⟩
+          refine ⟨_, hsub _ rfl, hgas _ rfl, fun r' hr' hf' => ?_⟩
           cases hr'; cases hf'
         | fault => exact absurd rfl hfault
         | off => exact absurd rfl hoff
-    obtain ⟨ho, hf, hv⟩ := Tree.acc_view hc hsg' hch t env.store (strip cr.state) g (hl t env hst) hs
-    refine ⟨_, by rw [KeyTree.toCall_res]; simp only [KeyTree.stmt, hst, Option.map_some], 
-      Tree.runWith_ne_off _ env t _ ho, hf, hv⟩
+    obtain ⟨ho, hce, hf, hv⟩ := Tree.acc_view hc hsg' hch t env.store (strip cr.state) g hlk hs
+    obtain ⟨hg0, hr0, _⟩ := KeyFrame.stmt_gauge hst
+    have hmo := Tree.meter_runWith _ env hp' k.gw.orig (KeyTree.cend kids) t k.gw.gauge0 (strip cr.state) hM.1
+      hg0.symm hr0.symm hGM hce
+    have hoff := Tree.runWith_ne_off _ env t _ ho
+    exact ⟨_, by rw [KeyTree.toCall_res]; simp only [KeyTree.stmt, hst, Option.map_some], hoff, hf, hv,
+      FrameGas.res hsg' hM hmo hoff⟩
 theorem KeyTree.firstAcc_view (hc : ¬ Collision) : ∀ (ks : List KeyTree) (cr : Frame.Running)
-    (evs : List Acc) (g : Key → Val), cr.context.block.rules.stateGas = none →
+    (evs : List Acc) (g : Key → Val), Priced cr.context.block.rules →
     KeyTree.FirstLinked ks cr → KeyTree.firstAcc ks cr = some evs →
     Acc.steps (view cr.state.world.state) evs = some g →
     ∃ r, CallTree.first (KeyTree.toCalls ks) cr = some r ∧ r ≠ .off ∧ r ≠ .fault ∧
-      ∀ out s, r = .finished out s → view s.world.state = g
+      (∀ out s, r = .finished out s → view s.world.state = g) ∧
+      ∃ fe, KeyTree.firstEnd ks cr = some fe ∧ fe.Res r
   | [], _, _, _, _, h, _, _ => h.elim
-  | k :: ks, cr, evs, g, hsg, hl, ha, hs => by
+  | k :: ks, cr, evs, g, hp, hl, ha, hs => by
     simp only [KeyTree.firstAcc] at ha
-    simp only [KeyTree.toCalls, CallTree.first]
+    simp only [KeyTree.toCalls, CallTree.first, KeyTree.firstEnd]
     cases hst : k.stmt cr with
     | some te =>
       have hk : k.Linked cr := by
@@ -1510,9 +1578,11 @@ theorem KeyTree.firstAcc_view (hc : ¬ Collision) : ∀ (ks : List KeyTree) (cr 
       | some a =>
         rw [hacc] at ha
         cases ha
-        obtain ⟨r, hr, h1, h2, h3⟩ := KeyTree.acc_view hc k cr _ g hsg hk hacc hs
+        obtain ⟨r, hr, h1, h2, h3, h4⟩ := KeyTree.acc_view hc k cr _ g hp hk hacc hs
         rw [hr]
-        exact ⟨r, rfl, h1, h2, h3⟩
+        refine ⟨r, rfl, h1, h2, h3, k.gw.fend, by simp only [Option.isSome_some, ite_true], ?_⟩
+        obtain ⟨k', _⟩ := k
+        exact h4
     | none =>
       have hl' : KeyTree.FirstLinked ks cr := by
         rcases hl with ⟨h, _⟩ | ⟨_, h⟩
@@ -1526,29 +1596,34 @@ theorem KeyTree.firstAcc_view (hc : ¬ Collision) : ∀ (ks : List KeyTree) (cr 
         rw [KeyTree.toCall_res, hst]; rfl
       rw [hacc] at ha
       rw [hres]
-      exact KeyTree.firstAcc_view hc ks cr evs g hsg hl' ha hs
+      simp only [Option.isSome_none, Bool.false_eq_true, ite_false]
+      exact KeyTree.firstAcc_view hc ks cr evs g hp hl' ha hs
 end
 
-/-- **A transaction's root frame is its call tree's result, and its world is the replay of its
-accesses.** Unless Keccak-256 has a collision, without state gas: for a call tree of accepted path
-keys whose frames are linked, if its accesses (frame granularity, `KeyTree.acc`) replay on the view
-of the root frame's world to `g`, then Jaune's `Frame.run` of the root equals the call tree's
-result, and where it finishes, the view of the world it leaves is `g`. No observation hypothesis
-remains: `Tree.Observed` of every frame follows from the replay (`Tree.acc_view`).
+/-- **A transaction's root frame is its call tree's result, its world is the replay of its
+accesses, and it ends as published.** Unless Keccak-256 has a collision, under rules with EIP-2929
+access and one gas dimension: for a call tree of accepted keys whose frames are linked (with their
+gas words), if its accesses (frame granularity, `KeyTree.acc`) replay on the view of the root frame's
+world to `g`, then Jaune's `Frame.run` of the root equals the call tree's result, where it finishes
+the view of the world it leaves is `g`, and it finishes, reverts or halts as the root's published
+ending says, with the published gas left and refund (`FrameEnd.Res`). No observation hypothesis
+remains: `Tree.Observed` of every frame, and every child's ending, follow from the replay
+(`Tree.acc_view`); every frame's gas follows from its meter (`SymMeter.Tree.meter_runWith`).
 
 Who discharges the hypotheses: `hacc`, the verification of each frame's proof against its key;
 `hl`, each frame's links (`Tree.Linked`: guards, the observed words' links to their table words and
-the code table, the call records, a call tree without creations or `SELFDESTRUCT`); `ha`, `hs`,
-the block's read/write table, which checks the accesses the frames publish as memory over the
-view (`Acc.net_iff` reduces them to the transaction's net reads and surviving writes); `hsg`, the
-fork. -/
+the code table, the call records, a call tree without creations or `SELFDESTRUCT`), its gas rows
+(`FrameGas.Meters`) and its gas words' match with the run (`Tree.GasMatch`: the table's warmth and
+storage words, the call records' child endings); `ha`, `hs`, the block's read/write table, which
+checks the accesses the frames publish as memory over the view (`Acc.net_iff` reduces them to the
+transaction's net reads and surviving writes); `hp`, the fork. -/
 theorem keyTree_acc_run (hc : ¬ Collision) (T : KeyTree) (hacc : T.Accepted) (cr : Frame.Running)
-    {evs : List Acc} {g : Key → Val} (hsg : cr.context.block.rules.stateGas = none) (hl : T.Linked cr)
+    {evs : List Acc} {g : Key → Val} (hp : Priced cr.context.block.rules) (hl : T.Linked cr)
     (ha : T.acc cr = some evs) (hs : Acc.steps (view cr.state.world.state) evs = some g) :
     ∃ r, T.toCall.res cr = some r ∧ Res.of (Frame.run cr) = r ∧
-      ∀ out s, r = .finished out s → view s.world.state = g := by
-  obtain ⟨r, hr, hoff, _, hv⟩ := KeyTree.acc_view hc T cr evs g hsg hl ha hs
-  exact ⟨r, hr, (keyTree_sound T hacc cr r hr).eq hoff, hv⟩
+      (∀ out s, r = .finished out s → view s.world.state = g) ∧ T.gw.fend.Res r := by
+  obtain ⟨r, hr, hoff, _, hv, hfe⟩ := KeyTree.acc_view hc T cr evs g hp hl ha hs
+  exact ⟨r, hr, (keyTree_sound T hacc cr r hr).eq hoff, hv, hfe⟩
 
 #assert_std_axioms KeyTree.acc_view KeyTree.firstAcc_view keyTree_acc_run
 

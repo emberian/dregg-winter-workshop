@@ -665,128 +665,146 @@ def noCodeStmt {block : BlockContext} {tx : Jaune.Transaction} (snd t : Address)
 
 /-! ## A call tree as the top-level frame -/
 
-/-- A call tree's composed result ends as `o` says (`Res` keeps the frame state without its stack
-and memory, which settlement does not read). -/
-def RootEnd.ResOk (rules : ForkRules) (t : Address) : RootEnd → Res → Prop
-  | .finished gl rf L, r => ∃ out s, r = .finished out s ∧ s.machine.gasLeft = gl ∧
-      s.substate.refund = (rf : Int) ∧ s.substate.logs = L ∧ s.substate.selfDestructs.toList = [] ∧
+/-- The transaction's ending words are the root frame's published ending: the same kind, and for a
+finish or a revert the same gas left (and for a finish the same refund counter). A check on
+published words. -/
+def RootEnd.OfEnd : RootEnd → FrameEnd → Prop
+  | .finished gl rf _, .finished gl' rf' => gl = gl' ∧ (rf : Int) = rf'
+  | .reverted gl, .reverted gl' => gl = gl'
+  | .halted, .halted => True
+  | _, _ => False
+
+/-- What settlement reads of a finished root result beyond its kind, gas left and refund: its logs
+are the published ones, no account was scheduled for self-destruction, and the touched-account
+sweep changes nothing (`SweepOk`). Nothing for a revert or a halt. -/
+def RootEnd.Rest (rules : ForkRules) (t : Address) : RootEnd → Res → Prop
+  | .finished _ _ L, r => ∀ out s, r = .finished out s → s.substate.logs = L ∧
+      s.substate.selfDestructs.toList = [] ∧
       SweepOk (s.recordTouch rules true t).substate.touchedAccounts.toList s.world.state
-  | .reverted gl, r => ∃ out s, r = .reverted out s ∧ s.machine.gasLeft = gl
-  | .halted, r => ∃ v, r = .halted v
+  | _, _ => True
 
-/-- **A call tree of accepted path keys is the transaction's top-level frame.** For every state the
+/-- **A call tree of accepted keys is the transaction's top-level frame.** For every state the
 transaction is admitted on whose target has the code, the root frame is `⟨0, context, entryState⟩`;
-if on each such state on whose entry view the accesses `evs` replay, the tree's frames are linked,
-its accesses are `evs` and its composed result ends as `o` says (`hdet`), then `RootRuns` holds: the
-frame's run is the composed result (`CallTreeAcc.keyTree_acc_run`) and a finished run leaves the
-view `evs` replays to.
+if on each such state on whose entry view the accesses `evs` replay, the tree's frames are linked
+with their gas words, its accesses are `evs`, and a finished result has the published logs, no
+self-destruct and a sweep that changes nothing (`hdet`), then `RootRuns` holds: the frame's run is
+the composed result (`CallTreeAcc.keyTree_acc_run`), it ends as the root's published ending says
+(its kind, gas left and refund, from each frame's meter: `FrameGas.Meters`, `meter_runWith`), and a
+finished run leaves the view `evs` replays to.
 
-Who discharges the hypotheses: `hacc`, the verification of each frame's proof against its key;
-`hdet` is the call tree's frame condition: on every admitted state on which the published accesses
-replay, the links (`KeyTree.Linked`: guards, the observed words' table and code links, the call
-records), the accesses (`KeyTree.acc` is `evs`) and the ending, gas, refund and logs of the
-composed result. The recorded run of a transaction is an instance on its own pre-state. The
-theorem that discharges it on every such state is not built. Built so far: each path frame's
-environment is a function of its published words (`CallTree.keyStmt`, entry storage from the
-record reads, `SymLoads.Tree.run_store`); every instruction a frame runs reads the world's state
-only at the keys `Tree.acc` records, in any original state (`CallTreeSwap.stepCore_reState`,
-`effStep_sstore_reState`, `effRun_reState`, `extcopy_reState`, `CallTreeAcc.step_swap`), halts
-alike on every state (`stepCore_error_reState`), and a child's entry, settlement and resumption
-read it only at the transfer's accounts and the recipient's existence (`enter_re`,
-`enter_run_re`, `settle_re`, `resumeCaller_re`); and one frame's induction
-(`CallTreeSwap.Tree.acc_re`): two states on which a shaped, linked frame's accesses replay, with
-children that run alike (`ChildRe`), give the same accesses, links and result but for the
-world's state, the original words at the root by `origAt_of_replays`. Still to build: the
-induction over `KeyTree` (`ChildRe` from the children's statements: a path statement's entry
-storage at `keyLoads` as reads of the accesses, a basic-block frame's whole-storage environment,
-and the recipient's existence at each settlement, which the view does not show); the root's
-entry states on two admitted states; and each frame's gas as a word its circuit constrains
-(`SymGas.Tree.meter` over every node), which the path circuits do not yet do (`LowerStatement`).
-Without the meter the induction reduces `hdet` to one state, never to none. -/
+Who discharges the hypotheses: `hp`, the fork (EIP-2929 access, one gas dimension); `hacc`, the
+verification of each frame's proof against its key; `hend`, the transaction's ending words against
+the root frame's published ending (a check on published words); `hdet` is the call tree's frame
+condition: on every admitted state on which the published accesses replay, the links
+(`KeyTree.Linked`: guards, the observed words' table and code links, the call records; per frame
+its gas rows, `FrameGas.Meters`, and its gas words' match with the run, `Tree.GasMatch`), the
+accesses (`KeyTree.acc` is `evs`) and `RootEnd.Rest` of the composed result. The recorded run of a
+transaction is an instance on its own pre-state; the theorem that discharges it on every such state
+is not built. What it still needs: the frames' accesses and links described by their published
+words alone (children by call index, a child's context from its caller's call record), so that
+`KeyTree.acc` and `KeyTree.Linked` are the same on every state on which the accesses replay; the
+warmth of each key as a word of the replay (then `Tree.GasMatch` follows from the replay); and
+`RootEnd.Rest` from `StateOk` and the frames' published logs. Built towards the two-state route:
+`CallTreeSwap.Tree.acc_re`, `ChildRe`, `enter_run_re`, `origAt_of_replays`. -/
 theorem keyTree_rootRuns {block : BlockContext} {tx : Jaune.Transaction} {t : Address} {code : ByteArray}
-    {A : Transaction.Admitted → Prop} {evs : List Acc} {o : RootEnd} (hsg : block.rules.stateGas = none)
-    (T : KeyTree) (hacc : T.Accepted)
+    {A : Transaction.Admitted → Prop} {evs : List Acc} {o : RootEnd} (hp : Priced block.rules)
+    (T : KeyTree) (hacc : T.Accepted) (hend : o.OfEnd T.gw.fend)
     (hdet : ∀ (st : State) (bout : BlockOutput) (index : Nat) (a : Transaction.Admitted), ¬ Collision →
       Transaction.admit block st bout tx index = .ok a → A a → st.getCode t = code →
       ∀ g, Acc.steps (view (entryState block st a tx t).world.state) evs = some g →
       T.Linked ⟨0, context block st a tx t, entryState block st a tx t⟩ ∧
       T.acc ⟨0, context block st a tx t, entryState block st a tx t⟩ = some evs ∧
-      ∃ r, T.toCall.res ⟨0, context block st a tx t, entryState block st a tx t⟩ = some r ∧
-        o.ResOk block.rules t r) :
+      ∀ r, T.toCall.res ⟨0, context block st a tx t, entryState block st a tx t⟩ = some r →
+        o.Rest block.rules t r) :
     RootRuns block tx t code A evs o := by
   intro st bout index a g hc hadm hA hcode hs
   rw [arunning_nil] at hcode
-  obtain ⟨hl, ha, r, hr, hok⟩ := hdet st bout index a hc hadm hA hcode g hs
-  obtain ⟨r', hr', hrun, hv⟩ := keyTree_acc_run hc T hacc _ hsg hl ha hs
-  rw [hr] at hr'
-  cases hr'
+  obtain ⟨hl, ha, hrest⟩ := hdet st bout index a hc hadm hA hcode g hs
+  obtain ⟨r, hr, hrun, hv, hfe⟩ := keyTree_acc_run hc T hacc _ hp hl ha hs
+  have hok := hrest r hr
+  generalize T.gw.fend = fe at hend hfe
   cases o with
   | finished gl rf L =>
-    obtain ⟨out, s, rfl, hgl, hrf, hL, hsd, hsw⟩ := hok
-    cases hf : Frame.run ⟨0, context block st a tx t, entryState block st a tx t⟩ with
-    | error _ => rw [hf] at hrun; cases hrun
-    | ok x =>
-      rw [hf] at hrun
-      cases x with
-      | finished out' e =>
-        simp only [Res.of, Res.finished.injEq] at hrun
-        obtain ⟨rfl, rfl⟩ := hrun
-        rw [← arunning_nil] at hf
-        exact ⟨out', e, hf, hv _ (strip e) rfl, hgl, hrf, hL, hsd, hsw⟩
-      | reverted _ _ => cases hrun
-      | halted _ _ => cases hrun
+    cases fe with
+    | finished gl' rf' =>
+      obtain ⟨rfl, hrf⟩ := hend
+      obtain ⟨out, s, rfl, hgl, hrf'⟩ := hfe
+      obtain ⟨hL, hsd, hsw⟩ := hok out s rfl
+      cases hf : Frame.run ⟨0, context block st a tx t, entryState block st a tx t⟩ with
+      | error _ => rw [hf] at hrun; cases hrun
+      | ok x =>
+        rw [hf] at hrun
+        cases x with
+        | finished out' e =>
+          simp only [Res.of, Res.finished.injEq] at hrun
+          obtain ⟨rfl, rfl⟩ := hrun
+          rw [← arunning_nil] at hf
+          exact ⟨out', e, hf, hv _ (strip e) rfl, hgl, hrf'.trans hrf.symm, hL, hsd, hsw⟩
+        | reverted _ _ => cases hrun
+        | halted _ _ => cases hrun
+    | reverted _ => exact hend.elim
+    | halted => exact hend.elim
   | reverted gl =>
-    obtain ⟨out, s, rfl, hgl⟩ := hok
-    cases hf : Frame.run ⟨0, context block st a tx t, entryState block st a tx t⟩ with
-    | error _ => rw [hf] at hrun; cases hrun
-    | ok x =>
-      rw [hf] at hrun
-      cases x with
-      | reverted out' e =>
-        simp only [Res.of, Res.reverted.injEq] at hrun
-        obtain ⟨rfl, rfl⟩ := hrun
-        rw [← arunning_nil] at hf
-        exact ⟨out', e, hf, hgl⟩
-      | finished _ _ => cases hrun
-      | halted _ _ => cases hrun
+    cases fe with
+    | reverted gl' =>
+      obtain ⟨out, s, rfl, hgl⟩ := hfe
+      cases hf : Frame.run ⟨0, context block st a tx t, entryState block st a tx t⟩ with
+      | error _ => rw [hf] at hrun; cases hrun
+      | ok x =>
+        rw [hf] at hrun
+        cases x with
+        | reverted out' e =>
+          simp only [Res.of, Res.reverted.injEq] at hrun
+          obtain ⟨rfl, rfl⟩ := hrun
+          rw [← arunning_nil] at hf
+          exact ⟨out', e, hf, hgl.trans hend.symm⟩
+        | finished _ _ => cases hrun
+        | halted _ _ => cases hrun
+    | finished _ _ => exact hend.elim
+    | halted => exact hend.elim
   | halted =>
-    cases hf : Frame.run ⟨0, context block st a tx t, entryState block st a tx t⟩ with
-    | error _ => obtain ⟨v, rfl⟩ := hok; rw [hf] at hrun; cases hrun
-    | ok x =>
-      cases x with
-      | halted reason e => rw [← arunning_nil] at hf; exact ⟨reason, e, hf⟩
-      | finished _ _ => obtain ⟨v, rfl⟩ := hok; rw [hf] at hrun; cases hrun
-      | reverted _ _ => obtain ⟨v, rfl⟩ := hok; rw [hf] at hrun; cases hrun
+    cases fe with
+    | halted =>
+      obtain ⟨v, rfl⟩ := hfe
+      cases hf : Frame.run ⟨0, context block st a tx t, entryState block st a tx t⟩ with
+      | error _ => rw [hf] at hrun; cases hrun
+      | ok x =>
+        cases x with
+        | halted reason e => rw [← arunning_nil] at hf; exact ⟨reason, e, hf⟩
+        | finished _ _ => rw [hf] at hrun; cases hrun
+        | reverted _ _ => rw [hf] at hrun; cases hrun
+    | finished _ _ => exact hend.elim
+    | reverted _ => exact hend.elim
 
 /-- **A transaction whose code runs as a call tree inhabits `TxStmt`**: `rootStmt` of the call
 tree's `RootRuns` (`keyTree_rootRuns`). Who discharges the hypotheses: as in `rootStmt` and
-`keyTree_rootRuns`. -/
+`keyTree_rootRuns`; `hp`, the fork. -/
 def treeStmt {block : BlockContext} {tx : Jaune.Transaction} (snd t : Address)
     (code : ByteArray) (m : OutW) (p : Nat) (S T Sf Cf : AcctW) (evs : List Acc) (o : RootEnd)
     (A : Transaction.Admitted → Prop) (reads writes : List (Key × Val)) (D' : Bytes) (K : KeyTree)
-    (hsg : block.rules.stateGas = none) (hto : tx.type.to? = some t)
+    (hp : Priced block.rules) (hto : tx.type.to? = some t)
     (hauth : tx.authorizationList = []) (hpre : ¬ block.rules.isPrecompile t)
     (hne : code.size ≠ 0 ∨ (tx.value.toU256 ≠ 0 → (credit T tx.value.toU256).balance ≠ 0))
     (hdel : ¬ isValidDelegation code) (hTc : T.code = kec code.data.toList)
     (hadmit : ∀ (st : State) (bout : BlockOutput), ¬ Collision → m.Holds bout →
       acctW (st.get snd) = S → ∃ a, Transaction.admit block st bout tx m.txs = .ok a ∧
         a.sender = snd ∧ a.effectiveGasPrice = p ∧ A a)
-    (hacc : K.Accepted)
+    (hacc : K.Accepted) (hend : o.OfEnd K.gw.fend)
     (hdet : ∀ (st : State) (bout : BlockOutput) (index : Nat) (a : Transaction.Admitted), ¬ Collision →
       Transaction.admit block st bout tx index = .ok a → A a → st.getCode t = code →
       ∀ g, Acc.steps (view (entryState block st a tx t).world.state) evs = some g →
       K.Linked ⟨0, context block st a tx t, entryState block st a tx t⟩ ∧
       K.acc ⟨0, context block st a tx t, entryState block st a tx t⟩ = some evs ∧
-      ∃ r, K.toCall.res ⟨0, context block st a tx t, entryState block st a tx t⟩ = some r ∧
-        o.ResOk block.rules t r)
+      ∀ r, K.toCall.res ⟨0, context block st a tx t, entryState block st a tx t⟩ = some r →
+        o.Rest block.rules t r)
     (hnet : Acc.net (txAcc block tx snd t p S T Sf Cf evs o) = some (reads, writes))
     (hSf : credit Sf (o.left block.rules tx.gasLimit (Transaction.intrinsicGas block.rules tx 0).2 * p).toU256 ≠ emptyW)
     (hCf : credit Cf (o.used block.rules tx.gasLimit (Transaction.intrinsicGas block.rules tx 0).2 *
       (p - block.baseFeePerGas)).toU256 ≠ emptyW)
     (hdep : depOf o.logs m.deps = .ok D') :
     TxStmt X block tx m.txs :=
-  rootStmt snd t code m p S T Sf Cf evs o A reads writes D' hsg hto hauth hpre hne hdel hTc hadmit
-    (keyTree_rootRuns hsg K hacc hdet) hnet hSf hCf hdep
+  rootStmt snd t code m p S T Sf Cf evs o A reads writes D' hp.stateGas hto hauth hpre hne hdel hTc hadmit
+    (keyTree_rootRuns hp K hacc hend hdet) hnet hSf hCf hdep
 
 #assert_std_axioms keyTree_rootRuns treeStmt
 
