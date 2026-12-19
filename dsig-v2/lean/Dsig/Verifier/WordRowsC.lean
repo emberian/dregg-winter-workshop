@@ -58,8 +58,7 @@ row and side, code by code.
 
 For the step weight: `r_j` (coordinates `0 .. 6`), `r_i` (`6 .. 6 + rv`), `ρ_j` (`6 + rv ..
 12 + rv`), `ρ_w` (`wv` coordinates from `12 + rv`), then the three side weights. For the constant
-offset: `r_j`, `r_i`, then the side weights (from `6 + rv`). For the row weight (`rowDotAt`,
-`WordSys.rowDot`): `τ_i` (`0 .. rv`), then `r_i` (`rv .. 2 rv`).
+offset: `r_j`, `r_i`, then the side weights (from `6 + rv`).
 
 ## The placement
 
@@ -472,42 +471,6 @@ decreasing_by exact sub_succ_lt h
       Ops.push t1 (hi ⊠ (own ⊞ indexAuto t1 (6 + tv) iv (rd H (r + 1)) count wb0))
     else Ops.push t (hi ⊠ own)
 
-/-! ## The row weight -/
-
-/-- `Σ_{x < count} eq(a, x) · eq(b, x)`, `a` the `n` coordinates from `ab`, `b` from `bb`, low bit
-first (`WordRowsSpec.innerRun`): `s` the sum below `count mod 2^k`, `f` over all `2^k`. -/
-def innerRun (ab bb n count k : UInt64) (s f : H) : H :=
-  if h : k < n then
-    let a : H := Ops.coord (ab + k)
-    let b : H := Ops.coord (bb + k)
-    let w0 := (one ⊞ a) ⊠ (one ⊞ b)
-    let w1 := a ⊠ b
-    innerRun ab bb n count (k + 1) (if bit count k then w0 ⊠ f ⊞ w1 ⊠ s else w0 ⊠ s) ((w0 ⊞ w1) ⊠ f)
-  else if count == pow2 n then f else s
-termination_by (n - k).toNat
-decreasing_by exact sub_succ_lt h
-
-/-- `eqInnerPrefix`. -/
-@[inline] def innerPrefix (ab bb n count : UInt64) : H := innerRun ab bb n count 0 zero one
-
-/-- Item `j`'s row weight (`WordSys.itemDotAt`) placed at `base`: `τ_i` the `rv` coordinates from
-`0`, `r_i` the `rv` from `rv`. -/
-@[inline] def itemDot (rv j base : UInt64) : H :=
-  if j == 0 then
-    let f := rd H 2
-    let tv := clog f
-    let hi : H := Ops.eq tv (rv - tv) (base >>> tv) ⊠ Ops.eq (rv + tv) (rv - tv) (base >>> tv)
-    mulz hi (innerPrefix 0 rv tv f)
-  else
-    let r := rd H 6 + 5 * (j - 1)
-    let count := rd H r
-    let n := rd H (rd H (r + 4))
-    let tv := clog n
-    let iv := clog count
-    let v := tv + iv
-    let hi : H := Ops.eq v (rv - v) (base >>> v) ⊠ Ops.eq (rv + v) (rv - v) (base >>> v)
-    mulz hi (innerPrefix 0 rv tv n ⊠ innerPrefix tv (rv + tv) iv count)
-
 /-! ## What the receiver checks of the words -/
 
 /-- `2 ^ 40`, the bound `WordRowsCWords.WordsOk` puts on every count and offset. -/
@@ -615,10 +578,6 @@ weights. -/
     if j == 0 then Ops.push t' (flatConst rv (6 + rv) c : H)
     else blockConst (H := H) t' pb rv (6 + rv) (j - 1) c
 
-/-- Push the row weight `WordSys.rowDot` at `τ_i` (coordinates `0 .. rv`) and `r_i` (`rv .. 2 rv`). -/
-@[specialize] def rowDotAt (t : T) (rv : UInt64) : T :=
-  walkAll H t fun t' j c => Ops.push t' (itemDot rv j c : H)
-
 end ops
 
 /-! ## The receiver
@@ -629,8 +588,9 @@ system in one segment, word `7`) run it in both modes. The header is the caller'
 the system's digest (or nothing, for a system the statement already binds), for the lanes their
 count, and the segment's index. That those absorbed bytes and the words evaluated here are one system is a
 precondition of the Rust caller, as for `WiringC.receive`; the words are `word_rows_lean::words_lin`
-of the system the digest names, split by `WordSystem::split_linear` (`WordRowsSplit.splitLin`,
-which loses no false row): the product rows' words, then, when there are any, the linear rows'.
+of the system the digest names, split by `WordSystem::split_linear` (`WordRowsSpec.WordSys.splitLin`,
+which loses no false row, `WordRowsSplit.split_false`): the product rows' words, then, when there are
+any, the linear rows'.
 
 With `n = 6 + rv` (`rv` the row variables, `wv` the word variables, `lv` the lane variables) and
 `N = n + lv`, it
@@ -948,10 +908,6 @@ it; the result is the last entry. -/
 /-- The constant offset for the evaluation `cx`. -/
 @[export wr_const] def constC (cx t rv : UInt64) : UInt64 :=
   constAt (H := Hd cx) (T := Tk cx) t rv
-
-/-- The row weight for the evaluation `cx`. -/
-@[export wr_row_dot] def rowDotC (cx t rv : UInt64) : UInt64 :=
-  rowDotAt (H := Hd cx) (T := Tk cx) t rv
 
 /-- The flat word coprocessor's receiver for the evaluation `cx` (`receive`): the token after
 it; the last entry is the segment's value. -/

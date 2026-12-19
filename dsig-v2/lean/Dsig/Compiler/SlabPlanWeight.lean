@@ -7,18 +7,19 @@ import Dsig.Tactics.StdAxioms
 
 A receiver of a proof named by its plan (`SlabPlan.plan_received`) computes the key's
 key-dependent values from the plan and hands them to the rest of the verification. For the
-key's word rows those values are the word coprocessors' three public weights at the proof's
-points (`Dsig.Verifier.WordRowsSpec`): the step weight `WordSys.weight`, the constant offset
-`WordSys.constSum` and the row weight `WordSys.rowDot` of the key's word system (`wordWiring`).
-These are the values the compiled receiver `Dsig.Verifier.WordRowsC.receive` (what `dsig-slab`
-runs for `WordAndCo`) is proved to compute at its model (`WordRowsCRun.receive_model`).
+key's word rows those values are the word coprocessors' public weights at the proof's points
+(`Dsig.Verifier.WordRowsSpec`): the step weight `WordSys.weight` and the constant offset
+`WordSys.constSum` of the product rows of the key's word system at the outer point `r`, and the
+same of its linear rows at their own point `τ` (`WordSys.splitLin`, `wordWiring`). These are the
+values the compiled receiver `Dsig.Verifier.WordRowsC.receive` (what `dsig-slab` runs for
+`WordAndCo`) is proved to compute at its model (`WordRowsCRun.receive_model`).
 
-* `closedAt`: the three values sub-cube by sub-cube in closed form
+* `closedAt`: a system's two values sub-cube by sub-cube in closed form
   (`Dsig.Verifier.WordRowsBlocks`): a flat row's terms one by one, and a uniform block's template
   once with one strided instance sum (`WiringSums.strideSum`) per affine code, whatever its
-  instance count. `wordEval` is `closedAt` after the receiver's checks of the points' lengths,
-  and `wordEval_eq` proves it equal to `wordWiring` (`WordSys.weight_eq_items`,
-  `constSum_eq_items`, `rowDot_eq_items`).
+  instance count. `wordEval` is `closedAt` of both parts after the receiver's checks of the
+  points' lengths, and `wordEval_eq` proves it equal to `wordWiring` (`WordSys.weight_eq_items`,
+  `constSum_eq_items`).
 * `planEval lib insts` is `wordEval` of `planKey lib insts`, and `plan_received_words` is
   `plan_received` with its hypothesis `hw` discharged by it, at the real word-row wiring.
 
@@ -52,54 +53,55 @@ section Values
 variable {F : Type} [LawfulCommRing F]
 
 /-- The points the word coprocessors' verifier reads the key at: the side weights, the outer
-point `r` (six bit coordinates, then the row), the inner point `ρ` (six bit coordinates, then the
-word) and the zero-check's row point `τ`. -/
+point `r` (six bit coordinates, then the product rows' row), the inner point `ρ` (six bit
+coordinates, then the word) and the linear rows' point `τ` (six bit coordinates, then their
+row). -/
 structure WPt (F : Type) where
   sides : List F
   r : List F
   ρ : List F
   τ : List F
 
-/-- The key's word-row values at a point: step weight, constant offset, row weight. -/
-def wordWiring (K : Key) (x : WPt F) : F × F × F :=
-  (K.base.wordSys.weight x.sides x.r x.ρ, K.base.wordSys.constSum x.sides x.r,
-    K.base.wordSys.rowDot x.τ (x.r.drop 6))
+/-- The key's word-row values at a point: the step weight and the constant offset of its product
+rows at `r` and of its linear rows at `τ` (`WordSys.splitLin`). -/
+def wordWiring (K : Key) (x : WPt F) : (F × F) × (F × F) :=
+  ((K.base.wordSys.splitLin.1.weight x.sides x.r x.ρ, K.base.wordSys.splitLin.1.constSum x.sides x.r),
+    (K.base.wordSys.splitLin.2.weight x.sides x.τ x.ρ, K.base.wordSys.splitLin.2.constSum x.sides x.τ))
 
-/-- The three values sub-cube by sub-cube in closed form. -/
-def closedAt (S : WordSys) (x : WPt F) : F × F × F :=
-  (sumList (S.placed.map (S.itemAt x.sides (x.r.take 6) (x.r.drop 6) (x.ρ.take 6) (x.ρ.drop 6))),
-    sumList (S.placed.map (S.itemConstAt x.sides (x.r.take 6) (x.r.drop 6))),
-    sumList (S.placed.map (S.itemDotAt x.τ (x.r.drop 6))))
+/-- A system's two values at the row point `r` sub-cube by sub-cube in closed form. -/
+def closedAt (S : WordSys) (sides r ρ : List F) : F × F :=
+  (sumList (S.placed.map (S.itemAt sides (r.take 6) (r.drop 6) (ρ.take 6) (ρ.drop 6))),
+    sumList (S.placed.map (S.itemConstAt sides (r.take 6) (r.drop 6))))
 
-/-- The receiver's evaluation of a key: the closed form, at points of the lengths the
-coprocessor draws (`6 + rowVars` and `rowVars`) and at most 64 row variables. -/
-def wordEval (K : Key) (x : WPt F) : Option (F × F × F) :=
-  if x.r.length = 6 + K.base.wordSys.rowVars ∧ x.τ.length = K.base.wordSys.rowVars ∧
-      K.base.wordSys.rowVars ≤ 64 then
-    some (closedAt K.base.wordSys x)
+/-- The receiver's evaluation of a key: the closed form of both parts, at points of the lengths
+the coprocessor draws (`6 + rowVars` of each part) and at most 64 row variables. -/
+def wordEval (K : Key) (x : WPt F) : Option ((F × F) × (F × F)) :=
+  if x.r.length = 6 + K.base.wordSys.splitLin.1.rowVars ∧ x.τ.length = 6 + K.base.wordSys.splitLin.2.rowVars ∧
+      K.base.wordSys.splitLin.1.rowVars ≤ 64 ∧ K.base.wordSys.splitLin.2.rowVars ≤ 64 then
+    some (closedAt K.base.wordSys.splitLin.1 x.sides x.r x.ρ, closedAt K.base.wordSys.splitLin.2 x.sides x.τ x.ρ)
   else none
 
 /-- **The closed form is the key's word-row values**, for every key and every point the
 evaluation accepts. Who discharges `h2`: the field (characteristic two). -/
-theorem wordEval_eq (h2 : Char2 F) (K : Key) (x : WPt F) (v : F × F × F)
+theorem wordEval_eq (h2 : Char2 F) (K : Key) (x : WPt F) (v : (F × F) × (F × F))
     (h : wordEval K x = some v) : wordWiring K x = v := by
   unfold wordEval at h
   split at h
   · next hc =>
-    obtain ⟨hr, hτ, h64⟩ := hc
+    obtain ⟨hr, hτ, h64, h64L⟩ := hc
     cases h
     simp only [wordWiring, closedAt, Prod.mk.injEq]
-    exact ⟨WordSys.weight_eq_items _ _ _ _ hr, WordSys.constSum_eq_items h2 _ _ _ hr h64,
-      WordSys.rowDot_eq_items _ _ _ hτ (by rw [List.length_drop]; omega)⟩
+    exact ⟨⟨WordSys.weight_eq_items _ _ _ _ hr, WordSys.constSum_eq_items h2 _ _ _ hr h64⟩,
+      ⟨WordSys.weight_eq_items _ _ _ _ hτ, WordSys.constSum_eq_items h2 _ _ _ hτ h64L⟩⟩
   · cases h
 
 /-- The receiver's evaluation of a plan's key: from the library and the instances. -/
 def planEval {T : Type} (lib : T → Option Tmpl) (insts : List (Inst T)) (x : WPt F)
-    (lay : Layout := .exact) : Option (F × F × F) :=
+    (lay : Layout := .exact) : Option ((F × F) × (F × F)) :=
   (planKey lib insts lay).bind fun K => wordEval K x
 
 theorem planEval_hw (h2 : Char2 F) {T : Type} {lay : Layout} (lib : T → Option Tmpl)
-    (insts : List (Inst T)) (x : WPt F) (v : F × F × F) (h : planEval lib insts x lay = some v) :
+    (insts : List (Inst T)) (x : WPt F) (v : (F × F) × (F × F)) (h : planEval lib insts x lay = some v) :
     ∃ K, planKey lib insts lay = some K ∧ wordWiring K x = v := by
   unfold planEval at h
   obtain ⟨K, hK, hv⟩ := Option.bind_eq_some_iff.1 h
@@ -116,9 +118,9 @@ theorem plan_received_words (h2 : Char2 F) {State : Type} {Leads : State → Sta
     {tier : Tier Leads I T (libRel R lib)} {lay : Layout}
     (refl : ∀ s, Leads s s) (trans : ∀ s₁ s₂ s₃, Leads s₁ s₂ → Leads s₂ s₃ → Leads s₁ s₃)
     {Proof : Type} {Bad : Prop} {point : List Word → Proof → WPt F}
-    {check : List Word → Proof → F × F × F → Prop}
+    {check : List Word → Proof → (F × F) × (F × F) → Prop}
     (sound : ∀ K pub π, check pub π (wordWiring K (point pub π)) → Bad ∨ K.proves R pub)
-    {c : I.A × List tier.Region} {pub : List Word} {π : Proof} {v : F × F × F}
+    {c : I.A × List tier.Region} {pub : List Word} {π : Proof} {v : (F × F) × (F × F)}
     (hval : ((tier.expand c.1 0 c.2).bind fun r => planEval lib r.2 (point pub π) lay) = some v)
     (hcheck : check pub π v) :
     Bad ∨ ∀ s, (∀ W, I.Desc c.1 W s) →
@@ -220,6 +222,52 @@ theorem placed_sum (S : WordSys) (a : Nat) (h : Block → Nat) (ha : S.flat = []
       Option.getD_some]
     dsimp only
     split <;> simp [kindCost, List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hi']
+
+/-- The terms of a list of flat rows. -/
+def flatTerms (rs : List Row) : Nat := (rs.map rowN).sum
+
+theorem evalTerms_eq (S : WordSys) :
+    S.evalTerms = flatTerms S.flat +
+      (S.blocks.map fun B => if B.count = 0 ∨ B.rows = [] then 0 else blockTerms B).sum := by
+  unfold WordSys.evalTerms kindTerms
+  exact placed_sum S _ blockTerms (fun h => by simp [h])
+
+theorem evalSums_eq (S : WordSys) :
+    S.evalSums = (S.blocks.map fun B => if B.count = 0 ∨ B.rows = [] then 0 else blockSums B).sum := by
+  unfold WordSys.evalSums kindSums
+  rw [placed_sum S 0 blockSums (fun _ => rfl), Nat.zero_add]
+
+theorem flatTerms_split : ∀ rs : List Row,
+    flatTerms (rs.filter fun R => !R.linear) + flatTerms ((rs.filter Row.linear).map fun R => ⟨{}, {}, R.c⟩) ≤
+      flatTerms rs
+  | [] => by simp [flatTerms]
+  | R :: rs => by
+    have ih := flatTerms_split rs
+    unfold flatTerms at ih ⊢
+    by_cases h : R.linear = true
+    · simp only [List.filter_cons, h, Bool.not_true, Bool.false_eq_true, ↓reduceIte, List.map_cons, List.sum_cons]
+      simp only [rowN] at ih ⊢
+      simp only [List.length_nil]
+      omega
+    · have h' : R.linear = false := by simpa using h
+      simp only [List.filter_cons, h', Bool.not_false, Bool.false_eq_true, ↓reduceIte, List.map_cons,
+        List.sum_cons]
+      omega
+
+/-- **The receiver reads no more terms of the split system than of the system**, and exactly its
+strided instance sums: the linear rows keep only their `C` sides, and the blocks stay with the
+product rows. So `planKey_evalCount` bounds what the receiver evaluates of a plan's key. -/
+theorem splitLin_evalTerms (S : WordSys) :
+    S.splitLin.1.evalTerms + S.splitLin.2.evalTerms ≤ S.evalTerms := by
+  rw [evalTerms_eq, evalTerms_eq, evalTerms_eq S]
+  have := flatTerms_split S.flat
+  simp only [WordSys.splitLin, List.map_nil, List.sum_nil, Nat.add_zero] at this ⊢
+  omega
+
+theorem splitLin_evalSums (S : WordSys) :
+    S.splitLin.1.evalSums + S.splitLin.2.evalSums = S.evalSums := by
+  rw [evalSums_eq, evalSums_eq, evalSums_eq S]
+  simp [WordSys.splitLin]
 
 /-! ### The plan key's count -/
 
@@ -504,5 +552,6 @@ end Example
 end Dsig.Compiler.SlabPlanWeight
 
 #assert_std_axioms Dsig.Compiler.SlabPlanWeight.wordEval_eq Dsig.Compiler.SlabPlanWeight.planEval_hw
+  Dsig.Compiler.SlabPlanWeight.splitLin_evalTerms Dsig.Compiler.SlabPlanWeight.splitLin_evalSums
   Dsig.Compiler.SlabPlanWeight.plan_received_words Dsig.Compiler.SlabPlanWeight.placed_sum
   Dsig.Compiler.SlabPlanWeight.planKey_evalCount

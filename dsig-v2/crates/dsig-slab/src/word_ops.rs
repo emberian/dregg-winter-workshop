@@ -544,7 +544,7 @@ pub enum WordBlockRef {
 /// Inside [`WordAndZkCo`] / [`WordAndCo`], each non-empty block occupies a disjoint power-of-two
 /// aligned sub-cube `[row_base, row_base + 2^(tpl_vars + inst_vars))` where instance `r`, template
 /// row `t` sits at `row_base | (r << tpl_vars) | t`. That rank-1 separation lets the verifier
-/// evaluate `i_dot`, `const_sum`, and `eval_step_weight` over the compact template in time
+/// evaluate `const_sum` and `eval_step_weight` over the compact template in time
 /// sublinear in `count`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UniformWordBlock {
@@ -2262,7 +2262,7 @@ struct RowLayout {
 
 impl RowLayout {
     // A template and its instance axis both have independent padding.
-    // Use the same placement for the lane values and the active-row weight.
+    // Use the same placement for the lane values and the weights.
     fn visit_active(&self, sys: &WordSystem, mut emit: impl FnMut(usize, Option<(&UniformWordBlock, usize, usize)>)) {
         for bp in &self.blocks {
             let blk = &sys.blocks[bp.block_idx];
@@ -2396,26 +2396,23 @@ fn const_bit_sum(c: u64, eq_r_j: &[BinExt]) -> BinExt {
     acc
 }
 
-/// The word rows' public values by their definitions (the tests' reference): the row weight
-/// `sum_{active row i} eq(tau_i, i) eq(r_i, i)`, the constant offset and the step weight at the
-/// side weights `sides`, each a sum over every row [`RowLayout`] places, block instances expanded.
+/// The word rows' public values by their definitions (the tests' reference): the constant offset
+/// and the step weight at the side weights `sides`, each a sum over every row [`RowLayout`]
+/// places, block instances expanded.
 #[cfg(test)]
 pub(crate) fn brute_word_weights(
     sys: &WordSystem,
-    tau_i: &[BinExt],
     r_i: &[BinExt],
     r_j: &[BinExt],
     rho_j: &[BinExt],
     rho_w: &[BinExt],
     sides: [BinExt; 3],
-) -> (BinExt, BinExt, BinExt) {
-    let eq_tau_i = eq_table(tau_i);
+) -> (BinExt, BinExt) {
     let eq_r_i = eq_table(r_i);
     let eq_r_j = eq_table(r_j);
     let eq_rho_j = eq_table(rho_j);
     let eq_rho_w = eq_table(rho_w);
     let row_layout = RowLayout::from_system(sys);
-    let mut i_dot = BinExt::ZERO;
     let mut konst = BinExt::ZERO;
     let mut weight = BinExt::ZERO;
     let mut cache = ShiftBilinearCache::new(&eq_r_j, &eq_rho_j);
@@ -2425,7 +2422,6 @@ pub(crate) fn brute_word_weights(
             let idx_val = (blk.idx_base as u64).wrapping_add(r as u64);
             for t in 0..blk.template_rows() {
                 let row = bp.row_base | (r << bp.tpl_vars) | t;
-                i_dot ^= eq_tau_i[row] * eq_r_i[row];
                 for (side, &s) in sides.iter().enumerate() {
                     let coeff = s * eq_r_i[row];
                     let mut c_side = blk.consts[t][side];
@@ -2444,7 +2440,6 @@ pub(crate) fn brute_word_weights(
     }
     for i in 0..sys.consts.len() {
         let row = row_layout.flat_base | i;
-        i_dot ^= eq_tau_i[row] * eq_r_i[row];
         for (side, &s) in sides.iter().enumerate() {
             let coeff = s * eq_r_i[row];
             konst ^= coeff * const_bit_sum(sys.consts[i][side], &eq_r_j);
@@ -2453,7 +2448,7 @@ pub(crate) fn brute_word_weights(
             }
         }
     }
-    (i_dot, konst, weight)
+    (konst, weight)
 }
 
 /// Accumulate single-lane bit-shift transpose weights `W_step(j, w)` (length `64 * 2^word_vars`)
@@ -7158,7 +7153,7 @@ mod tests {
         };
 
         // 1. Full UniformWordBlock (odd, even, power-of-2, zero strides + Index ref + flat rows):
-        //    the compiled row weight, constant offset and step weight against explicit
+        //    the compiled constant offset and step weight against explicit
         //    brute-force summation over the exact placed row hypercube.
         let count_a = 252usize;
         let count_b = 128usize;
@@ -7226,7 +7221,6 @@ mod tests {
 
         let rv = sys.row_vars();
         let wv = sys.word_vars();
-        let tau_i = rand_vec(&mut rng, rv);
         let r_i = rand_vec(&mut rng, rv);
         let r_j = rand_vec(&mut rng, BIT_VARS);
         let rho_j = rand_vec(&mut rng, BIT_VARS);
@@ -7236,9 +7230,8 @@ mod tests {
         let g2 = gamma * gamma;
 
         let sides = [scale_data, scale_data * gamma, scale_data * g2];
-        let (brute_i_dot, brute_const, brute_weight) = brute_word_weights(&sys, &tau_i, &r_i, &r_j, &rho_j, &rho_w, sides);
+        let (brute_const, brute_weight) = brute_word_weights(&sys, &r_i, &r_j, &rho_j, &rho_w, sides);
         let mut ev = WordRowsEval::new(&sys).expect("placed");
-        assert_eq!(ev.row_dot(&tau_i, &r_i), Some(brute_i_dot));
         assert_eq!(ev.const_sum(&r_j, &r_i, sides), Some(brute_const));
         assert_eq!(ev.step_weight(&r_j, &r_i, &rho_j, &rho_w, sides), Some(brute_weight));
 

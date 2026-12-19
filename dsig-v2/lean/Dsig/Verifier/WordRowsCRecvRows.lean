@@ -6,8 +6,8 @@ import Dsig.Verifier.WordRowsCRows
 `receiveRows w inp maxT n0` are the rows (`Dsig.Sheetpan.TraceRows.rowsOf`) of
 `WordRowsCRecvRecord.recordReceive`, the word coprocessors' whole verifier `WordRowsC.receive`
 recorded, and `receiveChecks` its check rows. `receiveRows_ok`: on any table on which both hold,
-the model run at the environment the slots hold accepts, so (`WordRowsCRun`) the outer and inner
-rounds end at the step weight's and the row weight's claims. The model is over a field: `F` a
+the model run at the environment the slots hold accepts, so (`WordRowsCRun`) the outer rounds end
+at `(A B + C) · eq(τ, r)` and the inner rounds at the step weights' claim. The model is over a field: `F` a
 `Lean.Grind.Field`, read as `lawfulField F` (whose ring is `TraceRows.lawful F`, the rows' own).
 
 Cost (`#guard` below) on `WordRowsSpec`'s `tiny` (4 row variables, 4 word variables), its words

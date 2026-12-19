@@ -458,7 +458,7 @@
       "leaves_to_rust": [
         {
           "source": "dsig-v2/lean/Dsig/Verifier/WordRowsC.lean",
-          "text": "The header is the caller's: it absorbs the system's digest (or nothing, for a system the statement already binds), for the lanes their count, and the segment's index. That those absorbed bytes and the words evaluated here are one system is a precondition of the Rust caller, as for `WiringC.receive`; the words are `word_rows_lean::words_lin` of the system the digest names, split by `WordSystem::split_linear` (`WordRowsSplit.splitLin`, which loses no false row): the product rows' words, then, when there are any, the linear rows'."
+          "text": "The header is the caller's: it absorbs the system's digest (or nothing, for a system the statement already binds), for the lanes their count, and the segment's index. That those absorbed bytes and the words evaluated here are one system is a precondition of the Rust caller, as for `WiringC.receive`; the words are `word_rows_lean::words_lin` of the system the digest names, split by `WordSystem::split_linear` (`WordRowsSpec.WordSys.splitLin`, which loses no false row, `WordRowsSplit.split_false`): the product rows' words, then, when there are any, the linear rows'."
         }
       ],
       "ops": [

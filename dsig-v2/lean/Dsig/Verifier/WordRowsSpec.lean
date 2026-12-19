@@ -38,8 +38,6 @@ This module states both as sums over a list of entries that is a function of the
 * `weightOf es sides r ρ = Σ_{e ∈ es} s_{e.side} · eq(r_i, e.row) · eq(ρ_w, e.word) ·
   kernel e.op r_j ρ_j`, and `constOf cs sides r = Σ_{c ∈ cs} s_{c.side} · eq(r_i, c.row) ·
   opBits c.op c.value r_j`.
-* `WordSys.rowDot τ_i r_i = Σ_{p ∈ WordSys.rows} eq(τ_i, p) · eq(r_i, p)` over the positions of
-  the active rows (`eval_i_dot`, the outer zero-check's row weight).
 
 The theorems, in characteristic two, for every list of entries whose rows are below `2^m` and
 words below `2^n`, at points of `6 + m` and `6 + n` coordinates:
@@ -104,6 +102,21 @@ structure WordSys where
   flat : List Row := []
   blocks : List Block := []
   deriving DecidableEq, Repr, Inhabited
+
+/-! ## The linear rows split out (`WordSystem::split_linear`) -/
+
+/-- A side with no terms and constant zero. -/
+def Side.isZero (s : Side) : Bool := s.const == 0 && s.terms.isEmpty
+
+/-- A row a product does not constrain: its `A` or `B` side is zero, so it says `C = 0`. -/
+def Row.linear (R : Row) : Bool := Side.isZero R.a || Side.isZero R.b
+
+/-- `WordSystem::split_linear`: the product rows (the flat rows that are not linear, and every
+block) and the linear rows, each kept as its `C` side, both over the system's words and in its
+order. -/
+def WordSys.splitLin (S : WordSys) : WordSys × WordSys :=
+  ({ S with flat := S.flat.filter fun R => !R.linear },
+    ⟨S.wordCount, (S.flat.filter Row.linear).map fun R => ⟨{}, {}, R.c⟩, []⟩)
 
 /-! ## A circuit's word system (`LoadedSlabCircuit`) -/
 
@@ -337,10 +350,6 @@ def WordSys.weight (S : WordSys) (sides r ρ : List F) : F := weightOf S.entries
 
 /-- `compute_const_sum_sides` of a word system. -/
 def WordSys.constSum (S : WordSys) (sides r : List F) : F := constOf S.consts sides r
-
-/-- `eval_i_dot`, the outer zero-check's row weight: `Σ_{active row i} eq(τ_i, i) · eq(r_i, i)`. -/
-def WordSys.rowDot (S : WordSys) (τI rI : List F) : F :=
-  sumList (S.rows.map fun p => mul (eqVec τI p) (eqVec rI p))
 
 /-! ### The sparse tables -/
 

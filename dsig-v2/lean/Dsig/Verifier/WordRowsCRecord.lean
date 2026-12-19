@@ -11,8 +11,7 @@ system each is a straight-line program in the operations. This module records th
 
 * `Hom φ ψ`: a map of handles and scratch tokens that commutes with every operation of
   `WordRowsC.Ops` (`strideSum` included) and reads the same words. Each definition of `WordRowsC`
-  is carried through it (`*_hom`), up to `weightAt_hom`, `constAt_hom`, `rowDotAt_hom` and
-  `rowVarsOf_hom`.
+  is carried through it (`*_hom`), up to `weightAt_hom`, `constAt_hom` and `rowVarsOf_hom`.
 * `instTree w`: the recording instance over the words `w` on `WiringCRecord.TreeOf w`: handles
   are operation trees, `isZero` is `false`, `eq` reads record as products of coordinates, and
   `strideSum` is the compiled `WiringC.strideSum` at the wiring's recording instance
@@ -21,12 +20,11 @@ system each is a straight-line program in the operations. This module records th
 * `evalHom`: tree evaluation at a point is a `Hom` to `WordRowsCSound.instModel` at that point
   with the zero test `false` and the compiled strided sum (`WordRowsCSound.Env.plain`); its
   `strideSum` field is `WiringCRecord.strideSum_hom` of the wiring's `evalHom`.
-* `recordWeight w rv wv`, `recordConst w rv`, `recordRowDot w rv`: the programs,
-  `Trace.linearize` of the pushed result.
-* `recordWeight_eval`, `recordConst_eval`, `recordRowDot_eval`: **for every point**, replaying the program gives the
+* `recordWeight w rv wv`, `recordConst w rv`: the programs, `Trace.linearize` of the pushed result.
+* `recordWeight_eval`, `recordConst_eval`: **for every point**, replaying the program gives the
   value the compiled definition pushes at the model instance (`WordRowsCSound.instModel`) at that
-  point. That value is the specification's (`WordSys.weight`, `constSum`, `rowDot`) by the word-row
-  module's own top theorem, which composes here once it is proved. No hypothesis: the recording
+  point. That value is the specification's (`WordSys.weight`, `constSum`) by
+  `WordRowsCEvalW.weightAt_eq` and `WordRowsCEvalC.constAt_eq`. No hypothesis: the recording
   reads the words as the code does, whatever they are. -/
 
 namespace Dsig.Verifier.WordRowsCRecord
@@ -355,27 +353,6 @@ theorem blockConst_hom (t : T₁) (pb rv sb b base : UInt64) :
     eqPrefix_hom hφ, indexAuto_hom hφ, hl, hφ.len]
   simp only [← hφ.isZero, hφ.eq]
 
-/-! ## The row weight -/
-
-theorem innerRun_hom (ab bb n count k : UInt64) (s f : H₁) :
-    φ (innerRun ab bb n count k s f) = innerRun ab bb n count k (φ s) (φ f) := by
-  conv => lhs; rw [innerRun]
-  conv => rhs; rw [innerRun]
-  by_cases h : k < n
-  · simp only [h, ↓reduceDIte, innerRun_hom ab bb n count (k + 1), apply_ite φ, hφ.add, hφ.mul, hφ.coord,
-      one_hom hφ]
-  · simp only [h, ↓reduceDIte, apply_ite φ]
-termination_by (n - k).toNat
-decreasing_by exact sub_succ_lt h
-
-theorem innerPrefix_hom (ab bb n count : UInt64) :
-    φ (innerPrefix (H := H₁) ab bb n count) = innerPrefix (H := H₂) ab bb n count := by
-  unfold innerPrefix; rw [innerRun_hom hφ, zero_hom hφ, one_hom hφ]
-
-theorem itemDot_hom (rv j base : UInt64) : φ (itemDot (H := H₁) rv j base) = itemDot (H := H₂) rv j base := by
-  unfold itemDot
-  simp only [apply_ite φ, rd_hom hφ, mulz_hom hφ, hφ.mul, hφ.eq, innerPrefix_hom hφ]
-
 /-! ## The walk -/
 
 theorem walk_hom (nI : UInt64) (item : T₁ → UInt64 → UInt64 → T₁) (item' : T₂ → UInt64 → UInt64 → T₂)
@@ -429,13 +406,6 @@ theorem constAt_hom (t : T₁) (rv : UInt64) :
     (fun t' j c => by simp only [apply_ite ψ, hφ.push, flatConst_hom hφ, blockConst_hom hφ]),
     profiles_hom hφ]
 
-/-- **The row weight is straight-line in the operations.** -/
-theorem rowDotAt_hom (t : T₁) (rv : UInt64) :
-    ψ (rowDotAt (H := H₁) t rv) = rowDotAt (H := H₂) (ψ t) rv := by
-  unfold rowDotAt
-  rw [walkAll_hom hφ _ _ (fun t' j c => Ops.push t' (itemDot (H := H₂) rv j c))
-    (fun t' j c => by rw [hφ.push, itemDot_hom hφ])]
-
 end hom
 
 /-! ## The recording instance -/
@@ -467,11 +437,6 @@ def recordWeight (w : UInt64 → UInt64) (rv wv : UInt64) : Array Step × Nat :=
 def recordConst (w : UInt64 → UInt64) (rv : UInt64) : Array Step × Nat :=
   linearize [] (top (H := TreeOf w) (constAt (H := TreeOf w) #[] rv))
 
-/-- The program of the row weight (`τ_i` the `rv` coordinates from `0`, `r_i` the `rv` from
-    `rv`). -/
-def recordRowDot (w : UInt64 → UInt64) (rv : UInt64) : Array Step × Nat :=
-  linearize [] (top (H := TreeOf w) (rowDotAt (H := TreeOf w) #[] rv))
-
 variable {F : Type} [LawfulCommRing F]
 
 /-- The step weight `WordRowsC.weightAt` pushes at the model instance at the point `x`
@@ -482,10 +447,6 @@ noncomputable def weightVal (x : List F) (w : UInt64 → UInt64) (rv wv : UInt64
 /-- The constant offset `WordRowsC.constAt` pushes at the model instance at `x`. -/
 noncomputable def constVal (x : List F) (w : UInt64 → UInt64) (rv : UInt64) : F :=
   top (H := WordRowsCSound.Model (WordRowsCSound.Env.plain (envAt x w))) (constAt (H := WordRowsCSound.Model (WordRowsCSound.Env.plain (envAt x w))) [] rv)
-
-/-- The row weight `WordRowsC.rowDotAt` pushes at the model instance at `x`. -/
-noncomputable def rowDotVal (x : List F) (w : UInt64 → UInt64) (rv : UInt64) : F :=
-  top (H := WordRowsCSound.Model (WordRowsCSound.Env.plain (envAt x w))) (rowDotAt (H := WordRowsCSound.Model (WordRowsCSound.Env.plain (envAt x w))) [] rv)
 
 /-- **Tree evaluation at a point is a map of instances.** -/
 theorem evalHom {I : Interp F} {x : List F} (hI : AtPoint I x) (w : UInt64 → UInt64) :
@@ -530,36 +491,6 @@ theorem recordConst_eval {I : Interp F} {x : List F} (hI : AtPoint I x) (w : UIn
   simp only [List.map_nil] at e
   exact (linearize_getD I _ _).trans ((top_hom hH _).trans (congrArg _ e))
 
-/-- **The recorded row weight is the compiled definition's value at every point.** -/
-theorem recordRowDot_eval {I : Interp F} {x : List F} (hI : AtPoint I x) (w : UInt64 → UInt64) (rv : UInt64) :
-    (replay I (recordRowDot w rv).1).getD (recordRowDot w rv).2 CommRingOps.zero = rowDotVal x w rv := by
-  have hH := evalHom hI w
-  have e := rowDotAt_hom hH #[] rv
-  simp only [List.map_nil] at e
-  exact (linearize_getD I _ _).trans ((top_hom hH _).trans (congrArg _ e))
-
-/-- **The recorded row weight is `WordSys.rowDot`.** For words the receiver accepts (`WordsOk`,
-    the compiled `wordsOk`; row variables below 64, `WordRowsEval::new`'s check) and every point
-    `x = τ_i ++ r_i` with both halves of the row variables' length, replaying the program
-    recorded at the statement's own row variables gives `(decode w).rowDot τ_i r_i`
-    (`WordRowsCEval.rowDotAt_eq` carried through `recordRowDot_eval`). Hypotheses: `hw`, `hrv`
-    (the receiver's checks on the words), `hp` (the caller's point), `AtPoint I x`. -/
-theorem recordRowDot_spec {I : Interp F} {x : List F} (hI : AtPoint I x) (w : UInt64 → UInt64)
-    (hw : WordRowsCWords.WordsOk w) (hrv : (rowVarsOf (TreeOf w)).toNat < 64) (τI rI : List F)
-    (hp : x = τI ++ rI ∧ τI.length = (WordRowsCWords.decode w).rowVars ∧
-      rI.length = (WordRowsCWords.decode w).rowVars) :
-    (replay I (recordRowDot w (rowVarsOf (TreeOf w))).1).getD (recordRowDot w (rowVarsOf (TreeOf w))).2
-        CommRingOps.zero = (WordRowsCWords.decode w).rowDot τI rI := by
-  have hH := evalHom hI w
-  have hr := rowVarsOf_hom hH
-  rw [recordRowDot_eval hI w, rowDotVal, hr]
-  rw [hr] at hrv
-  obtain ⟨tl, e1, -, e2⟩ := WordRowsCEval.rowDotAt_eq (env := WordRowsCSound.Env.plain (envAt x w)) hw hrv τI rI hp [] (by simp)
-  rw [e1]
-  simp only [List.nil_append] at e2 ⊢
-  exact e2
-
-#assert_std_axioms weightAt_hom constAt_hom rowDotAt_hom rowVarsOf_hom recordWeight_eval recordConst_eval
-  recordRowDot_eval recordRowDot_spec
+#assert_std_axioms weightAt_hom constAt_hom rowVarsOf_hom recordWeight_eval recordConst_eval
 
 end Dsig.Verifier.WordRowsCRecord
