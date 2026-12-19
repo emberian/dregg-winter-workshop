@@ -9,7 +9,7 @@
 //! round by round; the width is `0` exactly when there are no rounds.
 
 use crate::merkle::{BIN_DIGEST_BYTES, BinDigest, DigestWidth};
-use crate::{BIN_EXT_BYTES, BinExt, ChallengeField, GF2_64};
+use crate::{BinExt, ChallengeField, GF2_64};
 
 /// The bytes of a count or a length.
 pub const COUNT_BYTES: usize = 8;
@@ -77,7 +77,7 @@ impl Writer {
     }
 
     /// Panics on rounds of unequal width, which no prover in the tree emits.
-    pub fn rounds(&mut self, rounds: &[Vec<BinExt>]) {
+    pub fn rounds<E: ChallengeField>(&mut self, rounds: &[Vec<E>]) {
         let width = rounds.first().map_or(0, Vec::len);
         assert!(rounds.iter().all(|r| r.len() == width), "sumcheck rounds of one width");
         self.count(rounds.len());
@@ -201,11 +201,17 @@ impl<'a> Reader<'a> {
     }
 
     pub fn rounds(&mut self) -> Option<Vec<Vec<BinExt>>> {
+        self.field_rounds()
+    }
+
+    /// Sum-check rounds over the challenge field `E`: the count, the width, then the elements;
+    /// refused before reading when fewer bytes are left.
+    pub fn field_rounds<E: ChallengeField>(&mut self) -> Option<Vec<Vec<E>>> {
         let (count, width) = (self.count()?, self.count()?);
-        if (count == 0) != (width == 0) || self.0.len() < count.checked_mul(width)?.checked_mul(BIN_EXT_BYTES)? {
+        if (count == 0) != (width == 0) || self.0.len() < count.checked_mul(width)?.checked_mul(E::BYTES)? {
             return None;
         }
-        (0..count).map(|_| self.exts(width)).collect()
+        (0..count).map(|_| self.fields(width)).collect()
     }
 
     /// A flag word; a word of 256 or more is refused.
@@ -252,6 +258,7 @@ impl<'a> Reader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::BIN_EXT_BYTES;
 
     #[test]
     fn every_read_inverts_its_write_and_refuses_short_or_long_input() {
