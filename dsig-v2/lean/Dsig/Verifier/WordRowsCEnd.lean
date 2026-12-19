@@ -380,10 +380,11 @@ variable {F : Type} [LawfulField F] [DecidableEq F]
 
 /-- **Soundness of `wr_receive`, with Rust's operations trusted in the named sense `OpsSound`.**
 `WordRowsCRunSound.receive_sound_lanes`' statement with acceptance "Rust's evaluation did not
-fail": for every family of evaluations, one per challenge tuple `ch ∈ S^(2N + 1 + 6 + wv)`, each
-satisfying `OpsSound` against the model with the challenges `ch`, the tuples on which the
+fail": for every family of evaluations, one per challenge tuple `ch ∈ S^(2N + nLin + 1 + 6 + wv)`,
+each satisfying `OpsSound` against the model with the challenges `ch`, the tuples on which the
 evaluation did not fail and the returned claim `v = m~(ρ ‖ r_l)` is true are at most
-`(N + 3N + 2 + 2(6 + wv)) |S|^(2N + 1 + 6 + wv) / |S|`, when a lane of `m` has a false active row.
+`(N + 3N + lv + nLin + 5 + 2(6 + wv)) |S|^(2N + nLin + 1 + 6 + wv) / |S|`, when a lane of `m` has a
+false active product row or a linear row with a nonzero side.
 
 Hypotheses and who discharges them: `h2` (the field; `receive_sound_field`); `hnd` (the node
 Rust serves for `2` is neither `0` nor `1`; `Call.node` ties `env.nd` to it); `hS` (the challenge
@@ -391,20 +392,24 @@ set); `hfalse` (the false statement); `hrun` (`OpsSound`, the Rust arena). The r
 first check `recvOk` is not assumed. -/
 theorem receive_sound_ops (h2 : Char2 F) (env : Env F)
     (hnd : env.nd 2 ≠ zero ∧ env.nd 2 ≠ one) (S : List F) (hS : S.Nodup) (m : Nat → F)
-    (hfalse : ∃ l, l < 2 ^ lanes env ∧ ∃ p ∈ (decode env.w).rows, ∃ b, b < 64 ∧
-      gateAt (decode env.w) (fun x => m (x + 2 ^ nIn env * l)) (64 * p + b) ≠ zero)
+    (hfalse : (∃ l, l < 2 ^ lanes env ∧ ∃ p ∈ (decode env.w).rows, ∃ b, b < 64 ∧
+        gateAt (decode env.w) (WordRowsCRunSound.lane m (nIn env) l) (64 * p + b) ≠ zero) ∨
+      (∃ l, l < 2 ^ lanes env ∧ ∃ y, y < 2 ^ WordRowsCRun.nLin env ∧ ∃ s, s < 3 ∧
+        WordRowsCRunSound.sideVal (WordRowsCRunSound.linSys env) (WordRowsCRunSound.lane m (nIn env) l) s y ≠ zero))
     (cx : List F → UInt64) (A : List F → Arena F) (hrun : ∀ ch, OpsSound (cx ch) (withCh env ch) (A ch)) :
-    ((tuples S (2 * nAll env + 1 + nIn env)).filter fun ch =>
+    ((tuples S (2 * nAll env + WordRowsCRun.nLin env + 1 + nIn env)).filter fun ch =>
         (A ch).ok &&
         decide (val (withCh env ch) =
-          mle m (WordRowsCRun.seg ch (2 * nAll env + 1) (nIn env) ++ WordRowsCRun.seg ch (nAll env + nOut env) (lanes env)))).length
+          mle m (WordRowsCRun.seg ch (2 * nAll env + WordRowsCRun.nLin env + 1) (nIn env) ++
+            WordRowsCRun.seg ch (nAll env + nOut env) (lanes env)))).length
       * S.length
-    ≤ (nAll env + 3 * nAll env + 2 + 2 * nIn env) * S.length ^ (2 * nAll env + 1 + nIn env) := by
+    ≤ (nAll env + 3 * nAll env + lanes env + WordRowsCRun.nLin env + 5 + 2 * nIn env) *
+        S.length ^ (2 * nAll env + WordRowsCRun.nLin env + 1 + nIn env) := by
   by_cases hrecv : recvOk (Model env) = true
   · refine Nat.le_trans (Nat.mul_le_mul_right _ (WiringCRunSound.filter_len_mono _ _ _ ?_))
       (WordRowsCRunSound.receive_sound_lanes h2 env hrecv hnd S hS m hfalse)
     intro ch _ hr
-    simp only [Bool.and_eq_true, decide_eq_true_eq] at hr ⊢
+    simp only [WordRowsCRunSound.accTrue, Bool.and_eq_true, decide_eq_true_eq] at hr ⊢
     exact ⟨(accepts (cx ch) (withCh env ch) (A ch) (hrun ch) hr.1).1, hr.2⟩
   · have hnil : ∀ ch, (A ch).ok = false := by
       intro ch
@@ -430,16 +435,20 @@ node (`hnd`), the challenge set (`hS`), the false statement (`hfalse`), and `Ops
 evaluation (`hrun`). -/
 theorem receive_sound_field (F : ChallengeField) (env : Env F.E)
     (hnd : env.nd 2 ≠ zero ∧ env.nd 2 ≠ one) (S : List F.E) (hS : S.Nodup) (m : Nat → F.E)
-    (hfalse : ∃ l, l < 2 ^ lanes env ∧ ∃ p ∈ (decode env.w).rows, ∃ b, b < 64 ∧
-      gateAt (decode env.w) (fun x => m (x + 2 ^ nIn env * l)) (64 * p + b) ≠ zero)
+    (hfalse : (∃ l, l < 2 ^ lanes env ∧ ∃ p ∈ (decode env.w).rows, ∃ b, b < 64 ∧
+        gateAt (decode env.w) (WordRowsCRunSound.lane m (nIn env) l) (64 * p + b) ≠ zero) ∨
+      (∃ l, l < 2 ^ lanes env ∧ ∃ y, y < 2 ^ WordRowsCRun.nLin env ∧ ∃ s, s < 3 ∧
+        WordRowsCRunSound.sideVal (WordRowsCRunSound.linSys env) (WordRowsCRunSound.lane m (nIn env) l) s y ≠ zero))
     (cx : List F.E → UInt64) (A : List F.E → Arena F.E)
     (hrun : ∀ ch, OpsSound (cx ch) (withCh env ch) (A ch)) :
-    ((tuples S (2 * nAll env + 1 + nIn env)).filter fun ch =>
+    ((tuples S (2 * nAll env + WordRowsCRun.nLin env + 1 + nIn env)).filter fun ch =>
         (A ch).ok &&
         decide (val (withCh env ch) =
-          mle m (WordRowsCRun.seg ch (2 * nAll env + 1) (nIn env) ++ WordRowsCRun.seg ch (nAll env + nOut env) (lanes env)))).length
+          mle m (WordRowsCRun.seg ch (2 * nAll env + WordRowsCRun.nLin env + 1) (nIn env) ++
+            WordRowsCRun.seg ch (nAll env + nOut env) (lanes env)))).length
       * S.length
-    ≤ (nAll env + 3 * nAll env + 2 + 2 * nIn env) * S.length ^ (2 * nAll env + 1 + nIn env) :=
+    ≤ (nAll env + 3 * nAll env + lanes env + WordRowsCRun.nLin env + 5 + 2 * nIn env) *
+        S.length ^ (2 * nAll env + WordRowsCRun.nLin env + 1 + nIn env) :=
   receive_sound_ops F.char2 env hnd S hS m hfalse cx A hrun
 
 #assert_std_axioms no_universal_hom sndHom run_model accepts pair_isZero pair_word receive_sound_ops

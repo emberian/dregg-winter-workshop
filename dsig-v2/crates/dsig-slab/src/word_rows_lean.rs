@@ -149,24 +149,27 @@ pub(crate) const LABELS_SIMD: Labels = &[
 pub(crate) fn receive<E: MulField, A: Algebra<E>>(
     alg: &mut A,
     tx: &mut BinTranscript,
-    sys: &WordSystem,
+    prod: &WordSystem,
+    lin: &WordSystem,
     lanes: usize,
     labels: Labels,
     sent: &[E],
 ) -> Option<(Vec<E>, A::V)> {
-    let words = words(sys, lanes);
+    let words = words_lin(prod, lin, lanes);
     let mut arena = RecvArena::new(alg, tx, labels, sent, &words);
     let t = receive_raw(&mut arena, &words, 0, 0);
     if arena.failed() || !arena.all_received() || t == 0 || t != arena.scratch().len() as u64 {
         return None;
     }
-    let n = 6 + sys.transparent_row_vars();
+    let n = 6 + prod.transparent_row_vars();
     let outer = n + lanes;
+    let n_lin = lin_vars(lin);
     let point = arena.point();
-    if point.len() != 2 * outer + 1 + 6 + sys.transparent_word_vars() {
+    // `tau`, `r`, the linear rows' point, `gamma`, then `rho`.
+    if point.len() != 2 * outer + n_lin + 1 + 6 + prod.transparent_word_vars() {
         return None;
     }
-    let mut rho = point[2 * outer + 1..].to_vec();
+    let mut rho = point[2 * outer + n_lin + 1..].to_vec();
     rho.extend_from_slice(&point[outer + n..2 * outer]);
     let h = arena.scratch()[t as usize - 1];
     let value = arena.carried(h);
@@ -252,8 +255,9 @@ pub(crate) fn words(sys: &WordSystem, lanes: usize) -> Vec<u64> {
     let mut ops: Vec<u32> = sys.terms.iter().chain(sys.blocks.iter().flat_map(|b| b.terms.iter())).map(|t| t.op).collect();
     ops.sort_unstable();
     ops.dedup();
+    // Word 8: where the linear rows' statement starts, none here ([`words_lin`]).
     let mut out =
-        vec![sys.word_count as u64, ops.len() as u64, sys.consts.len() as u64, sys.blocks.len() as u64, 0, 0, 0, lanes as u64];
+        vec![sys.word_count as u64, ops.len() as u64, sys.consts.len() as u64, sys.blocks.len() as u64, 0, 0, 0, lanes as u64, 0];
     out[4] = out.len() as u64;
     out.extend(ops.iter().map(|&o| o as u64));
     out[5] = push_table(&mut out, &sys.consts, &sys.row_offs, &sys.terms, &ops);
@@ -279,6 +283,26 @@ pub(crate) fn words(sys: &WordSystem, lanes: usize) -> Vec<u64> {
         out[r..r + 5].copy_from_slice(&[blk.count as u64, blk.idx_base as u64, blk.refs.len() as u64, o_refs as u64, table]);
     }
     out
+}
+
+/// The receiver's statement for the product rows `prod` and the linear rows `lin`
+/// ([`crate::word_ops::WordSystem::split_linear`]): `prod`'s words, then, when `lin` has rows,
+/// `lin`'s words (their offsets their own) from word `b`, with `b` in word `8`
+/// (`WordRowsC.linOf`, read through `WordRowsC.Shifted`).
+pub(crate) fn words_lin(prod: &WordSystem, lin: &WordSystem, lanes: usize) -> Vec<u64> {
+    let mut out = words(prod, lanes);
+    if !lin.consts.is_empty() {
+        let b = out.len();
+        out.extend(words(lin, 0));
+        out[8] = b as u64;
+    }
+    out
+}
+
+/// The linear rows' point: six bit coordinates and their row variables; none without them
+/// (`WordRowsC.linVars`).
+pub(crate) fn lin_vars(lin: &WordSystem) -> usize {
+    if lin.consts.is_empty() { 0 } else { 6 + lin.transparent_row_vars() }
 }
 
 /// A word system's public weights by the compiled evaluator: the verifiers of `crate::word_ops`
@@ -491,16 +515,16 @@ mod tests {
         sys.push_lin(&lin(&[(0, ShiftOp::Rotr64(7))], 0), &lin(&[], 255), &lin(&[(3, ShiftOp::Id)], 0));
         sys.validate().expect("a valid system");
         #[rustfmt::skip]
-        let lit: [u64; 64] = [
-            4, 4, 2, 1, 8, 12, 37, 0,
+        let lit: [u64; 65] = [
+            4, 4, 2, 1, 9, 13, 38, 0, 0,
             0, 769, 1026, 1797,
-            2, 16, 22, 29,
+            2, 17, 23, 30,
             5, 0, 0, 0, 255, 0,
             0, 1, 2, 2, 3, 3, 4,
             1, 0, 2, 1, 0, 3, 3, 0,
-            2, 9, 2, 42, 48,
+            2, 9, 2, 43, 49,
             1, 0, 0, 0, 1, 2,
-            1, 52, 55, 58,
+            1, 53, 56, 59,
             0, 0, 1,
             0, 1, 2,
             0, 1, 0, 0, 0, 2,
@@ -511,8 +535,8 @@ mod tests {
         // The same system with its affine reference numbered first: the compiled `wordsOk`
         // refuses the order (`WordRowsCWordsValue.affineFirst` is these words).
         let mut affine_first = lit;
-        affine_first[42..48].copy_from_slice(&[0, 1, 2, 1, 0, 0]);
-        affine_first[58..64].copy_from_slice(&[0, 0, 2, 0, 1, 0]);
+        affine_first[43..49].copy_from_slice(&[0, 1, 2, 1, 0, 0]);
+        affine_first[59..65].copy_from_slice(&[0, 0, 2, 0, 1, 0]);
         let mut arena = Arena::<BinExt>::for_statement(affine_first.to_vec());
         arena.reset([]);
         // SAFETY: as in `WordRowsEval::new`.
@@ -595,7 +619,7 @@ mod tests {
         let sent: Vec<BinExt> = (0..3 * outer + 3 + 2 * (6 + ev.word_vars()) + 1).map(|_| rand_ext(&mut rng)).collect();
         let recv = fastest(&mut || {
             let mut tx = BinTranscript::new(b"uniform-blocks-word-rows-timed");
-            assert!(receive(&mut Plain, &mut tx, &sys, 0, LABELS, &sent).is_none());
+            assert!(receive(&mut Plain, &mut tx, &sys, &WordSystem::new(sys.word_count), 0, LABELS, &sent).is_none());
         });
         // The hiding prover's replay of the same receiver: its values carried by a recorder.
         let shape = crate::hidden::HiddenShape { sends: sent.len(), products: 1 };

@@ -6,20 +6,23 @@ import Dsig.Verifier.WordRowsCRecord
 
 `Dsig.Verifier.WordRowsC.receive` is what `dsig-slab` runs for `WordAndCo` and `SimdWordAndCo`
 after their headers (`word_rows_lean::receive`, called by their `verify_in`). It reads its three public weights
-through the `Focus` instance: the compiled `rowDotAt`, `constAt` and `weightAt` with `coord`,
-`eq`, `addEqMul` and `strideSum` reading shifted coordinates of the run's point. Here, at the
-model of `Dsig.Verifier.WordRowsCDyn`:
+through the `Focus` instance (the compiled `constAt` and `weightAt` with `coord`, `eq`, `addEqMul`
+and `strideSum` reading shifted coordinates of the run's point), and the linear rows' through
+`Shifted` as well (their statement's words from word `8`). Here, at the model of
+`Dsig.Verifier.WordRowsCDyn`:
 
 * `focusEnv`, `focus_hom`: the `Focus` instance over the model is a map of instances
   (`WordRowsCRecord.Hom`) onto `WordRowsCSound.instModel` at the focused point `focusPt`, whose
   strided sum is the `Focus` instance's own (`WordRowsCSound.Env.ss_ok` holds of it: in the
   piece-aligned branch by `WiringCSound.strideSum_eq` at shifted bases, in the other by the
-  sum's definition), so the weight theorems (`WordRowsCEval.rowDotAt_eq`,
-  `WordRowsCEvalC.constAt_eq`, `WordRowsCEvalW.weightAt_eq`) apply to what the receiver runs;
-* `focus_frame`: the weights leave the transcript position and the verdict as they were;
-* `rowStage`, `constStage`, `weightStage`: the three weights inside `receive` append tails
-  (bounded for the row weight and the constant offset) whose last entries are the
-  specification's `WordSys.rowDot`, `constSum` and `weight` at the run's challenges;
+  sum's definition), so the weight theorems (`WordRowsCEvalC.constAt_eq`,
+  `WordRowsCEvalW.weightAt_eq`) apply to what the receiver runs; `focus_hom_shifted` is the same
+  of the linear rows' statement read through `Shifted`;
+* `focus_frame`, `focus_frame_shifted`: the weights leave the transcript position and the verdict
+  as they were;
+* `constStage`, `weightStage` (product rows at `r`) and `constStageL`, `weightStageL` (linear rows
+  at `τ'`): the weights inside `receive` append tails (bounded for the constant offsets) whose last
+  entries are the specification's `WordSys.constSum` and `WordSys.weight` at the run's challenges;
 * `receive_model`: the verdict: an accepting run passes the two final checks (`outerCheck`,
   `innerCheck`) at the specification's values of the decoded word system, with no hypothesis on
   lengths (the code refuses a scratch list of `2 ^ 58` entries after the step weight), and a run
@@ -306,6 +309,56 @@ theorem frame_of {X : St F} {t : St F}
   · have := congrArg St.d h; exact this.symm
   · have := congrArg St.ok h; exact this.symm
 
+/-- The evaluator's environment at the focused point over the words from `b` on: the linear
+rows' statement (`Shifted`). -/
+noncomputable def focusEnvS (b a1 n1 a2 n2 g ns : UInt64) (h12 : n1 ≤ n2) : WordRowsCSound.Env F :=
+  { focusEnv env a1 n1 a2 n2 g ns h12 with w := fun i => env.w (b + i) }
+
+/-- **The `Focus` instance over the shifted words at the model** is the evaluator's model at the
+focused point over those words (`focus_hom` with the words read from `b`). -/
+theorem focus_hom_shifted (b : UInt64) (h12 : n1 ≤ n2) :
+    WordRowsCRecord.Hom (H₁ := Shifted (Focus (Model env) a1 n1 a2 n2 g ns) b) (T₁ := St F)
+      (H₂ := WordRowsCSound.Model (focusEnvS env b a1 n1 a2 n2 g ns h12)) (T₂ := List F) (fun x => x) St.s where
+  mul _ _ := rfl
+  add _ _ := rfl
+  zero := rfl
+  one := rfl
+  coord i := (focusPt_getD env h12 i).symm
+  eq c n i := focusEq_eq env h12 c n i
+  word _ := rfl
+  push _ _ := rfl
+  get _ _ := rfl
+  len _ := rfl
+  isZero _ := rfl
+  addEqMul a h c n i := focusAddEqMul_eq env h12 a h c n i
+  strideSum t zb K wb n base stride count := by
+    show (focusStrideSum (H := Model env) a1 n1 a2 n2 g ns t zb K wb n base stride count).s =
+      (focusStrideSum (H := Model env) a1 n1 a2 n2 g ns (⟨t.s, 0, true⟩ : St F) zb K wb n base stride count).s
+    unfold focusStrideSum
+    split <;> rfl
+
+/-- The shifted `Focus` instance keeps the transcript position and the verdict (`focus_frame`). -/
+theorem focus_frame_shifted (b : UInt64) (d : Nat) (ok : Bool) :
+    WordRowsCRecord.Hom (H₁ := Shifted (Focus (Model env) a1 n1 a2 n2 g ns) b) (T₁ := St F)
+      (H₂ := Shifted (Focus (Model env) a1 n1 a2 n2 g ns) b) (T₂ := St F) (fun x => x)
+      (fun t => { t with d := d, ok := ok }) where
+  mul _ _ := rfl
+  add _ _ := rfl
+  zero := rfl
+  one := rfl
+  coord _ := rfl
+  eq _ _ _ := rfl
+  word _ := rfl
+  push _ _ := rfl
+  get _ _ := rfl
+  len _ := rfl
+  isZero _ := rfl
+  addEqMul _ _ _ _ _ := rfl
+  strideSum t zb K wb n base stride count := by
+    unfold Ops.strideSum instShifted instFocus focusStrideSum
+    dsimp only
+    split <;> rfl
+
 end focus
 
 /-! ## What reads only the words -/
@@ -337,8 +390,23 @@ theorem wordVarsOf_words : wordVarsOf H₁ = wordVarsOf H₂ := by
 theorem wordsOk_words : wordsOk H₁ = wordsOk H₂ := by
   simp only [wordsOk, tableOk, sideOk, templOk, allBelow, rd, hw] <;> rfl
 
+theorem shifted_words : ∀ i, Ops.word (Shifted H₁ (Ops.word H₁ 8)) i = Ops.word (Shifted H₂ (Ops.word H₂ 8)) i :=
+  fun i => by
+    show Ops.word H₁ (Ops.word H₁ 8 + i) = Ops.word H₂ (Ops.word H₂ 8 + i)
+    rw [hw, hw]
+
+theorem linOk_words : linOk H₁ = linOk H₂ := by
+  unfold linOk linOf rd
+  rw [wordsOk_words (shifted_words hw), rowVarsOf_words (shifted_words hw), wordVarsOf_words (shifted_words hw),
+    wordVarsOf_words hw, hw 8]
+
+theorem linVars_words : linVars H₁ = linVars H₂ := by
+  unfold linVars linOf rd
+  rw [rowVarsOf_words (shifted_words hw), hw 8]
+
 theorem recvOk_words : recvOk H₁ = recvOk H₂ := by
-  simp only [recvOk, lanesOf, rd, hw, wordsOk_words hw, rowVarsOf_words hw, wordVarsOf_words hw] <;> rfl
+  unfold recvOk lanesOf rd
+  rw [wordsOk_words hw, rowVarsOf_words hw, wordVarsOf_words hw, linOk_words hw, hw 7]
 
 end words
 
@@ -461,6 +529,13 @@ def nAll : Nat := nOut env + lanes env
 /-- `6 + wv`, the inner variables. -/
 def nIn : Nat := 6 + (decode env.w).wordVars
 
+/-- The linear rows' statement: the words from word `8` on (`WordRowsC.linOf`, `Shifted`). -/
+def linW : UInt64 → UInt64 := fun i => env.w (env.w 8 + i)
+
+/-- The linear rows' point: six bit coordinates and their row variables, none without them
+(`WordRowsC.linVars`). -/
+def nLin : Nat := if env.w 8 = 0 then 0 else 6 + (decode (linW env)).rowVars
+
 /-- The outer rounds' messages: the three node values the strategy sends after `τ` and the
 outer challenges so far. -/
 noncomputable def Qo (pref : List F) : List F :=
@@ -469,14 +544,29 @@ noncomputable def Qo (pref : List F) : List F :=
 /-- The finals `A, B, C` the strategy sends after the outer rounds. -/
 noncomputable def fin (k : Nat) : F := (env.P (env.ch.take (2 * nAll env)) 1).getD k zero
 
-/-- `γ`. -/
-def gam : F := env.ch.getD (2 * nAll env) zero
+/-- `γ`, after the linear rows' point. -/
+def gam : F := env.ch.getD (2 * nAll env + nLin env) zero
 
 /-- The inner rounds' messages. -/
-noncomputable def Qi (pref : List F) : List F := env.P (env.ch.take (2 * nAll env + 1 + pref.length)) 2
+noncomputable def Qi (pref : List F) : List F := env.P (env.ch.take (2 * nAll env + nLin env + 1 + pref.length)) 2
 
 /-- The segment's value the strategy sends last. -/
-noncomputable def val : F := (env.P (env.ch.take (2 * nAll env + 1 + nIn env)) 3).getD 0 zero
+noncomputable def val : F := (env.P (env.ch.take (2 * nAll env + nLin env + 1 + nIn env)) 3).getD 0 zero
+
+/-- `γ^3`, the weight of the linear rows after the product rows' `1, γ, γ^2`. -/
+def gam3 : F := mul (mul (gam env) (gam env)) (gam env)
+
+/-- The linear rows' constant offset at their point `τ'` (the `nLin` challenges after `r`) and the
+sides `1, γ, γ^2`; zero without them. -/
+noncomputable def linConst : F :=
+  if env.w 8 = 0 then zero
+  else (decode (linW env)).constSum (sidesOf (gam env)) (seg env.ch (2 * nAll env) (nLin env))
+
+/-- The linear rows' step weight at `τ'` and the inner point `ρ`; zero without them. -/
+noncomputable def linWeight : F :=
+  if env.w 8 = 0 then zero
+  else (decode (linW env)).weight (sidesOf (gam env)) (seg env.ch (2 * nAll env) (nLin env))
+    (seg env.ch (2 * nAll env + nLin env + 1) (nIn env))
 
 /-- `Π_{u < 6} (1 + x_u + y_u)`, `eq` of six coordinates in characteristic two. -/
 def eqLow (x y : List F) : F :=
@@ -486,25 +576,28 @@ def eqLow (x y : List F) : F :=
 def eqLanes (x y : List F) (k : Nat) : F :=
   (List.range k).foldl (fun acc u => mul acc (add (add one (x.getD u zero)) (y.getD u zero))) one
 
-/-- The outer final check at the specification's row weight, times `eq(τ_l, r_l)`. -/
+/-- The outer final check at `eq(τ, r)`: every row of the row space weighed (a row no item
+places has zero sides). -/
 def outerCheck : Prop :=
   add (nodeRun (env.nd 2) (Qo env) [] zero (seg env.ch (nAll env) (nAll env)))
     (mul (add (mul (fin env 0) (fin env 1)) (fin env 2))
       (mul (mul (eqLow (seg env.ch 0 6) (seg env.ch (nAll env) 6))
-        ((decode env.w).rowDot (seg env.ch 6 (decode env.w).rowVars)
-          (seg env.ch (nAll env + 6) (decode env.w).rowVars)))
+        (eqLanes (seg env.ch 6 (decode env.w).rowVars) (seg env.ch (nAll env + 6) (decode env.w).rowVars)
+          (decode env.w).rowVars))
         (eqLanes (seg env.ch (nOut env) (lanes env)) (seg env.ch (nAll env + nOut env) (lanes env))
           (lanes env)))) = zero
 
-/-- The inner final check: the inner rounds from `A + γ B + γ² C + C(r)` end at
-`v · W(r, ρ)`, at the specification's constant offset and step weight. -/
+/-- The inner final check: the inner rounds from `A + γ B + γ² C + C(r) + γ^3 C'(τ')` end at
+`v · (W(r, ρ) + γ^3 W'(τ', ρ))`, at the specification's constant offsets and step weights of the
+product rows (`decode env.w`) and the linear rows (`decode (linW env)`). -/
 def innerCheck : Prop :=
   add (scRunC (Qi env) 2 []
-      (add (add (add (fin env 0) (mul (gam env) (fin env 1))) (mul (mul (gam env) (gam env)) (fin env 2)))
+      (add (add (add (add (fin env 0) (mul (gam env) (fin env 1))) (mul (mul (gam env) (gam env)) (fin env 2)))
         ((decode env.w).constSum (sidesOf (gam env)) (seg env.ch (nAll env) (nOut env))))
-      (seg env.ch (2 * nAll env + 1) (nIn env)))
-    (mul (val env) ((decode env.w).weight (sidesOf (gam env)) (seg env.ch (nAll env) (nOut env))
-      (seg env.ch (2 * nAll env + 1) (nIn env)))) = zero
+        (mul (gam3 env) (linConst env)))
+      (seg env.ch (2 * nAll env + nLin env + 1) (nIn env)))
+    (mul (val env) (add ((decode env.w).weight (sidesOf (gam env)) (seg env.ch (nAll env) (nOut env))
+      (seg env.ch (2 * nAll env + nLin env + 1) (nIn env))) (mul (gam3 env) (linWeight env)))) = zero
 
 omit [LawfulField F] in
 theorem st_eq {X : St F} {s : List F} {d : Nat} {ok : Bool} (hs : X.s = s) (hd : X.d = d) (hok : X.ok = ok) :
@@ -523,48 +616,13 @@ theorem topW (e : WordRowsCSound.Env F) (l : List F) (h : l.length < 2 ^ 64) :
 
 variable {env}
 
-/-- **The row weight inside `receive`**: it appends a tail whose last entry is
-`WordSys.rowDot (τ_i, r_i)` of the decoded system, and keeps position and verdict. -/
-theorem rowStage (hw : WordsOk env.w) {rv N : UInt64} (hrvE : rowVarsOf (Model env) = rv)
-    (hR : rv.toNat = (decode env.w).rowVars) (hR56 : (decode env.w).rowVars ≤ 56) (hN : N.toNat = nAll env)
-    (hNle : nAll env ≤ 126) (t : St F) (ht : t.s.length < 2 ^ 62) :
-    ∃ tl, rowDotAt (H := Focus (Model env) 6 rv (N + 6) (2 * rv) 0 0) t rv = ⟨t.s ++ tl, t.d, t.ok⟩ ∧
-      tl.length ≤ 2 ^ 41 ∧
-      (WordRowsC.top (H := Model env) (⟨t.s ++ tl, t.d, t.ok⟩ : St F) : F) =
-        (decode env.w).rowDot (seg env.ch 6 (decode env.w).rowVars)
-        (seg env.ch (nAll env + 6) (decode env.w).rowVars) := by
-  have h2r : (2 * rv).toNat = 2 * (decode env.w).rowVars := by
-    rw [WiringCSound.u_mul (by simp only [UInt64.reduceToNat]; omega)]; simp [hR]
-  have h12r : (N + 6).toNat = nAll env + 6 := by
-    rw [WiringCSound.u_add (by simp only [UInt64.reduceToNat]; omega)]; simp [hN]
-  have hle : 6 + (decode env.w).rowVars ≤ nAll env := Nat.le_add_right _ _
-  have h12 : rv ≤ 2 * rv := UInt64.le_iff_toNat_le.2 (by omega)
-  have hH := focus_hom env (a1 := 6) (a2 := N + 6) (g := 0) (ns := 0) h12
-  have hs := WordRowsCRecord.rowDotAt_hom hH t rv
-  have hf := WordRowsCRecord.rowDotAt_hom (focus_frame env (a1 := 6) (n1 := rv) (a2 := N + 6) (n2 := 2 * rv)
-    (g := 0) (ns := 0) t.d t.ok) t rv
-  obtain ⟨hd, hok⟩ := frame_of (t := t) hf
-  have hrv : rowVarsOf (WordRowsCSound.Model (focusEnv env 6 rv (N + 6) (2 * rv) 0 0 h12)) = rv :=
-    (rowVarsOf_words (H₁ := WordRowsCSound.Model (focusEnv env 6 rv (N + 6) (2 * rv) 0 0 h12)) (T₁ := List F)
-      (H₂ := Model env) (T₂ := St F) (fun _ => rfl)).trans hrvE
-  have hx : (focusEnv env 6 rv (N + 6) (2 * rv) 0 0 h12).x =
-      seg env.ch 6 (decode env.w).rowVars ++ seg env.ch (nAll env + 6) (decode env.w).rowVars := by
-    show focusPt env 6 rv (N + 6) (2 * rv) 0 0 = _
-    rw [focusPt_split env h12 (by simp only [UInt64.reduceToNat]; omega) (by rw [h12r, h2r, hR]; omega)
-      (by simp) (by simp; omega)]
-    simp only [UInt64.reduceToNat, hR, h12r, h2r, List.take_zero, List.append_nil]
-    congr 2; omega
-  obtain ⟨tl, e1, l1, e2⟩ := WordRowsCEval.rowDotAt_eq (env := focusEnv env 6 rv (N + 6) (2 * rv) 0 0 h12) hw
-    (by rw [hrv, hR]; omega) _ _ ⟨hx, seg_length _ _ _, seg_length _ _ _⟩ t.s ht
-  rw [hrv] at e1
-  exact ⟨tl, st_eq (hs.trans e1) hd hok, l1, e2⟩
-
 /-- **The constant offset inside `receive`**: it appends a tail and keeps position and verdict;
 below `2 ^ 62` entries the last entry is `WordSys.constSum` at `r_j ‖ r_i` and the sides `1, γ, γ²`. -/
 theorem constStage (h2 : Char2 F) (hw : WordsOk env.w) {rv N : UInt64} (hrvE : rowVarsOf (Model env) = rv)
     (hR : rv.toNat = (decode env.w).rowVars) (hR56 : (decode env.w).rowVars ≤ 56) (hN : N.toNat = nAll env)
-    (hNle : nAll env ≤ 126) (t : St F) (ht : t.s.length < 2 ^ 62) :
-    ∃ tl, constAt (H := Focus (Model env) N (6 + rv) N (6 + rv) (2 * N) 3) t rv
+    (hNle : nAll env ≤ 126) {Gp : UInt64} (hG : Gp.toNat = 2 * nAll env + nLin env) (hGle : nLin env ≤ 70)
+    (t : St F) (ht : t.s.length < 2 ^ 62) :
+    ∃ tl, constAt (H := Focus (Model env) N (6 + rv) N (6 + rv) Gp 3) t rv
         = ⟨t.s ++ tl, t.d, t.ok⟩ ∧ tl.length ≤ 2 ^ 48 ∧
       ((t.s ++ tl).length < 2 ^ 62 → (WordRowsC.top (H := Model env) (⟨t.s ++ tl, t.d, t.ok⟩ : St F) : F) =
         (decode env.w).constSum (sidesOf (gam env)) (seg env.ch (nAll env) (nOut env))) := by
@@ -574,26 +632,26 @@ theorem constStage (h2 : Char2 F) (hw : WordsOk env.w) {rv N : UInt64} (hrvE : r
   have h2n : (2 * N).toNat = 2 * nAll env := by
     rw [WiringCSound.u_mul (by rw [hN]; simp only [UInt64.reduceToNat]; omega), hN]; rfl
   have h12 : (6 + rv) ≤ (6 + rv) := UInt64.le_refl _
-  have hH := focus_hom env (a1 := N) (a2 := N) (g := 2 * N) (ns := 3) h12
+  have hH := focus_hom env (a1 := N) (a2 := N) (g := Gp) (ns := 3) h12
   have hs := WordRowsCRecord.constAt_hom hH t rv
   have hf := WordRowsCRecord.constAt_hom (focus_frame env (a1 := N) (n1 := 6 + rv) (a2 := N)
-    (n2 := 6 + rv) (g := 2 * N) (ns := 3) t.d t.ok) t rv
+    (n2 := 6 + rv) (g := Gp) (ns := 3) t.d t.ok) t rv
   obtain ⟨hd, hok⟩ := frame_of (t := t) hf
-  have hrv : rowVarsOf (WordRowsCSound.Model (focusEnv env N (6 + rv) N (6 + rv) (2 * N) 3 h12)) = rv :=
-    (rowVarsOf_words (H₁ := WordRowsCSound.Model (focusEnv env N (6 + rv) N (6 + rv) (2 * N) 3 h12))
+  have hrv : rowVarsOf (WordRowsCSound.Model (focusEnv env N (6 + rv) N (6 + rv) Gp 3 h12)) = rv :=
+    (rowVarsOf_words (H₁ := WordRowsCSound.Model (focusEnv env N (6 + rv) N (6 + rv) Gp 3 h12))
       (T₁ := List F) (H₂ := Model env) (T₂ := St F) (fun _ => rfl)).trans hrvE
   have hseg : seg env.ch (nAll env) (nOut env) =
       seg env.ch (nAll env) 6 ++ seg env.ch (nAll env + 6) (decode env.w).rowVars := by
     rw [show nOut env = 6 + (decode env.w).rowVars from rfl, seg_add]
-  have hx : (focusEnv env N (6 + rv) N (6 + rv) (2 * N) 3 h12).x =
+  have hx : (focusEnv env N (6 + rv) N (6 + rv) Gp 3 h12).x =
       seg env.ch (nAll env) 6 ++ seg env.ch (nAll env + 6) (decode env.w).rowVars ++ sidesOf (gam env) := by
-    show focusPt env N (6 + rv) N (6 + rv) (2 * N) 3 = _
+    show focusPt env N (6 + rv) N (6 + rv) Gp 3 = _
     rw [focusPt_split env h12 (by rw [hn, hN]; omega) (by rw [hn, hN]; omega)
       (by simp) (by rw [hn]; simp only [nOut, UInt64.reduceToNat]; omega)]
-    simp only [hn, hN, h2n, Nat.sub_self, UInt64.reduceToNat, ← hseg]
+    simp only [hn, hN, hG, Nat.sub_self, UInt64.reduceToNat, ← hseg]
     simp [seg, sidesOf, gam]
   obtain ⟨tl, e1, l1, e2⟩ := WordRowsCEvalC.constAt_eq (env := focusEnv env N (6 + rv) N (6 + rv)
-    (2 * N) 3 h12) hw (by rw [hrv, hR]; omega) h2 _ _ _
+    Gp 3 h12) hw (by rw [hrv, hR]; omega) h2 _ _ _
     ⟨hx, seg_length _ _ _, seg_length _ _ _, by simp [sidesOf]⟩ t.s ht
   rw [hrv] at e1
   refine ⟨tl, st_eq (hs.trans e1) hd hok, l1, fun hl => ?_⟩
@@ -606,55 +664,160 @@ entries the last entry is `WordSys.weight` at `r_j ‖ r_i`, `ρ` and the sides 
 theorem weightStage (hw : WordsOk env.w) {rv wv N : UInt64} (hrvE : rowVarsOf (Model env) = rv)
     (hR : rv.toNat = (decode env.w).rowVars) (hR56 : (decode env.w).rowVars ≤ 56)
     (hV : wv.toNat = (decode env.w).wordVars) (hV64 : wv.toNat ≤ 64) (hN : N.toNat = nAll env)
-    (hNle : nAll env ≤ 126) (t : St F) (ht : t.s.length < 2 ^ 62) :
-    ∃ tl, weightAt (H := Focus (Model env) N (6 + rv) (2 * N + 1) (6 + rv + 6 + wv) (2 * N) 3)
+    (hNle : nAll env ≤ 126) {P Gp : UInt64} (hP : P.toNat = 2 * nAll env + nLin env + 1) (hG : Gp.toNat = 2 * nAll env + nLin env)
+    (hPle : nLin env ≤ 70)
+    (t : St F) (ht : t.s.length < 2 ^ 62) :
+    ∃ tl, weightAt (H := Focus (Model env) N (6 + rv) P (6 + rv + 6 + wv) Gp 3)
           t rv wv = ⟨t.s ++ tl, t.d, t.ok⟩ ∧ (t.s ++ tl).length ≤ max t.s.length (2 ^ 58) + 2 ^ 42 ∧
       ((t.s ++ tl).length < 2 ^ 58 → (WordRowsC.top (H := Model env) (⟨t.s ++ tl, t.d, t.ok⟩ : St F) : F) =
         (decode env.w).weight (sidesOf (gam env)) (seg env.ch (nAll env) (nOut env))
-          (seg env.ch (2 * nAll env + 1) (nIn env))) := by
+          (seg env.ch (2 * nAll env + nLin env + 1) (nIn env))) := by
   have hn : (6 + rv).toNat = nOut env := by
     rw [WiringCSound.u_add (by simp only [UInt64.reduceToNat]; omega)]; simp [hR, nOut]
   have hle : nOut env ≤ nAll env := Nat.le_add_right _ _
   have h2n : (2 * N).toNat = 2 * nAll env := by
     rw [WiringCSound.u_mul (by rw [hN]; simp only [UInt64.reduceToNat]; omega), hN]; rfl
-  have h2n1 : (2 * N + 1).toNat = 2 * nAll env + 1 := by
-    rw [WiringCSound.u_add (by rw [h2n]; simp only [UInt64.reduceToNat]; omega), h2n]; rfl
+  have h2n1 : P.toNat = 2 * nAll env + nLin env + 1 := hP
   have h66 : (6 + rv + 6).toNat = nOut env + 6 := by
     rw [WiringCSound.u_add (by rw [hn]; simp only [nOut, UInt64.reduceToNat]; omega), hn]; rfl
   have hn6 : (6 + rv + 6 + wv).toNat = nOut env + nIn env := by
     rw [WiringCSound.u_add (by rw [h66]; simp only [nOut]; omega), h66, hV]; simp only [nIn]; omega
   have h12 : (6 + rv) ≤ (6 + rv + 6 + wv) := UInt64.le_iff_toNat_le.2 (by rw [hn, hn6]; omega)
-  have hH := focus_hom env (a1 := N) (a2 := 2 * N + 1) (g := 2 * N) (ns := 3) h12
+  have hH := focus_hom env (a1 := N) (a2 := P) (g := Gp) (ns := 3) h12
   have hs := WordRowsCRecord.weightAt_hom hH t rv wv
-  have hf := WordRowsCRecord.weightAt_hom (focus_frame env (a1 := N) (n1 := 6 + rv) (a2 := 2 * N + 1)
-    (n2 := 6 + rv + 6 + wv) (g := 2 * N) (ns := 3) t.d t.ok) t rv wv
+  have hf := WordRowsCRecord.weightAt_hom (focus_frame env (a1 := N) (n1 := 6 + rv) (a2 := P)
+    (n2 := 6 + rv + 6 + wv) (g := Gp) (ns := 3) t.d t.ok) t rv wv
   obtain ⟨hd, hok⟩ := frame_of (t := t) hf
-  have hrv : rowVarsOf (WordRowsCSound.Model (focusEnv env N (6 + rv) (2 * N + 1) (6 + rv + 6 + wv)
-      (2 * N) 3 h12)) = rv :=
-    (rowVarsOf_words (H₁ := WordRowsCSound.Model (focusEnv env N (6 + rv) (2 * N + 1) (6 + rv + 6 + wv)
-      (2 * N) 3 h12)) (T₁ := List F) (H₂ := Model env) (T₂ := St F) (fun _ => rfl)).trans hrvE
+  have hrv : rowVarsOf (WordRowsCSound.Model (focusEnv env N (6 + rv) P (6 + rv + 6 + wv)
+      Gp 3 h12)) = rv :=
+    (rowVarsOf_words (H₁ := WordRowsCSound.Model (focusEnv env N (6 + rv) P (6 + rv + 6 + wv)
+      Gp 3 h12)) (T₁ := List F) (H₂ := Model env) (T₂ := St F) (fun _ => rfl)).trans hrvE
   have hseg : seg env.ch (nAll env) (nOut env) =
       seg env.ch (nAll env) 6 ++ seg env.ch (nAll env + 6) (decode env.w).rowVars := by
     rw [show nOut env = 6 + (decode env.w).rowVars from rfl, seg_add]
-  have hsegρ : seg env.ch (2 * nAll env + 1) (nIn env) =
-      seg env.ch (2 * nAll env + 1) 6 ++ seg env.ch (2 * nAll env + 1 + 6) (decode env.w).wordVars := by
+  have hsegρ : seg env.ch (2 * nAll env + nLin env + 1) (nIn env) =
+      seg env.ch (2 * nAll env + nLin env + 1) 6 ++ seg env.ch (2 * nAll env + nLin env + 1 + 6) (decode env.w).wordVars := by
     rw [show nIn env = 6 + (decode env.w).wordVars from rfl, seg_add]
-  have hx : (focusEnv env N (6 + rv) (2 * N + 1) (6 + rv + 6 + wv) (2 * N) 3 h12).x =
+  have hx : (focusEnv env N (6 + rv) P (6 + rv + 6 + wv) Gp 3 h12).x =
       seg env.ch (nAll env) 6 ++ seg env.ch (nAll env + 6) (decode env.w).rowVars ++
-        seg env.ch (2 * nAll env + 1) 6 ++ seg env.ch (2 * nAll env + 1 + 6) (decode env.w).wordVars ++
+        seg env.ch (2 * nAll env + nLin env + 1) 6 ++ seg env.ch (2 * nAll env + nLin env + 1 + 6) (decode env.w).wordVars ++
         sidesOf (gam env) := by
-    show focusPt env N (6 + rv) (2 * N + 1) (6 + rv + 6 + wv) (2 * N) 3 = _
+    show focusPt env N (6 + rv) P (6 + rv + 6 + wv) Gp 3 = _
     rw [focusPt_split env h12 (by rw [hn, hN]; omega)
       (by rw [h2n1, hn6, hn]; simp only [nOut, nIn]; omega)
       (by simp) (by rw [hn6]; simp only [nOut, nIn, UInt64.reduceToNat]; omega)]
     have e : (6 + rv + 6 + wv).toNat - (6 + rv).toNat = nIn env := by rw [hn6, hn]; omega
-    rw [e, h2n1, hn, hN, h2n, hseg, hsegρ]
+    rw [e, h2n1, hn, hN, hG, hseg, hsegρ]
     simp [sidesOf, gam]
-  obtain ⟨tl, e1, e2⟩ := WordRowsCEvalW.weightAt_eq (env := focusEnv env N (6 + rv) (2 * N + 1)
-    (6 + rv + 6 + wv) (2 * N) 3 h12) hw (by rw [hrv, hR]; omega) _ _ _ _ _ wv hV64
+  obtain ⟨tl, e1, e2⟩ := WordRowsCEvalW.weightAt_eq (env := focusEnv env N (6 + rv) P
+    (6 + rv + 6 + wv) Gp 3 h12) hw (by rw [hrv, hR]; omega) _ _ _ _ _ wv hV64
     ⟨hx, seg_length _ _ _, seg_length _ _ _, seg_length _ _ _, by rw [seg_length, hV], by simp [sidesOf]⟩ t.s ht
-  obtain ⟨tl', e1', l1'⟩ := WordRowsCEvalW.weightAt_grow (env := focusEnv env N (6 + rv) (2 * N + 1)
-    (6 + rv + 6 + wv) (2 * N) 3 h12) hw t.s _ wv ht
+  obtain ⟨tl', e1', l1'⟩ := WordRowsCEvalW.weightAt_grow (env := focusEnv env N (6 + rv) P
+    (6 + rv + 6 + wv) Gp 3 h12) hw t.s _ wv ht
+  have etl : tl' = tl := List.append_cancel_left (e1'.symm.trans e1)
+  subst etl
+  rw [hrv] at e1
+  refine ⟨tl', st_eq (hs.trans e1) hd hok, l1', fun hl => ?_⟩
+  rw [hseg, hsegρ]
+  exact e2 hl
+
+/-- **The linear rows' constant offset inside `receive`**: over the words from word `8` on
+(`Shifted`), at the `6 + rv'` challenges `τ'` after `r` and the sides `1, γ, γ²`, it appends a tail
+and keeps position and verdict; below `2 ^ 62` entries the last entry is the linear rows'
+`WordSys.constSum` there. -/
+theorem constStageL (h2 : Char2 F) (hwL : WordsOk (linW env)) {rvL N : UInt64}
+    (hrvL : rowVarsOf (Shifted (Model env) (env.w 8)) = rvL) (hRL : rvL.toNat = (decode (linW env)).rowVars)
+    (hRL56 : (decode (linW env)).rowVars ≤ 56) (hN : N.toNat = nAll env) (hNle : nAll env ≤ 126) {Gp : UInt64}
+    (hG : Gp.toNat = 2 * nAll env + nLin env) (hGle : nLin env ≤ 70) (t : St F) (ht : t.s.length < 2 ^ 62) :
+    ∃ tl, constAt (H := Shifted (Focus (Model env) (2 * N) (6 + rvL) (2 * N) (6 + rvL) Gp 3)
+          (env.w 8)) t rvL = ⟨t.s ++ tl, t.d, t.ok⟩ ∧ tl.length ≤ 2 ^ 48 ∧
+      ((t.s ++ tl).length < 2 ^ 62 → (WordRowsC.top (H := Model env) (⟨t.s ++ tl, t.d, t.ok⟩ : St F) : F) =
+        (decode (linW env)).constSum (sidesOf (gam env))
+          (seg env.ch (2 * nAll env) (6 + (decode (linW env)).rowVars))) := by
+  have hn : (6 + rvL).toNat = 6 + (decode (linW env)).rowVars := by
+    rw [WiringCSound.u_add (by simp only [UInt64.reduceToNat]; omega)]; simp [hRL]
+  have h2n : (2 * N).toNat = 2 * nAll env := by
+    rw [WiringCSound.u_mul (by rw [hN]; simp only [UInt64.reduceToNat]; omega), hN]; rfl
+  have h2n1 : (2 * N).toNat = 2 * nAll env := h2n
+  have h12 : (6 + rvL) ≤ (6 + rvL) := UInt64.le_refl _
+  have hH := focus_hom_shifted env (env.w 8) (a1 := 2 * N) (a2 := 2 * N) (g := Gp) (ns := 3) h12
+  have hs := WordRowsCRecord.constAt_hom hH t rvL
+  have hf := WordRowsCRecord.constAt_hom (focus_frame_shifted env (env.w 8) (a1 := 2 * N) (n1 := 6 + rvL)
+    (a2 := 2 * N) (n2 := 6 + rvL) (g := Gp) (ns := 3) t.d t.ok) t rvL
+  obtain ⟨hd, hok⟩ := frame_of (t := t) hf
+  have hrv : rowVarsOf (WordRowsCSound.Model (focusEnvS env (env.w 8) (2 * N) (6 + rvL) (2 * N) (6 + rvL)
+      Gp 3 h12)) = rvL :=
+    (rowVarsOf_words (H₁ := WordRowsCSound.Model (focusEnvS env (env.w 8) (2 * N) (6 + rvL) (2 * N)
+      (6 + rvL) Gp 3 h12)) (T₁ := List F) (H₂ := Shifted (Model env) (env.w 8)) (T₂ := St F)
+      (fun _ => rfl)).trans hrvL
+  have hseg : seg env.ch (2 * nAll env) (6 + (decode (linW env)).rowVars) =
+      seg env.ch (2 * nAll env) 6 ++ seg env.ch (2 * nAll env + 6) (decode (linW env)).rowVars := seg_add _ _ _ _
+  have hx : (focusEnvS env (env.w 8) (2 * N) (6 + rvL) (2 * N) (6 + rvL) Gp 3 h12).x =
+      seg env.ch (2 * nAll env) 6 ++ seg env.ch (2 * nAll env + 6) (decode (linW env)).rowVars ++
+        sidesOf (gam env) := by
+    show focusPt env (2 * N) (6 + rvL) (2 * N) (6 + rvL) Gp 3 = _
+    rw [focusPt_split env h12 (by rw [hn, h2n1]; omega) (by rw [hn, h2n1]; omega)
+      (by simp) (by rw [hn]; simp only [UInt64.reduceToNat]; omega)]
+    simp only [hn, h2n1, hG, Nat.sub_self, UInt64.reduceToNat, ← hseg]
+    simp [seg, sidesOf, gam]
+  obtain ⟨tl, e1, l1, e2⟩ := WordRowsCEvalC.constAt_eq (env := focusEnvS env (env.w 8) (2 * N) (6 + rvL)
+    (2 * N) (6 + rvL) Gp 3 h12) hwL (by rw [hrv, hRL]; omega) h2 _ _ _
+    ⟨hx, seg_length _ _ _, seg_length _ _ _, by simp [sidesOf]⟩ t.s ht
+  rw [hrv] at e1
+  refine ⟨tl, st_eq (hs.trans e1) hd hok, l1, fun hl => ?_⟩
+  rw [hseg]
+  exact e2 hl
+
+/-- **The linear rows' step weight inside `receive`**: over the words from word `8` on, at `τ'`,
+the inner point `ρ` (from `P`) and the sides `1, γ, γ²` (`weightStage`). -/
+theorem weightStageL (hwL : WordsOk (linW env)) {rvL wv N P : UInt64}
+    (hrvL : rowVarsOf (Shifted (Model env) (env.w 8)) = rvL) (hRL : rvL.toNat = (decode (linW env)).rowVars)
+    (hRL56 : (decode (linW env)).rowVars ≤ 56) (hV : wv.toNat = (decode (linW env)).wordVars) (hV64 : wv.toNat ≤ 64)
+    (hN : N.toNat = nAll env) (hNle : nAll env ≤ 126) {Gp : UInt64}
+    (hP : P.toNat = 2 * nAll env + nLin env + 1) (hG : Gp.toNat = 2 * nAll env + nLin env) (hGle : nLin env ≤ 70) (t : St F) (ht : t.s.length < 2 ^ 62) :
+    ∃ tl, weightAt (H := Shifted (Focus (Model env) (2 * N) (6 + rvL) P (6 + rvL + 6 + wv) Gp 3)
+          (env.w 8)) t rvL wv = ⟨t.s ++ tl, t.d, t.ok⟩ ∧ (t.s ++ tl).length ≤ max t.s.length (2 ^ 58) + 2 ^ 42 ∧
+      ((t.s ++ tl).length < 2 ^ 58 → (WordRowsC.top (H := Model env) (⟨t.s ++ tl, t.d, t.ok⟩ : St F) : F) =
+        (decode (linW env)).weight (sidesOf (gam env)) (seg env.ch (2 * nAll env) (6 + (decode (linW env)).rowVars))
+          (seg env.ch P.toNat (6 + (decode (linW env)).wordVars))) := by
+  have hn : (6 + rvL).toNat = 6 + (decode (linW env)).rowVars := by
+    rw [WiringCSound.u_add (by simp only [UInt64.reduceToNat]; omega)]; simp [hRL]
+  have h2n : (2 * N).toNat = 2 * nAll env := by
+    rw [WiringCSound.u_mul (by rw [hN]; simp only [UInt64.reduceToNat]; omega), hN]; rfl
+  have h2n1 : (2 * N).toNat = 2 * nAll env := h2n
+  have h66 : (6 + rvL + 6).toNat = 6 + (decode (linW env)).rowVars + 6 := by
+    rw [WiringCSound.u_add (by rw [hn]; simp only [UInt64.reduceToNat]; omega), hn]; rfl
+  have hn6 : (6 + rvL + 6 + wv).toNat = 6 + (decode (linW env)).rowVars + (6 + (decode (linW env)).wordVars) := by
+    rw [WiringCSound.u_add (by rw [h66]; omega), h66, hV]; omega
+  have h12 : (6 + rvL) ≤ (6 + rvL + 6 + wv) := UInt64.le_iff_toNat_le.2 (by rw [hn, hn6]; omega)
+  have hH := focus_hom_shifted env (env.w 8) (a1 := 2 * N) (a2 := P) (g := Gp) (ns := 3) h12
+  have hs := WordRowsCRecord.weightAt_hom hH t rvL wv
+  have hf := WordRowsCRecord.weightAt_hom (focus_frame_shifted env (env.w 8) (a1 := 2 * N) (n1 := 6 + rvL)
+    (a2 := P) (n2 := 6 + rvL + 6 + wv) (g := Gp) (ns := 3) t.d t.ok) t rvL wv
+  obtain ⟨hd, hok⟩ := frame_of (t := t) hf
+  have hrv : rowVarsOf (WordRowsCSound.Model (focusEnvS env (env.w 8) (2 * N) (6 + rvL) P (6 + rvL + 6 + wv)
+      Gp 3 h12)) = rvL :=
+    (rowVarsOf_words (H₁ := WordRowsCSound.Model (focusEnvS env (env.w 8) (2 * N) (6 + rvL) P
+      (6 + rvL + 6 + wv) Gp 3 h12)) (T₁ := List F) (H₂ := Shifted (Model env) (env.w 8)) (T₂ := St F)
+      (fun _ => rfl)).trans hrvL
+  have hseg : seg env.ch (2 * nAll env) (6 + (decode (linW env)).rowVars) =
+      seg env.ch (2 * nAll env) 6 ++ seg env.ch (2 * nAll env + 6) (decode (linW env)).rowVars := seg_add _ _ _ _
+  have hsegρ : seg env.ch P.toNat (6 + (decode (linW env)).wordVars) =
+      seg env.ch P.toNat 6 ++ seg env.ch (P.toNat + 6) (decode (linW env)).wordVars := seg_add _ _ _ _
+  have hx : (focusEnvS env (env.w 8) (2 * N) (6 + rvL) P (6 + rvL + 6 + wv) Gp 3 h12).x =
+      seg env.ch (2 * nAll env) 6 ++ seg env.ch (2 * nAll env + 6) (decode (linW env)).rowVars ++
+        seg env.ch P.toNat 6 ++ seg env.ch (P.toNat + 6) (decode (linW env)).wordVars ++ sidesOf (gam env) := by
+    show focusPt env (2 * N) (6 + rvL) P (6 + rvL + 6 + wv) Gp 3 = _
+    rw [focusPt_split env h12 (by rw [hn, h2n1]; omega) (by rw [hP, hn6, hn]; omega)
+      (by simp) (by rw [hn6]; simp only [UInt64.reduceToNat]; omega)]
+    have e : (6 + rvL + 6 + wv).toNat - (6 + rvL).toNat = 6 + (decode (linW env)).wordVars := by rw [hn6, hn]; omega
+    rw [e, h2n1, hn, hG, hseg, hsegρ]
+    simp [sidesOf, gam]
+  obtain ⟨tl, e1, e2⟩ := WordRowsCEvalW.weightAt_eq (env := focusEnvS env (env.w 8) (2 * N) (6 + rvL) P
+    (6 + rvL + 6 + wv) Gp 3 h12) hwL (by rw [hrv, hRL]; omega) _ _ _ _ _ wv hV64
+    ⟨hx, seg_length _ _ _, seg_length _ _ _, seg_length _ _ _, by rw [seg_length, hV], by simp [sidesOf]⟩ t.s ht
+  obtain ⟨tl', e1', l1'⟩ := WordRowsCEvalW.weightAt_grow (env := focusEnvS env (env.w 8) (2 * N) (6 + rvL) P
+    (6 + rvL + 6 + wv) Gp 3 h12) hwL t.s _ wv ht
   have etl : tl' = tl := List.append_cancel_left (e1'.symm.trans e1)
   subst etl
   rw [hrv] at e1
@@ -719,27 +882,68 @@ theorem get_len_pred (t u : St F) (m : List F) (hu : u.s = t.s ++ m) (h0 : 0 < t
 
 variable (env)
 
+/-- The linear rows' statement as the evaluator's model reads it. -/
+noncomputable abbrev linEnv : WordRowsCSound.Env F :=
+  WordRowsCSound.Env.plain ⟨env.ch, linW env, env.isZ, env.isZ_ok⟩
+
+/-- **What `linOk` says of the linear rows' statement**, when there is one: its words pass
+`WordsOk`, the code places its rows (`WordSys.rowVars ≤ 56`) and its word variables are the
+product rows'. -/
+theorem lin_facts (hl : linOk (Model env) = true) (h0 : env.w 8 ≠ 0) :
+    WordsOk (linW env) ∧ (rowVarsOf (Shifted (Model env) (env.w 8))).toNat = (decode (linW env)).rowVars ∧
+      (decode (linW env)).rowVars ≤ 56 ∧ (decode (linW env)).wordVars = (decode env.w).wordVars := by
+  have hwd : ∀ i, Ops.word (Shifted (Model env) (env.w 8)) i = Ops.word (WordRowsCSound.Model (linEnv env)) i :=
+    fun _ => rfl
+  have hwp : ∀ i, Ops.word (Model env) i = Ops.word (WordRowsCSound.Model (plainEnv env)) i := fun _ => rfl
+  have h0' : (env.w 8 == 0) = false := by simpa using h0
+  unfold linOk linOf rd at hl
+  simp only [word_def, h0', Bool.false_or, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hl
+  obtain ⟨⟨hwo, hrv⟩, hwv⟩ := hl
+  rw [wordsOk_words hwd] at hwo
+  rw [rowVarsOf_words hwd] at hrv ⊢
+  rw [wordVarsOf_words hwd, wordVarsOf_words hwp] at hwv
+  have hw : WordsOk (linW env) := WordRowsCWords.wordsOk_sound (env := linEnv env) hwo
+  obtain ⟨hR, hR56⟩ := WordRowsCEvalW.rv_facts (env := linEnv env) hw (UInt64.lt_iff_toNat_lt.1 hrv)
+  refine ⟨hw, hR, hR56, ?_⟩
+  have e1 := WordRowsCWords.wordVarsOf_toNat (env := linEnv env)
+  have e2 := WordRowsCWords.wordVarsOf_toNat (env := plainEnv env)
+  rw [hwv] at e1
+  exact e1.symm.trans e2
+
+/-- `linVars` at the model is `nLin`. -/
+theorem linVars_toNat (hl : linOk (Model env) = true) : (linVars (Model env)).toNat = nLin env := by
+  unfold linVars nLin linOf rd
+  by_cases h0 : env.w 8 = 0
+  · simp [h0]
+  · obtain ⟨-, hR, hR56, -⟩ := lin_facts env hl h0
+    have h0' : (env.w 8 == 0) = false := by simpa using h0
+    simp only [word_def, h0', Bool.false_eq_true, ↓reduceIte, h0]
+    rw [WiringCSound.u_add (by rw [hR]; simp only [UInt64.reduceToNat]; omega), hR]; rfl
+
 /-- **The compiled word-row receiver's verdict.** At the model, run from an empty scratch list
 against the prover strategy `env.P` with the challenges `env.ch` (`τ` the first `N = n + lv`,
-`n = 6 + rv`, `lv` the lane variables of word `7`; `r` the next `N`; `γ`; then `ρ` of `6 + wv`),
-`WordRowsC.receive` leaves fewer than `2 ^ 59` scratch entries, and it accepts only when (and,
-when it leaves at most `2 ^ 58` entries, exactly when)
+`n = 6 + rv`, `lv` the lane variables of word `7`; `r` the next `N`; `γ`; the linear rows' point
+`τ'` of `nLin` challenges; then `ρ` of `6 + wv`), `WordRowsC.receive` leaves fewer than `2 ^ 59`
+scratch entries, and it accepts only when (and, when it leaves at most `2 ^ 58` entries, exactly
+when)
 
 * the outer rounds from the claim `0` (`nodeRun` at the nodes `0, 1, a, a + 1`, `a = node 2`)
-  end at `(A B + C) · eq(τ_j, r_j) · rowDot(τ_i, r_i) · eq(τ_l, r_l)`, `A, B, C` the finals,
-  `rowDot` the specification's `WordSys.rowDot` of `decode env.w` and `eq(τ_l, r_l)` over the
-  lane coordinates (`eqLanes`, one for `lv = 0`) (`outerCheck`), and
-* the inner rounds from `A + γ B + γ² C + constSum(r_j ‖ r_i)` end at `v · weight(r_j ‖ r_i, ρ)`,
-  with the specification's `WordSys.constSum` and `WordSys.weight` at the sides `1, γ, γ²`
-  (`innerCheck`): one lane's, the lanes being folded at `r_l`.
+  end at `(A B + C) · eq(τ, r)`, `A, B, C` the finals, `eq` over the six bit, the row and the lane
+  coordinates (`outerCheck`), and
+* the inner rounds from `A + γ B + γ² C + constSum(r_j ‖ r_i) + γ^3 constSum'(τ')` end at
+  `v · (weight(r_j ‖ r_i, ρ) + γ^3 weight'(τ', ρ))`, with the specification's `WordSys.constSum` and
+  `WordSys.weight` at the sides `1, γ, γ²` of the product rows (`decode env.w`) and of the linear
+  rows (`decode (linW env)`, none when word `8` is zero) (`innerCheck`): one lane's, the lanes
+  being folded at `r_l`.
 
-The scratch bound is the code's own: the step weight's strided sums stop at `2 ^ 58` entries
+The scratch bound is the code's own: the step weights' strided sums stop at `2 ^ 58` entries
 (`WordRowsC.blockRefs`, `WordRowsCEvalW.weightAt_grow`) and `receive` refuses a run that reaches
 them, so the soundness direction has no hypothesis on lengths; the converse needs the run to
 stay at `2 ^ 58` entries, which every run the Rust arena finishes does (`Arena`'s scratch is a
 `Vec<u64>`). Hypotheses and who discharges them: `h2` (`GF(2^64)` and its extensions have
 characteristic two); `hrecv`, `receive`'s own first check (it refuses at once otherwise; it
-bounds the lane variables by 64). The prover strategy and the challenges are arbitrary. -/
+bounds the lane variables by 64 and checks the linear rows' statement). The prover strategy and
+the challenges are arbitrary. -/
 theorem receive_model (h2 : Char2 F) (hrecv : recvOk (Model env) = true) :
     (receive (H := Model env) (⟨[], 0, true⟩ : St F)).s.length < 2 ^ 59 ∧
     ((receive (H := Model env) (⟨[], 0, true⟩ : St F)).ok = true → outerCheck env ∧ innerCheck env) ∧
@@ -749,7 +953,9 @@ theorem receive_model (h2 : Char2 F) (hrecv : recvOk (Model env) = true) :
   have hr := hrecv
   rw [recvOk_words hwd] at hr
   simp only [recvOk, Bool.and_eq_true, decide_eq_true_eq] at hr
-  obtain ⟨⟨⟨hwo, hrv⟩, hwv⟩, hlv⟩ := hr
+  obtain ⟨⟨⟨⟨hwo, hrv⟩, hwv⟩, hlv⟩, -⟩ := hr
+  have hlin : linOk (Model env) = true := by
+    simp only [recvOk, Bool.and_eq_true] at hrecv; exact hrecv.2
   have hw : WordsOk env.w := WordRowsCWords.wordsOk_sound (env := plainEnv env) hwo
   have hrv' : (rowVarsOf (WordRowsCSound.Model (plainEnv env))).toNat < 64 := UInt64.lt_iff_toNat_lt.1 hrv
   obtain ⟨hR, hR56⟩ := WordRowsCEvalW.rv_facts (env := plainEnv env) hw hrv'
@@ -758,6 +964,11 @@ theorem receive_model (h2 : Char2 F) (hrecv : recvOk (Model env) = true) :
   have hV64 := UInt64.le_iff_toNat_le.1 hwv
   have hL : (lanesOf (Model env)).toNat = lanes env := rfl
   have hL64 : lanes env ≤ 64 := by rw [← hL]; exact UInt64.le_iff_toNat_le.1 hlv
+  have hnL := linVars_toNat env hlin
+  have hnL70 : nLin env ≤ 62 := by
+    unfold nLin; split
+    · omega
+    · next h0 => obtain ⟨-, -, h56, -⟩ := lin_facts env hlin h0; omega
   rw [← rowVarsOf_words hwd] at hR
   rw [← wordVarsOf_words hwd] at hV hV64
   unfold receive
@@ -765,26 +976,36 @@ theorem receive_model (h2 : Char2 F) (hrecv : recvOk (Model env) = true) :
   generalize hrvE : rowVarsOf (Model env) = rv at hR ⊢
   generalize hwvE : wordVarsOf (Model env) = wv at hV hV64 ⊢
   generalize hlvE : lanesOf (Model env) = lv at hL ⊢
+  generalize hnLE : linVars (Model env) = nL at hnL ⊢
   generalize hT1 : Ops.push (H := Model env) (drawN (H := Model env) (6 + rv + lv) (⟨[], 0, true⟩ : St F)) WordRowsC.zero = t1
   generalize hT2 : cubicRounds (H := Model env) (RecvOps.inv (T := St F) (Ops.add (Ops.mul (RecvOps.node (T := St F) 2)
     (RecvOps.node (T := St F) 2)) (RecvOps.node (T := St F) 2))) (RecvOps.node (T := St F) 2) (6 + rv + lv) t1 = t2
   generalize hT3 : RecvOps.recv (H := Model env) t2 1 3 = t3
-  generalize hT4 : RecvOps.draw (H := Model env) t3 = t4
-  generalize hT5 : rowDotAt (H := Focus (Model env) 6 rv (6 + rv + lv + 6) (2 * rv) 0 0) t4 rv = t5
+  generalize hT4 : drawN (H := Model env) nL t3 = t4
+  generalize hT5 : RecvOps.draw (H := Model env) t4 = t5
   generalize hT6 : RecvOps.assertZero (H := Model env) t5 (Ops.add (Ops.get t5 (Ops.len (H := Model env) t2 - 1))
     (Ops.mul (Ops.add (Ops.mul (Ops.get (H := Model env) t3 (Ops.len (H := Model env) t2))
       (Ops.get (H := Model env) t3 (Ops.len (H := Model env) t2 + 1))) (Ops.get (H := Model env) t3 (Ops.len (H := Model env) t2 + 2)))
-      (Ops.mul (Ops.mul (eqJ (H := Model env) (6 + rv + lv)) (WordRowsC.top (H := Model env) t5))
+      (Ops.mul (Ops.mul (eqJ (H := Model env) (6 + rv + lv)) (eqRun (H := Model env) 6 (6 + rv + lv + 6) rv))
         (eqRun (H := Model env) (6 + rv) (6 + rv + lv + (6 + rv)) lv)))) = t6
-  generalize hT7 : constAt (H := Focus (Model env) (6 + rv + lv) (6 + rv) (6 + rv + lv) (6 + rv) (2 * (6 + rv + lv)) 3) t6 rv = t7
-  generalize hT8 : Ops.push (H := Model env) t7 (Ops.add (Ops.add (Ops.add (Ops.get (H := Model env) t3 (Ops.len (H := Model env) t2))
-    (Ops.mul (WordRowsC.top (H := Model env) t4) (Ops.get (H := Model env) t3 (Ops.len (H := Model env) t2 + 1))))
-    (Ops.mul (Ops.mul (WordRowsC.top (H := Model env) t4) (WordRowsC.top (H := Model env) t4))
-      (Ops.get (H := Model env) t3 (Ops.len (H := Model env) t2 + 2)))) (WordRowsC.top (H := Model env) t7)) = t8
+  generalize hT7 : constAt (H := Focus (Model env) (6 + rv + lv) (6 + rv) (6 + rv + lv) (6 + rv) (2 * (6 + rv + lv) + nL) 3)
+    t6 rv = t7
+  generalize hT7L : (if (linOf (Model env) == 0) = true then Ops.push (H := Model env) t7 WordRowsC.zero
+    else constAt (H := Shifted (Focus (Model env) (2 * (6 + rv + lv)) nL (2 * (6 + rv + lv)) nL
+      (2 * (6 + rv + lv) + nL) 3) (linOf (Model env))) t7 (nL - 6)) = t7L
+  generalize hT8 : Ops.push (H := Model env) t7L (Ops.add (Ops.add (Ops.add (Ops.add (Ops.get (H := Model env) t3 (Ops.len (H := Model env) t2))
+    (Ops.mul (WordRowsC.top (H := Model env) t5) (Ops.get (H := Model env) t3 (Ops.len (H := Model env) t2 + 1))))
+    (Ops.mul (Ops.mul (WordRowsC.top (H := Model env) t5) (WordRowsC.top (H := Model env) t5))
+      (Ops.get (H := Model env) t3 (Ops.len (H := Model env) t2 + 2)))) (WordRowsC.top (H := Model env) t7))
+    (Ops.mul (Ops.mul (Ops.mul (WordRowsC.top (H := Model env) t5) (WordRowsC.top (H := Model env) t5))
+      (WordRowsC.top (H := Model env) t5)) (WordRowsC.top (H := Model env) t7L))) = t8
   generalize hT9 : quadRounds (H := Model env) (6 + wv) t8 = t9
   generalize hT10 : RecvOps.recv (H := Model env) t9 3 1 = t10
-  generalize hT11 : weightAt (H := Focus (Model env) (6 + rv + lv) (6 + rv) (2 * (6 + rv + lv) + 1) (6 + rv + 6 + wv)
-    (2 * (6 + rv + lv)) 3) t10 rv wv = t11
+  generalize hT11 : weightAt (H := Focus (Model env) (6 + rv + lv) (6 + rv) (2 * (6 + rv + lv) + nL + 1) (6 + rv + 6 + wv)
+    (2 * (6 + rv + lv) + nL) 3) t10 rv wv = t11
+  generalize hT11L : (if (linOf (Model env) == 0) = true then Ops.push (H := Model env) t11 WordRowsC.zero
+    else weightAt (H := Shifted (Focus (Model env) (2 * (6 + rv + lv)) nL (2 * (6 + rv + lv) + nL + 1) (nL + 6 + wv)
+      (2 * (6 + rv + lv) + nL) 3) (linOf (Model env))) t11 (nL - 6) wv) = t11L
   have hR' : rv.toNat = (decode env.w).rowVars := hR
   simp only [UInt64.reduceToNat] at hV64
   have hn : (6 + rv).toNat = nOut env := by
@@ -797,6 +1018,16 @@ theorem receive_model (h2 : Char2 F) (hrecv : recvOk (Model env) = true) :
   have hNle : nAll env ≤ 126 := by omega
   have hNn : (6 + rv + lv + (6 + rv)).toNat = nAll env + nOut env := by
     rw [WiringCSound.u_add (by rw [hN, hn]; omega), hN, hn]
+  have hN6 : (6 + rv + lv + 6).toNat = nAll env + 6 := by
+    rw [WiringCSound.u_add (by rw [hN]; simp only [UInt64.reduceToNat]; omega), hN]; rfl
+  have h2N : (2 * (6 + rv + lv)).toNat = 2 * nAll env := by
+    rw [WiringCSound.u_mul (by rw [hN]; simp only [UInt64.reduceToNat]; omega), hN]; rfl
+  have h2N1 : (2 * (6 + rv + lv) + 1).toNat = 2 * nAll env + 1 := by
+    rw [WiringCSound.u_add (by rw [h2N]; simp only [UInt64.reduceToNat]; omega), h2N]; rfl
+  have hGp : (2 * (6 + rv + lv) + nL).toNat = 2 * nAll env + nLin env := by
+    rw [WiringCSound.u_add (by rw [h2N, hnL]; omega), h2N, hnL]
+  have hρB : (2 * (6 + rv + lv) + nL + 1).toNat = 2 * nAll env + nLin env + 1 := by
+    rw [WiringCSound.u_add (by rw [hGp]; simp only [UInt64.reduceToNat]; omega), hGp]; rfl
   -- τ and the zero claim
   have e1 : t1 = ⟨seg env.ch 0 (nAll env) ++ [zero], nAll env, true⟩ := by
     rw [← hT1, drawN_model (nAll env) _ _ hN]; simp [seg]
@@ -812,32 +1043,64 @@ theorem receive_model (h2 : Char2 F) (hrecv : recvOk (Model env) = true) :
   rw [hT2'] at d2 ok2 l2 s2 last2
   simp only [seg_length, List.length_append, List.length_singleton] at d2 l2
   simp only at ok2
-  -- the finals and γ
+  -- the finals, γ and τ'
   have e3 : t3 = ⟨t2.s ++ (List.range 3).map (fin env), t2.d, t2.ok⟩ := by
     rw [← hT3, recv_def]; simp [fin, d2, ← Nat.two_mul]
-  have e4 : t4 = ⟨t3.s ++ [gam env], t3.d + 1, t3.ok⟩ := by
-    rw [← hT4, draw_def, e3]; simp [gam, d2, ← Nat.two_mul]
-  have l4 : t4.s.length = 6 * nAll env + 5 := by rw [e4, e3]; simp [l2]; omega
-  -- the row weight
-  obtain ⟨tl5, e5, l5, v5⟩ := rowStage hw hrvE hR' (by omega) hN hNle t4 (by rw [l4]; omega)
-  rw [e5] at hT5
-  subst hT5
+  have e4 : t4 = ⟨t3.s ++ seg env.ch (2 * nAll env) (nLin env), t3.d + nLin env, t3.ok⟩ := by
+    rw [← hT4, drawN_model (nLin env) _ _ hnL, e3, d2]
+    simp only [seg, St.mk.injEq, and_true]
+    congr 1
+    apply List.map_congr_left
+    intro a _
+    congr 2
+    omega
+  have l4 : t4.s.length = 6 * nAll env + 4 + nLin env := by rw [e4, e3]; simp [l2, seg_length]; omega
+  have e5 : t5 = ⟨t4.s ++ [gam env], t4.d + 1, t4.ok⟩ := by
+    rw [← hT5, draw_def, e4, e3]; simp [gam, d2, ← Nat.two_mul]
+  have l5 : t5.s.length = 6 * nAll env + 5 + nLin env := by rw [e5]; simp [l4]; omega
   -- the outer check's verdict
-  have s6 : t6.s = t4.s ++ tl5 ∧ t6.d = t4.d := by rw [← hT6, assertZero_def]; exact ⟨rfl, rfl⟩
-  -- the constant offset
-  obtain ⟨tl7, e7, l7, v7⟩ := constStage h2 hw hrvE hR' (by omega) hN hNle t6 (by rw [s6.1]; simp [l4]; omega)
+  have s6 : t6.s = t5.s ∧ t6.d = t5.d := by rw [← hT6, assertZero_def]; exact ⟨rfl, rfl⟩
+  -- the constant offsets
+  obtain ⟨tl7, e7, l7, v7⟩ := constStage h2 hw hrvE hR' (by omega) hN hNle hGp (by omega) t6 (by rw [s6.1, l5]; omega)
   rw [e7] at hT7
   subst hT7
+  have L7 : ∃ tl, t7L = ⟨t6.s ++ tl7 ++ tl, t6.d, t6.ok⟩ ∧ tl.length ≤ 2 ^ 48 ∧
+      ((t6.s ++ tl7 ++ tl).length < 2 ^ 62 →
+        (WordRowsC.top (H := Model env) (⟨t6.s ++ tl7 ++ tl, t6.d, t6.ok⟩ : St F) : F) = linConst env) := by
+    rw [← hT7L]
+    by_cases h0 : env.w 8 = 0
+    · have hb : (linOf (Model env) == 0) = true := by simp [linOf, rd, h0]
+      simp only [hb, ↓reduceIte, push_def]
+      refine ⟨[zero], rfl, by simp, fun hl => ?_⟩
+      rw [top_model _ (by simp only [List.length_append, List.length_singleton] at hl ⊢; omega)]
+      simp [last, linConst, h0]
+    · have hb : (linOf (Model env) == 0) = false := by simpa [linOf, rd] using h0
+      simp only [hb, Bool.false_eq_true, ↓reduceIte]
+      obtain ⟨hwL, hRL, hRL56, -⟩ := lin_facts env hlin h0
+      have hnLe : nL = 6 + rowVarsOf (Shifted (Model env) (env.w 8)) := by
+        have hb' : (Ops.word (Model env) 8 == 0) = false := hb
+        rw [← hnLE]; simp only [linVars, linOf, rd, hb', Bool.false_eq_true, ↓reduceIte]; rfl
+      have hsub : nL - 6 = rowVarsOf (Shifted (Model env) (env.w 8)) := by
+        rw [hnLe, UInt64.add_comm]; exact UInt64.add_sub_cancel _ _
+      rw [hsub, hnLe]
+      rw [hnLe] at hGp
+      obtain ⟨tl, e, l, v⟩ := constStageL h2 hwL rfl hRL hRL56 hN hNle hGp (by omega) ⟨t6.s ++ tl7, t6.d, t6.ok⟩
+        (by simp [s6.1, l5]; omega)
+      refine ⟨tl, e, l, fun hl => ?_⟩
+      rw [v hl]
+      simp [linConst, nLin, h0]
+  obtain ⟨tl7L, e7L, l7L, v7L⟩ := L7
+  subst e7L
   -- the inner rounds
-  have s8 : t8.s = t6.s ++ tl7 ++ [last t8.s] ∧ t8.d = t6.d ∧ t8.ok = t6.ok := by
-    rw [← hT8, push_def]; simp [last]
+  have s8 : t8.s = t6.s ++ tl7 ++ tl7L ++ [last t8.s] ∧ t8.d = t6.d ∧ t8.ok = t6.ok := by
+    rw [← hT8, push_def]; exact ⟨by rw [last_snoc], rfl, rfl⟩
   have hwvN : (6 + wv).toNat = nIn env := by
     rw [WiringCSound.u_add (by simp only [UInt64.reduceToNat]; omega), hV]; rfl
-  have d6 : t6.d = 2 * nAll env + 1 := by rw [s6.2, e4, e3, d2]; simp; omega
-  have l8 : t8.s.length ≤ 6 * nAll env + 5 + 2 ^ 41 + 2 ^ 48 + 1 := by
-    rw [s8.1, s6.1]; simp only [List.length_append, List.length_singleton, l4]; omega
+  have d6 : t6.d = 2 * nAll env + nLin env + 1 := by rw [s6.2, e5, e4, e3, d2]; simp; omega
+  have l8 : t8.s.length ≤ 6 * nAll env + 5 + nLin env + 2 ^ 48 + 2 ^ 48 + 1 := by
+    rw [s8.1, s6.1]; simp only [List.length_append, List.length_singleton, l5]; omega
   obtain ⟨d9, ok9, l9, ⟨mid9, s9⟩, last9⟩ := quadRounds_model (env := env) h2 (Qi env)
-    (seg env.ch (2 * nAll env + 1) (nIn env)) [] t8 (6 + wv) (by rw [hwvN, seg_length])
+    (seg env.ch (2 * nAll env + nLin env + 1) (nIn env)) [] t8 (6 + wv) (by rw [hwvN, seg_length])
     (by rw [seg_length]; simp only [nIn] at l8 ⊢; omega)
     (fun j hj => by rw [seg_length] at hj; rw [seg_getD _ _ _ _ hj, s8.2.1, d6])
     (fun j hj => by rw [seg_length] at hj; simp [Qi, s8.2.1, d6, seg_length, Nat.min_eq_left (Nat.le_of_lt hj)])
@@ -846,83 +1109,125 @@ theorem receive_model (h2 : Char2 F) (hrecv : recvOk (Model env) = true) :
   -- the value
   have e10 : t10 = ⟨t9.s ++ [val env], t9.d, t9.ok⟩ := by
     rw [← hT10, recv_def]; simp [val, d9, s8.2.1, d6]
-  -- the step weight
-  obtain ⟨tl11, e11, l11, v11⟩ := weightStage hw hrvE hR' (by omega) hV hV64 hN hNle t10
+  -- the step weights
+  obtain ⟨tl11, e11, l11, v11⟩ := weightStage hw hrvE hR' (by omega) hV hV64 hN hNle hρB hGp (by omega) t10
     (by rw [e10]; simp [l9]; simp only [nIn] at l8 ⊢; omega)
   rw [e11] at hT11
   subst hT11
   subst e10
-  have l2' : t2.s.length = 6 * nAll env + 1 := by omega
-  have s3 : t3.s = t2.s ++ (List.range 3).map (fin env) := by rw [e3]
-  have s4 : t4.s = t2.s ++ ((List.range 3).map (fin env) ++ [gam env]) := by rw [e4, s3]; simp
   have l10 : (t9.s ++ [val env]).length < 2 ^ 52 := by
     simp [l9]; simp only [nIn] at l8 ⊢; omega
   dsimp only at l11
   simp only [List.length_append, List.length_singleton] at l11 l10
-  have hA : t9.s.length + 1 + tl11.length + 1 < 2 ^ 59 := by
+  have l11' : (t9.s ++ [val env] ++ tl11).length ≤ 2 ^ 58 + 2 ^ 42 := by
     have hm : max (t9.s.length + 1) (2 ^ 58) = 2 ^ 58 := Nat.max_eq_right (by omega)
-    rw [hm] at l11
-    exact Nat.lt_of_le_of_lt (Nat.succ_le_succ l11) (by decide)
-  -- the scratch list's length, and the guard after the step weight
+    rw [hm] at l11; simp only [List.length_append, List.length_singleton]; omega
+  have L11 : ∃ tl, t11L = ⟨t9.s ++ [val env] ++ tl11 ++ tl, t9.d, t9.ok⟩ ∧
+      (t9.s ++ [val env] ++ tl11 ++ tl).length ≤ 2 ^ 58 + 2 ^ 43 ∧
+      ((t9.s ++ [val env] ++ tl11 ++ tl).length < 2 ^ 58 →
+        (WordRowsC.top (H := Model env) (⟨t9.s ++ [val env] ++ tl11 ++ tl, t9.d, t9.ok⟩ : St F) : F) =
+          linWeight env) := by
+    rw [← hT11L]
+    by_cases h0 : env.w 8 = 0
+    · have hb : (linOf (Model env) == 0) = true := by simp [linOf, rd, h0]
+      simp only [hb, ↓reduceIte, push_def]
+      refine ⟨[zero], rfl, by simp only [List.length_append, List.length_singleton] at l11' ⊢; omega, fun hl => ?_⟩
+      rw [top_model _ (by simp only [List.length_append, List.length_singleton] at hl ⊢; omega)]
+      simp [last, linWeight, h0]
+    · have hb : (linOf (Model env) == 0) = false := by simpa [linOf, rd] using h0
+      simp only [hb, Bool.false_eq_true, ↓reduceIte]
+      obtain ⟨hwL, hRL, hRL56, hwvL⟩ := lin_facts env hlin h0
+      have hnLe : nL = 6 + rowVarsOf (Shifted (Model env) (env.w 8)) := by
+        have hb' : (Ops.word (Model env) 8 == 0) = false := hb
+        rw [← hnLE]; simp only [linVars, linOf, rd, hb', Bool.false_eq_true, ↓reduceIte]; rfl
+      have hsub : nL - 6 = rowVarsOf (Shifted (Model env) (env.w 8)) := by
+        rw [hnLe, UInt64.add_comm]; exact UInt64.add_sub_cancel _ _
+      have hnLin : nLin env = 6 + (decode (linW env)).rowVars := by simp [nLin, h0]
+      rw [hsub, hnLe]
+      rw [hnLe] at hρB hGp
+      obtain ⟨tl, e, l, v⟩ := weightStageL hwL rfl hRL hRL56 (by rw [hV, hwvL]) (by omega) hN hNle
+        hρB hGp (by omega) ⟨t9.s ++ [val env] ++ tl11, t9.d, t9.ok⟩
+        (by simp only [List.length_append, List.length_singleton] at l11' ⊢; omega)
+      refine ⟨tl, e, ?_, fun hl => ?_⟩
+      · dsimp only at l
+        simp only [List.length_append, List.length_singleton] at l l11' ⊢
+        omega
+      · rw [v hl, hρB, hnLin, hwvL]
+        simp [linWeight, h0, hnLin, nIn]
+  obtain ⟨tl11L, e11L, l11L, v11L⟩ := L11
+  subst e11L
+  have l2' : t2.s.length = 6 * nAll env + 1 := by omega
+  have s3 : t3.s = t2.s ++ (List.range 3).map (fin env) := by rw [e3]
+  have s5 : t5.s = t2.s ++ ((List.range 3).map (fin env) ++ seg env.ch (2 * nAll env) (nLin env) ++ [gam env]) := by
+    rw [e5, e4, s3]; simp
+  simp only [List.length_append, List.length_singleton] at l11L
+  have hA : t9.s.length + 1 + tl11.length + tl11L.length + 1 < 2 ^ 59 := by omega
+  -- the scratch list's length, and the guard after the step weights
   split
   rotate_left
   · next hg =>
-    have hG : 2 ^ 58 ≤ (t9.s ++ [val env] ++ tl11).length := by
+    have hG : 2 ^ 58 ≤ (t9.s ++ [val env] ++ tl11 ++ tl11L).length := by
       rw [len_def, WordRowsCEvalW.ofNat_lt_pow58 _ (by simp only [List.length_append, List.length_singleton]; omega)] at hg
       simp only [List.length_append, List.length_singleton] at hg ⊢
       exact Nat.le_of_not_lt hg
     simp only [push_def, assertZero_def, Bool.and_eq_true, isZeroB_iff, List.length_append,
       List.length_singleton] at hG ⊢
-    exact ⟨hA, fun h => absurd h.2 (fun e => LawfulIntegralDomain.zero_ne_one e.symm),
+    exact ⟨by omega, fun h => absurd h.2 (fun e => LawfulIntegralDomain.zero_ne_one e.symm),
       fun hle => absurd (Nat.lt_of_lt_of_le (Nat.lt_succ_of_le hG) hle) (Nat.lt_irrefl _)⟩
   next hg =>
-  have hfit' : (t9.s ++ [val env] ++ tl11).length < 2 ^ 58 := by
+  have hfit' : (t9.s ++ [val env] ++ tl11 ++ tl11L).length < 2 ^ 58 := by
     rwa [len_def, WordRowsCEvalW.ofNat_lt_pow58 _ (by simp only [List.length_append, List.length_singleton]; omega)] at hg
-  refine ⟨by simp only [push_def, assertZero_def, List.length_append, List.length_singleton]; exact hA, ?_⟩
+  refine ⟨by simp only [push_def, assertZero_def, List.length_append, List.length_singleton]; omega, ?_⟩
   refine (fun (hiff : _ ↔ _) => ⟨hiff.1, fun _ => hiff.2⟩) ?_
   -- the verdicts
   have hok6 := congrArg St.ok hT6
   rw [assertZero_def] at hok6
   simp only at hok6
-  have hok4 : t4.ok = true := by rw [e4, e3]; exact ok2
-  rw [hok4, Bool.true_and] at hok6
+  have hok5 : t5.ok = true := by rw [e5, e4, e3]; exact ok2
+  rw [hok5, Bool.true_and] at hok6
   simp only [push_def, assertZero_def, ok9, s8.2.2, ← hok6, Bool.and_eq_true, isZeroB_iff]
   -- the values
   have hfA : ∀ k, k < 3 → t3.s.getD (t2.s.length + k) zero = fin env k := by
     intro k hk; rw [s3, WiringCSound.getD_append_right, List.getD_eq_getElem?_getD]; simp [hk]
   have hfA0 : t3.s.getD t2.s.length zero = fin env 0 := by simpa using hfA 0 (by omega)
-  rw [hok4] at v5
-  have hγ : (WordRowsC.top (H := Model env) t4 : F) = gam env := by
-    rw [top_model _ (by rw [l4]; omega), s4]; simp [last]
+  have hγ : (WordRowsC.top (H := Model env) t5 : F) = gam env := by
+    rw [top_model _ (by rw [l5]; omega), e5]; exact last_snoc _ _
   have hlast2 : last t2.s = nodeRun (env.nd 2) (Qo env) [] zero (seg env.ch (nAll env) (nAll env)) := by
     rw [last2, last_snoc]
-  rw [get_len_pred t2 _ (((List.range 3).map (fin env) ++ [gam env]) ++ tl5) (by simp [s4]) (by omega) (by omega),
+  rw [get_len_pred t2 _ ((List.range 3).map (fin env) ++ seg env.ch (2 * nAll env) (nLin env) ++ [gam env])
+      s5 (by omega) (by omega),
     get_len0 t2 t3 (by omega), get_len t2 t3 1 1 rfl (by omega), get_len t2 t3 2 2 rfl (by omega),
     hfA0, hfA 1 (by omega), hfA 2 (by omega), hlast2, eqJ_model hN (by omega),
-    eqRun_model (by rw [hn, hL]; omega) (by rw [hNn, hL]; omega), hn, hL, hNn, v5]
+    eqRun_model (by simp only [UInt64.reduceToNat]; rw [hR']; omega) (by rw [hN6, hR']; omega),
+    eqRun_model (by rw [hn, hL]; omega) (by rw [hNn, hL]; omega), hn, hL, hNn, hN6, hR']
   have l9' : t9.s.length < 2 ^ 62 := by omega
   have v11' : ∀ ok, (WordRowsC.top (H := Model env) (⟨t9.s ++ [val env] ++ tl11, t9.d, ok⟩ : St F) : F) =
       (decode env.w).weight (sidesOf (gam env)) (seg env.ch (nAll env) (nOut env))
-        (seg env.ch (2 * nAll env + 1) (nIn env)) := fun _ => v11 (by simpa using hfit')
-  rw [get_len_pred t9 _ ([val env] ++ tl11) (by simp) (by omega) (by omega),
-    get_len0 t9 _ (by omega), v11']
-  have hv : (t9.s ++ [val env]).getD t9.s.length zero = val env := by simp [List.getD_eq_getElem?_getD]
+        (seg env.ch (2 * nAll env + nLin env + 1) (nIn env)) := fun _ => v11 (by simp only [List.length_append, List.length_singleton] at hfit' ⊢; omega)
+  have v11L' : ∀ ok, (WordRowsC.top (H := Model env) (⟨t9.s ++ [val env] ++ tl11 ++ tl11L, t9.d, ok⟩ : St F) : F) =
+      linWeight env := fun _ => v11L hfit'
+  rw [get_len_pred t9 _ ([val env] ++ tl11 ++ tl11L) (by simp) (by omega) (by omega),
+    get_len0 t9 _ (by omega), v11', v11L', hγ]
+  have hv : (t9.s ++ [val env] ++ tl11 ++ tl11L).getD t9.s.length zero = val env := by
+    simp [List.getD_eq_getElem?_getD]
+  have hv' : (t9.s ++ [val env]).getD t9.s.length zero = val env := by simp [List.getD_eq_getElem?_getD]
   dsimp only
-  rw [hv]
-  have hlast8 : last t8.s = add (add (add (fin env 0) (mul (gam env) (fin env 1))) (mul (mul (gam env) (gam env)) (fin env 2)))
-      ((decode env.w).constSum (sidesOf (gam env)) (seg env.ch (nAll env) (nOut env))) := by
+  rw [hv']
+  have hlast8 : last t8.s = add (add (add (add (fin env 0) (mul (gam env) (fin env 1)))
+      (mul (mul (gam env) (gam env)) (fin env 2)))
+      ((decode env.w).constSum (sidesOf (gam env)) (seg env.ch (nAll env) (nOut env)))) (mul (gam3 env) (linConst env)) := by
     rw [← hT8, push_def]
     simp only [last_snoc]
     rw [get_len0 t2 t3 (by omega), get_len t2 t3 1 1 rfl (by omega), get_len t2 t3 2 2 rfl (by omega),
-      hfA0, hfA 1 (by omega), hfA 2 (by omega), hγ, v7 (by simp [s6.1, l4]; omega)]
+      hfA0, hfA 1 (by omega), hfA 2 (by omega), hγ, v7 (by simp [s6.1, l5]; omega),
+      v7L (by simp [s6.1, l5]; omega)]
     rfl
   rw [last9, hlast8]
-  simp [outerCheck, innerCheck]
-
+  simp [outerCheck, innerCheck, gam3]
 
 end run
 
-#assert_std_axioms eqVec_mod eqVec_u64 focusPt_getD vec_low vec_high focusProd_eq focusEq_eq focusAddEqMul_eq rowVarsOf_words recvOk_words dynHom focusPt_split rowStage constStage weightStage eqJ_model eqRun_model receive_model
+#assert_std_axioms eqVec_mod eqVec_u64 focusPt_getD vec_low vec_high focusProd_eq focusEq_eq focusAddEqMul_eq rowVarsOf_words recvOk_words dynHom focusPt_split constStage weightStage eqJ_model eqRun_model receive_model
   focus_hom focus_frame
 
 end Dsig.Verifier.WordRowsCRun

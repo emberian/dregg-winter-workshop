@@ -16,17 +16,18 @@ namespace Dsig.Verifier.WordRowsCWordsValue
 
 open Dsig.Verifier.WordRowsSpec Dsig.Verifier.WordRowsCWords
 
-/-- The words `word_rows_lean::words` writes for the test's system (no lanes: word `7` is `0`). -/
+/-- The words `word_rows_lean::words` writes for the test's system (no lanes: word `7` is `0`;
+no linear rows: word `8` is `0`). -/
 def lit : List UInt64 :=
-  [4, 4, 2, 1, 8, 12, 37, 0,
+  [4, 4, 2, 1, 9, 13, 38, 0, 0,
    0, 769, 1026, 1797,
-   2, 16, 22, 29,
+   2, 17, 23, 30,
    5, 0, 0, 0, 255, 0,
    0, 1, 2, 2, 3, 3, 4,
    1, 0, 2, 1, 0, 3, 3, 0,
-   2, 9, 2, 42, 48,
+   2, 9, 2, 43, 49,
    1, 0, 0, 0, 1, 2,
-   1, 52, 55, 58,
+   1, 53, 56, 59,
    0, 0, 1,
    0, 1, 2,
    0, 1, 0, 0, 0, 2]
@@ -68,11 +69,13 @@ instance : WordRowsC.Ops Lit Unit where
 #guard WordRowsC.rowVarsOf Lit == 2
 #guard WordRowsC.wordVarsOf Lit == 2
 #guard WordRowsC.lanesOf Lit == 0
+#guard WordRowsC.linOf Lit == 0
+#guard WordRowsC.recvOk Lit
 
 /-- The same system with the affine reference numbered first (its refs and its template's groups
 swapped), as the Rust test writes it by hand. -/
 def affineFirst : List UInt64 :=
-  (lit.take 42) ++ [0, 1, 2, 1, 0, 0] ++ ((lit.drop 48).take 10) ++ [0, 0, 2, 0, 1, 0]
+  (lit.take 43) ++ [0, 1, 2, 1, 0, 0] ++ ((lit.drop 49).take 10) ++ [0, 0, 2, 0, 1, 0]
 
 /-- Those words, as `Lit` is `lit`. -/
 def AffineFirst : Type := Unit

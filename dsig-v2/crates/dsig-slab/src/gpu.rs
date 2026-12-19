@@ -518,8 +518,8 @@ pub(crate) fn maybe_upload_zerocheck_words(a: &[u64], b: &[u64], c: &[u64]) -> O
 
 /// A packed region's 729 bit sums on the device that holds its words
 /// ([`dsig_vulkan::zerocheck::ZerocheckWords::bit_sums`]).
-pub(crate) fn zerocheck_bit_sums(words: &ServiceZerocheckWords, lo: &[BinExt], hi: &[BinExt], live: Option<(&[u64], u32)>) -> Vec<BinExt> {
-    let (sums, ms) = words.bit_sums(lo, hi, live).unwrap_or_else(|e| panic!("Vulkan zerocheck bit sums failed inside try_with_gpu scope: {e}"));
+pub(crate) fn zerocheck_bit_sums(words: &ServiceZerocheckWords, lo: &[BinExt], hi: &[BinExt]) -> Vec<BinExt> {
+    let (sums, ms) = words.bit_sums(lo, hi, None).unwrap_or_else(|e| panic!("Vulkan zerocheck bit sums failed inside try_with_gpu scope: {e}"));
     record_zerocheck_kernel_ms(ms);
     sums
 }
@@ -540,34 +540,6 @@ pub(crate) fn maybe_start_zerocheck_words(
     let session = match words {
         Some(words) => words.start(eq6),
         None => ServiceZerocheck::start_words(&client, a, b, c, eq6),
-    }
-    .unwrap_or_else(|e| panic!("Vulkan zerocheck start failed inside try_with_gpu scope: {e}"));
-    record(|s| s.zerocheck_regions += 1);
-    Some(session)
-}
-
-/// [`maybe_start_zerocheck_words`] for a region weighed by `eq(tau, row)` on its live rows
-/// (`dsig_vulkan::zerocheck::GpuZerocheck::start_words_live`): `factors` gives `eq`'s low and high
-/// factor tables, `live` the mask of period `2^period_log`. The device builds the weight, folds it
-/// with the tables and returns each round's message.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn maybe_start_zerocheck_words_live(
-    words: Option<ServiceZerocheckWords>,
-    a: &[u64],
-    b: &[u64],
-    c: &[u64],
-    eq6: &[BinExt; 64],
-    factors: impl FnOnce() -> (Vec<BinExt>, Vec<BinExt>),
-    live: &[u64],
-    period_log: u32,
-) -> Option<ServiceZerocheck> {
-    if a.len() < ZEROCHECK_GPU_MIN_ROWS {
-        return None;
-    }
-    let client = scoped_client()?;
-    let session = match words {
-        Some(words) => words.start_live(eq6, factors(), live, period_log),
-        None => ServiceZerocheck::start_words_live(&client, a, b, c, eq6, factors(), live, period_log),
     }
     .unwrap_or_else(|e| panic!("Vulkan zerocheck start failed inside try_with_gpu scope: {e}"));
     record(|s| s.zerocheck_regions += 1);
