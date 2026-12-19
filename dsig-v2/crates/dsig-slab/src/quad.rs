@@ -349,7 +349,7 @@ pub(crate) fn prove_c02_rounds_on_wiring_block(
 }
 
 /// `m[i] = sum_b bit_b(words[i]) eq6[b]` on the CPU.
-fn word_values(words: &[u64], eq6: &[BinExt; 64]) -> Vec<BinExt> {
+pub(crate) fn word_values(words: &[u64], eq6: &[BinExt; 64]) -> Vec<BinExt> {
     let map = WordBitMap::new(eq6);
     dsig_field::par::map_range(words.len(), 1024, |i| map.eval(words[i]))
 }

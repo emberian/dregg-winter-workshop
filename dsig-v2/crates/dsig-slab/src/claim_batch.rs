@@ -842,61 +842,55 @@ fn prove_claim_batch_core<'a, V: ClaimView + ?Sized>(
             }
         }
     }
-    // The families' word weights at `rho`: `Gamma[b][b'] += kappa(h, b) M(h, b')` over their blocks,
-    // `M(h, b')` read through the byte table of `eq(rho, .)`.
-    let bound: Vec<(usize, Vec<BinExt>)> = families
-        .iter()
-        .flat_map(|(f, c)| {
-            let c = *c;
-            f.bind(&eq6).into_iter().map(move |(base, mut w)| {
-                w.iter_mut().for_each(|x| *x *= c);
-                (base, w)
-            })
-        })
-        .collect();
-    if !bound.is_empty() {
-        let lut = ByteLut::new(&eq6);
-        let add = |mut a: Vec<BinExt>, b: Vec<BinExt>| {
-            a.iter_mut().zip(b).for_each(|(x, y)| *x ^= y);
-            a
-        };
-        for (base, w) in &bound {
-            let (h0, h1) = (base >> k, (base + w.len()).div_ceil(d));
-            let part = par::fold_range(
-                h1 - h0,
-                1 << 10,
-                || vec![BinExt::ZERO; d * d],
-                |mut acc, i| {
-                    let h = h0 + i;
-                    let lo = (h << k).max(*base);
-                    let hi = ((h + 1) << k).min(base + w.len());
-                    let mut mrow = [BinExt::ZERO; 1 << STAGE_VARS];
-                    for (b2, m) in mrow.iter_mut().enumerate().take(d) {
-                        *m = lut.eval(words[(h << k) + b2]);
-                    }
-                    for y in lo..hi {
-                        let kv = w[y - base];
-                        if kv != BinExt::ZERO {
-                            let b = y & (d - 1);
-                            for b2 in 0..d {
-                                acc[b * d + b2] ^= kv * mrow[b2];
-                            }
-                        }
-                    }
-                    acc
-                },
-                add,
-            );
-            gm = add(gm, part);
+    // The families' word weights at `rho`, each block widened to whole groups of `2^k` words: the
+    // first `k` rounds run on them densely (`M` on the block's words through the byte table of
+    // `eq(rho, .)`), their messages added to `Gamma`'s, and what is left after the `k` folds is
+    // `kappa_k`, added into `K_k`.
+    let mut regions: Vec<(usize, Vec<BinExt>, Vec<BinExt>)> = Vec::new();
+    let mut phase = (!families.is_empty()).then(crate::slab::PhaseTimer::start);
+    for (f, c) in families {
+        // `kappa` is linear in the bit weights: binding at `c eq(rho, .)` scales it by `c`.
+        let ceq: [BinExt; 1 << LANE_VARS] = core::array::from_fn(|u| *c * eq6[u]);
+        for (base, w) in f.bind(&ceq) {
+            let lo = base & !(d - 1);
+            let len = (base + w.len()).div_ceil(d) * d - lo;
+            let kv = if lo == base && len == w.len() {
+                w
+            } else {
+                let mut kv = vec![BinExt::ZERO; len];
+                kv[base - lo..base - lo + w.len()].copy_from_slice(&w);
+                kv
+            };
+            regions.push((lo, kv, crate::quad::word_values(&words[lo..lo + len], &eq6)));
         }
+    }
+    let mut region_msg = regions.iter().fold([BinExt::ZERO; 2], |[x0, x2], (_, kv, mv)| {
+        let [y0, y2] = if kv.len() >= 2 { pair_products_c02(kv, mv) } else { [BinExt::ZERO; 2] };
+        [x0 ^ y0, x2 ^ y2]
+    });
+    if let Some(p) = phase.as_mut() {
+        p.lap("claim batch: families bound at rho, M on their blocks");
     }
     let mut dd = d;
     for _ in 0..k {
-        let (sent, r) = step_round(gamma_message(&gm, dd));
+        let [g0, g2] = gamma_message(&gm, dd);
+        let (sent, r) = step_round([g0 ^ region_msg[0], g2 ^ region_msg[1]]);
         rounds.push(sent);
         point.push(r);
         gm = gamma_fold(&gm, dd, r);
         dd /= 2;
+        region_msg = [BinExt::ZERO; 2];
+        for (_, kv, mv) in &mut regions {
+            let half = kv.len() / 2;
+            let (mut dk, mut dm) = (par::fill_vec(half, BinExt::ZERO, ROUND_JOB, |_, _| {}), par::fill_vec(half, BinExt::ZERO, ROUND_JOB, |_, _| {}));
+            let [y0, y2] = fold_round(kv, mv, r, &mut dk, &mut dm);
+            region_msg = [region_msg[0] ^ y0, region_msg[1] ^ y2];
+            *kv = dk;
+            *mv = dm;
+        }
+    }
+    if let Some(p) = phase.as_mut() {
+        p.lap("claim batch: first word rounds");
     }
     let rk = &point[LANE_VARS..LANE_VARS + k];
     let ek = dsig_binfield::poly::eq_table(rk);
@@ -912,15 +906,14 @@ fn prove_claim_batch_core<'a, V: ClaimView + ?Sized>(
         .collect();
     let mut k_tab = stage_k(n >> k, &staged);
     drop(staged);
-    for (base, w) in &bound {
-        for (i, &kv) in w.iter().enumerate() {
-            if kv != BinExt::ZERO {
-                let y = base + i;
-                k_tab[y >> k] ^= kv * ek[y & (d - 1)];
-            }
+    for (lo, kv, _) in regions {
+        for (a, x) in k_tab[lo >> k..].iter_mut().zip(kv) {
+            *a ^= x;
         }
     }
-    drop(bound);
+    if let Some(p) = phase.as_mut() {
+        p.lap("claim batch: M_k and K_k");
+    }
     let mut msg = if k_tab.len() >= 2 { pair_products_c02(&k_tab, &m_tab) } else { [BinExt::ZERO; 2] };
     for _ in k..nc - LANE_VARS {
         let (sent, r) = step_round(msg);
@@ -931,6 +924,9 @@ fn prove_claim_batch_core<'a, V: ClaimView + ?Sized>(
         msg = fold_round(&k_tab, &m_tab, r, &mut dk, &mut dm);
         k_tab = dk;
         m_tab = dm;
+    }
+    if let Some(p) = phase.as_mut() {
+        p.lap("claim batch: dense rounds");
     }
     let (value, weight) = (m_tab[0], k_tab[0]);
     Ok((rounds, point, value, weight))
@@ -1103,10 +1099,12 @@ pub fn prove_claim_batch_linear(
             (sent, tx.draw_challenge())
         })?;
     t.absorb_ext(LABEL_FINAL, &[value]);
+    let mut phase = crate::slab::PhaseTimer::start();
     let mut weights: Vec<BinExt> = claims.iter().map(|(z, _)| dsig_binfield::poly::eq_eval(z, &point)).collect();
     for (_, w, _) in linear {
         weights.push(w(&point).ok_or(ClaimBatchError::Shape)?);
     }
+    phase.lap("claim batch: weights at the end point");
     Ok((ClaimBatchProof { rounds, value }, point, weights))
 }
 
