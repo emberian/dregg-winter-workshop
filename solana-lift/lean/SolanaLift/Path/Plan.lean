@@ -146,6 +146,11 @@ theorem same_next (cx : Ctx) (ρ : Env) (t : St) (pre gs : List UInt64) (hsz : t
     Same cx ρ (nextEnv pre ρ t) t (nextSt pre.length t gs) :=
   (absStC_same cx ρ t pre hsz).withGuesses gs
 
+/-- `same_next` with the next instance's call-record words `x` after its link words. -/
+theorem same_next_ext (cx : Ctx) (ρ : Env) (t : St) (pre x gs : List UInt64) (hsz : t.regs.size = 11) :
+    Same cx ρ { ρ with vars := pre ++ linkValsC ρ t ++ x } t (nextSt pre.length t gs) :=
+  (absStC_same_ext cx ρ t pre x hsz).withGuesses gs
+
 /-- A segment instance that reaches the outermost exit charged at most its budget. -/
 theorem segRun_exit_used {cx : Ctx} {stop : Nat → Bool} {budget n : Nat} {σ : St}
     {hints h' : List Bool} {t : St} {cs : List Cond}
@@ -319,12 +324,8 @@ structure Seg where
 
 def Desc.stop (d : Desc) (pc : Nat) : Bool := d.stops.contains pc
 
-def Cond.isCall : Cond → Bool
-  | .call _ => true
-  | _ => false
-
 /-- The chain of instances from the entry `σ` (its address values taken from each description):
-each `segRun` with no call record among its conditions, every one but the last stopping with
+each `segRun`, every one but the last stopping with
 eleven registers and the next entering at `nextSt` of where it stopped (`b` sysvar words), the
 last reaching the exit. -/
 def chain (cx : Ctx) (budget b : Nat) (σ : St) : List Desc → Except String (List Seg)
@@ -333,7 +334,6 @@ def chain (cx : Ctx) (budget b : Nat) (σ : St) : List Desc → Except String (L
     match segRun cx d.stop budget d.n { σ with guesses := d.gs } d.hints with
     | .error e => .error e
     | .ok (out, _, conds) =>
-      if conds.any Cond.isCall then .error "a call record in a plan instance" else
       match out, ds with
       | .exit _, [] => .ok [⟨{ σ with guesses := d.gs }, out, conds, d⟩]
       | .next t, d' :: ds' =>
@@ -344,11 +344,18 @@ def chain (cx : Ctx) (budget b : Nat) (σ : St) : List Desc → Except String (L
         else .error "an instance stops without eleven registers"
       | _, _ => .error "the plan's last instance, and only it, reaches the exit"
 
+/-- `ρ` with the words `x` after its own: an instance's call records take their result words
+there (`St.nvar`). -/
+def withWords (ρ : Env) (x : List UInt64) : Env := { ρ with vars := ρ.vars ++ x }
+
 /-- The instances of a chain in their environments: `ρ` for the first, `nextEnv` of the sysvar
-words `pre` and where the one before stopped for each later one. -/
-def planOf (pre : List UInt64) : Env → List Seg → List Inst
-  | _, [] => []
-  | ρ, s :: rest => ⟨s.σ, ρ, s.d.stop, s.d.n, s.d.hints, s.out, s.conds⟩ :: planOf pre (nextEnv pre ρ s.out.st) rest
+words `pre` and where the one before stopped for each later one, each with its call records'
+words `xs` after (none for an instance without call records). -/
+def planOf (pre : List UInt64) : Env → List Seg → List (List UInt64) → List Inst
+  | _, [], _ => []
+  | ρ, s :: rest, xs =>
+    ⟨s.σ, withWords ρ (xs.headD []), s.d.stop, s.d.n, s.d.hints, s.out, s.conds⟩ ::
+      planOf pre (nextEnv pre (withWords ρ (xs.headD [])) s.out.st) rest xs.tail
 
 theorem chain_ne_nil {cx : Ctx} {budget b : Nat} {σ : St} {ds : List Desc} {segs : List Seg}
     (h : chain cx budget b σ ds = .ok segs) : segs ≠ [] := by
@@ -359,15 +366,13 @@ theorem chain_ne_nil {cx : Ctx} {budget b : Nat} {σ : St} {ds : List Desc} {seg
     split at h
     · cases h
     · split at h
-      · cases h
+      · cases h; simp
       · split at h
-        · cases h; simp
         · split at h
-          · split at h
-            · cases h; simp
-            · cases h
+          · cases h; simp
           · cases h
         · cases h
+      · cases h
 
 theorem chain_head {cx : Ctx} {budget b : Nat} {σ : St} {s : Seg} {rest : List Seg} :
     ∀ {ds : List Desc}, chain cx budget b σ ds = .ok (s :: rest) → s.σ = { σ with guesses := s.d.gs }
@@ -381,26 +386,24 @@ theorem chain_head {cx : Ctx} {budget b : Nat} {σ : St} {s : Seg} {rest : List 
       rw [hr] at h
       dsimp only at h
       split at h
-      · cases h
+      · cases h; rfl
       · split at h
-        · cases h; rfl
         · split at h
-          · split at h
-            · cases h; rfl
-            · cases h
+          · cases h; rfl
           · cases h
         · cases h
+      · cases h
 
 /-- **A chain that computes is a plan of linked instances that ran.** For the chain from `σ`
 with the sysvar words `pre` (`b = pre.length`), in the environments `planOf` gives from `ρ`:
 consecutive instances are linked, and each ran (`segRun` returns its outcome and conditions). -/
 theorem chain_plan {cx : Ctx} {budget : Nat} {pre : List UInt64} :
-    ∀ (ds : List Desc) (σ : St) (ρ : Env) (segs : List Seg),
+    ∀ (ds : List Desc) (σ : St) (ρ : Env) (segs : List Seg) (xs : List (List UInt64)),
       chain cx budget pre.length σ ds = .ok segs →
-      Linked cx (planOf pre ρ segs) ∧
-        ∀ J ∈ planOf pre ρ segs, ∃ h', segRun cx J.stop budget J.n J.σ J.hints = .ok (J.out, h', J.conds)
-  | [], _, _, _, h => by cases h
-  | d :: ds, σ, ρ, segs, h => by
+      Linked cx (planOf pre ρ segs xs) ∧
+        ∀ J ∈ planOf pre ρ segs xs, ∃ h', segRun cx J.stop budget J.n J.σ J.hints = .ok (J.out, h', J.conds)
+  | [], _, _, _, _, h => by cases h
+  | d :: ds, σ, ρ, segs, xs, h => by
     unfold chain at h
     cases hr : segRun cx d.stop budget d.n { σ with guesses := d.gs } d.hints with
     | error e => rw [hr] at h; cases h
@@ -410,36 +413,36 @@ theorem chain_plan {cx : Ctx} {budget : Nat} {pre : List UInt64} :
       dsimp only at h
       split at h
       · cases h
-      · split at h
-        · cases h
-          refine ⟨⟨_, rfl⟩, fun J hJ => ?_⟩
-          simp only [planOf, List.mem_cons, List.not_mem_nil, or_false] at hJ
-          subst hJ
-          exact ⟨h', hr⟩
-        · rename_i t d' ds'
+        refine ⟨⟨_, rfl⟩, fun J hJ => ?_⟩
+        simp only [planOf, List.mem_cons, List.not_mem_nil, or_false] at hJ
+        subst hJ
+        exact ⟨h', hr⟩
+      · rename_i t d' ds'
+        split at h
+        · rename_i hsz
           split at h
-          · rename_i hsz
-            split at h
-            · rename_i rest hrest
-              cases h
-              obtain ⟨hl, hj⟩ := chain_plan (d' :: ds') (absStC pre.length t) (nextEnv pre ρ t) rest hrest
-              have hne := chain_ne_nil hrest
-              obtain ⟨s1, rest', rfl⟩ : ∃ s1 rest', rest = s1 :: rest' := by
-                cases rest with
-                | nil => exact absurd rfl hne
-                | cons s1 rest' => exact ⟨s1, rest', rfl⟩
-              have hσ1 : s1.σ = nextSt pre.length t s1.d.gs := chain_head hrest
-              refine ⟨⟨⟨t, rfl, ?_⟩, hl⟩, fun J hJ => ?_⟩
-              · show Same cx ρ (nextEnv pre ρ t) t s1.σ
-                rw [hσ1]
-                exact same_next cx ρ t pre s1.d.gs hsz
-              · rw [planOf, List.mem_cons] at hJ
-                rcases hJ with rfl | hJ
-                · exact ⟨h', hr⟩
-                · exact hj J hJ
-            · cases h
+          · rename_i rest hrest
+            cases h
+            obtain ⟨hl, hj⟩ := chain_plan (d' :: ds') (absStC pre.length t)
+              (nextEnv pre (withWords ρ (xs.headD [])) t) rest xs.tail hrest
+            have hne := chain_ne_nil hrest
+            obtain ⟨s1, rest', rfl⟩ : ∃ s1 rest', rest = s1 :: rest' := by
+              cases rest with
+              | nil => exact absurd rfl hne
+              | cons s1 rest' => exact ⟨s1, rest', rfl⟩
+            have hσ1 : s1.σ = nextSt pre.length t s1.d.gs := chain_head hrest
+            refine ⟨⟨⟨t, rfl, ?_⟩, hl⟩, fun J hJ => ?_⟩
+            · show Same cx (withWords ρ (xs.headD []))
+                (withWords (nextEnv pre (withWords ρ (xs.headD [])) t) (xs.tail.headD [])) t s1.σ
+              rw [hσ1]
+              exact same_next_ext cx _ t pre (xs.tail.headD []) s1.d.gs hsz
+            · rw [planOf, List.mem_cons] at hJ
+              rcases hJ with rfl | hJ
+              · exact ⟨h', hr⟩
+              · exact hj J hJ
           · cases h
         · cases h
+      · cases h
 
 theorem laid_lt (f : SvShape → List UInt64) (hf : ∀ sh, (f sh).length = (sh.size + 7) / 8) :
     ∀ (L : List SvShape) (b : Nat), SvLaid L b → ∀ sh ∈ L, ∀ w, w < (sh.size + 7) / 8 →
@@ -470,14 +473,15 @@ theorem svRel_slot_pre {sv : SvmSyscalls.SysvarTable}
   rw [List.getD_eq_getElem?_getD (l := slotWords sv ++ rest), List.getElem?_append_left hlt',
     ← List.getD_eq_getElem?_getD]
 
-theorem planOf_env {pre : List UInt64} {P : Env → Prop} (hP : ∀ ρ t, P ρ → P (nextEnv pre ρ t)) :
-    ∀ (segs : List Seg) (ρ : Env), P ρ → ∀ J ∈ planOf pre ρ segs, P J.ρ
-  | [], _, _, _, h => by cases h
-  | s :: rest, ρ, h, J, hJ => by
+theorem planOf_env {pre : List UInt64} {P : Env → Prop} (hP : ∀ ρ t, P ρ → P (nextEnv pre ρ t))
+    (hW : ∀ ρ x, P ρ → P (withWords ρ x)) :
+    ∀ (segs : List Seg) (ρ : Env) (xs : List (List UInt64)), P ρ → ∀ J ∈ planOf pre ρ segs xs, P J.ρ
+  | [], _, _, _, _, h => by cases h
+  | s :: rest, ρ, xs, h, J, hJ => by
     rw [planOf, List.mem_cons] at hJ
     rcases hJ with rfl | hJ
-    · exact h
-    · exact planOf_env hP rest _ (hP ρ s.out.st h) J hJ
+    · exact hW ρ _ h
+    · exact planOf_env hP hW rest _ _ (hP _ s.out.st (hW ρ _ h)) J hJ
 
 set_option maxHeartbeats 1000000 in
 /-- **A plan's template and its instances' conditions give `Svm.bpfExecute`.** For a certified
@@ -496,9 +500,9 @@ theorem bpfExecute_of_chain (invoke : Svm.Invoker) (env : Svm.ExecEnv) {elf : By
     {sh : RunShape} {known : List (Nat × UInt8)} {budget : Nat} {ds : List Desc} {segs : List Seg}
     (hchain : chain (liftCtx rc.image rc.prog sh known) budget (slotWords (tableOf env.sysvars)).length
       (runSt rc.prog sh []) ds = .ok segs)
-    {space : ByteArray}
+    {space : ByteArray} {xs : List (List UInt64)}
     (hconds : ∀ J ∈ planOf (slotWords (tableOf env.sysvars))
-      (spaceEnv rc.prog space (slotWords (tableOf env.sysvars))) segs, ∀ c ∈ J.conds, c.holds J.ρ)
+      (spaceEnv rc.prog space (slotWords (tableOf env.sysvars))) segs xs, ∀ c ∈ J.conds, c.holds J.ρ)
     (hcache : ∀ sh ∈ slotSysvars, ∃ d, env.sysvars.byId sh.id = some d ∧ d.size = sh.size)
     {t : Svm.TxnCtx} {instr : Svm.InstrInfo} {sr : Svm.Serialized}
     (ok : Svm.serializeParameters (Svm.SerializeCfg.ofFeatures env.features) t instr false = .ok sr)
@@ -514,7 +518,7 @@ theorem bpfExecute_of_chain (invoke : Svm.Invoker) (env : Svm.ExecEnv) {elf : By
     (cu : Nat) (hcu : cu < 2 ^ 63) (heapMax : env.heapSize ≤ Svm.heapMax)
     (hbud : Svm.heapCost env.heapSize + budget ≤ cu) :
     ∃ I rest, planOf (slotWords (tableOf env.sysvars))
-        (spaceEnv rc.prog space (slotWords (tableOf env.sysvars))) segs = I :: rest ∧
+        (spaceEnv rc.prog space (slotWords (tableOf env.sysvars))) segs xs = I :: rest ∧
       Svm.bpfExecute invoke env t instr cu ⟨rc.loaded, rc.loaded.toProgram env.features⟩ false =
         spaceReturn (.ofFeatures env.features) sr t instr (sr.inputRegions t instr)
           (fun i => finalBytes (liftCtx rc.image rc.prog sh known) (planLast I rest).out.st
@@ -522,7 +526,7 @@ theorem bpfExecute_of_chain (invoke : Svm.Invoker) (env : Svm.ExecEnv) {elf : By
           (((planLast I rest).out.st.regs[0]!).eval (planLast I rest).ρ)
           (cu - Svm.heapCost env.heapSize - (planLast I rest).out.st.used) := by
   let pre := slotWords (tableOf env.sysvars)
-  obtain ⟨hl, hj⟩ := chain_plan (pre := pre) ds _ (spaceEnv rc.prog space pre) segs hchain
+  obtain ⟨hl, hj⟩ := chain_plan (pre := pre) ds _ (spaceEnv rc.prog space pre) segs xs hchain
   have hne := chain_ne_nil hchain
   obtain ⟨s1, srest, rfl⟩ : ∃ s1 srest, segs = s1 :: srest := by
     cases segs with
@@ -531,10 +535,11 @@ theorem bpfExecute_of_chain (invoke : Svm.Invoker) (env : Svm.ExecEnv) {elf : By
   have hσ1 : s1.σ = runSt rc.prog sh s1.d.gs := chain_head hchain
   have henv := planOf_env (pre := pre)
     (P := fun ρ => ρ.ver = rc.prog.version ∧ ρ.crypto = svmCrypto ∧ ∃ rest, ρ.vars = pre ++ rest)
-    (fun ρ t ⟨h1, h2, _⟩ => ⟨h1, h2, _, rfl⟩) (s1 :: srest) (spaceEnv rc.prog space pre)
-    ⟨rfl, rfl, [], by simp [spaceEnv, pre]⟩
+    (fun ρ t ⟨h1, h2, _⟩ => ⟨h1, h2, _, rfl⟩)
+    (fun ρ x ⟨h1, h2, r, hr⟩ => ⟨h1, h2, r ++ x, by simp [withWords, hr]⟩) (s1 :: srest)
+    (spaceEnv rc.prog space pre) xs ⟨rfl, rfl, [], by simp [spaceEnv, pre]⟩
   refine ⟨_, _, rfl, bpfExecute_of_liftPlan invoke env rc slots (gs := s1.d.gs) hσ1
-    (vars := pre) rfl hl (fun J hJ => ?_) ok lay hsh hspace hok hregs hstack hheap hknown hco hgs htop cu
+    (vars := pre ++ xs.headD []) rfl hl (fun J hJ => ?_) ok lay hsh hspace hok hregs hstack hheap hknown hco hgs htop cu
     hcu heapMax hbud⟩
   obtain ⟨hv, hcr, rest, hvars⟩ := henv J hJ
   exact ⟨⟨hj J hJ, hconds J hJ⟩, hv, svRel_slot_pre (fun sh hm => by

@@ -183,6 +183,8 @@ structure CS where
   outside : Nat := 0
   /-- The descriptions of the instances since the last break, for a run with none its plan. -/
   descs : Array Desc := #[]
+  /-- Each instance's call-record words, after its entry's words (`planOf`'s `xs`). -/
+  xs : Array (List UInt64) := #[]
 
 /-- What stays fixed over one run's census. -/
 structure Fixed where
@@ -354,7 +356,8 @@ def segment (F : Fixed) (c : CS) : Except String (CS × Bool) := do
     | some I =>
       { c with τ := I.out.st, env := I.ρ, first := false, st, si, lines := c.lines.push line,
                insts := c.insts + 1, unlowered := c.unlowered + (if o.lowered == "low" then 0 else 1),
-               descs := c.descs.push ⟨if ended then [] else [stopPc], o.insns + 2, hints.toList, gs.toList⟩ }
+               descs := c.descs.push ⟨if ended then [] else [stopPc], o.insns + 2, hints.toList, gs.toList⟩,
+               xs := c.xs.push (I.ρ.vars.drop ρ0.vars.length) }
     | none =>
       { c with τ := resync F.cx c.τ st stores (F.d.cu - st.cu.toInt.toNat), first := false, st, si,
                lines := c.lines.push line, insts := c.insts + 1, breaks := c.breaks + 1 }
