@@ -49,6 +49,21 @@ theorem sail_sar {n m : Nat} (a : BitVec n) (b : BitVec m) :
     shift_bits_right_arith a b = a.sshiftRight b.toNat := by
   simp [shift_bits_right_arith, BitVec.toNatInt]
 
+theorem sail_extractLsb_zero {w : Nat} (x : BitVec w) (hi : Nat) :
+    Sail.BitVec.extractLsb x hi 0 = x.setWidth (hi - 0 + 1) := by
+  apply BitVec.eq_of_toNat_eq
+  simp [Sail.BitVec.extractLsb, BitVec.extractLsb_toNat]
+
+theorem setWidth_signExtend_of_le {w : Nat} (x : BitVec w) {u v : Nat} (h : u ≤ v) :
+    (x.signExtend v).setWidth u = x.signExtend u := by
+  ext i hi
+  have hv : i < v := Nat.lt_of_lt_of_le hi h
+  simp [BitVec.getElem_signExtend, BitVec.getElem_setWidth, hv]
+
+/-- A value of width `w` is its own residue modulo any `m ≥ 2 ^ w`. -/
+theorem toNat_mod_of_le {w : Nat} (x : BitVec w) (m : Nat) (h : 2 ^ w ≤ m) : x.toNat % m = x.toNat :=
+  Nat.mod_eq_of_lt (Nat.lt_of_lt_of_le x.isLt h)
+
 theorem sail_extractLsb_toNat {w : Nat} (x : BitVec w) (hi lo : Nat) :
     (Sail.BitVec.extractLsb x hi lo).toNat = (x.toNat >>> lo) % 2 ^ (hi - lo + 1) :=
   BitVec.extractLsb_toNat ..
@@ -56,6 +71,10 @@ theorem sail_extractLsb_toNat {w : Nat} (x : BitVec w) (hi lo : Nat) :
 namespace Derive
 
 open Lean Meta Elab Command Tactic
+
+register_option derive_sem.trace : Bool := {
+  defValue := false
+  descr := "derive_sem: log the normal form and the words with no reducible match" }
 
 /-- The semantic functions of the table's operator codes (unfolded on both sides). -/
 def opDefs : Array Name :=
@@ -68,11 +87,14 @@ def opLaws : Array Name :=
   #[``RvLift.SailBridge.sail_slt, ``RvLift.SailBridge.sail_sltu,
     ``LeanRV64D.Functions.sign_extend, ``Sail.BitVec.signExtend, ``LeanRV64D.Functions.log2_xlen,
     ``RvLift.SailBridge.sail_shl, ``RvLift.SailBridge.sail_shr, ``RvLift.SailBridge.sail_sar,
-    ``RvLift.SailBridge.sail_extractLsb_toNat, ``BitVec.sshiftRight']
+    ``RvLift.SailBridge.sail_extractLsb_toNat, ``RvLift.SailBridge.toNat_mod_of_le,
+    ``RvLift.SailBridge.sail_extractLsb_zero, ``RvLift.SailBridge.setWidth_signExtend_of_le,
+    ``BitVec.setWidth_add, ``BitVec.sshiftRight']
 
 /-- Sail's monad plumbing and the register-write lemma (fixed). -/
 def sailDefs : Array Name :=
-  #[``bind, ``EStateM.bind, ``pure, ``EStateM.pure, ``RvLift.SailBridge.wX_bits_eq]
+  #[``bind, ``EStateM.bind, ``pure, ``EStateM.pure, ``RvLift.SailBridge.wX_bits_eq,
+    ``LeanRV64D.Functions.get_arch_pc, ``LeanRV64D.Functions.get_next_pc]
 
 /-- The fixed recipe, `conv => simp [...]`, on `e`; `extra` are further simp arguments as
 source text (they may name the local hypotheses). Returns the normal form and `e = nf`. -/
@@ -169,7 +191,9 @@ partial def reify (st : Array Expr) (s : Expr) (cs : Array Cand) (v : Expr) : Te
     return mkApp (mkConst ``RvLift.Isa.Term.reg) v.appArg!
   if v.isAppOfArity ``RvLift.Isa.State.pc 1 && v.appArg! == s then
     return mkConst ``RvLift.Isa.Term.pc
-  for tr in [TransparencyMode.reducible, TransparencyMode.default] do
+  for tr in [TransparencyMode.reducible] do
+    if tr == .default && (← getOptions).getBool `derive_sem.trace false then
+      logInfo m!"no reducible match for{indentExpr v}"
     for c in cs do
       let r? ← withNewMCtxDepth do
         let hs ← (List.range c.nHoles).toArray.mapM fun _ => mkFreshExprMVar none
@@ -227,8 +251,10 @@ open Lean Meta Elab Command Derive in
       let runE ← instantiateMVars runE
       let lhs := mkApp runE σ
       let some execN := runE.getAppFn.constName? | throwError "derive_sem: run is not a constant application"
-      let (nf, p) ← normalize lhs #[toString execN, "RvLift.SailBridge.rX_bits_eq σ s h"]
+      let (nf, p) ← normalize lhs #[toString execN, "RvLift.SailBridge.rX_bits_eq σ s h",
+        "RvLift.SailBridge.readReg_eq hpc.1", "RvLift.SailBridge.readReg_eq hpc.2"]
       let t2 ← IO.monoMsNow
+      if (← getOptions).getBool `derive_sem.trace false then logInfo m!"normal form{indentExpr nf}"
       unless nf.isAppOfArity ``EStateM.Result.ok 5 do
         throwError "derive_sem: not a retiring run{indentExpr nf}"
       let ex := nf.getAppArgs[3]!
