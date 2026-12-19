@@ -33,7 +33,9 @@ batch's `β` and rounds (`tv - wk`) · `λ, λ2` (`draw_row_coins`, after the sh
 
 * `ChkI`: the index sum-check from `rv` (degree 2, `w` rounds) ends at `access · M(r)`, with
   `M(r) = eq(r_≥wk, 0) Σ_c γ_c t_c + γ_a idx~(r)` (`entry_eval` for one part at `first = 0`);
-* `ChkT`: the target batch: from `Σ_c β^c t_c`, degree 2 over the part's free variables, ends at
+* `ChkT`: the part's column values are one per column (the shape check `verify_in` makes on
+  `t_vals` before any check; a longer list would batch entries the index check never reads), and the
+  target batch: from `Σ_c β^c t_c`, degree 2 over the part's free variables, ends at
   `value · Σ_c β^c eq(column_point_c, x)` (`verify_batch_in`, `TargetPart::column_point`);
 * `ChkS`: the host's shares are `(access, rv)`;
 * `ChkR`: the row sum-check from `row_target` (degree `max(d + 2, 3)`, `n` rounds) ends at
@@ -45,6 +47,11 @@ batch's `β` and rounds (`tv - wk`) · `λ, λ2` (`draw_row_coins`, after the sh
 Each formula is in its model form (`1 - x` for `1 ^ x`, `mle` of a weight table for its closed form,
 `rlc` for the Horner sum); `PointerLinkRust` proves the Rust forms equal to them in characteristic 2,
 and `PanZk.Zkvm.TransparentLinksSound` proves the transparent verifier program computes them.
+
+**The error** (`errorNumerator`). Stage 1 costs `6 + K + n + 1 + d + 2w`, counted round by round in
+`verify_in`'s coin order: `τ` and `α` are drawn before `r`, so the batched mirror defect is a grid
+test over `(τ, μ, α, r)` with degrees `1, 0, 1, 2`, run beside the lookup's grid test over the coins
+and beside the index sum-check. The earlier counted form was `(6 + K + n + 1 + 2w) + (2w + n + d)`.
 
 `V.ClaimsHold`: the three claims `verify_in` returns hold on the segments' extensions (`Layout::lift`
 places a segment in the table; that step is the caller's).
@@ -60,8 +67,8 @@ its value words are the entry's columns (the zero record past the part) and its 
 
 **Not modelled.** Several hosts or parts, `shared_batches` (SemVM's links), targets that are not
 indexed, the description `bind` absorbs when the link is not bound, Fiat-Shamir (challenges are the
-coordinates of `u`), and the proof-shape checks (a message of the wrong length is a rejected round
-here, `scRunNodes`).
+coordinates of `u`), and the proof-shape checks other than the one on `t_vals` (a round of the wrong
+length is a rejected round here, `scRunNodes`; the row values are read at fixed positions).
 -/
 
 namespace Dsig.Piop.PointerLink
@@ -281,7 +288,9 @@ def runT (u : List R) : Option R :=
 def tbv (u : List R) : R := P.tbv (u.take L.c3)
 /-- `weight_eval`: `Σ_c β^c eq(column_point_c, x)`. -/
 def wT (u : List R) : R := Spine.rlc (βt L u) ((List.range L.C).map fun c => mle (eqTab (colPt L u c)) (xt L u))
-abbrev ChkT (u : List R) : Prop := runT L P node u = some (mul (tbv L P u) (wT L u))
+/-- The target batch, with `verify_in`'s shape check on the column values (`t_vals.len()` is the
+number of columns). -/
+abbrev ChkT (u : List R) : Prop := (tv L P u).length = L.C ∧ runT L P node u = some (mul (tbv L P u) (wT L u))
 /-- The part's segment point: the free point with the entry point `r_<wk` spliced in at `slot_vars`. -/
 def ptT (u : List R) : List R := (xt L u).take L.sv ++ (rI L u).take L.wk ++ (xt L u).drop L.sv
 
@@ -373,13 +382,12 @@ end V
 
 /-! ## 6. The error -/
 
-/-- The soundness-error numerator, stage by stage: the coins and the index side (a misread port:
-the lookup defect over `τ_b, γ, τ, μ` and the index sum-check; a chunk that is not one-hot: the
-batched mirror defect over `r, τ, α`), the target batch, `λ, λ2`, the row sum-check, the host
-batch and the pointer batch. -/
+/-- The soundness-error numerator, stage by stage, in `verify_in`'s coin order: the coins and the
+index rounds (`6 + K + n + 1 + d` for the coins, `2w` for the index rounds), the target batch, `λ, λ2`,
+the row sum-check, the host batch and the pointer batch. -/
 def errorNumerator (L : Shape) : Nat :=
-  ((6 + L.K + (L.n + 1)) + 2 * L.w) + (2 * L.w + (L.n + L.d))
-    + ((L.C - 1) + 2 * L.ft) + 2 + L.D * L.n + (L.K + 2 * L.st) + ((2 * L.d - 1) + 2 * 6)
+  (6 + L.K + L.n + 1 + L.d) + 2 * L.w + ((L.C - 1) + 2 * L.ft) + 2 + L.D * L.n + (L.K + 2 * L.st)
+    + ((2 * L.d - 1) + 2 * 6)
 
 end One
 

@@ -7,7 +7,7 @@ import Dsig.Tactics.StdAxioms
 
 Pieces of the round-by-round soundness of the one-part, one-host pointer link model
 (`Dsig.Piop.PointerLinkVerifier`), in the framework of `Dsig.Spine.IntMulSound` (`Red`, `Red.Sound`).
-The end theorem `pointer_link_sound` is not yet in the tree; this file proves:
+The end theorem is `PointerLinkOneEnd.pointer_link_sound`; this file proves:
 
 * `batchRed_sound`: `PointerLinkCo::verify_batch_in` as a reduction. `β` (`betaRed`, at most
   `|claims| - 1` values hide a false claim, `Spine.batch_bad_challenges_le`), the degree-2 sum-check
