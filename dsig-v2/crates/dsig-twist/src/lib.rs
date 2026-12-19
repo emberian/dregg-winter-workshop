@@ -31,7 +31,10 @@ pub use protocol::{
     claim_holds, continuation_hidden_products, continuation_hidden_sends, hidden_products, hidden_sends, prove,
     prove_continuation_with_channel, prove_with_channel, verify, verify_continuation_with_algebra, verify_with_algebra,
 };
-pub use shared::{SharedProof, prove_shared, reduction_degree, verify_shared};
+pub use shared::{
+    Segment, SharedProof, bind_shared_header, prove_shared, prove_shared_with_channel, reduction_degree, shared_hidden_products,
+    shared_hidden_sends, verify_shared, verify_shared_with_algebra,
+};
 pub use umem::{
     UmemError, UmemMemory, UmemOpening, UmemUniformLayout, UmemUniformState, commit_umem_uniform, open_umem_uniform,
     umem_bit_vars, umem_uniform_plan, verify_umem_uniform,

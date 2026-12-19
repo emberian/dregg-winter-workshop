@@ -37,19 +37,47 @@
 //! from which the verifier evaluates every factor, and the opening checks the row at one random
 //! row point: one claim. A lane reduction turns the word claim `rv^(rho, r')` into a bit-column
 //! claim for the consumer.
+//!
+//! # Modes
+//!
+//! One prover ([`prove_shared_with_channel`]) and one verifier ([`verify_shared_with_algebra`])
+//! serve every mode. The prover sends each field element through a [`TwistTx`] and the verifier
+//! computes on a [`TwistAlgebra`]'s values, so a caller that pads the sends with committed
+//! randomness and carries the verifier's values as linear forms (`dsig_slab::hidden`) runs the
+//! argument hiding, with no second protocol; [`prove_shared`] and [`verify_shared`] are the
+//! transparent mode. The verifier multiplies two sent values [`shared_hidden_products`] times.
+//!
+//! # Segments
+//!
+//! With a [`Segment`], the proof is one segment of a longer execution: the memory after its last
+//! cycle is committed (`final_root`), and the memory before its first cycle may be committed too
+//! (`Init::Committed`), so a segment's final memory is the next one's initial memory. After read
+//! checking the prover sends `M_final~(r_addr)` (and, when committed, `M_init~(r_addr)`), each with
+//! its blinding half's value, and value evaluation also proves
+//! `M_final~(r_addr) + M_init~(r_addr) = sum_(l, j) H(l, j) inc^(l, j)` (in characteristic 2 the
+//! final memory is the initial memory plus every increment): with `h` drawn after those values
+//! its kernel is `lt(j, r_cyc) + h` and its claim gains `h (M_final~ + M_init~)`. No round and
+//! no degree are added. The lane reduction then also reduces the blinded memory words
+//! `(1 + b*) M~ + b* B~` at `r_addr` to claims at `(lane, r_addr, b*)` on the committed snapshots
+//! (`BoundaryClaim`), which the caller opens against `final_root` and the initial root.
 
-use dsig_binfield::poly::eq_table;
+use dsig_binfield::poly::{eq_table, mle_eval_gf64};
 use dsig_binfield::wire::{Reader, Writer};
 use dsig_binfield::{BinExt, BinTranscript, ChallengeField, GF2_64};
 use dsig_field::par;
-use dsig_field::sumcheck::{bind, encode_round_evals, reduce_round};
+use dsig_field::sumcheck::{bind, encode_round_evals};
 
-use crate::params::{ColumnClaim, ColumnId, Init, LANE_VARS, TwistError, TwistParams};
-use crate::protocol::{Laps, address_bit_sums, bind_statement, bucket_sums, digit_range, lane_sums, word_of_lanes};
+use crate::params::{BoundaryClaim, ColumnClaim, ColumnId, Init, LANE_VARS, TwistError, TwistParams, UmemBoundaryClaims, UmemRoot};
+use crate::protocol::{
+    Laps, PlainAlgebra, PlainHeader, PlainTx, TwistAlgebra, TwistHeader, TwistTx, address_bit_sums, bucket_sums, digit_range,
+    lane_sums, word_of_lanes,
+};
 use crate::sumcheck::{dense_round, eq_points, lane_weight, lt_points, lt_table_first_boolean, product3_round};
 use crate::witness::TwistWitness;
+use crate::zk::{ZkBoundaryWitness, boundary_blinding_rank};
 
-/// A proof of the one-address argument. Its shape is fixed by the parameters.
+/// A proof of the one-address argument. Its shape is fixed by the parameters and, for a
+/// segment, by whether the initial memory is committed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SharedProof<F = BinExt> {
     /// `rv^(rho, r')`.
@@ -60,6 +88,10 @@ pub struct SharedProof<F = BinExt> {
     pub read_rounds: Vec<Vec<F>>,
     /// `[RA~(r_addr, r_cyc), Val~(r_addr, r_cyc)]`.
     pub read_evals: [F; 2],
+    /// A segment with a committed initial memory: `[M_init~(r_addr), B_init~(r_addr)]`.
+    pub init_eval: Option<[F; 2]>,
+    /// A segment: `[M_final~(r_addr), B_final~(r_addr)]`.
+    pub final_eval: Option<[F; 2]>,
     /// Value evaluation: `port_vars + log_t` rounds of degree 3.
     pub value_rounds: Vec<Vec<F>>,
     /// `[H~(rho_5, r_5), inc^(rho_5, r_5)]`.
@@ -68,9 +100,12 @@ pub struct SharedProof<F = BinExt> {
     pub reduce_rounds: Vec<Vec<F>>,
     /// The used entries of the row at `r_6` ([`TwistParams::row_used`]).
     pub row: Vec<F>,
-    /// Lane reduction of `rv^(rho, r')`.
+    /// Lane reduction of `rv^(rho, r')` (and of a segment's blinded memory words).
     pub lane_rounds: Vec<Vec<F>>,
     pub lane_eval: F,
+    /// A segment: the blinded final memory at `(lane, r_addr, b*)`, then the initial one when
+    /// committed.
+    pub mem_lane_evals: Vec<F>,
 }
 
 /// Degree of a reduction round: the carry chain over the digits times the cycle weight, at least
@@ -79,32 +114,89 @@ pub fn reduction_degree(params: &TwistParams) -> usize {
     (params.d() + 1).max(3)
 }
 
+/// The memory ends of a segment ([`crate::shared`], "Segments"): the commitment to the memory
+/// after the last cycle; the memory before the first is the statement's [`Init`], committed or
+/// public.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Segment {
+    pub final_root: UmemRoot,
+}
+
+/// Number of memory snapshots a proof's lane reduction reaches: none for a whole execution, the
+/// final one for a segment, and the initial one too when it is committed.
+fn snapshots(segment: Option<bool>) -> usize {
+    match segment {
+        None => 0,
+        Some(init_committed) => 1 + usize::from(init_committed),
+    }
+}
+
+/// Field elements a prover sends: the proof's elements. `segment` is `Some(init_committed)` for a
+/// segment.
+pub fn shared_hidden_sends(params: &TwistParams, segment: Option<bool>) -> usize {
+    let (kappa, tau, nu) = (params.log_k, params.log_t, params.port_vars);
+    let m = snapshots(segment);
+    1 + params.wide_bits().len()
+        + 2 * kappa
+        + 3 * tau
+        + 2
+        + 2 * m
+        + 3 * (nu + tau)
+        + 2
+        + tau * reduction_degree(params)
+        + params.row_used()
+        + 2 * LANE_VARS
+        + 1
+        + m
+}
+
+/// Products of two sent values the verifier takes: one at the end of read checking, one at the
+/// end of value evaluation, and in the reduction's summand the carry chain (four a digit past
+/// the first with ports, one without) and one mirror product per one-hot digit.
+pub fn shared_hidden_products(params: &TwistParams) -> usize {
+    let chain = if params.port_vars > 0 { 4 * (params.d() - 1) } else { params.d() - 1 };
+    let mirrors = (0..params.d()).filter(|&i| params.is_wide(i)).count();
+    2 + chain + mirrors
+}
+
 impl<F: ChallengeField> SharedProof<F> {
-    fn shape_ok(&self, params: &TwistParams) -> bool {
+    fn shape_ok(&self, params: &TwistParams, segment: Option<bool>) -> bool {
         let rounds_ok = |rounds: &[Vec<F>], count: usize, deg: usize| rounds.len() == count && rounds.iter().all(|m| m.len() == deg);
         let (kappa, tau) = (params.log_k, params.log_t);
         self.link_evals.len() == params.wide_bits().len()
             && self.read_rounds.len() == kappa + tau
             && rounds_ok(&self.read_rounds[..kappa], kappa, 2)
             && rounds_ok(&self.read_rounds[kappa..], tau, 3)
+            && self.init_eval.is_some() == (segment == Some(true))
+            && self.final_eval.is_some() == segment.is_some()
             && rounds_ok(&self.value_rounds, params.port_vars + tau, 3)
             && rounds_ok(&self.reduce_rounds, tau, reduction_degree(params))
             && self.row.len() == params.row_used()
             && rounds_ok(&self.lane_rounds, LANE_VARS, 2)
+            && self.mem_lane_evals.len() == snapshots(segment)
     }
 
-    fn elements(&self) -> Vec<F> {
+    /// The proof's field elements in the order the prover sent them.
+    pub fn elements(&self) -> Vec<F> {
         let mut out = vec![self.rv_eval];
         out.extend(&self.link_evals);
         out.extend(self.read_rounds.iter().flatten());
         out.extend(self.read_evals);
+        out.extend(self.init_eval.iter().flatten());
+        out.extend(self.final_eval.iter().flatten());
         out.extend(self.value_rounds.iter().flatten());
         out.extend(self.value_evals);
         out.extend(self.reduce_rounds.iter().flatten());
         out.extend(&self.row);
         out.extend(self.lane_rounds.iter().flatten());
         out.push(self.lane_eval);
+        out.extend(&self.mem_lane_evals);
         out
+    }
+
+    /// Field elements the proof carries: every one was sent through the prover's channel.
+    pub fn field_count(&self) -> usize {
+        self.elements().len()
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -113,7 +205,17 @@ impl<F: ChallengeField> SharedProof<F> {
         w.finish()
     }
 
+    /// A proof of a whole execution.
     pub fn from_bytes(params: &TwistParams, bytes: &[u8]) -> Option<Self> {
+        Self::read(params, None, bytes)
+    }
+
+    /// A proof of a segment whose initial memory is committed or not.
+    pub fn from_bytes_segment(params: &TwistParams, init_committed: bool, bytes: &[u8]) -> Option<Self> {
+        Self::read(params, Some(init_committed), bytes)
+    }
+
+    fn read(params: &TwistParams, segment: Option<bool>, bytes: &[u8]) -> Option<Self> {
         if !params.shared || !bytes.len().is_multiple_of(F::BYTES) {
             return None;
         }
@@ -124,23 +226,53 @@ impl<F: ChallengeField> SharedProof<F> {
         let rounds = |take: &mut dyn FnMut(usize) -> Option<Vec<F>>, count: usize, deg: usize| -> Option<Vec<Vec<F>>> {
             (0..count).map(|_| take(deg)).collect()
         };
+        let pair = |take: &mut dyn FnMut(usize) -> Option<Vec<F>>, present: bool| -> Option<Option<[F; 2]>> {
+            if present { Some(Some(take(2)?.try_into().ok()?)) } else { Some(None) }
+        };
         let (kappa, tau) = (params.log_k, params.log_t);
         let rv_eval = take(1)?[0];
         let link_evals = take(params.wide_bits().len())?;
         let mut read_rounds = rounds(&mut take, kappa, 2)?;
         read_rounds.extend(rounds(&mut take, tau, 3)?);
         let read_evals = take(2)?.try_into().ok()?;
+        let init_eval = pair(&mut take, segment == Some(true))?;
+        let final_eval = pair(&mut take, segment.is_some())?;
         let value_rounds = rounds(&mut take, params.port_vars + tau, 3)?;
         let value_evals = take(2)?.try_into().ok()?;
         let reduce_rounds = rounds(&mut take, tau, reduction_degree(params))?;
         let row = take(params.row_used())?;
         let lane_rounds = rounds(&mut take, LANE_VARS, 2)?;
         let lane_eval = take(1)?[0];
+        let mem_lane_evals = take(snapshots(segment))?;
         if it.next().is_some() {
             return None;
         }
-        Some(Self { rv_eval, link_evals, read_rounds, read_evals, value_rounds, value_evals, reduce_rounds, row, lane_rounds, lane_eval })
+        Some(Self {
+            rv_eval,
+            link_evals,
+            read_rounds,
+            read_evals,
+            init_eval,
+            final_eval,
+            value_rounds,
+            value_evals,
+            reduce_rounds,
+            row,
+            lane_rounds,
+            lane_eval,
+            mem_lane_evals,
+        })
     }
+}
+
+/// A value the verifier computes with: a field element, or a mode's stand-in for one (a sent
+/// value under its pad); sums and multiples by public field elements, and products through the
+/// mode ([`TwistAlgebra::mul`]).
+pub(crate) trait Val<F>: Clone + From<F> + core::ops::Add<Output = Self> + core::ops::Mul<F, Output = Self> {}
+impl<F, V: Clone + From<F> + core::ops::Add<Output = V> + core::ops::Mul<F, Output = V>> Val<F> for V {}
+
+fn sum_of<F: ChallengeField, V: Val<F>>(terms: impl IntoIterator<Item = V>) -> V {
+    terms.into_iter().fold(V::from(F::ZERO), |acc, x| acc + x)
 }
 
 /// `prod_h x_h (1 + x_h)`: the mirror test's right side, the product of a unit vector's
@@ -151,9 +283,9 @@ pub(crate) fn mirror_rhs<F: ChallengeField>(x: &[F]) -> F {
 
 /// The full vector of a digit from its stored entries: `e_0 = 1 + sum` of the stored indicators
 /// of a one-hot digit, `(1 + a, a)` for a one-bit digit `a`.
-pub(crate) fn full_vector<F: ChallengeField>(stored: &[F]) -> Vec<F> {
-    let e0 = stored.iter().fold(F::ONE, |acc, &e| acc + e);
-    [e0].into_iter().chain(stored.iter().copied()).collect()
+pub(crate) fn full_vector<F: ChallengeField, V: Val<F>>(stored: &[V]) -> Vec<V> {
+    let e0 = stored.iter().cloned().fold(V::from(F::ONE), |acc, e| acc + e);
+    [e0].into_iter().chain(stored.iter().cloned()).collect()
 }
 
 /// Which checks of the reduction are in force: [`SharedMode::SOUND`] is the protocol; the others
@@ -185,15 +317,16 @@ pub(crate) struct Weights<F> {
     pub mu: Vec<F>,
 }
 
-pub(crate) fn draw_weights<F: ChallengeField>(params: &TwistParams, mode: SharedMode, t: &mut BinTranscript) -> Weights<F> {
-    let c = t.challenge_fields(4);
-    let mu = t.challenge_fields((0..params.d()).filter(|&i| params.is_wide(i)).count());
+/// The reduction's weights, drawn by `draw(count)` (the prover's channel or the verifier's transcript).
+pub(crate) fn draw_weights<F: ChallengeField>(params: &TwistParams, mode: SharedMode, draw: &mut impl FnMut(usize) -> Vec<F>) -> Weights<F> {
+    let c = draw(4);
+    let mu = draw((0..params.d()).filter(|&i| params.is_wide(i)).count());
     Weights {
         h5: c[0],
         link: if mode.drop_link { F::ZERO } else { c[1] },
         inc: c[2],
         overflow: if mode.drop_overflow { F::ZERO } else { c[3] },
-        lambda: t.challenge_fields(params.wide_bits().len()),
+        lambda: draw(params.wide_bits().len()),
         mu: if mode.drop_mirror { vec![F::ZERO; mu.len()] } else { mu },
     }
 }
@@ -260,11 +393,11 @@ impl<F: ChallengeField> Factors<F> {
     }
 
     /// The factors of one cycle from each digit's full vector (or, for a prover, its one-hot value).
-    pub(crate) fn values(&self, full: &[Vec<F>]) -> Vec<Vec<F>> {
+    pub(crate) fn values<V: Val<F>>(&self, full: &[Vec<V>]) -> Vec<Vec<V>> {
         self.weights
             .iter()
             .zip(full)
-            .map(|(ws, e)| ws.iter().map(|w| w.iter().zip(e).fold(F::ZERO, |acc, (&a, &b)| acc + a * b)).collect())
+            .map(|(ws, e)| ws.iter().map(|w| sum_of::<F, V>(w.iter().zip(e).map(|(&a, b)| b.clone() * a))).collect())
             .collect()
     }
 }
@@ -285,60 +418,81 @@ pub(crate) fn word_value<F: ChallengeField>(params: &TwistParams, f: &[Vec<F>]) 
 }
 
 /// The reduction's summand on one cycle's values, `f[i]` digit `i`'s factors. `cyc = [eq(r_cyc),
-/// eq(r_5), eq(r')]`, then the increment at `rho_5` and the link.
-pub(crate) fn reduction_summand<F: ChallengeField>(params: &TwistParams, wts: &Weights<F>, cyc: [F; 3], inc: F, link: F, f: &[&[F]]) -> F {
+/// eq(r_5), eq(r')]`, then the increment at `rho_5` and the link. The values are field elements
+/// for the prover and the verifier's mode values for the verifier, whose products of two of them
+/// go through `mul` (as many as [`shared_hidden_products`] counts, less the two final checks).
+pub(crate) fn reduction_summand<F: ChallengeField, V: Val<F>>(
+    params: &TwistParams,
+    wts: &Weights<F>,
+    cyc: [F; 3],
+    inc: V,
+    link: V,
+    f: &[&[V]],
+    mul: &mut impl FnMut(V, V) -> V,
+) -> V {
     let [eq_c, eq_5, eq_p] = cyc;
     let carries = params.port_vars > 0;
     let (s0, ovf) = if carries {
         // One carry chain from the weighted starting row.
-        let mut s0 = eq_c * f[0][G_RHO] + wts.h5 * eq_5 * f[0][G_RHO5];
-        let mut s1 = eq_c * f[0][G_RHO + 1] + wts.h5 * eq_5 * f[0][G_RHO5 + 1];
-        let mut ovf = f[0][OVF];
+        let h5 = wts.h5 * eq_5;
+        let mut s0 = f[0][G_RHO].clone() * eq_c + f[0][G_RHO5].clone() * h5;
+        let mut s1 = f[0][G_RHO + 1].clone() * eq_c + f[0][G_RHO5 + 1].clone() * h5;
+        let mut ovf = f[0][OVF].clone();
         for fi in &f[1..] {
-            s0 = s0 * fi[0] + s1 * fi[1];
-            s1 *= fi[2];
-            ovf *= fi[2];
+            s0 = mul(s0, fi[0].clone()) + mul(s1.clone(), fi[1].clone());
+            s1 = mul(s1, fi[2].clone());
+            ovf = mul(ovf, fi[2].clone());
         }
         (s0, ovf)
     } else {
         // `(eq(r_cyc) + h5 eq(r_5)) prod_i A_i`.
-        (f.iter().fold(eq_c + wts.h5 * eq_5, |acc, fi| acc * fi[0]), F::ZERO)
+        let mut acc = f[0][0].clone() * (eq_c + wts.h5 * eq_5);
+        for fi in &f[1..] {
+            acc = mul(acc, fi[0].clone());
+        }
+        (acc, V::from(F::ZERO))
     };
-    let mut mirror = F::ZERO;
+    let mut mirror = V::from(F::ZERO);
     let mut mu = wts.mu.iter();
     for (i, fi) in f.iter().enumerate() {
         if params.is_wide(i) {
-            let own = if i == 0 && carries { fi[A0] } else { fi[0] };
-            mirror += *mu.next().expect("one weight per one-hot digit") * own * fi[fi.len() - 1];
+            let own = if i == 0 && carries { fi[A0].clone() } else { fi[0].clone() };
+            let w = *mu.next().expect("one weight per one-hot digit");
+            mirror = mirror + mul(own, fi[fi.len() - 1].clone()) * w;
         }
     }
-    s0 + eq_c * mirror + wts.inc * eq_5 * inc + eq_p * (wts.link * link + wts.overflow * ovf)
+    s0 + mirror * eq_c + inc * (wts.inc * eq_5) + (link * wts.link + ovf * wts.overflow) * eq_p
 }
 
 /// The link form `sum_b lambda_b bit_b` from the base's digits' full vectors.
-pub(crate) fn link_of<F: ChallengeField>(params: &TwistParams, full: &[Vec<F>], lambda: &[F]) -> F {
+pub(crate) fn link_of<F: ChallengeField, V: Val<F>>(params: &TwistParams, full: &[Vec<V>], lambda: &[F]) -> V {
     let mut lambdas = lambda.iter();
-    let mut out = F::ZERO;
+    let mut out = V::from(F::ZERO);
     for i in (0..params.d()).filter(|&i| params.is_wide(i)) {
         for t in 0..params.digits[i] {
             let l = *lambdas.next().expect("one weight per bit");
             // Bit `t` of the digit is the sum of the indicators of the values with bit `t` set.
-            let bit = (0..full[i].len()).filter(|v| (v >> t) & 1 == 1).fold(F::ZERO, |acc, v| acc + full[i][v]);
-            out += l * bit;
+            let bit: V = sum_of::<F, V>((0..full[i].len()).filter(|v| (v >> t) & 1 == 1).map(|v| full[i][v].clone()));
+            out = out + bit * l;
         }
     }
     out
 }
 
 /// Each digit's stored entries of a row.
-pub(crate) fn split_rows<'a, F: ChallengeField>(params: &TwistParams, row: &'a [F]) -> Vec<&'a [F]> {
+pub(crate) fn split_rows<'a, V>(params: &TwistParams, row: &'a [V]) -> Vec<&'a [V]> {
     (0..params.d()).map(|i| &row[params.row_offset(i)..params.row_offset(i) + params.row_stride(i)]).collect()
 }
 
+/// `sum_u X^u lanes[u]`.
+fn word_of<F: ChallengeField, V: Val<F>>(lanes: &[V]) -> V {
+    sum_of::<F, V>(lanes.iter().enumerate().map(|(u, l)| l.clone() * F::from_gf64(GF2_64(1 << u))))
+}
+
 /// `inc^(rho_5, r_6)` from the row's increment lanes.
-fn inc_of_row<F: ChallengeField>(params: &TwistParams, row: &[F], rho5: &[F]) -> F {
+fn inc_of_row<F: ChallengeField, V: Val<F>>(params: &TwistParams, row: &[V], rho5: &[F]) -> V {
     let eq_l = eq_table(rho5);
-    (0..params.port_words()).fold(F::ZERO, |acc, l| acc + eq_l[l] * word_of_lanes(&row[64 * l..64 * (l + 1)]))
+    sum_of::<F, V>((0..params.port_words()).map(|l| word_of::<F, V>(&row[64 * l..64 * (l + 1)]) * eq_l[l]))
 }
 
 /// The points the column claims sit at.
@@ -353,26 +507,62 @@ pub(crate) struct Points<F> {
 /// The claims both sides derive: the row table at `(row_point, r_6)`, from the sent row (the
 /// unused entries are zero); and the external ones, `Rv` at `(lane, rho, r')` and each bit of a
 /// one-hot digit of the base at `r'`.
-pub(crate) fn claims<F: ChallengeField>(params: &TwistParams, pts: &Points<F>, row: &[F], link_evals: &[F], lane_eval: F) -> Vec<ColumnClaim<F>> {
+pub(crate) fn claims_in<F: ChallengeField, V: Val<F>>(
+    params: &TwistParams,
+    pts: &Points<F>,
+    row: &[V],
+    link_evals: &[V],
+    lane_eval: V,
+) -> Vec<(ColumnId, Vec<F>, V)> {
     let eq = eq_table(&pts.row_point);
-    let value = row.iter().zip(&eq).fold(F::ZERO, |acc, (&e, &q)| acc + e * q);
-    let mut out = vec![ColumnClaim { column: ColumnId::Row, point: [&pts.row_point[..], &pts.r6[..]].concat(), value }];
-    out.push(ColumnClaim { column: ColumnId::Rv, point: [&pts.lane[..], &pts.rho[..], &pts.r_prime[..]].concat(), value: lane_eval });
-    for (&b, &value) in params.wide_bits().iter().zip(link_evals) {
-        out.push(ColumnClaim { column: ColumnId::RaBit(b), point: pts.r_prime.clone(), value });
+    let value = sum_of::<F, V>(row.iter().zip(&eq).map(|(e, &q)| e.clone() * q));
+    let mut out = vec![(ColumnId::Row, [&pts.row_point[..], &pts.r6[..]].concat(), value)];
+    out.push((ColumnId::Rv, [&pts.lane[..], &pts.rho[..], &pts.r_prime[..]].concat(), lane_eval));
+    for (&b, value) in params.wide_bits().iter().zip(link_evals) {
+        out.push((ColumnId::RaBit(b), pts.r_prime.clone(), value.clone()));
     }
     out
 }
 
-fn check_params(params: &TwistParams, init: &Init) -> Result<(), TwistError> {
+/// [`claims_in`] as column claims, for field values.
+pub(crate) fn claims<F: ChallengeField>(params: &TwistParams, pts: &Points<F>, row: &[F], link_evals: &[F], lane_eval: F) -> Vec<ColumnClaim<F>> {
+    as_column_claims(claims_in(params, pts, row, link_evals, lane_eval))
+}
+
+fn as_column_claims<F: ChallengeField>(claims: Vec<(ColumnId, Vec<F>, F)>) -> Vec<ColumnClaim<F>> {
+    claims.into_iter().map(|(column, point, value)| ColumnClaim { column, point, value }).collect()
+}
+
+fn check_params(params: &TwistParams, init: &Init, segment: bool) -> Result<(), TwistError> {
     params.check()?;
-    init.require_public(params)?;
+    if segment {
+        init.check(params)?;
+    } else {
+        init.require_public(params)?;
+    }
     if !params.shared {
         return Err(TwistError::Params("the one-address argument takes shared parameters"));
     }
     Ok(())
 }
 
+/// Bind the statement of a one-address proof into `h`: the parameters, the initial memory (its
+/// image, or its root when committed) and, for a [`Segment`], the final memory's root. A caller
+/// binds this, then its commitment to the row table, before [`prove_shared_with_channel`] or
+/// [`verify_shared_with_algebra`] draws the first challenge.
+pub fn bind_shared_header(params: &TwistParams, init: &Init, segment: Option<Segment>, h: &mut impl TwistHeader) -> Result<(), TwistError> {
+    check_params(params, init, segment.is_some())?;
+    h.absorb_header(b"twist/params", &params.descriptor());
+    match init {
+        Init::Zero => h.absorb_header(b"twist/init", b"zero"),
+        Init::Image(words) => h.absorb_words(b"twist/init-image", words),
+        Init::Committed(root) => h.absorb_header(b"twist/init-committed", &root.to_bytes()),
+    }
+    if let Some(s) = segment {
+        h.absorb_header(b"twist/final-root", &s.final_root.to_bytes());
+    }
+    Ok(())
+}
 /// Prove that the witness is a consistent one-address trace on `init`. The caller must already
 /// have absorbed its commitment to the columns into `t`. Returns the proof and the claims: on the
 /// committed row table, to open, and on [`TwistParams::external_columns`], for the consumer.
@@ -382,14 +572,39 @@ pub fn prove_shared<F: ChallengeField>(
     w: &TwistWitness,
     t: &mut BinTranscript,
 ) -> Result<(SharedProof<F>, Vec<ColumnClaim<F>>), TwistError> {
-    check_params(params, init)?;
+    bind_shared_header(params, init, None, &mut PlainHeader(t))?;
+    let (proof, claims, _) = prove_shared_with_channel(params, init, w, None, &mut PlainTx(t))?;
+    Ok((proof, claims))
+}
+
+/// The prover in every mode: each field element goes through `tx`, which absorbs it as it is or
+/// under a pad. The caller has bound [`bind_shared_header`] and its commitment first. With
+/// `boundary` the proof is a [`Segment`]'s: `boundary` holds the memory before the first cycle
+/// and after the last with their blinding halves (the initial memory must be `init`'s when that
+/// is public). Returns the proof (the values as sent), the clear claims on the row table and the
+/// external columns, and for a segment the clear claims on the memory snapshots.
+#[allow(clippy::type_complexity)]
+pub fn prove_shared_with_channel<F: ChallengeField, T: TwistTx<F>>(
+    params: &TwistParams,
+    init: &Init,
+    w: &TwistWitness,
+    boundary: Option<&ZkBoundaryWitness>,
+    tx: &mut T,
+) -> Result<(SharedProof<F>, Vec<ColumnClaim<F>>, Option<UmemBoundaryClaims<F>>), TwistError> {
+    check_params(params, init, boundary.is_some())?;
     w.check(params)?;
+    if let Some(b) = boundary {
+        b.check(params, init)?;
+    }
     let (kappa, tau, nu, d) = (params.log_k, params.log_t, params.port_vars, params.d());
     let (big_t, n) = (1usize << tau, params.port_words());
+    let cell = |k: usize| match boundary {
+        Some(b) => b.init_data[k],
+        None => init.cell(k),
+    };
     let mut laps = Laps::start();
-    bind_statement(params, init, t);
-    let r_prime = t.challenge_fields(tau);
-    let rho = t.challenge_fields(nu);
+    let r_prime: Vec<F> = tx.draw_challenges(tau);
+    let rho: Vec<F> = tx.draw_challenges(nu);
     let eqr = eq_table(&r_prime);
     let eq_rho = eq_table(&rho);
     // Access `e = j n + l` is word `l` of cycle `j`, at `A_j + l`.
@@ -400,24 +615,23 @@ pub fn prove_shared<F: ChallengeField>(
     let rv_eval = word_of_lanes(&lanes_rv);
     let bit_sums = address_bit_sums(&w.ra, &eqr, kappa);
     let link_evals: Vec<F> = params.wide_bits().iter().map(|&b| bit_sums[b]).collect();
-    t.absorb_ext(b"twist1/rv-eval", &[rv_eval]);
-    t.absorb_ext(b"twist1/link-evals", &link_evals);
+    let rv_sent = tx.send(b"twist1/rv-eval", &[rv_eval])[0];
+    let link_sent = tx.send(b"twist1/link-evals", &link_evals);
     laps.lap("read values and address bits at r'");
 
     // ---- Read checking, address rounds. ----
     // Per access: `read_w = eq(r', j) eq(rho, l) eq(bound bits, a_e)`, `plain = eq(bound bits, a_e)`.
     let mut read_w = eq_access;
     let mut plain = vec![F::ONE; big_t * n];
-    let mut init_bound: Vec<F> = (0..1usize << kappa).map(|k| F::from_gf64(GF2_64(init.cell(k)))).collect();
+    let mut init_bound: Vec<F> = (0..1usize << kappa).map(|k| F::from_gf64(GF2_64(cell(k)))).collect();
     let mut read_rounds = Vec::with_capacity(kappa + tau);
     let mut r_addr = Vec::with_capacity(kappa);
     let mut claim = rv_eval;
-    let send = |t: &mut BinTranscript, rounds: &mut Vec<Vec<F>>, s0: F, s1: F, lead: F| -> F {
+    let send = |tx: &mut T, rounds: &mut Vec<Vec<F>>, s0: F, s1: F, lead: F| -> F {
         let quad = |x: F| s0 + (s0 + s1 + lead) * x + lead * x * x;
         let msg = encode_round_evals(&(0..=2).map(|x| quad(F::domain_node(x))).collect::<Vec<_>>());
-        t.absorb_ext(b"twist1/read-round", &msg);
-        rounds.push(msg);
-        t.challenge_field()
+        rounds.push(tx.send(b"twist1/read-round", &msg));
+        tx.draw_challenge()
     };
     // Two address rounds per pass over the accesses ([`pair_visit`]), then one if `log_k` is odd.
     let mut m = 0;
@@ -425,7 +639,7 @@ pub fn prove_shared<F: ChallengeField>(
         let [d00, d10, d01, ex0, ex1, ey0, ey1, cross] = scan::<F, 4>(&Scan { m, n, addr: &addr, inc: &w.inc, read_w: &read_w, plain: &plain, mem: &init_bound }, pair_visit);
         // Round `m` (X): `s(0) = sum_(X = 0) A M[own]`, lead `sum A (M[own] + M[own ^ 1])`.
         let s0 = d00 + d01;
-        let rx = send(t, &mut read_rounds, s0, claim + s0, claim + ex0 + ex1);
+        let rx = send(tx, &mut read_rounds, s0, claim + s0, claim + ex0 + ex1);
         let claim_x = claim;
         claim = round_value(s0, claim_x + s0, claim_x + ex0 + ex1, rx);
         // Round `m + 1` (Y) with `X = rx`: a read at corner `(X, Y)` weighs its cells by
@@ -433,7 +647,7 @@ pub fn prove_shared<F: ChallengeField>(
         let r2 = rx * rx;
         let s0 = d00 + rx * ex0 + r2 * (d00 + d10 + ex0);
         let lead = (d00 + d01 + ey0) + r2 * (claim_x + ey0 + ey1) + (rx + r2) * (ex0 + ex1 + cross);
-        let ry = send(t, &mut read_rounds, s0, claim + s0, lead);
+        let ry = send(tx, &mut read_rounds, s0, claim + s0, lead);
         claim = round_value(s0, claim + s0, lead, ry);
         r_addr.extend([rx, ry]);
         let corner = {
@@ -447,7 +661,7 @@ pub fn prove_shared<F: ChallengeField>(
     }
     if m < kappa {
         let s = scan::<F, 2>(&Scan { m, n, addr: &addr, inc: &w.inc, read_w: &read_w, plain: &plain, mem: &init_bound }, single_visit);
-        let r = send(t, &mut read_rounds, s[0], s[1], s[2]);
+        let r = send(tx, &mut read_rounds, s[0], s[1], s[2]);
         r_addr.push(r);
         let half = [F::ONE + r, r];
         scale_by(&mut read_w, &half, |e| (addr[e] as usize >> m) & 1);
@@ -478,29 +692,40 @@ pub fn prove_shared<F: ChallengeField>(
     let mut r_cyc = Vec::with_capacity(tau);
     for _ in 0..tau {
         let msg = product3_round(&tables[0], &tables[1], &tables[2]);
-        t.absorb_ext(b"twist1/read-round", &msg);
-        let r = t.challenge_field();
-        read_rounds.push(msg);
+        read_rounds.push(tx.send(b"twist1/read-round", &msg));
+        let r = tx.draw_challenge();
         r_cyc.push(r);
         bind(&mut tables, r);
     }
     let read_evals = [tables[1][0], tables[2][0]];
     drop(tables);
-    t.absorb_ext(b"twist1/read-evals", &read_evals);
+    let read_sent: [F; 2] = tx.send(b"twist1/read-evals", &read_evals).try_into().expect("two values");
     laps.lap("read checking, cycle rounds");
 
-    // ---- Value evaluation over the accesses: `[lt(j, r_cyc), H(l, j), inc(l, j)]`. ----
+    // ---- A segment's memory at `r_addr`, then `h`. ----
+    let eval_words = |words: &[u64]| mle_eval_gf64(&words.iter().map(|&x| GF2_64(x)).collect::<Vec<_>>(), &r_addr);
+    let (mut init_sent, mut final_sent, mut h) = (None, None, F::ZERO);
+    if let Some(b) = boundary {
+        if init.is_committed() {
+            let sent = tx.send(b"twist1/init-eval", &[init_eval, eval_words(&b.init_blind)]);
+            init_sent = Some([sent[0], sent[1]]);
+        }
+        let sent = tx.send(b"twist1/final-eval", &[eval_words(&b.final_data), eval_words(&b.final_blind)]);
+        final_sent = Some([sent[0], sent[1]]);
+        h = tx.draw_challenge();
+    }
+
+    // ---- Value evaluation over the accesses: `[lt(j, r_cyc) + h, H(l, j), inc(l, j)]`. ----
     let lt = lt_table_first_boolean(&r_cyc);
     let inc_table: Vec<F> = w.inc.iter().map(|&x| F::from_gf64(GF2_64(x))).collect();
-    let mut tables = vec![(0..big_t * n).map(|e| lt[e >> nu]).collect(), plain, inc_table.clone()];
+    let mut tables = vec![(0..big_t * n).map(|e| lt[e >> nu] + h).collect(), plain, inc_table.clone()];
     drop(lt);
     let mut value_rounds = Vec::with_capacity(nu + tau);
     let mut point5 = Vec::with_capacity(nu + tau);
     for _ in 0..nu + tau {
         let msg = product3_round(&tables[0], &tables[1], &tables[2]);
-        t.absorb_ext(b"twist1/value-round", &msg);
-        let r = t.challenge_field();
-        value_rounds.push(msg);
+        value_rounds.push(tx.send(b"twist1/value-round", &msg));
+        let r = tx.draw_challenge();
         point5.push(r);
         bind(&mut tables, r);
     }
@@ -508,11 +733,11 @@ pub fn prove_shared<F: ChallengeField>(
     drop(tables);
     let r5 = point5.split_off(nu);
     let rho5 = point5;
-    t.absorb_ext(b"twist1/value-evals", &value_evals);
+    let value_sent: [F; 2] = tx.send(b"twist1/value-evals", &value_evals).try_into().expect("two values");
     laps.lap("value evaluation");
 
     // ---- Reduction over `[eq(r_cyc), eq(r_5), eq(r'), inc(rho_5, .), link, factors...]`. ----
-    let wts = draw_weights(params, SharedMode::SOUND, t);
+    let wts = draw_weights(params, SharedMode::SOUND, &mut |count| tx.draw_challenges(count));
     let factors = Factors::new(params, &r_addr, &rho, &rho5);
     let link_table: Vec<F> = {
         // `sum_b lambda_b bit_b(A_j)`: a lookup on the address bits of one-hot digits.
@@ -545,16 +770,15 @@ pub fn prove_shared<F: ChallengeField>(
     let counts: Vec<usize> = factors.weights.iter().map(Vec::len).collect();
     let summand = |v: &[F]| {
         let f: Vec<&[F]> = layout.iter().zip(&counts).map(|(&at, &c)| &v[at..at + c]).collect();
-        reduction_summand(params, &wts, [v[0], v[1], v[2]], v[3], v[4], &f)
+        reduction_summand(params, &wts, [v[0], v[1], v[2]], v[3], v[4], &f, &mut |x, y| x * y)
     };
     let deg = reduction_degree(params);
     let mut reduce_rounds = Vec::with_capacity(tau);
     let mut r6 = Vec::with_capacity(tau);
     for _ in 0..tau {
         let msg = dense_round(&tables, deg, summand);
-        t.absorb_ext(b"twist1/reduce-round", &msg);
-        let r = t.challenge_field();
-        reduce_rounds.push(msg);
+        reduce_rounds.push(tx.send(b"twist1/reduce-round", &msg));
+        let r = tx.draw_challenge();
         r6.push(r);
         bind(&mut tables, r);
     }
@@ -573,15 +797,56 @@ pub fn prove_shared<F: ChallengeField>(
         let sums = bucket_sums(1 << params.digits[i], &eq6, |j| params.digit_of(i, w.ra[j]));
         row.extend(&sums[1..]);
     }
-    t.absorb_ext(b"twist1/row", &row);
-    let row_point = t.challenge_fields(params.row_vars());
-    let (lane_rounds, lane, lane_eval) = prove_rv_lanes(lanes_rv, t);
+    let row_sent = tx.send(b"twist1/row", &row);
+    let row_point: Vec<F> = tx.draw_challenges(params.row_vars());
+    let mut lanes = vec![lanes_rv];
+    let mut b_star = F::ZERO;
+    if let Some(b) = boundary {
+        b_star = tx.draw_challenge();
+        if b_star == F::ZERO {
+            return Err(TwistError::BlindingSpan);
+        }
+        let eq_addr = eq_table(&r_addr);
+        let blinded = |data: &[u64], blind: &[u64]| -> Vec<F> {
+            let (d, b) = (lane_sums(data, &eq_addr), lane_sums(blind, &eq_addr));
+            d.into_iter().zip(b).map(|(x, y)| (F::ONE + b_star) * x + b_star * y).collect()
+        };
+        lanes.push(blinded(&b.final_data, &b.final_blind));
+        if init.is_committed() {
+            lanes.push(blinded(&b.init_data, &b.init_blind));
+        }
+    }
+    let (lane_rounds, lane, lane_sent, lane_clear) = prove_lanes(lanes, tx);
     laps.lap("row and lane reduction");
 
+    let mut mem = None;
+    if boundary.is_some() {
+        // The revealed memory claims hide the snapshots only if their blinding halves span them.
+        if boundary_blinding_rank(&[(&lane[..], &r_addr[..])]) != 2 * F::BITS {
+            return Err(TwistError::BlindingSpan);
+        }
+        let point = [&lane[..], &r_addr[..], &[b_star]].concat();
+        let init = init.is_committed().then(|| BoundaryClaim { point: point.clone(), value: lane_clear[2] });
+        mem = Some(UmemBoundaryClaims { init, final_mem: BoundaryClaim { point, value: lane_clear[1] } });
+    }
     let pts = Points { r_prime, rho, r6, row_point, lane };
-    let claims = claims(params, &pts, &row, &link_evals, lane_eval);
-    let proof = SharedProof { rv_eval, link_evals, read_rounds, read_evals, value_rounds, value_evals, reduce_rounds, row, lane_rounds, lane_eval };
-    Ok((proof, claims))
+    let claims = claims(params, &pts, &row, &link_evals, lane_clear[0]);
+    let proof = SharedProof {
+        rv_eval: rv_sent,
+        link_evals: link_sent,
+        read_rounds,
+        read_evals: read_sent,
+        init_eval: init_sent,
+        final_eval: final_sent,
+        value_rounds,
+        value_evals: value_sent,
+        reduce_rounds,
+        row: row_sent,
+        lane_rounds,
+        lane_eval: lane_sent[0],
+        mem_lane_evals: lane_sent[1..].to_vec(),
+    };
+    Ok((proof, claims, mem))
 }
 
 /// `s(r)` for the quadratic with `s(0) = s0`, `s(1) = s1` and leading coefficient `lead`.
@@ -719,23 +984,26 @@ fn scan<F: ChallengeField, const W: usize>(s: &Scan<'_, F>, visit: Visit<F, W>) 
     )
 }
 
-/// The lane reduction of `rv^(rho, r') = sum_u X^u lanes[u]` to `Rv~(lane, rho, r')`: the rounds,
-/// the lane point and the value.
-pub(crate) fn prove_rv_lanes<F: ChallengeField>(lanes: Vec<F>, t: &mut BinTranscript) -> (Vec<Vec<F>>, Vec<F>, F) {
-    let e: F = t.challenge_field();
-    let mut tables = vec![(0..64).map(|u| F::from_gf64(GF2_64(1 << u))).collect::<Vec<F>>(), lanes];
+/// The lane reduction of word claims `w_c = sum_u X^u lanes[c][u]` (`rv^(rho, r')` first, then a
+/// segment's blinded memory words) to their lanes' values at one lane point: with `e` drawn per
+/// claim, the sum-check of `sum_u X^u sum_c e_c lanes[c][u]`. Returns the rounds and the values as
+/// sent, the lane point and the clear values.
+pub(crate) fn prove_lanes<F: ChallengeField>(lanes: Vec<Vec<F>>, tx: &mut impl TwistTx<F>) -> (Vec<Vec<F>>, Vec<F>, Vec<F>, Vec<F>) {
+    let claims = lanes.len();
+    let e: Vec<F> = tx.draw_challenges(claims);
+    let mut tables = vec![(0..64).map(|u| F::from_gf64(GF2_64(1 << u))).collect::<Vec<F>>()];
+    tables.extend(lanes);
     let (mut rounds, mut lane) = (Vec::with_capacity(LANE_VARS), Vec::with_capacity(LANE_VARS));
     for _ in 0..LANE_VARS {
-        let msg = dense_round(&tables, 2, |v| e * v[0] * v[1]);
-        t.absorb_ext(b"twist/lane-round", &msg);
-        let r = t.challenge_field();
-        rounds.push(msg);
+        let msg = dense_round(&tables, 2, |v| v[0] * e.iter().zip(&v[1..]).fold(F::ZERO, |acc, (&ec, &x)| acc + ec * x));
+        rounds.push(tx.send(b"twist/lane-round", &msg));
+        let r = tx.draw_challenge();
         lane.push(r);
         bind(&mut tables, r);
     }
-    let value = tables[1][0];
-    t.absorb_ext(b"twist/lane-evals", &[value]);
-    (rounds, lane, value)
+    let values: Vec<F> = tables[1..].iter().map(|t| t[0]).collect();
+    let sent = tx.send(b"twist/lane-evals", &values);
+    (rounds, lane, sent, values)
 }
 
 /// Check a one-address proof. The caller must already have absorbed the commitment into `t`,
@@ -752,77 +1020,154 @@ pub(crate) fn verify_shared_mode<F: ChallengeField>(
     t: &mut BinTranscript,
     mode: SharedMode,
 ) -> Result<Vec<ColumnClaim<F>>, TwistError> {
-    check_params(params, init)?;
-    if !proof.shape_ok(params) {
+    bind_shared_header(params, init, None, &mut PlainHeader(t))?;
+    verify_core(params, init, None, proof, &mut PlainAlgebra, t, mode).map(as_column_claims)
+}
+
+/// The verifier in every mode: it computes on `a`'s values and states each check with
+/// [`TwistAlgebra::zero`]. The caller has bound [`bind_shared_header`] and its commitment first.
+/// For a [`Segment`], `segment` holds the claims on the memory snapshots as the prover revealed
+/// them (their points and values are public: the caller opens them against the snapshots' roots),
+/// and the verifier checks the proof's lane values against them. Returns the claims on the row
+/// table and the external columns, with values in `a`'s mode.
+#[allow(clippy::type_complexity)]
+pub fn verify_shared_with_algebra<F: ChallengeField, A: TwistAlgebra<F>>(
+    params: &TwistParams,
+    init: &Init,
+    segment: Option<&UmemBoundaryClaims<F>>,
+    proof: &SharedProof<F>,
+    a: &mut A,
+    t: &mut BinTranscript,
+) -> Result<Vec<(ColumnId, Vec<F>, A::V)>, TwistError> {
+    verify_core(params, init, segment, proof, a, t, SharedMode::SOUND)
+}
+
+#[allow(clippy::type_complexity)]
+fn verify_core<F: ChallengeField, A: TwistAlgebra<F>>(
+    params: &TwistParams,
+    init: &Init,
+    segment: Option<&UmemBoundaryClaims<F>>,
+    proof: &SharedProof<F>,
+    a: &mut A,
+    t: &mut BinTranscript,
+    mode: SharedMode,
+) -> Result<Vec<(ColumnId, Vec<F>, A::V)>, TwistError> {
+    check_params(params, init, segment.is_some())?;
+    let committed = init.is_committed();
+    if !proof.shape_ok(params, segment.map(|_| committed)) || segment.is_some_and(|s| s.init.is_some() != committed) {
         return Err(TwistError::Shape);
     }
     let (kappa, tau, nu, d) = (params.log_k, params.log_t, params.port_vars, params.d());
-    bind_statement(params, init, t);
-    let r_prime = t.challenge_fields(tau);
-    let rho = t.challenge_fields(nu);
-    t.absorb_ext(b"twist1/rv-eval", &[proof.rv_eval]);
-    t.absorb_ext(b"twist1/link-evals", &proof.link_evals);
+    let r_prime: Vec<F> = t.challenge_fields(tau);
+    let rho: Vec<F> = t.challenge_fields(nu);
+    let rv = a.recv(t, b"twist1/rv-eval", &[proof.rv_eval]).remove(0);
+    let links = a.recv(t, b"twist1/link-evals", &proof.link_evals);
 
-    let rounds = |t: &mut BinTranscript, label: &[u8], msgs: &[Vec<F>], mut claim: F| -> Option<(Vec<F>, F)> {
+    let rounds = |a: &mut A, t: &mut BinTranscript, label: &[u8], msgs: &[Vec<F>], mut claim: A::V| -> Option<(Vec<F>, A::V)> {
         let mut point = Vec::with_capacity(msgs.len());
         for msg in msgs {
-            t.absorb_ext(label, msg);
-            let r = t.challenge_field();
-            claim = reduce_round(claim, msg, msg.len(), r)?;
+            let m = a.recv(t, label, msg);
+            let r: F = t.challenge_field();
+            claim = a.reduce_round(claim, &m, msg.len(), r)?;
             point.push(r);
         }
         Some((point, claim))
     };
 
     // Read checking.
-    let (mut point, claim) = rounds(t, b"twist1/read-round", &proof.read_rounds, proof.rv_eval).ok_or(TwistError::Shape)?;
+    let (mut point, claim) = rounds(a, t, b"twist1/read-round", &proof.read_rounds, rv.clone()).ok_or(TwistError::Shape)?;
     let r_cyc = point.split_off(kappa);
     let r_addr = point;
-    t.absorb_ext(b"twist1/read-evals", &proof.read_evals);
-    let [ra_eval, val_eval] = proof.read_evals;
-    if claim != eq_points(&r_prime, &r_cyc) * ra_eval * val_eval {
+    let read = a.recv(t, b"twist1/read-evals", &proof.read_evals);
+    let (ra_eval, val_eval) = (read[0].clone(), read[1].clone());
+    let ra_val = a.mul(ra_eval.clone(), val_eval.clone());
+    if !a.zero(claim + ra_val * eq_points(&r_prime, &r_cyc)) {
         return Err(TwistError::MainSumcheck);
     }
 
-    // Value evaluation.
-    let (mut point5, claim) = rounds(t, b"twist1/value-round", &proof.value_rounds, val_eval + init.eval_in(&r_addr)).ok_or(TwistError::Shape)?;
+    // A segment's memory at `r_addr`, then `h`.
+    let init_pair = proof.init_eval.map(|p| a.recv(t, b"twist1/init-eval", &p));
+    let final_pair = proof.final_eval.map(|p| a.recv(t, b"twist1/final-eval", &p));
+    let h: F = if segment.is_some() { t.challenge_field() } else { F::ZERO };
+    let init_word = match &init_pair {
+        Some(pair) => pair[0].clone(),
+        None => A::V::from(init.eval_in(&r_addr)),
+    };
+
+    // Value evaluation: `Val~ + Init~ (+ h (M_final~ + Init~))`.
+    let mut claim = val_eval + init_word.clone();
+    if let Some(pair) = &final_pair {
+        claim = claim + (pair[0].clone() + init_word) * h;
+    }
+    let (mut point5, claim) = rounds(a, t, b"twist1/value-round", &proof.value_rounds, claim).ok_or(TwistError::Shape)?;
     let r5 = point5.split_off(nu);
     let rho5 = point5;
-    t.absorb_ext(b"twist1/value-evals", &proof.value_evals);
-    let [h5, inc5] = proof.value_evals;
-    if claim != lt_points(&r5, &r_cyc) * h5 * inc5 {
+    let value = a.recv(t, b"twist1/value-evals", &proof.value_evals);
+    let (h5, inc5) = (value[0].clone(), value[1].clone());
+    let h5_inc5 = a.mul(h5.clone(), inc5.clone());
+    if !a.zero(claim + h5_inc5 * (lt_points(&r5, &r_cyc) + h)) {
         return Err(TwistError::CycleSumcheck);
     }
 
     // Reduction.
-    let wts = draw_weights(params, mode, t);
-    let mut claim = ra_eval + wts.h5 * h5 + wts.inc * inc5;
-    for (&l, &v) in wts.lambda.iter().zip(&proof.link_evals) {
-        claim += wts.link * l * v;
+    let wts = draw_weights(params, mode, &mut |count| t.challenge_fields(count));
+    let mut claim = ra_eval + h5 * wts.h5 + inc5 * wts.inc;
+    for (&l, v) in wts.lambda.iter().zip(&links) {
+        claim = claim + v.clone() * (wts.link * l);
     }
     let mut mu = wts.mu.iter();
     for i in (0..d).filter(|&i| params.is_wide(i)) {
-        claim += *mu.next().expect("one weight per one-hot digit") * mirror_rhs(&r_addr[digit_range(params, i)]);
+        claim = claim + A::V::from(*mu.next().expect("one weight per one-hot digit") * mirror_rhs(&r_addr[digit_range(params, i)]));
     }
-    let (r6, claim) = rounds(t, b"twist1/reduce-round", &proof.reduce_rounds, claim).ok_or(TwistError::Shape)?;
-    t.absorb_ext(b"twist1/row", &proof.row);
-    let full: Vec<Vec<F>> = split_rows(params, &proof.row).into_iter().map(full_vector).collect();
+    let (r6, claim) = rounds(a, t, b"twist1/reduce-round", &proof.reduce_rounds, claim).ok_or(TwistError::Shape)?;
+    let row = a.recv(t, b"twist1/row", &proof.row);
+    let full: Vec<Vec<A::V>> = split_rows(params, &row).into_iter().map(full_vector::<F, A::V>).collect();
     let values = Factors::new(params, &r_addr, &rho, &rho5).values(&full);
-    let f: Vec<&[F]> = values.iter().map(Vec::as_slice).collect();
+    let f: Vec<&[A::V]> = values.iter().map(Vec::as_slice).collect();
     let cyc = [eq_points(&r_cyc, &r6), eq_points(&r5, &r6), eq_points(&r_prime, &r6)];
-    let expected = reduction_summand(params, &wts, cyc, inc_of_row(params, &proof.row, &rho5), link_of(params, &full, &wts.lambda), &f);
-    if claim != expected {
+    let inc_row = inc_of_row(params, &row, &rho5);
+    let link_row = link_of(params, &full, &wts.lambda);
+    let expected = reduction_summand(params, &wts, cyc, inc_row, link_row, &f, &mut |x, y| a.mul(x, y));
+    if !a.zero(claim + expected) {
         return Err(TwistError::CycleSumcheck);
     }
-    let row_point = t.challenge_fields(params.row_vars());
+    let row_point: Vec<F> = t.challenge_fields(params.row_vars());
 
-    // Lane reduction of `rv^(rho, r')`.
-    let e: F = t.challenge_field();
-    let (lane, claim) = rounds(t, b"twist/lane-round", &proof.lane_rounds, e * proof.rv_eval).ok_or(TwistError::Shape)?;
-    t.absorb_ext(b"twist/lane-evals", &[proof.lane_eval]);
-    if claim != e * proof.lane_eval * lane_weight(&lane) {
+    // Lane reduction of `rv^(rho, r')` and a segment's blinded memory words.
+    let mut words = vec![rv];
+    let mut b_star = F::ZERO;
+    if let Some(pair) = &final_pair {
+        b_star = t.challenge_field();
+        if b_star == F::ZERO {
+            return Err(TwistError::BlindingSpan);
+        }
+        let blinded = |p: &[A::V]| p[0].clone() * (F::ONE + b_star) + p[1].clone() * b_star;
+        words.push(blinded(pair));
+        if let Some(pair) = &init_pair {
+            words.push(blinded(pair));
+        }
+    }
+    let e: Vec<F> = t.challenge_fields(words.len());
+    let claim = words.into_iter().zip(&e).fold(A::V::from(F::ZERO), |acc, (w, &ec)| acc + w * ec);
+    let (lane, claim) = rounds(a, t, b"twist/lane-round", &proof.lane_rounds, claim).ok_or(TwistError::Shape)?;
+    let sent: Vec<F> = [&[proof.lane_eval][..], &proof.mem_lane_evals].concat();
+    let lane_evals = a.recv(t, b"twist/lane-evals", &sent);
+    let batched = lane_evals.iter().zip(&e).fold(A::V::from(F::ZERO), |acc, (v, &ec)| acc + v.clone() * ec);
+    if !a.zero(claim + batched * lane_weight(&lane)) {
         return Err(TwistError::LaneSumcheck);
     }
+    if let Some(s) = segment {
+        let point = [&lane[..], &r_addr[..], &[b_star]].concat();
+        let expected = core::iter::once(&s.final_mem).chain(&s.init);
+        for (claim, value) in expected.zip(&lane_evals[1..]) {
+            if claim.point != point {
+                return Err(TwistError::Shape);
+            }
+            if !a.zero(value.clone() + A::V::from(claim.value)) {
+                return Err(TwistError::LaneSumcheck);
+            }
+        }
+    }
     let pts = Points { r_prime, rho, r6, row_point, lane };
-    Ok(claims(params, &pts, &proof.row, &proof.link_evals, proof.lane_eval))
+    Ok(claims_in(params, &pts, &row, &links, lane_evals[0].clone()))
 }

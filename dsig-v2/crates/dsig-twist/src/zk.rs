@@ -54,7 +54,7 @@ use dsig_binfield::poly::{eq_at_index, eq_table, fold, mle_eval, mle_eval_gf64};
 use dsig_binfield::wire::{Reader, Writer};
 use dsig_binfield::zk_bitpcs;
 use dsig_binfield::zk_sumcheck::{self, Char2Mask, MaskQueries, RoundOracle, ZkSumcheckProof};
-use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript, GF2_64};
+use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript, ChallengeField, GF2_64};
 use dsig_field::Field;
 use dsig_field::sumcheck::{bind, line_round_evals};
 
@@ -853,9 +853,10 @@ pub fn wa_joint_blinding_spans(r_cycle: &[E], b_star: E, r_2: &[E], beta_star: E
 
 /// Joint `GF(2)`-rank of the `64 * K` blinding bits of a committed memory snapshot across `claims`
 /// `[(lane_c, r_addr_c)]`: each claim reveals both `word_eval` (`X^u * eq(r_addr_c, k)`) and
-/// `lane_eval` (`eq(lane_c, u) * eq(r_addr_c, k)`), requiring full rank `640 * claims.len()`
-/// (`640` for one turn -> `log_k >= 4`; `1280` for two chained turns sharing one root -> `log_k >= 5`).
-pub fn boundary_blinding_rank(claims: &[(&[E], &[E])]) -> usize {
+/// `lane_eval` (`eq(lane_c, u) * eq(r_addr_c, k)`), requiring full rank `2 F::BITS * claims.len()`
+/// (in `GF(2^320)`: `640` for one turn -> `log_k >= 4`; `1280` for two chained turns sharing one
+/// root -> `log_k >= 5`).
+pub fn boundary_blinding_rank<F: ChallengeField>(claims: &[(&[F], &[F])]) -> usize {
     if claims.is_empty() {
         return 0;
     }
@@ -864,26 +865,26 @@ pub fn boundary_blinding_rank(claims: &[(&[E], &[E])]) -> usize {
     if claims.iter().any(|(lane, addr)| lane.len() != LANE_VARS || addr.len() != log_k) {
         return 0;
     }
-    let target_bits = 640 * m;
-    let words = 10 * m;
-    let eq_lanes: Vec<Vec<E>> = claims.iter().map(|(lane, _)| eq_table(lane)).collect();
+    let (wf, target_bits) = (F::WORDS, 2 * F::BITS * m);
+    let words = 2 * wf * m;
+    let eq_lanes: Vec<Vec<F>> = claims.iter().map(|(lane, _)| eq_table(lane)).collect();
     let x_u: [GF2_64; 64] = core::array::from_fn(|u| GF2_64(1u64 << u));
     let prefix_vars = log_k.min(8);
-    let lo_addrs: Vec<Vec<E>> = claims.iter().map(|(_, addr)| eq_table(&addr[..prefix_vars])).collect();
+    let lo_addrs: Vec<Vec<F>> = claims.iter().map(|(_, addr)| eq_table(&addr[..prefix_vars])).collect();
     let rem_vars = log_k - prefix_vars;
     let mut init_hi = 0usize;
     for j in 0..rem_vars.min(usize::BITS as usize) {
-        if claims.iter().any(|(_, addr)| addr[prefix_vars + j] == E::ONE) {
+        if claims.iter().any(|(_, addr)| addr[prefix_vars + j] == F::ONE) {
             init_hi |= 1usize << j;
         }
     }
     let max_slices: usize = if rem_vars >= 20 { 1 << 20 } else { 1usize << rem_vars };
     let mut basis: Vec<(Vec<u64>, usize)> = Vec::with_capacity(target_bits);
-    let mut e_k = vec![E::ZERO; m];
+    let mut e_k = vec![F::ZERO; m];
     for delta in 0..max_slices {
         let k_hi = init_hi ^ delta;
-        let scales: Vec<E> = claims.iter().map(|(_, addr)| eq_at_index(&addr[prefix_vars..], k_hi)).collect();
-        if scales.iter().all(|&s| s == E::ZERO) {
+        let scales: Vec<F> = claims.iter().map(|(_, addr)| eq_at_index(&addr[prefix_vars..], k_hi)).collect();
+        if scales.iter().all(|&s| s == F::ZERO) {
             continue;
         }
         for k_lo in 0..(1usize << prefix_vars) {
@@ -895,9 +896,9 @@ pub fn boundary_blinding_rank(claims: &[(&[E], &[E])]) -> usize {
                 for c in 0..m {
                     let w_elem = e_k[c].mul_gf64(x_u[u]);
                     let l_elem = e_k[c] * eq_lanes[c][u];
-                    for i in 0..5 {
-                        row[10 * c + i] = w_elem.0[i].0;
-                        row[10 * c + 5 + i] = l_elem.0[i].0;
+                    for i in 0..wf {
+                        row[2 * wf * c + i] = w_elem.words()[i].0;
+                        row[2 * wf * c + wf + i] = l_elem.words()[i].0;
                     }
                 }
                 if gf2_insert_dyn(&mut basis, row, target_bits) {
@@ -956,7 +957,7 @@ impl ZkBoundaryWitness {
         Self { init_data, init_blind, final_data, final_blind }
     }
 
-    fn check(&self, params: &TwistParams, init: &Init) -> Result<(), TwistError> {
+    pub(crate) fn check(&self, params: &TwistParams, init: &Init) -> Result<(), TwistError> {
         let k = 1usize << params.log_k;
         if self.init_data.len() != k
             || self.init_blind.len() != k
