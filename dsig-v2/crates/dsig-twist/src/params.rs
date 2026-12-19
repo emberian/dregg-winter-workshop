@@ -142,10 +142,13 @@ impl TwistParams {
     }
 
     /// Refuse [`TwistParams::shared`] in the two-address arguments (plain, hiding, continuation);
-    /// one address per cycle is [`crate::prove_shared`] and [`crate::verify_shared`].
+    /// one address per cycle is [`crate::prove_shared_with_channel`] and
+    /// [`crate::verify_shared_with_algebra`] in every mode, whole executions and segments.
     pub(crate) fn require_separate(&self) -> Result<(), TwistError> {
         if self.shared {
-            return Err(TwistError::Params("one address per cycle is proved by prove_shared / verify_shared"));
+            return Err(TwistError::Params(
+                "one address per cycle is proved by prove_shared_with_channel / verify_shared_with_algebra (transparent, hiding, segments)",
+            ));
         }
         Ok(())
     }
@@ -449,17 +452,17 @@ impl UmemBoundary {
 /// A multilinear evaluation claim `M'~(point) = value` on a committed blinded memory table
 /// (`6 + log_k + 1` variables: `[lane[0..6], r_addr[0..log_k], beta*]`).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BoundaryClaim {
-    pub point: Vec<BinExt>,
-    pub value: BinExt,
+pub struct BoundaryClaim<E = BinExt> {
+    pub point: Vec<E>,
+    pub value: E,
 }
 
 /// Boundary evaluation claims emitted by zero-knowledge continuation Twist:
 /// `init` is `Some` iff `Init::Committed` was used, and `final_mem` always binds `final_root`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct UmemBoundaryClaims {
-    pub init: Option<BoundaryClaim>,
-    pub final_mem: BoundaryClaim,
+pub struct UmemBoundaryClaims<E = BinExt> {
+    pub init: Option<BoundaryClaim<E>>,
+    pub final_mem: BoundaryClaim<E>,
 }
 
 impl Init {

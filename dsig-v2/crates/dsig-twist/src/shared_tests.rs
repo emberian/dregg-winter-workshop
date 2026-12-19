@@ -16,9 +16,9 @@ use dsig_field::rng::SplitMix64;
 use dsig_field::sumcheck::{bind, encode_round_evals};
 
 use crate::params::{ColumnClaim, ColumnId};
-use crate::protocol::{bind_statement, lane_sums, word_of_lanes};
+use crate::protocol::{PlainTx, bind_statement, lane_sums, word_of_lanes};
 use crate::shared::{
-    Factors, Points, SharedMode, claims, draw_weights, full_vector, link_of, prove_rv_lanes, reduction_degree, reduction_summand,
+    Factors, Points, SharedMode, claims, draw_weights, full_vector, link_of, prove_lanes, reduction_degree, reduction_summand,
     verify_shared_mode, word_value,
 };
 use crate::sumcheck::{dense_round, lt_table_first_boolean};
@@ -108,7 +108,7 @@ impl Cols {
         (0..params.d())
             .map(|i| {
                 let n = stride(params, i);
-                full_vector(&self.stored[i][j * n..(j + 1) * n].iter().map(|&b| bit::<F>(b)).collect::<Vec<_>>())
+                full_vector::<F, F>(&self.stored[i][j * n..(j + 1) * n].iter().map(|&b| bit::<F>(b)).collect::<Vec<_>>())
             })
             .collect()
     }
@@ -223,7 +223,7 @@ fn reference_prove<F: ChallengeField>(params: &TwistParams, init: &Init, cols: &
     let rho5 = point5;
 
     // The reduction's tables from each cycle's full vectors.
-    let wts = draw_weights(params, mode, t);
+    let wts = draw_weights(params, mode, &mut |count| t.challenge_fields(count));
     let factors = Factors::new(params, &r_addr, &rho, &rho5);
     let eq_l5 = eq_table(&rho5);
     let per_cycle: Vec<Vec<Vec<F>>> = (0..big_t).map(|j| factors.values(&cols.full(params, j))).collect();
@@ -244,7 +244,7 @@ fn reference_prove<F: ChallengeField>(params: &TwistParams, init: &Init, cols: &
     let counts: Vec<usize> = per_cycle[0].iter().map(Vec::len).collect();
     let summand = |v: &[F]| {
         let f: Vec<&[F]> = layout.iter().zip(&counts).map(|(&at, &c)| &v[at..at + c]).collect();
-        reduction_summand(params, &wts, [v[0], v[1], v[2]], v[3], v[4], &f)
+        reduction_summand(params, &wts, [v[0], v[1], v[2]], v[3], v[4], &f, &mut |x, y| x * y)
     };
     let (reduce_rounds, r6) = rounds(t, b"twist1/reduce-round", &mut tables, tau, reduction_degree(params), summand);
 
@@ -255,10 +255,25 @@ fn reference_prove<F: ChallengeField>(params: &TwistParams, init: &Init, cols: &
     let row: Vec<F> = (0..params.row_used()).map(|y| (0..big_t).fold(F::ZERO, |a, j| a + eq6[j] * row_table[j * width + y])).collect();
     t.absorb_ext(b"twist1/row", &row);
     let row_point = t.challenge_fields(params.row_vars());
-    let (lane_rounds, lane, lane_eval) = prove_rv_lanes(lanes_rv, t);
+    let (lane_rounds, lane, _, lane_evals) = prove_lanes(vec![lanes_rv], &mut PlainTx(t));
+    let lane_eval = lane_evals[0];
     let pts = Points { r_prime, rho, r6, row_point, lane };
     let claims = claims(params, &pts, &row, &link_evals, lane_eval);
-    let proof = SharedProof { rv_eval, link_evals, read_rounds, read_evals, value_rounds, value_evals, reduce_rounds, row, lane_rounds, lane_eval };
+    let proof = SharedProof {
+        rv_eval,
+        link_evals,
+        read_rounds,
+        read_evals,
+        init_eval: None,
+        final_eval: None,
+        value_rounds,
+        value_evals,
+        reduce_rounds,
+        row,
+        lane_rounds,
+        lane_eval,
+        mem_lane_evals: Vec::new(),
+    };
     (proof, claims)
 }
 
@@ -549,6 +564,170 @@ mod committed {
             assert_eq!(commit(&params, &stale, target, dest).unwrap().commitment(), committed.commitment());
             let (stale_proof, _) = prove_committed(&params, &init, &stale, &committed).unwrap();
             assert!(matches!(verify_committed(&params, &init, committed.commitment(), &stale_proof, target, dest), Err(CommittedError::Twist(_))));
+        }
+    }
+}
+
+/// Segments ([`crate::shared`], "Segments") and the mode interface.
+mod segments {
+    use super::*;
+    use crate::protocol::{PlainAlgebra, PlainHeader, TwistAlgebra};
+    use crate::shared::{Segment, bind_shared_header, prove_shared_with_channel, verify_shared_with_algebra};
+
+    fn root(tag: u8) -> UmemRoot {
+        UmemRoot::D32([tag; 32])
+    }
+
+    /// `M'~(lane, r_addr, b*)` of a snapshot `(data, blind)`.
+    fn snapshot_holds<F: ChallengeField>(log_k: usize, data: &[u64], blind: &[u64], claim: &BoundaryClaim<F>) -> bool {
+        let (lane, rest) = claim.point.split_at(LANE_VARS);
+        let (addr, b) = rest.split_at(log_k);
+        let eq = eq_table(addr);
+        let at = |words: &[u64]| mle_eval(&lane_sums(words, &eq), lane);
+        (F::ONE + b[0]) * at(data) + b[0] * at(blind) == claim.value
+    }
+
+    fn prove_segment<F: ChallengeField>(
+        params: &TwistParams,
+        init: &Init,
+        seg: Segment,
+        w: &TwistWitness,
+        b: &ZkBoundaryWitness,
+    ) -> Result<(SharedProof<F>, Vec<ColumnClaim<F>>, UmemBoundaryClaims<F>), TwistError> {
+        let mut t = BinTranscript::new(b"segment");
+        bind_shared_header(params, init, Some(seg), &mut PlainHeader(&mut t))?;
+        let (proof, claims, mem) = prove_shared_with_channel(params, init, w, Some(b), &mut PlainTx(&mut t))?;
+        Ok((proof, claims, mem.expect("a segment's memory claims")))
+    }
+
+    fn verify_segment<F: ChallengeField>(
+        params: &TwistParams,
+        init: &Init,
+        seg: Segment,
+        proof: &SharedProof<F>,
+        mem: &UmemBoundaryClaims<F>,
+    ) -> Result<Vec<(ColumnId, Vec<F>, F)>, TwistError> {
+        let mut t = BinTranscript::new(b"segment");
+        bind_shared_header(params, init, Some(seg), &mut PlainHeader(&mut t))?;
+        verify_shared_with_algebra(params, init, Some(mem), proof, &mut PlainAlgebra, &mut t)
+    }
+
+    /// Two segments, the first from a public memory, the second from the first's committed final
+    /// memory: each verifies, every claim it returns holds on the columns and on the snapshots,
+    /// and its bytes read back.
+    #[test]
+    fn shared_segments_chain_through_committed_memory() {
+        chain::<BinExt>();
+        chain::<BinExt192>();
+    }
+
+    fn chain<F: ChallengeField>() {
+        for (n, params) in shapes().into_iter().enumerate() {
+            let mut rng = SplitMix64::new(500 + n as u64);
+            let init0 = random_init(&params, 31 + n as u64);
+            let ports0 = random_ports(&params, 40 + n as u64);
+            let (w0, m1) = TwistWitness::execute_ports(&params, &init0, &ports0).unwrap();
+            let (w1, m2) = TwistWitness::execute_ports(&params, &Init::Image(m1.clone()), &random_ports(&params, 41 + n as u64)).unwrap();
+            let Init::Image(m0) = &init0 else { unreachable!() };
+            let segments = [
+                (init0.clone(), Segment { final_root: root(1) }, &w0, ZkBoundaryWitness::random(&params, m0.clone(), m1.clone(), || rng.next_u64())),
+                (Init::Committed(root(1)), Segment { final_root: root(2) }, &w1, ZkBoundaryWitness::random(&params, m1.clone(), m2.clone(), || rng.next_u64())),
+            ];
+            for (init, seg, w, b) in &segments {
+                if 64 << params.log_k < 2 * F::BITS {
+                    // Too few blinding bits to hide two values of `F`: the prover refuses.
+                    assert_eq!(prove_segment::<F>(&params, init, *seg, w, b).err(), Some(TwistError::BlindingSpan));
+                    continue;
+                }
+                let (proof, claims, mem) = prove_segment::<F>(&params, init, *seg, w, b).unwrap();
+                let checked = verify_segment(&params, init, *seg, &proof, &mem).unwrap();
+                let cols = Cols::from_witness(&params, w);
+                assert_eq!(checked.len(), claims.len());
+                for (c, (column, point, value)) in claims.iter().zip(&checked) {
+                    assert_eq!((c.column, &c.point, c.value), (*column, point, *value));
+                    assert!(cols.claim_holds(&params, c), "{params:?} {:?}", c.column);
+                }
+                assert!(snapshot_holds(params.log_k, &b.final_data, &b.final_blind, &mem.final_mem));
+                assert_eq!(mem.init.is_some(), init.is_committed());
+                if let Some(c) = &mem.init {
+                    assert!(snapshot_holds(params.log_k, &b.init_data, &b.init_blind, c));
+                }
+                let back = SharedProof::<F>::from_bytes_segment(&params, init.is_committed(), &proof.to_bytes()).unwrap();
+                assert_eq!(back, proof);
+                assert_eq!(proof.field_count(), shared_hidden_sends(&params, Some(init.is_committed())));
+            }
+        }
+    }
+
+    /// A final memory other than the trace's, committed and opened truthfully, and an initial
+    /// memory other than the one the trace read: the prover's code runs, the verifier refuses.
+    #[test]
+    fn shared_segment_with_a_wrong_end_memory_is_refused() {
+        let params = TwistParams::new(6, 5, 2).unwrap().with_ports(1);
+        let mut rng = SplitMix64::new(9);
+        let m0: Vec<u64> = (0..64).map(|_| rng.next_u64()).collect();
+        let (w, m1) = TwistWitness::execute_ports(&params, &Init::Image(m0.clone()), &random_ports(&params, 3)).unwrap();
+        let init = Init::Committed(root(7));
+        let seg = Segment { final_root: root(8) };
+        let honest = ZkBoundaryWitness::random(&params, m0.clone(), m1.clone(), || rng.next_u64());
+        let (proof, _, mem) = prove_segment::<BinExt>(&params, &init, seg, &w, &honest).unwrap();
+        verify_segment(&params, &init, seg, &proof, &mem).unwrap();
+        for which in [0, 1] {
+            let mut b = honest.clone();
+            if which == 0 { b.final_data[5] ^= 1 << 9 } else { b.init_data[5] ^= 1 << 9 }
+            let (proof, _, mem) = prove_segment::<BinExt>(&params, &init, seg, &w, &b).unwrap();
+            assert!(snapshot_holds(params.log_k, &b.final_data, &b.final_blind, &mem.final_mem));
+            assert!(verify_segment(&params, &init, seg, &proof, &mem).is_err(), "end {which}");
+        }
+        // A claim on the final memory other than the proof's lane value is refused.
+        let mut forged = mem.clone();
+        forged.final_mem.value += BinExt::ONE;
+        assert_eq!(verify_segment(&params, &init, seg, &proof, &forged).err(), Some(TwistError::LaneSumcheck));
+        // A whole-execution proof is not a segment proof.
+        let mut t = BinTranscript::new(b"segment");
+        assert!(bind_shared_header(&params, &init, None, &mut PlainHeader(&mut t)).is_err(), "committed init needs a segment");
+    }
+
+    /// A mode that counts what the hiding mode pays for: one pad a sent element, three slots a
+    /// product of two sent values.
+    struct Counting {
+        sends: usize,
+        products: usize,
+    }
+
+    impl<F: ChallengeField> TwistAlgebra<F> for Counting {
+        type V = F;
+        fn recv(&mut self, t: &mut BinTranscript, label: &[u8], sent: &[F]) -> Vec<F> {
+            self.sends += sent.len();
+            t.absorb_ext(label, sent);
+            sent.to_vec()
+        }
+        fn mul(&mut self, a: F, b: F) -> F {
+            self.products += 1;
+            a * b
+        }
+        fn reduce_round(&mut self, claim: F, msg: &[F], degree: usize, r: F) -> Option<F> {
+            dsig_field::sumcheck::reduce_round(claim, msg, degree, r)
+        }
+        fn zero(&mut self, x: F) -> bool {
+            x == F::ZERO
+        }
+    }
+
+    /// The verifier receives [`shared_hidden_sends`] elements and takes [`shared_hidden_products`]
+    /// products, for a whole execution and a segment, every shape.
+    #[test]
+    fn shared_hidden_shape_counts_the_verifier() {
+        for (n, params) in shapes().into_iter().enumerate() {
+            let init = random_init(&params, 60 + n as u64);
+            let w = trace(&params, &init, 61 + n as u64);
+            let (proof, _) = prove_shared::<BinExt>(&params, &init, &w, &mut BinTranscript::new(b"test")).unwrap();
+            let mut t = BinTranscript::new(b"test");
+            bind_shared_header(&params, &init, None, &mut PlainHeader(&mut t)).unwrap();
+            let mut count = Counting { sends: 0, products: 0 };
+            verify_shared_with_algebra(&params, &init, None, &proof, &mut count, &mut t).unwrap();
+            assert_eq!((count.sends, count.products), (shared_hidden_sends(&params, None), shared_hidden_products(&params)), "{params:?}");
+            assert_eq!(proof.field_count(), count.sends);
         }
     }
 }

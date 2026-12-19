@@ -259,24 +259,25 @@ pub trait TwistHeader {
     fn draw_challenges(&mut self, count: usize) -> Vec<BinExt>;
 }
 
-/// Prover channel abstracting plain absorption vs. one-time-padded hiding sends.
-pub trait TwistTx {
-    fn send(&mut self, label: &[u8], vals: &[BinExt]) -> Vec<BinExt>;
-    fn draw_challenge(&mut self) -> BinExt;
-    fn draw_challenges(&mut self, count: usize) -> Vec<BinExt>;
+/// Prover channel abstracting plain absorption vs. one-time-padded hiding sends, over the
+/// challenge field `F`.
+pub trait TwistTx<F: ChallengeField = BinExt> {
+    fn send(&mut self, label: &[u8], vals: &[F]) -> Vec<F>;
+    fn draw_challenge(&mut self) -> F;
+    fn draw_challenges(&mut self, count: usize) -> Vec<F>;
 }
 
-/// Verifier algebra abstracting transparent [`BinExt`] arithmetic vs. hidden linear forms.
-pub trait TwistAlgebra {
-    type V: Clone + From<BinExt> + core::ops::Add<Output = Self::V> + core::ops::Mul<BinExt, Output = Self::V>;
-    fn recv(&mut self, t: &mut BinTranscript, label: &[u8], sent: &[BinExt]) -> Vec<Self::V>;
+/// Verifier algebra abstracting transparent arithmetic in `F` vs. hidden linear forms.
+pub trait TwistAlgebra<F: ChallengeField = BinExt> {
+    type V: Clone + From<F> + core::ops::Add<Output = Self::V> + core::ops::Mul<F, Output = Self::V>;
+    fn recv(&mut self, t: &mut BinTranscript, label: &[u8], sent: &[F]) -> Vec<Self::V>;
     fn mul(&mut self, a: Self::V, b: Self::V) -> Self::V;
-    fn reduce_round(&mut self, claim: Self::V, msg: &[Self::V], degree: usize, r: BinExt) -> Option<Self::V>;
+    fn reduce_round(&mut self, claim: Self::V, msg: &[Self::V], degree: usize, r: F) -> Option<Self::V>;
     #[must_use]
     fn zero(&mut self, x: Self::V) -> bool;
 }
 
-struct PlainHeader<'a>(&'a mut BinTranscript);
+pub(crate) struct PlainHeader<'a>(pub(crate) &'a mut BinTranscript);
 impl TwistHeader for PlainHeader<'_> {
     fn absorb_header(&mut self, label: &[u8], bytes: &[u8]) {
         self.0.absorb_header(label, bytes);
@@ -290,34 +291,34 @@ impl TwistHeader for PlainHeader<'_> {
 }
 
 pub(crate) struct PlainTx<'a>(pub(crate) &'a mut BinTranscript);
-impl TwistTx for PlainTx<'_> {
-    fn send(&mut self, label: &[u8], vals: &[BinExt]) -> Vec<BinExt> {
+impl<F: ChallengeField> TwistTx<F> for PlainTx<'_> {
+    fn send(&mut self, label: &[u8], vals: &[F]) -> Vec<F> {
         self.0.absorb_ext(label, vals);
         vals.to_vec()
     }
-    fn draw_challenge(&mut self) -> BinExt {
-        self.0.challenge_ext()
+    fn draw_challenge(&mut self) -> F {
+        self.0.challenge_field()
     }
-    fn draw_challenges(&mut self, count: usize) -> Vec<BinExt> {
-        self.0.challenge_exts(count)
+    fn draw_challenges(&mut self, count: usize) -> Vec<F> {
+        self.0.challenge_fields(count)
     }
 }
 
-struct PlainAlgebra;
-impl TwistAlgebra for PlainAlgebra {
-    type V = BinExt;
-    fn recv(&mut self, t: &mut BinTranscript, label: &[u8], sent: &[BinExt]) -> Vec<BinExt> {
+pub(crate) struct PlainAlgebra;
+impl<F: ChallengeField> TwistAlgebra<F> for PlainAlgebra {
+    type V = F;
+    fn recv(&mut self, t: &mut BinTranscript, label: &[u8], sent: &[F]) -> Vec<F> {
         t.absorb_ext(label, sent);
         sent.to_vec()
     }
-    fn mul(&mut self, a: BinExt, b: BinExt) -> BinExt {
+    fn mul(&mut self, a: F, b: F) -> F {
         a * b
     }
-    fn reduce_round(&mut self, claim: BinExt, msg: &[BinExt], degree: usize, r: BinExt) -> Option<BinExt> {
+    fn reduce_round(&mut self, claim: F, msg: &[F], degree: usize, r: F) -> Option<F> {
         dsig_field::sumcheck::reduce_round(claim, msg, degree, r)
     }
-    fn zero(&mut self, x: BinExt) -> bool {
-        x == BinExt::ZERO
+    fn zero(&mut self, x: F) -> bool {
+        x == F::ZERO
     }
 }
 
