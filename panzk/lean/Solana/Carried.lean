@@ -30,8 +30,10 @@ collision or a lattice relation between root records.
 
 Who discharges what, for the emitted bank step (`PanZk.Solana.BankOpen.stepCircuit` with read
 sides):
-* that a step's after records are `Good`: the step's own soundness (`OpenStep.stepCircuit_after`:
-  each new side's opening binds its record, and its root compressions write its coordinates);
+* that a step's after records are `Good`: the step's own soundness, given its input table good
+  (`OpenStep.stepCircuit_after`: each new side's opening binds its record, or with the old side's
+  rightmost chunk grafted in when the side inherits it, `good_graft`; its root compressions write
+  its coordinates and its rightmost chunk's chaining value is the record's tail);
 * that each record of the step's output table is a record of its input table or one of its after
   records: the output table's windows checked equal to their source windows inside the proof
   (`dsig_slab::window::WindowCo`, `Dsig.Piop.SpanWindow`);
