@@ -1,5 +1,5 @@
 //! Measured unit costs of the slab prover for the curve work: a `64 x 64 -> 128` multiplication row
-//! (`IntMulCo`), a carry row (`WordAndCo`), a byte lookup (`SelfShoutCo`), one field
+//! (`IntMulCo`), a carry row (`WordAndCo`), a byte lookup (a slab circuit shout table, an indexed `PointerLinkCo`), one field
 //! multiplication modulo `2^255 - 19`, a `GF(2^320)` product (`BinExtMulCo`) and a
 //! `Keccak-p[1600, 12]` permutation (`KeccakSponge1BlockCo`).
 //!
@@ -116,7 +116,7 @@ fn measure_carry_rows() {
 #[ignore = "measurement: run on a quiet machine with --ignored --nocapture"]
 fn measure_byte_lookups() {
     let (r1, r2) = (run_slbc(BENCH_READ_4096, &byte, 3), run_slbc(BENCH_READ_16384, &byte, 3));
-    report("byte lookup (SelfShoutCo, 256-entry public table)", "read", 4096, &r1, 16384, &r2);
+    report("byte lookup (indexed PointerLinkCo, 256-entry public table)", "read", 4096, &r1, 16384, &r2);
 }
 
 #[test]

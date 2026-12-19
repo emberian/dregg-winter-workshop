@@ -523,14 +523,14 @@ fn turboshake12_wrap_verifies_round_trips_and_rejects_cross_variant_and_tamper()
 }
 
 #[test]
-fn spine_outerlab_multi_coprocessor_simd_self_shout_channel_compresses_opening() {
+fn spine_outerlab_multi_coprocessor_simd_lookup_channel_compresses_opening() {
     use dsig_compress::{
         SLAB_OUTERLAB_MAGIC, SlabOuterLabParams, SlabOuterLabProof, SlabOuterLabProver, SlabOuterLabVerifier,
         bind_slab_outerlab, commit_slab_outerlab, prove_slab_outerlab, verify_slab_outerlab,
     };
     use dsig_slab::channel::{ChannelCo, ChannelPort};
     use dsig_slab::layout::Layout;
-    use dsig_slab::self_shout::{SelfShoutCo, ShoutDigitBase};
+    use dsig_slab::pointer_link::{LinkHost, LinkPort, LinkTarget, PointerLinkCo};
     use dsig_slab::slab::{Bits, CoProver, CoVerifier};
     use dsig_slab::word_ops::{ShiftOp, SimdWordAndCo, WordLin, WordSystem};
 
@@ -558,26 +558,33 @@ fn spine_outerlab_multi_coprocessor_simd_self_shout_channel_compresses_opening()
     let n_lanes = 1usize << lane_vars;
     let simd_vars = SimdWordAndCo::segment_vars(&sys, lane_vars);
 
-    // 2. SelfShoutCo: 16-entry write-once 64-bit arena, 16 Base4 queries.
+    // 2. An indexed PointerLinkCo: 16-entry write-once 64-bit arena, 16 reads, one per lane of a
+    //    host of 4-word lanes (`en`, address, value), their pointers in `ptrs`.
     let log_k = 4usize;
     let log_n = 4usize;
-    let val_bit_vars = 6usize;
-    let arena_vars = SelfShoutCo::arena_vars(log_k, val_bit_vars);
-    let query_vars = SelfShoutCo::query_vars(log_k, log_n, val_bit_vars, ShoutDigitBase::Base4);
+    let read_stride_vars = 8usize;
 
     // 3. Receive segment for ChannelCo (one 8-word row per lane) + inactive segment.
     let recv_vars = simd_vars;
 
     let layout = Layout::new(&[
         ("simd", simd_vars),
-        ("arena", arena_vars),
-        ("reads", query_vars),
+        ("arena", log_k + 6),
+        ("reads", log_n + read_stride_vars),
+        ("ptrs", log_n + 6),
         ("recv", recv_vars),
         ("idle", 6),
     ])
     .unwrap();
     let simd_co = SimdWordAndCo::new(&layout, "simd", &sys, lane_vars).unwrap();
-    let shout_co = SelfShoutCo::new(&layout, "arena", "reads", log_k, log_n, val_bit_vars, ShoutDigitBase::Base4).unwrap();
+    let read_host = LinkHost {
+        seg: layout.id("reads").unwrap(),
+        lane_vars: log_n,
+        stride_vars: read_stride_vars,
+        ptr_seg: layout.id("ptrs").unwrap(),
+        ports: vec![LinkPort::indexed(0, 1, 2)],
+    };
+    let lookup_co = PointerLinkCo::new(&layout, LinkTarget::words(layout.id("arena").unwrap(), log_k), vec![read_host]).unwrap();
     let emit_port = ChannelPort::from_word_layout(layout.id("simd").unwrap(), n_lanes, 3, 0, 0, &[1, 3, 4]).unwrap();
     let recv_port = ChannelPort::from_word_layout(layout.id("recv").unwrap(), n_lanes, 3, 0, 0, &[1, 3, 4]).unwrap();
     let idle_port = ChannelPort::inactive(layout.id("idle").unwrap());
@@ -609,14 +616,22 @@ fn spine_outerlab_multi_coprocessor_simd_self_shout_channel_compresses_opening()
         table[row + 4] = lanes[l][4];
     }
 
-    // Fill SelfShout arena & queries.
+    // Fill the arena and the reads, then the pointers.
     let arena: Vec<u64> = (0..16usize).map(|k| lanes[k][4] ^ (k as u64).wrapping_mul(0x1111_2222_3333_4444)).collect();
     let queries: Vec<(usize, u64)> = (0..16usize).map(|i| {
         let addr = (i * 7 + 3) & 15;
         (addr, arena[addr])
     }).collect();
-    shout_co.fill_arena(&layout, &arena, &mut table);
-    shout_co.fill_queries(&layout, &queries, &mut table);
+    let fill_lookup = |table: &mut [u64], arena: &[u64], queries: &[(usize, u64)]| {
+        let arena_at = layout.word_range(layout.id("arena").unwrap()).start;
+        table[arena_at..arena_at + arena.len()].copy_from_slice(arena);
+        let reads_at = layout.word_range(layout.id("reads").unwrap()).start;
+        for (i, &(addr, val)) in queries.iter().enumerate() {
+            table[reads_at + 4 * i..reads_at + 4 * i + 3].copy_from_slice(&[1, addr as u64, val]);
+        }
+        lookup_co.fill_pointers(&layout, table);
+    };
+    fill_lookup(&mut table, &arena, &queries);
 
     // Build SlabOuterLabParams (`DEFAULT_SLAB_BRIDGE_L2 = 0`).
     let params = SlabOuterLabParams::for_layout(&layout).unwrap();
@@ -631,7 +646,7 @@ fn spine_outerlab_multi_coprocessor_simd_self_shout_channel_compresses_opening()
         SlabOuterLabProver::commit(params.clone(), layout.clone(), table.clone(), b"multi-co", &mut rng, &mut tp)
             .unwrap();
     let p_simd = sp.run(&simd_co, &mut rng, &mut tp).unwrap();
-    let p_shout = sp.run(&shout_co, &mut rng, &mut tp).unwrap();
+    let p_lookup = sp.run(&lookup_co, &mut rng, &mut tp).unwrap();
     let p_chan = sp.run(&chan_co, &mut rng, &mut tp).unwrap();
     let opening = sp.open(&mut tp).unwrap();
 
@@ -653,7 +668,7 @@ fn spine_outerlab_multi_coprocessor_simd_self_shout_channel_compresses_opening()
     )
     .unwrap();
     let _ = ref_sp.run(&simd_co, &mut ref_rng, &mut ref_tp).unwrap();
-    let _ = ref_sp.run(&shout_co, &mut ref_rng, &mut ref_tp).unwrap();
+    let _ = ref_sp.run(&lookup_co, &mut ref_rng, &mut ref_tp).unwrap();
     let _ = ref_sp.run(&chan_co, &mut ref_rng, &mut ref_tp).unwrap();
     let ref_open = ref_sp.open(&mut ref_tp).unwrap();
     let ref_pcs_bytes = ref_open.pcs.to_bytes().len();
@@ -691,7 +706,7 @@ fn spine_outerlab_multi_coprocessor_simd_self_shout_channel_compresses_opening()
     let mut tv = BinTranscript::new(b"spine-outerlab-multi");
     let mut sv = SlabOuterLabVerifier::new(params.clone(), layout.clone(), &decoded.root, b"multi-co", &mut tv).unwrap();
     sv.run(&simd_co, &p_simd, &mut tv).unwrap();
-    sv.run(&shout_co, &p_shout, &mut tv).unwrap();
+    sv.run(&lookup_co, &p_lookup, &mut tv).unwrap();
     sv.run(&chan_co, &p_chan, &mut tv).unwrap();
     sv.finish(&decoded, &mut tv).unwrap();
 
@@ -700,9 +715,9 @@ fn spine_outerlab_multi_coprocessor_simd_self_shout_channel_compresses_opening()
     let mut tp2 = BinTranscript::new(b"spine-outerlab-direct");
     let cstate = commit_slab_outerlab(&params, &bits, &mut rng, &mut tp2).unwrap();
     let (pr_s, mut claims) = simd_co.prove(&bits, &mut rng, &mut tp2).unwrap();
-    let (pr_sh, c_sh) = shout_co.prove(&bits, &mut rng, &mut tp2).unwrap();
+    let (pr_lk, c_lk) = lookup_co.prove(&bits, &mut rng, &mut tp2).unwrap();
     let (pr_ch, c_ch) = chan_co.prove(&bits, &mut rng, &mut tp2).unwrap();
-    claims.extend(c_sh);
+    claims.extend(c_lk);
     claims.extend(c_ch);
     let direct_open = prove_slab_outerlab(&params, &bits, cstate, &claims, &mut tp2).unwrap();
     assert!(direct_open.to_bytes(&params).len() < ref_pcs_bytes && direct_open.to_bytes(&params).len() < 64 * 1024);
@@ -710,7 +725,7 @@ fn spine_outerlab_multi_coprocessor_simd_self_shout_channel_compresses_opening()
     let mut tv2 = BinTranscript::new(b"spine-outerlab-direct");
     bind_slab_outerlab(&params, &direct_open.root, &mut tv2).unwrap();
     let mut vclaims = simd_co.verify(&layout, &pr_s, &mut tv2).unwrap();
-    vclaims.extend(shout_co.verify(&layout, &pr_sh, &mut tv2).unwrap());
+    vclaims.extend(lookup_co.verify(&layout, &pr_lk, &mut tv2).unwrap());
     vclaims.extend(chan_co.verify(&layout, &pr_ch, &mut tv2).unwrap());
     verify_slab_outerlab(&params, &direct_open.root, &vclaims, &direct_open, &mut tv2).unwrap();
 
@@ -722,7 +737,7 @@ fn spine_outerlab_multi_coprocessor_simd_self_shout_channel_compresses_opening()
         SlabOuterLabProver::commit(params.clone(), layout.clone(), bad_table, b"multi-co", &mut rng, &mut tp_bad)
             .unwrap();
     let p_simd_bad = sp_bad.run(&simd_co, &mut rng, &mut tp_bad).unwrap();
-    let p_shout_bad = sp_bad.run(&shout_co, &mut rng, &mut tp_bad).unwrap();
+    let p_lookup_bad = sp_bad.run(&lookup_co, &mut rng, &mut tp_bad).unwrap();
     let p_chan_res = sp_bad.run(&chan_co, &mut rng, &mut tp_bad);
     if let Ok(p_chan_bad) = p_chan_res {
         let open_bad = sp_bad.open(&mut tp_bad).unwrap();
@@ -732,7 +747,7 @@ fn spine_outerlab_multi_coprocessor_simd_self_shout_channel_compresses_opening()
         let ok = sv_bad
             .run(&simd_co, &p_simd_bad, &mut tv_bad)
             .is_ok()
-            && sv_bad.run(&shout_co, &p_shout_bad, &mut tv_bad).is_ok()
+            && sv_bad.run(&lookup_co, &p_lookup_bad, &mut tv_bad).is_ok()
             && sv_bad.run(&chan_co, &p_chan_bad, &mut tv_bad).is_ok()
             && sv_bad.finish(&open_bad, &mut tv_bad).is_ok();
         assert!(!ok, "1-bit witness tamper must be rejected");
@@ -744,7 +759,7 @@ fn spine_outerlab_multi_coprocessor_simd_self_shout_channel_compresses_opening()
         let mut sv_m =
             SlabOuterLabVerifier::new(params.clone(), layout.clone(), &mutated.root, b"multi-co", &mut tv_m).unwrap();
         sv_m.run(&simd_co, &p_simd, &mut tv_m).map_err(|_| WrapError::Shape)?;
-        sv_m.run(&shout_co, &p_shout, &mut tv_m).map_err(|_| WrapError::Shape)?;
+        sv_m.run(&lookup_co, &p_lookup, &mut tv_m).map_err(|_| WrapError::Shape)?;
         sv_m.run(&chan_co, &p_chan, &mut tv_m).map_err(|_| WrapError::Shape)?;
         sv_m.finish(mutated, &mut tv_m)
     };
@@ -780,7 +795,7 @@ fn spine_outerlab_multi_coprocessor_simd_self_shout_channel_compresses_opening()
     let mut tv_fc = BinTranscript::new(b"spine-outerlab-direct");
     bind_slab_outerlab(&params, &direct_open.root, &mut tv_fc).unwrap();
     let _ = simd_co.verify(&layout, &pr_s, &mut tv_fc).unwrap();
-    let _ = shout_co.verify(&layout, &pr_sh, &mut tv_fc).unwrap();
+    let _ = lookup_co.verify(&layout, &pr_lk, &mut tv_fc).unwrap();
     let _ = chan_co.verify(&layout, &pr_ch, &mut tv_fc).unwrap();
     assert!(matches!(
         verify_slab_outerlab(&params, &direct_open.root, &bad_claims, &direct_open, &mut tv_fc),
@@ -819,8 +834,7 @@ fn spine_outerlab_multi_coprocessor_simd_self_shout_channel_compresses_opening()
             (addr, other_arena[addr])
         })
         .collect();
-    shout_co.fill_arena(&layout, &other_arena, &mut other_table);
-    shout_co.fill_queries(&layout, &other_queries, &mut other_table);
+    fill_lookup(&mut other_table, &other_arena, &other_queries);
     assert_ne!(other_table, table);
 
     let mut rng_trust = XofRng::from_seed([0x71; 32]);
@@ -850,7 +864,7 @@ fn spine_outerlab_multi_coprocessor_simd_self_shout_channel_compresses_opening()
     assert_ne!(sp_other.root(), &trusted_root);
 
     let p_simd_atk = sp_other.run(&simd_co, &mut rng_other, &mut tp_atk).unwrap();
-    let p_shout_atk = sp_other.run(&shout_co, &mut rng_other, &mut tp_atk).unwrap();
+    let p_shout_atk = sp_other.run(&lookup_co, &mut rng_other, &mut tp_atk).unwrap();
     let p_chan_atk = sp_other.run(&chan_co, &mut rng_other, &mut tp_atk).unwrap();
     let swapped_opening = sp_other.open(&mut tp_atk).unwrap();
     assert_ne!(swapped_opening.root, trusted_root);
@@ -865,7 +879,7 @@ fn spine_outerlab_multi_coprocessor_simd_self_shout_channel_compresses_opening()
     )
     .unwrap();
     sv_swap.run(&simd_co, &p_simd_atk, &mut tv_swap).unwrap();
-    sv_swap.run(&shout_co, &p_shout_atk, &mut tv_swap).unwrap();
+    sv_swap.run(&lookup_co, &p_shout_atk, &mut tv_swap).unwrap();
     sv_swap.run(&chan_co, &p_chan_atk, &mut tv_swap).unwrap();
     assert_eq!(sv_swap.finish(&swapped_opening, &mut tv_swap), Err(WrapError::RootMismatch));
 
@@ -878,7 +892,7 @@ fn spine_outerlab_multi_coprocessor_simd_self_shout_channel_compresses_opening()
     let mut tp_low_atk = BinTranscript::new(b"spine-outerlab-low-swap");
     bind_slab_outerlab(&params, &trusted_root, &mut tp_low_atk).unwrap();
     let (pr_s_atk, mut claims_atk) = simd_co.prove(&other_bits, &mut rng_other, &mut tp_low_atk).unwrap();
-    let (pr_sh_atk, c_sh_atk) = shout_co.prove(&other_bits, &mut rng_other, &mut tp_low_atk).unwrap();
+    let (pr_sh_atk, c_sh_atk) = lookup_co.prove(&other_bits, &mut rng_other, &mut tp_low_atk).unwrap();
     let (pr_ch_atk, c_ch_atk) = chan_co.prove(&other_bits, &mut rng_other, &mut tp_low_atk).unwrap();
     claims_atk.extend(c_sh_atk);
     claims_atk.extend(c_ch_atk);
@@ -887,7 +901,7 @@ fn spine_outerlab_multi_coprocessor_simd_self_shout_channel_compresses_opening()
     let mut tv_low_swap = BinTranscript::new(b"spine-outerlab-low-swap");
     bind_slab_outerlab(&params, &trusted_root, &mut tv_low_swap).unwrap();
     let mut vclaims_atk = simd_co.verify(&layout, &pr_s_atk, &mut tv_low_swap).unwrap();
-    vclaims_atk.extend(shout_co.verify(&layout, &pr_sh_atk, &mut tv_low_swap).unwrap());
+    vclaims_atk.extend(lookup_co.verify(&layout, &pr_sh_atk, &mut tv_low_swap).unwrap());
     vclaims_atk.extend(chan_co.verify(&layout, &pr_ch_atk, &mut tv_low_swap).unwrap());
     assert_eq!(
         verify_slab_outerlab(&params, &trusted_root, &vclaims_atk, &swapped_low, &mut tv_low_swap.clone()),

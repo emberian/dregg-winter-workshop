@@ -2,15 +2,15 @@
 //! (`panzk_zkvm::sem_vm`, `panzk_zkvm::simd_jit`, `dsig_slab`, and `dsig_compress`).
 //!
 //! Scenarios verified:
-//! 1. Recursive Tree / NanoBend-style ADT evaluator over `SelfShoutCo` write-once cons arena +
+//! 1. Recursive Tree / NanoBend-style ADT evaluator over a write-once cons arena (an indexed `PointerLinkCo`) +
 //!    call-link recursion + untaken region `n_k == 0` zero-cost check.
 //! 2. Dynamic `while` loop over variable-depth lazy Merkle state DAG (`KeccakSponge1BlockCo` +
-//!    `SelfShoutCo`), touching only `O(visited)` nodes across distinct depths with the same program.
+//!    the arena's pointer link), touching only `O(visited)` nodes across distinct depths with the same program.
 //! 3. Dynamic dispatch (`Call(contract_id, arg)`) across an open region book with `IntMulCo` +
 //!    untaken contract region at `n_k == 0`.
 //! 4. Provable `OutOfFuel` atomic state revert (`settled_root == pre_root`) + falsifiers rejecting
 //!    forged `settled_root != pre_root` or fabricated `Ok` without fuel.
-//! 5. Adversarial falsifiers (forged return value, corrupted `SelfShoutCo` cons
+//! 5. Adversarial falsifiers (forged return value, corrupted arena cons
 //!    read, forged lazy Merkle sibling) + compressed `SlabOuterLabProof` (< 64 KiB) roundtrip &
 //!    size comparison vs `BinPcs` + hiding `ZkSlabProver` execution!
 
@@ -30,7 +30,7 @@ use panzk_zkvm::sem_vm::{
 
 /// Build a recursive binary cons-tree evaluator book (NanoBend-style ADT):
 ///
-/// Cons-tree representation in the write-once `SelfShoutCo` arena:
+/// Cons-tree representation in the write-once arena (an indexed `PointerLinkCo`):
 /// * `node_ptr`: cons cell `(tag, payload_ptr)`
 ///   - `tag == 0` (Leaf): `payload_ptr` is the 64-bit leaf integer value.
 ///   - `tag == 1` (Branch): `payload_ptr` points to cons cell `(left_ptr, right_ptr)`; folds
@@ -83,7 +83,7 @@ fn build_sample_tree(arena: &mut Vec<u64>, depth: usize, seed: u64) -> (u64, u64
 
 /// Build a dynamic `while`-loop lazy Merkle state DAG walker program (`StateRootMode::ArenaHashPtr`).
 ///
-/// Linked Merkle path in the write-once `SelfShoutCo` arena:
+/// Linked Merkle path in the write-once arena (an indexed `PointerLinkCo`):
 /// * `path_ptr == 0`: sentinel end-of-path; returns `cur_hash_ptr` (pointing to 4-word 256-bit root).
 /// * `path_ptr != 0`:
 ///   - `cons_read(path_ptr) -> (step_meta_ptr, next_path_ptr)`
@@ -92,7 +92,7 @@ fn build_sample_tree(arena: &mut Vec<u64>, depth: usize, seed: u64) -> (u64, u64
 ///   - `hash_read(sib_hash_ptr) -> sib[0..4]`
 ///   - Branchless swap: `left = mux(is_right, sib, cur)`, `right = mux(is_right, cur, sib)`
 ///   - `parent[0..4] = hash_64(left[0..4] || right[0..4])` via `KeccakSponge1BlockCo`!
-///   - `parent_ptr = hash_alloc(parent[0..4])` in the write-once `SelfShoutCo` arena!
+///   - `parent_ptr = hash_alloc(parent[0..4])` in the write-once arena (an indexed `PointerLinkCo`)!
 ///   - Tail-recurse `R_0(parent_ptr, next_path_ptr)` through the call link!
 fn build_lazy_merkle_loop_program(hash_kind: HashSpongeKind) -> SemVmProgram {
     SemVmProgram::embedded_lazy_merkle_loop(hash_kind).unwrap()
@@ -549,7 +549,7 @@ fn scenario5_adversarial_falsifiers_outerlab_compression_and_hiding_zk() {
     assert!(zk_merkle.byte_len() > 0);
 
     // Also verify OuterLab71 opening on the recursive ADT tree evaluator (smaller bit_vars!) and
-    // test verifier-side rejection of a mutated ChannelProof / SelfShoutProof / SpongeProof.
+    // test verifier-side rejection of a mutated ChannelProof / PointerLinkProof / SpongeProof.
     let tree_outerlab = tree_prog.prove(&tree_exec, &SemProveOptions::new(SemOuterLabPolicy, [0x57; 32])).unwrap();
     let tree_outerlab_params = tree_prog.outerlab_params(&tree_outerlab.trace_shape).unwrap();
     let tree_outerlab_bytes = tree_outerlab.opening.to_bytes(&tree_outerlab_params).len();

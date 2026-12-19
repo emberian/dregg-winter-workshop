@@ -544,7 +544,7 @@ mod tests {
     use super::*;
     use dsig_binfield::BinTarget;
     use dsig_slab::keccak::{KeccakCo, KeccakSponge1BlockCo, SpongeProof, Variant};
-    use dsig_slab::self_shout::{SelfShoutCo, SelfShoutProof, ShoutDigitBase};
+    use dsig_slab::pointer_link::{LinkHost, LinkPort, LinkTarget, PointerLinkCo, PointerLinkProof};
     use dsig_slab::wiring::{Wiring, WiringPart, WiringProof};
     use dsig_slab::{SlabError, SlabOpening, SlabProver, SlabVerifier};
     use std::time::{Duration, Instant};
@@ -749,6 +749,26 @@ mod tests {
 
     const LANES_LOG: usize = 6;
     const ARENA_LOG: usize = 8;
+    /// A read lane of the arena lookup: `en`, address, value, one spare word.
+    const READ_STRIDE_VARS: usize = 8;
+
+    /// The arena lookup: an indexed pointer link from one port per lane of `reads` (`en`, address,
+    /// value) into the `2^ARENA_LOG`-word arena.
+    fn lookup(layout: &Layout) -> PointerLinkCo {
+        let host = LinkHost {
+            seg: layout.id("reads").unwrap(),
+            lane_vars: LANES_LOG,
+            stride_vars: READ_STRIDE_VARS,
+            ptr_seg: layout.id("ptrs").unwrap(),
+            ports: vec![LinkPort::indexed(0, 1, 2)],
+        };
+        PointerLinkCo::new(layout, LinkTarget::words(layout.id("arena").unwrap(), ARENA_LOG), vec![host]).unwrap()
+    }
+
+    /// Bit `j` of lane `l`'s read value.
+    fn read_val_bit(layout: &Layout, l: usize, j: usize) -> usize {
+        layout.position(layout.id("reads").unwrap(), (l << READ_STRIDE_VARS) | (2 << 6) | j)
+    }
     /// Keccak-256 of `post_root(last lane) || pre_root(lane 0)` for the arena of seed `0x4D`
     /// (also recomputed natively by [`dsig_field::keccak::keccak256`] in [`batch`]).
     const GOLDEN_DIGEST: &str = "23a5de93ee30571c480f2e89ffcb10cc757e4bd19c6bbd091df886b0dfcf31db";
@@ -772,22 +792,28 @@ mod tests {
         let addr = |l: usize| (37 * l + 11) % (1 << ARENA_LOG);
         let (inputs, roots) = chain(lanes, |l| arena[addr(l)] as u32);
 
-        let shout_vars = SelfShoutCo::query_vars(ARENA_LOG, LANES_LOG, 6, ShoutDigitBase::Base4);
         let layout = Layout::new(&[
             ("steps", SimdXorAndCo::segment_vars(&circuit, LANES_LOG)),
-            ("arena", SelfShoutCo::arena_vars(ARENA_LOG, 6)),
-            ("reads", shout_vars),
+            ("arena", ARENA_LOG + 6),
+            ("reads", LANES_LOG + READ_STRIDE_VARS),
+            ("ptrs", LANES_LOG + 6),
             ("sponge", KeccakCo::vars(1)),
         ])
         .unwrap();
         let simd = SimdXorAndCo::new(&layout, "steps", &circuit, LANES_LOG, asserts.clone()).unwrap();
-        let shout = SelfShoutCo::new(&layout, "arena", "reads", ARENA_LOG, LANES_LOG, 6, ShoutDigitBase::Base4).unwrap();
+        let shout = lookup(&layout);
         let sponge = KeccakSponge1BlockCo::new(Variant::Keccak24, layout.id("sponge").unwrap(), 1, 8, 0x01).unwrap();
 
         let mut words = vec![0u64; layout.words()];
         simd.fill(&layout, &eval_simd_witness_words(&circuit, LANES_LOG, &pack_lanes(&inputs)), &mut words);
-        shout.fill_arena(&layout, &arena, &mut words);
-        shout.fill_queries(&layout, &(0..lanes).map(|l| (addr(l), arena[addr(l)])).collect::<Vec<_>>(), &mut words);
+        let arena_at = layout.word_range(layout.id("arena").unwrap()).start;
+        words[arena_at..arena_at + arena.len()].copy_from_slice(&arena);
+        let reads_at = layout.word_range(layout.id("reads").unwrap()).start;
+        for l in 0..lanes {
+            let at = reads_at + (l << (READ_STRIDE_VARS - 6));
+            words[at..at + 3].copy_from_slice(&[1, addr(l) as u64, arena[addr(l)]]);
+        }
+        shout.fill_pointers(&layout, &mut words);
         let msg: Vec<u8> = roots[lanes].to_le_bytes().into_iter().chain(roots[0].to_le_bytes()).collect();
         sponge.fill(&layout, core::slice::from_ref(&msg), &mut words);
         let digest = dsig_field::keccak::keccak256(&msg);
@@ -801,7 +827,7 @@ mod tests {
                     wiring.equal(simd.position(&layout, l, out), simd.position(&layout, l + 1, PRE_ROOT + j));
                 }
                 // Lane l's delta is the low word of its arena read.
-                wiring.equal(simd.position(&layout, l, DELTA + j), shout.val_bit_position(&layout, l, j));
+                wiring.equal(simd.position(&layout, l, DELTA + j), read_val_bit(&layout, l, j));
             }
         }
         for j in 0..32 {
@@ -827,7 +853,7 @@ mod tests {
 
     fn prove_batch(bt: &Batch, target: BinTarget) -> Proved {
         let simd = SimdXorAndCo::new(&bt.layout, "steps", &bt.circuit, LANES_LOG, bt.asserts.clone()).unwrap();
-        let shout = SelfShoutCo::new(&bt.layout, "arena", "reads", ARENA_LOG, LANES_LOG, 6, ShoutDigitBase::Base4).unwrap();
+        let shout = lookup(&bt.layout);
         let sponge = KeccakSponge1BlockCo::new(Variant::Keccak24, bt.layout.id("sponge").unwrap(), 1, 8, 0x01).unwrap();
         let mut rng = XofRng::from_seed([2; 32]);
         let mut t = BinTranscript::new(b"rollup-batch");
@@ -844,7 +870,7 @@ mod tests {
     enum Reject {
         Decode,
         Simd(SlabError<XorAndError>),
-        Shout(SlabError<dsig_slab::SelfShoutError>),
+        Shout(SlabError<dsig_slab::PointerLinkError>),
         Sponge(SlabError<dsig_slab::SpongeError>),
         Wiring(SlabError<dsig_slab::WiringError>),
         Opening(dsig_slab::OpeningError),
@@ -859,11 +885,11 @@ mod tests {
             clock = Instant::now();
         };
         let simd = SimdXorAndCo::new(&bt.layout, "steps", &bt.circuit, LANES_LOG, bt.asserts.clone()).unwrap();
-        let shout = SelfShoutCo::new(&bt.layout, "arena", "reads", ARENA_LOG, LANES_LOG, 6, ShoutDigitBase::Base4).unwrap();
+        let shout = lookup(&bt.layout);
         let sponge = KeccakSponge1BlockCo::new(Variant::Keccak24, bt.layout.id("sponge").unwrap(), 1, 8, 0x01).unwrap();
         let opening = SlabOpening::from_bytes(&p.opening).ok_or(Reject::Decode)?;
         let p1 = SimdXorAndProof::from_bytes(&p.simd).ok_or(Reject::Decode)?;
-        let p2 = SelfShoutProof::from_bytes(&p.shout).ok_or(Reject::Decode)?;
+        let p2 = PointerLinkProof::from_bytes(&p.shout).ok_or(Reject::Decode)?;
         let p3 = SpongeProof::from_bytes(&p.sponge).ok_or(Reject::Decode)?;
         let p4 = WiringProof::from_bytes(&p.wiring).ok_or(Reject::Decode)?;
         let mut t = BinTranscript::new(b"rollup-batch");
@@ -910,7 +936,7 @@ mod tests {
             }
             let total = p.simd.len() + p.shout.len() + p.sponge.len() + p.wiring.len() + p.opening.len();
             eprintln!(
-                "rollup {target:?}: table 2^{n} bits | simd {} B, self-shout {} B, sponge {} B, wiring {} B, opening {} B | total {} B | verify: decode {:?} simd {:?} self-shout {:?} sponge {:?} wiring {:?} opening {:?} = {:?}",
+                "rollup {target:?}: table 2^{n} bits | simd {} B, lookup {} B, sponge {} B, wiring {} B, opening {} B | total {} B | verify: decode {:?} simd {:?} lookup {:?} sponge {:?} wiring {:?} opening {:?} = {:?}",
                 p.simd.len(),
                 p.shout.len(),
                 p.sponge.len(),
@@ -968,9 +994,8 @@ mod tests {
                 w
             })),
             ("arena read", Box::new(|bt: &Batch| {
-                let shout = SelfShoutCo::new(&bt.layout, "arena", "reads", ARENA_LOG, LANES_LOG, 6, ShoutDigitBase::Base4).unwrap();
                 let mut w = bt.words.clone();
-                let p = shout.arena_bit_position(&bt.layout, (37 * 9 + 11) % 256, 3);
+                let p = bt.layout.position(bt.layout.id("arena").unwrap(), ((37 * 9 + 11) % 256) << 6 | 3);
                 w[p / 64] ^= 1 << (p % 64);
                 w
             })),
