@@ -20,7 +20,7 @@ Fiat–Shamir verifier's run, not an evaluation at free points.
   per run its counter, its header words and its receiver's log, then the claim batch's log; the
   claims are every run's outputs at their lifted points, in order; the verdict is every run's and
   the claim batch's; the reduced claim is the claim batch's `(ρ, e)` on exactly those claims.
-* With `FlatFS.wiring_st`, `wordRows_st`, `intMul_st`, `claimBatch_st` each run's verdict and
+* With `FlatFS.wiring_st`, `wordRows_st`, `intMul_st`, `arx_st`, `claimBatch_st` each run's verdict and
   outputs are the receiver's model run at its environment, whose soundness theorems
   (`WiringCRunSound.receive_sound`, `WordRowsCRunSound.receive_sound_lanes`,
   `IntMulCReceiveSound`, `ClaimBatchCRun.receive_sound`) apply. The claim batch's inputs ARE the

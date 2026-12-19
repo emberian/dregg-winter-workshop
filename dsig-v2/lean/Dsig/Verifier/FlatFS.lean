@@ -6,6 +6,7 @@ import Dsig.Verifier.WordRowsCRun
 import Dsig.Verifier.ClaimBatchCRecv
 import Dsig.Verifier.IntMulCRecord
 import Dsig.Verifier.ArxCSound
+import Dsig.Verifier.ArxCRecord
 
 /-! # The compiled receivers on one transcript: the logging instances
 
@@ -15,9 +16,9 @@ receiver's class gets a second instance at the same environment whose token also
 transcript's log (`Sh`): what the operation absorbs (the limb words of every value received or
 absorbed, every word absorbed) and every challenge it pushes. Every operation is the model's on
 the token's `st`, so the projection `Sh.st` is a map of instances (`wiringHom`, `wordRowsHom`,
-`claimBatchHom`, `intMulHom`, each field `rfl`), and each module's own `receive_hom` gives that
-the run of the SAME compiled `receive` at the logging instance is, on `st`, the model's run:
-`wiring_st`, `wordRows_st`, `claimBatch_st`, `intMul_st`.
+`claimBatchHom`, `intMulHom`, `arxHom`, each field `rfl`), and each module's own `receive_hom`
+gives that the run of the SAME compiled `receive` at the logging instance is, on `st`, the model's
+run: `wiring_st`, `wordRows_st`, `claimBatch_st`, `intMul_st`, `arx_st`.
 
 The log is what the flat verifier (`Dsig.Verifier.FlatC.verify`, `Dsig.Verifier.FlatCModel`)
 hands to the transcript. `FsHolds lim log d0` says that replaying it on the word duplex
@@ -367,11 +368,7 @@ theorem intMul_st (env : IntMulCSound.Env F) (lim : Limbs F) (t : Sh (IntMulCSou
 
 end intMul
 
-/-! ## The hash prover
-
-`ArxC` has no map-of-instances theorem for its receiver yet (`ArxCRecord.receive_hom`, stated in
-`reports/lv-ends.md`), so its logging instance is here and its projection to
-`ArxCSound.model` is the one open statement of the flat model (`arx_st` in the report). -/
+/-! ## The hash prover -/
 
 section arx
 
@@ -406,9 +403,24 @@ noncomputable instance axShadow (env : ArxCSound.Env F) (lim : Limbs F) :
   vadd t x y z n := { t with st := (ArxCSound.model env).vadd t.st x y z n }
   msum t := (ArxCSound.model env).msum t.st
 
+theorem arxHom (env : ArxCSound.Env F) (lim : Limbs F) :
+    ArxCRecord.Hom (H₁ := AxH env lim) (H₂ := ArxCSound.Model env) (fun x => x)
+      (Sh.st (S := ArxCSound.St F) (F := F)) :=
+  { mul := fun _ _ => rfl, add := fun _ _ => rfl, sub := fun _ _ => rfl, zero := rfl, one := rfl,
+    inv := fun _ => rfl, node := fun _ => rfl, skipPt := fun _ => rfl, pinPt := fun _ => rfl,
+    eqIdx := fun _ _ _ _ => rfl, word := fun _ => rfl, push := fun _ _ => rfl, get := fun _ _ => rfl,
+    len := fun _ => rfl, recv := fun _ _ _ => rfl, draw := fun _ => rfl, assertZero := fun _ _ => rfl,
+    eqPush := fun _ _ _ => rfl, dot := fun _ _ _ _ => rfl, vadd := fun _ _ _ _ _ => rfl,
+    msum := fun _ _ _ _ => rfl }
+
+/-- **The hash prover's compiled receiver on the transcript is its model run.** -/
+theorem arx_st (env : ArxCSound.Env F) (lim : Limbs F) (t : Sh (ArxCSound.St F) F) :
+    (ArxC.receive (H := AxH env lim) t).st = ArxC.receive (H := ArxCSound.Model env) t.st :=
+  ArxCRecord.receive_hom (arxHom env lim) t
+
 end arx
 
 #assert_std_axioms fsHolds_append fsState_append run_append run_drawN drawN_length fsHolds_iff_run
-#assert_std_axioms wiring_st wordRows_st claimBatch_st intMul_st
+#assert_std_axioms wiring_st wordRows_st claimBatch_st intMul_st arx_st
 
 end Dsig.Verifier.FlatFS
