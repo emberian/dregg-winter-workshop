@@ -500,7 +500,7 @@ def InitEnd.Holds (block : BlockContext) (st : State) (a : Transaction.Admitted)
   | .finished out gl rf L => ∃ e, Frame.run (crunning block st a tx) = .ok (.finished out e) ∧
       view e.world.state = g ∧ e.machine.gasLeft = gl ∧ e.substate.refund = (rf : Int) ∧
       e.substate.logs = L ∧ e.substate.selfDestructs.toList = [] ∧
-      SweepOk (e.recordTouch block.rules true (newAddr a tx)).substate.touchedAccounts.toList
+      SweepNeeds block.rules (e.recordTouch block.rules true (newAddr a tx)).substate.touchedAccounts.toList
         (e.world.state.setCode (newAddr a tx) ⟨⟨out⟩⟩)
   | .reverted gl => ∃ out e, Frame.run (crunning block st a tx) = .ok (.reverted out e) ∧ e.machine.gasLeft = gl
   | .halted => ∃ reason e, Frame.run (crunning block st a tx) = .ok (.halted reason e)
@@ -704,7 +704,7 @@ def createStmt {block : BlockContext} {tx : Jaune.Transaction} (snd N : Address)
               (e.recordTouch block.rules true (newAddr a tx)).substate.touchedAccounts := rfl
           rw [hsd', settleSelfDestructs_nil, hfin, hws, hwt]
           simp only [hap] at hvCf hSf hCf ⊢
-          rw [view_sweep hc _ _ _ (sweepOk_settle hc hsw hvSf hvCf hSf hCf), view_settle hc hvSf hvCf hSf hCf]
+          rw [view_sweep hc _ _ _ (sweepNeeds_settle hc hsw hvSf hvCf hSf hCf), view_settle hc hvSf hvCf hSf hCf]
       · obtain ⟨reason, sg, tr, hs⟩ := settle_create_nodeposit (st := st) (a := a) (tx := tx) hsg
           (e := e) (out := out) (by rw [hgl]; exact hd)
         have hx : (Frame.run (crunning block st a tx) >>= Jaune.settle (cframe block st a tx)) = .ok (.halt reason sg tr) := by

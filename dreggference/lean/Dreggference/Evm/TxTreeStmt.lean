@@ -97,6 +97,11 @@ holds no storage. -/
 def SweepOk (l : List Address) (w : State) : Prop :=
   ∀ x ∈ l, (w.get x).isEmpty → ∀ k, (w.get x).storage.get k = 0
 
+/-- What settlement's touched-account sweep needs of a world: where the fork sweeps (before Paris),
+`SweepOk`; nothing where it does not (`sweepTouchedAccounts` is then the identity). -/
+def SweepNeeds (rules : ForkRules) (l : List Address) (w : State) : Prop :=
+  rules.settlement.touchedSweep = true → SweepOk l w
+
 /-- What the top-level frame's run is, for a view `g` its accesses replay to: its code's run, or,
 for a precompile target (`pc`), the precompile's (`TxAuth.aexit`). -/
 def RootEnd.Holds (block : BlockContext) (st : State) (a : Transaction.Admitted) (tx : Jaune.Transaction)
@@ -105,7 +110,7 @@ def RootEnd.Holds (block : BlockContext) (st : State) (a : Transaction.Admitted)
       aexit t pc (arunning block st a tx t ws dl) = .ok (.finished out e) ∧
       view e.world.state = g ∧ e.machine.gasLeft = gl ∧ e.substate.refund = (rf : Int) ∧
       e.substate.logs = L ∧ e.substate.selfDestructs.toList = [] ∧
-      SweepOk (e.recordTouch block.rules true t).substate.touchedAccounts.toList e.world.state
+      SweepNeeds block.rules (e.recordTouch block.rules true t).substate.touchedAccounts.toList e.world.state
   | .reverted gl => ∃ out e,
       aexit t pc (arunning block st a tx t ws dl) = .ok (.reverted out e) ∧ e.machine.gasLeft = gl
   | .halted => ∃ reason e, aexit t pc (arunning block st a tx t ws dl) = .ok (.halted reason e)
@@ -232,11 +237,11 @@ theorem view_sweepFold (hc : ¬ Collision) : ∀ (l : List Address) (w : State),
     · exact view_sweepFold hc l w (fun y hy => h y (List.mem_cons_of_mem _ hy))
 
 /-- **The touched-account sweep keeps the view** when no touched empty account holds storage. -/
-theorem view_sweep (hc : ¬ Collision) (rules : ForkRules) (l : List Address) (w : State) (h : SweepOk l w) :
-    view (sweepTouchedAccounts rules l w) = view w := by
+theorem view_sweep (hc : ¬ Collision) (rules : ForkRules) (l : List Address) (w : State)
+    (h : SweepNeeds rules l w) : view (sweepTouchedAccounts rules l w) = view w := by
   unfold sweepTouchedAccounts
   split
-  · exact view_sweepFold hc l w h
+  · rename_i hs; exact view_sweepFold hc l w (h hs)
   · rfl
 
 theorem sweepOk_addBalance {l : List Address} {w : State} {x : Address} {v : U256} (h : SweepOk l w)
@@ -280,6 +285,13 @@ theorem sweepOk_settle (hc : ¬ Collision) {l : List Address} {w : State} {snd c
     rw [h1]; simp [setV]
   · refine not_isEmpty_of_view hc (W := credit Cf v) ?_ hCn
     rw [hv]; simp [setV]
+
+theorem sweepNeeds_settle (hc : ¬ Collision) {rules : ForkRules} {l : List Address} {w : State} {snd cb : Address}
+    {u v : U256} {Sf Cf : AcctW} (h : SweepNeeds rules l w)
+    (hS : view w (.acct snd) = .acct Sf) (hC : setV (view w) (.acct snd) (.acct (credit Sf u)) (.acct cb) = .acct Cf)
+    (hSn : credit Sf u ≠ emptyW) (hCn : credit Cf v ≠ emptyW) :
+    SweepNeeds rules l ((w.addBalance snd u).addBalance cb v) :=
+  fun hs => sweepOk_settle hc (h hs) hS hC hSn hCn
 
 /-! ## The statement -/
 
@@ -448,7 +460,7 @@ def rootCore {block : BlockContext} {tx : Jaune.Transaction} (snd t : Address)
         simp only [hgl, hrf, Int.toNat_natCast] at hst hsw
         rw [hst, hsd, settleSelfDestructs_nil, hfin]
         simp only [hgl, hrf, Int.toNat_natCast, hap] at hvCf hSf hCf ⊢
-        rw [view_sweep hc _ _ _ (sweepOk_settle hc hsw hvSf hvCf hSf hCf), view_settle hc hvSf hvCf hSf hCf]
+        rw [view_sweep hc _ _ _ (sweepNeeds_settle hc hsw hvSf hvCf hSf hCf), view_settle hc hvSf hvCf hSf hCf]
     | reverted gl =>
       obtain ⟨out, e, hrun, hgl⟩ := hho
       obtain ⟨r, out', hrun', _, hst, hrc, _, hblk, _⟩ := run_reverted_top hsg hadm hto htop htf hrun
@@ -596,7 +608,7 @@ def preSampleA : Transaction.Admitted :=
     | .error _ => false
   | _, _ => false
 
-#assert_std_axioms view_addBalance view_charged view_erase_empty view_sweep view_settle sweepOk_settle rootCore
+#assert_std_axioms view_addBalance view_charged view_erase_empty view_sweep view_settle sweepOk_settle sweepNeeds_settle rootCore
   rootStmt delStmt preStmt
 
 /-! ## A target without code -/
@@ -623,7 +635,7 @@ theorem emptyRuns {block : BlockContext} {tx : Jaune.Transaction} {t : Address} 
   · show tx.gasLimit - a.intrinsicGas = _
     rw [hA]
   · simp [entryState]
-  · intro x hx
+  · intro _ x hx
     have hT : (Frame.State.recordTouch block.rules true t (entryState block st a tx t)).substate.touchedAccounts =
         (entryState block st a tx t).substate.touchedAccounts := by
       simp only [Frame.State.recordTouch, Frame.State.withSubstate]
@@ -675,24 +687,24 @@ def RootEnd.OfEnd : RootEnd → FrameEnd → Prop
   | _, _ => False
 
 /-- What settlement reads of a finished root result beyond its kind, gas left and refund: its logs
-are the published ones, no account was scheduled for self-destruction, and the touched-account
-sweep changes nothing (`SweepOk`). Nothing for a revert or a halt. -/
-def RootEnd.Rest (rules : ForkRules) (t : Address) : RootEnd → Res → Prop
+are the published ones and no account was scheduled for self-destruction. Nothing for a revert or a
+halt. (The touched-account sweep needs nothing on a fork without it: `SweepNeeds`.) -/
+def RootEnd.Rest : RootEnd → Res → Prop
   | .finished _ _ L, r => ∀ out s, r = .finished out s → s.substate.logs = L ∧
-      s.substate.selfDestructs.toList = [] ∧
-      SweepOk (s.recordTouch rules true t).substate.touchedAccounts.toList s.world.state
+      s.substate.selfDestructs.toList = []
   | _, _ => True
 
 /-- **A call tree of accepted keys is the transaction's top-level frame.** For every state the
 transaction is admitted on whose target has the code, the root frame is `⟨0, context, entryState⟩`;
 if on each such state on whose entry view the accesses `evs` replay, the tree's frames are linked
-with their gas words, its accesses are `evs`, and a finished result has the published logs, no
-self-destruct and a sweep that changes nothing (`hdet`), then `RootRuns` holds: the frame's run is
+with their gas words, its accesses are `evs`, and a finished result has the published logs and no
+self-destruct (`hdet`), then `RootRuns` holds: the frame's run is
 the composed result (`CallTreeAcc.keyTree_acc_run`), it ends as the root's published ending says
 (its kind, gas left and refund, from each frame's meter: `FrameGas.Meters`, `meter_runWith`), and a
 finished run leaves the view `evs` replays to.
 
-Who discharges the hypotheses: `hp`, the fork (EIP-2929 access, one gas dimension); `hacc`, the
+Who discharges the hypotheses: `hp`, `hts`, the fork (EIP-2929 access, one gas dimension, no
+touched-account sweep: every fork from Paris on); `hacc`, the
 verification of each frame's proof against its key; `hend`, the transaction's ending words against
 the root frame's published ending (a check on published words); `hdet` is the call tree's frame
 condition: on every admitted state on which the published accesses replay, the links
@@ -704,10 +716,11 @@ is not built. What it still needs: the frames' accesses and links described by t
 words alone (children by call index, a child's context from its caller's call record), so that
 `KeyTree.acc` and `KeyTree.Linked` are the same on every state on which the accesses replay; the
 warmth of each key as a word of the replay (then `Tree.GasMatch` follows from the replay); and
-`RootEnd.Rest` from `StateOk` and the frames' published logs. Built towards the two-state route:
+`RootEnd.Rest` from the frames' published logs and their metered trees (no `SELFDESTRUCT` runs). Built towards the two-state route:
 `CallTreeSwap.Tree.acc_re`, `ChildRe`, `enter_run_re`, `origAt_of_replays`. -/
 theorem keyTree_rootRuns {block : BlockContext} {tx : Jaune.Transaction} {t : Address} {code : ByteArray}
     {A : Transaction.Admitted → Prop} {evs : List Acc} {o : RootEnd} (hp : Priced block.rules)
+    (hts : block.rules.settlement.touchedSweep = false)
     (T : KeyTree) (hacc : T.Accepted) (hend : o.OfEnd T.gw.fend)
     (hdet : ∀ (st : State) (bout : BlockOutput) (index : Nat) (a : Transaction.Admitted), ¬ Collision →
       Transaction.admit block st bout tx index = .ok a → A a → st.getCode t = code →
@@ -715,7 +728,7 @@ theorem keyTree_rootRuns {block : BlockContext} {tx : Jaune.Transaction} {t : Ad
       T.Linked ⟨0, context block st a tx t, entryState block st a tx t⟩ ∧
       T.acc ⟨0, context block st a tx t, entryState block st a tx t⟩ = some evs ∧
       ∀ r, T.toCall.res ⟨0, context block st a tx t, entryState block st a tx t⟩ = some r →
-        o.Rest block.rules t r) :
+        o.Rest r) :
     RootRuns block tx t code A evs o := by
   intro st bout index a g hc hadm hA hcode hs
   rw [arunning_nil] at hcode
@@ -729,7 +742,7 @@ theorem keyTree_rootRuns {block : BlockContext} {tx : Jaune.Transaction} {t : Ad
     | finished gl' rf' =>
       obtain ⟨rfl, hrf⟩ := hend
       obtain ⟨out, s, rfl, hgl, hrf'⟩ := hfe
-      obtain ⟨hL, hsd, hsw⟩ := hok out s rfl
+      obtain ⟨hL, hsd⟩ := hok out s rfl
       cases hf : Frame.run ⟨0, context block st a tx t, entryState block st a tx t⟩ with
       | error _ => rw [hf] at hrun; cases hrun
       | ok x =>
@@ -739,7 +752,8 @@ theorem keyTree_rootRuns {block : BlockContext} {tx : Jaune.Transaction} {t : Ad
           simp only [Res.of, Res.finished.injEq] at hrun
           obtain ⟨rfl, rfl⟩ := hrun
           rw [← arunning_nil] at hf
-          exact ⟨out', e, hf, hv _ (strip e) rfl, hgl, hrf'.trans hrf.symm, hL, hsd, hsw⟩
+          exact ⟨out', e, hf, hv _ (strip e) rfl, hgl, hrf'.trans hrf.symm, hL, hsd,
+            fun h => by rw [hts] at h; cases h⟩
         | reverted _ _ => cases hrun
         | halted _ _ => cases hrun
     | reverted _ => exact hend.elim
@@ -778,11 +792,11 @@ theorem keyTree_rootRuns {block : BlockContext} {tx : Jaune.Transaction} {t : Ad
 
 /-- **A transaction whose code runs as a call tree inhabits `TxStmt`**: `rootStmt` of the call
 tree's `RootRuns` (`keyTree_rootRuns`). Who discharges the hypotheses: as in `rootStmt` and
-`keyTree_rootRuns`; `hp`, the fork. -/
+`keyTree_rootRuns`; `hp`, `hts`, the fork. -/
 def treeStmt {block : BlockContext} {tx : Jaune.Transaction} (snd t : Address)
     (code : ByteArray) (m : OutW) (p : Nat) (S T Sf Cf : AcctW) (evs : List Acc) (o : RootEnd)
     (A : Transaction.Admitted → Prop) (reads writes : List (Key × Val)) (D' : Bytes) (K : KeyTree)
-    (hp : Priced block.rules) (hto : tx.type.to? = some t)
+    (hp : Priced block.rules) (hts : block.rules.settlement.touchedSweep = false) (hto : tx.type.to? = some t)
     (hauth : tx.authorizationList = []) (hpre : ¬ block.rules.isPrecompile t)
     (hne : code.size ≠ 0 ∨ (tx.value.toU256 ≠ 0 → (credit T tx.value.toU256).balance ≠ 0))
     (hdel : ¬ isValidDelegation code) (hTc : T.code = kec code.data.toList)
@@ -796,7 +810,7 @@ def treeStmt {block : BlockContext} {tx : Jaune.Transaction} (snd t : Address)
       K.Linked ⟨0, context block st a tx t, entryState block st a tx t⟩ ∧
       K.acc ⟨0, context block st a tx t, entryState block st a tx t⟩ = some evs ∧
       ∀ r, K.toCall.res ⟨0, context block st a tx t, entryState block st a tx t⟩ = some r →
-        o.Rest block.rules t r)
+        o.Rest r)
     (hnet : Acc.net (txAcc block tx snd t p S T Sf Cf evs o) = some (reads, writes))
     (hSf : credit Sf (o.left block.rules tx.gasLimit (Transaction.intrinsicGas block.rules tx 0).2 * p).toU256 ≠ emptyW)
     (hCf : credit Cf (o.used block.rules tx.gasLimit (Transaction.intrinsicGas block.rules tx 0).2 *
@@ -804,7 +818,7 @@ def treeStmt {block : BlockContext} {tx : Jaune.Transaction} (snd t : Address)
     (hdep : depOf o.logs m.deps = .ok D') :
     TxStmt X block tx m.txs :=
   rootStmt snd t code m p S T Sf Cf evs o A reads writes D' hp.stateGas hto hauth hpre hne hdel hTc hadmit
-    (keyTree_rootRuns hp K hacc hend hdet) hnet hSf hCf hdep
+    (keyTree_rootRuns hp hts K hacc hend hdet) hnet hSf hCf hdep
 
 #assert_std_axioms keyTree_rootRuns treeStmt
 
