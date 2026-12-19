@@ -3,9 +3,9 @@
 `check` reads the `SLBC` bytes of a circuit (`Dsig.Compiler.SlabCircuit.encodeSlabCircuitSlbc`) a
 byte at a time and evaluates every row of it on a witness, so that a receiver that holds the
 witness itself (a public statement small enough that its witness is cheaper to send than a proof)
-decides `SlabCircuit.Sat` directly. It covers the circuits written as `SLBC` v1 or v2 with no
-lookup tables: public words, AND rows, 64-bit multiplication rows and uniform row blocks of AND
-rows. Any other header is refused.
+decides `SlabCircuit.Sat` directly. It covers the circuits written as `SLBC` v1 or v2: public
+words, AND rows, 64-bit multiplication rows, lookup tables (public or witness slices) and their
+reads, and uniform row blocks of AND rows and reads. Any other header is refused.
 
 The module imports nothing beyond the prelude: `lean-c-link` compiles it on its own and
 `dsig-slab` links it. Every value is a `UInt64` and every loop a tail call, so the C needs no Lean
@@ -15,9 +15,9 @@ runtime. The caller supplies three operations, as a type class specialised at ea
 * `wit i`: witness word `i` (zero past the witness);
 * `pub k`: public word `k`.
 
-`Dsig.Verifier.SlbcCheckCSound.check_iff_sat` proves that on the bytes of a circuit `c` (no
-tables, no reads, every count and index within the format), `check` with the byte count and the
-public word count answers `true` exactly when `c.Sat pub w` holds.
+`Dsig.Verifier.SlbcCheckCSound.check_iff_sat` proves that on the bytes of a circuit `c` (every
+count and index within the format, every witness-slice table inside the witness), `check` with
+the byte count and the public word count answers `true` exactly when `c.Sat pub w` holds.
 
 A position past a failed row is `bad`; every later stage passes it on, and the check ends by
 comparing the position after the last row with the byte count.
@@ -225,17 +225,86 @@ decreasing_by
     UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.2 (by omega)), h1]
   omega
 
+/-! ## Lookup tables and reads -/
+
+/-- The bytes of the table at `q` (`tableBytes`): nine of header, then `2^addrBits * tupleWords`
+words for a public table (kind `0`) or a `u32` offset for a witness slice. -/
+@[inline] def tabLen (q : UInt64) : UInt64 :=
+  if byte C (q + 8) == 0 then 9 + ((1 : UInt64) <<< u32At C q) * u32At C (q + 4) * 8 else 13
+
+/-- The position of the table `j` places after the one at `q`. -/
+def tabSkip (q j : UInt64) : UInt64 :=
+  if h : j = 0 then q else tabSkip (q + tabLen C q) (j - 1)
+termination_by j.toNat
+decreasing_by exact dec_lt h
+
+/-- Component `j` of entry `idx` of the table at `tq` with `tw` words an entry
+(`ShoutTableDecl.entryWord`): a word of its body for a public table, witness word
+`off + idx * tw + j` for a witness slice at `off`. -/
+@[inline] def entry (tq tw idx j : UInt64) : UInt64 :=
+  if byte C (tq + 8) == 0 then u64At C (tq + 9 + (idx * tw + j) * 8)
+  else Src.wit C (u32At C (tq + 9) + idx * tw + j)
+
+/-- The `k` value forms from `q`, components `j ..` of entry `idx` of the table at `tq`: the
+position after them, or `bad` at the first form whose value is not its component. -/
+def valGo (md rp nr ib r tq tw idx q j k : UInt64) : UInt64 :=
+  if h : k = 0 then q
+  else if linVal C md rp nr ib r q == entry C tq tw idx j then
+    valGo md rp nr ib r tq tw idx (linEnd C q) (j + 1) (k - 1)
+  else bad
+termination_by k.toNat
+decreasing_by exact dec_lt h
+
+/-- The read at `p` (`ShoutReadRow.SatIn`) with its operands on what `termVal md rp nr ib r`
+reads, against the `nt` tables from `pt`: the position after it, or `bad` when its table is
+missing, its value count is not the table's, its address is past the table or its values are not
+the entry's. -/
+@[inline] def readOne (md rp nr ib r pt nt p : UInt64) : UInt64 :=
+  let tid := u32At C p
+  let n := u32At C (p + 4)
+  let addr := linVal C md rp nr ib r (p + 8)
+  let tq := tabSkip C pt tid
+  let tw := u32At C (tq + 4)
+  if tid < nt && n == tw && addr < (1 : UInt64) <<< u32At C tq then
+    valGo C md rp nr ib r tq tw addr (linEnd C (p + 8)) 0 n
+  else bad
+
+/-- `k` reads from `p`, each as `readOne`: the position after them, or `bad` at the first refused
+read or when `p` is already `bad`. -/
+def readGo (md rp nr ib r pt nt p k : UInt64) : UInt64 :=
+  if p == bad then bad
+  else if h : k = 0 then p
+  else readGo md rp nr ib r pt nt (readOne C md rp nr ib r pt nt p) (k - 1)
+termination_by k.toNat
+decreasing_by exact dec_lt h
+
+/-- The position after `k` linear forms from `q`. -/
+def linsSkip (q k : UInt64) : UInt64 :=
+  if h : k = 0 then q else linsSkip (linEnd C q) (k - 1)
+termination_by k.toNat
+decreasing_by exact dec_lt h
+
+/-- The position after `k` reads from `p`, read without evaluating them. -/
+def readSkip (p k : UInt64) : UInt64 :=
+  if h : k = 0 then p else readSkip (linsSkip C (linEnd C (p + 8)) (u32At C (p + 4))) (k - 1)
+termination_by k.toNat
+decreasing_by exact dec_lt h
+
+/-! ## Blocks -/
+
 /-- The position after `k` AND rows from `p`, read without evaluating them. -/
 def rowSkip (p k : UInt64) : UInt64 :=
   if h : k = 0 then p else rowSkip (linEnd C (linEnd C (linEnd C p))) (k - 1)
 termination_by k.toNat
 decreasing_by exact dec_lt h
 
-/-- Instances `r .. count - 1` of the block whose `nAnd` template AND rows start at `p0`: every
-template row holds on every instance's view. -/
-def instOk (p0 nAnd rp nr ib r count : UInt64) : Bool :=
+/-- Instances `r .. count - 1` of the block whose `nAnd` template AND rows start at `p0` and
+whose `nRd` template reads follow them: every template row and read holds on every instance's
+view, the reads against the `nt` tables from `pt`. -/
+def instOk (p0 nAnd nRd pt nt rp nr ib r count : UInt64) : Bool :=
   if h : r < count then
-    if andGo C 1 rp nr ib r p0 nAnd == bad then false else instOk p0 nAnd rp nr ib (r + 1) count
+    if readGo C 1 rp nr ib r pt nt (andGo C 1 rp nr ib r p0 nAnd) nRd == bad then false
+    else instOk p0 nAnd nRd pt nt rp nr ib (r + 1) count
   else true
 termination_by (count - r).toNat
 decreasing_by
@@ -246,9 +315,10 @@ decreasing_by
     UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.2 (by omega)), h1]
   omega
 
-/-- `k` blocks from `p` (`UniformRowBlock`, no template reads): the position after them, or `bad`
-at the first block with reads or with an instance a template row refuses. -/
-def blockGo (p k : UInt64) : UInt64 :=
+/-- `k` blocks from `p` (`UniformRowBlock.Sat`), their reads against the `nt` tables from `pt`:
+the position after them, or `bad` at the first block with an instance a template row or read
+refuses. -/
+def blockGo (pt nt p k : UInt64) : UInt64 :=
   if p == bad then bad
   else if h : k = 0 then p
   else
@@ -256,23 +326,29 @@ def blockGo (p k : UInt64) : UInt64 :=
     let ib := u32At C (p + 4)
     let nr := u32At C (p + 8)
     let nAnd := u32At C (p + 12)
+    let nRd := u32At C (p + 16)
     let rp := p + 20
     let p0 := refSkip C rp nr
-    if u32At C (p + 16) == 0 && instOk C p0 nAnd rp nr ib 0 count then blockGo (rowSkip C p0 nAnd) (k - 1) else bad
+    if instOk C p0 nAnd nRd pt nt rp nr ib 0 count then
+      blockGo pt nt (readSkip C (rowSkip C p0 nAnd) nRd) (k - 1)
+    else bad
 termination_by k.toNat
 decreasing_by exact dec_lt h
 
 /-- The witness check of the circuit whose `len` bytes `byte` reads, with `npub` public words: a
-v1 header, or a v2 header with blocks, with no tables or reads and `npub` public words; every
-public word in place; every AND row, multiplication row and block instance's template row
-satisfied; and the sections ending at the last byte. -/
+v1 header, or a v2 header with blocks, and `npub` public words; every public word in place; every
+AND row, multiplication row, read and block instance's template row and read satisfied; and the
+sections ending at the last byte. -/
 def check (len npub : UInt64) : Bool :=
   let ver := u32At C 4
   let hdr : UInt64 := if ver == 2 then 36 else 32
   let nBlk := if ver == 2 then u32At C 32 else 0
-  u32At C 0 == magic && (ver == 1 || (ver == 2 && nBlk != 0)) && u32At C 12 == npub && u32At C 24 == 0
-    && u32At C 28 == 0 && pubGo C hdr 0 npub &&
-    (blockGo C (mulGo C (andGo C 0 0 0 0 0 (hdr + 4 * npub) (u32At C 16)) (u32At C 20)) nBlk == len && len != bad)
+  let nt := u32At C 24
+  let pt := mulGo C (andGo C 0 0 0 0 0 (hdr + 4 * npub) (u32At C 16)) (u32At C 20)
+  let pr := if pt == bad then bad else tabSkip C pt nt
+  u32At C 0 == magic && (ver == 1 || (ver == 2 && nBlk != 0)) && u32At C 12 == npub
+    && pubGo C hdr 0 npub &&
+    (blockGo C pt nt (readGo C 0 0 0 0 0 pt nt pr (u32At C 28)) nBlk == len && len != bad)
 
 end src
 

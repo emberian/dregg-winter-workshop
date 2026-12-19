@@ -260,3 +260,41 @@ fn wfs_dual_rank_honest_verifies_on_zkslab_and_spoofs_rejected() {
         }
     }
 }
+
+/// The compiled Lean check (`dsig_slab::witness_proof::lean_check`, `check_iff_sat`) and the Rust
+/// `check_witness` agree on this circuit, whose block reads the rule-summary arena (a witness-slice
+/// table): on the honest witness, on every witness with one word changed, and on the circular
+/// spoof `adminA = adminB = T`.
+#[test]
+fn wfs_dual_rank_lean_check_agrees_with_check_witness() {
+    use dsig_slab::witness_proof::{lean_check, lean_checkable};
+    let circuit = LoadedSlabCircuit::from_slbc_bytes(DEMO_SLBC).expect("load Lean-emitted SLBC v2");
+    assert!(lean_checkable(DEMO_SLBC));
+    let honest_t = [true, true, false, false, false, false, false];
+    let honest_f = [false, false, true, true, true, false, false];
+    let (pub_io, witness) = pack_candidate_witness(honest_t, honest_f, [1, 2, 1, 1, 1, 0, 0], [1, 2, 0, 0, 0, 1, 1]);
+    assert!(circuit.check_witness(&pub_io, &witness).is_ok());
+    assert!(lean_check(DEMO_SLBC, &pub_io, &witness));
+    let mut refused = 0;
+    for i in 0..witness.len() {
+        for flip in [1u64, 1 << 32, !0] {
+            let mut w = witness.clone();
+            w[i] ^= flip;
+            let rust = circuit.check_witness(&pub_io, &w).is_ok();
+            assert_eq!(lean_check(DEMO_SLBC, &pub_io, &w), rust, "word {i} flip {flip:#x}");
+            refused += usize::from(!rust);
+        }
+    }
+    assert!(refused > witness.len(), "{refused}");
+    let mut spoof_t = honest_t;
+    let mut spoof_f = honest_f;
+    spoof_t[3] = true;
+    spoof_t[4] = true;
+    spoof_f[3] = false;
+    spoof_f[4] = false;
+    for sigma in [[1, 2, 1, 1, 2, 0, 0], [1, 2, 1, 2, 1, 0, 0]] {
+        let (p, w) = pack_candidate_witness(spoof_t, spoof_f, sigma, [1, 2, 0, 0, 0, 1, 1]);
+        assert!(circuit.check_witness(&p, &w).is_err());
+        assert!(!lean_check(DEMO_SLBC, &p, &w));
+    }
+}
