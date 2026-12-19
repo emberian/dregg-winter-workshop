@@ -1879,25 +1879,61 @@ fn packed_blocks(cover: &[(usize, usize)], blocks: &[usize]) -> Vec<bool> {
     selected
 }
 
+/// The hiding run at `GF(2^320)`: [`ExplicitWiring`].
 impl Coprocessor for Wiring {
     type Proof = WiringProof;
     type Error = WiringError;
 
     fn hidden_shape(&self, layout: &Layout) -> HiddenShape {
-        let cover = cover(layout);
-        let touched = self.touched_blocks(&cover);
-        let sends: usize = (0..cover.len()).filter(|&i| touched[i]).map(|i| 1 + 2 * cover[i].1 + 1).sum();
-        HiddenShape { sends, products: 0 }
+        self.explicit().hidden_shape(layout)
     }
 
     fn prove_in(&self, table: &Bits<'_>, rng: &mut XofRng, tx: &mut Tx<'_>) -> Result<(WiringProof, Vec<Claim>), WiringError> {
-        self.prove_bound(false, table, rng, tx)
+        self.explicit().prove_in(table, rng, tx)
     }
 
     fn verify_in<A: Algebra>(
         &self, layout: &Layout, proof: &WiringProof, a: &mut A, t: &mut BinTranscript,
     ) -> Result<Vec<(Vec<BinExt>, A::V)>, WiringError> {
-        self.verify_bound(false, layout, proof, a, t)
+        self.explicit().verify_in(layout, proof, a, t)
+    }
+}
+
+/// The wiring with its lists bound in the transcript (the header [`Wiring::bind_explicit`]
+/// writes), over the challenge field `E`: the hiding run of a slab circuit. [`Wiring::explicit`]
+/// makes it over `GF(2^320)`; [`Self::over`] changes the field.
+pub struct ExplicitWiring<'a, E: MulField = BinExt> {
+    wiring: &'a Wiring,
+    /// The challenge field the proof runs over ([`Self::over`]).
+    field: core::marker::PhantomData<E>,
+}
+
+impl<'a, E: MulField> ExplicitWiring<'a, E> {
+    /// The same wiring over the challenge field `F`.
+    pub fn over<F: MulField>(self) -> ExplicitWiring<'a, F> {
+        ExplicitWiring { wiring: self.wiring, field: core::marker::PhantomData }
+    }
+}
+
+impl<E: MulField> Coprocessor<E> for ExplicitWiring<'_, E> {
+    type Proof = WiringProof<E>;
+    type Error = WiringError;
+
+    fn hidden_shape(&self, layout: &Layout) -> HiddenShape {
+        let cover = cover(layout);
+        let touched = self.wiring.touched_blocks(&cover);
+        let sends: usize = (0..cover.len()).filter(|&i| touched[i]).map(|i| 1 + 2 * cover[i].1 + 1).sum();
+        HiddenShape { sends, products: 0 }
+    }
+
+    fn prove_in(&self, table: &Bits<'_>, rng: &mut XofRng, tx: &mut Tx<'_, E>) -> Result<(WiringProof<E>, Vec<Claim<E>>), WiringError> {
+        self.wiring.prove_bound(false, table, rng, tx)
+    }
+
+    fn verify_in<A: Algebra<E>>(
+        &self, layout: &Layout, proof: &WiringProof<E>, a: &mut A, t: &mut BinTranscript,
+    ) -> Result<Vec<(Vec<E>, A::V)>, WiringError> {
+        self.wiring.verify_bound(false, layout, proof, a, t)
     }
 }
 
@@ -1948,6 +1984,12 @@ impl Wiring {
     /// use the full lists.
     pub fn generated(&self) -> GeneratedWiring<'_> {
         GeneratedWiring { wiring: self, field: core::marker::PhantomData }
+    }
+
+    /// The wiring with its lists bound in the transcript, over `GF(2^320)`: its hiding run
+    /// ([`ExplicitWiring`], moved to another field by [`ExplicitWiring::over`]).
+    pub fn explicit(&self) -> ExplicitWiring<'_> {
+        ExplicitWiring { wiring: self, field: core::marker::PhantomData }
     }
 
     /// The parameters of the Lean verifier family `wiring` (`PanZk.Zkvm.TransparentWiring`) for
