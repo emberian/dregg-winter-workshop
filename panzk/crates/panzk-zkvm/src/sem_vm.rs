@@ -9183,7 +9183,7 @@ mod tests {
 
         // Tampered `adjacent` proof rejected by `verify_zk`.
         let mut bad_adj = proof;
-        bad_adj.adjacent.as_mut().unwrap().tamper_for_test(|inner, _, _, _| inner.hosts[0].shift_vals[0] += BinExt::ONE);
+        bad_adj.adjacent.as_mut().unwrap().tamper_for_test(|inner, _, _, _| inner.groups[0].shift_vals[0] += BinExt::ONE);
         assert!(prog.verify(&exec.statement, &bad_adj, &SemHidingPolicy::new(profile, dsig_binfield::Destination::Offchain)).is_err());
     }
 

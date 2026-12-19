@@ -11,19 +11,22 @@ by `SemVmProgram::adjacent_co` (always `bound`).
 port holds the record of its target row: the next lane of the same segment (a
 *local shift*, optionally with the *chain* condition that the active lanes are
 one chain from lane 0), lane `u + s` or one fixed row of another segment, or a
-row of a public table of the program:
+row of a public table of the program. Hosts on one segment with one geometry
+form a *group* (`groups`), and per group:
 
-* the shift check, degree 3 over the host's `(port, lane)` rows, ending at
-  `eq(τ, (π, ρ)) en (P + N)` (plus the chain term);
-* for a local shift, the lane batch against `eq(ρ, ρ₂) X + S_s~(ρ, ρ₂) Y`
-  (`shift_eval`, the carry automaton) and one word batch on the host;
-* for a static host, the word batch of `en` and `P` on the host, and `N~(ρ)`
-  reduced on the source (a degree-2 sum-check through `S_s~` and a word batch,
-  or a word batch at the fixed row), or computed directly from the public
-  table's rows.
+* ONE shift check, degree 3 over the group's `(port, lane)` rows (every host's
+  ports padded to the group's port variables), ending at
+  `eq(τ, (π, ρ)) Σ_k μ_k en_k (P_k + N_k)` (plus the chain terms);
+* a public table's `N~(ρ)` computed from its rows;
+* ONE lane batch over the lane variables of every `en`, `P` (through
+  `eq(ρ, ·)`) and every record on the group's own segment (through `S_s~`, the
+  carry automaton, or `eq(r, ·)`), whose reduced claim is the ONE word batch on
+  the segment at `ρ₂`;
+* for a host reading another segment, `N~(ρ)` reduced on it (a degree-2
+  sum-check through `S_s~` and a word batch, or a word batch at the fixed row).
 
-**What it exports.** Its table claims in the native order: per local host one,
-per static host on a segment two (host, source), per public-table host one.
+**What it exports.** Its table claims in the native order: per group one, then
+one per host of the group reading another segment.
 
 **What it takes as given.** Nothing. The public tables' rows are parameters
 (`runs.txt`), compressed in the program with `τ_b` and `γ`. -/
@@ -209,35 +212,75 @@ def powers (beta : V) (n : Nat) : VM (List V) := do
     out := out ++ [← mul (out.getLast?.getD 0) beta]
   return out.take n
 
-/-- `Coins`: `τ_b`, `γ` (as many as the widest record), per host its row point
-and, for a chain host, `μ_c`. -/
+/-- `AdjacentLinkCo::groups`: the hosts of one segment with one
+`(laneVars, strideVars)`, in the order of their first host; the group's port
+variables are the largest of its hosts'. -/
+structure Group where
+  seg : Seg
+  laneVars : Nat
+  strideVars : Nat
+  portVars : Nat
+  /-- The hosts with their indices in `Adjacent.hosts`, in order. -/
+  hosts : List (Nat × AHost)
+
+def Group.rowVars (g : Group) : Nat := g.portVars + g.laneVars
+
+def groups (A : Adjacent) : List Group :=
+  A.hosts.zipIdx.foldl (init := []) fun gs (h, k) =>
+    let same := fun (g : Group) => g.seg.vars == h.seg.vars && g.seg.sel == h.seg.sel
+      && g.laneVars == h.laneVars && g.strideVars == h.strideVars
+    if gs.any same then
+      gs.map fun g => if same g then { g with portVars := max g.portVars h.portVars, hosts := g.hosts ++ [(k, h)] } else g
+    else
+      gs ++ [{ seg := h.seg, laneVars := h.laneVars, strideVars := h.strideVars, portVars := h.portVars, hosts := [(k, h)] }]
+
+/-- `AdjacentHost::values`: `[en, P, N]`, and `E` for a chain host. -/
+def AHost.values (h : AHost) : Nat := 3 + if h.chain then 1 else 0
+
+/-- `Coins`: `τ_b`, `γ` (as many as the widest record), per group its row
+point, per host its weight `μ_k` and, for a chain host, `μ_c`. -/
 structure Coins where
   tauB : List V
   gamma : List V
   tau : List (List V)
+  mu : List V
   muChain : List (Option V)
 
-/-- `AdjacentLinkCo::bind` for a bound link: no description, then the draws. -/
+/-- `AdjacentLinkCo::bind` for a bound link: no description, then the draws:
+per group its row point, then per host of the group `μ_k` (and `μ_c`). -/
 def bind (A : Adjacent) : VM Coins := do
   let tauB ← challenges 6
   let gamma ← challenges (A.hosts.foldl (fun m h => max m h.cols) 0)
   let mut tau := []
-  let mut muChain := []
-  for h in A.hosts do
-    tau := tau ++ [← challenges h.rowVars]
-    muChain := muChain ++ [← if h.chain then some <$> challenge else pure none]
-  return { tauB, gamma, tau, muChain }
+  let mut mu : List V := List.replicate A.hosts.length 0
+  let mut muChain : List (Option V) := List.replicate A.hosts.length none
+  for g in groups A do
+    tau := tau ++ [← challenges g.rowVars]
+    for (k, h) in g.hosts do
+      mu := mu.set k (← challenge)
+      if h.chain then
+        muChain := muChain.set k (some (← challenge))
+  return { tauB, gamma, tau, mu, muChain }
 
-/-- `AdjacentLinkCo::shift_final_eval`: `eq(τ, point) en (P + N)`, plus
-`μ_c eq(τ_u, ρ) E (δ₀(π) + en)` for a chain host. -/
-def shiftFinal (h : AHost) (tau : List V) (mu : Option V) (point v : List V) : VM V := do
-  let eqTau ← prod (← eqFactors tau point)
-  let shiftTerm ← prod [v.getD 0 0, ← add (v.getD 1 0) (v.getD 2 0), eqTau]
-  let some mu := mu | return shiftTerm
-  let pv := h.portVars
-  let eqTauU ← prod (← eqFactors (tau.drop pv) (point.drop pv))
+/-- `AdjacentLinkCo::shift_final_eval` on the sent values `v` (per host
+`[en, P, N, (E)]`): `eq(τ, point) Σ_k μ_k en_k (P_k + N_k)
++ eq(τ_u, ρ) Σ_chain μ_c,k E_k (δ₀(π) + en_k)`. -/
+def shiftFinal (g : Group) (c : Coins) (tau point v : List V) : VM V := do
+  let pv := g.portVars
   let delta0 ← prod (← eqIndexFactors (point.take pv) 0)
-  add shiftTerm (← prod [v.getD 3 0, ← add (v.getD 0 0) delta0, mu, eqTauU])
+  let mut main := []
+  let mut chain := []
+  let mut off := 0
+  for (k, h) in g.hosts do
+    let en := v.getD off 0
+    main := main ++ [← prod [en, ← add (v.getD (off + 1) 0) (v.getD (off + 2) 0), c.mu.getD k 0]]
+    if let some mc := c.muChain.getD k none then
+      chain := chain ++ [← prod [v.getD (off + 3) 0, ← add en delta0, mc]]
+    off := off + h.values
+  let out ← mul (← sum main) (← prod (← eqFactors tau point))
+  if g.hosts.any (·.2.chain) then
+    add out (← mul (← sum chain) (← prod (← eqFactors (tau.drop pv) (point.drop pv))))
+  else return out
 
 /-- The host's `(en, P)` gathers at the port point `π` (`en_gather`,
 `port_gather`), and the record gather (`record_gather`). -/
@@ -250,21 +293,39 @@ def portWeight (h : AHost) (c : Coins) (eqPi : List V) (x : List V) : VM V :=
 def recordWeight (h : AHost) (c : Coins) (x : List V) : VM V := do
   gather (some c.tauB) [(← const 1, h.record)] (c.gamma.take h.cols) x
 
-/-- `AdjacentLinkCo::word_claims`: the local host's word batch at `ρ₂`. -/
-def wordClaims (h : AHost) (c : Coins) (pi rho2 vals : List V) : VM SegClaims := do
-  let eqPi ← eqTable pi
-  return { seg := h.seg, lo := h.strideVars, shared := rho2, values := vals.take (3 + if h.chain then 1 else 0),
-           weights := fun x => do
-             let ws := [← enWeight h eqPi x, ← portWeight h c eqPi x, ← recordWeight h c x]
-             if h.chain then
-               return ws ++ [← gather none [(← const 1, [h.record.getD 0 0])] [← const 1] x]
-             else return ws }
+/-- `adjacent_link::LaneW`: the lane weight a value of the lane batch is read
+through: `eq(ρ, u)`, `S_s(ρ, u)`, or `eq(r, u)`. -/
+inductive LaneW where
+  | eq
+  | shift (s : Nat)
+  | row (r : Nat)
 
-/-- `AdjacentLinkCo::host_claims`: a static host's `en` and `P` at `ρ`. -/
-def hostClaims (h : AHost) (c : Coins) (pi rho vals : List V) : VM SegClaims := do
-  let eqPi ← eqTable pi
-  return { seg := h.seg, lo := h.strideVars, shared := rho, values := vals.take 2,
-           weights := fun x => do return [← enWeight h eqPi x, ← portWeight h c eqPi x] }
+/-- `LaneW::eval`: `W~(ρ, ρ₂)`. -/
+def LaneW.eval : LaneW → List V → List V → VM V
+  | .eq, rho, rho2 => do prod (← eqFactors rho rho2)
+  | .shift s, rho, rho2 => shiftEval rho rho2 s
+  | .row r, _, rho2 => do prod (← eqIndexFactors rho2 r)
+
+/-- `AdjacentHost::local_n`: the lane weight of `N` when the record is the host
+segment's own. -/
+def AHost.localN (h : AHost) : Option LaneW :=
+  match h.source with
+  | .host => some (if h.shift then .shift h.offset else .row h.offset)
+  | _ => none
+
+/-- `AdjacentLinkCo::lane_claims`: each value the lane batch reduces, as its
+index among the sent values, its lane weight and its gather. -/
+def laneClaims (g : Group) (c : Coins) (eqPi : List V) : List (Nat × LaneW × (List V → VM V)) := Id.run do
+  let mut out := []
+  let mut off := 0
+  for (_, h) in g.hosts do
+    out := out ++ [(off, .eq, enWeight h eqPi), (off + 1, .eq, portWeight h c eqPi)]
+    if let some w := h.localN then
+      out := out ++ [(off + 2, w, recordWeight h c)]
+    if h.chain then
+      out := out ++ [(off + 3, .shift 1, fun x => do gather none [(← const 1, [h.record.getD 0 0])] [← const 1] x)]
+    off := off + h.values
+  return out
 
 /-- `AdjacentLinkCo::public_y`: `Y(v) = Σ_c γ_c Σ_b eq(τ_b, b) bit_b(row_v[c])`. -/
 def publicY (h : AHost) (c : Coins) (rows : List (List Nat)) : VM (List V) := do
@@ -287,65 +348,62 @@ def publicN (h : AHost) (tblLaneVars : Nat) (rho y : List V) : VM V := do
     | some yr => pure yr
     | none => const 0
 
-/-- `AdjacentLinkCo::verify_static`. -/
-def verifyStatic (bitVars : Nat) (h : AHost) (c : Coins) (tau : List V) : VM (List (List V × V)) := do
-  let pv := h.portVars
-  let (point, reduced) ← verifyRounds (← const 0) h.rowVars 3
+/-- `AdjacentLinkCo::verify_group`: the shift check over the group's rows, the
+public tables' `N~(ρ)`, the lane batch ending in the one word batch on the
+group's segment, then each other segment's source. -/
+def verifyGroup (bitVars : Nat) (g : Group) (c : Coins) (tau : List V) : VM (List (List V × V)) := do
+  let pv := g.portVars
+  let nv := g.hosts.foldl (fun n (_, h) => n + h.values) 0
+  let (point, reduced) ← verifyRounds (← const 0) g.rowVars 3
   let pi := point.take pv
   let rho := point.drop pv
-  let sv ← recv 3
-  assertZero (← add reduced (← shiftFinal h tau none point sv))
-  let claim ← verifyBatch bitVars (← hostClaims h c pi rho sv)
-  let nRho := sv.getD 2 0
-  match h.source with
-  | .table lv rows =>
-    assertZero (← add nRho (← publicN h lv rho (← publicY h c rows)))
-    return [claim]
-  | _ => pure ()
-  let (srcSeg, srcLaneVars, srcStride) := match h.source with
-    | .segment s lv sv => (s, lv, sv)
-    | _ => (h.seg, h.laneVars, h.strideVars)
-  let (srcPt, aVal) ←
-    if h.shift then do
-      let (rho2, reduced) ← verifyRounds nRho srcLaneVars 2
-      let lv ← recv1
-      let n := max h.laneVars srcLaneVars
-      let se ← shiftEval (← pad rho n) (← pad rho2 n) h.offset
-      assertZero (← add reduced (← mul lv se))
-      pure (rho2, lv)
-    else pure (← bitsPoint h.offset srcLaneVars, nRho)
-  let recordClaims : SegClaims :=
-    { seg := srcSeg, lo := srcStride, shared := srcPt, values := [aVal],
-      weights := fun x => do return [← recordWeight h c x] }
-  return [claim, ← verifyBatch bitVars recordClaims]
+  let sv ← recv nv
+  assertZero (← add reduced (← shiftFinal g c tau point sv))
+  let mut off := 0
+  for (_, h) in g.hosts do
+    if let .table lv rows := h.source then
+      assertZero (← add (sv.getD (off + 2) 0) (← publicN h lv rho (← publicY h c rows)))
+    off := off + h.values
+  let claims := laneClaims g c (← eqTable pi)
+  let pows ← powers (← challenge) claims.length
+  let claimed ← dot pows (claims.map fun (i, _, _) => sv.getD i 0)
+  let (rho2, reduced) ← verifyRounds claimed g.laneVars 2
+  let coefs ← (claims.zip pows).mapM fun ((_, w, _), b) => do mul b (← w.eval rho rho2)
+  let wordClaims : SegClaims :=
+    { seg := g.seg, lo := g.strideVars, shared := rho2, values := [reduced],
+      weights := fun x => do
+        let terms ← (claims.zip coefs).mapM fun ((_, _, l), k) => do mul k (← l x)
+        return [← sum terms] }
+  let mut out := [← verifyBatch bitVars wordClaims]
+  off := 0
+  for (_, h) in g.hosts do
+    let nRho := sv.getD (off + 2) 0
+    off := off + h.values
+    let .segment srcSeg srcLaneVars srcStride := h.source | continue
+    let (pt, value, scaled) ←
+      if h.shift then do
+        let (rho2s, reduced) ← verifyRounds nRho srcLaneVars 2
+        let n := max g.laneVars srcLaneVars
+        let scale ← shiftEval (← pad rho n) (← pad rho2s n) h.offset
+        pure (rho2s, reduced, some scale)
+      else pure (← bitsPoint h.offset srcLaneVars, nRho, none)
+    let sourceClaims : SegClaims :=
+      { seg := srcSeg, lo := srcStride, shared := pt, values := [value],
+        weights := fun x => do
+          let l ← recordWeight h c x
+          match scaled with
+          | some k => return [← mul k l]
+          | none => return [l] }
+    out := out ++ [← verifyBatch bitVars sourceClaims]
+  return out
 
 /-- `AdjacentLinkCo::verify_in` in the transparent mode for the shape `A`,
 after the run's counter word. It ends by exporting the table claims. -/
 def verify (A : Adjacent) : VM Unit := do
   let c ← bind A
   let mut claims := []
-  for (h, k) in A.hosts.zipIdx do
-    let tau := c.tau.getD k []
-    if !h.local then
-      claims := claims ++ (← verifyStatic A.bitVars h c tau)
-      continue
-    let pv := h.portVars
-    let nv := 3 + if h.chain then 1 else 0
-    let (point, reduced) ← verifyRounds (← const 0) h.rowVars 3
-    let pi := point.take pv
-    let rho := point.drop pv
-    let sv ← recv nv
-    assertZero (← add reduced (← shiftFinal h tau (c.muChain.getD k none) point sv))
-    let g ← powers (← challenge) nv
-    let (rho2, reduced) ← verifyRounds (← dot g sv) h.laneVars 2
-    let lv ← recv nv
-    -- `lane_xy`: `X = g₀ en + g₁ P`, `Y = g₂ A (+ g₃ a)`.
-    let x ← dot (g.take 2) (lv.take 2)
-    let y ← dot (g.drop 2) (lv.drop 2)
-    let eqR ← prod (← eqFactors rho rho2)
-    let se ← shiftEval rho rho2 h.offset
-    assertZero (← lin 0 [(reduced, 1), (← mul x eqR, 1), (← mul y se, 1)])
-    claims := claims ++ [← verifyBatch A.bitVars (← wordClaims h c pi rho2 lv)]
+  for (g, gi) in (groups A).zipIdx do
+    claims := claims ++ (← verifyGroup A.bitVars g c (c.tau.getD gi []))
   for (pt, value) in claims do
     «export» (pt ++ [value])
 
