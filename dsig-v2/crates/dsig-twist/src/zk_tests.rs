@@ -250,7 +250,11 @@ fn zk_refuses_one_hot_digits_and_misshapen_masks() {
     let w = blinded(&params, data, 2);
     let masks = random_masks(&params, 3);
     let (proof, _, _) = prove_zk(&params, &Init::Zero, &w, &masks, &mut BinTranscript::new(b"test")).unwrap();
-    for wide in [TwistParams::new(4, 10, 2).unwrap(), TwistParams::with_digits(4, 10, vec![1, 3]).unwrap()] {
+    for wide in [
+        TwistParams::new(4, 10, 2).unwrap(),
+        TwistParams::with_digits(4, 10, vec![1, 3]).unwrap(),
+        TwistParams::new(4, 10, 4).unwrap().with_shared_address(),
+    ] {
         let wm = random_masks(&params, 4);
         assert!(matches!(prove_zk(&wide, &Init::Zero, &w, &wm, &mut BinTranscript::new(b"test")), Err(TwistError::Params(_))));
         assert!(matches!(verify_zk(&wide, &Init::Zero, &proof, &mut BinTranscript::new(b"test")), Err(TwistError::Params(_))));

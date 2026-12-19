@@ -371,8 +371,10 @@ mod committed {
         let (w, _) = TwistWitness::execute(&params, &init, &random_cycles(&params, 23)).unwrap();
         let target = BinTarget::Everyday80;
         let committed = commit(&params, &w, target, dsig_binfield::Destination::Offchain).unwrap();
-        let proof = prove_committed(&params, &init, &w, &committed).unwrap();
-        verify_committed(&params, &init, committed.commitment(), &proof, target, dsig_binfield::Destination::Offchain).unwrap();
+        let (proof, external) = prove_committed(&params, &init, &w, &committed).unwrap();
+        assert!(external.is_empty(), "two addresses per cycle commit every column");
+        let external = verify_committed(&params, &init, committed.commitment(), &proof, target, dsig_binfield::Destination::Offchain).unwrap();
+        assert!(external.is_empty());
 
         // The same proof against a commitment to different columns.
         let mut other = w.clone();
@@ -385,7 +387,7 @@ mod committed {
         let mut stale = w.clone();
         stale.rv[40] ^= 0x10;
         let stale_commitment = commit(&params, &stale, target, dsig_binfield::Destination::Offchain).unwrap();
-        let stale_proof = prove_committed(&params, &init, &stale, &stale_commitment).unwrap();
+        let (stale_proof, _) = prove_committed(&params, &init, &stale, &stale_commitment).unwrap();
         assert!(matches!(
             verify_committed(&params, &init, stale_commitment.commitment(), &stale_proof, target, dsig_binfield::Destination::Offchain),
             Err(CommittedError::Twist(_))
@@ -400,9 +402,9 @@ mod committed {
         let mut t = crate::layout::transcript(committed.commitment());
         let (twist, claims) = prove(&params, &init, &other_w, &mut t).unwrap();
         let opening = other_committed.open(&claims, &mut t).unwrap();
-        let forged = crate::layout::CommittedProof { twist, opening };
         let mut t = crate::layout::transcript(committed.commitment());
-        assert!(verify(&params, &init, &forged.twist, &mut t).is_ok(), "the Twist part alone accepts");
+        assert!(verify(&params, &init, &twist, &mut t).is_ok(), "the Twist part alone accepts");
+        let forged = crate::layout::CommittedProof { twist: crate::layout::Argument::Separate(twist), opening };
         assert!(matches!(
             verify_committed(&params, &init, committed.commitment(), &forged, target, dsig_binfield::Destination::Offchain),
             Err(CommittedError::Pcs(_))

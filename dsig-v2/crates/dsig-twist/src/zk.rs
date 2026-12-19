@@ -357,6 +357,7 @@ pub fn verify_zk(
 
 fn check_params(params: &TwistParams) -> Result<(), TwistError> {
     params.check()?;
+    params.require_separate()?;
     if params.d() != params.log_k || !params.wide_columns().is_empty() {
         return Err(TwistError::Params("zero-knowledge Twist supports one-bit digits only (d = log_k)"));
     }
