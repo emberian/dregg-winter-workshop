@@ -359,6 +359,108 @@ fn assert_distinct<B: PrimeField>(a: &[B], b: &[B]) {
     assert!(distinct.iter().all(|&d| d), "domain x-coordinates must be distinct");
 }
 
+/// One layer of [`PathChain`]: the curve, the isogeny to the next layer, the kernel `e` and
+/// `f'(e)`, and the multiples `[d 2^(k - s - w_s)] g_s`, `d < 2^w_s`.
+struct ChainLayer<B: PrimeField> {
+    iso: Iso2<B>,
+    e: B,
+    fprime: B,
+    ws: usize,
+    tors: Vec<Pt<B>>,
+    curve: Curve<B>,
+}
+
+/// What [`path_twiddles`] needs that depends only on the curve's parameters, the domain size
+/// `2^m`, the window `w` and the layer count, not on the queries: the isogeny walk down to the
+/// domain's curve (`K - m` isogenies, each found by `K - 1` doublings), each layer's isogeny and
+/// small-order multiples, the layer-0 multiples `[2^t] g'` and the coset offsets `[2c + 1] P'`.
+/// Every curve operation here is affine, with its own field inversion; [`path_chain`] makes them
+/// once per process instead of once per opening checked.
+struct PathChain<B: PrimeField> {
+    /// The domain's curve `E` (layer 0).
+    curve: Curve<B>,
+    layers: Vec<ChainLayer<B>>,
+    g_pows: Vec<Pt<B>>,
+    offsets: Vec<Pt<B>>,
+}
+
+impl<B: PrimeField> PathChain<B> {
+    fn new(params: &EcfftParams<B>, m: usize, w: usize, max_layer: usize) -> Self {
+        let k = m.min(params.log_order);
+        let mut curve = params.curve;
+        let mut g = Some(params.g);
+        let mut p = Some(params.p);
+        let mut order = params.log_order;
+        while order > k {
+            let kx = curve.dbl_n(g, order - 1).expect("order-2 point").0;
+            let iso = Iso2::new(&curve, kx);
+            g = iso.map(g);
+            p = iso.map(p);
+            curve = iso.image();
+            order -= 1;
+        }
+        let mut layers = Vec::with_capacity(max_layer);
+        let mut gs = g;
+        let mut cs = curve;
+        for s in 0..max_layer {
+            let kx = cs.dbl_n(gs, k - s - 1).expect("order-2 point").0;
+            let iso = Iso2::new(&cs, kx);
+            let ws = w.min(k - s);
+            let h = cs.dbl_n(gs, k - s - ws);
+            let mut tors = Vec::with_capacity(1usize << ws);
+            let mut acc: Pt<B> = None;
+            for _ in 0..1usize << ws {
+                tors.push(acc);
+                acc = cs.add(acc, h);
+            }
+            layers.push(ChainLayer { iso, e: kx, fprime: iso.b, ws, tors, curve: cs });
+            gs = iso.map(gs);
+            cs = iso.image();
+        }
+        let g_pows = (0..k)
+            .scan(g, |acc, _| {
+                let cur = *acc;
+                *acc = curve.dbl(cur);
+                Some(cur)
+            })
+            .collect();
+        let p2 = curve.dbl(p);
+        let offsets = (0..1usize << (m - k))
+            .scan(p, |acc, _| {
+                let cur = *acc;
+                *acc = curve.add(cur, p2);
+                Some(cur)
+            })
+            .collect();
+        Self { curve, layers, g_pows, offsets }
+    }
+}
+
+/// The [`PathChain`] of `(params, m, w, max_layer)`, made on first use and kept for the process
+/// (a pure function of its arguments, keyed by the field's type and the parameters' bytes).
+fn path_chain<B: PrimeField>(params: &EcfftParams<B>, m: usize, w: usize, max_layer: usize) -> std::sync::Arc<PathChain<B>> {
+    use std::any::{Any, TypeId};
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+    type Key = (TypeId, Vec<u8>, usize, usize, usize);
+    type Chains = Mutex<HashMap<Key, Arc<dyn Any + Send + Sync>>>;
+    static CHAINS: OnceLock<Chains> = OnceLock::new();
+    let c = &params.curve;
+    let mut enc = vec![0u8; 7 * B::BYTES];
+    for (v, out) in [c.a2, c.a4, c.a6, params.g.0, params.g.1, params.p.0, params.p.1].into_iter().zip(enc.chunks_exact_mut(B::BYTES)) {
+        v.write_le(out);
+    }
+    enc.extend_from_slice(&(params.log_order as u64).to_le_bytes());
+    let key: Key = (TypeId::of::<B>(), enc, m, w, max_layer);
+    let chains = CHAINS.get_or_init(Default::default);
+    if let Some(hit) = chains.lock().unwrap().get(&key) {
+        return Arc::clone(hit).downcast::<PathChain<B>>().expect("keyed by the field's type");
+    }
+    let chain = Arc::new(PathChain::new(params, m, w, max_layer));
+    chains.lock().unwrap().insert(key, Arc::clone(&chain) as Arc<dyn Any + Send + Sync>);
+    chain
+}
+
 /// The twiddles of the pairs `needs` lists for each query, without building the domain: a
 /// verifier's view of [`ecfft_domain`]`(params, m)`, `O(log N)` curve operations per pair.
 ///
@@ -374,18 +476,6 @@ pub fn path_twiddles<B: PrimeField + Scalar<Base = B>>(
     queries: &[(usize, Vec<(usize, usize)>)],
 ) -> PathTwiddles<B> {
     let k = m.min(params.log_order);
-    let mut curve = params.curve;
-    let mut g = Some(params.g);
-    let mut p = Some(params.p);
-    let mut order = params.log_order;
-    while order > k {
-        let kx = curve.dbl_n(g, order - 1).expect("order-2 point").0;
-        let iso = Iso2::new(&curve, kx);
-        g = iso.map(g);
-        p = iso.map(p);
-        curve = iso.image();
-        order -= 1;
-    }
     let max_layer = queries.iter().flat_map(|q| q.1.iter().map(|&(s, _)| s)).max().map_or(0, |s| s + 1);
     assert!(max_layer <= k, "a pair beyond the tree's depth");
     // Window: the most low bits in which a needed pair's position differs from the path.
@@ -396,49 +486,8 @@ pub fn path_twiddles<B: PrimeField + Scalar<Base = B>>(
             w = w.max((usize::BITS - d.leading_zeros()) as usize + 1);
         }
     }
-    // Per layer: the curve, the isogeny to the next layer, the kernel `e` and `f'(e)`, and the
-    // multiples `[d 2^(k - s - w_s)] g_s`, `d < 2^w_s`.
-    struct Layer<B: PrimeField> {
-        iso: Iso2<B>,
-        e: B,
-        fprime: B,
-        ws: usize,
-        tors: Vec<Pt<B>>,
-        curve: Curve<B>,
-    }
-    let mut layers: Vec<Layer<B>> = Vec::with_capacity(max_layer);
-    let mut gs = g;
-    let mut cs = curve;
-    for s in 0..max_layer {
-        let kx = cs.dbl_n(gs, k - s - 1).expect("order-2 point").0;
-        let iso = Iso2::new(&cs, kx);
-        let ws = w.min(k - s);
-        let h = cs.dbl_n(gs, k - s - ws);
-        let mut tors = Vec::with_capacity(1usize << ws);
-        let mut acc: Pt<B> = None;
-        for _ in 0..1usize << ws {
-            tors.push(acc);
-            acc = cs.add(acc, h);
-        }
-        layers.push(Layer { iso, e: kx, fprime: iso.b, ws, tors, curve: cs });
-        gs = iso.map(gs);
-        cs = iso.image();
-    }
-    // Layer-0 multiples `[2^t] g'` and coset offsets `[2c + 1] P'`.
-    let g_pows: Vec<Pt<B>> = (0..k).scan(g, |acc, _| {
-        let cur = *acc;
-        *acc = curve.dbl(cur);
-        Some(cur)
-    })
-    .collect();
-    let p2 = curve.dbl(p);
-    let cosets = 1usize << (m - k);
-    let offsets: Vec<Pt<B>> = (0..cosets).scan(p, |acc, _| {
-        let cur = *acc;
-        *acc = curve.add(cur, p2);
-        Some(cur)
-    })
-    .collect();
+    let chain = path_chain(params, m, w, max_layer);
+    let (curve, layers, g_pows, offsets) = (chain.curve, &chain.layers, &chain.g_pows, &chain.offsets);
     let mask_k = (1usize << k) - 1;
 
     // Every inversion below is batched across the queries (one field inversion per step).
