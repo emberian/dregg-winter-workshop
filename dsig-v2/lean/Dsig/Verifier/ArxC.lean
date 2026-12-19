@@ -780,18 +780,58 @@ drawn rest) and `α`; the skip message, `λ`, the inverse denominators and the L
     finW t9 eqts al sB V m (kv1 + lpOf H m - hv)
       ⊠ (Ops.get t9 (fB + 3 * m) ⊠ Ops.get t9 (fB + 3 * m + 1) ⊞ Ops.get t9 (fB + 3 * m + 2)))
 
-/-- **The receiver of `ArxCo::verify_in`**, after the public header: `outer`, then the
-positions sum-check and its check. The last `V + (sa + h) + per M` entries of the result are the
-row point `s`, the positions point `ρ` and the values (`per` of them per part: sub-slot A's, then
-B's when the slot is split). -/
-@[specialize] def receive (t0 : T) : T :=
+/-- **The key part at the row point**: the side tables at the zero slot, then `cst = cstSum`
+pushed (`f(0)`, `group_weights`' constant). It reads the statement words and, on the list, `λ`'s
+bit weights at `bw`, `γ` at `g` and the row point `s` at `sB` only: a function of the key and the
+challenges, which a verified leaf takes as a claim on the key. -/
+@[specialize] def keyCst (t : T) (bw g sB : UInt64) : T :=
+  let pc := Ops.len (H := H) t
+  let t1 := sideTabs (H := H) t bw g 0 0
+  Ops.push t1 (cstSum (H := H) t1 (pc + 2 * wOf H) sB (kvOf H - 1))
+
+/-- **The key part at the positions point**: a run of `w` zeros, then per sub-slot the side
+tables, the table of `eq(ρ, ·)` (`eqPush`), the registers (`regsFrom`) and the run's weight
+(`runSum`); it pushes sub-slot A's weight `wA`, then B's zero-extended to A's variables `wB`
+(zero when the slot is not split). It reads the statement words and, on the list, `λ`'s bit
+weights at `bw`, `γ` at `g`, the row point `s` at `sB` and the positions point `ρ` at `rho`
+only: a function of the key and the challenges, which a verified leaf takes as a claim on the
+key. -/
+@[specialize] def keyW (t : T) (bw g sB rho : UInt64) : T :=
   let w := wOf H
-  let M := parts H
   let hv := hvOf H
   let kv1 := kvOf H - 1
-  let V := rowVars (H := H)
   let sa := saOf H
   let sbv := sbOf H
+  let sp := split H
+  let Z := Ops.len (H := H) t
+  let tz := pushAll (H := H) t w fun _ _ => zero
+  let ca := Ops.len (H := H) tz
+  let t1a := sideTabs (H := H) tz bw g (rho + sa) hv
+  let ea := Ops.len (H := H) t1a
+  let t1 := Ops.eqPush (H := H) t1a rho sa
+  let ra := Ops.len (H := H) t1
+  let t2 := regsFrom (H := H) t1 ea 0 sa ra Z 0 0
+  let wA : H := runSum t2 ea 0 sa ra Z (ca + 2 * w) sB kv1
+  let cb := Ops.len (H := H) t2
+  let t3a := if sp then sideTabs (H := H) t2 bw g (rho + sbv) hv else t2
+  let eb := Ops.len (H := H) t3a
+  let t3 := if sp then Ops.eqPush (H := H) t3a rho sbv else t3a
+  let rb := Ops.len (H := H) t3
+  let t4 := if sp then regsFrom (H := H) t3 eb (1 <<< sa) sbv rb Z 0 0 else t3
+  let z : H := onePlus t4 rho (sbv + hv) (sa + hv)
+  let wB : H := if sp then z ⊠ z ⊠ runSum t4 eb (1 <<< sa) sbv rb Z (cb + 2 * w) sB kv1 else zero
+  Ops.push (Ops.push t4 wA) wB
+
+/-- **The receiver of `ArxCo::verify_in`**, after the public header: `outer`, then the
+positions sum-check and its check, the rounds applied to the key part's values (`keyCst`,
+`keyW`). The last `V + (sa + h) + per M` entries of the result are the row point `s`, the
+positions point `ρ` and the values (`per` of them per part: sub-slot A's, then B's when the slot
+is split). -/
+@[specialize] def receive (t0 : T) : T :=
+  let M := parts H
+  let hv := hvOf H
+  let V := rowVars (H := H)
+  let sa := saOf H
   let sp := split H
   let per : UInt64 := if sp then 2 else 1
   let P := sa + hv
@@ -802,15 +842,14 @@ B's when the slot is split). -/
   let sB := lg + 1027 + 1 + 5 * V
   let fB := sB + V
   let t10 := outer (H := H) t0
-  -- `γ`, the constants, the positions sum-check's claim
+  -- `γ`, the constant, the positions sum-check's claim
   let g := Ops.len (H := H) t10
   let t11 := Ops.draw (H := H) t10
   let gam : H := Ops.get t11 g
   let g3 := gam ⊠ gam ⊠ gam
   let bw := lg + lagBW
-  let pc := Ops.len (H := H) t11
-  let t12 := sideTabs (H := H) t11 bw g 0 0
-  let cst := cstSum t12 (pc + 2 * w) sB kv1
+  let t12 := keyCst (H := H) t11 bw g sB
+  let cst : H := top t12
   let target := sum M (fun m => pow g3 m ⊠ cst)
     ⊞ sum M fun m =>
       (Ops.get t12 (fB + 3 * m) ⊞ Ops.get t12 (fB + 3 * m + 1) ⊠ gam ⊞ Ops.get t12 (fB + 3 * m + 2) ⊠ (gam ⊠ gam))
@@ -823,25 +862,11 @@ B's when the slot is split). -/
   let t14 := pointOf (H := H) t13 rq 4 P
   let vB := Ops.len (H := H) t14
   let t15 := Ops.recv (H := H) t14 4 (per * M)
-  -- a run of `w` zeros; sub-slot A's weight at `ρ`
-  let Z := Ops.len (H := H) t15
-  let tz := pushAll (H := H) t15 w fun _ _ => zero
-  let ca := Ops.len (H := H) tz
-  let t16a := sideTabs (H := H) tz bw g (rho + sa) hv
-  let ea := Ops.len (H := H) t16a
-  let t16 := Ops.eqPush (H := H) t16a rho sa
-  let ra := Ops.len (H := H) t16
-  let t17 := regsFrom (H := H) t16 ea 0 sa ra Z 0 0
-  let wA := runSum t17 ea 0 sa ra Z (ca + 2 * w) sB kv1
-  -- sub-slot B's, zero-extended to A's variables
-  let cb := Ops.len (H := H) t17
-  let t18a := if sp then sideTabs (H := H) t17 bw g (rho + sbv) hv else t17
-  let eb := Ops.len (H := H) t18a
-  let t18 := if sp then Ops.eqPush (H := H) t18a rho sbv else t18a
-  let rb := Ops.len (H := H) t18
-  let t19 := if sp then regsFrom (H := H) t18 eb (1 <<< sa) sbv rb Z 0 0 else t18
-  let z : H := onePlus t19 rho (sbv + hv) P
-  let wB : H := if sp then z ⊠ z ⊠ runSum t19 eb (1 <<< sa) sbv rb Z (cb + 2 * w) sB kv1 else zero
+  -- the two sub-slots' weights at `ρ`
+  let t19 := keyW (H := H) t15 bw g sB rho
+  let n19 := Ops.len (H := H) t19
+  let wA : H := Ops.get t19 (n19 - 2)
+  let wB : H := Ops.get t19 (n19 - 1)
   -- the positions check
   let t20 := Ops.assertZero t19 (red2 ⊞ sum M fun m =>
     Ops.get t19 (vB + per * m) ⊠ (wA ⊠ pow g3 m)

@@ -574,14 +574,20 @@ omit [LawfulField F] in
 theorem ok_ite (c : Prop) [Decidable c] (a b : St F) : (if c then a else b).ok = if c then a.ok else b.ok := by
   split <;> rfl
 
+theorem ok_keyCst (t : Tok env) (bw g sB : UInt64) : (ArxC.keyCst (H := Model env) t bw g sB).ok = t.ok := by
+  unfold ArxC.keyCst; simp only [ok_push, ok_sideTabs]
+
+theorem ok_keyW (t : Tok env) (bw g sB rho : UInt64) : (ArxC.keyW (H := Model env) t bw g sB rho).ok = t.ok := by
+  unfold ArxC.keyW
+  simp only [ok_push, ok_pushAll, ok_sideTabs, ok_ite, ite_self, ok_regsFrom, ok_eqPush]
+
 /-- **The positions phase only conjoins its check**: the receiver's verdict is the outer
 phase's and one more assertion. -/
 theorem receive_ok (t0 : Tok env) :
     ∃ h : F, (ArxC.receive (H := Model env) t0).ok
       = ((ArxC.outer (H := Model env) t0).ok && @decide (h = zero) (Classical.propDecidable _)) := by
   unfold ArxC.receive
-  simp only [ok_pushAll, assertZero_def, ok_sideTabs, ok_pointOf, ok_quadRounds, ok_ite, ite_self, ok_regsFrom,
-    ok_recv, ok_draw, ok_eqPush]
+  simp only [ok_pushAll, assertZero_def, ok_keyCst, ok_keyW, ok_pointOf, ok_quadRounds, ok_recv, ok_draw]
   exact ⟨_, rfl⟩
 
 end okay
