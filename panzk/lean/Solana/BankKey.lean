@@ -539,30 +539,44 @@ def RootBank : SlabKey.Statement := fun p =>
     Root.Step ⟨parentHash p, pr⟩ ⟨signatures p, lastHash p, d⟩ ⟨childHash p, cr⟩ ∧
       Opened (parentHash p) pr
 
-/-- **One tree-opened bank, on its public words.** A satisfying trace of the tree-opened circuit
-of a well-formed shape makes `RootBank` of its public words, with the trace's vectors and the
-root records of its openings. -/
-theorem open_pub {s : List PanZk.Solana.BankOpen.Change} (hs : ∀ c ∈ s, c.WF)
-    (hr : ∀ c ∈ s, c.read = none) {p : List Word}
-    {w : Nat → Word} (h : (PanZk.Solana.BankOpen.stepCircuit s).Sat p w) : RootBank p := by
-  have st := OpenStep.stepCircuit_step s 0 hs (fun c hc k e => by rw [hr c hc] at e; cases e) p w h
-    Carried.good_nil
-  obtain ⟨x, xl, hx⟩ := PanZk.Solana.BankOpen.stepCircuit_opens s 0 p w h
-  have hi := inner_eq (c := (PanZk.Solana.BankOpen.stepCircuit s).base) rfl h.1
-  have hch := childHash_eq (c := (PanZk.Solana.BankOpen.stepCircuit s).base) rfl h.1
-  refine ⟨laneRaw w parentAccA, laneRaw w (PanZk.Solana.BankOpen.stepAcc s),
-    OpenStep.deltaOf w s, ?_, x, xl, ?_⟩
+/-- **One tree-opened bank that reads old sides, on its public words.** A satisfying trace of the
+tree-opened circuit of a well-formed shape whose PREV table is good (`Carried.Good`: every record
+bound by an opening and holding its lattice hash) makes `RootBank` of its public words, with the
+trace's vectors, the root records of its openings and the PREV records it reads.
+
+Who discharges the hypotheses: `hs`, `hr` the shape's check; `g` the previous step's output table
+(`OpenStep.stepCircuit_out`) through the seam (`OpenStep.prev_of_out`), or `Carried.good_nil` for a
+step with no PREV records (`open_pub`). -/
+theorem read_pub {s : List PanZk.Solana.BankOpen.Change} {prev : Nat} {carry : List Nat}
+    (hs : ∀ c ∈ s, c.WF) (hr : ∀ c ∈ s, ∀ k, c.read = some k → k < prev) {p : List Word}
+    {w : Nat → Word} (h : (PanZk.Solana.BankOpen.stepCircuit s prev carry).Sat p w)
+    (g : Carried.Good (OpenStep.prevRecs w prev)) : RootBank p := by
+  have st := OpenStep.stepCircuit_step s prev hs hr p w h g
+  obtain ⟨x, xl, hx⟩ := PanZk.Solana.BankOpen.stepCircuit_opens s prev p w h
+  have hi := inner_eq (c := (PanZk.Solana.BankOpen.stepCircuit s prev carry).base) rfl h.1
+  have hch := childHash_eq (c := (PanZk.Solana.BankOpen.stepCircuit s prev carry).base) rfl h.1
+  refine ⟨laneRaw w parentAccA, laneRaw w (PanZk.Solana.BankOpen.stepAcc s prev carry),
+    OpenStep.deltaOf w s prev carry, ?_, x, xl, ?_⟩
   · have e1 : Step.parentState w = ⟨parentHash p, laneRaw w parentAccA⟩ := by
       simp only [Step.parentState, parentHash, hi]
-    have e2 : OpenStep.childState w s =
-        ⟨childHash p, laneRaw w (PanZk.Solana.BankOpen.stepAcc s)⟩ := by
+    have e2 : OpenStep.childState w s prev carry =
+        ⟨childHash p, laneRaw w (PanZk.Solana.BankOpen.stepAcc s prev carry)⟩ := by
       simp only [OpenStep.childState, hch]
-    have e3 : OpenStep.blockOf w s = ⟨signatures p, lastHash p, OpenStep.deltaOf w s⟩ := by
+    have e3 : OpenStep.blockOf w s prev carry =
+        ⟨signatures p, lastHash p, OpenStep.deltaOf w s prev carry⟩ := by
       simp only [OpenStep.blockOf, signatures, lastHash, hi]
     rw [e1, e2, e3] at st
     exact st
   · rw [hi] at hx
     exact hx
+
+/-- **One tree-opened bank, on its public words.** A satisfying trace of the tree-opened circuit
+of a well-formed shape with no PREV records makes `RootBank` of its public words, with the trace's
+vectors and the root records of its openings. -/
+theorem open_pub {s : List PanZk.Solana.BankOpen.Change} (hs : ∀ c ∈ s, c.WF)
+    (hr : ∀ c ∈ s, c.read = none) {p : List Word}
+    {w : Nat → Word} (h : (PanZk.Solana.BankOpen.stepCircuit s).Sat p w) : RootBank p :=
+  read_pub hs (fun c hc k e => by rw [hr c hc] at e; cases e) h Carried.good_nil
 
 /-- What the tree-opened key depends on: per change of the table, each side's image length, the
 chunks the change opens and, for a pair of one length, a word where the two differ. -/
@@ -742,6 +756,84 @@ theorem open_banks_bind (cp : Chain.Checkpoint) (p : List Word) (rest : List (Li
       Root.chain_binds_images o o' ch hc' l' (ht.trans eq.symm)⟩
   · exact .inl col
 
+/-! ## Steps that read old sides, in a chain -/
+
+/-- One bank's step with its trace: the shape, the number of PREV records, the PREV records it
+carries into its output table, its public words and its trace. -/
+structure Reading where
+  shape : OpenShape
+  prev : Nat
+  carry : List Nat
+  pubIo : List Word
+  w : Nat → Word
+
+/-- The step's changes are well formed, its reads and its carried records name PREV records, and
+its circuit holds on the trace. -/
+structure Reading.Ok (x : Reading) : Prop where
+  wf : ∀ c ∈ x.shape, c.WF
+  reads : ∀ c ∈ x.shape, ∀ k, c.read = some k → k < x.prev
+  carries : ∀ k ∈ x.carry, k < x.prev
+  sat : (PanZk.Solana.BankOpen.stepCircuit x.shape x.prev x.carry).Sat x.pubIo x.w
+
+/-- The step's PREV table. -/
+def Reading.tin (x : Reading) : List Carried.Rec := OpenStep.prevRecs x.w x.prev
+
+/-- The step's output table: its carried records, then its after records. -/
+def Reading.tout (x : Reading) : List Carried.Rec := OpenStep.outRecs x.w x.shape x.prev x.carry
+
+/-- Each step's PREV table is the output table of the step before it. -/
+def TableSeams : List Reading → Prop
+  | x :: y :: rest => y.tin = x.tout ∧ TableSeams (y :: rest)
+  | _ => True
+
+/-- **Steps that read old sides, in order, each make `RootBank`.** When the first step's PREV table
+is good and every later step's PREV table is the output table of the step before it, every step's
+public words have `RootBank` and every step's output table is good.
+
+Who discharges the hypotheses: `ok` each proof's statement for its circuit and the shape's check;
+`g` `Carried.good_nil` when the first step has no PREV records, or an earlier chain's last output
+table; `ts` the seam between consecutive proofs (`OpenStep.prev_of_out` from the equality of the
+two regions' committed words). -/
+theorem readings_pub : ∀ (x : Reading) (rest : List Reading), (∀ y ∈ x :: rest, y.Ok) →
+    Carried.Good x.tin → TableSeams (x :: rest) →
+    ∀ y ∈ x :: rest, RootBank y.pubIo ∧ Carried.Good y.tout
+  | x, [], ok, g, _ => by
+    intro y hy
+    rw [List.mem_singleton] at hy
+    subst hy
+    have o := ok y List.mem_cons_self
+    exact ⟨read_pub o.wf o.reads o.sat g, OpenStep.stepCircuit_out _ _ o.wf o.reads o.carries _ _ o.sat g⟩
+  | x, z :: rest, ok, g, ts => by
+    have o := ok x List.mem_cons_self
+    have go : Carried.Good x.tout := OpenStep.stepCircuit_out _ _ o.wf o.reads o.carries _ _ o.sat g
+    have gz : Carried.Good z.tin := by rw [ts.1]; exact go
+    intro y hy
+    rcases List.mem_cons.1 hy with rfl | hy
+    · exact ⟨read_pub o.wf o.reads o.sat g, go⟩
+    · exact readings_pub z rest (fun y' hy' => ok y' (List.mem_cons_of_mem _ hy')) gz ts.2 y hy
+
+/-- **A sequence of steps that read old sides is a chain over root records** of as many banks from
+a state that opens from the first parent hash, or a SHA-256 collision is exhibited. Each step's
+old sides may be read from the records earlier steps wrote: nothing about a read record is assumed
+beyond the seams.
+
+Who discharges the hypotheses: `ok`, `g`, `ts` as in `readings_pub`; `hs` the 32-byte comparison
+of bank hashes per seam. -/
+theorem readings_chain (x : Reading) (rest : List Reading) (ok : ∀ y ∈ x :: rest, y.Ok)
+    (g : Carried.Good x.tin) (ts : TableSeams (x :: rest))
+    (hs : Seams (x.pubIo :: rest.map (·.pubIo))) :
+    (∃ (s0 t : State) (bs : List Root.Block), bs.length = rest.length + 1 ∧
+      s0.hash = parentHash x.pubIo ∧ Opened (parentHash x.pubIo) s0.raw ∧ Root.Chain s0 bs t ∧
+      t.hash = lastHashOf x.pubIo (rest.map (·.pubIo))) ∨ Collision := by
+  have all := readings_pub x rest ok g ts
+  have hb : ∀ q ∈ x.pubIo :: rest.map (·.pubIo), RootBank q := by
+    intro q hq
+    rcases List.mem_cons.1 hq with rfl | hq
+    · exact (all x List.mem_cons_self).1
+    · obtain ⟨y, hy, rfl⟩ := List.mem_map.1 hq
+      exact (all y (List.mem_cons_of_mem _ hy)).1
+  simpa using root_chain x.pubIo (rest.map (·.pubIo)) hb hs
+
 /-- **A tree-opened claim that names its shape.** As `planned_bank`, for `openCanon`: the receiver
 computes the wiring value of `openKey` of the claimed shape and verifies the proof with it. Who
 discharges the hypotheses: as in `SlabKey.planned_child`. -/
@@ -758,5 +850,6 @@ theorem planned_open {R : SlabKey.Rels} (hR : ArxRels R) {Proof Pt Val : Type} {
 
 #assert_std_axioms bankCanon bank_fold banks_fold accepted_bank planned_bank planned_banks fold_bank
   bank_iff_fold openCanon bank_root fold_root bank_of_root root_chain open_banks_bind planned_open
+  read_pub readings_pub readings_chain
 
 end Solana.BankKey
