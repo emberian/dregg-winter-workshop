@@ -5256,7 +5256,7 @@ impl WordAndCo<'_> {
         let inner = BIT_VARS + self.system.transparent_word_vars();
         Ok(FlatRun {
             kind: Kind::WordRows,
-            receive: crate::word_rows_lean::receive_raw::<A>,
+            receive: crate::word_rows_lean::receive_raw::<A, _>,
             a: 0,
             b: 0,
             header,

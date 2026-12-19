@@ -41,10 +41,11 @@
 //! and its claims' descriptors (each coprocessor's flat_run). That they are the plan's is a
 //! precondition of the caller, as each receiver's header is.
 use dsig_binfield::zk_masks::SparseQuery;
-use dsig_binfield::{BinExt, BinTranscript};
+use dsig_binfield::{BinExt, BinTranscript, ChallengeField};
 
 use crate::claim_batch_lean::Padded;
 use crate::hidden::{Algebra, HiddenShape, Plain, Recorder};
+use crate::intmul::MulField;
 use crate::intmul_lean::{Arena, Labels};
 use crate::layout::{Layout, SegId};
 use crate::slab::Claim;
@@ -99,24 +100,24 @@ impl ClaimAt {
 
 /// A receiver's compiled export run on an arena of the mode `A`: the arena, the statement words it
 /// was made with, and the record's `a`, `b`; the token after it.
-pub(crate) type Receive<A> = fn(&mut Arena<'_, A>, &[u64], u64, u64) -> u64;
+pub(crate) type Receive<A, E = BinExt> = fn(&mut Arena<'_, A, E>, &[u64], u64, u64) -> u64;
 
 /// A hiding run's bank block and the proof's values of its product check: the record's `base`,
 /// `sends`, `prods`, and the padded products, cross terms and opened values (`HiddenProof`). All
 /// zero and empty in the transparent mode.
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct HidRun<'p> {
+pub(crate) struct HidRun<'p, E: ChallengeField = BinExt> {
     pub base: usize,
     pub sends: usize,
     pub prods: usize,
-    pub products: &'p [BinExt],
-    pub cross: &'p [BinExt],
-    pub opened: &'p [BinExt],
+    pub products: &'p [E],
+    pub cross: &'p [E],
+    pub opened: &'p [E],
 }
 
-impl<'p> HidRun<'p> {
+impl<'p, E: ChallengeField> HidRun<'p, E> {
     /// The run's shape, and its products' messages, from the coprocessor's shape and its proof.
-    pub(crate) fn new(shape: HiddenShape, products: &'p [BinExt], cross: &'p [BinExt], opened: &'p [BinExt]) -> Self {
+    pub(crate) fn new(shape: HiddenShape, products: &'p [E], cross: &'p [E], opened: &'p [E]) -> Self {
         Self { base: 0, sends: shape.sends, prods: shape.products, products, cross, opened }
     }
 
@@ -129,31 +130,31 @@ impl<'p> HidRun<'p> {
 /// One coprocessor run of the flat statement: its record's words (kind, `a`, `b`, its bank block,
 /// the header words its public header absorbs, the claims) and what its receiver reads (statement
 /// words, labels, the proof's values in the order it receives them), with the export of its kind.
-pub(crate) struct FlatRun<'p, A: Algebra> {
+pub(crate) struct FlatRun<'p, A: Algebra<E>, E: ChallengeField = BinExt> {
     pub kind: Kind,
-    pub receive: Receive<A>,
+    pub receive: Receive<A, E>,
     pub a: u64,
     pub b: u64,
     pub header: Vec<u64>,
     pub claims: Vec<ClaimAt>,
     pub words: Vec<u64>,
     pub labels: Labels,
-    pub sent: Vec<BinExt>,
-    pub hid: HidRun<'p>,
+    pub sent: Vec<E>,
+    pub hid: HidRun<'p, E>,
 }
 
 /// How the flat verifier ends (`FlatC`'s word 0).
-pub(crate) enum Ending {
+pub(crate) enum Ending<E: ChallengeField = BinExt> {
     /// `0`: the claims as they are.
     Direct,
     /// `1`: the claim batch on its statement words and proof values.
-    Batch(Vec<u64>, Vec<BinExt>),
+    Batch(Vec<u64>, Vec<E>),
     /// `2`: the hiding claim batch on its statement words and proof values, its rounds padded by
     /// the bank slots from `base`, then the bank fold over a bank of `slots` slots.
-    Hiding { words: Vec<u64>, sent: Vec<BinExt>, base: usize, slots: usize },
+    Hiding { words: Vec<u64>, sent: Vec<E>, base: usize, slots: usize },
 }
 
-impl Ending {
+impl<E: ChallengeField> Ending<E> {
     fn word(&self) -> u64 {
         match self {
             Self::Direct => 0,
@@ -166,7 +167,7 @@ impl Ending {
 /// The flat statement's words (`FlatC`'s module doc, "The words"): the ending, the binding words'
 /// and runs' counts, the binding words, the runs' record offsets, the hiding ending's two words,
 /// then each record.
-pub(crate) fn statement<A: Algebra>(binding: &[u64], runs: &[FlatRun<'_, A>], ending: &Ending) -> Vec<u64> {
+pub(crate) fn statement<E: ChallengeField, A: Algebra<E>>(binding: &[u64], runs: &[FlatRun<'_, A, E>], ending: &Ending<E>) -> Vec<u64> {
     let mut out = vec![ending.word(), binding.len() as u64, runs.len() as u64];
     out.extend_from_slice(binding);
     let table = out.len();
@@ -193,60 +194,67 @@ pub(crate) fn statement<A: Algebra>(binding: &[u64], runs: &[FlatRun<'_, A>], en
 /// verified cycle leaf lays these into the slots of the receiver's recorded rows
 /// (`Dsig.Verifier.LeafLay`: the recording's events are the receiver's own, in this order).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ReceiverRun {
+pub struct ReceiverRun<E: ChallengeField = BinExt> {
     pub kind: u64,
     pub a: u64,
     pub b: u64,
     pub words: Vec<u64>,
-    pub received: Vec<BinExt>,
-    pub drawn: Vec<BinExt>,
+    pub received: Vec<E>,
+    pub drawn: Vec<E>,
 }
 
 /// What the flat verifier hands to the opening: the claims collected (as the mode carries their
 /// values), the claim batch's reduced claim when it ran, and in the hiding mode the one bank query
 /// of the bank fold (none when every query folded to a public zero).
-pub(crate) struct Verdict<V> {
-    pub claims: Vec<(Vec<BinExt>, V)>,
-    pub reduced: Option<Claim>,
-    pub bank: Option<SparseQuery>,
+pub(crate) struct Verdict<V, E: ChallengeField = BinExt> {
+    pub claims: Vec<(Vec<E>, V)>,
+    pub reduced: Option<Claim<E>>,
+    pub bank: Option<SparseQuery<E>>,
 }
 
 /// The algebra the receivers run in, and what it does at the operations that differ between the
 /// transparent and the hiding mode.
-pub(crate) trait Mode<'p>: Algebra + Sized {
+pub(crate) trait Mode<'p, E: MulField = BinExt>: Algebra<E> + Sized {
     /// The algebra of `run`'s receiver, for the record's `base`, `sends`, `prods`.
-    fn for_run(run: &FlatRun<'p, Self>, base: u64, sends: u64, prods: u64) -> Option<Self>;
+    fn for_run(run: &FlatRun<'p, Self, E>, base: u64, sends: u64, prods: u64) -> Option<Self>;
     /// The product check after `run`: the bank queries of the run and of the check, in order.
-    fn seal(self, run: &FlatRun<'p, Self>, tx: &mut BinTranscript) -> Option<Vec<SparseQuery>>;
+    fn seal(self, run: &FlatRun<'p, Self, E>, tx: &mut BinTranscript) -> Option<Vec<SparseQuery<E>>>;
     /// The claim batch on `claims` (ending `1`).
-    fn batch(claims: &[(Vec<BinExt>, Self::V)], words: &[u64], sent: &[BinExt], tx: &mut BinTranscript) -> Option<Claim>;
+    fn batch(claims: &[(Vec<E>, Self::V)], words: &[u64], sent: &[E], tx: &mut BinTranscript) -> Option<Claim<E>>;
     /// The hiding claim batch on `claims` from the bank slot `base` (ending `2`): the reduced
     /// claim and its bank query.
     fn hbatch(
-        claims: &[(Vec<BinExt>, Self::V)],
+        claims: &[(Vec<E>, Self::V)],
         words: &[u64],
-        sent: &[BinExt],
+        sent: &[E],
         base: usize,
         tx: &mut BinTranscript,
-    ) -> Option<(Claim, Option<SparseQuery>)>;
+    ) -> Option<(Claim<E>, Option<SparseQuery<E>>)>;
+    /// The bank fold of every bank query kept (ending `2`): its one query, or none when every
+    /// query folded to a public zero.
+    fn fold(tx: &mut BinTranscript, queries: &[SparseQuery<E>]) -> Option<Option<SparseQuery<E>>>;
 }
 
-impl<'p> Mode<'p> for Plain {
-    fn for_run(_: &FlatRun<'p, Self>, base: u64, sends: u64, prods: u64) -> Option<Self> {
+impl<'p, E: MulField> Mode<'p, E> for Plain {
+    fn for_run(_: &FlatRun<'p, Self, E>, base: u64, sends: u64, prods: u64) -> Option<Self> {
         (base == 0 && sends == 0 && prods == 0).then_some(Plain)
     }
 
-    fn seal(self, _: &FlatRun<'p, Self>, _: &mut BinTranscript) -> Option<Vec<SparseQuery>> {
+    fn seal(self, _: &FlatRun<'p, Self, E>, _: &mut BinTranscript) -> Option<Vec<SparseQuery<E>>> {
         Some(Vec::new())
     }
 
-    fn batch(claims: &[(Vec<BinExt>, BinExt)], words: &[u64], sent: &[BinExt], tx: &mut BinTranscript) -> Option<Claim> {
-        let points: Vec<&[BinExt]> = claims.iter().map(|(z, _)| z.as_slice()).collect();
+    fn batch(claims: &[(Vec<E>, E)], words: &[u64], sent: &[E], tx: &mut BinTranscript) -> Option<Claim<E>> {
+        let points: Vec<&[E]> = claims.iter().map(|(z, _)| z.as_slice()).collect();
         let values = claims.iter().map(|(_, v)| *v).collect();
         crate::claim_batch_lean::receive(&mut Plain, tx, words, &points, values, None, sent).map(|r| (r.point, r.value))
     }
 
-    fn hbatch(_: &[(Vec<BinExt>, BinExt)], _: &[u64], _: &[BinExt], _: usize, _: &mut BinTranscript) -> Option<(Claim, Option<SparseQuery>)> {
+    fn hbatch(_: &[(Vec<E>, E)], _: &[u64], _: &[E], _: usize, _: &mut BinTranscript) -> Option<(Claim<E>, Option<SparseQuery<E>>)> {
+        None
+    }
+
+    fn fold(_: &mut BinTranscript, _: &[SparseQuery<E>]) -> Option<Option<SparseQuery<E>>> {
         None
     }
 }
@@ -281,48 +289,52 @@ impl<'p> Mode<'p> for Recorder<'p> {
         }
         Some(((r.point, r.value), alg.queries.pop()))
     }
+
+    fn fold(tx: &mut BinTranscript, queries: &[SparseQuery]) -> Option<Option<SparseQuery>> {
+        crate::seal_lean::fold(tx, queries)
+    }
 }
 
 /// One evaluation of `FlatC.verify` in the mode `A`.
-struct Flat<'p, A: Mode<'p>> {
+struct Flat<'p, A: Mode<'p, E>, E: MulField> {
     words: Vec<u64>,
-    runs: Vec<FlatRun<'p, A>>,
-    ending: Ending,
+    runs: Vec<FlatRun<'p, A, E>>,
+    ending: Ending<E>,
     tx: BinTranscript,
     failed: bool,
     /// The last run's index and algebra, for its product check.
     last: Option<(usize, A)>,
     /// The last run's scratch values and drawn challenges.
     out: Vec<A::V>,
-    drawn: Vec<BinExt>,
-    claims: Vec<(Vec<BinExt>, A::V)>,
-    reduced: Option<Claim>,
+    drawn: Vec<E>,
+    claims: Vec<(Vec<E>, A::V)>,
+    reduced: Option<Claim<E>>,
     /// Every bank query recorded, in order (hiding).
-    queries: Vec<SparseQuery>,
-    bank: Option<SparseQuery>,
+    queries: Vec<SparseQuery<E>>,
+    bank: Option<SparseQuery<E>>,
     /// Each receiver's run, when asked for ([`verify_logged`]).
-    log: Option<Vec<ReceiverRun>>,
+    log: Option<Vec<ReceiverRun<E>>>,
 }
 
 /// Run `FlatC.verify` in the transparent mode on the flat statement of `binding`, `runs` and the
 /// ending (direct, or the claim batch's words and proof values), from a fresh transcript: the
 /// transcript, aligned where the opening starts, and the verdict; `None` when the evaluation
 /// failed.
-pub(crate) fn verify(
+pub(crate) fn verify<E: MulField>(
     binding: &[u64],
-    runs: Vec<FlatRun<'_, Plain>>,
-    batch: Option<(Vec<u64>, Vec<BinExt>)>,
-) -> Option<(BinTranscript, Verdict<BinExt>)> {
+    runs: Vec<FlatRun<'_, Plain, E>>,
+    batch: Option<(Vec<u64>, Vec<E>)>,
+) -> Option<(BinTranscript, Verdict<E, E>)> {
     let ending = batch.map_or(Ending::Direct, |(w, s)| Ending::Batch(w, s));
     verify_with(binding, runs, ending, false).map(|(t, v, _)| (t, v))
 }
 
 /// [`verify`], with each receiver's run ([`ReceiverRun`]) in the order run.
-pub(crate) fn verify_logged(
+pub(crate) fn verify_logged<E: MulField>(
     binding: &[u64],
-    runs: Vec<FlatRun<'_, Plain>>,
-    batch: Option<(Vec<u64>, Vec<BinExt>)>,
-) -> Option<(BinTranscript, Verdict<BinExt>, Vec<ReceiverRun>)> {
+    runs: Vec<FlatRun<'_, Plain, E>>,
+    batch: Option<(Vec<u64>, Vec<E>)>,
+) -> Option<(BinTranscript, Verdict<E, E>, Vec<ReceiverRun<E>>)> {
     let ending = batch.map_or(Ending::Direct, |(w, s)| Ending::Batch(w, s));
     verify_with(binding, runs, ending, true).map(|(t, v, log)| (t, v, log.unwrap_or_default()))
 }
@@ -341,12 +353,12 @@ pub(crate) fn verify_hiding<'p>(
 }
 
 #[allow(clippy::type_complexity)]
-fn verify_with<'p, A: Mode<'p>>(
+fn verify_with<'p, E: MulField, A: Mode<'p, E>>(
     binding: &[u64],
-    runs: Vec<FlatRun<'p, A>>,
-    ending: Ending,
+    runs: Vec<FlatRun<'p, A, E>>,
+    ending: Ending<E>,
     log: bool,
-) -> Option<(BinTranscript, Verdict<A::V>, Option<Vec<ReceiverRun>>)> {
+) -> Option<(BinTranscript, Verdict<A::V, E>, Option<Vec<ReceiverRun<E>>>)> {
     let words = statement(binding, &runs, &ending);
     let mut f = Flat {
         words,
@@ -400,15 +412,15 @@ trait FlatOps {
     fn fail(&mut self);
 }
 
-impl<'p, A: Mode<'p>> Flat<'p, A> {
+impl<'p, E: MulField, A: Mode<'p, E>> Flat<'p, A, E> {
     /// The `n` draws starting `b` before the last.
-    fn range(&self, b: u64, n: u64) -> Option<&[BinExt]> {
+    fn range(&self, b: u64, n: u64) -> Option<&[E]> {
         let start = (self.drawn.len() as u64).checked_sub(b)?;
         (n <= b).then(|| &self.drawn[start as usize..(start + n) as usize])
     }
 }
 
-impl<'p, A: Mode<'p>> FlatOps for Flat<'p, A> {
+impl<'p, E: MulField, A: Mode<'p, E>> FlatOps for Flat<'p, A, E> {
     fn word(&self, i: u64) -> u64 {
         self.words.get(i as usize).copied().unwrap_or(0)
     }
@@ -468,7 +480,7 @@ impl<'p, A: Mode<'p>> FlatOps for Flat<'p, A> {
         let value = (self.out.len() as u64).checked_sub(j + 1).map(|i| self.out[i as usize].clone());
         let point = match (&value, self.range(b, n), self.range(b2, n2), m <= 64) {
             (Some(_), Some(x), Some(y), true) => {
-                let bits = (0..m).map(|u| BinExt::from_bit((sel >> u) & 1 == 1));
+                let bits = (0..m).map(|u| if (sel >> u) & 1 == 1 { E::ONE } else { E::ZERO });
                 x.iter().chain(y).copied().chain(bits).collect::<Vec<_>>()
             }
             _ => return self.fail(),
@@ -512,7 +524,7 @@ impl<'p, A: Mode<'p>> FlatOps for Flat<'p, A> {
         if self.failed || !matches!(self.ending, Ending::Hiding { .. }) {
             return self.fail();
         }
-        match crate::seal_lean::fold(&mut self.tx, &self.queries) {
+        match A::fold(&mut self.tx, &self.queries) {
             Some(q) if q.as_ref().is_none_or(|q| q.terms.iter().all(|&(s, _)| (s as u64) < slots)) => self.bank = q,
             _ => self.fail(),
         }

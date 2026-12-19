@@ -48,10 +48,10 @@
 //! (`Dsig.Spine.UniformZkByteVerify`, word, wiring and claim batch) replays these orders, and the
 //! pinned hiding proof bytes
 //! (`tests/uniform_zk_byte_verify_kat.rs`) change when they change.
-use dsig_binfield::{BinExt, BinTranscript};
-use dsig_field::Field;
+use dsig_binfield::{BinExt, BinTranscript, ChallengeField};
 
 use crate::hidden::Algebra;
+use crate::intmul::MulField;
 use crate::intmul_lean::{Arena as RecvArena, Labels};
 use crate::lean_arena::Arena;
 use crate::wiring::Wiring;
@@ -109,7 +109,7 @@ pub(crate) trait SwOps {
     fn op_inv(&mut self, h: u64) -> u64;
 }
 
-impl SwOps for Arena {
+impl<E: ChallengeField> SwOps for Arena<E> {
     fn op_mul(&mut self, a: u64, b: u64) -> u64 {
         Arena::op_mul(self, a, b)
     }
@@ -165,7 +165,7 @@ impl SwOps for Arena {
     }
 }
 
-impl<A: Algebra> SwOps for RecvArena<'_, A> {
+impl<E: MulField, A: Algebra<E>> SwOps for RecvArena<'_, A, E> {
     fn op_mul(&mut self, a: u64, b: u64) -> u64 {
         self.mul(a, b)
     }
@@ -209,7 +209,7 @@ impl<A: Algebra> SwOps for RecvArena<'_, A> {
         self.assert_zero(tk, h)
     }
     fn op_node(&mut self, i: u64) -> u64 {
-        self.pubv(BinExt::domain_node(i))
+        self.pubv(E::domain_node(i))
     }
     fn op_inv(&mut self, h: u64) -> u64 {
         let x = self.public(h);
@@ -297,20 +297,20 @@ unsafe extern "C" fn sw_assert_zero(cx: u64, t: u64, h: u64) -> u64 {
 /// the mode of `alg`. The point it drew (`r`, then each block's challenges) and each block's value
 /// as the mode carries it; `None` when the evaluation failed: words or blocks the code refuses, a
 /// check that did not hold, a proof of too few or too many values.
-pub(crate) fn receive<A: Algebra>(
+pub(crate) fn receive<E: MulField, A: Algebra<E>>(
     alg: &mut A,
     tx: &mut BinTranscript,
     words: &[u64],
     bw: usize,
     blocks: usize,
-    sent: &[BinExt],
-) -> Option<(Vec<BinExt>, Vec<A::V>)> {
+    sent: &[E],
+) -> Option<(Vec<E>, Vec<A::V>)> {
     receive_on(&mut RecvArena::new(alg, tx, LABELS, sent, words), bw, blocks)
 }
 
 /// [`receive`] on an arena already made of the mode, transcript, labels [`LABELS`], values and
 /// words; the caller may read the arena's counts afterwards (tests).
-pub(crate) fn receive_on<A: Algebra>(arena: &mut RecvArena<'_, A>, bw: usize, blocks: usize) -> Option<(Vec<BinExt>, Vec<A::V>)> {
+pub(crate) fn receive_on<E: MulField, A: Algebra<E>>(arena: &mut RecvArena<'_, A, E>, bw: usize, blocks: usize) -> Option<(Vec<E>, Vec<A::V>)> {
     let t = receive_raw(arena, &[], bw as u64, blocks as u64);
     if arena.failed() || !arena.all_received() || t != arena.scratch().len() as u64 || (t as usize) < blocks {
         return None;
@@ -324,7 +324,7 @@ pub(crate) fn receive_on<A: Algebra>(arena: &mut RecvArena<'_, A>, bw: usize, bl
 /// `WiringC.receive t bw nb` (`sw_wiring_receive`) on `arena`, from an empty scratch list and
 /// point, `bw` the statement words before the block list and `nb` the blocks: the token after it.
 /// The flat verifier's run of the wiring (`crate::flat_lean::Receive`).
-pub(crate) fn receive_raw<A: Algebra>(arena: &mut RecvArena<'_, A>, _words: &[u64], bw: u64, nb: u64) -> u64 {
+pub(crate) fn receive_raw<A: Algebra<E>, E: MulField>(arena: &mut RecvArena<'_, A, E>, _words: &[u64], bw: u64, nb: u64) -> u64 {
     arena.set_point([]);
     // SAFETY: the compiled code reaches the arena only through the operations above, each given
     // `cx`; the arena is not otherwise used until the call returns.
@@ -399,7 +399,7 @@ pub(crate) fn words(w: &Wiring, bit_vars: usize) -> Vec<u64> {
     out
 }
 
-impl Arena {
+impl<E: ChallengeField> Arena<E> {
     /// The number of challenges the statement's wiring draws (`WiringC.muOf`,
     /// `WiringSpec.Wiring.mu`); `None` when its blocks cannot be placed.
     pub(crate) fn mu(&mut self) -> Option<usize> {
@@ -412,7 +412,7 @@ impl Arena {
     /// `W~(rho)` at the constraint point `r` (`WiringC.evalAt false`,
     /// `WiringSpec.Wiring.weightAt`); `None` when `r` is not `mu` challenges, `rho` has more
     /// than 64 coordinates or the evaluation failed.
-    pub(crate) fn weight(&mut self, mu: usize, r: &[BinExt], rho: &[BinExt]) -> Option<BinExt> {
+    pub(crate) fn weight(&mut self, mu: usize, r: &[E], rho: &[E]) -> Option<E> {
         if r.len() != mu || rho.len() > 64 {
             return None;
         }
@@ -425,7 +425,7 @@ impl Arena {
     /// The target at the constraint point `r` (`WiringC.evalAt true`,
     /// `WiringSpec.Wiring.target`).
     #[cfg(test)]
-    pub(crate) fn target(&mut self, mu: usize, r: &[BinExt]) -> Option<BinExt> {
+    pub(crate) fn target(&mut self, mu: usize, r: &[E]) -> Option<E> {
         if r.len() != mu {
             return None;
         }

@@ -29,9 +29,10 @@
 //! pinned hiding proof bytes
 //! (`tests/uniform_zk_byte_verify_kat.rs`) change when they change.
 use dsig_binfield::zk_masks::SparseQuery;
-use dsig_binfield::{BinExt, BinTranscript};
+use dsig_binfield::{BinExt, BinTranscript, ChallengeField};
 
 use crate::hidden::{Algebra, Hid, Plain, lagrange_at};
+use crate::intmul::MulField;
 use crate::intmul_lean::{Arena, Labels, ONE_H, ZERO_H};
 
 unsafe extern "C" {
@@ -56,7 +57,7 @@ pub(crate) const LABELS: Labels = &[
 pub(crate) fn words_ok(words: &[u64]) -> bool {
     let mut alg = Plain;
     let mut tx = BinTranscript::new(b"dsig-slab/claim-batch-lean/words");
-    let mut arena = Arena::new(&mut alg, &mut tx, LABELS, &[], words);
+    let mut arena = Arena::<Plain, BinExt>::new(&mut alg, &mut tx, LABELS, &[], words);
     // SAFETY: the compiled code reaches the arena only through the operations below, each given
     // `cx`; the arena is not otherwise used until the call returns.
     let ok = call(&mut arena, |cx| unsafe { cb_words_ok(cx) });
@@ -66,10 +67,10 @@ pub(crate) fn words_ok(words: &[u64]) -> bool {
 /// What the receiver hands on: the reduced claim `(point, value)` on the committed table, the
 /// weight `Σ_i γ^i t_i` at `point` it checked against, and the batched claim `Σ_i γ^i v_i` it
 /// started from, as the mode carries it.
-pub(crate) struct Received<V> {
-    pub point: Vec<BinExt>,
-    pub value: BinExt,
-    pub weight: BinExt,
+pub(crate) struct Received<V, E: ChallengeField = BinExt> {
+    pub point: Vec<E>,
+    pub value: E,
+    pub weight: E,
     pub initial: V,
 }
 
@@ -79,15 +80,15 @@ pub(crate) struct Received<V> {
 /// the mode of `alg`. `None` when the evaluation failed: a point not of the view's logical
 /// variables, words the code refuses, a check that did not hold, a proof of too few or too many
 /// values.
-pub(crate) fn receive<A: Algebra>(
+pub(crate) fn receive<E: MulField, A: Algebra<E>>(
     alg: &mut A,
     tx: &mut BinTranscript,
     words: &[u64],
-    points: &[&[BinExt]],
+    points: &[&[E]],
     values: Vec<A::V>,
-    deferred: Option<&[BinExt]>,
-    sent: &[BinExt],
-) -> Option<Received<A::V>> {
+    deferred: Option<&[E]>,
+    sent: &[E],
+) -> Option<Received<A::V, E>> {
     let (n, nc) = (*words.get(1)? as usize, *words.get(2)? as usize);
     let k = points.len();
     if values.len() != k || points.iter().any(|z| z.len() != n) || deferred.is_some_and(|d| d.len() != k) {
@@ -196,7 +197,7 @@ impl TilingWeight {
 
     /// Each claim's tiling weight `t_i` at the committed point `rho` (`ClaimBatchC.claimWeight`,
     /// on the point `points ++ [0] ++ rho` the receiver's layout gives).
-    pub(crate) fn each(&mut self, rho: &[BinExt], points: &[&[BinExt]]) -> Option<Vec<BinExt>> {
+    pub(crate) fn each<E: MulField>(&mut self, rho: &[E], points: &[&[E]]) -> Option<Vec<E>> {
         if rho.len() != self.committed_vars || points.iter().any(|z| z.len() != self.claim_vars) {
             return None;
         }
@@ -204,7 +205,7 @@ impl TilingWeight {
         let mut alg = Plain;
         let mut tx = BinTranscript::new(b"dsig-slab/claim-batch-lean/each");
         let mut arena = Arena::new(&mut alg, &mut tx, LABELS, &[], &self.words);
-        arena.set_point(points.iter().flat_map(|z| z.iter().copied()).chain([BinExt::ZERO]).chain(rho.iter().copied()));
+        arena.set_point(points.iter().flat_map(|z| z.iter().copied()).chain([E::ZERO]).chain(rho.iter().copied()));
         let mut t = 0;
         for i in 0..k {
             // SAFETY: as in `words_ok`.
@@ -214,7 +215,7 @@ impl TilingWeight {
             return None;
         }
         let hs = arena.scratch().to_vec();
-        let out: Vec<BinExt> = hs.into_iter().map(|h| arena.public(h)).collect();
+        let out: Vec<E> = hs.into_iter().map(|h| arena.public(h)).collect();
         (!arena.failed()).then_some(out)
     }
 
@@ -240,7 +241,7 @@ impl TilingWeight {
 }
 
 /// Run `f` with the address the operations below take as `cx`.
-fn call<A: Algebra>(arena: &mut Arena<'_, A>, f: impl FnOnce(u64) -> u64) -> u64 {
+fn call<E: MulField, A: Algebra<E>>(arena: &mut Arena<'_, A, E>, f: impl FnOnce(u64) -> u64) -> u64 {
     let mut ops: &mut dyn CbOps = arena;
     let cx = &mut ops as *mut &mut dyn CbOps as usize as u64;
     f(cx)
@@ -263,7 +264,7 @@ trait CbOps {
     fn op_absorb_word(&mut self, tk: u64, tag: u64, w: u64) -> u64;
 }
 
-impl<A: Algebra> CbOps for Arena<'_, A> {
+impl<E: MulField, A: Algebra<E>> CbOps for Arena<'_, A, E> {
     fn op_mul(&mut self, a: u64, b: u64) -> u64 {
         self.mul(a, b)
     }

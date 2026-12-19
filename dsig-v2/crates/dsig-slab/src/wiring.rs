@@ -2224,7 +2224,7 @@ impl Wiring {
         }
         Ok(FlatRun {
             kind: Kind::Wiring,
-            receive: crate::wiring_lean::receive_raw::<A>,
+            receive: crate::wiring_lean::receive_raw::<A, _>,
             a: bw as u64,
             b: nb as u64,
             header,
