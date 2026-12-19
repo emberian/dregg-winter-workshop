@@ -337,6 +337,36 @@ fn census(path: &str, min_family: usize) {
         )
     };
     println!("  arx port copies {arx_records}; families read as descriptors in (c) (n >= {min_family}): {big_families:?}");
+    if !w.families.is_empty() {
+        // (f): the plan's own CopyFamily descriptors, the rest of the lists as landed.
+        let mut f = a;
+        let mut ports = 0usize;
+        let mut kinds = [0usize; 3];
+        for fam in &w.families {
+            let iv = fam.n.next_power_of_two().trailing_zeros() as usize;
+            // The block's high eq, the slot side's two bands (instances, ports) and their eqs.
+            f.products += 1 + fam.n.div_ceil(64) + 1 + 1;
+            f.eqs += 3;
+            f.visits += 1;
+            for &(_, stride) in &fam.ports {
+                let kind = if stride == 0 { 0 } else if stride.is_power_of_two() { 1 } else { 2 };
+                kinds[kind] += 1;
+                f.products += [5, fam.n.div_ceil(64) + 2, 25 * iv][kind];
+                f.eqs += 1;
+                f.visits += 1;
+            }
+            ports += fam.ports.len();
+        }
+        let copies: usize = w.families.iter().map(|f| f.n * f.ports.len()).sum();
+        println!(
+            "  plan families: {} descriptors, {ports} ports ({} broadcast, {} power-of-two stride, {} other stride), {copies} port copies",
+            w.families.len(),
+            kinds[0],
+            kinds[1],
+            kinds[2]
+        );
+        row("(f) the plan's CopyFamily lists  ", &f);
+    }
     row("(a) landed stretches            ", &a);
     row("(b) slot side one grid per part ", &b);
     row("(c) b + witness descriptors     ", &c);
