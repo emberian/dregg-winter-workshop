@@ -277,6 +277,9 @@ pub fn collapsed_sibling(known: &Nodes, pre: &[Step], post: &[Step], key: &[u8])
     // and is a leaf or extension whose path runs through nibble `s` at `bd`.
     for st in post {
         let l = st.node.list()?;
+        if l.len() == 17 && st.depth == bd {
+            return Ok(None); // the branch survives (the block also put a key under it): nothing collapses
+        }
         if l.len() != 2 || st.depth > bd {
             continue;
         }
