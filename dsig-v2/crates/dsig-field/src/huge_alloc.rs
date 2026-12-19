@@ -14,6 +14,9 @@
 //! bench cores, two proofs): page faults 727,000 -> 249,000, proving time 6,025-6,061 ->
 //! 5,702-5,754 ms at 1 thread and 2,647-2,669 -> 2,481-2,560 ms at 3 threads, the proof unchanged.
 //!
+//! `DSIG_HUGE_PAGES=0` turns the advice off (the blocks keep their alignment), for comparing a
+//! binary with and without it.
+//!
 //! It is the binary's choice (`#[global_allocator]` can be set once per binary), so the library
 //! never installs it; a binary or test target calls [`crate::huge_pages_allocator!`] once. A
 //! binary built with the `memstat` feature has that module's counting allocator instead. Off
@@ -43,10 +46,32 @@ fn block(l: Layout) -> Layout {
     }
 }
 
+/// Whether `DSIG_HUGE_PAGES` leaves the advice on (unset or anything but `0`), read once. The
+/// environment is read with `getenv`, which does not allocate: this runs inside the allocator.
+#[cfg(target_os = "linux")]
+fn enabled() -> bool {
+    use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    match STATE.load(Relaxed) {
+        1 => true,
+        2 => false,
+        _ => {
+            // SAFETY: a NUL-terminated name; the result is read before any call that could
+            // change the environment from this thread.
+            let off = unsafe {
+                let v = libc::getenv(c"DSIG_HUGE_PAGES".as_ptr());
+                !v.is_null() && *v == b'0' as libc::c_char && *v.add(1) == 0
+            };
+            STATE.store(if off { 2 } else { 1 }, Relaxed);
+            !off
+        }
+    }
+}
+
 #[inline]
 fn advise(p: *mut u8, l: Layout) {
     #[cfg(target_os = "linux")]
-    if !p.is_null() && l.size() >= MIN_BYTES {
+    if !p.is_null() && l.size() >= MIN_BYTES && enabled() {
         let len = l.size().next_multiple_of(HUGE);
         // SAFETY: `p` starts a block of at least `l.size()` bytes aligned to `HUGE`; the advice
         // covers whole huge pages from it and changes how they are backed, not their contents

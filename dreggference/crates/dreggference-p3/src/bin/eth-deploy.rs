@@ -14,6 +14,9 @@
 //! `eth-service-pins.json` (the chain, the shared kernel, the first operator's price and the
 //! escrow code every operator's escrow must have; escrow, worker and payee come from each
 //! operator's signed offer).
+
+// Large tables on transparent huge pages (dsig_field::huge_alloc): fewer page faults when proving.
+dsig_field::huge_pages_allocator!();
 use dreggference_p3::deployment::{Operator, Result, plan, plan_ethereum, unhex, verify_ethereum};
 use serde_json::{Value, json};
 use std::{env, fs, io::Write, path::Path};

@@ -12,6 +12,9 @@
 //! and last blockhash, the slot's bank key) and the file, and prints the statement or the refusal,
 //! with the file's bytes and the receive's milliseconds by part. `--repeat` receives the file that
 //! many times in one process.
+
+// Large tables on transparent huge pages (dsig_field::huge_alloc): fewer page faults when proving.
+dsig_field::huge_pages_allocator!();
 use std::path::PathBuf;
 use std::time::Instant;
 

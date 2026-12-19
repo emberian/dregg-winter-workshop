@@ -2,6 +2,9 @@
 //! Runnable `dreggference-node` CLI binary for localnet (`http://127.0.0.1:8899`) and
 //! Solana Devnet (`https://api.devnet.solana.com`). Strictly blocks Solana Mainnet-Beta.
 
+// Large tables on transparent huge pages (dsig_field::huge_alloc): fewer page faults when proving.
+dsig_field::huge_pages_allocator!();
+
 use std::env;
 use std::io::Write;
 use std::path::PathBuf;

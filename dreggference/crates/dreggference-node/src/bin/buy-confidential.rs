@@ -12,6 +12,9 @@
 //! fresh 32-byte secret first), and releases each voucher to the worker's
 //! control channel only after the buyer saved and checked the result it pays
 //! for.
+
+// Large tables on transparent huge pages (dsig_field::huge_alloc): fewer page faults when proving.
+dsig_field::huge_pages_allocator!();
 use futures_util::{SinkExt, StreamExt};
 use rand_core::{OsRng, RngCore};
 use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
