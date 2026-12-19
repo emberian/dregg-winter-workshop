@@ -1,4 +1,4 @@
-import Dsig.Verifier.BinPcsCQuery
+import Dsig.Verifier.BinPcsCFinalCheck
 import Dsig.Verifier.BinPcsCAlgebra
 
 /-! # The compiled query phase and the compiled verifier decide as `BinPcsVerify`
@@ -24,45 +24,15 @@ open Dsig.Verifier.BinPcsCCols (toNat_small ofNat_add)
 open Dsig.Verifier.BinPcsCTwiddle (rowWords)
 open Dsig.Verifier.BinPcsCFits (Fits)
 open Dsig.Verifier.BinPcsCQuery (stagesOk FinalCheckSpec)
+open Dsig.Verifier.BinPcsCFinalAt (twBasesGo_length twBasesGo_tw twBases_facts)
+open Dsig.Verifier.BinPcsCFinalCheck (finOf pushExts_model WholeSpec finalCheck_model)
 open Dsig.Spine.BinPcsVerify
 open Dsig.Crypto.RingSwitchSubfield (ofLimb0)
 open Dsig.BinField Dsig.Piop CommRingOps
 open Dsig.ConcreteSecurity.BinPcsPlan (Row)
 open Dsig.Emit.Duplex (Permutation)
 
-/-! ## The twiddle bases' lengths -/
-
-theorem twBasesGo_length : ∀ (n : Nat) (basis : List GF2_64) (shift : GF2_64), (twBasesGo n basis shift).length = n
-  | 0, _, _ => rfl
-  | n + 1, basis, shift => by simp [twBasesGo, twBasesGo_length n]
-
-theorem twBasesGo_tw : ∀ (n : Nat) (basis : List GF2_64) (shift : GF2_64),
-    ∀ p ∈ twBasesGo n basis shift, p.2.length ≤ basis.length
-  | 0, _, _, p, hp => by simp [twBasesGo] at hp
-  | n + 1, basis, shift, p, hp => by
-    simp only [twBasesGo, List.mem_cons] at hp
-    rcases hp with rfl | hp
-    · simp
-    · have := twBasesGo_tw n _ _ p hp
-      simp only [List.length_map, List.length_tail] at this
-      omega
-
-/-- The twiddle table's rows: `wordVars + 1` of them, each basis of at most `d0` words. -/
-theorem twBases_facts (r : Row) :
-    (twBases (d0 r) (wordVars r + 1)).toList.length = wordVars r + 1 ∧
-      ∀ p ∈ (twBases (d0 r) (wordVars r + 1)).toList, p.2.length ≤ d0 r := by
-  unfold twBases twBasesOnCoset
-  rw [List.toList_toArray]
-  refine ⟨twBasesGo_length _ _ _, fun p hp => ?_⟩
-  have := twBasesGo_tw _ _ _ p hp
-  simpa using this
-
 /-! ## The model's verdict on the query phase -/
-
-/-- The model's final check on the last stage's positions `lq` and folds `lf` against the codeword
-`fcw` (`queryPhase`'s last test). -/
-abbrev finOf (fcw : Array E) : List Nat → List E → Bool :=
-  fun lq lf => (lq.zip lf).all fun x => fcw.getD x.1 zero == x.2
 
 /-- Stage `0`'s folds (`queryPhase`'s `folds0`) of the sorted fiber indices `qs`. -/
 abbrev folds0Of (tws : Subspaces) (fc : Array (E × E)) (pf : Proof) (f0 : Nat) (qs : List Nat) : List E :=
@@ -156,15 +126,6 @@ section model
 variable [Permutation] (ms : MerkleSuite) (r : Row) (pf : Proof) (claims : List (List E × E))
 
 local notation "W" => V (descriptorWords ms r) pf claims
-
-/-- `pushExts k 0 n` pushes the proof's values `pext k 0, …, pext k (n - 1)`. -/
-theorem pushExts_model (k : UInt64) (n : Nat) (tk : Tok) (hn : n < 2 ^ 64) :
-    pushExts (H := W) k 0 (UInt64.ofNat n) tk =
-      { tk with s := tk.s ++ (List.range n).map fun j => pextM pf k (UInt64.ofNat j) } := by
-  rw [acc_loop (fun i n a => pushExts (H := W) k i n a) (fun i a => Ops.push a (Ops.pext (H := W) k i))
-    (fun i n a => by rw [pushExts]; rfl) n 0 tk (by simpa using hn)]
-  rw [show (0 : UInt64).toNat = 0 from rfl, ← List.range_eq_range']
-  exact foldl_push (fun j => pextM pf k (UInt64.ofNat j)) (List.range n) tk
 
 omit [Permutation] in
 /-- Stage `0`'s base symbols as the proof's values `pext 4 j`. -/
@@ -316,7 +277,7 @@ theorem queryStages_model (hr : RowOk r) (hfit : Fits pf) (hdb : ms.db ∈ diges
     generalize hok : (tk.ok && root0Of ms r root pf qs) = okv
     -- stage 0's symbols, as elements
     simp only [m_len, m_lenW]
-    rw [pushExts_model ms r pf claims 4 (qs.length * 2 ^ f0) _ (by omega)]
+    rw [pushExts_model (descriptorWords ms r) pf claims 4 (qs.length * 2 ^ f0) _ (by omega)]
     have hpush : (List.range (qs.length * 2 ^ f0)).map (fun j => pextM pf 4 (UInt64.ofNat j)) = B.map ofLimb0 := by
       rw [← h2, ← map_range_getD ofLimb0 B zero]
       apply List.map_congr_left
@@ -388,11 +349,19 @@ theorem queryStages_model (hr : RowOk r) (hfit : Fits pf) (hdb : ms.db ∈ diges
         rw [List.append_assoc, BinPcsCClimb.getD_append_left _ _ _ _ (by omega)]; exact hqs i hi)
       (by simp only [List.length_append]; omega) hqlt64 (by omega)
       (fun i hi => by
+        show ((tk.ws ++ ws1 ++ ws2).getD _ 0).toNat < (tk.s ++ B.map ofLimb0 ++ s2).length
+        have hA := BinPcsCClimb.getD_append_at (tk.ws ++ ws1) ws2 [] 0 i (by omega)
+        simp only [List.append_nil, List.length_append] at hA
+        rw [hA]
+        have := (hfv i (by omega)).1
+        simp only [List.length_append] at this ⊢
+        omega)
+      (fun i hi => by
         show (tk.s ++ B.map ofLimb0 ++ s2).getD ((tk.ws ++ ws1 ++ ws2).getD _ 0).toNat zero = _
         have hA := BinPcsCClimb.getD_append_at (tk.ws ++ ws1) ws2 [] 0 i (by omega)
         simp only [List.append_nil, List.length_append] at hA
         rw [hA]
-        refine (hfv i (by omega)).trans ?_
+        refine (hfv i (by omega)).2.trans ?_
         unfold folds0Of
         rw [hB, BinPcsCQuery.getD_zip_chunks (2 ^ f0) (Nat.two_pow_pos f0)
           (fun q f => foldFiber L.toArray rFold.toArray q f0 0 (f.map ofLimb0)) zero qs B h2 i hi,
@@ -458,15 +427,14 @@ shorter than `2^29` (the Rust starts from empty lists and the root) and the root
 names: `verifyBoundC` (export `bp_verify_bound`) keeps `ok` exactly when it was set and
 `verifyBound` accepts on the token's transcript.
 
-The hypothesis `hfin` is the final codeword's check (`FinalCheckSpec` at the model's check, for
-every word list before the twiddle table): `finalCheck_model` discharges it. -/
+The hypothesis `hwhole` is the final codeword's check on its whole-codeword branch
+(`BinPcsCFinalCheck.WholeSpec`, for every word list before the twiddle table); its point-form
+branch is proved (`finalCheck_model`). -/
 theorem verifyBoundC_model (hr : rowOk r = true) (hdb : ms.db ∈ digestWidths) (bytes : Bytes)
     (hdec : decodeProof ms.db bytes = some pf) (hcs : claims.length < 2 ^ 64 ∧ ∀ cl ∈ claims, cl.1.length < 2 ^ 64)
     (root : Bytes) (tk : Tok) (hl : tk.s.length < 2 ^ 29) (hw : tk.ws.length < 2 ^ 29) (hds : tk.ds.length < 2 ^ 29)
     (rh : UInt64) (hrh : rh.toNat < tk.ds.length) (hroot : tk.ds.getD rh.toNat [] = root)
-    (hfin : ∀ pre : List UInt64, pre.length < 2 ^ 40 →
-      FinalCheckSpec ms r pf claims pre (d0 r) (twBases (d0 r) (wordVars r + 1)).toList
-        (finOf (finalCodeword r (twBases (d0 r) (wordVars r + 1)) pf.final))) :
+    (hwhole : ∀ pre : List UInt64, pre.length < 2 ^ 40 → WholeSpec ms r pf claims pre) :
     (verifyBoundC (H := W) rh tk).ok = (tk.ok && (verifyBound ms r root claims pf tk.tr).isOk) := by
   have hr' := RowOk.of hr
   have hfit := BinPcsCFits.decodeProof_fits ms.db bytes pf hdec
@@ -478,6 +446,10 @@ theorem verifyBoundC_model (hr : rowOk r = true) (hdb : ms.db ∈ digestWidths) 
   · cases hsb : shapeBad r claims pf
     · simp only [Bool.not_false, Bool.and_self, ↓reduceIte]
       rw [verifyBound_isOk ms r root claims pf tk.tr hcb hsb]
+      have hfinal : pf.final.length = 2 ^ r.finalVars + 1 := by
+        have h := hsb
+        simp only [shapeBad, Bool.or_eq_false_iff, bne_eq_false_iff_eq] at h
+        exact h.1.2
       obtain ⟨tr', last', sx, wsx, hsxl, hwxl, he⟩ := BinPcsCAlgebra.algebra_model ms r pf claims hr hdb bytes hdec hcs
         hcb hsb tk hl hw
       have hcrs := (BinPcsCAlgebra.coinsBound_facts ms r pf hr tk.tr).1
@@ -550,7 +522,8 @@ theorem verifyBoundC_model (hr : rowOk r = true) (hdb : ms.db ∈ digestWidths) 
       rw [hlw4]
       -- the query phase
       have hq := queryStages_model ms r pf claims hr' hfit hdb root (c.rs.take (totalFolds r))
-        (by simp [hcrs']; omega) c.qIdx (by omega) hqlt P (by omega) (hfin P (by omega)) tk.s.length
+        (by simp [hcrs']; omega) c.qIdx (by omega) hqlt P (by omega)
+        (finalCheck_model ms r pf claims hr' hfinal P (by omega) (hwhole P (by omega))) tk.s.length
         (by have := hr'.bv70; omega) { T2 with ws := T2.ws ++ mid ++ sq.map UInt64.ofNat } (mid ++ sq.map UInt64.ofNat)
         (by show T2.ws ++ mid ++ _ = _; rw [hT2ws, hR]; simp)
         (fun rr hrr => by
@@ -588,8 +561,8 @@ theorem verifyBoundC_model (hr : rowOk r = true) (hdb : ms.db ∈ digestWidths) 
 
 end entry
 
-#assert_std_axioms twBasesGo_length twBasesGo_tw twBases_facts queryPhase_eq mem_sorted_queries length_sorted_queries
-  map_range_getD pushExts_model pext4_eq fold0_eq d0_eq wv1_eq nStages_eq queryStages_model sampleQueries_lt
+#assert_std_axioms queryPhase_eq mem_sorted_queries length_sorted_queries
+  map_range_getD pext4_eq fold0_eq d0_eq wv1_eq nStages_eq queryStages_model sampleQueries_lt
   isOk_iff_unit verifyBound_isOk verifyBoundC_model
 
 end Dsig.Verifier.BinPcsCVerify

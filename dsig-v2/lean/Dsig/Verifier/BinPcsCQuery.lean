@@ -233,6 +233,7 @@ def FinalCheckSpec (pre : List UInt64) (D : Nat) (L : List (GF2_64 × List GF2_6
     t.ws = pre ++ rowWords D L ++ X →
     (∀ i < lq.length, t.ws.getD (pq + i) 0 = UInt64.ofNat (lq.getD i 0)) → (∀ x ∈ lq, x < 2 ^ 64) →
     (∀ x ∈ lq, x < 2 ^ (r.finalVars + r.logInvRate)) → pq + lq.length ≤ t.ws.length →
+    (∀ i < lq.length, (t.ws.getD (pfi + i) 0).toNat < t.s.length) →
     (∀ i < lq.length, t.s.getD (t.ws.getD (pfi + i) 0).toNat zero = lf.getD i zero) →
     pfi + lq.length ≤ t.ws.length → lf.length = lq.length → lq.length < 2 ^ 24 →
     t.s.length < 2 ^ 40 → t.ws.length < 2 ^ 55 →
@@ -260,6 +261,7 @@ theorem stagesC_model (hr : RowOk r) (hfit : Fits pf) (L : List (GF2_64 × List 
         t.s.getD (c0 + 3 + 2 * rr) zero = (fc.getD rr (zero, zero)).2) →
       (∀ i < prev.length, t.ws.getD (pq + i) 0 = UInt64.ofNat (prev.getD i 0)) → pq + prev.length ≤ t.ws.length →
       (∀ x ∈ prev, x < 2 ^ 64) → prev.length < 2 ^ 24 →
+      (∀ i < prev.length, (t.ws.getD (pfi + i) 0).toNat < t.s.length) →
       (∀ i < prev.length, t.s.getD (t.ws.getD (pfi + i) 0).toNat zero = folds.getD i zero) →
       pfi + prev.length ≤ t.ws.length → folds.length = prev.length →
       t.s.length + ks.length * 2 ^ 27 < 2 ^ 40 → t.ws.length + t.ds.length + ks.length * 2 ^ 37 < 2 ^ 55 →
@@ -274,15 +276,15 @@ theorem stagesC_model (hr : RowOk r) (hfit : Fits pf) (L : List (GF2_64 × List 
   intro ks
   induction ks with
   | nil =>
-    intro s d step pq pfi prev folds t X _ _ _ _ _ hdF hpd hws _ hpv hpq hp64 hp24 hfo hpfi hfl hsz hwz
+    intro s d step pq pfi prev folds t X _ _ _ _ _ hdF hpd hws _ hpv hpq hp64 hp24 hfi hfo hpfi hfl hsz hwz
     rw [stagesC]
     simp only [List.length_nil, not_lt_zero', ↓reduceDIte]
     rw [stagesOk_nil]
     simp only [List.length_nil, Nat.zero_mul, Nat.add_zero] at hsz hwz
     simp only [List.sum_nil, Nat.add_zero] at hdF
-    exact hfin t X pq pfi prev folds hws hpv hp64 (by rw [← hdF]; exact hpd) hpq hfo hpfi hfl hp24 hsz (by omega)
+    exact hfin t X pq pfi prev folds hws hpv hp64 (by rw [← hdF]; exact hpd) hpq hfi hfo hpfi hfl hp24 hsz (by omega)
   | cons k ks ih =>
-    intro s d step pq pfi prev folds t X hks hs hT' hd hd64 hdF hpd hws hco hpv hpq hp64 hp24 hfo hpfi hfl hsz hwz
+    intro s d step pq pfi prev folds t X hks hs hT' hd hd64 hdF hpd hws hco hpv hpq hp64 hp24 hfi hfo hpfi hfl hsz hwz
     simp only [List.length_cons, List.sum_cons] at hT' hd hsz hwz hdF
     have hmem : k ∈ r.folds := List.mem_of_mem_drop (by rw [← hks]; exact List.mem_cons_self)
     have hk16 : k ≤ 16 := hr.folds k hmem
@@ -473,11 +475,19 @@ theorem stagesC_model (hr : RowOk r) (hfit : Fits pf) (L : List (GF2_64 × List 
             BinPcsCStages.getD_at _ _ _ hi, List.getElem_map])
         (by simp only [List.length_append, List.length_map]; omega) hQ64 (by omega)
         (fun i hi => by
+          show ((t.ws ++ List.map UInt64.ofNat Q ++ ws1 ++ ws').getD _ 0).toNat < (t.s ++ F ++ s').length
+          have hA := BinPcsCClimb.getD_append_at (t.ws ++ List.map UInt64.ofNat Q ++ ws1) ws' [] 0 i (by omega)
+          simp only [List.append_nil, List.length_append, List.length_map] at hA
+          rw [hA]
+          have := (hfv i (by omega)).1
+          simp only [List.length_append] at this ⊢
+          omega)
+        (fun i hi => by
           show (t.s ++ F ++ s').getD ((t.ws ++ List.map UInt64.ofNat Q ++ ws1 ++ ws').getD _ 0).toNat zero = _
           have hA := BinPcsCClimb.getD_append_at (t.ws ++ List.map UInt64.ofNat Q ++ ws1) ws' [] 0 i (by omega)
           simp only [List.append_nil, List.length_append, List.length_map] at hA
           rw [hA]
-          refine (hfv i (by omega)).trans ?_
+          refine (hfv i (by omega)).2.trans ?_
           unfold foldsOf fibersOf
           rw [hQ, hF, getD_zip_chunks (2 ^ k) (Nat.two_pow_pos k) (fun q f => foldFiber L.toArray fc q k step f) zero Q F
             hFl i hi])

@@ -139,7 +139,7 @@ theorem foldsGo_model (d : Nat) (hd : d < 2 ^ 20) (L : List (GF2_64 × List GF2_
         foldsGo (H := W) (UInt64.ofNat c0) (UInt64.ofNat pre.length) (UInt64.ofNat d) (UInt64.ofNat L.length)
           (UInt64.ofNat k) (UInt64.ofNat step) (UInt64.ofNat qb) (UInt64.ofNat fb) (UInt64.ofNat i)
           (UInt64.ofNat n) t = { t with s := t.s ++ s', ws := t.ws ++ ws' } ∧
-        ∀ j < n, (t.s ++ s').getD (ws'.getD j 0).toNat zero =
+        ∀ j < n, (ws'.getD j 0).toNat < t.s.length + s'.length ∧ (t.s ++ s').getD (ws'.getD j 0).toNat zero =
           foldFiber L.toArray fc (Q.getD (i + j) 0) k step (F (i + j)) := by
   intro n
   induction n with
@@ -204,10 +204,12 @@ theorem foldsGo_model (d : Nat) (hd : d < 2 ^ 20) (L : List (GF2_64 × List GF2_
     refine ⟨mid ++ [f] ++ s', w :: ws', by simp [hl1], by simp; omega, by simp [List.append_assoc], ?_⟩
     intro j hj
     rcases j with _ | j
-    · show (t.s ++ (mid ++ [f] ++ s')).getD w.toNat zero = _
+    · refine ⟨by show w.toNat < _; rw [hwN]; simp only [List.length_append, List.length_singleton]; omega, ?_⟩
+      show (t.s ++ (mid ++ [f] ++ s')).getD w.toNat zero = _
       rw [hwN, Nat.add_zero, ← hf, ← List.append_assoc, ← List.append_assoc, getD_append_left _ _ _ _ (by simp)]
       simp
-    · have := hval j (by omega)
+    · obtain ⟨hlt, this⟩ := hval j (by omega)
+      refine ⟨by show (ws'.getD j 0).toNat < _; simp at hlt ⊢; omega, ?_⟩
       show (t.s ++ (mid ++ [f] ++ s')).getD (ws'.getD j 0).toNat zero = _
       rw [show i + (j + 1) = i + 1 + j by omega, ← this]
       simp [List.append_assoc]

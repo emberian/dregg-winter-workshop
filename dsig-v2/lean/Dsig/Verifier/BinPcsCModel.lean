@@ -265,7 +265,7 @@ def rowOk (r : Row) : Bool :=
     && decide (r.folds.headD 0 ≤ r.bitVars - 6 + r.logInvRate)
     && decide (r.bitVars - 6 + r.logInvRate < 64) && decide (r.queries < 2 ^ 24)
     && decide (r.finalVars ≤ 16) && decide (r.powBits ≤ 63) && decide (1 ≤ r.folds.length)
-    && decide (r.folds.sum = r.bitVars - 6 - r.finalVars)
+    && decide (r.folds.sum = r.bitVars - 6 - r.finalVars) && decide (1 ≤ r.logInvRate)
 
 structure RowOk (r : Row) : Prop where
   bv6 : 6 ≤ r.bitVars
@@ -282,11 +282,13 @@ structure RowOk (r : Row) : Prop where
   nst1 : 1 ≤ r.folds.length
   sum : r.folds.sum = r.bitVars - 6 - r.finalVars
   d0 : r.bitVars - 6 + r.logInvRate < 64
+  /-- At least one coset: the final codeword is longer than the final polynomial. -/
+  lir1 : 1 ≤ r.logInvRate
 
 theorem RowOk.of {r : Row} (h : rowOk r = true) : RowOk r := by
   simp only [rowOk, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at h
-  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩, h6⟩, h7⟩, h8⟩, h9⟩, h10⟩, h11⟩, h12⟩, h13⟩ := h
-  exact ⟨h1, h2, h3, h4, h5, fun k hk => by simpa using h6 k hk, h7, by omega, h9, h10, h11, h12, h13, h8⟩
+  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩, h6⟩, h7⟩, h8⟩, h9⟩, h10⟩, h11⟩, h12⟩, h13⟩, h14⟩ := h
+  exact ⟨h1, h2, h3, h4, h5, fun k hk => by simpa using h6 k hk, h7, by omega, h9, h10, h11, h12, h13, h8, h14⟩
 
 /-- Every row a descriptor may name has `rowOk`. -/
 theorem descriptorRows_rowOk : descriptorRows.all rowOk = true := by decide +kernel
