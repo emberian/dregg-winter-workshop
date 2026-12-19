@@ -117,14 +117,15 @@ powers of two and the pieces aligned (one range sum each once the closed form sh
 def strides (b : UniformRowBlock) : List Nat :=
   (b.refs.filterMap fun r => match r with | .affine _ s => some s | .index => none).eraseDups
 
-/-- What `StructSum.eval` of a block's `blockTerm` takes (`StructSum.calls`), split at the
-exponent of the block's largest power-of-two stride dividing every affine stride (0 when none):
-for `Layout.exact` most strides are not powers of two and each code is its own instance sum. -/
+/-- What `StructSum.eval` of a block's `blockTerm` takes (`StructSum.calls`), split, for
+every code, at the exponent of the block's largest power-of-two stride dividing every affine
+stride (0 when none): for `Layout.exact` most strides are not powers of two and each code is its
+own instance sum. -/
 def blockCalls (lr lρ : Nat) (b : UniformRowBlock) : Dsig.Verifier.StructSum.Calls :=
   let st := strides b
   let s := (List.range 24).foldl (fun acc e => if st.all (fun x => x % 2 ^ e == 0) && st != [] then e else acc) 0
   Dsig.Verifier.StructSum.calls (F := Dsig.BinField.BinExt320) lr lρ
-    (Dsig.Verifier.StructSum.blockTerm (Dsig.Verifier.WordRowsSpec.blockOf b) s fun _ => Dsig.Piop.CommRingOps.one)
+    (Dsig.Verifier.StructSum.blockTerm (Dsig.Verifier.WordRowsSpec.blockOf b) (fun _ => s) fun _ => Dsig.Piop.CommRingOps.one)
 
 def counts (K : Key) : Counts :=
   let live := K.base.blocks.filter fun b => b.count != 0 && !b.templateAndRows.isEmpty
