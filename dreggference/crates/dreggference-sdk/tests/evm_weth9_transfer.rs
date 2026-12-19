@@ -501,14 +501,15 @@ fn weth9_block_of_eight_transfers_as_one_statement() {
 
 /// The compiled Lean check of a call circuit (`dsig_slab::witness_proof::lean_check_slcl`, Lean
 /// `Dsig.Verifier.SlbcCheckCSound.checkSlcl_iff`: the base circuit, then each Keccak call's 25
-/// output words against `Keccak-f[1600]` of its 25 input words) agrees with `check_witness` on the
-/// mainnet-depth storage write and account update in their `SLCL` forms: on the computed witness,
-/// on another root after, on a changed Keccak output word and on one-word changes spread over the
-/// witness. Prints each check's time.
+/// output words against `Keccak-f[1600]` of its 25 input words) on the mainnet-depth storage write
+/// and account update in their `SLCL` forms: it accepts the computed witness and refuses another
+/// root after and a changed Keccak output word; on one-word changes spread over the witness it
+/// refuses exactly where Lean's locator names a failing constraint (or a public word differs).
+/// Prints each check's time.
 #[test]
-fn weth9_keccak_calls_lean_check_agrees_with_check_witness() {
+fn weth9_keccak_calls_lean_check_and_locate() {
     use dsig_slab::slab_circuit::LoadedSlabCircuit;
-    use dsig_slab::witness_proof::lean_check_slcl;
+    use dsig_slab::witness_proof::{lean_check_slcl, lean_locate};
     let cases: [(&str, &[u8], &[u8], &[u8], &[u8]); 2] = [
         (
             "storage_deep",
@@ -534,7 +535,9 @@ fn weth9_keccak_calls_lean_check_agrees_with_check_witness() {
             let t = Instant::now();
             let lean = lean_check_slcl(slcl, p, w);
             let dt = t.elapsed();
-            assert_eq!(lean, circuit.check_witness(p, w).is_ok(), "{name}");
+            let pub_ok = circuit.pub_io_words().iter().zip(p).all(|(&i, &x)| w[i] == x);
+            let full = [w, &circuit.arx_registers(w)].concat();
+            assert_eq!(lean, pub_ok && lean_locate(slcl, true, p, &full) == 0, "{name}");
             eprintln!("LEAN_CHECK_SLCL {name} | {} calls | {lean} in {:.3} ms", circuit.call_instances(), dt.as_secs_f64() * 1e3);
             lean
         };

@@ -481,7 +481,7 @@ mod tests {
         bad_wit_a[1] += 1; // breaks `post_bal_a + fill_amount == init_bal_a`
         assert!(matches!(
             prove_blinded_port_leg(&spec_a, &BUYER_PORT, &bad_wit_a, &r1, &c1, &mut rng).unwrap_err(),
-            BlindedPortError::Circuit(SlabCircuitError::AndRowUnsatisfied(_))
+            BlindedPortError::Circuit(SlabCircuitError::Unsatisfied { at: Some(crate::slab_circuit::Location::AndRow(_)) })
         ));
         assert_eq!(
             prove_blinded_port_leg(&spec_a, &[3, 5, 4], &wit_a1, &r1, &c1, &mut rng).unwrap_err(),

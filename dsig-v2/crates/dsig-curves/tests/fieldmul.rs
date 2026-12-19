@@ -80,7 +80,7 @@ fn fieldmul_proof_binds_the_product() {
     assert_eq!(w.len(), 19, "the operands, then the 11 words of one field multiplication");
     let mut w2 = w.clone();
     w2[12] ^= 1;
-    assert_eq!(c.check_witness(&pub_io(&c, &w2), &w2), Err(SlabCircuitError::MulRowUnsatisfied(0)));
+    assert_eq!(c.check_witness(&pub_io(&c, &w2), &w2), Err(SlabCircuitError::Unsatisfied { at: Some(dsig_slab::slab_circuit::Location::MulRow(0)) }));
 }
 
 #[test]
@@ -167,11 +167,12 @@ fn fieldmul_hint_words_satisfy_both_sum_rows() {
 }
 
 /// The compiled Lean check (`dsig_slab::witness_proof::lean_check`, Lean `check_iff_sat4`: the
-/// sum rows' congruences modulo `2^320 - 1` in scalar code) agrees with `check_witness` on every
-/// operand pair, on every trace with one word changed, and on the chained multiplication.
+/// sum rows' congruences modulo `2^320 - 1` in scalar code) accepts every operand pair's trace and
+/// the chained multiplication's, and on every trace with one word changed it refuses exactly where
+/// Lean's locator names a failing constraint.
 #[test]
-fn fieldmul_lean_check_agrees_with_check_witness() {
-    use dsig_slab::witness_proof::{lean_check, lean_checkable};
+fn fieldmul_lean_check_and_locate() {
+    use dsig_slab::witness_proof::{lean_check, lean_checkable, lean_locate};
     let a = Artifact::load(FIELDMUL).unwrap();
     let (c, r) = load(FIELDMUL);
     assert!(lean_checkable(&a.slbc));
@@ -185,9 +186,9 @@ fn fieldmul_lean_check_agrees_with_check_witness() {
                 let mut v = w.clone();
                 v[i] ^= flip;
                 let io = pub_io(&c, &v);
-                let rust = c.check_witness(&io, &v).is_ok();
-                assert_eq!(lean_check(&a.slbc, &io, &v), rust, "word {i} flip {flip:#x}");
-                refused += usize::from(!rust);
+                let none = lean_locate(&a.slbc, false, &io, &v) == 0;
+                assert_eq!(lean_check(&a.slbc, &io, &v), none, "word {i} flip {flip:#x}");
+                refused += usize::from(!none);
             }
         }
     }

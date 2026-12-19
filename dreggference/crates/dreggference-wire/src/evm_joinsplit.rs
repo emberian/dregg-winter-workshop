@@ -244,7 +244,7 @@ fn prove_table_with_params(
     let relation = Relation::load(schedule);
     relation
         .circuit
-        .check_witness(&public.public_words(), table)
+        .prover_check(&public.public_words(), table)
         .map_err(|e| format!("{e:?}"))?;
     let (plan, co, statement) = relation.plan(public);
     let mut shapes = plan.shapes();

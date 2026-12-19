@@ -650,7 +650,7 @@ fn wfs_pub_io(statuses: &[WfStatus]) -> Vec<u64> {
 
 fn map_prove_err(err: SlabCircuitError) -> ReasonsZkError {
     match err {
-        SlabCircuitError::AndRowUnsatisfied(row) | SlabCircuitError::ShoutReadUnsatisfied(row) => {
+        SlabCircuitError::Unsatisfied { at: Some(dsig_slab::slab_circuit::Location::AndRow(row) | dsig_slab::slab_circuit::Location::ShoutRead(row)) } => {
             ReasonsZkError::ConstraintFailed(row)
         }
         other => ReasonsZkError::Circuit(other),

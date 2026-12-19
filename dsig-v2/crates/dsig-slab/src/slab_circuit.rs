@@ -102,6 +102,14 @@
 //! Lean `Circuit.run_eq` says the result is the witness whenever the circuit has one with those
 //! input words; [`LoadedSlabCircuit::check_witness`] still decides whether it has.
 //!
+//! [`LoadedSlabCircuit::check_witness`] returns a verdict: the compiled Lean check of `Sat` on
+//! the circuit's own bytes (`Dsig.Verifier.SlbcCheckC`, `checkSlcl_iff` / `check_iff_sat4`), after
+//! the lengths and public words are compared. A refusal is [`SlabCircuitError::Unsatisfied`] with
+//! the first failing constraint as Lean's locator (`locateAt` / `locateSlcl`) names it, run only
+//! after the check has refused and carrying no theorem. A prover built with debug assertions runs
+//! the same check before it proves, so its `prove()` returns the same location; every prover's arx
+//! slot fill names an arx instance whose outputs are not its program's.
+//!
 //! Limits beyond `SlabCircuit.WF`: a table has `1 <= addrBits <= 32`; every template code is
 //! below `refs.length` and every `.affine` reference names a word below `numWords` in every
 //! instance (Lean reads an unknown code as `0`); the unrolled circuit has fewer than `2^32`
@@ -158,6 +166,38 @@ pub const SLAB_CIRCUIT_TRANSCRIPT_TAG: &[u8] = TRANSCRIPT_TAG;
 const MAX_GP_RETRIES: usize = 16;
 const MAX_ADDR_BITS: usize = 32;
 
+/// Where a witness fails ([`SlabCircuitError::Unsatisfied`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Location {
+    /// AND row `i` of `allAndRows`: every block's instances (instance by instance, its template
+    /// rows in order), then the flat rows.
+    AndRow(usize),
+    /// Multiplication row `i`, then (from the number of multiplication rows on) sum row `i - n`.
+    MulRow(usize),
+    /// Read `i` of `allShoutReads`: every block's instances, then the flat reads.
+    ShoutRead(usize),
+    /// Instance `.1` of arx block `.0`.
+    Arx(usize, usize),
+    /// Instance `.1` of call block `.0` (`Keccak-f` instances: block `0`, counted across every
+    /// `keccak-f1600` block of the bytes).
+    Call(usize, usize),
+}
+
+impl Location {
+    /// The location a code of `SlbcCheckC.locateAt` / `locateSlcl` names (`0`: none).
+    fn of_code(code: u64) -> Option<Self> {
+        let i = (code & ((1 << 56) - 1)) as usize;
+        match code >> 56 {
+            1 => Some(Self::AndRow(i)),
+            2 => Some(Self::MulRow(i)),
+            3 => Some(Self::ShoutRead(i)),
+            4 => Some(Self::Arx(i >> 32, i & 0xffff_ffff)),
+            5 => Some(Self::Call(0, i)),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SlabCircuitError {
     /// The bytes are not a well-formed `SLBC` v1/v2/v4 circuit (`SlabCircuit.WF` and `SumRow.WF`
@@ -169,13 +209,12 @@ pub enum SlabCircuitError {
     WitnessLength,
     /// `witness[pubIoWords[k]] != pub_io[k]`.
     PubIoMismatch(usize),
-    AndRowUnsatisfied(usize),
-    MulRowUnsatisfied(usize),
-    ShoutReadUnsatisfied(usize),
-    /// Instance `.1` of arx block `.0`: its output words are not the program's outputs.
-    ArxUnsatisfied(usize, usize),
-    /// Instance `.1` of call block `.0` is not in its coprocessor's relation.
-    CallUnsatisfied(usize, usize),
+    /// The witness does not satisfy the circuit: the compiled Lean check refused it
+    /// ([`LoadedSlabCircuit::check_witness`]), or a prover's slot fill found an arx instance whose
+    /// outputs are not its program's. `at` is where: the first failing constraint as Lean's
+    /// `SlbcCheckC.locateAt` / `locateSlcl` name it, or the fill's instance. It is output for a
+    /// developer and never part of the verdict.
+    Unsatisfied { at: Option<Location> },
     Keccak(KeccakInPlaceError),
     /// The proof does not have this circuit's coprocessors.
     ProofShape,
@@ -545,10 +584,10 @@ fn lower_arx<'c, E: MulField>(
 
 /// Write every group's slots in `arx_cos` from the circuits' witnesses (`witnesses[c]` of
 /// `circuits[c]`); padding instances are runs on zero inputs. This is also the witness's check of
-/// its arx instances ([`LoadedSlabCircuit::check_witness`]'s, which a prover leaves to it): each
+/// its arx instances in every prover, with or without its witness check: each
 /// slot holds the program run on the instance's input words, and its outputs must be the
 /// instance's output port words; the first block (circuit by circuit) with an instance that does
-/// not hold, and its first such instance, is [`SlabCircuitError::ArxUnsatisfied`].
+/// not hold, and its first such instance, is the location of [`SlabCircuitError::Unsatisfied`].
 fn fill_arx_slots(
     circuits: &[&LoadedSlabCircuit],
     witnesses: &[&[u64]],
@@ -586,7 +625,7 @@ fn fill_arx_slots(
     }
     for f in &failing {
         if let Some((k, i)) = f.iter().enumerate().find_map(|(k, i)| i.map(|i| (k, i))) {
-            return Err(SlabCircuitError::ArxUnsatisfied(k, i));
+            return Err(SlabCircuitError::Unsatisfied { at: Some(Location::Arx(k, i)) });
         }
     }
     Ok(())
@@ -675,7 +714,7 @@ fn arx_failures(circuits: &[&LoadedSlabCircuit], fails: &[Vec<u32>]) -> Result<(
     }
     for f in &failing {
         if let Some((k, i)) = f.iter().enumerate().find_map(|(k, i)| i.map(|i| (k, i))) {
-            return Err(SlabCircuitError::ArxUnsatisfied(k, i));
+            return Err(SlabCircuitError::Unsatisfied { at: Some(Location::Arx(k, i)) });
         }
     }
     Ok(())
@@ -708,13 +747,6 @@ impl SlabArxBlock {
     /// word (zero above `w` bits), or packed two a word.
     fn output_words(&self, values: &[u64]) -> Vec<u64> {
         if self.packed { values.chunks(2).map(|p| p[0] | (p[1] << 32)).collect() } else { values.to_vec() }
-    }
-
-    /// Whether `instance`'s output port words carry the program's outputs on its inputs.
-    fn holds(&self, words: &[u64], instance: usize) -> bool {
-        let outs = self.output_words(&self.program.outputs_of(&self.inputs_of(words, instance)));
-        let mask = if self.packed { u64::MAX } else { self.mask() };
-        self.instances[instance].1.iter().zip(outs).all(|(&o, v)| words[o] & mask == v)
     }
 
     /// Whether `instance`'s output port words carry the outputs its slot holds: the slot of
@@ -889,6 +921,8 @@ pub struct LoadedSlabCircuit {
     /// Per call block of the `SLCL` bytes, in order, where its instances are.
     call_index: Vec<CallIndex>,
     digest50: [u8; DIGEST_BYTES],
+    /// The `SLBC` or `SLCL` bytes the circuit was read from: what the compiled Lean check reads
+    /// ([`Self::lean_check`]).
     source: Vec<u8>,
 }
 
@@ -1702,17 +1736,22 @@ impl LoadedSlabCircuit {
         ext
     }
 
-    /// Check `SlabCircuit.Sat pub_io witness` directly, naming the first failing constraint
-    /// (AND rows and reads by their position in `allAndRows` / `allShoutReads`). Each kind of
-    /// constraint is checked in parallel and the least failing index of the first kind that fails
-    /// is named, as a check in order would.
+    /// Whether `witness` satisfies the circuit for `pub_io`: a verdict, the compiled Lean check's
+    /// ([`Self::lean_check`]: `SlabCircuit.Sat`, or `SlabCall.Circuit.Sat` with every arx instance's
+    /// registers). The lengths and the public words are compared first. A refusal is
+    /// [`SlabCircuitError::Unsatisfied`], its location found by Lean's `locateAt` / `locateSlcl`
+    /// only after the check has refused (diagnostic output; the verdict is the check's).
     pub fn check_witness(&self, pub_io: &[u64], witness: &[u64]) -> Result<(), SlabCircuitError> {
-        self.check_witness_parts(pub_io, witness, true)
+        self.check_framing(pub_io, witness)?;
+        if self.lean_check(pub_io, witness) {
+            Ok(())
+        } else {
+            Err(SlabCircuitError::Unsatisfied { at: self.locate(pub_io, witness) })
+        }
     }
 
-    /// [`Self::check_witness`], its arx instances only with `arx`: a prover checks them as it
-    /// writes their slots ([`fill_arx_slots`]), which runs every program once instead of twice.
-    fn check_witness_parts(&self, pub_io: &[u64], witness: &[u64], arx: bool) -> Result<(), SlabCircuitError> {
+    /// The witness's and the public words' lengths, and the public words in place.
+    fn check_framing(&self, pub_io: &[u64], witness: &[u64]) -> Result<(), SlabCircuitError> {
         if pub_io.len() != self.pub_io_words.len() {
             return Err(SlabCircuitError::PubIoLength);
         }
@@ -1722,84 +1761,26 @@ impl LoadedSlabCircuit {
         if let Some(k) = (0..pub_io.len()).find(|&k| witness[self.pub_io_words[k]] != pub_io[k]) {
             return Err(SlabCircuitError::PubIoMismatch(k));
         }
-        let mut laps = crate::slab::PhaseTimer::start();
-        let ext = self.extend(witness);
-        laps.lap("check: projections");
-        let mut row_idx = 0usize;
-        for blk in &self.system.blocks {
-            let t_rows = blk.template_rows();
-            let failing = first_failing(blk.count * t_rows, 1 << 12, |r| {
-                let [a, b, c] = blk.eval_instance_row(r / t_rows, r % t_rows, &ext);
-                (a & b) ^ c == 0
-            });
-            if let Some(r) = failing {
-                return Err(SlabCircuitError::AndRowUnsatisfied(row_idx + r));
-            }
-            row_idx += blk.count * t_rows;
-        }
-        let flat_and_rows = self.and_rows - row_idx;
-        if let Some(i) = first_failing(flat_and_rows, 1 << 12, |i| {
-            let [a, b, c] = self.system.eval_flat_row(i, &ext);
-            (a & b) ^ c == 0
-        }) {
-            return Err(SlabCircuitError::AndRowUnsatisfied(row_idx + i));
-        }
-        laps.lap("check: AND rows");
-        if let Some(i) = first_failing(self.mul_slots.len(), 1 << 12, |i| {
-            let [lhs, rhs, lo, hi] = self.mul_slots[i];
-            u128::from(ext[lhs]) * u128::from(ext[rhs]) == u128::from(ext[lo]) | (u128::from(ext[hi]) << 64)
-        }) {
-            return Err(SlabCircuitError::MulRowUnsatisfied(i));
-        }
-        // Entry i of the sum order is the next row of its shape: its rank among the shape's entries.
-        let mut next_in_shape = vec![0usize; self.sum_rows.len()];
-        let rank: Vec<usize> = self
-            .sum_order
-            .iter()
-            .map(|&k| {
-                next_in_shape[k] += 1;
-                next_in_shape[k] - 1
-            })
-            .collect();
-        if let Some(i) = first_failing(self.sum_order.len(), 1 << 10, |i| {
-            let (shape, rows) = &self.sum_rows[self.sum_order[i]];
-            let rw = shape.row_words();
-            let values: Vec<u64> = rows[rank[i] * rw..(rank[i] + 1) * rw].iter().map(|&w| ext[w as usize]).collect();
-            shape.holds(&values)
-        }) {
-            return Err(SlabCircuitError::MulRowUnsatisfied(self.mul_slots.len() + i));
-        }
-        laps.lap("check: products and sums");
-        if let Some(i) = first_failing(self.reads.len(), 1 << 10, |i| {
-            let rd = &self.reads[i];
-            let table = &self.tables[rd.table];
-            ext[rd.addr] >> table.addr_bits == 0 && (0..rd.vals.len()).all(|j| ext[rd.vals[j]] == table.entry(witness, ext[rd.addr] as usize, j))
-        }) {
-            return Err(SlabCircuitError::ShoutReadUnsatisfied(i));
-        }
-        laps.lap("check: lookups");
-        if arx {
-            for (k, b) in self.arx.iter().enumerate() {
-                if let Some(i) = first_failing(b.instances.len(), 1 << 6, |i| b.holds(witness, i)) {
-                    return Err(SlabCircuitError::ArxUnsatisfied(k, i));
-                }
-            }
-            laps.lap("check: arx instances");
-        }
-        for (k, b) in self.calls.iter().enumerate() {
-            match b {
-                CallBlock::KeccakF(ports) => {
-                    if let Some(i) = first_failing(ports.len(), 1 << 4, |i| {
-                        let p = &ports[i];
-                        let state = keccak_f_of(witness, p);
-                        p.out_words.iter().zip(state).all(|(&o, v)| witness[o] == v)
-                    }) {
-                        return Err(SlabCircuitError::CallUnsatisfied(k, i));
-                    }
-                }
-            }
-        }
         Ok(())
+    }
+
+    /// A prover's check of its witness before it proves: the lengths and public words always, and
+    /// with debug assertions (test and dev builds) the whole of [`Self::check_witness`], the Lean
+    /// check and the location of a refusal. That check is diagnostic in a prover (the receiver
+    /// refuses a proof of a witness that does not satisfy the circuit) and costs about 9.6 s on one
+    /// thread for the Solana bank step's 5.6 million words against 0.73 s for the Rust evaluation it
+    /// replaced, so measure and release builds leave it out; the arx slot fill still names an arx
+    /// instance whose outputs are not its program's.
+    pub fn prover_check(&self, pub_io: &[u64], witness: &[u64]) -> Result<(), SlabCircuitError> {
+        if cfg!(debug_assertions) { self.check_witness(pub_io, witness) } else { self.check_framing(pub_io, witness) }
+    }
+
+    /// The first failing constraint of a witness the check refused, as Lean's `locateAt` /
+    /// `locateSlcl` name it ([`crate::witness_proof::lean_locate`]).
+    fn locate(&self, pub_io: &[u64], witness: &[u64]) -> Option<Location> {
+        let slcl = self.source.starts_with(SLCL_MAGIC);
+        let full = if slcl { [witness, &self.arx_registers(witness)].concat() } else { witness.to_vec() };
+        Location::of_code(crate::witness_proof::lean_locate(&self.source, slcl, pub_io, &full))
     }
 
     /// The circuit's multiplication rows by shape, as word indices of the word segment: the
@@ -2375,7 +2356,7 @@ fn prove_slab_circuit_layout<E: MulField>(
     dest: Destination,
     rng: &mut XofRng,
 ) -> Result<SlabCircuitProof<E>, SlabCircuitError> {
-    circuit.check_witness_parts(pub_io, witness, false)?;
+    circuit.prover_check(pub_io, witness)?;
     let plan = circuit.build_plan_in::<E>(pub_io, tiled)?;
     let wiring = plan.wiring.explicit().over::<E>();
     let shapes = plan.shapes();
@@ -2906,7 +2887,7 @@ fn prove_transparent_at<E: MulField>(
     direct: bool,
 ) -> Result<SlabCircuitTransparentProof<E>, SlabCircuitError> {
     let mut laps = crate::slab::PhaseTimer::start();
-    circuit.check_witness_parts(pub_io, witness, false)?;
+    circuit.prover_check(pub_io, witness)?;
     laps.lap("transparent: witness checked");
     let plan = circuit.build_plan_in::<E>(pub_io, false)?;
     laps.lap("transparent: plan");
@@ -3333,7 +3314,7 @@ pub fn prove_slab_circuit_batch(
         return Err(SlabCircuitError::ProofShape);
     }
     for (item, witness) in items.iter().zip(witnesses) {
-        item.circuit.check_witness_parts(item.pub_io, witness, false)?;
+        item.circuit.prover_check(item.pub_io, witness)?;
     }
     let plan = build_batch_plan(items)?;
     let shapes = plan.shapes();
@@ -3788,11 +3769,11 @@ mod tests {
             w[idx] = v;
             c.check_witness(&pub_io, &w)
         };
-        assert_eq!(bad(12, 0), Err(SlabCircuitError::AndRowUnsatisfied(0)));
-        assert_eq!(bad(3, w[3] ^ 1), Err(SlabCircuitError::MulRowUnsatisfied(0)));
-        assert_eq!(bad(6, 41), Err(SlabCircuitError::ShoutReadUnsatisfied(0)));
-        assert_eq!(bad(7, 9), Err(SlabCircuitError::ShoutReadUnsatisfied(1)));
-        assert_eq!(bad(4, 6), Err(SlabCircuitError::ShoutReadUnsatisfied(0)));
+        assert_eq!(bad(12, 0), Err(SlabCircuitError::Unsatisfied { at: Some(Location::AndRow(0)) }));
+        assert_eq!(bad(3, w[3] ^ 1), Err(SlabCircuitError::Unsatisfied { at: Some(Location::MulRow(0)) }));
+        assert_eq!(bad(6, 41), Err(SlabCircuitError::Unsatisfied { at: Some(Location::ShoutRead(0)) }));
+        assert_eq!(bad(7, 9), Err(SlabCircuitError::Unsatisfied { at: Some(Location::ShoutRead(1)) }));
+        assert_eq!(bad(4, 6), Err(SlabCircuitError::Unsatisfied { at: Some(Location::ShoutRead(0)) }));
         assert_eq!(c.check_witness(&[pub_io[0], 31], &w), Err(SlabCircuitError::PubIoMismatch(1)));
         assert_eq!(c.check_witness(&pub_io[..1], &w), Err(SlabCircuitError::PubIoLength));
     }
@@ -3995,7 +3976,7 @@ mod tests {
         assert!(verify_slab_circuit(&c, &forged_pub, b"ctx", profile, dsig_binfield::Destination::Offchain, &forged).is_err());
         assert_eq!(
             prove_slab_circuit(&c, &forged_pub, &w_relaxed, b"ctx", profile, dsig_binfield::Destination::Offchain, &mut rng),
-            Err(SlabCircuitError::MulRowUnsatisfied(0))
+            Err(SlabCircuitError::Unsatisfied { at: Some(Location::MulRow(0)) })
         );
     }
 
@@ -4870,13 +4851,13 @@ mod tests {
         let w16 = w[16] ^ 4;
         let cases = [
             (pub_io.clone(), w.clone(), Ok(())),
-            (pub_io.clone(), tampered(5, w[5] ^ 1), Err(SlabCircuitError::AndRowUnsatisfied(2))),
-            (pub_io.clone(), tampered(7, w[7] ^ 2), Err(SlabCircuitError::AndRowUnsatisfied(3))),
-            (vec![w16], tampered(16, w16), Err(SlabCircuitError::AndRowUnsatisfied(4))),
-            (pub_io.clone(), tampered(14, w[14] ^ 1), Err(SlabCircuitError::ShoutReadUnsatisfied(2))),
-            (pub_io.clone(), tampered(11, 2), Err(SlabCircuitError::ShoutReadUnsatisfied(3))),
-            (pub_io.clone(), tampered(11, 4), Err(SlabCircuitError::ShoutReadUnsatisfied(3))),
-            (pub_io.clone(), tampered(17, w[17] ^ 1), Err(SlabCircuitError::ShoutReadUnsatisfied(4))),
+            (pub_io.clone(), tampered(5, w[5] ^ 1), Err(SlabCircuitError::Unsatisfied { at: Some(Location::AndRow(2)) })),
+            (pub_io.clone(), tampered(7, w[7] ^ 2), Err(SlabCircuitError::Unsatisfied { at: Some(Location::AndRow(3)) })),
+            (vec![w16], tampered(16, w16), Err(SlabCircuitError::Unsatisfied { at: Some(Location::AndRow(4)) })),
+            (pub_io.clone(), tampered(14, w[14] ^ 1), Err(SlabCircuitError::Unsatisfied { at: Some(Location::ShoutRead(2)) })),
+            (pub_io.clone(), tampered(11, 2), Err(SlabCircuitError::Unsatisfied { at: Some(Location::ShoutRead(3)) })),
+            (pub_io.clone(), tampered(11, 4), Err(SlabCircuitError::Unsatisfied { at: Some(Location::ShoutRead(3)) })),
+            (pub_io.clone(), tampered(17, w[17] ^ 1), Err(SlabCircuitError::Unsatisfied { at: Some(Location::ShoutRead(4)) })),
         ];
         for (k, (pub_io, w, expected)) in cases.into_iter().enumerate() {
             assert_eq!(blocked.check_witness(&pub_io, &w), expected, "case {k}");
@@ -4906,7 +4887,7 @@ mod tests {
             broken[14] ^= 1;
             assert_eq!(
                 prove_slab_circuit(&c, &pub_io, &broken, b"ctx", profile, dsig_binfield::Destination::Offchain, &mut rng),
-                Err(SlabCircuitError::ShoutReadUnsatisfied(2))
+                Err(SlabCircuitError::Unsatisfied { at: Some(Location::ShoutRead(2)) })
             );
         }
     }
@@ -4985,10 +4966,10 @@ mod tests {
         let w = product_witness(u128::from(u64::MAX), 3);
         assert_eq!(c.check_witness(&[], &w), Ok(()));
         let mut false_wide = product_witness(u128::MAX, u128::MAX);
-        assert_eq!(c.check_witness(&[], &false_wide), Err(SlabCircuitError::MulRowUnsatisfied(1)));
+        assert_eq!(c.check_witness(&[], &false_wide), Err(SlabCircuitError::Unsatisfied { at: Some(Location::MulRow(1)) }));
         false_wide = w.clone();
         false_wide[7] ^= 1;
-        assert_eq!(c.check_witness(&[], &false_wide), Err(SlabCircuitError::MulRowUnsatisfied(0)));
+        assert_eq!(c.check_witness(&[], &false_wide), Err(SlabCircuitError::Unsatisfied { at: Some(Location::MulRow(0)) }));
     }
 
     #[test]

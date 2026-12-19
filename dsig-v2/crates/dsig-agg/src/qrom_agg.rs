@@ -1708,7 +1708,7 @@ mod tests {
         let pub_io = anonymous_quorum_pub_io(&stmt).unwrap();
         let honest = fill_anonymous_quorum_witness(&stmt, &subset_a).unwrap();
         circuit.check_witness(&pub_io, &honest).expect("honest witness satisfies the pinned circuit");
-        let rejects = |w: &[u64]| matches!(circuit.check_witness(&pub_io, w), Err(SlabCircuitError::AndRowUnsatisfied(_)));
+        let rejects = |w: &[u64]| matches!(circuit.check_witness(&pub_io, w), Err(SlabCircuitError::Unsatisfied { at: Some(dsig_slab::slab_circuit::Location::AndRow(_)) }));
         let slot = |r: usize| QUORUM_GLUE_BASE + r * QUORUM_SIGNER_WORDS;
         let arena_words = QUORUM_PERMS_PER_SIGNER * QUORUM_PERM_WORDS;
         let arena = |r: usize| slot(4) + r * arena_words;
@@ -1746,7 +1746,7 @@ mod tests {
         small[8] = 100;
         let mut bad = honest.clone();
         bad[8] = 100;
-        assert!(matches!(circuit.check_witness(&small, &bad), Err(SlabCircuitError::AndRowUnsatisfied(_))));
+        assert!(matches!(circuit.check_witness(&small, &bad), Err(SlabCircuitError::Unsatisfied { at: Some(dsig_slab::slab_circuit::Location::AndRow(_)) })));
         //    f. A threshold with no pinned descriptor is refused, not built.
         let unpinned = AnonymousQuorumStatement { threshold_t: 5, ..stmt.clone() };
         assert!(matches!(

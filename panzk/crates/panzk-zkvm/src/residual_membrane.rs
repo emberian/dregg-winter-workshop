@@ -1849,7 +1849,7 @@ mod tests {
         };
         assert!(matches!(
             captured.vk_residual.slab_circuit().check_witness(&membrane_pub_io(&forged_stmt), &forged_w),
-            Err(SlabCircuitError::AndRowUnsatisfied(_))
+            Err(SlabCircuitError::Unsatisfied { at: Some(dsig_slab::slab_circuit::Location::AndRow(_)) })
         ));
     }
 

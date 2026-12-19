@@ -321,11 +321,12 @@ mod tests {
         [(BUYER_LEG_SLBC, b, bp, bw), (SELLER_LEG_SLBC, s, sp, sw)]
     }
 
-    /// The compiled Lean check and the Rust `check_witness` agree on each leg's witness and on
-    /// every witness with one word changed (two values a word: one bit and the complement), and on
-    /// every public word changed; the honest witness is accepted.
+    /// The compiled check accepts each leg's witness, and on every witness with one word changed
+    /// (one bit and the complement; the public words follow the witness) it refuses exactly where
+    /// the locator names a failing constraint; most changes are refused. A changed public word is
+    /// refused.
     #[test]
-    fn lean_check_agrees_with_check_witness_on_every_one_word_change() {
+    fn lean_locate_is_none_exactly_when_the_check_accepts_on_the_legs() {
         for (slbc, circuit, pub_io, witness) in legs() {
             assert!(lean_checkable(slbc));
             assert!(circuit.check_witness(&pub_io, &witness).is_ok());
@@ -335,9 +336,10 @@ mod tests {
                 for flip in [1u64 << (i % 64), !0] {
                     let mut w = witness.clone();
                     w[i] ^= flip;
-                    let rust = circuit.check_witness(&pub_io, &w).is_ok();
-                    assert_eq!(lean_check(slbc, &pub_io, &w), rust, "word {i} flip {flip:#x}");
-                    refused += usize::from(!rust);
+                    let io: Vec<u64> = circuit.pub_io_words().iter().map(|&k| w[k]).collect();
+                    let none = lean_locate(slbc, false, &io, &w) == 0;
+                    assert_eq!(lean_check(slbc, &io, &w), none, "word {i} flip {flip:#x}");
+                    refused += usize::from(!none);
                 }
             }
             assert!(refused > witness.len(), "most changes are refused ({refused})");
@@ -348,7 +350,8 @@ mod tests {
                 assert!(circuit.check_witness(&p, &witness).is_err());
             }
             // A shorter witness reads its missing words as zero; a public word count off by one fails the header.
-            assert_eq!(lean_check(slbc, &pub_io, &witness[..witness.len() - 1]), circuit.check_witness(&pub_io, &[&witness[..witness.len() - 1], &[0]].concat()).is_ok());
+            let short = &witness[..witness.len() - 1];
+            assert_eq!(lean_check(slbc, &pub_io, short), lean_check(slbc, &pub_io, &[short, &[0]].concat()));
             assert!(!lean_check(slbc, &pub_io[..pub_io.len() - 1], &witness));
         }
     }
@@ -392,10 +395,10 @@ mod tests {
         b
     }
 
-    /// The compiled check and `check_witness` agree on the block circuit's witness and on every
-    /// witness with one word changed.
+    /// The compiled check accepts the block circuit's witness, and on every witness with one word
+    /// changed it refuses exactly where the locator names a failing constraint.
     #[test]
-    fn lean_check_agrees_with_check_witness_on_a_block_circuit() {
+    fn lean_locate_is_none_exactly_when_the_check_accepts_on_a_block_circuit() {
         let slbc = block_circuit();
         let circuit = LoadedSlabCircuit::from_slbc_bytes(&slbc).expect("the Rust loader reads it");
         let x = [0xF0F0_1234u64, 7, !0, 0x8000_0000_0000_0001];
@@ -411,9 +414,9 @@ mod tests {
             for flip in [1u64 << (i % 64), !0] {
                 let mut w = witness.clone();
                 w[i] ^= flip;
-                let rust = circuit.check_witness(&[], &w).is_ok();
-                assert_eq!(lean_check(&slbc, &[], &w), rust, "word {i} flip {flip:#x}");
-                refused += usize::from(!rust);
+                let none = lean_locate(&slbc, false, &[], &w) == 0;
+                assert_eq!(lean_check(&slbc, &[], &w), none, "word {i} flip {flip:#x}");
+                refused += usize::from(!none);
             }
         }
         // Every complemented word breaks its row; a one-bit change of x or y can leave x & y alone.
@@ -481,10 +484,11 @@ mod tests {
         b
     }
 
-    /// The compiled check and `check_witness` agree on the table circuit's witness, on every
-    /// witness with one word changed and on addresses past a table.
+    /// The compiled check accepts the table circuit's witness, and on every witness with one word
+    /// changed it refuses exactly where the locator names a failing constraint; it follows a slice
+    /// table's words and refuses addresses past a table.
     #[test]
-    fn lean_check_agrees_with_check_witness_on_tables_and_reads() {
+    fn lean_locate_is_none_exactly_when_the_check_accepts_on_tables_and_reads() {
         let slbc = table_circuit();
         let circuit = LoadedSlabCircuit::from_slbc_bytes(&slbc).expect("the Rust loader reads it");
         let witness = vec![111, 222, 333, 444, 3, 13, 23, 2, 333, 1, 222, 3, 444, 11, 21, 12, 22];
@@ -497,9 +501,9 @@ mod tests {
             for flip in [1u64 << (i % 64), !0, 4] {
                 let mut w = witness.clone();
                 w[i] ^= flip;
-                let rust = circuit.check_witness(&[w[4]], &w).is_ok();
-                assert_eq!(lean_check(&slbc, &[w[4]], &w), rust, "word {i} flip {flip:#x}");
-                refused += usize::from(!rust);
+                let none = lean_locate(&slbc, false, &[w[4]], &w) == 0;
+                assert_eq!(lean_check(&slbc, &[w[4]], &w), none, "word {i} flip {flip:#x}");
+                refused += usize::from(!none);
             }
         }
         assert!(refused >= 2 * witness.len(), "{refused}");
@@ -592,40 +596,5 @@ mod tests {
         let proof = prove_slab_witness(&buyer, &pub_io, &witness).unwrap();
         assert_eq!(buyer.source_bytes(), BUYER_LEG_SLBC);
         assert!(verify_slab_witness(&seller, &pub_io, &proof).is_err());
-    }
-    /// Stage A only: Lean's locator names the constraint the Rust check names, on every one-word
-    /// change of the legs, the block circuit and the table circuit.
-    #[test]
-    fn lean_locate_names_what_the_rust_check_names() {
-        let mut cases: Vec<(Vec<u8>, Vec<u64>, Vec<u64>)> = legs().into_iter().map(|(b, _, p, w)| (b.to_vec(), p, w)).collect();
-        let x = [0xF0F0_1234u64, 7, !0, 0x8000_0000_0000_0001];
-        let y = [0xFF00_FF00u64, 5, 0x1234, !0];
-        let mut bw: Vec<u64> = x.iter().chain(&y).copied().collect();
-        bw.extend(x.iter().zip(&y).map(|(a, b)| a & b));
-        bw.extend((0..4).map(|r| 100 + r));
-        cases.push((block_circuit(), vec![], bw));
-        cases.push((table_circuit(), vec![3], vec![111, 222, 333, 444, 3, 13, 23, 2, 333, 1, 222, 3, 444, 11, 21, 12, 22]));
-        let mut named = 0;
-        for (slbc, _, w) in &cases {
-            let c = LoadedSlabCircuit::from_slbc_bytes(slbc).unwrap();
-            for i in 0..w.len() {
-                for flip in [1u64 << (i % 64), !0, 4] {
-                    let mut v = w.clone();
-                    v[i] ^= flip;
-                    let io: Vec<u64> = c.pub_io_words().iter().map(|&k| v[k]).collect();
-                    let code = lean_locate(slbc, false, &io, &v);
-                    let want = match c.check_witness(&io, &v) {
-                        Ok(()) => 0,
-                        Err(SlabCircuitError::AndRowUnsatisfied(r)) => (1 << 56) | r as u64,
-                        Err(SlabCircuitError::MulRowUnsatisfied(r)) => (2 << 56) | r as u64,
-                        Err(SlabCircuitError::ShoutReadUnsatisfied(r)) => (3 << 56) | r as u64,
-                        Err(e) => panic!("{e:?}"),
-                    };
-                    assert_eq!(code, want, "word {i} flip {flip:#x}");
-                    named += usize::from(want != 0);
-                }
-            }
-        }
-        assert!(named > 0);
     }
 }
