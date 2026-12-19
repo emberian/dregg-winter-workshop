@@ -1324,8 +1324,13 @@ mod tests {
             sv.finish_uniform(&opening, &mut tv).map_err(|e| format!("finish: {e:?}"))
         };
         assert_eq!(run_false(None, None, false), Err("prove_co: Masks".into()));
-        assert!(run_false(Some(0), None, false).unwrap_err().starts_with("finish: Pcs(Sumcheck)"));
-        assert!(run_false(None, None, true).unwrap_err().starts_with("finish: Pcs(Sumcheck)"));
+        // A check the prover dropped, or a false product it kept, is refused at the opening: the
+        // verifier records the check as a bank query, the fold puts it into the word claim, and the
+        // opening's sum-check with the word claim fails on it (`BinPcsC.sumcheckWC`'s last claim; the
+        // Rust verifier it replaced returned `Sumcheck` here). The compiled opening's verdict names
+        // no check: every refusal of it is `BinPcsError::Refused`.
+        assert_eq!(run_false(Some(0), None, false), Err("finish: Pcs(Refused)".into()));
+        assert_eq!(run_false(None, None, true), Err("finish: Pcs(Refused)".into()));
         assert_eq!(run_false(Some(0), Some(0), false), Ok(()), "check-off control accepts false table");
 
         // Clean `GeneralPosition` restart from header item #7 draws fresh uniform words -> new root -> verifies!
