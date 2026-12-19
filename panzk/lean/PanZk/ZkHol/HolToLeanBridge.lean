@@ -43,6 +43,9 @@ open PanZk.ZkLean
 open PanZk.ZkLean.SemVmBook
 open PanZk.ZkLean.SemVmBookSound
 open PanZk.Zkvm.SemVmRefine
+open PanZk.Zkvm.SemBookWP (Heap)
+
+noncomputable section
 
 set_option autoImplicit false
 
@@ -106,7 +109,10 @@ where
     holTyToLean M (arrowAt i a b) = .forallE (holTyToLean M a) (holTyToLean M b) := by
   simp [arrowAt, arrowName, holTyToLean]
 
-/-- Extract `α` when `ty` has the exact HOL equality type shape `α → α → bool`. -/
+open Classical in
+/-- Extract `α` when `ty` has the exact HOL equality type shape `α → α → bool`. The test `α = α'`
+is decided classically (`HolType` has no decision procedure for equality in the tree), so this and
+the translations through it are not compiled. -/
 def extractEqDom? : HolType → Option HolType
   | .mk _ (.op n1 .undef [α, .mk _ (.op n2 .undef [α', .mk _ (.op nb .undef [])])]) =>
     if n1 = arrowName ∧ n2 = arrowName ∧ nb = boolName ∧ α = α' then some α else none
@@ -279,7 +285,8 @@ theorem holToLeanEnvOk_push_fresh {M : HolToLeanMap} {T : TCtx} {Γ : LCtx}
     obtain ⟨d, hd, hty⟩ := hok.hTyVar s
     have hne : x ≠ M.tyVarId s := by have := M.hTyVarLt s; omega
     refine ⟨d, ?_, hty⟩
-    simp [LCtx.find?, LDecl.id, hne, hd]
+    simp [LCtx.find?, LDecl.id, hne]
+    exact hd
   hTyOp := hok.hTyOp
   hEqConst := hok.hEqConst
   hConst := hok.hConst
@@ -287,7 +294,8 @@ theorem holToLeanEnvOk_push_fresh {M : HolToLeanMap} {T : TCtx} {Γ : LCtx}
     obtain ⟨d, hd, hty⟩ := hok.hTmFVar nm ty
     have hne : x ≠ M.tmFVarId nm ty := by have := M.hTmFVarLt nm ty; omega
     refine ⟨d, ?_, hty⟩
-    simp [LCtx.find?, LDecl.id, hne, hd]
+    simp [LCtx.find?, LDecl.id, hne]
+    exact hd
 
 theorem exists_fresh_ge (Γ : LCtx) (base : Nat) :
     ∃ x : Nat, base ≤ x ∧ Γ.fresh x = true := by
@@ -426,9 +434,11 @@ theorem holTyToLean_hasType {M : HolToLeanMap} {T : TCtx}
               intro ts; induction ts with
               | nil => rfl
               | cons _ tl ih => simp [holTyToLean.holTyListToLean, ih]
-            simp [allArgs, hLL rest]; omega
-          rw [← hLen] at hc
-          exact foldl_tyOp_hasType allArgs _ hc (fun e he => by
+            simp [allArgs, hLL rest]
+          have hc' : HasType T Γ (Expr.const (M.tyOpId name (rest.length + 3)) [])
+              (tyOpKind allArgs.length) := by
+            rw [hLen]; exact hc
+          exact foldl_tyOp_hasType allArgs _ hc' (fun e he => by
             simp only [allArgs, List.mem_cons] at he
             rcases he with rfl | rfl | rfl | htl
             · exact holTyToLean_hasType a hok
@@ -443,8 +453,10 @@ theorem holTyToLean_hasType {M : HolToLeanMap} {T : TCtx}
           intro ts; induction ts with
           | nil => rfl
           | cons _ tl ih => simp [holTyToLean.holTyListToLean, ih]
-        rw [← hLL args] at hc
-        exact foldl_tyOp_hasType (holTyToLean.holTyListToLean M args) _ hc
+        have hc' : HasType T Γ (Expr.const (M.tyOpId name args.length) [])
+            (tyOpKind (holTyToLean.holTyListToLean M args).length) := by
+          rw [hLL args]; exact hc
+        exact foldl_tyOp_hasType (holTyToLean.holTyListToLean M args) _ hc'
           (holTyListToLean_hasType args hok)
 
 theorem holTyListToLean_hasType {M : HolToLeanMap} {T : TCtx}
@@ -538,11 +550,12 @@ theorem drglinkBusCommit48_payload_inj_on {H : Sponge64} {Q : Block64 → Prop}
   have hLoEq : (drglinkBusCommit48 H schema₁ p₁ s₁).lo = (drglinkBusCommit48 H schema₂ p₂ s₂).lo :=
     congrArg Digest48.lo hEq
   dsimp only [drglinkBusCommit48] at hLoEq
-  have hb2₁ : Q (_, _, _, _, p₁.1, p₁.2.1, p₁.2.2.1, p₁.2.2.2) :=
-    hQ₁ _ (by simp [drglinkBusCommit48Blocks])
-  have hb2₂ : Q (_, _, _, _, p₂.1, p₂.2.1, p₂.2.2.1, p₂.2.2.2) :=
-    hQ₂ _ (by simp [drglinkBusCommit48Blocks])
-  obtain ⟨_, _, _, _, e0, e1, e2, e3⟩ := block64_eq (hInj _ _ hb2₁ hb2₂ hLoEq)
+  have key := fun (b₁ b₂ : Block64) (h : H b₁ = H b₂)
+      (h₁ : b₁ ∈ drglinkBusCommit48Blocks H schema₁ p₁ s₁)
+      (h₂ : b₂ ∈ drglinkBusCommit48Blocks H schema₂ p₂ s₂) =>
+    block64_eq (hInj b₁ b₂ (hQ₁ b₁ h₁) (hQ₂ b₂ h₂) h)
+  obtain ⟨_, _, _, _, e0, e1, e2, e3⟩ := key _ _ hLoEq
+    (by simp [drglinkBusCommit48Blocks]) (by simp [drglinkBusCommit48Blocks])
   exact hash256_of_words e0 e1 e2 e3
 
 /-- Reflected `zkLean` proposition `App⁴(Const(holReflConstId, []), Lit(d0), Lit(d1), Lit(d2), Lit(d3))`
@@ -634,7 +647,7 @@ theorem zkHol_to_zkLean_bus_bridge_sound
       hHolRoot tb hTbWf tablesDigest thDepth hthDepth thTree [] hPureTheory
       goalHyps goalConcl hHolClosed hThRoot hGoalHdr
     rcases hBase with hCollSub | hPre | ⟨_, _, _, _, _, _, hDeriv, _⟩
-    ·refine Or.inl (hCollSub.mono fun b hb => ?_)
+    · refine Or.inl (hCollSub.mono fun b hb => ?_)
       rcases hb with htr | hst
       · exact Or.inl htr
       · exact Or.inr (List.mem_append_left _ (List.mem_append_left _ hst))
@@ -654,6 +667,8 @@ theorem zkHol_to_zkLean_bus_bridge_sound
         rw [← hPayEq]
         exact hReflectBridge hDeriv
       exact ⟨hDeriv, hModels, hPayEq.symm, hLeanStep hHypInh⟩
+
+end
 
 end PanZk.ZkHol.HolToLeanBridge
 
