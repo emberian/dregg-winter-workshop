@@ -73,7 +73,7 @@ fn wiring(statement: &[u8], frames: &[u8], s: &mut [u8]) {
     table(s, 8, &r[..6]);
     table(s, 72, &r[6..]);
     let mut target = F::ZERO;
-    for (i, v) in statement[89..441].chunks_exact(8).enumerate() {
+    for (i, v) in statement[crate::row_vault::PUBLIC].chunks_exact(8).enumerate() {
         let mut bits = u64::from_le_bytes(v.try_into().unwrap());
         // All 64 bit weights XOR to one. Bound work for dense statements.
         let mut sum = F::ZERO;
@@ -172,7 +172,7 @@ fn sum(at: &mut usize, s: &[u8]) -> F {
 /// e_eval, const_sum, w_rho, wiring target and wiring weight respectively.
 #[inline(never)]
 pub fn step(statement: &[u8], frames: &[u8], s: &mut [u8]) -> Option<bool> {
-    if statement.len() != 509 || frames.len() < 78 * 64 || s.len() < SCRATCH {
+    if statement.len() != crate::row_stage::STATEMENT || frames.len() < 78 * 64 || s.len() < SCRATCH {
         return None;
     }
     let phase = u32::from_le_bytes(s[CURSOR..CURSOR + 4].try_into().ok()?);

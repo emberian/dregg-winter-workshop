@@ -191,7 +191,7 @@ fn spend(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
         }
         _ => return Err(STATE),
     };
-    let io = s.get(header + 89..header + 441).ok_or(STATE)?;
+    let io = s.get(header + PUBLIC.start..header + PUBLIC.end).ok_or(STATE)?;
     let amount = u64::from_be_bytes(io[280..288].try_into().unwrap());
     let to = dest.address().as_array();
     // The ordinary memo carries all 32 payout bytes. A paid exit

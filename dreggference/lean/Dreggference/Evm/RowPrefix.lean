@@ -5,7 +5,7 @@ import Dsig.Tactics.StdAxioms
 
 /-!
 Replay the 264 KECCAK256 pairs before Quarter row binding. Input after
-rowPrefix() is the reconstructed 509-byte JSP2 statement and first 23392
+rowPrefix() is the reconstructed 528-byte JSP2 statement and first 23392
 proof bytes. Output is the 984-byte prefix for RowBind through eval.1,
 followed by all 264 output pairs for the hidden claim reduction.
 This derives challenges only. No hidden circuit equations are checked.
@@ -31,7 +31,7 @@ private def ptr := 0x1080
 private def val := 0x10a0
 private def step := 0x10c0
 private def n := 0x10e0
-private def wire := 4 + 509
+private def wire := 4 + 528
 
 private def le (v : Nat) := (List.range 8).map fun i => v / 256^i % 256
 private def words (vs : List Nat) := vs.flatMap le
@@ -80,12 +80,12 @@ private def start (everyday : Bool) :=
     header "dsig-spine/zk/pcs/uniform/v1" ++ ascii "binpcs/4" ++
     words [20,9,if everyday then 40 else 58,tier,18,8,0,8388608,1,6,
       16,6,578,3,1,1,98,1,1,39,1,1,398,19,1] ++
-    header "words" ++ words [19,0,1,1,13,6176,0,509]
+    header "words" ++ words [19,0,1,1,13,6176,0,528]
   seqList [
     put F (c (0x0400004452474631 * 2^192)), literal P pre,
-    calldataCopy (c (P+456)) (c 4) (c 509),
-    put (P+965) (c (tier * 2^224)), copyProof 976 21688 48,
-    put (P+1024) (c 0), draw 0 1040]
+    calldataCopy (c (P+456)) (c 4) (c 528),
+    put (P+984) (c (tier * 2^248)), copyProof 992 21688 48,
+    put (P+1040) (c 0), draw 0 1056]
 
 -- Expand fixed input, output and checkpoint port addresses into LE u64s.
 private def ports := seqList [
@@ -115,7 +115,7 @@ private def runPrefix (everyday : Bool) : EvmStmt :=
     copyProof 0 3840 40, copyProof 40 3888 80, draw 5 120,
     copyProof 0 3968 40,
     literal (P+40) (words [1,448,0,0,0,0,0,0,0,0,1,0,1,44]),
-    calldataCopy (c (P+152)) (c (4+89)) (c 352), draw 5 504,
+    calldataCopy (c (P+152)) (c (4+104)) (c 352), draw 5 504,
     squeeze 7, batch 4032 120 1 4, batch 4152 80 18,
     -- In-place Keccak, six alternating groups, then shared pointer batch.
     copyProof 0 5592 40, literal (P+40) (words [2,3,1,0,0,19,48]),

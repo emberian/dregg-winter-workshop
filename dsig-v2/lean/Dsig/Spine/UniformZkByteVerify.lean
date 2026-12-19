@@ -4,6 +4,7 @@ import Dsig.ConcreteSecurity.EverydayRows
 import Dsig.ConcreteSecurity.Destination
 import Dsig.ConcreteSecurity.HidingRows
 import Dsig.Tactics.StdAxioms
+import Dsig.Verifier.SlabStatement
 
 /-!
 # `Dsig.Spine.UniformZkByteVerify` — Executable Byte-Level Lean 4 Verifier for Hiding `ZKU1` `Slab` Proofs
@@ -387,11 +388,14 @@ structure Zku1Verified where
   codeWordClaim : Option WordClaim
   tPcs : Transcript
 
+/-- The statement a slab-circuit proof binds (Rust `LoadedSlabCircuit::statement_bytes`): the
+bytes of `Dsig.Verifier.SlabStatement.statementWords` at the circuit's 50-byte digest, whole
+little-endian words. -/
 def statementBytesOf (c : SlabCircuit) (pubIo : Array UInt64) (context : ByteArray) : Bytes :=
   let slbc := encodeSlabCircuitSlbc c
   let digest50 := turboShake256List slbc.data.toList 0x22 50
-  lbl "dsig-slab/slab-circuit/statement/v1" ++ digest50 ++ le32 pubIo.size ++
-    (pubIo.toList.flatMap fun w => le64 w.toNat) ++ le32 context.size ++ context.data.toList
+  Dsig.Verifier.SlabStatement.wordsBytes
+    (Dsig.Verifier.SlabStatement.statementWords digest50 pubIo.toList context.data.toList)
 
 def runWiringCoprocessor (wiring : WiringSpec) (segVars layoutBitVars wordSlots : Nat)
     (wirPf : HiddenProofWire WiringProofWire) (claims1 : List (List E × Hid))

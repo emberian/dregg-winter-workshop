@@ -480,15 +480,15 @@ fn altered_browser_rows() {
             proof[21680] = 1;
         } else if at == 1 {
             // Recompute the public digest, so failure requires transcript binding.
-            public[440] ^= 1;
-            let io = &public[89..441];
+            public[v::PUBLIC.end - 1] ^= 1;
+            let io = &public[v::PUBLIC];
             let hash = HostKeccak256.keccak256_slices(&[
                 b"DRGPOOL5/EVM/SPEND/v1",
                 &io[..256],
                 &io[272..288],
                 &io[300..],
             ]);
-            public[477..].copy_from_slice(&hash);
+            public[v::DIGEST_AT..].copy_from_slice(&hash);
         } else {
             proof[at] ^= 1
         }

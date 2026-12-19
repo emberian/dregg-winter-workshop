@@ -74,7 +74,7 @@ try {
     return address;
   };
   const fixed = evmHex("test/fixtures/jsp2-statement.bin");
-  const descriptor = fixed.slice(445 * 2, 477 * 2);
+  const descriptor = fixed.slice(464 * 2, 496 * 2);
   if (!fillOnly) await terminalChecks(send, descriptor, fixed, deploy);
   if (!terminalOnly) await browserChecks(send, descriptor, deploy);
 } finally {
@@ -86,8 +86,8 @@ try {
 // Compare two subclaims on the same local fork, with separate receipts.
 // Neither call enters the vault. Never count these as spend receipts.
 async function terminalChecks(send, descriptor, fixed, deploy) {
-  const pub = fixed.slice(89 * 2, 441 * 2);
-  const digest = fixed.slice(477 * 2);
+  const pub = fixed.slice(104 * 2, 456 * 2);
+  const digest = fixed.slice(496 * 2);
   const whir = evmHex("test/fixtures/jsp2-whir.bin");
   const key = "8b49463576cf6f8f3bdff7748225c24e6e4081c23c7e2b4f731085a165752459";
   const label = Buffer.from("jsp2/u32/v1").toString("hex").padEnd(64, "0");
@@ -288,8 +288,8 @@ async function browserChecks(send, descriptor, deploy) {
       altered[132 + 352 + index] ^= delta;
       await assert.rejects(() => rpc("eth_call", {to:front, data:"0x" + altered.toString("hex")}, "latest"), /revert/i);
     }
-    assert.equal(statement.length, 2 + 509 * 2);
-    assert.equal(statement.slice(2 + 2 * 89), result.statement + "40000000" + vk + result.digest.slice(2));
+    assert.equal(statement.length, 2 + 528 * 2);
+    assert.equal(statement.slice(2 + 2 * 104), result.statement + "4000000000000000" + vk + result.digest.slice(2));
     if (process.env.ROW_BROWSER_ENVELOPE && rowLab) {
       writeFileSync(process.env.ROW_BROWSER_ENVELOPE, Buffer.from(envelope,"hex"), {flag:"wx"});
     }

@@ -7,6 +7,8 @@
 //! `Standard128` (`Qrom128`, 48-byte digests), verifies honest
 //! acceptance and 1-bit corruption rejections in Rust, and checks (or with
 //! `DSIG_WRITE_UNIFORM_ZK_KAT=1` writes) `lean/Dsig/Spine/UniformZkByteVerifyKatData.lean`.
+//! `DSIG_WRITE_UNIFORM_ZK_KAT=<path>` writes the vectors to `<path>` instead and checks nothing
+//! (a binary built elsewhere, such as an integrator build on hbox, writes into its own directory).
 
 use dsig_binfield::pcs::uniform::UniformPlan;
 use dsig_binfield::{BinTarget, BinZkProfile};
@@ -313,8 +315,10 @@ fn uniform_zk_byte_verify_kat_file_is_current() {
     );
 
     let want = render_lean_data(&slbc, &pub_io, &[e80, s128]);
-    if std::env::var("DSIG_WRITE_UNIFORM_ZK_KAT").is_ok() {
-        std::fs::write(OUT, &want).expect("write UniformZkByteVerifyKatData.lean");
+    match std::env::var("DSIG_WRITE_UNIFORM_ZK_KAT").as_deref() {
+        Ok("1") => std::fs::write(OUT, &want).expect("write UniformZkByteVerifyKatData.lean"),
+        Ok(path) => return std::fs::write(path, &want).expect("write the KAT vectors"),
+        Err(_) => {}
     }
     let have = std::fs::read_to_string(OUT)
         .expect("UniformZkByteVerifyKatData.lean exists (DSIG_WRITE_UNIFORM_ZK_KAT=1 writes it)");

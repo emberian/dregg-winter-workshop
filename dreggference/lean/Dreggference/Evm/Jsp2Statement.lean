@@ -4,7 +4,8 @@ import Dreggference.Evm.DreggFiVault
 import Dsig.Tactics.StdAxioms
 
 /-!
-Compute the 509-byte slab statement for JSP2 from the vault's two digests
+Compute the 528-byte slab statement for JSP2 (66 little-endian words, Lean
+`Dsig.Verifier.SlabStatement.statementWords`) from the vault's two digests
 and a candidate envelope (11 ABI words followed by the pinned Quarter wire).
 Each runtime pins a single wire tag and ZKU1 profile. Both consume the
 same public relation. Transcript consumers must separately pin the domain.
@@ -46,14 +47,15 @@ private def statement (everyday row : Bool) : EvmStmt :=
     check (eEq (atCd 36) (eSpendStatementsRoot (atCd pub) (pub + 32))),
     check (eEq (eShr (atCd wire) (pushNat 192)) (pushNat tag)),
     check (eEq (eShr (atCd opening) (pushNat 128)) (pushNat header)),
-    -- Slab statement tag, 50-byte circuit digest and le32(44).
+    -- The tag padded to 40 bytes, the 50-byte circuit digest padded to 56, le64(44).
     put 0 0x647369672d736c61622f736c61622d636972637569742f73746174656d656e74,
-    put 32 0x2f7631902c3046a3bf501b7671f768d46a853b00dcdae8fd59da6c7d36ffce08,
-    put 64 0x8d9a8cf46c11177505bf28dd78a73c64a5a4da64242c00000000000000000000,
-    calldataCopy (pushNat (4096 + 89)) (pushNat pub) (pushNat 352),
-    put 441 (64 * 2^248), -- le32(64)
-    calldataCopy (pushNat (4096 + 445)) (pushNat 4) (pushNat 64),
-    pushNat 509, pushNat 4096, .halt .returnOp]
+    put 32 0x2f76320000000000902c3046a3bf501b7671f768d46a853b00dcdae8fd59da6c,
+    put 64 0x7d36ffce088d9a8cf46c11177505bf28dd78a73c64a5a4da6424000000000000,
+    put 96 (44 * 2^248), -- le64(44)
+    calldataCopy (pushNat (4096 + 104)) (pushNat pub) (pushNat 352),
+    put 456 (64 * 2^248), -- le64(64), the context's byte count
+    calldataCopy (pushNat (4096 + 464)) (pushNat 4) (pushNat 64),
+    pushNat 528, pushNat 4096, .halt .returnOp]
 
 private def forProfile (everyday : Bool) (row : Bool := false) : EvmProg := {
   fns := #[]

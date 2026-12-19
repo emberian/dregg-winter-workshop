@@ -29,7 +29,7 @@ fn jspq_recursive_tree() {
     let stmt = std::fs::read(dir.join("jsp2-statement.bin")).unwrap();
     // Slab statement header (domain, circuit digest and public word count).
     let fields: [[u8; 32]; 11] =
-        std::array::from_fn(|i| stmt[89 + i * 32..121 + i * 32].try_into().unwrap());
+        std::array::from_fn(|i| stmt[104 + i * 32..136 + i * 32].try_into().unwrap());
     let public = Pool5JoinSplitEvmPublic {
         pool_scope: fields[0],
         pool_root: fields[1],
@@ -42,7 +42,7 @@ fn jspq_recursive_tree() {
         memo_hash: fields[10],
     };
     assert_eq!(fields, public.fields());
-    assert_eq!(&stmt[477..], public.vault_spend_digest());
+    assert_eq!(&stmt[496..], public.vault_spend_digest());
     assert!(verify_with_schedule(&public, &proof, Schedule::Quarter));
     let v = verification_trace::take().unwrap();
     let opening = ZkUniformOpening::from_bytes(&proof[21_672..]).unwrap();

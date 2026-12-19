@@ -212,7 +212,7 @@ fn reduce(phase: u8, frames: &[u8], proof: &[u8], scratch: &mut [u8]) -> Option<
 /// wire residual is followed by 578 native tower coefficients.
 #[inline(never)]
 pub fn step(statement: &[u8], proof: &[u8], frames: &[u8], scratch: &mut [u8]) -> Option<bool> {
-    if statement.len() != 509 || proof.len() < 23384 || frames.len() != 264 * 64 {
+    if statement.len() != crate::row_stage::STATEMENT || proof.len() < 23384 || frames.len() != 264 * 64 {
         return None;
     }
     let s = scratch.get_mut(..SCRATCH)?;
@@ -273,7 +273,7 @@ fn staged_bank_matches_dense_contraction() {
             x as u8
         }).collect()
     };
-    let (statement, proof, frames) = (data(509), data(23384), data(264 * 64));
+    let (statement, proof, frames) = (data(crate::row_stage::STATEMENT), data(23384), data(264 * 64));
     let mut bank = std::vec![0; SCRATCH];
     for _ in 0..128 {
         if bank[CURSOR] == 3 { break; }

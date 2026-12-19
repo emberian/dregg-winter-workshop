@@ -13,12 +13,12 @@ contract Jsp2StatementTest is TestBase {
 
     function fixture() internal view returns (bytes memory statement, bytes memory env, bytes32 vk, bytes32 root) {
         statement = vm.readFileBinary("test/fixtures/jsp2-statement.bin");
-        assertTrue(statement.length == 509);
+        assertTrue(statement.length == 528);
         bytes memory words = new bytes(352);
         assembly ("memory-safe") {
-            mcopy(add(words, 32), add(statement, 121), 352)
-            vk := mload(add(statement, 477))
-            root := mload(add(statement, 509))
+            mcopy(add(words, 32), add(statement, 136), 352)
+            vk := mload(add(statement, 496))
+            root := mload(add(statement, 528))
         }
         env = bytes.concat(words, vm.readFileBinary("test/fixtures/jsp2-proof.bin"));
     }
@@ -26,7 +26,7 @@ contract Jsp2StatementTest is TestBase {
     function testJsp2MatchesRustStatement() public view {
         (bytes memory expected, bytes memory env, bytes32 vk, bytes32 root) = fixture();
         (bool ok, bytes memory got) = FRONT.staticcall(abi.encodeWithSelector(SELECTOR, vk, root, env));
-        assertTrue(ok && got.length == 509 && keccak256(got) == keccak256(expected));
+        assertTrue(ok && got.length == 528 && keccak256(got) == keccak256(expected));
     }
 
     function rejects(bytes32 key, bytes32 digest, bytes memory envelope) internal view {
