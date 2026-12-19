@@ -19,6 +19,8 @@ many listed challenges map into any list of `B` residues (`hfib`, `F * B.length`
   mapped by `φ` before the round polynomial is evaluated.
 * `sumcheck_flip_boundM`: the count, from `Dsig.Piop.Twist.sumcheck_round_agree_le` over an
   enumeration `enumQ` of `Q`.
+* `zeroRedM`, `zeroRedM_sound`: a table claimed to vanish becomes a claim on its extension at the
+  mapped challenges (`Dsig.Spine.IntMulSound.zeroRed`), `F` flips a coordinate.
 * `scRedM`, `scRedM_sound`: the sum-check of a sum of products of tables over `Q`
   (`Dsig.Spine.IntMulSound.scRed` with mapped challenges) as a counted reduction over the drawn
   challenges, `F * D i` flips per round, so `Dsig.Spine.IntMulSound.Red.comp` chains it with the
@@ -220,6 +222,53 @@ theorem scRedM_sound {X : Type} (enumQ : List Q) (henum : enumQ.Nodup) (hall : �
           simpa only [Nat.zero_add, Nat.add_zero, List.length_map] using this))
         _ xc.2 pref hlen (by simpa only [scLiveM] using hdead)
 
+/-! ## A vanishing table, at mapped challenges -/
+
+/-- The state of `zeroRed` after the drawn challenges `pref`, read through `φ`. -/
+def zeroLiveM (φ : C → Q) (v : Nat → Q) (n : Nat) (pref : List C) : Bool := zeroLive v n (pref.map φ)
+
+/-- `Dsig.Spine.IntMulSound.zeroRed` with the challenges read through `φ`. -/
+def zeroRedM {X : Type} (φ : C → Q) (n : Nat) (tab : X → Nat → Q) (ok : X → Bool) : Red C X (X × List C) where
+  N := n
+  deg := fun _ => 1
+  run _ x rs := some (x, rs)
+  live _ x pref := ok x && zeroLiveM φ (tab x) n pref
+
+/-- **A table claimed to vanish, at mapped challenges**: `F` flips a coordinate (its `deg` scaled by
+`F`), for drawn challenges of which at most `F * B.length` map into any list `B`. -/
+theorem zeroRedM_sound {X : Type} (enumQ : List Q) (henum : enumQ.Nodup) (hall : ∀ x : Q, x ∈ enumQ)
+    (φ : C → Q) (F : Nat)
+    (hfib : ∀ S : List C, S.Nodup → ∀ B : List Q, (S.filter (fun r => B.contains (φ r))).length ≤ F * B.length)
+    (n : Nat) (tab : X → Nat → Q) (ok : X → Bool) :
+    ({ zeroRedM φ n tab ok with deg := fun _ => F * 1 } : Red C X (X × List C)).Sound
+      (fun x => ok x && allZero (tab x) n)
+      (fun o => ok o.1 && decide (o.2.length = n) && decide (mle (tab o.1) (o.2.map φ) = zero)) where
+  start _ x hl := by
+    simp only [zeroRedM, zeroLiveM, zeroLive, List.map_nil, List.length_nil, Nat.sub_zero] at hl
+    exact hl
+  finish _ x rs hlen hacc := by
+    simp only [Red.accepts, zeroRedM, Bool.and_eq_true] at hacc
+    simp only [zeroRedM, zeroLiveM, zeroLive, Bool.and_eq_true]
+    refine ⟨hacc.1.1, ?_⟩
+    rw [List.length_map, show n - rs.length = 0 by simp only [zeroRedM] at hlen; omega]
+    simp only [allZero, Nat.pow_zero, List.range_one, List.all_cons, List.all_nil, Bool.and_true]
+    exact hacc.2
+  flip S hS _ x pref hlen hdead := by
+    simp only [zeroRedM] at hlen hdead ⊢
+    cases hok : ok x with
+    | false => simp only [Bool.false_and]; exact filter_false_length S _
+    | true =>
+      simp only [hok, Bool.true_and, zeroLiveM] at hdead ⊢
+      -- The residues that keep the table vanishing: at most one.
+      let B := enumQ.filter fun s => zeroLive (tab x) n (pref.map φ ++ [s])
+      have hB : B.length ≤ 1 :=
+        zero_flip_bound enumQ henum (tab x) n (pref.map φ) (by rw [List.length_map]; exact hlen) hdead
+      refine Nat.le_trans (length_filter_mono' S _ (fun r => B.contains (φ r)) (fun r _ hr => ?_))
+        (Nat.le_trans (hfib S hS B) (Nat.mul_le_mul_left F hB))
+      rw [List.map_append, List.map_cons, List.map_nil] at hr
+      exact List.contains_iff_mem.mpr (List.mem_filter.mpr ⟨hall _, hr⟩)
+
 end Dsig.Spine.MappedSumcheck
 
 #assert_std_axioms Dsig.Spine.MappedSumcheck.sumcheck_flip_boundM Dsig.Spine.MappedSumcheck.scRedM_sound
+  Dsig.Spine.MappedSumcheck.zeroRedM_sound
