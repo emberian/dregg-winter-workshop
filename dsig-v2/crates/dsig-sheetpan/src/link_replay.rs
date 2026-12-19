@@ -308,16 +308,26 @@ mod tests {
     use dsig_field::rng::XofRng;
     use dsig_slab::{Bits, CoProver, CoVerifier, LinkHost, LinkPort, LinkTarget, TargetPart};
 
-    /// A child table of the cycle's non-tree shape with `2^13` tuples and
-    /// `2^7` reads of them, and its lookup.
-    fn child(seed: u8) -> (Layout, PointerLinkCo, Vec<u64>) {
-        let layout = Layout::new(&[("aux", 26), ("tree", 25), ("tuples", 22), ("reads", 16), ("ptrs", 13)]).unwrap();
+    /// A child table of a cycle shape with `2^entry` tuples and `2^lanes`
+    /// reads of them, and its lookup: `(13, 7)` in a chain's 27-variable
+    /// table, `(14, 8)` in a tree's 28-variable one (`standard::cycle_layout`
+    /// widens `tuples`, `reads` and `ptrs` by one).
+    fn child(seed: u8, entry: usize, lanes: usize) -> (Layout, PointerLinkCo, Vec<u64>) {
+        let tree = usize::from(entry == 14);
+        let layout = Layout::new(&[
+            ("aux", 26 + tree),
+            ("tree", 25 + tree),
+            ("tuples", entry + 9),
+            ("reads", lanes + 9),
+            ("ptrs", lanes + 6),
+        ])
+        .unwrap();
         let co = PointerLinkCo::new(
             &layout,
             LinkTarget {
                 parts: vec![TargetPart {
                     seg: layout.id("tuples").unwrap(),
-                    entry_vars: 13,
+                    entry_vars: entry,
                     slot_vars: 9,
                     columns: vec![0, 64, 128, 192, 256],
                 }],
@@ -325,7 +335,7 @@ mod tests {
             },
             vec![LinkHost {
                 seg: layout.id("reads").unwrap(),
-                lane_vars: 7,
+                lane_vars: lanes,
                 stride_vars: 9,
                 ptr_seg: layout.id("ptrs").unwrap(),
                 ports: vec![LinkPort { en_word: 7, addr_word: Some(5), val_words: (0..5).collect() }],
@@ -336,14 +346,14 @@ mod tests {
         let mut words = vec![0u64; layout.words()];
         let mut rng = BinTranscript::new(&[seed]);
         let tuples = layout.word_range(layout.id("tuples").unwrap()).start;
-        for j in 0..1 << 13 {
+        for j in 0..1 << entry {
             for c in 0..5 {
                 words[tuples + 8 * j + c] = rng.draw_word();
             }
         }
         let reads = layout.word_range(layout.id("reads").unwrap()).start;
-        for q in 0..128 {
-            let addr = (rng.draw_word() as usize) & ((1 << 13) - 1);
+        for q in 0..1 << lanes {
+            let addr = (rng.draw_word() as usize) & ((1 << entry) - 1);
             let at = reads + 8 * q;
             for c in 0..5 {
                 words[at + c] = words[tuples + 8 * addr + c];
@@ -402,8 +412,16 @@ mod tests {
 
     #[test]
     fn replay_matches_the_native_verifier() {
-        let (child, co, cw) = child(7);
+        let (child, co, cw) = child(7, 13, 7);
         check("tuple_link_13_7", &child, &co, &cw);
+    }
+
+    /// The lookup of a tree key: two openings' codewords in one arena.
+    #[test]
+    fn tree_replay_matches_the_native_verifier() {
+        let (child, co, cw) = child(9, 14, 8);
+        assert_eq!(child.bit_vars(), 28);
+        check("tuple_link_14_8", &child, &co, &cw);
     }
 
     /// The recursive step's canopy lookup on its own layout: `2^18` arena
