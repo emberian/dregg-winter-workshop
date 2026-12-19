@@ -270,7 +270,10 @@ def _root_.Dsig.Verifier.WiringSpec.Wiring.touches (W : Wiring) (blk : Nat × Na
   (W.stridedCopies.any (fun s => meetsProgression blk s.src s.srcStride s.count s.width ||
       meetsProgression blk s.dst s.dstStride s.count s.width) ||
   (W.stridedZeros.any (fun s => meetsProgression blk s.start s.stride s.count s.width) ||
-  W.slices.any (fun s => meetsProgression blk s.start (s.strideWords * 64) s.values.length 64))))))))
+  (W.slices.any (fun s => meetsProgression blk s.start (s.strideWords * 64) s.values.length 64) ||
+  W.families.any (fun f => (List.range f.ports.length).any fun p =>
+    meetsProgression blk (f.src 0 p) (f.stride p * 2 ^ f.gs) f.n f.w ||
+      meetsProgression blk (f.dst 0 p) (2 ^ (f.pq + f.gd)) f.n f.w)))))))))
 
 /-- The touched blocks of the cover, in cover order. -/
 def _root_.Dsig.Verifier.WiringSpec.Wiring.blocks (W : Wiring) (L : Layout) : List (Nat × Nat) :=
@@ -418,14 +421,45 @@ theorem touches_of_run (W : Wiring) (hsl : ∀ s ∈ W.slices, s.start % 64 = 0)
       simp only [List.mem_map, List.mem_range] at hu
       obtain ⟨k, hk, rfl⟩ := hu
       simp only [constRun] at hb hx
-      refine Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr
-        ⟨s, List.mem_of_getElem? hs, ?_⟩)))))))
+      refine Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl
+        ⟨s, List.mem_of_getElem? hs, ?_⟩))))))))
       have h64 : s.start / 64 * 64 = s.start := by
         have := hsl s (List.mem_of_getElem? hs); omega
       rw [h64] at hx
       rcases hx with hx | ⟨d, hd, _⟩
       · exact meetsProgression_of_mem hk hb (by omega) (by omega)
       · cases hd
+  | family i =>
+    simp only [Wiring.runs] at hu
+    cases hs : W.families[i]? with
+    | none => rw [hs] at hu; simp at hu
+    | some f =>
+      rw [hs] at hu
+      simp only [List.mem_map, List.mem_range] at hu
+      obtain ⟨k, hk, rfl⟩ := hu
+      unfold Fam.recRun at hb hx
+      by_cases hp : k % 2 ^ f.pv < f.ports.length
+      · rw [ite_eq_left_of' hp] at hb hx
+        simp only [copyRun] at hb hx
+        have hpos : 0 < 2 ^ f.pv := Nat.two_pow_pos _
+        have hi : k / 2 ^ f.pv < f.n := by rw [Nat.div_lt_iff_lt_mul hpos, Nat.mul_comm]; exact hk
+        generalize k / 2 ^ f.pv = i' at hi hx
+        generalize k % 2 ^ f.pv = p at hp hx
+        refine Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr
+          ⟨f, List.mem_of_getElem? hs, ?_⟩))))))))
+        refine ⟨p, List.mem_range.mpr hp, ?_⟩
+        have es : f.src 0 p + i' * (f.stride p * 2 ^ f.gs) = f.src i' p := by
+          simp only [Fam.src, Nat.zero_mul, Nat.add_zero, Nat.add_mul, Nat.mul_assoc]
+        have ed : f.dst 0 p + i' * 2 ^ (f.pq + f.gd) = f.dst i' p := by
+          simp only [Fam.dst, Nat.pow_add, Nat.zero_mul, Nat.add_zero, Nat.add_mul, Nat.mul_assoc]; omega
+        rcases hx with hx | ⟨d, hd, hx⟩
+        · simp [meetsProgression_of_mem (blk := blk) (start := f.src 0 p) (stride := f.stride p * 2 ^ f.gs) hi hb
+            (by omega) (by omega)]
+        · cases hd
+          simp [meetsProgression_of_mem (blk := blk) (start := f.dst 0 p) (stride := 2 ^ (f.pq + f.gd)) hi hb
+            (by omega) (by omega)]
+      · rw [ite_eq_right_of_not' hp] at hb
+        simp only [noRun] at hb; omega
 
 /-! ## Where the weight lives -/
 

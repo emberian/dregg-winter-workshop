@@ -122,7 +122,7 @@ use crate::keccak_in_place::{KeccakInPlaceCo, KeccakInPlaceError, KeccakInPlaceP
 use dsig_keccak_gkr::Variant;
 use crate::layout::{Axis, Layout, LayoutError, SegId};
 use crate::pointer_link::{LinkHost, LinkPort, LinkTarget, PointerLinkCo, PointerLinkError, PointerLinkProof, TargetPart};
-use crate::wiring::{Wiring, WiringError, WiringProof};
+use crate::wiring::{CopyFamily, Wiring, WiringError, WiringProof};
 use crate::word_ops::{
     MaskCode, ShiftOp, UniformWordBlock, WordAndCo, WordAndProof, WordBlockRef, WordLin, WordOpsError, WordSystem,
 };
@@ -370,16 +370,46 @@ impl ShoutTable {
     }
 }
 
+/// The fewest instances of an arx family (inside one part of its coprocessor) whose ports are
+/// wired as [`CopyFamily`] descriptors, which the wiring receiver sums in closed form; a smaller
+/// family is one copy record per instance and port piece, summed in stretches. Counted on slot
+/// 482,658,308's bank step (`tests/wiring_census.rs`, base): with descriptors from four instances
+/// the receiver's products per evaluation fall from 4.05 M to 1.11 M and its record visits from
+/// 6.20 M to 1.06 M.
+const ARX_FAMILY_MIN: usize = 4;
+
+/// The port copies of `n` instances of one family, each piece of every port given by its ends
+/// `[src, src_step, dst, dst_step, len]` (instance `k` copies `len` bits from `src + k src_step`
+/// to `dst + k dst_step`), as [`CopyFamily`] descriptors: each piece in units of 32 bits (up to 32 bits a piece) or 64
+/// on either side, its slot side stepping by a power of two of units, consecutive pieces in one
+/// descriptor while they land in consecutive slot units. `None` when a piece is not of that shape
+/// (the caller wires the family copy by copy).
+fn port_families(n: usize, ends: &[[usize; 5]]) -> Option<Vec<CopyFamily>> {
+    // The unit a run of `len` bits fills: 32 bits up to 32, else 64; both sides of a slot's ports
+    // then count in the slot's units, so consecutive ports are consecutive units.
+    let unit = |pos: usize, len: usize| {
+        let g = if len <= 32 { 5 } else { 6 };
+        (pos & ((1 << g) - 1) == 0 && len <= 1 << g).then_some(g)
+    };
+    let mut out: Vec<CopyFamily> = Vec::new();
+    for &[src, src_step, dst, dst_step, len] in ends {
+        let (gs, gd) = (unit(src, len)?, unit(dst, len)?);
+        let dst_step = if n > 1 { dst_step } else { 1 << gd };
+        if src_step & ((1 << gs) - 1) != 0 || !dst_step.is_power_of_two() || dst_step < 1 << gd {
+            return None;
+        }
+        let pq = (dst_step >> gd).trailing_zeros() as usize;
+        let (port, du) = ((src >> gs, src_step >> gs), dst >> gd);
+        match out.last_mut() {
+            Some(f) if (f.w, f.gs, f.gd, f.pq) == (len, gs, gd, pq) && f.d0 + f.ports.len() == du => f.ports.push(port),
+            _ => out.push(CopyFamily { n, w: len, gs, gd, ports: vec![port], d0: du, pq }),
+        }
+    }
+    Some(out)
+}
+
 /// One arx call block (Lean `Dsig.Compiler.SlabArx.ArxBlock`): a program and, per instance, the
 /// witness words of its inputs and of its outputs.
-/// Instances of an arx family (inside one part of its coprocessor) from which its ports are wired
-/// as strided runs. Each strided run is its own block of the wiring's constraint index, which
-/// the verifier evaluates at every touched segment: measured on the bank step (6,041 BLAKE3
-/// instances in 995 families of at most 32, 44 ports each, one persvati core), strided runs for
-/// every family cost the verifier 338 ms and the wiring prover 472 ms, against 119 ms and 183 ms
-/// with one copy per instance and port: about 6.6 us per strided run against 0.26 us per copy,
-/// so a run pays from about 25 instances for the verifier and later for the prover.
-const ARX_STRIDED_FAMILY: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SlabArxBlock {
@@ -446,7 +476,7 @@ fn lower_arx<'c, E: MulField>(
 ) -> Result<Vec<ArxCo<'c>>, SlabCircuitError> {
     let groups = arx_groups(circuits);
     let mut arx_cos = Vec::with_capacity(groups.len());
-    let (mut copies, mut strided) = (0usize, 0usize);
+    let (mut copies, mut families) = (0usize, 0usize);
     for (g, group) in groups.iter().enumerate() {
         let co = ArxCo::in_layout(group.program, layout, &format!("{prefix}arx_{g}"), group.capacity())
             .map_err(SlabCircuitError::Arx)?;
@@ -458,10 +488,10 @@ fn lower_arx<'c, E: MulField>(
             // Every port of every instance equals its values in the slot: an `arx` port's low
             // `width` bits are one slot word; an `arx2` port's two halves are two slot words, one
             // 64-bit run when the two are adjacent in the slot (they are in a split slot, whose
-            // ports are committed in order). A long family's instances inside one part of the
-            // coprocessor are one strided run per run of a port (the witness words step by the
-            // port's stride and the slot words by the instance's slot), which the wiring verifier
-            // evaluates in closed form; a shorter family is one copy per instance and run.
+            // ports are committed in order). A family's instances inside one part of the
+            // coprocessor are [`CopyFamily`] descriptors (the witness words step by each port's
+            // stride and the slot words by the instance's slot), which the wiring receiver sums in
+            // closed form; a family of fewer than ARX_FAMILY_MIN is one copy per instance and run.
             let pieces = port_pieces(b, &co, layout);
             for (count, ports) in &b.families {
                 for part in &co.parts {
@@ -469,40 +499,36 @@ fn lower_arx<'c, E: MulField>(
                     if lo >= hi {
                         continue;
                     }
-                    if hi - lo < ARX_STRIDED_FAMILY {
-                        // Inside one part both ends of a run step with the instance, as the
-                        // strided runs below use: the port's words by its stride, the slot's by
-                        // its sub-slot. Each run's ends are found once and stepped.
-                        let co = &co;
-                        let ends: Vec<[usize; 5]> = ports
-                            .iter()
-                            .zip(&pieces)
-                            .flat_map(|(&(off, stride), runs)| {
-                                runs.iter().map(move |&(bit, slot, len)| {
-                                    let src = word_co.bit_position(layout, off + (lo - first) * stride, bit);
-                                    let dst = co.word_position(layout, lo, slot, 0);
-                                    let dst_step = if hi - lo > 1 { co.word_position(layout, lo + 1, slot, 0) - dst } else { 0 };
-                                    [src, stride << 6, dst, dst_step, len]
-                                })
+                    // Inside one part both ends of a run step with the instance: the port's
+                    // words by its stride, the slot's by its sub-slot. Each run's ends are found
+                    // once; a family of at least ARX_FAMILY_MIN instances is wired as descriptors,
+                    // a smaller one copy by copy.
+                    let co = &co;
+                    let ends: Vec<[usize; 5]> = ports
+                        .iter()
+                        .zip(&pieces)
+                        .flat_map(|(&(off, stride), runs)| {
+                            runs.iter().map(move |&(bit, slot, len)| {
+                                let src = word_co.bit_position(layout, off + (lo - first) * stride, bit);
+                                let dst = co.word_position(layout, lo, slot, 0);
+                                let dst_step = if hi - lo > 1 { co.word_position(layout, lo + 1, slot, 0) - dst } else { 0 };
+                                [src, stride << 6, dst, dst_step, len]
                             })
-                            .collect();
-                        for k in 0..hi - lo {
-                            for &[src, src_step, dst, dst_step, len] in &ends {
-                                wiring.equal_run(src + k * src_step, dst + k * dst_step, len);
-                            }
-                        }
-                        copies += (hi - lo) * ends.len();
+                        })
+                        .collect();
+                    if hi - lo >= ARX_FAMILY_MIN
+                        && let Some(fams) = port_families(hi - lo, &ends)
+                    {
+                        families += fams.len();
+                        wiring.families.extend(fams);
                         continue;
                     }
-                    for (&(off, stride), runs) in ports.iter().zip(&pieces) {
-                        for &(bit, slot, len) in runs {
-                            let src = word_co.bit_position(layout, off + (lo - first) * stride, bit);
-                            let dst = co.word_position(layout, lo, slot, 0);
-                            let dst_stride = co.word_position(layout, lo + 1, slot, 0) - dst;
-                            wiring.equal_strided(src, stride << 6, dst, dst_stride, hi - lo, len);
-                            strided += 1;
+                    for k in 0..hi - lo {
+                        for &[src, src_step, dst, dst_step, len] in &ends {
+                            wiring.equal_run(src + k * src_step, dst + k * dst_step, len);
                         }
                     }
+                    copies += (hi - lo) * ends.len();
                 }
                 first += count;
             }
@@ -510,8 +536,8 @@ fn lower_arx<'c, E: MulField>(
         arx_cos.push(co);
     }
     if crate::slab::trace_enabled() {
-        let families: usize = groups.iter().flat_map(|g| &g.blocks).map(|&(c, k)| circuits[c].arx[k].families.len()).sum();
-        eprintln!("[slab] arx wiring: {} groups, {families} families, {copies} port copies, {strided} strided runs", groups.len());
+        let written: usize = groups.iter().flat_map(|g| &g.blocks).map(|&(c, k)| circuits[c].arx[k].families.len()).sum();
+        eprintln!("[slab] arx wiring: {} groups, {written} families, {copies} port copies, {families} copy families", groups.len());
     }
     Ok(arx_cos)
 }

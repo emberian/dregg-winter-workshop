@@ -4,13 +4,14 @@ import Dsig.Verifier.WiringSums
 /-! # `Dsig.Verifier.WiringSpec`: the wiring weight of a slab key as its expanded constraint list
 
 `dsig_slab::wiring::Wiring` (`dsig-v2/crates/dsig-slab/src/wiring.rs`) keeps a key's copy and
-constant constraints in nine compact lists, and its verifier never expands them: it places each
-list (each strided descriptor, each word slice) as an aligned block of a constraint index space
+constant constraints in nine compact lists and in port-copy families (`Fam`), and its verifier never
+expands them: it places each list (each strided descriptor, each word slice, each family) as an
+aligned block of a constraint index space
 (`place_compact_blocks`), draws `r` over that space, and evaluates the weight `W~(ρ)` and the
 target block by block (`eval_weight_at_rho`, `target`). `Dsig.Spine.Wiring` states the weighting
 and its soundness for a flat list of bit constraints. This module connects the two.
 
-* `Wiring`: `bitVars` and the nine lists; `Wiring.ok`, what `validate_bounds` and the placement
+* `Wiring`: `bitVars`, the nine lists and the families; `Wiring.ok`, what `validate_bounds` and the placement
   require; `Wiring.Holds`, what the lists say of a table of bits (as `Wiring::holds`).
 * `Wiring.place`: the blocks and the variables `μ` of the index space, as `weights_in` makes them.
   In the compact mode it is `place_compact_blocks`: one item per non-empty list and per strided
@@ -87,6 +88,39 @@ structure WordSlice where
   values : List Nat
   deriving DecidableEq, Repr
 
+/-- `wiring::CopyFamily`: one template group's port copies. For instance `i < n` and port
+`p < |ports|`, the `w` bits from `src i p = (off_p + i · stride_p) · 2^gs` equal the `w` bits from
+`dst i p = (d0 + i · 2^pq + p) · 2^gd`: a coprocessor's ports read off its witness words at
+`ports[p] = (off_p, stride_p)` (units of `2^gs` bits) and placed at consecutive units of its
+instances' slots (`2^pq` units of `2^gd` bits a slot). Its constraints are numbered by
+`(instance, port)`: port `p` of instance `i` is record `p + 2^pv · i` of the family's block
+(`pv = ceil_log2 |ports|`), its bits the record's six low index variables. -/
+structure Fam where
+  /-- Instances. -/
+  n : Nat
+  /-- Bits a port copies. -/
+  w : Nat
+  /-- The witness side's unit, `2^gs` bits. -/
+  gs : Nat
+  /-- The slot side's unit, `2^gd` bits. -/
+  gd : Nat
+  /-- Per port `(off, stride)`: instance `i` reads witness unit `off + i·stride`. -/
+  ports : List (Nat × Nat)
+  /-- Instance `0`'s port `0` slot unit. -/
+  d0 : Nat
+  /-- An instance's slot is `2^pq` slot units. -/
+  pq : Nat
+  deriving DecidableEq, Repr
+
+def Fam.off (f : Fam) (p : Nat) : Nat := (f.ports.getD p (0, 0)).1
+def Fam.stride (f : Fam) (p : Nat) : Nat := (f.ports.getD p (0, 0)).2
+
+/-- The bit position instance `i`'s port `p` copies from. -/
+def Fam.src (f : Fam) (i p : Nat) : Nat := (f.off p + i * f.stride p) * 2 ^ f.gs
+
+/-- The bit position it copies to. -/
+def Fam.dst (f : Fam) (i p : Nat) : Nat := (f.d0 + i * 2 ^ f.pq + p) * 2 ^ f.gd
+
 /-- `wiring::Wiring` and the one layout fact its verifier reads, `bitVars`
 (`Layout::bit_vars`, the table has `2 ^ bitVars` bits). Constants are `Nat`s read bit by bit
 with `Nat.testBit`; `subwordFixed` values are kept unmasked, as the Rust keeps them. -/
@@ -105,6 +139,7 @@ structure Wiring where
   stridedCopies : List StridedCopy := []
   stridedZeros : List StridedZero := []
   slices : List WordSlice := []
+  families : List Fam := []
   deriving DecidableEq, Repr
 
 /-- `ceil_log2(n) = n.max(1).next_power_of_two().trailing_zeros()`. -/
@@ -120,6 +155,12 @@ theorem le_pow_ceilLog2 (n : Nat) : n ≤ 2 ^ ceilLog2 n := by
 #guard (List.range 130).all fun n => n ≤ 2 ^ ceilLog2 n && (n ≤ 1 || 2 ^ (ceilLog2 n - 1) < n)
 #guard [0, 1, 2, 3, 64, 65].map ceilLog2 == [0, 0, 1, 2, 6, 7]
 
+/-- `CopyFamily::port_vars`: the record index's port variables. -/
+def Fam.pv (f : Fam) : Nat := ceilLog2 f.ports.length
+
+/-- The record index's instance variables. -/
+def Fam.iv (f : Fam) : Nat := ceilLog2 f.n
+
 /-- What the lists say of a table of bits `m`, as `Wiring::holds` reads them (its bounds checks
 are `Wiring.ok`). A word `w` is bits `64 w .. 64 w + 63`, least significant first. -/
 def Wiring.Holds (W : Wiring) (m : Nat → Bool) : Prop :=
@@ -134,7 +175,9 @@ def Wiring.Holds (W : Wiring) (m : Nat → Bool) : Prop :=
   (∀ s ∈ W.stridedZeros, ∀ k, k < s.count → ∀ b, b < s.width →
     m (s.start + k * s.stride + b) = false) ∧
   (∀ s ∈ W.slices, ∀ k, k < s.values.length → ∀ b, b < 64 →
-    m ((s.start / 64 + k * s.strideWords) * 64 + b) = (s.values.getD k 0).testBit b)
+    m ((s.start / 64 + k * s.strideWords) * 64 + b) = (s.values.getD k 0).testBit b) ∧
+  (∀ f ∈ W.families, ∀ i, i < f.n → ∀ p, p < f.ports.length → ∀ b, b < f.w →
+    m (f.src i p + b) = m (f.dst i p + b))
 
 /-! ## The constraint index space -/
 
@@ -151,6 +194,7 @@ inductive Kind where
   | stridedCopy (i : Nat)
   | stridedZero (i : Nat)
   | slice (i : Nat)
+  | family (i : Nat)
   deriving DecidableEq, Repr
 
 /-- The kinds whose instances are single bits (no bit variables). -/
@@ -180,7 +224,7 @@ def Placed.vars (P : Placed) : Nat := P.bVars + P.kVars
 /-- `Wiring::is_legacy_flat`. -/
 def Wiring.legacyFlat (W : Wiring) : Bool :=
   W.wordCopies.isEmpty && W.fixedWords.isEmpty && W.subwordCopies.isEmpty && W.subwordFixed.isEmpty
-    && W.stridedCopies.isEmpty && W.stridedZeros.isEmpty && W.slices.isEmpty
+    && W.stridedCopies.isEmpty && W.stridedZeros.isEmpty && W.slices.isEmpty && W.families.isEmpty
 
 /-- One item if the list is non-empty. -/
 def opt (empty : Bool) (it : Item) : List Item := if empty then [] else [it]
@@ -203,8 +247,10 @@ def Wiring.items (W : Wiring) : List Item :=
       some ⟨.stridedCopy i, ceilLog2 s.width, ceilLog2 s.count⟩ else none) ++
   (pick W.stridedZeros (fun i s => if 0 < s.count ∧ 0 < s.width then
       some ⟨.stridedZero i, ceilLog2 s.width, ceilLog2 s.count⟩ else none) ++
-  pick W.slices (fun i s => if s.values ≠ [] then
-      some ⟨.slice i, 6, ceilLog2 s.values.length⟩ else none))))))))
+  (pick W.slices (fun i s => if s.values ≠ [] then
+      some ⟨.slice i, 6, ceilLog2 s.values.length⟩ else none) ++
+  pick W.families (fun i f => if 0 < f.n ∧ f.ports ≠ [] ∧ 0 < f.w then
+      some ⟨.family i, 6, f.pv + f.iv⟩ else none)))))))))
 
 /-- The blocks in placement order: in the compact mode the items sorted by variables
 descending (`List.mergeSort` is stable, so ties stay in `BlockKind` order, as the Rust's
@@ -253,6 +299,9 @@ def Wiring.ok (W : Wiring) : Prop :=
   (∀ s ∈ W.slices, s.start % 64 = 0 ∧
     (s.values = [] ∨ (s.values.length - 1) * s.strideWords + s.start / 64 < 2 ^ (W.bitVars - 6)) ∧
     ∀ v ∈ s.values, v < 2 ^ 64) ∧
+  (∀ f ∈ W.families, 0 < f.n ∧ f.ports ≠ [] ∧ 1 ≤ f.w ∧ f.w ≤ 64 ∧ f.gs < 64 ∧ f.gd < 64 ∧
+    f.pq < 64 ∧ (∀ p, p < f.ports.length → f.src (f.n - 1) p + f.w ≤ 2 ^ W.bitVars) ∧
+    f.dst (f.n - 1) (f.ports.length - 1) + f.w ≤ 2 ^ W.bitVars) ∧
   (W.legacyFlat = true ∨ ((∀ it ∈ W.plan, it.vars ≤ 62) ∧ sizeSum W.plan ≤ 2 ^ 63))
 
 instance (W : Wiring) : Decidable W.ok := by unfold Wiring.ok; infer_instance
@@ -269,6 +318,16 @@ structure Run where
 
 def copyRun (p q w : Nat) : Run := ⟨p, some q, w, 0⟩
 def constRun (p v w : Nat) : Run := ⟨p, none, w, v⟩
+
+/-- A record that holds no constraint. -/
+def noRun : Run := ⟨0, some 0, 0, 0⟩
+
+/-- Record `k` of a family's block: port `k mod 2^pv` of instance `k / 2^pv`, or nothing for a
+port past the family's (`CopyFamily::records`). -/
+def Fam.recRun (f : Fam) (k : Nat) : Run :=
+  if k % 2 ^ f.pv < f.ports.length then
+    copyRun (f.src (k / 2 ^ f.pv) (k % 2 ^ f.pv)) (f.dst (k / 2 ^ f.pv) (k % 2 ^ f.pv)) f.w
+  else noRun
 
 /-- The instances of each kind, in instance order: instance `k` of a block is entry `k` of its
 list (of `equal ++ fixed` for `flat`), or the `k`-th run of a strided descriptor or slice. -/
@@ -291,6 +350,9 @@ def Wiring.runs (W : Wiring) : Kind → List Run
   | .slice i => match W.slices[i]? with
     | some s => (List.range s.values.length).map fun k =>
         constRun (s.start / 64 * 64 + k * (s.strideWords * 64)) (s.values.getD k 0) 64
+    | none => []
+  | .family i => match W.families[i]? with
+    | some f => (List.range (2 ^ f.pv * f.n)).map f.recRun
     | none => []
 
 section Expansion
@@ -384,6 +446,10 @@ def Wiring.contrib (W : Wiring) (K : Kind) (rk rb ρ : List F) : F :=
   | .slice i => match W.slices[i]? with
     | some s => stridedSide rk rb ρ (s.start / 64 * 64) (s.strideWords * 64) s.values.length 64
     | none => zero
+  | .family i => match W.families[i]? with
+    | some f => sumTo (fun i => sumTo (fun p => mul (eqVec rk (p + 2 ^ f.pv * i))
+        (add (runSum rb ρ (f.src i p) f.w) (runSum rb ρ (f.dst i p) f.w))) f.ports.length) f.n
+    | none => zero
 
 /-- `W~(ρ)` as `eval_weight_at_rho` computes it: per placed block, `hiScale` times the block's
 sum. -/
@@ -416,6 +482,18 @@ end Sums
 section SumLemmas
 
 variable {F : Type} [LawfulCommRing F]
+
+theorem ite_eq_right_of_not' {α : Type} {p : Prop} [Decidable p] {a b : α} (h : ¬p) :
+    (if p then a else b) = b := by simp [h]
+
+theorem ite_eq_left_of' {α : Type} {p : Prop} [Decidable p] {a b : α} (h : p) :
+    (if p then a else b) = a := by simp [h]
+
+/-- Terms from `m` to `N ≥ m` that vanish do not contribute. -/
+theorem sumTo_le_ext (g : Nat → F) (m N : Nat) (h : m ≤ N) (hz : ∀ k, m ≤ k → k < N → g k = zero) :
+    sumTo g N = sumTo g m := by
+  obtain ⟨e, rfl⟩ := Nat.exists_eq_add_of_le h
+  rw [sumTo_add_len, sumTo_eq_zero _ (fun l hl => hz _ (Nat.le_add_right _ _) (by omega)), add_zero]
 
 theorem sumList_map_congr {α : Type} (l : List α) (f g : α → F) (h : ∀ a ∈ l, f a = g a) :
     sumList (l.map f) = sumList (l.map g) := by
@@ -739,16 +817,19 @@ theorem forall_mem_items (W : Wiring) (p : Item → Prop) :
       (∀ i s, W.stridedZeros[i]? = some s → 0 < s.count ∧ 0 < s.width →
         p ⟨.stridedZero i, ceilLog2 s.width, ceilLog2 s.count⟩) ∧
       (∀ i s, W.slices[i]? = some s → s.values ≠ [] →
-        p ⟨.slice i, 6, ceilLog2 s.values.length⟩) := by
+        p ⟨.slice i, 6, ceilLog2 s.values.length⟩) ∧
+      (∀ i f, W.families[i]? = some f → 0 < f.n ∧ f.ports ≠ [] ∧ 0 < f.w →
+        p ⟨.family i, 6, f.pv + f.iv⟩) := by
   simp only [Wiring.items, List.forall_mem_append, forall_mem_opt]
-  rw [forall_mem_pick W.stridedCopies, forall_mem_pick W.stridedZeros, forall_mem_pick W.slices]
+  rw [forall_mem_pick W.stridedCopies, forall_mem_pick W.stridedZeros, forall_mem_pick W.slices,
+    forall_mem_pick W.families]
 
 theorem items_fits (W : Wiring) (hok : W.ok) : ∀ it ∈ W.items, W.Fits it := by
-  obtain ⟨_, _, _, _, _, hsc, hsf, -, -, -, -⟩ := hok
+  obtain ⟨_, _, _, _, _, hsc, hsf, -, -, -, hfm, -⟩ := hok
   rw [forall_mem_items]
   have h64 : (64 : Nat) ≤ 2 ^ 6 := by decide
   refine ⟨fun _ => ?_, fun _ => ?_, fun _ => ?_, fun _ => ?_, fun _ => ?_, fun _ => ?_,
-    fun i s hs _ => ?_, fun i s hs _ => ?_, fun i s hs _ => ?_⟩
+    fun i s hs _ => ?_, fun i s hs _ => ?_, fun i s hs _ => ?_, fun i f hf _ => ?_⟩
   · refine ⟨?_, ?_, fun _ => rfl⟩
     · simp only [Wiring.runs, List.length_map]; exact le_pow_ceilLog2 _
     · intro u hu; simp only [Wiring.runs, List.mem_map] at hu
@@ -786,6 +867,17 @@ theorem items_fits (W : Wiring) (hok : W.ok) : ∀ it ∈ W.items, W.Fits it := 
     · simp only [Wiring.runs, hs, List.length_map, List.length_range]; exact le_pow_ceilLog2 _
     · intro u hu; simp only [Wiring.runs, hs, List.mem_map] at hu
       obtain ⟨k, _, rfl⟩ := hu; exact h64
+  · refine ⟨?_, ?_, fun h => nomatch h⟩
+    · simp only [Wiring.runs, hf, List.length_map, List.length_range]
+      rw [Nat.pow_add]
+      exact Nat.mul_le_mul_left _ (le_pow_ceilLog2 _)
+    · intro u hu; simp only [Wiring.runs, hf, List.mem_map] at hu
+      obtain ⟨k, _, rfl⟩ := hu
+      have hw := (hfm f (List.mem_of_getElem? hf)).2.2.2.1
+      unfold Fam.recRun
+      split
+      · exact Nat.le_trans hw h64
+      · exact Nat.zero_le _
 
 /-- The plan is sorted by variables descending, takes at most `2 ^ μ` indices, and every item
 fits. -/
@@ -881,7 +973,7 @@ theorem constraints_inBounds (W : Wiring) (hok : W.ok) :
   -- every run of every kind lies in the table
   have hruns : ∀ K, ∀ u ∈ W.runs K, ∀ b, b < u.width →
       u.pos + b < 2 ^ W.bitVars ∧ ∀ d, u.dst = some d → d + b < 2 ^ W.bitVars := by
-    obtain ⟨h6, heq, hfx, hwc, hfw, hsc, hsf, hstc, hstz, hsl, -⟩ := hok
+    obtain ⟨h6, heq, hfx, hwc, hfw, hsc, hsf, hstc, hstz, hsl, hfm, -⟩ := hok
     have hwords : 2 ^ W.bitVars = 2 ^ (W.bitVars - 6) * 64 := by
       rw [show (64 : Nat) = 2 ^ 6 from rfl, ← Nat.pow_add, Nat.sub_add_cancel h6]
     intro K u hu b hb
@@ -981,6 +1073,34 @@ theorem constraints_inBounds (W : Wiring) (hok : W.ok) :
           · exact h
         have h4 : k * (s.strideWords * 64) = k * s.strideWords * 64 := by rw [Nat.mul_assoc]
         exact ⟨by omega, fun d hd => nomatch hd⟩
+    | family i =>
+      simp only [Wiring.runs] at hu
+      cases hs : W.families[i]? with
+      | none => rw [hs] at hu; simp at hu
+      | some f =>
+        rw [hs] at hu
+        simp only [List.mem_map, List.mem_range] at hu
+        obtain ⟨k, hk, rfl⟩ := hu
+        obtain ⟨-, -, -, -, -, -, -, hsrc, hdst⟩ := hfm f (List.mem_of_getElem? hs)
+        unfold Fam.recRun at hb ⊢
+        by_cases hp : k % 2 ^ f.pv < f.ports.length
+        · rw [ite_eq_left_of' hp] at hb ⊢
+          simp only [copyRun] at hb ⊢
+          have hpos : 0 < 2 ^ f.pv := Nat.two_pow_pos _
+          have hi : k / 2 ^ f.pv < f.n := by
+            rw [Nat.div_lt_iff_lt_mul hpos, Nat.mul_comm]; exact hk
+          have hs1 : f.src (k / 2 ^ f.pv) (k % 2 ^ f.pv) ≤ f.src (f.n - 1) (k % 2 ^ f.pv) := by
+            unfold Fam.src
+            exact Nat.mul_le_mul_right _ (Nat.add_le_add_left
+              (Nat.mul_le_mul_right _ (by omega)) _)
+          have hd1 : f.dst (k / 2 ^ f.pv) (k % 2 ^ f.pv) ≤ f.dst (f.n - 1) (f.ports.length - 1) := by
+            unfold Fam.dst
+            exact Nat.mul_le_mul_right _ (Nat.add_le_add (Nat.add_le_add_left
+              (Nat.mul_le_mul_right _ (by omega)) _) (by omega))
+          have := hsrc _ hp
+          exact ⟨by omega, fun d hd => by cases hd; omega⟩
+        · rw [ite_eq_right_of_not' hp] at hb
+          simp only [noRun] at hb; omega
   intro c hc
   unfold Wiring.constraints at hc
   rcases List.mem_append.mp hc with hc | hc
@@ -1096,6 +1216,32 @@ theorem contrib_runs (W : Wiring) (K : Kind) (rk rb ρ : List F)
       dsimp only
       rw [sumIdx_map, sumIdx_range, stridedSide_eq_runs]
       rfl
+  | family i =>
+    simp only [Wiring.contrib, Wiring.runs]
+    cases W.families[i]? with
+    | none => rfl
+    | some f =>
+      dsimp only
+      rw [sumIdx_map, sumIdx_range, sumTo_mul_split]
+      apply sumTo_congr
+      intro i _
+      have hpos : 0 < 2 ^ f.pv := Nat.two_pow_pos _
+      have hP : f.ports.length ≤ 2 ^ f.pv := le_pow_ceilLog2 _
+      rw [sumTo_le_ext _ f.ports.length (2 ^ f.pv) hP (fun k hk hk' => by
+        unfold Fam.recRun
+        rw [Nat.add_mul_mod_self_left, Nat.mod_eq_of_lt hk', ite_eq_right_of_not' (by omega)]
+        show mul _ (add zero zero) = zero
+        rw [add_zero, mul_zero])]
+      apply sumTo_congr
+      intro p hp
+      have hm : (p + 2 ^ f.pv * i) % 2 ^ f.pv = p := by
+        rw [Nat.add_mul_mod_self_left, Nat.mod_eq_of_lt (Nat.lt_of_lt_of_le hp hP)]
+      have hd : (p + 2 ^ f.pv * i) / 2 ^ f.pv = i := by
+        rw [Nat.add_mul_div_left _ _ hpos, Nat.div_eq_of_lt (Nat.lt_of_lt_of_le hp hP),
+          Nat.zero_add]
+      unfold Fam.recRun
+      rw [hm, hd, ite_eq_left_of' hp]
+      rfl
 
 theorem bitsSum_zero (rb : List F) (w : Nat) : bitsSum rb 0 w = zero :=
   sumTo_eq_zero _ fun b _ => by simp [Nat.zero_testBit]
@@ -1168,6 +1314,11 @@ theorem targetContrib_runs (W : Wiring) (K : Kind) (rk rb : List F)
       dsimp only
       rw [sumIdx_map, sumIdx_range, sumIdx_getD s.values 0]
       rfl
+  | family i =>
+    simp only [Wiring.targetContrib, Wiring.runs]
+    cases W.families[i]? with
+    | none => rfl
+    | some f => exact (hcopy _ _ _ (fun a => by unfold Fam.recRun; split <;> simp [copyRun, noRun])).symm
 
 theorem wiringTarget_eq_sumIdx (cs : List (Constraint F)) (r : List F) :
     wiringTarget cs r = sumIdx cs (fun i c => constraintTarget (eqTab r i) c) := by
@@ -1313,7 +1464,7 @@ theorem testBit_ite_zero (c : Bool) : Nat.testBit (if c then 1 else 0) 0 = c := 
 /-- The lists' meaning gives every run's. -/
 theorem holds_runs (W : Wiring) (m : Nat → Bool) (h : W.Holds m) :
     ∀ K, ∀ u ∈ W.runs K, u.HoldsB m := by
-  obtain ⟨heq, hfx, hwc, hfw, hsc, hsf, hstc, hstz, hsl⟩ := h
+  obtain ⟨heq, hfx, hwc, hfw, hsc, hsf, hstc, hstz, hsl, hfm⟩ := h
   intro K u hu b hb
   cases K with
   | flat =>
@@ -1388,6 +1539,23 @@ theorem holds_runs (W : Wiring) (m : Nat → Bool) (h : W.Holds m) :
         rw [Nat.add_mul, Nat.mul_assoc]
       rw [← hpos]
       exact hsl s (List.mem_of_getElem? hs) k hk b hb
+  | family i =>
+    simp only [Wiring.runs] at hu
+    cases hs : W.families[i]? with
+    | none => rw [hs] at hu; simp at hu
+    | some f =>
+      rw [hs] at hu
+      simp only [List.mem_map, List.mem_range] at hu
+      obtain ⟨k, hk, rfl⟩ := hu
+      unfold Fam.recRun at hb ⊢
+      by_cases hp : k % 2 ^ f.pv < f.ports.length
+      · rw [ite_eq_left_of' hp] at hb ⊢
+        have hpos : 0 < 2 ^ f.pv := Nat.two_pow_pos _
+        have hi : k / 2 ^ f.pv < f.n := by
+          rw [Nat.div_lt_iff_lt_mul hpos, Nat.mul_comm]; exact hk
+        exact hfm f (List.mem_of_getElem? hs) _ hi _ hp b hb
+      · rw [ite_eq_right_of_not' hp] at hb
+        simp only [noRun] at hb; omega
 
 theorem isEmpty_false_of_mem {α : Type} {a : α} {l : List α} (h : a ∈ l) : l.isEmpty = false := by
   cases l with
@@ -1402,9 +1570,9 @@ theorem runs_holds (W : Wiring) (m : Nat → Bool)
   by_cases hl : W.legacyFlat = true
   · simp only [hl, ↓reduceIte, List.mem_singleton, forall_eq] at h
     simp only [Wiring.legacyFlat, Bool.and_eq_true, List.isEmpty_iff] at hl
-    obtain ⟨⟨⟨⟨⟨⟨hwc, hfw⟩, hsc⟩, hsf⟩, hstc⟩, hstz⟩, hsl⟩ := hl
+    obtain ⟨⟨⟨⟨⟨⟨⟨hwc, hfw⟩, hsc⟩, hsf⟩, hstc⟩, hstz⟩, hsl⟩, hfm⟩ := hl
     refine ⟨fun e he => ?_, fun e he => ?_, by simp [hwc], by simp [hfw], by simp [hsc],
-      by simp [hsf], by simp [hstc], by simp [hstz], by simp [hsl]⟩
+      by simp [hsf], by simp [hstc], by simp [hstz], by simp [hsl], by simp [hfm]⟩
     · exact h (copyRun e.1 e.2 1)
         (by simp only [Wiring.runs, List.mem_append, List.mem_map]; exact Or.inl ⟨e, he, rfl⟩)
         0 (by simp [copyRun])
@@ -1418,10 +1586,10 @@ theorem runs_holds (W : Wiring) (m : Nat → Bool)
     have h' : ∀ it ∈ W.items, ∀ u ∈ W.runs it.kind, u.HoldsB m := fun it hit =>
       h it ((List.mergeSort_perm _ _).mem_iff.mpr hit)
     rw [forall_mem_items] at h'
-    obtain ⟨heq, hfx, hwc, hfw, hsc, hsf, hstc, hstz, hsl⟩ := h'
+    obtain ⟨heq, hfx, hwc, hfw, hsc, hsf, hstc, hstz, hsl, hfm⟩ := h'
     refine ⟨fun e he => ?_, fun e he => ?_, fun e he b hb => ?_, fun e he b hb => ?_,
       fun e he b hb => ?_, fun e he b hb => ?_, fun s hs k hk b hb => ?_,
-      fun s hs k hk b hb => ?_, fun s hs k hk b hb => ?_⟩
+      fun s hs k hk b hb => ?_, fun s hs k hk b hb => ?_, fun f hf i hi p hp b hb => ?_⟩
     · exact heq (isEmpty_false_of_mem he) (copyRun e.1 e.2 1)
         (List.mem_map.mpr ⟨e, he, rfl⟩) 0 (by simp [copyRun])
     · have := hfx (isEmpty_false_of_mem he) (constRun e.1 (if e.2 then 1 else 0) 1)
@@ -1455,6 +1623,22 @@ theorem runs_holds (W : Wiring) (m : Nat → Bool)
         rw [Nat.add_mul, Nat.mul_assoc]
       rw [hpos]
       exact this
+    · obtain ⟨j, hj⟩ := List.mem_iff_getElem?.mp hf
+      have hPv : f.ports.length ≤ 2 ^ f.pv := le_pow_ceilLog2 _
+      have hP : p < 2 ^ f.pv := Nat.lt_of_lt_of_le hp hPv
+      have hpos : 0 < 2 ^ f.pv := Nat.two_pow_pos _
+      have hm : (p + 2 ^ f.pv * i) % 2 ^ f.pv = p := by
+        rw [Nat.add_mul_mod_self_left, Nat.mod_eq_of_lt hP]
+      have hd : (p + 2 ^ f.pv * i) / 2 ^ f.pv = i := by
+        rw [Nat.add_mul_div_left _ _ hpos, Nat.div_eq_of_lt hP, Nat.zero_add]
+      have hk : p + 2 ^ f.pv * i < 2 ^ f.pv * f.n := by
+        have : 2 ^ f.pv * (i + 1) ≤ 2 ^ f.pv * f.n := Nat.mul_le_mul_left _ hi
+        rw [Nat.mul_add, Nat.mul_one] at this; omega
+      have := hfm j f hj ⟨by omega, fun h => by simp [h] at hp, by omega⟩ (f.recRun (p + 2 ^ f.pv * i))
+        (by simp only [Wiring.runs, hj]; exact List.mem_map.mpr ⟨_, List.mem_range.mpr hk, rfl⟩) b
+      unfold Fam.recRun at this
+      rw [hm, hd, ite_eq_left_of' hp] at this
+      exact this hb
 
 /-- **The lists hold of a table exactly when the expanded constraints hold of it.** For a table
 of bits `m`, read in the field as `0`/`1` (`h01`: the field's `1 ≠ 0`), under `hok`. -/
@@ -1680,9 +1864,10 @@ def Kind.tag : Kind → Nat
   | .stridedCopy _ => 7
   | .stridedZero _ => 8
   | .slice _ => 9
+  | .family _ => 10
 
 def Kind.idx : Kind → Nat
-  | .stridedCopy i | .stridedZero i | .slice i => i
+  | .stridedCopy i | .stridedZero i | .slice i | .family i => i
   | _ => 0
 
 /-- `BlockKind`'s derived `<`. -/
@@ -1786,8 +1971,12 @@ theorem items_pairwise (W : Wiring) : W.items.Pairwise (fun a b => Kind.Lt a.kin
       some (⟨.slice i, 6, ceilLog2 s.values.length⟩ : Item) else none)).Pairwise
       (fun a b => Kind.Lt a.kind b.kind) :=
     pick_pairwise _ _ _ _ (fun _ _ _ _ h => Or.inr ⟨rfl, h⟩)
+  have p4 : (pick W.families (fun i f => if 0 < f.n ∧ f.ports ≠ [] ∧ 0 < f.w then
+      some (⟨.family i, 6, f.pv + f.iv⟩ : Item) else none)).Pairwise
+      (fun a b => Kind.Lt a.kind b.kind) :=
+    pick_pairwise _ _ _ _ (fun _ _ _ _ h => Or.inr ⟨rfl, h⟩)
   unfold Wiring.items
-  simp only [List.pairwise_append, opt_pairwise, p1, p2, p3, List.forall_mem_append,
+  simp only [List.pairwise_append, opt_pairwise, p1, p2, p3, p4, List.forall_mem_append,
     forall_mem_opt, forall_mem_pick, true_and]
   simp [Kind.Lt, Kind.tag, Kind.idx]
 

@@ -301,7 +301,7 @@ mostly selector bits, so a side away from the block costs one test. -/
 
 /-! ## A key's wiring: the statement's words
 
-The nine lists of `dsig_slab::wiring::Wiring` as words (`Ops.word`), which
+The nine lists and the families of `dsig_slab::wiring::Wiring` as words (`Ops.word`), which
 `Dsig.Verifier.WiringSpec` reads back as a `Wiring`:
 
 | word | field |
@@ -309,16 +309,24 @@ The nine lists of `dsig_slab::wiring::Wiring` as words (`Ops.word`), which
 | 0 | `bitVars` |
 | 1 .. 9 | the counts: `equal`, `fixed`, `wordCopies`, `fixedWords`, `subwordCopies`, `subwordFixed`, `stridedCopies`, `stridedZeros`, `slices` |
 | 10 .. | the records, list after list in that order |
+| `oFm` | the number of families, after the slices' records |
+| `oFm + 1` | the number of family tables `nT` |
+| `oFm + 2 ..` | `nT` table pairs `(zb, xo)` |
+| `oFr = oFm + 2 + 2 nT ..` | the family records |
 
 Records: `equal` `(p, q)`; `fixed` `(p, c)`, `c` nonzero for a one; `wordCopies`
 `(srcWord, dstWord)`; `fixedWords` `(word, value)`; `subwordCopies` `(p, q, len)`;
 `subwordFixed` `(p, value, len)`; `stridedCopies` `(src, srcStride, dst, dstStride,
 count, width)`; `stridedZeros` `(start, stride, count, width)`; `slices` `(start,
-strideWords, count, at)`, the slice's values being words `at .. at + count`.
+strideWords, count, at)`, the slice's values being words `at .. at + count`; families
+`(n, w, gs, gd, d0, pq, P, at)`, port `p`'s `(off, stride)` being words `at + 2 p` and
+`at + 2 p + 1`. A table pair asks for the diagonal table of the coordinates `zb .. zb + 6`
+against `μ + xo .. μ + xo + 6`; it is a hint, which no value depends on (`famAt` checks a
+table's pair before it reads it).
 
 An item is a block of the constraint index space (`WiringSpec.Wiring.items`):
-items `0 .. 5` are the six lists, then one per strided copy, strided zero and
-slice. The point is the constraint point `r` (coordinates `0 .. mu`) followed by
+items `0 .. 5` are the six lists, then one per strided copy, strided zero,
+slice and family. The point is the constraint point `r` (coordinates `0 .. mu`) followed by
 the table point `ρ` (`n` coordinates from `mu`). -/
 
 /-- `ceil_log2`. -/
@@ -344,50 +352,70 @@ theorem pred_lt {v lo : UInt64} (h : lo < v) : (v - 1).toNat < v.toNat := by
 @[inline] def oSz (H : Type) {T : Type} [Ops H T] : UInt64 := oSt H + 6 * cnt H 6
 @[inline] def oSl (H : Type) {T : Type} [Ops H T] : UInt64 := oSz H + 4 * cnt H 7
 
+/-- The word of the family count, after the slices' records. -/
+@[inline] def oFm (H : Type) {T : Type} [Ops H T] : UInt64 := oSl H + 4 * cnt H 8
+
+/-- The number of families. -/
+@[inline] def famCount (H : Type) {T : Type} [Ops H T] : UInt64 := rd H (oFm H)
+
+/-- The number of family tables. -/
+@[inline] def nTab (H : Type) {T : Type} [Ops H T] : UInt64 := rd H (oFm H + 1)
+
+/-- The offset of the family records, after the table pairs. -/
+@[inline] def oFr (H : Type) {T : Type} [Ops H T] : UInt64 := oFm H + 2 + 2 * nTab H
+
 /-- The number of items. -/
-@[inline] def nItems (H : Type) {T : Type} [Ops H T] : UInt64 := 6 + cnt H 6 + cnt H 7 + cnt H 8
+@[inline] def nItems (H : Type) {T : Type} [Ops H T] : UInt64 :=
+  6 + cnt H 6 + cnt H 7 + cnt H 8 + famCount H
 
 /-- `Wiring::is_legacy_flat`: only `equal` and `fixed` are populated. -/
 @[inline] def legacyFlat (H : Type) {T : Type} [Ops H T] : Bool :=
   cnt H 2 == 0 && cnt H 3 == 0 && cnt H 4 == 0 && cnt H 5 == 0 && cnt H 6 == 0 && cnt H 7 == 0
-    && cnt H 8 == 0
+    && cnt H 8 == 0 && famCount H == 0
 
-/-! The functions over the items take the statement's header as five numbers the caller reads
-once: `c6 = cnt H 6`, `c7 = cnt H 7` and the offsets `o6 = oSt H`, `o7 = oSz H`, `o8 = oSl H` of
-the strided copies, strided zeros and slices. -/
+/-! The functions over the items take the statement's header as seven numbers the caller reads
+once: `c6 = cnt H 6`, `c7 = cnt H 7`, `c8 = cnt H 8` and the offsets `o6 = oSt H`, `o7 = oSz H`,
+`o8 = oSl H`, `o9 = oFr H` of the strided copies, strided zeros, slices and families. -/
 
-/-- The instance count of item `j`. -/
-@[inline] def itemCountAt (H : Type) {T : Type} [Ops H T] (c6 c7 o6 o7 o8 j : UInt64) : UInt64 :=
+/-- The records a family's block indexes: `n · 2^pv` (`pv = clog P`), none without a port. -/
+@[inline] def famRecs (H : Type) {T : Type} [Ops H T] (o : UInt64) : UInt64 :=
+  if rd H (o + 6) == 0 then 0 else rd H o <<< clog (rd H (o + 6))
+
+/-- The instance count of item `j` (for a family, its records). -/
+@[inline] def itemCountAt (H : Type) {T : Type} [Ops H T] (c6 c7 c8 o6 o7 o8 o9 j : UInt64) : UInt64 :=
   if j < 6 then cnt H j
   else if j < 6 + c6 then rd H (o6 + 6 * (j - 6) + 4)
   else if j < 6 + c6 + c7 then rd H (o7 + 4 * (j - 6 - c6) + 2)
-  else rd H (o8 + 4 * (j - 6 - c6 - c7) + 2)
+  else if j < 6 + c6 + c7 + c8 then rd H (o8 + 4 * (j - 6 - c6 - c7) + 2)
+  else famRecs H (o9 + 8 * (j - 6 - c6 - c7 - c8))
 
-/-- The run width of item `j`: 1, 64, or a strided descriptor's. -/
-@[inline] def itemWidthAt (H : Type) {T : Type} [Ops H T] (c6 c7 o6 o7 _o8 j : UInt64) : UInt64 :=
+/-- The run width of item `j`: 1, 64, or a strided descriptor's; a family's records have six bit
+variables when its runs have bits. -/
+@[inline] def itemWidthAt (H : Type) {T : Type} [Ops H T] (c6 c7 c8 o6 o7 _o8 o9 j : UInt64) : UInt64 :=
   if j < 2 then 1
   else if j < 6 then 64
   else if j < 6 + c6 then rd H (o6 + 6 * (j - 6) + 5)
   else if j < 6 + c6 + c7 then rd H (o7 + 4 * (j - 6 - c6) + 3)
-  else 64
+  else if j < 6 + c6 + c7 + c8 then 64
+  else if rd H (o9 + 8 * (j - 6 - c6 - c7 - c8) + 1) == 0 then 0 else 64
 
 /-- The variables of item `j`; 255 when it is not a block (no instances or no bits). -/
-@[inline] def itemVarsAt (H : Type) {T : Type} [Ops H T] (c6 c7 o6 o7 o8 j : UInt64) : UInt64 :=
-  let c := itemCountAt H c6 c7 o6 o7 o8 j
-  let w := itemWidthAt H c6 c7 o6 o7 o8 j
+@[inline] def itemVarsAt (H : Type) {T : Type} [Ops H T] (c6 c7 c8 o6 o7 o8 o9 j : UInt64) : UInt64 :=
+  let c := itemCountAt H c6 c7 c8 o6 o7 o8 o9 j
+  let w := itemWidthAt H c6 c7 c8 o6 o7 o8 o9 j
   if c != 0 && w != 0 then clog w + clog c else 255
 
 /-- `itemCountAt` with the header read from the words. -/
 @[inline] def itemCount (H : Type) {T : Type} [Ops H T] (j : UInt64) : UInt64 :=
-  itemCountAt H (cnt H 6) (cnt H 7) (oSt H) (oSz H) (oSl H) j
+  itemCountAt H (cnt H 6) (cnt H 7) (cnt H 8) (oSt H) (oSz H) (oSl H) (oFr H) j
 
 /-- `itemWidthAt` with the header read from the words. -/
 @[inline] def itemWidth (H : Type) {T : Type} [Ops H T] (j : UInt64) : UInt64 :=
-  itemWidthAt H (cnt H 6) (cnt H 7) (oSt H) (oSz H) (oSl H) j
+  itemWidthAt H (cnt H 6) (cnt H 7) (cnt H 8) (oSt H) (oSz H) (oSl H) (oFr H) j
 
 /-- `itemVarsAt` with the header read from the words. -/
 @[inline] def itemVars (H : Type) {T : Type} [Ops H T] (j : UInt64) : UInt64 :=
-  itemVarsAt H (cnt H 6) (cnt H 7) (oSt H) (oSz H) (oSl H) j
+  itemVarsAt H (cnt H 6) (cnt H 7) (cnt H 8) (oSt H) (oSz H) (oSl H) (oFr H) j
 
 /-- The index space the blocks take from item `j` on, added to `acc`; `2^64 - 1` when a block has
 more than 62 variables or the sum passes `2^63` (`place_compact_blocks` refuses those). -/
@@ -403,10 +431,10 @@ termination_by (nI - j).toNat
 decreasing_by exact sub_succ_lt _hj
 
 /-- The largest block variables from item `j` on, at least `acc`. -/
-def maxFrom (H : Type) {T : Type} [Ops H T] (c6 c7 o6 o7 o8 nI j acc : UInt64) : UInt64 :=
+def maxFrom (H : Type) {T : Type} [Ops H T] (c6 c7 c8 o6 o7 o8 o9 nI j acc : UInt64) : UInt64 :=
   if h : j < nI then
-    let v := itemVarsAt H c6 c7 o6 o7 o8 j
-    maxFrom H c6 c7 o6 o7 o8 nI (j + 1) (if v != 255 && v > acc then v else acc)
+    let v := itemVarsAt H c6 c7 c8 o6 o7 o8 o9 j
+    maxFrom H c6 c7 c8 o6 o7 o8 o9 nI (j + 1) (if v != 255 && v > acc then v else acc)
   else acc
 termination_by (nI - j).toNat
 decreasing_by exact sub_succ_lt h
@@ -580,6 +608,119 @@ group of 64 indices, `eq` of the index's six low bits at coordinates `6 .. 12` f
     let k := g <<< 6
     grp (H := H) t tb wb n o rs k (if c - k < 64 then c else k + 64) zero
 
+/-! ## Families
+
+Port `p` of instance `i` of a family is record `p + 2^pv i` of its block (`pv = clog P`,
+`iv = clog n`), so at a block placed at `base` it is the absolute index `p + 2^pv (B + i)` of the
+index coordinates `6 .. μ`, `B = 2^iv (base / 2^(6 + pv + iv))`: its `eq` with the block's high
+coordinates is one `eq` of `6 .. μ`, and `famAt` sums the block's share of the weight (`hiScale`
+times its sum) without a separate `hiScale`. With both units 32 or 64 bits, each run a unit's low bits, and the tables
+(a table point and an index space of 12 coordinates or more):
+
+* the slot side, per instance, is one band of its `P` consecutive records against its `P`
+  consecutive slot units (`bandAbs` on a unit diagonal table);
+* the witness side is, per port, `eq` of the port's index bits times a sum over the instances:
+  for a broadcast (stride 0) `eq` of the port's word times the instances' range sum (once per
+  family); for a stride `2^e` a band of the instances' index coordinates against the position
+  coordinates above `e` (a family table, `tabFind`); for any other stride term by term;
+* each side times the run's bit weight from the run table (`unitBits`).
+
+Otherwise each copy's two runs from the run table (`runAt`). `Dsig.Verifier.WiringCFam` proves
+the value the family's runs' sum. -/
+
+/-- `acc + Σ_{j < m} eq(zb .. zb + nz, k + j) · eq(xb .. xb + nx, x + j)` for `nz ≥ 6`, from the
+diagonal table at `td` of `zb .. zb + 6` against `xb .. xb + 6`: per group of 64 indices the
+indices meet, a band times the `eq` of the group's high index coordinates. -/
+def bandAbs (t : T) (td zb nz xb nx k x m : UInt64) (acc : H) : H :=
+  if _h : 0 < m then
+    let ok := k &&& 63
+    let s := if m ≤ 64 - ok then m else 64 - ok
+    if _hs : 1 ≤ s ∧ s ≤ m then
+      let b : H := band t td xb nx ok x s zero
+      bandAbs t td zb nz xb nx (k + s) (x + s) (m - s)
+        (if Ops.isZero b then acc else Ops.addEqMul acc b (zb + 6) (nz - 6) (k >>> 6))
+    else acc
+  else acc
+termination_by m.toNat
+decreasing_by exact sub_lt_of_le _hs.1 _hs.2
+
+/-- `acc + pre · Σ_{x < c mod 2^u} eq(b .. b + u, x)`, from bit `u - 1` of `c` down. -/
+def eqPreGo (b c u : UInt64) (acc pre : H) : H :=
+  if h : 0 < u then
+    let z : H := Ops.coord (b + (u - 1))
+    if bit c (u - 1) then eqPreGo b c (u - 1) (acc ⊞ pre ⊠ (one ⊞ z)) (pre ⊠ z)
+    else eqPreGo b c (u - 1) acc (pre ⊠ (one ⊞ z))
+  else acc
+termination_by u.toNat
+decreasing_by all_goals exact pred_lt h
+
+/-- `Σ_{x < c} eq(b .. b + K, x)` for `c ≤ 2^K`, `K < 64`. -/
+@[inline] def eqPre (b K c : UInt64) : H :=
+  if c == pow2 K then one else eqPreGo b c K zero one
+
+/-- The table `k ≥ k0`, `k < nT`, whose pair at `od` is `(zb, xo)`; `nT` for none. -/
+def tabFind (H : Type) {T : Type} [Ops H T] (od nT zb xo k : UInt64) : UInt64 :=
+  if h : k < nT then
+    if rd H (od + 2 * k) == zb && rd H (od + 2 * k + 1) == xo then k
+    else tabFind H od nT zb xo (k + 1)
+  else nT
+termination_by (nT - k).toNat
+decreasing_by exact sub_succ_lt h
+
+/-- `Σ_{b < w} eq(r_<6, b) eq(ρ_<g, b)` from the run table at `tb`, for a unit of `2^g` bits, `g`
+5 or 6: the run of `w` bits from offset 0 of its word, and for `g = 5` also from offset 32. -/
+@[inline] def unitBits (t : T) (tb g w : UInt64) : H :=
+  if g == 6 then Ops.get t (tb + 2 * (64 * 0 + (w - 1)))
+  else Ops.get t (tb + 2 * (64 * 0 + (w - 1))) ⊞ Ops.get t (tb + 2 * (64 * 32 + (w - 1)))
+
+/-- One witness port: `Σ_{i < nI} eq(zb .. μ, B + i) · eq(ρ_≥gs, off + i · st)`, `q` the
+instances' range sum `Σ_{i < nI} eq(zb .. μ, B + i)`, the family tables at `tb + 16512` with their
+pairs at `od`. -/
+@[inline] def famPort (t : T) (tb mu n gs zb nI B : UInt64) (q : H) (od nT off st : UInt64) : H :=
+  if st == 0 then mulz (Ops.eq (mu + gs) (n - gs) off : H) q
+  else
+    let e := tzOf st
+    let k := if st == pow2 e then tabFind H od nT zb (gs + e) 0 else nT
+    if k < nT && zb + 6 ≤ mu && gs + e + 6 ≤ n then
+      mulz (bandAbs (H := H) t (tb + 16512 + 4160 * k) zb (mu - zb) (mu + gs + e) (n - gs - e) B
+        (off >>> e) nI zero) (Ops.eq (mu + gs) e off)
+    else sum nI fun i => mulz (Ops.eq (mu + gs) (n - gs) (off + i * st) : H) (Ops.eq zb (mu - zb) (B + i))
+
+/-- The weight of the family whose record is at `o`, its block placed at `base`: its block's
+`hiScale` times `Σ_{i, p} eq(r_k, p + 2^pv i) (run of src + run of dst)` (`WiringCFam.famAt_eq`),
+read with the run table at `tb`, the unit diagonals after it and the family tables after them. -/
+@[specialize] def famAt (t : T) (tb mu n o base : UInt64) : H :=
+  let nI := rd H o
+  let w := rd H (o + 1)
+  let gs := rd H (o + 2)
+  let gd := rd H (o + 3)
+  let d0 := rd H (o + 4)
+  let pq := rd H (o + 5)
+  let P := rd H (o + 6)
+  let ap := rd H (o + 7)
+  let pv := clog P
+  let zb := 6 + pv
+  let iv := clog nI
+  let B := (base >>> (zb + iv)) <<< iv
+  if n ≥ 12 && mu ≥ 12 && (gs == 5 || gs == 6) && (gd == 5 || gd == 6) && 1 ≤ w && w ≤ pow2 gs
+      && w ≤ pow2 gd && zb + iv ≤ mu then
+    let q : H := mulz (Ops.eq (zb + iv) (mu - zb - iv) (B >>> iv) : H) (eqPre zb iv nI)
+    let wit : H := sumEq P 6 pv fun p =>
+      famPort (H := H) t tb mu n gs zb nI B q (oFm H + 2) (nTab H) (rd H (ap + 2 * p)) (rd H (ap + 2 * p + 1))
+    let td := if gd == 6 then tb + 8192 else tb + 12352
+    let slot : H := loop nI (fun acc i =>
+      bandAbs (H := H) t td 6 (mu - 6) (mu + gd) (n - gd) ((B + i) <<< pv) (d0 + (i <<< pq)) P acc) 0 zero
+    unitBits t tb gs w ⊠ wit ⊞ unitBits t tb gd w ⊠ slot
+  else
+    sum nI fun i => sum P fun p =>
+      mulz (runAt (runAt zero t tb mu n ((rd H (ap + 2 * p) + i * rd H (ap + 2 * p + 1)) <<< gs) w)
+        t tb mu n ((d0 + (i <<< pq) + p) <<< gd) w) (Ops.eq 6 (mu - 6) (p + ((B + i) <<< pv)))
+
+/-- Push the family tables: per pair `(zb, xo)` at `od`, the diagonal table of `zb .. zb + 6`
+against `wb + xo .. wb + xo + 6`. -/
+@[specialize] def famTables (t : T) (od nT wb : UInt64) : T :=
+  loop nT (fun (t' : T) k => diagTable (H := H) t' (rd H (od + 2 * k)) (wb + rd H (od + 2 * k + 1))) 0 t
+
 /-- The sum of list item `j < 6` at `ρ` (`tgt = false`: `WiringSpec.Wiring.contrib`) or its share
 of the target (`tgt = true`: `targetContrib`), with `kV` instance variables above `bV` bit
 variables. -/
@@ -615,10 +756,10 @@ variables. -/
     else sumEq (cnt H 5) bV kV fun k => runAt zero t tb wb n (rd H (o + 3 * k)) (rd H (o + 3 * k + 2))
 
 /-- Push `hiScale ·` the sum (or target share) of item `j` placed at `base`. -/
-@[specialize] def blockAt (tgt : Bool) (t : T) (mu n tb c6 c7 o6 o7 o8 j base : UInt64) : T :=
+@[specialize] def blockAt (tgt : Bool) (t : T) (mu n tb c6 c7 c8 o6 o7 o8 o9 j base : UInt64) : T :=
   let wb := mu
-  let bV := clog (itemWidthAt H c6 c7 o6 o7 o8 j)
-  let kV := clog (itemCountAt H c6 c7 o6 o7 o8 j)
+  let bV := clog (itemWidthAt H c6 c7 c8 o6 o7 o8 o9 j)
+  let kV := clog (itemCountAt H c6 c7 c8 o6 o7 o8 o9 j)
   let hi : H := Ops.eq (bV + kV) (mu - (bV + kV)) (base >>> (bV + kV))
   if j < 6 then Ops.push t (hi ⊠ listAt tgt t tb wb n j bV kV)
   else if j < 6 + c6 then
@@ -634,13 +775,15 @@ variables. -/
       let o := o7 + 4 * (j - 6 - c6)
       let t1 := stridedSide (H := H) t bV kV 0 bV wb n (rd H o) (rd H (o + 1)) (rd H (o + 2)) (rd H (o + 3))
       Ops.push t1 (hi ⊠ top t1)
-  else
+  else if j < 6 + c6 + c7 + c8 then
     let o := o8 + 4 * (j - 6 - c6 - c7)
     if tgt then
       Ops.push t (hi ⊠ sum (rd H (o + 2)) fun k => (Ops.eq bV kV k : H) ⊠ bitsAt (rd H (rd H (o + 3) + k)) 64)
     else
       let t1 := stridedSide (H := H) t bV kV 0 bV wb n ((rd H o >>> 6) <<< 6) (rd H (o + 1) * 64) (rd H (o + 2)) 64
       Ops.push t1 (hi ⊠ top t1)
+  else if tgt then Ops.push t (zero : H)
+  else Ops.push t (famAt (H := H) t tb mu n (o9 + 8 * (j - 6 - c6 - c7 - c8)) base)
 
 /-- The next level below `v` after item `j` of variables `x`: `nxt` holds the largest
 variables below `v` seen so far, or `v` for none. -/
@@ -651,15 +794,15 @@ variables below `v` seen so far, or `v` for none. -/
 as `WiringSpec.Wiring.plan`), each at the running `cursor`, adding their pushed values to `acc`;
 push the total. Each pass over the items visits level `v` and finds the next level present
 below it (`nextLevel`), so the walk passes over the items once per level that has a block. -/
-@[specialize] def walk (tgt : Bool) (mu n nI tb c6 c7 o6 o7 o8 : UInt64) (t : T) (v j nxt cursor : UInt64)
+@[specialize] def walk (tgt : Bool) (mu n nI tb c6 c7 c8 o6 o7 o8 o9 : UInt64) (t : T) (v j nxt cursor : UInt64)
     (acc : H) : T :=
   if h : j < nI then
-    let x := itemVarsAt H c6 c7 o6 o7 o8 j
+    let x := itemVarsAt H c6 c7 c8 o6 o7 o8 o9 j
     if x == v then
-      let t' := blockAt (H := H) tgt t mu n tb c6 c7 o6 o7 o8 j cursor
-      walk tgt mu n nI tb c6 c7 o6 o7 o8 t' v (j + 1) nxt (cursor + pow2 v) (acc ⊞ top t')
-    else walk tgt mu n nI tb c6 c7 o6 o7 o8 t v (j + 1) (nextLevel v x nxt) cursor acc
-  else if _hv : nxt < v then walk tgt mu n nI tb c6 c7 o6 o7 o8 t nxt 0 nxt cursor acc
+      let t' := blockAt (H := H) tgt t mu n tb c6 c7 c8 o6 o7 o8 o9 j cursor
+      walk tgt mu n nI tb c6 c7 c8 o6 o7 o8 o9 t' v (j + 1) nxt (cursor + pow2 v) (acc ⊞ top t')
+    else walk tgt mu n nI tb c6 c7 c8 o6 o7 o8 o9 t v (j + 1) (nextLevel v x nxt) cursor acc
+  else if _hv : nxt < v then walk tgt mu n nI tb c6 c7 c8 o6 o7 o8 o9 t nxt 0 nxt cursor acc
   else Ops.push t acc
 termination_by (v.toNat, (nI - j).toNat)
 decreasing_by
@@ -684,15 +827,19 @@ then `ρ` of `n` coordinates. -/
     let nI := nItems H
     let c6 := cnt H 6
     let c7 := cnt H 7
+    let c8 := cnt H 8
     let o6 := oSt H
     let o7 := oSz H
     let o8 := oSl H
+    let o9 := oFr H
     let tb := Ops.len (H := H) t
-    let words := cnt H 2 != 0 || cnt H 3 != 0 || cnt H 4 != 0 || cnt H 5 != 0
+    let words := cnt H 2 != 0 || cnt H 3 != 0 || cnt H 4 != 0 || cnt H 5 != 0 || famCount H != 0
     let t0 := if words && !tgt then runTable (H := H) t wb else t
-    let t0 := if words && !tgt && n ≥ 12 && mu ≥ 12 then diagTable (H := H) (diagTable (H := H) t0 6 (wb + 6)) 6 (wb + 5) else t0
-    let v := maxFrom H c6 c7 o6 o7 o8 nI 0 0
-    walk (H := H) tgt mu n nI tb c6 c7 o6 o7 o8 t0 v 0 v 0 zero
+    let t0 := if words && !tgt && n ≥ 12 && mu ≥ 12 then
+      famTables (H := H) (diagTable (H := H) (diagTable (H := H) t0 6 (wb + 6)) 6 (wb + 5)) (oFm H + 2) (nTab H) wb
+      else t0
+    let v := maxFrom H c6 c7 c8 o6 o7 o8 o9 nI 0 0
+    walk (H := H) tgt mu n nI tb c6 c7 c8 o6 o7 o8 o9 t0 v 0 v 0 zero
 
 end ops
 
