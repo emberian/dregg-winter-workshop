@@ -335,20 +335,176 @@ def blockGo (pt nt p k : UInt64) : UInt64 :=
 termination_by k.toNat
 decreasing_by exact dec_lt h
 
+/-! ## Sum rows (`SLBC` v4)
+
+A sum row (`Dsig.Compiler.SlabSum.SumRow`) is a congruence modulo `2^320 - 1`. A residue is five
+limbs `a0 .. a4`, the value `a0 + 2^64 a1 + 2^128 a2 + 2^192 a3 + 2^256 a4 < 2^320`. Since
+`2^320 ≡ 1`, a carry out of the top limb comes back in at limb `0` (`addM`), and multiplying by
+`2^64` rotates the limbs (`mar`). A loop carries the five limbs as arguments and returns one of
+them (`sel`), so a caller runs it once for each limb it needs. -/
+
+/-- Limb `c` of the five. -/
+@[inline] def sel (c a0 a1 a2 a3 a4 : UInt64) : UInt64 :=
+  if c == 0 then a0 else if c == 1 then a1 else if c == 2 then a2 else if c == 3 then a3 else a4
+
+/-- The carry out of `a + b + cin`, for `cin ≤ 1`. -/
+@[inline] def cy (a b cin : UInt64) : UInt64 :=
+  (if a + b < a then 1 else 0) + (if a + b + cin < a + b then 1 else 0)
+
+/-- Limb `c` of `a + b` modulo `2^320 - 1`: the five-limb sum, its carry out added at limb `0`. -/
+@[inline] def addM (c a0 a1 a2 a3 a4 b0 b1 b2 b3 b4 : UInt64) : UInt64 :=
+  let k1 := cy a0 b0 0
+  let k2 := cy a1 b1 k1
+  let k3 := cy a2 b2 k2
+  let k4 := cy a3 b3 k3
+  let k5 := cy a4 b4 k4
+  let r0 := a0 + b0
+  let r1 := a1 + b1 + k1
+  let r2 := a2 + b2 + k2
+  let r3 := a3 + b3 + k3
+  let r4 := a4 + b4 + k4
+  let e1 := cy r0 k5 0
+  let e2 := cy r1 e1 0
+  let e3 := cy r2 e2 0
+  let e4 := cy r3 e3 0
+  sel c (r0 + k5) (r1 + e1) (r2 + e2) (r3 + e3) (r4 + e4)
+
+/-- Limb `c` of `a * 2^64 + x * w` modulo `2^320 - 1`: `a` rotated, plus the low words of the
+products `x_i * w`, plus their high words rotated. -/
+@[inline] def mar (c a0 a1 a2 a3 a4 x0 x1 x2 x3 x4 w : UInt64) : UInt64 :=
+  let t0 := addM 0 a4 a0 a1 a2 a3 (x0 * w) (x1 * w) (x2 * w) (x3 * w) (x4 * w)
+  let t1 := addM 1 a4 a0 a1 a2 a3 (x0 * w) (x1 * w) (x2 * w) (x3 * w) (x4 * w)
+  let t2 := addM 2 a4 a0 a1 a2 a3 (x0 * w) (x1 * w) (x2 * w) (x3 * w) (x4 * w)
+  let t3 := addM 3 a4 a0 a1 a2 a3 (x0 * w) (x1 * w) (x2 * w) (x3 * w) (x4 * w)
+  let t4 := addM 4 a4 a0 a1 a2 a3 (x0 * w) (x1 * w) (x2 * w) (x3 * w) (x4 * w)
+  addM c t0 t1 t2 t3 t4 (mulHi x4 w) (mulHi x0 w) (mulHi x1 w) (mulHi x2 w) (mulHi x3 w)
+
+/-- Word `i` of the bit run at `q` (`BitRun`: its bit count, its word count, its word indices):
+the witness word `i` names, its bits at or past the run's bit count cleared. -/
+@[inline] def runWord (q i : UInt64) : UInt64 :=
+  let b := u32At C q
+  let x := Src.wit C (u32At C (q + 8 + 4 * i))
+  if 64 * i + 64 ≤ b then x else if 64 * i < b then x &&& (((1 : UInt64) <<< (b - 64 * i)) - 1) else 0
+
+/-- The position after the bit run at `q`. -/
+@[inline] def runEnd (q : UInt64) : UInt64 := q + 8 + 4 * u32At C (q + 4)
+
+/-- Word `i` of the bit run at `q` (`md = 0`) or of the five-word weight at `q` (`md = 1`). -/
+@[inline] def srcWord (md q i : UInt64) : UInt64 := if md == 0 then runWord C q i else u64At C (q + 8 * i)
+
+/-- Limb `c` of `a * 2^(64 n) + x * (words 0 .. n - 1 of what `md` names at `q`)` modulo
+`2^320 - 1`, by Horner's rule from the top word. -/
+def horner (c md q x0 x1 x2 x3 x4 a0 a1 a2 a3 a4 n : UInt64) : UInt64 :=
+  if h : n = 0 then sel c a0 a1 a2 a3 a4
+  else
+    let w := srcWord C md q (n - 1)
+    horner c md q x0 x1 x2 x3 x4 (mar 0 a0 a1 a2 a3 a4 x0 x1 x2 x3 x4 w) (mar 1 a0 a1 a2 a3 a4 x0 x1 x2 x3 x4 w)
+      (mar 2 a0 a1 a2 a3 a4 x0 x1 x2 x3 x4 w) (mar 3 a0 a1 a2 a3 a4 x0 x1 x2 x3 x4 w)
+      (mar 4 a0 a1 a2 a3 a4 x0 x1 x2 x3 x4 w) (n - 1)
+termination_by n.toNat
+decreasing_by exact dec_lt h
+
+/-- Limb `c` of the value of `x` times what `md` names at `q`, its word count `n`. -/
+@[inline] def times (c md q x0 x1 x2 x3 x4 n : UInt64) : UInt64 := horner C c md q x0 x1 x2 x3 x4 0 0 0 0 0 n
+
+/-- Limb `c` of the run at `q`, reduced. -/
+@[inline] def runRes (c q : UInt64) : UInt64 := times C c 0 q 1 0 0 0 0 (u32At C (q + 4))
+
+/-- Limb `c` of the product term at `p` (`ProdTerm`: the weight, then the runs `a` and `b`):
+`weight * a * b` reduced. -/
+@[inline] def prodLimb (c p : UInt64) : UInt64 :=
+  let qa := p + 40
+  let qb := runEnd C qa
+  let nb := u32At C (qb + 4)
+  let r0 := runRes C 0 qa
+  let r1 := runRes C 1 qa
+  let r2 := runRes C 2 qa
+  let r3 := runRes C 3 qa
+  let r4 := runRes C 4 qa
+  times C c 1 p (times C 0 0 qb r0 r1 r2 r3 r4 nb) (times C 1 0 qb r0 r1 r2 r3 r4 nb) (times C 2 0 qb r0 r1 r2 r3 r4 nb)
+    (times C 3 0 qb r0 r1 r2 r3 r4 nb) (times C 4 0 qb r0 r1 r2 r3 r4 nb) 5
+
+/-- Limb `c` of the linear term at `p` (`LinTerm`: the weight, then the run): `weight * run`
+reduced. -/
+@[inline] def linLimb (c p : UInt64) : UInt64 :=
+  let q := p + 40
+  times C c 1 p (runRes C 0 q) (runRes C 1 q) (runRes C 2 q) (runRes C 3 q) (runRes C 4 q) 5
+
+/-- The position after the term at `p`: a product term (`pr = 1`) or a linear term. -/
+@[inline] def termEndS (pr p : UInt64) : UInt64 :=
+  if pr == 1 then runEnd C (runEnd C (p + 40)) else runEnd C (p + 40)
+
+/-- Limb `c` of the term at `p`. -/
+@[inline] def termLimb (c pr p : UInt64) : UInt64 := if pr == 1 then prodLimb C c p else linLimb C c p
+
+/-- Limb `c` of `a` plus the `k` terms from `p` (product terms when `pr = 1`), reduced. -/
+def termsGo (c pr p a0 a1 a2 a3 a4 k : UInt64) : UInt64 :=
+  if h : k = 0 then sel c a0 a1 a2 a3 a4
+  else
+    let t0 := termLimb C 0 pr p
+    let t1 := termLimb C 1 pr p
+    let t2 := termLimb C 2 pr p
+    let t3 := termLimb C 3 pr p
+    let t4 := termLimb C 4 pr p
+    termsGo c pr (termEndS C pr p) (addM 0 a0 a1 a2 a3 a4 t0 t1 t2 t3 t4) (addM 1 a0 a1 a2 a3 a4 t0 t1 t2 t3 t4)
+      (addM 2 a0 a1 a2 a3 a4 t0 t1 t2 t3 t4) (addM 3 a0 a1 a2 a3 a4 t0 t1 t2 t3 t4)
+      (addM 4 a0 a1 a2 a3 a4 t0 t1 t2 t3 t4) (k - 1)
+termination_by k.toNat
+decreasing_by exact dec_lt h
+
+/-- The position after `k` terms from `p`. -/
+def termsSkip (pr p k : UInt64) : UInt64 :=
+  if h : k = 0 then p else termsSkip pr (termEndS C pr p) (k - 1)
+termination_by k.toNat
+decreasing_by exact dec_lt h
+
+/-- Limb `c` of the sum of the `k` terms from `p`, reduced. -/
+@[inline] def side (c pr p k : UInt64) : UInt64 := termsGo C c pr p 0 0 0 0 0 k
+
+/-- Whether two residues are congruent modulo `2^320 - 1`: equal, or one `0` and the other
+`2^320 - 1`. -/
+@[inline] def eqM (a0 a1 a2 a3 a4 b0 b1 b2 b3 b4 : UInt64) : Bool :=
+  let z := 0
+  let o := 0xFFFFFFFFFFFFFFFF
+  (a0 == b0 && a1 == b1 && a2 == b2 && a3 == b3 && a4 == b4)
+    || (a0 == z && a1 == z && a2 == z && a3 == z && a4 == z && b0 == o && b1 == o && b2 == o && b3 == o && b4 == o)
+    || (a0 == o && a1 == o && a2 == o && a3 == o && a4 == o && b0 == z && b1 == z && b2 == z && b3 == z && b4 == z)
+
+/-- The sum row at `p` (`SumRow.Sat 320`: its product terms, then its linear terms): the position
+after it, or `bad` when its two sides differ modulo `2^320 - 1`. -/
+@[inline] def sumOne (p : UInt64) : UInt64 :=
+  let np := u32At C p
+  let pl := termsSkip C 1 (p + 4) np
+  let nl := u32At C pl
+  if eqM (side C 0 1 (p + 4) np) (side C 1 1 (p + 4) np) (side C 2 1 (p + 4) np) (side C 3 1 (p + 4) np)
+      (side C 4 1 (p + 4) np) (side C 0 0 (pl + 4) nl) (side C 1 0 (pl + 4) nl) (side C 2 0 (pl + 4) nl)
+      (side C 3 0 (pl + 4) nl) (side C 4 0 (pl + 4) nl)
+  then termsSkip C 0 (pl + 4) nl else bad
+
+/-- `k` sum rows from `p`: the position after them, or `bad` at the first refused row or when `p`
+is already `bad`. -/
+def sumGo (p k : UInt64) : UInt64 :=
+  if p == bad then bad
+  else if h : k = 0 then p
+  else sumGo (sumOne C p) (k - 1)
+termination_by k.toNat
+decreasing_by exact dec_lt h
+
 /-- The witness check of the circuit whose `len` bytes `byte` reads, with `npub` public words: a
-v1 header, or a v2 header with blocks, and `npub` public words; every public word in place; every
-AND row, multiplication row, read and block instance's template row and read satisfied; and the
-sections ending at the last byte. -/
+v1 header, a v2 header with blocks or a v4 header with sum rows, and `npub` public words; every
+public word in place; every AND row, multiplication row, read, block instance's template row and
+read and sum row satisfied; and the sections ending at the last byte. -/
 def check (len npub : UInt64) : Bool :=
   let ver := u32At C 4
-  let hdr : UInt64 := if ver == 2 then 36 else 32
-  let nBlk := if ver == 2 then u32At C 32 else 0
+  let hdr : UInt64 := if ver == 4 then 40 else if ver == 2 then 36 else 32
+  let nBlk := if ver == 2 || ver == 4 then u32At C 32 else 0
+  let nSum := if ver == 4 then u32At C 36 else 0
   let nt := u32At C 24
   let pt := mulGo C (andGo C 0 0 0 0 0 (hdr + 4 * npub) (u32At C 16)) (u32At C 20)
   let pr := if pt == bad then bad else tabSkip C pt nt
-  u32At C 0 == magic && (ver == 1 || (ver == 2 && nBlk != 0)) && u32At C 12 == npub
+  u32At C 0 == magic && (ver == 1 || (ver == 2 && nBlk != 0) || (ver == 4 && nSum != 0)) && u32At C 12 == npub
     && pubGo C hdr 0 npub &&
-    (blockGo C pt nt (readGo C 0 0 0 0 0 pt nt pr (u32At C 28)) nBlk == len && len != bad)
+    (sumGo C (blockGo C pt nt (readGo C 0 0 0 0 0 pt nt pr (u32At C 28)) nBlk) nSum == len && len != bad)
 
 end src
 

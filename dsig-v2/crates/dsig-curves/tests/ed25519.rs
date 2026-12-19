@@ -129,3 +129,43 @@ fn measure_ed25519_proof() {
         proof.byte_len()
     );
 }
+
+/// The compiled Lean check (`dsig_slab::witness_proof::lean_check`, Lean `check_iff_sat4`) agrees
+/// with `check_witness` on the signatures the tests above accept and reject, and on traces with one
+/// word changed at spread positions; prints the time of each check.
+#[test]
+fn ed25519_lean_check_agrees_with_check_witness() {
+    use dsig_slab::witness_proof::{lean_check, lean_checkable};
+    let slbc = Artifact::load(ED25519_2).unwrap().slbc;
+    let (c, r) = load();
+    assert!(lean_checkable(&slbc));
+    let (pk, msg, sig) = (hex(VECTORS[0].0), hex(VECTORS[0].1), hex(VECTORS[0].2));
+    let mut cases: Vec<Vec<u64>> = VECTORS.iter().map(|(pk, msg, sig)| trace(&r, &hex(pk), &hex(msg), &hex(sig))).collect();
+    let mut other = msg.clone();
+    *other.last_mut().unwrap() ^= 1;
+    cases.push(trace(&r, &pk, &other, &sig));
+    let mut s1 = sig.clone();
+    s1[32] ^= 1;
+    cases.push(trace(&r, &pk, &msg, &s1));
+    let mut s2 = sig.clone();
+    let s_plus_l = (BigUint::from_bytes_le(&sig[32..]) + ell()).to_bytes_le();
+    s2[32..].copy_from_slice(&s_plus_l);
+    cases.push(trace(&r, &pk, &msg, &s2));
+    let honest = cases[0].clone();
+    for i in (0..honest.len()).step_by(honest.len() / 61) {
+        let mut w = honest.clone();
+        w[i] ^= 1 << (i % 64);
+        cases.push(w);
+    }
+    let mut accepted = 0;
+    for w in &cases {
+        let io: Vec<u64> = c.pub_io_words().iter().map(|&i| w[i]).collect();
+        let t = std::time::Instant::now();
+        let lean = lean_check(&slbc, &io, w);
+        let dt = t.elapsed();
+        assert_eq!(lean, c.check_witness(&io, w).is_ok());
+        accepted += usize::from(lean);
+        eprintln!("lean_check {lean} in {dt:?}");
+    }
+    assert!(accepted >= VECTORS.len() && accepted < cases.len(), "{accepted} of {}", cases.len());
+}

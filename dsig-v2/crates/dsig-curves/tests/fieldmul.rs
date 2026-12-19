@@ -165,3 +165,40 @@ fn fieldmul_hint_words_satisfy_both_sum_rows() {
         }
     }
 }
+
+/// The compiled Lean check (`dsig_slab::witness_proof::lean_check`, Lean `check_iff_sat4`: the
+/// sum rows' congruences modulo `2^320 - 1` in scalar code) agrees with `check_witness` on every
+/// operand pair, on every trace with one word changed, and on the chained multiplication.
+#[test]
+fn fieldmul_lean_check_agrees_with_check_witness() {
+    use dsig_slab::witness_proof::{lean_check, lean_checkable};
+    let a = Artifact::load(FIELDMUL).unwrap();
+    let (c, r) = load(FIELDMUL);
+    assert!(lean_checkable(&a.slbc));
+    let mut refused = 0;
+    for ab in operand_pairs().into_iter().take(12) {
+        let w = r.run(&ab, &curve_hints).unwrap();
+        let io = pub_io(&c, &w);
+        assert!(lean_check(&a.slbc, &io, &w));
+        for i in 0..w.len() {
+            for flip in [1u64, 1 << 63, !0] {
+                let mut v = w.clone();
+                v[i] ^= flip;
+                let io = pub_io(&c, &v);
+                let rust = c.check_witness(&io, &v).is_ok();
+                assert_eq!(lean_check(&a.slbc, &io, &v), rust, "word {i} flip {flip:#x}");
+                refused += usize::from(!rust);
+            }
+        }
+    }
+    assert!(refused > 0);
+    let a = Artifact::load(FIELDMUL_CHAIN_32).unwrap();
+    let (c, r) = load(FIELDMUL_CHAIN_32);
+    let w = r.run(&operand_pairs()[9], &curve_hints).unwrap();
+    let io = pub_io(&c, &w);
+    assert!(lean_check(&a.slbc, &io, &w) && c.check_witness(&io, &w).is_ok());
+    let mut v = w.clone();
+    v[w.len() - 1] ^= 1;
+    let io = pub_io(&c, &v);
+    assert_eq!(lean_check(&a.slbc, &io, &v), c.check_witness(&io, &v).is_ok());
+}
