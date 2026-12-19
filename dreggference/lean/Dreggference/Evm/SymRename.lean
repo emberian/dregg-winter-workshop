@@ -575,6 +575,11 @@ local macro "rename_absurd" : tactic => `(tactic| (exfalso; rename_i hx; first
   | exact hx _ _ _ rfl rfl rfl | exact hx _ _ _ _ rfl rfl rfl rfl
   | exact hx _ _ _ _ _ rfl rfl rfl rfl rfl))
 
+@[simp] theorem byteLenE_rename (f : Nat → Nat) : ∀ (k : Nat) (y : Expr),
+    (byteLenE k y).rename f = byteLenE k (y.rename f)
+  | 0, _ => rfl
+  | k + 1, y => by simp [byteLenE, Expr.rename, byteLenE_rename f k]
+
 /-- **One plain instruction from a renamed state**: the renamed next state, and a node that maps
 renamed continuations to the renamed tree. -/
 theorem plainStep_rename {cfg : Cfg} {σ σ' : SymState} {op : PlainOp} {node : Tree → Tree}
@@ -587,6 +592,15 @@ theorem plainStep_rename {cfg : Cfg} {σ σ' : SymState} {op : PlainOp} {node : 
   split at h <;> (repeat' split at h) <;> (try cases h) <;> (try contradiction)
   all_goals
     first
+    | (simp only [List.map_cons]
+       split
+       · rename_i hx; simp_all
+       · rename_i hx; simp_all
+       · refine ⟨_, ?_, fun _ => rfl⟩
+         simp only [Except.ok.injEq, Prod.mk.injEq, true_and, SymState.mk.injEq]
+         refine ⟨?_, ?_, trivial⟩
+         · simp only [byteLenE_rename, List.map_nil]
+         · rw [← mk_rename]; rfl)
     | (simp [Expr.rename, Data.rename, Tree.rename, ← mk_rename, ← wordOf_rename, ← offBase_rename,
         offDisp_rename, readAt_rename, Mem.put_rename, Size.grow_rename, Size.grows_rename, chargeMem_rename,
         Data.mkCd_rename, Data.mkPart_rename, Data.mkRd_rename, Data.mkZeros_rename, Data.mkLit_rename,

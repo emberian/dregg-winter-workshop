@@ -214,10 +214,11 @@ def stuckAt (pc : Nat) (why : Stuck.Why) : Except Stuck Tree → Bool
   | .error st => st.pc == pc && st.why == why
   | _ => false
 
--- `name()` lifts in `exec` past its memory writes at offsets computed from the stored string and
--- the `RETURN` whose length is the string's, read from storage (a range node, `Tree.retR`); it
--- stops at the `EXP` at pc 302, whose exponent is a word of the run (operand 1).
-#guard stuckAt 302 (.literal 1) (exec { selector := some 0x06fdde03, cdsize := some 4 }
+-- `name()` lifts in `exec` past its memory writes at offsets computed from the stored string, the
+-- `RETURN` whose length is the string's, read from storage (a range node, `Tree.retR`), and the
+-- `EXP` at pc 302, whose exponent is a word of the run (a charge over its byte length,
+-- `byteLenE`); both sides of the loop that copies the string are lifted until the fuel runs out.
+#guard stuckAt 322 .fuel (exec { selector := some 0x06fdde03, cdsize := some 4 }
     table.getOp table.jumpOk 600 .entry)
 
 /-! ## The traced trees run as Jaune runs the call -/

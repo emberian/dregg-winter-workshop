@@ -123,6 +123,20 @@ theorem expGuards_cont {env : Env} {σ : SymState} {x : Expr} {n : Nat} (hn : n 
     subst this
     exact lo hx
 
+/-- A tree that runs as one that describes the run describes it. -/
+theorem Cont.of_run_eq {env : Env} {σ : SymState} {t t' : Tree} (h : Cont env σ t)
+    (e : ∀ s, t'.run env s = t.run env s) : Cont env σ t' :=
+  fun s hm => (e (strip s)) ▸ h s hm
+
+/-- The charge of `EXP` over the word `byteLenE 32 x` (`growR` with no memory range) runs as the
+charge for the exponent's significant bytes. -/
+theorem growR_exp_run (env : Env) (x : Expr) (sz : Size) (k : Tree) (s : Frame.State) :
+    (Tree.growR Gas.exp 0 Gas.expByte (byteLenE 32 x) sz [] k).run env s =
+      (Tree.charge (expCharge (byteLen (x.eval env).toNat)) k).run env s := by
+  simp only [Tree.run, byteLenE_eval32, expCosts, List.map_nil, memorySizeAfterAccesses, Nat.sub_self,
+    Nat.zero_mul, Nat.add_zero, expCharge]
+  rfl
+
 /-! ## One instruction -/
 
 theorem plainStep_cont {env : Env} {cfg : Cfg} (hcfg : cfg.Holds env.ctx) {ev : Option Steps}
@@ -287,6 +301,7 @@ theorem plainStep_cont {env : Env} {cfg : Cfg} (hcfg : cfg.Holds env.ctx) {ev : 
       · cases h
         exact expGuards_cont (byteLen_go_le 32 _) fun hn => (exp_lifts hcfg hat heq hlen hn).cont hk
       · cases h
+        exact Cont.of_run_eq ((exp_lifts hcfg hat heq hlen rfl).cont hk) (growR_exp_run env _ _ _)
     · cases h
   · split at h
     · rename_i m hms

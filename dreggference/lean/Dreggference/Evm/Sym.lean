@@ -1050,6 +1050,12 @@ def haltLits : HaltOp → List Nat
   | .return_ | .revert => [0, 1]
   | _ => []
 
+/-- The number of significant bytes of the word `x` (`byteLen`) as a word, from its low `k` bytes
+on: one for each of `x`, `x >> 8`, ..., `x >> 8 (k - 1)` that is nonzero (`byteLenE_eval32`). -/
+def byteLenE : Nat → Expr → Expr
+  | 0, _ => .lit 0
+  | k + 1, y => .op2 .add (.op1 .iszero (.op1 .iszero y)) (byteLenE k (.op2 .shr (.lit 8) y))
+
 /-- The guards that an exponent `x` has `n` significant bytes: below `256 ^ n` and, for `n > 0`,
 not below `256 ^ (n - 1)`. -/
 def expGuards (x : Expr) (n : Nat) (k : Tree) : Tree :=
@@ -1073,7 +1079,8 @@ def rdCopyR (j : Nat) (o n : Expr) (c : Tree → Tree) : Tree → Tree :=
 
 /-- One plain instruction: the tree node it adds and the next symbolic state, or where the lifter
 stops. `ev` is the execution `trace` follows; it is read only for the size of a symbolic
-exponent of `EXP`. -/
+exponent of `EXP`, which `trace` guards; `exec` charges for it by the word `byteLenE 32 x`
+(`growR` with no memory range), so a template's shape does not depend on the exponent. -/
 def plainStep (cfg : Cfg) (ev : Option Steps) (σ : SymState) (op : PlainOp) :
     Except Stuck ((Tree → Tree) × SymState) :=
   let next := σ.pc + 1
@@ -1242,7 +1249,7 @@ def plainStep (cfg : Cfg) (ev : Option Steps) (σ : SymState) (op : PlainOp) :
       | x, some f =>
         let n := byteLen (f.word σ.obs 1 % W)
         .ok (fun k => expGuards x n (.charge (expCharge n) k), σ')
-      | _, none => stuck (.literal 1)
+      | x, none => .ok (fun k => .growR Gas.exp 0 Gas.expByte (byteLenE 32 x) σ.msize [] k, σ')
     | _ => stuck .stack
   | .msize =>
     match σ.msize with
