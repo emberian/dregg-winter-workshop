@@ -43,6 +43,198 @@ def effMetered : PlainOp → Nat → Nat → Bool
   | .selfbalance, 0, 1 | .gas, 0, 1 | .returndatasize, 0, 1 | .tstore, 2, 0 => true
   | _, _, _ => false
 
+/-! ## Calls -/
+
+/-- What a call instruction does to the gas, by its outcome. -/
+def CallGas (ctx : CallContext) (op : MessageOp) (vs : List U256) (G C stip : Nat) (e : Frame.State) :
+    MessageOp.Outcome → Prop
+  | .done (.error _) => ¬ C ≤ G ∨ (op = .call ∧ ctx.isStatic = true ∧ vs.getD 2 0 ≠ 0)
+  | .done (.ok s) => C ≤ G ∧ ¬ (op = .call ∧ ctx.isStatic = true ∧ vs.getD 2 0 ≠ 0) ∧
+      s.machine.gasLeft = G - C + stip ∧ s.substate.refund = e.substate.refund
+  | .spawn child _ => C ≤ G ∧ ¬ (op = .call ∧ ctx.isStatic = true ∧ vs.getD 2 0 ≠ 0) ∧
+      child.checkpoint.machine.gasLeft = G - C ∧ child.checkpoint.substate.refund = e.substate.refund ∧
+      child.message.gas = stip ∧ child.checkpoint.machine.stack = []
+
+/-- The account words a call instruction's price reads are the state's: the code address's
+coldness, its delegation and the delegate's coldness, and its emptiness. -/
+structure CallWords (env : Env) (vs : List U256) (i : Nat) (e : Frame.State) : Prop where
+  cold : env.gas.cold i = decide ((vs.getD 1 0).toAddress ∉ e.substate.accessedAddresses)
+  dcold : env.gas.dcold i = if env.ctx.block.rules.delegationEnabled then
+      (getDelegatedCodeAddress (e.world.state.get (vs.getD 1 0).toAddress).code).map
+        (fun d => decide (d ∉ e.substate.accessedAddresses.insert (vs.getD 1 0).toAddress)) else none
+  empty : env.gas.empty i = (e.world.state.get (vs.getD 1 0).toAddress).isEmpty
+
+set_option hygiene false in
+local macro "call_gas" : tactic => `(tactic| (
+  by_cases hw : a1.toAddress ∈ e.substate.accessedAddresses <;>
+  cases hde : env.ctx.block.rules.delegationEnabled <;>
+  rcases hdl : getDelegatedCodeAddress (e.world.state.get a1.toAddress).code with _ | d <;>
+  simp only [hw, hde, hdl, decide_true, decide_false, not_true_eq_false, not_false_eq_true, ite_true, ite_false,
+    Bool.false_eq_true, Option.map_none, Option.map_some, List.getD_cons_zero, List.getD_cons_succ,
+    Nat.reduceAdd, Substate.addAccessedAddress, U256.toNat_zero] at hc hd ⊢
+  all_goals (try (by_cases hdw : d ∈ e.substate.accessedAddresses.insert a1.toAddress <;>
+    simp only [hdw, decide_true, decide_false, not_true_eq_false, not_false_eq_true, ite_true, ite_false,
+      Bool.false_eq_true] at hd ⊢))
+  all_goals generalize calculateMemoryGasCost _ - calculateMemoryGasCost msize = ext
+  all_goals generalize MessageCall.gasCostAndChildGas _ _ _ _ _ = cs
+  all_goals obtain ⟨c1, c2⟩ := cs
+  all_goals by_cases hg : c1 + ext ≤ e.machine.gasLeft
+  all_goals simp [Machine.chargeGas, safeSub, hg, CallGas, prepareCall.step, MessageOp.Outcome.ofExcept,
+    Frame.State.withReturnData, Frame.State.withMachine, Frame.State.extendMemoryForAccesses, pure, Except.pure]
+  all_goals by_cases hdp : env.ctx.depthLeft = 0
+  all_goals try simp [hdp, Machine.extendMemoryForAccesses, Frame.State.push, Frame.State.liftMachine, Machine.push,
+    Frame.State.withGasLeft, Frame.State.withReturnData, Frame.State.withMachine, Frame.State.gasLeft, callMessage,
+    bind, Except.bind, pure, Except.pure, MessageOp.Outcome.ofExcept, Except.assert]
+  all_goals try simp_all [Machine.extendMemoryForAccesses, Frame.State.push, Frame.State.liftMachine, Machine.push,
+    Frame.State.withGasLeft, Frame.State.withReturnData, Frame.State.withMachine, Frame.State.gasLeft, callMessage,
+    bind, Except.bind, pure, Except.pure, MessageOp.Outcome.ofExcept, Except.assert, prepareCall.step, CallGas]))
+
+theorem callStep_gas_static {env : Env} (hp : Priced env.ctx.block.rules) (op : MessageOp) (hop : op = .staticcall)
+    (vs : List U256) (hl : callArity op = some vs.length) (i msize off : Nat) (input : Bytes) (e : Frame.State)
+    (hw : CallWords env vs i e) :
+    let ext := expCosts msize [(callArg op vs 0, callArg op vs 1), (callArg op vs 2, callArg op vs 3)]
+    let cs := MessageCall.gasCostAndChildGas (callValue op vs).toNat (vs.getD 0 0).toNat
+      e.machine.gasLeft ext (callExtra env.ctx.block.rules env op vs i)
+    CallGas env.ctx op vs e.machine.gasLeft (cs.1 + ext) cs.2 e
+      (MessageOp.step env.ctx (bareCall e vs msize off input) op) := by
+  have hsg := hp.stateGas
+  have hacc := hp.access
+  obtain ⟨hc, hd, he⟩ := hw
+  subst hop
+  rcases vs with _ | ⟨a0, _ | ⟨a1, _ | ⟨a2, _ | ⟨a3, _ | ⟨a4, _ | ⟨a5, _ | ⟨a6, _ | ⟨_, _⟩⟩⟩⟩⟩⟩⟩⟩ <;>
+    simp [callArity] at hl
+  all_goals simp only [List.getD_cons_zero, List.getD_cons_succ] at hc hd he
+  all_goals simp only [MessageOp.step, hsg, hacc, bareCall, Frame.State.pop, Frame.State.popToNat, Frame.State.popToAddress,
+    Frame.State.liftMachineValue, Frame.State.liftMachine, Frame.State.chargeGas, bind, Except.bind,
+    Frame.State.withMachine, Machine.pop, Machine.popToNat, Machine.popToAddress, ForkRules.accessDelegation,
+    GasSchedule.accessDelegation, Frame.State.code, Frame.State.account, Frame.State.state,
+    Frame.State.addAccessedAddress, Frame.State.withSubstate, Frame.State.gasLeft, Frame.State.memoryExpansionCost,
+    Frame.State.accessedAddresses, callExtra, callValue, callArg, callInPos, acctPrice, hc, hd, he,
+    GasSchedule.accessCost, Machine.memoryExpansionCost, expCosts, callMem]
+  all_goals call_gas
+
+theorem callStep_gas_delegate {env : Env} (hp : Priced env.ctx.block.rules) (op : MessageOp) (hop : op = .delegatecall)
+    (vs : List U256) (hl : callArity op = some vs.length) (i msize off : Nat) (input : Bytes) (e : Frame.State)
+    (hw : CallWords env vs i e) :
+    let ext := expCosts msize [(callArg op vs 0, callArg op vs 1), (callArg op vs 2, callArg op vs 3)]
+    let cs := MessageCall.gasCostAndChildGas (callValue op vs).toNat (vs.getD 0 0).toNat
+      e.machine.gasLeft ext (callExtra env.ctx.block.rules env op vs i)
+    CallGas env.ctx op vs e.machine.gasLeft (cs.1 + ext) cs.2 e
+      (MessageOp.step env.ctx (bareCall e vs msize off input) op) := by
+  have hsg := hp.stateGas
+  have hacc := hp.access
+  obtain ⟨hc, hd, he⟩ := hw
+  subst hop
+  rcases vs with _ | ⟨a0, _ | ⟨a1, _ | ⟨a2, _ | ⟨a3, _ | ⟨a4, _ | ⟨a5, _ | ⟨a6, _ | ⟨_, _⟩⟩⟩⟩⟩⟩⟩⟩ <;>
+    simp [callArity] at hl
+  all_goals simp only [List.getD_cons_zero, List.getD_cons_succ] at hc hd he
+  all_goals simp only [MessageOp.step, hsg, hacc, bareCall, Frame.State.pop, Frame.State.popToNat, Frame.State.popToAddress,
+    Frame.State.liftMachineValue, Frame.State.liftMachine, Frame.State.chargeGas, bind, Except.bind,
+    Frame.State.withMachine, Machine.pop, Machine.popToNat, Machine.popToAddress, ForkRules.accessDelegation,
+    GasSchedule.accessDelegation, Frame.State.code, Frame.State.account, Frame.State.state,
+    Frame.State.addAccessedAddress, Frame.State.withSubstate, Frame.State.gasLeft, Frame.State.memoryExpansionCost,
+    Frame.State.accessedAddresses, callExtra, callValue, callArg, callInPos, acctPrice, hc, hd, he,
+    GasSchedule.accessCost, Machine.memoryExpansionCost, expCosts, callMem]
+  all_goals call_gas
+
+theorem callStep_gas_callcode {env : Env} (hp : Priced env.ctx.block.rules) (op : MessageOp) (hop : op = .callcode)
+    (vs : List U256) (hl : callArity op = some vs.length) (i msize off : Nat) (input : Bytes) (e : Frame.State)
+    (hw : CallWords env vs i e) :
+    let ext := expCosts msize [(callArg op vs 0, callArg op vs 1), (callArg op vs 2, callArg op vs 3)]
+    let cs := MessageCall.gasCostAndChildGas (callValue op vs).toNat (vs.getD 0 0).toNat
+      e.machine.gasLeft ext (callExtra env.ctx.block.rules env op vs i)
+    CallGas env.ctx op vs e.machine.gasLeft (cs.1 + ext) cs.2 e
+      (MessageOp.step env.ctx (bareCall e vs msize off input) op) := by
+  have hsg := hp.stateGas
+  have hacc := hp.access
+  obtain ⟨hc, hd, he⟩ := hw
+  subst hop
+  rcases vs with _ | ⟨a0, _ | ⟨a1, _ | ⟨a2, _ | ⟨a3, _ | ⟨a4, _ | ⟨a5, _ | ⟨a6, _ | ⟨_, _⟩⟩⟩⟩⟩⟩⟩⟩ <;>
+    simp [callArity] at hl
+  all_goals simp only [List.getD_cons_zero, List.getD_cons_succ] at hc hd he
+  all_goals simp only [MessageOp.step, hsg, hacc, bareCall, Frame.State.pop, Frame.State.popToNat, Frame.State.popToAddress,
+    Frame.State.liftMachineValue, Frame.State.liftMachine, Frame.State.chargeGas, bind, Except.bind,
+    Frame.State.withMachine, Machine.pop, Machine.popToNat, Machine.popToAddress, ForkRules.accessDelegation,
+    GasSchedule.accessDelegation, Frame.State.code, Frame.State.account, Frame.State.state,
+    Frame.State.addAccessedAddress, Frame.State.withSubstate, Frame.State.gasLeft, Frame.State.memoryExpansionCost,
+    Frame.State.accessedAddresses, callExtra, callValue, callArg, callInPos, acctPrice, hc, hd, he,
+    GasSchedule.accessCost, Machine.memoryExpansionCost, expCosts, callMem]
+  all_goals by_cases hb : (e.world.state.get env.ctx.recipient).balance < a2 <;> call_gas
+
+theorem callStep_gas_call {env : Env} (hp : Priced env.ctx.block.rules) (op : MessageOp) (hop : op = .call)
+    (vs : List U256) (hl : callArity op = some vs.length) (i msize off : Nat) (input : Bytes) (e : Frame.State)
+    (hw : CallWords env vs i e) :
+    let ext := expCosts msize [(callArg op vs 0, callArg op vs 1), (callArg op vs 2, callArg op vs 3)]
+    let cs := MessageCall.gasCostAndChildGas (callValue op vs).toNat (vs.getD 0 0).toNat
+      e.machine.gasLeft ext (callExtra env.ctx.block.rules env op vs i)
+    CallGas env.ctx op vs e.machine.gasLeft (cs.1 + ext) cs.2 e
+      (MessageOp.step env.ctx (bareCall e vs msize off input) op) := by
+  have hsg := hp.stateGas
+  have hacc := hp.access
+  obtain ⟨hc, hd, he⟩ := hw
+  subst hop
+  rcases vs with _ | ⟨a0, _ | ⟨a1, _ | ⟨a2, _ | ⟨a3, _ | ⟨a4, _ | ⟨a5, _ | ⟨a6, _ | ⟨_, _⟩⟩⟩⟩⟩⟩⟩⟩ <;>
+    simp [callArity] at hl
+  all_goals simp only [List.getD_cons_zero, List.getD_cons_succ] at hc hd he
+  all_goals simp only [MessageOp.step, hsg, hacc, bareCall, Frame.State.pop, Frame.State.popToNat, Frame.State.popToAddress,
+    Frame.State.liftMachineValue, Frame.State.liftMachine, Frame.State.chargeGas, bind, Except.bind,
+    Frame.State.withMachine, Machine.pop, Machine.popToNat, Machine.popToAddress, ForkRules.accessDelegation,
+    GasSchedule.accessDelegation, Frame.State.code, Frame.State.account, Frame.State.state,
+    Frame.State.addAccessedAddress, Frame.State.withSubstate, Frame.State.gasLeft, Frame.State.memoryExpansionCost,
+    Frame.State.accessedAddresses, callExtra, callValue, callArg, callInPos, acctPrice, hc, hd, he,
+    GasSchedule.accessCost, Machine.memoryExpansionCost, expCosts, callMem]
+  all_goals cases hst : env.ctx.isStatic <;> by_cases hv : a2 = 0 <;>
+    by_cases hb : (e.world.state.get env.ctx.recipient).balance < a2 <;> call_gas
+
+/-- What a child adds to its caller's refund counter: a success's counter; nothing otherwise. -/
+def refundOf : Frame.Result → Int
+  | .success _ _ _ _ sub _ => sub.refund
+  | _ => 0
+
+/-- **A caller resumes with its child's gas left and refund.** Without state gas, from a checkpoint
+with an empty stack (a call instruction's bare state), the caller goes on with the checkpoint's gas
+left plus the child's and the checkpoint's refund counter plus a success's. -/
+theorem resumeCaller_gas {rules : ForkRules} (hsg : rules.stateGas = none) (child : Frame) (p : Pending)
+    (hst : child.checkpoint.machine.stack = []) (r : Frame.Result) :
+    ∃ s, resumeCaller rules child p (.ok r) = .ok s ∧
+      s.machine.gasLeft = child.checkpoint.machine.gasLeft + r.gasLeft ∧
+      s.substate.refund = child.checkpoint.substate.refund + refundOf r := by
+  cases r <;>
+    simp [resumeCaller, resume, hsg, absorbMeters, hst, finishTarget, refundOf, Frame.Result.gasLeft,
+      Frame.Result.failed, Substate.absorb, Substate.keepTouch, bind, Except.bind, pure, Except.pure] <;>
+    (try split) <;> simp_all
+
+theorem callStep_gas {env : Env} (hp : Priced env.ctx.block.rules) (op : MessageOp) (vs : List U256)
+    (hl : callArity op = some vs.length) (i msize off : Nat) (input : Bytes) (e : Frame.State)
+    (hw : CallWords env vs i e) :
+    let ext := expCosts msize [(callArg op vs 0, callArg op vs 1), (callArg op vs 2, callArg op vs 3)]
+    let cs := MessageCall.gasCostAndChildGas (callValue op vs).toNat (vs.getD 0 0).toNat
+      e.machine.gasLeft ext (callExtra env.ctx.block.rules env op vs i)
+    CallGas env.ctx op vs e.machine.gasLeft (cs.1 + ext) cs.2 e
+      (MessageOp.step env.ctx (bareCall e vs msize off input) op) := by
+  cases op <;> simp only [callArity, reduceCtorEq] at hl
+  · exact callStep_gas_call hp _ rfl vs hl i msize off input e hw
+  · exact callStep_gas_callcode hp _ rfl vs hl i msize off input e hw
+  · exact callStep_gas_delegate hp _ rfl vs hl i msize off input e hw
+  · exact callStep_gas_static hp _ rfl vs hl i msize off input e hw
+
+/-- The gauge's recipient fields after a call are the gas words', and the transaction's original
+storage is the same. -/
+def PostCall (env : Env) (i : Nat) (e s : Frame.State) : Prop :=
+  (gaugeOf env.ctx s).warm = env.gas.warm i ∧ (gaugeOf env.ctx s).cur = env.gas.cur i ∧
+    origOf env.ctx s = origOf env.ctx e
+
+/-- What the gas words of call `i` say of the run at a call node: the account words the price reads
+(`CallWords`); an entry failure, which adds no refund; or a child whose settled result is a result
+with the child's gas left and refund; the recipient's fields after the caller resumes (`PostCall`). -/
+def CallMatch (sub : Frame → Option (Except Fault Frame.Result)) (env : Env) (i : Nat) (e : Frame.State)
+    (K : Frame.State → Prop) : MessageOp.Outcome → Prop
+  | .done (.error _) => True
+  | .done (.ok s) => env.gas.fail i = true ∧ env.gas.cref i = 0 ∧ PostCall env i e (strip s) ∧ K (strip s)
+  | .spawn child p => env.gas.fail i = false ∧ ∀ x, sub child = some x → ∃ r, x = .ok r ∧
+      r.gasLeft = env.gas.cgas i ∧ refundOf r = env.gas.cref i ∧
+      ∀ s, resumeCaller env.ctx.block.rules child p x = .ok s → PostCall env i e (strip s) ∧ K (strip s)
+
 /-- The nodes the meter covers. -/
 def Tree.metered : Tree → Bool
   | .charge _ k | .grow _ _ _ k | .sload _ k | .sstore _ _ k | .log _ _ k | .guard _ _ k => k.metered
@@ -51,7 +243,8 @@ def Tree.metered : Tree → Bool
   | .ret _ _ | .revert _ _ | .stop | .invalid | .retR _ _ _ | .revertR _ _ _ => true
   | .eff op args out k => effMetered op args.length out.length && k.metered
   | .extcopy args _ _ k => args.length == 4 && k.metered
-  | .call _ _ _ _ _ _ _ | .callR _ _ _ _ _ _ | .selfdestruct _ _ => false
+  | .call op args _ _ _ _ k | .callR op args _ _ _ k => (callArity op == some args.length) && k.metered
+  | .selfdestruct _ _ => false
 
 /-- **The gas words are the run's**, node by node along the run of `t` from `e` with children
 settled by `sub`. -/
@@ -81,7 +274,16 @@ def Tree.GasMatch (sub : Frame → Option (Except Fault Frame.Result)) (env : En
     env.gas.cold j = decide (((args.map (Expr.eval env)).getD 0 0).toAddress ∉ e.substate.accessedAddresses) ∧
     ∀ s, PlainOp.stepCore 0 env.ctx (bareCall e (args.map (·.eval env)) (msize.eval env) 0 []) .extcodecopy = .ok s →
       k.GasMatch sub env (strip s)
-  | .call _ _ _ _ _ _ _, _ | .callR _ _ _ _ _ _, _ => True
+  | .call op args msize input i _ k, e =>
+    CallWords env (args.map (fun x : Expr => x.eval env)) i e ∧
+    CallMatch sub env i e (k.GasMatch sub env) (MessageOp.step env.ctx (bareCall e (args.map (fun x : Expr => x.eval env))
+      (msize.eval env) (callArg op (args.map (fun x : Expr => x.eval env)) 0) (input.bytes env)) op)
+  | .callR op args msize h i k, e =>
+    CallWords env (args.map (fun x : Expr => x.eval env)) i e ∧
+    CallMatch sub env i e (k.GasMatch sub env) (MessageOp.step env.ctx (bareCall e (args.map (fun x : Expr => x.eval env))
+      (msize.eval env) (callArg op (args.map (fun x : Expr => x.eval env)) 0)
+      ((List.range (callArg op (args.map (fun x : Expr => x.eval env)) 1)).map
+        fun q => h.byte env (callArg op (args.map (fun x : Expr => x.eval env)) 0 + q))) op)
   | .ret _ _, _ | .revert _ _, _ | .stop, _ | .selfdestruct _ _, _ | .invalid, _ => True
   | .retR _ _ _, _ | .revertR _ _ _, _ => True
 
@@ -279,6 +481,74 @@ theorem extcopy_gauge {env : Env} (hp : Priced env.ctx.block.rules) (vs : List U
         first | rfl | exact ⟨rfl, rfl⟩ | skip
     · simp [hg, Except.toOption, Machine.memoryExpansionCost, expCosts, callMem]
 
+/-- One call node of `Tree.meter_runWith`, for any continuation `go` of the caller that is `off` or
+runs the rest. -/
+theorem meter_call_node (sub : Frame → Option (Except Fault Frame.Result)) (env : Env)
+    (hp : Priced env.ctx.block.rules) (op : MessageOp) (vs : List U256) (hl : callArity op = some vs.length)
+    (msize i : Nat) (input : Bytes) (e : Frame.State) (k : Tree)
+    (ih : ∀ e', k.GasMatch sub env e' →
+      MeterOk env (k.meter env.ctx.block.rules (origOf env.ctx e') env (gaugeOf env.ctx e')) (k.runWith sub env e'))
+    (go : Frame.State → Res) (hgo : ∀ s, go s = .off ∨ go s = k.runWith sub env (strip s))
+    (hw : CallWords env vs i e)
+    (hm : CallMatch sub env i e (k.GasMatch sub env) (MessageOp.step env.ctx (bareCall e vs msize (callArg op vs 0) input) op)) :
+    MeterOk env ((callMeter env.ctx.block.rules env op vs msize i (gaugeOf env.ctx e)).bind
+        (k.meter env.ctx.block.rules (origOf env.ctx e) env))
+      (match MessageOp.step env.ctx (bareCall e vs msize (callArg op vs 0) input) op with
+        | .done (.error (_, s)) => .halted (HaltView.of s)
+        | .done (.ok s) => go s
+        | .spawn child p =>
+          match sub child with
+          | none => .off
+          | some x =>
+            match resumeCaller env.ctx.block.rules child p x with
+            | .error out => Res.of out
+            | .ok s => go s) := by
+  have hcg := callStep_gas hp op vs hl i msize (callArg op vs 0) input e hw
+  dsimp only at hcg
+  have hg : (gaugeOf env.ctx e).gas = e.machine.gasLeft := rfl
+  generalize MessageOp.step env.ctx (bareCall e vs msize (callArg op vs 0) input) op = o at hcg hm
+  simp only [callMeter, hg]
+  generalize hext : expCosts msize [(callArg op vs 0, callArg op vs 1), (callArg op vs 2, callArg op vs 3)] = ext at hcg ⊢
+  generalize MessageCall.gasCostAndChildGas _ _ _ _ _ = cs at hcg ⊢
+  obtain ⟨c1, c2⟩ := cs
+  -- the gauge the meter goes on with, and the run's
+  have step : ∀ s', origOf env.ctx (strip s') = origOf env.ctx e → k.GasMatch sub env (strip s') →
+      gaugeOf env.ctx (strip s') = ⟨e.machine.gasLeft - (c1 + ext) + (if env.gas.fail i then c2 else env.gas.cgas i),
+        env.gas.warm i, env.gas.cur i, (gaugeOf env.ctx e).refund + env.gas.cref i⟩ →
+      MeterOk env (k.meter env.ctx.block.rules (origOf env.ctx e) env
+        ⟨e.machine.gasLeft - (c1 + ext) + (if env.gas.fail i then c2 else env.gas.cgas i),
+          env.gas.warm i, env.gas.cur i, (gaugeOf env.ctx e).refund + env.gas.cref i⟩) (go s') := by
+    intro s' ho hk hgs
+    rcases hgo s' with h | h
+    · rw [h]; exact MeterOk.off _ _
+    · rw [h, ← hgs, ← ho]; exact ih _ hk
+  rcases o with (⟨_, s⟩ | s) | ⟨child, p⟩
+  · simp only [CallGas] at hcg
+    by_cases hC : c1 + ext ≤ e.machine.gasLeft
+    · rcases hcg with h | h
+      · exact absurd hC h
+      · simp only [if_pos hC, if_pos h, Option.bind_none]; exact MeterOk.halted _ _
+    · simp only [if_neg hC, Option.bind_none]; exact MeterOk.halted _ _
+  · obtain ⟨hC, hns, hgas, hrf⟩ := hcg
+    obtain ⟨hf, hcr, ⟨hpw, hpc, hpo⟩, hk⟩ := hm
+    simp only [if_pos hC, if_neg hns, Option.bind_some]
+    refine step s hpo hk (Gauge.ext' ?_ (fun x => by rw [hpw]) (fun x => by rw [hpc]) ?_)
+    · show s.machine.gasLeft = _; rw [hgas, hf]; rfl
+    · show s.substate.refund = _; rw [hrf, hcr]; simp [gaugeOf]
+  · obtain ⟨hC, hns, hcpg, hcpr, hcg', hcps⟩ := hcg
+    obtain ⟨hf, hm⟩ := hm
+    simp only [if_pos hC, if_neg hns, Option.bind_some]
+    cases hx : sub child with
+    | none => exact MeterOk.off _ _
+    | some x =>
+      obtain ⟨r, rfl, hrg, hrr, hpost⟩ := hm x hx
+      obtain ⟨s, hs, hsg, hsr⟩ := resumeCaller_gas hp.stateGas child p hcps r
+      simp only [hs]
+      obtain ⟨⟨hpw, hpc, hpo⟩, hk⟩ := hpost s hs
+      refine step s hpo hk (Gauge.ext' ?_ (fun x => by rw [hpw]) (fun x => by rw [hpc]) ?_)
+      · show s.machine.gasLeft = _; rw [hsg, hcpg, hrg, hf]; rfl
+      · show s.substate.refund = _; rw [hsr, hcpr, hrr]; rfl
+
 /-- **A tree's meter is the gas of its run.** Under rules with EIP-2929 access and one gas
 dimension (`hp`), for every frame state `e` and every tree the meter covers: where the gas words
 are the run's (`hm`), the run of `t` from `e` with children settled by `sub` is `off`, or halts
@@ -457,10 +727,25 @@ theorem Tree.meter_runWith (sub : Frame → Option (Except Fault Frame.Result)) 
       · have := ih (strip s) hk (hm s hrun)
         rwa [show origOf env.ctx (strip s) = origOf env.ctx e from origOf_congr _ ((stepCore_created hrun).trans rfl)] at this
       · exact MeterOk.off _ _
-  | call _ _ _ _ _ _ _ _ => intro e hmt; simp [Tree.metered] at hmt
-  | callR _ _ _ _ _ _ _ => intro e hmt; simp [Tree.metered] at hmt
+  | call op args msize input i n k ih =>
+    intro e hmt hm
+    simp only [Tree.metered, Bool.and_eq_true, beq_iff_eq] at hmt
+    obtain ⟨hl, hk⟩ := hmt
+    obtain ⟨hw, hm⟩ := hm
+    simp only [Tree.meter, Tree.runWith]
+    exact meter_call_node sub env hp op (args.map (fun x : Expr => x.eval env)) (by rw [List.length_map]; exact hl)
+      (msize.eval env) i (input.bytes env) e k (fun e' h => ih e' hk h) _ (fun s => by split <;> simp) hw hm
+  | callR op args msize h i k ih =>
+    intro e hmt hm
+    simp only [Tree.metered, Bool.and_eq_true, beq_iff_eq] at hmt
+    obtain ⟨hl, hk⟩ := hmt
+    obtain ⟨hw, hm⟩ := hm
+    simp only [Tree.meter, Tree.runWith]
+    exact meter_call_node sub env hp op (args.map (fun x : Expr => x.eval env)) (by rw [List.length_map]; exact hl)
+      (msize.eval env) i _ e k (fun e' h => ih e' hk h) _ (fun s => by split <;> simp) hw hm
   | selfdestruct _ _ => intro e hmt; simp [Tree.metered] at hmt
 
-#assert_std_axioms effStep_sstore_static stepCore_created effRun_gauge extcopy_gauge Tree.meter_runWith
+#assert_std_axioms effStep_sstore_static stepCore_created effRun_gauge extcopy_gauge callStep_gas resumeCaller_gas
+  meter_call_node Tree.meter_runWith
 
 end Dreggference.Evm.Sym
