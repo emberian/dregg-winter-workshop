@@ -7,7 +7,7 @@ their openings and then one opening of all their tables together
 (`standard.rs` `compile_mode` with a `pool`: per child `verify_child` on
 `Input::held`, then `successor::record_pool` and `wire_pool`). Natively
 (`opening.rs`): `Key::prove_held` proves a child without its opening,
-`Key::replay_held` replays its KeccakCo, SelfShoutCo and `UnifiedStepCo`
+`Key::replay_held` replays its KeccakCo, PointerLinkCo and `UnifiedStepCo`
 proofs and leaves the claims an opening must prove, and `verify_bundle`
 checks one `pcs::forest` opening of every child's root at its claims, on a
 transcript that absorbs every child's end state. A held child leaves one
@@ -15,7 +15,7 @@ claim (`Input::held` requires `Held::single`): the unified argument's table
 claim `(o.rho, o.tableVal)`.
 
 * `Pool`: the child verifier with that split: `held` (KeccakCo and
-  SelfShoutCo, which yield the prior claims), `opens` (one child's own
+  PointerLinkCo, which yield the prior claims), `opens` (one child's own
   BinPcs opening at its table claim, `Key::close`/`verify_values`) and
   `pool` (one forest opening of all the children's roots at their claims,
   `verify_bundle`), with the unified argument, keys and geometry of
@@ -59,12 +59,12 @@ open Dsig.BinField
 set_option autoImplicit false
 
 /-- **A cycle child's verifier with its opening apart.** `H` is a held
-    child's KeccakCo and SelfShoutCo proofs with its root, `O` one child's
+    child's KeccakCo and PointerLinkCo proofs with its root, `O` one child's
     own opening, `Pf` a forest opening of several children. -/
 structure Pool (A ι H O Pf : Type) where
   /-- The child key of digest `d` (`CycleUnified.Parts.key`). -/
   key : Digest → Option (Shape × Key)
-  /-- KeccakCo and SelfShoutCo under the key of digest `d` accept the held
+  /-- KeccakCo and PointerLinkCo under the key of digest `d` accept the held
       part and yield the prior claims (`Key::replay_held` before
       `UnifiedStepCo`). -/
   held : Digest → H → List (List E × E) → Prop

@@ -5,7 +5,7 @@ import Dsig.Tactics.StdAxioms
 # `Dsig.Compiler.SlabLookup` — passes over lookup reads
 
 A lookup read (`ShoutReadRow`) costs its prover a one-hot query over the table and its verifier a
-share of the lookup argument (`dsig_slab::self_shout`); a table read by any read is committed as
+share of the lookup argument (`dsig_slab::pointer_link`); a table read by any read is committed as
 an arena of `2 ^ addrBits * tupleWords` words. A read whose answer is known without a lookup is
 cheaper as AND rows, which commit nothing new: `eqLin` rows have a zero `a` and `b` side. These
 passes find such reads. Each is a total function on circuits with a theorem that the result has
@@ -27,7 +27,7 @@ public words and its run order stand as they are.
 
 `wireConst` and `mergeReads` act on the flat reads, `wireIndex` on the blocks' template
 reads. A table no read reads any more is still declared; the interpreter commits an arena only
-for a table some read reads (`dsig_slab::slab_circuit`, one `SelfShoutCo` per table read).
+for a table some read reads (`dsig_slab::slab_circuit`, one indexed `PointerLinkCo` per table read).
 -/
 
 namespace Dsig.Compiler.SlabCall

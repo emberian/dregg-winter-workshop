@@ -147,7 +147,7 @@ theorem sealed_view {σ π ω ρ : Type} (m : Maps ι) {s : Shape ι} {c : Carry
 `Cycle::advance_sealed` (`dsig-sheetpan/src/transition/prefix/terminal.rs`) proves the last node
 with `dsig_slab::zk::ZkSlabProver`: the table is committed with a bank of pads and with uniform
 words, the key's coprocessors run in `dsig_slab::hidden`'s mode in key order (every `KeccakCo`
-of the key, the `SelfShoutCo` lookup, then `UnifiedStepCo`), and the uniform opening answers the
+of the key, the `PointerLinkCo` lookup, then `UnifiedStepCo`), and the uniform opening answers the
 linear queries they leave: the evaluation claims, and one word claim `W` on the bank, the bank
 queries folded by one challenge (`dsig_slab::zk::fold_bank_queries`). At fixed verifier coins run
 `j` shows `Dsig.Crypto.HiddenAlgebra.view` of its clear messages and product factors (what its
