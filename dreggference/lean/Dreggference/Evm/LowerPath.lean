@@ -118,7 +118,9 @@ def formSame? (bo : Option Expr) (D : Nat) (wb : Option Expr) (W : Nat) : Option
   | _, _ => none
 
 /-- Whether the word of form `(bo, D)` is undecided against a window word of the write of `d` at
-`c + o`: its form neither equals nor differs from one of them (the lowering would select on it). -/
+`c + o`: its form neither equals nor differs from one of them (the lowering would select on it). A word of a whole-word write at a base not known to be aligned,
+read at that base's aligned word (`ualA`), is computed from the word beneath (`merge0`, `merge1`),
+not read as a record of the memory after the write. -/
 def undecided (bo : Option Expr) (D : Nat) (c : Expr) (o : Nat) (d : Data) : Bool :=
   (List.range (winCount (((baseForm c).2 + o) % 32) d.size)).any fun k =>
     (formSame? bo D (baseForm c).1 (32 * (((baseForm c).2 + o) / 32) + 32 * k)).isNone
@@ -150,7 +152,10 @@ def Expr.planS (dfd : List Nat) (rec : Bool) (e : Expr) (st : Plan × List Expr)
   | .load h x => h.planLoad dfd rec x (x.planS dfd rec (st.1, e :: st.2))
   | .word d => match d with
     | .rd _ _ 32 .nil => ({ st.1 with base := addP st.1.base e }, e :: st.2)
-    | _ => d.planS dfd rec (st.1, e :: st.2)
+    | .mem h b 0 32 .nil =>
+      if b.unal then h.planWords dfd rec (some (ualA b)) [0, 32] (b.planS dfd rec (st.1, e :: st.2))
+      else (Data.mem h b 0 32 .nil).planS dfd rec (st.1, e :: st.2)
+    | d => d.planS dfd rec (st.1, e :: st.2)
   | .keccakR h x l =>
     let st' := l.planS dfd rec (x.planS dfd rec (st.1, e :: st.2))
     ({ st'.1 with reqs := addReq st'.1.reqs (h, x, l) }, st'.2)
@@ -210,8 +215,9 @@ def Mem.planWords (dfd : List Nat) (rec : Bool) (bo : Option Expr) (ds : List Na
   | .copy h c s o l, st =>
     (ds.foldl (fun pl d => { pl with mems := addMem pl.mems (.copy h c s o l, bo, d) }) st.1, st.2)
   | .write h c o d, st =>
-    let here := if rec then ds.filter (fun D => undecided bo D c o d) else []
-    let rest := if rec then ds.filter (fun D => !undecided bo D c o d) else ds
+    let uh := (unalV? c o d).isSome && optBeqP bo (some (ualA c))
+    let here := if rec && !uh then ds.filter (fun D => undecided bo D c o d) else []
+    let rest := if rec && !uh then ds.filter (fun D => !undecided bo D c o d) else ds
     let hit := fun D => winHit ⟨bo.map (·, []), D⟩ c o d
     let down := rest.filter fun D => match hit D with | .cover _ => false | _ => true
     let opn := rest.any fun D => match hit D with | .open => true | _ => false
@@ -460,11 +466,12 @@ def memProbe (e : Expr) : Nat × Bool :=
   let P : PathSpec := { plan := pl, defs := [], conds := [], outs := [e] }
   (pl.mems.length, lowered (SlabM.build (lowerPath P)))
 
-/- A segment's word at a computed address of its entry memory is one record; through a write at
-another computed address it is that record and the written word, selected on the addresses; 32
-bytes at the literal 36 are two records, the words at 32 and 64. -/
-#guard memProbe (.word (.mem (.entry 0) (.obs 0) 0 32 .nil)) == (1, true)
-#guard memProbe (.word (.mem (.write (.entry 0) (.obs 1) 0 (.cons (.obs 2) .nil)) (.obs 0) 0 32 .nil)) == (1, true)
+/- A segment's word at a computed address of its entry memory, not known aligned, is two records,
+the aligned words it overlaps (`ualWord`); through a write at another computed address they are
+the two records of the memory after the write (the table resolves the addresses); 32 bytes at the
+literal 36 are two records, the words at 32 and 64. -/
+#guard memProbe (.word (.mem (.entry 0) (.obs 0) 0 32 .nil)) == (2, true)
+#guard memProbe (.word (.mem (.write (.entry 0) (.obs 1) 0 (.cons (.obs 2) .nil)) (.obs 0) 0 32 .nil)) == (2, true)
 #guard memProbe (.word (.mem (.entry 0) (.lit 0) 36 32 .nil)) == (2, true)
 #guard memProbe (.keccak (.mem (.write (.entry 0) (.obs 1) 4 (.part (.obs 2) 28 4 .nil)) (.obs 0) 0 64 .nil)) == (2, true)
 

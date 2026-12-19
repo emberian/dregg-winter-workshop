@@ -643,4 +643,282 @@ theorem memWord_write_cover (env : Env) {w : Nat → BitVec 64} (h : Mem) (c : E
   rw [Bytes.toU256_eq _ (by omega)]
 #assert_std_axioms memWord_write_miss memWord_write_cover
 
+/-! ## Words at an address not known to be aligned
+
+A scalar access at a computed base `b` (an `MLOAD` or `MSTORE` whose address is a word of the run,
+often 4 mod 32 at ABI offsets) reads or writes the one or two aligned words its 32 bytes overlap:
+`b = A + s` with `A = b - b mod 32` and `s = b mod 32`. Read: the word at `b` is the word at `A`
+shifted left by `8 s` bits plus the word at `A + 32` shifted right by `256 - 8 s` (`memWord_unal`).
+Write: the word at `A` keeps its first `s` bytes and takes the value's first `32 - s`
+(`merge0`), the word at `A + 32` takes the value's last `s` bytes and keeps its last `32 - s`
+(`merge1`, the word itself when `s = 0`), every other aligned word is unchanged
+(`memWord_write_unal`). Only shifts and additions of disjoint parts: the lowering's variable
+shifts (`shlL`, `shrL`) and adders, a fixed shape whatever `s` is. -/
+
+/-- A base's offset in its aligned word, the aligned word, the offset in bits, and its complement
+to 256, as expressions. -/
+def ualS (b : Expr) : Expr := .op2 .mod b (.lit 32)
+def ualA (b : Expr) : Expr := .op2 .sub b (ualS b)
+def ualS8 (b : Expr) : Expr := .op2 .shl (.lit 3) (ualS b)
+def ualR (b : Expr) : Expr := .op2 .sub (.lit 256) (ualS8 b)
+
+theorem ualS_eval (env : Env) (b : Expr) : ((ualS b).eval env).toNat = (b.eval env).toNat % 32 := by
+  show (b.eval env % Nat.toU256 32).toNat = _
+  have h32 : (Nat.toU256 32).toNat = 32 := toNat_lit_small (by decide)
+  rw [U256.toNat_mod (fun h => by rw [h] at h32; exact absurd h32 (by decide)), h32]
+
+theorem ualA_eval (env : Env) (b : Expr) :
+    ((ualA b).eval env).toNat = (b.eval env).toNat - (b.eval env).toNat % 32 := by
+  show (b.eval env - (ualS b).eval env).toNat = _
+  rw [U256.toNat_sub_eq_of_le _ _ (U256.le_iff_toNat_le_toNat.2 (by rw [ualS_eval]; exact Nat.mod_le _ _)),
+    ualS_eval]
+
+theorem ualS8_eval (env : Env) (b : Expr) : ((ualS8 b).eval env).toNat = 8 * ((b.eval env).toNat % 32) := by
+  show ((ualS b).eval env <<< (Nat.toU256 3).toNat).toNat = _
+  rw [toNat_lit_small (by decide), U256.toNat_shiftLeft, ualS_eval, Nat.shiftLeft_eq,
+    Nat.mod_eq_of_lt (by have := Nat.mod_lt (b.eval env).toNat (show 32 > 0 by decide); omega)]
+  show _ * 8 = _
+  omega
+
+theorem ualR_eval (env : Env) (b : Expr) :
+    ((ualR b).eval env).toNat = 256 - 8 * ((b.eval env).toNat % 32) := by
+  show (Nat.toU256 256 - (ualS8 b).eval env).toNat = _
+  have h256 : (Nat.toU256 256).toNat = 256 := toNat_lit_small (by decide)
+  have hs := Nat.mod_lt (b.eval env).toNat (show 32 > 0 by decide)
+  rw [U256.toNat_sub_eq_of_le _ _ (U256.le_iff_toNat_le_toNat.2 (by rw [ualS8_eval, h256]; omega)),
+    ualS8_eval, h256]
+
+theorem two_pow_8 (k : Nat) : (2 : Nat) ^ (8 * k) = 256 ^ k := by rw [Nat.pow_mul]
+
+/-- **The word at `A + s` from the words at `A` and `A + 32`** (`s < 32`). -/
+theorem memWord_unal (env : Env) (h : Mem) (A s : Nat) (hs : s < 32) :
+    memWord env h (A + s) =
+      (memWord env h A <<< (8 * s)) + (memWord env h (A + 32) >>> (256 - 8 * s)) := by
+  apply U256.toNat_inj
+  have hq : (256 : Nat) ^ 32 = 256 ^ s * 256 ^ (32 - s) := by rw [← Nat.pow_add]; congr 1; omega
+  have hp : 0 < (256 : Nat) ^ s := Nat.pow_pos (by decide)
+  have hr : 0 < (256 : Nat) ^ (32 - s) := Nat.pow_pos (by decide)
+  have h256 : (2 : Nat) ^ 256 = 256 ^ 32 := by rw [show 256 = 8 * 32 by rfl, two_pow_8]
+  have h8 : 256 - 8 * s = 8 * (32 - s) := by omega
+  generalize hW0 : (memWord env h A).toNat = X0
+  generalize hW1 : (memWord env h (A + 32)).toNat = X1
+  have hX0 : X0 < 256 ^ 32 := by rw [← hW0, ← h256]; exact U256.toNat_lt _
+  have hX1 : X1 < 256 ^ 32 := by rw [← hW1, ← h256]; exact U256.toNat_lt _
+  -- the right side
+  have hl : ((memWord env h A <<< (8 * s)).toNat) = X0 % 256 ^ (32 - s) * 256 ^ s := by
+    rw [U256.toNat_shiftLeft, hW0, Nat.shiftLeft_eq, two_pow_8, h256, hq, Nat.mul_comm (256 ^ s) (256 ^ (32 - s)),
+      Nat.mul_mod_mul_right]
+  have hr' : ((memWord env h (A + 32) >>> (256 - 8 * s)).toNat) = X1 / 256 ^ (32 - s) := by
+    rw [U256.toNat_shiftRight, hW1, Nat.shiftRight_eq_div_pow, h8, two_pow_8]
+  have hdiv : X1 / 256 ^ (32 - s) < 256 ^ s := by
+    rw [Nat.div_lt_iff_lt_mul hr, ← hq]; exact hX1
+  have hmod : X0 % 256 ^ (32 - s) < 256 ^ (32 - s) := Nat.mod_lt _ hr
+  have hsum : X0 % 256 ^ (32 - s) * 256 ^ s + X1 / 256 ^ (32 - s) < 256 ^ 32 := by
+    rw [hq]
+    calc X0 % 256 ^ (32 - s) * 256 ^ s + X1 / 256 ^ (32 - s)
+        < X0 % 256 ^ (32 - s) * 256 ^ s + 256 ^ s := by omega
+      _ = (X0 % 256 ^ (32 - s) + 1) * 256 ^ s := by rw [Nat.add_mul, Nat.one_mul]
+      _ ≤ 256 ^ (32 - s) * 256 ^ s := Nat.mul_le_mul_right _ hmod
+      _ = 256 ^ s * 256 ^ (32 - s) := Nat.mul_comm _ _
+  rw [U256.toNat_add_eq_of_add_no_overflow _ _ (by unfold U256.AddNoOverflow; rw [hl, hr', h256]; exact hsum), hl, hr']
+  -- the left side
+  have hb : memBytes env h (A + s) 32 = Jaune.List.sliceD (memBytes env h A 64) s 32 0 := by
+    rw [sliceD_memBytes env h A s 32 64 (by omega)]
+  have h64 : Bytes.toNat (memBytes env h A 64) = X0 * 256 ^ 32 + X1 := by
+    rw [show (64 : Nat) = 32 + 32 by rfl, memBytes_add, toNat_app, length_memBytes, ← hW0, ← hW1]
+    unfold memWord
+    rw [Bytes.toU256_toNat _ (by rw [length_memBytes]), Bytes.toU256_toNat _ (by rw [length_memBytes])]
+  unfold memWord
+  rw [Bytes.toU256_toNat _ (by rw [length_memBytes]), hb, toNat_sliceD, length_memBytes, h64,
+    show (256 : Nat) ^ 64 = 256 ^ 32 * 256 ^ 32 by rw [← Nat.pow_add]]
+  rw [Nat.mul_div_mul_right _ _ (Nat.pow_pos (by decide) : 0 < (256 : Nat) ^ 32),
+    Nat.mod_mul_right_div_self]
+  have e1 : (X0 * 256 ^ 32 + X1) * 256 ^ s / 256 ^ 32 = X0 * 256 ^ s + X1 / 256 ^ (32 - s) := by
+    rw [Nat.add_mul, hq, show X0 * (256 ^ s * 256 ^ (32 - s)) * 256 ^ s = (X0 * 256 ^ s) * (256 ^ s * 256 ^ (32 - s)) by
+      rw [Nat.mul_assoc, Nat.mul_assoc, Nat.mul_comm (256 ^ (32 - s)) (256 ^ s), ← Nat.mul_assoc X0],
+      Nat.add_comm, Nat.add_mul_div_right _ _ (Nat.mul_pos hp hr), Nat.add_comm,
+      show X1 * 256 ^ s = 256 ^ s * X1 from Nat.mul_comm _ _, Nat.mul_div_mul_left _ _ hp]
+  rw [e1, hq]
+  have e2 : X0 * 256 ^ s + X1 / 256 ^ (32 - s) =
+      X0 / 256 ^ (32 - s) * (256 ^ s * 256 ^ (32 - s)) + (X0 % 256 ^ (32 - s) * 256 ^ s + X1 / 256 ^ (32 - s)) := by
+    have hX := Nat.div_add_mod X0 (256 ^ (32 - s))
+    generalize X0 / 256 ^ (32 - s) = q0 at hX ⊢
+    generalize X0 % 256 ^ (32 - s) = m0 at hX ⊢
+    subst hX
+    rw [Nat.add_mul, Nat.mul_comm (256 ^ (32 - s)) q0, Nat.mul_assoc, Nat.mul_comm (256 ^ (32 - s)) (256 ^ s),
+      Nat.add_assoc]
+  rw [e2, Nat.add_comm (X0 / 256 ^ (32 - s) * (256 ^ s * 256 ^ (32 - s))), Nat.add_mul_mod_self_right,
+    Nat.mod_eq_of_lt (by rw [← hq]; exact hsum)]
+
+/-- The word `old` keeping its first `s` bytes, the value `v`'s first `32 - s` after them: the
+aligned word at the base of a 32-byte write at offset `s` in it. -/
+def merge0 (old v : U256) (s : Nat) : U256 :=
+  ((old >>> (256 - 8 * s)) <<< (256 - 8 * s)) + (v >>> (8 * s))
+
+/-- The value `v`'s last `s` bytes, then the word `old`'s last `32 - s`: the next aligned word
+of a 32-byte write at offset `s` (`old` itself when `s = 0`). -/
+def merge1 (old v : U256) (s : Nat) : U256 :=
+  (v <<< (256 - 8 * s)) + ((old <<< (8 * s)) >>> (8 * s))
+
+theorem toNat_merge0 (old v : U256) (s : Nat) (hs : s < 32) :
+    (merge0 old v s).toNat = old.toNat / 256 ^ (32 - s) * 256 ^ (32 - s) + v.toNat / 256 ^ s := by
+  have hq : (256 : Nat) ^ 32 = 256 ^ s * 256 ^ (32 - s) := by rw [← Nat.pow_add]; congr 1; omega
+  have h256 : (2 : Nat) ^ 256 = 256 ^ 32 := by rw [show 256 = 8 * 32 by rfl, two_pow_8]
+  have h8 : 256 - 8 * s = 8 * (32 - s) := by omega
+  have hr : 0 < (256 : Nat) ^ (32 - s) := Nat.pow_pos (by decide)
+  have hp : 0 < (256 : Nat) ^ s := Nat.pow_pos (by decide)
+  have hO := U256.toNat_lt old
+  have hV := U256.toNat_lt v
+  rw [h256] at hO hV
+  have h1 : (old.toNat / 256 ^ (32 - s)) < 256 ^ s := by rw [Nat.div_lt_iff_lt_mul hr, ← hq]; exact hO
+  have h2 : v.toNat / 256 ^ s < 256 ^ (32 - s) := by rw [Nat.div_lt_iff_lt_mul hp, Nat.mul_comm, ← hq]; exact hV
+  have hb : old.toNat / 256 ^ (32 - s) * 256 ^ (32 - s) + v.toNat / 256 ^ s < 256 ^ 32 := by
+    rw [hq]
+    calc old.toNat / 256 ^ (32 - s) * 256 ^ (32 - s) + v.toNat / 256 ^ s
+        < old.toNat / 256 ^ (32 - s) * 256 ^ (32 - s) + 256 ^ (32 - s) := by omega
+      _ = (old.toNat / 256 ^ (32 - s) + 1) * 256 ^ (32 - s) := by rw [Nat.add_mul, Nat.one_mul]
+      _ ≤ 256 ^ s * 256 ^ (32 - s) := Nat.mul_le_mul_right _ h1
+  have e1 : ((old >>> (256 - 8 * s)) <<< (256 - 8 * s)).toNat = old.toNat / 256 ^ (32 - s) * 256 ^ (32 - s) := by
+    rw [U256.toNat_shiftLeft, U256.toNat_shiftRight, Nat.shiftLeft_eq, Nat.shiftRight_eq_div_pow, h8, two_pow_8, h256,
+      Nat.mod_eq_of_lt (Nat.lt_of_le_of_lt (Nat.div_mul_le_self _ _) hO)]
+  have e2 : (v >>> (8 * s)).toNat = v.toNat / 256 ^ s := by
+    rw [U256.toNat_shiftRight, Nat.shiftRight_eq_div_pow, two_pow_8]
+  unfold merge0
+  rw [U256.toNat_add_eq_of_add_no_overflow _ _ (by unfold U256.AddNoOverflow; rw [e1, e2, h256]; exact hb), e1, e2]
+
+theorem toNat_merge1 (old v : U256) (s : Nat) (hs : s < 32) :
+    (merge1 old v s).toNat = v.toNat % 256 ^ s * 256 ^ (32 - s) + old.toNat % 256 ^ (32 - s) := by
+  have hq : (256 : Nat) ^ 32 = 256 ^ s * 256 ^ (32 - s) := by rw [← Nat.pow_add]; congr 1; omega
+  have h256 : (2 : Nat) ^ 256 = 256 ^ 32 := by rw [show 256 = 8 * 32 by rfl, two_pow_8]
+  have h8 : 256 - 8 * s = 8 * (32 - s) := by omega
+  have hr : 0 < (256 : Nat) ^ (32 - s) := Nat.pow_pos (by decide)
+  have hp : 0 < (256 : Nat) ^ s := Nat.pow_pos (by decide)
+  have h1 : v.toNat % 256 ^ s < 256 ^ s := Nat.mod_lt _ hp
+  have h2 : old.toNat % 256 ^ (32 - s) < 256 ^ (32 - s) := Nat.mod_lt _ hr
+  have hb : v.toNat % 256 ^ s * 256 ^ (32 - s) + old.toNat % 256 ^ (32 - s) < 256 ^ 32 := by
+    rw [hq]
+    calc v.toNat % 256 ^ s * 256 ^ (32 - s) + old.toNat % 256 ^ (32 - s)
+        < v.toNat % 256 ^ s * 256 ^ (32 - s) + 256 ^ (32 - s) := by omega
+      _ = (v.toNat % 256 ^ s + 1) * 256 ^ (32 - s) := by rw [Nat.add_mul, Nat.one_mul]
+      _ ≤ 256 ^ s * 256 ^ (32 - s) := Nat.mul_le_mul_right _ h1
+  have e1 : (v <<< (256 - 8 * s)).toNat = v.toNat % 256 ^ s * 256 ^ (32 - s) := by
+    rw [U256.toNat_shiftLeft, Nat.shiftLeft_eq, h8, two_pow_8, h256, hq, Nat.mul_mod_mul_right]
+  have e2 : ((old <<< (8 * s)) >>> (8 * s)).toNat = old.toNat % 256 ^ (32 - s) := by
+    rw [U256.toNat_shiftRight, U256.toNat_shiftLeft, Nat.shiftLeft_eq, Nat.shiftRight_eq_div_pow, two_pow_8, h256, hq,
+      Nat.mul_comm (256 ^ s) (256 ^ (32 - s)), Nat.mul_mod_mul_right, Nat.mul_div_cancel _ hp]
+  unfold merge1
+  rw [U256.toNat_add_eq_of_add_no_overflow _ _ (by unfold U256.AddNoOverflow; rw [e1, e2, h256]; exact hb), e1, e2]
+
+theorem merge1_zero (old v : U256) : merge1 old v 0 = old := by
+  apply U256.toNat_inj
+  have h256 : (2 : Nat) ^ 256 = 256 ^ 32 := by rw [show 256 = 8 * 32 by rfl, two_pow_8]
+  rw [toNat_merge1 old v 0 (by decide)]
+  simp only [Nat.pow_zero, Nat.mod_one, Nat.zero_mul, Nat.zero_add, Nat.sub_zero]
+  exact Nat.mod_eq_of_lt (by have := U256.toNat_lt old; rw [h256] at this; exact this)
+
+theorem toNat_sliceD_word0 (x : U256) (s l : Nat) (hsl : s + l ≤ 32) :
+    Bytes.toNat (Jaune.List.sliceD x.toBytes s l 0) = x.toNat % 256 ^ (32 - s) / 256 ^ (32 - s - l) := by
+  have hq : (256 : Nat) ^ 32 = 256 ^ (32 - s) * 256 ^ s := by rw [← Nat.pow_add]; congr 1; omega
+  have ht : (256 : Nat) ^ (32 - s) = 256 ^ (32 - s - l) * 256 ^ l := by rw [← Nat.pow_add]; congr 1; omega
+  have hp : 0 < (256 : Nat) ^ s := Nat.pow_pos (by decide)
+  have hl : 0 < (256 : Nat) ^ l := Nat.pow_pos (by decide)
+  rw [toNat_sliceD, U256.length_toBytes, toNat_toBytes, hq, Nat.mul_mod_mul_right,
+    show x.toNat % 256 ^ (32 - s) * 256 ^ s * 256 ^ l = (x.toNat % 256 ^ (32 - s) * 256 ^ l) * 256 ^ s by
+      rw [Nat.mul_assoc, Nat.mul_comm (256 ^ s), ← Nat.mul_assoc],
+    Nat.mul_div_mul_right _ _ hp, ht, Nat.mul_div_mul_right _ _ hl]
+
+/-- The merged words of a 32-byte write at offset `s` of its first window word. -/
+theorem winMerge_word0 (env : Env) (v : Expr) (s : Nat) (old : U256) (hs : s < 32) :
+    winMerge env (.cons v .nil) s old 0 = merge0 old (v.eval env) s := by
+  apply U256.toNat_inj
+  have hv : (Data.cons v .nil).bytes env = (v.eval env).toBytes := by simp [Data.bytes]
+  have hz : (Data.cons v .nil).size = 32 := rfl
+  unfold winMerge mergeVal
+  rw [hv, hz, show winLo s 0 = s from rfl, show winHi s 32 0 = 32 by show min 32 (s + 32 - 32 * 0) = 32; omega, toNat_merge0 _ _ _ hs,
+    Bytes.toU256_toNat _ (by rw [List.length_append, List.length_append, length_sliceD, length_sliceD, length_sliceD]; omega),
+    toNat_app, toNat_app,
+    show 32 * 0 + s - s = 0 by omega, toNat_sliceD_word0 _ _ _ (by omega), toNat_sliceD_word0 _ _ _ (by omega)]
+  simp only [length_sliceD, Nat.sub_zero, Nat.sub_self, Nat.pow_zero, Nat.div_one, Nat.add_zero,
+    show (32 : Nat) - (32 - s) = s by omega]
+  have h256 : (2 : Nat) ^ 256 = 256 ^ 32 := by rw [show 256 = 8 * 32 by rfl, two_pow_8]
+  have hO := U256.toNat_lt old
+  have hV := U256.toNat_lt (v.eval env)
+  rw [h256] at hO hV
+  have hz0 : Bytes.toNat (Jaune.List.sliceD old.toBytes 32 0 0) = 0 := by rw [sliceD_eq_map]; rfl
+  rw [hz0, Nat.mod_eq_of_lt hO, Nat.mod_eq_of_lt hV,
+    Nat.mul_one, Nat.add_zero]
+
+
+theorem winMerge_word1 (env : Env) (v : Expr) (s : Nat) (old : U256) (hs0 : 0 < s) (hs : s < 32) :
+    winMerge env (.cons v .nil) s old 1 = merge1 old (v.eval env) s := by
+  apply U256.toNat_inj
+  have hv : (Data.cons v .nil).bytes env = (v.eval env).toBytes := by simp [Data.bytes]
+  have hz : (Data.cons v .nil).size = 32 := rfl
+  unfold winMerge mergeVal
+  rw [hv, hz, show winLo s 1 = 0 from rfl, show winHi s 32 1 = s by show min 32 (s + 32 - 32 * 1) = s; omega,
+    toNat_merge1 _ _ _ hs,
+    Bytes.toU256_toNat _ (by rw [List.length_append, List.length_append, length_sliceD, length_sliceD, length_sliceD]; omega),
+    toNat_app, toNat_app, show 32 * 1 + 0 - s = 32 - s by omega, toNat_sliceD_word0 _ _ _ (by omega),
+    toNat_sliceD_word0 _ _ _ (by omega), toNat_sliceD_word0 _ _ _ (by omega)]
+  have h256 : (2 : Nat) ^ 256 = 256 ^ 32 := by rw [show 256 = 8 * 32 by rfl, two_pow_8]
+  have hO := U256.toNat_lt old
+  rw [h256] at hO
+  rw [Nat.mod_eq_of_lt hO, Nat.div_eq_of_lt hO]
+  simp only [length_sliceD, Nat.sub_zero, Nat.zero_mul, Nat.zero_add, Nat.sub_self, Nat.pow_zero, Nat.div_one,
+    show (32 : Nat) - (32 - s) = s by omega, show s - 0 = s by omega, show 32 - s - (32 - s) = 0 by omega]
+
+/-- **A 32-byte write at a base not known to be aligned**: at an aligned word, the memory after it
+is `merge0` at the base's aligned word, `merge1` at the next, and the word beneath elsewhere. -/
+theorem memWord_write_unal (env : Env) (h : Mem) (c v : Expr) (A : Nat) (hA : A % 32 = 0) :
+    memWord env (.write h c 0 (.cons v .nil)) A =
+      if A = (c.eval env).toNat - (c.eval env).toNat % 32 then
+        merge0 (memWord env h A) (v.eval env) ((c.eval env).toNat % 32)
+      else if A = (c.eval env).toNat - (c.eval env).toNat % 32 + 32 then
+        merge1 (memWord env h A) (v.eval env) ((c.eval env).toNat % 32)
+      else memWord env h A := by
+  have hs : (c.eval env).toNat % 32 < 32 := Nat.mod_lt _ (by decide)
+  rw [memWord_write env h c 0 (.cons v .nil) ((c.eval env).toNat - (c.eval env).toNat % 32)
+    ((c.eval env).toNat % 32) A (by omega) hs (by omega) hA, winFold_range]
+  generalize (c.eval env).toNat = X at hs ⊢
+  have hz : (Data.cons v .nil).size = 32 := rfl
+  rw [hz]
+  by_cases h0 : A = X - X % 32
+  · rw [if_pos ⟨0, by unfold winCount; omega, by omega⟩, if_pos h0,
+      show (A - (X - X % 32)) / 32 = 0 by omega, winMerge_word0 _ _ _ _ hs]
+  · rw [if_neg h0]
+    by_cases h1 : A = X - X % 32 + 32
+    · rw [if_pos h1]
+      by_cases hs0 : X % 32 = 0
+      · rw [if_neg (by rintro ⟨k, hk, he⟩; unfold winCount at hk; omega), hs0, merge1_zero]
+      · rw [if_pos ⟨1, by unfold winCount; omega, by omega⟩, show (A - (X - X % 32)) / 32 = 1 by omega,
+          winMerge_word1 _ _ _ _ (by omega) hs]
+    · rw [if_neg h1, if_neg (by rintro ⟨k, hk, he⟩; unfold winCount at hk; omega)]
+
+/-- Whether a base word is not known to be aligned: not a literal and not of the form `ualA`. -/
+def Expr.unal : Expr → Bool
+  | .lit _ => false
+  | .op2 .sub _ (.op2 .mod _ (.lit 32)) => false
+  | _ => true
+
+/-- The word at a base not known to be aligned, from the two aligned words it overlaps. -/
+def ualWord (h : Mem) (b : Expr) : Expr :=
+  .op2 .add (.op2 .shl (ualS8 b) (.word (.mem h (ualA b) 0 32 .nil)))
+    (.op2 .shr (ualR b) (.word (.mem h (ualA b) 32 32 .nil)))
+
+theorem word_mem_eval (env : Env) (h : Mem) (b : Expr) (o : Nat) :
+    (Expr.word (.mem h b o 32 .nil)).eval env = memWord env h ((b.eval env).toNat + o) := by
+  simp [Expr.eval, Data.bytes, memWord, memBytes]
+
+theorem ualWord_eval (env : Env) (h : Mem) (b : Expr) :
+    (ualWord h b).eval env = (Expr.word (.mem h b 0 32 .nil)).eval env := by
+  show (Expr.word (.mem h (ualA b) 0 32 .nil)).eval env <<< ((ualS8 b).eval env).toNat +
+      (Expr.word (.mem h (ualA b) 32 32 .nil)).eval env >>> ((ualR b).eval env).toNat = _
+  rw [word_mem_eval, word_mem_eval, word_mem_eval, ualS8_eval, ualR_eval, ualA_eval, Nat.add_zero, Nat.add_zero,
+    ← memWord_unal env h _ _ (Nat.mod_lt _ (by decide))]
+  congr 1
+  have := Nat.mod_le (b.eval env).toNat 32
+  omega
+
+#assert_std_axioms ualWord_eval memWord_unal memWord_write_unal ualA_eval ualS8_eval ualR_eval
+
 end Dreggference.Evm.Sym

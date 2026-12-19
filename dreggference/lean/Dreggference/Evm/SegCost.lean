@@ -1173,14 +1173,28 @@ def leafKind : Sym.Tree → String
   | .callR .. => "a range node (call)" | .retR .. => "a range node (RETURN)"
   | .revertR .. => "a range node (REVERT)"
 
-/-- Why a template tree has no key (`segPlan`'s `planTree` fails: no walk without directions, or
-no ending), or `none`. -/
-def noPathWhy (t : Sym.Tree) : Option String :=
+/-- Why a template tree has no key: `Seg.planTree`'s checks in its order (a walk without
+directions, an ending, at a cut the ending's data, `cutOk`, `recsOk`; where the block ends the frame
+`snapOk`), then a lowered row no witness satisfies; `none` where the template has a key a witness
+can satisfy (`fails` is the circuit's count of `Sym.failRow`). -/
+def keyWhy (t : Sym.Tree) (cut : Option (Sym.Stuck × Nat)) (fails : Nat) : Option String :=
   match t.walk [] with
   | none => some s!"no walk: {firstBranch t}"
-  | some (_, t') => match t'.ends with
+  | some (cs, t') => match t'.ends with
     | none => some s!"no ending: {leafKind t'}"
-    | some _ => none
+    | some (_, d, _) =>
+      let refused := match cut with
+        | none => if Seg.snapOk (Sym.specOf cs t' []) then none else some "snapOk: a record or request not of the entry memory"
+        | some (st, depth) =>
+          if !(decide (d = Seg.cutData st.state depth)) then some "the ending's data is not the cut's"
+          else if !(decide (Seg.memRoot st.state.mem = .entry 0)) then some "cutOk: the cut memory is not over the entry memory"
+          else if !Seg.cutOk st.state.mem then some "cutOk: a record displacement not below 2^127"
+          else if !Seg.recsOk (Seg.cutSpec cs t' st depth) st.state.mem then
+            some "recsOk: a record or request not of a prefix of the cut memory"
+          else none
+      match refused with
+      | some r => some r
+      | none => if fails = 0 then none else some "a row no witness satisfies"
 
 /-- A segment template: its tree and the number of stack words it hands out at its cut (`none`
 where it ends the frame), or why the block has none. -/
@@ -1232,9 +1246,10 @@ structure LiftBook where
   table : Nat := 0
   /-- Linked member pairs (producing (code, start), consuming (code, start)) of every execution. -/
   pairs : Std.HashSet (UInt64 × UInt64) := {}
-  /-- Templates with no key (`noPathWhy`), and the covered executions of each reason. -/
-  noPath : Std.HashMap UInt64 String := {}
-  noPathLanes : Std.HashMap String Nat := {}
+  /-- Templates with no key (`keyWhy`), and the covered executions and their instructions of each
+  reason. -/
+  noKey : Std.HashMap UInt64 String := {}
+  noKeyLanes : Std.HashMap String (Nat × Nat) := {}
   /-- Covered executions whose template has no word (nothing to check), by block length, last
   instruction and stack depth change. -/
   emptyLanes : Std.HashMap String Nat := {}
@@ -1283,7 +1298,8 @@ def liftFrame (feats : List Sym.Feature) (tables : Std.HashMap Nat Sym.Code) (lb
         | .tree key t nHand _ nw cut =>
           if !lb.tmpls.contains key then
             lb := { lb with tmpls := lb.tmpls.insert key (lowerTmpl t nHand cut nw true), fcTmpl := lb.fcTmpl.add fc }
-            if let some why := noPathWhy t then lb := { lb with noPath := lb.noPath.insert key why }
+            if let some why := keyWhy t cut ((lb.tmpls[key]?).map (·.fails) |>.getD 0) then
+              lb := { lb with noKey := lb.noKey.insert key why }
           lb := { lb with lifted := lb.lifted.insert k (some key) }
           pure (some key)
         | .stop why pc pos =>
@@ -1309,8 +1325,9 @@ def liftFrame (feats : List Sym.Feature) (tables : Std.HashMap Nat Sym.Code) (lb
                       use := lb.use.insert key { n := u.n + 1, linked := u.linked + (if e.links > 0 then 1 else 0),
                                                  ports := u.ports + e.inPorts },
                       table := lb.table + e.rdWords + e.wrWords }
-      if let some why := lb.noPath[key]? then
-        lb := { lb with noPathLanes := lb.noPathLanes.insert why (lb.noPathLanes.getD why 0 + 1) }
+      if let some why := lb.noKey[key]? then
+        let (e, ins) := lb.noKeyLanes.getD why (0, 0)
+        lb := { lb with noKeyLanes := lb.noKeyLanes.insert why (e + 1, ins + n) }
       if ((lb.tmpls[key]?).map (·.words)).getD 1 == 0 then
         let last := match opAt (j - 1) with
           | some (.jump .jump) => "JUMP" | some (.jump .jumpi) => "JUMPI" | some (.jump .jumpdest) => "JUMPDEST"
@@ -1438,9 +1455,11 @@ def runLift (contracts : System.FilePath) (dirs : List String) : IO UInt32 := do
       let top := ((hist.toArray.qsort fun a b => a.2 > b.2).extract 0 8).toList.map fun (v, c) =>
         s!"{if v < 2 ^ 32 then toString v else "big"}x{c}"
       IO.println s!"   {why}\t{fmt l}\t{fmt e}\t{fmt dv}\t{fmt dc}\t{fmt wB}\t{if mx < 2 ^ 32 then toString mx else "≥2^32"}\t{top}"
-    IO.println s!"templates with no key (segPlan has no walk or no ending; noKey): {fmt lb.noPath.size} templates; covered executions by reason:"
-    for (k, v) in (lb.noPathLanes.toArray.qsort fun a b => a.2 > b.2).extract 0 12 do
-      IO.println s!"   {k}\t{fmt v}"
+    let (ne, ni) := lb.noKeyLanes.fold (fun (a, b) _ (e, i) => (a + e, b + i)) (0, 0)
+    IO.println s!"executions in basic blocks WITH A KEY (Seg.segPlan, no row no witness satisfies): {fmt (lb.covered - ne)} ({fmt (lb.coveredInstrs - ni)} instructions, {pct (lb.coveredInstrs - ni) lb.instrs} of all instructions)"
+    IO.println s!"templates with no key: {fmt lb.noKey.size}; covered executions and their instructions by reason:"
+    for (k, (e, i)) in (lb.noKeyLanes.toArray.qsort fun a b => a.2.2 > b.2.2).extract 0 16 do
+      IO.println s!"   {k}\t{fmt e}\t{fmt i}"
     IO.println s!"covered executions whose template has no word: {fmt (lb.emptyLanes.fold (fun a _ v => a + v) 0)}; by block:"
     for (k, v) in (lb.emptyLanes.toArray.qsort fun a b => a.2 > b.2).extract 0 12 do
       IO.println s!"   {k}\t{fmt v}"
