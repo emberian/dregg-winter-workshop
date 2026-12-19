@@ -60,4 +60,49 @@ derive_sem andi (rd rs1 : Reg) (imm : BitVec 12) :
   execute_ITYPE imm (.Regidx (rbits rs1)) (.Regidx (rbits rd)) .ANDI
   table sem (.itype .andi rd rs1 imm)
 
+/-! ## Shifts by an immediate, the 32-bit forms, LUI, AUIPC -/
+
+derive_sem slli (rd rs1 : Reg) (sh : BitVec 6) :
+  execute_SHIFTIOP sh (.Regidx (rbits rs1)) (.Regidx (rbits rd)) .SLLI
+  table sem (.shiftiop .slli rd rs1 sh)
+derive_sem srli (rd rs1 : Reg) (sh : BitVec 6) :
+  execute_SHIFTIOP sh (.Regidx (rbits rs1)) (.Regidx (rbits rd)) .SRLI
+  table sem (.shiftiop .srli rd rs1 sh)
+derive_sem srai (rd rs1 : Reg) (sh : BitVec 6) :
+  execute_SHIFTIOP sh (.Regidx (rbits rs1)) (.Regidx (rbits rd)) .SRAI
+  table sem (.shiftiop .srai rd rs1 sh)
+derive_sem addw (rd rs1 rs2 : Reg) :
+  execute_RTYPEW (.Regidx (rbits rs2)) (.Regidx (rbits rs1)) (.Regidx (rbits rd)) .ADDW
+  table sem (.rtypew .addw rd rs1 rs2)
+derive_sem subw (rd rs1 rs2 : Reg) :
+  execute_RTYPEW (.Regidx (rbits rs2)) (.Regidx (rbits rs1)) (.Regidx (rbits rd)) .SUBW
+  table sem (.rtypew .subw rd rs1 rs2)
+derive_sem sllw (rd rs1 rs2 : Reg) :
+  execute_RTYPEW (.Regidx (rbits rs2)) (.Regidx (rbits rs1)) (.Regidx (rbits rd)) .SLLW
+  table sem (.rtypew .sllw rd rs1 rs2)
+derive_sem srlw (rd rs1 rs2 : Reg) :
+  execute_RTYPEW (.Regidx (rbits rs2)) (.Regidx (rbits rs1)) (.Regidx (rbits rd)) .SRLW
+  table sem (.rtypew .srlw rd rs1 rs2)
+derive_sem sraw (rd rs1 rs2 : Reg) :
+  execute_RTYPEW (.Regidx (rbits rs2)) (.Regidx (rbits rs1)) (.Regidx (rbits rd)) .SRAW
+  table sem (.rtypew .sraw rd rs1 rs2)
+derive_sem slliw (rd rs1 : Reg) (sh : BitVec 5) :
+  execute_SHIFTIWOP sh (.Regidx (rbits rs1)) (.Regidx (rbits rd)) .SLLIW
+  table sem (.shiftiwop .slli rd rs1 sh)
+derive_sem srliw (rd rs1 : Reg) (sh : BitVec 5) :
+  execute_SHIFTIWOP sh (.Regidx (rbits rs1)) (.Regidx (rbits rd)) .SRLIW
+  table sem (.shiftiwop .srli rd rs1 sh)
+derive_sem sraiw (rd rs1 : Reg) (sh : BitVec 5) :
+  execute_SHIFTIWOP sh (.Regidx (rbits rs1)) (.Regidx (rbits rd)) .SRAIW
+  table sem (.shiftiwop .srai rd rs1 sh)
+derive_sem addiw (rd rs1 : Reg) (imm : BitVec 12) :
+  execute_ADDIW imm (.Regidx (rbits rs1)) (.Regidx (rbits rd))
+  table sem (.addiw rd rs1 imm)
+derive_sem lui (rd : Reg) (imm : BitVec 20) :
+  execute_UTYPE imm (.Regidx (rbits rd)) .LUI
+  table sem (.utype .lui rd imm)
+derive_sem auipc (rd : Reg) (imm : BitVec 20) :
+  execute_UTYPE imm (.Regidx (rbits rd)) .AUIPC
+  table sem (.utype .auipc rd imm)
+
 end RvLift.SailBridge.Derived
