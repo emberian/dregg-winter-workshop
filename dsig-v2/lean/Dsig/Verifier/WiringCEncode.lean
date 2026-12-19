@@ -86,6 +86,8 @@ def wordsOf (l : List Nat) : UInt64 → UInt64 := fun i => UInt64.ofNat (l.getD 
 /-- The words fit `u64`s and there are fewer than `2 ^ 64` of them. -/
 def EncOk (W : Wiring) : Prop := (encode W).length < 2 ^ 64 ∧ ∀ x ∈ encode W, x < 2 ^ 64
 
+instance (W : Wiring) : Decidable (EncOk W) := by unfold EncOk; infer_instance
+
 theorem gd_app_left (a b : List Nat) (i : Nat) (h : i < a.length) : (a ++ b).getD i 0 = a.getD i 0 := by
   simp [List.getD_eq_getElem?_getD, List.getElem?_append_left h]
 
@@ -507,7 +509,12 @@ def famKey : Wiring :=
     families := [⟨3, 32, 5, 6, [(4, 0), (8, 2), (12, 4)], 40, 2⟩, ⟨2, 64, 6, 6, [(20, 1), (30, 0)], 50, 1⟩] }
 
 #guard famKey.ok
+#guard decide (EncOk famKey)
 #guard decode (wordsOf (encode famKey)) = famKey
+#guard decide (WordsOk (wordsOf (encode famKey)))
+#guard decide ((decode (wordsOf (encode famKey))).ok)
+#guard famN (wordsOf (encode famKey)) == 2 && nTabN (wordsOf (encode famKey)) == 3
+#guard decide (EncOk exampleKey) && decide (WordsOk (wordsOf (encode exampleKey)))
 #guard famPairs famKey.families = [(8, 6), (8, 7), (7, 6)]
 #guard encode famKey = [12, 0, 0, 1, 0, 0, 0, 0, 0, 1, 1, 2, 640, 1, 2, 40, 2, 3, 8, 6, 8, 7, 7, 6, 3, 32, 5,
   6, 40, 2, 3, 42, 2, 64, 6, 6, 50, 1, 2, 48, 5, 7, 4, 0, 8, 2, 12, 4, 20, 1, 30, 0]

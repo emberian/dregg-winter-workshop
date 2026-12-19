@@ -373,6 +373,45 @@ theorem pred_lt {v lo : UInt64} (h : lo < v) : (v - 1).toNat < v.toNat := by
   cnt H 2 == 0 && cnt H 3 == 0 && cnt H 4 == 0 && cnt H 5 == 0 && cnt H 6 == 0 && cnt H 7 == 0
     && cnt H 8 == 0 && famCount H == 0
 
+/-- From slice `k` of `c`, records at `o`: each slice's values `at .. at + count` lie inside the
+first `2^63` words. -/
+def slicesOk (H : Type) {T : Type} [Ops H T] (o c k : UInt64) : Bool :=
+  if _h : k < c then
+    let ap := rd H (o + 4 * k + 3)
+    let m := rd H (o + 4 * k + 2)
+    if ap < 0x8000000000000000 && m < 0x8000000000000000 && ap + m < 0x8000000000000000 then
+      slicesOk H o c (k + 1)
+    else false
+  else true
+termination_by (c - k).toNat
+decreasing_by exact sub_succ_lt _h
+
+/-- From family `k` of `c`, records at `o`: each family's instances and ports below `2^32`, its
+ports' words `at .. at + 2 P` inside the first `2^63` words. -/
+def famsOk (H : Type) {T : Type} [Ops H T] (o c k : UInt64) : Bool :=
+  if _h : k < c then
+    let n := rd H (o + 8 * k)
+    let P := rd H (o + 8 * k + 6)
+    let ap := rd H (o + 8 * k + 7)
+    if n < 0x100000000 && P < 0x100000000 && ap < 0x8000000000000000 && ap + 2 * P < 0x8000000000000000 then
+      famsOk H o c (k + 1)
+    else false
+  else true
+termination_by (c - k).toNat
+decreasing_by exact sub_succ_lt _h
+
+/-- The words are ones the code's index arithmetic reads exactly (`WiringCWords.WordsOk`, proved
+equal by `WiringCWordsOk.wordsOk_iff`): `bitVars ≤ 64`, the six lists below `2^32` entries, the
+strided copies, strided zeros, slices and families together below `2^16`, fewer than `2^10`
+family tables, every slice's values and every family's ports inside the first `2^63` words, each
+family's instances and ports below `2^32`. -/
+def wordsOk (H : Type) {T : Type} [Ops H T] : Bool :=
+  rd H 0 ≤ 64 && cnt H 0 < 0x100000000 && cnt H 1 < 0x100000000 && cnt H 2 < 0x100000000
+    && cnt H 3 < 0x100000000 && cnt H 4 < 0x100000000 && cnt H 5 < 0x100000000
+    && cnt H 6 < 0x10000 && cnt H 7 < 0x10000 && cnt H 8 < 0x10000 && famCount H < 0x10000
+    && cnt H 6 + cnt H 7 + cnt H 8 + famCount H < 0x10000 && nTab H < 0x400
+    && slicesOk H (oSl H) (cnt H 8) 0 && famsOk H (oFr H) (famCount H) 0
+
 /-! The functions over the items take the statement's header as seven numbers the caller reads
 once: `c6 = cnt H 6`, `c7 = cnt H 7`, `c8 = cnt H 8` and the offsets `o6 = oSt H`, `o7 = oSz H`,
 `o8 = oSl H`, `o9 = oFr H` of the strided copies, strided zeros, slices and families. -/
@@ -1072,6 +1111,10 @@ end recv
 /-- The number of challenges the statement's wiring draws (`muOf`); 255 when its blocks cannot
 be placed. `cx` supplies the statement's words. -/
 @[export sw_wiring_mu] def wiringMuC (cx : UInt64) : UInt64 := muOf (Hd cx)
+
+/-- Whether the statement's words are ones the code reads exactly (`wordsOk`). `cx` supplies the
+words. -/
+@[export sw_words_ok] def wordsOkC (cx : UInt64) : Bool := wordsOk (Hd cx)
 
 /-- `W~(ρ)` of the statement's wiring for the evaluation `cx`: the token after it; the result is
 the last entry. -/

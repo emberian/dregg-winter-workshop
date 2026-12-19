@@ -680,6 +680,14 @@ section famAt
 
 variable {env : Env F}
 
+/-- **A family's compiled value.** `famAt` at family `i`'s record pushes `famSum` of the family
+with absolute record indices, the block placed at `c`. Who discharges each hypothesis, in the one
+caller `WiringCEval.blockAt_weight`: `Char2 F` (the field is `GF(2^320)`); `WordsOk` (the receiver's
+compiled check, `WiringCWordsOk.wordsOk_iff`); `(decode w).ok` (`validate_bounds` and the
+placement); `hx`, `hi` (the item number `j` of a family, `j - 6 - c6 - c7 - c8`); `hRT` and `hFT`
+(the run table, the unit diagonals and the family tables `evalAt` pushes before the items, through
+`blockAt_weight`'s `htab`); `6 ≤ n ≤ 64` and `μ < 64` (`evalAt_weight_eq`'s point and `muOf_eq`);
+`hv` (the item's variables `6 + pv + iv` inside `μ`, from `walk_place`). -/
 theorem famAt_eq (h2 : Char2 F) (hw : WordsOk env.w) (hok : (decode env.w).ok) (L : List F)
     (tb mu n x c : UInt64) (i : Nat) (hx : x.toNat = i) (hi : i < famN env.w)
     (hRT : RunTab env L tb mu) (hFT : 12 ≤ n.toNat → 12 ≤ mu.toNat → FamTabs env L tb mu)
