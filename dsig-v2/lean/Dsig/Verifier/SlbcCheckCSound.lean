@@ -3,6 +3,8 @@ import Dsig.Compiler.SlabCircuitCodec
 import Dsig.Compiler.SlabGadgets
 import Dsig.Tactics.StdAxioms
 import Dsig.Compiler.SlabCallKeccak
+import Dsig.Compiler.SlabCallArx
+import Dsig.Compiler.ArxReloc
 import Dsig.Compiler.SlabSum
 
 /-! # The compiled witness check decides `SlabCircuit.Sat`
@@ -24,12 +26,17 @@ are cases of `checkAt_iff`, the same for the bytes of a circuit standing at any 
 string.
 
 `checkSlcl_iff`: for a call circuit (`Dsig.Compiler.SlabCall.Circuit`, its `SLCL` bytes
-`slclBytes c`) whose call blocks are `keccakFCo` (`Dsig.Compiler.SlabCallKeccak`) within the
-format, `checkSlcl` accepts exactly when `c.Sat pub w`: the base circuit in place (`checkAt_iff`
-at offset 12) and every instance's 25 output words the `Keccak-f[1600]` permutation
+`slclBytes c`) whose call blocks are of the kinds `ks` names (`CallKind`: `keccakFCo`,
+`arxCo w p` or `arxCoPacked p`) within the format (`KindsFit`), `checkSlcl` accepts exactly when
+`c.Sat pub w` and the witness carries every add-rotate-xor instance's registers after the base
+circuit's `numWords` words (`AdvBlocks`). The base circuit is checked in place (`checkAt_iff` at
+offset 12); a `Keccak-f[1600]` instance's 25 output words are the permutation
 (`Dsig.Compiler.SlabKeccak.keccakF`) of its 25 input words (`kround_ok`: one lane of one round is
-`keccakRoundBV`; `kperm_ok`: the rounds and the output comparison; `at_keccakInst`,
-`at_keccakFams`, `at_calls` over the bytes).
+`keccakRoundBV`; `kperm_ok`: the rounds and the output comparison); an add-rotate-xor instance's
+advice words are the registers `Arx.evalOps` writes (`at_opVal`: an op in place is `evalOp` of the
+registers before it; `at_arxOps`) and its output words the program's outputs (`at_arxInst0` for
+`arx`; `at_arxInst1` for `arx2`, two 32-bit values a word); `at_arxFams`, `callsGo_step` and
+`at_calls` carry this over the bytes with the advice cursor.
 
 The route: each shift operation's scalar code is its `SlabShiftOp.eval` (`sll_ok` .. `rsm_ok`;
 the run mask through `maskGo_bit`), the high word of a product is the product's quotient by
@@ -3069,32 +3076,1411 @@ theorem at_keccakFams (fs : List Family) (hf : ∀ f ∈ fs, f.count < 2 ^ 32 �
         fun h' => hk (h' f List.mem_cons_self)
       rw [decide_eq_false (fun h' => hk (fun r hr => h' r (Nat.zero_le _) hr)), ite_f (by simp), ite_f this]
 
-omit hb in
-theorem callsGo_zero (C : Type) [Src C] (p : UInt64) (hp : ¬ p = bad) : callsGo C p 0 = p := by
-  rw [callsGo]; simp [hp]
-
-omit hb in
-theorem callsGo_bad (C : Type) [Src C] (k : UInt64) : callsGo C bad k = bad := by
-  rw [callsGo]; simp
 
 omit hb in
 theorem keccakTag_bytes : keccakFCo.tag.toUTF8.toList
     = u32Bytes 1667458411 ++ u32Bytes 1714252641 ++ u32Bytes 808465969 := by decide +kernel
 
-open Classical in
-theorem at_calls (bs : List CallBlock) (hf : ∀ b ∈ bs, KeccakFits b) (hn : bs.length < 2 ^ 32) :
-    ∀ (p : UInt64) (l : List UInt8), At m p (bs.flatMap callBytes ++ l) →
-      callsGo (M m) p (UInt64.ofNat bs.length)
-        = if ∀ b ∈ bs, b.Sat m.w then UInt64.ofNat (p.toNat + (bs.flatMap callBytes).length) else bad := by
-  induction bs with
+end model10
+
+/-! ## Calls: add-rotate-xor programs, the values -/
+
+section arxValues
+
+/-- `x` holds the `w`-bit value `v`. -/
+def Rep {w : Nat} (x : UInt64) (v : BitVec w) : Prop := x.toNat = v.toNat
+
+theorem wmask_nat (w : Nat) (hw : w = 32 ∨ w = 64) : (wmask (UInt64.ofNat w)).toNat = 2 ^ w - 1 := by
+  rcases hw with rfl | rfl <;> rfl
+
+theorem and_wmask (w : Nat) (hw : w = 32 ∨ w = 64) (x : UInt64) :
+    (x &&& wmask (UInt64.ofNat w)).toNat = x.toNat % 2 ^ w := by
+  rw [UInt64.toNat_and, wmask_nat w hw, Nat.and_two_pow_sub_one_eq_mod]
+
+theorem pow_dvd64 (w : Nat) (hw : w = 32 ∨ w = 64) : 2 ^ w ∣ 2 ^ 64 := by
+  rcases hw with rfl | rfl <;> decide
+
+theorem rep_lt {w : Nat} {x : UInt64} {v : BitVec w} (h : Rep x v) : x.toNat < 2 ^ w := by
+  unfold Rep at h; rw [h]; exact v.isLt
+
+theorem rep_add (w : Nat) (hw : w = 32 ∨ w = 64) {a b : UInt64} {va vb : BitVec w} (ha : Rep a va) (hb : Rep b vb) :
+    Rep ((a + b) &&& wmask (UInt64.ofNat w)) (va + vb) := by
+  unfold Rep at *
+  rw [and_wmask w hw, UInt64.toNat_add, BitVec.toNat_add, ha, hb, Nat.mod_mod_of_dvd _ (pow_dvd64 w hw)]
+
+theorem rep_sub (w : Nat) (hw : w = 32 ∨ w = 64) {a b : UInt64} {va vb : BitVec w} (ha : Rep a va) (hb : Rep b vb) :
+    Rep ((a - b) &&& wmask (UInt64.ofNat w)) (va - vb) := by
+  have hb' := rep_lt hb
+  unfold Rep at *
+  rw [and_wmask w hw, UInt64.toNat_sub, BitVec.toNat_sub, ha, hb]
+  have := va.isLt; have := vb.isLt
+  rcases hw with rfl | rfl <;> omega
+
+theorem rep_mul (w : Nat) (hw : w = 32 ∨ w = 64) {a b : UInt64} {va vb : BitVec w} (ha : Rep a va) (hb : Rep b vb) :
+    Rep ((a * b) &&& wmask (UInt64.ofNat w)) (va * vb) := by
+  unfold Rep at *
+  rw [and_wmask w hw, UInt64.toNat_mul, BitVec.toNat_mul, ha, hb, Nat.mod_mod_of_dvd _ (pow_dvd64 w hw)]
+
+theorem rep_xor {w : Nat} {a b : UInt64} {va vb : BitVec w} (ha : Rep a va) (hb : Rep b vb) : Rep (a ^^^ b) (va ^^^ vb) := by
+  unfold Rep at *; rw [UInt64.toNat_xor, BitVec.toNat_xor, ha, hb]
+
+theorem rep_and {w : Nat} {a b : UInt64} {va vb : BitVec w} (ha : Rep a va) (hb : Rep b vb) : Rep (a &&& b) (va &&& vb) := by
+  unfold Rep at *; rw [UInt64.toNat_and, BitVec.toNat_and, ha, hb]
+
+theorem rep_ofNat (w : Nat) (hw : w = 32 ∨ w = 64) (c : BitVec w) : Rep (UInt64.ofNat c.toNat) c := by
+  unfold Rep; have := c.isLt; rw [UInt64.toNat_ofNat', Nat.mod_eq_of_lt]; rcases hw with rfl | rfl <;> omega
+
+theorem rep_mulhi (w : Nat) (hw : w = 32 ∨ w = 64) {a b : UInt64} {va vb : BitVec w} (ha : Rep a va) (hb : Rep b vb) :
+    Rep (if UInt64.ofNat w == 32 then (a * b) >>> 32 else mulHi a b) (Dsig.Compiler.Arx.mulHigh va vb) := by
+  have h1 := rep_lt ha; have h2 := rep_lt hb
+  unfold Rep at *
+  unfold Dsig.Compiler.Arx.mulHigh
+  rcases hw with rfl | rfl
+  · simp only [show (UInt64.ofNat 32 == 32) = true from rfl, ite_true]
+    rw [UInt64.toNat_shiftRight, UInt64.toNat_mul, Nat.mod_eq_of_lt (by
+      calc a.toNat * b.toNat < 2 ^ 32 * 2 ^ 32 := Nat.mul_lt_mul'' h1 h2
+        _ = 2 ^ 64 := by decide), BitVec.toNat_ofNat, ha, hb]
+    simp [Nat.shiftRight_eq_div_pow]
+    rw [Nat.mod_eq_of_lt]
+    rw [Nat.div_lt_iff_lt_mul (by decide)]
+    calc va.toNat * vb.toNat < 2 ^ 32 * 2 ^ 32 := Nat.mul_lt_mul'' va.isLt vb.isLt
+      _ = 2 ^ 32 * 2 ^ 32 := rfl
+  · simp only [show (UInt64.ofNat 64 == 32) = false from rfl, Bool.false_eq_true, ite_false]
+    rw [mulHi_ok, BitVec.toNat_ofNat, ha, hb, Nat.mod_eq_of_lt]
+    rw [Nat.div_lt_iff_lt_mul (by decide)]
+    exact Nat.mul_lt_mul'' va.isLt vb.isLt
+
+theorem rep_ltu (w : Nat) {a b : UInt64} {va vb : BitVec w} (ha : Rep a va) (hb : Rep b vb) (hw : w = 32 ∨ w = 64) :
+    Rep (if a < b then 1 else 0) (Dsig.Compiler.Arx.ltWord va vb) := by
+  unfold Rep at *
+  unfold Dsig.Compiler.Arx.ltWord
+  have e : (a < b) ↔ va.ult vb = true := by rw [UInt64.lt_iff_toNat_lt, ha, hb, BitVec.ult_iff_lt, BitVec.lt_def]
+  by_cases h : a < b
+  · rw [if_pos h, if_pos (e.1 h)]; rcases hw with rfl | rfl <;> rfl
+  · rw [if_neg h, if_neg (fun h' => h (e.2 h'))]; rfl
+
+theorem sar32_gen (x u : UInt32) (hu : u.toNat < 32) : (sar32 x u).toBitVec = x.toBitVec.sshiftRight u.toNat := by
+  unfold sar32
+  by_cases hm : x ≥ 0x80000000
+  · have hmsb : x.toBitVec.msb = true := by
+      rw [BitVec.msb_eq_decide]; simp; have := UInt32.le_iff_toNat_le.1 hm; simpa using this
+    rw [if_pos hm, BitVec.sshiftRight_eq_of_msb_true hmsb, UInt32.toBitVec_not, shr32 _ _ hu, UInt32.toBitVec_not]
+  · have hmsb : x.toBitVec.msb = false := by
+      rw [BitVec.msb_eq_decide]; simp
+      have : ¬ (2147483648 : UInt32).toNat ≤ x.toNat := fun h' => hm (UInt32.le_iff_toNat_le.2 h')
+      simp at this; omega
+    rw [if_neg hm, BitVec.sshiftRight_eq_of_msb_false hmsb, shr32 _ _ hu]
+
+theorem rep_sar (w : Nat) (hw : w = 32 ∨ w = 64) {a : UInt64} {va : BitVec w} (ha : Rep a va) (k : Nat) (hk : k < w) :
+    Rep (sarW (UInt64.ofNat w) a (UInt64.ofNat k)) (va.sshiftRight k) := by
+  have h1 := rep_lt ha
+  unfold Rep at *
+  unfold sarW
+  rcases hw with rfl | rfl
+  · simp only [show (UInt64.ofNat 32 == 32) = true from rfl, ite_true]
+    have hx : a.toUInt32.toBitVec = va := by
+      apply BitVec.eq_of_toNat_eq; simp; rw [Nat.mod_eq_of_lt h1, ha]
+    have hk' : (UInt64.ofNat k).toUInt32.toNat = k := by simp; omega
+    rw [UInt32.toNat_toUInt64, ← UInt32.toNat_toBitVec, sar32_gen _ _ (by omega), hx, hk']
+  · simp only [show (UInt64.ofNat 64 == 32) = false from rfl, Bool.false_eq_true, ite_false]
+    have hx : a.toBitVec = va := by apply BitVec.eq_of_toNat_eq; simpa using ha
+    have hk' : (UInt64.ofNat k).toNat = k := by simp; omega
+    rw [← UInt64.toNat_toBitVec, sar_gen _ _ (by omega), hx, hk']
+
+theorem rep_rotr (w : Nat) (hw : w = 32 ∨ w = 64) {a : UInt64} {va : BitVec w} (ha : Rep a va) (k : Nat) (hk : k < w) :
+    Rep (rotrW (UInt64.ofNat w) a (UInt64.ofNat k)) (va.rotateRight k) := by
+  have h1 := rep_lt ha
+  unfold Rep at *
+  unfold rotrW
+  rcases hw with rfl | rfl
+  · simp only [show (UInt64.ofNat 32 == 32) = true from rfl, ite_true]
+    have hx : a.toUInt32.toBitVec = va := by
+      apply BitVec.eq_of_toNat_eq; simp; rw [Nat.mod_eq_of_lt h1, ha]
+    have hk' : (UInt64.ofNat k).toUInt32.toNat = k := by simp; omega
+    rw [UInt32.toNat_toUInt64, ← UInt32.toNat_toBitVec, rot32_gen _ _ (by omega), hx, hk']
+  · simp only [show (UInt64.ofNat 64 == 32) = false from rfl, Bool.false_eq_true, ite_false]
+    have hx : a.toBitVec = va := by apply BitVec.eq_of_toNat_eq; simpa using ha
+    have hk' : (UInt64.ofNat k).toNat = k := by simp; omega
+    rw [← UInt64.toNat_toBitVec, rot_gen _ _ (by omega), hx, hk']
+
+theorem rep_shr (w : Nat) (hw : w = 32 ∨ w = 64) {a : UInt64} {va : BitVec w} (ha : Rep a va) (k : Nat) (hk : k < w) :
+    Rep (a >>> UInt64.ofNat k) (va >>> k) := by
+  unfold Rep at *
+  have hk' : (UInt64.ofNat k).toNat = k := by simp; rcases hw with rfl | rfl <;> omega
+  rw [← UInt64.toNat_toBitVec, shr64 _ _ (by rw [hk']; rcases hw with rfl | rfl <;> omega), hk', BitVec.toNat_ushiftRight,
+    BitVec.toNat_ushiftRight, UInt64.toNat_toBitVec, ha]
+
+theorem rep_shl (w : Nat) (hw : w = 32 ∨ w = 64) {a : UInt64} {va : BitVec w} (ha : Rep a va) (k : Nat) (hk : k < w) :
+    Rep ((a <<< UInt64.ofNat k) &&& wmask (UInt64.ofNat w)) (va <<< k) := by
+  unfold Rep at *
+  have hk' : (UInt64.ofNat k).toNat = k := by simp; rcases hw with rfl | rfl <;> omega
+  rw [and_wmask w hw, ← UInt64.toNat_toBitVec, shl64 _ _ (by rw [hk']; rcases hw with rfl | rfl <;> omega), hk',
+    BitVec.toNat_shiftLeft, BitVec.toNat_shiftLeft, UInt64.toNat_toBitVec, ha, Nat.mod_mod_of_dvd _ (pow_dvd64 w hw)]
+
+end arxValues
+
+/-! ## Calls: add-rotate-xor programs, the bytes -/
+
+section arxBytes
+open Dsig.Compiler.Arx
+
+theorem u32le_eq (n : Nat) : u32le n = u32Bytes n := by
+  simp [u32le, u32Bytes, List.range_succ]
+
+theorem u64le_split (n : Nat) : u64le n = u32Bytes (n % 4294967296) ++ u32Bytes (n / 4294967296) := by
+  simp only [u64le, u32Bytes, List.range_succ, List.range_zero, List.map_append, List.map_cons, List.map_nil,
+    List.nil_append, List.cons_append, Nat.reduceMul, Nat.reducePow, Nat.div_one, List.cons.injEq, and_true]
+  refine ⟨congrArg _ (by omega), congrArg _ (by omega), congrArg _ (by omega), congrArg _ (by omega),
+    trivial, congrArg _ (by omega), congrArg _ (by omega), congrArg _ (by omega)⟩
+
+end arxBytes
+
+section model11
+open Dsig.Compiler.Arx
+variable (m : Model) (hb : m.bytes.length < 2 ^ 64 - 1)
+include hb
+
+theorem at_u64le {p : UInt64} {n : Nat} {l : List UInt8} (hn : n < 2 ^ 64) (h : At m p (u64le n ++ l)) :
+    u64At (M m) p = UInt64.ofNat n := by
+  rw [u64le_split, List.append_assoc] at h
+  have hl := at_len m h
+  simp only [List.length_append, len_u32] at hl
+  unfold u64At
+  rw [at_u32 m hb (by omega) h, at_u32 m hb (by omega) ((at_split m h).2 (p + 4) (by rw [UInt64.toNat_add]; simp; omega))]
+  apply UInt64.toNat_inj.1
+  simp only [UInt64.toNat_add, UInt64.toNat_mul, UInt64.toNat_ofNat', show (4294967296 : UInt64).toNat = 4294967296 from rfl,
+    Nat.reducePow]
+  omega
+
+end model11
+
+/-! ## Calls: add-rotate-xor programs, the ops -/
+
+section model12
+open Dsig.Compiler.Arx
+variable (m : Model) (hb : m.bytes.length < 2 ^ 64 - 1)
+include hb
+
+theorem at_f32 {o : UInt64} {pre post : List UInt8} {v : Nat} (hv : v < 2 ^ 32) (h : At m o (pre ++ (u32Bytes v ++ post))) :
+    u32At (M m) (o + UInt64.ofNat pre.length) = UInt64.ofNat v := by
+  have hl := at_len m h
+  simp only [List.length_append, len_u32] at hl
+  exact at_u32 m hb hv ((at_split m h).2 _ (by rw [UInt64.toNat_add]; simp; omega))
+
+theorem at_f64 {o : UInt64} {pre post : List UInt8} {n : Nat} (hn : n < 2 ^ 64) (h : At m o (pre ++ (u64le n ++ post))) :
+    u64At (M m) (o + UInt64.ofNat pre.length) = UInt64.ofNat n := by
+  have hl := at_len m h
+  simp only [List.length_append, u64le, List.length_map, List.length_range] at hl
+  exact at_u64le m hb hn ((at_split m h).2 _ (by rw [UInt64.toNat_add]; simp; omega))
+
+theorem at_b8 {o : UInt64} {pre post : List UInt8} {b : UInt8} (h : At m o (pre ++ (b :: post))) :
+    byte (M m) (o + UInt64.ofNat pre.length) = b.toUInt64 := by
+  have hl := at_len m h
+  simp only [List.length_append, List.length_cons] at hl
+  exact at_byte m ((at_split m h).2 _ (by rw [UInt64.toNat_add]; simp; omega))
+
+theorem at_f32k {o : UInt64} {pre post : List UInt8} {v : Nat} (k : UInt64) (hk : k.toNat = pre.length) (hv : v < 2 ^ 32)
+    (h : At m o (pre ++ (u32Bytes v ++ post))) : u32At (M m) (o + k) = UInt64.ofNat v := by
+  have := at_f32 m hb hv h; rwa [show UInt64.ofNat pre.length = k by rw [← hk]; simp] at this
+
+theorem at_f64k {o : UInt64} {pre post : List UInt8} {n : Nat} (k : UInt64) (hk : k.toNat = pre.length) (hn : n < 2 ^ 64)
+    (h : At m o (pre ++ (u64le n ++ post))) : u64At (M m) (o + k) = UInt64.ofNat n := by
+  have := at_f64 m hb hn h; rwa [show UInt64.ofNat pre.length = k by rw [← hk]; simp] at this
+
+/-- What the registers of an instance read: `regW` of index `i < n` holds register `i` of `vs`. -/
+def RegsOk {w : Nat} (pk q f r ad : UInt64) (vs : List (BitVec w)) (n : Nat) : Prop :=
+  ∀ i, i < n → Rep (regW (M m) pk q f r ad (UInt64.ofNat i)) (vs.getD i 0)
+
+omit hb in
+theorem byte_ofNat_lt (k : Nat) (hk : k < 256) : (UInt8.ofNat k).toUInt64 = UInt64.ofNat k := by
+  apply UInt64.toNat_inj.1; simp; omega
+
+theorem at_sh {w : Nat} (hw : w = 32 ∨ w = 64) (sh : Sh) (hs : sh.below w = true) {q : UInt64} {l : List UInt8}
+    (h : At m q ([sh.code.1, UInt8.ofNat sh.code.2] ++ l)) {x : UInt64} {v : BitVec w} (hx : Rep x v) :
+    Rep (shW (M m) (UInt64.ofNat w) q x) (sh.eval v) := by
+  have h0 := at_b8 m hb (pre := []) h
+  have h1 := at_b8 m hb (pre := [sh.code.1]) (by simpa using h)
+  simp only [List.length_nil, List.length_singleton, show UInt64.ofNat 0 = 0 from rfl, UInt64.add_zero,
+    show UInt64.ofNat 1 = 1 from rfl] at h0 h1
+  have hw64 : w ≤ 64 := by rcases hw with rfl | rfl <;> omega
+  unfold shW
+  cases sh with
+  | id => simp only [Sh.code] at h0; rw [h0]; simpa [Sh.eval] using hx
+  | rotr k =>
+    simp only [Sh.below, decide_eq_true_eq] at hs
+    simp only [Sh.code] at h0 h1
+    rw [h0, h1, byte_ofNat_lt k (by omega)]
+    simp only [show ((1 : UInt8).toUInt64 == 1) = true from rfl, ite_true, Sh.eval]
+    exact rep_rotr w hw hx k hs
+  | shr k =>
+    simp only [Sh.below, decide_eq_true_eq] at hs
+    simp only [Sh.code] at h0 h1
+    rw [h0, h1, byte_ofNat_lt k (by omega)]
+    simp only [show ((2 : UInt8).toUInt64 == 1) = false from rfl, show ((2 : UInt8).toUInt64 == 2) = true from rfl,
+      Bool.false_eq_true, ite_false, ite_true, Sh.eval]
+    exact rep_shr w hw hx k hs
+  | shl k =>
+    simp only [Sh.below, decide_eq_true_eq] at hs
+    simp only [Sh.code] at h0 h1
+    rw [h0, h1, byte_ofNat_lt k (by omega)]
+    simp only [show ((3 : UInt8).toUInt64 == 1) = false from rfl, show ((3 : UInt8).toUInt64 == 2) = false from rfl,
+      show ((3 : UInt8).toUInt64 == 3) = true from rfl, Bool.false_eq_true, ite_false, ite_true, Sh.eval]
+    exact rep_shl w hw hx k hs
+
+end model12
+
+section model13
+open Dsig.Compiler.Arx
+variable (m : Model) (hb : m.bytes.length < 2 ^ 64 - 1)
+include hb
+
+omit hb in
+theorem linArx_zero (C : Type) [Src C] (pk q f r ad w t acc : UInt64) : linArx C pk q f r ad w t acc 0 = acc := by
+  rw [linArx]; simp
+
+/-- The terms of a `lin` op in place. -/
+theorem at_linArx {w : Nat} (hw : w = 32 ∨ w = 64) (pk q f r ad : UInt64) (vs : List (BitVec w)) (n : Nat)
+    (hr : RegsOk m pk q f r ad vs n) :
+    ∀ (ts : List (Nat × Sh)), (∀ t ∈ ts, t.1 < n ∧ t.1 < 2 ^ 32 ∧ t.2.below w = true) → ts.length < 2 ^ 32 →
+    ∀ (t : UInt64) (l : List UInt8) (acc : UInt64) (c : BitVec w),
+      At m t ((ts.flatMap fun t => u32le t.1 ++ [t.2.code.1, UInt8.ofNat t.2.code.2]) ++ l) → Rep acc c →
+      Rep (linArx (M m) pk q f r ad (UInt64.ofNat w) t acc (UInt64.ofNat ts.length))
+        (ts.foldl (fun a t => a ^^^ t.2.eval (vs.getD t.1 0)) c) := by
+  intro ts
+  induction ts with
   | nil =>
-    intro p l h
+    intro _ _ t l acc c _ hc
+    rw [List.length_nil, show UInt64.ofNat 0 = 0 from rfl, linArx_zero]; exact hc
+  | cons e ts ih =>
+    intro hts hn t l acc c h hc
+    obtain ⟨he1, he2, he3⟩ := hts e (by simp)
+    simp only [List.flatMap_cons, List.append_assoc] at h
+    rw [u32le_eq e.1] at h
     have hl := at_len m h
-    simp [callsGo_zero _ p (not_bad_of_lt p (by simp at hl; omega))]
-  | cons b bs ih =>
-    intro p l h
-    obtain ⟨hco, hnf, hff⟩ := hf b (by simp)
-    simp only [List.flatMap_cons] at h
+    simp only [List.length_append, len_u32, List.length_cons, List.length_nil] at hl
+    have hi := at_f32 m hb (pre := []) he2 (by simpa using h)
+    simp only [List.length_nil, show UInt64.ofNat 0 = 0 from rfl, UInt64.add_zero] at hi
+    have hsh := at_split m (l1 := u32Bytes e.1) h
+    have h4 := hsh.2 (t + 4) (by rw [UInt64.toNat_add]; simp; omega)
+    have hs := at_sh m hb hw e.2 he3 (l := (ts.flatMap fun t => u32le t.1 ++ [t.2.code.1, UInt8.ofNat t.2.code.2]) ++ l)
+      (by simpa [List.append_assoc] using h4) (hr e.1 he1)
+    have h6 := (at_split m (l1 := [e.2.code.1, UInt8.ofNat e.2.code.2]) (by simpa [List.append_assoc] using h4)).2
+      (t + 6) (by rw [UInt64.toNat_add, UInt64.toNat_add]; simp; omega)
+    have hn' : ts.length + 1 < 2 ^ 64 := by simp at hn; omega
+    rw [List.length_cons, linArx, dite_f (ofNat_succ_ne _ hn'), ofNat_succ_sub _ hn', hi]
+    rw [show (t + 4 : UInt64) = t + 4 from rfl] at hs
+    exact ih (fun t' ht' => hts t' (by simp [ht'])) (by simp at hn; omega) _ l _ _ h6
+      (rep_xor hc hs)
+
+end model13
+
+section model14
+open Dsig.Compiler.Arx
+variable (m : Model) (hb : m.bytes.length < 2 ^ 64 - 1)
+include hb
+
+omit hb in
+theorem lin_terms_len {w : Nat} (ts : List (Nat × Sh)) :
+    (ts.flatMap fun t => u32le t.1 ++ [t.2.code.1, UInt8.ofNat t.2.code.2]).length = 6 * ts.length := by
+  induction ts with
+  | nil => rfl
+  | cons t ts ih => rw [List.flatMap_cons, List.length_append, ih]; simp [u32le]; omega
+
+/-- What the format carries of an op: a `lin` op's term count fits a `u32`. -/
+def OpFits {w : Nat} : Op w → Prop
+  | .lin _ ts => ts.length < 2 ^ 32
+  | _ => True
+
+/-- **An op in place is `evalOp` of the registers**, and `opLenA` its byte count. -/
+theorem at_opVal {w : Nat} (hw : w = 32 ∨ w = 64) (pk q f r ad : UInt64) (vs : List (BitVec w)) (n : Nat)
+    (hn : n < 2 ^ 32) (hr : RegsOk m pk q f r ad vs n) (hq : u32At (M m) (q + 8) = UInt64.ofNat w)
+    (op : Op w) (hop : op.WF n) (hfit : OpFits op) (o : UInt64) (l : List UInt8) (h : At m o (encodeOp op ++ l)) :
+    Rep (opVal (M m) pk q f r ad o) (evalOp vs op) ∧ (opLenA (M m) o).toNat = (encodeOp op).length := by
+  have hw64 : 2 ^ w ≤ 2 ^ 64 := Nat.pow_le_pow_right (by decide) (by rcases hw with rfl | rfl <;> omega)
+  have hl := at_len m h
+  unfold opVal opLenA
+  dsimp only
+  rw [hq]
+  cases op with
+  | add i j =>
+    simp only [Op.WF] at hop
+    simp only [encodeOp, u32le_eq, List.append_assoc] at h hl
+    rw [at_byte m h, at_f32k m hb (pre := [0]) (v := i) 1 rfl (by omega) h,
+      at_f32k m hb (pre := [0] ++ u32Bytes i) (v := j) 5 rfl (by omega) (by simp only [List.append_assoc]; exact h)]
+    simp (config := { decide := true }) only [ite_true, ite_false, Bool.or_false, Bool.false_or, Bool.or_true, Bool.true_or]
+    exact ⟨rep_add w hw (hr i hop.1) (hr j hop.2), by simp [encodeOp, u32le_eq]⟩
+  | addc i c =>
+    simp only [Op.WF] at hop
+    simp only [encodeOp, u32le_eq, List.append_assoc] at h hl
+    rw [at_byte m h, at_f32k m hb (pre := [1]) (v := i) 1 rfl (by omega) h,
+      at_f64k m hb (pre := [1] ++ u32Bytes i) (n := c.toNat) 5 rfl (by have := c.isLt; omega)
+        (by simp only [List.append_assoc]; exact h)]
+    simp (config := { decide := true }) only [ite_true, ite_false, Bool.or_false, Bool.false_or, Bool.or_true, Bool.true_or]
+    exact ⟨rep_add w hw (hr i hop) (rep_ofNat w hw c), by simp [encodeOp, u32le_eq, u64le]⟩
+  | lin c ts =>
+    simp only [Op.WF] at hop
+    simp only [OpFits] at hfit
+    have hE : (encodeOp (Op.lin c ts)).length = 13 + 6 * ts.length := by
+      simp only [encodeOp, List.length_append, List.length_singleton]
+      rw [lin_terms_len]; simp [u32le, u64le]; omega
+    simp only [encodeOp, List.append_assoc] at h
+    rw [u32le_eq ts.length] at h
+    have hl8 : (u64le c.toNat).length = 8 := by simp [u64le]
+    have hlen := at_len m h
+    simp only [List.length_append, hl8, len_u32, lin_terms_len, List.length_singleton] at hlen
+    rw [at_byte m h, at_f64k m hb (pre := [2]) (n := c.toNat) 1 rfl (by have := c.isLt; omega) h,
+      at_f32k m hb (pre := [2] ++ u64le c.toNat) (v := ts.length) 9 (by simp [hl8]) hfit
+        (by simp only [List.append_assoc]; exact h)]
+    simp (config := { decide := true }) only [ite_true, ite_false, Bool.or_false, Bool.false_or, Bool.or_true, Bool.true_or]
+    have h13 : At m (o + 13) ((ts.flatMap fun t => u32le t.1 ++ [t.2.code.1, UInt8.ofNat t.2.code.2]) ++ l) :=
+      (at_split m (l1 := [2] ++ (u64le c.toNat ++ u32Bytes ts.length))
+        (l2 := (ts.flatMap fun t => u32le t.1 ++ [t.2.code.1, UInt8.ofNat t.2.code.2]) ++ l)
+        (by simpa only [List.append_assoc] using h)).2 (o + 13)
+        (by rw [UInt64.toNat_add]; simp only [List.length_append, hl8, len_u32, List.length_singleton]; simp; omega)
+    refine ⟨at_linArx m hb hw pk q f r ad vs n hr ts (fun t ht => ⟨(hop t ht).1, by have := (hop t ht).1; omega,
+      (hop t ht).2⟩) hfit (o + 13) l _ c h13 (rep_ofNat w hw c), ?_⟩
+    rw [hE, UInt64.toNat_add, UInt64.toNat_mul]; simp; omega
+  | andx i j k =>
+    simp only [Op.WF] at hop
+    simp only [encodeOp, u32le_eq, List.append_assoc] at h hl
+    rw [at_byte m h, at_f32k m hb (pre := [3]) (v := i) 1 rfl (by omega) h,
+      at_f32k m hb (pre := [3] ++ u32Bytes i) (v := j) 5 rfl (by omega) (by simp only [List.append_assoc]; exact h),
+      at_f32k m hb (pre := [3] ++ u32Bytes i ++ u32Bytes j) (v := k) 9 rfl (by omega) (by simp only [List.append_assoc]; exact h)]
+    simp (config := { decide := true }) only [ite_true, ite_false, Bool.or_false, Bool.false_or, Bool.or_true, Bool.true_or]
+    exact ⟨rep_xor (rep_and (hr i hop.1) (hr j hop.2.1)) (hr k hop.2.2), by simp [encodeOp, u32le_eq]⟩
+  | mul i j =>
+    simp only [Op.WF] at hop
+    simp only [encodeOp, u32le_eq, List.append_assoc] at h hl
+    rw [at_byte m h, at_f32k m hb (pre := [4]) (v := i) 1 rfl (by omega) h,
+      at_f32k m hb (pre := [4] ++ u32Bytes i) (v := j) 5 rfl (by omega) (by simp only [List.append_assoc]; exact h)]
+    simp (config := { decide := true }) only [ite_true, ite_false, Bool.or_false, Bool.false_or, Bool.or_true, Bool.true_or]
+    exact ⟨rep_mul w hw (hr i hop.1) (hr j hop.2), by simp [encodeOp, u32le_eq]⟩
+  | mulhi i j =>
+    simp only [Op.WF] at hop
+    simp only [encodeOp, u32le_eq, List.append_assoc] at h hl
+    rw [at_byte m h, at_f32k m hb (pre := [5]) (v := i) 1 rfl (by omega) h,
+      at_f32k m hb (pre := [5] ++ u32Bytes i) (v := j) 5 rfl (by omega) (by simp only [List.append_assoc]; exact h)]
+    simp (config := { decide := true }) only [ite_true, ite_false, Bool.or_false, Bool.false_or, Bool.or_true, Bool.true_or]
+    exact ⟨rep_mulhi w hw (hr i hop.1) (hr j hop.2), by simp [encodeOp, u32le_eq]⟩
+  | copy i =>
+    simp only [Op.WF] at hop
+    simp only [encodeOp, u32le_eq, List.append_assoc] at h hl
+    rw [at_byte m h, at_f32k m hb (pre := [6]) (v := i) 1 rfl (by omega) h]
+    simp (config := { decide := true }) only [ite_true, ite_false, Bool.or_false, Bool.false_or, Bool.or_true, Bool.true_or]
+    exact ⟨hr i hop, by simp [encodeOp, u32le_eq]⟩
+  | sub i j =>
+    simp only [Op.WF] at hop
+    simp only [encodeOp, u32le_eq, List.append_assoc] at h hl
+    rw [at_byte m h, at_f32k m hb (pre := [7]) (v := i) 1 rfl (by omega) h,
+      at_f32k m hb (pre := [7] ++ u32Bytes i) (v := j) 5 rfl (by omega) (by simp only [List.append_assoc]; exact h)]
+    simp (config := { decide := true }) only [ite_true, ite_false, Bool.or_false, Bool.false_or, Bool.or_true, Bool.true_or]
+    exact ⟨rep_sub w hw (hr i hop.1) (hr j hop.2), by simp [encodeOp, u32le_eq]⟩
+  | ltu i j =>
+    simp only [Op.WF] at hop
+    simp only [encodeOp, u32le_eq, List.append_assoc] at h hl
+    rw [at_byte m h, at_f32k m hb (pre := [8]) (v := i) 1 rfl (by omega) h,
+      at_f32k m hb (pre := [8] ++ u32Bytes i) (v := j) 5 rfl (by omega) (by simp only [List.append_assoc]; exact h)]
+    simp (config := { decide := true }) only [ite_true, ite_false, Bool.or_false, Bool.false_or, Bool.or_true, Bool.true_or]
+    exact ⟨rep_ltu w (hr i hop.1) (hr j hop.2) hw, by simp [encodeOp, u32le_eq]⟩
+  | andc i c =>
+    simp only [Op.WF] at hop
+    simp only [encodeOp, u32le_eq, List.append_assoc] at h hl
+    rw [at_byte m h, at_f32k m hb (pre := [9]) (v := i) 1 rfl (by omega) h,
+      at_f64k m hb (pre := [9] ++ u32Bytes i) (n := c.toNat) 5 rfl (by have := c.isLt; omega)
+        (by simp only [List.append_assoc]; exact h)]
+    simp (config := { decide := true }) only [ite_true, ite_false, Bool.or_false, Bool.false_or, Bool.or_true, Bool.true_or]
+    exact ⟨rep_and (hr i hop) (rep_ofNat w hw c), by simp [encodeOp, u32le_eq, u64le]⟩
+  | sar i k =>
+    simp only [Op.WF] at hop
+    simp only [encodeOp, u32le_eq, List.append_assoc] at h hl
+    have hk64 : k < 2 ^ 32 := by rcases hw with rfl | rfl <;> omega
+    rw [at_byte m h, at_f32k m hb (pre := [10]) (v := i) 1 rfl (by omega) h,
+      at_f32k m hb (pre := [10] ++ u32Bytes i) (v := k) 5 rfl hk64 (by simp only [List.append_assoc]; exact h)]
+    simp (config := { decide := true }) only [ite_true, ite_false, Bool.or_false, Bool.false_or, Bool.or_true, Bool.true_or]
+    exact ⟨rep_sar w hw (hr i hop.1) k hop.2, by simp [encodeOp, u32le_eq]⟩
+
+end model14
+
+section model15
+open Dsig.Compiler.Arx
+variable (m : Model) (hb : m.bytes.length < 2 ^ 64 - 1)
+include hb
+
+omit hb in
+theorem getD_append_len' {w : Nat} (vs : List (BitVec w)) (x : BitVec w) (i : Nat) (hi : i = vs.length) :
+    (vs ++ [x]).getD i 0 = x := by
+  subst hi; simp [List.getD_eq_getElem?_getD]
+
+omit hb in
+theorem arxOps_zero (C : Type) [Src C] (pk q f r ad o j : UInt64) : arxOps C pk q f r ad o j 0 = o := by
+  rw [arxOps]; simp
+
+/-- What an instance's input registers read: register `i < ni` holds input `i`. -/
+def InOk {w : Nat} (pk q f r ad : UInt64) (inp : List (BitVec w)) (ni : Nat) : Prop :=
+  ∀ i, i < ni → Rep (regW (M m) pk q f r ad (UInt64.ofNat i)) (inp.getD i 0)
+
+omit hb in
+theorem regW_adv (pk q f r ad : UInt64) (ni i : Nat) (hq : u32At (M m) (q + 12) = UInt64.ofNat ni) (hni : ni ≤ i)
+    (hi : i < 2 ^ 32) : regW (M m) pk q f r ad (UInt64.ofNat i) = Src.wit (M m) (ad + UInt64.ofNat (i - ni)) := by
+  unfold regW
+  dsimp only
+  rw [hq, if_neg (by rw [UInt64.lt_iff_toNat_lt]; simp; omega)]
+  congr 2
+  apply UInt64.toNat_inj.1; rw [UInt64.toNat_sub_of_le _ _ (by rw [UInt64.le_iff_toNat_le]; simp; omega)]; simp; omega
+
+open Classical in
+/-- **The ops of an instance in place**: every advice word is checked against its op on the
+registers before it, so the check passes exactly when the advice words are the registers
+`evalOps` writes. -/
+theorem at_arxOps {w : Nat} (hw : w = 32 ∨ w = 64) (pk q f r ad : UInt64) (ni : Nat) (hni : ni < 2 ^ 32)
+    (hq8 : u32At (M m) (q + 8) = UInt64.ofNat w) (hq12 : u32At (M m) (q + 12) = UInt64.ofNat ni)
+    (inp : List (BitVec w)) (hil : inp.length = ni) (hin : InOk m pk q f r ad inp ni) :
+    ∀ (ops : List (Op w)) (j : Nat) (vs : List (BitVec w)) (o : UInt64) (l : List UInt8),
+      vs.length = ni + j → ni + j + ops.length < 2 ^ 32 → (∀ i, i < ni → vs.getD i 0 = inp.getD i 0) →
+      (∀ k, k < j → Rep (Src.wit (M m) (ad + UInt64.ofNat k)) (vs.getD (ni + k) 0)) →
+      OpsWF (ni + j) ops → (∀ op ∈ ops, OpFits op) → At m o (ops.flatMap encodeOp ++ l) →
+      arxOps (M m) pk q f r ad o (UInt64.ofNat j) (UInt64.ofNat ops.length)
+        = if ∀ k, k < ops.length → Rep (Src.wit (M m) (ad + UInt64.ofNat (j + k))) ((evalOps vs ops).getD (ni + j + k) 0)
+          then UInt64.ofNat (o.toNat + (ops.flatMap encodeOp).length) else bad := by
+  intro ops
+  induction ops with
+  | nil =>
+    intro j vs o l _ _ _ _ _ _ h
+    have hl := at_len m h
+    rw [List.length_nil, show UInt64.ofNat 0 = 0 from rfl, arxOps_zero]
+    simp only [List.flatMap_nil, List.length_nil, Nat.add_zero]
+    rw [if_pos (fun k hk => absurd hk (Nat.not_lt_zero _))]; simp
+  | cons op ops ih =>
+    intro j vs o l hvl hbig hpre hadv hwf hfit h
+    obtain ⟨hwf1, hwf2⟩ := hwf
+    simp only [List.flatMap_cons, List.append_assoc] at h
+    have hl := at_len m h
+    simp only [List.length_append] at hl
+    have hregs : RegsOk m pk q f r ad vs (ni + j) := by
+      intro i hi
+      by_cases hii : i < ni
+      · rw [hpre i hii]; exact hin i hii
+      · rw [regW_adv m pk q f r ad ni i hq12 (by omega) (by simp at hbig; omega)]
+        have := hadv (i - ni) (by omega)
+        rwa [show ni + (i - ni) = i by omega] at this
+    obtain ⟨hv, hlen⟩ := at_opVal m hb hw pk q f r ad vs (ni + j) (by simp at hbig; omega) hregs hq8 op hwf1
+      (hfit op (by simp)) o _ h
+    have hn' : ops.length + 1 < 2 ^ 64 := by simp at hbig; omega
+    rw [List.length_cons, arxOps, dite_f (ofNat_succ_ne _ hn'), ofNat_succ_sub _ hn']
+    have hq : (o + opLenA (M m) o).toNat = o.toNat + (encodeOp op).length := by
+      rw [UInt64.toNat_add, hlen, Nat.mod_eq_of_lt (by omega)]
+    have hrest := (at_split m h).2 _ hq
+    have hj1 : UInt64.ofNat j + 1 = UInt64.ofNat (j + 1) := by apply UInt64.toNat_inj.1; simp at hbig ⊢ <;> omega
+    have heq : (Src.wit (M m) (ad + UInt64.ofNat j) == opVal (M m) pk q f r ad o) = true
+        ↔ Rep (Src.wit (M m) (ad + UInt64.ofNat j)) (evalOp vs op) := by
+      rw [beq_iff_eq]; unfold Rep at hv ⊢; constructor
+      · intro e; rw [e, hv]
+      · intro e; exact UInt64.toNat_inj.1 (e.trans hv.symm)
+    have hev : (evalOps vs (op :: ops)) = evalOps (vs ++ [evalOp vs op]) ops := rfl
+    have hlast : (evalOps (vs ++ [evalOp vs op]) ops).getD (ni + j) 0 = evalOp vs op := by
+      obtain ⟨t, ht, -⟩ := evalOps_prefix ops (vs ++ [evalOp vs op])
+      rw [ht, getD_append_lt (by simp; omega)]
+      exact getD_append_len' vs (evalOp vs op) (ni + j) hvl.symm
+    by_cases hk0 : Rep (Src.wit (M m) (ad + UInt64.ofNat j)) (evalOp vs op)
+    · rw [if_pos (heq.2 hk0), hj1, ih (j + 1) (vs ++ [evalOp vs op]) _ l (by simp; omega) (by simp at hbig; omega)
+        (fun i hi => by rw [getD_append_lt (by omega)]; exact hpre i hi)
+        (fun k hk => by
+          by_cases e : k = j
+          · subst e; rw [getD_append_len' vs (evalOp vs op) (ni + k) (by omega)]; exact hk0
+          · rw [getD_append_lt (by omega)]; exact hadv k (by omega))
+        (by simpa [Nat.add_assoc] using hwf2) (fun op' h' => hfit op' (by simp [h'])) hrest, hev]
+      have hiff : (∀ k, k < ops.length → Rep (Src.wit (M m) (ad + UInt64.ofNat (j + 1 + k)))
+            ((evalOps (vs ++ [evalOp vs op]) ops).getD (ni + (j + 1) + k) 0))
+          ↔ ∀ k, k < ops.length + 1 → Rep (Src.wit (M m) (ad + UInt64.ofNat (j + k)))
+            ((evalOps (vs ++ [evalOp vs op]) ops).getD (ni + j + k) 0) := by
+        constructor
+        · intro hall k hk
+          cases k with
+          | zero => rw [Nat.add_zero, Nat.add_zero, hlast]; exact hk0
+          | succ k =>
+            have := hall k (by omega)
+            rwa [show j + 1 + k = j + (k + 1) by omega, show ni + (j + 1) + k = ni + j + (k + 1) by omega] at this
+        · intro hall k hk
+          have := hall (k + 1) (by omega)
+          rwa [show j + (k + 1) = j + 1 + k by omega, show ni + j + (k + 1) = ni + (j + 1) + k by omega] at this
+      by_cases ha : ∀ k, k < ops.length → Rep (Src.wit (M m) (ad + UInt64.ofNat (j + 1 + k)))
+            ((evalOps (vs ++ [evalOp vs op]) ops).getD (ni + (j + 1) + k) 0)
+      · rw [if_pos ha, if_pos (hiff.1 ha), hq]; congr 1; simp; omega
+      · rw [if_neg ha, if_neg (fun h' => ha (hiff.2 h'))]
+    · rw [if_neg (fun h' => hk0 (heq.1 h')), hev, if_neg]
+      intro hall
+      have := hall 0 (by simp)
+      rw [Nat.add_zero, Nat.add_zero, hlast] at this
+      exact hk0 this
+
+end model15
+
+section model16
+open Dsig.Compiler.Arx
+variable (m : Model) (hb : m.bytes.length < 2 ^ 64 - 1)
+include hb
+
+omit hb in
+theorem arxOuts_stop (C : Type) [Src C] (pk q f fo r ad o j n : UInt64) (h : ¬ j < n) :
+    arxOuts C pk q f fo r ad o j n = true := by
+  rw [arxOuts]; simp [h]
+
+omit hb in
+theorem arxOuts_step (C : Type) [Src C] (pk q f fo r ad o j n : UInt64) (h : j < n) :
+    arxOuts C pk q f fo r ad o j n
+      = ((if pk == 1 then
+            portW C fo r j == (regW C pk q f r ad (u32At C (o + 8 * j))
+              ||| ((if 2 * j + 1 < u32At C (q + 20) then regW C pk q f r ad (u32At C (o + 8 * j + 4)) else 0) <<< 32))
+          else (portW C fo r j &&& wmask (u32At C (q + 8))) == regW C pk q f r ad (u32At C (o + 4 * j)))
+        && arxOuts C pk q f fo r ad o (j + 1) n) := by
+  rw [arxOuts, dif_pos h]
+  dsimp only
+  generalize (if pk == 1 then
+            portW C fo r j == (regW C pk q f r ad (u32At C (o + 8 * j))
+              ||| ((if 2 * j + 1 < u32At C (q + 20) then regW C pk q f r ad (u32At C (o + 8 * j + 4)) else 0) <<< 32))
+          else (portW C fo r j &&& wmask (u32At C (q + 8))) == regW C pk q f r ad (u32At C (o + 4 * j))) = b
+  cases b <;> rfl
+
+open Classical in
+/-- **The outputs of an `arx` instance in place**: the low `w` bits of each output word are the
+register the program names. -/
+theorem at_arxOuts0 {w : Nat} (hw : w = 32 ∨ w = 64) (q f fo r ad : UInt64) (R : List (BitVec w)) (nR : Nat)
+    (hR : RegsOk m 0 q f r ad R nR) (hq8 : u32At (M m) (q + 8) = UInt64.ofNat w)
+    (outs : List Nat) (ho : ∀ x ∈ outs, x < nR ∧ x < 2 ^ 32) (hn : outs.length < 2 ^ 32)
+    (ow : Nat → BitVec 64) (how : ∀ j, j < outs.length → (portW (M m) fo r (UInt64.ofNat j)).toBitVec = ow j)
+    (o : UInt64) (l : List UInt8) (h : At m o (outs.flatMap u32Bytes ++ l)) :
+    ∀ e j, j + e = outs.length →
+      arxOuts (M m) 0 q f fo r ad o (UInt64.ofNat j) (UInt64.ofNat outs.length)
+        = decide (∀ k, j ≤ k → (hk : k < outs.length) → (ow k).setWidth w = R.getD outs[k] 0) := by
+  have hl := at_len m h
+  rw [List.length_append, flatMap_u32_len] at hl
+  intro e
+  induction e with
+  | zero =>
+    intro j hj
+    rw [arxOuts_stop _ _ _ _ _ _ _ _ _ _ (by rw [UInt64.lt_iff_toNat_lt]; simp <;> omega)]
+    symm; apply decide_eq_true; intro k h1 hk; omega
+  | succ e ih =>
+    intro j hj
+    have hlt : UInt64.ofNat j < UInt64.ofNat outs.length := by rw [UInt64.lt_iff_toNat_lt]; simp <;> omega
+    rw [arxOuts_step _ _ _ _ _ _ _ _ _ _ hlt]
+    simp only [show ((0 : UInt64) == 1) = false from rfl, Bool.false_eq_true, ite_false]
+    have hj1 : UInt64.ofNat j + 1 = UInt64.ofNat (j + 1) := by apply UInt64.toNat_inj.1; simp <;> omega
+    rw [hj1, ih (j + 1) (by omega), hq8]
+    have hjl : j < outs.length := by omega
+    have hidx := at_u32s m hb outs (fun x hx => (ho x hx).2) o l h j hjl (o + 4 * UInt64.ofNat j)
+      (by rw [UInt64.toNat_add, UInt64.toNat_mul]; simp <;> omega)
+    rw [hidx]
+    have hreg := hR outs[j] (ho _ (List.getElem_mem hjl)).1
+    have hcur : ((portW (M m) fo r (UInt64.ofNat j) &&& wmask (UInt64.ofNat w)) == regW (M m) 0 q f r ad (UInt64.ofNat outs[j]))
+        = decide ((ow j).setWidth w = R.getD outs[j] 0) := by
+      apply Bool.eq_iff_iff.2
+      rw [beq_iff_eq, decide_eq_true_iff]
+      unfold Rep at hreg
+      constructor
+      · intro e; apply BitVec.eq_of_toNat_eq
+        rw [← hreg, ← e, and_wmask w hw, BitVec.toNat_setWidth, ← how j hjl, UInt64.toNat_toBitVec]
+      · intro e; apply UInt64.toNat_inj.1
+        rw [hreg, ← e, and_wmask w hw, BitVec.toNat_setWidth, ← how j hjl, UInt64.toNat_toBitVec]
+    rw [hcur]
+    apply Bool.eq_iff_iff.2
+    simp only [Bool.and_eq_true, decide_eq_true_iff]
+    constructor
+    · rintro ⟨h0, hrest⟩ k h1 hk
+      by_cases e : k = j
+      · subst e; exact h0
+      · exact hrest k (by omega) hk
+    · intro hall; exact ⟨hall j (Nat.le_refl _) hjl, fun k h1 hk => hall k (by omega) hk⟩
+
+end model16
+
+section model17
+open Dsig.Compiler.Arx
+variable (m : Model) (hb : m.bytes.length < 2 ^ 64 - 1)
+include hb
+
+omit hb in
+theorem pack_or (lo hi : UInt64) (vlo vhi : BitVec 32) (hlo : Rep lo vlo) (hhi : Rep hi vhi) :
+    (lo ||| (hi <<< 32)).toBitVec = Dsig.Compiler.SlabCall.pack2 vlo vhi := by
+  unfold Rep at hlo hhi
+  unfold Dsig.Compiler.SlabCall.pack2
+  apply BitVec.eq_of_toNat_eq
+  have h1 := vlo.isLt; have h2 := vhi.isLt
+  rw [UInt64.toNat_toBitVec, UInt64.toNat_or, UInt64.toNat_shiftLeft, BitVec.toNat_append_eq_mul_add, hlo, hhi]
+  simp only [show (32 : UInt64).toNat % 64 = 32 from rfl]
+  rw [Nat.mod_eq_of_lt (by rw [Nat.shiftLeft_eq]; calc vhi.toNat * 2 ^ 32 < 2 ^ 32 * 2 ^ 32 := Nat.mul_lt_mul_of_pos_right h2 (by decide)
+      _ = 2 ^ 64 := by decide), Nat.or_comm, ← Nat.shiftLeft_add_eq_or_of_lt h1, Nat.shiftLeft_eq]
+
+/-- The value word `j` of a packed output list holds: its two registers, the high one `0` past the end. -/
+def packAt (R : List (BitVec 32)) (outs : List Nat) (j : Nat) : BitVec 64 :=
+  Dsig.Compiler.SlabCall.pack2 (R.getD (outs.getD (2 * j) 0) 0)
+    (if 2 * j + 1 < outs.length then R.getD (outs.getD (2 * j + 1) 0) 0 else 0)
+
+open Classical in
+/-- **The outputs of an `arx2` instance in place**: every output word is its two registers. -/
+theorem at_arxOuts1 (q f fo r ad : UInt64) (R : List (BitVec 32)) (nR : Nat)
+    (hR : RegsOk m 1 q f r ad R nR) (outs : List Nat) (hq20 : u32At (M m) (q + 20) = UInt64.ofNat outs.length)
+    (ho : ∀ x ∈ outs, x < nR ∧ x < 2 ^ 32) (hn : outs.length < 2 ^ 32) (no : Nat)
+    (hno : no < 2 ^ 32) (hno2 : outs.length = 2 * no)
+    (ow : Nat → BitVec 64) (how : ∀ j, j < no → (portW (M m) fo r (UInt64.ofNat j)).toBitVec = ow j)
+    (o : UInt64) (l : List UInt8) (h : At m o (outs.flatMap u32Bytes ++ l)) :
+    ∀ e j, j + e = no →
+      arxOuts (M m) 1 q f fo r ad o (UInt64.ofNat j) (UInt64.ofNat no)
+        = decide (∀ k, j ≤ k → k < no → ow k = packAt R outs k) := by
+  have hl := at_len m h
+  rw [List.length_append, flatMap_u32_len] at hl
+  intro e
+  induction e with
+  | zero =>
+    intro j hj
+    rw [arxOuts_stop _ _ _ _ _ _ _ _ _ _ (by rw [UInt64.lt_iff_toNat_lt]; simp <;> omega)]
+    symm; apply decide_eq_true; intro k h1 hk; omega
+  | succ e ih =>
+    intro j hj
+    have hlt : UInt64.ofNat j < UInt64.ofNat no := by rw [UInt64.lt_iff_toNat_lt]; simp <;> omega
+    rw [arxOuts_step _ _ _ _ _ _ _ _ _ _ hlt]
+    simp only [show ((1 : UInt64) == 1) = true from rfl, ite_true]
+    have hj1 : UInt64.ofNat j + 1 = UInt64.ofNat (j + 1) := by apply UInt64.toNat_inj.1; simp <;> omega
+    rw [hj1, ih (j + 1) (by omega), hq20]
+    have hjn : (UInt64.ofNat j).toNat = j := by simp; omega
+    -- the low register
+    have hlo : Rep (regW (M m) 1 q f r ad (u32At (M m) (o + 8 * UInt64.ofNat j))) (R.getD (outs.getD (2 * j) 0) 0) := by
+      by_cases h2j : 2 * j < outs.length
+      · rw [at_u32s m hb outs (fun x hx => (ho x hx).2) o l h (2 * j) h2j _
+          (by rw [UInt64.toNat_add, UInt64.toNat_mul, hjn]; simp <;> omega)]
+        rw [show outs.getD (2 * j) 0 = outs[2 * j] by simp [List.getD_eq_getElem?_getD, h2j]]
+        exact hR _ (ho _ (List.getElem_mem h2j)).1
+      · omega
+    have hc : (2 * UInt64.ofNat j + 1 < UInt64.ofNat outs.length) ↔ 2 * j + 1 < outs.length := by
+      rw [UInt64.lt_iff_toNat_lt, UInt64.toNat_add, UInt64.toNat_mul, hjn]; simp <;> omega
+    have hhi : Rep (if 2 * UInt64.ofNat j + 1 < UInt64.ofNat outs.length then
+          regW (M m) 1 q f r ad (u32At (M m) (o + 8 * UInt64.ofNat j + 4)) else 0)
+        (if 2 * j + 1 < outs.length then R.getD (outs.getD (2 * j + 1) 0) 0 else 0) := by
+      by_cases h2 : 2 * j + 1 < outs.length
+      · rw [if_pos (hc.2 h2), if_pos h2]
+        rw [at_u32s m hb outs (fun x hx => (ho x hx).2) o l h (2 * j + 1) h2 _
+          (by rw [UInt64.toNat_add, UInt64.toNat_add, UInt64.toNat_mul, hjn]; simp <;> omega)]
+        rw [show outs.getD (2 * j + 1) 0 = outs[2 * j + 1] by simp [List.getD_eq_getElem?_getD, h2]]
+        exact hR _ (ho _ (List.getElem_mem h2)).1
+      · rw [if_neg (fun h' => h2 (hc.1 h')), if_neg h2]; rfl
+    have hcur : (portW (M m) fo r (UInt64.ofNat j) == (regW (M m) 1 q f r ad (u32At (M m) (o + 8 * UInt64.ofNat j))
+          ||| ((if 2 * UInt64.ofNat j + 1 < UInt64.ofNat outs.length then
+            regW (M m) 1 q f r ad (u32At (M m) (o + 8 * UInt64.ofNat j + 4)) else 0) <<< 32)))
+        = decide (ow j = packAt R outs j) := by
+      apply Bool.eq_iff_iff.2
+      rw [beq_iff_eq, decide_eq_true_iff]
+      have hp := pack_or _ _ _ _ hlo hhi
+      have hw := how j (by omega)
+      constructor
+      · intro e; rw [← hw, e, hp]; rfl
+      · intro e; apply UInt64.toBitVec_inj.1; rw [hw, e, hp]; rfl
+    rw [hcur]
+    apply Bool.eq_iff_iff.2
+    simp only [Bool.and_eq_true, decide_eq_true_iff]
+    constructor
+    · rintro ⟨h0, hrest⟩ k h1 hk
+      by_cases e : k = j
+      · subst e; exact h0
+      · exact hrest k (by omega) hk
+    · intro hall; exact ⟨hall j (Nat.le_refl _) (by omega), fun k h1 hk => hall k (by omega) hk⟩
+
+end model17
+
+section model18
+open Dsig.Compiler.Arx
+variable (m : Model) (hb : m.bytes.length < 2 ^ 64 - 1)
+include hb
+
+omit hb in
+theorem arxp_magic : "ARXP".toUTF8.toList = u32Bytes 1347965505 := by decide +kernel
+
+omit hb in
+theorem encode_bytes {w : Nat} (p : Prog w) : (encode p).data.toList
+    = u32Bytes 1347965505 ++ (u32Bytes 1 ++ (u32Bytes w ++ (u32Bytes p.inputs ++ (u32Bytes p.ops.length
+      ++ (u32Bytes p.outputs.length ++ (p.ops.flatMap encodeOp ++ p.outputs.flatMap u32Bytes)))))) := by
+  simp only [encode, arxp_magic, u32le_eq, List.append_assoc]
+  have : p.outputs.flatMap u32le = p.outputs.flatMap u32Bytes := by
+    congr 1; funext x; exact u32le_eq x
+  rw [this]
+
+/-- A program's header in place, and where its ops and outputs stand. -/
+theorem at_prog {w : Nat} (p : Prog w) (hw : w < 2 ^ 32) (hi : p.inputs < 2 ^ 32) (ho : p.ops.length < 2 ^ 32)
+    (hr : p.outputs.length < 2 ^ 32) (q : UInt64) (l : List UInt8) (h : At m q ((encode p).data.toList ++ l)) :
+    u32At (M m) (q + 8) = UInt64.ofNat w ∧ u32At (M m) (q + 12) = UInt64.ofNat p.inputs
+      ∧ u32At (M m) (q + 16) = UInt64.ofNat p.ops.length ∧ u32At (M m) (q + 20) = UInt64.ofNat p.outputs.length
+      ∧ At m (q + 24) (p.ops.flatMap encodeOp ++ (p.outputs.flatMap u32Bytes ++ l)) := by
+  rw [encode_bytes] at h
+  simp only [List.append_assoc] at h
+  have hl := at_len m h
+  simp only [List.length_append, len_u32] at hl
+  refine ⟨at_f32k m hb (pre := u32Bytes 1347965505 ++ u32Bytes 1) (v := w) 8 rfl hw (by simpa only [List.append_assoc] using h),
+    at_f32k m hb (pre := u32Bytes 1347965505 ++ u32Bytes 1 ++ u32Bytes w) (v := p.inputs) 12 rfl hi
+      (by simpa only [List.append_assoc] using h),
+    at_f32k m hb (pre := u32Bytes 1347965505 ++ u32Bytes 1 ++ u32Bytes w ++ u32Bytes p.inputs) (v := p.ops.length) 16 rfl ho
+      (by simpa only [List.append_assoc] using h),
+    at_f32k m hb (pre := u32Bytes 1347965505 ++ u32Bytes 1 ++ u32Bytes w ++ u32Bytes p.inputs ++ u32Bytes p.ops.length)
+      (v := p.outputs.length) 20 rfl hr (by simpa only [List.append_assoc] using h), ?_⟩
+  exact (at_split m (l1 := u32Bytes 1347965505 ++ u32Bytes 1 ++ u32Bytes w ++ u32Bytes p.inputs ++ u32Bytes p.ops.length
+    ++ u32Bytes p.outputs.length) (by simpa only [List.append_assoc] using h)).2 (q + 24)
+    (by rw [UInt64.toNat_add]; simp; omega)
+
+end model18
+
+section model19
+open Dsig.Compiler.Arx Dsig.Compiler.SlabCall
+variable (m : Model) (hb : m.bytes.length < 2 ^ 64 - 1)
+include hb
+
+/-- A program within the format: counts within a `u32`, its ops and outputs well formed. -/
+def ProgFits {w : Nat} (p : Prog w) : Prop :=
+  (w = 32 ∨ w = 64) ∧ p.WF ∧ (∀ op ∈ p.ops, OpFits op) ∧ p.inputs + p.ops.length < 2 ^ 32 ∧ p.outputs.length < 2 ^ 32
+
+/-- The advice of an instance at `a` is the registers its ops write. -/
+def AdvOk {w : Nat} (p : Prog w) (inp : List (BitVec w)) (a : UInt64) : Prop :=
+  ∀ k, k < p.ops.length → Rep (Src.wit (M m) (a + UInt64.ofNat k)) ((evalOps inp p.ops).getD (p.inputs + k) 0)
+
+omit hb in
+theorem portW_shift (fo r : UInt64) (ni k : Nat) (hk : 8 * (ni + k) < 2 ^ 64) :
+    portW (M m) (fo + 8 * UInt64.ofNat ni) r (UInt64.ofNat k) = portW (M m) fo r (UInt64.ofNat (ni + k)) := by
+  unfold portW
+  have e : fo + 8 * UInt64.ofNat ni + 8 * UInt64.ofNat k = fo + 8 * UInt64.ofNat (ni + k) := by
+    apply UInt64.toNat_inj.1
+    simp only [UInt64.toNat_add, UInt64.toNat_mul, UInt64.toNat_ofNat']
+    simp; omega
+  rw [e]
+
+open Classical in
+/-- **One instance of an `arx` family**: its check passes exactly when its advice is the
+registers the program writes and its outputs are `arxCo`'s relation of its inputs. -/
+theorem at_arxInst0 {w : Nat} (p : Prog w) (hp : ProgFits p) (q : UInt64) (lq : List UInt8)
+    (hq : At m q ((encode p).data.toList ++ lq)) (fam : Family) (hfi : fam.ins.length = p.inputs)
+    (hfo : fam.outs.length = p.outputs.length) (hpf : ∀ x ∈ fam.ins ++ fam.outs, x.1 < 2 ^ 32 ∧ x.2 < 2 ^ 32)
+    (f : UInt64) (lf : List UInt8) (hf : At m f (famBytes fam ++ lf)) (r : Nat) (hr : r < 2 ^ 32) (a : UInt64) :
+    (arxOps (M m) 0 q (f + 4) (UInt64.ofNat r) a (q + 24) 0 (UInt64.ofNat p.ops.length) != bad
+      && arxOuts (M m) 0 q (f + 4) (f + 4 + 8 * UInt64.ofNat p.inputs) (UInt64.ofNat r) a
+        (arxOps (M m) 0 q (f + 4) (UInt64.ofNat r) a (q + 24) 0 (UInt64.ofNat p.ops.length)) 0
+        (UInt64.ofNat p.outputs.length))
+      = decide (AdvOk m p ((((fam.inWords r).map m.w).map (·.setWidth w))) a
+          ∧ (arxCo w p).Rel ((fam.inWords r).map m.w) ((fam.outWords r).map m.w)) := by
+  obtain ⟨hw, ⟨hwf, hout⟩, hfit, hn1, hn2⟩ := hp
+  have hw32 : w < 2 ^ 32 := by rcases hw with rfl | rfl <;> omega
+  obtain ⟨hq8, hq12, hq16, hq20, hops⟩ := at_prog m hb p hw32 (by omega) (by omega) hn2 q lq hq
+  have hfl := at_len m hf
+  unfold famBytes at hf hfl
+  simp only [List.length_append, len_u32, flatMap_pair_len] at hfl
+  have hf4 := (at_split m (l1 := u32Bytes fam.count) hf).2 (f + 4) (by rw [UInt64.toNat_add]; simp; omega)
+  let inp := ((fam.inWords r).map m.w).map (·.setWidth w)
+  have hinl : inp.length = p.inputs := by simp [inp, Family.inWords, hfi]
+  have hin : InOk m 0 q (f + 4) (UInt64.ofNat r) a inp p.inputs := by
+    intro i hi
+    unfold regW
+    dsimp only
+    rw [hq12, if_pos (by rw [UInt64.lt_iff_toNat_lt]; simp; omega), hq8]
+    simp only [show ((0 : UInt64) == 1) = false from rfl, Bool.false_eq_true, ite_false]
+    have hpw := at_pair m hb (fam.ins ++ fam.outs) hpf (f + 4) lf hf4 i (by simp; omega) r hr
+    rw [List.getElem_append_left (by omega)] at hpw
+    unfold Rep
+    rw [and_wmask w hw, ← UInt64.toNat_toBitVec, hpw]
+    simp [inp, Family.inWords, List.getD_eq_getElem?_getD, hfi, hi, BitVec.toNat_setWidth]
+  have hopsr := at_arxOps m hb hw (0 : UInt64) q (f + 4) (UInt64.ofNat r) a p.inputs (by omega) hq8 hq12 inp hinl hin
+    p.ops 0 inp (q + 24) _ (by simp [hinl]) (by omega) (fun i _ => rfl) (fun k hk => absurd hk (Nat.not_lt_zero _))
+    (by simpa using hwf) hfit hops
+  have hopsr' : arxOps (M m) 0 q (f + 4) (UInt64.ofNat r) a (q + 24) 0 (UInt64.ofNat p.ops.length)
+      = if ∀ k, k < p.ops.length → Rep (Src.wit (M m) (a + UInt64.ofNat (0 + k))) ((evalOps inp p.ops).getD (p.inputs + 0 + k) 0)
+        then UInt64.ofNat ((q + 24).toNat + (p.ops.flatMap encodeOp).length) else bad := hopsr
+  rw [hopsr']
+  have hA_iff : (∀ k, k < p.ops.length → Rep (Src.wit (M m) (a + UInt64.ofNat (0 + k)))
+      ((evalOps inp p.ops).getD (p.inputs + 0 + k) 0)) ↔ AdvOk m p inp a := by
+    simp only [AdvOk, Nat.zero_add, Nat.add_zero]
+  by_cases hA : AdvOk m p inp a
+  · rw [if_pos (hA_iff.2 hA)]
+    have hol := at_len m hops
+    simp only [List.length_append, flatMap_u32_len] at hol
+    have hX : (UInt64.ofNat ((q + 24).toNat + (p.ops.flatMap encodeOp).length)).toNat
+        = (q + 24).toNat + (p.ops.flatMap encodeOp).length := by
+      rw [UInt64.toNat_ofNat', Nat.mod_eq_of_lt (by omega)]
+    have hnb : (UInt64.ofNat ((q + 24).toNat + (p.ops.flatMap encodeOp).length) != bad) = true := by
+      rw [bne_iff_ne, ne_eq]; intro e; have := congrArg UInt64.toNat e; rw [hX] at this
+      have : bad.toNat = 2 ^ 64 - 1 := rfl; omega
+    rw [hnb, Bool.true_and]
+    let R := evalOps inp p.ops
+    have hRl : R.length = p.inputs + p.ops.length := by simp [R, evalOps_length, hinl]
+    have hR : RegsOk m 0 q (f + 4) (UInt64.ofNat r) a R (p.inputs + p.ops.length) := by
+      intro i hi
+      by_cases hii : i < p.inputs
+      · obtain ⟨t, ht, -⟩ := evalOps_prefix p.ops inp
+        have : R.getD i 0 = inp.getD i 0 := by
+          show (evalOps inp p.ops).getD i 0 = _; rw [ht, getD_append_lt (by omega)]
+        rw [this]; exact hin i hii
+      · rw [regW_adv m (0 : UInt64) q (f + 4) (UInt64.ofNat r) a p.inputs i hq12 (by omega) (by omega)]
+        have := hA (i - p.inputs) (by omega)
+        rwa [show p.inputs + (i - p.inputs) = i by omega] at this
+    have houts := (at_split m hops).2 _ hX
+    have hres := at_arxOuts0 m hb hw q (f + 4) (f + 4 + 8 * UInt64.ofNat p.inputs) (UInt64.ofNat r) a R
+      (p.inputs + p.ops.length) hR hq8 p.outputs (fun x hx => ⟨hout x hx, by have := hout x hx; omega⟩) hn2
+      (fun k => m.w (portWord r (fam.outs.getD k (0, 0))))
+      (fun j hj => by
+        rw [portW_shift m (f + 4) (UInt64.ofNat r) p.inputs j (by rw [hfi, hfo] at hfl; omega)]
+        have hpw := at_pair m hb (fam.ins ++ fam.outs) hpf (f + 4) lf hf4 (p.inputs + j) (by simp; omega) r hr
+        rw [List.getElem_append_right (by omega)] at hpw
+        rw [hpw]; congr 2; simp [List.getD_eq_getElem?_getD, hfi, show j < fam.outs.length by omega])
+      _ lq houts p.outputs.length 0 (by omega)
+    rw [show (0 : UInt64) = UInt64.ofNat 0 from rfl] at hres
+    erw [hres]
+    apply decide_eq_decide.2
+    refine Iff.trans ?_ (and_iff_right hA).symm
+    unfold arxCo
+    dsimp only
+    rw [show ((fam.inWords r).map m.w).map (·.setWidth w) = inp from rfl]
+    unfold Prog.eval
+    constructor
+    · intro h'
+      apply List.ext_getElem (by simp [Family.outWords, hfo])
+      intro k h1 h2
+      simp only [List.getElem_map, Family.outWords]
+      have := h' k (Nat.zero_le _) (by simp at h2; omega)
+      rw [← this]; simp [List.getD_eq_getElem?_getD, show k < fam.outs.length by simp [Family.outWords] at h1; omega]
+    · intro h' k _ hk
+      have := congrArg (fun l => l.getD k 0) h'
+      simp only [List.getD_eq_getElem?_getD, List.getElem?_map, Family.outWords] at this
+      simp [List.getD_eq_getElem?_getD, show k < fam.outs.length by omega, hk] at this ⊢
+      exact this
+  · rw [if_neg (fun h' => hA (hA_iff.1 h'))]
+    simp only [bne_self_eq_false, Bool.false_and]
+    symm; apply decide_eq_false; exact fun h' => hA h'.1
+
+end model19
+
+section packLists
+open Dsig.Compiler.SlabCall
+
+theorem unpackList_length (ws : List (BitVec 64)) : (unpackList ws).length = 2 * ws.length := by
+  induction ws with
+  | nil => rfl
+  | cons x ws ih => simp [unpackList] at ih ⊢; omega
+
+theorem unpackList_getD : ∀ (ws : List (BitVec 64)) (i : Nat), i < 2 * ws.length →
+    (unpackList ws).getD i 0 = ((ws.getD (i / 2) 0) >>> (32 * (i % 2))).setWidth 32
+  | [], i, h => by simp at h
+  | x :: ws, i, h => by
+    have e : unpackList (x :: ws) = x.setWidth 32 :: (x >>> 32).setWidth 32 :: unpackList ws := by
+      simp [unpackList]
+    rw [e]
+    match i, h with
+    | 0, _ => simp
+    | 1, _ => simp
+    | i + 2, h =>
+      simp only [List.getD_cons_succ]
+      rw [unpackList_getD ws i (by simp at h; omega)]
+      congr 2 <;> simp [show (i + 2) / 2 = i / 2 + 1 by omega, show (i + 2) % 2 = i % 2 by omega]
+
+theorem packList_length : ∀ vs : List (BitVec 32), vs.length % 2 = 0 → (packList vs).length = vs.length / 2
+  | [], _ => rfl
+  | [_], h => by simp at h
+  | _ :: _ :: vs, h => by simp [packList] at h ⊢; rw [packList_length vs (by omega)]; omega
+
+theorem packList_getD : ∀ (vs : List (BitVec 32)) (k : Nat), vs.length % 2 = 0 → 2 * k + 1 < vs.length →
+    (packList vs).getD k 0 = pack2 (vs.getD (2 * k) 0) (vs.getD (2 * k + 1) 0)
+  | [], _, _, h => by simp at h
+  | [_], _, h, _ => by simp at h
+  | a :: b :: vs, k, h, hk => by
+    cases k with
+    | zero => simp [packList]
+    | succ k =>
+      simp only [packList, List.getD_cons_succ]
+      rw [packList_getD vs k (by simp at h; omega) (by simp at hk; omega)]
+      congr 1 <;> simp [show 2 * (k + 1) = 2 * k + 2 by omega, show 2 * k + 2 + 1 = (2 * k + 1) + 2 by omega]
+
+theorem ext_getD {α : Type} (d : α) : ∀ (l1 l2 : List α), l1.length = l2.length →
+    (∀ k, k < l1.length → l1.getD k d = l2.getD k d) → l1 = l2 := by
+  intro l1 l2 hl h
+  apply List.ext_getElem hl
+  intro k h1 h2
+  have := h k h1
+  simp only [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem h1, List.getElem?_eq_getElem h2,
+    Option.getD_some] at this
+  exact this
+
+end packLists
+
+section model20
+open Dsig.Compiler.Arx Dsig.Compiler.SlabCall
+variable (m : Model) (hb : m.bytes.length < 2 ^ 64 - 1)
+include hb
+
+open Classical in
+/-- **One instance of an `arx2` family**: its check passes exactly when its advice is the
+registers the program writes and its output words are `arxCoPacked`'s relation of its input words. -/
+theorem at_arxInst1 (p : Prog 32) (hp : ProgFits p) (q : UInt64) (lq : List UInt8)
+    (hq : At m q ((encode p).data.toList ++ lq)) (fam : Family) (hfi : p.inputs = 2 * fam.ins.length)
+    (hfo : p.outputs.length = 2 * fam.outs.length) (hpf : ∀ x ∈ fam.ins ++ fam.outs, x.1 < 2 ^ 32 ∧ x.2 < 2 ^ 32)
+    (f : UInt64) (lf : List UInt8) (hf : At m f (famBytes fam ++ lf)) (r : Nat) (hr : r < 2 ^ 32) (a : UInt64) :
+    (arxOps (M m) 1 q (f + 4) (UInt64.ofNat r) a (q + 24) 0 (UInt64.ofNat p.ops.length) != bad
+      && arxOuts (M m) 1 q (f + 4) (f + 4 + 8 * UInt64.ofNat fam.ins.length) (UInt64.ofNat r) a
+        (arxOps (M m) 1 q (f + 4) (UInt64.ofNat r) a (q + 24) 0 (UInt64.ofNat p.ops.length)) 0
+        (UInt64.ofNat fam.outs.length))
+      = decide (AdvOk m p (unpackList ((fam.inWords r).map m.w)) a
+          ∧ (arxCoPacked p).Rel ((fam.inWords r).map m.w) ((fam.outWords r).map m.w)) := by
+  obtain ⟨hw, ⟨hwf, hout⟩, hfit, hn1, hn2⟩ := hp
+  obtain ⟨hq8, hq12, hq16, hq20, hops⟩ := at_prog m hb p (by decide) (by omega) (by omega) hn2 q lq hq
+  have hfl := at_len m hf
+  unfold famBytes at hf hfl
+  simp only [List.length_append, len_u32, flatMap_pair_len] at hfl
+  have hf4 := (at_split m (l1 := u32Bytes fam.count) hf).2 (f + 4) (by rw [UInt64.toNat_add]; simp; omega)
+  let inp := unpackList ((fam.inWords r).map m.w)
+  have hinl : inp.length = p.inputs := by simp [inp, unpackList_length, Family.inWords, hfi]
+  have hin : InOk m 1 q (f + 4) (UInt64.ofNat r) a inp p.inputs := by
+    intro i hi
+    unfold regW
+    dsimp only
+    rw [hq12, if_pos (by rw [UInt64.lt_iff_toNat_lt]; simp; omega)]
+    simp only [show ((1 : UInt64) == 1) = true from rfl, ite_true]
+    have hin2 : (UInt64.ofNat i / 2) = UInt64.ofNat (i / 2) := by apply UInt64.toNat_inj.1; simp; omega
+    have hsh : (32 * (UInt64.ofNat i % 2)).toNat = 32 * (i % 2) := by simp; omega
+    have hpw := at_pair m hb (fam.ins ++ fam.outs) hpf (f + 4) lf hf4 (i / 2) (by simp; omega) r hr
+    rw [List.getElem_append_left (by omega)] at hpw
+    rw [hin2]
+    unfold Rep
+    rw [UInt64.toNat_and, ← UInt64.toNat_toBitVec, shr64 _ _ (by rw [hsh]; omega), hpw, hsh]
+    rw [show inp.getD i 0 = _ from unpackList_getD _ i (by simp [Family.inWords]; omega)]
+    simp [List.getD_eq_getElem?_getD, Family.inWords, show i / 2 < fam.ins.length by omega, BitVec.toNat_setWidth,
+      BitVec.toNat_ushiftRight]
+    rw [show (4294967295 : Nat) = 2 ^ 32 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod]
+  have hopsr := at_arxOps m hb (Or.inl rfl) (1 : UInt64) q (f + 4) (UInt64.ofNat r) a p.inputs (by omega) hq8 hq12
+    inp hinl hin p.ops 0 inp (q + 24) _ (by simp [hinl]) (by omega) (fun i _ => rfl)
+    (fun k hk => absurd hk (Nat.not_lt_zero _)) (by simpa using hwf) hfit hops
+  have hopsr' : arxOps (M m) 1 q (f + 4) (UInt64.ofNat r) a (q + 24) 0 (UInt64.ofNat p.ops.length)
+      = if ∀ k, k < p.ops.length → Rep (Src.wit (M m) (a + UInt64.ofNat (0 + k))) ((evalOps inp p.ops).getD (p.inputs + 0 + k) 0)
+        then UInt64.ofNat ((q + 24).toNat + (p.ops.flatMap encodeOp).length) else bad := hopsr
+  rw [hopsr']
+  have hA_iff : (∀ k, k < p.ops.length → Rep (Src.wit (M m) (a + UInt64.ofNat (0 + k)))
+      ((evalOps inp p.ops).getD (p.inputs + 0 + k) 0)) ↔ AdvOk m p inp a := by
+    simp only [AdvOk, Nat.zero_add, Nat.add_zero]
+  by_cases hA : AdvOk m p inp a
+  · rw [if_pos (hA_iff.2 hA)]
+    have hol := at_len m hops
+    simp only [List.length_append, flatMap_u32_len] at hol
+    have hX : (UInt64.ofNat ((q + 24).toNat + (p.ops.flatMap encodeOp).length)).toNat
+        = (q + 24).toNat + (p.ops.flatMap encodeOp).length := by
+      rw [UInt64.toNat_ofNat', Nat.mod_eq_of_lt (by omega)]
+    have hnb : (UInt64.ofNat ((q + 24).toNat + (p.ops.flatMap encodeOp).length) != bad) = true := by
+      rw [bne_iff_ne, ne_eq]; intro e; have := congrArg UInt64.toNat e; rw [hX] at this
+      have : bad.toNat = 2 ^ 64 - 1 := rfl; omega
+    rw [hnb, Bool.true_and]
+    let R := evalOps inp p.ops
+    have hR : RegsOk m 1 q (f + 4) (UInt64.ofNat r) a R (p.inputs + p.ops.length) := by
+      intro i hi
+      by_cases hii : i < p.inputs
+      · obtain ⟨t, ht, -⟩ := evalOps_prefix p.ops inp
+        have : R.getD i 0 = inp.getD i 0 := by
+          show (evalOps inp p.ops).getD i 0 = _; rw [ht, getD_append_lt (by omega)]
+        rw [this]; exact hin i hii
+      · rw [regW_adv m (1 : UInt64) q (f + 4) (UInt64.ofNat r) a p.inputs i hq12 (by omega) (by omega)]
+        have := hA (i - p.inputs) (by omega)
+        rwa [show p.inputs + (i - p.inputs) = i by omega] at this
+    have houts := (at_split m hops).2 _ hX
+    have hres := at_arxOuts1 m hb q (f + 4) (f + 4 + 8 * UInt64.ofNat fam.ins.length) (UInt64.ofNat r) a R
+      (p.inputs + p.ops.length) hR p.outputs hq20 (fun x hx => ⟨hout x hx, by have := hout x hx; omega⟩) hn2
+      fam.outs.length (by omega) hfo
+      (fun k => m.w (portWord r (fam.outs.getD k (0, 0))))
+      (fun j hj => by
+        rw [portW_shift m (f + 4) (UInt64.ofNat r) fam.ins.length j (by omega)]
+        have hpw := at_pair m hb (fam.ins ++ fam.outs) hpf (f + 4) lf hf4 (fam.ins.length + j) (by simp; omega) r hr
+        rw [List.getElem_append_right (by omega)] at hpw
+        rw [hpw]; congr 2; simp [List.getD_eq_getElem?_getD, show j < fam.outs.length by omega])
+      _ lq houts fam.outs.length 0 (by omega)
+    erw [hres]
+    apply decide_eq_decide.2
+    refine Iff.trans ?_ (and_iff_right hA).symm
+    unfold arxCoPacked
+    dsimp only
+    unfold Prog.eval
+    have hev : (p.outputs.map fun o => (evalOps inp p.ops).getD o 0).length % 2 = 0 := by simp; omega
+    have hlen : ((fam.outWords r).map m.w).length = fam.outs.length := by simp [Family.outWords]
+    constructor
+    · intro h'
+      apply ext_getD 0 _ _ (by rw [hlen, packList_length _ hev]; simp; omega)
+      intro k h1
+      have hk : k < fam.outs.length := by omega
+      rw [packList_getD _ k hev (by simp; omega)]
+      have := h' k (Nat.zero_le _) hk
+      unfold packAt at this
+      rw [if_pos (by omega)] at this
+      simp only [Family.outWords, List.getD_eq_getElem?_getD, List.getElem?_map] at this ⊢
+      simp [hk, show 2 * k < p.outputs.length by omega, show 2 * k + 1 < p.outputs.length by omega] at this ⊢
+      exact this
+    · intro h' k _ hk
+      have := congrArg (fun l => l.getD k 0) h'
+      rw [packList_getD _ k hev (by simp; omega)] at this
+      unfold packAt
+      rw [if_pos (by omega)]
+      simp only [Family.outWords, List.getD_eq_getElem?_getD, List.getElem?_map] at this
+      simp [hk, show 2 * k < p.outputs.length by omega, show 2 * k + 1 < p.outputs.length by omega] at this ⊢
+      exact this
+  · rw [if_neg (fun h' => hA (hA_iff.1 h'))]
+    simp only [bne_self_eq_false, Bool.false_and]
+    symm; apply decide_eq_false; exact fun h' => hA h'.1
+
+end model20
+
+section model21
+open Dsig.Compiler.Arx Dsig.Compiler.SlabCall
+
+open Classical in
+/-- The instances of a family, each as its instance check decides it. -/
+theorem at_arxGo (C : Type) [Src C] (pk q f ni no ad : UInt64) (count : Nat) (hc : count < 2 ^ 32) (P : Nat → Prop)
+    (hinst : ∀ r, r < count →
+      (arxOps C pk q (f + 4) (UInt64.ofNat r) (ad + UInt64.ofNat r * u32At C (q + 16)) (q + 24) 0 (u32At C (q + 16)) != bad
+        && arxOuts C pk q (f + 4) (f + 4 + 8 * ni) (UInt64.ofNat r) (ad + UInt64.ofNat r * u32At C (q + 16))
+          (arxOps C pk q (f + 4) (UInt64.ofNat r) (ad + UInt64.ofNat r * u32At C (q + 16)) (q + 24) 0 (u32At C (q + 16)))
+          0 no) = decide (P r)) :
+    ∀ e r, r + e = count → arxGo C pk q f ni no ad (UInt64.ofNat r) (UInt64.ofNat count)
+      = decide (∀ r', r ≤ r' → r' < count → P r') := by
+  intro e
+  induction e with
+  | zero =>
+    intro r hr
+    rw [arxGo, dite_f (by rw [UInt64.lt_iff_toNat_lt]; simp <;> omega)]
+    symm; apply decide_eq_true; intro r' h1 h2; omega
+  | succ e ih =>
+    intro r hr
+    have hlt : UInt64.ofNat r < UInt64.ofNat count := by rw [UInt64.lt_iff_toNat_lt]; simp <;> omega
+    rw [arxGo, dite_eq_left_iff.2 (fun h => absurd hlt h)]
+    dsimp only
+    have hr1 : UInt64.ofNat r + 1 = UInt64.ofNat (r + 1) := by apply UInt64.toNat_inj.1; simp <;> omega
+    rw [hinst r (by omega), hr1, ih (r + 1) (by omega)]
+    by_cases hp : P r
+    · rw [decide_eq_true hp, ite_t rfl]
+      apply decide_eq_decide.2
+      constructor
+      · intro h' r' h1 h2
+        by_cases e : r' = r
+        · subst e; exact hp
+        · exact h' r' (by omega) h2
+      · intro h' r' h1 h2; exact h' r' (by omega) h2
+    · rw [decide_eq_false hp, ite_f (by simp)]
+      symm; apply decide_eq_false; intro h'; exact hp (h' r (Nat.le_refl _) (by omega))
+
+end model21
+
+/-! ## Calls: the kinds of call block and the advice they read -/
+
+section callKinds
+open Dsig.Compiler.Arx Dsig.Compiler.SlabCall Dsig.Compiler.SlabKeccak
+
+/-- What a call block runs, as `checkSlcl` reads its tag: the `Keccak-f[1600]` permutation, an
+`arx` program of width `w`, or an `arx2` program (32-bit values two a word). -/
+inductive CallKind
+  | keccak
+  | arx (w : Nat) (p : Prog w)
+  | arx2 (p : Prog 32)
+
+/-- The coprocessor of a kind. -/
+def CallKind.co : CallKind → Coprocessor
+  | .keccak => keccakFCo
+  | .arx w p => arxCo w p
+  | .arx2 p => arxCoPacked p
+
+/-- Advice words an instance reads: one a program op. -/
+def CallKind.nops : CallKind → Nat
+  | .keccak => 0
+  | .arx _ p => p.ops.length
+  | .arx2 p => p.ops.length
+
+/-- The registers an instance's ops write, on the instance's input words, as words: the advice
+the check compares with each op. -/
+def CallKind.adv : CallKind → List (BitVec 64) → List (BitVec 64)
+  | .keccak, _ => []
+  | .arx w p, ins => ((evalOps (ins.map (·.setWidth w)) p.ops).drop p.inputs).map (·.setWidth 64)
+  | .arx2 p, ins => ((evalOps (unpackList ins) p.ops).drop p.inputs).map (·.setWidth 64)
+
+/-- The advice of instance `r` of `f` at word `a` is the registers its ops write. -/
+def InstAdv (w : Nat → BitVec 64) (k : CallKind) (f : Family) (r a : Nat) : Prop :=
+  ∀ j, j < k.nops → w (a + j) = (k.adv ((f.inWords r).map w)).getD j 0
+
+/-- Instance `r` of `f`, its advice at `a`: the advice and the coprocessor's relation. -/
+def CallInstOk (w : Nat → BitVec 64) (k : CallKind) (f : Family) (r a : Nat) : Prop :=
+  InstAdv w k f r a ∧ k.co.Rel ((f.inWords r).map w) ((f.outWords r).map w)
+
+/-- Every instance of the families from advice word `A` on, in order, `nops` words each. -/
+def FamsOk (w : Nat → BitVec 64) (k : CallKind) : List Family → Nat → Prop
+  | [], _ => True
+  | f :: fs, A => (∀ r, r < f.count → CallInstOk w k f r (A + r * k.nops)) ∧ FamsOk w k fs (A + f.count * k.nops)
+
+/-- Every instance's advice, the families' from word `A` on. -/
+def AdvFams (w : Nat → BitVec 64) (k : CallKind) : List Family → Nat → Prop
+  | [], _ => True
+  | f :: fs, A => (∀ r, r < f.count → InstAdv w k f r (A + r * k.nops)) ∧ AdvFams w k fs (A + f.count * k.nops)
+
+/-- Instances of the families. -/
+def famCount (fs : List Family) : Nat := (fs.map (·.count)).sum
+
+/-- Every instance's advice, block by block from word `A` on (a block's kind beside it). -/
+def AdvBlocks (w : Nat → BitVec 64) : List CallKind → List CallBlock → Nat → Prop
+  | k :: ks, b :: bs, A => AdvFams w k b.families A ∧ AdvBlocks w ks bs (A + famCount b.families * k.nops)
+  | _, _, _ => True
+
+/-- The advice words of the blocks. -/
+def advLen : List CallKind → List CallBlock → Nat
+  | k :: ks, b :: bs => famCount b.families * k.nops + advLen ks bs
+  | _, _ => 0
+
+theorem famCount_cons (f : Family) (fs : List Family) : famCount (f :: fs) = f.count + famCount fs := by
+  simp [famCount]
+
+theorem famsOk_iff (w : Nat → BitVec 64) (k : CallKind) : ∀ (fs : List Family) (A : Nat),
+    FamsOk w k fs A ↔ (∀ f ∈ fs, ∀ r, r < f.count → k.co.Rel ((f.inWords r).map w) ((f.outWords r).map w))
+      ∧ AdvFams w k fs A
+  | [], A => by simp [FamsOk, AdvFams]
+  | f :: fs, A => by
+    rw [FamsOk, AdvFams, famsOk_iff w k fs]
+    constructor
+    · rintro ⟨h1, h2, h3⟩
+      refine ⟨fun f' hf' r hr => ?_, fun r hr => (h1 r hr).1, h3⟩
+      rcases List.mem_cons.1 hf' with e | e
+      · subst e; exact (h1 r hr).2
+      · exact h2 f' e r hr
+    · rintro ⟨h1, h2, h3⟩
+      exact ⟨fun r hr => ⟨h2 r hr, h1 f List.mem_cons_self r hr⟩, fun f' e r hr => h1 f' (List.mem_cons_of_mem _ e) r hr, h3⟩
+
+/-- A family within the format with `ni` input and `no` output ports. -/
+def FamFit (f : Family) (ni no : Nat) : Prop :=
+  f.count < 2 ^ 32 ∧ f.ins.length = ni ∧ f.outs.length = no ∧ ∀ x ∈ f.ins ++ f.outs, x.1 < 2 ^ 32 ∧ x.2 < 2 ^ 32
+
+theorem famBytes_len' (f : Family) : (famBytes f).length = 4 + 8 * (f.ins.length + f.outs.length) := by
+  unfold famBytes; rw [List.length_append, flatMap_pair_len]; simp
+
+theorem getD_drop_map {w : Nat} (l : List (BitVec w)) (n j : Nat) :
+    ((l.drop n).map (·.setWidth 64)).getD j 0 = (l.getD (n + j) 0).setWidth 64 := by
+  simp only [List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_drop]
+  cases l[n + j]? <;> simp
+
+end callKinds
+
+section model22
+open Dsig.Compiler.Arx Dsig.Compiler.SlabCall
+variable (m : Model) (hb : m.bytes.length < 2 ^ 64 - 1)
+include hb
+
+omit hb in
+theorem rep_wit_iff {w : Nat} (hw : w ≤ 64) (i : UInt64) (v : BitVec w) :
+    Rep (Src.wit (M m) i) v ↔ m.w i.toNat = v.setWidth 64 := by
+  show (UInt64.ofBitVec (m.w i.toNat)).toNat = v.toNat ↔ _
+  have hv : v.toNat < 2 ^ 64 := Nat.lt_of_lt_of_le v.isLt (Nat.pow_le_pow_right (by decide) hw)
+  constructor
+  · intro e; apply BitVec.eq_of_toNat_eq; rw [BitVec.toNat_setWidth, Nat.mod_eq_of_lt hv, ← e]; rfl
+  · intro e; show (m.w i.toNat).toNat = _; rw [e, BitVec.toNat_setWidth, Nat.mod_eq_of_lt hv]
+
+omit hb in
+/-- An instance's advice, as the instance check reads it at `a`, is `InstAdv`. -/
+theorem advOk_iff {w : Nat} (hw : w ≤ 64) (p : Prog w) (inp : List (BitVec w)) (a : Nat)
+    (ha : a + p.ops.length < 2 ^ 64) :
+    AdvOk m p inp (UInt64.ofNat a)
+      ↔ ∀ j, j < p.ops.length → m.w (a + j) = (((evalOps inp p.ops).drop p.inputs).map (·.setWidth 64)).getD j 0 := by
+  unfold AdvOk
+  refine forall_congr' fun j => imp_congr_right fun hj => ?_
+  rw [rep_wit_iff m hw, getD_drop_map]
+  have e : (UInt64.ofNat a + UInt64.ofNat j).toNat = a + j := by
+    rw [UInt64.toNat_add]; simp; omega
+  rw [e]
+
+omit hb in
+theorem arxFams_bad (C : Type) [Src C] (pk q ni no ad k : UInt64) : arxFams C pk q ni no bad ad k = bad := by
+  rw [arxFams]; simp
+
+omit hb in
+theorem arxFams_zero (C : Type) [Src C] (pk q ni no p ad : UInt64) (hp : ¬ p = bad) : arxFams C pk q ni no p ad 0 = p := by
+  rw [arxFams]; simp [hp]
+
+omit hb in
+theorem famsAd_zero (C : Type) [Src C] (ni no nops p ad : UInt64) : famsAd C ni no nops p ad 0 = ad := by
+  rw [famsAd]; simp
+
+omit hb in
+theorem pos_fam (f0 : UInt64) (ni no : Nat) (h : f0.toNat + (4 + 8 * (ni + no)) < 2 ^ 64) :
+    (f0 + 4 + 8 * (UInt64.ofNat ni + UInt64.ofNat no)).toNat = f0.toNat + (4 + 8 * (ni + no)) := by
+  rw [UInt64.toNat_add, UInt64.toNat_add, UInt64.toNat_mul, UInt64.toNat_add]; simp; omega
+
+open Classical in
+/-- **The families of an add-rotate-xor block in place**, each instance as its instance check
+decides it, the advice cursor advancing `nops` words an instance. -/
+theorem at_arxFams (pk q : UInt64) (k : CallKind) (ni no : Nat) (hni : ni < 2 ^ 32) (hno : no < 2 ^ 32)
+    (hq16 : u32At (M m) (q + 16) = UInt64.ofNat k.nops)
+    (hinst : ∀ (f : Family) (f0 : UInt64) (lf : List UInt8), FamFit f ni no → At m f0 (famBytes f ++ lf) →
+      ∀ r, r < f.count → ∀ a : Nat, a + k.nops < 2 ^ 64 →
+        (arxOps (M m) pk q (f0 + 4) (UInt64.ofNat r) (UInt64.ofNat a) (q + 24) 0 (UInt64.ofNat k.nops) != bad
+          && arxOuts (M m) pk q (f0 + 4) (f0 + 4 + 8 * UInt64.ofNat ni) (UInt64.ofNat r) (UInt64.ofNat a)
+            (arxOps (M m) pk q (f0 + 4) (UInt64.ofNat r) (UInt64.ofNat a) (q + 24) 0 (UInt64.ofNat k.nops)) 0
+            (UInt64.ofNat no))
+          = decide (CallInstOk m.w k f r a)) :
+    ∀ (fs : List Family), (∀ f ∈ fs, FamFit f ni no) → fs.length < 2 ^ 32 →
+    ∀ (A : Nat) (f0 : UInt64) (l : List UInt8), A + famCount fs * k.nops < 2 ^ 64 →
+      At m f0 (fs.flatMap famBytes ++ l) →
+      arxFams (M m) pk q (UInt64.ofNat ni) (UInt64.ofNat no) f0 (UInt64.ofNat A) (UInt64.ofNat fs.length)
+        = (if FamsOk m.w k fs A then UInt64.ofNat (f0.toNat + (fs.flatMap famBytes).length) else bad)
+      ∧ famsAd (M m) (UInt64.ofNat ni) (UInt64.ofNat no) (UInt64.ofNat k.nops) f0 (UInt64.ofNat A) (UInt64.ofNat fs.length)
+        = UInt64.ofNat (A + famCount fs * k.nops) := by
+  intro fs
+  induction fs with
+  | nil =>
+    intro _ _ A f0 l _ h
+    have hl := at_len m h
+    simp [arxFams_zero _ _ _ _ _ f0 _ (not_bad_of_lt f0 (by simp at hl; omega)), FamsOk, famsAd_zero, famCount]
+  | cons f fs ih =>
+    intro hf hn A f0 l hA h
+    obtain ⟨hc, hi, ho, hp⟩ := hf f (by simp)
+    simp only [List.flatMap_cons, List.append_assoc] at h
+    have hl := at_len m h
+    have hfl := famBytes_len' f
+    rw [hi, ho] at hfl
+    simp only [List.length_append, hfl] at hl
+    have hlen : (f :: fs).length = fs.length + 1 := rfl
+    have hcnt : u32At (M m) f0 = UInt64.ofNat f.count := by
+      have h' := h
+      unfold famBytes at h'
+      simp only [List.append_assoc] at h'
+      exact at_u32 m hb hc h'
+    rw [famCount_cons] at hA
+    have hrest := (at_split m h).2 (f0 + 4 + 8 * (UInt64.ofNat ni + UInt64.ofNat no))
+      (by rw [pos_fam f0 ni no (by omega), hfl])
+    have hA' : A + f.count * k.nops + famCount fs * k.nops < 2 ^ 64 := by
+      rw [Nat.add_assoc, ← Nat.add_mul]; exact hA
+    have hcur : UInt64.ofNat A + UInt64.ofNat f.count * UInt64.ofNat k.nops = UInt64.ofNat (A + f.count * k.nops) := by
+      apply UInt64.toNat_inj.1
+      have : f.count * k.nops < 2 ^ 64 := by
+        have := Nat.mul_le_mul_right k.nops (Nat.le_add_right f.count (famCount fs)); rw [Nat.add_mul] at this; omega
+      rw [UInt64.toNat_add, UInt64.toNat_mul]; simp <;> omega
+    have ih' := ih (fun f' hf' => hf f' (by simp [hf'])) (by simp at hn; omega) (A + f.count * k.nops) _ l hA' hrest
+    constructor
+    · rw [hlen, arxFams, ite_f (by simpa using not_bad_of_lt f0 (by omega)),
+        dite_f (ofNat_succ_ne _ (by simp at hn; omega)), ofNat_succ_sub _ (by simp at hn; omega)]
+      dsimp only
+      rw [hcnt, hq16, hcur]
+      have hgo := at_arxGo (M m) pk q f0 (UInt64.ofNat ni) (UInt64.ofNat no) (UInt64.ofNat A) f.count hc
+        (fun r => CallInstOk m.w k f r (A + r * k.nops))
+        (fun r hr => by
+          have e : UInt64.ofNat A + UInt64.ofNat r * u32At (M m) (q + 16) = UInt64.ofNat (A + r * k.nops) := by
+            rw [hq16]; apply UInt64.toNat_inj.1
+            have : r * k.nops ≤ f.count * k.nops := Nat.mul_le_mul_right _ (by omega)
+            have : f.count * k.nops ≤ (f.count + famCount fs) * k.nops := Nat.mul_le_mul_right _ (by omega)
+            rw [UInt64.toNat_add, UInt64.toNat_mul]; simp <;> omega
+          rw [e, hq16]
+          have : (r + 1) * k.nops ≤ (f.count + famCount fs) * k.nops := Nat.mul_le_mul_right _ (by omega)
+          exact hinst f f0 _ ⟨hc, hi, ho, hp⟩ h r hr (A + r * k.nops) (by rw [Nat.add_mul] at this; omega))
+        f.count 0 (by omega)
+      rw [show (0 : UInt64) = UInt64.ofNat 0 from rfl, hgo, ih'.1]
+      by_cases hk : ∀ r, r < f.count → CallInstOk m.w k f r (A + r * k.nops)
+      · rw [decide_eq_true (fun r _ hr => hk r hr), ite_t rfl]
+        by_cases ha : FamsOk m.w k fs (A + f.count * k.nops)
+        · rw [ite_t ha, ite_t (show FamsOk m.w k (f :: fs) A from ⟨hk, ha⟩)]
+          congr 1; rw [pos_fam f0 ni no (by omega)]
+          simp only [List.flatMap_cons, List.length_append, famBytes_len', hi, ho]; omega
+        · rw [ite_f ha, ite_f (show ¬ FamsOk m.w k (f :: fs) A from fun h' => ha h'.2)]
+      · rw [decide_eq_false (fun h' => hk (fun r hr => h' r (Nat.zero_le _) hr)), ite_f (by simp),
+          ite_f (show ¬ FamsOk m.w k (f :: fs) A from fun h' => hk h'.1)]
+    · rw [hlen, famsAd, dite_f (ofNat_succ_ne _ (by simp at hn; omega)), ofNat_succ_sub _ (by simp at hn; omega), hcnt,
+        hcur, ih'.2, famCount_cons, Nat.add_mul, Nat.add_assoc]
+
+end model22
+
+/-! ## Calls: one block of any kind -/
+
+section callFits
+open Dsig.Compiler.Arx Dsig.Compiler.SlabCall Dsig.Compiler.SlabKeccak
+
+/-- A call block of kind `k` within the format: its coprocessor is the kind's, the program within
+the format (with an even number of inputs and outputs for `arx2`) and its bytes fewer than `2^32`,
+and every family's counts, port counts and ports within a `u32`. -/
+def CallKind.Fits : CallKind → CallBlock → Prop
+  | .keccak, b => KeccakFits b
+  | .arx w p, b => b.co = arxCo w p ∧ ProgFits p ∧ (encode p).data.toList.length < 2 ^ 32
+      ∧ b.families.length < 2 ^ 32 ∧ ∀ f ∈ b.families, FamFit f p.inputs p.outputs.length
+  | .arx2 p, b => b.co = arxCoPacked p ∧ ProgFits p ∧ (encode p).data.toList.length < 2 ^ 32
+      ∧ p.inputs % 2 = 0 ∧ p.outputs.length % 2 = 0
+      ∧ b.families.length < 2 ^ 32 ∧ ∀ f ∈ b.families, FamFit f (p.inputs / 2) (p.outputs.length / 2)
+
+theorem advFams_keccak (w : Nat → BitVec 64) : ∀ (fs : List Family) (A : Nat), AdvFams w .keccak fs A
+  | [], _ => trivial
+  | _ :: fs, _ => ⟨fun _ _ j hj => absurd hj (Nat.not_lt_zero _), advFams_keccak w fs _⟩
+
+theorem famsOk_keccak (w : Nat → BitVec 64) (fs : List Family) (A : Nat) :
+    FamsOk w .keccak fs A ↔ ∀ f ∈ fs, ∀ r, r < f.count → keccakFCo.Rel ((f.inWords r).map w) ((f.outWords r).map w) := by
+  rw [famsOk_iff]; exact ⟨fun h => h.1, fun h => ⟨h, advFams_keccak w fs A⟩⟩
+
+theorem arxTag_bytes : "arx".toUTF8.toList = [97, 114, 120] := by decide +kernel
+theorem arxTag_size : "arx".toUTF8.size = 3 := by decide +kernel
+theorem arx2Tag_bytes : "arx2".toUTF8.toList = u32Bytes 846754401 := by decide +kernel
+theorem arx2Tag_size : "arx2".toUTF8.size = 4 := by decide +kernel
+
+end callFits
+
+section model23
+open Dsig.Compiler.Arx Dsig.Compiler.SlabCall Dsig.Compiler.SlabKeccak
+variable (m : Model) (hb : m.bytes.length < 2 ^ 64 - 1)
+include hb
+
+omit hb in
+theorem callsGo_zero (C : Type) [Src C] (ad p : UInt64) (hp : ¬ p = bad) : callsGo C ad p 0 = p := by
+  rw [callsGo]; simp [hp]
+
+omit hb in
+theorem callsGo_bad (C : Type) [Src C] (ad k : UInt64) : callsGo C ad bad k = bad := by
+  rw [callsGo]; simp
+
+omit hb in
+theorem u64_add_lit (p : UInt64) (a b c : UInt64) (h : a + b = c) : p + a + b = p + c := by
+  rw [UInt64.add_assoc, h]
+
+/-- The header and parameters of an add-rotate-xor block in place: where its program, port
+counts and families stand. -/
+theorem at_arxHead {w : Nat} (p : Prog w) (hp : ProgFits p) (hpl : (encode p).data.toList.length < 2 ^ 32)
+    (ni no nf : Nat) (hni : ni < 2 ^ 32) (hno : no < 2 ^ 32) (hnf : nf < 2 ^ 32) (q : UInt64) (rest : List UInt8)
+    (h : At m q (u32Bytes (encode p).data.toList.length ++ ((encode p).data.toList ++ (u32Bytes ni ++ (u32Bytes no
+      ++ (u32Bytes nf ++ rest)))))) :
+    u32At (M m) (q + 4 + 8) = UInt64.ofNat w ∧ u32At (M m) (q + 4 + 16) = UInt64.ofNat p.ops.length
+      ∧ At m (q + 4) ((encode p).data.toList ++ (u32Bytes ni ++ (u32Bytes no ++ (u32Bytes nf ++ rest))))
+      ∧ u32At (M m) q = UInt64.ofNat (encode p).data.toList.length
+      ∧ u32At (M m) (q + 4 + UInt64.ofNat (encode p).data.toList.length) = UInt64.ofNat ni
+      ∧ u32At (M m) (q + 4 + UInt64.ofNat (encode p).data.toList.length + 4) = UInt64.ofNat no
+      ∧ u32At (M m) (q + 4 + UInt64.ofNat (encode p).data.toList.length + 8) = UInt64.ofNat nf
+      ∧ At m (q + 4 + UInt64.ofNat (encode p).data.toList.length + 12) rest
+      ∧ (q + 4 + UInt64.ofNat (encode p).data.toList.length + 12).toNat = q.toNat + 16 + (encode p).data.toList.length := by
+  obtain ⟨hw, -, -, hn1, hn2⟩ := hp
+  have hw32 : w < 2 ^ 32 := by rcases hw with rfl | rfl <;> omega
+  have hl := at_len m h
+  simp only [List.length_append, len_u32] at hl
+  have h4 := (at_split m h).2 (q + 4) (by rw [UInt64.toNat_add]; simp; omega)
+  obtain ⟨hq8, -, hq16, -, -⟩ := at_prog m hb p hw32 (by omega) (by omega) hn2 (q + 4) _ h4
+  have hat := at_u32 m hb hpl h
+  generalize hL : (encode p).data.toList.length = L at hl hat hpl ⊢
+  have e0 : (q + 4 + UInt64.ofNat L).toNat = q.toNat + 4 + L := by rw [UInt64.toNat_add, UInt64.toNat_add]; simp; omega
+  have e4 : (q + 4).toNat = q.toNat + 4 := by rw [UInt64.toNat_add]; simp; omega
+  have hh := (at_split m h4).2 (q + 4 + UInt64.ofNat L) (by rw [e0, hL, e4])
+  have hh4 := (at_split m hh).2 (q + 4 + UInt64.ofNat L + 4) (by rw [UInt64.toNat_add, e0]; simp; omega)
+  have hh8 := (at_split m hh4).2 (q + 4 + UInt64.ofNat L + 8) (by rw [UInt64.toNat_add, e0, UInt64.toNat_add, e0]; simp; omega)
+  have e12 : (q + 4 + UInt64.ofNat L + 12).toNat = q.toNat + 16 + L := by rw [UInt64.toNat_add, e0]; simp; omega
+  have hh12 := (at_split m hh8).2 (q + 4 + UInt64.ofNat L + 12) (by rw [e12, UInt64.toNat_add, e0]; simp; omega)
+  exact ⟨hq8, hq16, h4, hat, at_u32 m hb hni hh, at_u32 m hb hno hh4, at_u32 m hb hnf hh8, hh12, e12⟩
+
+end model23
+
+section model24
+open Dsig.Compiler.Arx Dsig.Compiler.SlabCall Dsig.Compiler.SlabKeccak
+variable (m : Model) (hb : m.bytes.length < 2 ^ 64 - 1)
+include hb
+
+open Classical in
+/-- **One call block in place, of any kind**: the check of the blocks from it is the check of the
+blocks after it, from the position after it when every instance's advice and relation hold
+(`FamsOk`) and from `bad` otherwise, the advice cursor past its instances. -/
+theorem callsGo_step (k : CallKind) (b : CallBlock) (hk : k.Fits b) (n : Nat) (hn : n + 1 < 2 ^ 64) (A : Nat)
+    (hA : A + famCount b.families * k.nops < 2 ^ 64) (p : UInt64) (l : List UInt8) (h : At m p (callBytes b ++ l)) :
+    callsGo (M m) (UInt64.ofNat A) p (UInt64.ofNat (n + 1))
+      = callsGo (M m) (UInt64.ofNat (A + famCount b.families * k.nops))
+          (if FamsOk m.w k b.families A then UInt64.ofNat (p.toNat + (callBytes b).length) else bad) (UInt64.ofNat n) := by
+  cases k with
+  | keccak =>
+    obtain ⟨hco, hnf, hff⟩ := hk
     have hcb : callBytes b = u32Bytes 12 ++ (u32Bytes 1667458411 ++ (u32Bytes 1714252641 ++ (u32Bytes 808465969
         ++ (u32Bytes 0 ++ (u32Bytes 25 ++ (u32Bytes 25 ++ (u32Bytes b.families.length ++ b.families.flatMap famBytes))))))) := by
       unfold callBytes
@@ -3106,7 +4492,6 @@ theorem at_calls (bs : List CallBlock) (hf : ∀ b ∈ bs, KeccakFits b) (hn : b
     simp only [List.append_assoc] at h
     have hl := at_len m h
     simp only [List.length_append, len_u32] at hl
-    have hlen : (b :: bs).length = bs.length + 1 := rfl
     have e4 := pos_add p 4 4 rfl (by omega)
     have e8 := pos_add p 8 8 rfl (by omega)
     have e12 := pos_add p 12 12 rfl (by omega)
@@ -3131,48 +4516,204 @@ theorem at_calls (bs : List CallBlock) (hf : ∀ b ∈ bs, KeccakFits b) (hn : b
     have h28 := (at_split m (l1 := u32Bytes 25) h24).2 (p + 28) (by rw [e28, e24]; simp)
     have r28 := at_u32 m hb hnf h28
     have h32 := (at_split m (l1 := u32Bytes b.families.length) h28).2 (p + 32) (by rw [e32, e28]; simp)
-    rw [hlen, callsGo, ite_f (by simpa using not_bad_of_lt p (by omega)),
-      dite_f (ofNat_succ_ne _ (by simp at hn; omega)), ofNat_succ_sub _ (by simp at hn; omega), r0, r4, r8, r12, r16,
-      r20, r24, r28]
+    rw [callsGo, ite_f (by simpa using not_bad_of_lt p (by omega)), dite_f (ofNat_succ_ne _ hn), ofNat_succ_sub _ hn]
+    dsimp only
+    rw [r0, r4, r8, r12, r16, r20, r24, r28]
     simp only [show (UInt64.ofNat 12 == 12) = true from rfl, show (UInt64.ofNat 1667458411 == 1667458411) = true from rfl,
       show (UInt64.ofNat 1714252641 == 1714252641) = true from rfl, show (UInt64.ofNat 808465969 == 808465969) = true from rfl,
       show (UInt64.ofNat 0 == 0) = true from rfl, show (UInt64.ofNat 25 == 25) = true from rfl, Bool.and_self, ite_true]
     rw [at_keccakFams m hb b.families hff hnf _ _ h32]
-    have hbs : b.Sat m.w ↔ ∀ f ∈ b.families, ∀ r, r < f.count →
-        keccakFCo.Rel ((f.inWords r).map m.w) ((f.outWords r).map m.w) := by unfold CallBlock.Sat; rw [hco]
-    by_cases hA : ∀ f ∈ b.families, ∀ r, r < f.count → keccakFCo.Rel ((f.inWords r).map m.w) ((f.outWords r).map m.w)
-    · rw [ite_t hA]
-      have hq : (UInt64.ofNat ((p + 32).toNat + (b.families.flatMap famBytes).length)).toNat
-          = (p + 32).toNat + (b.families.flatMap famBytes).length := by
-        rw [UInt64.toNat_ofNat', Nat.mod_eq_of_lt (by omega)]
-      rw [ih (fun b' hb' => hf b' (by simp [hb'])) (by simp at hn; omega) _ l ((at_split m h32).2 _ hq)]
-      by_cases ha : ∀ b' ∈ bs, b'.Sat m.w
-      · have : ∀ b' ∈ b :: bs, b'.Sat m.w := fun b' hb' => by
-          rcases List.mem_cons.1 hb' with e | e
-          · rw [e]; exact hbs.2 hA
-          · exact ha b' e
-        rw [ite_t ha, ite_t this, hq, e32]
-        congr 1; rw [List.flatMap_cons, List.length_append, hlb]; omega
-      · have : ¬ ∀ b' ∈ b :: bs, b'.Sat m.w := fun h' => ha (fun b' e => h' b' (List.mem_cons_of_mem _ e))
-        rw [ite_f ha, ite_f this]
-    · have : ¬ ∀ b' ∈ b :: bs, b'.Sat m.w := fun h' => hA (hbs.1 (h' b List.mem_cons_self))
-      rw [ite_f hA, ite_f this, callsGo_bad]
+    have hA0 : A + famCount b.families * CallKind.nops .keccak = A := by simp [CallKind.nops]
+    rw [hA0]
+    by_cases hK : ∀ f ∈ b.families, ∀ r, r < f.count → keccakFCo.Rel ((f.inWords r).map m.w) ((f.outWords r).map m.w)
+    · rw [ite_t hK, ite_t ((famsOk_keccak _ _ _).2 hK), e32, hlb]; congr 2; omega
+    · rw [ite_f hK, ite_f (fun h' => hK ((famsOk_keccak _ _ _).1 h'))]
+  | arx w pr =>
+    obtain ⟨hco, hpf, hpl, hnf, hff⟩ := hk
+    have hw := hpf.1
+    have hw64 : w ≤ 64 := by rcases hw with rfl | rfl <;> omega
+    have hpf' := hpf
+    obtain ⟨-, -, -, hn1, hn2⟩ := hpf'
+    have hcb : callBytes b = u32Bytes 3 ++ ([97, 114, 120] ++ (u32Bytes (encode pr).data.toList.length
+        ++ ((encode pr).data.toList ++ (u32Bytes pr.inputs ++ (u32Bytes pr.outputs.length
+        ++ (u32Bytes b.families.length ++ b.families.flatMap famBytes)))))) := by
+      unfold callBytes; rw [hco]; simp only [arxCo, arxTag_bytes, arxTag_size, List.append_assoc]
+    have hlb : (callBytes b).length = 23 + (encode pr).data.toList.length + (b.families.flatMap famBytes).length := by
+      rw [hcb]; simp only [List.length_append, len_u32, List.length_cons, List.length_nil]; omega
+    rw [hcb] at h
+    simp only [List.append_assoc] at h
+    have hl := at_len m h
+    simp only [List.length_append, len_u32, List.length_cons, List.length_nil] at hl
+    have e4 := pos_add p 4 4 rfl (by omega)
+    have e5 := pos_add p 5 5 rfl (by omega)
+    have e6 := pos_add p 6 6 rfl (by omega)
+    have e7 := pos_add p 7 7 rfl (by omega)
+    have r0 := at_u32 m hb (by decide) h
+    have h4 := (at_split m (l1 := u32Bytes 3) h).2 (p + 4) (by rw [e4]; simp)
+    have b4 := at_byte m h4
+    have h5 := (at_split m (l1 := [97]) h4).2 (p + 5) (by rw [e5, e4]; simp)
+    have b5 := at_byte m h5
+    have h6 := (at_split m (l1 := [114]) h5).2 (p + 6) (by rw [e6, e5]; simp)
+    have b6 := at_byte m h6
+    have h7 : At m (p + 7) (u32Bytes (encode pr).data.toList.length ++ ((encode pr).data.toList ++ (u32Bytes pr.inputs
+        ++ (u32Bytes pr.outputs.length ++ (u32Bytes b.families.length ++ (b.families.flatMap famBytes ++ l)))))) :=
+      (at_split m (l1 := [120]) h6).2 (p + 7) (by rw [e7, e6]; simp)
+    obtain ⟨hq8, hq16, hparams, rL, rni, rno, rnf, hfams, epos⟩ := at_arxHead m hb pr hpf hpl pr.inputs pr.outputs.length
+      b.families.length (by omega) (by omega) hnf (p + 7) _ h7
+    have eq1 : p + 8 + UInt64.ofNat 3 = p + 7 + 4 := by rw [UInt64.add_assoc, UInt64.add_assoc]; rfl
+    have eq2 : p + 4 + UInt64.ofNat 3 = p + 7 := by rw [UInt64.add_assoc]; rfl
+    rw [callsGo, ite_f (by simpa using not_bad_of_lt p (by omega)), dite_f (ofNat_succ_ne _ hn), ofNat_succ_sub _ hn]
+    dsimp only
+    rw [r0, b4, b5, b6, eq1, eq2, rL, rni, rno, rnf, hq8, hq16]
+    have hwb : (UInt64.ofNat w == 32 || UInt64.ofNat w == 64) = true := by rcases hw with rfl | rfl <;> rfl
+    simp only [show (UInt64.ofNat 3 == 12) = false from rfl, show (UInt64.ofNat 3 == 3) = true from rfl,
+      show (UInt64.ofNat 3 == 4) = false from rfl, show ((97 : UInt8).toUInt64 == 97) = true from rfl,
+      show ((114 : UInt8).toUInt64 == 114) = true from rfl, show ((120 : UInt8).toUInt64 == 120) = true from rfl,
+      Bool.false_and, Bool.true_and, Bool.and_true, Bool.or_false, Bool.false_eq_true, ite_false, ite_true, hwb]
+    have hF := at_arxFams m hb 0 (p + 7 + 4) (.arx w pr) pr.inputs pr.outputs.length (by omega) (by omega) hq16
+      (fun f f0 lf hfit hf r hr a ha => by
+        obtain ⟨hc, hi, ho, hpp⟩ := hfit
+        exact (at_arxInst0 m hb pr hpf (p + 7 + 4) _ hparams f hi ho hpp f0 lf hf r (by omega) (UInt64.ofNat a)).trans
+          (decide_eq_decide.2 (and_congr (advOk_iff m hw64 pr _ a ha) Iff.rfl)))
+      b.families hff hnf A _ l hA hfams
+    simp only [CallKind.nops] at hF hA ⊢
+    rw [hF.1, hF.2]
+    by_cases hK : FamsOk m.w (.arx w pr) b.families A
+    · rw [ite_t hK, ite_t hK, epos, hlb, e7]; congr 2; omega
+    · rw [ite_f hK, ite_f hK]
+  | arx2 pr =>
+    obtain ⟨hco, hpf, hpl, hie, hoe, hnf, hff⟩ := hk
+    have hpf' := hpf
+    obtain ⟨-, -, -, hn1, hn2⟩ := hpf'
+    have hcb : callBytes b = u32Bytes 4 ++ (u32Bytes 846754401 ++ (u32Bytes (encode pr).data.toList.length
+        ++ ((encode pr).data.toList ++ (u32Bytes (pr.inputs / 2) ++ (u32Bytes (pr.outputs.length / 2)
+        ++ (u32Bytes b.families.length ++ b.families.flatMap famBytes)))))) := by
+      unfold callBytes; rw [hco]; simp only [arxCoPacked, arx2Tag_bytes, arx2Tag_size, List.append_assoc]
+    have hlb : (callBytes b).length = 24 + (encode pr).data.toList.length + (b.families.flatMap famBytes).length := by
+      rw [hcb]; simp only [List.length_append, len_u32]; omega
+    rw [hcb] at h
+    simp only [List.append_assoc] at h
+    have hl := at_len m h
+    simp only [List.length_append, len_u32] at hl
+    have e4 := pos_add p 4 4 rfl (by omega)
+    have e8 := pos_add p 8 8 rfl (by omega)
+    have r0 := at_u32 m hb (by decide) h
+    have h4 := (at_split m (l1 := u32Bytes 4) h).2 (p + 4) (by rw [e4]; simp)
+    have r4 := at_u32 m hb (by decide) h4
+    have h8 : At m (p + 8) (u32Bytes (encode pr).data.toList.length ++ ((encode pr).data.toList ++ (u32Bytes (pr.inputs / 2)
+        ++ (u32Bytes (pr.outputs.length / 2) ++ (u32Bytes b.families.length ++ (b.families.flatMap famBytes ++ l)))))) :=
+      (at_split m (l1 := u32Bytes 846754401) h4).2 (p + 8) (by rw [e8, e4]; simp)
+    obtain ⟨hq8, hq16, hparams, rL, rni, rno, rnf, hfams, epos⟩ := at_arxHead m hb pr hpf hpl (pr.inputs / 2)
+      (pr.outputs.length / 2) b.families.length (by omega) (by omega) hnf (p + 8) _ h8
+    have eq1 : p + 8 + UInt64.ofNat 4 = p + 8 + 4 := rfl
+    have eq2 : p + 4 + UInt64.ofNat 4 = p + 8 := by rw [UInt64.add_assoc]; rfl
+    rw [callsGo, ite_f (by simpa using not_bad_of_lt p (by omega)), dite_f (ofNat_succ_ne _ hn), ofNat_succ_sub _ hn]
+    dsimp only
+    rw [r0, eq1, eq2, r4, rL, rni, rno, rnf, hq8, hq16]
+    simp only [show (UInt64.ofNat 4 == 12) = false from rfl, show (UInt64.ofNat 4 == 3) = false from rfl,
+      show (UInt64.ofNat 4 == 4) = true from rfl, show (UInt64.ofNat 846754401 == 846754401) = true from rfl,
+      show (UInt64.ofNat 32 == 32) = true from rfl,
+      Bool.false_and, Bool.true_and, Bool.and_true, Bool.or_false, Bool.false_or, Bool.true_or, Bool.false_eq_true,
+      ite_false, ite_true]
+    have hF := at_arxFams m hb 1 (p + 8 + 4) (.arx2 pr) (pr.inputs / 2) (pr.outputs.length / 2) (by omega) (by omega) hq16
+      (fun f f0 lf hfit hf r hr a ha => by
+        obtain ⟨hc, hi, ho, hpp⟩ := hfit
+        rw [← hi, ← ho]
+        exact (at_arxInst1 m hb pr hpf (p + 8 + 4) _ hparams f (by omega) (by omega) hpp f0 lf hf r (by omega)
+          (UInt64.ofNat a)).trans
+          (decide_eq_decide.2 (and_congr (advOk_iff m (by decide) pr _ a ha) Iff.rfl)))
+      b.families hff hnf A _ l hA hfams
+    simp only [CallKind.nops] at hF hA ⊢
+    rw [hF.1, hF.2]
+    by_cases hK : FamsOk m.w (.arx2 pr) b.families A
+    · rw [ite_t hK, ite_t hK, epos, hlb, e8]; congr 2; omega
+    · rw [ite_f hK, ite_f hK]
 
-end model10
+end model24
+
+section model25
+open Dsig.Compiler.Arx Dsig.Compiler.SlabCall Dsig.Compiler.SlabKeccak
+variable (m : Model) (hb : m.bytes.length < 2 ^ 64 - 1)
+include hb
+
+/-- Block `i` is of kind `ks[i]`, within the format. -/
+def KindsFit : List CallKind → List CallBlock → Prop
+  | [], [] => True
+  | k :: ks, b :: bs => k.Fits b ∧ KindsFit ks bs
+  | _, _ => False
+
+omit hb in
+theorem fits_co {k : CallKind} {b : CallBlock} (h : k.Fits b) : b.co = k.co := by
+  cases k with
+  | keccak => exact h.1
+  | arx w p => exact h.1
+  | arx2 p => exact h.1
+
+omit hb in
+theorem famsOk_sat {k : CallKind} {b : CallBlock} (h : k.Fits b) (w : Nat → BitVec 64) (A : Nat) :
+    FamsOk w k b.families A ↔ b.Sat w ∧ AdvFams w k b.families A := by
+  rw [famsOk_iff]; unfold CallBlock.Sat; rw [fits_co h]
+
+open Classical in
+/-- **The call blocks in place**: the check passes them exactly when every block is satisfied and
+every add-rotate-xor instance's advice, block by block from word `A`, is the registers its program
+writes. -/
+theorem at_calls : ∀ (ks : List CallKind) (bs : List CallBlock), KindsFit ks bs →
+    bs.length < 2 ^ 32 → ∀ (A : Nat) (p : UInt64) (l : List UInt8), A + advLen ks bs < 2 ^ 64 →
+      At m p (bs.flatMap callBytes ++ l) →
+      callsGo (M m) (UInt64.ofNat A) p (UInt64.ofNat bs.length)
+        = if (∀ b ∈ bs, b.Sat m.w) ∧ AdvBlocks m.w ks bs A
+          then UInt64.ofNat (p.toNat + (bs.flatMap callBytes).length) else bad := by
+  intro ks bs
+  induction bs generalizing ks with
+  | nil =>
+    intro _ _ A p l _ h
+    have hl := at_len m h
+    simp [callsGo_zero _ _ p (not_bad_of_lt p (by simp at hl; omega)), AdvBlocks]
+  | cons b bs ih =>
+    intro hf hn A p l hA h
+    match ks, hf with
+    | k :: ks, ⟨hkb, hrest⟩ =>
+      simp only [List.flatMap_cons, List.append_assoc] at h
+      have hl := at_len m h
+      simp only [List.length_append] at hl
+      simp only [advLen] at hA
+      rw [show (b :: bs).length = bs.length + 1 from rfl,
+        callsGo_step m hb k b hkb bs.length (by simp at hn; omega) A (by omega) p _ h]
+      have hiff : ((∀ b' ∈ b :: bs, b'.Sat m.w) ∧ AdvBlocks m.w (k :: ks) (b :: bs) A)
+          ↔ FamsOk m.w k b.families A
+            ∧ ((∀ b' ∈ bs, b'.Sat m.w) ∧ AdvBlocks m.w ks bs (A + famCount b.families * k.nops)) := by
+        rw [famsOk_sat hkb, AdvBlocks, List.forall_mem_cons]
+        exact ⟨fun ⟨⟨h1, h2⟩, h3, h4⟩ => ⟨⟨h1, h3⟩, h2, h4⟩, fun ⟨⟨h1, h3⟩, h2, h4⟩ => ⟨⟨h1, h2⟩, h3, h4⟩⟩
+      by_cases hK : FamsOk m.w k b.families A
+      · have hq : (UInt64.ofNat (p.toNat + (callBytes b).length)).toNat = p.toNat + (callBytes b).length := by
+          rw [UInt64.toNat_ofNat', Nat.mod_eq_of_lt (by omega)]
+        rw [ite_t hK, ih ks hrest (by simp at hn; omega) _ _ l (by omega) ((at_split m h).2 _ hq)]
+        by_cases ha : (∀ b' ∈ bs, b'.Sat m.w) ∧ AdvBlocks m.w ks bs (A + famCount b.families * k.nops)
+        · rw [ite_t ha, ite_t (hiff.2 ⟨hK, ha⟩), hq]
+          congr 1; rw [List.flatMap_cons, List.length_append]; omega
+        · rw [ite_f ha, ite_f (fun h' => ha (hiff.1 h').2)]
+      · rw [ite_f hK, callsGo_bad, ite_f (fun h' => hK (hiff.1 h').1)]
+
+end model25
 
 /-! ### The check on a call circuit's bytes -/
 
 open Classical in
-/-- **On the bytes of a call circuit whose calls are `Keccak-f[1600]` permutations** (its base
+/-- **On the bytes of a call circuit** whose call blocks are `Keccak-f[1600]` permutations and
+add-rotate-xor programs (`arx`, `arx2`), each of the kind `ks` names within the format (its base
 an `SLBC` v1 or v2 circuit within the format, every witness-slice table inside the witness, the
-base's bytes fewer than `2^32`, every call block `keccakFCo` within the format), `checkSlcl`
-with the byte count and the number of public words decides `SlabCall.Circuit.Sat`. -/
-theorem checkSlcl_iff (c : Dsig.Compiler.SlabCall.Circuit) (pub : List (BitVec 64)) (w : Nat → BitVec 64)
-    (hfit : c.base.FitsU32) (htw : ∀ t ∈ c.base.shoutTables, t.WF c.base.numWords)
-    (hbase : (specBytes c.base).length < 2 ^ 32) (hk : ∀ b ∈ c.calls, KeccakFits b) (hn : c.calls.length < 2 ^ 32)
+base's bytes fewer than `2^32`, the advice region below `2^64`), `checkSlcl` with the byte count
+and the number of public words accepts exactly when `SlabCall.Circuit.Sat` holds and the witness
+carries, after the base circuit's `numWords` words, every add-rotate-xor instance's registers
+(`AdvBlocks`: block by block, family by family, instance by instance, one word an op). -/
+theorem checkSlcl_iff (c : Dsig.Compiler.SlabCall.Circuit) (ks : List CallKind) (pub : List (BitVec 64))
+    (w : Nat → BitVec 64) (hfit : c.base.FitsU32) (htw : ∀ t ∈ c.base.shoutTables, t.WF c.base.numWords)
+    (hbase : (specBytes c.base).length < 2 ^ 32) (hk : KindsFit ks c.calls)
+    (hn : c.calls.length < 2 ^ 32) (hadv : c.base.numWords + advLen ks c.calls < 2 ^ 64)
     (hlen : (slclBytes c).length < 2 ^ 64 - 1) (hpub : pub.length < 2 ^ 32) :
     checkSlcl (M ⟨slclBytes c, w, pub⟩) (UInt64.ofNat (slclBytes c).length) (UInt64.ofNat pub.length) = true
-      ↔ c.Sat pub w := by
+      ↔ c.Sat pub w ∧ AdvBlocks w ks c.calls c.base.numWords := by
   let m : Model := ⟨slclBytes c, w, pub⟩
   have hb : m.bytes.length < 2 ^ 64 - 1 := hlen
   have h0 : At m 0 (slclBytes c ++ []) := ⟨[], [], by rw [List.nil_append, List.append_nil, List.append_nil], rfl⟩
@@ -3186,6 +4727,14 @@ theorem checkSlcl_iff (c : Dsig.Compiler.SlabCall.Circuit) (pub : List (BitVec 6
   have h8 := (at_split m (l1 := u32Bytes 1) h4).2 8 (by simp)
   have r8 := at_u32 m hb hbase h8
   have h12 := (at_split m (l1 := u32Bytes (specBytes c.base).length) h8).2 12 (by simp)
+  have r20 : u32At (M m) 20 = UInt64.ofNat c.base.numWords := by
+    have h12' := (at_split m h12).1
+    rw [← specBytes4_nil] at h12'
+    unfold specBytes4 hdrBytes4 at h12'
+    simp only [List.append_assoc] at h12'
+    have := at_f32k m hb (pre := u32Bytes 1128418387 ++ u32Bytes (verOf c.base [])) (v := c.base.numWords) 8
+      (by simp) hfit.1 (by simpa only [List.append_assoc] using h12')
+    exact this
   have hn12 : (12 + UInt64.ofNat (specBytes c.base).length).toNat = 12 + (specBytes c.base).length := by
     rw [UInt64.toNat_add]; simp; omega
   have hcn := (at_split m h12).2 (12 + UInt64.ofNat (specBytes c.base).length) (by rw [hn12]; simp)
@@ -3194,7 +4743,7 @@ theorem checkSlcl_iff (c : Dsig.Compiler.SlabCall.Circuit) (pub : List (BitVec 6
     rw [UInt64.toNat_add]; simp; omega
   have hcalls := (at_split m (l1 := u32Bytes c.calls.length) hcn).2 (16 + UInt64.ofNat (specBytes c.base).length)
     (by rw [hn16, hn12]; simp; omega)
-  have hcg := at_calls m hb c.calls hk hn _ [] (by simpa using hcalls)
+  have hcg := at_calls m hb ks c.calls hk hn c.base.numWords _ [] hadv (by simpa using hcalls)
   have hbase' : At ⟨slclBytes c, w, pub⟩ 12 (specBytes4 c.base []) := by
     rw [specBytes4_nil]; exact (at_split m h12).1
   have hchk := checkAt_iff (slclBytes c) 12 c.base [] pub w hbase' hfit htw (by simp) (by simp) hlen hpub
@@ -3206,7 +4755,7 @@ theorem checkSlcl_iff (c : Dsig.Compiler.SlabCall.Circuit) (pub : List (BitVec 6
   show checkSlcl (M m) _ _ = true ↔ _
   unfold checkSlcl
   dsimp only
-  rw [r0, r4, r8, rcn, hcg]
+  rw [r0, r4, r8, rcn, r20, hcg]
   simp only [show (UInt64.ofNat 1279478867 == 1279478867) = true from rfl, show (UInt64.ofNat 1 == 1) = true from rfl,
     Bool.true_and]
   have hend : (12 + UInt64.ofNat (specBytes c.base).length) = UInt64.ofNat ((12 : UInt64).toNat + (specBytes c.base).length) := by
@@ -3217,24 +4766,24 @@ theorem checkSlcl_iff (c : Dsig.Compiler.SlabCall.Circuit) (pub : List (BitVec 6
   · have hc : checkAt (M m) 12 (UInt64.ofNat ((12 : UInt64).toNat + (specBytes c.base).length)) (UInt64.ofNat pub.length) = true :=
       (hchk.2 ⟨hs, by simp⟩)
     rw [hc, Bool.true_and]
-    by_cases hb' : ∀ b ∈ c.calls, b.Sat w
+    by_cases hb' : (∀ b ∈ c.calls, b.Sat w) ∧ AdvBlocks w ks c.calls c.base.numWords
     · rw [ite_t hb']
       have : (16 + UInt64.ofNat (specBytes c.base).length).toNat + (c.calls.flatMap callBytes).length
           = (slclBytes c).length := by
         rw [hn16]; unfold slclBytes; simp only [List.length_append, len_u32, List.length_nil]; omega
       rw [this]
       simp only [beq_self_eq_true, Bool.true_and, bne_iff_ne, ne_eq]
-      exact ⟨fun _ => ⟨hs, hb'⟩, fun _ => hlenb⟩
+      exact ⟨fun _ => ⟨⟨hs, hb'.1⟩, hb'.2⟩, fun _ => hlenb⟩
     · rw [ite_f hb']
       simp only [hbf', Bool.false_and]
-      exact ⟨fun h => absurd h (by decide), fun h => absurd h.2 hb'⟩
+      exact ⟨fun h => absurd h (by decide), fun h => absurd ⟨h.1.2, h.2⟩ hb'⟩
   · have hc : checkAt (M m) 12 (UInt64.ofNat ((12 : UInt64).toNat + (specBytes c.base).length)) (UInt64.ofNat pub.length) = false := by
       cases e : checkAt (M m) 12 (UInt64.ofNat ((12 : UInt64).toNat + (specBytes c.base).length)) (UInt64.ofNat pub.length)
       · rfl
       · exact absurd (hchk.1 e).1 hs
     rw [hc, Bool.false_and]
-    exact ⟨fun h => absurd h (by decide), fun h => absurd h.1 hs⟩
+    exact ⟨fun h => absurd h (by decide), fun h => absurd h.1.1 hs⟩
 
-#assert_std_axioms checkSlcl_iff checkAt_iff at_calls kperm_ok kround_ok
+#assert_std_axioms checkSlcl_iff checkAt_iff at_calls callsGo_step at_arxFams at_arxInst0 at_arxInst1 at_opVal kperm_ok kround_ok
 
 end Dsig.Verifier.SlbcCheckCSound
