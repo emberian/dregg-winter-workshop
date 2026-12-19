@@ -600,6 +600,34 @@ bin_out() { # gid cycle kid
 # A run stopped at its memory cap: SIGKILL (137), swarm-build's SIGTERM (143), or an oom_kill.
 cap_stop() { [ "$1" = 137 ] || [ "$1" = 143 ] || grep -q 'oom_kill [1-9]' "$2" 2>/dev/null; }
 
+# A device gate (its env column has DSIG_VULKAN_REQUIRE_GPU=1) opens hbox's one GPU, which the GPU
+# lanes' runs and timings share under the bus lock gpu:hbox. One device gate runs at a time: the
+# batch's go to the heavy lane whatever their class, and a directory mutex holds the heavy lane and
+# the request lane apart (both lock as this one peer). Each run is inside the bus lock, renewed
+# while it lasts. A card that stays busy for half an hour leaves the gate as it was (still stale, so
+# the next batch tries it): never red for that.
+is_device_gate() { [[ "$(cut -f7 <<< "$1")" == *DSIG_VULKAN_REQUIRE_GPU=1* ]]; }
+gpu_hold() { # 0: holding the card (GPU_RENEW is the renewer); 1: not within 30 minutes
+  local t0=$SECONDS left
+  until mkdir "$ST/gpu.mutex" 2>/dev/null; do
+    if ! kill -0 "$(cat "$ST/gpu.mutex/pid" 2>/dev/null)" 2>/dev/null; then
+      sleep 2   # a holder writes its pid at once; one still absent or dead is a stopped service's
+      kill -0 "$(cat "$ST/gpu.mutex/pid" 2>/dev/null)" 2>/dev/null || rm -rf "$ST/gpu.mutex"
+      continue
+    fi
+    [ $((SECONDS - t0)) -ge 1800 ] && return 1
+    sleep 10
+  done
+  echo "$BASHPID" > "$ST/gpu.mutex/pid"
+  left=$((1800 - (SECONDS - t0))); [ "$left" -ge 60 ] || left=60
+  if ! "${XBUS[@]}" lock "$ME" gpu:hbox --ttl-s 600 --wait-ms $((left * 1000)) 2>&1 | grep -qF 'LOCKED [gpu:hbox]'; then
+    rm -rf "$ST/gpu.mutex"; return 1
+  fi
+  ( while sleep 240; do "${XBUS[@]}" lock "$ME" gpu:hbox --ttl-s 600 --no-wait > /dev/null 2>&1; done ) &
+  GPU_RENEW=$!
+}
+gpu_free() { kill "$GPU_RENEW" 2>/dev/null; "${XBUS[@]}" release "$ME" gpu:hbox > /dev/null 2>&1; rm -rf "$ST/gpu.mutex"; }
+
 gate_runs() { # cycle
   local cyc=$1 gid kid running=0 blog h
   for gid in $(cat "$ST/run.$cyc"); do
@@ -620,12 +648,17 @@ gate_runs() { # cycle
     if [ "$(cut -f6 <<< "$(gget "$gid" line)")" = bin ]; then
       bin_out "$gid" "$cyc" "$kid"; echo "$gid" >> "$ST/pr.$cyc"; continue
     fi
-    if [ "$(cut -f6 <<< "$(gget "$gid" line)")" = heavy ] && [ -z "${REQ_INLINE:-}" ]; then
+    if { [ "$(cut -f6 <<< "$(gget "$gid" line)")" = heavy ] || is_device_gate "$(gget "$gid" line)"; } && [ -z "${REQ_INLINE:-}" ]; then
       gset "$gid" heavy-pending "$cyc"; gset "$gid" cmd "$(gate_cmd "$gid")"; gset "$gid" host "$(cat "$ST/buildhost.$kid")"
       echo "$gid" >> "$ST/pr.$cyc"; continue
     fi
     h=$(cat "$ST/buildhost.$kid")
     (
+      dev=""; is_device_gate "$(gget "$gid" line)" && dev=1   # only in the request lane
+      if [ -n "$dev" ] && ! gpu_hold; then
+        gset "$gid" note "gpu:hbox stayed busy for 30 min at $cyc: not run"
+        echo "$gid" >> "$ST/pr.$cyc"; progress "$cyc"; exit 0
+      fi
       if [ "$(cut -f6 <<< "$(gget "$gid" line)")" = heavy ]; then   # only in the request lane
         JOB_SLOT=integ-reqrun JOB_ENV=$HEAVY_ENV rjob "$h" "gr-$cyc-$gid" 32G 3h bash -c "$(gate_cmd "$gid")"
       else
@@ -634,6 +667,7 @@ gate_runs() { # cycle
           JOB_SLOT=integ-reqrun JOB_ENV=$HEAVY_ENV rjob "$h" "gr-$cyc-$gid" 32G 3h bash -c "$(gate_cmd "$gid")"
         fi
       fi
+      [ -n "$dev" ] && gpu_free
       if [ "$RC" = 126 ] || [ "$RC" = 127 ]; then
         gset "$gid" note "its executable was gone at $cyc (target cleaned); rebuilt next batch"
       elif cap_stop "$RC" "$ST/logs/gr-$cyc-$gid.log.oom"; then
@@ -649,14 +683,17 @@ gate_runs() { # cycle
   wait
 }
 
-big() { # heavy gates, one at a time, on hbox (32 GB)
-  local gid cyc h
+big() { # heavy gates and device gates, one at a time, on hbox (32 GB)
+  local gid cyc h dev
   while :; do
     gid=""
     for g in $(ls "$GS" 2>/dev/null); do [ -n "$(gget "$g" heavy-pending)" ] && { gid=$g; break; }; done
     [ -z "$gid" ] && { sleep 10; continue; }
     cyc=$(gget "$gid" heavy-pending); h=$(gget "$gid" host); rm -f "$GS/$gid/heavy-pending"
+    dev=""; is_device_gate "$(gget "$gid" line)" && dev=1
+    if [ -n "$dev" ] && ! gpu_hold; then gset "$gid" note "gpu:hbox stayed busy for 30 min at $cyc: not run; the next batch tries it"; continue; fi
     JOB_SLOT=integ-big JOB_ENV=$HEAVY_ENV rjob "${h:-hbox}" "gh-$cyc-$gid" 32G 3h bash -c "$(gget "$gid" cmd)"
+    [ -n "$dev" ] && gpu_free
     if [ "$RC" = 126 ] || [ "$RC" = 127 ]; then gset "$gid" note "its executable was gone at $cyc (target cleaned); rebuilt next batch"; continue; fi
     gate_result "$gid" "$cyc" "gh-$cyc-$gid" "$RC" "$PEAK"
   done
