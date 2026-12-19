@@ -185,6 +185,8 @@ structure CS where
   descs : Array Desc := #[]
   /-- Each instance's call-record words, after its entry's words (`planOf`'s `xs`). -/
   xs : Array (List UInt64) := #[]
+  /-- `DIFF` lines printed so far (`Fixed.diag`). -/
+  ndiff : Nat := 0
 
 /-- What stays fixed over one run's census. -/
 structure Fixed where
@@ -196,6 +198,9 @@ structure Fixed where
   pre : List UInt64
   heads : Std.HashSet Nat
   calls : Bool
+  /-- Print where the walk's symbolic state, under its environment, and the recorded machine
+  differ (`DIFF` lines), and which conditions of a refused instance are false (`CFAIL`). -/
+  diag : Bool := false
 
 def Fixed.insnAt (F : Fixed) (pc : Nat) : Option Insn := (F.prog.insns[pc]?).join
 
@@ -279,6 +284,82 @@ def faultWhere (cx : Ctx) (i : Option Insn) (st : VmState) : String :=
       | none => "no context region below"
     s!" ({rg} address 0x{String.ofList (Nat.toDigits 16 va.toNat)}, {n} bytes; {ctx})"
 
+/-! ### Where the symbolic state leaves the machine (`Fixed.diag`)
+
+`Rel` (trjitt's machine relation) says the registers, frames and region bytes of the machine are
+the symbolic state's values under the environment. The walk beside the recorded run checks it on
+the registers and frames after every step and on the bytes of every store the step logged, and on
+every byte of the compacted logs at each instance's entry: the first line printed is where the
+symbolic state stopped describing the recorded machine. -/
+
+def rgnName : Rgn → String
+  | .stack => "stack" | .heap => "heap" | .input => "input" | .rodata => "rodata"
+  | .ext i => s!"ext{i}"
+
+/-- Registers and frames of `σ` under `ρ` that differ from the machine's. -/
+def diffRegs (σ : St) (ρ : Env) (st : VmState) : List String :=
+  let rs := (List.range 11).filterMap fun i =>
+    let a := (σ.regs[i]!).eval ρ
+    let b := st.regs[i]!
+    if a == b then none else some s!"r{i} sym {a} machine {b}"
+  let fs := if σ.frames.size != st.frames.size then
+      [s!"frames sym {σ.frames.size} machine {st.frames.size}"]
+    else (List.range σ.frames.size).filterMap fun i =>
+      let f := σ.frames[i]!
+      let g := st.frames[i]!
+      let a := [f.r6.eval ρ, f.r7.eval ρ, f.r8.eval ρ, f.r9.eval ρ, f.r10.eval ρ]
+      let b := [g.savedR6, g.savedR7, g.savedR8, g.savedR9, g.savedR10]
+      if a == b && f.ret == g.returnPc then none else s!"frame {i} sym {a} ret {f.ret} machine {b} ret {g.returnPc}"
+  rs ++ fs
+
+/-- The bytes of the store entries `l` (newest first; a byte an earlier entry of `l` gave is not
+read again) whose values under `ρ` differ from region `r`'s bytes on the machine. -/
+def diffLog (r : Rgn) (l : Log) (ρ : Env) (st : VmState) : List String := Id.run do
+  let data := rgnData st.mem r
+  let mut seen : Std.HashSet Nat := {}
+  let mut out : Array String := #[]
+  for (o, w, v) in l do
+    for i in [0:w.bytes.toNat] do
+      let j := o + i
+      unless seen.contains j do
+        seen := seen.insert j
+        let a := ((mkBsel i v).eval ρ).toUInt8
+        let b := if j < data.size then data.get! j else 0
+        if a != b && out.size < 8 then
+          out := out.push s!"{rgnName r}+{j} sym {a} machine {b} (store at +{o}, {w.bytes} bytes)"
+  return out.toList
+
+def diffExt (l : List (Nat × Nat × MemWidth × E)) (ρ : Env) (st : VmState) : List String := Id.run do
+  let mut seen : Std.HashSet (Nat × Nat) := {}
+  let mut out : Array String := #[]
+  for (r, o, w, v) in l do
+    let data := rgnData st.mem (.ext r)
+    for i in [0:w.bytes.toNat] do
+      let j := o + i
+      unless seen.contains (r, j) do
+        seen := seen.insert (r, j)
+        let a := ((mkBsel i v).eval ρ).toUInt8
+        let b := if j < data.size then data.get! j else 0
+        if a != b && out.size < 8 then
+          out := out.push s!"ext{r}+{j} sym {a} machine {b} (store at +{o}, {w.bytes} bytes)"
+  return out.toList
+
+/-- Where `σ` under `ρ` and the machine differ: registers, frames, and the stores of `σ`'s logs
+past the first `n` entries of each (the older ones are not read again). -/
+def diffSt (σ : St) (ρ : Env) (st : VmState) (n : St) : List String :=
+  let new {α : Type} (l l0 : List α) : List α := l.take (l.length - l0.length)
+  diffRegs σ ρ st ++ diffLog .stack (new σ.stack n.stack) ρ st ++ diffLog .heap (new σ.heap n.heap) ρ st ++
+    diffLog .input (new σ.input n.input) ρ st ++ diffExt (new σ.ext n.ext) ρ st
+
+/-- The conditions of a segment's run that are false under `ρ`, with their operands' values. -/
+def condFails (ρ : Env) (cs : List Cond) : List String :=
+  (cs.zipIdx.filter fun (c, _) => !condHolds ρ c).map fun (c, k) => match c with
+    | .jcc w32 jc a b t =>
+      let sa := (reprStr a).take 400
+      let sb := (reprStr b).take 200
+      s!"cond {k} of {cs.length}: {reprStr jc}{if w32 then "32" else ""} {a.eval ρ} {b.eval ρ} taken {t}: {sa} | {sb}"
+    | .call _ => s!"cond {k} of {cs.length}: call record"
+
 /-- One segment from `c`: the walk beside the recorded run finds its branch directions and
 address values, and the instance is `Inst.ofRun` of them from `F.entry c`. -/
 def segment (F : Fixed) (c : CS) : Except String (CS × Bool) := do
@@ -293,6 +374,11 @@ def segment (F : Fixed) (c : CS) : Except String (CS × Bool) := do
   let mut ended := false
   let mut stores : Array (UInt64 × Nat) := #[]
   let mut cut := false
+  let mut diffs : Array String := #[]
+  let tag := s!"DIFF\t{F.d.tx}\t{F.d.index}\t{c.insts}"
+  if F.diag then
+    let empty : St := { σ0 with stack := [], heap := [], input := [], ext := [] }
+    diffs := diffs ++ ((diffSt σ0 ρ0 c.st empty).map fun s => s!"{tag}\tentry pc {st.pc}\t{s}").toArray
   for _ in [0:F.d.steps + 2] do
     if o.insns > 0 && (F.isSys st.pc || F.heads.contains st.pc) then break
     let i := F.insnAt st.pc
@@ -316,7 +402,13 @@ def segment (F : Fixed) (c : CS) : Except String (CS × Bool) := do
             | [t] => if cs.isEmpty then 2 else if t then 1 else 0
             | _ => 3) }
         o := { o with guessed := o.guessed + ng }
+        let σp := σ
         σ := σ'; ρ := withCalls F.cx.crypto ρ cs
+        if F.diag && diffs.size < 24 then
+          if let some (st', _) := next then
+            let insn := (i.map reprStr).getD "none"
+            diffs := diffs ++ ((diffSt σ ρ st' σp).map fun s =>
+              s!"{tag}\tafter pc {st.pc} ({insn})\t{s}").toArray
         if let some d := i.bind dst then
           if bigE 4096 (σ.reg d) then cut := true
     match next with
@@ -335,7 +427,12 @@ def segment (F : Fixed) (c : CS) : Except String (CS × Bool) := do
   let mut inst : Option Inst := none
   if o.refusal.isNone then
     match Inst.ofRun F.cx F.d.cu { σ0 with guesses := gs.toList } ρ0 stop (o.insns + 2) hints.toList with
-    | .error e => o := { o with refusal := some s!"instance: {e}" }
+    | .error e =>
+      o := { o with refusal := some s!"instance: {e}" }
+      if F.diag then
+        if let .ok (_, _, cs) := segRun F.cx stop F.d.cu (o.insns + 2) { σ0 with guesses := gs.toList } hints.toList then
+          diffs := diffs ++ ((condFails (withCalls F.cx.crypto ρ0 cs) cs).take 6).toArray.map fun s =>
+            s!"CFAIL\t{F.d.tx}\t{F.d.index}\t{c.insts}\t{s}"
     | .ok I =>
       let okEnd := match I.out with
         | .next t => !ended && t.pc == stopPc && t.regs.size == 11
@@ -352,6 +449,8 @@ def segment (F : Fixed) (c : CS) : Except String (CS × Bool) := do
     o := { o with lowered := low, sysIn := sv, regIn := ri, memIn := mi, callIn := ci,
                   outs := (published outs).length, conds := P.conds.length }
   let line := s!"{F.d.tx}\t{F.d.index}\t{c.insts}\t{o.entry}\t{o.insns}\t{o.refusal.getD "lift"}\t{o.lowered}\t{o.regIn}\t{o.memIn}\t{o.outs}\t{o.conds}\t{o.guessed}\t{F.d.textHash}:{o.entry}:{o.dirs}\t{o.sysIn}\t{o.callIn}"
+  let shown := diffs.extract 0 (60 - min 60 c.ndiff)
+  let c := { c with lines := c.lines ++ shown, ndiff := c.ndiff + shown.size }
   let c' : CS := match inst with
     | some I =>
       { c with τ := I.out.st, env := I.ρ, first := false, st, si, lines := c.lines.push line,
@@ -392,8 +491,8 @@ def atSys (F : Fixed) (c : CS) : Except String (CS × Bool) := do
                        st := st', si := si', lines := c.lines.push line, breaks := c.breaks + 1 }, false)
 
 /-- The census of one recorded run: what stays fixed and the state at its end. `calls`: cut after
-every call and return too. -/
-def runCensus (d : Run) (calls : Bool) : Except String (Fixed × CS) := do
+every call and return too; `diag`: print where the symbolic state and the machine differ. -/
+def runCensus (d : Run) (calls : Bool) (diag : Bool := false) : Except String (Fixed × CS) := do
   let (image, prog) ← program d
   let sh := d.shape image prog
   let space := d.space
@@ -402,7 +501,7 @@ def runCensus (d : Run) (calls : Bool) : Except String (Fixed × CS) := do
   let cx := runCtx image prog sh lay.known slotSysvars
   let st0 := entryVm image prog d
   let pcs ← trace prog d st0
-  let F : Fixed := { d, prog, sh, cx, space, pre, heads := loopHeads pcs, calls }
+  let F : Fixed := { d, prog, sh, cx, space, pre, heads := loopHeads pcs, calls, diag }
   let mut c : CS := { τ := runSt prog sh [], env := spaceEnv prog space pre, st := st0, si := 0 }
   for _ in [0:pcs.size + 1] do
     let (c', ended) ← if F.isSys c.st.pc then atSys F c else segment F c
@@ -411,8 +510,8 @@ def runCensus (d : Run) (calls : Bool) : Except String (Fixed × CS) := do
   return (F, c)
 
 /-- Census of one recorded run: its lines and its `PLAN` line. -/
-def census (d : Run) (calls : Bool) : Except String (Array String) := do
-  let (_, c) ← runCensus d calls
+def census (d : Run) (calls : Bool) (diag : Bool := false) : Except String (Array String) := do
+  let (_, c) ← runCensus d calls diag
   let plan := s!"PLAN\t{d.tx}\t{d.index}\t{d.status}\t{c.insts}\t{c.breaks}\t{c.unlowered}\t{c.outside}"
   return c.lines.push plan
 

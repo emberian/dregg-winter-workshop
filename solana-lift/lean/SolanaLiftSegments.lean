@@ -2,10 +2,12 @@ import SolanaLift.Path.SegCensus
 import SolanaLift.Path.TxnOk
 
 /-!
-`solana-lift-segments [--calls] <run.bin>...` cuts each recorded run into segments at its
+`solana-lift-segments [--calls] [--diag] <run.bin>...` cuts each recorded run into segments at its
 syscalls and loop heads (and, with `--calls`, after every call and return), builds each segment
 as a `Path.Plan` instance, and prints one line per segment, one `SYS` line per syscall and one
-`PLAN` line per run (`SolanaLift.Path.SegCensus`).
+`PLAN` line per run (`SolanaLift.Path.SegCensus`); `--diag` adds `DIFF` lines where the
+symbolic state under its environment and the recorded machine differ, and `CFAIL` lines for the
+false conditions of a refused instance.
 
 `solana-lift-segments plan <run.bin> <Module.Name> <out.lean>` writes a recorded run that is a
 plan (no call record, no refused instance, every instance lowered, every rule in
@@ -117,11 +119,12 @@ def main (args : List String) : IO UInt32 := do
     | [_, f, m, o] => return (← planMain f m o)
     | _ => IO.eprintln "usage: solana-lift-segments plan <run.bin> <Module.Name> <out.lean>"; return 2
   let calls := args.contains "--calls"
-  let files := args.filter (· != "--calls")
+  let diag := args.contains "--diag"
+  let files := args.filter fun a => a != "--calls" && a != "--diag"
   let mut bad := 0
   for f in files do
     let d ← IO.ofExcept (RunDump.Run.parse (← IO.FS.readBinFile f))
-    match SegCensus.census d calls with
+    match SegCensus.census d calls diag with
     | .ok lines => for l in lines do IO.println l
     | .error e => IO.eprintln s!"{f}: {e}"; bad := bad + 1
     (← IO.getStdout).flush
