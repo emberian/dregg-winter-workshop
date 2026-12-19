@@ -1197,6 +1197,7 @@ fn verify_phase<S: Scalar>(
     if proof.deg2_rounds.len() != n || proof.last_cubic.is_some() != expect_cubic {
         return Err(GkrError::Shape);
     }
+    let _purpose = crate::op_count::enter(crate::op_count::Purpose::GkrRound);
     let mut challenges = Vec::with_capacity(n);
     for (k, &[p0, p2]) in proof.deg2_rounds.iter().enumerate() {
         let p1 = claim - p0;
@@ -1464,6 +1465,7 @@ pub(crate) fn verify_layers<S: Scalar, L: QuadLayerOps<S::Base>, I: InputMap<S>>
     let mut relations = Vec::with_capacity(3 * d);
 
     for (j, (layer, lp)) in layers.iter().zip(proof.layers.iter()).enumerate() {
+        let _purpose = crate::op_count::enter(crate::op_count::Purpose::GkrLayer);
         let has_rand_next = j + 1 < d;
         let (prev_rand_slot, prev_ca, prev_cb) = if j > 0 {
             let prev_slot = layout.layers[j - 1].0;
@@ -1501,14 +1503,17 @@ pub(crate) fn verify_layers<S: Scalar, L: QuadLayerOps<S::Base>, I: InputMap<S>>
         let (v_star, v2) = verify_phase(&lp.phase2, layer.log_in(), has_rand_next, v1 + lp.s2, b"gkr/p2", t)?;
         S::absorb_slice(t, b"gkr/yv", &[lp.y_v]);
 
-        let c_uv = layer.eval_wiring(&WiringPoint {
-            p: &cur_p,
-            alpha: cur_alpha,
-            q: cur_q.as_deref(),
-            beta: cur_beta,
-            u: &u_star,
-            v: &v_star,
-        });
+        let c_uv = {
+            let _purpose = crate::op_count::enter(crate::op_count::Purpose::GkrWiring);
+            layer.eval_wiring(&WiringPoint {
+                p: &cur_p,
+                alpha: cur_alpha,
+                q: cur_q.as_deref(),
+                beta: cur_beta,
+                u: &u_star,
+                v: &v_star,
+            })
+        };
         let m2_rhs = v2 - lp.y_u * c_uv * lp.y_v;
         relations.push(MaskRelation::Phase2Eval { layer_idx: j, v_star: v_star.clone(), rhs: m2_rhs });
 
@@ -1554,6 +1559,7 @@ fn build_final_linear_claim<S: Scalar, I: InputMap<S>>(
 
     // 1. The input layer's evaluation claim: `alpha V_in~(p_in) + beta V_in~(q_in) == claim_in`.
     {
+        let _purpose = crate::op_count::enter(crate::op_count::Purpose::InputEval);
         let sc = batch.next_scale();
         let known_p = input.add_eval(p_in, sc * alpha_in, &mut batch.form);
         let known_q = input.add_eval(q_in, sc * beta_in, &mut batch.form);
@@ -1564,9 +1570,13 @@ fn build_final_linear_claim<S: Scalar, I: InputMap<S>>(
     }
 
     // 2. The pinned slots.
-    input.add_pins(&mut batch, t);
+    {
+        let _purpose = crate::op_count::enter(crate::op_count::Purpose::Pins);
+        input.add_pins(&mut batch, t);
+    }
 
     // 3. All `3 * D` mask linear relations, on the mask slots.
+    let _purpose = crate::op_count::enter(crate::op_count::Purpose::MaskWeights);
     let stride = S::BASE_SLOTS;
     let mut points = Vec::new();
     for rel in relations {

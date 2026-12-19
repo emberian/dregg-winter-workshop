@@ -1829,6 +1829,8 @@ pub fn verify<S: Scalar>(
         return Err(BaseFoldError::Shape);
     }
 
+    use crate::op_count::{Purpose as P, enter};
+    let purpose = enter(P::FoldRound);
     t.absorb(b"cbf/params", &params.descriptor());
     t.absorb(b"cbf/root", &commitment.root);
     S::absorb_slice(t, b"cbf/claim", &[claim]);
@@ -1851,8 +1853,12 @@ pub fn verify<S: Scalar>(
     S::absorb_slice(t, b"cbf/final_g", &proof.final_poly);
 
     // The weights folded by every challenge, and `<final_poly, W_folded> == g_claim`.
+    drop(purpose);
     let all: Vec<S> = challenges.iter().chain(round_challenges.iter().flatten()).copied().collect();
+    let purpose = enter(P::FormFold);
     let w_folded = form.fold_eval(&all);
+    drop(purpose);
+    let purpose = enter(P::FinalInner);
     let mut lhs_acc = S::wide_zero();
     for (&gv, &wv) in proof.final_poly.iter().zip(w_folded.iter()) {
         S::wide_add_prod(&mut lhs_acc, gv, wv);
@@ -1862,6 +1868,8 @@ pub fn verify<S: Scalar>(
         return Err(BaseFoldError::ClaimCheck);
     }
 
+    drop(purpose);
+    let purpose = enter(P::QueryIndex);
     // Verify PoW nonce.
     let pow_seed = squeeze_pow_seed(t);
     if !pow_ok(&pow_seed, proof.pow_nonce, params.grind_bits) {
@@ -1870,6 +1878,7 @@ pub fn verify<S: Scalar>(
     t.absorb(b"cbf/pow_nonce", &proof.pow_nonce.to_le_bytes());
 
     let indices = sample_query_indices(t, params.num_leaves(), params.queries);
+    drop(purpose);
     let fiber_len = params.fiber_len();
     let s_bytes = params.salt_bytes;
 
@@ -1877,11 +1886,14 @@ pub fn verify<S: Scalar>(
     let leaf_len = leaf_message_len::<S>(fiber_len, s_bytes);
     let mut leaf_digests_flat = vec![0u8; indices.len() * d];
     let mut leaf_msgs = vec![0u8; HASH_LANES * leaf_len];
+    let purpose = enter(P::MerkleLeaf);
     hash_many_seq(d, leaf_len, &mut leaf_digests_flat, &mut leaf_msgs, |k, buf| {
         let fib = &proof.opened_fibers[k * fiber_len..(k + 1) * fiber_len];
         let salt = &proof.opened_salts[k * s_bytes..(k + 1) * s_bytes];
         write_leaf_message(fib, proof.opened_r[k], salt, buf);
     });
+    drop(purpose);
+    let purpose = enter(P::MerklePath);
     if !VarMerkleTree::verify_octopus(
         d,
         params.num_leaves(),
@@ -1892,10 +1904,14 @@ pub fn verify<S: Scalar>(
     ) {
         return Err(BaseFoldError::Merkle);
     }
+    drop(purpose);
 
     // The twiddles on the query paths only (never the whole domain): the fiber's pairs at layers
     // `0 .. fold0`, each later round's fiber pairs, and the final evaluation's pairs.
+    let purpose = enter(P::Twiddles);
     let domain = <S::Base as PrimeField>::path_twiddles(params.log_domain(), &query_pairs(params, &indices));
+    drop(purpose);
+    let purpose = enter(P::QueryFold);
 
     // `g`'s codeword at every query: `Fold_r(fiber) + beta * R[idx]`.
     let mut vals: Vec<S> = indices
@@ -1920,13 +1936,17 @@ pub fn verify<S: Scalar>(
         let leaf_len = fold_leaf_len::<S>(fiber_len);
         let mut digests = vec![0u8; leaves.len() * d];
         let mut msgs = vec![0u8; HASH_LANES * leaf_len];
+        let inner = enter(P::MerkleLeaf);
         hash_many_seq(d, leaf_len, &mut digests, &mut msgs, |u, buf| {
             write_fold_leaf(&round.opened[u * fiber_len..(u + 1) * fiber_len], buf);
         });
+        drop(inner);
+        let inner = enter(P::MerklePath);
         let tree_leaves = 1usize << (params.log_domain() - layer - s);
         if !VarMerkleTree::verify_octopus(d, tree_leaves, &leaves, &digests, &round.merkle_siblings, &round.root) {
             return Err(BaseFoldError::Merkle);
         }
+        drop(inner);
         let folded: Vec<S> = leaves
             .iter()
             .enumerate()
@@ -1959,6 +1979,7 @@ pub fn verify<S: Scalar>(
             return Err(BaseFoldError::FoldConsistency);
         }
     }
+    drop(purpose);
 
     Ok(())
 }

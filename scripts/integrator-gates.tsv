@@ -369,3 +369,4 @@ lv-flat	dsig-slab	lib	-	slab_circuit::tests::hiding_verifier_runs_the_compiled_s
 sf-wire	dsig-slab	lib	-	slab_circuit::tests::transparent_proof_wire_form_roundtrips	light	-	-
 evmlift-sig	dsig-sidecar	test:evm_sig_link	-	evm_block_signatures	light	-	-
 sf-leaf3	dsig-sheetpan	test:cycle_verified	-	-	heavy	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--ignored --nocapture
+sf-vfp	dsig-sidecar	test:measure	op-count	measure_ed25519_batch	heavy	ED25519_SLOT=482658308 ED25519_PROFILE=everyday80	--ignored --nocapture --test-threads=1
