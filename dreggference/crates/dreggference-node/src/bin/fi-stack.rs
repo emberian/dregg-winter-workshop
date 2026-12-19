@@ -73,6 +73,9 @@
 //! Children stay in the process group of `fi-stack`, so a caller that
 //! started `fi-stack` as a group leader can also stop the whole stack by
 //! that one group. `fi-stack` itself only signals the process IDs it holds.
+
+// Large tables on transparent huge pages (dsig_field::huge_alloc): fewer page faults when proving.
+dsig_field::huge_pages_allocator!();
 #[cfg(unix)]
 mod stack {
     use dreggference_node::network::{Description, Process};

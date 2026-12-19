@@ -6,6 +6,9 @@
 //! panzk-spined --listen ADDR --state-file PATH
 //! ```
 
+// Large tables on transparent huge pages (dsig_field::huge_alloc): fewer page faults when proving.
+dsig_field::huge_pages_allocator!();
+
 use std::net::TcpListener;
 use std::io::Write;
 use std::path::PathBuf;

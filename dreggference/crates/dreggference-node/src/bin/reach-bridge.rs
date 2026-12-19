@@ -33,6 +33,9 @@
 //! worker host runs `serve` beside its supervisor; the site's gateway host
 //! runs `dial` where the site's reverse proxy expects the worker; the
 //! sponsor host runs `dial` on loopback for its reports.
+
+// Large tables on transparent huge pages (dsig_field::huge_alloc): fewer page faults when proving.
+dsig_field::huge_pages_allocator!();
 use dreggference_node::paid_service::peer;
 use dreggference_sdk::dreggfi_router::draw_os_bytes;
 use std::{

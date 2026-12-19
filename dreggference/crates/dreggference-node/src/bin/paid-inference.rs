@@ -1,5 +1,8 @@
 //! One native, explicitly approved purchase. No signer or transaction
 //! submission path. The external wallet must supply a confirmed opening.
+
+// Large tables on transparent huge pages (dsig_field::huge_alloc): fewer page faults when proving.
+dsig_field::huge_pages_allocator!();
 #[path = "paid-inference/cold.rs"]
 mod cold;
 #[path = "paid-inference/recovery.rs"]

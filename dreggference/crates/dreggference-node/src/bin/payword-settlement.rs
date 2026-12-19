@@ -1,4 +1,7 @@
 //! Explicit signed driver, independent of paid-inference and the daemon.
+
+// Large tables on transparent huge pages (dsig_field::huge_alloc): fewer page faults when proving.
+dsig_field::huge_pages_allocator!();
 #[path = "devnet/helius.rs"]
 mod helius;
 #[path = "payword-settlement/sponsor.rs"]

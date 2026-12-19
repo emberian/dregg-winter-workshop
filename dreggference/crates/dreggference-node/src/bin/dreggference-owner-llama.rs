@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Owner-side `llama-dark-pouw` frontend (`Everyday80` default, `--security 128` opt-in via env).
 
+// Large tables on transparent huge pages (dsig_field::huge_alloc): fewer page faults when proving.
+dsig_field::huge_pages_allocator!();
+
 use dreggference_node::inference::{LlamaDarkPouwBridge, SecurityTier};
 use std::io::{Read, Write};
 use std::path::PathBuf;
