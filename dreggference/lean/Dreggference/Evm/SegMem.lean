@@ -57,7 +57,7 @@ theorem mem_memBases_mono (c : Expr) (o : Nat) (d : Data) (h : Mem) :
   · exact List.mem_append_left _ hx
 
 theorem mem_memBases_self (c : Expr) (o : Nat) (d : Data) (h : Mem) (hd : d.size ≠ 0)
-    (hz : isZeroBase c = false) : c ∈ memBases (.write h c o d) := by
+    (hz : isZeroBase (wBase c o d) = false) : wBase c o d ∈ memBases (.write h c o d) := by
   simp only [memBases]
   split
   · rename_i hc
@@ -67,7 +67,7 @@ theorem mem_memBases_self (c : Expr) (o : Nat) (d : Data) (h : Mem) (hd : d.size
     · obtain ⟨x, hx, he⟩ := List.any_eq_true.1 hc
       rw [Expr.beqP_eq, decide_eq_true_eq] at he
       exact he ▸ hx
-  · exact List.mem_append_right _ (List.mem_singleton_self c)
+  · exact List.mem_append_right _ (List.mem_singleton_self _)
 
 theorem memWord_write_empty (env : Env) (h : Mem) (c : Expr) (o : Nat) (d : Data) (hd : d.size = 0) (A : Nat) :
     memWord env (.write h c o d) A = memWord env h A := by
@@ -103,6 +103,46 @@ theorem winDs_mod {o : Nat} {d : Data} {D : Nat} (h : D ∈ winDs o d) : D % 32 
   split at h
   · cases h
   · obtain ⟨k, _, rfl⟩ := List.mem_map.1 h; omega
+
+theorem wDs_size {c : Expr} {o : Nat} {d : Data} {D : Nat} (h : D ∈ wDs c o d) : d.size ≠ 0 := by
+  unfold wDs at h
+  split at h
+  · rename_i hu
+    obtain ⟨v, hv⟩ := Option.isSome_iff_exists.1 hu
+    rw [(unalV?_some hv).2]; simp [Data.size]
+  · unfold winDs at h; split at h
+    · cases h
+    · assumption
+
+theorem wDs_mod {c : Expr} {o : Nat} {d : Data} {D : Nat} (h : D ∈ wDs c o d) : D % 32 = 0 := by
+  unfold wDs at h
+  split at h
+  · simp only [List.mem_cons, List.not_mem_nil, or_false] at h; rcases h with rfl | rfl <;> rfl
+  · exact winDs_mod h
+
+/-- **A write leaves every aligned word but its records'** (`wBase`, `wDs`): `write_words` for a
+write at a base form that is aligned, and for a whole-word write at a base not known to be aligned
+the two aligned words it overlaps (`memWord_write_unal`). -/
+theorem write_wwords (env : Env) (h : Mem) (c : Expr) (o : Nat) (d : Data)
+    (hc : d.size = 0 ∨ isZeroBase (wBase c o d) = true ∨
+      (((wBase c o d).eval env).toNat % 32 = 0 ∧ ((wBase c o d).eval env).toNat < 2 ^ 128))
+    (A : Nat) (hA : A % 32 = 0) (hne : ∀ D ∈ wDs c o d, ((wBase c o d).eval env).toNat + D ≠ A) :
+    memWord env (.write h c o d) A = memWord env h A := by
+  cases hu : unalV? c o d with
+  | none =>
+    have hb : wBase c o d = c := by simp [wBase, hu]
+    have hds : wDs c o d = winDs o d := by simp [wDs, hu]
+    rw [hb] at hc hne; rw [hds] at hne
+    exact write_words env h c o d hc A hA hne
+  | some v =>
+    have hb : wBase c o d = ualA c := by simp [wBase, hu]
+    have hds : wDs c o d = [0, 32] := by simp [wDs, hu]
+    rw [hb, hds] at hne
+    obtain ⟨rfl, rfl⟩ := unalV?_some hu
+    have h0 := hne 0 (by simp)
+    have h1 := hne 32 (by simp)
+    rw [ualA_eval] at h0 h1
+    rw [memWord_write_unal env h c v A hA, if_neg (by omega), if_neg (by omega)]
 
 theorem memBytes_write_off (env : Env) (h : Mem) (c : Expr) (o : Nat) (d : Data) (p : Nat)
     (hdis : ∀ k, k < 32 → ¬ ((c.eval env).toNat + o ≤ p + k ∧ p + k < (c.eval env).toNat + o + d.size)) :
@@ -617,28 +657,29 @@ theorem writeStep_ok {feats : List Feature} {code : ByteArray} {start : Nat} {pu
   obtain ⟨hout, hbase⟩ := hall (env.comap (b + ·)) hrest h.depth hm.1 hm.2
   have hw := mem_memWrites hh
   -- the base: zero, or a multiple of 32 below 2^128
-  have hcb : d.size = 0 ∨ isZeroBase c = true ∨
-      (((c.eval (env.comap (b + ·))).toNat % 32 = 0 ∧ (c.eval (env.comap (b + ·))).toNat < 2 ^ 128)) := by
+  have hcb : d.size = 0 ∨ isZeroBase (wBase c o d) = true ∨
+      ((((wBase c o d).eval (env.comap (b + ·))).toNat % 32 = 0 ∧
+        ((wBase c o d).eval (env.comap (b + ·))).toNat < 2 ^ 128)) := by
     by_cases hd : d.size = 0
     · exact .inl hd
-    cases hz : isZeroBase c
+    cases hz : isZeroBase (wBase c o d)
     · right; right
-      have hcm : c ∈ memBases st.state.mem :=
+      have hcm : wBase c o d ∈ memBases st.state.mem :=
         memBases_mono_prefix hh (mem_memBases_self c o d h hd hz)
       obtain ⟨j, hj⟩ := List.mem_iff_getElem?.1 hcm
-      refine hbase j (minStage (memBasesS st.state.mem) c) c ?_ ?_ (by rw [hbs, hmb]; exact hj)
+      refine hbase j (minStage (memBasesS st.state.mem) (wBase c o d)) (wBase c o d) ?_ ?_ (by rw [hbs, hmb]; exact hj)
       · rw [hsp]; show (baseStg st.state.mem)[j]? = _; unfold baseStg; rw [List.getElem?_map, hj]; rfl
       · refine minStage_le (List.mem_filterMap.2 ⟨(h, c, o, d), hw, ?_⟩)
         simp [hd, hz]
     · exact .inr (.inl rfl)
-  have hD : ∀ D ∈ winDs o d, D + 32 < 2 ^ 127 := by
+  have hD : ∀ D ∈ wDs c o d, D + 32 < 2 ^ 127 := by
     unfold cutOk at hok
     rw [Bool.and_eq_true, List.all_eq_true] at hok
     intro D hD
     have := List.all_eq_true.1 (hok.2 _ hw) D hD
     simpa using this
-  have hrec : ∀ A r v, (A, r, v) ∈ (writeStep env b p st pubIo h c o d).writes → ∃ D ∈ winDs o d,
-      A = (c.eval (env.comap (b + ·))).toNat + D ∧
+  have hrec : ∀ A r v, (A, r, v) ∈ (writeStep env b p st pubIo h c o d).writes → ∃ D ∈ wDs c o d,
+      A = ((wBase c o d).eval (env.comap (b + ·))).toNat + D ∧
       v = (memWord (env.comap (b + ·)) (.write h c o d) A).toNat := by
     intro A r v hm'
     obtain ⟨⟨e1, e2⟩, hr, he⟩ := List.mem_map.1 hm'
@@ -646,49 +687,49 @@ theorem writeStep_ok {feats : List Feature} {code : ByteArray} {start : Nat} {pu
     simp only [Prod.mk.injEq] at hrD he
     obtain ⟨rfl, rfl⟩ := hrD
     obtain ⟨hA, -, hv⟩ := he
-    have hf1 : addrWord c D ∈ memFlat st.state.mem :=
+    have hf1 : addrWord (wBase c o d) D ∈ memFlat st.state.mem :=
       List.mem_flatMap.2 ⟨_, List.mem_flatMap.2 ⟨_, hw, List.mem_map.2 ⟨D, hDm, rfl⟩⟩, List.mem_cons_self⟩
-    have hf2 : recWord (wMem (h, c, o, d)) c D ∈ memFlat st.state.mem :=
+    have hf2 : recWord (wMem (h, c, o, d)) (wBase c o d) D ∈ memFlat st.state.mem :=
       List.mem_flatMap.2 ⟨_, List.mem_flatMap.2 ⟨_, hw, List.mem_map.2 ⟨D, hDm, rfl⟩⟩,
         List.mem_cons_of_mem _ List.mem_cons_self⟩
-    have hs1 : minStage (memFlatS st.state.mem) (addrWord c D) ≤ h.depth :=
+    have hs1 : minStage (memFlatS st.state.mem) (addrWord (wBase c o d) D) ≤ h.depth :=
       minStage_le (List.mem_flatMap.2 ⟨_, hw, List.mem_flatMap.2 ⟨_, List.mem_map.2 ⟨D, hDm, rfl⟩,
         List.mem_cons_self⟩⟩)
-    have hs2 : minStage (memFlatS st.state.mem) (recWord (wMem (h, c, o, d)) c D) ≤ h.depth :=
+    have hs2 : minStage (memFlatS st.state.mem) (recWord (wMem (h, c, o, d)) (wBase c o d) D) ≤ h.depth :=
       minStage_le (List.mem_flatMap.2 ⟨_, hw, List.mem_flatMap.2 ⟨_, List.mem_map.2 ⟨D, hDm, rfl⟩,
         List.mem_cons_of_mem _ List.mem_cons_self⟩⟩)
     rw [memRoute_staged hp hc hout hf1 hs1] at hA
     rw [memRoute_staged hp hc hout hf2 hs2, recWord_eval] at hv
-    have hA' : A = (c.eval (env.comap (b + ·))).toNat + D := by
+    have hA' : A = ((wBase c o d).eval (env.comap (b + ·))).toNat + D := by
       rw [← hA]
       refine addrWord_eval _ _ _ ?_ (by have := hD D hDm; omega)
       rcases hcb with hz | hz | hz
-      · unfold winDs at hDm; rw [if_pos hz] at hDm; cases hDm
+      · exact absurd hz (wDs_size hDm)
       · exact .inl hz
       · exact .inr hz.2
     exact ⟨D, hDm, hA', by rw [← hv, hA']; rfl⟩
   refine ⟨fun A r v hm' => ?_, fun A hA hno => ?_⟩
   · obtain ⟨D, hDm, rfl, rfl⟩ := hrec A r v hm'
     refine ⟨?_, rfl⟩
-    have := winDs_mod hDm
+    have := wDs_mod hDm
     rcases hcb with hz | hz | hz
-    · unfold winDs at hDm; rw [if_pos hz] at hDm; cases hDm
+    · exact absurd hz (wDs_size hDm)
     · rw [isZeroBase_eval hz]; omega
     · omega
   · show (memWord _ _ A).toNat = (memWord _ _ A).toNat
-    rw [write_words _ h c o d hcb A hA]
+    rw [write_wwords _ h c o d hcb A hA]
     intro D hDm he
-    apply hno 0 (memRoute env b p st pubIo (recWord (wMem (h, c, o, d)) c D))
-    refine List.mem_map.2 ⟨(addrWord c D, recWord (wMem (h, c, o, d)) c D), List.mem_map.2 ⟨D, hDm, rfl⟩, ?_⟩
-    have hf1 : addrWord c D ∈ memFlat st.state.mem :=
+    apply hno 0 (memRoute env b p st pubIo (recWord (wMem (h, c, o, d)) (wBase c o d) D))
+    refine List.mem_map.2 ⟨(addrWord (wBase c o d) D, recWord (wMem (h, c, o, d)) (wBase c o d) D), List.mem_map.2 ⟨D, hDm, rfl⟩, ?_⟩
+    have hf1 : addrWord (wBase c o d) D ∈ memFlat st.state.mem :=
       List.mem_flatMap.2 ⟨_, List.mem_flatMap.2 ⟨_, hw, List.mem_map.2 ⟨D, hDm, rfl⟩⟩, List.mem_cons_self⟩
-    have hs1 : minStage (memFlatS st.state.mem) (addrWord c D) ≤ h.depth :=
+    have hs1 : minStage (memFlatS st.state.mem) (addrWord (wBase c o d) D) ≤ h.depth :=
       minStage_le (List.mem_flatMap.2 ⟨_, hw, List.mem_flatMap.2 ⟨_, List.mem_map.2 ⟨D, hDm, rfl⟩,
         List.mem_cons_self⟩⟩)
     simp only [Prod.mk.injEq, and_true]
     rw [memRoute_staged hp hc hout hf1 hs1, addrWord_eval _ _ _ ?_ (by have := hD D hDm; omega), he]
     rcases hcb with hz | hz | hz
-    · unfold winDs at hDm; rw [if_pos hz] at hDm; cases hDm
+    · exact absurd hz (wDs_size hDm)
     · exact .inl hz
     · exact .inr hz.2
 

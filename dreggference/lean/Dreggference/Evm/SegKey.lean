@@ -74,6 +74,13 @@ def memRoot : Mem → Mem
 def winDs (o : Nat) (d : Data) : List Nat :=
   if d.size = 0 then [] else (List.range (winCount (o % 32) d.size)).map fun k => 32 * (o / 32) + 32 * k
 
+/-- The base a write's records are at: a whole-word write at a base not known to be aligned
+(`unalV?`) records the two aligned words it overlaps, from that base's aligned word (`ualA`). -/
+def wBase (c : Expr) (o : Nat) (d : Data) : Expr := if (unalV? c o d).isSome then ualA c else c
+
+/-- The displacements of a write's records from `wBase`. -/
+def wDs (c : Expr) (o : Nat) (d : Data) : List Nat := if (unalV? c o d).isSome then [0, 32] else winDs o d
+
 /-- The writes of a memory over its root, oldest first, each with the memory it is over. -/
 def memWrites : Mem → List (Mem × Expr × Nat × Data)
   | .write h c o d => memWrites h ++ [(h, c, o, d)]
@@ -113,7 +120,8 @@ def recWord (h : Mem) (c : Expr) (D : Nat) : Expr :=
 /-- One write's records: for each aligned word it covers, its address word and its word after the
 write. -/
 def writeRecs (w : Mem × Expr × Nat × Data) : List (Expr × Expr) :=
-  (winDs w.2.2.1 w.2.2.2).map fun D => (addrWord w.2.1 D, recWord (wMem w) w.2.1 D)
+  (wDs w.2.1 w.2.2.1 w.2.2.2).map fun D =>
+    (addrWord (wBase w.2.1 w.2.2.1 w.2.2.2) D, recWord (wMem w) (wBase w.2.1 w.2.2.1 w.2.2.2) D)
 
 /-- **The memory write records of a cut**: each write's records, oldest write first. -/
 def memRecs (h : Mem) : List (Expr × Expr) := (memWrites h).flatMap writeRecs
@@ -137,15 +145,17 @@ def isZeroBase : Expr → Bool
 
 /-- The bases of a memory's nonempty writes that are not zero, each once. -/
 def memBases : Mem → List Expr
-  | .write h c _ d =>
+  | .write h c o d =>
     let l := memBases h
-    if d.size = 0 ∨ isZeroBase c = true ∨ l.any (·.beqP c) = true then l else l ++ [c]
+    if d.size = 0 ∨ isZeroBase (wBase c o d) = true ∨ l.any (·.beqP (wBase c o d)) = true then l
+    else l ++ [wBase c o d]
   | _ => []
 
 /-- The bases of the nonempty writes that are not zero, with the stage of their write. -/
 def memBasesS (h : Mem) : List (Expr × Nat) :=
   (memWrites h).filterMap fun w =>
-    if w.2.2.2.size = 0 ∨ isZeroBase w.2.1 = true then none else some (w.2.1, w.1.depth)
+    if w.2.2.2.size = 0 ∨ isZeroBase (wBase w.2.1 w.2.2.1 w.2.2.2) = true then none
+    else some (wBase w.2.1 w.2.2.1 w.2.2.2, w.1.depth)
 
 /-- The stage of each base of `memBases`: its first write's. -/
 def baseStg (h : Mem) : List Nat := (memBases h).map (minStage (memBasesS h))
@@ -153,7 +163,7 @@ def baseStg (h : Mem) : List Nat := (memBases h).map (minStage (memBasesS h))
 /-- A cut memory the frame's table can take: over the entry memory, its literal displacements below
 `2^127`. -/
 def cutOk (h : Mem) : Bool :=
-  decide (memRoot h = .entry 0) && (memWrites h).all fun w => (winDs w.2.2.1 w.2.2.2).all fun D => D + 32 < 2 ^ 127
+  decide (memRoot h = .entry 0) && (memWrites h).all fun w => (wDs w.2.1 w.2.2.1 w.2.2.2).all fun D => D + 32 < 2 ^ 127
 
 /-- Every memory record, and every range request, is a read of one of the cut memory's prefixes. -/
 def recsOk (P : PathSpec) (h : Mem) : Bool :=
