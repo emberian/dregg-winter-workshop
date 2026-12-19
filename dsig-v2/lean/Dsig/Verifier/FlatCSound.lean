@@ -42,9 +42,21 @@ each run a function of every challenge drawn before them.
   relation fails on a member is counted (`hrun`), then for a circuit with no witness the bound of
   `flat_opening_count` holds.
 
-## The hypotheses, and who discharges each
+## What is proved, and what is not
 
-None of them has an instance in the tree yet; the theorems are conditional on them.
+The counting rules (`count_at`, `any_count`, `open_count`) are unconditional. `count_at` and
+`open_count` (which uses `any_count`) each have an `example` on a small instance where the
+hypotheses hold and the count is computed.
+
+`flat_count`, `flat_batched_count`, `flat_opening_count` and `flat_sound` are conditional on the
+hypotheses below. **No instance of `RunCounted`, `BatchCounted`, `hplan` or `hopen` exists, here
+or elsewhere in the tree, at a `Game` in which a run accepts**: these four theorems have not been
+applied to any proof. (A `Game` whose one run refuses its statement would meet `RunCounted` with
+`X = 0`; it would show only that the definitions are not contradictory, and is not given.) The
+first instance worth having is a word-rows-only plan: `RunCounted` from
+`WordRowsCRunSound.receive_sound` and the link below, `hplan` from `SlabCircuit.wordSys`.
+
+## The hypotheses, and who would discharge each
 
 * `RunCounted` (per run). Its count is the receiver's theorem
   (`WordRowsCRunSound.receive_sound_lanes`, `IntMulCReceiveSound.receive_count`,
@@ -183,6 +195,19 @@ theorem open_count {β M Ω : Type} (L : List β) (K P : Nat) (hL : L.length = P
         Nat.mul_le_mul_right _ (Nat.add_le_add_right (Nat.mul_le_mul_right _ hB) _)
     _ = (members.length * Z * D + No * K) * (P * Ωs.length) := by
         simp only [Nat.add_mul]; ac_rfl
+
+/-- `open_count` on a small instance, every hypothesis by evaluation: four challenge values, the
+sequence good at one; four opening coins, the opening accepting what it should not at one. The
+rule gives `1/4 + 1/4` of the sixteen pairs. -/
+example : ((coinPairs (List.range 4) (List.range 4)).filter fun p => p.1 == 0 || p.2 == 0).length * (4 * 4)
+    ≤ (1 * 1 * 4 + 1 * 4) * (4 * 4) :=
+  open_count (List.range 4) 4 4 (by decide) [()] (fun _ c => c == 0) 1 (by decide) (List.range 4)
+    (fun p => p.1 == 0 || p.2 == 0) 1 4 (by decide)
+
+/-- On that instance seven of the sixteen pairs accept; the rule's eight counts the pair where both
+events hold twice. -/
+example : ((coinPairs (List.range 4) (List.range 4)).filter fun p => p.1 == 0 || p.2 == 0).length = 7 := by
+  decide
 
 /-- `count_at`'s bound is attained: over `S = {false, true}` with one challenge before, one of the
 run's own and one after, a run that accepts on exactly one of its two challenges gives exactly
