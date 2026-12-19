@@ -37,7 +37,7 @@ def planMain (file modName out : String) : IO UInt32 := do
   let segs ← match chain cxL d.cu F.pre.length (runSt prog F.sh []) ds with
     | .ok s => pure s
     | .error e => IO.eprintln s!"{file}: the chain does not compute: {e}"; return 1
-  let insts := planOf F.pre (spaceEnv prog F.space F.pre) segs
+  let insts := planOf F.pre (spaceEnv prog F.space F.pre) segs c.xs.toList
   let some last := insts.getLast? | IO.eprintln "empty plan"; return 1
   unless insts.all (fun J => J.conds.all (condHolds J.ρ)) do
     IO.eprintln s!"{file}: a condition does not hold on the recorded input"; return 1

@@ -42,15 +42,16 @@ abbrev PlanExecutes (ds : List Desc) (budget : Nat) : Prop :=
     (hS : Shape.of (.ofFeatures env.features) t instr = S)
     (hW : ∀ k, k < instr.accounts.size → canChange t instr k = W k)
     (hcache : ∀ sh ∈ slotSysvars, ∃ d, env.sysvars.byId sh.id = some d ∧ d.size = sh.size)
+    {xs : List (List UInt64)}
     (hconds : ∀ J ∈ planOf (slotWords (tableOf env.sysvars))
       (spaceEnv rc.prog (legacyBuf (.ofFeatures env.features) t instr pk) (slotWords (tableOf env.sysvars)))
-      segs, ∀ c ∈ J.conds, c.holds J.ρ)
+      segs xs, ∀ c ∈ J.conds, c.holds J.ρ)
     {sr : Svm.Serialized}
     (hser : Svm.serializeParameters (.ofFeatures env.features) t instr false = .ok sr)
     {I : Inst} {rest : List Inst}
     (hplan : planOf (slotWords (tableOf env.sysvars))
       (spaceEnv rc.prog (legacyBuf (.ofFeatures env.features) t instr pk) (slotWords (tableOf env.sysvars)))
-      segs = I :: rest)
+      segs xs = I :: rest)
     (cu : Nat) (hcu : cu < 2 ^ 63) (heapMax : env.heapSize ≤ Svm.heapMax)
     (hbud : Svm.heapCost env.heapSize + budget ≤ cu),
     Svm.bpfExecute invoke env t instr cu ⟨rc.loaded, rc.loaded.toProgram env.features⟩ false =
@@ -73,7 +74,7 @@ set_option maxHeartbeats 1000000 in
     the transaction's executor (a top-level instruction runs at stack height 1); `hcu`,
     `heapMax`, `hbud`, `hheap`, the invocation. -/
 theorem bpfExecute_of_mappedChain {ds : List Desc} {budget : Nat} : PlanExecutes ds budget := by
-  intro invoke env elf rc slots sh known segs hchain S W htpl hok hknownS hregs hstack hheap fm hco hgs t instr pk htop count prog res hS hW hcache hconds sr hser I rest hplan cu hcu heapMax hbud
+  intro invoke env elf rc slots sh known segs hchain S W htpl hok hknownS hregs hstack hheap fm hco hgs t instr pk htop count prog res hS hW hcache xs hconds sr hser I rest hplan cu hcu heapMax hbud
   obtain ⟨sr', ok, mo, addr, -⟩ := serialize_mapped (.ofFeatures env.features) fm.vas fm.direct t instr
     pk count prog res
   rw [hser] at ok
@@ -163,9 +164,10 @@ theorem executeTxn_of_chain (bank : Svm.Bank) (tx : Svm.Txn) (a : Svm.Admitted)
     (hW : ∀ k, k < (tx.instrInfo a.writable ix).accounts.size →
       canChange (a.instructionContext tx L) (tx.instrInfo a.writable ix) k = W k)
     (hcache : ∀ sh ∈ slotSysvars, ∃ d, bank.sysvars.byId sh.id = some d ∧ d.size = sh.size)
+    {xs : List (List UInt64)}
     (hconds : ∀ J ∈ planOf (slotWords (tableOf bank.sysvars))
       (spaceEnv rc.prog (legacyBuf (.ofFeatures bank.features) (a.instructionContext tx L)
-        (tx.instrInfo a.writable ix) pk) (slotWords (tableOf bank.sysvars))) segs,
+        (tx.instrInfo a.writable ix) pk) (slotWords (tableOf bank.sysvars))) segs xs,
       ∀ c ∈ J.conds, c.holds J.ρ)
     {sr : Svm.Serialized}
     (hser : Svm.serializeParameters (.ofFeatures bank.features)
@@ -174,7 +176,7 @@ theorem executeTxn_of_chain (bank : Svm.Bank) (tx : Svm.Txn) (a : Svm.Admitted)
     {I : Inst} {rest : List Inst}
     (hplan : planOf (slotWords (tableOf bank.sysvars))
       (spaceEnv rc.prog (legacyBuf (.ofFeatures bank.features) (a.instructionContext tx L)
-        (tx.instrInfo a.writable ix) pk) (slotWords (tableOf bank.sysvars))) segs = I :: rest)
+        (tx.instrInfo a.writable ix) pk) (slotWords (tableOf bank.sysvars))) segs xs = I :: rest)
     {T₂ : Svm.TxnCtx} {cu' : Nat}
     (hO : spaceReturn (.ofFeatures bank.features) sr
       (cleared (ranFrom tx a.writable (a.instructionContext tx L) 0 m) (tx.instrInfo a.writable ix) m)
