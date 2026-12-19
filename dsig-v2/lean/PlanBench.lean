@@ -1,4 +1,6 @@
 import Dsig.Compiler.SlabPlanC
+import Dsig.Verifier.StructSum
+import Dsig.BinField.BinExt
 
 /-!
 `slab-plan-bench`: the plan protocol's key (`SlabPlan.planKey`) against its compiled form
@@ -99,8 +101,30 @@ structure Counts where
   blockInstances : Nat
   blockTerms : Nat
   strided : Nat
+  rangeSums : Nat
+  rangeProducts : Nat
+  ssEqs : Nat
+  ssAutomata : Nat
+  ssMuls : Nat
   callFamilies : Nat
   deriving Repr
+
+/-- `⌈log2 c⌉` (0 for `c ≤ 1`). -/
+def clog2 (c : Nat) : Nat := if c ≤ 1 then 0 else Nat.log2 (c - 1) + 1
+
+/-- The distinct strides of a block's affine codes: the pieces of its slot when the strides are
+powers of two and the pieces aligned (one range sum each once the closed form shares it). -/
+def strides (b : UniformRowBlock) : List Nat :=
+  (b.refs.filterMap fun r => match r with | .affine _ s => some s | .index => none).eraseDups
+
+/-- What `StructSum.eval` of a block's `blockTerm` takes (`StructSum.calls`), split at the
+exponent of the block's largest power-of-two stride dividing every affine stride (0 when none):
+for `Layout.exact` most strides are not powers of two and each code is its own instance sum. -/
+def blockCalls (lr lρ : Nat) (b : UniformRowBlock) : Dsig.Verifier.StructSum.Calls :=
+  let st := strides b
+  let s := (List.range 24).foldl (fun acc e => if st.all (fun x => x % 2 ^ e == 0) && st != [] then e else acc) 0
+  Dsig.Verifier.StructSum.calls (F := Dsig.BinField.BinExt320) lr lρ
+    (Dsig.Verifier.StructSum.blockTerm (Dsig.Verifier.WordRowsSpec.blockOf b) s fun _ => Dsig.Piop.CommRingOps.one)
 
 def counts (K : Key) : Counts :=
   let live := K.base.blocks.filter fun b => b.count != 0 && !b.templateAndRows.isEmpty
@@ -113,10 +137,15 @@ def counts (K : Key) : Counts :=
     blockInstances := (live.map (·.count)).sum
     blockTerms := (live.map fun b => rowsTerms b.templateAndRows).sum
     strided := (live.map fun b => (b.refs.filter affine).length).sum
+    rangeSums := (live.map fun b => (strides b).length).sum
+    rangeProducts := (live.map fun b => (strides b).length * (2 * clog2 b.count)).sum
+    ssEqs := (live.map fun b => (blockCalls 20 (clog2 K.base.numWords) b).eqs).sum
+    ssAutomata := (live.map fun b => (blockCalls 20 (clog2 K.base.numWords) b).automata).sum
+    ssMuls := (live.map fun b => (blockCalls 20 (clog2 K.base.numWords) b).muls).sum
     callFamilies := (K.calls.map (·.families.length)).sum }
 
 def fmt (name : String) (c : Counts) (ms : Float) : String :=
-  s!"{name}: {ms} ms; words {c.words}, flat rows {c.flatRows}, flat terms {c.flatTerms}, mul rows {c.mulRows}, blocks {c.blocks} ({c.blockInstances} instances, template terms {c.blockTerms}), strided sums {c.strided}, call families {c.callFamilies}"
+  s!"{name}: {ms} ms; words {c.words}, flat rows {c.flatRows}, flat terms {c.flatTerms}, mul rows {c.mulRows}, blocks {c.blocks} ({c.blockInstances} instances, template terms {c.blockTerms}), strided sums {c.strided} (x200 = {c.strided * 200} products), words rounded {Nat.nextPowerOfTwo c.words}, range sums if aligned {c.rangeSums} (2 log2 count each = {c.rangeProducts} products), StructSum blockTerm calls: {c.ssAutomata} automata, {c.ssEqs} eqs, {c.ssMuls} products, call families {c.callFamilies}"
 
 def runOne (name : String) (f : Unit → Option Key) : IO (Option Key) := do
   let t0 ← IO.monoNanosNow
@@ -159,10 +188,13 @@ def main (args : List String) : IO UInt32 := do
     let ks ← if doSpec then runOne "planKey exact" fun _ => planKey lib insts else pure none
     let kf ← if doFast then runOne "planKeyC exact" fun _ => planKeyC .exact lib insts else pure none
     let kp ← if doFast then runOne "planKeyC pow2" fun _ => planKeyC .pow2 lib insts else pure none
+    let kq ← if doFast then runOne "planKeyC pieces" fun _ => planKeyC .pieces lib insts else pure none
     if mode == "check" then
       IO.println s!"planKeyC exact == planKey exact: {kf == ks}"
       let ksp ← runOne "planKey pow2" fun _ => planKey lib insts .pow2
       IO.println s!"planKeyC pow2 == planKey pow2: {kp == ksp}"
+      let ksq ← runOne "planKey pieces" fun _ => planKey lib insts .pieces
+      IO.println s!"planKeyC pieces == planKey pieces: {kq == ksq}"
     return 0
   | _ =>
     IO.println "usage: slab-plan-bench <census|fib> <instances> <templates> <spec|fast|both|check> <seed>"

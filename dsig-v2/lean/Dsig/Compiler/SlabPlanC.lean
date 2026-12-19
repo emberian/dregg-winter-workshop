@@ -1,4 +1,5 @@
 import Dsig.Compiler.SlabPlanWeight
+import Dsig.Verifier.StructSum
 import Dsig.Tactics.StdAxioms
 import Std.Data.HashMap
 
@@ -18,10 +19,11 @@ theorem about `planKey` (`planKey_sat`, `planKey_complete`, `planCanon`, `plan_r
   library is called once per distinct id, and a hash map from template to group, consulted once
   per distinct id, merges ids that name one template (the specification groups by template).
   Each instance's group and its rank in the group are recorded as it is added.
-* **The layout** (`mkInfos`): one record per group with its base, its slot words, its input
+* **The layout** (`mkInfos`): one record per group with its first word, the layout's offset and
+  stride of each slot rank (`GInfo.slot`), its slot words, its input
   ports, a table from template word to input port or slot rank (`slotTbl`), the template's
-  checks, its port-reading rows and its output ports, computed once per group. An instance's
-  base is its group's base plus its rank times the slot size.
+  checks, its port-reading rows and its output ports, computed once per group. Rank `r` of a
+  group's `j`-th instance is the table's offset of `r` plus `j` times its stride.
 * **The placement** (`placeC`): each instance's word map reads the table and its links' targets
   (hash map for constants, array for earlier outputs), and its rows are appended to arrays.
 * **The key** (`keyOfC`): pool rows by one pass, each group's block from the table, each
@@ -601,16 +603,16 @@ theorem posOf_free_port (ins : List Nat) (n i : Nat) {p : Nat} (hp : posOf i ins
   have := (List.mem_filter.1 hm).2
   simp [posOf_mem hp] at this
 
-/-- The word map of a slot through the table: an input port is its link's target, a slot word
-its base plus its rank (`slotMap` for words past the table). -/
-def slotMapC (tbl : Array (Nat ⊕ Nat)) (base : Nat) (ins : List Nat) (al : Array (Option Nat))
+/-- The word map of a slot `sp` through the table: an input port is its link's target, a slot word
+the slot's word of its rank (`slotMap` for words past the table). -/
+def slotMapC (tbl : Array (Nat ⊕ Nat)) (base : Nat → Nat) (ins : List Nat) (al : Array (Option Nat))
     (free : List Nat) (i : Nat) : Nat :=
   match tbl[i]? with
   | some (.inl p) => (al[p]?.getD none).getD 0
-  | some (.inr r) => base + r
+  | some (.inr r) => base r
   | none => slotMap base ins al.toList free i
 
-theorem slotMapC_eq (ins : List Nat) (n base : Nat) (al : Array (Option Nat)) :
+theorem slotMapC_eq (ins : List Nat) (n : Nat) (base : Nat → Nat) (al : Array (Option Nat)) :
     slotMapC (slotTbl ins n) base ins al ((List.range n).filter fun x => !ins.contains x) =
       slotMap base ins al.toList ((List.range n).filter fun x => !ins.contains x) := by
   funext i
@@ -629,14 +631,15 @@ theorem slotMapC_eq (ins : List Nat) (n base : Nat) (al : Array (Option Nat)) :
 
 /-! ## The groups' records -/
 
-/-- What a group's instances share, computed once: its template, members and base, its stride,
-slot words, input ports and slot table, the template's checks, its rows that read an input port
+/-- What a group's instances share, computed once: its template, members and first word, the
+layout's offset and stride of each slot rank, the first word after it, its slot words, input ports and slot table, the template's checks, its rows that read an input port
 and its output ports. -/
 structure GInfo where
   tm : Tmpl
   mem : Array Nat
-  base : Nat
-  sz : Nat
+  start : Nat
+  pt : Array (Nat × Nat)
+  fin : Nat
   free : List Nat
   ins : List Nat
   tbl : Array (Nat ⊕ Nat)
@@ -647,14 +650,16 @@ structure GInfo where
 /-- The record of a group of template `tm` with members `mem` laid out from word `b`. -/
 def GInfo.of (lay : Layout) (tm : Tmpl) (mem : Array Nat) (b : Nat) : GInfo :=
   let free := tm.free
-  let sz := lay.stride free.length
-  { tm, mem, base := lay.align sz b, sz, free, ins := tm.ins,
+  { tm, mem, start := b,
+    pt := ((List.range free.length).map (lay.at free.length mem.size b)).toArray,
+    fin := lay.fin free.length mem.size b, free, ins := tm.ins,
     tbl := slotTbl tm.ins tm.key.base.numWords, ok := flatKey tm.key && readsIn tm.key,
     portRows := tm.portRows, outPorts := tm.outPorts }
 
 /-- The fields computed from the template are the template's. -/
 structure GInfo.Good (lay : Layout) (g : GInfo) : Prop where
-  sz : g.sz = lay.sz g.tm
+  pt : g.pt = ((List.range g.tm.free.length).map (lay.at g.tm.free.length g.mem.size g.start)).toArray
+  fin : g.fin = lay.fin g.tm.free.length g.mem.size g.start
   free : g.free = g.tm.free
   ins : g.ins = g.tm.ins
   tbl : g.tbl = slotTbl g.tm.ins g.tm.key.base.numWords
@@ -663,14 +668,14 @@ structure GInfo.Good (lay : Layout) (g : GInfo) : Prop where
   outPorts : g.outPorts = g.tm.outPorts
 
 theorem GInfo.of_good (lay : Layout) (tm : Tmpl) (mem : Array Nat) (b : Nat) :
-    (GInfo.of lay tm mem b).Good lay := ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+    (GInfo.of lay tm mem b).Good lay := ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
 /-- A group as the specification's layout lists it. -/
-def GInfo.view (g : GInfo) : Tmpl × List Nat × Nat := (g.tm, g.mem.toList, g.base)
+def GInfo.view (g : GInfo) : Tmpl × List Nat × Nat := (g.tm, g.mem.toList, g.start)
 
 def infoStep (lay : Layout) (acc : Array GInfo × Nat) (g : Tmpl × Array Nat) : Array GInfo × Nat :=
   let inf := GInfo.of lay g.1 g.2 acc.2
-  (acc.1.push inf, inf.base + g.2.size * inf.sz)
+  (acc.1.push inf, inf.fin)
 
 /-- **Every group's record, in one pass**, the pool's words first. -/
 def mkInfos (lay : Layout) (b : Nat) (grp : Array (Tmpl × Array Nat)) : Array GInfo :=
@@ -686,7 +691,7 @@ theorem infos_go (lay : Layout) : ∀ (l : List (Tmpl × Array Nat)) (acc : Arra
     obtain ⟨h1, h2⟩ := infos_go lay l _ _
     refine ⟨?_, fun x hx => ?_⟩
     · rw [h1]
-      simp [infoStep, glayout, GInfo.view, GInfo.of, Layout.sz]
+      simp [infoStep, glayout, GInfo.view, GInfo.of]
     · rcases h2 x hx with h | h
       · simp only [infoStep, Array.toList_push, List.mem_append, List.mem_singleton] at h
         rcases h with h | rfl
@@ -703,6 +708,21 @@ theorem mkInfos_spec (lay : Layout) (b : Nat) (grp : Array (Tmpl × Array Nat)) 
   rcases h2 x (by simpa [mkInfos] using hx) with h | h
   · simp at h
   · exact h
+
+/-- The slot of a group's `j`-th instance: rank `r`'s word from the group's table. -/
+def GInfo.slot (lay : Layout) (info : GInfo) (j r : Nat) : Nat :=
+  match info.pt[r]? with
+  | some (o, s) => o + j * s
+  | none => lay.gpos info.view j r
+
+theorem GInfo.slot_eq {lay : Layout} {info : GInfo} (hg : info.Good lay) (j : Nat) :
+    info.slot lay j = lay.gpos info.view j := by
+  funext r
+  unfold GInfo.slot
+  rw [hg.pt]
+  by_cases hr : r < info.tm.free.length
+  · simp [List.getElem?_range hr, Layout.gpos, Layout.pos, Layout.at, piecePos, GInfo.view]
+  · simp [hr]
 
 /-! ## The placement -/
 
@@ -727,7 +747,7 @@ variable {T : Type}
 
 /-- Place one instance of the group `info` at `base`, after the slots `acc`: `placeOne` with the
 template's checks and tables read from the group's record. -/
-def placeOneC (pool : Pool) (info : GInfo) (base : Nat) (acc : Array Slot) (i : Inst T) :
+def placeOneC (pool : Pool) (info : GInfo) (base : Nat → Nat) (acc : Array Slot) (i : Inst T) :
     Option Slot :=
   let tm := info.tm
   let ρ := slotMapC info.tbl base info.ins (i.links.map (linkTargetC pool acc)).toArray info.free
@@ -739,7 +759,7 @@ def placeOneC (pool : Pool) (info : GInfo) (base : Nat) (acc : Array Slot) (i : 
   else none
 
 theorem placeOneC_eq {lay : Layout} {lib : T → Option Tmpl} {pool : Pool} (hp : pool.Inv)
-    {info : GInfo} (hg : info.Good lay) (base : Nat) (acc : Array Slot) {i : Inst T}
+    {info : GInfo} (hg : info.Good lay) (base : Nat → Nat) (acc : Array Slot) {i : Inst T}
     (hlib : lib i.tmpl = some info.tm) :
     placeOneC pool info base acc i = placeOne lib pool.arr.toList base (acc.toList.map SlabPlan.Slot.outs) i := by
   have hρ : slotMapC info.tbl base info.ins (i.links.map (linkTargetC pool acc)).toArray info.free =
@@ -752,7 +772,7 @@ theorem placeOneC_eq {lay : Layout} {lib : T → Option Tmpl} {pool : Pool} (hp 
   rw [hρ, hg.ok, hg.ins, hg.outPorts, hg.free, linkTargetC_eq hp]
   rfl
 
-theorem placeOneC_tm {pool : Pool} {info : GInfo} {base : Nat} {acc : Array Slot} {i : Inst T}
+theorem placeOneC_tm {pool : Pool} {info : GInfo} {base : Nat → Nat} {acc : Array Slot} {i : Inst T}
     {s : Slot} (h : placeOneC pool info base acc i = some s) : s.tm = info.tm := by
   unfold placeOneC at h
   dsimp only at h
@@ -766,9 +786,8 @@ def instRows (s : Slot) : List SlabAndRow := s.tm.portRows.map (renRow s.ρ) ++ 
 /-- Its multiplication rows. -/
 def instMuls (s : Slot) : List SlabMul64Row := s.tm.key.base.mulRows.map (renMul s.ρ)
 
-/-- **Place every instance**: instance `k` in its group's record at the group's base plus its rank
-times the stride; its slot, rows and multiplication rows appended to arrays. -/
-def placeC (pool : Pool) (infos : Array GInfo) (gid rank : Array Nat) :
+/-- **Place every instance**: instance `k` in its group's record, in the slot of its rank; its slot, rows and multiplication rows appended to arrays. -/
+def placeC (lay : Layout) (pool : Pool) (infos : Array GInfo) (gid rank : Array Nat) :
     Nat → Array Slot → Array SlabAndRow → Array SlabMul64Row → List (Inst T) →
       Option (Array Slot × Array SlabAndRow × Array SlabMul64Row)
   | _, acc, rows, muls, [] => some (acc, rows, muls)
@@ -776,10 +795,10 @@ def placeC (pool : Pool) (infos : Array GInfo) (gid rank : Array Nat) :
     match infos[gid[k]?.getD 0]? with
     | none => none
     | some info =>
-      match placeOneC pool info (info.base + rank[k]?.getD 0 * info.sz) acc i with
+      match placeOneC pool info (info.slot lay (rank[k]?.getD 0)) acc i with
       | none => none
       | some s =>
-        placeC pool infos gid rank (k + 1) (acc.push s)
+        placeC lay pool infos gid rank (k + 1) (acc.push s)
           (rows ++ (info.portRows.map (renRow s.ρ) ++ s.rows))
           (muls ++ info.tm.key.base.mulRows.map (renMul s.ρ)) rest
 
@@ -802,10 +821,10 @@ theorem placeC_eq {lay : Layout} {lib : T → Option Tmpl} {pool : Pool} (hp : p
     {infos : Array GInfo} {gid rank : Array Nat} {L : List (Tmpl × List Nat × Nat)}
     {insts : List (Inst T)}
     (H : ∀ k (hk : k < insts.length), ∃ info, infos[gid[k]?.getD 0]? = some info ∧ info.Good lay ∧
-      lib (insts[k]).tmpl = some info.tm ∧ info.base + rank[k]?.getD 0 * info.sz = baseIn lay k L) :
+      lib (insts[k]).tmpl = some info.tm ∧ info.slot lay (rank[k]?.getD 0) = slotIn lay k L) :
     ∀ (rest : List (Inst T)) (k : Nat) (acc : Array Slot) (rows : Array SlabAndRow)
       (muls : Array SlabMul64Row), insts.drop k = rest →
-      placeC pool infos gid rank k acc rows muls rest =
+      placeC lay pool infos gid rank k acc rows muls rest =
         (place lay lib pool.arr.toList L k (acc.toList.map SlabPlan.Slot.outs) rest).map fun ss =>
           ((acc.toList ++ ss).toArray, (rows.toList ++ ss.flatMap instRows).toArray,
             (muls.toList ++ ss.flatMap instMuls).toArray)
@@ -816,7 +835,7 @@ theorem placeC_eq {lay : Layout} {lib : T → Option Tmpl} {pool : Pool} (hp : p
     rw [hik] at hlib
     simp only [placeC, place, hinf, hbase]
     rw [placeOneC_eq hp hg _ acc hlib]
-    cases hs : placeOne lib pool.arr.toList (baseIn lay k L) (acc.toList.map SlabPlan.Slot.outs) i with
+    cases hs : placeOne lib pool.arr.toList (slotIn lay k L) (acc.toList.map SlabPlan.Slot.outs) i with
     | none => rfl
     | some s =>
       have htm : s.tm = info.tm := by
@@ -855,12 +874,12 @@ def groupBlockC (info : GInfo) : UniformRowBlock where
   idxBase := 0
   refs := info.tbl.toList.map fun e => match e with
     | .inl _ => .index
-    | .inr r => .affine (info.base + r) info.sz
+    | .inr r => .affine (info.pt[r]?.getD (0, 0)).1 (info.pt[r]?.getD (0, 0)).2
   templateAndRows := info.tm.pureRows
 
 theorem groupBlockC_eq {lay : Layout} {info : GInfo} (hg : info.Good lay) :
     groupBlockC info = groupBlock lay info.view := by
-  simp only [groupBlockC, groupBlock, GInfo.view, Array.length_toList, hg.tbl, hg.sz, slotTbl_eq,
+  simp only [groupBlockC, groupBlock, GInfo.view, Array.length_toList, hg.tbl, slotTbl_eq,
     List.toList_toArray, List.map_map]
   congr 1
   apply List.map_congr_left
@@ -871,7 +890,12 @@ theorem groupBlockC_eq {lay : Layout} {info : GInfo} (hg : info.Good lay) :
   | some p =>
     rw [show posOf i info.tm.free = none from posOf_free_port _ _ _ hp]
   | none =>
-    rw [show posOf i info.tm.free = some _ from posOf_free _ _ _ hi' hp]
+    have hfr := posOf_free _ _ _ hi' hp
+    have hrl := (posOf_spec _ _ _ hfr).1
+    generalize (List.filter (fun x => !info.tm.ins.contains x) (List.range i)).length = R at hfr hrl
+    have hrl' : R < info.tm.free.length := hrl
+    rw [show posOf i info.tm.free = some R from hfr, hg.pt]
+    simp [List.getElem?_range hrl']
 
 /-- A group's calls from its record, each member's slot read by array index. -/
 def groupCallsC (ss : Array Slot) (info : GInfo) : List CallForm :=
@@ -917,14 +941,14 @@ theorem keyOfC_eq {lay : Layout} (pool : List Word) {infos : Array GInfo}
 /-! ## Instances' bases -/
 
 /-- In a layout whose templates are distinct and whose members are instances of their group's
-template, an instance's base is its group's base plus its rank times the stride. -/
-theorem baseIn_at (lay : Layout) (tms : List Tmpl) : ∀ (L : List (Tmpl × List Nat × Nat)),
+template, an instance's slot is its group's slot of its rank. -/
+theorem slotIn_at (lay : Layout) (tms : List Tmpl) : ∀ (L : List (Tmpl × List Nat × Nat)),
     (L.map (·.1)).Nodup → (∀ g ∈ L, ∀ j ∈ g.2.1, tms[j]? = some g.1) →
     ∀ (i : Nat) (hi : i < L.length) (k r : Nat), tms[k]? = some L[i].1 →
-      posOf k L[i].2.1 = some r → baseIn lay k L = L[i].2.2 + r * lay.sz L[i].1
+      posOf k L[i].2.1 = some r → slotIn lay k L = lay.gpos L[i] r
   | [], _, _, _, hi, _, _, _, _ => absurd hi (Nat.not_lt_zero _)
   | g :: L, hnd, hmem, i, hi, k, r, htm, hr => by
-    simp only [baseIn]
+    simp only [slotIn]
     rw [List.map_cons, List.nodup_cons] at hnd
     split
     · next j hj =>
@@ -940,7 +964,7 @@ theorem baseIn_at (lay : Layout) (tms : List Tmpl) : ∀ (L : List (Tmpl × List
       cases i with
       | zero => simp only [List.getElem_cons_zero] at hr; rw [hj] at hr; cases hr
       | succ i =>
-        exact baseIn_at lay tms L hnd.2 (fun g' hg' => hmem g' (List.mem_cons_of_mem _ hg')) i
+        exact slotIn_at lay tms L hnd.2 (fun g' hg' => hmem g' (List.mem_cons_of_mem _ hg')) i
           (by simpa using hi) k r htm hr
 
 /-! ## The plan's key -/
@@ -955,7 +979,7 @@ def planKeyC {T : Type} [BEq T] [Hashable T] (lay : Layout) (lib : T → Option 
   | some st =>
     let infos := mkInfos lay pool.arr.size st.grp
     let L := infos.toList.map GInfo.view
-    match placeC pool infos st.gid st.rank 0 #[] #[] #[] insts with
+    match placeC lay pool infos st.gid st.rank 0 #[] #[] #[] insts with
     | none => none
     | some (ss, rows, muls) => some (keyOfC lay pool.arr.toList infos L ss rows muls)
 
@@ -1015,7 +1039,7 @@ theorem planKeyC_eq {T : Type} [BEq T] [Hashable T] [LawfulBEq T] (lay : Layout)
     rw [← hLeq, ← hpA]
     have H : ∀ k (hk : k < insts.length), ∃ info, infos[st.gid[k]?.getD 0]? = some info ∧
         info.Good lay ∧ lib (insts[k]).tmpl = some info.tm ∧
-        info.base + st.rank[k]?.getD 0 * info.sz = baseIn lay k (infos.toList.map GInfo.view) := by
+        info.slot lay (st.rank[k]?.getD 0) = slotIn lay k (infos.toList.map GInfo.view) := by
       intro k hk
       obtain ⟨g, r, h1, h2, h3, h4⟩ := hI.pos k hk
       have hs := hI.all _ (List.getElem_mem hk)
@@ -1047,7 +1071,7 @@ theorem planKeyC_eq {T : Type} [BEq T] [Hashable T] [LawfulBEq T] (lay : Layout)
         simp only [List.getElem_map, Array.getElem_toList]
         rw [(Array.getElem?_eq_some_iff.1 hinf).2]
       rw [h2, Option.getD_some]
-      have hb := baseIn_at lay (tmsOf lib insts) (infos.toList.map GInfo.view)
+      have hb := slotIn_at lay (tmsOf lib insts) (infos.toList.map GInfo.view)
         (by rw [hLeq]; exact layout_nodup lay lib insts _)
         (by rw [hLeq]; exact members_tms lay lib insts _) g hgl k r
         (by
@@ -1058,8 +1082,7 @@ theorem planKeyC_eq {T : Type} [BEq T] [Hashable T] [LawfulBEq T] (lay : Layout)
           simp only [GInfo.view, hvm]
           exact posOf_sorted _ r k (hI.sorted x (Array.mem_toList_iff.2 (Array.mem_of_getElem? hx))).1
             (by rw [Array.getElem?_toList]; exact h4))
-      rw [hb, hLget]
-      simp [GInfo.view, hgi.sz]
+      rw [hb, hLget, GInfo.slot_eq hgi]
     rw [placeC_eq hpI H insts 0 #[] #[] #[] rfl]
     simp only [Array.toList_empty, List.map_nil, List.nil_append]
     cases place lay lib (poolC insts).arr.toList (infos.toList.map GInfo.view) 0 [] insts with
@@ -1142,12 +1165,12 @@ theorem place_map {T T' : Type} (f : T' → T) (lay : Layout) (lib : T → Optio
   | [], _, _ => rfl
   | i :: rest, k, prev => by
     simp only [List.map_cons, place]
-    show (match placeOne (lib ∘ f) pool (baseIn lay k L) prev i with
+    show (match placeOne (lib ∘ f) pool (slotIn lay k L) prev i with
       | none => none
       | some s => match place lay lib pool L (k + 1) (prev ++ [s.outs]) (rest.map (Inst.map f)) with
         | none => none
         | some ss => some (s :: ss)) = _
-    cases placeOne (lib ∘ f) pool (baseIn lay k L) prev i with
+    cases placeOne (lib ∘ f) pool (slotIn lay k L) prev i with
     | none => rfl
     | some s =>
       simp only [place_map f lay lib pool L rest]
@@ -1162,10 +1185,133 @@ theorem planKey_map {T T' : Type} (f : T' → T) (lib : T → Option Tmpl) (inst
   | none => rfl
   | some tms => simp only [Option.map_some, Option.bind_some, place_map]
 
+/-! ## The aligned layout's blocks take one instance sum each
+
+`StructSum.blockTerm` splits a block's codes at bit `s`: codes whose stride `2^s` divides share an
+instance sum when they share the key `(off / 2^s, stride / 2^s)` (`StructSum.groupTerm_eval`).
+Under `Layout.pow2` every slot word of a group lies at `roundUp P base + rank + j · P` with
+`rank < P = 2^e`, so at split `e` all of a block's affine codes have one key: its `blockTerm` is one
+group, one instance sum per template, and its other codes are index codes. -/
+
+section Aligned
+
+open Dsig.Verifier.StructSum (codeKey codeKeys uniq)
+
+/-- The exponent of `Layout.pow2`'s stride for a slot of `n` words. -/
+def pow2Exp (n : Nat) : Nat := if n ≤ 1 then 0 else Nat.log2 (n - 1) + 1
+
+theorem pow2Above_eq (n : Nat) (h : 0 < n) : pow2Above n = 2 ^ pow2Exp n := by
+  unfold pow2Above pow2Exp
+  split
+  · next h1 => have : n = 1 := by omega
+               subst this; rfl
+  · rfl
+
+theorem roundUp_mul (s b : Nat) (hs : 0 < s) : ∃ q, roundUp s b = q * s := by
+  unfold roundUp
+  rw [if_neg (by omega)]
+  exact ⟨_, rfl⟩
+
+theorem pow2_ref (g : Tmpl × List Nat × Nat) {i r : Nat} (hi : i < g.1.key.base.numWords)
+    (hr : posOf i g.1.free = some r) :
+    (groupBlock .pow2 g).refs[i]? =
+      some (.affine (roundUp (pow2Above g.1.free.length) g.2.2 + r) (pow2Above g.1.free.length)) := by
+  have hrl : r < pow2Above g.1.free.length :=
+    Nat.lt_of_lt_of_le (posOf_spec _ _ _ hr).1 (le_pow2Above _)
+  simp [groupBlock, List.getElem?_map, List.getElem?_range hi, hr, Layout.at, Layout.pow2, pieceAt, hrl]
+
+theorem posOf_head {α : Type} [DecidableEq α] : ∀ (l : List α) (h : 0 < l.length), posOf l[0] l = some 0
+  | [], h => absurd h (by simp)
+  | y :: ys, _ => by simp [posOf]
+
+theorem uniq_const {κ : Nat × Nat} : ∀ (l : List (Nat × Nat)), (∀ x ∈ l, x = κ) → κ ∈ l → uniq l = [κ]
+  | [], _, h => by cases h
+  | x :: xs, hall, _ => by
+    have hx : x = κ := hall x List.mem_cons_self
+    subst hx
+    unfold uniq
+    by_cases hm : x ∈ xs
+    · have ih := uniq_const xs (fun y hy => hall y (List.mem_cons_of_mem _ hy)) hm
+      rw [ih]
+      simp
+    · have hnil : xs = [] := by
+        cases xs with
+        | nil => rfl
+        | cons y ys => exact absurd (hall y (by simp) ▸ List.mem_cons_self) hm
+      subst hnil
+      rfl
+
+/-- **Under `Layout.pow2` a group's block is one group of codes at its stride's exponent.** For a
+template with slot words: every code of `groupBlock .pow2 g` with a key has the key
+`(roundUp P base / P, 1)`, the block's keys are that one key, and a code with no key is not
+affine. With `StructSum.blockTerm_weightAt` and `groupTerm_eval` the block's step weight takes one
+instance sum. -/
+theorem pow2_codeKeys (g : Tmpl × List Nat × Nat) (hn : 0 < g.1.free.length) :
+    codeKeys (groupBlock .pow2 g).refs (pow2Exp g.1.free.length) =
+        [(roundUp (pow2Above g.1.free.length) g.2.2 / pow2Above g.1.free.length, 1)] ∧
+      ∀ c, codeKey (groupBlock .pow2 g).refs (pow2Exp g.1.free.length) c = none →
+        ∀ off st, (groupBlock .pow2 g).refs[c]? ≠ some (.affine off st) := by
+  have hP := pow2Above_eq _ hn
+  generalize hPd : pow2Above g.1.free.length = P at hP
+  have hPpos : 0 < P := by rw [hP]; exact Nat.two_pow_pos _
+  obtain ⟨q, hq⟩ := roundUp_mul P g.2.2 hPpos
+  have hkey : ∀ c, codeKey (groupBlock .pow2 g).refs (pow2Exp g.1.free.length) c = none ∨
+      codeKey (groupBlock .pow2 g).refs (pow2Exp g.1.free.length) c = some (roundUp P g.2.2 / P, 1) := by
+    intro c
+    unfold codeKey
+    by_cases hc : c < g.1.key.base.numWords
+    · cases hp : posOf c g.1.free with
+      | none =>
+        left
+        simp [groupBlock, List.getElem?_map, List.getElem?_range hc, hp]
+      | some r =>
+        right
+        have hrl : r < P := hPd ▸ Nat.lt_of_lt_of_le (posOf_spec _ _ _ hp).1 (le_pow2Above _)
+        have h1 : (q * P + r) / P = q := by
+          rw [Nat.add_comm, Nat.add_mul_div_right _ _ hPpos, Nat.div_eq_of_lt hrl, Nat.zero_add]
+        rw [pow2_ref g hc hp, hPd, ← hP]
+        simp only [Nat.mod_self, ↓reduceIte, hq, Nat.div_self hPpos, h1, Nat.mul_div_cancel _ hPpos]
+    · left
+      simp [groupBlock, List.getElem?_map, List.getElem?_range, hc]
+  refine ⟨?_, fun c hc off st he => ?_⟩
+  · apply uniq_const
+    · intro x hx
+      obtain ⟨c, _, hcx⟩ := List.mem_filterMap.1 hx
+      rcases hkey c with h | h <;> rw [h] at hcx <;> cases hcx
+      rfl
+    · obtain ⟨hl, h0⟩ : ∃ h : 0 < g.1.free.length, True := ⟨hn, trivial⟩
+      have hf0 : g.1.free[0] < g.1.key.base.numWords :=
+        List.mem_range.1 (List.mem_filter.1 (List.getElem_mem hl)).1
+      have hp0 : posOf g.1.free[0] g.1.free = some 0 := posOf_head _ hl
+      apply List.mem_filterMap.2
+      refine ⟨g.1.free[0], List.mem_range.2 (by simp only [groupBlock, List.length_map, List.length_range]; exact hf0), ?_⟩
+      unfold codeKey
+      rw [pow2_ref g hf0 hp0, hPd, ← hP]
+      simp only [Nat.mod_self, ↓reduceIte, hq, Nat.div_self hPpos, Nat.add_zero, Nat.mul_div_cancel _ hPpos]
+  · unfold codeKey at hc
+    rw [he] at hc
+    have : st % 2 ^ pow2Exp g.1.free.length ≠ 0 := by
+      intro h0
+      simp only [h0, ↓reduceIte] at hc
+      cases hc
+    by_cases hi : c < g.1.key.base.numWords
+    · cases hp : posOf c g.1.free with
+      | none =>
+        simp [groupBlock, List.getElem?_map, List.getElem?_range hi, hp] at he
+      | some r =>
+        rw [pow2_ref g hi hp, hPd] at he
+        simp only [Option.some.injEq, BlockRef.affine.injEq] at he
+        rw [← he.2, ← hP, Nat.mod_self] at this
+        exact this rfl
+    · simp [groupBlock, List.getElem?_map, List.getElem?_range, hi] at he
+
+end Aligned
+
 /-! ## Checks on the specification's examples -/
 
 open Dsig.Compiler.SlabPlanWeight.Example in
-#guard planKeyC .exact lib insts == planKey lib insts && planKeyC .pow2 lib insts == planKey lib insts .pow2
+#guard planKeyC .exact lib insts == planKey lib insts && planKeyC .pow2 lib insts == planKey lib insts .pow2 &&
+  planKeyC .pieces lib insts == planKey lib insts .pieces
 
 instance : Hashable (Unit ⊕ Unit) := ⟨fun x => match x with | .inl _ => 0 | .inr _ => 1⟩
 
@@ -1179,3 +1325,4 @@ end Dsig.Compiler.SlabPlanC
   Dsig.Compiler.SlabPlanC.planEvalC_eq Dsig.Compiler.SlabPlanC.poolC_spec
   Dsig.Compiler.SlabPlanC.GSt.fold_spec Dsig.Compiler.SlabPlanC.placeC_eq
   Dsig.Compiler.SlabPlanC.keyOfC_eq Dsig.Compiler.SlabPlanC.planKey_map
+  Dsig.Compiler.SlabPlanC.pow2_codeKeys
