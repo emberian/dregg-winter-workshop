@@ -218,10 +218,23 @@ def cutData (σ : SymState) (depth : Nat) : Data := (segOuts σ depth).foldr (fu
 def cutSpec (cs : List (Expr × Bool)) (t' : Tree) (st : Stuck) (depth : Nat) : PathSpec :=
   specOf cs t' (memBases st.state.mem) true (segStg st.state depth t'.allWrites.length) (baseStg st.state.mem)
 
-/-- Walk a branch-free tree, require an ending and plan it; at a cut, require that the path ends
-with the cut's data. -/
+/-- The sides a template's path takes at its branches: past a branch one of whose sides is an
+exceptional halt that no gas avoids (`.invalid`: `RETURNDATACOPY` past the end of the return data,
+`rdCopy`, `rdCopyR`), the other side; the path stops at any other branch (`Tree.walk` then has no
+path). The condition of each branch taken is a condition of the template's circuit (`CondsCover`),
+so an instance whose run halts there has no witness. -/
+def _root_.Dreggference.Evm.Sym.Tree.lanes : Tree → List Bool
+  | .charge _ k | .grow _ _ _ k | .sload _ k | .sstore _ _ k | .log _ _ k | .eff _ _ _ k
+  | .extcopy _ _ _ k | .call _ _ _ _ _ _ k | .growR _ _ _ _ _ _ k | .logR _ _ _ _ k
+  | .callR _ _ _ _ _ k | .guard _ _ k => k.lanes
+  | .branch _ .invalid z => false :: z.lanes
+  | .branch _ nz .invalid => true :: nz.lanes
+  | _ => []
+
+/-- Walk a tree along its lanes (`Tree.lanes`), require an ending and plan it; at a cut, require
+that the path ends with the cut's data. -/
 def planTree (depth : Nat) (t : Tree) (c : Option Stuck) : Option SegPlan :=
-  match t.walk [] with
+  match t.walk t.lanes with
   | none => none
   | some (cs, t') =>
     match t'.ends with
@@ -245,7 +258,7 @@ def segPlan (feats : List Feature) (code : ByteArray) (start : Nat) : Option Seg
 
 theorem planTree_spec {depth : Nat} {t : Tree} {c : Option Stuck} {p : SegPlan}
     (h : planTree depth t c = some p) :
-    p.depth = depth ∧ p.tree = t ∧ p.cut = c ∧ t.walk [] = some (p.conds, p.path) ∧
+    p.depth = depth ∧ p.tree = t ∧ p.cut = c ∧ t.walk t.lanes = some (p.conds, p.path) ∧
       (CondsCover p.spec p.conds ∧ p.spec.bases = p.mbases ∧ p.spec.outs = outsOf p.path) ∧
       (∃ o n, p.path.ends = some (o, p.data, n)) ∧
       (c = none → p.mbases = [] ∧ snapOk p.spec = true) ∧
@@ -276,7 +289,7 @@ theorem planTree_spec {depth : Nat} {t : Tree} {c : Option Stuck} {p : SegPlan}
 theorem segPlan_spec {feats : List Feature} {code : ByteArray} {start : Nat}
     {p : SegPlan} (h : segPlan feats code start = some p) :
     p.depth = segDepth (codeTable code).getOp start ∧
-    p.tree.walk [] = some (p.conds, p.path) ∧
+    p.tree.walk p.tree.lanes = some (p.conds, p.path) ∧
     (CondsCover p.spec p.conds ∧ p.spec.bases = p.mbases ∧ p.spec.outs = outsOf p.path) ∧
     (∃ o n, p.path.ends = some (o, p.data, n)) ∧ True ∧
     match p.cut with
