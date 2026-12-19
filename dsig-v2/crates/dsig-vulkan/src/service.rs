@@ -204,8 +204,12 @@ impl Server {
         self.admit();
     }
 
-    /// Bytes reservation `need` takes now: its own, and each shared object not yet resident.
+    /// Bytes reservation `need` takes now: its own, and each shared object not yet resident; for
+    /// the whole card ([`PhaseBytes::CARD`]) the room there is, once nothing else is open.
     fn bytes_of(&self, need: &PhaseBytes) -> u64 {
+        if need.own == PhaseBytes::CARD {
+            return if self.held.is_empty() { self.dev.headroom() } else { u64::MAX };
+        }
         let resident = |k: &SharedKey| self.sidecar.as_ref().is_some_and(|b| b.is_resident(*k));
         need.own + need.shared.iter().filter(|(k, _)| !resident(k)).map(|(_, b)| b).sum::<u64>()
     }
@@ -335,7 +339,7 @@ impl GpuService {
             })
             .map_err(|_| Error::Unsupported("could not spawn the GPU service thread"))?;
         let info = ready_rx.recv().map_err(|_| Error::Unsupported("the GPU service thread stopped while opening"))??;
-        Ok(Self { client: GpuClient { tx, info: Arc::new(info) }, thread: Some(thread) })
+        Ok(Self { client: GpuClient { tx, info: Arc::new(info), account: 0 }, thread: Some(thread) })
     }
 
     /// A handle for a prover thread.
@@ -364,10 +368,22 @@ impl Drop for GpuService {
 }
 
 /// A prover thread's handle to a [`GpuService`].
-#[derive(Clone)]
 pub struct GpuClient {
     tx: Sender<Msg>,
     info: Arc<DeviceInfo>,
+    /// The reservation this handle's jobs are charged to, 0 for the sending thread's
+    /// ([`GpuClient::reserve`]).
+    account: u64,
+}
+
+/// A clone made inside a reservation is bound to it: the device handles a phase makes (a BinPcs
+/// state, a GKR session) keep charging that phase whichever thread uses them (the prover's pool
+/// runs parts of an opening on its workers).
+impl Clone for GpuClient {
+    fn clone(&self) -> Self {
+        let account = if self.account != 0 { self.account } else { ACCOUNT.with(Cell::get) };
+        Self { tx: self.tx.clone(), info: self.info.clone(), account }
+    }
 }
 
 fn stopped() -> ! {
@@ -379,10 +395,12 @@ impl GpuClient {
         &self.info
     }
 
-    /// Queue `f` on the service thread, its buffers charged to this thread's reservation.
+    /// Queue `f` on the service thread, its buffers charged to the reservation this handle is
+    /// bound to while that is open, else to the sending thread's.
     fn send(&self, short: bool, f: impl FnOnce(&mut Server) + Send + 'static) -> Result<(), ()> {
-        let account = ACCOUNT.with(Cell::get);
+        let (bound, thread) = (self.account, ACCOUNT.with(Cell::get));
         let run: Job = Box::new(move |s| {
+            let account = if bound != 0 && s.dev.account(bound).is_some() { bound } else { thread };
             let prev = s.dev.set_account(account);
             f(s);
             s.dev.set_account(prev);
@@ -561,6 +579,11 @@ pub struct PhaseBytes {
     pub phase: &'static str,
     pub own: u64,
     pub shared: Vec<(SharedKey, u64)>,
+}
+
+impl PhaseBytes {
+    /// The whole card ([`PhaseBytes::own`]).
+    pub const CARD: u64 = u64::MAX;
 }
 
 /// What the reservations of one phase reserved and used: how many closed, the largest estimate
@@ -866,7 +889,7 @@ fn run_opening<O: Send + 'static>(
 ) -> O {
     let (ev_tx, ev_rx) = mpsc::channel::<OpenEvent<O>>();
     let carried = (t.clone(), swap_duplex_tap(None));
-    let run: Job = Box::new(move |s| {
+    let run = move |s: &mut Server| {
         let (mut t, tap) = carried;
         let prev = swap_duplex_tap(tap);
         let out = catch_unwind(AssertUnwindSafe(|| open(s, &mut t, &ev_tx)));
@@ -875,8 +898,8 @@ fn run_opening<O: Send + 'static>(
             Ok(out) => OpenEvent::Done { out, t, tap },
             Err(p) => OpenEvent::Panicked(p),
         });
-    });
-    client.tx.send(Msg::Job { short: false, run }).unwrap_or_else(|_| stopped());
+    };
+    client.send(false, run).unwrap_or_else(|_| stopped());
     loop {
         match ev_rx.recv() {
             Ok(OpenEvent::Pow { t: mut tp, tap, bits, reply }) => {
