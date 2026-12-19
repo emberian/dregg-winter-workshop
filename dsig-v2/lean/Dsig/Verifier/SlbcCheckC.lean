@@ -783,6 +783,178 @@ def checkSlcl (len npub : UInt64) : Bool :=
   u32At C 0 == 1279478867 && u32At C 4 == 1 && checkAt C 12 (12 + n) npub &&
     (callsGo C (u32At C 20) (16 + n) (u32At C (12 + n)) == len && len != bad)
 
+/-! ## Where a refused witness fails (diagnostic)
+
+`locateAt` and `locateSlcl` walk the statement the check reads, with the same helpers, and name
+the first constraint that fails, in the order `dsig_slab` counts them: AND rows (every block's
+instances, instance by instance, then the flat rows), multiplication rows then sum rows, reads
+(every block's instances, then the flat reads), then call instances (`Keccak-f` instances counted
+across all their blocks; `arx` and `arx2` instances by block). They are diagnostic output for a
+witness the check has refused: no theorem is about them and no verdict is ever taken from them.
+The code is the kind in bits `56 .. 63` (`1` AND row, `2` multiplication or sum row, `3` read,
+`4` add-rotate-xor instance, `5` `Keccak-f` instance) and the index below it, an add-rotate-xor
+block's number in bits `32 .. 55` and its instance below; `0` when no constraint fails. -/
+
+/-- The code of kind `k` at index `i`. -/
+@[inline] def locCode (k i : UInt64) : UInt64 := (k <<< 56) ||| i
+
+/-- The first of `k` AND rows from `p` that fails, numbered from `i`, or `bad`. -/
+def andFind (md rp nr ib r p k i : UInt64) : UInt64 :=
+  if h : k = 0 then bad
+  else
+    let pb := linEnd C p
+    let pc := linEnd C pb
+    if (linVal C md rp nr ib r p &&& linVal C md rp nr ib r pb) ^^^ linVal C md rp nr ib r pc == 0 then
+      andFind md rp nr ib r (linEnd C pc) (k - 1) (i + 1)
+    else i
+termination_by k.toNat
+decreasing_by exact dec_lt h
+
+/-- The first of `k` multiplication rows from `p` that fails, numbered from `i`, or `bad`. -/
+def mulFind (p k i : UInt64) : UInt64 :=
+  if _h : k = 0 then bad
+  else if mulGo C p 1 == bad then i else mulFind (linsSkip C p 4) (k - 1) (i + 1)
+termination_by k.toNat
+decreasing_by exact dec_lt _h
+
+/-- The first of `k` sum rows from `p` that fails, numbered from `i`, or `bad`. -/
+def sumFind (p k i : UInt64) : UInt64 :=
+  if h : k = 0 then bad
+  else
+    let q := sumOne C p
+    if q == bad then i else sumFind q (k - 1) (i + 1)
+termination_by k.toNat
+decreasing_by exact dec_lt h
+
+/-- The first of `k` reads from `p` that fails, numbered from `i`, or `bad`. -/
+def readFind (md rp nr ib r pt nt p k i : UInt64) : UInt64 :=
+  if _h : k = 0 then bad
+  else if readOne C md rp nr ib r pt nt p == bad then i
+  else readFind md rp nr ib r pt nt (readSkip C p 1) (k - 1) (i + 1)
+termination_by k.toNat
+decreasing_by exact dec_lt _h
+
+/-- The position after `k` blocks from `p`, read without evaluating them. -/
+def blockSkip (p k : UInt64) : UInt64 :=
+  if h : k = 0 then p
+  else blockSkip (readSkip C (rowSkip C (refSkip C (p + 20) (u32At C (p + 8))) (u32At C (p + 12))) (u32At C (p + 16))) (k - 1)
+termination_by k.toNat
+decreasing_by exact dec_lt h
+
+/-- Instances `r ..` (`n` of them) of the block whose template rows (`rd = 0`, `m` of them) or
+template reads (`rd = 1`) start at `q`: the first failing row or read, numbered from `i` with `m`
+an instance, or `bad`. -/
+def instFind (rd q m pt nt rp nr ib r n i : UInt64) : UInt64 :=
+  if _h : n = 0 then bad
+  else
+    let x := if rd == 0 then andFind C 1 rp nr ib r q m i else readFind C 1 rp nr ib r pt nt q m i
+    if x != bad then x else instFind rd q m pt nt rp nr ib (r + 1) (n - 1) (i + m)
+termination_by n.toNat
+decreasing_by exact dec_lt _h
+
+/-- Over `k` blocks from `p`, the first failing template row (`rd = 0`) or read (`rd = 1`) of an
+instance, numbered from `i`, or `bad`; `cnt = 1` gives instead the number of rows or reads. -/
+def blocksFind (rd cnt pt nt p k i : UInt64) : UInt64 :=
+  if _h : k = 0 then (if cnt == 1 then i else bad)
+  else
+    let count := u32At C p
+    let nr := u32At C (p + 8)
+    let nAnd := u32At C (p + 12)
+    let nRd := u32At C (p + 16)
+    let rp := p + 20
+    let p0 := refSkip C rp nr
+    let m := if rd == 0 then nAnd else nRd
+    let q := if rd == 0 then p0 else rowSkip C p0 nAnd
+    let x := if cnt == 1 then bad else instFind C rd q m pt nt rp nr (u32At C (p + 4)) 0 count i
+    if x != bad then x else blocksFind rd cnt pt nt (readSkip C (rowSkip C p0 nAnd) nRd) (k - 1) (i + count * m)
+termination_by k.toNat
+decreasing_by exact dec_lt _h
+
+/-- The first failing constraint of the circuit whose bytes stand at `o`, with `npub` public
+words, as a code (the section's description), or `0`. -/
+def locateAt (o npub : UInt64) : UInt64 :=
+  let ver := u32At C (o + 4)
+  let hdr : UInt64 := if ver == 4 then 40 else if ver == 2 then 36 else 32
+  let nBlk := if ver == 2 || ver == 4 then u32At C (o + 32) else 0
+  let nSum := if ver == 4 then u32At C (o + 36) else 0
+  let nAnd := u32At C (o + 16)
+  let nMul := u32At C (o + 20)
+  let nt := u32At C (o + 24)
+  let nRd := u32At C (o + 28)
+  let pAnd := o + hdr + 4 * npub
+  let pMul := rowSkip C pAnd nAnd
+  let pt := linsSkip C pMul (4 * nMul)
+  let pR := tabSkip C pt nt
+  let pB := readSkip C pR nRd
+  let pS := blockSkip C pB nBlk
+  let a1 := blocksFind C 0 0 pt nt pB nBlk 0
+  let a2 := andFind C 0 0 0 0 0 pAnd nAnd (blocksFind C 0 1 pt nt pB nBlk 0)
+  let m1 := mulFind C pMul nMul 0
+  let m2 := sumFind C pS nSum nMul
+  let r1 := blocksFind C 1 0 pt nt pB nBlk 0
+  let r2 := readFind C 0 0 0 0 0 pt nt pR nRd (blocksFind C 1 1 pt nt pB nBlk 0)
+  if a1 != bad then locCode 1 a1 else if a2 != bad then locCode 1 a2
+  else if m1 != bad then locCode 2 m1 else if m2 != bad then locCode 2 m2
+  else if r1 != bad then locCode 3 r1 else if r2 != bad then locCode 3 r2 else 0
+
+/-- Instances `r ..` (`n` of them) of the family at `f` of a `Keccak-f` block (`kd = 0`) or an
+add-rotate-xor block (`kd = 1`): the first that fails, or `bad`. -/
+def instCall (kd pk q ni no f ad r n : UInt64) : UInt64 :=
+  if _h : n = 0 then bad
+  else if (if kd == 0 then keccakGo C f r (r + 1) else arxGo C pk q f ni no ad r (r + 1)) then
+    instCall kd pk q ni no f ad (r + 1) (n - 1)
+  else r
+termination_by n.toNat
+decreasing_by exact dec_lt _h
+
+/-- Over the families from `f` (`k` of them, `ni` and `no` ports) of a `Keccak-f` block
+(`kd = 0`) or an add-rotate-xor block (`kd = 1`, its program at `q`, packed when `pk = 1`, its
+advice from `ad`), the first instance that fails, numbered from `i`, or `bad`; `cnt = 1` gives
+instead the number of instances. -/
+def famsFind (kd cnt pk q ni no f ad k i : UInt64) : UInt64 :=
+  if _h : k = 0 then (if cnt == 1 then i else bad)
+  else
+    let count := u32At C f
+    let x := if cnt == 1 then bad else instCall C kd pk q ni no f ad 0 count
+    if x != bad then i + x
+    else famsFind kd cnt pk q ni no (f + 4 + 8 * (ni + no)) (ad + count * u32At C (q + 16)) (k - 1) (i + count)
+termination_by k.toNat
+decreasing_by exact dec_lt _h
+
+/-- Over `k` call blocks from `p` (the advice of their add-rotate-xor instances from `ad`, `kc`
+`Keccak-f` instances and `ac` add-rotate-xor blocks before them), the first instance that fails
+as a code, or `0`. -/
+def callsLoc (ad p k kc ac : UInt64) : UInt64 :=
+  if h : k = 0 then 0
+  else
+    let t := u32At C p
+    if t == 12 then
+      let nf := u32At C (p + 28)
+      let x := famsFind C 0 0 0 0 25 25 (p + 32) 0 nf kc
+      if x != bad then locCode 5 x
+      else callsLoc ad (p + 32 + 404 * nf) (k - 1) (famsFind C 0 1 0 0 25 25 (p + 32) 0 nf kc) ac
+    else
+      let pk : UInt64 := if t == 4 then 1 else 0
+      let q := p + 8 + t
+      let hd := q + u32At C (p + 4 + t)
+      let ni := u32At C hd
+      let no := u32At C (hd + 4)
+      let nf := u32At C (hd + 8)
+      let x := famsFind C 1 0 pk q ni no (hd + 12) ad nf 0
+      if x != bad then locCode 4 ((ac <<< 32) ||| x)
+      else
+        callsLoc (famsAd C ni no (u32At C (q + 16)) (hd + 12) ad nf) (hd + 12 + (4 + 8 * (ni + no)) * nf) (k - 1) kc
+          (ac + 1)
+termination_by k.toNat
+decreasing_by all_goals exact dec_lt h
+
+/-- The first failing constraint of an `SLCL` circuit with `npub` public words: its base
+circuit's (`locateAt`), then its call instances', as a code, or `0`. -/
+def locateSlcl (npub : UInt64) : UInt64 :=
+  let n := u32At C 8
+  let b := locateAt C 12 npub
+  if b != 0 then b else callsLoc C (u32At C 20) (16 + n) (u32At C (12 + n)) 0 0
+
 end src
 
 /-- `check` on the evaluation `cx`: `1` when it holds. -/
@@ -790,5 +962,63 @@ end src
 
 /-- `checkSlcl` on the evaluation `cx`: `1` when it holds. -/
 @[export sc_check_slcl] def checkSlclC (cx len npub : UInt64) : UInt64 := if checkSlcl (Cx cx) len npub then 1 else 0
+
+/-- `locateAt` of the `SLBC` circuit at `0` (`slcl = 0`) or `locateSlcl` (`slcl = 1`) on the
+evaluation `cx`: diagnostic output for a refused witness, never a verdict. -/
+@[export sc_locate] def locateC (cx slcl npub : UInt64) : UInt64 :=
+  if slcl == 1 then locateSlcl (Cx cx) npub else locateAt (Cx cx) 0 npub
+
+/-! ## Which form a public statement's proof takes
+
+`witnessSmaller` is the rule both sides of `dsig_slab::witness_proof` run to choose between a
+public statement's witness and its transparent proof, in integer arithmetic only, so that a prover
+and a verifier on any machine decide alike. It compares the witness form's bytes `wb` with the
+expected bytes of a transparent proof's opening: `40 (64 + 2^fv + 1 + 2 wv + 2 nf)` bytes of lane
+evaluations, rounds, fold terms and final polynomial (`fv` final variables, `wv` word variables,
+`nf` folds), and the stage-0 opening of `q` uniform queries into a tree of `2^L` leaves: the
+expected distinct leaves times `8 · 2^f0` fiber bytes and the expected Merkle siblings (at each
+level, a subtree of `2^k` leaves no query reaches whose sibling subtree one does) times `d` digest
+bytes. Each probability `(a / 2^L)^q` is taken in fixed point `2^-32` with every product floored
+(`fxPow`). Outside `L ≤ 26`, `q ≤ 4096`, `fv ≤ 30`, `f0 ≤ 16`, `d ≤ 256`, `wv, nf < 2^16` the
+answer is `false` (the transparent proof), which keeps every intermediate below `2^64`. -/
+
+/-- `r` times `b`, `q` times, in fixed point `2^-32`, every product floored. -/
+def fxPowGo (b r q : UInt64) : UInt64 :=
+  if h : q = 0 then r else fxPowGo b ((r * b) >>> 32) (q - 1)
+termination_by q.toNat
+decreasing_by exact dec_lt h
+
+/-- `(a / 2^L)^q` in fixed point `2^-32`, for `a < 2^L`. -/
+def fxPow (a L q : UInt64) : UInt64 :=
+  fxPowGo (if L ≤ 32 then a <<< (32 - L) else a >>> (L - 32)) 4294967296 q
+
+/-- The siblings level `k` of a tree of `2^L` leaves sends for `q` uniform queries, in fixed point
+`2^-32`: `2^(L - k)` subtrees of `2^k` leaves, each sending a sibling when no query reaches it and
+one reaches its sibling subtree, `(1 - 2^k / 2^L)^q - (1 - 2^(k+1) / 2^L)^q`. -/
+def sibTerm (L q k : UInt64) : UInt64 :=
+  let n : UInt64 := 1 <<< L
+  let s : UInt64 := 1 <<< k
+  (n >>> k) * (fxPow (n - s) L q - fxPow (n - 2 * s) L q)
+
+/-- The expected Merkle siblings of `q` uniform queries into `2^L` leaves, in fixed point
+`2^-32`, levels `L - j .. L - 1` added to `acc` (`sibTerm`). -/
+def sibsGo (L q j acc : UInt64) : UInt64 :=
+  if _hj : j = 0 then acc else sibsGo L q (j - 1) (acc + sibTerm L q (L - j))
+termination_by j.toNat
+decreasing_by exact dec_lt _hj
+
+/-- Whether the witness form's `wb` bytes are at most the expected bytes of the transparent
+proof's opening (the section's description). -/
+def witnessSmaller (wb L q f0 d fv wv nf : UInt64) : Bool :=
+  if L ≤ 26 && q ≤ 4096 && fv ≤ 30 && f0 ≤ 16 && d ≤ 256 && wv < 65536 && nf < 65536 then
+    let n : UInt64 := 1 <<< L
+    let distinct := n - ((n * fxPow (n - 1) L q) >>> 32)
+    let fixed : UInt64 := 40 * (64 + ((1 : UInt64) <<< fv) + 1 + 2 * wv + 2 * nf)
+    wb ≤ fixed + distinct * (8 <<< f0) + (sibsGo L q L 0 >>> 32) * d
+  else false
+
+/-- `witnessSmaller`: `1` when the witness form is the smaller. -/
+@[export sc_witness_smaller] def witnessSmallerC (wb L q f0 d fv wv nf : UInt64) : UInt64 :=
+  if witnessSmaller wb L q f0 d fv wv nf then 1 else 0
 
 end Dsig.Verifier.SlbcCheckC

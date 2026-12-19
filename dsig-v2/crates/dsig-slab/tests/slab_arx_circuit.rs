@@ -281,3 +281,85 @@ fn transparent_proof_of_the_arx_circuits() {
         Err(SlabCircuitError::ArxUnsatisfied(1, 0))
     );
 }
+
+/// The compiled Lean check (`LoadedSlabCircuit::lean_check`: `checkSlcl` on the circuit's bytes,
+/// the witness followed by every arx instance's registers; Lean `checkSlcl_iff`) agrees with
+/// `check_witness` on the three arx circuits' honest witnesses and on every witness with one word
+/// changed (bit 0, bit 40, every bit). A changed register or output word handed to the check
+/// directly is refused, as is a register list one word short.
+#[test]
+fn lean_check_agrees_with_check_witness_on_arx_circuits() {
+    use dsig_slab::witness_proof::lean_check_slcl;
+    let (mixed, mixed_w, mixed_pub) = mixed_pair();
+    let one = circuit();
+    let one_w = witness(&one);
+    let packed = packed_circuit();
+    let packed_w = packed_witness(&packed);
+    let cases = [
+        (one_w[24..32].to_vec(), one, one_w),
+        (packed_w[12..16].to_vec(), packed, packed_w),
+        (mixed_pub, mixed, mixed_w),
+    ];
+    for (pub_io, c, w) in &cases {
+        assert_eq!(c.check_witness(pub_io, w), Ok(()));
+        assert!(c.lean_check(pub_io, w));
+        let mut refused = 0;
+        for i in 0..w.len() {
+            for flip in [1u64, 1 << 40, !0] {
+                let mut v = w.clone();
+                v[i] ^= flip;
+                let rust = c.check_witness(pub_io, &v).is_ok();
+                assert_eq!(c.lean_check(pub_io, &v), rust, "word {i} flip {flip:#x}");
+                refused += usize::from(!rust);
+            }
+        }
+        assert!(refused >= w.len(), "{refused}");
+        let regs = c.arx_registers(w);
+        let full = [w.as_slice(), &regs].concat();
+        assert!(lean_check_slcl(c.source_bytes(), pub_io, &full));
+        for k in [0, regs.len() / 2, regs.len() - 1] {
+            let mut bad = full.clone();
+            bad[w.len() + k] ^= 1;
+            assert!(!lean_check_slcl(c.source_bytes(), pub_io, &bad), "register {k}");
+        }
+        assert!(!lean_check_slcl(c.source_bytes(), pub_io, &full[..full.len() - 1]));
+        assert!(!lean_check_slcl(c.source_bytes(), pub_io, w));
+    }
+}
+
+/// Stage A only (the Rust evaluator still present): Lean's locator names the constraint the Rust
+/// check names, on every one-word change of the three arx circuits' witnesses.
+#[test]
+fn lean_locate_names_what_the_rust_check_names() {
+    use dsig_slab::witness_proof::lean_locate;
+    let (mixed, mixed_w, mixed_pub) = mixed_pair();
+    let one = circuit();
+    let one_w = witness(&one);
+    let packed = packed_circuit();
+    let packed_w = packed_witness(&packed);
+    let cases = [(one_w[24..32].to_vec(), one, one_w), (packed_w[12..16].to_vec(), packed, packed_w), (mixed_pub, mixed, mixed_w)];
+    let mut named = 0;
+    for (pub_io, c, w) in &cases {
+        for i in 0..w.len() {
+            for flip in [1u64, 1 << 40, !0] {
+                let mut v = w.clone();
+                v[i] ^= flip;
+                let io: Vec<u64> = c.pub_io_words().iter().map(|&k| v[k]).collect();
+                let full = [v.as_slice(), &c.arx_registers(&v)].concat();
+                let code = lean_locate(c.source_bytes(), true, &io, &full);
+                let want = match c.check_witness(&io, &v) {
+                    Ok(()) => 0,
+                    Err(SlabCircuitError::AndRowUnsatisfied(r)) => (1 << 56) | r as u64,
+                    Err(SlabCircuitError::MulRowUnsatisfied(r)) => (2 << 56) | r as u64,
+                    Err(SlabCircuitError::ShoutReadUnsatisfied(r)) => (3 << 56) | r as u64,
+                    Err(SlabCircuitError::ArxUnsatisfied(k, r)) => (4 << 56) | ((k as u64) << 32) | r as u64,
+                    Err(SlabCircuitError::CallUnsatisfied(_, r)) => (5 << 56) | r as u64,
+                    Err(e) => panic!("{e:?}"),
+                };
+                assert_eq!(code, want, "word {i} flip {flip:#x}");
+                named += usize::from(want != 0);
+            }
+        }
+    }
+    assert!(named > 0);
+}

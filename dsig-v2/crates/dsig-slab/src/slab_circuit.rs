@@ -889,6 +889,7 @@ pub struct LoadedSlabCircuit {
     /// Per call block of the `SLCL` bytes, in order, where its instances are.
     call_index: Vec<CallIndex>,
     digest50: [u8; DIGEST_BYTES],
+    source: Vec<u8>,
 }
 
 struct Reader<'a> {
@@ -1165,6 +1166,7 @@ impl LoadedSlabCircuit {
             calls: Vec::new(),
             call_index: Vec::new(),
             digest50: [0; DIGEST_BYTES],
+            source: bytes.to_vec(),
         };
         // Keep v2 block AND templates compact inside `WordSystem` (zero unrolling of block AND rows).
         for b in &blocks {
@@ -1293,6 +1295,7 @@ impl LoadedSlabCircuit {
             return Err(SlabCircuitError::Malformed("trailing bytes"));
         }
         turboshake256(bytes, DOMAIN_GATE_TABLE, &mut c.digest50);
+        c.source = bytes.to_vec();
         Ok(c)
     }
 
@@ -1567,6 +1570,48 @@ impl LoadedSlabCircuit {
         self.system.push_lin(&WordLin::zero(), &WordLin::zero(), &row_c);
         self.projections.push(lin);
         idx
+    }
+
+    /// The `SLBC` or `SLCL` bytes the circuit was read from.
+    pub fn source_bytes(&self) -> &[u8] {
+        &self.source
+    }
+
+    /// The registers every `arx` and `arx2` instance's ops write, in the order the compiled check
+    /// reads them after the circuit's words (Lean `SlbcCheckCSound.AdvBlocks`): block by block,
+    /// instance by instance in family order, one word an op. An instance's inputs are read off its
+    /// input port words of `witness` (zero past its end): an `arx` port's low `width` bits, an
+    /// `arx2` port's two halves, low half first. A wrong register only makes the check refuse.
+    pub fn arx_registers(&self, witness: &[u64]) -> Vec<u64> {
+        let word = |i: usize| witness.get(i).copied().unwrap_or(0);
+        let mut out = Vec::with_capacity(self.arx.iter().map(|b| b.instances.len() * b.program.ops.len()).sum());
+        for b in &self.arx {
+            for (ins, _) in &b.instances {
+                let inputs: Vec<u64> = if b.packed {
+                    ins.iter().flat_map(|&i| [word(i) & 0xffff_ffff, word(i) >> 32]).collect()
+                } else {
+                    ins.iter().map(|&i| word(i) & b.mask()).collect()
+                };
+                out.extend_from_slice(&b.program.eval(&inputs)[b.program.inputs..]);
+            }
+        }
+        out
+    }
+
+    /// The compiled Lean check of `SlabCircuit.Sat` / `SlabCall.Circuit.Sat` on the circuit's own
+    /// bytes ([`crate::witness_proof::lean_check`], [`crate::witness_proof::lean_check_slcl`]),
+    /// `false` unless `pub_io` and `witness` have the circuit's lengths. For an `SLCL` circuit the
+    /// witness handed to the check is `witness` and then [`Self::arx_registers`].
+    pub fn lean_check(&self, pub_io: &[u64], witness: &[u64]) -> bool {
+        if pub_io.len() != self.pub_io_words.len() || witness.len() != self.num_words {
+            return false;
+        }
+        if self.source.starts_with(SLCL_MAGIC) {
+            let full = [witness, &self.arx_registers(witness)].concat();
+            crate::witness_proof::lean_check_slcl(&self.source, pub_io, &full)
+        } else {
+            crate::witness_proof::lean_check(&self.source, pub_io, witness)
+        }
     }
 
     /// `numWords`: the length of the witness the Lean circuit speaks about.

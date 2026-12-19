@@ -33,7 +33,7 @@ use dsig_slab::slab_circuit::{
     prove_slab_circuit_transparent, verify_slab_circuit, verify_slab_circuit_batch, verify_slab_circuit_transparent,
 };
 use dsig_slab::witness_proof::{
-    SlabWitnessProof, prove_slab_witness, transparent_bytes_floor, verify_slab_witness, witness_is_smaller,
+    SlabWitnessProof, prove_slab_witness, verify_slab_witness, witness_is_smaller,
 };
 use dsig_slab::zk::{PlanChoice, ZkSlabOpening, resolve_uniform_plan, uniform_target};
 
@@ -65,14 +65,6 @@ fn load(spec: &str) -> (LoadedSlabCircuit, Vec<u64>, Vec<u64>) {
             let circuit = LoadedSlabCircuit::from_slbc_bytes(&read(parts[0])).expect("circuit loads");
             (circuit, le_words(&read(parts[1])), le_words(&read(parts[2])))
         }
-    }
-}
-
-fn slbc_bytes(spec: &str) -> Vec<u8> {
-    match spec {
-        "buyer" => BUYER_LEG_SLBC.to_vec(),
-        "seller" => SELLER_LEG_SLBC.to_vec(),
-        s => std::fs::read(s.strip_prefix("file:").unwrap().split(':').next().unwrap()).unwrap(),
     }
 }
 
@@ -312,25 +304,23 @@ fn main() {
             }
             "w" => {
                 // The witness as the proof, checked by the compiled Lean check (`witness_proof`).
-                let slbc = slbc_bytes(spec);
                 let mut last = None;
                 for _ in 0..reps {
                     let t = Instant::now();
-                    let proof = prove_slab_witness(&slbc, &pub_io, &witness).unwrap();
+                    let proof = prove_slab_witness(&circuit, &pub_io, &witness).unwrap();
                     let bytes = proof.to_bytes();
                     prove_ms.push(t.elapsed().as_secs_f64() * 1e3);
                     let t = Instant::now();
                     let back = SlabWitnessProof::from_bytes(&bytes).unwrap();
-                    verify_slab_witness(&slbc, &pub_io, &back).unwrap();
+                    verify_slab_witness(&circuit, &pub_io, &back).unwrap();
                     verify_ms.push(t.elapsed().as_secs_f64() * 1e3);
                     last = Some(bytes.len());
                 }
                 println!("MODE w: witness checked by Lean: {} B, prove {:.4} ms, decode and verify {:.4} ms", last.unwrap(), median(prove_ms), median(verify_ms));
                 for (target, dest) in [(BinTarget::Everyday80, Destination::Offchain), (BinTarget::Everyday80, Destination::Chain), (BinTarget::Common128, Destination::Offchain)] {
                     println!(
-                        "  transparent floor at {target:?} {dest:?}: {} B; witness chosen: {}",
-                        transparent_bytes_floor(&circuit, &pub_io, target, dest).unwrap(),
-                        witness_is_smaller(&circuit, &slbc, &pub_io, target, dest).unwrap()
+                        "  witness chosen at {target:?} {dest:?}: {}",
+                        witness_is_smaller(&circuit, &pub_io, &[], target, dest).unwrap()
                     );
                 }
             }
