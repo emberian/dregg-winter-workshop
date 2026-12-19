@@ -1481,7 +1481,8 @@ mod tests {
     /// changed weight, an index changed to another committed word, an index past the committed
     /// words, a term dropped (with the value kept, and with the value of the terms left), the
     /// sum-check's last message changed, the claim dropped from the statement of an opening that
-    /// carries it, and a claim added to the statement of an opening made without one.
+    /// carries it, and a claim added to the statement of an opening made without one. Each of the
+    /// nine is a refusal of the replay, so the agreement is never two acceptances.
     #[test]
     fn verify_bound_with_words_decides_as_the_rust_replay() {
         for (n, target, dest, k, seed) in [
@@ -1552,6 +1553,7 @@ mod tests {
                 cases.push(("claim added to the statement", Some(wc.clone()), bare));
                 for (what, c, p) in &cases {
                     let rust = verify_bound_replay(&bound, &comm, &claims, c.as_ref(), p, FiberWire::Full, &mut start.clone());
+                    assert!(rust.is_err(), "n = {n} {target:?}: the Rust replay takes a changed {what}");
                     let sw = statement_words(&params, c.as_ref());
                     let mut tl = start.clone();
                     let refused = compiled_verify_bound(&sw, &claims, p, comm.root, &mut tl).failed();
