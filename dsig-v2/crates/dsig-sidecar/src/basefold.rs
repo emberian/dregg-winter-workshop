@@ -1352,24 +1352,37 @@ fn eval_deg2<S: Scalar>(p0: S, p1: S, p2: S, r: S) -> S {
 
 /// One degree-2 sumcheck round on `<c, w>` over scalars: send `(p(0), p(2))`, draw `r`, fold both
 /// tables by `r` and move the claim to `p(r)`.
+/// Merge two triples of a sum-check round's wide accumulators (a pool reduction's combine).
+fn wide_merge3<S: Scalar>(mut x: (S::WideAcc, S::WideAcc, S::WideAcc), y: (S::WideAcc, S::WideAcc, S::WideAcc)) -> (S::WideAcc, S::WideAcc, S::WideAcc) {
+    S::wide_merge(&mut x.0, &y.0);
+    S::wide_merge(&mut x.1, &y.1);
+    S::wide_merge(&mut x.2, &y.2);
+    x
+}
+
 fn sumcheck_round<S: Scalar>(
     c: &mut Vec<S>,
     w: &mut Vec<S>,
     claim: &mut S,
     t: &mut Transcript,
 ) -> Result<[S; 2], BaseFoldError> {
-    let mut a0 = S::wide_zero();
-    let mut a1 = S::wide_zero();
-    let mut a2 = S::wide_zero();
-    for (c_pair, w_pair) in c.chunks_exact(2).zip(w.chunks_exact(2)) {
-        let (c0, c1) = (c_pair[0], c_pair[1]);
-        let (w0, w1) = (w_pair[0], w_pair[1]);
-        S::wide_add_prod(&mut a0, c0, w0);
-        S::wide_add_prod(&mut a1, c1, w1);
-        let c2 = c1.double() - c0;
-        let w2 = w1.double() - w0;
-        S::wide_add_prod(&mut a2, c2, w2);
-    }
+    let (cs, ws) = (&c[..], &w[..]);
+    let (a0, a1, a2) = par::fold_range(
+        cs.len() / 2,
+        crate::domain::PAR_MIN_PAIRS,
+        || (S::wide_zero(), S::wide_zero(), S::wide_zero()),
+        |(mut a0, mut a1, mut a2), i| {
+            let (c0, c1) = (cs[2 * i], cs[2 * i + 1]);
+            let (w0, w1) = (ws[2 * i], ws[2 * i + 1]);
+            S::wide_add_prod(&mut a0, c0, w0);
+            S::wide_add_prod(&mut a1, c1, w1);
+            let c2 = c1.double() - c0;
+            let w2 = w1.double() - w0;
+            S::wide_add_prod(&mut a2, c2, w2);
+            (a0, a1, a2)
+        },
+        wide_merge3::<S>,
+    );
     let p0 = S::wide_reduce(a0);
     let p1 = S::wide_reduce(a1);
     let p2 = S::wide_reduce(a2);
@@ -1515,18 +1528,23 @@ fn open_with<S: Scalar>(
     } else {
     // Round 0 operates directly on base-field `state.coeffs` via lazy `WideAcc`.
     let (mut cur_c, mut cur_w) = {
-        let mut a0 = S::wide_zero();
-        let mut a1 = S::wide_zero();
-        let mut a2 = S::wide_zero();
-        for (c_pair, w_pair) in state.coeffs.chunks_exact(2).zip(weights.chunks_exact(2)) {
-            let (c0, c1) = (c_pair[0], c_pair[1]);
-            let (w0, w1) = (w_pair[0], w_pair[1]);
-            S::wide_add_prod_base(&mut a0, w0, c0);
-            S::wide_add_prod_base(&mut a1, w1, c1);
-            let c2 = PrimeField::double(c1) - c0;
-            let w2 = w1.double() - w0;
-            S::wide_add_prod_base(&mut a2, w2, c2);
-        }
+        let coeffs = &state.coeffs;
+        let (a0, a1, a2) = par::fold_range(
+            coeffs.len() / 2,
+            crate::domain::PAR_MIN_PAIRS,
+            || (S::wide_zero(), S::wide_zero(), S::wide_zero()),
+            |(mut a0, mut a1, mut a2), i| {
+                let (c0, c1) = (coeffs[2 * i], coeffs[2 * i + 1]);
+                let (w0, w1) = (weights[2 * i], weights[2 * i + 1]);
+                S::wide_add_prod_base(&mut a0, w0, c0);
+                S::wide_add_prod_base(&mut a1, w1, c1);
+                let c2 = PrimeField::double(c1) - c0;
+                let w2 = w1.double() - w0;
+                S::wide_add_prod_base(&mut a2, w2, c2);
+                (a0, a1, a2)
+            },
+            wide_merge3::<S>,
+        );
         let p0 = S::wide_reduce(a0);
         let p1 = S::wide_reduce(a1);
         let p2 = S::wide_reduce(a2);
@@ -1538,17 +1556,15 @@ fn open_with<S: Scalar>(
         fold_sumcheck.push([p0, p2]);
         cur_claim = eval_deg2(p0, p1, p2, r0);
 
-        let half = state.coeffs.len() / 2;
-        let mut next_c = Vec::with_capacity(half);
-        let mut next_w = Vec::with_capacity(half);
-        for i in 0..half {
-            let c0 = state.coeffs[2 * i];
-            let c1 = state.coeffs[2 * i + 1];
-            next_c.push(S::from_base(c0) + r0.mul_base(c1 - c0));
-            let w0 = weights[2 * i];
-            let w1 = weights[2 * i + 1];
-            next_w.push(w0 + r0 * (w1 - w0));
-        }
+        let half = coeffs.len() / 2;
+        let next_c = par::map_range(half, crate::domain::PAR_MIN_PAIRS, |i| {
+            let (c0, c1) = (coeffs[2 * i], coeffs[2 * i + 1]);
+            S::from_base(c0) + r0.mul_base(c1 - c0)
+        });
+        let next_w = par::map_range(half, crate::domain::PAR_MIN_PAIRS, |i| {
+            let (w0, w1) = (weights[2 * i], weights[2 * i + 1]);
+            w0 + r0 * (w1 - w0)
+        });
         (next_c, next_w)
     };
 

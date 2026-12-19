@@ -227,15 +227,18 @@ impl<S: Scalar, L: QuadLayerOps<S::Base>> LayerTables<S> for HostTables<'_, S, L
     fn weights(&mut self, _j: usize, p: &[S], alpha: S, q: Option<(&[S], S)>) -> Result<(), GkrError> {
         self.w_g = eq_table_scaled(p, alpha);
         if let Some((q, beta)) = q {
-            for (dst, eqv) in self.w_g.iter_mut().zip(eq_table_scaled(q, beta)) {
-                *dst += eqv;
-            }
+            let eq_q = eq_table_scaled(q, beta);
+            par::for_each_chunk_mut(&mut self.w_g, PAR_MIN_PAIRS, |off, part| {
+                for (dst, &eqv) in part.iter_mut().zip(&eq_q[off..]) {
+                    *dst += eqv;
+                }
+            });
         }
         Ok(())
     }
 
     fn phase1(&mut self, j: usize) -> Result<(), GkrError> {
-        let mut a_tbl = vec![S::ZERO; 1usize << self.layers[j].log_in()];
+        let mut a_tbl = par::fill_vec(1usize << self.layers[j].log_in(), S::ZERO, 1 << 14, |_, _| {});
         self.layers[j].accumulate_phase1(&self.w_g, &self.vals[j + 1], &mut a_tbl);
         (self.f, self.v, self.j, self.base) = (a_tbl, Vec::new(), j, true);
         Ok(())
@@ -243,7 +246,7 @@ impl<S: Scalar, L: QuadLayerOps<S::Base>> LayerTables<S> for HostTables<'_, S, L
 
     fn phase2(&mut self, j: usize, u_star: &[S]) -> Result<(), GkrError> {
         let eq_u = eq_table(u_star);
-        let mut h_tbl = vec![S::ZERO; 1usize << self.layers[j].log_in()];
+        let mut h_tbl = par::fill_vec(1usize << self.layers[j].log_in(), S::ZERO, 1 << 14, |_, _| {});
         self.layers[j].accumulate_phase2(&self.w_g, &eq_u, &mut h_tbl);
         (self.f, self.v, self.j, self.base) = (h_tbl, Vec::new(), j, true);
         Ok(())
@@ -293,13 +296,10 @@ impl<S: Scalar, L: QuadLayerOps<S::Base>> LayerTables<S> for HostTables<'_, S, L
         fold_scalar_in_place(&mut self.f, r);
         if self.base {
             let v_base = &self.vals[self.j + 1];
-            let pairs = v_base.len() / 2;
-            self.v = Vec::with_capacity(pairs);
-            for i in 0..pairs {
-                let v0 = v_base[2 * i];
-                let v1 = v_base[2 * i + 1];
-                self.v.push(S::from_base(v0) + r.mul_base(v1 - v0));
-            }
+            self.v = par::map_range(v_base.len() / 2, PAR_MIN_PAIRS, |i| {
+                let (v0, v1) = (v_base[2 * i], v_base[2 * i + 1]);
+                S::from_base(v0) + r.mul_base(v1 - v0)
+            });
             self.base = false;
         } else {
             fold_scalar_in_place(&mut self.v, r);

@@ -429,10 +429,16 @@ pub fn fold_coeffs_base<S: Scalar>(coeffs: &[S::Base], challenges: &[S]) -> Vec<
     cur
 }
 
-/// Fold a table by one variable (lowest bit) in place: `out[i] = (1 - r) v[2i] + r v[2i+1]`.
+/// Fold a table by one variable (lowest bit) in place: `out[i] = (1 - r) v[2i] + r v[2i+1]`. A
+/// table of at least `2 PAR_MIN_PAIRS` pairs is folded by the worker pool into a new buffer
+/// ([`fold_scalar_step`], the same entries), which replaces it.
 #[inline]
 pub fn fold_scalar_in_place<S: Scalar>(v: &mut Vec<S>, r: S) {
     let half = v.len() / 2;
+    if half >= 2 * PAR_MIN_PAIRS && par::threads() > 1 {
+        *v = fold_scalar_step(v, r);
+        return;
+    }
     for i in 0..half {
         let a = v[2 * i];
         let b = v[2 * i + 1];
@@ -468,16 +474,29 @@ pub fn eq_table<S: Scalar>(point: &[S]) -> Vec<S> {
     eq_table_scaled(point, S::ONE)
 }
 
-/// `scale * eq(point, ·)`, one multiplication per entry.
+/// `scale * eq(point, ·)`, one multiplication per entry. A layer of at least `PAR_MIN_PAIRS`
+/// pairs is split across the worker pool (each pair `(l, h)` is computed as on one thread), and
+/// the table is first touched by the workers.
 pub fn eq_table_scaled<S: Scalar>(point: &[S], scale: S) -> Vec<S> {
-    let mut t = vec![S::ZERO; 1usize << point.len()];
+    let mut t = par::fill_vec(1usize << point.len(), S::ZERO, 1 << 14, |_, _| {});
     t[0] = scale;
+    let split = |l: &mut S, h: &mut S, r: S| {
+        let prod = *l * r;
+        *h = prod;
+        *l -= prod;
+    };
     for (k, &r) in point.iter().enumerate() {
-        let (lo, hi) = t[..2usize << k].split_at_mut(1usize << k);
-        for (l, h) in lo.iter_mut().zip(hi.iter_mut()) {
-            let prod = *l * r;
-            *h = prod;
-            *l -= prod;
+        if (1usize << k) >= PAR_MIN_PAIRS {
+            par::for_each_block_pair_mut(&mut t[..2usize << k], 2usize << k, PAR_MIN_PAIRS, |_, lo, hi| {
+                for (l, h) in lo.iter_mut().zip(hi.iter_mut()) {
+                    split(l, h, r);
+                }
+            });
+        } else {
+            let (lo, hi) = t[..2usize << k].split_at_mut(1usize << k);
+            for (l, h) in lo.iter_mut().zip(hi.iter_mut()) {
+                split(l, h, r);
+            }
         }
     }
     t
