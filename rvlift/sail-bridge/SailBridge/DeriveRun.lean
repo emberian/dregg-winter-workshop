@@ -2,7 +2,7 @@ import SailBridge.Derive
 
 /-! # The derived table entries, compared with the hand table -/
 
-open Sail LeanRV64D.Functions RvLift.Isa
+open Sail LeanRV64D LeanRV64D.Functions RvLift.Isa
 
 namespace RvLift.SailBridge.Derived
 
@@ -113,6 +113,7 @@ derive_sem jal (rd : Reg) (imm : BitVec 21) :
 derive_sem jalr (rd rs1 : Reg) (imm : BitVec 12) :
   execute_JALR imm (.Regidx (rbits rs1)) (.Regidx (rbits rd))
   table sem (.jalr rd rs1 imm)
+set_option derive_sem.trace true in
 derive_sem beq (rs1 rs2 : Reg) (imm : BitVec 13) :
   execute_BTYPE imm (.Regidx (rbits rs2)) (.Regidx (rbits rs1)) .BEQ
   table sem (.branch .beq rs1 rs2 imm)
@@ -131,5 +132,7 @@ derive_sem bltu (rs1 rs2 : Reg) (imm : BitVec 13) :
 derive_sem bgeu (rs1 rs2 : Reg) (imm : BitVec 13) :
   execute_BTYPE imm (.Regidx (rbits rs2)) (.Regidx (rbits rs1)) .BGEU
   table sem (.branch .bgeu rs1 rs2 imm)
+
+derive_check_axioms
 
 end RvLift.SailBridge.Derived

@@ -12,11 +12,59 @@ specification state's registers. Sail's `execute` leaves the pc to its `step` (w
 of this statement.
 -/
 
-open Sail LeanRV64D.Functions RvLift.Isa
+open Sail LeanRV64D LeanRV64D.Functions RvLift.Isa
 
 namespace RvLift.SailBridge
 
-abbrev SState := PreSail.SequentialState RegisterType trivialChoiceSource
+/-- The model's state under lean-sail's sequential interpreter of the ArchSem effects
+(`Sail.ArchSem.interpretSailEffects`): registers, byte memory, cycle count, output. -/
+abbrev SState := Sail.ArchSem.SequentialState RegisterType
+
+/-- A Sail action, run by the sequential interpreter. The model's `SailM` is the free monad
+of ArchSem's instruction effects; every statement about a Sail run in this bridge is about
+its sequential interpretation. -/
+abbrev seq {α : Type} (m : SailM α) : EStateM (Sail.Error exception) SState α :=
+  Sail.ArchSem.interpretSailEffects m
+
+theorem seq_pure {α : Type} (a : α) : seq (Sail.ArchSem.FreeM.pure a : SailM α) = pure a := rfl
+
+/-- The interpreter is a monad morphism. -/
+theorem seq_freeBind {α β : Type} (x : SailM α) (f : α → SailM β) :
+    seq (Sail.ArchSem.FreeM.bind x f) = seq x >>= fun a => seq (f a) := by
+  induction x with
+  | pure a => exact (pure_bind _ _).symm
+  | impure op cont ih =>
+    simp only [seq, Sail.ArchSem.interpretSailEffects, Sail.ArchSem.FreeM.bind,
+      Sail.ArchSem.FreeM.liftM, bind_assoc] at ih ⊢
+    congr 1; funext r; exact ih r
+
+theorem seq_bind {α β : Type} (x : SailM α) (f : α → SailM β) :
+    seq (x >>= f) = seq x >>= fun a => seq (f a) := seq_freeBind x f
+
+theorem seq_ite {α : Type} (P : Prop) [Decidable P] (a b : SailM α) :
+    seq (if P then a else b) = if P then seq a else seq b := by
+  split <;> rfl
+
+theorem readReg_eq {σ : SState} {r : Register} {v : RegisterType r} (h : σ.regs.get? r = some v) :
+    seq (readReg r) σ = .ok v σ := by
+  simp [seq, Sail.ArchSem.interpretSailEffects, readReg, Sail.ArchSem.PreSail.readReg,
+    Sail.ArchSem.FreeM.liftM, Sail.ArchSem.interpretInstructionEffect, h, bind, EStateM.bind,
+    get, getThe, MonadStateOf.get, EStateM.get, pure, EStateM.pure]
+
+theorem writeReg_eq (σ : SState) (r : Register) (v : RegisterType r) :
+    seq (writeReg r v) σ = .ok () { σ with regs := σ.regs.insert r v } := by
+  simp [seq, Sail.ArchSem.interpretSailEffects, writeReg, Sail.ArchSem.PreSail.writeReg,
+    Sail.ArchSem.FreeM.liftM, Sail.ArchSem.interpretInstructionEffect, bind, EStateM.bind,
+    modify, modifyGet, MonadStateOf.modifyGet, EStateM.modifyGet, pure, EStateM.pure]
+
+/-- A register-write effect, interpreted: the register is updated and the continuation runs. -/
+theorem seq_impure_regWrite {α : Type} (r : Register) (v : RegisterType r) {k}
+    (σ : SState) :
+    seq (Sail.ArchSem.FreeM.impure (α := α) (.inl (.ok (.regWrite r none v))) k) σ =
+      seq (k ()) { σ with regs := σ.regs.insert r v } := by
+  simp [seq, Sail.ArchSem.interpretSailEffects, Sail.ArchSem.FreeM.liftM,
+    Sail.ArchSem.interpretInstructionEffect, bind, EStateM.bind, modify, modifyGet,
+    MonadStateOf.modifyGet, EStateM.modifyGet]
 
 /-- Sail's register for `x1 … x31` (`x0` has none: Sail reads it as zero). -/
 def xreg : Fin 32 → Register
@@ -73,7 +121,7 @@ theorem xreg_beq : ∀ j k : Fin 32, j ≠ 0 → k ≠ 0 → (xreg k == xreg j) 
   decide
 
 theorem rX_bits_eq (σ : SState) (s : State) (h : Agrees σ s) (r : Reg) :
-    rX_bits (regidx.Regidx (rbits r)) σ = EStateM.Result.ok (s.reg r) σ := by
+    seq (rX_bits (regidx.Regidx (rbits r))) σ = EStateM.Result.ok (s.reg r) σ := by
   match r with
   | ⟨0, _⟩ => rfl
   | ⟨1, _⟩ =>
@@ -81,248 +129,248 @@ theorem rX_bits_eq (σ : SState) (s : State) (h : Agrees σ s) (r : Reg) :
     simp only [getX, xreg, Option.map_eq_some_iff] at hk
     obtain ⟨v, hv, hc⟩ := hk
     have hc' : v = s.x 1 := hc
-    simp [rX_bits, rX, State.reg, rbits, BitVec.toNatInt, PreSail.readReg, hv, hc',
-      regval_from_reg, bind, EStateM.bind, get, getThe, MonadStateOf.get, EStateM.get, pure,
+    simp [rX_bits, rX, State.reg, rbits, BitVec.toNatInt, seq_bind, readReg_eq hv, hc',
+      regval_from_reg, bind, EStateM.bind, seq_freeBind, seq_pure, pure,
       EStateM.pure]
   | ⟨2, _⟩ =>
     have hk := h ⟨2, by decide⟩ (by decide)
     simp only [getX, xreg, Option.map_eq_some_iff] at hk
     obtain ⟨v, hv, hc⟩ := hk
     have hc' : v = s.x 2 := hc
-    simp [rX_bits, rX, State.reg, rbits, BitVec.toNatInt, PreSail.readReg, hv, hc',
-      regval_from_reg, bind, EStateM.bind, get, getThe, MonadStateOf.get, EStateM.get, pure,
+    simp [rX_bits, rX, State.reg, rbits, BitVec.toNatInt, seq_bind, readReg_eq hv, hc',
+      regval_from_reg, bind, EStateM.bind, seq_freeBind, seq_pure, pure,
       EStateM.pure]
   | ⟨3, _⟩ =>
     have hk := h ⟨3, by decide⟩ (by decide)
     simp only [getX, xreg, Option.map_eq_some_iff] at hk
     obtain ⟨v, hv, hc⟩ := hk
     have hc' : v = s.x 3 := hc
-    simp [rX_bits, rX, State.reg, rbits, BitVec.toNatInt, PreSail.readReg, hv, hc',
-      regval_from_reg, bind, EStateM.bind, get, getThe, MonadStateOf.get, EStateM.get, pure,
+    simp [rX_bits, rX, State.reg, rbits, BitVec.toNatInt, seq_bind, readReg_eq hv, hc',
+      regval_from_reg, bind, EStateM.bind, seq_freeBind, seq_pure, pure,
       EStateM.pure]
   | ⟨4, _⟩ =>
     have hk := h ⟨4, by decide⟩ (by decide)
     simp only [getX, xreg, Option.map_eq_some_iff] at hk
     obtain ⟨v, hv, hc⟩ := hk
     have hc' : v = s.x 4 := hc
-    simp [rX_bits, rX, State.reg, rbits, BitVec.toNatInt, PreSail.readReg, hv, hc',
-      regval_from_reg, bind, EStateM.bind, get, getThe, MonadStateOf.get, EStateM.get, pure,
+    simp [rX_bits, rX, State.reg, rbits, BitVec.toNatInt, seq_bind, readReg_eq hv, hc',
+      regval_from_reg, bind, EStateM.bind, seq_freeBind, seq_pure, pure,
       EStateM.pure]
   | ⟨5, _⟩ =>
     have hk := h ⟨5, by decide⟩ (by decide)
     simp only [getX, xreg, Option.map_eq_some_iff] at hk
     obtain ⟨v, hv, hc⟩ := hk
     have hc' : v = s.x 5 := hc
-    simp [rX_bits, rX, State.reg, rbits, BitVec.toNatInt, PreSail.readReg, hv, hc',
-      regval_from_reg, bind, EStateM.bind, get, getThe, MonadStateOf.get, EStateM.get, pure,
+    simp [rX_bits, rX, State.reg, rbits, BitVec.toNatInt, seq_bind, readReg_eq hv, hc',
+      regval_from_reg, bind, EStateM.bind, seq_freeBind, seq_pure, pure,
       EStateM.pure]
   | ⟨6, _⟩ =>
     have hk := h ⟨6, by decide⟩ (by decide)
     simp only [getX, xreg, Option.map_eq_some_iff] at hk
     obtain ⟨v, hv, hc⟩ := hk
     have hc' : v = s.x 6 := hc
-    simp [rX_bits, rX, State.reg, rbits, BitVec.toNatInt, PreSail.readReg, hv, hc',
-      regval_from_reg, bind, EStateM.bind, get, getThe, MonadStateOf.get, EStateM.get, pure,
+    simp [rX_bits, rX, State.reg, rbits, BitVec.toNatInt, seq_bind, readReg_eq hv, hc',
+      regval_from_reg, bind, EStateM.bind, seq_freeBind, seq_pure, pure,
       EStateM.pure]
   | ⟨7, _⟩ =>
     have hk := h ⟨7, by decide⟩ (by decide)
     simp only [getX, xreg, Option.map_eq_some_iff] at hk
     obtain ⟨v, hv, hc⟩ := hk
     have hc' : v = s.x 7 := hc
-    simp [rX_bits, rX, State.reg, rbits, BitVec.toNatInt, PreSail.readReg, hv, hc',
-      regval_from_reg, bind, EStateM.bind, get, getThe, MonadStateOf.get, EStateM.get, pure,
+    simp [rX_bits, rX, State.reg, rbits, BitVec.toNatInt, seq_bind, readReg_eq hv, hc',
+      regval_from_reg, bind, EStateM.bind, seq_freeBind, seq_pure, pure,
       EStateM.pure]
   | ⟨8, _⟩ =>
     have hk := h ⟨8, by decide⟩ (by decide)
     simp only [getX, xreg, Option.map_eq_some_iff] at hk
     obtain ⟨v, hv, hc⟩ := hk
     have hc' : v = s.x 8 := hc
-    simp [rX_bits, rX, State.reg, rbits, BitVec.toNatInt, PreSail.readReg, hv, hc',
-      regval_from_reg, bind, EStateM.bind, get, getThe, MonadStateOf.get, EStateM.get, pure,
+    simp [rX_bits, rX, State.reg, rbits, BitVec.toNatInt, seq_bind, readReg_eq hv, hc',
+      regval_from_reg, bind, EStateM.bind, seq_freeBind, seq_pure, pure,
       EStateM.pure]
   | ⟨9, _⟩ =>
     have hk := h ⟨9, by decide⟩ (by decide)
     simp only [getX, xreg, Option.map_eq_some_iff] at hk
     obtain ⟨v, hv, hc⟩ := hk
     have hc' : v = s.x 9 := hc
-    simp [rX_bits, rX, State.reg, rbits, BitVec.toNatInt, PreSail.readReg, hv, hc',
-      regval_from_reg, bind, EStateM.bind, get, getThe, MonadStateOf.get, EStateM.get, pure,
+    simp [rX_bits, rX, State.reg, rbits, BitVec.toNatInt, seq_bind, readReg_eq hv, hc',
+      regval_from_reg, bind, EStateM.bind, seq_freeBind, seq_pure, pure,
       EStateM.pure]
   | ⟨10, _⟩ =>
     have hk := h ⟨10, by decide⟩ (by decide)
     simp only [getX, xreg, Option.map_eq_some_iff] at hk
     obtain ⟨v, hv, hc⟩ := hk
     have hc' : v = s.x 10 := hc
-    simp [rX_bits, rX, State.reg, rbits, BitVec.toNatInt, PreSail.readReg, hv, hc',
-      regval_from_reg, bind, EStateM.bind, get, getThe, MonadStateOf.get, EStateM.get, pure,
+    simp [rX_bits, rX, State.reg, rbits, BitVec.toNatInt, seq_bind, readReg_eq hv, hc',
+      regval_from_reg, bind, EStateM.bind, seq_freeBind, seq_pure, pure,
       EStateM.pure]
   | ⟨11, _⟩ =>
     have hk := h ⟨11, by decide⟩ (by decide)
     simp only [getX, xreg, Option.map_eq_some_iff] at hk
     obtain ⟨v, hv, hc⟩ := hk
     have hc' : v = s.x 11 := hc
-    simp [rX_bits, rX, State.reg, rbits, BitVec.toNatInt, PreSail.readReg, hv, hc',
-      regval_from_reg, bind, EStateM.bind, get, getThe, MonadStateOf.get, EStateM.get, pure,
+    simp [rX_bits, rX, State.reg, rbits, BitVec.toNatInt, seq_bind, readReg_eq hv, hc',
+      regval_from_reg, bind, EStateM.bind, seq_freeBind, seq_pure, pure,
       EStateM.pure]
   | ⟨12, _⟩ =>
     have hk := h ⟨12, by decide⟩ (by decide)
     simp only [getX, xreg, Option.map_eq_some_iff] at hk
     obtain ⟨v, hv, hc⟩ := hk
     have hc' : v = s.x 12 := hc
-    simp [rX_bits, rX, State.reg, rbits, BitVec.toNatInt, PreSail.readReg, hv, hc',
-      regval_from_reg, bind, EStateM.bind, get, getThe, MonadStateOf.get, EStateM.get, pure,
+    simp [rX_bits, rX, State.reg, rbits, BitVec.toNatInt, seq_bind, readReg_eq hv, hc',
+      regval_from_reg, bind, EStateM.bind, seq_freeBind, seq_pure, pure,
       EStateM.pure]
   | ⟨13, _⟩ =>
     have hk := h ⟨13, by decide⟩ (by decide)
     simp only [getX, xreg, Option.map_eq_some_iff] at hk
     obtain ⟨v, hv, hc⟩ := hk
     have hc' : v = s.x 13 := hc
-    simp [rX_bits, rX, State.reg, rbits, BitVec.toNatInt, PreSail.readReg, hv, hc',
-      regval_from_reg, bind, EStateM.bind, get, getThe, MonadStateOf.get, EStateM.get, pure,
+    simp [rX_bits, rX, State.reg, rbits, BitVec.toNatInt, seq_bind, readReg_eq hv, hc',
+      regval_from_reg, bind, EStateM.bind, seq_freeBind, seq_pure, pure,
       EStateM.pure]
   | ⟨14, _⟩ =>
     have hk := h ⟨14, by decide⟩ (by decide)
     simp only [getX, xreg, Option.map_eq_some_iff] at hk
     obtain ⟨v, hv, hc⟩ := hk
     have hc' : v = s.x 14 := hc
-    simp [rX_bits, rX, State.reg, rbits, BitVec.toNatInt, PreSail.readReg, hv, hc',
-      regval_from_reg, bind, EStateM.bind, get, getThe, MonadStateOf.get, EStateM.get, pure,
+    simp [rX_bits, rX, State.reg, rbits, BitVec.toNatInt, seq_bind, readReg_eq hv, hc',
+      regval_from_reg, bind, EStateM.bind, seq_freeBind, seq_pure, pure,
       EStateM.pure]
   | ⟨15, _⟩ =>
     have hk := h ⟨15, by decide⟩ (by decide)
     simp only [getX, xreg, Option.map_eq_some_iff] at hk
     obtain ⟨v, hv, hc⟩ := hk
     have hc' : v = s.x 15 := hc
-    simp [rX_bits, rX, State.reg, rbits, BitVec.toNatInt, PreSail.readReg, hv, hc',
-      regval_from_reg, bind, EStateM.bind, get, getThe, MonadStateOf.get, EStateM.get, pure,
+    simp [rX_bits, rX, State.reg, rbits, BitVec.toNatInt, seq_bind, readReg_eq hv, hc',
+      regval_from_reg, bind, EStateM.bind, seq_freeBind, seq_pure, pure,
       EStateM.pure]
   | ⟨16, _⟩ =>
     have hk := h ⟨16, by decide⟩ (by decide)
     simp only [getX, xreg, Option.map_eq_some_iff] at hk
     obtain ⟨v, hv, hc⟩ := hk
     have hc' : v = s.x 16 := hc
-    simp [rX_bits, rX, State.reg, rbits, BitVec.toNatInt, PreSail.readReg, hv, hc',
-      regval_from_reg, bind, EStateM.bind, get, getThe, MonadStateOf.get, EStateM.get, pure,
+    simp [rX_bits, rX, State.reg, rbits, BitVec.toNatInt, seq_bind, readReg_eq hv, hc',
+      regval_from_reg, bind, EStateM.bind, seq_freeBind, seq_pure, pure,
       EStateM.pure]
   | ⟨17, _⟩ =>
     have hk := h ⟨17, by decide⟩ (by decide)
     simp only [getX, xreg, Option.map_eq_some_iff] at hk
     obtain ⟨v, hv, hc⟩ := hk
     have hc' : v = s.x 17 := hc
-    simp [rX_bits, rX, State.reg, rbits, BitVec.toNatInt, PreSail.readReg, hv, hc',
-      regval_from_reg, bind, EStateM.bind, get, getThe, MonadStateOf.get, EStateM.get, pure,
+    simp [rX_bits, rX, State.reg, rbits, BitVec.toNatInt, seq_bind, readReg_eq hv, hc',
+      regval_from_reg, bind, EStateM.bind, seq_freeBind, seq_pure, pure,
       EStateM.pure]
   | ⟨18, _⟩ =>
     have hk := h ⟨18, by decide⟩ (by decide)
     simp only [getX, xreg, Option.map_eq_some_iff] at hk
     obtain ⟨v, hv, hc⟩ := hk
     have hc' : v = s.x 18 := hc
-    simp [rX_bits, rX, State.reg, rbits, BitVec.toNatInt, PreSail.readReg, hv, hc',
-      regval_from_reg, bind, EStateM.bind, get, getThe, MonadStateOf.get, EStateM.get, pure,
+    simp [rX_bits, rX, State.reg, rbits, BitVec.toNatInt, seq_bind, readReg_eq hv, hc',
+      regval_from_reg, bind, EStateM.bind, seq_freeBind, seq_pure, pure,
       EStateM.pure]
   | ⟨19, _⟩ =>
     have hk := h ⟨19, by decide⟩ (by decide)
     simp only [getX, xreg, Option.map_eq_some_iff] at hk
     obtain ⟨v, hv, hc⟩ := hk
     have hc' : v = s.x 19 := hc
-    simp [rX_bits, rX, State.reg, rbits, BitVec.toNatInt, PreSail.readReg, hv, hc',
-      regval_from_reg, bind, EStateM.bind, get, getThe, MonadStateOf.get, EStateM.get, pure,
+    simp [rX_bits, rX, State.reg, rbits, BitVec.toNatInt, seq_bind, readReg_eq hv, hc',
+      regval_from_reg, bind, EStateM.bind, seq_freeBind, seq_pure, pure,
       EStateM.pure]
   | ⟨20, _⟩ =>
     have hk := h ⟨20, by decide⟩ (by decide)
     simp only [getX, xreg, Option.map_eq_some_iff] at hk
     obtain ⟨v, hv, hc⟩ := hk
     have hc' : v = s.x 20 := hc
-    simp [rX_bits, rX, State.reg, rbits, BitVec.toNatInt, PreSail.readReg, hv, hc',
-      regval_from_reg, bind, EStateM.bind, get, getThe, MonadStateOf.get, EStateM.get, pure,
+    simp [rX_bits, rX, State.reg, rbits, BitVec.toNatInt, seq_bind, readReg_eq hv, hc',
+      regval_from_reg, bind, EStateM.bind, seq_freeBind, seq_pure, pure,
       EStateM.pure]
   | ⟨21, _⟩ =>
     have hk := h ⟨21, by decide⟩ (by decide)
     simp only [getX, xreg, Option.map_eq_some_iff] at hk
     obtain ⟨v, hv, hc⟩ := hk
     have hc' : v = s.x 21 := hc
-    simp [rX_bits, rX, State.reg, rbits, BitVec.toNatInt, PreSail.readReg, hv, hc',
-      regval_from_reg, bind, EStateM.bind, get, getThe, MonadStateOf.get, EStateM.get, pure,
+    simp [rX_bits, rX, State.reg, rbits, BitVec.toNatInt, seq_bind, readReg_eq hv, hc',
+      regval_from_reg, bind, EStateM.bind, seq_freeBind, seq_pure, pure,
       EStateM.pure]
   | ⟨22, _⟩ =>
     have hk := h ⟨22, by decide⟩ (by decide)
     simp only [getX, xreg, Option.map_eq_some_iff] at hk
     obtain ⟨v, hv, hc⟩ := hk
     have hc' : v = s.x 22 := hc
-    simp [rX_bits, rX, State.reg, rbits, BitVec.toNatInt, PreSail.readReg, hv, hc',
-      regval_from_reg, bind, EStateM.bind, get, getThe, MonadStateOf.get, EStateM.get, pure,
+    simp [rX_bits, rX, State.reg, rbits, BitVec.toNatInt, seq_bind, readReg_eq hv, hc',
+      regval_from_reg, bind, EStateM.bind, seq_freeBind, seq_pure, pure,
       EStateM.pure]
   | ⟨23, _⟩ =>
     have hk := h ⟨23, by decide⟩ (by decide)
     simp only [getX, xreg, Option.map_eq_some_iff] at hk
     obtain ⟨v, hv, hc⟩ := hk
     have hc' : v = s.x 23 := hc
-    simp [rX_bits, rX, State.reg, rbits, BitVec.toNatInt, PreSail.readReg, hv, hc',
-      regval_from_reg, bind, EStateM.bind, get, getThe, MonadStateOf.get, EStateM.get, pure,
+    simp [rX_bits, rX, State.reg, rbits, BitVec.toNatInt, seq_bind, readReg_eq hv, hc',
+      regval_from_reg, bind, EStateM.bind, seq_freeBind, seq_pure, pure,
       EStateM.pure]
   | ⟨24, _⟩ =>
     have hk := h ⟨24, by decide⟩ (by decide)
     simp only [getX, xreg, Option.map_eq_some_iff] at hk
     obtain ⟨v, hv, hc⟩ := hk
     have hc' : v = s.x 24 := hc
-    simp [rX_bits, rX, State.reg, rbits, BitVec.toNatInt, PreSail.readReg, hv, hc',
-      regval_from_reg, bind, EStateM.bind, get, getThe, MonadStateOf.get, EStateM.get, pure,
+    simp [rX_bits, rX, State.reg, rbits, BitVec.toNatInt, seq_bind, readReg_eq hv, hc',
+      regval_from_reg, bind, EStateM.bind, seq_freeBind, seq_pure, pure,
       EStateM.pure]
   | ⟨25, _⟩ =>
     have hk := h ⟨25, by decide⟩ (by decide)
     simp only [getX, xreg, Option.map_eq_some_iff] at hk
     obtain ⟨v, hv, hc⟩ := hk
     have hc' : v = s.x 25 := hc
-    simp [rX_bits, rX, State.reg, rbits, BitVec.toNatInt, PreSail.readReg, hv, hc',
-      regval_from_reg, bind, EStateM.bind, get, getThe, MonadStateOf.get, EStateM.get, pure,
+    simp [rX_bits, rX, State.reg, rbits, BitVec.toNatInt, seq_bind, readReg_eq hv, hc',
+      regval_from_reg, bind, EStateM.bind, seq_freeBind, seq_pure, pure,
       EStateM.pure]
   | ⟨26, _⟩ =>
     have hk := h ⟨26, by decide⟩ (by decide)
     simp only [getX, xreg, Option.map_eq_some_iff] at hk
     obtain ⟨v, hv, hc⟩ := hk
     have hc' : v = s.x 26 := hc
-    simp [rX_bits, rX, State.reg, rbits, BitVec.toNatInt, PreSail.readReg, hv, hc',
-      regval_from_reg, bind, EStateM.bind, get, getThe, MonadStateOf.get, EStateM.get, pure,
+    simp [rX_bits, rX, State.reg, rbits, BitVec.toNatInt, seq_bind, readReg_eq hv, hc',
+      regval_from_reg, bind, EStateM.bind, seq_freeBind, seq_pure, pure,
       EStateM.pure]
   | ⟨27, _⟩ =>
     have hk := h ⟨27, by decide⟩ (by decide)
     simp only [getX, xreg, Option.map_eq_some_iff] at hk
     obtain ⟨v, hv, hc⟩ := hk
     have hc' : v = s.x 27 := hc
-    simp [rX_bits, rX, State.reg, rbits, BitVec.toNatInt, PreSail.readReg, hv, hc',
-      regval_from_reg, bind, EStateM.bind, get, getThe, MonadStateOf.get, EStateM.get, pure,
+    simp [rX_bits, rX, State.reg, rbits, BitVec.toNatInt, seq_bind, readReg_eq hv, hc',
+      regval_from_reg, bind, EStateM.bind, seq_freeBind, seq_pure, pure,
       EStateM.pure]
   | ⟨28, _⟩ =>
     have hk := h ⟨28, by decide⟩ (by decide)
     simp only [getX, xreg, Option.map_eq_some_iff] at hk
     obtain ⟨v, hv, hc⟩ := hk
     have hc' : v = s.x 28 := hc
-    simp [rX_bits, rX, State.reg, rbits, BitVec.toNatInt, PreSail.readReg, hv, hc',
-      regval_from_reg, bind, EStateM.bind, get, getThe, MonadStateOf.get, EStateM.get, pure,
+    simp [rX_bits, rX, State.reg, rbits, BitVec.toNatInt, seq_bind, readReg_eq hv, hc',
+      regval_from_reg, bind, EStateM.bind, seq_freeBind, seq_pure, pure,
       EStateM.pure]
   | ⟨29, _⟩ =>
     have hk := h ⟨29, by decide⟩ (by decide)
     simp only [getX, xreg, Option.map_eq_some_iff] at hk
     obtain ⟨v, hv, hc⟩ := hk
     have hc' : v = s.x 29 := hc
-    simp [rX_bits, rX, State.reg, rbits, BitVec.toNatInt, PreSail.readReg, hv, hc',
-      regval_from_reg, bind, EStateM.bind, get, getThe, MonadStateOf.get, EStateM.get, pure,
+    simp [rX_bits, rX, State.reg, rbits, BitVec.toNatInt, seq_bind, readReg_eq hv, hc',
+      regval_from_reg, bind, EStateM.bind, seq_freeBind, seq_pure, pure,
       EStateM.pure]
   | ⟨30, _⟩ =>
     have hk := h ⟨30, by decide⟩ (by decide)
     simp only [getX, xreg, Option.map_eq_some_iff] at hk
     obtain ⟨v, hv, hc⟩ := hk
     have hc' : v = s.x 30 := hc
-    simp [rX_bits, rX, State.reg, rbits, BitVec.toNatInt, PreSail.readReg, hv, hc',
-      regval_from_reg, bind, EStateM.bind, get, getThe, MonadStateOf.get, EStateM.get, pure,
+    simp [rX_bits, rX, State.reg, rbits, BitVec.toNatInt, seq_bind, readReg_eq hv, hc',
+      regval_from_reg, bind, EStateM.bind, seq_freeBind, seq_pure, pure,
       EStateM.pure]
   | ⟨31, _⟩ =>
     have hk := h ⟨31, by decide⟩ (by decide)
     simp only [getX, xreg, Option.map_eq_some_iff] at hk
     obtain ⟨v, hv, hc⟩ := hk
     have hc' : v = s.x 31 := hc
-    simp [rX_bits, rX, State.reg, rbits, BitVec.toNatInt, PreSail.readReg, hv, hc',
-      regval_from_reg, bind, EStateM.bind, get, getThe, MonadStateOf.get, EStateM.get, pure,
+    simp [rX_bits, rX, State.reg, rbits, BitVec.toNatInt, seq_bind, readReg_eq hv, hc',
+      regval_from_reg, bind, EStateM.bind, seq_freeBind, seq_pure, pure,
       EStateM.pure]
   | ⟨_ + 32, h⟩ => exact absurd h (by omega)
 
@@ -331,164 +379,133 @@ def setX (σ : SState) (r : Reg) (v : BitVec 64) : SState :=
   if r = 0 then σ else { σ with regs := σ.regs.insert (xreg r) (cast (xreg_type r).symm v) }
 
 theorem wX_bits_eq (σ : SState) (r : Reg) (v : BitVec 64) :
-    wX_bits (regidx.Regidx (rbits r)) v σ = EStateM.Result.ok () (setX σ r v) := by
+    seq (wX_bits (regidx.Regidx (rbits r)) v) σ = EStateM.Result.ok () (setX σ r v) := by
   match r with
   | ⟨0, _⟩ => rfl
   | ⟨1, _⟩ =>
-    simp [wX_bits, wX, setX, xreg, rbits, BitVec.toNatInt, PreSail.writeReg, regval_into_reg,
-      xreg_write_callback, reg_name_forwards, encdec_reg_forwards_matches, get_config_use_abi_names,
-      xreg_full_write_callback, LeanRV64D.Functions.not, modify, modifyGet, MonadStateOf.modifyGet,
-      EStateM.modifyGet, bind, EStateM.bind, pure, EStateM.pure]
+    simp [wX_bits, wX, setX, xreg, rbits, BitVec.toNatInt, seq_bind, seq_freeBind, seq_pure, seq_ite, writeReg_eq, regval_into_reg,
+      xreg_write_callback,
+      EStateM.modifyGet, bind, EStateM.bind, pure, EStateM.pure] <;> rfl
   | ⟨2, _⟩ =>
-    simp [wX_bits, wX, setX, xreg, rbits, BitVec.toNatInt, PreSail.writeReg, regval_into_reg,
-      xreg_write_callback, reg_name_forwards, encdec_reg_forwards_matches, get_config_use_abi_names,
-      xreg_full_write_callback, LeanRV64D.Functions.not, modify, modifyGet, MonadStateOf.modifyGet,
-      EStateM.modifyGet, bind, EStateM.bind, pure, EStateM.pure]
+    simp [wX_bits, wX, setX, xreg, rbits, BitVec.toNatInt, seq_bind, seq_freeBind, seq_pure, seq_ite, writeReg_eq, regval_into_reg,
+      xreg_write_callback,
+      EStateM.modifyGet, bind, EStateM.bind, pure, EStateM.pure] <;> rfl
   | ⟨3, _⟩ =>
-    simp [wX_bits, wX, setX, xreg, rbits, BitVec.toNatInt, PreSail.writeReg, regval_into_reg,
-      xreg_write_callback, reg_name_forwards, encdec_reg_forwards_matches, get_config_use_abi_names,
-      xreg_full_write_callback, LeanRV64D.Functions.not, modify, modifyGet, MonadStateOf.modifyGet,
-      EStateM.modifyGet, bind, EStateM.bind, pure, EStateM.pure]
+    simp [wX_bits, wX, setX, xreg, rbits, BitVec.toNatInt, seq_bind, seq_freeBind, seq_pure, seq_ite, writeReg_eq, regval_into_reg,
+      xreg_write_callback,
+      EStateM.modifyGet, bind, EStateM.bind, pure, EStateM.pure] <;> rfl
   | ⟨4, _⟩ =>
-    simp [wX_bits, wX, setX, xreg, rbits, BitVec.toNatInt, PreSail.writeReg, regval_into_reg,
-      xreg_write_callback, reg_name_forwards, encdec_reg_forwards_matches, get_config_use_abi_names,
-      xreg_full_write_callback, LeanRV64D.Functions.not, modify, modifyGet, MonadStateOf.modifyGet,
-      EStateM.modifyGet, bind, EStateM.bind, pure, EStateM.pure]
+    simp [wX_bits, wX, setX, xreg, rbits, BitVec.toNatInt, seq_bind, seq_freeBind, seq_pure, seq_ite, writeReg_eq, regval_into_reg,
+      xreg_write_callback,
+      EStateM.modifyGet, bind, EStateM.bind, pure, EStateM.pure] <;> rfl
   | ⟨5, _⟩ =>
-    simp [wX_bits, wX, setX, xreg, rbits, BitVec.toNatInt, PreSail.writeReg, regval_into_reg,
-      xreg_write_callback, reg_name_forwards, encdec_reg_forwards_matches, get_config_use_abi_names,
-      xreg_full_write_callback, LeanRV64D.Functions.not, modify, modifyGet, MonadStateOf.modifyGet,
-      EStateM.modifyGet, bind, EStateM.bind, pure, EStateM.pure]
+    simp [wX_bits, wX, setX, xreg, rbits, BitVec.toNatInt, seq_bind, seq_freeBind, seq_pure, seq_ite, writeReg_eq, regval_into_reg,
+      xreg_write_callback,
+      EStateM.modifyGet, bind, EStateM.bind, pure, EStateM.pure] <;> rfl
   | ⟨6, _⟩ =>
-    simp [wX_bits, wX, setX, xreg, rbits, BitVec.toNatInt, PreSail.writeReg, regval_into_reg,
-      xreg_write_callback, reg_name_forwards, encdec_reg_forwards_matches, get_config_use_abi_names,
-      xreg_full_write_callback, LeanRV64D.Functions.not, modify, modifyGet, MonadStateOf.modifyGet,
-      EStateM.modifyGet, bind, EStateM.bind, pure, EStateM.pure]
+    simp [wX_bits, wX, setX, xreg, rbits, BitVec.toNatInt, seq_bind, seq_freeBind, seq_pure, seq_ite, writeReg_eq, regval_into_reg,
+      xreg_write_callback,
+      EStateM.modifyGet, bind, EStateM.bind, pure, EStateM.pure] <;> rfl
   | ⟨7, _⟩ =>
-    simp [wX_bits, wX, setX, xreg, rbits, BitVec.toNatInt, PreSail.writeReg, regval_into_reg,
-      xreg_write_callback, reg_name_forwards, encdec_reg_forwards_matches, get_config_use_abi_names,
-      xreg_full_write_callback, LeanRV64D.Functions.not, modify, modifyGet, MonadStateOf.modifyGet,
-      EStateM.modifyGet, bind, EStateM.bind, pure, EStateM.pure]
+    simp [wX_bits, wX, setX, xreg, rbits, BitVec.toNatInt, seq_bind, seq_freeBind, seq_pure, seq_ite, writeReg_eq, regval_into_reg,
+      xreg_write_callback,
+      EStateM.modifyGet, bind, EStateM.bind, pure, EStateM.pure] <;> rfl
   | ⟨8, _⟩ =>
-    simp [wX_bits, wX, setX, xreg, rbits, BitVec.toNatInt, PreSail.writeReg, regval_into_reg,
-      xreg_write_callback, reg_name_forwards, encdec_reg_forwards_matches, get_config_use_abi_names,
-      xreg_full_write_callback, LeanRV64D.Functions.not, modify, modifyGet, MonadStateOf.modifyGet,
-      EStateM.modifyGet, bind, EStateM.bind, pure, EStateM.pure]
+    simp [wX_bits, wX, setX, xreg, rbits, BitVec.toNatInt, seq_bind, seq_freeBind, seq_pure, seq_ite, writeReg_eq, regval_into_reg,
+      xreg_write_callback,
+      EStateM.modifyGet, bind, EStateM.bind, pure, EStateM.pure] <;> rfl
   | ⟨9, _⟩ =>
-    simp [wX_bits, wX, setX, xreg, rbits, BitVec.toNatInt, PreSail.writeReg, regval_into_reg,
-      xreg_write_callback, reg_name_forwards, encdec_reg_forwards_matches, get_config_use_abi_names,
-      xreg_full_write_callback, LeanRV64D.Functions.not, modify, modifyGet, MonadStateOf.modifyGet,
-      EStateM.modifyGet, bind, EStateM.bind, pure, EStateM.pure]
+    simp [wX_bits, wX, setX, xreg, rbits, BitVec.toNatInt, seq_bind, seq_freeBind, seq_pure, seq_ite, writeReg_eq, regval_into_reg,
+      xreg_write_callback,
+      EStateM.modifyGet, bind, EStateM.bind, pure, EStateM.pure] <;> rfl
   | ⟨10, _⟩ =>
-    simp [wX_bits, wX, setX, xreg, rbits, BitVec.toNatInt, PreSail.writeReg, regval_into_reg,
-      xreg_write_callback, reg_name_forwards, encdec_reg_forwards_matches, get_config_use_abi_names,
-      xreg_full_write_callback, LeanRV64D.Functions.not, modify, modifyGet, MonadStateOf.modifyGet,
-      EStateM.modifyGet, bind, EStateM.bind, pure, EStateM.pure]
+    simp [wX_bits, wX, setX, xreg, rbits, BitVec.toNatInt, seq_bind, seq_freeBind, seq_pure, seq_ite, writeReg_eq, regval_into_reg,
+      xreg_write_callback,
+      EStateM.modifyGet, bind, EStateM.bind, pure, EStateM.pure] <;> rfl
   | ⟨11, _⟩ =>
-    simp [wX_bits, wX, setX, xreg, rbits, BitVec.toNatInt, PreSail.writeReg, regval_into_reg,
-      xreg_write_callback, reg_name_forwards, encdec_reg_forwards_matches, get_config_use_abi_names,
-      xreg_full_write_callback, LeanRV64D.Functions.not, modify, modifyGet, MonadStateOf.modifyGet,
-      EStateM.modifyGet, bind, EStateM.bind, pure, EStateM.pure]
+    simp [wX_bits, wX, setX, xreg, rbits, BitVec.toNatInt, seq_bind, seq_freeBind, seq_pure, seq_ite, writeReg_eq, regval_into_reg,
+      xreg_write_callback,
+      EStateM.modifyGet, bind, EStateM.bind, pure, EStateM.pure] <;> rfl
   | ⟨12, _⟩ =>
-    simp [wX_bits, wX, setX, xreg, rbits, BitVec.toNatInt, PreSail.writeReg, regval_into_reg,
-      xreg_write_callback, reg_name_forwards, encdec_reg_forwards_matches, get_config_use_abi_names,
-      xreg_full_write_callback, LeanRV64D.Functions.not, modify, modifyGet, MonadStateOf.modifyGet,
-      EStateM.modifyGet, bind, EStateM.bind, pure, EStateM.pure]
+    simp [wX_bits, wX, setX, xreg, rbits, BitVec.toNatInt, seq_bind, seq_freeBind, seq_pure, seq_ite, writeReg_eq, regval_into_reg,
+      xreg_write_callback,
+      EStateM.modifyGet, bind, EStateM.bind, pure, EStateM.pure] <;> rfl
   | ⟨13, _⟩ =>
-    simp [wX_bits, wX, setX, xreg, rbits, BitVec.toNatInt, PreSail.writeReg, regval_into_reg,
-      xreg_write_callback, reg_name_forwards, encdec_reg_forwards_matches, get_config_use_abi_names,
-      xreg_full_write_callback, LeanRV64D.Functions.not, modify, modifyGet, MonadStateOf.modifyGet,
-      EStateM.modifyGet, bind, EStateM.bind, pure, EStateM.pure]
+    simp [wX_bits, wX, setX, xreg, rbits, BitVec.toNatInt, seq_bind, seq_freeBind, seq_pure, seq_ite, writeReg_eq, regval_into_reg,
+      xreg_write_callback,
+      EStateM.modifyGet, bind, EStateM.bind, pure, EStateM.pure] <;> rfl
   | ⟨14, _⟩ =>
-    simp [wX_bits, wX, setX, xreg, rbits, BitVec.toNatInt, PreSail.writeReg, regval_into_reg,
-      xreg_write_callback, reg_name_forwards, encdec_reg_forwards_matches, get_config_use_abi_names,
-      xreg_full_write_callback, LeanRV64D.Functions.not, modify, modifyGet, MonadStateOf.modifyGet,
-      EStateM.modifyGet, bind, EStateM.bind, pure, EStateM.pure]
+    simp [wX_bits, wX, setX, xreg, rbits, BitVec.toNatInt, seq_bind, seq_freeBind, seq_pure, seq_ite, writeReg_eq, regval_into_reg,
+      xreg_write_callback,
+      EStateM.modifyGet, bind, EStateM.bind, pure, EStateM.pure] <;> rfl
   | ⟨15, _⟩ =>
-    simp [wX_bits, wX, setX, xreg, rbits, BitVec.toNatInt, PreSail.writeReg, regval_into_reg,
-      xreg_write_callback, reg_name_forwards, encdec_reg_forwards_matches, get_config_use_abi_names,
-      xreg_full_write_callback, LeanRV64D.Functions.not, modify, modifyGet, MonadStateOf.modifyGet,
-      EStateM.modifyGet, bind, EStateM.bind, pure, EStateM.pure]
+    simp [wX_bits, wX, setX, xreg, rbits, BitVec.toNatInt, seq_bind, seq_freeBind, seq_pure, seq_ite, writeReg_eq, regval_into_reg,
+      xreg_write_callback,
+      EStateM.modifyGet, bind, EStateM.bind, pure, EStateM.pure] <;> rfl
   | ⟨16, _⟩ =>
-    simp [wX_bits, wX, setX, xreg, rbits, BitVec.toNatInt, PreSail.writeReg, regval_into_reg,
-      xreg_write_callback, reg_name_forwards, encdec_reg_forwards_matches, get_config_use_abi_names,
-      xreg_full_write_callback, LeanRV64D.Functions.not, modify, modifyGet, MonadStateOf.modifyGet,
-      EStateM.modifyGet, bind, EStateM.bind, pure, EStateM.pure]
+    simp [wX_bits, wX, setX, xreg, rbits, BitVec.toNatInt, seq_bind, seq_freeBind, seq_pure, seq_ite, writeReg_eq, regval_into_reg,
+      xreg_write_callback,
+      EStateM.modifyGet, bind, EStateM.bind, pure, EStateM.pure] <;> rfl
   | ⟨17, _⟩ =>
-    simp [wX_bits, wX, setX, xreg, rbits, BitVec.toNatInt, PreSail.writeReg, regval_into_reg,
-      xreg_write_callback, reg_name_forwards, encdec_reg_forwards_matches, get_config_use_abi_names,
-      xreg_full_write_callback, LeanRV64D.Functions.not, modify, modifyGet, MonadStateOf.modifyGet,
-      EStateM.modifyGet, bind, EStateM.bind, pure, EStateM.pure]
+    simp [wX_bits, wX, setX, xreg, rbits, BitVec.toNatInt, seq_bind, seq_freeBind, seq_pure, seq_ite, writeReg_eq, regval_into_reg,
+      xreg_write_callback,
+      EStateM.modifyGet, bind, EStateM.bind, pure, EStateM.pure] <;> rfl
   | ⟨18, _⟩ =>
-    simp [wX_bits, wX, setX, xreg, rbits, BitVec.toNatInt, PreSail.writeReg, regval_into_reg,
-      xreg_write_callback, reg_name_forwards, encdec_reg_forwards_matches, get_config_use_abi_names,
-      xreg_full_write_callback, LeanRV64D.Functions.not, modify, modifyGet, MonadStateOf.modifyGet,
-      EStateM.modifyGet, bind, EStateM.bind, pure, EStateM.pure]
+    simp [wX_bits, wX, setX, xreg, rbits, BitVec.toNatInt, seq_bind, seq_freeBind, seq_pure, seq_ite, writeReg_eq, regval_into_reg,
+      xreg_write_callback,
+      EStateM.modifyGet, bind, EStateM.bind, pure, EStateM.pure] <;> rfl
   | ⟨19, _⟩ =>
-    simp [wX_bits, wX, setX, xreg, rbits, BitVec.toNatInt, PreSail.writeReg, regval_into_reg,
-      xreg_write_callback, reg_name_forwards, encdec_reg_forwards_matches, get_config_use_abi_names,
-      xreg_full_write_callback, LeanRV64D.Functions.not, modify, modifyGet, MonadStateOf.modifyGet,
-      EStateM.modifyGet, bind, EStateM.bind, pure, EStateM.pure]
+    simp [wX_bits, wX, setX, xreg, rbits, BitVec.toNatInt, seq_bind, seq_freeBind, seq_pure, seq_ite, writeReg_eq, regval_into_reg,
+      xreg_write_callback,
+      EStateM.modifyGet, bind, EStateM.bind, pure, EStateM.pure] <;> rfl
   | ⟨20, _⟩ =>
-    simp [wX_bits, wX, setX, xreg, rbits, BitVec.toNatInt, PreSail.writeReg, regval_into_reg,
-      xreg_write_callback, reg_name_forwards, encdec_reg_forwards_matches, get_config_use_abi_names,
-      xreg_full_write_callback, LeanRV64D.Functions.not, modify, modifyGet, MonadStateOf.modifyGet,
-      EStateM.modifyGet, bind, EStateM.bind, pure, EStateM.pure]
+    simp [wX_bits, wX, setX, xreg, rbits, BitVec.toNatInt, seq_bind, seq_freeBind, seq_pure, seq_ite, writeReg_eq, regval_into_reg,
+      xreg_write_callback,
+      EStateM.modifyGet, bind, EStateM.bind, pure, EStateM.pure] <;> rfl
   | ⟨21, _⟩ =>
-    simp [wX_bits, wX, setX, xreg, rbits, BitVec.toNatInt, PreSail.writeReg, regval_into_reg,
-      xreg_write_callback, reg_name_forwards, encdec_reg_forwards_matches, get_config_use_abi_names,
-      xreg_full_write_callback, LeanRV64D.Functions.not, modify, modifyGet, MonadStateOf.modifyGet,
-      EStateM.modifyGet, bind, EStateM.bind, pure, EStateM.pure]
+    simp [wX_bits, wX, setX, xreg, rbits, BitVec.toNatInt, seq_bind, seq_freeBind, seq_pure, seq_ite, writeReg_eq, regval_into_reg,
+      xreg_write_callback,
+      EStateM.modifyGet, bind, EStateM.bind, pure, EStateM.pure] <;> rfl
   | ⟨22, _⟩ =>
-    simp [wX_bits, wX, setX, xreg, rbits, BitVec.toNatInt, PreSail.writeReg, regval_into_reg,
-      xreg_write_callback, reg_name_forwards, encdec_reg_forwards_matches, get_config_use_abi_names,
-      xreg_full_write_callback, LeanRV64D.Functions.not, modify, modifyGet, MonadStateOf.modifyGet,
-      EStateM.modifyGet, bind, EStateM.bind, pure, EStateM.pure]
+    simp [wX_bits, wX, setX, xreg, rbits, BitVec.toNatInt, seq_bind, seq_freeBind, seq_pure, seq_ite, writeReg_eq, regval_into_reg,
+      xreg_write_callback,
+      EStateM.modifyGet, bind, EStateM.bind, pure, EStateM.pure] <;> rfl
   | ⟨23, _⟩ =>
-    simp [wX_bits, wX, setX, xreg, rbits, BitVec.toNatInt, PreSail.writeReg, regval_into_reg,
-      xreg_write_callback, reg_name_forwards, encdec_reg_forwards_matches, get_config_use_abi_names,
-      xreg_full_write_callback, LeanRV64D.Functions.not, modify, modifyGet, MonadStateOf.modifyGet,
-      EStateM.modifyGet, bind, EStateM.bind, pure, EStateM.pure]
+    simp [wX_bits, wX, setX, xreg, rbits, BitVec.toNatInt, seq_bind, seq_freeBind, seq_pure, seq_ite, writeReg_eq, regval_into_reg,
+      xreg_write_callback,
+      EStateM.modifyGet, bind, EStateM.bind, pure, EStateM.pure] <;> rfl
   | ⟨24, _⟩ =>
-    simp [wX_bits, wX, setX, xreg, rbits, BitVec.toNatInt, PreSail.writeReg, regval_into_reg,
-      xreg_write_callback, reg_name_forwards, encdec_reg_forwards_matches, get_config_use_abi_names,
-      xreg_full_write_callback, LeanRV64D.Functions.not, modify, modifyGet, MonadStateOf.modifyGet,
-      EStateM.modifyGet, bind, EStateM.bind, pure, EStateM.pure]
+    simp [wX_bits, wX, setX, xreg, rbits, BitVec.toNatInt, seq_bind, seq_freeBind, seq_pure, seq_ite, writeReg_eq, regval_into_reg,
+      xreg_write_callback,
+      EStateM.modifyGet, bind, EStateM.bind, pure, EStateM.pure] <;> rfl
   | ⟨25, _⟩ =>
-    simp [wX_bits, wX, setX, xreg, rbits, BitVec.toNatInt, PreSail.writeReg, regval_into_reg,
-      xreg_write_callback, reg_name_forwards, encdec_reg_forwards_matches, get_config_use_abi_names,
-      xreg_full_write_callback, LeanRV64D.Functions.not, modify, modifyGet, MonadStateOf.modifyGet,
-      EStateM.modifyGet, bind, EStateM.bind, pure, EStateM.pure]
+    simp [wX_bits, wX, setX, xreg, rbits, BitVec.toNatInt, seq_bind, seq_freeBind, seq_pure, seq_ite, writeReg_eq, regval_into_reg,
+      xreg_write_callback,
+      EStateM.modifyGet, bind, EStateM.bind, pure, EStateM.pure] <;> rfl
   | ⟨26, _⟩ =>
-    simp [wX_bits, wX, setX, xreg, rbits, BitVec.toNatInt, PreSail.writeReg, regval_into_reg,
-      xreg_write_callback, reg_name_forwards, encdec_reg_forwards_matches, get_config_use_abi_names,
-      xreg_full_write_callback, LeanRV64D.Functions.not, modify, modifyGet, MonadStateOf.modifyGet,
-      EStateM.modifyGet, bind, EStateM.bind, pure, EStateM.pure]
+    simp [wX_bits, wX, setX, xreg, rbits, BitVec.toNatInt, seq_bind, seq_freeBind, seq_pure, seq_ite, writeReg_eq, regval_into_reg,
+      xreg_write_callback,
+      EStateM.modifyGet, bind, EStateM.bind, pure, EStateM.pure] <;> rfl
   | ⟨27, _⟩ =>
-    simp [wX_bits, wX, setX, xreg, rbits, BitVec.toNatInt, PreSail.writeReg, regval_into_reg,
-      xreg_write_callback, reg_name_forwards, encdec_reg_forwards_matches, get_config_use_abi_names,
-      xreg_full_write_callback, LeanRV64D.Functions.not, modify, modifyGet, MonadStateOf.modifyGet,
-      EStateM.modifyGet, bind, EStateM.bind, pure, EStateM.pure]
+    simp [wX_bits, wX, setX, xreg, rbits, BitVec.toNatInt, seq_bind, seq_freeBind, seq_pure, seq_ite, writeReg_eq, regval_into_reg,
+      xreg_write_callback,
+      EStateM.modifyGet, bind, EStateM.bind, pure, EStateM.pure] <;> rfl
   | ⟨28, _⟩ =>
-    simp [wX_bits, wX, setX, xreg, rbits, BitVec.toNatInt, PreSail.writeReg, regval_into_reg,
-      xreg_write_callback, reg_name_forwards, encdec_reg_forwards_matches, get_config_use_abi_names,
-      xreg_full_write_callback, LeanRV64D.Functions.not, modify, modifyGet, MonadStateOf.modifyGet,
-      EStateM.modifyGet, bind, EStateM.bind, pure, EStateM.pure]
+    simp [wX_bits, wX, setX, xreg, rbits, BitVec.toNatInt, seq_bind, seq_freeBind, seq_pure, seq_ite, writeReg_eq, regval_into_reg,
+      xreg_write_callback,
+      EStateM.modifyGet, bind, EStateM.bind, pure, EStateM.pure] <;> rfl
   | ⟨29, _⟩ =>
-    simp [wX_bits, wX, setX, xreg, rbits, BitVec.toNatInt, PreSail.writeReg, regval_into_reg,
-      xreg_write_callback, reg_name_forwards, encdec_reg_forwards_matches, get_config_use_abi_names,
-      xreg_full_write_callback, LeanRV64D.Functions.not, modify, modifyGet, MonadStateOf.modifyGet,
-      EStateM.modifyGet, bind, EStateM.bind, pure, EStateM.pure]
+    simp [wX_bits, wX, setX, xreg, rbits, BitVec.toNatInt, seq_bind, seq_freeBind, seq_pure, seq_ite, writeReg_eq, regval_into_reg,
+      xreg_write_callback,
+      EStateM.modifyGet, bind, EStateM.bind, pure, EStateM.pure] <;> rfl
   | ⟨30, _⟩ =>
-    simp [wX_bits, wX, setX, xreg, rbits, BitVec.toNatInt, PreSail.writeReg, regval_into_reg,
-      xreg_write_callback, reg_name_forwards, encdec_reg_forwards_matches, get_config_use_abi_names,
-      xreg_full_write_callback, LeanRV64D.Functions.not, modify, modifyGet, MonadStateOf.modifyGet,
-      EStateM.modifyGet, bind, EStateM.bind, pure, EStateM.pure]
+    simp [wX_bits, wX, setX, xreg, rbits, BitVec.toNatInt, seq_bind, seq_freeBind, seq_pure, seq_ite, writeReg_eq, regval_into_reg,
+      xreg_write_callback,
+      EStateM.modifyGet, bind, EStateM.bind, pure, EStateM.pure] <;> rfl
   | ⟨31, _⟩ =>
-    simp [wX_bits, wX, setX, xreg, rbits, BitVec.toNatInt, PreSail.writeReg, regval_into_reg,
-      xreg_write_callback, reg_name_forwards, encdec_reg_forwards_matches, get_config_use_abi_names,
-      xreg_full_write_callback, LeanRV64D.Functions.not, modify, modifyGet, MonadStateOf.modifyGet,
-      EStateM.modifyGet, bind, EStateM.bind, pure, EStateM.pure]
+    simp [wX_bits, wX, setX, xreg, rbits, BitVec.toNatInt, seq_bind, seq_freeBind, seq_pure, seq_ite, writeReg_eq, regval_into_reg,
+      xreg_write_callback,
+      EStateM.modifyGet, bind, EStateM.bind, pure, EStateM.pure] <;> rfl
   | ⟨_ + 32, h⟩ => exact absurd h (by omega)
 
 /-- Writing `x_r` in Sail and in the specification keeps the two in agreement. -/
@@ -520,42 +537,4 @@ theorem setX_other (σ : SState) (r : Reg) (v : BitVec 64) (r' : Register)
     have : (xreg r == r') = false := by simpa using (hr' r).symm
     simp [this]
 
-def sailROp : ROp → rop
-  | .add => .ADD | .sub => .SUB | .sll => .SLL | .slt => .SLT | .sltu => .SLTU
-  | .xor => .XOR | .srl => .SRL | .sra => .SRA | .or => .OR | .and => .AND
-
-theorem sail_slt (a b : BitVec 64) :
-    zero_extend (m := 64) (bool_to_bit (zopz0zI_s a b)) = Isa.bit (a.slt b) := by
-  have : zopz0zI_s a b = a.slt b := by
-    simp only [zopz0zI_s, BitVec.slt]
-  rw [this]; cases a.slt b <;> rfl
-
-theorem sail_sltu (a b : BitVec 64) :
-    zero_extend (m := 64) (bool_to_bit (zopz0zI_u a b)) = Isa.bit (a.ult b) := by
-  have : zopz0zI_u a b = a.ult b := by
-    simp only [zopz0zI_u, BitVec.ult, BitVec.toNatInt]
-    simp
-  rw [this]; cases a.ult b <;> rfl
-
-theorem execute_RTYPE_eq (σ : SState) (s : State) (h : Agrees σ s) (op : ROp) (rd rs1 rs2 : Reg) :
-    execute_RTYPE (.Regidx (rbits rs2)) (.Regidx (rbits rs1)) (.Regidx (rbits rd)) (sailROp op) σ =
-      .ok RETIRE_SUCCESS (setX σ rd (op.eval (s.reg rs1) (s.reg rs2))) := by
-  cases op <;> simp [execute_RTYPE, sailROp, ROp.eval, rX_bits_eq σ s h, wX_bits_eq, bind,
-    EStateM.bind, pure, EStateM.pure, sail_slt, sail_sltu]
-  all_goals rfl
-
-/-- The register-register ALU class against Sail: from a Sail state holding `s`'s integer
-registers, `execute_RTYPE` retires and leaves a state that holds the integer registers of
-`exec (.rtype op rd rs1 rs2) s`, with the same memory and every other Sail register as it
-was. -/
-theorem rtype_agrees (σ : SState) (s : State) (h : Agrees σ s) (op : ROp) (rd rs1 rs2 : Reg) :
-    ∃ σ', execute_RTYPE (.Regidx (rbits rs2)) (.Regidx (rbits rs1)) (.Regidx (rbits rd))
-        (sailROp op) σ = .ok RETIRE_SUCCESS σ' ∧
-      Agrees σ' (exec (.rtype op rd rs1 rs2) s) ∧ σ'.mem = σ.mem ∧
-      ∀ r', (∀ j, r' ≠ xreg j) → σ'.regs.get? r' = σ.regs.get? r' := by
-  refine ⟨_, execute_RTYPE_eq σ s h op rd rs1 rs2, agrees_setX σ s h rd _, ?_,
-    fun r' hr' => setX_other _ _ _ r' hr'⟩
-  simp only [setX]; split <;> rfl
-
 end RvLift.SailBridge
-

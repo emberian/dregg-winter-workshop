@@ -2,21 +2,19 @@ name = "rvLiftSailBridge"
 version = "0.1.0"
 defaultTargets = ["SailBridge"]
 
-# RvLift.Isa (../lean) against the Lean export of the official Sail RISC-V model
-# (LeanRV64D). The export pins Lean v4.29.0 and does not build on the workshop's v4.37.0-rc2
-# (its 300-constructor `instruction` exceeds the 4.37 runtime's constructor-tag limit), so
-# this project compiles the specification's modules from ../lean at v4.29.0 into its own
-# .lake. Build it on hbox only: LeanRV64D takes ~20 min and 2.8 GB cold (InstsEnd 7 min).
-[[lean_lib]]
-name = "RvLiftIsa"
-srcDir = "../lean"
-globs = ["RvLift.Isa.Machine", "RvLift.Isa.Instr", "RvLift.Isa.Decode", "RvLift.Isa.Sem", "RvLift.Isa.Exec"]
-
+# RvLift.Isa (../lean) against the Lean model generated from the official Sail RISC-V model
+# (LeanRV64D: RV64IMA, Zicsr, Zifencei, Zicntr, S, U, H, regenerated at Lean v4.37.0-rc2 in the
+# workshop's fork of sail-riscv-lean). Build it on hbox only: the model takes about 6 minutes
+# and 2 GB cold.
 [[lean_lib]]
 name = "SailBridge"
 globs = ["SailBridge.+"]
 
 [[require]]
 name = "Lean_RV64D"
-git = "https://github.com/succinctlabs/sail-riscv-lean"
-rev = "113603d2cd7a177719d7db61b692e9258de5c152"
+git = "https://github.com/emberian/sail-riscv-lean"
+rev = "8780b064cff7db97f7909a2ebc29fbb9c55392a8"
+
+[[require]]
+name = "rvLift"
+path = "../lean"

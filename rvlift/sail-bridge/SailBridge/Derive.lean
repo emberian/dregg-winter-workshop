@@ -1,14 +1,15 @@
 import SailBridge.Pc
+import SailBridge.Free
 
 /-!
-# The table, derived from Sail's `execute` (probe)
+# The table, derived from Sail's `execute`
 
 `derive_sem n (operands) : run table e` takes one decoded instruction form, `run`, a Sail
 `execute_<class>` applied to symbolic operands, and
 
-1. normalises `run σ` for a Sail state `σ` holding a specification state `s` (`Agrees σ s`,
-   `PcAgrees σ s`, `ZcaOff σ`, `LandingPadsOff σ`) with one fixed simp recipe (`recipe`) to
-   `.ok RETIRE_SUCCESS σ'`;
+1. normalises `seq run σ` (the model's effect tree run by lean-sail's sequential interpreter,
+   `seq`) for a Sail state `σ` holding a specification state `s` (`Agrees σ s`, `PcAgrees σ s`,
+   `ZcaOff σ`, `LandingPadsOff σ`) with one fixed simp recipe to `.ok RETIRE_SUCCESS σ'`;
 2. reads `σ'` and reifies it into a `Sem`: an integer-register write `setX σ rd v` becomes
    `write := some (rd, t)`, where `t : Term` is found by matching `v` against the normal forms of
    the table's own operator codes (`Op1`, `Op2`, every constructor, enumeration arguments
@@ -17,19 +18,29 @@ import SailBridge.Pc
 3. declares `n.sem : operands → Sem`, the theorem `n.retires : RetiresPc run σ ((n.sem ..).run s)`
    (checked by the kernel), and `n.table : n.sem .. = e` by `rfl` against the hand table.
 
-A memory access normalises in passes (`withLeaves`): each pass brings the access checks left in
-the last normal form (`accessLeaves`: alignment, PMP/PMA, MMIO, the top of memory) into scope as
-hypotheses with their admitted outcome and normalises that normal form again. The theorem then
-has two groups of hypotheses beyond the four: once per region, `MemRegion σ s m` (machine mode,
-`mstatus.MPRV = 0`, Sail's byte map holds `s.mem`); per access, the checks, in Sail's terms.
-A store (`memWrite` in the normal form) is the fifth shape: its theorem concludes `RetiresMem`,
-Sail's byte map after the write holding the memory after `SWidth.store` (`memWrite_agrees`).
+The recipe pushes `seq` through the tree's binds (`seq_freeBind`), and the early-return layer's
+run and lift through binds and conditionals (`SailBridge.Free`, applied by unification at
+default transparency where adjacent binds' types are equal only by unfolding: `freeBindAssoc`,
+`runBindLift`, `liftBind`), so that the interpreter meets each effect node.
+
+A memory access normalises in passes (`withLeaves`). The first pass unfolds only the access's
+context (`memPath`: effective privilege, pointer masking, effective address) so that the access
+itself (`memAccessPath`) is unfolded under a concrete context. Each pass brings the access checks
+left in the last normal form (`accessLeaves`: alignment, PMA and PMP, MMIO, the top of memory)
+into scope as hypotheses with their admitted outcome and normalises again. The theorem then has
+two groups of hypotheses beyond the four: once per region, `MemRegion σ s m c` (machine mode,
+`mstatus.MPRV = 0`, `mseccfg.PMM = 0`, a complete state, Sail's byte map holds `s.mem`); per
+access, the checks, in Sail's terms. The read and write effects are `seq_sail_mem_read` and
+`seq_sail_mem_write`. A store is the fifth shape: its theorem concludes `RetiresMem`, Sail's
+byte map after the write holding the memory after `SWidth.store` (`memWrite_agrees`).
 
 The only coupling to Sail is the recipe's constant names (`opLaws`, `sailDefs`, `memPath`,
-`accessLeaves`, the per-command base) and the state shapes read in step 2.
+`memAccessPath`, `accessLeaves`, the per-command base) and the state shapes read in step 2.
+`derive_check_axioms` fails a module any of whose derived theorems depends on an axiom beyond
+`propext`, `Classical.choice` and `Quot.sound`.
 -/
 
-open Sail LeanRV64D.Functions RvLift.Isa
+open Sail LeanRV64D LeanRV64D.Functions RvLift.Isa
 
 namespace RvLift.SailBridge
 
@@ -41,7 +52,7 @@ writes `x_rd := t.eval s` and retires. -/
 theorem retiresPc_write {run : SailM ExecutionResult} {σ : SState} {s : State} {m : Sem} {rd : Reg}
     {t : Term} (hw : m.write = some (rd, t)) (hst : m.store = none) (hn : m.next = .fall)
     (h : Agrees σ s) (hpc : PcAgrees σ s)
-    (hrun : run σ = .ok RETIRE_SUCCESS (setX σ rd (t.eval s))) : RetiresPc run σ (m.run s) := by
+    (hrun : seq run σ = .ok RETIRE_SUCCESS (setX σ rd (t.eval s))) : RetiresPc run σ (m.run s) := by
   have e : m.run s = (s.setReg rd (t.eval s)).nextPc := by
     unfold Sem.run Sem.apply; rw [hn, hst, hw]
   rw [e]
@@ -86,7 +97,7 @@ abbrev nextPcState (σ : SState) (t : BitVec 64) : SState :=
 theorem retiresPc_jump {run : SailM ExecutionResult} {σ : SState} {s : State} {m : Sem} {rd : Reg}
     {l tt : Term} (hw : m.write = some (rd, l)) (hst : m.store = none) (hn : m.next = .jump tt)
     (ha : aligned4 (tt.eval s) = true) (h : Agrees σ s)
-    (hrun : run σ = .ok RETIRE_SUCCESS (jumpState σ rd (l.eval s) (tt.eval s))) :
+    (hrun : seq run σ = .ok RETIRE_SUCCESS (jumpState σ rd (l.eval s) (tt.eval s))) :
     RetiresPc run σ (m.run s) := by
   have e : m.run s = (s.setReg rd (l.eval s)).setPc (tt.eval s) := by
     simp only [Sem.run, Sem.jumpTo, Sem.apply, hn, hst, hw, ha, ite_true]
@@ -102,7 +113,7 @@ theorem retiresPc_branch {run : SailM ExecutionResult} {σ : SState} {s : State}
     (hP : (op.cond (a.eval s) (b.eval s) = true) = P)
     (ha : op.cond (a.eval s) (b.eval s) = true → aligned4 (tt.eval s) = true)
     (h : Agrees σ s) (hpc : PcAgrees σ s)
-    (hrun : run σ = if P then .ok RETIRE_SUCCESS
+    (hrun : seq run σ = if P then .ok RETIRE_SUCCESS
         (nextPcState σ (tt.eval s))
       else .ok RETIRE_SUCCESS σ) :
     RetiresPc run σ (m.run s) := by
@@ -124,7 +135,7 @@ theorem retiresPc_branch_neg {run : SailM ExecutionResult} {σ : SState} {s : St
     (hP : (op.cond (a.eval s) (b.eval s) = true) = ¬P)
     (ha : op.cond (a.eval s) (b.eval s) = true → aligned4 (tt.eval s) = true)
     (h : Agrees σ s) (hpc : PcAgrees σ s)
-    (hrun : run σ = if P then .ok RETIRE_SUCCESS σ
+    (hrun : seq run σ = if P then .ok RETIRE_SUCCESS σ
       else .ok RETIRE_SUCCESS (nextPcState σ (tt.eval s))) :
     RetiresPc run σ (m.run s) :=
   retiresPc_branch hw hst hn hP ha h hpc (by rw [ite_not]; exact hrun)
@@ -156,11 +167,17 @@ theorem sail_updateSubrange_full {n : Nat} (x : BitVec (n + 1)) (y : BitVec (n -
 
 /-! ## An access of `n` bytes at a physical address
 
-Sail's memory is a map from natural-number addresses to bytes, read by `PreSail.readBytes n a`,
+Sail's memory is a map from natural-number addresses to bytes, read by `Sail.ArchSem.readBytes n a` (lean-sail's sequential interpretation of a `memRead` effect),
 which assembles the `n` bytes from `a` with the byte at `a` least significant (`memLE`). `MemAgrees`
 says the map holds the specification's memory; `readBytes_eq` is then the read, for a range that
 does not pass the top of the 64-bit address space (`NoWrap`). `memLE_1` ... `memLE_8` are the byte
 orders of `Mem.read8` ... `Mem.read64`. -/
+
+/-- An instruction effect node, run by the sequential interpreter: the effect's interpretation,
+then the continuation on its result. -/
+theorem seq_impure_ok {α : Type} (e : Sail.ArchSem.InstructionEffect) {k} :
+    seq (Sail.ArchSem.FreeM.impure (α := α) (.inl (.ok e)) k) =
+      (Sail.ArchSem.interpretInstructionEffect e >>= fun r => seq (k r)) := rfl
 
 /-- Sail's byte map holds the specification's memory at every 64-bit address. -/
 def MemAgrees (σ : SState) (s : State) : Prop := ∀ a : Word, σ.mem[a.toNat]? = some (s.mem a)
@@ -178,18 +195,18 @@ theorem toNat_append_eq {m n : Nat} (x : BitVec m) (y : BitVec n) :
   rw [BitVec.toNat_append, ← Nat.shiftLeft_add_eq_or_of_lt y.isLt, Nat.shiftLeft_eq]
 
 theorem readByte_eq {σ : SState} {s : State} (hm : MemAgrees σ s) (a : Word) :
-    (PreSail.readByte a.toNat : SailM (BitVec 8)) σ = .ok (s.mem a) σ := by
-  simp [PreSail.readByte, hm a, bind, EStateM.bind, get, getThe, MonadStateOf.get, EStateM.get, pure,
+    (Sail.ArchSem.readByte a.toNat : Sail.ArchSem.ArchSemSeqM exception (BitVec 8)) σ = .ok (s.mem a) σ := by
+  simp [Sail.ArchSem.readByte, hm a, bind, EStateM.bind, get, getThe, MonadStateOf.get, EStateM.get, pure,
     EStateM.pure]
 
 /-- **The read.** From a Sail state whose byte map holds `s`'s memory, `readBytes n` at `a`
 returns the `n` bytes of `s.mem` from `a` and leaves the state as it was. -/
 theorem readBytes_eq {σ : SState} {s : State} (hm : MemAgrees σ s) :
     ∀ (n : Nat) (a : Word), NoWrap a n →
-      (PreSail.readBytes n a.toNat : SailM _) σ = .ok (memLE s.mem a n, none) σ
+      (Sail.ArchSem.readBytes n a.toNat : Sail.ArchSem.ArchSemSeqM exception _) σ = .ok (memLE s.mem a n) σ
   | 0, a, _ => rfl
   | 1, a, _ => by
-    simp only [PreSail.readBytes, bind, EStateM.bind, readByte_eq hm, pure, EStateM.pure]
+    simp only [Sail.ArchSem.readBytes, bind, EStateM.bind, readByte_eq hm, pure, EStateM.pure]
     congr 2
     all_goals (apply BitVec.eq_of_toNat_eq
                simp only [memLE, BitVec.toNat_cast, toNat_append_eq, BitVec.toNat_ofNat]; omega)
@@ -199,10 +216,23 @@ theorem readBytes_eq {σ : SState} {s : State} (hm : MemAgrees σ s) :
       simp [BitVec.toNat_add]; omega
     have ih := readBytes_eq hm (n + 1) (a + 1) (by simp only [NoWrap]; omega)
     rw [h1] at ih
-    simp only [PreSail.readBytes, bind, EStateM.bind, readByte_eq hm, ih, pure, EStateM.pure]
+    simp only [Sail.ArchSem.readBytes, bind, EStateM.bind, readByte_eq hm, ih, pure, EStateM.pure]
     congr 2
     all_goals (apply BitVec.eq_of_toNat_eq
                simp only [memLE, BitVec.toNat_cast, toNat_append_eq, BitVec.toNat_ofNat]; omega)
+
+/-- **The read effect.** The model's `sail_mem_read` is one `memRead` effect node; run by the
+sequential interpreter from a state whose byte map holds `s`'s memory, it returns the `n`
+bytes of `s.mem` from the request's address (in range) and leaves the state as it was. -/
+theorem seq_sail_mem_read {n : Nat}
+    (req : Sail.ArchSem.Mem_request n 0 LeanRV64D.Functions.physaddrbits_len Unit access_kind)
+    {σ : SState} {s : State} (hm : MemAgrees σ s) (hW : NoWrap req.address n) :
+    seq (LeanRV64D.ArchSem.sail_mem_read req) σ =
+      .ok (.Ok (bitvec_to_vecbytes (memLE s.mem req.address n), bitvec_to_vecbool (BitVec.zero 0))) σ := by
+  simp only [LeanRV64D.ArchSem.sail_mem_read, Sail.ArchSem.PreSail.sail_mem_read, seq_impure_ok,
+    Sail.ArchSem.interpretInstructionEffect, Sail.ArchSem.Mem_request.toArchSem]
+  simp only [bind, EStateM.bind, bne_self_eq_false, Bool.false_eq_true, ite_false, readBytes_eq hm n _ hW]
+  rfl
 
 /-- The byte order of `Mem.read*` is `memLE`'s: one proof for the four widths. -/
 macro "memLE_tac" : tactic => `(tactic| (
@@ -225,20 +255,32 @@ def memWrite (σ : SState) (k n : Nat) (v : BitVec (8 * n)) : SState :=
   { σ with mem := l.foldl (fun m p => m.insert p.1 p.2) σ.mem }
 
 theorem forM_writeByte (l : List (Nat × BitVec 8)) (σ : SState) :
-    (List.forM l (fun p => (PreSail.writeByte p.1 p.2 : SailM PUnit))) σ =
+    (List.forM l (fun p => (Sail.ArchSem.writeByte p.1 p.2 : Sail.ArchSem.ArchSemSeqM exception PUnit))) σ =
       .ok () { σ with mem := l.foldl (fun m p => m.insert p.1 p.2) σ.mem } := by
   induction l generalizing σ with
   | nil => rfl
   | cons p l ih =>
-    simp only [List.forM, bind, EStateM.bind, PreSail.writeByte, modify, modifyGet,
+    simp only [List.forM, bind, EStateM.bind, Sail.ArchSem.writeByte, modify, modifyGet,
       MonadStateOf.modifyGet, EStateM.modifyGet, List.foldl_cons]
     exact ih _
 
 /-- **The write.** Sail's `writeBytes` writes the `n` bytes of `v` and returns `true`. -/
 theorem writeBytes_eq {n : Nat} (σ : SState) (k : Nat) (v : BitVec (8 * n)) :
-    (PreSail.writeBytes k v : SailM Bool) σ = .ok true (memWrite σ k n v) := by
-  simp only [PreSail.writeBytes, bind, EStateM.bind, pure, EStateM.pure]
-  rw [forM_writeByte]
+    (Sail.ArchSem.writeBytes k v : Sail.ArchSem.ArchSemSeqM exception PUnit) σ = .ok () (memWrite σ k n v) := by
+  simp only [Sail.ArchSem.writeBytes]
+  exact forM_writeByte _ σ
+
+/-- **The write effect.** The model's `sail_mem_write` is one `memWrite` effect node; run by
+the sequential interpreter, it writes the `n` bytes at the request's address and returns
+success. -/
+theorem seq_sail_mem_write {n : Nat}
+    (req : Sail.ArchSem.Mem_request n 0 LeanRV64D.Functions.physaddrbits_len Unit access_kind)
+    (bytes : Vector (BitVec 8) n) (tags : Vector Bool 0) (σ : SState) :
+    seq (LeanRV64D.ArchSem.sail_mem_write req bytes tags) σ =
+      .ok (.Ok none) (memWrite σ (req.address : Word).toNat n (vecbytes_to_bitvec bytes)) := by
+  simp only [LeanRV64D.ArchSem.sail_mem_write, Sail.ArchSem.PreSail.sail_mem_write, bind, seq_impure_ok, Sail.ArchSem.interpretInstructionEffect,
+    Sail.ArchSem.Mem_request.toArchSem]
+  simp only [EStateM.bind, bne_self_eq_false, Bool.false_eq_true, ite_false, writeBytes_eq]
   rfl
 
 theorem agree_insert {M : Std.ExtHashMap Nat (BitVec 8)} {m : Mem} (h : ∀ y : Word, M[y.toNat]? = some (m y))
@@ -275,16 +317,196 @@ theorem memWrite_agrees {σ : SState} {s : State} (hm : MemAgrees σ s) (w : SWi
          simp +arith (disch := omega)))
 
 
+/-! ## The access path's laws (fixed)
+
+`split_on_page_boundary_aligned`: an access aligned to its width lies in one page;
+`aligned_tmod`: the alignment test as the access path restates it; `from_bytes_le_*`: the model's
+reassembly of an effect's bytes is the identity (one proof for the four widths). -/
+
+/-- A mask whose bits are those from 12 up keeps a word's page number. -/
+theorem page_mask_eq (M x : BitVec 64) (hM : ∀ i : Fin 64, M.getLsbD i = decide (12 ≤ i.val)) :
+    x &&& M = (x >>> 12) <<< 12 := by
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  simp only [BitVec.getLsbD_and, BitVec.getLsbD_shiftLeft, BitVec.getLsbD_ushiftRight, hM ⟨i, hi⟩]
+  by_cases h : 12 ≤ i
+  · simp [h, hi]
+  · simp [h]
+
+theorem toNatInt_tmod (a : BitVec 64) (w : Nat) :
+    Int.tmod (BitVec.toNatInt a) (w : Int) = ((a.toNat % w : Nat) : Int) := by
+  simp [BitVec.toNatInt, Int.tmod]
+
+/-- The alignment test, where the access path computes it again (on the physical address of
+an untranslated access, in `split_misaligned`). -/
+theorem aligned_tmod (a : BitVec 64) (w : Int) (hw : 0 ≤ w)
+    (h : is_aligned_vaddr (.Virtaddr a) w.toNat = true) : Int.tmod (BitVec.toNatInt a) w = 0 := by
+  simp only [is_aligned_vaddr, beq_iff_eq] at h
+  rwa [Int.toNat_of_nonneg hw] at h
+
+/-- **An aligned access lies in one page**: `split_on_page_boundary` of an address aligned to
+its width (1, 2, 4 or 8 bytes) is `(width, 0)`. -/
+theorem split_on_page_boundary_aligned (va : BitVec 64) (w : Nat)
+    (hw : w = 1 ∨ w = 2 ∨ w = 4 ∨ w = 8)
+    (h : is_aligned_vaddr (.Virtaddr va) w = true) :
+    split_on_page_boundary va w = Sail.ArchSem.FreeM.pure ((w : Int), 0) := by
+  have ha : va.toNat % w = 0 := by
+    simp only [is_aligned_vaddr, beq_iff_eq] at h
+    rw [toNatInt_tmod] at h
+    exact_mod_cast h
+  have hlt := va.isLt
+  have key : (va >>> 12) <<< 12 = (BitVec.subInt (BitVec.addInt va (w : Int)) 1 >>> 12) <<< 12 := by
+    apply BitVec.eq_of_toNat_eq
+    simp only [BitVec.toNat_shiftLeft, BitVec.toNat_ushiftRight, Sail.BitVec.subInt, Sail.BitVec.addInt,
+      BitVec.toNat_sub, BitVec.toNat_add, BitVec.toNat_ofInt, Nat.shiftLeft_eq, Nat.shiftRight_eq_div_pow]
+    rcases hw with rfl | rfl | rfl | rfl <;> simp <;> omega
+  have hc : ∀ M : BitVec 64, (∀ i : Fin 64, M.getLsbD i = decide (12 ≤ i.val)) →
+      (va &&& M == BitVec.subInt (BitVec.addInt va (w : Int)) 1 &&& M) = true := by
+    intro M hM
+    rw [page_mask_eq M _ hM, page_mask_eq M _ hM, key]
+    exact beq_self_eq_true _
+  unfold split_on_page_boundary
+  rw [ite_cond_eq_true _ _ (eq_true (hc _ ?_))]
+  · rfl
+  · simp only [Sail.BitVec.length]; decide
+
+theorem getLsbD_updateSubrange' {w : Nat} (x : BitVec w) (lo len : Nat) (y : BitVec len) (i : Nat) :
+    (Sail.BitVec.updateSubrange' x lo len y).getLsbD i =
+      if ¬ i < lo ∧ i - lo < len then (decide (i < w) && y.getLsbD (i - lo)) else x.getLsbD i := by
+  unfold Sail.BitVec.updateSubrange'
+  simp only [BitVec.getLsbD_or, BitVec.getLsbD_and, BitVec.getLsbD_not, BitVec.getLsbD_shiftLeft,
+      BitVec.getLsbD_setWidth, BitVec.getLsbD_allOnes]
+  by_cases h3 : i < w <;> by_cases h1 : i < lo <;> by_cases h2 : i - lo < len <;>
+    simp [h1, h2, h3, BitVec.getLsbD_of_ge, Nat.le_of_not_lt]
+  all_goals simp [show i - lo < w by omega]
+
+/-- The `k`-th byte the model's `bitvec_to_vecbytes` makes (Sail indexes vectors by `Int`). -/
+theorem vecbytes_getElem {n : Nat} (v : BitVec (8 * n)) (k : Int) (h : k.toNat < n) :
+    (bitvec_to_vecbytes v)[k]'h = v.extractLsb' (8 * k.toNat) 8 := by
+  show (bitvec_to_vecbytes v)[k.toNat]'h = _
+  simp [bitvec_to_vecbytes, Sail.BitVec.slice]
+
+/-- `from_bytes_le` after `bitvec_to_vecbytes`: one proof for the four access widths. -/
+macro "bytes_tac" : tactic => `(tactic| (
+  simp [from_bytes_le, Id.run, forIn, ForIn.forIn, forIn', ForIn'.forIn', IntRange.forIn',
+    IntRange.forIn'.loop, Membership.mem, vecbytes_getElem]
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  dsimp only [pure]
+  simp only [Sail.BitVec.updateSubrange, getLsbD_updateSubrange', BitVec.getLsbD_extractLsb', BitVec.getLsbD_zero]
+  repeat' split
+  all_goals first
+    | (exfalso; omega)
+    | (rename_i h; obtain ⟨h1, h2⟩ := h; (try rw [Nat.add_sub_cancel' (Nat.le_of_not_lt h1)]); simp [hi, h2];
+       try (intro _; omega))))
+
+theorem from_bytes_le_1 (v : BitVec (8 * 1)) : from_bytes_le (n := 1) (bitvec_to_vecbytes v) = v := by
+  bytes_tac
+theorem from_bytes_le_2 (v : BitVec (8 * 2)) : from_bytes_le (n := 2) (bitvec_to_vecbytes v) = v := by
+  bytes_tac
+theorem from_bytes_le_4 (v : BitVec (8 * 4)) : from_bytes_le (n := 4) (bitvec_to_vecbytes v) = v := by
+  bytes_tac
+theorem from_bytes_le_8 (v : BitVec (8 * 8)) : from_bytes_le (n := 8) (bitvec_to_vecbytes v) = v := by
+  bytes_tac
+
+/-- `vecbytes_to_bitvec` after `to_bytes_le` (the model's split of a stored value into the
+effect's bytes) is the identity; one proof for the four access widths, bit by bit. -/
+macro "tobytes_tac" : tactic => `(tactic| (
+  simp [to_bytes_le, Id.run, forIn, ForIn.forIn, forIn', ForIn'.forIn', IntRange.forIn',
+    IntRange.forIn'.loop, Membership.mem, vectorUpdate, vectorInit, vecbytes_to_bitvec]
+  dsimp only [pure]
+  simp [Vector.foldl, Vector.set!, Vector.replicate, Array.set!, Array.setIfInBounds, Array.replicate,
+    List.replicate]
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  simp only [Sail.BitVec.extractLsb, BitVec.getLsbD_or, BitVec.getLsbD_setWidth, BitVec.getLsbD_shiftLeft]
+  repeat (first | omega | (rcases i with _ | i; · simp))))
+
+theorem vecbytes_to_bytes_le_1 (v : BitVec (8 * 1)) : vecbytes_to_bitvec (to_bytes_le (n := 1) v) = v := by
+  tobytes_tac
+theorem vecbytes_to_bytes_le_2 (v : BitVec (8 * 2)) : vecbytes_to_bitvec (to_bytes_le (n := 2) v) = v := by
+  tobytes_tac
+theorem vecbytes_to_bytes_le_4 (v : BitVec (8 * 4)) : vecbytes_to_bitvec (to_bytes_le (n := 4) v) = v := by
+  tobytes_tac
+theorem vecbytes_to_bytes_le_8 (v : BitVec (8 * 8)) : vecbytes_to_bitvec (to_bytes_le (n := 8) v) = v := by
+  tobytes_tac
+
+/-- Every register of the model has a value in `σ` (every state the model's initialisation
+and steps produce: they define each register and only write registers). -/
+def Complete (σ : SState) : Prop := ∀ r : Register, (σ.regs.get? r).isSome
+
+/-- A register read from a complete state. -/
+theorem readReg_complete {σ : SState} (hC : Complete σ) (r : Register) :
+    seq (readReg r) σ = .ok ((σ.regs.get? r).get (hC r)) σ :=
+  readReg_eq (Option.eq_some_of_isSome (hC r))
+
+open Lean Meta in
+/-- Rewrite `e` by the equation `n` (`∀ ..., lhs = rhs`), unifying `lhs` with `e` at default
+transparency; `none` if it does not match. -/
+def rewriteDefault (n : Name) (e : Expr) : MetaM (Option Simp.Result) := do
+  let c ← mkConstWithFreshMVarLevels n
+  let (xs, _, ty) ← forallMetaTelescopeReducing (← inferType c)
+  let some (_, lhs, rhs) := ty.eq? | return none
+  unless lhs.getAppFn.constName? == e.getAppFn.constName? do return none
+  unless ← withDefault (isDefEq lhs e) do return none
+  let prf ← instantiateMVars (mkAppN c xs)
+  if prf.hasMVar then return none
+  return some { expr := ← instantiateMVars rhs, proof? := some prf }
+
+/-! The tree laws of `SailBridge.Free`, applied by unification at default transparency. Simp
+matches a lemma's shared type arguments syntactically; in a normal form the early-return types
+of two adjacent binds are often equal only by unfolding (an access width `8 * 8` against
+`8 * Int.toNat 8`), where `bind_assoc` as a simp lemma does not fire. -/
+
+open Lean Meta in
+simproc freeBindAssoc (Sail.ArchSem.FreeM.bind (Sail.ArchSem.FreeM.bind _ _) _) := fun e => do
+  match ← rewriteDefault ``RvLift.SailBridge.Free.bind_assoc e with
+  | some r => return .visit r
+  | none => return .continue
+
+open Lean Meta in
+simproc runBindLift (Sail.ArchSem.PreSail.PreSailME.run (Sail.ArchSem.FreeM.bind _ _)) := fun e => do
+  unless (e.appArg!.getAppArgs[4]?.map fun x => x.isAppOf ``Sail.ArchSem.PreSail.instMonadLiftPreSailMPreSailME.lift ||
+      x.isAppOf ``RvLift.SailBridge.Free.lift).getD false do
+    return .continue
+  match ← rewriteDefault ``RvLift.SailBridge.Free.run_bind_lift e with
+  | some r => return .visit r
+  | none => return .continue
+
+open Lean Meta in
+simproc liftBind (Sail.ArchSem.PreSail.instMonadLiftPreSailMPreSailME.lift (Sail.ArchSem.FreeM.bind _ _)) := fun e => do
+  match ← rewriteDefault ``RvLift.SailBridge.Free.lift_bind e with
+  | some r => return .visit r
+  | none => return .continue
+
+open Lean Meta in
+/-- `a == b` for two closed constructor terms of a type whose `BEq` is derived (the model's
+enumerations and access types): evaluated by unfolding the instance. -/
+dsimproc reduceCtorBEq (@BEq.beq _ _ _ _) := fun e => do
+  let_expr BEq.beq _ _ a b := e | return .continue
+  let closedCtor (x : Expr) : MetaM Bool := do
+    return !x.hasFVar && !x.hasMVar && (← isConstructorApp x)
+  unless (← closedCtor a) && (← closedCtor b) do return .continue
+  let r ← whnfD e
+  if r.isConstOf ``Bool.true || r.isConstOf ``Bool.false then return .done r
+  return .continue
+
 /-- What a region of lifted code fixes once for its memory accesses: the hart runs in machine
-mode with `mstatus.MPRV = 0`, so Sail translates no data address (`translationMode` is `Bare`),
-and Sail's byte map holds the specification's memory. Discharged by the region's configuration
-(the mode and `mstatus` are constants of a region) and by the memory relation of the lifter's
-memory port (`MemAgrees` is the relation between Sail's byte map and the memory the port argues
-about). -/
-structure MemRegion (σ : SState) (s : State) (m : BitVec 64) : Prop where
+mode with `mstatus.MPRV = 0`, so the effective privilege of a data access is machine mode and
+Sail translates no data address (`satp_mode` is `Bare` in machine mode, without reading `satp`);
+pointer masking is off for machine mode (`mseccfg.PMM = 0`); the state is complete (the access
+path reads `senvcfg` and `menvcfg` for a test whose outcome is fixed by the bare mode); and
+Sail's byte map holds the specification's memory. Discharged by the region's configuration
+(the mode, `mstatus` and `mseccfg` are constants of a region), by the model's state invariant
+(`Complete`), and by the memory relation of the lifter's memory port (`MemAgrees` is the
+relation between Sail's byte map and the memory the port argues about). -/
+structure MemRegion (σ : SState) (s : State) (m c : BitVec 64) : Prop where
   priv : σ.regs.get? Register.cur_privilege = some Privilege.Machine
   mstatus : σ.regs.get? Register.mstatus = some m
   mprv : _get_Mstatus_MPRV m = 0#1
+  mseccfg : σ.regs.get? Register.mseccfg = some c
+  pmm : _get_Seccfg_PMM c = 0#2
+  complete : Complete σ
   mem : MemAgrees σ s
 
 /-- Sail's state after a store of width `w` of the word `x` at `a`. -/
@@ -294,7 +516,7 @@ abbrev storeState (σ : SState) (w : SWidth) (a x : Word) : SState :=
 /-- Sail retires into a state holding `t`'s registers with `nextPC = t.pc`, and its byte map
 holds `t`'s memory. -/
 def RetiresMem (run : SailM ExecutionResult) (σ : SState) (t : State) : Prop :=
-  ∃ σ', run σ = .ok RETIRE_SUCCESS σ' ∧ Agrees σ' t ∧
+  ∃ σ', seq run σ = .ok RETIRE_SUCCESS σ' ∧ Agrees σ' t ∧
     σ'.regs.get? Register.nextPC = some t.pc ∧ MemAgrees σ' t
 
 /-- A meaning that stores `v` at `a` with width `w` and falls through, against a Sail run that
@@ -303,7 +525,7 @@ theorem retiresMem_store {run : SailM ExecutionResult} {σ : SState} {s : State}
     {w : SWidth} {a v : Term} (hw : m.write = none) (hst : m.store = some (w, a, v))
     (hn : m.next = .fall) (h : Agrees σ s) (hpc : PcAgrees σ s) (hm : MemAgrees σ s)
     (hW : NoWrap (a.eval s) w.bytes)
-    (hrun : run σ = .ok RETIRE_SUCCESS (storeState σ w (a.eval s) (v.eval s))) :
+    (hrun : seq run σ = .ok RETIRE_SUCCESS (storeState σ w (a.eval s) (v.eval s))) :
     RetiresMem run σ (m.run s) := by
   have e : m.run s = { s with mem := w.store s.mem (a.eval s) (v.eval s) }.nextPc := by
     unfold Sem.run Sem.apply; rw [hn, hst, hw]
@@ -333,7 +555,7 @@ def opLaws : Array Name :=
     ``RvLift.SailBridge.sail_extractLsb_toNat, ``RvLift.SailBridge.toNat_mod_of_le,
     ``RvLift.SailBridge.sail_extractLsb_zero, ``RvLift.SailBridge.setWidth_signExtend_of_le,
     ``BitVec.setWidth_add, ``BitVec.sshiftRight',
-    ``LeanRV64D.Functions.not, ``zero_extend, ``Sail.BitVec.zeroExtend,
+    ``LeanRV64D.not, ``zero_extend, ``Sail.BitVec.zeroExtend,
     ``Sail.BitVec.addInt, ``LeanRV64D.Functions.extend_value, ``RvLift.SailBridge.sail_updateSubrange_full]
 
 /-- Sail's monad stack (state monad `SailM`, the exception monad `SailME` over it, lifts, the
@@ -341,12 +563,21 @@ fuelled loop) and the register-write lemma (fixed): each is unfolded, and reduce
 to a state. -/
 def sailDefs : Array Name :=
   #[``bind, ``EStateM.bind, ``pure, ``EStateM.pure, ``RvLift.SailBridge.wX_bits_eq, ``RvLift.SailBridge.ite_run,
-    ``LeanRV64D.Functions.RETIRE_SUCCESS,
+    ``RvLift.SailBridge.seq_bind, ``RvLift.SailBridge.seq_freeBind, ``RvLift.SailBridge.seq_pure,
+    ``RvLift.SailBridge.seq_ite,
     ``LeanRV64D.Functions.get_arch_pc, ``LeanRV64D.Functions.get_next_pc,
-    ``Sail.SailME.run, ``PreSail.PreSailME.run, ``ExceptT.run, ``ExceptT.mk, ``ExceptT.bind,
+    ``LeanRV64D.SailME.run, ``Sail.ArchSem.PreSail.PreSailME.run, ``ExceptT.run, ``ExceptT.mk, ``ExceptT.bind,
     ``ExceptT.bindCont, ``ExceptT.pure, ``ExceptT.lift, ``ExceptT.map, ``liftM, ``monadLift,
-    ``MonadLift.monadLift, ``Functor.map, ``EStateM.map, ``EStateM.get, ``Sail.assert,
-    ``PreSail.assert, ``untilFuelM, ``untilFuelM.go]
+    ``MonadLift.monadLift, ``Functor.map, ``EStateM.map, ``EStateM.get, ``LeanRV64D.sail_assert,
+    ``Sail.ArchSem.PreSail.sail_assert, ``untilFuelM, ``untilFuelM.go,
+    ``orM, ``andM, ``ToBool.toBool, ``bne, ``RvLift.SailBridge.reduceCtorBEq,
+    ``forIn, ``ForIn.forIn, ``forIn', ``ForIn'.forIn', ``IntRange.forIn', ``IntRange.forIn'.loop, ``Membership.mem,
+    ``Sail.ArchSem.FreeM.bind, ``RvLift.SailBridge.Free.bind_assoc, ``RvLift.SailBridge.Free.bind_ite,
+    ``RvLift.SailBridge.Free.lift_pure, ``RvLift.SailBridge.Free.lift_bind, ``RvLift.SailBridge.Free.lift_ite,
+    ``Sail.ArchSem.PreSail.instMonadLiftPreSailMPreSailME.lift,
+    ``RvLift.SailBridge.Free.run_bind_lift, ``RvLift.SailBridge.Free.run_ite,
+    ``RvLift.SailBridge.Free.run_throw_bind, ``LeanRV64D.SailME.throw,
+    ``RvLift.SailBridge.freeBindAssoc, ``RvLift.SailBridge.runBindLift, ``RvLift.SailBridge.liftBind]
 
 /-- The memory-access laws (fixed): Sail's `readBytes` against the specification's memory, the
 byte order of each width, and Sail's `writeBytes` as `memWrite`. -/
@@ -354,58 +585,96 @@ def memLaws : Array Name :=
   #[``RvLift.SailBridge.memLE_1, ``RvLift.SailBridge.memLE_2, ``RvLift.SailBridge.memLE_4,
     ``RvLift.SailBridge.memLE_8, ``RvLift.SailBridge.writeBytes_eq]
 
-/-- The functions of Sail's data-access path that are unfolded, and the platform constants they
-read. Data: re-running on another export of the model is editing this list. -/
+/-- The functions of Sail's data-access path that compute an access's context (its effective
+privilege, pointer masking, the effective address), and the platform constants the path reads:
+unfolded from the first pass. Data: re-running on another export of the model is editing this
+list and the next. -/
 def memPath : Array Name :=
-  #[``LeanRV64D.Functions.vmem_read, ``LeanRV64D.Functions.ext_data_get_addr,
-    ``LeanRV64D.Functions.vmem_read_addr, ``LeanRV64D.Functions.split_misaligned,
-    ``LeanRV64D.Functions.misaligned_order, ``LeanRV64D.Functions.bits_of_virtaddr,
-    ``LeanRV64D.Functions.translateAddr, ``LeanRV64D.Functions.effectivePrivilege,
-    ``LeanRV64D.Functions.translationMode, ``LeanRV64D.Functions.is_shadow_stack_access,
-    ``LeanRV64D.Functions.mem_read, ``LeanRV64D.Functions.mem_read_priv,
+  #[``LeanRV64D.Functions.vmem_read, ``LeanRV64D.Functions.vmem_read_explicit,
+    ``LeanRV64D.Functions.vmem_write, ``LeanRV64D.Functions.vmem_write_explicit,
+    ``LeanRV64D.Functions.get_transformed_data_addr, ``LeanRV64D.Functions.ext_data_get_addr,
+    ``LeanRV64D.Functions.default_access_info, ``LeanRV64D.Functions.effectivePrivilege,
+    ``LeanRV64D.Functions.get_pmlen, ``LeanRV64D.Functions.is_pmm_applicable, ``LeanRV64D.Functions.get_pmm,
+    ``LeanRV64D.Functions.pmlen_of_mode, ``LeanRV64D.Functions.pmm_mode_backwards,
+    ``LeanRV64D.Functions.transform_effective_address, ``LeanRV64D.Functions.satp_mode,
+    ``LeanRV64D.Functions.pm_transform_PA, ``LeanRV64D.Functions.currentlyEnabled,
+    ``LeanRV64D.Functions.hartSupports, ``LeanRV64D.Functions.xlen_bytes, ``LeanRV64D.Functions.xlen,
+    ``LeanRV64D.Functions.bits_of_virtaddr, ``LeanRV64D.Functions.bits_of_physaddr]
+
+/-- The functions of the access itself (alignment and page split, translation, PMA and PMP,
+the read or write effect), unfolded from the second pass, once the first has made the access
+context concrete: under a symbolic context the translation's every branch would be explored. -/
+def memAccessPath : Array Name :=
+  #[``LeanRV64D.Functions.access_is_gva, ``Int.max_def, ``Sail.ArchSem.Mem_request.toArchSem,
+    ``Function.comp_apply, ``Function.comp_def, ``Except.map,
+    ``LeanRV64D.Functions.match_memory_trigger_before,
+    ``LeanRV64D.Functions.match_memory_trigger_after, ``LeanRV64D.Functions.plat_misaligned_exception,
+    ``LeanRV64D.Functions.vmem_read_addr, ``LeanRV64D.Functions.is_vmem_active,
+    ``LeanRV64D.Functions.translate_and_read_value, ``LeanRV64D.Functions.translateAddr,
+    ``LeanRV64D.Functions.translate_vs_stage, ``LeanRV64D.Functions.is_svukte_qualified,
+    ``LeanRV64D.Functions.read_senvcfg, ``LeanRV64D.Functions.inVirtualPrivilege,
+    ``LeanRV64D.Functions.privLevel_is_virtual, ``RvLift.SailBridge.aligned_tmod,
+    ``RvLift.SailBridge.split_on_page_boundary_aligned, ``RvLift.SailBridge.from_bytes_le_1,
+    ``RvLift.SailBridge.from_bytes_le_2, ``RvLift.SailBridge.from_bytes_le_4, ``RvLift.SailBridge.from_bytes_le_8,
+    ``LeanRV64D.Functions.is_shadow_stack_access, ``LeanRV64D.Functions.mem_read,
     ``LeanRV64D.Functions.mem_read_priv_meta, ``LeanRV64D.Functions.checked_mem_read,
+    ``LeanRV64D.Functions.split_misaligned, ``LeanRV64D.Functions.misaligned_order,
     ``LeanRV64D.Functions.read_kind_of_flags, ``LeanRV64D.Functions.read_ram,
-    ``PreSail.ConcurrencyInterfaceV1.sail_mem_read, ``LeanRV64D.Functions.MemoryOpResult_drop_meta,
-    ``LeanRV64D.Functions.xlen_bytes, ``LeanRV64D.Functions.xlen,
+    ``Sail.ArchSem.interpretInstructionEffect, ``RvLift.SailBridge.seq_impure_ok,
+    ``LeanRV64D.Functions.MemoryOpResult_drop_meta, ``LeanRV64D.Functions.is_load_reserved,
     ``LeanRV64D.Functions.plat_misaligned_access, ``LeanRV64D.Functions.allowed_misaligned,
     ``LeanRV64D.Functions.sys_misaligned_allowed_within_exp,
     ``LeanRV64D.Functions.sys_misaligned_byte_by_byte,
     ``LeanRV64D.Functions.sys_misaligned_order_decreasing,
-    ``LeanRV64D.Functions.vmem_write, ``LeanRV64D.Functions.vmem_write_addr,
+    ``LeanRV64D.Functions.vmem_write_addr, ``LeanRV64D.Functions.translate_and_write_value,
     ``LeanRV64D.Functions.is_store_conditional, ``LeanRV64D.Functions.mem_write_ea,
     ``LeanRV64D.Functions.write_kind_of_flags, ``LeanRV64D.Functions.write_ram_ea,
     ``LeanRV64D.Functions.mem_write_value, ``LeanRV64D.Functions.mem_write_value_meta,
     ``LeanRV64D.Functions.mem_write_value_priv_meta, ``LeanRV64D.Functions.checked_mem_write,
-    ``LeanRV64D.Functions.write_ram, ``PreSail.ConcurrencyInterfaceV1.sail_mem_write]
+    ``LeanRV64D.Functions.write_ram, ``RvLift.SailBridge.seq_sail_mem_write,
+    ``RvLift.SailBridge.vecbytes_to_bytes_le_1, ``RvLift.SailBridge.vecbytes_to_bytes_le_2,
+    ``RvLift.SailBridge.vecbytes_to_bytes_le_4, ``RvLift.SailBridge.vecbytes_to_bytes_le_8,
+    ``LeanRV64D.ArchSem.sail_mem_address_announce,
+    ``Sail.ArchSem.PreSail.sail_mem_address_announce]
 
 /-- What an access checks and the outcome a region of lifted code admits: an access of `w` bytes
-at a virtual address is aligned (`is_aligned_vaddr`), its physical range passes PMP and PMA
-(`phys_access_check` returns no exception) and is not MMIO (`within_mmio_readable` is false),
-and the bytes it reads lie below `2 ^ 64` (`readBytes`). Each closed occurrence of one in a normal
-form becomes a hypothesis of the entry. Data, like `memPath`. -/
+at a virtual address is aligned (`is_aligned_vaddr`), its physical range passes PMA and PMP
+(`check_pma_with_pmp_priority` returns some access information, each piece's `pmpCheck` no
+exception) and is not MMIO (`within_mmio_readable` is false), and the bytes it reads or writes lie
+below `2 ^ 64` (`sail_mem_read`, `memWrite`). Each closed occurrence of one in a normal form becomes a hypothesis of
+the entry. Data, like `memPath`. -/
 inductive Admit where
   /-- a predicate: `= true` -/
   | isTrue
-  /-- a state action: returns `none` / `false` and leaves the state as it was -/
+  /-- a Sail action: returns `none` / `false` and leaves the state as it was -/
   | okNone | okFalse
-  /-- `readBytes n (a.toNat) σ`: `NoWrap a n` -/
-  | noWrap
+  /-- a Sail action: returns `Ok ι` for some `ι` (a variable of the entry) and leaves the state -/
+  | okOk
+  /-- `split_on_page_boundary a w`, where the model splits an access: `is_aligned_vaddr (Virtaddr a) w`
+  (the platform does not trap on a misaligned load or store, it splits it; the entry is for an
+  aligned access) -/
+  | aligned
+  /-- `sail_mem_read req`, the read effect: `NoWrap req.address n` -/
+  | noWrapReq
   /-- Sail's state after a write, `memWrite σ (a.toNat) n v`: `NoWrap a n` -/
   | noWrapState
 
 def accessLeaves : Array (Name × Admit) :=
   #[(``LeanRV64D.Functions.is_aligned_vaddr, .isTrue),
-    (``LeanRV64D.Functions.phys_access_check, .okNone),
+    (``LeanRV64D.Functions.split_on_page_boundary, .aligned),
+    (``LeanRV64D.ArchSem.sail_mem_read, .noWrapReq),
+    (``LeanRV64D.Functions.check_pma_with_pmp_priority, .okOk),
+    (``LeanRV64D.Functions.pmpCheck, .okNone),
     (``LeanRV64D.Functions.within_mmio_readable, .okFalse),
     (``LeanRV64D.Functions.within_mmio_writable, .okFalse),
-    (``PreSail.readBytes, .noWrap),
     (``RvLift.SailBridge.memWrite, .noWrapState)]
 
 /-- The fixed recipe, `conv => simp [...]`, on `e`; `extra` are further simp arguments as
 source text (they may name the local hypotheses). Contextual only when a hypothesis is guarded
 (a jump under a condition). Returns the normal form and `e = nf`. -/
-def normalize (e : Expr) (extra : Array String) (contextual : Bool := false) : TermElabM (Expr × Expr) := do
-  let args := (opDefs ++ opLaws ++ sailDefs ++ memLaws ++ memPath).map toString ++ extra
+def normalize (e : Expr) (extra : Array String) (contextual : Bool := false) (access : Bool := true) :
+    TermElabM (Expr × Expr) := do
+  let args := (opDefs ++ opLaws ++ sailDefs ++ memLaws ++ memPath ++ (if access then memAccessPath else #[])).map toString ++ extra
   let src := "simp +decide" ++ (if contextual then " +contextual" else "") ++ " [-BitVec.toNat_add, " ++
     ", ".intercalate args.toList ++ "]"
   let stx ← match Parser.runParserCategory (← getEnv) `conv src with
@@ -618,15 +887,29 @@ partial def collectLeaves (e : Expr) (guards : List Expr) : Array (List Expr × 
 that is not yet applied to a state is taken at `σ`: every admitted outcome leaves the state as it
 was, so an access whose earlier checks pass runs it at `σ`; a hypothesis no proof uses is dropped
 from the entry. -/
-def leafHyp (σ : Expr) (guards : List Expr) (e : Expr) (k : Admit) : MetaM (Option Expr) := do
+def leafHyp (σ : Expr) (guards : List Expr) (e : Expr) (k : Admit) :
+    TermElabM (Option (Option Expr × Expr)) := do
+  -- an occurrence that is not a full application (a function value) admits nothing
+  if k matches .aligned | .noWrapReq then
+    if e.getAppNumArgs < 3 then return none
   let mut e := e
-  if k matches .okNone | .okFalse | .noWrap then
+  if k matches .okNone | .okFalse | .okOk then
     unless (← whnfR (← inferType e)).isAppOf ``EStateM.Result do
-      e := mkApp e σ
+      -- a model action (a `SailM` tree) is run by the sequential interpreter
+      if (← whnfR (← inferType e)).isAppOf ``Sail.ArchSem.FreeM then
+        e := mkApp (← mkAppM ``RvLift.SailBridge.seq #[e]) σ
+      else
+        e := mkApp e σ
       unless (← whnfR (← inferType e)).isAppOf ``EStateM.Result do return none
+  let mut ιT : Option Expr := none
   let body ← match k with
     | .isTrue => mkEq e (mkConst ``Bool.true)
-    | .okNone | .okFalse => do
+    | .aligned => do
+      let args := e.getAppArgs
+      mkEq (mkApp2 (mkConst ``LeanRV64D.Functions.is_aligned_vaddr)
+        (mkApp (mkConst ``LeanRV64D.virtaddr.Virtaddr) args[args.size - 2]!) args.back!)
+        (mkConst ``Bool.true)
+    | .okNone | .okFalse | .okOk => do
       let args := e.getAppArgs
       let σ' := args.back!
       let ty ← whnfR (← inferType e)
@@ -634,15 +917,27 @@ def leafHyp (σ : Expr) (guards : List Expr) (e : Expr) (k : Admit) : MetaM (Opt
       let α := tArgs[2]!
       let v ← match k with
         | .okNone => mkAppOptM ``Option.none #[some (← whnfR α).appArg!]
-        | _ => pure (mkConst ``Bool.false)
-      mkEq e (← mkAppOptM ``EStateM.Result.ok #[some tArgs[0]!, some tArgs[1]!, some α, some v, some σ'])
-    | .noWrap | .noWrapState => do
+        | .okFalse => pure (mkConst ``Bool.false)
+        | _ => do
+          let rA := (← whnfR α).getAppArgs
+          ιT := some rA[0]!
+          pure (mkApp3 (mkConst ``Sail.Result.Ok) rA[0]! rA[1]! (mkBVar 0))
+      mkEq e (mkApp5 (mkConst ``EStateM.Result.ok [0]) tArgs[0]! tArgs[1]! α v σ')
+    | .noWrapReq => do
+      -- the request is a structure literal: its address and size, in the recipe's normal form
       let args := e.getAppArgs
-      let (n, ka) := if k matches .noWrap then (args[args.size - 3]!, args[args.size - 2]!)
-        else (args[2]!, args[1]!)
+      let req := args.back!
+      let n := args[args.size - 3]!
+      let h := mkApp2 (mkConst ``RvLift.SailBridge.NoWrap) (← mkAppM ``Sail.ArchSem.Mem_request.address #[req]) n
+      pure (← normalize h #["Sail.ArchSem.Mem_request.address"] (access := false)).1
+    | .noWrapState => do
+      let args := e.getAppArgs
+      let (n, ka) := (args[2]!, args[1]!)
       unless ka.isAppOfArity ``BitVec.toNat 2 do throwError "derive_sem: an access at{indentExpr ka}"
       pure (mkApp2 (mkConst ``RvLift.SailBridge.NoWrap) ka.appArg! n)
-  return some (guards.foldr (fun g b => mkForall `_ .default g b) body)
+  -- the outcome `ι` is the loose `#0` of the result; under the guards' binders it is `#guards.length`
+  let body := body.liftLooseBVars 0 guards.length
+  return some (ιT, guards.foldr (fun g b => mkForall `_ .default g b) body)
 
 /-- `nextPcState σ ?t`, matched up to reducible unfolding. -/
 def matchJump (σ σJ : Expr) : MetaM (Option Expr) := withNewMCtxDepth do
@@ -744,33 +1039,41 @@ previous normal form into scope as hypotheses `hM_i` (their admitted outcome, `l
 normalises that normal form again, until a pass finds no new one. A pass is contextual when one of its hypotheses
 is guarded. -/
 partial def withLeaves {α} (σ lhs : Expr) (base : Array String)
-    (k : Array Expr → Expr × Expr → TermElabM α) : TermElabM α :=
-  go #[] lhs none 0
+    (k : Array Expr → Array Expr → Expr × Expr → TermElabM α) : TermElabM α :=
+  go #[] #[] #[] lhs none 0
 where
-  go (hMs : Array Expr) (cur : Expr) (prf : Option Expr) (iter : Nat) : TermElabM α := do
+  /-- `hMs` the admitted outcomes, `ιs` the outcome variables of `okOk` checks, `seen` every
+  admitted hypothesis as `leafHyp` stated it (an `okOk` one with its outcome loose). -/
+  go (hMs ιs seen : Array Expr) (cur : Expr) (prf : Option Expr) (iter : Nat) : TermElabM α := do
     let guarded ← hMs.anyM fun h => return (← inferType h).isForall
     let names := (List.range hMs.size).toArray.map (s!"hM{·}")
-    let (nf, q) ← normalize cur (base ++ names) guarded
+    let (nf, q) ← normalize cur (base ++ names) guarded (access := iter ≥ 1)
     let p ← match prf with
       | some p => mkEqTrans p q
       | none => pure q
     let r := (nf, p)
-    let mut new : Array Expr := #[]
+    let mut new : Array (Option Expr × Expr) := #[]
     let ls := collectLeaves nf []
     -- an occurrence with no guard subsumes the guarded occurrences of the same check
     let ls := ls.filter fun (gs, e, _) => gs.isEmpty || !ls.any fun (gs', e', _) => gs'.isEmpty && e' == e
     for (gs, e, kd) in ls do
-      let some ty ← leafHyp σ gs e kd | continue
+      let some (ιT, ty) ← leafHyp σ gs e kd | continue
       let ty ← instantiateMVars ty
-      let old ← hMs.anyM fun h => return (← inferType h) == ty
-      unless old || new.contains ty do new := new.push ty
+      unless seen.contains ty || new.any (·.2 == ty) do new := new.push (ιT, ty)
     if (← getOptions).getBool `derive_sem.trace false then
-      logInfo m!"pass {iter}: new hypotheses {new}"
-    if new.isEmpty || iter ≥ 8 then k hMs r else add hMs new.toList nf p iter
-  add (hMs : Array Expr) : List Expr → Expr → Expr → Nat → TermElabM α
-    | [], nf, p, iter => go hMs nf (some p) (iter + 1)
-    | ty :: rest, nf, p, iter =>
-      withLocalDeclD (Name.mkSimple s!"hM{hMs.size}") ty fun h => add (hMs.push h) rest nf p iter
+      logInfo m!"pass {iter}: new hypotheses {new.map (·.2)}"
+    -- the first pass leaves the access path folded; a normal form that still calls it goes on
+    let folded := iter == 0 && memAccessPath.any fun n => (nf.find? (·.isConstOf n)).isSome
+    if (new.isEmpty && !folded) || iter ≥ 8 then k hMs ιs r else add hMs ιs seen new.toList nf p iter
+  add (hMs ιs seen : Array Expr) : List (Option Expr × Expr) → Expr → Expr → Nat → TermElabM α
+    | [], nf, p, iter => go hMs ιs seen nf (some p) (iter + 1)
+    | (none, ty) :: rest, nf, p, iter =>
+      withLocalDeclD (Name.mkSimple s!"hM{hMs.size}") ty fun h =>
+        add (hMs.push h) ιs (seen.push ty) rest nf p iter
+    | (some ιT, ty) :: rest, nf, p, iter =>
+      withLocalDeclD (Name.mkSimple s!"ι{ιs.size}") ιT fun ι =>
+      withLocalDeclD (Name.mkSimple s!"hM{hMs.size}") (ty.instantiate1 ι) fun h =>
+        add (hMs.push h) (ιs.push ι) (seen.push ty) rest nf p iter
 
 end Derive
 
@@ -790,23 +1093,29 @@ open Lean Meta Elab Command Derive in
     withLocalDeclD `hz (mkApp (mkConst ``RvLift.SailBridge.ZcaOff) σ) fun hz =>
     withLocalDeclD `hl (mkApp (mkConst ``RvLift.SailBridge.LandingPadsOff) σ) fun hl =>
     withLocalDeclD `m (mkApp (mkConst ``BitVec) (mkNatLit 64)) fun m =>
-    withLocalDeclD `hR (mkApp3 (mkConst ``RvLift.SailBridge.MemRegion) σ s m) fun hR => do
+    withLocalDeclD `c (mkApp (mkConst ``BitVec) (mkNatLit 64)) fun c =>
+    withLocalDeclD `hR (mkApp4 (mkConst ``RvLift.SailBridge.MemRegion) σ s m c) fun hR => do
       let runE ← Term.elabTerm run none
       Term.synthesizeSyntheticMVarsNoPostponing
       let runE ← instantiateMVars runE
-      let lhs := mkApp runE σ
+      let lhs := mkApp (← mkAppM ``RvLift.SailBridge.seq #[runE]) σ
       let some execN := runE.getAppFn.constName? | throwError "derive_sem: run is not a constant application"
       let base := #[toString execN, "RvLift.SailBridge.rX_bits_eq σ s h",
         "RvLift.SailBridge.readReg_eq hpc.1", "RvLift.SailBridge.readReg_eq hpc.2",
-        "RvLift.SailBridge.update_elp_state_eq σ hl", "RvLift.SailBridge.readReg_eq hR.priv",
-        "RvLift.SailBridge.readReg_eq hR.mstatus", "hR.mprv", "RvLift.SailBridge.readBytes_eq hR.mem"]
-      withLeaves σ lhs base fun hMs (nf1, p1) => do
+        "RvLift.SailBridge.update_elp_state_eq _ (RvLift.SailBridge.landingPadsOff _)", "RvLift.SailBridge.readReg_eq hR.priv",
+        "RvLift.SailBridge.readReg_eq hR.mstatus", "hR.mprv",
+        "RvLift.SailBridge.readReg_eq hR.mseccfg", "hR.pmm",
+        "RvLift.SailBridge.readReg_complete hR.complete Register.senvcfg",
+        "RvLift.SailBridge.readReg_complete hR.complete Register.menvcfg", "RvLift.SailBridge.seq_sail_mem_read (hm := hR.mem)"]
+      withLeaves σ lhs base fun hMs ιs (nf1, p1) => do
       let base := base ++ (List.range hMs.size).toArray.map (s!"hM{·}")
       let js := (collectJumps nf1 []).toList
+      if (← getOptions).getBool `derive_sem.trace false then logInfo m!"jumps {js.length}{indentExpr nf1}"
       withAligned js fun hAs => do
+      let jargs := base ++ #["RvLift.SailBridge.jump_to_eq σ", "hz"] ++
+        (List.range hAs.size).toArray.map (s!"hA{·}")
       let (nf, p) ← if js.isEmpty then pure (nf1, p1) else
-        normalize lhs (base ++ #["RvLift.SailBridge.jump_to_eq σ", "hz"] ++
-          (List.range hAs.size).toArray.map (s!"hA{·}")) (contextual := true)
+        normalize lhs jargs (contextual := true)
       let t2 ← IO.monoMsNow
       if (← getOptions).getBool `derive_sem.trace false then logInfo m!"normal form{indentExpr nf}"
       slowMatches.set 0
@@ -862,11 +1171,13 @@ open Lean Meta Elab Command Derive in
             | throwError "derive_sem: no NoWrap hypothesis for the store"
           pure <| mkAppN (mkConst ``RvLift.SailBridge.retiresMem_store)
             #[runE, σ, s, semApp, w, aT, vT, rflW, rflS, rflN, h, hpc,
-              mkAppN (mkConst ``RvLift.SailBridge.MemRegion.mem) #[σ, s, m, hR], hW, hrun]
+              mkAppN (mkConst ``RvLift.SailBridge.MemRegion.mem) #[σ, s, m, c, hR], hW, hrun]
       let prf ← instantiateMVars prf
-      let region := if prf.containsFVar hR.fvarId! then #[m, hR] else #[]
+      let region := if prf.containsFVar hR.fvarId! then #[m, c, hR] else #[]
       let hMs := hMs.filter fun x => prf.containsFVar x.fvarId!
-      let hyps := ops ++ #[σ, s, h, hpc, hz, hl] ++ region ++ hMs ++ hAs
+      let hMTys ← hMs.mapM fun x => (inferType x : MetaM Expr)
+      let ιs := ιs.filter fun x => hMTys.any fun (t : Expr) => t.containsFVar x.fvarId!
+      let hyps := ops ++ #[σ, s, h, hpc, hz, hl] ++ region ++ ιs ++ hMs ++ hAs
       let prfT ← inferType prf
       unless ← isDefEq prfT tgt do throwError "derive_sem: proof of{indentExpr prfT}"
       let thmT ← mkForallFVars hyps tgt
@@ -887,5 +1198,22 @@ open Lean Meta Elab Command Derive in
       let t6 ← IO.monoMsNow
       logInfo m!"{n.getId}: sem = {semE}\nregion: {← region.mapM fun x => (inferType x : MetaM Expr)}\nper access: {← hMs.mapM fun x => (inferType x : MetaM Expr)}\njump targets: {← hAs.mapM fun x => (inferType x : MetaM Expr)}\ncodes {cs.size} in {t1 - t0} ms; normalise {t2 - t1} ms; reify {t3 - t2} ms; check {t4 - t3} ms; kernel retires {kms} ms (addDecl {t5 - t4} ms); table {t6 - t5} ms; default-transparency matches {slow}"
   | _ => throwUnsupportedSyntax
+
+open Lean Elab Command in
+/-- Fails unless every theorem named `*.retires` declared in the current module depends on no
+axiom beyond `propext`, `Classical.choice` and `Quot.sound`; reports how many it checked. -/
+elab "derive_check_axioms" : command => do
+  let env ← getEnv
+  let std : List Name := [``propext, ``Classical.choice, ``Quot.sound]
+  let mut checked : Nat := 0
+  for (c, _) in env.constants.map₂.toList do
+    if let .str _ "retires" := c then
+      let axs ← Lean.collectAxioms c
+      let bad := axs.filter fun a => !std.contains a
+      unless bad.isEmpty do
+        throwError "derive_check_axioms: {c} depends on {bad}"
+      checked := checked + 1
+  if checked == 0 then throwError "derive_check_axioms: no derived theorem in this module"
+  logInfo m!"derive_check_axioms: {checked} derived theorems, axioms within propext, Classical.choice, Quot.sound"
 
 end RvLift.SailBridge
