@@ -41,6 +41,7 @@ fn verdict(r: Result<(), BinPcsError>) -> String {
         Err(BinPcsError::Merkle { tree }) => format!("merkle:{tree}"),
         Err(BinPcsError::FoldConsistency { tree }) => format!("foldconsistency:{tree}"),
         Err(BinPcsError::Shape) => "shape".into(),
+        Err(BinPcsError::Refused) => "refused".into(),
     }
 }
 
