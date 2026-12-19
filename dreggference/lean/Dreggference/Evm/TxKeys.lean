@@ -290,4 +290,134 @@ def recordChecks (frames : Array FrameRec) (fr : FrameRec) (k : KeyRes) : Nat ×
       | none => bad := s!"call at {i}: no state after" :: bad
   return (n, bad.reverse)
 
+
+/-! ## A frame's gas, checked against Jaune's run
+
+`gasWordsRun` reads a frame's gas words (`Sym.GasWords`) off Jaune's run node by node, as
+`SymMeter.Tree.GasMatch` says they must be: the cold bit of each observed account, a call's account
+words, entry failure, its child's gas left and refund, and the recipient's warmth and storage after
+it. `gasCheck` then runs the meter (`SymGas.Tree.meter`) from the frame's entry gauge in the
+environment carrying those words and compares it with Jaune's run of the frame: the gas left and
+refund counter of a finish, the gas left of a revert, `none` for a halt, and the path's kind
+(`Tree.kind`). This is what `FrameGas.Meters` asks of a frame, evaluated on a recorded one. -/
+
+/-- A function with one point set. -/
+def setAt {α : Type} (f : Nat → α) (i : Nat) (v : α) : Nat → α := fun j => if j = i then v else f j
+
+/-- Jaune's settled result of a child: at entry, or its run settled. -/
+def realSub (child : Frame) : Option (Except Fault Frame.Result) :=
+  match enter child with
+  | .done r => some r
+  | .run cr => some ((FastRun.runFrame (m := Id) (fun _ => pure ()) child.message cr ⟨"", 0, 1⟩ 1).value >>= settle child)
+
+/-- The words a call instruction's price reads, on the state it runs on. -/
+def callWordsRun (env : Env) (vs : List U256) (i : Nat) (e : Frame.State) (w : GasWords) : GasWords :=
+  let a := (vs.getD 1 0).toAddress
+  { w with
+    cold := setAt w.cold i (decide (a ∉ e.substate.accessedAddresses))
+    dcold := setAt w.dcold i (if env.ctx.block.rules.delegationEnabled then
+      (getDelegatedCodeAddress (e.world.state.get a).code).map
+        (fun d => decide (d ∉ e.substate.accessedAddresses.insert a)) else none)
+    empty := setAt w.empty i (e.world.state.get a).isEmpty }
+
+/-- The words after a call: the recipient's warm keys and storage on the state the caller goes on
+with. -/
+def afterWordsRun (env : Env) (i : Nat) (s : Frame.State) (w : GasWords) : GasWords :=
+  { w with warm := setAt w.warm i (gaugeOf env.ctx s).warm, cur := setAt w.cur i (gaugeOf env.ctx s).cur }
+
+/-- A call's outcome on the gas words, then the rest of the frame from the state it goes on with. -/
+def callOutRun (sub : Frame → Option (Except Fault Frame.Result)) (env : Env) (i : Nat)
+    (go : Frame.State → GasWords → GasWords) (o : MessageOp.Outcome) (w : GasWords) : GasWords :=
+  match o with
+  | .done (.error _) => w
+  | .done (.ok s) =>
+    go (strip s) (afterWordsRun env i (strip s) { w with fail := setAt w.fail i true, cref := setAt w.cref i 0 })
+  | .spawn child p =>
+    match sub child with
+    | none => w
+    | some x =>
+      let w := { w with fail := setAt w.fail i false,
+                        cgas := setAt w.cgas i (match x with | .ok r => r.gasLeft | .error _ => 0),
+                        cref := setAt w.cref i (match x with | .ok r => refundOf r | .error _ => 0) }
+      match resumeCaller env.ctx.block.rules child p x with
+      | .ok s => go (strip s) (afterWordsRun env i (strip s) w)
+      | .error _ => w
+
+/-- A frame's gas words read off its run from `e` (`Tree.GasMatch`'s words), children settled by
+`sub`. -/
+def gasWordsRun (sub : Frame → Option (Except Fault Frame.Result)) (env : Env) :
+    Tree → Frame.State → GasWords → GasWords
+  | .charge n k, e, w =>
+    if n ≤ e.machine.gasLeft then gasWordsRun sub env k (setGas e (e.machine.gasLeft - n)) w else w
+  | .grow n sz rs k, e, w =>
+    let c := n + expCosts (sz.eval env) (rs.map fun r => ((r.1.eval env).toNat, r.2))
+    if c ≤ e.machine.gasLeft then gasWordsRun sub env k (setGas e (e.machine.gasLeft - c)) w else w
+  | .growR n wd b len sz rs k, e, w =>
+    let c := n + wd * ceilDiv (len.eval env).toNat 32 + b * (len.eval env).toNat +
+      expCosts (sz.eval env) (rs.map fun r => ((r.1.eval env).toNat, (r.2.eval env).toNat))
+    if c ≤ e.machine.gasLeft then gasWordsRun sub env k (setGas e (e.machine.gasLeft - c)) w else w
+  | .sload key k, e, w =>
+    match effStep env.ctx .sload [key.eval env] e with
+    | .ok e' => gasWordsRun sub env k e' w
+    | .error _ => w
+  | .sstore key val k, e, w =>
+    match effStep env.ctx .sstore [key.eval env, val.eval env] e with
+    | .ok e' => gasWordsRun sub env k e' w
+    | .error _ => w
+  | .log ts d k, e, w => gasWordsRun sub env k (e.addLog ⟨env.ctx.recipient, ts.map (·.eval env), d.bytes env⟩) w
+  | .logR ts h x l k, e, w =>
+    gasWordsRun sub env k (e.addLog ⟨env.ctx.recipient, ts.map (·.eval env), Mem.range env h x l⟩) w
+  | .branch c nz z, e, w => if c.eval env = 0 then gasWordsRun sub env z e w else gasWordsRun sub env nz e w
+  | .guard _ _ k, e, w => gasWordsRun sub env k e w
+  | .eff op args out k, e, w =>
+    let vs := args.map (·.eval env)
+    let w := match op, out with
+      | .balance, [i] | .extcodehash, [i] | .extcodesize, [i] =>
+        { w with cold := setAt w.cold i (decide ((vs.headD 0).toAddress ∉ e.substate.accessedAddresses)) }
+      | _, _ => w
+    match effRun env.ctx op vs e with
+    | .ok (e', _) => gasWordsRun sub env k e' w
+    | .error _ => w
+  | .extcopy args msize j k, e, w =>
+    let vs := args.map (·.eval env)
+    let w := { w with cold := setAt w.cold j (decide ((vs.getD 0 0).toAddress ∉ e.substate.accessedAddresses)) }
+    match PlainOp.stepCore 0 env.ctx (bareCall e vs (msize.eval env) 0 []) .extcodecopy with
+    | .ok s => gasWordsRun sub env k (strip s) w
+    | .error _ => w
+  | .call op args msize input i _ k, e, w =>
+    let vs := args.map (·.eval env)
+    callOutRun sub env i (gasWordsRun sub env k)
+      (MessageOp.step env.ctx (bareCall e vs (msize.eval env) (callArg op vs 0) (input.bytes env)) op)
+      (callWordsRun env vs i e w)
+  | .callR op args msize h i k, e, w =>
+    let vs := args.map (·.eval env)
+    callOutRun sub env i (gasWordsRun sub env k)
+      (MessageOp.step env.ctx (bareCall e vs (msize.eval env) (callArg op vs 0)
+        ((List.range (callArg op vs 1)).map fun q => h.byte env (callArg op vs 0 + q))) op)
+      (callWordsRun env vs i e w)
+  | _, _, w => w
+
+/-- The meter of a recorded frame against Jaune's run: `none` when they agree as `FrameGas.Meters`
+and `meter_runWith` say (with `Tree.metered` and the path's kind), else what differs. -/
+def gasCheck (fr : FrameRec) (k : KeyRes) : Option String := Id.run do
+  let some p := k.plan | return some "no plan"
+  let some c0 := fr.runs[0]? | return some "no run"
+  let env0 := frameEnv p.spec c0 k.env.obs k.env.rd
+  let gw := gasWordsRun realSub env0 p.path (strip c0.state) {}
+  let env := { env0 with gas := gw }
+  let rules := env.ctx.block.rules
+  let m := p.path.meter rules (origOf env.ctx c0.state) env (gaugeOf env.ctx c0.state)
+  let kind := p.path.kind env
+  if !p.path.metered then return some "not metered"
+  match m, realFrom fr c0 with
+  | none, .halted _ => return none
+  | some g, .finished _ s =>
+    if g.gas == s.machine.gasLeft && g.refund == s.substate.refund && kind == some true then return none
+    return some s!"finished: meter gas {g.gas} refund {g.refund} kind {kind}; Jaune gas {s.machine.gasLeft} refund {s.substate.refund}"
+  | some g, .reverted _ s =>
+    if g.gas == s.machine.gasLeft && kind == some false then return none
+    return some s!"reverted: meter gas {g.gas} kind {kind}; Jaune gas {s.machine.gasLeft}"
+  | none, r => return some s!"meter halts; Jaune {resKey r}"
+  | some g, r => return some s!"meter gas {g.gas}; Jaune {resKey r}"
+
 end Dreggference.Evm.TxKeys

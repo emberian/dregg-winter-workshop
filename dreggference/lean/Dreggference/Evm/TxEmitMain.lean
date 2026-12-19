@@ -98,6 +98,17 @@ def run (dir : System.FilePath) (tx : Nat) (out : Option String) : IO UInt32 := 
         IO.println s!"frame {fr.frame} (depth {fr.depth}, {(kidsOf frames fr).size} children): linked {lk}; \
           its path with Jaune's children {alone.getD "none"}; Jaune {rk}"
   IO.println s!"frames whose linked result differs from Jaune's run: {frameBad}"
+  -- every code frame's meter, from its entry gauge with the gas words of its run, against Jaune's
+  let mut gasBad := 0
+  let mut gasN := 0
+  for fr in frames do
+    let some k := keys[fr.frame]? | continue
+    gasN := gasN + 1
+    if let some why := gasCheck fr k then
+      gasBad := gasBad + 1
+      allOk := false
+      IO.println s!"frame {fr.frame} gas: {why}"
+  IO.println s!"frames whose meter differs from Jaune's gas: {gasBad} of {gasN}"
   -- the root frame linked through every call record, against Jaune's run
   let some top := frames[0]? | return 1
   let some r0 := top.runs[0]? | return 1
