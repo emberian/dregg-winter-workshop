@@ -93,16 +93,19 @@ who discharges it:
 * Transactions (each statement's own hypotheses):
   - the top-level frame, `RootRuns`: a frame circuit (`TxCallStmt.callStmt` through
     `frameRuns_rootRuns`; one frame, WETH9's `transfer` instantiated), or a call tree
-    (`TxTreeStmt.treeStmt`, whose `hdet` on every admitted state no theorem yet discharges. Its
-    parts so far: a path frame's environment is a function of its published words, the statement
-    applying to every state that holds the published entry storage at the keys it loads
-    (`CallTree.keyStmt`, `SymLoads`); every instruction a frame runs, a child's entry, settlement
-    and resumption included, reads the world's state only at the keys its accesses record or the
-    recipient's existence (`CallTreeSwap`, `CallTreeAcc.step_swap`); two states on which one
-    frame's accesses replay run it alike (`CallTreeSwap.Tree.acc_re`). Open: the induction over
-    the call tree (`ChildRe` from the children's statements), the root's entry on two admitted
-    states, and each frame's gas as a word its circuit constrains, `SymGas.Tree.meter` over every
-    node); none for a codeless
+    (`TxTreeStmt.treeStmt`, whose `hdet` on every admitted state no theorem yet discharges. The
+    root's gas left and refund come from its published ending (`hend`, a check on published
+    words; `CallTreeAcc.keyTree_acc_run` proves the composed result ends so, from each frame's
+    gas rows `FrameGas.Meters` and `SymMeter.Tree.meter_runWith`); `hdet` holds the links with
+    each frame's gas rows and gas-word match (`KeyTree.Linked`), that the tree's accesses are
+    `evs` (`KeyTree.acc`), and a finished result's logs, no self-destruct and `SweepOk`
+    (`RootEnd.Rest`). Built towards it: a path frame's environment is a function of its
+    published words (`CallTree.keyStmt`, `SymLoads`); every instruction a frame runs reads the
+    world's state only at the keys its accesses record or the recipient's existence
+    (`CallTreeSwap`, `CallTreeAcc.step_swap`); two states on which one frame's accesses replay
+    run it alike (`CallTreeSwap.Tree.acc_re`). Open: the accesses and links described by the
+    published words alone, warmth as a word of the replay, `RootEnd.Rest` from `StateOk`); none
+    for a codeless
     target (`TxTreeStmt.emptyRuns` is proved); for a delegating target, the delegate's frame; for
     a precompile target (`preStmt`), the precompile's run at entry, a circuit per precompile (none
     built); a frame of the tree supplied as basic-block instances (`Seg.segStmt`) holds each
