@@ -1,4 +1,7 @@
-//! Differential KAT between [`verify`] and its Lean model (`Dsig.Spine.BinPcsVerify`): honest
+//! Differential KAT between the bare verifier's Rust replay ([`verify_replay`] with
+//! [`Binding::Bare`], whose refusals name the check) and its Lean model
+//! (`Dsig.Spine.BinPcsVerify`), with the verifier that runs ([`verify`], at `GF(2^320)` the compiled
+//! `BinPcsC.verifyBoundAll`) asserted to accept exactly the cases the replay accepts: honest
 //! openings at plan-table shapes (one and two stages, both targets, one and several claims, with
 //! and without grinding) and, for each refusal `verify_inner` can reach, proofs, claims,
 //! parameters or commitments changed to reach it. Each case records the transcript's protocol
@@ -87,7 +90,14 @@ impl Kat {
     fn case(&mut self, name: &str, protocol: &[u8], params: &BinPcsParams, root: &BinDigest, claims: &Claims, bytes: &[u8]) -> String {
         let v = match BinPcsProof::from_bytes(bytes, params.digest_width()) {
             None => "decode".to_string(),
-            Some(p) => verdict(verify(params, &BinCommitment { root: *root }, claims, &p, &mut BinTranscript::new(protocol))),
+            Some(p) => {
+                let comm = BinCommitment { root: *root };
+                let replay =
+                    verify_replay(Binding::Bare, params, &comm, claims, None, &p, FiberWire::Full, &mut BinTranscript::new(protocol));
+                let runs = verify(params, &comm, claims, &p, &mut BinTranscript::new(protocol));
+                assert_eq!(runs.is_ok(), replay.is_ok(), "{name}: the verifier that runs ({runs:?}) and the replay ({replay:?})");
+                verdict(replay)
+            }
         };
         let cl = if claims.is_empty() {
             "-".to_string()

@@ -46,20 +46,30 @@
 //!   `iroot(t, i)` inner root `i`, `sib(t, s, j)` sibling `j` of opening `s`, all in the suite
 //!   statement word 7 names (`BinPcsCModel.suiteW`; past what the proof holds, or at a handle that
 //!   names no digest, the evaluation fails); `len_d` is the list's length, `assert_dig_eq(t, a, b)`
-//!   fails the evaluation unless the two digests are equal; `pword(3 | 4 | 5, s)` is opening `s`'s
+//!   fails the evaluation unless the two digests are equal; `dig_word(t, h, i)` is word `i`
+//!   (little-endian) of digest `h`, zero past its bytes; `pword(3 | 4 | 5, s)` is opening `s`'s
 //!   number of siblings, base symbols, extension symbols.
 //!
 //! A failed evaluation has no result.
 //!
-//! [`verify_bound`] is the verifier of every opening inside a proof at `GF(2^320)` in the merged
-//! encoding ([`crate::pcs::verify_bound`] reaches it through
-//! [`crate::ChallengeField::verify_bound_opening`]): `BinPcsCVerify.verifyBoundC_model` proves
-//! that the compiled entry decides as `BinPcsVerify.verifyBound` on a statement that is a
-//! descriptor and a proof that `decodeProof` reads. The other exports are the entry's phases, which
-//! the tests run one at a time.
+//! [`verify_opening`] is the verifier of every opening at `GF(2^320)` in the merged encoding with
+//! full fibers, bare ([`crate::pcs::verify`], `verify_with_words`) or inside a proof
+//! ([`crate::pcs::verify_bound`], `verify_bound_with_words`), reached through
+//! [`crate::ChallengeField::verify_opening`]. On a statement that is a descriptor, the binding
+//! word and the word claim's section ([`statement_words`]) and a proof that `decodeProof` reads,
+//! the compiled entry decides as (Lean, at `BinPcsCModel.instModel`):
+//!
+//! * inside a proof, no word claim: `BinPcsVerify.verifyBound` (`BinPcsCWords.verifyBoundAll_model`);
+//! * inside a proof, with a word claim: `BinPcsCWcVerify.verifyBoundWords`
+//!   (`BinPcsCWcVerify.verifyBoundAll_words_model`);
+//! * bare, no word claim: `BinPcsVerify.verify` (`BinPcsCBare.verifyBoundAll_bare_model`);
+//! * bare, with a word claim: `BinPcsCWcVerify.verifyWords`
+//!   (`BinPcsCBare.verifyBoundAll_bare_words_model`).
+//!
+//! The other exports are the entry's phases, which the tests run one at a time.
 
 use crate::merkle::{BinDigest, BinMerkleHash, DigestWidth};
-use crate::pcs::{BinCommitment, BinPcsError, BoundStatement, FiberWire, OpeningEncoding, WordClaim};
+use crate::pcs::{BinCommitment, BinPcsError, BinPcsParams, Binding, FiberWire, OpeningEncoding, WordClaim};
 use crate::{BinExt, BinPcsProof, BinTranscript, GF2_64};
 
 unsafe extern "C" {
@@ -69,8 +79,8 @@ unsafe extern "C" {
 #[cfg(test)]
 unsafe extern "C" {
     fn bp_words_ok(cx: u64) -> u64;
-    fn bp_coins_bound(cx: u64, t: u64) -> u64;
-    fn bp_algebra(cx: u64, t: u64) -> u64;
+    fn bp_coins(cx: u64, t: u64, rh: u64) -> u64;
+    fn bp_algebra(cx: u64, t: u64, rh: u64) -> u64;
     fn bp_tw_table(cx: u64, t: u64) -> u64;
     fn bp_twiddle(cx: u64, t: u64, tb: u64, step: u64, j: u64) -> u64;
     fn bp_point(cx: u64, t: u64, tb: u64, step: u64, idx: u64) -> u64;
@@ -603,6 +613,17 @@ impl<'a> Arena<'a> {
         self.push_dig(t, d)
     }
 
+    /// Word `i` (little-endian) of digest `h`, zero past its bytes (`BinPcsCModel`: `leNat` of
+    /// bytes `8 i .. 8 i + 8`).
+    fn dig_word(&mut self, h: u64, i: u64) -> u64 {
+        let Some(d) = self.dig(h) else { return 0 };
+        let lo = usize::try_from(i).ok().and_then(|i| i.checked_mul(8)).unwrap_or(usize::MAX).min(d.len());
+        let hi = lo.saturating_add(8).min(d.len());
+        let mut w = [0u8; 8];
+        w[..hi - lo].copy_from_slice(&d[lo..hi]);
+        u64::from_le_bytes(w)
+    }
+
     fn assert_dig_eq(&mut self, t: u64, a: u64, b: u64) -> u64 {
         match (self.dig(a), self.dig(b)) {
             (Some(x), Some(y)) if x == y => {}
@@ -866,6 +887,11 @@ unsafe extern "C" fn bp_assert_dig_eq(cx: u64, t: u64, a: u64, b: u64) -> u64 {
     unsafe { arena(cx) }.assert_dig_eq(t, a, b)
 }
 
+#[unsafe(no_mangle)]
+unsafe extern "C" fn bp_dig_word(cx: u64, _t: u64, h: u64, i: u64) -> u64 {
+    unsafe { arena(cx) }.dig_word(h, i)
+}
+
 #[cfg(test)]
 /// Whether the compiled code takes the statement `words` (`BinPcsC.wordsOk`).
 pub(crate) fn words_ok(words: &[u64], proof: &BinPcsProof) -> bool {
@@ -878,8 +904,9 @@ pub(crate) fn words_ok(words: &[u64], proof: &BinPcsProof) -> bool {
 }
 
 #[cfg(test)]
-/// Run the compiled replay of an opening inside a proof (`BinPcsC.coinsBound`, the export
-/// `bp_coins_bound`) on `proof` at the statement `words`, drawing from `t`. The arena after it:
+/// Run the compiled replay of an opening inside a proof (`BinPcsC.coinsChecked`, the export
+/// `bp_coins`: the binding, which at binding word `0` aligns, then `coinsAfter`) on `proof` at the
+/// statement `words`, drawing from `t`. The arena after it:
 /// on its scratch list `eta`, `alpha` and every round's pair (a tail round's as `(r, 0)`), on its
 /// word list the grinding word and the drawn stage-0 fiber indices.
 pub(crate) fn coins_bound<'a>(
@@ -890,7 +917,7 @@ pub(crate) fn coins_bound<'a>(
 ) -> Arena<'a> {
     let mut a = Arena::new(words, claims, proof, t);
     // SAFETY: as in `words_ok`.
-    let tk = a.call(|cx| unsafe { bp_coins_bound(cx, 0) });
+    let tk = a.call(|cx| unsafe { bp_coins(cx, 0, 0) });
     if tk != a.token() {
         a.failed = true;
     }
@@ -900,8 +927,9 @@ pub(crate) fn coins_bound<'a>(
 #[cfg(test)]
 /// Run the compiled checks of an opening inside a proof before its query phase
 /// (`BinPcsC.algebraChecked`, the export `bp_algebra`): the code's own checks of the statement,
-/// the claims and the proof's lengths, the transcript's coins, the column checks, the sum-check's
-/// last claim and the grinding checks. The arena after it; a refusal is `failed()`.
+/// the claims and the proof's lengths, the binding (at binding word `0` an align), the
+/// transcript's coins, the column checks, the sum-check's last claim and the grinding checks. The
+/// arena after it; a refusal is `failed()`.
 pub(crate) fn algebra<'a>(
     words: &'a [u64],
     claims: &'a [(Vec<BinExt>, BinExt)],
@@ -910,14 +938,14 @@ pub(crate) fn algebra<'a>(
 ) -> Arena<'a> {
     let mut a = Arena::new(words, claims, proof, t);
     // SAFETY: as in `words_ok`.
-    let tk = a.call(|cx| unsafe { bp_algebra(cx, 0) });
+    let tk = a.call(|cx| unsafe { bp_algebra(cx, 0, 0) });
     if tk != a.token() {
         a.failed = true;
     }
     a
 }
 
-/// Run the compiled verifier of an opening inside a proof (`BinPcsC.verifyBoundC`, the export
+/// Run the compiled verifier of an opening (`BinPcsC.verifyBoundAll`, the export
 /// `bp_verify_bound`) on `proof` for `claims` against the commitment root `root` at the statement
 /// `words`, drawing from `t`: the checks before the query phase, the twiddle table, the drawn
 /// indices sorted, the query phase. The arena after it; a refusal is `failed()`.
@@ -938,23 +966,27 @@ pub(crate) fn compiled_verify_bound<'a>(
     a
 }
 
-/// The verifier of an opening inside a proof that bound `bound` before it, at `GF(2^320)`, with an
-/// optional claim `words` on the committed words, in the fiber encoding `wire`
-/// ([`crate::pcs::verify_bound`], `verify_bound_with_words`).
+/// The verifier of an opening at `GF(2^320)` under `binding` (bare, or inside a proof that bound a
+/// [`crate::pcs::BoundStatement`] before it), at the parameters `params`, with an optional claim `words` on the
+/// committed words, in the fiber encoding `wire` ([`crate::pcs::verify`], `verify_with_words`,
+/// [`crate::pcs::verify_bound`], `verify_bound_with_words`).
 ///
-/// The statement's checks are the receiver's own: its parameters are the canonical ones
+/// The statement's checks are the receiver's own: the parameters are the canonical ones
 /// ([`crate::pcs::BinPcsParams::canonical`], which fixes the domain's offset at `2^d0`, the one
-/// `BinPcsVerify.twBases` lays out) and `bound` names `commitment`'s root, else
-/// [`BinPcsError::Shape`]. The proof's digests hold the parameters' width, as those of a proof
-/// `decodeProof` reads do, else [`BinPcsError::Shape`]. Then the compiled entry
-/// (`BinPcsC.verifyBoundAll`, the export `bp_verify_bound`) decides at the statement
-/// [`statement_words`]; a refusal is [`BinPcsError::Refused`].
+/// `BinPcsVerify.twBases` lays out) and, inside a proof, the bound statement names them and
+/// `commitment`'s root, else [`BinPcsError::Shape`]. The proof's digests hold the parameters'
+/// width, as those of a proof `decodeProof` reads do, else [`BinPcsError::Shape`]. Then the
+/// compiled entry (`BinPcsC.verifyBoundAll`, the export `bp_verify_bound`) decides at the statement
+/// [`statement_words`], the commitment's root the digest it compares the opening against and, for
+/// a bare opening, the root it absorbs; a refusal is [`BinPcsError::Refused`].
 ///
 /// The compiled entry does not cover the canopy-path encoding (descriptor word 7, bit 0) or the
 /// reduced fiber encoding yet: such a statement is checked by the Rust replay
-/// ([`crate::pcs::verify_bound_replay`]).
-pub(crate) fn verify_bound(
-    bound: &BoundStatement,
+/// ([`crate::pcs::verify_replay`]).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_opening(
+    binding: Binding<'_>,
+    params: &BinPcsParams,
     commitment: &BinCommitment,
     claims: &[(Vec<BinExt>, BinExt)],
     words: Option<&WordClaim>,
@@ -962,28 +994,34 @@ pub(crate) fn verify_bound(
     wire: FiberWire,
     t: &mut BinTranscript,
 ) -> Result<(), BinPcsError> {
-    let params = bound.params();
     if params.encoding == OpeningEncoding::CanopyPaths || wire == FiberWire::Reduced {
-        return crate::pcs::verify_bound_replay(bound, commitment, claims, words, proof, wire, t);
+        return crate::pcs::verify_replay(binding, params, commitment, claims, words, proof, wire, t);
     }
-    if *params != params.canonical()? || *bound.root() != commitment.root {
+    if *params != params.canonical()? {
+        return Err(BinPcsError::Shape);
+    }
+    if let Binding::InProof(bound) = binding
+        && (bound.params() != params || *bound.root() != commitment.root)
+    {
         return Err(BinPcsError::Shape);
     }
     if proof.digest_width != params.digest_width() || !proof.digests_hold_width() {
         return Err(BinPcsError::Shape);
     }
-    let statement = statement_words(params, words);
+    let statement = statement_words(params, binding, words);
     if compiled_verify_bound(&statement, claims, proof, commitment.root, t).failed {
         return Err(BinPcsError::Refused);
     }
     Ok(())
 }
 
-/// The compiled entry's statement: the parameters' descriptor words, then, when there is a word
-/// claim, its section (`BinPcsC.wcBase`): `1 + n` for `n` terms, per term its index and its
-/// weight's five limbs, then the value's five limbs.
-pub(crate) fn statement_words(params: &crate::pcs::BinPcsParams, words: Option<&WordClaim>) -> Vec<u64> {
+/// The compiled entry's statement: the parameters' descriptor words, the binding word
+/// (`BinPcsC.bindW`: `1` bare, `0` inside a proof), then, when there is a word claim, its section
+/// (`BinPcsC.wcBase`): `1 + n` for `n` terms, per term its index and its weight's five limbs, then
+/// the value's five limbs.
+pub(crate) fn statement_words(params: &BinPcsParams, binding: Binding<'_>, words: Option<&WordClaim>) -> Vec<u64> {
     let mut out = params.descriptor_words();
+    out.push(u64::from(matches!(binding, Binding::Bare)));
     if let Some(wc) = words {
         out.reserve(6 + 6 * wc.terms.len());
         out.push(1 + wc.terms.len() as u64);
@@ -999,7 +1037,7 @@ pub(crate) fn statement_words(params: &crate::pcs::BinPcsParams, words: Option<&
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pcs::{BinPcsParams, BoundStatement, commit, open_bound_with_coins, verify_bound, verify_bound_replay};
+    use crate::pcs::{BoundStatement, commit, open_bound_with_coins, verify_bound, verify_replay};
     use crate::poly::mle_eval_bits;
     use crate::{BinTarget, Destination};
     use dsig_field::rng::SplitMix64;
@@ -1012,7 +1050,7 @@ mod tests {
         proof: &BinPcsProof,
         t: &mut BinTranscript,
     ) -> Result<(), BinPcsError> {
-        verify_bound_replay(bound, commitment, claims, None, proof, FiberWire::Full, t)
+        verify_replay(Binding::InProof(bound), bound.params(), commitment, claims, None, proof, FiberWire::Full, t)
     }
 
     fn rand_ext(rng: &mut SplitMix64) -> BinExt {
@@ -1288,7 +1326,7 @@ mod tests {
     /// hashes than the leaves and the nodes the openings climb; a changed sibling (of stage 0 and
     /// of a later stage), a changed base symbol, a changed extension symbol of a later stage, a
     /// changed commitment root and an opening with a symbol missing are each refused by it and by
-    /// the Rust replay (`verify_bound_replay`).
+    /// the Rust replay (`verify_replay`).
     #[test]
     fn compiled_query_stages_agree_with_the_rust_verifier() {
         for (n, target, dest, k, seed) in [
@@ -1369,7 +1407,7 @@ mod tests {
     }
 
     /// The verifier of an opening inside a proof at `GF(2^320)`, `pcs::verify_bound` (the compiled
-    /// entry `BinPcsC.verifyBoundC`), decides as the Rust replay (`verify_bound_replay`) does:
+    /// entry `BinPcsC.verifyBoundC`), decides as the Rust replay (`verify_replay`) does:
     /// at plan-table shapes (one and several stages and claims, chain and off-chain rows, with and
     /// without grinding, the final codeword's check in the point form and whole, both reached) it
     /// takes the honest opening and leaves the transcript where the Rust verifier leaves it, and on
@@ -1510,13 +1548,13 @@ mod tests {
             for wc in [WordClaim { value: value_of(&terms), terms: terms.clone() }, WordClaim { terms: Vec::new(), value: BinExt::ZERO }] {
                 let (proof, _) = open_bound_with_coins(&bound, &state, &claims, Some(&wc), &mut start.clone()).expect("honest opening");
                 let mut tr = start.clone();
-                assert_eq!(verify_bound_replay(&bound, &comm, &claims, Some(&wc), &proof, FiberWire::Full, &mut tr), Ok(()));
+                assert_eq!(verify_replay(Binding::InProof(&bound), &params, &comm, &claims, Some(&wc), &proof, FiberWire::Full, &mut tr), Ok(()));
                 let mut tv = start.clone();
                 let got = crate::pcs::verify_bound_with_words(&bound, &comm, &claims, Some(&wc), &proof, FiberWire::Full, &mut tv);
                 assert_eq!(got, Ok(()), "n = {n} {target:?}: {} terms", wc.terms.len());
                 assert_eq!(tv.state(), tr.state(), "n = {n} {target:?}: the transcript ends where the replay's does");
                 let mut tl = start.clone();
-                assert!(!compiled_verify_bound(&statement_words(&params, Some(&wc)), &claims, &proof, comm.root, &mut tl).failed());
+                assert!(!compiled_verify_bound(&statement_words(&params, Binding::InProof(&bound), Some(&wc)), &claims, &proof, comm.root, &mut tl).failed());
                 if wc.terms.is_empty() {
                     continue;
                 }
@@ -1552,9 +1590,9 @@ mod tests {
                 let (bare, _) = open_bound_with_coins(&bound, &state, &claims, None, &mut start.clone()).expect("honest opening");
                 cases.push(("claim added to the statement", Some(wc.clone()), bare));
                 for (what, c, p) in &cases {
-                    let rust = verify_bound_replay(&bound, &comm, &claims, c.as_ref(), p, FiberWire::Full, &mut start.clone());
+                    let rust = verify_replay(Binding::InProof(&bound), &params, &comm, &claims, c.as_ref(), p, FiberWire::Full, &mut start.clone());
                     assert!(rust.is_err(), "n = {n} {target:?}: the Rust replay takes a changed {what}");
-                    let sw = statement_words(&params, c.as_ref());
+                    let sw = statement_words(&params, Binding::InProof(&bound), c.as_ref());
                     let mut tl = start.clone();
                     let refused = compiled_verify_bound(&sw, &claims, p, comm.root, &mut tl).failed();
                     assert_eq!(refused, rust.is_err(), "n = {n} {target:?}: the compiled entry on a changed {what} ({rust:?})");
@@ -1569,7 +1607,7 @@ mod tests {
     /// shape of `$OPENING_SHAPES` (`n:target:dest:claims`, comma separated; default the
     /// `Everyday80` chain rows at `2^18` bits with two claims and the off-chain rows at `2^27` bits,
     /// the bank step's table, with one) it times, best of `$OPENING_RUNS` (default 5): the Rust
-    /// replay `verify_bound_replay` whole (its phases under `DSIG_PCS_TRACE=1`: the part before the query phase,
+    /// replay `verify_replay` whole (its phases under `DSIG_PCS_TRACE=1`: the part before the query phase,
     /// the folds of the opened fibers, the Merkle openings, the final polynomial); the compiled
     /// checks before the query phase (`algebra`); the compiled twiddle table and query sort; the
     /// compiled query phase (`queryStages`: every stage's fibers rebuilt, its Merkle opening

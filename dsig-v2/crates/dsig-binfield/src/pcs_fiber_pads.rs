@@ -367,22 +367,25 @@ fn a_word_claim_is_proved_in_the_one_sumcheck_and_refused_when_false() {
         verify(&params, &commitment, &claims, &plain, &mut BinTranscript::new(b"word-claim")).unwrap();
         assert_eq!(proof.to_bytes().len() - proof.openings.iter().map(opening_bytes).sum::<usize>(), plain.to_bytes().len() - plain.openings.iter().map(opening_bytes).sum::<usize>());
 
+        // The compiled verifier (`BinPcsC.verifyBoundAll`, bare) refuses each at the sum-check's
+        // last claim (`sumcheckWC`, `sumcheckC`).
         let mut bad = words.clone();
         bad.value ^= BinExt::ONE;
-        assert_eq!(check(&params, Some(&bad)), Err(BinPcsError::Sumcheck), "value");
+        assert_eq!(check(&params, Some(&bad)), Err(BinPcsError::Refused), "value");
         let mut bad = words.clone();
         bad.terms[2].1 ^= BinExt::ONE;
-        assert_eq!(check(&params, Some(&bad)), Err(BinPcsError::Sumcheck), "weight");
+        assert_eq!(check(&params, Some(&bad)), Err(BinPcsError::Refused), "weight");
         let mut bad = words.clone();
         bad.terms[2].0 ^= 2;
-        assert_eq!(check(&params, Some(&bad)), Err(BinPcsError::Sumcheck), "index");
-        assert_eq!(check(&params, None), Err(BinPcsError::Sumcheck), "no word claim");
+        assert_eq!(check(&params, Some(&bad)), Err(BinPcsError::Refused), "index");
+        assert_eq!(check(&params, None), Err(BinPcsError::Refused), "no word claim");
         assert!(verify_with_words(&params, &commitment, &claims, &words, &plain, &mut BinTranscript::new(b"word-claim")).is_err(), "a proof without it");
         let non_coset = BinPcsParams { domain_offset: 0, ..params.clone() };
         assert_eq!(check(&non_coset, Some(&words)), Err(BinPcsError::Shape), "non-coset domain refused");
         let mut out_of_range = words.clone();
         out_of_range.terms[0].0 = 1 << sh.k;
-        assert_eq!(check(&params, Some(&out_of_range)), Err(BinPcsError::Claims));
+        // The compiled word claim's check (`BinPcsC.wcOk`: every index below `2^wordVars`) refuses.
+        assert_eq!(check(&params, Some(&out_of_range)), Err(BinPcsError::Refused));
 
         // The committed table does not satisfy the claim: `lie` differs from it in one word the
         // claim reads, and the claim (and the evaluation claims) are true of `lie`.
@@ -847,10 +850,12 @@ fn uniform_round_trip(bits: usize, uniform_rows: usize) {
         do_verify(&claims, Some(&words), &proof).unwrap();
         let mut bad = claims.clone();
         bad[0].1 ^= BinExt::ONE;
-        assert_eq!(do_verify(&bad, Some(&words), &proof), Err(BinPcsError::RingSwitch));
+        // The compiled column checks (`BinPcsC.colsC`) refuse a changed claim value, the sum-check's
+        // last claim (`sumcheckWC`) a changed word claim value.
+        assert_eq!(do_verify(&bad, Some(&words), &proof), Err(BinPcsError::Refused));
         let mut bad = words.clone();
         bad.value ^= BinExt::ONE;
-        assert_eq!(do_verify(&claims, Some(&bad), &proof), Err(BinPcsError::Sumcheck));
+        assert_eq!(do_verify(&claims, Some(&bad), &proof), Err(BinPcsError::Refused));
 
         // The committed table does not satisfy the claim: `lie` differs from it in one data word
         // the claim reads, the claims are true of `lie`, and the code and tree opened are the

@@ -2317,8 +2317,7 @@ theorem verify_ok_iff (r : Row) (root : Bytes) (claims : List (List E × E)) (pf
       pf.canopies.isEmpty = true ∧
       queryPhase ms r root pf ((coins ms r root claims pf t).rs.take (totalFolds r)) pf.final
         (coins ms r root claims pf t).qIdx = .ok () := by
-  unfold verify
-  dsimp only
+  unfold verify Dsig.Spine.BinPcsVerify.verifyAt
   by_cases h1 : claimsBad r claims <;> simp only [h1] <;> try simp
   by_cases h2 : shapeBad r claims pf <;> simp only [h2] <;> try simp
   by_cases h3 : colsOk claims pf <;> simp only [h3] <;> try simp

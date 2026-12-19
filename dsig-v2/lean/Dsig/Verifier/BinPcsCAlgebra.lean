@@ -1,6 +1,6 @@
 import Dsig.Verifier.BinPcsCWEval
 
-/-! # The compiled checks before the query phase are `BinPcsVerify.verifyBound`'s
+/-! # The compiled checks before the query phase are `BinPcsVerify.verifyAt`'s
 
 At the model instance (`BinPcsCModel.instModel`, over any `Permutation`):
 
@@ -8,9 +8,9 @@ At the model instance (`BinPcsCModel.instModel`, over any `Permutation`):
   pair), the compiled sum-check's last check conjoins `sumcheckOk` with `ok` and only appends to
   the scratch lists;
 * `algebraChecked_model`: **the compiled evaluation up to the query phase** (`algebraChecked`,
-  the export `bp_algebra`) is not refused exactly when every check `verifyBound` makes before
-  its query phase passes (`verifyBound_ok_iff` without its last conjunct), at the coins
-  `coinsBound` draws from the token's transcript, for every Merkle suite of a wire width, every
+  the export `bp_algebra`) is not refused exactly when every check `verifyAt` makes before
+  its query phase passes (`verifyAt_ok_iff` without its last conjunct), at the coins
+  `coinsFrom` draws from the transcript the statement's binding leaves, for every Merkle suite of a wire width, every
   row with `rowOk` (`descriptorRows_rowOk`), every claim list a machine holds and every proof
   `decodeProof` returns. -/
 
@@ -21,8 +21,8 @@ set_option autoImplicit false
 open Dsig.Verifier.BinPcsC
 open Dsig.Verifier.BinPcsCModel
 open Dsig.Verifier.BinPcsCLoops
-open Dsig.Verifier.BinPcsCCoins (pairsFlat pairsFlat_length coinsBound_eq foldStages_length runRounds_length drawWord_lt
-  sampleQueries_length coinsBound_model)
+open Dsig.Verifier.BinPcsCCoins (pairsFlat pairsFlat_length coinsFrom_eq foldStages_length runRounds_length drawWord_lt
+  sampleQueries_length coinsAfter_model)
 open Dsig.Verifier.BinPcsCCols (toNat_small ofNat_add ofNat_mul colsC_model)
 open Dsig.Verifier.BinPcsCSigma (ofNat_add_one sigGo_model pushComb_model claimLoop_model)
 open Dsig.Verifier.BinPcsCFinal (getD_block getD_prefix gd_lt finalEvalC_model)
@@ -117,7 +117,7 @@ theorem sumcheck_nums (hr : rowOk r = true) (c : Coins) (pre : List E) (tk : Tok
 include ms in
 /-- **The compiled sum-check's parts.** On a row with `rowOk`, claims and a proof the code takes
 (`claimsBad`, `shapeBad` false), and a token whose scratch list holds after `pre` the coins `c`
-(`eta`, `alpha`, a pair per round, as `BinPcsC.coinsBound` pushes them): the combined lanes are
+(`eta`, `alpha`, a pair per round, as `BinPcsC.coinsAfter` pushes them): the combined lanes are
 pushed (`tk2`) and `sigGo` reads `sigmaOf` from them; `claimLoop` from any claim `x` is the
 model's `claimGo` from `x`; `finalEvalC` (`tk3`) pushes `P_low~(r_tail)` last; `wEvalC` (`tk4`)
 pushes `W~(r')` last; and `tk4` only appends to the token's two scratch lists. `sumcheckC_model`
@@ -261,7 +261,7 @@ theorem sumcheck_parts (hr : rowOk r = true) (hcl : claimsBad r claims = false) 
 include ms in
 /-- **The compiled sum-check's last check is `sumcheckOk`.** On a row with `rowOk`, claims and a
 proof the code takes (`claimsBad`, `shapeBad` false), and a token whose scratch list holds after
-`pre` the coins `c` (`eta`, `alpha`, a pair per round, as `BinPcsC.coinsBound` pushes them), the
+`pre` the coins `c` (`eta`, `alpha`, a pair per round, as `BinPcsC.coinsAfter` pushes them), the
 compiled `sumcheckC` conjoins `sumcheckOk r claims pf c` with `ok`, only appends to the two
 scratch lists, and leaves the transcript. -/
 theorem sumcheckC_model (hr : rowOk r = true) (hcl : claimsBad r claims = false) (hsh : shapeBad r claims pf = false)
@@ -300,11 +300,11 @@ theorem room_true (tk : Tok) (hl : tk.s.length < 2 ^ 30) (hw : tk.ws.length < 2 
 omit [Permutation] in
 theorem one_ne_zero_E : (one : E) ≠ zero := fun h => LawfulIntegralDomain.zero_ne_one h.symm
 
-/-- The coins `coinsBound` draws: a pair per word variable, a grinding word below `2^64`. -/
-theorem coinsBound_facts (hr : rowOk r = true) (t : Transcript) :
-    (coinsBound ms r pf t).rs.length = r.bitVars - 6 ∧ (coinsBound ms r pf t).powWord < 2 ^ 64 := by
+/-- The coins `coinsFrom` draws: a pair per word variable, a grinding word below `2^64`. -/
+theorem coinsFrom_facts (hr : rowOk r = true) (t : Transcript) :
+    (coinsFrom ms r pf t).rs.length = r.bitVars - 6 ∧ (coinsFrom ms r pf t).powWord < 2 ^ 64 := by
   have hr' := RowOk.of hr
-  rw [coinsBound_eq (pf := pf)]
+  rw [coinsFrom_eq (pf := pf)]
   dsimp only
   refine ⟨?_, drawWord_lt _⟩
   simp only [List.length_append, foldStages_length, runRounds_length, hr'.sum]
@@ -318,7 +318,7 @@ variable (Xw) in
 def algebraWith (sc : UInt64 → Tok → Tok) (tk : Tok) : Tok :=
   let c0 := Ops.len (H := W) tk
   let w0 := Ops.lenW (H := W) tk
-  let t := colsC (H := W) (BinPcsC.coinsBound (H := W) tk)
+  let t := colsC (H := W) (BinPcsC.coinsAfter (H := W) tk)
   let t := sc c0 t
   if powOk W (Ops.getW (H := W) t w0) then t else Ops.assertZero t (Ops.one : W)
 
@@ -331,7 +331,7 @@ sum-check** `sc` that conjoins a verdict `B` of the coins and only appends to th
 (`sumcheckC_model`, and the word claim's `sumcheckWC`). At the model instance over any
 `Permutation`, on a row with `rowOk`, a Merkle suite of a wire width, claims and a proof the code
 takes (`claimsBad`, `shapeBad` false; the proof one `decodeProof` returns) and a token whose
-scratch lists are shorter than `2^29`: `algebra` pushes the coins `coinsBound` draws (`eta`,
+scratch lists are shorter than `2^29`: `algebra` pushes the coins `coinsFrom` draws (`eta`,
 `alpha`, every round's pair) then fewer than `2^26` other values, appends the grinding word, the
 drawn indices and 4,160 other words, leaves the digest list, and sets `ok` exactly when it was set
 and the column checks, `B` and the grinding checks pass. -/
@@ -347,12 +347,12 @@ theorem algebraWith_model (sc : UInt64 → Tok → Tok) (B : Coins → Bool)
     ∃ (tr' : Transcript) (last' : UInt64) (sx : List E) (wsx : List UInt64), sx.length < 2 ^ 26 ∧ wsx.length = 4160 ∧
       algebraWith ms r pf claims Xw sc tk =
         { tr := tr',
-          s := tk.s ++ (coinsBound ms r pf tk.tr).eta :: (coinsBound ms r pf tk.tr).alpha ::
-            pairsFlat (coinsBound ms r pf tk.tr).rs ++ sx,
-          ws := tk.ws ++ ((coinsBound ms r pf tk.tr).powWord :: (coinsBound ms r pf tk.tr).qIdx).map UInt64.ofNat ++ wsx,
+          s := tk.s ++ (coinsFrom ms r pf tk.tr).eta :: (coinsFrom ms r pf tk.tr).alpha ::
+            pairsFlat (coinsFrom ms r pf tk.tr).rs ++ sx,
+          ws := tk.ws ++ ((coinsFrom ms r pf tk.tr).powWord :: (coinsFrom ms r pf tk.tr).qIdx).map UInt64.ofNat ++ wsx,
           last := last',
-          ok := tk.ok && decide (colsOk claims pf = true ∧ B (coinsBound ms r pf tk.tr) = true ∧
-            (r.powBits = 0 → pf.nonce = 0) ∧ (coinsBound ms r pf tk.tr).powWord % 2 ^ r.powBits = 0 ∧ pf.canopies = []),
+          ok := tk.ok && decide (colsOk claims pf = true ∧ B (coinsFrom ms r pf tk.tr) = true ∧
+            (r.powBits = 0 → pf.nonce = 0) ∧ (coinsFrom ms r pf tk.tr).powWord % 2 ^ r.powBits = 0 ∧ pf.canopies = []),
           ds := tk.ds } := by
   have hr' := RowOk.of hr
   have hcb' := hcb
@@ -360,14 +360,14 @@ theorem algebraWith_model (sc : UInt64 → Tok → Tok) (B : Coins → Bool)
     Decidable.not_not] at hcb'
   obtain ⟨⟨_, hK⟩, hclb⟩ := hcb'
   have h6 : ∀ cl ∈ claims, 6 ≤ cl.1.length := fun cl h => by rw [hclb cl h]; exact hr'.bv6
-  obtain ⟨hcrs, hpw⟩ := coinsBound_facts ms r pf hr tk.tr
-  have hql : (coinsBound ms r pf tk.tr).qIdx.length = r.queries := by
-    rw [coinsBound_eq (pf := pf)]; exact sampleQueries_length _ _ _
-  have hcb0 := BinPcsCFits.coinsBound_model_of_decode (Xw := Xw) ms r hr claims ms.db bytes pf hdec hdb tk
+  obtain ⟨hcrs, hpw⟩ := coinsFrom_facts ms r pf hr tk.tr
+  have hql : (coinsFrom ms r pf tk.tr).qIdx.length = r.queries := by
+    rw [coinsFrom_eq (pf := pf)]; exact sampleQueries_length _ _ _
+  have hcb0 := BinPcsCFits.coinsAfter_model_of_decode (Xw := Xw) ms r hr claims ms.db bytes pf hdec hdb tk
   dsimp only at hcb0
   obtain ⟨hs1, hws1, hok1, hds1⟩ := hcb0
-  generalize coinsBound ms r pf tk.tr = c at hcrs hpw hs1 hws1 hql ⊢
-  generalize htk1 : BinPcsC.coinsBound (H := W) tk = tk1 at hs1 hws1 hok1 hds1
+  generalize coinsFrom ms r pf tk.tr = c at hcrs hpw hs1 hws1 hql ⊢
+  generalize htk1 : BinPcsC.coinsAfter (H := W) tk = tk1 at hs1 hws1 hok1 hds1
   have hcols := colsC_model (descriptorWords ms r ++ Xw) pf claims (by omega) h6 tk1
   have hrq := hr'.q
   obtain ⟨sx, wsx, hsxl, hwxl, hsc⟩ := hsc c tk.s ({ tk1 with ok := tk1.ok && colsOk claims pf } : Tok) hcrs hs1
@@ -415,34 +415,36 @@ theorem algebra_model (hr : rowOk r = true) (hdb : ms.db ∈ digestWidths) (byte
     ∃ (tr' : Transcript) (last' : UInt64) (sx : List E) (wsx : List UInt64), sx.length < 2 ^ 26 ∧ wsx.length = 4160 ∧
       algebra (H := W) tk =
         { tr := tr',
-          s := tk.s ++ (coinsBound ms r pf tk.tr).eta :: (coinsBound ms r pf tk.tr).alpha ::
-            pairsFlat (coinsBound ms r pf tk.tr).rs ++ sx,
-          ws := tk.ws ++ ((coinsBound ms r pf tk.tr).powWord :: (coinsBound ms r pf tk.tr).qIdx).map UInt64.ofNat ++ wsx,
+          s := tk.s ++ (coinsFrom ms r pf tk.tr).eta :: (coinsFrom ms r pf tk.tr).alpha ::
+            pairsFlat (coinsFrom ms r pf tk.tr).rs ++ sx,
+          ws := tk.ws ++ ((coinsFrom ms r pf tk.tr).powWord :: (coinsFrom ms r pf tk.tr).qIdx).map UInt64.ofNat ++ wsx,
           last := last',
-          ok := tk.ok && decide (colsOk claims pf = true ∧ sumcheckOk r claims pf (coinsBound ms r pf tk.tr) = true ∧
-            (r.powBits = 0 → pf.nonce = 0) ∧ (coinsBound ms r pf tk.tr).powWord % 2 ^ r.powBits = 0 ∧ pf.canopies = []),
+          ok := tk.ok && decide (colsOk claims pf = true ∧ sumcheckOk r claims pf (coinsFrom ms r pf tk.tr) = true ∧
+            (r.powBits = 0 → pf.nonce = 0) ∧ (coinsFrom ms r pf tk.tr).powWord % 2 ^ r.powBits = 0 ∧ pf.canopies = []),
           ds := tk.ds } := by
   rw [algebra_eq]
   exact algebraWith_model ms r pf claims (sumcheckC (H := W)) (sumcheckOk r claims pf)
     (fun c pre tk hcrs hs hl hw => sumcheckC_model (Xw := Xw) ms r pf claims hr hcb hsb c hcrs pre tk hs hl hw)
     hr hdb bytes hdec hcs hcb tk hl hw
 
-/-- **The compiled evaluation up to the query phase is `verifyBound`'s checks before it.** At the
+/-- **The compiled evaluation up to the query phase is `verifyAt`'s checks before it.** At the
 model instance over any `Permutation`, for every Merkle suite of a wire width, every row with
 `rowOk` (every row a descriptor names, `descriptorRows_rowOk`), every claim list a machine holds
 (fewer than `2^64` claims and coordinates: the Rust passes slices), every proof `decodeProof`
-returns (`BinPcsProof::from_bytes`, the named precondition the Rust discharges) and every token
-whose scratch lists are shorter than `2^29` (the compiled entry starts from empty lists): the
-compiled `algebraChecked` (export `bp_algebra`) leaves `ok` set exactly when it was set and every
-check `verifyBound` makes before its query phase passes, at the coins `coinsBound` draws from
-the token's transcript (`verifyBound_ok_iff` without its last conjunct). -/
+returns (`BinPcsProof::from_bytes`, the named precondition the Rust discharges), every token
+whose scratch lists are shorter than `2^29` (the compiled entry starts from empty lists) and the
+transcript `T` the statement's binding leaves on claims the code takes (`hb`: `bindC_inProof` or
+`BinPcsCBare.bindC_bare` give it): the compiled `algebraChecked` (export `bp_algebra`) leaves `ok`
+set exactly when it was set and every check `verifyAt` makes before its query phase passes, at the
+coins `coinsFrom` draws from `T` (`verifyAt_ok_iff` without its last conjunct). -/
 theorem algebraChecked_model (hr : rowOk r = true) (hdb : ms.db ∈ digestWidths) (bytes : Bytes)
     (hdec : decodeProof ms.db bytes = some pf) (hcs : claims.length < 2 ^ 64 ∧ ∀ cl ∈ claims, cl.1.length < 2 ^ 64)
-    (tk : Tok) (hl : tk.s.length < 2 ^ 29) (hw : tk.ws.length < 2 ^ 29) :
-    (algebraChecked (H := W) tk).ok =
+    (rh : UInt64) (tk : Tok) (hl : tk.s.length < 2 ^ 29) (hw : tk.ws.length < 2 ^ 29) (T : Transcript)
+    (hb : claimsBad r claims = false → bindC (H := W) rh tk = { tk with tr := T }) :
+    (algebraChecked (H := W) rh tk).ok =
       (tk.ok && decide (claimsBad r claims = false ∧ shapeBad r claims pf = false ∧ colsOk claims pf = true ∧
-        sumcheckOk r claims pf (coinsBound ms r pf tk.tr) = true ∧ (r.powBits = 0 → pf.nonce = 0) ∧
-        (coinsBound ms r pf tk.tr).powWord % 2 ^ r.powBits = 0 ∧ pf.canopies = [])) := by
+        sumcheckOk r claims pf (coinsFrom ms r pf T) = true ∧ (r.powBits = 0 → pf.nonce = 0) ∧
+        (coinsFrom ms r pf T).powWord % 2 ^ r.powBits = 0 ∧ pf.canopies = [])) := by
   unfold algebraChecked
   rw [BinPcsCCoins.wordsOk_model (Xw := Xw) pf claims ms r hr, room_true (Xw := Xw) ms r pf claims tk (by omega) (by omega),
     BinPcsCChecks.claimsOk_model (Xw := Xw) ms r hr pf claims hcs.1 hcs.2,
@@ -450,7 +452,9 @@ theorem algebraChecked_model (hr : rowOk r = true) (hdb : ms.db ∈ digestWidths
   cases hcb : claimsBad r claims
   · cases hsb : shapeBad r claims pf
     · simp only [Bool.not_false, Bool.and_self, ↓reduceIte]
-      obtain ⟨_, _, _, _, -, -, he⟩ := algebra_model (Xw := Xw) ms r pf claims hr hdb bytes hdec hcs hcb hsb tk hl hw
+      rw [hb hcb]
+      obtain ⟨_, _, _, _, -, -, he⟩ := algebra_model (Xw := Xw) ms r pf claims hr hdb bytes hdec hcs hcb hsb
+        { tk with tr := T } hl hw
       rw [he]
       simp
     · simp only [Bool.not_false, Bool.not_true, Bool.and_false, Bool.false_eq_true, ↓reduceIte]
@@ -460,7 +464,7 @@ theorem algebraChecked_model (hr : rowOk r = true) (hdb : ms.db ∈ digestWidths
     show (tk.ok && decide ((one : E) = zero)) = _
     simp [one_ne_zero_E]
 
-#assert_std_axioms pairsFlat_getD coin_at get_last' sumcheckC_model room_true coinsBound_facts algebra_eq algebraWC_eq algebraWith_model algebra_model sumcheck_nums sumcheck_parts
+#assert_std_axioms pairsFlat_getD coin_at get_last' sumcheckC_model room_true coinsFrom_facts algebra_eq algebraWC_eq algebraWith_model algebra_model sumcheck_nums sumcheck_parts
   algebraChecked_model
 
 end Dsig.Verifier.BinPcsCAlgebra

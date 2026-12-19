@@ -744,7 +744,7 @@ theorem verifyBoundWithWords_none_eq_binPcsVerify (r : Row) (root : Bytes) (clai
     (pf : BinPcsVerify.Proof) (t tBare : Transcript)
     (hAlign : bindBound t = bindStatement (.turboShake r.target.digestBytes) r root claims tBare) :
     verifyBoundWithWords r root claims none pf t = BinPcsVerify.verify (.turboShake r.target.digestBytes) r root claims pf tBare := by
-  unfold verifyBoundWithWords BinPcsVerify.verify wcBad
+  unfold verifyBoundWithWords BinPcsVerify.verify BinPcsVerify.verifyAt wcBad
   simp only [Bool.false_eq_true, ↓reduceIte, coinsBound_eq_coins _ r root claims pf t tBare hAlign]
   rfl
 
@@ -752,7 +752,7 @@ theorem verifyBoundWithWords_none_eq_binPcsVerify (r : Row) (root : Bytes) (clai
 theorem verifyBoundWithWords_none_eq_verifyBound (r : Row) (root : Bytes) (claims : List (Claim E))
     (pf : BinPcsVerify.Proof) (t : Transcript) :
     verifyBoundWithWords r root claims none pf t = BinPcsVerify.verifyBound (.turboShake r.target.digestBytes) r root claims pf t := by
-  unfold verifyBoundWithWords BinPcsVerify.verifyBound wcBad sumcheckOkWithWords BinPcsVerify.sumcheckOk
+  unfold verifyBoundWithWords BinPcsVerify.verifyBound BinPcsVerify.verifyAt wcBad sumcheckOkWithWords BinPcsVerify.sumcheckOk
   simp only [Bool.false_eq_true, ↓reduceIte]
 
 /-- Exact acceptance characterization of `verifyBoundWithWords`. -/

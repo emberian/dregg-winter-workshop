@@ -14,7 +14,9 @@ The module imports nothing beyond the prelude (`lean-c-link` compiles it on its 
 
 ## What is compiled so far
 
-* The transcript's replay of an opening inside a proof (`BinPcsVerify.coinsBound`): `coinsBound`.
+* The statement's binding (`bind_statement`): a bare opening's statement absorbed (`bindBare`),
+  or the transcript aligned for an opening inside a proof (`bindC`, by the binding word).
+* The transcript's replay after the binding (`BinPcsVerify.coinsFrom`): `coinsAfter`.
 * The checks before the query phase: the claims and the proof's lengths (`claimsOk`, `shapeOk`),
   the ring-switching column checks (`colsC`, `colsOk`), the sum-check's last claim (`sumcheckC`,
   `sumcheckOk`: `claimGo` from `sigmaOf`, against `finalEvalOf` times `wEvalOf`, with
@@ -53,6 +55,8 @@ that pushes returns the token, its value pushed last.
   | 7 | the Merkle suite: `2` for Keccak trees, plus `4` times the width's code (`0` at 48 bytes, `1` at 32, `2` at 40) |
   | 8, 9 | `2^d0`, the number of stages |
   | `10 + j` | stage `j`'s number of folds |
+  | `10 + nStages` | the binding (`bindW`): `0` an opening inside a proof, `1` a bare opening |
+  | `11 + nStages` on | `0`, or a claim on the committed words (`wcBase`) |
 
 * `pext k i`: a `GF(2^320)` value the proof sends, as a handle: `k = 0` the lanes (claim `i / 64`,
   lane `i % 64`), `k = 1` the sum-check's rounds (round `i / 2`, `c0` at even `i`, `c2` at odd),
@@ -68,6 +72,8 @@ that pushes returns the token, its value pushed last.
 * `align`, `absorbWord t w`, `absorbExt t h` (its five limbs, `c₀` first), `drawExt t` (five drawn
   words as an element, pushed on the scratch list), `drawWord t` (one drawn word, read back with
   `drawn`): `BinTranscript`'s `align`, `absorb_word`, `absorb_ext`, `challenge_ext`, `draw_word`.
+* `digWord t h i`: word `i` (little-endian) of the digest `h` of the digest list, zero past it
+  (the commitment root's words, which a bare opening absorbs).
 * `assertZero t h`: the evaluation is refused unless `h` is zero; the token unchanged.
 * `claim k i`: the claims the opening is checked against: `k = 0` their number, `k = 1` the
   number of coordinates of claim `i`'s point; zero past them. `cpt i j`, `cval i`: claim `i`'s
@@ -139,6 +145,7 @@ set_option autoImplicit false
 @[extern "bp_sib", never_extract] opaque cSib : UInt64 → UInt64 → UInt64 → UInt64 → UInt64
 @[extern "bp_len_d", never_extract] opaque cLenD : UInt64 → UInt64 → UInt64
 @[extern "bp_assert_dig_eq", never_extract] opaque cAssertDigEq : UInt64 → UInt64 → UInt64 → UInt64 → UInt64
+@[extern "bp_dig_word", never_extract] opaque cDigWord : UInt64 → UInt64 → UInt64 → UInt64 → UInt64
 
 /-- The operations the code is written over: handles `H`, tokens `T`. -/
 class Ops (H : Type) (T : outParam Type) where
@@ -189,6 +196,7 @@ class Ops (H : Type) (T : outParam Type) where
   sib : T → UInt64 → UInt64 → T
   lenD : T → UInt64
   assertDigEq : T → UInt64 → UInt64 → T
+  digWord : T → UInt64 → UInt64 → UInt64
 
 /-- A handle of the evaluation whose state the caller passes as `cx`. -/
 def Hd (_ : UInt64) : Type := UInt64
@@ -244,6 +252,7 @@ instance instHd (cx : UInt64) : Ops (Hd cx) (Tk cx) where
   sib := cSib cx
   lenD := cLenD cx
   assertDigEq := cAssertDigEq cx
+  digWord := cDigWord cx
 
 theorem pred_lt {j : UInt64} (h : 0 < j) : (j - 1).toNat < j.toNat := by
   have h' : 0 < j.toNat := UInt64.lt_iff_toNat_lt.1 h
@@ -319,7 +328,7 @@ section ops
 
 variable {H T : Type} [Ops H T]
 
-/-! ## The transcript's coins (`BinPcsVerify.coinsBound`) -/
+/-! ## The transcript's coins (`BinPcsVerify.coinsFrom`) -/
 
 /-- Absorb the proof's values `pext k i, …, pext k (i + n - 1)`. -/
 def absorbExts (k : UInt64) (i n : UInt64) (t : T) : T :=
@@ -386,13 +395,13 @@ def sampleQueries (bits n : UInt64) (t : T) : T :=
 termination_by n.toNat
 decreasing_by exact pred_lt h
 
-/-- **The coins of an opening inside a proof** (`BinPcsVerify.coinsBound`): align, absorb the
-lanes, draw `eta` and `alpha`, the fold rounds stage by stage with the inner roots between them,
-absorb the final polynomial, the tail rounds, absorb the grinding nonce and draw the grinding word,
-then the query indices. Pushed: `eta`, `alpha`, every round's pair (a tail round's as `(r, 0)`);
-on the word list the grinding word, then the indices in the order drawn. -/
-def coinsBound (t : T) : T :=
-  let t := Ops.align (H := H) t
+/-- **The coins of an opening, from a transcript that has bound its statement**
+(`BinPcsVerify.coinsFrom`): absorb the lanes, draw `eta` and `alpha`, the fold rounds stage by
+stage with the inner roots between them, absorb the final polynomial, the tail rounds, absorb the
+grinding nonce and draw the grinding word, then the query indices. Pushed: `eta`, `alpha`, every
+round's pair (a tail round's as `(r, 0)`); on the word list the grinding word, then the indices in
+the order drawn. -/
+def coinsAfter (t : T) : T :=
   let t := absorbLanes (H := H) 0 (Ops.pword (H := H) 0 0) t
   let t := Ops.drawExt (H := H) (Ops.drawExt (H := H) t)
   let t := stages (H := H) 0 0 (nStages H) t
@@ -406,10 +415,69 @@ def coinsBound (t : T) : T :=
 no phase pushes either past `2^31`, so the compiled token `len t + 2^32 lenW t` never carries. -/
 @[inline] def room (t : T) : Bool := Ops.len (H := H) t < 0x40000000 && Ops.lenW (H := H) t < 0x40000000
 
-/-- `coinsBound` on a statement the code takes (`wordsOk`) and a token with `room`; else the
-evaluation is refused. -/
-def coinsBoundChecked (t : T) : T :=
-  if wordsOk H && room (H := H) t then coinsBound (H := H) t else Ops.assertZero t (Ops.one : H)
+/-! ## The statement's binding (`bind_statement`) -/
+
+/-- Word `10 + nStages`: the binding, `0` for an opening inside a proof, `1` for a bare one. -/
+@[inline] def bindW (H : Type) {T : Type} [Ops H T] : UInt64 := rd H (10 + nStages H)
+
+/-- Word `wcBase`: `0`, or one more than the word claim's number of terms. -/
+@[inline] def wcBase (H : Type) {T : Type} [Ops H T] : UInt64 := 11 + nStages H
+
+/-- Whether the statement carries a word claim. -/
+@[inline] def wcPresent (H : Type) {T : Type} [Ops H T] : Bool := rd H (wcBase H) != 0
+
+/-- The word claim's number of terms. -/
+@[inline] def wcTerms (H : Type) {T : Type} [Ops H T] : UInt64 := rd H (wcBase H) - 1
+
+/-- Absorb the statement's words `i, …, i + n - 1`. -/
+def absorbStmt (i n : UInt64) (t : T) : T :=
+  if h : 0 < n then absorbStmt (i + 1) (n - 1) (Ops.absorbWord (H := H) t (Ops.word H i)) else t
+termination_by n.toNat
+decreasing_by exact pred_lt h
+
+/-- Absorb coordinates `j, …, j + n - 1` of claim `i`'s point. -/
+def absorbPt (i j n : UInt64) (t : T) : T :=
+  if h : 0 < n then absorbPt i (j + 1) (n - 1) (Ops.absorbExt t (Ops.cpt (H := H) i j)) else t
+termination_by n.toNat
+decreasing_by exact pred_lt h
+
+/-- Absorb claims `i, …, i + n - 1`: each one's point, then its value. -/
+def absorbClaims (i n : UInt64) (t : T) : T :=
+  if h : 0 < n then
+    absorbClaims (i + 1) (n - 1) (Ops.absorbExt (absorbPt (H := H) i 0 (Ops.claim H 1 i) t) (Ops.cval (H := H) i))
+  else t
+termination_by n.toNat
+decreasing_by exact pred_lt h
+
+/-- Absorb words `i, …, i + n - 1` of the digest `rh`. -/
+def absorbDig (rh i n : UInt64) (t : T) : T :=
+  if h : 0 < n then absorbDig rh (i + 1) (n - 1) (Ops.absorbWord (H := H) t (Ops.digWord (H := H) t rh i)) else t
+termination_by n.toNat
+decreasing_by exact pred_lt h
+
+/-- **A bare opening's statement** (`bind_pcs_statement`, `BinPcsVerify.bindStatementWith`): the
+descriptor's words, the number of claims, each claim's point and value, with a word claim its
+number of terms then its terms' and value's words (`6 n + 5` statement words), then the commitment
+root, the digest `rh`, as its `digestBytes / 8` words. -/
+def bindBare (rh : UInt64) (t : T) : T :=
+  let t := absorbStmt (H := H) 0 (10 + nStages H) t
+  let K := Ops.claim H 0 0
+  let t := absorbClaims (H := H) 0 K (Ops.absorbWord (H := H) t K)
+  let t := if wcPresent H then
+      absorbStmt (H := H) (wcBase H + 1) (6 * wcTerms H + 5) (Ops.absorbWord (H := H) t (wcTerms H))
+    else t
+  absorbDig (H := H) rh 0 (digestBytes H >>> 3) t
+
+/-- **The statement's binding** (`bind_statement`): with binding word `1` the bare opening's
+statement absorbed (`bindBare`), else the transcript aligned (`BinPcsVerify.bindBound`, an opening
+inside a proof). Nothing is pushed. -/
+def bindC (rh : UInt64) (t : T) : T :=
+  if bindW H == 1 then bindBare (H := H) rh t else Ops.align (H := H) t
+
+/-- The binding and the coins (`bindC`, `coinsAfter`) on a statement the code takes (`wordsOk`)
+and a token with `room`; else the evaluation is refused. -/
+def coinsChecked (rh : UInt64) (t : T) : T :=
+  if wordsOk H && room (H := H) t then coinsAfter (H := H) (bindC (H := H) rh t) else Ops.assertZero t (Ops.one : H)
 
 /-! ## The checks before and after the coins -/
 
@@ -750,38 +818,31 @@ def sumcheckC (c0 : UInt64) (t : T) : T :=
 
 /-! ## The checks before the query phase -/
 
-/-- The checks of `verifyBound` before the query phase, on a statement and proof the code takes:
-the coins (`coinsBound`), the column checks, the sum-check's last claim, the grinding checks. -/
+/-- The checks of `verifyAt` before the query phase, on a statement and proof the code takes and a
+transcript that has bound the statement: the coins (`coinsAfter`), the column checks, the
+sum-check's last claim, the grinding checks. -/
 def algebra (t : T) : T :=
   let c0 := Ops.len (H := H) t
   let w0 := Ops.lenW (H := H) t
-  let t := colsC (H := H) (coinsBound (H := H) t)
+  let t := colsC (H := H) (coinsAfter (H := H) t)
   let t := sumcheckC (H := H) c0 t
   if powOk H (Ops.getW (H := H) t w0) then t else Ops.assertZero t (Ops.one : H)
 
-/-- `algebra` when the code takes the statement (`wordsOk`), the claims (`claimsOk`) and the
-proof's lengths (`shapeOk`) and the token has `room`; else the evaluation is refused. -/
-def algebraChecked (t : T) : T :=
-  if wordsOk H && room (H := H) t && claimsOk H && shapeOk H then algebra (H := H) t
+/-- The binding (`bindC`) and `algebra` when the code takes the statement (`wordsOk`), the claims
+(`claimsOk`) and the proof's lengths (`shapeOk`) and the token has `room`; else the evaluation is
+refused. -/
+def algebraChecked (rh : UInt64) (t : T) : T :=
+  if wordsOk H && room (H := H) t && claimsOk H && shapeOk H then algebra (H := H) (bindC (H := H) rh t)
   else Ops.assertZero t (Ops.one : H)
 
 /-! ## A claim on the committed words (`WordClaim`, `verify_bound_with_words`)
 
-The statement may carry, after the descriptor, a claim `V~(r') = value` on the committed words,
-`V~(r) = Σ_j w_j eq(r, idx_j)` (`UniformZkByteVerify.WordClaim.mle`). From word `wcBase = 10 +
-nStages`: `0` when there is none, else `1 + n` for `n` terms; then per term `j` its index (word
-`wcBase + 1 + 6 j`) and its weight's five limbs (`c₀` first); then the value's five limbs. The
-claim enters the sum-check's last claim as the `K`-th batched claim does (`sumcheckOkWithWords`):
-`σ + η^K value` and `W~(r') + η^K V~(r')`. -/
-
-/-- Word `wcBase`: `0`, or one more than the word claim's number of terms. -/
-@[inline] def wcBase (H : Type) {T : Type} [Ops H T] : UInt64 := 10 + nStages H
-
-/-- Whether the statement carries a word claim. -/
-@[inline] def wcPresent (H : Type) {T : Type} [Ops H T] : Bool := rd H (wcBase H) != 0
-
-/-- The word claim's number of terms. -/
-@[inline] def wcTerms (H : Type) {T : Type} [Ops H T] : UInt64 := rd H (wcBase H) - 1
+The statement may carry, after the descriptor and the binding word, a claim `V~(r') = value` on
+the committed words, `V~(r) = Σ_j w_j eq(r, idx_j)` (`UniformZkByteVerify.WordClaim.mle`). From word
+`wcBase = 11 + nStages`: `0` when there is none, else `1 + n` for `n` terms; then per term `j` its
+index (word `wcBase + 1 + 6 j`) and its weight's five limbs (`c₀` first); then the value's five
+limbs. The claim enters the sum-check's last claim as the `K`-th batched claim does
+(`sumcheckOkWithWords`): `σ + η^K value` and `W~(r') + η^K V~(r')`. -/
 
 /-- The element whose limbs are the statement words `b + k, …, b + k + n - 1`, the first lowest:
 `ofG w_k + Y (ofG w_(k+1) + Y (…))` (`BinPcsVerify.extOf`). -/
@@ -867,7 +928,7 @@ def sumcheckWC (c0 : UInt64) (t : T) : T :=
 def algebraWC (t : T) : T :=
   let c0 := Ops.len (H := H) t
   let w0 := Ops.lenW (H := H) t
-  let t := colsC (H := H) (coinsBound (H := H) t)
+  let t := colsC (H := H) (coinsAfter (H := H) t)
   let t := sumcheckWC (H := H) c0 t
   if powOk H (Ops.getW (H := H) t w0) then t else Ops.assertZero t (Ops.one : H)
 
@@ -1371,14 +1432,16 @@ def queryStages (c0 tb qb nq rh : UInt64) (t : T) : T :=
 
 /-! ## The verifier, one entry -/
 
-/-- **The verifier of an opening inside a proof** (`BinPcsVerify.verifyBound`), the commitment
-root the digest `rh`: on a statement the code takes (`wordsOk`), claims it takes (`claimsOk`), a
-proof of the row's lengths (`shapeOk`) and a token with `room`, the checks before the query phase
-(`algebra`: the coins from scratch entry `len t`, the grinding word and the drawn fiber indices
-from word `lenW t`), the twiddle table, the drawn indices sorted (`msortGo`) and without repeats
-(`dedupGo`, from word `qb`), then the query phase (`queryStages`); else the evaluation is refused. -/
+/-- **The opening's verifier** (`BinPcsVerify.verifyAt` at the coins of the binding), the
+commitment root the digest `rh`: on a statement the code takes (`wordsOk`), claims it takes
+(`claimsOk`), a proof of the row's lengths (`shapeOk`) and a token with `room`, the binding
+(`bindC`), the checks before the query phase (`algebra`: the coins from scratch entry `len t`, the
+grinding word and the drawn fiber indices from word `lenW t`), the twiddle table, the drawn indices
+sorted (`msortGo`) and without repeats (`dedupGo`, from word `qb`), then the query phase
+(`queryStages`); else the evaluation is refused. -/
 def verifyBoundC (rh : UInt64) (t : T) : T :=
   if wordsOk H && room (H := H) t && claimsOk H && shapeOk H then
+    let t := bindC (H := H) rh t
     let c0 := Ops.len (H := H) t
     let w0 := Ops.lenW (H := H) t
     let t := algebra (H := H) t
@@ -1390,10 +1453,11 @@ def verifyBoundC (rh : UInt64) (t : T) : T :=
     queryStages (H := H) c0 tb qb (Ops.lenW (H := H) t - qb) rh t
   else refuse (H := H) t
 
-/-- **The verifier of an opening inside a proof with a word claim** (`UniformZkByteVerify.verifyBoundWithWords`):
-`verifyBoundC` with the word claim's checks (`wcOk`) and sum-check (`algebraWC`). -/
+/-- **The opening's verifier with a word claim** (`BinPcsCWcVerify.verifyWordsAt` at the coins of
+the binding): `verifyBoundC` with the word claim's checks (`wcOk`) and sum-check (`algebraWC`). -/
 def verifyBoundWC (rh : UInt64) (t : T) : T :=
   if wordsOk H && room (H := H) t && claimsOk H && wcOk H && shapeOk H then
+    let t := bindC (H := H) rh t
     let c0 := Ops.len (H := H) t
     let w0 := Ops.lenW (H := H) t
     let t := algebraWC (H := H) t
@@ -1405,10 +1469,13 @@ def verifyBoundWC (rh : UInt64) (t : T) : T :=
     queryStages (H := H) c0 tb qb (Ops.lenW (H := H) t - qb) rh t
   else refuse (H := H) t
 
-/-- **The one entry**: `verifyBoundWC` when the statement carries a word claim (`wcPresent`),
-else `verifyBoundC`. -/
+/-- **The one entry**: on a binding word of `0` (inside a proof) or `1` (bare), `verifyBoundWC`
+when the statement carries a word claim (`wcPresent`), else `verifyBoundC`; on any other binding
+word the evaluation is refused. -/
 def verifyBoundAll (rh : UInt64) (t : T) : T :=
-  if wcPresent H then verifyBoundWC (H := H) rh t else verifyBoundC (H := H) rh t
+  if bindW H ≤ 1 then
+    if wcPresent H then verifyBoundWC (H := H) rh t else verifyBoundC (H := H) rh t
+  else refuse (H := H) t
 
 end ops
 
@@ -1417,15 +1484,16 @@ end ops
 /-- `1` when the statement is one the code computes on exactly (`wordsOk`), else `0`. -/
 @[export bp_words_ok] def wordsOkC (cx : UInt64) : UInt64 := if wordsOk (Hd cx) then 1 else 0
 
-/-- The coins of an opening inside a proof (`coinsBound`) from the token `t`; the token after
-them (`coinsBoundChecked`: words the code does not take refuse the evaluation at once). -/
-@[export bp_coins_bound] def coinsBoundC (cx t : UInt64) : UInt64 :=
-  coinsBoundChecked (H := Hd cx) (T := Tk cx) t
+/-- The binding and the coins (`bindC`, `coinsAfter`) from the token `t`, the commitment root the
+digest `rh`; the token after them (`coinsChecked`: words the code does not take refuse the
+evaluation at once). -/
+@[export bp_coins] def coinsE (cx t rh : UInt64) : UInt64 :=
+  coinsChecked (H := Hd cx) (T := Tk cx) rh t
 
-/-- The checks of an opening inside a proof before its query phase (`algebraChecked`) from the
-token `t`; the token after them. -/
-@[export bp_algebra] def algebraC (cx t : UInt64) : UInt64 :=
-  algebraChecked (H := Hd cx) (T := Tk cx) t
+/-- The binding and the checks of an opening before its query phase (`algebraChecked`) from the
+token `t`, the commitment root the digest `rh`; the token after them. -/
+@[export bp_algebra] def algebraC (cx t rh : UInt64) : UInt64 :=
+  algebraChecked (H := Hd cx) (T := Tk cx) rh t
 
 /-- The twiddle table (`twTable`) pushed from the token `t`; the token after it. -/
 @[export bp_tw_table] def twTableC (cx t : UInt64) : UInt64 := twTable (H := Hd cx) (T := Tk cx) t
@@ -1452,9 +1520,9 @@ of them), the commitment root the digest `rh`; the token after them. -/
 @[export bp_query_stages] def queryStagesC (cx t c0 tb qb nq rh : UInt64) : UInt64 :=
   queryStages (H := Hd cx) (T := Tk cx) c0 tb qb nq rh t
 
-/-- **The opening's verifier** (`verifyBoundAll`: `verifyBoundC`, or `verifyBoundWC` when the
-statement carries a word claim) from the token `t`, the commitment root the digest `rh`; the token
-after it. -/
+/-- **The opening's verifier** (`verifyBoundAll`: by the binding word bare or inside a proof,
+`verifyBoundC`, or `verifyBoundWC` when the statement carries a word claim) from the token `t`, the
+commitment root the digest `rh`; the token after it. -/
 @[export bp_verify_bound] def verifyBoundE (cx t rh : UInt64) : UInt64 :=
   verifyBoundAll (H := Hd cx) (T := Tk cx) rh t
 

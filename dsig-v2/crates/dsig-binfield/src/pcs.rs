@@ -2255,7 +2255,7 @@ impl BoundStatement {
 /// How an opening's statement enters the transcript: a bare opening binds its parameters, root
 /// and claims; an opening inside a proof binds what its [`BoundStatement`] did not.
 #[derive(Clone, Copy)]
-enum Binding<'a> {
+pub enum Binding<'a> {
     Bare,
     InProof(&'a BoundStatement),
 }
@@ -3348,7 +3348,9 @@ fn canopy_path_openings<E: ChallengeField>(
     (openings, canopies)
 }
 
-/// Verify `proof` for `claims` against `commitment`.
+/// Verify `proof` for `claims` against `commitment`: the field's own verifier
+/// ([`ChallengeField::verify_opening`]), at `GF(2^320)` the compiled Lean `BinPcsC.verifyBoundAll`
+/// with the bare binding.
 pub fn verify<E: ChallengeField>(
     params: &BinPcsParams,
     commitment: &BinCommitment,
@@ -3356,7 +3358,7 @@ pub fn verify<E: ChallengeField>(
     proof: &BinPcsProof<E>,
     t: &mut BinTranscript,
 ) -> Result<(), BinPcsError> {
-    verify_inner(Binding::Bare, params, commitment, claims, None, proof, None, FiberWire::Full, t)
+    E::verify_opening(Binding::Bare, params, commitment, claims, None, proof, FiberWire::Full, t)
 }
 
 /// [`verify`] with a claim on the committed words beside the evaluation claims ([`WordClaim`]).
@@ -3368,7 +3370,7 @@ pub fn verify_with_words<E: ChallengeField>(
     proof: &BinPcsProof<E>,
     t: &mut BinTranscript,
 ) -> Result<(), BinPcsError> {
-    verify_inner(Binding::Bare, params, commitment, claims, Some(words), proof, None, FiberWire::Full, t)
+    E::verify_opening(Binding::Bare, params, commitment, claims, Some(words), proof, FiberWire::Full, t)
 }
 
 /// Verify `proof` for `claims` against `commitment` with an external consensus PoW header/nonce
@@ -3385,8 +3387,8 @@ pub fn verify_with_external_pow<E: ChallengeField>(
 }
 
 /// [`verify`] for an opening inside a proof that bound `bound` before it: the field's own verifier
-/// ([`ChallengeField::verify_bound_opening`]), at `GF(2^320)` the compiled Lean
-/// `BinPcsC.verifyBoundC`.
+/// ([`ChallengeField::verify_opening`]), at `GF(2^320)` the compiled Lean `BinPcsC.verifyBoundAll`
+/// with the binding of an opening inside a proof.
 pub fn verify_bound<E: ChallengeField>(
     bound: &BoundStatement,
     commitment: &BinCommitment,
@@ -3394,14 +3396,16 @@ pub fn verify_bound<E: ChallengeField>(
     proof: &BinPcsProof<E>,
     t: &mut BinTranscript,
 ) -> Result<(), BinPcsError> {
-    E::verify_bound_opening(bound, commitment, claims, None, proof, FiberWire::Full, t)
+    E::verify_opening(Binding::InProof(bound), &bound.params, commitment, claims, None, proof, FiberWire::Full, t)
 }
 
-/// [`verify_bound_with_words`] as the Rust replay (`verify_inner`): the verifier at a field the
-/// compiled `BinPcsC` has no width for yet (`GF(2^192)`), and at `GF(2^320)` for the statements it
-/// does not cover (the canopy-path encoding, the reduced fiber encoding).
-pub(crate) fn verify_bound_replay<E: ChallengeField>(
-    bound: &BoundStatement,
+/// The opening's verifier as the Rust replay (`verify_inner`): the verifier at a field the compiled
+/// `BinPcsC` has no width for yet (`GF(2^192)`), and at `GF(2^320)` for the statements it does not
+/// cover (the canopy-path encoding, the reduced fiber encoding).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_replay<E: ChallengeField>(
+    binding: Binding<'_>,
+    params: &BinPcsParams,
     commitment: &BinCommitment,
     claims: &[(Vec<E>, E)],
     words: Option<&WordClaim<E>>,
@@ -3409,7 +3413,7 @@ pub(crate) fn verify_bound_replay<E: ChallengeField>(
     wire: FiberWire,
     t: &mut BinTranscript,
 ) -> Result<(), BinPcsError> {
-    verify_inner(Binding::InProof(bound), &bound.params, commitment, claims, words, proof, None, wire, t)
+    verify_inner(binding, params, commitment, claims, words, proof, None, wire, t)
 }
 
 /// [`verify_with_words`] for an opening inside a proof that bound `bound` before it (`pub(crate)`:
@@ -3424,7 +3428,7 @@ pub(crate) fn verify_bound_with_words<E: ChallengeField>(
     wire: FiberWire,
     t: &mut BinTranscript,
 ) -> Result<(), BinPcsError> {
-    E::verify_bound_opening(bound, commitment, claims, words, proof, wire, t)
+    E::verify_opening(Binding::InProof(bound), &bound.params, commitment, claims, words, proof, wire, t)
 }
 
 /// [`verify_with_external_pow`] for an opening inside a proof that bound `bound` before it.
@@ -4709,7 +4713,11 @@ mod tests {
             });
             let check = |p: &BinPcsProof| with_drawn(chosen.clone(), || verify(&params, &comm, &claims, p, &mut BinTranscript::new(ctx)));
             check(&proof).unwrap();
-            with_drawn(chosen.clone(), || verify(&merged, &comm, &claims, &merged_proof, &mut BinTranscript::new(ctx))).unwrap();
+            // The merged encoding through the Rust replay, which reads the chosen indices.
+            with_drawn(chosen.clone(), || {
+                verify_replay(Binding::Bare, &merged, &comm, &claims, None, &merged_proof, FiberWire::Full, &mut BinTranscript::new(ctx))
+            })
+            .unwrap();
 
             let h0 = params.word_vars + params.log_inv_rate - params.fold_schedule[0];
             let f0 = 1usize << params.fold_schedule[0];
@@ -4871,14 +4879,15 @@ mod tests {
         assert_eq!(proof.fold_terms.len(), total_folds);
         assert_eq!(proof.final_coeffs.len(), (1 << params.final_vars) + 1);
 
-        // The final polynomial changed in a low coefficient: the sum-check's last claim no longer holds.
+        // The final polynomial changed in a low coefficient: the sum-check's last claim no longer
+        // holds (the compiled `BinPcsC.sumcheckC`'s check refuses).
         let mut bad = proof.clone();
         bad.final_coeffs[3] ^= BinExt::ONE;
-        assert_eq!(check(&bad), Err(BinPcsError::Sumcheck));
+        assert_eq!(check(&bad), Err(BinPcsError::Refused));
         // Its high coefficient is bound by the transcript before the tail rounds.
         let mut bad = proof.clone();
         *bad.final_coeffs.last_mut().unwrap() ^= BinExt::ONE;
-        assert_eq!(check(&bad), Err(BinPcsError::Sumcheck));
+        assert_eq!(check(&bad), Err(BinPcsError::Refused));
         // A round message of the folding rounds, and of the last rounds.
         for k in [0, total_folds - 1, total_folds, params.word_vars - 1] {
             let mut bad = proof.clone();
@@ -4891,21 +4900,22 @@ mod tests {
             bad.fold_terms[k][i] ^= BinExt::ONE;
             assert!(check(&bad).is_err(), "fold term {k}.{i}");
         }
-        // A sent symbol of a stage-1 fiber fails that tree's Merkle check.
+        // A sent symbol of a stage-1 fiber fails that tree's Merkle check (`BinPcsC.merkleStage`).
         let mut bad = proof.clone();
         bad.openings[1].ext_fibers[0] ^= BinExt::ONE;
-        assert_eq!(check(&bad), Err(BinPcsError::Merkle { tree: 1 }));
-        // The folded symbols are not sent: one more or one fewer symbol is a shape error.
+        assert_eq!(check(&bad), Err(BinPcsError::Refused));
+        // The folded symbols are not sent: one more or one fewer symbol fails the opening's lengths
+        // (`BinPcsC.stagesC`).
         let mut bad = proof.clone();
         bad.openings[1].ext_fibers.pop();
-        assert_eq!(check(&bad), Err(BinPcsError::Shape));
+        assert_eq!(check(&bad), Err(BinPcsError::Refused));
         let mut bad = proof.clone();
         bad.openings[1].ext_fibers.push(BinExt::ZERO);
-        assert_eq!(check(&bad), Err(BinPcsError::Shape));
-        // A `beta` term too few is a shape error.
+        assert_eq!(check(&bad), Err(BinPcsError::Refused));
+        // A `beta` term too few fails the proof's lengths (`BinPcsC.shapeOk`).
         let mut bad = proof.clone();
         bad.fold_terms.pop();
-        assert_eq!(check(&bad), Err(BinPcsError::Shape));
+        assert_eq!(check(&bad), Err(BinPcsError::Refused));
         // The same shape at the other target is other parameters, and they refuse the proof.
         let qrom = BinPcsParams::new_with_schedule(19, 2, vec![4, 2], 7, BinTarget::Qrom128, 0).unwrap();
         assert!(verify(&qrom, &comm, &claims, &proof, &mut BinTranscript::new(b"fused")).is_err());

@@ -7,7 +7,7 @@ parsed proof only that its lists fit what the compiled instance reads exactly: 6
 list, and every count and the grinding nonce below `2^64` (most below `2^24`). `decodeProof_fits`
 proves that every proof `BinPcsVerify.decodeProof db` returns has them (`Fits`), so the one
 hypothesis about the prover's bytes those theorems keep is the parse precondition: the struct the
-Rust verifier reads is the one `decodeProof` returns on the same bytes. `coinsBound_model_of_decode`,
+Rust verifier reads is the one `decodeProof` returns on the same bytes. `coinsAfter_model_of_decode`,
 `shapeOk_model_of_decode` and `powOk_model_of_decode` are the earlier theorems in that form. -/
 
 namespace Dsig.Verifier.BinPcsCFits
@@ -159,14 +159,14 @@ variable [Permutation] (ms : MerkleSuite) (r : Row) (hr : rowOk r = true) (claim
   (db : Nat) (bytes : Bytes) (pf : Proof) (hdec : decodeProof db bytes = some pf)
 include hr hdec
 
-/-- `BinPcsCCoins.coinsBound_model` on a parsed proof. -/
-theorem coinsBound_model_of_decode (hdb : ms.db ∈ digestWidths) (tk : Tok) :
-    let c := Spine.BinPcsVerify.coinsBound ms r pf tk.tr
-    let tk' := BinPcsC.coinsBound (H := V (descriptorWords ms r ++ Xw) pf claims) tk
+/-- `BinPcsCCoins.coinsAfter_model` on a parsed proof. -/
+theorem coinsAfter_model_of_decode (hdb : ms.db ∈ digestWidths) (tk : Tok) :
+    let c := Spine.BinPcsVerify.coinsFrom ms r pf tk.tr
+    let tk' := BinPcsC.coinsAfter (H := V (descriptorWords ms r ++ Xw) pf claims) tk
     tk'.s = tk.s ++ c.eta :: c.alpha :: BinPcsCCoins.pairsFlat c.rs ∧
       tk'.ws = tk.ws ++ (c.powWord :: c.qIdx).map UInt64.ofNat ∧ tk'.ok = tk.ok ∧ tk'.ds = tk.ds :=
   have hf := decodeProof_fits db bytes pf hdec
-  BinPcsCCoins.coinsBound_model (Xw := Xw) (pf := pf) (claims := claims) ms r hr hdb hf.lanes64 (by have := hf.lanes; omega)
+  BinPcsCCoins.coinsAfter_model (Xw := Xw) (pf := pf) (claims := claims) ms r hr hdb hf.lanes64 (by have := hf.lanes; omega)
     (by have := hf.final; omega) tk
 
 /-- `BinPcsCChecks.shapeOk_model` on a parsed proof. -/
@@ -183,7 +183,7 @@ theorem powOk_model_of_decode (w : UInt64) :
 
 end decode
 
-#assert_std_axioms opening_fits decodeProof_fits Fits.lengthM_lt coinsBound_model_of_decode shapeOk_model_of_decode
+#assert_std_axioms opening_fits decodeProof_fits Fits.lengthM_lt coinsAfter_model_of_decode shapeOk_model_of_decode
   powOk_model_of_decode
 
 end Dsig.Verifier.BinPcsCFits
