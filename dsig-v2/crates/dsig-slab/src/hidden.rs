@@ -49,7 +49,6 @@
 
 use dsig_binfield::zk_masks::SparseQuery;
 use dsig_binfield::{BinExt, BinTranscript, ChallengeField};
-use dsig_field::Field;
 use dsig_field::rng::XofRng;
 
 use crate::layout::Layout;
@@ -170,20 +169,20 @@ pub fn verify_quad_rounds<E: ChallengeField, A: Algebra<E>>(
 
 /// A hidden value: `c + sum_i coeff_i bank[slot_i]`, slots ascending, no zero coefficient.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Hid {
-    pub c: BinExt,
-    pub terms: Vec<(usize, BinExt)>,
+pub struct Hid<E: ChallengeField = BinExt> {
+    pub c: E,
+    pub terms: Vec<(usize, E)>,
 }
 
-impl Hid {
+impl<E: ChallengeField> Hid<E> {
     /// The value of bank slot `slot`.
     pub fn slot(slot: usize) -> Self {
-        Self { c: BinExt::ZERO, terms: vec![(slot, BinExt::ONE)] }
+        Self { c: E::ZERO, terms: vec![(slot, E::ONE)] }
     }
 
     /// `sent + bank[slot]`: what a padded message stands for.
-    pub fn padded(sent: BinExt, slot: usize) -> Self {
-        Self { c: sent, terms: vec![(slot, BinExt::ONE)] }
+    pub fn padded(sent: E, slot: usize) -> Self {
+        Self { c: sent, terms: vec![(slot, E::ONE)] }
     }
 
     pub fn is_public(&self) -> bool {
@@ -191,21 +190,21 @@ impl Hid {
     }
 
     /// The value under the bank `bank` (prover side and tests).
-    pub fn eval(&self, bank: impl Fn(usize) -> BinExt) -> BinExt {
+    pub fn eval(&self, bank: impl Fn(usize) -> E) -> E {
         self.terms.iter().fold(self.c, |acc, &(s, k)| acc + k * bank(s))
     }
 }
 
-impl From<BinExt> for Hid {
-    fn from(c: BinExt) -> Self {
+impl<E: ChallengeField> From<E> for Hid<E> {
+    fn from(c: E) -> Self {
         Self { c, terms: Vec::new() }
     }
 }
 
-impl core::ops::Add for Hid {
-    type Output = Hid;
+impl<E: ChallengeField> core::ops::Add for Hid<E> {
+    type Output = Hid<E>;
 
-    fn add(self, rhs: Hid) -> Hid {
+    fn add(self, rhs: Hid<E>) -> Hid<E> {
         let mut terms = Vec::with_capacity(self.terms.len() + rhs.terms.len());
         let (mut x, mut y) = (self.terms.into_iter().peekable(), rhs.terms.into_iter().peekable());
         loop {
@@ -219,7 +218,7 @@ impl core::ops::Add for Hid {
                 (Some(_), None) => x.next().expect("peeked"),
                 (None, None) => break,
             };
-            if next.1 != BinExt::ZERO {
+            if next.1 != E::ZERO {
                 terms.push(next);
             }
         }
@@ -227,19 +226,19 @@ impl core::ops::Add for Hid {
     }
 }
 
-impl core::ops::Mul<BinExt> for Hid {
-    type Output = Hid;
+impl<E: ChallengeField> core::ops::Mul<E> for Hid<E> {
+    type Output = Hid<E>;
 
-    fn mul(self, k: BinExt) -> Hid {
-        if k == BinExt::ZERO {
-            return Hid::from(BinExt::ZERO);
+    fn mul(self, k: E) -> Hid<E> {
+        if k == E::ZERO {
+            return Hid::from(E::ZERO);
         }
         Hid { c: self.c * k, terms: self.terms.into_iter().map(|(s, x)| (s, x * k)).collect() }
     }
 }
 
-impl Val for Hid {
-    fn public_part(&self) -> BinExt {
+impl<E: ChallengeField> Val<E> for Hid<E> {
+    fn public_part(&self) -> E {
         self.c
     }
 }
@@ -1191,14 +1190,14 @@ pub trait Coprocessor<E: ChallengeField = BinExt> {
 /// Internals are `pub(crate)` so external crates cannot forge a `HiddenProof` from a transparent
 /// proof without going through [`crate::zk::ZkSlabProver::run_hidden`].
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HiddenProof<P> {
+pub struct HiddenProof<P, E: ChallengeField = BinExt> {
     pub(crate) inner: P,
-    pub(crate) products: Vec<BinExt>,
-    pub(crate) cross: Vec<BinExt>,
-    pub(crate) opened: Vec<BinExt>,
+    pub(crate) products: Vec<E>,
+    pub(crate) cross: Vec<E>,
+    pub(crate) opened: Vec<E>,
 }
 
-impl<P> HiddenProof<P> {
+impl<P, E: ChallengeField> HiddenProof<P, E> {
     /// Read-only access to the padded inner coprocessor proof payload.
     #[inline]
     pub fn inner(&self) -> &P {
@@ -1207,36 +1206,36 @@ impl<P> HiddenProof<P> {
 
     /// Read-only access to the padded product wires `w'`.
     #[inline]
-    pub fn products(&self) -> &[BinExt] {
+    pub fn products(&self) -> &[E] {
         &self.products
     }
 
     /// Read-only access to the padded product cross terms `t'`.
     #[inline]
-    pub fn cross(&self) -> &[BinExt] {
+    pub fn cross(&self) -> &[E] {
         &self.cross
     }
 
     /// Read-only access to the opened product check values `z`.
     #[inline]
-    pub fn opened(&self) -> &[BinExt] {
+    pub fn opened(&self) -> &[E] {
         &self.opened
     }
 
     /// Bytes of what the hiding run adds to the coprocessor's proof: three field elements per product.
     pub fn added_bytes(&self) -> usize {
-        dsig_binfield::BIN_EXT_BYTES * (self.products.len() + self.cross.len() + self.opened.len())
+        E::BYTES * (self.products.len() + self.cross.len() + self.opened.len())
     }
 
     /// Test-only tamper hook for cross-crate verifier tests (never compiled in production).
     #[cfg(any(test, feature = "test-tamper"))]
     #[doc(hidden)]
-    pub fn tamper_for_test(&mut self, f: impl FnOnce(&mut P, &mut [BinExt], &mut [BinExt], &mut [BinExt])) {
+    pub fn tamper_for_test(&mut self, f: impl FnOnce(&mut P, &mut [E], &mut [E], &mut [E])) {
         f(&mut self.inner, &mut self.products, &mut self.cross, &mut self.opened);
     }
 }
 
-impl<P: ApprovedHidingPayload> HiddenProof<P> {
+impl<P: ApprovedHidingPayload, E: ChallengeField> HiddenProof<P, E> {
     /// Encode a sealed hiding coprocessor proof onto `w` given the inner payload's canonical bytes
     /// (zero-padded to 64-bit word alignment).
     pub fn write_with(&self, w: &mut dsig_binfield::wire::Writer, inner_bytes: &[u8]) {
@@ -1254,8 +1253,8 @@ impl<P: ApprovedHidingPayload> HiddenProof<P> {
         w.exts(&self.opened);
     }
 
-    /// Decode a sealed hiding coprocessor proof from `r`, enforcing [`ApprovedHidingPayload::matches_hidden_shape`].
-    pub fn read_with(
+    /// Decode a sealed hiding coprocessor proof over `E` from `r`, enforcing [`ApprovedHidingPayload::matches_hidden_shape`].
+    pub fn decode_with(
         r: &mut dsig_binfield::wire::Reader<'_>,
         decode_inner: impl FnOnce(&[u8]) -> Option<P>,
     ) -> Option<Self> {
@@ -1266,10 +1265,10 @@ impl<P: ApprovedHidingPayload> HiddenProof<P> {
             return None;
         }
         let inner = decode_inner(inner_bytes)?;
-        let n_prod = r.count_within(usize::MAX, 3 * dsig_binfield::BIN_EXT_BYTES)?;
-        let products = r.exts(n_prod)?;
-        let cross = r.exts(n_prod)?;
-        let opened = r.exts(n_prod)?;
+        let n_prod = r.count_within(usize::MAX, 3 * E::BYTES)?;
+        let products = r.fields(n_prod)?;
+        let cross = r.fields(n_prod)?;
+        let opened = r.fields(n_prod)?;
         let shape = HiddenShape {
             sends: inner.payload_field_count()?,
             products: n_prod,
@@ -1278,6 +1277,13 @@ impl<P: ApprovedHidingPayload> HiddenProof<P> {
             return None;
         }
         Some(Self { inner, products, cross, opened })
+    }
+}
+
+impl<P: ApprovedHidingPayload> HiddenProof<P> {
+    /// [`HiddenProof::decode_with`] at `GF(2^320)`.
+    pub fn read_with(r: &mut dsig_binfield::wire::Reader<'_>, decode_inner: impl FnOnce(&[u8]) -> Option<P>) -> Option<Self> {
+        Self::decode_with(r, decode_inner)
     }
 }
 
@@ -1295,14 +1301,14 @@ fn masks_at<E>(_step: &str) -> crate::zk::ZkSlabError<E> {
 /// collected bank queries hold against `pads` (an honest prover stops on a false one), and returns the
 /// sealed [`HiddenProof`], hidden table claims `(point, Hid)`, and bank `SparseQuery` obligations.
 #[allow(clippy::type_complexity)]
-pub fn run_coprocessor_prover<C: Coprocessor>(
+pub fn run_coprocessor_prover<E: crate::intmul::MulField, C: Coprocessor<E>>(
     c: &C,
     bits: &Bits<'_>,
     base: usize,
-    pads: &[BinExt],
+    pads: &[E],
     rng: &mut XofRng,
     t: &mut BinTranscript,
-) -> Result<(HiddenProof<C::Proof>, Vec<(Vec<BinExt>, Hid)>, Vec<SparseQuery>), crate::zk::ZkSlabError<C::Error>> {
+) -> Result<(HiddenProof<C::Proof, E>, Vec<(Vec<E>, Hid<E>)>, Vec<SparseQuery<E>>), crate::zk::ZkSlabError<C::Error>> {
     let shape = c.hidden_shape(bits.layout);
     if pads.len() < shape.slots() {
         return Err(masks_at("pads"));
@@ -1329,7 +1335,7 @@ pub fn run_coprocessor_prover<C: Coprocessor>(
     }
     let ((products, cross, opened), queries) = rec.seal_prover(t).ok_or_else(|| masks_at("seal"))?;
     let fails = queries.iter().any(|q| {
-        q.terms.iter().fold(BinExt::ZERO, |acc, &(slot, coeff)| acc + coeff * pads[slot - base]) != q.value
+        q.terms.iter().fold(E::ZERO, |acc, &(slot, coeff)| acc + coeff * pads[slot - base]) != q.value
     });
     #[cfg(test)]
     let fails = fails && !KEEP_FALSE.get();
@@ -1341,13 +1347,13 @@ pub fn run_coprocessor_prover<C: Coprocessor>(
 
 /// Single-source hiding coprocessor verifier execution matching [`run_coprocessor_prover`].
 #[allow(clippy::type_complexity)]
-pub fn run_coprocessor_verifier<C: Coprocessor>(
+pub fn run_coprocessor_verifier<E: crate::intmul::MulField, C: Coprocessor<E>>(
     c: &C,
     layout: &Layout,
-    proof: &HiddenProof<C::Proof>,
+    proof: &HiddenProof<C::Proof, E>,
     base: usize,
     t: &mut BinTranscript,
-) -> Result<(Vec<(Vec<BinExt>, Hid)>, Vec<SparseQuery>), crate::zk::ZkSlabError<C::Error>> {
+) -> Result<(Vec<(Vec<E>, Hid<E>)>, Vec<SparseQuery<E>>), crate::zk::ZkSlabError<C::Error>> {
     let shape = c.hidden_shape(layout);
     if !proof.inner.matches_hidden_shape(shape)
         || proof.products.len() != shape.products
@@ -1656,35 +1662,35 @@ pub mod two_views {
     }
 }
 
-enum Side<'a> {
+enum Side<'a, E: ChallengeField> {
     /// The prover, replaying its own proof: `pads` are this block's slot values.
-    Prover { pads: &'a [BinExt] },
+    Prover { pads: &'a [E] },
     /// The verifier: `products` are the proof's `w'`.
-    Verifier { products: &'a [BinExt] },
+    Verifier { products: &'a [E] },
 }
 
 /// The hiding mode's algebra. Both parties run the coprocessor's verifier on one: the verifier to
 /// collect the linear queries, the prover (which knows the pads) to produce the products'
 /// messages as well.
-pub struct Recorder<'a> {
+pub struct Recorder<'a, E: ChallengeField = BinExt> {
     base: usize,
     shape: HiddenShape,
-    side: Side<'a>,
+    side: Side<'a, E>,
     sent: usize,
-    factors: Vec<(Hid, Hid)>,
-    products: Vec<BinExt>,
-    queries: Vec<SparseQuery>,
+    factors: Vec<(Hid<E>, Hid<E>)>,
+    products: Vec<E>,
+    queries: Vec<SparseQuery<E>>,
     bad: bool,
     #[cfg(test)]
-    pub(crate) forge_product: Option<BinExt>,
+    pub(crate) forge_product: Option<E>,
     #[cfg(test)]
     pub(crate) skip_product_check: bool,
     #[cfg(test)]
     checks: usize,
 }
 
-impl<'a> Recorder<'a> {
-    fn new(base: usize, shape: HiddenShape, side: Side<'a>) -> Self {
+impl<'a, E: crate::intmul::MulField> Recorder<'a, E> {
+    fn new(base: usize, shape: HiddenShape, side: Side<'a, E>) -> Self {
         Self {
             base,
             shape,
@@ -1705,23 +1711,23 @@ impl<'a> Recorder<'a> {
 
     /// The factors of every product so far, in the clear (prover side).
     #[cfg(any(test, feature = "hiding-check"))]
-    pub(crate) fn factor_values(&self) -> Vec<(BinExt, BinExt)> {
+    pub(crate) fn factor_values(&self) -> Vec<(E, E)> {
         self.factors.iter().map(|(a, b)| (self.value(a), self.value(b))).collect()
     }
 
     /// The prover's recorder for a block of `shape.slots()` slots at bank slot `base` with the
     /// values `pads`.
-    pub fn prover(base: usize, shape: HiddenShape, pads: &'a [BinExt]) -> Self {
+    pub fn prover(base: usize, shape: HiddenShape, pads: &'a [E]) -> Self {
         assert!(pads.len() >= shape.slots(), "one pad per slot");
         Self::new(base, shape, Side::Prover { pads })
     }
 
     /// The verifier's recorder, reading the padded products `products` of the proof.
-    pub fn verifier(base: usize, shape: HiddenShape, products: &'a [BinExt]) -> Self {
+    pub fn verifier(base: usize, shape: HiddenShape, products: &'a [E]) -> Self {
         Self::new(base, shape, Side::Verifier { products })
     }
 
-    fn value(&self, x: &Hid) -> BinExt {
+    fn value(&self, x: &Hid<E>) -> E {
         match self.side {
             Side::Prover { pads } => x.eval(|s| pads[s - self.base]),
             Side::Verifier { .. } => unreachable!("only the prover evaluates"),
@@ -1734,13 +1740,13 @@ impl<'a> Recorder<'a> {
         [at, at + 1, at + 2]
     }
 
-    fn product_wire(&self, j: usize) -> Hid {
+    fn product_wire(&self, j: usize) -> Hid<E> {
         Hid::padded(self.products[j], self.product_slots(j)[0])
     }
 
     /// The product check's two linear queries per product, with `e` drawn after `w'` and `t'`:
     /// the prover's replay of what the verifier's compiled check ([`crate::seal_lean`]) states.
-    fn check_products(&mut self, cross: &[BinExt], opened: &[BinExt], e: BinExt) {
+    fn check_products(&mut self, cross: &[E], opened: &[E], e: E) {
         for j in 0..self.factors.len() {
             let [_, s_alpha, s_t] = self.product_slots(j);
             let (a, b) = self.factors[j].clone();
@@ -1761,7 +1767,7 @@ impl<'a> Recorder<'a> {
     /// `(products, cross, opened)` and the block's linear queries, or `None` when the run did not
     /// have the declared shape.
     #[allow(clippy::type_complexity)]
-    pub fn seal_prover(mut self, t: &mut BinTranscript) -> Option<((Vec<BinExt>, Vec<BinExt>, Vec<BinExt>), Vec<SparseQuery>)> {
+    pub fn seal_prover(mut self, t: &mut BinTranscript) -> Option<((Vec<E>, Vec<E>, Vec<E>), Vec<SparseQuery<E>>)> {
         if self.bad || self.sent != self.shape.sends || self.factors.len() != self.shape.products {
             return None;
         }
@@ -1775,7 +1781,7 @@ impl<'a> Recorder<'a> {
             }
             t.absorb_ext(LABEL_PRODUCTS, &self.products);
             t.absorb_ext(LABEL_PRODUCTS, &cross);
-            let e = t.challenge_ext();
+            let e = t.challenge_field::<E>();
             for j in 0..n {
                 let s_alpha = self.product_slots(j)[1];
                 opened.push(e * self.value(&self.factors[j].0) + pads[s_alpha - self.base]);
@@ -1790,7 +1796,7 @@ impl<'a> Recorder<'a> {
     /// (`Dsig.Verifier.SealC.check`, [`crate::seal_lean`]) on the proof's products, cross terms and
     /// opened values. The block's linear queries, or `None` when the proof does not have the
     /// declared shape or a public check failed.
-    pub fn seal_verifier(mut self, cross: &[BinExt], opened: &[BinExt], t: &mut BinTranscript) -> Option<Vec<SparseQuery>> {
+    pub fn seal_verifier(mut self, cross: &[E], opened: &[E], t: &mut BinTranscript) -> Option<Vec<SparseQuery<E>>> {
         let n = self.shape.products;
         if self.bad || self.sent != self.shape.sends || self.factors.len() != n || cross.len() != n || opened.len() != n {
             return None;
@@ -1800,12 +1806,12 @@ impl<'a> Recorder<'a> {
             return None;
         }
         let words = [self.base as u64, self.shape.sends as u64, n as u64];
-        let sent: Vec<BinExt> = products.iter().chain(cross).chain(opened).copied().collect();
+        let sent: Vec<E> = products.iter().chain(cross).chain(opened).copied().collect();
         (crate::seal_lean::check(&mut self, t, &words, &sent) && !self.bad).then_some(self.queries)
     }
 
     /// Factor `i` (`0` or `1`) of product `j`, in the order the run multiplied.
-    pub(crate) fn factor(&self, j: usize, i: u64) -> Option<Hid> {
+    pub(crate) fn factor(&self, j: usize, i: u64) -> Option<Hid<E>> {
         let (a, b) = self.factors.get(j)?;
         match i {
             0 => Some(a.clone()),
@@ -1815,10 +1821,10 @@ impl<'a> Recorder<'a> {
     }
 }
 
-impl Algebra for Recorder<'_> {
-    type V = Hid;
+impl<E: crate::intmul::MulField> Algebra<E> for Recorder<'_, E> {
+    type V = Hid<E>;
 
-    fn recv(&mut self, t: &mut BinTranscript, label: &[u8], sent: &[BinExt]) -> Vec<Hid> {
+    fn recv(&mut self, t: &mut BinTranscript, label: &[u8], sent: &[E]) -> Vec<Hid<E>> {
         t.absorb_ext(label, sent);
         let at = self.sent;
         self.sent += sent.len();
@@ -1828,7 +1834,7 @@ impl Algebra for Recorder<'_> {
         sent.iter().enumerate().map(|(i, &v)| Hid::padded(v, self.base + at + i)).collect()
     }
 
-    fn mul(&mut self, a: Hid, b: Hid) -> Hid {
+    fn mul(&mut self, a: Hid<E>, b: Hid<E>) -> Hid<E> {
         if a.is_public() {
             return b * a.c;
         }
@@ -1838,7 +1844,7 @@ impl Algebra for Recorder<'_> {
         let j = self.factors.len();
         if j >= self.shape.products {
             self.bad = true;
-            return Hid::from(BinExt::ZERO);
+            return Hid::from(E::ZERO);
         }
         let padded = match self.side {
             Side::Prover { pads } => {
@@ -1851,7 +1857,7 @@ impl Algebra for Recorder<'_> {
                 Some(&w) => w,
                 None => {
                     self.bad = true;
-                    BinExt::ZERO
+                    E::ZERO
                 }
             },
         };
@@ -1860,7 +1866,7 @@ impl Algebra for Recorder<'_> {
         self.product_wire(j)
     }
 
-    fn reduce_round(&mut self, claim: Hid, msg: &[Hid], degree: usize, r: BinExt) -> Option<Hid> {
+    fn reduce_round(&mut self, claim: Hid<E>, msg: &[Hid<E>], degree: usize, r: E) -> Option<Hid<E>> {
         if msg.len() != degree || degree == 0 {
             return None;
         }
@@ -1873,7 +1879,7 @@ impl Algebra for Recorder<'_> {
         Some(acc)
     }
 
-    fn zero(&mut self, x: Hid) -> bool {
+    fn zero(&mut self, x: Hid<E>) -> bool {
         #[cfg(test)]
         {
             self.checks += 1;
@@ -1882,7 +1888,7 @@ impl Algebra for Recorder<'_> {
             }
         }
         if x.is_public() {
-            let ok = x.c == BinExt::ZERO;
+            let ok = x.c == E::ZERO;
             self.bad |= !ok;
             return ok;
         }
@@ -1892,11 +1898,11 @@ impl Algebra for Recorder<'_> {
 }
 
 /// `L_j(r)` for the nodes `domain_node(0..=degree)`: the weights of `interpolate_at`.
-pub fn lagrange_at(degree: usize, r: BinExt) -> Vec<BinExt> {
-    let xs: Vec<BinExt> = (0..=degree as u64).map(BinExt::domain_node).collect();
+pub fn lagrange_at<E: ChallengeField>(degree: usize, r: E) -> Vec<E> {
+    let xs: Vec<E> = (0..=degree as u64).map(E::domain_node).collect();
     (0..=degree)
         .map(|j| {
-            let (mut num, mut den) = (BinExt::ONE, BinExt::ONE);
+            let (mut num, mut den) = (E::ONE, E::ONE);
             for (i, &x) in xs.iter().enumerate() {
                 if i != j {
                     num *= r + x;

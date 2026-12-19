@@ -119,14 +119,14 @@ pub(crate) fn receive<E: MulField, A: Algebra<E>>(
 /// `sent + bank[slot]` at the slots from `base` on, two per round; a check of a carried value is
 /// a linear query on the bank, recorded in `queries`. The receiver multiplies carried values by
 /// public ones only, so a product of two carried values is refused (`bad`).
-pub(crate) struct Padded {
+pub(crate) struct Padded<E: ChallengeField = BinExt> {
     base: usize,
     next: usize,
     bad: bool,
-    pub(crate) queries: Vec<SparseQuery>,
+    pub(crate) queries: Vec<SparseQuery<E>>,
 }
 
-impl Padded {
+impl<E: ChallengeField> Padded<E> {
     pub(crate) fn new(base: usize) -> Self {
         Self { base, next: 0, bad: false, queries: Vec::new() }
     }
@@ -137,17 +137,17 @@ impl Padded {
     }
 }
 
-impl Algebra for Padded {
-    type V = Hid;
+impl<E: ChallengeField> Algebra<E> for Padded<E> {
+    type V = Hid<E>;
 
-    fn recv(&mut self, t: &mut BinTranscript, label: &[u8], sent: &[BinExt]) -> Vec<Hid> {
+    fn recv(&mut self, t: &mut BinTranscript, label: &[u8], sent: &[E]) -> Vec<Hid<E>> {
         t.absorb_ext(label, sent);
         let at = self.base + self.next;
         self.next += sent.len();
         sent.iter().enumerate().map(|(i, &v)| Hid::padded(v, at + i)).collect()
     }
 
-    fn mul(&mut self, a: Hid, b: Hid) -> Hid {
+    fn mul(&mut self, a: Hid<E>, b: Hid<E>) -> Hid<E> {
         if a.is_public() {
             return b * a.c;
         }
@@ -155,10 +155,10 @@ impl Algebra for Padded {
             return a * b.c;
         }
         self.bad = true;
-        Hid::from(BinExt::ZERO)
+        Hid::from(E::ZERO)
     }
 
-    fn reduce_round(&mut self, claim: Hid, msg: &[Hid], degree: usize, r: BinExt) -> Option<Hid> {
+    fn reduce_round(&mut self, claim: Hid<E>, msg: &[Hid<E>], degree: usize, r: E) -> Option<Hid<E>> {
         if msg.len() != degree || degree == 0 {
             return None;
         }
@@ -170,9 +170,9 @@ impl Algebra for Padded {
         Some(acc)
     }
 
-    fn zero(&mut self, x: Hid) -> bool {
+    fn zero(&mut self, x: Hid<E>) -> bool {
         if x.is_public() {
-            return x.c == BinExt::ZERO;
+            return x.c == E::ZERO;
         }
         self.queries.push(SparseQuery { terms: x.terms, value: x.c });
         true
