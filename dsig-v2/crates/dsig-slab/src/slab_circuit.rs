@@ -3472,7 +3472,7 @@ mod tests {
     }
 
     /// A second valid witness for [`kat_bytes`] sharing the exact same `pub_io = [w2, 30]`,
-    /// differing across `WordAndCo`, `IntMulCo`, witness-slice `SelfShoutCo`, and `Wiring`.
+    /// differing across `WordAndCo`, `IntMulCo`, the witness-slice table's `PointerLinkCo`, and `Wiring`.
     fn kat_witness_b(pub_io: &[u64]) -> Vec<u64> {
         let x = 0x1357_9BDF_2468_ACE1u64;
         let rhs = pub_io[0].wrapping_mul(mod_inv_u64(x));
@@ -3503,7 +3503,7 @@ mod tests {
             trailing.push(0);
             assert!(SlabCircuitProof::from_wire_bytes(&trailing).is_err());
             assert!(SlabCircuitProof::from_wire_bytes(&wire[..wire.len() - 1]).is_err());
-            assert_eq!(proof.shout_proofs.len(), 2, "one shared-address SelfShoutCo per read table");
+            assert_eq!(proof.shout_proofs.len(), 2, "one indexed PointerLinkCo per read table");
             assert_eq!(proof.mul_proofs.len(), 1, "one IntMulCo for the 64-bit rows");
             assert_eq!(verify_slab_circuit(&c, &pub_io, b"ctx", profile, dsig_binfield::Destination::Offchain, &proof), Ok(()));
 
@@ -3802,7 +3802,7 @@ mod tests {
     }
 
     /// Whole-proof zero knowledge for a full [`LoadedSlabCircuit`] (`WordAndCo` + `IntMulCo` +
-    /// two `SelfShoutCo`s + `Wiring`) under `ZKU1`: two distinct valid witnesses
+    /// two `PointerLinkCo`s + `Wiring`) under `ZKU1`: two distinct valid witnesses
     /// sharing the same `pub_io` produce the EXACT SAME complete proof view (every coprocessor's
     /// padded inner proof and product-check wires, the multiplier's clear `columns`, padded
     /// claim-batch rounds, clear `m~(r)`, folded `WordClaim`, and `UniformPlan::open_bound` PCS
@@ -4263,8 +4263,8 @@ mod tests {
         let (proofs_b, claims_b, mut queries_b) = run_all(&data_b, &bank_b, &mut t_b);
         assert_eq!(proofs_a.0, proofs_b.0, "WordAndCo hiding proof identical");
         assert_eq!(proofs_a.1, proofs_b.1, "IntMulCo hiding proof identical");
-        assert_eq!(proofs_a.2, proofs_b.2, "SelfShoutCo #0 hiding proof identical");
-        assert_eq!(proofs_a.3, proofs_b.3, "SelfShoutCo #1 hiding proof identical");
+        assert_eq!(proofs_a.2, proofs_b.2, "PointerLinkCo #0 hiding proof identical");
+        assert_eq!(proofs_a.3, proofs_b.3, "PointerLinkCo #1 hiding proof identical");
         assert_eq!(proofs_a.4, proofs_b.4, "Wiring hiding proof identical");
         assert_eq!(claims_a, claims_b, "hidden claims identical");
 
