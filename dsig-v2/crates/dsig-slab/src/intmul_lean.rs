@@ -40,7 +40,7 @@ use std::collections::HashMap;
 use dsig_binfield::poly::eq_table;
 use dsig_binfield::{BinExt, BinTranscript, ChallengeField};
 use crate::hidden::{Algebra, Val};
-use crate::intmul::{frobenius, pow_weight};
+use crate::intmul::{MulField, frobenius, pow_weight};
 
 #[cfg(test)]
 unsafe extern "C" {
@@ -67,8 +67,6 @@ unsafe extern "C" {
     fn im_mask_gather(cx: u64, t: u64, rm: u64, mm: u64, wm: u64, cnt: u64) -> u64;
 }
 
-/// Bits of a field element: `x^(2^320) = x`, and the exponent group has order `2^320 - 1`.
-const ORDER_BITS: usize = 64 * <BinExt as ChallengeField>::WORDS;
 /// `coord_eq` reads of up to this many coordinates are served from one table; longer reads
 /// multiply tables of this many.
 const EQ_BITS: u64 = 12;
@@ -88,8 +86,8 @@ fn eq_idx_after(n: u64) -> u32 {
 
 /// A value of an evaluation: public, or as the mode carries it.
 #[derive(Clone)]
-enum Slot<V> {
-    Pub(BinExt),
+enum Slot<E, V> {
+    Pub(E),
     Hid(V),
 }
 
@@ -105,14 +103,18 @@ pub(crate) type Labels = &'static [Option<(&'static [u8], bool)>];
 /// operation on two public values reads and writes field elements only and costs in every mode
 /// what it costs in the evaluator's arena (`crate::lean_arena`), the hiding prover's replay
 /// included.
-pub(crate) struct Arena<'a, A: Algebra> {
+pub(crate) struct Arena<'a, A, E = BinExt>
+where
+    E: ChallengeField,
+    A: Algebra<E>,
+{
     alg: &'a mut A,
     tx: &'a mut BinTranscript,
     labels: Labels,
-    sent: &'a [BinExt],
+    sent: &'a [E],
     at: usize,
     words: &'a [u64],
-    pubs: Vec<BinExt>,
+    pubs: Vec<E>,
     hids: Vec<A::V>,
     scratch: Vec<u64>,
     failed: bool,
@@ -124,15 +126,15 @@ pub(crate) struct Arena<'a, A: Algebra> {
     /// The evaluation's point, which `coord` and `coord_eq` read (the claim batch's): its input
     /// coordinates, then every challenge `draw` took, in order; the handle of each coordinate
     /// once read.
-    coords: Vec<BinExt>,
+    coords: Vec<E>,
     coord_h: Vec<u64>,
     /// The first handle of the table of `eq(coords[b .. b + n], .)` at `b * (EQ_BITS + 1) + n`,
     /// and how often that run was read before it had one.
     ceq: Vec<u32>,
     ceq_reads: Vec<u8>,
     /// Gather buffers of `dot`.
-    gx: Vec<BinExt>,
-    gy: Vec<BinExt>,
+    gx: Vec<E>,
+    gy: Vec<E>,
     /// Sums and products of two public values, and those with a carried operand, since the
     /// evaluation began (tests).
     #[cfg(test)]
@@ -161,8 +163,8 @@ enum Run {
     Other,
 }
 
-impl<'a, A: Algebra> Arena<'a, A> {
-    pub(crate) fn new(alg: &'a mut A, tx: &'a mut BinTranscript, labels: Labels, sent: &'a [BinExt], words: &'a [u64]) -> Self {
+impl<'a, E: MulField, A: Algebra<E>> Arena<'a, A, E> {
+    pub(crate) fn new(alg: &'a mut A, tx: &'a mut BinTranscript, labels: Labels, sent: &'a [E], words: &'a [u64]) -> Self {
         Self {
             alg,
             tx,
@@ -170,7 +172,7 @@ impl<'a, A: Algebra> Arena<'a, A> {
             sent,
             at: 0,
             words,
-            pubs: vec![BinExt::ZERO, BinExt::ONE],
+            pubs: vec![E::ZERO, E::ONE],
             hids: Vec::new(),
             scratch: Vec::new(),
             failed: false,
@@ -191,7 +193,7 @@ impl<'a, A: Algebra> Arena<'a, A> {
     }
 
     /// Start the point with the input coordinates `point`; `draw` appends to it.
-    pub(crate) fn set_point(&mut self, point: impl IntoIterator<Item = BinExt>) {
+    pub(crate) fn set_point(&mut self, point: impl IntoIterator<Item = E>) {
         self.coords.clear();
         self.coords.extend(point);
         self.coord_h.clear();
@@ -201,7 +203,7 @@ impl<'a, A: Algebra> Arena<'a, A> {
     }
 
     /// The point: its input coordinates, then the challenges drawn so far.
-    pub(crate) fn point(&self) -> &[BinExt] {
+    pub(crate) fn point(&self) -> &[E] {
         &self.coords
     }
 
@@ -231,7 +233,7 @@ impl<'a, A: Algebra> Arena<'a, A> {
         if n > EQ_BITS {
             let hi = self.coord_eq(b + EQ_BITS, n - EQ_BITS, i >> EQ_BITS);
             let hv = self.public(hi);
-            if hv == BinExt::ZERO {
+            if hv == E::ZERO {
                 return ZERO_H;
             }
             let lo = self.coord_eq(b, EQ_BITS, i);
@@ -255,7 +257,7 @@ impl<'a, A: Algebra> Arena<'a, A> {
             self.ceq[slot] = start as u32;
             return start as u64 + i;
         }
-        let v = run.iter().enumerate().fold(BinExt::ONE, |v, (u, &x)| v * if (i >> u) & 1 == 1 { x } else { BinExt::ONE ^ x });
+        let v = run.iter().enumerate().fold(E::ONE, |v, (u, &x)| v * if (i >> u) & 1 == 1 { x } else { E::ONE ^ x });
         self.pubv(v)
     }
 
@@ -304,7 +306,7 @@ impl<'a, A: Algebra> Arena<'a, A> {
             return 1;
         }
         if h & HID == 0 {
-            return u8::from(self.pub_at(h) == BinExt::ZERO);
+            return u8::from(self.pub_at(h) == E::ZERO);
         }
         if (h & !HID) as usize >= self.hids.len() {
             self.failed = true;
@@ -321,7 +323,7 @@ impl<'a, A: Algebra> Arena<'a, A> {
     }
 
     /// Push a public value onto the scratch list before the compiled code runs; the token after it.
-    pub(crate) fn push_public(&mut self, x: BinExt) -> u64 {
+    pub(crate) fn push_public(&mut self, x: E) -> u64 {
         let h = self.pubv(x);
         self.scratch.push(h);
         self.scratch.len() as u64
@@ -342,8 +344,8 @@ impl<'a, A: Algebra> Arena<'a, A> {
         self.alg
     }
 
-    pub(crate) fn pubv(&mut self, x: BinExt) -> u64 {
-        if x == BinExt::ZERO {
+    pub(crate) fn pubv(&mut self, x: E) -> u64 {
+        if x == E::ZERO {
             return ZERO_H;
         }
         self.pubs.push(x);
@@ -351,12 +353,12 @@ impl<'a, A: Algebra> Arena<'a, A> {
     }
 
     /// The value of the public handle `h`; a handle that names no value fails the evaluation.
-    fn pub_at(&mut self, h: u64) -> BinExt {
+    fn pub_at(&mut self, h: u64) -> E {
         match self.pubs.get(h as usize) {
             Some(&x) => x,
             None => {
                 self.failed = true;
-                BinExt::ZERO
+                E::ZERO
             }
         }
     }
@@ -366,7 +368,7 @@ impl<'a, A: Algebra> Arena<'a, A> {
         if h & HID == 0 { (h as usize) < self.pubs.len() } else { ((h & !HID) as usize) < self.hids.len() }
     }
 
-    fn val(&mut self, h: u64) -> Slot<A::V> {
+    fn val(&mut self, h: u64) -> Slot<E, A::V> {
         if h & HID == 0 {
             return Slot::Pub(self.pub_at(h));
         }
@@ -374,18 +376,18 @@ impl<'a, A: Algebra> Arena<'a, A> {
             Some(v) => Slot::Hid(v.clone()),
             None => {
                 self.failed = true;
-                Slot::Pub(BinExt::ZERO)
+                Slot::Pub(E::ZERO)
             }
         }
     }
 
     /// The public value of handle `h`; a carried value fails the evaluation.
-    pub(crate) fn public(&mut self, h: u64) -> BinExt {
+    pub(crate) fn public(&mut self, h: u64) -> E {
         match self.val(h) {
             Slot::Pub(x) => x,
             Slot::Hid(_) => {
                 self.failed = true;
-                BinExt::ZERO
+                E::ZERO
             }
         }
     }
@@ -397,9 +399,9 @@ impl<'a, A: Algebra> Arena<'a, A> {
                 self.public_ops += 1;
             }
             let (x, y) = (self.pub_at(a), self.pub_at(b));
-            return if x == BinExt::ZERO {
+            return if x == E::ZERO {
                 b
-            } else if y == BinExt::ZERO {
+            } else if y == E::ZERO {
                 a
             } else {
                 self.pubv(x ^ y)
@@ -410,8 +412,8 @@ impl<'a, A: Algebra> Arena<'a, A> {
             self.carried_ops += 1;
         }
         match (self.val(a), self.val(b)) {
-            (Slot::Pub(x), _) if x == BinExt::ZERO => b,
-            (_, Slot::Pub(y)) if y == BinExt::ZERO => a,
+            (Slot::Pub(x), _) if x == E::ZERO => b,
+            (_, Slot::Pub(y)) if y == E::ZERO => a,
             (Slot::Pub(x), Slot::Pub(y)) => self.pubv(x ^ y),
             (Slot::Pub(x), Slot::Hid(v)) | (Slot::Hid(v), Slot::Pub(x)) => self.push_hid(v + A::V::from(x)),
             (Slot::Hid(u), Slot::Hid(v)) => self.push_hid(u + v),
@@ -425,15 +427,15 @@ impl<'a, A: Algebra> Arena<'a, A> {
                 self.public_ops += 1;
             }
             let (x, y) = (self.pub_at(a), self.pub_at(b));
-            return if x == BinExt::ZERO || y == BinExt::ZERO { ZERO_H } else { self.pubv(x * y) };
+            return if x == E::ZERO || y == E::ZERO { ZERO_H } else { self.pubv(x * y) };
         }
         #[cfg(test)]
         {
             self.carried_ops += 1;
         }
         match (self.val(a), self.val(b)) {
-            (Slot::Pub(x), _) if x == BinExt::ZERO => ZERO_H,
-            (_, Slot::Pub(y)) if y == BinExt::ZERO => ZERO_H,
+            (Slot::Pub(x), _) if x == E::ZERO => ZERO_H,
+            (_, Slot::Pub(y)) if y == E::ZERO => ZERO_H,
             (Slot::Pub(x), Slot::Pub(y)) => self.pubv(x * y),
             (Slot::Pub(x), Slot::Hid(v)) | (Slot::Hid(v), Slot::Pub(x)) => {
                 dsig_field::opcount::count(dsig_field::opcount::Op::ReceivedMul, 1);
@@ -465,7 +467,7 @@ impl<'a, A: Algebra> Arena<'a, A> {
         if n > EQ_IDX_BITS {
             let lo = self.eq_idx(tk, b, EQ_IDX_BITS, i);
             let lo = self.public(lo);
-            if lo == BinExt::ZERO {
+            if lo == E::ZERO {
                 return ZERO_H;
             }
             let hi = self.eq_idx(tk, b + EQ_IDX_BITS, n - EQ_IDX_BITS, i >> EQ_IDX_BITS);
@@ -493,11 +495,11 @@ impl<'a, A: Algebra> Arena<'a, A> {
             self.eq.insert((b, n), start as u32);
             return start as u64 + i;
         }
-        let mut v = BinExt::ONE;
+        let mut v = E::ONE;
         for u in 0..n {
             let h = self.scratch[(b + u) as usize];
             let x = self.public(h);
-            v *= if (i >> u) & 1 == 1 { x } else { BinExt::ONE ^ x };
+            v *= if (i >> u) & 1 == 1 { x } else { E::ONE ^ x };
         }
         self.pubv(v)
     }
@@ -541,7 +543,7 @@ impl<'a, A: Algebra> Arena<'a, A> {
             self.failed = true;
             return self.scratch.len() as u64;
         }
-        let r = self.tx.challenge_ext();
+        let r = self.tx.challenge_field::<E>();
         self.pubs.push(r);
         let h = (self.pubs.len() - 1) as u64;
         self.scratch.push(h);
@@ -553,7 +555,7 @@ impl<'a, A: Algebra> Arena<'a, A> {
     pub(crate) fn assert_zero(&mut self, tk: u64, h: u64) -> u64 {
         dsig_field::opcount::count(dsig_field::opcount::Op::ZeroCheck, 1);
         let ok = match self.val(h) {
-            Slot::Pub(x) => x == BinExt::ZERO,
+            Slot::Pub(x) => x == E::ZERO,
             Slot::Hid(v) => self.alg.zero(v),
         };
         if !ok {
@@ -632,15 +634,15 @@ impl<'a, A: Algebra> Arena<'a, A> {
                     }
                 }
             }
-            let at = |k: Run, g: &[BinExt]| -> (usize, bool) {
+            let at = |k: Run, g: &[E]| -> (usize, bool) {
                 match k {
                     Run::Pub(i) => (i, true),
                     _ => (0, g.is_empty()),
                 }
             };
             let ((ix, px), (iy, py)) = (at(kx, &gx), at(ky, &gy));
-            let a: &[BinExt] = if px { &self.pubs[ix..ix + n as usize] } else { &gx };
-            let b: &[BinExt] = if py { &self.pubs[iy..iy + n as usize] } else { &gy };
+            let a: &[E] = if px { &self.pubs[ix..ix + n as usize] } else { &gx };
+            let b: &[E] = if py { &self.pubs[iy..iy + n as usize] } else { &gy };
             let v = dsig_binfield::ext::dot(a, b);
             (self.gx, self.gy) = (gx, gy);
             return self.pubv(v);
@@ -672,7 +674,7 @@ impl<'a, A: Algebra> Arena<'a, A> {
             let start = self.pubs.len() as u64;
             self.pubs.reserve(n as usize);
             for i in 0..n as usize {
-                let mut v = BinExt::ZERO;
+                let mut v = E::ZERO;
                 for k in kinds {
                     if let Run::Pub(a) = k {
                         v ^= self.pubs[a + i];
@@ -696,7 +698,7 @@ impl<'a, A: Algebra> Arena<'a, A> {
                     self.public_ops += 2;
                 }
                 let (x, y, z) = (self.pub_at(hx), self.pub_at(hy), self.pub_at(hz));
-                match (x == BinExt::ZERO, y == BinExt::ZERO, z == BinExt::ZERO) {
+                match (x == E::ZERO, y == E::ZERO, z == E::ZERO) {
                     (_, true, true) => hx,
                     (true, _, true) => hy,
                     (true, true, _) => hz,
@@ -718,7 +720,7 @@ impl<'a, A: Algebra> Arena<'a, A> {
             return ZERO_H;
         }
         let x = if n == 64 { x } else { x & ((1u64 << n) - 1) };
-        let mut acc = BinExt::ZERO;
+        let mut acc = E::ZERO;
         let mut carried = ZERO_H;
         let mut bits = x;
         while bits != 0 {
@@ -776,7 +778,7 @@ impl<'a, A: Algebra> Arena<'a, A> {
     /// Run `f` on this arena's address; the value of the scratch list's last entry after the
     /// token it returned, `None` when the evaluation failed.
     #[cfg(test)]
-    fn run_public(&mut self, f: impl FnOnce(u64) -> u64) -> Option<BinExt> {
+    fn run_public(&mut self, f: impl FnOnce(u64) -> u64) -> Option<E> {
         let t = self.call(f);
         if self.failed || t == 0 || t != self.scratch.len() as u64 {
             return None;
@@ -818,11 +820,11 @@ pub(crate) struct GroupWords<'a> {
 }
 
 /// The statement words of `IntMulC`'s module doc ("The statement"): `n`, `m`, `G`, the field's
-/// width `d` in 64-bit words, the directory of group records, each record, then every group's rows
+/// width `d` in 64-bit words (`ChallengeField::WORDS`), the directory of group records, each record, then every group's rows
 /// or template.
-pub(crate) fn plan_words(n: usize, m: usize, groups: &[GroupWords<'_>]) -> Vec<u64> {
+pub(crate) fn plan_words(d: usize, n: usize, m: usize, groups: &[GroupWords<'_>]) -> Vec<u64> {
     let gn = groups.len();
-    let mut out = vec![n as u64, m as u64, gn as u64, <BinExt as ChallengeField>::WORDS as u64];
+    let mut out = vec![n as u64, m as u64, gn as u64, d as u64];
     out.resize(4 + gn, 0);
     let records: usize = groups.iter().map(|g| 9 + 7 * g.prods.len() + 6 * g.lins.len()).sum();
     let mut rows_at = 4 + gn + records;
@@ -858,7 +860,7 @@ pub(crate) fn plan_words(n: usize, m: usize, groups: &[GroupWords<'_>]) -> Vec<u
 pub(crate) fn plan_ok(words: &[u64]) -> bool {
     let mut alg = crate::hidden::Plain;
     let mut tx = BinTranscript::new(b"dsig-slab/intmul-lean/plan");
-    let mut arena = Arena::new(&mut alg, &mut tx, &[], &[], words);
+    let mut arena = Arena::<_, BinExt>::new(&mut alg, &mut tx, &[], &[], words);
     // SAFETY: as in `receive`.
     let ok = arena.call(|cx| u64::from(unsafe { im_plan_ok(cx) }));
     ok == 1 && !arena.failed
@@ -867,26 +869,26 @@ pub(crate) fn plan_ok(words: &[u64]) -> bool {
 /// What the compiled receiver hands to the polynomial commitment: the segment's value and the
 /// mask's (as the mode carries them), at the segment's point `theta ++ rho_w` and the mask's
 /// `theta ++ rho_m`.
-pub(crate) struct Received<V> {
+pub(crate) struct Received<E, V> {
     pub seg_val: V,
     pub mask_val: V,
-    pub seg_point: Vec<BinExt>,
-    pub mask_point: Vec<BinExt>,
+    pub seg_point: Vec<E>,
+    pub mask_point: Vec<E>,
 }
 
 /// Run the compiled receiver (`IntMulC.receive`) on the statement `words` and the proof's values
 /// `sent` in the order it receives them, absorbing and drawing on `tx` in the mode of `alg`.
 /// `None` when the evaluation failed: a check did not hold, the proof had too few or too many
 /// values, or the code broke the operations' contract.
-pub(crate) fn receive<A: Algebra>(
+pub(crate) fn receive<E: MulField, A: Algebra<E>>(
     alg: &mut A,
     tx: &mut BinTranscript,
     labels: Labels,
     words: &[u64],
-    sent: &[BinExt],
+    sent: &[E],
     m: usize,
     mm: usize,
-) -> Option<Received<A::V>> {
+) -> Option<Received<E, A::V>> {
     let mut arena = Arena::new(alg, tx, labels, sent, words);
     let t = receive_raw(&mut arena, words, 0, 0);
     let tail = 2 + 12 + m + mm;
@@ -895,17 +897,17 @@ pub(crate) fn receive<A: Algebra>(
     }
     let hs: Vec<u64> = arena.scratch[t as usize - tail..].to_vec();
     let (seg_val, mask_val) = (arena.carried(hs[0]), arena.carried(hs[1]));
-    let seg_point: Vec<BinExt> = hs[2..2 + 6 + m].iter().map(|&h| arena.public(h)).collect();
-    let mask_point: Vec<BinExt> = hs[2 + 6 + m..].iter().map(|&h| arena.public(h)).collect();
+    let seg_point: Vec<E> = hs[2..2 + 6 + m].iter().map(|&h| arena.public(h)).collect();
+    let mask_point: Vec<E> = hs[2 + 6 + m..].iter().map(|&h| arena.public(h)).collect();
     (!arena.failed).then_some(Received { seg_val, mask_val, seg_point, mask_point })
 }
 
 /// `IntMulC.receive` (`im_receive`) on `arena`: the token after it. The flat verifier's run of a
 /// multiplier (`crate::flat_lean::Receive`).
-pub(crate) fn receive_raw<A: Algebra>(arena: &mut Arena<'_, A>, words: &[u64], _a: u64, _b: u64) -> u64 {
+pub(crate) fn receive_raw<A: Algebra<E>, E: MulField>(arena: &mut Arena<'_, A, E>, words: &[u64], _a: u64, _b: u64) -> u64 {
     // The statement's width word must be this field's: the compiled code reads `d` words a mask
     // column and `64 d` basis elements.
-    if words.get(3).copied() != Some(<BinExt as ChallengeField>::WORDS as u64) {
+    if words.get(3).copied() != Some(E::WORDS as u64) {
         return arena.fail();
     }
     // SAFETY: the compiled code reaches the arena only through the operations below, each given
@@ -930,7 +932,7 @@ trait ImOps {
     fn op_assert_zero(&mut self, tk: u64, h: u64) -> u64;
 }
 
-impl<A: Algebra> ImOps for Arena<'_, A> {
+impl<E: MulField, A: Algebra<E>> ImOps for Arena<'_, A, E> {
     fn op_mul(&mut self, a: u64, b: u64) -> u64 {
         self.mul(a, b)
     }
@@ -942,17 +944,17 @@ impl<A: Algebra> ImOps for Arena<'_, A> {
     }
     fn op_frob(&mut self, h: u64, j: u64) -> u64 {
         let x = self.public(h);
-        self.pubv(frobenius(x, (j % ORDER_BITS as u64) as usize))
+        self.pubv(frobenius(x, (j % E::BITS as u64) as usize))
     }
     fn op_gpow(&mut self, o: u64) -> u64 {
         let w: [u64; 5] = core::array::from_fn(|i| o.checked_add(i as u64).and_then(|k| self.words.get(k as usize)).copied().unwrap_or(0));
         self.pubv(pow_weight(&w))
     }
     fn op_basis(&mut self, t: u64, j: u64) -> u64 {
-        if t >= ORDER_BITS as u64 || j >= ORDER_BITS as u64 {
+        if t >= E::BITS as u64 || j >= E::BITS as u64 {
             return ZERO_H;
         }
-        self.pubv(frobenius(BinExt::basis(t as usize), j as usize))
+        self.pubv(frobenius(E::basis(t as usize), j as usize))
     }
     fn op_eq_idx(&mut self, tk: u64, b: u64, n: u64, i: u64) -> u64 {
         self.eq_idx(tk, b, n, i)
@@ -1176,7 +1178,7 @@ mod tests {
         let (la, lb, ka) = (130usize, 66usize, 8usize);
         let rho_a = rho(&mut rng, ka);
         let eq_a = eq_table(&rho_a);
-        let g0 = frobenius(pow_weight(&weight), lb - 1);
+        let g0 = frobenius(pow_weight::<BinExt>(&weight), lb - 1);
         let words_a = la.div_ceil(64);
         let mut coef = vec![BinExt::ZERO; 64 * words_a];
         for s in 0..la {
@@ -1202,7 +1204,7 @@ mod tests {
         let (lc, leaf, kc) = (127usize, 64usize, 8usize);
         let rho_c = rho(&mut rng, kc);
         let eq_c = eq_table(&rho_c);
-        let h0 = pow_weight(&weight);
+        let h0 = pow_weight::<BinExt>(&weight);
         let words_c = lc.div_ceil(64);
         let mut coef = vec![BinExt::ZERO; 64 * words_c];
         for s in 0..lc {

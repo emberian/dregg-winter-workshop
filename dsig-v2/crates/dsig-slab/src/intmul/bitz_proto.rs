@@ -312,7 +312,7 @@ fn add_into(acc: &mut [u64; 4], v: &[u64; 3]) {
 
 /// `g^T` for a 256-bit `T` (the receiver's computation of a column root).
 fn g_pow_wide(t: [u64; 4]) -> BinExt {
-    let g2 = g_pow2();
+    let g2 = <BinExt as MulField>::g_pow2();
     let mut acc = BinExt::ONE;
     for (s, &g) in g2.iter().enumerate().take(256) {
         if (t[s / 64] >> (s % 64)) & 1 == 1 {
@@ -422,7 +422,7 @@ fn run(n: usize, k: usize, seed: u8) -> Times {
 
     // 3. Weights and bases of the forest's rows `(x_lo, v, s)`, slot `s + 64 v + 256 x_lo`.
     let t0 = Instant::now();
-    let tabs = byte_tables(GENERATOR, 176);
+    let tabs = byte_tables(<BinExt as ChallengeField>::GENERATOR, 176);
     let g_q = g_pow(&tabs, Q);
     let g_neg_q = g_q.inverse();
     let eq_lo = fq_eq_table(&rho[..k]);
@@ -462,7 +462,7 @@ fn run(n: usize, k: usize, seed: u8) -> Times {
     // 5. The forest: one tree per column over `256 2^k` slots.
     let t0 = Instant::now();
     let mut spare = Spare::default();
-    let fixed: Vec<FixedCol<'_>> = blocks
+    let fixed: Vec<FixedCol<'_, BinExt>> = blocks
         .iter()
         .enumerate()
         .flat_map(|(blk, (_, base))| {
