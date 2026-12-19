@@ -8,9 +8,14 @@
 //! The device belongs to a [`GpuService`] thread; any number of prover threads share it through
 //! [`GpuClient`] handles. [`try_with_gpu`] attaches a client to the calling thread for one
 //! scope: every `BinPcs` / `PrefixBinPcs` commitment and opening, every grind and the slab's
-//! dense sum-checks then run as jobs on the service's device, with no CPU fallback inside.
-//! Outside a scope, [`GpuPolicy::Auto`] sends dense sum-checks over [`AUTO_GPU_MIN_ROWS`] words to
-//! one process-wide service, started on first use, and finishes on the CPU when it errs.
+//! device paths (its dense sum-checks, wiring blocks, zerocheck and skip regions, resident table,
+//! ARX slots) then run as jobs on the service's device, with no CPU fallback inside.
+//!
+//! Outside a scope a prover runs on the CPU, unless automatic dispatch is asked for
+//! ([`set_gpu_policy`]`(`[`GpuPolicy::Auto`]`)`, or `DSIG_SLAB_GPU=auto`): then the dense
+//! sum-checks and wiring blocks of at least [`AUTO_GPU_MIN_ROWS`] words go to one process-wide
+//! service, started on first use, and finish on the CPU when it errs ([`auto_gpu_stats`] counts
+//! them). Without either, the policy is [`GpuPolicy::Off`].
 
 use std::cell::RefCell;
 use std::sync::OnceLock;
@@ -84,7 +89,7 @@ pub const AUTO_GPU_MIN_ROWS: usize = 1 << 14;
 pub enum GpuPolicy {
     /// Use the process-wide service for tables of at least [`AUTO_GPU_MIN_ROWS`] words.
     Auto,
-    /// Never open or use a device outside an explicit scope.
+    /// Never open or use a device outside an explicit scope (the default).
     Off,
 }
 
@@ -112,11 +117,13 @@ pub fn gpu_policy() -> GpuPolicy {
     }
 }
 
+/// `DSIG_SLAB_GPU=auto` (or `on`, `1`, `gpu`) asks for [`GpuPolicy::Auto`]; anything else, or
+/// nothing, is [`GpuPolicy::Off`].
 fn env_policy() -> GpuPolicy {
     static ENV: OnceLock<GpuPolicy> = OnceLock::new();
     *ENV.get_or_init(|| match std::env::var("DSIG_SLAB_GPU") {
-        Ok(v) if matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "0" | "false" | "cpu") => GpuPolicy::Off,
-        _ => GpuPolicy::Auto,
+        Ok(v) if matches!(v.trim().to_ascii_lowercase().as_str(), "auto" | "on" | "1" | "gpu") => GpuPolicy::Auto,
+        _ => GpuPolicy::Off,
     })
 }
 

@@ -437,7 +437,7 @@ fn on_gpu<R>(f: impl FnOnce() -> R) -> R {
 /// [`on_gpu`], printing its line only when `report`.
 fn run_on_gpu<R>(report: bool, f: impl FnOnce() -> R) -> R {
     if gpu_mode() == GpuMode::Cpu {
-        return f();
+        return on_cpu(f);
     }
     #[cfg(feature = "vulkan")]
     {
@@ -515,12 +515,35 @@ fn print_phases() {
 /// Run a native-field (sidecar) prover where [`gpu_mode`] says: its BaseFold commitments and GKR
 /// tables on the GPU service ([`dsig_sidecar::accel`]), printing what ran there. `compare` proves
 /// on the CPU first and requires the same result.
+/// `f` on the CPU alone, the reference of every comparison here: no automatic GPU dispatch (the
+/// slab's policy Off), and the test shows it ran no device job, neither through automatic
+/// dispatch on this thread nor on the GPU service the GPU side uses.
+fn on_cpu<R>(f: impl FnOnce() -> R) -> R {
+    #[cfg(feature = "vulkan")]
+    {
+        use dsig_slab::gpu::{GpuPolicy, auto_gpu_stats, set_gpu_policy};
+        set_gpu_policy(GpuPolicy::Off);
+        let auto = auto_gpu_stats();
+        let jobs = (gpu_mode() != GpuMode::Cpu).then(|| gpu_client().transfer_stats().jobs);
+        let r = f();
+        assert_eq!(auto_gpu_stats(), auto, "the CPU reference dispatched no automatic device job");
+        if let Some(jobs) = jobs {
+            let ran = gpu_client().transfer_stats().jobs - jobs;
+            assert_eq!(ran, 0, "the CPU reference ran no job on the GPU service");
+            println!("  CPU reference: 0 device jobs");
+        }
+        r
+    }
+    #[cfg(not(feature = "vulkan"))]
+    f()
+}
+
 fn on_sidecar_gpu<R: PartialEq + std::fmt::Debug>(f: impl Fn() -> R) -> R {
     let mode = gpu_mode();
     if mode == GpuMode::Cpu {
-        return f();
+        return on_cpu(f);
     }
-    let on_cpu = (mode == GpuMode::Compare).then(&f);
+    let on_cpu = (mode == GpuMode::Compare).then(|| on_cpu(&f));
     #[cfg(feature = "vulkan")]
     {
         let gpu = gpu_client();
@@ -554,7 +577,7 @@ fn on_sidecar_gpu<R: PartialEq + std::fmt::Debug>(f: impl Fn() -> R) -> R {
 /// are the same on either side, so the proofs are too).
 fn in_sidecar_scope<R>(f: impl FnOnce() -> R) -> R {
     if gpu_mode() == GpuMode::Cpu {
-        return f();
+        return on_cpu(f);
     }
     #[cfg(feature = "vulkan")]
     {
@@ -594,7 +617,7 @@ fn bank_proof(slcl: &[u8], vec: &[u8], slrn: Option<&[u8]>) -> (f64, f64, usize,
     let prove = || prove_slab_circuit_transparent(&circuit, &io, &witness, CONTEXT, target, dest, &mut XofRng::from_seed([0xB5; 32])).unwrap();
     let on_cpu = (gpu_mode() == GpuMode::Compare).then(|| {
         let t = Instant::now();
-        (prove(), t.elapsed().as_secs_f64() * 1e3)
+        (on_cpu(prove), t.elapsed().as_secs_f64() * 1e3)
     });
     reset_peak();
     let t = Instant::now();
@@ -1019,7 +1042,7 @@ fn bank_step_prover_names_the_failing_row_and_instance() {
                 .map(|_| ())
                 .unwrap_err()
         };
-        assert_eq!(prove(), want, "the CPU prover's error");
+        assert_eq!(on_cpu(prove), want, "the CPU prover's error");
         if gpu_mode() != GpuMode::Cpu {
             assert_eq!(on_gpu(prove), want, "the GPU prover's error");
         }
