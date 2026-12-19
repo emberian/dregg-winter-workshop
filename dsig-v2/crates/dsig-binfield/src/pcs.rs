@@ -264,6 +264,9 @@ pub enum BinPcsError {
     Merkle { tree: usize },
     FoldConsistency { tree: usize },
     Shape,
+    /// The compiled verifier (`Dsig.Verifier.BinPcsC.verifyBoundC`) refused the opening: it decides
+    /// whether the opening holds, not which of its checks failed.
+    Refused,
 }
 
 
@@ -3381,8 +3384,23 @@ pub fn verify_with_external_pow<E: ChallengeField>(
     verify_inner(Binding::Bare, params, commitment, claims, None, proof, Some(external_pow), FiberWire::Full, t)
 }
 
-/// [`verify`] for an opening inside a proof that bound `bound` before it.
+/// [`verify`] for an opening inside a proof that bound `bound` before it: the field's own verifier
+/// ([`ChallengeField::verify_bound_opening`]), at `GF(2^320)` the compiled Lean
+/// `BinPcsC.verifyBoundC`.
 pub fn verify_bound<E: ChallengeField>(
+    bound: &BoundStatement,
+    commitment: &BinCommitment,
+    claims: &[(Vec<E>, E)],
+    proof: &BinPcsProof<E>,
+    t: &mut BinTranscript,
+) -> Result<(), BinPcsError> {
+    E::verify_bound_opening(bound, commitment, claims, proof, t)
+}
+
+/// [`verify_bound`] as the Rust replay (`verify_inner`): the verifier at a field the compiled
+/// `BinPcsC` has no width for yet (`GF(2^192)`), and at `GF(2^320)` for the statements it does not
+/// cover (the canopy-path encoding).
+pub(crate) fn verify_bound_replay<E: ChallengeField>(
     bound: &BoundStatement,
     commitment: &BinCommitment,
     claims: &[(Vec<E>, E)],
@@ -4758,7 +4776,7 @@ mod tests {
         // others, and the verifier's claims do not fit them.
         let wrong_params = BoundStatement { params: other, root: comm.root };
         assert_eq!(open_bound(&wrong_params, &state, &claims, &mut BinTranscript::new(ctx)), Err(BinPcsError::Shape));
-        assert_eq!(verify_bound(&wrong_params, &comm, &claims, &proof, &mut BinTranscript::new(ctx)), Err(BinPcsError::Claims));
+        assert_eq!(verify_bound(&wrong_params, &comm, &claims, &proof, &mut BinTranscript::new(ctx)), Err(BinPcsError::Refused));
     }
 
     #[test]

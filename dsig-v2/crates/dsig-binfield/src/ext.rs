@@ -129,6 +129,18 @@ pub trait ChallengeField:
     /// An accelerator's committed table ([`crate::pcs::AcceleratedBinProverState`], which opens
     /// at every challenge field) opened at this one.
     fn accelerated(state: &dyn crate::pcs::AcceleratedBinProverState) -> &dyn crate::pcs::AcceleratedOpening<Self>;
+
+    /// The verifier of an opening inside a proof at this field ([`crate::pcs::verify_bound`]): at
+    /// [`BinExt`] the compiled Lean `Dsig.Verifier.BinPcsC.verifyBoundC`
+    /// ([`crate::lean_arena::verify_bound`]); at a field `BinPcsC` has no width for yet, the Rust
+    /// replay ([`crate::pcs::verify_bound_replay`]).
+    fn verify_bound_opening(
+        bound: &crate::pcs::BoundStatement,
+        commitment: &crate::pcs::BinCommitment,
+        claims: &[(Vec<Self>, Self)],
+        proof: &crate::pcs::BinPcsProof<Self>,
+        t: &mut crate::BinTranscript,
+    ) -> Result<(), crate::pcs::BinPcsError>;
 }
 
 /// An element `c0 + c1 Y + c2 Y^2 + c3 Y^3 + c4 Y^4` of `GF(2^320)`.
@@ -4113,6 +4125,16 @@ impl ChallengeField for BinExt {
 
     fn accelerated(state: &dyn crate::pcs::AcceleratedBinProverState) -> &dyn crate::pcs::AcceleratedOpening<Self> {
         state
+    }
+
+    fn verify_bound_opening(
+        bound: &crate::pcs::BoundStatement,
+        commitment: &crate::pcs::BinCommitment,
+        claims: &[(Vec<Self>, Self)],
+        proof: &crate::pcs::BinPcsProof<Self>,
+        t: &mut crate::BinTranscript,
+    ) -> Result<(), crate::pcs::BinPcsError> {
+        crate::lean_arena::verify_bound(bound, commitment, claims, proof, t)
     }
 }
 

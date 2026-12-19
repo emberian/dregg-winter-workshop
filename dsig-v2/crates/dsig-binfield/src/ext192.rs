@@ -2082,6 +2082,16 @@ impl ChallengeField for BinExt192 {
     fn accelerated(state: &dyn crate::pcs::AcceleratedBinProverState) -> &dyn crate::pcs::AcceleratedOpening<Self> {
         state
     }
+
+    fn verify_bound_opening(
+        bound: &crate::pcs::BoundStatement,
+        commitment: &crate::pcs::BinCommitment,
+        claims: &[(Vec<Self>, Self)],
+        proof: &crate::pcs::BinPcsProof<Self>,
+        t: &mut crate::BinTranscript,
+    ) -> Result<(), crate::pcs::BinPcsError> {
+        crate::pcs::verify_bound_replay(bound, commitment, claims, proof, t)
+    }
 }
 
 #[cfg(test)]
