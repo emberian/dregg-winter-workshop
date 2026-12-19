@@ -918,7 +918,10 @@ as a pointer to the next block followed by its 4 or 8 packed coefficients.
 All shift terms starting at that round (or earlier) reuse this block.
 For each coefficient p, the low child is p-pr and the high child is
 pr-(p-pr). This uses one extension multiplication per internal node.
-QA[offset] points to the block for that round. QA[RN] points past the end. -/
+QA[offset] points to the block for that round. QA[RN] points past the end.
+In `WhirTerminalSplit.lean`, `block_eval_prod` proves that a model of this expansion has the value of the
+polynomial. A `#guard` there runs this code in a probe on fixed inputs and compares the sums over the terms
+with the models, not the blocks themselves. -/
 def shiftBlocks : EvmStmt := seqList [
   sv vRI (c 0), sv vE (rtField 0), sv vS (c TPK),
   forUp vRI (c 1) (gv vNR) (seqList [
@@ -938,6 +941,16 @@ def shiftBlocks : EvmStmt := seqList [
       packExt (gv vS) (gv vU), inc vS 96, inc vU 160]),
     mstore (gv vT) (gv vS)]),
   mstore (wAt QA (gv vRN)) (gv vS)]
+
+/-- The final polynomial at `CUR`: its elements at `FINAL`, its packed rows at `FPK`. -/
+def loadFinal : EvmStmt := seqList [
+  forUp vI (c 0) (gv vFDIM) (seqList [
+    loadExt (xAt FINAL (gv vI)) (eAdd (gv vCUR) (eMul (gv vI) (c 40))),
+    packExt (eAdd (c FPK) (eMul (gv vI) (c 96))) (xAt FINAL (gv vI))]),
+  -- an odd final dimension gets a zero row, so the evaluation can take two rows a pass
+  whenDo (eAnd (gv vFDIM) (c 1)) (seqList [
+    sv vU (eAdd (c FPK) (eMul (gv vFDIM) (c 96))),
+    mstore (gv vU) (c 0), mstore (addrOff (gv vU) 32) (c 0), mstore (addrOff (gv vU) 64) (c 0)])]
 
 /-- `fn 23`: round `RI`: its sumcheck, next root and out-of-domain answers (or the final
 polynomial), proof of work and queries, the Merkle multi-opening, every fiber's fold, and the
@@ -965,13 +978,7 @@ def fRound : EvmFn := {
         sv vNOODP (gv vCUR), sv vCUR (eAdd (gv vCUR) (eMul (gv vOODN) (c 40)))])
       (seqList [
         absorbCd "whir/final" (gv vCUR) (eMul (gv vFDIM) (c 40)),
-        forUp vI (c 0) (gv vFDIM) (seqList [
-          loadExt (xAt FINAL (gv vI)) (eAdd (gv vCUR) (eMul (gv vI) (c 40))),
-          packExt (eAdd (c FPK) (eMul (gv vI) (c 96))) (xAt FINAL (gv vI))]),
-        -- an odd final dimension gets a zero row, so the evaluation can take two rows a pass
-        whenDo (eAnd (gv vFDIM) (c 1)) (seqList [
-          sv vU (eAdd (c FPK) (eMul (gv vFDIM) (c 96))),
-          mstore (gv vU) (c 0), mstore (addrOff (gv vU) 32) (c 0), mstore (addrOff (gv vU) 64) (c 0)]),
+        loadFinal,
         sv vCUR (eAdd (gv vCUR) (eMul (gv vFDIM) (c 40)))]),
     .callFn fnPowSample,
     require (eEq (eShr (eCalldataLoad (gv vCUR)) (c 240)) (gv vNQ)) "QueryCount()",
@@ -1072,6 +1079,19 @@ def writeDescriptor (pid : Nat) (p : Kat.Profile) : EvmStmt :=
   whenDo (eEq (gv vPID) (c pid)) (seqList (
     ((bytesWords d).zipIdx.map fun (w, i) => st (TB + 64 + 32 * i) (pushNat w)) ++ [sv vLEN (c d.length)]))
 
+/-- `1 - r_i` and `2 r_i - 1`, the shared blocks, and the sum over the terms at `SUM`. -/
+def sumTerms : EvmStmt := seqList [
+  xOne (c T1),
+  forUp vI (c 0) (gv vRN) (seqList [
+    xSub (xAt RA (gv vI)) (c T1) (xAt RALL (gv vI)),
+    xAdd (c T2) (xAt RALL (gv vI)) (xAt RALL (gv vI)),
+    xSub (xAt RB (gv vI)) (c T2) (c T1)]),
+  shiftBlocks,
+  xZero (c SUM),
+  forUp vMK (c 0) (gv vNT) (seqList [
+    sv vTPTR (eAdd (c TERMS) (eShl (gv vMK) (c 8))),
+    .callFn fnTerm])]
+
 /-- `fn 24`: verify the opening at `calldata[P0 .. PEND)` under the schedule `VK` selects, with the
 transcript bound to `CTX`. Returns normally or reverts. -/
 def fVerify (ps : List Kat.Profile) : EvmFn := {
@@ -1124,17 +1144,8 @@ def fVerify (ps : List Kat.Profile) : EvmFn := {
     initPowers,
     forUp vRI (c 0) (gv vNR) (.callFn fnRound),
     require (eEq (gv vCUR) (gv vPEND)) "ProofLength()",
-    -- `1 - r_i` and `2 r_i - 1`, then every constraint against the running claim
-    xOne (c T1),
-    forUp vI (c 0) (gv vRN) (seqList [
-      xSub (xAt RA (gv vI)) (c T1) (xAt RALL (gv vI)),
-      xAdd (c T2) (xAt RALL (gv vI)) (xAt RALL (gv vI)),
-      xSub (xAt RB (gv vI)) (c T2) (c T1)]),
-    shiftBlocks,
-    xZero (c SUM),
-    forUp vMK (c 0) (gv vNT) (seqList [
-      sv vTPTR (eAdd (c TERMS) (eShl (gv vMK) (c 8))),
-      .callFn fnTerm]),
+    -- every constraint against the running claim
+    sumTerms,
     require (xEq (c SUM) (c SIGMA)) "FinalClaim()"])
 }
 
