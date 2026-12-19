@@ -819,7 +819,7 @@ mod tests {
         let coeff: [E; 320] = core::array::from_fn(|i| read(arena.w, start + i));
         assert_eq!(
             &coeff,
-            dsig_binfield::pcs::RingFrobCoeffs::new(&powers_alpha(a)).coeffs()
+            RingFrobCoeffs::<E>::new(&powers_alpha(a)).coeffs()
         );
         arena.reg.check_witness(arena.w).unwrap();
     }
