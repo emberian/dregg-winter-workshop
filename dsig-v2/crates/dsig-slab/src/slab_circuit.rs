@@ -110,14 +110,14 @@
 use dsig_binfield::wire::{COUNT_BYTES, Reader as WireReader, Writer};
 use dsig_binfield::pcs::BinPcsParams;
 use dsig_binfield::pcs_plan::Destination;
-use dsig_binfield::{BinTarget, BinTranscript, BinZkProfile};
+use dsig_binfield::{BinExt, BinTarget, BinTranscript, BinZkProfile};
 use dsig_field::keccak::{DIGEST_BYTES, DOMAIN_GATE_TABLE, turboshake256};
 use dsig_field::par;
 use dsig_field::rng::XofRng;
 
 use crate::arx::{ArxCo, ArxError, ArxProgram, ArxProof};
 use crate::hidden::{Coprocessor, HiddenProof};
-use crate::intmul::{IntMulCo, IntMulError, IntMulPart, IntMulProof, LinShape, MulShape, ProdShape, SumShape, Weight, mask_vars};
+use crate::intmul::{IntMulCo, IntMulError, IntMulPart, IntMulProof, LinShape, MulField, MulShape, ProdShape, SumShape, Weight, mask_vars_in};
 use crate::keccak_in_place::{KeccakInPlaceCo, KeccakInPlaceError, KeccakInPlaceProof, PermHost, PermPort};
 use dsig_keccak_gkr::Variant;
 use crate::layout::{Axis, Layout, LayoutError, SegId};
@@ -437,9 +437,9 @@ fn arx_segments(groups: &[ArxGroup<'_>], prefix: &str) -> Vec<(String, usize)> {
 /// One [`ArxCo`] per group of `circuits`' arx blocks on `layout`'s `{prefix}arx_{g}` segments,
 /// with every port of every instance equated in `wiring` with its witness word of the circuit's
 /// word segment (`word_cos[c]`).
-fn lower_arx<'c>(
+fn lower_arx<'c, E: MulField>(
     circuits: &[&'c LoadedSlabCircuit],
-    word_cos: &[&WordAndCo<'_>],
+    word_cos: &[&WordAndCo<'_, E>],
     layout: &Layout,
     prefix: &str,
     wiring: &mut Wiring,
@@ -1748,17 +1748,18 @@ impl LoadedSlabCircuit {
 
     /// The segments of one instance of the circuit for [`ZkSlabProver::run_hidden`] (no blinding
     /// halves), named under `prefix`.
-    fn plan_segments(&self, prefix: &str) -> Vec<(String, usize)> {
-        let mut segments = self.base_segments(prefix);
+    fn plan_segments<E: MulField>(&self, prefix: &str) -> Vec<(String, usize)> {
+        let mut segments = self.base_segments::<E>(prefix);
         segments.extend(arx_segments(&arx_groups(&[self]), prefix));
         segments
     }
 
-    /// [`Self::plan_segments`] without the arx blocks' segments.
-    fn base_segments(&self, prefix: &str) -> Vec<(String, usize)> {
+    /// [`Self::plan_segments`] without the arx blocks' segments. A multiplier's mask holds a field
+    /// element of `E` a column ([`mask_vars_in`]).
+    fn base_segments<E: MulField>(&self, prefix: &str) -> Vec<(String, usize)> {
         let mut segments = vec![(format!("{prefix}words"), WordAndCo::segment_vars(&self.system))];
         for (k, group) in self.mul_groups().iter().enumerate() {
-            segments.push((format!("{prefix}mulmask{k}"), mask_vars(group.iter().map(|(shape, _)| shape))));
+            segments.push((format!("{prefix}mulmask{k}"), mask_vars_in::<E>(group.iter().map(|(shape, _)| shape))));
         }
         for (k, batch) in self.shout_batches.iter().enumerate() {
             segments.push((format!("{prefix}shout_arena_{k}"), self.tables[batch.table].arena_vars()));
@@ -1772,6 +1773,12 @@ impl LoadedSlabCircuit {
         self.build_instance_plan(pub_io, false)
     }
 
+    /// [`Self::build_plan`] over the challenge field `E`: the multipliers' masks and the
+    /// coprocessors are `E`'s, the rest of the layout and the wiring are the same.
+    pub fn build_plan_at<E: MulField>(&self, pub_io: &[u64]) -> Result<SlabCircuitPlan<'_, E>, SlabCircuitError> {
+        self.build_plan_in(pub_io, false)
+    }
+
     /// As [`Self::build_plan`], omitting the zero tail of the word segment from the commitment.
     /// The logical word positions, including any appended projection words, stay the same.
     /// Both prover and verifier must select this layout.
@@ -1780,10 +1787,15 @@ impl LoadedSlabCircuit {
     }
 
     fn build_instance_plan(&self, pub_io: &[u64], tile_words: bool) -> Result<SlabCircuitPlan<'_>, SlabCircuitError> {
+        self.build_plan_in(pub_io, tile_words)
+    }
+
+    /// [`Self::build_instance_plan`] over the challenge field `E`.
+    fn build_plan_in<E: MulField>(&self, pub_io: &[u64], tile_words: bool) -> Result<SlabCircuitPlan<'_, E>, SlabCircuitError> {
         if pub_io.len() != self.pub_io_words.len() {
             return Err(SlabCircuitError::PubIoLength);
         }
-        let mut layout = layout_of(&self.plan_segments(""))?;
+        let mut layout = layout_of(&self.plan_segments::<E>(""))?;
         let live = self.system.word_count;
         if tile_words && live > 1 && !live.is_power_of_two() {
             let words = [Axis::zero(self.system.transparent_word_vars(), live)];
@@ -1801,13 +1813,13 @@ impl LoadedSlabCircuit {
 
     /// The coprocessors of the instance whose segments `layout` names under `prefix`, with the
     /// instance's public words and cross-segment equalities appended to `wiring`.
-    fn lower_instance(
+    fn lower_instance<E: MulField>(
         &self,
         layout: &Layout,
         prefix: &str,
         pub_io: &[u64],
         wiring: &mut Wiring,
-    ) -> Result<InstanceCos<'_>, SlabCircuitError> {
+    ) -> Result<InstanceCos<'_, E>, SlabCircuitError> {
         let mut laps = crate::slab::PhaseTimer::start();
         let (word_co, mul_cos, shout_cos) = self.lower_base(layout, prefix, pub_io, wiring)?;
         laps.lap("plan: word system, multipliers and lookups");
@@ -1818,13 +1830,13 @@ impl LoadedSlabCircuit {
 
     /// The coprocessors of [`Self::lower_instance`] other than the arx blocks' (word system,
     /// multipliers, lookups), with the public words and lookup equalities appended to `wiring`.
-    fn lower_base(
+    fn lower_base<E: MulField>(
         &self,
         layout: &Layout,
         prefix: &str,
         pub_io: &[u64],
         wiring: &mut Wiring,
-    ) -> Result<(WordAndCo<'_>, Vec<IntMulCo>, Vec<PointerLinkCo>), SlabCircuitError> {
+    ) -> Result<BaseCos<'_, E>, SlabCircuitError> {
         if pub_io.len() != self.pub_io_words.len() {
             return Err(SlabCircuitError::PubIoLength);
         }
@@ -1832,8 +1844,8 @@ impl LoadedSlabCircuit {
         // into the statement before the first Fiat-Shamir challenge, so `WordAndCo::bound` avoids
         // hashing the CSR again on every prove/verify call.
         let word_co =
-            WordAndCo::bound(layout, &format!("{prefix}words"), &self.system).map_err(SlabCircuitError::WordOps)?;
-        let mut mul_cos = Vec::new();
+            WordAndCo::bound(layout, &format!("{prefix}words"), &self.system).map_err(SlabCircuitError::WordOps)?.over::<E>();
+        let mut mul_cos: Vec<IntMulCo<E>> = Vec::new();
         for (k, group) in self.mul_groups().into_iter().enumerate() {
             let parts = group
                 .into_iter()
@@ -1878,7 +1890,7 @@ impl LoadedSlabCircuit {
         pub_io: &[u64],
         ports: &[(String, usize)],
     ) -> Result<SlabCircuitPlan<'_>, SlabCircuitError> {
-        let mut segments = self.base_segments("");
+        let mut segments = self.base_segments::<BinExt>("");
         segments.extend_from_slice(ports);
         let layout = layout_of(&segments)?;
         let mut wiring = Wiring::default();
@@ -2007,7 +2019,7 @@ impl LoadedSlabCircuit {
     /// `rng` is rebound to `statement` (the [`Self::statement_bytes`] the proof binds) and the
     /// witness, so every coin drawn from `rng` afterwards (mask bank pads, uniform PCS padding
     /// words) is bound to the witness and a seed reused with another witness draws unrelated blinds.
-    pub fn fill_table_words(&self, plan: &SlabCircuitPlan<'_>, witness: &[u64], statement: &[u8], rng: &mut XofRng) -> Result<Vec<u64>, SlabCircuitError> {
+    pub fn fill_table_words<E: MulField>(&self, plan: &SlabCircuitPlan<'_, E>, witness: &[u64], statement: &[u8], rng: &mut XofRng) -> Result<Vec<u64>, SlabCircuitError> {
         let mut data = self.fill_host_words(plan, witness, statement, rng);
         let mut laps = crate::slab::PhaseTimer::start();
         fill_arx_slots(&[self], &[witness], &plan.arx_cos, &plan.layout, &mut data)?;
@@ -2016,7 +2028,7 @@ impl LoadedSlabCircuit {
     }
 
     /// The table's words other than its arx slots ([`Self::fill_table_words`]).
-    fn fill_host_words(&self, plan: &SlabCircuitPlan<'_>, witness: &[u64], statement: &[u8], rng: &mut XofRng) -> Vec<u64> {
+    fn fill_host_words<E: MulField>(&self, plan: &SlabCircuitPlan<'_, E>, witness: &[u64], statement: &[u8], rng: &mut XofRng) -> Vec<u64> {
         let mut laps = crate::slab::PhaseTimer::start();
         rng.rebind(PROVER_RNG_TAG, &[&self.digest50, statement], &[witness]);
         laps.lap("table words: prover randomness bound to the witness");
@@ -2037,9 +2049,9 @@ impl LoadedSlabCircuit {
     /// reads them from the resident table. Without a scope, under a tiled layout, or for a program
     /// the kernel does not fit, the host writes the slots and the guard is `None`.
     #[cfg(feature = "vulkan")]
-    fn fill_table_words_resident(
+    fn fill_table_words_resident<E: MulField>(
         &self,
-        plan: &SlabCircuitPlan<'_>,
+        plan: &SlabCircuitPlan<'_, E>,
         witness: &[u64],
         statement: &[u8],
         rng: &mut XofRng,
@@ -2083,11 +2095,11 @@ impl LoadedSlabCircuit {
     /// `data` (zero blinding halves) from a validated `num_words`-word witness; the multipliers'
     /// mask segments are drawn from `rng`.
     #[allow(clippy::too_many_arguments)]
-    fn fill_instance(
+    fn fill_instance<E: MulField>(
         &self,
         layout: &Layout,
-        word_co: &WordAndCo<'_>,
-        mul_cos: &[IntMulCo],
+        word_co: &WordAndCo<'_, E>,
+        mul_cos: &[IntMulCo<E>],
         shout_cos: &[PointerLinkCo],
         witness: &[u64],
         rng: &mut XofRng,
@@ -2123,10 +2135,10 @@ fn keccak_f_of(witness: &[u64], p: &PermPort) -> [u64; crate::keccak_in_place::S
 
 /// The coprocessors of one circuit instance: its word system, one multiplier per shape of
 /// multiplication row it has, one shout per read table and one [`ArxCo`] per arx program.
-type InstanceCos<'a> = (WordAndCo<'a>, Vec<IntMulCo>, Vec<PointerLinkCo>, Vec<ArxCo<'a>>);
+type InstanceCos<'a, E = BinExt> = (WordAndCo<'a, E>, Vec<IntMulCo<E>>, Vec<PointerLinkCo>, Vec<ArxCo<'a>>);
 
 /// [`InstanceCos`] without the arx coprocessors: a batch member's own coprocessors.
-type BaseCos<'a> = (WordAndCo<'a>, Vec<IntMulCo>, Vec<PointerLinkCo>);
+type BaseCos<'a, E = BinExt> = (WordAndCo<'a, E>, Vec<IntMulCo<E>>, Vec<PointerLinkCo>);
 
 fn layout_of(segments: &[(String, usize)]) -> Result<Layout, SlabCircuitError> {
     let named: Vec<(&str, usize)> = segments.iter().map(|(name, vars)| (name.as_str(), *vars)).collect();
@@ -2134,11 +2146,14 @@ fn layout_of(segments: &[(String, usize)]) -> Result<Layout, SlabCircuitError> {
 }
 
 /// Public layout, coprocessors and wiring lowered from a [`LoadedSlabCircuit`] for one `pub_io`
-/// (driven through [`ZkSlabProver::run_hidden`] / [`ZkSlabVerifier::run_hidden`]).
-pub struct SlabCircuitPlan<'a> {
+/// (driven through [`ZkSlabProver::run_hidden`] / [`ZkSlabVerifier::run_hidden`]), the word rows
+/// and the multipliers over the challenge field `E`. The lookups, arx programs and Keccak-f calls
+/// run over `GF(2^320)` only so far: a plan at another field that has any is refused where it
+/// runs ([`FIXED_COS`]).
+pub struct SlabCircuitPlan<'a, E: MulField = BinExt> {
     pub layout: Layout,
-    pub word_co: WordAndCo<'a>,
-    pub mul_cos: Vec<IntMulCo>,
+    pub word_co: WordAndCo<'a, E>,
+    pub mul_cos: Vec<IntMulCo<E>>,
     pub shout_cos: Vec<PointerLinkCo>,
     pub arx_cos: Vec<ArxCo<'a>>,
     /// The called coprocessors other than arx ones.
@@ -2146,7 +2161,7 @@ pub struct SlabCircuitPlan<'a> {
     pub wiring: Wiring,
 }
 
-impl SlabCircuitPlan<'_> {
+impl<E: MulField> SlabCircuitPlan<'_, E> {
     pub fn shapes(&self) -> Vec<Vec<Vec<usize>>> {
         let mut shapes = vec![self.word_co.hidden_shape(&self.layout).mask_shape()];
         shapes.extend(self.mul_cos.iter().map(|co| co.hidden_shape(&self.layout).mask_shape()));
@@ -2515,19 +2530,19 @@ const TRANSPARENT_TRANSCRIPT_TAG: &[u8] = b"dsig-slab/slab-circuit/transparent/v
 /// one posted or recursed over. Soundness is the circuit's, as for [`SlabCircuitProof`]; it hides
 /// nothing.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SlabCircuitTransparentProof {
-    pub word_proof: WordAndProof,
-    pub mul_proofs: Vec<IntMulProof>,
+pub struct SlabCircuitTransparentProof<E: MulField = BinExt> {
+    pub word_proof: WordAndProof<E>,
+    pub mul_proofs: Vec<IntMulProof<E>>,
     pub shout_proofs: Vec<PointerLinkProof>,
     /// One per arx program.
     pub arx_proofs: Vec<ArxProof>,
     /// One per called coprocessor other than arx.
     pub call_proofs: Vec<KeccakInPlaceProof>,
-    pub wiring_proof: WiringProof,
-    pub opening: SlabOpening,
+    pub wiring_proof: WiringProof<E>,
+    pub opening: SlabOpening<E>,
 }
 
-impl SlabCircuitTransparentProof {
+impl<E: MulField> SlabCircuitTransparentProof<E> {
     const WIRE_TAG: &'static [u8; 4] = b"SLT1";
 
     /// Bytes on the wire: the length of [`Self::to_bytes`], the tag, each member's own wire form
@@ -2537,7 +2552,7 @@ impl SlabCircuitTransparentProof {
         let list = |lens: &mut dyn Iterator<Item = usize>| COUNT_BYTES + lens.map(framed).sum::<usize>();
         COUNT_BYTES
             + framed(self.word_proof.to_bytes().len())
-            + list(&mut self.mul_proofs.iter().map(IntMulProof::byte_len))
+            + list(&mut self.mul_proofs.iter().map(IntMulProof::<E>::byte_len))
             + list(&mut self.shout_proofs.iter().map(|p| p.to_bytes().len()))
             + list(&mut self.arx_proofs.iter().map(|p| p.to_bytes().len()))
             + list(&mut self.call_proofs.iter().map(KeccakInPlaceProof::byte_len))
@@ -2560,7 +2575,7 @@ impl SlabCircuitTransparentProof {
         let mut w = Writer::with_capacity(self.byte_len());
         w.tag(Self::WIRE_TAG);
         part(&mut w, &self.word_proof.to_bytes());
-        list(&mut w, &self.mul_proofs, IntMulProof::to_bytes);
+        list(&mut w, &self.mul_proofs, IntMulProof::<E>::to_bytes);
         list(&mut w, &self.shout_proofs, PointerLinkProof::to_bytes);
         list(&mut w, &self.arx_proofs, ArxProof::to_bytes);
         list(&mut w, &self.call_proofs, KeccakInPlaceProof::to_bytes);
@@ -2568,7 +2583,9 @@ impl SlabCircuitTransparentProof {
         part(&mut w, &self.opening.to_bytes());
         w.finish()
     }
+}
 
+impl SlabCircuitTransparentProof {
     /// The inverse of [`Self::to_bytes`]; `None` unless `bytes` is exactly one proof.
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
         fn part<'a>(r: &mut WireReader<'a>) -> Option<&'a [u8]> {
@@ -2625,11 +2642,28 @@ pub fn prove_slab_circuit_transparent(
     dest: Destination,
     rng: &mut XofRng,
 ) -> Result<SlabCircuitTransparentProof, SlabCircuitError> {
-    prove_transparent_opened(circuit, pub_io, witness, context, target, dest, rng, true)
+    prove_slab_circuit_transparent_at(circuit, pub_io, witness, context, target, dest, rng)
+}
+
+/// [`prove_slab_circuit_transparent`] over the challenge field `E`: the word rows, the
+/// multipliers, the wiring and the opening are `E`'s. A circuit with lookups, arx programs or
+/// Keccak-f calls is refused at a field other than `GF(2^320)` ([`FIXED_COS`]).
+#[allow(clippy::too_many_arguments)]
+pub fn prove_slab_circuit_transparent_at<E: MulField>(
+    circuit: &LoadedSlabCircuit,
+    pub_io: &[u64],
+    witness: &[u64],
+    context: &[u8],
+    target: BinTarget,
+    dest: Destination,
+    rng: &mut XofRng,
+) -> Result<SlabCircuitTransparentProof<E>, SlabCircuitError> {
+    prove_transparent_at(circuit, pub_io, witness, context, target, dest, rng, true)
 }
 
 /// [`prove_slab_circuit_transparent`], the claims opened directly (`direct`) or through the claim
 /// batch ([`SlabProver::open`]); the tests measure both.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn prove_transparent_opened(
     circuit: &LoadedSlabCircuit,
@@ -2641,10 +2675,68 @@ fn prove_transparent_opened(
     rng: &mut XofRng,
     direct: bool,
 ) -> Result<SlabCircuitTransparentProof, SlabCircuitError> {
+    prove_transparent_at(circuit, pub_io, witness, context, target, dest, rng, direct)
+}
+
+/// What a plan at a field other than `GF(2^320)` cannot run yet.
+pub const FIXED_COS: &str = "lookups, arx programs, Keccak-f calls and the claim batch's prover run over GF(2^320) only";
+
+/// `x` as `U` when they are one type (a field's instance of a generic, decided per instance when
+/// it is compiled), else `x` back.
+fn same_type<T: 'static, U: 'static>(x: T) -> Result<U, T> {
+    let mut slot = Some(x);
+    match (&mut slot as &mut dyn core::any::Any).downcast_mut::<Option<U>>() {
+        Some(u) => Ok(u.take().expect("the value is there")),
+        None => Err(slot.expect("the value is there")),
+    }
+}
+
+/// The lookups, arx programs and Keccak-f calls of `plan`, in the prover's order: at `GF(2^320)`
+/// each runs on `p`; at another field a plan with any is refused.
+#[allow(clippy::type_complexity)]
+fn prove_fixed_cos<E: MulField>(
+    p: &mut SlabProver<E>,
+    plan: &SlabCircuitPlan<'_, E>,
+    rng: &mut XofRng,
+    t: &mut BinTranscript,
+) -> Result<(Vec<PointerLinkProof>, Vec<ArxProof>, Vec<KeccakInPlaceProof>), SlabCircuitError> {
+    if plan.shout_cos.is_empty() && plan.arx_cos.is_empty() && plan.call_cos.is_empty() {
+        return Ok((Vec::new(), Vec::new(), Vec::new()));
+    }
+    let p = (p as &mut dyn core::any::Any).downcast_mut::<SlabProver>().ok_or(SlabCircuitError::Unsupported(FIXED_COS))?;
+    let mut shout_proofs = Vec::with_capacity(plan.shout_cos.len());
+    for co in &plan.shout_cos {
+        shout_proofs.push(p.run(co, rng, t).map_err(|e| tr_err(e, SlabCircuitError::Shout))?);
+    }
+    let mut arx_proofs = Vec::with_capacity(plan.arx_cos.len());
+    for co in &plan.arx_cos {
+        arx_proofs.push(p.run(co, rng, t).map_err(|e| tr_err(e, SlabCircuitError::Arx))?);
+    }
+    let mut call_proofs = Vec::with_capacity(plan.call_cos.len());
+    for co in &plan.call_cos {
+        match co {
+            CallCo::KeccakF(k) => call_proofs.push(p.run(k, rng, t).map_err(|e| tr_err(e, SlabCircuitError::Keccak))?),
+        }
+    }
+    Ok((shout_proofs, arx_proofs, call_proofs))
+}
+
+/// [`prove_transparent_opened`] over the challenge field `E`.
+#[allow(clippy::too_many_arguments)]
+fn prove_transparent_at<E: MulField>(
+    circuit: &LoadedSlabCircuit,
+    pub_io: &[u64],
+    witness: &[u64],
+    context: &[u8],
+    target: BinTarget,
+    dest: Destination,
+    rng: &mut XofRng,
+    direct: bool,
+) -> Result<SlabCircuitTransparentProof<E>, SlabCircuitError> {
     let mut laps = crate::slab::PhaseTimer::start();
     circuit.check_witness_parts(pub_io, witness, false)?;
     laps.lap("transparent: witness checked");
-    let plan = circuit.build_plan(pub_io)?;
+    let plan = circuit.build_plan_in::<E>(pub_io, false)?;
     laps.lap("transparent: plan");
     let statement = circuit.statement_bytes(pub_io, context);
     let params = transparent_params(&plan.layout, target, dest)?;
@@ -2664,32 +2756,23 @@ fn prove_transparent_opened(
     };
     #[cfg(not(feature = "vulkan"))]
     let committed = SlabProver::commit_with_params(plan.layout.clone(), data, params, &statement, &mut t);
-    let mut p = committed.map_err(SlabCircuitError::Transparent)?;
+    let mut p = committed.map_err(SlabCircuitError::Transparent)?.over::<E>();
     let word_proof = p.run(&plan.word_co, rng, &mut t).map_err(|e| tr_err(e, SlabCircuitError::WordOps))?;
     let mut mul_proofs = Vec::with_capacity(plan.mul_cos.len());
     for co in &plan.mul_cos {
         mul_proofs.push(p.run(co, rng, &mut t).map_err(|e| tr_err(e, SlabCircuitError::IntMul))?);
     }
-    let mut shout_proofs = Vec::with_capacity(plan.shout_cos.len());
-    for co in &plan.shout_cos {
-        shout_proofs.push(p.run(co, rng, &mut t).map_err(|e| tr_err(e, SlabCircuitError::Shout))?);
-    }
-    let mut arx_proofs = Vec::with_capacity(plan.arx_cos.len());
-    for co in &plan.arx_cos {
-        arx_proofs.push(p.run(co, rng, &mut t).map_err(|e| tr_err(e, SlabCircuitError::Arx))?);
-    }
-    let mut call_proofs = Vec::with_capacity(plan.call_cos.len());
-    for co in &plan.call_cos {
-        match co {
-            CallCo::KeccakF(k) => call_proofs.push(p.run(k, rng, &mut t).map_err(|e| tr_err(e, SlabCircuitError::Keccak))?),
-        }
-    }
+    let (shout_proofs, arx_proofs, call_proofs) = prove_fixed_cos(&mut p, &plan, rng, &mut t)?;
     // The wiring is `build_plan`'s for `pub_io`, a function of the descriptor `digest50` binds and
     // of `pub_io`, which the statement absorbed with the commitment carries: the transcript holds
     // the header word `WIREGEN2` in place of the constraint lists.
-    let wiring_proof = p.run(&plan.wiring.generated(), rng, &mut t).map_err(|e| tr_err(e, SlabCircuitError::Wiring))?;
-    let opening = if direct { p.open_direct(&mut t) } else { p.open(&mut t) }
-        .map_err(|e| SlabCircuitError::Transparent(SlabError::Pcs(e)))?;
+    let wiring_proof = p.run(&plan.wiring.generated().over::<E>(), rng, &mut t).map_err(|e| tr_err(e, SlabCircuitError::Wiring))?;
+    let opening = if direct {
+        p.open_direct(&mut t).map_err(|e| SlabCircuitError::Transparent(SlabError::Pcs(e)))?
+    } else {
+        let p: SlabProver = same_type(p).map_err(|_| SlabCircuitError::Unsupported(FIXED_COS))?;
+        crate::hidden::from_320(p.open(&mut t).map_err(|e| SlabCircuitError::Transparent(SlabError::Pcs(e)))?)
+    };
     Ok(SlabCircuitTransparentProof { word_proof, mul_proofs, shout_proofs, arx_proofs, call_proofs, wiring_proof, opening })
 }
 
@@ -2703,7 +2786,20 @@ pub fn verify_slab_circuit_transparent(
     dest: Destination,
     proof: &SlabCircuitTransparentProof,
 ) -> Result<(), SlabCircuitError> {
-    verify_transparent_opened(circuit, pub_io, context, target, dest, proof, true)
+    verify_slab_circuit_transparent_at(circuit, pub_io, context, target, dest, proof)
+}
+
+/// [`verify_slab_circuit_transparent`] over the challenge field `E`
+/// ([`prove_slab_circuit_transparent_at`]): the compiled receivers and the opening at `E`.
+pub fn verify_slab_circuit_transparent_at<E: MulField>(
+    circuit: &LoadedSlabCircuit,
+    pub_io: &[u64],
+    context: &[u8],
+    target: BinTarget,
+    dest: Destination,
+    proof: &SlabCircuitTransparentProof<E>,
+) -> Result<(), SlabCircuitError> {
+    verify_transparent_at(circuit, pub_io, context, target, dest, proof, true)
 }
 
 /// [`verify_slab_circuit_transparent`] of a proof whose claims were opened directly (`direct`) or
@@ -2714,6 +2810,7 @@ pub fn verify_slab_circuit_transparent(
 /// or more) or the claims as they are; the `BinPcs` opening is then checked on what it hands on.
 /// A plan with lookups or Keccak-f calls, whose receivers are not compiled Lean, runs the Rust
 /// sequence [`verify_transparent_rust`].
+#[cfg(test)]
 fn verify_transparent_opened(
     circuit: &LoadedSlabCircuit,
     pub_io: &[u64],
@@ -2723,11 +2820,24 @@ fn verify_transparent_opened(
     proof: &SlabCircuitTransparentProof,
     direct: bool,
 ) -> Result<(), SlabCircuitError> {
+    verify_transparent_at(circuit, pub_io, context, target, dest, proof, direct)
+}
+
+/// [`verify_transparent_opened`] over the challenge field `E`.
+fn verify_transparent_at<E: MulField>(
+    circuit: &LoadedSlabCircuit,
+    pub_io: &[u64],
+    context: &[u8],
+    target: BinTarget,
+    dest: Destination,
+    proof: &SlabCircuitTransparentProof<E>,
+    direct: bool,
+) -> Result<(), SlabCircuitError> {
     // `DSIG_SLAB_TRACE=1`: the wall time of each stage, by name `verify: <stage>` (with the
     // `opcount` feature, the field products, permutations and zero checks of each); the opening's
     // parts under `DSIG_PCS_TRACE=1`.
     let mut laps = crate::slab::PhaseTimer::start();
-    let plan = circuit.build_plan(pub_io)?;
+    let plan = circuit.build_plan_in::<E>(pub_io, false)?;
     if proof.mul_proofs.len() != plan.mul_cos.len()
         || proof.shout_proofs.len() != plan.shout_cos.len()
         || proof.arx_proofs.len() != plan.arx_cos.len()
@@ -2787,24 +2897,24 @@ pub fn transparent_receiver_runs(
 }
 
 /// The flat statement of a transparent proof ([`crate::flat_lean::verify`]'s arguments).
-struct TransparentFlat {
+struct TransparentFlat<E: MulField = BinExt> {
     binding: Vec<u64>,
-    runs: Vec<crate::flat_lean::FlatRun<'static, crate::hidden::Plain>>,
+    runs: Vec<crate::flat_lean::FlatRun<'static, crate::hidden::Plain, E>>,
     /// The claim batch's statement words and proof values, when the claims are batched.
-    batch: Option<(Vec<u64>, Vec<dsig_binfield::BinExt>)>,
+    batch: Option<(Vec<u64>, Vec<E>)>,
 }
 
 /// The flat statement of `proof` on `plan` (no lookups, no Keccak-f calls): the binding words,
 /// each coprocessor's run in the prover's order, and with the claim batch (`!direct`, and two
 /// claims or more or a tiled table) its words and proof values. Refuses the opening's parameters
 /// where `SlabVerifier::new_with_params` would, and a claim count the ending cannot take.
-fn transparent_flat(
-    plan: &SlabCircuitPlan<'_>,
+fn transparent_flat<E: MulField>(
+    plan: &SlabCircuitPlan<'_, E>,
     statement: &[u8],
     params: &BinPcsParams,
-    proof: &SlabCircuitTransparentProof,
+    proof: &SlabCircuitTransparentProof<E>,
     direct: bool,
-) -> Result<TransparentFlat, SlabCircuitError> {
+) -> Result<TransparentFlat<E>, SlabCircuitError> {
     let layout = &plan.layout;
     if !params.target.is_deployable() || params.canonical().ok().as_ref() != Some(params) || params.bit_vars != layout.committed_vars() {
         return Err(SlabCircuitError::Transparent(SlabError::Pcs(dsig_binfield::pcs::BinPcsError::Shape)));
@@ -2813,8 +2923,16 @@ fn transparent_flat(
     for (co, x) in plan.mul_cos.iter().zip(&proof.mul_proofs) {
         runs.push(co.flat_run(layout, x).map_err(SlabCircuitError::IntMul)?);
     }
-    for (co, x) in plan.arx_cos.iter().zip(&proof.arx_proofs) {
-        runs.push(co.flat_run(layout, x).map_err(SlabCircuitError::Arx)?);
+    if !plan.arx_cos.is_empty() {
+        // The arx receivers run over `GF(2^320)` only so far.
+        if !crate::hidden::is_320::<E>() {
+            return Err(SlabCircuitError::Unsupported(FIXED_COS));
+        }
+        let mut arx: Vec<crate::flat_lean::FlatRun<'static, crate::hidden::Plain>> = Vec::with_capacity(plan.arx_cos.len());
+        for (co, x) in plan.arx_cos.iter().zip(&proof.arx_proofs) {
+            arx.push(co.flat_run(layout, x).map_err(SlabCircuitError::Arx)?);
+        }
+        runs.extend(crate::hidden::from_320::<_, Vec<crate::flat_lean::FlatRun<'static, crate::hidden::Plain, E>>>(arx));
     }
     runs.push(plan.wiring.flat_run(true, layout, &proof.wiring_proof).map_err(SlabCircuitError::Wiring)?);
     let claims: usize = runs.iter().map(|r| r.claims.len()).sum();
@@ -2851,33 +2969,42 @@ fn transparent_binding(layout: &Layout, params: &BinPcsParams, statement: &[u8],
 
 /// The Rust sequence of a transparent proof whose plan has lookups or Keccak-f calls: the
 /// coprocessors' Rust verifiers in order on one transcript ([`SlabVerifier`]), then the opening.
-fn verify_transparent_rust(
-    plan: &SlabCircuitPlan<'_>,
+fn verify_transparent_rust<E: MulField>(
+    plan: &SlabCircuitPlan<'_, E>,
     statement: &[u8],
     params: BinPcsParams,
-    proof: &SlabCircuitTransparentProof,
+    proof: &SlabCircuitTransparentProof<E>,
     direct: bool,
 ) -> Result<(), SlabCircuitError> {
     let mut t = BinTranscript::new(TRANSPARENT_TRANSCRIPT_TAG);
     let mut v = SlabVerifier::new_with_params(plan.layout.clone(), &proof.opening.commitment, params, statement, &mut t)
-        .map_err(SlabCircuitError::Transparent)?;
+        .map_err(SlabCircuitError::Transparent)?
+        .over::<E>();
     v.run(&plan.word_co, &proof.word_proof, &mut t).map_err(|e| tr_err(e, SlabCircuitError::WordOps))?;
     for (co, x) in plan.mul_cos.iter().zip(&proof.mul_proofs) {
         v.run(co, x, &mut t).map_err(|e| tr_err(e, SlabCircuitError::IntMul))?;
     }
-    for (co, x) in plan.shout_cos.iter().zip(&proof.shout_proofs) {
-        v.run(co, x, &mut t).map_err(|e| tr_err(e, SlabCircuitError::Shout))?;
-    }
-    for (co, x) in plan.arx_cos.iter().zip(&proof.arx_proofs) {
-        v.run(co, x, &mut t).map_err(|e| tr_err(e, SlabCircuitError::Arx))?;
-    }
-    for (co, x) in plan.call_cos.iter().zip(&proof.call_proofs) {
-        match co {
-            CallCo::KeccakF(k) => v.run(k, x, &mut t).map_err(|e| tr_err(e, SlabCircuitError::Keccak))?,
+    if !plan.shout_cos.is_empty() || !plan.arx_cos.is_empty() || !plan.call_cos.is_empty() {
+        let v = (&mut v as &mut dyn core::any::Any).downcast_mut::<SlabVerifier>().ok_or(SlabCircuitError::Unsupported(FIXED_COS))?;
+        for (co, x) in plan.shout_cos.iter().zip(&proof.shout_proofs) {
+            v.run(co, x, &mut t).map_err(|e| tr_err(e, SlabCircuitError::Shout))?;
+        }
+        for (co, x) in plan.arx_cos.iter().zip(&proof.arx_proofs) {
+            v.run(co, x, &mut t).map_err(|e| tr_err(e, SlabCircuitError::Arx))?;
+        }
+        for (co, x) in plan.call_cos.iter().zip(&proof.call_proofs) {
+            match co {
+                CallCo::KeccakF(k) => v.run(k, x, &mut t).map_err(|e| tr_err(e, SlabCircuitError::Keccak))?,
+            }
         }
     }
-    v.run(&plan.wiring.generated(), &proof.wiring_proof, &mut t).map_err(|e| tr_err(e, SlabCircuitError::Wiring))?;
-    if direct { v.finish_direct(&proof.opening, &mut t) } else { v.finish(&proof.opening, &mut t) }.map_err(SlabCircuitError::Opening)
+    v.run(&plan.wiring.generated().over::<E>(), &proof.wiring_proof, &mut t).map_err(|e| tr_err(e, SlabCircuitError::Wiring))?;
+    if direct {
+        return v.finish_direct(&proof.opening, &mut t).map_err(SlabCircuitError::Opening);
+    }
+    let v: SlabVerifier = same_type(v).map_err(|_| SlabCircuitError::Unsupported(FIXED_COS))?;
+    let opening = (&proof.opening as &dyn core::any::Any).downcast_ref::<SlabOpening>().ok_or(SlabCircuitError::Unsupported(FIXED_COS))?;
+    v.finish(opening, &mut t).map_err(SlabCircuitError::Opening)
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -2990,14 +3117,14 @@ fn build_batch_plan<'a>(items: &[SlabBatchItem<'a>]) -> Result<SlabBatchPlan<'a>
     let circuits: Vec<&'a LoadedSlabCircuit> = items.iter().map(|item| item.circuit).collect();
     let mut segments = Vec::new();
     for (i, item) in items.iter().enumerate() {
-        segments.extend(item.circuit.base_segments(&batch_prefix(i)));
+        segments.extend(item.circuit.base_segments::<BinExt>(&batch_prefix(i)));
     }
     segments.extend(arx_segments(&arx_groups(&circuits), ""));
     let layout = layout_of(&segments)?;
     let mut wiring = Wiring::default();
     let mut members = Vec::with_capacity(items.len());
     for (i, item) in items.iter().enumerate() {
-        members.push(circuits[i].lower_base(&layout, &batch_prefix(i), item.pub_io, &mut wiring)?);
+        members.push(circuits[i].lower_base::<BinExt>(&layout, &batch_prefix(i), item.pub_io, &mut wiring)?);
     }
     let word_cos: Vec<&WordAndCo<'_>> = members.iter().map(|m| &m.0).collect();
     let arx_cos = lower_arx(&circuits, &word_cos, &layout, "", &mut wiring)?;

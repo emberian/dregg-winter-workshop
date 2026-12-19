@@ -52,7 +52,7 @@ use dsig_binfield::pcs::{lane_evals, lane_evals_multi};
 use dsig_binfield::poly::StreamingEq;
 use dsig_binfield::wire::{Reader, Writer};
 use dsig_binfield::zk_masks::SparseQuery;
-use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript};
+use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript, ChallengeField};
 use dsig_field::par;
 
 use crate::bit_stream::ByteLut;
@@ -178,12 +178,13 @@ impl ClaimView for Identity {
     }
 }
 
+/// A claim batch's proof over the challenge field `E`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ClaimBatchProof {
+pub struct ClaimBatchProof<E: ChallengeField = BinExt> {
     /// `(c0, c2)` of each round polynomial, variable `0` first.
-    pub rounds: Vec<[BinExt; 2]>,
+    pub rounds: Vec<[E; 2]>,
     /// `m~(r)` at the sum-check point `r`.
-    pub value: BinExt,
+    pub value: E,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -195,9 +196,9 @@ pub enum ClaimBatchError {
     FinalCheck,
 }
 
-impl ClaimBatchProof {
+impl<E: ChallengeField> ClaimBatchProof<E> {
     pub fn byte_len(&self) -> usize {
-        (2 * self.rounds.len() + 1) * BIN_EXT_BYTES
+        (2 * self.rounds.len() + 1) * E::BYTES
     }
 
     pub fn write_to(&self, w: &mut Writer) {
@@ -212,10 +213,17 @@ impl ClaimBatchProof {
     }
 
     /// Read a proof over `num_vars` variables.
-    pub fn read_from(r: &mut Reader<'_>, num_vars: usize) -> Option<Self> {
-        let flat = r.exts(num_vars.checked_mul(2)?)?;
+    pub fn decode_from(r: &mut Reader<'_>, num_vars: usize) -> Option<Self> {
+        let flat = r.fields(num_vars.checked_mul(2)?)?;
         let rounds = flat.chunks_exact(2).map(|c| [c[0], c[1]]).collect();
-        Some(Self { rounds, value: r.ext()? })
+        Some(Self { rounds, value: r.field()? })
+    }
+}
+
+impl ClaimBatchProof {
+    /// [`ClaimBatchProof::decode_from`] at `GF(2^320)`.
+    pub fn read_from(r: &mut Reader<'_>, num_vars: usize) -> Option<Self> {
+        Self::decode_from(r, num_vars)
     }
 
     /// Decode a proof over `num_vars` variables; `None` unless the length is exact.
@@ -243,7 +251,7 @@ impl BoundClaims {
 
     /// Absorb an externally supplied batch of claims `(count, each point, each value)` into `t`
     /// where they enter (`push_claims`).
-    pub fn bind_external(&mut self, claims: &[BinClaim], t: &mut BinTranscript) {
+    pub fn bind_external<E: ChallengeField>(&mut self, claims: &[(Vec<E>, E)], t: &mut BinTranscript) {
         t.absorb_count(LABEL_HEAD, claims.len());
         for (z, v) in claims {
             t.absorb_ext(LABEL_POINT, z);
@@ -638,11 +646,11 @@ pub fn verify_claim_batch_hidden_with_weights<V: ClaimView + ?Sized>(
 /// proof of `proof.rounds` rounds: a shape refusal unless the points are the view's, the tables
 /// have more than the word's six variables, the proof has one round per committed variable and
 /// the compiled code takes the words (`ClaimBatchC.wordsOk`).
-fn shaped<V: ClaimView + ?Sized>(
+fn shaped<V: ClaimView + ?Sized, E: ChallengeField>(
     view: &V,
     n: usize,
     mut lens: impl Iterator<Item = usize>,
-    proof: &ClaimBatchProof,
+    proof: &ClaimBatchProof<E>,
 ) -> Result<Vec<u64>, ClaimBatchError> {
     let nc = view.committed_vars();
     let words = view.shape_words();
@@ -661,13 +669,13 @@ fn shaped<V: ClaimView + ?Sized>(
 /// The claim batch's statement words on `view` for `claims` claims of the view's claim
 /// variables, and the proof's values in the order the receiver takes them: what the flat
 /// verifier's `batch` runs (`crate::flat_lean`).
-pub(crate) fn flat_batch<V: ClaimView + ?Sized>(view: &V, claims: usize, proof: &ClaimBatchProof) -> Result<(Vec<u64>, Vec<BinExt>), ClaimBatchError> {
+pub(crate) fn flat_batch<V: ClaimView + ?Sized, E: ChallengeField>(view: &V, claims: usize, proof: &ClaimBatchProof<E>) -> Result<(Vec<u64>, Vec<E>), ClaimBatchError> {
     let n = view.claim_vars();
     Ok((shaped(view, n, core::iter::repeat_n(n, claims), proof)?, sent(proof)))
 }
 
 /// The proof's values in the order the receiver takes them: each round's `[c0, c2]`, then `m~(r)`.
-fn sent(proof: &ClaimBatchProof) -> Vec<BinExt> {
+fn sent<E: ChallengeField>(proof: &ClaimBatchProof<E>) -> Vec<E> {
     proof.rounds.iter().flatten().copied().chain([proof.value]).collect()
 }
 
