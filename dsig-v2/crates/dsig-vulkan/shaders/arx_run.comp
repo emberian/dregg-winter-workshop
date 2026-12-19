@@ -20,7 +20,9 @@
 // advice index, i, j, k, two 64-bit constants, its outputs as first << 8 | count into the outputs
 // list), each lin term as four (kind << 24 | source slot, shift, mask), the outputs list (output
 // indices). Kinds: 0 add, 1 addc, 2 lin, 3 andx, 5 sub, 6 ltu, 7 andc, 8 sar, 10 copy (a program
-// with products runs on the host). 0x00FFFFFF is no slot.
+// with products runs on the host); term kinds 0 id, 1 rotr, 2 shr, 3 shl. An op or a term of any
+// other kind is not run: every instance of the group that reaches it is marked in `fail` and the
+// group stops there. 0x00FFFFFF is no slot.
 //
 // Bindings: 0 program, 1 witness (2 uint a word), 2 input codes (inputs a instance), 3 output codes
 // (outputs a instance), 4 table (2 uint a word), 5 fail (a bit an instance, zeroed).
@@ -62,6 +64,8 @@ uint per;
 uint sa;
 uint sb;
 uint64_t lo;
+// A term of a kind this kernel does not name was met.
+bool unnamed = false;
 
 uint64_t word64(uint at) {
     return uint64_t(prog[at]) | (uint64_t(prog[at + 1u]) << 32);
@@ -121,7 +125,9 @@ uint64_t lin_term(uint th, uint tk, uint64_t m, uint64_t x) {
     if (tkind == 0u) return x;
     if (tkind == 1u) return ((x >> tk) & m) | ((x << (w - tk)) & ~m);
     if (tkind == 2u) return (x >> tk) & m;
-    return (x << tk) & m;
+    if (tkind == 3u) return (x << tk) & m;
+    unnamed = true;
+    return 0ul;
 }
 
 // x + y + cin in each w-bit half, and the carries (bit b the carry out of bit b).
@@ -212,9 +218,18 @@ void main() {
             adv = res;
         } else if (kind == 7u) {
             res = slot(i) & c;
-        } else {
+        } else if (kind == 8u) {
             uint64_t x = slot(i);
             res = ((x >> k) & c) | (((x & top) >> (w - 1u)) * word64(rec + 7u));
+        } else {
+            unnamed = true;
+        }
+        if (unnamed) {
+            for (uint h = 0u; h < per; ++h) {
+                uint inst = pc.first + g * per + h;
+                atomicOr(fail[inst >> 5u], 1u << (inst & 31u));
+            }
+            return;
         }
         if (has_adv) put(inputs + at, adv);
         if (dst != NONE) sh_slot[dst * LANES + lane] = res;

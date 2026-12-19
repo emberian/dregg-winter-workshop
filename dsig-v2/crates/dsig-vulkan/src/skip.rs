@@ -86,7 +86,8 @@ impl<D: Deref<Target = Device>> GpuSkip<D> {
     /// The operand rows of an ARX program on the device: `program` (`dsig_slab::arx`'s
     /// `Rows::device_program`, for `kp` constraint words a group and at most [`ARX_OPERAND_SLOTS`]
     /// register slots) evaluated on the `groups` groups of the sub-slot segments `seg_a`, `seg_b`;
-    /// `kp groups / 2` rows of two words (a power of two, at least one block).
+    /// `kp groups / 2` rows of two words (a power of two, at least one block). A program word of
+    /// an op or term kind the kernel does not run is [`Error::Shape`].
     pub fn from_program(dev: D, program: &[u32], seg_a: BlockWords<'_>, seg_b: BlockWords<'_>, groups: usize, kp: usize, tables: &SkipTables) -> Result<Self, Error> {
         let words_a = kp * groups;
         let rows = words_a / 2;
@@ -98,25 +99,31 @@ impl<D: Deref<Target = Device>> GpuSkip<D> {
         let prog = dev.buffer(4 * program.len() as u64)?;
         let table_words = tables.as_u32s();
         let tables = dev.buffer(4 * table_words.len() as u64)?;
+        let unnamed = dev.buffer(4)?;
         let mut steps = vec![
             Step::Upload(&prog, u32s_as_bytes(program)),
             seg_a.write_to(&segs, 0),
             Step::Upload(&tables, u32s_as_bytes(&table_words)),
             Step::Zero(&words, 2 * words_a as u64 * 8),
+            Step::Zero(&unnamed, 4),
             Step::TimerStart,
             Step::Dispatch(
                 Kernel::ArxOperands,
-                vec![&prog, &segs, &words],
+                vec![&prog, &segs, &words, &unnamed],
                 [to_u32(groups, "groups")?, to_u32(seg_a.len(), "sub-slot A words")?, to_u32(words_a, "operand words")?, 0],
                 to_u32(groups.div_ceil(32), "groups")?,
             ),
             Step::TimerStop,
+            Step::Download(&unnamed, 0, 4),
         ];
         if !seg_b.is_empty() {
             steps.insert(2, seg_b.write_to(&segs, seg_a.len() as u64 * 8));
         }
-        dev.run_with(&steps, |_| ())?;
+        let unnamed = dev.run_with(&steps, |slices| crate::copy_bytes_to_u32s(slices[0])[0])?;
         drop(steps);
+        if unnamed != 0 {
+            return Err(Error::Shape("an ARX operand program holds an op or term of a kind arx_operands.comp does not run".into()));
+        }
         let kernel_ms = dev.last_kernel_ms().unwrap_or(0.0);
         Ok(Self { dev, words, tables, rows, kernel_ms })
     }
@@ -226,7 +233,8 @@ pub struct ArxRunPart {
 /// `Rows::device_run_program`, each instance's input values `codes_in` (`inputs` a instance: `2 word
 /// + half` of `witness`, `u32::MAX` for zero) and output port values `codes_out` (`outputs` a
 /// instance), part by part. Returns a bit an instance, set where one of its first `live`
-/// instances' outputs differ from its port values, and the device milliseconds.
+/// instances' outputs differ from its port values, or where an instance reaches an op or a term
+/// of a kind the kernel does not run, and the device milliseconds.
 #[allow(clippy::too_many_arguments)]
 pub fn arx_run(
     dev: &Device,

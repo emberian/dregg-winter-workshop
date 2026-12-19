@@ -326,7 +326,7 @@ const KERNELS: [(&[u8], usize, Option<u32>, bool, bool); 84] = [
     (include_bytes!("../shaders/binext_mul_bench_bitsliced.spv"), 3, Some(32), true, false),
     (include_bytes!("../shaders/binext_mul_bench_table.spv"), 3, None, false, false),
     (include_bytes!("../shaders/binext_mul_bench_shared.spv"), 3, None, false, false),
-    (include_bytes!("../shaders/arx_operands.spv"), 3, None, false, false),
+    (include_bytes!("../shaders/arx_operands.spv"), 4, None, false, false),
     (include_bytes!("../shaders/sidecar_fp_ops_fp25519.spv"), 3, None, false, false),
     (include_bytes!("../shaders/sidecar_ecfft_layer_fp25519.spv"), 5, None, false, false),
     (include_bytes!("../shaders/sidecar_leaf_fp25519.spv"), 4, None, false, false),

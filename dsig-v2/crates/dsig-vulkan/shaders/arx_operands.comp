@@ -15,7 +15,9 @@
 // them), so no op waits on memory; a `lin` op reads its terms four at a time.
 //
 // Bindings: 0 program, 1 segments (sub-slot A words then sub-slot B words, 2 uint a word), 2 out (A
-// words then B words, 2 uint a word).
+// words then B words, 2 uint a word), 3 unnamed (one uint, zeroed: set when an op or a term of a kind
+// this kernel does not name is met; kinds 0 add, 1 addc, 2 lin, 3 andx, 4 advice, 5 sub, 6 ltu,
+// 7 andc, 8 sar; term kinds 0 id, 1 rotr, 2 shr, 3 shl).
 // Push: groups, seg_b_at (first word of sub-slot B), out_b_at (first word of the B side), 0.
 
 #define MAX_SLOTS 120u
@@ -28,6 +30,7 @@ layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
 layout(std430, set = 0, binding = 0) readonly buffer BufProg { uint prog[]; };
 layout(std430, set = 0, binding = 1) readonly buffer BufSegs { uint64_t segs[]; };
 layout(std430, set = 0, binding = 2) buffer BufOut { uint64_t outw[]; };
+layout(std430, set = 0, binding = 3) buffer BufUnnamed { uint unnamed[]; };
 
 layout(push_constant) uniform Push {
     uint groups;
@@ -101,7 +104,9 @@ uint64_t lin_term(uint th, uint tk, uint64_t m, uint64_t x) {
     if (tkind == 0u) return x;
     if (tkind == 1u) return ((x >> tk) & m) | ((x << (w - tk)) & ~m);
     if (tkind == 2u) return (x >> tk) & m;
-    return (x << tk) & m;
+    if (tkind == 3u) return (x << tk) & m;
+    atomicOr(unnamed[0], 1u);
+    return 0ul;
 }
 
 void run_op(uint rec, uint64_t adv, uint64_t shl1, uint64_t top, uint64_t one, uint terms_at, uint out_g) {
@@ -157,9 +162,11 @@ void run_op(uint rec, uint64_t adv, uint64_t shl1, uint64_t top, uint64_t one, u
         res = adv;
     } else if (kind == 7u) {
         res = slot(i) & c;
-    } else {
+    } else if (kind == 8u) {
         uint64_t x = slot(i);
         res = ((x >> k) & c) | (((x & top) >> (w - 1u)) * word64(rec + 7u));
+    } else {
+        atomicOr(unnamed[0], 1u);
     }
     if (dst != NONE) sh_slot[dst * LANES + lane] = res;
 }

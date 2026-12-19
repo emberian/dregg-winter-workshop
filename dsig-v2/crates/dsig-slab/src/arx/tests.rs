@@ -706,6 +706,111 @@ fn the_device_operand_rows_give_the_cpu_proof() {
     }
 }
 
+/// Every op kind the device run has (add, addc, lin, andx, sub, ltu, andc, sar, copy) and every
+/// term form (id, rotr, shr, shl, shifts 0 and `w - 1`, a rotation by 0, which is the identity),
+/// with an output that is an input, and a last op nothing reads: inputs `a b c d x` (0..5).
+#[cfg(feature = "vulkan")]
+fn every_kind(width: u32) -> ArxProgram {
+    let w = width as usize;
+    let mut e = Enc::new(width, 5);
+    e.add(0, 1); // 5
+    e.addc(1, u64::MAX >> (64 - w)); // 6: + all ones
+    e.lin(1, &[(0, 1, 1), (1, 1, w as u8 - 1), (2, 2, 0), (3, 2, w as u8 - 1), (4, 3, 0), (0, 3, w as u8 - 1), (1, 0, 0), (2, 1, 0)]); // 7
+    e.andx(5, 6, 7); // 8
+    e.sub(0, 1); // 9
+    e.ltu(1, 0); // 10
+    e.andc(9, 0xf0f0_f0f0_f0f0_f0f0 >> (64 - w)); // 11
+    e.sar(9, 1); // 12
+    e.sar(0, w - 1); // 13
+    e.copy(8); // 14
+    e.lin(0, &[(0, 0, 0)]); // 15: read by no op and no output
+    ArxProgram::from_bytes(&e.finish(&[5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 0])).expect("a well-formed program")
+}
+
+/// `arx_run.comp` (the device run that writes a bank step's ARX slots and checks its outputs in place
+/// of the witness check) writes the slots the lane run writes (`lanes::Rows::run` by way of
+/// [`ArxCo::fill`]), word for word, on programs that between them use every op kind the device run
+/// has (0-3, 5-8 and 10; 4 and 9 are the products, which have no device run) and every term form,
+/// both widths, on edge inputs (zero, a single bit, the top bit, all ones, all ones but the top);
+/// with every port word honest no instance fails. A port word changed at one instance fails that
+/// instance and no other; a program whose op, or whose `lin` term, carries a kind the kernel does
+/// not run fails every instance.
+#[cfg(feature = "vulkan")]
+#[test]
+fn the_device_arx_run_writes_the_lane_slots_and_fails_exactly_the_wrong_instances() {
+    use crate::gpu::GpuService;
+    use crate::gpu::dsig_vulkan::service::{ServiceTable, arx_run};
+    let service = GpuService::start().expect("a Vulkan device for the GPU prover");
+    let client = service.client();
+    let mut rng = dsig_field::rng::SplitMix64::new(41);
+    for p in [every_kind(32), every_kind(64), mini(32), mini(64), rv(32), rv(64)] {
+        let w = p.width;
+        let m = mask(w);
+        let n = ArxCo::capacity(&p, 40);
+        let layout = layout_for(&p, n, &[]);
+        let co = ArxCo::in_layout(&p, &layout, "arx", n).unwrap();
+        let inputs: Vec<Vec<u64>> = (0..n)
+            .map(|i| {
+                (0..p.inputs)
+                    .map(|k| match (i + k) % 7 {
+                        0 => 0,
+                        1 => 1u64 << (i % w),
+                        2 => m,
+                        3 => m >> 1,
+                        4 => 1u64 << (w - 1),
+                        _ => rng.next_u64() & m,
+                    })
+                    .collect()
+            })
+            .collect();
+        let mut want = vec![0u64; layout.words()];
+        co.fill(&layout, &inputs, &mut want);
+        // The witness: each instance's inputs, its outputs, then one word that is not output 0 of
+        // instance `t`.
+        let n_out = p.outputs.len();
+        let outs: Vec<u64> = inputs.iter().flat_map(|x| p.outputs_of(x)).collect();
+        let mut witness: Vec<u64> = inputs.iter().flatten().copied().collect();
+        let out_at = witness.len();
+        witness.extend(&outs);
+        let t = n / 3;
+        witness.push(outs[t * n_out] ^ 1);
+        let code = |word: usize| 2 * word as u32;
+        let codes_in: Vec<u32> = (0..n * p.inputs).map(code).collect();
+        let codes_out: Vec<u32> = (0..n * n_out).map(|q| code(out_at + q)).collect();
+        let (program, parts) = co.device_run(&layout).expect("a program the kernel runs");
+        let wit = ServiceTable::upload(&client, &witness, &[]).unwrap();
+        let run = |program: &[u32], codes_out: &[u32]| -> (Vec<u64>, Vec<usize>) {
+            let table = ServiceTable::upload(&client, &vec![0u64; layout.words()], &[]).unwrap();
+            let (bits, _) = arx_run(&client, program, &wit, &codes_in, codes_out, &table, &parts, n, n).unwrap();
+            let mut got = vec![0u64; layout.words()];
+            table.download_into(0, &mut got).unwrap();
+            (got, (0..n).filter(|&i| (bits[i / 32] >> (i % 32)) & 1 == 1).collect())
+        };
+        let (got, failed) = run(&program, &codes_out);
+        assert!(got == want, "w {w}, {} ops: the device's slots are the lane run's", p.ops.len());
+        assert_eq!(failed, Vec::<usize>::new(), "w {w}: every port word honest");
+        let mut changed = codes_out.clone();
+        changed[t * n_out] = code(witness.len() - 1);
+        assert_eq!(run(&program, &changed).1, vec![t], "w {w}: one changed port word fails its instance alone");
+        let all: Vec<usize> = (0..n).collect();
+        // The last op and the first `lin` term carry kind 4: the failures come from the kind itself,
+        // not from the outputs (in `every_kind` nothing reads the last op).
+        let ops_at = program[14] as usize;
+        let last = ops_at + 10 * (p.ops.len() - 1);
+        let mut unnamed = program.clone();
+        unnamed[last] = (unnamed[last] & !0xff) | 4;
+        assert_eq!(run(&unnamed, &codes_out).1, all, "w {w}: an op of kind 4 fails every instance");
+        let lin = (0..p.ops.len()).find(|&o| program[ops_at + 10 * o] & 0xff == 2);
+        if let Some(o) = lin {
+            let first = program[ops_at + 10 * o + 2] as usize;
+            let tr = program[15] as usize + 4 * first;
+            let mut unnamed = program.clone();
+            unnamed[tr] = (4 << 24) | (unnamed[tr] & 0x00ff_ffff);
+            assert_eq!(run(&unnamed, &codes_out).1, all, "w {w}: a term of kind 4 fails every instance");
+        }
+    }
+}
+
 /// The block-ordered fold is the sum of the slots weighed by `eq(r, .)`.
 #[test]
 fn the_fold_is_the_weighed_sum_of_the_slots() {
