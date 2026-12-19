@@ -190,6 +190,15 @@ def segStg (sp : MemShape) (σ : SymState) (depth nw : Nat) : List (Option Nat) 
   List.replicate (2 * nw + (pubWords 0 depth σ.stack).length) none ++
     (pubWords 0 depth (memFlat sp σ.mem)).map fun e => some (minStage (memFlatS sp σ.mem) e)
 
+/-- `segStg`, compiled: the staged record words (`memFlatS`) computed once, not once per output
+word (a cut memory with a write of `n` words otherwise costs `n` times its records). -/
+def segStgC (sp : MemShape) (σ : SymState) (depth nw : Nat) : List (Option Nat) :=
+  let fl := memFlatS sp σ.mem
+  List.replicate (2 * nw + (pubWords 0 depth σ.stack).length) none ++
+    (pubWords 0 depth (memFlat sp σ.mem)).map fun e => some (minStage fl e)
+
+@[csimp] theorem segStg_eq_segStgC : @segStg = @segStgC := rfl
+
 /-- The leaf a template ends with at its cut: it returns the published words (so that the path
 lowering outputs them). -/
 def cutLeaf (sp : MemShape) (σ : SymState) (depth : Nat) : Tree :=
@@ -617,9 +626,141 @@ def shapeWords (feats : List Feature) (code : ByteArray) (start : Nat) : List Ex
   | .ok t => (shapeWordsOf depth t none).2
   | .error st => if st.why = .fuel then (shapeWordsOf depth (st.pre (cutLeaf [] st.state depth)) (some st)).2 else []
 
+/-! ### The values of several words, each node read once
+
+`Expr.eval` reads an expression as a tree, and a memory byte through every write over it: a write
+base that is itself a word of the memory beneath (`mload(0x40)` after symbolic writes) is evaluated
+again for every byte read through its write, so the cost of a word is exponential in how deep its
+bases nest. `evals` is the list of values; its compiled form (`evalsImpl`) keeps the value of each
+expression node and the bytes of each byte string by address, for the one call. -/
+
+/-- The tables of one `evalsImpl` call, by node address: expression values, byte strings, their
+sizes. -/
+structure EvalMemo where
+  e : Std.HashMap USize U256 := {}
+  d : Std.HashMap USize (Array UInt8) := {}
+  n : Std.HashMap USize Nat := {}
+
+/-- `Data.size`, kept by address. -/
+unsafe def sizeU (d : Data) : StateM EvalMemo Nat := do
+  let k := ptrAddrUnsafe d
+  if let some v := (← get).n[k]? then return v
+  let v := d.size
+  modify fun s => { s with n := s.n.insert k v }
+  return v
+
+mutual
+/-- `Expr.eval`, each node once. -/
+unsafe def evalU (env : Env) (e : Expr) : StateM EvalMemo U256 := do
+  let k := ptrAddrUnsafe e
+  if let some v := (← get).e[k]? then return v
+  let v ← match e with
+    | .lit n => pure n.toU256
+    | .arg b off => do
+      let b ← evalU env b
+      pure (Bytes.toU256 (env.ctx.calldata.sliceD (b.toNat + off) 32 0))
+    | .env x => pure (x.read env.ctx)
+    | .obs i => pure (env.obs i)
+    | .op1 o a => do pure (o.fn env.ctx (← evalU env a))
+    | .op2 o a b => do
+      let a ← evalU env a
+      let b ← evalU env b
+      pure (o.fn a b)
+    | .op3 o a b c => do
+      let a ← evalU env a
+      let b ← evalU env b
+      let c ← evalU env c
+      pure (o.fn a b c)
+    | .keccak ws => do pure (Bytes.keccak (← bytesU env ws).toList)
+    | .load h x => do loadU env h (← evalU env x)
+    | .word d => do pure (Bytes.toU256 (← bytesU env d).toList)
+    | .rdsize j => pure (env.rd j).length.toU256
+    | .keccakR h x l => do
+      let base := (← evalU env x).toNat
+      let len := (← evalU env l).toNat
+      let mut bs : Array UInt8 := Array.mkEmpty len
+      for j in [0:len] do bs := bs.push (← byteU env h (base + j))
+      pure (Bytes.keccak bs.toList)
+  modify fun s => { s with e := s.e.insert k v }
+  return v
+/-- `Data.bytes` of a byte string, once per string. -/
+unsafe def bytesU (env : Env) (d : Data) : StateM EvalMemo (Array UInt8) := do
+  let k := ptrAddrUnsafe d
+  if let some v := (← get).d[k]? then return v
+  let v ← bytesGo env d #[]
+  modify fun s => { s with d := s.d.insert k v }
+  return v
+/-- The bytes of the pieces of `d` after `acc`. -/
+unsafe def bytesGo (env : Env) : Data → Array UInt8 → StateM EvalMemo (Array UInt8)
+  | .nil, acc => pure acc
+  | .cons w ws, acc => do bytesGo env ws (acc ++ (← evalU env w).toBytes)
+  | .part x s l ws, acc => do bytesGo env ws (acc ++ (← evalU env x).toBytes.sliceD s l 0)
+  | .cd b o l ws, acc => do
+    bytesGo env ws (acc ++ env.ctx.calldata.sliceD ((← evalU env b).toNat + o) l 0)
+  | .lit bs ws, acc => bytesGo env ws (acc ++ bs)
+  | .rd j o l ws, acc => bytesGo env ws (acc ++ (env.rd j).sliceD o l 0)
+  | .zeros l ws, acc => bytesGo env ws (acc ++ List.replicate l (0 : UInt8))
+  | .mem h c o l ws, acc => do
+    let base := (← evalU env c).toNat + o
+    let mut acc := acc
+    for j in [0:l] do acc := acc.push (← byteU env h (base + j))
+    bytesGo env ws acc
+/-- `Store.eval` at the key `x`. -/
+unsafe def loadU (env : Env) : Store → U256 → StateM EvalMemo U256
+  | .init, x => pure (env.store x)
+  | .write h k v, x => do if x = (← evalU env k) then evalU env v else loadU env h x
+/-- `Mem.byte`. -/
+unsafe def byteU (env : Env) : Mem → Nat → StateM EvalMemo UInt8
+  | .zero, _ => pure 0
+  | .entry b, j => pure (env.mem b j)
+  | .write h c o d, j => do
+    let base := (← evalU env c).toNat + o
+    if base ≤ j ∧ j < base + (← sizeU d) then pure ((← bytesU env d).getD (j - base) 0)
+    else byteU env h j
+  | .copy h c s o l, j => do
+    let dst := (← evalU env c).toNat
+    if dst ≤ j ∧ j < dst + s.count env (← evalU env l).toNat then
+      let i := (← evalU env o).toNat + (j - dst)
+      match s with
+      | .mem => byteU env h i
+      | s => pure (s.byte env (fun _ => 0) i)
+    else byteU env h j
+end
+
+unsafe def evalsImpl (env : Env) (es : List Expr) : List U256 := ((es.mapM (evalU env)).run {}).1
+
+/-- **The values of the words `es`** in `env`. -/
+@[implemented_by evalsImpl]
+def evals (env : Env) (es : List Expr) : List U256 := es.map (·.eval env)
+
+/- Words read through three writes whose bases are words of the memory beneath (the first write is
+at byte 0x40, so the later bases read it), a Keccak-256 of a range across them, a storage word
+through a write: the compiled `evals` gives `Expr.eval`'s values. -/
+#guard
+  let env : Env := { ctx := default, store := fun k => k + 7, obs := fun i => (64 + 4 * i).toU256,
+                     mem := fun _ j => (j % 251).toUInt8 }
+  let fp (h : Mem) : Expr := .word (.mem h (.lit 0x40) 0 32 .nil)
+  let h1 : Mem := .write (.entry 0) (.obs 0) 0 (.cons (.obs 1) .nil)
+  let h2 : Mem := .write h1 (.op2 .add (fp h1) (.lit 4)) 0 (.cons (.op2 .add (.obs 2) (fp h1)) .nil)
+  let h3 : Mem := .write h2 (fp h2) 3 (.part (.obs 3) 1 20 (.lit [1, 2, 3] .nil))
+  let es : List Expr := [fp h3, .word (.mem h3 (.obs 0) 2 32 .nil), .keccak (.mem h3 (fp h2) 0 40 .nil),
+    .load (.write .init (.obs 1) (fp h3)) (.obs 1), .op2 .add (fp h3) (fp h3)]
+  evals env es == es.map (·.eval env) && (fp h1).eval env == (.obs 1 : Expr).eval env
+
 /-- An instance's shape: the template's shape words with their offsets in the instance's
 environment. -/
 def shapeIn (ws : List Expr) (env : Env) : MemShape := ws.map fun e => (e, (e.eval env).toNat % 32)
+
+/-- `shapeIn`, compiled: the words' values by `evals`. -/
+def shapeInC (ws : List Expr) (env : Env) : MemShape :=
+  (ws.zip (evals env ws)).map fun p => (p.1, p.2.toNat % 32)
+
+@[csimp] theorem shapeIn_eq_shapeInC : @shapeIn = @shapeInC := by
+  funext ws env
+  unfold shapeIn shapeInC evals
+  induction ws with
+  | nil => rfl
+  | cons a t ih => simp only [List.map_cons, List.zip_cons_cons, ih]
 
 /- `MSTORE` at the handed-in word, then a `JUMPDEST`: the block's only computed base is the write's,
 which no read reaches, and its shape names that word. -/
