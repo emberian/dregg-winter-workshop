@@ -14,7 +14,11 @@ namespace Dsig.Verifier.ArxCPosVal
 open Dsig.Piop Dsig.Piop.Twist CommRingOps LawfulCommRing
 open Dsig.Verifier.ArxCSound Dsig.Verifier.ArxCRun Dsig.Verifier.ArxCModel Dsig.Verifier.ArxCSlots
   Dsig.Verifier.ArxCSlotsRun Dsig.Verifier.ArxCPosRun Dsig.Verifier.ArxCPosModel Dsig.Verifier.ArxCPosTail
-open Dsig.Compiler.ArxSkipSound (E)
+variable {CF : Dsig.BinField.ChallengeField}
+-- `E`: the challenge field's elements.
+set_option hygiene false in
+local notation "E" => Dsig.BinField.ChallengeField.E CF
+variable {pins : Dsig.Compiler.ArxPinned.Pinned CF}
 open Dsig.Verifier.ArxCLag (getD_cur getD_old lagList lagList_length lagList_bw)
 open Dsig.BinField (npow)
 
@@ -31,25 +35,25 @@ decoded program, leaving the rest of the state as it was. About `ArxC.keyCst`, t
 native receiver runs, at the model instance. Hypotheses: `hok` the compiled `wordsOk`; `hs` the
 kernel contract of `ax_skip_pt`; the rest are discharged by `receive_val` from `outer`'s list
 (`outerList_facts`). -/
-theorem key_cst (hok : ArxC.wordsOk (Wd env.w) = true) (hs : env.skipPt = Dsig.Compiler.ArxSkip.skipPoint)
+theorem key_cst (hok : ArxC.wordsOk (Wd env.w) = true) (hs : env.skipPt = (Dsig.Compiler.ArxSkipSound.skipPt CF))
     (hlen : nOuter env.w ≤ env.ch.length) (t : Tok env) (bw g sB : UInt64)
     (hbwU : bw.toNat = nV env.w + 908) (hsBU : sB.toNat = 6 * nV env.w + 1165)
     (hgU : g.toNat < t.s.length) (hsB : 7 * nV env.w + 1165 ≤ t.s.length) (hsmall : t.s.length < 2 ^ 20)
     (hg : t.s.getD g.toNat zero = gamL env)
-    (hbw : ∀ j, j < 128 → t.s.getD (bw.toNat + j) zero = bwOf env (foL env A B).c.lam j)
+    (hbw : ∀ j, j < 128 → t.s.getD (bw.toNat + j) zero = bwOf env (foL pins env A B).c.lam j)
     (hpts : ∀ k, k < nV env.w → t.s.getD (sB.toNat + k) zero = chAt env (nV env.w - min (nV env.w) 8 + 2 + k)) :
     ∃ mid : List E, mid.length = 10 * wdOf env.w ∧ ArxC.keyCst (H := Model env) t bw g sB =
-      ({ t with s := t.s ++ mid ++ [ArxCPos.cstC (cfgOf env.w A B) (foL env A B).c.lam (gamL env)
-        ((foL env A B).r.take (cfgOf env.w A B).kv1)] } : St E) := by
+      ({ t with s := t.s ++ mid ++ [ArxCPos.cstC (cfgOf pins env.w A B) (foL pins env A B).c.lam (gamL env)
+        ((foL pins env A B).r.take (cfgOf pins env.w A B).kv1)] } : St E) := by
   obtain ⟨hM1, hM64, hV104, hvm, hv0⟩ := words_facts env.w hok
-  have wf := Dsig.Verifier.ArxCPosModel.cfg_wf env.w hok A B
+  have wf := Dsig.Verifier.ArxCPosModel.cfg_wf pins env.w hok A B
   have hW := wdOf_pos env.w hok
   have hwv : (ArxC.wOf (Model env)).toNat = wdOf env.w := rfl
   have hWW : W env = wdOf env.w := rfl
-  have hkvu : (ArxC.kvOf (Model env) - 1).toNat = (cfgOf env.w A B).kv1 := rfl
-  have hkv1 : (cfgOf env.w A B).kv1 ≤ nV env.w := by
+  have hkvu : (ArxC.kvOf (Model env) - 1).toNat = (cfgOf pins env.w A B).kv1 := rfl
+  have hkv1 : (cfgOf pins env.w A B).kv1 ≤ nV env.w := by
     have := wf.hkv 0 (by simp [cfgOf, vsOf_length]; omega)
-    rwa [show Dsig.Compiler.ArxSkipSound.rv (cfgOf env.w A B).vs 0 = nV env.w from by
+    rwa [show Dsig.Compiler.ArxSkipSound.rv (cfgOf pins env.w A B).vs 0 = nV env.w from by
       show Dsig.Compiler.ArxSkipSound.rv (vsOf env.w) 0 = _; rw [rv_vsOf env.w 0 (by omega), hv0]] at this
   obtain ⟨hFr, -, -, -⟩ := foL_facts env A B hlen
   unfold ArxC.keyCst
@@ -59,8 +63,8 @@ theorem key_cst (hok : ArxC.wordsOk (Wd env.w) = true) (hs : env.skipPt = Dsig.C
     (ArxC.kvOf (Model env) - 1) = cs
   have es := (sideTabs_eq env hok t bw g 0 0 (by omega) (by rw [hbwU]; omega) hgU (by simp)).symm.trans hst
   rw [hg, hbwU, show (0 : UInt64).toNat = 0 from rfl] at es
-  have hcs2 : (cs : E) = ArxCPos.cstC (cfgOf env.w A B) (foL env A B).c.lam (gamL env)
-      ((foL env A B).r.take (cfgOf env.w A B).kv1) := by
+  have hcs2 : (cs : E) = ArxCPos.cstC (cfgOf pins env.w A B) (foL pins env A B).c.lam (gamL env)
+      ((foL pins env A B).r.take (cfgOf pins env.w A B).kv1) := by
     rw [← hcs, ← es, Dsig.Verifier.ArxCPosModel.cstOk env.w hok env rfl _ _ _ _
       (fun jj b => baseV env t.s (nV env.w + 908) 0 0 (jj * wdOf env.w + b)) (gamL env)
       (by simp [hWW]; omega) (by simp [hwv, hWW]; omega)
@@ -77,41 +81,41 @@ theorem key_cst (hok : ArxC.wordsOk (Wd env.w) = true) (hs : env.skipPt = Dsig.C
     have hv : vec (t.s ++ (List.range (2 * W env)).map (baseV env t.s (nV env.w + 908) 0 0) ++
         (List.range (8 * W env)).map (fun i => mul (sideC (gamL env) (i / (2 * W env))) (baseV env
           t.s (nV env.w + 908) 0 0 (i % (2 * W env)))))
-        (6 * nV env.w + 1165) (cfgOf env.w A B).kv1 = (foL env A B).r.take (cfgOf env.w A B).kv1 := by
+        (6 * nV env.w + 1165) (cfgOf pins env.w A B).kv1 = (foL pins env A B).r.take (cfgOf pins env.w A B).kv1 := by
       rw [hFr]
       refine vec_eq _ _ _ _ (by simp [ptsL]; omega) fun k hk => ?_
       rw [getD_left _ _ _ (by simp [hWW]; omega), getD_left _ _ _ (by omega), ← hsBU, hpts k (by omega),
         List.getD_eq_getElem?_getD, List.getElem?_take]
       simp [ptsL, show k < nV env.w by omega, chAt, hk]
-    have hbw' : ∀ j, j < 128 → t.s.getD (nV env.w + 908 + j) zero = bwOf env (foL env A B).c.lam j :=
+    have hbw' : ∀ j, j < 128 → t.s.getD (nV env.w + 908 + j) zero = bwOf env (foL pins env A B).c.lam j :=
       fun j hj => by rw [← hbwU]; exact hbw j hj
     have hb0 : ∀ jj b, jj < 2 → b < wdOf env.w →
         baseV env t.s (nV env.w + 908) 0 0 (jj * wdOf env.w + b) =
-          ArxCPos.baseAt (cfgOf env.w A B) (foL env A B).c.lam [] jj b := fun jj b hjj hb => by
+          ArxCPos.baseAt (cfgOf pins env.w A B) (foL pins env A B).c.lam [] jj b := fun jj b hjj hb => by
       rw [baseV_at env A B hok hs _ _ _ _ _ hbw' jj b hjj hb]
       rfl
     rw [fOf_congr_base _ _ _ _ hb0]
     dsimp only
     rw [hv]
     unfold ArxCPos.cstC
-    refine (ArxCPos.fOf_lin (cfgOf env.w A B) (fun h => eqTab [] h) (fun h => ArxCPos.baseH (cfgOf env.w A B).w
-      (foL env A B).c.lam h) (gamL env) _ (fun _ => false) _).trans ?_
+    refine (ArxCPos.fOf_lin (cfgOf pins env.w A B) (fun h => eqTab [] h) (fun h => ArxCPos.baseH (cfgOf pins env.w A B).w
+      (foL pins env A B).c.lam h) (gamL env) _ (fun _ => false) _).trans ?_
     exact sumTo_congr _ fun h _ => one_mul _
   rw [← es, push_def, hcs2]
   exact ⟨(List.range (2 * W env)).map (baseV env t.s (nV env.w + 908) 0 0) ++
     (List.range (8 * W env)).map (fun i => mul (sideC (gamL env) (i / (2 * W env)))
       (baseV env t.s (nV env.w + 908) 0 0 (i % (2 * W env)))), by simp [hWW]; omega, by simp only [List.append_assoc]⟩
 
-theorem receive_val (hok : ArxC.wordsOk (Wd env.w) = true) (hs : env.skipPt = Dsig.Compiler.ArxSkip.skipPoint)
+theorem receive_val (hok : ArxC.wordsOk (Wd env.w) = true) (hs : env.skipPt = (Dsig.Compiler.ArxSkipSound.skipPt CF))
     (hlen : nOuter env.w + 1 + PP env.w ≤ env.ch.length) :
     (ArxC.receive (H := Model env) ⟨[], 0, 0, true⟩).ok =
         ((ArxC.outer (H := Model env) ⟨[], 0, 0, true⟩).ok &&
-          @decide (posValS env A B = zero) (Classical.propDecidable _)) ∧
+          @decide (posValS pins env A B = zero) (Classical.propDecidable _)) ∧
       ∃ pre : List E, (ArxC.receive (H := Model env) ⟨[], 0, 0, true⟩).s =
-        pre ++ ptsL env (nV env.w) (min (nV env.w) 8) ++ rhoL env ++ valsL env A B := by
+        pre ++ ptsL env (nV env.w) (min (nV env.w) 8) ++ rhoL env ++ valsL pins env A B := by
   have hok' : ArxC.wordsOk (Model env) = true := hok
   obtain ⟨hM1, hM64, hV104, hvm, hv0⟩ := words_facts env.w hok
-  have wf := Dsig.Verifier.ArxCPosModel.cfg_wf env.w hok A B
+  have wf := Dsig.Verifier.ArxCPosModel.cfg_wf pins env.w hok A B
   have hWp := wdOf_pos env.w hok
   have hok2 := hok
   simp only [ArxC.wordsOk, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq, and_assoc] at hok2
@@ -175,11 +179,11 @@ theorem receive_val (hok : ArxC.wordsOk (Wd env.w) = true) (hs : env.skipPt = Ds
   have hPu : (ArxC.saOf (Model env) + ArxC.hvOf (Model env)).toNat = PP env.w :=
     u_add (by change (ArxC.saOf (Wd env.w)).toNat + (ArxC.hvOf (Wd env.w)).toNat < _; omega)
   have hsb : (ArxC.sbOf (Wd env.w)).toNat ≤ (ArxC.saOf (Wd env.w)).toNat := wf.hsb
-  have hkv1 : (cfgOf env.w A B).kv1 ≤ nV env.w := by
+  have hkv1 : (cfgOf pins env.w A B).kv1 ≤ nV env.w := by
     have := wf.hkv 0 (by simp [cfgOf, vsOf_length]; omega)
-    rwa [show Dsig.Compiler.ArxSkipSound.rv (cfgOf env.w A B).vs 0 = nV env.w from by
+    rwa [show Dsig.Compiler.ArxSkipSound.rv (cfgOf pins env.w A B).vs 0 = nV env.w from by
       show Dsig.Compiler.ArxSkipSound.rv (vsOf env.w) 0 = _; rw [rv_vsOf env.w 0 (by omega), hv0]] at this
-  have hkvu : (ArxC.kvOf (Model env) - 1).toNat = (cfgOf env.w A B).kv1 := rfl
+  have hkvu : (ArxC.kvOf (Model env) - 1).toNat = (cfgOf pins env.w A B).kv1 := rfl
   obtain ⟨hFr, hFlam, -, hFfin⟩ := foL_facts env A B (by omega)
   -- the key part at the row point
   have hγ12 : (X10 ++ [env.ch.getD (nOuter env.w) zero]).getD (UInt64.ofNat X10.length).toNat zero = gamL env := by
@@ -199,7 +203,7 @@ theorem receive_val (hok : ArxC.wordsOk (Wd env.w) = true) (hs : env.skipPt = Ds
     (fun k hk => by rw [hsBN, getD_left _ _ _ (by omega), hXpts k hk])
   rw [hk12] at ht12
   have hs12 : t12.s = X10 ++ [env.ch.getD (nOuter env.w) zero] ++ mid ++
-      [ArxCPos.cstC (cfgOf env.w A B) (foL env A B).c.lam (gamL env) ((foL env A B).r.take (cfgOf env.w A B).kv1)] := by
+      [ArxCPos.cstC (cfgOf pins env.w A B) (foL pins env A B).c.lam (gamL env) ((foL pins env A B).r.take (cfgOf pins env.w A B).kv1)] := by
     rw [← ht12]
   have hl12 : t12.s.length = X10.length + 1 + 10 * wdOf env.w + 1 := by
     rw [hs12]; simp only [List.length_append, List.length_singleton, hmidl]
@@ -209,8 +213,8 @@ theorem receive_val (hok : ArxC.wordsOk (Wd env.w) = true) (hs : env.skipPt = Ds
   have hd12 : t12.d = nOuter env.w + 1 := by rw [← ht12]
   have hn12 : t12.n = 1 + nV env.w + nM env.w := by rw [← ht12]
   have hok12 : t12.ok = ok1 := by rw [← ht12]
-  have hcst2 : cst = ArxCPos.cstC (cfgOf env.w A B) (chAt env (nV env.w - min (nV env.w) 8 + 1)) (gamL env)
-      ((foL env A B).r.take (cfgOf env.w A B).kv1) := by
+  have hcst2 : cst = ArxCPos.cstC (cfgOf pins env.w A B) (chAt env (nV env.w - min (nV env.w) 8 + 1)) (gamL env)
+      ((foL pins env A B).r.take (cfgOf pins env.w A B).kv1) := by
     rw [← hcst, ← hFlam]
     unfold ArxC.top
     rw [get_def, len_def, UInt64.toNat_sub_of_le _ _ (by
@@ -222,9 +226,9 @@ theorem receive_val (hok : ArxC.wordsOk (Wd env.w) = true) (hs : env.skipPt = Ds
     rfl
   have hPb : (ArxC.saOf (Model env) + ArxC.hvOf (Model env)).toNat ≤ 41 := by rw [hPu]; unfold PP; omega
   have hPb' : PP env.w ≤ 41 := by unfold PP; omega
-  have hMv : (ArxC.parts (Model env)).toNat = (cfgOf env.w A B).vs.length := by
+  have hMv : (ArxC.parts (Model env)).toNat = (cfgOf pins env.w A B).vs.length := by
     show nM env.w = (vsOf env.w).length; rw [vsOf_length]
-  have htg2 : tgt = ArxCPos.tgtC (cfgOf env.w A B) (foL env A B) (gamL env) := by
+  have htg2 : tgt = ArxCPos.tgtC (cfgOf pins env.w A B) (foL pins env A B) (gamL env) := by
     rw [← htg, hcst2]
     unfold ArxCPos.tgtC
     rw [add_def, sum_eq, sum_eq, hMv, ← hFlam]
@@ -284,7 +288,7 @@ theorem receive_val (hok : ArxC.wordsOk (Wd env.w) = true) (hs : env.skipPt = Ds
   have hrhoL : (rhoL env).length = PP env.w := by simp [rhoL]
   -- the values
   have hperu : ((if ArxC.split (Model env) = true then 2 else 1) * ArxC.parts (Model env)).toNat =
-      ArxCPos.per (cfgOf env.w A B) * nM env.w := by
+      ArxCPos.per (cfgOf pins env.w A B) * nM env.w := by
     unfold ArxCPos.per; show _ = (if ArxC.split (Wd env.w) = true then 2 else 1) * nM env.w
     have hsw : ArxC.split (Model env) = ArxC.split (Wd env.w) := rfl
     rw [hsw, UInt64.toNat_mul]
@@ -292,14 +296,14 @@ theorem receive_val (hok : ArxC.wordsOk (Wd env.w) = true) (hs : env.skipPt = Ds
     · simp only [h, ite_true, UInt64.reduceToNat]; change (2 * nM env.w) % _ = _; omega
     · simp only [h, Bool.false_eq_true, ite_false, UInt64.reduceToNat]; change (1 * nM env.w) % _ = _; omega
   rw [recv_def, hd14, hn14, hperu] at ht15
-  have hs15 : t15.s = t14.s ++ valsL env A B := by
+  have hs15 : t15.s = t14.s ++ valsL pins env A B := by
     rw [← ht15]; rfl
   have hok15 : t15.ok = ok1 := by rw [← ht15]; exact hok14
-  have hvl : (valsL env A B).length = ArxCPos.per (cfgOf env.w A B) * nM env.w := by simp [valsL]
-  have hperM : ArxCPos.per (cfgOf env.w A B) * nM env.w ≤ 128 := by
+  have hvl : (valsL pins env A B).length = ArxCPos.per (cfgOf pins env.w A B) * nM env.w := by simp [valsL]
+  have hperM : ArxCPos.per (cfgOf pins env.w A B) * nM env.w ≤ 128 := by
     unfold ArxCPos.per; split <;> omega
   have hl14 : t14.s.length = t13.s.length + PP env.w := by rw [hs14, List.length_append, hrhoL]
-  have hl15 : t15.s.length = t14.s.length + ArxCPos.per (cfgOf env.w A B) * nM env.w := by
+  have hl15 : t15.s.length = t14.s.length + ArxCPos.per (cfgOf pins env.w A B) * nM env.w := by
     rw [hs15, List.length_append, hvl]
   clear hX10 ho hXden hXfin hok1 hγ hdnN ht12 hcst2 hcst htg ht13 ht14 ht15 hFfin hγ12 hk12 hs12 hd12 hn12 hok12 hPb hMv e13
     hfl13 e14 hd14 hn14 hok14 hperu hvm hsa40 hok' wf hkvu hkv1 hsb hPu hVu hFr hWp

@@ -382,13 +382,17 @@ theorem head_eq (t0 : Tok env) (h0 : t0.d = 0 ∧ t0.n = 0) (d V : UInt64) (hdV 
 
 section qlam
 
-open Dsig.Compiler.ArxSkipSound (E qAt)
+variable {CF : Dsig.BinField.ChallengeField}
+-- `E`: the challenge field's elements.
+set_option hygiene false in
+local notation "E" => Dsig.BinField.ChallengeField.E CF
+open Dsig.Compiler.ArxSkipSound (qAt)
 
 /-- **The compiled `Q(λ)` is `ArxSkipSound.qAt`**: on a list whose entries `al + 1 + i` are the
 skip message's values and which ends in `lagTab`'s table at `z` (from `lg`), the sum
 `Σ_{i<128} sent_i pw_i` the receiver forms is `qAt msg z`, the receiver's claim of
 `ArxSkipSound.skipRun`, when the environment's skip points are `ArxSkip.skipPoint`. -/
-theorem qlam_eq (env : Env E) (hs : env.skipPt = Dsig.Compiler.ArxSkip.skipPoint) (t : Tok env) (S : List E)
+theorem qlam_eq (env : Env E) (hs : env.skipPt = (Dsig.Compiler.ArxSkipSound.skipPt CF)) (t : Tok env) (S : List E)
     (z : E) (msg : List E) (al lg : UInt64) (ht : t.s = S ++ lagList env z) (hlg : lg.toNat = S.length)
     (hS : S.length + 1027 < 2 ^ 64) (hal : al.toNat + 129 ≤ S.length)
     (hmsg : ∀ i, i < 128 → S.getD (al.toNat + 1 + i) zero = msg.getD i zero) :

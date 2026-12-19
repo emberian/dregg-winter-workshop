@@ -13,7 +13,7 @@ strategy `P pref n`, the challenges `ch`):
 * `outer_eq`: `ArxC.outer` as the list it appends, the counters it moves and its verdict, the
   check `outerVal = 0`; `receive_ok`: the positions phase only conjoins one more check.
 * `outerVal_eq`, `outer_model`: over `E`, the outer phase accepts exactly when
-  `skipZerocheck V vs` runs to `outOf` against `stratOf`, the prover's messages as the strategy the
+  `skipZerocheck pins V vs` runs to `outOf` against `stratOf`, the prover's messages as the strategy the
   reduction takes (the row rounds in coefficient form, `coeffStrategy`).
 * `receive_sound`: `skipZerocheck_count` with its acceptance replaced by "`ArxC.receive`
   accepts": a statement about the definition that runs. Its remaining hypotheses are the kernel
@@ -596,10 +596,15 @@ end okay
 
 section skip
 
-open Dsig.Compiler.ArxSkipSound (E qAt Rows FinOut Ctx skipZerocheck finCheck finalClaim finW onePlusProd tauOf
+variable {CF : Dsig.BinField.ChallengeField}
+-- `E`: the challenge field's elements.
+set_option hygiene false in
+local notation "E" => Dsig.BinField.ChallengeField.E CF
+variable {pins : Dsig.Compiler.ArxPinned.Pinned CF}
+open Dsig.Compiler.ArxSkipSound (qAt Rows FinOut Ctx skipZerocheck finCheck finalClaim finW onePlusProd tauOf
   rv regOk finOut)
 open Dsig.Spine.IntMulSound (Strat Red)
-open Dsig.Compiler.ArxSkip (skipPoint pinPoint pinPoint_length)
+open Dsig.Compiler.ArxSkipSound (skipPt)
 
 /-- **The prover's messages as the strategy `skipZerocheck` takes**, at the steps it tags: `1`
 the skip message (128 values), `2` a row round in coefficient form (`coeffStrategy` of the
@@ -616,7 +621,7 @@ noncomputable def stratOf (env : Env E) (V M : Nat) : Strat E := fun p k =>
 
 /-- What `skipZerocheck` is left with on the challenges `rs` (`ρ`, `α`, `λ`, the row point) and
 the finals of `stratOf`. -/
-noncomputable def outOf (env : Env E) (V M : Nat) (tab : Nat → Rows) (rs : List E) : FinOut :=
+noncomputable def outOf (env : Env E) (V M : Nat) (tab : Nat → Rows) (rs : List E) : FinOut CF :=
   ⟨⟨tab, rs.take (V - min V 8), rs.getD (V - min V 8) zero, rs.getD (V - min V 8 + 1) zero⟩,
     rs.drop (V - min V 8 + 2), fun m => (stratOf env V M rs 3).getD (3 * m) zero,
     fun m => (stratOf env V M rs 3).getD (3 * m + 1) zero, fun m => (stratOf env V M rs 3).getD (3 * m + 2) zero⟩
@@ -649,20 +654,20 @@ theorem vsOf_length (w : UInt64 → UInt64) : (vsOf w).length = nM w := by simp 
 theorem rv_vsOf (w : UInt64 → UInt64) (m : Nat) (hm : m < nM w) : rv (vsOf w) m = vmOf w m := by
   simp [rv, vsOf, hm]
 
-theorem tauL_eq (env : Env E) (hp : ∀ i, i < 8 → env.pinPt i = pinPoint.getD i zero)
+theorem tauL_eq (env : Env E) (hp : ∀ i, i < 8 → env.pinPt i = pins.point.getD i zero) (hc : pins.count = 8)
     (ρ : List E) (α lam : E) (rr R : List E) (hρ : ρ.length = nV env.w - min (nV env.w) 8)
     (hch : env.ch = ρ ++ α :: lam :: rr ++ R) :
-    tauL env (nV env.w) (min (nV env.w) 8) = tauOf (nV env.w) ρ := by
+    tauL env (nV env.w) (min (nV env.w) 8) = tauOf pins (nV env.w) ρ := by
   unfold tauL tauOf Dsig.Compiler.ArxSkipSound.pin
-  rw [Nat.min_comm 8 (nV env.w)]
+  rw [hc, Nat.min_comm 8 (nV env.w)]
   congr 1
   · apply List.ext_getElem
-    · simp [pinPoint_length]
+    · simp [pins.point_length, hc]
     · intro i h1 _
       have hi : i < min (nV env.w) 8 := by simpa using h1
       simp only [List.getElem_map, List.getElem_range, List.getElem_take]
       rw [hp i (by omega), List.getD_eq_getElem?_getD,
-        List.getElem?_eq_getElem (show i < pinPoint.length by rw [pinPoint_length]; omega)]
+        List.getElem?_eq_getElem (show i < pins.point.length by rw [pins.point_length, hc]; omega)]
       rfl
   · apply List.ext_getElem
     · simp [hρ]
@@ -700,16 +705,16 @@ theorem finAt_eq (env : Env E) (ρ : List E) (α lam : E) (rr R : List E)
 
 /-- **`outerVal` is the last check of `skipZerocheck`**: `reduced + finalClaim` with `τ = pin ++ ρ`,
 the row point `rr`, `α`, and the finals as `finCheck` reads them from `stratOf`. Hypotheses: the
-environment's skip points and pinned coordinates are `ArxSkip.skipPoint` and `pinPoint` (the
+environment's skip points and pinned coordinates are `ArxSkipSound.skipPt CF` and the field's pinned point `pins.point` (the
 kernel contract of `ax_skip_pt`, `ax_pin_pt`); `wordsOk`; the challenges begin with
 `ρ, α, λ, rr`. -/
-theorem outerVal_eq (env : Env E) (hs : env.skipPt = skipPoint)
-    (hp : ∀ i, i < 8 → env.pinPt i = pinPoint.getD i zero) (hok : ArxC.wordsOk (Model env) = true)
+theorem outerVal_eq (env : Env E) (hs : env.skipPt = skipPt CF)
+    (hp : ∀ i, i < 8 → env.pinPt i = pins.point.getD i zero) (hc : pins.count = 8) (hok : ArxC.wordsOk (Model env) = true)
     (ρ : List E) (α lam : E) (rr R : List E) (hρ : ρ.length = nV env.w - min (nV env.w) 8)
     (hrr : rr.length = nV env.w) (hch : env.ch = ρ ++ α :: lam :: rr ++ R) :
     outerVal env (nV env.w) (min (nV env.w) 8) (nM env.w) (vmOf env.w)
       = add (cl env 3 (ρ.length + 2) 1 (qAt (msgK env 128 (ρ.length + 1) 0) lam) rr.length)
-          (finalClaim (vsOf env.w) (tauOf (nV env.w) ρ) rr α
+          (finalClaim (vsOf env.w) (tauOf pins (nV env.w) ρ) rr α
             (fun m => (stratOf env (nV env.w) (nM env.w) (ρ ++ α :: lam :: rr) 3).getD (3 * m) zero)
             (fun m => (stratOf env (nV env.w) (nM env.w) (ρ ++ α :: lam :: rr) 3).getD (3 * m + 1) zero)
             (fun m => (stratOf env (nV env.w) (nM env.w) (ρ ++ α :: lam :: rr) 3).getD (3 * m + 2) zero)) := by
@@ -724,7 +729,7 @@ theorem outerVal_eq (env : Env E) (hs : env.skipPt = skipPoint)
     unfold qlamF qAt
     rw [hlam, hρ]
     exact sumTo_congr _ fun i hi => by rw [Dsig.Verifier.ArxCLag.pwOf_eq env hs lam i hi]
-  have htau := tauL_eq env hp ρ α lam rr R hρ hch
+  have htau := tauL_eq env hp hc ρ α lam rr R hρ hch
   have hpts := ptsL_eq env ρ α lam rr R hρ hrr hch
   unfold outerVal finalClaim
   rw [hq, hρ, hrr, vsOf_length]
@@ -751,20 +756,20 @@ against `stratOf` (the prover's messages, in coefficient form for the rounds) to
 any tables `tab` (the run reads them only in its claims).
 
 Hypotheses, and who discharges them: `hs`, `hp` say the kernels `ax_skip_pt` and `ax_pin_pt`
-return `ArxSkip.skipPoint` and `pinPoint`, `hn0`, `hn1`, `hnd` that `ax_node` returns the
+return `ArxSkipSound.skipPt CF` and the field's pinned point `pins.point`, `hn0`, `hn1`, `hnd` that `ax_node` returns the
 interpolation nodes `0`, `1` and two more distinct ones (`Field::domain_node`): the kernel
 contract of `dsig-slab/src/arx/lean.rs`, outside the proof (its test
 `the_kernels_return_the_lean_constants` compares the three kernels with these values).
 `hok` is the compiled `wordsOk`, which the Rust caller runs first; `h0`, `ht0`, `hL` hold at the
 call in `receive`; `hrs`, `hch` name the challenges. -/
-theorem outer_model (env : Env E) (hs : env.skipPt = skipPoint)
-    (hp : ∀ i, i < 8 → env.pinPt i = pinPoint.getD i zero)
+theorem outer_model (env : Env E) (hs : env.skipPt = skipPt CF)
+    (hp : ∀ i, i < 8 → env.pinPt i = pins.point.getD i zero) (hc : pins.count = 8)
     (hn0 : env.node 0 = zero) (hn1 : env.node 1 = one) (hnd : NodesDistinct env.node 4)
     (hok : ArxC.wordsOk (Model env) = true) (t0 : Tok env) (h0 : t0.d = 0 ∧ t0.n = 0) (ht0 : t0.ok = true)
     (hL : t0.s.length < 2 ^ 32) (rs R : List E)
     (hrs : rs.length = nV env.w - min (nV env.w) 8 + 2 + nV env.w) (hch : env.ch = rs ++ R) (tab : Nat → Rows) :
     (ArxC.outer (H := Model env) t0).ok = true ↔
-      (skipZerocheck (nV env.w) (vsOf env.w)).run (stratOf env (nV env.w) (nM env.w)) tab rs
+      (skipZerocheck pins (nV env.w) (vsOf env.w)).run (stratOf env (nV env.w) (nM env.w)) tab rs
         = some (outOf env (nV env.w) (nM env.w) tab rs) := by
   rw [outer_eq t0 h0 hok hL]
   simp only [ht0, Bool.true_and, decide_eq_true_iff]
@@ -785,7 +790,7 @@ theorem outer_model (env : Env E) (hs : env.skipPt = skipPoint)
     Dsig.Compiler.ArxSkipSound.alphaRed, Dsig.Compiler.ArxSkipSound.vpowRed, Dsig.Compiler.ArxSkipSound.skipRed,
     Dsig.Compiler.ArxSkipSound.rowsRed, Dsig.Spine.IntMulSound.scRed, Dsig.Compiler.ArxSkipSound.finRed, Red.step]
   have htr : List.take (nV env.w) rr = rr := List.take_of_length_le (by omega)
-  simp only [Nat.min_comm 8 (nV env.w), ← hρ, List.drop_left, List.take_left, List.drop_one, List.take_one,
+  simp only [hc, Nat.min_comm 8 (nV env.w), ← hρ, List.drop_left, List.take_left, List.drop_one, List.take_one,
     List.tail_cons, List.head?_cons, Option.toList_some, List.append_nil, htr, List.headD_cons,
     Compiler.ArxSkipSound.skipRun]
   have hchl : env.ch = (ρ ++ [α]) ++ (lam :: rr ++ R) := by rw [hch]; simp
@@ -825,14 +830,14 @@ theorem outer_model (env : Env E) (hs : env.skipPt = skipPoint)
     unfold outOf
     rw [← hρ]
     simp
-  rw [hout, outerVal_eq env hs hp hok ρ α lam rr R hρ hrr hch]
+  rw [hout, outerVal_eq env hs hp hc hok ρ α lam rr R hρ hrr hch]
   unfold finCheck
   simp only [h3l, true_and]
   constructor
   · intro h; rw [ite_eq_left h]
   · intro h
     by_cases hne : add (cl env 3 (ρ.length + 2) 1 (qAt (msgK env 128 (ρ.length + 1) 0) lam) rr.length)
-        (finalClaim (vsOf env.w) (tauOf (nV env.w) ρ) rr α
+        (finalClaim (vsOf env.w) (tauOf pins (nV env.w) ρ) rr α
           (fun m => (stratOf env (nV env.w) (nM env.w) (ρ ++ α :: lam :: rr) 3).getD (3 * m) zero)
           (fun m => (stratOf env (nV env.w) (nM env.w) (ρ ++ α :: lam :: rr) 3).getD (3 * m + 1) zero)
           (fun m => (stratOf env (nV env.w) (nM env.w) (ρ ++ α :: lam :: rr) 3).getD (3 * m + 2) zero)) = zero
@@ -852,36 +857,36 @@ a `((V - d) + (M - 1) + 255 + 3 V) / |S|` fraction.
 The theorem is about `ArxC.receive`, the definition the native receiver runs, at the model
 instance. Hypotheses: `hp`, `hn0`, `hn1`, `hnd` are the kernel contract of `ax_pin_pt` and
 `ax_node` (the test `arx::lean::tests::the_kernels_return_the_lean_constants`; the skip points are
-fixed to `skipPoint` in the environment, the same contract for `ax_skip_pt`); `hok` is the
+fixed to `skipPt CF` in the environment, the same contract for `ax_skip_pt`); `hok` is the
 compiled `wordsOk` the Rust caller runs before `receive`; `hS` is the challenge set (all of `E`);
 `ht` is the case the count is about. Not covered: the positions phase's reduction of the finals
 to the committed slot (its check is conjoined, `receive_ok`), Fiat–Shamir, the hiding mode. -/
 theorem receive_sound (node pin : Nat → E) (w : UInt64 → UInt64) (P : List E → Nat → List E) (R : List E)
-    (hp : ∀ i, i < 8 → pin i = pinPoint.getD i zero) (hn0 : node 0 = zero) (hn1 : node 1 = one)
+    (hp : ∀ i, i < 8 → pin i = pins.point.getD i zero) (hc : pins.count = 8) (hn0 : node 0 = zero) (hn1 : node 1 = one)
     (hnd : NodesDistinct node 4) (hok : ArxC.wordsOk (Wd w) = true)
     (S : List E) (hS : S.Nodup) (tab : Nat → Rows) (ht : regOk (vsOf w) tab = false) :
     ((tuples S ((nV w - min 8 (nV w)) + 1 + 1 + nV w)).filter (fun rs =>
-        (ArxC.receive (H := Model (⟨node, skipPoint, pin, w, P, rs ++ R⟩ : Env E)) ⟨[], 0, 0, true⟩).ok &&
-          finOut (nV w) (vsOf w) (outOf ⟨node, skipPoint, pin, w, P, rs ++ R⟩ (nV w) (nM w) tab rs))).length
+        (ArxC.receive (H := Model (⟨node, skipPt CF, pin, w, P, rs ++ R⟩ : Env E)) ⟨[], 0, 0, true⟩).ok &&
+          finOut pins (nV w) (vsOf w) (outOf ⟨node, skipPt CF, pin, w, P, rs ++ R⟩ (nV w) (nM w) tab rs))).length
         * S.length
       ≤ ((nV w - min 8 (nV w)) + (nM w - 1) + 255 + 3 * nV w) * S.length ^ ((nV w - min 8 (nV w)) + 1 + 1 + nV w) := by
   obtain ⟨_, _, _, hvm, _⟩ := words_facts w hok
   have hvs : ∀ m, m < (vsOf w).length → rv (vsOf w) m ≤ nV w := fun m hm => by
     rw [vsOf_length] at hm; rw [rv_vsOf w m hm]; exact hvm m hm
-  have hc := Dsig.Compiler.ArxSkipSound.skipZerocheck_count (nV w) (vsOf w) hvs S hS
-    (stratOf ⟨node, skipPoint, pin, w, P, []⟩ (nV w) (nM w)) tab ht
-  rw [vsOf_length] at hc
-  refine Nat.le_trans (Nat.mul_le_mul_right _ (length_filter_mono _ _ _ fun rs hrs hacc => ?_)) hc
+  have hcount := Dsig.Compiler.ArxSkipSound.skipZerocheck_count pins (nV w) (vsOf w) hvs S hS
+    (stratOf ⟨node, skipPt CF, pin, w, P, []⟩ (nV w) (nM w)) tab ht
+  rw [vsOf_length, hc] at hcount
+  refine Nat.le_trans (Nat.mul_le_mul_right _ (length_filter_mono _ _ _ fun rs hrs hacc => ?_)) hcount
   have hlen := tuples_length S _ rs hrs
   simp only [Bool.and_eq_true] at hacc
   obtain ⟨hrec, hfin⟩ := hacc
-  obtain ⟨h, hh⟩ := receive_ok (env := (⟨node, skipPoint, pin, w, P, rs ++ R⟩ : Env E)) ⟨[], 0, 0, true⟩
+  obtain ⟨h, hh⟩ := receive_ok (env := (⟨node, skipPt CF, pin, w, P, rs ++ R⟩ : Env E)) ⟨[], 0, 0, true⟩
   rw [hh, Bool.and_eq_true] at hrec
-  have hrun := (outer_model ⟨node, skipPoint, pin, w, P, rs ++ R⟩ rfl hp hn0 hn1 hnd hok ⟨[], 0, 0, true⟩
+  have hrun := (outer_model ⟨node, skipPt CF, pin, w, P, rs ++ R⟩ rfl hp hc hn0 hn1 hnd hok ⟨[], 0, 0, true⟩
     ⟨rfl, rfl⟩ rfl (by simp) rs R (by rw [hlen, Nat.min_comm 8 (nV w)]) rfl tab).1 hrec.1
   unfold Red.accepts
-  rw [show stratOf ⟨node, skipPoint, pin, w, P, []⟩ (nV w) (nM w)
-      = stratOf ⟨node, skipPoint, pin, w, P, rs ++ R⟩ (nV w) (nM w) from rfl, hrun]
+  rw [show stratOf ⟨node, skipPt CF, pin, w, P, []⟩ (nV w) (nM w)
+      = stratOf ⟨node, skipPt CF, pin, w, P, rs ++ R⟩ (nV w) (nM w) from rfl, hrun]
   exact hfin
 
 end skip

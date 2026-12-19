@@ -19,7 +19,11 @@ open Dsig.Piop Dsig.Piop.Twist CommRingOps LawfulCommRing
 open Dsig.Verifier.ArxCSound Dsig.Verifier.ArxCRun Dsig.Verifier.ArxCModel Dsig.Verifier.ArxCSlots
   Dsig.Verifier.ArxCSlotsRun
 open Dsig.Verifier.ArxCLag (getD_cur getD_old)
-open Dsig.Compiler.ArxSkipSound (E)
+variable {CF : Dsig.BinField.ChallengeField}
+-- `E`: the challenge field's elements.
+set_option hygiene false in
+local notation "E" => Dsig.BinField.ChallengeField.E CF
+variable {pins : Dsig.Compiler.ArxPinned.Pinned CF}
 
 set_option autoImplicit false
 
@@ -190,7 +194,8 @@ open Dsig.Spine.IntMulSound (Strat)
 (sub-slot A of part `m`: bit `i` is `A m i`) and `B` (sub-slot B's): the decoded program, the
 receiver's slot positions, the zerocheck's row variables and the parts', `kv - 1`, `hv`, `sa`,
 `sb` and whether the slot is split, all as the compiled receiver reads them from the words. -/
-def cfgOf (w : UInt64 → UInt64) (A B : Nat → Nat → Bool) : ArxCPos.Cfg where
+def cfgOf (pins : Dsig.Compiler.ArxPinned.Pinned CF) (w : UInt64 → UInt64) (A B : Nat → Nat → Bool) : (ArxCPos.Cfg CF) where
+  pins := pins
   w := wdOf w
   p := decode w
   pos := posN w
@@ -204,6 +209,7 @@ def cfgOf (w : UInt64 → UInt64) (A B : Nat → Nat → Bool) : ArxCPos.Cfg whe
   A := A
   B := B
 
+variable (CF) in
 /-- What the compiled constant `ArxC.cstSum` is to compute: `f(0)` of the decoded program at the
 bit weights `base` of the side tables at `cw` and the constraint point at `sk`. Proved by
 `cstSum_eq` (the constant words' bits are the zero-slot registers, `c0_bit`); the positions
@@ -220,6 +226,7 @@ def CstOk (w : UInt64 → UInt64) : Prop :=
 /-- The outer phase's challenge count `N₁ = (V - d) + 2 + V`. -/
 def nOuter (w : UInt64 → UInt64) : Nat := (nV w - min 8 (nV w)) + 1 + 1 + nV w
 
+variable (pins) in
 /-- **The prover's messages as the strategy `ArxCPos.fullRed` takes**: the outer phase's
 (`stratOf`, tags `1 .. 3`), the positions rounds in coefficient form from the target (tag `4`,
 `coeffStrategy` of the values sent at the nodes, after `N₁` challenges and `γ`), and the values
@@ -228,19 +235,20 @@ noncomputable def stratFull (env : Env E) (A B : Nat → Nat → Bool) : Strat E
   if k ≤ 3 then stratOf env (nV env.w) (nM env.w) p k
   else if k = 4 then
     (coeffStrategy env.node (roundQ env 2 (1 + nV env.w + nM env.w) (p.take (nOuter env.w + 1))) (fun _ => 2)
-      (ArxCPos.tgtC (cfgOf env.w A B)
-        (outOf env (nV env.w) (nM env.w) (ArxCPos.tabC (cfgOf env.w A B)) (p.take (nOuter env.w)))
+      (ArxCPos.tgtC (cfgOf pins env.w A B)
+        (outOf env (nV env.w) (nM env.w) (ArxCPos.tabC (cfgOf pins env.w A B)) (p.take (nOuter env.w)))
         (p.getD (nOuter env.w) zero)) (p.drop (nOuter env.w + 1))).coeffs
-  else (List.range (ArxCPos.per (cfgOf env.w A B) * nM env.w)).map fun i =>
-    (env.P p (1 + nV env.w + nM env.w + ((cfgOf env.w A B).sa + (cfgOf env.w A B).hv))).getD i zero
+  else (List.range (ArxCPos.per (cfgOf pins env.w A B) * nM env.w)).map fun i =>
+    (env.P p (1 + nV env.w + nM env.w + ((cfgOf pins env.w A B).sa + (cfgOf pins env.w A B).hv))).getD i zero
 
+variable (pins) in
 /-- **The claims the compiled receiver returns are true**: on its result list, whose last
 entries are the row point `s` (`V`), the positions point `ρ` (`sa + hv`) and the values
 (`per · M`), each part's sub-slot A value is the committed table `A m` at `ρ` and the part's
 instance coordinates `s[kv - 1 .. v_m]`, its sub-slot B value (split slot) `B m` at
 `ρ[..sb + hv]` and the same coordinates. -/
 noncomputable def retOk (w : UInt64 → UInt64) (A B : Nat → Nat → Bool) (L : List E) : Bool :=
-  let c := cfgOf w A B
+  let c := cfgOf pins w A B
   let nv := ArxCPos.per c * nM w
   let P := c.sa + c.hv
   let vals := vec L (L.length - nv) nv
@@ -253,15 +261,15 @@ noncomputable def retOk (w : UInt64 → UInt64) (A B : Nat → Nat → Bool) (L 
         mle (fun i => bitVal (B m i)) (ρ.take (c.sbv + c.hv) ++ ArxCPos.instPt c s m)) (Classical.propDecidable _))
 
 /-- `w 2^hv = 64` for an accepted statement. -/
-theorem cfg_hw (w : UInt64 → UInt64) (hok : ArxC.wordsOk (Wd w) = true) (A B : Nat → Nat → Bool) :
-    (cfgOf w A B).w * 2 ^ (cfgOf w A B).hv = 64 := by
+theorem cfg_hw (pins : Dsig.Compiler.ArxPinned.Pinned CF) (w : UInt64 → UInt64) (hok : ArxC.wordsOk (Wd w) = true) (A B : Nat → Nat → Bool) :
+    (cfgOf pins w A B).w * 2 ^ (cfgOf pins w A B).hv = 64 := by
   have hHv : ArxC.hvOf (Wd w) = if ArxC.wOf (Wd w) == 32 then 1 else 0 := rfl
   show wdOf w * 2 ^ (ArxC.hvOf (Wd w)).toNat = 64
   rcases (wfacts w hok).2.2.2.2.1 with h1 | h1 <;> simp [wdOf, hHv, h1]
 
 /-- Every part has at most `V` row variables. -/
-theorem cfg_hvV (w : UInt64 → UInt64) (hok : ArxC.wordsOk (Wd w) = true) (A B : Nat → Nat → Bool) :
-    ∀ m, m < (cfgOf w A B).vs.length → Dsig.Compiler.ArxSkipSound.rv (cfgOf w A B).vs m ≤ (cfgOf w A B).V := by
+theorem cfg_hvV (pins : Dsig.Compiler.ArxPinned.Pinned CF) (w : UInt64 → UInt64) (hok : ArxC.wordsOk (Wd w) = true) (A B : Nat → Nat → Bool) :
+    ∀ m, m < (cfgOf pins w A B).vs.length → Dsig.Compiler.ArxSkipSound.rv (cfgOf pins w A B).vs m ≤ (cfgOf pins w A B).V := by
   intro m hm
   show Dsig.Compiler.ArxSkipSound.rv (vsOf w) m ≤ nV w
   have hm' : m < nM w := by simpa [cfgOf, vsOf_length] using hm

@@ -681,7 +681,12 @@ end linops
 
 section sums
 
-open Dsig.Compiler.ArxSkipSound (E one_add_one add_self)
+variable {CF : Dsig.BinField.ChallengeField}
+-- `E`: the challenge field's elements.
+set_option hygiene false in
+local notation "E" => Dsig.BinField.ChallengeField.E CF
+variable {pins : Dsig.Compiler.ArxPinned.Pinned CF}
+open Dsig.Compiler.ArxSkipSound (one_add_one add_self)
 
 variable {w : Nat} (p : Arx.Prog w) (pos : Nat → Nat → Nat)
 
