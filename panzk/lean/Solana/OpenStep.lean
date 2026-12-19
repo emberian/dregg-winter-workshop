@@ -420,29 +420,29 @@ theorem stepCircuit_after (s : List Change) (prev : Nat) {carry : List Nat} (hs 
   rw [show (recAt w (afterBase prev carry + recordWords * j)).root = _ from root]
   exact lat i
 
-/-- A record's view reads only its `recordWords` words. -/
-theorem recAt_congr (w : Nat → BitVec 64) (r r' : Nat) (h : ∀ i, i < recordWords → w (r + i) = w (r' + i)) :
-    recAt w r = recAt w r' := by
-  have hk : ∀ i, i < 32 → w (r + i) = w (r' + i) := fun i hi => h i (by unfold recordWords; omega)
-  have hl : w (recLen r) = w (recLen r') := h 32 (by decide)
-  have hp : ∀ i, i < 13 → w (recPack r + i) = w (recPack r' + i) := fun i hi => by
+/-- A record's view reads only its `recordWords` words, of one trace or of two. -/
+theorem recAt_congr (w w' : Nat → BitVec 64) (r r' : Nat)
+    (h : ∀ i, i < recordWords → w (r + i) = w' (r' + i)) : recAt w r = recAt w' r' := by
+  have hk : ∀ i, i < 32 → w (r + i) = w' (r' + i) := fun i hi => h i (by unfold recordWords; omega)
+  have hl : w (recLen r) = w' (recLen r') := h 32 (by decide)
+  have hp : ∀ i, i < 13 → w (recPack r + i) = w' (recPack r' + i) := fun i hi => by
     simpa [recPack, Nat.add_assoc] using h (33 + i) (by unfold recordWords; omega)
-  have ht : ∀ i, i < 256 → w (recLat r + i) = w (recLat r' + i) := fun i hi => by
+  have ht : ∀ i, i < 256 → w (recLat r + i) = w' (recLat r' + i) := fun i hi => by
     simpa [recLat, Nat.add_assoc] using h (46 + i) (by unfold recordWords; omega)
-  have a : ∀ i : Fin 8, w (recPack r + i.val / 2) = w (recPack r' + i.val / 2) := fun i => hp _ (by omega)
-  have b : ∀ i : Fin 16, w (recPack r + 4 + i.val / 2) = w (recPack r' + 4 + i.val / 2) := fun i => by
+  have a : ∀ i : Fin 8, w (recPack r + i.val / 2) = w' (recPack r' + i.val / 2) := fun i => hp _ (by omega)
+  have b : ∀ i : Fin 16, w (recPack r + 4 + i.val / 2) = w' (recPack r' + 4 + i.val / 2) := fun i => by
     simpa [Nat.add_assoc] using hp (4 + i.val / 2) (by omega)
-  have ro : recOut w (recPack r) = recOut w (recPack r') := by
+  have ro : recOut w (recPack r) = recOut w' (recPack r') := by
     unfold recOut
     simp only [a, b, hp 12 (by decide)]
   have rk : ((List.range 32).map fun i => UInt8.ofNat (w (r + i)).toNat) =
-      (List.range 32).map fun i => UInt8.ofNat (w (r' + i)).toNat :=
+      (List.range 32).map fun i => UInt8.ofNat (w' (r' + i)).toNat :=
     List.map_congr_left fun i hi => by rw [hk i (List.mem_range.1 hi)]
-  have rl : ∀ i : Fin 1024, readLat w r i.val = readLat w r' i.val := fun i => by
+  have rl : ∀ i : Fin 1024, readLat w r i.val = readLat w' r' i.val := fun i => by
     simp only [readLat]; rw [ht _ (by omega)]
-  have hq : ∀ i : Fin 8, w (recTail r + i.val / 2) = w (recTail r' + i.val / 2) := fun i => by
+  have hq : ∀ i : Fin 8, w (recTail r + i.val / 2) = w' (recTail r' + i.val / 2) := fun i => by
     simpa [recTail, Nat.add_assoc] using h (302 + i.val / 2) (by unfold recordWords; omega)
-  have tq : tailOf w (recTail r) = tailOf w (recTail r') := by
+  have tq : tailOf w (recTail r) = tailOf w' (recTail r') := by
     unfold tailOf
     simp only [hq]
   unfold recAt recRoot
@@ -469,10 +469,39 @@ theorem stepCircuit_out (s : List Change) (prev : Nat) {carry : List Nat} (hs : 
     have hj := List.mem_range.1 hj
     have m : carry.getD j 0 ∈ carry := by
       simp [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hj, List.getElem_mem]
-    rw [recAt_congr w _ _ (cp j hj)]
+    rw [recAt_congr w w _ _ (cp j hj)]
     exact List.mem_map.2 ⟨carry.getD j 0, List.mem_range.2 (hc _ m), rfl⟩
   · exact .inr hx
+
+/-- **The seam between two steps, on words.** When the next step's PREV region holds, word for
+word, this step's output region (its CARRY records, then its AFTER records, from `carryBase prev`),
+the next step's PREV table is this step's output table. With `stepCircuit_out` the next step's PREV
+table is then good, which is the hypothesis `g` of its `stepCircuit_step`.
+
+Who discharges the hypotheses: `n` the next shape's PREV count, a public number of its key; `h` the
+seam between the two proofs, which shows the two regions equal as committed words (one opening of
+the seam table at each proof's point). -/
+theorem prev_of_out (w w' : Nat → BitVec 64) (s : List Change) (prev : Nat) (carry : List Nat) (prev' : Nat)
+    (n : prev' = carry.length + afterCount s)
+    (h : ∀ i, i < recordWords * prev' → w' (changesBase + i) = w (carryBase prev + i)) :
+    prevRecs w' prev' = outRecs w s prev carry := by
+  subst n
+  have one : ∀ k, k < carry.length + afterCount s →
+      recAt w' (changesBase + recordWords * k) = recAt w (carryBase prev + recordWords * k) := fun k hk =>
+    recAt_congr w' w _ _ fun i hi => by
+      have m := Nat.mul_le_mul_left recordWords (show k + 1 ≤ carry.length + afterCount s by omega)
+      rw [Nat.mul_add_one] at m
+      rw [Nat.add_assoc, Nat.add_assoc]
+      exact h _ (by omega)
+  unfold prevRecs outRecs carryRecs afterRecs
+  rw [List.range_add, List.map_append, List.map_map]
+  congr 1
+  · exact List.map_congr_left fun k hk => one k (by have := List.mem_range.1 hk; omega)
+  · refine List.map_congr_left fun j hj => ?_
+    have e := one (carry.length + j) (by have := List.mem_range.1 hj; omega)
+    simpa [afterBase, Nat.mul_add, Nat.add_assoc] using e
 
 end Solana.OpenStep
 
 #assert_std_axioms Solana.OpenStep.stepCircuit_step Solana.OpenStep.stepCircuit_after Solana.OpenStep.stepCircuit_out
+  Solana.OpenStep.prev_of_out
