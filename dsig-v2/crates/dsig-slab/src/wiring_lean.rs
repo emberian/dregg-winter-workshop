@@ -6,8 +6,10 @@
 //! evaluation is a refusal. The prover draws the same challenges through [`Arena::mu`], and the
 //! tests evaluate the weight and the target alone ([`Arena::weight`], [`Arena::target`]).
 //! `Dsig.Verifier.WiringCEval` proves the compiled `muOf`, target and weight equal to
-//! `Dsig.Verifier.WiringSpec`'s for words that satisfy `WordsOk` and decode to a wiring with `ok`
-//! (`Wiring::check_evaluable` and `validate_bounds` check those in Rust).
+//! `Dsig.Verifier.WiringSpec`'s for words that satisfy `WordsOk` and decode to a wiring with `ok`:
+//! the compiled `WiringC.wordsOk` ([`words_ok`], `sw_words_ok`) decides `WordsOk`
+//! (`Dsig.Verifier.WiringCWordsOk.wordsOk_iff`) and runs in `Wiring::check_evaluable` and
+//! [`WiringWeight::new`]; `Wiring::validate_bounds` checks `ok`'s bounds in Rust.
 //! `Dsig.Verifier.WiringCRun.receive_model` says what the receiver's verdict means (the target
 //! check and every block's last claim equal to its value times `W~` at `r ‖ ρ_B ‖ bits(sel_B)`),
 //! and `Dsig.Verifier.WiringCRunSound.receive_sound` bounds, over the challenges it draws, the
@@ -62,6 +64,7 @@ unsafe extern "C" {
         cx: u64, t: u64, rkb: u64, k: u64, rbb: u64, b: u64, wb: u64, n: u64, start: u64, stride: u64, count: u64, width: u64,
     ) -> u64;
     fn sw_wiring_mu(cx: u64) -> u64;
+    fn sw_words_ok(cx: u64) -> u8;
     fn sw_wiring_weight(cx: u64, t: u64, mu: u64, n: u64) -> u64;
     #[cfg(test)]
     fn sw_wiring_target(cx: u64, t: u64, mu: u64) -> u64;
@@ -433,7 +436,22 @@ pub(crate) fn words(w: &Wiring, bit_vars: usize) -> Vec<u64> {
     out
 }
 
+/// Whether the compiled evaluator reads the statement words `words` exactly: the compiled
+/// `WiringC.wordsOk`, which accepts exactly the words that satisfy `WiringCWords.WordsOk`
+/// (`WiringCWordsOk.wordsOk_iff`), the hypothesis of every theorem about the compiled wiring code.
+pub(crate) fn words_ok(words: Vec<u64>) -> bool {
+    Arena::<BinExt>::for_statement(words).words_ok()
+}
+
 impl<E: ChallengeField> Arena<E> {
+    /// The compiled `WiringC.wordsOk` on the statement's words ([`words_ok`]).
+    pub(crate) fn words_ok(&mut self) -> bool {
+        self.reset([]);
+        // SAFETY: as in `receive`.
+        let ok = call(self, |cx| u64::from(unsafe { sw_words_ok(cx) }));
+        ok == 1 && !self.failed
+    }
+
     /// The number of challenges the statement's wiring draws (`WiringC.muOf`,
     /// `WiringSpec.Wiring.mu`); `None` when its blocks cannot be placed.
     pub(crate) fn mu(&mut self) -> Option<usize> {
@@ -485,11 +503,15 @@ pub struct WiringWeight {
 
 impl WiringWeight {
     /// The weight of the statement whose words are `words` (a [`crate::slab_circuit::ReceiverRun`]'s
-    /// or [`Wiring::receiver_statement`]'s); `None` when its blocks cannot be placed or its table
-    /// has 64 variables or more (`WiringC.recvOk`).
+    /// or [`Wiring::receiver_statement`]'s); `None` when the compiled `wordsOk` refuses its words
+    /// (`WiringCWords.WordsOk`, the hypothesis of `WiringCEval.evalAt_weight_eq`), its blocks
+    /// cannot be placed or its table has 64 variables or more (`WiringC.recvOk`).
     pub fn new(words: Vec<u64>) -> Option<Self> {
         let n = *words.first()?;
         let mut arena = Arena::for_statement(words);
+        if !arena.words_ok() {
+            return None;
+        }
         let mu = arena.mu()?;
         (n < 64).then(|| Self { arena: std::sync::Mutex::new(arena), mu, n: n as usize })
     }
@@ -588,6 +610,42 @@ mod tests {
                 5, 7, 4, 0, 8, 2, 12, 4, 20, 1, 30, 0
             ]
         );
+    }
+
+    /// The compiled `wordsOk` on `WiringCEncode.famKey`'s words (which `#guard decide (WordsOk ..)`
+    /// pins in Lean) and on each of them changed to one side and the other of one of `WordsOk`'s
+    /// bounds: `bitVars ≤ 64`, a list count below `2^32`, the four descriptor counts below `2^16`
+    /// together, fewer than `2^10` family tables, a slice's `at + count` and a family's `at + 2 P`
+    /// below `2^63`, a family's instances and ports below `2^32`. Words past the end read zero, so
+    /// a count that moves the records leaves zeros where they were.
+    #[test]
+    fn compiled_words_ok_holds_exactly_inside_the_bounds() {
+        let fam: Vec<u64> = vec![
+            12, 0, 0, 1, 0, 0, 0, 0, 0, 1, 1, 2, 640, 1, 2, 40, 2, 3, 8, 6, 8, 7, 7, 6, 3, 32, 5, 6, 40, 2, 3, 42, 2, 64, 6, 6, 50, 1, 2, 48, 5,
+            7, 4, 0, 8, 2, 12, 4, 20, 1, 30, 0,
+        ];
+        assert!(words_ok(fam.clone()));
+        let at = |i: usize, v: u64| {
+            let mut w = fam.clone();
+            w[i] = v;
+            words_ok(w)
+        };
+        let half = 1u64 << 63;
+        // (word, a value inside the bound, the first value outside it)
+        let cases = [
+            (0, 64, 65),                         // bitVars
+            (3, (1 << 32) - 1, 1 << 32),         // the word copies' count
+            (16, (1 << 16) - 2, (1 << 16) - 1),  // the family count, beside one slice
+            (17, (1 << 10) - 1, 1 << 10),        // the family tables
+            (15, half - 3, half - 2),            // the slice's at, two values
+            (24, (1 << 32) - 1, 1 << 32),        // the first family's instances
+            (30, 3, 1 << 32),                    // the first family's ports
+            (31, half - 7, half - 6),            // the first family's at, three ports
+        ];
+        for (i, inside, outside) in cases {
+            assert!(at(i, inside), "word {i} = {inside}");
+            assert!(!at(i, outside), "word {i} = {outside}");
+        }
     }
 
     /// The scratch list refuses a push through a token that is not its length and a read at or

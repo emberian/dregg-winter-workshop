@@ -1357,29 +1357,16 @@ impl Wiring {
     }
 
     /// What the compiled evaluator's theorems assume of the statement and `validate_bounds` does
-    /// not check (`WiringCWords.WordsOk`, the first conjunct of `WiringSpec.Wiring.ok`): at least
-    /// 6 and at most 64 table variables, each of the six lists below `2^32` entries, the strided
-    /// copies, strided zeros, slices and families together below `2^16`, fewer than `2^10` family
-    /// tables, each family's instances and ports below `2^32`. `WordsOk`'s conjuncts on where
-    /// values lie (every slice's values and every family's ports inside the first `2^63` words)
-    /// hold for any word vector in memory; the placement conjunct of `ok` is the evaluator's own
-    /// refusal (`muOf` = 255).
+    /// not check: at least 6 table variables (the first conjunct of `WiringSpec.Wiring.ok`) and
+    /// `WiringCWords.WordsOk` of its words, which the compiled `WiringC.wordsOk` decides
+    /// (`WiringCWordsOk.wordsOk_iff`, [`crate::wiring_lean::words_ok`]): at most 64 table
+    /// variables, each of the six lists below `2^32` entries, the strided copies, strided zeros,
+    /// slices and families together below `2^16`, fewer than `2^10` family tables, each family's
+    /// instances and ports below `2^32`, every slice's values and every family's ports inside the
+    /// first `2^63` words. The placement conjunct of `ok` is the evaluator's own refusal (`muOf` =
+    /// 255).
     fn check_evaluable(&self, bit_vars: usize) -> Result<(), WiringError> {
-        let lists = [
-            self.equal.len(),
-            self.fixed.len(),
-            self.word_copies.len(),
-            self.fixed_words.len(),
-            self.subword_copies.len(),
-            self.subword_fixed.len(),
-        ];
-        let descriptors = self.strided_copies.len() + self.strided_zeros.len() + self.fixed_word_slices.len() + self.families.len();
-        if !(6..=64).contains(&bit_vars)
-            || lists.iter().any(|&n| n as u64 >= 1 << 32)
-            || descriptors >= 1 << 16
-            || self.families.iter().any(|f| f.n as u64 >= 1 << 32 || f.ports.len() as u64 >= 1 << 32)
-            || crate::wiring_lean::fam_pairs(&self.families).len() >= 1 << 10
-        {
+        if bit_vars < 6 || !crate::wiring_lean::words_ok(words(self, bit_vars)) {
             return Err(WiringError::Shape);
         }
         Ok(())
@@ -3239,6 +3226,97 @@ mod compact_wiring_tests {
         arena.counts = Default::default();
         arena.target(mu, &r);
         println!("target: {:?}", arena.counts);
+    }
+
+    /// The bank step's wiring (`SOLANA_STEP_DIR/{SOLANA_STEP_STEM}.slcl`, default
+    /// `solana_bank_step_open`, the step of slot 482,658,308; public words a fixed pattern, which
+    /// moves only the values of the constants), a key whose arx families `lower_arx` wires as
+    /// `CopyFamily` descriptors: it has families, all of at least four instances; `validate_bounds`
+    /// and `check_evaluable` accept it, so the compiled `WiringC.wordsOk` holds of its words
+    /// (`WiringCWords.WordsOk` by `WiringCWordsOk.wordsOk_iff`); its evaluator draws as many
+    /// challenges as the prover's placement; and at a drawn point of every touched block the
+    /// compiled `W~` is the sum of the block's literal weights times `eq` at that point. Every
+    /// block a family's ports or slots meet is touched.
+    #[test]
+    #[ignore = "needs SOLANA_STEP_DIR holding the emitted bank step circuit"]
+    fn bank_step_family_weights_are_the_literal_weights() {
+        use crate::slab_circuit::LoadedSlabCircuit;
+        use std::time::Instant;
+        let dirs = std::env::var("SOLANA_STEP_DIR").expect("SOLANA_STEP_DIR");
+        let stem = std::env::var("SOLANA_STEP_STEM").unwrap_or_else(|_| "solana_bank_step_open".into());
+        let path = dirs
+            .split(':')
+            .map(|d| std::path::Path::new(d).join(format!("{stem}.slcl")))
+            .find(|p| p.is_file())
+            .expect("a directory of SOLANA_STEP_DIR holds the step's .slcl");
+        let circuit = LoadedSlabCircuit::from_slcl_bytes(&std::fs::read(path).unwrap()).unwrap();
+        let io: Vec<u64> = (0..circuit.pub_io_words().len() as u64)
+            .map(|i| (i + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32)
+            .collect();
+        let plan = circuit.build_plan(&io).unwrap();
+        let (layout, w) = (&plan.layout, &plan.wiring);
+        let n = layout.bit_vars();
+        let ports: usize = w.families.iter().map(|f| f.ports.len()).sum();
+        let instances: usize = w.families.iter().map(|f| f.n).sum();
+        let t0 = Instant::now();
+        let statement = words(w, n);
+        let words_ms = t0.elapsed().as_secs_f64() * 1e3;
+        let t0 = Instant::now();
+        assert!(crate::wiring_lean::words_ok(statement.clone()), "the compiled wordsOk");
+        let ok_ms = t0.elapsed().as_secs_f64() * 1e3;
+        println!(
+            "{stem}: table 2^{n}, {} families ({instances} instances, {ports} ports, {} family tables), \
+             {} strided copies, {} strided zeros, {} slices, {} words; words {words_ms:.2} ms, wordsOk {ok_ms:.3} ms",
+            w.families.len(),
+            crate::wiring_lean::fam_pairs(&w.families).len(),
+            w.strided_copies.len(),
+            w.strided_zeros.len(),
+            w.fixed_word_slices.len(),
+            statement.len(),
+        );
+        assert!(!w.families.is_empty() && w.families.iter().all(|f| f.n >= 4 && !f.ports.is_empty()));
+        assert!(w.validate_bounds(layout).is_ok() && w.check_evaluable(n).is_ok());
+
+        let mut t = BinTranscript::new(b"bank-step-family-weights");
+        let ch = w.weights(layout, &mut t).unwrap();
+        let mut arena = Arena::for_statement(statement);
+        assert_eq!(arena.mu(), Some(ch.r.len()));
+        let blocks = cover(layout);
+        let touched = w.touched_blocks(&blocks);
+        for f in &w.families {
+            for i in 0..f.n {
+                for p in 0..f.ports.len() {
+                    assert!(touched[block_of(&blocks, f.src(i, p))] && touched[block_of(&blocks, f.dst(i, p))]);
+                }
+            }
+        }
+        // A drawn point per touched block, its `eq` split at 12 coordinates.
+        let hit: Vec<usize> = (0..blocks.len()).filter(|&b| touched[b]).collect();
+        let mut slot = vec![usize::MAX; blocks.len()];
+        let mut tables = Vec::with_capacity(hit.len());
+        for (s, &b) in hit.iter().enumerate() {
+            slot[b] = s;
+            let point = t.challenge_exts(blocks[b].1);
+            let l = point.len().min(12);
+            tables.push((eq_table(&point[..l]), eq_table(&point[l..]), l, point));
+        }
+        let mut expected = vec![BinExt::ZERO; hit.len()];
+        let t0 = Instant::now();
+        w.for_each_weight(&ch, |pos, e| {
+            let b = block_of(&blocks, pos);
+            let s = slot[b];
+            assert!(s != usize::MAX, "a weight at {pos}, outside the touched blocks");
+            let (lo, hi, l, _) = &tables[s];
+            let y = pos - blocks[b].0;
+            expected[s] ^= e * lo[y & ((1 << l) - 1)] * hi[y >> l];
+        });
+        let literal_ms = t0.elapsed().as_secs_f64() * 1e3;
+        for (s, &b) in hit.iter().enumerate() {
+            let (off, vars) = blocks[b];
+            let got = arena.weight(ch.r.len(), &ch.r, &block_table_point(&tables[s].3, off, vars, n));
+            assert_eq!(got, Some(expected[s]), "block {:?}", blocks[b]);
+        }
+        println!("{} touched blocks agree; literal weights {literal_ms:.0} ms", hit.len());
     }
 
     /// The hiding prover's replay of the wiring's receiver on the bank step (`SOLANA_STEP_DIR`):
