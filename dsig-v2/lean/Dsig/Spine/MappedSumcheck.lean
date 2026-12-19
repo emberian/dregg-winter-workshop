@@ -21,6 +21,8 @@ many listed challenges map into any list of `B` residues (`hfib`, `F * B.length`
   enumeration `enumQ` of `Q`.
 * `zeroRedM`, `zeroRedM_sound`: a table claimed to vanish becomes a claim on its extension at the
   mapped challenges (`Dsig.Spine.IntMulSound.zeroRed`), `F` flips a coordinate.
+* `powRedM`, `powRedM_sound`: values claimed zero, batched by the powers of one mapped challenge
+  (`Dsig.Spine.IntMulSound.powRed`), `F (M - 1)` flips.
 * `scRedM`, `scRedM_sound`: the sum-check of a sum of products of tables over `Q`
   (`Dsig.Spine.IntMulSound.scRed` with mapped challenges) as a counted reduction over the drawn
   challenges, `F * D i` flips per round, so `Dsig.Spine.IntMulSound.Red.comp` chains it with the
@@ -268,7 +270,55 @@ theorem zeroRedM_sound {X : Type} (enumQ : List Q) (henum : enumQ.Nodup) (hall :
       rw [List.map_append, List.map_cons, List.map_nil] at hr
       exact List.contains_iff_mem.mpr (List.mem_filter.mpr ⟨hall _, hr⟩)
 
+/-! ## Claims batched by the powers of one mapped challenge -/
+
+/-- `Dsig.Spine.IntMulSound.powRed` with its challenge read through `φ`. -/
+def powRedM {X : Type} (φ : C → Q) (M : Nat) (cs : X → List Q) (ok : X → Bool) : Red C X (X × Q) where
+  N := 1
+  deg := fun _ => M - 1
+  run _ x rs := some (x, (rs.map φ).headD zero)
+  live _ x pref := match pref with
+    | [] => ok x && (cs x).all (fun c => decide (c = zero))
+    | η :: _ => ok x && decide (UniPoly.eval ⟨cs x⟩ (φ η) = zero)
+
+/-- **Batched values, mapped**: `F (M - 1)` flips. -/
+theorem powRedM_sound {X : Type} (enumQ : List Q) (henum : enumQ.Nodup) (hall : ∀ x : Q, x ∈ enumQ)
+    (φ : C → Q) (F : Nat)
+    (hfib : ∀ S : List C, S.Nodup → ∀ B : List Q, (S.filter (fun r => B.contains (φ r))).length ≤ F * B.length)
+    (M : Nat) (cs : X → List Q) (ok : X → Bool) (hM : ∀ x, (cs x).length ≤ M) :
+    ({ powRedM φ M cs ok with deg := fun _ => F * (M - 1) } : Red C X (X × Q)).Sound
+      (fun x => ok x && (cs x).all (fun c => decide (c = zero)))
+      (fun o => ok o.1 && decide (UniPoly.eval ⟨cs o.1⟩ o.2 = zero)) where
+  start _ _ hl := hl
+  finish P x rs hlen hacc := by
+    simp only [powRedM] at hlen
+    match rs, hlen with
+    | [η], _ => simpa only [Red.accepts, powRedM, List.map_cons, List.map_nil, List.headD] using hacc
+  flip S hS P x pref hlen hdead := by
+    simp only [powRedM] at hlen
+    match pref, hlen with
+    | [], _ =>
+      simp only [powRedM, List.nil_append] at hdead ⊢
+      cases hok : ok x with
+      | false => simp only [Bool.false_and]; exact filter_false_length S _
+      | true =>
+        simp only [hok, Bool.true_and] at hdead ⊢
+        have hnz : ∃ c ∈ (⟨cs x⟩ : UniPoly Q).coeffs, c ≠ zero := by
+          apply Decidable.byContradiction
+          intro hno
+          have : (cs x).all (fun c => decide (c = zero)) = true := List.all_eq_true.mpr fun c hc =>
+            decide_eq_true (Decidable.byContradiction fun h => hno ⟨c, hc, h⟩)
+          rw [this] at hdead; cases hdead
+        -- The residues where the batch vanishes: at most `M - 1`.
+        let B := enumQ.filter fun t => decide (UniPoly.eval ⟨cs x⟩ t = zero)
+        have hB : B.length ≤ M - 1 :=
+          schwartzZippel_roots_le_deg (M - 1) ⟨cs x⟩ enumQ henum
+            (by show (cs x).length ≤ M - 1 + 1; have := hM x; omega) hnz
+        refine Nat.le_trans (length_filter_mono' S _ (fun r => B.contains (φ r)) (fun r _ hr => ?_))
+          (Nat.le_trans (hfib S hS B) (Nat.mul_le_mul_left F hB))
+        exact List.contains_iff_mem.mpr (List.mem_filter.mpr ⟨hall _, hr⟩)
+
 end Dsig.Spine.MappedSumcheck
 
 #assert_std_axioms Dsig.Spine.MappedSumcheck.sumcheck_flip_boundM Dsig.Spine.MappedSumcheck.scRedM_sound
-  Dsig.Spine.MappedSumcheck.zeroRedM_sound
+  Dsig.Spine.MappedSumcheck.zeroRedM_sound Dsig.Spine.MappedSumcheck.powRedM_sound
