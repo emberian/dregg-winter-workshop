@@ -520,7 +520,8 @@ def Tree.ChildEnds (sub : Frame → Option (Except Fault Frame.Result)) (env : E
   | .sstore key val k, e =>
     ∀ e', effStep env.ctx .sstore [key.eval env, val.eval env] e = .ok e' → k.ChildEnds sub env cend e'
   | .log topics data k, e =>
-    k.ChildEnds sub env cend (e.addLog ⟨env.ctx.recipient, topics.map (·.eval env), data.bytes env⟩)
+    env.ctx.isStatic = false →
+      k.ChildEnds sub env cend (e.addLog ⟨env.ctx.recipient, topics.map (·.eval env), data.bytes env⟩)
   | .branch c nz z, e => if c.eval env = 0 then z.ChildEnds sub env cend e else nz.ChildEnds sub env cend e
   | .guard _ _ k, e => k.ChildEnds sub env cend e
   | .growR n w b len sz rs k, e =>
@@ -528,7 +529,8 @@ def Tree.ChildEnds (sub : Frame → Option (Except Fault Frame.Result)) (env : E
       expCosts (sz.eval env) (rs.map fun r => ((r.1.eval env).toNat, (r.2.eval env).toNat))
     c ≤ e.machine.gasLeft → k.ChildEnds sub env cend (setGas e (e.machine.gasLeft - c))
   | .logR topics h x l k, e =>
-    k.ChildEnds sub env cend (e.addLog ⟨env.ctx.recipient, topics.map (·.eval env), Mem.range env h x l⟩)
+    env.ctx.isStatic = false →
+      k.ChildEnds sub env cend (e.addLog ⟨env.ctx.recipient, topics.map (·.eval env), Mem.range env h x l⟩)
   | .eff op args _ k, e =>
     ∀ e' outs, effRun env.ctx op (args.map (·.eval env)) e = .ok (e', outs) → k.ChildEnds sub env cend e'
   | .extcopy args msize _ k, e =>
@@ -926,7 +928,7 @@ theorem Tree.meter_runWith (sub : Frame → Option (Except Fault Frame.Result)) 
     | true => simp only [ite_true]; exact MeterOk.halted _
     | false =>
       simp only [Bool.false_eq_true, ite_false]
-      exact ih _ _ hmt hg hr hm hce
+      exact ih _ _ hmt hg hr hm (hce hs)
   | logR ts h x l k ih =>
     intro G e hmt hg hr hm hce
     simp only [Tree.metered] at hmt
@@ -935,7 +937,7 @@ theorem Tree.meter_runWith (sub : Frame → Option (Except Fault Frame.Result)) 
     | true => simp only [ite_true]; exact MeterOk.halted _
     | false =>
       simp only [Bool.false_eq_true, ite_false]
-      exact ih _ _ hmt hg hr hm hce
+      exact ih _ _ hmt hg hr hm (hce hs)
   | branch c nz z ihnz ihz =>
     intro G e hmt hg hr hm hce
     simp only [Tree.metered, Bool.and_eq_true] at hmt
