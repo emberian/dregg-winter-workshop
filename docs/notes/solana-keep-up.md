@@ -203,57 +203,76 @@ written.
 
 ### One receipt per slot (the bundle, no recursion)
 
-`panzk_zkvm::solana_slot` (460c13c92) holds the slot as one object: the shared fields (the certificate,
-the BlockId opening, the block's 802 entries with their 804 transactions) and the four proofs. One
-receiver runs the Lean receiver `Solana.SlotReceipt.receive` compiled (`slot-receive`, a child process:
-prototype, the Rust trusts its output) and checks every proof on the public inputs it returns. Those
-inputs are the certificate's message, bits and signature; the epoch's ranked keys; the bank step's words
-`parent ‖ LE64 1,110 ‖ last blockhash` and the certified bank hash; and the signer, signature and message
-of each of the block's 1,110 signatures. So the bank step ends at the certified bank hash, and the
-signatures verified are the ones the block's proof of history mixes in, from the parent's last blockhash
-to the opened one. The theorems are `receive_sound`, `receive_signatures` and
-`SolanaLift.Consensus.Finality.slot_is_execution` (the premises `received`, `o`, `hc` and `ends` of
-`received_roots_are_execution`).
+`panzk_zkvm::solana_slot` holds the slot as one object with one byte form: the shared fields (the
+certificate, the BlockId opening, the block's 802 entries with their 804 transactions) and the four
+proofs, each in its own wire form after its length (`SlotReceipt::to_bytes`, `SLOTRCP1`; e6998a086).
+One receiver reads the bytes, runs the Lean receiver `Solana.SlotReceipt.receive` compiled and linked
+into the process (feature `lean-native`; no child process) and checks every proof on the public inputs
+it returns. Those inputs are the certificate's message, bits and signature; the epoch's ranked keys;
+the bank step's words `parent ‖ LE64 1,110 ‖ last blockhash` and the certified bank hash; and the
+signer, signature and message of each of the block's 1,110 signatures. So the bank step ends at the
+certified bank hash, and the signatures verified are the ones the block's proof of history mixes in,
+from the parent's last blockhash to the opened one. The theorems are `receive_sound`,
+`receive_signatures` and `SolanaLift.Consensus.Finality.slot_is_execution` (the premises `received`,
+`o`, `hc` and `ends` of `received_roots_are_execution`). No theorem covers the byte forms (the Rust
+decoding of the receipt and its proofs, the Lean receiver's `input`).
 
-Measured by `slot_receipt_binds_its_parts` (measure-profile binary, persvati CPU 0, one thread, load 6
-to 7). This is NOT a bench core: the bench lock was held, and without bench mode
-`perf_event_paranoid` is 4, so there are no instruction counts.
+The file: `slot-receipt prove` wrote 4,066,128 B (persvati `/home/ember/mdpool/sf-wire/slot-482658308.receipt`;
+`slot-receipt prove --root <repo> --slot 482658308 --carrier 482658310 --bank-dir <solblock dir> -o <file>`,
+36 s wall at 8 threads, 8.4 GB peak). `slot-receipt receive` on persvati's bench CPU 1 (bench mode,
+4,000 MHz, load 4.3, one thread), the third of three receives in one process, with the user-mode
+instructions of each part (6584372d4):
 
-| part | bytes | receive ms (second receive) |
-|---|---|---|
-| certificate and BlockId opening (shared fields) | 2,965 | |
-| entries and transactions (shared fields) | 901,491 | |
-| Lean receiver, `slot-receive` process | | 1,953 (2,669) |
-| epoch key table proof (once per epoch) | 867,370 | 62 (64) |
-| certificate proofs, with the receiver's own `H` | 893,422 | 83 (85) |
-| Ed25519 batch (one batch of 1,110), with each `k` | 523,120 | 28 (30) |
-| bank step, off-chain rows | 884,768 | 2,950 (3,037) |
-| **whole receipt** | **4,073,136** (3,205,766 without the epoch's) | **5,076 (5,885)** |
+| part | bytes | receive ms | instructions |
+|---|---|---|---|
+| frame: tag, signature count, length words | 64 | | |
+| reading the parts and decoding the proofs | | 2.6 | 45 M |
+| certificate and BlockId opening (shared fields) | 2,965 | | |
+| entries and transactions (shared fields) | 901,491 | | |
+| Lean receiver, linked: Votor, the opening, the entries' proof of history | | 192.5 | 3,112 M |
+| epoch key table proof (once per epoch) | 863,594 | 51.3 | 599 M |
+| certificate proofs, with the receiver's own `H` | 893,262 | 67.1 | 787 M |
+| Ed25519 batch (one batch of 1,110), with each `k` | 518,992 | 23.7 | 369 M |
+| bank step, off-chain rows | 885,760 | 2,315.1 | 27,304 M |
+| **whole receipt** | **4,066,128** (3,202,534 without the epoch's) | **2,652** | **32,216 M** |
 
+* The first receive in the process is 2,714 ms: the Lean receiver's first call initializes its
+  modules (239 ms). The signature batches' layouts for the receipt's count take 9.5 ms more per
+  receive (not in the total); the receiver's own layouts 168 ms once. Peak memory of the process
+  with the bank key and three receives: 2.88 GB. `perf stat` of the whole process (99.8 G
+  instructions, 24.6 G cycles) agrees with the parts' sum and the setup.
+* Against the process receiver (sf-bundle, persvati CPU 0, not a bench core): the Lean part was
+  1,953 ms, almost all module initialization (2.1 s, 1.66 GB) of circuits it never ran. Its
+  definitions now sit in modules that import no circuit (`Solana.AlpenglowRun`,
+  `Solana.SlotReceive`; 898d8955b), and it is linked. What remains, 192.5 ms, is parsing the 804
+  transactions and recomputing the proof of history over lists; a `csimp` `ByteArray` SHA-256 proved
+  equal to `Dsig.Sha256.sha256` would cut it.
+* The 4,073,136 B of the earlier table was a sum of `byte_len`s from another proving run. Sidecar
+  proof lengths vary between runs (the openings' deduplicated siblings), and the bank step's old
+  `byte_len` left out its members' count words; the encoding's length is now `byte_len` for every
+  proof and the file is the sum of its parts.
 * The bank step's receive time is the per-slot key's weights. sf-leaf counted 50.6 M
   extension-field products on slot 308 (9efa14dee), and 49.7 M of them are the key's weights:
-  wiring 45.1 M and word rows 4.5 M. At 2,950 ms that is about 58 ns a product on this core.
-  `bankstep`'s slot-independent key removes it. The 67.7 ms in circulation is the small captured
-  bank's step, not this slot's. At the chain rows the bank proof is 412,576 B (sf-leaf), which
-  makes the receipt 3,600,944 B.
-* The Lean receiver's time is mostly start-up. The same executable on an input that fails to
-  decode takes 2.1 s of user time at 1.66 GB resident. That is the initialization of the modules
-  it imports (closed terms of the Dsig and PanZk libraries), before any receipt is read.
-  - On the receipt without its entries (Votor's receiver, the opening, the BLS query): 1.98 s,
-    so the consensus half adds nothing measurable.
-  - With the entries: 2.37 s, so parsing the 804 transactions and recomputing the proof of
-    history of 802 entries (about 3,000 SHA-256 on lists) is about 0.4 s.
-  - A receiver linked into the process, or one process for many slots, removes the 2 s.
+  wiring 45.1 M and word rows 4.5 M; at 2,315 ms that is about 46 ns a product on this core.
+  `bankstep`'s slot-independent key removes it. At the chain rows the bank proof is 412,576 B
+  (sf-leaf), 385,000 B with the claim batch; `Destination::Chain` is one argument away in
+  `Prover::prove`, the claim batch is not exposed by `prove_slab_circuit_transparent`.
 * What the receiver holds beside the receipt: 78,040 B of schedule and checkpoint (644 stake rows
   of 121 B, the parent bank hash and last blockhash) and the slot's bank key, 20,103,950 B of
   SLCL. The block's transactions and entries are inside the receipt (901,491 B).
-* Prove, one thread, CPU: epoch 14.4 s, certificate 0.5 s, Ed25519 26.7 s, bank 14.3 s. For
-  prove time cite the GPU row above (3.5 s for the proved parts on hbox's GPU at 16 threads),
-  not this run.
+* Prove at 8 threads on persvati (not a timing): epoch 5.5 s, certificate 0.4 s, Ed25519 15.8 s,
+  bank 13.7 s. For prove time cite the GPU row above (3.5 s for the proved parts on hbox's GPU at
+  16 threads).
 * The receiver refuses the receipt when one field changes: another slot's certificate (482,658,395),
   one signature byte, one entry dropped with its transactions, another parent last blockhash
   (the Lean receiver refuses each of these). It also refuses another parent bank hash (the bank
-  step's word check refuses) and another bank hash word (the bank step does not verify).
+  step's word check refuses) and another bank hash word (the bank step does not verify). Bytes
+  that are not one receipt are refused while the parts are read, before the Lean receiver or any
+  proof runs: run on the file, a byte appended ("bytes after the bank proof"), the last byte
+  dropped ("the bank proof's length passes the end"), the shared fields' length word plus one
+  ("the epoch proof's length passes the end"); one inclusion bit of the certificate flipped is
+  refused by the certificate proof. `slot_receipt_binds_its_parts` checks these on every length
+  word.
 
 ## Cores, and what moves them
 
