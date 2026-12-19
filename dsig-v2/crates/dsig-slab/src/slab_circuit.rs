@@ -3764,11 +3764,15 @@ mod tests {
 
     /// The hiding verifier of a plan without lookups runs the compiled sequence (`FlatC.verify`,
     /// ending `2`): the word rows' run with its one product checked by `SealC.check`, the wiring,
-    /// the hiding claim batch and the bank fold, then the opening. Refused: a padded product wire,
-    /// cross term or opened value changed by one (the product check's two facts are bank queries,
-    /// folded into the word claim the opening checks), the claim batch's final value changed, a
-    /// claim descriptor naming another scratch value or draw range, a run whose declared products
-    /// are not its bank block's.
+    /// the hiding claim batch and the bank fold, then the opening. Not accepted: a padded product
+    /// wire, cross term or opened value changed by one (the product check's two facts are bank
+    /// queries, folded into the word claim the opening checks), the claim batch's final value
+    /// changed, a claim descriptor naming another scratch value or draw range, a run whose declared
+    /// products are not its bank block's. In the hiding mode the sequence decides nothing about a
+    /// carried value: a claim on another scratch value of the run passes the sequence, its claim
+    /// batch's checks are bank queries, and the opening is what fails on the folded word claim
+    /// (`FlatCHidModel.verify_hid_spec`); the sequence itself refuses only what it reads in the
+    /// clear (a descriptor past the run's values or draws, a bank block of another shape).
     #[test]
     fn hiding_verifier_runs_the_compiled_sequence() {
         let mut b = b"SLBC".to_vec();
@@ -3806,8 +3810,10 @@ mod tests {
             verify_hiding_flat(&plan.layout, &plan.shapes(), &proof.opening, TRANSCRIPT_TAG, &statement, profile, dest, runs)
         };
         assert_eq!(flat(&|_| {}), Ok(()));
-        assert_eq!(flat(&|r| r[0].claims[0].j += 1), Err(SlabCircuitError::Refused));
-        assert_eq!(flat(&|r| r[0].claims[0].b += 1), Err(SlabCircuitError::Refused));
+        assert!(matches!(flat(&|r| r[0].claims[0].j += 1), Err(SlabCircuitError::Slab(ZkSlabError::Pcs(_)))), "the opening fails on another carried value");
+        assert_eq!(flat(&|r| r[0].claims[0].j = u64::MAX - 1), Err(SlabCircuitError::Refused), "no such scratch value");
+        assert!(flat(&|r| r[0].claims[0].b += 1).is_err());
+        assert_eq!(flat(&|r| r[0].claims[0].b = u64::MAX), Err(SlabCircuitError::Refused), "no such draw");
         assert!(flat(&|r| r[0].hid.prods += 1).is_err());
     }
 
