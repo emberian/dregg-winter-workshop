@@ -560,7 +560,7 @@ impl<E: ChallengeField> Tx<'_, E> {
 /// (`crate::gpu`) and of [`crate::quad::RoundStart`]. The provers are written over `E`; where one
 /// hands values to the device it asks this, a test each instance decides when it is compiled, so a
 /// `GF(2^320)` prover keeps its device paths and a prover over another field runs every round on
-/// the host. [`as_320`], [`to_320`] and [`from_320`] hand the values over unchanged.
+/// the host. [`as_320`] hands the values over unchanged.
 pub(crate) fn is_320<E: ChallengeField>() -> bool {
     core::any::TypeId::of::<E>() == core::any::TypeId::of::<BinExt>()
 }
@@ -569,23 +569,6 @@ pub(crate) fn is_320<E: ChallengeField>() -> bool {
 pub(crate) fn as_320<E: ChallengeField>(x: &[E]) -> Option<&[BinExt]> {
     // SAFETY: `E` and `BinExt` are the same type, so the slice is a `BinExt` slice of its length.
     is_320::<E>().then(|| unsafe { core::slice::from_raw_parts(x.as_ptr().cast::<BinExt>(), x.len()) })
-}
-
-/// `x` as a `GF(2^320)` element when `E` is `BinExt` ([`is_320`]).
-#[cfg_attr(not(feature = "vulkan"), allow(dead_code))]
-pub(crate) fn to_320<E: ChallengeField>(x: E) -> Option<BinExt> {
-    (&x as &dyn core::any::Any).downcast_ref::<BinExt>().copied()
-}
-
-/// A value the device computed, at the prover's field `E`. The device is only reached when `E` is
-/// `BinExt` ([`is_320`]), so this is `x` itself.
-#[cfg_attr(not(feature = "vulkan"), allow(dead_code))]
-pub(crate) fn from_320<T: 'static, U: 'static>(x: T) -> U {
-    let mut slot = Some(x);
-    (&mut slot as &mut dyn core::any::Any)
-        .downcast_mut::<Option<U>>()
-        .and_then(Option::take)
-        .expect("device values exist only at GF(2^320), the field the device runs")
 }
 
 mod payload_seal {
