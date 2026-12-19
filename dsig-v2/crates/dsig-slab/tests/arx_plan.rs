@@ -3,13 +3,14 @@
 //! on its own [`ArxCo`] over all of that segment's instances, under one commitment; the plan's links
 //! (an input word is a constant or an output word of an earlier instance) are the slab's
 //! [`Wiring`], and so are its pins (each condition output is `1`, each output byte the public
-//! output's); one opening. The receiver here builds the same coprocessors and wiring from the plan
+//! output's); one opening. A program with products (`mul`, `mulhi`) has one [`IntMulCo`] per part
+//! over that part's segment, which proves its multiplier rows in place. The receiver here builds the same coprocessors and wiring from the plan
 //! directory; the plan is what `Tier.expand` of the segment tier `RvLift.Arx.liftTier` computes from
 //! the ELF, and `RvLift.Arx.whole_received` is what a receiver of the proof establishes.
 //!
 //! ```text
 //! ARX_PLAN=<dir with plan.txt and seg*.arxp>
-//! ARX_FLOOR_TARGET=everyday80|classical128  ARX_FLOOR_DEST=chain|offchain  ARX_FLOOR_RATE=1..4  ARX_FLOOR_TRIALS=2
+//! ARX_FLOOR_TARGET=everyday80|classical128|common128  ARX_FLOOR_DEST=chain|offchain  ARX_FLOOR_RATE=1..4  ARX_FLOOR_TRIALS=2
 //! ARX_FLOOR_OPEN=direct|batch  ARX_PLAN_PARTS=6 (instances rounded to a 2^(1-parts) of their power of two)
 //! ```
 //!
@@ -27,7 +28,7 @@ use dsig_binfield::pcs_plan::Destination;
 use dsig_binfield::{BinTarget, BinTranscript};
 use dsig_field::rng::XofRng;
 use dsig_slab::arx::{ArxCo, ArxProgram};
-use dsig_slab::{Layout, SlabProver, SlabVerifier, Wiring};
+use dsig_slab::{IntMulCo, Layout, MulShape, SlabProver, SlabVerifier, Wiring};
 
 /// Where an input word comes from.
 #[derive(Clone, Copy, Debug)]
@@ -161,11 +162,12 @@ struct Opts {
     parts: usize,
 }
 
-/// The best trial's seconds (witness, commit, programs, wiring, open, prove, verify), the proof's
+/// The best trial's seconds (witness, commit, programs, wiring, open, prove, verify, multiplier;
+/// the multiplier's time is part of programs), the proof's
 /// bytes, the guest's instructions, and whether a receiver whose public output differs in one byte
 /// accepted the proof.
 struct Outcome {
-    t: [f64; 7],
+    t: [f64; 8],
     bytes: usize,
     instructions: usize,
     changed_output_accepted: bool,
@@ -197,10 +199,21 @@ fn prove_plan(dir: &str, o: &Opts) -> Outcome {
             })
         })
         .collect();
+    // A program with products keeps its slot in one segment per part; each part's multiplier rows
+    // get a mask segment of their own.
     let mut named: Vec<(String, usize)> = Vec::new();
+    let mut mul_parts: Vec<Vec<(String, String)>> = vec![Vec::new(); plan.progs.len()];
     for (s, p) in plan.progs.iter().enumerate() {
         if let Some(p) = p {
-            named.extend(ArxCo::segments(p, &format!("arx{s}"), caps[s]));
+            let segs = ArxCo::segments(p, &format!("arx{s}"), caps[s]);
+            if !p.mul_pairs().is_empty() {
+                for (k, (seg, _)) in segs.iter().enumerate() {
+                    let mask = format!("arx{s}m{k}");
+                    named.push((mask.clone(), MulShape::WORD.mask_segment_vars()));
+                    mul_parts[s].push((seg.clone(), mask));
+                }
+            }
+            named.extend(segs);
         }
     }
     let named_ref: Vec<(&str, usize)> = named.iter().map(|(n, v)| (n.as_str(), *v)).collect();
@@ -211,6 +224,24 @@ fn prove_plan(dir: &str, o: &Opts) -> Outcome {
         .enumerate()
         .map(|(s, p)| p.as_ref().map(|p| ArxCo::in_layout(p, &layout, &format!("arx{s}"), caps[s]).expect("a coprocessor")))
         .collect();
+    let muls: Vec<IntMulCo> = cos
+        .iter()
+        .enumerate()
+        .filter_map(|(s, co)| co.as_ref().map(|co| (s, co)))
+        .flat_map(|(s, co)| {
+            let templates = co.mul_templates();
+            assert_eq!(templates.len(), mul_parts[s].len(), "one multiplier per part");
+            templates
+                .into_iter()
+                .zip(&mul_parts[s])
+                .map(|((seg, template, stride, count), (name, mask))| {
+                    assert_eq!(layout.id(name), Some(seg), "the part's segment");
+                    IntMulCo::strided(&layout, name, mask, MulShape::WORD.into(), template, 0, stride, count).expect("a multiplier")
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let mul_rows: usize = muls.iter().map(|m| m.rows()).sum();
     let pos = |s: usize, i: usize, word: usize| cos[s].as_ref().expect("a program").word_position(&layout, i, word, 0);
 
     // The wiring and pins, from the plan alone (the receiver's side). With `change`, the last
@@ -255,7 +286,7 @@ fn prove_plan(dir: &str, o: &Opts) -> Outcome {
         }
     };
     println!(
-        "plan {dir}: {} instructions, {} instances, {} programs, table 2^{} bits, {links} links in {copy_runs_n} runs, {fix_runs_n} fixed runs, instances {caps:?}, [{:?} {:?} rate 1/{} {} queries {} pow bits]",
+        "plan {dir}: {} instructions, {} instances, {} programs, {mul_rows} multiplier rows, table 2^{} bits, {links} links in {copy_runs_n} runs, {fix_runs_n} fixed runs, instances {caps:?}, [{:?} {:?} rate 1/{} {} queries {} pow bits]",
         plan.instructions,
         plan.insts.len(),
         plan.progs.iter().filter(|p| p.is_some()).count(),
@@ -267,7 +298,7 @@ fn prove_plan(dir: &str, o: &Opts) -> Outcome {
         params.pow_bits
     );
 
-    let mut best: Option<[f64; 7]> = None;
+    let mut best: Option<[f64; 8]> = None;
     let mut bytes = 0;
     let mut changed_output_accepted = false;
     for trial in 0..=o.trials {
@@ -302,6 +333,10 @@ fn prove_plan(dir: &str, o: &Opts) -> Outcome {
                 co.fill(&layout, &inputs[s], &mut words);
             }
         }
+        let mut mask_rng = XofRng::from_seed([9; 32]);
+        for m in &muls {
+            m.fill_mask(&layout, &mut words, &mut mask_rng);
+        }
         let witness = t0.elapsed().as_secs_f64();
         assert!(wiring.holds(&dsig_slab::Bits { layout: &layout, words: &words }), "the witness satisfies the wiring");
 
@@ -312,6 +347,9 @@ fn prove_plan(dir: &str, o: &Opts) -> Outcome {
         let commit = t0.elapsed().as_secs_f64();
         let t0 = Instant::now();
         let proofs: Vec<_> = cos.iter().flatten().map(|co| sp.run(co, &mut rng, &mut tp).expect("proves")).collect();
+        let t1 = Instant::now();
+        let mproofs: Vec<_> = muls.iter().map(|m| sp.run(m, &mut rng, &mut tp).expect("the multiplier proves")).collect();
+        let mul = t1.elapsed().as_secs_f64();
         let run = t0.elapsed().as_secs_f64();
         let t0 = Instant::now();
         let wproof = sp.run(&wiring, &mut rng, &mut tp).expect("the wiring proves");
@@ -319,7 +357,10 @@ fn prove_plan(dir: &str, o: &Opts) -> Outcome {
         let t0 = Instant::now();
         let opening = if o.direct { sp.open_direct(&mut tp) } else { sp.open(&mut tp) }.expect("opens");
         let open = t0.elapsed().as_secs_f64();
-        bytes = opening.to_bytes().len() + proofs.iter().map(|p| p.to_bytes().len()).sum::<usize>() + wproof.to_bytes().len();
+        bytes = opening.to_bytes().len()
+            + proofs.iter().map(|p| p.to_bytes().len()).sum::<usize>()
+            + mproofs.iter().map(|p| p.to_bytes().len()).sum::<usize>()
+            + wproof.to_bytes().len();
 
         // The receiver: the programs' instances, the links and pins, the opening; then the same
         // proof against a public output one byte different.
@@ -333,6 +374,11 @@ fn prove_plan(dir: &str, o: &Opts) -> Outcome {
                     return false;
                 }
             }
+            for (m, p) in muls.iter().zip(&mproofs) {
+                if sv.run(m, p, &mut tv).is_err() {
+                    return false;
+                }
+            }
             if sv.run(w, &wproof, &mut tv).is_err() {
                 return false;
             }
@@ -342,7 +388,7 @@ fn prove_plan(dir: &str, o: &Opts) -> Outcome {
         assert!(verify_with(&wiring), "the receiver accepts the proof");
         let verify = t0.elapsed().as_secs_f64();
         changed_output_accepted |= verify_with(&changed);
-        let t = [witness, commit, run, wire, open, witness + commit + run + wire + open, verify];
+        let t = [witness, commit, run, wire, open, witness + commit + run + wire + open, verify, mul];
         eprintln!("[plan] trial {trial}: prove {:.4} s", t[5]);
         if (trial > 0 || o.trials == 0) && best.is_none_or(|b| t[5] < b[5]) {
             best = Some(t);
@@ -350,11 +396,12 @@ fn prove_plan(dir: &str, o: &Opts) -> Outcome {
     }
     let t = best.expect("a trial");
     println!(
-        "guest one proof: prove {:.4} s = witness {:.4} + commit {:.4} + programs {:.4} + wiring {:.4} + open {:.4}; {:.3} us per instruction = {:.2} MHz; verify {:.1} ms; proof {bytes} B",
+        "guest one proof: prove {:.4} s = witness {:.4} + commit {:.4} + programs {:.4} (multiplier {:.4}) + wiring {:.4} + open {:.4}; {:.3} us per instruction = {:.2} MHz; verify {:.1} ms; proof {bytes} B",
         t[5],
         t[0],
         t[1],
         t[2],
+        t[7],
         t[3],
         t[4],
         t[5] / plan.instructions as f64 * 1e6,
@@ -372,6 +419,7 @@ fn whole_guest_one_proof() {
     let o = Opts {
         target: match env("ARX_FLOOR_TARGET").as_deref() {
             None | Some("classical128") => BinTarget::Classical128,
+            Some("common128") => BinTarget::Common128,
             Some("everyday80") => BinTarget::Everyday80,
             Some(x) => panic!("ARX_FLOOR_TARGET={x}"),
         },
