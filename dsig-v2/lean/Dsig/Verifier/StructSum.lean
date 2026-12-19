@@ -27,9 +27,17 @@ records). This module states the structure once.
     its split, `eval hi` at the high coordinates times `eval lo` at the low ones;
   * `prog` with one side fixed and the other stepping by a power of two (a broadcast against an
     aligned progression): one `eq` and a range sum by two `eqPrefixSum`s, `O(log n)` products;
-  * `prog` with one side stepping by one (a run of records whose two positions step together,
-    `band`; a strided sum `strideSum`): the difference of two `evalAffineClusterSum`s, the carry
-    automaton of `UniformRowBlockSound`.
+  * `prog` with one side stepping by one and the other by `2^e · s`, `e > 0`: the other side's
+    low `e` coordinates are one `eq` and the rest is the progression of stride `s` above them
+    (`progSum_split`; `WiringC.strideSum` factors a stride's low zero bits the same way);
+  * `prog` with both sides stepping by one and one side of at most six coordinates (`bandSum`,
+    `WiringC.band`): per group of `2^K` positions it meets (at most two), the difference of two
+    diagonal prefix sums `diagPre` times one `eq` of the high coordinates. `diagPre` is a table a
+    receiver builds once per point; `WiringC`'s run table and its two diagonal tables are its
+    instances at the bank step, so a run's bit factor and a stretch's diagonal are both bands;
+  * `prog` with one side stepping by one otherwise (a strided sum `strideSum`): the difference of
+    two `evalAffineClusterSum`s, the carry automaton of `UniformRowBlockSound`, unless the stride
+    is wide against the count (`autoOk`, `WiringC.strideSum`'s rule).
 * **`eval_eq`**: in characteristic two, `eval r ρ s = flatSum r ρ (unroll s)` for every term and
   every pair of points.
 
@@ -38,7 +46,7 @@ term whose numbers are functions of per-slot data `σ` (instance counts, bases, 
 whose structure, strides, split widths and coefficients are the key's; `Shape.fill` gives the
 term of a slot, and `eval_eq` holds of every fill; `eval_grid_sum` evaluates a part shared by
 every slot once. `calls` counts what `eval` takes: `eq` evaluations, prefix runs, carry automata
-and products, branch by branch on the same conditions.
+and their cells, table reads and products, branch by branch on the same conditions.
 
 Instances, each through `eval_eq`: a placed wiring block's runs (`placed_items`, `runsTerm_eval`:
 today's statement as a term); one call-block family's port copies, today's records (`fam_before`)
@@ -157,14 +165,73 @@ def powOk (lr a da n : Nat) : Bool :=
 def diagOk (lz lt a b s n : Nat) : Bool :=
   decide (a * s ≤ b) && decide (a + n ≤ 2 ^ lz) && decide (lz ≤ lt)
 
-/-- A progression's value: the first form whose condition holds, else `progSum`. -/
-def evalProg (r ρ : List F) (a da b db n : Nat) : F :=
+/-- The exponent of two in `s` (zero for zero). -/
+def twoAdic : Nat → Nat
+  | 0 => 0
+  | s + 1 => if (s + 1) % 2 = 0 then twoAdic ((s + 1) / 2) + 1 else 0
+decreasing_by omega
+
+/-- The longest side a band reads from a table: a table of `K` coordinates against `K` has
+`2^K · (2^K + 1)` entries (4,160 at six). -/
+def bandMax : Nat := 6
+
+/-- `Σ_{y < m} eq(z, y) · eq(tl, (y + d) mod 2^|z|)`: a diagonal prefix sum of `z` against the low
+coordinates `tl` of the other side. A receiver tabulates it once per point for every `d < 2^|z|`
+and `m ≤ 2^|z|`: `WiringC`'s run table is this table of the six bit coordinates of the constraint
+index against the six of the position, and its two diagonal tables are those of the six record
+coordinates against the 64- and 32-bit unit coordinates. -/
+def diagPre (z tl : List F) (d m : Nat) : F :=
+  sumTo (fun y => mul (eqVec z y) (eqVec tl ((y + d) % 2 ^ z.length))) m
+
+/-- How many of `n` positions from `b` lie in the group of `2^K` of `b`. -/
+def bandFirst (K b n : Nat) : Nat := min n (2 ^ K - b % 2 ^ K)
+
+/-- `Σ_{k < n} eq(z, a + k) · eq(t, b + k)` for `a + n ≤ 2^|z|` (`WiringC.band`): the positions
+meet at most two groups of `2^|z|`; per group the difference of two diagonal prefix sums at the
+offset `d = (b - a) mod 2^|z|` times one `eq` of `t`'s high coordinates. -/
+def bandSum (z t : List F) (a b n : Nat) : F :=
+  let P := 2 ^ z.length
+  let tl := t.take z.length
+  let th := t.drop z.length
+  let d := (b % P + P - a) % P
+  let n1 := bandFirst z.length b n
+  add (mul (eqVec th (b / P)) (sub (diagPre z tl d (a + n1)) (diagPre z tl d a)))
+    (if n1 < n then mul (eqVec th (b / P + 1)) (sub (diagPre z tl d (a + n)) (diagPre z tl d (a + n1)))
+     else zero)
+
+/-- The condition of `bandSum`: the side `z` short enough to tabulate and the range inside its
+cube. -/
+def bandOk (lz a n : Nat) : Bool := decide (lz ≤ bandMax) && decide (a + n ≤ 2 ^ lz)
+
+/-- Whether the carry automaton of a stride `s` (`s + 2` cells a bit) is worth running over `n`
+  items: not when `s` passes both 256 and `n / 4` (`WiringC.strideSum`'s rule). -/
+def autoOk (s n : Nat) : Bool := !(decide (256 < s) && decide (n / 4 < s))
+
+/-- A progression's value with no factor of two left to split: the first form whose condition
+holds, else `progSum`. -/
+def evalOdd (r ρ : List F) (a da b db n : Nat) : F :=
   if n = 0 then zero
   else if db = 0 ∧ powOk r.length a da n then powSum r ρ a (Nat.log2 da) b n
   else if da = 0 ∧ powOk ρ.length b db n then powSum ρ r b (Nat.log2 db) a n
-  else if da = 1 ∧ diagOk r.length ρ.length a b db n then diagSum r ρ a b db n
-  else if db = 1 ∧ diagOk ρ.length r.length b a da n then diagSum ρ r b a da n
+  else if da = 1 ∧ db = 1 ∧ bandOk r.length a n then bandSum r ρ a b n
+  else if da = 1 ∧ db = 1 ∧ bandOk ρ.length b n then bandSum ρ r b a n
+  else if da = 1 ∧ diagOk r.length ρ.length a b db n ∧ autoOk db n then diagSum r ρ a b db n
+  else if db = 1 ∧ diagOk ρ.length r.length b a da n ∧ autoOk da n then diagSum ρ r b a da n
   else progSum r ρ a da b db n
+
+/-- A progression's value. When one side steps by one and the other by `2^e · s`, `e > 0`, the
+other side's low `e` coordinates are one `eq` (its position's low bits never change) and the rest
+is a progression of stride `s` on the high ones (`WiringC.strideSum` factors the stride's low zero
+bits the same way); otherwise `evalOdd`. -/
+def evalProg (r ρ : List F) (a da b db n : Nat) : F :=
+  if n = 0 then zero
+  else if da = 1 ∧ 0 < twoAdic db then
+    mul (eqVec (ρ.take (twoAdic db)) (b % 2 ^ twoAdic db))
+      (evalOdd r (ρ.drop (twoAdic db)) a 1 (b / 2 ^ twoAdic db) (db / 2 ^ twoAdic db) n)
+  else if db = 1 ∧ 0 < twoAdic da then
+    mul (eqVec (r.take (twoAdic da)) (a % 2 ^ twoAdic da))
+      (evalOdd (r.drop (twoAdic da)) ρ (a / 2 ^ twoAdic da) (da / 2 ^ twoAdic da) b 1 n)
+  else evalOdd r ρ a da b db n
 
 /-- The condition of a grid's product form: `lo`'s items below `2^ma` and `2^mb`, or the point no
 longer than its split. -/
@@ -341,10 +408,94 @@ theorem progSum_swap (r ρ : List F) (a da b db n : Nat) :
 theorem pow_log2 {d : Nat} (h : (d == 2 ^ Nat.log2 d) = true) : d = 2 ^ Nat.log2 d := by
   simpa using h
 
-/-- **A progression's closed form is its sum.** -/
-theorem evalProg_eq (h2 : Char2 F) (r ρ : List F) (a da b db n : Nat) :
-    evalProg r ρ a da b db n = progSum r ρ a da b db n := by
-  unfold evalProg
+theorem diagPre_sub (z tl : List F) (d c m : Nat) :
+    sub (diagPre z tl d (c + m)) (diagPre z tl d c) =
+      sumTo (fun k => mul (eqVec z (c + k)) (eqVec tl ((c + k + d) % 2 ^ z.length))) m := by
+  unfold diagPre
+  rw [sumTo_add_len, sub_add_left]
+
+/-- **A band is its sum.** Who discharges `hc`: the term's condition (`bandOk`). -/
+theorem bandSum_eq (z t : List F) (a b n : Nat) (hc : a + n ≤ 2 ^ z.length) :
+    bandSum z t a b n = progSum z t a 1 b 1 n := by
+  have hP : 0 < 2 ^ z.length := Nat.two_pow_pos _
+  have hb := Nat.div_add_mod b (2 ^ z.length)
+  have hr := Nat.mod_lt b hP
+  unfold bandSum progSum bandFirst
+  simp only []
+  generalize hd : (b % 2 ^ z.length + 2 ^ z.length - a) % 2 ^ z.length = d
+  have hmod : ∀ k, (a + k + d) % 2 ^ z.length = (b % 2 ^ z.length + k) % 2 ^ z.length := by
+    intro k
+    rw [← hd, Nat.add_mod_mod,
+      show a + k + (b % 2 ^ z.length + 2 ^ z.length - a) = b % 2 ^ z.length + k + 2 ^ z.length by omega,
+      Nat.add_mod_right]
+  generalize b / 2 ^ z.length = q at hb
+  generalize b % 2 ^ z.length = r at hb hr hmod
+  subst hb
+  generalize hn1 : min n (2 ^ z.length - r) = n1
+  have hn1n : n1 ≤ n := by omega
+  obtain ⟨m, rfl⟩ : ∃ m, n = n1 + m := ⟨n - n1, by omega⟩
+  rw [sumTo_add_len, show a + (n1 + m) = a + n1 + m by omega]
+  congr 1
+  · rw [diagPre_sub, ← sumTo_mul_left]
+    apply sumTo_congr
+    intro k hk
+    have hk' : r + k < 2 ^ z.length := by omega
+    rw [show 2 ^ z.length * q + r + k * 1 = q * 2 ^ z.length + (r + k) by
+        rw [Nat.mul_comm]; omega,
+      eqVec_split_at t z.length (r + k) q (Or.inl hk'), hmod, Nat.mod_eq_of_lt hk', Nat.mul_one]
+    field_alg
+  · split
+    · next hlt =>
+      have he : n1 = 2 ^ z.length - r := by omega
+      rw [diagPre_sub, ← sumTo_mul_left]
+      apply sumTo_congr
+      intro l hl
+      have hl' : l < 2 ^ z.length := by omega
+      rw [show 2 ^ z.length * q + r + (n1 + l) * 1 = (q + 1) * 2 ^ z.length + l by
+          rw [Nat.mul_one, Nat.add_mul, Nat.one_mul, Nat.mul_comm]; omega,
+        eqVec_split_at t z.length l (q + 1) (Or.inl hl'),
+        show a + n1 + l = a + (n1 + l) by omega, hmod,
+        show r + (n1 + l) = l + 2 ^ z.length by omega, Nat.add_mod_right, Nat.mod_eq_of_lt hl',
+        Nat.mul_one]
+      field_alg
+    · next hge =>
+      rw [show m = 0 by omega]
+      rfl
+
+theorem twoAdic_dvd : ∀ s, 2 ^ twoAdic s ∣ s
+  | 0 => by simp [twoAdic]
+  | s + 1 => by
+    unfold twoAdic
+    split
+    · next h =>
+      obtain ⟨c, hc⟩ := twoAdic_dvd ((s + 1) / 2)
+      refine ⟨c, ?_⟩
+      rw [Nat.pow_succ, Nat.mul_assoc, Nat.mul_comm 2 c, ← Nat.mul_assoc, ← hc]
+      omega
+    · simp
+decreasing_by omega
+
+/-- A side's stride with a factor `2^e`: the side's low `e` coordinates are one `eq`. -/
+theorem progSum_split (r ρ : List F) (a da b db e n : Nat) (h : 2 ^ e ∣ db) :
+    progSum r ρ a da b db n =
+      mul (eqVec (ρ.take e) (b % 2 ^ e)) (progSum r (ρ.drop e) a da (b / 2 ^ e) (db / 2 ^ e) n) := by
+  unfold progSum
+  rw [← sumTo_mul_left]
+  apply sumTo_congr
+  intro k _
+  obtain ⟨c, rfl⟩ := h
+  have hidx : b + k * (2 ^ e * c) = (b / 2 ^ e + k * c) * 2 ^ e + b % 2 ^ e := by
+    have := Nat.div_add_mod b (2 ^ e)
+    rw [Nat.add_mul, Nat.mul_assoc, Nat.mul_comm c, Nat.mul_comm (b / 2 ^ e)]
+    omega
+  rw [Nat.mul_div_cancel_left c (Nat.two_pow_pos e), hidx,
+    eqVec_split_at ρ e _ _ (Or.inl (Nat.mod_lt _ (Nat.two_pow_pos e)))]
+  field_alg
+
+/-- **A progression's closed form with no factor split is its sum.** -/
+theorem evalOdd_eq (h2 : Char2 F) (r ρ : List F) (a da b db n : Nat) :
+    evalOdd r ρ a da b db n = progSum r ρ a da b db n := by
+  unfold evalOdd
   split
   · next hn => subst hn; rfl
   split
@@ -361,19 +512,46 @@ theorem evalProg_eq (h2 : Char2 F) (r ρ : List F) (a da b db n : Nat) :
     rw [powSum_eq h2 ρ r b _ a n hc, ← pow_log2 hd, hda, progSum_swap]
   split
   · next hp =>
-    obtain ⟨hda, hok⟩ := hp
+    obtain ⟨hda, hdb, hok⟩ := hp
+    simp only [bandOk, Bool.and_eq_true, decide_eq_true_eq] at hok
+    rw [bandSum_eq r ρ a b n hok.2, hda, hdb]
+  split
+  · next hp =>
+    obtain ⟨hda, hdb, hok⟩ := hp
+    simp only [bandOk, Bool.and_eq_true, decide_eq_true_eq] at hok
+    rw [bandSum_eq ρ r b a n hok.2, hda, hdb, progSum_swap]
+  split
+  · next hp =>
+    obtain ⟨hda, hok, _⟩ := hp
     simp only [diagOk, Bool.and_eq_true, decide_eq_true_eq] at hok
     obtain ⟨⟨hab, hc⟩, hzt⟩ := hok
     rw [diagSum_eq r ρ a b db n hab hc hzt, hda]
     exact sumTo_congr _ fun k _ => by rw [Nat.mul_one]
   split
   · next hp =>
-    obtain ⟨hdb, hok⟩ := hp
+    obtain ⟨hdb, hok, _⟩ := hp
     simp only [diagOk, Bool.and_eq_true, decide_eq_true_eq] at hok
     obtain ⟨⟨hab, hc⟩, hzt⟩ := hok
     rw [diagSum_eq ρ r b a da n hab hc hzt, hdb, ← progSum_swap]
     exact sumTo_congr _ fun k _ => by rw [Nat.mul_one]
   · rfl
+
+/-- **A progression's closed form is its sum.** -/
+theorem evalProg_eq (h2 : Char2 F) (r ρ : List F) (a da b db n : Nat) :
+    evalProg r ρ a da b db n = progSum r ρ a da b db n := by
+  unfold evalProg
+  split
+  · next hn => subst hn; rfl
+  split
+  · next hp =>
+    obtain ⟨hda, _⟩ := hp
+    rw [evalOdd_eq h2, hda, ← progSum_split r ρ a 1 b db _ n (twoAdic_dvd db)]
+  split
+  · next hp =>
+    obtain ⟨hdb, _⟩ := hp
+    rw [evalOdd_eq h2, hdb, ← progSum_swap, ← progSum_split ρ r b 1 a da _ n (twoAdic_dvd da),
+      progSum_swap]
+  · exact evalOdd_eq h2 r ρ a da b db n
 
 end Lemmas
 
@@ -443,38 +621,68 @@ theorem eval_grid_sum (ma mb : Nat) (lo : Term F Nat) (his : List (Term F Nat)) 
     rw [ih, right_distrib]
     simp only [eval, hok, ↓reduceIte]
 
-/-- What an evaluation takes: `eq` evaluations of a point (a product per coordinate), prefix runs
-(`eqPrefixRun`, about two products per coordinate), carry automata (`evalAffineClusterSum`, about
-200 products at the bank step's lengths by the `lv-wiring` measurement) and products outside them. -/
+/-- What an evaluation takes: `eq` evaluations of a point (a product per coordinate at a general
+point, a table read at a block's focus), prefix runs (`eqPrefixRun`, about two products per
+coordinate), carry automata (`evalAffineClusterSum`) with their cells (`(s + 2)` cells a bit for a
+stride `s`, about eight products a cell: four weights per cell and class), reads of diagonal
+prefix tables (`diagPre`, two per group of a band; the tables are built once per point, at most
+4,160 products each, and a bank step's weight reads four) and products outside them. -/
 structure Calls where
   eqs : Nat := 0
   prefixes : Nat := 0
   automata : Nat := 0
+  cells : Nat := 0
+  lookups : Nat := 0
   muls : Nat := 0
   deriving DecidableEq, Repr
 
 instance : Add Calls := ⟨fun x y => ⟨x.eqs + y.eqs, x.prefixes + y.prefixes, x.automata + y.automata,
-  x.muls + y.muls⟩⟩
+  x.cells + y.cells, x.lookups + y.lookups, x.muls + y.muls⟩⟩
 
-/-- `evalProg`'s calls, branch by branch (the same conditions on the lengths). -/
+/-- `bandSum`'s calls for `z` of `lz` coordinates and `t` of `lt`: per group, two table reads, and
+when `t` has coordinates past `z`'s, one `eq` of them and one product. -/
+def bandCalls (lz lt b n : Nat) : Calls :=
+  let g := if bandFirst lz b n < n then 2 else 1
+  { lookups := 2 * g, eqs := if lt ≤ lz then 0 else g, muls := if lt ≤ lz then 0 else g }
+
+/-- `diagSum`'s calls: one automaton from zero, else two, over `lz` bits with `s + 2` cells. -/
+def diagCalls (lz a s : Nat) : Calls :=
+  let k := if a = 0 then 1 else 2
+  { automata := k, cells := k * (s + 2) * lz }
+
+/-- `evalOdd`'s calls, branch by branch (the same conditions on the lengths). -/
+def oddCalls (lr lρ a da b db n : Nat) : Calls :=
+  if n = 0 then {}
+  else if db = 0 ∧ powOk lr a da n then { eqs := 2, prefixes := 2, muls := 2 }
+  else if da = 0 ∧ powOk lρ b db n then { eqs := 2, prefixes := 2, muls := 2 }
+  else if da = 1 ∧ db = 1 ∧ bandOk lr a n then bandCalls lr lρ b n
+  else if da = 1 ∧ db = 1 ∧ bandOk lρ b n then bandCalls lρ lr a n
+  else if da = 1 ∧ diagOk lr lρ a b db n ∧ autoOk db n then diagCalls lr a db
+  else if db = 1 ∧ diagOk lρ lr b a da n ∧ autoOk da n then diagCalls lρ b da
+  else { eqs := 2 * n, muls := n }
+
+/-- `evalProg`'s calls. -/
 def progCalls (lr lρ a da b db n : Nat) : Calls :=
   if n = 0 then {}
-  else if db = 0 ∧ powOk lr a da n then ⟨2, 2, 0, 2⟩
-  else if da = 0 ∧ powOk lρ b db n then ⟨2, 2, 0, 2⟩
-  else if da = 1 ∧ diagOk lr lρ a b db n then ⟨0, 0, if a = 0 then 1 else 2, 0⟩
-  else if db = 1 ∧ diagOk lρ lr b a da n then ⟨0, 0, if b = 0 then 1 else 2, 0⟩
-  else ⟨2 * n, 0, 0, n⟩
+  else if da = 1 ∧ 0 < twoAdic db then
+    { eqs := 1, muls := 1 } +
+      oddCalls lr (lρ - twoAdic db) a 1 (b / 2 ^ twoAdic db) (db / 2 ^ twoAdic db) n
+  else if db = 1 ∧ 0 < twoAdic da then
+    { eqs := 1, muls := 1 } +
+      oddCalls (lr - twoAdic da) lρ (a / 2 ^ twoAdic da) (da / 2 ^ twoAdic da) b 1 n
+  else oddCalls lr lρ a da b db n
 
 /-- `eval`'s calls at points of lengths `lr` and `lρ`. -/
 def calls (lr lρ : Nat) : Term F Nat → Calls
   | .prog a da b db n => progCalls lr lρ a da b db n
-  | .scale _ s => calls lr lρ s + ⟨0, 0, 0, 1⟩
+  | .scale _ s => calls lr lρ s + { muls := 1 }
   | .union s t => calls lr lρ s + calls lr lρ t
   | .grid ma mb hi lo =>
     if gridOk lr lρ ma mb lo then calls (lr - ma) (lρ - mb) hi + calls (min lr ma) (min lρ mb) lo +
-      ⟨0, 0, 0, 1⟩
-    else ⟨2 * (unroll (F := F) (.grid ma mb hi lo)).length, 0, 0,
-      2 * (unroll (F := F) (.grid ma mb hi lo)).length⟩
+      { muls := 1 }
+    else
+      let k := (unroll (F := F) (.grid ma mb hi lo)).length
+      { eqs := 2 * k, muls := 2 * k }
 
 end Split
 
@@ -878,15 +1086,26 @@ def arx2Ports : List (Nat × Nat) :=
 def arx2Fam : Fam := ⟨32, 64, 6, 6, arx2Ports, 2 ^ 20, 5⟩
 
 /- Today's records, one at a time (`runsTerm`, at points of 30 and 31 coordinates): 704 copies, two
-sides each, an `eq` pair and a bit factor per side. -/
+sides each, an `eq` pair and a bit factor per side, the bit factor a band of the run table (two
+reads; a carry automaton of 18 cells before bands). -/
 #guard calls (F := Dsig.BinField.BinExt320) 30 31 (runsTerm 6 (2 ^ 15) 6 0 arx2Fam.runs) ==
-  { eqs := 2816, automata := 1408, muls := 2816 }
+  { eqs := 2816, lookups := 2816, muls := 2816 }
 
-/- The proposed layout (`famAfter`): 14 automata over five instance or port coordinates, 12 range
-sums (two prefix runs each) for the broadcast ports, 72 `eq`s. Every grid and progression takes
-its closed form. -/
+/- The proposed layout (`famAfter`): 12 range sums (two prefix runs each) for the broadcast ports;
+the slot side's two diagonals, the stride-1 port and the eight stride-8 ports (split at three
+bits) are bands; one automaton (five bits, five cells a bit) for the stride-3 port. Before bands
+and the split it took 14 automata over 246 cells. -/
 #guard calls (F := Dsig.BinField.BinExt320) 30 31 (famAfter arx2Fam 3 5 5 25) ==
-  { eqs := 72, prefixes := 24, automata := 14, muls := 75 }
+  { eqs := 99, prefixes := 24, automata := 1, cells := 25, lookups := 44, muls := 102 }
+
+/- One group of 64 records of today's word copies read as stretches (`WiringC.grp`'s reading):
+two stretches of 22 records whose positions step by one word on both sides, four sides, under one
+`eq` of the group. Each side is a band of the unit diagonal (two reads, one `eq` of the high unit
+coordinates, one product) times a band of the run table (two reads), as `WiringC.sideAt`. -/
+#guard calls (F := Dsig.BinField.BinExt320) 30 31
+    (.grid 12 31 (Term.point 5 0) (Term.unions ([(0, 1000), (0, 70000), (22, 1022), (22, 70022)].map
+      fun (ok, x) => .grid 6 6 (.prog ok 1 x 1 22) (.prog 0 1 0 1 64)))) ==
+  { eqs := 8, lookups := 20, muls := 12 }
 
 end Family
 
@@ -1232,14 +1451,15 @@ def piecesBlock : Block :=
 
 /- Each code at its own exponent (`Nat.log2`): two groups, one per piece, so two instance sums and
 one `eq` of the low bits per code. Split at one exponent (4) for the whole block: the piece of 16
-is one group and the two codes of the piece of 2 stay their own sums. Unsplit (exponent 0): one
-instance sum per code, as `Block.weightAt` takes today. -/
+is one group and the two codes of the piece of 2 stay their own sums, each with its stride's
+factor of two split off (`progSum_split`). Unsplit (exponent 0): one instance sum per code, each
+with its stride split, so an automaton of stride one. -/
 #guard calls (F := Dsig.BinField.BinExt320) 7 20 (blockTerm piecesBlock Nat.log2 fun _ => one) ==
-  { eqs := 36, automata := 2, muls := 38 }
+  { eqs := 36, automata := 2, cells := 42, muls := 38 }
 #guard calls (F := Dsig.BinField.BinExt320) 7 20 (blockTerm piecesBlock (fun _ => 4) fun _ => one) ==
-  { eqs := 32, automata := 3, muls := 35 }
+  { eqs := 34, automata := 3, cells := 63, muls := 37 }
 #guard calls (F := Dsig.BinField.BinExt320) 7 20 (blockTerm piecesBlock (fun _ => 0) fun _ => one) ==
-  { eqs := 36, automata := 18, muls := 54 }
+  { eqs := 54, automata := 18, cells := 378, muls := 72 }
 
 end UniformBlock
 
@@ -1250,4 +1470,6 @@ end Dsig.Verifier.StructSum
   Dsig.Verifier.StructSum.runsTerm_eval Dsig.Verifier.StructSum.fam_before
   Dsig.Verifier.StructSum.fam_after Dsig.Verifier.StructSum.blockTerm_eval
   Dsig.Verifier.StructSum.blockTerm_weightAt Dsig.Verifier.StructSum.groupTerm_eval
-  Dsig.Verifier.StructSum.strideSum_pow
+  Dsig.Verifier.StructSum.strideSum_pow Dsig.Verifier.StructSum.bandSum_eq
+  Dsig.Verifier.StructSum.progSum_split Dsig.Verifier.StructSum.twoAdic_dvd
+  Dsig.Verifier.StructSum.evalOdd_eq Dsig.Verifier.StructSum.evalProg_eq
