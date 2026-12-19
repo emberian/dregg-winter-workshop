@@ -7,11 +7,13 @@
 //! received values and challenges of the proof are written into their slots before the rows are
 //! installed; a row naming its destination then defines that cell. What a table on which these
 //! rows hold says about the flat proof is `Dsig.Verifier.LeafSound` (`wordKey_leaf` for the
-//! word-rows-only key).
+//! word-rows-only key). The wiring's rows (`leaf-rows wiring`) record `WiringCDefer.receiveD`: block
+//! 0's check reads its weight from a slot (`WiringCDeferRows.wiringD_leaf`), the carried value.
 //!
 //! The leaf's carry is written by `Dsig.Sheetpan.Carry.template` over `[leafrows, leafconst]`
 //! (`CycleVerified.carry_claim`: statement word `carryAt + 5i + j` is word `j` of carry slot `i`'s
-//! source): the recorded point's coordinates from their challenge slots, the value from its slot,
+//! source): the recorded point's coordinates from their challenge slots or constant bits, the
+//! value from its slot (the deferred weight the rows read, so the carry is the receiver's own),
 //! the third selector one and the tree selectors the bits of the deferred map's index
 //! (`SlotLeaf.selects_slot`), the mix and the unused coordinates zero. The leaf registers
 //! `Leaf.template` at line width 0 (`CycleVerified.base_verified`), so nothing else writes them.
