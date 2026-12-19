@@ -2,6 +2,7 @@ import Dsig.Verifier.FlatCEnd
 import Dsig.Verifier.WordRowsCEnd
 import Dsig.Verifier.ArxCEnd
 import Dsig.Verifier.ClaimBatchCEnd
+import Dsig.Verifier.IntMulCEnd
 
 /-! # The flat sequence's run clauses from the receivers' own End theorems
 
@@ -12,9 +13,7 @@ kind, from the receiver's own trust hypothesis at the run's arena:
 * `run_of_wordRows` (kind `0`): `WordRowsCEnd.OpsSound`;
 * `run_of_arx` (kind `2`): `ArxCEnd.OpsSound`;
 * `run_of_wiring` (kind `3`): `WiringCEnd.OpsSound` at the run's `a`, `b`;
-* `run_of_intMul` (kind `1`): the multiplier has no End module yet, so this takes the conclusion
-  an `IntMulCEnd.accepts` would give (the model's run accepts and Rust's scratch list reads as
-  the model's) as its hypothesis `hacc`;
+* `run_of_intMul` (kind `1`): `IntMulCEnd.OpsSound`;
 * `batch_of_claimBatch`: `Call.batch` from `ClaimBatchCEnd.OpsSound` at the batch's arena.
 
 Each also takes what the flat glue itself supplies: that the evaluation's record of the run is
@@ -55,22 +54,19 @@ theorem run_of_wordRows (k kind a b : UInt64) (hk : kind = 0) (cxk : UInt64) (Ak
   · simp only [runOf, eq_true hk, ↓reduceIte]
     exact hS.trans ((map_val_eq _ _ _ h2 h3).trans (congrArg WordRowsCDyn.St.s W).symm)
 
-/-- **A multiplier run meets its clause** when the model's run accepts and Rust's scratch list
-reads as the model's (`hacc`: what `IntMulCEnd.accepts` is to give, from the multiplier's own
-`OpsSound`). -/
-theorem run_of_intMul (k kind a b : UInt64) (hk : kind = 1) (Ak : WiringCEnd.Arena F)
-    (hacc : (IntMulC.receive (H := IntMulCSound.Model (E.im k.toNat)) (⟨[], 0, true⟩ : IntMulCSound.St F)).ok = true ∧
-      Ak.scr.map Ak.val =
-        (IntMulC.receive (H := IntMulCSound.Model (E.im k.toNat)) (⟨[], 0, true⟩ : IntMulCSound.St F)).s)
+/-- **A multiplier run meets its clause** when its receiver's kernels meet theirs. -/
+theorem run_of_intMul (k kind a b : UInt64) (hk : kind = 1) (cxk : UInt64) (Ak : WiringCEnd.Arena F)
+    (hs : IntMulCEnd.OpsSound cxk (E.im k.toNat) Ak) (hok : Ak.ok = true)
     (hS : A.runS k.toNat = Ak.scr.map Ak.val) (hC : A.runCh k.toNat = (runOf E k kind a b).ch) :
     Call.run E A k kind a b := by
   have h0 : ¬kind = 0 := by rw [hk]; decide
+  obtain ⟨g1, g2⟩ := IntMulCEnd.accepts cxk (E.im k.toNat) Ak hs hok
   have W := FlatFS.intMul_st (E.im k.toNat) E.lim (⟨⟨[], 0, true⟩, []⟩ : Sh (IntMulCSound.St F) F)
   refine ⟨?_, ?_, hC⟩
   · simp only [runOf, h0, eq_true hk, ↓reduceIte]
-    exact (congrArg IntMulCSound.St.ok W).trans hacc.1
+    exact (congrArg IntMulCSound.St.ok W).trans g1
   · simp only [runOf, h0, eq_true hk, ↓reduceIte]
-    exact hS.trans (hacc.2.trans (congrArg IntMulCSound.St.s W).symm)
+    exact hS.trans (g2.trans (congrArg IntMulCSound.St.s W).symm)
 
 /-- **A hash-prover run meets its clause** when its receiver's kernels meet theirs. -/
 theorem run_of_arx (k kind a b : UInt64) (hk : kind = 2) (cxk : UInt64) (Ak : WiringCEnd.Arena F)

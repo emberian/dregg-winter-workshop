@@ -21,8 +21,8 @@ evaluation holds at its end:
   that commutes with every operation carries `verify`.
 * `Call.run`: run `k`'s receiver accepted at the model and handed on the model's scratch list and
   challenges. It is the receiver's own End theorem at run `k`'s arena (`WordRowsCEnd.accepts`,
-  `ArxCEnd.accepts`, `WiringCEnd.accepts`; the multiplier's is not written yet) together with the
-  arena's record of its draws.
+  `IntMulCEnd.accepts`, `ArxCEnd.accepts`, `WiringCEnd.accepts`: `Dsig.Verifier.FlatCEndRuns`)
+  together with the arena's record of its draws.
 * `Call.claim`: the claim Rust appended is the last run's output `j` at its point (the glue's
   `fl_claim`, which assembles the point from the run's draws and the selector's bits).
 * `Call.batch`: the claim batch on the claims so far accepted at the model and Rust's reduced
