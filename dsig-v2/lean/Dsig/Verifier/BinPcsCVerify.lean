@@ -420,6 +420,136 @@ variable [Permutation] (ms : MerkleSuite) (r : Row) (pf : Proof) (claims : List 
 
 local notation "W" => V (descriptorWords ms r ++ Xw) pf claims
 
+variable (Xw) in
+/-- The compiled verifier after its checks before the query phase (`verifyBoundC`'s and
+`verifyBoundWC`'s common part): the twiddle table, the drawn indices sorted and without repeats,
+the query phase. -/
+def tailC (c0 w0 rh : UInt64) (t : Tok) : Tok :=
+  let tb := Ops.lenW (H := W) t
+  let t := twTable (H := W) t
+  let t := msortGo (H := W) (w0 + 1) (queries W) t
+  let qb := Ops.lenW (H := W) t
+  let t := dedupGo (H := W) t (qb - queries W) 0 (queries W) t
+  queryStages (H := W) c0 tb qb (Ops.lenW (H := W) t - qb) rh t
+
+theorem verifyBoundC_eq (rh : UInt64) (tk : Tok) :
+    verifyBoundC (H := W) rh tk = if wordsOk W && room (H := W) tk && claimsOk W && shapeOk W then
+      tailC ms r pf claims Xw (Ops.len (H := W) tk) (Ops.lenW (H := W) tk) rh (algebra (H := W) tk) else refuse (H := W) tk := rfl
+
+/-- **The compiled verifier's part after the checks before the query phase decides as
+`queryPhase`.** At the model instance over any `Permutation`, on a row with `rowOk`, a suite of a
+wire width, a proof `decodeProof` returns with the row's final length, and the token the checks
+before the query phase leave (`BinPcsCAlgebra.algebra_model`: the coins `c` pushed after the
+token's scratch list, the grinding word and the drawn indices after its word list, any verdict
+`ok1`): `tailC` keeps `ok1` exactly when `queryPhase` accepts at those coins. -/
+theorem tail_model (hr : rowOk r = true) (hdb : ms.db ∈ digestWidths) (bytes : Bytes)
+    (hdec : decodeProof ms.db bytes = some pf) (root : Bytes) (tk : Tok) (hl : tk.s.length < 2 ^ 29)
+    (hw : tk.ws.length < 2 ^ 29) (hds : tk.ds.length < 2 ^ 29) (rh : UInt64) (hrh : rh.toNat < tk.ds.length)
+    (hroot : tk.ds.getD rh.toNat [] = root) (c : Coins) (hcrs : c.rs.length = r.bitVars - 6)
+    (hql : c.qIdx.length = r.queries) (hqlt : ∀ q ∈ c.qIdx, q < 2 ^ (d0 r - r.folds.headD 0))
+    (hfinal : pf.final.length = 2 ^ r.finalVars + 1) (tr' : Transcript) (last' : UInt64) (sx : List E)
+    (wsx : List UInt64) (hsxl : sx.length < 2 ^ 26) (hwxl : wsx.length = 4160) (ok1 : Bool) :
+    (tailC ms r pf claims Xw (UInt64.ofNat tk.s.length) (UInt64.ofNat tk.ws.length) rh
+      { tr := tr', s := tk.s ++ c.eta :: c.alpha :: BinPcsCCoins.pairsFlat c.rs ++ sx,
+        ws := tk.ws ++ (c.powWord :: c.qIdx).map UInt64.ofNat ++ wsx, last := last', ok := ok1, ds := tk.ds }).ok =
+      (ok1 && (queryPhase ms r root pf (c.rs.take (totalFolds r)) pf.final c.qIdx).isOk) := by
+  have hr' := RowOk.of hr
+  have hfit := BinPcsCFits.decodeProof_fits ms.db bytes pf hdec
+  unfold tailC
+  simp only []
+  have hrq := hr'.q
+  have hqq : r.queries * r.queries ≤ 2 ^ 48 :=
+    Nat.le_trans (Nat.mul_le_mul (Nat.le_of_lt hrq) (Nat.le_of_lt hrq)) (by decide)
+  have hcrs' : c.rs.length = r.bitVars - 6 := hcrs
+  have htf : totalFolds r ≤ r.bitVars - 6 := by
+    show r.bitVars - 6 - r.finalVars ≤ _; omega
+  obtain ⟨hLl, -⟩ := twBases_facts r
+  have hrwl := BinPcsCTwiddle.rowWords_length (d0 r) (twBases (d0 r) (wordVars r + 1)).toList
+  rw [hLl] at hrwl
+  have hd0e : Spine.BinPcsVerify.d0 r = r.bitVars - 6 + r.logInvRate := rfl
+  have hwve : Spine.BinPcsVerify.wordVars r = r.bitVars - 6 := rfl
+  have hrwb : (wordVars r + 1) * (d0 r + 1) ≤ 65 * 64 :=
+    Nat.mul_le_mul (by have := hr'.bv70; omega) (by have := hr'.d0; omega)
+  -- the twiddle table
+  generalize hP : tk.ws ++ List.map UInt64.ofNat (c.powWord :: c.qIdx) ++ wsx = P at *
+  have hPl : P.length = tk.ws.length + 1 + r.queries + 4160 := by rw [← hP]; simp [hql, hwxl]; omega
+  rw [BinPcsCTwiddle.twTable_model (Xw := Xw) ms r hr pf claims _ (by show P.length < _; omega)]
+  generalize hR : rowWords (Spine.BinPcsVerify.d0 r) (twBases (Spine.BinPcsVerify.d0 r) (Spine.BinPcsVerify.wordVars r + 1)).toList = R at hrwl
+  generalize hT2 : ({ tr := tr', s := tk.s ++ c.eta :: c.alpha :: BinPcsCCoins.pairsFlat c.rs ++ sx, ws := P ++ R, last := last', ok := ok1, ds := tk.ds } : Tok) = T2
+  have hT2ws : T2.ws = P ++ R := by rw [← hT2]
+  have hT2s : T2.s = tk.s ++ c.eta :: c.alpha :: BinPcsCCoins.pairsFlat c.rs ++ sx := by rw [← hT2]
+  have hT2ok : T2.ok = ok1 := by rw [← hT2]
+  have hT2ds : T2.ds = tk.ds := by rw [← hT2]
+  have htb : ({ tr := tr', s := tk.s ++ c.eta :: c.alpha :: BinPcsCCoins.pairsFlat c.rs ++ sx, ws := P, last := last', ok := ok1, ds := tk.ds } : Tok).ws.length = P.length := rfl
+  rw [m_lenW _ _ _ ({ tr := tr', s := tk.s ++ c.eta :: c.alpha :: BinPcsCCoins.pairsFlat c.rs ++ sx, ws := P, last := last', ok := ok1, ds := tk.ds } : Tok), htb]
+  -- the drawn indices sorted, without repeats
+  have hw0 : UInt64.ofNat tk.ws.length + 1 = UInt64.ofNat (tk.ws.length + 1) := BinPcsCClimb.ofNat_p1 _
+  have hqW : queries W = UInt64.ofNat r.queries := by
+    apply UInt64.toNat_inj.1; rw [queries_model (Xw := Xw) ms r pf claims hr', toNat_small (by omega)]
+  rw [hw0, hqW]
+  obtain ⟨mid, hms, hmidl, hdd⟩ := BinPcsCQuerySort.sortQ_model (descriptorWords ms r ++ Xw) pf claims T2
+    (tk.ws ++ [UInt64.ofNat c.powWord]) (c.qIdx.map UInt64.ofNat) (wsx ++ R)
+    (by rw [hT2ws, ← hP]; simp) (by rw [hT2ws]; simp only [List.length_append, List.length_map, hql]; omega)
+  simp only [List.length_append, List.length_singleton, List.length_map, hql] at hms hdd hmidl
+  rw [hms]
+  have hlw3 : Ops.lenW (H := W) ({ T2 with ws := T2.ws ++ mid } : Tok) = UInt64.ofNat (T2.ws.length + mid.length) := by
+    rw [m_lenW, List.length_append]
+  rw [hlw3, hdd]
+  have hsq : BinPcsCQuerySort.sortedQ (c.qIdx.map UInt64.ofNat) = dedupSorted (c.qIdx.mergeSort (· ≤ ·)) := by
+    unfold BinPcsCQuerySort.sortedQ
+    congr 2
+    rw [List.map_map]
+    conv => rhs; rw [← List.map_id c.qIdx]
+    apply List.map_congr_left
+    intro q hq
+    have := hqlt q hq
+    have := hr'.d0
+    have : 2 ^ (d0 r - r.folds.headD 0) ≤ 2 ^ 64 := Nat.pow_le_pow_right (by decide) (by omega)
+    simp only [Function.comp, id]; rw [toNat_small (by omega)]
+  rw [hsq]
+  generalize hsqd : dedupSorted (c.qIdx.mergeSort (· ≤ ·)) = sq
+  have hsql : sq.length ≤ r.queries := by rw [← hsqd, ← hql]; exact length_sorted_queries _
+  have hlw4 : Ops.lenW (H := W) ({ T2 with ws := T2.ws ++ mid ++ sq.map UInt64.ofNat } : Tok) -
+      UInt64.ofNat (T2.ws.length + mid.length) = UInt64.ofNat sq.length := by
+    rw [m_lenW, show (T2.ws ++ mid ++ sq.map UInt64.ofNat).length = (T2.ws.length + mid.length) + sq.length by
+      simp [Nat.add_assoc], BinPcsCClimb.sub_ofNat (Nat.le_add_right _ _) (by simp [hT2ws]; omega),
+      Nat.add_sub_cancel_left]
+  rw [hlw4]
+  -- the query phase
+  have hq := queryStages_model (Xw := Xw) ms r pf claims hr' hfit hdb root (c.rs.take (totalFolds r))
+    (by simp [hcrs']; omega) c.qIdx (by omega) hqlt P (by omega)
+    (finalCheck_model (Xw := Xw) ms r pf claims hr' hfinal P (by omega)) tk.s.length
+    (by have := hr'.bv70; omega) { T2 with ws := T2.ws ++ mid ++ sq.map UInt64.ofNat } (mid ++ sq.map UInt64.ofNat)
+    (by show T2.ws ++ mid ++ _ = _; rw [hT2ws, hR]; simp)
+    (fun rr hrr => by
+      obtain ⟨a1, a2⟩ := BinPcsCAlgebra.coin_at tk.s sx c.eta c.alpha c.rs rr (by omega)
+      have hg : (c.rs.take (totalFolds r)).toArray.getD rr (zero, zero) = c.rs.getD rr (zero, zero) := by
+        rw [BinPcsCTwiddle.array_getD_toList, List.getD_eq_getElem?_getD, List.getD_eq_getElem?_getD,
+          List.getElem?_take, if_pos hrr]
+      show _ < T2.s.length ∧ T2.s.getD _ zero = _ ∧ T2.s.getD _ zero = _
+      rw [hT2s, hg]
+      refine ⟨by simp [BinPcsCCoins.pairsFlat_length, hcrs']; omega, a1, ?_⟩
+      rw [show tk.s.length + 3 + 2 * rr = tk.s.length + 2 + 2 * rr + 1 by omega, a2])
+    (T2.ws.length + mid.length)
+    (by
+      rw [hsqd]
+      intro i hi
+      show (T2.ws ++ mid ++ _).getD _ 0 = _
+      have hA := BinPcsCClimb.getD_append_at (T2.ws ++ mid) (sq.map UInt64.ofNat) [] 0 i (by simpa using hi)
+      simp only [List.append_nil, List.length_append] at hA
+      rw [hA, BinPcsCStages.getD_at _ _ _ (by simpa using hi), BinPcsCStages.getD_at _ _ _ hi, List.getElem_map])
+    (by rw [hsqd]; show _ ≤ (T2.ws ++ mid ++ _).length; simp only [List.length_append, List.length_map]; omega)
+    rh (by show rh.toNat < T2.ds.length; rw [hT2ds]; exact hrh) (by show T2.ds.getD _ _ = _; rw [hT2ds]; exact hroot)
+    (by show T2.s.length < _; rw [hT2s]; simp [BinPcsCCoins.pairsFlat_length, hcrs']; have := hr'.bv70; omega)
+    (by
+      show (T2.ws ++ mid ++ _).length + T2.ds.length < _
+      simp only [List.length_append, List.length_map, hT2ws, hT2ds, hPl]
+      omega)
+  rw [hsqd] at hq
+  rw [hq]
+  show (T2.ok && _) = _
+  rw [hT2ok]
+
 /-- **The compiled verifier decides as `BinPcsVerify.verifyBound`.** At the model instance over
 any `Permutation`, for every Merkle suite of a wire width, every row with `rowOk` (every row a
 descriptor names), every claim list a machine holds, every proof `decodeProof` returns
@@ -434,10 +564,8 @@ theorem verifyBoundC_model (hr : rowOk r = true) (hdb : ms.db ∈ digestWidths) 
     (root : Bytes) (tk : Tok) (hl : tk.s.length < 2 ^ 29) (hw : tk.ws.length < 2 ^ 29) (hds : tk.ds.length < 2 ^ 29)
     (rh : UInt64) (hrh : rh.toNat < tk.ds.length) (hroot : tk.ds.getD rh.toNat [] = root) :
     (verifyBoundC (H := W) rh tk).ok = (tk.ok && (verifyBound ms r root claims pf tk.tr).isOk) := by
-  have hr' := RowOk.of hr
-  have hfit := BinPcsCFits.decodeProof_fits ms.db bytes pf hdec
-  unfold verifyBoundC
-  rw [BinPcsCCoins.wordsOk_model (Xw := Xw) pf claims ms r hr, BinPcsCAlgebra.room_true (Xw := Xw) ms r pf claims tk (by omega) (by omega),
+  rw [verifyBoundC_eq, BinPcsCCoins.wordsOk_model (Xw := Xw) pf claims ms r hr,
+    BinPcsCAlgebra.room_true (Xw := Xw) ms r pf claims tk (by omega) (by omega),
     BinPcsCChecks.claimsOk_model (Xw := Xw) ms r hr pf claims hcs.1 hcs.2,
     BinPcsCFits.shapeOk_model_of_decode (Xw := Xw) ms r hr claims ms.db bytes pf hdec hcs.1]
   cases hcb : claimsBad r claims
@@ -455,103 +583,8 @@ theorem verifyBoundC_model (hr : rowOk r = true) (hdb : ms.db ∈ digestWidths) 
         rw [BinPcsCCoins.coinsBound_eq (pf := pf)]; exact BinPcsCCoins.sampleQueries_length _ _ _
       have hqlt : ∀ q ∈ (coinsBound ms r pf tk.tr).qIdx, q < 2 ^ (d0 r - r.folds.headD 0) := by
         rw [BinPcsCCoins.coinsBound_eq (pf := pf)]; exact sampleQueries_lt _ _ _
-      rw [he, m_len, m_lenW]
-      generalize coinsBound ms r pf tk.tr = c at hcrs hql hqlt he ⊢
-      generalize hok1 : (tk.ok && decide (colsOk claims pf = true ∧ sumcheckOk r claims pf c = true ∧
-        (r.powBits = 0 → pf.nonce = 0) ∧ c.powWord % 2 ^ r.powBits = 0 ∧ pf.canopies = [])) = ok1
-      have hrq := hr'.q
-      have hqq : r.queries * r.queries ≤ 2 ^ 48 :=
-        Nat.le_trans (Nat.mul_le_mul (Nat.le_of_lt hrq) (Nat.le_of_lt hrq)) (by decide)
-      have hcrs' : c.rs.length = r.bitVars - 6 := hcrs
-      have htf : totalFolds r ≤ r.bitVars - 6 := by
-        show r.bitVars - 6 - r.finalVars ≤ _; omega
-      obtain ⟨hLl, -⟩ := twBases_facts r
-      have hrwl := BinPcsCTwiddle.rowWords_length (d0 r) (twBases (d0 r) (wordVars r + 1)).toList
-      rw [hLl] at hrwl
-      have hd0e : Spine.BinPcsVerify.d0 r = r.bitVars - 6 + r.logInvRate := rfl
-      have hwve : Spine.BinPcsVerify.wordVars r = r.bitVars - 6 := rfl
-      have hrwb : (wordVars r + 1) * (d0 r + 1) ≤ 65 * 64 :=
-        Nat.mul_le_mul (by have := hr'.bv70; omega) (by have := hr'.d0; omega)
-      -- the twiddle table
-      generalize hP : tk.ws ++ List.map UInt64.ofNat (c.powWord :: c.qIdx) ++ wsx = P at *
-      have hPl : P.length = tk.ws.length + 1 + r.queries + 4160 := by rw [← hP]; simp [hql, hwxl]; omega
-      rw [BinPcsCTwiddle.twTable_model (Xw := Xw) ms r hr pf claims _ (by show P.length < _; omega)]
-      generalize hR : rowWords (Spine.BinPcsVerify.d0 r) (twBases (Spine.BinPcsVerify.d0 r) (Spine.BinPcsVerify.wordVars r + 1)).toList = R at hrwl
-      generalize hT2 : ({ tr := tr', s := tk.s ++ c.eta :: c.alpha :: BinPcsCCoins.pairsFlat c.rs ++ sx, ws := P ++ R, last := last', ok := ok1, ds := tk.ds } : Tok) = T2
-      have hT2ws : T2.ws = P ++ R := by rw [← hT2]
-      have hT2s : T2.s = tk.s ++ c.eta :: c.alpha :: BinPcsCCoins.pairsFlat c.rs ++ sx := by rw [← hT2]
-      have hT2ok : T2.ok = ok1 := by rw [← hT2]
-      have hT2ds : T2.ds = tk.ds := by rw [← hT2]
-      have htb : ({ tr := tr', s := tk.s ++ c.eta :: c.alpha :: BinPcsCCoins.pairsFlat c.rs ++ sx, ws := P, last := last', ok := ok1, ds := tk.ds } : Tok).ws.length = P.length := rfl
-      rw [htb]
-      -- the drawn indices sorted, without repeats
-      have hw0 : Ops.lenW (H := W) tk + 1 = UInt64.ofNat (tk.ws.length + 1) := by
-        rw [m_lenW, BinPcsCClimb.ofNat_p1]
-      have hqW : queries W = UInt64.ofNat r.queries := by
-        apply UInt64.toNat_inj.1; rw [queries_model (Xw := Xw) ms r pf claims hr', toNat_small (by omega)]
-      rw [hw0, hqW]
-      obtain ⟨mid, hms, hmidl, hdd⟩ := BinPcsCQuerySort.sortQ_model (descriptorWords ms r ++ Xw) pf claims T2
-        (tk.ws ++ [UInt64.ofNat c.powWord]) (c.qIdx.map UInt64.ofNat) (wsx ++ R)
-        (by rw [hT2ws, ← hP]; simp) (by rw [hT2ws]; simp only [List.length_append, List.length_map, hql]; omega)
-      simp only [List.length_append, List.length_singleton, List.length_map, hql] at hms hdd hmidl
-      rw [hms]
-      have hlw3 : Ops.lenW (H := W) ({ T2 with ws := T2.ws ++ mid } : Tok) = UInt64.ofNat (T2.ws.length + mid.length) := by
-        rw [m_lenW, List.length_append]
-      rw [hlw3, hdd]
-      have hsq : BinPcsCQuerySort.sortedQ (c.qIdx.map UInt64.ofNat) = dedupSorted (c.qIdx.mergeSort (· ≤ ·)) := by
-        unfold BinPcsCQuerySort.sortedQ
-        congr 2
-        rw [List.map_map]
-        conv => rhs; rw [← List.map_id c.qIdx]
-        apply List.map_congr_left
-        intro q hq
-        have := hqlt q hq
-        have := hr'.d0
-        have : 2 ^ (d0 r - r.folds.headD 0) ≤ 2 ^ 64 := Nat.pow_le_pow_right (by decide) (by omega)
-        simp only [Function.comp, id]; rw [toNat_small (by omega)]
-      rw [hsq]
-      generalize hsqd : dedupSorted (c.qIdx.mergeSort (· ≤ ·)) = sq
-      have hsql : sq.length ≤ r.queries := by rw [← hsqd, ← hql]; exact length_sorted_queries _
-      have hlw4 : Ops.lenW (H := W) ({ T2 with ws := T2.ws ++ mid ++ sq.map UInt64.ofNat } : Tok) -
-          UInt64.ofNat (T2.ws.length + mid.length) = UInt64.ofNat sq.length := by
-        rw [m_lenW, show (T2.ws ++ mid ++ sq.map UInt64.ofNat).length = (T2.ws.length + mid.length) + sq.length by
-          simp [Nat.add_assoc], BinPcsCClimb.sub_ofNat (Nat.le_add_right _ _) (by simp [hT2ws]; omega),
-          Nat.add_sub_cancel_left]
-      rw [hlw4]
-      -- the query phase
-      have hq := queryStages_model (Xw := Xw) ms r pf claims hr' hfit hdb root (c.rs.take (totalFolds r))
-        (by simp [hcrs']; omega) c.qIdx (by omega) hqlt P (by omega)
-        (finalCheck_model (Xw := Xw) ms r pf claims hr' hfinal P (by omega)) tk.s.length
-        (by have := hr'.bv70; omega) { T2 with ws := T2.ws ++ mid ++ sq.map UInt64.ofNat } (mid ++ sq.map UInt64.ofNat)
-        (by show T2.ws ++ mid ++ _ = _; rw [hT2ws, hR]; simp)
-        (fun rr hrr => by
-          obtain ⟨a1, a2⟩ := BinPcsCAlgebra.coin_at tk.s sx c.eta c.alpha c.rs rr (by omega)
-          have hg : (c.rs.take (totalFolds r)).toArray.getD rr (zero, zero) = c.rs.getD rr (zero, zero) := by
-            rw [BinPcsCTwiddle.array_getD_toList, List.getD_eq_getElem?_getD, List.getD_eq_getElem?_getD,
-              List.getElem?_take, if_pos hrr]
-          show _ < T2.s.length ∧ T2.s.getD _ zero = _ ∧ T2.s.getD _ zero = _
-          rw [hT2s, hg]
-          refine ⟨by simp [BinPcsCCoins.pairsFlat_length, hcrs']; omega, a1, ?_⟩
-          rw [show tk.s.length + 3 + 2 * rr = tk.s.length + 2 + 2 * rr + 1 by omega, a2])
-        (T2.ws.length + mid.length)
-        (by
-          rw [hsqd]
-          intro i hi
-          show (T2.ws ++ mid ++ _).getD _ 0 = _
-          have hA := BinPcsCClimb.getD_append_at (T2.ws ++ mid) (sq.map UInt64.ofNat) [] 0 i (by simpa using hi)
-          simp only [List.append_nil, List.length_append] at hA
-          rw [hA, BinPcsCStages.getD_at _ _ _ (by simpa using hi), BinPcsCStages.getD_at _ _ _ hi, List.getElem_map])
-        (by rw [hsqd]; show _ ≤ (T2.ws ++ mid ++ _).length; simp only [List.length_append, List.length_map]; omega)
-        rh (by show rh.toNat < T2.ds.length; rw [hT2ds]; exact hrh) (by show T2.ds.getD _ _ = _; rw [hT2ds]; exact hroot)
-        (by show T2.s.length < _; rw [hT2s]; simp [BinPcsCCoins.pairsFlat_length, hcrs']; have := hr'.bv70; omega)
-        (by
-          show (T2.ws ++ mid ++ _).length + T2.ds.length < _
-          simp only [List.length_append, List.length_map, hT2ws, hT2ds, hPl]
-          omega)
-      rw [hsqd] at hq
-      rw [hq]
-      show (T2.ok && _) = _
-      rw [hT2ok, ← hok1, Bool.and_assoc]
+      rw [he, m_len, m_lenW, tail_model ms r pf claims hr hdb bytes hdec root tk hl hw hds rh hrh hroot _ hcrs hql hqlt
+        hfinal tr' last' sx wsx hsxl hwxl, Bool.and_assoc]
     · simp only [Bool.not_false, Bool.not_true, Bool.and_false, Bool.false_eq_true, ↓reduceIte, BinPcsCClimb.m_refuse]
       simp [verifyBound, hcb, hsb, Except.isOk, Except.toBool]
   · simp only [Bool.not_true, Bool.and_false, Bool.false_and, Bool.false_eq_true, ↓reduceIte, BinPcsCClimb.m_refuse]
@@ -561,6 +594,6 @@ end entry
 
 #assert_std_axioms queryPhase_eq mem_sorted_queries length_sorted_queries
   map_range_getD pext4_eq fold0_eq d0_eq wv1_eq nStages_eq queryStages_model sampleQueries_lt
-  isOk_iff_unit verifyBound_isOk verifyBoundC_model
+  isOk_iff_unit verifyBound_isOk verifyBoundC_eq tail_model verifyBoundC_model
 
 end Dsig.Verifier.BinPcsCVerify

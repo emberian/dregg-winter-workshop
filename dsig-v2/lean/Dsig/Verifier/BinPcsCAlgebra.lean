@@ -74,33 +74,22 @@ omit [Permutation] in
 theorem totalFolds_eq : totalFolds r = r.bitVars - 6 - r.finalVars := rfl
 
 include ms in
-/-- **The compiled sum-check's last check is `sumcheckOk`.** On a row with `rowOk`, claims and a
-proof the code takes (`claimsBad`, `shapeBad` false), and a token whose scratch list holds after
-`pre` the coins `c` (`eta`, `alpha`, a pair per round, as `BinPcsC.coinsBound` pushes them), the
-compiled `sumcheckC` conjoins `sumcheckOk r claims pf c` with `ok`, only appends to the two
-scratch lists, and leaves the transcript. -/
-theorem sumcheckC_model (hr : rowOk r = true) (hcl : claimsBad r claims = false) (hsh : shapeBad r claims pf = false)
-    (c : Coins) (hcrs : c.rs.length = r.bitVars - 6) (pre : List E) (tk : Tok)
-    (hs : tk.s = pre ++ c.eta :: c.alpha :: pairsFlat c.rs) (hl : tk.s.length < 2 ^ 29 + 2 ^ 20)
-    (hw : tk.ws.length < 2 ^ 29 + 2 ^ 25) :
-    ∃ sx wsx, sx.length < 2 ^ 26 ∧ wsx.length = 4160 ∧ sumcheckC (H := W) (UInt64.ofNat pre.length) tk =
-      { tk with s := tk.s ++ sx, ws := tk.ws ++ wsx, ok := tk.ok && sumcheckOk r claims pf c } := by
+/-- The statement's numbers and the coins `eta`, `alpha` as the sum-check reads them. -/
+theorem sumcheck_nums (hr : rowOk r = true) (c : Coins) (pre : List E) (tk : Tok)
+    (hs : tk.s = pre ++ c.eta :: c.alpha :: pairsFlat c.rs) (hl : tk.s.length < 2 ^ 29 + 2 ^ 20) :
+    BinPcsC.wordVars W = UInt64.ofNat (r.bitVars - 6) ∧
+    BinPcsC.totalFolds W = UInt64.ofNat (r.bitVars - 6 - r.finalVars) ∧
+    finalVars W = UInt64.ofNat r.finalVars ∧ Ops.claim W 0 0 = UInt64.ofNat claims.length ∧
+    Ops.get (H := W) tk (UInt64.ofNat pre.length) = c.eta ∧
+    Ops.get (H := W) tk (UInt64.ofNat pre.length + 1) = c.alpha ∧
+    UInt64.ofNat pre.length + 2 = UInt64.ofNat (pre.length + 2) ∧
+    UInt64.ofNat (pre.length + 2) + 2 * UInt64.ofNat (r.bitVars - 6 - r.finalVars) =
+      UInt64.ofNat (pre.length + 2 + 2 * (r.bitVars - 6 - r.finalVars)) ∧
+    UInt64.ofNat (r.bitVars - 6) - UInt64.ofNat (r.bitVars - 6 - r.finalVars) = UInt64.ofNat r.finalVars := by
   have hr' := RowOk.of hr
   have hbv := hr'.bv70
   have hfv := hr'.fv
-  have hfv16 := hr'.fv16
-  -- the claims and the proof's lengths
-  simp only [claimsBad, Bool.or_eq_false_iff, decide_eq_false_iff_not, List.any_eq_false, bne_iff_ne, ne_eq,
-    Decidable.not_not] at hcl
-  obtain ⟨⟨_, hK⟩, hclb⟩ := hcl
-  have hK : claims.length ≤ 1024 := by omega
-  have hcl6 : ∀ cl ∈ claims, cl.1.length = 6 + (r.bitVars - 6) := fun cl h => by rw [hclb cl h]; have := hr'.bv6; omega
-  have hfin : pf.final.length = 2 ^ r.finalVars + 1 := by
-    simp only [shapeBad, Bool.or_eq_false_iff, bne_eq_false_iff_eq] at hsh
-    exact hsh.1.2
-  have hsl : tk.s.length = pre.length + 2 + 2 * (r.bitVars - 6) := by
-    rw [hs]; simp [pairsFlat_length, hcrs]; omega
-  -- the statement's numbers
+  have hpl : pre.length + 2 ≤ tk.s.length := by rw [hs]; simp
   have hwvU : BinPcsC.wordVars W = UInt64.ofNat (r.bitVars - 6) := by
     rw [← wordVars_model (Xw := Xw) ms r pf claims hr', UInt64.ofNat_toNat]
   have htfU : BinPcsC.totalFolds W = UInt64.ofNat (r.bitVars - 6 - r.finalVars) := by
@@ -123,6 +112,48 @@ theorem sumcheckC_model (hr : rowOk r = true) (hcl : claimsBad r claims = false)
     rw [UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.2 (by rw [toNat_small (by omega), toNat_small (by omega)]; omega)),
       toNat_small (by omega), toNat_small (by omega), toNat_small (by omega)]
     omega
+  exact ⟨hwvU, htfU, hfvU, hKU, heta, halpha, hc2, hrb, hnt⟩
+
+include ms in
+/-- **The compiled sum-check's parts.** On a row with `rowOk`, claims and a proof the code takes
+(`claimsBad`, `shapeBad` false), and a token whose scratch list holds after `pre` the coins `c`
+(`eta`, `alpha`, a pair per round, as `BinPcsC.coinsBound` pushes them): the combined lanes are
+pushed (`tk2`) and `sigGo` reads `sigmaOf` from them; `claimLoop` from any claim `x` is the
+model's `claimGo` from `x`; `finalEvalC` (`tk3`) pushes `P_low~(r_tail)` last; `wEvalC` (`tk4`)
+pushes `W~(r')` last; and `tk4` only appends to the token's two scratch lists. `sumcheckC_model`
+and the word claim's `sumcheckWC` are both assembled from these. -/
+theorem sumcheck_parts (hr : rowOk r = true) (hcl : claimsBad r claims = false) (hsh : shapeBad r claims pf = false)
+    (c : Coins) (hcrs : c.rs.length = r.bitVars - 6) (pre : List E) (tk : Tok)
+    (hs : tk.s = pre ++ c.eta :: c.alpha :: pairsFlat c.rs) (hl : tk.s.length < 2 ^ 29 + 2 ^ 20)
+    (hw : tk.ws.length < 2 ^ 29 + 2 ^ 25) :
+    ∃ (tk2 tk3 tk4 : Tok) (sx : List E) (wsx : List UInt64),
+      pushComb (H := W) c.eta (UInt64.ofNat claims.length) 0 64 tk = tk2 ∧
+      sigGo (H := W) tk2 (UInt64.ofNat tk.s.length) c.alpha 0 320 = sigmaOf pf claims.length c.eta c.alpha ∧
+      (∀ x : E, claimLoop (H := W) tk2 (UInt64.ofNat (pre.length + 2))
+          (UInt64.ofNat (r.bitVars - 6 - r.finalVars)) 0 (UInt64.ofNat (r.bitVars - 6)) x =
+        claimGo pf (r.bitVars - 6 - r.finalVars) 0 x c.rs) ∧
+      finalEvalC (H := W) (UInt64.ofNat (pre.length + 2 + 2 * (r.bitVars - 6 - r.finalVars))) (UInt64.ofNat r.finalVars)
+        (UInt64.ofNat r.finalVars) tk2 = tk3 ∧
+      Ops.get (H := W) tk3 (Ops.len (H := W) tk3 - 1) =
+        finalEvalOf r.finalVars pf.final ((c.rs.map Prod.fst).drop (totalFolds r)) ∧
+      wEvalC (H := W) c.eta c.alpha (UInt64.ofNat (pre.length + 2)) (UInt64.ofNat (r.bitVars - 6)) tk3 = tk4 ∧
+      Ops.get (H := W) tk4 (Ops.len (H := W) tk4 - 1) = wEvalOf claims c.eta c.alpha (c.rs.map Prod.fst) ∧
+      tk4 = { tk with s := tk.s ++ sx, ws := tk.ws ++ wsx } ∧ sx.length < 2 ^ 26 ∧ wsx.length = 4160 := by
+  have hr' := RowOk.of hr
+  have hbv := hr'.bv70
+  have hfv := hr'.fv
+  have hfv16 := hr'.fv16
+  -- the claims and the proof's lengths
+  simp only [claimsBad, Bool.or_eq_false_iff, decide_eq_false_iff_not, List.any_eq_false, bne_iff_ne, ne_eq,
+    Decidable.not_not] at hcl
+  obtain ⟨⟨_, hK⟩, hclb⟩ := hcl
+  have hK : claims.length ≤ 1024 := by omega
+  have hcl6 : ∀ cl ∈ claims, cl.1.length = 6 + (r.bitVars - 6) := fun cl h => by rw [hclb cl h]; have := hr'.bv6; omega
+  have hfin : pf.final.length = 2 ^ r.finalVars + 1 := by
+    simp only [shapeBad, Bool.or_eq_false_iff, bne_eq_false_iff_eq] at hsh
+    exact hsh.1.2
+  have hsl : tk.s.length = pre.length + 2 + 2 * (r.bitVars - 6) := by
+    rw [hs]; simp [pairsFlat_length, hcrs]; omega
   -- the combined lanes
   have hpc := pushComb_model (descriptorWords ms r ++ Xw) pf claims c.eta claims.length (by omega) 0 64 (by omega) tk
   rw [show (UInt64.ofNat 0 : UInt64) = 0 from rfl, show (UInt64.ofNat 64 : UInt64) = 64 from rfl] at hpc
@@ -149,10 +180,6 @@ theorem sumcheckC_model (hr : rowOk r = true) (hcl : claimsBad r claims = false)
         List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_range' hu]
       simp only [Option.map_some, Option.getD_some, Nat.zero_add, Nat.one_mul]
     rw [hcl]
-  have hloop := claimLoop_model (descriptorWords ms r ++ Xw) pf claims tk2 (pre.length + 2) (r.bitVars - 6 - r.finalVars)
-    (by omega) (r.bitVars - 6) 0 (sigGo (H := W) tk2 (UInt64.ofNat tk.s.length) c.alpha (UInt64.ofNat 0) (UInt64.ofNat 320))
-    (by omega)
-  rw [hsig'] at hloop
   have hrs : ((List.range' 0 (r.bitVars - 6)).map fun j =>
       (tk2.s.getD (pre.length + 2 + 2 * j) zero, tk2.s.getD (pre.length + 2 + 2 * j + 1) zero)) = c.rs := by
     conv => rhs; rw [← Dsig.Verifier.BinPcsCCoins.map_range_getD c.rs (zero, zero)]
@@ -162,7 +189,6 @@ theorem sumcheckC_model (hr : rowOk r = true) (hcl : claimsBad r claims = false)
     rw [List.mem_range] at hj
     obtain ⟨a1, a2⟩ := coin_at pre comb c.eta c.alpha c.rs j (by omega)
     rw [hs2, a1, a2]
-  rw [hrs] at hloop
   -- `P_low~(r_tail)`
   obtain ⟨mf, hmfl, hfe⟩ := finalEvalC_model (descriptorWords ms r ++ Xw) pf claims r.finalVars hfv16 (by omega)
     (pre.length + 2 + 2 * (r.bitVars - 6 - r.finalVars)) r.finalVars
@@ -218,34 +244,52 @@ theorem sumcheckC_model (hr : rowOk r = true) (hcl : claimsBad r claims = false)
     omega
   have hf3 : tk3.tr = tk.tr ∧ tk3.ws = tk.ws ∧ tk3.last = tk.last ∧ tk3.ok = tk.ok ∧ tk3.ds = tk.ds := by
     rw [← htk3, ← htk2]; exact ⟨rfl, rfl, rfl, rfl, rfl⟩
-  have hfin : (claimLoop (H := W) tk2 (UInt64.ofNat (pre.length + 2)) (UInt64.ofNat (r.bitVars - 6 - r.finalVars)) 0
-      (UInt64.ofNat (r.bitVars - 6)) (sigGo (H := W) tk2 (UInt64.ofNat tk.s.length) c.alpha 0 320) : E) =
-      claimGo pf (r.bitVars - 6 - r.finalVars) 0 (sigmaOf pf claims.length c.eta c.alpha) c.rs := hloop
-  have hs3' : tk3.s = tk.s ++ (comb ++ mf ++ [FE]) := by
-    rw [← htk3, ← htk2]; show tk.s ++ comb ++ mf ++ [FE] = _; simp only [List.append_assoc]
-  refine ⟨comb ++ mf ++ [FE] ++ mw ++ [WV], wsx, ?_, hwxl, ?_⟩
+  refine ⟨tk2, tk3, _, comb ++ mf ++ [FE] ++ mw ++ [WV], wsx, hpc, hsig', fun x => ?_, hfe, hfe', hwe,
+    hwe' _ rfl, ?_, ?_, hwxl⟩
+  · have hloop := claimLoop_model (descriptorWords ms r ++ Xw) pf claims tk2 (pre.length + 2) (r.bitVars - 6 - r.finalVars)
+      (by omega) (r.bitVars - 6) 0 x (by omega)
+    rw [hrs] at hloop
+    exact hloop
+  · rw [← htk3, ← htk2]
+    simp only [List.append_assoc]
   · simp only [List.length_append, List.length_singleton, hcombl]
     have hX : 30000 * claims.length ≤ 30000 * 1024 := Nat.mul_le_mul_left _ hK
     generalize 30000 * claims.length = X at hmwl hX
     generalize 2 ^ r.finalVars * (r.finalVars + 2) = Y at hmfl hp16
     omega
+
+include ms in
+/-- **The compiled sum-check's last check is `sumcheckOk`.** On a row with `rowOk`, claims and a
+proof the code takes (`claimsBad`, `shapeBad` false), and a token whose scratch list holds after
+`pre` the coins `c` (`eta`, `alpha`, a pair per round, as `BinPcsC.coinsBound` pushes them), the
+compiled `sumcheckC` conjoins `sumcheckOk r claims pf c` with `ok`, only appends to the two
+scratch lists, and leaves the transcript. -/
+theorem sumcheckC_model (hr : rowOk r = true) (hcl : claimsBad r claims = false) (hsh : shapeBad r claims pf = false)
+    (c : Coins) (hcrs : c.rs.length = r.bitVars - 6) (pre : List E) (tk : Tok)
+    (hs : tk.s = pre ++ c.eta :: c.alpha :: pairsFlat c.rs) (hl : tk.s.length < 2 ^ 29 + 2 ^ 20)
+    (hw : tk.ws.length < 2 ^ 29 + 2 ^ 25) :
+    ∃ sx wsx, sx.length < 2 ^ 26 ∧ wsx.length = 4160 ∧ sumcheckC (H := W) (UInt64.ofNat pre.length) tk =
+      { tk with s := tk.s ++ sx, ws := tk.ws ++ wsx, ok := tk.ok && sumcheckOk r claims pf c } := by
+  obtain ⟨tk2, tk3, tk4, sx, wsx, h1, hsig, hloop, h3, hfe, h4, hwe, h4e, hsxl, hwxl⟩ :=
+    sumcheck_parts (Xw := Xw) ms r pf claims hr hcl hsh c hcrs pre tk hs hl hw
+  obtain ⟨hwvU, htfU, hfvU, hKU, heta, halpha, hc2, hrb, hnt⟩ := sumcheck_nums (Xw := Xw) ms r pf claims hr c pre tk hs hl
+  refine ⟨sx, wsx, hsxl, hwxl, ?_⟩
   unfold sumcheckC
   dsimp only
-  rw [heta, halpha, hwvU, htfU, hfvU, hKU, hc2, hrb, hnt, hpc, m_len (descriptorWords ms r ++ Xw) pf claims tk]
-  rw [hfe, hfe', hwe, hwe' _ rfl, m_assertZero]
-  obtain ⟨e1, e2, e3, e4, e5⟩ := hf3
-  simp only [Tok.mk.injEq, e1, e2, e3, e4, e5, hs3', List.append_assoc, true_and, and_true]
-  congr 1
-  have hz : (Ops.add (H := W) (claimLoop (H := W) tk2 (UInt64.ofNat (pre.length + 2))
+  rw [heta, halpha, hwvU, htfU, hfvU, hKU, hc2, hrb, hnt, h1, m_len (descriptorWords ms r ++ Xw) pf claims tk]
+  rw [h3, h4, m_assertZero]
+  have hz : Ops.add (H := W) (claimLoop (H := W) tk2 (UInt64.ofNat (pre.length + 2))
       (UInt64.ofNat (r.bitVars - 6 - r.finalVars)) 0 (UInt64.ofNat (r.bitVars - 6))
-      (sigGo (H := W) tk2 (UInt64.ofNat tk.s.length) c.alpha 0 320)) (Ops.mul FE WV) : E) =
-      add (claimGo pf (r.bitVars - 6 - r.finalVars) 0 (sigmaOf pf claims.length c.eta c.alpha) c.rs) (mul FE WV) := by
-    show add _ (mul FE WV) = _
-    rw [hfin]
-  rw [hz, decide_add_eq_zero]
+      (sigGo (H := W) tk2 (UInt64.ofNat tk.s.length) c.alpha 0 320))
+      (Ops.mul (Ops.get (H := W) tk3 (Ops.len (H := W) tk3 - 1)) (Ops.get (H := W) tk4 (Ops.len (H := W) tk4 - 1))) =
+      add (claimGo pf (r.bitVars - 6 - r.finalVars) 0 (sigmaOf pf claims.length c.eta c.alpha) c.rs)
+        (mul (finalEvalOf r.finalVars pf.final ((c.rs.map Prod.fst).drop (totalFolds r)))
+          (wEvalOf claims c.eta c.alpha (c.rs.map Prod.fst))) := by
+    rw [hsig, hloop, hfe, hwe]; rfl
+  rw [hz, decide_add_eq_zero, h4e]
   unfold sumcheckOk
   dsimp only
-  rw [hFE, hWV, totalFolds_eq]
+  rw [totalFolds_eq]
 
 /-- `room` holds on lists shorter than `2^30`. -/
 theorem room_true (tk : Tok) (hl : tk.s.length < 2 ^ 30) (hw : tk.ws.length < 2 ^ 30) : room (H := W) tk = true := by
