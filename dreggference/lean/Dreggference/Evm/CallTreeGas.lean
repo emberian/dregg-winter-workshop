@@ -49,7 +49,7 @@ theorem wsteps_wr {w : Key → Bool} {k : Key} {v : Val} {es : List Acc} :
 
 theorem wsteps_frame {w w' : Key → Bool} {evs : List Acc} {keep : Bool} {es : List Acc}
     (h : Acc.wsteps w (.frame evs keep :: es) = some w') :
-    ∃ wc, Acc.wsteps w evs = some wc ∧ Acc.wsteps (if keep then fun x => w x || wc x else w) es = some w' := by
+    ∃ wc, Acc.wsteps w evs = some wc ∧ Acc.wsteps (if keep then wc else w) es = some w' := by
   simp only [Acc.wsteps, Acc.wstep] at h
   cases h1 : Acc.wsteps w evs with
   | none => simp [h1] at h
@@ -242,12 +242,17 @@ theorem gaugeOf_cur_of_view {ctx : CallContext} {e : Frame.State} {k : U256} {c 
   exact U256.toNat_inj _ _ h.symm
 
 theorem resWarm_keep {cp : Substate} {r : Frame.Result} {wc : Key → Bool}
+    (hmono : ∀ x, warmOf cp x = true → wc x = true)
     (hu : r.failed = false → ∃ u, resSub r = some u ∧ warmOf u = wc) :
-    resWarm cp r = if !r.failed then fun x => warmOf cp x || wc x else warmOf cp := by
+    resWarm cp r = if !r.failed then wc else warmOf cp := by
   cases hf : r.failed with
   | false =>
     obtain ⟨u, hu, hwu⟩ := hu hf
     simp only [resWarm, hu, hwu, Bool.not_false, ite_true]
+    funext x
+    cases hx : warmOf cp x
+    · rfl
+    · rw [hmono x hx]; rfl
   | true =>
     have : resSub r = none := by cases r <;> first | rfl | cases hf
     simp only [resWarm, this, Bool.not_true, Bool.false_eq_true, ite_false]
@@ -602,6 +607,8 @@ theorem Tree.acc_gas (hc : ¬ Collision) {subOk : Frame → Prop} {sub : Frame �
       obtain ⟨wc, hw1, hw2⟩ := wsteps_frame hwcs
       have hcwst : child.checkpoint.world.state = e.world.state := congrArg World.state hcw'
       rw [← hcwst] at hs1
+      have hw1m := hw1
+      rw [wsteps_xferAcc] at hw1m
       rw [← hsub] at hw1
       obtain ⟨x, hx, hgx, hwld⟩ := hch child (wd.caller i) (wd.callee i) g1 wc hkind (hctx rfl).1 hsubOk hxok hs1 hw1
       obtain ⟨⟨r, rfl⟩, hafter⟩ := hres _ hx
@@ -643,7 +650,7 @@ theorem Tree.acc_gas (hc : ¬ Collision) {subOk : Frame → Prop} {sub : Frame �
             ((callMeter env.ctx.block.rules env op (args.map (·.eval env)) (msize.eval env) i G).getD G) (strip s')) =
             some w' := by
           show Acc.wsteps (warmOf s'.substate) _ = some w'
-          rw [hww, resWarm_keep (fun hf => (hwld r rfl hf).2), hsub]
+          rw [hww, resWarm_keep (by rw [hsub]; exact Acc.wsteps_mono _ _ _ hw1m) (fun hf => (hwld r rfl hf).2), hsub]
           exact hw2
         obtain ⟨hm, ho, hce, hf, hv⟩ := ih _ _ g w' hmt hk hview hwarm (hr _ hx s' hrc)
         refine ⟨⟨hcw, hf1, hcg, hcr, fun x' hx' s h => ?_⟩,

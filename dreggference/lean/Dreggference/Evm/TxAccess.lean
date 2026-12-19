@@ -394,14 +394,15 @@ theorem Acc.net_first {evs : List Acc} {reads writes : List (Key × Val)} {k : K
 Jaune prices an access by whether its key is in the transaction's accessed sets (EIP-2929). A
 `touch` records that word: the key was warm (`was`) or cold, and is warm after. `Acc.wsteps` replays
 the warmth on a view of the accessed sets (`Key → Bool`): a touch must see `was` and warms its key;
-a kept frame's warmth joins its caller's (Jaune's `Substate.absorb` takes the union), a discarded
-frame's is dropped (Jaune's `resume` keeps the caller's saved sets); reads and writes leave it. -/
+a kept frame leaves the warmth its own replay ends with, which contains its caller's
+(`Acc.wsteps_mono`), so it is the union Jaune's `Substate.absorb` takes; a discarded frame's is
+dropped (Jaune's `resume` keeps the caller's saved sets); reads and writes leave it. -/
 
 mutual
 /-- Replay one access on a warm view: a touch must see its `was` and warms its key. -/
 def Acc.wstep : (Key → Bool) → Acc → Option (Key → Bool)
   | w, .touch k was => if w k = was then some (fun x => decide (x = k) || w x) else none
-  | w, .frame evs keep => (Acc.wsteps w evs).map fun w' => if keep then (fun x => w x || w' x) else w
+  | w, .frame evs keep => (Acc.wsteps w evs).map fun w' => if keep then w' else w
   | w, .rd _ _ => some w
   | w, .wr _ _ => some w
 def Acc.wsteps : (Key → Bool) → List Acc → Option (Key → Bool)
@@ -418,6 +419,34 @@ theorem Acc.wsteps_append : ∀ (w : Key → Bool) (as bs : List Acc),
     | none => rfl
     | some w' => exact Acc.wsteps_append w' as bs
 
+mutual
+/-- A replay only warms: every key warm before one access is warm after it. -/
+theorem Acc.wstep_mono : ∀ (w w' : Key → Bool) (e : Acc), Acc.wstep w e = some w' → ∀ x, w x = true → w' x = true
+  | w, w', .touch k b, h, x, hx => by
+    simp only [Acc.wstep] at h
+    split at h
+    · cases h; simp [hx]
+    · cases h
+  | w, w', .frame evs keep, h, x, hx => by
+    simp only [Acc.wstep] at h
+    obtain ⟨w1, h1, he⟩ := Option.map_eq_some_iff.mp h
+    subst he
+    cases keep
+    · simpa using hx
+    · simpa using Acc.wsteps_mono w w1 evs h1 x hx
+  | w, w', .rd _ _, h, x, hx => by simp only [Acc.wstep, Option.some.injEq] at h; subst h; exact hx
+  | w, w', .wr _ _, h, x, hx => by simp only [Acc.wstep, Option.some.injEq] at h; subst h; exact hx
+/-- A replay only warms: every key warm before the accesses is warm after them. -/
+theorem Acc.wsteps_mono : ∀ (w w' : Key → Bool) (es : List Acc), Acc.wsteps w es = some w' →
+    ∀ x, w x = true → w' x = true
+  | w, w', [], h, x, hx => by simp only [Acc.wsteps, Option.some.injEq] at h; subst h; exact hx
+  | w, w', e :: es, h, x, hx => by
+    simp only [Acc.wsteps] at h
+    obtain ⟨w1, h1, h2⟩ := Option.bind_eq_some_iff.mp h
+    exact Acc.wsteps_mono w1 w' es h2 x (Acc.wstep_mono w w1 e h1 x hx)
+end
+
 #assert_std_axioms Acc.step_iff Acc.steps_iff Acc.net_iff Acc.net_first Acc.ReadsFirst.append Acc.wsteps_append
+  Acc.wsteps_mono
 
 end Dreggference.Evm.BlockLog
