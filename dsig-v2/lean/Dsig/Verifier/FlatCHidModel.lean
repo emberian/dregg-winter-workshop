@@ -28,11 +28,15 @@ proves as a word claim.
 * `verify_hid_spec`: the two together: acceptance and the fold's word claim give the clear run's
   acceptance, except on that event of `λ`.
 
-What the model does not carry: the products. A hiding receiver's `mul` of two carried values is,
-in the Rust, the proof's padded product wire; here it is the product (a `mul` takes no token). The
-product checks' verdicts and queries are in `ok` and `qs`, and `SealCModel.check_binds` is what
-says each wire is the product of its factors except at one value of `e`; that the factors the
-check reads are the receiver's is the glue's (`dsig-slab` `hidden::Recorder::factor`). -/
+* `se_check`, `products_bind`: each run's product check, evaluated under the bank, is its run at
+  `SealCModel`; so with acceptance and every query zero, each run's padded product wire is the
+  product of its factors, or that run's `e` is the one value `SealCModel.check_binds` names.
+
+What the model does not carry: the products inside the receivers. A hiding receiver's `mul` of two
+carried values is, in the Rust, the proof's padded product wire; here it is the product (a `mul`
+takes no token). `products_bind` is what says each wire is the product of its factors except at
+one value of `e`; that the factors the check reads are the receiver's own is the glue's
+(`dsig-slab` `hidden::Recorder::factor`). -/
 
 namespace Dsig.Verifier.FlatCHidModel
 
@@ -700,6 +704,151 @@ theorem verify_hid_spec (hw : FlatC.wordsOk (HTk E) = true) (h2 : E.w 0 = 2)
 
 end final
 
+/-! ## The product checks bind the products -/
+
+section products
+
+variable (E : HFlatEnv F) (b : Nat → F)
+
+/-- Run `k`'s product check under the bank: `SealCModel`'s environment on its words, with the
+factors' values under the bank and the bank itself. -/
+noncomputable def sealEnvAt (k : Nat) (base sends prods : UInt64) : SealCModel.Env F :=
+  ⟨sealWords base sends prods, (E.se k).msg, (E.se k).e, fun j i => ((E.se k).fac j i).eval b, b, fun _ => zero⟩
+
+/-- The product check's state under the bank. -/
+noncomputable def toSe (t : Sh (HSt F) F) : SealCModel.St F := ⟨t.st.s.map (BH.eval b), t.st.ok && qsOk b t.st.qs⟩
+
+section check
+
+variable (k : Nat) (base sends prods : UInt64)
+
+
+theorem se_get (t : Sh (HSt F) F) (i : UInt64) :
+    BH.eval b (SealC.Ops.get (H := (SeB (sealWords base sends prods) (E.se k).msg (E.se k).e (E.se k).fac [] E.lim)) t i) = SealC.Ops.get (H := (SealCModel.Model (sealEnvAt E b k base sends prods))) (toSe b t) i := eval_getH b _ _
+
+theorem se_assert (t : Sh (HSt F) F) (h : BH F) :
+    toSe b (SealC.Ops.assertZero (H := (SeB (sealWords base sends prods) (E.se k).msg (E.se k).e (E.se k).fac [] E.lim)) t h) = SealC.Ops.assertZero (H := (SealCModel.Model (sealEnvAt E b k base sends prods))) (toSe b t) (h.eval b) := by
+  show toSe b (hassert t h) = _
+  unfold toSe; rw [assert_s, assert_ok]; rfl
+
+theorem se_recv (t : Sh (HSt F) F) (tag n : UInt64) :
+    toSe b (SealC.Ops.recv (H := (SeB (sealWords base sends prods) (E.se k).msg (E.se k).e (E.se k).fac [] E.lim)) t tag n) = SealC.Ops.recv (H := (SealCModel.Model (sealEnvAt E b k base sends prods))) (toSe b t) tag n := by
+  simp only [toSe, SealC.Ops.recv, List.map_append, List.map_map]
+  rfl
+
+theorem se_draw (t : Sh (HSt F) F) :
+    toSe b (SealC.Ops.draw (H := (SeB (sealWords base sends prods) (E.se k).msg (E.se k).e (E.se k).fac [] E.lim)) t) = SealC.Ops.draw (H := (SealCModel.Model (sealEnvAt E b k base sends prods))) (toSe b t) := by
+  simp only [toSe, SealC.Ops.draw, List.map_append]
+  rfl
+
+theorem se_slot (s : UInt64) : BH.eval b (SealC.Ops.slot (H := (SeB (sealWords base sends prods) (E.se k).msg (E.se k).e (E.se k).fac [] E.lim)) (T := Sh (HSt F) F) s) =
+    SealC.Ops.slot (H := (SealCModel.Model (sealEnvAt E b k base sends prods))) (T := SealCModel.Tok (sealEnvAt E b k base sends prods)) s := by
+  show add zero (b s.toNat) = b s.toNat
+  rw [zero_add]
+
+theorem se_checkFrom (o p j : UInt64) (t : Sh (HSt F) F) :
+    toSe b (SealC.checkFrom (SeB (sealWords base sends prods) (E.se k).msg (E.se k).e (E.se k).fac [] E.lim) o p j t) = SealC.checkFrom (SealCModel.Model (sealEnvAt E b k base sends prods)) o p j (toSe b t) := by
+  conv => lhs; rw [SealC.checkFrom]
+  conv => rhs; rw [SealC.checkFrom]
+  by_cases h : j < p
+  · simp only [h, ↓reduceDIte]
+    have ho : BH.eval b (SealC.opens (H := (SeB (sealWords base sends prods) (E.se k).msg (E.se k).e (E.se k).fac [] E.lim)) (T := Sh (HSt F) F) (o + 3 * j) (SealC.Ops.get t (2 * p))
+        (SealC.Ops.get t (2 * p + 1 + j)) j) =
+        SealC.opens (H := (SealCModel.Model (sealEnvAt E b k base sends prods))) (T := (SealCModel.Tok (sealEnvAt E b k base sends prods))) (o + 3 * j)
+          (SealC.Ops.get (toSe b t) (2 * p)) (SealC.Ops.get (toSe b t) (2 * p + 1 + j)) j := by
+      unfold SealC.opens
+      simp only [SealC.Ops.add, SealC.Ops.mul, SealC.Ops.factor, SealC.Ops.slot, SealC.Ops.get]
+      simp only [eval_lift2, eval_pad, eval_getH, zero_add]
+      rfl
+    have ht : BH.eval b (SealC.ties (H := (SeB (sealWords base sends prods) (E.se k).msg (E.se k).e (E.se k).fac [] E.lim)) (T := Sh (HSt F) F) (o + 3 * j) (SealC.Ops.get t (2 * p))
+          (SealC.Ops.get t (2 * p + 1 + j)) (SealC.Ops.get t j) (SealC.Ops.get t (p + j)) j) =
+        SealC.ties (H := (SealCModel.Model (sealEnvAt E b k base sends prods))) (T := (SealCModel.Tok (sealEnvAt E b k base sends prods))) (o + 3 * j)
+          (SealC.Ops.get (toSe b t) (2 * p)) (SealC.Ops.get (toSe b t) (2 * p + 1 + j))
+          (SealC.Ops.get (toSe b t) j) (SealC.Ops.get (toSe b t) (p + j)) j := by
+      unfold SealC.ties
+      simp only [SealC.Ops.add, SealC.Ops.mul, SealC.Ops.factor, SealC.Ops.slot, SealC.Ops.get]
+      simp only [eval_lift2, eval_pad, eval_getH, zero_add]
+      rfl
+    rw [se_checkFrom o p (j + 1)]
+    refine congrArg _ ((se_assert E b k base sends prods _ _).trans ?_)
+    rw [ht]
+    exact congrArg (fun z => SealC.Ops.assertZero (H := (SealCModel.Model (sealEnvAt E b k base sends prods))) z _)
+      ((se_assert E b k base sends prods _ _).trans (by rw [ho]))
+  · simp only [h, ↓reduceDIte]
+termination_by (p - j).toNat
+decreasing_by exact SealC.sub_succ_lt h
+
+/-- **The product check's hiding run, under the bank, is its run at `SealCModel`.** -/
+theorem se_check (t : Sh (HSt F) F) :
+    toSe b (SealC.check (SeB (sealWords base sends prods) (E.se k).msg (E.se k).e (E.se k).fac [] E.lim) t) = SealC.check (SealCModel.Model (sealEnvAt E b k base sends prods)) (toSe b t) := by
+  unfold SealC.check
+  show toSe b (if SealC.Ops.word (SeB (sealWords base sends prods) (E.se k).msg (E.se k).e (E.se k).fac [] E.lim) 2 == 0 then t else _) = (if SealC.Ops.word (SealCModel.Model (sealEnvAt E b k base sends prods)) 2 == 0 then _ else _)
+  by_cases h0 : (sealWords base sends prods 2 == 0) = true
+  · have h0' : (SealC.Ops.word (SeB (sealWords base sends prods) (E.se k).msg (E.se k).e (E.se k).fac [] E.lim) 2 == 0) = true := h0
+    have h0'' : (SealC.Ops.word (SealCModel.Model (sealEnvAt E b k base sends prods)) 2 == 0) = true := h0
+    simp only [h0', h0'', ↓reduceIte]
+  · have h0' : ¬(SealC.Ops.word (SeB (sealWords base sends prods) (E.se k).msg (E.se k).e (E.se k).fac [] E.lim) 2 == 0) = true := h0
+    have h0'' : ¬(SealC.Ops.word (SealCModel.Model (sealEnvAt E b k base sends prods)) 2 == 0) = true := h0
+    simp only [h0', h0'', Bool.false_eq_true, ↓reduceIte]
+    rw [se_checkFrom, se_recv E b k base sends prods, se_draw E b k base sends prods,
+      se_recv E b k base sends prods, se_recv E b k base sends prods]
+    rfl
+
+end check
+
+/-- **The product checks bind the products.** If the compiled hiding sequence accepts at its hiding
+model and every query it recorded is zero under the bank `b`, then for every run `k` and every
+product `j` of it (its record at `o`, slots from `s = base + sends + 3 j`) the padded product
+wire's value under the bank is the product of the factors' values, or that run's `e` is the one
+value `SealCModel.check_binds` names, fixed before `e` is drawn. Hypotheses: `hw`, `h2` as in
+`verify_hid_clear`; `hws` that run `k`'s slot arithmetic does not wrap (the caller's shape: the
+slots are bank slots). About the definition that runs, at its hiding model; that the factors are
+the receiver's own is the glue's (`hidden::Recorder::factor`). -/
+theorem products_bind (hw : FlatC.wordsOk (HTk E) = true) (h2 : E.w 0 = 2)
+    (hok : (FlatC.verify (T := HTk E) HFlatSt.init).ok = true)
+    (hq : qsOk b (FlatC.verify (T := HTk E) HFlatSt.init).qs = true)
+    (k : UInt64) (hk : k ∈ idx 0 (E.w 2)) :
+    let o := E.w (3 + E.w 1 + k)
+    let env := sealEnvAt E b k.toNat (E.w (o + 3)) (E.w (o + 4)) (E.w (o + 5))
+    SealCModel.WordsOk env → ∀ j < (env.w 2).toNat,
+      let s := (env.w 0).toNat + (env.w 1).toNat + 3 * j
+      let W := add (SealCModel.m env 0 j) (env.bank s)
+      let ab := mul (env.fac j 0) (env.fac j 1)
+      W = ab ∨ env.e = mul (sub (mul (env.fac j 1) (env.bank (s + 1)))
+        (add (SealCModel.m env 1 j) (env.bank (s + 2)))) (LawfulField.inv (sub W ab)) := by
+  intro o env hws j hj
+  obtain ⟨e1, e2, -⟩ := verify_hid_eq E hw h2
+  obtain ⟨-, m2, m3⟩ := hmid_spec E
+  rw [e1] at hok
+  rw [e2] at hq
+  simp only [hfinish, FlatC.Ops.align, FlatC.Ops.fold, hbatchSt] at hok hq
+  have hmo : (hmid E).ok = true ∧ qsOk b (hmid E).qs = true := by
+    by_cases hp : (hmid E).claims.all (fun c => c.1.length == (E.cbw 1).toNat) = true
+    · simp only [hp, ↓reduceIte, Bool.and_eq_true] at hok hq
+      rw [qsOk_app, Bool.and_eq_true] at hq
+      exact ⟨hok.1.1, hq.1⟩
+    · simp only [hp, Bool.false_eq_true, ↓reduceIte, Bool.false_and] at hok
+  rw [m2, List.all_eq_true] at hmo
+  obtain ⟨hall, hqs⟩ := hmo
+  have hrr : hrunRes E o k ∈ hruns E := List.mem_map.2 ⟨k, hk, rfl⟩
+  have hck := hall _ hrr
+  rw [Bool.and_eq_true] at hck
+  have hqk : qsOk b (hrunRes E o k).chk.st.qs = true := by
+    rw [m3] at hqs
+    unfold qsOk at hqs ⊢
+    rw [List.all_eq_true] at hqs ⊢
+    intro q hqm
+    exact hqs q (List.mem_flatMap.2 ⟨_, hrr, List.mem_append_right _ hqm⟩)
+  have hse := se_check E b k.toNat (E.w (o + 3)) (E.w (o + 4)) (E.w (o + 5)) (⟨HSt.init, []⟩ : Sh (HSt F) F)
+  have hok' : (SealC.check (SealCModel.Model env) (⟨[], true⟩ : SealCModel.Tok env)).ok = true := by
+    have hc : ((hrunRes E o k).chk.st.ok && qsOk b (hrunRes E o k).chk.st.qs) = true := by
+      rw [hck.2, hqk]; rfl
+    exact (congrArg SealCModel.St.ok hse).symm.trans hc
+  exact SealCModel.check_binds env hws hok' j hj
+
+end products
+
 #assert_std_axioms hrun_clear run_rel runs_rel_list verify_hid_eq verify_hid_clear foldOf_zero verify_hid_spec
+  se_check products_bind
 
 end Dsig.Verifier.FlatCHidModel
