@@ -75,7 +75,7 @@ use crate::{Device, DeviceInfo, Error, SharedKey, TransferStats, VulkanError};
 
 mod table;
 use crate::Buffer;
-use table::{LentWords, ScopeMark};
+use table::{LentExpand, LentWords, ScopeMark};
 pub use table::{ServiceBlockPlan, ServiceTable, ServiceWords, arx_run, fold_slots};
 
 type Job = Box<dyn FnOnce(&mut Server) + Send>;
@@ -1180,14 +1180,25 @@ impl ServiceWiringBlocks {
 
     /// [`WiringBlocks::place`] on the service's device.
     pub fn place(&self, blocks: Vec<ServiceBlockPlan<'_>>, tables: &[BinExt]) -> Result<Vec<PlacedBlock>, Error> {
-        let plans: Vec<(LentWords, Vec<(u32, Vec<u32>)>)> = blocks.into_iter().map(|p| (p.words.lend(), p.host)).collect();
+        let plans: Vec<(LentWords, Vec<(u32, Vec<u32>)>, Option<LentExpand>)> =
+            blocks.into_iter().map(|p| (p.words.lend(), p.host, p.expand.map(LentExpand::new))).collect();
         let (id, t) = (self.id, Lent::new(tables));
         self.client.call(false, move |s| {
-            let (words, hosts): (Vec<LentWords>, Vec<_>) = plans.into_iter().unzip();
+            let (mut words, mut hosts, mut expands) = (Vec::new(), Vec::new(), Vec::new());
+            for (w, h, e) in plans {
+                words.push(w);
+                hosts.push(h);
+                expands.push(e);
+            }
             let bufs: Vec<Option<Rc<Buffer>>> = words.iter().map(|w| w.table(s)).collect();
             // SAFETY: the lender blocks in `call` until this job has finished.
-            let plans: Vec<BlockPlan<'_>> =
-                words.iter().zip(&bufs).zip(hosts).map(|((w, b), host)| BlockPlan { words: unsafe { w.get(b.as_deref()) }, host }).collect();
+            let plans: Vec<BlockPlan<'_>> = words
+                .iter()
+                .zip(&bufs)
+                .zip(hosts)
+                .zip(&expands)
+                .map(|(((w, b), host), e)| BlockPlan { words: unsafe { w.get(b.as_deref()) }, host, expand: e.as_ref().map(|e| unsafe { e.get() }) })
+                .collect();
             s.wiring.get_mut(&id).expect("wiring blocks live").place(&plans, unsafe { t.get() })
         })
     }

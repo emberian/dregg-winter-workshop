@@ -2206,7 +2206,7 @@ impl Wiring {
             let plans: Vec<crate::gpu::BlockPlan<'_>> = packed_js
                 .iter()
                 .enumerate()
-                .map(|(p, &j)| crate::gpu::BlockPlan { words: ranges[p].words(), host: records[j].host_groups(|src| factors.ab(p, src, &ch.sources)) })
+                .map(|(p, &j)| crate::gpu::BlockPlan { words: ranges[p].words(), host: records[j].host_groups(|src| factors.ab(p, src, &ch.sources)), expand: None })
                 .collect();
             if let Some(placed) = crate::gpu::wiring_place(g, plans, &factors.table) {
                 let eq6 = eq_r6.as_deref().unwrap_or(&[]);

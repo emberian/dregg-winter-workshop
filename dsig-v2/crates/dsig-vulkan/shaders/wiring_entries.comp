@@ -27,6 +27,20 @@
 // blocks the prover's wiring touches, from which the host picks the packed ones.
 // Push: constraints in the list, list (0 or 1), mode (0 count, 1 scatter, 2 touch), first uint of
 // the list.
+//
+// Modes 3 and 4 write a block's entries from a compact description instead (dsig_vulkan::wiring::
+// BlockExpand; dsig_slab::word_ops' step weights: its block references and its flat rows).
+// Mode 3, affine runs: lists holds push.list runs of six uints (v, s, word, stride, a, b) in
+// increasing v from v = 0, each run covering [v, v') up to the next run's v (push.count the
+// last's end); entry e of run (v, s, ...) is r = e - v, written at entry s + r as
+// (word + r stride, a + r, b). Bindings 1 and 2 unused.
+// Mode 4, row terms: lists holds the terms (word, op), two uints a term, then from uint params[5]
+// on the units' term offsets (params[0] + 1 of them, the first 0); params [1] a_at, [2] b_at,
+// [3] sides, [4] the number of ops n, [8 + i] op i, in increasing order, [8 + n + i] the end of
+// op i's entries; keys[i] the next free entry of op i. Term k of unit u (row u / sides, side
+// u % sides, the u with offset[u] <= k < offset[u + 1]) is the entry (word, a_at + u / sides,
+// b_at + u % sides) at the next free entry of its op, written below the op's end (the host
+// compares the cursors with the ends). Push: terms, 0, 4, 0.
 
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
@@ -55,7 +69,94 @@ uint block_of(uint pos) {
     return lo;
 }
 
+void affine_runs() {
+    uint step = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+    for (uint e = gl_GlobalInvocationID.x; e < pc.count; e += step) {
+        // The last run with v <= e.
+        uint lo = 0u, hi = pc.list;
+        while (hi - lo > 1u) {
+            uint mid = (lo + hi) >> 1u;
+            if (lists[6u * mid] <= e) { lo = mid; } else { hi = mid; }
+        }
+        uint run = 6u * lo;
+        uint r = e - lists[run];
+        uint at = lists[run + 1u] + r;
+        outv[3u * at] = lists[run + 2u] + r * lists[run + 3u];
+        outv[3u * at + 1u] = lists[run + 4u] + r;
+        outv[3u * at + 2u] = lists[run + 5u];
+    }
+}
+
+// The place of one entry of group `idx` (NONE: none) among the next free entries keys[idx]:
+// entries of one group take their places together, one atomic a group a subgroup.
+uint take_place(uint idx) {
+    bool pending = idx != NONE;
+    uint place = 0u;
+    for (;;) {
+        if (!subgroupAny(pending)) break;
+        if (pending) {
+            uint lead = subgroupBroadcastFirst(idx);
+            bool mine = idx == lead;
+            uvec4 sel = subgroupBallot(mine);
+            uint first = 0u;
+            if (subgroupElect()) first = atomicAdd(keys[lead], subgroupBallotBitCount(sel));
+            first = subgroupBroadcastFirst(first);
+            if (mine) {
+                place = first + subgroupBallotExclusiveBitCount(sel);
+                pending = false;
+            }
+        }
+    }
+    return place;
+}
+
+void row_terms() {
+    uint lid = gl_SubgroupInvocationID;
+    uint sg_global = gl_WorkGroupID.x * (gl_WorkGroupSize.x / gl_SubgroupSize) + gl_SubgroupID;
+    uint sg_stride = gl_NumWorkGroups.x * (gl_WorkGroupSize.x / gl_SubgroupSize);
+    uint units = params[0];
+    uint offs = params[5];
+    uint sides = params[3];
+    uint n_ops = params[4];
+    for (uint base = sg_global * gl_SubgroupSize; base < pc.count; base += sg_stride * gl_SubgroupSize) {
+        uint k = base + lid;
+        bool live = k < pc.count;
+        uint word = 0u, u = 0u, idx = NONE;
+        if (live) {
+            word = lists[2u * k];
+            uint op = lists[2u * k + 1u];
+            uint lo = 0u, hi = units;
+            while (hi - lo > 1u) {
+                uint mid = (lo + hi) >> 1u;
+                if (lists[offs + mid] <= k) { lo = mid; } else { hi = mid; }
+            }
+            u = lo;
+            lo = 0u;
+            hi = n_ops;
+            while (hi - lo > 1u) {
+                uint mid = (lo + hi) >> 1u;
+                if (params[8u + mid] <= op) { lo = mid; } else { hi = mid; }
+            }
+            idx = lo;
+        }
+        uint place = take_place(idx);
+        if (live && place < params[8u + n_ops + idx]) {
+            outv[3u * place] = word;
+            outv[3u * place + 1u] = params[1] + u / sides;
+            outv[3u * place + 2u] = params[2] + u % sides;
+        }
+    }
+}
+
 void main() {
+    if (pc.mode == 3u) {
+        affine_runs();
+        return;
+    }
+    if (pc.mode == 4u) {
+        row_terms();
+        return;
+    }
     uint lid = gl_SubgroupInvocationID;
     uint sg_global = gl_WorkGroupID.x * (gl_WorkGroupSize.x / gl_SubgroupSize) + gl_SubgroupID;
     uint sg_stride = gl_NumWorkGroups.x * (gl_WorkGroupSize.x / gl_SubgroupSize);
@@ -99,24 +200,8 @@ void main() {
                     outv[2u + 2u * at] = k;
                 }
             }
-            // Entries of one key take their counts or places together: one atomic a key a subgroup.
-            bool pending = ok;
-            uint place = 0u;
-            for (;;) {
-                if (!subgroupAny(pending)) break;
-                if (pending) {
-                    uint lead = subgroupBroadcastFirst(idx);
-                    bool mine = idx == lead;
-                    uvec4 sel = subgroupBallot(mine);
-                    uint first = 0u;
-                    if (subgroupElect()) first = atomicAdd(keys[lead], subgroupBallotBitCount(sel));
-                    first = subgroupBroadcastFirst(first);
-                    if (mine) {
-                        place = first + subgroupBallotExclusiveBitCount(sel);
-                        pending = false;
-                    }
-                }
-            }
+            // Entries of one key take their counts or places together.
+            uint place = take_place(idx);
             if (pc.mode == 1u && ok) {
                 uint word = (pos - params[16u + 3u * c]) >> 6u;
                 outv[3u * place] = word;

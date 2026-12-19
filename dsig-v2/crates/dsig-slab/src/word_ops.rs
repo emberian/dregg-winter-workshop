@@ -2823,19 +2823,33 @@ impl<'a, E: ChallengeField> ShiftIndex<'a, E> {
 }
 
 /// A block's affine reference under one shift: `c s_r` at word `off + r stride` for every
-/// instance `r < count`, `s` the block's instance weights.
+/// instance `r < count`, `s` the instance weights `weights` (shared by the blocks of one instance
+/// cube) and `c` the reference's coefficient times its block's scale.
 struct RefJob<E: ChallengeField> {
-    block: usize,
+    weights: usize,
     off: usize,
     stride: usize,
     count: usize,
     c: E,
 }
 
-/// The blocks' affine references: per block the instance weights `block_scale eq(r, .)`, and per
-/// shift its jobs ([`RefJob`]); the shifts are numbered in `shifts`.
+/// The blocks' affine references: the instance weights `eq(r_i[tv..tv + iv], .)` of every
+/// instance cube `(tv, iv)` the blocks use, as long as its longest block, and per shift its jobs
+/// ([`RefJob`]), each coefficient times its block's scale `eq(r_i[tv + iv..], row_base)`; the
+/// shifts are numbered in `shifts`.
 fn block_ref_jobs<E: ChallengeField>(sys: &WordSystem, layout: &RowLayout, r_i: &[E], [s0, s1, s2]: [E; 3], shifts: &mut ShiftIndex<'_, E>) -> (Vec<Vec<E>>, Vec<Vec<RefJob<E>>>) {
-    let mut inst_weights: Vec<Vec<E>> = Vec::with_capacity(layout.blocks.len());
+    let mut cubes: std::collections::BTreeMap<(usize, usize), (usize, usize)> = std::collections::BTreeMap::new();
+    for bp in &layout.blocks {
+        let n = cubes.len();
+        let e = cubes.entry((bp.tpl_vars, bp.inst_vars)).or_insert((n, 0));
+        e.1 = e.1.max(sys.blocks[bp.block_idx].count);
+    }
+    let mut inst_weights: Vec<Vec<E>> = vec![Vec::new(); cubes.len()];
+    for (&(tv, iv), &(at, len)) in &cubes {
+        let mut eq_r_r = eq_table(&r_i[tv..tv + iv]);
+        eq_r_r.truncate(len);
+        inst_weights[at] = eq_r_r;
+    }
     let mut jobs: Vec<Vec<RefJob<E>>> = Vec::new();
     for bp in &layout.blocks {
         let blk = &sys.blocks[bp.block_idx];
@@ -2843,11 +2857,7 @@ fn block_ref_jobs<E: ChallengeField>(sys: &WordSystem, layout: &RowLayout, r_i: 
         let cv = tv + bp.inst_vars;
         let block_scale = eq_at_index(&r_i[cv..], bp.row_base >> cv);
         let eq_r_t = eq_table(&r_i[..tv]);
-        let mut eq_r_r = eq_table(&r_i[tv..cv]);
-        eq_r_r.truncate(blk.count);
-        eq_r_r.iter_mut().for_each(|e| *e *= block_scale);
-        let block = inst_weights.len();
-        inst_weights.push(eq_r_r);
+        let weights = cubes[&(tv, bp.inst_vars)].0;
 
         let mut ref_terms: Vec<Vec<(usize, E)>> = vec![Vec::new(); blk.refs.len()];
         for t in 0..blk.template_rows() {
@@ -2874,9 +2884,10 @@ fn block_ref_jobs<E: ChallengeField>(sys: &WordSystem, layout: &RowLayout, r_i: 
         for (code, &rf) in blk.refs.iter().enumerate() {
             if let WordBlockRef::Affine { off, stride } = rf {
                 for &(oi, c) in &ref_terms[code] {
+                    let c = c * block_scale;
                     if c != E::ZERO {
                         jobs.resize_with(jobs.len().max(oi + 1), Vec::new);
-                        jobs[oi].push(RefJob { block, off, stride, count: blk.count, c });
+                        jobs[oi].push(RefJob { weights, off, stride, count: blk.count, c });
                     }
                 }
             }
@@ -2906,7 +2917,7 @@ fn finish_factored_word_weights<E: ChallengeField>(
     let apply_jobs = |js: &[RefJob<E>], w0: usize, chunk: &mut [E]| {
         let w1 = w0 + chunk.len();
         for j in js {
-            let s = &inst_weights[j.block];
+            let s = &inst_weights[j.weights][..j.count];
             if j.stride == 0 {
                 if (w0..w1).contains(&j.off) {
                     chunk[j.off - w0] ^= j.c * s.iter().fold(E::ZERO, |a, &x| a ^ x);
@@ -2932,7 +2943,7 @@ fn finish_factored_word_weights<E: ChallengeField>(
         let mut mark = |w: usize| seen[w / 64] |= 1 << (w % 64);
         flat.words.iter().for_each(|&w| mark(w));
         for j in js {
-            for (r, &sr) in inst_weights[j.block].iter().enumerate() {
+            for (r, &sr) in inst_weights[j.weights][..j.count].iter().enumerate() {
                 if sr != E::ZERO {
                     mark(j.off + r * j.stride);
                 }
@@ -2960,7 +2971,7 @@ fn finish_factored_word_weights<E: ChallengeField>(
             row.values[rank(w)] ^= v;
         }
         for j in js {
-            for (r, &sr) in inst_weights[j.block].iter().enumerate() {
+            for (r, &sr) in inst_weights[j.weights][..j.count].iter().enumerate() {
                 if sr != E::ZERO {
                     row.values[rank(j.off + r * j.stride)] ^= sr * j.c;
                 }
@@ -4089,86 +4100,68 @@ impl<E: ChallengeField> DenseRegion<E> {
     }
 }
 
-/// The step weights `W_step(j, w) = sum_op P_op[j] Q_op[w]` as entries for the device
-/// ([`crate::gpu::BlockPlan`]): every term of `Q_op` a `(word, a, b)` triple of indices into the
-/// returned factor table under its shift's number (a flat row's term `eq_flat[i] scaled[side]`,
-/// a job's instance `s_r c`), the shifts' bit profiles `P_op` beside them. The CPU sums the same
-/// products into `Q_op` ([`factor_word_step_weights`]).
+/// The step weights `W_step(j, w) = sum_op P_op[j] Q_op[w]` as a block the device expands into
+/// entries ([`crate::gpu::BlockExpand`]), each a `(word, a, b)` pair of indices into the returned
+/// factor table under its shift's number: a flat row's term `eq_flat[i] scaled[side]` (the flat
+/// rows' terms as they are, [`crate::gpu::RowTerms`]), a job's instance `s_r c` (an affine run a
+/// job); the shifts' bit profiles `P_op` beside them. The CPU sums the same products into `Q_op`
+/// ([`factor_word_step_weights`]).
 #[cfg(feature = "vulkan")]
-fn word_step_entries(sys: &WordSystem, eq_r_j: &[BinExt], r_i: &[BinExt], scale_data: BinExt, gamma: BinExt) -> (Vec<[BinExt; 64]>, Vec<(u32, Vec<u32>)>, Vec<BinExt>) {
+fn word_step_entries<'s>(sys: &'s WordSystem, eq_r_j: &[BinExt], r_i: &[BinExt], scale_data: BinExt, gamma: BinExt) -> (Vec<[BinExt; 64]>, crate::gpu::BlockExpand<'s>, Vec<BinExt>) {
     const CHUNK: usize = 1 << 14;
     let layout = RowLayout::from_system(sys);
     let g1 = scale_data * gamma;
     let sides = [scale_data, g1, g1 * gamma];
     let mut shifts = ShiftIndex::new(eq_r_j);
     let mut tables: Vec<BinExt> = Vec::new();
-    // Per chunk of the work, per shift, its triples.
-    let mut parts: Vec<Vec<Vec<u32>>> = Vec::new();
+    let mut rows = None;
     let f = sys.consts.len();
     if f > 0 {
         let fv = layout.flat_vars;
         let flat_scale = eq_at_index(&r_i[fv..], layout.flat_base >> fv);
         let eq_flat = eq_table(&r_i[..fv]);
-        let scaled = sides.map(|s| flat_scale * s);
         let (eq_at, side_at) = (tables.len() as u32, (tables.len() + f) as u32);
         tables.extend_from_slice(&eq_flat[..f]);
-        tables.extend_from_slice(&scaled);
+        tables.extend(sides.map(|s| flat_scale * s));
         let terms = &sys.terms[..sys.row_offs[3 * f] as usize];
-        let mut flat_ops: Vec<u32> = par::fold_range(
+        // Each shift of the terms with its number of terms, in increasing packed order.
+        let count = |set: &mut Vec<(u32, u32)>, op: u32, n: u32| match set.binary_search_by_key(&op, |e| e.0) {
+            Ok(at) => set[at].1 += n,
+            Err(at) => set.insert(at, (op, n)),
+        };
+        let ops: Vec<(u32, u32)> = par::fold_range(
             terms.len().div_ceil(CHUNK),
             1,
             Vec::new,
             |mut set, c| {
-                for t in &terms[c * CHUNK..((c + 1) * CHUNK).min(terms.len())] {
-                    if let Err(at) = set.binary_search(&t.op) {
-                        set.insert(at, t.op);
-                    }
+                let part = &terms[c * CHUNK..((c + 1) * CHUNK).min(terms.len())];
+                let mut k = 0;
+                while k < part.len() {
+                    let op = part[k].op;
+                    let run = part[k..].iter().take_while(|t| t.op == op).count();
+                    count(&mut set, op, run as u32);
+                    k += run;
                 }
                 set
             },
             |mut a, b| {
-                for op in b {
-                    if let Err(at) = a.binary_search(&op) {
-                        a.insert(at, op);
-                    }
-                }
+                b.into_iter().for_each(|(op, n)| count(&mut a, op, n));
                 a
             },
         );
-        flat_ops.sort_unstable();
-        let numbers: Vec<usize> = flat_ops.iter().map(|&op| shifts.index(op)).collect();
-        let n_shifts = shifts.len();
-        // Rows in chunks of about `CHUNK` terms.
-        let mut cuts = vec![0usize];
-        for i in 0..f {
-            if sys.row_offs[3 * i + 3] as usize - sys.row_offs[3 * cuts[cuts.len() - 1]] as usize >= CHUNK {
-                cuts.push(i + 1);
-            }
-        }
-        if *cuts.last().expect("a cut") != f {
-            cuts.push(f);
-        }
-        parts.extend(par::map_range(cuts.len() - 1, 1, |c| {
-            let mut out: Vec<Vec<u32>> = vec![Vec::new(); n_shifts];
-            for (i, &e) in eq_flat.iter().enumerate().take(cuts[c + 1]).skip(cuts[c]) {
-                if e == BinExt::ZERO {
-                    continue;
-                }
-                for (side, &s) in scaled.iter().enumerate() {
-                    if s == BinExt::ZERO {
-                        continue;
-                    }
-                    for t in &sys.terms[sys.row_offs[3 * i + side] as usize..sys.row_offs[3 * i + side + 1] as usize] {
-                        let oi = numbers[flat_ops.binary_search(&t.op).expect("a listed shift")];
-                        out[oi].extend([t.word_idx, eq_at + i as u32, side_at + side as u32]);
-                    }
-                }
-            }
-            out
-        }));
+        // SAFETY: `PackedWordTerm` is `repr(C)` of two `u32`s (8 bytes, asserted at its
+        // definition), so its slice is the `u32` slice twice as long.
+        let words: &[u32] = unsafe { core::slice::from_raw_parts(terms.as_ptr().cast::<u32>(), 2 * terms.len()) };
+        rows = Some(crate::gpu::RowTerms {
+            terms: words,
+            offsets: &sys.row_offs[..=3 * f],
+            sides: 3,
+            a_at: eq_at,
+            b_at: side_at,
+            ops: ops.into_iter().map(|(op, n)| (op, shifts.index(op) as u32, n)).collect(),
+        });
     }
     let (inst_weights, jobs) = block_ref_jobs(sys, &layout, r_i, sides, &mut shifts);
-    let n_shifts = shifts.len();
     let inst_at: Vec<u32> = inst_weights
         .iter()
         .map(|s| {
@@ -4176,40 +4169,15 @@ fn word_step_entries(sys: &WordSystem, eq_r_j: &[BinExt], r_i: &[BinExt], scale_
             (tables.len() - s.len()) as u32
         })
         .collect();
-    let c_at: Vec<Vec<u32>> = jobs
-        .iter()
-        .map(|js| {
-            js.iter()
-                .map(|j| {
-                    tables.push(j.c);
-                    (tables.len() - 1) as u32
-                })
-                .collect()
-        })
-        .collect();
-    assert!(tables.len() <= u32::MAX as usize, "factor tables indexed by u32");
-    parts.extend(par::map_range(n_shifts, 1, |oi| {
-        let mut out: Vec<Vec<u32>> = vec![Vec::new(); n_shifts];
-        for (j, &c) in jobs[oi].iter().zip(&c_at[oi]) {
-            let s = &inst_weights[j.block];
-            for (r, &sr) in s.iter().enumerate().take(j.count) {
-                if sr != BinExt::ZERO {
-                    out[oi].extend([(j.off + r * j.stride) as u32, inst_at[j.block] + r as u32, c]);
-                }
-            }
+    let mut runs = Vec::with_capacity(jobs.iter().map(Vec::len).sum());
+    for (oi, js) in jobs.iter().enumerate() {
+        for j in js {
+            runs.push([oi as u32, j.off as u32, j.stride as u32, j.count as u32, inst_at[j.weights], tables.len() as u32]);
+            tables.push(j.c);
         }
-        out
-    }));
-    let host: Vec<(u32, Vec<u32>)> = (0..n_shifts)
-        .filter_map(|oi| {
-            // The flat rows' parts know only the shifts numbered before the block references.
-            let len: usize = parts.iter().map(|p| p.get(oi).map_or(0, Vec::len)).sum();
-            let mut t = Vec::with_capacity(len);
-            parts.iter().filter_map(|p| p.get(oi)).for_each(|x| t.extend_from_slice(x));
-            (!t.is_empty()).then_some((oi as u32, t))
-        })
-        .collect();
-    (shifts.p_ops, host, tables)
+    }
+    assert!(tables.len() <= u32::MAX as usize, "factor tables indexed by u32");
+    (shifts.p_ops, crate::gpu::BlockExpand { runs, rows }, tables)
 }
 
 /// [`prove_word_inner_factored`] without lanes on the device of a scope: the step weights go
@@ -4232,13 +4200,20 @@ fn prove_word_inner_on_device(
     let mut phase = crate::slab::PhaseTimer::start();
     let mut p_ops = Vec::new();
     let (gpu, placed) = crate::gpu::maybe_word_inner_block(seg_words, || {
-        let (p, host, tables) = word_step_entries(sys, eq_r_j, r_i, scale_data, gamma);
+        let (p, expand, tables) = word_step_entries(sys, eq_r_j, r_i, scale_data, gamma);
         if crate::slab::trace_enabled() {
-            let entries: usize = host.iter().map(|(_, t)| t.len() / 3).sum();
-            eprintln!("word inner on the device: {} shifts, {entries} entries, {} factors, {} words", p.len(), tables.len(), seg_words.len());
+            let runs: usize = expand.runs.iter().map(|r| r[3] as usize).sum();
+            let terms = expand.rows.as_ref().map_or(0, |r| r.terms.len() / 2);
+            eprintln!(
+                "word inner on the device: {} shifts, {} affine runs of {runs} entries, {terms} row terms, {} factors, {} words",
+                p.len(),
+                expand.runs.len(),
+                tables.len(),
+                seg_words.len()
+            );
         }
         p_ops = p;
-        (host, tables)
+        (expand, tables)
     })?;
     phase.lap("word inner: step weight entries and bit profiles on the device");
     // A shift's group is its number; a shift with no entry has no group and a zero profile.
