@@ -1475,7 +1475,8 @@ impl<E: MulField> IntMulCo<E> {
     /// `wb[(R, u)] eq_R[x]` over the run words `(R, u)` that read word `w`, `eqs[p]` the table of
     /// row point `p`.
     fn gather_weights(&self, eqs: &[Vec<E>], wb: &[E], seg_word_count: usize) -> Vec<E> {
-        let mut omega = vec![E::ZERO; seg_word_count];
+        // First touched by the workers (a segment's table is hundreds of megabytes).
+        let mut omega = par::fill_vec(seg_word_count, E::ZERO, 1 << 14, |_, _| ());
         let mut b = 0usize;
         for (g, run, pt) in self.runs() {
             let grp = &self.groups[g];
@@ -1604,6 +1605,17 @@ fn fold_par<E: MulField>(src: &[E], r: E) -> Vec<E> {
     par::fill_vec(src.len() / 2, E::ZERO, GRAIN, |off, chunk| fold_slice(&src[2 * off..2 * (off + chunk.len())], r, chunk))
 }
 
+/// `v` folded at `r` (as [`fold_par`]), through `scratch`: the two buffers alternate, so a run of
+/// folds takes no new memory after the first.
+fn fold_swap<E: MulField>(v: &mut Vec<E>, scratch: &mut Vec<E>, r: E) {
+    let half = v.len() / 2;
+    scratch.clear();
+    scratch.resize(half, E::ZERO);
+    let src = &v[..];
+    par::for_each_chunk_mut(&mut scratch[..], GRAIN, |off, chunk| fold_slice(&src[2 * off..2 * (off + chunk.len())], r, chunk));
+    core::mem::swap(v, scratch);
+}
+
 // ------------------------------------------------------------------------------------------------
 // Product trees
 // ------------------------------------------------------------------------------------------------
@@ -1711,7 +1723,8 @@ struct FoldTask<'a, E> {
 
 /// At most one range of pairs per thread, each at least [`GRAIN`] pairs.
 fn pair_ranges(pairs: usize) -> Vec<(usize, usize)> {
-    let tasks = par::threads().min(pairs.div_ceil(GRAIN)).max(1);
+    // Four ranges a thread, so a slow or loaded core does not hold the round.
+    let tasks = (4 * par::threads()).min(pairs.div_ceil(GRAIN)).max(1);
     let per = pairs.div_ceil(tasks);
     (0..tasks).map(|i| (i * per, ((i + 1) * per).min(pairs))).filter(|(lo, hi)| lo < hi).collect()
 }
@@ -2061,12 +2074,13 @@ fn prove_quad<E: MulField>(mut w: Vec<E>, mut m: Vec<E>, label: &[u8], tx: &mut 
     let vars = w.len().trailing_zeros() as usize;
     let mut rounds = Vec::with_capacity(vars);
     let mut point = Vec::with_capacity(vars);
+    let (mut sw, mut sm) = (Vec::with_capacity(w.len() / 2), Vec::with_capacity(m.len() / 2));
     for _ in 0..vars {
         rounds.push(tx.send_pair(label, c02_par(&w, &m)));
         let r = tx.draw_challenge();
         point.push(r);
-        w = fold_par(&w, r);
-        m = fold_par(&m, r);
+        fold_swap(&mut w, &mut sw, r);
+        fold_swap(&mut m, &mut sm, r);
     }
     (rounds, point, m[0])
 }
@@ -2136,6 +2150,9 @@ impl<E: MulField> IntMulCo<E> {
         });
         let mut u = par::map_range(1usize << n, 64, |x| w[x * lb..(x + 1) * lb].iter().fold(E::ZERO, |acc, &v| acc ^ v));
         let mut ab: Vec<Vec<E>> = abar.to_vec();
+        // The folds of `u` and of each `ab` alternate between these and their own buffers.
+        let mut u_scratch: Vec<E> = Vec::with_capacity(u.len() / 2);
+        let mut ab_scratch: Vec<Vec<E>> = ab.iter().map(|a| Vec::with_capacity(a.len() / 2)).collect();
         let mut rounds = Vec::with_capacity(n);
         let mut point: Vec<E> = Vec::with_capacity(n);
         let grain = (GRAIN / lb).max(4);
@@ -2182,13 +2199,13 @@ impl<E: MulField> IntMulCo<E> {
                 )
             } else {
                 let r = point[round - 1];
-                u = fold_par(&u, r);
-                for a in &mut ab {
-                    *a = fold_par(a, r);
+                fold_swap(&mut u, &mut u_scratch, r);
+                for (a, sa) in ab.iter_mut().zip(&mut ab_scratch) {
+                    fold_swap(a, sa, r);
                 }
                 let (w_src, w_dst): (&[E], &mut [E]) = if round % 2 == 1 { (&w, &mut w_b) } else { (&w_b, &mut w) };
                 let (b_src, b_dst): (&[E], &mut [E]) = if round % 2 == 1 { (&b_b, &mut b_a) } else { (&b_a, &mut b_b) };
-                let tasks_n = par::threads().min(pairs.div_ceil(grain)).max(1);
+                let tasks_n = (4 * par::threads()).min(pairs.div_ceil(grain)).max(1);
                 let per = pairs.div_ceil(tasks_n);
                 let (mut w_rest, mut b_rest) = (&mut w_dst[..2 * pairs * lb], &mut b_dst[..2 * pairs * lb]);
                 let mut tasks: Vec<TwistTask<'_, E>> = Vec::with_capacity(tasks_n);
@@ -2244,8 +2261,8 @@ impl<E: MulField> IntMulCo<E> {
             point.push(tx.draw_challenge());
         }
         if let Some(&r) = point.last() {
-            for a in &mut ab {
-                *a = fold_par(a, r);
+            for (a, sa) in ab.iter_mut().zip(&mut ab_scratch) {
+                fold_swap(a, sa, r);
             }
         }
         (rounds, point, ab.iter().map(|a| a[0]).collect())
