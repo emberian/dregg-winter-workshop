@@ -23,9 +23,6 @@
 
 #![deny(warnings)]
 
-// Large tables on transparent huge pages (dsig_field::huge_alloc): fewer page faults when proving.
-dsig_field::huge_pages_allocator!();
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};

@@ -2,9 +2,6 @@
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
 //! CLI for the registered service, its funding observer and buyer wallets.
-
-// Large tables on transparent huge pages (dsig_field::huge_alloc): fewer page faults when proving.
-dsig_field::huge_pages_allocator!();
 #[cfg(unix)]
 #[path = "../market/encrypted.rs"]
 mod encrypted;
