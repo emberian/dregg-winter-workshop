@@ -11,7 +11,10 @@ At the model instance (`instModel`, any `Permutation`):
   the point form `BinPcsCFinalAt.fcAtF` of the block;
 * **`finalGo_model`**: the compiled point-form check at the last stage's positions keeps `ok`
   exactly when every fold equals the point form at its position (`fcAtP`), which
-  `BinPcsCFinalAt.fcAt_eq` equates with `finalCodeword`'s entry. -/
+  `BinPcsCFinalAt.fcAt_eq` equates with `finalCodeword`'s entry.
+
+The whole-codeword branch and the check on both branches (`finalCheck_model`) are in
+`Dsig.Verifier.BinPcsCFinalWhole`. -/
 
 namespace Dsig.Verifier.BinPcsCFinalCheck
 
@@ -262,77 +265,8 @@ theorem finalGo_model (hr : RowOk r) (L : List (GF2_64 × List GF2_64)) (hL : �
     refine ⟨mid ++ [F] ++ s'', he.trans ?_⟩
     simp only [List.append_assoc, List.range'_succ, List.all_cons, Bool.and_assoc]
 
-/-- The final check's statement on its whole-codeword branch (`fcWhole`: many positions), which
-`fcTable_model` and the check of `finalAtGo` discharge (not proved yet). -/
-def WholeSpec (pre : List UInt64) : Prop :=
-  ∀ (t : Tok) (X : List UInt64) (pq pfi : Nat) (lq : List Nat) (lf : List E),
-    t.ws = pre ++ rowWords (d0 r) (twBases (d0 r) (wordVars r + 1)).toList ++ X →
-    (∀ i < lq.length, t.ws.getD (pq + i) 0 = UInt64.ofNat (lq.getD i 0)) → (∀ x ∈ lq, x < 2 ^ 64) →
-    (∀ x ∈ lq, x < 2 ^ (r.finalVars + r.logInvRate)) → pq + lq.length ≤ t.ws.length →
-    (∀ i < lq.length, (t.ws.getD (pfi + i) 0).toNat < t.s.length) →
-    (∀ i < lq.length, t.s.getD (t.ws.getD (pfi + i) 0).toNat zero = lf.getD i zero) →
-    pfi + lq.length ≤ t.ws.length → lf.length = lq.length → lq.length < 2 ^ 24 →
-    t.s.length < 2 ^ 40 → t.ws.length < 2 ^ 55 → fcWhole W (UInt64.ofNat lq.length) = true →
-    (finalCheck (H := W) (UInt64.ofNat pre.length) (UInt64.ofNat (twBases (d0 r) (wordVars r + 1)).toList.length)
-      (UInt64.ofNat pq) (UInt64.ofNat lq.length) (UInt64.ofNat pfi) t).ok =
-      (t.ok && finOf (finalCodeword r (twBases (d0 r) (wordVars r + 1)) pf.final) lq lf)
-
-/-- **The compiled final codeword's check decides as `queryPhase`'s last test** on its point-form
-branch, the whole-codeword branch taken as `WholeSpec`: `FinalCheckSpec` at the model's check
-against `finalCodeword`, for every row with `RowOk` and every final polynomial of the row's
-length (`shapeBad` false). -/
-theorem finalCheck_model (hr : RowOk r) (hfin : pf.final.length = 2 ^ r.finalVars + 1) (pre : List UInt64)
-    (hpre : pre.length < 2 ^ 40) (hwhole : WholeSpec ms r pf claims pre) :
-    BinPcsCQuery.FinalCheckSpec ms r pf claims pre (d0 r) (twBases (d0 r) (wordVars r + 1)).toList
-      (finOf (finalCodeword r (twBases (d0 r) (wordVars r + 1)) pf.final)) := by
-  intro t X pq pfi lq lf hws hpv hp64 hpd hpq hfi hfo hpfi hfl hq24 hs hw
-  by_cases hwh : fcWhole W (UInt64.ofNat lq.length) = true
-  · exact hwhole t X pq pfi lq lf hws hpv hp64 hpd hpq hfi hfo hpfi hfl hq24 hs hw hwh
-  · obtain ⟨hLl, hL⟩ := BinPcsCFinalAt.twBases_facts r
-    generalize hLd : (twBases (d0 r) (wordVars r + 1)).toList = L at *
-    have hLa : twBases (d0 r) (wordVars r + 1) = L.toArray := by rw [← hLd, Array.toArray_toList]
-    rw [hLa]
-    have hfv16 := hr.fv16; have hbv := hr.bv70; have hfvw := hr.fv
-    have hwve : wordVars r = r.bitVars - 6 := rfl
-    obtain ⟨efv, -, -, -, -⟩ := consts_eq ms r pf claims hr
-    unfold finalCheck
-    simp only [Bool.not_eq_true] at hwh
-    simp only [hwh, Bool.false_eq_true, ↓reduceIte, m_pushW, m_len]
-    rw [efv, BinPcsCClimb.shl_ofNat (by omega), pushExts_model (descriptorWords ms r) pf claims 3 (2 ^ r.finalVars) t
-      (Nat.pow_lt_pow_right (by decide) (by omega))]
-    have hp16 : 2 ^ r.finalVars ≤ 2 ^ 16 := Nat.pow_le_pow_right (by decide) hfv16
-    obtain ⟨s', he⟩ := finalGo_model ms r pf claims hr L hL (by omega) pre X hpre t.s.length pq pfi lq lf lq.length 0
-      { t with s := t.s ++ (List.range (2 ^ r.finalVars)).map fun j => pextM pf 3 (UInt64.ofNat j) } (by omega) hq24 hws
-      (fun k hk => by
-        show (t.s ++ _).getD _ zero = _
-        rw [List.getD_eq_getElem?_getD, List.getElem?_append_right (by omega), Nat.add_sub_cancel_left,
-          List.getElem?_map, List.getElem?_range hk]
-        simp [pextM, Nat.mod_eq_of_lt (show k < 18446744073709551616 by omega)])
-      (by simp) hpv hp64 hpq
-      (fun j hj => by have := hfi j hj; show _ < (t.s ++ _).length; simp only [List.length_append]; omega)
-      (fun j hj => by
-        show (t.s ++ _).getD _ zero = _
-        rw [BinPcsCClimb.getD_append_left _ _ _ _ (hfi j hj), hfo j hj]) hpfi hw
-      (by
-        simp only [List.length_append, List.length_map, List.length_range]
-        have : lq.length * 2 ^ 18 < 2 ^ 42 := by have := Nat.mul_lt_mul_of_pos_right hq24 (show 0 < 2 ^ 18 by decide); omega
-        omega)
-    rw [show UInt64.ofNat 0 = (0 : UInt64) from rfl] at he
-    rw [he]
-    show (t.ok && _) = _
-    congr 1
-    unfold finOf
-    rw [zip_all_range _ 0 zero lq lf hfl]
-    apply BinPcsCCols.all_congr_mem
-    intro j hj
-    rw [List.mem_range'_1] at hj
-    have hpj : lq.getD j 0 < 2 ^ (r.finalVars + r.logInvRate) := by
-      apply hpd; rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem (by omega)]; exact List.getElem_mem _
-    rw [BinPcsCFinalAt.fcAt_eq r hr.lir1 L.toArray pf.final (by omega) _ hpj]
-    rw [Bool.eq_iff_iff, decide_eq_true_iff, beq_iff_eq]
-
 end row
 
-#assert_std_axioms zip_all_range pushExts_model idx2 halve_model fcSteps_model consts_eq finalGo_model finalCheck_model
+#assert_std_axioms zip_all_range pushExts_model idx2 halve_model fcSteps_model consts_eq finalGo_model
 
 end Dsig.Verifier.BinPcsCFinalCheck

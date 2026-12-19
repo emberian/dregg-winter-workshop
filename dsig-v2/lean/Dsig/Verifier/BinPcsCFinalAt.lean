@@ -430,9 +430,118 @@ theorem fcAt_eq (r : Row) (hlir : 1 ≤ r.logInvRate) (tws : Subspaces) (fc : Li
     bitRev_eq_rev, rev_rev _ _ hk]
   by_cases h : k < fc.length <;> simp [Array.getD, List.getD_eq_getElem?_getD, h]
 
+/-! ## A twiddle split at its index bits -/
+
+/-- The sum of the basis elements at the set bits of `x`, shifted up by `L`, over the first `n`
+bits: the part of a twiddle the high bits of its index select. -/
+def twShift (tw : List GF2_64) (L n x : Nat) : GF2_64 :=
+  (List.range n).foldl (fun acc c => if x.testBit c then CommRingOps.add acc (tw.getD (L + c) CommRingOps.zero)
+    else acc) CommRingOps.zero
+
+theorem foldl_id {α β : Type} (f : α → β → α) : ∀ (l : List β) (a : α), (∀ acc, ∀ i ∈ l, f acc i = acc) →
+    l.foldl f a = a
+  | [], _, _ => rfl
+  | i :: l, a, h => by
+    rw [List.foldl_cons, h a i List.mem_cons_self]
+    exact foldl_id f l a fun acc j hj => h acc j (List.mem_cons_of_mem _ hj)
+
+theorem foldl_range_extend {α : Type} (f : α → Nat → α) (m N : Nat) (hm : m ≤ N)
+    (h : ∀ acc i, m ≤ i → i < N → f acc i = acc) (a : α) :
+    (List.range N).foldl f a = (List.range m).foldl f a := by
+  obtain ⟨k, rfl⟩ := Nat.exists_eq_add_of_le hm
+  rw [List.range_add, List.foldl_append, List.foldl_map]
+  exact foldl_id _ _ _ fun acc i hi => h acc (m + i) (by omega) (by have := List.mem_range.mp hi; omega)
+
+theorem foldl_zipIdx_range (P : Nat → Prop) [DecidablePred P] :
+    ∀ (tw : List GF2_64) (i0 : Nat) (a : GF2_64),
+      (tw.zipIdx i0).foldl (fun acc (ti : GF2_64 × Nat) => if P ti.2 then CommRingOps.add acc ti.1 else acc) a =
+        (List.range tw.length).foldl (fun acc p => if P (i0 + p) then CommRingOps.add acc (tw.getD p CommRingOps.zero)
+          else acc) a
+  | [], _, _ => rfl
+  | t :: tw, i0, a => by
+    rw [List.zipIdx_cons, List.foldl_cons, foldl_zipIdx_range P tw (i0 + 1), List.length_cons,
+      List.range_succ_eq_map, List.foldl_cons, List.foldl_map]
+    simp only [Nat.add_zero, List.getD_cons_zero, List.getD_cons_succ, Nat.add_assoc, Nat.add_comm 1]
+
+/-- **The twiddle of `x · 2^L + jc`**, `jc < 2^L`, is the twiddle of `jc` plus the basis elements
+at `x`'s set bits shifted up by `L` (`x < 2^n`). -/
+theorem twiddle_split (tws : Subspaces) (step L n x jc : Nat) (hjc : jc < 2 ^ L) (hx : x < 2 ^ n) :
+    twiddle tws step (x * 2 ^ L + jc) =
+      CommRingOps.add (twiddle tws step jc) (twShift (tws.getD step (CommRingOps.zero, [])).2 L n x) := by
+  unfold twiddle
+  obtain ⟨o, tw⟩ := tws.getD step (CommRingOps.zero, [])
+  dsimp only
+  have key : ∀ (l : List (GF2_64 × Nat)) (a b : GF2_64),
+      l.foldl (fun acc (ti : GF2_64 × Nat) => if (x * 2 ^ L + jc).testBit ti.2 then CommRingOps.add acc ti.1 else acc)
+        (CommRingOps.add a b) =
+      CommRingOps.add (l.foldl (fun acc (ti : GF2_64 × Nat) => if jc.testBit ti.2 then CommRingOps.add acc ti.1 else acc) a)
+        (l.foldl (fun acc (ti : GF2_64 × Nat) => if L ≤ ti.2 ∧ x.testBit (ti.2 - L) then CommRingOps.add acc ti.1
+          else acc) b) := by
+    intro l
+    induction l with
+    | nil => intro a b; rfl
+    | cons ti l ih =>
+      intro a b
+      obtain ⟨t, i⟩ := ti
+      simp only [List.foldl_cons]
+      have hbit : (x * 2 ^ L + jc).testBit i = if i < L then jc.testBit i else x.testBit (i - L) := by
+        rw [Nat.mul_comm]; exact Nat.testBit_two_pow_mul_add x hjc i
+      rw [hbit]
+      by_cases hi : i < L
+      · have : ¬ (L ≤ i ∧ x.testBit (i - L) = true) := fun h => by omega
+        simp only [hi, ↓reduceIte, this]
+        split
+        · rw [← ih, LawfulCommRing.add_assoc, LawfulCommRing.add_comm b t, ← LawfulCommRing.add_assoc]
+        · rw [ih]
+      · have hj : jc.testBit i = false :=
+          Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le hjc (Nat.pow_le_pow_right (by decide) (by omega)))
+        simp only [hi, ↓reduceIte, hj, Bool.false_eq_true, show L ≤ i by omega, true_and]
+        split
+        · rw [← ih, LawfulCommRing.add_assoc]
+        · rw [ih]
+  rw [← LawfulCommRing.add_zero o, key, LawfulCommRing.add_zero]
+  congr 1
+  rw [foldl_zipIdx_range (fun i => L ≤ i ∧ x.testBit (i - L) = true)]
+  unfold twShift
+  simp only [Nat.zero_add]
+  rw [foldl_range_extend _ tw.length (tw.length + (L + n)) (by omega) (fun acc i hi _ => by
+      split
+      · rw [List.getD_eq_getElem?_getD, List.getElem?_eq_none (by omega), Option.getD_none,
+          LawfulCommRing.add_zero]
+      · rfl) _ |>.symm,
+    foldl_range_extend _ (L + n) (tw.length + (L + n)) (by omega) (fun acc i hi _ => by
+      have : x.testBit (i - L) = false := Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le hx
+        (Nat.pow_le_pow_right (by decide) (by omega)))
+      simp [this]) _,
+    List.range_add, List.foldl_append, List.foldl_map,
+    foldl_id _ (List.range L) _ fun acc i hi => by
+      have := List.mem_range.mp hi
+      simp only [show ¬ L ≤ i by omega, false_and, ↓reduceIte]]
+  simp only [Nat.le_add_right, true_and, Nat.add_sub_cancel_left]
+
+/-- The twiddle at index `0` is the step's offset. -/
+theorem twiddle_zero (tws : Subspaces) (step : Nat) : twiddle tws step 0 = (tws.getD step (zero, [])).1 := by
+  unfold twiddle
+  obtain ⟨o, tw⟩ := tws.getD step (zero, [])
+  dsimp only
+  rw [foldl_zipIdx_range (fun i => (0 : Nat).testBit i = true)]
+  exact foldl_id _ _ _ fun acc i _ => by simp
+
+/-- **The twiddle at `2^i + j`**, `j < 2^i`, is the twiddle at `j` plus basis element `i` (zero
+past the basis): how `Subspaces::twiddle` tables are filled by doubling. -/
+theorem twiddle_add_pow (tws : Subspaces) (step i j : Nat) (hj : j < 2 ^ i) :
+    twiddle tws step (2 ^ i + j) = add (twiddle tws step j) ((tws.getD step (zero, [])).2.getD i zero) := by
+  have h := twiddle_split tws step i 1 1 j hj (by decide)
+  rw [Nat.one_mul] at h
+  rw [h]
+  congr 1
+  simp only [twShift, List.range_one, List.foldl_cons, List.foldl_nil, Nat.testBit_zero, Nat.add_zero]
+  exact LawfulCommRing.zero_add _
+
 #assert_std_axioms twBasesGo_length twBasesGo_tw twBases_facts rev_lt div_pow_succ rev_even rev_odd testBit_rev testBit_bitRevGo bitRev_eq_rev rev_rev
   add_add_add_comm mulG_add mulG_mulG mulG_zero' pair_swap mulG_point fcLayer_size fcLayer_getD layerF_congr
   layerF_at pow_dvd_pow' fcT_congr foldl_fcT finalCodeword_fcT fcAtF_succ fcAtF_congr fcAtF_lin fcAtF_top
-  fcAtF_const fcT_shift fcT_at fcAt_eq
+  fcAtF_const fcT_shift fcT_at fcAt_eq foldl_id foldl_range_extend foldl_zipIdx_range twiddle_split twiddle_zero
+  twiddle_add_pow
 
 end Dsig.Verifier.BinPcsCFinalAt
