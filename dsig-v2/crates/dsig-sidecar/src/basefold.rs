@@ -1387,11 +1387,16 @@ fn sumcheck_round<S: Scalar>(
 /// The receiver's side of one sumcheck round: `p(1) = claim - p(0)`, absorb, draw `r`, and move
 /// the claim to `p(r)`.
 fn sumcheck_check_round<S: Scalar>(pair: [S; 2], claim: &mut S, t: &mut Transcript) -> S {
+    use crate::arith_trace::{Tag, record};
     let [p0, p2] = pair;
     let p1 = *claim - p0;
     S::absorb_slice(t, b"cbf/sc", &[p0, p2]);
     let r = S::sample_transcript(t);
     *claim = eval_deg2(p0, p1, p2, r);
+    record(Tag::P0, p0);
+    record(Tag::P2, p2);
+    record(Tag::R, r);
+    record(Tag::Out, *claim);
     r
 }
 
@@ -1831,6 +1836,7 @@ pub fn verify<S: Scalar>(
 
     use crate::op_count::{Purpose as P, enter};
     let purpose = enter(P::FoldRound);
+    crate::arith_trace::record(crate::arith_trace::Tag::Batch, claim);
     t.absorb(b"cbf/params", &params.descriptor());
     t.absorb(b"cbf/root", &commitment.root);
     S::absorb_slice(t, b"cbf/claim", &[claim]);
@@ -1841,6 +1847,8 @@ pub fn verify<S: Scalar>(
 
     S::absorb_slice(t, b"cbf/mask_claim", &[proof.mask_claim]);
     let beta = S::sample_transcript(t);
+    crate::arith_trace::record(crate::arith_trace::Tag::Mask, proof.mask_claim);
+    crate::arith_trace::record(crate::arith_trace::Tag::BetaFold, beta);
     let mut g_claim = cur_claim + beta * proof.mask_claim;
     let round_challenges: Vec<Vec<S>> = proof
         .rounds
@@ -1859,6 +1867,12 @@ pub fn verify<S: Scalar>(
     let w_folded = form.fold_eval(&all);
     drop(purpose);
     let purpose = enter(P::FinalInner);
+    for &gv in &proof.final_poly {
+        crate::arith_trace::record(crate::arith_trace::Tag::Final, gv);
+    }
+    for &wv in &w_folded {
+        crate::arith_trace::record(crate::arith_trace::Tag::Wf, wv);
+    }
     let mut lhs_acc = S::wide_zero();
     for (&gv, &wv) in proof.final_poly.iter().zip(w_folded.iter()) {
         S::wide_add_prod(&mut lhs_acc, gv, wv);
