@@ -1,4 +1,4 @@
-import RvLift.Arx.Image
+import RvLift.Arx.Port
 import Dsig.Compiler.SlabPlan
 
 /-!
@@ -32,14 +32,27 @@ namespace RvLift.Arx
 open RvLift RvLift.Isa Dsig.Compiler.Arx
 open Dsig.Compiler.SlabPlan (AVal Outs Inst)
 
+/-- A port access as the receiver names its words: the key, the word read, the word written. -/
+structure AAcc where
+  key : AVal
+  rd : AVal
+  wr : AVal
+  deriving DecidableEq, Repr
+
+/-- The access's words under the instances' outputs `W`. -/
+def AAcc.eval (W : Outs) (x : AAcc) : PW := ⟨x.key.eval W, x.rd.eval W, x.wr.eval W⟩
+
 structure AState where
   pc : Word
   /-- Registers `x0 … x31`. -/
   regs : List AVal
-  /-- The stores made since the start, newest last, over the ELF's image. -/
+  /-- The stores since the last time the stores went into the port (or the start), newest last,
+  over the port's cells. -/
   log : List (Rec AVal)
   /-- How many bytes of the public output have been written. -/
   outLen : Nat
+  /-- Every port access so far, in order. -/
+  acc : List AAcc := []
   deriving DecidableEq, Repr
 
 def AState.reg (A : AState) (r : Reg) : AVal := if r = 0 then .const 0 else A.regs.getD r.val (.const 0)
@@ -51,14 +64,20 @@ def AState.init (e : Elf) : AState where
   log := []
   outLen := 0
 
+/-- The image's byte at `x` when no port access may have written it: before the first access, or
+a byte of a non-writable segment (the port holds no cell with one). -/
+def AState.imageC (e : Elf) (A : AState) (x : Word) : Option (BitVec 8) :=
+  if A.acc.isEmpty || (e.romByte x).isSome then some (e.imageByte x) else none
+
 /-- The byte at `x` when the receiver knows it: the newest store covering it when that store's
-value is a constant, the image's byte when no store covers it. -/
+value is a constant, the image's byte when no store covers it and no port access may have
+written it. -/
 def AState.byteC (e : Elf) (A : AState) (x : Word) : Option (BitVec 8) :=
   match A.log.reverse.find? (·.covers x) with
   | some r => match r.y with
     | .const c => some (byteOf c (x - r.a).toNat)
     | .out .. => none
-  | none => some (e.imageByte x)
+  | none => A.imageC e x
 
 /-- Where an input word comes from: a register's value; for eight bytes of memory, a constant when
 the receiver knows all eight, else the value of an eight-byte store at exactly that address. -/
@@ -87,6 +106,11 @@ structure Seg where
   srcs : List Src
   known : List (Reg × Word)
   drop : List Word
+  /-- How many port reads the region's program takes as inputs after `srcs`. -/
+  nport : Nat := 0
+  /-- The stores before an instance that its first port access writes into the port: ranges
+  (address, width) holding every store record an instance starts with. -/
+  carry : List (Word × SWidth) := []
   deriving Repr
 
 /-! ## The stores' bytes in a table -/
@@ -154,7 +178,7 @@ theorem recMap_get_aux (x : Word) :
 theorem byteC_map (e : Elf) (A : AState) (x : Word) :
     A.byteC e x = match (recMap A.log)[x.toNat]? with
       | some v => v
-      | none => some (e.imageByte x) := by
+      | none => A.imageC e x := by
   rw [recMap, recMap_get_aux, Std.HashMap.getElem?_empty]
   unfold AState.byteC
   cases A.log.reverse.find? (·.covers x) with
@@ -162,15 +186,19 @@ theorem byteC_map (e : Elf) (A : AState) (x : Word) :
   | none => rfl
 
 /-- The lifter's configuration for a segment that starts in state `A`: the ELF's code, and as
-read-only bytes every byte `A` knows except `drop` (`byteC`, read off the stores' table built once). -/
+read-only bytes every byte `A` knows except `drop` (`byteC`, read off the stores' table built once);
+for the port, the segment's carried ranges, the bytes of non-writable segments, and the segment's port reads. -/
 def segCfg (e : Elf) (A : AState) (g : Seg) : Cfg :=
   let M := recMap A.log
   { code := e.codeWord
     rom := fun x => if g.drop.contains x then none else match M[x.toNat]? with
       | some v => v
-      | none => some (e.imageByte x)
+      | none => A.imageC e x
     srcs := g.srcs
-    known := g.known }
+    known := g.known
+    carry := g.carry
+    ro := fun x => (e.romByte x).isSome
+    nport := g.nport }
 
 /-- `L` with its final registers in a table (the lifter's register file is a chain of one
 closure per write) and its read-only addresses without repeats, which `expand` reads once per
@@ -189,14 +217,20 @@ def codeSpan (pcs : Array Word) : Word × Nat :=
     let hi := pcs.foldl (fun m p => if m.toNat < p.toNat then p else m) p0
     (lo, hi.toNat - lo.toNat + 4)
 
+/-- A carried range holds every byte of the record. -/
+def carries (r : Rec AVal) (p : Word × SWidth) : Bool := decide ((r.a - p.1).toNat + r.w.bytes ≤ p.2.bytes)
+
 /-- The receiver's checks before an instance of `L`, lifted with `cfg`: the pc, the known
 registers' constants, no store sharing a byte with the span of the code the region fetched, and
-each byte the program took as a constant known to be that constant. -/
+each byte the program took as a constant known to be that constant; after a port access, every
+fetched byte in a non-writable segment (no port write reaches it); when the region writes the stores
+into the port, every store record held by one of its carried ranges. -/
 def AState.check (e : Elf) (A : AState) (cfg : Cfg) (L : Lifted) (pc : Word) : Bool :=
   let (lo, len) := codeSpan L.fin.pcs
   A.pc == pc && cfg.known.all (fun p => A.reg p.1 == .const p.2) &&
     A.log.all (fun r => !r.overlaps lo len) &&
-    L.fin.roms.all (fun x => (cfg.rom x).isSome && A.byteC e x == cfg.rom x)
+    L.fin.roms.all (fun x => (cfg.rom x).isSome && A.byteC e x == cfg.rom x) &&
+    (A.acc.isEmpty || L.fin.pcs.all fun p => (List.range 4).all fun i => (e.romByte (p + BitVec.ofNat 64 i)).isSome) && (!L.fin.flushed || A.log.all fun r => cfg.carry.any (carries r))
 
 /-- `AState.check` with the stores' bytes in a table built once (`byteC_map`). -/
 def AState.checkF (e : Elf) (A : AState) (cfg : Cfg) (L : Lifted) (pc : Word) : Bool :=
@@ -207,7 +241,8 @@ def AState.checkF (e : Elf) (A : AState) (cfg : Cfg) (L : Lifted) (pc : Word) : 
     L.fin.roms.all (fun x => (cfg.rom x).isSome &&
       (match M[x.toNat]? with
         | some v => v
-        | none => some (e.imageByte x)) == cfg.rom x)
+        | none => A.imageC e x) == cfg.rom x) &&
+    (A.acc.isEmpty || L.fin.pcs.all fun p => (List.range 4).all fun i => (e.romByte (p + BitVec.ofNat 64 i)).isSome) && (!L.fin.flushed || A.log.all fun r => cfg.carry.any (carries r))
 
 @[csimp] theorem AState.check_eq_F : @AState.check = @AState.checkF := by
   funext e A cfg L pc
@@ -221,17 +256,28 @@ def symA (L : Lifted) (k : Nat) (A : AState) : Sym → Option AVal
   | .init r => some (A.reg r)
   | .off .. => none
 
+/-- A port access of instance `k` of `L` as the receiver names its words: the key's and the written
+word's output words, and the port-read word (the instance's word after its outputs). -/
+def accA (L : Lifted) (k : Nat) (x : PA) : AAcc :=
+  let rd : AVal := .out k (L.prog.outputs.length + (x.rd - L.cfg.srcs.length))
+  ⟨.out k (L.prog.outputs.idxOf x.key), rd, match x.wr with
+    | some w => .out k (L.prog.outputs.idxOf w)
+    | none => rd⟩
+
 /-- The abstract state after instance `k` of `L`: stores of earlier instances that the instance
-overwrote entirely are dropped. -/
+overwrote entirely are dropped, and all of them when the instance wrote the stores into the port;
+its port accesses are appended. -/
 def AState.next (L : Lifted) (k : Nat) (A : AState) : Option AState :=
   if (List.finRange 32).all (fun r => (symA L k A (L.fin.rd r)).isSome) &&
-      L.fin.log.all (fun r => (symA L k A r.y).isSome) then
+      L.fin.log.all (fun r => (symA L k A r.y).isSome) &&
+      L.fin.acc.all (fun x => L.prog.outputs.contains x.key && x.wr.all L.prog.outputs.contains) then
     some { pc := L.fin.pc
            regs := (List.range 32).map fun i => if h : i < 32 then (symA L k A (L.fin.rd ⟨i, h⟩)).getD (.const 0)
              else .const 0
-           log := A.log.filter (fun r => !L.fin.log.any (r.within ·)) ++
+           log := (if L.fin.flushed then [] else A.log.filter (fun r => !L.fin.log.any (r.within ·))) ++
              L.fin.log.map fun r => { r with y := (symA L k A r.y).getD (.const 0) }
-           outLen := A.outLen + L.fin.out.size }
+           outLen := A.outLen + L.fin.out.size
+           acc := A.acc ++ L.fin.acc.toList.map (accA L k) }
   else none
 
 /-- The output words the receiver pins: each condition register to `1`, and each output byte the
@@ -254,24 +300,24 @@ def AState.pins (L : Lifted) (A : AState) (pub : List (BitVec 8)) : Option (List
 /-- `reps` instances of `L` from instance number `k` in state `A`: each one's program, the sources of
 its input words and its pinned output words, and the abstract state after them. -/
 def expandReps (e : Elf) (pub : List (BitVec 8)) (g : Seg) (cfg : Cfg) (L : Lifted) :
-    Nat → Nat → AState → Option (AState × List (Inst (Prog 64)))
+    Nat → Nat → AState → Option (AState × List (Inst (Prog 64 × Nat)))
   | 0, _, A => some (A, [])
   | r + 1, k, A =>
     if A.check e cfg L g.pc then
       match A.links e g.srcs, A.pins L pub, A.next L k with
       | some ls, some ps, some A' =>
-        (expandReps e pub g cfg L r (k + 1) A').map fun res => (res.1, ⟨L.prog, ls, ps⟩ :: res.2)
+        (expandReps e pub g cfg L r (k + 1) A').map fun res => (res.1, ⟨(L.prog, g.nport), ls, ps⟩ :: res.2)
       | _, _, _ => none
     else none
 
-instance : Inhabited (Inst (Prog 64)) := ⟨⟨⟨0, [], []⟩, [], []⟩⟩
+instance : Inhabited (Inst (Prog 64 × Nat)) := ⟨⟨(⟨0, [], []⟩, 0), [], []⟩⟩
 
 /-- **One segment of the plan**, from instance number `k` in state `A`: its region lifted once with
 every constant `A` knows (`segCfg`), then `reps` instances of the lifted program. This is the
 segment tier's `next` (`RvLift.Arx.liftTier`); a plan's instances are `Tier.expand` of it from
 `AState.init`. -/
 def segNext (e : Elf) (pub : List (BitVec 8)) (A : AState) (k : Nat) (g : Seg) :
-    Option (AState × List (Inst (Prog 64))) :=
+    Option (AState × List (Inst (Prog 64 × Nat))) :=
   let cfg := segCfg e A g
   match lift cfg g.pc g.n g.dirs with
   | some L => expandReps e pub g cfg L.flat g.reps k A
@@ -281,6 +327,6 @@ def segNext (e : Elf) (pub : List (BitVec 8)) (A : AState) (k : Nat) (g : Seg) :
 def AState.exits (e : Elf) (A : AState) (pub : List (BitVec 8)) : Bool :=
   aligned4 A.pc && decode (e.codeWord A.pc) == some .ecall && A.reg ABI.regA7 == .const ABI.callExit &&
     A.reg ABI.regA0 == .const 0 && A.outLen == pub.length &&
-    A.log.all fun r => !r.overlaps A.pc 4
+    (A.log.all fun r => !r.overlaps A.pc 4) && (A.acc.isEmpty || (List.range 4).all fun i => (e.romByte (A.pc + BitVec.ofNat 64 i)).isSome)
 
 end RvLift.Arx

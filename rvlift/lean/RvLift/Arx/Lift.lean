@@ -306,15 +306,45 @@ def B.ext (b : B) (op : LOp) (x : Sym) : Option (B × Sym) :=
 /-! ## The region -/
 
 /-- What the lifter needs besides the code: the program's read-only bytes, its inputs, and the
-registers whose values at entry are known. -/
+registers whose values at entry are known; for the memory port, the stores made before the region
+that the receiver carries as wiring (`carry`: their addresses and widths), the bytes no store
+reaches (`ro`: the ELF's non-writable segments), and how many port reads the program takes as
+inputs after `srcs` (`nport`). With `nport = 0` the lifter makes no port access. -/
 structure Cfg where
   code : Word → BitVec 32
   rom : Word → Option (BitVec 8)
   srcs : List Src
   known : List (Reg × Word)
+  carry : List (Word × SWidth) := []
+  ro : Word → Bool := fun _ => false
+  nport : Nat := 0
 
 /-- The eight read-only bytes from `a` (zero where there are none). -/
 def Cfg.romWord (cfg : Cfg) (a : Word) : Word := Mem.read64 (fun x => (cfg.rom x).getD 0) a
+
+/-! ## The memory port
+
+Loads and stores the lifter cannot forward are **accesses of one memory argument**, the port. Its
+cells are aligned eight-byte words; a cell's key is its address. An access at address `base + c`
+(a register part and a constant part) has the key `keyOf (base + (c &&& ~~~7))` and the byte offset
+`c &&& 7`, which must leave the access inside the cell. The lifter does not check that the base is
+aligned: the port holds aligned keys only, so an access whose key is not aligned has no consistent
+memory. Each access reads a word (a port-read input of the program, after the inputs `Cfg.srcs`)
+and writes one (a register of the program: what a store merges into the cell, or for a load the
+word it read). `RvLift.Arx.PortRun` says what the accesses must satisfy. -/
+
+/-- The address translation applied before a cell is taken: the identity. A table of the pages a
+region touches (virtual page to physical page, each entry checked once by its walk) is what
+replaces it; `B.portKey` is where the lifter applies it. -/
+def keyOf (a : Word) : Word := a
+
+/-- A port access as the program holds it: the key's register, the port-read input register, and
+the written word's register (`none`: a read, which writes back the word it read). -/
+structure PA where
+  key : Nat
+  rd : Nat
+  wr : Option Nat
+  deriving DecidableEq, Repr
 
 structure St where
   pc : Word
@@ -334,6 +364,15 @@ structure St where
   roms : Array Word
   /-- The output bytes written, each the low byte of a word. -/
   out : Array Sym
+  /-- The port accesses made so far, in order. -/
+  acc : Array PA := #[]
+  /-- The stores before the first port access (the carried ones and the region's) have been
+  written into the port: memory is then the port's cells under `log`, and only `log` and the
+  bytes `Cfg.ro` are forwarded. -/
+  flushed : Bool := false
+  /-- How many times the log was written into the port, and how many records it held. -/
+  nfl : Nat := 0
+  nflr : Nat := 0
 
 /-- A register as an operand: `x0` is zero. -/
 def St.rd (σ : St) (r : Reg) : Sym := if r = 0 then .const 0 else σ.regs r
@@ -342,18 +381,52 @@ def St.rd (σ : St) (r : Reg) : Sym := if r = 0 then .const 0 else σ.regs r
 def St.set (σ : St) (rd : Reg) (y : Sym) : St :=
   if rd = 0 then σ else { σ with regs := fun r => if r = rd then y else σ.regs r }
 
+/-- A read-only byte the lifter may take as a constant: one of `Cfg.rom`, and after the stores were
+written into the port (`St.flushed`) one no store reaches (`Cfg.ro`). -/
+def St.romOk (cfg : Cfg) (σ : St) (x : Word) : Bool := (cfg.rom x).isSome && (!σ.flushed || cfg.ro x)
+
+/-- The bytes `i, i+1, …` of the `k` bytes at `a + i` put into `acc` at their places, byte by byte:
+each from the newest record that covers it (shifted down to the byte, masked, shifted up), or a
+read-only constant. -/
+def St.mergeBytes (cfg : Cfg) (a : Word) : Nat → Nat → St → Sym → Option (St × Sym)
+  | 0, _, σ, acc => some (σ, acc)
+  | k + 1, i, σ, acc =>
+    let x := a + BitVec.ofNat 64 i
+    match σ.log.reverse.find? (·.covers x) with
+    | some r =>
+      (σ.b.shr (8 * (x - r.a).toNat) r.y).bind fun p1 => (p1.1.and p1.2 (.const 0xff)).bind fun p2 =>
+        (p2.1.shl (8 * i) p2.2).bind fun p3 => (p3.1.xor acc p3.2).bind fun p4 =>
+          St.mergeBytes cfg a k (i + 1) { σ with b := p4.1 } p4.2
+    | none =>
+      if σ.romOk cfg x then
+        (σ.b.xor acc (.const (((cfg.rom x).getD 0).setWidth 64 <<< (8 * i)))).bind fun p =>
+          St.mergeBytes cfg a k (i + 1) { σ with b := p.1, roms := σ.roms.push x } p.2
+      else none
+
 /-- The `n` bytes at `a` as a word holding them from byte `d` on: the newest record sharing a
 byte with them if it holds them all, else (no record shares one) the read-only bytes, else an
-input word. The read-only addresses are noted. -/
+input word, else (records share some of them) the bytes put together one by one from records and
+read-only bytes (`St.mergeBytes`). The read-only addresses are noted. After the stores were written
+into the port (`St.flushed`) only the log and the bytes no store reaches are forwarded. -/
 def St.bytesAt (cfg : Cfg) (σ : St) (a : Word) (n : Nat) : Option (St × Sym × Nat) :=
   match σ.log.reverse.find? (·.overlaps a n) with
-  | some r => if (a - r.a).toNat + n ≤ r.w.bytes then some (σ, r.y, (a - r.a).toNat) else none
+  | some r => if (a - r.a).toNat + n ≤ r.w.bytes then some (σ, r.y, (a - r.a).toNat)
+    else (St.mergeBytes cfg a n 0 σ (.const 0)).map fun p => (p.1, p.2, 0)
   | none =>
-    if (List.range n).all fun i => (cfg.rom (a + BitVec.ofNat 64 i)).isSome then
+    if (List.range n).all fun i => σ.romOk cfg (a + BitVec.ofNat 64 i) then
       some ({ σ with roms := σ.roms ++ ((List.range n).map fun i => a + BitVec.ofNat 64 i).toArray },
         .const (cfg.romWord a), 0)
-    else if Src.mem a ∈ cfg.srcs then some (σ, .reg (cfg.srcs.idxOf (.mem a)) ones, 0)
+    else if !σ.flushed && Src.mem a ∈ cfg.srcs then some (σ, .reg (cfg.srcs.idxOf (.mem a)) ones, 0)
     else none
+
+/-- The `n` bytes at `a` as they were at the region's entry, from byte `0` of a word: read-only
+bytes, or an input word. -/
+def St.entryVal (cfg : Cfg) (σ : St) (a : Word) (n : Nat) : Option (St × Sym) :=
+  if (List.range n).all fun i => (cfg.rom (a + BitVec.ofNat 64 i)).isSome then
+    some ({ σ with roms := σ.roms ++ ((List.range n).map fun i => a + BitVec.ofNat 64 i).toArray },
+      .const (cfg.romWord a))
+  else if Src.mem a ∈ cfg.srcs then some (σ, .reg (cfg.srcs.idxOf (.mem a)) ones)
+  else none
 
 /-- Append the byte at `a` to the output. -/
 def St.outByte (cfg : Cfg) (σ : St) (a : Word) : Option St :=
@@ -365,6 +438,76 @@ def St.outByte (cfg : Cfg) (σ : St) (a : Word) : Option St :=
 def St.writeOut (cfg : Cfg) : St → Word → Nat → Option St
   | σ, _, 0 => some σ
   | σ, a, n + 1 => (σ.outByte cfg a).bind fun σ => σ.writeOut cfg (a + 1) n
+
+/-! ## Port accesses -/
+
+/-- The port's key of the address `base + c` (`c` a multiple of `8`), in a register: `keyOf` of the
+address. On a register's value `keyOf` is the identity, so the register is the address's. -/
+def B.portKey (b : B) (base : Sym) (c : Word) : Option (B × Nat) :=
+  (b.add base (.const c)).bind fun p => match p.2 with
+    | .const x => p.1.asReg (.const (keyOf x))
+    | y => p.1.asReg y
+
+/-- The mask of the `w` bytes from byte `d` of a word. -/
+def cellMask (d : Nat) (w : SWidth) : Word := (BitVec.allOnes 64 >>> (64 - 8 * w.bytes)) <<< (8 * d)
+
+/-- The cell word a store of `w` bytes of `v` at byte `d` leaves when the cell held register
+`rd`'s word, in a register: `v` itself for a whole word, else `(rd ∧ ¬mask) ⊕ ((v ≪ 8d) ∧ mask)`. -/
+def B.merge (b : B) (rd : Nat) (v : Sym) (d : Nat) (w : SWidth) : Option (B × Nat) :=
+  if w = .sd ∧ d = 0 then b.asReg v
+  else
+    let p1 := b.andc rd ones (~~~(cellMask d w))
+    (p1.1.shl (8 * d) v).bind fun p2 => (p2.1.and p2.2 (.const (cellMask d w))).bind fun p3 =>
+      (p3.1.xor p1.2 p3.2).bind fun p4 => p4.1.asReg p4.2
+
+/-- A port access is possible: the log is in the port, and an input word is left for its read. -/
+def St.portReady (cfg : Cfg) (σ : St) : Bool := σ.flushed && σ.log.isEmpty && decide (σ.acc.size < cfg.nport)
+
+/-- **A load through the port** of `op`'s width at `base + c`: the cell's word is the next port read,
+and the load's value is that word shifted down by the byte offset, extended. -/
+def St.portLoad (cfg : Cfg) (σ : St) (op : LOp) (base : Sym) (c : Word) : Option (St × Sym) :=
+  if σ.portReady cfg && decide ((c &&& 7).toNat + op.width.bytes ≤ 8) then
+    (σ.b.portKey base (c &&& ~~~7)).bind fun pk =>
+      let rd := cfg.srcs.length + σ.acc.size
+      (pk.1.shr (8 * (c &&& 7).toNat) (.reg rd ones)).bind fun p1 => (p1.1.ext op p1.2).map fun p2 =>
+        ({ σ with b := p2.1, acc := σ.acc.push ⟨pk.2, rd, none⟩ }, p2.2)
+  else none
+
+/-- **A store through the port** of `w` bytes of `v` at `base + c`: the cell's word is the next port
+read, and the access writes the cell with the store's bytes merged in. -/
+def St.portStore (cfg : Cfg) (σ : St) (base : Sym) (c : Word) (w : SWidth) (v : Sym) : Option St :=
+  if σ.portReady cfg && decide ((c &&& 7).toNat + w.bytes ≤ 8) then
+    (σ.b.portKey base (c &&& ~~~7)).bind fun pk =>
+      let rd := cfg.srcs.length + σ.acc.size
+      (pk.1.merge rd v (c &&& 7).toNat w).map fun p =>
+        { σ with b := p.1, acc := σ.acc.push ⟨pk.2, rd, some p.2⟩ }
+  else none
+
+/-- The cell holding the `w` bytes at `a` holds no byte no store reaches. -/
+def cellFree (cfg : Cfg) (a : Word) : Bool :=
+  (List.range 8).all fun i => !cfg.ro ((a &&& ~~~7) + BitVec.ofNat 64 i)
+
+/-- Write one store record into the port: the cell holding it is read, and written with the
+record's bytes merged in. -/
+def St.flushOne (cfg : Cfg) (σ : St) (r : Rec Sym) : Option St :=
+  if decide (σ.acc.size < cfg.nport) && decide ((r.a &&& 7).toNat + r.w.bytes ≤ 8) && cellFree cfg r.a then
+    (σ.b.portKey (.const (r.a &&& ~~~7)) 0).bind fun pk =>
+      let rd := cfg.srcs.length + σ.acc.size
+      (pk.1.merge rd r.y (r.a &&& 7).toNat r.w).map fun p =>
+        { σ with b := p.1, acc := σ.acc.push ⟨pk.2, rd, some p.2⟩, nflr := σ.nflr + 1 }
+  else none
+
+/-- Write the records into the port, oldest first. -/
+def St.flushRecs (cfg : Cfg) : List (Rec Sym) → St → Option St
+  | [], σ => some σ
+  | r :: rs, σ => (σ.flushOne cfg r).bind (St.flushRecs cfg rs)
+
+/-- Write the stores made before the region (`Cfg.carry`) into the port, each with the bytes it
+covers at the region's entry. -/
+def St.flushCarry (cfg : Cfg) : List (Word × SWidth) → St → Option St
+  | [], σ => some σ
+  | (a, w) :: rs, σ => (σ.entryVal cfg a w.bytes).bind fun p =>
+      (p.1.flushOne cfg ⟨a, w, p.2⟩).bind (St.flushCarry cfg rs)
 
 /-- The register holding `r_i`'s value whole: `r_i` itself when it is an input or a product or copy
 register, which the multiplier reads as committed words, else a copy of it. -/
@@ -466,22 +609,41 @@ def St.branchTo (σ : St) (p : B × Sym) (pc' : Word) : Option St :=
 
 /-! ## One instruction, from its meaning -/
 
-/-- **A term's value in the lifter**: registers and the pc as the lifter holds them, operators by
-`Op1.sym` / `Op2.sym`, a load at a constant address through the stores and read-only bytes
-(`St.bytesAt`). The state changes only in its ops and read-only reads. -/
+/-- **A term's value in the lifter**: registers and the pc as the lifter holds them, an operator on
+constants folded (`Op1.eval`, `Op2.eval`), other operators by `Op1.sym` / `Op2.sym`; a load's
+address as a value and a constant (the `.addr` shape `rs1 + imm`: the base register and the
+immediate), at a constant address through the stores and read-only bytes (`St.bytesAt`), else
+through the port (`St.portLoad`). The state changes only in its ops, read-only reads and port
+reads. -/
 def _root_.RvLift.Isa.Term.sym (cfg : Cfg) : Term → St → Option (St × Sym)
   | .reg r, σ => some (σ, σ.rd r)
   | .pc, σ => some (σ, .const σ.pc)
   | .imm c, σ => some (σ, .const c)
   | .un f a, σ => (a.sym cfg σ).bind fun p =>
-      (f.sym p.1.b p.2).map fun q => ({ p.1 with b := q.1 }, q.2)
-  | .bin f a c, σ => (a.sym cfg σ).bind fun p => (c.sym cfg p.1).bind fun p' =>
-      (f.sym p'.1.b p.2 p'.2).map fun q => ({ p'.1 with b := q.1 }, q.2)
-  | .load op a, σ => (a.sym cfg σ).bind fun p =>
       match p.2 with
-      | .const addr => (p.1.bytesAt cfg addr op.width.bytes).bind fun r =>
-          ((r.1.b.shr (8 * r.2.2) r.2.1).bind fun q => q.1.ext op q.2).map fun q => ({ r.1 with b := q.1 }, q.2)
-      | _ => none
+      | .const x => some (p.1, .const (f.eval x))
+      | y => (f.sym p.1.b y).map fun q => ({ p.1 with b := q.1 }, q.2)
+  | .bin f a c, σ => (a.sym cfg σ).bind fun p => (c.sym cfg p.1).bind fun p' =>
+      match p.2, p'.2 with
+      | .const x, .const z => some (p'.1, .const (f.eval x z))
+      | y, z => (f.sym p'.1.b y z).map fun q => ({ p'.1 with b := q.1 }, q.2)
+  | .load op a, σ =>
+    (match a with
+      | .un (.i .addi imm) a' => (a'.sym cfg σ).map fun (p : St × Sym) => (p.1, p.2, imm.signExtend 64)
+      | a => (a.sym cfg σ).map fun (p : St × Sym) => (p.1, p.2, (0 : Word)) : Option (St × Sym × Word)).bind fun p =>
+      match p.2.1 with
+      | .const x =>
+        match p.1.bytesAt cfg (x + p.2.2) op.width.bytes with
+        | some r => ((r.1.b.shr (8 * r.2.2) r.2.1).bind fun q => q.1.ext op q.2).map fun q => ({ r.1 with b := q.1 }, q.2)
+        | none => p.1.portLoad cfg op (.const x) p.2.2
+      | y => p.1.portLoad cfg op y p.2.2
+
+/-- An address term as a value and a constant, as `Term.sym`'s load case reads it: `rs1 + imm` (the
+`.addr` shape) as the base's value and the immediate, any other term as its value and `0`. -/
+def _root_.RvLift.Isa.Term.addrSym (cfg : Cfg) (a : Term) (σ : St) : Option (St × Sym × Word) :=
+  match a with
+  | .un (.i .addi imm) a' => (a'.sym cfg σ).map fun p => (p.1, p.2, imm.signExtend 64)
+  | a => (a.sym cfg σ).map fun p => (p.1, p.2, (0 : Word))
 
 /-- The written register and value of a meaning, in the lifter. -/
 def St.writeSym (cfg : Cfg) (m : Sem) (σ : St) : Option (St × Option (Reg × Sym)) :=
@@ -489,18 +651,33 @@ def St.writeSym (cfg : Cfg) (m : Sem) (σ : St) : Option (St × Option (Reg × S
   | some (rd, t) => (t.sym cfg σ).map fun p => (p.1, some (rd, p.2))
   | none => some (σ, none)
 
-/-- The store record of a meaning, in the lifter: its address must be a constant. -/
-def St.storeSym (cfg : Cfg) (m : Sem) (σ : St) : Option (St × Option (Rec Sym)) :=
-  match m.store with
-  | some (wd, a, v) => (a.sym cfg σ).bind fun q =>
-      match q.2 with
-      | .const addr => (v.sym cfg q.1).map fun r => (r.1, some ⟨addr, wd, r.2⟩)
-      | _ => none
-  | none => some (σ, none)
+/-- A meaning's store as the lifter holds it before making it: none, a record at a constant
+address, or a store through the port of `w` bytes of `v` at `base + c`. -/
+inductive SEff where
+  | none
+  | record (r : Rec Sym)
+  | port (base : Sym) (c : Word) (w : SWidth) (v : Sym)
+  deriving Repr
 
-/-- The written value and the store record of a meaning, in the lifter. -/
-def St.effects (cfg : Cfg) (m : Sem) (σ : St) : Option (St × Option (Reg × Sym) × Option (Rec Sym)) :=
+/-- The store of a meaning, in the lifter: at a constant address a record, else a port store. -/
+def St.storeSym (cfg : Cfg) (m : Sem) (σ : St) : Option (St × SEff) :=
+  match m.store with
+  | some (wd, a, v) => (a.addrSym cfg σ).bind fun q =>
+      match q.2.1 with
+      | .const x => (v.sym cfg q.1).map fun r => (r.1, .record ⟨x + q.2.2, wd, r.2⟩)
+      | base => (v.sym cfg q.1).map fun r => (r.1, .port base q.2.2 wd r.2)
+  | none => some (σ, .none)
+
+/-- The written value and the store of a meaning, in the lifter. -/
+def St.effects (cfg : Cfg) (m : Sem) (σ : St) : Option (St × Option (Reg × Sym) × SEff) :=
   (σ.writeSym cfg m).bind fun p => (p.1.storeSym cfg m).map fun q => (q.1, p.2, q.2)
+
+/-- Make the store once every term of the meaning is read: a record goes to the log at `commit`,
+a port store is its access now. -/
+def St.storeAct (cfg : Cfg) (σ : St) : SEff → Option (St × Option (Rec Sym))
+  | .none => some (σ, none)
+  | .record r => some (σ, some r)
+  | .port base c w v => (σ.portStore cfg base c w v).map fun σ' => (σ', none)
 
 /-- A store record appended to the log, dropping the records it covers. -/
 def St.storeRec (σ : St) : Option (Rec Sym) → St
@@ -537,10 +714,12 @@ def St.liftSem (cfg : Cfg) (σ : St) (m : Sem) (dirs : List Bool) : Option (St �
   match m.next with
   | .ecall => σ.liftEcall cfg dirs
   | .ebreak => none
-  | .fall => (σ.effects cfg m).map fun e => (e.1.commit e.2.1 e.2.2 (σ.pc + 4), dirs)
+  | .fall => (σ.effects cfg m).bind fun e => (e.1.storeAct cfg e.2.2).map fun f =>
+      (f.1.commit e.2.1 f.2 (σ.pc + 4), dirs)
   | .jump t => (σ.effects cfg m).bind fun e => (t.sym cfg e.1).bind fun p =>
       match p.2 with
-      | .const v => if aligned4 v then some (p.1.commit e.2.1 e.2.2 v, dirs) else none
+      | .const v => if aligned4 v then (p.1.storeAct cfg e.2.2).map fun f => (f.1.commit e.2.1 f.2 v, dirs)
+        else none
       | _ => none
   | .branch op a b t =>
     match dirs with
@@ -550,8 +729,8 @@ def St.liftSem (cfg : Cfg) (σ : St) (m : Sem) (dirs : List Bool) : Option (St �
           match pt.2 with
           | .const v =>
             if d && !aligned4 v then none
-            else (pt.1.b.dirCond op pa.2 pb.2 d).bind fun q =>
-              ((pt.1.commit e.2.1 e.2.2 σ.pc).branchTo q (if d then v else σ.pc + 4)).map fun σ' => (σ', dirs')
+            else (pt.1.storeAct cfg e.2.2).bind fun f => (f.1.b.dirCond op pa.2 pb.2 d).bind fun q =>
+              ((f.1.commit e.2.1 f.2 σ.pc).branchTo q (if d then v else σ.pc + 4)).map fun σ' => (σ', dirs')
           | _ => none
 
 /-- An instruction's effect on the lifter's state, and the directions left: its meaning's
@@ -585,6 +764,14 @@ def St.forceLog (σ : St) : Nat → Nat → Option St
     match σ.log[k]? with
     | some e => (σ.force e.y).bind fun σ' => σ'.forceLog n (k + 1)
     | none => some σ
+
+/-- **Write the stores into the port**: every lazy sum of the log written, then (the first time)
+the stores made before the region (`St.flushCarry`), then the log, oldest first (`St.flushRecs`);
+the log is then empty and memory is the port's cells. -/
+def St.flush (cfg : Cfg) (σ : St) : Option St :=
+  (σ.forceLog σ.log.length 0).bind fun σ0 =>
+    (if σ0.flushed then some σ0 else St.flushCarry cfg cfg.carry σ0).bind fun σ1 =>
+      (St.flushRecs cfg σ1.log σ1).map fun σ2 => { σ2 with log := [], flushed := true, nfl := σ2.nfl + 1 }
 
 /-- Registers an instruction reads: its meaning's (`RvLift.Isa.Sem.readRegs`). -/
 def instrReads (i : Instr) : List Reg := (sem i).readRegs
@@ -654,7 +841,7 @@ def St.lookup (cfg : Cfg) (σ : St) (r : Nat) (m base : Word) (op : LOp) : Optio
   let addr (bs : List Word) : Word := base + assemble ps bs
   let T (bs : List Word) : Word := op.ext (cfg.romWord (addr bs))
   let cands := bitList k
-  if k ≤ 6 && cands.all (fun bs => (List.range n).all (fun i => (cfg.rom (addr bs + BitVec.ofNat 64 i)).isSome) &&
+  if k ≤ 6 && cands.all (fun bs => (List.range n).all (fun i => σ.romOk cfg (addr bs + BitVec.ofNat 64 i)) &&
       (σ.log.reverse.find? (·.overlaps (addr bs) n)).isNone) then
     let ops := anfBlock k T
     if decide (Dsig.Compiler.Arx.OpsWF k ops) && !ops.isEmpty &&
@@ -709,11 +896,19 @@ def St.lazy (cfg : Cfg) (σ : St) (i : Instr) (dirs : List Bool) : Option (St ×
     | [] => none
   | _ => none
 
-/-- An instruction's effect on the lifter's state, and the directions left. -/
+/-- An instruction's effect on the lifter's state, and the directions left: lazily, else with its
+operands written as its meaning says, else (when it needs the port) after the stores were written
+into the port (`St.flush`). -/
 def liftInstr (cfg : Cfg) (σ : St) (i : Instr) (dirs : List Bool) : Option (St × List Bool) :=
   match σ.lazy cfg i dirs with
   | some p => some p
-  | none => (σ.forceRegs (instrReads i)).bind fun σ' => liftCore cfg σ' i dirs
+  | none => (σ.forceRegs (instrReads i)).bind fun σ' =>
+    match liftCore cfg σ' i dirs with
+    | some p => some p
+    | none =>
+      if decide (σ'.acc.size < cfg.nport) && !(σ'.flushed && σ'.log.isEmpty) then
+        (σ'.flush cfg).bind fun σ'' => liftCore cfg σ'' i dirs
+      else none
 
 /-- Fetch, check and lift the instruction at the pc. -/
 def liftOne (cfg : Cfg) (σ : St) (dirs : List Bool) : Option (St × List Bool) :=
@@ -830,12 +1025,16 @@ def St.start (cfg : Cfg) (pc : Word) : St where
       | some c => .const c
       | none => if Src.reg r ∈ cfg.srcs then .reg (cfg.srcs.idxOf (.reg r)) ones else .init r
   log := []
-  b := ⟨cfg.srcs.length, #[]⟩
+  b := ⟨cfg.srcs.length + cfg.nport, #[]⟩
   conds := #[]
   pend := []
   pcs := #[]
   roms := #[]
   out := #[]
+  acc := #[]
+  flushed := false
+  nfl := 0
+  nflr := 0
 
 /-- A lifted region. -/
 structure Lifted where
@@ -853,17 +1052,20 @@ def symOut : Sym → List Nat
 machine register or a store, and each output byte (once). -/
 def outputsOf (σ : St) : List Nat :=
   let rs := ((List.finRange 32).flatMap fun r => symOut (σ.rd r)) ++ σ.log.flatMap (fun e => symOut e.y) ++
-    σ.out.toList.flatMap symOut
+    σ.out.toList.flatMap symOut ++ σ.acc.toList.flatMap fun x => x.key :: x.wr.toList
   σ.conds.toList ++ rs.eraseDups
 
-/-- No store shares a byte with an instruction the region fetched. -/
-def codeApart (σ : St) : Bool := σ.log.all fun r => σ.pcs.all fun p => !r.overlaps p 4
+/-- No store shares a byte with an instruction the region fetched; once the stores went into the port, every
+fetched byte is one no store reaches (`Cfg.ro`), so no port write reaches the code either. -/
+def codeApart (cfg : Cfg) (σ : St) : Bool :=
+  σ.log.all (fun r => σ.pcs.all fun p => !r.overlaps p 4) &&
+    (!σ.flushed || σ.pcs.all fun p => (List.range 4).all fun i => cfg.ro (p + BitVec.ofNat 64 i))
 
 /-- Lift `n` instructions from `pc` along `dirs` (every direction used). -/
 def lift (cfg : Cfg) (pc : Word) (n : Nat) (dirs : List Bool) : Option Lifted :=
   match liftN cfg n (St.start cfg pc) dirs with
   | some (σ, []) =>
-    if codeApart σ then σ.finish.map fun σ => ⟨cfg, σ, ⟨cfg.srcs.length, σ.b.ops.toList, outputsOf σ⟩⟩
+    if codeApart cfg σ then σ.finish.map fun σ => ⟨cfg, σ, ⟨cfg.srcs.length + cfg.nport, σ.b.ops.toList, outputsOf σ⟩⟩
     else none
   | _ => none
 

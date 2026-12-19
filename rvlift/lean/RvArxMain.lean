@@ -144,10 +144,11 @@ def statesAt (c : DCache) (s0 : IState) (ts : Array Nat) : Array IState := Id.ru
 
 /-- One step of the abstract state through `reps` instances of `L` from instance `k`: the state
 after them, or the registers and bytes on which an instance's state disagrees with the constants
-`L` was lifted with, or why the instances cannot be expanded. -/
+`L` was lifted with and the store records no carried range holds, or why the instances cannot be
+expanded. -/
 def tryReps (e : Elf) (pub : List (BitVec 8)) (g : Seg) (cfg : Cfg) (L : Lifted) :
-    Nat → Nat → AState → Array (Inst (Prog 64)) →
-      Except String (Sum (List Reg × List Word) (AState × Array (Inst (Prog 64))))
+    Nat → Nat → AState → Array (Inst (Prog 64 × Nat)) →
+      Except String (Sum (List Reg × List Word × List (Word × SWidth)) (AState × Array (Inst (Prog 64 × Nat))))
   | 0, _, A, acc => .ok (.inr (A, acc))
   | r + 1, k, A, acc => do
     if A.pc != g.pc then throw s!"instance {k}: the abstract pc {A.pc.toHex} is not the region's {g.pc.toHex}"
@@ -155,13 +156,15 @@ def tryReps (e : Elf) (pub : List (BitVec 8)) (g : Seg) (cfg : Cfg) (L : Lifted)
     -- `A.byteC` read off the stores' table (`byteC_map`)
     let M := recMap A.log
     let badB := L.fin.roms.toList.filter fun x =>
-      (match M[x.toNat]? with | some v => v | none => some (e.imageByte x)) != cfg.rom x
-    if !badR.isEmpty || !badB.isEmpty then return .inl (badR, badB.eraseDups)
-    unless A.check e cfg L g.pc do throw s!"instance {k}: a store covers the region's code"
+      (match M[x.toNat]? with | some v => v | none => A.imageC e x) != cfg.rom x
+    let badC := if L.fin.flushed then (A.log.filter fun r => !cfg.carry.any (carries r)).map fun r => (r.a, r.w)
+      else []
+    if !badR.isEmpty || !badB.isEmpty || !badC.isEmpty then return .inl (badR, badB.eraseDups, badC)
+    unless A.check e cfg L g.pc do throw s!"instance {k}: a store covers the region's code, or the code is not in a non-writable segment"
     let some ls := A.links e g.srcs | throw s!"instance {k}: an input word has no source"
     let some ps := A.pins L pub | throw s!"instance {k}: an output byte is not the public output's"
     let some A' := A.next L k | throw s!"instance {k}: a value of the final state is not known to the receiver"
-    tryReps e pub g cfg L r (k + 1) A' (acc.push ⟨L.prog, ls, ps⟩)
+    tryReps e pub g cfg L r (k + 1) A' (acc.push ⟨(L.prog, g.nport), ls, ps⟩)
 
 /-- The first instruction of a region the lifter refuses, found by bisecting on the prefix that
 lifts: its index, pc and decoding. `none` when every instruction lifts and the region's end does
@@ -184,8 +187,9 @@ def firstRefusal (cfg : Cfg) (pc : Word) (n : Nat) (dirs : List Bool) : Option (
 `s`: every register and byte `A` knows is taken as a constant, except those on which a later
 instance disagrees (`tryReps`), found by lifting again. -/
 partial def segOf (e : Elf) (c : DCache) (pub : List (BitVec 8)) (A : AState) (s : IState)
-    (pc : Word) (n reps : Nat) (dirs : List Bool) (k : Nat) (dReg : List Reg) (dByte : List Word) :
-    Except String (Seg × Lifted × AState × Array (Inst (Prog 64))) := do
+    (pc : Word) (n reps : Nat) (dirs : List Bool) (k : Nat) (dReg : List Reg) (dByte : List Word)
+    (cr : List (Word × SWidth)) :
+    Except String (Seg × Lifted × AState × Array (Inst (Prog 64 × Nat))) := do
   let known := (List.finRange 32).filterMap fun r =>
     if r.val ≠ 0 && !dReg.contains r then match A.reg r with
       | .const v => some (r, v)
@@ -194,16 +198,44 @@ partial def segOf (e : Elf) (c : DCache) (pub : List (BitVec 8)) (A : AState) (s
   let rom (x : UInt64) : Bool := !dByte.contains x.toBitVec && (A.byteC e x.toBitVec).isSome
   let (w, _) ← walk e c (fun r => known.any (·.1 == r)) rom n s {}
   unless w.dirs.toList == dirs do throw s!"region {pc.toHex}: the walk's branch directions differ from the trace's"
-  let g : Seg := { pc, n, dirs, reps, srcs := w.srcs.toList, known, drop := dByte }
+  let g0 : Seg := { pc, n, dirs, reps, srcs := w.srcs.toList, known, drop := dByte }
+  let refusal (cfg : Cfg) : String :=
+    match firstRefusal cfg pc n dirs with
+    | some (k, p, i) => s!"region {pc.toHex} ({n} instructions) does not lift: instruction {k} at {p.toHex}, {repr i}, is one the lifter does not take with these operands"
+    | none => s!"region {pc.toHex} ({n} instructions) does not lift: every instruction lifts, the region's end does not (pending conditions or a store over its code)"
+  -- without the port first: a region that lifts so is planned as before
+  let (g, L) ← match lift (segCfg e A g0) pc n dirs, cr.isEmpty with
+    | some L, true => pure (g0, L)
+    | _, _ =>
+      -- with the port: the carried ranges, their entry words as inputs, every input linkable
+      let carry := ((A.log.map fun r => (r.a, r.w)) ++ cr).eraseDups
+      let cfg0 := segCfg e A g0
+      let extra := carry.filterMap fun (a, wd) =>
+        if (List.range wd.bytes).all (fun i => (cfg0.rom (a + BitVec.ofNat 64 i)).isSome) then none else some (Src.mem a)
+      let srcs := ((g0.srcs ++ extra).eraseDups).filter fun x => (A.srcOf e x).isSome
+      let g1 : Seg := { g0 with srcs, carry, nport := 4 * n + 2 * carry.length + 64 }
+      match lift (segCfg e A g1) pc n dirs with
+      | none => throw (refusal (segCfg e A g1))
+      | some L1 =>
+        let g2 : Seg := { g1 with nport := L1.fin.acc.size }
+        match lift (segCfg e A g2) pc n dirs with
+        | some L2 => pure (g2, L2)
+        | none => throw s!"region {pc.toHex}: lifts with {g1.nport} port reads but not with the {g2.nport} it makes"
   let cfg := segCfg e A g
-  let some L := lift cfg pc n dirs
-    | match firstRefusal cfg pc n dirs with
-      | some (k, p, i) => throw s!"region {pc.toHex} ({n} instructions) does not lift: instruction {k} at {p.toHex}, {repr i}, is one the lifter does not take with these operands"
-      | none => throw s!"region {pc.toHex} ({n} instructions) does not lift: every instruction lifts, the region's end does not (pending conditions or a store over its code)"
   let L := L.flat
   match ← tryReps e pub g cfg L reps k A #[] with
   | .inr (A', insts) => return (g, L, A', insts)
-  | .inl (rs, bs) => segOf e c pub A s pc n reps dirs k (dReg ++ rs) (dByte ++ bs)
+  | .inl (rs, bs, cs) => segOf e c pub A s pc n reps dirs k (dReg ++ rs) (dByte ++ bs) (cr ++ cs)
+
+/-- The port part of a segment's plan line (empty when the segment makes no access): its port reads,
+its carried ranges (address:width in bytes), and each access as key output / port read / written output
+(`r`: a read). -/
+def portStr (g : Seg) (L : Lifted) : String :=
+  if g.nport == 0 then "" else
+    let outs := L.prog.outputs
+    let acc := L.fin.acc.toList.map fun x =>
+      s!"{outs.idxOf x.key}/{x.rd - g.srcs.length}/{match x.wr with | some w => toString (outs.idxOf w) | none => "r"}"
+    s!" port {g.nport} carry {",".intercalate (g.carry.map fun (a, w) => s!"{a.toHex}:{w.bytes}")} acc {",".intercalate acc}"
 
 def hex2 (n : Nat) : String :=
   let d := "0123456789abcdef".toList
@@ -242,13 +274,16 @@ def whole (path outDir : String) (unroll : Option Nat) (target : Nat) : IO UInt3
     s!"output {String.join (pub.map fun b => hex2 b.toNat)}"]
   let mut summary : Array String := #[]
   let mut total := 0
+  let mut nacc := 0
+  let mut nfl := 0
+  let mut nflr := 0
   let mut segs : Array Seg := #[]
   for h : gi in [0:regions.size] do
     let rg := regions[gi]
     let pc := (pcs[rg.start]!).toBitVec
     let dirs := dirsAt cache s0.mem pcs rg.start rg.n
     let some st := states[gi]? | IO.eprintln "no state"; return 1
-    let (g, L, A', insts) ← match segOf elf cache pub A st pc rg.n rg.reps dirs k [] [] with
+    let (g, L, A', insts) ← match segOf elf cache pub A st pc rg.n rg.reps dirs k [] [] [] with
       | .ok r => pure r
       | .error e => IO.eprintln e; return 1
     let p := L.prog
@@ -256,7 +291,7 @@ def whole (path outDir : String) (unroll : Option Nat) (target : Nat) : IO UInt3
     let file := s!"seg{gi}.arxp"
     unless empty do IO.FS.writeBinFile (outDir ++ "/" ++ file) (encode p)
     let dirStr := String.ofList (dirs.map fun d => if d then '1' else '0')
-    plan := plan.push s!"seg {gi} pc {pc.toHex} n {rg.n} reps {rg.reps} dirs {dirStr} known {",".intercalate (g.known.map fun (r, v) => s!"{r.val}={v.toHex}")} srcs {",".intercalate (g.srcs.map srcStr)} drop {",".intercalate (g.drop.map (·.toHex))} prog {if empty then "none" else file} inputs {p.inputs} advice {p.adviceWords} outputs {p.outputs.length} conds {L.fin.conds.size}"
+    plan := plan.push s!"seg {gi} pc {pc.toHex} n {rg.n} reps {rg.reps} dirs {dirStr} known {",".intercalate (g.known.map fun (r, v) => s!"{r.val}={v.toHex}")} srcs {",".intercalate (g.srcs.map srcStr)} drop {",".intercalate (g.drop.map (·.toHex))} prog {if empty then "none" else file} inputs {p.inputs} advice {p.adviceWords} outputs {p.outputs.length} conds {L.fin.conds.size}{portStr g L}"
     for j in [0:insts.size] do
       let ins := insts[j]!
       plan := plan.push s!"inst {k + j} seg {gi} links {" ".intercalate (ins.links.map avalStr)} pins {" ".intercalate (ins.pins.map fun (q, v) => s!"{q}={v.toHex}")}"
@@ -270,8 +305,11 @@ def whole (path outDir : String) (unroll : Option Nat) (target : Nat) : IO UInt3
     let init := match insts[0]? with
       | some ins => ins.links.map fun | .const c => s!"{c.toNat}" | _ => "0"
       | none => []
-    summary := summary.push s!"seg {gi} pc {pc.toHex} {rg.n} instructions x {rg.reps}: inputs {p.inputs} (memory {(g.srcs.filter fun | .mem _ => true | _ => false).length}), advice {p.adviceWords}, outputs {p.outputs.length} (conditions {L.fin.conds.size}), committed {p.inputs + p.adviceWords + p.outputs.length}{if empty then " (constant: nothing to prove)" else ""}; known {g.known.length} drop {g.drop.length}; chain {",".intercalate chain} ones {L.fin.conds.size} init {",".intercalate init}"
+    summary := summary.push s!"seg {gi} pc {pc.toHex} {rg.n} instructions x {rg.reps}: inputs {p.inputs} (memory {(g.srcs.filter fun | .mem _ => true | _ => false).length}), advice {p.adviceWords}, outputs {p.outputs.length} (conditions {L.fin.conds.size}), committed {p.inputs + p.adviceWords + p.outputs.length}{if empty then " (constant: nothing to prove)" else ""}; known {g.known.length} drop {g.drop.length}; chain {",".intercalate chain} ones {L.fin.conds.size} init {",".intercalate init}{if g.nport == 0 then "" else s!"; port: accesses {L.fin.acc.size} per instance ({L.fin.acc.size - L.fin.nflr} by instructions, {L.fin.nflr} records in {L.fin.nfl} flushes), carried ranges {g.carry.length}"}"
     total := total + rg.n * rg.reps
+    nacc := nacc + L.fin.acc.size * rg.reps
+    nfl := nfl + L.fin.nfl * rg.reps
+    nflr := nflr + L.fin.nflr * rg.reps
     segs := segs.push g
     k := k + insts.size
     A := A'
@@ -289,6 +327,7 @@ def whole (path outDir : String) (unroll : Option Nat) (target : Nat) : IO UInt3
   IO.FS.writeFile (outDir ++ "/plan.txt") ("\n".intercalate plan.toList ++ "\n")
   for l in summary do IO.println l
   IO.println s!"run: {pcs.size} instructions with the exit call, {total} in {regions.size} segments and {k} instances; output {pub.length} bytes"
+  IO.println s!"port: {nacc} accesses ({nacc - nflr} by instructions, {nflr} records in {nfl} flushes), {if total == 0 then 0 else nacc * 1000 / total} per 1000 instructions"
   IO.println s!"emitter ms: run {t1 - t0}, cut {t2 - t1}, states {t3 - t2}, segments {t4 - t3}, receiver's expand {t5 - t4}"
   return 0
 

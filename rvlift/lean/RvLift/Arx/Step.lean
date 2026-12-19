@@ -9,31 +9,49 @@ the abstract state's pc, lifted by the same lifter (`lift`) as a region of lengt
 words are read off the decoded instruction (`stepSeg`): every register it reads that the abstract
 state holds as a constant is a known constant (except a conditional branch's operands, which are
 input words, so its condition is a register the plan pins), every other register it reads is an
-input word, and a load whose bytes the abstract state does not know as constants reads the eight
-bytes at its address as an input word. A region carries the direction a conditional branch takes.
-Its `sound` is the segment tier's, at the segment `stepSeg` computes (`stepLiftTier`).
+input word, and a load at a constant address whose bytes the abstract state does not know as
+constants but links reads the eight bytes at its address as an input word. A region carries the
+direction a conditional branch takes. Its `sound` is the segment tier's, at the segment `stepSeg`
+computes (`stepLiftTier`).
+
+**Port accesses.** A load or store whose address is not a constant of the abstract state, or a
+load at a constant address whose bytes it neither knows nor links (`portAccess`), goes through the
+memory port: the region carries every store record of the abstract state into the port
+(`Seg.carry`: their ranges, each written into its cell with its entry bytes, known constants or
+the eight bytes at its address as an input word) and makes its access, so it has one port read
+per record and one more (`Seg.nport`). The lifter's first attempt, before the flush, refuses the
+access (the port is not ready), and its retry after `St.flush` makes it (`liftInstr`). For privileged
+code, where pointers are not constants, this is the main path.
 
 Everything about the instruction is read off its meaning (`RvLift.Isa.sem`): `covers i` is
 `(sem i).liftable` (every operator of its terms one the lifter takes, `Op1.total` / `Op2.total`; a
-load only at a constant address; a branch on registers by `beq`, `bne`, `bltu` or `bgeu`), and
-`operandsOk` asks that its address terms (load and store addresses, jump and branch targets) be
-constants of the abstract state (`Term.cval`). `liftSem_step` is the lifter's step on every such
-meaning, one proof from the operators' laws (`Op1.sym_plain`, `Op1.sym_const`, and the same for
-`Op2`). `stepNext_some` says it at every abstract state: if the pc holds an instruction with `covers = true`, the pc is aligned, no store of
-the abstract state covers the instruction, the output written so far fits the public output, and
-the instruction's operands are ones the abstract state names (`operandsOk`: a jump target, a load's
-or store's base register a constant, a load's bytes constants or one eight-byte store), then
-`next` gives the next abstract state and the instance.
+branch on registers by `beq`, `bne`, `bltu` or `bgeu`), and `operandsOk` asks that its jump and
+branch targets be aligned constants of the abstract state (`Term.cval`), a load's address be a
+constant whose bytes are known or linked or the load be a port access, and a store's address be
+a constant whose bytes are not the instruction's or the store be a port access (`portOk`: the
+instruction falls through and its bytes are non-writable, every store record lies in one cell of
+writable bytes with its entry bytes known or linked (`carryOk`), and the access lies inside its
+cell at the offset its immediate gives; whether the base register's value is aligned is left to the
+port's key set). `liftSem_step` is the lifter's step on every such meaning from a start state
+before or after the flush, one proof from the operators' laws (`Op1.sym_plain`, `Op2.sym_plain`,
+constant folding in `Term.sym`) and the port's readiness (`portLoad_some`, `portStore_some`,
+`flush_some`). `stepNext_some` says it at every abstract state: if the pc holds an instruction with
+`covers = true`, the pc is aligned, no store of the abstract state covers the instruction, its bytes
+are non-writable once the plan made a port access, the output written so far fits the public
+output, and `operandsOk`, then `next` gives the next abstract state and the instance.
 
-`covers` leaves out what the lifter has no ops for: the M extension (products, quotients,
-remainders: `mul`, `mulw`), shifts by a register (`sll`, `srl`, `sra`, `sllw`, `srlw`, `sraw`),
-signed comparisons (`slt`, `slti`, `blt`, `bge`), and `ecall` and `ebreak` (the exit call ends the
-plan; `write` needs its arguments as constants and its bytes checked against the public output).
-`operandsOk` leaves out a jump through a register that holds an output word (the abstract pc is a
-constant), and a load or store whose address is not a constant the abstract state knows.
+`covers` leaves out what the lifter has no ops for: `mulh`, `mulhsu`, quotients and remainders,
+shifts by a register (`sll`, `srl`, `sra`, `sllw`, `srlw`, `sraw`), signed comparisons (`slt`,
+`slti`, `blt`, `bge`), and `ecall` and `ebreak` (the exit call ends the plan; `write` needs its
+arguments as constants and its bytes checked against the public output). `operandsOk` leaves out a
+jump through a register that holds an output word (the abstract pc is a constant), an access that
+straddles two cells, and a port access while a store record of the abstract state cannot be
+carried (it straddles two cells, its cell holds a non-writable byte, or its entry bytes are neither
+known nor one linked eight-byte word: a store narrower than eight bytes of an output word).
 
 `mixedTier` is `Tier.sumLib segTier stepTier`: a plan may use a one-instruction region wherever the
-lifter refuses a segment. `mixed_received` is `tier_received` at it.
+lifter refuses a segment. `mixed_received` is `tier_received` at it, with the node's memory argument
+(`MemRel`) and the key `rvKey`.
 -/
 
 namespace RvLift.Arx
@@ -345,25 +363,47 @@ theorem St.finish_some (σ : St) (hp : σ.pend = []) (ho : σ.out.size = 0) :
   dsimp only
   simp only [hcov, ite_true, h2, Option.bind_some, h3, hc]
 
+/-! ## Whether the stores went into the port, through the forcing and the region's end -/
+
+theorem St.force_flushed {σ σ' : St} {y : Sym} (h : σ.force y = some σ') : σ'.flushed = σ.flushed := by
+  unfold St.force at h
+  split at h
+  · obtain ⟨p, -, rfl⟩ := Option.map_eq_some_iff.1 h; rfl
+  · obtain rfl := Option.some.inj h; rfl
+
+theorem St.forceRegs_flushed : ∀ (rs : List Reg) {σ σ' : St}, σ.forceRegs rs = some σ' →
+    σ'.flushed = σ.flushed
+  | [], _, _, h => by obtain rfl := Option.some.inj h; rfl
+  | r :: rs, σ, σ', h => by
+    simp only [St.forceRegs] at h
+    obtain ⟨σ1, h1, h2⟩ := Option.bind_eq_some_iff.1 h
+    rw [St.forceRegs_flushed rs h2, St.force_flushed h1]
+
+theorem St.forceLog_flushed : ∀ (n k : Nat) {σ σ' : St}, σ.forceLog n k = some σ' →
+    σ'.flushed = σ.flushed
+  | 0, _, _, _, h => by obtain rfl := Option.some.inj h; rfl
+  | n + 1, k, σ, σ', h => by
+    simp only [St.forceLog] at h
+    split at h
+    · obtain ⟨σ1, h1, h2⟩ := Option.bind_eq_some_iff.1 h
+      rw [St.forceLog_flushed n (k + 1) h2, St.force_flushed h1]
+    · obtain rfl := Option.some.inj h; rfl
+
+theorem St.finish_flushed {σ σf : St} (h : σ.finish = some σf) : σf.flushed = σ.flushed := by
+  unfold St.finish at h
+  dsimp only at h
+  split at h
+  · simp only [Option.bind_eq_some_iff] at h
+    obtain ⟨σ2, h2, σ3, h3, h4⟩ := h
+    split at h4
+    · obtain rfl := Option.some.inj h4
+      rw [St.forceLog_flushed _ _ h3, St.forceRegs_flushed _ h2]
+    · cases h4
+  · cases h
 
 /-! ## The lifter's state after one instruction -/
 
-section frame
-variable (σ : St) (rd : Reg) (b : B) (y : Sym) (pc' : Word)
-
-@[simp] theorem St.wrTo_pend : (σ.wrTo rd b y pc').pend = σ.pend := by
-  unfold St.wrTo St.set; split <;> rfl
-@[simp] theorem St.wrTo_out : (σ.wrTo rd b y pc').out = σ.out := by
-  unfold St.wrTo St.set; split <;> rfl
-@[simp] theorem St.wrTo_pcs : (σ.wrTo rd b y pc').pcs = σ.pcs := by
-  unfold St.wrTo St.set; split <;> rfl
-@[simp] theorem St.wrTo_roms : (σ.wrTo rd b y pc').roms = σ.roms := by
-  unfold St.wrTo St.set; split <;> rfl
-@[simp] theorem St.wrTo_log : (σ.wrTo rd b y pc').log = σ.log := by
-  unfold St.wrTo St.set; split <;> rfl
-@[simp] theorem St.wr_eq : σ.wr rd b y = σ.wrTo rd b y (σ.pc + 4) := rfl
-
-end frame
+@[simp] theorem St.wr_eq (σ : St) (rd : Reg) (b : B) (y : Sym) : σ.wr rd b y = σ.wrTo rd b y (σ.pc + 4) := rfl
 
 theorem St.forceRegs_id : ∀ (rs : List Reg) (σ : St), (∀ r ∈ rs, (σ.rd r).isOff = false) →
     σ.forceRegs rs = some σ
@@ -379,7 +419,7 @@ and keeps everything else. -/
 theorem St.lazy_frame {cfg : Cfg} {σ σ' : St} {i : Instr} {dirs dirs' : List Bool}
     (hno : ∀ r, (σ.rd r).isOff = false) (h : σ.lazy cfg i dirs = some (σ', dirs')) :
     (∀ op rs1 rs2 imm, i ≠ .branch op rs1 rs2 imm) ∧ dirs' = dirs ∧ σ'.pend = σ.pend ∧ σ'.out = σ.out ∧
-      σ'.pcs = σ.pcs ∧ σ'.roms = σ.roms ∧ σ'.log = σ.log := by
+      σ'.pcs = σ.pcs ∧ σ'.roms = σ.roms ∧ σ'.log = σ.log ∧ σ'.flushed = σ.flushed := by
   unfold St.lazy at h
   split at h
   · split at h <;> first
@@ -502,44 +542,102 @@ def loadAddr (A : AState) (i : Instr) : Option (LOp × Word) :=
 def bytesKnown (e : Elf) (A : AState) (a : Word) (n : Nat) : Bool :=
   (List.range n).all fun j => (A.byteC e (a + BitVec.ofNat 64 j)).isSome
 
-/-- The region's input words: each register it reads that is not a known constant, and for a load
-whose bytes are not all constants the abstract state knows, the eight bytes at its address. -/
+/-- The address term of a load or store as the semantics writes it, `rs1 + imm` (`Term.addr`): the
+base register and the constant. -/
+def _root_.RvLift.Isa.Term.addrBase : Term → Option (Reg × Word)
+  | .un (.i .addi imm) (.reg r) => some (r, imm.signExtend 64)
+  | _ => none
+
+/-- The four bytes from `p` lie in non-writable segments, which no port write reaches. -/
+def codeRo (e : Elf) (p : Word) : Bool :=
+  (List.range 4).all fun j => (e.romByte (p + BitVec.ofNat 64 j)).isSome
+
+/-- A store record of the abstract state that a region's first port access can write into the
+port: it lies inside one cell, its cell holds no byte of a non-writable segment, and its bytes at
+the region's entry are constants the abstract state knows or an input word it links. -/
+def carryOk (e : Elf) (A : AState) (r : Rec AVal) : Bool :=
+  decide ((r.a &&& 7).toNat + r.w.bytes ≤ 8) &&
+    ((List.range 8).all fun j => (e.romByte ((r.a &&& ~~~7) + BitVec.ofNat 64 j)).isNone) &&
+    (bytesKnown e A r.a r.w.bytes || (A.srcOf e (.mem r.a)).isSome)
+
+/-- The instruction's load goes through the port: its address is not a constant of the abstract
+state, or its bytes are neither constants the abstract state knows nor an input word it links. -/
+def loadPort (e : Elf) (A : AState) (i : Instr) : Bool :=
+  match (sem i).write with
+  | some (_, .load op a) => match a.cval A.konst A.pc with
+    | some x => !(bytesKnown e A x op.width.bytes || (A.srcOf e (.mem x)).isSome)
+    | none => true
+  | _ => false
+
+/-- The instruction's store goes through the port: its address is not a constant of the abstract
+state. -/
+def storePort (A : AState) (i : Instr) : Bool :=
+  match (sem i).store with
+  | some (_, a, _) => (a.cval A.konst A.pc).isNone
+  | none => false
+
+/-- The instruction makes a port access. -/
+def portAccess (e : Elf) (A : AState) (i : Instr) : Bool := loadPort e A i || storePort A i
+
+/-- The region's input words: each register it reads that is not a known constant; for a load at
+a constant address whose bytes are not all constants the abstract state knows but which it links,
+the eight bytes at its address; and when the instruction makes a port access, the eight bytes at
+each store record whose bytes the abstract state does not know (what the flush writes into the
+port for it). -/
 def stepSrcs (e : Elf) (A : AState) (i : Instr) : List Src :=
   ((readRegs i).filter fun r => !(stepKnown A i).any (·.1 == r)).map Src.reg ++
-    match loadAddr A i with
-    | some (op, a) => if bytesKnown e A a op.width.bytes then [] else [.mem a]
-    | none => []
+    (match loadAddr A i with
+      | some (op, a) => if bytesKnown e A a op.width.bytes || (A.srcOf e (.mem a)).isNone then [] else [.mem a]
+      | none => []) ++
+    if portAccess e A i then (A.log.filter fun r => !bytesKnown e A r.a r.w.bytes).map (Src.mem ·.a) else []
 
-/-- The segment of the one instruction `i` at the abstract state's pc. -/
+/-- The segment of the one instruction `i` at the abstract state's pc. When it makes a port access,
+the region carries the abstract state's store records into the port (`carry`, one port read each)
+and makes its access (one more). -/
 def stepSeg (e : Elf) (A : AState) (i : Instr) (d : Bool) : Seg :=
   { pc := A.pc, n := 1, dirs := stepDir A i d, reps := 1, srcs := stepSrcs e A i,
-    known := stepKnown A i, drop := [] }
+    known := stepKnown A i, drop := [],
+    nport := if portAccess e A i then A.log.length + 1 else 0,
+    carry := if portAccess e A i then A.log.map fun r => (r.a, r.w) else [] }
 
 /-- **The one-instruction tier's `next`**: the instruction at the abstract state's pc, as the
 segment `stepSeg` (lifted once, one instance). `none` when no instruction decodes there or the
 lifter refuses it. -/
 def stepNext (e : Elf) (pub : List (BitVec 8)) (A : AState) (k : Nat) (d : Bool) :
-    Option (AState × List (Inst (Prog 64))) :=
+    Option (AState × List (Inst (Prog 64 × Nat))) :=
   match decode (e.codeWord A.pc) with
   | some i => segNext e pub A k (stepSeg e A i d)
   | none => none
 
+/-- A port access of `n` bytes at the address term `a` that a one-instruction region can make:
+the instruction falls through, its bytes lie in non-writable segments, every store record of the
+abstract state can be carried into the port (`carryOk`), and the address is `rs1 + imm` with the
+access inside the cell at byte `imm mod 8`. Whether the cell's key is aligned (the base register's
+value) is left to the port's key set. -/
+def portOk (e : Elf) (A : AState) (m : Sem) (a : Term) (n : Nat) : Bool :=
+  m.next == .fall && codeRo e A.pc && A.log.all (carryOk e A) &&
+    match a.addrBase with
+    | some (_, c) => decide ((c &&& 7).toNat + n ≤ 8)
+    | none => false
+
 /-- The instruction's operands are ones the abstract state names: a jump's target is a constant
-and aligned, a load's address is a constant whose bytes are constants or the value of one
-eight-byte store, and a store's address is a constant whose bytes are not the instruction's. -/
+and aligned; a load's address is a constant whose bytes are constants or the value of one
+eight-byte store, or the load is a port access (`portOk`); a store's address is a constant whose
+bytes are not the instruction's, or the store, writing no register, is a port access. -/
 def operandsOk (e : Elf) (A : AState) (i : Instr) : Bool :=
   (match (sem i).next with
     | .jump t | .branch _ _ _ t => (t.cval A.konst A.pc).any aligned4
     | _ => true) &&
   (match (sem i).write with
     | some (_, .load op a) => match a.cval A.konst A.pc with
-      | some x => bytesKnown e A x op.width.bytes || (A.srcOf e (.mem x)).isSome
-      | none => false
+      | some x => bytesKnown e A x op.width.bytes || (A.srcOf e (.mem x)).isSome ||
+          portOk e A (sem i) a op.width.bytes
+      | none => portOk e A (sem i) a op.width.bytes
     | _ => true) &&
   (match (sem i).store with
     | some (w, a, _) => match a.cval A.konst A.pc with
       | some x => !(⟨x, w, ()⟩ : Rec Unit).overlaps A.pc 4
-      | none => false
+      | none => (sem i).write.isNone && portOk e A (sem i) a w.bytes
     | none => true)
 
 /-! ## The start state of a one-instruction region -/
@@ -620,7 +718,8 @@ theorem start_plain {r : Reg} (hr : r ∈ instrReads i) (pc : Word) :
     · rename_i hn
       have hsrc : Src.reg r ∈ (stepCfg e A i d).srcs := by
         rw [stepCfg_srcs, stepSrcs]
-        refine List.mem_append_left _ (List.mem_map.2 ⟨r, List.mem_filter.2 ⟨mem_readRegs hr h0, ?_⟩, rfl⟩)
+        refine List.mem_append_left _ (List.mem_append_left _
+          (List.mem_map.2 ⟨r, List.mem_filter.2 ⟨mem_readRegs hr h0, ?_⟩, rfl⟩))
         have := knownOf_none hn
         simp only [Bool.not_eq_true', List.any_eq_false, beq_iff_eq]
         intro p hp
@@ -654,8 +753,32 @@ theorem start_branch (hb : isBranch i = true) {r : Reg} (hr : r ∈ instrReads i
     simp [Cfg.knownOf, stepCfg_known, stepKnown, hb]
   have hsrc : Src.reg r ∈ (stepCfg e A i d).srcs := by
     rw [stepCfg_srcs, stepSrcs]
-    refine List.mem_append_left _ (List.mem_map.2 ⟨r, List.mem_filter.2 ⟨mem_readRegs hr h0, ?_⟩, rfl⟩)
+    refine List.mem_append_left _ (List.mem_append_left _
+      (List.mem_map.2 ⟨r, List.mem_filter.2 ⟨mem_readRegs hr h0, ?_⟩, rfl⟩))
     simp [stepKnown, hb]
+  exact ⟨(stepCfg e A i d).srcs.idxOf (.reg r), by rw [start_rd]; simp [h0, hkn, hsrc]⟩
+
+/-- A register the instruction reads that the abstract state does not hold as a constant is an
+input word at the region's start. -/
+theorem start_reg {r : Reg} (hr : r ∈ instrReads i) (hk : A.konst r = none) (pc : Word) :
+    ∃ j, (St.start (stepCfg e A i d) pc).rd r = .reg j ones := by
+  have h0 : r ≠ 0 := by rintro rfl; simp [AState.konst, AState.reg] at hk
+  have hkn : (stepCfg e A i d).knownOf r = none := by
+    unfold Cfg.knownOf
+    rw [Option.map_eq_none_iff, List.find?_eq_none]
+    intro p hp hpr
+    simp only [decide_eq_true_eq] at hpr
+    have := stepKnown_const A i p hp
+    rw [hpr] at this
+    simp [AState.konst, this] at hk
+  have hsrc : Src.reg r ∈ (stepCfg e A i d).srcs := by
+    rw [stepCfg_srcs, stepSrcs]
+    refine List.mem_append_left _ (List.mem_append_left _
+      (List.mem_map.2 ⟨r, List.mem_filter.2 ⟨mem_readRegs hr h0, ?_⟩, rfl⟩))
+    have := knownOf_none hkn
+    simp only [Bool.not_eq_true', List.any_eq_false, beq_iff_eq]
+    intro p hp
+    exact this p hp
   exact ⟨(stepCfg e A i d).srcs.idxOf (.reg r), by rw [start_rd]; simp [h0, hkn, hsrc]⟩
 
 theorem start_noOff (cfg : Cfg) (pc : Word) (r : Reg) : ((St.start cfg pc).rd r).isOff = false := by
@@ -775,37 +898,6 @@ theorem Op2.sym_plain {f : Op2} (hf : f.total = true) (b : B) {x y : Sym} (hx : 
     simp only [Op2.sym]
     exact POk.bind (B.mul_ok b hx hy) fun p hp => B.shlSar_ok _ hp 0 0
 
-/-- A machine state to read the operators' laws at. -/
-def State.zero : State := ⟨0, fun _ => 0, fun _ => 0, [], [], .running⟩
-
-/-- **A taken operator on constants folds** to the semantics' value, writing no op. The value is
-`Op1.sym_res`'s. -/
-theorem Op1.sym_const {f : Op1} (hf : f.total = true) (b : B) (x : Word) :
-    f.sym b (.const x) = some (b, .const (f.eval x)) := by
-  obtain ⟨c, hc⟩ : ∃ c, f.sym b (.const x) = some (b, .const c) := by
-    cases f with
-    | i op imm =>
-      cases op <;> simp only [Op1.total, bne_self_eq_false, Bool.false_eq_true] at hf <;>
-        simp [Op1.sym, B.add, B.xor, B.or, B.and, B.ltu]
-    | s op sh => cases op <;> simp [Op1.sym, B.shl, B.shr, B.sar]
-    | sw op sh => cases op <;> simp [Op1.sym, B.shlSar, B.shlShr] <;> split <;> simp
-    | addiw imm => simp [Op1.sym, B.add, B.shlSar]
-  have r := Op1.sym_res (s0 := State.zero) (inp := List.replicate b.nin 0) (by simp) hc trivial
-  rw [hc]
-  exact congrArg (fun c => some (b, Sym.const c)) r.2.2
-
-theorem Op2.sym_const {f : Op2} (hf : f.total = true) (b : B) (x y : Word) :
-    f.sym b (.const x) (.const y) = some (b, .const (f.eval x y)) := by
-  obtain ⟨c, hc⟩ : ∃ c, f.sym b (.const x) (.const y) = some (b, .const c) := by
-    cases f with
-    | r op => cases op <;> simp [Op2.total] at hf <;> simp [Op2.sym, B.add, B.sub, B.xor, B.or, B.and, B.ltu]
-    | rw op => cases op <;> simp [Op2.total] at hf <;> simp [Op2.sym, B.add, B.sub, B.shlSar]
-    | m op => cases op <;> simp [Op2.total] at hf <;> simp [Op2.sym, B.mul, B.mulhu]
-    | mw op => cases op <;> simp [Op2.total] at hf; simp [Op2.sym, B.mul, B.shlSar]
-  have r := Op2.sym_res (s0 := State.zero) (inp := List.replicate b.nin 0) (by simp) hc trivial trivial
-  rw [hc]
-  exact congrArg (fun c => some (b, Sym.const c)) r.2.2
-
 /-- A term of taken operators over constant and register operands gives a constant or a register,
 and changes only the ops. -/
 theorem Term.sym_plain (cfg : Cfg) : ∀ (t : Term) (σ : St), t.total = true →
@@ -817,46 +909,48 @@ theorem Term.sym_plain (cfg : Cfg) : ∀ (t : Term) (σ : St), t.total = true �
   | .un f a, σ, ht, hr => by
     simp only [Term.total, Bool.and_eq_true] at ht
     obtain ⟨b1, x, h1, hx⟩ := Term.sym_plain cfg a σ ht.2 hr
-    obtain ⟨q, hq, hq2⟩ := Op1.sym_plain ht.1 b1 hx
-    exact ⟨q.1, q.2, by simp only [Term.sym, h1, Option.bind_some, hq, Option.map_some] <;> rfl, hq2⟩
+    rcases Sym.plain_cases hx with ⟨c, rfl⟩ | ⟨i, m, rfl⟩
+    · exact ⟨b1, .const (f.eval c), by simp only [Term.sym, h1, Option.bind_some], rfl⟩
+    · obtain ⟨q, hq, hq2⟩ := Op1.sym_plain ht.1 b1 (x := .reg i m) rfl
+      exact ⟨q.1, q.2, by simp only [Term.sym, h1, Option.bind_some, hq, Option.map_some], hq2⟩
   | .bin f a c, σ, ht, hr => by
     simp only [Term.total, Bool.and_eq_true] at ht
     obtain ⟨b1, x, h1, hx⟩ := Term.sym_plain cfg a σ ht.1.2 fun r h => hr r (List.mem_append_left _ h)
     obtain ⟨b2, z, h2, hz⟩ := Term.sym_plain cfg c { σ with b := b1 } ht.2
       fun r h => hr r (List.mem_append_right _ h)
     obtain ⟨q, hq, hq2⟩ := Op2.sym_plain ht.1.1 b2 hx hz
-    exact ⟨q.1, q.2, by simp only [Term.sym, h1, Option.bind_some, h2, hq, Option.map_some] <;> rfl, hq2⟩
+    rcases Sym.plain_cases hx with ⟨c1, rfl⟩ | ⟨i, m, rfl⟩ <;>
+      rcases Sym.plain_cases hz with ⟨c2, rfl⟩ | ⟨j, n, rfl⟩
+    · exact ⟨b2, .const (f.eval c1 c2), by simp only [Term.sym, h1, Option.bind_some, h2], rfl⟩
+    all_goals exact ⟨q.1, q.2, by simp only [Term.sym, h1, Option.bind_some, h2, hq, Option.map_some], hq2⟩
   | .load .., _, ht, _ => by simp [Term.total] at ht
 
-/-- A term of taken operators whose registers are constants folds to its constant value
-(`Term.cval`), changing nothing. -/
+/-- A term whose registers are constants folds to its constant value (`Term.cval`), changing
+nothing. -/
 theorem Term.sym_cval (cfg : Cfg) (κ : Reg → Option Word) : ∀ (t : Term) (σ : St) (v : Word),
-    t.total = true → t.cval κ σ.pc = some v → (∀ r ∈ t.regs, ∀ c, κ r = some c → σ.rd r = .const c) →
+    t.cval κ σ.pc = some v → (∀ r ∈ t.regs, ∀ c, κ r = some c → σ.rd r = .const c) →
     t.sym cfg σ = some (σ, .const v)
-  | .reg r, σ, v, _, hv, hk => by
+  | .reg r, σ, v, hv, hk => by
     simp only [Term.cval] at hv
     simp only [Term.sym, hk r (by simp [Term.regs]) v hv]
-  | .pc, σ, v, _, hv, _ => by
+  | .pc, σ, v, hv, _ => by
     simp only [Term.cval, Option.some.injEq] at hv
     subst hv; rfl
-  | .imm c, σ, v, _, hv, _ => by
+  | .imm c, σ, v, hv, _ => by
     simp only [Term.cval, Option.some.injEq] at hv
     subst hv; rfl
-  | .un f a, σ, v, ht, hv, hk => by
-    simp only [Term.total, Bool.and_eq_true] at ht
+  | .un f a, σ, v, hv, hk => by
     simp only [Term.cval] at hv
     obtain ⟨x, hx, rfl⟩ := Option.map_eq_some_iff.1 hv
-    have h1 := Term.sym_cval cfg κ a σ x ht.2 hx hk
-    simp only [Term.sym, h1, Option.bind_some, Op1.sym_const ht.1, Option.map_some] <;> rfl
-  | .bin f a c, σ, v, ht, hv, hk => by
-    simp only [Term.total, Bool.and_eq_true] at ht
+    simp only [Term.sym, Term.sym_cval cfg κ a σ x hx hk, Option.bind_some]
+  | .bin f a c, σ, v, hv, hk => by
     simp only [Term.cval] at hv
     obtain ⟨x, hx, hv2⟩ := Option.bind_eq_some_iff.1 hv
     obtain ⟨y, hy, rfl⟩ := Option.map_eq_some_iff.1 hv2
-    have h1 := Term.sym_cval cfg κ a σ x ht.1.2 hx fun r h => hk r (List.mem_append_left _ h)
-    have h2 := Term.sym_cval cfg κ c σ y ht.2 hy fun r h => hk r (List.mem_append_right _ h)
-    simp only [Term.sym, h1, Option.bind_some, h2, Op2.sym_const ht.1.1, Option.map_some] <;> rfl
-  | .load .., _, _, ht, _, _ => by simp [Term.total] at ht
+    have h1 := Term.sym_cval cfg κ a σ x hx fun r h => hk r (List.mem_append_left _ h)
+    have h2 := Term.sym_cval cfg κ c σ y hy fun r h => hk r (List.mem_append_right _ h)
+    simp only [Term.sym, h1, Option.bind_some, h2]
+  | .load .., _, _, hv, _ => by simp [Term.cval] at hv
 
 /-- A taken branch condition on two constants is the semantics' condition, writing no op. -/
 theorem B.cond_const (b : B) {op : BOp} (hop : op = .beq ∨ op = .bne ∨ op = .bltu ∨ op = .bgeu)
@@ -874,26 +968,33 @@ theorem B.dirCond_const (b : B) {op : BOp} (hop : op = .beq ∨ op = .bne ∨ op
   rw [B.cond_const b hop]
   cases op.cond x y <;> simp [B.not1, B.xor, bit]
 
-/-- What a lifter's step must give for a one-instruction region: every direction used, no pending
-condition, no output byte, the one fetched pc, read-only addresses the configuration knows, and
-stores that miss the instruction. -/
-def StepRes (cfg : Cfg) (pc : Word) (o : Option (St × List Bool)) : Prop :=
-  ∃ σ, o = some (σ, []) ∧ σ.pend = [] ∧ σ.out.size = 0 ∧ σ.pcs = #[pc] ∧
-    (∀ x ∈ σ.roms.toList, (cfg.rom x).isSome) ∧ ∀ r ∈ σ.log, r.overlaps pc 4 = false
+/-! ## Port accesses and the flush, from a region's start -/
 
-/-- The lifter's state before the one instruction: nothing pending, written, read or stored, the
-instruction's pc fetched, and no lazy sum. -/
-structure Start (pc : Word) (σ : St) : Prop where
+/-- The `n` bytes from `v` are read-only bytes `cfg` knows. -/
+def romAll (cfg : Cfg) (v : Word) (n : Nat) : Bool :=
+  (List.range n).all fun j => (cfg.rom (v + BitVec.ofNat 64 j)).isSome
+
+/-- A port access of `n` bytes whose address has the constant part `c` can be made from `σ`: the
+stores went into the port, a port read is left for it, and it lies inside its cell. -/
+structure PortReady (cfg : Cfg) (σ : St) (c : Word) (n : Nat) : Prop where
+  flushed : σ.flushed = true
+  room : σ.acc.size < cfg.nport
+  cell : (c &&& 7).toNat + n ≤ 8
+
+/-- The lifter's state before the one instruction's meaning: nothing pending or written, no store
+record, the instruction's pc fetched, read-only addresses the configuration knows, and no lazy
+sum. -/
+structure Start (cfg : Cfg) (pc : Word) (σ : St) : Prop where
   atPc : σ.pc = pc
   pend : σ.pend = []
   out : σ.out = #[]
   pcs : σ.pcs = #[pc]
-  roms : σ.roms = #[]
+  roms : ∀ x ∈ σ.roms.toList, (cfg.rom x).isSome
   log : σ.log = []
   noOff : ∀ r, (σ.rd r).isOff = false
 
-/-- The lifter's state during the one instruction's terms: the start state with ops appended and
-read-only addresses the configuration knows added. -/
+/-- The lifter's state during the one instruction's terms: the start state with ops and port
+accesses appended and read-only addresses the configuration knows added. -/
 structure Mid (cfg : Cfg) (σ0 σ : St) : Prop where
   regs : σ.regs = σ0.regs
   pc : σ.pc = σ0.pc
@@ -902,15 +1003,228 @@ structure Mid (cfg : Cfg) (σ0 σ : St) : Prop where
   out : σ.out = σ0.out
   pcs : σ.pcs = σ0.pcs
   conds : σ.conds = σ0.conds
+  flushed : σ.flushed = σ0.flushed
   roms : ∀ x ∈ σ.roms.toList, x ∈ σ0.roms.toList ∨ (cfg.rom x).isSome
 
-theorem Mid.refl (cfg : Cfg) (σ : St) : Mid cfg σ σ := ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, fun _ h => .inl h⟩
+theorem Mid.refl (cfg : Cfg) (σ : St) : Mid cfg σ σ :=
+  ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, fun _ h => .inl h⟩
 
 theorem Mid.withB {cfg : Cfg} {σ0 σ : St} (h : Mid cfg σ0 σ) (b : B) : Mid cfg σ0 { σ with b := b } :=
-  ⟨h.regs, h.pc, h.log, h.pend, h.out, h.pcs, h.conds, h.roms⟩
+  ⟨h.regs, h.pc, h.log, h.pend, h.out, h.pcs, h.conds, h.flushed, h.roms⟩
+
+theorem Mid.withAcc {cfg : Cfg} {σ0 σ : St} (h : Mid cfg σ0 σ) (b : B) (acc : Array PA) :
+    Mid cfg σ0 { σ with b := b, acc := acc } :=
+  ⟨h.regs, h.pc, h.log, h.pend, h.out, h.pcs, h.conds, h.flushed, h.roms⟩
+
+theorem Mid.trans {cfg : Cfg} {σ0 σ1 σ2 : St} (h1 : Mid cfg σ0 σ1) (h2 : Mid cfg σ1 σ2) : Mid cfg σ0 σ2 :=
+  ⟨h2.regs.trans h1.regs, h2.pc.trans h1.pc, h2.log.trans h1.log, h2.pend.trans h1.pend,
+    h2.out.trans h1.out, h2.pcs.trans h1.pcs, h2.conds.trans h1.conds, h2.flushed.trans h1.flushed,
+    fun x hx => (h2.roms x hx).elim (fun h => h1.roms x h) .inr⟩
 
 theorem Mid.rd {cfg : Cfg} {σ0 σ : St} (h : Mid cfg σ0 σ) (r : Reg) : σ.rd r = σ0.rd r := by
   simp only [St.rd, h.regs]
+
+/-- Read-only addresses `cfg` knows appended. -/
+theorem Mid.addRoms (cfg : Cfg) (σ : St) (xs : List Word) (hx : ∀ x ∈ xs, (cfg.rom x).isSome = true) :
+    Mid cfg σ { σ with roms := σ.roms ++ xs.toArray } := by
+  refine ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, fun x h => ?_⟩
+  simp only [Array.toList_append, List.mem_append] at h
+  exact h.imp id (hx x)
+
+theorem Start.mid {cfg : Cfg} {pc : Word} {σ σ' : St} (hs : Start cfg pc σ) (hm : Mid cfg σ σ') :
+    Start cfg pc σ' :=
+  ⟨hm.pc.trans hs.atPc, hm.pend.trans hs.pend, hm.out.trans hs.out, hm.pcs.trans hs.pcs,
+    fun x hx => (hm.roms x hx).elim (hs.roms x) id, hm.log.trans hs.log,
+    fun r => by rw [hm.rd]; exact hs.noOff r⟩
+
+theorem B.asReg_some (b : B) {x : Sym} (hx : x.plain = true) : ∃ q, b.asReg x = some q := by
+  rcases Sym.plain_cases hx with ⟨c, rfl⟩ | ⟨i, m, rfl⟩ <;> exact ⟨_, rfl⟩
+
+theorem B.portKey_some (b : B) {base : Sym} (hb : base.plain = true) (c : Word) :
+    ∃ q, b.portKey base c = some q := by
+  obtain ⟨⟨b1, y⟩, hp, hp2⟩ := B.add_ok b hb (y := .const c) rfl
+  unfold B.portKey
+  rw [hp, Option.bind_some]
+  rcases Sym.plain_cases hp2 with ⟨x, rfl⟩ | ⟨i, m, rfl⟩
+  · exact B.asReg_some b1 rfl
+  · exact B.asReg_some b1 rfl
+
+theorem B.merge_some (b : B) (rd : Nat) {v : Sym} (hv : v.plain = true) (d : Nat) (w : SWidth) :
+    ∃ q, b.merge rd v d w = some q := by
+  unfold B.merge
+  split
+  · exact B.asReg_some b hv
+  · obtain ⟨p2, hp2, hp22⟩ := B.shl_ok (b.andc rd ones (~~~(cellMask d w))).1 hv (8 * d)
+    obtain ⟨p3, hp3, hp32⟩ := B.and_ok p2.1 hp22 (y := .const (cellMask d w)) rfl
+    obtain ⟨p4, hp4, hp42⟩ := B.xor_ok p3.1 (B.andc_plain b rd ones (~~~(cellMask d w))) hp32
+    simp only [hp2, Option.bind_some, hp3, hp4]
+    exact B.asReg_some _ hp42
+
+/-- **A load through the port** is made when the port is ready: some state with the access appended. -/
+theorem portLoad_some {cfg : Cfg} {σ : St} {op : LOp} {base : Sym} {c : Word}
+    (hr : PortReady cfg σ c op.width.bytes) (hl : σ.log = []) (hb : base.plain = true) :
+    ∃ σ' y, σ.portLoad cfg op base c = some (σ', y) ∧ Mid cfg σ σ' := by
+  obtain ⟨pk, hpk⟩ := B.portKey_some σ.b hb (c &&& ~~~7)
+  obtain ⟨p1, hp1, hp12⟩ := B.shr_ok pk.1 (x := .reg (cfg.srcs.length + σ.acc.size) ones) rfl
+    (8 * (c &&& 7).toNat)
+  obtain ⟨p2, hp2, -⟩ := B.ext_ok p1.1 hp12 op
+  have hready : (σ.portReady cfg && decide ((c &&& 7).toNat + op.width.bytes ≤ 8)) = true := by
+    unfold St.portReady
+    rw [hr.flushed, hl, decide_eq_true hr.room, decide_eq_true hr.cell]
+    rfl
+  refine ⟨{ σ with b := p2.1, acc := σ.acc.push ⟨pk.2, cfg.srcs.length + σ.acc.size, none⟩ }, p2.2, ?_,
+    (Mid.refl cfg σ).withAcc _ _⟩
+  unfold St.portLoad
+  rw [ite_eq_left hready, hpk, Option.bind_some]
+  simp only [hp1, Option.bind_some, hp2, Option.map_some]
+
+/-- **A store through the port** is made when the port is ready. -/
+theorem portStore_some {cfg : Cfg} {σ : St} {base : Sym} {c : Word} {w : SWidth} {v : Sym}
+    (hr : PortReady cfg σ c w.bytes) (hl : σ.log = []) (hb : base.plain = true) (hv : v.plain = true) :
+    ∃ σ', σ.portStore cfg base c w v = some σ' ∧ Mid cfg σ σ' := by
+  obtain ⟨pk, hpk⟩ := B.portKey_some σ.b hb (c &&& ~~~7)
+  obtain ⟨q, hq⟩ := B.merge_some pk.1 (cfg.srcs.length + σ.acc.size) hv (c &&& 7).toNat w
+  have hready : (σ.portReady cfg && decide ((c &&& 7).toNat + w.bytes ≤ 8)) = true := by
+    unfold St.portReady
+    rw [hr.flushed, hl, decide_eq_true hr.room, decide_eq_true hr.cell]
+    rfl
+  refine ⟨{ σ with b := q.1, acc := σ.acc.push ⟨pk.2, cfg.srcs.length + σ.acc.size, some q.2⟩ }, ?_,
+    (Mid.refl cfg σ).withAcc _ _⟩
+  unfold St.portStore
+  rw [ite_eq_left hready, hpk, Option.bind_some]
+  simp only [hq, Option.map_some]
+
+theorem portLoad_none {cfg : Cfg} {σ : St} (h : σ.flushed = false) (op : LOp) (base : Sym) (c : Word) :
+    σ.portLoad cfg op base c = none := by
+  simp [St.portLoad, St.portReady, h]
+
+theorem portStore_none {cfg : Cfg} {σ : St} (h : σ.flushed = false) (base : Sym) (c : Word) (w : SWidth)
+    (v : Sym) : σ.portStore cfg base c w v = none := by
+  simp [St.portStore, St.portReady, h]
+
+/-- Before the stores went into the port, with no store record, the bytes at `v` are read-only bytes
+the configuration knows or an input word when they are either. -/
+theorem bytesAt_unflushed {cfg : Cfg} {σ : St} (hl : σ.log = []) (hf : σ.flushed = false) {v : Word}
+    {n : Nat} (h : romAll cfg v n = true ∨ Src.mem v ∈ cfg.srcs) :
+    ∃ σ' y, σ.bytesAt cfg v n = some (σ', y, 0) ∧ y.plain = true ∧ Mid cfg σ σ' := by
+  have hro : ((List.range n).all fun i => σ.romOk cfg (v + BitVec.ofNat 64 i)) = romAll cfg v n := by
+    simp [St.romOk, hf, romAll]
+  unfold St.bytesAt
+  split
+  · rename_i r hr; simp [hl] at hr
+  by_cases hr : romAll cfg v n = true
+  · rw [ite_eq_left (hro.trans hr)]
+    refine ⟨_, _, rfl, rfl, Mid.addRoms cfg σ _ fun x hx => ?_⟩
+    simp only [List.mem_map, List.mem_range] at hx
+    obtain ⟨j, hj, rfl⟩ := hx
+    exact List.all_eq_true.1 hr j (List.mem_range.2 hj)
+  · rw [ite_eq_right (by rw [hro]; exact hr)]
+    rw [ite_eq_left (by simp [hf, h.resolve_left hr])]
+    exact ⟨_, _, rfl, rfl, Mid.refl cfg σ⟩
+
+/-- Before the stores went into the port, with no store record, bytes that are neither read-only
+bytes the configuration knows nor an input word are not forwarded. -/
+theorem bytesAt_unflushed_none {cfg : Cfg} {σ : St} (hl : σ.log = []) (hf : σ.flushed = false) {v : Word}
+    {n : Nat} (hr : romAll cfg v n = false) (hs : Src.mem v ∉ cfg.srcs) : σ.bytesAt cfg v n = none := by
+  have hro : ((List.range n).all fun i => σ.romOk cfg (v + BitVec.ofNat 64 i)) = romAll cfg v n := by
+    simp [St.romOk, hf, romAll]
+  unfold St.bytesAt
+  split
+  · rename_i r hr; simp [hl] at hr
+  rw [ite_eq_right (by rw [hro, hr]; decide), ite_eq_right (by simp [hf, hs])]
+
+/-- After the stores went into the port, with no store record, the bytes at `v` are read-only bytes
+no store reaches, or not forwarded. -/
+theorem bytesAt_flushed {cfg : Cfg} {σ : St} (hl : σ.log = []) (hf : σ.flushed = true) (v : Word)
+    (n : Nat) : σ.bytesAt cfg v n = none ∨
+      ∃ σ' y, σ.bytesAt cfg v n = some (σ', y, 0) ∧ y.plain = true ∧ Mid cfg σ σ' := by
+  unfold St.bytesAt
+  split
+  · rename_i r hr; simp [hl] at hr
+  split
+  · rename_i hr
+    refine .inr ⟨_, _, rfl, rfl, Mid.addRoms cfg σ _ fun x hx => ?_⟩
+    simp only [List.mem_map, List.mem_range] at hx
+    obtain ⟨j, hj, rfl⟩ := hx
+    have := List.all_eq_true.1 hr j (List.mem_range.2 hj)
+    simp only [St.romOk, Bool.and_eq_true] at this
+    exact this.1
+  · exact .inl (by simp [hf])
+
+/-- A carried range the flush writes into the port: its bytes at entry are read-only bytes `cfg`
+knows or an input word, it lies inside one cell, and its cell holds no byte no store reaches. -/
+def CarryReady (cfg : Cfg) (p : Word × SWidth) : Prop :=
+  (romAll cfg p.1 p.2.bytes = true ∨ Src.mem p.1 ∈ cfg.srcs) ∧ (p.1 &&& 7).toNat + p.2.bytes ≤ 8 ∧
+    cellFree cfg p.1 = true
+
+theorem entryVal_some {cfg : Cfg} {σ : St} {a : Word} {n : Nat}
+    (h : romAll cfg a n = true ∨ Src.mem a ∈ cfg.srcs) :
+    ∃ σ' y, σ.entryVal cfg a n = some (σ', y) ∧ y.plain = true ∧ Mid cfg σ σ' ∧ σ'.acc = σ.acc := by
+  unfold St.entryVal
+  by_cases hr : romAll cfg a n = true
+  · rw [ite_eq_left (show ((List.range n).all fun i => (cfg.rom (a + BitVec.ofNat 64 i)).isSome) = true from hr)]
+    refine ⟨_, _, rfl, rfl, Mid.addRoms cfg σ _ fun x hx => ?_, rfl⟩
+    simp only [List.mem_map, List.mem_range] at hx
+    obtain ⟨j, hj, rfl⟩ := hx
+    exact List.all_eq_true.1 hr j (List.mem_range.2 hj)
+  · rw [ite_eq_right (show ¬((List.range n).all fun i => (cfg.rom (a + BitVec.ofNat 64 i)).isSome) = true from hr),
+      ite_eq_left (h.resolve_left hr)]
+    exact ⟨_, _, rfl, rfl, Mid.refl cfg σ, rfl⟩
+
+theorem flushOne_some {cfg : Cfg} {σ : St} {r : Rec Sym} (h1 : σ.acc.size < cfg.nport)
+    (h2 : (r.a &&& 7).toNat + r.w.bytes ≤ 8) (h3 : cellFree cfg r.a = true) (hy : r.y.plain = true) :
+    ∃ σ', σ.flushOne cfg r = some σ' ∧ Mid cfg σ σ' ∧ σ'.acc.size = σ.acc.size + 1 := by
+  obtain ⟨pk, hpk⟩ := B.portKey_some σ.b (base := .const (r.a &&& ~~~7)) rfl 0
+  obtain ⟨q, hq⟩ := B.merge_some pk.1 (cfg.srcs.length + σ.acc.size) hy (r.a &&& 7).toNat r.w
+  let a' : PA := ⟨pk.2, cfg.srcs.length + σ.acc.size, some q.2⟩
+  refine ⟨{ σ with b := q.1, acc := σ.acc.push a', nflr := σ.nflr + 1 }, ?_,
+    ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, fun x hx => .inl hx⟩, by simp⟩
+  unfold St.flushOne
+  rw [ite_eq_left (by rw [decide_eq_true h1, decide_eq_true h2, h3]; rfl), hpk, Option.bind_some]
+  simp only [hq, Option.map_some]
+  rfl
+
+theorem flushCarry_some {cfg : Cfg} : ∀ (ps : List (Word × SWidth)) (σ : St), (∀ p ∈ ps, CarryReady cfg p) →
+    σ.acc.size + ps.length ≤ cfg.nport →
+    ∃ σ', St.flushCarry cfg ps σ = some σ' ∧ Mid cfg σ σ' ∧ σ'.acc.size = σ.acc.size + ps.length
+  | [], σ, _, _ => ⟨σ, rfl, Mid.refl cfg σ, rfl⟩
+  | (a, w) :: ps, σ, hp, hn => by
+    obtain ⟨h1, h2, h3⟩ := hp (a, w) (List.mem_cons_self ..)
+    obtain ⟨σ1, y, he, hy, m1, a1⟩ := entryVal_some (σ := σ) h1
+    simp only [List.length_cons] at hn
+    obtain ⟨σ2, hf, m2, a2⟩ := flushOne_some (σ := σ1) (r := ⟨a, w, y⟩) (by rw [a1]; omega) h2 h3 hy
+    obtain ⟨σ3, hc, m3, a3⟩ := flushCarry_some ps σ2 (fun p h => hp p (List.mem_cons_of_mem _ h))
+      (by rw [a2, a1]; omega)
+    refine ⟨σ3, ?_, m1.trans (m2.trans m3), by rw [a3, a2, a1, List.length_cons]; omega⟩
+    simp only [St.flushCarry, he, Option.bind_some, hf, hc]
+
+/-- **The flush from a region's start**: with the carried ranges ready and a port read left after
+them, the stores go into the port, and the state is again a start state, with the same registers. -/
+theorem flush_some {cfg : Cfg} {pc : Word} {σ : St} (hs : Start cfg pc σ) (hf : σ.flushed = false)
+    (hc : ∀ p ∈ cfg.carry, CarryReady cfg p) (hn : σ.acc.size + cfg.carry.length < cfg.nport) :
+    ∃ σF, σ.flush cfg = some σF ∧ Start cfg pc σF ∧ σF.regs = σ.regs ∧ σF.flushed = true ∧
+      σF.acc.size < cfg.nport := by
+  obtain ⟨σ1, hc1, m1, a1⟩ := flushCarry_some cfg.carry σ hc (by omega)
+  refine ⟨{ σ1 with log := [], flushed := true, nfl := σ1.nfl + 1 }, ?_,
+    ⟨m1.pc.trans hs.atPc, m1.pend.trans hs.pend, m1.out.trans hs.out, m1.pcs.trans hs.pcs,
+      fun x hx => (m1.roms x hx).elim (hs.roms x) id, rfl,
+      fun r => by show (σ1.rd r).isOff = false; rw [m1.rd]; exact hs.noOff r⟩,
+    m1.regs, rfl, by show σ1.acc.size < cfg.nport; omega⟩
+  unfold St.flush
+  rw [hs.log]
+  show (some σ).bind _ = _
+  simp only [Option.bind_some, hf, Bool.false_eq_true, ite_false, hc1, m1.log, hs.log]
+  rfl
+
+/-! ## One instruction's meaning from a start state -/
+
+/-- What a lifter's step must give for a one-instruction region: every direction used, no pending
+condition, no output byte, the one fetched pc, read-only addresses the configuration knows, stores
+that miss the instruction, and `F` once the stores went into the port. -/
+def StepRes (cfg : Cfg) (pc : Word) (F : Prop) (o : Option (St × List Bool)) : Prop :=
+  ∃ σ, o = some (σ, []) ∧ σ.pend = [] ∧ σ.out.size = 0 ∧ σ.pcs = #[pc] ∧
+    (∀ x ∈ σ.roms.toList, (cfg.rom x).isSome) ∧ (∀ r ∈ σ.log, r.overlaps pc 4 = false) ∧
+    (σ.flushed = true → F)
 
 /-- The registers of the meaning's address terms: a load's, a store's address and a jump or
 branch target. -/
@@ -921,24 +1235,55 @@ def _root_.RvLift.Isa.Sem.addrRegs (m : Sem) : List Reg :=
   | .jump t | .branch _ _ _ t => t.regs
   | _ => []
 
-/-- What a one-instruction region asks of its start state and of the abstract state's constants. -/
+/-- What a one-instruction region asks of its start state and of the abstract state's constants:
+a load at a constant address whose bytes are read-only or an input word before the stores went
+into the port, or at `rs1 + imm` through a ready port; a store at a constant address missing the
+instruction, or, writing no register and falling through, at `rs1 + imm` with `rs1` a register of
+the program through a ready port. -/
 structure StepOk (cfg : Cfg) (pc : Word) (σ : St) (m : Sem) (κ : Reg → Option Word) (dirs : List Bool) :
     Prop where
-  start : Start pc σ
+  start : Start cfg pc σ
   liftable : m.liftable = true
   plain : ∀ r ∈ m.readRegs, (σ.rd r).plain = true
   konst : ∀ r ∈ m.addrRegs, ∀ c, κ r = some c → σ.rd r = .const c
   jump : ∀ t, (m.next = .jump t ∨ ∃ op a b, m.next = .branch op a b t) →
     ∃ v, t.cval κ pc = some v ∧ aligned4 v = true
-  load : ∀ rd op a, m.write = some (rd, .load op a) → ∃ v, a.cval κ pc = some v ∧
-    ((List.range op.width.bytes).all (fun j => (cfg.rom (v + BitVec.ofNat 64 j)).isSome) = true ∨
-      Src.mem v ∈ cfg.srcs)
-  store : ∀ w a v, m.store = some (w, a, v) → ∃ x, a.cval κ pc = some x ∧
-    (⟨x, w, ()⟩ : Rec Unit).overlaps pc 4 = false
+  load : ∀ rd op a, m.write = some (rd, .load op a) →
+    (∃ v, a.cval κ pc = some v ∧ σ.flushed = false ∧
+      (romAll cfg v op.width.bytes = true ∨ Src.mem v ∈ cfg.srcs)) ∨
+    ∃ r c, a.addrBase = some (r, c) ∧ PortReady cfg σ c op.width.bytes
+  store : ∀ w a v, m.store = some (w, a, v) →
+    (∃ x, a.cval κ pc = some x ∧ (⟨x, w, ()⟩ : Rec Unit).overlaps pc 4 = false) ∨
+    ∃ r c j n, a.addrBase = some (r, c) ∧ σ.rd r = .reg j n ∧ m.write = none ∧ m.next = .fall ∧
+      PortReady cfg σ c w.bytes
   nodirs : (∀ op a b t, m.next ≠ .branch op a b t) → dirs = []
   branch : ∀ op ra rb t, m.next = .branch op (.reg ra) (.reg rb) t → ∃ d, dirs = [d] ∧
     (((∃ j n, σ.rd ra = .reg j n) ∨ ∃ j n, σ.rd rb = .reg j n) ∨
       ∃ x y, σ.rd ra = .const x ∧ σ.rd rb = .const y ∧ d = op.cond x y)
+
+theorem Term.addrBase_some {a : Term} {r : Reg} {c : Word} (h : a.addrBase = some (r, c)) :
+    ∃ imm : BitVec 12, a = .un (.i .addi imm) (.reg r) ∧ c = imm.signExtend 64 := by
+  unfold Term.addrBase at h
+  split at h
+  · simp only [Option.some.injEq, Prod.mk.injEq] at h
+    obtain ⟨rfl, rfl⟩ := h
+    exact ⟨_, rfl, rfl⟩
+  · cases h
+
+theorem addrSym_base (cfg : Cfg) (σ : St) (imm : BitVec 12) (r : Reg) :
+    (Term.un (.i .addi imm) (.reg r)).addrSym cfg σ = some (σ, σ.rd r, imm.signExtend 64) := rfl
+
+/-- An address term whose registers are constants is a constant base and a constant part. -/
+theorem addrSym_cval (cfg : Cfg) (κ : Reg → Option Word) {a : Term} {σ : St} {v : Word}
+    (hv : a.cval κ σ.pc = some v) (hk : ∀ r ∈ a.regs, ∀ c, κ r = some c → σ.rd r = .const c) :
+    ∃ x c, a.addrSym cfg σ = some (σ, .const x, c) ∧ x + c = v := by
+  rcases addrSym_cases cfg a σ with ⟨imm, a', rfl, he⟩ | he
+  · simp only [Term.cval] at hv
+    obtain ⟨x, hx, rfl⟩ := Option.map_eq_some_iff.1 hv
+    rw [he, Term.sym_cval cfg κ a' σ x hx (fun r h => hk r (by simpa [Term.regs] using h))]
+    exact ⟨x, _, rfl, rfl⟩
+  · rw [he, Term.sym_cval cfg κ a σ v hv hk]
+    exact ⟨v, 0, rfl, BitVec.add_zero v⟩
 
 section stepOk
 variable {cfg : Cfg} {pc : Word} {σ : St} {m : Sem} {κ : Reg → Option Word} {dirs : List Bool}
@@ -946,119 +1291,155 @@ variable {cfg : Cfg} {pc : Word} {σ : St} {m : Sem} {κ : Reg → Option Word} 
 theorem mem_readRegs_of {t : Term} (ht : t ∈ m.terms) {r : Reg} (hr : r ∈ t.regs) : r ∈ m.readRegs :=
   List.mem_flatMap.2 ⟨t, ht, hr⟩
 
+/-- The read after a load's address: from the bytes `bytesAt` forwards, else through the port. -/
+theorem loadRead_step {op : LOp} {a : Term} {x c : Word} (ha : a.addrSym cfg σ = some (σ, .const x, c))
+    (hb : σ.bytesAt cfg (x + c) op.width.bytes = none →
+      ∃ σ' y, σ.portLoad cfg op (.const x) c = some (σ', y) ∧ Mid cfg σ σ')
+    (hs : ∀ σ' y d, σ.bytesAt cfg (x + c) op.width.bytes = some (σ', y, d) → y.plain = true ∧ Mid cfg σ σ') :
+    ∃ σ1 y, Term.sym cfg (.load op a) σ = some (σ1, y) ∧ Mid cfg σ σ1 := by
+  rw [load_sym, ha, Option.bind_some]
+  dsimp only
+  rcases hby : σ.bytesAt cfg (x + c) op.width.bytes with _ | ⟨σ', y, d⟩
+  · exact hb hby
+  · obtain ⟨hy, hm⟩ := hs σ' y d hby
+    obtain ⟨q, hq, -⟩ := POk.bind (B.shr_ok σ'.b hy (8 * d)) fun p hp => B.ext_ok p.1 hp op
+    exact ⟨{ σ' with b := q.1 }, q.2, by simp only [hq, Option.map_some], hm.withB _⟩
+
 /-- The written value, from the start state. -/
 theorem writeSym_step (h : StepOk cfg pc σ m κ dirs) :
-    ∃ σ1 w, σ.writeSym cfg m = some (σ1, w) ∧ Mid cfg σ σ1 := by
+    ∃ σ1 w, σ.writeSym cfg m = some (σ1, w) ∧ Mid cfg σ σ1 ∧ (m.write = none → σ1 = σ) := by
   have hl := h.liftable
   simp only [Sem.liftable, Bool.and_eq_true] at hl
   obtain ⟨⟨hw, -⟩, -⟩ := hl
   unfold St.writeSym
   rcases hmw : m.write with _ | ⟨rd, t⟩
-  · exact ⟨σ, none, rfl, Mid.refl _ _⟩
+  · exact ⟨σ, none, rfl, Mid.refl _ _, fun _ => rfl⟩
   · have ht : t ∈ m.terms := by simp [Sem.terms, hmw]
     simp only [hmw] at hw
+    suffices ∃ σ1 y, t.sym cfg σ = some (σ1, y) ∧ Mid cfg σ σ1 by
+      obtain ⟨σ1, y, hy, hm⟩ := this
+      exact ⟨σ1, some (rd, y), by simp only [hy, Option.map_some], hm, fun h' => by cases h'⟩
+    have hs := h.start
     cases t with
     | load op a =>
-      simp only at hw
-      obtain ⟨v, hv, hb⟩ := h.load rd op a hmw
-      have hk : ∀ r ∈ a.regs, ∀ c, κ r = some c → σ.rd r = .const c := fun r hr c hc =>
-        h.konst r (by simp [Sem.addrRegs, hmw, hr]) c hc
-      have ha := Term.sym_cval cfg κ a σ v hw (by rw [h.start.atPc]; exact hv) hk
-      have hs := h.start
-      simp only [Term.sym, ha, Option.bind_some, St.bytesAt, hs.log, List.reverse_nil, List.find?_nil]
-      by_cases hall : (List.range op.width.bytes).all
-          (fun j => (cfg.rom (v + BitVec.ofNat 64 j)).isSome) = true
-      · simp only [hall, ↓reduceIte, Option.bind_some]
-        obtain ⟨q, hq, -⟩ := POk.bind (B.shr_ok σ.b (x := .const (cfg.romWord v)) rfl (8 * 0))
-          fun p hp => B.ext_ok p.1 hp op
-        rw [hq]
-        refine ⟨_, _, rfl, ⟨rfl, rfl, by simp [hs.log], rfl, rfl, rfl, rfl, fun x hx => ?_⟩⟩
-        simp only [Array.toList_append, List.mem_append] at hx
-        rcases hx with hx | hx
-        · exact .inl hx
-        · simp only [List.toList_toArray, List.mem_map, List.mem_range] at hx
-          obtain ⟨j, hj, rfl⟩ := hx
-          exact .inr (List.all_eq_true.1 hall j (List.mem_range.2 hj))
-      · have hsrc : Src.mem v ∈ cfg.srcs := hb.resolve_left hall
-        simp only [hall, Bool.false_eq_true, ↓reduceIte, hsrc, Option.bind_some]
-        obtain ⟨q, hq, -⟩ := POk.bind (B.shr_ok σ.b (x := .reg (cfg.srcs.idxOf (.mem v)) ones) rfl (8 * 0))
-          fun p hp => B.ext_ok p.1 hp op
-        rw [hq]
-        exact ⟨_, _, rfl, (Mid.refl _ _).withB _⟩
+      rcases h.load rd op a hmw with ⟨v, hv, hfl, hb⟩ | ⟨r, c, hab, hr⟩
+      · -- a constant address, before the port
+        have hk : ∀ r ∈ a.regs, ∀ c, κ r = some c → σ.rd r = .const c := fun r hr c hc =>
+          h.konst r (by simp [Sem.addrRegs, hmw, hr]) c hc
+        obtain ⟨x, c, ha, rfl⟩ := addrSym_cval cfg κ (by rw [hs.atPc]; exact hv) hk
+        obtain ⟨σ', y, hby, hy, hm⟩ := bytesAt_unflushed hs.log hfl hb
+        exact loadRead_step ha (fun h' => by rw [hby] at h'; cases h') fun σ'' y' d h' => by
+          rw [hby] at h'; cases h'; exact ⟨hy, hm⟩
+      · -- through the port
+        obtain ⟨imm, rfl, rfl⟩ := Term.addrBase_some hab
+        have hp : (σ.rd r).plain = true :=
+          h.plain r (mem_readRegs_of ht (by simp [Term.regs]))
+        rcases Sym.plain_cases hp with ⟨x, hx⟩ | ⟨j, n, hx⟩
+        · refine loadRead_step (x := x) (by rw [addrSym_base, hx]) (fun _ => portLoad_some hr hs.log rfl) ?_
+          intro σ' y d h'
+          rcases bytesAt_flushed (cfg := cfg) hs.log hr.flushed (x + imm.signExtend 64) op.width.bytes with
+            h0 | ⟨σ'', y', h1, hy', hm⟩
+          · rw [h0] at h'; cases h'
+          · rw [h1] at h'; cases h'; exact ⟨hy', hm⟩
+        · obtain ⟨σ', y, hl', hm⟩ := portLoad_some (base := .reg j n) hr hs.log rfl
+          refine ⟨σ', y, ?_, hm⟩
+          rw [load_sym, addrSym_base, Option.bind_some]
+          dsimp only
+          rw [hx]
+          exact hl'
     | _ =>
       obtain ⟨b', y, hy, -⟩ := Term.sym_plain cfg _ σ hw fun r hr => h.plain r (mem_readRegs_of ht hr)
-      exact ⟨_, _, by dsimp only; rw [hy]; rfl, (Mid.refl _ _).withB b'⟩
+      exact ⟨_, _, hy, (Mid.refl _ _).withB b'⟩
 
-/-- The store record, after the written value. -/
-theorem storeSym_step (h : StepOk cfg pc σ m κ dirs) {σ1 : St} (hm : Mid cfg σ σ1) :
-    ∃ σ2 r, σ1.storeSym cfg m = some (σ2, r) ∧ Mid cfg σ σ2 ∧
-      ∀ r0, r = some r0 → r0.overlaps pc 4 = false := by
+/-- The store, after the written value: none, a record missing the instruction, or a port store
+of a fall-through meaning, made at once. -/
+theorem storeSym_step (h : StepOk cfg pc σ m κ dirs) {σ1 : St} (hm : Mid cfg σ σ1)
+    (h0 : m.write = none → σ1 = σ) :
+    ∃ σ2 f, σ1.storeSym cfg m = some (σ2, f) ∧ Mid cfg σ σ2 ∧
+      (f = .none ∨ (∃ r0, f = .record r0 ∧ r0.overlaps pc 4 = false) ∨
+        (m.next = .fall ∧ ∃ σ3, σ2.storeAct cfg f = some (σ3, none) ∧ Mid cfg σ σ3)) := by
   have hl := h.liftable
   simp only [Sem.liftable, Bool.and_eq_true] at hl
   obtain ⟨⟨-, hst⟩, -⟩ := hl
   unfold St.storeSym
   rcases hms : m.store with _ | ⟨w, a, v⟩
-  · exact ⟨σ1, none, rfl, hm, fun _ h => absurd h (by simp)⟩
+  · exact ⟨σ1, .none, rfl, hm, .inl rfl⟩
   · simp only [hms, Bool.and_eq_true] at hst
-    obtain ⟨x, hx, hov⟩ := h.store w a v hms
-    have hk : ∀ r ∈ a.regs, ∀ c, κ r = some c → σ1.rd r = .const c := fun r hr c hc => by
-      rw [hm.rd]; exact h.konst r (by simp [Sem.addrRegs, hms, hr]) c hc
-    have ha := Term.sym_cval cfg κ a σ1 x hst.1 (by rw [hm.pc, h.start.atPc]; exact hx) hk
     have hvt : v ∈ m.terms := by simp [Sem.terms, hms]
-    obtain ⟨b', y, hy, -⟩ := Term.sym_plain cfg v σ1 hst.2 fun r hr => by
-      rw [hm.rd]; exact h.plain r (mem_readRegs_of hvt hr)
-    refine ⟨_, _, by simp only [ha, Option.bind_some, hy, Option.map_some] <;> rfl, hm.withB b', ?_⟩
-    intro r0 hr0
-    simp only [Option.some.injEq] at hr0
-    subst hr0
-    simpa [Rec.overlaps] using hov
+    rcases h.store w a v hms with ⟨x, hx, hov⟩ | ⟨r, c, j, n, hab, hrj, hw0, hnx, hr⟩
+    · have hk : ∀ r ∈ a.regs, ∀ c, κ r = some c → σ1.rd r = .const c := fun r hr c hc => by
+        rw [hm.rd]; exact h.konst r (by simp [Sem.addrRegs, hms, hr]) c hc
+      obtain ⟨x', c', ha, rfl⟩ := addrSym_cval cfg κ (by rw [hm.pc, h.start.atPc]; exact hx) hk
+      obtain ⟨b', y, hy, -⟩ := Term.sym_plain cfg v σ1 hst.2 fun r hr => by
+        rw [hm.rd]; exact h.plain r (mem_readRegs_of hvt hr)
+      refine ⟨{ σ1 with b := b' }, .record ⟨x' + c', w, y⟩,
+        by simp only [ha, Option.bind_some, hy, Option.map_some], hm.withB b', .inr (.inl ⟨_, rfl, ?_⟩)⟩
+      simpa [Rec.overlaps] using hov
+    · obtain rfl := h0 hw0
+      obtain ⟨imm, rfl, rfl⟩ := Term.addrBase_some hab
+      obtain ⟨b', y, hy, hyp⟩ := Term.sym_plain cfg v σ1 hst.2 fun r hr => h.plain r (mem_readRegs_of hvt hr)
+      obtain ⟨σ3, h3, m3⟩ := portStore_some (σ := { σ1 with b := b' }) (base := .reg j n)
+        ⟨hr.flushed, hr.room, hr.cell⟩ h.start.log rfl hyp
+      refine ⟨{ σ1 with b := b' }, .port (.reg j n) (imm.signExtend 64) w y, ?_, (Mid.refl _ _).withB b',
+        .inr (.inr ⟨hnx, σ3, by simp [St.storeAct, h3], ((Mid.refl _ _).withB b').trans m3⟩)⟩
+      simp only [addrSym_base, hrj, Option.bind_some, hy, Option.map_some]
 
 /-- **A taken meaning lifts at the start of its region**: from the start state, with the meaning's
 operands constants or registers, its address terms constants of the abstract state, its targets
-aligned, its load's bytes read-only or an input word, its store missing the instruction and the
-directions it takes, `St.liftSem` uses every direction and leaves no pending condition or output
-byte. One proof for every meaning (`writeSym_step`, `storeSym_step`, `Term.sym_cval` for the
-target, `B.dirCond` on registers or constants for the condition). -/
-theorem liftSem_step (h : StepOk cfg pc σ m κ dirs) : StepRes cfg pc (σ.liftSem cfg m dirs) := by
+aligned, its load's bytes read-only or an input word or its load through a ready port, its store
+missing the instruction or through a ready port, and the directions it takes, `St.liftSem` uses
+every direction and leaves no pending condition or output byte. One proof for every meaning
+(`writeSym_step`, `storeSym_step`, `Term.sym_cval` for the target, `B.dirCond` on registers or
+constants for the condition). -/
+theorem liftSem_step (h : StepOk cfg pc σ m κ dirs) {F : Prop} (hF : σ.flushed = true → F) :
+    StepRes cfg pc F (σ.liftSem cfg m dirs) := by
   have hs := h.start
-  obtain ⟨σ1, w, hw, m1⟩ := writeSym_step h
-  obtain ⟨σ2, r, hr, m2, hov⟩ := storeSym_step h m1
-  have he : σ.effects cfg m = some (σ2, w, r) := by
+  obtain ⟨σ1, w, hw, m1, h01⟩ := writeSym_step h
+  obtain ⟨σ2, f, hr, m2, hf⟩ := storeSym_step h m1 h01
+  have he : σ.effects cfg m = some (σ2, w, f) := by
     simp only [St.effects, hw, Option.bind_some, hr, Option.map_some]
+  -- the store made
+  obtain ⟨σ3, r, h3, m3, hr3⟩ : ∃ σ3 r, σ2.storeAct cfg f = some (σ3, r) ∧ Mid cfg σ σ3 ∧
+      ∀ r0, r = some r0 → r0.overlaps pc 4 = false := by
+    rcases hf with rfl | ⟨r0, rfl, hov⟩ | ⟨-, σ3, h3, m3⟩
+    · exact ⟨σ2, none, rfl, m2, fun _ h => by cases h⟩
+    · exact ⟨σ2, some r0, rfl, m2, fun _ h => by cases h; exact hov⟩
+    · exact ⟨σ3, none, h3, m3, fun _ h => by cases h⟩
   -- the committed state
-  have hc : ∀ pc', (σ2.commit w r pc').pend = [] ∧ (σ2.commit w r pc').out.size = 0 ∧
-      (σ2.commit w r pc').pcs = #[pc] ∧ (∀ x ∈ (σ2.commit w r pc').roms.toList, (cfg.rom x).isSome) ∧
-      (∀ e ∈ (σ2.commit w r pc').log, e.overlaps pc 4 = false) ∧ (σ2.commit w r pc').b = σ2.b ∧
-      (σ2.commit w r pc').conds = σ2.conds := by
+  have hc : ∀ pc', (σ3.commit w r pc').pend = [] ∧ (σ3.commit w r pc').out.size = 0 ∧
+      (σ3.commit w r pc').pcs = #[pc] ∧ (∀ x ∈ (σ3.commit w r pc').roms.toList, (cfg.rom x).isSome) ∧
+      (∀ e ∈ (σ3.commit w r pc').log, e.overlaps pc 4 = false) ∧ (σ3.commit w r pc').b = σ3.b ∧
+      (σ3.commit w r pc').conds = σ3.conds ∧ ((σ3.commit w r pc').flushed = true → F) := by
     intro pc'
-    have hS : (σ2.storeRec r).pend = σ2.pend ∧ (σ2.storeRec r).out = σ2.out ∧
-        (σ2.storeRec r).pcs = σ2.pcs ∧ (σ2.storeRec r).roms = σ2.roms ∧ (σ2.storeRec r).b = σ2.b ∧
-        (σ2.storeRec r).conds = σ2.conds ∧ ∀ e ∈ (σ2.storeRec r).log, e.overlaps pc 4 = false := by
+    have hS : (σ3.storeRec r).pend = σ3.pend ∧ (σ3.storeRec r).out = σ3.out ∧
+        (σ3.storeRec r).pcs = σ3.pcs ∧ (σ3.storeRec r).roms = σ3.roms ∧ (σ3.storeRec r).b = σ3.b ∧
+        (σ3.storeRec r).conds = σ3.conds ∧ (σ3.storeRec r).flushed = σ3.flushed ∧
+        ∀ e ∈ (σ3.storeRec r).log, e.overlaps pc 4 = false := by
       cases r with
       | none =>
-        refine ⟨rfl, rfl, rfl, rfl, rfl, rfl, fun e he => ?_⟩
-        simp [St.storeRec, m2.log, hs.log] at he
+        refine ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, fun e he => ?_⟩
+        simp [St.storeRec, m3.log, hs.log] at he
       | some r0 =>
-        refine ⟨rfl, rfl, rfl, rfl, rfl, rfl, fun e he => ?_⟩
-        simp only [St.storeRec, m2.log, hs.log, List.filter_nil, List.nil_append, List.mem_singleton] at he
+        refine ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, fun e he => ?_⟩
+        simp only [St.storeRec, m3.log, hs.log, List.filter_nil, List.nil_append, List.mem_singleton] at he
         rw [he]
-        exact hov r0 rfl
-    obtain ⟨s1, s2, s3, s4, s5, s6, s7⟩ := hS
-    have hroms : ∀ x ∈ σ2.roms.toList, (cfg.rom x).isSome := fun x hx => by
-      rcases m2.roms x hx with hx | hx
-      · simp [hs.roms] at hx
-      · exact hx
+        exact hr3 r0 rfl
+    obtain ⟨s1, s2, s3, s4, s5, s6, s7, s8⟩ := hS
+    have hroms : ∀ x ∈ σ3.roms.toList, (cfg.rom x).isSome := fun x hx =>
+      (m3.roms x hx).elim (hs.roms x) id
+    have hfl : σ3.flushed = true → F := fun h' => hF (m3.flushed ▸ h')
     cases w with
     | none =>
-      exact ⟨by simp [St.commit, s1, m2.pend, hs.pend], by simp [St.commit, s2, m2.out, hs.out],
-        by simp [St.commit, s3, m2.pcs, hs.pcs], by simpa [St.commit, s4] using hroms,
-        by simpa [St.commit] using s7, by simp [St.commit, s5], by simp [St.commit, s6]⟩
+      exact ⟨by simp [St.commit, s1, m3.pend, hs.pend], by simp [St.commit, s2, m3.out, hs.out],
+        by simp [St.commit, s3, m3.pcs, hs.pcs], by simpa [St.commit, s4] using hroms,
+        by simpa [St.commit] using s8, by simp [St.commit, s5], by simp [St.commit, s6],
+        by simpa [St.commit, s7] using hfl⟩
     | some p =>
       obtain ⟨rd, y⟩ := p
       simp only [St.commit, St.set]
-      split <;> exact ⟨by simp [s1, m2.pend, hs.pend], by simp [s2, m2.out, hs.out],
-        by simp [s3, m2.pcs, hs.pcs], by simpa [s4] using hroms, by simpa using s7, by simp [s5],
-        by simp [s6]⟩
+      split <;> exact ⟨by simp [s1, m3.pend, hs.pend], by simp [s2, m3.out, hs.out],
+        by simp [s3, m3.pcs, hs.pcs], by simpa [s4] using hroms, by simpa using s8, by simp [s5],
+        by simp [s6], by simpa [s7] using hfl⟩
   have hl := h.liftable
   simp only [Sem.liftable, Bool.and_eq_true] at hl
   obtain ⟨-, hn⟩ := hl
@@ -1066,17 +1447,18 @@ theorem liftSem_step (h : StepOk cfg pc σ m κ dirs) : StepRes cfg pc (σ.liftS
   rcases hnx : m.next with _ | t | ⟨op, a, b, t⟩ | _ | _ <;> simp only [hnx] at hn ⊢
   · -- fall through
     rw [h.nodirs fun _ _ _ _ h' => by simp [hnx] at h', he]
-    obtain ⟨c1, c2, c3, c4, c5, -⟩ := hc (σ.pc + 4)
-    exact ⟨_, rfl, c1, c2, c3, c4, c5⟩
+    simp only [Option.bind_some, h3, Option.map_some]
+    obtain ⟨c1, c2, c3, c4, c5, -, -, c8⟩ := hc (σ.pc + 4)
+    exact ⟨_, rfl, c1, c2, c3, c4, c5, c8⟩
   · -- jump
     obtain ⟨v, hv, hal⟩ := h.jump t (.inl hnx)
     have hk : ∀ r ∈ t.regs, ∀ c, κ r = some c → σ2.rd r = .const c := fun r hr c hc' => by
       rw [m2.rd]; exact h.konst r (by simp [Sem.addrRegs, hnx, hr]) c hc'
-    have ht := Term.sym_cval cfg κ t σ2 v hn (by rw [m2.pc, hs.atPc]; exact hv) hk
+    have ht := Term.sym_cval cfg κ t σ2 v (by rw [m2.pc, hs.atPc]; exact hv) hk
     rw [h.nodirs fun _ _ _ _ h' => by simp [hnx] at h', he]
-    simp only [Option.bind_some, ht, hal, ↓reduceIte]
-    obtain ⟨c1, c2, c3, c4, c5, -⟩ := hc v
-    exact ⟨_, rfl, c1, c2, c3, c4, c5⟩
+    simp only [Option.bind_some, ht, hal, ↓reduceIte, h3, Option.map_some]
+    obtain ⟨c1, c2, c3, c4, c5, -, -, c8⟩ := hc v
+    exact ⟨_, rfl, c1, c2, c3, c4, c5, c8⟩
   · -- branch
     cases a with
     | reg ra =>
@@ -1090,25 +1472,26 @@ theorem liftSem_step (h : StepOk cfg pc σ m κ dirs) : StepRes cfg pc (σ.liftS
         obtain ⟨v, hv, hal⟩ := h.jump t (.inr ⟨op, .reg ra, .reg rb, hnx⟩)
         have hk : ∀ r ∈ t.regs, ∀ c, κ r = some c → σ2.rd r = .const c := fun r hr c hc' => by
           rw [m2.rd]; exact h.konst r (by simp [Sem.addrRegs, hnx, hr]) c hc'
-        have ht := Term.sym_cval cfg κ t σ2 v htt (by rw [m2.pc, hs.atPc]; exact hv) hk
+        have ht := Term.sym_cval cfg κ t σ2 v (by rw [m2.pc, hs.atPc]; exact hv) hk
         simp only [he, Option.bind_some, Term.sym, ht, hal, Bool.not_true, Bool.and_false,
-          Bool.false_eq_true, ↓reduceIte, m2.rd ra, m2.rd rb]
-        obtain ⟨c1, c2, c3, c4, c5, c6, c8⟩ := hc σ.pc
+          Bool.false_eq_true, ↓reduceIte, m2.rd ra, m2.rd rb, h3]
+        obtain ⟨c1, c2, c3, c4, c5, c6, c7, c8⟩ := hc σ.pc
         have hpx : (σ.rd ra).plain = true := h.plain ra (by simp [Sem.readRegs, Sem.terms, hnx, Term.regs])
         have hpy : (σ.rd rb).plain = true := h.plain rb (by simp [Sem.readRegs, Sem.terms, hnx, Term.regs])
-        have hq : ∃ q, σ2.b.dirCond op (σ.rd ra) (σ.rd rb) d = some q ∧
-            (σ2.commit w r σ.pc).branchTo q (if d then v else σ.pc + 4) ≠ none := by
+        have hq : ∃ q, σ3.b.dirCond op (σ.rd ra) (σ.rd rb) d = some q ∧
+            (σ3.commit w r σ.pc).branchTo q (if d then v else σ.pc + 4) ≠ none := by
           rcases hcase with hreg | ⟨x, y, hx, hy, rfl⟩
-          · obtain ⟨b1, j, n, hb⟩ := B.dirCond_reg σ2.b hpx hpy hreg hop' d
+          · obtain ⟨b1, j, n, hb⟩ := B.dirCond_reg σ3.b hpx hpy hreg hop' d
             exact ⟨_, hb, by simp [St.branchTo]⟩
           · rw [hx, hy]
-            exact ⟨_, B.dirCond_const σ2.b hop' x y, by simp [St.branchTo]⟩
+            exact ⟨_, B.dirCond_const σ3.b hop' x y, by simp [St.branchTo]⟩
         obtain ⟨q, hq1, hq2⟩ := hq
         rw [hq1, Option.bind_some]
         obtain ⟨σ', hσ'⟩ := Option.ne_none_iff_exists'.1 hq2
         rw [hσ', Option.map_some]
-        obtain ⟨-, -, k3, k4, -⟩ : True ∧ True ∧ σ'.pcs = (σ2.commit w r σ.pc).pcs ∧
-            σ' = { σ2.commit w r σ.pc with b := q.1, pc := (if d then v else σ.pc + 4), conds := σ'.conds } ∧ True := by
+        obtain ⟨-, -, k3, k4, -⟩ : True ∧ True ∧ σ'.pcs = (σ3.commit w r σ.pc).pcs ∧
+            σ' = { σ3.commit w r σ.pc with b := q.1, pc := (if d then v else σ.pc + 4), conds := σ'.conds } ∧
+            True := by
           unfold St.branchTo at hσ'
           split at hσ'
           · split at hσ'
@@ -1117,7 +1500,7 @@ theorem liftSem_step (h : StepOk cfg pc σ m κ dirs) : StepRes cfg pc (σ.liftS
           · simp only [Option.some.injEq] at hσ'; subst hσ'; exact ⟨trivial, trivial, rfl, rfl, trivial⟩
           · cases hσ'
         rw [k4]
-        exact ⟨_, rfl, c1, c2, c3, c4, c5⟩
+        exact ⟨_, rfl, c1, c2, c3, c4, c5, c8⟩
       | _ => simp at hn
     | _ => simp at hn
   · simp at hn
@@ -1125,35 +1508,57 @@ theorem liftSem_step (h : StepOk cfg pc σ m κ dirs) : StepRes cfg pc (σ.liftS
 
 end stepOk
 
-theorem liftInstr_step {cfg : Cfg} {pc : Word} {σ : St} (hs : Start pc σ) {i : Instr} {dirs : List Bool}
-    (hnb : isBranch i = false → dirs = []) (hcore : StepRes cfg pc (liftCore cfg σ i dirs)) :
-    StepRes cfg pc (liftInstr cfg σ i dirs) := by
+theorem liftInstr_step {cfg : Cfg} {pc : Word} {σ : St} (hs : Start cfg pc σ) {F : Prop}
+    (hF : σ.flushed = true → F) {i : Instr} {dirs : List Bool} (hnb : isBranch i = false → dirs = [])
+    (hcore : StepRes cfg pc F (liftCore cfg σ i dirs) ∨
+      (liftCore cfg σ i dirs = none ∧ σ.acc.size < cfg.nport ∧ σ.flushed = false ∧
+        ∃ σF, σ.flush cfg = some σF ∧ StepRes cfg pc F (liftCore cfg σF i dirs))) :
+    StepRes cfg pc F (liftInstr cfg σ i dirs) := by
   unfold liftInstr
   split
   · rename_i p hp
     obtain ⟨σ', dirs'⟩ := p
-    obtain ⟨hnbr, rfl, hpe, hou, hpc, hro, hlo⟩ := St.lazy_frame hs.noOff hp
+    obtain ⟨hnbr, rfl, hpe, hou, hpc, hro, hlo, hfl⟩ := St.lazy_frame hs.noOff hp
     have hb : isBranch i = false := by
       cases i <;> first | rfl | exact absurd rfl (hnbr _ _ _ _)
     rw [hnb hb]
-    refine ⟨σ', rfl, by rw [hpe, hs.pend], by rw [hou, hs.out]; rfl, by rw [hpc, hs.pcs], ?_, ?_⟩
-    · intro x hx; rw [hro, hs.roms] at hx; simp at hx
+    refine ⟨σ', rfl, by rw [hpe, hs.pend], by rw [hou, hs.out]; rfl, by rw [hpc, hs.pcs], ?_, ?_,
+      fun h' => hF (hfl ▸ h')⟩
+    · intro x hx; rw [hro] at hx; exact hs.roms x hx
     · intro r hr; rw [hlo, hs.log] at hr; simp at hr
   · rw [St.forceRegs_id _ σ fun r _ => hs.noOff r, Option.bind_some]
-    exact hcore
+    rcases hcore with ⟨σ', h', rest⟩ | ⟨hnone, hacc, hfl, σF, hflush, hres⟩
+    · rw [h']
+      exact ⟨σ', rfl, rest⟩
+    · rw [hnone]
+      simp only [hacc, decide_true, hfl, Bool.false_and, Bool.not_false, Bool.and_self, ite_true, hflush,
+        Option.bind_some]
+      exact hres
 
 /-- **A one-instruction region lifts.** From the start state of `cfg` at `pc`, if the pc is aligned,
 the code there decodes to `i`, and the instruction lifts from the start state with its pc fetched
-(`StepRes` of `liftCore`), then `lift` gives a region whose final state fetched exactly `pc`, wrote
-no output byte and read only read-only bytes `cfg` knows. -/
-theorem lift_step {cfg : Cfg} {pc : Word} {i : Instr} {dirs : List Bool} (hal : aligned4 pc = true)
-    (hdec : decode (cfg.code pc) = some i) (hnb : isBranch i = false → dirs = [])
-    (hcore : StepRes cfg pc (liftCore cfg { St.start cfg pc with pcs := #[pc] } i dirs)) :
+(`StepRes` of `liftCore`), or lifts only after the stores went into the port (the first attempt
+refused, a port read left), and when the stores went into the port `F` gives that the
+instruction's bytes are ones no store reaches, then `lift` gives a region whose final state fetched
+exactly `pc`, wrote no output byte, read only read-only bytes `cfg` knows, and gives `F` if the
+stores went into the port. -/
+theorem lift_step {cfg : Cfg} {pc : Word} {i : Instr} {dirs : List Bool} {F : Prop}
+    (hal : aligned4 pc = true) (hdec : decode (cfg.code pc) = some i) (hnb : isBranch i = false → dirs = [])
+    (hcore : StepRes cfg pc F (liftCore cfg { St.start cfg pc with pcs := #[pc] } i dirs) ∨
+      (liftCore cfg { St.start cfg pc with pcs := #[pc] } i dirs = none ∧ 0 < cfg.nport ∧
+        ∃ σF, St.flush cfg { St.start cfg pc with pcs := #[pc] } = some σF ∧
+          StepRes cfg pc F (liftCore cfg σF i dirs)))
+    (hro : F → (List.range 4).all (fun j => cfg.ro (pc + BitVec.ofNat 64 j)) = true) :
     ∃ L, lift cfg pc 1 dirs = some L ∧ L.fin.pcs = #[pc] ∧ L.fin.out.size = 0 ∧
-      ∀ x ∈ L.fin.roms.toList, (cfg.rom x).isSome := by
-  have hs : Start pc { St.start cfg pc with pcs := #[pc] } :=
-    ⟨rfl, rfl, rfl, rfl, rfl, rfl, fun r => start_noOff cfg pc r⟩
-  obtain ⟨σ, hσ, hpe, hou, hpc, hro, hlo⟩ := liftInstr_step hs hnb hcore
+      (∀ x ∈ L.fin.roms.toList, (cfg.rom x).isSome) ∧ (L.fin.flushed = true → F) := by
+  have hs : Start cfg pc { St.start cfg pc with pcs := #[pc] } :=
+    ⟨rfl, rfl, rfl, rfl, fun x hx => by simp [St.start] at hx, rfl, fun r => start_noOff cfg pc r⟩
+  have hF : ({ St.start cfg pc with pcs := #[pc] } : St).flushed = true → F := fun h => by
+    simp [St.start] at h
+  obtain ⟨σ, hσ, hpe, hou, hpc, hrm, hlo, hfl⟩ := liftInstr_step hs hF hnb (by
+    rcases hcore with h | ⟨h1, h2, h3⟩
+    · exact .inl h
+    · exact .inr ⟨h1, by simpa [St.start] using h2, rfl, h3⟩)
   have h1 : liftN cfg 1 (St.start cfg pc) dirs = some (σ, []) := by
     simp only [liftN, liftOne]
     have : (St.start cfg pc).pc = pc := rfl
@@ -1163,13 +1568,16 @@ theorem lift_step {cfg : Cfg} {pc : Word} {i : Instr} {dirs : List Bool} (hal : 
     show (liftInstr cfg { St.start cfg pc with pcs := #[].push pc } i dirs).bind _ = _
     rw [show (#[] : Array Word).push pc = #[pc] from rfl, hσ]
     rfl
-  have hca : codeApart σ = true := by
-    simp only [codeApart, List.all_eq_true, hpc]
-    intro r hr
-    simp [hlo r hr]
+  have hca : codeApart cfg σ = true := by
+    simp only [codeApart, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', hpc, List.all_eq_true]
+    refine ⟨fun r hr => ?_, ?_⟩
+    · simp [hlo r hr]
+    · cases hf : σ.flushed
+      · exact .inl rfl
+      · exact .inr (by simpa using hro (hfl hf))
   obtain ⟨σf, hf, fp, fr, fo⟩ := St.finish_some σ hpe hou
-  refine ⟨⟨cfg, σf, ⟨cfg.srcs.length, σf.b.ops.toList, outputsOf σf⟩⟩, ?_, fp.trans hpc, fo,
-    fun x hx => hro x (by rw [← fr]; exact hx)⟩
+  refine ⟨⟨cfg, σf, ⟨cfg.srcs.length + cfg.nport, σf.b.ops.toList, outputsOf σf⟩⟩, ?_, fp.trans hpc, fo,
+    fun x hx => hrm x (by rw [← fr]; exact hx), fun h => hfl (by rw [← St.finish_flushed hf]; exact h)⟩
   unfold lift
   rw [h1]
   simp only [hca, ite_true, hf, Option.map_some]
@@ -1182,14 +1590,21 @@ theorem codeSpan_one (p : Word) : codeSpan #[p] = (p, 4) := by
 theorem mem_outputsOf {σ : St} {r : Reg} {j : Nat} {m : Word} (h : σ.rd r = .reg j m) :
     j ∈ outputsOf σ := by
   simp only [outputsOf, List.mem_append, Array.mem_toList_iff, List.mem_eraseDups]
-  right
-  exact .inl (.inl (List.mem_flatMap.2 ⟨r, List.mem_finRange r, by simp [symOut, h]⟩))
+  exact .inr (.inl (.inl (.inl (List.mem_flatMap.2 ⟨r, List.mem_finRange r, by simp [symOut, h]⟩))))
 
 theorem mem_outputsOf_log {σ : St} {e : Rec Sym} (he : e ∈ σ.log) {j : Nat} {m : Word}
     (h : e.y = .reg j m) : j ∈ outputsOf σ := by
   simp only [outputsOf, List.mem_append, Array.mem_toList_iff, List.mem_eraseDups]
-  right
-  exact .inl (.inr (List.mem_flatMap.2 ⟨e, he, by simp [symOut, h]⟩))
+  exact .inr (.inl (.inl (.inr (List.mem_flatMap.2 ⟨e, he, by simp [symOut, h]⟩))))
+
+/-- A port access's key and written registers are among the program's outputs. -/
+theorem mem_outputsOf_acc {σ : St} {x : PA} (hx : x ∈ σ.acc.toList) {j : Nat}
+    (hj : j = x.key ∨ x.wr = some j) : j ∈ outputsOf σ := by
+  simp only [outputsOf, List.mem_append, Array.mem_toList_iff, List.mem_eraseDups]
+  refine .inr (.inr (List.mem_flatMap.2 ⟨x, hx, ?_⟩))
+  rcases hj with rfl | hj
+  · exact List.mem_cons_self ..
+  · exact List.mem_cons_of_mem _ (by simp [hj])
 
 /-- A branch's meaning has no address term but its target, which reads no register. -/
 theorem addrRegs_branch {i : Instr} (hb : isBranch i = true) : (sem i).addrRegs = [] := by
@@ -1217,21 +1632,121 @@ theorem addrRegs_reads {m : Sem} {r : Reg} (h : r ∈ m.addrRegs) : r ∈ m.read
       exact List.mem_flatMap.2 ⟨t, by simp [Sem.terms, hn], h⟩
     · cases h
 
+/-! ## What `operandsOk` gives for loads, stores and port accesses -/
+
+theorem portOk_parts {e : Elf} {A : AState} {m : Sem} {a : Term} {n : Nat} (h : portOk e A m a n = true) :
+    m.next = .fall ∧ codeRo e A.pc = true ∧ (∀ r ∈ A.log, carryOk e A r = true) ∧
+      ∃ r c, a.addrBase = some (r, c) ∧ (c &&& 7).toNat + n ≤ 8 := by
+  unfold portOk at h
+  simp only [Bool.and_eq_true, beq_iff_eq, List.all_eq_true] at h
+  obtain ⟨⟨⟨h1, h2⟩, h3⟩, h4⟩ := h
+  refine ⟨h1, h2, h3, ?_⟩
+  rcases hb : a.addrBase with _ | ⟨r, c⟩ <;> rw [hb] at h4
+  · simp at h4
+  · exact ⟨r, c, rfl, by simpa using h4⟩
+
+/-- A load whose operands `operandsOk` accepts: at a constant address whose bytes the abstract state
+knows or links, or a port access. -/
+theorem load_cases {e : Elf} {A : AState} {i : Instr} (hop : operandsOk e A i = true) {rd : Reg} {op : LOp}
+    {a : Term} (hw : (sem i).write = some (rd, .load op a)) :
+    (loadPort e A i = false ∧ ∃ x, a.cval A.konst A.pc = some x ∧
+        (bytesKnown e A x op.width.bytes = true ∨ (A.srcOf e (.mem x)).isSome = true)) ∨
+      (loadPort e A i = true ∧ portOk e A (sem i) a op.width.bytes = true ∧
+        ∀ x, a.cval A.konst A.pc = some x →
+          bytesKnown e A x op.width.bytes = false ∧ (A.srcOf e (.mem x)).isSome = false) := by
+  simp only [operandsOk, Bool.and_eq_true] at hop
+  obtain ⟨⟨-, hl⟩, -⟩ := hop
+  simp only [hw] at hl
+  unfold loadPort
+  simp only [hw]
+  rcases hx : a.cval A.konst A.pc with _ | x <;> simp only [hx] at hl
+  · exact .inr ⟨rfl, hl, fun _ h => by cases h⟩
+  · by_cases hk : (bytesKnown e A x op.width.bytes || (A.srcOf e (.mem x)).isSome) = true
+    · refine .inl ⟨by simp [hk], x, rfl, by simpa using hk⟩
+    · simp only [Bool.or_eq_true, not_or, Bool.not_eq_true] at hk
+      simp only [hk, Bool.or_false, Bool.false_or] at hl
+      refine .inr ⟨by simp [hk], hl, fun y hy => ?_⟩
+      cases hy
+      exact hk
+
+/-- A store whose operands `operandsOk` accepts: at a constant address missing the instruction, or
+a port access of a meaning that writes no register. -/
+theorem store_cases {e : Elf} {A : AState} {i : Instr} (hop : operandsOk e A i = true) {w : SWidth}
+    {a v : Term} (hs : (sem i).store = some (w, a, v)) :
+    (storePort A i = false ∧ ∃ x, a.cval A.konst A.pc = some x ∧
+        (⟨x, w, ()⟩ : Rec Unit).overlaps A.pc 4 = false) ∨
+      (storePort A i = true ∧ a.cval A.konst A.pc = none ∧ (sem i).write = none ∧
+        portOk e A (sem i) a w.bytes = true) := by
+  simp only [operandsOk, Bool.and_eq_true] at hop
+  obtain ⟨-, hst⟩ := hop
+  simp only [hs] at hst
+  unfold storePort
+  simp only [hs]
+  rcases hx : a.cval A.konst A.pc with _ | x <;> simp only [hx] at hst
+  · simp only [Bool.and_eq_true, Option.isNone_iff_eq_none] at hst
+    exact .inr ⟨rfl, rfl, hst.1, hst.2⟩
+  · exact .inl ⟨rfl, x, rfl, by simpa using hst⟩
+
+theorem loadPort_write {e : Elf} {A : AState} {i : Instr} (h : loadPort e A i = true) :
+    ∃ rd op a, (sem i).write = some (rd, .load op a) := by
+  unfold loadPort at h
+  split at h
+  · rename_i rd op a hw; exact ⟨rd, op, a, hw⟩
+  · cases h
+
+theorem storePort_store {A : AState} {i : Instr} (h : storePort A i = true) :
+    ∃ w a v, (sem i).store = some (w, a, v) := by
+  unfold storePort at h
+  split at h
+  · rename_i w a v hs; exact ⟨w, a, v, hs⟩
+  · cases h
+
+/-- A port access falls through, its instruction's bytes are non-writable, and every store record of
+the abstract state can be carried into the port. -/
+theorem port_facts {e : Elf} {A : AState} {i : Instr} (hop : operandsOk e A i = true)
+    (hp : portAccess e A i = true) :
+    (sem i).next = .fall ∧ codeRo e A.pc = true ∧ ∀ r ∈ A.log, carryOk e A r = true := by
+  simp only [portAccess, Bool.or_eq_true] at hp
+  rcases hp with hp | hp
+  · obtain ⟨rd, op, a, hw⟩ := loadPort_write hp
+    rcases load_cases hop hw with ⟨h0, -⟩ | ⟨-, hpo, -⟩
+    · rw [hp] at h0; cases h0
+    · exact (portOk_parts hpo).imp id fun h => ⟨h.1, h.2.1⟩
+  · obtain ⟨w, a, v, hs⟩ := storePort_store hp
+    rcases store_cases hop hs with ⟨h0, -⟩ | ⟨-, -, -, hpo⟩
+    · rw [hp] at h0; cases h0
+    · exact (portOk_parts hpo).imp id fun h => ⟨h.1, h.2.1⟩
+
+theorem cval_addr {κ : Reg → Option Word} {pc : Word} {imm : BitVec 12} {r : Reg} :
+    (Term.un (.i .addi imm) (.reg r)).cval κ pc = (κ r).map (· + imm.signExtend 64) := rfl
+
+theorem romAll_step {e : Elf} {A : AState} {i : Instr} {d : Bool} (v : Word) (n : Nat) :
+    romAll (stepCfg e A i d) v n = bytesKnown e A v n := by
+  simp only [romAll, bytesKnown, stepCfg_rom]
+
 /-- **The one-instruction tier's `next` is defined at every abstract state whose pc holds a
 covered instruction with operands the abstract state names.** For every ELF, public output,
 abstract state `A`, instance number `k` and direction `d`: if the code at `A.pc` decodes to `i`,
-`covers i`, `A.pc` is aligned, no store of `A` shares a byte with the instruction, the output
-written so far fits the public output, and `operandsOk e A i`, then `stepNext` gives the next
-abstract state and the instance. -/
+`covers i`, `A.pc` is aligned, no store of `A` shares a byte with the instruction, the
+instruction's bytes are non-writable once a port access was made (`AState.check` reads it), the
+output written so far fits the public output, and `operandsOk e A i`, then `stepNext` gives the next
+abstract state and the instance. For a port access (`portAccess`) `operandsOk` asks, through
+`portOk`: the instruction falls through, its bytes are non-writable, every store record of `A` lies
+inside one cell of writable bytes and has its entry bytes known or linked (`carryOk`), and the
+access lies inside its cell at the offset its immediate gives. -/
 theorem stepNext_some {e : Elf} {pub : List (BitVec 8)} {A : AState} {i : Instr}
     (hdec : decode (e.codeWord A.pc) = some i) (hc : covers i = true) (hal : aligned4 A.pc = true)
-    (hcode : A.log.all (fun r => !r.overlaps A.pc 4) = true) (hout : A.outLen ≤ pub.length)
-    (hop : operandsOk e A i = true) (k : Nat) (d : Bool) :
+    (hcode : A.log.all (fun r => !r.overlaps A.pc 4) = true) (hcro : (A.acc.isEmpty || codeRo e A.pc) = true)
+    (hout : A.outLen ≤ pub.length) (hop : operandsOk e A i = true) (k : Nat) (d : Bool) :
     ∃ r, stepNext e pub A k d = some r := by
   let cfg := stepCfg e A i d
   let σ1 : St := { St.start cfg A.pc with pcs := #[A.pc] }
-  simp only [operandsOk, Bool.and_eq_true] at hop
-  obtain ⟨⟨hopj, hopl⟩, hops⟩ := hop
+  have hs1 : Start cfg A.pc σ1 :=
+    ⟨rfl, rfl, rfl, rfl, fun x hx => by have : x ∈ ([] : List Word) := hx; simp at this, rfl,
+      fun r => start_noOff cfg A.pc r⟩
+  have hop' := hop
+  simp only [operandsOk, Bool.and_eq_true] at hop'
+  obtain ⟨⟨hopj, -⟩, -⟩ := hop'
   have hnb : isBranch i = false → stepDir A i d = [] := by
     intro hb
     unfold isBranch at hb
@@ -1239,16 +1754,23 @@ theorem stepNext_some {e : Elf} {pub : List (BitVec 8)} {A : AState} {i : Instr}
     split
     · rename_i h; rw [h] at hb; cases hb
     · rfl
-  have hsrcmem : ∀ rd op a v, (sem i).write = some (rd, .load op a) → a.cval A.konst A.pc = some v →
-      bytesKnown e A v op.width.bytes = false → Src.mem v ∈ cfg.srcs := by
-    intro rd op a v hw hv hb
-    show Src.mem v ∈ stepSrcs e A i
-    simp [stepSrcs, loadAddr, hw, hv, hb]
-  -- the instruction lifts
-  have hok : StepOk cfg A.pc σ1 (sem i) A.konst (stepDir A i d) := by
-    refine ⟨⟨rfl, rfl, rfl, rfl, rfl, rfl, fun r => start_noOff cfg A.pc r⟩, hc,
-      fun r hr => start_plain hr A.pc, fun r hr c hk => ?_, fun t ht => ?_, fun rd op a hw => ?_,
-      fun w a v hs => ?_, fun hnbr => hnb ?_, fun op ra rb t hn => ?_⟩
+  have hlift := hc
+  simp only [covers, Sem.liftable, Bool.and_eq_true] at hlift
+  have hcarry : portAccess e A i = true → cfg.carry = A.log.map fun r => (r.a, r.w) := fun hp => by
+    show (if portAccess e A i then _ else _) = _
+    rw [ite_eq_left hp]
+  have hnport : portAccess e A i = true → cfg.nport = A.log.length + 1 := fun hp => by
+    show (if portAccess e A i then _ else _) = _
+    rw [ite_eq_left hp]
+  -- the instruction lifts from a start state with the start's registers
+  have hstep : ∀ σ, Start cfg A.pc σ → σ.regs = σ1.regs →
+      ((σ.flushed = false ∧ portAccess e A i = false) ∨
+        (portAccess e A i = true ∧ σ.flushed = true ∧ σ.acc.size < cfg.nport)) →
+      StepOk cfg A.pc σ (sem i) A.konst (stepDir A i d) := by
+    intro σ hs hreg hmode
+    have hrd : ∀ r, σ.rd r = (St.start cfg A.pc).rd r := fun r => by simp only [St.rd, hreg]; rfl
+    refine ⟨hs, hc, fun r hr => by rw [hrd]; exact start_plain hr A.pc, fun r hr c hk => ?_, fun t ht => ?_,
+      fun rd op a hw => ?_, fun w a v hst => ?_, fun hnbr => hnb ?_, fun op ra rb t hn => ?_⟩
     · -- address registers hold the abstract state's constants
       have hb : isBranch i = false := by
         cases hbr : isBranch i
@@ -1259,26 +1781,45 @@ theorem stepNext_some {e : Elf} {pub : List (BitVec 8)} {A : AState} {i : Instr}
         split at hk
         · rename_i c' hc'; simp only [Option.some.injEq] at hk; rw [hc', hk]
         · cases hk
+      rw [hrd]
       exact start_const hb (addrRegs_reads hr) hkc A.pc
     · rcases ht with hn | ⟨op, a, b, hn⟩ <;> simp only [hn] at hopj <;>
         obtain ⟨v, hv, hal'⟩ := (Option.any_eq_true _ _).1 hopj <;> exact ⟨v, hv, hal'⟩
-    · simp only [hw] at hopl
-      split at hopl
-      · rename_i v hv
-        refine ⟨v, hv, ?_⟩
-        cases hb : bytesKnown e A v op.width.bytes
-        · exact .inr (hsrcmem rd op a v hw hv hb)
-        · refine .inl ?_
-          simp only [bytesKnown, List.all_eq_true] at hb ⊢
-          intro j hj
-          rw [stepCfg_rom]
-          exact hb j hj
-      · cases hopl
-    · simp only [hs] at hops
-      split at hops
-      · rename_i x hx
-        exact ⟨x, hx, by simpa using hops⟩
-      · cases hops
+    · rcases load_cases hop hw with ⟨hlp, x, hx, hk⟩ | ⟨hlp, hpo, -⟩
+      · rcases hmode with ⟨hfl, -⟩ | ⟨hpa, -, -⟩
+        · refine .inl ⟨x, hx, hfl, ?_⟩
+          rw [romAll_step]
+          by_cases hb : bytesKnown e A x op.width.bytes = true
+          · exact .inl hb
+          · refine .inr ?_
+            have hs' : (A.srcOf e (.mem x)).isSome = true := hk.resolve_left hb
+            show Src.mem x ∈ stepSrcs e A i
+            refine List.mem_append_left _ (List.mem_append_right _ ?_)
+            have hs'' : A.srcOf e (.mem x) ≠ none := Option.isSome_iff_ne_none.1 hs'
+            simp [loadAddr, hw, hx, hs'', show bytesKnown e A x op.width.bytes = false by simpa using hb]
+        · -- a port access that is a store writes no register
+          simp only [portAccess, hlp, Bool.false_or] at hpa
+          obtain ⟨w, a', v, hst⟩ := storePort_store hpa
+          rcases store_cases hop hst with ⟨h0, -⟩ | ⟨-, -, hw0, -⟩
+          · rw [hpa] at h0; cases h0
+          · rw [hw0] at hw; cases hw
+      · obtain ⟨-, -, -, r, c, hab, hcell⟩ := portOk_parts hpo
+        rcases hmode with ⟨-, hpa⟩ | ⟨-, hfl, hacc⟩
+        · simp [portAccess, hlp] at hpa
+        · exact .inr ⟨r, c, hab, hfl, hacc, hcell⟩
+    · rcases store_cases hop hst with ⟨-, x, hx, hov⟩ | ⟨hsp, hx, hw0, hpo⟩
+      · exact .inl ⟨x, hx, hov⟩
+      · obtain ⟨hnx, -, -, r, c, hab, hcell⟩ := portOk_parts hpo
+        obtain ⟨imm, rfl, rfl⟩ := Term.addrBase_some hab
+        have hkr : A.konst r = none := by
+          rw [cval_addr] at hx
+          simpa using hx
+        have hrr : r ∈ instrReads i :=
+          addrRegs_reads (by simp [Sem.addrRegs, hst, Term.regs])
+        obtain ⟨j, hj⟩ := start_reg (e := e) (A := A) (d := d) hrr hkr A.pc
+        rcases hmode with ⟨-, hpa⟩ | ⟨-, hfl, hacc⟩
+        · simp [portAccess, hsp] at hpa
+        · exact .inr ⟨r, _, j, ones, rfl, by rw [hrd]; exact hj, hw0, hnx, hfl, hacc, hcell⟩
     · unfold isBranch
       split
       · rename_i op a b t hn; exact absurd hn (hnbr op a b t)
@@ -1291,48 +1832,166 @@ theorem stepNext_some {e : Elf} {pub : List (BitVec 8)} {A : AState} {i : Instr}
       refine ⟨_, hd, ?_⟩
       have hra : ra ∈ instrReads i := by simp [instrReads, Sem.readRegs, Sem.terms, hn, Term.regs]
       have hrb : rb ∈ instrReads i := by simp [instrReads, Sem.readRegs, Sem.terms, hn, Term.regs]
-      have h0 : ∀ r : Reg, r = 0 → σ1.rd r = .const 0 := fun r h => by subst h; rfl
+      have h0 : ∀ r : Reg, r = 0 → σ.rd r = .const 0 := fun r h => by subst h; rfl
       by_cases h1 : ra = 0
       · by_cases h2 : rb = 0
         · refine .inr ⟨0, 0, h0 ra h1, h0 rb h2, ?_⟩
           simp [Term.cval, zeroK, h1, h2]
         · obtain ⟨j, hj⟩ := start_branch (e := e) (A := A) (d := d) hb hrb h2 A.pc
-          exact .inl (.inr ⟨j, ones, hj⟩)
+          exact .inl (.inr ⟨j, ones, by rw [hrd]; exact hj⟩)
       · obtain ⟨j, hj⟩ := start_branch (e := e) (A := A) (d := d) hb hra h1 A.pc
-        exact .inl (.inl ⟨j, ones, hj⟩)
-  have hcore : StepRes cfg A.pc (liftCore cfg σ1 i (stepDir A i d)) := liftSem_step hok
-  obtain ⟨L, hL, hpcs, hos, hro⟩ := lift_step hal (by exact hdec) hnb hcore
+        exact .inl (.inl ⟨j, ones, by rw [hrd]; exact hj⟩)
+  -- the lifter's region, directly or after the flush
+  have hcore : StepRes cfg A.pc (portAccess e A i = true) (liftCore cfg σ1 i (stepDir A i d)) ∨
+      (liftCore cfg σ1 i (stepDir A i d) = none ∧ 0 < cfg.nport ∧
+        ∃ σF, σ1.flush cfg = some σF ∧
+          StepRes cfg A.pc (portAccess e A i = true) (liftCore cfg σF i (stepDir A i d))) := by
+    cases hpa : portAccess e A i
+    · exact .inl (liftSem_step (hstep σ1 hs1 rfl (.inl ⟨rfl, hpa⟩)) fun h => by cases h)
+    · obtain ⟨hnx, -, hcok⟩ := port_facts hop hpa
+      have hnb' : isBranch i = false := by unfold isBranch; rw [hnx]
+      -- the first attempt, before the flush, makes no port access and so fails
+      have hnone : liftCore cfg σ1 i (stepDir A i d) = none := by
+        unfold liftCore St.liftSem
+        rw [hnx]
+        dsimp only
+        by_cases hlp : loadPort e A i = true
+        · obtain ⟨rd, op, a, hw⟩ := loadPort_write hlp
+          rcases load_cases hop hw with ⟨h0, -⟩ | ⟨-, hpo, hnk⟩
+          · rw [hlp] at h0; cases h0
+          obtain ⟨-, -, -, r, c, hab, -⟩ := portOk_parts hpo
+          obtain ⟨imm, rfl, rfl⟩ := Term.addrBase_some hab
+          have hrr : r ∈ instrReads i :=
+            addrRegs_reads (by simp [Sem.addrRegs, hw, Term.regs])
+          have hsym : Term.sym cfg (.load op (.un (.i .addi imm) (.reg r))) σ1 = none := by
+            rw [load_sym, addrSym_base, Option.bind_some]
+            dsimp only
+            rcases hkr : A.konst r with _ | x
+            · obtain ⟨j, hj⟩ := start_reg (e := e) (A := A) (d := d) hrr hkr A.pc
+              rw [show σ1.rd r = .reg j ones from hj]
+              exact portLoad_none rfl _ _ _
+            · have hcx : A.reg r = .const x := by
+                unfold AState.konst at hkr
+                split at hkr
+                · rename_i c' hc'; simp only [Option.some.injEq] at hkr; rw [hc', hkr]
+                · cases hkr
+              rw [show σ1.rd r = .const x from start_const hnb' hrr hcx A.pc]
+              dsimp only
+              obtain ⟨hbk, hsrc⟩ := hnk (x + imm.signExtend 64) (by rw [cval_addr, hkr]; rfl)
+              have hnot : Src.mem (x + imm.signExtend 64) ∉ cfg.srcs := by
+                show Src.mem _ ∉ stepSrcs e A i
+                intro hm
+                simp only [stepSrcs, List.mem_append] at hm
+                rcases hm with (hm | hm) | hm
+                · simp at hm
+                · have hsrc' : A.srcOf e (.mem (x + imm.signExtend 64)) = none := by
+                    simpa using hsrc
+                  simp [loadAddr, hw, cval_addr, hkr, hsrc'] at hm
+                · rw [ite_eq_left hpa] at hm
+                  obtain ⟨r', hr', heq⟩ := List.mem_map.1 hm
+                  obtain ⟨hr', hbr⟩ := List.mem_filter.1 hr'
+                  have := hcok r' hr'
+                  simp only [carryOk, Bool.and_eq_true, Bool.or_eq_true] at this
+                  simp only [Src.mem.injEq] at heq
+                  rcases this.2 with h' | h'
+                  · rw [h'] at hbr; cases hbr
+                  · rw [heq] at h'; rw [h'] at hsrc; cases hsrc
+              rw [bytesAt_unflushed_none rfl rfl (by rw [romAll_step]; exact hbk) hnot]
+              exact portLoad_none rfl _ _ _
+          simp only [St.effects, St.writeSym, hw, hsym, Option.map_none, Option.bind_none]
+        · have hsp : storePort A i = true := by simpa [portAccess, hlp] using hpa
+          obtain ⟨w, a, v, hst⟩ := storePort_store hsp
+          rcases store_cases hop hst with ⟨h0, -⟩ | ⟨-, hx, hw0, hpo⟩
+          · rw [hsp] at h0; cases h0
+          obtain ⟨-, -, -, r, c, hab, -⟩ := portOk_parts hpo
+          obtain ⟨imm, rfl, rfl⟩ := Term.addrBase_some hab
+          have hkr : A.konst r = none := by rw [cval_addr] at hx; simpa using hx
+          have hrr : r ∈ instrReads i := addrRegs_reads (by simp [Sem.addrRegs, hst, Term.regs])
+          obtain ⟨j, hj⟩ := start_reg (e := e) (A := A) (d := d) hrr hkr A.pc
+          have hvt : v ∈ (sem i).terms := by simp [Sem.terms, hst]
+          have hvl : v.total = true := by
+            have := hlift.1.2
+            simp only [hst, Bool.and_eq_true] at this
+            exact this.2
+          obtain ⟨b', y, hy, -⟩ := Term.sym_plain cfg v σ1 hvl fun r hr => start_plain
+            (mem_readRegs_of hvt hr) A.pc
+          simp only [St.effects, St.writeSym, hw0, Option.bind_some, St.storeSym, hst, addrSym_base,
+            show σ1.rd r = .reg j ones from hj, hy, Option.map_some, St.storeAct,
+            portStore_none (σ := { σ1 with b := b' }) rfl, Option.map_none]
+      have hcr : ∀ p ∈ cfg.carry, CarryReady cfg p := by
+        rw [hcarry hpa]
+        intro p hp
+        obtain ⟨r, hr, rfl⟩ := List.mem_map.1 hp
+        have hok := hcok r hr
+        simp only [carryOk, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at hok
+        obtain ⟨⟨hcell, hfree⟩, hlink⟩ := hok
+        refine ⟨?_, hcell, ?_⟩
+        · rw [romAll_step]
+          by_cases hb : bytesKnown e A r.a r.w.bytes = true
+          · exact .inl hb
+          · refine .inr ?_
+            show Src.mem r.a ∈ stepSrcs e A i
+            refine List.mem_append_right _ ?_
+            rw [ite_eq_left hpa]
+            exact List.mem_map.2 ⟨r, List.mem_filter.2 ⟨hr, by simpa using hb⟩, rfl⟩
+        · simp only [cellFree, List.all_eq_true] at hfree ⊢
+          intro j hj
+          have := hfree j hj
+          show (!(e.romByte _).isSome) = true
+          simpa [Option.isNone_iff_eq_none, Option.isSome_iff_ne_none] using this
+      obtain ⟨σF, hfl, hsF, hrF, hflF, haccF⟩ := flush_some hs1 rfl hcr (by
+        rw [hnport hpa, hcarry hpa, List.length_map]; show 0 + _ < _; omega)
+      exact .inr ⟨hnone, by rw [hnport hpa]; omega, σF, hfl,
+        liftSem_step (hstep σF hsF hrF (.inr ⟨hpa, hflF, haccF⟩)) fun _ => rfl⟩
+  have hro : portAccess e A i = true → (List.range 4).all (fun j => cfg.ro (A.pc + BitVec.ofNat 64 j)) = true :=
+    fun hp => (port_facts hop hp).2.1
+  obtain ⟨L, hL, hpcs, hos, hrm, hflL⟩ := lift_step hal (by exact hdec) hnb hcore hro
   obtain ⟨hprog, hrd, hlog, -⟩ := lift_prog hL
   -- the receiver's checks of the one instance
   have hchk : A.check e cfg L.flat (stepSeg e A i d).pc = true := by
     unfold AState.check
     simp only [Lifted.flat, hpcs, codeSpan_one]
-    simp only [Bool.and_eq_true, List.all_eq_true, beq_iff_eq]
-    refine ⟨⟨⟨rfl, fun p hp => stepKnown_const A i p hp⟩, fun r hr => ?_⟩, ?_⟩
+    simp only [Bool.and_eq_true, List.all_eq_true, beq_iff_eq, Bool.or_eq_true, Bool.not_eq_true',
+      List.any_eq_true]
+    refine ⟨⟨⟨⟨⟨rfl, fun p hp => stepKnown_const A i p hp⟩, fun r hr => ?_⟩, ?_⟩, ?_⟩, ?_⟩
     · simpa using List.all_eq_true.1 hcode r hr
     · rw [← Array.all_toList, List.all_eq_true]
       intro x hx
       have hx' : x ∈ L.fin.roms.toList := by simpa [List.mem_eraseDups] using hx
       simp only [Bool.and_eq_true, beq_iff_eq]
-      exact ⟨hro x hx', (stepCfg_rom x).symm⟩
+      exact ⟨hrm x hx', (stepCfg_rom x).symm⟩
+    · simp only [Bool.or_eq_true, List.isEmpty_iff] at hcro
+      rcases hcro with h | h
+      · exact .inl (by simp [h])
+      · exact .inr (by simpa [codeRo] using h)
+    · cases hf : L.fin.flushed
+      · exact .inl rfl
+      · refine .inr fun r hr => ⟨(r.a, r.w), ?_, by simp [carries]⟩
+        rw [hcarry (hflL hf)]
+        exact List.mem_map.2 ⟨r, hr, rfl⟩
   have hlinks : ∃ ls, A.links e (stepSeg e A i d).srcs = some ls := by
     have hall : (stepSeg e A i d).srcs.all (fun x => (A.srcOf e x).isSome) = true := by
       simp only [stepSeg, stepSrcs, List.all_append, List.all_map, Bool.and_eq_true, List.all_eq_true]
-      refine ⟨fun r _ => rfl, ?_⟩
-      unfold loadAddr
-      rcases hw : (sem i).write with _ | ⟨rd, t⟩
-      · simp
-      · cases t with
-        | load op a =>
-          simp only [hw] at hopl ⊢
-          rcases hv : a.cval A.konst A.pc with _ | v
-          · simp
-          · simp only [hv, Option.map_some] at hopl ⊢
-            cases hb : bytesKnown e A v op.width.bytes
-            · simp only [hb, Bool.false_or] at hopl
-              simpa using hopl
-            · simp
-        | _ => simp
+      refine ⟨⟨fun r _ => rfl, ?_⟩, ?_⟩
+      · intro x hx
+        split at hx
+        · split at hx
+          · cases hx
+          · rename_i hn
+            simp only [List.mem_singleton] at hx
+            subst hx
+            simp only [Bool.or_eq_true, not_or, Bool.not_eq_true, Option.isNone_eq_false_iff] at hn
+            exact hn.2
+        · cases hx
+      · intro x hx
+        split at hx
+        · rename_i hpa
+          obtain ⟨r, hr, rfl⟩ := List.mem_map.1 hx
+          obtain ⟨hr, hb⟩ := List.mem_filter.1 hr
+          have hok := (port_facts hop hpa).2.2 r hr
+          simp only [carryOk, Bool.and_eq_true, Bool.or_eq_true] at hok
+          exact hok.2.resolve_left (by simpa using hb)
+        · cases hx
     exact ⟨_, by unfold AState.links; simp only [hall, ↓reduceIte]; rfl⟩
   have hpins : ∃ ps, A.pins L.flat pub = some ps := by
     have h0 : L.flat.fin.out.size = 0 := hos
@@ -1360,18 +2019,30 @@ theorem stepNext_some {e : Elf} {pub : List (BitVec 8)} {A : AState} {i : Instr}
       | init r => rfl
       | off => cases hy
     have hcond : ((List.finRange 32).all (fun r => (symA L.flat k A (L.flat.fin.rd r)).isSome) &&
-        L.flat.fin.log.all (fun r => (symA L.flat k A r.y).isSome)) = true := by
+        L.flat.fin.log.all (fun r => (symA L.flat k A r.y).isSome) &&
+        L.flat.fin.acc.all (fun x => L.flat.prog.outputs.contains x.key &&
+          x.wr.all L.flat.prog.outputs.contains)) = true := by
       simp only [Bool.and_eq_true, List.all_eq_true]
-      refine ⟨fun r _ => ?_, fun r hr => ?_⟩
+      refine ⟨⟨fun r _ => ?_, fun r hr => ?_⟩, ?_⟩
       · rw [flat_rd]
         exact hsym _ (hrd r) fun j m h => by rw [hprog]; exact mem_outputsOf h
       · have hr' : r ∈ L.fin.log := hr
         exact hsym _ (hlog r hr') fun j m h => by rw [hprog]; exact mem_outputsOf_log hr' h
+      · rw [← Array.all_toList, List.all_eq_true]
+        intro x hx
+        have hx' : x ∈ L.fin.acc.toList := hx
+        show (L.prog.outputs.contains x.key && x.wr.all L.prog.outputs.contains) = true
+        rw [hprog]
+        simp only [Bool.and_eq_true, List.contains_iff_mem]
+        refine ⟨mem_outputsOf_acc hx' (.inl rfl), ?_⟩
+        cases hw : x.wr with
+        | none => rfl
+        | some j => simpa [List.contains_iff_mem] using mem_outputsOf_acc hx' (.inr hw)
     exact ⟨_, by unfold AState.next; simp only [hcond, ↓reduceIte]; rfl⟩
   obtain ⟨ls, hls⟩ := hlinks
   obtain ⟨ps, hps⟩ := hpins
   obtain ⟨A', hA'⟩ := hnext
-  refine ⟨(A', [⟨L.flat.prog, ls, ps⟩]), ?_⟩
+  refine ⟨(A', [⟨(L.flat.prog, (stepSeg e A i d).nport), ls, ps⟩]), ?_⟩
   unfold stepNext
   rw [hdec]
   show segNext e pub A k (stepSeg e A i d) = _
@@ -1390,7 +2061,7 @@ theorem stepNext_some {e : Elf} {pub : List (BitVec 8)} {A : AState} {i : Instr}
 the instruction at the abstract state's pc if it is a conditional branch; `next` is `stepNext`, and
 `sound` is the segment tier's at the segment `stepSeg` computes. -/
 def stepLiftTier {e : Elf} (he : e.imageOk = true) (pub : List (BitVec 8)) :
-    Tier Leads (iface e pub) (Prog 64) progRel where
+    Tier Leads (iface e pub) (Prog 64 × Nat) progRel where
   Region := Bool
   next := stepNext e pub
   sound := by
@@ -1402,47 +2073,49 @@ def stepLiftTier {e : Elf} (he : e.imageOk = true) (pub : List (BitVec 8)) :
 
 /-- The one-instruction tier over the library of lifted programs' templates. -/
 def stepTier {e : Elf} (he : e.imageOk = true) (pub : List (BitVec 8)) {R : Rels} (hR : ArxRel R) :
-    Tier Leads (iface e pub) (Prog 64) (libRel R arxLib) :=
+    Tier Leads (iface e pub) (Prog 64 × Nat) (libRel R arxLib) :=
   (stepLiftTier he pub).mono (progRel_of_arx hR)
 
 /-- `stepNext_some` for the tier's `next`. -/
 theorem stepTier_next_some {e : Elf} (he : e.imageOk = true) {pub : List (BitVec 8)} {R : Rels}
     (hR : ArxRel R) {A : AState} {i : Instr} (hdec : decode (e.codeWord A.pc) = some i)
     (hc : covers i = true) (hal : aligned4 A.pc = true)
-    (hcode : A.log.all (fun r => !r.overlaps A.pc 4) = true) (hout : A.outLen ≤ pub.length)
-    (hop : operandsOk e A i = true) (k : Nat) (d : Bool) :
+    (hcode : A.log.all (fun r => !r.overlaps A.pc 4) = true) (hcro : (A.acc.isEmpty || codeRo e A.pc) = true)
+    (hout : A.outLen ≤ pub.length) (hop : operandsOk e A i = true) (k : Nat) (d : Bool) :
     ∃ r, (stepTier he pub hR).next A k d = some r :=
-  stepNext_some hdec hc hal hcode hout hop k d
+  stepNext_some hdec hc hal hcode hcro hout hop k d
 
 /-- **Segments and single instructions in one plan.** A region is a segment or one instruction;
 each keeps its templates (`arxLib` on both sides). -/
 def mixedTier {e : Elf} (he : e.imageOk = true) (pub : List (BitVec 8)) {R : Rels} (hR : ArxRel R) :
-    Tier Leads (iface e pub) (Prog 64 ⊕ Prog 64) (libRel R (Sum.elim arxLib arxLib)) :=
+    Tier Leads (iface e pub) (Prog 64 × Nat ⊕ Prog 64 × Nat) (libRel R (Sum.elim arxLib arxLib)) :=
   Tier.sumLib (segTier he pub hR) (stepTier he pub hR)
 
 /-- **What a receiver of a whole RISC-V proof planned by segments and single instructions
-establishes.** `tier_received` at `mixedTier`. Who discharges the hypotheses: as for
-`whole_received`. -/
+establishes.** `tier_received` at `mixedTier`: the proof's key is `rvKey` of the instances the
+mixed tier expands. Who discharges the hypotheses: as for `whole_received` (`hR` the node's `ArxCo`
+prover, `hM` its memory argument for the call `rvmem`). -/
 theorem mixed_received {e : Elf} (he : e.imageOk = true) {pub : List (BitVec 8)} {R : Rels}
-    (hR : ArxRel R)
+    (hR : ArxRel R) (hM : MemRel R e)
     {Proof Pt Val : Type} {Bad : Prop} {wiring : Key → Pt → Val} {point : List Word → Proof → Pt}
     {check : List Word → Proof → Val → Prop}
     (sound : ∀ k io π, check io π (wiring k (point io π)) → Bad ∨ k.proves R io)
     {weight : AState × List (Seg ⊕ Bool) → Pt → Option Val}
     (hw : ∀ c x v, weight c x = some v →
-      ∃ K, (((mixedTier he pub hR).expand c.1 0 c.2).bind fun r =>
-        planKey (Sum.elim arxLib arxLib) r.2) = some K ∧ wiring K x = v)
+      ∃ K, (((mixedTier he pub hR).expand c.1 0 c.2).bind (rvKey e (Sum.elim arxLib arxLib))) = some K ∧
+        wiring K x = v)
     {plan : List (Seg ⊕ Bool)} {io : List Word} {π : Proof} {v : Val}
     (hval : weight (AState.init e, plan) (point io π) = some v) (hcheck : check io π v)
-    {Af : AState} {insts : List (Inst (Prog 64 ⊕ Prog 64))}
+    {Af : AState} {insts : List (Inst (Prog 64 × Nat ⊕ Prog 64 × Nat))}
     (hx : (mixedTier he pub hR).expand (AState.init e) 0 plan = some (Af, insts))
     (hex : Af.exits e pub = true) :
     Bad ∨ ∃ N, (run N (e.initState [])).2.status = .halted 0 ∧ (run N (e.initState [])).2.output = pub :=
-  tier_received he (mixedTier he pub hR) sound hw hval hcheck hx hex
+  tier_received he hM (mixedTier he pub hR) sound hw hval hcheck hx hex
 
-#assert_std_axioms St.finish_some St.forceRegs_spec St.forceLog_spec Op1.sym_const Op2.sym_const Term.sym_plain
-  Term.sym_cval writeSym_step storeSym_step liftSem_step liftInstr_step
-  lift_step stepNext_some stepLiftTier stepTier stepTier_next_some mixedTier mixed_received
+#assert_std_axioms St.finish_some St.forceRegs_spec St.forceLog_spec St.finish_flushed Term.sym_plain
+  Term.sym_cval portLoad_some portStore_some flush_some writeSym_step storeSym_step liftSem_step
+  liftInstr_step lift_step load_cases store_cases port_facts stepNext_some stepLiftTier stepTier
+  stepTier_next_some mixedTier mixed_received
 
 
 /-! ## The tier on four instructions
@@ -1467,7 +2140,7 @@ def stepStart : AState :=
   { AState.init stepExample with regs := (AState.init stepExample).regs.set 10 (.out 0 0) }
 
 /-- The three instances and the abstract state after them, or `none`. -/
-def stepRun : Option (AState × List (Inst (Prog 64))) := do
+def stepRun : Option (AState × List (Inst (Prog 64 × Nat))) := do
   let (A1, x1) ← stepNext stepExample [] stepStart 1 false
   let (A2, x2) ← stepNext stepExample [] A1 2 false
   let (A3, x3) ← stepNext stepExample [] A2 3 false
@@ -1477,9 +2150,39 @@ def stepRun : Option (AState × List (Inst (Prog 64))) := do
 #guard (stepRun.map fun r => r.2.map (·.links)) == some [[.out 0 0], [.out 1 0], [.out 2 0]]
 #guard (stepRun.map fun r => r.1.reg 11) == some (.out 3 0)
 #guard ((stepRun.bind fun r => stepNext stepExample [] r.1 4 false).map fun r =>
-  r.2.map fun x => (x.tmpl.ops.map fun o => match o with
+  r.2.map fun x => (x.tmpl.1.ops.map fun o => match o with
     | .mul .. => 1 | .mulhi .. => 2 | .copy _ => 3 | _ => 0)) == some [[1, 2]]
 #guard covers (.mul .mul 10 10 11) && covers (.mul .mulhu 10 10 11) && covers (.mulw .mulw 10 10 11) &&
   !covers (.mul .mulh 10 10 11) && !covers (.mul .div 10 10 11)
+
+/-! ## Port accesses on three instructions
+
+`sd a0, 8(sp); ld a1, 0(a0); sd a1, 16(a0)` at `0x1000`, from the entry state with `a0` the output
+word `0` of an earlier instance. The first store is at a constant address: a store record, no port
+read. The load's address is not a constant: the region carries that record into the port (its
+bytes are the record's value, linked as the eight bytes at `sp + 8`, like `a0` output `0` of
+instance `1`) and makes its access, two port reads. The last store's address is not a constant
+either; the log is empty after the flush, so it is one port read. Three accesses in all: the
+carried record's cell, the load's and the last store's. -/
+
+def portExample : Elf :=
+  ⟨true, 0x1000, [⟨0x1000, wordBytes [encode (.store .sd 2 10 8), encode (.load .ld 11 10 0),
+    encode (.store .sd 10 11 16)], 12, 5⟩]⟩
+
+def portStart : AState :=
+  { AState.init portExample with regs := (AState.init portExample).regs.set 10 (.out 0 0) }
+
+/-- The three instances and the abstract state after them, or `none`. -/
+def portRun : Option (AState × List (Inst (Prog 64 × Nat))) := do
+  let (A1, x1) ← stepNext portExample [] portStart 1 false
+  let (A2, x2) ← stepNext portExample [] A1 2 false
+  let (A3, x3) ← stepNext portExample [] A2 3 false
+  pure (A3, x1 ++ x2 ++ x3)
+
+#guard (portRun.map fun r => r.2.map (·.tmpl.2)) == some [0, 2, 1]
+#guard (portRun.map fun r => r.2.map (·.links)) == some [[.out 0 0], [.out 1 0, .out 1 0], [.out 2 0, .out 2 1]]
+#guard (portRun.map fun r => (r.1.acc.map (·.key), r.1.log.length, r.1.reg 11)) ==
+  some ([.out 2 2, .out 2 0, .out 3 2], 0, .out 3 1)
+#guard portAccess portExample portStart (.load .ld 11 10 0) && !portAccess portExample portStart (.store .sd 2 10 8)
 
 end RvLift.Arx
