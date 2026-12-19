@@ -8,10 +8,12 @@
 //! `1,024` entries.
 
 use dsig_binfield::ext::pair_products_c02;
-use dsig_binfield::{BinExt, BinTranscript};
+use dsig_binfield::{BinExt, BinTranscript, ChallengeField};
 use dsig_binfield::poly::{WordBitMap, fold};
 
 use crate::hidden::Tx;
+#[cfg(feature = "vulkan")]
+use crate::hidden::{as_320, from_320, to_320};
 
 /// Tables from this length split a round's products across the pool.
 const PAR_MIN: usize = 1 << 12;
@@ -23,16 +25,16 @@ const PAR_MIN: usize = 1 << 12;
 /// ([`dsig_vulkan::sumcheck::WeightStreams`]); the CPU writes it once into an arena buffer
 /// ([`Self::dense`]). Either way the same field values: each entry is the XOR of the same
 /// products.
-pub struct SparseWeights {
+pub struct SparseWeights<E: ChallengeField = BinExt> {
     n: usize,
     /// `(base, count, step_log, lo_at, s_at)`, the tables at `lo_at` and `s_at` in `tables`.
     streams: Vec<(usize, usize, u32, usize, usize)>,
-    tables: Vec<BinExt>,
+    tables: Vec<E>,
     points: Vec<u32>,
-    values: Vec<BinExt>,
+    values: Vec<E>,
 }
 
-impl SparseWeights {
+impl<E: ChallengeField> SparseWeights<E> {
     /// The zero table of `n` entries.
     pub fn new(n: usize) -> Self {
         assert!(n <= u32::MAX as usize, "SparseWeights indexes entries by u32");
@@ -49,7 +51,7 @@ impl SparseWeights {
 
     /// Add `s[j] lo[i]` at `base + j lo.len() + i` for every `j lo.len() + i < count`
     /// (`lo.len()` a power of two; `s` holds at least `count / lo.len()` rounded up scales).
-    pub fn stream(&mut self, base: usize, count: usize, lo: &[BinExt], s: impl IntoIterator<Item = BinExt>) {
+    pub fn stream(&mut self, base: usize, count: usize, lo: &[E], s: impl IntoIterator<Item = E>) {
         assert!(lo.len().is_power_of_two(), "a stream's low table has a power-of-two length");
         assert!(base + count <= self.n, "stream [{base}, {}) past {} entries", base + count, self.n);
         if count == 0 {
@@ -64,9 +66,9 @@ impl SparseWeights {
     }
 
     /// Add `v` at entry `i`; a run of points at one entry is kept as one.
-    pub fn point(&mut self, i: usize, v: BinExt) {
+    pub fn point(&mut self, i: usize, v: E) {
         debug_assert!(i < self.n);
-        if v == BinExt::ZERO {
+        if v == E::ZERO {
             return;
         }
         if self.points.last() == Some(&(i as u32)) {
@@ -79,7 +81,7 @@ impl SparseWeights {
 
     /// Add `values[k]` at entry `entries[k]` for every `k` (repeated entries add up); the vectors
     /// are kept as they are when no point was added before.
-    pub fn points(&mut self, entries: Vec<u32>, values: Vec<BinExt>) {
+    pub fn points(&mut self, entries: Vec<u32>, values: Vec<E>) {
         assert_eq!(entries.len(), values.len());
         debug_assert!(entries.iter().all(|&i| (i as usize) < self.n));
         if self.points.is_empty() {
@@ -97,8 +99,8 @@ impl SparseWeights {
 
     /// The table, written once by the workers into an arena buffer: each chunk applies the streams
     /// that meet it, then the points are added.
-    pub fn dense(&self) -> dsig_field::arena::Buf<BinExt> {
-        let mut w = dsig_field::arena::fill(self.n, BinExt::ZERO, 1 << 14, |off, part| {
+    pub fn dense(&self) -> dsig_field::arena::Buf<E> {
+        let mut w = dsig_field::arena::fill(self.n, E::ZERO, 1 << 14, |off, part| {
             let end = off + part.len();
             for &(base, count, step_log, lo_at, s_at) in &self.streams {
                 let (from, to) = (base.max(off), (base + count).min(end));
@@ -109,7 +111,7 @@ impl SparseWeights {
                     let (j, i) = (rel >> step_log, rel & (step - 1));
                     let len = (step - i).min(to - at);
                     let sj = self.tables[s_at + j];
-                    if sj != BinExt::ZERO {
+                    if sj != E::ZERO {
                         dsig_binfield::ext::mul_add_slice(sj, &self.tables[lo_at + i..lo_at + i + len], &mut part[at - off..at - off + len]);
                     }
                     at += len;
@@ -121,9 +123,12 @@ impl SparseWeights {
         }
         w
     }
+}
 
+/// The device's form of the weights, whose tables are `GF(2^320)` elements.
+#[cfg(feature = "vulkan")]
+impl SparseWeights<BinExt> {
     /// The streams routed to blocks of `min(2^11, n)` entries, and the points, for the device.
-    #[cfg(feature = "vulkan")]
     pub fn into_device(self) -> dsig_vulkan::sumcheck::WeightStreams {
         let block = (1usize << 11).min(self.n);
         let blocks = self.n / block;
@@ -156,11 +161,11 @@ impl SparseWeights {
 }
 
 /// The message of one round on the CPU.
-fn message(w: &[BinExt], m: &[BinExt]) -> [BinExt; 2] {
+fn message<E: ChallengeField>(w: &[E], m: &[E]) -> [E; 2] {
     if w.len() >= PAR_MIN {
         dsig_field::sumcheck::quadratic_message(w, m)
     } else {
-        dsig_field::traffic::pass::<BinExt>(w.len(), 2, 0);
+        dsig_field::traffic::pass::<E>(w.len(), 2, 0);
         pair_products_c02(w, m)
     }
 }
@@ -198,20 +203,29 @@ impl RoundStart {
 /// and returns the challenge the round's variable is bound to; `start` says how a device takes
 /// those challenges itself (`None`: only the host can, and the rounds run on the CPU). Returns
 /// `(w, m)` at the point. `w` and `m` have one equal power-of-two length.
-pub fn c02_rounds(w: Vec<BinExt>, m: Vec<BinExt>, start: Option<RoundStart>, mut round: impl FnMut([BinExt; 2]) -> BinExt) -> (BinExt, BinExt) {
+pub fn c02_rounds<E: ChallengeField>(w: Vec<E>, m: Vec<E>, start: Option<RoundStart>, mut round: impl FnMut([E; 2]) -> E) -> (E, E) {
     assert_eq!(w.len(), m.len());
     assert!(w.len().is_power_of_two());
     let vars = w.len().trailing_zeros() as usize;
     #[cfg(feature = "vulkan")]
     if let Some(start) = start
-        && let Some(session) = crate::gpu::maybe_start_dense_gpu(&w, &m)
-        && let Ok(at_point) = session_rounds(session, vars, start, &mut round)
+        && let (Some(w3), Some(m3)) = (as_320(&w), as_320(&m))
+        && let Some(session) = crate::gpu::maybe_start_dense_gpu(w3, m3)
+        && let Ok(at_point) = session_rounds(session, vars, start, &mut device_round(&mut round))
     {
-        return at_point;
+        return from_320(at_point);
     }
     #[cfg(not(feature = "vulkan"))]
     let _ = start;
     cpu_rounds(&w, &m, vars, &mut round)
+}
+
+/// The caller's round closure over `E` as the device's over `GF(2^320)`: a device session runs only
+/// when `E` is `BinExt` ([`crate::hidden::is_320`]), so each message and challenge is handed over
+/// as it is.
+#[cfg(feature = "vulkan")]
+fn device_round<E: ChallengeField>(round: &mut impl FnMut([E; 2]) -> E) -> impl FnMut([BinExt; 2]) -> BinExt + '_ {
+    move |msg| to_320(round(from_320(msg))).expect("a device session runs at GF(2^320)")
 }
 
 /// Every round of a started session: on the device in one submission, each challenge taken there
@@ -245,7 +259,7 @@ fn session_rounds(
 
 /// [`c02_rounds`] sending each message on `tx` under `label` and drawing its challenge there
 /// ([`crate::hidden::verify_quad_rounds`]): the rounds as sent, the point and `m` there.
-pub fn prove_c02_rounds(w: Vec<BinExt>, m: Vec<BinExt>, label: &[u8], tx: &mut Tx<'_>) -> (Vec<[BinExt; 2]>, Vec<BinExt>, BinExt) {
+pub fn prove_c02_rounds<E: ChallengeField>(w: Vec<E>, m: Vec<E>, label: &[u8], tx: &mut Tx<'_, E>) -> (Vec<[E; 2]>, Vec<E>, E) {
     let vars = w.len().trailing_zeros() as usize;
     let mut rounds = Vec::with_capacity(vars);
     let mut point = Vec::with_capacity(vars);
@@ -263,22 +277,23 @@ pub fn prove_c02_rounds(w: Vec<BinExt>, m: Vec<BinExt>, label: &[u8], tx: &mut T
 /// `m[i] = sum_b bit_b(words[i]) eq6[b]`.
 /// On the GPU only the words cross the bus (`8 B` an entry instead of `40 B`) and the device
 /// expands them.
-pub fn c02_rounds_on_words(
-    w: Vec<BinExt>,
+pub fn c02_rounds_on_words<E: ChallengeField>(
+    w: Vec<E>,
     words: &[u64],
-    eq6: &[BinExt; 64],
+    eq6: &[E; 64],
     start: Option<RoundStart>,
-    mut round: impl FnMut([BinExt; 2]) -> BinExt,
-) -> (BinExt, BinExt) {
+    mut round: impl FnMut([E; 2]) -> E,
+) -> (E, E) {
     assert_eq!(w.len(), words.len());
     assert!(w.len().is_power_of_two());
     let vars = w.len().trailing_zeros() as usize;
     #[cfg(feature = "vulkan")]
     if let Some(start) = start
-        && let Some(session) = crate::gpu::maybe_start_dense_gpu_on_words(&w, words, eq6)
-        && let Ok(at_point) = session_rounds(session, vars, start, &mut round)
+        && let (Some(w3), Some(eq3)) = (as_320(&w), as_320(eq6))
+        && let Some(session) = crate::gpu::maybe_start_dense_gpu_on_words(w3, words, eq3.try_into().expect("64 bit weights"))
+        && let Ok(at_point) = session_rounds(session, vars, start, &mut device_round(&mut round))
     {
-        return at_point;
+        return from_320(at_point);
     }
     #[cfg(not(feature = "vulkan"))]
     let _ = start;
@@ -343,20 +358,20 @@ pub(crate) fn prove_c02_rounds_on_wiring_block(
 }
 
 /// `m[i] = sum_b bit_b(words[i]) eq6[b]` on the CPU.
-fn word_values(words: &[u64], eq6: &[BinExt; 64]) -> Vec<BinExt> {
+fn word_values<E: ChallengeField>(words: &[u64], eq6: &[E; 64]) -> Vec<E> {
     let map = WordBitMap::new(eq6);
     dsig_field::par::map_range(words.len(), 1024, |i| map.eval(words[i]))
 }
 
 /// [`c02_rounds_on_words`] with `w` given as [`SparseWeights`]: on the GPU the device builds `w`
 /// from them, on the CPU they are written once into an arena buffer.
-pub fn c02_rounds_on_weights(
-    w: SparseWeights,
+pub fn c02_rounds_on_weights<E: ChallengeField>(
+    w: SparseWeights<E>,
     words: &[u64],
-    eq6: &[BinExt; 64],
+    eq6: &[E; 64],
     start: Option<RoundStart>,
-    mut round: impl FnMut([BinExt; 2]) -> BinExt,
-) -> (BinExt, BinExt) {
+    mut round: impl FnMut([E; 2]) -> E,
+) -> (E, E) {
     assert_eq!(w.len(), words.len());
     assert!(w.len().is_power_of_two());
     if crate::slab::trace_enabled() {
@@ -366,8 +381,16 @@ pub fn c02_rounds_on_weights(
     #[cfg(feature = "vulkan")]
     let w = {
         let mut w = Some(w);
-        if let Some(at_point) = gpu_rounds_on_streams(|| w.take().expect("weights").into_device(), words, eq6, start, &mut round) {
-            return at_point;
+        if let Some(eq3) = as_320(eq6)
+            && let Some(at_point) = gpu_rounds_on_streams(
+                || from_320::<SparseWeights<E>, SparseWeights<BinExt>>(w.take().expect("weights")).into_device(),
+                words,
+                eq3.try_into().expect("64 bit weights"),
+                start,
+                &mut device_round(&mut round),
+            )
+        {
+            return from_320(at_point);
         }
         w.expect("weights kept when no GPU backend applies")
     };
@@ -379,15 +402,15 @@ pub fn c02_rounds_on_weights(
 
 /// [`c02_rounds_on_weights`] sending each message on `tx` under `label`, appending the rounds as
 /// sent and the challenges to `rounds` and `point`; returns `m` at the point.
-pub fn prove_c02_rounds_on_weights(
-    w: SparseWeights,
+pub fn prove_c02_rounds_on_weights<E: ChallengeField>(
+    w: SparseWeights<E>,
     words: &[u64],
-    eq6: &[BinExt; 64],
+    eq6: &[E; 64],
     label: &[u8],
-    tx: &mut Tx<'_>,
-    rounds: &mut Vec<[BinExt; 2]>,
-    point: &mut Vec<BinExt>,
-) -> BinExt {
+    tx: &mut Tx<'_, E>,
+    rounds: &mut Vec<[E; 2]>,
+    point: &mut Vec<E>,
+) -> E {
     let start = tx.round_start(words.len().trailing_zeros() as usize);
     c02_rounds_on_weights(w, words, eq6, start, |msg| {
         rounds.push(tx.send_pair(label, msg));
@@ -400,15 +423,15 @@ pub fn prove_c02_rounds_on_weights(
 
 /// [`c02_rounds_on_words`] sending each message on `tx` under `label`, appending the rounds as
 /// sent and the challenges to `rounds` and `point`; returns `m` at the point.
-pub fn prove_c02_rounds_on_words(
-    w: Vec<BinExt>,
+pub fn prove_c02_rounds_on_words<E: ChallengeField>(
+    w: Vec<E>,
     words: &[u64],
-    eq6: &[BinExt; 64],
+    eq6: &[E; 64],
     label: &[u8],
-    tx: &mut Tx<'_>,
-    rounds: &mut Vec<[BinExt; 2]>,
-    point: &mut Vec<BinExt>,
-) -> BinExt {
+    tx: &mut Tx<'_, E>,
+    rounds: &mut Vec<[E; 2]>,
+    point: &mut Vec<E>,
+) -> E {
     let start = tx.round_start(words.len().trailing_zeros() as usize);
     c02_rounds_on_words(w, words, eq6, start, |msg| {
         rounds.push(tx.send_pair(label, msg));
@@ -419,7 +442,7 @@ pub fn prove_c02_rounds_on_words(
     .1
 }
 
-fn cpu_rounds(w: &[BinExt], m: &[BinExt], rounds: usize, round: &mut impl FnMut([BinExt; 2]) -> BinExt) -> (BinExt, BinExt) {
+fn cpu_rounds<E: ChallengeField>(w: &[E], m: &[E], rounds: usize, round: &mut impl FnMut([E; 2]) -> E) -> (E, E) {
     if rounds == 0 {
         return (w[0], m[0]);
     }
