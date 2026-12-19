@@ -128,10 +128,12 @@ impl Coprocessor for KeccakCo {
             h.absorb_header(b"keccak-bin-gkr/statement-boundary", STATEMENT);
             h.draw_challenges(ROW_VARS + log)
         });
+        let mut phase = crate::slab::PhaseTimer::start();
         let words = table.segment(self.seg);
         let inputs: Vec<State> =
             (0..self.instances).map(|i| core::array::from_fn(|lane| words[i * WORDS_PER_STATE + lane])).collect();
         let (boundary, proof) = prove_with_r0(self.variant, &inputs, &r0, &mut TxGkrChannel(tx));
+        phase.lap("keccak: GKR");
         Ok((proof, self.lift_claims(table.layout, boundary.claims)?))
     }
 

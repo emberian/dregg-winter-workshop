@@ -339,8 +339,10 @@ impl Coprocessor for AlignedLinkCo {
         let eq_b = eq_table(&tau_b);
         let mut hosts = Vec::with_capacity(self.hosts.len());
         let mut claims = Vec::new();
+        let mut phase = crate::slab::PhaseTimer::start();
         for (h, rho) in self.hosts.iter().zip(&rhos) {
             let m = fold_shared(table.segment(h.seg), h.lane_vars + h.stride_vars, h.stride_vars, rho);
+            phase.lap("aligned: host folded at the lane point");
             let true_vals: Vec<BinExt> = h
                 .ports
                 .iter()
@@ -349,6 +351,7 @@ impl Coprocessor for AlignedLinkCo {
             let sent_vals = tx.send(LABEL_VALUES, &true_vals);
             let (host_g, target_gs) = Self::seg_claims(layout, h, &tau_b, rho, &true_vals);
             let (host_batch, c) = PointerLinkCo::prove_batch_in(table, &host_g, Some(m), tx);
+            phase.lap("aligned: host batch");
             claims.push(c);
             let mut target_batches = Vec::with_capacity(h.ports.len());
             for (p, g) in h.ports.iter().zip(&target_gs) {
@@ -357,6 +360,7 @@ impl Coprocessor for AlignedLinkCo {
                 target_batches.push(b);
                 claims.push(c);
             }
+            phase.lap("aligned: companion folds and batches");
             hosts.push(AlignedHostProof { vals: sent_vals, host_batch, target_batches });
         }
         Ok((AlignedLinkProof { hosts }, claims))

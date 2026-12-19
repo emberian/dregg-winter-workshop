@@ -43,6 +43,7 @@ use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript, GF2_64};
 use dsig_field::Field;
 use dsig_field::par;
 use dsig_field::rng::XofRng;
+#[cfg(test)]
 use dsig_field::sumcheck::encode_round_evals;
 
 use crate::hidden::{self, Algebra, Coprocessor, HiddenShape, Plain, PublicHeader, Tx, Val};
@@ -402,13 +403,16 @@ fn eval_col_weight(rho_col: &[BinExt], beta: BinExt, alpha_pows: &[BinExt], port
     acc
 }
 
-/// Parallel 0-clmul-node degree-3 sumcheck oracle for `sum_x e[x] * a[x] * b[x]`.
+/// The degree-3 sum-check `sum_x e[x] a[x] b[x]` on a materialized `e` table: the reference
+/// [`prove_leaf`] is tested against.
+#[cfg(test)]
 struct BilinearOracle {
     e: Vec<BinExt>,
     a: Vec<BinExt>,
     b: Vec<BinExt>,
 }
 
+#[cfg(test)]
 impl BilinearOracle {
     fn round_evals(&self) -> [BinExt; 4] {
         let half = self.e.len() / 2;
@@ -450,6 +454,72 @@ impl BilinearOracle {
         self.a = fold(&self.a, r);
         self.b = fold(&self.b, r);
     }
+}
+
+/// The leaf sum-check `sum_x eq(rho, x) a(x) b(x)` (`a` the enable bits, `b = gamma + 1 + T`),
+/// low variable first: per round the evaluations `[s(0), s(node 2), s(node 3)]` that
+/// [`BilinearOracle`] computes from the `eq(rho, .)` table, sent under `label`, from the factored
+/// form `s(X) = K eq(rho_t, X) h(X)` with `h(X) = sum_k eq(rho[t + 1..], k) a(X, k) b(X, k)` of
+/// degree two (Gruen): the `eq` table of the coordinates still free shrinks by summing pairs
+/// (`(1 + rho_t) + rho_t = 1`), and while `a` holds bits its products are by small elements.
+/// Returns the rounds as sent, the point and the finals `a~(r), b~(r)`.
+fn prove_leaf(rho: &[BinExt], mut a: Vec<BinExt>, mut b: Vec<BinExt>, label: &[u8], tx: &mut Tx<'_>) -> (Vec<Vec<BinExt>>, Vec<BinExt>, BinExt, BinExt) {
+    let vars = rho.len();
+    let (n2, n3) = (2u64, 3u64);
+    let mut rest = if vars == 0 { vec![BinExt::ONE] } else { eq_table(&rho[1..]) };
+    let mut k_pref = BinExt::ONE;
+    let mut a_bits = a.iter().all(|&x| x == BinExt::ZERO || x == BinExt::ONE);
+    let mut rounds = Vec::with_capacity(vars);
+    let mut point = Vec::with_capacity(vars);
+    for t in 0..vars {
+        let half = a.len() / 2;
+        let (aa, bb, w) = (&a, &b, &rest);
+        let h: [BinExt; 3] = par::fold_range(
+            half,
+            512,
+            || [BinExt::ZERO; 3],
+            |mut acc, k| {
+                let (a0, a1) = (aa[2 * k], aa[2 * k + 1]);
+                if a0 == BinExt::ZERO && a1 == BinExt::ZERO {
+                    return acc;
+                }
+                let (b0, b1) = (bb[2 * k], bb[2 * k + 1]);
+                let (da, db) = (a0 ^ a1, b0 ^ b1);
+                let (b2, b3) = (b0 ^ db.mul_node(n2), b0 ^ db.mul_node(n3));
+                let (p0, p2, p3) = if a_bits {
+                    // `a` at a node is `a0 + da u` with `a0, da` bits: zero, one, `u` or `1 + u`.
+                    let small = |u: u64, bu: BinExt| match (a0 == BinExt::ONE, da == BinExt::ONE) {
+                        (false, false) => BinExt::ZERO,
+                        (true, false) => bu,
+                        (false, true) => bu.mul_node(u),
+                        (true, true) => bu ^ bu.mul_node(u),
+                    };
+                    (if a0 == BinExt::ONE { b0 } else { BinExt::ZERO }, small(n2, b2), small(n3, b3))
+                } else {
+                    (a0 * b0, (a0 ^ da.mul_node(n2)) * b2, (a0 ^ da.mul_node(n3)) * b3)
+                };
+                let e = w[k];
+                acc[0] ^= e * p0;
+                acc[1] ^= e * p2;
+                acc[2] ^= e * p3;
+                acc
+            },
+            |x, y| [x[0] ^ y[0], x[1] ^ y[1], x[2] ^ y[2]],
+        );
+        let lin = |u: u64| BinExt::ONE ^ rho[t] ^ BinExt::domain_node(u);
+        let msg = [k_pref * lin(0) * h[0], k_pref * lin(n2) * h[1], k_pref * lin(n3) * h[2]];
+        rounds.push(tx.send(label, &msg));
+        let r = tx.draw_challenge();
+        point.push(r);
+        k_pref *= lin(0) ^ (r * (lin(0) ^ lin(1)));
+        a = fold(&a, r);
+        b = fold(&b, r);
+        a_bits = false;
+        if t + 1 < vars {
+            rest = (0..rest.len() / 2).map(|k| rest[2 * k] ^ rest[2 * k + 1]).collect();
+        }
+    }
+    (rounds, point, a[0], b[0])
 }
 
 fn prove_quad_tx(
@@ -1626,23 +1696,10 @@ impl ChannelCo {
         debug_assert_eq!(rho_r.len(), row_vars);
 
         let g1 = gamma ^ BinExt::ONE;
-        let eq_rho_r = eq_table(rho_r);
         let a_vec: Vec<BinExt> = ens.into_iter().map(BinExt::from_bit).collect();
         let b_vec: Vec<BinExt> = ts.into_iter().map(|tv| g1 ^ tv).collect();
-        let mut leaf_oracle = BilinearOracle { e: eq_rho_r, a: a_vec, b: b_vec };
-        let mut leaf_rounds = Vec::with_capacity(row_vars);
-        let mut r_star = Vec::with_capacity(row_vars);
-        for _ in 0..row_vars {
-            let evals = leaf_oracle.round_evals();
-            let msg = encode_round_evals(&evals);
-            let sent = tx.send(LABEL_LEAF_SC, &msg);
-            let r = tx.draw_challenge();
-            leaf_rounds.push(sent);
-            r_star.push(r);
-            leaf_oracle.bind(r);
-        }
-        let en_val = leaf_oracle.a[0];
-        let t_val = leaf_oracle.b[0] ^ g1;
+        let (leaf_rounds, r_star, en_val, b_fin) = prove_leaf(rho_r, a_vec, b_vec, LABEL_LEAF_SC, tx);
+        let t_val = b_fin ^ g1;
         let sent_leaf_finals = tx.send_pair(LABEL_LEAF_FINALS, [en_val, t_val]);
         debug_assert_eq!(
             eq_eval(rho_r, &r_star) * en_val * (g1 ^ t_val),
@@ -1745,16 +1802,8 @@ impl ChannelCo {
         let g1 = gamma ^ BinExt::ONE;
         let a_vec: Vec<BinExt> = ens.into_iter().map(BinExt::from_bit).collect();
         let b_vec: Vec<BinExt> = ts.into_iter().map(|tv| g1 ^ tv).collect();
-        let mut oracle = BilinearOracle { e: eq_table(rho_r), a: a_vec, b: b_vec };
-        let mut leaf_rounds = Vec::with_capacity(b.row_vars);
-        let mut r_star = Vec::with_capacity(b.row_vars);
-        for _ in 0..b.row_vars {
-            let msg = encode_round_evals(&oracle.round_evals());
-            leaf_rounds.push(tx.send(LABEL_BATCH_SC, &msg));
-            let r = tx.draw_challenge();
-            r_star.push(r);
-            oracle.bind(r);
-        }
+        debug_assert_eq!(rho_r.len(), b.row_vars);
+        let (leaf_rounds, r_star, _, _) = prove_leaf(rho_r, a_vec, b_vec, LABEL_BATCH_SC, tx);
         let eq_r = eq_table(&r_star);
         let mut values = Vec::new();
         let mut claims = Vec::new();
@@ -1999,6 +2048,7 @@ impl Coprocessor for ChannelCo {
         tx: &mut Tx<'_>,
     ) -> Result<(ChannelProof, Vec<Claim>), ChannelError> {
         let (alpha_pows, gamma) = tx.bind_public_header(|h| self.bind(table.layout, h))?;
+        let mut phase = crate::slab::PhaseTimer::start();
         let active_emit: Vec<&ChannelPort> = self.emit.iter().filter(|p| p.is_active()).collect();
         let active_recv: Vec<&ChannelPort> = self.recv.iter().filter(|p| p.is_active()).collect();
 
@@ -2041,6 +2091,7 @@ impl Coprocessor for ChannelCo {
 
         let sent_emit_prods = tx.send(LABEL_PRODS, &emit_prods);
         let sent_recv_prods = tx.send(LABEL_PRODS, &recv_prods);
+        phase.lap("channel: rows and leaves");
 
         if all_leaves.is_empty() {
             return Ok((
@@ -2050,6 +2101,7 @@ impl Coprocessor for ChannelCo {
         }
 
         let (gkr, leaf_claims) = prove_ragged_grand_product_in(all_leaves, &all_prods, LABEL_GKR, tx)?;
+        phase.lap("channel: grand-product GKR");
 
         let mut emit_proofs = Vec::with_capacity(active_emit.len());
         let mut recv_proofs = Vec::with_capacity(active_recv.len());
@@ -2081,6 +2133,7 @@ impl Coprocessor for ChannelCo {
             claims.push(claim);
         }
 
+        phase.lap("channel: port leaf and column sum-checks");
         let batches = self.batches();
         let batch_prods: Vec<BinExt> = sent_emit_prods[active_emit.len()..]
             .iter()
@@ -2096,12 +2149,14 @@ impl Coprocessor for ChannelCo {
             batch_proofs.push(bp);
             seg_claims.extend(cs);
         }
+        phase.lap("channel: batch leaf sum-checks");
         let (runs, run_claims) = if batches.is_empty() {
             (Vec::new(), Vec::new())
         } else {
             Self::prove_runs_in(table, &claim_segments(&batches), &seg_claims, tx)
         };
         claims.extend(run_claims);
+        phase.lap("channel: batch runs reduced per segment");
 
         let recv_batches = batch_proofs.split_off(self.emit_batches.len());
         Ok((ChannelProof { gkr: Some(gkr), emit: emit_proofs, recv: recv_proofs, emit_batches: batch_proofs, recv_batches, runs }, claims))
@@ -2222,6 +2277,36 @@ mod tests {
         table[base] = u64::from(en);
         for (i, &w) in words.iter().enumerate() {
             table[base + 1 + i] = w;
+        }
+    }
+
+    /// [`prove_leaf`] sends what the `eq`-table oracle sends, ends at the same point and finals,
+    /// and leaves the transcript where it does: enable bits with disabled pairs, and (as after a
+    /// first round) an `a` that is not bits.
+    #[test]
+    fn the_factored_leaf_sum_check_sends_the_table_messages() {
+        for (seed, (vars, bits)) in [(7usize, true), (5, false), (1, true), (0, true)].into_iter().enumerate() {
+            let mut rng = XofRng::from_seed([seed as u8 + 61; 32]);
+            let mut ext = || BinExt([(); 5].map(|_| GF2_64(rng.next_u64())));
+            let n = 1usize << vars;
+            let rho: Vec<BinExt> = (0..vars).map(|_| ext()).collect();
+            let a: Vec<BinExt> = (0..n).map(|x| if bits { BinExt::from_bit(x % 5 != 3 && x % 7 != 0) } else { ext() }).collect();
+            let b: Vec<BinExt> = (0..n).map(|_| ext()).collect();
+            let mut t1 = BinTranscript::new(b"leaf");
+            let got = prove_leaf(&rho, a.clone(), b.clone(), LABEL_LEAF_SC, &mut Tx::plain(&mut t1));
+            let mut t2 = BinTranscript::new(b"leaf");
+            let mut tx = Tx::plain(&mut t2);
+            let mut oracle = BilinearOracle { e: eq_table(&rho), a, b };
+            let (mut rounds, mut point) = (Vec::new(), Vec::new());
+            for _ in 0..vars {
+                rounds.push(tx.send(LABEL_LEAF_SC, &encode_round_evals(&oracle.round_evals())));
+                let r = tx.draw_challenge();
+                point.push(r);
+                oracle.bind(r);
+            }
+            drop(tx);
+            assert_eq!(got, (rounds, point, oracle.a[0], oracle.b[0]), "vars {vars} bits {bits}");
+            assert_eq!(t1.challenge_ext(), t2.challenge_ext());
         }
     }
 
