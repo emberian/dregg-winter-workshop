@@ -68,7 +68,7 @@ use panzk_zkvm::solana_slot::{Prover, hash_to_g2, wire_transactions};
 use dsig_sidecar::ed25519;
 use dsig_sidecar::fields::{Fp25519, FpBls381};
 use dsig_slab::slab_circuit::{
-    LoadedSlabCircuit, prove_slab_circuit_transparent, verify_slab_circuit_transparent,
+    LoadedSlabCircuit, SlabCircuitError, prove_slab_circuit_transparent, verify_slab_circuit_transparent,
 };
 use panzk_zkvm::simd_jit::CompiledWordWitness;
 use std::time::Instant;
@@ -589,7 +589,7 @@ fn bank_proof(slcl: &[u8], vec: &[u8], slrn: Option<&[u8]>) -> (f64, f64, usize,
     let io: Vec<u64> = circuit.pub_io_words().iter().map(|&i| witness[i]).collect();
     let digest: Vec<u8> = io[io.len() - 8..].iter().flat_map(|&x| (x as u32).to_be_bytes()).collect();
     assert_eq!(digest, frozen, "the circuit's output is the recorded bank hash");
-    circuit.check_witness(&io, &witness).unwrap();
+    // The prover checks the witness itself (bank_step_prover_names_the_failing_row_and_instance).
     let (target, dest) = (BinTarget::Everyday80, Destination::Offchain);
     let prove = || prove_slab_circuit_transparent(&circuit, &io, &witness, CONTEXT, target, dest, &mut XofRng::from_seed([0xB5; 32])).unwrap();
     let on_cpu = (gpu_mode() == GpuMode::Compare).then(|| {
@@ -980,6 +980,53 @@ fn stream(work: &SlotWork, slots: usize, workers: usize, interval: f64, receive:
 /// about one loaded slot's latency however long the stream runs; with the faster ones it grows
 /// with every slot. Keeping up with 400 ms slots takes `2.5 / throughput` copies of this box. The
 /// certificate is the slot's when captured, else slot 482,658,308's; the signatures are the slot's.
+/// The bank step's prover checks its witness itself, the whole of what `check_witness` checks: a
+/// witness with one wrong arx output word, and one with one wrong word of an AND row, make
+/// `prove()` return the error `check_witness` names (`ArxUnsatisfied` with the block and instance,
+/// `AndRowUnsatisfied` with the row), on the CPU and, with `SOLANA_BLOCK_GPU` set, inside a GPU
+/// scope, where the arx slots are written and compared on the device.
+#[test]
+#[ignore = "needs the slot's bank step in SOLANA_BLOCK_DIR"]
+fn bank_step_prover_names_the_failing_row_and_instance() {
+    let slot = slot();
+    let at = |name: &str| from_dirs("SOLANA_BLOCK_DIR", &format!("{slot}/{name}"));
+    let stem = ["solana_bank_step_open", "solana_bank_step"].into_iter().find(|s| at(&format!("{s}.slcl")).is_some()).expect("the slot's bank step");
+    let (slcl, vec) = (at(&format!("{stem}.slcl")).unwrap(), at(&format!("{stem}.vec")).unwrap());
+    let circuit = LoadedSlabCircuit::from_slcl_bytes(&slcl).unwrap();
+    let (index, values, _) = placed(&vec);
+    let good = bank_witness(&circuit, &index, &values, at(&format!("{stem}.slrn")).as_deref());
+    let io_of = |w: &[u64]| -> Vec<u64> { circuit.pub_io_words().iter().map(|&i| w[i]).collect() };
+    // The first of `candidates` whose bit 0 flipped `check_witness` refuses as `want` says.
+    let flipped = |candidates: Vec<usize>, want: fn(&SlabCircuitError) -> bool| -> (Vec<u64>, SlabCircuitError) {
+        for i in candidates {
+            let mut w = good.clone();
+            w[i] ^= 1;
+            if let Err(e) = circuit.check_witness(&io_of(&w), &w)
+                && want(&e)
+            {
+                return (w, e);
+            }
+        }
+        panic!("no candidate word gives the wanted error");
+    };
+    let outputs: Vec<usize> = circuit.arx_output_words().into_iter().rev().step_by(997).collect();
+    let arx = flipped(outputs, |e| matches!(e, SlabCircuitError::ArxUnsatisfied(..)));
+    let and = flipped((good.len() / 3..good.len()).step_by(4099).collect(), |e| matches!(e, SlabCircuitError::AndRowUnsatisfied(_)));
+    for (w, want) in [arx, and] {
+        let io = io_of(&w);
+        let prove = || {
+            prove_slab_circuit_transparent(&circuit, &io, &w, CONTEXT, BinTarget::Everyday80, Destination::Offchain, &mut XofRng::from_seed([0xB5; 32]))
+                .map(|_| ())
+                .unwrap_err()
+        };
+        assert_eq!(prove(), want, "the CPU prover's error");
+        if gpu_mode() != GpuMode::Cpu {
+            assert_eq!(on_gpu(prove), want, "the GPU prover's error");
+        }
+        println!("  bank step: {want:?} from the prover (gpu mode {})", std::env::var("SOLANA_BLOCK_GPU").unwrap_or_default());
+    }
+}
+
 #[test]
 #[ignore = "proves the epoch's key table and then a stream of slots on several threads (several GB each)"]
 fn consecutive_slots_in_parallel_keep_a_finite_lag() {
