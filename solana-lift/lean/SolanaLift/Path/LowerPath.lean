@@ -6,13 +6,17 @@ import SolanaLift.Path.LowerCond
 A path, for the circuit, is a version, the conditions the executor recorded and the expressions
 whose values it exposes (`PathSpec`). `lowerPath` publishes, in this order, one word per atom of
 those expressions (`PathSpec.atoms`: every input read `rd w o`, input byte `byte j` and free
-parameter `var i` they mention) and one word per exposed expression; it asserts every condition
-(`compileCond`) and binds every exposed word to its expression's lowered form (one row each).
-No other word is public, and linear work commits no word (`LowerWord`).
+parameter `var i` they mention), one word per exposed expression, and per call record its
+request (`PathSpec.reqs`: its message bytes, four digest words and curve word, `callWords`); it
+asserts every comparison (`compileCond`) and binds every exposed and request word to its
+expression's lowered form (one row each). No other word is public, and linear work commits no
+word (`LowerWord`).
 
 `lowerPath_sound`: every witness satisfying the circuit publishes words such that, for every
-environment of the path's version whose atoms are the published atom words, the conditions hold
-and the published outputs are the expressions' values. `pathCircuit?` builds the circuit only
+environment of the path's version whose atoms are the published atom words and whose hash and
+curve decision the published requests meet (`ReqsHold`: what the hash coprocessor's and the curve
+sidecar's proofs over the same words give the receiver), the conditions hold and the published
+outputs are the expressions' values. `pathCircuit?` builds the circuit only
 when the lowering accepts every expression (`PathSpec.Ok`); `pathCircuit_sound` is the statement
 about the built circuit's satisfying assignments.
 -/
@@ -50,7 +54,7 @@ def atomsOf : E → List E → List E
 
 def condAtoms : Cond → List E → List E
   | .jcc _ _ a b _, l => atomsOf b (atomsOf a l)
-  | .call _, l => l
+  | .call c, l => (callWords c).foldl (fun l e => atomsOf e l) l
 
 /-! ## The path circuit -/
 
@@ -65,7 +69,15 @@ def PathSpec.atoms (P : PathSpec) : List E :=
 /-- The outputs that get a public word: those that are not constants. -/
 def published (outs : List E) : List E := outs.filter fun e => (constOf e).isNone
 
-def PathSpec.size (P : PathSpec) : Nat := P.atoms.length + (published P.outs).length
+/-- The request words of a condition: a call record's `callWords`, none for a comparison. -/
+def reqOf : Cond → List E
+  | .call c => callWords c
+  | _ => []
+
+/-- The request words of a path's call records, in the order of its conditions. -/
+def PathSpec.reqs (P : PathSpec) : List E := P.conds.flatMap reqOf
+
+def PathSpec.size (P : PathSpec) : Nat := P.atoms.length + (published P.outs).length + P.reqs.length
 
 /-- The lowering accepts every condition and every output. -/
 def PathSpec.Ok (P : PathSpec) : Bool :=
@@ -88,6 +100,9 @@ def lowerPath (P : PathSpec) : SlabM (WVec P.size) :=
   allocPubVec P.size >>= fun pub =>
   checkConds P.ver (atomIns P.atoms (pub.words.map (·.idx))) P.conds >>= fun ins =>
   checkOuts P.ver ins ((published P.outs).zip ((pub.words.map (·.idx)).drop P.atoms.length))
+    >>= fun _ =>
+  checkOuts P.ver ins (P.reqs.zip
+    ((pub.words.map (·.idx)).drop (P.atoms.length + (published P.outs).length)))
     >>= fun _ => pure pub
 
 /-- The circuit of a path, when the lowering accepts it. -/
@@ -114,6 +129,112 @@ def AtomsHold (vals : List (BitVec 64)) (ρ : Env) (atoms : List E) : Prop :=
 /-- Every output's value, read from the published words, is the output expression's value. -/
 def OutsHold (vals : List (BitVec 64)) (ρ : Env) (P : PathSpec) : Prop :=
   ∀ k, k < P.outs.length → (P.outputs vals).getD k 0#64 = ((P.outs.getD k (.k 0)).eval ρ).toBitVec
+
+/-- What a call's published request says, read from its words `vs` (its `n` message bytes, then
+four digest words, then the curve word): the hash of the message bytes is the digest the words
+hold (byte `j` is byte `j % 8` of digest word `j / 8`, as in `Call.digest`), and the curve word is
+the curve decision of that digest. -/
+def ReqHolds (cr : Trjitt.SvmSyscalls.Crypto) (n : Nat) (vs : List (BitVec 64)) : Prop :=
+  cr.sha256 ⟨((List.range n).map fun k => (UInt64.ofBitVec (vs.getD k 0#64)).toUInt8).toArray⟩ =
+      ⟨((List.range 32).map fun j =>
+        ((UInt64.ofBitVec (vs.getD (n + j / 8) 0#64) >>> (8 * (j % 8)).toUInt64) &&& 255).toUInt8).toArray⟩ ∧
+    UInt64.ofBitVec (vs.getD (n + 4) 0#64) =
+      if cr.onCurve ⟨((List.range 32).map fun j =>
+        ((UInt64.ofBitVec (vs.getD (n + j / 8) 0#64) >>> (8 * (j % 8)).toUInt64) &&& 255).toUInt8).toArray⟩
+      then 1 else 0
+
+/-- The requests of the call records among `cs`, read in order from `vs`. -/
+def reqsHoldFrom (cr : Trjitt.SvmSyscalls.Crypto) : List Cond → List (BitVec 64) → Prop
+  | [], _ => True
+  | .call c :: cs, vs => ReqHolds cr c.msg.length vs ∧ reqsHoldFrom cr cs (vs.drop (callWords c).length)
+  | .jcc .. :: cs, vs => reqsHoldFrom cr cs vs
+
+/-- **The receiver's hypothesis on a path's requests**: every call record's published request
+meets `cr` (`ReqHolds`), its words read after the atoms and the published outputs. Who
+discharges it: the hash coprocessor's proof of SHA-256 over the request's message words
+(`Dsig.Compiler.SlabCall.arxCo` with `Dsig.Curves.Sha256Arx.prog`, chained over the padded
+message) and the curve sidecar's proof of the digest's curve decision
+(`Dsig.Sidecar.Ed25519.onCurveProg`), both over the same public words. A path without call
+records meets it on any words (`ReqsHold.of_noCalls`). -/
+def ReqsHold (cr : Trjitt.SvmSyscalls.Crypto) (vals : List (BitVec 64)) (P : PathSpec) : Prop :=
+  reqsHoldFrom cr P.conds (vals.drop (P.atoms.length + (published P.outs).length))
+
+theorem reqsHoldFrom_noCalls (cr : Trjitt.SvmSyscalls.Crypto) :
+    ∀ (cs : List Cond) (vs : List (BitVec 64)), (∀ c ∈ cs, Cond.isCall c = false) → reqsHoldFrom cr cs vs
+  | [], _, _ => trivial
+  | .call _ :: _, _, h => (Bool.noConfusion (h _ List.mem_cons_self) : False).elim
+  | .jcc .. :: cs, vs, h => reqsHoldFrom_noCalls cr cs vs fun c hc => h c (List.mem_cons_of_mem _ hc)
+
+theorem ReqsHold.of_noCalls {P : PathSpec} (h : ∀ c ∈ P.conds, Cond.isCall c = false)
+    (cr : Trjitt.SvmSyscalls.Crypto) (vals : List (BitVec 64)) : ReqsHold cr vals P :=
+  reqsHoldFrom_noCalls cr _ _ h
+
+/-- A request whose words are the values of a call's `callWords` in `ρ` says what the call record
+means under `ρ`'s hash and curve decision. -/
+theorem reqHolds_call {ρ : Env} {c : Call} {rest : List (BitVec 64)}
+    (h : ReqHolds ρ.crypto c.msg.length ((callWords c).map (fun e => (e.eval ρ).toBitVec) ++ rest)) :
+    (Cond.call c).holds ρ := by
+  have hw : ∀ k (hk : k < (callWords c).length),
+      ((callWords c).map (fun e => (e.eval ρ).toBitVec) ++ rest).getD k 0#64 =
+        ((callWords c)[k].eval ρ).toBitVec := by
+    intro k hk
+    rw [List.getD_eq_getElem?_getD, List.getElem?_append_left (by simpa using hk)]
+    simp [hk]
+  have hlen : (callWords c).length = c.msg.length + 5 := by simp [callWords]
+  have hmsg : ∀ k (hk : k < c.msg.length), (callWords c)[k]'(by omega) = c.msg[k] := by
+    intro k hk; simp [callWords, List.getElem_append_left hk]
+  have hvar : ∀ i (hi : i < 5), (callWords c)[c.msg.length + i]'(by omega) = .var (c.out + i) := by
+    intro i hi; simp [callWords, List.getElem_append_right (show c.msg.length ≤ c.msg.length + i by omega)]
+  obtain ⟨h1, h2⟩ := h
+  have hdig : (⟨((List.range 32).map fun j =>
+        ((UInt64.ofBitVec (((callWords c).map (fun e => (e.eval ρ).toBitVec) ++ rest).getD
+          (c.msg.length + j / 8) 0#64) >>> (8 * (j % 8)).toUInt64) &&& 255).toUInt8).toArray⟩ : ByteArray) =
+      c.digest ρ := by
+    unfold Call.digest
+    congr 1; congr 1
+    apply List.map_congr_left
+    intro j hj
+    have hj' := List.mem_range.1 hj
+    rw [hw (c.msg.length + j / 8) (by omega), hvar (j / 8) (by omega)]
+    simp [Call.digestByte, E.eval]
+  have hm : (⟨((List.range c.msg.length).map fun k =>
+        (UInt64.ofBitVec (((callWords c).map (fun e => (e.eval ρ).toBitVec) ++ rest).getD k 0#64)).toUInt8).toArray⟩ :
+      ByteArray) = c.msgBytes ρ := by
+    unfold Call.msgBytes
+    congr 1; congr 1
+    apply List.ext_getElem (by simp)
+    intro k h1 h2
+    simp only [List.getElem_map, List.getElem_range]
+    have hk : k < c.msg.length := by simpa using h1
+    rw [hw k (by omega), hmsg k hk]
+  rw [hdig, hm] at h1
+  rw [hdig, hw (c.msg.length + 4) (by omega), hvar 4 (by omega)] at h2
+  exact ⟨h1, by simpa [Call.curve, E.eval] using h2⟩
+
+/-- **Requests read as the call records' meaning.** When the request words after `base` are the
+values of the path's `reqs` in `ρ`, `ReqsHold` under `ρ`'s hash and curve decision gives every call
+record of the path. -/
+theorem reqsHoldFrom_holds (ρ : Env) : ∀ (cs : List Cond) (rest : List (BitVec 64)),
+    reqsHoldFrom ρ.crypto cs ((cs.flatMap reqOf).map (fun e => (e.eval ρ).toBitVec) ++ rest) →
+    ∀ c ∈ cs, Cond.isCall c = true → c.holds ρ
+  | [], _, _ => by simp
+  | .call k :: cs, rest, h => by
+    obtain ⟨h1, h2⟩ := h
+    simp only [List.flatMap_cons, reqOf, List.map_append, List.append_assoc] at h1 h2
+    have e : ((callWords k).map (fun e => (e.eval ρ).toBitVec) ++
+        ((cs.flatMap reqOf).map (fun e => (e.eval ρ).toBitVec) ++ rest)).drop (callWords k).length =
+        (cs.flatMap reqOf).map (fun e => (e.eval ρ).toBitVec) ++ rest := by
+      rw [List.drop_append_of_le_length (by simp), List.drop_eq_nil_of_le (by simp)]; rfl
+    rw [e] at h2
+    intro c hc hcall
+    rcases List.mem_cons.1 hc with rfl | hc
+    · exact reqHolds_call h1
+    · exact reqsHoldFrom_holds ρ cs rest h2 c hc hcall
+  | .jcc w32 jc a b t :: cs, rest, h => by
+    intro c hc hcall
+    rcases List.mem_cons.1 hc with rfl | hc
+    · cases hcall
+    · exact reqsHoldFrom_holds ρ cs rest h c hc hcall
 
 theorem outVals_hold (ρ : Env) : ∀ (outs : List E) (vs : List (BitVec 64)),
     (∀ k, k < (published outs).length →
@@ -157,7 +278,8 @@ theorem checkOuts_noPub (ver : Version) : ∀ (ins : Inputs) (os : List (E × Na
 theorem checkConds_sound (w : Nat → BitVec 64) (ver : Version) (ρ : Env) (hver : ρ.ver = ver)
     (K : List E) : ∀ (ins : Inputs) (cs : List Cond), InputsHold w ρ ins →
     (∀ k ∈ K, k ∈ ins.map Prod.fst) → (∀ c ∈ cs, CondSupported K c = true) →
-    SlabSound w (checkConds ver ins cs) (fun r => (∀ c ∈ cs, c.holds ρ) ∧ Grows w ρ ins r)
+    SlabSound w (checkConds ver ins cs)
+      (fun r => (∀ c ∈ cs, Cond.isCall c = false → c.holds ρ) ∧ Grows w ρ ins r)
   | ins, [], hins, _, _ => SlabSound.pure w _ ⟨by simp, Grows.refl hins⟩
   | ins, c :: rest, hins, hK, hs => by
     unfold checkConds
@@ -198,17 +320,34 @@ theorem vals_getD {n : Nat} (pub : WVec n) (w : Nat → BitVec 64) (k : Nat)
     (pub.vals w).getD k 0#64 = w ((pub.words.map (·.idx))[k]'(by simpa using hk)) := by
   simp [WVec.vals, List.getD_eq_getElem?_getD, hk, WWord.val]
 
+/-- The request words of a path, as `lowerPath` binds them. -/
+def reqIdx {n : Nat} (P : PathSpec) (pub : WVec n) : List (E × Nat) :=
+  P.reqs.zip ((pub.words.map (·.idx)).drop (P.atoms.length + (published P.outs).length))
+
+theorem reqs_supported {P : PathSpec} (hc : ∀ c ∈ P.conds, CondSupported P.atoms c = true) :
+    ∀ e ∈ P.reqs, Supported P.atoms e = true := by
+  intro e he
+  obtain ⟨c, hc', he'⟩ := List.mem_flatMap.1 he
+  cases c with
+  | jcc => simp [reqOf] at he'
+  | call k =>
+    have := hc _ hc'
+    simp only [CondSupported, List.all_eq_true] at this
+    exact this e he'
+
 theorem lowerPath_body_sound (w : Nat → BitVec 64) (P : PathSpec) (hok : P.Ok = true)
-    (pub : WVec P.size) (ρ : Env) (hver : ρ.ver = P.ver) (hin : AtomsHold (pub.vals w) ρ P.atoms) :
+    (pub : WVec P.size) (ρ : Env) (hver : ρ.ver = P.ver) (hin : AtomsHold (pub.vals w) ρ P.atoms)
+    (hreq : ReqsHold ρ.crypto (pub.vals w) P) :
     SlabSound w (checkConds P.ver (atomIns P.atoms (pub.words.map (·.idx))) P.conds >>= fun ins =>
       checkOuts P.ver ins ((published P.outs).zip ((pub.words.map (·.idx)).drop P.atoms.length))
-        >>= fun _ => pure pub)
+        >>= fun _ => checkOuts P.ver ins (reqIdx P pub) >>= fun _ => pure pub)
       (fun _ => (∀ c ∈ P.conds, c.holds ρ) ∧ OutsHold (pub.vals w) ρ P) := by
   simp only [PathSpec.Ok, Bool.and_eq_true, List.all_eq_true] at hok
   obtain ⟨hc, ho⟩ := hok
-  have hlen : (pub.words.map (·.idx)).length = P.atoms.length + (published P.outs).length := by
+  have hlen : (pub.words.map (·.idx)).length =
+      P.atoms.length + (published P.outs).length + P.reqs.length := by
     simp [pub.len_eq, PathSpec.size]
-  have hl2 : pub.words.length = P.atoms.length + (published P.outs).length := by
+  have hl2 : pub.words.length = P.atoms.length + (published P.outs).length + P.reqs.length := by
     simpa using hlen
   have hkeys : (atomIns P.atoms (pub.words.map (·.idx))).map Prod.fst = P.atoms :=
     List.map_fst_zip (by simp; omega)
@@ -229,8 +368,38 @@ theorem lowerPath_body_sound (w : Nat → BitVec 64) (P : PathSpec) (hok : P.Ok 
   apply (checkOuts_sound w P.ver ρ hver P.atoms ins _ hg.1
     (fun k hk => hg.2 k (by rw [hkeys]; exact hk)) ?_).step
   · intro _ houts
+    apply (checkOuts_sound w P.ver ρ hver P.atoms ins _ hg.1
+      (fun k hk => hg.2 k (by rw [hkeys]; exact hk))
+      (fun p hp => reqs_supported hc p.1 (List.of_mem_zip hp).1)).step
+    intro _ hreqs
     apply SlabSound.pure
-    refine ⟨hconds, outVals_hold ρ P.outs _ (fun k hk => ?_)⟩
+    have hdrop : (pub.vals w).drop (P.atoms.length + (published P.outs).length) =
+        P.reqs.map (fun e => (e.eval ρ).toBitVec) ++ [] := by
+      rw [List.append_nil]
+      apply List.ext_getElem (by simp [WVec.vals, hl2])
+      intro k h1 h2
+      simp only [List.length_map] at h2
+      have hm : (P.reqs[k], (pub.words.map (·.idx))[P.atoms.length + (published P.outs).length + k]'(by
+          omega)) ∈ reqIdx P pub := by
+        apply List.mem_iff_getElem.mpr
+        refine ⟨k, by simp [reqIdx]; omega, ?_⟩
+        simp [reqIdx]
+      have := hreqs _ hm
+      simp only at this
+      rw [List.getElem_drop, List.getElem_map, ← this]
+      have hv := vals_getD pub w (P.atoms.length + (published P.outs).length + k) (by omega)
+      rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem (by simp [WVec.vals]; omega),
+        Option.getD_some] at hv
+      exact hv
+    have hcalls := reqsHoldFrom_holds ρ P.conds [] (by
+      have h := hreq
+      unfold ReqsHold at h
+      rw [hdrop] at h
+      exact h)
+    refine ⟨fun c hcm => ?_, outVals_hold ρ P.outs _ (fun k hk => ?_)⟩
+    · cases hcall : Cond.isCall c
+      · exact hconds c hcm hcall
+      · exact hcalls c hcm hcall
     have hm : ((published P.outs)[k], (pub.words.map (·.idx))[P.atoms.length + k]'(by omega)) ∈
         (published P.outs).zip ((pub.words.map (·.idx)).drop P.atoms.length) := by
       apply List.mem_iff_getElem.mpr
@@ -253,17 +422,19 @@ the output's value. `hok` is the lowering's acceptance, a computation. -/
 theorem lowerPath_sound (w : Nat → BitVec 64) (P : PathSpec) (hok : P.Ok = true) :
     SlabSoundPub w (lowerPath P) (fun pub => pub.vals w)
       (fun pub => ∀ ρ : Env, ρ.ver = P.ver → AtomsHold (pub.vals w) ρ P.atoms →
+        ReqsHold ρ.crypto (pub.vals w) P →
         (∀ c ∈ P.conds, c.holds ρ) ∧ OutsHold (pub.vals w) ρ P) := by
   unfold lowerPath
   refine SlabSoundPub.then_priv (allocPubVec_pubSound w P.size) ?_ (fun _ _ => ?_) ?_
   · intro pub s
     exact (NoPub.bind (checkConds_noPub _ _ _) fun _ => NoPub.bind (checkOuts_noPub _ _ _) fun _ =>
-      NoPub.pure _) s
+      NoPub.bind (checkOuts_noPub _ _ _) fun _ => NoPub.pure _) s
   · simp only [SlabM.run_bind, SlabM.run_pure]
   · intro pub _
     refine (SlabSound.and (⟨fun s _ => ?_⟩ : SlabSound w _ (fun r => r = pub))
-      (⟨fun s hs ρ hver hin => (lowerPath_body_sound w P hok pub ρ hver hin).hold s hs⟩ :
+      (⟨fun s hs ρ hver hin hreq => (lowerPath_body_sound w P hok pub ρ hver hin hreq).hold s hs⟩ :
         SlabSound w _ (fun _ => ∀ ρ : Env, ρ.ver = P.ver → AtomsHold (pub.vals w) ρ P.atoms →
+          ReqsHold ρ.crypto (pub.vals w) P →
           (∀ c ∈ P.conds, c.holds ρ) ∧ OutsHold (pub.vals w) ρ P))).weaken ?_
     · simp only [SlabM.run_bind, SlabM.run_pure]
     · rintro r ⟨rfl, h⟩
@@ -273,19 +444,21 @@ theorem lowerPath_sound (w : Nat → BitVec 64) (P : PathSpec) (hok : P.Ok = tru
 built (`hc`, a computation) and any public words `pubIo` and witness `w` satisfying it (`hsat`,
 what the proof system's verifier establishes), and any environment of the path's version
 (`hver`) whose atoms are the first published words (`hin`, which the receiver checks against
-its input): the path's conditions hold and every output read from the published words is the
+its input) and whose hash and curve decision the published requests meet (`hreq`, what the hash
+coprocessor's and the curve sidecar's proofs give; `ReqsHold.of_noCalls` for a path without
+call records): the path's conditions hold and every output read from the published words is the
 output's value. -/
 theorem pathCircuit_sound {P : PathSpec} {c : SlabCircuit} (hc : pathCircuit? P = some c)
     {pubIo : List (BitVec 64)} {w : Nat → BitVec 64} (hsat : c.Sat pubIo w) (ρ : Env)
-    (hver : ρ.ver = P.ver) (hin : AtomsHold pubIo ρ P.atoms) :
+    (hver : ρ.ver = P.ver) (hin : AtomsHold pubIo ρ P.atoms) (hreq : ReqsHold ρ.crypto pubIo P) :
     (∀ c ∈ P.conds, c.holds ρ) ∧ OutsHold pubIo ρ P := by
   unfold pathCircuit? at hc
   split at hc
   · rename_i hok
     cases hc
     obtain ⟨hpub, hP⟩ := SlabM.run_sound (lowerPath_sound w P hok) hsat
-    rw [hpub] at hin ⊢
-    exact hP ρ hver hin
+    rw [hpub] at hin hreq ⊢
+    exact hP ρ hver hin hreq
   · cases hc
 
 /-! ## Cost -/

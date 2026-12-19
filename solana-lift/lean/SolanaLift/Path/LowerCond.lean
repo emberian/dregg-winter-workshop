@@ -355,18 +355,30 @@ def compileCond (ver : Version) (ins : Inputs) : Cond → SlabM Inputs
     return y.2
   | .call _ => pure ins
 
-/-- The conditions `compileCond` lowers when `keys` are held: both operands `Supported`. A
-call record (`Cond.call`: a hash and curve decision) is not lowered here. -/
+def Cond.isCall : Cond → Bool
+  | .call _ => true
+  | _ => false
+
+/-- The words a call record publishes as its request to the hash coprocessor and the curve
+sidecar (`PathSpec.reqs`): its message bytes, its four digest words and its curve word. -/
+def callWords (c : Call) : List E := c.msg ++ (List.range 5).map fun i => .var (c.out + i)
+
+/-- The conditions the path circuit lowers when `keys` are held: a comparison whose operands are
+both `Supported`, whose rows `compileCond` asserts; a call record whose request words are all
+`Supported`, which the path circuit publishes (`PathSpec.reqs`) and the receiver's `ReqsHold`
+states the meaning of. -/
 def CondSupported (keys : List E) : Cond → Bool
   | .jcc _ _ a b _ => Supported keys a && Supported keys b
-  | .call _ => false
+  | .call c => (callWords c).all (Supported keys)
 
 theorem CondSupported_mono {keys keys' : List E} (hk : ∀ k ∈ keys, k ∈ keys') :
     ∀ c : Cond, CondSupported keys c = true → CondSupported keys' c = true
   | .jcc _ _ a b _, h => by
     simp only [CondSupported, Bool.and_eq_true] at h ⊢
     exact ⟨Supported_mono hk a h.1, Supported_mono hk b h.2⟩
-  | .call _, h => h
+  | .call _, h => by
+    simp only [CondSupported, List.all_eq_true] at h ⊢
+    exact fun e he => Supported_mono hk e (h e he)
 
 theorem compileCond_noPub (ver : Version) (ins : Inputs) (c : Cond) : NoPub (compileCond ver ins c) := by
   cases c
@@ -375,12 +387,13 @@ theorem compileCond_noPub (ver : Version) (ins : Inputs) (c : Cond) : NoPub (com
     NoPub.bind (liftW_noPub _ _) fun _ => NoPub.bind (liftW_noPub _ _) fun _ =>
     NoPub.bind (jcc64W_noPub _ _ _ _) fun _ => NoPub.pure _
 
-/-- **A lowered condition holds.** For every witness satisfying the rows, under held forms that
+/-- **A lowered comparison holds.** For every witness satisfying the rows, under held forms that
 hold their expressions' values in `ρ` (`hins`, discharged by the path circuit from its input
-words) and `ρ` of version `ver` (`hver`). The returned forms hold their values too. -/
+words) and `ρ` of version `ver` (`hver`). The returned forms hold their values too. A call record
+asserts no row here: its meaning comes from its published request (`PathSpec.reqs`, `ReqsHold`). -/
 theorem compileCond_sound (w : Nat → BitVec 64) (ver : Version) (ρ : Env) (hver : ρ.ver = ver)
     (ins : Inputs) (hins : InputsHold w ρ ins) (c : Cond) (hs : CondSupported (ins.map Prod.fst) c = true) :
-    SlabSound w (compileCond ver ins c) (fun ins' => c.holds ρ ∧ Grows w ρ ins ins') := by
+    SlabSound w (compileCond ver ins c) (fun ins' => (Cond.isCall c = false → c.holds ρ) ∧ Grows w ρ ins ins') := by
   cases c with
   | jcc w32 jc a b t =>
     simp only [CondSupported, Bool.and_eq_true] at hs
@@ -389,12 +402,12 @@ theorem compileCond_sound (w : Nat → BitVec 64) (ver : Version) (ρ : Env) (hv
     apply (liftW_sound w w32 x.1 _ hx.1).step; intro x' hx'
     apply (liftW_sound w w32 y.1 _ hy.1).step; intro y' hy'
     apply (jcc64W_sound w jc x' y' _ _ t hx' hy').step; intro _ h
-    refine SlabSound.pure w _ ⟨?_, hx.2.trans hy.2⟩
+    refine SlabSound.pure w _ ⟨fun _ => ?_, hx.2.trans hy.2⟩
     show evalJcc w32 jc (a.eval ρ) (b.eval ρ) = t
     unfold evalJcc
     cases w32
     · exact h
     · rw [jcc32_shift]; exact h
-  | call => simp [CondSupported] at hs
+  | call => exact SlabSound.pure w _ ⟨fun h => (Bool.noConfusion h : False).elim, Grows.refl hins⟩
 
 end SolanaLift.Path

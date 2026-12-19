@@ -298,7 +298,8 @@ set_option maxHeartbeats 2000000 in
     `hcache`, the receiver, of the bank's sysvar cache (each sysvar the lift reads held at its
     size; the path's sysvar words are then `slotWords` of the cache, `svRel_slot`); `hco`,
     `Svm.SlotBank.sysvars_coherent` for a slot's bank; `hgs`, the bank's feature set;
-    `hin`, `hcode`, the receiver, of the public words against the transaction's accounts and the
+    `hreq`, the hash coprocessor's and curve sidecar's proofs over the published requests
+    (`ReqsHold`); `hin`, `hcode`, the receiver, of the public words against the transaction's accounts and the
     bank's sysvar cache (the
     aligned buffer `legacyBuf` is a function of the instruction's accounts, keys and data:
     `shape_bytes`); `admit`, `unseen`, `hfee`, `hload`, `hsys`, `budgetIxs`, `hix`, `room`, `hcu₀`,
@@ -351,6 +352,7 @@ theorem executeTxn_of_failLane (bank : Svm.Bank) (tx : Svm.Txn) (a : Svm.Admitte
     (hin : AtomsHold pub (spaceEnv rc.prog (legacyBuf (.ofFeatures bank.features)
       (a.instructionContext tx L) (tx.instrInfo a.writable ix) pk) (slotWords (tableOf bank.sysvars)))
       (exitSpec rc.prog.version final conds).atoms)
+    (hreq : ReqsHold svmCrypto pub (exitSpec rc.prog.version final conds))
     (hcode : ((exitSpec rc.prog.version final conds).outputs pub).getD 0 0#64 ≠ 0#64)
     (hcu : a.budget.unitLimit - Svm.computeBudgetUnits * m < 2 ^ 63)
     (heapMax : a.budget.heapSize ≤ Svm.heapMax)
@@ -381,7 +383,7 @@ theorem executeTxn_of_failLane (bank : Svm.Bank) (tx : Svm.Txn) (a : Svm.Admitte
     (svRel_slot (fun sh hm => by
       obtain ⟨d, hd, hs⟩ := hcache sh hm
       exact ⟨d, by rw [find_tableOf]; exact hd, hs⟩) rfl rfl)
-    (by rw [same.legacyBuf]; exact hin) hcode
+    (by rw [same.legacyBuf]; exact hin) hreq hcode
     cu₀ hcu heapMax hbud
   have key : (tm.programKey? instr).isSome = true := by
     rw [show tm.programKey? instr = ctx.programKey? instr from (⟨facc, fkeys⟩ : Same ctx tm).programKey instr,

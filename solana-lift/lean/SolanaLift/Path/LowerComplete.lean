@@ -221,13 +221,14 @@ theorem liftW_comp (w32 : Bool) (l : SlabLin) :
   · exact shiftW_comp _ l
   · exact SlabComp.pure' _ fun _ _ h => h
 
-/-- A condition that holds in `ρ`, of either width: the rows `compileCond` asserts hold. -/
+/-- A condition that holds in `ρ`, a comparison of either width or a call record (which asserts no
+row): the rows `compileCond` asserts hold. -/
 theorem compileCond_comp (ver : Version) (ρ : Env) (hver : ρ.ver = ver) (ins : Inputs) (c : Cond)
     (hsup : CondSupported (ins.map Prod.fst) c = true) (hc : c.holds ρ) :
     SlabComp (compileCond ver ins c) (InsOk ρ ins)
       (fun n w i => (∀ k ∈ ins.map Prod.fst, k ∈ i.map Prod.fst) ∧ InsOk ρ i n w) := by
   cases c with
-  | call => simp [CondSupported] at hsup
+  | call => exact SlabComp.pure' _ fun _ _ h => ⟨fun k hk => hk, h⟩
   | jcc w32 jc a b t =>
   simp only [CondSupported, Bool.and_eq_true] at hsup
   let A : UInt64 := if w32 then a.eval ρ <<< 32 else a.eval ρ
@@ -380,12 +381,13 @@ theorem build_pub_complete {α : Type} (N : Nat) (body : WVec N → SlabM α)
   · exact hsc.1 r (List.mem_reverse.1 hr) i hi
   · exact hsc.2 r (List.mem_reverse.1 hr) i hi
 
-/-- The public words of a path's circuit in `ρ`: the atoms' values, then the published outputs'. -/
+/-- The public words of a path's circuit in `ρ`: the atoms' values, then the published outputs',
+then the call records' request words'. -/
 def pathPub (P : PathSpec) (ρ : Env) : List (BitVec 64) :=
-  (P.atoms ++ published P.outs).map fun e => (e.eval ρ).toBitVec
+  (P.atoms ++ published P.outs ++ P.reqs).map fun e => (e.eval ρ).toBitVec
 
 theorem pathPub_length (P : PathSpec) (ρ : Env) : (pathPub P ρ).length = P.size := by
-  simp [pathPub, PathSpec.size]
+  simp [pathPub, PathSpec.size, Nat.add_assoc]
 
 /-- **Completeness of the lowering.** For a path the lowering accepts (`hok`, a computation), and every
 environment of the path's version (`hver`) in which every condition of the path holds (`hconds`), the circuit
@@ -398,35 +400,47 @@ theorem lowerPath_complete (P : PathSpec) (hok : P.Ok = true) (ρ : Env)
       CircScoped (SlabM.build (lowerPath P)) ∧
       (SlabM.build (lowerPath P)).pubIoWords = List.range P.size := by
   simp only [PathSpec.Ok, Bool.and_eq_true, List.all_eq_true] at hok
-  have hA : P.atoms.length + (published P.outs).length = P.size := rfl
+  have hA : P.atoms.length + (published P.outs).length + P.reqs.length = P.size := rfl
   let os : List (E × Nat) := (published P.outs).zip ((List.range P.size).drop P.atoms.length)
+  let rs : List (E × Nat) :=
+    P.reqs.zip ((List.range P.size).drop (P.atoms.length + (published P.outs).length))
+  have hpub : ∀ k (hk : k < P.size), (pathPub P ρ).getD k 0#64 =
+      (((P.atoms ++ published P.outs ++ P.reqs)[k]'(by simp; omega)).eval ρ).toBitVec := by
+    intro k hk
+    rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem (by rw [pathPub_length]; omega)]
+    simp only [pathPub, List.getElem_map, Option.getD_some]
   refine build_pub_complete P.size _ (fun _ => NoPub.bind (checkConds_noPub _ _ _) fun _ =>
-      NoPub.bind (checkOuts_noPub _ _ _) fun _ => NoPub.pure _)
-    (fun n w => InsOk ρ (atomIns P.atoms (List.range P.size)) n w ∧ OutsOk ρ os n w)
+      NoPub.bind (checkOuts_noPub _ _ _) fun _ => NoPub.bind (checkOuts_noPub _ _ _) fun _ =>
+        NoPub.pure _)
+    (fun n w => InsOk ρ (atomIns P.atoms (List.range P.size)) n w ∧ OutsOk ρ os n w ∧
+      OutsOk ρ rs n w)
     (fun v hv => ?_) _ (pathPub_length P ρ) ?_
   · rw [hv]
     have hkeys : ∀ k ∈ P.atoms, k ∈ (atomIns P.atoms (List.range P.size)).map Prod.fst := by
       rw [atomIns, List.map_fst_zip (by simp; omega)]
       exact fun k hk => hk
     refine SlabComp.bindS (Q := fun i => ∀ k ∈ P.atoms, k ∈ i.map Prod.fst)
-      (Mid := fun n w i => InsOk ρ i n w ∧ OutsOk ρ os n w)
+      (Mid := fun n w i => InsOk ρ i n w ∧ OutsOk ρ os n w ∧ OutsOk ρ rs n w)
       (((checkConds_comp P.ver ρ hver P.atoms _ P.conds hkeys fun c hc =>
-        ⟨hok.1 c hc, hconds c hc⟩).frame (stable_outsOk ρ os)).weaken
+        ⟨hok.1 c hc, hconds c hc⟩).frame ((stable_outsOk ρ os).and (stable_outsOk ρ rs))).weaken
         fun _ _ _ h => ⟨h.1.1, h.1.2, h.2⟩) fun ins hins => ?_
-    refine SlabComp.bind' (checkOuts_comp P.ver ρ hver P.atoms ins os hins fun p hp => ?_)
+    refine SlabComp.bind' (((checkOuts_comp P.ver ρ hver P.atoms ins os hins fun p hp =>
+        hok.2 _ (List.mem_filter.1 (List.of_mem_zip hp).1).1).frame
+      ((stable_insOk ρ ins).and (stable_outsOk ρ rs))).pre
+        fun n w (h : InsOk ρ ins n w ∧ OutsOk ρ os n w ∧ OutsOk ρ rs n w) => ⟨⟨h.1, h.2.1⟩, h.1, h.2.2⟩)
+      fun _ => ?_
+    refine SlabComp.bind' ((checkOuts_comp P.ver ρ hver P.atoms ins rs hins fun p hp =>
+      reqs_supported hok.1 p.1 (List.of_mem_zip hp).1).pre
+        fun n w (h : True ∧ InsOk ρ ins n w ∧ OutsOk ρ rs n w) => h.2)
       fun _ => SlabComp.pure' _ fun _ _ _ => trivial
-    have hm := (List.mem_filter.1 (List.of_mem_zip hp).1).1
-    exact hok.2 _ hm
-  · refine ⟨⟨fun e l hm => ?_, fun p hp => ?_⟩, fun p hp => ?_⟩
+  · refine ⟨⟨fun e l hm => ?_, fun p hp => ?_⟩, fun p hp => ?_, fun p hp => ?_⟩
     · obtain ⟨k, hk, hke⟩ := List.getElem_of_mem hm
       simp only [atomIns, List.length_zip, List.length_map, List.length_range] at hk
       simp only [atomIns, List.getElem_zip, List.getElem_map, List.getElem_range,
         Prod.mk.injEq] at hke
       obtain ⟨rfl, rfl⟩ := hke
-      rw [eval_word, List.getD_eq_getElem?_getD, List.getElem?_eq_getElem (by
-        rw [pathPub_length]; omega)]
-      show ((P.atoms ++ published P.outs).map fun e => (e.eval ρ).toBitVec)[k]'(by simp; omega) = _
-      rw [List.getElem_map, List.getElem_append_left (show k < P.atoms.length by omega)]
+      rw [eval_word, hpub k (by omega), List.getElem_append_left (by simp; omega),
+        List.getElem_append_left (show k < P.atoms.length by omega)]
     · obtain ⟨k, hk, rfl⟩ := List.getElem_of_mem hp
       simp only [atomIns, List.length_zip, List.length_map, List.length_range] at hk
       simp only [atomIns, List.getElem_zip, List.getElem_map, List.getElem_range]
@@ -435,9 +449,14 @@ theorem lowerPath_complete (P : PathSpec) (hok : P.Ok = true) (ρ : Env)
       simp only [os, List.length_zip, List.length_drop, List.length_range] at hj
       simp only [os, List.getElem_zip, List.getElem_drop, List.getElem_range]
       refine ⟨by omega, ?_⟩
-      rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem (by rw [pathPub_length]; omega)]
-      show ((P.atoms ++ published P.outs).map fun e => (e.eval ρ).toBitVec)[P.atoms.length + j]'(by simp; omega) = _
-      rw [List.getElem_map, List.getElem_append_right (show P.atoms.length ≤ P.atoms.length + j by omega)]
+      rw [hpub _ (by omega), List.getElem_append_left (by simp; omega),
+        List.getElem_append_right (show P.atoms.length ≤ P.atoms.length + j by omega)]
+      simp
+    · obtain ⟨j, hj, rfl⟩ := List.getElem_of_mem hp
+      simp only [rs, List.length_zip, List.length_drop, List.length_range] at hj
+      simp only [rs, List.getElem_zip, List.getElem_drop, List.getElem_range]
+      refine ⟨by omega, ?_⟩
+      rw [hpub _ (by omega), List.getElem_append_right (by simp)]
       simp
 
 /-- **The built path circuit has a witness whenever the path's conditions hold.** For the circuit
@@ -484,7 +503,7 @@ theorem pathCircuit_run_sat {P : PathSpec} {c : SlabCircuit} (hc : pathCircuit? 
   obtain ⟨w, hsat, hsc, hpw⟩ := pathCircuit_complete hc ρ hver hconds
   have hfn : Dsig.Compiler.SlabCall.FnOk (Dsig.Compiler.SlabCall.Circuit.mk c []) (fun _ => none) :=
     fun _ _ _ _ h => by cases h
-  have hA : P.atoms.length ≤ P.size := by simp [PathSpec.size]
+  have hA : P.atoms.length ≤ P.size := by simp [PathSpec.size]; omega
   refine sat_congr_scoped hsc hsat fun k hk =>
     Dsig.Compiler.SlabCall.Circuit.run_eq _ _ hfn _ ds hok (pathPub P ρ) w w0
       ((Dsig.Compiler.SlabCall.Circuit.sat_base c _ w).2 hsat) (fun i hi => ?_) k hk
@@ -494,7 +513,7 @@ theorem pathCircuit_run_sat {P : PathSpec} {c : SlabCircuit} (hc : pathCircuit? 
   simp only [hpw, List.getElem_range] at this
   rw [this, hw0 i hi']
   rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hi', Option.getD_some]
-  show _ = ((P.atoms ++ published P.outs).map fun e => (e.eval ρ).toBitVec)[i]'(by simp; omega)
-  rw [List.getElem_map, List.getElem_append_left hi']
+  show _ = ((P.atoms ++ published P.outs ++ P.reqs).map fun e => (e.eval ρ).toBitVec)[i]'(by simp; omega)
+  rw [List.getElem_map, List.getElem_append_left (by simp; omega), List.getElem_append_left hi']
 
 end SolanaLift.Path

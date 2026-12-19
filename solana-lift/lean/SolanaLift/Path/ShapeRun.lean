@@ -59,7 +59,8 @@ theorem shape_path_run {loaded : LoadedElf} {prog : VerifiedProgram} {sys : Sysc
 /-- **A satisfied path circuit of the instruction's shape is a run on the runtime's buffer.**
 As `lowerPath_run`, with the input the buffer of any successful serialization of `instr`
 (`ok`) and its size and known bytes those of `Shape.of cfg t instr`. `hc'` (the lowering built
-the circuit) and `hsat` (the proof system's verifier) are as in `lowerPath_run`; `hin` is the
+the circuit), `hsat` (the proof system's verifier) and `hreq` (the coprocessors' proofs) are as
+in `lowerPath_run`; `hin` is the
 receiver's: the first public words are the path's atoms on the buffer (`shape_words`,
 `shape_ix` say what each atom is). The other hypotheses are discharged as in
 `shape_path_run`. -/
@@ -79,7 +80,9 @@ theorem shape_lowerPath_run {loaded : LoadedElf} {prog : VerifiedProgram} {sys :
     (cu : Int64) (r2 : UInt64) (hbud : (budget : Int) ≤ cu.toInt)
     (hin : AtomsHold pubIo (envOf prog sr.buffer r2)
       (runSpec (entryCtx loaded prog (Shape.of cfg t instr).size (Shape.of cfg t instr).known)
-        final conds).atoms) :
+        final conds).atoms)
+    (hreq : ReqsHold {} pubIo (runSpec (entryCtx loaded prog (Shape.of cfg t instr).size (Shape.of cfg t instr).known)
+        final conds)) :
     ∃ out k, (∀ F, runFuel prog sys (k + F) (scenarioVm loaded prog sr.buffer cu r2) = .halt .ok out) ∧
       out.regs[0]!.toBitVec =
         ((runSpec (entryCtx loaded prog (Shape.of cfg t instr).size (Shape.of cfg t instr).known)
@@ -95,7 +98,7 @@ theorem shape_lowerPath_run {loaded : LoadedElf} {prog : VerifiedProgram} {sys :
         (∀ p ∈ writes final, ¬ (p.1 ≤ j ∧ j < p.1 + p.2.bytes.toNat)) →
         out.mem.input.data.get! j = sr.buffer.get! j) :=
   lowerPath_run slots hsys ran hc' hsat cu r2 (shape_size hc count hpk res ok)
-    (shape_known hc count hpk res ok) hbud hin
+    (shape_known hc count hpk res ok) hbud hin hreq
 
 /-! ## The TransferChecked shape -/
 

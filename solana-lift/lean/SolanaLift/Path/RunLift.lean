@@ -357,7 +357,8 @@ path's units spent.
 
 Who discharges the hypotheses: `slots`, `hsys`, `ran`, `hok` as in `run_path`; `hc` is the
 lowering, a computation; `hsat` is what the proof system's verifier establishes; `hknown`,
-`hbud` and `hin` are the receiver's, of its input space, units and the public words. -/
+`hbud` and `hin` are the receiver's, of its input space, units and the public words; `hreq`, the
+hash coprocessor's and curve sidecar's proofs over the published requests (`ReqsHold`). -/
 theorem run_lowerPath {image : LoadedElf} {prog : VerifiedProgram} {sys : SyscallHandler}
     (slots : prog.insns.size = prog.numSlots) {sv : Trjitt.SvmSyscalls.SysvarTable} {ks : List UInt32}
     (hsys : SysOkOn ks prog.cfg sv 1 svmCrypto sys) {sh : RunShape}
@@ -372,11 +373,12 @@ theorem run_lowerPath {image : LoadedElf} {prog : VerifiedProgram} {sys : Syscal
     (hknown : ∀ j v, lookup known j = some v → space.get! j = v)
     {vars : List UInt64} (hsv : SvRel (runCtx image prog sh known svs ks) (spaceEnv prog space vars) sv)
     (hbud : (budget : Int) ≤ cu.toInt)
-    (hin : AtomsHold pubIo (spaceEnv prog space vars) (exitSpec prog.version final conds).atoms) :
+    (hin : AtomsHold pubIo (spaceEnv prog space vars) (exitSpec prog.version final conds).atoms)
+    (hreq : ReqsHold svmCrypto pubIo (exitSpec prog.version final conds)) :
     ∃ out k, (∀ F, runFuel prog sys (k + F) (spaceVm image prog sh space cu) = .halt .ok out) ∧
       out.regs[0]!.toBitVec = ((exitSpec prog.version final conds).outputs pubIo).getD 0 0#64 ∧
       out.cu.toInt = cu.toInt - final.used := by
-  obtain ⟨hconds, houts⟩ := pathCircuit_sound hc hsat (spaceEnv prog space vars) rfl hin
+  obtain ⟨hconds, houts⟩ := pathCircuit_sound hc hsat (spaceEnv prog space vars) rfl hin hreq
   obtain ⟨out, k, hrun, hr0, hcu⟩ := run_path slots hsys ran cu hok hknown hsv hbud (pruneConds_holds hconds)
   refine ⟨out, k, hrun, ?_, hcu⟩
   have := houts 0 (by simp [exitSpec])
@@ -404,12 +406,13 @@ theorem run_lane {image : LoadedElf} {prog : VerifiedProgram} {sys : SyscallHand
     (hknown : ∀ j v, lookup known j = some v → space.get! j = v)
     {vars : List UInt64} (hsv : SvRel (runCtx image prog sh known svs ks) (spaceEnv prog space vars) sv)
     (hbud : (budget : Int) ≤ cu.toInt)
-    (hin : AtomsHold pub (spaceEnv prog space vars) (exitSpec prog.version final conds).atoms) :
+    (hin : AtomsHold pub (spaceEnv prog space vars) (exitSpec prog.version final conds).atoms)
+    (hreq : ReqsHold svmCrypto pub (exitSpec prog.version final conds)) :
     ∃ out k, (∀ F, runFuel prog sys (k + F) (spaceVm image prog sh space cu) = .halt .ok out) ∧
       out.regs[0]!.toBitVec = ((exitSpec prog.version final conds).outputs pub).getD 0 0#64 ∧
       out.cu.toInt = cu.toInt - final.used := by
   obtain ⟨w', hw'⟩ := laneForm_sound hL hs hp
-  exact run_lowerPath slots hsys ran hc hw' cu hok hknown hsv hbud hin
+  exact run_lowerPath slots hsys ran hc hw' cu hok hknown hsv hbud hin hreq
 
 
 /-! ## Runs that succeed: their writes -/
@@ -487,7 +490,8 @@ theorem run_lowerWrites {image : LoadedElf} {prog : VerifiedProgram} {sys : Sysc
     {vars : List UInt64} (hsv : SvRel (runCtx image prog sh known svs ks) (spaceEnv prog space vars) sv)
     (hbud : (budget : Int) ≤ cu.toInt)
     (hin : AtomsHold pubIo (spaceEnv prog space vars)
-      (writeSpec (runCtx image prog sh known svs ks) final conds).atoms) :
+      (writeSpec (runCtx image prog sh known svs ks) final conds).atoms)
+    (hreq : ReqsHold svmCrypto pubIo (writeSpec (runCtx image prog sh known svs ks) final conds)) :
     ∃ out k, (∀ F, runFuel prog sys (k + F) (spaceVm image prog sh space cu) = .halt .ok out) ∧
       out.regs[0]!.toBitVec =
         ((writeSpec (runCtx image prog sh known svs ks) final conds).outputs pubIo).getD 0 0#64 ∧
@@ -509,7 +513,7 @@ theorem run_lowerWrites {image : LoadedElf} {prog : VerifiedProgram} {sys : Sysc
       (∀ r (hr : r < sh.rest.size) j, j < sh.rest[r].size →
         (∀ p ∈ extWrites final, ¬ (p.1 = r ∧ p.2.1 ≤ j ∧ j < p.2.1 + p.2.2.bytes.toNat)) →
         (out.mem.extRegions[r]!).data.get! j = space.get! (sh.rest[r].off + j)) := by
-  obtain ⟨hconds, houts⟩ := pathCircuit_sound hc hsat (spaceEnv prog space vars) rfl hin
+  obtain ⟨hconds, houts⟩ := pathCircuit_sound hc hsat (spaceEnv prog space vars) rfl hin hreq
   obtain ⟨out, k, hrun, rel⟩ := run_path_rel slots hsys ran cu hok hknown hsv hbud (pruneConds_holds hconds)
   refine ⟨out, k, hrun, ?_, rel.cu, ?_, ?_, ?_, ?_⟩
   · rw [houts 0 (by simp [writeSpec]), rel.regs 0 (by omega)]
