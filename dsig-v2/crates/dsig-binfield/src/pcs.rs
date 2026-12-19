@@ -3394,20 +3394,22 @@ pub fn verify_bound<E: ChallengeField>(
     proof: &BinPcsProof<E>,
     t: &mut BinTranscript,
 ) -> Result<(), BinPcsError> {
-    E::verify_bound_opening(bound, commitment, claims, proof, t)
+    E::verify_bound_opening(bound, commitment, claims, None, proof, FiberWire::Full, t)
 }
 
-/// [`verify_bound`] as the Rust replay (`verify_inner`): the verifier at a field the compiled
-/// `BinPcsC` has no width for yet (`GF(2^192)`), and at `GF(2^320)` for the statements it does not
-/// cover (the canopy-path encoding).
+/// [`verify_bound_with_words`] as the Rust replay (`verify_inner`): the verifier at a field the
+/// compiled `BinPcsC` has no width for yet (`GF(2^192)`), and at `GF(2^320)` for the statements it
+/// does not cover (the canopy-path encoding, the reduced fiber encoding).
 pub(crate) fn verify_bound_replay<E: ChallengeField>(
     bound: &BoundStatement,
     commitment: &BinCommitment,
     claims: &[(Vec<E>, E)],
+    words: Option<&WordClaim<E>>,
     proof: &BinPcsProof<E>,
+    wire: FiberWire,
     t: &mut BinTranscript,
 ) -> Result<(), BinPcsError> {
-    verify_inner(Binding::InProof(bound), &bound.params, commitment, claims, None, proof, None, FiberWire::Full, t)
+    verify_inner(Binding::InProof(bound), &bound.params, commitment, claims, words, proof, None, wire, t)
 }
 
 /// [`verify_with_words`] for an opening inside a proof that bound `bound` before it (`pub(crate)`:
@@ -3422,7 +3424,7 @@ pub(crate) fn verify_bound_with_words<E: ChallengeField>(
     wire: FiberWire,
     t: &mut BinTranscript,
 ) -> Result<(), BinPcsError> {
-    verify_inner(Binding::InProof(bound), &bound.params, commitment, claims, words, proof, None, wire, t)
+    E::verify_bound_opening(bound, commitment, claims, words, proof, wire, t)
 }
 
 /// [`verify_with_external_pow`] for an opening inside a proof that bound `bound` before it.

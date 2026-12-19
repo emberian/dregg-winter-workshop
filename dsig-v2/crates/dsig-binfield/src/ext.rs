@@ -130,15 +130,18 @@ pub trait ChallengeField:
     /// at every challenge field) opened at this one.
     fn accelerated(state: &dyn crate::pcs::AcceleratedBinProverState) -> &dyn crate::pcs::AcceleratedOpening<Self>;
 
-    /// The verifier of an opening inside a proof at this field ([`crate::pcs::verify_bound`]): at
-    /// [`BinExt`] the compiled Lean `Dsig.Verifier.BinPcsC.verifyBoundC`
+    /// The verifier of an opening inside a proof at this field, with an optional claim on the
+    /// committed words, in the fiber encoding `wire` ([`crate::pcs::verify_bound`] and
+    /// `verify_bound_with_words`): at [`BinExt`] the compiled Lean `Dsig.Verifier.BinPcsC`'s entry
     /// ([`crate::lean_arena::verify_bound`]); at a field `BinPcsC` has no width for yet, the Rust
     /// replay ([`crate::pcs::verify_bound_replay`]).
     fn verify_bound_opening(
         bound: &crate::pcs::BoundStatement,
         commitment: &crate::pcs::BinCommitment,
         claims: &[(Vec<Self>, Self)],
+        words: Option<&crate::pcs::WordClaim<Self>>,
         proof: &crate::pcs::BinPcsProof<Self>,
+        wire: crate::pcs::FiberWire,
         t: &mut crate::BinTranscript,
     ) -> Result<(), crate::pcs::BinPcsError>;
 }
@@ -4131,10 +4134,12 @@ impl ChallengeField for BinExt {
         bound: &crate::pcs::BoundStatement,
         commitment: &crate::pcs::BinCommitment,
         claims: &[(Vec<Self>, Self)],
+        words: Option<&crate::pcs::WordClaim<Self>>,
         proof: &crate::pcs::BinPcsProof<Self>,
+        wire: crate::pcs::FiberWire,
         t: &mut crate::BinTranscript,
     ) -> Result<(), crate::pcs::BinPcsError> {
-        crate::lean_arena::verify_bound(bound, commitment, claims, proof, t)
+        crate::lean_arena::verify_bound(bound, commitment, claims, words, proof, wire, t)
     }
 }
 

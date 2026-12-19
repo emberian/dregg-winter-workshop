@@ -77,7 +77,7 @@ One instance, `Dsig.Verifier.BinPcsCModel.instModel`, for every operation, over 
 |---|---|---|---|---|
 | `cZero` | `bp_zero` | `bp_zero` | `Ops.zero` | a handle of 0 |
 | `cOne` | `bp_one` | `bp_one` | `Ops.one` | a handle of 1 |
-| `cWord` | `bp_word` | `bp_word` | `Ops.word` | word i of the statement (BinPcsParams::descriptor_words), zero past it |
+| `cWord` | `bp_word` | `bp_word` | `Ops.word` | word i of the statement (BinPcsParams::descriptor_words, then the word claim's section from word 10 + nStages when there is one), zero past it |
 | `cPext` | `bp_pext` | `bp_pext` | `Ops.pext` | the proof's GF(2^320) value of kind k at index i, zero past what it holds (the model: pextM) |
 | `cPword` | `bp_pword` | `bp_pword` | `Ops.pword` | the proof's word of kind k at index i, zero past them (the model: pwordM) |
 | `cPush` | `bp_push` | `bp_push` | `Ops.push` | appends h to the handle list when t is the current token (len + 2^32 lenW) and returns the new token; anything else fails the evaluation |
@@ -124,7 +124,7 @@ One instance, `Dsig.Verifier.BinPcsCModel.instModel`, for every operation, over 
 What else the theorems leave to Rust:
 
 * What the instance assumes of the Rust (`dsig-binfield/src/lean_arena.rs`) is that its operations are these on the values it holds; of the proof, that `BinPcsProof::from_bytes` parsed what `BinPcsVerify.decodeProof` reads (the one named precondition of the compiled verifier). (`dsig-v2/lean/Dsig/Verifier/BinPcsCModel.lean`)
-* The compiled verifier replaces `verify_inner`'s covered path at the switch; until then only the test beside the Rust replay runs it. (`dsig-v2/crates/dsig-binfield/src/lean_arena.rs`)
+* [`verify_bound`] is the verifier of every opening inside a proof at `GF(2^320)` in the merged encoding ([`crate::pcs::verify_bound`] reaches it through [`crate::ChallengeField::verify_bound_opening`]) (`dsig-v2/crates/dsig-binfield/src/lean_arena.rs`)
 
 ## `Dsig.Verifier.ClaimBatchC`
 

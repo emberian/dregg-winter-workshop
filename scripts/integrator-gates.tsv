@@ -374,4 +374,4 @@ sf-vfp	dsig-sidecar	test:measure	op-count	measure_ed25519_batch	heavy	ED25519_N=
 floor	dsig-slab	lib	-	witness_proof::	light	-	-
 memtable	dsig-twist	lib	-	shared_tests:: tests::committed tests::fast_prover tests::regression	light	-	-
 sf-vfp	dsig-sidecar	test:measure	op-count	measure_alpenglow_certificate	heavy	ALPENGLOW_N=644	--ignored --nocapture --test-threads=1
-lv-openswitch	dsig-binfield	lib	-	lean_arena::tests::verify_bound_decides_as_the_rust_replay pcs::tests::a_bound_opening_refuses_a_root_or_parameters_it_was_not_bound_to	light	-	-
+lv-openswitch	dsig-binfield	lib	-	lean_arena::tests::verify_bound pcs::tests::a_bound_opening_refuses_a_root_or_parameters_it_was_not_bound_to	light	-	-

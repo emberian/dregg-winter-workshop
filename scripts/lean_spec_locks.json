@@ -642,13 +642,13 @@
         },
         {
           "source": "dsig-v2/crates/dsig-binfield/src/lean_arena.rs",
-          "text": "The compiled verifier replaces `verify_inner`'s covered path at the switch; until then only the test beside the Rust replay runs it."
+          "text": "[`verify_bound`] is the verifier of every opening inside a proof at `GF(2^320)` in the merged encoding ([`crate::pcs::verify_bound`] reaches it through [`crate::ChallengeField::verify_bound_opening`])"
         }
       ],
       "ops": [
         {"lean": "cZero", "symbol": "bp_zero", "rust": "dsig-v2/crates/dsig-binfield/src/lean_arena.rs::bp_zero", "member": "Dsig.Verifier.BinPcsC.Ops.zero", "model": "Dsig.Verifier.BinPcsCModel.instModel", "meaning": "a handle of 0"},
         {"lean": "cOne", "symbol": "bp_one", "rust": "dsig-v2/crates/dsig-binfield/src/lean_arena.rs::bp_one", "member": "Dsig.Verifier.BinPcsC.Ops.one", "model": "Dsig.Verifier.BinPcsCModel.instModel", "meaning": "a handle of 1"},
-        {"lean": "cWord", "symbol": "bp_word", "rust": "dsig-v2/crates/dsig-binfield/src/lean_arena.rs::bp_word", "member": "Dsig.Verifier.BinPcsC.Ops.word", "model": "Dsig.Verifier.BinPcsCModel.instModel", "meaning": "word i of the statement (BinPcsParams::descriptor_words), zero past it"},
+        {"lean": "cWord", "symbol": "bp_word", "rust": "dsig-v2/crates/dsig-binfield/src/lean_arena.rs::bp_word", "member": "Dsig.Verifier.BinPcsC.Ops.word", "model": "Dsig.Verifier.BinPcsCModel.instModel", "meaning": "word i of the statement (BinPcsParams::descriptor_words, then the word claim's section from word 10 + nStages when there is one), zero past it"},
         {"lean": "cPext", "symbol": "bp_pext", "rust": "dsig-v2/crates/dsig-binfield/src/lean_arena.rs::bp_pext", "member": "Dsig.Verifier.BinPcsC.Ops.pext", "model": "Dsig.Verifier.BinPcsCModel.instModel", "meaning": "the proof's GF(2^320) value of kind k at index i, zero past what it holds (the model: pextM)"},
         {"lean": "cPword", "symbol": "bp_pword", "rust": "dsig-v2/crates/dsig-binfield/src/lean_arena.rs::bp_pword", "member": "Dsig.Verifier.BinPcsC.Ops.pword", "model": "Dsig.Verifier.BinPcsCModel.instModel", "meaning": "the proof's word of kind k at index i, zero past them (the model: pwordM)"},
         {"lean": "cPush", "symbol": "bp_push", "rust": "dsig-v2/crates/dsig-binfield/src/lean_arena.rs::bp_push", "member": "Dsig.Verifier.BinPcsC.Ops.push", "model": "Dsig.Verifier.BinPcsCModel.instModel", "meaning": "appends h to the handle list when t is the current token (len + 2^32 lenW) and returns the new token; anything else fails the evaluation"},
