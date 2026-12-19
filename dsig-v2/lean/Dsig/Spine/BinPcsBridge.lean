@@ -263,7 +263,7 @@ check (`pow_pass_count`) and the coins on which `binPcsVerifyAt` accepts are ind
 `binPcsSoundnessErrorPow F.bits p credit members.length K` for any `credit ≤ powBits`. -/
 theorem binPcs_pow_opening_sound (F : ChallengeField) (p : BinPcsShape) (powBits credit : Nat)
     (hcredit : credit ≤ powBits) (N : Nat) (hN : 0 < N) (claims : List (Claim F.E))
-    (hclLen : ∀ cl ∈ claims, cl.1.length = 6 + p.wordVars)
+    (wc : Option (WordClaimOn F.E)) (hclLen : ∀ cl ∈ claims, cl.1.length = 6 + p.wordVars)
     (laneEvals : Nat → Nat → F.E)
     (ringP : F.E → F.E → List (F.E × F.E) →
       UniPoly F.E × UniPoly F.E)
@@ -273,10 +273,11 @@ theorem binPcs_pow_opening_sound (F : ChallengeField) (p : BinPcsShape) (powBits
     (baseFoldAccepts : F.E → F.E → List (F.E × F.E) → List F.E →
       List Nat → Bool)
     (merkleCollision : Prop) (members : List (BinPcsMember F))
-    (hhonest : ∀ m ∈ members, m.Honest p claims finalEval wEval)
+    (hhonest : ∀ m ∈ members, m.Honest p claims wc finalEval wEval)
     (hbf : ∀ η α, CWYZ26_AffineBaseFoldSound F p (baseFoldAccepts η α)
       (members.map BinPcsMember.trueFinal) merkleCollision)
-    (hfalse : ∀ m ∈ members, ∃ cl ∈ claims, ¬ cl.Holds (committedBitTable m.wTable))
+    (hfalse : ∀ m ∈ members, (∃ cl ∈ claims, ¬ cl.Holds (committedBitTable m.wTable)) ∨
+      ∃ w ∈ wc, w.2 ≠ wordTrue m.wTable w.1)
     (hnocoll : ¬ merkleCollision) :
     let S := F.elems
     let AllCoins := coinPairs (coinPairs S S)
@@ -285,15 +286,15 @@ theorem binPcs_pow_opening_sound (F : ChallengeField) (p : BinPcsShape) (powBits
     let AllCoinsPow := coinPairs Sw AllCoins
     let accPow := AllCoinsPow.filter fun c =>
       (c.1 % 2 ^ powBits == 0) &&
-      binPcsVerifyAt F p claims laneEvals ringP finalOf finalEval wEval baseFoldAccepts
+      binPcsVerifyAt F p claims wc laneEvals ringP finalOf finalEval wEval baseFoldAccepts
         c.2.1.1 c.2.1.2 c.2.2.1 c.2.2.2
     Frac.ofDiv accPow.length AllCoinsPow.length ≤
-      binPcsSoundnessErrorPow F.bits p credit members.length claims.length := by
+      binPcsSoundnessErrorPow F.bits p credit members.length (claims.length + wordCount wc) := by
   intro S AllCoins Sw AllCoinsPow accPow
-  have hsound := binPcs_opening_sound F p claims hclLen laneEvals ringP finalOf finalEval wEval
+  have hsound := binPcs_opening_sound F p claims wc hclLen laneEvals ringP finalOf finalEval wEval
     baseFoldAccepts merkleCollision members hhonest hbf hfalse hnocoll
   let qAcc := fun c : (F.E × F.E) × (List (F.E × F.E) × List Nat) =>
-    binPcsVerifyAt F p claims laneEvals ringP finalOf finalEval wEval baseFoldAccepts
+    binPcsVerifyAt F p claims wc laneEvals ringP finalOf finalEval wEval baseFoldAccepts
       c.1.1 c.1.2 c.2.1 c.2.2
   have hprod : accPow.length = N * (AllCoins.filter qAcc).length := by
     have h1 := pow_query_product_count Sw AllCoins (fun w => w % 2 ^ powBits == 0) qAcc
@@ -318,10 +319,10 @@ theorem binPcs_pow_opening_sound (F : ChallengeField) (p : BinPcsShape) (powBits
     exact frac_ofDiv_pow_scale N (2 ^ powBits) (AllCoins.filter qAcc).length AllCoins.length
       hN (Nat.two_pow_pos _) hApos
   have hstep1 : Frac.twoNeg powBits * Frac.ofDiv (AllCoins.filter qAcc).length AllCoins.length ≤
-      Frac.twoNeg powBits * binPcsSoundnessError F.bits p members.length claims.length :=
+      Frac.twoNeg powBits * binPcsSoundnessError F.bits p members.length (claims.length + wordCount wc) :=
     frac_mul_le_mul (Frac.le_refl _) hsound
   exact Frac.le_trans hfrac (Frac.le_trans hstep1
-    (twoNeg_mul_binPcsSoundnessError_le F.bits p hcredit members.length claims.length))
+    (twoNeg_mul_binPcsSoundnessError_le F.bits p hcredit members.length (claims.length + wordCount wc)))
 
 end PowOpening
 
@@ -363,7 +364,7 @@ end Pow
 /--
 info: [IACR-AUDIT PASS] Dsig.Spine.binPcsSoundnessErrorPow_le_rounds_mul_rbr | axioms: std | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
 [IACR-AUDIT PASS] Dsig.Spine.binPcsRbrErrorPow_mono | axioms: std | vacuity: clean | prop_hyps: 2 | pred_hyps: [none]
-[IACR-AUDIT PASS] Dsig.Spine.binPcs_pow_opening_sound | axioms: std | vacuity: clean | prop_hyps: 7 | pred_hyps: [Dsig.BinField.Irreducible, Dsig.Compiler.SlabSum.order, Dsig.Spine.BinPcsMember.Honest, Dsig.Spine.BinPcsMember.trueFinal, Dsig.Spine.BinPcsMember.wTable, Dsig.Spine.BinPcsShape.wordVars, Dsig.Spine.CWYZ26_AffineBaseFoldSound, Dsig.Spine.Claim.Holds, Dsig.Spine.IntMulExponent.HasOrder, Dsig.Spine.committedBitTable, param:baseFoldAccepts, param:merkleCollision, struct:Dsig.BinField.ChallengeField, struct:Dsig.BinField.Modulus]
+[IACR-AUDIT PASS] Dsig.Spine.binPcs_pow_opening_sound | axioms: std | vacuity: clean | prop_hyps: 7 | pred_hyps: [Dsig.BinField.Irreducible, Dsig.Compiler.SlabSum.order, Dsig.Spine.BinPcsMember.Honest, Dsig.Spine.BinPcsMember.trueFinal, Dsig.Spine.BinPcsMember.wTable, Dsig.Spine.BinPcsShape.wordVars, Dsig.Spine.CWYZ26_AffineBaseFoldSound, Dsig.Spine.Claim.Holds, Dsig.Spine.IntMulExponent.HasOrder, Dsig.Spine.committedBitTable, Dsig.Spine.wordTrue, param:baseFoldAccepts, param:merkleCollision, struct:Dsig.BinField.ChallengeField, struct:Dsig.BinField.Modulus]
 [IACR-AUDIT PASS] Dsig.Spine.pow_pass_count | axioms: std | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
 [IACR-AUDIT PASS] Dsig.Spine.pow_query_product_count | axioms: std | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
 [IACR-AUDIT PASS] Dsig.Spine.external_pow_zero_bits_replay | axioms: std | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]

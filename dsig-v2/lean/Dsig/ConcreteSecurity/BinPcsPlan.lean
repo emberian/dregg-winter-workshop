@@ -347,16 +347,17 @@ open Dsig.BinField Dsig.Piop Dsig.Crypto.RingSwitchSubfield Dsig.Piop.Twist Comm
 
 /-- **The verifier statement at a row.** Over every challenge field `F` of the row's width
 (`F.bits = Target.fieldBits`: `bin320`, and `bin192` for Everyday80 after the switch), for every
-list of at most `1024` claims on `6 + wordVars` variables, every prover strategy, every `N > 0` (the
-`N · 2^powBits` grinding words), and every committed word with list `members` (each with its honest
-sum-check data): if the strategy's BaseFold acceptance satisfies `CWYZ26_AffineBaseFoldSound` at the
-row's shape (which also bounds `members.length` by the row's list bound), every member fails some
-claim, and no Merkle collision occurs, the grinding check and `binPcsVerifyAt` together accept on at
-most a `2^-openingBits` fraction of the joint words and verifier coins. -/
+list of claims on `6 + wordVars` variables and optional claim on the committed words `wc`, at most
+`1024` together, every prover strategy, every `N > 0` (the `N · 2^powBits` grinding words), and
+every committed word with list `members` (each with its honest sum-check data): if the strategy's
+BaseFold acceptance satisfies `CWYZ26_AffineBaseFoldSound` at the row's shape (which also bounds
+`members.length` by the row's list bound), every member fails some claim or the word claim, and no
+Merkle collision occurs, the grinding check and `binPcsVerifyAt` together accept on at most a
+`2^-openingBits` fraction of the joint words and verifier coins. -/
 def Row.OpeningSound (r : Row) : Prop :=
   ∀ (F : ChallengeField) (_ : F.bits = r.target.fieldBits) (N : Nat) (_ : 0 < N)
-    (claims : List (Claim F.E))
-    (_ : claims.length ≤ Row.maxClaims)
+    (claims : List (Claim F.E)) (wc : Option (WordClaimOn F.E))
+    (_ : claims.length + wordCount wc ≤ Row.maxClaims)
     (_ : ∀ cl ∈ claims, cl.1.length = 6 + r.shape.wordVars)
     (laneEvals : Nat → Nat → F.E)
     (ringP : F.E → F.E → List (F.E × F.E) → UniPoly F.E × UniPoly F.E)
@@ -365,10 +366,11 @@ def Row.OpeningSound (r : Row) : Prop :=
     (wEval : F.E → F.E → List F.E → F.E)
     (baseFoldAccepts : F.E → F.E → List (F.E × F.E) → List F.E → List Nat → Bool)
     (merkleCollision : Prop) (members : List (BinPcsMember F))
-    (_ : ∀ m ∈ members, m.Honest r.shape claims finalEval wEval)
+    (_ : ∀ m ∈ members, m.Honest r.shape claims wc finalEval wEval)
     (_ : ∀ η α, CWYZ26_AffineBaseFoldSound F r.shape (baseFoldAccepts η α)
       (members.map BinPcsMember.trueFinal) merkleCollision)
-    (_ : ∀ m ∈ members, ∃ cl ∈ claims, ¬ cl.Holds (committedBitTable m.wTable))
+    (_ : ∀ m ∈ members, (∃ cl ∈ claims, ¬ cl.Holds (committedBitTable m.wTable)) ∨
+      ∃ w ∈ wc, w.2 ≠ wordTrue m.wTable w.1)
     (_ : ¬ merkleCollision),
     let p := r.shape
     let S := F.elems
@@ -377,7 +379,7 @@ def Row.OpeningSound (r : Row) : Prop :=
     let AllCoinsPow := coinPairs (List.range (N * 2 ^ r.powBits)) AllCoins
     let accPow := AllCoinsPow.filter fun c =>
       (c.1 % 2 ^ r.powBits == 0) &&
-      binPcsVerifyAt F p claims laneEvals ringP finalOf finalEval wEval baseFoldAccepts
+      binPcsVerifyAt F p claims wc laneEvals ringP finalOf finalEval wEval baseFoldAccepts
         c.2.1.1 c.2.1.2 c.2.2.1 c.2.2.2
     Frac.ofDiv accPow.length AllCoinsPow.length ≤ Frac.twoNeg r.openingBits
 
@@ -396,18 +398,18 @@ target's width, which is the width of every field the statement quantifies over.
 theorem Row.openingSound_of_bounds {r : Row}
     (herr : r.rbr ≤ Frac.twoNeg r.rbrBits)
     (hrounds : 3 + r.shape.wordVars ≤ 256) : r.OpeningSound := by
-  intro F hF N hN claims hK hclLen laneEvals ringP finalOf finalEval wEval baseFoldAccepts
+  intro F hF N hN claims wc hK hclLen laneEvals ringP finalOf finalEval wEval baseFoldAccepts
     merkleCollision members hhonest hbf hfalse hnocoll
   intro p S AllCoins AllCoinsPow accPow
-  have hpow := binPcs_pow_opening_sound F r.shape r.powBits r.credit r.credit_le N hN claims hclLen
+  have hpow := binPcs_pow_opening_sound F r.shape r.powBits r.credit r.credit_le N hN claims wc hclLen
     laneEvals ringP finalOf finalEval wEval baseFoldAccepts merkleCollision members hhonest hbf
     hfalse hnocoll
   have hl : members.length ≤ r.shape.listBound := by
     have h := (hbf zero zero).1
     rwa [List.length_map] at h
   have hbridge := binPcsSoundnessErrorPow_le_rounds_mul_rbr F.bits r.shape r.credit members.length
-    claims.length
-  have hrbr : binPcsRbrErrorPow F.bits r.shape r.credit members.length claims.length ≤
+    (claims.length + wordCount wc)
+  have hrbr : binPcsRbrErrorPow F.bits r.shape r.credit members.length (claims.length + wordCount wc) ≤
       Frac.twoNeg (r.openingBits + 8) := by
     rw [← Row.rbrBits_eq]
     refine Frac.le_trans (binPcsRbrErrorPow_mono F.bits r.shape r.credit hl hK) ?_

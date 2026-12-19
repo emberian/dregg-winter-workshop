@@ -163,7 +163,7 @@ doomed prefix of at most `wordVars` rounds, whatever message the prover sends ne
 theorem openState_flip (p : BinPcsShape) (claims : List (Claim E))
     (hclLen : ∀ cl ∈ claims, cl.1.length = 6 + p.wordVars) (members : List (BinPcsMember bin320))
     (finalEval : List E → List E → E) (wEval : E → E → List E → E)
-    (hhonest : ∀ m ∈ members, m.Honest p claims finalEval wEval)
+    (hhonest : ∀ m ∈ members, m.Honest p claims none finalEval wEval)
     (hfalse : ∀ m ∈ members, ∃ cl ∈ claims, ¬ cl.Holds (committedBitTable m.wTable)) :
     FlipBound (coinPairs BinExt320.elems BinExt320.elems) (openState p.totalFolds claims members)
       (1 + p.wordVars) (openErr members.length claims.length) := by
@@ -265,7 +265,7 @@ tuples. -/
 theorem openState_count (p : BinPcsShape) (claims : List (Claim E))
     (hclLen : ∀ cl ∈ claims, cl.1.length = 6 + p.wordVars) (members : List (BinPcsMember bin320))
     (finalEval : List E → List E → E) (wEval : E → E → List E → E)
-    (hhonest : ∀ m ∈ members, m.Honest p claims finalEval wEval)
+    (hhonest : ∀ m ∈ members, m.Honest p claims none finalEval wEval)
     (hfalse : ∀ m ∈ members, ∃ cl ∈ claims, ¬ cl.Holds (committedBitTable m.wTable))
     (P : List (E × E) → Msg) :
     let S2 := coinPairs BinExt320.elems BinExt320.elems

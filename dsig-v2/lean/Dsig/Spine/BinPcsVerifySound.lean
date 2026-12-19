@@ -207,13 +207,14 @@ has at most as many variables as the word, any claims on `6 + wordVars` variable
 `wEvalOf claims`: the evaluations `verify` computes. -/
 theorem constMember_honest (p : BinPcsShape) (hfv : p.finalVars ≤ p.wordVars)
     (claims : List (Claim E)) (hcl : ∀ cl ∈ claims, cl.1.length = 6 + p.wordVars) (g : GF2_64) :
-    (constMember p.wordVars p.finalVars claims g).Honest p claims (finalEvalOf p.finalVars)
+    (constMember p.wordVars p.finalVars claims g).Honest p claims none (finalEvalOf p.finalVars)
       (wEvalOf claims) := by
   refine ⟨fun η α => ?_, fun η α rs hrs => ?_, fun _ _ _ _ => by simp [constMember],
     fun _ _ _ _ => by simp [constMember], fun η α pref hp => ?_, fun η α pref x hp => ?_,
     fun rs hrs => ?_⟩
   · simp only [constMember]
     rw [query_eq_rsum_trueWeight, partialW_nil, ← rsum_mul']
+    rfl
   · simp only [constMember]
     rw [partialW_full _ _ _ _ rs hrs, wEvalOf_eq_mle claims η α _ (by
       intro cl hc; rw [List.length_map, hrs]; exact hcl cl hc)]
@@ -241,7 +242,7 @@ theorem constTable_holds (g : GF2_64) (z : List E) (hz : 6 ≤ z.length) :
 /-! ## D. Completeness: an honest member's prover passes the checks before the query phase -/
 
 theorem affRun_honest (p : BinPcsShape) (claims : List (Claim E)) (finalEval : List E → List E → E)
-    (wEval : E → E → List E → E) (m : (BinPcsMember bin320)) (hm : m.Honest p claims finalEval wEval) (η α : E) :
+    (wEval : E → E → List E → E) (m : (BinPcsMember bin320)) (hm : m.Honest p claims none finalEval wEval) (η α : E) :
     ∀ (rs pref : List (E × E)), pref.length + rs.length = p.wordVars →
       affRun (fun pref => (m.Q η α pref, m.E η α pref)) p.totalFolds pref (m.Tsum η α pref) rs =
         some (m.Tsum η α (pref ++ rs))
@@ -307,12 +308,12 @@ does, on the member's own folded final polynomial. -/
 theorem binPcsVerifyAt_complete (p : BinPcsShape) (claims : List (Claim E))
     (hcl : ∀ cl ∈ claims, cl.1.length = 6 + p.wordVars)
     (finalEval : List E → List E → E) (wEval : E → E → List E → E)
-    (m : (BinPcsMember bin320)) (hm : m.Honest p claims finalEval wEval)
+    (m : (BinPcsMember bin320)) (hm : m.Honest p claims none finalEval wEval)
     (hlen : ∀ rFold, (m.trueFinal rFold).length = 2 ^ p.finalVars + 1)
     (htrue : ∀ cl ∈ claims, cl.Holds (committedBitTable m.wTable))
     (baseFoldAccepts : E → E → List (E × E) → List E → List Nat → Bool)
     (η α : E) (rs : List (E × E)) (qIdx : List Nat) (hrs : rs.length = p.wordVars) :
-    binPcsVerifyAt bin320 p claims (fun i u => trueLane m.wTable ((claims.getD i ([], zero)).1.drop 6) u)
+    binPcsVerifyAt bin320 p claims none (fun i u => trueLane m.wTable ((claims.getD i ([], zero)).1.drop 6) u)
       (fun η α pref => (m.Q η α pref, m.E η α pref)) (fun _ _ rFold => m.trueFinal rFold)
       finalEval wEval baseFoldAccepts η α rs qIdx =
     baseFoldAccepts η α (rs.take p.totalFolds) (m.trueFinal (rs.take p.totalFolds)) qIdx := by
@@ -331,9 +332,10 @@ theorem binPcsVerifyAt_complete (p : BinPcsShape) (claims : List (Claim E))
   have hend : m.Tsum η α rs = mul (finalEval (m.trueFinal (rs.take p.totalFolds))
       ((rs.map Prod.fst).drop p.totalFolds)) (wEval η α (rs.map Prod.fst)) := by
     rw [hm.2.1 η α rs hrs, hm.2.2.2.2.2.2 rs hrs]
+  have hT0 := hm.1 η α
   unfold binPcsVerifyAt
-  dsimp only
-  rw [honest_sigma p.wordVars claims hcl m.wTable η α, ← hm.1 η α, hrun, hend, hcols]
+  dsimp only [Option.map, withWord] at hT0 ⊢
+  rw [honest_sigma p.wordVars claims hcl m.wTable η α, ← hT0, hrun, hend, hcols]
   simp [hlen]
 
 /-- The constant table's honest prover passes every check before the query phase, with the
@@ -344,7 +346,7 @@ theorem const_complete (p : BinPcsShape) (hfv : p.finalVars ≤ p.wordVars) (cla
     (baseFoldAccepts : E → E → List (E × E) → List E → List Nat → Bool)
     (η α : E) (rs : List (E × E)) (qIdx : List Nat) (hrs : rs.length = p.wordVars) :
     let m := constMember p.wordVars p.finalVars claims g
-    binPcsVerifyAt bin320 p claims (fun i u => trueLane m.wTable ((claims.getD i ([], zero)).1.drop 6) u)
+    binPcsVerifyAt bin320 p claims none (fun i u => trueLane m.wTable ((claims.getD i ([], zero)).1.drop 6) u)
       (fun η α pref => (m.Q η α pref, m.E η α pref)) (fun _ _ rFold => m.trueFinal rFold)
       (finalEvalOf p.finalVars) (wEvalOf claims) baseFoldAccepts η α rs qIdx =
     baseFoldAccepts η α (rs.take p.totalFolds) (m.trueFinal (rs.take p.totalFolds)) qIdx :=
@@ -418,7 +420,7 @@ theorem verify_opening_sound_const (ms : MerkleSuite) (r : Row) (hr : r ∈ ship
     let AllCoinsPow := coinPairs (List.range (N * 2 ^ r.powBits)) AllCoins
     let accPow := AllCoinsPow.filter fun c =>
       (c.1 % 2 ^ r.powBits == 0) &&
-      binPcsVerifyAt bin320 p claims (laneEvalsOf pf) (ringPOf r claims pf) (finalOf pf)
+      binPcsVerifyAt bin320 p claims none (laneEvalsOf pf) (ringPOf r claims none pf) (finalOf pf)
         (finalEvalOf r.finalVars) (wEvalOf claims) (baseFoldOf ms r root pf)
         c.2.1.1 c.2.1.2 c.2.2.1 c.2.2.2
     Dsig.ConcreteSecurity.Frac.ofDiv accPow.length AllCoinsPow.length ≤

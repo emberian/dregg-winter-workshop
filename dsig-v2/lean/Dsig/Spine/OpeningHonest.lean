@@ -304,7 +304,7 @@ theorem wAt_snoc (wv : Nat) (claims : List (Claim E)) (η α : E) (pref : List (
 theorem honestMember_honest (p : BinPcsShape) (hfv : p.finalVars ≤ p.wordVars)
     (claims : List (Claim E)) (hcl : ∀ cl ∈ claims, cl.1.length = 6 + p.wordVars)
     (ty : Nat → (Nat → E) → Nat → E) (tyH : Nat → (Nat → E) → E) (w : Nat → GF2_64) :
-    (honestMember ty tyH p.wordVars p.totalFolds p.finalVars claims w).Honest p claims
+    (honestMember ty tyH p.wordVars p.totalFolds p.finalVars claims w).Honest p claims none
       (finalEvalOf p.finalVars) (wEvalOf claims) := by
   have htf : p.totalFolds + p.finalVars = p.wordVars := by unfold BinPcsShape.totalFolds; omega
   let wv := p.wordVars
@@ -434,7 +434,7 @@ def deployedFold (r : Row) (w : Nat → GF2_64) (rFold : List (E × E)) : List E
 def HonestMembers (r : Row) (mem : (Nat → GF2_64) → List (Claim E) → (BinPcsMember bin320))
     (fold : (Nat → GF2_64) → List (E × E) → List E) : Prop :=
   ∀ w claims, (∀ cl ∈ claims, cl.1.length = 6 + r.shape.wordVars) →
-    (mem w claims).Honest r.shape claims (finalEvalOf r.finalVars) (wEvalOf claims) ∧
+    (mem w claims).Honest r.shape claims none (finalEvalOf r.finalVars) (wEvalOf claims) ∧
     (mem w claims).wTable = w ∧ (mem w claims).trueFinal = fold w
 
 /-- **The deployed members are honest**, at every row whose final polynomial has at most as many
