@@ -216,6 +216,68 @@ theorem settle_finished_noSD {child : Frame} (hk : child.message.kind = .call) (
 
 /-! ## Along a linked run -/
 
+/-- **One call node of `Tree.noSD_runWith`**, for a call of any input, its outcome `o` on the caller's
+bare state, and the condition `cond` its resumed state is checked against. -/
+theorem noSD_call {subOk : Frame → Prop} {sub : Frame → Option (Except Fault Frame.Result)} {wd : Words}
+    {env : Env} (hp : Priced env.ctx.block.rules)
+    (hsub : ∀ (child : Frame) (r : Frame.Result), child.message.kind = .call →
+      child.message.context.block = env.ctx.block → subOk child → sub child = some (.ok r) →
+      NoSD child.checkpoint.substate → ∀ u, resSub r = some u → NoSD u)
+    {k : Tree} {i : Nat} {to : Address} {e b : Frame.State} {o : MessageOp.Outcome} {cond : Frame.State → Prop}
+    [DecidablePred cond]
+    (ih : ∀ e, k.Linked subOk sub wd env e → NoSD e.substate →
+      ∀ out s, k.runWith sub env e = .finished out s → NoSD s.substate)
+    (hl : match (generalizing := false) o with
+      | .done (.error _) => True
+      | .done (.ok s) => cond s ∧ k.Linked subOk sub wd env (strip s)
+      | .spawn child p => subOk child ∧ XferOk child.message (wd.caller i) (wd.callee i) ∧
+          ∀ x, sub child = some x → (∃ r, x = .ok r) ∧
+            ∀ s, resumeCaller env.ctx.block.rules child p x = .ok s → cond s ∧ k.Linked subOk sub wd env (strip s))
+    (he : NoSD e.substate) (hcs : CallSubPost (callSub env.ctx.block.rules e.world.state to e.substate) o)
+    (hpost : CallPost b o) (hctx : ∀ child p, o = .spawn child p → child.message.context.block = env.ctx.block) :
+    ∀ out s, (match (generalizing := false) o with
+      | .done (.error (_, s)) => Res.halted (HaltView.of s)
+      | .done (.ok s) => if cond s then k.runWith sub env (strip s) else .off
+      | .spawn child p =>
+        match sub child with
+        | none => .off
+        | some x =>
+          match resumeCaller env.ctx.block.rules child p x with
+          | .error out => Res.of out
+          | .ok s => if cond s then k.runWith sub env (strip s) else .off) = .finished out s →
+      NoSD s.substate := by
+  have hsg := hp.stateGas
+  have hu : NoSD (callSub env.ctx.block.rules e.world.state to e.substate) :=
+    noSD_of_eq (callSub_selfDestructs _ _ _ _) he
+  intro out s h
+  rcases o with (⟨_, s0⟩ | s0) | ⟨child, p⟩ <;> dsimp only [CallSubPost, CallPost] at hl hcs hpost h
+  · cases h
+  · obtain ⟨hloc, hk⟩ := hl
+    rw [if_pos hloc] at h
+    exact ih _ hk (by show NoSD s0.substate; rw [hcs]; exact hu) out s h
+  · obtain ⟨hsubOk, _, hres⟩ := hl
+    obtain ⟨_, hkind⟩ := hpost
+    cases hx : sub child with
+    | none => rw [hx] at h; cases h
+    | some x =>
+      rw [hx] at h
+      obtain ⟨⟨r, rfl⟩, hafter⟩ := hres _ hx
+      dsimp only at h
+      cases hrc : resumeCaller env.ctx.block.rules child p (.ok r) with
+      | error o =>
+        obtain ⟨reason, st, rfl⟩ := resumeCaller_halted hsg hrc
+        rw [hrc] at h
+        simp [Res.of] at h
+      | ok s' =>
+        rw [hrc] at h
+        dsimp only at h
+        obtain ⟨hloc, hk⟩ := hafter s' hrc
+        rw [if_pos hloc] at h
+        have hcp : NoSD child.checkpoint.substate := by rw [hcs]; exact hu
+        have hns : NoSD s'.substate :=
+          resumeCaller_noSD hsg hrc hcp (hsub child r hkind (hctx child p rfl) hsubOk hx hcp)
+        exact ih _ hk hns out s h
+
 /-- **A linked run schedules no self-destruct.** Under rules with EIP-2929 access and one gas
 dimension: along the linked run of `t` from `e` (no creation, no `SELFDESTRUCT`), if `e` schedules
 nothing and every linked call child whose checkpoint schedules nothing is settled by `sub` to a
@@ -313,59 +375,29 @@ theorem Tree.noSD_runWith {subOk : Frame → Prop} {sub : Frame → Option (Exce
     intro e hmt hl he out s h
     simp only [Tree.metered, Bool.and_eq_true, beq_iff_eq] at hmt
     obtain ⟨hlen, hmt⟩ := hmt
-    obtain ⟨_, hl⟩ := hl
-    have hcs : CallSubPost (callSub env.ctx.block.rules e.world.state
-        ((args.map (fun x : Expr => x.eval env)).getD 1 0).toAddress e.substate)
-        (MessageOp.step env.ctx (bareCall e (args.map (·.eval env)) (msize.eval env)
-          (callArg op (args.map (·.eval env)) 0) (input.bytes env)) op) :=
-      step_callSub hp (n := args.length) hlen _ (by simp [bareCall, Frame.State.withMachine])
-    have hu : NoSD (callSub env.ctx.block.rules e.world.state
-        ((args.map (fun x : Expr => x.eval env)).getD 1 0).toAddress e.substate) :=
-      noSD_of_eq (callSub_selfDestructs _ _ _ _) he
-    have hpost := step_callPost hsg hlen
-      (bareCall e (args.map (·.eval env)) (msize.eval env) (callArg op (args.map (·.eval env)) 0) (input.bytes env))
-    have hctx := @MessageOp.step_spawn_context env.ctx
-      (bareCall e (args.map (·.eval env)) (msize.eval env) (callArg op (args.map (·.eval env)) 0) (input.bytes env)) op
+    obtain ⟨⟨m, hm⟩, hl⟩ := hl
     simp only [Tree.runWith] at h
-    generalize MessageOp.step env.ctx (bareCall e (args.map (·.eval env)) (msize.eval env)
-      (callArg op (args.map (·.eval env)) 0) (input.bytes env)) op = o at hl hcs hpost hctx h
-    rcases o with (⟨_, s0⟩ | s0) | ⟨child, p⟩ <;> dsimp only [CallSubPost, CallPost] at hl hcs hpost h
-    · cases h
-    · obtain ⟨hloc, hk⟩ := hl
-      rw [if_pos hloc] at h
-      exact ih _ hmt hk (by show NoSD s0.substate; rw [hcs]; exact hu) out s h
-    · obtain ⟨hsubOk, _, hres⟩ := hl
-      obtain ⟨hcw, hkind⟩ := hpost
-      cases hx : sub child with
-      | none => rw [hx] at h; cases h
-      | some x =>
-        rw [hx] at h
-        obtain ⟨⟨r, rfl⟩, hafter⟩ := hres _ hx
-        dsimp only at h
-        cases hrc : resumeCaller env.ctx.block.rules child p (.ok r) with
-        | error o =>
-          obtain ⟨reason, st, rfl⟩ := resumeCaller_halted hsg hrc
-          rw [hrc] at h
-          simp [Res.of] at h
-        | ok s' =>
-          rw [hrc] at h
-          dsimp only at h
-          obtain ⟨hloc, hk⟩ := hafter s' hrc
-          rw [if_pos hloc] at h
-          have hcp : NoSD child.checkpoint.substate := by rw [hcs]; exact hu
-          have hns : NoSD s'.substate :=
-            resumeCaller_noSD hsg hrc hcp (hsub child r hkind (hctx rfl).1 hsubOk hx hcp)
-          exact ih _ hmt hk hns out s h
+    exact noSD_call hp hsub (fun e => ih e hmt) hl he
+      (step_callSub hp (n := args.length) hlen _ (by simp [bareCall, Frame.State.withMachine]))
+      (step_callPost hsg hm _) (fun _ _ h => (MessageOp.step_spawn_context h).1) out s h
+  | callR op args msize hm' i k ih =>
+    intro e hmt hl he out s h
+    simp only [Tree.metered, Bool.and_eq_true, beq_iff_eq] at hmt
+    obtain ⟨hlen, hmt⟩ := hmt
+    obtain ⟨⟨m, hm⟩, hl⟩ := hl
+    simp only [Tree.runWith] at h
+    exact noSD_call hp hsub (fun e => ih e hmt) hl he
+      (step_callSub hp (n := args.length) hlen _ (by simp [bareCall, Frame.State.withMachine]))
+      (step_callPost hsg hm _) (fun _ _ h => (MessageOp.step_spawn_context h).1) out s h
   | ret _ _ => intro e _ _ he out s h; simp only [Tree.runWith] at h; cases h; exact he
   | stop => intro e _ _ he out s h; simp only [Tree.runWith] at h; cases h; exact he
+  | retR _ _ _ => intro e _ _ he out s h; simp only [Tree.runWith] at h; cases h; exact he
   | revert _ _ => intro e _ _ _ out s h; simp only [Tree.runWith] at h; cases h
+  | revertR _ _ _ => intro e _ _ _ out s h; simp only [Tree.runWith] at h; cases h
   | invalid => intro e _ _ _ out s h; simp only [Tree.runWith] at h; cases h
   | selfdestruct _ _ => intro e _ hl; exact hl.elim
-  | callR _ _ _ _ _ _ _ => intro e _ hl; exact hl.elim
-  | retR _ _ _ => intro e _ hl; exact hl.elim
-  | revertR _ _ _ => intro e _ hl; exact hl.elim
 
-#assert_std_axioms Tree.noSD_runWith
+#assert_std_axioms noSD_call Tree.noSD_runWith
 
 /-! ## A call tree -/
 

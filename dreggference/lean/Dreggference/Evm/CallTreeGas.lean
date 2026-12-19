@@ -257,6 +257,207 @@ theorem resWarm_keep {cp : Substate} {r : Frame.Result} {wc : Key → Bool}
     have : resSub r = none := by cases r <;> first | rfl | cases hf
     simp only [resWarm, this, Bool.not_true, Bool.false_eq_true, ite_false]
 
+/-- **One call node of `Tree.acc_gas`**, for a call of any input (`call`'s literal data, `callR`'s
+memory range), its outcome `o` on the bare state `b` (the caller's world), the meter's gauge after it
+`cm`, and the condition `cond` the state the caller resumes with is checked against (the status word
+and return data). -/
+theorem acc_gas_call (hc : ¬ Collision) {subOk : Frame → Prop} {sub : Frame → Option (Except Fault Frame.Result)}
+    {subAcc : Frame → List Acc} {cend : Frame → Nat × Int} {wd : Words} {env : Env} {orig : U256 → U256}
+    (hp : Priced env.ctx.block.rules) (hch : ChildOkW subOk sub subAcc cend env.ctx.block)
+    {op : MessageOp} {vs : List U256} {i : Nat} {k : Tree} {G : Gauge} {cm : Option Gauge} {e b : Frame.State}
+    {g : Key → Val} {w' : Key → Bool} {o : MessageOp.Outcome} {cond : Frame.State → Prop} [DecidablePred cond]
+    (ih : ∀ (G : Gauge) (e : Frame.State) (g : Key → Val) (w' : Key → Bool),
+      k.Linked subOk sub wd env e → Acc.steps (view e.world.state) (k.acc subAcc sub wd env orig G e) = some g →
+      Acc.wsteps (warmOf e.substate) (k.acc subAcc sub wd env orig G e) = some w' →
+      k.GasRest sub env orig cend G e →
+      k.GasMatch sub env orig cend G e ∧ k.Observed sub env e ∧ k.ChildEnds sub env cend e ∧
+        k.runWith sub env e ≠ .fault ∧
+        ∀ out s, k.runWith sub env e = .finished out s → view s.world.state = g ∧ warmOf s.substate = w')
+    (hl : match (generalizing := false) o with
+      | .done (.error _) => True
+      | .done (.ok s) => cond s ∧ k.Linked subOk sub wd env (strip s)
+      | .spawn child p => subOk child ∧ XferOk child.message (wd.caller i) (wd.callee i) ∧
+          ∀ x, sub child = some x → (∃ r, x = .ok r) ∧
+            ∀ s, resumeCaller env.ctx.block.rules child p x = .ok s → cond s ∧ k.Linked subOk sub wd env (strip s))
+    (hs : Acc.steps (view e.world.state) (callTouch env vs i e.world.state ++
+      (selfRd (view e.world.state) (callKeys env.ctx.block.rules env.ctx op vs e.world.state) ++
+      match (generalizing := false) o with
+      | .done (.error _) => []
+      | .done (.ok s) => k.acc subAcc sub wd env orig (cm.getD G) (strip s)
+      | .spawn child p =>
+        .frame (xferAcc child.message (wd.caller i) (wd.callee i) ++ subAcc child) (keepOf (sub child)) ::
+          match sub child with
+          | none => []
+          | some x =>
+            match resumeCaller env.ctx.block.rules child p x with
+            | .error _ => []
+            | .ok s => k.acc subAcc sub wd env orig (cm.getD G) (strip s))) = some g)
+    (hw : Acc.wsteps (warmOf e.substate) (callTouch env vs i e.world.state ++
+      (selfRd (view e.world.state) (callKeys env.ctx.block.rules env.ctx op vs e.world.state) ++
+      match (generalizing := false) o with
+      | .done (.error _) => []
+      | .done (.ok s) => k.acc subAcc sub wd env orig (cm.getD G) (strip s)
+      | .spawn child p =>
+        .frame (xferAcc child.message (wd.caller i) (wd.callee i) ++ subAcc child) (keepOf (sub child)) ::
+          match sub child with
+          | none => []
+          | some x =>
+            match resumeCaller env.ctx.block.rules child p x with
+            | .error _ => []
+            | .ok s => k.acc subAcc sub wd env orig (cm.getD G) (strip s))) = some w')
+    (hrest : Tree.GasRest.CallRest env vs i e)
+    (hr : CallMatch sub env cend i (fun s => k.GasRest sub env orig cend (cm.getD G) s) o)
+    (hpost : CallPost b o) (hb : b.world = e.world)
+    (hsubp : CallSubPost (callSub env.ctx.block.rules e.world.state (vs.getD 1 0).toAddress e.substate) o)
+    (hctx : ∀ child p, o = .spawn child p → child.message.context.block = env.ctx.block) :
+    (CallWords env vs i e ∧
+      CallMatch sub env cend i (fun s => ∀ G', cm = some G' → k.GasMatch sub env orig cend G' s) o) ∧
+    (match (generalizing := false) o with
+      | .done (.error _) => True
+      | .done (.ok s) => cond s ∧ k.Observed sub env (strip s)
+      | .spawn child p => ∃ x, sub child = some x ∧
+          ∀ s, resumeCaller env.ctx.block.rules child p x = .ok s → cond s ∧ k.Observed sub env (strip s)) ∧
+    CallEnds sub env.ctx.block.rules cend (k.ChildEnds sub env cend) o ∧
+    (match (generalizing := false) o with
+      | .done (.error (_, s)) => Res.halted (HaltView.of s)
+      | .done (.ok s) => if cond s then k.runWith sub env (strip s) else .off
+      | .spawn child p =>
+        match sub child with
+        | none => .off
+        | some x =>
+          match resumeCaller env.ctx.block.rules child p x with
+          | .error out => Res.of out
+          | .ok s => if cond s then k.runWith sub env (strip s) else .off) ≠ .fault ∧
+    ∀ out s, (match (generalizing := false) o with
+      | .done (.error (_, s)) => Res.halted (HaltView.of s)
+      | .done (.ok s) => if cond s then k.runWith sub env (strip s) else .off
+      | .spawn child p =>
+        match sub child with
+        | none => .off
+        | some x =>
+          match resumeCaller env.ctx.block.rules child p x with
+          | .error out => Res.of out
+          | .ok s => if cond s then k.runWith sub env (strip s) else .off) = .finished out s →
+      view s.world.state = g ∧ warmOf s.substate = w' := by
+  have hsg := hp.stateGas
+  obtain ⟨hemp, hdel⟩ := hrest
+  rw [steps_callTouch, steps_selfRd] at hs
+  obtain ⟨hwt, hwd, hw⟩ := wsteps_callTouch hdel hw
+  rw [wsteps_selfRd] at hw
+  have hcw : CallWords env vs i e := by
+    refine ⟨?_, ?_, hemp⟩
+    · rw [warmOf_acct] at hwt; rw [decide_not, hwt, Bool.not_not]
+    · cases hdc : env.gas.dcold i with
+      | none =>
+        rw [hdc] at hdel
+        unfold delegateOf at hdel
+        split at hdel
+        · rename_i hde
+          simp only [hde, ite_true]
+          simp only [Option.isSome_none] at hdel ⊢
+          cases hg : getDelegatedCodeAddress (e.world.state.get (vs.getD 1 0).toAddress).code with
+          | none => rfl
+          | some _ => rw [hg] at hdel; simp at hdel
+        · rename_i hde; simp only [hde, Bool.false_eq_true, ite_false]
+      | some c =>
+        rw [hdc] at hdel
+        cases hdl : delegateOf env.ctx.block.rules e.world.state (vs.getD 1 0).toAddress with
+        | none => rw [hdl] at hdel; cases hdel
+        | some d =>
+          have hwd' := hwd c d hdc hdl
+          unfold delegateOf at hdl
+          split at hdl
+          · rename_i hde
+            simp only [hde, ite_true, hdl, Option.map_some, Option.some.injEq]
+            rw [← warmOf_addAccessedAddress, warmOf_acct] at hwd'
+            simp only [Substate.addAccessedAddress] at hwd'
+            cases c
+            · simp at hwd' ⊢
+              first
+                | exact fun h => hwd'.resolve_left h
+                | exact hwd'
+                | exact fun h => hwd'.resolve_left (fun h' => h h'.symm)
+            · simpa using hwd'
+          · cases hdl
+  have hwcs := hw
+  rw [← warmOf_callSub] at hwcs
+  rcases o with (⟨_, s⟩ | s) | ⟨child, p⟩ <;> dsimp only [CallEnds, CallMatch, CallSubPost, CallPost] at hl hs hwcs hpost hsubp hr ⊢
+  · refine ⟨⟨hcw, trivial⟩, trivial, trivial, ?_, ?_⟩
+    · intro h; cases h
+    · intro _ _ h; cases h
+  · obtain ⟨hloc, hk⟩ := hl
+    obtain ⟨hf1, hf2, hr⟩ := hr
+    have hws : (strip s).world.state = e.world.state := congrArg World.state (hpost.trans hb)
+    rw [← hws] at hs
+    have hwu : (strip s).substate = callSub env.ctx.block.rules e.world.state (vs.getD 1 0).toAddress e.substate := hsubp
+    rw [← hwu] at hwcs
+    obtain ⟨hm, ho, hce, hf, hv⟩ := ih _ _ g w' hk hs hwcs hr
+    refine ⟨⟨hcw, hf1, hf2, fun G' hG => by rw [hG] at hm; exact hm⟩, ⟨hloc, ho⟩, hce, ?_, ?_⟩ <;>
+      simp only [if_pos hloc]
+    · exact hf
+    · exact hv
+  · obtain ⟨hcw', hkind⟩ := hpost
+    obtain ⟨hsubOk, hxok, hres⟩ := hl
+    obtain ⟨hf1, hcg, hcr, hr⟩ := hr
+    obtain ⟨g1, hs1, hs2⟩ := steps_frame hs
+    obtain ⟨wc, hw1, hw2⟩ := wsteps_frame hwcs
+    have hcwst : child.checkpoint.world.state = e.world.state := congrArg World.state (hcw'.trans hb)
+    rw [← hcwst] at hs1
+    have hw1m := hw1
+    rw [wsteps_xferAcc] at hw1m
+    rw [← hsubp] at hw1
+    obtain ⟨x, hx, hgx, hwld⟩ := hch child (wd.caller i) (wd.callee i) g1 wc hkind (hctx child p rfl) hsubOk hxok hs1 hw1
+    obtain ⟨⟨r, rfl⟩, hafter⟩ := hres _ hx
+    obtain ⟨hgl, hrf⟩ := hgx r rfl
+    rw [hx] at hs2 hw2
+    simp only [keepOf] at hs2 hw2
+    cases hrc : resumeCaller env.ctx.block.rules child p (.ok r) with
+    | error out =>
+      obtain ⟨reason, st, rfl⟩ := resumeCaller_halted hsg hrc
+      refine ⟨⟨hcw, hf1, hcg, hcr, fun x' hx' s h => ?_⟩, ⟨.ok r, hx, fun s h => (by rw [hrc] at h; cases h)⟩,
+        fun x' hx' => (by
+          rw [hx] at hx'; cases hx'
+          exact ⟨⟨r, rfl, hgl, hrf⟩, fun s h => (by rw [hrc] at h; cases h)⟩), ?_, ?_⟩
+      · rw [hx] at hx'; cases hx'; rw [hrc] at h; cases h
+      all_goals simp only [hx, hrc, Res.of]
+      · intro h; cases h
+      · intro _ _ h; cases h
+    | ok s' =>
+      rw [hrc] at hs2 hw2
+      obtain ⟨hloc, hk⟩ := hafter s' hrc
+      have hws := resumeCaller_world hsg hrc
+      have hww := resumeCaller_warm hsg hrc
+      have hview : Acc.steps (view (strip s').world.state) (k.acc subAcc sub wd env orig (cm.getD G) (strip s')) =
+          some g := by
+        cases hfl : r.failed with
+        | false =>
+          obtain ⟨⟨wr, hwr1, hwr2⟩, _⟩ := hwld r rfl hfl
+          simp only [hfl, Bool.not_false, ite_true] at hs2
+          show Acc.steps (view s'.world.state) _ = some g
+          rw [hws, hwr1, Option.getD_some, hwr2]
+          simpa using hs2
+        | true =>
+          simp only [hfl, Bool.not_true, Bool.false_eq_true, ite_false] at hs2
+          show Acc.steps (view s'.world.state) _ = some g
+          rw [hws, resWorld_failed hfl, Option.getD_none, hcwst]
+          simpa using hs2
+      have hwarm : Acc.wsteps (warmOf (strip s').substate) (k.acc subAcc sub wd env orig (cm.getD G) (strip s')) =
+          some w' := by
+        show Acc.wsteps (warmOf s'.substate) _ = some w'
+        rw [hww, resWarm_keep (by rw [hsubp]; exact Acc.wsteps_mono _ _ _ hw1m) (fun hf => (hwld r rfl hf).2), hsubp]
+        exact hw2
+      obtain ⟨hm, ho, hce, hf, hv⟩ := ih _ _ g w' hk hview hwarm (hr _ hx s' hrc)
+      refine ⟨⟨hcw, hf1, hcg, hcr, fun x' hx' s h => ?_⟩,
+        ⟨.ok r, hx, fun s h => (by rw [hrc] at h; cases h; exact ⟨hloc, ho⟩)⟩,
+        fun x' hx' => (by
+          rw [hx] at hx'; cases hx'
+          exact ⟨⟨r, rfl, hgl, hrf⟩, fun s h => (by rw [hrc] at h; cases h; exact hce)⟩), ?_, ?_⟩
+      · rw [hx] at hx'; cases hx'; rw [hrc] at h; cases h
+        intro G' hG; rw [hG] at hm; exact hm
+      all_goals simp only [hx, hrc, if_pos hloc]
+      · exact hf
+      · exact hv
+
 /-- **A frame's accesses replaying on the view and on the warm view settle its gas words, its
 observations, its children's endings and its world.** Unless Keccak-256 has a collision, under rules
 with EIP-2929 access and one gas dimension: along the linked run of a metered tree `t` from `e`, with
@@ -530,139 +731,23 @@ theorem Tree.acc_gas (hc : ¬ Collision) {subOk : Frame → Prop} {sub : Frame �
     simp only [Tree.metered, Bool.and_eq_true, beq_iff_eq] at hmt
     obtain ⟨hlen, hmt⟩ := hmt
     obtain ⟨⟨m, hm⟩, hl⟩ := hl
-    obtain ⟨⟨hemp, hdel⟩, hr⟩ := hr
-    have hpost := step_callPost hsg hm
-      (bareCall e (args.map (·.eval env)) (msize.eval env) (callArg op (args.map (·.eval env)) 0) (input.bytes env))
-    have hsub : CallSubPost (callSub env.ctx.block.rules e.world.state
-        ((args.map (fun x : Expr => x.eval env)).getD 1 0).toAddress e.substate)
-        (MessageOp.step env.ctx (bareCall e (args.map (·.eval env)) (msize.eval env)
-          (callArg op (args.map (·.eval env)) 0) (input.bytes env)) op) :=
-      step_callSub hp (n := args.length) hlen _ (by simp [bareCall, Frame.State.withMachine])
+    obtain ⟨hrest, hr⟩ := hr
     simp only [Tree.acc, hm, List.append_assoc] at hs hw
-    rw [steps_callTouch, steps_selfRd] at hs
-    obtain ⟨hwt, hwd, hw⟩ := wsteps_callTouch hdel hw
-    rw [wsteps_selfRd] at hw
-    have hcw : CallWords env (args.map (fun x : Expr => x.eval env)) i e := by
-      refine ⟨?_, ?_, hemp⟩
-      · rw [warmOf_acct] at hwt; rw [decide_not, hwt, Bool.not_not]
-      · cases hdc : env.gas.dcold i with
-        | none =>
-          rw [hdc] at hdel
-          unfold delegateOf at hdel
-          split at hdel
-          · rename_i hde
-            simp only [hde, ite_true]
-            simp only [Option.isSome_none] at hdel ⊢
-            cases hg : getDelegatedCodeAddress (e.world.state.get ((args.map (fun x : Expr => x.eval env)).getD 1 0).toAddress).code with
-            | none => rfl
-            | some _ => rw [hg] at hdel; simp at hdel
-          · rename_i hde; simp only [hde, Bool.false_eq_true, ite_false]
-        | some c =>
-          rw [hdc] at hdel
-          cases hdl : delegateOf env.ctx.block.rules e.world.state ((args.map (fun x : Expr => x.eval env)).getD 1 0).toAddress with
-          | none => rw [hdl] at hdel; cases hdel
-          | some d =>
-            have hwd' := hwd c d hdc hdl
-            unfold delegateOf at hdl
-            split at hdl
-            · rename_i hde
-              simp only [hde, ite_true, hdl, Option.map_some, Option.some.injEq]
-              rw [← warmOf_addAccessedAddress, warmOf_acct] at hwd'
-              simp only [Substate.addAccessedAddress] at hwd'
-              cases c
-              · simp at hwd' ⊢
-                first
-                  | exact fun h => hwd'.resolve_left h
-                  | exact hwd'
-                  | exact fun h => hwd'.resolve_left (fun h' => h h'.symm)
-              · simpa using hwd'
-            · cases hdl
-    have hwcs := hw
-    rw [← warmOf_callSub] at hwcs
     simp only [Tree.GasMatch, Tree.Observed, Tree.ChildEnds, Tree.runWith]
-    have hctx := @MessageOp.step_spawn_context env.ctx
-      (bareCall e (args.map (·.eval env)) (msize.eval env) (callArg op (args.map (·.eval env)) 0) (input.bytes env)) op
-    generalize MessageOp.step env.ctx (bareCall e (args.map (·.eval env)) (msize.eval env)
-      (callArg op (args.map (·.eval env)) 0) (input.bytes env)) op = o at hl hs hwcs hpost hsub hctx hr ⊢
-    rcases o with (⟨_, s⟩ | s) | ⟨child, p⟩ <;> dsimp only [CallEnds, CallMatch, CallSubPost] at hl hs hwcs hpost hsub hr ⊢
-    · refine ⟨⟨hcw, trivial⟩, trivial, trivial, ?_, ?_⟩
-      · intro h; cases h
-      · intro _ _ h; cases h
-    · obtain ⟨hloc, hk⟩ := hl
-      obtain ⟨hf1, hf2, hr⟩ := hr
-      have hws : (strip s).world.state = e.world.state := congrArg World.state hpost
-      rw [← hws] at hs
-      have hwu : (strip s).substate = callSub env.ctx.block.rules e.world.state
-          ((args.map (fun x : Expr => x.eval env)).getD 1 0).toAddress e.substate := hsub
-      rw [← hwu] at hwcs
-      obtain ⟨hm, ho, hce, hf, hv⟩ := ih _ _ g w' hmt hk hs hwcs hr
-      refine ⟨⟨hcw, hf1, hf2, fun G' hG => by rw [hG] at hm; exact hm⟩, ⟨hloc, ho⟩, hce, ?_, ?_⟩ <;>
-        simp only [if_pos hloc]
-      · exact hf
-      · exact hv
-    · obtain ⟨hcw', hkind⟩ := hpost
-      obtain ⟨hsubOk, hxok, hres⟩ := hl
-      obtain ⟨hf1, hcg, hcr, hr⟩ := hr
-      obtain ⟨g1, hs1, hs2⟩ := steps_frame hs
-      obtain ⟨wc, hw1, hw2⟩ := wsteps_frame hwcs
-      have hcwst : child.checkpoint.world.state = e.world.state := congrArg World.state hcw'
-      rw [← hcwst] at hs1
-      have hw1m := hw1
-      rw [wsteps_xferAcc] at hw1m
-      rw [← hsub] at hw1
-      obtain ⟨x, hx, hgx, hwld⟩ := hch child (wd.caller i) (wd.callee i) g1 wc hkind (hctx rfl).1 hsubOk hxok hs1 hw1
-      obtain ⟨⟨r, rfl⟩, hafter⟩ := hres _ hx
-      obtain ⟨hgl, hrf⟩ := hgx r rfl
-      rw [hx] at hs2 hw2
-      simp only [keepOf] at hs2 hw2
-      cases hrc : resumeCaller env.ctx.block.rules child p (.ok r) with
-      | error out =>
-        obtain ⟨reason, st, rfl⟩ := resumeCaller_halted hsg hrc
-        refine ⟨⟨hcw, hf1, hcg, hcr, fun x' hx' s h => ?_⟩, ⟨.ok r, hx, fun s h => (by rw [hrc] at h; cases h)⟩,
-          fun x' hx' => (by
-            rw [hx] at hx'; cases hx'
-            exact ⟨⟨r, rfl, hgl, hrf⟩, fun s h => (by rw [hrc] at h; cases h)⟩), ?_, ?_⟩
-        · rw [hx] at hx'; cases hx'; rw [hrc] at h; cases h
-        all_goals simp only [hx, hrc, Res.of]
-        · intro h; cases h
-        · intro _ _ h; cases h
-      | ok s' =>
-        rw [hrc] at hs2 hw2
-        obtain ⟨hloc, hk⟩ := hafter s' hrc
-        have hws := resumeCaller_world hsg hrc
-        have hww := resumeCaller_warm hsg hrc
-        have hview : Acc.steps (view (strip s').world.state) (k.acc subAcc sub wd env orig
-            ((callMeter env.ctx.block.rules env op (args.map (·.eval env)) (msize.eval env) i G).getD G) (strip s')) =
-            some g := by
-          cases hfl : r.failed with
-          | false =>
-            obtain ⟨⟨wr, hwr1, hwr2⟩, _⟩ := hwld r rfl hfl
-            simp only [hfl, Bool.not_false, ite_true] at hs2
-            show Acc.steps (view s'.world.state) _ = some g
-            rw [hws, hwr1, Option.getD_some, hwr2]
-            simpa using hs2
-          | true =>
-            simp only [hfl, Bool.not_true, Bool.false_eq_true, ite_false] at hs2
-            show Acc.steps (view s'.world.state) _ = some g
-            rw [hws, resWorld_failed hfl, Option.getD_none, hcwst]
-            simpa using hs2
-        have hwarm : Acc.wsteps (warmOf (strip s').substate) (k.acc subAcc sub wd env orig
-            ((callMeter env.ctx.block.rules env op (args.map (·.eval env)) (msize.eval env) i G).getD G) (strip s')) =
-            some w' := by
-          show Acc.wsteps (warmOf s'.substate) _ = some w'
-          rw [hww, resWarm_keep (by rw [hsub]; exact Acc.wsteps_mono _ _ _ hw1m) (fun hf => (hwld r rfl hf).2), hsub]
-          exact hw2
-        obtain ⟨hm, ho, hce, hf, hv⟩ := ih _ _ g w' hmt hk hview hwarm (hr _ hx s' hrc)
-        refine ⟨⟨hcw, hf1, hcg, hcr, fun x' hx' s h => ?_⟩,
-          ⟨.ok r, hx, fun s h => (by rw [hrc] at h; cases h; exact ⟨hloc, ho⟩)⟩,
-          fun x' hx' => (by
-            rw [hx] at hx'; cases hx'
-            exact ⟨⟨r, rfl, hgl, hrf⟩, fun s h => (by rw [hrc] at h; cases h; exact hce)⟩), ?_, ?_⟩
-        · rw [hx] at hx'; cases hx'; rw [hrc] at h; cases h
-          intro G' hG; rw [hG] at hm; exact hm
-        all_goals simp only [hx, hrc, if_pos hloc]
-        · exact hf
-        · exact hv
+    exact acc_gas_call hc hp hch (fun G e g w' => ih G e g w' hmt) hl hs hw hrest hr
+      (step_callPost hsg hm _) rfl (step_callSub hp (n := args.length) hlen _ (by simp [bareCall, Frame.State.withMachine]))
+      (fun _ _ h => (MessageOp.step_spawn_context h).1)
+  | callR op args msize hm' i k ih =>
+    intro G e g w' hmt hl hs hw hr
+    simp only [Tree.metered, Bool.and_eq_true, beq_iff_eq] at hmt
+    obtain ⟨hlen, hmt⟩ := hmt
+    obtain ⟨⟨m, hm⟩, hl⟩ := hl
+    obtain ⟨hrest, hr⟩ := hr
+    simp only [Tree.acc, hm, List.append_assoc] at hs hw
+    simp only [Tree.GasMatch, Tree.Observed, Tree.ChildEnds, Tree.runWith]
+    exact acc_gas_call hc hp hch (fun G e g w' => ih G e g w' hmt) hl hs hw hrest hr
+      (step_callPost hsg hm _) rfl (step_callSub hp (n := args.length) hlen _ (by simp [bareCall, Frame.State.withMachine]))
+      (fun _ _ h => (MessageOp.step_spawn_context h).1)
   | ret d len =>
     intro G e g w' _ hl hs hw _
     simp only [Tree.acc] at hs hw
@@ -690,9 +775,19 @@ theorem Tree.acc_gas (hc : ¬ Collision) {subOk : Frame → Prop} {sub : Frame �
     refine ⟨trivial, trivial, trivial, ?_, ?_⟩ <;> simp only [Tree.runWith]
     · intro h; cases h
     · intro _ _ h; cases h
-  | callR _ _ _ _ _ _ _ => intro _ _ _ _ _ hl; exact hl.elim
-  | retR _ _ _ => intro _ _ _ _ _ hl; exact hl.elim
-  | revertR _ _ _ => intro _ _ _ _ _ hl; exact hl.elim
+  | retR hm x l =>
+    intro G e g w' _ hl hs hw _
+    simp only [Tree.acc] at hs hw
+    have h1 := steps_nil hs
+    have h2 := wsteps_nil hw
+    refine ⟨trivial, trivial, trivial, ?_, ?_⟩ <;> simp only [Tree.runWith]
+    · intro h; cases h
+    · intro _ _ h; cases h; exact ⟨h1.symm, h2.symm⟩
+  | revertR _ _ _ =>
+    intro G e g w' _ hl hs hw _
+    refine ⟨trivial, trivial, trivial, ?_, ?_⟩ <;> simp only [Tree.runWith]
+    · intro h; cases h
+    · intro _ _ h; cases h
 
 #assert_std_axioms Tree.acc_gas
 

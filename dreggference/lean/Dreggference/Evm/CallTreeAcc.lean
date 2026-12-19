@@ -903,9 +903,10 @@ halts the gauge is left as it was, and the run's own halt ends the accesses): an
 slot (warm as the gauge says) and reads the gauge's current word; an `SSTORE` touches and reads its
 slot the same way and writes its word; an observing instruction touches the account its price reads
 (`effTouch`) and reads the table's word for its key; `EXTCODECOPY` touches and reads its account; a
-call touches its code address and delegate (`callTouch`), reads the accounts Jaune's call
-instruction reads before the child runs (`callKeys`, on every outcome), and is then its child's
-frame: the value transfer and the child's accesses (`subAcc`), kept when the child succeeds. A
+call (its input a literal piece of data, `call`, or a memory range, `callR`) touches its code address
+and delegate (`callTouch`), reads the accounts Jaune's call instruction reads before the child runs
+(`callKeys`, on every outcome), and is then its child's frame: the value transfer and the child's
+accesses (`subAcc`), kept when the child succeeds. A
 creation reads the creator's account; past its entry checks it writes the creator's nonce, touches
 and reads the new address's account, and, past the collision check, is its child's frame: the new
 account set up, the value transfer, the child's accesses and the code deposit (`depAcc`). A touch
@@ -1009,15 +1010,36 @@ def Tree.acc (subAcc : Frame → List Acc) (sub : Frame → Option (Except Fault
   | .logR topics h x l k, G, e =>
     if env.ctx.isStatic then []
     else k.acc subAcc sub wd env orig G (e.addLog ⟨env.ctx.recipient, topics.map (·.eval env), Mem.range env h x l⟩)
-  | .callR _ _ _ _ _ _, _, _ | .retR _ _ _, _, _ | .revertR _ _ _, _, _ => []
+  | .callR op args msize h i k, G, e =>
+    let vs := args.map (·.eval env)
+    let b := bareCall e vs (msize.eval env) (callArg op vs 0)
+      ((List.range (callArg op vs 1)).map fun q => h.byte env (callArg op vs 0 + q))
+    let G' := (callMeter env.ctx.block.rules env op vs (msize.eval env) i G).getD G
+    match callArity op with
+    | some _ =>
+      callTouch env vs i e.world.state ++
+      selfRd (view e.world.state) (callKeys env.ctx.block.rules env.ctx op vs e.world.state) ++
+      match MessageOp.step env.ctx b op with
+      | .done (.error _) => []
+      | .done (.ok s) => k.acc subAcc sub wd env orig G' (strip s)
+      | .spawn child p =>
+        .frame (xferAcc child.message (wd.caller i) (wd.callee i) ++ subAcc child) (keepOf (sub child)) ::
+          match sub child with
+          | none => []
+          | some x =>
+            match resumeCaller env.ctx.block.rules child p x with
+            | .error _ => []
+            | .ok s => k.acc subAcc sub wd env orig G' (strip s)
+    | none => []
+  | .retR _ _ _, _, _ | .revertR _ _ _, _, _ => []
 
 /-- **What the frame's accesses leave to other checks**, node by node along the linked run: every
 guard holds; an observing instruction of one key has the table's word linked to its observation
 (`ObsLink`: the frame-to-table link and, for code, the code table), any other observing instruction
-returns the environment's words; every `EXTCODECOPY` copies the environment's bytes; every call is a
-call instruction (not a creation), its child is linked (`subOk`), its transfer leaves no account
-empty, its settled result is not a fault, and the caller resumes with the environment's status
-word and return data; the frame ends without `SELFDESTRUCT`. -/
+returns the environment's words; every `EXTCODECOPY` copies the environment's bytes; every call (of
+literal input or of a memory range) is a call instruction (not a creation), its child is linked
+(`subOk`), its transfer leaves no account empty, its settled result is not a fault, and the caller
+resumes with the environment's status word and return data; the frame ends without `SELFDESTRUCT`. -/
 def Tree.Linked (subOk : Frame → Prop) (sub : Frame → Option (Except Fault Frame.Result)) (wd : Words)
     (env : Env) : Tree → Frame.State → Prop
   | .charge n k, e => n ≤ e.machine.gasLeft → k.Linked subOk sub wd env (setGas e (e.machine.gasLeft - n))
@@ -1064,7 +1086,21 @@ def Tree.Linked (subOk : Frame → Prop) (sub : Frame → Option (Except Fault F
   | .logR topics h x l k, e =>
     env.ctx.isStatic = false →
       k.Linked subOk sub wd env (e.addLog ⟨env.ctx.recipient, topics.map (·.eval env), Mem.range env h x l⟩)
-  | .callR _ _ _ _ _ _, _ | .retR _ _ _, _ | .revertR _ _ _, _ => False
+  | .callR op args msize h i k, e =>
+    let vs := args.map (·.eval env)
+    let after : Frame.State → Prop := fun s =>
+      (s.machine.stack = [env.obs i] ∧ s.machine.returnData = env.rd i ∧ (env.rd i).length < W) ∧
+        k.Linked subOk sub wd env (strip s)
+    (∃ m, callArity op = some m) ∧
+    match MessageOp.step env.ctx (bareCall e vs (msize.eval env) (callArg op vs 0)
+        ((List.range (callArg op vs 1)).map fun q => h.byte env (callArg op vs 0 + q))) op with
+    | .done (.error _) => True
+    | .done (.ok s) => after s
+    | .spawn child p =>
+      subOk child ∧ XferOk child.message (wd.caller i) (wd.callee i) ∧
+        ∀ x, sub child = some x → (∃ r, x = .ok r) ∧
+          ∀ s, resumeCaller env.ctx.block.rules child p x = .ok s → after s
+  | .retR _ _ _, _ | .revertR _ _ _, _ => True
 
 theorem resWorld_failed {r : Frame.Result} (h : r.failed = true) : resWorld r = none := by
   cases r <;> first | rfl | cases h
@@ -1195,7 +1231,20 @@ theorem Tree.acc_readsFirst {subAcc : Frame → List Acc} {sub : Frame → Optio
     intro G e; simp only [Tree.acc, List.cons_append, List.append_assoc]; split <;> first | exact ih _ _ | exact Acc.ReadsFirst.nil
   | logR ts hm x l k ih =>
     intro G e; simp only [Tree.acc, List.cons_append, List.append_assoc]; split <;> first | exact ih _ _ | exact Acc.ReadsFirst.nil
-  | callR _ _ _ _ _ _ _ => intro _ _; exact Acc.ReadsFirst.nil
+  | callR op args msize hm i k ih =>
+    intro G e; simp only [Tree.acc, List.cons_append, List.append_assoc]
+    split
+    · refine callTouch_readsFirst (Acc.ReadsFirst.append (selfRd_readsFirst _ _) ?_)
+      split
+      · exact Acc.ReadsFirst.nil
+      · exact ih _ _
+      · refine Acc.ReadsFirst.frame (Acc.ReadsFirst.append (xferAcc_readsFirst _ _ _) (hsub _)) ?_
+        split
+        · exact Acc.ReadsFirst.nil
+        · split
+          · exact Acc.ReadsFirst.nil
+          · exact ih _ _
+    · exact Acc.ReadsFirst.nil
   | retR _ _ _ => intro _ _; exact Acc.ReadsFirst.nil
   | revertR _ _ _ => intro _ _; exact Acc.ReadsFirst.nil
 
