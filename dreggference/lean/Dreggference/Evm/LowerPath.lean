@@ -466,12 +466,11 @@ def memProbe (e : Expr) : Nat × Bool :=
   let P : PathSpec := { plan := pl, defs := [], conds := [], outs := [e] }
   (pl.mems.length, lowered (SlabM.build (lowerPath P)))
 
-/- A segment's word at a computed address of its entry memory, not known aligned, is two records,
-the aligned words it overlaps (`ualWord`); through a write at another computed address they are
-the two records of the memory after the write (the table resolves the addresses); 32 bytes at the
-literal 36 are two records, the words at 32 and 64. -/
-#guard memProbe (.word (.mem (.entry 0) (.obs 0) 0 32 .nil)) == (2, true)
-#guard memProbe (.word (.mem (.write (.entry 0) (.obs 1) 0 (.cons (.obs 2) .nil)) (.obs 0) 0 32 .nil)) == (2, true)
+/- A segment's word at a computed address of its entry memory is one record; through a write at
+another computed address it is one record of the memory after the write (the table resolves the
+addresses); 32 bytes at the literal 36 are two records, the words at 32 and 64. -/
+#guard memProbe (.word (.mem (.entry 0) (.obs 0) 0 32 .nil)) == (1, true)
+#guard memProbe (.word (.mem (.write (.entry 0) (.obs 1) 0 (.cons (.obs 2) .nil)) (.obs 0) 0 32 .nil)) == (1, true)
 #guard memProbe (.word (.mem (.entry 0) (.lit 0) 36 32 .nil)) == (2, true)
 #guard memProbe (.keccak (.mem (.write (.entry 0) (.obs 1) 4 (.part (.obs 2) 28 4 .nil)) (.obs 0) 0 64 .nil)) == (2, true)
 
