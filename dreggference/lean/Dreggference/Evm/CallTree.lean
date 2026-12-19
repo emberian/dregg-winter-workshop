@@ -15,8 +15,9 @@ the running frames it applies to, a branch-free tree and the environment it is r
 its children's statements (`Tree.runWith`): a child that settles at entry (a precompile, an
 account without code, a call that fails at entry) settles as Jaune's `enter` says, a function of
 its message and the world it is entered on (for a precompile, `Precompile.run` on its input,
-`precompile_record`); a child that runs code settles as the first child statement that applies to
-its running frame says; a child no statement applies to makes the result `off`. No child's
+`precompile_record`); a child that runs code settles as the child statement published for its call (`CallTree.idx`, the
+call's index in the parent's tree) says where it applies to the child's running frame; a child with no
+such statement, or whose statement does not apply, makes the result `off`. No child's
 `Frame.run` occurs in `CallTree.res`.
 
 `CallTree.res_sound`: if every node's statement is its frame's (`CallTree.Sound`), every frame a
@@ -50,40 +51,43 @@ set_option autoImplicit false
 
 /-! ## Call trees -/
 
-/-- A tree of frame statements: a statement about the running frames it applies to, and the
-statements of the frame's children. -/
+/-- A tree of frame statements: the index of the call in the parent's tree that opens the frame
+(the observation of the call's status word; unused at the root), a statement about the running
+frames it applies to, and the statements of the frame's children. -/
 inductive CallTree where
-  | node (stmt : Frame.Running → Option (Tree × Env)) (kids : List CallTree)
+  | node (idx : Nat) (stmt : Frame.Running → Option (Tree × Env)) (kids : List CallTree)
+
+/-- The index of the call that opens a call tree's frame. -/
+def CallTree.idx : CallTree → Nat
+  | .node i _ _ => i
 
 mutual
 /-- The result a call tree's statement gives a running frame: its tree read with the children's
-results in place of the children's runs. -/
+results in place of the children's runs, the child of call `i` read by the statement the frame's
+children publish for call `i`. -/
 def CallTree.res : CallTree → Frame.Running → Option Res
-  | .node stmt kids, cr =>
+  | .node _ stmt kids, cr =>
     match stmt cr with
     | some (t, env) =>
-      some (t.runWith (fun child => match enter child with
+      some (t.runWith (fun i child => match enter child with
         | .done r => some r
-        | .run cr' => (CallTree.first kids cr').bind (Res.settled child)) env (strip cr.state))
+        | .run cr' => (CallTree.resAt kids i cr').bind (Res.settled child)) env (strip cr.state))
     | none => none
-/-- The result of the first statement of the list that applies. -/
-def CallTree.first : List CallTree → Frame.Running → Option Res
-  | [], _ => none
-  | k :: ks, cr =>
-    match k.res cr with
-    | some r => some r
-    | none => CallTree.first ks cr
+/-- The result of the first statement of the list published for call `i`. -/
+def CallTree.resAt : List CallTree → Nat → Frame.Running → Option Res
+  | [], _, _ => none
+  | k :: ks, i, cr => if k.idx = i then k.res cr else CallTree.resAt ks i cr
 end
 
-/-- The settled results a frame's children's statements give its children. -/
-def CallTree.sub (kids : List CallTree) (child : Frame) : Option (Except Fault Frame.Result) :=
+/-- The settled results a frame's children's statements give its children, by call. -/
+def CallTree.sub (kids : List CallTree) (i : Nat) (child : Frame) : Option (Except Fault Frame.Result) :=
   match enter child with
   | .done r => some r
-  | .run cr => (CallTree.first kids cr).bind (Res.settled child)
+  | .run cr => (CallTree.resAt kids i cr).bind (Res.settled child)
 
-theorem CallTree.res_node (stmt : Frame.Running → Option (Tree × Env)) (kids : List CallTree)
+theorem CallTree.res_node (i : Nat) (stmt : Frame.Running → Option (Tree × Env)) (kids : List CallTree)
     (cr : Frame.Running) :
-    (CallTree.node stmt kids).res cr =
+    (CallTree.node i stmt kids).res cr =
       (stmt cr).map fun (t, env) => t.runWith (CallTree.sub kids) env (strip cr.state) := by
   simp only [CallTree.res]
   cases stmt cr with
@@ -94,7 +98,7 @@ mutual
 /-- Every statement of the call tree is its frame's: on every running frame it applies to, the
 frame's run agrees with the statement's tree. -/
 def CallTree.Sound : CallTree → Prop
-  | .node stmt kids =>
+  | .node _ stmt kids =>
     (∀ cr t env, stmt cr = some (t, env) → (Res.of (Frame.run cr)).Agrees (t.run env (strip cr.state))) ∧
       CallTree.AllSound kids
 def CallTree.AllSound : List CallTree → Prop
@@ -106,7 +110,7 @@ mutual
 /-- **A call tree's result is its root frame's run.** -/
 theorem CallTree.res_sound : ∀ (T : CallTree), T.Sound → ∀ (cr : Frame.Running) (r : Res),
     T.res cr = some r → (Res.of (Frame.run cr)).Agrees r
-  | .node stmt kids, hT, cr, r, h => by
+  | .node j stmt kids, hT, cr, r, h => by
     obtain ⟨hs, hk⟩ := hT
     rw [CallTree.res_node] at h
     cases hst : stmt cr with
@@ -117,7 +121,7 @@ theorem CallTree.res_sound : ∀ (T : CallTree), T.Sound → ∀ (cr : Frame.Run
       simp only [Option.map_some, Option.some.injEq] at h
       subst h
       have hsub : SubSound (CallTree.sub kids) := by
-        intro child x hx
+        intro i child x hx
         unfold CallTree.sub at hx
         split at hx
         · rename_i r0 hen
@@ -125,26 +129,21 @@ theorem CallTree.res_sound : ∀ (T : CallTree), T.Sound → ∀ (cr : Frame.Run
           unfold settled
           rw [hen]
         · rename_i cr' hen
-          cases hf : CallTree.first kids cr' with
+          cases hf : CallTree.resAt kids i cr' with
           | none => rw [hf] at hx; cases hx
           | some r' =>
             rw [hf] at hx
-            exact settled_of_callee hen (CallTree.first_sound kids hk cr' r' hf) hx
+            exact settled_of_callee hen (CallTree.resAt_sound kids hk i cr' r' hf) hx
       exact (hs cr t env hst).of_offOr (Tree.runWith_offOr hsub env t (strip cr.state))
-theorem CallTree.first_sound : ∀ (ks : List CallTree), CallTree.AllSound ks →
-    ∀ (cr : Frame.Running) (r : Res), CallTree.first ks cr = some r → (Res.of (Frame.run cr)).Agrees r
-  | [], _, _, _, h => by cases h
-  | k :: ks, hks, cr, r, h => by
+theorem CallTree.resAt_sound : ∀ (ks : List CallTree), CallTree.AllSound ks →
+    ∀ (i : Nat) (cr : Frame.Running) (r : Res), CallTree.resAt ks i cr = some r → (Res.of (Frame.run cr)).Agrees r
+  | [], _, _, _, _, h => by cases h
+  | k :: ks, hks, i, cr, r, h => by
     obtain ⟨hk, hrest⟩ := hks
-    simp only [CallTree.first] at h
-    cases hr : k.res cr with
-    | some r' =>
-      rw [hr] at h
-      cases h
-      exact CallTree.res_sound k hk cr _ hr
-    | none =>
-      rw [hr] at h
-      exact CallTree.first_sound ks hrest cr r h
+    simp only [CallTree.resAt] at h
+    split at h
+    · exact CallTree.res_sound k hk cr r h
+    · exact CallTree.resAt_sound ks hrest i cr r h
 end
 
 /-! ## Path templates as frame statements -/
@@ -321,7 +320,7 @@ def FrameEnd.words : FrameEnd → Nat × Int
 frame's gas words are its meter's (`Meters`) and the meter is the gas of the run from the entry gauge
 (`SymMeter.Tree.meter_runWith`), a run that is not `off` finishes, reverts or halts as `fend`
 says, with its gas left and refund. -/
-theorem FrameGas.res {fg : FrameGas} {t : Tree} {env : Env} {sub : Frame → Option (Except Fault Frame.Result)}
+theorem FrameGas.res {fg : FrameGas} {t : Tree} {env : Env} {sub : Nat → Frame → Option (Except Fault Frame.Result)}
     {e : Frame.State} (hsg : env.ctx.block.rules.stateGas = none) (hM : fg.Meters t env)
     (hmo : MeterOk (t.meter env.ctx.block.rules fg.orig env fg.gauge0) (t.runWith sub env e))
     (hoff : t.runWith sub env e ≠ .off) : fg.fend.Res (t.runWith sub env e) := by
@@ -398,6 +397,9 @@ structure KeyFrame where
   mtab : Seg.MemTable := {}
   /-- The frame's published gas words. -/
   gw : FrameGas := {}
+  /-- The index of the call in the parent's tree that opens the frame (`CallTree.idx`): its parent
+  reads the frame's statement for that call alone. -/
+  call : Nat := 0
 
 /-- The frame's circuits accept the published words: the path's key, or every instance's template
 key. -/
@@ -427,7 +429,7 @@ theorem KeyFrame.stmt_sound {k : KeyFrame} (hk : k.Accepted) :
     simp only [Prod.mk.injEq] at he
     obtain ⟨rfl, rfl⟩ := he
     rw [Tree.run_gas]
-    obtain ⟨feats, code, key, obs, rd, mem, msize, words, mtab, gw⟩ := k
+    obtain ⟨feats, code, key, obs, rd, mem, msize, words, mtab, gw, _⟩ := k
     cases key with
     | path sh pubIo => exact keyStmt_sound hk obs rd cr t0 env0 h0
     | segs stages => exact Seg.segStmt_sound hk obs rd mem msize mtab cr t0 env0 h0
@@ -469,7 +471,7 @@ theorem keyFrame_env {k : KeyFrame} {cr : Frame.Running} {t : Tree} {env : Env}
   · obtain ⟨⟨t0, env0⟩, h0, he⟩ := Option.map_eq_some_iff.mp h
     simp only [Prod.mk.injEq] at he
     obtain ⟨_, rfl⟩ := he
-    obtain ⟨feats, code, key, obs, rd, mem, msize, words, mtab, gw⟩ := k
+    obtain ⟨feats, code, key, obs, rd, mem, msize, words, mtab, gw, _⟩ := k
     cases key with
     | path sh pubIo => dsimp only at h0; exact (keyStmt_env h0 : env0.ctx = _)
     | segs stages => dsimp only at h0; exact (Seg.segStmt_env h0 : env0.ctx = _)
@@ -481,7 +483,7 @@ inductive KeyTree where
 
 mutual
 noncomputable def KeyTree.toCall : KeyTree → CallTree
-  | .node k kids => .node k.stmt (KeyTree.toCalls kids)
+  | .node k kids => .node k.call k.stmt (KeyTree.toCalls kids)
 noncomputable def KeyTree.toCalls : List KeyTree → List CallTree
   | [] => []
   | k :: ks => k.toCall :: KeyTree.toCalls ks
@@ -512,8 +514,8 @@ end
 basic-block instances, linked through their call records.** For a call tree whose every key some
 witness satisfies, every frame state at the root's
 first instruction runs (Jaune's `Frame.run`) as the call tree's result: the root's tree with
-each child's settled result taken from the first child statement whose published words are the
-child's frame (recursively), precompile and codeless children from Jaune's entry, wherever that
+each child's settled result taken from the child statement published for its call, where its
+published words are the child's frame (recursively), precompile and codeless children from Jaune's entry, wherever that
 result is not `off` (a child that no statement applies to, or an observed word that is not the
 run's). Who discharges `hacc`: the verification of each frame's proof against its key. -/
 theorem keyTree_sound (T : KeyTree) (hacc : T.Accepted) (cr : Frame.Running) (r : Res)
@@ -534,7 +536,7 @@ instruction (`eff`: `SLOAD` after a call, `BALANCE`, `EXTCODESIZE`, `EXTCODEHASH
 `TLOAD`, `TSTORE`, `GAS`, `RETURNDATASIZE`) returns the environment's words on the state reached,
 every `EXTCODECOPY` copies the environment's bytes, and every call's child is settled by `sub` and
 leaves the environment's status word and return data. -/
-def Tree.Observed (sub : Frame → Option (Except Fault Frame.Result)) (env : Env) :
+def Tree.Observed (sub : Nat → Frame → Option (Except Fault Frame.Result)) (env : Env) :
     Tree → Frame.State → Prop
   | .charge n k, e => n ≤ e.machine.gasLeft → k.Observed sub env (setGas e (e.machine.gasLeft - n))
   | .grow n sz rs k, e =>
@@ -565,7 +567,7 @@ def Tree.Observed (sub : Frame → Option (Except Fault Frame.Result)) (env : En
     | .done (.error _) => True
     | .done (.ok s) => after s
     | .spawn child p =>
-      ∃ x, sub child = some x ∧ ∀ s, resumeCaller env.ctx.block.rules child p x = .ok s → after s
+      ∃ x, sub i child = some x ∧ ∀ s, resumeCaller env.ctx.block.rules child p x = .ok s → after s
   | .growR n w b len sz rs k, e =>
     let c := n + w * ceilDiv (len.eval env).toNat 32 + b * (len.eval env).toNat +
       expCosts (sz.eval env) (rs.map fun r => ((r.1.eval env).toNat, (r.2.eval env).toNat))
@@ -583,12 +585,12 @@ def Tree.Observed (sub : Frame → Option (Except Fault Frame.Result)) (env : En
     | .done (.error _) => True
     | .done (.ok s) => after s
     | .spawn child p =>
-      ∃ x, sub child = some x ∧ ∀ s, resumeCaller env.ctx.block.rules child p x = .ok s → after s
+      ∃ x, sub i child = some x ∧ ∀ s, resumeCaller env.ctx.block.rules child p x = .ok s → after s
   | .ret _ _, _ | .revert _ _, _ | .stop, _ | .selfdestruct _ _, _ | .invalid, _ => True
   | .retR _ _ _, _ | .revertR _ _ _, _ => True
 
 /-- **Observed runs are not `off`.** -/
-theorem Tree.runWith_ne_off (sub : Frame → Option (Except Fault Frame.Result)) (env : Env) :
+theorem Tree.runWith_ne_off (sub : Nat → Frame → Option (Except Fault Frame.Result)) (env : Env) :
     ∀ (t : Tree) (e : Frame.State), t.Observed sub env e → t.runWith sub env e ≠ .off := by
   intro t
   induction t with
@@ -752,7 +754,7 @@ theorem keyTree_run_eq (T : KeyTree) (hacc : T.Accepted) (cr : Frame.Running) {t
     rfl
   exact (keyTree_sound _ hacc cr _ hres).eq (Tree.runWith_ne_off _ env t _ hobs)
 
-#assert_std_axioms CallTree.res_sound keyStmt_sound KeyFrame.stmt_sound KeyFrame.stmt_gauge keyFrame_env KeyTree.sound keyTree_sound Tree.runWith_ne_off
+#assert_std_axioms CallTree.res_sound CallTree.resAt_sound keyStmt_sound KeyFrame.stmt_sound KeyFrame.stmt_gauge keyFrame_env KeyTree.sound keyTree_sound Tree.runWith_ne_off
   FrameGas.res FrameEnd.settled
   keyTree_run_eq
 

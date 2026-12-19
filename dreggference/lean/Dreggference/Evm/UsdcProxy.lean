@@ -664,11 +664,11 @@ def resOutput : Res → Option (Bool × Bytes)
   resOutput (Res.of (Frame.run ⟨0, proxyCtx, frame0⟩))
 -- The composed statement: the proxy's tree with the implementation's tree in place of the child's
 -- `Frame.run` (`calleeSub`), as `compose` states it, ends the same way.
-#guard resOutput (proxyTree.runWith (calleeSub (implCallee implTree)) runEnv (strip frame0)) ==
+#guard resOutput (proxyTree.runWith (fun _ => calleeSub (implCallee implTree)) runEnv (strip frame0)) ==
   resOutput (Res.of (Frame.run ⟨0, proxyCtx, frame0⟩))
 -- The substitution is used: with a callee tree that reverts instead, the call's status is 0, not
 -- the observed 1, and the composed run is `off`.
-#guard match proxyTree.runWith (calleeSub (implCallee (.revert .nil 0))) runEnv (strip frame0) with
+#guard match proxyTree.runWith (fun _ => calleeSub (implCallee (.revert .nil 0))) runEnv (strip frame0) with
   | .off => true
   | _ => false
 

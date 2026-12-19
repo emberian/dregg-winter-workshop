@@ -733,8 +733,8 @@ delegation, the calls' entry failures and child endings), the accesses (`KeyTree
 `RootEnd.Rest` of the composed result. The recorded run of a transaction is an instance on its own
 pre-state; the theorem that discharges it on every such state is not built. What it still needs:
 the frames' accesses and links described by their published words alone (gas control on the gauge,
-children by call index, a child's context from its caller's call record, the callees' account words
-from the table), so that `KeyTree.acc` and `KeyTree.Linked` are the same on every state on which
+a child's context from its caller's call record, the callees' account words from the table; each
+child is already read by the statement published for its call, `KeyFrame.call`), so that `KeyTree.acc` and `KeyTree.Linked` are the same on every state on which
 the accesses replay; and `RootEnd.Rest`, the logs, as a function of the frames' published words
 (each frame's `LOG` nodes in its environment, a successful child's logs after its own). -/
 theorem keyTree_rootRuns {block : BlockContext} {tx : Jaune.Transaction} {t : Address} {code : ByteArray}

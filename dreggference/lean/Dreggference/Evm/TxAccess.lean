@@ -42,11 +42,19 @@ inductive Acc where
 
 /-- The words the block's table gives a frame's accesses that the frame's own circuit does not
 compute: per observation index, the word an observing instruction's key holds; per call index, the
-caller's and the callee's account words before the value moves (`Sym.Tree.acc`). -/
+caller's and the callee's account words before the value moves, the code address's account word and
+code (the code table's bytes for its code hash), and the account word of the address that code
+delegates to (`Sym.Tree.acc`). -/
 structure Words where
   obs : Nat → Val := fun _ => .word 0
   caller : Nat → AcctW := fun _ => emptyW
   callee : Nat → AcctW := fun _ => emptyW
+  /-- Call `i`'s code address's account word. -/
+  code : Nat → AcctW := fun _ => emptyW
+  /-- Call `i`'s code address's code: the bytes whose Keccak-256 is `code i`'s code hash. -/
+  ccode : Nat → ByteArray := fun _ => .empty
+  /-- The account word of the address call `i`'s code delegates to, where it delegates. -/
+  dlg : Nat → AcctW := fun _ => emptyW
 
 /-- A view with one key set. -/
 def setV (f : Key → Val) (k : Key) (v : Val) : Key → Val := fun x => if x = k then v else f x

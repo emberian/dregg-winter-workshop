@@ -220,7 +220,7 @@ def FrameIn (cls : Members) (k : KeyFrame) : Prop :=
 
 theorem frame_accepted {cls : Members} (hp : Proved cls) {k : KeyFrame} (h : FrameIn cls k) :
     k.Accepted := by
-  obtain ⟨feats, code, key, obs, rd, mem, msize, words, mtab, gw⟩ := k
+  obtain ⟨feats, code, key, obs, rd, mem, msize, words, mtab, gw, _⟩ := k
   cases key with
   | path sh pub => exact hp.1 ⟨feats, code, sh⟩ pub h
   | segs stages =>

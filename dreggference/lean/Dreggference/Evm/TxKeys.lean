@@ -306,14 +306,14 @@ def afterWordsRun (env : Env) (i : Nat) (s : Frame.State) (w : GasWords) : GasWo
   { w with warm := setAt w.warm i (gaugeOf env.ctx s).warm, cur := setAt w.cur i (gaugeOf env.ctx s).cur }
 
 /-- A call's outcome on the gas words, then the rest of the frame from the state it goes on with. -/
-def callOutRun (sub : Frame → Option (Except Fault Frame.Result)) (env : Env) (i : Nat)
+def callOutRun (sub : Nat → Frame → Option (Except Fault Frame.Result)) (env : Env) (i : Nat)
     (go : Frame.State → GasWords → GasWords) (o : MessageOp.Outcome) (w : GasWords) : GasWords :=
   match o with
   | .done (.error _) => w
   | .done (.ok s) =>
     go (strip s) (afterWordsRun env i (strip s) { w with fail := setAt w.fail i true, cref := setAt w.cref i 0 })
   | .spawn child p =>
-    match sub child with
+    match sub i child with
     | none => w
     | some x =>
       let w := { w with fail := setAt w.fail i false,
@@ -325,7 +325,7 @@ def callOutRun (sub : Frame → Option (Except Fault Frame.Result)) (env : Env) 
 
 /-- A frame's gas words read off its run from `e` (`Tree.GasMatch`'s words), children settled by
 `sub`. -/
-def gasWordsRun (sub : Frame → Option (Except Fault Frame.Result)) (env : Env) :
+def gasWordsRun (sub : Nat → Frame → Option (Except Fault Frame.Result)) (env : Env) :
     Tree → Frame.State → GasWords → GasWords
   | .charge n k, e, w =>
     if n ≤ e.machine.gasLeft then gasWordsRun sub env k (setGas e (e.machine.gasLeft - n)) w else w
@@ -414,7 +414,7 @@ def gasCheck (fr : FrameRec) (k : KeyRes) : Option String := Id.run do
   let some p := k.plan | return some "no plan"
   let some c0 := fr.runs[0]? | return some "no run"
   let env0 := frameEnv p.spec c0 k.env.obs k.env.rd
-  let gw := gasWordsRun realSub env0 p.path (strip c0.state) {}
+  let gw := gasWordsRun (fun _ => realSub) env0 p.path (strip c0.state) {}
   let env := { env0 with gas := gw }
   let rules := env.ctx.block.rules
   let m := p.path.meter rules (origOf env.ctx c0.state) env (gaugeOf env.ctx c0.state)
@@ -441,11 +441,41 @@ transfers read off the run (`wordsRun`), each child's accesses those of its link
 transaction's net reads and writes (`Acc.net`): what `TxTreeStmt.keyTree_rootRuns` asks of the
 published accesses `evs`, evaluated on a recorded transaction. -/
 
+/-- A call's outcome on the table's words: the caller's account word before the value moves and the
+callee's as the transfer reads it (after the caller's debit when they are one account: `CALLCODE`,
+or a call to itself; `CallTreeAcc.xferAcc`), then the rest of the frame from the state it resumes
+with. -/
+def wordsCall (sub : Nat → Frame → Option (Except Fault Frame.Result)) (env : Env) (i : Nat)
+    (e : Frame.State) (vs : List U256) (go : Frame.State → BlockLog.Words → BlockLog.Words)
+    (o : MessageOp.Outcome) (w : BlockLog.Words) : BlockLog.Words :=
+  let acc := e.world.state.get (vs.getD 1 0).toAddress
+  let dl := if env.ctx.block.rules.delegationEnabled then getDelegatedCodeAddress acc.code else none
+  let w := { w with
+    code := setAt w.code i (BlockLog.acctW acc), ccode := setAt w.ccode i acc.code
+    dlg := setAt w.dlg i (match dl with | some d => BlockLog.acctW (e.world.state.get d) | none => BlockLog.emptyW)
+    caller := setAt w.caller i (BlockLog.acctW (e.world.state.get env.ctx.recipient)) }
+  match o with
+  | .done (.error _) => w
+  | .done (.ok s) => go (strip s) w
+  | .spawn child p =>
+    let st := child.checkpoint.world.state
+    let ctx := child.message.context
+    let Wc := BlockLog.acctW (st.get ctx.caller)
+    let We := if ctx.recipient = ctx.caller then { Wc with balance := (Wc.balance.toU256 - ctx.value).toNat }
+      else BlockLog.acctW (st.get ctx.recipient)
+    let w := { w with caller := setAt w.caller i Wc, callee := setAt w.callee i We }
+    match sub i child with
+    | none => w
+    | some x =>
+      match resumeCaller env.ctx.block.rules child p x with
+      | .ok s => go (strip s) w
+      | .error _ => w
+
 /-- The words the block's table gives a frame's accesses, read off its run from `e`: per
 observation, the view's word at the observed key; per call, the caller's account word before the
 value moves and the callee's as the transfer reads it (after the caller's debit when they are the
 same account). -/
-def wordsRun (sub : Frame → Option (Except Fault Frame.Result)) (env : Env) :
+def wordsRun (sub : Nat → Frame → Option (Except Fault Frame.Result)) (env : Env) :
     Tree → Frame.State → BlockLog.Words → BlockLog.Words
   | .charge n k, e, w =>
     if n ≤ e.machine.gasLeft then wordsRun sub env k (setGas e (e.machine.gasLeft - n)) w else w
@@ -483,24 +513,13 @@ def wordsRun (sub : Frame → Option (Except Fault Frame.Result)) (env : Env) :
     | .error _ => w
   | .call op args msize input i _ k, e, w =>
     let vs := args.map (·.eval env)
-    match MessageOp.step env.ctx (bareCall e vs (msize.eval env) (callArg op vs 0) (input.bytes env)) op with
-    | .done (.error _) => w
-    | .done (.ok s) => wordsRun sub env k (strip s) w
-    | .spawn child p =>
-      let st := child.checkpoint.world.state
-      let ctx := child.message.context
-      let Wc := BlockLog.acctW (st.get ctx.caller)
-      -- the recipient's word as the transfer reads it: after the caller's debit when they are one
-      -- account (`CALLCODE`, or a call to itself; `CallTreeAcc.xferAcc`)
-      let We := if ctx.recipient = ctx.caller then { Wc with balance := (Wc.balance.toU256 - ctx.value).toNat }
-        else BlockLog.acctW (st.get ctx.recipient)
-      let w := { w with caller := setAt w.caller i Wc, callee := setAt w.callee i We }
-      match sub child with
-      | none => w
-      | some x =>
-        match resumeCaller env.ctx.block.rules child p x with
-        | .ok s => wordsRun sub env k (strip s) w
-        | .error _ => w
+    wordsCall sub env i e vs (wordsRun sub env k)
+      (MessageOp.step env.ctx (bareCall e vs (msize.eval env) (callArg op vs 0) (input.bytes env)) op) w
+  | .callR op args msize h i k, e, w =>
+    let vs := args.map (·.eval env)
+    wordsCall sub env i e vs (wordsRun sub env k)
+      (MessageOp.step env.ctx (bareCall e vs (msize.eval env) (callArg op vs 0)
+        ((List.range (callArg op vs 1)).map fun q => h.byte env (callArg op vs 0 + q))) op) w
   | _, _, w => w
 
 /-! ## What a frame's links ask, evaluated on the recorded run
@@ -510,15 +529,14 @@ path at which it is `False` by definition; `linkedWhy` names, along the linked r
 clause that does not hold. `viewCheck` compares the view a finished frame's accesses replay to with
 the world Jaune's run of the frame leaves, at the keys the accesses name. -/
 
-/-- The nodes of a path tree at which `Tree.Linked` is `False` by definition, by kind. -/
+/-- The nodes of a path tree at which `Tree.Linked` is `False` by definition, by kind: a creation and
+`SELFDESTRUCT`. -/
 def falseKinds : Tree → List String
   | .charge _ k | .grow _ _ _ k | .sload _ k | .sstore _ _ k | .log _ _ k | .guard _ _ k
   | .growR _ _ _ _ _ _ k | .logR _ _ _ _ k | .eff _ _ _ k | .extcopy _ _ _ k => falseKinds k
   | .branch _ nz z => falseKinds nz ++ falseKinds z
   | .call op _ _ _ _ _ k => (if (callArity op).isNone then ["creation"] else []) ++ falseKinds k
-  | .callR _ _ _ _ _ k => "callR" :: falseKinds k
-  | .retR _ _ _ => ["retR"]
-  | .revertR _ _ _ => ["revertR"]
+  | .callR op _ _ _ _ k => (if (callArity op).isNone then ["creation"] else []) ++ falseKinds k
   | .selfdestruct _ _ => ["selfdestruct"]
   | _ => []
 
@@ -528,12 +546,18 @@ def xferOkB (m : Message) (Wc We : BlockLog.AcctW) : Bool :=
     (decide ({ Wc with balance := (Wc.balance.toU256 - m.context.value).toNat } ≠ BlockLog.emptyW) &&
      decide ({ We with balance := (We.balance.toU256 + m.context.value).toNat } ≠ BlockLog.emptyW))
 
+/-- `CallTreeAcc.CallCode`, named where it fails. -/
+def codeWhy (env : Env) (wd : BlockLog.Words) (i : Nat) : List String :=
+  if StateTrie.kec (wd.ccode i).data.toList = (wd.code i).code ∧ env.gas.empty i = decide (wd.code i = BlockLog.emptyW) ∧
+      (env.gas.dcold i).isSome = (delegateW env.ctx.block.rules wd i).isSome then []
+  else ["call code words"]
+
 /-- The clauses of `Tree.Linked` that do not hold along the run of a path tree from `e`, children
 settled by `sub`, named in order (a node at which it is `False` by definition is named by its kind,
 and the run goes on past it). An observing instruction of one key is named where the word it returns
 is not its observation (`ObsLink` of the table's word, which `wordsRun` reads off the state, is
 then false). -/
-def linkedWhy (sub : Frame → Option (Except Fault Frame.Result)) (wd : BlockLog.Words) (env : Env) :
+def linkedWhy (sub : Nat → Frame → Option (Except Fault Frame.Result)) (wd : BlockLog.Words) (env : Env) :
     Tree → Frame.State → List String
   | .charge n k, e =>
     if n ≤ e.machine.gasLeft then linkedWhy sub wd env k (setGas e (e.machine.gasLeft - n)) else []
@@ -581,13 +605,13 @@ def linkedWhy (sub : Frame → Option (Except Fault Frame.Result)) (wd : BlockLo
       (if s.machine.returnData = env.rd i ∧ (env.rd i).length < W then [] else ["call return data"]) ++
       (if min (callArg op vs 3) (env.rd i).length = n then [] else ["call output length"]) ++
       linkedWhy sub wd env k (strip s)
-    (if (callArity op).isSome then [] else ["creation"]) ++
+    (if (callArity op).isSome then [] else ["creation"]) ++ codeWhy env wd i ++
     match MessageOp.step env.ctx (bareCall e vs (msize.eval env) (callArg op vs 0) (input.bytes env)) op with
     | .done (.error _) => []
     | .done (.ok s) => after s
     | .spawn child p =>
       (if xferOkB child.message (wd.caller i) (wd.callee i) then [] else ["transfer empties an account"]) ++
-      match sub child with
+      match sub i child with
       | none => ["no child statement"]
       | some x =>
         (match x with | .ok _ => [] | .error _ => ["child fault"]) ++
@@ -600,22 +624,20 @@ def linkedWhy (sub : Frame → Option (Except Fault Frame.Result)) (wd : BlockLo
       (if s.machine.stack = [env.obs i] then [] else ["call status"]) ++
       (if s.machine.returnData = env.rd i ∧ (env.rd i).length < W then [] else ["call return data"]) ++
       linkedWhy sub wd env k (strip s)
-    "callR" ::
+    (if (callArity op).isSome then [] else ["creation"]) ++ codeWhy env wd i ++
     match MessageOp.step env.ctx (bareCall e vs (msize.eval env) (callArg op vs 0)
         ((List.range (callArg op vs 1)).map fun q => h.byte env (callArg op vs 0 + q))) op with
     | .done (.error _) => []
     | .done (.ok s) => after s
     | .spawn child p =>
       (if xferOkB child.message (wd.caller i) (wd.callee i) then [] else ["transfer empties an account"]) ++
-      match sub child with
+      match sub i child with
       | none => ["no child statement"]
       | some x =>
         (match x with | .ok _ => [] | .error _ => ["child fault"]) ++
         match resumeCaller env.ctx.block.rules child p x with
         | .ok s => after s
         | .error _ => []
-  | .retR _ _ _, _ => ["retR"]
-  | .revertR _ _ _, _ => ["revertR"]
   | .selfdestruct _ _, _ => ["selfdestruct"]
   | _, _ => []
 
@@ -657,13 +679,10 @@ def appliesAt (k : KeyRes) (cr : Frame.Running) : Option (PathPlan × Env) := do
   if cr.pc == 0 && cr.state.machine.stack.isEmpty && cr.state.machine.memory.size == 0 &&
       cr.context.code == k.bytes && keyHypB p.spec k.pubV env then some (p, env) else none
 
-/-- The child frame of `fr` whose statement applies to a child's running frame (`CallTree.first`:
-the first, in the recorded order, with the child's gas, call data and recipient). -/
-def pickKid (frames : Array FrameRec) (keys : Std.HashMap Nat KeyRes) (fr : FrameRec) (child : Frame)
-    (cr' : Frame.Running) : Option FrameRec :=
-  (kidsOf frames fr).toList.find? fun kf => kf.message.gas == child.message.gas &&
-    kf.ctx.calldata == child.message.context.calldata && kf.ctx.recipient == child.message.context.recipient &&
-    ((keys[kf.frame]?).bind fun k => appliesAt k cr').isSome
+/-- The child frame of `fr` its call `i` opens (`CallTree.resAt`: the child statement published for
+the call, the recorded frame whose opening instruction is `i`; `KeyFrame.call`). -/
+def pickKid (frames : Array FrameRec) (fr : FrameRec) (i : Nat) : Option FrameRec :=
+  frames.find? fun kf => kf.parent == some (fr.frame, i)
 
 /-- A frame's statement evaluated at a running frame: its linked result (`CallTree.res`) and its
 accesses (`KeyTree.acc`). -/
@@ -673,19 +692,13 @@ structure Linked where
   /-- The frame's own clauses of `Tree.Linked` that do not hold along the run (`linkedWhy`). -/
   why : List String
 
-/-- One child a frame's linked run opens: the child, its settled result and its accesses. -/
+/-- One child a frame's linked run opens: its call's index, the child, its settled result and its
+accesses. -/
 structure KidRun where
+  idx : Nat
   child : Frame
   x : Option (Except Fault Frame.Result)
   acc : List BlockLog.Acc
-
-/-- The same child of one evaluation of its caller: within one run of the caller's tree two call
-nodes open children that differ in one of these words. -/
-def sameChild (a b : Frame) : Bool :=
-  a.message.gas == b.message.gas && a.checkpoint.machine.gasLeft == b.checkpoint.machine.gasLeft &&
-    a.message.context.calldata == b.message.context.calldata &&
-    a.message.context.recipient == b.message.context.recipient &&
-    a.message.context.caller == b.message.context.caller && a.message.context.value == b.message.context.value
 
 mutual
 /-- **A frame's statement evaluated once.** Every child the linked run of the frame's tree opens is
@@ -698,20 +711,20 @@ partial def evalFrame (frames : Array FrameRec) (keys : Std.HashMap Nat KeyRes) 
   let (p, env) ← appliesAt k cr
   let e0 := strip cr.state
   let kids := kidsRun frames keys fr env p.path e0 []
-  let find := fun (child : Frame) => kids.find? fun kr => sameChild kr.child child
-  let sub : Frame → Option (Except Fault Frame.Result) := fun child =>
+  let find := fun (i : Nat) => kids.find? fun kr => kr.idx == i
+  let sub : Nat → Frame → Option (Except Fault Frame.Result) := fun i child =>
     match enter child with
     | .done r => some r
-    | .run _ => (find child).bind (·.x)
-  let subAcc : Frame → List BlockLog.Acc := fun child =>
+    | .run _ => (find i).bind (·.x)
+  let subAcc : Nat → Frame → List BlockLog.Acc := fun i child =>
     match enter child with
     | .done _ => []
-    | .run _ => ((find child).map (·.acc)).getD []
+    | .run _ => ((find i).map (·.acc)).getD []
   let wd := wordsRun sub env p.path e0 {}
   let envG := { env with gas := gasWordsRun sub env p.path e0 {} }
   return ⟨p.path.runWith sub env e0,
     p.path.acc subAcc sub wd envG (origOf env.ctx cr.state) (gaugeOf env.ctx e0) e0,
-    linkedWhy sub wd env p.path e0⟩
+    linkedWhy sub wd envG p.path e0⟩
 
 /-- The children the linked run of a frame's tree opens, each evaluated once, newest first. -/
 partial def kidsRun (frames : Array FrameRec) (keys : Std.HashMap Nat KeyRes) (fr : FrameRec) (env : Env) :
@@ -746,28 +759,28 @@ partial def kidsRun (frames : Array FrameRec) (keys : Std.HashMap Nat KeyRes) (f
     match PlainOp.stepCore 0 env.ctx (bareCall e (args.map (·.eval env)) (msize.eval env) 0 []) .extcodecopy with
     | .ok s => kidsRun frames keys fr env k (strip s) a
     | .error _ => a
-  | .call op args msize input _ _ k, e, a =>
+  | .call op args msize input i _ k, e, a =>
     let vs := args.map (·.eval env)
-    kidOut frames keys fr env k a (MessageOp.step env.ctx (bareCall e vs (msize.eval env) (callArg op vs 0) (input.bytes env)) op)
-  | .callR op args msize h _ k, e, a =>
+    kidOut frames keys fr env k i a (MessageOp.step env.ctx (bareCall e vs (msize.eval env) (callArg op vs 0) (input.bytes env)) op)
+  | .callR op args msize h i k, e, a =>
     let vs := args.map (·.eval env)
-    kidOut frames keys fr env k a (MessageOp.step env.ctx (bareCall e vs (msize.eval env) (callArg op vs 0)
+    kidOut frames keys fr env k i a (MessageOp.step env.ctx (bareCall e vs (msize.eval env) (callArg op vs 0)
       ((List.range (callArg op vs 1)).map fun q => h.byte env (callArg op vs 0 + q))) op)
   | _, _, a => a
 
 /-- A call node's outcome: a child opened is evaluated once and recorded, and the run goes on from
 the state its caller resumes with. -/
 partial def kidOut (frames : Array FrameRec) (keys : Std.HashMap Nat KeyRes) (fr : FrameRec) (env : Env)
-    (k : Tree) (a : List KidRun) : MessageOp.Outcome → List KidRun
+    (k : Tree) (i : Nat) (a : List KidRun) : MessageOp.Outcome → List KidRun
   | .done (.error _) => a
   | .done (.ok s) => kidsRun frames keys fr env k (strip s) a
   | .spawn child p =>
     let (x, ca) : Option (Except Fault Frame.Result) × List BlockLog.Acc := match enter child with
       | .done r => (some r, [])
-      | .run cr' => match (pickKid frames keys fr child cr').bind fun kf => evalFrame frames keys kf cr' with
+      | .run cr' => match (pickKid frames fr i).bind fun kf => evalFrame frames keys kf cr' with
         | some l => (Res.settled child l.res, l.acc)
         | none => (none, [])
-    let a := ⟨child, x, ca⟩ :: a
+    let a := ⟨i, child, x, ca⟩ :: a
     match x with
     | none => a
     | some x =>

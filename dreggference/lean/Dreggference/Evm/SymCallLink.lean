@@ -19,7 +19,7 @@ statement settles its creator's record exactly as a callee's does (`liftedCallee
 child that runs lifted code, a creation's init code included).
 
 `Tree.runWith sub` is the caller's tree run with each child's settled result taken from `sub`
-where `sub` gives one. `compose` is the theorem that makes a circuit for the caller and one for
+(given the call's index and the child) where `sub` gives one. `compose` is the theorem that makes a circuit for the caller and one for
 the callee, linked by equating the record, one statement about the caller's `Frame.run`: if the
 callee statements `sub` is built from are sound (`CalleesSound`, given by `liftedCallee_sound`
 for any code that `lift` lifts), the caller's run agrees with `Tree.runWith sub`, in which no
@@ -214,9 +214,11 @@ theorem settled_of_callee {child : Frame} {cr : Frame.Running} {r : Res}
 /-! ## The caller's run with its callees' statements -/
 
 /-- The caller's tree run with each child's settled result taken from `sub`: the caller's
-statement after its call records are linked to its callees' statements. Where `sub` gives no
-result for a child the run is `off`: no child's `Frame.run` occurs in it. -/
-def Tree.runWith (sub : Frame → Option (Except Fault Frame.Result)) (env : Env) :
+statement after its call records are linked to its callees' statements. `sub` is given the call's
+index (the observation of its status word) with the child, so the caller's call records choose each
+child's statement. Where `sub` gives no result for a child the run is `off`: no child's `Frame.run`
+occurs in it. -/
+def Tree.runWith (sub : Nat → Frame → Option (Except Fault Frame.Result)) (env : Env) :
     Tree → Frame.State → Res
   | .charge n k, e =>
     if n ≤ e.machine.gasLeft then k.runWith sub env (setGas e (e.machine.gasLeft - n))
@@ -260,7 +262,7 @@ def Tree.runWith (sub : Frame → Option (Except Fault Frame.Result)) (env : Env
     | .done (.error (_, s)) => .halted (HaltView.of s)
     | .done (.ok s) => go s
     | .spawn child p =>
-      match sub child with
+      match sub i child with
       | none => .off
       | some x =>
         match resumeCaller env.ctx.block.rules child p x with
@@ -292,7 +294,7 @@ def Tree.runWith (sub : Frame → Option (Except Fault Frame.Result)) (env : Env
     | .done (.error (_, s)) => .halted (HaltView.of s)
     | .done (.ok s) => go s
     | .spawn child p =>
-      match sub child with
+      match sub i child with
       | none => .off
       | some x =>
         match resumeCaller env.ctx.block.rules child p x with
@@ -302,8 +304,8 @@ def Tree.runWith (sub : Frame → Option (Except Fault Frame.Result)) (env : Env
   | .revertR h x l, e => .reverted (Mem.range env h x l) e
 
 /-- A substitution of settled results that are the children's own, but for a halt's reason. -/
-def SubSound (sub : Frame → Option (Except Fault Frame.Result)) : Prop :=
-  ∀ child x, sub child = some x →
+def SubSound (sub : Nat → Frame → Option (Except Fault Frame.Result)) : Prop :=
+  ∀ i child x, sub i child = some x →
     (settled child).map Frame.Result.sansReason = x.map Frame.Result.sansReason
 
 /-- A result that is `off` or `r`. -/
@@ -311,7 +313,7 @@ def Res.OffOr (a r : Res) : Prop := a = .off ∨ a = r
 
 /-- **With sound results, the linked run is the run, or `off`**: `off` exactly where `sub` gives a
 child no result, or the tree does not describe the run. -/
-theorem Tree.runWith_offOr {sub : Frame → Option (Except Fault Frame.Result)} (hsub : SubSound sub)
+theorem Tree.runWith_offOr {sub : Nat → Frame → Option (Except Fault Frame.Result)} (hsub : SubSound sub)
     (env : Env) : ∀ (t : Tree) (e : Frame.State), (t.runWith sub env e).OffOr (t.run env e) := by
   intro t
   induction t with
@@ -383,13 +385,13 @@ theorem Tree.runWith_offOr {sub : Frame → Option (Except Fault Frame.Result)} 
     · exact Or.inr rfl
     · exact hgo s
     · dsimp only
-      cases hs : sub child with
+      cases hs : sub i child with
       | none => exact Or.inl rfl
       | some x =>
         dsimp only
         have hx : resumeCaller env.ctx.block.rules child p x =
             resumeCaller env.ctx.block.rules child p (settled child) := by
-          rw [← resumeCaller_sansReason env.ctx.block.rules child p x, ← hsub child x hs,
+          rw [← resumeCaller_sansReason env.ctx.block.rules child p x, ← hsub i child x hs,
             resumeCaller_sansReason]
         rw [hx]
         generalize resumeCaller env.ctx.block.rules child p (settled child) = y
@@ -427,13 +429,13 @@ theorem Tree.runWith_offOr {sub : Frame → Option (Except Fault Frame.Result)} 
     · exact Or.inr rfl
     · exact hgo s
     · dsimp only
-      cases hs : sub child with
+      cases hs : sub i child with
       | none => exact Or.inl rfl
       | some x =>
         dsimp only
         have hx : resumeCaller env.ctx.block.rules child p x =
             resumeCaller env.ctx.block.rules child p (settled child) := by
-          rw [← resumeCaller_sansReason env.ctx.block.rules child p x, ← hsub child x hs,
+          rw [← resumeCaller_sansReason env.ctx.block.rules child p x, ← hsub i child x hs,
             resumeCaller_sansReason]
         rw [hx]
         generalize resumeCaller env.ctx.block.rules child p (settled child) = y
@@ -469,8 +471,9 @@ def calleeSub (callee : Callees) (child : Frame) : Option (Except Fault Frame.Re
     | some r => Res.settled child r
     | none => none
 
-theorem calleeSub_sound {callee : Callees} (h : CalleesSound callee) : SubSound (calleeSub callee) := by
-  intro child x hx
+theorem calleeSub_sound {callee : Callees} (h : CalleesSound callee) : SubSound (fun _ => calleeSub callee) := by
+  intro _ child x hx
+  dsimp only at hx
   unfold calleeSub at hx
   split at hx
   · rename_i r hen
@@ -492,7 +495,7 @@ each, the two circuits publish and equate the fields of its `CallRecord`. -/
 theorem compose {env : Env} {σ : SymState} {t : Tree} (hcaller : Cont env σ t) {callee : Callees}
     (hcallees : CalleesSound callee) (s : Frame.State) (hm : Match env σ s) :
     (Res.of (Frame.run ⟨σ.pc, env.ctx, s⟩)).Agrees
-      (t.runWith (calleeSub callee) env (strip s)) := by
+      (t.runWith (fun _ => calleeSub callee) env (strip s)) := by
   exact (hcaller s hm).of_offOr (Tree.runWith_offOr (calleeSub_sound hcallees) env t (strip s))
 
 /-- The environment a callee's statement is read in: the child's context, the recipient's storage

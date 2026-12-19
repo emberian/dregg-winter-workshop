@@ -218,10 +218,10 @@ theorem settle_finished_noSD {child : Frame} (hk : child.message.kind = .call) (
 
 /-- **One call node of `Tree.noSD_runWith`**, for a call of any input, its outcome `o` on the caller's
 bare state, and the condition `cond` its resumed state is checked against. -/
-theorem noSD_call {subOk : Frame → Prop} {sub : Frame → Option (Except Fault Frame.Result)} {wd : Words}
+theorem noSD_call {subOk : Nat → Frame → Prop} {sub : Nat → Frame → Option (Except Fault Frame.Result)} {wd : Words}
     {env : Env} (hp : Priced env.ctx.block.rules)
-    (hsub : ∀ (child : Frame) (r : Frame.Result), child.message.kind = .call →
-      child.message.context.block = env.ctx.block → subOk child → sub child = some (.ok r) →
+    (hsub : ∀ (i : Nat) (child : Frame) (r : Frame.Result), child.message.kind = .call →
+      child.message.context.block = env.ctx.block → subOk i child → sub i child = some (.ok r) →
       NoSD child.checkpoint.substate → ∀ u, resSub r = some u → NoSD u)
     {k : Tree} {i : Nat} {to : Address} {e b : Frame.State} {o : MessageOp.Outcome} {cond : Frame.State → Prop}
     [DecidablePred cond]
@@ -230,8 +230,8 @@ theorem noSD_call {subOk : Frame → Prop} {sub : Frame → Option (Except Fault
     (hl : match (generalizing := false) o with
       | .done (.error _) => True
       | .done (.ok s) => cond s ∧ k.Linked subOk sub wd env (strip s)
-      | .spawn child p => subOk child ∧ XferOk child.message (wd.caller i) (wd.callee i) ∧
-          ∀ x, sub child = some x → (∃ r, x = .ok r) ∧
+      | .spawn child p => subOk i child ∧ XferOk child.message (wd.caller i) (wd.callee i) ∧
+          ∀ x, sub i child = some x → (∃ r, x = .ok r) ∧
             ∀ s, resumeCaller env.ctx.block.rules child p x = .ok s → cond s ∧ k.Linked subOk sub wd env (strip s))
     (he : NoSD e.substate) (hcs : CallSubPost (callSub env.ctx.block.rules e.world.state to e.substate) o)
     (hpost : CallPost b o) (hctx : ∀ child p, o = .spawn child p → child.message.context.block = env.ctx.block) :
@@ -239,7 +239,7 @@ theorem noSD_call {subOk : Frame → Prop} {sub : Frame → Option (Except Fault
       | .done (.error (_, s)) => Res.halted (HaltView.of s)
       | .done (.ok s) => if cond s then k.runWith sub env (strip s) else .off
       | .spawn child p =>
-        match sub child with
+        match sub i child with
         | none => .off
         | some x =>
           match resumeCaller env.ctx.block.rules child p x with
@@ -257,7 +257,7 @@ theorem noSD_call {subOk : Frame → Prop} {sub : Frame → Option (Except Fault
     exact ih _ hk (by show NoSD s0.substate; rw [hcs]; exact hu) out s h
   · obtain ⟨hsubOk, _, hres⟩ := hl
     obtain ⟨_, hkind⟩ := hpost
-    cases hx : sub child with
+    cases hx : sub i child with
     | none => rw [hx] at h; cases h
     | some x =>
       rw [hx] at h
@@ -275,7 +275,7 @@ theorem noSD_call {subOk : Frame → Prop} {sub : Frame → Option (Except Fault
         rw [if_pos hloc] at h
         have hcp : NoSD child.checkpoint.substate := by rw [hcs]; exact hu
         have hns : NoSD s'.substate :=
-          resumeCaller_noSD hsg hrc hcp (hsub child r hkind (hctx child p rfl) hsubOk hx hcp)
+          resumeCaller_noSD hsg hrc hcp (hsub i child r hkind (hctx child p rfl) hsubOk hx hcp)
         exact ih _ hk hns out s h
 
 /-- **A linked run schedules no self-destruct.** Under rules with EIP-2929 access and one gas
@@ -283,10 +283,10 @@ dimension: along the linked run of `t` from `e` (no creation, no `SELFDESTRUCT`)
 nothing and every linked call child whose checkpoint schedules nothing is settled by `sub` to a
 success that schedules nothing (`hsub`), a finished run schedules nothing. Who discharges `hsub`:
 the children's own statements (`KeyTree.res_noSD`). -/
-theorem Tree.noSD_runWith {subOk : Frame → Prop} {sub : Frame → Option (Except Fault Frame.Result)} {wd : Words}
+theorem Tree.noSD_runWith {subOk : Nat → Frame → Prop} {sub : Nat → Frame → Option (Except Fault Frame.Result)} {wd : Words}
     {env : Env} (hp : Priced env.ctx.block.rules)
-    (hsub : ∀ (child : Frame) (r : Frame.Result), child.message.kind = .call →
-      child.message.context.block = env.ctx.block → subOk child → sub child = some (.ok r) →
+    (hsub : ∀ (i : Nat) (child : Frame) (r : Frame.Result), child.message.kind = .call →
+      child.message.context.block = env.ctx.block → subOk i child → sub i child = some (.ok r) →
       NoSD child.checkpoint.substate → ∀ u, resSub r = some u → NoSD u) :
     ∀ (t : Tree) (e : Frame.State), t.metered = true → t.Linked subOk sub wd env e → NoSD e.substate →
       ∀ out s, t.runWith sub env e = .finished out s → NoSD s.substate := by
@@ -375,7 +375,7 @@ theorem Tree.noSD_runWith {subOk : Frame → Prop} {sub : Frame → Option (Exce
     intro e hmt hl he out s h
     simp only [Tree.metered, Bool.and_eq_true, beq_iff_eq] at hmt
     obtain ⟨hlen, hmt⟩ := hmt
-    obtain ⟨⟨m, hm⟩, hl⟩ := hl
+    obtain ⟨⟨m, hm⟩, _, hl⟩ := hl
     simp only [Tree.runWith] at h
     exact noSD_call hp hsub (fun e => ih e hmt) hl he
       (step_callSub hp (n := args.length) hlen _ (by simp [bareCall, Frame.State.withMachine]))
@@ -384,7 +384,7 @@ theorem Tree.noSD_runWith {subOk : Frame → Prop} {sub : Frame → Option (Exce
     intro e hmt hl he out s h
     simp only [Tree.metered, Bool.and_eq_true, beq_iff_eq] at hmt
     obtain ⟨hlen, hmt⟩ := hmt
-    obtain ⟨⟨m, hm⟩, hl⟩ := hl
+    obtain ⟨⟨m, hm⟩, _, hl⟩ := hl
     simp only [Tree.runWith] at h
     exact noSD_call hp hsub (fun e => ih e hmt) hl he
       (step_callSub hp (n := args.length) hlen _ (by simp [bareCall, Frame.State.withMachine]))
@@ -440,7 +440,7 @@ theorem KeyTree.res_noSD : ∀ (T : KeyTree) (cr : Frame.Running) (r : Res), Pri
     obtain ⟨hlk, hM, _⟩ := hl t env hst
     intro out s hfin
     refine Tree.noSD_runWith hp' ?_ t (strip cr.state) hM.1 hlk he out s hfin
-    intro child r0 hk hblk hok hx hcp u hu
+    intro i child r0 hk hblk hok hx hcp u hu
     simp only [CallTree.sub] at hx
     cases hen : enter child with
     | done x' =>
@@ -454,36 +454,22 @@ theorem KeyTree.res_noSD : ∀ (T : KeyTree) (cr : Frame.Running) (r : Res), Pri
       obtain ⟨rr, hrr, hset⟩ := Option.bind_eq_some_iff.mp hx
       have hpc : Priced cr'.context.block.rules := by rw [(enter_run hen).2.1, hblk]; exact hp'
       have hsgc : child.message.context.block.rules.stateGas = none := by rw [hblk]; exact hp'.stateGas
-      exact settled_noSD hk hsgc hset (KeyTree.first_noSD kids cr' rr hpc hok hrr (enter_run_noSD hen hcp)) u hu
-theorem KeyTree.first_noSD : ∀ (ks : List KeyTree) (cr : Frame.Running) (r : Res), Priced cr.context.block.rules →
-    KeyTree.FirstLinked ks cr → CallTree.first (KeyTree.toCalls ks) cr = some r → NoSD cr.state.substate →
-    ∀ out s, r = .finished out s → NoSD s.substate
-  | [], _, _, _, h, _, _ => h.elim
-  | k :: ks, cr, r, hp, hl, hr, he => by
-    simp only [KeyTree.toCalls, CallTree.first] at hr
-    cases hres : k.toCall.res cr with
-    | some r' =>
-      rw [hres] at hr
-      simp only [Option.some.injEq] at hr
-      subst hr
-      have hk : k.Linked cr := by
-        rcases hl with ⟨_, h⟩ | ⟨h, _⟩
-        · exact h
-        · exfalso; rw [KeyTree.toCall_res, h] at hres; cases hres
-      exact KeyTree.res_noSD k cr _ hp hk hres he
-    | none =>
-      rw [hres] at hr
-      have hl' : KeyTree.FirstLinked ks cr := by
-        rcases hl with ⟨h, _⟩ | ⟨_, h⟩
-        · exfalso; apply h
-          rw [KeyTree.toCall_res] at hres
-          cases hst : k.stmt cr with
-          | none => rfl
-          | some _ => rw [hst] at hres; cases hres
-        · exact h
-      exact KeyTree.first_noSD ks cr r hp hl' hr he
+      exact settled_noSD hk hsgc hset (KeyTree.resAt_noSD kids i cr' rr hpc hok hrr (enter_run_noSD hen hcp)) u hu
+theorem KeyTree.resAt_noSD : ∀ (ks : List KeyTree) (i : Nat) (cr : Frame.Running) (r : Res),
+    Priced cr.context.block.rules → KeyTree.LinkedAt ks i cr → CallTree.resAt (KeyTree.toCalls ks) i cr = some r →
+    NoSD cr.state.substate → ∀ out s, r = .finished out s → NoSD s.substate
+  | [], _, _, _, _, h, _, _ => h.elim
+  | k :: ks, i, cr, r, hp, hl, hr, he => by
+    simp only [KeyTree.LinkedAt] at hl
+    simp only [KeyTree.toCalls, CallTree.resAt] at hr
+    rw [KeyTree.idx_toCall] at hr
+    by_cases hi : k.call = i
+    · rw [if_pos hi] at hl hr
+      exact KeyTree.res_noSD k cr r hp hl.2 hr he
+    · rw [if_neg hi] at hl hr
+      exact KeyTree.resAt_noSD ks i cr r hp hl hr he
 end
 
-#assert_std_axioms settled_noSD KeyTree.res_noSD KeyTree.first_noSD
+#assert_std_axioms settled_noSD KeyTree.res_noSD KeyTree.resAt_noSD
 
 end Dreggference.Evm.Sym

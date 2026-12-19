@@ -853,14 +853,38 @@ def keepOf : Option (Except Fault Frame.Result) → Bool
 def delegateOf (rules : ForkRules) (st : State) (to : Address) : Option Address :=
   if rules.delegationEnabled then getDelegatedCodeAddress (st.get to).code else none
 
+/-- The account call `i`'s code delegates to, where the fork resolves delegations, read off the
+published code of its code address (`Words.ccode`). -/
+def delegateW (rules : ForkRules) (wd : Words) (i : Nat) : Option Address :=
+  if rules.delegationEnabled then getDelegatedCodeAddress (wd.ccode i) else none
+
 /-- **The warmth a call instruction's price reads** (`touch`): its code address, cold as call `i`'s
-cold bit says (`GasWords.cold`), and the account its code delegates to, cold as `GasWords.dcold`
-says. -/
-def callTouch (env : Env) (vs : List U256) (i : Nat) (st : State) : List Acc :=
+cold bit says (`GasWords.cold`), and the account `dl` its code delegates to, cold as
+`GasWords.dcold` says. -/
+def callTouch (env : Env) (vs : List U256) (i : Nat) (dl : Option Address) : List Acc :=
   .touch (.acct (vs.getD 1 0).toAddress) (!env.gas.cold i) ::
-    match env.gas.dcold i, delegateOf env.ctx.block.rules st (vs.getD 1 0).toAddress with
+    match env.gas.dcold i, dl with
     | some c, some d => [.touch (.acct d) (!c)]
     | _, _ => []
+
+/-- **The accounts a call instruction reads, with their published words**: the code address
+(`Words.code`), the account its published code delegates to (`Words.dlg`), and for a nonzero value
+transfer the caller (`Words.caller`, its balance decides whether the call fails at entry): the keys
+of `callKeys`, each read with the word the frame publishes for it. -/
+def callReads (rules : ForkRules) (ctx : CallContext) (op : MessageOp) (vs : List U256) (wd : Words)
+    (i : Nat) : List Acc :=
+  .rd (.acct (vs.getD 1 0).toAddress) (.acct (wd.code i)) ::
+    ((((delegateW rules wd i).map fun d => (Key.acct d, Val.acct (wd.dlg i))).toList ++
+      (if movesValue op = true ∧ vs.getD 2 0 ≠ 0 then [(Key.acct ctx.recipient, Val.acct (wd.caller i))] else [])).map
+      fun p => .rd p.1 p.2)
+
+/-- **What a call's published words say of its code address**: its code is the code table's for the
+account word's code hash, it is empty exactly as the gas words say (`GasWords.empty`), and its code
+delegates exactly where the gas words price a delegate (`GasWords.dcold`). A check on published
+words. -/
+def CallCode (env : Env) (wd : Words) (i : Nat) : Prop :=
+  kec (wd.ccode i).data.toList = (wd.code i).code ∧ env.gas.empty i = decide (wd.code i = emptyW) ∧
+    (env.gas.dcold i).isSome = (delegateW env.ctx.block.rules wd i).isSome
 
 /-- **The warmth an observing instruction's price reads** (`touch`): the account of `BALANCE`,
 `EXTCODESIZE`, `EXTCODEHASH`, cold as its observation's cold bit says; the slot of `SLOAD`, warm as
@@ -912,7 +936,7 @@ and reads the new address's account, and, past the collision check, is its child
 account set up, the value transfer, the child's accesses and the code deposit (`depAcc`). A touch
 comes before the instruction's charge, as Jaune warms before it charges. Logs are outside the
 view. -/
-def Tree.acc (subAcc : Frame → List Acc) (sub : Frame → Option (Except Fault Frame.Result)) (wd : Words)
+def Tree.acc (subAcc : Nat → Frame → List Acc) (sub : Nat → Frame → Option (Except Fault Frame.Result)) (wd : Words)
     (env : Env) (orig : U256 → U256) : Tree → Gauge → Frame.State → List Acc
   | .charge n k, G, e =>
     if n ≤ e.machine.gasLeft then k.acc subAcc sub wd env orig { G with gas := G.gas - n } (setGas e (e.machine.gasLeft - n))
@@ -962,14 +986,14 @@ def Tree.acc (subAcc : Frame → List Acc) (sub : Frame → Option (Except Fault
     let G' := (callMeter env.ctx.block.rules env op vs (msize.eval env) i G).getD G
     match callArity op with
     | some _ =>
-      callTouch env vs i e.world.state ++
-      selfRd (view e.world.state) (callKeys env.ctx.block.rules env.ctx op vs e.world.state) ++
+      callTouch env vs i (delegateW env.ctx.block.rules wd i) ++
+      callReads env.ctx.block.rules env.ctx op vs wd i ++
       match MessageOp.step env.ctx b op with
       | .done (.error _) => []
       | .done (.ok s) => k.acc subAcc sub wd env orig G' (strip s)
       | .spawn child p =>
-        .frame (xferAcc child.message (wd.caller i) (wd.callee i) ++ subAcc child) (keepOf (sub child)) ::
-          match sub child with
+        .frame (xferAcc child.message (wd.caller i) (wd.callee i) ++ subAcc i child) (keepOf (sub i child)) ::
+          match sub i child with
           | none => []
           | some x =>
             match resumeCaller env.ctx.block.rules child p x with
@@ -994,8 +1018,8 @@ def Tree.acc (subAcc : Frame → List Acc) (sub : Frame → Option (Except Fault
         .frame (.rd (.acct na) (view child.checkpoint.world.state (.acct na)) ::
           .wr (.acct na) (view (child.checkpoint.world.createSetUp na).state (.acct na)) ::
           (xferAcc child.message (wd.caller i) (acctOf (view (child.checkpoint.world.createSetUp na).state (.acct na))) ++
-            subAcc child ++ depAcc na (sub child))) (keepOf (sub child)) ::
-          match sub child with
+            subAcc i child ++ depAcc na (sub i child))) (keepOf (sub i child)) ::
+          match sub i child with
           | none => []
           | some x =>
             match resumeCaller env.ctx.block.rules child p x with
@@ -1017,14 +1041,14 @@ def Tree.acc (subAcc : Frame → List Acc) (sub : Frame → Option (Except Fault
     let G' := (callMeter env.ctx.block.rules env op vs (msize.eval env) i G).getD G
     match callArity op with
     | some _ =>
-      callTouch env vs i e.world.state ++
-      selfRd (view e.world.state) (callKeys env.ctx.block.rules env.ctx op vs e.world.state) ++
+      callTouch env vs i (delegateW env.ctx.block.rules wd i) ++
+      callReads env.ctx.block.rules env.ctx op vs wd i ++
       match MessageOp.step env.ctx b op with
       | .done (.error _) => []
       | .done (.ok s) => k.acc subAcc sub wd env orig G' (strip s)
       | .spawn child p =>
-        .frame (xferAcc child.message (wd.caller i) (wd.callee i) ++ subAcc child) (keepOf (sub child)) ::
-          match sub child with
+        .frame (xferAcc child.message (wd.caller i) (wd.callee i) ++ subAcc i child) (keepOf (sub i child)) ::
+          match sub i child with
           | none => []
           | some x =>
             match resumeCaller env.ctx.block.rules child p x with
@@ -1040,7 +1064,7 @@ returns the environment's words; every `EXTCODECOPY` copies the environment's by
 literal input or of a memory range) is a call instruction (not a creation), its child is linked
 (`subOk`), its transfer leaves no account empty, its settled result is not a fault, and the caller
 resumes with the environment's status word and return data; the frame ends without `SELFDESTRUCT`. -/
-def Tree.Linked (subOk : Frame → Prop) (sub : Frame → Option (Except Fault Frame.Result)) (wd : Words)
+def Tree.Linked (subOk : Nat → Frame → Prop) (sub : Nat → Frame → Option (Except Fault Frame.Result)) (wd : Words)
     (env : Env) : Tree → Frame.State → Prop
   | .charge n k, e => n ≤ e.machine.gasLeft → k.Linked subOk sub wd env (setGas e (e.machine.gasLeft - n))
   | .grow n sz rs k, e =>
@@ -1068,13 +1092,13 @@ def Tree.Linked (subOk : Frame → Prop) (sub : Frame → Option (Except Fault F
     let after : Frame.State → Prop := fun s =>
       (s.machine.stack = [env.obs i] ∧ s.machine.returnData = env.rd i ∧ (env.rd i).length < W ∧
         min (callArg op vs 3) (env.rd i).length = n) ∧ k.Linked subOk sub wd env (strip s)
-    (∃ m, callArity op = some m) ∧
+    (∃ m, callArity op = some m) ∧ CallCode env wd i ∧
     match MessageOp.step env.ctx (bareCall e vs (msize.eval env) (callArg op vs 0) (input.bytes env)) op with
     | .done (.error _) => True
     | .done (.ok s) => after s
     | .spawn child p =>
-      subOk child ∧ XferOk child.message (wd.caller i) (wd.callee i) ∧
-        ∀ x, sub child = some x → (∃ r, x = .ok r) ∧
+      subOk i child ∧ XferOk child.message (wd.caller i) (wd.callee i) ∧
+        ∀ x, sub i child = some x → (∃ r, x = .ok r) ∧
           ∀ s, resumeCaller env.ctx.block.rules child p x = .ok s → after s
   | .ret _ _, _ | .revert _ _, _ | .stop, _ | .invalid, _ => True
   | .selfdestruct _ _, _ => False
@@ -1091,14 +1115,14 @@ def Tree.Linked (subOk : Frame → Prop) (sub : Frame → Option (Except Fault F
     let after : Frame.State → Prop := fun s =>
       (s.machine.stack = [env.obs i] ∧ s.machine.returnData = env.rd i ∧ (env.rd i).length < W) ∧
         k.Linked subOk sub wd env (strip s)
-    (∃ m, callArity op = some m) ∧
+    (∃ m, callArity op = some m) ∧ CallCode env wd i ∧
     match MessageOp.step env.ctx (bareCall e vs (msize.eval env) (callArg op vs 0)
         ((List.range (callArg op vs 1)).map fun q => h.byte env (callArg op vs 0 + q))) op with
     | .done (.error _) => True
     | .done (.ok s) => after s
     | .spawn child p =>
-      subOk child ∧ XferOk child.message (wd.caller i) (wd.callee i) ∧
-        ∀ x, sub child = some x → (∃ r, x = .ok r) ∧
+      subOk i child ∧ XferOk child.message (wd.caller i) (wd.callee i) ∧
+        ∀ x, sub i child = some x → (∃ r, x = .ok r) ∧
           ∀ s, resumeCaller env.ctx.block.rules child p x = .ok s → after s
   | .retR _ _ _, _ | .revertR _ _ _, _ => True
 
@@ -1115,11 +1139,29 @@ theorem steps_effTouch {f : Key → Val} {env : Env} {G : Gauge} {op : PlainOp} 
     {es : List Acc} : Acc.steps f (effTouch env G op vs out ++ es) = Acc.steps f es := by
   unfold effTouch; split <;> rfl
 
-theorem steps_callTouch {f : Key → Val} {env : Env} {vs : List U256} {i : Nat} {st : State} {es : List Acc} :
-    Acc.steps f (callTouch env vs i st ++ es) = Acc.steps f es := by
+theorem steps_callTouch {f : Key → Val} {env : Env} {vs : List U256} {i : Nat} {dl : Option Address} {es : List Acc} :
+    Acc.steps f (callTouch env vs i dl ++ es) = Acc.steps f es := by
   unfold callTouch; split <;> rfl
 
-#assert_std_axioms steps_append
+/-- Reads replay without changing the view, where they see its words. -/
+theorem steps_rdList {f g : Key → Val} : ∀ (xs : List (Key × Val)) (rest : List Acc),
+    Acc.steps f ((xs.map fun p => Acc.rd p.1 p.2) ++ rest) = some g → Acc.steps f rest = some g
+  | [], _, h => h
+  | _ :: xs, rest, h => by
+    simp only [List.map_cons, List.cons_append] at h
+    exact steps_rdList xs rest (steps_rd h).2
+
+/-- **A call's reads replay where the view holds its published code address word.** -/
+theorem steps_callReads {f g : Key → Val} {rules : ForkRules} {ctx : CallContext} {op : MessageOp}
+    {vs : List U256} {wd : Words} {i : Nat} {rest : List Acc}
+    (h : Acc.steps f (callReads rules ctx op vs wd i ++ rest) = some g) :
+    f (.acct (vs.getD 1 0).toAddress) = .acct (wd.code i) ∧ Acc.steps f rest = some g := by
+  unfold callReads at h
+  simp only [List.cons_append] at h
+  obtain ⟨h1, h2⟩ := steps_rd h
+  exact ⟨h1, steps_rdList _ rest h2⟩
+
+#assert_std_axioms steps_append steps_callReads
 
 
 /-! ## The first access of every key is a read -/
@@ -1142,9 +1184,21 @@ theorem effTouch_readsFirst {env : Env} {G : Gauge} {op : PlainOp} {vs : List U2
     {es : List Acc} (h : Acc.ReadsFirst es) : Acc.ReadsFirst (effTouch env G op vs out ++ es) := by
   unfold effTouch; split <;> first | exact Acc.ReadsFirst.cons_touch h | exact h
 
-theorem callTouch_readsFirst {env : Env} {vs : List U256} {i : Nat} {st : State} {es : List Acc}
-    (h : Acc.ReadsFirst es) : Acc.ReadsFirst (callTouch env vs i st ++ es) := by
+theorem callTouch_readsFirst {env : Env} {vs : List U256} {i : Nat} {dl : Option Address} {es : List Acc}
+    (h : Acc.ReadsFirst es) : Acc.ReadsFirst (callTouch env vs i dl ++ es) := by
   unfold callTouch; split <;> exact Acc.ReadsFirst.cons_touch (by first | exact Acc.ReadsFirst.cons_touch h | exact h)
+
+theorem rdList_readsFirst : ∀ (xs : List (Key × Val)) {es : List Acc}, Acc.ReadsFirst es →
+    Acc.ReadsFirst ((xs.map fun p => Acc.rd p.1 p.2) ++ es)
+  | [], _, h => h
+  | _ :: xs, _, h => Acc.ReadsFirst.cons_rd (rdList_readsFirst xs h)
+
+theorem callReads_readsFirst {rules : ForkRules} {ctx : CallContext} {op : MessageOp} {vs : List U256}
+    {wd : Words} {i : Nat} {es : List Acc} (h : Acc.ReadsFirst es) :
+    Acc.ReadsFirst (callReads rules ctx op vs wd i ++ es) := by
+  unfold callReads
+  simp only [List.cons_append]
+  exact Acc.ReadsFirst.cons_rd (rdList_readsFirst _ h)
 
 theorem depAcc_readsFirst (na : Address) (x : Option (Except Fault Frame.Result)) : Acc.ReadsFirst (depAcc na x) := by
   unfold depAcc; split
@@ -1156,8 +1210,8 @@ word before its write, a value transfer reads each account before it writes it, 
 the creator's and the new address's accounts before it writes them. So the first access of a slot
 the frame stores to is a read, and the slot's original word, which Jaune prices `SSTORE` against,
 is a net read of the transaction (`Acc.net_first`). -/
-theorem Tree.acc_readsFirst {subAcc : Frame → List Acc} {sub : Frame → Option (Except Fault Frame.Result)}
-    {wd : Words} {env : Env} {orig : U256 → U256} (hsub : ∀ child, Acc.ReadsFirst (subAcc child)) :
+theorem Tree.acc_readsFirst {subAcc : Nat → Frame → List Acc} {sub : Nat → Frame → Option (Except Fault Frame.Result)}
+    {wd : Words} {env : Env} {orig : U256 → U256} (hsub : ∀ i child, Acc.ReadsFirst (subAcc i child)) :
     ∀ (t : Tree) (G : Gauge) (e : Frame.State), Acc.ReadsFirst (t.acc subAcc sub wd env orig G e) := by
   intro t
   induction t with
@@ -1196,7 +1250,7 @@ theorem Tree.acc_readsFirst {subAcc : Frame → List Acc} {sub : Frame → Optio
   | call op args msize input i n k ih =>
     intro G e; simp only [Tree.acc, List.cons_append, List.append_assoc]
     have hcont : ∀ (child : Frame) (p : Pending) (G' : Gauge), Acc.ReadsFirst
-        (match sub child with
+        (match sub i child with
           | none => []
           | some x =>
             match resumeCaller env.ctx.block.rules child p x with
@@ -1209,11 +1263,11 @@ theorem Tree.acc_readsFirst {subAcc : Frame → List Acc} {sub : Frame → Optio
         · exact Acc.ReadsFirst.nil
         · exact ih _ _
     split
-    · refine callTouch_readsFirst (Acc.ReadsFirst.append (selfRd_readsFirst _ _) ?_)
+    · refine callTouch_readsFirst (callReads_readsFirst ?_)
       split
       · exact Acc.ReadsFirst.nil
       · exact ih _ _
-      · exact Acc.ReadsFirst.frame (Acc.ReadsFirst.append (xferAcc_readsFirst _ _ _) (hsub _)) (hcont _ _ _)
+      · exact Acc.ReadsFirst.frame (Acc.ReadsFirst.append (xferAcc_readsFirst _ _ _) (hsub _ _)) (hcont _ _ _)
     · split
       · exact Acc.ReadsFirst.cons_rd Acc.ReadsFirst.nil
       · split
@@ -1221,7 +1275,7 @@ theorem Tree.acc_readsFirst {subAcc : Frame → List Acc} {sub : Frame → Optio
         · exact Acc.ReadsFirst.rd_wr (Acc.ReadsFirst.cons_touch (Acc.ReadsFirst.cons_rd (ih _ _)))
       · refine Acc.ReadsFirst.rd_wr (Acc.ReadsFirst.cons_touch (Acc.ReadsFirst.cons_rd
           (Acc.ReadsFirst.frame (Acc.ReadsFirst.rd_wr ?_) (hcont _ _ _))))
-        exact Acc.ReadsFirst.append (xferAcc_readsFirst _ _ _) (Acc.ReadsFirst.append (hsub _) (depAcc_readsFirst _ _))
+        exact Acc.ReadsFirst.append (xferAcc_readsFirst _ _ _) (Acc.ReadsFirst.append (hsub _ _) (depAcc_readsFirst _ _))
   | ret _ _ => intro _ _; exact Acc.ReadsFirst.nil
   | revert _ _ => intro _ _; exact Acc.ReadsFirst.nil
   | stop => intro _ _; exact Acc.ReadsFirst.nil
@@ -1234,11 +1288,11 @@ theorem Tree.acc_readsFirst {subAcc : Frame → List Acc} {sub : Frame → Optio
   | callR op args msize hm i k ih =>
     intro G e; simp only [Tree.acc, List.cons_append, List.append_assoc]
     split
-    · refine callTouch_readsFirst (Acc.ReadsFirst.append (selfRd_readsFirst _ _) ?_)
+    · refine callTouch_readsFirst (callReads_readsFirst ?_)
       split
       · exact Acc.ReadsFirst.nil
       · exact ih _ _
-      · refine Acc.ReadsFirst.frame (Acc.ReadsFirst.append (xferAcc_readsFirst _ _ _) (hsub _)) ?_
+      · refine Acc.ReadsFirst.frame (Acc.ReadsFirst.append (xferAcc_readsFirst _ _ _) (hsub _ _)) ?_
         split
         · exact Acc.ReadsFirst.nil
         · split

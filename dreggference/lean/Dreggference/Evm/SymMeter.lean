@@ -290,23 +290,23 @@ refund; or a child whose published ending `cend child` (its gas left, and what i
 caller's refund counter) is the call's `cgas` and `cref`. `K` is what the rest of the frame needs of
 the state the caller resumes with. The child's own result is not here: that its settled result has
 the published ending is the child's statement, proved along the run (`CallEnds`). -/
-def CallMatch (sub : Frame → Option (Except Fault Frame.Result)) (env : Env) (cend : Frame → Nat × Int)
+def CallMatch (sub : Nat → Frame → Option (Except Fault Frame.Result)) (env : Env) (cend : Nat → Frame → Nat × Int)
     (i : Nat) (K : Frame.State → Prop) : MessageOp.Outcome → Prop
   | .done (.error _) => True
   | .done (.ok s) => env.gas.fail i = true ∧ env.gas.cref i = 0 ∧ K (strip s)
-  | .spawn child p => env.gas.fail i = false ∧ env.gas.cgas i = (cend child).1 ∧
-      env.gas.cref i = (cend child).2 ∧
-      ∀ x, sub child = some x → ∀ s, resumeCaller env.ctx.block.rules child p x = .ok s → K (strip s)
+  | .spawn child p => env.gas.fail i = false ∧ env.gas.cgas i = (cend i child).1 ∧
+      env.gas.cref i = (cend i child).2 ∧
+      ∀ x, sub i child = some x → ∀ s, resumeCaller env.ctx.block.rules child p x = .ok s → K (strip s)
 
 /-- What a call node's child does, along the run: a spawned child's settled result is a result (not
 a fault) whose gas left and refund are its published ending `cend child`, and `Q` holds of the state
 the caller resumes with. -/
-def CallEnds (sub : Frame → Option (Except Fault Frame.Result)) (rules : ForkRules) (cend : Frame → Nat × Int)
+def CallEnds (sub : Nat → Frame → Option (Except Fault Frame.Result)) (rules : ForkRules) (cend : Nat → Frame → Nat × Int) (i : Nat)
     (Q : Frame.State → Prop) : MessageOp.Outcome → Prop
   | .done (.error _) => True
   | .done (.ok s) => Q (strip s)
-  | .spawn child p => ∀ x, sub child = some x →
-      (∃ r, x = .ok r ∧ r.gasLeft = (cend child).1 ∧ refundOf r = (cend child).2) ∧
+  | .spawn child p => ∀ x, sub i child = some x →
+      (∃ r, x = .ok r ∧ r.gasLeft = (cend i child).1 ∧ refundOf r = (cend i child).2) ∧
       ∀ s, resumeCaller rules child p x = .ok s → Q (strip s)
 
 /-- The nodes the meter covers. -/
@@ -348,7 +348,7 @@ theorem Res.kind_of_resume {rules : ForkRules} (hsg : rules.stateGas = none) {ch
 frame state and child results `sub`, a metered tree's run that finishes reaches a return or stop
 (`Tree.kind` is `some true`), and one that reverts reaches a revert (`some false`): at a call, a
 resumption that does not go on is a halt (`resumeCaller_halted`). -/
-theorem Tree.kind_runWith (sub : Frame → Option (Except Fault Frame.Result)) (env : Env)
+theorem Tree.kind_runWith (sub : Nat → Frame → Option (Except Fault Frame.Result)) (env : Env)
     (hsg : env.ctx.block.rules.stateGas = none) :
     ∀ (t : Tree) (e : Frame.State), t.metered = true →
       (t.runWith sub env e).kind = none ∨ (t.runWith sub env e).kind = t.kind env := by
@@ -372,7 +372,7 @@ theorem Tree.kind_runWith (sub : Frame → Option (Except Fault Frame.Result)) (
       · exact ih _ hmt.2
       · exact Or.inl rfl
     · dsimp only
-      cases sub child with
+      cases sub i child with
       | none => exact Or.inl rfl
       | some x =>
         dsimp only
@@ -393,7 +393,7 @@ theorem Tree.kind_runWith (sub : Frame → Option (Except Fault Frame.Result)) (
       · exact ih _ hmt.2
       · exact Or.inl rfl
     · dsimp only
-      cases sub child with
+      cases sub i child with
       | none => exact Or.inl rfl
       | some x =>
         dsimp only
@@ -446,8 +446,8 @@ the account an observing instruction, `EXTCODECOPY` or a call reads; at a call, 
 its price reads (`CallWords`), its entry failure, and that its `cgas` and `cref` are the spawned
 child's published ending `cend child` (`CallMatch`). Nothing is said of a key no instruction reads, so the meter's gauge after a call
 (`GasWords.warm`, `GasWords.cur`) need agree with the state only where the frame next reads it. -/
-def Tree.GasMatch (sub : Frame → Option (Except Fault Frame.Result)) (env : Env) (orig : U256 → U256)
-    (cend : Frame → Nat × Int) :
+def Tree.GasMatch (sub : Nat → Frame → Option (Except Fault Frame.Result)) (env : Env) (orig : U256 → U256)
+    (cend : Nat → Frame → Nat × Int) :
     Tree → Gauge → Frame.State → Prop
   | .charge n k, G, e =>
     n ≤ e.machine.gasLeft → k.GasMatch sub env orig cend { G with gas := G.gas - n } (setGas e (e.machine.gasLeft - n))
@@ -513,7 +513,7 @@ def Tree.GasMatch (sub : Frame → Option (Except Fault Frame.Result)) (env : En
 with children settled by `sub`: every spawned child's settled result is a result whose gas left and
 refund are `cend child` (`CallEnds`). Who discharges it: the children's own statements, along the
 run (`CallTreeGas.Tree.acc_gas`, from the children's accesses replaying). -/
-def Tree.ChildEnds (sub : Frame → Option (Except Fault Frame.Result)) (env : Env) (cend : Frame → Nat × Int) :
+def Tree.ChildEnds (sub : Nat → Frame → Option (Except Fault Frame.Result)) (env : Env) (cend : Nat → Frame → Nat × Int) :
     Tree → Frame.State → Prop
   | .charge n k, e => n ≤ e.machine.gasLeft → k.ChildEnds sub env cend (setGas e (e.machine.gasLeft - n))
   | .grow n sz rs k, e =>
@@ -539,12 +539,12 @@ def Tree.ChildEnds (sub : Frame → Option (Except Fault Frame.Result)) (env : E
   | .extcopy args msize _ k, e =>
     ∀ s, PlainOp.stepCore 0 env.ctx (bareCall e (args.map (·.eval env)) (msize.eval env) 0 []) .extcodecopy = .ok s →
       k.ChildEnds sub env cend (strip s)
-  | .call op args msize input _ _ k, e =>
-    CallEnds sub env.ctx.block.rules cend (k.ChildEnds sub env cend)
+  | .call op args msize input i _ k, e =>
+    CallEnds sub env.ctx.block.rules cend i (k.ChildEnds sub env cend)
       (MessageOp.step env.ctx (bareCall e (args.map (fun x : Expr => x.eval env))
         (msize.eval env) (callArg op (args.map (fun x : Expr => x.eval env)) 0) (input.bytes env)) op)
-  | .callR op args msize h _ k, e =>
-    CallEnds sub env.ctx.block.rules cend (k.ChildEnds sub env cend)
+  | .callR op args msize h i k, e =>
+    CallEnds sub env.ctx.block.rules cend i (k.ChildEnds sub env cend)
       (MessageOp.step env.ctx (bareCall e (args.map (fun x : Expr => x.eval env))
         (msize.eval env) (callArg op (args.map (fun x : Expr => x.eval env)) 0)
         ((List.range (callArg op (args.map (fun x : Expr => x.eval env)) 1)).map
@@ -755,8 +755,8 @@ theorem effMeter_agree {rules : ForkRules} {env : Env} {op : PlainOp} {vs : List
 
 /-- One call node of `Tree.meter_runWith`, for any continuation `go` of the caller that is `off` or
 runs the rest. -/
-theorem meter_call_node (sub : Frame → Option (Except Fault Frame.Result)) (env : Env)
-    (hp : Priced env.ctx.block.rules) (orig : U256 → U256) (cend : Frame → Nat × Int) (op : MessageOp)
+theorem meter_call_node (sub : Nat → Frame → Option (Except Fault Frame.Result)) (env : Env)
+    (hp : Priced env.ctx.block.rules) (orig : U256 → U256) (cend : Nat → Frame → Nat × Int) (op : MessageOp)
     (vs : List U256) (hl : callArity op = some vs.length) (msize i : Nat) (input : Bytes) (G : Gauge)
     (e : Frame.State) (k : Tree)
     (hgas : G.gas = e.machine.gasLeft) (hrf : G.refund = e.substate.refund)
@@ -767,14 +767,14 @@ theorem meter_call_node (sub : Frame → Option (Except Fault Frame.Result)) (en
     (hw : CallWords env vs i e)
     (hm : CallMatch sub env cend i (fun s => ∀ G', callMeter env.ctx.block.rules env op vs msize i G = some G' →
         k.GasMatch sub env orig cend G' s) (MessageOp.step env.ctx (bareCall e vs msize (callArg op vs 0) input) op))
-    (hce : CallEnds sub env.ctx.block.rules cend (k.ChildEnds sub env cend)
+    (hce : CallEnds sub env.ctx.block.rules cend i (k.ChildEnds sub env cend)
       (MessageOp.step env.ctx (bareCall e vs msize (callArg op vs 0) input) op)) :
     MeterOk ((callMeter env.ctx.block.rules env op vs msize i G).bind (k.meter env.ctx.block.rules orig env))
       (match MessageOp.step env.ctx (bareCall e vs msize (callArg op vs 0) input) op with
         | .done (.error (_, s)) => .halted (HaltView.of s)
         | .done (.ok s) => go s
         | .spawn child p =>
-          match sub child with
+          match sub i child with
           | none => .off
           | some x =>
             match resumeCaller env.ctx.block.rules child p x with
@@ -816,7 +816,7 @@ theorem meter_call_node (sub : Frame → Option (Except Fault Frame.Result)) (en
   · obtain ⟨hC, hns, hcpg, hcpr, hcg', hcps⟩ := hcg
     obtain ⟨hf, hcgw, hcrw, hm⟩ := hm
     simp only [if_pos hC, if_neg hns, Option.bind_some]
-    cases hx : sub child with
+    cases hx : sub i child with
     | none => exact MeterOk.off _
     | some x =>
       obtain ⟨⟨r, rfl, hrg, hrr⟩, hq⟩ := hce x hx
@@ -841,8 +841,8 @@ bits, current and original words; `CallTreeGas.Tree.acc_gas` derives it from the
 frame's accesses and `Tree.GasRest`) and the call records (a call's `cgas`, `cref` against its
 child's published ending); `hce`, the children's own statements along the run
 (`CallTreeGas.Tree.acc_gas`). -/
-theorem Tree.meter_runWith (sub : Frame → Option (Except Fault Frame.Result)) (env : Env)
-    (hp : Priced env.ctx.block.rules) (orig : U256 → U256) (cend : Frame → Nat × Int) :
+theorem Tree.meter_runWith (sub : Nat → Frame → Option (Except Fault Frame.Result)) (env : Env)
+    (hp : Priced env.ctx.block.rules) (orig : U256 → U256) (cend : Nat → Frame → Nat × Int) :
     ∀ (t : Tree) (G : Gauge) (e : Frame.State), t.metered = true → G.gas = e.machine.gasLeft →
       G.refund = e.substate.refund → t.GasMatch sub env orig cend G e → t.ChildEnds sub env cend e →
       MeterOk (t.meter env.ctx.block.rules orig env G) (t.runWith sub env e) := by

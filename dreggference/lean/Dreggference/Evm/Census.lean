@@ -780,7 +780,7 @@ def censusTx (cfg : Cfg) (receipts : Array RecReceipt) (tot : Totals) (t : TxRun
           k.ctx.calldata == child.message.context.calldata &&
           k.ctx.recipient == child.message.context.recipient).bind fun k =>
         (wholes[k.frame]?).map fun (kt, kenv) => kt.run (entryEnv cr kenv.obs kenv.rd) (strip cr.state)
-    let ok := resKey (t.runWith (calleeSub callee) env (strip s0.state)) == resKey (realFrom fr s0)
+    let ok := resKey (t.runWith (fun _ => calleeSub callee) env (strip s0.state)) == resKey (realFrom fr s0)
     tc := { tc with composed := tc.composed + 1, composedAgree := tc.composedAgree + (if ok then 1 else 0) }
   let top := acc.frames[0]?
   let kind :=
