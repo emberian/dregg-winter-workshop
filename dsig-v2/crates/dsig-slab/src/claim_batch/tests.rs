@@ -204,7 +204,7 @@ fn claims_on_a_tiled_view_reduce_to_the_committed_table() {
         fn committed_vars(&self) -> usize {
             self.0.committed_vars()
         }
-        fn terms(&self, z: &[BinExt]) -> Vec<Term> {
+        fn terms<E: ChallengeField>(&self, z: &[E]) -> Vec<Term<E>> {
             self.0.terms(z)
         }
         fn shape_words(&self) -> Vec<u64> {
@@ -234,7 +234,7 @@ fn claims_on_a_tiled_view_reduce_to_the_committed_table() {
 fn word_view_terms_batch_like_bit_claims() {
     struct WordView {
         vars: usize,
-        x: BinExt,
+        x: GF2_64,
     }
     impl ClaimView for WordView {
         fn claim_vars(&self) -> usize {
@@ -243,14 +243,14 @@ fn word_view_terms_batch_like_bit_claims() {
         fn committed_vars(&self) -> usize {
             self.vars
         }
-        fn terms(&self, z: &[BinExt]) -> Vec<Term> {
-            let mut pow = self.x;
+        fn terms<E: ChallengeField>(&self, z: &[E]) -> Vec<Term<E>> {
+            let mut pow = E::from_gf64(self.x);
             let lane = core::array::from_fn(|_| {
-                let p = [BinExt::ONE, pow];
+                let p = [E::ONE, pow];
                 pow *= pow;
                 p
             });
-            vec![Term { coef: BinExt::ONE, lane, point: z[LANE_VARS..].to_vec() }, Term::eq(z[0], z)]
+            vec![Term { coef: E::ONE, lane, point: z[LANE_VARS..].to_vec() }, Term::eq(z[0], z)]
         }
         fn shape_words(&self) -> Vec<u64> {
             unreachable!("a word view is proved here, not verified: its terms are not a layout's")
@@ -258,7 +258,7 @@ fn word_view_terms_batch_like_bit_claims() {
     }
     let n = 12;
     let words = table(n, 41);
-    let view = WordView { vars: n, x: BinExt::from_gf64(GF2_64(0x1b)) };
+    let view = WordView { vars: n, x: GF2_64(0x1b) };
     // The word-view value: `sum_y eq(point, y) sum_u X^u bit_u(words[y])`, plus `z_0 m~(z)`.
     let mut pts = BinTranscript::new(b"claim-batch-test/words");
     let claims: Vec<BinClaim> = (0..3)
@@ -271,7 +271,7 @@ fn word_view_terms_batch_like_bit_claims() {
                     if (words[y] >> u) & 1 == 1 {
                         word ^= pw;
                     }
-                    pw *= view.x;
+                    pw = pw.mul_gf64(view.x);
                 }
                 acc ^ (eq_at_index(&z[LANE_VARS..], y) * word)
             });
