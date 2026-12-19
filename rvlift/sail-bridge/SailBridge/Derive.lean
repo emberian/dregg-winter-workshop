@@ -22,6 +22,8 @@ the last normal form (`accessLeaves`: alignment, PMP/PMA, MMIO, the top of memor
 hypotheses with their admitted outcome and normalises that normal form again. The theorem then
 has two groups of hypotheses beyond the four: once per region, `MemRegion σ s m` (machine mode,
 `mstatus.MPRV = 0`, Sail's byte map holds `s.mem`); per access, the checks, in Sail's terms.
+A store (`memWrite` in the normal form) is the fifth shape: its theorem concludes `RetiresMem`,
+Sail's byte map after the write holding the memory after `SWidth.store` (`memWrite_agrees`).
 
 The only coupling to Sail is the recipe's constant names (`opLaws`, `sailDefs`, `memPath`,
 `accessLeaves`, the per-command base) and the state shapes read in step 2.
@@ -216,6 +218,63 @@ theorem memLE_2 (m : Mem) (a : Word) : memLE m a 2 = m.read16 a := by memLE_tac
 theorem memLE_4 (m : Mem) (a : Word) : memLE m a 4 = m.read32 a := by memLE_tac
 theorem memLE_8 (m : Mem) (a : Word) : memLE m a 8 = m.read64 a := by memLE_tac
 
+/-- Sail's state after writing the `n` bytes of `v` from address `k`, the byte at `k` least
+significant (as Sail's `writeBytes` writes them). -/
+def memWrite (σ : SState) (k n : Nat) (v : BitVec (8 * n)) : SState :=
+  let l := List.ofFn fun i : Fin n => (k + i.val, v.extractLsb' (8 * i.val) 8)
+  { σ with mem := l.foldl (fun m p => m.insert p.1 p.2) σ.mem }
+
+theorem forM_writeByte (l : List (Nat × BitVec 8)) (σ : SState) :
+    (List.forM l (fun p => (PreSail.writeByte p.1 p.2 : SailM PUnit))) σ =
+      .ok () { σ with mem := l.foldl (fun m p => m.insert p.1 p.2) σ.mem } := by
+  induction l generalizing σ with
+  | nil => rfl
+  | cons p l ih =>
+    simp only [List.forM, bind, EStateM.bind, PreSail.writeByte, modify, modifyGet,
+      MonadStateOf.modifyGet, EStateM.modifyGet, List.foldl_cons]
+    exact ih _
+
+/-- **The write.** Sail's `writeBytes` writes the `n` bytes of `v` and returns `true`. -/
+theorem writeBytes_eq {n : Nat} (σ : SState) (k : Nat) (v : BitVec (8 * n)) :
+    (PreSail.writeBytes k v : SailM Bool) σ = .ok true (memWrite σ k n v) := by
+  simp only [PreSail.writeBytes, bind, EStateM.bind, pure, EStateM.pure]
+  rw [forM_writeByte]
+  rfl
+
+theorem agree_insert {M : Std.ExtHashMap Nat (BitVec 8)} {m : Mem} (h : ∀ y : Word, M[y.toNat]? = some (m y))
+    {j : Nat} {a : Word} {b b' : BitVec 8} (hj : j = a.toNat) (hb : b = b') :
+    ∀ y : Word, (M.insert j b)[y.toNat]? = some (m.write8 a b' y) := by
+  intro y
+  subst hj hb
+  rw [Std.ExtHashMap.getElem?_insert]
+  by_cases hy : y = a
+  · subst hy; simp [Mem.write8]
+  · have : (a.toNat == y.toNat) = false := by
+      simp only [beq_eq_false_iff_ne]; exact fun e => hy (BitVec.eq_of_toNat_eq e).symm
+    simp [this, Mem.write8, hy, h y]
+
+/-- **A store keeps the memory relation**: after Sail writes the low `w.bytes` bytes of `x` at
+`a` (in range), its byte map holds the specification's memory after `w.store`. -/
+theorem memWrite_agrees {σ : SState} {s : State} (hm : MemAgrees σ s) (w : SWidth) (a x : Word)
+    (hn : NoWrap a w.bytes) :
+    MemAgrees (memWrite σ a.toNat w.bytes (x.setWidth (8 * w.bytes))) { s with mem := w.store s.mem a x } := by
+  simp only [NoWrap] at hn
+  have hk : ∀ c : Nat, c < w.bytes → (a + BitVec.ofNat 64 c).toNat = a.toNat + c := by
+    intro c hc
+    have : c < 2 ^ 64 := by omega
+    simp [BitVec.toNat_add, Nat.mod_eq_of_lt this]; omega
+  cases w <;> simp only [SWidth.bytes] at hn hk <;>
+    simp only [MemAgrees, memWrite, SWidth.bytes, SWidth.store, Mem.write64, Mem.write32, Mem.write16,
+      List.ofFn_succ, List.ofFn_zero, List.foldl_cons, List.foldl_nil] <;>
+    repeat (first
+      | exact hm
+      | apply agree_insert
+      | (simp [BitVec.toNat_add] <;> omega)
+      | (simp only [Fin.val_succ, Fin.val_zero, Nat.reduceAdd, Nat.reduceMul]
+         apply BitVec.eq_of_getLsbD_eq; intro i hi
+         simp +arith (disch := omega)))
+
+
 /-- What a region of lifted code fixes once for its memory accesses: the hart runs in machine
 mode with `mstatus.MPRV = 0`, so Sail translates no data address (`translationMode` is `Bare`),
 and Sail's byte map holds the specification's memory. Discharged by the region's configuration
@@ -227,6 +286,29 @@ structure MemRegion (σ : SState) (s : State) (m : BitVec 64) : Prop where
   mstatus : σ.regs.get? Register.mstatus = some m
   mprv : _get_Mstatus_MPRV m = 0#1
   mem : MemAgrees σ s
+
+/-- Sail's state after a store of width `w` of the word `x` at `a`. -/
+abbrev storeState (σ : SState) (w : SWidth) (a x : Word) : SState :=
+  memWrite σ a.toNat w.bytes (x.setWidth (8 * w.bytes))
+
+/-- Sail retires into a state holding `t`'s registers with `nextPC = t.pc`, and its byte map
+holds `t`'s memory. -/
+def RetiresMem (run : SailM ExecutionResult) (σ : SState) (t : State) : Prop :=
+  ∃ σ', run σ = .ok RETIRE_SUCCESS σ' ∧ Agrees σ' t ∧
+    σ'.regs.get? Register.nextPC = some t.pc ∧ MemAgrees σ' t
+
+/-- A meaning that stores `v` at `a` with width `w` and falls through, against a Sail run that
+writes those bytes and retires. -/
+theorem retiresMem_store {run : SailM ExecutionResult} {σ : SState} {s : State} {m : Sem}
+    {w : SWidth} {a v : Term} (hw : m.write = none) (hst : m.store = some (w, a, v))
+    (hn : m.next = .fall) (h : Agrees σ s) (hpc : PcAgrees σ s) (hm : MemAgrees σ s)
+    (hW : NoWrap (a.eval s) w.bytes)
+    (hrun : run σ = .ok RETIRE_SUCCESS (storeState σ w (a.eval s) (v.eval s))) :
+    RetiresMem run σ (m.run s) := by
+  have e : m.run s = { s with mem := w.store s.mem (a.eval s) (v.eval s) }.nextPc := by
+    unfold Sem.run Sem.apply; rw [hn, hst, hw]
+  rw [e]
+  exact ⟨_, hrun, h, hpc.2, memWrite_agrees hm w _ _ hW⟩
 
 namespace Derive
 
@@ -266,11 +348,11 @@ def sailDefs : Array Name :=
     ``MonadLift.monadLift, ``Functor.map, ``EStateM.map, ``EStateM.get, ``Sail.assert,
     ``PreSail.assert, ``untilFuelM, ``untilFuelM.go]
 
-/-- The memory-access laws (fixed): Sail's `readBytes` against the specification's memory, and
-the byte order of each width. -/
+/-- The memory-access laws (fixed): Sail's `readBytes` against the specification's memory, the
+byte order of each width, and Sail's `writeBytes` as `memWrite`. -/
 def memLaws : Array Name :=
   #[``RvLift.SailBridge.memLE_1, ``RvLift.SailBridge.memLE_2, ``RvLift.SailBridge.memLE_4,
-    ``RvLift.SailBridge.memLE_8]
+    ``RvLift.SailBridge.memLE_8, ``RvLift.SailBridge.writeBytes_eq]
 
 /-- The functions of Sail's data-access path that are unfolded, and the platform constants they
 read. Data: re-running on another export of the model is editing this list. -/
@@ -288,7 +370,13 @@ def memPath : Array Name :=
     ``LeanRV64D.Functions.plat_misaligned_access, ``LeanRV64D.Functions.allowed_misaligned,
     ``LeanRV64D.Functions.sys_misaligned_allowed_within_exp,
     ``LeanRV64D.Functions.sys_misaligned_byte_by_byte,
-    ``LeanRV64D.Functions.sys_misaligned_order_decreasing]
+    ``LeanRV64D.Functions.sys_misaligned_order_decreasing,
+    ``LeanRV64D.Functions.vmem_write, ``LeanRV64D.Functions.vmem_write_addr,
+    ``LeanRV64D.Functions.is_store_conditional, ``LeanRV64D.Functions.mem_write_ea,
+    ``LeanRV64D.Functions.write_kind_of_flags, ``LeanRV64D.Functions.write_ram_ea,
+    ``LeanRV64D.Functions.mem_write_value, ``LeanRV64D.Functions.mem_write_value_meta,
+    ``LeanRV64D.Functions.mem_write_value_priv_meta, ``LeanRV64D.Functions.checked_mem_write,
+    ``LeanRV64D.Functions.write_ram, ``PreSail.ConcurrencyInterfaceV1.sail_mem_write]
 
 /-- What an access checks and the outcome a region of lifted code admits: an access of `w` bytes
 at a virtual address is aligned (`is_aligned_vaddr`), its physical range passes PMP and PMA
@@ -302,12 +390,16 @@ inductive Admit where
   | okNone | okFalse
   /-- `readBytes n (a.toNat) σ`: `NoWrap a n` -/
   | noWrap
+  /-- Sail's state after a write, `memWrite σ (a.toNat) n v`: `NoWrap a n` -/
+  | noWrapState
 
 def accessLeaves : Array (Name × Admit) :=
   #[(``LeanRV64D.Functions.is_aligned_vaddr, .isTrue),
     (``LeanRV64D.Functions.phys_access_check, .okNone),
     (``LeanRV64D.Functions.within_mmio_readable, .okFalse),
-    (``PreSail.readBytes, .noWrap)]
+    (``LeanRV64D.Functions.within_mmio_writable, .okFalse),
+    (``PreSail.readBytes, .noWrap),
+    (``RvLift.SailBridge.memWrite, .noWrapState)]
 
 /-- The fixed recipe, `conv => simp [...]`, on `e`; `extra` are further simp arguments as
 source text (they may name the local hypotheses). Contextual only when a hypothesis is guarded
@@ -544,12 +636,12 @@ def leafHyp (σ : Expr) (guards : List Expr) (e : Expr) (k : Admit) : MetaM (Opt
         | .okNone => mkAppOptM ``Option.none #[some (← whnfR α).appArg!]
         | _ => pure (mkConst ``Bool.false)
       mkEq e (← mkAppOptM ``EStateM.Result.ok #[some tArgs[0]!, some tArgs[1]!, some α, some v, some σ'])
-    | .noWrap => do
+    | .noWrap | .noWrapState => do
       let args := e.getAppArgs
-      let n := args[args.size - 3]!
-      let k := args[args.size - 2]!
-      unless k.isAppOfArity ``BitVec.toNat 2 do throwError "derive_sem: readBytes at{indentExpr k}"
-      pure (mkApp2 (mkConst ``RvLift.SailBridge.NoWrap) k.appArg! n)
+      let (n, ka) := if k matches .noWrap then (args[args.size - 3]!, args[args.size - 2]!)
+        else (args[2]!, args[1]!)
+      unless ka.isAppOfArity ``BitVec.toNat 2 do throwError "derive_sem: an access at{indentExpr ka}"
+      pure (mkApp2 (mkConst ``RvLift.SailBridge.NoWrap) ka.appArg! n)
   return some (guards.foldr (fun g b => mkForall `_ .default g b) body)
 
 /-- `nextPcState σ ?t`, matched up to reducible unfolding. -/
@@ -571,10 +663,26 @@ inductive Shape where
   | jump (rd l tt t : Expr)
   /-- `cc` the condition, `a b` its terms, `P` Sail's proposition. -/
   | branch (cc : CondCand) (aT bT tt P : Expr) (neg : Bool)
+  /-- a store of width `w` of `vT` at `aT`; `aW n` the address and byte count of Sail's write -/
+  | store (w aT vT aW n : Expr)
 
 def reifyRun (st : Array Expr) (σ s : Expr) (cs : Array Cand) (bcs : Array CondCand) (nf : Expr) :
     TermElabM Shape := do
   if let some σ' := okState? nf then
+    if σ'.isAppOfArity ``RvLift.SailBridge.memWrite 4 && σ'.getAppArgs[0]! == σ then
+      let args := σ'.getAppArgs
+      let k := args[1]!
+      let n := args[2]!
+      let d := args[3]!
+      unless k.isAppOfArity ``BitVec.toNat 2 do throwError "derive_sem: a write at{indentExpr k}"
+      let some (.inductInfo iv) := (← getEnv).find? ``RvLift.Isa.SWidth | throwError "SWidth"
+      let some w ← iv.ctors.findM? (fun c => isDefEq (mkApp (mkConst ``RvLift.Isa.SWidth.bytes) (mkConst c)) n)
+        | throwError "derive_sem: no store width of {n} bytes"
+      -- the stored data is the low bytes of a word
+      let x := if d.isAppOfArity ``BitVec.setWidth 3 then d.appArg! else d
+      unless ← isDefEq (← inferType x) (mkConst ``RvLift.Isa.Word) do
+        throwError "derive_sem: stored data is not a word{indentExpr d}"
+      return .store (mkConst w) (← reify st s cs k.appArg!) (← reify st s cs x) k.appArg! n
     if σ'.isAppOfArity ``RvLift.SailBridge.setX 3 then
       let rd := σ'.appFn!.appArg!
       let v := σ'.appArg!
@@ -608,13 +716,17 @@ def reifyRun (st : Array Expr) (σ s : Expr) (cs : Array Cand) (bcs : Array Cond
 def tT : Expr := mkConst ``RvLift.Isa.Term
 def evalT (s t : Expr) : Expr := mkApp2 (mkConst ``RvLift.Isa.Term.eval) s t
 
-def mkSem (w : Option (Expr × Expr)) (next : Expr) : MetaM Expr := do
+def mkSem (w : Option (Expr × Expr)) (next : Expr) (st : Option (Expr × Expr × Expr) := none) :
+    MetaM Expr := do
   let wT ← mkAppM ``Prod #[mkConst ``RvLift.Isa.Reg, tT]
   let storeTy ← mkAppM ``Prod #[mkConst ``RvLift.Isa.SWidth, ← mkAppM ``Prod #[tT, tT]]
   let wE ← match w with
     | some (rd, t) => mkAppM ``Option.some #[← mkAppM ``Prod.mk #[rd, t]]
     | none => mkAppOptM ``Option.none #[some wT]
-  mkAppM ``RvLift.Isa.Sem.mk #[wE, ← mkAppOptM ``Option.none #[some storeTy], next]
+  let sE ← match st with
+    | some (wd, a, v) => mkAppM ``Option.some #[← mkAppM ``Prod.mk #[wd, ← mkAppM ``Prod.mk #[a, v]]]
+    | none => mkAppOptM ``Option.none #[some storeTy]
+  mkAppM ``RvLift.Isa.Sem.mk #[wE, sE, next]
 
 /-- Bring the hypotheses `hA_i : guards → aligned4 t = true` into scope. -/
 def withAligned {α} (js : List (List Expr × Expr)) (k : Array Expr → TermElabM α) : TermElabM α :=
@@ -705,6 +817,7 @@ open Lean Meta Elab Command Derive in
         | .jump rd l tt _ => mkSem (some (rd, l)) (mkApp (mkConst ``RvLift.Isa.Next.jump) tt)
         | .branch cc aT bT tt _ _ =>
           mkSem none (mkApp4 (mkConst ``RvLift.Isa.Next.branch) cc.op aT bT tt)
+        | .store w aT vT _ _ => mkSem none (mkConst ``RvLift.Isa.Next.fall) (some (w, aT, vT))
       let t3 ← IO.monoMsNow
       let semN := n.getId ++ `sem
       let semTy ← mkForallFVars ops (mkConst ``RvLift.Isa.Sem)
@@ -714,7 +827,8 @@ open Lean Meta Elab Command Derive in
           hints := ReducibilityHints.abbrev, safety := DefinitionSafety.safe }
       addDecl (Declaration.defnDecl dv)
       let semApp := mkAppN (mkConst semN) ops
-      let tgt := mkApp3 (mkConst ``RvLift.SailBridge.RetiresPc) runE σ
+      let retN := if shape matches .store .. then ``RvLift.SailBridge.RetiresMem else ``RvLift.SailBridge.RetiresPc
+      let tgt := mkApp3 (mkConst retN) runE σ
         (mkApp2 (mkConst ``RvLift.Isa.Sem.run) semApp s)
       let rflW ← mkEqRefl (mkApp (mkConst ``RvLift.Isa.Sem.write) semApp)
       let rflS ← mkEqRefl (mkApp (mkConst ``RvLift.Isa.Sem.store) semApp)
@@ -735,6 +849,20 @@ open Lean Meta Elab Command Derive in
           pure <| mkAppN (mkConst (if neg then ``RvLift.SailBridge.retiresPc_branch_neg
               else ``RvLift.SailBridge.retiresPc_branch))
             #[runE, σ, s, semApp, cc.op, aT, bT, tt, P, inst, rflW, rflS, rflN, hP, ha, h, hpc, p]
+        | .store w aT vT aW n => do
+          -- the store's expected state, normalised by the same recipe, is Sail's
+          let E := mkApp4 (mkConst ``RvLift.SailBridge.storeState) σ w (evalT s aT) (evalT s vT)
+          let (nfE, qE) ← normalize E #["RvLift.SailBridge.storeState", "RvLift.Isa.Term.eval",
+            "RvLift.Isa.SWidth.bytes"]
+          unless ← isDefEq nfE nf.appArg! do
+            throwError "derive_sem: the store's state{indentExpr nfE}\nis not Sail's{indentExpr nf.appArg!}"
+          let hrun ← mkEqTrans p (← mkCongrArg nf.appFn! (← mkEqSymm qE))
+          let some hW ← hMs.findM? (fun x => do
+              isDefEq (← inferType x) (mkApp2 (mkConst ``RvLift.SailBridge.NoWrap) aW n))
+            | throwError "derive_sem: no NoWrap hypothesis for the store"
+          pure <| mkAppN (mkConst ``RvLift.SailBridge.retiresMem_store)
+            #[runE, σ, s, semApp, w, aT, vT, rflW, rflS, rflN, h, hpc,
+              mkAppN (mkConst ``RvLift.SailBridge.MemRegion.mem) #[σ, s, m, hR], hW, hrun]
       let prf ← instantiateMVars prf
       let region := if prf.containsFVar hR.fvarId! then #[m, hR] else #[]
       let hMs := hMs.filter fun x => prf.containsFVar x.fvarId!
