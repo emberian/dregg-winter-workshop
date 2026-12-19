@@ -43,14 +43,17 @@ def memAddr (env : Env) (bo : Option Expr) (d : Nat) : Nat := (bo.elim 0 fun e =
 
 /-- The public words of the path circuit of `P` for the run in `env`: the atoms, the record keys,
 the words there at entry, the outputs, the record writes, the call data record bases and the call
-data words there, each read in `env`. -/
+data words there, the memory records' addresses and words, and the range requests' offsets, lengths
+and answers (Keccak-256 of the memory over the range), each read in `env`. -/
 def pubWords (P : PathSpec) (env : Env) : List Nat :=
   let ev := fun e : Expr => (e.eval env).toNat
   let keys := P.plan.loads.map ev
   P.plan.base.map ev ++ keys ++ keys.map (fun k => (env.store (Nat.toU256 k)).toNat) ++ P.outs.map ev ++
     P.fins.map ev ++ P.plan.cds.map (fun (b, _) => ev b) ++ P.plan.cds.map (fun (b, o) => ev (.arg b o)) ++
     P.plan.mems.map (fun (_, bo, d) => memAddr env bo d) ++
-    P.plan.mems.map (fun (h, bo, d) => (memWord env h (memAddr env bo d)).toNat)
+    P.plan.mems.map (fun (h, bo, d) => (memWord env h (memAddr env bo d)).toNat) ++
+    P.plan.reqs.map (fun (_, x, _) => ev x) ++ P.plan.reqs.map (fun (_, _, l) => ev l) ++
+    P.plan.reqs.map (fun (h, x, l) => (Bytes.keccak (memBytes env h (ev x) (ev l))).toNat)
 
 /-- The environment `keyStmt` reads a frame's path tree in, for a running frame `cr`: `Env.withDefs`
 of the frame's context, entry storage, observations and return data, each definition's value
