@@ -5,7 +5,9 @@
 //!
 //! * **Single coset `BinPcs` commitment with uniform rows (`UniformPlan`, `J = 16`).** The
 //!   logical table's pieces (tiled by public counts around the plan's reserved pad blocks) and
-//!   all coprocessor + claim-batch one-time-pad `BinExt` mask slots are laid out into one
+//!   all coprocessor + claim-batch one-time-pad mask slots (each an element of the challenge field
+//!   `E`, its [`ChallengeField::WORDS`] words in order: five at `GF(2^320)`, three at
+//!   `GF(2^192)`) are laid out into one
 //!   committed table alongside `J = 16` uniform rows and per-row pad blocks, then committed under
 //!   a single coset `BinPcs` Merkle root at the tier's digest width.
 //! * **Security profiles.** [`BinZkProfile::Everyday80`] takes `BinTarget::Everyday80`'s own
@@ -31,7 +33,7 @@ use dsig_binfield::pcs::{
 use dsig_binfield::wire::{COUNT_BYTES, Reader, Writer};
 use dsig_binfield::zk_masks::{MaskBank, MaskLayout, SparseQuery};
 use dsig_binfield::zk_sumcheck::Char2Mask;
-use dsig_binfield::{BinExt, BinTarget, BinTranscript, BinZkProfile, GF2_64};
+use dsig_binfield::{BinExt, BinTarget, BinTranscript, BinZkProfile, ChallengeField, GF2_64};
 use dsig_field::par;
 use dsig_field::rng::XofRng;
 
@@ -39,6 +41,7 @@ use crate::claim_batch::{ClaimBatchProof, prove_claim_batch_hidden, verify_claim
 use crate::hidden::{
     ApprovedHidingPayload, Coprocessor, Hid, HiddenProof, run_coprocessor_prover, run_coprocessor_verifier,
 };
+use crate::intmul::MulField;
 use crate::layout::{Layout, PaddingError, ReservedLayout};
 
 const LABEL_STATEMENT: &[u8] = b"dsig-spine/zk/statement";
@@ -101,16 +104,17 @@ pub enum ZkSlabError<E> {
 /// padded claim-batch sum-check proof (with clear final `m~(r)`), and one `BinPcsProof` with a
 /// folded bank [`WordClaim`].
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ZkUniformOpening {
+pub struct ZkUniformOpening<E: ChallengeField = BinExt> {
     pub profile: BinZkProfile,
     pub commitment: BinCommitment,
-    pub batch: ClaimBatchProof,
-    pub pcs: BinPcsProof,
+    pub batch: ClaimBatchProof<E>,
+    pub pcs: BinPcsProof<E>,
 }
 
-impl ZkUniformOpening {
-    const WIRE_TAG: &'static [u8; 4] = b"ZKU1";
+/// The wire tag of a [`ZkUniformOpening`].
+const UNIFORM_WIRE_TAG: &[u8; 4] = b"ZKU1";
 
+impl<E: ChallengeField> ZkUniformOpening<E> {
     #[inline]
     pub fn profile(&self) -> BinZkProfile {
         self.profile
@@ -141,7 +145,7 @@ impl ZkUniformOpening {
         let mut w = Writer::with_capacity(
             COUNT_BYTES + COUNT_BYTES + self.pcs.digest_width.bytes() + COUNT_BYTES + self.batch.byte_len() + pcs_bytes.len(),
         );
-        w.tag(Self::WIRE_TAG);
+        w.tag(UNIFORM_WIRE_TAG);
         w.flag(self.profile.id());
         w.digest_at(self.pcs.digest_width, &self.commitment.root);
         w.count(self.batch.rounds.len());
@@ -150,11 +154,11 @@ impl ZkUniformOpening {
         w.finish()
     }
 
-    /// Decode one `Uniform` hiding slab opening (`ZKU1`), checking every length prefix against
-    /// remaining wire bytes before allocating.
-    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+    /// Decode one `Uniform` hiding slab opening (`ZKU1`) over the challenge field `E`, checking
+    /// every length prefix against remaining wire bytes before allocating.
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
         let mut r = Reader::new(bytes);
-        r.tag(Self::WIRE_TAG)?;
+        r.tag(UNIFORM_WIRE_TAG)?;
         let profile = BinZkProfile::from_id(r.flag()?)?;
         let width = uniform_target(profile).digest_width();
         let commitment = BinCommitment { root: r.digest_at(width)? };
@@ -162,19 +166,26 @@ impl ZkUniformOpening {
         if !(1..=40).contains(&rounds) {
             return None;
         }
-        let batch = ClaimBatchProof::read_from(&mut r, rounds)?;
+        let batch = ClaimBatchProof::decode_from(&mut r, rounds)?;
         let pcs = BinPcsProof::from_bytes(r.rest(), width)?;
         Some(Self { profile, commitment, batch, pcs })
     }
 }
 
-/// Zero-knowledge slab opening (`ZKU1`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ZkSlabOpening {
-    Uniform(ZkUniformOpening),
+impl ZkUniformOpening {
+    /// [`ZkUniformOpening::decode`] at `GF(2^320)`.
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        Self::decode(bytes)
+    }
 }
 
-impl ZkSlabOpening {
+/// Zero-knowledge slab opening (`ZKU1`) over the challenge field `E`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ZkSlabOpening<E: ChallengeField = BinExt> {
+    Uniform(ZkUniformOpening<E>),
+}
+
+impl<E: ChallengeField> ZkSlabOpening<E> {
     #[inline]
     pub fn profile(&self) -> BinZkProfile {
         match self {
@@ -209,17 +220,26 @@ impl ZkSlabOpening {
         }
     }
 
-    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+    /// Decode a hiding slab opening over the challenge field `E`.
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
         let mut r = Reader::new(bytes);
-        if r.optional_tag(ZkUniformOpening::WIRE_TAG) {
-            ZkUniformOpening::from_bytes(bytes).map(Self::Uniform)
+        if r.optional_tag(UNIFORM_WIRE_TAG) {
+            ZkUniformOpening::decode(bytes).map(Self::Uniform)
         } else {
             None
         }
     }
 }
 
-/// Total number of `BinExt` mask slots required by all coprocessors (excluding the batch mask).
+impl ZkSlabOpening {
+    /// [`ZkSlabOpening::decode`] at `GF(2^320)`.
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        Self::decode(bytes)
+    }
+}
+
+/// Total number of mask slots (field elements) required by all coprocessors (excluding the batch
+/// mask).
 pub(crate) fn cop_mask_slots(shapes: &[Vec<Vec<usize>>]) -> usize {
     shapes.iter().flatten().flatten().map(|d| d + 1).sum()
 }
@@ -254,19 +274,33 @@ pub fn resolve_uniform_plan(
     target: BinTarget,
     choice: &PlanChoice,
 ) -> Result<(UniformPlan, ReservedLayout), ZkSlabError<core::convert::Infallible>> {
-    select_uniform_plan(layout, cop_slots, target, choice)
+    resolve_uniform_plan_at::<BinExt>(layout, cop_slots, target, choice)
 }
 
+/// [`resolve_uniform_plan`] for masks over the challenge field `E`: the bank holds
+/// `E::WORDS * (cop_slots + 2 * bit_vars)` words, the plan [`ZkSlabProver::commit_uniform_at`]
+/// takes.
+pub fn resolve_uniform_plan_at<E: ChallengeField>(
+    layout: &Layout,
+    cop_slots: usize,
+    target: BinTarget,
+    choice: &PlanChoice,
+) -> Result<(UniformPlan, ReservedLayout), ZkSlabError<core::convert::Infallible>> {
+    select_uniform_plan(layout, cop_slots, E::WORDS, target, choice)
+}
+
+/// The plan of [`resolve_uniform_plan_at`], each mask slot `slot_words` table words.
 fn select_uniform_plan(
     layout: &Layout,
     cop_slots: usize,
+    slot_words: usize,
     target: BinTarget,
     choice: &PlanChoice,
 ) -> Result<(UniformPlan, ReservedLayout), ZkSlabError<core::convert::Infallible>> {
     let min_bits = layout.committed_vars().max(16);
     let place = |plan: UniformPlan| {
         let bv = plan.params.bit_vars;
-        let bank_words = cop_slots.checked_add(2 * bv)?.checked_mul(5)?;
+        let bank_words = cop_slots.checked_add(2 * bv)?.checked_mul(slot_words)?;
         // The pieces start on a fresh row after the bank: a claim batch's pads then meet claim
         // weight only in the rounds of the row variables, where the rows' uniform words meet it
         // too. Pieces in the bank's last row would put pads and claim weight in one block below
@@ -308,23 +342,23 @@ fn select_uniform_plan(
 }
 
 /// Fold every bank linear query (`SparseQuery`) by powers of one transcript challenge `lambda` into
-/// a single [`WordClaim`] over table-word indices: bank slot `j`, limb `l` enters at weight
-/// `coeff_j * Y^l`.
+/// a single [`WordClaim`] over table-word indices: bank slot `j`, limb `l < E::WORDS` enters at
+/// weight `coeff_j * Y^l`.
 /// Combine the hidden verifier's sparse bank equations, rejecting a
 /// nonzero residual even when all folded coefficients cancel.
-pub fn fold_bank_queries(
+pub fn fold_bank_queries<E: ChallengeField>(
     reserved: &ReservedLayout,
     num_slots: usize,
-    queries: &[SparseQuery],
+    queries: &[SparseQuery<E>],
     t: &mut BinTranscript,
-) -> Result<Option<WordClaim>, ZkSlabError<core::convert::Infallible>> {
+) -> Result<Option<WordClaim<E>>, ZkSlabError<core::convert::Infallible>> {
     if queries.is_empty() {
         return Ok(None);
     }
-    let lambda = t.challenge_ext();
-    let mut slot_coeffs = vec![BinExt::ZERO; num_slots];
-    let mut value = BinExt::ZERO;
-    let mut pow = BinExt::ONE;
+    let lambda: E = t.challenge_field();
+    let mut slot_coeffs = vec![E::ZERO; num_slots];
+    let mut value = E::ZERO;
+    let mut pow = E::ONE;
     for q in queries {
         for &(slot, c) in &q.terms {
             if slot >= num_slots {
@@ -335,25 +369,31 @@ pub fn fold_bank_queries(
         value ^= pow * q.value;
         pow *= lambda;
     }
-    let mut terms = Vec::with_capacity(num_slots * 5);
+    let mut terms = Vec::with_capacity(num_slots * E::WORDS);
     for (slot, &coeff) in slot_coeffs.iter().enumerate() {
-        if coeff == BinExt::ZERO {
+        if coeff == E::ZERO {
             continue;
         }
         let mut w = coeff;
-        for limb in 0..5 {
-            terms.push((reserved.bank_word_index(5 * slot + limb), w));
+        for limb in 0..E::WORDS {
+            terms.push((reserved.bank_word_index(E::WORDS * slot + limb), w));
             w = w.mul_y();
         }
     }
     if terms.is_empty() {
-        return if value == BinExt::ZERO { Ok(None) } else { Err(ZkSlabError::Masks) };
+        return if value == E::ZERO { Ok(None) } else { Err(ZkSlabError::Masks) };
     }
     Ok(Some(WordClaim { terms, value }))
 }
 
-fn ext(rng: &mut XofRng) -> BinExt {
-    BinExt(core::array::from_fn(|_| GF2_64(rng.next_u64())))
+/// A uniform element of `E`: its [`ChallengeField::WORDS`] words drawn from `rng`, lowest first.
+fn ext<E: ChallengeField>(rng: &mut XofRng) -> E {
+    let mut words = [GF2_64(0); 8];
+    assert!(E::WORDS <= words.len(), "a field of at most eight words");
+    for w in &mut words[..E::WORDS] {
+        *w = GF2_64(rng.next_u64());
+    }
+    E::from_words(&words[..E::WORDS])
 }
 
 #[inline(never)]
@@ -366,9 +406,9 @@ fn wipe_words_ct(buf: &mut [u64]) {
 }
 
 #[inline(never)]
-fn wipe_exts_ct(buf: &mut [BinExt]) {
+fn wipe_exts_ct<E: ChallengeField>(buf: &mut [E]) {
     for e in buf {
-        for limb in &mut e.0 {
+        for limb in e.words_mut() {
             // SAFETY: `limb.0` is a valid mutable reference.
             unsafe { core::ptr::write_volatile(&mut limb.0, 0) };
         }
@@ -449,13 +489,14 @@ pub(crate) fn uniform_statement_words(
 
 /// The opening's word claim of the one bank query `q` the compiled bank fold states
 /// (`Dsig.Verifier.SealC.fold`, [`crate::seal_lean::fold`]): bank slot `j`, limb `l` at table word
-/// `reserved.bank_word_index(5 j + l)` with weight `coeff_j · Y^l`, slots ascending.
-pub(crate) fn bank_word_claim(reserved: &ReservedLayout, q: SparseQuery) -> WordClaim {
-    let mut terms = Vec::with_capacity(q.terms.len() * 5);
+/// `reserved.bank_word_index(W j + l)` with weight `coeff_j · Y^l`, slots ascending, `W` the
+/// field's [`ChallengeField::WORDS`] (five at `GF(2^320)`, three at `GF(2^192)`).
+pub(crate) fn bank_word_claim<E: ChallengeField>(reserved: &ReservedLayout, q: SparseQuery<E>) -> WordClaim<E> {
+    let mut terms = Vec::with_capacity(q.terms.len() * E::WORDS);
     for (slot, coeff) in q.terms {
         let mut w = coeff;
-        for limb in 0..5 {
-            terms.push((reserved.bank_word_index(5 * slot + limb), w));
+        for limb in 0..E::WORDS {
+            terms.push((reserved.bank_word_index(E::WORDS * slot + limb), w));
             w = w.mul_y();
         }
     }
@@ -471,10 +512,12 @@ enum UniformBackend {
 }
 
 impl UniformBackend {
+    /// The plan and the reserved layout, each mask slot `slot_words` table words.
     fn prepare(
         self,
         layout: &Layout,
         cop_slots: usize,
+        slot_words: usize,
         profile: BinZkProfile,
         choice: &PlanChoice,
         _t: &mut BinTranscript,
@@ -487,7 +530,7 @@ impl UniformBackend {
                 return Err(ZkSlabError::TableSize);
             }
         }
-        let (plan, reserved) = select_uniform_plan(layout, cop_slots, uniform_target(profile), choice)?;
+        let (plan, reserved) = select_uniform_plan(layout, cop_slots, slot_words, uniform_target(profile), choice)?;
         #[cfg(feature = "row-lab")]
         if let Self::RowLab = self {
             if plan.uniform_rows != 16 || plan.pad_bits != 6 {
@@ -551,20 +594,22 @@ impl Drop for UniformProverState {
     }
 }
 
-pub struct ZkSlabProver {
+/// The hiding slab prover over the challenge field `E`: the masks, the claims, the claim batch and
+/// the opening are `E`'s.
+pub struct ZkSlabProver<E: ChallengeField = BinExt> {
     profile: BinZkProfile,
     layout: Layout,
     data_words: Vec<u64>,
     uniform: Box<UniformProverState>,
-    bank: MaskBank,
-    masks: Vec<Vec<(Char2Mask, MaskLayout)>>,
-    batch_mask: (Char2Mask, MaskLayout),
+    bank: MaskBank<E>,
+    masks: Vec<Vec<(Char2Mask<E>, MaskLayout)>>,
+    batch_mask: (Char2Mask<E>, MaskLayout),
     next: usize,
-    claims: Vec<(Vec<BinExt>, Hid)>,
-    sparse: Vec<SparseQuery>,
+    claims: Vec<(Vec<E>, Hid<E>)>,
+    sparse: Vec<SparseQuery<E>>,
 }
 
-impl Drop for ZkSlabProver {
+impl<E: ChallengeField> Drop for ZkSlabProver<E> {
     fn drop(&mut self) {
         wipe_words_ct(&mut self.data_words);
         wipe_exts_ct(&mut self.bank.values);
@@ -582,15 +627,10 @@ impl Drop for ZkSlabProver {
 }
 
 impl ZkSlabProver {
-    /// The 48-byte Merkle commitment root bound before the first challenge.
-    #[inline]
-    pub fn commitment_root(&self) -> Vec<u8> {
-        self.uniform.pcs_state.commitment().root.to_vec()
-    }
-
     /// Commit under `profile` and the single-opening coset `BinPcs` uniform-rows backend (`ZKU1`),
     /// the plan chosen by `choice` (a destination's table or an application-pinned schedule); the
-    /// verifier takes the same `choice`.
+    /// verifier takes the same `choice`. The masks are `GF(2^320)`'s
+    /// ([`ZkSlabProver::commit_uniform_at`] for another field).
     #[allow(clippy::too_many_arguments)]
     pub fn commit_uniform(
         layout: Layout,
@@ -619,6 +659,30 @@ impl ZkSlabProver {
         t: &mut BinTranscript,
     ) -> Result<Self, ZkSlabError<core::convert::Infallible>> {
         Self::commit_with_backend(layout, data, shapes, statement, profile, choice, rng, t, UniformBackend::RowLab)
+    }
+}
+
+impl<E: MulField> ZkSlabProver<E> {
+    /// The 48-byte Merkle commitment root bound before the first challenge.
+    #[inline]
+    pub fn commitment_root(&self) -> Vec<u8> {
+        self.uniform.pcs_state.commitment().root.to_vec()
+    }
+
+    /// [`ZkSlabProver::commit_uniform`] with masks over the challenge field `E` (each mask slot
+    /// `E::WORDS` table words); the verifier is [`ZkSlabVerifier`] at `E`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_uniform_at(
+        layout: Layout,
+        data: &[u64],
+        shapes: &[Vec<Vec<usize>>],
+        statement: &[u8],
+        profile: BinZkProfile,
+        choice: &PlanChoice,
+        rng: &mut XofRng,
+        t: &mut BinTranscript,
+    ) -> Result<Self, ZkSlabError<core::convert::Infallible>> {
+        Self::commit_with_backend(layout, data, shapes, statement, profile, choice, rng, t, UniformBackend::Coset)
     }
 
     fn commit_with_backend(
@@ -652,11 +716,11 @@ impl ZkSlabProver {
         );
         let bit_vars = layout.bit_vars();
         let cop_slots = cop_mask_slots(shapes);
-        let (plan, reserved) = backend.prepare(&layout, cop_slots, profile, choice, t)?;
+        let (plan, reserved) = backend.prepare(&layout, cop_slots, E::WORDS, profile, choice, t)?;
         let batch_slots = 2 * plan.params.bit_vars;
 
-        let mut bank = MaskBank::new();
-        let masks: Vec<Vec<(Char2Mask, MaskLayout)>> = shapes
+        let mut bank = MaskBank::<E>::new();
+        let masks: Vec<Vec<(Char2Mask<E>, MaskLayout)>> = shapes
             .iter()
             .map(|cop| {
                 cop.iter()
@@ -725,12 +789,12 @@ impl ZkSlabProver {
     /// with every field element it sends padded by a slot of the mask bank (the shape it was
     /// committed with is [`crate::hidden::HiddenShape::mask_shape`]), then its verifier replayed
     /// on the padded proof to collect the linear queries and send the products' messages.
-    pub fn run_hidden<C: Coprocessor>(
+    pub fn run_hidden<C: Coprocessor<E>>(
         &mut self,
         c: &C,
         rng: &mut XofRng,
         t: &mut BinTranscript,
-    ) -> Result<HiddenProof<C::Proof>, ZkSlabError<C::Error>> {
+    ) -> Result<HiddenProof<C::Proof, E>, ZkSlabError<C::Error>> {
         let shape = c.hidden_shape(&self.layout);
         let masks = self.masks.get(self.next).ok_or(ZkSlabError::Masks)?;
         let [(mask, at)] = masks.as_slice() else { return Err(ZkSlabError::Masks) };
@@ -761,7 +825,7 @@ impl ZkSlabProver {
 
     /// Batch every hidden claim through the padded claim batch, fold every bank query into one
     /// [`WordClaim`], and open the single coset `BinPcs` commitment under [`UniformPlan`].
-    pub fn open_uniform(self, t: &mut BinTranscript) -> Result<ZkUniformOpening, ZkSlabError<core::convert::Infallible>> {
+    pub fn open_uniform(self, t: &mut BinTranscript) -> Result<ZkUniformOpening<E>, ZkSlabError<core::convert::Infallible>> {
         self.open_uniform_encoded(pcs::FiberWire::Full, t)
     }
 
@@ -770,7 +834,7 @@ impl ZkSlabProver {
         mut self,
         wire: pcs::FiberWire,
         t: &mut BinTranscript,
-    ) -> Result<ZkUniformOpening, ZkSlabError<core::convert::Infallible>> {
+    ) -> Result<ZkUniformOpening<E>, ZkSlabError<core::convert::Infallible>> {
         if self.next != self.masks.len() || self.claims.is_empty() {
             return Err(ZkSlabError::Masks);
         }
@@ -804,9 +868,14 @@ impl ZkSlabProver {
         }
         let start = crate::slab::Span::now();
         let eval_claim = [(point, batch.value)];
+        // The probe reads `GF(2^320)` claims.
         #[cfg(feature = "bilinear-probe")]
-        if let Some(bank) = &word_claim {
-            bilinear_probe::check(&self.uniform, &eval_claim[0], bank);
+        if let Some(bank) = &word_claim
+            && crate::hidden::is_320::<E>()
+        {
+            let eval: (Vec<BinExt>, BinExt) = crate::hidden::from_320(eval_claim[0].clone());
+            let bank: WordClaim = crate::hidden::from_320(bank.clone());
+            bilinear_probe::check(&self.uniform, &eval, &bank);
         }
         #[cfg(any(test, feature = "test-tamper"))]
         if FORCE_GP_FAILS.get() > 0 {
@@ -822,13 +891,15 @@ impl ZkSlabProver {
                     UniformError::InfeasibleShape => ZkSlabError::Pcs(BinPcsError::Size),
                     UniformError::Pcs(p) => ZkSlabError::Pcs(p),
                 })?,
+            // The Quarter row commitment's opening is `GF(2^320)`'s.
             #[cfg(feature = "row-lab")]
             CommittedPcs::RowLab(state) => {
-                if wire != pcs::FiberWire::Reduced {
+                if wire != pcs::FiberWire::Reduced || !crate::hidden::is_320::<E>() {
                     return Err(ZkSlabError::Pcs(BinPcsError::Shape));
                 }
-                let bank = word_claim.as_ref().ok_or(ZkSlabError::Masks)?;
-                state.open(&u.bound, &u.committed_table, &eval_claim[0], bank, t).map_err(ZkSlabError::Pcs)?
+                let bank: WordClaim = crate::hidden::from_320(word_claim.clone().ok_or(ZkSlabError::Masks)?);
+                let eval: (Vec<BinExt>, BinExt) = crate::hidden::from_320(eval_claim[0].clone());
+                crate::hidden::from_320(state.open(&u.bound, &u.committed_table, &eval, &bank, t).map_err(ZkSlabError::Pcs)?)
             }
         };
         if crate::slab::trace_enabled() {
@@ -843,7 +914,7 @@ impl ZkSlabProver {
     }
 
     /// Batch every claim and open as a [`ZkSlabOpening`] ([`ZkSlabOpening::Uniform`]).
-    pub fn open_slab(self, t: &mut BinTranscript) -> Result<ZkSlabOpening, ZkSlabError<core::convert::Infallible>> {
+    pub fn open_slab(self, t: &mut BinTranscript) -> Result<ZkSlabOpening<E>, ZkSlabError<core::convert::Infallible>> {
         self.open_uniform(t).map(ZkSlabOpening::Uniform)
     }
 }
@@ -855,7 +926,8 @@ struct UniformVerifierState {
     bound: BoundStatement,
 }
 
-pub struct ZkSlabVerifier {
+/// The hiding slab verifier over the challenge field `E` (the prover's, [`ZkSlabProver`]).
+pub struct ZkSlabVerifier<E: ChallengeField = BinExt> {
     profile: BinZkProfile,
     layout: Layout,
     commitment: BinCommitment,
@@ -865,17 +937,17 @@ pub struct ZkSlabVerifier {
     bank_layouts: Vec<Vec<MaskLayout>>,
     batch_layout: MaskLayout,
     next: usize,
-    claims: Vec<(Vec<BinExt>, Hid)>,
-    sparse: Vec<SparseQuery>,
+    claims: Vec<(Vec<E>, Hid<E>)>,
+    sparse: Vec<SparseQuery<E>>,
 }
 
-impl ZkSlabVerifier {
+impl<E: MulField> ZkSlabVerifier<E> {
     /// Create a verifier enforcing `profile` under the single-opening coset `BinPcs` uniform-rows
     /// backend (`ZKU1`), the plan chosen by `choice` (the prover's), independently of the opening.
     pub fn new_uniform(
         layout: Layout,
         shapes: &[Vec<Vec<usize>>],
-        opening: &ZkUniformOpening,
+        opening: &ZkUniformOpening<E>,
         statement: &[u8],
         profile: BinZkProfile,
         choice: &PlanChoice,
@@ -890,7 +962,7 @@ impl ZkSlabVerifier {
     pub fn new_row_lab(
         layout: Layout,
         shapes: &[Vec<Vec<usize>>],
-        opening: &ZkUniformOpening,
+        opening: &ZkUniformOpening<E>,
         statement: &[u8],
         profile: BinZkProfile,
         choice: &PlanChoice,
@@ -902,7 +974,7 @@ impl ZkSlabVerifier {
     fn new_with_backend(
         layout: Layout,
         shapes: &[Vec<Vec<usize>>],
-        opening: &ZkUniformOpening,
+        opening: &ZkUniformOpening<E>,
         statement: &[u8],
         profile: BinZkProfile,
         choice: &PlanChoice,
@@ -925,7 +997,7 @@ impl ZkSlabVerifier {
                     .collect()
             })
             .collect();
-        let (plan, reserved) = backend.prepare(&layout, slot, profile, choice, t)?;
+        let (plan, reserved) = backend.prepare(&layout, slot, E::WORDS, profile, choice, t)?;
         let batch_slots = 2 * plan.params.bit_vars;
         let (batch_layout, num_masks) = MaskLayout::at(slot, &[batch_slots - 1]);
         let bound = bind_uniform_statement(t, &plan, shapes, num_masks, statement, &layout, profile, &opening.commitment);
@@ -949,7 +1021,7 @@ impl ZkSlabVerifier {
     pub fn new_for_opening(
         layout: Layout,
         shapes: &[Vec<Vec<usize>>],
-        opening: &ZkSlabOpening,
+        opening: &ZkSlabOpening<E>,
         statement: &[u8],
         profile: BinZkProfile,
         choice: &PlanChoice,
@@ -962,10 +1034,10 @@ impl ZkSlabVerifier {
     /// Verify the next coprocessor's hiding run ([`ZkSlabProver::run_hidden`]): its verifier on
     /// hidden values. Its checks are linear queries on the mask bank; none of them is established
     /// before `finish*` returns `Ok`.
-    pub fn run_hidden<C: Coprocessor>(
+    pub fn run_hidden<C: Coprocessor<E>>(
         &mut self,
         c: &C,
-        proof: &HiddenProof<C::Proof>,
+        proof: &HiddenProof<C::Proof, E>,
         t: &mut BinTranscript,
     ) -> Result<(), ZkSlabError<C::Error>> {
         let shape = c.hidden_shape(&self.layout);
@@ -990,7 +1062,7 @@ impl ZkSlabVerifier {
     /// [`UniformPlan`] opening. Nothing a coprocessor accepted is established before this returns `Ok`.
     pub fn finish_uniform(
         self,
-        opening: &ZkUniformOpening,
+        opening: &ZkUniformOpening<E>,
         t: &mut BinTranscript,
     ) -> Result<(), ZkSlabError<core::convert::Infallible>> {
         self.finish_uniform_encoded(opening, pcs::FiberWire::Full, t)
@@ -999,7 +1071,7 @@ impl ZkSlabVerifier {
     /// The enclosing verifier pins the codec independently of the proof.
     pub fn finish_uniform_encoded(
         self,
-        opening: &ZkUniformOpening,
+        opening: &ZkUniformOpening<E>,
         wire: pcs::FiberWire,
         t: &mut BinTranscript,
     ) -> Result<(), ZkSlabError<core::convert::Infallible>> {
@@ -1009,7 +1081,7 @@ impl ZkSlabVerifier {
     /// Deliver the reconstructed columns only after the complete native row check.
     pub fn finish_with_rows(
         mut self,
-        opening: &ZkUniformOpening,
+        opening: &ZkUniformOpening<E>,
         wire: pcs::FiberWire,
         t: &mut BinTranscript,
         #[cfg(feature = "row-lab")] emit: impl FnOnce(pcs::row_lab::RowOpening),
@@ -1044,13 +1116,16 @@ impl ZkSlabVerifier {
             UniformBackend::Coset => u.plan
                 .verify_bound_encoded(&u.bound, &opening.commitment, &[reduced], word_claim.as_ref(), &opening.pcs, wire, t)
                 .map_err(ZkSlabError::Pcs),
+            // The Quarter row commitment's opening is `GF(2^320)`'s.
             #[cfg(feature = "row-lab")]
             UniformBackend::RowLab => {
-                if wire != pcs::FiberWire::Reduced {
+                if wire != pcs::FiberWire::Reduced || !crate::hidden::is_320::<E>() {
                     return Err(ZkSlabError::Pcs(BinPcsError::Shape));
                 }
-                let bank = word_claim.as_ref().ok_or(ZkSlabError::Masks)?;
-                pcs::row_lab::verify_expanded(&u.bound, &self.commitment, &reduced, bank, &opening.pcs, t)
+                let bank: WordClaim = crate::hidden::from_320(word_claim.ok_or(ZkSlabError::Masks)?);
+                let reduced: (Vec<BinExt>, BinExt) = crate::hidden::from_320(reduced);
+                let pcs: BinPcsProof = crate::hidden::from_320(opening.pcs.clone());
+                pcs::row_lab::verify_expanded(&u.bound, &self.commitment, &reduced, &bank, &pcs, t)
                     .map(emit).map_err(ZkSlabError::Pcs)
             }
         }
@@ -1059,7 +1134,7 @@ impl ZkSlabVerifier {
     /// Finish verification against a [`ZkSlabOpening`] ([`ZkSlabOpening::Uniform`]).
     pub fn finish_slab(
         self,
-        opening: &ZkSlabOpening,
+        opening: &ZkSlabOpening<E>,
         t: &mut BinTranscript,
     ) -> Result<(), ZkSlabError<core::convert::Infallible>> {
         let ZkSlabOpening::Uniform(o) = opening;
@@ -1100,20 +1175,25 @@ macro_rules! impl_hiding_proof {
     };
 }
 
-impl<P: ApprovedHidingPayload> hiding_seal::Sealed for HiddenProof<P> {}
+impl<P: ApprovedHidingPayload, E: ChallengeField> hiding_seal::Sealed for HiddenProof<P, E> {}
 /// A coprocessor's proof from [`ZkSlabProver::run_hidden`], restricted to audited
 /// [`ApprovedHidingPayload`] proof types whose entire payload is padded field elements matching
 /// [`crate::hidden::HiddenShape`].
-impl<P: ApprovedHidingPayload> HidingProof for HiddenProof<P> {}
+impl<P: ApprovedHidingPayload, E: ChallengeField> HidingProof for HiddenProof<P, E> {}
+
+impl<E: ChallengeField> hiding_seal::Sealed for ZkUniformOpening<E> {}
+impl<E: ChallengeField> HidingProof for ZkUniformOpening<E> {}
+impl<E: ChallengeField> hiding_seal::Sealed for ZkSlabOpening<E> {}
+impl<E: ChallengeField> HidingProof for ZkSlabOpening<E> {}
 
 /// Compile-time assertion that `P` is a [`HidingProof`]: `const _: () = assert_hiding::<P>();`.
 pub const fn assert_hiding<P: HidingProof + ?Sized>() {}
 
+impl<E: MulField> hiding_seal::Sealed for crate::slab_circuit::SlabCircuitProof<E> {}
+impl<E: MulField> HidingProof for crate::slab_circuit::SlabCircuitProof<E> {}
+
 crate::impl_hiding_proof!(
-    ZkUniformOpening,
-    ZkSlabOpening,
     crate::micro_voleith::MicroVoleithProof,
-    crate::slab_circuit::SlabCircuitProof,
     crate::slab_circuit::SlabBatchProof,
     crate::twist::UmemTwistSlabProof,
     crate::twist::UmemTurnProof,
@@ -1375,7 +1455,7 @@ mod tests {
         let params = pcs::BinPcsParams::new_with_schedule(20, 9, vec![6], 8, BinTarget::Qrom128, 18).unwrap();
         let first = |backend: UniformBackend, params, profile, byte| {
             let mut t = BinTranscript::new(b"same outer protocol");
-            let (plan, _) = backend.prepare(&layout, 0, profile, &params, &mut t)?;
+            let (plan, _) = backend.prepare(&layout, 0, BinExt::WORDS, profile, &params, &mut t)?;
             let commitment = BinCommitment { root: [byte; dsig_binfield::BIN_DIGEST_BYTES] };
             bind_uniform_statement(&mut t, &plan, &[], 40, b"stmt", &layout, profile, &commitment);
             Ok::<_, ZkSlabError<core::convert::Infallible>>(t.challenge_ext())
@@ -1484,7 +1564,7 @@ mod tests {
         let shapes = vec![shape_co.mask_shape(), shape_wr.mask_shape()];
         let cop_slots = cop_mask_slots(&shapes);
         let mut t_a = BinTranscript::new(b"two-witness-whole");
-        let (plan, reserved) = backend.prepare(&layout, cop_slots, profile, &choice, &mut t_a).unwrap();
+        let (plan, reserved) = backend.prepare(&layout, cop_slots, BinExt::WORDS, profile, &choice, &mut t_a).unwrap();
         let nc = plan.params.bit_vars;
         let batch_slots = 2 * nc;
         let total_slots = cop_slots + batch_slots;

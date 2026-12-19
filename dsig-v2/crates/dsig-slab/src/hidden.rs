@@ -850,8 +850,8 @@ impl ApprovedHidingPayload for crate::binext_mul::SimdBinExtMulProof {
     }
 }
 
-impl payload_seal::Sealed for crate::wiring::WiringProof {}
-impl ApprovedHidingPayload for crate::wiring::WiringProof {
+impl<E: ChallengeField> payload_seal::Sealed for crate::wiring::WiringProof<E> {}
+impl<E: ChallengeField> ApprovedHidingPayload for crate::wiring::WiringProof<E> {
     fn payload_field_count(&self) -> Option<usize> {
         let mut total = 0usize;
         for p in &self.parts {

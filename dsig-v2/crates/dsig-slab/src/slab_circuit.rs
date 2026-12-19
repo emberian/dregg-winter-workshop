@@ -116,7 +116,8 @@ use dsig_field::par;
 use dsig_field::rng::XofRng;
 
 use crate::arx::{ArxCo, ArxError, ArxProgram, ArxProof};
-use crate::hidden::{Coprocessor, HiddenProof};
+use crate::flat_lean::FlatRun;
+use crate::hidden::{Coprocessor, HiddenProof, Recorder};
 use crate::intmul::{IntMulCo, IntMulError, IntMulPart, IntMulProof, LinShape, MulField, MulShape, ProdShape, SumShape, Weight, mask_vars_in};
 use crate::keccak_in_place::{KeccakInPlaceCo, KeccakInPlaceError, KeccakInPlaceProof, PermHost, PermPort};
 use dsig_keccak_gkr::Variant;
@@ -2209,11 +2210,11 @@ impl<E: MulField> SlabCircuitPlan<'_, E> {
     }
 }
 
-fn hidden_word_bytes(p: &HiddenProof<WordAndProof>) -> usize {
+fn hidden_word_bytes<E: MulField>(p: &HiddenProof<WordAndProof<E>, E>) -> usize {
     p.inner().byte_len() + p.added_bytes()
 }
 
-fn hidden_mul_bytes(p: &HiddenProof<IntMulProof>) -> usize {
+fn hidden_mul_bytes<E: MulField>(p: &HiddenProof<IntMulProof<E>, E>) -> usize {
     p.inner().byte_len() + p.added_bytes()
 }
 
@@ -2225,25 +2226,28 @@ fn hidden_arx_bytes(p: &HiddenProof<ArxProof>) -> usize {
     p.inner().to_bytes().len() + p.added_bytes()
 }
 
-fn hidden_wiring_bytes(p: &HiddenProof<WiringProof>) -> usize {
+fn hidden_wiring_bytes<E: MulField>(p: &HiddenProof<WiringProof<E>, E>) -> usize {
     p.inner().byte_len() + p.added_bytes()
 }
 
-/// Hiding proof that some witness satisfies a [`LoadedSlabCircuit`] for a public `pub_io`.
+/// Hiding proof that some witness satisfies a [`LoadedSlabCircuit`] for a public `pub_io`, over
+/// the challenge field `E`: the word rows, the multipliers, the wiring, the masks, the claim batch
+/// and the opening are `E`'s; lookups, arx programs and Keccak-f calls are `GF(2^320)`'s, so a
+/// proof at another field has none ([`FIXED_COS`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SlabCircuitProof {
-    pub and_proof: HiddenProof<WordAndProof>,
-    pub mul_proofs: Vec<HiddenProof<IntMulProof>>,
+pub struct SlabCircuitProof<E: MulField = BinExt> {
+    pub and_proof: HiddenProof<WordAndProof<E>, E>,
+    pub mul_proofs: Vec<HiddenProof<IntMulProof<E>, E>>,
     pub shout_proofs: Vec<HiddenProof<PointerLinkProof>>,
     /// One per arx program (the circuit's arx blocks grouped by program, in order of first block).
     pub arx_proofs: Vec<HiddenProof<ArxProof>>,
     /// One per called coprocessor other than arx.
     pub call_proofs: Vec<CallProof>,
-    pub wiring_proof: HiddenProof<WiringProof>,
-    pub opening: ZkSlabOpening,
+    pub wiring_proof: HiddenProof<WiringProof<E>, E>,
+    pub opening: ZkSlabOpening<E>,
 }
 
-impl SlabCircuitProof {
+impl<E: MulField> SlabCircuitProof<E> {
     pub fn byte_len(&self) -> usize {
         hidden_word_bytes(&self.and_proof)
             + self.mul_proofs.iter().map(hidden_mul_bytes).sum::<usize>()
@@ -2272,6 +2276,21 @@ pub fn prove_slab_circuit(
     prove_slab_circuit_layout(false, circuit, pub_io, witness, context, profile, dest, rng)
 }
 
+/// [`prove_slab_circuit`] over the challenge field `E` ([`SlabCircuitProof`]): a circuit with
+/// lookups, arx programs or Keccak-f calls is refused at a field other than `GF(2^320)`
+/// ([`FIXED_COS`]).
+pub fn prove_slab_circuit_at<E: MulField>(
+    circuit: &LoadedSlabCircuit,
+    pub_io: &[u64],
+    witness: &[u64],
+    context: &[u8],
+    profile: BinZkProfile,
+    dest: Destination,
+    rng: &mut XofRng,
+) -> Result<SlabCircuitProof<E>, SlabCircuitError> {
+    prove_slab_circuit_layout(false, circuit, pub_io, witness, context, profile, dest, rng)
+}
+
 /// Equivalent to [`prove_slab_circuit`] with [`LoadedSlabCircuit::build_tiled_plan`].
 /// The verifier must select the same layout independently.
 pub fn prove_slab_circuit_tiled(
@@ -2287,7 +2306,7 @@ pub fn prove_slab_circuit_tiled(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn prove_slab_circuit_layout(
+fn prove_slab_circuit_layout<E: MulField>(
     tiled: bool,
     circuit: &LoadedSlabCircuit,
     pub_io: &[u64],
@@ -2296,9 +2315,10 @@ fn prove_slab_circuit_layout(
     profile: BinZkProfile,
     dest: Destination,
     rng: &mut XofRng,
-) -> Result<SlabCircuitProof, SlabCircuitError> {
+) -> Result<SlabCircuitProof<E>, SlabCircuitError> {
     circuit.check_witness_parts(pub_io, witness, false)?;
-    let plan = circuit.build_instance_plan(pub_io, tiled)?;
+    let plan = circuit.build_plan_in::<E>(pub_io, tiled)?;
+    let wiring = plan.wiring.explicit().over::<E>();
     let shapes = plan.shapes();
     let statement = circuit.statement_bytes(pub_io, context);
     let data = circuit.fill_table_words(&plan, witness, &statement, rng)?;
@@ -2307,33 +2327,26 @@ fn prove_slab_circuit_layout(
 
     for _ in 0..MAX_GP_RETRIES {
         let mut t = BinTranscript::new(TRANSCRIPT_TAG);
-        let mut prover =
-            ZkSlabProver::commit_uniform(plan.layout.clone(), &data, &shapes, &statement, profile, &crate::zk::PlanChoice::Table(dest), rng, &mut t)
-                .map_err(SlabCircuitError::Slab)?;
+        let mut prover = ZkSlabProver::<E>::commit_uniform_at(
+            plan.layout.clone(),
+            &data,
+            &shapes,
+            &statement,
+            profile,
+            &crate::zk::PlanChoice::Table(dest),
+            rng,
+            &mut t,
+        )
+        .map_err(SlabCircuitError::Slab)?;
         let and_proof =
             prover.run_hidden(&plan.word_co, rng, &mut t).map_err(|e| slab_err(e, SlabCircuitError::WordOps))?;
         let mut mul_proofs = Vec::with_capacity(plan.mul_cos.len());
         for mul in &plan.mul_cos {
             mul_proofs.push(prover.run_hidden(mul, rng, &mut t).map_err(|e| slab_err(e, SlabCircuitError::IntMul))?);
         }
-        let mut shout_proofs = Vec::with_capacity(plan.shout_cos.len());
-        for co in &plan.shout_cos {
-            shout_proofs.push(prover.run_hidden(co, rng, &mut t).map_err(|e| slab_err(e, SlabCircuitError::Shout))?);
-        }
-        let mut arx_proofs = Vec::with_capacity(plan.arx_cos.len());
-        for co in &plan.arx_cos {
-            arx_proofs.push(prover.run_hidden(co, rng, &mut t).map_err(|e| slab_err(e, SlabCircuitError::Arx))?);
-        }
-        let mut call_proofs = Vec::with_capacity(plan.call_cos.len());
-        for co in &plan.call_cos {
-            call_proofs.push(match co {
-                CallCo::KeccakF(k) => CallProof::KeccakF(
-                    prover.run_hidden(k, rng, &mut t).map_err(|e| slab_err(e, SlabCircuitError::Keccak))?,
-                ),
-            });
-        }
+        let (shout_proofs, arx_proofs, call_proofs) = prove_fixed_hidden(&mut prover, &plan, rng, &mut t)?;
         let wiring_proof =
-            prover.run_hidden(&plan.wiring, rng, &mut t).map_err(|e| slab_err(e, SlabCircuitError::Wiring))?;
+            prover.run_hidden(&wiring, rng, &mut t).map_err(|e| slab_err(e, SlabCircuitError::Wiring))?;
         let opening = match prover.open_slab(&mut t) {
             Ok(opening) => opening,
             Err(ZkSlabError::GeneralPosition) => continue,
@@ -2344,6 +2357,38 @@ fn prove_slab_circuit_layout(
     Err(SlabCircuitError::Slab(ZkSlabError::GeneralPosition))
 }
 
+/// The hiding runs of the lookups, arx programs and Keccak-f calls of `plan`, in the prover's
+/// order: at `GF(2^320)` each runs on `prover`; at another field a plan with any is refused.
+#[allow(clippy::type_complexity)]
+fn prove_fixed_hidden<E: MulField>(
+    prover: &mut ZkSlabProver<E>,
+    plan: &SlabCircuitPlan<'_, E>,
+    rng: &mut XofRng,
+    t: &mut BinTranscript,
+) -> Result<(Vec<HiddenProof<PointerLinkProof>>, Vec<HiddenProof<ArxProof>>, Vec<CallProof>), SlabCircuitError> {
+    if plan.shout_cos.is_empty() && plan.arx_cos.is_empty() && plan.call_cos.is_empty() {
+        return Ok((Vec::new(), Vec::new(), Vec::new()));
+    }
+    let prover = (prover as &mut dyn core::any::Any).downcast_mut::<ZkSlabProver>().ok_or(SlabCircuitError::Unsupported(FIXED_COS))?;
+    let mut shout_proofs = Vec::with_capacity(plan.shout_cos.len());
+    for co in &plan.shout_cos {
+        shout_proofs.push(prover.run_hidden(co, rng, t).map_err(|e| slab_err(e, SlabCircuitError::Shout))?);
+    }
+    let mut arx_proofs = Vec::with_capacity(plan.arx_cos.len());
+    for co in &plan.arx_cos {
+        arx_proofs.push(prover.run_hidden(co, rng, t).map_err(|e| slab_err(e, SlabCircuitError::Arx))?);
+    }
+    let mut call_proofs = Vec::with_capacity(plan.call_cos.len());
+    for co in &plan.call_cos {
+        call_proofs.push(match co {
+            CallCo::KeccakF(k) => {
+                CallProof::KeccakF(prover.run_hidden(k, rng, t).map_err(|e| slab_err(e, SlabCircuitError::Keccak))?)
+            }
+        });
+    }
+    Ok((shout_proofs, arx_proofs, call_proofs))
+}
+
 /// Verify a [`SlabCircuitProof`] against the pinned circuit, the public `pub_io` and `context`.
 pub fn verify_slab_circuit(
     circuit: &LoadedSlabCircuit,
@@ -2352,6 +2397,18 @@ pub fn verify_slab_circuit(
     profile: BinZkProfile,
     dest: Destination,
     proof: &SlabCircuitProof,
+) -> Result<(), SlabCircuitError> {
+    verify_slab_circuit_layout(false, circuit, pub_io, context, profile, dest, proof)
+}
+
+/// [`verify_slab_circuit`] over the challenge field `E` ([`prove_slab_circuit_at`]).
+pub fn verify_slab_circuit_at<E: MulField>(
+    circuit: &LoadedSlabCircuit,
+    pub_io: &[u64],
+    context: &[u8],
+    profile: BinZkProfile,
+    dest: Destination,
+    proof: &SlabCircuitProof<E>,
 ) -> Result<(), SlabCircuitError> {
     verify_slab_circuit_layout(false, circuit, pub_io, context, profile, dest, proof)
 }
@@ -2374,18 +2431,18 @@ pub fn verify_slab_circuit_tiled(
 /// ([`verify_hiding_flat`]); a plan with lookups or Keccak-f calls, whose receivers are not
 /// compiled Lean, runs the Rust sequence [`verify_hiding_rust`].
 #[allow(clippy::too_many_arguments)]
-fn verify_slab_circuit_layout(
+fn verify_slab_circuit_layout<E: MulField>(
     tiled: bool,
     circuit: &LoadedSlabCircuit,
     pub_io: &[u64],
     context: &[u8],
     profile: BinZkProfile,
     dest: Destination,
-    proof: &SlabCircuitProof,
+    proof: &SlabCircuitProof<E>,
 ) -> Result<(), SlabCircuitError> {
     // `DSIG_SLAB_TRACE=1`: the wall time of each stage, by name `verify: <stage>`.
     let mut laps = crate::slab::PhaseTimer::start();
-    let plan = circuit.build_instance_plan(pub_io, tiled)?;
+    let plan = circuit.build_plan_in::<E>(pub_io, tiled)?;
     if proof.mul_proofs.len() != plan.mul_cos.len()
         || proof.shout_proofs.len() != plan.shout_cos.len()
         || proof.arx_proofs.len() != plan.arx_cos.len()
@@ -2405,33 +2462,49 @@ fn verify_slab_circuit_layout(
 }
 
 /// The flat verifier's runs of a hiding proof on `plan` (no lookups, no Keccak-f calls), in the
-/// prover's order: the word rows, each multiplier, each arx program, the wiring.
+/// prover's order: the word rows, each multiplier, each arx program (at `GF(2^320)` only), the
+/// wiring.
 #[allow(clippy::type_complexity)]
-fn hiding_runs<'p>(
-    plan: &SlabCircuitPlan<'_>,
-    proof: &'p SlabCircuitProof,
-) -> Result<Vec<crate::flat_lean::FlatRun<'p, crate::hidden::Recorder<'p>>>, SlabCircuitError> {
+fn hiding_runs<'p, E: MulField>(
+    plan: &SlabCircuitPlan<'_, E>,
+    proof: &'p SlabCircuitProof<E>,
+) -> Result<Vec<FlatRun<'p, Recorder<'p, E>, E>>, SlabCircuitError> {
     let layout = &plan.layout;
     let mut runs = vec![hidden_run(&plan.word_co, layout, &proof.and_proof, |x| plan.word_co.flat_run(layout, x)).map_err(SlabCircuitError::WordOps)?];
     for (co, x) in plan.mul_cos.iter().zip(&proof.mul_proofs) {
         runs.push(hidden_run(co, layout, x, |x| co.flat_run(layout, x)).map_err(SlabCircuitError::IntMul)?);
     }
-    for (co, x) in plan.arx_cos.iter().zip(&proof.arx_proofs) {
-        runs.push(hidden_run(co, layout, x, |x| co.flat_run(layout, x)).map_err(SlabCircuitError::Arx)?);
+    if !plan.arx_cos.is_empty() {
+        let runs = runs_at_320(&mut runs).ok_or(SlabCircuitError::Unsupported(FIXED_COS))?;
+        for (co, x) in plan.arx_cos.iter().zip(&proof.arx_proofs) {
+            runs.push(hidden_run(co, layout, x, |x| co.flat_run(layout, x)).map_err(SlabCircuitError::Arx)?);
+        }
     }
-    runs.push(hidden_run(&plan.wiring, layout, &proof.wiring_proof, |x| plan.wiring.flat_run(false, layout, x)).map_err(SlabCircuitError::Wiring)?);
+    let wiring = plan.wiring.explicit().over::<E>();
+    runs.push(hidden_run(&wiring, layout, &proof.wiring_proof, |x| plan.wiring.flat_run(false, layout, x)).map_err(SlabCircuitError::Wiring)?);
     Ok(runs)
+}
+
+/// `runs` as the flat verifier's runs at `GF(2^320)` when `E` is `BinExt`
+/// ([`crate::hidden::is_320`]): where the arx programs' runs, which are `GF(2^320)`'s, join them.
+#[allow(clippy::type_complexity)]
+fn runs_at_320<'v, 'p, E: MulField>(
+    runs: &'v mut Vec<FlatRun<'p, Recorder<'p, E>, E>>,
+) -> Option<&'v mut Vec<FlatRun<'p, Recorder<'p>>>> {
+    // SAFETY: `E` and `BinExt` are the same type, so the two vectors are one type.
+    crate::hidden::is_320::<E>().then(|| unsafe { &mut *(runs as *mut Vec<FlatRun<'p, Recorder<'p, E>, E>>).cast::<Vec<FlatRun<'p, Recorder<'p>>>>() })
 }
 
 /// One coprocessor's hiding run of the flat verifier: its run on the proof's padded payload
 /// (`run`, the coprocessor's `flat_run` in the hiding mode) with its bank block's shape and the
 /// proof's products, cross terms and opened values.
-fn hidden_run<'p, C: Coprocessor, E>(
+#[allow(clippy::type_complexity)]
+fn hidden_run<'p, E: MulField, C: Coprocessor<E>, Er>(
     co: &C,
     layout: &Layout,
-    proof: &'p HiddenProof<C::Proof>,
-    run: impl FnOnce(&C::Proof) -> Result<crate::flat_lean::FlatRun<'p, crate::hidden::Recorder<'p>>, E>,
-) -> Result<crate::flat_lean::FlatRun<'p, crate::hidden::Recorder<'p>>, E> {
+    proof: &'p HiddenProof<C::Proof, E>,
+    run: impl FnOnce(&C::Proof) -> Result<FlatRun<'p, Recorder<'p, E>, E>, Er>,
+) -> Result<FlatRun<'p, Recorder<'p, E>, E>, Er> {
     let mut r = run(proof.inner())?;
     r.hid = crate::flat_lean::HidRun::new(co.hidden_shape(layout), proof.products(), proof.cross(), proof.opened());
     Ok(r)
@@ -2446,15 +2519,15 @@ fn hidden_run<'p, C: Coprocessor, E>(
 /// on the reduced claim and the bank's word claim. A refusal of the compiled sequence is
 /// [`SlabCircuitError::Refused`].
 #[allow(clippy::too_many_arguments)]
-fn verify_hiding_flat<'p>(
+fn verify_hiding_flat<'p, E: MulField>(
     layout: &Layout,
     shapes: &[Vec<Vec<usize>>],
-    opening: &ZkSlabOpening,
+    opening: &ZkSlabOpening<E>,
     tag: &[u8],
     statement: &[u8],
     profile: BinZkProfile,
     dest: Destination,
-    mut runs: Vec<crate::flat_lean::FlatRun<'p, crate::hidden::Recorder<'p>>>,
+    mut runs: Vec<FlatRun<'p, Recorder<'p, E>, E>>,
 ) -> Result<(), SlabCircuitError> {
     use dsig_binfield::zk_masks::MaskLayout;
     let ZkSlabOpening::Uniform(o) = opening;
@@ -2478,7 +2551,7 @@ fn verify_hiding_flat<'p>(
         run.hid.base = base.ok_or(SlabCircuitError::Slab(ZkSlabError::Masks))?;
     }
     let (plan, reserved) =
-        crate::zk::resolve_uniform_plan(layout, slot, crate::zk::uniform_target(profile), &crate::zk::PlanChoice::Table(dest))
+        crate::zk::resolve_uniform_plan_at::<E>(layout, slot, crate::zk::uniform_target(profile), &crate::zk::PlanChoice::Table(dest))
             .map_err(SlabCircuitError::Slab)?;
     let (batch_layout, num_masks) = MaskLayout::at(slot, &[2 * plan.params.bit_vars - 1]);
     let mut binding = Vec::new();
@@ -2503,13 +2576,14 @@ fn verify_hiding_flat<'p>(
 }
 
 /// The Rust sequence of a hiding proof whose plan has lookups or Keccak-f calls: the coprocessors'
-/// verifiers in order on one transcript ([`ZkSlabVerifier`]), then the opening.
-fn verify_hiding_rust(
-    plan: &SlabCircuitPlan<'_>,
+/// verifiers in order on one transcript ([`ZkSlabVerifier`]), then the opening. The lookups, arx
+/// programs and Keccak-f calls run at `GF(2^320)` only ([`FIXED_COS`]).
+fn verify_hiding_rust<E: MulField>(
+    plan: &SlabCircuitPlan<'_, E>,
     statement: &[u8],
     profile: BinZkProfile,
     dest: Destination,
-    proof: &SlabCircuitProof,
+    proof: &SlabCircuitProof<E>,
 ) -> Result<(), SlabCircuitError> {
     let mut t = BinTranscript::new(TRANSCRIPT_TAG);
     let mut verifier =
@@ -2521,21 +2595,26 @@ fn verify_hiding_rust(
     for (mul, mul_proof) in plan.mul_cos.iter().zip(&proof.mul_proofs) {
         verifier.run_hidden(mul, mul_proof, &mut t).map_err(|e| slab_err(e, SlabCircuitError::IntMul))?;
     }
-    for (co, shout_proof) in plan.shout_cos.iter().zip(&proof.shout_proofs) {
-        verifier.run_hidden(co, shout_proof, &mut t).map_err(|e| slab_err(e, SlabCircuitError::Shout))?;
-    }
-    for (co, arx_proof) in plan.arx_cos.iter().zip(&proof.arx_proofs) {
-        verifier.run_hidden(co, arx_proof, &mut t).map_err(|e| slab_err(e, SlabCircuitError::Arx))?;
-    }
-    for (co, call_proof) in plan.call_cos.iter().zip(&proof.call_proofs) {
-        match (co, call_proof) {
-            (CallCo::KeccakF(k), CallProof::KeccakF(p)) => {
-                verifier.run_hidden(k, p, &mut t).map_err(|e| slab_err(e, SlabCircuitError::Keccak))?;
+    if !plan.shout_cos.is_empty() || !plan.arx_cos.is_empty() || !plan.call_cos.is_empty() {
+        let fixed = (&mut verifier as &mut dyn core::any::Any)
+            .downcast_mut::<ZkSlabVerifier>()
+            .ok_or(SlabCircuitError::Unsupported(FIXED_COS))?;
+        for (co, shout_proof) in plan.shout_cos.iter().zip(&proof.shout_proofs) {
+            fixed.run_hidden(co, shout_proof, &mut t).map_err(|e| slab_err(e, SlabCircuitError::Shout))?;
+        }
+        for (co, arx_proof) in plan.arx_cos.iter().zip(&proof.arx_proofs) {
+            fixed.run_hidden(co, arx_proof, &mut t).map_err(|e| slab_err(e, SlabCircuitError::Arx))?;
+        }
+        for (co, call_proof) in plan.call_cos.iter().zip(&proof.call_proofs) {
+            match (co, call_proof) {
+                (CallCo::KeccakF(k), CallProof::KeccakF(p)) => {
+                    fixed.run_hidden(k, p, &mut t).map_err(|e| slab_err(e, SlabCircuitError::Keccak))?;
+                }
             }
         }
     }
     verifier
-        .run_hidden(&plan.wiring, &proof.wiring_proof, &mut t)
+        .run_hidden(&plan.wiring.explicit().over::<E>(), &proof.wiring_proof, &mut t)
         .map_err(|e| slab_err(e, SlabCircuitError::Wiring))?;
     verifier.finish_slab(&proof.opening, &mut t).map_err(SlabCircuitError::Slab)
 }
@@ -2705,7 +2784,7 @@ fn prove_transparent_opened(
 }
 
 /// What a plan at a field other than `GF(2^320)` cannot run yet.
-pub const FIXED_COS: &str = "lookups, arx programs, Keccak-f calls and the claim batch's prover run over GF(2^320) only";
+pub const FIXED_COS: &str = "lookups, arx programs, Keccak-f calls and a transparent proof's batched opening run over GF(2^320) only";
 
 /// `x` as `U` when they are one type (a field's instance of a generic, decided per instance when
 /// it is compiled), else `x` back.
@@ -3311,10 +3390,10 @@ fn verify_batch_rust(
 // ------------------------------------------------------------------------------------------------
 
 /// Canonical wire encoding of one batch member's `run_hidden` AND, multiplication and lookup proofs.
-fn encode_hidden_member_proofs(
+fn encode_hidden_member_proofs<E: MulField>(
     w: &mut Writer,
-    and_proof: &HiddenProof<WordAndProof>,
-    mul_proofs: &[HiddenProof<IntMulProof>],
+    and_proof: &HiddenProof<WordAndProof<E>, E>,
+    mul_proofs: &[HiddenProof<IntMulProof<E>, E>],
     shout_proofs: &[HiddenProof<PointerLinkProof>],
 ) {
     and_proof.write_with(w, &and_proof.inner().to_bytes());
@@ -3328,18 +3407,18 @@ fn encode_hidden_member_proofs(
     }
 }
 
-type DecodedHiddenMemberProofs = (
-    HiddenProof<WordAndProof>,
-    Vec<HiddenProof<IntMulProof>>,
+type DecodedHiddenMemberProofs<E = BinExt> = (
+    HiddenProof<WordAndProof<E>, E>,
+    Vec<HiddenProof<IntMulProof<E>, E>>,
     Vec<HiddenProof<PointerLinkProof>>,
 );
 
-fn decode_hidden_member_proofs(r: &mut WireReader<'_>) -> Option<DecodedHiddenMemberProofs> {
-    let and_proof = HiddenProof::read_with(r, WordAndProof::from_bytes)?;
+fn decode_hidden_member_proofs<E: MulField>(r: &mut WireReader<'_>) -> Option<DecodedHiddenMemberProofs<E>> {
+    let and_proof = HiddenProof::decode_with(r, WordAndProof::from_bytes)?;
     // One multiplier per row shape: the count is bounded by the bytes left.
     let n_mul = r.count_within(usize::MAX, COUNT_BYTES * 2)?;
     let mul_proofs = (0..n_mul)
-        .map(|_| HiddenProof::read_with(r, IntMulProof::from_bytes))
+        .map(|_| HiddenProof::decode_with(r, IntMulProof::from_bytes))
         .collect::<Option<_>>()?;
     let n = r.count_within(SlabBatchProof::MAX_WIRE_MEMBERS, COUNT_BYTES * 2)?;
     let shout_proofs = (0..n)
@@ -3394,13 +3473,10 @@ pub fn decode_coprocessor_proofs(bytes: &[u8]) -> Option<DecodedCoprocessorProof
     Some((and_proof, mul_proofs, shout_proofs, wiring_proof, r.rest()))
 }
 
-impl SlabCircuitProof {
+impl<E: MulField> SlabCircuitProof<E> {
     const WIRE_TAG: &'static [u8; 4] = b"SLP1";
     /// The tag of a proof that carries call proofs.
     const CALLS_WIRE_TAG: &'static [u8; 4] = b"SLPC";
-
-    /// Largest proof accepted by [`Self::from_wire_bytes`].
-    pub const MAX_WIRE_BYTES: usize = 16 << 20;
 
     /// `SLP1`: the `run_hidden` AND, multiplication, lookup, arx and wiring proofs, then the opening.
     /// With call proofs the tag is `SLPC` and they follow the arx proofs: a count, then each
@@ -3423,8 +3499,13 @@ impl SlabCircuitProof {
         w.finish()
     }
 
-    /// Decode an `SLP1` proof; `None` unless the bytes are exactly one well-formed proof.
-    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+    /// Canonical bounded network encoding of this proof.
+    pub fn to_wire_bytes(&self) -> Vec<u8> {
+        self.to_bytes()
+    }
+
+    /// Decode an `SLP1` proof over `E`; `None` unless the bytes are exactly one well-formed proof.
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
         let mut r = WireReader::new(bytes);
         let with_calls = !r.optional_tag(Self::WIRE_TAG);
         if with_calls {
@@ -3441,18 +3522,23 @@ impl SlabCircuitProof {
         } else {
             Vec::new()
         };
-        let wiring_proof = HiddenProof::read_with(&mut r, WiringProof::from_bytes)?;
+        let wiring_proof = HiddenProof::decode_with(&mut r, WiringProof::decode)?;
         let n = r.count_within(usize::MAX, 1)?;
-        let opening = ZkSlabOpening::from_bytes(r.part(n)?)?;
+        let opening = ZkSlabOpening::decode(r.part(n)?)?;
         if r.finish().is_none() || opening.to_bytes().len() != n {
             return None;
         }
         Some(SlabCircuitProof { and_proof, mul_proofs, shout_proofs, arx_proofs, call_proofs, wiring_proof, opening })
     }
+}
 
-    /// Canonical bounded network encoding of this proof.
-    pub fn to_wire_bytes(&self) -> Vec<u8> {
-        self.to_bytes()
+impl SlabCircuitProof {
+    /// Largest proof accepted by [`Self::from_wire_bytes`].
+    pub const MAX_WIRE_BYTES: usize = 16 << 20;
+
+    /// [`SlabCircuitProof::decode`] at `GF(2^320)`.
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        Self::decode(bytes)
     }
 
     /// Decode exactly one canonical proof of at most [`Self::MAX_WIRE_BYTES`].
@@ -3933,6 +4019,59 @@ mod tests {
         let mut tampered = proof;
         tampered.and_proof.tamper_for_test(|inner, _, _, _| inner.seg_val ^= BinExt::ONE);
         assert!(verify_slab_circuit(&c, &[], b"pure-and", BinZkProfile::Everyday80, dsig_binfield::Destination::Offchain, &tampered).is_err());
+    }
+
+    /// A hiding proof over `GF(2^192)` (Everyday80's field) of a circuit of word rows, a 64-bit
+    /// multiplier and wiring proves and verifies at `GF(2^192)`, and is refused for another
+    /// `pub_io`, another context and a changed word-row value; it is smaller than the proof of the
+    /// same statement at `GF(2^320)`. Neither field's proof bytes verify at the other field: they
+    /// fail to decode there or decode to a proof the verifier refuses. A circuit with lookups is
+    /// refused at `GF(2^192)` ([`FIXED_COS`]).
+    #[test]
+    fn hiding_proof_at_192_verifies_at_its_own_field() {
+        use dsig_binfield::BinExt192;
+        let mut b = b"SLBC".to_vec();
+        // v1, 5 words, 1 pub_io, 1 AND row, 1 mul row, 0 tables, 0 reads; pub_io w2.
+        for v in [1u32, 5, 1, 1, 1, 0, 0, 2] {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        b.extend([word(0), word(1), word(4)].concat());
+        b.extend([word(0), lin(1, &[(1, 0, 0)]), word(2), word(3)].concat());
+        let c = LoadedSlabCircuit::from_slbc_bytes(&b).unwrap();
+        let (x, y) = (0xDEAD_BEEF_0123_4567u64, 0xFEED_FACE_89AB_CDEEu64);
+        let prod = u128::from(x) * u128::from(y ^ 1);
+        let w = vec![x, y, prod as u64, (prod >> 64) as u64, x & y];
+        let io = [prod as u64];
+        let (profile, dest) = (BinZkProfile::Everyday80, dsig_binfield::Destination::Offchain);
+        let p192 = prove_slab_circuit_at::<BinExt192>(&c, &io, &w, b"f192", profile, dest, &mut XofRng::from_seed([0x19; 32])).unwrap();
+        assert_eq!(p192.mul_proofs.len(), 1);
+        assert_eq!(verify_slab_circuit_at(&c, &io, b"f192", profile, dest, &p192), Ok(()));
+        assert!(verify_slab_circuit_at(&c, &[io[0] ^ 1], b"f192", profile, dest, &p192).is_err());
+        assert!(verify_slab_circuit_at(&c, &io, b"other", profile, dest, &p192).is_err());
+        let mut changed = p192.clone();
+        changed.and_proof.tamper_for_test(|inner, _, _, _| inner.seg_val ^= BinExt192::ONE);
+        assert!(verify_slab_circuit_at(&c, &io, b"f192", profile, dest, &changed).is_err());
+        let bytes192 = p192.to_bytes();
+        assert_eq!(SlabCircuitProof::<BinExt192>::decode(&bytes192), Some(p192.clone()));
+
+        let p320 = prove_slab_circuit(&c, &io, &w, b"f192", profile, dest, &mut XofRng::from_seed([0x19; 32])).unwrap();
+        assert_eq!(verify_slab_circuit(&c, &io, b"f192", profile, dest, &p320), Ok(()));
+        assert!(p192.byte_len() < p320.byte_len(), "{} < {}", p192.byte_len(), p320.byte_len());
+        assert!(
+            SlabCircuitProof::from_bytes(&bytes192).is_none_or(|p| verify_slab_circuit(&c, &io, b"f192", profile, dest, &p).is_err()),
+            "a GF(2^192) proof is refused at GF(2^320)"
+        );
+        assert!(
+            SlabCircuitProof::<BinExt192>::decode(&p320.to_bytes()).is_none_or(|p| verify_slab_circuit_at(&c, &io, b"f192", profile, dest, &p).is_err()),
+            "a GF(2^320) proof is refused at GF(2^192)"
+        );
+
+        let k = LoadedSlabCircuit::from_slbc_bytes(&kat_bytes()).unwrap();
+        let (kio, kw) = kat_witness();
+        assert_eq!(
+            prove_slab_circuit_at::<BinExt192>(&k, &kio, &kw, b"f192", profile, dest, &mut XofRng::from_seed([0x19; 32])).err(),
+            Some(SlabCircuitError::Unsupported(FIXED_COS))
+        );
     }
 
     /// The hiding verifier of a plan without lookups runs the compiled sequence (`FlatC.verify`,
