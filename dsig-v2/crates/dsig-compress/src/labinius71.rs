@@ -6279,7 +6279,7 @@ pub fn slbz_cop_bits_len(shapes: &[HiddenShape]) -> usize {
 }
 
 /// End-to-end zero-knowledge `dsig-slab` prover driver running arbitrary hiding [`Coprocessor`]s
-/// (`WordAndCo`, `IntMulCo`, `SelfShoutCo`, `Wiring`, ...) over `SLBZ` v2 (`Ring243` Tier-0 +
+/// (`WordAndCo`, `IntMulCo`, `PointerLinkCo`, `Wiring`, ...) over `SLBZ` v2 (`Ring243` Tier-0 +
 /// `Ring71` `LNP-Lite` + `OuterLab`), with zero `b = 1` blinding half.
 pub struct ZkSlabLaBinius71Prover {
     params: SlabLaBinius71ZkParams,

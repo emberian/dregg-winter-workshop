@@ -9,10 +9,13 @@
 //!   template in closed form, sublinear in block `count`, with zero segment blinding rows);
 //! * `mulRows` become the rows of one [`IntMulCo`] of shape [`MulShape::WORD`], which reads the
 //!   words `(lhs, rhs, lo, hi)` in place in the word segment;
-//! * every `shoutTables` entry that is read becomes ONE shared-address `tupleWords`-wide
-//!   [`SelfShoutCo`] batching all `tupleWords` 64-bit value components via a Fiat-Shamir
-//!   `GF(2^320)` multilinear challenge; a `.publicTable` arena is fixed to its constants and a
-//!   `.witnessSlice` arena is equated to `w (off + idx * tupleWords + j)`;
+//! * every `shoutTables` entry that is read becomes ONE indexed [`PointerLinkCo`] whose target is
+//!   an arena segment of `2^addrBits` records of `tupleWords` words (a `.publicTable` arena fixed
+//!   to its constants, a `.witnessSlice` arena equated to `w (off + idx * tupleWords + j)`) and
+//!   whose one host is the word segment itself: each read is a port reading its address and value
+//!   words in place (enabled by a projection word fixed to `1`), through one committed one-hot
+//!   pointer word per read. The address word must be below `2^addrBits` as a whole word (Lean
+//!   `ShoutReadRow.Sat`), which the indexed match enforces;
 //! * `pubIoWords` are fixed to the caller's `pub_io`.
 //!
 //! `SLBC` v4 (Lean `Dsig.Compiler.SlabSum.encodeSlbc4`) is a v2 layout whose header also counts
@@ -118,7 +121,7 @@ use crate::intmul::{IntMulCo, IntMulError, IntMulPart, IntMulProof, LinShape, Mu
 use crate::keccak_in_place::{KeccakInPlaceCo, KeccakInPlaceError, KeccakInPlaceProof, PermHost, PermPort};
 use dsig_keccak_gkr::Variant;
 use crate::layout::{Axis, Layout, LayoutError, SegId};
-use crate::self_shout::{SelfShoutCo, SelfShoutError, SelfShoutProof, ShoutDigitBase};
+use crate::pointer_link::{LinkHost, LinkPort, LinkTarget, PointerLinkCo, PointerLinkError, PointerLinkProof, TargetPart};
 use crate::wiring::{Wiring, WiringError, WiringProof};
 use crate::word_ops::{
     MaskCode, ShiftOp, UniformWordBlock, WordAndCo, WordAndProof, WordBlockRef, WordLin, WordOpsError, WordSystem,
@@ -176,7 +179,7 @@ pub enum SlabCircuitError {
     Layout(LayoutError),
     WordOps(WordOpsError),
     IntMul(IntMulError),
-    Shout(SelfShoutError),
+    Shout(PointerLinkError),
     Arx(ArxError),
     Wiring(WiringError),
     Slab(ZkSlabError<core::convert::Infallible>),
@@ -333,13 +336,36 @@ impl RowBlock {
     }
 }
 
-/// One shared-address tuple-batched [`SelfShoutCo`] serving all `tuple_words` components of
-/// `table`, queried by `reads` (indices into [`LoadedSlabCircuit::reads`]).
+/// One indexed [`PointerLinkCo`] serving `table`, read by `reads` (indices into
+/// [`LoadedSlabCircuit::reads`]): one port per read on the word segment.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ShoutTableBatch {
     table: usize,
     reads: Vec<usize>,
-    log_n: usize,
+}
+
+impl ShoutTableBatch {
+    /// Word variables of the pointer segment's one lane: one pointer word per read.
+    fn port_vars(&self) -> usize {
+        self.reads.len().max(1).next_power_of_two().trailing_zeros() as usize
+    }
+}
+
+impl ShoutTable {
+    /// Word variables of an arena record: `tuple_words` words rounded up to a power of two.
+    fn record_word_vars(&self) -> usize {
+        self.tuple_words.next_power_of_two().trailing_zeros() as usize
+    }
+
+    /// Variables of the arena segment: `2^addr_bits` records.
+    fn arena_vars(&self) -> usize {
+        self.addr_bits + self.record_word_vars() + 6
+    }
+
+    /// Bit position of component `comp` of entry `k` of the arena segment `seg`.
+    fn arena_bit(&self, layout: &Layout, seg: SegId, k: usize, comp: usize) -> usize {
+        layout.position(seg, ((k << self.record_word_vars()) | comp) << 6)
+    }
 }
 
 /// One arx call block (Lean `Dsig.Compiler.SlabArx.ArxBlock`): a program and, per instance, the
@@ -787,8 +813,10 @@ pub struct LoadedSlabCircuit {
     tables: Vec<ShoutTable>,
     /// `allShoutReads`, lowered.
     reads: Vec<ShoutRead>,
-    /// One shared-address tuple-batched Shout coprocessor per read table.
+    /// One indexed pointer link per read table.
     shout_batches: Vec<ShoutTableBatch>,
+    /// A projection word fixed to `1`, every read port's enable (when there are reads).
+    one: Option<usize>,
     /// The v2 blocks as written (templates, not instances).
     blocks: Vec<RowBlock>,
     /// The arx call blocks (none for an `SLBC` circuit).
@@ -1068,6 +1096,7 @@ impl LoadedSlabCircuit {
             tables,
             reads: Vec::new(),
             shout_batches: Vec::new(),
+            one: None,
             blocks: Vec::new(),
             arx: Vec::new(),
             calls: Vec::new(),
@@ -1095,8 +1124,8 @@ impl LoadedSlabCircuit {
             c.lower_read(i, rd)?;
         }
         c.blocks = blocks;
-        for batch in &mut c.shout_batches {
-            batch.log_n = (batch.reads.len().next_power_of_two().trailing_zeros() as usize).max(1);
+        if !c.reads.is_empty() {
+            c.one = Some(c.slot(WordLin::from_const(1)));
         }
         c.system.validate().map_err(SlabCircuitError::WordOps)?;
         turboshake256(bytes, DOMAIN_GATE_TABLE, &mut c.digest50);
@@ -1451,7 +1480,7 @@ impl LoadedSlabCircuit {
             Some(batch) => batch.reads.push(i),
             None => {
                 check_wire_count(self.shout_batches.len() + 1, "too many Shout batches for wire format")?;
-                self.shout_batches.push(ShoutTableBatch { table: rd.table, reads: vec![i], log_n: 1 });
+                self.shout_batches.push(ShoutTableBatch { table: rd.table, reads: vec![i] });
             }
         }
         Ok(())
@@ -1681,10 +1710,6 @@ impl LoadedSlabCircuit {
         groups.into_iter().map(|(_, g)| g).collect()
     }
 
-    fn shout_base(&self, batch: &ShoutTableBatch) -> ShoutDigitBase {
-        if self.tables[batch.table].addr_bits.is_multiple_of(2) { ShoutDigitBase::Base4 } else { ShoutDigitBase::Base2 }
-    }
-
     /// The segments of one instance of the circuit for [`ZkSlabProver::run_hidden`] (no blinding
     /// halves), named under `prefix`.
     fn plan_segments(&self, prefix: &str) -> Vec<(String, usize)> {
@@ -1700,16 +1725,8 @@ impl LoadedSlabCircuit {
             segments.push((format!("{prefix}mulmask{k}"), mask_vars(group.iter().map(|(shape, _)| shape))));
         }
         for (k, batch) in self.shout_batches.iter().enumerate() {
-            let table = &self.tables[batch.table];
-            let log_k = table.addr_bits;
-            segments.push((
-                format!("{prefix}shout_arena_{k}"),
-                SelfShoutCo::tuple_arena_vars(log_k, 6, table.tuple_words),
-            ));
-            segments.push((
-                format!("{prefix}shout_queries_{k}"),
-                SelfShoutCo::tuple_query_vars(log_k, batch.log_n, 6, table.tuple_words, self.shout_base(batch)),
-            ));
+            segments.push((format!("{prefix}shout_arena_{k}"), self.tables[batch.table].arena_vars()));
+            segments.push((format!("{prefix}shout_ptrs_{k}"), 6 + batch.port_vars()));
         }
         segments
     }
@@ -1771,7 +1788,7 @@ impl LoadedSlabCircuit {
         prefix: &str,
         pub_io: &[u64],
         wiring: &mut Wiring,
-    ) -> Result<(WordAndCo<'_>, Vec<IntMulCo>, Vec<SelfShoutCo>), SlabCircuitError> {
+    ) -> Result<(WordAndCo<'_>, Vec<IntMulCo>, Vec<PointerLinkCo>), SlabCircuitError> {
         if pub_io.len() != self.pub_io_words.len() {
             return Err(SlabCircuitError::PubIoLength);
         }
@@ -1792,18 +1809,7 @@ impl LoadedSlabCircuit {
         }
         let mut shout_cos = Vec::new();
         for (k, batch) in self.shout_batches.iter().enumerate() {
-            let table = &self.tables[batch.table];
-            let co = SelfShoutCo::new_tuple(
-                layout,
-                &format!("{prefix}shout_arena_{k}"),
-                &format!("{prefix}shout_queries_{k}"),
-                table.addr_bits,
-                batch.log_n,
-                6,
-                table.tuple_words,
-                self.shout_base(batch),
-            );
-            shout_cos.push(co.map_err(SlabCircuitError::Shout)?);
+            shout_cos.push(self.lookup_co(layout, prefix, word_co.seg, k, batch)?);
         }
         self.wire_instance(
             layout,
@@ -1847,16 +1853,9 @@ impl LoadedSlabCircuit {
 
     /// Append one instance's public-IO fixings and lookup equalities to `wiring`. Shared by both [`Self::lower_instance`] and
     /// [`Self::build_slbz_plan`].
-    fn wire_instance<W, S>(
-        &self,
-        layout: &Layout,
-        pub_io: &[u64],
-        word: W,
-        shout_cos: &[S],
-        wiring: &mut Wiring,
-    ) where
+    fn wire_instance<W>(&self, layout: &Layout, pub_io: &[u64], word: W, shout_cos: &[PointerLinkCo], wiring: &mut Wiring)
+    where
         W: Fn(usize, usize) -> usize,
-        S: ShoutPos,
     {
         // Coalesce contiguous ascending `pub_io_words` into compact `FixedWordSlice`s.
         {
@@ -1877,40 +1876,31 @@ impl LoadedSlabCircuit {
         }
         for (batch, co) in self.shout_batches.iter().zip(shout_cos) {
             let table = &self.tables[batch.table];
+            let seg = co.target.parts[0].seg;
             let tw = table.tuple_words;
             let k_size = 1usize << table.addr_bits;
-            let arena_entry_stride =
-                co.tuple_arena_bit_position(layout, 1, 0, 0) - co.tuple_arena_bit_position(layout, 0, 0, 0);
-            debug_assert_eq!(arena_entry_stride & 63, 0);
+            let arena_entry_stride = table.arena_bit(layout, seg, 1, 0) - table.arena_bit(layout, seg, 0, 0);
             let arena_entry_word_stride = arena_entry_stride >> 6;
             match &table.source {
                 TableSource::Public(rows) => {
                     if arena_entry_word_stride == tw {
-                        wiring.fix_word_slice(co.tuple_arena_bit_position(layout, 0, 0, 0), 1, rows.clone());
+                        wiring.fix_word_slice(table.arena_bit(layout, seg, 0, 0), 1, rows.clone());
                     } else {
                         for comp in 0..tw {
                             let col: Vec<u64> = (0..k_size).map(|k| rows[k * tw + comp]).collect();
-                            wiring.fix_word_slice(
-                                co.tuple_arena_bit_position(layout, 0, comp, 0),
-                                arena_entry_word_stride,
-                                col,
-                            );
+                            wiring.fix_word_slice(table.arena_bit(layout, seg, 0, comp), arena_entry_word_stride, col);
                         }
                     }
                 }
                 TableSource::WitnessSlice(off) => {
                     if arena_entry_word_stride == tw {
-                        wiring.equal_word_slice(
-                            word(*off, 0),
-                            co.tuple_arena_bit_position(layout, 0, 0, 0),
-                            k_size * tw,
-                        );
+                        wiring.equal_word_slice(word(*off, 0), table.arena_bit(layout, seg, 0, 0), k_size * tw);
                     } else {
                         for comp in 0..tw {
                             wiring.equal_strided(
                                 word(off + comp, 0),
                                 tw << 6,
-                                co.tuple_arena_bit_position(layout, 0, comp, 0),
+                                table.arena_bit(layout, seg, 0, comp),
                                 arena_entry_stride,
                                 k_size,
                                 64,
@@ -1919,115 +1909,37 @@ impl LoadedSlabCircuit {
                     }
                 }
             }
-
-            let query_stride = co.tuple_val_bit_position(layout, 1, 0, 0) - co.tuple_val_bit_position(layout, 0, 0, 0);
-            debug_assert_eq!(
-                co.addr_bit_position(layout, 0, table.addr_bits - 1),
-                co.addr_bit_position(layout, 0, 0) + table.addr_bits - 1
-            );
-            let mut q_cursor = 0usize;
-            for blk in &self.blocks {
-                let m = blk.reads.iter().filter(|rd| rd.table == batch.table).count();
-                if m == 0 || blk.count == 0 {
-                    continue;
-                }
-                let span = blk.count * m;
-                debug_assert!(q_cursor + span <= batch.reads.len());
-                if blk.count >= 2 {
-                    for slot in 0..m {
-                        let q0 = q_cursor + slot;
-                        let q_stride = m * query_stride;
-                        let check_ap = |f: &dyn Fn(usize) -> usize| -> Option<(usize, usize)> {
-                            let x0 = f(0);
-                            let x1 = f(1);
-                            let step = x1.checked_sub(x0)?;
-                            for inst in 2..blk.count {
-                                if f(inst) != x0 + inst * step {
-                                    return None;
-                                }
-                            }
-                            Some((x0, step))
-                        };
-                        if let Some((a0, da)) = check_ap(&|inst| self.reads[batch.reads[q0 + inst * m]].addr) {
-                            wiring.equal_strided(
-                                word(a0, 0),
-                                da << 6,
-                                co.addr_bit_position(layout, q0, 0),
-                                q_stride,
-                                blk.count,
-                                table.addr_bits,
-                            );
-                            if table.addr_bits < 64 {
-                                wiring.fix_zero_strided(
-                                    word(a0, table.addr_bits),
-                                    da << 6,
-                                    blk.count,
-                                    64 - table.addr_bits,
-                                );
-                            }
-                        } else {
-                            for inst in 0..blk.count {
-                                let qi = q0 + inst * m;
-                                let rd = &self.reads[batch.reads[qi]];
-                                wiring.equal_run(
-                                    word(rd.addr, 0),
-                                    co.addr_bit_position(layout, qi, 0),
-                                    table.addr_bits,
-                                );
-                                if table.addr_bits < 64 {
-                                    wiring.fix_word(word(rd.addr, table.addr_bits), 0, 64 - table.addr_bits);
-                                }
-                            }
-                        }
-                        for comp in 0..tw {
-                            if let Some((v0, dv)) = check_ap(&|inst| self.reads[batch.reads[q0 + inst * m]].vals[comp])
-                            {
-                                wiring.equal_strided(
-                                    word(v0, 0),
-                                    dv << 6,
-                                    co.tuple_val_bit_position(layout, q0, comp, 0),
-                                    q_stride,
-                                    blk.count,
-                                    64,
-                                );
-                            } else {
-                                for inst in 0..blk.count {
-                                    let qi = q0 + inst * m;
-                                    let rd = &self.reads[batch.reads[qi]];
-                                    wiring.equal_run(
-                                        word(rd.vals[comp], 0),
-                                        co.tuple_val_bit_position(layout, qi, comp, 0),
-                                        64,
-                                    );
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    for qi in q_cursor..q_cursor + span {
-                        let rd = &self.reads[batch.reads[qi]];
-                        wiring.equal_run(word(rd.addr, 0), co.addr_bit_position(layout, qi, 0), table.addr_bits);
-                        if table.addr_bits < 64 {
-                            wiring.fix_word(word(rd.addr, table.addr_bits), 0, 64 - table.addr_bits);
-                        }
-                        for comp in 0..tw {
-                            wiring.equal_run(word(rd.vals[comp], 0), co.tuple_val_bit_position(layout, qi, comp, 0), 64);
-                        }
-                    }
-                }
-                q_cursor += span;
-            }
-            for qi in q_cursor..batch.reads.len() {
-                let rd = &self.reads[batch.reads[qi]];
-                wiring.equal_run(word(rd.addr, 0), co.addr_bit_position(layout, qi, 0), table.addr_bits);
-                if table.addr_bits < 64 {
-                    wiring.fix_word(word(rd.addr, table.addr_bits), 0, 64 - table.addr_bits);
-                }
-                for comp in 0..tw {
-                    wiring.equal_run(word(rd.vals[comp], 0), co.tuple_val_bit_position(layout, qi, comp, 0), 64);
-                }
-            }
         }
+    }
+
+    /// The indexed pointer link of shout batch `k`: its target the arena segment
+    /// `{prefix}shout_arena_{k}` (`2^addr_bits` records, the components at words `0..tuple_words`
+    /// of a record), its one host the word segment `words` (one lane), one port per read whose
+    /// enable is the word fixed to `1`, address the read's address word and columns its value
+    /// words, the pointers in `{prefix}shout_ptrs_{k}`.
+    fn lookup_co(&self, layout: &Layout, prefix: &str, words: SegId, k: usize, batch: &ShoutTableBatch) -> Result<PointerLinkCo, SlabCircuitError> {
+        let table = &self.tables[batch.table];
+        let id = |name: String| layout.id(&name).ok_or(SlabCircuitError::Shout(PointerLinkError::Segment));
+        let arena = id(format!("{prefix}shout_arena_{k}"))?;
+        let ptr_seg = id(format!("{prefix}shout_ptrs_{k}"))?;
+        let part = TargetPart {
+            seg: arena,
+            entry_vars: table.addr_bits,
+            slot_vars: 6 + table.record_word_vars(),
+            columns: (0..table.tuple_words).map(|c| c << 6).collect(),
+        };
+        let one = self.one.ok_or(SlabCircuitError::ProofShape)?;
+        let ports = batch
+            .reads
+            .iter()
+            .map(|&i| {
+                let rd = &self.reads[i];
+                LinkPort { en_word: one, addr_word: Some(rd.addr), val_words: rd.vals.clone() }
+            })
+            .collect();
+        let host = LinkHost { seg: words, lane_vars: 0, stride_vars: layout.segment(words).vars, ptr_seg, ports };
+        let target = LinkTarget { parts: vec![part], indexed: true };
+        PointerLinkCo::new(layout, target, vec![host]).map(PointerLinkCo::bound).map_err(SlabCircuitError::Shout)
     }
 
     /// Canonical statement bytes `(STATEMENT_TAG || digest50 || pub_io || context)` absorbed before
@@ -2108,32 +2020,11 @@ impl LoadedSlabCircuit {
         Ok((data, None))
     }
 
-    fn build_shout_fill(
-        &self,
-        batch: &ShoutTableBatch,
-        witness: &[u64],
-        ext: &[u64],
-    ) -> (Vec<u64>, Vec<(usize, Vec<u64>)>) {
+    /// The arena entries of `batch`'s table, row-major (`2^addr_bits * tuple_words` words).
+    fn shout_entries(&self, batch: &ShoutTableBatch, witness: &[u64]) -> Vec<u64> {
         let table = &self.tables[batch.table];
-        let k_size = 1usize << table.addr_bits;
         let tw = table.tuple_words;
-        let mut entries = Vec::with_capacity(k_size * tw);
-        for k in 0..k_size {
-            for comp in 0..tw {
-                entries.push(table.entry(witness, k, comp));
-            }
-        }
-        let mut queries: Vec<(usize, Vec<u64>)> = batch
-            .reads
-            .iter()
-            .map(|&i| {
-                let rd = &self.reads[i];
-                (ext[rd.addr] as usize, rd.vals.iter().map(|&v| ext[v]).collect())
-            })
-            .collect();
-        let pad_vals = entries[..tw].to_vec();
-        queries.resize(1 << batch.log_n, (0, pad_vals));
-        (entries, queries)
+        (0..(1usize << table.addr_bits) * tw).map(|i| table.entry(witness, i / tw, i % tw)).collect()
     }
 
     /// Populate the segments of one instance other than its arx slots ([`fill_arx_slots`]) inside
@@ -2145,7 +2036,7 @@ impl LoadedSlabCircuit {
         layout: &Layout,
         word_co: &WordAndCo<'_>,
         mul_cos: &[IntMulCo],
-        shout_cos: &[SelfShoutCo],
+        shout_cos: &[PointerLinkCo],
         witness: &[u64],
         rng: &mut XofRng,
         data: &mut [u64],
@@ -2156,9 +2047,14 @@ impl LoadedSlabCircuit {
             mul.fill_mask(layout, data, rng);
         }
         for (batch, co) in self.shout_batches.iter().zip(shout_cos) {
-            let (entries, queries) = self.build_shout_fill(batch, witness, &ext);
-            co.fill_tuple_arena(layout, &entries, data);
-            co.fill_tuple_queries(layout, &queries, data);
+            let table = &self.tables[batch.table];
+            let seg = co.target.parts[0].seg;
+            let tw = table.tuple_words;
+            for (i, v) in self.shout_entries(batch, witness).into_iter().enumerate() {
+                let at = table.arena_bit(layout, seg, i / tw, i % tw) >> 6;
+                data[at] = v;
+            }
+            co.fill_pointers(layout, data);
         }
     }
 }
@@ -2173,32 +2069,12 @@ fn keccak_f_of(witness: &[u64], p: &PermPort) -> [u64; crate::keccak_in_place::S
     state
 }
 
-trait ShoutPos {
-    fn tuple_arena_bit_position(&self, layout: &Layout, k: usize, w: usize, j: usize) -> usize;
-    fn tuple_val_bit_position(&self, layout: &Layout, i: usize, w: usize, j: usize) -> usize;
-    fn addr_bit_position(&self, layout: &Layout, i: usize, b: usize) -> usize;
-}
-
-impl ShoutPos for SelfShoutCo {
-    fn tuple_arena_bit_position(&self, layout: &Layout, k: usize, w: usize, j: usize) -> usize {
-        SelfShoutCo::tuple_arena_bit_position(self, layout, k, w, j)
-    }
-
-    fn tuple_val_bit_position(&self, layout: &Layout, i: usize, w: usize, j: usize) -> usize {
-        SelfShoutCo::tuple_val_bit_position(self, layout, i, w, j)
-    }
-
-    fn addr_bit_position(&self, layout: &Layout, i: usize, b: usize) -> usize {
-        SelfShoutCo::addr_bit_position(self, layout, i, b)
-    }
-}
-
 /// The coprocessors of one circuit instance: its word system, one multiplier per shape of
 /// multiplication row it has, one shout per read table and one [`ArxCo`] per arx program.
-type InstanceCos<'a> = (WordAndCo<'a>, Vec<IntMulCo>, Vec<SelfShoutCo>, Vec<ArxCo<'a>>);
+type InstanceCos<'a> = (WordAndCo<'a>, Vec<IntMulCo>, Vec<PointerLinkCo>, Vec<ArxCo<'a>>);
 
 /// [`InstanceCos`] without the arx coprocessors: a batch member's own coprocessors.
-type BaseCos<'a> = (WordAndCo<'a>, Vec<IntMulCo>, Vec<SelfShoutCo>);
+type BaseCos<'a> = (WordAndCo<'a>, Vec<IntMulCo>, Vec<PointerLinkCo>);
 
 fn layout_of(segments: &[(String, usize)]) -> Result<Layout, SlabCircuitError> {
     let named: Vec<(&str, usize)> = segments.iter().map(|(name, vars)| (name.as_str(), *vars)).collect();
@@ -2211,7 +2087,7 @@ pub struct SlabCircuitPlan<'a> {
     pub layout: Layout,
     pub word_co: WordAndCo<'a>,
     pub mul_cos: Vec<IntMulCo>,
-    pub shout_cos: Vec<SelfShoutCo>,
+    pub shout_cos: Vec<PointerLinkCo>,
     pub arx_cos: Vec<ArxCo<'a>>,
     /// The called coprocessors other than arx ones.
     pub call_cos: Vec<CallCo>,
@@ -2248,7 +2124,7 @@ fn hidden_mul_bytes(p: &HiddenProof<IntMulProof>) -> usize {
     p.inner().byte_len() + p.added_bytes()
 }
 
-fn hidden_shout_bytes(p: &HiddenProof<SelfShoutProof>) -> usize {
+fn hidden_shout_bytes(p: &HiddenProof<PointerLinkProof>) -> usize {
     p.inner().byte_len() + p.added_bytes()
 }
 
@@ -2265,7 +2141,7 @@ fn hidden_wiring_bytes(p: &HiddenProof<WiringProof>) -> usize {
 pub struct SlabCircuitProof {
     pub and_proof: HiddenProof<WordAndProof>,
     pub mul_proofs: Vec<HiddenProof<IntMulProof>>,
-    pub shout_proofs: Vec<HiddenProof<SelfShoutProof>>,
+    pub shout_proofs: Vec<HiddenProof<PointerLinkProof>>,
     /// One per arx program (the circuit's arx blocks grouped by program, in order of first block).
     pub arx_proofs: Vec<HiddenProof<ArxProof>>,
     /// One per called coprocessor other than arx.
@@ -2588,7 +2464,7 @@ const TRANSPARENT_TRANSCRIPT_TAG: &[u8] = b"dsig-slab/slab-circuit/transparent/v
 pub struct SlabCircuitTransparentProof {
     pub word_proof: WordAndProof,
     pub mul_proofs: Vec<IntMulProof>,
-    pub shout_proofs: Vec<SelfShoutProof>,
+    pub shout_proofs: Vec<PointerLinkProof>,
     /// One per arx program.
     pub arx_proofs: Vec<ArxProof>,
     /// One per called coprocessor other than arx.
@@ -2631,7 +2507,7 @@ impl SlabCircuitTransparentProof {
         w.tag(Self::WIRE_TAG);
         part(&mut w, &self.word_proof.to_bytes());
         list(&mut w, &self.mul_proofs, IntMulProof::to_bytes);
-        list(&mut w, &self.shout_proofs, SelfShoutProof::to_bytes);
+        list(&mut w, &self.shout_proofs, PointerLinkProof::to_bytes);
         list(&mut w, &self.arx_proofs, ArxProof::to_bytes);
         list(&mut w, &self.call_proofs, KeccakInPlaceProof::to_bytes);
         part(&mut w, &self.wiring_proof.to_bytes());
@@ -2653,7 +2529,7 @@ impl SlabCircuitTransparentProof {
         r.tag(Self::WIRE_TAG)?;
         let word_proof = WordAndProof::from_bytes(part(&mut r)?)?;
         let mul_proofs = list(&mut r, IntMulProof::from_bytes)?;
-        let shout_proofs = list(&mut r, SelfShoutProof::from_bytes)?;
+        let shout_proofs = list(&mut r, PointerLinkProof::from_bytes)?;
         let arx_proofs = list(&mut r, ArxProof::from_bytes)?;
         let call_proofs = list(&mut r, KeccakInPlaceProof::from_bytes)?;
         let wiring_proof = WiringProof::from_bytes(part(&mut r)?)?;
@@ -2977,7 +2853,7 @@ pub struct SlabBatchItem<'a> {
 pub struct SlabBatchMemberProof {
     pub and_proof: HiddenProof<WordAndProof>,
     pub mul_proofs: Vec<HiddenProof<IntMulProof>>,
-    pub shout_proofs: Vec<HiddenProof<SelfShoutProof>>,
+    pub shout_proofs: Vec<HiddenProof<PointerLinkProof>>,
 }
 
 impl SlabBatchMemberProof {
@@ -3227,7 +3103,7 @@ fn encode_hidden_member_proofs(
     w: &mut Writer,
     and_proof: &HiddenProof<WordAndProof>,
     mul_proofs: &[HiddenProof<IntMulProof>],
-    shout_proofs: &[HiddenProof<SelfShoutProof>],
+    shout_proofs: &[HiddenProof<PointerLinkProof>],
 ) {
     and_proof.write_with(w, &and_proof.inner().to_bytes());
     w.count(mul_proofs.len());
@@ -3243,7 +3119,7 @@ fn encode_hidden_member_proofs(
 type DecodedHiddenMemberProofs = (
     HiddenProof<WordAndProof>,
     Vec<HiddenProof<IntMulProof>>,
-    Vec<HiddenProof<SelfShoutProof>>,
+    Vec<HiddenProof<PointerLinkProof>>,
 );
 
 fn decode_hidden_member_proofs(r: &mut WireReader<'_>) -> Option<DecodedHiddenMemberProofs> {
@@ -3255,7 +3131,7 @@ fn decode_hidden_member_proofs(r: &mut WireReader<'_>) -> Option<DecodedHiddenMe
         .collect::<Option<_>>()?;
     let n = r.count_within(SlabBatchProof::MAX_WIRE_MEMBERS, COUNT_BYTES * 2)?;
     let shout_proofs = (0..n)
-        .map(|_| HiddenProof::read_with(r, SelfShoutProof::from_bytes))
+        .map(|_| HiddenProof::read_with(r, PointerLinkProof::from_bytes))
         .collect::<Option<_>>()?;
     Some((and_proof, mul_proofs, shout_proofs))
 }
@@ -3279,7 +3155,7 @@ fn decode_arx_proofs(r: &mut WireReader<'_>) -> Option<Vec<HiddenProof<ArxProof>
 pub fn encode_coprocessor_proofs(
     and_proof: &HiddenProof<WordAndProof>,
     mul_proofs: &[HiddenProof<IntMulProof>],
-    shout_proofs: &[HiddenProof<SelfShoutProof>],
+    shout_proofs: &[HiddenProof<PointerLinkProof>],
     wiring_proof: &HiddenProof<WiringProof>,
     out: &mut Vec<u8>,
 ) {
@@ -3294,7 +3170,7 @@ pub fn encode_coprocessor_proofs(
 pub type DecodedCoprocessorProofs<'a> = (
     HiddenProof<WordAndProof>,
     Vec<HiddenProof<IntMulProof>>,
-    Vec<HiddenProof<SelfShoutProof>>,
+    Vec<HiddenProof<PointerLinkProof>>,
     HiddenProof<WiringProof>,
     &'a [u8],
 );
@@ -3512,8 +3388,9 @@ mod tests {
         let bytes = kat_bytes();
         let c = LoadedSlabCircuit::from_slbc_bytes(&bytes).unwrap();
         assert_eq!((c.num_words(), c.pub_io_len()), (13, 2));
-        // Table 0 (`tuple_words = 2`) and table 1 (`tuple_words = 1`) lower into 2 shared-address batches.
-        assert_eq!((c.projections.len(), c.shout_batches.len()), (2, 2));
+        // Table 0 (`tuple_words = 2`) and table 1 (`tuple_words = 1`) lower into 2 pointer links;
+        // the third projection word is the reads' enable, fixed to `1`.
+        assert_eq!((c.projections.len(), c.shout_batches.len()), (3, 2));
 
         let mut trailing = bytes.clone();
         trailing.push(0);
@@ -3620,7 +3497,7 @@ mod tests {
             assert!(verify_slab_circuit(&c, &pub_io, b"ctx", profile, dsig_binfield::Destination::Offchain, &bad_mul).is_err());
 
             let mut bad_shout = proof.clone();
-            bad_shout.shout_proofs[1].tamper_for_test(|inner, _, _, _| inner.value ^= BinExt::ONE);
+            bad_shout.shout_proofs[1].tamper_for_test(|inner, _, _, _| inner.access ^= BinExt::ONE);
             assert!(verify_slab_circuit(&c, &pub_io, b"ctx", profile, dsig_binfield::Destination::Offchain, &bad_shout).is_err());
 
             let mut bad_wiring = proof.clone();
@@ -4032,17 +3909,7 @@ mod tests {
         let mp = proofs_a.1.inner();
         let sent_mul = mp.padded_values();
         assert_eq!(sent_mul.len(), mul_co.hidden_shape(&plan.layout).sends);
-        let shout_sent = |s: &SelfShoutProof| -> Vec<BinExt> {
-            core::iter::once(s.read)
-                .chain(s.k_rounds.iter().flatten().copied())
-                .chain([s.t_val, s.e_val])
-                .chain(s.prod_rounds.iter().flatten().copied())
-                .chain(s.prod_finals.iter().copied())
-                .chain(s.one_hot.iter().flat_map(|(rs, fs)| rs.iter().flatten().copied().chain(*fs)))
-                .chain(s.lin_rounds.iter().flatten().copied())
-                .chain(core::iter::once(s.value))
-                .collect()
-        };
+        let shout_sent = |s: &PointerLinkProof| -> Vec<BinExt> { s.sent_in_order(false) };
         let sent_s0 = shout_sent(proofs_a.2.inner());
         let sent_s1 = shout_sent(proofs_a.3.inner());
         let sent_wr: Vec<BinExt> = proofs_a.4.inner().parts.iter().map(|p| p.sum)
@@ -4533,7 +4400,7 @@ mod tests {
         assert_eq!((blocked.block_count(), unrolled.block_count()), (1, 0));
         assert_eq!((blocked.and_rows, blocked.reads.len()), (5, 5));
         assert_eq!(blocked.system.blocks.len(), 1, "v2 block AND template stays compact without unrolling");
-        assert_eq!(blocked.system.flat_num_rows(), 5, "1 flat AND row + 4 projection rows");
+        assert_eq!(blocked.system.flat_num_rows(), 6, "1 flat AND row + 4 projection rows + the reads' enable word");
         assert_eq!(blocked.system.num_rows(), unrolled.system.num_rows());
         assert_eq!(blocked.projections, unrolled.projections);
         assert_eq!(blocked.reads, unrolled.reads);

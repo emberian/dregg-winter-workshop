@@ -424,6 +424,46 @@ impl PointerLinkProof {
         }
     }
 
+    /// The values the prover sends, in the order it sends them (`shared`: the link runs
+    /// [`PointerLinkCo::shared_batches`]): what a hiding run pads, for the tests that solve one
+    /// witness's pads from another's view.
+    #[cfg(test)]
+    pub(crate) fn sent_in_order(&self, shared: bool) -> Vec<BinExt> {
+        let mut log = Vec::new();
+        log.push(self.rv);
+        log.extend(self.index_rounds.iter().flatten().copied());
+        log.extend(&self.t_vals);
+        log.push(self.access);
+        for b in &self.target_batches {
+            log.extend(b.rounds.iter().flatten().copied());
+            log.push(b.value);
+        }
+        for h in &self.hosts {
+            log.push(h.access);
+            log.push(h.rv);
+        }
+        for h in &self.hosts {
+            log.extend(h.row_rounds.iter().flatten().copied());
+            log.push(h.en);
+            log.extend(&h.coords);
+            log.extend(&h.chunk);
+            log.extend(&h.mirror);
+            if !shared {
+                log.extend(h.host_batch.rounds.iter().flatten().copied());
+                log.push(h.host_batch.value);
+                log.extend(h.ptr_batch.rounds.iter().flatten().copied());
+                log.push(h.ptr_batch.value);
+            }
+        }
+        if shared {
+            log.extend(self.hosts[0].host_batch.rounds.iter().flatten().copied());
+            for h in &self.hosts {
+                log.extend([h.host_batch.value, h.ptr_batch.value]);
+            }
+        }
+        log
+    }
+
     /// Bytes of all field elements carried by this proof.
     pub fn byte_len(&self) -> usize {
         let batch = |b: &ClaimBatchProof| b.rounds.iter().map(Vec::len).sum::<usize>() + 1;
