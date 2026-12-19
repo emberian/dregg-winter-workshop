@@ -33,7 +33,26 @@ segment's words, every input cell holds the field value at its stream
 offset, and every public word is the stream's word there, then the
 program accepts the streams (`TransparentRun.accepts`). The input and word
 hypotheses are what the step's transcript replay establishes; the rows are
-what its sum-checks establish. -/
+what its sum-checks establish.
+
+**What this file does not prove.**
+
+* The input and word hypotheses (`hin`, `hw` of `region_sound`) are
+  discharged by Rust: `dsig-sheetpan` `link_replay::LinkReplay::record`
+  replays `schedule` on its transcript recorder. `schedule` is a definition
+  with a decidable check (`tiles`: the absorbing steps take every absorbed
+  word once, in order) and no theorem: nothing here says that a replay
+  following it binds each input cell to the stream value `lower` gave it.
+* The emitted programs lift their claims with every segment selector zero
+  and one table width per shape (`TransparentSheetpanEmit`), so the exported
+  points are not the child's past a segment's own coordinates;
+  `LinkReplay::claims` takes the segment coordinates and re-lifts them by
+  the child's layout in Rust. No theorem ties that re-lift to the claims the
+  child's verifier returns.
+* `accepts prog S` is where this file stops. That the pointer link's
+  program accepting implies the lookup holds
+  (`TransparentLinks.verify` has no theorem of its own) is a separate
+  statement, owed with the link's round-by-round soundness. -/
 
 namespace PanZk.Zkvm.TransparentSheetpan
 
