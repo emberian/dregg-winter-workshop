@@ -12,6 +12,11 @@
 //! and last blockhash, the slot's bank key) and the file, and prints the statement or the refusal,
 //! with the file's bytes and the receive's milliseconds by part. `--repeat` receives the file that
 //! many times in one process.
+//!
+//! One `prove` is one process, so it builds each elliptic-curve FFT domain its sidecar proofs
+//! commit on (`dsig_sidecar::field`'s per-process cache: about 1.5 s each for the epoch table's and
+//! the Ed25519 batch's at 8 threads, about 3 s of a 16 s receipt on persvati). A long-running
+//! prover (the stream harness, the GPU service) builds them once and does not pay that per slot.
 
 // Large tables on transparent huge pages (dsig_field::huge_alloc): fewer page faults when proving.
 dsig_field::huge_pages_allocator!();

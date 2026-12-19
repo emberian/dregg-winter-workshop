@@ -11,8 +11,13 @@
 //! in closed form (`foldAll_term_le`, `foldAll_term_gt`): `O(sparse entries + 2^(log_len - M))`
 //! per term for `M` challenges, never `O(2^log_len)`.
 
+use dsig_field::par;
+
 use crate::domain::eq_table;
 use crate::field::Scalar;
+
+/// Entries of a term below which [`LinearForm::materialize`] adds it on the calling thread.
+const PAR_MIN_ENTRIES: usize = 1 << 14;
 
 /// `sparse(j mod 2^low_bits) * Π_t high[t](bit low_bits + t of j)`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -84,26 +89,6 @@ fn product_table<S: Scalar>(pairs: &[[S; 2]]) -> Vec<S> {
     tab
 }
 
-/// The nonzero entries `(index, value)` of a product table: bits whose pair has a zero side are
-/// fixed (their value folds into the scale), so a region's indicator costs nothing.
-fn product_support<S: Scalar>(pairs: &[[S; 2]]) -> (Vec<usize>, Vec<S>) {
-    let mut base = 0usize;
-    let mut scale = S::ONE;
-    let mut free = Vec::new();
-    for (t, p) in pairs.iter().enumerate() {
-        match (p[0].is_zero(), p[1].is_zero()) {
-            (true, true) => return (Vec::new(), Vec::new()),
-            (false, true) => scale *= p[0],
-            (true, false) => {
-                scale *= p[1];
-                base |= 1usize << t;
-            }
-            (false, false) => free.push(t),
-        }
-    }
-    expand_support(pairs, &free, base, scale)
-}
-
 /// The entries `(base | bits, scale Π_t pairs[t](bit t))` over every setting of the bits `free`.
 fn expand_support<S: Scalar>(pairs: &[[S; 2]], free: &[usize], base: usize, scale: S) -> (Vec<usize>, Vec<S>) {
     let mut idx = Vec::with_capacity(1usize << free.len());
@@ -122,9 +107,10 @@ fn expand_support<S: Scalar>(pairs: &[[S; 2]], free: &[usize], base: usize, scal
     (idx, val)
 }
 
-/// [`product_support`] as the products of two halves: the entries are `(lo_idx[a] | hi_idx[b],
-/// lo_val[a] hi_val[b])` over every `a`, `b`, the free bits split in two. `None` when every entry
-/// is zero.
+/// The nonzero entries `(index, value)` of a product table as the products of two halves: bits
+/// whose pair has a zero side are fixed (their value folds into the scale, so a region's indicator
+/// costs nothing), and the entries are `(lo_idx[a] | hi_idx[b], lo_val[a] hi_val[b])` over every
+/// `a`, `b`, the free bits split in two. `None` when every entry is zero.
 #[allow(clippy::type_complexity)]
 fn product_support_halves<S: Scalar>(pairs: &[[S; 2]]) -> Option<((Vec<usize>, Vec<S>), (Vec<usize>, Vec<S>))> {
     let mut base = 0usize;
@@ -200,8 +186,17 @@ impl<S: Scalar> LinearForm<S> {
     }
 
     /// The weight vector, `2^log_len` entries (the prover's).
+    ///
+    /// The vector is first touched by the worker pool, and a term with product bits is added by
+    /// it: entry `(x, i)` of the term lies in block `i` of `2^low_bits` slots, so the pool's
+    /// chunks of whole blocks each add the term's entries of their own blocks, found by binary
+    /// search in the two halves of the product's support ([`product_support_halves`]). Field
+    /// arithmetic is exact, so the vector does not depend on the order of the additions or of a
+    /// product's factors.
     pub fn materialize(&self) -> Vec<S> {
-        let mut w = vec![S::ZERO; 1usize << self.log_len];
+        let mut phase = crate::sidecar::Phases::new();
+        let mut w = par::fill_vec(1usize << self.log_len, S::ZERO, 1 << 14, |_, _| {});
+        phase.mark("fill");
         for term in &self.terms {
             if term.high.is_empty() {
                 for &(x, c) in &term.sparse {
@@ -209,18 +204,49 @@ impl<S: Scalar> LinearForm<S> {
                 }
                 continue;
             }
-            let (idx, val) = product_support(&term.high);
+            // The support as the products of two halves of its free bits: nothing of its size is
+            // built on the calling thread.
+            let Some(((lo_idx, lo_val), (hi_idx, hi_val))) = product_support_halves(&term.high) else { continue };
             let m = term.low_bits;
-            for &(x, c) in &term.sparse {
-                for (&i, &v) in idx.iter().zip(&val) {
-                    w[x + (i << m)] += c * v;
+            let block = 1usize << m;
+            let work = term.sparse.len() * lo_idx.len() * hi_idx.len();
+            let (lo_min, lo_max) = (lo_idx[0], lo_idx[lo_idx.len() - 1]);
+            // Entry `(a, b)` is at block `lo_idx[a] | hi_idx[b]`, ascending in `(b, a)`: the high
+            // half's bits lie above the low half's free bits, and the fixed bits are in every index.
+            let ascending = lo_idx.is_sorted() && hi_idx.is_sorted() && hi_idx.get(1).is_none_or(|&h| (lo_max ^ lo_min) < h);
+            let blocks_ok = m < self.log_len && ascending && term.sparse.iter().all(|&(x, _)| x < block);
+            if work < PAR_MIN_ENTRIES || !blocks_ok {
+                for (&h, &hv) in hi_idx.iter().zip(&hi_val) {
+                    for (&l, &lv) in lo_idx.iter().zip(&lo_val) {
+                        let (i, v) = (l | h, lv * hv);
+                        for &(x, c) in &term.sparse {
+                            w[x + (i << m)] += c * v;
+                        }
+                    }
                 }
+                continue;
             }
+            par::for_each_aligned_chunk_mut(&mut w, block, 1, |off, part| {
+                let (b0, b1) = (off >> m, (off + part.len()) >> m);
+                let (h0, h1) = (hi_idx.partition_point(|&h| (h | lo_max) < b0), hi_idx.partition_point(|&h| (h | lo_min) < b1));
+                for (&h, &hv) in hi_idx[h0..h1].iter().zip(&hi_val[h0..h1]) {
+                    let (a0, a1) = (lo_idx.partition_point(|&l| (l | h) < b0), lo_idx.partition_point(|&l| (l | h) < b1));
+                    for (&l, &lv) in lo_idx[a0..a1].iter().zip(&lo_val[a0..a1]) {
+                        let (at, v) = (((l | h) << m) - off, lv * hv);
+                        for &(x, c) in &term.sparse {
+                            part[at + x] += c * v;
+                        }
+                    }
+                }
+            });
         }
+        phase.mark("terms");
         let mut cache = LiftCache::default();
         for chain in &self.chains {
             chain.materialize_into(&mut w, &mut cache);
         }
+        phase.mark("chains");
+        phase.print_as(|| format!("linear form log_len={} terms={} chains={}", self.log_len, self.terms.len(), self.chains.len()));
         w
     }
 
