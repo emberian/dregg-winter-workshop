@@ -65,7 +65,6 @@ mod intmul_lean;
 pub mod keccak;
 pub mod keccak_in_place;
 pub mod layout;
-pub mod mem_table;
 mod lean_arena;
 mod seal_lean;
 pub mod micro_voleith;

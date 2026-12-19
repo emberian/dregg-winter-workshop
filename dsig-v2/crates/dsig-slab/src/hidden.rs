@@ -1023,8 +1023,8 @@ impl ApprovedHidingPayload for crate::keccak_in_place::KeccakInPlaceProof {
 impl payload_seal::Sealed for crate::channel::ChannelProof {}
 impl ApprovedHidingPayload for crate::channel::ChannelProof {
     fn payload_field_count(&self) -> Option<usize> {
-        let n_emit = self.emit.len() + self.emit_batches.len();
-        let n_recv = self.recv.len() + self.recv_batches.len();
+        let n_emit = self.emit.len();
+        let n_recv = self.recv.len();
         let n_ports = n_emit.checked_add(n_recv)?;
         let mut total = 0usize;
         match &self.gkr {
@@ -1070,29 +1070,13 @@ impl ApprovedHidingPayload for crate::channel::ChannelProof {
                 .checked_add(p.col_rounds.len().checked_mul(2)?)?
                 .checked_add(1)?;
         }
-        for b in self.emit_batches.iter().chain(&self.recv_batches) {
-            if !b.leaf_rounds.iter().all(|r| r.len() == 3) {
-                return None;
-            }
-            total = total
-                .checked_add(1)?
-                .checked_add(b.leaf_rounds.len().checked_mul(3)?)?
-                .checked_add(b.values.len())?;
-        }
-        for r in &self.runs {
-            total = total
-                .checked_add(r.word_rounds.len().checked_mul(2)?)?
-                .checked_add(r.bit_rounds.len().checked_mul(2)?)?
-                .checked_add(2)?;
-        }
         Some(total)
     }
 
     fn matches_hidden_shape(&self, shape: HiddenShape) -> bool {
-        // One product per port's leaf check; batch ports have public enables and none.
-        let n_emit = self.emit.len() + self.emit_batches.len();
-        let n_recv = self.recv.len() + self.recv_batches.len();
-        let n_ports = self.emit.len() + self.recv.len();
+        let n_emit = self.emit.len();
+        let n_recv = self.recv.len();
+        let n_ports = n_emit + n_recv;
         let n_max = self.gkr.as_ref().map_or(0, |g| g.layers.len());
         let expected_products = n_emit
             .saturating_sub(1)

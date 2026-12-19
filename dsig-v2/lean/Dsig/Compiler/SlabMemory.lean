@@ -29,7 +29,7 @@ words are fields of shared words; `dsig_slab::channel::ChannelPort` reads a fiel
 the same way.
 
 **Spans as batches** (`MemLayout.spans`, `fresh`; `MemBatch`). A span writes `n` cells at one
-time; its tokens are BATCH PORTS of the same call (`MsetBatch`, `dsig_slab::channel::ChannelBatch`):
+time; its tokens are BATCH PORTS of the same call (`MsetBatch`; the Rust memory is port Twist, `MemTwist`):
 `n` rows, every one enabled, whose fields are a public key `base + (i <<< sl)`, a broadcast word
 (the time, the earlier writer's time) or a run's words at an offset (the written words, the words
 read), so no tuple is committed per cell. A span over cells written at one earlier time
@@ -119,7 +119,7 @@ def MsetPort.shape (p : MsetPort) : List Sel := p.words.map (·.2)
 
 /-! ### Batch ports: rows whose fields are public keys, a broadcast word or a run's words -/
 
-/-- A field of a batch port (`dsig_slab::channel::BatchField`): at row `i` the public word
+/-- A field of a batch port: at row `i` the public word
 `base + (i <<< sl)` (mod `2 ^ 64`), the word `ix` on every row, or the word `start + i`. -/
 inductive BField where
   | key (base : Word) (sl : Nat)
