@@ -304,7 +304,8 @@ def lastOf : Level → List Level → Level
   | L, [] => L
   | _, L' :: ls => lastOf L' ls
 
-/-- **The chain.** If every level's sum is congruent to the next one's modulo `q` and the terminal
+/-- **The chain**: transitivity of the levels' congruences (the content is `link_step` and
+`terminal_step`). If every level's sum is congruent to the next one's modulo `q` and the terminal
 level's is congruent to `u`, so is the first level's. Hypotheses: `hlink` by `link_step` per level,
 `hlast` by `terminal_step` and the receiver's terminal check `sum_j c_j T_j = u (mod q)`. -/
 theorem levels_sound {q u : Nat} : ∀ (L : Level) (ls : List Level),

@@ -11,7 +11,9 @@ side is a sum of the operand words' bits with public weights; the levels
 (`Dsig.Spine.IntMulBitzLevels`) argue it in the exponent of a generator `g` of order
 `2^bits - 1`, as integers.
 
-**The level plan** (`LevelPlan`: `r0`, `W`, `es`, all public, mirrored by the Rust):
+**The level plan** (`LevelPlan`: `r0`, `W`, `es`, all public; no Rust type carries it yet: the
+prototype `dsig-slab/src/intmul/bitz_proto.rs` fixes `r0 = k`, `W = 256` and four column bits a
+level):
 
 * level 0 (`Plan.lev … 0`): rows `y = lo + 2^r0 σ`, `lo` the low `r0` row bits and `σ` a slot,
   slot `σ = blockOff wd v + s` bit `s` of global run `v` (`Plan.slots` slots, `wd v` its width);
