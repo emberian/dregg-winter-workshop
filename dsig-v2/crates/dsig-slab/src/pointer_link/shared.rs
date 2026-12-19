@@ -9,17 +9,17 @@
 //! Proving holds all host folds in memory until the shared rounds start.
 use super::*;
 
-pub(super) type Pair<V> = (SegClaims<V, Gather>, SegClaims<V>);
+pub(super) type Pair<V, E = BinExt> = (SegClaims<V, Gather<E>, E>, SegClaims<V, Vec<E>, E>);
 
-struct Term {
+struct Term<E> {
     start: usize,
-    target: BinExt,
-    mix: BinExt,
-    w: Vec<BinExt>,
-    m: Vec<BinExt>,
+    target: E,
+    mix: E,
+    w: Vec<E>,
+    m: Vec<E>,
 }
 
-fn dimensions<V: Val>(groups: &[Pair<V>]) -> usize {
+fn dimensions<E: ChallengeField, V: Val<E>>(groups: &[Pair<V, E>]) -> usize {
     groups
         .iter()
         .map(|(h, p)| h.free_vars().max(p.free_vars()))
@@ -27,13 +27,13 @@ fn dimensions<V: Val>(groups: &[Pair<V>]) -> usize {
         .unwrap()
 }
 
-pub(super) fn prove(
+pub(super) fn prove<E: ChallengeField>(
     table: &Bits<'_>,
-    groups: &[Pair<BinExt>],
-    folds: Vec<Vec<BinExt>>,
-    hosts: &mut [HostLinkProof],
-    tx: &mut Tx<'_>,
-    claims: &mut Vec<Claim>,
+    groups: &[Pair<E, E>],
+    folds: Vec<Vec<E>>,
+    hosts: &mut [HostLinkProof<E>],
+    tx: &mut Tx<'_, E>,
+    claims: &mut Vec<Claim<E>>,
 ) {
     let n = dimensions(groups);
     let mut terms = Vec::with_capacity(2 * groups.len());
@@ -42,20 +42,20 @@ pub(super) fn prove(
         terms.push(Term {
             start: n - h.free_vars(),
             target: h.target(c[0]),
-            mix: BinExt::ZERO,
+            mix: E::ZERO,
             w: h.weights(c[0]),
             m,
         });
         terms.push(Term {
             start: n - p.free_vars(),
             target: p.target(c[1]),
-            mix: BinExt::ZERO,
+            mix: E::ZERO,
             w: p.weights(c[1]),
             m: fold_shared(table.segment(p.seg), p.vars, p.lo, &p.shared),
         });
     }
     let mut point = Vec::with_capacity(n);
-    let mut claim = BinExt::ZERO;
+    let mut claim = E::ZERO;
     for i in 0..=n {
         // Never sample these early. A constant offset to a round polynomial
         // cancels in the Boolean sum in characteristic two, so the incoming
@@ -68,7 +68,7 @@ pub(super) fn prove(
             break;
         }
         let len = 1usize << (n - i);
-        let (mut h0, mut c2) = (BinExt::ZERO, BinExt::ZERO);
+        let (mut h0, mut c2) = (E::ZERO, E::ZERO);
         for term in terms.iter().filter(|s| s.w.len() == len) {
             let [a, b] = pair_products_c02(&term.w, &term.m);
             h0 ^= term.mix * a;
@@ -104,13 +104,13 @@ pub(super) fn prove(
     }
 }
 
-pub(super) fn verify<A: Algebra>(
+pub(super) fn verify<E: ChallengeField, A: Algebra<E>>(
     layout: &Layout,
-    groups: &[Pair<A::V>],
-    hosts: &[HostLinkProof],
+    groups: &[Pair<A::V, E>],
+    hosts: &[HostLinkProof<E>],
     a: &mut A,
     t: &mut BinTranscript,
-    claims: &mut Vec<(Vec<BinExt>, A::V)>,
+    claims: &mut Vec<(Vec<E>, A::V)>,
 ) -> Result<(), PointerLinkError> {
     let n = dimensions(groups);
     let rounds = &hosts[0].host_batch.rounds;
@@ -121,18 +121,18 @@ pub(super) fn verify<A: Algebra>(
     {
         return Err(PointerLinkError::ProofShape);
     }
-    let coins = t.challenge_exts(2 * groups.len());
-    let mut mixes = vec![[BinExt::ZERO; 2]; groups.len()];
+    let coins = t.challenge_fields(2 * groups.len());
+    let mut mixes = vec![[E::ZERO; 2]; groups.len()];
     let mut point = Vec::with_capacity(n);
-    let mut claim = A::V::from(BinExt::ZERO);
+    let mut claim = A::V::from(E::ZERO);
     for i in 0..=n {
         for (((h, p), c), mix) in groups.iter().zip(coins.chunks_exact(2)).zip(&mut mixes) {
             if n - h.free_vars() == i {
-                mix[0] = t.challenge_ext();
+                mix[0] = t.challenge_field();
                 claim = claim + h.target(c[0]) * mix[0];
             }
             if n - p.free_vars() == i {
-                mix[1] = t.challenge_ext();
+                mix[1] = t.challenge_field();
                 claim = claim + p.target(c[1]) * mix[1];
             }
         }
@@ -144,7 +144,7 @@ pub(super) fn verify<A: Algebra>(
             return Err(PointerLinkError::ProofShape);
         }
         let recv = a.recv(t, LABEL_BATCH, msg);
-        let r = t.challenge_ext();
+        let r = t.challenge_field();
         point.push(r);
         claim = a
             .reduce_round(claim, &recv, 2, r)
