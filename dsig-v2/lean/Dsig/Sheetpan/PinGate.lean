@@ -6,11 +6,13 @@ import Dsig.Sheetpan.Gen
 The rows `dsig-sheetpan` registers in the `pin` segment of a compact
 successor. They compute
 
-    total = static + alpha ^ (finals + 4) * beta * Σ_{i < count} eq(tau, i) * pin i
+    total = static + alpha ^ power * beta * Σ_{i < count} eq(tau, i) * pin i
 
 from the child statement's `count` public words, the challenges `tau`,
 `alpha` and `beta` copied from the `main` segment, and a `static` slot the
-line fold binds. `Dsig.Sheetpan.PinGateSound.total_eq` proves that every
+line fold binds. `power` is the child's prior claims plus its structured
+finals: the pins share the link scale of `UnifiedStepCo::linear_query`,
+which comes after the prior claims' and the regions' scales. `Dsig.Sheetpan.PinGateSound.total_eq` proves that every
 table satisfying these rows has that total.
 
 Segment 0 of the piece is `main` and segment 1 is `pin`.
@@ -40,8 +42,9 @@ def packWord (j : Nat) : Nat := 64 * (j / 8) + j % 8
 structure Params where
   /-- Number of public words of the child statement. -/
   count : Nat
-  /-- Number of structured finals of the child, which fixes the power of `alpha`. -/
-  finals : Nat
+  /-- The power of `alpha` that scales the pins: the child's prior claims plus its
+      structured finals. -/
+  power : Nat
   /-- Word in `main` that receives the total. -/
   correctionWord : Nat
   /-- Slots of `main` holding `alpha`, `beta` and the coordinates of `tau`. -/
@@ -126,8 +129,8 @@ def upper (p : Params) : Region :=
   let first := foldEnd (p.tauR.length - 3) (8 * n) n
   { seg := 1, laneVars := vars - 9, slotVars := 0, tailStart := 8 * n,
     rows := foldRows (p.tauR.length - 3) 3 (8 * n) n ++
-      scaleRows (p.finals + 4) 8 0 beta (first + 1) ++
-      [totalRow first (scaleEnd (p.finals + 4) 8 0 beta (first + 1))] }
+      scaleRows p.power 8 0 beta (first + 1) ++
+      [totalRow first (scaleEnd p.power 8 0 beta (first + 1))] }
 
 /-- Slot 7 of each eight-slot lane becomes one single-slot lane. -/
 def liftLink (count : Nat) : Link :=
@@ -136,11 +139,11 @@ def liftLink (count : Nat) : Link :=
 
 /-! ## The template `dsig-sheetpan` loads
 
-Parameter words: `count, finals, correctionWord, alphaIn, betaF, bits`,
+Parameter words: `count, power, correctionWord, alphaIn, betaF, bits`,
 then the `bits` slots of `tau` in `main`. -/
 
 def Params.words (p : Params) : List Nat :=
-  [p.count, p.finals, p.correctionWord, p.alphaIn, p.betaF, p.tauR.length] ++ p.tauR
+  [p.count, p.power, p.correctionWord, p.alphaIn, p.betaF, p.tauR.length] ++ p.tauR
 
 open Gen
 
@@ -236,9 +239,9 @@ def foldLevelT : Many TRow :=
       c := { terms := [{ slot := 0 }, c0] }
       dst := some 0 }))
 
-/-- In a scale step `v 0 = bit`, `v 1 = scale`, `v 2 = next`; the exponent is `finals + 4`. -/
+/-- In a scale step `v 0 = bit`, `v 1 = scale`, `v 2 = next`; the exponent is `power`. -/
 def scaleRowT : Many TRow :=
-  .when (.bit (P 1 + 4) (v 0)) (.one {
+  .when (.bit (P 1) (v 0)) (.one {
     start := v 2
     count := 1
     a := fixedT (v 1)
@@ -257,7 +260,7 @@ def totalRowT : Many TRow :=
     dst := some 0 }
 
 def upperR : TRegion :=
-  let set : Ex := .bit (P 1 + 4) (v 0)
+  let set : Ex := .bit (P 1) (v 0)
   {
     seg := 1
     laneVars := lit (vars - 9)

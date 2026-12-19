@@ -151,6 +151,12 @@ root = "ZkLeanUpgradeEmit"
 name = "cycle-gate-emit"
 root = "PanZk.Zkvm.CycleCounterEmit"
 
+# The cycle's codeword lookup verifier (PanZk.Zkvm.TransparentLinks.verify) lowered to Sheetpan
+# pieces: `lake exe transparent-sheetpan-emit ../../dsig-v2/crates/dsig-sheetpan/descriptors`.
+[[lean_exe]]
+name = "transparent-sheetpan-emit"
+root = "PanZk.Zkvm.TransparentSheetpanEmit"
+
 # The ZkLean certificate checks in tests/ (the shell checks there run panzk-art).
 [[lean_lib]]
 name = "PanZkTests"

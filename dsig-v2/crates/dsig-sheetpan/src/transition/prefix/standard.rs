@@ -1,7 +1,7 @@
 //! The compiled verifier of a cycle key: for each child, its statement,
 //! its Keccak, lookup and unified arguments and its opening, then the
 //! application of the key's program and the line folds.
-use super::tuple_lookup as tuples;
+use crate::link_replay::LinkReplay;
 use super::*;
 use super::{query::Query, standard_claims as claims, standard_unified as uni};
 use crate::keccak_gkr::packed::FoldedKeccak;
@@ -13,7 +13,7 @@ use wrap::{
 
 struct Input {
     kg: GkrProof,
-    lookup: SelfShoutProof,
+    lookup: PointerLinkProof,
     unified: UnifiedStepProof,
     /// The root of the child's table.
     root: [u8; 48],
@@ -23,33 +23,13 @@ struct Input {
 }
 impl Input {
     fn dummy(child: &Key) -> Result<Self, String> {
-        let z = BinExt::ZERO;
         let instances = child.keccak.first().ok_or("child Keccak")?.instances;
         let mut wire = vec![0; GkrProof::encoded_len(Variant::TurboShake12, instances)];
         wire[0] = Variant::TurboShake12.tag();
         wire[8] = instances.ilog2() as u8;
         Ok(Self {
             kg: GkrProof::from_bytes(&wire).ok_or("Keccak shape")?,
-            lookup: {
-                // The tuple lookup of the child's own arena and reads:
-                // k address bits and 2^n rows, nine columns beside them.
-                let width = |name: &str| {
-                    let seg = child.layout.id(name).ok_or("child lookup segments")?;
-                    Ok::<_, String>(child.layout.segment(seg).vars - 9)
-                };
-                let (k, n) = (width("tuples")?, width("reads")?);
-                SelfShoutProof {
-                    read: z,
-                    k_rounds: vec![vec![z; 2]; k],
-                    t_val: z,
-                    e_val: z,
-                    prod_rounds: vec![vec![z; k + 1]; n],
-                    prod_finals: vec![z; k],
-                    one_hot: None,
-                    lin_rounds: vec![vec![z; 2]; 9 + n],
-                    value: z,
-                }
-            },
+            lookup: child.lookup.zero_proof(&child.layout),
             unified: uni::dummy(&child.spec, child.layout.bit_vars())?,
             root: [0; 48],
             op: Some(successor::dummy(&child.pcs)),
@@ -58,7 +38,7 @@ impl Input {
     fn read(r: &mut Reader<'_>) -> Result<Self, StepError> {
         r.tag(b"SFP1").ok_or(StepError::Codec)?;
         let kg = GkrProof::from_bytes(part(r)?).ok_or(StepError::Codec)?;
-        let lookup = SelfShoutProof::from_bytes(part(r)?).ok_or(StepError::Codec)?;
+        let lookup = PointerLinkProof::from_bytes(part(r)?).ok_or(StepError::Codec)?;
         let unified = UnifiedStepProof::from_bytes(part(r)?).ok_or(StepError::Codec)?;
         let op = SlabOpening::from_bytes(part(r)?).ok_or(StepError::Codec)?;
         if !r.rest().is_empty() {
@@ -83,7 +63,7 @@ impl Input {
         }
         Ok(Self {
             kg: GkrProof::from_bytes(kg).ok_or(StepError::Codec)?,
-            lookup: SelfShoutProof::from_bytes(lookup).ok_or(StepError::Codec)?,
+            lookup: PointerLinkProof::from_bytes(lookup).ok_or(StepError::Codec)?,
             unified: UnifiedStepProof::from_bytes(unified).ok_or(StepError::Codec)?,
             root,
             op: None,
@@ -408,27 +388,10 @@ fn verify_child<'a>(
     spec.binext_regions.extend(kg.regions());
     spec.link_ranges.extend(kg.links());
     rec.absorb_const_word(1);
-    let (arena, queries) = (
-        child.layout.id("tuples").ok_or("child codeword arena")?,
-        child.layout.id("reads").ok_or("child reads")?,
-    );
-    // The widths of the child's own lookup: its arena holds eight words
-    // per tuple and its reads eight words per row.
-    let shout = tuples::TupleLookup::new(
-        id(names.ss)?,
-        arena,
-        queries,
-        child.layout.segment(arena).vars - 9,
-        child.layout.segment(queries).vars - 9,
-    );
-    shout.record(
-        rec,
-        dst,
-        &input.lookup,
-        &mut words[layout.word_range(shout.seg)],
-    )?;
-    spec.binext_regions.extend(shout.regions());
-    let prior = claims::prepare_tuple(layout, main, &child.layout, &kg, &shout, words, spec)?;
+    let link = LinkReplay::new(id(names.ss)?, &child.lookup, &child.layout)?;
+    link.record(rec, dst, &input.lookup, &mut words[layout.word_range(link.seg)])?;
+    link.install(layout, words, spec)?;
+    let (prior, priors) = claims::prepare_link(layout, &child.layout, &kg, &link, words)?;
     rec.absorb_const_word(2);
     let proof = &input.unified;
     let ports = uni::record_dynamic(
@@ -475,12 +438,14 @@ fn verify_child<'a>(
         registration,
     )?;
     let [correction, weight] = fold.responses;
-    let target = standard_target::finish(layout, main, aux, s, correction, words, spec)?;
+    let target =
+        standard_target::finish(layout, main, aux, s, priors.len(), correction, words, spec)?;
     claims::finish(
         layout,
         main,
         aux,
         s,
+        &priors,
         proof,
         &child.spec,
         [target, weight],
@@ -523,11 +488,7 @@ fn cycle_layout(programs: cycle::Programs<'_>, vars: usize) -> Result<Layout, St
     }
     let form = programs.form();
     let d = 13;
-    let ss = if form.tree {
-        tuples::segment_vars(d + 1, 8)
-    } else {
-        tuples::segment_vars(d, 7)
-    };
+    let ss = LinkReplay::segment_vars(if form.tree { "tuple_link_14_8" } else { "tuple_link_13_7" })?;
     let mut segments = successor::segments(d, vars - 2);
     if form.tree {
         if vars != 28 {
@@ -536,7 +497,7 @@ fn cycle_layout(programs: cycle::Programs<'_>, vars: usize) -> Result<Layout, St
         // One more address bit and twice the reads.
         for (name, width) in &mut segments {
             match *name {
-                "tuples" | "reads" => *width += 1,
+                "tuples" | "reads" | successor::PTRS => *width += 1,
                 _ => {}
             }
         }

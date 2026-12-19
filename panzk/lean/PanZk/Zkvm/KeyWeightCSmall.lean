@@ -225,18 +225,19 @@ theorem tr_small (h : trOk (Model env) = true) : TrSmall env.w := by
 theorem small_sound (h : small (Model env) = true) : KeySmall env.w := by
   unfold small at h
   simp only [rd_eq, Bool.and_eq_true, decide_eq_true_eq] at h
-  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hb0, hb1⟩, hnw⟩, hne⟩, hw⟩, he⟩, hlk⟩, htr⟩, h19⟩, h17⟩, h18⟩, hmo⟩, hr⟩, hl⟩, hp⟩,
-    h7⟩, h9⟩, h11⟩, hsl⟩, hla⟩ := h
+  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hb0, hb1⟩, hnw⟩, hne⟩, hw⟩, he⟩, hlk⟩, htr⟩, h19⟩, h17⟩, h18⟩, hmo⟩, hr⟩, hl⟩, hp⟩,
+    h7⟩, h9⟩, h11⟩, hsl⟩, hla⟩, h43⟩ := h
   simp only [lt28_iff, UInt64.lt_iff_toNat_lt, UInt64.le_iff_toNat_le] at *
   have hws := words_small hw
   have hes := exts_small he
-  refine ⟨⟨hb0, hb1⟩, hnw, hne, hws, hes, link_small hlk, tr_small htr, ⟨h19, h17, h18⟩, ?_, ?_, ⟨h7, h9, h11⟩, ?_, ?_⟩
+  refine ⟨⟨hb0, hb1⟩, hnw, hne, hws, hes, link_small hlk, tr_small htr, ⟨h19, h17, h18⟩, ?_, ?_, ⟨h7, h9, h11⟩, ?_, ?_, ?_⟩
   · rw [← maxOuter_eq' (fun r hr => ⟨(hws r hr).2.2.1, (hws r hr).2.2.2⟩)
       (fun r hr => ⟨(hes r hr).2.1, (hes r hr).2.2.2⟩)]
     exact hmo
   · rw [← linkR_eq, ← linkL_eq, ← linkP_eq]; exact ⟨hr, hl, hp⟩
   · rw [← maxSlot_eq]; exact hsl
   · rw [← maxLane_eq]; exact hla
+  · exact h43
 
 end small
 

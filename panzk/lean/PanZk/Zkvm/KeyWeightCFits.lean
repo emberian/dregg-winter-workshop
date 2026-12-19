@@ -23,7 +23,8 @@ set_option autoImplicit false
 
 /-- The envelope `refusal` decides: tables of up to 28 variables, 128
     regions, 43 link variables, outer points of 31 variables, segments of up
-    to 28, transcript ladders of up to 18 and squeeze ladders of 16. -/
+    to 28, transcript ladders of up to 18, squeeze ladders of 16 and 8 prior
+    claims. -/
 def compact : Envelope where
   n := 28
   N := 128
@@ -32,6 +33,7 @@ def compact : Envelope where
   segment := 28
   liftTr := 18
   liftSq := 16
+  P := 8
   n_le := by decide
   N_le := by decide
   R_le := by decide
@@ -39,6 +41,7 @@ def compact : Envelope where
   segment_le := by decide
   liftTr_le := by decide
   liftSq_le := by decide
+  P_le := by decide
 
 section fits
 
@@ -81,6 +84,8 @@ theorem fits_sound (zw : UInt64) (hs : KeySmall env.w) (h : refusal (Model env) 
   rename_i c9
   split at h; · exact absurd h (by decide)
   rename_i c10
+  split at h; · exact absurd h (by decide)
+  rename_i c11
   have hb := hs.bits
   have hnw := hs.nwords
   have hne := hs.nexts
@@ -145,10 +150,12 @@ theorem fits_sound (zw : UInt64) (hs : KeySmall env.w) (h : refusal (Model env) 
   replace f1' : ((decLayout env.w).seg (env.w 20).toNat).vars = 9 + ((env.w 17).toNat + (env.w 18).toNat) +
       (env.w 19).toNat := by omega
   replace f3 : 9 + (env.w 17).toNat + (env.w 19).toNat ≤ ((decLayout env.w).seg (env.w 21).toNat).vars := by omega
-  refine ⟨⟨?_, hb.1, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩, hR, hT, hn, h17, ?_⟩
+  refine ⟨⟨?_, hb.1, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩, hR, hT, hn, h17, ?_⟩
   · show _ ≤ 28; omega
   · show (decKey env.w).regions ≤ 128
     simp only [Key.regions, decKey, recs_length]; exact hN
+  · show (env.w 43).toNat ≤ 8
+    simp only [gt_iff_lt, UInt64.lt_iff_toNat_lt, UInt64.reduceToNat] at c11; omega
   · intro r hr; exact Nat.le_trans (word_outer hr) hO
   · intro r hr
     obtain ⟨k, hk, rfl⟩ := mem_recs.1 hr

@@ -7,7 +7,7 @@ import Dsig.Sheetpan.RegionSem
 `total_eq`: on every table satisfying the two regions and the lift link of
 `PinGate.piece p`, the total slot holds
 
-    static + alpha ^ (finals + 4) * beta * Σ_{i < count} eq(tau, i) * pin i
+    static + alpha ^ power * beta * Σ_{i < count} eq(tau, i) * pin i
 
 where `eq(tau, i)` is the multilinear Lagrange weight of index `i`. The
 subject is the definition `dsig-sheetpan` compiles and registers.
@@ -341,20 +341,20 @@ theorem scale_all (hd : d.Lawful) (e : Nat) :
 /-- **The pin rows compute the scaled multilinear extension of the child's
     public words.** On any table whose `pin` segment `w` satisfies the two
     regions and the lift link of `PinGate.piece p`, the total lane holds
-    `static + alpha ^ (finals + 4) * beta * Σ_{i < count} eq(tau, i) * pin i`.
+    `static + alpha ^ power * beta * Σ_{i < count} eq(tau, i) * pin i`.
     The hypotheses on `p` are the ones `pin_gate::finish` checks before it
     registers the piece. -/
 theorem total_eq (hd : d.Lawful) (p : Params) (hbits : 3 ≤ p.tauR.length) (hcount : 0 < p.count)
-    (hle : p.count ≤ 2 ^ p.tauR.length) (hfin : p.finals + 4 < 2 ^ 8)
+    (hle : p.count ≤ 2 ^ p.tauR.length) (hfin : p.power < 2 ^ 8)
     (hleaves : (leaves p.count).Holds d w) (hupper : (upper p).Holds d w)
     (hlift : (liftLink p.count).Holds (fun _ => w)) :
-    X d w total = X d w static + X d w alpha ^ (p.finals + 4) * X d w beta *
+    X d w total = X d w static + X d w alpha ^ p.power * X d w beta *
       mle (fun k => X d w (tau + k)) p.tauR.length p.count (pin d w) := by
   let n := packs p.count
   let first := foldEnd (p.tauR.length - 3) (8 * n) n
   have rows : ∀ row ∈ foldRows (p.tauR.length - 3) 3 (8 * n) n ++
-      scaleRows (p.finals + 4) 8 0 beta (first + 1) ++
-      [totalRow first (scaleEnd (p.finals + 4) 8 0 beta (first + 1))], row.Holds d 0 w := hupper.1
+      scaleRows p.power 8 0 beta (first + 1) ++
+      [totalRow first (scaleEnd p.power 8 0 beta (first + 1))], row.Holds d 0 w := hupper.1
   have npos : 0 < n := by show 0 < (p.count + 7) / 8; omega
   have folded := fold_all hd (padded d w p.count) (p.tauR.length - 3) 3 (8 * n) n npos
     (fun row hr => rows row (List.mem_append_left _ (List.mem_append_left _ hr)))
@@ -365,7 +365,7 @@ theorem total_eq (hd : d.Lawful) (p : Params) (hbits : 3 ≤ p.tauR.length) (hco
       show ¬ i * 2 ^ 3 + j < p.count
       have : p.count ≤ 8 * n := by show p.count ≤ 8 * ((p.count + 7) / 8); omega
       omega)
-  have scaled := scale_all hd (p.finals + 4) 8 0 beta (first + 1)
+  have scaled := scale_all hd p.power 8 0 beta (first + 1)
     (fun row hr => rows row (List.mem_append_left _ (List.mem_append_right _ hr)))
     (by simp; grind)
   have row := rows _ (List.mem_append_right _ (List.mem_singleton.2 rfl)) total (Nat.le_refl _)
@@ -429,7 +429,7 @@ theorem scale_iter (e : Nat) (G : List Nat → List Row) (M : List Nat → List 
       simp [scaleRows, scaleEnd, scaleNext, hb]
 
 theorem words_get (p : Params) :
-    p.words.getD 0 0 = p.count ∧ p.words.getD 1 0 = p.finals ∧ p.words.getD 2 0 = p.correctionWord ∧
+    p.words.getD 0 0 = p.count ∧ p.words.getD 1 0 = p.power ∧ p.words.getD 2 0 = p.correctionWord ∧
       p.words.getD 5 0 = p.tauR.length := by
   simp [Params.words]
 
@@ -456,7 +456,7 @@ theorem fold_body (ps : List Nat) (j a b : Nat) :
 
 theorem scale_body (ps : List Nat) (env : List Nat) (j sc nx : Nat) :
     scaleRowT.eval TRow.inst ps ([j, sc, nx] ++ env) =
-      if (ps.getD 1 0 + 4).testBit j then
+      if (ps.getD 1 0).testBit j then
         [{ start := nx, count := 1, a := Lin.fixed sc, b := Lin.fixed alpha 0 j,
            c := { terms := [{ slot := 0 }] }, dst := some 0 }] else [] := by
   simp [scaleRowT, Many.eval, TRow.inst, TLin.inst, TTerm.inst, TLane.inst, fixedT, Lin.fixed,
@@ -464,14 +464,14 @@ theorem scale_body (ps : List Nat) (env : List Nat) (j sc nx : Nat) :
   split <;> split <;> simp_all
 
 theorem upper_inst (p : Params) : upperR.inst p.words [] = upper p := by
-  have g1 : p.words.getD 1 0 = p.finals := by simp [Params.words]
+  have g1 : p.words.getD 1 0 = p.power := by simp [Params.words]
   simp only [upperR, TRegion.inst, upper, Many.eval, List.map]
   rw [fold_iter _ _ _ (fold_body p.words) (fun j a b => by simp [v, Ex.eval])]
   simp only [List.cons_append, List.nil_append]
-  rw [scale_iter (p.finals + 4) _ _ _ (fun j sc nx => by
+  rw [scale_iter p.power _ _ _ (fun j sc nx => by
       rw [← g1]; exact scale_body p.words _ j sc nx)
     (fun j sc nx => by
-      by_cases hb : (p.finals + 4).testBit j <;> simp [v, P, Ex.eval, Params.words, hb])]
+      by_cases hb : p.power.testBit j <;> simp [v, P, Ex.eval, Params.words, hb])]
   simp [totalRowT, Many.eval, TRow.inst, TLin.inst, TTerm.inst, TLane.inst, fixedT, Lin.fixed,
     totalRow, v, P, Ex.eval, Params.words, packsT, cnt, bitsT, packs]
 
@@ -480,8 +480,8 @@ end template
 /-- The same statement from the whole piece, with `pin` its segment 1. -/
 theorem piece_total (hd : d.Lawful) (p : Params) (seg : Nat → Seg)
     (hbits : 3 ≤ p.tauR.length) (hcount : 0 < p.count) (hle : p.count ≤ 2 ^ p.tauR.length)
-    (hfin : p.finals + 4 < 2 ^ 8) (h : (PinGate.piece p).Holds d seg) :
-    X d (seg 1) total = X d (seg 1) static + X d (seg 1) alpha ^ (p.finals + 4) * X d (seg 1) beta *
+    (hfin : p.power < 2 ^ 8) (h : (PinGate.piece p).Holds d seg) :
+    X d (seg 1) total = X d (seg 1) static + X d (seg 1) alpha ^ p.power * X d (seg 1) beta *
       mle (fun k => X d (seg 1) (tau + k)) p.tauR.length p.count (pin d (seg 1)) := by
   have items : (PinGate.piece p).items = (pinLinksT.eval Gen.TItem.inst p.words [] ++
       challengeT.eval Gen.TItem.inst p.words []) ++

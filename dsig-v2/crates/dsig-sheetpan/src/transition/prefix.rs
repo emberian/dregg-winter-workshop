@@ -9,14 +9,12 @@ use dsig_binfield::{
 };
 use dsig_field::rng::XofRng;
 use dsig_keccak_gkr::GkrProof;
-use dsig_slab::{Layout, SelfShoutProof, SlabOpening};
+use dsig_slab::{Layout, PointerLinkProof, SlabOpening};
 use crate::keccak_gkr::packed::SEGMENT_VARS;
 use crate::structured::RowBinExtRegion;
 use crate::transcript_tape::TranscriptRecorder;
 use dsig_keccak_gkr::Variant;
 use dsig_slab::SegId;
-#[path = "prefix/lookup.rs"]
-mod lookup;
 #[path = "prefix/tape.rs"]
 pub(crate) mod tape;
 
@@ -32,8 +30,6 @@ mod standard_fft;
 mod standard_target;
 #[path = "prefix/standard_unified.rs"]
 mod standard_unified;
-#[path = "prefix/tuple_lookup.rs"]
-mod tuple_lookup;
 
 #[path = "prefix/cycle_key.rs"]
 mod cycle_key;

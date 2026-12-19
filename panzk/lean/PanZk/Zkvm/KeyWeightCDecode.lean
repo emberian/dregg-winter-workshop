@@ -130,7 +130,7 @@ def decKey : Key :=
   { layout := decLayout w, words := recs w 3 4 6 (decWRegion w), exts := recs w 5 6 10 (decRegion w),
     ranges := recs w 7 8 9 (decLink w), triples := recs w 9 10 12 (decTriple w),
     dynamic := recs w 11 12 1 fun p => (w p).toNat, minLinkDims := ((w 13).toNat, (w 14).toNat, (w 15).toNat),
-    fft := decFft w, transcript := decTranscript w, squeeze := decSqueeze w }
+    fft := decFft w, transcript := decTranscript w, squeeze := decSqueeze w, priors := (w 43).toNat }
 
 end decode
 
@@ -340,6 +340,50 @@ theorem segSel_eq (s b n : UInt64) (hn : n.toNat < 2 ^ 32)
     rw [← pv_drop_k _ _ _ (by omega) (by decide)]
     rfl
 
+theorem rsm_sub_toNat (dst op : UInt64) (hd : dst.toNat < 64) :
+    (dst + 64 - op / 1048576 % 64).toNat = dst.toNat + 64 - op.toNat / 1048576 % 64 := by
+  have hx : (op / 1048576 % 64).toNat = op.toNat / 1048576 % 64 := by
+    rw [UInt64.toNat_mod, UInt64.toNat_div]; rfl
+  have h64 : op.toNat / 1048576 % 64 < 64 := Nat.mod_lt _ (by decide)
+  have hadd : (dst + 64).toNat = dst.toNat + 64 := by
+    rw [UInt64.toNat_add]; simp; omega
+  rw [UInt64.toNat_sub_of_le _ _ (by rw [UInt64.le_iff_toNat_le, hx, hadd]; omega), hadd, hx]
+
+/-- The compiled `rsmSrc` reads as the spec's, for a destination bit below 64. -/
+theorem rsmSrc_val (op dst p : UInt64) (hd : dst.toNat < 64) :
+    (rsmSrc op dst p).toNat = (Dsig.Sheetpan.rsmSrc op.toNat dst.toNat p.toNat).getD 64 := by
+  have hl : (op / 67108864 % 64).toNat = op.toNat / 67108864 % 64 := by
+    rw [UInt64.toNat_mod, UInt64.toNat_div]; rfl
+  have hc : ((dst + 64 - op / 1048576 % 64) % p ≤ op / 67108864 % 64) ↔
+      ((dst.toNat + 64 - op.toNat / 1048576 % 64) % p.toNat ≤ op.toNat / 67108864 % 64) := by
+    rw [UInt64.le_iff_toNat_le, UInt64.toNat_mod, rsm_sub_toNat dst op hd, hl]
+  unfold rsmSrc Dsig.Sheetpan.rsmSrc
+  by_cases h : (dst.toNat + 64 - op.toNat / 1048576 % 64) % p.toNat ≤ op.toNat / 67108864 % 64
+  · rw [if_pos (hc.2 h), if_pos h, Option.getD_some]
+    have ha : (op / 16384 % 64).toNat = op.toNat / 16384 % 64 := by
+      rw [UInt64.toNat_mod, UInt64.toNat_div]; rfl
+    have hr : (op / 256 % 64).toNat = op.toNat / 256 % 64 := by
+      rw [UInt64.toNat_mod, UInt64.toNat_div]; rfl
+    have hm : (min (dst + op / 16384 % 64) 63).toNat = min (dst.toNat + op.toNat / 16384 % 64) 63 := by
+      have : (dst + op / 16384 % 64).toNat = dst.toNat + op.toNat / 16384 % 64 := by
+        rw [UInt64.toNat_add, ha]; have := Nat.mod_lt (op.toNat / 16384) (show 0 < 64 by decide); omega
+      rw [min_toNat, this]; rfl
+    rw [UInt64.toNat_mod, UInt64.toNat_add, hm, hr]
+    simp
+  · rw [if_neg (fun h' => h (hc.1 h')), if_neg h]; rfl
+
+/-- The block length of an `Rsm` tag `128 + k`, `k ≤ 6`, is `2 ^ k`. -/
+theorem shl_period (op : UInt64) (T : Nat) (hr : 128 ≤ T ∧ T ≤ 134) (ht : (op % 256).toNat = T) :
+    ((1 : UInt64) <<< (op % 256 - 128)).toNat = 2 ^ (T - 128) := by
+  have hk : (op % 256 - 128).toNat = T - 128 := by
+    rw [UInt64.toNat_sub_of_le _ _ (by rw [UInt64.le_iff_toNat_le, ht]; simp; omega), ht]; simp
+  rw [UInt64.toNat_shiftLeft, hk, Nat.mod_eq_of_lt (show T - 128 < 64 by omega)]
+  have h6 : 2 ^ (T - 128) ≤ 64 := by
+    calc 2 ^ (T - 128) ≤ 2 ^ 6 := Nat.pow_le_pow_right (by decide) (by omega)
+      _ = 64 := by decide
+  simp [Nat.shiftLeft_eq]
+  omega
+
 theorem srcBit_val (op dst : UInt64) (hd : dst.toNat < 64) :
     (srcBit op dst).toNat = (Dsig.Sheetpan.srcBit op.toNat dst.toNat).getD 64 := by
   unfold srcBit Dsig.Sheetpan.srcBit
@@ -351,16 +395,32 @@ theorem srcBit_val (op dst : UInt64) (hd : dst.toNat < 64) :
   rw [← hs]
   simp only [beq_toNat, ht, hh, bit_eq, UInt64.le_iff_toNat_le, UInt64.lt_iff_toNat_lt, ge_iff_le,
     UInt64.toNat_zero, UInt64.reduceToNat]
-  generalize op.toNat % 256 = T
+  generalize hT : op.toNat % 256 = T
   generalize op.toNat / 65536 = Hh
-  have e : T = 0 ∨ T = 1 ∨ T = 2 ∨ T = 3 ∨ T = 4 ∨ T = 5 ∨ T = 6 ∨ T = 7 ∨ T = 8 ∨ 9 ≤ T := by omega
   have hd32 : (dst % 32).toNat = dst.toNat % 32 := UInt64.toNat_mod _ _
-  rcases e with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | h9
-  rotate_left 9
+  by_cases hgen : 9 ≤ T ∧ (T < 128 ∨ 134 < T)
   · have hne : ∀ k, k < 9 → (T == k) = false := fun k hk => by simp; omega
     simp only [hne 0 (by decide), hne 1 (by decide), hne 2 (by decide), hne 3 (by decide), hne 4 (by decide),
       hne 5 (by decide), hne 6 (by decide), hne 7 (by decide), hne 8 (by decide), Bool.false_eq_true, ite_false]
-    split <;> first | omega | rfl
+    (repeat' split) <;> (try simp_all) <;> omega
+  by_cases hr : 128 ≤ T ∧ T ≤ 134
+  · obtain ⟨u, rfl⟩ : ∃ u, T = u + 9 := ⟨T - 9, by omega⟩
+    have hT' : (op % 256).toNat = u + 9 := ht.trans hT
+    have hne : ∀ k, k < 9 → (u + 9 == k) = false := fun k hk => by simp; omega
+    simp only [hne 0 (by decide), hne 1 (by decide), hne 2 (by decide), hne 3 (by decide),
+      hne 4 (by decide), hne 5 (by decide), hne 6 (by decide), hne 7 (by decide), hne 8 (by decide),
+      Bool.false_eq_true, ite_false]
+    try dsimp only
+    by_cases hop : op.toNat < 4294967296
+    · simp only [decide_eq_true hr.1, decide_eq_true hr.2, decide_eq_true hop, Bool.and_self,
+        ite_true, hr.1, hr.2, hop, and_self]
+      simp only [decide_true, ite_true]
+      rw [rsmSrc_val op dst _ hd, shl_period op (u + 9) hr hT']
+    · simp only [decide_eq_false hop, Bool.and_false, Bool.false_eq_true, ite_false, hop, and_false,
+        Option.getD_none, decide_false]
+      rfl
+  have e : T = 0 ∨ T = 1 ∨ T = 2 ∨ T = 3 ∨ T = 4 ∨ T = 5 ∨ T = 6 ∨ T = 7 ∨ T = 8 := by omega
+  rcases e with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
   all_goals try simp only [Nat.reduceBEq, ite_true, ite_false, Bool.false_eq_true]
   all_goals (repeat' split) <;>
     (try simp_all [UInt64.toNat_add, UInt64.toNat_sub, UInt64.toNat_mul, UInt64.toNat_div, UInt64.toNat_mod,
@@ -376,6 +436,7 @@ theorem srcBit_lt (op d : Nat) (hd : d < 64) (v : Nat) (h : Dsig.Sheetpan.srcBit
   rotate_left 9
   · obtain ⟨m, rfl⟩ : ∃ m, T = m + 9 := ⟨T - 9, by omega⟩
     simp at h
+    exact Dsig.Sheetpan.rsmSrc_lt h.2
   all_goals simp only at h
   all_goals (repeat' split at h) <;> (try simp only [reduceCtorEq] at h) <;>
     (try obtain rfl := Option.some.inj h) <;> (repeat' split) <;>

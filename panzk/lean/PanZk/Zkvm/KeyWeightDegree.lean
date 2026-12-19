@@ -903,9 +903,9 @@ def popcount (j : Nat) : Nat := (List.range 8).countP fun b => j.testBit b
 
 /-- Every scale index of a registration is at most `128 + 8`; such an
     index has at most seven set bits. -/
-theorem popcount_le : ∀ j, j ≤ 136 → popcount j ≤ 7 := by
+theorem popcount_le : ∀ j, j ≤ 140 → popcount j ≤ 7 := by
   intro j hj
-  have : ∀ j < 137, popcount j ≤ 7 := by decide
+  have : ∀ j < 141, popcount j ≤ 7 := by decide
   exact this j (by omega)
 
 /-- What `Maps::check` admits (`cycle.rs`; `docs/notes/cycle-degree.md`,
@@ -923,8 +923,11 @@ structure Envelope where
   segment : Nat
   liftTr : Nat
   liftSq : Nat
+  /-- The most prior claims a key's unified argument takes. -/
+  P : Nat
   n_le : n ≤ 28
   N_le : N ≤ 128
+  P_le : P ≤ 8
   R_le : R ≤ 43
   outer_le : outer ≤ 31
   segment_le : segment ≤ n
@@ -941,8 +944,8 @@ def rowBounds (e : Envelope) (j : Nat) : List Nat :=
 
 /-- **Every row of the table is at most 79** for every registration inside
     the envelope and every scale index it uses. -/
-theorem row_le (e : Envelope) (j : Nat) (hj : j ≤ e.N + 8) : ∀ b ∈ rowBounds e j, b ≤ 79 := by
-  have hp := popcount_le j (by have := e.N_le; omega)
+theorem row_le (e : Envelope) (j : Nat) (hj : j ≤ e.N + e.P + 4) : ∀ b ∈ rowBounds e j, b ≤ 79 := by
+  have hp := popcount_le j (by have := e.N_le; have := e.P_le; omega)
   have := e.n_le; have := e.R_le; have := e.outer_le; have := e.segment_le
   have := e.liftTr_le; have := e.liftSq_le
   intro b hb
@@ -950,7 +953,7 @@ theorem row_le (e : Envelope) (j : Nat) (hj : j ≤ e.N + 8) : ∀ b ∈ rowBoun
   rcases hb with rfl | rfl | rfl | rfl | rfl | rfl <;> omega
 
 /-- The largest row over every scale index the registration uses. -/
-def tableMax (e : Envelope) : Nat := ((List.range (e.N + 9)).flatMap (rowBounds e)).foldl max 0
+def tableMax (e : Envelope) : Nat := ((List.range (e.N + e.P + 5)).flatMap (rowBounds e)).foldl max 0
 
 theorem foldl_max_le (xs : List Nat) (a c : Nat) (ha : a ≤ c) (h : ∀ b ∈ xs, b ≤ c) : xs.foldl max a ≤ c := by
   induction xs generalizing a with
@@ -980,21 +983,21 @@ theorem tableMax_le (e : Envelope) : tableMax e ≤ 79 :=
     exact row_le e j (by have := List.mem_range.1 hj; omega) b hb
 
 /-- Every row of every scale index the registration uses is at most the table's maximum. -/
-theorem le_tableMax (e : Envelope) (j : Nat) (hj : j ≤ e.N + 8) (b : Nat) (hb : b ∈ rowBounds e j) :
+theorem le_tableMax (e : Envelope) (j : Nat) (hj : j ≤ e.N + e.P + 4) (b : Nat) (hb : b ∈ rowBounds e j) :
     b ≤ tableMax e :=
   le_foldl_max _ 0 b (List.mem_flatMap.2 ⟨j, List.mem_range.2 (by omega), hb⟩)
 
-theorem row0_le (e : Envelope) (j : Nat) (hj : j ≤ e.N + 8) :
+theorem row0_le (e : Envelope) (j : Nat) (hj : j ≤ e.N + e.P + 4) :
     popcount j + e.n + 2 + e.outer ≤ tableMax e := le_tableMax e j hj _ (by simp [rowBounds])
-theorem row1_le (e : Envelope) (j : Nat) (hj : j ≤ e.N + 8) :
+theorem row1_le (e : Envelope) (j : Nat) (hj : j ≤ e.N + e.P + 4) :
     popcount j + e.n - 3 + e.segment ≤ tableMax e := le_tableMax e j hj _ (by simp [rowBounds])
-theorem row2_le (e : Envelope) (j : Nat) (hj : j ≤ e.N + 8) :
+theorem row2_le (e : Envelope) (j : Nat) (hj : j ≤ e.N + e.P + 4) :
     popcount j + e.n + 1 + e.R ≤ tableMax e := le_tableMax e j hj _ (by simp [rowBounds])
-theorem row3_le (e : Envelope) (j : Nat) (hj : j ≤ e.N + 8) :
+theorem row3_le (e : Envelope) (j : Nat) (hj : j ≤ e.N + e.P + 4) :
     popcount j + e.n + 1 ≤ tableMax e := le_tableMax e j hj _ (by simp [rowBounds])
-theorem row4_le (e : Envelope) (j : Nat) (hj : j ≤ e.N + 8) :
+theorem row4_le (e : Envelope) (j : Nat) (hj : j ≤ e.N + e.P + 4) :
     popcount j + e.n + e.liftTr ≤ tableMax e := le_tableMax e j hj _ (by simp [rowBounds])
-theorem row5_le (e : Envelope) (j : Nat) (hj : j ≤ e.N + 8) :
+theorem row5_le (e : Envelope) (j : Nat) (hj : j ≤ e.N + e.P + 4) :
     popcount j + e.n + e.liftSq ≤ tableMax e := le_tableMax e j hj _ (by simp [rowBounds])
 
 /-! ## One key -/
@@ -1058,6 +1061,7 @@ structure _root_.PanZk.Zkvm.KeyWeight.Key.Fits (k : Key) (e : Envelope) (n : Nat
   n_le : n ≤ e.n
   n_ge : 11 ≤ n
   N_le : k.regions ≤ e.N
+  P_le : k.priors ≤ e.P
   wordOuter : ∀ r ∈ k.words, r.outerVars ≤ e.outer
   wordSeg : ∀ r ∈ k.words, r.segVars = (k.layout.seg r.region.seg).vars
   wordCross : ∀ r ∈ k.words, ∀ row ∈ r.region.rows, ∀ bc, row.cross = some bc →
@@ -1097,6 +1101,7 @@ theorem key_weight (c : Consts E) (k : Key) (e : Envelope) (P : Point (Co ι)) (
   have hn := hk.n_le
   have hn11 := hk.n_ge
   have hN := hk.N_le
+  have hP := hk.P_le
   have sc (j : Nat) : Bounded (popcount j) (fun x => scale (vals P.alpha x) j) :=
     (scale_bounded P.alpha gA j).le (scaleDeg_le uA j)
   simp only [Key.weight, KeyWeight.Point.at, WordRegion.rI, WordRegion.rLane, Region.rI, Region.rLane,
@@ -1112,7 +1117,7 @@ theorem key_weight (c : Consts E) (k : Key) (e : Envelope) (P : Point (Co ι)) (
       ((P.outer.drop (6 + r.rowVars)).take r.region.laneVars) P.rho P.gammaW
       (gO.take 6) ((gO.drop 6).take _) ((gO.drop _).take _) g hgw (hk.wordCross r hr)
     have ss := segSel_bounded k.layout r.region.seg P.rho g
-    have row := row0_le e (4 + m) (by simp [Key.regions] at hN; omega)
+    have row := row0_le e (k.priors + m) (by simp [Key.regions] at hN; omega)
     have hseg := hk.wordSeg r hr
     have hout := hk.wordOuter r hr
     have e1 : dsum (P.rho.take r.segVars) + dsum (P.rho.drop (k.layout.seg r.region.seg).vars) =
@@ -1123,7 +1128,7 @@ theorem key_weight (c : Consts E) (k : Key) (e : Envelope) (P : Point (Co ι)) (
     have := take_le (uO.drop 6) r.rowVars
     have := take_le (uO.drop (6 + r.rowVars)) r.region.laneVars
     unfold WordRegion.outerVars at hout
-    refine ((sc (4 + m)).times ((ss.times ww).plus wc)).le ?_
+    refine ((sc (k.priors + m)).times ((ss.times ww).plus wc)).le ?_
     simp only [Nat.max_def]
     split <;> omega
   · -- extension regions
@@ -1133,8 +1138,8 @@ theorem key_weight (c : Consts E) (k : Key) (e : Envelope) (P : Point (Co ι)) (
       (P.tailBit.take 9) (P.tailSlot.take r.slotVars) (P.tailLane.take r.laneVars) (P.rho.take r.segVars)
       P.gammaBe (gO.take _) ((gO.drop _).take _) (gTb.take 9) (gTs.take _) (gTl.take _) (g.take _) hgb
     have ss := segSel_bounded k.layout r.seg P.rho g
-    have row0 := row0_le e (4 + k.words.length + m) (by simp [Key.regions] at hN; omega)
-    have row1 := row1_le e (4 + k.words.length + m) (by simp [Key.regions] at hN; omega)
+    have row0 := row0_le e (k.priors + k.words.length + m) (by simp [Key.regions] at hN; omega)
+    have row1 := row1_le e (k.priors + k.words.length + m) (by simp [Key.regions] at hN; omega)
     have hseg := hk.extSeg r hr
     have hout := hk.extOuter r hr
     have hwid := hk.extWidth r hr
@@ -1167,7 +1172,7 @@ theorem key_weight (c : Consts E) (k : Key) (e : Envelope) (P : Point (Co ι)) (
     have dw := dynWeight_bounded k P.tauR (P.rho.drop 6) gtR (g.drop 6)
     have pb := eqPair_bounded P.tauB (P.rho.take 6) gtB (g.take 6)
     have tg := tildeGf_bounded c 0 P.rho g
-    have row := row2_le e (k.regions + 4) (by omega)
+    have row := row2_le e (k.regions + k.priors) (by omega)
     have := dpair_le_length P.tauB (P.rho.take 6) utB (u.take 6)
     have := drop_le u 6
     have := take_le u 6
@@ -1181,20 +1186,20 @@ theorem key_weight (c : Consts E) (k : Key) (e : Envelope) (P : Point (Co ι)) (
     split <;> omega
   · -- FFT
     have fw := fftWeight_bounded c k.layout k.fft P.r0 P.rBatch P.rCoeffs P.rho
-      ((fun x => scale (vals P.alpha x) (k.regions + 5)), popcount (k.regions + 5))
-      ((fun x => scale (vals P.alpha x) (k.regions + 6)), popcount (k.regions + 6))
+      ((fun x => scale (vals P.alpha x) (k.regions + k.priors + 1)), popcount (k.regions + k.priors + 1))
+      ((fun x => scale (vals P.alpha x) (k.regions + k.priors + 2)), popcount (k.regions + k.priors + 2))
       g0 gB gC g u0 uB uC u (sc _) (sc _) hk.cw hk.cw_le hk.coeffs hk.coeffs_le
-    have r5 := row3_le e (k.regions + 5) (by omega)
-    have r6 := row3_le e (k.regions + 6) (by omega)
+    have r5 := row3_le e (k.regions + k.priors + 1) (by omega)
+    have r6 := row3_le e (k.regions + k.priors + 2) (by omega)
     exact fw.le (by simp only at r5 r6 ⊢; omega)
   · -- transcript
     have tw := trWeight_bounded c k.layout k.transcript P.zeta P.rho P.eta gZ g uZ u he he1 hn11
-    have row := row4_le e (k.regions + 7) (by omega)
+    have row := row4_le e (k.regions + k.priors + 3) (by omega)
     have := hk.liftTr
     exact ((sc _).times tw).le (by omega)
   · -- squeeze
     have sw := sqWeight_bounded c k.layout k.squeeze P.squeeze P.rho gS g uS u (by omega)
-    have row := row5_le e (k.regions + 8) (by omega)
+    have row := row5_le e (k.regions + k.priors + 4) (by omega)
     have := hk.liftSq
     exact ((sc _).times sw).le (by omega)
 
@@ -1208,6 +1213,7 @@ theorem key_correction (c : Consts E) (k : Key) (e : Envelope) (P : Point (Co ι
   have hn := hk.n_le
   have hn11 := hk.n_ge
   have hN := hk.N_le
+  have hP := hk.P_le
   have sc (j : Nat) : Bounded (popcount j) (fun x => scale (vals P.alpha x) j) :=
     (scale_bounded P.alpha gA j).le (scaleDeg_le uA j)
   simp only [Key.correction, KeyWeight.Point.at, WordRegion.rI, WordRegion.rLane, Region.rI,
@@ -1218,7 +1224,7 @@ theorem key_correction (c : Consts E) (k : Key) (e : Envelope) (P : Point (Co ι
     have wc := wordConst_bounded r.region (P.outer.take 6) ((P.outer.drop 6).take r.rowVars)
       ((P.outer.drop (6 + r.rowVars)).take r.region.laneVars) P.gammaW
       (gO.take 6) ((gO.drop 6).take _) ((gO.drop _).take _) hgw
-    have row := row0_le e (4 + m) (by simp [Key.regions] at hN; omega)
+    have row := row0_le e (k.priors + m) (by simp [Key.regions] at hN; omega)
     have hout := hk.wordOuter r hr
     have := take_le uO 6
     have := take_le (uO.drop 6) r.rowVars
@@ -1230,7 +1236,7 @@ theorem key_correction (c : Consts E) (k : Key) (e : Envelope) (P : Point (Co ι
     obtain ⟨hr, hml⟩ := mem_zipIdx hm
     have ec := extConst_bounded c r (P.outer.take r.rowVars) ((P.outer.drop r.rowVars).take r.laneVars)
       P.gammaBe (gO.take _) ((gO.drop _).take _) hgb
-    have row := row0_le e (4 + k.words.length + m) (by simp [Key.regions] at hN; omega)
+    have row := row0_le e (k.priors + k.words.length + m) (by simp [Key.regions] at hN; omega)
     have hout := hk.extOuter r hr
     have := take_le uO r.rowVars
     have := take_le (uO.drop r.rowVars) r.laneVars
@@ -1238,7 +1244,7 @@ theorem key_correction (c : Consts E) (k : Key) (e : Envelope) (P : Point (Co ι
     dsimp only
     exact ((sc _).times ec).le (by omega)
   · have tt := trTarget_bounded c k.transcript P.zeta P.eta gZ uZ he he1
-    have row := row4_le e (k.regions + 7) (by omega)
+    have row := row4_le e (k.regions + k.priors + 3) (by omega)
     have := hk.liftTr
     exact ((sc _).times tt).le (by omega)
 

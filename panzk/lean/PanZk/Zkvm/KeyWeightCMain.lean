@@ -67,14 +67,17 @@ theorem ladder_eq (coords alpha zeta squeeze : List E) (zw : UInt64) (hx : env.x
     rw [this]
     exact pv_mid _ _ _ _ 16 e24 (by rw [hS]; rfl) (by simp [hA, hZ]; omega) (by omega)
 
-theorem toNat_four (k : Nat) (hk : k < 2 ^ 32) : (4 + UInt64.ofNat k).toNat = 4 + k := by
-  rw [add_toNat (by rw [ofNat_toNat (by omega)]; show 4 + _ < _; omega), ofNat_toNat (by omega)]; rfl
+/-- The scale index of word region `k`: the prior claims' scales come first. -/
+theorem toNat_pri (hs : KeySmall env.w) (k : Nat) (hk : k < 2 ^ 32) :
+    (env.w 43 + UInt64.ofNat k).toNat = (decKey env.w).priors + k := by
+  have := hs.priors
+  rw [add_toNat (by rw [ofNat_toNat (by omega)]; omega), ofNat_toNat (by omega)]; rfl
 
 /-- The word regions of `Key.weight`. -/
 theorem words_eq (coords alpha zeta squeeze : List E) (hx : env.x = coords ++ (alpha ++ (zeta ++ squeeze)))
     (hA : alpha.length = 8) (hl : coords.length < 2 ^ 32) (hs : KeySmall env.w) (gw : E) :
     (sum (H := Model env) (env.w 3) fun m =>
-      Ops.mono (UInt64.ofNat coords.length) 8 (4 + m) ⊠
+      Ops.mono (UInt64.ofNat coords.length) 8 (env.w 43 + m) ⊠
         (segSel (env.w (env.w 4 + 6 * m)) (oRho (Model env)) (env.w 0) ⊠
             wordWeight (env.w 4 + 6 * m) 0 (min 6 (maxOuter (Model env))) 6
               (min (wRowVars (Model env) (env.w 4 + 6 * m)) (sub0 (maxOuter (Model env)) 6))
@@ -87,7 +90,7 @@ theorem words_eq (coords alpha zeta squeeze : List E) (hx : env.x = coords ++ (a
             (min (env.w (env.w 4 + 6 * m + 1)) (sub0 (maxOuter (Model env)) (6 + wRowVars (Model env) (env.w 4 + 6 * m))))
             (oRho (Model env)) (env.w 0) gw) : E) =
       sumMap (decKey env.w).words.zipIdx fun (r, m) =>
-        KeyWeight.scale alpha (4 + m) *
+        KeyWeight.scale alpha ((decKey env.w).priors + m) *
           (KeyWeight.segSel (decKey env.w).layout r.region.seg (pv env.x (oRho (Model env)) (env.w 0) (env.w 0)) *
               KeyWeight.wordWeight r.region ((pv env.x 0 (maxOuter (Model env)) (maxOuter (Model env))).take 6)
                 (r.rI (pv env.x 0 (maxOuter (Model env)) (maxOuter (Model env))))
@@ -124,7 +127,7 @@ theorem words_eq (coords alpha zeta squeeze : List E) (hx : env.x = coords ++ (a
     rw [add_toNat (by rw [add_toNat (by show 6 + _ < _; omega)]; show 6 + _ + _ < _; omega),
       add_toNat (by show 6 + _ < _; omega)]; rfl
   simp only [mul_def, add_def]
-  rw [hsc, toNat_four k (by omega),
+  rw [hsc, toNat_pri hs k (by omega),
     segSel_eq _ _ _ (by omega) (fun s h => (hs.link.segs s h).1),
     wordWeight_eq _ _ _ _ _ _ _ _ _ _ hln (by rw [min_toNat]; omega) (by omega) hrows,
     wordCross_eq _ _ _ _ _ _ _ _ _ _ hln (by omega) (fun s h => (hs.link.segs s h).1) hrows]
@@ -138,7 +141,7 @@ theorem words_eq (coords alpha zeta squeeze : List E) (hx : env.x = coords ++ (a
 theorem exts_eq (coords alpha zeta squeeze : List E) (hx : env.x = coords ++ (alpha ++ (zeta ++ squeeze)))
     (hA : alpha.length = 8) (hl : coords.length < 2 ^ 32) (hs : KeySmall env.w) (gb : E) :
     (sum (H := Model env) (env.w 5) fun m =>
-      Ops.mono (UInt64.ofNat coords.length) 8 (4 + env.w 3 + m) ⊠ segSel (env.w (env.w 6 + 10 * m)) (oRho (Model env)) (env.w 0) ⊠
+      Ops.mono (UInt64.ofNat coords.length) 8 (env.w 43 + env.w 3 + m) ⊠ segSel (env.w (env.w 6 + 10 * m)) (oRho (Model env)) (env.w 0) ⊠
         extWeight (env.w 6 + 10 * m) 0 (min (eRowVars (Model env) (env.w 6 + 10 * m)) (maxOuter (Model env)))
           (eRowVars (Model env) (env.w 6 + 10 * m))
           (min (env.w (env.w 6 + 10 * m + 1)) (sub0 (maxOuter (Model env)) (eRowVars (Model env) (env.w 6 + 10 * m))))
@@ -148,7 +151,7 @@ theorem exts_eq (coords alpha zeta squeeze : List E) (hx : env.x = coords ++ (al
           (oRho (Model env))
           (min (9 + env.w (env.w 6 + 10 * m + 2) + env.w (env.w 6 + 10 * m + 1)) (env.w 0)) gb : E) =
       sumMap (decKey env.w).exts.zipIdx fun (r, m) =>
-        KeyWeight.scale alpha (4 + (decKey env.w).words.length + m) *
+        KeyWeight.scale alpha ((decKey env.w).priors + (decKey env.w).words.length + m) *
           KeyWeight.segSel (decKey env.w).layout r.seg (pv env.x (oRho (Model env)) (env.w 0) (env.w 0)) *
           KeyWeight.extWeight env.c r (r.rI (pv env.x 0 (maxOuter (Model env)) (maxOuter (Model env))))
             (r.rLane (pv env.x 0 (maxOuter (Model env)) (maxOuter (Model env))))
@@ -182,9 +185,11 @@ theorem exts_eq (coords alpha zeta squeeze : List E) (hx : env.x = coords ++ (al
     rw [add_toNat (by rw [add_toNat (by show 9 + _ < _; omega)]; show 9 + _ + _ < _; omega),
       add_toNat (by show 9 + _ < _; omega)]; rfl
   have hk' : (UInt64.ofNat k).toNat = k := ofNat_toNat (by omega)
-  have h43 : (4 + env.w 3).toNat = 4 + (env.w 3).toNat := add_toNat (by show 4 + _ < _; omega)
-  have hidx : (4 + env.w 3 + UInt64.ofNat k).toNat = 4 + (recs env.w 3 4 6 (decWRegion env.w)).length + k := by
-    rw [add_toNat (by rw [h43, hk']; omega), h43, hk', recs_length]
+  have h43 : (env.w 43 + env.w 3).toNat = (env.w 43).toNat + (env.w 3).toNat :=
+    add_toNat (by have := hs.priors; omega)
+  have hidx : (env.w 43 + env.w 3 + UInt64.ofNat k).toNat =
+      (env.w 43).toNat + (recs env.w 3 4 6 (decWRegion env.w)).length + k := by
+    rw [add_toNat (by rw [h43, hk']; have := hs.priors; omega), h43, hk', recs_length]
   have e9 : (pv env.x (oTb (Model env)) (nTb (Model env)) (nTb (Model env))).take 9 =
       pv env.x (oTb (Model env)) (min 9 (nTb (Model env))) (min 9 (nTb (Model env))) := pv_take_min (k := 9) _ _
   simp only [mul_def]
@@ -217,9 +222,14 @@ theorem weight_eq (coords alpha zeta squeeze : List E) (zw : UInt64) (hx : env.x
   have hne := hs.nexts
   have hreg : (decKey env.w).regions = (env.w 3).toNat + (env.w 5).toNat := by
     simp [Key.regions, decKey, recs_length]
-  have hN : ∀ j : UInt64, j.toNat < 16 → (env.w 3 + env.w 5 + j).toNat = (decKey env.w).regions + j.toNat := by
+  have hp := hs.priors
+  have hN0 : (env.w 3 + env.w 5 + env.w 43).toNat = (decKey env.w).regions + (decKey env.w).priors := by
+    rw [add_toNat (by rw [add_toNat (by omega)]; omega), add_toNat (by omega), hreg]; rfl
+  have hN : ∀ j : UInt64, j.toNat < 16 →
+      (env.w 3 + env.w 5 + env.w 43 + j).toNat = (decKey env.w).regions + (decKey env.w).priors + j.toNat := by
     intro j hj
-    rw [add_toNat (by rw [add_toNat (by omega)]; omega), add_toNat (by omega), hreg]
+    have hpr : (decKey env.w).priors = (env.w 43).toNat := rfl
+    rw [add_toNat (by rw [hN0, hreg, hpr]; omega), hN0]
   have h6 : (pv env.x (oRho (Model env)) (env.w 0) (env.w 0)).drop 6 =
       pv env.x (oRho (Model env) + 6) (sub0 (env.w 0) 6) (sub0 (env.w 0) 6) :=
     pv_drop_k (k := 6) _ _ (by omega) (by decide)
@@ -233,22 +243,22 @@ theorem weight_eq (coords alpha zeta squeeze : List E) (zw : UInt64) (hx : env.x
           · exact exts_eq coords alpha zeta squeeze hx hA hl hs _
         · -- links and the pin weight
           simp only [mul_def, add_def]
-          rw [hsc, hN 4 (by decide), eqPair_eq', pv_take6, h6,
+          rw [hsc, hN0, eqPair_eq', pv_take6, h6,
             linkWeight_eq _ _ _ _ _ _ _ _ _ (by rw [linkL_eq]; exact hs.dims.2.1)
               (by rw [sub0_toNat]; omega) hs.link,
             tildeGf_eq _ _ _ (by omega), dynWeight_eq, coord_def, coord_def]
           rfl
       · -- the FFT claims
         rw [fftWeight_eq _ _ _ _ _ _ _ _ _ _ (by omega) (by omega) hs.link hs.fft.1 hs.fft.2.1 hs.fft.2.2,
-          hsc, hsc, hN 5 (by decide), hN 6 (by decide)]
+          hsc, hsc, hN 1 (by decide), hN 2 (by decide)]
         rfl
     · -- the transcript
       simp only [mul_def]
-      rw [hsc, hN 7 (by decide), trWeight_eq _ _ _ _ _ (by omega) (by omega) hs.tr hs.link, hz, coord_def]
+      rw [hsc, hN 3 (by decide), trWeight_eq _ _ _ _ _ (by omega) (by omega) hs.tr hs.link, hz, coord_def]
       rfl
   · -- the squeeze
     simp only [mul_def]
-    rw [hsc, hN 8 (by decide), sqWeight_eq _ _ _ (by omega) (by omega) hs.tr hs.link, hq]
+    rw [hsc, hN 4 (by decide), sqWeight_eq _ _ _ (by omega) (by omega) hs.tr hs.link, hq]
     rfl
 
 /-- The correction of `Key.correction`: the regions' constant sums and the
@@ -287,7 +297,7 @@ theorem correction_eq (coords alpha zeta squeeze : List E) (zw : UInt64) (hx : e
       have hln : (min (env.w ((env.w 4 + 6 * UInt64.ofNat k) + 1)) (sub0 (maxOuter (Model env)) (6 + wRowVars (Model env) (env.w 4 + 6 * UInt64.ofNat k)))).toNat < 32 := by
         rw [min_toNat]; omega
       simp only [mul_def]
-      rw [hsc, toNat_four k (by omega), wordConst_eq _ _ _ _ _ _ _ _ hln hrows]
+      rw [hsc, toNat_pri hs k (by omega), wordConst_eq _ _ _ _ _ _ _ _ hln hrows]
       unfold WordRegion.rI WordRegion.rLane
       rw [pv_take6, ← hrv, pv_drop6_take _ _ _ (by omega), pv_drop6v _ _ _ (by omega) (by omega),
         show (decWRegion env.w (env.w 4 + 6 * UInt64.ofNat k)).region.laneVars = (env.w ((env.w 4 + 6 * UInt64.ofNat k) + 1)).toNat from rfl, pv_take_min,
@@ -308,9 +318,11 @@ theorem correction_eq (coords alpha zeta squeeze : List E) (zw : UInt64) (hx : e
       have hln : (min (env.w ((env.w 6 + 10 * UInt64.ofNat k) + 1)) (sub0 (maxOuter (Model env)) (eRowVars (Model env) (env.w 6 + 10 * UInt64.ofNat k)))).toNat < 32 := by
         rw [min_toNat]; omega
       have hk' : (UInt64.ofNat k).toNat = k := ofNat_toNat (by omega)
-      have h43 : (4 + env.w 3).toNat = 4 + (env.w 3).toNat := add_toNat (by show 4 + _ < _; omega)
-      have hidx : (4 + env.w 3 + UInt64.ofNat k).toNat = 4 + (recs env.w 3 4 6 (decWRegion env.w)).length + k := by
-        rw [add_toNat (by rw [h43, hk']; omega), h43, hk', recs_length]
+      have h43 : (env.w 43 + env.w 3).toNat = (env.w 43).toNat + (env.w 3).toNat :=
+    add_toNat (by have := hs.priors; omega)
+      have hidx : (env.w 43 + env.w 3 + UInt64.ofNat k).toNat =
+      (env.w 43).toNat + (recs env.w 3 4 6 (decWRegion env.w)).length + k := by
+        rw [add_toNat (by rw [h43, hk']; have := hs.priors; omega), h43, hk', recs_length]
       simp only [mul_def]
       rw [hsc, hidx, extConst_eq _ _ _ _ _ _ hln hrows]
       unfold Dsig.Sheetpan.Region.rI Dsig.Sheetpan.Region.rLane
@@ -318,8 +330,10 @@ theorem correction_eq (coords alpha zeta squeeze : List E) (zw : UInt64) (hx : e
         show (decRegion env.w (env.w 6 + 10 * UInt64.ofNat k)).laneVars = (env.w ((env.w 6 + 10 * UInt64.ofNat k) + 1)).toNat from rfl, pv_take_min, UInt64.zero_add]
       rfl
   · simp only [mul_def]
-    have hN : (env.w 3 + env.w 5 + 7).toNat = (decKey env.w).regions + 7 := by
-      rw [add_toNat (by rw [add_toNat (by omega)]; show _ + 7 < _; omega), add_toNat (by omega), hreg]; rfl
+    have hp := hs.priors
+    have hN : (env.w 3 + env.w 5 + env.w 43 + 3).toNat = (decKey env.w).regions + (decKey env.w).priors + 3 := by
+      rw [add_toNat (by rw [add_toNat (by rw [add_toNat (by omega)]; omega), add_toNat (by omega)]; show _ + 3 < _; omega),
+        add_toNat (by rw [add_toNat (by omega)]; omega), add_toNat (by omega), hreg]; rfl
     rw [hsc, hN, trTarget_eq _ _ _ hs.tr, hz, coord_def]
     rfl
 

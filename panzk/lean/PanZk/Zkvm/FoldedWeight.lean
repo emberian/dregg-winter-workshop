@@ -149,20 +149,26 @@ private theorem split_tail (α p link t read ind cw coeffs tr : E) (rows : List 
     unfold FinalRow.native FinalRow.circuit
     grind
 
-/-- SFQ1's target equals the original single-table target for any sequence
-    of finals. This includes the four prior claims, the exact link power
-    and the two public corrections, with no restriction on α. -/
-theorem projected_target (α v₀ v₁ v₂ v₃ link t read ind cw coeffs tr : E) (rows : List FinalRow) :
-    forward α 1 ([v₀,v₁,v₂,v₃] ++ rows.map FinalRow.native ++ [link,t,read,ind,cw,coeffs,tr]) =
-      horner α [v₀,v₁,v₂,v₃] +
-      (forward α (frob 2 α) (rows.map FinalRow.constSum ++ [link,0,0,0,0,0,tr]) +
-       frob 2 α * horner α (rows.map FinalRow.circuit ++ [0,t,read,ind,cw,coeffs])) := by
-  rw [← split_tail]
-  simp only [List.cons_append, List.nil_append, forward, horner]
-  have scale : (1 * α * α * α * α) = frob 2 α := by
-    rw [frob_eq_pow_binExt320]
+/-- Forward powers over a concatenation: the first list's terms by Horner's
+    rule, then the second list's from the power after them. -/
+theorem forward_append (α : E) : ∀ (p : E) (vs ws : List E),
+    forward α p (vs ++ ws) = p * horner α vs + forward α (p * α ^ vs.length) ws
+  | p, [], ws => by simp only [List.nil_append, horner, List.length_nil]; grind
+  | p, v :: vs, ws => by
+    simp only [List.cons_append, forward, horner, List.length_cons]
+    rw [forward_append α (p * α) vs ws]
     grind
-  rw [scale]
+
+/-- SFQ1's target equals the original single-table target for any sequence
+    of finals and any prior claims `vs` (a cycle child has five), with the
+    exact link power and the two public corrections, and no restriction on
+    α. -/
+theorem projected_target (α link t read ind cw coeffs tr : E) (vs : List E) (rows : List FinalRow) :
+    forward α 1 (vs ++ rows.map FinalRow.native ++ [link,t,read,ind,cw,coeffs,tr]) =
+      horner α vs +
+      (forward α (α ^ vs.length) (rows.map FinalRow.constSum ++ [link,0,0,0,0,0,tr]) +
+       α ^ vs.length * horner α (rows.map FinalRow.circuit ++ [0,t,read,ind,cw,coeffs])) := by
+  rw [List.append_assoc, forward_append, ← split_tail]
   grind
 
 #assert_std_axioms projected_target

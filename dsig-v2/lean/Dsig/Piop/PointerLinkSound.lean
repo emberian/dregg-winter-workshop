@@ -1,5 +1,5 @@
 /-
-# `Dsig.Piop.PointerLinkSound` — the lookup link of `PointerLinkCo`, and an attack on its coin order
+# `Dsig.Piop.PointerLinkSound` — the lookup link of `PointerLinkCo`, and the coin order it needs
 
 ## The lookup link (sections 2–4)
 
@@ -22,10 +22,12 @@ index) is the instance with 12 words; `coord` takes any list.
   make the row side's `Π_i ẽ_i(r_i)` equal to `eq(r, σ)`, so `access~` is the extension of
   `access`; `batched_onehot_rejects` handles pointers that are not one-hot.
 
-## The coin order (section 1)
+## The coin order (sections 1 and 2)
 
-`PointerLinkCo::bind` draws `λ` and `λ2` with the other coefficients, **before** the prover sends
-`rv` and the index sum-check runs. Nothing then binds `access~(r)` but the row equation
+`PointerLinkCo` draws `λ` and `λ2` after every host's shares (`draw_row_coins`, transcript label
+`v4`, since 2026-12-09): the order `lambda_separation` (section 2) assumes. Section 1 records why
+the order before it was wrong. Then, `PointerLinkCo::bind` drew `λ` and `λ2` with the other
+coefficients, **before** the prover sent `rv` and the index sum-check ran. Nothing then bound `access~(r)` but the row equation
 `access_k + λ2 rv_k = A_k(r) + λ2 R_k (+ the λ terms, equal on both sides for one-hot pointers)`,
 and `λ2` is already known. `rust_order_attack` is a complete cheating strategy: for a lookup
 that is false (`R ≠ L`), with `S = Σ_j M(j)` and `1 + λ2 S ≠ 0`, the prover sends
@@ -50,7 +52,7 @@ set_option autoImplicit false
 
 open Dsig.Piop Dsig.Piop.Twist CommRingOps LawfulCommRing
 
-/-! ## 1. The coin order of the Rust admits a forged lookup -/
+/-! ## 1. The coin order before 2026-12-09 (`λ, λ2` drawn at bind) admitted a forged lookup -/
 
 section Attack
 

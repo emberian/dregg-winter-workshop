@@ -1,5 +1,5 @@
 //! Transcript and chained sumchecks of a child's one-table unified argument.
-//! The caller links the four prior claims, binds the initial and final
+//! The caller links the five prior claims, binds the initial and final
 //! evaluations and supplies the outer, lookup and FFT terminal equations.
 //!
 //! The child is a Slab proof whose statement header holds its pinned words
@@ -8,7 +8,7 @@
 //! (`UnifiedStepCo::bound`) and this recorder absorbs neither: the pins of
 //! the child's unified segment are tied to the absorbed header words by
 //! `Dsig.Sheetpan.Header.template`, and the prior-claim cells to the Keccak
-//! and lookup cells by `standard_claims::prepare_tuple`.
+//! and lookup cells by `standard_claims::prepare_link`.
 use crate::bshout::BinExtShoutProof;
 use crate::fft_gkr::{Radix4FftGkrProof, Radix4FftLayerProof};
 use crate::gadgets::{
@@ -25,8 +25,9 @@ pub const SEGMENT_VARS: usize = 22;
 pub const PRIOR_WORD: usize = 0;
 pub const PIN_WORD: usize = 128 * 8;
 
-/// Segment-relative raw pin address for the child statement.
-/// Slots 0..128 contain the four prior claims in both shapes.
+/// Segment-relative raw pin address for the child statement. Slots
+/// 0..128 hold a forest child's two prior claims; a compact child's five
+/// are read from the cells that hold them (`standard_claims::Prior`).
 pub fn compact_pin_word(i: usize) -> usize {
     PIN_WORD + (i / 5) * 8 + i % 5
 }
@@ -361,7 +362,7 @@ fn record_core(
         || proof.ring_frob.is_some()
         || pins.len() != child_spec.dynamic_positions.len()
         || pins.len() > pin_limit
-        || prior.len() != if forest { 2 } else { 4 }
+        || prior.len() != if forest { 2 } else { 5 }
         || (forest && dim != 27)
         || prior.iter().any(|x| x.0.len() != dim)
         || child_spec.word_regions.is_empty()
@@ -442,10 +443,12 @@ fn record_core(
         words: w,
         next: FREE,
     };
-    for (i, (z, v)) in prior.iter().enumerate() {
-        let start = (PRIOR_WORD + 256 * i) / 8;
-        for (j, &x) in z.iter().chain([v]).enumerate() {
-            wr.put(start + j, x);
+    if forest {
+        for (i, (z, v)) in prior.iter().enumerate() {
+            let start = (PRIOR_WORD + 256 * i) / 8;
+            for (j, &x) in z.iter().chain([v]).enumerate() {
+                wr.put(start + j, x);
+            }
         }
     }
     let mut s = Slots::default();
@@ -639,7 +642,7 @@ fn compact_unified_transcript_matches_native() {
     let layout = Layout::new(&[("main", SEGMENT_VARS)]).unwrap();
     let main = layout.id("main").unwrap();
     let mut rng = BinTranscript::new(b"sfq1/compact-priors");
-    let prior: Vec<_> = (0..4)
+    let prior: Vec<_> = (0..5)
         .map(|_| (rng.challenge_exts(27), rng.challenge_ext()))
         .collect();
     let mut proof = dummy(&child, 27).unwrap();
