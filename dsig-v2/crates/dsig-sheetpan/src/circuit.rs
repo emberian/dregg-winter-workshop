@@ -239,7 +239,14 @@ fn build_vm_geometry(segs: &StepSegs, slots: &ParentSlots) -> EvalVmGeometry {
         mirror_lane_start: alloc_mirror(4096),
     }];
 
-    // External `Dot2` (`4,096` in `alg_vm2` + `768` in `fold0` = `4,864` lanes -> `608` mirrors).
+    // `alg_vm3` (`4,096` lanes): `Dot2Pair` `0..512`, `EqStep` `512..640`, `Xor7` `640..1,920`,
+    // `Fma2` `1,920..3,456`, `Dot2` `3,456..4,096`.
+    const VM3_XOR7: (usize, usize) = (640, 1280);
+    const VM3_FMA2: (usize, usize) = (1920, 1536);
+    const VM3_DOT2: (usize, usize) = (3456, 640);
+
+    // External `Dot2` (`4,096` in `alg_vm2`, every lane of `fold0` above `FOLD0_VM_BASE`, and
+    // `640` in `alg_vm3`).
     let ext_dot2 = vec![
         VmLaneBank {
             seg: segs.alg_vm2,
@@ -254,6 +261,13 @@ fn build_vm_geometry(segs: &StepSegs, slots: &ParentSlots) -> EvalVmGeometry {
             lane_start: FOLD0_VM_BASE,
             num_lanes: FOLD0_VM_LANES,
             mirror_lane_start: alloc_mirror(FOLD0_VM_LANES / 8),
+        },
+        VmLaneBank {
+            seg: segs.alg_vm3,
+            lane_vars: 12,
+            lane_start: VM3_DOT2.0,
+            num_lanes: VM3_DOT2.1,
+            mirror_lane_start: alloc_mirror(VM3_DOT2.1 / 8),
         },
     ];
 
@@ -293,22 +307,22 @@ fn build_vm_geometry(segs: &StepSegs, slots: &ParentSlots) -> EvalVmGeometry {
         },
     ];
 
-    // External `Xor7` (`640` in `alg_vm3` -> `80` mirrors).
+    // External `Xor7` (`1,280` in `alg_vm3` -> `160` mirrors).
     let ext_xor7 = vec![VmLaneBank {
         seg: segs.alg_vm3,
         lane_vars: 12,
-        lane_start: 640,
-        num_lanes: 640,
-        mirror_lane_start: alloc_mirror(80),
+        lane_start: VM3_XOR7.0,
+        num_lanes: VM3_XOR7.1,
+        mirror_lane_start: alloc_mirror(VM3_XOR7.1 / 8),
     }];
 
-    // External `Fma2` (`2,048` in `alg_vm3` -> `512` mirrors).
+    // External `Fma2` (`1,536` in `alg_vm3` -> `384` mirrors).
     let ext_fma2 = vec![VmLaneBank {
         seg: segs.alg_vm3,
         lane_vars: 12,
-        lane_start: 1280,
-        num_lanes: 2048,
-        mirror_lane_start: alloc_mirror(512),
+        lane_start: VM3_FMA2.0,
+        num_lanes: VM3_FMA2.1,
+        mirror_lane_start: alloc_mirror(VM3_FMA2.1 / 4),
     }];
 
     // Local banks in the remaining `alg_main` lanes (`mirror_cur .. 8,192`).
@@ -3533,7 +3547,10 @@ mod tests {
             arena_seg: segs.alg_main,
             arena_lane_vars: 13,
             const_slots: (0..512u16).collect(),
-            mul2_banks: vec![VmLaneBank { seg: segs.alg_main, lane_vars: 13, lane_start: 0, num_lanes: 8000, mirror_lane_start: 0 }],
+            mul2_banks: vec![
+                VmLaneBank { seg: segs.alg_main, lane_vars: 13, lane_start: 0, num_lanes: 8000, mirror_lane_start: 0 },
+                VmLaneBank { seg: segs.alg_vm1, lane_vars: 13, lane_start: 0, num_lanes: 8192, mirror_lane_start: 0 },
+            ],
             dot2_banks: vec![VmLaneBank { seg: segs.alg_main, lane_vars: 13, lane_start: 0, num_lanes: 8000, mirror_lane_start: 0 }],
             dot2_pair_banks: vec![VmLaneBank { seg: segs.alg_main, lane_vars: 13, lane_start: 0, num_lanes: 4000, mirror_lane_start: 0 }],
             eq2_banks: vec![VmLaneBank { seg: segs.alg_main, lane_vars: 13, lane_start: 0, num_lanes: 4000, mirror_lane_start: 0 }],
@@ -3544,7 +3561,7 @@ mod tests {
             nz_bit_slot: slots.nz_bit_slot as u32,
         };
         let prog = compile_parent_verifier_vm(&layout, &segs, &batch_sys, &slots, &spec, huge_geom);
-        let mul2_l = prog.mul2_ops[0].len().div_ceil(2);
+        let mul2_l = prog.mul2_ops.iter().map(Vec::len).sum::<usize>().div_ceil(2);
         let dot2_l = prog.dot2_ops[0].len();
         let dot2p_l = prog.dot2_pair_ops[0].len();
         let eq2_l = prog.eq2_ops[0].len();
@@ -3553,7 +3570,7 @@ mod tests {
         let q_vm = mul2_l * 4 + dot2_l * 4 + dot2p_l * 4 + eq2_l * 5 + xor7_l * 7 + fma2_l * 6 + prog.assert_addrs.len();
         println!(
             "EXACT VM DEMAND: mul2={} ops ({} L), dot2={} L, dot2p={} L, eq2={} L, xor7={} L, fma2={} ops ({} L) | tot_L={} | consts={} asserts={} q_vm={} q_total_est={}",
-            prog.mul2_ops[0].len(), mul2_l, dot2_l, dot2p_l, eq2_l, xor7_l, prog.fma2_ops[0].len(), fma2_l,
+            prog.mul2_ops.iter().map(Vec::len).sum::<usize>(), mul2_l, dot2_l, dot2p_l, eq2_l, xor7_l, prog.fma2_ops[0].len(), fma2_l,
             mul2_l + dot2_l + dot2p_l + eq2_l + xor7_l + fma2_l,
             prog.const_pool.len(), prog.assert_addrs.len(), q_vm,
             STEP_BSHOUT_DYN_END + 7 * KECCAK_GKR_LAYERS + q_vm
