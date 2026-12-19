@@ -6,7 +6,7 @@ import Dsig.Verifier.ArxCConst
 `Dsig.Verifier.ArxC.receive` at the model instance of `Dsig.Verifier.ArxCSound` over `E`, for
 statement words the compiled `ArxC.wordsOk` accepts:
 
-* `cfg_wf`: the configuration the words give (`ArxCPosRun.cfgOf`) meets `ArxCPos.Cfg.WF`, the
+* `cfg_wf`: the configuration the words give (`ArxCPosRun.cfgOf`) meets `(ArxCPos.Cfg CF).WF`, the
   facts `ArxCPos.posRed_sound` rests on.
 * `cstOk`: the compiled constant is `f(0)` (`ArxCConst.cstSum_eq`), as `ArxCPosRun.CstOk`.
 -/
@@ -16,7 +16,11 @@ namespace Dsig.Verifier.ArxCPosModel
 open Dsig.Piop Dsig.Piop.Twist CommRingOps LawfulCommRing
 open Dsig.Verifier.ArxCSound Dsig.Verifier.ArxCRun Dsig.Verifier.ArxCModel Dsig.Verifier.ArxCSlots
   Dsig.Verifier.ArxCSlotsRun Dsig.Verifier.ArxCPosRun
-open Dsig.Compiler.ArxSkipSound (E)
+variable {CF : Dsig.BinField.ChallengeField}
+-- `E`: the challenge field's elements.
+set_option hygiene false in
+local notation "E" => Dsig.BinField.ChallengeField.E CF
+variable {pins : Dsig.Compiler.ArxPinned.Pinned CF}
 open Dsig.Verifier.ArxCLag (getD_cur getD_old lagList lagList_length lagList_bw)
 open Dsig.BinField (npow)
 
@@ -73,8 +77,8 @@ the decoded program is well formed, `w 2^hv = 64`, the constraints fit `2^kv` (`
 `max 1 ⌈log₂ (A + Q)⌉`), every part has at least the constraint-pair variables and at most `V`,
 sub-slot B is no larger than A (`splitOk`), and every slot bit sits below `2^sa + nB`
 (`committed` permutes the slot words, `splitOk` sizes the sub-slots). -/
-theorem cfg_wf (w : UInt64 → UInt64) (hok : ArxC.wordsOk (Wd w) = true) (A B : Nat → Nat → Bool) :
-    (cfgOf w A B).WF := by
+theorem cfg_wf (pins : Dsig.Compiler.ArxPinned.Pinned CF) (w : UInt64 → UInt64) (hok : ArxC.wordsOk (Wd w) = true) (A B : Nat → Nat → Bool) :
+    (cfgOf pins w A B).WF := by
   obtain ⟨hn, hN, hQ, _, hw, _, _, _⟩ := wfacts w hok
   obtain ⟨hW, hwf, _, _, hout⟩ := wordsOk_sound w hok
   have hWp := wdOf_pos w hok
@@ -102,7 +106,7 @@ theorem cfg_wf (w : UInt64 → UInt64) (hok : ArxC.wordsOk (Wd w) = true) (A B :
   have hkv1 : (ArxC.kvOf (Wd w) - 1).toNat = (ArxC.kvOf (Wd w)).toNat - 1 :=
     UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.2 (by simp; omega))
   have hhv : (ArxC.hvOf (Wd w)).toNat ≤ 1 := by unfold ArxC.hvOf; split <;> simp
-  refine ⟨hwf, cfg_hw w hok A B, ?hK, ?hkv, ?hsb, cfg_hvV w hok A B, ?hpos⟩
+  refine ⟨hwf, cfg_hw pins w hok A B, ?hK, ?hkv, ?hsb, cfg_hvV pins w hok A B, ?hpos⟩
   case hK =>
     show (decode w).adviceWords + (decode w).outputs.length ≤ 2 ^ ((ArxC.kvOf (Wd w) - 1).toNat + 1)
     rw [hkv1, Nat.sub_add_cancel hkvN.1]
@@ -140,7 +144,7 @@ theorem cfg_wf (w : UInt64 → UInt64) (hok : ArxC.wordsOk (Wd w) = true) (A B :
       omega
   case hpos =>
     intro k b hk hb
-    show posN w k b < 2 ^ (ArxC.saOf (Wd w)).toNat + ArxCPos.nB (cfgOf w A B)
+    show posN w k b < 2 ^ (ArxC.saOf (Wd w)).toNat + ArxCPos.nB (cfgOf pins w A B)
     change k < (ArxC.nIn (Wd w)).toNat + (decode w).adviceWords + (decode w).outputs.length at hk
     change b < wdOf w at hb
     have hK : ((ArxC.nIn (Wd w) + ArxC.nAdv (Wd w) + ArxC.nOut (Wd w))).toNat =
@@ -198,7 +202,7 @@ theorem cfg_wf (w : UInt64 → UInt64) (hok : ArxC.wordsOk (Wd w) = true) (A B :
     have hge := clog2_ge bits (by omega)
     split at hsplit
     · simp only [Bool.and_eq_true, beq_iff_eq] at hsplit
-      have hnb : ArxCPos.nB (cfgOf w A B) = 0 := by
+      have hnb : ArxCPos.nB (cfgOf pins w A B) = 0 := by
         simp [ArxCPos.nB, cfgOf, ArxC.split, hsplit.2]
       rw [hnb, hsplit.1]
       omega
@@ -210,7 +214,7 @@ theorem cfg_wf (w : UInt64 → UInt64) (hok : ArxC.wordsOk (Wd w) = true) (A B :
       have hsp : ArxC.split (Wd w) = true := by
         unfold ArxC.split; rw [hsplit.2]; simp only [bne_iff_ne, ne_eq]
         intro h; have := congrArg UInt64.toNat h; simp at this; omega
-      have hnb : ArxCPos.nB (cfgOf w A B) = 2 ^ (ArxC.sbOf (Wd w)).toNat := by
+      have hnb : ArxCPos.nB (cfgOf pins w A B) = 2 ^ (ArxC.sbOf (Wd w)).toNat := by
         simp [ArxCPos.nB, cfgOf, hsp]
       have hf1 : (ArxC.clog2 bits - 1).toNat = (ArxC.clog2 bits).toNat - 1 :=
         UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.2 (by simp; omega))
@@ -227,7 +231,7 @@ theorem cfg_wf (w : UInt64 → UInt64) (hok : ArxC.wordsOk (Wd w) = true) (A B :
 end wf
 
 /-- **`cstOk`**: the compiled constant of an accepted statement is `f(0)`. -/
-theorem cstOk (w : UInt64 → UInt64) (hok : ArxC.wordsOk (Wd w) = true) : CstOk w :=
+theorem cstOk (w : UInt64 → UInt64) (hok : ArxC.wordsOk (Wd w) = true) : CstOk CF w :=
   Dsig.Verifier.ArxCConst.cstOk_of w hok
 
 /-! ## The positions phase of the compiled receiver, piece by piece -/
@@ -372,17 +376,17 @@ theorem side_entry (hok : ArxC.wordsOk (Wd env.w) = true) (s : List E) (bw eb he
 
 /-- The bit weights `sideTabs` sums, over a list holding the Lagrange bit weights at `λ` from
 `bw`, are `ArxCPos.baseAt` at the half point the list holds at `eb`. -/
-theorem baseV_at (hok : ArxC.wordsOk (Wd env.w) = true) (hs : env.skipPt = Dsig.Compiler.ArxSkip.skipPoint)
+theorem baseV_at (hok : ArxC.wordsOk (Wd env.w) = true) (hs : env.skipPt = (Dsig.Compiler.ArxSkipSound.skipPt CF))
     (s : List E) (bw eb he : Nat) (lam : E)
     (hbw : ∀ j, j < 128 → s.getD (bw + j) zero = bwOf env lam j) (jj b : Nat) (hjj : jj < 2) (hb : b < wdOf env.w) :
-    baseV env s bw eb he (jj * wdOf env.w + b) = ArxCPos.baseAt (cfgOf env.w A B) lam (vec s eb he) jj b := by
+    baseV env s bw eb he (jj * wdOf env.w + b) = ArxCPos.baseAt (cfgOf pins env.w A B) lam (vec s eb he) jj b := by
   have hW := wdOf_pos env.w hok
-  have hw := cfg_hw env.w hok A B
+  have hw := cfg_hw pins env.w hok A B
   obtain ⟨-, -, h3, h4⟩ := divmod2W (W := wdOf env.w) (by omega) 0 jj b hjj hb
   unfold baseV ArxCPos.baseAt
   refine sumTo_congr _ fun h hh => ?_
   have hhw : h * wdOf env.w + b < 64 := by
-    have : (cfgOf env.w A B).w * 2 ^ (cfgOf env.w A B).hv = 64 := hw
+    have : (cfgOf pins env.w A B).w * 2 ^ (cfgOf pins env.w A B).hv = 64 := hw
     change wdOf env.w * 2 ^ HV env = 64 at this
     have := Nat.mul_le_mul_left (wdOf env.w) (show h + 1 ≤ 2 ^ HV env by omega)
     rw [Nat.mul_add_one] at this; rw [Nat.mul_comm h]; omega
@@ -392,7 +396,7 @@ theorem baseV_at (hok : ArxC.wordsOk (Wd env.w) = true) (hs : env.skipPt = Dsig.
     rw [h3, h4]; omega
   rw [hidx, hbw _ (by omega), Dsig.Verifier.ArxCLag.bwOf_eq env hs _ _ (by omega)]
   unfold ArxCPos.baseH
-  have hi : 64 * jj + h * wdOf env.w + b = b + (cfgOf env.w A B).w * h + 64 * jj := by
+  have hi : 64 * jj + h * wdOf env.w + b = b + (cfgOf pins env.w A B).w * h + 64 * jj := by
     show _ = b + wdOf env.w * h + 64 * jj
     rw [Nat.mul_comm h]; omega
   rw [hi]
@@ -409,34 +413,37 @@ abbrev PP (w : UInt64 → UInt64) : Nat := (ArxC.saOf (Wd w)).toNat + (ArxC.hvOf
 /-- The positions point: the challenges after the outer phase's and `γ`. -/
 noncomputable def rhoL : List E := (List.range (PP env.w)).map fun j => chAt env (nOuter env.w + 1 + j)
 
+variable (pins) in
 /-- The values: the message after the positions rounds. -/
-noncomputable def valsL : List E := (List.range (ArxCPos.per (cfgOf env.w A B) * nM env.w)).map fun i =>
+noncomputable def valsL : List E := (List.range (ArxCPos.per (cfgOf pins env.w A B) * nM env.w)).map fun i =>
   (env.P (env.ch.take (nOuter env.w + 1 + PP env.w)) (1 + nV env.w + nM env.w + PP env.w)).getD i zero
 
+variable (pins) in
 /-- What the outer phase leaves, on the challenges of `env`. -/
-noncomputable def foL : Dsig.Compiler.ArxSkipSound.FinOut :=
-  outOf env (nV env.w) (nM env.w) (ArxCPos.tabC (cfgOf env.w A B)) (env.ch.take (nOuter env.w))
+noncomputable def foL : (Dsig.Compiler.ArxSkipSound.FinOut CF) :=
+  outOf env (nV env.w) (nM env.w) (ArxCPos.tabC (cfgOf pins env.w A B)) (env.ch.take (nOuter env.w))
 
 /-- `γ`. -/
 noncomputable def gamL : E := chAt env (nOuter env.w)
 
+variable (pins) in
 /-- The value the positions check asserts zero, in the specification's terms. -/
 noncomputable def posValS : E :=
   add (cl env 2 (nOuter env.w + 1) (1 + nV env.w + nM env.w)
-      (ArxCPos.tgtC (cfgOf env.w A B) (foL env A B) (gamL env)) (PP env.w))
-    (sumTo (fun m => add (mul ((valsL env A B).getD (ArxCPos.per (cfgOf env.w A B) * m) zero)
-        (mul (ArxCPos.wAS (cfgOf env.w A B) (foL env A B).c.lam (gamL env) ((foL env A B).r.take (cfgOf env.w A B).kv1)
+      (ArxCPos.tgtC (cfgOf pins env.w A B) (foL pins env A B) (gamL env)) (PP env.w))
+    (sumTo (fun m => add (mul ((valsL pins env A B).getD (ArxCPos.per (cfgOf pins env.w A B) * m) zero)
+        (mul (ArxCPos.wAS (cfgOf pins env.w A B) (foL pins env A B).c.lam (gamL env) ((foL pins env A B).r.take (cfgOf pins env.w A B).kv1)
           (rhoL env)) (npow (ArxCPos.g3 (gamL env)) m)))
-      (if (cfgOf env.w A B).sp then mul ((valsL env A B).getD (ArxCPos.per (cfgOf env.w A B) * m + 1) zero)
-        (mul (mul (mul (ArxCPos.zS (cfgOf env.w A B) (rhoL env)) (ArxCPos.zS (cfgOf env.w A B) (rhoL env)))
-          (ArxCPos.wBS (cfgOf env.w A B) (foL env A B).c.lam (gamL env) ((foL env A B).r.take (cfgOf env.w A B).kv1)
+      (if (cfgOf pins env.w A B).sp then mul ((valsL pins env A B).getD (ArxCPos.per (cfgOf pins env.w A B) * m + 1) zero)
+        (mul (mul (mul (ArxCPos.zS (cfgOf pins env.w A B) (rhoL env)) (ArxCPos.zS (cfgOf pins env.w A B) (rhoL env)))
+          (ArxCPos.wBS (cfgOf pins env.w A B) (foL pins env A B).c.lam (gamL env) ((foL pins env A B).r.take (cfgOf pins env.w A B).kv1)
             (rhoL env))) (npow (ArxCPos.g3 (gamL env)) m)) else zero)) (nM env.w))
 
 
 theorem foL_facts (hlen : nOuter env.w ≤ env.ch.length) :
-    (foL env A B).r = ptsL env (nV env.w) (min (nV env.w) 8) ∧
-    (foL env A B).c.lam = chAt env (nV env.w - min (nV env.w) 8 + 1) ∧
-    (foL env A B).c.t = ArxCPos.tabC (cfgOf env.w A B) ∧
+    (foL pins env A B).r = ptsL env (nV env.w) (min (nV env.w) 8) ∧
+    (foL pins env A B).c.lam = chAt env (nV env.w - min (nV env.w) 8 + 1) ∧
+    (foL pins env A B).c.t = ArxCPos.tabC (cfgOf pins env.w A B) ∧
     (∀ m i, m < nM env.w → i < 3 →
       (stratOf env (nV env.w) (nM env.w) (env.ch.take (nOuter env.w)) 3).getD (3 * m + i) zero =
         finAt env (nV env.w) (min (nV env.w) 8) m i) := by

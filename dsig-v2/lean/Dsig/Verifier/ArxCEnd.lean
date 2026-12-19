@@ -325,8 +325,12 @@ end pair
 
 open Dsig.Verifier.ArxCModel Dsig.Verifier.ArxCSlots Dsig.Verifier.ArxCSlotsRun Dsig.Verifier.ArxCPosRun
   Dsig.Verifier.ArxCPosModel Dsig.Verifier.ArxCSlotRel
-open Dsig.Compiler.ArxSkipSound (E)
-open Dsig.Compiler.ArxSkip (skipPoint)
+variable {CF : Dsig.BinField.ChallengeField}
+-- `E`: the challenge field's elements.
+set_option hygiene false in
+local notation "E" => Dsig.BinField.ChallengeField.E CF
+variable {pins : Dsig.Compiler.ArxPinned.Pinned CF}
+open Dsig.Compiler.ArxSkipSound (skipPt)
 open Dsig.Compiler
 
 theorem filter_len_mono {α : Type} (p q : α → Bool) :
@@ -341,41 +345,74 @@ theorem filter_len_mono {α : Type} (p q : α → Bool) :
       · simp only [List.length_cons]; omega
       · exact ih
 
-/-- **Soundness of `ax_receive`, with Rust's operations trusted in the named sense `OpsSound`.**
-`ArxCSlotRel.receive_sound_slots_tab`'s count, with acceptance "Rust's evaluation did not fail
-and the claims Rust hands on (its scratch list's values) are true": for every family of
-evaluations, one per challenge tuple, each satisfying `OpsSound` against the model at the
-receiver's constant tables with those challenges, the tuples on which the evaluation did not
-fail and `retOk` holds of Rust's list are at most the bound, when a committed slot breaks the
-program's relation.
+open Dsig.BinField (ChallengeField) in
+open Dsig.Compiler.ArxPinned (Pinned) in
+/-- **Soundness of `ax_receive` over a challenge field, with Rust's operations trusted in the named
+sense `OpsSound`.** `ArxCSlotRel.receive_sound_slots_tab`'s count, with acceptance "Rust's
+evaluation did not fail and the claims Rust hands on (its scratch list's values) are true": for
+every family of evaluations, one per challenge tuple, each satisfying `OpsSound` against the model
+over `E = CF.E` at the receiver's constant tables (the nodes `nodeTab CF`, the skip points
+`skipPt CF`, the field's pinned coordinates `pinTab pins`) with those challenges, the tuples on
+which the evaluation did not fail and `retOk` holds of Rust's list are at most the bound, when a
+committed slot breaks the program's relation. The theorem is about `ArxC.receive`, the definition
+the native receiver runs, through `OpsSound`.
 
-Hypotheses and who discharges them: `hok` (the compiled `wordsOk` the Rust caller runs); `hmul`
-(`IntMulC.receive`'s claim, for every instance); `hS` (the challenge set); `hbad` (the false
-statement); `hrun` (`OpsSound`, the Rust arena). -/
-theorem receive_sound_ops (w : UInt64 → UInt64) (P : List E → Nat → List E) (R : List E)
+Hypotheses and who discharges them: `hc` (the field's pinned count is the `8` the compiled
+receiver pins, `ArxC.outer`'s `d = min V 8`: `rfl` at `GF(2^320)`, `pinned320`; no record at
+`GF(2^192)` satisfies it, since seven coordinates are all `GF(2^192)` holds independent); `hok`
+(the compiled `wordsOk` the Rust caller runs); `hmul` (`IntMulC.receive`'s claim, for every
+instance); `hS` (the challenge set); `hbad` (the false statement); `hrun` (`OpsSound`, the Rust
+arena). -/
+theorem receive_sound_field (CF : ChallengeField) (pins : Pinned CF) (hc : pins.count = 8)
+    (w : UInt64 → UInt64) (P : List E → Nat → List E) (R : List E)
     (A B : Nat → Nat → Bool) (hok : ArxC.wordsOk (Wd w) = true)
     (hmul : ∀ m, m < nM w → ∀ i, i < 2 ^ (ArxC.lpOf (Wd w) (UInt64.ofNat m)).toNat →
-      MulAdviceOk (decode w) (slotWords w (ArxCPos.slotOf (cfgOf w A B) (A m) (B m) i)).1
-        (slotWords w (ArxCPos.slotOf (cfgOf w A B) (A m) (B m) i)).2.1)
+      MulAdviceOk (decode w) (slotWords w (ArxCPos.slotOf (cfgOf pins w A B) (A m) (B m) i)).1
+        (slotWords w (ArxCPos.slotOf (cfgOf pins w A B) (A m) (B m) i)).2.1)
     (S : List E) (hS : S.Nodup)
     (hbad : ∃ m, m < nM w ∧ ∃ i, i < 2 ^ (ArxC.lpOf (Wd w) (UInt64.ofNat m)).toNat ∧
-      ¬ Arx.Rel (decode w) (slotWords w (ArxCPos.slotOf (cfgOf w A B) (A m) (B m) i)).1
-          (slotWords w (ArxCPos.slotOf (cfgOf w A B) (A m) (B m) i)).2.1
-          (slotWords w (ArxCPos.slotOf (cfgOf w A B) (A m) (B m) i)).2.2)
+      ¬ Arx.Rel (decode w) (slotWords w (ArxCPos.slotOf (cfgOf pins w A B) (A m) (B m) i)).1
+          (slotWords w (ArxCPos.slotOf (cfgOf pins w A B) (A m) (B m) i)).2.1
+          (slotWords w (ArxCPos.slotOf (cfgOf pins w A B) (A m) (B m) i)).2.2)
     (cx : List E → UInt64) (Ar : List E → Arena E)
-    (hrun : ∀ rs, OpsSound (cx rs) (⟨nodeTab, skipPoint, pinTab, w, P, rs ++ R⟩ : Env E) (Ar rs)) :
-    ((tuples S (nOuter w + (1 + ((cfgOf w A B).sa + (cfgOf w A B).hv)))).filter (fun rs =>
-        (Ar rs).ok && retOk w A B ((Ar rs).scr.map (Ar rs).val))).length * S.length
+    (hrun : ∀ rs, OpsSound (cx rs) (⟨nodeTab CF, skipPt CF, pinTab pins, w, P, rs ++ R⟩ : Env E) (Ar rs)) :
+    ((tuples S (nOuter w + (1 + ((cfgOf pins w A B).sa + (cfgOf pins w A B).hv)))).filter (fun rs =>
+        (Ar rs).ok && retOk pins w A B ((Ar rs).scr.map (Ar rs).val))).length * S.length
       ≤ (((nV w - min 8 (nV w)) + (nM w - 1) + 255 + 3 * nV w) +
-          ((3 * nM w - 1) + 2 * ((cfgOf w A B).sa + (cfgOf w A B).hv)))
-        * S.length ^ (nOuter w + (1 + ((cfgOf w A B).sa + (cfgOf w A B).hv))) := by
+          ((3 * nM w - 1) + 2 * ((cfgOf pins w A B).sa + (cfgOf pins w A B).hv)))
+        * S.length ^ (nOuter w + (1 + ((cfgOf pins w A B).sa + (cfgOf pins w A B).hv))) := by
   refine Nat.le_trans (Nat.mul_le_mul_right _ (filter_len_mono _ _ _ fun rs _ hr => ?_))
-    (receive_sound_slots_tab w P R A B hok hmul S hS hbad)
+    (receive_sound_slots_tab w P R A B hc hok hmul S hS hbad)
   simp only [Bool.and_eq_true] at hr ⊢
   obtain ⟨hA, hv⟩ := hr
   obtain ⟨hacc, hs⟩ := accepts (cx rs) _ (Ar rs) (hrun rs) hA
   exact ⟨hacc, hs ▸ hv⟩
 
-#assert_std_axioms inv_append sndHom run_model pair_word accepts filter_len_mono receive_sound_ops
+open Dsig.BinField (bin320) in
+open Dsig.Compiler.ArxPinned (pinned320) in
+/-- **`receive_sound_field` at `GF(2^320)`**: the field `bin320` (`E = BinExt320`), its pinned
+coordinates `pinned320` (`ArxSkip.pinPoint`; `skipPt bin320` is `ArxSkip.skipPoint`,
+`ArxSkipSound.skipPt_bin320`), `hc` by `rfl`. Hypotheses as `receive_sound_field`'s. -/
+theorem receive_sound_ops (w : UInt64 → UInt64) (P : List Dsig.BinField.BinExt320 → Nat → List Dsig.BinField.BinExt320)
+    (R : List Dsig.BinField.BinExt320)
+    (A B : Nat → Nat → Bool) (hok : ArxC.wordsOk (Wd w) = true)
+    (hmul : ∀ m, m < nM w → ∀ i, i < 2 ^ (ArxC.lpOf (Wd w) (UInt64.ofNat m)).toNat →
+      MulAdviceOk (decode w) (slotWords w (ArxCPos.slotOf (cfgOf pinned320 w A B) (A m) (B m) i)).1
+        (slotWords w (ArxCPos.slotOf (cfgOf pinned320 w A B) (A m) (B m) i)).2.1)
+    (S : List Dsig.BinField.BinExt320) (hS : S.Nodup)
+    (hbad : ∃ m, m < nM w ∧ ∃ i, i < 2 ^ (ArxC.lpOf (Wd w) (UInt64.ofNat m)).toNat ∧
+      ¬ Arx.Rel (decode w) (slotWords w (ArxCPos.slotOf (cfgOf pinned320 w A B) (A m) (B m) i)).1
+          (slotWords w (ArxCPos.slotOf (cfgOf pinned320 w A B) (A m) (B m) i)).2.1
+          (slotWords w (ArxCPos.slotOf (cfgOf pinned320 w A B) (A m) (B m) i)).2.2)
+    (cx : List Dsig.BinField.BinExt320 → UInt64) (Ar : List Dsig.BinField.BinExt320 → Arena Dsig.BinField.BinExt320)
+    (hrun : ∀ rs, OpsSound (cx rs) (⟨nodeTab bin320, skipPt bin320, pinTab pinned320, w, P, rs ++ R⟩ : Env Dsig.BinField.BinExt320) (Ar rs)) :
+    ((tuples S (nOuter w + (1 + ((cfgOf pinned320 w A B).sa + (cfgOf pinned320 w A B).hv)))).filter (fun rs =>
+        (Ar rs).ok && retOk pinned320 w A B ((Ar rs).scr.map (Ar rs).val))).length * S.length
+      ≤ (((nV w - min 8 (nV w)) + (nM w - 1) + 255 + 3 * nV w) +
+          ((3 * nM w - 1) + 2 * ((cfgOf pinned320 w A B).sa + (cfgOf pinned320 w A B).hv)))
+        * S.length ^ (nOuter w + (1 + ((cfgOf pinned320 w A B).sa + (cfgOf pinned320 w A B).hv))) :=
+  receive_sound_field bin320 pinned320 rfl w P R A B hok hmul S hS hbad cx Ar hrun
+
+#assert_std_axioms inv_append sndHom run_model pair_word accepts filter_len_mono receive_sound_field receive_sound_ops
 
 end Dsig.Verifier.ArxCEnd

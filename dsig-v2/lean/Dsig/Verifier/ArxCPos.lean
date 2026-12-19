@@ -29,7 +29,7 @@ instance coordinates (`tA`, `tB`) with the weight tables (`wAt`, `wBt`).
 ## The reduction
 
 `posRed c`, for a configuration `c` (program, slot positions, the parts' row variables, the
-sub-slots' variables, the committed tables), from the outer phase's `FinOut`:
+sub-slots' variables, the committed tables), from the outer phase's `(FinOut CF)`:
 
 1. `gamRed`: one challenge `γ`; the `3M` claims `fa_m = A~`, `fb_m = B~`, `fc_m = C~` become
    one, `Σ_k γ^k (sent_k - true_k) = 0` (`ArxSkipSound.vpowRed`, `3M - 1` flips).
@@ -53,7 +53,11 @@ namespace Dsig.Verifier.ArxCPos
 
 open Dsig.Piop Dsig.Piop.Twist CommRingOps LawfulCommRing
 open Dsig.Compiler
-open Dsig.Compiler.ArxSkipSound (E Rows FinOut Ctx finOut rv rowAt dotW lagW aLam bLam cLam vpowRed vpowIn
+variable {CF : Dsig.BinField.ChallengeField}
+-- `E`: the challenge field's elements.
+set_option hygiene false in
+local notation "E" => Dsig.BinField.ChallengeField.E CF
+open Dsig.Compiler.ArxSkipSound (Rows FinOut Ctx finOut rv rowAt dotW lagW aLam bLam cLam vpowRed vpowIn
   vpowOut vpowRed_sound sound_mono add_self sub_eq_add rowOk regOk skipZerocheck skipZerocheck_sound
   skipZerocheck_N skipZerocheck_degSum evalTerms_range evalMle_range)
 open Dsig.Spine.IntMulSound (Red Strat scRed scIn scOut scRed_sound)
@@ -306,7 +310,9 @@ the zerocheck's row variables `V` and the parts' `vs`, the constraint-pair varia
 half variable `hv`, sub-slot A's variables `sa`, sub-slot B's `sbv` (when the slot is split,
 `sp`), and the committed tables: bit `i` of part `m`'s sub-slot A table is `A m i`, of its
 sub-slot B table `B m i`. -/
-structure Cfg where
+structure Cfg (CF : Dsig.BinField.ChallengeField) where
+  /-- The challenge field's pinned skip coordinates. -/
+  pins : Dsig.Compiler.ArxPinned.Pinned CF
   w : Nat
   p : Arx.Prog w
   pos : Nat → Nat → Nat
@@ -322,7 +328,7 @@ structure Cfg where
 
 section cube
 
-variable (c : Cfg)
+variable (c : (Cfg CF))
 
 /-- The values per part: sub-slot A's, then B's when the slot is split. -/
 def per : Nat := if c.sp then 2 else 1
@@ -562,10 +568,10 @@ end cube
 
 /-! ## The reduction -/
 
-/-- What the positions phase leaves: the outer phase's `FinOut`, `γ`, the positions point `ρ`
+/-- What the positions phase leaves: the outer phase's `(FinOut CF)`, `γ`, the positions point `ρ`
 and the values `vA_m`, `vB_m`. -/
-structure PosOut where
-  o : FinOut
+structure PosOut (CF : Dsig.BinField.ChallengeField) where
+  o : (FinOut CF)
   γ : E
   rho : List E
   vA : Nat → E
@@ -573,52 +579,52 @@ structure PosOut where
 
 section red
 
-variable (c : Cfg)
+variable (c : (Cfg CF))
 
 /-- `cst = Σ_h f_h(0)`, the constant of every part's finals (`cstSum`). -/
 def cstC (lam γ : E) (s : List E) : E :=
   sumTo (fun h => fOf c.p c.pos (baseH c.w lam h) γ s (fun _ => false)) (2 ^ c.hv)
 
 /-- Sent value `k = 3m + i` of the finals: `fa_m`, `fb_m`, `fc_m`. -/
-def sentAt (o : FinOut) (k : Nat) : E :=
+def sentAt (o : (FinOut CF)) (k : Nat) : E :=
   if k % 3 = 0 then o.fa (k / 3) else if k % 3 = 1 then o.fb (k / 3) else o.fc (k / 3)
 
 /-- Its true value: the part's rows' extension at `(λ, r[..v_m])`. -/
-def trueAt (o : FinOut) (k : Nat) : E :=
+def trueAt (o : (FinOut CF)) (k : Nat) : E :=
   if k % 3 = 0 then mle (aLam o.c (k / 3)) (o.r.take (rv c.vs (k / 3)))
   else if k % 3 = 1 then mle (bLam o.c (k / 3)) (o.r.take (rv c.vs (k / 3)))
   else mle (cLam o.c (k / 3)) (o.r.take (rv c.vs (k / 3)))
 
 /-- The claims carried along: the rows are the committed tables' `tabC`, `r` has `V` entries,
 `ρ` its `V - d`. -/
-noncomputable def okC (o : FinOut) : Bool :=
-  @decide (o.c.t = tabC c) (Classical.propDecidable _) && decide (o.r.length = c.V) && rowOk c.V o.c
+noncomputable def okC (o : (FinOut CF)) : Bool :=
+  @decide (o.c.t = tabC c) (Classical.propDecidable _) && decide (o.r.length = c.V) && rowOk c.pins c.V o.c
 
 /-- What `γ` batches: `sent_k - true_k`. -/
-def csC (o : FinOut) (_ k : Nat) : E := sub (sentAt o k) (trueAt c o k)
+def csC (o : (FinOut CF)) (_ k : Nat) : E := sub (sentAt o k) (trueAt c o k)
 
 /-- **1. `γ`.** -/
-noncomputable def gamRed : Red E FinOut (FinOut × E) := vpowRed 1 (3 * c.vs.length) (csC c) (okC c)
+noncomputable def gamRed : Red E (FinOut CF) (FinOut CF × E) := vpowRed 1 (3 * c.vs.length) (csC c) (okC c)
 
 /-- The receiver's target, `Σ_m γ^(3m) cst + Σ_m (fa_m + fb_m γ + fc_m γ²) γ^(3m)`. -/
-def tgtC (o : FinOut) (γ : E) : E :=
+def tgtC (o : (FinOut CF)) (γ : E) : E :=
   add (sumTo (fun m => mul (npow (g3 γ) m) (cstC c o.c.lam γ (o.r.take c.kv1))) c.vs.length)
     (sumTo (fun m => mul (add (add (o.fa m) (mul (o.fb m) γ)) (mul (o.fc m) (mul γ γ))) (npow (g3 γ) m)) c.vs.length)
 
 /-- The positions summand of a claim. -/
-def termsC (a : FinOut × E) : List (Term E) :=
+def termsC (a : (FinOut CF) × E) : List (Term E) :=
   posTerms c c.vs.length a.2 (fun m => instPt c a.1.r m) (WfC c a.1.c.lam a.2 (a.1.r.take c.kv1))
 
 /-- **2. The target**, no challenge. -/
-noncomputable def tgtRed : Red E (FinOut × E) ((FinOut × E) × E) :=
+noncomputable def tgtRed : Red E (FinOut CF × E) ((FinOut CF × E) × E) :=
   Red.step 0 (fun a _ => some (a, tgtC c a.1 a.2)) (vpowOut 1 (3 * c.vs.length) (csC c) (okC c))
 
 /-- **3. The positions sum-check**, degree two (messages of step `4`). -/
-noncomputable def posSc : Red E ((FinOut × E) × E) ((FinOut × E) × List E × E) :=
+noncomputable def posSc : Red E ((FinOut CF × E) × E) ((FinOut CF × E) × List E × E) :=
   scRed 4 (c.sa + c.hv) (fun _ => 2) (termsC c) (fun a => okC c a.1)
 
 /-- The last check against the values (message of step `5`). -/
-def vCheck (a : (FinOut × E) × List E × E) (msg : List E) : Option PosOut :=
+def vCheck (a : (FinOut CF × E) × List E × E) (msg : List E) : Option (PosOut CF) :=
   if msg.length = per c * c.vs.length ∧
       add a.2.2 (sumTo (fun m => add (mul (msg.getD (per c * m) zero)
           (mul (wAS c a.1.1.c.lam a.1.2 (a.1.1.r.take c.kv1) a.2.1) (npow (g3 a.1.2) m)))
@@ -628,20 +634,20 @@ def vCheck (a : (FinOut × E) × List E × E) (msg : List E) : Option PosOut :=
   else none
 
 /-- **4. The values.** -/
-noncomputable def valRed : Red E ((FinOut × E) × List E × E) PosOut :=
+noncomputable def valRed : Red E ((FinOut CF × E) × List E × E) (PosOut CF) :=
   Red.step 5 (vCheck c) (scOut (c.sa + c.hv) (termsC c) (fun a => okC c a.1))
 
 /-- **The positions phase.** -/
-noncomputable def posRed : Red E FinOut PosOut :=
+noncomputable def posRed : Red E (FinOut CF) (PosOut CF) :=
   (gamRed c).comp ((tgtRed c).comp ((posSc c).comp (valRed c)))
 
 /-- Its input claim: the outer phase's (`finOut`) for the rows of the committed tables. -/
-noncomputable def posIn (o : FinOut) : Bool :=
-  finOut c.V c.vs o && @decide (o.c.t = tabC c) (Classical.propDecidable _)
+noncomputable def posIn (o : (FinOut CF)) : Bool :=
+  finOut c.pins c.V c.vs o && @decide (o.c.t = tabC c) (Classical.propDecidable _)
 
 /-- **Its output claim**: the values are the committed tables' extensions, sub-slot A's of part
 `m` at `ρ` and part `m`'s instance coordinates, sub-slot B's (split slot) at `ρ[..sbv + hv]`. -/
-noncomputable def posOut (q : PosOut) : Bool :=
+noncomputable def posOut (q : (PosOut CF)) : Bool :=
   okC c q.o && decide (q.rho.length = c.sa + c.hv) && (List.range c.vs.length).all fun m =>
     decide (q.vA m = mle (fun i => bitVal (c.A m i)) (q.rho ++ instPt c q.o.r m)) &&
       (!c.sp || decide (q.vB m = mle (fun i => bitVal (c.B m i)) (q.rho.take (c.sbv + c.hv) ++ instPt c q.o.r m)))
@@ -699,7 +705,7 @@ theorem take_take_le (r : List E) {a b : Nat} (h : a ≤ b) : (r.take b).take a 
 variable {c} in
 /-- **A part's cube sum is its finals' true values plus the constant**: for the rows of the
 committed tables, the positions summand of part `m` sums to `γ^(3m) (A~ + γ B~ + γ² C~ + cst)`. -/
-theorem cube_true (hc : c.WF) (o : FinOut) (γ : E) (ht : o.c.t = tabC c) (hr : o.r.length = c.V) :
+theorem cube_true (hc : c.WF) (o : (FinOut CF)) (γ : E) (ht : o.c.t = tabC c) (hr : o.r.length = c.V) :
     cubeSum (termsC c (o, γ)) (c.sa + c.hv) =
       sumTo (fun m => mul (npow (g3 γ) m) (add (tri γ (trueAt c o (3 * m)) (trueAt c o (3 * m + 1)) (trueAt c o (3 * m + 2)))
         (cstC c o.c.lam γ (o.r.take c.kv1)))) c.vs.length := by
@@ -736,7 +742,7 @@ theorem cube_true (hc : c.WF) (o : FinOut) (γ : E) (ht : o.c.t = tabC c) (hr : 
   rw [tri_fin c.p c.pos hc.hw c.kv1 _ o.c.lam γ _ _ hs hc.hK, take_take_le _ hkv]
 
 variable {c} in
-theorem gam_tgt (hc : c.WF) (o : FinOut) (γ : E) (ht : o.c.t = tabC c) (hr : o.r.length = c.V) :
+theorem gam_tgt (hc : c.WF) (o : (FinOut CF)) (γ : E) (ht : o.c.t = tabC c) (hr : o.r.length = c.V) :
     sumTo (fun k => mul (npow γ k) (csC c o 0 k)) (3 * c.vs.length) =
       sub (tgtC c o γ) (cubeSum (termsC c (o, γ)) (c.sa + c.hv)) := by
   rw [sum3, cube_true hc o γ ht hr]
@@ -757,7 +763,7 @@ theorem gam_tgt (hc : c.WF) (o : FinOut) (γ : E) (ht : o.c.t = tabC c) (hr : o.
   unfold tri
   field_alg
 
-theorem okC_true (o : FinOut) (h : okC c o = true) : o.c.t = tabC c ∧ o.r.length = c.V ∧ rowOk c.V o.c = true := by
+theorem okC_true (o : (FinOut CF)) (h : okC c o = true) : o.c.t = tabC c ∧ o.r.length = c.V ∧ rowOk c.pins c.V o.c = true := by
   simp only [okC, Bool.and_eq_true, decide_eq_true_eq] at h
   exact ⟨h.1.1, h.1.2, h.2⟩
 
@@ -854,7 +860,7 @@ variable {c} in
 theorem valRed_sound (hc : c.WF) :
     (valRed c).Sound (scOut (c.sa + c.hv) (termsC c) (fun a => okC c a.1)) (posOut c) :=
   Red.step_sound 5 _ _ _ fun a msg q hq hout => by
-    have key : ∀ (P : Prop) [Decidable P] (x : PosOut), (if P then some x else none) = some q → P ∧ x = q := by
+    have key : ∀ (P : Prop) [Decidable P] (x : (PosOut CF)), (if P then some x else none) = some q → P ∧ x = q := by
       intro P _ x h
       by_cases hP : P
       · rw [if_pos hP] at h; exact ⟨hP, Option.some.inj h⟩
@@ -906,19 +912,19 @@ theorem posRed_degSum : degSum (posRed c).deg 0 (posRed c).N = (3 * c.vs.length 
 /-! ## The whole receiver's reduction, counted -/
 
 /-- The outer zerocheck, then the positions phase. -/
-noncomputable def fullRed : Red E (Nat → Rows) PosOut := (skipZerocheck c.V c.vs).comp (posRed c)
+noncomputable def fullRed : Red E (Nat → Rows) (PosOut CF) := (skipZerocheck c.pins c.V c.vs).comp (posRed c)
 
 theorem fullRed_sound (hc : c.WF) : (fullRed c).Sound (regOk c.vs) (posOut c) :=
-  Red.comp_sound' (skipZerocheck_sound c.V c.vs hc.hvV) (posRed_sound c hc) fun b h => by
+  Red.comp_sound' (skipZerocheck_sound c.pins c.V c.vs hc.hvV) (posRed_sound c hc) fun b h => by
     simp only [posIn, Bool.and_eq_true] at h
     exact h.1
 
-theorem fullRed_N : (fullRed c).N = ((c.V - min 8 c.V) + 1 + 1 + c.V) + (1 + (c.sa + c.hv)) := by
-  show (skipZerocheck c.V c.vs).N + (posRed c).N = _
+theorem fullRed_N : (fullRed c).N = ((c.V - min c.pins.count c.V) + 1 + 1 + c.V) + (1 + (c.sa + c.hv)) := by
+  show (skipZerocheck c.pins c.V c.vs).N + (posRed c).N = _
   rw [skipZerocheck_N, posRed_N]
 
 theorem fullRed_degSum : degSum (fullRed c).deg 0 (fullRed c).N =
-    ((c.V - min 8 c.V) + (c.vs.length - 1) + 255 + 3 * c.V) + ((3 * c.vs.length - 1) + 2 * (c.sa + c.hv)) := by
+    ((c.V - min c.pins.count c.V) + (c.vs.length - 1) + 255 + 3 * c.V) + ((3 * c.vs.length - 1) + 2 * (c.sa + c.hv)) := by
   unfold fullRed
   rw [Red.comp_degSum, skipZerocheck_degSum, posRed_degSum]
 
@@ -929,7 +935,7 @@ the committed tables are at most a `((V - d) + (M - 1) + 255 + 3V + (3M - 1) + 2
 fraction. -/
 theorem fullRed_count (hc : c.WF) (S : List E) (hS : S.Nodup) (P : Strat E) (ht : regOk c.vs (tabC c) = false) :
     ((tuples S (fullRed c).N).filter ((fullRed c).accepts (posOut c) P (tabC c))).length * S.length ≤
-      (((c.V - min 8 c.V) + (c.vs.length - 1) + 255 + 3 * c.V) + ((3 * c.vs.length - 1) + 2 * (c.sa + c.hv))) *
+      (((c.V - min c.pins.count c.V) + (c.vs.length - 1) + 255 + 3 * c.V) + ((3 * c.vs.length - 1) + 2 * (c.sa + c.hv))) *
         S.length ^ (fullRed c).N := by
   have h := Red.count (fullRed_sound c hc) S hS P (tabC c) ht
   rwa [fullRed_degSum] at h

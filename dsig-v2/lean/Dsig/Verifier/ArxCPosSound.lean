@@ -16,9 +16,14 @@ namespace Dsig.Verifier.ArxCPosSound
 open Dsig.Piop Dsig.Piop.Twist CommRingOps LawfulCommRing
 open Dsig.Verifier.ArxCSound Dsig.Verifier.ArxCRun Dsig.Verifier.ArxCModel Dsig.Verifier.ArxCSlots
   Dsig.Verifier.ArxCSlotsRun Dsig.Verifier.ArxCPosRun Dsig.Verifier.ArxCPosModel Dsig.Verifier.ArxCPosVal
-open Dsig.Compiler.ArxSkipSound (E qAt Rows FinOut Ctx skipZerocheck regOk finOut rv)
+variable {CF : Dsig.BinField.ChallengeField}
+-- `E`: the challenge field's elements.
+set_option hygiene false in
+local notation "E" => Dsig.BinField.ChallengeField.E CF
+variable {pins : Dsig.Compiler.ArxPinned.Pinned CF}
+open Dsig.Compiler.ArxSkipSound (qAt Rows FinOut Ctx skipZerocheck regOk finOut rv)
 open Dsig.Spine.IntMulSound (Strat Red)
-open Dsig.Compiler.ArxSkip (skipPoint pinPoint)
+open Dsig.Compiler.ArxSkipSound (skipPt)
 open Dsig.BinField (npow)
 
 set_option autoImplicit false
@@ -26,8 +31,8 @@ set_option autoImplicit false
 /-- The outer zerocheck reads the prover's messages of tags `1 .. 3` only, where `stratFull` is
 `stratOf`. -/
 theorem skip_strat (env : Env E) (A B : Nat → Nat → Bool) (tab : Nat → Rows) (rs : List E) :
-    (skipZerocheck (nV env.w) (vsOf env.w)).run (stratFull env A B) tab rs =
-      (skipZerocheck (nV env.w) (vsOf env.w)).run (stratOf env (nV env.w) (nM env.w)) tab rs := by
+    (skipZerocheck pins (nV env.w) (vsOf env.w)).run (stratFull pins env A B) tab rs =
+      (skipZerocheck pins (nV env.w) (vsOf env.w)).run (stratOf env (nV env.w) (nM env.w)) tab rs := by
   simp only [skipZerocheck, Red.comp, Dsig.Compiler.ArxSkipSound.pinRed, Dsig.Spine.IntMulSound.vzeroRed,
     Dsig.Compiler.ArxSkipSound.alphaRed, Dsig.Compiler.ArxSkipSound.vpowRed, Dsig.Compiler.ArxSkipSound.skipRed,
     Dsig.Compiler.ArxSkipSound.rowsRed, Dsig.Spine.IntMulSound.scRed, Dsig.Compiler.ArxSkipSound.finRed, Red.step]
@@ -41,15 +46,15 @@ against `stratFull` ends in the outer claim, `γ`, `ρ` and the values. Hypothes
 theorem pos_run (env : Env E) (A B : Nat → Nat → Bool)
     (hn0 : env.node 0 = zero) (hn1 : env.node 1 = one) (hnd : NodesDistinct env.node 4)
     (rs1 rho R : List E) (γ : E) (h1 : rs1.length = nOuter env.w) (h2 : rho.length = PP env.w)
-    (hch : env.ch = rs1 ++ γ :: rho ++ R) (hz : posValS env A B = zero) :
-    (ArxCPos.posRed (cfgOf env.w A B)).run (fun p => stratFull env A B (rs1 ++ p))
-        (outOf env (nV env.w) (nM env.w) (ArxCPos.tabC (cfgOf env.w A B)) rs1) (γ :: rho) =
-      some ⟨outOf env (nV env.w) (nM env.w) (ArxCPos.tabC (cfgOf env.w A B)) rs1, γ, rho,
-        fun m => (valsL env A B).getD (ArxCPos.per (cfgOf env.w A B) * m) zero,
-        fun m => (valsL env A B).getD (ArxCPos.per (cfgOf env.w A B) * m + 1) zero⟩ := by
+    (hch : env.ch = rs1 ++ γ :: rho ++ R) (hz : posValS pins env A B = zero) :
+    (ArxCPos.posRed (cfgOf pins env.w A B)).run (fun p => stratFull pins env A B (rs1 ++ p))
+        (outOf env (nV env.w) (nM env.w) (ArxCPos.tabC (cfgOf pins env.w A B)) rs1) (γ :: rho) =
+      some ⟨outOf env (nV env.w) (nM env.w) (ArxCPos.tabC (cfgOf pins env.w A B)) rs1, γ, rho,
+        fun m => (valsL pins env A B).getD (ArxCPos.per (cfgOf pins env.w A B) * m) zero,
+        fun m => (valsL pins env A B).getD (ArxCPos.per (cfgOf pins env.w A B) * m + 1) zero⟩ := by
   have hch' : env.ch = rs1 ++ (γ :: rho ++ R) := by rw [hch, List.append_assoc]
   have htk1 : env.ch.take (nOuter env.w) = rs1 := by rw [hch', ← h1, List.take_left]
-  have hfoL : foL env A B = outOf env (nV env.w) (nM env.w) (ArxCPos.tabC (cfgOf env.w A B)) rs1 := by
+  have hfoL : foL pins env A B = outOf env (nV env.w) (nM env.w) (ArxCPos.tabC (cfgOf pins env.w A B)) rs1 := by
     unfold foL; rw [htk1]
   have hgam : gamL env = γ := by
     unfold gamL chAt; rw [hch', ← h1]; simp [List.getD_eq_getElem?_getD]
@@ -61,11 +66,11 @@ theorem pos_run (env : Env E) (A B : Nat → Nat → Bool)
       rw [hch', List.getD_eq_getElem?_getD, List.getElem?_append_right (by omega),
         show nOuter env.w + 1 + k - rs1.length = k + 1 by omega]
       simp [List.getElem?_append_left hk2, hk2]
-  have htk : rho.take ((cfgOf env.w A B).sa + (cfgOf env.w A B).hv) = rho :=
+  have htk : rho.take ((cfgOf pins env.w A B).sa + (cfgOf pins env.w A B).hv) = rho :=
     List.take_of_length_le (by rw [h2]; exact Nat.le_refl _)
-  have h4 : (fun pref => (⟨stratFull env A B (rs1 ++ (γ :: pref)) 4⟩ : UniPoly E)) =
+  have h4 : (fun pref => (⟨stratFull pins env A B (rs1 ++ (γ :: pref)) 4⟩ : UniPoly E)) =
       coeffStrategy env.node (roundQ env 2 (1 + nV env.w + nM env.w) (rs1 ++ [γ])) (fun _ => 2)
-        (ArxCPos.tgtC (cfgOf env.w A B) (outOf env (nV env.w) (nM env.w) (ArxCPos.tabC (cfgOf env.w A B)) rs1) γ) := by
+        (ArxCPos.tgtC (cfgOf pins env.w A B) (outOf env (nV env.w) (nM env.w) (ArxCPos.tabC (cfgOf pins env.w A B)) rs1) γ) := by
     funext pref
     unfold stratFull
     rw [if_neg (by decide), if_pos rfl]
@@ -77,9 +82,9 @@ theorem pos_run (env : Env E) (A B : Nat → Nat → Bool)
       rw [← h1, List.drop_length_add_append]; rfl
     rw [e1, e2, e3, e4]
   have hsc := cl_scRun (env := env) 2 (nOuter env.w + 1) (1 + nV env.w + nM env.w) (by decide)
-    (ArxCPos.tgtC (cfgOf env.w A B) (outOf env (nV env.w) (nM env.w) (ArxCPos.tabC (cfgOf env.w A B)) rs1) γ)
+    (ArxCPos.tgtC (cfgOf pins env.w A B) (outOf env (nV env.w) (nM env.w) (ArxCPos.tabC (cfgOf pins env.w A B)) rs1) γ)
     (rs1 ++ [γ]) rho R (by simp [h1]) (by rw [hch]; simp) hn0 hn1 (fun i j hi hj h => hnd i j (by omega) (by omega) h)
-  have h5 : stratFull env A B (rs1 ++ γ :: rho) 5 = valsL env A B := by
+  have h5 : stratFull pins env A B (rs1 ++ γ :: rho) 5 = valsL pins env A B := by
     unfold stratFull valsL
     rw [if_neg (by decide), if_neg (by decide)]
     have e : env.ch.take (nOuter env.w + 1 + PP env.w) = rs1 ++ γ :: rho := by
@@ -93,10 +98,10 @@ theorem pos_run (env : Env E) (A B : Nat → Nat → Bool)
     Option.map_some, h5]
   unfold ArxCPos.vCheck
   rw [if_pos]
-  refine ⟨by rw [show (cfgOf env.w A B).vs.length = nM env.w from vsOf_length _]; simp [valsL], ?_⟩
+  refine ⟨by rw [show (cfgOf pins env.w A B).vs.length = nM env.w from vsOf_length _]; simp [valsL], ?_⟩
   unfold posValS at hz
   rw [hfoL, hgam, hrhoL] at hz
-  rw [h2, show (cfgOf env.w A B).vs.length = nM env.w from vsOf_length _]
+  rw [h2, show (cfgOf pins env.w A B).vs.length = nM env.w from vsOf_length _]
   exact hz
 
 theorem vec_app (X Y : List E) : vec (X ++ Y) X.length Y.length = Y :=
@@ -106,14 +111,14 @@ theorem vec_app (X Y : List E) : vec (X ++ Y) X.length Y.length = Y :=
 positions phase leaves equals `retOk` of the list `receive_val` describes. -/
 theorem posOut_ret (env : Env E) (A B : Nat → Nat → Bool)
     (rs1 rho R : List E) (γ : E) (h1 : rs1.length = nOuter env.w) (h2 : rho.length = PP env.w)
-    (hch : env.ch = rs1 ++ γ :: rho ++ R) (pre : List E) :
-    ArxCPos.posOut (cfgOf env.w A B) ⟨outOf env (nV env.w) (nM env.w) (ArxCPos.tabC (cfgOf env.w A B)) rs1, γ, rho,
-        fun m => (valsL env A B).getD (ArxCPos.per (cfgOf env.w A B) * m) zero,
-        fun m => (valsL env A B).getD (ArxCPos.per (cfgOf env.w A B) * m + 1) zero⟩ =
-      retOk env.w A B (pre ++ ptsL env (nV env.w) (min (nV env.w) 8) ++ rhoL env ++ valsL env A B) := by
+    (hch : env.ch = rs1 ++ γ :: rho ++ R) (pre : List E) (hc : pins.count = 8) :
+    ArxCPos.posOut (cfgOf pins env.w A B) ⟨outOf env (nV env.w) (nM env.w) (ArxCPos.tabC (cfgOf pins env.w A B)) rs1, γ, rho,
+        fun m => (valsL pins env A B).getD (ArxCPos.per (cfgOf pins env.w A B) * m) zero,
+        fun m => (valsL pins env A B).getD (ArxCPos.per (cfgOf pins env.w A B) * m + 1) zero⟩ =
+      retOk pins env.w A B (pre ++ ptsL env (nV env.w) (min (nV env.w) 8) ++ rhoL env ++ valsL pins env A B) := by
   have hch' : env.ch = rs1 ++ (γ :: rho ++ R) := by rw [hch, List.append_assoc]
   have htk1 : env.ch.take (nOuter env.w) = rs1 := by rw [hch', ← h1, List.take_left]
-  have hfoL : foL env A B = outOf env (nV env.w) (nM env.w) (ArxCPos.tabC (cfgOf env.w A B)) rs1 := by
+  have hfoL : foL pins env A B = outOf env (nV env.w) (nM env.w) (ArxCPos.tabC (cfgOf pins env.w A B)) rs1 := by
     unfold foL; rw [htk1]
   have hrhoL : rhoL env = rho := by
     apply List.ext_getElem
@@ -126,52 +131,52 @@ theorem posOut_ret (env : Env E) (A B : Nat → Nat → Bool)
   obtain ⟨hFr, -, hFt, -⟩ := foL_facts env A B (by rw [hch]; simp; omega)
   rw [hfoL] at hFr hFt
   have hpl : (ptsL env (nV env.w) (min (nV env.w) 8)).length = nV env.w := ptsL_length _ _
-  have hvl : (valsL env A B).length = ArxCPos.per (cfgOf env.w A B) * nM env.w := by simp [valsL]
-  have hrl : (rhoL env).length = (cfgOf env.w A B).sa + (cfgOf env.w A B).hv := by simp [rhoL]; rfl
-  have hokC : ArxCPos.okC (cfgOf env.w A B) (outOf env (nV env.w) (nM env.w) (ArxCPos.tabC (cfgOf env.w A B)) rs1)
+  have hvl : (valsL pins env A B).length = ArxCPos.per (cfgOf pins env.w A B) * nM env.w := by simp [valsL]
+  have hrl : (rhoL env).length = (cfgOf pins env.w A B).sa + (cfgOf pins env.w A B).hv := by simp [rhoL]; rfl
+  have hokC : ArxCPos.okC (cfgOf pins env.w A B) (outOf env (nV env.w) (nM env.w) (ArxCPos.tabC (cfgOf pins env.w A B)) rs1)
       = true := by
     unfold ArxCPos.okC Dsig.Compiler.ArxSkipSound.rowOk
     simp only [Bool.and_eq_true, decide_eq_true_eq]
     refine ⟨⟨hFt, by rw [hFr, hpl]; rfl⟩, ?_⟩
     simp only [outOf, List.length_take, h1]
-    show min (nV env.w - min (nV env.w) 8) (nOuter env.w) = nV env.w - min 8 (nV env.w)
-    unfold nOuter; omega
-  have hL : (pre ++ ptsL env (nV env.w) (min (nV env.w) 8) ++ rhoL env ++ valsL env A B).length =
-      pre.length + nV env.w + ((cfgOf env.w A B).sa + (cfgOf env.w A B).hv) +
-        ArxCPos.per (cfgOf env.w A B) * nM env.w := by
+    show min (nV env.w - min (nV env.w) 8) (nOuter env.w) = nV env.w - min pins.count (nV env.w)
+    rw [hc]; unfold nOuter; omega
+  have hL : (pre ++ ptsL env (nV env.w) (min (nV env.w) 8) ++ rhoL env ++ valsL pins env A B).length =
+      pre.length + nV env.w + ((cfgOf pins env.w A B).sa + (cfgOf pins env.w A B).hv) +
+        ArxCPos.per (cfgOf pins env.w A B) * nM env.w := by
     simp only [List.length_append, hpl, hrl, hvl]
-  have hv1 : vec (pre ++ ptsL env (nV env.w) (min (nV env.w) 8) ++ rhoL env ++ valsL env A B)
-      ((pre ++ ptsL env (nV env.w) (min (nV env.w) 8) ++ rhoL env ++ valsL env A B).length -
-        ArxCPos.per (cfgOf env.w A B) * nM env.w) (ArxCPos.per (cfgOf env.w A B) * nM env.w) = valsL env A B := by
-    rw [hL, ← hvl, show pre.length + nV env.w + ((cfgOf env.w A B).sa + (cfgOf env.w A B).hv) + (valsL env A B).length
-      - (valsL env A B).length = (pre ++ ptsL env (nV env.w) (min (nV env.w) 8) ++ rhoL env).length by
+  have hv1 : vec (pre ++ ptsL env (nV env.w) (min (nV env.w) 8) ++ rhoL env ++ valsL pins env A B)
+      ((pre ++ ptsL env (nV env.w) (min (nV env.w) 8) ++ rhoL env ++ valsL pins env A B).length -
+        ArxCPos.per (cfgOf pins env.w A B) * nM env.w) (ArxCPos.per (cfgOf pins env.w A B) * nM env.w) = valsL pins env A B := by
+    rw [hL, ← hvl, show pre.length + nV env.w + ((cfgOf pins env.w A B).sa + (cfgOf pins env.w A B).hv) + (valsL pins env A B).length
+      - (valsL pins env A B).length = (pre ++ ptsL env (nV env.w) (min (nV env.w) 8) ++ rhoL env).length by
         simp only [List.length_append, hpl, hrl]; omega, vec_app]
-  have hv2 : vec (pre ++ ptsL env (nV env.w) (min (nV env.w) 8) ++ rhoL env ++ valsL env A B)
-      ((pre ++ ptsL env (nV env.w) (min (nV env.w) 8) ++ rhoL env ++ valsL env A B).length -
-        ArxCPos.per (cfgOf env.w A B) * nM env.w - ((cfgOf env.w A B).sa + (cfgOf env.w A B).hv))
-        ((cfgOf env.w A B).sa + (cfgOf env.w A B).hv) = rho := by
-    rw [hL, show pre.length + nV env.w + ((cfgOf env.w A B).sa + (cfgOf env.w A B).hv) +
-        ArxCPos.per (cfgOf env.w A B) * nM env.w - ArxCPos.per (cfgOf env.w A B) * nM env.w
-        - ((cfgOf env.w A B).sa + (cfgOf env.w A B).hv) = (pre ++ ptsL env (nV env.w) (min (nV env.w) 8)).length by
+  have hv2 : vec (pre ++ ptsL env (nV env.w) (min (nV env.w) 8) ++ rhoL env ++ valsL pins env A B)
+      ((pre ++ ptsL env (nV env.w) (min (nV env.w) 8) ++ rhoL env ++ valsL pins env A B).length -
+        ArxCPos.per (cfgOf pins env.w A B) * nM env.w - ((cfgOf pins env.w A B).sa + (cfgOf pins env.w A B).hv))
+        ((cfgOf pins env.w A B).sa + (cfgOf pins env.w A B).hv) = rho := by
+    rw [hL, show pre.length + nV env.w + ((cfgOf pins env.w A B).sa + (cfgOf pins env.w A B).hv) +
+        ArxCPos.per (cfgOf pins env.w A B) * nM env.w - ArxCPos.per (cfgOf pins env.w A B) * nM env.w
+        - ((cfgOf pins env.w A B).sa + (cfgOf pins env.w A B).hv) = (pre ++ ptsL env (nV env.w) (min (nV env.w) 8)).length by
         simp only [List.length_append, hpl]; omega,
       vec_prefix _ _ _ _ (by simp only [List.length_append, hpl, hrl]; omega)]
     have := vec_app (pre ++ ptsL env (nV env.w) (min (nV env.w) 8)) (rhoL env)
     rw [hrl] at this; rw [this, hrhoL]
-  have hv3 : vec (pre ++ ptsL env (nV env.w) (min (nV env.w) 8) ++ rhoL env ++ valsL env A B)
-      ((pre ++ ptsL env (nV env.w) (min (nV env.w) 8) ++ rhoL env ++ valsL env A B).length -
-        ArxCPos.per (cfgOf env.w A B) * nM env.w - ((cfgOf env.w A B).sa + (cfgOf env.w A B).hv) - nV env.w)
-        (nV env.w) = (outOf env (nV env.w) (nM env.w) (ArxCPos.tabC (cfgOf env.w A B)) rs1).r := by
-    rw [hL, show pre.length + nV env.w + ((cfgOf env.w A B).sa + (cfgOf env.w A B).hv) +
-        ArxCPos.per (cfgOf env.w A B) * nM env.w - ArxCPos.per (cfgOf env.w A B) * nM env.w
-        - ((cfgOf env.w A B).sa + (cfgOf env.w A B).hv) - nV env.w = pre.length by omega,
+  have hv3 : vec (pre ++ ptsL env (nV env.w) (min (nV env.w) 8) ++ rhoL env ++ valsL pins env A B)
+      ((pre ++ ptsL env (nV env.w) (min (nV env.w) 8) ++ rhoL env ++ valsL pins env A B).length -
+        ArxCPos.per (cfgOf pins env.w A B) * nM env.w - ((cfgOf pins env.w A B).sa + (cfgOf pins env.w A B).hv) - nV env.w)
+        (nV env.w) = (outOf env (nV env.w) (nM env.w) (ArxCPos.tabC (cfgOf pins env.w A B)) rs1).r := by
+    rw [hL, show pre.length + nV env.w + ((cfgOf pins env.w A B).sa + (cfgOf pins env.w A B).hv) +
+        ArxCPos.per (cfgOf pins env.w A B) * nM env.w - ArxCPos.per (cfgOf pins env.w A B) * nM env.w
+        - ((cfgOf pins env.w A B).sa + (cfgOf pins env.w A B).hv) - nV env.w = pre.length by omega,
       vec_prefix _ _ _ _ (by simp only [List.length_append, hpl, hrl]; omega),
       vec_prefix _ _ _ _ (by simp only [List.length_append, hpl]; omega), hFr]
     have := vec_app pre (ptsL env (nV env.w) (min (nV env.w) 8))
     rwa [hpl] at this
   unfold retOk ArxCPos.posOut
   simp only []
-  rw [hv1, hv2, hv3, hokC, show (cfgOf env.w A B).vs.length = nM env.w from vsOf_length _]
-  rw [h2, decide_eq_true (show PP env.w = (cfgOf env.w A B).sa + (cfgOf env.w A B).hv from rfl)]
+  rw [hv1, hv2, hv3, hokC, show (cfgOf pins env.w A B).vs.length = nM env.w from vsOf_length _]
+  rw [h2, decide_eq_true (show PP env.w = (cfgOf pins env.w A B).sa + (cfgOf pins env.w A B).hv from rfl)]
   simp only [Bool.true_and]
   congr 1
   funext m
@@ -185,23 +190,23 @@ reduction `ArxCPos.fullRed` of the configuration the words give, with the commit
 returns: the values it returns are the tables' extensions at the point it returns.
 
 Hypotheses: `hp`, `hn0`, `hn1`, `hnd` are the kernel contract of `ax_pin_pt` and `ax_node` (as in
-`ArxCModel.outer_model`; the skip points are `skipPoint` in the environment, the contract of
+`ArxCModel.outer_model`; the skip points are `skipPt CF` in the environment, the contract of
 `ax_skip_pt`); `hok` is the compiled `wordsOk` the Rust caller runs before `receive`; `hrs` says
 `rs` holds the reduction's challenges. -/
 theorem positions_model (node pin : Nat → E) (w : UInt64 → UInt64) (P : List E → Nat → List E) (rs R : List E)
     (A B : Nat → Nat → Bool)
-    (hp : ∀ i, i < 8 → pin i = pinPoint.getD i zero) (hn0 : node 0 = zero) (hn1 : node 1 = one)
+    (hp : ∀ i, i < 8 → pin i = pins.point.getD i zero) (hc : pins.count = 8) (hn0 : node 0 = zero) (hn1 : node 1 = one)
     (hnd : NodesDistinct node 4) (hok : ArxC.wordsOk (Wd w) = true)
-    (hrs : rs.length = (ArxCPos.fullRed (cfgOf w A B)).N)
-    (hacc : (ArxC.receive (H := Model (⟨node, skipPoint, pin, w, P, rs ++ R⟩ : Env E)) ⟨[], 0, 0, true⟩).ok = true) :
-    ∃ q, (ArxCPos.fullRed (cfgOf w A B)).run (stratFull ⟨node, skipPoint, pin, w, P, []⟩ A B)
-        (ArxCPos.tabC (cfgOf w A B)) rs = some q ∧
-      ArxCPos.posOut (cfgOf w A B) q =
-        retOk w A B (ArxC.receive (H := Model (⟨node, skipPoint, pin, w, P, rs ++ R⟩ : Env E)) ⟨[], 0, 0, true⟩).s := by
+    (hrs : rs.length = (ArxCPos.fullRed (cfgOf pins w A B)).N)
+    (hacc : (ArxC.receive (H := Model (⟨node, skipPt CF, pin, w, P, rs ++ R⟩ : Env E)) ⟨[], 0, 0, true⟩).ok = true) :
+    ∃ q, (ArxCPos.fullRed (cfgOf pins w A B)).run (stratFull pins ⟨node, skipPt CF, pin, w, P, []⟩ A B)
+        (ArxCPos.tabC (cfgOf pins w A B)) rs = some q ∧
+      ArxCPos.posOut (cfgOf pins w A B) q =
+        retOk pins w A B (ArxC.receive (H := Model (⟨node, skipPt CF, pin, w, P, rs ++ R⟩ : Env E)) ⟨[], 0, 0, true⟩).s := by
   have hN : rs.length = nOuter w + 1 + PP w := by
     rw [hrs, ArxCPos.fullRed_N]
-    show (nV w - min 8 (nV w) + 1 + 1 + nV w) + (1 + PP w) = _
-    unfold nOuter; omega
+    show (nV w - min pins.count (nV w) + 1 + 1 + nV w) + (1 + PP w) = _
+    rw [hc]; unfold nOuter; omega
   obtain ⟨rs1, γ, rho, rfl, h1, h2⟩ : ∃ rs1 γ rho, rs = rs1 ++ γ :: rho ∧ rs1.length = nOuter w ∧
       rho.length = PP w := by
     refine ⟨rs.take (nOuter w), rs.getD (nOuter w) zero, rs.drop (nOuter w + 1), ?_, by simp; omega, by simp; omega⟩
@@ -209,26 +214,26 @@ theorem positions_model (node pin : Nat → E) (w : UInt64 → UInt64) (P : List
     conv => lhs; rw [← List.take_append_drop (nOuter w) rs]
     rw [List.drop_eq_getElem_cons h, List.getD_eq_getElem?_getD, List.getElem?_eq_getElem h]
     rfl
-  obtain ⟨hv1, pre, hv2⟩ := receive_val (⟨node, skipPoint, pin, w, P, rs1 ++ γ :: rho ++ R⟩ : Env E) A B hok rfl
+  obtain ⟨hv1, pre, hv2⟩ := receive_val (⟨node, skipPt CF, pin, w, P, rs1 ++ γ :: rho ++ R⟩ : Env E) A B hok rfl
     (by show nOuter w + 1 + PP w ≤ (rs1 ++ γ :: rho ++ R).length; simp; omega)
   rw [hv1, Bool.and_eq_true] at hacc
   obtain ⟨hout, hz⟩ := hacc
   replace hz := @of_decide_eq_true _ (Classical.propDecidable _) hz
   have hrs1 : rs1.length = nV w - min (nV w) 8 + 2 + nV w := by rw [h1]; unfold nOuter; omega
-  have hrun := (outer_model (⟨node, skipPoint, pin, w, P, rs1 ++ γ :: rho ++ R⟩ : Env E) rfl hp hn0 hn1 hnd hok
-    ⟨[], 0, 0, true⟩ ⟨rfl, rfl⟩ rfl (by simp) rs1 (γ :: rho ++ R) hrs1 (by simp) (ArxCPos.tabC (cfgOf w A B))).1 hout
-  have hsk : (skipZerocheck (cfgOf w A B).V (cfgOf w A B).vs).run (stratFull ⟨node, skipPoint, pin, w, P, []⟩ A B)
-      (ArxCPos.tabC (cfgOf w A B)) rs1 = some (outOf (⟨node, skipPoint, pin, w, P, rs1 ++ γ :: rho ++ R⟩ : Env E)
-        (nV w) (nM w) (ArxCPos.tabC (cfgOf w A B)) rs1) :=
-    (skip_strat ⟨node, skipPoint, pin, w, P, []⟩ A B _ rs1).trans hrun
-  have hNs : (skipZerocheck (cfgOf w A B).V (cfgOf w A B).vs).N = rs1.length := by
-    rw [Dsig.Compiler.ArxSkipSound.skipZerocheck_N, h1]; rfl
-  refine ⟨_, ?_, (posOut_ret (⟨node, skipPoint, pin, w, P, rs1 ++ γ :: rho ++ R⟩ : Env E) A B rs1 rho R γ h1 h2 rfl
-    pre).trans ?_⟩
-  · show ((skipZerocheck (cfgOf w A B).V (cfgOf w A B).vs).comp (ArxCPos.posRed (cfgOf w A B))).run _ _ _ = _
+  have hrun := (outer_model (⟨node, skipPt CF, pin, w, P, rs1 ++ γ :: rho ++ R⟩ : Env E) rfl hp hc hn0 hn1 hnd hok
+    ⟨[], 0, 0, true⟩ ⟨rfl, rfl⟩ rfl (by simp) rs1 (γ :: rho ++ R) hrs1 (by simp) (ArxCPos.tabC (cfgOf pins w A B))).1 hout
+  have hsk : (skipZerocheck pins (cfgOf pins w A B).V (cfgOf pins w A B).vs).run (stratFull pins ⟨node, skipPt CF, pin, w, P, []⟩ A B)
+      (ArxCPos.tabC (cfgOf pins w A B)) rs1 = some (outOf (⟨node, skipPt CF, pin, w, P, rs1 ++ γ :: rho ++ R⟩ : Env E)
+        (nV w) (nM w) (ArxCPos.tabC (cfgOf pins w A B)) rs1) :=
+    (skip_strat ⟨node, skipPt CF, pin, w, P, []⟩ A B _ rs1).trans hrun
+  have hNs : (skipZerocheck pins (cfgOf pins w A B).V (cfgOf pins w A B).vs).N = rs1.length := by
+    rw [Dsig.Compiler.ArxSkipSound.skipZerocheck_N, h1, hc]; rfl
+  refine ⟨_, ?_, (posOut_ret (⟨node, skipPt CF, pin, w, P, rs1 ++ γ :: rho ++ R⟩ : Env E) A B rs1 rho R γ h1 h2 rfl
+    pre hc).trans ?_⟩
+  · show ((skipZerocheck pins (cfgOf pins w A B).V (cfgOf pins w A B).vs).comp (ArxCPos.posRed (cfgOf pins w A B))).run _ _ _ = _
     simp only [Red.comp]
     rw [hNs, List.take_left, List.drop_left, hsk]
-    exact pos_run (⟨node, skipPoint, pin, w, P, rs1 ++ γ :: rho ++ R⟩ : Env E) A B hn0 hn1 hnd rs1 rho R γ h1 h2
+    exact pos_run (⟨node, skipPt CF, pin, w, P, rs1 ++ γ :: rho ++ R⟩ : Env E) A B hn0 hn1 hnd rs1 rho R γ h1 h2
       rfl hz
   · rw [hv2]
 
@@ -245,31 +250,32 @@ table's extension at the returned point) are at most a
 The theorem is about `ArxC.receive`, the definition the native receiver runs, at the model
 instance. Hypotheses, and who discharges them: `hp`, `hn0`, `hn1`, `hnd` are the kernel contract
 of `ax_pin_pt` and `ax_node` (`arx::lean::tests::the_kernels_return_the_lean_constants`; the
-skip points are `skipPoint` in the environment, the contract of `ax_skip_pt`); `hok` is the
+skip points are `skipPt CF` in the environment, the contract of `ax_skip_pt`); `hok` is the
 compiled `wordsOk` the Rust caller runs before `receive`; `hS` is the challenge set; `ht` is the
 case the count is about. Not covered: Fiat–Shamir, the hiding mode, and that the committed
 tables are the ones the commitment opens (the caller's claims on `A`, `B`). -/
 theorem receive_sound_full (node pin : Nat → E) (w : UInt64 → UInt64) (P : List E → Nat → List E) (R : List E)
     (A B : Nat → Nat → Bool)
-    (hp : ∀ i, i < 8 → pin i = pinPoint.getD i zero) (hn0 : node 0 = zero) (hn1 : node 1 = one)
+    (hp : ∀ i, i < 8 → pin i = pins.point.getD i zero) (hc : pins.count = 8) (hn0 : node 0 = zero) (hn1 : node 1 = one)
     (hnd : NodesDistinct node 4) (hok : ArxC.wordsOk (Wd w) = true)
-    (S : List E) (hS : S.Nodup) (ht : regOk (vsOf w) (ArxCPos.tabC (cfgOf w A B)) = false) :
-    ((tuples S (nOuter w + (1 + ((cfgOf w A B).sa + (cfgOf w A B).hv)))).filter (fun rs =>
-        (ArxC.receive (H := Model (⟨node, skipPoint, pin, w, P, rs ++ R⟩ : Env E)) ⟨[], 0, 0, true⟩).ok &&
-          retOk w A B (ArxC.receive (H := Model (⟨node, skipPoint, pin, w, P, rs ++ R⟩ : Env E)) ⟨[], 0, 0, true⟩).s)).length
+    (S : List E) (hS : S.Nodup) (ht : regOk (vsOf w) (ArxCPos.tabC (cfgOf pins w A B)) = false) :
+    ((tuples S (nOuter w + (1 + ((cfgOf pins w A B).sa + (cfgOf pins w A B).hv)))).filter (fun rs =>
+        (ArxC.receive (H := Model (⟨node, skipPt CF, pin, w, P, rs ++ R⟩ : Env E)) ⟨[], 0, 0, true⟩).ok &&
+          retOk pins w A B (ArxC.receive (H := Model (⟨node, skipPt CF, pin, w, P, rs ++ R⟩ : Env E)) ⟨[], 0, 0, true⟩).s)).length
         * S.length
       ≤ (((nV w - min 8 (nV w)) + (nM w - 1) + 255 + 3 * nV w) +
-          ((3 * nM w - 1) + 2 * ((cfgOf w A B).sa + (cfgOf w A B).hv)))
-        * S.length ^ (nOuter w + (1 + ((cfgOf w A B).sa + (cfgOf w A B).hv))) := by
-  have hc := ArxCPos.fullRed_count (cfgOf w A B) (cfg_wf w hok A B) S hS
-    (stratFull ⟨node, skipPoint, pin, w, P, []⟩ A B) ht
-  have hN : (ArxCPos.fullRed (cfgOf w A B)).N = nOuter w + (1 + ((cfgOf w A B).sa + (cfgOf w A B).hv)) := by
-    rw [ArxCPos.fullRed_N]; rfl
-  rw [hN, show (cfgOf w A B).vs.length = nM w from vsOf_length w] at hc
-  refine Nat.le_trans (Nat.mul_le_mul_right _ (length_filter_mono _ _ _ fun rs hrs hacc => ?_)) hc
+          ((3 * nM w - 1) + 2 * ((cfgOf pins w A B).sa + (cfgOf pins w A B).hv)))
+        * S.length ^ (nOuter w + (1 + ((cfgOf pins w A B).sa + (cfgOf pins w A B).hv))) := by
+  have hcount := ArxCPos.fullRed_count (cfgOf pins w A B) (cfg_wf pins w hok A B) S hS
+    (stratFull pins ⟨node, skipPt CF, pin, w, P, []⟩ A B) ht
+  have hN : (ArxCPos.fullRed (cfgOf pins w A B)).N = nOuter w + (1 + ((cfgOf pins w A B).sa + (cfgOf pins w A B).hv)) := by
+    rw [ArxCPos.fullRed_N, show (cfgOf pins w A B).pins.count = 8 from hc]; rfl
+  rw [hN, show (cfgOf pins w A B).vs.length = nM w from vsOf_length w] at hcount
+  rw [show (cfgOf pins w A B).pins.count = 8 from hc] at hcount
+  refine Nat.le_trans (Nat.mul_le_mul_right _ (length_filter_mono _ _ _ fun rs hrs hacc => ?_)) hcount
   have hlen := tuples_length S _ rs hrs
   simp only [Bool.and_eq_true] at hacc
-  obtain ⟨q, hq, hpo⟩ := positions_model node pin w P rs R A B hp hn0 hn1 hnd hok (by rw [hlen, hN]) hacc.1
+  obtain ⟨q, hq, hpo⟩ := positions_model node pin w P rs R A B hp hc hn0 hn1 hnd hok (by rw [hlen, hN]) hacc.1
   unfold Red.accepts
   rw [hq]
   exact hpo.trans hacc.2
@@ -350,28 +356,28 @@ meets every constraint at every bit**: part `m`, instance `i < 2^lp_m`, constrai
 bit `b < w`, the sides `consSide … 0`, `1`, `2` of the decoded program on the instance's slot
 have `side0 ∧ side1 = side2`. Hypothesis: the compiled `wordsOk`. -/
 theorem regOk_tabC (w : UInt64 → UInt64) (hok : ArxC.wordsOk (Wd w) = true) (A B : Nat → Nat → Bool) :
-    regOk (vsOf w) (ArxCPos.tabC (cfgOf w A B)) = true ↔
+    regOk (vsOf w) (ArxCPos.tabC (cfgOf pins w A B)) = true ↔
       ∀ m, m < nM w → ∀ i, i < 2 ^ (ArxC.lpOf (Wd w) (UInt64.ofNat m)).toNat → ∀ k, k < 2 ^ (ArxC.kvOf (Wd w)).toNat →
         ∀ b, b < wdOf w →
-          (ArxCPos.consSide (decode w) (posN w) (ArxCPos.slotOf (cfgOf w A B) (A m) (B m) i) k 0 b &&
-            ArxCPos.consSide (decode w) (posN w) (ArxCPos.slotOf (cfgOf w A B) (A m) (B m) i) k 1 b) =
-          ArxCPos.consSide (decode w) (posN w) (ArxCPos.slotOf (cfgOf w A B) (A m) (B m) i) k 2 b := by
-  have hWQ : (cfgOf w A B).w * 2 ^ (cfgOf w A B).hv = 64 := cfg_hw w hok A B
-  have hP : 0 < 2 ^ (cfgOf w A B).kv1 := Nat.two_pow_pos _
+          (ArxCPos.consSide (decode w) (posN w) (ArxCPos.slotOf (cfgOf pins w A B) (A m) (B m) i) k 0 b &&
+            ArxCPos.consSide (decode w) (posN w) (ArxCPos.slotOf (cfgOf pins w A B) (A m) (B m) i) k 1 b) =
+          ArxCPos.consSide (decode w) (posN w) (ArxCPos.slotOf (cfgOf pins w A B) (A m) (B m) i) k 2 b := by
+  have hWQ : (cfgOf pins w A B).w * 2 ^ (cfgOf pins w A B).hv = 64 := cfg_hw pins w hok A B
+  have hP : 0 < 2 ^ (cfgOf pins w A B).kv1 := Nat.two_pow_pos _
   unfold regOk Dsig.Compiler.ArxSkipSound.relOk
   simp only [List.all_eq_true, List.mem_range, vsOf_length, not_xor_iff, Dsig.Compiler.ArxSkipSound.err]
   refine forall_congr' fun m => imp_congr_right fun hm => ?_
   obtain ⟨hK1, hHL, hvm⟩ := vm_facts w hok m hm
-  have hkv1 : (cfgOf w A B).kv1 = (ArxC.kvOf (Wd w)).toNat - 1 :=
+  have hkv1 : (cfgOf pins w A B).kv1 = (ArxC.kvOf (Wd w)).toNat - 1 :=
     UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.2 (by simp; omega))
-  have hhv : (cfgOf w A B).hv = (ArxC.hvOf (Wd w)).toNat := rfl
-  have hV : 2 ^ rv (vsOf w) m = 2 ^ ((ArxC.lpOf (Wd w) (UInt64.ofNat m)).toNat - (cfgOf w A B).hv) *
-      2 ^ (cfgOf w A B).kv1 := by
+  have hhv : (cfgOf pins w A B).hv = (ArxC.hvOf (Wd w)).toNat := rfl
+  have hV : 2 ^ rv (vsOf w) m = 2 ^ ((ArxC.lpOf (Wd w) (UInt64.ofNat m)).toNat - (cfgOf pins w A B).hv) *
+      2 ^ (cfgOf pins w A B).kv1 := by
     rw [rv_vsOf w m hm, hvm, ← Nat.pow_add, hkv1, hhv]; congr 1; omega
   have hL : 2 ^ (ArxC.lpOf (Wd w) (UInt64.ofNat m)).toNat =
-      2 ^ ((ArxC.lpOf (Wd w) (UInt64.ofNat m)).toNat - (cfgOf w A B).hv) * 2 ^ (cfgOf w A B).hv := by
+      2 ^ ((ArxC.lpOf (Wd w) (UInt64.ofNat m)).toNat - (cfgOf pins w A B).hv) * 2 ^ (cfgOf pins w A B).hv := by
     rw [← Nat.pow_add]; congr 1; rw [hhv]; omega
-  have hK : 2 ^ (ArxC.kvOf (Wd w)).toNat = 2 * 2 ^ (cfgOf w A B).kv1 := by
+  have hK : 2 ^ (ArxC.kvOf (Wd w)).toNat = 2 * 2 ^ (cfgOf pins w A B).kv1 := by
     rw [hkv1, ← Nat.pow_succ']; congr 1; omega
   rw [hV, hL, hK]
   constructor

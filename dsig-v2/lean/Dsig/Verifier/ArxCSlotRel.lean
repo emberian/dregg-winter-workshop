@@ -23,8 +23,13 @@ namespace Dsig.Verifier.ArxCSlotRel
 open Dsig.Piop Dsig.Piop.Twist CommRingOps LawfulCommRing
 open Dsig.Verifier.ArxCSound Dsig.Verifier.ArxCModel Dsig.Verifier.ArxCSlots Dsig.Verifier.ArxCSlotsRun
   Dsig.Verifier.ArxCPosRun Dsig.Verifier.ArxCPosModel Dsig.Verifier.ArxCPosSound
-open Dsig.Compiler.ArxSkipSound (E regOk)
-open Dsig.Compiler.ArxSkip (skipPoint pinPoint)
+variable {CF : Dsig.BinField.ChallengeField}
+-- `E`: the challenge field's elements.
+set_option hygiene false in
+local notation "E" => Dsig.BinField.ChallengeField.E CF
+variable {pins : Dsig.Compiler.ArxPinned.Pinned CF}
+open Dsig.Compiler.ArxSkipSound (regOk)
+open Dsig.Compiler.ArxSkipSound (skipPt)
 open Dsig.Compiler
 
 set_option autoImplicit false
@@ -379,9 +384,9 @@ theorem cons_rel (w : UInt64 → UInt64) (hok : ArxC.wordsOk (Wd w) = true) (x :
     (hmul : MulAdviceOk (decode w) (slotWords w x).1 (slotWords w x).2.1) :
     Arx.Rel (decode w) (slotWords w x).1 (slotWords w x).2.1 (slotWords w x).2.2 := by
   obtain ⟨_, hwf, _⟩ := wordsOk_sound w hok
-  have hK := (cfg_wf w hok (fun _ _ => false) (fun _ _ => false)).hK
+  have hK := (cfg_wf Dsig.Compiler.ArxPinned.pinned320 w hok (fun _ _ => false) (fun _ _ => false)).hK
   have h1 := kv_pos w hok
-  have hkv1 : (cfgOf w (fun _ _ => false) (fun _ _ => false)).kv1 + 1 = (ArxC.kvOf (Wd w)).toNat := by
+  have hkv1 : (cfgOf Dsig.Compiler.ArxPinned.pinned320 w (fun _ _ => false) (fun _ _ => false)).kv1 + 1 = (ArxC.kvOf (Wd w)).toNat := by
     show (ArxC.kvOf (Wd w) - 1).toNat + 1 = _
     rw [UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.2 (by simpa using h1))]; simp; omega
   rw [hkv1] at hK
@@ -396,74 +401,77 @@ over `|S|` of all tuples. Hypotheses: `hp`, `hn0`, `hn1`, `hnd` (the kernel cont
 instance's products), `hS` (the challenge set), `hbad` (the false statement). -/
 theorem receive_sound_slots (node pin : Nat → E) (w : UInt64 → UInt64) (P : List E → Nat → List E) (R : List E)
     (A B : Nat → Nat → Bool)
-    (hp : ∀ i, i < 8 → pin i = pinPoint.getD i zero) (hn0 : node 0 = zero) (hn1 : node 1 = one)
+    (hp : ∀ i, i < 8 → pin i = pins.point.getD i zero) (hc : pins.count = 8) (hn0 : node 0 = zero) (hn1 : node 1 = one)
     (hnd : NodesDistinct node 4) (hok : ArxC.wordsOk (Wd w) = true)
     (hmul : ∀ m, m < nM w → ∀ i, i < 2 ^ (ArxC.lpOf (Wd w) (UInt64.ofNat m)).toNat →
-      MulAdviceOk (decode w) (slotWords w (ArxCPos.slotOf (cfgOf w A B) (A m) (B m) i)).1
-        (slotWords w (ArxCPos.slotOf (cfgOf w A B) (A m) (B m) i)).2.1)
+      MulAdviceOk (decode w) (slotWords w (ArxCPos.slotOf (cfgOf pins w A B) (A m) (B m) i)).1
+        (slotWords w (ArxCPos.slotOf (cfgOf pins w A B) (A m) (B m) i)).2.1)
     (S : List E) (hS : S.Nodup)
     (hbad : ∃ m, m < nM w ∧ ∃ i, i < 2 ^ (ArxC.lpOf (Wd w) (UInt64.ofNat m)).toNat ∧
-      ¬ Arx.Rel (decode w) (slotWords w (ArxCPos.slotOf (cfgOf w A B) (A m) (B m) i)).1
-          (slotWords w (ArxCPos.slotOf (cfgOf w A B) (A m) (B m) i)).2.1
-          (slotWords w (ArxCPos.slotOf (cfgOf w A B) (A m) (B m) i)).2.2) :
-    ((tuples S (nOuter w + (1 + ((cfgOf w A B).sa + (cfgOf w A B).hv)))).filter (fun rs =>
-        (ArxC.receive (H := Model (⟨node, skipPoint, pin, w, P, rs ++ R⟩ : Env E)) ⟨[], 0, 0, true⟩).ok &&
-          retOk w A B (ArxC.receive (H := Model (⟨node, skipPoint, pin, w, P, rs ++ R⟩ : Env E)) ⟨[], 0, 0, true⟩).s)).length
+      ¬ Arx.Rel (decode w) (slotWords w (ArxCPos.slotOf (cfgOf pins w A B) (A m) (B m) i)).1
+          (slotWords w (ArxCPos.slotOf (cfgOf pins w A B) (A m) (B m) i)).2.1
+          (slotWords w (ArxCPos.slotOf (cfgOf pins w A B) (A m) (B m) i)).2.2) :
+    ((tuples S (nOuter w + (1 + ((cfgOf pins w A B).sa + (cfgOf pins w A B).hv)))).filter (fun rs =>
+        (ArxC.receive (H := Model (⟨node, skipPt CF, pin, w, P, rs ++ R⟩ : Env E)) ⟨[], 0, 0, true⟩).ok &&
+          retOk pins w A B (ArxC.receive (H := Model (⟨node, skipPt CF, pin, w, P, rs ++ R⟩ : Env E)) ⟨[], 0, 0, true⟩).s)).length
         * S.length
       ≤ (((nV w - min 8 (nV w)) + (nM w - 1) + 255 + 3 * nV w) +
-          ((3 * nM w - 1) + 2 * ((cfgOf w A B).sa + (cfgOf w A B).hv)))
-        * S.length ^ (nOuter w + (1 + ((cfgOf w A B).sa + (cfgOf w A B).hv))) := by
-  have ht : regOk (vsOf w) (ArxCPos.tabC (cfgOf w A B)) = false := by
-    cases h : regOk (vsOf w) (ArxCPos.tabC (cfgOf w A B)) with
+          ((3 * nM w - 1) + 2 * ((cfgOf pins w A B).sa + (cfgOf pins w A B).hv)))
+        * S.length ^ (nOuter w + (1 + ((cfgOf pins w A B).sa + (cfgOf pins w A B).hv))) := by
+  have ht : regOk (vsOf w) (ArxCPos.tabC (cfgOf pins w A B)) = false := by
+    cases h : regOk (vsOf w) (ArxCPos.tabC (cfgOf pins w A B)) with
     | false => rfl
     | true =>
       obtain ⟨m, hm, i, hi, hn⟩ := hbad
       exact absurd (cons_rel w hok _ (fun k hk b hb => (regOk_tabC w hok A B).1 h m hm i hi k hk b hb)
         (hmul m hm i hi)) hn
-  exact receive_sound_full node pin w P R A B hp hn0 hn1 hnd hok S hS ht
+  exact receive_sound_full node pin w P R A B hp hc hn0 hn1 hnd hok S hS ht
 
 /-! ## At the receiver's constant tables -/
 
-/-- **`ax_node`'s nodes**: `Field::domain_node(i)` of `BinExt`, `BinExt::from_gf64(GF2_64(i))`,
-the element whose first coefficient is `i`. -/
-def nodeTab (i : Nat) : E := Dsig.BinField.BinExt320.ofWords i 0 0 0 0
+variable (CF) in
+/-- **`ax_node`'s nodes**: `Field::domain_node(i)`, `from_gf64(GF2_64(i))`: the constant `i` of
+`GF(2^64)` in `E` (`ArxSkipSound.cstF`; at `GF(2^320)` the element whose first coefficient is `i`,
+`ArxSkipSound.cstF_bin320`). -/
+def nodeTab (i : Nat) : E := Dsig.Compiler.ArxSkipSound.cstF CF i
 
-/-- **`ax_pin_pt`'s coordinates**: `SkipDomain::pin_point`, Lean `pinPoint`. -/
-def pinTab (i : Nat) : E := pinPoint.getD i zero
+variable (pins) in
+/-- **`ax_pin_pt`'s coordinates**: `SkipDomain::pin_point`, the field's pinned point
+(`Pinned.point`; at `GF(2^320)` `ArxSkip.pinPoint`). -/
+def pinTab (i : Nat) : E := pins.point.getD i zero
 
-theorem nodeTab_zero : nodeTab 0 = zero := by decide
+theorem nodeTab_zero : nodeTab CF 0 = zero := Dsig.Compiler.ArxSkipSound.cstF_zero
 
-theorem nodeTab_one : nodeTab 1 = one := by decide
+theorem nodeTab_one : nodeTab CF 1 = one := Dsig.Compiler.ArxSkipSound.cstF_one
 
-theorem nodeTab_distinct : NodesDistinct nodeTab 4 := by
-  intro i j hi hj h
-  obtain rfl | rfl | rfl | rfl : i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3 := by omega
-  all_goals obtain rfl | rfl | rfl | rfl : j = 0 ∨ j = 1 ∨ j = 2 ∨ j = 3 := by omega
-  all_goals first | rfl | exact absurd h (by decide)
+theorem nodeTab_distinct : NodesDistinct (nodeTab CF) 4 := fun _ _ hi hj h =>
+  Dsig.Compiler.ArxSkipSound.cstF_inj (Nat.lt_trans hi (by decide)) (Nat.lt_trans hj (by decide)) h
 
 /-- **`receive_sound_slots` at the receiver's constant tables**: the nodes and pinned coordinates
 the Rust kernels return (`nodeTab`, `pinTab`; `arx::lean::tests::the_kernels_return_the_lean_constants`
-pins the Rust side), so `hp`, `hn0`, `hn1`, `hnd` are discharged here. Hypotheses: `hok`, `hmul`,
+pins the Rust side), so `hp`, `hn0`, `hn1`, `hnd` are discharged here. Hypotheses: `hc` (the field's pinned count is
+the compiled receiver's `8`), `hok`, `hmul`,
 `hS`, `hbad` as `receive_sound_slots`'. -/
 theorem receive_sound_slots_tab (w : UInt64 → UInt64) (P : List E → Nat → List E) (R : List E)
-    (A B : Nat → Nat → Bool) (hok : ArxC.wordsOk (Wd w) = true)
+    (A B : Nat → Nat → Bool) (hc : pins.count = 8) (hok : ArxC.wordsOk (Wd w) = true)
     (hmul : ∀ m, m < nM w → ∀ i, i < 2 ^ (ArxC.lpOf (Wd w) (UInt64.ofNat m)).toNat →
-      MulAdviceOk (decode w) (slotWords w (ArxCPos.slotOf (cfgOf w A B) (A m) (B m) i)).1
-        (slotWords w (ArxCPos.slotOf (cfgOf w A B) (A m) (B m) i)).2.1)
+      MulAdviceOk (decode w) (slotWords w (ArxCPos.slotOf (cfgOf pins w A B) (A m) (B m) i)).1
+        (slotWords w (ArxCPos.slotOf (cfgOf pins w A B) (A m) (B m) i)).2.1)
     (S : List E) (hS : S.Nodup)
     (hbad : ∃ m, m < nM w ∧ ∃ i, i < 2 ^ (ArxC.lpOf (Wd w) (UInt64.ofNat m)).toNat ∧
-      ¬ Arx.Rel (decode w) (slotWords w (ArxCPos.slotOf (cfgOf w A B) (A m) (B m) i)).1
-          (slotWords w (ArxCPos.slotOf (cfgOf w A B) (A m) (B m) i)).2.1
-          (slotWords w (ArxCPos.slotOf (cfgOf w A B) (A m) (B m) i)).2.2) :
-    ((tuples S (nOuter w + (1 + ((cfgOf w A B).sa + (cfgOf w A B).hv)))).filter (fun rs =>
-        (ArxC.receive (H := Model (⟨nodeTab, skipPoint, pinTab, w, P, rs ++ R⟩ : Env E)) ⟨[], 0, 0, true⟩).ok &&
-          retOk w A B (ArxC.receive (H := Model (⟨nodeTab, skipPoint, pinTab, w, P, rs ++ R⟩ : Env E))
+      ¬ Arx.Rel (decode w) (slotWords w (ArxCPos.slotOf (cfgOf pins w A B) (A m) (B m) i)).1
+          (slotWords w (ArxCPos.slotOf (cfgOf pins w A B) (A m) (B m) i)).2.1
+          (slotWords w (ArxCPos.slotOf (cfgOf pins w A B) (A m) (B m) i)).2.2) :
+    ((tuples S (nOuter w + (1 + ((cfgOf pins w A B).sa + (cfgOf pins w A B).hv)))).filter (fun rs =>
+        (ArxC.receive (H := Model (⟨nodeTab CF, skipPt CF, pinTab pins, w, P, rs ++ R⟩ : Env E)) ⟨[], 0, 0, true⟩).ok &&
+          retOk pins w A B (ArxC.receive (H := Model (⟨nodeTab CF, skipPt CF, pinTab pins, w, P, rs ++ R⟩ : Env E))
             ⟨[], 0, 0, true⟩).s)).length
         * S.length
       ≤ (((nV w - min 8 (nV w)) + (nM w - 1) + 255 + 3 * nV w) +
-          ((3 * nM w - 1) + 2 * ((cfgOf w A B).sa + (cfgOf w A B).hv)))
-        * S.length ^ (nOuter w + (1 + ((cfgOf w A B).sa + (cfgOf w A B).hv))) :=
-  receive_sound_slots nodeTab pinTab w P R A B (fun _ _ => rfl) nodeTab_zero nodeTab_one nodeTab_distinct hok hmul
+          ((3 * nM w - 1) + 2 * ((cfgOf pins w A B).sa + (cfgOf pins w A B).hv)))
+        * S.length ^ (nOuter w + (1 + ((cfgOf pins w A B).sa + (cfgOf pins w A B).hv))) :=
+  receive_sound_slots (nodeTab CF) (pinTab pins) w P R A B (fun _ _ => rfl) hc nodeTab_zero nodeTab_one
+    nodeTab_distinct hok hmul
     S hS hbad
 
 #assert_std_axioms nodeTab_zero nodeTab_one nodeTab_distinct receive_sound_slots_tab

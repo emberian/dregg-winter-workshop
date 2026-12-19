@@ -11,7 +11,7 @@ import Dsig.Verifier.ArxCSound
   (`suf … 128`, `suf … 256`), the 128 bit weights `bwOf` and the 128 point weights `pwOf`.
 * `lag_bw`, `lag_pw`: read at `lagBW + j` and `lagPW + i` after any further pushes, they are
   `ArxSkipSound.lagW 128 j z` and `lagW 256 (128 + i) z` when the environment's skip points are
-  `ArxSkip.skipPoint` over `E = BinExt320` (`lagW_bits`, `lagW_points`): the bit weights of
+  `ArxSkipSound.skipPt CF` over `E = CF.E` (`lagW_bits`, `lagW_points`): the bit weights of
   `SkipDomain::bit_weights` and the point weights on `Λ` of `SkipDomain::point_weights`, with
   which the receiver forms `Q(λ)` (`ArxSkipSound.qAt`) and the side tables of the slot weights.
 
@@ -186,14 +186,18 @@ theorem lagList_pw (s rest : List F) (z : F) (i : Nat) (hi : i < 128) :
     getD_cur _ _ _ (257 + i) (by simp only [List.length_map, List.length_range] <;> omega), getD_cur _ _ _ (128 + i) (by simp only [List.length_map, List.length_range] <;> omega),
     getD_cur _ _ _ i (by simp only [List.length_map, List.length_range] <;> omega), getD_range_map _ _ _ hi]
 
-/-! ## At the skip domain of `GF(2^320)` -/
+/-! ## At the skip domain of a challenge field -/
 
-open Dsig.Compiler.ArxSkipSound (E lagW lagW_bits lagW_points)
+variable {CF : Dsig.BinField.ChallengeField}
+-- `E`: the challenge field's elements.
+set_option hygiene false in
+local notation "E" => Dsig.BinField.ChallengeField.E CF
+open Dsig.Compiler.ArxSkipSound (lagW lagW_bits lagW_points)
 
 /-- **The bit weights are `lagW 128`**: with the environment's skip points those of
-`Dsig.Compiler.ArxSkip.skipPoint`, `bwOf` is the Lagrange weight of `s_j` among the 128 points of
+`ArxSkipSound.skipPt CF`, `bwOf` is the Lagrange weight of `s_j` among the 128 points of
 `S` (`SkipDomain::bit_weights`). -/
-theorem bwOf_eq (env : Env E) (hs : env.skipPt = Dsig.Compiler.ArxSkip.skipPoint) (z : E) (j : Nat)
+theorem bwOf_eq (env : Env E) (hs : env.skipPt = (Dsig.Compiler.ArxSkipSound.skipPt CF)) (z : E) (j : Nat)
     (hj : j < 128) : bwOf env z j = lagW 128 j z := by
   rw [lagW_bits hj]
   unfold bwOf cOf lagD
@@ -201,7 +205,7 @@ theorem bwOf_eq (env : Env E) (hs : env.skipPt = Dsig.Compiler.ArxSkip.skipPoint
 
 /-- **The point weights are `lagW 256`** at the points `128 + i` of `Λ`
 (`SkipDomain::point_weights`' upper half). -/
-theorem pwOf_eq (env : Env E) (hs : env.skipPt = Dsig.Compiler.ArxSkip.skipPoint) (z : E) (i : Nat)
+theorem pwOf_eq (env : Env E) (hs : env.skipPt = (Dsig.Compiler.ArxSkipSound.skipPt CF)) (z : E) (i : Nat)
     (hi : i < 128) : pwOf env z i = lagW 256 (128 + i) z := by
   rw [lagW_points (by omega)]
   unfold pwOf cOf lagD

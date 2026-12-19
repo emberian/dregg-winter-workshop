@@ -23,7 +23,11 @@ namespace Dsig.Verifier.ArxCSlotsRun
 open Dsig.Piop Dsig.Piop.Twist CommRingOps LawfulCommRing
 open Dsig.Verifier.ArxCSound Dsig.Verifier.ArxCModel Dsig.Verifier.ArxCSlots
 open Dsig.Compiler
-open Dsig.Compiler.ArxSkipSound (E)
+variable {CF : Dsig.BinField.ChallengeField}
+-- `E`: the challenge field's elements.
+set_option hygiene false in
+local notation "E" => Dsig.BinField.ChallengeField.E CF
+variable {pins : Dsig.Compiler.ArxPinned.Pinned CF}
 
 set_option autoImplicit false
 
