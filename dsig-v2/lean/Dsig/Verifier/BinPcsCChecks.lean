@@ -52,16 +52,16 @@ theorem ofNat_beq (a : Nat) (x : UInt64) (ha : a < 2 ^ 64) : (UInt64.ofNat a == 
   · have : UInt64.ofNat a ≠ x := fun e => h (by rw [← e, toNat_ofNat_lt ha])
     simp [this, h]
 
-variable [Permutation] (ms : MerkleSuite) (r : Row) (hr : rowOk r = true) (pf : Proof) (claims : List (List E × E))
+variable [Permutation] (ms : MerkleSuite) (r : Row) (hr : rowOk r = true) (pf : Proof) (claims : List (List E × E)) {Xw : List Nat}
 
-local notation "W" => V (descriptorWords ms r) pf claims
+local notation "W" => V (descriptorWords ms r ++ Xw) pf claims
 
 include hr in
 /-- **The claim check**: one to 1,024 claims, each at a point of `bitVars` coordinates. -/
 theorem claimsOk_model (hK : claims.length < 2 ^ 64) (hlen : ∀ cl ∈ claims, cl.1.length < 2 ^ 64) :
     claimsOk W = !claimsBad r claims := by
   have hr' := RowOk.of hr
-  have hbv := bitVars_model ms r pf claims hr'
+  have hbv := bitVars_model (Xw := Xw) ms r pf claims hr'
   have hKt : (Ops.claim W 0 0).toNat = claims.length := toNat_ofNat_lt hK
   have hall : allFrom (Ops.claim W 0 0) (fun i => Ops.claim W 1 i == bitVars W) 0 = true ↔
       ∀ cl ∈ claims, cl.1.length = r.bitVars := by
@@ -120,8 +120,8 @@ include hr in
 theorem shapeOk_model (hK : claims.length < 2 ^ 64) (hlen : ∀ i, lengthM pf i < 2 ^ 64) :
     shapeOk W = !shapeBad r claims pf := by
   have hr' := RowOk.of hr
-  have hns := nStages_model ms r pf claims hr'
-  have hfv := finalVars_model ms r pf claims hr'
+  have hns := nStages_model (Xw := Xw) ms r pf claims hr'
+  have hfv := finalVars_model (Xw := Xw) ms r pf claims hr'
   have hp : ∀ i : UInt64, Ops.pword W 0 i = UInt64.ofNat (lengthM pf i.toNat) := fun _ => rfl
   have hc : Ops.claim W 0 0 = UInt64.ofNat claims.length := rfl
   have e0 := ofNat_beq _ (UInt64.ofNat claims.length) (hlen 0)
@@ -131,9 +131,9 @@ theorem shapeOk_model (hK : claims.length < 2 ^ 64) (hlen : ∀ i, lengthM pf i 
   have e4 := ofNat_beq _ ((1 <<< finalVars W) + 1) (hlen 4)
   have e5 := ofNat_beq _ (nStages W) (hlen 5)
   rw [toNat_ofNat_lt hK] at e0
-  rw [wordVars_model ms r pf claims hr'] at e1
+  rw [wordVars_model (Xw := Xw) ms r pf claims hr'] at e1
   rw [toNat_pred (UInt64.lt_iff_toNat_lt.2 (by rw [hns]; exact hr'.nst1)), hns] at e3
-  rw [totalFolds_model ms r pf claims hr'] at e2
+  rw [totalFolds_model (Xw := Xw) ms r pf claims hr'] at e2
   have h4 : ((1 : UInt64) <<< finalVars W + 1).toNat = 2 ^ r.finalVars + 1 := by
     have h32 := hr'.fv16
     have hpow : 2 ^ r.finalVars ≤ 2 ^ 16 := Nat.pow_le_pow_right (by decide) h32
@@ -155,7 +155,7 @@ theorem shapeOk_model (hK : claims.length < 2 ^ 64) (hlen : ∀ i, lengthM pf i 
 theorem powOk_model (hr : rowOk r = true) (hn : pf.nonce < 2 ^ 64) (hc : pf.canopies.length < 2 ^ 64) (w : UInt64) :
     powOk W w = (decide (r.powBits ≠ 0 ∨ pf.nonce = 0) && decide (w.toNat % 2 ^ r.powBits = 0) && pf.canopies.isEmpty) := by
   have hr' := RowOk.of hr
-  have hpb := powBits_model ms r pf claims hr'
+  have hpb := powBits_model (Xw := Xw) ms r pf claims hr'
   have hpow : 2 ^ r.powBits ≤ 2 ^ 63 := Nat.pow_le_pow_right (by decide) hr'.pow
   have hpw : powBits W = UInt64.ofNat r.powBits := rfl
   have hno : Ops.pword W 1 0 = UInt64.ofNat pf.nonce := by

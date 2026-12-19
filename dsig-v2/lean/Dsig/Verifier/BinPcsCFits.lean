@@ -155,31 +155,31 @@ theorem Fits.lengthM_lt {pf : Proof} (h : Fits pf) : ∀ i, lengthM pf i < 2 ^ 6
 
 section decode
 
-variable [Permutation] (ms : MerkleSuite) (r : Row) (hr : rowOk r = true) (claims : List (List E × E))
+variable [Permutation] (ms : MerkleSuite) (r : Row) (hr : rowOk r = true) (claims : List (List E × E)) {Xw : List Nat}
   (db : Nat) (bytes : Bytes) (pf : Proof) (hdec : decodeProof db bytes = some pf)
 include hr hdec
 
 /-- `BinPcsCCoins.coinsBound_model` on a parsed proof. -/
 theorem coinsBound_model_of_decode (hdb : ms.db ∈ digestWidths) (tk : Tok) :
     let c := Spine.BinPcsVerify.coinsBound ms r pf tk.tr
-    let tk' := BinPcsC.coinsBound (H := V (descriptorWords ms r) pf claims) tk
+    let tk' := BinPcsC.coinsBound (H := V (descriptorWords ms r ++ Xw) pf claims) tk
     tk'.s = tk.s ++ c.eta :: c.alpha :: BinPcsCCoins.pairsFlat c.rs ∧
       tk'.ws = tk.ws ++ (c.powWord :: c.qIdx).map UInt64.ofNat ∧ tk'.ok = tk.ok ∧ tk'.ds = tk.ds :=
   have hf := decodeProof_fits db bytes pf hdec
-  BinPcsCCoins.coinsBound_model (pf := pf) (claims := claims) ms r hr hdb hf.lanes64 (by have := hf.lanes; omega)
+  BinPcsCCoins.coinsBound_model (Xw := Xw) (pf := pf) (claims := claims) ms r hr hdb hf.lanes64 (by have := hf.lanes; omega)
     (by have := hf.final; omega) tk
 
 /-- `BinPcsCChecks.shapeOk_model` on a parsed proof. -/
 theorem shapeOk_model_of_decode (hK : claims.length < 2 ^ 64) :
-    shapeOk (V (descriptorWords ms r) pf claims) = !shapeBad r claims pf :=
-  BinPcsCChecks.shapeOk_model ms r hr pf claims hK (decodeProof_fits db bytes pf hdec).lengthM_lt
+    shapeOk (V (descriptorWords ms r ++ Xw) pf claims) = !shapeBad r claims pf :=
+  BinPcsCChecks.shapeOk_model (Xw := Xw) ms r hr pf claims hK (decodeProof_fits db bytes pf hdec).lengthM_lt
 
 /-- `BinPcsCChecks.powOk_model` on a parsed proof. -/
 theorem powOk_model_of_decode (w : UInt64) :
-    powOk (V (descriptorWords ms r) pf claims) w =
+    powOk (V (descriptorWords ms r ++ Xw) pf claims) w =
       (decide (r.powBits ≠ 0 ∨ pf.nonce = 0) && decide (w.toNat % 2 ^ r.powBits = 0) && pf.canopies.isEmpty) :=
   have hf := decodeProof_fits db bytes pf hdec
-  BinPcsCChecks.powOk_model ms r pf claims hr hf.nonce (by have := hf.canopies; omega) w
+  BinPcsCChecks.powOk_model (Xw := Xw) ms r pf claims hr hf.nonce (by have := hf.canopies; omega) w
 
 end decode
 

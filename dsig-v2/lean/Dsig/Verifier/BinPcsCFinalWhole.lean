@@ -121,7 +121,7 @@ theorem fcT_inner (tws : Subspaces) : ∀ (n tf D : Nat) (f : Nat → E),
 
 section words
 
-variable [Permutation] (words : List Nat) (pf : Proof) (claims : List (List E × E))
+variable [Permutation] (words : List Nat) (pf : Proof) (claims : List (List E × E)) {Xw : List Nat}
 
 local notation "W" => V words pf claims
 
@@ -334,9 +334,9 @@ end words
 
 section row
 
-variable [Permutation] (ms : MerkleSuite) (r : Row) (pf : Proof) (claims : List (List E × E))
+variable [Permutation] (ms : MerkleSuite) (r : Row) (pf : Proof) (claims : List (List E × E)) {Xw : List Nat}
 
-local notation "W" => V (descriptorWords ms r) pf claims
+local notation "W" => V (descriptorWords ms r ++ Xw) pf claims
 
 /-! ## The room the branch needs -/
 
@@ -345,7 +345,7 @@ most `2^24` positions, `(finalVars + 1) 2^(logInvRate - 1)` is below the count (
 wrap: `logInvRate < 32`, `finalVars ≤ 16`), so `finalVars + logInvRate ≤ 36`. -/
 theorem fcWhole_dF (hr : RowOk r) (np : Nat) (hnp : np < 2 ^ 24) (h : fcWhole W (UInt64.ofNat np) = true) :
     r.finalVars + r.logInvRate ≤ 36 := by
-  obtain ⟨efv, -, -, -, elir⟩ := BinPcsCFinalCheck.consts_eq ms r pf claims hr
+  obtain ⟨efv, -, -, -, elir⟩ := BinPcsCFinalCheck.consts_eq (Xw := Xw) ms r pf claims hr
   have hfv := hr.fv16; have hlir := hr.lir; have hlir1 := hr.lir1
   unfold fcWhole at h
   rw [efv, elir] at h
@@ -433,7 +433,7 @@ theorem fcLayers_model (hr : RowOk r) (L : List (GF2_64 × List GF2_64)) (hLl : 
       rw [m_getW, toNat_small (by omega), show rbN = rbN + 0 from rfl, hrow 0 (Nat.zero_le _), twiddle_zero, array_getD_toList]
       rfl
     rw [ho, m_pushW]
-    have htwA := twAll_model (descriptorWords ms r) pf claims L.toArray st rbN t.ws.length t.ws rfl hb 0
+    have htwA := twAll_model (descriptorWords ms r ++ Xw) pf claims L.toArray st rbN t.ws.length t.ws rfl hb 0
       { t with ws := t.ws ++ [gw (twiddle L.toArray st 0)] } (by simp)
       (fun k _ hk => by
         rw [show rbN + 1 + k = rbN + (k + 1) by omega, hrow (k + 1) (by omega), List.getD_cons_succ, getD_map_range _ _ _ _ (by omega), array_getD_toList])
@@ -443,7 +443,7 @@ theorem fcLayers_model (hr : RowOk r) (L : List (GF2_64 × List GF2_64)) (hLl : 
     dsimp only
     rw [m_len]
     dsimp only
-    obtain ⟨out, hout, hol, hov⟩ := fcLayer_model (descriptorWords ms r) pf claims L.toArray st
+    obtain ⟨out, hout, hol, hov⟩ := fcLayer_model (descriptorWords ms r ++ Xw) pf claims L.toArray st
       ({ t with ws := t.ws ++ (List.range (2 ^ hb)).map fun k => gw (twiddle L.toArray st k) } : Tok) src t.ws.length hb dF
       (by omega) (by omega) hsrc (by show t.s.length < _; omega) (by omega)
       (fun j hj => by
@@ -479,6 +479,7 @@ theorem fcLayers_model (hr : RowOk r) (L : List (GF2_64 × List GF2_64)) (hLl : 
 
 /-! ## The whole branch -/
 
+variable (Xw) in
 /-- The final check's statement on its whole-codeword branch (`fcWhole`: many positions). -/
 def WholeSpec (pre : List UInt64) : Prop :=
   ∀ (t : Tok) (X : List UInt64) (pq pfi : Nat) (lq : List Nat) (lf : List E),
@@ -498,11 +499,11 @@ def WholeSpec (pre : List UInt64) : Prop :=
 below `2^40`, the compiled branch (`fcFill`, `fcLayers`, `finalAtGo`) keeps the verdict exactly
 when every fold equals `finalCodeword`'s entry at its position. -/
 theorem wholeSpec_holds (hr : RowOk r) (hfin : pf.final.length = 2 ^ r.finalVars + 1) (pre : List UInt64)
-    (hpre : pre.length < 2 ^ 40) : WholeSpec ms r pf claims pre := by
+    (hpre : pre.length < 2 ^ 40) : WholeSpec ms r pf claims Xw pre := by
   intro t X pq pfi lq lf hws hpv hp64 hpd hpq hfi hfo hpfi hfl hq24 hs hw hwh
-  have hdF := fcWhole_dF ms r pf claims hr lq.length hq24 hwh
+  have hdF := fcWhole_dF (Xw := Xw) ms r pf claims hr lq.length hq24 hwh
   have hfv16 := hr.fv16; have hlir1 := hr.lir1; have hfvw := hr.fv; have hbv := hr.bv70
-  obtain ⟨efv, etf, ed0, -, elir⟩ := BinPcsCFinalCheck.consts_eq ms r pf claims hr
+  obtain ⟨efv, etf, ed0, -, elir⟩ := BinPcsCFinalCheck.consts_eq (Xw := Xw) ms r pf claims hr
   obtain ⟨hLl, -⟩ := BinPcsCFinalAt.twBases_facts r
   generalize hLd : (twBases (d0 r) (wordVars r + 1)).toList = L at *
   have hLa : twBases (d0 r) (wordVars r + 1) = L.toArray := by rw [← hLd, Array.toArray_toList]
@@ -523,12 +524,12 @@ theorem wholeSpec_holds (hr : RowOk r) (hfin : pf.final.length = 2 ^ r.finalVars
   have hD36 : 2 ^ dF ≤ 2 ^ 36 := Nat.pow_le_pow_right (by decide) hdF
   have hfD : (r.finalVars + 1) * 2 ^ dF ≤ 17 * 2 ^ 36 := Nat.mul_le_mul (by omega) hD36
   have hlit : (17 : Nat) * 2 ^ 36 + 2 ^ 36 + 2 ^ 55 < 2 ^ 61 := by decide
-  obtain ⟨mid, hmid, hml, hmv⟩ := fcFill_model (descriptorWords ms r) pf claims (r.finalVars + 1)
+  obtain ⟨mid, hmid, hml, hmv⟩ := fcFill_model (descriptorWords ms r ++ Xw) pf claims (r.finalVars + 1)
     (2 ^ (dF - (r.finalVars + 1))) (by omega) (Nat.pow_lt_pow_right (by decide) (by omega)) (2 ^ (r.finalVars + 1)) 0 t
     (by have : 2 ^ (r.finalVars + 1) ≤ 2 ^ 17 := Nat.pow_le_pow_right (by decide) (by omega); omega)
   rw [show UInt64.ofNat 0 = (0 : UInt64) from rfl] at hmid
   rw [hmid, hrep] at *
-  obtain ⟨s', ws', c, hlay, hsl, hwl', -, hcl, hcv⟩ := fcLayers_model ms r pf claims hr L hLl pre hpre dF hdF (by omega) hdFd
+  obtain ⟨s', ws', c, hlay, hsl, hwl', -, hcl, hcv⟩ := fcLayers_model (Xw := Xw) ms r pf claims hr L hLl pre hpre dF hdF (by omega) hdFd
     (r.finalVars + 1) t.s.length X ({ t with s := t.s ++ mid } : Tok) f (Nat.le_refl _) hws
     (fun k hk => by
       show (t.s ++ mid).getD _ zero = _
@@ -543,7 +544,7 @@ theorem wholeSpec_holds (hr : RowOk r) (hfin : pf.final.length = 2 ^ r.finalVars
     have := hcl (by omega); simp only [List.length_append] at this; omega
   rw [List.length_append, List.length_append, hlen, BinPcsCClimb.sub_ofNat (Nat.le_add_left _ _) (by omega),
     Nat.add_sub_cancel]
-  have hfa := finalAtGo_model (descriptorWords ms r) pf claims c (2 ^ dF) (fcT L.toArray (totalFolds r) (r.finalVars + 1) dF f)
+  have hfa := finalAtGo_model (descriptorWords ms r ++ Xw) pf claims c (2 ^ dF) (fcT L.toArray (totalFolds r) (r.finalVars + 1) dF f)
     pq pfi lq lf lq.length 0 ({ t with s := t.s ++ mid ++ s', ws := t.ws ++ ws' } : Tok) (by omega) hcv (by omega)
     (fun j hj => by
       show (t.ws ++ ws').getD _ 0 = _
@@ -581,25 +582,25 @@ check against `finalCodeword`, for every row with `RowOk`, every final polynomia
 length (`shapeBad` false) and every word list before the twiddle table below `2^40`. -/
 theorem finalCheck_model (hr : RowOk r) (hfin : pf.final.length = 2 ^ r.finalVars + 1) (pre : List UInt64)
     (hpre : pre.length < 2 ^ 40) :
-    BinPcsCQuery.FinalCheckSpec ms r pf claims pre (d0 r) (twBases (d0 r) (wordVars r + 1)).toList
+    BinPcsCQuery.FinalCheckSpec ms r pf claims Xw pre (d0 r) (twBases (d0 r) (wordVars r + 1)).toList
       (finOf (finalCodeword r (twBases (d0 r) (wordVars r + 1)) pf.final)) := by
   intro t X pq pfi lq lf hws hpv hp64 hpd hpq hfi hfo hpfi hfl hq24 hs hw
   by_cases hwh : fcWhole W (UInt64.ofNat lq.length) = true
-  · exact wholeSpec_holds ms r pf claims hr hfin pre hpre t X pq pfi lq lf hws hpv hp64 hpd hpq hfi hfo hpfi hfl hq24 hs hw hwh
+  · exact wholeSpec_holds (Xw := Xw) ms r pf claims hr hfin pre hpre t X pq pfi lq lf hws hpv hp64 hpd hpq hfi hfo hpfi hfl hq24 hs hw hwh
   · obtain ⟨hLl, hL⟩ := BinPcsCFinalAt.twBases_facts r
     generalize hLd : (twBases (d0 r) (wordVars r + 1)).toList = L at *
     have hLa : twBases (d0 r) (wordVars r + 1) = L.toArray := by rw [← hLd, Array.toArray_toList]
     rw [hLa]
     have hfv16 := hr.fv16; have hbv := hr.bv70; have hfvw := hr.fv
     have hwve : wordVars r = r.bitVars - 6 := rfl
-    obtain ⟨efv, -, -, -, -⟩ := BinPcsCFinalCheck.consts_eq ms r pf claims hr
+    obtain ⟨efv, -, -, -, -⟩ := BinPcsCFinalCheck.consts_eq (Xw := Xw) ms r pf claims hr
     unfold finalCheck
     simp only [Bool.not_eq_true] at hwh
     simp only [hwh, Bool.false_eq_true, ↓reduceIte, m_pushW, m_len]
-    rw [efv, BinPcsCClimb.shl_ofNat (by omega), BinPcsCFinalCheck.pushExts_model (descriptorWords ms r) pf claims 3 (2 ^ r.finalVars) t
+    rw [efv, BinPcsCClimb.shl_ofNat (by omega), BinPcsCFinalCheck.pushExts_model (descriptorWords ms r ++ Xw) pf claims 3 (2 ^ r.finalVars) t
       (Nat.pow_lt_pow_right (by decide) (by omega))]
     have hp16 : 2 ^ r.finalVars ≤ 2 ^ 16 := Nat.pow_le_pow_right (by decide) hfv16
-    obtain ⟨s', he⟩ := BinPcsCFinalCheck.finalGo_model ms r pf claims hr L hL (by omega) pre X hpre t.s.length pq pfi lq lf lq.length 0
+    obtain ⟨s', he⟩ := BinPcsCFinalCheck.finalGo_model (Xw := Xw) ms r pf claims hr L hL (by omega) pre X hpre t.s.length pq pfi lq lf lq.length 0
       { t with s := t.s ++ (List.range (2 ^ r.finalVars)).map fun j => pextM pf 3 (UInt64.ofNat j) } (by omega) hq24 hws
       (fun k hk => by
         show (t.s ++ _).getD _ zero = _

@@ -59,9 +59,9 @@ theorem coin_at (pre X : List E) (eta alpha : E) (rs : List (E × E)) (j : Nat) 
   rw [getD_prefix _ _ _ (by omega), getD_prefix _ _ _ (by omega), h1, h2]
   exact ⟨rfl, rfl⟩
 
-variable [Permutation] (ms : MerkleSuite) (r : Row) (pf : Proof) (claims : List (List E × E))
+variable [Permutation] (ms : MerkleSuite) (r : Row) (pf : Proof) (claims : List (List E × E)) {Xw : List Nat}
 
-local notation "W" => V (descriptorWords ms r) pf claims
+local notation "W" => V (descriptorWords ms r ++ Xw) pf claims
 
 /-- The last value of a token's scratch list, read back at `len - 1`. -/
 theorem get_last' (tk : Tok) (L : List E) (x : E) (hs : tk.s = L ++ [x]) (h : L.length + 1 < 2 ^ 64) :
@@ -102,12 +102,12 @@ theorem sumcheckC_model (hr : rowOk r = true) (hcl : claimsBad r claims = false)
     rw [hs]; simp [pairsFlat_length, hcrs]; omega
   -- the statement's numbers
   have hwvU : BinPcsC.wordVars W = UInt64.ofNat (r.bitVars - 6) := by
-    rw [← wordVars_model ms r pf claims hr', UInt64.ofNat_toNat]
+    rw [← wordVars_model (Xw := Xw) ms r pf claims hr', UInt64.ofNat_toNat]
   have htfU : BinPcsC.totalFolds W = UInt64.ofNat (r.bitVars - 6 - r.finalVars) := by
     apply UInt64.toNat_inj.1
-    rw [totalFolds_model ms r pf claims hr', toNat_small (by omega)]; rfl
+    rw [totalFolds_model (Xw := Xw) ms r pf claims hr', toNat_small (by omega)]; rfl
   have hfvU : finalVars W = UInt64.ofNat r.finalVars := by
-    rw [← finalVars_model ms r pf claims hr', UInt64.ofNat_toNat]
+    rw [← finalVars_model (Xw := Xw) ms r pf claims hr', UInt64.ofNat_toNat]
   have hKU : Ops.claim W 0 0 = UInt64.ofNat claims.length := rfl
   have heta : Ops.get (H := W) tk (UInt64.ofNat pre.length) = c.eta := by
     rw [m_get, toNat_small (by omega), hs, show pre.length = pre.length + 0 from rfl, getD_block]; rfl
@@ -124,7 +124,7 @@ theorem sumcheckC_model (hr : rowOk r = true) (hcl : claimsBad r claims = false)
       toNat_small (by omega), toNat_small (by omega), toNat_small (by omega)]
     omega
   -- the combined lanes
-  have hpc := pushComb_model (descriptorWords ms r) pf claims c.eta claims.length (by omega) 0 64 (by omega) tk
+  have hpc := pushComb_model (descriptorWords ms r ++ Xw) pf claims c.eta claims.length (by omega) 0 64 (by omega) tk
   rw [show (UInt64.ofNat 0 : UInt64) = 0 from rfl, show (UInt64.ofNat 64 : UInt64) = 64 from rfl] at hpc
   generalize hcomb : (List.range' 0 64).map (combinedProverLane claims.length (laneEvalsOf pf) (show E from c.eta)) = comb at hpc
   have hcombl : comb.length = 64 := by rw [← hcomb]; simp
@@ -132,7 +132,7 @@ theorem sumcheckC_model (hr : rowOk r = true) (hcl : claimsBad r claims = false)
   have hs2l : tk2.s.length = tk.s.length + 64 := by rw [← htk2]; simp [hcombl]
   have hs2 : tk2.s = pre ++ c.eta :: c.alpha :: pairsFlat c.rs ++ comb := by rw [← htk2]; show tk.s ++ comb = _; rw [hs]
   -- the claim the rounds end at
-  have hsig := sigGo_model (descriptorWords ms r) pf claims tk2 tk.s.length (by omega) c.alpha 320 0 (by omega)
+  have hsig := sigGo_model (descriptorWords ms r ++ Xw) pf claims tk2 tk.s.length (by omega) c.alpha 320 0 (by omega)
   have hsig' : (show E from sigGo (H := W) tk2 (UInt64.ofNat tk.s.length) c.alpha (UInt64.ofNat 0) (UInt64.ofNat 320)) =
       sigmaOf pf claims.length c.eta c.alpha := by
     rw [hsig, sigmaOf_eq]
@@ -149,7 +149,7 @@ theorem sumcheckC_model (hr : rowOk r = true) (hcl : claimsBad r claims = false)
         List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_range' hu]
       simp only [Option.map_some, Option.getD_some, Nat.zero_add, Nat.one_mul]
     rw [hcl]
-  have hloop := claimLoop_model (descriptorWords ms r) pf claims tk2 (pre.length + 2) (r.bitVars - 6 - r.finalVars)
+  have hloop := claimLoop_model (descriptorWords ms r ++ Xw) pf claims tk2 (pre.length + 2) (r.bitVars - 6 - r.finalVars)
     (by omega) (r.bitVars - 6) 0 (sigGo (H := W) tk2 (UInt64.ofNat tk.s.length) c.alpha (UInt64.ofNat 0) (UInt64.ofNat 320))
     (by omega)
   rw [hsig'] at hloop
@@ -164,7 +164,7 @@ theorem sumcheckC_model (hr : rowOk r = true) (hcl : claimsBad r claims = false)
     rw [hs2, a1, a2]
   rw [hrs] at hloop
   -- `P_low~(r_tail)`
-  obtain ⟨mf, hmfl, hfe⟩ := finalEvalC_model (descriptorWords ms r) pf claims r.finalVars hfv16 (by omega)
+  obtain ⟨mf, hmfl, hfe⟩ := finalEvalC_model (descriptorWords ms r ++ Xw) pf claims r.finalVars hfv16 (by omega)
     (pre.length + 2 + 2 * (r.bitVars - 6 - r.finalVars)) r.finalVars
     (fun j => (c.rs.getD (r.bitVars - 6 - r.finalVars + j) (zero, zero)).1) tk2
     (fun j hj => by
@@ -191,9 +191,9 @@ theorem sumcheckC_model (hr : rowOk r = true) (hcl : claimsBad r claims = false)
   have hp16 : 2 ^ r.finalVars * (r.finalVars + 2) ≤ 2 ^ 16 * 18 :=
     Nat.mul_le_mul (Nat.pow_le_pow_right (by decide) hfv16) (by omega)
   have hfe' : Ops.get (H := W) tk3 (Ops.len (H := W) tk3 - 1) = FE :=
-    get_last' ms r pf claims tk3 (tk2.s ++ mf) FE (by rw [← htk3]) (by rw [List.length_append, hs2l]; omega)
+    get_last' (Xw := Xw) ms r pf claims tk3 (tk2.s ++ mf) FE (by rw [← htk3]) (by rw [List.length_append, hs2l]; omega)
   -- `W~(r')`
-  obtain ⟨mw, wsx, hmwl, hwxl, hwe⟩ := wEvalC_model (descriptorWords ms r) pf claims c.eta c.alpha (pre.length + 2) (r.bitVars - 6)
+  obtain ⟨mw, wsx, hmwl, hwxl, hwe⟩ := wEvalC_model (descriptorWords ms r ++ Xw) pf claims c.eta c.alpha (pre.length + 2) (r.bitVars - 6)
     (by omega) (c.rs.map Prod.fst) (by simp [hcrs]) hcl6 hK tk3
     (fun j hj => by
       obtain ⟨a1, -⟩ := coin_at pre (comb ++ mf ++ [FE]) c.eta c.alpha c.rs j (by omega)
@@ -211,7 +211,7 @@ theorem sumcheckC_model (hr : rowOk r = true) (hcl : claimsBad r claims = false)
   have hwe' : ∀ tk4 : Tok, tk4 = { tk3 with s := tk3.s ++ mw ++ [WV], ws := tk3.ws ++ wsx } →
       Ops.get (H := W) tk4 (Ops.len (H := W) tk4 - 1) = WV := by
     intro tk4 h4
-    refine get_last' ms r pf claims tk4 (tk3.s ++ mw) WV (by rw [h4]) ?_
+    refine get_last' (Xw := Xw) ms r pf claims tk4 (tk3.s ++ mw) WV (by rw [h4]) ?_
     rw [List.length_append, hs3l]
     have hX : 30000 * claims.length ≤ 30000 * 1024 := Nat.mul_le_mul_left _ hK
     generalize 30000 * claims.length = X at hmwl hX
@@ -231,7 +231,7 @@ theorem sumcheckC_model (hr : rowOk r = true) (hcl : claimsBad r claims = false)
     omega
   unfold sumcheckC
   dsimp only
-  rw [heta, halpha, hwvU, htfU, hfvU, hKU, hc2, hrb, hnt, hpc, m_len (descriptorWords ms r) pf claims tk]
+  rw [heta, halpha, hwvU, htfU, hfvU, hKU, hc2, hrb, hnt, hpc, m_len (descriptorWords ms r ++ Xw) pf claims tk]
   rw [hfe, hfe', hwe, hwe' _ rfl, m_assertZero]
   obtain ⟨e1, e2, e3, e4, e5⟩ := hf3
   simp only [Tok.mk.injEq, e1, e2, e3, e4, e5, hs3', List.append_assoc, true_and, and_true]
@@ -298,27 +298,27 @@ theorem algebra_model (hr : rowOk r = true) (hdb : ms.db ∈ digestWidths) (byte
   obtain ⟨hcrs, hpw⟩ := coinsBound_facts ms r pf hr tk.tr
   have hql : (coinsBound ms r pf tk.tr).qIdx.length = r.queries := by
     rw [coinsBound_eq (pf := pf)]; exact sampleQueries_length _ _ _
-  have hcb0 := BinPcsCFits.coinsBound_model_of_decode ms r hr claims ms.db bytes pf hdec hdb tk
+  have hcb0 := BinPcsCFits.coinsBound_model_of_decode (Xw := Xw) ms r hr claims ms.db bytes pf hdec hdb tk
   dsimp only at hcb0
   obtain ⟨hs1, hws1, hok1, hds1⟩ := hcb0
   generalize coinsBound ms r pf tk.tr = c at hcrs hpw hs1 hws1 hql ⊢
   generalize htk1 : BinPcsC.coinsBound (H := W) tk = tk1 at hs1 hws1 hok1 hds1
-  have hcols := colsC_model (descriptorWords ms r) pf claims (by omega) h6 tk1
+  have hcols := colsC_model (descriptorWords ms r ++ Xw) pf claims (by omega) h6 tk1
   have hrq := hr'.q
-  obtain ⟨sx, wsx, hsxl, hwxl, hsc⟩ := sumcheckC_model ms r pf claims hr hcb hsb c hcrs tk.s
+  obtain ⟨sx, wsx, hsxl, hwxl, hsc⟩ := sumcheckC_model (Xw := Xw) ms r pf claims hr hcb hsb c hcrs tk.s
     ({ tk1 with ok := tk1.ok && colsOk claims pf } : Tok) hs1
     (by show tk1.s.length < _; rw [hs1]; simp [pairsFlat_length, hcrs]; have := hr'.bv70; omega)
     (by show tk1.ws.length < _; rw [hws1]; simp [hql]; omega)
   refine ⟨tk1.tr, tk1.last, sx, wsx, hsxl, hwxl, ?_⟩
   unfold algebra
   dsimp only
-  rw [m_len (descriptorWords ms r) pf claims tk, m_lenW (descriptorWords ms r) pf claims tk, htk1, hcols, hsc]
+  rw [m_len (descriptorWords ms r ++ Xw) pf claims tk, m_lenW (descriptorWords ms r ++ Xw) pf claims tk, htk1, hcols, hsc]
   have hgw : ∀ T : Tok, T.ws = tk1.ws ++ wsx → Ops.getW (H := W) T (UInt64.ofNat tk.ws.length) = UInt64.ofNat c.powWord := by
     intro T hT
     rw [m_getW, toNat_small (by omega), hT, hws1, List.append_assoc, List.getD_eq_getElem?_getD,
       List.getElem?_append_right (by omega)]
     simp
-  rw [hgw _ rfl, BinPcsCFits.powOk_model_of_decode ms r hr claims ms.db bytes pf hdec, toNat_small hpw]
+  rw [hgw _ rfl, BinPcsCFits.powOk_model_of_decode (Xw := Xw) ms r hr claims ms.db bytes pf hdec, toNat_small hpw]
   split
   · rename_i hp
     simp only [Bool.and_eq_true, decide_eq_true_eq, List.isEmpty_iff] at hp
@@ -359,13 +359,13 @@ theorem algebraChecked_model (hr : rowOk r = true) (hdb : ms.db ∈ digestWidths
         sumcheckOk r claims pf (coinsBound ms r pf tk.tr) = true ∧ (r.powBits = 0 → pf.nonce = 0) ∧
         (coinsBound ms r pf tk.tr).powWord % 2 ^ r.powBits = 0 ∧ pf.canopies = [])) := by
   unfold algebraChecked
-  rw [BinPcsCCoins.wordsOk_model pf claims ms r hr, room_true ms r pf claims tk (by omega) (by omega),
-    BinPcsCChecks.claimsOk_model ms r hr pf claims hcs.1 hcs.2,
-    BinPcsCFits.shapeOk_model_of_decode ms r hr claims ms.db bytes pf hdec hcs.1]
+  rw [BinPcsCCoins.wordsOk_model (Xw := Xw) pf claims ms r hr, room_true (Xw := Xw) ms r pf claims tk (by omega) (by omega),
+    BinPcsCChecks.claimsOk_model (Xw := Xw) ms r hr pf claims hcs.1 hcs.2,
+    BinPcsCFits.shapeOk_model_of_decode (Xw := Xw) ms r hr claims ms.db bytes pf hdec hcs.1]
   cases hcb : claimsBad r claims
   · cases hsb : shapeBad r claims pf
     · simp only [Bool.not_false, Bool.and_self, ↓reduceIte]
-      obtain ⟨_, _, _, _, -, -, he⟩ := algebra_model ms r pf claims hr hdb bytes hdec hcs hcb hsb tk hl hw
+      obtain ⟨_, _, _, _, -, -, he⟩ := algebra_model (Xw := Xw) ms r pf claims hr hdb bytes hdec hcs hcb hsb tk hl hw
       rw [he]
       simp
     · simp only [Bool.not_false, Bool.not_true, Bool.and_false, Bool.false_eq_true, ↓reduceIte]

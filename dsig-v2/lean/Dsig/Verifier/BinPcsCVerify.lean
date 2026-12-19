@@ -124,9 +124,9 @@ theorem map_range_getD {α β : Type} (g : α → β) (l : List α) (d : α) :
 
 section model
 
-variable [Permutation] (ms : MerkleSuite) (r : Row) (pf : Proof) (claims : List (List E × E))
+variable [Permutation] (ms : MerkleSuite) (r : Row) (pf : Proof) (claims : List (List E × E)) {Xw : List Nat}
 
-local notation "W" => V (descriptorWords ms r) pf claims
+local notation "W" => V (descriptorWords ms r ++ Xw) pf claims
 
 omit [Permutation] in
 /-- Stage `0`'s base symbols as the proof's values `pext 4 j`. -/
@@ -140,24 +140,24 @@ theorem fold0_eq (hr : RowOk r) : fold W 0 = UInt64.ofNat (r.folds.headD 0) := b
   apply UInt64.toNat_inj.1
   have := hr.f0
   have := hr.d0
-  rw [fold_model ms r pf claims hr 0 (by decide), toNat_small (by omega)]
+  rw [fold_model (Xw := Xw) ms r pf claims hr 0 (by have := hr.nst1; simp; omega), toNat_small (by omega)]
   show r.folds.getD 0 0 = _
   cases r.folds <;> rfl
 
 theorem d0_eq (hr : RowOk r) : BinPcsC.d0 W = UInt64.ofNat (d0 r) := by
   apply UInt64.toNat_inj.1
   have hd0e : Spine.BinPcsVerify.d0 r = r.bitVars - 6 + r.logInvRate := rfl
-  rw [d0_model ms r pf claims hr, toNat_small (by have := hr.d0; omega), hd0e]
+  rw [d0_model (Xw := Xw) ms r pf claims hr, toNat_small (by have := hr.d0; omega), hd0e]
 
 theorem wv1_eq (hr : RowOk r) : BinPcsC.wordVars W + 1 = UInt64.ofNat (wordVars r + 1) := by
   rw [← BinPcsCSigma.ofNat_add_one]; congr 1
   apply UInt64.toNat_inj.1
   have hwve : Spine.BinPcsVerify.wordVars r = r.bitVars - 6 := rfl
-  rw [wordVars_model ms r pf claims hr, toNat_small (by have := hr.bv70; omega)]; exact hwve.symm
+  rw [wordVars_model (Xw := Xw) ms r pf claims hr, toNat_small (by have := hr.bv70; omega)]; exact hwve.symm
 
 theorem nStages_eq (hr : RowOk r) : nStages W = UInt64.ofNat r.folds.length := by
   apply UInt64.toNat_inj.1
-  rw [nStages_model ms r pf claims hr, toNat_small (by have := hr.nst; omega)]
+  rw [nStages_model (Xw := Xw) ms r pf claims hr, toNat_small (by have := hr.nst; omega)]
 
 /-- **The compiled query phase decides as `queryPhase`.** At the model instance over any
 `Permutation`, with the twiddle table `rowWords (d0 r) (twBases …)` from word `pre.length`, the
@@ -174,7 +174,7 @@ theorem queryStages_model (hr : RowOk r) (hfit : Fits pf) (hdb : ms.db ∈ diges
     (rFold : List (E × E)) (hrf : rFold.length = totalFolds r) (qIdx : List Nat)
     (hq24 : qIdx.length < 2 ^ 24) (hqlt : ∀ q ∈ qIdx, q < 2 ^ (d0 r - r.folds.headD 0))
     (pre : List UInt64) (hpre : pre.length < 2 ^ 40)
-    (hfin : FinalCheckSpec ms r pf claims pre (d0 r) (twBases (d0 r) (wordVars r + 1)).toList
+    (hfin : FinalCheckSpec ms r pf claims Xw pre (d0 r) (twBases (d0 r) (wordVars r + 1)).toList
       (finOf (finalCodeword r (twBases (d0 r) (wordVars r + 1)) pf.final)))
     (c0 : Nat) (hc0 : c0 + 3 + 2 * totalFolds r < 2 ^ 40) (tk : Tok) (X : List UInt64)
     (hws : tk.ws = pre ++ rowWords (d0 r) (twBases (d0 r) (wordVars r + 1)).toList ++ X)
@@ -239,8 +239,8 @@ theorem queryStages_model (hr : RowOk r) (hfit : Fits pf) (hdb : ms.db ∈ diges
   -- the shape check
   unfold queryStages
   dsimp only
-  rw [fold0_eq ms r pf claims hr, hf0, nStages_eq ms r pf claims hr, BinPcsCMerkle.shl_ofNat' (by omega) (by omega)]
-  obtain ⟨hpw4, hpw5⟩ := BinPcsCQuery.m_pword45 ms r pf claims 0 (by decide)
+  rw [fold0_eq (Xw := Xw) ms r pf claims hr, hf0, nStages_eq (Xw := Xw) ms r pf claims hr, BinPcsCMerkle.shl_ofNat' (by omega) (by omega)]
+  obtain ⟨hpw4, hpw5⟩ := BinPcsCQuery.m_pword45 (Xw := Xw) ms r pf claims 0 (by decide)
   rw [show UInt64.ofNat 0 = (0 : UInt64) from rfl] at hpw4 hpw5
   have hpw05 : Ops.pword W 0 5 = UInt64.ofNat pf.openings.length := rfl
   have hcond : (Ops.pword W 0 5 == UInt64.ofNat r.folds.length && Ops.pword W 4 0 == UInt64.ofNat (qs.length * 2 ^ f0) &&
@@ -255,30 +255,30 @@ theorem queryStages_model (hr : RowOk r) (hfit : Fits pf) (hdb : ms.db ∈ diges
   · rw [if_pos hsh]
     simp only [Bool.and_eq_true, beq_iff_eq] at hsh
     obtain ⟨⟨h1, h2⟩, h3⟩ := hsh
-    rw [d0_eq ms r pf claims hr, BinPcsCClimb.sub_ofNat hf0d (by omega)]
+    rw [d0_eq (Xw := Xw) ms r pf claims hr, BinPcsCClimb.sub_ofNat hf0d (by omega)]
     -- stage 0's Merkle check
     have hsplit := BinPcsCQuery.ws_split tk.ws qb (qs.map UInt64.ofNat) (fun i hi => by
       simp only [List.length_map] at hi
       rw [hqs i hi, BinPcsCStages.getD_at _ _ _ hi, BinPcsCStages.getD_at _ _ _ (by simpa using hi), List.getElem_map])
       (by simp; omega)
-    obtain ⟨ws1, ds1, hms, hb1⟩ := BinPcsCMerkle.merkleStage_model (descriptorWords ms r) pf claims 0 (d0 r - f0) f0 0
+    obtain ⟨ws1, ds1, hms, hb1⟩ := BinPcsCMerkle.merkleStage_model (descriptorWords ms r ++ Xw) pf claims 0 (d0 r - f0) f0 0
       (by decide) (by omega) (by omega) (by simp only [BinPcsCClimb.sibsOf]; rw [← hh0]; omega) (tk.ws.take qb)
       (qs.map UInt64.ofNat) (tk.ws.drop (qb + (qs.map UInt64.ofNat).length)) tk hsplit (by simp; omega)
       (by simp; omega) (by omega) rh hrh
     simp only [List.length_take, List.length_map, Nat.min_eq_left (show qb ≤ tk.ws.length by omega)] at hms
     rw [show UInt64.ofNat 0 = (0 : UInt64) from rfl] at hms
     rw [hms]
-    have hroot0 : decide (BinPcsCMerkle.stageRootOk (descriptorWords ms r) pf 0 (d0 r - f0) 0 f0 (qs.map UInt64.ofNat) tk.s
+    have hroot0 : decide (BinPcsCMerkle.stageRootOk (descriptorWords ms r ++ Xw) pf 0 (d0 r - f0) 0 f0 (qs.map UInt64.ofNat) tk.s
         (tk.ds.getD rh.toNat [])) = root0Of ms r root pf qs := by
       unfold root0Of BinPcsCMerkle.stageRootOk
-      rw [hroot, hf0, suiteW_descriptorWords ms r hdb,
+      rw [hroot, hf0, suiteW_descriptorWords ms r Xw hdb,
         ← BinPcsCMerkle.leaves_eq_model ms pf tk.s 0 f0 qs hqlt64 (by rw [hB]; exact h2)]
       simp only [BinPcsCClimb.sibsOf, hh0]
     rw [hroot0]
     generalize hok : (tk.ok && root0Of ms r root pf qs) = okv
     -- stage 0's symbols, as elements
     simp only [m_len, m_lenW]
-    rw [pushExts_model (descriptorWords ms r) pf claims 4 (qs.length * 2 ^ f0) _ (by omega)]
+    rw [pushExts_model (descriptorWords ms r ++ Xw) pf claims 4 (qs.length * 2 ^ f0) _ (by omega)]
     have hpush : (List.range (qs.length * 2 ^ f0)).map (fun j => pextM pf 4 (UInt64.ofNat j)) = B.map ofLimb0 := by
       rw [← h2, ← map_range_getD ofLimb0 B zero]
       apply List.map_congr_left
@@ -287,9 +287,9 @@ theorem queryStages_model (hr : RowOk r) (hfit : Fits pf) (hdb : ms.db ∈ diges
       rw [pext4_eq pf j (by omega), hB]
     rw [hpush]
     simp only [List.length_append]
-    rw [wv1_eq ms r pf claims hr, ← hLl, BinPcsCFold.sub1_ofNat hr.nst1 (by have := hr.nst; omega)]
+    rw [wv1_eq (Xw := Xw) ms r pf claims hr, ← hLl, BinPcsCFold.sub1_ofNat hr.nst1 (by have := hr.nst; omega)]
     -- stage 0's folds
-    have hfg := BinPcsCStages.foldsGo_model (descriptorWords ms r) pf claims (d0 r) (by omega) L hL (by omega) pre hpre
+    have hfg := BinPcsCStages.foldsGo_model (descriptorWords ms r ++ Xw) pf claims (d0 r) (by omega) L hL (by omega) pre hpre
       c0 f0 0 rFold.toArray hk16 (by omega) (by omega) qb tk.s.length qs
       (fun j => ((B.map ofLimb0).drop (j * 2 ^ f0)).take (2 ^ f0))
       (fun q hq => by have := hq64 q hq; omega)
@@ -329,7 +329,7 @@ theorem queryStages_model (hr : RowOk r) (hfit : Fits pf) (hdb : ms.db ∈ diges
     have hk1 : qs.length * 2 ^ (f0 + 1) = qs.length * 2 ^ f0 * 2 := by rw [Nat.pow_succ, Nat.mul_assoc]
     have hfl0 := BinPcsCQuery.length_zip_chunks (2 ^ f0) (Nat.two_pow_pos f0)
       (fun q f => foldFiber L.toArray rFold.toArray q f0 0 (f.map ofLimb0)) qs B h2
-    have hst := BinPcsCQuery.stagesC_model ms r pf claims hr hfit L hL (by omega) pre hpre c0 (totalFolds r) rFold.toArray
+    have hst := BinPcsCQuery.stagesC_model (Xw := Xw) ms r pf claims hr hfit L hL (by omega) pre hpre c0 (totalFolds r) rFold.toArray
       hc0 (by have := hr.bv70; omega) _ hfin (r.folds.drop 1) 1 (d0 r - f0) f0 qb (tk.ws.length + ws1.length) qs
       (folds0Of L.toArray rFold.toArray pf f0 qs)
       { tr := tk.tr, s := tk.s ++ B.map ofLimb0 ++ s2, ws := tk.ws ++ ws1 ++ ws2, last := tk.last, ok := okv,
@@ -376,7 +376,7 @@ theorem queryStages_model (hr : RowOk r) (hfit : Fits pf) (hdb : ms.db ∈ diges
       (by simp only [List.length_append, List.length_drop]; have := hr.nst; omega)
     simp only [List.length_drop] at hst
     rw [show UInt64.ofNat 1 = (1 : UInt64) from rfl] at hst
-    rw [hst, suiteW_descriptorWords ms r hdb, List.drop_one, ← hok]
+    rw [hst, suiteW_descriptorWords ms r Xw hdb, List.drop_one, ← hok]
     simp only [h1, h2, h3, beq_self_eq_true, Bool.true_and, Bool.and_assoc]
   · simp only [Bool.not_eq_true] at hsh
     rw [if_neg (by rw [hsh]; decide), BinPcsCClimb.m_refuse]
@@ -416,18 +416,19 @@ theorem verifyBound_isOk [Permutation] (ms : MerkleSuite) (r : Row) (root : Byte
 
 section entry
 
-variable [Permutation] (ms : MerkleSuite) (r : Row) (pf : Proof) (claims : List (List E × E))
+variable [Permutation] (ms : MerkleSuite) (r : Row) (pf : Proof) (claims : List (List E × E)) {Xw : List Nat}
 
-local notation "W" => V (descriptorWords ms r) pf claims
+local notation "W" => V (descriptorWords ms r ++ Xw) pf claims
 
 /-- **The compiled verifier decides as `BinPcsVerify.verifyBound`.** At the model instance over
 any `Permutation`, for every Merkle suite of a wire width, every row with `rowOk` (every row a
 descriptor names), every claim list a machine holds, every proof `decodeProof` returns
 (`BinPcsProof::from_bytes`, the named precondition the Rust discharges), every token with lists
 shorter than `2^29` (the Rust starts from empty lists and the root) and the root the digest `rh`
-names: `verifyBoundC` (export `bp_verify_bound`) keeps `ok` exactly when it was set and
-`verifyBound` accepts on the token's transcript. The final codeword's check is proved on both
-of its branches (`BinPcsCFinalWhole.finalCheck_model`). -/
+names, and every statement that starts with the row's descriptor (`Xw` the words after it, which
+this branch does not read): `verifyBoundC` keeps `ok` exactly when it was set and `verifyBound`
+accepts on the token's transcript. The final codeword's check is proved on both of its branches
+(`BinPcsCFinalWhole.finalCheck_model`). -/
 theorem verifyBoundC_model (hr : rowOk r = true) (hdb : ms.db ∈ digestWidths) (bytes : Bytes)
     (hdec : decodeProof ms.db bytes = some pf) (hcs : claims.length < 2 ^ 64 ∧ ∀ cl ∈ claims, cl.1.length < 2 ^ 64)
     (root : Bytes) (tk : Tok) (hl : tk.s.length < 2 ^ 29) (hw : tk.ws.length < 2 ^ 29) (hds : tk.ds.length < 2 ^ 29)
@@ -436,9 +437,9 @@ theorem verifyBoundC_model (hr : rowOk r = true) (hdb : ms.db ∈ digestWidths) 
   have hr' := RowOk.of hr
   have hfit := BinPcsCFits.decodeProof_fits ms.db bytes pf hdec
   unfold verifyBoundC
-  rw [BinPcsCCoins.wordsOk_model pf claims ms r hr, BinPcsCAlgebra.room_true ms r pf claims tk (by omega) (by omega),
-    BinPcsCChecks.claimsOk_model ms r hr pf claims hcs.1 hcs.2,
-    BinPcsCFits.shapeOk_model_of_decode ms r hr claims ms.db bytes pf hdec hcs.1]
+  rw [BinPcsCCoins.wordsOk_model (Xw := Xw) pf claims ms r hr, BinPcsCAlgebra.room_true (Xw := Xw) ms r pf claims tk (by omega) (by omega),
+    BinPcsCChecks.claimsOk_model (Xw := Xw) ms r hr pf claims hcs.1 hcs.2,
+    BinPcsCFits.shapeOk_model_of_decode (Xw := Xw) ms r hr claims ms.db bytes pf hdec hcs.1]
   cases hcb : claimsBad r claims
   · cases hsb : shapeBad r claims pf
     · simp only [Bool.not_false, Bool.and_self, ↓reduceIte]
@@ -447,7 +448,7 @@ theorem verifyBoundC_model (hr : rowOk r = true) (hdb : ms.db ∈ digestWidths) 
         have h := hsb
         simp only [shapeBad, Bool.or_eq_false_iff, bne_eq_false_iff_eq] at h
         exact h.1.2
-      obtain ⟨tr', last', sx, wsx, hsxl, hwxl, he⟩ := BinPcsCAlgebra.algebra_model ms r pf claims hr hdb bytes hdec hcs
+      obtain ⟨tr', last', sx, wsx, hsxl, hwxl, he⟩ := BinPcsCAlgebra.algebra_model (Xw := Xw) ms r pf claims hr hdb bytes hdec hcs
         hcb hsb tk hl hw
       have hcrs := (BinPcsCAlgebra.coinsBound_facts ms r pf hr tk.tr).1
       have hql : (coinsBound ms r pf tk.tr).qIdx.length = r.queries := by
@@ -474,7 +475,7 @@ theorem verifyBoundC_model (hr : rowOk r = true) (hdb : ms.db ∈ digestWidths) 
       -- the twiddle table
       generalize hP : tk.ws ++ List.map UInt64.ofNat (c.powWord :: c.qIdx) ++ wsx = P at *
       have hPl : P.length = tk.ws.length + 1 + r.queries + 4160 := by rw [← hP]; simp [hql, hwxl]; omega
-      rw [BinPcsCTwiddle.twTable_model ms r hr pf claims _ (by show P.length < _; omega)]
+      rw [BinPcsCTwiddle.twTable_model (Xw := Xw) ms r hr pf claims _ (by show P.length < _; omega)]
       generalize hR : rowWords (Spine.BinPcsVerify.d0 r) (twBases (Spine.BinPcsVerify.d0 r) (Spine.BinPcsVerify.wordVars r + 1)).toList = R at hrwl
       generalize hT2 : ({ tr := tr', s := tk.s ++ c.eta :: c.alpha :: BinPcsCCoins.pairsFlat c.rs ++ sx, ws := P ++ R, last := last', ok := ok1, ds := tk.ds } : Tok) = T2
       have hT2ws : T2.ws = P ++ R := by rw [← hT2]
@@ -487,9 +488,9 @@ theorem verifyBoundC_model (hr : rowOk r = true) (hdb : ms.db ∈ digestWidths) 
       have hw0 : Ops.lenW (H := W) tk + 1 = UInt64.ofNat (tk.ws.length + 1) := by
         rw [m_lenW, BinPcsCClimb.ofNat_p1]
       have hqW : queries W = UInt64.ofNat r.queries := by
-        apply UInt64.toNat_inj.1; rw [queries_model ms r pf claims hr', toNat_small (by omega)]
+        apply UInt64.toNat_inj.1; rw [queries_model (Xw := Xw) ms r pf claims hr', toNat_small (by omega)]
       rw [hw0, hqW]
-      obtain ⟨mid, hms, hmidl, hdd⟩ := BinPcsCQuerySort.sortQ_model (descriptorWords ms r) pf claims T2
+      obtain ⟨mid, hms, hmidl, hdd⟩ := BinPcsCQuerySort.sortQ_model (descriptorWords ms r ++ Xw) pf claims T2
         (tk.ws ++ [UInt64.ofNat c.powWord]) (c.qIdx.map UInt64.ofNat) (wsx ++ R)
         (by rw [hT2ws, ← hP]; simp) (by rw [hT2ws]; simp only [List.length_append, List.length_map, hql]; omega)
       simp only [List.length_append, List.length_singleton, List.length_map, hql] at hms hdd hmidl
@@ -518,9 +519,9 @@ theorem verifyBoundC_model (hr : rowOk r = true) (hdb : ms.db ∈ digestWidths) 
           Nat.add_sub_cancel_left]
       rw [hlw4]
       -- the query phase
-      have hq := queryStages_model ms r pf claims hr' hfit hdb root (c.rs.take (totalFolds r))
+      have hq := queryStages_model (Xw := Xw) ms r pf claims hr' hfit hdb root (c.rs.take (totalFolds r))
         (by simp [hcrs']; omega) c.qIdx (by omega) hqlt P (by omega)
-        (finalCheck_model ms r pf claims hr' hfinal P (by omega)) tk.s.length
+        (finalCheck_model (Xw := Xw) ms r pf claims hr' hfinal P (by omega)) tk.s.length
         (by have := hr'.bv70; omega) { T2 with ws := T2.ws ++ mid ++ sq.map UInt64.ofNat } (mid ++ sq.map UInt64.ofNat)
         (by show T2.ws ++ mid ++ _ = _; rw [hT2ws, hR]; simp)
         (fun rr hrr => by
