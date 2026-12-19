@@ -510,24 +510,6 @@ theorem resumeCaller_world {rules : ForkRules} (hsg : rules.stateGas = none) {ch
       cases r <;> simp only [bind, Except.bind, pure, Except.pure] at hres <;> split at hres <;>
         (try cases hres) <;> rfl
 
-/-- Without state gas a resumption that does not go on is a halt (a full stack), not a fault. -/
-theorem resumeCaller_halted {rules : ForkRules} (hsg : rules.stateGas = none) {child : Frame} {p : Pending}
-    {r : Frame.Result} {out : Except Fault Frame.Exit} (h : resumeCaller rules child p (.ok r) = .error out) :
-    ∃ reason st, out = .ok (.halted reason st) := by
-  unfold resumeCaller at h
-  dsimp only at h
-  cases hres : resume rules p child.checkpoint r with
-  | error f =>
-    exfalso
-    unfold resume at hres
-    simp only [hsg, Option.isSome_none, Bool.false_eq_true, ↓reduceIte] at hres
-    cases r <;> simp only [bind, Except.bind, pure, Except.pure] at hres <;> split at hres <;> cases hres
-  | ok o =>
-    rw [hres] at h
-    cases o with
-    | error e => cases h; exact ⟨_, _, rfl⟩
-    | ok st => cases h
-
 /-- A call message's child that runs code starts in the world its value transfer leaves. -/
 theorem enter_run_world {child : Frame} {cr : Frame.Running} (hk : child.message.kind = .call)
     (h : enter child = .run cr) : child.message.transfer child.checkpoint.world = .ok cr.state.world := by
@@ -579,7 +561,7 @@ theorem settle_finished_world {child : Frame} (hk : child.message.kind = .call) 
   refine ⟨_, by simp only [Jaune.settle, hk]; rfl, rfl, rfl⟩
 
 #assert_std_axioms stepCore_state effRun_state effStep_state effStep_sstore_state view_setStorageValue
-  view_setBalance effRun_push effRun_obs view_transfer step_callPost resumeCaller_world resumeCaller_halted
+  view_setBalance effRun_push effRun_obs view_transfer step_callPost resumeCaller_world
   enter_run_world enter_done_world settle_finished_world
 
 /-! ## Replaying accesses, one at a time -/

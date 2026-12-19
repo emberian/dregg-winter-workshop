@@ -252,6 +252,24 @@ theorem resumeCaller_gas {rules : ForkRules} (hsg : rules.stateGas = none) (chil
       Frame.Result.failed, Substate.absorb, Substate.keepTouch, bind, Except.bind, pure, Except.pure] <;>
     (try split) <;> simp_all
 
+/-- Without state gas a resumption that does not go on is a halt (a full stack), not a fault. -/
+theorem resumeCaller_halted {rules : ForkRules} (hsg : rules.stateGas = none) {child : Frame} {p : Pending}
+    {r : Frame.Result} {out : Except Fault Frame.Exit} (h : resumeCaller rules child p (.ok r) = .error out) :
+    ∃ reason st, out = .ok (.halted reason st) := by
+  unfold resumeCaller at h
+  dsimp only at h
+  cases hres : resume rules p child.checkpoint r with
+  | error f =>
+    exfalso
+    unfold resume at hres
+    simp only [hsg, Option.isSome_none, Bool.false_eq_true, ↓reduceIte] at hres
+    cases r <;> simp only [bind, Except.bind, pure, Except.pure] at hres <;> split at hres <;> cases hres
+  | ok o =>
+    rw [hres] at h
+    cases o with
+    | error e => cases h; exact ⟨_, _, rfl⟩
+    | ok st => cases h
+
 theorem callStep_gas {env : Env} (hp : Priced env.ctx.block.rules) (op : MessageOp) (vs : List U256)
     (hl : callArity op = some vs.length) (i msize off : Nat) (input : Bytes) (e : Frame.State)
     (hw : CallWords env vs i e) :
@@ -267,15 +285,28 @@ theorem callStep_gas {env : Env} (hp : Priced env.ctx.block.rules) (op : Message
   · exact callStep_gas_static hp _ rfl vs hl i msize off input e hw
 
 /-- What the gas words of call `i` say of the run at a call node: an entry failure, which adds no
-refund; or a child whose settled result is a result with the child's gas left and refund. `K` is
-what the rest of the frame needs of the state the caller resumes with. -/
-def CallMatch (sub : Frame → Option (Except Fault Frame.Result)) (env : Env) (i : Nat)
-    (K : Frame.State → Prop) : MessageOp.Outcome → Prop
+refund; or a child whose published ending `cend child` (its gas left, and what it adds to the
+caller's refund counter) is the call's `cgas` and `cref`. `K` is what the rest of the frame needs of
+the state the caller resumes with. The child's own result is not here: that its settled result has
+the published ending is the child's statement, proved along the run (`CallEnds`). -/
+def CallMatch (sub : Frame → Option (Except Fault Frame.Result)) (env : Env) (cend : Frame → Nat × Int)
+    (i : Nat) (K : Frame.State → Prop) : MessageOp.Outcome → Prop
   | .done (.error _) => True
   | .done (.ok s) => env.gas.fail i = true ∧ env.gas.cref i = 0 ∧ K (strip s)
-  | .spawn child p => env.gas.fail i = false ∧ ∀ x, sub child = some x → ∃ r, x = .ok r ∧
-      r.gasLeft = env.gas.cgas i ∧ refundOf r = env.gas.cref i ∧
-      ∀ s, resumeCaller env.ctx.block.rules child p x = .ok s → K (strip s)
+  | .spawn child p => env.gas.fail i = false ∧ env.gas.cgas i = (cend child).1 ∧
+      env.gas.cref i = (cend child).2 ∧
+      ∀ x, sub child = some x → ∀ s, resumeCaller env.ctx.block.rules child p x = .ok s → K (strip s)
+
+/-- What a call node's child does, along the run: a spawned child's settled result is a result (not
+a fault) whose gas left and refund are its published ending `cend child`, and `Q` holds of the state
+the caller resumes with. -/
+def CallEnds (sub : Frame → Option (Except Fault Frame.Result)) (rules : ForkRules) (cend : Frame → Nat × Int)
+    (Q : Frame.State → Prop) : MessageOp.Outcome → Prop
+  | .done (.error _) => True
+  | .done (.ok s) => Q (strip s)
+  | .spawn child p => ∀ x, sub child = some x →
+      (∃ r, x = .ok r ∧ r.gasLeft = (cend child).1 ∧ refundOf r = (cend child).2) ∧
+      ∀ s, resumeCaller rules child p x = .ok s → Q (strip s)
 
 /-- The nodes the meter covers. -/
 def Tree.metered : Tree → Bool
@@ -288,25 +319,144 @@ def Tree.metered : Tree → Bool
   | .call op args _ _ _ _ k | .callR op args _ _ _ k => (callArity op == some args.length) && k.metered
   | .selfdestruct _ _ => false
 
+/-- How a tree's path ends, following its branches by the environment: `some true` at a return or
+stop, `some false` at a revert, `none` at an exceptional halt that no gas avoids. -/
+def Tree.kind (env : Env) : Tree → Option Bool
+  | .charge _ k | .grow _ _ _ k | .sload _ k | .sstore _ _ k | .log _ _ k | .guard _ _ k => k.kind env
+  | .growR _ _ _ _ _ _ k | .logR _ _ _ _ k | .eff _ _ _ k | .extcopy _ _ _ k => k.kind env
+  | .call _ _ _ _ _ _ k | .callR _ _ _ _ _ k => k.kind env
+  | .branch c nz z => if c.eval env = 0 then z.kind env else nz.kind env
+  | .ret _ _ | .stop | .retR _ _ _ => some true
+  | .revert _ _ | .revertR _ _ _ => some false
+  | .invalid | .selfdestruct _ _ => none
+
+/-- A result's kind: `some true` finished, `some false` reverted, `none` otherwise. -/
+def Res.kind : Res → Option Bool
+  | .finished _ _ => some true
+  | .reverted _ _ => some false
+  | _ => none
+
+theorem Res.kind_of_resume {rules : ForkRules} (hsg : rules.stateGas = none) {child : Frame} {p : Pending}
+    {x : Except Fault Frame.Result} {out : Except Fault Frame.Exit}
+    (h : resumeCaller rules child p x = .error out) : (Res.of out).kind = none := by
+  cases x with
+  | error f => simp only [resumeCaller] at h; cases h; rfl
+  | ok r => obtain ⟨_, _, rfl⟩ := resumeCaller_halted hsg h; rfl
+
+/-- **A run that finishes or reverts ends as its path's kind says.** Without state gas, for every
+frame state and child results `sub`, a metered tree's run that finishes reaches a return or stop
+(`Tree.kind` is `some true`), and one that reverts reaches a revert (`some false`): at a call, a
+resumption that does not go on is a halt (`resumeCaller_halted`). -/
+theorem Tree.kind_runWith (sub : Frame → Option (Except Fault Frame.Result)) (env : Env)
+    (hsg : env.ctx.block.rules.stateGas = none) :
+    ∀ (t : Tree) (e : Frame.State), t.metered = true →
+      (t.runWith sub env e).kind = none ∨ (t.runWith sub env e).kind = t.kind env := by
+  intro t
+  induction t with
+  | branch c nz z ihnz ihz =>
+    intro e hmt
+    simp only [Tree.metered, Bool.and_eq_true] at hmt
+    simp only [Tree.runWith, Tree.kind]
+    split
+    · exact ihz e hmt.2
+    · exact ihnz e hmt.1
+  | call op args msize input i n k ih =>
+    intro e hmt
+    simp only [Tree.metered, Bool.and_eq_true] at hmt
+    simp only [Tree.runWith, Tree.kind]
+    generalize MessageOp.step _ _ op = o
+    rcases o with (_ | s) | ⟨child, p⟩
+    · exact Or.inl rfl
+    · dsimp only; split
+      · exact ih _ hmt.2
+      · exact Or.inl rfl
+    · dsimp only
+      cases sub child with
+      | none => exact Or.inl rfl
+      | some x =>
+        dsimp only
+        cases hr : resumeCaller env.ctx.block.rules child p x with
+        | error out => exact Or.inl (Res.kind_of_resume hsg hr)
+        | ok s =>
+          dsimp only; split
+          · exact ih _ hmt.2
+          · exact Or.inl rfl
+  | callR op args msize h i k ih =>
+    intro e hmt
+    simp only [Tree.metered, Bool.and_eq_true] at hmt
+    simp only [Tree.runWith, Tree.kind]
+    generalize MessageOp.step _ _ op = o
+    rcases o with (_ | s) | ⟨child, p⟩
+    · exact Or.inl rfl
+    · dsimp only; split
+      · exact ih _ hmt.2
+      · exact Or.inl rfl
+    · dsimp only
+      cases sub child with
+      | none => exact Or.inl rfl
+      | some x =>
+        dsimp only
+        cases hr : resumeCaller env.ctx.block.rules child p x with
+        | error out => exact Or.inl (Res.kind_of_resume hsg hr)
+        | ok s =>
+          dsimp only; split
+          · exact ih _ hmt.2
+          · exact Or.inl rfl
+  | selfdestruct _ _ => intro e hmt; simp [Tree.metered] at hmt
+  | ret _ _ | revert _ _ | stop | retR _ _ _ | revertR _ _ _ | invalid => intro e _; exact Or.inr rfl
+  | eff op args out k ih =>
+    intro e hmt
+    simp only [Tree.metered, Bool.and_eq_true] at hmt
+    simp only [Tree.runWith, Tree.kind]
+    split
+    · exact Or.inl rfl
+    · split
+      · exact ih _ hmt.2
+      · exact Or.inl rfl
+  | extcopy args msize j k ih =>
+    intro e hmt
+    simp only [Tree.metered, Bool.and_eq_true] at hmt
+    simp only [Tree.runWith, Tree.kind]
+    split
+    · exact Or.inl rfl
+    · split
+      · exact ih _ hmt.2
+      · exact Or.inl rfl
+  | sload _ k ih | sstore _ _ k ih =>
+    intro e hmt
+    simp only [Tree.metered] at hmt
+    simp only [Tree.runWith, Tree.kind]
+    split
+    · exact ih _ hmt
+    · exact Or.inl rfl
+  | charge _ k ih | grow _ _ _ k ih | growR _ _ _ _ _ _ k ih | log _ _ k ih | logR _ _ _ _ k ih | guard _ _ k ih =>
+    intro e hmt
+    simp only [Tree.metered] at hmt
+    simp only [Tree.runWith, Tree.kind]
+    split
+    · first | exact ih _ hmt | exact Or.inl rfl
+    · first | exact ih _ hmt | exact Or.inl rfl
+
 /-- **The gas words are the run's**, node by node along the run of `t` from `e` with children
 settled by `sub`, beside the meter's gauge `G` from `orig`: at each node that reads a word of the
 state the meter does not compute, that word, at that node's one key: the warmth of the slot an
 `SLOAD` reads; the warmth, current and original word of the slot an `SSTORE` writes; the cold bit of
 the account an observing instruction, `EXTCODECOPY` or a call reads; at a call, the account words
-its price reads (`CallWords`), its entry failure and its child's gas left and refund
-(`CallMatch`). Nothing is said of a key no instruction reads, so the meter's gauge after a call
+its price reads (`CallWords`), its entry failure, and that its `cgas` and `cref` are the spawned
+child's published ending `cend child` (`CallMatch`). Nothing is said of a key no instruction reads, so the meter's gauge after a call
 (`GasWords.warm`, `GasWords.cur`) need agree with the state only where the frame next reads it. -/
-def Tree.GasMatch (sub : Frame → Option (Except Fault Frame.Result)) (env : Env) (orig : U256 → U256) :
+def Tree.GasMatch (sub : Frame → Option (Except Fault Frame.Result)) (env : Env) (orig : U256 → U256)
+    (cend : Frame → Nat × Int) :
     Tree → Gauge → Frame.State → Prop
   | .charge n k, G, e =>
-    n ≤ e.machine.gasLeft → k.GasMatch sub env orig { G with gas := G.gas - n } (setGas e (e.machine.gasLeft - n))
+    n ≤ e.machine.gasLeft → k.GasMatch sub env orig cend { G with gas := G.gas - n } (setGas e (e.machine.gasLeft - n))
   | .grow n sz rs k, G, e =>
     let c := n + expCosts (sz.eval env) (rs.map fun r => ((r.1.eval env).toNat, r.2))
-    c ≤ e.machine.gasLeft → k.GasMatch sub env orig { G with gas := G.gas - c } (setGas e (e.machine.gasLeft - c))
+    c ≤ e.machine.gasLeft → k.GasMatch sub env orig cend { G with gas := G.gas - c } (setGas e (e.machine.gasLeft - c))
   | .sload key k, G, e =>
     G.warm (key.eval env) = (gaugeOf env.ctx e).warm (key.eval env) ∧
     ∀ e', effStep env.ctx .sload [key.eval env] e = .ok e' →
-      ∀ G', G.sload (key.eval env) = some G' → k.GasMatch sub env orig G' e'
+      ∀ G', G.sload (key.eval env) = some G' → k.GasMatch sub env orig cend G' e'
   | .sstore key val k, G, e =>
     env.ctx.isStatic = false →
     G.warm (key.eval env) = (gaugeOf env.ctx e).warm (key.eval env) ∧
@@ -314,18 +464,18 @@ def Tree.GasMatch (sub : Frame → Option (Except Fault Frame.Result)) (env : En
     orig (key.eval env) = origOf env.ctx e (key.eval env) ∧
     ∀ e', effStep env.ctx .sstore [key.eval env, val.eval env] e = .ok e' →
       ∀ G', G.sstore env.ctx.block.rules orig (key.eval env) (val.eval env) = some G' →
-        k.GasMatch sub env orig G' e'
+        k.GasMatch sub env orig cend G' e'
   | .log topics data k, G, e =>
-    k.GasMatch sub env orig G (e.addLog ⟨env.ctx.recipient, topics.map (·.eval env), data.bytes env⟩)
+    k.GasMatch sub env orig cend G (e.addLog ⟨env.ctx.recipient, topics.map (·.eval env), data.bytes env⟩)
   | .branch c nz z, G, e =>
-    if c.eval env = 0 then z.GasMatch sub env orig G e else nz.GasMatch sub env orig G e
-  | .guard _ _ k, G, e => k.GasMatch sub env orig G e
+    if c.eval env = 0 then z.GasMatch sub env orig cend G e else nz.GasMatch sub env orig cend G e
+  | .guard _ _ k, G, e => k.GasMatch sub env orig cend G e
   | .growR n w b len sz rs k, G, e =>
     let c := n + w * ceilDiv (len.eval env).toNat 32 + b * (len.eval env).toNat +
       expCosts (sz.eval env) (rs.map fun r => ((r.1.eval env).toNat, (r.2.eval env).toNat))
-    c ≤ e.machine.gasLeft → k.GasMatch sub env orig { G with gas := G.gas - c } (setGas e (e.machine.gasLeft - c))
+    c ≤ e.machine.gasLeft → k.GasMatch sub env orig cend { G with gas := G.gas - c } (setGas e (e.machine.gasLeft - c))
   | .logR topics h x l k, G, e =>
-    k.GasMatch sub env orig G (e.addLog ⟨env.ctx.recipient, topics.map (·.eval env), Mem.range env h x l⟩)
+    k.GasMatch sub env orig cend G (e.addLog ⟨env.ctx.recipient, topics.map (·.eval env), Mem.range env h x l⟩)
   | .eff op args out k, G, e =>
     (∀ i, out = [i] → (op = .balance ∨ op = .extcodehash ∨ op = .extcodesize) →
       env.gas.cold i = decide (((args.map (Expr.eval env)).headD 0).toAddress ∉ e.substate.accessedAddresses)) ∧
@@ -333,28 +483,69 @@ def Tree.GasMatch (sub : Frame → Option (Except Fault Frame.Result)) (env : En
       (gaugeOf env.ctx e).warm ((args.map (Expr.eval env)).headD 0)) ∧
     ∀ e' outs, effRun env.ctx op (args.map (·.eval env)) e = .ok (e', outs) →
       ∀ G', effMeter env.ctx.block.rules env op (args.map (·.eval env)) out G = some G' →
-        k.GasMatch sub env orig G' e'
+        k.GasMatch sub env orig cend G' e'
   | .extcopy args msize j k, G, e =>
     env.gas.cold j = decide (((args.map (Expr.eval env)).getD 0 0).toAddress ∉ e.substate.accessedAddresses) ∧
     ∀ s, PlainOp.stepCore 0 env.ctx (bareCall e (args.map (·.eval env)) (msize.eval env) 0 []) .extcodecopy = .ok s →
       ∀ G', extMeter env.ctx.block.rules env (args.map (·.eval env)) (msize.eval env) j G = some G' →
-        k.GasMatch sub env orig G' (strip s)
+        k.GasMatch sub env orig cend G' (strip s)
   | .call op args msize input i _ k, G, e =>
     CallWords env (args.map (fun x : Expr => x.eval env)) i e ∧
-    CallMatch sub env i (fun s => ∀ G', callMeter env.ctx.block.rules env op (args.map (fun x : Expr => x.eval env))
-        (msize.eval env) i G = some G' → k.GasMatch sub env orig G' s)
+    CallMatch sub env cend i (fun s => ∀ G', callMeter env.ctx.block.rules env op (args.map (fun x : Expr => x.eval env))
+        (msize.eval env) i G = some G' → k.GasMatch sub env orig cend G' s)
       (MessageOp.step env.ctx (bareCall e (args.map (fun x : Expr => x.eval env))
         (msize.eval env) (callArg op (args.map (fun x : Expr => x.eval env)) 0) (input.bytes env)) op)
   | .callR op args msize h i k, G, e =>
     CallWords env (args.map (fun x : Expr => x.eval env)) i e ∧
-    CallMatch sub env i (fun s => ∀ G', callMeter env.ctx.block.rules env op (args.map (fun x : Expr => x.eval env))
-        (msize.eval env) i G = some G' → k.GasMatch sub env orig G' s)
+    CallMatch sub env cend i (fun s => ∀ G', callMeter env.ctx.block.rules env op (args.map (fun x : Expr => x.eval env))
+        (msize.eval env) i G = some G' → k.GasMatch sub env orig cend G' s)
       (MessageOp.step env.ctx (bareCall e (args.map (fun x : Expr => x.eval env))
         (msize.eval env) (callArg op (args.map (fun x : Expr => x.eval env)) 0)
         ((List.range (callArg op (args.map (fun x : Expr => x.eval env)) 1)).map
           fun q => h.byte env (callArg op (args.map (fun x : Expr => x.eval env)) 0 + q))) op)
   | .ret _ _, _, _ | .revert _ _, _, _ | .stop, _, _ | .selfdestruct _ _, _, _ | .invalid, _, _ => True
   | .retR _ _ _, _, _ | .revertR _ _ _, _, _ => True
+
+/-- **Each child the run reaches ends as published**, node by node along the run of `t` from `e`
+with children settled by `sub`: every spawned child's settled result is a result whose gas left and
+refund are `cend child` (`CallEnds`). Who discharges it: the children's own statements, along the
+run (`CallTreeAcc.Tree.acc_view`, from the children's accesses replaying). -/
+def Tree.ChildEnds (sub : Frame → Option (Except Fault Frame.Result)) (env : Env) (cend : Frame → Nat × Int) :
+    Tree → Frame.State → Prop
+  | .charge n k, e => n ≤ e.machine.gasLeft → k.ChildEnds sub env cend (setGas e (e.machine.gasLeft - n))
+  | .grow n sz rs k, e =>
+    let c := n + expCosts (sz.eval env) (rs.map fun r => ((r.1.eval env).toNat, r.2))
+    c ≤ e.machine.gasLeft → k.ChildEnds sub env cend (setGas e (e.machine.gasLeft - c))
+  | .sload key k, e => ∀ e', effStep env.ctx .sload [key.eval env] e = .ok e' → k.ChildEnds sub env cend e'
+  | .sstore key val k, e =>
+    ∀ e', effStep env.ctx .sstore [key.eval env, val.eval env] e = .ok e' → k.ChildEnds sub env cend e'
+  | .log topics data k, e =>
+    k.ChildEnds sub env cend (e.addLog ⟨env.ctx.recipient, topics.map (·.eval env), data.bytes env⟩)
+  | .branch c nz z, e => if c.eval env = 0 then z.ChildEnds sub env cend e else nz.ChildEnds sub env cend e
+  | .guard _ _ k, e => k.ChildEnds sub env cend e
+  | .growR n w b len sz rs k, e =>
+    let c := n + w * ceilDiv (len.eval env).toNat 32 + b * (len.eval env).toNat +
+      expCosts (sz.eval env) (rs.map fun r => ((r.1.eval env).toNat, (r.2.eval env).toNat))
+    c ≤ e.machine.gasLeft → k.ChildEnds sub env cend (setGas e (e.machine.gasLeft - c))
+  | .logR topics h x l k, e =>
+    k.ChildEnds sub env cend (e.addLog ⟨env.ctx.recipient, topics.map (·.eval env), Mem.range env h x l⟩)
+  | .eff op args _ k, e =>
+    ∀ e' outs, effRun env.ctx op (args.map (·.eval env)) e = .ok (e', outs) → k.ChildEnds sub env cend e'
+  | .extcopy args msize _ k, e =>
+    ∀ s, PlainOp.stepCore 0 env.ctx (bareCall e (args.map (·.eval env)) (msize.eval env) 0 []) .extcodecopy = .ok s →
+      k.ChildEnds sub env cend (strip s)
+  | .call op args msize input _ _ k, e =>
+    CallEnds sub env.ctx.block.rules cend (k.ChildEnds sub env cend)
+      (MessageOp.step env.ctx (bareCall e (args.map (fun x : Expr => x.eval env))
+        (msize.eval env) (callArg op (args.map (fun x : Expr => x.eval env)) 0) (input.bytes env)) op)
+  | .callR op args msize h _ k, e =>
+    CallEnds sub env.ctx.block.rules cend (k.ChildEnds sub env cend)
+      (MessageOp.step env.ctx (bareCall e (args.map (fun x : Expr => x.eval env))
+        (msize.eval env) (callArg op (args.map (fun x : Expr => x.eval env)) 0)
+        ((List.range (callArg op (args.map (fun x : Expr => x.eval env)) 1)).map
+          fun q => h.byte env (callArg op (args.map (fun x : Expr => x.eval env)) 0 + q))) op)
+  | .ret _ _, _ | .revert _ _, _ | .stop, _ | .selfdestruct _ _, _ | .invalid, _ => True
+  | .retR _ _ _, _ | .revertR _ _ _, _ => True
 
 /-- A static frame halts at `SSTORE`. -/
 theorem effStep_sstore_static {ctx : CallContext} (hs : ctx.isStatic = true) (k v : U256) (e : Frame.State) :
@@ -560,15 +751,19 @@ theorem effMeter_agree {rules : ForkRules} {env : Env} {op : PlainOp} {vs : List
 /-- One call node of `Tree.meter_runWith`, for any continuation `go` of the caller that is `off` or
 runs the rest. -/
 theorem meter_call_node (sub : Frame → Option (Except Fault Frame.Result)) (env : Env)
-    (hp : Priced env.ctx.block.rules) (orig : U256 → U256) (op : MessageOp) (vs : List U256)
-    (hl : callArity op = some vs.length) (msize i : Nat) (input : Bytes) (G : Gauge) (e : Frame.State) (k : Tree)
+    (hp : Priced env.ctx.block.rules) (orig : U256 → U256) (cend : Frame → Nat × Int) (op : MessageOp)
+    (vs : List U256) (hl : callArity op = some vs.length) (msize i : Nat) (input : Bytes) (G : Gauge)
+    (e : Frame.State) (k : Tree)
     (hgas : G.gas = e.machine.gasLeft) (hrf : G.refund = e.substate.refund)
-    (ih : ∀ G' e', G'.gas = e'.machine.gasLeft → G'.refund = e'.substate.refund → k.GasMatch sub env orig G' e' →
+    (ih : ∀ G' e', G'.gas = e'.machine.gasLeft → G'.refund = e'.substate.refund →
+      k.GasMatch sub env orig cend G' e' → k.ChildEnds sub env cend e' →
       MeterOk (k.meter env.ctx.block.rules orig env G') (k.runWith sub env e'))
     (go : Frame.State → Res) (hgo : ∀ s, go s = .off ∨ go s = k.runWith sub env (strip s))
     (hw : CallWords env vs i e)
-    (hm : CallMatch sub env i (fun s => ∀ G', callMeter env.ctx.block.rules env op vs msize i G = some G' →
-        k.GasMatch sub env orig G' s) (MessageOp.step env.ctx (bareCall e vs msize (callArg op vs 0) input) op)) :
+    (hm : CallMatch sub env cend i (fun s => ∀ G', callMeter env.ctx.block.rules env op vs msize i G = some G' →
+        k.GasMatch sub env orig cend G' s) (MessageOp.step env.ctx (bareCall e vs msize (callArg op vs 0) input) op))
+    (hce : CallEnds sub env.ctx.block.rules cend (k.ChildEnds sub env cend)
+      (MessageOp.step env.ctx (bareCall e vs msize (callArg op vs 0) input) op)) :
     MeterOk ((callMeter env.ctx.block.rules env op vs msize i G).bind (k.meter env.ctx.block.rules orig env))
       (match MessageOp.step env.ctx (bareCall e vs msize (callArg op vs 0) input) op with
         | .done (.error (_, s)) => .halted (HaltView.of s)
@@ -583,22 +778,22 @@ theorem meter_call_node (sub : Frame → Option (Except Fault Frame.Result)) (en
   have hcg := callStep_gas hp op vs hl i msize (callArg op vs 0) input e hw
   dsimp only at hcg
   simp only [callMeter, hgas] at hm ⊢
-  generalize MessageOp.step env.ctx (bareCall e vs msize (callArg op vs 0) input) op = o at hcg hm
+  generalize MessageOp.step env.ctx (bareCall e vs msize (callArg op vs 0) input) op = o at hcg hm hce
   generalize expCosts msize [(callArg op vs 0, callArg op vs 1), (callArg op vs 2, callArg op vs 3)] = ext at hcg hm ⊢
   generalize MessageCall.gasCostAndChildGas _ _ _ _ _ = cs at hcg hm ⊢
   obtain ⟨c1, c2⟩ := cs
-  have step : ∀ s', k.GasMatch sub env orig ⟨e.machine.gasLeft - (c1 + ext) +
+  have step : ∀ s', k.GasMatch sub env orig cend ⟨e.machine.gasLeft - (c1 + ext) +
         (if env.gas.fail i then c2 else env.gas.cgas i), env.gas.warm i, env.gas.cur i, G.refund + env.gas.cref i⟩
-        (strip s') →
+        (strip s') → k.ChildEnds sub env cend (strip s') →
       (strip s').machine.gasLeft = e.machine.gasLeft - (c1 + ext) + (if env.gas.fail i then c2 else env.gas.cgas i) →
       (strip s').substate.refund = G.refund + env.gas.cref i →
       MeterOk (k.meter env.ctx.block.rules orig env
         ⟨e.machine.gasLeft - (c1 + ext) + (if env.gas.fail i then c2 else env.gas.cgas i),
           env.gas.warm i, env.gas.cur i, G.refund + env.gas.cref i⟩) (go s') := by
-    intro s' hk hsg hsr
+    intro s' hk hq hsg hsr
     rcases hgo s' with h | h
     · rw [h]; exact MeterOk.off _
-    · rw [h]; exact ih _ _ hsg.symm hsr.symm hk
+    · rw [h]; exact ih _ _ hsg.symm hsr.symm hk hq
   rcases o with (⟨_, s⟩ | s) | ⟨child, p⟩
   · simp only [CallGas] at hcg
     by_cases hC : c1 + ext ≤ e.machine.gasLeft
@@ -610,69 +805,71 @@ theorem meter_call_node (sub : Frame → Option (Except Fault Frame.Result)) (en
     obtain ⟨hf, hcr, hk⟩ := hm
     simp only [if_pos hC, if_neg hns] at hk ⊢
     simp only [Option.bind_some]
-    refine step s (hk _ rfl) ?_ ?_
+    refine step s (hk _ rfl) hce ?_ ?_
     · show s.machine.gasLeft = _; rw [hgas', hf]; rfl
     · show s.substate.refund = _; rw [hrf', hcr, hrf]; simp
   · obtain ⟨hC, hns, hcpg, hcpr, hcg', hcps⟩ := hcg
-    obtain ⟨hf, hm⟩ := hm
+    obtain ⟨hf, hcgw, hcrw, hm⟩ := hm
     simp only [if_pos hC, if_neg hns, Option.bind_some]
     cases hx : sub child with
     | none => exact MeterOk.off _
     | some x =>
-      obtain ⟨r, rfl, hrg, hrr, hpost⟩ := hm x hx
+      obtain ⟨⟨r, rfl, hrg, hrr⟩, hq⟩ := hce x hx
       obtain ⟨s, hs, hsg, hsr⟩ := resumeCaller_gas hp.stateGas child p hcps r
       simp only [hs]
-      have hk := hpost s hs
+      have hk := hm _ hx s hs
       simp only [if_pos hC, if_neg hns] at hk
-      refine step s (hk _ rfl) ?_ ?_
-      · show s.machine.gasLeft = _; rw [hsg, hcpg, hrg, hf]; rfl
-      · show s.substate.refund = _; rw [hsr, hcpr, hrr, hrf]
+      refine step s (hk _ rfl) (hq s hs) ?_ ?_
+      · show s.machine.gasLeft = _; rw [hsg, hcpg, hrg, ← hcgw, hf]; rfl
+      · show s.substate.refund = _; rw [hsr, hcpr, hrr, ← hcrw, hrf]
 
 /-- **A tree's meter is the gas of its run.** Under rules with EIP-2929 access and one gas
 dimension (`hp`), for every frame state `e`, every gauge `G` with `e`'s gas left and refund counter
-and every tree the meter covers: where the gas words are the run's (`hm`), the run of `t` from `e`
-with children settled by `sub` is `off`, or halts where the meter gives `none`, or finishes or
-reverts with the gas left and refund counter the meter gives from `G`. `G`'s warm keys and storage
-and `orig` need agree with the state only at the keys the run's `SLOAD` and `SSTORE` instructions
-read (`Tree.GasMatch`). Who discharges the hypotheses: `hp`, the block's fork; `hmt`, the receiver,
-evaluating `Tree.metered` on the tree; `hg`, `hr`, the frame's entry (its gas given, its refund
-counter); `hm`, the read/write table (cold bits, current and original words) and the children's
-statements (a child's gas left and refund). -/
+and every tree the meter covers: where the gas words are the run's (`hm`) and every child the run
+reaches ends as `cend` says (`hce`), the run of `t` from `e` with children settled by `sub` is
+`off`, or halts where the meter gives `none`, or finishes or reverts with the gas left and refund
+counter the meter gives from `G`. `G`'s warm keys and storage and `orig` need agree with the state
+only at the keys the run's `SLOAD` and `SSTORE` instructions read (`Tree.GasMatch`). Who discharges
+the hypotheses: `hp`, the block's fork; `hmt`, the receiver, evaluating `Tree.metered` on the tree;
+`hg`, `hr`, the frame's entry (its gas given, its refund counter); `hm`, the read/write table (cold
+bits, current and original words) and the call records (a call's `cgas`, `cref` against its
+child's published ending); `hce`, the children's own statements along the run
+(`CallTreeAcc.Tree.acc_view`). -/
 theorem Tree.meter_runWith (sub : Frame → Option (Except Fault Frame.Result)) (env : Env)
-    (hp : Priced env.ctx.block.rules) (orig : U256 → U256) :
+    (hp : Priced env.ctx.block.rules) (orig : U256 → U256) (cend : Frame → Nat × Int) :
     ∀ (t : Tree) (G : Gauge) (e : Frame.State), t.metered = true → G.gas = e.machine.gasLeft →
-      G.refund = e.substate.refund → t.GasMatch sub env orig G e →
+      G.refund = e.substate.refund → t.GasMatch sub env orig cend G e → t.ChildEnds sub env cend e →
       MeterOk (t.meter env.ctx.block.rules orig env G) (t.runWith sub env e) := by
   intro t
   induction t with
   | charge n k ih =>
-    intro G e hmt hg hr hm
+    intro G e hmt hg hr hm hce
     simp only [Tree.metered] at hmt
-    simp only [Tree.meter, Tree.runWith, Tree.GasMatch] at hm ⊢
+    simp only [Tree.meter, Tree.runWith, Tree.GasMatch, Tree.ChildEnds] at hm hce ⊢
     by_cases hn : n ≤ e.machine.gasLeft
     · rw [if_pos (hg ▸ hn), if_pos hn]
-      exact ih _ _ hmt (by simp [hg, setGas, Frame.State.withMachine]) hr (hm hn)
+      exact ih _ _ hmt (by simp [hg, setGas, Frame.State.withMachine]) hr (hm hn) (hce hn)
     · rw [if_neg (hg ▸ hn), if_neg hn]; exact MeterOk.halted _
   | grow n sz rs k ih =>
-    intro G e hmt hg hr hm
+    intro G e hmt hg hr hm hce
     simp only [Tree.metered] at hmt
-    simp only [Tree.meter, Tree.runWith, Tree.GasMatch] at hm ⊢
+    simp only [Tree.meter, Tree.runWith, Tree.GasMatch, Tree.ChildEnds] at hm hce ⊢
     rw [hg]
     split
     · rename_i hn
-      exact ih _ _ hmt (by simp [setGas, Frame.State.withMachine]) hr (hg ▸ hm hn)
+      exact ih _ _ hmt (by simp [setGas, Frame.State.withMachine]) hr (hg ▸ hm hn) (hce hn)
     · exact MeterOk.halted _
   | growR n w b len sz rs k ih =>
-    intro G e hmt hg hr hm
+    intro G e hmt hg hr hm hce
     simp only [Tree.metered] at hmt
-    simp only [Tree.meter, Tree.runWith, Tree.GasMatch] at hm ⊢
+    simp only [Tree.meter, Tree.runWith, Tree.GasMatch, Tree.ChildEnds] at hm hce ⊢
     rw [hg]
     split
     · rename_i hn
-      exact ih _ _ hmt (by simp [setGas, Frame.State.withMachine]) hr (hg ▸ hm hn)
+      exact ih _ _ hmt (by simp [setGas, Frame.State.withMachine]) hr (hg ▸ hm hn) (hce hn)
     · exact MeterOk.halted _
   | sload key k ih =>
-    intro G e hmt hg hr hm
+    intro G e hmt hg hr hm hce
     simp only [Tree.metered] at hmt
     obtain ⟨hw, hm⟩ := hm
     have hmap := (effStep_sload_gauge hp (key.eval env) e).1
@@ -691,9 +888,9 @@ theorem Tree.meter_runWith (sub : Frame → Option (Except Fault Frame.Result)) 
       simp only [Except.toOption, Option.map_some] at hag
       obtain ⟨G1, h1, hg1, hr1⟩ := hag.eq_some
       rw [h1, Option.bind_some]
-      exact ih G1 e1 hmt hg1 hr1 (hm e1 hstep G1 h1)
+      exact ih G1 e1 hmt hg1 hr1 (hm e1 hstep G1 h1) (hce e1 hstep)
   | sstore key v k ih =>
-    intro G e hmt hg hr hm
+    intro G e hmt hg hr hm hce
     simp only [Tree.metered] at hmt
     simp only [Tree.meter, Tree.runWith]
     cases hs : env.ctx.isStatic with
@@ -720,60 +917,61 @@ theorem Tree.meter_runWith (sub : Frame → Option (Except Fault Frame.Result)) 
         simp only [Except.toOption, Option.map_some] at hag
         obtain ⟨G1, h1, hg1, hr1⟩ := hag.eq_some
         rw [h1, Option.bind_some]
-        exact ih G1 e1 hmt hg1 hr1 (hm e1 hstep G1 h1)
+        exact ih G1 e1 hmt hg1 hr1 (hm e1 hstep G1 h1) (hce e1 hstep)
   | log ts dd k ih =>
-    intro G e hmt hg hr hm
+    intro G e hmt hg hr hm hce
     simp only [Tree.metered] at hmt
     simp only [Tree.meter, Tree.runWith]
     cases hs : env.ctx.isStatic with
     | true => simp only [ite_true]; exact MeterOk.halted _
     | false =>
       simp only [Bool.false_eq_true, ite_false]
-      exact ih _ _ hmt hg hr hm
+      exact ih _ _ hmt hg hr hm hce
   | logR ts h x l k ih =>
-    intro G e hmt hg hr hm
+    intro G e hmt hg hr hm hce
     simp only [Tree.metered] at hmt
     simp only [Tree.meter, Tree.runWith]
     cases hs : env.ctx.isStatic with
     | true => simp only [ite_true]; exact MeterOk.halted _
     | false =>
       simp only [Bool.false_eq_true, ite_false]
-      exact ih _ _ hmt hg hr hm
+      exact ih _ _ hmt hg hr hm hce
   | branch c nz z ihnz ihz =>
-    intro G e hmt hg hr hm
+    intro G e hmt hg hr hm hce
     simp only [Tree.metered, Bool.and_eq_true] at hmt
     simp only [Tree.GasMatch] at hm
+    simp only [Tree.ChildEnds] at hce
     simp only [Tree.meter, Tree.runWith]
     by_cases h0 : c.eval env = 0
-    · rw [if_pos h0] at hm ⊢; rw [if_pos h0]; exact ihz G e hmt.2 hg hr hm
-    · rw [if_neg h0] at hm ⊢; rw [if_neg h0]; exact ihnz G e hmt.1 hg hr hm
+    · rw [if_pos h0] at hm hce ⊢; rw [if_pos h0]; exact ihz G e hmt.2 hg hr hm hce
+    · rw [if_neg h0] at hm hce ⊢; rw [if_neg h0]; exact ihnz G e hmt.1 hg hr hm hce
   | guard c d k ih =>
-    intro G e hmt hg hr hm
+    intro G e hmt hg hr hm hce
     simp only [Tree.metered] at hmt
     simp only [Tree.meter, Tree.runWith]
     split
-    · exact ih G e hmt hg hr hm
+    · exact ih G e hmt hg hr hm hce
     · exact MeterOk.off _
   | ret d n =>
-    intro G e _ hg hr _
+    intro G e _ hg hr _ _
     exact Or.inr ⟨_, e, Or.inl rfl, hg.symm, hr.symm⟩
   | revert d n =>
-    intro G e _ hg hr _
+    intro G e _ hg hr _ _
     exact Or.inr ⟨_, e, Or.inr rfl, hg.symm, hr.symm⟩
   | stop =>
-    intro G e _ hg hr _
+    intro G e _ hg hr _ _
     exact Or.inr ⟨_, e, Or.inl rfl, hg.symm, hr.symm⟩
   | retR h x l =>
-    intro G e _ hg hr _
+    intro G e _ hg hr _ _
     exact Or.inr ⟨_, e, Or.inl rfl, hg.symm, hr.symm⟩
   | revertR h x l =>
-    intro G e _ hg hr _
+    intro G e _ hg hr _ _
     exact Or.inr ⟨_, e, Or.inr rfl, hg.symm, hr.symm⟩
   | invalid =>
-    intro G e _ _ _ _
+    intro G e _ _ _ _ _
     exact MeterOk.halted _
   | eff op args out k ih =>
-    intro G e hmt hg hr hm
+    intro G e hmt hg hr hm hce
     simp only [Tree.metered, Bool.and_eq_true] at hmt
     obtain ⟨hsh, hk⟩ := hmt
     obtain ⟨hc, hw, hm⟩ := hm
@@ -797,10 +995,10 @@ theorem Tree.meter_runWith (sub : Frame → Option (Except Fault Frame.Result)) 
       rw [h1, Option.bind_some]
       dsimp only
       split
-      · exact ih G1 e' hk hg1 hr1 (hm e' outs hrun G1 h1)
+      · exact ih G1 e' hk hg1 hr1 (hm e' outs hrun G1 h1) (hce e' outs hrun)
       · exact MeterOk.off _
   | extcopy args msize j k ih =>
-    intro G e hmt hg hr hm
+    intro G e hmt hg hr hm hce
     simp only [Tree.metered, Bool.and_eq_true, beq_iff_eq] at hmt
     obtain ⟨hlen, hk⟩ := hmt
     obtain ⟨hc, hm⟩ := hm
@@ -826,29 +1024,29 @@ theorem Tree.meter_runWith (sub : Frame → Option (Except Fault Frame.Result)) 
       rw [h1, Option.bind_some]
       dsimp only
       split
-      · exact ih G1 (strip s) hk hg1 hr1 (hm s hrun G1 h1)
+      · exact ih G1 (strip s) hk hg1 hr1 (hm s hrun G1 h1) (hce s hrun)
       · exact MeterOk.off _
   | call op args msize input i n k ih =>
-    intro G e hmt hg hr hm
+    intro G e hmt hg hr hm hce
     simp only [Tree.metered, Bool.and_eq_true, beq_iff_eq] at hmt
     obtain ⟨hl, hk⟩ := hmt
     obtain ⟨hw, hm⟩ := hm
     simp only [Tree.meter, Tree.runWith]
-    exact meter_call_node sub env hp orig op (args.map (fun x : Expr => x.eval env)) (by rw [List.length_map]; exact hl)
-      (msize.eval env) i (input.bytes env) G e k hg hr (fun G' e' h1 h2 h3 => ih G' e' hk h1 h2 h3) _
-      (fun s => by split <;> simp) hw hm
+    exact meter_call_node sub env hp orig cend op (args.map (fun x : Expr => x.eval env)) (by rw [List.length_map]; exact hl)
+      (msize.eval env) i (input.bytes env) G e k hg hr (fun G' e' h1 h2 h3 h4 => ih G' e' hk h1 h2 h3 h4) _
+      (fun s => by split <;> simp) hw hm hce
   | callR op args msize h i k ih =>
-    intro G e hmt hg hr hm
+    intro G e hmt hg hr hm hce
     simp only [Tree.metered, Bool.and_eq_true, beq_iff_eq] at hmt
     obtain ⟨hl, hk⟩ := hmt
     obtain ⟨hw, hm⟩ := hm
     simp only [Tree.meter, Tree.runWith]
-    exact meter_call_node sub env hp orig op (args.map (fun x : Expr => x.eval env)) (by rw [List.length_map]; exact hl)
-      (msize.eval env) i _ G e k hg hr (fun G' e' h1 h2 h3 => ih G' e' hk h1 h2 h3) _
-      (fun s => by split <;> simp) hw hm
+    exact meter_call_node sub env hp orig cend op (args.map (fun x : Expr => x.eval env)) (by rw [List.length_map]; exact hl)
+      (msize.eval env) i _ G e k hg hr (fun G' e' h1 h2 h3 h4 => ih G' e' hk h1 h2 h3 h4) _
+      (fun s => by split <;> simp) hw hm hce
   | selfdestruct _ _ => intro G e hmt; simp [Tree.metered] at hmt
 
 #assert_std_axioms effStep_sstore_static stepCore_created effRun_gauge extcopy_gauge callStep_gas resumeCaller_gas
-  meter_call_node Tree.meter_runWith
+  resumeCaller_halted Tree.kind_runWith meter_call_node Tree.meter_runWith
 
 end Dreggference.Evm.Sym
