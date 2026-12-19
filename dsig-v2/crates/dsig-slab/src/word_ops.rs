@@ -4000,6 +4000,63 @@ impl<E: ChallengeField> DenseRegion<E> {
     }
 }
 
+/// A system's flat rows for the device as they are ([`crate::gpu::RowTerms`]): row `i`'s side
+/// `s` weighs `eq(r, flat_base + i) sides[s]` (its `eq` factor and the three scaled sides pushed
+/// onto `tables`); each shift's group is `base` plus its number in `shifts`. `None` without
+/// flat rows.
+#[cfg(feature = "vulkan")]
+fn flat_row_terms<'s>(sys: &'s WordSystem, r: &[BinExt], sides: [BinExt; 3], shifts: &mut ShiftIndex<'_, BinExt>, base: usize, tables: &mut Vec<BinExt>) -> Option<crate::gpu::RowTerms<'s>> {
+    const CHUNK: usize = 1 << 14;
+    let f = sys.consts.len();
+    if f == 0 {
+        return None;
+    }
+    let layout = RowLayout::from_system(sys);
+    let fv = layout.flat_vars;
+    let flat_scale = eq_at_index(&r[fv..], layout.flat_base >> fv);
+    let eq_flat = eq_table(&r[..fv]);
+    let (eq_at, side_at) = (tables.len() as u32, (tables.len() + f) as u32);
+    tables.extend_from_slice(&eq_flat[..f]);
+    tables.extend(sides.map(|s| flat_scale * s));
+    let terms = &sys.terms[..sys.row_offs[3 * f] as usize];
+    // Each shift of the terms with its number of terms, in increasing packed order.
+    let count = |set: &mut Vec<(u32, u32)>, op: u32, n: u32| match set.binary_search_by_key(&op, |e| e.0) {
+        Ok(at) => set[at].1 += n,
+        Err(at) => set.insert(at, (op, n)),
+    };
+    let ops: Vec<(u32, u32)> = par::fold_range(
+        terms.len().div_ceil(CHUNK),
+        1,
+        Vec::new,
+        |mut set, c| {
+            let part = &terms[c * CHUNK..((c + 1) * CHUNK).min(terms.len())];
+            let mut k = 0;
+            while k < part.len() {
+                let op = part[k].op;
+                let run = part[k..].iter().take_while(|t| t.op == op).count();
+                count(&mut set, op, run as u32);
+                k += run;
+            }
+            set
+        },
+        |mut a, b| {
+            b.into_iter().for_each(|(op, n)| count(&mut a, op, n));
+            a
+        },
+    );
+    // SAFETY: `PackedWordTerm` is `repr(C)` of two `u32`s (8 bytes, asserted at its
+    // definition), so its slice is the `u32` slice twice as long.
+    let words: &[u32] = unsafe { core::slice::from_raw_parts(terms.as_ptr().cast::<u32>(), 2 * terms.len()) };
+    Some(crate::gpu::RowTerms {
+        terms: words,
+        offsets: &sys.row_offs[..=3 * f],
+        sides: 3,
+        a_at: eq_at,
+        b_at: side_at,
+        ops: ops.into_iter().map(|(op, n)| (op, (base + shifts.index(op)) as u32, n)).collect(),
+    })
+}
+
 /// The step weights `W_step(j, w) = sum_op P_op[j] Q_op[w]` as a block the device expands into
 /// entries ([`crate::gpu::BlockExpand`]), each a `(word, a, b)` pair of indices into the returned
 /// factor table under its shift's number: a flat row's term `eq_flat[i] scaled[side]` (the flat
@@ -4007,60 +4064,20 @@ impl<E: ChallengeField> DenseRegion<E> {
 /// job); the shifts' bit profiles `P_op` beside them. The CPU sums the same products into `Q_op`
 /// ([`factor_word_step_weights`]).
 #[cfg(feature = "vulkan")]
-fn word_step_entries<'s>(sys: &'s WordSystem, eq_r_j: &[BinExt], r_i: &[BinExt], scale_data: BinExt, gamma: BinExt) -> (Vec<[BinExt; 64]>, crate::gpu::BlockExpand<'s>, Vec<BinExt>) {
-    const CHUNK: usize = 1 << 14;
+fn word_step_entries<'s>(
+    sys: &'s WordSystem,
+    eq_r_j: &[BinExt],
+    r_i: &[BinExt],
+    scale_data: BinExt,
+    gamma: BinExt,
+    lin: Option<Lin<'s, BinExt>>,
+) -> (Vec<[BinExt; 64]>, crate::gpu::BlockExpand<'s>, Vec<BinExt>) {
     let layout = RowLayout::from_system(sys);
     let g1 = scale_data * gamma;
     let sides = [scale_data, g1, g1 * gamma];
     let mut shifts = ShiftIndex::new(eq_r_j);
     let mut tables: Vec<BinExt> = Vec::new();
-    let mut rows = None;
-    let f = sys.consts.len();
-    if f > 0 {
-        let fv = layout.flat_vars;
-        let flat_scale = eq_at_index(&r_i[fv..], layout.flat_base >> fv);
-        let eq_flat = eq_table(&r_i[..fv]);
-        let (eq_at, side_at) = (tables.len() as u32, (tables.len() + f) as u32);
-        tables.extend_from_slice(&eq_flat[..f]);
-        tables.extend(sides.map(|s| flat_scale * s));
-        let terms = &sys.terms[..sys.row_offs[3 * f] as usize];
-        // Each shift of the terms with its number of terms, in increasing packed order.
-        let count = |set: &mut Vec<(u32, u32)>, op: u32, n: u32| match set.binary_search_by_key(&op, |e| e.0) {
-            Ok(at) => set[at].1 += n,
-            Err(at) => set.insert(at, (op, n)),
-        };
-        let ops: Vec<(u32, u32)> = par::fold_range(
-            terms.len().div_ceil(CHUNK),
-            1,
-            Vec::new,
-            |mut set, c| {
-                let part = &terms[c * CHUNK..((c + 1) * CHUNK).min(terms.len())];
-                let mut k = 0;
-                while k < part.len() {
-                    let op = part[k].op;
-                    let run = part[k..].iter().take_while(|t| t.op == op).count();
-                    count(&mut set, op, run as u32);
-                    k += run;
-                }
-                set
-            },
-            |mut a, b| {
-                b.into_iter().for_each(|(op, n)| count(&mut a, op, n));
-                a
-            },
-        );
-        // SAFETY: `PackedWordTerm` is `repr(C)` of two `u32`s (8 bytes, asserted at its
-        // definition), so its slice is the `u32` slice twice as long.
-        let words: &[u32] = unsafe { core::slice::from_raw_parts(terms.as_ptr().cast::<u32>(), 2 * terms.len()) };
-        rows = Some(crate::gpu::RowTerms {
-            terms: words,
-            offsets: &sys.row_offs[..=3 * f],
-            sides: 3,
-            a_at: eq_at,
-            b_at: side_at,
-            ops: ops.into_iter().map(|(op, n)| (op, shifts.index(op) as u32, n)).collect(),
-        });
-    }
+    let mut rows: Vec<crate::gpu::RowTerms<'s>> = flat_row_terms(sys, r_i, sides, &mut shifts, 0, &mut tables).into_iter().collect();
     let (inst_weights, jobs) = block_ref_jobs(sys, &layout, r_i, sides, &mut shifts);
     let inst_at: Vec<u32> = inst_weights
         .iter()
@@ -4076,8 +4093,19 @@ fn word_step_entries<'s>(sys: &'s WordSystem, eq_r_j: &[BinExt], r_i: &[BinExt],
             tables.push(j.c);
         }
     }
+    let mut p_ops = shifts.p_ops;
+    // The linear rows at their own point `(tau_j, tau_i)`, after the product rows' shifts: their
+    // `C` sides weigh `gamma^5` and their shifts' bit profiles are at `tau_j`
+    // ([`factor_word_step_weights`]).
+    if let Some(Lin { sys: lsys, tau }) = lin {
+        let eq_tau_j = eq_table(&tau[..BIT_VARS]);
+        let mut lshifts = ShiftIndex::new(&eq_tau_j);
+        let c_side = sides[2] * gamma * gamma * gamma;
+        rows.extend(flat_row_terms(lsys, &tau[BIT_VARS..], [BinExt::ZERO, BinExt::ZERO, c_side], &mut lshifts, p_ops.len(), &mut tables));
+        p_ops.extend(lshifts.p_ops);
+    }
     assert!(tables.len() <= u32::MAX as usize, "factor tables indexed by u32");
-    (shifts.p_ops, crate::gpu::BlockExpand { runs, rows }, tables)
+    (p_ops, crate::gpu::BlockExpand { runs, rows }, tables)
 }
 
 /// [`prove_word_inner_factored`] without lanes on the device of a scope: the step weights go
@@ -4093,6 +4121,7 @@ fn prove_word_inner_on_device(
     r_i: &[BinExt],
     scale_data: BinExt,
     gamma: BinExt,
+    lin: Option<Lin<'_, BinExt>>,
     seg_words: &[u64],
     label: &[u8],
     tx: &mut Tx<'_>,
@@ -4100,10 +4129,10 @@ fn prove_word_inner_on_device(
     let mut phase = crate::slab::PhaseTimer::start();
     let mut p_ops = Vec::new();
     let (gpu, placed) = crate::gpu::maybe_word_inner_block(seg_words, || {
-        let (p, expand, tables) = word_step_entries(sys, eq_r_j, r_i, scale_data, gamma);
+        let (p, expand, tables) = word_step_entries(sys, eq_r_j, r_i, scale_data, gamma, lin);
         if crate::slab::trace_enabled() {
             let runs: usize = expand.runs.iter().map(|r| r[3] as usize).sum();
-            let terms = expand.rows.as_ref().map_or(0, |r| r.terms.len() / 2);
+            let terms: usize = expand.rows.iter().map(|r| r.terms.len() / 2).sum();
             eprintln!(
                 "word inner on the device: {} shifts, {} affine runs of {runs} entries, {terms} row terms, {} factors, {} words",
                 p.len(),
@@ -4186,11 +4215,14 @@ fn prove_word_inner_factored<E: ChallengeField>(
 ) -> (Vec<[E; 2]>, Vec<E>, E) {
     #[cfg(feature = "vulkan")]
     if eq_rho_lane.is_none()
-        && lin.is_none()
         && let (Some(eq_r_j), Some(r_i), Some(scale_data), Some(gamma)) =
             (crate::hidden::as_320(eq_r_j), crate::hidden::as_320(r_i), crate::hidden::to_320(scale_data), crate::hidden::to_320(gamma))
+        && let Some(lin) = match lin {
+            None => Some(None),
+            Some(Lin { sys, tau }) => crate::hidden::as_320(tau).map(|tau| Some(Lin { sys, tau })),
+        }
         && let Some(tx) = tx.at_320()
-        && let Some(out) = prove_word_inner_on_device(sys, eq_r_j, r_i, scale_data, gamma, seg_words, label, tx)
+        && let Some(out) = prove_word_inner_on_device(sys, eq_r_j, r_i, scale_data, gamma, lin, seg_words, label, tx)
     {
         return crate::hidden::from_320(out);
     }

@@ -109,7 +109,7 @@ pub struct BlockExpand<'a> {
     /// Affine runs `[group, word, stride, count, a, b]`: the entries `(word + r stride, a + r, b)`
     /// for `r < count`, in raw group `group`.
     pub runs: Vec<[u32; 6]>,
-    pub rows: Option<RowTerms<'a>>,
+    pub rows: Vec<RowTerms<'a>>,
 }
 
 /// Row terms in CSR form: unit `u` (row `u / sides`, side `u % sides`) holds the terms
@@ -304,14 +304,14 @@ impl<D: Deref<Target = Device> + Clone> WiringBlocks<D> {
         // at entry `s`), and per block its row terms' first entry of each op.
         let mut runs: Vec<[u32; 6]> = Vec::new();
         let mut run_entries = 0usize;
-        let mut row_cursors: Vec<Option<Vec<u32>>> = Vec::with_capacity(blocks.len());
+        let mut row_cursors: Vec<Vec<Vec<u32>>> = Vec::with_capacity(blocks.len());
         let mut at = 0usize;
         for (j, plan) in blocks.iter().enumerate() {
             if plan.words.len() < 2 || !plan.words.len().is_power_of_two() || plan.host.windows(2).any(|h| h[0].0 >= h[1].0) {
                 return Err(Error::Shape("a wiring block has 2^k >= 2 words and its host groups in increasing order".into()));
             }
             let keys = &self.keys[j * KEYS..(j + 1) * KEYS];
-            let empty = BlockExpand { runs: Vec::new(), rows: None };
+            let empty = BlockExpand { runs: Vec::new(), rows: Vec::new() };
             let expand = plan.expand.as_ref().unwrap_or(&empty);
             for r in &expand.runs {
                 let [_, word, stride, count, a, b] = r.map(|x| x as u64);
@@ -319,7 +319,7 @@ impl<D: Deref<Target = Device> + Clone> WiringBlocks<D> {
                     return Err(Error::Shape("an affine run inside its block and the factor table".into()));
                 }
             }
-            if let Some(rows) = &expand.rows {
+            for rows in &expand.rows {
                 rows.check(plan.words.len(), tables.len())?;
             }
             let mut by_group: Vec<&[u32; 6]> = expand.runs.iter().filter(|r| r[3] > 0).collect();
@@ -336,7 +336,7 @@ impl<D: Deref<Target = Device> + Clone> WiringBlocks<D> {
             let mut segments = Vec::new();
             let mut host = plan.host.iter().peekable();
             let mut group_runs = by_group.iter().peekable();
-            let mut ops: Option<Vec<u32>> = expand.rows.as_ref().map(|rows| vec![0; rows.ops.len()]);
+            let mut ops: Vec<Vec<u32>> = expand.rows.iter().map(|rows| vec![0; rows.ops.len()]).collect();
             for &g in &raw {
                 offsets.push(to_u32(at, "wiring entries")?);
                 if let Some((_, t)) = host.next_if(|h| h.0 == g) {
@@ -351,7 +351,7 @@ impl<D: Deref<Target = Device> + Clone> WiringBlocks<D> {
                     run_entries += r[3] as usize;
                     at += r[3] as usize;
                 }
-                if let (Some(rows), Some(first)) = (&expand.rows, ops.as_mut()) {
+                for (rows, first) in expand.rows.iter().zip(ops.iter_mut()) {
                     for (i, &(_, group, n)) in rows.ops.iter().enumerate() {
                         if group == g {
                             first[i] = to_u32(at, "wiring entries")?;
@@ -383,13 +383,12 @@ impl<D: Deref<Target = Device> + Clone> WiringBlocks<D> {
             None => None,
         };
         let runs_buf = if runs.is_empty() { None } else { Some(self.dev.buffer((runs.len() * 24) as u64)?) };
-        // Per block with row terms: its terms and offsets, its parameters and its ops' cursors.
-        let mut row_bufs: Vec<Option<(Buffer, Buffer, Buffer, Vec<u32>)>> = Vec::with_capacity(blocks.len());
-        for (plan, first) in blocks.iter().zip(&row_cursors) {
-            let (Some(rows), Some(first)) = (plan.expand.as_ref().and_then(|e| e.rows.as_ref()), first) else {
-                row_bufs.push(None);
-                continue;
-            };
+        // Every block's row terms with their ops' first entries, block by block; each with its
+        // terms and offsets, its parameters and its ops' cursors on the device.
+        let row_sets: Vec<(&RowTerms<'_>, &Vec<u32>)> =
+            blocks.iter().zip(&row_cursors).flat_map(|(plan, firsts)| plan.expand.iter().flat_map(|e| e.rows.iter()).zip(firsts)).collect();
+        let mut row_bufs: Vec<(Buffer, Buffer, Buffer, Vec<u32>)> = Vec::with_capacity(row_sets.len());
+        for &(rows, first) in &row_sets {
             let n_ops = rows.ops.len();
             let mut params = vec![0u32; 8 + 2 * n_ops];
             params[..6].copy_from_slice(&[
@@ -407,7 +406,7 @@ impl<D: Deref<Target = Device> + Clone> WiringBlocks<D> {
             let terms = self.dev.buffer(((rows.terms.len() + rows.offsets.len()) * 4) as u64)?;
             let params_buf = self.dev.buffer((params.len() * 4) as u64)?;
             let cursors = self.dev.buffer((first.len().max(1) * 4) as u64)?;
-            row_bufs.push(Some((terms, params_buf, cursors, params)));
+            row_bufs.push((terms, params_buf, cursors, params));
         }
         let (prods_buf, tables_ref): (&Buffer, &Buffer) = (&prods, &tables_buf);
         let mut steps = vec![Step::Upload(tables_ref, binexts_as_bytes(tables))];
@@ -425,14 +424,12 @@ impl<D: Deref<Target = Device> + Clone> WiringBlocks<D> {
         if let Some(rb) = &runs_buf {
             steps.push(Step::Upload(rb, u32s_as_bytes(runs.as_flattened())));
         }
-        for ((plan, bufs), first) in blocks.iter().zip(&row_bufs).zip(&row_cursors) {
-            if let (Some((terms, params_buf, cursors, params)), Some(rows), Some(first)) = (bufs, plan.expand.as_ref().and_then(|e| e.rows.as_ref()), first) {
-                steps.push(Step::Upload(terms, u32s_as_bytes(rows.terms)));
-                steps.push(Step::UploadAt(terms, (rows.terms.len() * 4) as u64, u32s_as_bytes(rows.offsets)));
-                steps.push(Step::Upload(params_buf, u32s_as_bytes(params)));
-                if !first.is_empty() {
-                    steps.push(Step::Upload(cursors, u32s_as_bytes(first)));
-                }
+        for (&(rows, first), (terms, params_buf, cursors, params)) in row_sets.iter().zip(&row_bufs) {
+            steps.push(Step::Upload(terms, u32s_as_bytes(rows.terms)));
+            steps.push(Step::UploadAt(terms, (rows.terms.len() * 4) as u64, u32s_as_bytes(rows.offsets)));
+            steps.push(Step::Upload(params_buf, u32s_as_bytes(params)));
+            if !first.is_empty() {
+                steps.push(Step::Upload(cursors, u32s_as_bytes(first)));
             }
         }
         steps.push(Step::TimerStart);
@@ -456,12 +453,10 @@ impl<D: Deref<Target = Device> + Clone> WiringBlocks<D> {
                 run_entries.div_ceil(128).clamp(1, 4096) as u32,
             ));
         }
-        for (plan, bufs) in blocks.iter().zip(&row_bufs) {
-            if let (Some((terms, params_buf, cursors, _)), Some(rows)) = (bufs, plan.expand.as_ref().and_then(|e| e.rows.as_ref())) {
-                let n = rows.terms.len() / 2;
-                if n > 0 {
-                    steps.push(Step::Dispatch(Kernel::WiringEntries, vec![terms, params_buf, cursors, prods_buf], [to_u32(n, "row terms")?, 0, 4, 0], n.div_ceil(128).min(4096) as u32));
-                }
+        for (&(rows, _), (terms, params_buf, cursors, _)) in row_sets.iter().zip(&row_bufs) {
+            let n = rows.terms.len() / 2;
+            if n > 0 {
+                steps.push(Step::Dispatch(Kernel::WiringEntries, vec![terms, params_buf, cursors, prods_buf], [to_u32(n, "row terms")?, 0, 4, 0], n.div_ceil(128).min(4096) as u32));
             }
         }
         for (((plan, (raw, offsets, _)), r), o) in blocks.iter().zip(&layouts).zip(&routes).zip(&outs) {
@@ -481,10 +476,8 @@ impl<D: Deref<Target = Device> + Clone> WiringBlocks<D> {
         }
         // Each op's cursor ends where the next group's entries start iff the ops' counts were its
         // terms'.
-        for (bufs, first) in row_bufs.iter().zip(&row_cursors) {
-            if let (Some((_, _, cursors, _)), Some(first)) = (bufs, first)
-                && !first.is_empty()
-            {
+        for (&(_, first), (_, _, cursors, _)) in row_sets.iter().zip(&row_bufs) {
+            if !first.is_empty() {
                 steps.push(Step::Download(cursors, 0, (first.len() * 4) as u64));
             }
         }
@@ -493,10 +486,10 @@ impl<D: Deref<Target = Device> + Clone> WiringBlocks<D> {
             (sums.iter().map(|s| copy_bytes_to_binexts(s)).collect(), ends.iter().map(|s| copy_bytes_to_u32s(s)).collect())
         })?;
         drop(steps);
-        let want_ends = blocks.iter().zip(&row_cursors).filter_map(|(plan, first)| {
-            let (rows, first) = (plan.expand.as_ref()?.rows.as_ref()?, first.as_ref()?);
-            (!first.is_empty()).then(|| first.iter().zip(&rows.ops).map(|(&f, o)| f + o.2).collect::<Vec<u32>>())
-        });
+        let want_ends = row_sets
+            .iter()
+            .filter(|(_, first)| !first.is_empty())
+            .map(|(rows, first)| first.iter().zip(&rows.ops).map(|(&f, o)| f + o.2).collect::<Vec<u32>>());
         if !want_ends.eq(ends) {
             return Err(Error::Shape("row terms: each op's count is its number of terms".into()));
         }

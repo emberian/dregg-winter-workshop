@@ -827,7 +827,7 @@ fn wiring_blocks_have_the_cpu_entries_sums_and_messages() {
     }
     let expand = || BlockExpand {
         runs: runs.clone(),
-        rows: Some(RowTerms { terms: &terms, offsets: &offsets, sides: 3, a_at, b_at, ops: op_counts.clone() }),
+        rows: vec![RowTerms { terms: &terms, offsets: &offsets, sides: 3, a_at, b_at, ops: op_counts.clone() }],
     };
     let plans: Vec<BlockPlan<'_>> =
         words.iter().zip(&host).enumerate().map(|(slot, (w, h))| BlockPlan { words: BlockWords::Host(w), host: h.clone(), expand: (slot == 0).then(expand) }).collect();
@@ -883,7 +883,7 @@ fn wiring_blocks_have_the_cpu_entries_sums_and_messages() {
     wrong[1].2 += 1;
     let (mut device, _) = WiringBlocks::touch(&dev, None, &[(0, 256 * 64 - 1)]).unwrap();
     device.count(&[Some(0)], 1).unwrap();
-    let plan = BlockPlan { words: BlockWords::Host(&words[0]), host: Vec::new(), expand: Some(BlockExpand { runs: Vec::new(), rows: Some(RowTerms { terms: &terms, offsets: &offsets, sides: 3, a_at, b_at, ops: wrong }) }) };
+    let plan = BlockPlan { words: BlockWords::Host(&words[0]), host: Vec::new(), expand: Some(BlockExpand { runs: Vec::new(), rows: vec![RowTerms { terms: &terms, offsets: &offsets, sides: 3, a_at, b_at, ops: wrong }] }) };
     assert!(device.place(&[plan], &tables).is_err(), "ops' counts that are not their terms'");
 }
 

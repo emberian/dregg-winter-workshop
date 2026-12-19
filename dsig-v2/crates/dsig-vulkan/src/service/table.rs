@@ -176,12 +176,12 @@ pub struct ServiceBlockPlan<'a> {
 /// A [`BlockExpand`] carried to the service thread: its row terms lent.
 pub(super) struct LentExpand {
     runs: Vec<[u32; 6]>,
-    rows: Option<(Lent<u32>, Lent<u32>, [u32; 3], Vec<(u32, u32, u32)>)>,
+    rows: Vec<(Lent<u32>, Lent<u32>, [u32; 3], Vec<(u32, u32, u32)>)>,
 }
 
 impl LentExpand {
     pub(super) fn new(e: BlockExpand<'_>) -> Self {
-        let rows = e.rows.map(|r| (Lent::new(r.terms), Lent::new(r.offsets), [r.sides, r.a_at, r.b_at], r.ops));
+        let rows = e.rows.into_iter().map(|r| (Lent::new(r.terms), Lent::new(r.offsets), [r.sides, r.a_at, r.b_at], r.ops)).collect();
         Self { runs: e.runs, rows }
     }
 
@@ -189,14 +189,14 @@ impl LentExpand {
     pub(super) unsafe fn get(&self) -> BlockExpand<'_> {
         BlockExpand {
             runs: self.runs.clone(),
-            rows: self.rows.as_ref().map(|(t, o, [sides, a_at, b_at], ops)| RowTerms {
+            rows: self.rows.iter().map(|(t, o, [sides, a_at, b_at], ops)| RowTerms {
                 terms: unsafe { t.get() },
                 offsets: unsafe { o.get() },
                 sides: *sides,
                 a_at: *a_at,
                 b_at: *b_at,
                 ops: ops.clone(),
-            }),
+            }).collect(),
         }
     }
 }
