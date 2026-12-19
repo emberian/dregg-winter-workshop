@@ -79,6 +79,7 @@
 use std::collections::HashMap;
 
 use dsig_binfield::{BinExt, BinTranscript};
+use dsig_field::par;
 use dsig_field::poly::{eq_at_index, eq_eval, eq_table};
 use dsig_field::rng::XofRng;
 use dsig_field::sumcheck::prove_multivariate_with;
@@ -94,6 +95,8 @@ const LABEL_SHIFT: &[u8] = b"dsig-spine/adjacent-link/shift";
 const LABEL_SHIFT_FINALS: &[u8] = b"dsig-spine/adjacent-link/shift-finals";
 const LABEL_LANE: &[u8] = b"dsig-spine/adjacent-link/lane";
 const LABEL_LANE_FINALS: &[u8] = b"dsig-spine/adjacent-link/lane-finals";
+/// Lanes a worker takes at a time when the prover fills its per-lane tables.
+const LANE_RUN: usize = 1 << 10;
 
 /// Factored bilinear gather weight over the `(bit, word)` free variables of a host lane:
 /// `L(b, w) = eq(low, b) * sum_{p < P} row_w[p] * sum_{c < C} col_w[c] * [w = words[p * C + c]]`.
@@ -829,27 +832,39 @@ impl AdjacentLinkCo {
             (RecordSource::Public(tbl), _) => Self::public_y(h, tbl, coins, eq_b),
             (_, Some(src)) => {
                 let (sseg, slw) = (table.segment(src.seg), 1usize << (src.stride_vars - BIT_VARS));
-                (0..1usize << src.lane_vars).map(|v| compressed(&sseg[v * slw..(v + 1) * slw], &h.record)).collect()
+                par::map_range(1usize << src.lane_vars, LANE_RUN, |v| compressed(&sseg[v * slw..(v + 1) * slw], &h.record))
             }
             _ => unreachable!("a source"),
         };
 
         // 1. The shift check over `(port, lane)`, `N(p, u) = N_lane(u)` broadcast across `p`.
-        let mut tabs = vec![vec![BinExt::ZERO; rows]; 4];
-        tabs[0] = eq_table(&coins.tau[k]);
-        for u in 0..lanes {
-            let w = &seg[u * lw..(u + 1) * lw];
-            let base = u << pv;
-            for (p, port) in h.ports.iter().enumerate() {
-                tabs[1][base | p] = BinExt::from_bit(w[port.en_word] & 1 == 1);
-                tabs[2][base | p] = compressed(w, &port.val_words);
+        let mut tabs: Vec<Vec<BinExt>> =
+            (0..4).map(|i| if i == 0 { eq_table(&coins.tau[k]) } else { par::fill_vec(rows, BinExt::ZERO, 1 << 14, |_, _| {}) }).collect();
+        let run = LANE_RUN.min(lanes);
+        let mut jobs: Vec<(usize, Vec<&mut [BinExt]>)> = (0..lanes.div_ceil(run)).map(|j| (j * run, Vec::with_capacity(3))).collect();
+        for t in &mut tabs[1..] {
+            for (job, part) in jobs.iter_mut().zip(t.chunks_mut(run << pv)) {
+                job.1.push(part);
             }
-            let n_u = match h.target {
-                StaticTarget::Shift(s) => y.get(u + s).copied().unwrap_or(BinExt::ZERO),
-                StaticTarget::Row(r) => y[r],
-            };
-            tabs[3][base..base + port_stride].fill(n_u);
         }
+        par::for_each_chunk_mut(&mut jobs, 1, |_, part| {
+            for (u0, t) in part.iter_mut() {
+                for u in *u0..(*u0 + run).min(lanes) {
+                    let w = &seg[u * lw..(u + 1) * lw];
+                    let base = (u - *u0) << pv;
+                    for (p, port) in h.ports.iter().enumerate() {
+                        t[0][base | p] = BinExt::from_bit(w[port.en_word] & 1 == 1);
+                        t[1][base | p] = compressed(w, &port.val_words);
+                    }
+                    let n_u = match h.target {
+                        StaticTarget::Shift(s) => y.get(u + s).copied().unwrap_or(BinExt::ZERO),
+                        StaticTarget::Row(r) => y[r],
+                    };
+                    t[2][base..base + port_stride].fill(n_u);
+                }
+            }
+        });
+        drop(jobs);
         phase.lap("adjacent static: shift tables");
         let mut shift_rounds = Vec::with_capacity(h.row_vars());
         let (point, fin) = prove_multivariate_with(
@@ -1034,30 +1049,44 @@ impl Coprocessor for AdjacentLinkCo {
                 words.iter().zip(&gamma_luts).fold(BinExt::ZERO, |acc, (&x, l)| acc ^ l.eval(w[x]))
             };
             let n_tabs = if h.chain { 7 } else { 4 };
-            let mut tabs = vec![vec![BinExt::ZERO; rows]; n_tabs];
-            tabs[0] = eq_table(&coins.tau[k]);
             let eq_tau_u = if h.chain { eq_table(&coins.tau[k][pv..]) } else { Vec::new() };
-            for u in 0..lanes {
-                let w = lane(u);
-                let base = u << pv;
-                for (p, port) in h.ports.iter().enumerate() {
-                    tabs[1][base | p] = BinExt::from_bit(w[port.en_word] & 1 == 1);
-                    tabs[2][base | p] = compressed(w, &port.val_words);
-                }
-                if u + shift < lanes {
-                    let next_w = lane(u + shift);
-                    let n_u = compressed(next_w, &h.record);
-                    tabs[3][base..base + port_stride].fill(n_u);
-                    if h.chain {
-                        let e_u = BinExt::from_bit(next_w[h.record[0]] & 1 == 1);
-                        tabs[4][base..base + port_stride].fill(e_u);
-                    }
-                }
-                if h.chain {
-                    tabs[5][base..base + port_stride].fill(eq_tau_u[u]);
-                    tabs[6][base] = BinExt::ONE;
+            // Tables 1.. are written lane by lane, each job a run of lanes of every table.
+            let mut tabs: Vec<Vec<BinExt>> = (0..n_tabs)
+                .map(|i| if i == 0 { eq_table(&coins.tau[k]) } else { par::fill_vec(rows, BinExt::ZERO, 1 << 14, |_, _| {}) })
+                .collect();
+            let run = LANE_RUN.min(lanes);
+            let mut jobs: Vec<(usize, Vec<&mut [BinExt]>)> = (0..lanes.div_ceil(run)).map(|j| (j * run, Vec::with_capacity(n_tabs - 1))).collect();
+            for t in &mut tabs[1..] {
+                for (job, part) in jobs.iter_mut().zip(t.chunks_mut(run << pv)) {
+                    job.1.push(part);
                 }
             }
+            par::for_each_chunk_mut(&mut jobs, 1, |_, part| {
+                for (u0, t) in part.iter_mut() {
+                    for u in *u0..(*u0 + run).min(lanes) {
+                        let w = lane(u);
+                        let base = (u - *u0) << pv;
+                        for (p, port) in h.ports.iter().enumerate() {
+                            t[0][base | p] = BinExt::from_bit(w[port.en_word] & 1 == 1);
+                            t[1][base | p] = compressed(w, &port.val_words);
+                        }
+                        if u + shift < lanes {
+                            let next_w = lane(u + shift);
+                            let n_u = compressed(next_w, &h.record);
+                            t[2][base..base + port_stride].fill(n_u);
+                            if h.chain {
+                                let e_u = BinExt::from_bit(next_w[h.record[0]] & 1 == 1);
+                                t[3][base..base + port_stride].fill(e_u);
+                            }
+                        }
+                        if h.chain {
+                            t[4][base..base + port_stride].fill(eq_tau_u[u]);
+                            t[5][base] = BinExt::ONE;
+                        }
+                    }
+                }
+            });
+            drop(jobs);
             phase.lap("adjacent: shift tables");
             let mu_c = coins.mu_chain[k];
             let mut shift_rounds = Vec::with_capacity(h.row_vars());
@@ -1099,9 +1128,7 @@ impl Coprocessor for AdjacentLinkCo {
             .into_iter()
             .map(|(wd, coef)| (wd, scaled_lut(&eq_b, coef)))
             .collect();
-            let mut x_tab = vec![BinExt::ZERO; lanes];
-            let mut y_tab = vec![BinExt::ZERO; lanes];
-            for u in 0..lanes {
+            let x_tab = par::map_range(lanes, LANE_RUN, |u| {
                 let w = lane(u);
                 let mut x = BinExt::ZERO;
                 for &(wd, coef) in &en_coefs {
@@ -1112,13 +1139,16 @@ impl Coprocessor for AdjacentLinkCo {
                 for (wd, lut) in &p_luts {
                     x ^= lut.eval(w[*wd]);
                 }
-                x_tab[u] = x;
+                x
+            });
+            let y_tab = par::map_range(lanes, LANE_RUN, |u| {
+                let w = lane(u);
                 let mut y = rec_luts.iter().fold(BinExt::ZERO, |acc, (wd, lut)| acc ^ lut.eval(w[*wd]));
                 if h.chain && w[h.record[0]] & 1 == 1 {
                     y ^= g[3];
                 }
-                y_tab[u] = y;
-            }
+                y
+            });
             phase.lap("adjacent: lane tables");
             let mut lane_rounds = Vec::with_capacity(h.lane_vars);
             let (rho2, _) = prove_multivariate_with(
