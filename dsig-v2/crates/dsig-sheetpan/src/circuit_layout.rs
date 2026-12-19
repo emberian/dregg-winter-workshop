@@ -186,9 +186,9 @@ pub const KG_VM_BASE_LANE: usize = 768;
 pub const KG_VM_LANES: usize = 256;
 
 // `fold0` (`vars = 24`, `4,096` lanes): `Layer0BaseFold` uses `18 * STEP_Q + 2` lanes, the
-// external `Dot2` VM bank the `768` lanes above `FOLD0_VM_BASE`.
+// external `Dot2` VM bank every lane above `FOLD0_VM_BASE`.
 pub const FOLD0_VM_BASE: usize = (18 * STEP_Q + 2).next_multiple_of(8);
-pub const FOLD0_VM_LANES: usize = 768;
+pub const FOLD0_VM_LANES: usize = 4096 - FOLD0_VM_BASE;
 
 /// Bundle of one parent `SpineStep` proof plus untrusted Top-8 Merkle canopy hints.
 #[derive(Clone, Debug)]
