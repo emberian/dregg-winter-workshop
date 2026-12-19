@@ -19,8 +19,10 @@ runtime. The caller supplies three operations, as a type class specialised at ea
 rows (every count and index within the format, every witness-slice table inside the witness),
 `check` with the byte count and the public word count answers `true` exactly when `c.Sat pub w`
 holds and every sum row holds modulo `2^320 - 1`. `checkSlcl` reads an `SLCL` call circuit: its
-base circuit in place (`checkAt`), then call blocks of the `keccak-f1600` coprocessor, whose
-instances it runs as 24 rounds on 25 lanes (`checkSlcl_iff`).
+base circuit in place (`checkAt`), then its call blocks, of three kinds: the `keccak-f1600`
+coprocessor, whose instances it runs as 24 rounds on 25 lanes, and add-rotate-xor programs (`arx`,
+`arx2`), whose registers the witness carries after the base circuit's words, each compared with
+its op on the registers before it (`checkSlcl_iff`).
 
 A position past a failed row is `bad`; every later stage passes it on, and the check ends by
 comparing the position after the last row with the byte count.
@@ -600,24 +602,186 @@ def keccakFams (p k : UInt64) : UInt64 :=
 termination_by k.toNat
 decreasing_by exact dec_lt h
 
-/-- `k` call blocks from `p`: the position after them, or `bad` at the first whose tag is not
-`keccak-f1600` (no parameters, 25 words to 25 words) or with a refused instance, or when `p` is
-already `bad`. -/
-def callsGo (p k : UInt64) : UInt64 :=
-  if p == bad then bad
-  else if h : k = 0 then p
-  else if u32At C p == 12 && u32At C (p + 4) == 1667458411 && u32At C (p + 8) == 1714252641
-      && u32At C (p + 12) == 808465969 && u32At C (p + 16) == 0 && u32At C (p + 20) == 25 && u32At C (p + 24) == 25
-  then callsGo (keccakFams C (p + 32) (u32At C (p + 28))) (k - 1) else bad
+/-! ## Calls: add-rotate-xor programs (`arx`, `arx2`)
+
+A program (`Dsig.Compiler.Arx.Prog`, its `ARXP` bytes at `q`: width `w` at `q + 8`, input count at
+`q + 12`, op count at `q + 16`, output count at `q + 20`, ops from `q + 24`) runs on `w`-bit
+registers, `w` `32` or `64`. The check has no memory for the registers, so the witness it is given
+carries them: after the circuit's words, for every instance of every `arx` or `arx2` block in
+order, the registers its ops write, one word each. Register `n < inputs` is the instance's input:
+a port word (`arx`) or half of one (`arx2`, two values a word, low half first); register
+`inputs + k` is advice word `ad + k`, which the check compares with op `k` evaluated on the
+registers before it. -/
+
+/-- The `w`-bit mask. -/
+@[inline] def wmask (w : UInt64) : UInt64 := if w == 32 then 0xFFFFFFFF else 0xFFFFFFFFFFFFFFFF
+
+/-- `x < 2^w` rotated right by `k < w`. -/
+@[inline] def rotrW (w x k : UInt64) : UInt64 :=
+  if w == 32 then (rotr32w x.toUInt32 k.toUInt32).toUInt64 else rotr64 x k
+
+/-- `a` shifted right arithmetically by `s < 32`. -/
+@[inline] def sar32 (a s : UInt32) : UInt32 := if a ≥ 0x80000000 then ~~~((~~~a) >>> s) else a >>> s
+
+/-- `x < 2^w` shifted right arithmetically by `k < w`. -/
+@[inline] def sarW (w x k : UInt64) : UInt64 :=
+  if w == 32 then (sar32 x.toUInt32 k.toUInt32).toUInt64 else sar x k
+
+/-- `x < 2^w` under the shift at `q` (`Arx.Sh.code`: a tag byte, an amount byte). -/
+@[inline] def shW (w q x : UInt64) : UInt64 :=
+  let t := byte C q
+  let k := byte C (q + 1)
+  if t == 1 then rotrW w x k else if t == 2 then x >>> k else if t == 3 then (x <<< k) &&& wmask w else x
+
+/-- Register `n` of instance `r` of the program at `q`: an input from the family's ports at `f`
+(two values a word when `pk = 1`), or advice word `ad + n - inputs`. -/
+@[inline] def regW (pk q f r ad n : UInt64) : UInt64 :=
+  let ni := u32At C (q + 12)
+  if n < ni then
+    (if pk == 1 then (portW C f r (n / 2) >>> (32 * (n % 2))) &&& 0xFFFFFFFF
+     else portW C f r n &&& wmask (u32At C (q + 8)))
+  else Src.wit C (ad + (n - ni))
+
+/-- `acc` xor the `k` shifted registers from `t` (`Arx.linVal`). -/
+def linArx (pk q f r ad w t acc k : UInt64) : UInt64 :=
+  if h : k = 0 then acc
+  else linArx pk q f r ad w (t + 6) (acc ^^^ shW C w (t + 4) (regW C pk q f r ad (u32At C t))) (k - 1)
 termination_by k.toNat
 decreasing_by exact dec_lt h
+
+/-- The bytes of the op at `o`. -/
+@[inline] def opLenA (o : UInt64) : UInt64 :=
+  let t := byte C o
+  if t == 2 then 13 + 6 * u32At C (o + 9)
+  else if t == 1 || t == 3 || t == 9 then 13
+  else if t == 6 then 5 else 9
+
+/-- The op at `o` (`Arx.evalOp`) on the registers. -/
+@[inline] def opVal (pk q f r ad o : UInt64) : UInt64 :=
+  let w := u32At C (q + 8)
+  let m := wmask w
+  let t := byte C o
+  let a := regW C pk q f r ad (u32At C (o + 1))
+  let b := regW C pk q f r ad (u32At C (o + 5))
+  if t == 0 then (a + b) &&& m
+  else if t == 1 then (a + u64At C (o + 5)) &&& m
+  else if t == 2 then linArx C pk q f r ad w (o + 13) (u64At C (o + 1)) (u32At C (o + 9))
+  else if t == 3 then (a &&& b) ^^^ regW C pk q f r ad (u32At C (o + 9))
+  else if t == 4 then (a * b) &&& m
+  else if t == 5 then (if w == 32 then (a * b) >>> 32 else mulHi a b)
+  else if t == 6 then a
+  else if t == 7 then (a - b) &&& m
+  else if t == 8 then (if a < b then 1 else 0)
+  else if t == 9 then a &&& u64At C (o + 5)
+  else sarW w a (u32At C (o + 5))
+
+/-- Ops `j ..` of instance `r`, `k` of them from `o`: each advice word is its op's value; the
+position after them, or `bad`. -/
+def arxOps (pk q f r ad o j k : UInt64) : UInt64 :=
+  if h : k = 0 then o
+  else if Src.wit C (ad + j) == opVal C pk q f r ad o then arxOps pk q f r ad (o + opLenA C o) (j + 1) (k - 1)
+  else bad
+termination_by k.toNat
+decreasing_by exact dec_lt h
+
+/-- Output words `j .. n - 1` of instance `r`, its output pairs from `fo`, the output register
+indices from `o`: an `arx` output's low `w` bits are its register; an `arx2` output word holds two
+output registers, low half first (`SlabCallArx.packList`). -/
+def arxOuts (pk q f fo r ad o j n : UInt64) : Bool :=
+  if h : j < n then
+    let ok :=
+      if pk == 1 then
+        let nr := u32At C (q + 20)
+        let lo := regW C pk q f r ad (u32At C (o + 8 * j))
+        let hi := if 2 * j + 1 < nr then regW C pk q f r ad (u32At C (o + 8 * j + 4)) else 0
+        portW C fo r j == (lo ||| (hi <<< 32))
+      else (portW C fo r j &&& wmask (u32At C (q + 8))) == regW C pk q f r ad (u32At C (o + 4 * j))
+    if ok then arxOuts pk q f fo r ad o (j + 1) n else false
+  else true
+termination_by (n - j).toNat
+decreasing_by
+  have hi : j.toNat < n.toNat := UInt64.lt_iff_toNat_lt.1 h
+  have hn : n.toNat < 2 ^ 64 := n.toNat_lt
+  have h1 : (j + 1).toNat = j.toNat + 1 := by rw [UInt64.toNat_add]; simp; omega
+  rw [UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.2 (by omega)),
+    UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.2 (by omega)), h1]
+  omega
+
+/-- Instances `r .. count - 1` of the family at `f` of a block whose program is at `q`, `ni`
+input ports and `no` output ports: their advice from `ad` (`nops` words each), every op's advice
+word its value and every output word its registers. -/
+def arxGo (pk q f ni no ad r count : UInt64) : Bool :=
+  if h : r < count then
+    let nops := u32At C (q + 16)
+    let a := ad + r * nops
+    let o := arxOps C pk q (f + 4) r a (q + 24) 0 nops
+    if o != bad && arxOuts C pk q (f + 4) (f + 4 + 8 * ni) r a o 0 no then arxGo pk q f ni no ad (r + 1) count
+    else false
+  else true
+termination_by (count - r).toNat
+decreasing_by
+  have hi : r.toNat < count.toNat := UInt64.lt_iff_toNat_lt.1 h
+  have hn : count.toNat < 2 ^ 64 := count.toNat_lt
+  have h1 : (r + 1).toNat = r.toNat + 1 := by rw [UInt64.toNat_add]; simp; omega
+  rw [UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.2 (by omega)),
+    UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.2 (by omega)), h1]
+  omega
+
+/-- `k` families from `p` of an `arx` block (`pk = 0`) or `arx2` block (`pk = 1`) whose program is
+at `q`, their advice from `ad`: the position after them, or `bad`. -/
+def arxFams (pk q ni no p ad k : UInt64) : UInt64 :=
+  if p == bad then bad
+  else if h : k = 0 then p
+  else
+    let count := u32At C p
+    if arxGo C pk q p ni no ad 0 count then
+      arxFams pk q ni no (p + 4 + 8 * (ni + no)) (ad + count * u32At C (q + 16)) (k - 1)
+    else bad
+termination_by k.toNat
+decreasing_by exact dec_lt h
+
+/-- The advice cursor after `k` families from `p` with `nops` words an instance. -/
+def famsAd (ni no nops p ad k : UInt64) : UInt64 :=
+  if h : k = 0 then ad
+  else famsAd ni no nops (p + 4 + 8 * (ni + no)) (ad + u32At C p * nops) (k - 1)
+termination_by k.toNat
+decreasing_by exact dec_lt h
+
+/-- `k` call blocks from `p`, the advice of their `arx` instances from `ad`: the position after
+them, or `bad` at the first whose tag is neither `keccak-f1600` (no parameters, 25 words to 25 words)
+nor `arx` / `arx2` (an `ARXP` program of width 32 or 64 as parameters) or with a refused instance,
+or when `p` is already `bad`. -/
+def callsGo (ad p k : UInt64) : UInt64 :=
+  if p == bad then bad
+  else if h : k = 0 then p
+  else
+    let t := u32At C p
+    if t == 12 && u32At C (p + 4) == 1667458411 && u32At C (p + 8) == 1714252641
+        && u32At C (p + 12) == 808465969 && u32At C (p + 16) == 0 && u32At C (p + 20) == 25
+        && u32At C (p + 24) == 25 then
+      callsGo ad (keccakFams C (p + 32) (u32At C (p + 28))) (k - 1)
+    else if (t == 3 && byte C (p + 4) == 97 && byte C (p + 5) == 114 && byte C (p + 6) == 120)
+        || (t == 4 && u32At C (p + 4) == 846754401) then
+      let pk : UInt64 := if t == 4 then 1 else 0
+      let q := p + 8 + t
+      let hd := q + u32At C (p + 4 + t)
+      let w := u32At C (q + 8)
+      let ni := u32At C hd
+      let no := u32At C (hd + 4)
+      let nf := u32At C (hd + 8)
+      if w == 32 || w == 64 then
+        callsGo (famsAd C ni no (u32At C (q + 16)) (hd + 12) ad nf) (arxFams C pk q ni no (hd + 12) ad nf) (k - 1)
+      else bad
+    else bad
+termination_by k.toNat
+decreasing_by all_goals exact dec_lt h
 
 /-- The witness check of an `SLCL` circuit of `len` bytes with `npub` public words: its base
 circuit in place (`checkAt`), then its call blocks, ending at the last byte. -/
 def checkSlcl (len npub : UInt64) : Bool :=
   let n := u32At C 8
   u32At C 0 == 1279478867 && u32At C 4 == 1 && checkAt C 12 (12 + n) npub &&
-    (callsGo C (16 + n) (u32At C (12 + n)) == len && len != bad)
+    (callsGo C (u32At C 20) (16 + n) (u32At C (12 + n)) == len && len != bad)
 
 end src
 
