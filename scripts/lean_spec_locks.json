@@ -808,7 +808,7 @@
       "leaves_to_rust": [
         {
           "source": "dsig-v2/crates/dsig-slab/src/witness_proof.rs",
-          "text": "That `slbc` are the circuit's own bytes, the pinned ones its Lean emitter wrote, is the caller's to ensure."
+          "text": "That the circuit's bytes are the pinned ones its Lean emitter wrote is the caller's to ensure."
         }
       ],
       "ops": [

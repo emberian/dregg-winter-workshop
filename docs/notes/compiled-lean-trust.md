@@ -245,7 +245,7 @@ Every operation at Dsig.Verifier.SlbcCheckCSound.instM: byte p is byte p of the 
 
 What else the theorems leave to Rust:
 
-* That `slbc` are the circuit's own bytes, the pinned ones its Lean emitter wrote, is the caller's to ensure. (`dsig-v2/crates/dsig-slab/src/witness_proof.rs`)
+* That the circuit's bytes are the pinned ones its Lean emitter wrote is the caller's to ensure. (`dsig-v2/crates/dsig-slab/src/witness_proof.rs`)
 
 ## `Dsig.Verifier.UnifiedC`
 

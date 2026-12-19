@@ -4,28 +4,39 @@
 //! itself. A small circuit's witness is smaller than any proof of it (the blinded-port buyer leg:
 //! 337 words, 2,696 bytes, against 21,232 bytes for its transparent `Everyday80` proof) and is
 //! checked in microseconds. [`SlabWitnessProof`] is that witness; [`verify_slab_witness`] runs
-//! `Dsig.Verifier.SlbcCheckC.check`, compiled to C from `dsig-v2/lean/Dsig/Verifier/SlbcCheckC.lean`
-//! and linked by `build.rs`, on the circuit's `SLBC` bytes, the public words and the witness.
+//! the compiled Lean check ([`LoadedSlabCircuit::lean_check`]) on the circuit's own bytes, the
+//! public words and the witness: `Dsig.Verifier.SlbcCheckC.check` for an `SLBC` circuit and
+//! `checkSlcl` for an `SLCL` call circuit, compiled to C from
+//! `dsig-v2/lean/Dsig/Verifier/SlbcCheckC.lean` and linked by `build.rs`.
 //! `Dsig.Verifier.SlbcCheckCSound.check_iff_sat4` proves that on the bytes of a circuit `c` with
 //! sum rows `sums` (`encodeSlbc4 c sums`: `SLBC` v4 when there are sum rows, v1 or v2 otherwise;
 //! public words, AND and multiplication rows, lookup tables and reads, uniform row blocks with
 //! template reads; every count and index within the format, every witness-slice table inside the
 //! witness) the check accepts exactly when `SlabCircuit.Sat c pub_io w` holds and every sum row
-//! holds modulo `2^320 - 1` (`SumRow.Sat 320`), `w` the witness read as zero past its end. Nothing else is trusted: no transcript, no hash, no
-//! soundness error. The check reads a word past the witness as zero, as `Sat` does.
-//! That `slbc` are the circuit's own bytes, the pinned ones its Lean emitter wrote, is the caller's to ensure.
+//! holds modulo `2^320 - 1` (`SumRow.Sat 320`), `w` the witness read as zero past its end.
+//! `checkSlcl_iff` proves that on a call circuit's bytes (call blocks `keccak-f1600`, `arx` and
+//! `arx2` within the format) `checkSlcl` accepts exactly when `SlabCall.Circuit.Sat` holds and the
+//! words after the base circuit's are every `arx` instance's registers; the verifier computes
+//! those from the witness ([`LoadedSlabCircuit::arx_registers`]), so the proof carries only the
+//! circuit's words. Nothing else is trusted: no transcript, no hash, no soundness error.
+//! That the circuit's bytes are the pinned ones its Lean emitter wrote is the caller's to ensure.
 //!
-//! A witness proof binds no transcript context: it shows that the public words have a
-//! satisfying witness, which anyone holding that witness can show again. It hides nothing.
+//! A witness proof cannot be bound to a context. It shows that the public words have a satisfying
+//! witness, and anyone who holds that witness can send it again under any context, so it hides
+//! nothing and binds nothing beyond the circuit and its public words. The witness form is therefore
+//! eligible only when the caller's context is empty: with a non-empty context [`prove_slab_public`]
+//! always produces the transparent proof, which its transcript binds to the context, and
+//! [`verify_slab_public`] refuses a witness proof ([`WitnessProofError::ContextWithWitness`]). A
+//! caller that needs a small public statement tied to a nonce, a recipient or a session puts that
+//! value among the circuit's public words, where `Sat` sees it.
 //!
 //! [`SlabPublicProof`] chooses between the witness and a transparent proof
-//! ([`crate::slab_circuit::prove_slab_circuit_transparent`]) by size, the same rule on both
-//! sides ([`witness_is_smaller`]): the witness when the check covers the circuit and the witness's
-//! bytes are at most a lower bound on the transparent proof's (its opening's lane evaluations,
-//! final polynomial, rounds and expected stage-0 fibers and Merkle siblings, no coprocessor
-//! message counted).
+//! ([`crate::slab_circuit::prove_slab_circuit_transparent`]) by size, one rule on both sides
+//! ([`witness_is_smaller`]): the witness when the context is empty, the check covers the circuit
+//! and the witness's bytes are at most the expected bytes of the transparent proof's opening. The
+//! comparison is Lean's `Dsig.Verifier.SlbcCheckC.witnessSmaller`, integer arithmetic compiled into
+//! the same C as the check, so a prover and a verifier on any machine choose alike.
 
-use dsig_binfield::accounting::{expected_distinct, expected_siblings};
 use dsig_binfield::pcs::BinPcsParams;
 use dsig_binfield::pcs_plan::Destination;
 use dsig_binfield::wire::{COUNT_BYTES, Reader, Writer};
@@ -40,6 +51,8 @@ use crate::slab_circuit::{
 unsafe extern "C" {
     fn sc_check(cx: u64, len: u64, npub: u64) -> u64;
     fn sc_check_slcl(cx: u64, len: u64, npub: u64) -> u64;
+    fn sc_locate(cx: u64, slcl: u64, npub: u64) -> u64;
+    fn sc_witness_smaller(wb: u64, leaf_bits: u64, queries: u64, fold0: u64, digest: u64, final_vars: u64, word_vars: u64, folds: u64) -> u64;
 }
 
 /// What the compiled check reads, behind the address it carries.
@@ -73,15 +86,17 @@ unsafe extern "C" fn sc_pub(cx: u64, k: u64) -> u64 {
     usize::try_from(k).ok().and_then(|k| r.pub_io.get(k)).copied().unwrap_or(0)
 }
 
-/// Whether the compiled check decides circuits of this header: `SLBC` v1, v2 (uniform row
-/// blocks) or v4 (sum rows). The check refuses any other header (`SLCL` calls).
-pub fn lean_checkable(slbc: &[u8]) -> bool {
-    slbc.starts_with(b"SLBC") && matches!(slbc.get(4..8), Some([1 | 2 | 4, 0, 0, 0]))
+/// Whether the compiled check decides circuits of these bytes' header: `SLBC` v1, v2 (uniform row
+/// blocks) or v4 (sum rows), or `SLCL` v1 (call blocks; the check refuses any tag but
+/// `keccak-f1600`, `arx` and `arx2`, as the loader does). It refuses any other header.
+pub fn lean_checkable(bytes: &[u8]) -> bool {
+    (bytes.starts_with(b"SLBC") && matches!(bytes.get(4..8), Some([1 | 2 | 4, 0, 0, 0])))
+        || (bytes.starts_with(b"SLCL") && bytes.get(4..8) == Some(&[1, 0, 0, 0]))
 }
 
-/// The compiled Lean check (`Dsig.Verifier.SlbcCheckC.check`) on the circuit's bytes, its public
-/// words and a witness: `true` exactly when the circuit is satisfied (`check_iff_sat`, for the
-/// circuits [`lean_checkable`] admits; `false` for any other).
+/// The compiled Lean check (`Dsig.Verifier.SlbcCheckC.check`) on an `SLBC` circuit's bytes, its
+/// public words and a witness: `true` exactly when the circuit is satisfied (`check_iff_sat`, for
+/// the `SLBC` circuits [`lean_checkable`] admits; `false` for any other).
 pub fn lean_check(slbc: &[u8], pub_io: &[u64], witness: &[u64]) -> bool {
     if pub_io.len() >= 1 << 32 {
         return false;
@@ -94,9 +109,11 @@ pub fn lean_check(slbc: &[u8], pub_io: &[u64], witness: &[u64]) -> bool {
 }
 
 /// The compiled Lean check of an `SLCL` call circuit (`Dsig.Verifier.SlbcCheckC.checkSlcl`) on its
-/// bytes, its public words and a witness: `true` exactly when the circuit is satisfied
-/// (`Dsig.Verifier.SlbcCheckCSound.checkSlcl_iff`, for a base circuit within the format and call
-/// blocks of the `keccak-f1600` coprocessor); `false` for any other, `arx` blocks included.
+/// bytes, its public words and a witness that carries, after the base circuit's words, every
+/// `arx` and `arx2` instance's registers ([`LoadedSlabCircuit::arx_registers`]): `true` exactly
+/// when the circuit is satisfied and those words are the registers
+/// (`Dsig.Verifier.SlbcCheckCSound.checkSlcl_iff`, for call blocks `keccak-f1600`, `arx` and
+/// `arx2` within the format); `false` for any other tag.
 pub fn lean_check_slcl(slcl: &[u8], pub_io: &[u64], witness: &[u64]) -> bool {
     if pub_io.len() >= 1 << 32 {
         return false;
@@ -107,6 +124,17 @@ pub fn lean_check_slcl(slcl: &[u8], pub_io: &[u64], witness: &[u64]) -> bool {
     unsafe { sc_check_slcl(cx, slcl.len() as u64, pub_io.len() as u64) == 1 }
 }
 
+/// Lean's `SlbcCheckC.locateAt` (an `SLBC` circuit) or `locateSlcl` (`slcl`; the witness followed
+/// by every arx instance's registers) on the bytes, the public words and a witness: the code of the
+/// first failing constraint (kind in bits `56 .. 63`), `0` for none. Diagnostic output for a
+/// witness the check refused, never a verdict.
+pub fn lean_locate(bytes: &[u8], slcl: bool, pub_io: &[u64], witness: &[u64]) -> u64 {
+    let r = Reads { slbc: bytes, witness, pub_io };
+    let cx = &r as *const Reads<'_> as usize as u64;
+    // SAFETY: as in `lean_check`.
+    unsafe { sc_locate(cx, u64::from(slcl), pub_io.len() as u64) }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WitnessProofError {
     /// The compiled check does not cover this circuit ([`lean_checkable`]).
@@ -115,6 +143,8 @@ pub enum WitnessProofError {
     Refused,
     /// The proof's kind is not the one [`witness_is_smaller`] chooses.
     Kind,
+    /// A witness proof presented with a non-empty context: a witness binds no context.
+    ContextWithWitness,
     Circuit(SlabCircuitError),
 }
 
@@ -127,8 +157,13 @@ pub struct SlabWitnessProof {
 impl SlabWitnessProof {
     const WIRE_TAG: &'static [u8; 4] = b"SLW1";
 
+    /// The bytes of a witness proof of `words` words: the tag, the count, the words.
+    pub fn bytes_for(words: usize) -> usize {
+        COUNT_BYTES + COUNT_BYTES + 8 * words
+    }
+
     pub fn byte_len(&self) -> usize {
-        COUNT_BYTES + COUNT_BYTES + 8 * self.witness.len()
+        Self::bytes_for(self.witness.len())
     }
 
     /// `SLW1`, the word count, the words.
@@ -150,54 +185,59 @@ impl SlabWitnessProof {
     }
 }
 
-/// The witness as the proof of `slbc` on `pub_io`; refused unless the compiled check accepts it.
-pub fn prove_slab_witness(slbc: &[u8], pub_io: &[u64], witness: &[u64]) -> Result<SlabWitnessProof, WitnessProofError> {
+/// The witness as the proof of `circuit` on `pub_io`; refused unless the compiled check accepts it.
+pub fn prove_slab_witness(circuit: &LoadedSlabCircuit, pub_io: &[u64], witness: &[u64]) -> Result<SlabWitnessProof, WitnessProofError> {
     let proof = SlabWitnessProof { witness: witness.to_vec() };
-    verify_slab_witness(slbc, pub_io, &proof)?;
+    verify_slab_witness(circuit, pub_io, &proof)?;
     Ok(proof)
 }
 
-/// Accept exactly when the compiled check accepts the proof's witness for `slbc` and `pub_io`.
-pub fn verify_slab_witness(slbc: &[u8], pub_io: &[u64], proof: &SlabWitnessProof) -> Result<(), WitnessProofError> {
-    if !lean_checkable(slbc) {
+/// Accept exactly when the compiled check accepts the proof's witness for `circuit` (its own
+/// bytes) and `pub_io`.
+pub fn verify_slab_witness(circuit: &LoadedSlabCircuit, pub_io: &[u64], proof: &SlabWitnessProof) -> Result<(), WitnessProofError> {
+    if !lean_checkable(circuit.source_bytes()) {
         return Err(WitnessProofError::NotCheckable);
     }
-    if lean_check(slbc, pub_io, &proof.witness) { Ok(()) } else { Err(WitnessProofError::Refused) }
+    if circuit.lean_check(pub_io, &proof.witness) { Ok(()) } else { Err(WitnessProofError::Refused) }
 }
 
-/// A lower bound on the bytes of a transparent proof of `circuit` at `target` and `dest`: its
-/// opening's lane evaluations for one claim, its rounds and fold terms, its final polynomial and
-/// the expected distinct stage-0 fibers and Merkle siblings of its queries. Coprocessor messages
-/// and later stages are not counted.
-pub fn transparent_bytes_floor(circuit: &LoadedSlabCircuit, pub_io: &[u64], target: BinTarget, dest: Destination) -> Result<usize, SlabCircuitError> {
+/// The opening parameters of a transparent proof of `circuit` at `target` and `dest`.
+fn transparent_params(circuit: &LoadedSlabCircuit, pub_io: &[u64], target: BinTarget, dest: Destination) -> Result<BinPcsParams, SlabCircuitError> {
     let plan = circuit.build_plan(pub_io)?;
-    let params = BinPcsParams::for_destination(plan.layout.committed_vars(), target, dest)
-        .map_err(|e| SlabCircuitError::Transparent(crate::slab::SlabError::Pcs(e)))?;
-    let e = 40usize;
-    let leaves = params.stage_leaf_bits()[0];
-    let fibers = expected_distinct(1 << leaves, params.queries as f64) * (8usize << params.fold_schedule[0]) as f64;
-    let siblings = expected_siblings(1 << leaves, params.queries as f64) * params.digest_width().bytes() as f64;
-    let fixed = e * (64 + (1 << params.final_vars) + 1 + 2 * params.word_vars + 2 * params.total_folds());
-    Ok(fixed + (fibers + siblings) as usize)
+    BinPcsParams::for_destination(plan.layout.committed_vars(), target, dest)
+        .map_err(|e| SlabCircuitError::Transparent(crate::slab::SlabError::Pcs(e)))
 }
 
-/// Whether a public proof of `circuit` is its witness: the compiled check covers it and the
-/// witness's bytes are at most [`transparent_bytes_floor`]. Both sides decide it the same way.
+/// Whether a public proof of `circuit` under `context` is its witness: the context is empty, the
+/// compiled check covers the circuit, and Lean's `witnessSmaller` holds of the witness form's
+/// bytes and the transparent proof's opening parameters. Both sides decide it the same way.
 pub fn witness_is_smaller(
     circuit: &LoadedSlabCircuit,
-    slbc: &[u8],
     pub_io: &[u64],
+    context: &[u8],
     target: BinTarget,
     dest: Destination,
 ) -> Result<bool, SlabCircuitError> {
-    if !lean_checkable(slbc) {
+    if !context.is_empty() || !lean_checkable(circuit.source_bytes()) {
         return Ok(false);
     }
-    let witness_bytes = 2 * COUNT_BYTES + 8 * circuit.num_words();
-    Ok(witness_bytes <= transparent_bytes_floor(circuit, pub_io, target, dest)?)
+    let params = transparent_params(circuit, pub_io, target, dest)?;
+    let n = |x: usize| x as u64;
+    let args = [
+        n(SlabWitnessProof::bytes_for(circuit.num_words())),
+        n(params.stage_leaf_bits()[0]),
+        n(params.queries),
+        n(params.fold_schedule[0]),
+        n(params.digest_width().bytes()),
+        n(params.final_vars),
+        n(params.word_vars),
+        n(params.total_folds()),
+    ];
+    // SAFETY: a pure function of its arguments.
+    Ok(unsafe { sc_witness_smaller(args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7]) } == 1)
 }
 
-/// A public statement's proof, the backend chosen by size ([`witness_is_smaller`]).
+/// A public statement's proof, the backend chosen by [`witness_is_smaller`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SlabPublicProof {
     Witness(SlabWitnessProof),
@@ -213,12 +253,10 @@ impl SlabPublicProof {
     }
 }
 
-/// Prove the public statement `(circuit, pub_io)`: the witness itself when [`witness_is_smaller`],
-/// a transparent proof bound to `context` otherwise. `slbc` are the circuit's bytes.
-#[allow(clippy::too_many_arguments)]
+/// Prove the public statement `(circuit, pub_io)`: the witness itself when [`witness_is_smaller`]
+/// (never under a non-empty `context`), a transparent proof bound to `context` otherwise.
 pub fn prove_slab_public(
     circuit: &LoadedSlabCircuit,
-    slbc: &[u8],
     pub_io: &[u64],
     witness: &[u64],
     context: &[u8],
@@ -226,8 +264,8 @@ pub fn prove_slab_public(
     dest: Destination,
     rng: &mut XofRng,
 ) -> Result<SlabPublicProof, WitnessProofError> {
-    if witness_is_smaller(circuit, slbc, pub_io, target, dest).map_err(WitnessProofError::Circuit)? {
-        Ok(SlabPublicProof::Witness(prove_slab_witness(slbc, pub_io, witness)?))
+    if witness_is_smaller(circuit, pub_io, context, target, dest).map_err(WitnessProofError::Circuit)? {
+        Ok(SlabPublicProof::Witness(prove_slab_witness(circuit, pub_io, witness)?))
     } else {
         prove_slab_circuit_transparent(circuit, pub_io, witness, context, target, dest, rng)
             .map(SlabPublicProof::Transparent)
@@ -235,20 +273,23 @@ pub fn prove_slab_public(
     }
 }
 
-/// Verify a [`SlabPublicProof`]: refused unless it is of the kind [`witness_is_smaller`] chooses.
-#[allow(clippy::too_many_arguments)]
+/// Verify a [`SlabPublicProof`]: a witness proof under a non-empty `context` is refused
+/// ([`WitnessProofError::ContextWithWitness`]), and otherwise a proof not of the kind
+/// [`witness_is_smaller`] chooses ([`WitnessProofError::Kind`]).
 pub fn verify_slab_public(
     circuit: &LoadedSlabCircuit,
-    slbc: &[u8],
     pub_io: &[u64],
     context: &[u8],
     target: BinTarget,
     dest: Destination,
     proof: &SlabPublicProof,
 ) -> Result<(), WitnessProofError> {
-    let witness = witness_is_smaller(circuit, slbc, pub_io, target, dest).map_err(WitnessProofError::Circuit)?;
+    if !context.is_empty() && matches!(proof, SlabPublicProof::Witness(_)) {
+        return Err(WitnessProofError::ContextWithWitness);
+    }
+    let witness = witness_is_smaller(circuit, pub_io, context, target, dest).map_err(WitnessProofError::Circuit)?;
     match (witness, proof) {
-        (true, SlabPublicProof::Witness(p)) => verify_slab_witness(slbc, pub_io, p),
+        (true, SlabPublicProof::Witness(p)) => verify_slab_witness(circuit, pub_io, p),
         (false, SlabPublicProof::Transparent(p)) => {
             verify_slab_circuit_transparent(circuit, pub_io, context, target, dest, p).map_err(WitnessProofError::Circuit)
         }
@@ -500,24 +541,91 @@ mod tests {
         assert!(!lean_check(&v2, &pub_io, &witness));
     }
 
-    /// The witness proof round-trips its bytes and verifies; the chooser takes the witness for the
-    /// legs, whose witness is a few kilobytes against a transparent floor above it, at both tiers.
+    /// The witness proof round-trips its bytes and verifies; under an empty context the chooser
+    /// takes the witness for the legs, whose witness is a few kilobytes against the transparent
+    /// opening's expected bytes above it, at both tiers.
     #[test]
     fn small_public_statements_take_the_witness() {
-        for (slbc, circuit, pub_io, witness) in legs() {
-            let proof = prove_slab_witness(slbc, &pub_io, &witness).unwrap();
+        for (_, circuit, pub_io, witness) in legs() {
+            let proof = prove_slab_witness(&circuit, &pub_io, &witness).unwrap();
             assert_eq!(SlabWitnessProof::from_bytes(&proof.to_bytes()), Some(proof.clone()));
             assert_eq!(proof.to_bytes().len(), proof.byte_len());
-            verify_slab_witness(slbc, &pub_io, &proof).unwrap();
+            verify_slab_witness(&circuit, &pub_io, &proof).unwrap();
             for target in [BinTarget::Everyday80, BinTarget::Common128] {
                 for dest in [Destination::Offchain, Destination::Chain] {
-                    assert!(witness_is_smaller(&circuit, slbc, &pub_io, target, dest).unwrap());
+                    assert!(witness_is_smaller(&circuit, &pub_io, &[], target, dest).unwrap());
                     let mut rng = XofRng::from_seed([7; 32]);
-                    let p = prove_slab_public(&circuit, slbc, &pub_io, &witness, b"ctx", target, dest, &mut rng).unwrap();
+                    let p = prove_slab_public(&circuit, &pub_io, &witness, &[], target, dest, &mut rng).unwrap();
                     assert!(matches!(p, SlabPublicProof::Witness(_)));
-                    verify_slab_public(&circuit, slbc, &pub_io, b"ctx", target, dest, &p).unwrap();
+                    verify_slab_public(&circuit, &pub_io, &[], target, dest, &p).unwrap();
                 }
             }
         }
+    }
+
+    /// A witness binds no context. Under a non-empty context the prover sends the transparent
+    /// proof, which the verifier accepts under that context only; a witness proof presented with
+    /// a non-empty context is refused by its own error, and one presented with the empty context is
+    /// accepted.
+    #[test]
+    fn a_context_takes_the_transparent_proof() {
+        let [(_, circuit, pub_io, witness), _] = legs();
+        let (target, dest) = (BinTarget::Everyday80, Destination::Offchain);
+        assert!(!witness_is_smaller(&circuit, &pub_io, b"session 7", target, dest).unwrap());
+        let mut rng = XofRng::from_seed([9; 32]);
+        let p = prove_slab_public(&circuit, &pub_io, &witness, b"session 7", target, dest, &mut rng).unwrap();
+        assert!(matches!(p, SlabPublicProof::Transparent(_)));
+        verify_slab_public(&circuit, &pub_io, b"session 7", target, dest, &p).unwrap();
+        assert!(verify_slab_public(&circuit, &pub_io, b"session 8", target, dest, &p).is_err());
+        // The transparent proof is not the empty context's kind.
+        assert_eq!(verify_slab_public(&circuit, &pub_io, &[], target, dest, &p), Err(WitnessProofError::Kind));
+        let w = SlabPublicProof::Witness(prove_slab_witness(&circuit, &pub_io, &witness).unwrap());
+        assert_eq!(verify_slab_public(&circuit, &pub_io, b"session 7", target, dest, &w), Err(WitnessProofError::ContextWithWitness));
+        verify_slab_public(&circuit, &pub_io, &[], target, dest, &w).unwrap();
+    }
+
+    /// The circuit's own bytes are the statement: a circuit read from other bytes refuses the
+    /// leg's witness.
+    #[test]
+    fn the_statement_is_the_circuit_s_own_bytes() {
+        let [(_, buyer, pub_io, witness), (_, seller, ..)] = legs();
+        let proof = prove_slab_witness(&buyer, &pub_io, &witness).unwrap();
+        assert_eq!(buyer.source_bytes(), BUYER_LEG_SLBC);
+        assert!(verify_slab_witness(&seller, &pub_io, &proof).is_err());
+    }
+    /// Stage A only: Lean's locator names the constraint the Rust check names, on every one-word
+    /// change of the legs, the block circuit and the table circuit.
+    #[test]
+    fn lean_locate_names_what_the_rust_check_names() {
+        let mut cases: Vec<(Vec<u8>, Vec<u64>, Vec<u64>)> = legs().into_iter().map(|(b, _, p, w)| (b.to_vec(), p, w)).collect();
+        let x = [0xF0F0_1234u64, 7, !0, 0x8000_0000_0000_0001];
+        let y = [0xFF00_FF00u64, 5, 0x1234, !0];
+        let mut bw: Vec<u64> = x.iter().chain(&y).copied().collect();
+        bw.extend(x.iter().zip(&y).map(|(a, b)| a & b));
+        bw.extend((0..4).map(|r| 100 + r));
+        cases.push((block_circuit(), vec![], bw));
+        cases.push((table_circuit(), vec![3], vec![111, 222, 333, 444, 3, 13, 23, 2, 333, 1, 222, 3, 444, 11, 21, 12, 22]));
+        let mut named = 0;
+        for (slbc, _, w) in &cases {
+            let c = LoadedSlabCircuit::from_slbc_bytes(slbc).unwrap();
+            for i in 0..w.len() {
+                for flip in [1u64 << (i % 64), !0, 4] {
+                    let mut v = w.clone();
+                    v[i] ^= flip;
+                    let io: Vec<u64> = c.pub_io_words().iter().map(|&k| v[k]).collect();
+                    let code = lean_locate(slbc, false, &io, &v);
+                    let want = match c.check_witness(&io, &v) {
+                        Ok(()) => 0,
+                        Err(SlabCircuitError::AndRowUnsatisfied(r)) => (1 << 56) | r as u64,
+                        Err(SlabCircuitError::MulRowUnsatisfied(r)) => (2 << 56) | r as u64,
+                        Err(SlabCircuitError::ShoutReadUnsatisfied(r)) => (3 << 56) | r as u64,
+                        Err(e) => panic!("{e:?}"),
+                    };
+                    assert_eq!(code, want, "word {i} flip {flip:#x}");
+                    named += usize::from(want != 0);
+                }
+            }
+        }
+        assert!(named > 0);
     }
 }
