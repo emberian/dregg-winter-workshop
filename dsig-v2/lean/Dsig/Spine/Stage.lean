@@ -234,15 +234,6 @@ theorem evalMle_lift (a : R) (v : Nat) (rs : List R) (hv : v ≤ rs.length) : �
 product per variable past the family's own. -/
 def selAt (v : Nat) (rs : List R) : R := (rs.drop v).foldr (fun r acc => mul (sub one r) acc) one
 
-theorem foldAll_scale (c : R) (t : Nat → R) : ∀ (rs : List R),
-    foldAll (fun j => mul c (t j)) rs = fun j => mul c (foldAll t rs j)
-  | [] => rfl
-  | r :: rs => by
-    show foldAll (foldLow (fun j => mul c (t j)) r) rs = fun j => mul c (foldAll (foldLow t r) rs j)
-    have : foldLow (fun j => mul c (t j)) r = fun j => mul c (foldLow t r j) := by
-      funext j; unfold foldLow; dsimp only; field_alg
-    rw [this, foldAll_scale c (foldLow t r) rs]
-
 /-- **The selector's extension is `selAt`.** -/
 theorem mle_selTab : ∀ (v : Nat) (rs : List R), mle (selTab v) rs = selAt v rs
   | v, [] => by
@@ -261,7 +252,7 @@ theorem mle_selTab : ∀ (v : Nat) (rs : List R), mle (selTab v) rs = selAt v rs
         field_alg
       · rw [ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_right (by omega)]
         field_alg
-    rw [this, foldAll_scale]
+    rw [this, Twist.foldAll_scale]
     show mul (sub one r) (mle (selTab 0) rs) = _
     rw [mle_selTab 0 rs]
     rfl
@@ -279,6 +270,43 @@ theorem mle_selTab : ∀ (v : Nat) (rs : List R), mle (selTab v) rs = selAt v rs
         field_alg
     rw [this]
     exact mle_selTab v rs
+
+/-- The batching coefficient as compiled code computes it: `eqC (g :: gs) k` takes `g`'s factor by
+the low bit of `k` (`g` or `1 + g`), then halves `k`. -/
+def eqC : List R → Nat → R
+  | [], _ => one
+  | g :: gs, k => mul (if k % 2 = 1 then g else add one g) (eqC gs (k / 2))
+
+/-- **`eqC` is the coefficient of `eq` batching** (`LinearBatch.coefEq`, the batching of
+`LinearBatch.eq_bat`): in characteristic two, for `k < 2^|g|`, the extension of the indicator of
+`k` at the coins `g`. -/
+theorem eqC_coefEq (h2 : Char2 R) : ∀ (g : List R) (k : Nat), k < 2 ^ g.length → eqC g k = coefEq g k
+  | [], k, hk => by
+    have : k = 0 := by simp at hk; omega
+    subst this
+    show one = Twist.mle (fun j => if j = 0 then one else zero) []
+    rfl
+  | r :: rs, k, hk => by
+    have hk' : k / 2 < 2 ^ rs.length := by simp [List.length_cons, Nat.pow_succ] at hk; omega
+    have hfold : foldLow (fun j => if j = k then (one : R) else zero) r
+        = fun j => mul (if k % 2 = 1 then r else add one r) (if j = k / 2 then one else zero) := by
+      funext j
+      unfold foldLow
+      dsimp only
+      by_cases hj : j = k / 2
+      · by_cases hb : k % 2 = 1
+        · rw [ite_eq_right (show ¬ 2 * j = k by omega), ite_eq_left (show 2 * j + 1 = k by omega), ite_eq_left hb,
+            ite_eq_left hj]
+          field_alg
+        · rw [ite_eq_left (show 2 * j = k by omega), ite_eq_right (show ¬ 2 * j + 1 = k by omega), ite_eq_right hb,
+            ite_eq_left hj, sub_char2 h2]
+          field_alg
+      · rw [ite_eq_right (show ¬ 2 * j = k by omega), ite_eq_right (show ¬ 2 * j + 1 = k by omega),
+          ite_eq_right hj, sub_self]
+        field_alg
+    show mul _ (eqC rs (k / 2)) = foldAll (foldLow (fun j => if j = k then (one : R) else zero) r) rs 0
+    rw [hfold, Twist.foldAll_scale, eqC_coefEq h2 rs (k / 2) hk']
+    rfl
 
 /-- What the receiver compares the stage's last claim against: the batch of each family's
 selector value times its final value. -/
@@ -493,6 +521,6 @@ theorem stage_sound {C : Type} (Cs : List C) (S : List R) (hS : S.Nodup) (N : Na
 
 end Sound
 
-#assert_std_axioms mle_selTab stage_sound evalMle_batch cubeSum_batch termDeg_liftTerm batchTerms_valid
+#assert_std_axioms mle_selTab eqC_coefEq stage_sound evalMle_batch cubeSum_batch termDeg_liftTerm batchTerms_valid
 
 end Dsig.Spine.Stage
