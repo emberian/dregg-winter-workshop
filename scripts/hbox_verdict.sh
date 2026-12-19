@@ -13,8 +13,10 @@
 #   emit                 scripts/emit-all: the generated artifacts (books, circuits, descriptors,
 #                        vectors, wasm) that Git does not hold, written where cargo reads them;
 #                        selected with every cargo or gate step
-#   cargo                the root workspace, every standalone workspace, the wasm targets
-#   cargo:workspace | cargo:standalone | cargo:wasm
+#   cargo                the root workspace, every standalone workspace, the wasm targets, and
+#                        each root-workspace crate that has a `vulkan` feature with it on (the
+#                        GPU paths, which default features leave out), all targets
+#   cargo:workspace | cargo:standalone | cargo:wasm | cargo:vulkan
 #   gate                 scripts/fast_gate.sh
 #   <path>               a file or directory you changed: selects each Lean project that holds it
 #                        or requires (by path, transitively) the project that holds it, and the
@@ -85,6 +87,11 @@ lean_targets() {
   fi
 }
 
+vulkan_crates() { # root-workspace crates that have a `vulkan` feature
+  cargo metadata --locked --no-deps --format-version 1 2>/dev/null \
+    | jq -r '.packages[] | select(.features | has("vulkan")) | .name' | sort
+}
+
 standalone_manifests() { # workspaces of their own that commit a Cargo.lock
   local m
   for m in $(find . \( -name .lake -o -name target -o -name node_modules -o -name .git \) -prune -o \
@@ -138,22 +145,22 @@ on_hbox() {
   export CARGO_TARGET_DIR=$T MATHLIB_CACHE_DIR=$D/cache/mathlib
   mkdir -p "$LOGDIR" "$MATHLIB_CACHE_DIR"
   : > "$LOGDIR/verdict.tsv"
-  local sel=("$@") steps=() p q m t rest
+  local sel=("$@") steps=() vk=() p q m t rest
   [ ${#sel[@]} -eq 0 ] && sel=(lean emit cargo gate)
   mapfile -t projs < <(lean_projects)
   for s in "${sel[@]}"; do
     case "$s" in
       lean) for p in "${projs[@]}"; do steps+=("lean:$p"); done ;;
-      lean:*|emit|gate|cargo:workspace|cargo:standalone|cargo:wasm) steps+=("$s") ;;
-      cargo) steps+=(cargo:workspace cargo:standalone cargo:wasm) ;;
+      lean:*|emit|gate|cargo:workspace|cargo:standalone|cargo:wasm|cargo:vulkan) steps+=("$s") ;;
+      cargo) steps+=(cargo:workspace cargo:standalone cargo:wasm cargo:vulkan) ;;
       *) # a path: the project that holds it and every project that requires that one
         for p in "${projs[@]}"; do
           case "$s/" in "$p"/*) for q in "${projs[@]}"; do
               { [ "$q" = "$p" ] || lean_path_deps "$q" | grep -qx "$p"; } && steps+=("lean:$q"); done ;; esac
         done
-        case "$s" in *.rs|*Cargo.toml|Cargo.lock|*/build.rs|*.wprog|*.wprg|*.slbc|*.sembook) steps+=(cargo:workspace gate) ;; esac
+        case "$s" in *.rs|*Cargo.toml|Cargo.lock|*/build.rs|*.wprog|*.wprg|*.slbc|*.sembook) steps+=(cargo:workspace cargo:vulkan gate) ;; esac
         [ -d "$s" ] && [ -n "$(find "$s" \( -name '*.rs' -o -name Cargo.toml \) -not -path '*/target/*' -print -quit)" ] \
-          && steps+=(cargo:workspace gate)
+          && steps+=(cargo:workspace cargo:vulkan gate)
         ;;
     esac
   done
@@ -162,7 +169,7 @@ on_hbox() {
   # Keep the selected steps in canonical order, once each.
   local order=() x
   for p in "${projs[@]}"; do order+=("lean:$p"); done
-  order+=(emit cargo:workspace cargo:standalone cargo:wasm gate)
+  order+=(emit cargo:workspace cargo:standalone cargo:wasm cargo:vulkan gate)
   for x in "${order[@]}"; do
     printf '%s\n' "${steps[@]}" | grep -qx "$x" || continue
     case "$x" in
@@ -194,6 +201,12 @@ on_hbox() {
             printf '%s\t%s\t0\t0\t%s\n' "wasm:$tgt:$m" "skipped" "rust target $tgt not installed on hbox" \
               | tee -a "$LOGDIR/verdict.tsv"
           fi
+        done ;;
+      cargo:vulkan)
+        mapfile -t vk < <(vulkan_crates)
+        [ ${#vk[@]} -gt 0 ] || run_step "$x" 1G "echo 'no root-workspace crate with a vulkan feature was listed: cargo metadata or jq failed'; exit 1"
+        for m in "${vk[@]}"; do
+          run_step "cargo:vulkan:$m" 32G "cargo check --locked --all-targets -p $m --features $m/vulkan"
         done ;;
       gate) run_step gate 32G "bash scripts/fast_gate.sh" ;;
     esac

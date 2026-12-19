@@ -125,8 +125,8 @@ It exports the committed tree (HEAD; `--with` lays uncommitted files over it),
 syncs it into one warm tree on hbox, and builds there under `swarm-build`, one
 step at a time: `lake build` of every Lean project plus every `lean_lib` and
 `lean_exe` it declares, `cargo check --locked --workspace --all-targets`, the
-standalone workspaces, the wasm crates of the web app, then
-`scripts/fast_gate.sh`. Selectors narrow it: `lean`, `lean:<dir>`, `cargo`,
+standalone workspaces, the wasm crates of the web app, each crate that has a
+`vulkan` feature with it on (`cargo:vulkan`), then `scripts/fast_gate.sh`. Selectors narrow it: `lean`, `lean:<dir>`, `cargo`,
 `gate`, or the paths you changed (each Lean project that holds or requires
 them, and cargo when they are Rust). `--show` prints one line per step:
 green, red, oom or timeout, wall seconds, peak memory. Logs are under
