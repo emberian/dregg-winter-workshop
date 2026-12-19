@@ -56,6 +56,23 @@ new side, that its after record holds its address, its length, packed root input
 `recOut` reads back its output, and the lattice hash of that output (`ChangeOk.after`). The
 child's coordinates subtract a read side's record lattice words (`oldLat`). `Solana.OpenStep`
 reads the records as `Solana.Carried` tables.
+
+## Chunks hashed from a block, and the inherited rightmost chunk (decision 1b)
+
+A pair hashes an opened chunk before the last that holds no address byte from the block
+`Change.parts` names (`Change.partFrom`, a `TreeSlab.Skel.part` node): from eight words holding the
+chunk's chaining value after its first blocks, shared by the two sides like a closed value, and its
+bytes from that block on. `Blake3.part_binds` makes such a value the image's own, in every chunk but
+the rightmost, whose length the opening's rightmost chunk binds.
+
+A record also holds the chaining value of its image's rightmost chunk (`recTail`, four packed words;
+records are `recordWords = 306` words). A pair of one length whose image has more than one chunk
+and its address in the rightmost chunk may inherit that chunk (`Change.grafted`): the new side's
+skeleton closes it (`Skel.graft`), its value tied by rows to the read record's tail or to the
+opened old side's rightmost chunk's chaining value (`tailRows`). Such a side has no key rows and its
+opening is not `Spine`; `ChangeOk.graft` (`GraftOk`) states what it holds, and
+`Solana.OpenStep.new_bound` binds its record through `Solana.Carried.good_graft`. Every after record
+gets its new side's rightmost chunk's chaining value as its tail (`ChangeOk.after`).
 -/
 
 namespace PanZk.Solana.BankOpen
@@ -64,7 +81,7 @@ open Dsig.Compiler.SlabCircuit Dsig.Compiler.SlabGadgets Dsig.Compiler.SlabDsl
 open PanZk.Passkey.Sha256Slab (u wd andRow_eq)
 open PanZk.Solana.LatticeSlab
 open PanZk.Solana.TreeSlab
-open PanZk.Solana.Blake3 (Output Tree chunks chunkSize)
+open PanZk.Solana.Blake3 (Output Tree chunks chunkSize chunkOutput)
 open PanZk.Solana.BankStep (Bytes imgByte byteRow byteRow_sound ltRows ltRows_sound D lex_of_D_lt
   Increasing maxImage shl32_eq parentAccA changesBase laneRaw cbase)
 open PanZk.Solana.LatticePack (laneOf_lt coordOf accWord PInstSat)
@@ -85,6 +102,11 @@ structure Change where
   diff : Nat
   /-- The old side is the PREV record of this index instead of opened. -/
   read : Option Nat := none
+  /-- Opened chunks a pair hashes from a later block: the chunk and its first block hashed
+  (`Change.partFrom`). -/
+  parts : List (Nat × Nat) := []
+  /-- The new side's rightmost chunk is inherited from the old side (`Change.grafted`). -/
+  graft : Bool := false
   deriving Repr, DecidableEq
 
 /-- Both images present, of one length: a pair opening. -/
@@ -100,7 +122,26 @@ def keyChunks (len : Nat) : List Nat := [(len - 32) / 1024, (len - 1) / 1024]
 def Change.isOpen (c : Change) (len j : Nat) : Bool :=
   !c.paired || c.opened.contains j || (keyChunks len).contains j
 
-def Change.skel (c : Change) (len : Nat) : Skel := Skel.of (c.isOpen len) (chunks len) 0
+/-- The block from which a pair hashes its opened chunk `j`: the one `Change.parts` names, `1 .. 15`,
+for a chunk before the last that holds no address byte; `0` (from its first block) otherwise. -/
+def Change.partFrom (c : Change) (len j : Nat) : Nat :=
+  if c.paired && decide (j + 1 < chunks len) && !(keyChunks len).contains j then
+    match c.parts.lookup j with
+    | some k => if k < 16 then k else 0
+    | none => 0
+  else 0
+
+def Change.skel (c : Change) (len : Nat) : Skel := Skel.of (c.isOpen len) (c.partFrom len) (chunks len) 0
+
+/-- The new side of a pair of `len` bytes inherits its rightmost chunk (decision 1b): the change
+asks for it, the image has more than one chunk, and its address lies in the rightmost chunk. -/
+def Change.grafted (c : Change) (len : Nat) : Bool :=
+  c.graft && c.paired && decide (1 < chunks len) && decide ((len - 32) / 1024 = (len - 1) / 1024)
+
+/-- The skeleton of the new side (`nw`) or the old side: a grafted new side has its rightmost chunk
+closed. -/
+def Change.skelAt (c : Change) (nw : Bool) (len : Nat) : Skel :=
+  if nw && c.grafted len then (c.skel len).graft else c.skel len
 
 structure Change.WF (c : Change) : Prop where
   present : c.old ≠ none ∨ c.new ≠ none
@@ -113,11 +154,21 @@ structure Change.WF (c : Change) : Prop where
 /-! ### Records -/
 
 /-- The words of a record from `r` (module docs): address bytes from `r`, the length, the packed
-root inputs (`recPack`), the lattice words (`recLat`, the `sideRoot` of `recPack`). -/
-def recordWords : Nat := 32 + 1 + 13 + 256
+root inputs (`recPack`), the lattice words (`recLat`, the `sideRoot` of `recPack`), and the packed
+chaining value of the image's rightmost chunk (`recTail`). -/
+def recordWords : Nat := 32 + 1 + 13 + 256 + 4
 def recLen (r : Nat) : Nat := r + 32
 def recPack (r : Nat) : Nat := r + 33
 def recLat (r : Nat) : Nat := r + 46
+def recTail (r : Nat) : Nat := r + 302
+
+/-- The chaining value four packed words from `t` hold: the low half, then the high half, of each. -/
+def tailOf (w : Nat → BitVec 64) (t : Nat) : Blake3.W8 :=
+  Vector.ofFn fun i : Fin 8 => UInt32.ofBitVec (LatticePack.hv (w (t + i.val / 2)) i.val)
+
+/-- The four words from `t` pack the low halves of the eight words from `src`. -/
+def packTail (src t : Nat) : List SlabAndRow :=
+  (List.range 4).map fun j => LatticePack.packRow (src + 2 * j) (src + 2 * j + 1) (t + j)
 
 /-- Lattice coordinate `i` the record from `r` holds: lane `i mod 4` of its lattice word `i / 4`. -/
 def readLat (w : Nat → BitVec 64) (r i : Nat) : Nat := LatticePack.laneOf (w (recLat r + i / 4)) (i % 4)
@@ -169,24 +220,26 @@ def cvCount : Skel → Nat
   | .chunk => 0
   | .join l r => cvCount l + cvCount r
   | .closed => 1
+  | .part _ => 1
 
-def Placed.skel (p : Placed) (l : Nat) : Skel := p.change.skel l
+/-- The skeleton of the new side (`nw`) or the old side of a placed change. -/
+def Placed.skel (p : Placed) (nw : Bool) (l : Nat) : Skel := p.change.skelAt nw l
 
 /-- Words `b ..` of a change, its PREV records from `P`, its after record at `a`: a pair's closed
 chaining values, then an opened old side (its root words, then its body) or a read side's
 accumulation, then the new side's body (its root words in its record), then the address words if
 neither a new side nor a read record holds them, the difference carry, the borrow chain. -/
 def placeOne (c : Change) (more : Bool) (P a b : Nat) : Placed :=
-  let bo := b + 8 * (match c.old with | some l => cvCount (c.skel l) | none => 0)
+  let bo := b + 8 * (match c.old with | some l => cvCount (c.skelAt true l) | none => 0)
   let rd := c.read.map (P + recordWords * ·)
   let old : Option Side := match rd, c.old with
     | none, some l => some (l, bo, bo + 269)
     | _, _ => none
   let nb := match rd, c.old with
     | some _, _ => bo + 256
-    | none, some l => sideEnd l (c.skel l) (bo + 269)
+    | none, some l => sideEnd l (c.skelAt false l) (bo + 269)
     | none, none => bo
-  let e := match c.new with | some l => sideEnd l (c.skel l) nb | none => nb
+  let e := match c.new with | some l => sideEnd l (c.skelAt true l) nb | none => nb
   let sb := match c.new, rd with
     | some _, _ => a
     | none, some r => r
@@ -257,11 +310,12 @@ theorem place_arec : ∀ (s : List Change) (P a b j : Nat), j < afterCount s →
 
 /-! ## Rows of one change -/
 
-/-- A side's lattice term from the accumulator `acc`, and the accumulator after it. -/
+/-- A side's lattice term from the accumulator `acc`, and the accumulator after it: the new side's
+(`add`) added, the old side's subtracted. -/
 def termAt (p : Placed) (add : Bool) (acc : Nat × Nat) :
     Option Side → List SlabAndRow × (Nat × Nat)
   | none => ([], acc)
-  | some (l, rb, b) => (sideRows l (p.skel l) cbase p.cvb add acc rb b, sideSumAcc l (p.skel l) b)
+  | some (l, rb, b) => (sideRows l (p.skel add l) cbase p.cvb add acc rb b, sideSumAcc l (p.skel add l) b)
 
 /-- The old side's term: its opening's, or a read record's lattice words subtracted as one block. -/
 def oldAt (p : Placed) (acc : Nat × Nat) : List SlabAndRow × (Nat × Nat) :=
@@ -269,22 +323,23 @@ def oldAt (p : Placed) (acc : Nat × Nat) : List SlabAndRow × (Nat × Nat) :=
   | some (r, n) => ((LatticePack.laneBlock false acc (recLat r) n).unrollAnd, LatticePack.laneSumAcc n)
   | none => termAt p false acc p.old
 
-def termInstsAt (p : Placed) : Option Side → List (List Nat × List Nat)
+def termInstsAt (p : Placed) (nw : Bool) : Option Side → List (List Nat × List Nat)
   | none => []
-  | some (l, _, b) => sideInsts l (p.skel l) cbase p.cvb b
+  | some (l, _, b) => sideInsts l (p.skel nw l) cbase p.cvb b
 
 def termRootAt : Option Side → List (List Nat × List Nat)
   | none => []
   | some (_, rb, _) => sideRootInsts cbase rb
 
 /-- The opening a side lays out. -/
-def Placed.side (p : Placed) (l b : Nat) : Res := sideOf l (p.skel l) cbase p.cvb b
+def Placed.side (p : Placed) (nw : Bool) (l b : Nat) : Res := sideOf l (p.skel nw l) cbase p.cvb b
 
-/-- The address words hold the side's last 32 bytes, read from its open chunks. -/
-def keyRows (p : Placed) : Option Side → List SlabAndRow
+/-- The address words hold the side's last 32 bytes, read from its open chunks (a grafted new
+side holds none: the old side's opening or record gives them). -/
+def keyRows (p : Placed) (nw : Bool) : Option Side → List SlabAndRow
   | none => []
-  | some (l, _, b) => (List.range 32).map fun i =>
-      byteRow (chunkBase (p.side l b).chunks ((l - 32 + i) / 1024)) ((l - 32 + i) % 1024) (p.sb + i)
+  | some (l, _, b) => if nw && p.change.grafted l then [] else (List.range 32).map fun i =>
+      byteRow (chunkBase (p.side nw l b).chunks ((l - 32 + i) / 1024)) ((l - 32 + i) % 1024) (p.sb + i)
 
 /-- Root output word `d` of a side: chaining value word `d < 8`, else message word `d - 8`. -/
 def outWord (o : OutLoc) (d : Nat) : Nat :=
@@ -320,23 +375,51 @@ def diffRows (p : Placed) : List SlabAndRow :=
     match p.old, p.new with
     | some (l, _, b), some (l', _, b') =>
       if p.change.paired then
-        neRows (outWord (p.side l b).loc.outLoc p.change.diff) (outWord (p.side l' b').loc.outLoc p.change.diff) p.db
+        neRows (outWord (p.side false l b).loc.outLoc p.change.diff) (outWord (p.side true l' b').loc.outLoc p.change.diff) p.db
       else []
     | _, _ => []
 
 /-- A record's length word holds `l`. -/
 def lenRow (r l : Nat) : SlabAndRow := SlabAndRow.eqLin (wd (recLen r)) (SlabLin.const (BitVec.ofNat 64 l))
 
-/-- The records' rows: the after record's length; a read record's length, and its address words
-equal to the change's when a new side writes those, else bytes. -/
-def recRows (p : Placed) : List SlabAndRow :=
-  (match p.change.new with | some l => [lenRow p.arec l] | none => []) ++
+/-- The after record's length. -/
+def lenRows (p : Placed) : List SlabAndRow :=
+  match p.change.new with | some l => [lenRow p.arec l] | none => []
+
+/-- A read record's length, and its address words equal to the change's when a new side writes
+those, else bytes. -/
+def readRows (p : Placed) : List SlabAndRow :=
   match p.read, p.change.old with
   | some (r, _), some l =>
     lenRow r l :: (if p.change.new.isSome then
       (List.range 32).map fun i => SlabAndRow.eqLin (wd (r + i)) (wd (p.sb + i))
     else (List.range 32).map fun i => byteCheck (r + i))
   | _, _ => []
+
+/-- The eight words from `x` equal the eight from `y`. -/
+def copy8 (x y : Nat) : List SlabAndRow := (List.range 8).map fun i => SlabAndRow.eqLin (wd (x + i)) (wd (y + i))
+
+/-- Zero words. -/
+def zeroRows (t n : Nat) : List SlabAndRow := (List.range n).map fun j => SlabAndRow.eqLin (wd (t + j)) (SlabLin.const 0#64)
+
+/-- The after record's tail: the new side's rightmost chunk's chaining value (`Res.tl`) packed, or
+zero for an image of one chunk. A grafted new side's closed rightmost value is tied to where it
+comes from: a read record's tail, or the opened old side's rightmost chunk's chaining value; and a
+grafted read pair's address words, which no key row writes, are checked to be bytes. -/
+def tailRows (p : Placed) : List SlabAndRow :=
+  match p.new with
+  | none => []
+  | some (l, _, b) =>
+    (if 1 < chunks l then packTail (p.side true l b).tl (recTail p.arec) else zeroRows (recTail p.arec) 4) ++
+    if p.change.grafted l then
+      match p.read, p.old with
+      | some (r, _), _ => packTail (p.side true l b).tl (recTail r) ++ (List.range 32).map fun i => byteCheck (p.sb + i)
+      | none, some (l', _, b') => copy8 (p.side true l b).tl (p.side false l' b').tl
+      | none, none => []
+    else []
+
+/-- The records' rows. -/
+def recRows (p : Placed) : List SlabAndRow := lenRows p ++ readRows p ++ tailRows p
 
 /-- The address of `p` is below the address of `q`. -/
 def orderRows (p q : Placed) : List SlabAndRow :=
@@ -346,7 +429,7 @@ def orderRows (p q : Placed) : List SlabAndRow :=
 def changeRows (acc : Nat × Nat) (p : Placed) : List SlabAndRow × (Nat × Nat) :=
   let o := oldAt p acc
   let n := termAt p true o.2 p.new
-  (o.1 ++ n.1 ++ keyRows p p.old ++ keyRows p p.new ++ diffRows p ++ recRows p, n.2)
+  (o.1 ++ n.1 ++ keyRows p false p.old ++ keyRows p true p.new ++ diffRows p ++ recRows p, n.2)
 
 def stepRows : List Placed → Nat × Nat → List SlabAndRow × (Nat × Nat)
   | [], acc => ([], acc)
@@ -356,23 +439,24 @@ def stepRows : List Placed → Nat × Nat → List SlabAndRow × (Nat × Nat)
     (c.1 ++ (match ps with | [] => [] | q :: _ => orderRows p q) ++ r.1, r.2)
 
 def stepInsts (ps : List Placed) : List (List Nat × List Nat) :=
-  ps.flatMap fun p => termInstsAt p p.old ++ termInstsAt p p.new
+  ps.flatMap fun p => termInstsAt p false p.old ++ termInstsAt p true p.new
 
 def stepRootInsts (ps : List Placed) : List (List Nat × List Nat) :=
   ps.flatMap fun p => termRootAt p.old ++ termRootAt p.new
 
 /-! ### The same rows as fixed rows and uniform row blocks -/
 
-def termAtFixed (p : Placed) : Option Side → List SlabAndRow
+def termAtFixed (p : Placed) (nw : Bool) : Option Side → List SlabAndRow
   | none => []
-  | some (l, rb, b) => sideFixed l (p.skel l) cbase p.cvb rb b
+  | some (l, rb, b) => sideFixed l (p.skel nw l) cbase p.cvb rb b
 
 def termAtBlocks (p : Placed) (add : Bool) (acc : Nat × Nat) : Option Side → List UniformRowBlock
   | none => []
-  | some (l, rb, b) => [sideBlock l (p.skel l) add acc rb b]
+  | some (l, rb, b) => [sideBlock l (p.skel add l) add acc rb b]
 
 def changeFixed (p : Placed) : List SlabAndRow :=
-  termAtFixed p p.old ++ termAtFixed p p.new ++ keyRows p p.old ++ keyRows p p.new ++ diffRows p ++ recRows p
+  termAtFixed p false p.old ++ termAtFixed p true p.new ++ keyRows p false p.old ++ keyRows p true p.new ++
+    diffRows p ++ recRows p
 
 def oldBlocks (p : Placed) (acc : Nat × Nat) : List UniformRowBlock :=
   match p.read with
@@ -393,7 +477,7 @@ def stepBlocks : List Placed → Nat × Nat → List UniformRowBlock
   | p :: ps, acc => changeBlocks acc p ++ stepBlocks ps (changeRows acc p).2
 
 theorem termAt_cov (p : Placed) (add : Bool) (acc : Nat × Nat) (x : Option Side) :
-    ∀ r ∈ (termAt p add acc x).1, Cov (termAtFixed p x) (termAtBlocks p add acc x) r := by
+    ∀ r ∈ (termAt p add acc x).1, Cov (termAtFixed p add x) (termAtBlocks p add acc x) r := by
   intro r hr
   match x with
   | none => simp [termAt] at hr
@@ -403,7 +487,7 @@ theorem termAt_cov (p : Placed) (add : Bool) (acc : Nat × Nat) (x : Option Side
     · exact .inr ⟨_, List.mem_singleton_self _, hr⟩
 
 theorem oldAt_cov (p : Placed) (acc : Nat × Nat) :
-    ∀ r ∈ (oldAt p acc).1, Cov (termAtFixed p p.old) (oldBlocks p acc) r := by
+    ∀ r ∈ (oldAt p acc).1, Cov (termAtFixed p false p.old) (oldBlocks p acc) r := by
   intro r hr
   cases e : p.read with
   | none =>
@@ -443,12 +527,12 @@ def keyWords (w : Nat → BitVec 64) (p : Placed) : Bytes :=
   (List.range 32).map fun i => UInt8.ofNat (w (p.sb + i)).toNat
 
 /-- A side's length and the opening the trace holds. -/
-def sideTree (w : Nat → BitVec 64) (p : Placed) : Option Side → Option (Nat × Tree)
+def sideTree (w : Nat → BitVec 64) (p : Placed) (nw : Bool) : Option Side → Option (Nat × Tree)
   | none => none
-  | some (l, _, b) => some (l, (p.side l b).tree w)
+  | some (l, _, b) => some (l, (p.side nw l b).tree w)
 
-def Placed.oldSide (w : Nat → BitVec 64) (p : Placed) : Option (Nat × Tree) := sideTree w p p.old
-def Placed.newSide (w : Nat → BitVec 64) (p : Placed) : Option (Nat × Tree) := sideTree w p p.new
+def Placed.oldSide (w : Nat → BitVec 64) (p : Placed) : Option (Nat × Tree) := sideTree w p false p.old
+def Placed.newSide (w : Nat → BitVec 64) (p : Placed) : Option (Nat × Tree) := sideTree w p true p.new
 
 /-- An opening as a step holds it: the shape of an image of `l` bytes, its last chunk open, an
 output, the change's address as its last 32 bytes. -/
@@ -458,6 +542,22 @@ structure SideOk (w : Nat → BitVec 64) (p : Placed) (l : Nat) (t : Tree) : Pro
   out : ∃ o, t.out (chunks l) 0 = some o
   key : ∀ i, i < 32 → t.byteAt (chunks l) 0 (l - 32 + i) = (keyWords w p)[i]?
   len : 73 ≤ l ∧ l ≤ maxImage
+
+/-- A grafted new side as a step holds it: the shape of an image of `l` bytes and an output, the
+change a pair of length `l` whose image has more than one chunk and its address in the rightmost
+chunk, and the opening's rightmost node a closed chunk of value `v`: the tail of the read record,
+or the chaining value of the opened old side's rightmost chunk. -/
+structure GraftOk (w : Nat → BitVec 64) (p : Placed) (l : Nat) (t : Tree) : Prop where
+  fits : t.Fits l (chunks l) 0
+  out : ∃ o, t.out (chunks l) 0 = some o
+  len : 73 ≤ l ∧ l ≤ maxImage
+  old : p.change.old = some l
+  multi : 1 < chunks l
+  keyLast : (l - 32) / 1024 = (l - 1) / 1024
+  tail : ∃ v, t.lastClosed (chunks l) = some v ∧
+    (∀ r n, p.read = some (r, n) → v = tailOf w (recTail r)) ∧
+    (p.read = none → ∃ t₀, p.oldSide w = some (l, t₀) ∧ ∃ c, t₀.chunkAt (chunks l) 0 (chunks l - 1) = some c ∧
+      (chunkOutput c (chunks l - 1)).chain = v)
 
 /-- A read old side as a step holds it: the record from `r` has the change's old length and the
 change's address words, and for a pair the output its packed root inputs hold is not the new
@@ -471,17 +571,21 @@ structure ReadOk (w : Nat → BitVec 64) (p : Placed) (r : Nat) : Prop where
 structure ChangeOk (w : Nat → BitVec 64) (p : Placed) : Prop where
   present : p.oldSide w ≠ none ∨ p.newSide w ≠ none ∨ p.read ≠ none
   old : ∀ l t, p.oldSide w = some (l, t) → SideOk w p l t
-  new : ∀ l t, p.newSide w = some (l, t) → SideOk w p l t
-  pair : ∀ l t t', p.oldSide w = some (l, t) → p.newSide w = some (l, t') → Tree.Pair t t'
+  new : ∀ l t, p.newSide w = some (l, t) → p.change.grafted l = false → SideOk w p l t
+  graft : ∀ l t, p.newSide w = some (l, t) → p.change.grafted l = true → GraftOk w p l t
+  pair : ∀ l t t', p.oldSide w = some (l, t) → p.newSide w = some (l, t') → p.change.grafted l = false →
+    Tree.Pair t t'
   differ : ∀ l t t', p.oldSide w = some (l, t) → p.newSide w = some (l, t') →
     t.out (chunks l) 0 ≠ t'.out (chunks l) 0
   bytes : ∀ i, i < 32 → (w (p.sb + i)).toNat < 256
   read : ∀ r n, p.read = some (r, n) → ReadOk w p r
   /-- A new side's after record: the change's address words, the new length, packed root inputs
-  holding the opening's output, and its lattice hash. -/
+  holding the opening's output, its lattice hash, and (over more than one chunk) the opening's
+  rightmost chunk's chaining value as its tail. -/
   after : ∀ l t, p.newSide w = some (l, t) → p.sb = p.arec ∧ w (recLen p.arec) = BitVec.ofNat 64 l ∧
     ∃ o, t.out (chunks l) 0 = some o ∧ recOut w (recPack p.arec) = o ∧
-      ∀ i : Fin 1024, readLat w p.arec i.val = (o.lat i).val
+      (∀ i : Fin 1024, readLat w p.arec i.val = (o.lat i).val) ∧
+      (1 < chunks l → t.lastCv (chunks l) 0 = some (tailOf w (recTail p.arec)))
 
 /-- Lattice coordinate `i` of a side's output, `0` for an absent side. -/
 def latOpt (x : Option (Nat × Tree)) (i : Fin 1024) : Int :=
@@ -500,48 +604,139 @@ def oldLat (w : Nat → BitVec 64) (p : Placed) (i : Fin 1024) : Int :=
 theorem chunks_le (l : Nat) (h : l ≤ maxImage) : chunks l ≤ 2 ^ 32 := by
   unfold chunks maxImage at *; split <;> omega
 
-theorem skel_fits (c : Change) (l : Nat) : (c.skel l).Fits (chunks l) :=
-  Skel.of_fits _ _ _ (by unfold chunks; split <;> omega)
+theorem chunks_pos (l : Nat) : 1 ≤ chunks l := by unfold chunks; split <;> omega
+
+theorem chunkSize_full {len j : Nat} (h : j + 1 < chunks len) : chunkSize len j = 1024 := by
+  unfold chunks at h; unfold chunkSize; split at h <;> omega
+
+theorem partFrom_lt (c : Change) (len j : Nat) : c.partFrom len j ≠ 0 → 64 * c.partFrom len j < chunkSize len j := by
+  unfold Change.partFrom
+  split
+  · rename_i hc
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at hc
+    rw [chunkSize_full hc.1.2]
+    split
+    · split <;> intro h <;> omega
+    · intro h; omega
+  · intro h; omega
+
+theorem partFrom_last (c : Change) (l : Nat) : c.partFrom l (chunks l - 1) = 0 := by
+  have := chunks_pos l
+  unfold Change.partFrom
+  rw [if_neg]
+  simp only [Bool.and_eq_true, decide_eq_true_eq, not_and]
+  intro _ h; omega
+
+theorem key_chunk (l i : Nat) (hi : i < 32) : (l - 32 + i) / 1024 ∈ keyChunks l := by
+  have : (l - 32 + i) / 1024 = (l - 32) / 1024 ∨ (l - 32 + i) / 1024 = (l - 1) / 1024 := by omega
+  rcases this with e | e <;> simp [keyChunks, e]
+
+theorem partFrom_key (c : Change) (l i : Nat) (hi : i < 32) : c.partFrom l ((l - 32 + i) / 1024) = 0 := by
+  unfold Change.partFrom
+  rw [if_neg]
+  simp [key_chunk l i hi]
+
+theorem skel_fits (c : Change) (l : Nat) : (c.skel l).Fits l (chunks l) 0 :=
+  Skel.of_fits _ _ l (partFrom_lt c l) _ _ (chunks_pos l)
 
 theorem last_open (c : Change) (l : Nat) (hl : 73 ≤ l) : c.isOpen l (chunks l - 1) = true := by
   have : chunks l - 1 = (l - 1) / 1024 := by unfold chunks; split <;> omega
   simp [Change.isOpen, keyChunks, this]
 
 theorem skel_spine (c : Change) (l : Nat) (hl : 73 ≤ l) : (c.skel l).Spine :=
-  Skel.of_spine _ _ _ (by unfold chunks; split <;> omega) (by simpa using last_open c l hl)
+  Skel.of_spine _ _ _ _ (chunks_pos l) (by simpa using last_open c l hl) (by simpa using partFrom_last c l)
 
 theorem skel_root (c : Change) (l : Nat) (hl : 73 ≤ l) : c.skel l ≠ .closed :=
-  Skel.of_root _ _ (by unfold chunks; split <;> omega) (last_open c l hl)
+  Skel.of_root _ _ _ (chunks_pos l) (last_open c l hl) (partFrom_last c l)
 
 theorem key_open (c : Change) (l i : Nat) (hi : i < 32) : c.isOpen l ((l - 32 + i) / 1024) = true := by
-  have : (l - 32 + i) / 1024 = (l - 32) / 1024 ∨ (l - 32 + i) / 1024 = (l - 1) / 1024 := by omega
-  rcases this with e | e <;> simp [Change.isOpen, keyChunks, e]
+  simp [Change.isOpen, key_chunk l i hi]
 
-/-- **One side.** Its lattice term moves the accumulator by its opening's output, and the opening
-is as `SideOk` says. -/
-theorem side_sound (w : Nat → BitVec 64) (hcb : ∀ r ∈ constRows cbase, r.Sat w) (p : Placed) (l rb b : Nat)
-    (hl : 73 ≤ l ∧ l ≤ maxImage)
-    (add : Bool) (acc : Nat × Nat)
-    (h : ∀ r ∈ (termAt p add acc (some (l, rb, b))).1, r.Sat w)
-    (hk : ∀ r ∈ keyRows p (some (l, rb, b)), r.Sat w)
-    (hb : ∀ y ∈ termInstsAt p (some (l, rb, b)), InstSat w y) (hp : ∀ y ∈ termRootAt (some (l, rb, b)), PInstSat w y) :
-    SideOk w p l ((p.side l b).tree w) ∧
-    ∀ i : Fin 1024, (coordOf w (termAt p add acc (some (l, rb, b))).2 i.val : Int) =
-      ((coordOf w acc i.val : Int) + (if add then 1 else -1) * latOpt (some (l, (p.side l b).tree w)) i)
+theorem grafted_spec {c : Change} {l : Nat} (h : c.grafted l = true) :
+    c.paired = true ∧ 1 < chunks l ∧ (l - 32) / 1024 = (l - 1) / 1024 := by
+  simp only [Change.grafted, Bool.and_eq_true, decide_eq_true_eq] at h
+  exact ⟨h.1.1.2, h.1.2, h.2⟩
+
+theorem paired_old {c : Change} {l : Nat} (h : c.paired = true) (hn : c.new = some l) : c.old = some l := by
+  unfold Change.paired at h
+  rw [hn] at h
+  split at h
+  · rename_i l1 l2 e1 e2
+    cases e2
+    simp only [beq_iff_eq] at h
+    rw [e1, h]
+  · cases h
+
+theorem skelAt_plain {c : Change} {nw : Bool} {l : Nat} (h : nw = false ∨ c.grafted l = false) :
+    c.skelAt nw l = c.skel l := by
+  unfold Change.skelAt; rcases h with h | h <;> simp [h]
+
+theorem skelAt_graft {c : Change} {l : Nat} (h : c.grafted l = true) : c.skelAt true l = (c.skel l).graft := by
+  simp [Change.skelAt, h]
+
+theorem skelAt_ok (c : Change) (nw : Bool) (l : Nat) (hl : 73 ≤ l) :
+    (c.skelAt nw l).Fits l (chunks l) 0 ∧ c.skelAt nw l ≠ .closed := by
+  cases hg : (nw && c.grafted l) with
+  | true =>
+    simp only [Bool.and_eq_true] at hg
+    rw [hg.1, skelAt_graft hg.2]
+    exact ⟨Skel.graft_fits _ _ _ _ (skel_fits c l),
+      Skel.graft_join (skel_fits c l) (by have := (grafted_spec hg.2).2.1; omega) (skel_spine c l hl)⟩
+  | false =>
+    rw [skelAt_plain (by cases nw <;> simp_all)]
+    exact ⟨skel_fits c l, skel_root c l hl⟩
+
+/-- **A side, whatever its skeleton.** Its opening has the image's shape and an output its root
+words carry, its lattice term moves the accumulator by that output, and over more than one chunk
+the words `Res.tl` carry its rightmost chunk's chaining value. -/
+theorem side_core (w : Nat → BitVec 64) (hcb : ∀ r ∈ constRows cbase, r.Sat w) (p : Placed) (nw : Bool)
+    (l rb b : Nat) (hl : 73 ≤ l ∧ l ≤ maxImage) (acc : Nat × Nat)
+    (h : ∀ r ∈ (termAt p nw acc (some (l, rb, b))).1, r.Sat w)
+    (hb : ∀ y ∈ termInstsAt p nw (some (l, rb, b)), InstSat w y) (hp : ∀ y ∈ termRootAt (some (l, rb, b)), PInstSat w y) :
+    ((p.side nw l b).tree w).Fits l (chunks l) 0 ∧
+    (∃ o, ((p.side nw l b).tree w).out (chunks l) 0 = some o ∧ OutInv w (p.side nw l b).loc.outLoc o ∧
+      ∀ i : Fin 1024, (coordOf w (termAt p nw acc (some (l, rb, b))).2 i.val : Int) =
+        ((coordOf w acc i.val : Int) + (if nw then 1 else -1) * ((o.lat i).val : Int)) % 65536) ∧
+    (2 ≤ chunks l → ∀ v, ((p.side nw l b).tree w).lastCv (chunks l) 0 = some v →
+      CvInv w (fun i => (p.side nw l b).tl + i.val) v) :=
+  have ok := skelAt_ok p.change nw l hl.1
+  sideRows_sound l (p.skel nw l) cbase p.cvb (by omega) (chunks_le l hl.2) ok.1 ok.2 nw acc rb b w hcb h hb hp
+
+/-- A side whose skeleton is the change's own (an old side, or a new side that is not grafted). -/
+theorem side_plain {p : Placed} {nw : Bool} {l b : Nat} (h : nw = false ∨ p.change.grafted l = false) :
+    p.side nw l b = sideOf l (p.change.skel l) cbase p.cvb b := by
+  simp only [Placed.side, Placed.skel, skelAt_plain h]
+
+theorem keyRows_plain {p : Placed} {nw : Bool} {l rb b : Nat} (h : nw = false ∨ p.change.grafted l = false) :
+    keyRows p nw (some (l, rb, b)) = (List.range 32).map fun i =>
+      byteRow (chunkBase (p.side nw l b).chunks ((l - 32 + i) / 1024)) ((l - 32 + i) % 1024) (p.sb + i) := by
+  have : (nw && p.change.grafted l) = false := by rcases h with h | h <;> simp [h]
+  simp only [keyRows, this, Bool.false_eq_true, ↓reduceIte]
+
+/-- **One side with the change's own skeleton.** Its lattice term moves the accumulator by its
+opening's output, and the opening is as `SideOk` says. -/
+theorem side_sound (w : Nat → BitVec 64) (hcb : ∀ r ∈ constRows cbase, r.Sat w) (p : Placed) (nw : Bool)
+    (l rb b : Nat) (hl : 73 ≤ l ∧ l ≤ maxImage) (hpl : nw = false ∨ p.change.grafted l = false) (acc : Nat × Nat)
+    (h : ∀ r ∈ (termAt p nw acc (some (l, rb, b))).1, r.Sat w)
+    (hk : ∀ r ∈ keyRows p nw (some (l, rb, b)), r.Sat w)
+    (hb : ∀ y ∈ termInstsAt p nw (some (l, rb, b)), InstSat w y) (hp : ∀ y ∈ termRootAt (some (l, rb, b)), PInstSat w y) :
+    SideOk w p l ((p.side nw l b).tree w) ∧
+    ∀ i : Fin 1024, (coordOf w (termAt p nw acc (some (l, rb, b))).2 i.val : Int) =
+      ((coordOf w acc i.val : Int) + (if nw then 1 else -1) * latOpt (some (l, (p.side nw l b).tree w)) i)
         % 65536 := by
-  have s := sideRows_sound l (p.skel l) cbase p.cvb (by omega) (chunks_le l hl.2) (skel_fits _ l)
-    (skel_root _ l hl.1) add acc rb b w hcb h hb hp
-  obtain ⟨fits, o, ho, _, lat⟩ := s
-  refine ⟨⟨fits, side_spine w _ _ _ _ _ (skel_spine _ l hl.1), ⟨o, ho⟩, fun i hi => ?_, hl⟩, fun i => ?_⟩
-  · have m := chunkBase_mem (side_has l (p.change.isOpen l) cbase p.cvb b
-      ((l - 32 + i) / 1024) (by unfold chunks; split <;> omega) (key_open _ l i hi))
-    have e := side_byte w l (p.skel l) cbase p.cvb b (l - 32 + i) (skel_fits _ l) (by omega) m
+  obtain ⟨fits, ⟨o, ho, _, lat⟩, _⟩ := side_core w hcb p nw l rb b hl acc h hb hp
+  have sp := side_plain (b := b) hpl
+  rw [keyRows_plain hpl] at hk
+  refine ⟨⟨fits, ?_, ⟨o, ho⟩, fun i hi => ?_, hl⟩, fun i => ?_⟩
+  · rw [sp]; exact side_spine w _ _ _ _ _ (skel_spine _ l hl.1)
+  · have m := chunkBase_mem (side_has l (p.change.isOpen l) (p.change.partFrom l) cbase p.cvb b
+      ((l - 32 + i) / 1024) (by unfold chunks; split <;> omega) (key_open _ l i hi) (partFrom_key _ l i hi))
+    have e := side_byte w l (p.change.skel l) cbase p.cvb b (l - 32 + i) (skel_fits _ l) (by omega) m
     have row := byteRow_sound (hk _ (List.mem_map.2 ⟨i, List.mem_range.2 hi, rfl⟩))
-    simp only [Placed.side, Placed.skel, Change.skel] at e ⊢
+    simp only [sp] at row ⊢
     rw [e, keyWords, List.getElem?_map, List.getElem?_range hi, Option.map_some, row]
-    rfl
   · have := lat i
-    simp only [latOpt, Placed.side, ho, termAt]
+    simp only [latOpt, ho]
     exact this
 
 theorem outWord_val (w : Nat → BitVec 64) (ol : OutLoc) (o : Output) (inv : OutInv w ol o) (d : Nat)
@@ -566,11 +761,11 @@ theorem differ_of (w : Nat → BitVec 64) (x y c : Nat)
 
 theorem termAt_sound (w : Nat → BitVec 64) (hcb : ∀ r ∈ constRows cbase, r.Sat w) (p : Placed) (add : Bool) (acc : Nat × Nat)
     (x : Option Side) (hx : ∀ l rb b, x = some (l, rb, b) → 73 ≤ l ∧ l ≤ maxImage)
-    (h : ∀ r ∈ (termAt p add acc x).1, r.Sat w) (hk : ∀ r ∈ keyRows p x, r.Sat w)
-    (hb : ∀ y ∈ termInstsAt p x, InstSat w y) (hp : ∀ y ∈ termRootAt x, PInstSat w y) :
-    (∀ l t, sideTree w p x = some (l, t) → SideOk w p l t) ∧
+    (h : ∀ r ∈ (termAt p add acc x).1, r.Sat w) (hk : ∀ r ∈ keyRows p add x, r.Sat w)
+    (hb : ∀ y ∈ termInstsAt p add x, InstSat w y) (hp : ∀ y ∈ termRootAt x, PInstSat w y) :
+    (∀ l t, sideTree w p add x = some (l, t) → (add = false ∨ p.change.grafted l = false) → SideOk w p l t) ∧
     ∀ i : Fin 1024, (coordOf w (termAt p add acc x).2 i.val : Int) =
-      ((coordOf w acc i.val : Int) + (if add then 1 else -1) * latOpt (sideTree w p x) i) % 65536 := by
+      ((coordOf w acc i.val : Int) + (if add then 1 else -1) * latOpt (sideTree w p add x) i) % 65536 := by
   match x, hx, h, hk, hb, hp with
   | none, _, _, _, _, _ =>
     refine ⟨fun l t e => by simp [sideTree] at e, fun i => ?_⟩
@@ -578,27 +773,56 @@ theorem termAt_sound (w : Nat → BitVec 64) (hcb : ∀ r ∈ constRows cbase, r
     have := laneOf_lt (w (accWord acc (i.val / 4))) (i.val % 4)
     simp only [coordOf]; omega
   | some (l, rb, b), hx, h, hk, hb, hp =>
-    have s := side_sound w hcb p l rb b (hx l rb b rfl) add acc h hk hb hp
-    refine ⟨fun l' t e => ?_, s.2⟩
-    simp only [sideTree, Option.some.injEq, Prod.mk.injEq] at e
-    obtain ⟨rfl, rfl⟩ := e
-    exact s.1
+    obtain ⟨_, ⟨o, ho, _, lat⟩, _⟩ := side_core w hcb p add l rb b (hx l rb b rfl) acc h hb hp
+    refine ⟨fun l' t e hpl => ?_, fun i => ?_⟩
+    · simp only [sideTree, Option.some.injEq, Prod.mk.injEq] at e
+      obtain ⟨rfl, rfl⟩ := e
+      exact (side_sound w hcb p add l rb b (hx l rb b rfl) hpl acc h hk hb hp).1
+    · have := lat i
+      simp only [sideTree, latOpt, ho]
+      exact this
 
 /-- A side's root output words carry its opening's output. -/
-theorem side_root (w : Nat → BitVec 64) (hcb : ∀ r ∈ constRows cbase, r.Sat w) (p : Placed) (l rb b : Nat)
+theorem side_root (w : Nat → BitVec 64) (hcb : ∀ r ∈ constRows cbase, r.Sat w) (p : Placed) (nw : Bool) (l rb b : Nat)
     (hl : 73 ≤ l ∧ l ≤ maxImage)
-    (add : Bool) (acc : Nat × Nat) (h : ∀ r ∈ (termAt p add acc (some (l, rb, b))).1, r.Sat w)
-    (hb : ∀ y ∈ termInstsAt p (some (l, rb, b)), InstSat w y) (hp : ∀ y ∈ termRootAt (some (l, rb, b)), PInstSat w y) :
-    ∃ o, ((p.side l b).tree w).out (chunks l) 0 = some o ∧ OutInv w (p.side l b).loc.outLoc o := by
-  obtain ⟨_, o, ho, inv, _⟩ := sideRows_sound l (p.skel l) cbase p.cvb (by omega) (chunks_le l hl.2)
-    (skel_fits _ l) (skel_root _ l hl.1) add acc rb b w hcb h hb hp
+    (acc : Nat × Nat) (h : ∀ r ∈ (termAt p nw acc (some (l, rb, b))).1, r.Sat w)
+    (hb : ∀ y ∈ termInstsAt p nw (some (l, rb, b)), InstSat w y) (hp : ∀ y ∈ termRootAt (some (l, rb, b)), PInstSat w y) :
+    ∃ o, ((p.side nw l b).tree w).out (chunks l) 0 = some o ∧ OutInv w (p.side nw l b).loc.outLoc o := by
+  obtain ⟨_, ⟨o, ho, inv, _⟩, _⟩ := side_core w hcb p nw l rb b hl acc h hb hp
   exact ⟨o, ho, inv⟩
 
-theorem keyRows_bytes (w : Nat → BitVec 64) (p : Placed) (l rb b : Nat)
-    (hk : ∀ r ∈ keyRows p (some (l, rb, b)), r.Sat w) : ∀ i, i < 32 → (w (p.sb + i)).toNat < 256 := by
+theorem keyRows_bytes (w : Nat → BitVec 64) (p : Placed) (nw : Bool) (l rb b : Nat)
+    (hpl : nw = false ∨ p.change.grafted l = false)
+    (hk : ∀ r ∈ keyRows p nw (some (l, rb, b)), r.Sat w) : ∀ i, i < 32 → (w (p.sb + i)).toNat < 256 := by
+  rw [keyRows_plain hpl] at hk
   intro i hi
   rw [byteRow_sound (hk _ (List.mem_map.2 ⟨i, List.mem_range.2 hi, rfl⟩)), imgByte]
   exact Nat.mod_lt _ (by decide)
+
+/-- Eight words carrying a chaining value hold it as `cvWords`. -/
+theorem cvWords_of_inv {w : Nat → BitVec 64} {m : Nat} {v : Blake3.W8} (h : CvInv w (fun i => m + i.val) v) :
+    v = cvWords m w := by
+  apply Vector.ext; intro i hi
+  simp only [cvWords, Vector.getElem_ofFn]
+  exact (h ⟨i, hi⟩).symm
+
+/-- Four words satisfying `packTail` of eight words hold their chaining value as `tailOf`. -/
+theorem packTail_sound {w : Nat → BitVec 64} {src t : Nat} (h : ∀ r ∈ packTail src t, r.Sat w) :
+    tailOf w t = cvWords src w := by
+  apply Vector.ext; intro i hi
+  simp only [tailOf, cvWords, Vector.getElem_ofFn]
+  have pr := LatticePack.packRow_sound (h _ (List.mem_map.2 ⟨i / 2, List.mem_range.2 (by omega), rfl⟩))
+  rw [hv_mod]
+  rcases Nat.mod_two_eq_zero_or_one i with e | e
+  · rw [e, pr.1, setWidth_u, show src + 2 * (i / 2) = src + i by omega]
+  · rw [e, pr.2, setWidth_u, show src + 2 * (i / 2) + 1 = src + i by omega]
+
+theorem copy8_sound {w : Nat → BitVec 64} {x y : Nat} (h : ∀ r ∈ copy8 x y, r.Sat w) : cvWords x w = cvWords y w := by
+  apply Vector.ext; intro i hi
+  simp only [cvWords, Vector.getElem_ofFn]
+  have e := (eqLin_sat_iff w _ _).1 (h _ (List.mem_map.2 ⟨i, List.mem_range.2 hi, rfl⟩))
+  rw [eval_word, eval_word] at e
+  rw [e]
 
 /-! ### Records read and written -/
 
@@ -704,6 +928,10 @@ theorem out_clean {t : Tree} {n : Nat} {o : Output} (h : t.out n 0 = some o) :
     simp only [Tree.out, Option.some.injEq] at h
     subst h
     exact ⟨rfl, by simp only [Blake3.parentOutput]; decide⟩
+  | part cv k bytes =>
+    simp only [Tree.out, Option.some.injEq] at h
+    subst h
+    exact chunkOut_clean _ false 0 _
 
 /-- Words whose `recOut` is `o` and words packing `o` agree at the packed word of root output
 word `d < 24`. -/
@@ -764,14 +992,14 @@ theorem neLin_ne (w : Nat → BitVec 64) (x y : SlabLin) (c : Nat) (h : ∀ r �
 
 /-- **A new side's record.** Its packed root inputs hold its opening's output, read back by
 `recOut`, and its lattice words that output's lattice hash. -/
-theorem side_record (w : Nat → BitVec 64) (hcb : ∀ r ∈ constRows cbase, r.Sat w) (p : Placed) (l rb b : Nat)
-    (hl : 73 ≤ l ∧ l ≤ maxImage) (add : Bool) (acc : Nat × Nat)
-    (h : ∀ r ∈ (termAt p add acc (some (l, rb, b))).1, r.Sat w)
-    (hb : ∀ y ∈ termInstsAt p (some (l, rb, b)), InstSat w y) (hp : ∀ y ∈ termRootAt (some (l, rb, b)), PInstSat w y) :
-    ∃ o, ((p.side l b).tree w).out (chunks l) 0 = some o ∧ PackOf w (sidePack rb) o ∧
+theorem side_record (w : Nat → BitVec 64) (hcb : ∀ r ∈ constRows cbase, r.Sat w) (p : Placed) (nw : Bool) (l rb b : Nat)
+    (hl : 73 ≤ l ∧ l ≤ maxImage) (acc : Nat × Nat)
+    (h : ∀ r ∈ (termAt p nw acc (some (l, rb, b))).1, r.Sat w)
+    (hb : ∀ y ∈ termInstsAt p nw (some (l, rb, b)), InstSat w y) (hp : ∀ y ∈ termRootAt (some (l, rb, b)), PInstSat w y) :
+    ∃ o, ((p.side nw l b).tree w).out (chunks l) 0 = some o ∧ PackOf w (sidePack rb) o ∧
       ∀ i : Fin 1024, LatticePack.laneOf (w (sideRoot rb + i.val / 4)) (i.val % 4) = (o.lat i).val := by
-  obtain ⟨o, ho, inv⟩ := side_root w hcb p l rb b hl add acc h hb hp
-  have rows : ∀ r ∈ packRows (p.side l b).loc.outLoc (sidePack rb), r.Sat w := fun r hr =>
+  obtain ⟨o, ho, inv⟩ := side_root w hcb p nw l rb b hl acc h hb hp
+  have rows : ∀ r ∈ packRows (p.side nw l b).loc.outLoc (sidePack rb), r.Sat w := fun r hr =>
     h r (List.mem_append_left _ (List.mem_append_right _ hr))
   exact ⟨o, ho, packOf_rows w _ _ o rows inv,
     rootP_sound w cbase (const_word cbase w hcb) _ (sidePack rb) (sideRoot rb) rows hp o inv⟩
@@ -779,28 +1007,51 @@ theorem side_record (w : Nat → BitVec 64) (hcb : ∀ r ∈ constRows cbase, r.
 theorem recLat_sideRoot (a : Nat) : recLat a = sideRoot (recPack a) := by
   simp only [recLat, sideRoot, sidePack, recPack]
 
+/-- A new side's rightmost chunk value: over more than one chunk, its opening gives its rightmost
+chunk's chaining value as the eight words `Res.tl` hold it, whether the rightmost chunk is open
+or (grafted) closed. -/
+theorem side_lastCv (w : Nat → BitVec 64) (hcb : ∀ r ∈ constRows cbase, r.Sat w) (p : Placed) (l rb b : Nat)
+    (hl : 73 ≤ l ∧ l ≤ maxImage) (acc : Nat × Nat)
+    (h : ∀ r ∈ (termAt p true acc (some (l, rb, b))).1, r.Sat w)
+    (hb : ∀ y ∈ termInstsAt p true (some (l, rb, b)), InstSat w y) (hp : ∀ y ∈ termRootAt (some (l, rb, b)), PInstSat w y)
+    (multi : 1 < chunks l) :
+    ((p.side true l b).tree w).lastCv (chunks l) 0 = some (cvWords (p.side true l b).tl w) := by
+  obtain ⟨fits, _, tl⟩ := side_core w hcb p true l rb b hl acc h hb hp
+  cases g : p.change.grafted l with
+  | true =>
+    have e : p.side true l b = sideOf l (p.change.skel l).graft cbase p.cvb b := by
+      simp only [Placed.side, Placed.skel, skelAt_graft g]
+    rw [e]
+    exact Tree.lastCv_of_lastClosed _ _ _
+      (side_lastClosed w l _ cbase p.cvb b (skel_spine _ l hl.1) (skel_fits _ l))
+  | false =>
+    have sp := side_plain (nw := true) (b := b) (.inr g)
+    obtain ⟨c, _, hv⟩ := Tree.spine_lastCv l _ _ 0 (by rw [sp]; exact side_spine w _ _ _ _ _ (skel_spine _ l hl.1)) fits
+    rw [hv, cvWords_of_inv (tl (by omega) _ hv)]
+
 /-- The `after` field of `ChangeOk`, from a new side's rows and the record rows. -/
 theorem after_of (w : Nat → BitVec 64) (hcb : ∀ r ∈ constRows cbase, r.Sat w) (c : Change) (hc : c.WF)
     (more : Bool) (P a b : Nat) (acc : Nat × Nat)
     (hn : ∀ r ∈ (termAt (placeOne c more P a b) true acc (placeOne c more P a b).new).1, r.Sat w)
-    (hbn : ∀ y ∈ termInstsAt (placeOne c more P a b) (placeOne c more P a b).new, InstSat w y)
+    (hbn : ∀ y ∈ termInstsAt (placeOne c more P a b) true (placeOne c more P a b).new, InstSat w y)
     (hpn : ∀ y ∈ termRootAt (placeOne c more P a b).new, PInstSat w y)
     (hrec : ∀ r ∈ recRows (placeOne c more P a b), r.Sat w) :
     ∀ l t, (placeOne c more P a b).newSide w = some (l, t) →
       (placeOne c more P a b).sb = (placeOne c more P a b).arec ∧
       w (recLen (placeOne c more P a b).arec) = BitVec.ofNat 64 l ∧
       ∃ o, t.out (chunks l) 0 = some o ∧ recOut w (recPack (placeOne c more P a b).arec) = o ∧
-        ∀ i : Fin 1024, readLat w (placeOne c more P a b).arec i.val = (o.lat i).val := by
+        (∀ i : Fin 1024, readLat w (placeOne c more P a b).arec i.val = (o.lat i).val) ∧
+        (1 < chunks l → t.lastCv (chunks l) 0 = some (tailOf w (recTail (placeOne c more P a b).arec))) := by
   intro l t e
   let p := placeOne c more P a b
   obtain ⟨nb, pnew⟩ : ∃ nb, p.new = c.new.map fun l => (l, recPack a, nb) := ⟨_, rfl⟩
   cases en : c.new with
   | none =>
-    change sideTree w p p.new = some (l, t) at e
+    change sideTree w p true p.new = some (l, t) at e
     rw [pnew, en] at e
     simp [sideTree] at e
   | some l' =>
-    change sideTree w p p.new = some (l, t) at e
+    change sideTree w p true p.new = some (l, t) at e
     have pn : p.new = some (l', recPack a, nb) := by rw [pnew, en]; rfl
     rw [pn] at e
     simp only [sideTree, Option.some.injEq, Prod.mk.injEq] at e
@@ -808,30 +1059,43 @@ theorem after_of (w : Nat → BitVec 64) (hcb : ∀ r ∈ constRows cbase, r.Sat
     have psb : p.sb = a := by simp [p, placeOne, en]
     have parec : p.arec = a := rfl
     have len : w (recLen a) = BitVec.ofNat 64 l' :=
-      lenRow_sound (hrec _ (List.mem_append_left _ (by simp [placeOne, en])))
-    obtain ⟨o, ho, pk, lat⟩ := side_record w hcb p l' (recPack a) nb (hc.new l' en) true acc
-      (by rw [← pn]; exact hn) (by rw [← pn]; exact hbn) (by rw [← pn]; exact hpn)
+      lenRow_sound (hrec _ (List.mem_append_left _ (List.mem_append_left _ (by simp [lenRows, p, placeOne, en]))))
+    have hn' : ∀ r ∈ (termAt p true acc (some (l', recPack a, nb))).1, r.Sat w := by rw [← pn]; exact hn
+    have hbn' : ∀ y ∈ termInstsAt p true (some (l', recPack a, nb)), InstSat w y := by rw [← pn]; exact hbn
+    have hpn' : ∀ y ∈ termRootAt (some (l', recPack a, nb)), PInstSat w y := by rw [← pn]; exact hpn
+    obtain ⟨o, ho, pk, lat⟩ := side_record w hcb p true l' (recPack a) nb (hc.new l' en) acc hn' hbn' hpn'
     have cl := out_clean ho
-    refine ⟨psb, len, o, ho, recOut_eq pk cl.1 cl.2, fun i => ?_⟩
-    show LatticePack.laneOf (w (recLat a + i.val / 4)) (i.val % 4) = _
-    rw [recLat_sideRoot]
-    exact lat i
+    refine ⟨psb, len, o, ho, recOut_eq pk cl.1 cl.2, fun i => ?_, fun multi => ?_⟩
+    · show LatticePack.laneOf (w (recLat a + i.val / 4)) (i.val % 4) = _
+      rw [recLat_sideRoot]
+      exact lat i
+    · have ht : ∀ x ∈ packTail (p.side true l' nb).tl (recTail p.arec), x.Sat w := by
+        intro x hx
+        refine hrec x (List.mem_append_right _ ?_)
+        show x ∈ tailRows p
+        unfold tailRows
+        rw [pn]
+        simp only [multi, ↓reduceIte]
+        exact List.mem_append_left _ hx
+      rw [packTail_sound ht]
+      exact side_lastCv w hcb p l' (recPack a) nb (hc.new l' en) acc hn' hbn' hpn' multi
 
 /-- A change whose old side is opened (or absent). -/
 theorem changeRows_sound_open (w : Nat → BitVec 64) (hcb : ∀ r ∈ constRows cbase, r.Sat w) (c : Change)
     (hc : c.WF) (nr : c.read = none) (more : Bool) (P a b : Nat)
     (acc : Nat × Nat) (h : ∀ r ∈ (changeRows acc (placeOne c more P a b)).1, r.Sat w)
-    (hb : ∀ y ∈ termInstsAt (placeOne c more P a b) (placeOne c more P a b).old ++
-      termInstsAt (placeOne c more P a b) (placeOne c more P a b).new, InstSat w y)
+    (hb : ∀ y ∈ termInstsAt (placeOne c more P a b) false (placeOne c more P a b).old ++
+      termInstsAt (placeOne c more P a b) true (placeOne c more P a b).new, InstSat w y)
     (hp : ∀ y ∈ termRootAt (placeOne c more P a b).old ++ termRootAt (placeOne c more P a b).new, PInstSat w y) :
     ChangeOk w (placeOne c more P a b) ∧
     ∀ i : Fin 1024, (coordOf w (changeRows acc (placeOne c more P a b)).2 i.val : Int) =
       ((coordOf w acc i.val : Int) +
         (latOpt ((placeOne c more P a b).newSide w) i - oldLat w (placeOne c more P a b) i)) % 65536 := by
   let p := placeOne c more P a b
+  have pc : p.change = c := rfl
   have hr0 : p.read = none := by simp [p, placeOne, nr]
   have eo : oldAt p acc = termAt p false acc p.old := by simp only [oldAt, hr0]
-  have pold : p.old = c.old.map fun l => (l, b + 8 * cvCount (c.skel l), b + 8 * cvCount (c.skel l) + 269) := by
+  have pold : p.old = c.old.map fun l => (l, b + 8 * cvCount (c.skelAt true l), b + 8 * cvCount (c.skelAt true l) + 269) := by
     cases e : c.old <;> simp [p, placeOne, nr, e]
   have pnew : ∃ nb, p.new = c.new.map fun l => (l, recPack a, nb) := ⟨_, rfl⟩
   simp only [changeRows, List.mem_append] at h
@@ -839,11 +1103,12 @@ theorem changeRows_sound_open (w : Nat → BitVec 64) (hcb : ∀ r ∈ constRows
     h r (.inl (.inl (.inl (.inl (.inl (by rw [eo]; exact hr))))))
   have hn : ∀ r ∈ (termAt p true (termAt p false acc p.old).2 p.new).1, r.Sat w :=
     fun r hr => h r (.inl (.inl (.inl (.inl (.inr (by rw [eo]; exact hr))))))
-  have hko : ∀ r ∈ keyRows p p.old, r.Sat w := fun r hr => h r (.inl (.inl (.inl (.inr hr))))
-  have hkn : ∀ r ∈ keyRows p p.new, r.Sat w := fun r hr => h r (.inl (.inl (.inr hr)))
+  have hko : ∀ r ∈ keyRows p false p.old, r.Sat w := fun r hr => h r (.inl (.inl (.inl (.inr hr))))
+  have hkn : ∀ r ∈ keyRows p true p.new, r.Sat w := fun r hr => h r (.inl (.inl (.inr hr)))
   have hd : ∀ r ∈ diffRows p, r.Sat w := fun r hr => h r (.inl (.inr hr))
-  have hbo : ∀ y ∈ termInstsAt p p.old, InstSat w y := fun y hy => hb y (List.mem_append_left _ hy)
-  have hbn : ∀ y ∈ termInstsAt p p.new, InstSat w y := fun y hy => hb y (List.mem_append_right _ hy)
+  have hrec : ∀ r ∈ recRows p, r.Sat w := fun r hr => h r (.inr hr)
+  have hbo : ∀ y ∈ termInstsAt p false p.old, InstSat w y := fun y hy => hb y (List.mem_append_left _ hy)
+  have hbn : ∀ y ∈ termInstsAt p true p.new, InstSat w y := fun y hy => hb y (List.mem_append_right _ hy)
   have hpo : ∀ y ∈ termRootAt p.old, PInstSat w y := fun y hy => hp y (List.mem_append_left _ hy)
   have hpn : ∀ y ∈ termRootAt p.new, PInstSat w y := fun y hy => hp y (List.mem_append_right _ hy)
   have lo : ∀ l rb b', p.old = some (l, rb, b') → 73 ≤ l ∧ l ≤ maxImage := by
@@ -861,34 +1126,87 @@ theorem changeRows_sound_open (w : Nat → BitVec 64) (hcb : ∀ r ∈ constRows
     exact hc.new _ e'
   have so := termAt_sound w hcb p false acc p.old lo ho hko hbo hpo
   have sn := termAt_sound w hcb p true _ p.new ln hn hkn hbn hpn
-  refine ⟨⟨?_, so.1, sn.1, ?_, ?_, ?_, ?_, ?_⟩, fun i => ?_⟩
+  -- A new side and its length.
+  have newOf : ∀ l t, p.newSide w = some (l, t) → c.new = some l ∧ ∃ nb, p.new = some (l, recPack a, nb) ∧
+      t = (p.side true l nb).tree w := by
+    intro l t e
+    change sideTree w p true p.new = some (l, t) at e
+    obtain ⟨nb, en⟩ := pnew
+    cases cn : c.new with
+    | none => rw [en, cn] at e; cases e
+    | some l' =>
+      rw [en, cn] at e
+      simp only [Option.map_some, sideTree, Option.some.injEq, Prod.mk.injEq] at e
+      obtain ⟨rfl, rfl⟩ := e
+      exact ⟨rfl, nb, by rw [en, cn]; rfl, rfl⟩
+  refine ⟨⟨?_, fun l t e => so.1 l t e (.inl rfl), fun l t e g => sn.1 l t e (.inr g), ?_, ?_, ?_, ?_, ?_,
+    after_of w hcb c hc more P a b _ hn hbn hpn hrec⟩, fun i => ?_⟩
   · rcases hc.present with o | n
     · left
-      show sideTree w p p.old ≠ none
+      show sideTree w p false p.old ≠ none
       rw [pold]
       cases e : c.old with
       | none => exact absurd e o
       | some l => simp [sideTree]
     · right; left
       obtain ⟨nb, en⟩ := pnew
-      show sideTree w p p.new ≠ none
+      show sideTree w p true p.new ≠ none
       rw [en]
       cases e : c.new with
       | none => exact absurd e n
       | some l => simp [sideTree]
-  · intro l t t' eo en
-    change sideTree w p p.old = some (l, t) at eo
-    change sideTree w p p.new = some (l, t') at en
+  · -- A grafted new side: its closed rightmost value is the old opening's rightmost chunk's.
+    intro l t e g
+    obtain ⟨cn, nb, pn, rfl⟩ := newOf l t e
+    obtain ⟨paired, multi, keyLast⟩ := grafted_spec g
+    have co : c.old = some l := paired_old paired cn
+    let bo := b + 8 * cvCount (c.skelAt true l)
+    have po : p.old = some (l, bo, bo + 269) := by rw [pold, co]; rfl
+    have hl := hc.new l cn
+    have hn' : ∀ r ∈ (termAt p true (termAt p false acc p.old).2 (some (l, recPack a, nb))).1, r.Sat w := by
+      rw [← pn]; exact hn
+    have hbn' : ∀ y ∈ termInstsAt p true (some (l, recPack a, nb)), InstSat w y := by rw [← pn]; exact hbn
+    have hpn' : ∀ y ∈ termRootAt (some (l, recPack a, nb)), PInstSat w y := by rw [← pn]; exact hpn
+    obtain ⟨fits, ⟨o, ho', _, _⟩, _⟩ := side_core w hcb p true l (recPack a) nb hl _ hn' hbn' hpn'
+    have ho'' : ∀ r ∈ (termAt p false acc (some (l, bo, bo + 269))).1, r.Sat w := by rw [← po]; exact ho
+    have hbo' : ∀ y ∈ termInstsAt p false (some (l, bo, bo + 269)), InstSat w y := by rw [← po]; exact hbo
+    have hpo' : ∀ y ∈ termRootAt (some (l, bo, bo + 269)), PInstSat w y := by rw [← po]; exact hpo
+    obtain ⟨fo, _, tlo⟩ := side_core w hcb p false l bo (bo + 269) hl acc ho'' hbo' hpo'
+    have spo := side_plain (nw := false) (b := bo + 269) (p := p) (l := l) (.inl rfl)
+    obtain ⟨c₀, hc₀, hv₀⟩ := Tree.spine_lastCv l _ _ 0
+      (by rw [spo]; exact side_spine w _ _ _ _ _ (skel_spine _ l hl.1)) fo
+    have cp : ∀ x ∈ copy8 (p.side true l nb).tl (p.side false l (bo + 269)).tl, x.Sat w := by
+      intro x hx
+      refine hrec x (List.mem_append_right _ ?_)
+      show x ∈ tailRows p
+      unfold tailRows
+      rw [pn]
+      simp only [show p.change.grafted l = true from g, ↓reduceIte, hr0, po]
+      exact List.mem_append_right _ hx
+    have gc : c.grafted l = true := g
+    have e1 : p.side true l nb = sideOf l (c.skel l).graft cbase p.cvb nb := by
+      simp only [Placed.side, Placed.skel, pc, skelAt_graft gc]
+    simp only [Nat.zero_add] at hc₀ hv₀
+    refine ⟨fits, ⟨o, ho'⟩, hl, co, multi, keyLast, cvWords (p.side true l nb).tl w, ?_, fun r n e => ?_, fun _ => ?_⟩
+    · rw [e1]; exact side_lastClosed w l _ cbase p.cvb nb (skel_spine _ l hl.1) (skel_fits _ l)
+    · rw [hr0] at e; cases e
+    · refine ⟨_, by show sideTree w p false p.old = _; rw [po]; rfl, c₀, by simpa using hc₀, ?_⟩
+      have := cvWords_of_inv (tlo (by omega) _ hv₀)
+      rw [copy8_sound cp, ← this]
+  · intro l t t' eo en g
+    change sideTree w p false p.old = some (l, t) at eo
+    change sideTree w p true p.new = some (l, t') at en
     match e1 : p.old, e2 : p.new, eo, en with
     | some (l1, r1, b1), some (l2, r2, b2), eo, en =>
       simp only [sideTree, Option.some.injEq, Prod.mk.injEq] at eo en
       obtain ⟨h1, rfl⟩ := eo
       obtain ⟨h2, rfl⟩ := en
       subst h2; subst h1
-      exact side_pair w l1 (p.skel l1) cbase p.cvb b1 b2
+      rw [side_plain (.inl rfl), side_plain (.inr g)]
+      exact side_pair w l1 (p.change.skel l1) cbase p.cvb b1 b2
   · intro l t t' eo en
-    change sideTree w p p.old = some (l, t) at eo
-    change sideTree w p p.new = some (l, t') at en
+    change sideTree w p false p.old = some (l, t) at eo
+    change sideTree w p true p.new = some (l, t') at en
     match e1 : p.old, e2 : p.new, eo, en, hd with
     | some (l1, r1, b1), some (l2, r2, b2), eo, en, hd =>
       simp only [sideTree, Option.some.injEq, Prod.mk.injEq] at eo en
@@ -909,10 +1227,10 @@ theorem changeRows_sound_open (w : Nat → BitVec 64) (hcb : ∀ r ∈ constRows
         simp [p, placeOne, Change.paired, e1'', e2'']
       simp only [diffRows, hr0, e1, e2, paired, ↓reduceIte] at hd
       have ne := differ_of w _ _ _ hd
-      obtain ⟨o, ho', io⟩ := side_root w hcb p l1 r1 b1 (lo l1 r1 b1 e1) false acc
+      obtain ⟨o, ho', io⟩ := side_root w hcb p false l1 r1 b1 (lo l1 r1 b1 e1) acc
         (by simpa [termAt, e1] using ho) (by simpa [termInstsAt, e1] using hbo)
         (by simpa [termRootAt, e1] using hpo)
-      obtain ⟨o', hn', io'⟩ := side_root w hcb p l1 r2 b2 (ln l1 r2 b2 e2) true _
+      obtain ⟨o', hn', io'⟩ := side_root w hcb p true l1 r2 b2 (ln l1 r2 b2 e2) _
         (by simpa [termAt, e2] using hn) (by simpa [termInstsAt, e2] using hbn)
         (by simpa [termRootAt, e2] using hpn)
       rw [ho', hn']
@@ -927,34 +1245,44 @@ theorem changeRows_sound_open (w : Nat → BitVec 64) (hcb : ∀ r ∈ constRows
       | none => exact absurd (by simpa [pold] using e) o
       | some x =>
         obtain ⟨l, r', b'⟩ := x
-        exact keyRows_bytes w p l r' b' (by rw [← e]; exact hko) i hi
-    · cases e : p.new with
-      | none =>
-        obtain ⟨nb, en⟩ := pnew
-        exact absurd (by simpa [en] using e) n
-      | some x =>
-        obtain ⟨l, r', b'⟩ := x
-        exact keyRows_bytes w p l r' b' (by rw [← e]; exact hkn) i hi
+        exact keyRows_bytes w p false l r' b' (.inl rfl) (by rw [← e]; exact hko) i hi
+    · by_cases oo : c.old = none
+      · cases e : p.new with
+        | none =>
+          obtain ⟨nb, en⟩ := pnew
+          exact absurd (by simpa [en] using e) n
+        | some x =>
+          obtain ⟨l, r', b'⟩ := x
+          have g : p.change.grafted l = false := by
+            cases g : p.change.grafted l with
+            | false => rfl
+            | true =>
+              have := (grafted_spec g).1
+              simp [pc, Change.paired, oo] at this
+          exact keyRows_bytes w p true l r' b' (.inr g) (by rw [← e]; exact hkn) i hi
+      · obtain ⟨l, hl⟩ := Option.ne_none_iff_exists'.1 oo
+        have e : p.old = some (l, b + 8 * cvCount (c.skelAt true l), b + 8 * cvCount (c.skelAt true l) + 269) := by
+          rw [pold, hl]; rfl
+        exact keyRows_bytes w p false l _ _ (.inl rfl) (by rw [← e]; exact hko) i hi
   · intro r n e
     rw [hr0] at e
     cases e
-  · exact after_of w hcb c hc more P a b _ hn hbn hpn (fun r hr => h r (.inr hr))
   · have a := so.2 i
     have a' := sn.2 i
     simp only [Bool.false_eq_true, ↓reduceIte] at a a'
     change (coordOf w (termAt p true (oldAt p acc).2 p.new).2 i.val : Int) =
-      ((coordOf w acc i.val : Int) + (latOpt (sideTree w p p.new) i - oldLat w p i)) % 65536
+      ((coordOf w acc i.val : Int) + (latOpt (sideTree w p true p.new) i - oldLat w p i)) % 65536
     rw [eo]
     simp only [oldLat, hr0]
-    change _ = ((coordOf w acc i.val : Int) + (latOpt (sideTree w p p.new) i - latOpt (sideTree w p p.old) i)) % 65536
+    change _ = ((coordOf w acc i.val : Int) + (latOpt (sideTree w p true p.new) i - latOpt (sideTree w p false p.old) i)) % 65536
     omega
 
 /-- A change whose old side is read from the record of PREV index `k`. -/
 theorem changeRows_sound_read (w : Nat → BitVec 64) (hcb : ∀ r ∈ constRows cbase, r.Sat w) (c : Change)
     (hc : c.WF) (k : Nat) (hk : c.read = some k) (more : Bool) (P a b : Nat)
     (acc : Nat × Nat) (h : ∀ r ∈ (changeRows acc (placeOne c more P a b)).1, r.Sat w)
-    (hb : ∀ y ∈ termInstsAt (placeOne c more P a b) (placeOne c more P a b).old ++
-      termInstsAt (placeOne c more P a b) (placeOne c more P a b).new, InstSat w y)
+    (hb : ∀ y ∈ termInstsAt (placeOne c more P a b) false (placeOne c more P a b).old ++
+      termInstsAt (placeOne c more P a b) true (placeOne c more P a b).new, InstSat w y)
     (hp : ∀ y ∈ termRootAt (placeOne c more P a b).old ++ termRootAt (placeOne c more P a b).new, PInstSat w y) :
     ChangeOk w (placeOne c more P a b) ∧
     ∀ i : Fin 1024, (coordOf w (changeRows acc (placeOne c more P a b)).2 i.val : Int) =
@@ -963,7 +1291,7 @@ theorem changeRows_sound_read (w : Nat → BitVec 64) (hcb : ∀ r ∈ constRows
   let p := placeOne c more P a b
   obtain ⟨l, hl⟩ : ∃ l, c.old = some l := Option.ne_none_iff_exists'.1 (hc.readOld k hk)
   let r := P + recordWords * k
-  let bo := b + 8 * cvCount (c.skel l)
+  let bo := b + 8 * cvCount (c.skelAt true l)
   have pc : p.change = c := rfl
   have pread : p.read = some (r, bo) := by simp [p, placeOne, hk, hl, r, bo]
   have pold : p.old = none := by simp [p, placeOne, hk]
@@ -975,10 +1303,10 @@ theorem changeRows_sound_read (w : Nat → BitVec 64) (hcb : ∀ r ∈ constRows
     fun x hx => h x (.inl (.inl (.inl (.inl (.inl (by rw [eo]; exact hx))))))
   have hn : ∀ x ∈ (termAt p true (LatticePack.laneSumAcc bo) p.new).1, x.Sat w :=
     fun x hx => h x (.inl (.inl (.inl (.inl (.inr (by rw [eo]; exact hx))))))
-  have hkn : ∀ x ∈ keyRows p p.new, x.Sat w := fun x hx => h x (.inl (.inl (.inr hx)))
+  have hkn : ∀ x ∈ keyRows p true p.new, x.Sat w := fun x hx => h x (.inl (.inl (.inr hx)))
   have hd : ∀ x ∈ diffRows p, x.Sat w := fun x hx => h x (.inl (.inr hx))
   have hrec : ∀ x ∈ recRows p, x.Sat w := fun x hx => h x (.inr hx)
-  have hbn : ∀ y ∈ termInstsAt p p.new, InstSat w y := fun y hy => hb y (List.mem_append_right _ hy)
+  have hbn : ∀ y ∈ termInstsAt p true p.new, InstSat w y := fun y hy => hb y (List.mem_append_right _ hy)
   have hpn : ∀ y ∈ termRootAt p.new, PInstSat w y := fun y hy => hp y (List.mem_append_right _ hy)
   have ln : ∀ l rb b', p.new = some (l, rb, b') → 73 ≤ l ∧ l ≤ maxImage := by
     intro l rb b' e
@@ -988,15 +1316,54 @@ theorem changeRows_sound_read (w : Nat → BitVec 64) (hcb : ∀ r ∈ constRows
     exact hc.new _ e'
   have sn := termAt_sound w hcb p true _ p.new ln hn hkn hbn hpn
   have onone : p.oldSide w = none := by
-    change sideTree w p p.old = none
+    change sideTree w p false p.old = none
     rw [pold]; rfl
   have hrr : ∀ x ∈ lenRow r l :: (if c.new.isSome then
       (List.range 32).map fun i => SlabAndRow.eqLin (wd (r + i)) (wd (p.sb + i))
     else (List.range 32).map fun i => byteCheck (r + i)), x.Sat w := fun x hx =>
-    hrec x (List.mem_append_right _ (by simp only [pread, pc, hl]; exact hx))
-  refine ⟨⟨?_, ?_, sn.1, ?_, ?_, ?_, ?_, after_of w hcb c hc more P a b _ hn hbn hpn hrec⟩, fun i => ?_⟩
+    hrec x (List.mem_append_left _ (List.mem_append_right _ (by simp only [readRows, pread, pc, hl]; exact hx)))
+  have ht : ∀ x ∈ tailRows p, x.Sat w := fun x hx => hrec x (List.mem_append_right _ hx)
+  refine ⟨⟨?_, ?_, fun l t e g => sn.1 l t e (.inr g), ?_, ?_, ?_, ?_, ?_, after_of w hcb c hc more P a b _ hn hbn hpn hrec⟩,
+    fun i => ?_⟩
   · exact .inr (.inr (by rw [pread]; simp))
   · intro l t e; rw [onone] at e; cases e
+  · -- A grafted new side: its closed rightmost value is the read record's tail.
+    intro l2 t e g
+    change sideTree w p true p.new = some (l2, t) at e
+    cases cn : c.new with
+    | none => rw [pnew, cn] at e; cases e
+    | some l' =>
+      have pn : p.new = some (l', recPack a, nb) := by rw [pnew, cn]; rfl
+      rw [pn] at e
+      simp only [sideTree, Option.some.injEq, Prod.mk.injEq] at e
+      obtain ⟨hll, rfl⟩ := e
+      rw [← hll] at g
+      obtain ⟨paired, multi, keyLast⟩ := grafted_spec g
+      have co : c.old = some l' := paired_old paired cn
+      have hl' := hc.new l' cn
+      have hn' : ∀ x ∈ (termAt p true (LatticePack.laneSumAcc bo) (some (l', recPack a, nb))).1, x.Sat w := by
+        rw [← pn]; exact hn
+      have hbn' : ∀ y ∈ termInstsAt p true (some (l', recPack a, nb)), InstSat w y := by rw [← pn]; exact hbn
+      have hpn' : ∀ y ∈ termRootAt (some (l', recPack a, nb)), PInstSat w y := by rw [← pn]; exact hpn
+      obtain ⟨fits, ⟨o, ho', _, _⟩, _⟩ := side_core w hcb p true l' (recPack a) nb hl' _ hn' hbn' hpn'
+      have pt : ∀ x ∈ packTail (p.side true l' nb).tl (recTail r), x.Sat w := by
+        intro x hx
+        apply ht
+        unfold tailRows
+        rw [pn]
+        simp only [show p.change.grafted l' = true from g, ↓reduceIte, pread]
+        exact List.mem_append_right _ (List.mem_append_left _ hx)
+      have gc : c.grafted l' = true := g
+      have e1 : p.side true l' nb = sideOf l' (c.skel l').graft cbase p.cvb nb := by
+        simp only [Placed.side, Placed.skel, pc, skelAt_graft gc]
+      rw [← hll]
+      refine ⟨fits, ⟨o, ho'⟩, hl', co, multi, keyLast, cvWords (p.side true l' nb).tl w, ?_, fun r' n e => ?_,
+        fun e => ?_⟩
+      · rw [e1]; exact side_lastClosed w l' _ cbase p.cvb nb (skel_spine _ l' hl'.1) (skel_fits _ l')
+      · rw [pread] at e
+        obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Option.some.inj e)
+        exact (packTail_sound pt).symm
+      · rw [pread] at e; cases e
   · intro l t t' e; rw [onone] at e; cases e
   · intro l t t' e; rw [onone] at e; cases e
   · intro i hi
@@ -1009,7 +1376,15 @@ theorem changeRows_sound_read (w : Nat → BitVec 64) (hcb : ∀ r ∈ constRows
         exact List.mem_map.2 ⟨i, List.mem_range.2 hi, rfl⟩)))
     | some l' =>
       have pn : p.new = some (l', recPack a, nb) := by rw [pnew, en]; rfl
-      exact keyRows_bytes w p l' (recPack a) nb (by rw [← pn]; exact hkn) i hi
+      cases g : p.change.grafted l' with
+      | false => exact keyRows_bytes w p true l' (recPack a) nb (.inr g) (by rw [← pn]; exact hkn) i hi
+      | true =>
+        apply byteCheck_sound
+        apply ht
+        unfold tailRows
+        rw [pn]
+        simp only [g, ↓reduceIte, pread]
+        exact List.mem_append_right _ (List.mem_append_right _ (List.mem_map.2 ⟨i, List.mem_range.2 hi, rfl⟩))
   · intro r' n e
     rw [pread] at e
     obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Option.some.inj e)
@@ -1027,7 +1402,7 @@ theorem changeRows_sound_read (w : Nat → BitVec 64) (hcb : ∀ r ∈ constRows
     · intro l' t' o el en hout
       rw [pc, hl] at el
       obtain rfl := Option.some.inj el
-      change sideTree w p p.new = some (l, t') at en
+      change sideTree w p true p.new = some (l, t') at en
       cases cn : c.new with
       | none => rw [pnew, cn] at en; cases en
       | some l2 =>
@@ -1043,7 +1418,7 @@ theorem changeRows_sound_read (w : Nat → BitVec 64) (hcb : ∀ r ∈ constRows
           exact hd
         have ne := neLin_ne w _ _ _ hd'
         rw [eval_word, eval_word] at ne
-        obtain ⟨o', ho', pk, -⟩ := side_record w hcb p l (recPack a) nb (hc.new l cn) true _
+        obtain ⟨o', ho', pk, -⟩ := side_record w hcb p true l (recPack a) nb (hc.new l cn) _
           (by rw [← pn]; exact hn) (by rw [← pn]; exact hbn) (by rw [← pn]; exact hpn)
         rw [ho'] at hout
         obtain rfl := Option.some.inj hout
@@ -1053,7 +1428,7 @@ theorem changeRows_sound_read (w : Nat → BitVec 64) (hcb : ∀ r ∈ constRows
     have a2 := sn.2 i
     simp only [Bool.false_eq_true, ↓reduceIte] at a1 a2
     change (coordOf w (termAt p true (oldAt p acc).2 p.new).2 i.val : Int) =
-      ((coordOf w acc i.val : Int) + (latOpt (sideTree w p p.new) i - oldLat w p i)) % 65536
+      ((coordOf w acc i.val : Int) + (latOpt (sideTree w p true p.new) i - oldLat w p i)) % 65536
     rw [eo]
     simp only [oldLat, pread, readLat, LatticePack.laneSumAcc] at a1 a2 ⊢
     omega
@@ -1061,8 +1436,8 @@ theorem changeRows_sound_read (w : Nat → BitVec 64) (hcb : ∀ r ∈ constRows
 theorem changeRows_sound (w : Nat → BitVec 64) (hcb : ∀ r ∈ constRows cbase, r.Sat w) (c : Change)
     (hc : c.WF) (more : Bool) (P a b : Nat)
     (acc : Nat × Nat) (h : ∀ r ∈ (changeRows acc (placeOne c more P a b)).1, r.Sat w)
-    (hb : ∀ y ∈ termInstsAt (placeOne c more P a b) (placeOne c more P a b).old ++
-      termInstsAt (placeOne c more P a b) (placeOne c more P a b).new, InstSat w y)
+    (hb : ∀ y ∈ termInstsAt (placeOne c more P a b) false (placeOne c more P a b).old ++
+      termInstsAt (placeOne c more P a b) true (placeOne c more P a b).new, InstSat w y)
     (hp : ∀ y ∈ termRootAt (placeOne c more P a b).old ++ termRootAt (placeOne c more P a b).new, PInstSat w y) :
     ChangeOk w (placeOne c more P a b) ∧
     ∀ i : Fin 1024, (coordOf w (changeRows acc (placeOne c more P a b)).2 i.val : Int) =

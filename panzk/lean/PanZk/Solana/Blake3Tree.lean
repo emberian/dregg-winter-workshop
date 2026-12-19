@@ -310,24 +310,27 @@ theorem flatten_len64 (P : List (List UInt8)) (h : ∀ x ∈ P, x.length = 64) :
   rw [List.length_flatten, List.map_congr_left (g := fun _ => 64) h, List.map_const',
     List.sum_replicate_nat, Nat.mul_comm]
 
+/-- The first `k` blocks of a chunk. -/
+def prefixBlocks (c : List UInt8) (k : Nat) : List (List UInt8) :=
+  (List.range k).map fun i => (c.drop (64 * i)).take 64
+
 /-- **A chunk given from block `k` by the chaining value before it binds the chunk.** If the
 chunk's output from `cv` and the blocks of `bytes` (not the chunk start) is the output of the
 chunk `c` of as many bytes from block `k` on, then `bytes` are `c`'s bytes from block `k` and `cv`
 is `c`'s chaining value after its first `k` blocks, or a collision is exhibited. -/
 theorem part_binds {c bytes : List UInt8} {cv : W8} {k a : Nat} (hk : 1 ≤ k) (hc : 64 * k < c.length)
     (hl : bytes.length = c.length - 64 * k) (h : chunkOut cv false a (pieces 63 bytes) = chunkOutput c a) :
-    (c.drop (64 * k) = bytes ∧ cv = chunkCv a iv true ((List.range k).map fun i => (c.drop (64 * i)).take 64)) ∨
-      Collision := by
-  let P1 := (List.range k).map fun i => (c.drop (64 * i)).take 64
-  have hP1 : P1 ≠ [] := by simp [P1]; omega
+    (c.drop (64 * k) = bytes ∧ cv = chunkCv a iv true (prefixBlocks c k)) ∨ Collision := by
+  let P1 := prefixBlocks c k
+  have hP1 : P1 ≠ [] := by simp [P1, prefixBlocks]; omega
   have hP1l : ∀ x ∈ P1, x.length = 64 := by
     intro x hx
-    obtain ⟨i, hi, rfl⟩ := List.mem_map.1 hx
+    obtain ⟨i, hi, rfl⟩ := List.mem_map.1 (show x ∈ (List.range k).map _ from hx)
     have := List.mem_range.1 hi
     simp only [List.length_take, List.length_drop]; omega
   obtain ⟨Q, y, e, hQ, hy⟩ := pieces_snoc 63 (c.drop (64 * k))
   obtain ⟨Q', y', e', hQ', hy'⟩ := pieces_snoc 63 bytes
-  have split := pieces_split k c hc
+  have split : pieces 63 c = P1 ++ pieces 63 (c.drop (64 * k)) := pieces_split k c hc
   simp only [chunkOutput, split, e, ← List.append_assoc, chunkOut_snoc] at h
   rw [e', chunkOut_snoc] at h
   obtain ⟨cvs, blk, _, len, _⟩ := Output.mk.inj h
@@ -350,6 +353,30 @@ theorem part_binds {c bytes : List UInt8} {cv : W8} {k a : Nat} (hk : 1 ≤ k) (
     rw [← pieces_flatten 63 (c.drop (64 * k)), e, ← pieces_flatten 63 bytes, e', qq, yy]
   · exact .inr col
 
+/-- A chunk's blocks hashed in two runs: the second from the chaining value after the first. -/
+theorem chunkOut_append (ctr : Nat) : ∀ (P Q : List (List UInt8)) (cv : W8) (first : Bool), Q ≠ [] →
+    chunkOut cv first ctr (P ++ Q) = chunkOut (chunkCv ctr cv first P) (first && P.isEmpty) ctr Q
+  | [], Q, cv, first, _ => by simp [chunkCv]
+  | x :: P, Q, cv, first, hQ => by
+    obtain ⟨y, ys, e⟩ := List.exists_cons_of_ne_nil (by simp [hQ] : P ++ Q ≠ [])
+    rw [List.cons_append, e, chunkOut, ← e, chunkOut_append ctr P Q _ false hQ]
+    simp [chunkCv]
+
+theorem pieces_ne_nil (k : Nat) (l : List UInt8) : pieces k l ≠ [] := by
+  obtain ⟨P, b, e, _, _⟩ := pieces_snoc k l
+  rw [e]; simp
+
+/-- **A chunk's output from its block `k`**: the chunk's own output is the output of the blocks of
+its bytes from `64 k` on, chained from its chaining value after its first `k` blocks (not the chunk
+start). -/
+theorem part_output {c : List UInt8} {k a : Nat} (hk : 1 ≤ k) (hc : 64 * k < c.length) :
+    chunkOutput c a = chunkOut (chunkCv a iv true (prefixBlocks c k)) false a (pieces 63 (c.drop (64 * k))) := by
+  rw [chunkOutput, pieces_split k c hc, ← prefixBlocks, chunkOut_append a _ _ _ _ (pieces_ne_nil 63 _)]
+  congr 1
+  cases k with
+  | zero => omega
+  | succ k => simp [prefixBlocks, List.range_succ_eq_map]
+
 /-! ## Subtrees -/
 
 theorem node_counter (cs : List (List UInt8)) (a : Nat) :
@@ -364,12 +391,14 @@ theorem take_lt {α : Type} (l : List α) {k : Nat} (h : k < l.length) : (l.take
 
 /-! ## Openings -/
 
-/-- A BLAKE3 subtree given in part: a chunk by its bytes, a parent by its two subtrees, or a
-subtree closed to its chaining value. -/
+/-- A BLAKE3 subtree given in part: a chunk by its bytes, a parent by its two subtrees, a
+subtree closed to its chaining value, or a chunk given from its block `k` (`part`): the chaining
+value claimed for it after its first `k` blocks and its bytes from `64 k` on. -/
 inductive Tree where
   | chunk (bytes : List UInt8)
   | join (l r : Tree)
   | closed (cv : W8)
+  | part (cv : W8) (k : Nat) (bytes : List UInt8)
   deriving Repr
 
 namespace Tree
@@ -381,24 +410,30 @@ def chain : Tree → Nat → Nat → W8
   | closed cv, _, _ => cv
   | chunk c, _, a => (chunkOutput c a).chain
   | join l r, n, a => (parentOutput (l.chain (splitAt n) a) (r.chain (n - splitAt n) (a + splitAt n))).chain
+  | part cv _ bytes, _, a => (chunkOut cv false a (pieces 63 bytes)).chain
 
 /-- The output of an open node, as `node` hands it to its parent or to the root. -/
 def out : Tree → Nat → Nat → Option Output
   | closed _, _, _ => none
   | chunk c, _, a => some (chunkOutput c a)
   | join l r, n, a => some (parentOutput (l.chain (splitAt n) a) (r.chain (n - splitAt n) (a + splitAt n)))
+  | part cv _ bytes, _, a => some (chunkOut cv false a (pieces 63 bytes))
 
 theorem chain_of_out {t : Tree} {n a : Nat} {o : Output} (h : t.out n a = some o) :
     t.chain n a = o.chain := by
   cases t <;> simp only [out, Option.some.injEq, reduceCtorEq] at h <;> subst h <;> rfl
 
 /-- `t` is an opening of the chunks `cs` (the first with counter `a`): every closed subtree's
-value is the chaining value of the chunks it stands for, every chunk is the chunk there. -/
+value is the chaining value of the chunks it stands for, every chunk is the chunk there, and a
+chunk given from block `k` is a chunk there of more than `k` blocks whose bytes from `64 k` on it
+holds, its claimed value the chunk's chaining value after its first `k` blocks. -/
 def Opens : Tree → List (List UInt8) → Nat → Prop
   | closed cv, cs, a => cs ≠ [] ∧ cv = (node cs a).chain
   | chunk c, cs, _ => cs = [c]
   | join l r, cs, a => 2 ≤ cs.length ∧ l.Opens (cs.take (splitAt cs.length)) a ∧
       r.Opens (cs.drop (splitAt cs.length)) (a + splitAt cs.length)
+  | part cv k bytes, cs, a => ∃ c, cs = [c] ∧ 1 ≤ k ∧ 64 * k < c.length ∧ c.drop (64 * k) = bytes ∧
+      cv = chunkCv a iv true (prefixBlocks c k)
 
 /-- An opening of an actual chunk list computes its chaining value and its output. -/
 theorem Opens.node : ∀ {t : Tree} {cs : List (List UInt8)} {a : Nat}, t.Opens cs a →
@@ -424,6 +459,14 @@ theorem Opens.node : ∀ {t : Tree} {cs : List (List UInt8)} {a : Nat}, t.Opens 
     refine ⟨by rw [chain, il.1, ir.1, e], fun o ho => ?_⟩
     simp only [out, Option.some.injEq] at ho
     rw [← ho, il.1, ir.1, e]
+  | part cv k bytes, cs, a, h => by
+    obtain ⟨c, rfl, hk, hc, hb, hcv⟩ := h
+    have e : Blake3.node [c] a = chunkOut cv false a (pieces 63 bytes) := by
+      rw [Blake3.node]; simp only [List.length_singleton, Nat.le_refl, ↓reduceDIte, List.headD_cons]
+      rw [part_output hk hc, hb, hcv]
+    refine ⟨by rw [e]; rfl, fun o ho => ?_⟩
+    simp only [out, Option.some.injEq] at ho
+    rw [e, ← ho]
 
 /-- An opening of an image: of the chunks `rootOutput` hashes. -/
 def OpensImage (t : Tree) (img : List UInt8) : Prop := t.Opens (pieces 1023 img) 0
@@ -441,11 +484,13 @@ def _root_.PanZk.Solana.Blake3.chunkSize (len a : Nat) : Nat := min 1024 (len - 
 
 /-- `t` has the shape of `n` chunks from chunk `a` of an image of `len` bytes: a chunk stands
 for one chunk and has its length, a parent splits as `node` does, a closed subtree stands for at
-least one chunk. -/
+least one chunk, and a chunk given from block `k ≥ 1` stands for one chunk of more than `k` blocks
+and holds its bytes from `64 k` on. -/
 def Fits (len : Nat) : Tree → Nat → Nat → Prop
   | closed _, n, _ => 1 ≤ n
   | chunk c, n, a => n = 1 ∧ c.length = chunkSize len a
   | join l r, n, a => 2 ≤ n ∧ l.Fits len (splitAt n) a ∧ r.Fits len (n - splitAt n) (a + splitAt n)
+  | part _ k bytes, n, a => n = 1 ∧ 1 ≤ k ∧ 64 * k < chunkSize len a ∧ bytes.length = chunkSize len a - 64 * k
 
 /-- Chunk `j` of `cs` is chunk `a + j` of an image of `len` bytes. -/
 def _root_.PanZk.Solana.Blake3.Shaped (len : Nat) (cs : List (List UInt8)) (a : Nat) : Prop :=
@@ -490,17 +535,19 @@ theorem pieces_shaped : ∀ (l : List UInt8) (a : Nat),
       unfold chunkSize
       exact congrArg (min 1024) (by omega)
 
-/-- **What binds an opening.** An opening of the shape of `cs` whose chaining value (or output)
-is that of the chunks `cs` opens `cs`: its closed values are the chaining values of the chunks
-they stand for and its chunks are the chunks there, or a collision is exhibited. -/
+/-- **What binds an opening.** An opening of the shape of chunks `cs` of an image of `len` bytes
+whose chaining value (or output) is that of `cs` opens `cs`: its closed values are the chaining
+values of the chunks they stand for, its chunks are the chunks there, and a chunk it gives from
+block `k` is the chunk there from block `k` with its chaining value after `k` blocks
+(`part_binds`), or a collision is exhibited. -/
 theorem binds (len : Nat) : ∀ (t : Tree) (n a : Nat) (cs : List (List UInt8)), t.Fits len n a →
-    cs.length = n →
+    cs.length = n → Shaped len cs a →
     (t.chain n a = (Blake3.node cs a).chain → t.Opens cs a ∨ Collision) ∧
     (∀ o, t.out n a = some o → o = Blake3.node cs a → t.Opens cs a ∨ Collision)
-  | closed cv, n, a, cs, f, hn => by
+  | closed cv, n, a, cs, f, hn, _ => by
     refine ⟨fun h => .inl ⟨fun e => ?_, h⟩, fun o ho => by simp [out] at ho⟩
     subst e; simp only [Fits] at f; simp at hn; omega
-  | chunk c, n, a, cs, f, hn => by
+  | chunk c, n, a, cs, f, hn, _ => by
     obtain ⟨n1, _⟩ := f
     subst n1
     match cs, hn with
@@ -518,12 +565,13 @@ theorem binds (len : Nat) : ∀ (t : Tree) (n a : Nat) (cs : List (List UInt8)),
         · exact .inr col
       · simp only [out, Option.some.injEq] at ho
         exact res (by rw [ho, ho', e])
-  | join l r, n, a, cs, f, hn => by
+  | join l r, n, a, cs, f, hn, sh => by
     obtain ⟨two, fl, fr⟩ := f
     have klt := splitAt_lt two
     have kpos := splitAt_pos n
-    have il := binds len l (splitAt n) a (cs.take (splitAt n)) fl (take_lt cs (by omega))
+    have il := binds len l (splitAt n) a (cs.take (splitAt n)) fl (take_lt cs (by omega)) (sh.take _)
     have ir := binds len r (n - splitAt n) (a + splitAt n) (cs.drop (splitAt n)) fr (by simp; omega)
+      (sh.drop _)
     have e : Blake3.node cs a = parentOutput (Blake3.node (cs.take (splitAt n)) a).chain
         (Blake3.node (cs.drop (splitAt n)) (a + splitAt n)).chain := by
       rw [Blake3.node]; simp only [hn, show ¬ n ≤ 1 by omega, ↓reduceDIte]
@@ -544,28 +592,60 @@ theorem binds (len : Nat) : ∀ (t : Tree) (n a : Nat) (cs : List (List UInt8)),
       · exact .inr col
     · simp only [out, Option.some.injEq] at ho
       exact res (by rw [ho, ho'])
+  | part cv k bytes, n, a, cs, f, hn, sh => by
+    obtain ⟨n1, hk, hc, hl⟩ := f
+    subst n1
+    match cs, hn, sh with
+    | [c'], _, sh =>
+      have cl : c'.length = chunkSize len a := by simpa using sh 0 c' rfl
+      have e : Blake3.node [c'] a = chunkOutput c' a := by rw [Blake3.node]; simp
+      have res : chunkOut cv false a (pieces 63 bytes) = chunkOutput c' a →
+          Opens (part cv k bytes) [c'] a ∨ Collision := by
+        intro h
+        rcases part_binds hk (by omega) (by omega) h with ⟨eb, ecv⟩ | col
+        · exact .inl ⟨c', rfl, hk, by omega, eb, ecv⟩
+        · exact .inr col
+      refine ⟨fun h => ?_, fun o ho ho' => ?_⟩
+      · rw [e] at h
+        rcases chain_binds (by simp [chunkOutput, chunkOut_counter]) h with o | col
+        · exact res o
+        · exact .inr col
+      · simp only [out, Option.some.injEq] at ho
+        exact res (by rw [ho, ho', e])
 
 /-- **An opening whose root output is an image's opens that image**, or a collision is
 exhibited. -/
 theorem root_binds {t : Tree} {img : List UInt8} (f : t.Fits img.length (pieces 1023 img).length 0)
     (h : t.out (pieces 1023 img).length 0 = some (rootOutput img)) : t.OpensImage img ∨ Collision :=
-  (binds img.length t _ 0 (pieces 1023 img) f rfl).2 _ h rfl
+  (binds img.length t _ 0 (pieces 1023 img) f rfl (by simpa using pieces_shaped img 0)).2 _ h rfl
 
 /-! ## Pair openings -/
 
-/-- Two openings of one shape sharing the chaining value of every closed subtree; their chunks
-may differ. -/
+/-- Two openings of one shape sharing the chaining value of every closed subtree and of every
+chunk given from a block (from the same block, with as many bytes); their bytes may differ. -/
 def Pair : Tree → Tree → Prop
   | closed c, closed c' => c = c'
   | chunk _, chunk _ => True
   | join l r, join l' r' => Pair l l' ∧ Pair r r'
+  | part cv k b, part cv' k' b' => cv = cv' ∧ k = k' ∧ b.length = b'.length
   | _, _ => False
 
-/-- The chunks `cs` with the chunks of `t` put in where `t` has them. -/
+/-- The chunks `cs` with the bytes of `t` put in where `t` has them. -/
 def patch : Tree → List (List UInt8) → List (List UInt8)
   | closed _, cs => cs
   | chunk c, _ => [c]
   | join l r, cs => l.patch (cs.take (splitAt cs.length)) ++ r.patch (cs.drop (splitAt cs.length))
+  | part _ k b, cs => [(cs.headD []).take (64 * k) ++ b]
+
+theorem prefixBlocks_patch {c b : List UInt8} {k : Nat} (h : 64 * k ≤ c.length) :
+    prefixBlocks (c.take (64 * k) ++ b) k = prefixBlocks c k := by
+  unfold prefixBlocks
+  apply List.map_congr_left
+  intro i hi
+  have hi := List.mem_range.1 hi
+  rw [List.drop_append_of_le_length (by simp; omega), List.take_append_of_le_length (by simp; omega),
+    List.drop_take, List.take_take]
+  congr 1; omega
 
 /-- **The second of a pair opens the first's chunks with its own chunks put in.** -/
 theorem pair_opens : ∀ (t t' : Tree) (cs : List (List UInt8)) (a : Nat), t.Opens cs a → Pair t t' →
@@ -585,6 +665,20 @@ theorem pair_opens : ∀ (t t' : Tree) (cs : List (List UInt8)) (a : Nat), t.Ope
     refine ⟨⟨by rw [len]; exact two, ?_, ?_⟩, len⟩
     · rw [len]; simp only [patch]; rw [List.take_left' ll]; exact ol
     · rw [len]; simp only [patch]; rw [List.drop_left' ll]; exact or
+  | part cv k b, part cv' k' b', cs, a, h, p => by
+    obtain ⟨c, rfl, hk, hc, hb, hcv⟩ := h
+    obtain ⟨rfl, rfl, bl⟩ := p
+    refine ⟨⟨c.take (64 * k) ++ b', rfl, hk, ?_, ?_, ?_⟩, rfl⟩
+    · have : b.length = c.length - 64 * k := by rw [← hb]; simp
+      simp; omega
+    · rw [List.drop_append_of_le_length (by simp; omega)]; simp
+    · rw [prefixBlocks_patch (by omega)]; exact hcv
+  | closed _, part .., _, _, _, p => p.elim
+  | chunk _, part .., _, _, _, p => p.elim
+  | join _ _, part .., _, _, _, p => p.elim
+  | part .., closed _, _, _, _, p => p.elim
+  | part .., chunk _, _, _, _, p => p.elim
+  | part .., join _ _, _, _, _, p => p.elim
   | closed _, chunk _, _, _, _, p => p.elim
   | closed _, join _ _, _, _, _, p => p.elim
   | chunk _, closed _, _, _, _, p => p.elim
@@ -612,6 +706,18 @@ theorem patch_shaped (len : Nat) : ∀ (t : Tree) (n a : Nat) (cs : List (List U
     · rw [List.getElem?_append_left (by rw [il.2]; exact lo)] at hc; exact il.1 j c hc
     · rw [List.getElem?_append_right (by rw [il.2]; omega), il.2] at hc
       rw [ir.1 _ c hc, Nat.add_assoc, Nat.add_sub_cancel' (by omega)]
+  | part _ k b, n, a, cs, f, hn, sh => by
+    obtain ⟨n1, _, hc, hl⟩ := f
+    subst n1
+    match cs, hn, sh with
+    | [c], _, sh =>
+      have cl : c.length = chunkSize len a := by simpa using sh 0 c rfl
+      refine ⟨fun j c' hc' => ?_, by simp [patch]⟩
+      cases j with
+      | zero =>
+        simp only [patch, List.headD_cons, List.getElem?_cons_zero, Option.some.injEq] at hc'
+        subst hc'; simp; omega
+      | succ j => simp [patch] at hc'
 
 /-- Chunks of an image's shape put back together are its pieces. -/
 theorem pieces_of_shaped : ∀ (cs : List (List UInt8)) (len a : Nat), 0 < cs.length →
@@ -704,6 +810,7 @@ def chunkAt : Tree → Nat → Nat → Nat → Option (List UInt8)
   | join l r, n, a, j =>
     if j < a + splitAt n then l.chunkAt (splitAt n) a j else r.chunkAt (n - splitAt n) (a + splitAt n) j
   | closed _, _, _, _ => none
+  | part .., _, _, _ => none
 
 /-- Byte `p` of the image, when its chunk is open. -/
 def byteAt (t : Tree) (n a p : Nat) : Option UInt8 := (t.chunkAt n a (p / 1024)).bind (·[p % 1024]?)
@@ -712,6 +819,7 @@ def byteAt (t : Tree) (n a p : Nat) : Option UInt8 := (t.chunkAt n a (p / 1024))
 theorem Opens.chunkAt : ∀ {t : Tree} {cs : List (List UInt8)} {a j : Nat} {c : List UInt8},
     t.Opens cs a → t.chunkAt cs.length a j = some c → a ≤ j ∧ cs[j - a]? = some c
   | closed _, _, _, _, _, _, h => by simp [Tree.chunkAt] at h
+  | part .., _, _, _, _, _, h => by simp [Tree.chunkAt] at h
   | chunk c', cs, a, j, c, o, h => by
     simp only [Opens] at o; subst o
     simp only [Tree.chunkAt, Option.ite_none_right_eq_some, Option.some.injEq] at h
@@ -734,11 +842,12 @@ theorem Opens.chunkAt : ∀ {t : Tree} {cs : List (List UInt8)} {a j : Nat} {c :
       rw [List.getElem?_drop, show splitAt cs.length + (j - (a + splitAt cs.length)) = j - a by omega] at e
       exact ⟨by omega, e⟩
 
-/-- The rightmost chunk of an opening is open. -/
+/-- The rightmost chunk of an opening is open from its first block. -/
 def Spine : Tree → Prop
   | chunk _ => True
   | join _ r => r.Spine
   | closed _ => False
+  | part .. => False
 
 /-- The opening with every chunk open. -/
 def full (cs : List (List UInt8)) : Tree :=
@@ -828,6 +937,7 @@ theorem full_chunkAt : ∀ (n : Nat) (cs : List (List UInt8)) (a j : Nat), cs.le
 theorem Fits.chunkAt_length {len : Nat} : ∀ {t : Tree} {n a j : Nat} {c : List UInt8},
     t.Fits len n a → t.chunkAt n a j = some c → c.length = chunkSize len j
   | closed _, _, _, _, _, _, h => by simp [Tree.chunkAt] at h
+  | part .., _, _, _, _, _, h => by simp [Tree.chunkAt] at h
   | chunk c', _, a, j, c, f, h => by
     simp only [Tree.chunkAt, Option.ite_none_right_eq_some, Option.some.injEq] at h
     obtain ⟨rfl, rfl⟩ := h
@@ -851,8 +961,11 @@ theorem same_binds (len : Nat) : ∀ (t t' : Tree) (n a : Nat), t.Fits len n a �
     t.chain n a = t'.chain n a →
     (∀ j c c', t.chunkAt n a j = some c → t'.chunkAt n a j = some c' → c = c') ∨ Collision
   | closed _, _, _, _, _, _, _ => .inl fun _ _ _ h => by simp [Tree.chunkAt] at h
+  | part .., _, _, _, _, _, _ => .inl fun _ _ _ h => by simp [Tree.chunkAt] at h
   | chunk _, closed _, _, _, _, _, _ => .inl fun _ _ _ _ h => by simp [Tree.chunkAt] at h
   | join _ _, closed _, _, _, _, _, _ => .inl fun _ _ _ _ h => by simp [Tree.chunkAt] at h
+  | chunk _, part .., _, _, _, _, _ => .inl fun _ _ _ _ h => by simp [Tree.chunkAt] at h
+  | join _ _, part .., _, _, _, _, _ => .inl fun _ _ _ _ h => by simp [Tree.chunkAt] at h
   | chunk c, chunk c', n, a, _, _, h => by
     rcases chain_binds (by simp [chunkOutput, chunkOut_counter]) h with e | col
     · rcases chunkOutput_binds e with e | col
@@ -889,6 +1002,8 @@ theorem spine_binds (len len' : Nat) : ∀ (t t' : Tree) (n n' a a' : Nat), t.Fi
       Collision
   | closed _, _, _, _, _, _, _, _, s, _, _, _, _ => s.elim
   | _, closed _, _, _, _, _, _, _, _, s, _, _, _ => s.elim
+  | part .., _, _, _, _, _, _, _, s, _, _, _, _ => s.elim
+  | _, part .., _, _, _, _, _, _, _, s, _, _, _ => s.elim
   | chunk c, chunk c', n, n', a, a', f, f', _, _, ba, ba', h => by
     obtain ⟨n1, _⟩ := f
     obtain ⟨n1', _⟩ := f'
@@ -1052,6 +1167,87 @@ theorem full_byteAt (l : List UInt8) (p : Nat) (hp : p < l.length) :
   rw [full_chunkAt _ _ 0 _ rfl (by omega) (by unfold chunks at pl c; unfold chunkSize at c; split at pl <;> omega),
     Nat.sub_zero, pieces_byte l p hp]
 
+/-! ## The rightmost chunk, and grafting it from another opening -/
+
+/-- The chaining value of the rightmost chunk of an opening of `n` chunks from chunk `a`, as the
+opening gives it, when its rightmost node stands for one chunk. -/
+def lastCv : Tree → Nat → Nat → Option W8
+  | join _ r, n, a => r.lastCv (n - splitAt n) (a + splitAt n)
+  | t, n, a => if n = 1 then some (t.chain n a) else none
+
+/-- The value of the rightmost node of an opening of `n` chunks, when it is a closed subtree of
+one chunk. -/
+def lastClosed : Tree → Nat → Option W8
+  | join _ r, n => r.lastClosed (n - splitAt n)
+  | closed v, n => if n = 1 then some v else none
+  | _, _ => none
+
+/-- The opening with its rightmost node replaced by the chunk `c`, when that node is closed. -/
+def graft (c : List UInt8) : Tree → Tree
+  | join l r => join l (r.graft c)
+  | closed _ => chunk c
+  | t => t
+
+/-- An opening whose rightmost chunk is open gives that chunk's chaining value. -/
+theorem spine_lastCv (len : Nat) : ∀ (t : Tree) (n a : Nat), t.Spine → t.Fits len n a →
+    ∃ c, t.chunkAt n a (a + n - 1) = some c ∧ t.lastCv n a = some (chunkOutput c (a + n - 1)).chain
+  | chunk c, n, a, _, f => by
+    obtain ⟨rfl, _⟩ := f
+    exact ⟨c, by simp [Tree.chunkAt], by simp [lastCv, chain]⟩
+  | join l r, n, a, s, f => by
+    obtain ⟨two, _, fr⟩ := f
+    have klt := splitAt_lt two
+    obtain ⟨c, hc, hv⟩ := spine_lastCv len r _ _ s fr
+    rw [show a + splitAt n + (n - splitAt n) - 1 = a + n - 1 by omega] at hc hv
+    refine ⟨c, ?_, hv⟩
+    simp only [Tree.chunkAt, show ¬ a + n - 1 < a + splitAt n by omega, ↓reduceIte]
+    exact hc
+  | closed _, _, _, s, _ => s.elim
+  | part .., _, _, s, _ => s.elim
+
+theorem lastCv_of_lastClosed : ∀ (t : Tree) (n a : Nat) {v : W8}, t.lastClosed n = some v →
+    t.lastCv n a = some v
+  | join _ r, n, a, v, h => lastCv_of_lastClosed r _ _ h
+  | closed v', n, a, v, h => by
+    simp only [lastClosed] at h
+    split at h
+    · simp only [Option.some.injEq] at h; subst h
+      simp [lastCv, chain, *]
+    · cases h
+  | chunk _, _, _, _, h => by simp [lastClosed] at h
+  | part .., _, _, _, h => by simp [lastClosed] at h
+
+/-- **Grafting a chunk in place of a closed rightmost node.** When the rightmost node of an
+opening that fits is a closed subtree of one chunk with value `v`, and `c` is a chunk of that
+chunk's length whose chaining value is `v`, the opening with `c` in its place has the same
+chaining value and (over more than one chunk) the same output, still fits, has its rightmost chunk
+open, and holds `c` as its rightmost chunk. -/
+theorem graft_spec (len : Nat) (c : List UInt8) : ∀ (t : Tree) (n a : Nat) {v : W8}, t.Fits len n a →
+    t.lastClosed n = some v → c.length = chunkSize len (a + n - 1) →
+    (chunkOutput c (a + n - 1)).chain = v →
+    (t.graft c).chain n a = t.chain n a ∧ (2 ≤ n → (t.graft c).out n a = t.out n a) ∧
+      (t.graft c).Fits len n a ∧ (t.graft c).Spine ∧ (t.graft c).chunkAt n a (a + n - 1) = some c
+  | closed v', n, a, v, f, h, hl, hv => by
+    simp only [lastClosed] at h
+    split at h
+    · rename_i n1
+      subst n1
+      simp only [Option.some.injEq] at h; subst h
+      simp only [Nat.add_sub_cancel] at hl hv
+      exact ⟨by simp [graft, chain, hv], by omega, ⟨rfl, hl⟩, trivial, by simp [graft, Tree.chunkAt]⟩
+    · cases h
+  | join l r, n, a, v, f, h, hl, hv => by
+    obtain ⟨two, fl, fr⟩ := f
+    have klt := splitAt_lt two
+    have e : a + splitAt n + (n - splitAt n) - 1 = a + n - 1 := by omega
+    obtain ⟨ch, -, fi, sp, at_⟩ := graft_spec len c r _ (a + splitAt n) fr h (by rw [e]; exact hl)
+      (by rw [e]; exact hv)
+    rw [e] at at_
+    refine ⟨by simp only [graft, chain, ch], fun _ => by simp only [graft, out, ch], ⟨two, fl, fi⟩, sp, ?_⟩
+    simp only [graft, Tree.chunkAt, show ¬ a + n - 1 < a + splitAt n by omega, ↓reduceIte]
+    exact at_
+  | chunk _, _, _, _, _, h, _, _ => by simp [lastClosed] at h
+  | part .., _, _, _, _, h, _, _ => by simp [lastClosed] at h
 
 end Tree
 

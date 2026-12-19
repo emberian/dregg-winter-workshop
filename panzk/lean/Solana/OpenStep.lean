@@ -28,9 +28,13 @@ lattice words), they are `prevRecs` and `afterRecs`. A read side's removed recor
 record's root (`oldRec`), whose lattice hash the circuit takes from the record's lattice words.
 
 * `stepCircuit_step`: when the PREV table is `Carried.Good` (every record bound by an opening and
-  holding the lattice hash of its output), every satisfying trace is a `Root.Step`.
-* `stepCircuit_after`: on every satisfying trace the AFTER table is `Carried.Good`: each record is
-  the root record of its new side's opening, bound by it, with the lattice hash of its output.
+  holding the lattice hash of its output and its rightmost chunk's chaining value), every
+  satisfying trace is a `Root.Step`.
+* `stepCircuit_after`: on every satisfying trace whose PREV table is good, the AFTER table is
+  `Carried.Good`: each record is the root record of its new side's opening, with the lattice hash
+  of its output and its rightmost chunk's chaining value as its tail, bound by that opening or,
+  when the new side inherits its rightmost chunk (`BankOpen.Change.grafted`), by the opening that
+  takes that chunk from the old side's binding opening (`new_bound`, `Carried.good_graft`).
 
 So `Carried.Good (prevRecs w prev)` of slot `s + 1` is discharged by `stepCircuit_after` of slot
 `s` and a certificate that slot `s + 1`'s PREV region holds slot `s`'s AFTER region (or, with a
@@ -62,9 +66,10 @@ output its packed root inputs hold (`recOut`). -/
 def recRoot (w : Nat → BitVec 64) (r : Nat) : Root :=
   ⟨(List.range 32).map fun i => UInt8.ofNat (w (r + i)).toNat, (w (recLen r)).toNat, recOut w (recPack r)⟩
 
-/-- The record from `r` as a record of a carried table: its root record and its lattice words. -/
+/-- The record from `r` as a record of a carried table: its root record, its lattice words and its
+tail. -/
 def recAt (w : Nat → BitVec 64) (r : Nat) : Carried.Rec :=
-  ⟨recRoot w r, fun i => ⟨readLat w r i.val, PanZk.Solana.LatticePack.laneOf_lt _ _⟩⟩
+  ⟨recRoot w r, fun i => ⟨readLat w r i.val, PanZk.Solana.LatticePack.laneOf_lt _ _⟩, tailOf w (recTail r)⟩
 
 /-- The PREV table of `stepCircuit s prev`: its `prev` records from `changesBase`. -/
 def prevRecs (w : Nat → BitVec 64) (prev : Nat) : List Carried.Rec :=
@@ -224,6 +229,73 @@ theorem read_mem {s : List Change} {prev : Nat} {carry : List Nat} (hr : ∀ c �
   obtain ⟨k, ek, rfl⟩ := hk r n e
   exact List.mem_map.2 ⟨k, List.mem_range.2 (hr _ hc k ek), rfl⟩
 
+/-- A new side's length is an image length the circuit admits. -/
+theorem new_len {w : Nat → BitVec 64} {p : Placed} (ok : ChangeOk w p) {l : Nat} {t : Tree}
+    (ns : p.newSide w = some (l, t)) : 73 ≤ l ∧ l ≤ PanZk.Solana.BankStep.maxImage := by
+  cases g : p.change.grafted l with
+  | false => exact (ok.new l t ns g).len
+  | true => exact (ok.graft l t ns g).len
+
+/-- **A new side's record is bound.** By the side's own opening when its rightmost chunk is open;
+when it is inherited (`BankOpen.Change.grafted`), by the side's opening with the old side's
+rightmost chunk grafted in (`Carried.good_graft`), taken from the read record's binding opening
+(`g`) or from the opened old side's opening. The binding opening's rightmost chunk has the
+chaining value the side's opening gives for it.
+
+Who discharges the hypotheses: `hr`, `hp`, `ok`: the shape's check and `stepCircuit_sound`; `g` as
+for `stepCircuit_step`. -/
+theorem new_bound {s : List Change} {prev : Nat} {carry : List Nat} (hr : ∀ c ∈ s, ∀ k, c.read = some k → k < prev)
+    (w : Nat → BitVec 64) {p : Placed} (hp : p ∈ stepPlace s prev carry) (ok : ChangeOk w p)
+    (g : Carried.Good (prevRecs w prev)) {l : Nat} {t : Tree} (ns : p.newSide w = some (l, t)) {o : Output}
+    (ho : t.out (chunks l) 0 = some o) :
+    ∃ t', Bound ⟨keyWords w p, l, o⟩ t' ∧ ∀ v, t.lastCv (chunks l) 0 = some v → Carried.Tails t' l v := by
+  cases hg : p.change.grafted l with
+  | false =>
+    have side := ok.new l t ns hg
+    refine ⟨t, bound_of side (by simp [recOf, ho]), fun v hv multi => ?_⟩
+    obtain ⟨c, hc, hv'⟩ := Tree.spine_lastCv l t _ 0 side.spine side.fits
+    simp only [Nat.zero_add] at hc hv'
+    rw [hv'] at hv
+    exact ⟨c, hc, Option.some.inj hv⟩
+  | true =>
+    have G := ok.graft l t ns hg
+    obtain ⟨v, lc, hread, hopen⟩ := G.tail
+    obtain ⟨o', ho'⟩ := G.out
+    have lcv : t.lastCv (chunks l) 0 = some v := Tree.lastCv_of_lastClosed t _ 0 lc
+    have tails : ∀ t', Carried.Tails t' l v → ∀ v', t.lastCv (chunks l) 0 = some v' → Carried.Tails t' l v' := by
+      intro t' h v' hv'
+      rw [lcv] at hv'
+      rw [← Option.some.inj hv']
+      exact h
+    cases e : p.read with
+    | some x =>
+      obtain ⟨r, n⟩ := x
+      have rd := ok.read r n e
+      obtain ⟨⟨t₀, b₀, tl₀⟩, _⟩ := g _ (read_mem hr w hp e)
+      obtain ⟨l0, hl0, len0, b0⟩ := rd.len
+      have ll : l0 = l := Option.some.inj (hl0.symm.trans G.old)
+      subst ll
+      have rlen : (recAt w r).root.len = l0 := by
+        show (w (recLen r)).toNat = l0; rw [len0]; exact ofNat_toNat_len b0.2
+      have rtail : (recAt w r).tail = v := (hread r n e).symm
+      rw [rlen, rtail] at tl₀
+      have f := G.fits
+      rw [← rlen] at f lc ho tl₀
+      obtain ⟨t', bt, tt⟩ := Carried.good_graft b₀ tl₀ (by rw [rlen]; exact G.multi) (by rw [rlen]; exact G.keyLast)
+        f lc ho
+      rw [rlen] at bt tt
+      have key : (recAt w r).root.key = keyWords w p := recRoot_key w p r rd.key
+      rw [key] at bt
+      exact ⟨t', bt, tails t' tt⟩
+    | none =>
+      obtain ⟨t₀, os, c, hc, hv⟩ := hopen e
+      have side₀ := ok.old l t₀ os
+      obtain ⟨o₀, ho₀⟩ := side₀.out
+      have b₀ : Bound ⟨keyWords w p, l, o₀⟩ t₀ := bound_of side₀ (by simp [recOf, ho₀])
+      obtain ⟨t', bt, tt⟩ := Carried.good_graft (r := ⟨keyWords w p, l, o₀⟩) b₀ (fun _ => ⟨c, hc, hv⟩)
+        G.multi G.keyLast G.fits lc ho
+      exact ⟨t', bt, tails t' tt⟩
+
 /-- **One bank.** Every trace satisfying the emitted circuit of a well-formed shape whose read
 sides read PREV records, and whose PREV table is good, is a `Root.Step` from its parent state to
 its child state, for the block of its signature count, last blockhash and the root records it
@@ -285,9 +357,14 @@ theorem stepCircuit_step (s : List Change) (prev : Nat) {carry : List Nat} (hs :
         rw [sx] at e
         exact .inl ⟨t, bound_of ((ok p hp).old l t sx) e⟩
     · obtain ⟨p, hp, e⟩ := List.mem_filterMap.1 hx
-      obtain ⟨_, l, t, sx, _, _⟩ := recOf_key e
-      rw [sx] at e
-      exact .inl ⟨t, bound_of ((ok p hp).new l t sx) e⟩
+      obtain ⟨kx, l, t, sx, lx, ox⟩ := recOf_key e
+      obtain ⟨t', bt, -⟩ := new_bound hr w hp (ok p hp) g sx ox
+      refine .inl ⟨t', ?_⟩
+      cases x with
+      | mk key len out =>
+      simp only at kx lx
+      subst kx lx
+      exact bt
   · show ((innerOf w 0).drop 40).length = 32
     rw [List.length_drop, Step.innerOf_length]
   · funext i
@@ -309,28 +386,34 @@ theorem stepCircuit_step (s : List Change) (prev : Nat) {carry : List Nat} (hs :
     rw [← Step.inner_split _ (Step.innerOf_length w)]
 
 /-- **The AFTER table is good.** On every trace satisfying the emitted circuit of a well-formed
-shape, each record of its AFTER region holds the root record of its new side's opening (the
-change's address, the new length, the opening's output), bound by that opening, and the lattice
-hash of that output. This is what the next slot's read sides assume of its PREV table
-(`stepCircuit_step`'s `g`). -/
-theorem stepCircuit_after (s : List Change) (prev : Nat) {carry : List Nat} (hs : ∀ c ∈ s, c.WF) (pubIo : List (BitVec 64))
-    (w : Nat → BitVec 64) (h : (stepCircuit s prev carry).Sat pubIo w) : Carried.Good (afterRecs w s prev carry) := by
+shape whose read sides read PREV records, and whose PREV table is good, each record of its AFTER
+region holds the root record of its new side's opening (the change's address, the new length, the
+opening's output), bound by an opening whose rightmost chunk's chaining value is the record's
+tail (`new_bound`), and the lattice hash of that output. This is what the next slot's read sides
+assume of its PREV table (`stepCircuit_step`'s `g`).
+
+Who discharges the hypotheses: as for `stepCircuit_step`. -/
+theorem stepCircuit_after (s : List Change) (prev : Nat) {carry : List Nat} (hs : ∀ c ∈ s, c.WF)
+    (hr : ∀ c ∈ s, ∀ k, c.read = some k → k < prev) (pubIo : List (BitVec 64))
+    (w : Nat → BitVec 64) (h : (stepCircuit s prev carry).Sat pubIo w) (g : Carried.Good (prevRecs w prev)) :
+    Carried.Good (afterRecs w s prev carry) := by
   obtain ⟨ok, -, -, -⟩ := stepCircuit_sound s prev hs pubIo w h
   intro x hx
   obtain ⟨j, hj, rfl⟩ := List.mem_map.1 hx
   obtain ⟨p, hp, l, nb, pn, pa⟩ := place_arec s changesBase (afterBase prev carry) (bodyBase s prev carry) j
     (List.mem_range.1 hj)
-  have ns : p.newSide w = some (l, (p.side l nb).tree w) := by
-    show sideTree w p p.new = _
+  have ns : p.newSide w = some (l, (p.side true l nb).tree w) := by
+    show sideTree w p true p.new = _
     rw [pn]; rfl
-  obtain ⟨sb, len, o, ho, ro, lat⟩ := (ok p hp).after l _ ns
-  have side := (ok p hp).new l _ ns
-  rw [pa] at sb len ro lat
+  obtain ⟨sb, len, o, ho, ro, lat, tl⟩ := (ok p hp).after l _ ns
+  have hl := new_len (ok p hp) ns
+  rw [pa] at sb len ro lat tl
   have root : recRoot w (afterBase prev carry + recordWords * j) = ⟨keyWords w p, l, o⟩ := by
-    simp only [recRoot, keyWords, sb, len, ro, ofNat_toNat_len side.len.2]
-  have hrc : recOf w p (some (l, (p.side l nb).tree w)) = some ⟨keyWords w p, l, o⟩ := by
-    simp [recOf, ho]
-  refine ⟨⟨_, by rw [show (recAt w _).root = _ from root]; exact bound_of side hrc⟩, ?_⟩
+    simp only [recRoot, keyWords, sb, len, ro, ofNat_toNat_len hl.2]
+  obtain ⟨t', bt, tt⟩ := new_bound hr w hp (ok p hp) g ns ho
+  refine ⟨⟨t', by rw [show (recAt w _).root = _ from root]; exact bt, ?_⟩, ?_⟩
+  · rw [show (recAt w _).root = _ from root]
+    exact fun multi => tt _ (tl multi) multi
   funext i
   apply Fin.ext
   show readLat w _ i.val = (Root.L (recAt w (afterBase prev carry + recordWords * j)).root i).val
@@ -357,8 +440,13 @@ theorem recAt_congr (w : Nat → BitVec 64) (r r' : Nat) (h : ∀ i, i < recordW
     List.map_congr_left fun i hi => by rw [hk i (List.mem_range.1 hi)]
   have rl : ∀ i : Fin 1024, readLat w r i.val = readLat w r' i.val := fun i => by
     simp only [readLat]; rw [ht _ (by omega)]
+  have hq : ∀ i : Fin 8, w (recTail r + i.val / 2) = w (recTail r' + i.val / 2) := fun i => by
+    simpa [recTail, Nat.add_assoc] using h (302 + i.val / 2) (by unfold recordWords; omega)
+  have tq : tailOf w (recTail r) = tailOf w (recTail r') := by
+    unfold tailOf
+    simp only [hq]
   unfold recAt recRoot
-  simp only [rk, hl, ro, rl]
+  simp only [rk, hl, ro, rl, tq]
 
 /-- **The output table is good.** When the PREV table is good and `carry` names PREV records, on
 every satisfying trace the step's output table is good: each CARRY record is the PREV record it
@@ -366,14 +454,15 @@ copies (`BankOpen.stepCircuit_carry`), and the AFTER records are good (`stepCirc
 `Carried.Good` passes from a step's PREV table to its output table, which the seam makes the next
 step's PREV table.
 
-Who discharges the hypotheses: `hs`, `hc`, the shape's check by the key's emitter; `g` as for
-`stepCircuit_step`. -/
+Who discharges the hypotheses: `hs`, `hr`, `hc`, the shape's check by the key's emitter; `g` as
+for `stepCircuit_step`. -/
 theorem stepCircuit_out (s : List Change) (prev : Nat) {carry : List Nat} (hs : ∀ c ∈ s, c.WF)
+    (hr : ∀ c ∈ s, ∀ k, c.read = some k → k < prev)
     (hc : ∀ k ∈ carry, k < prev) (pubIo : List (BitVec 64)) (w : Nat → BitVec 64)
     (h : (stepCircuit s prev carry).Sat pubIo w) (g : Carried.Good (prevRecs w prev)) :
     Carried.Good (outRecs w s prev carry) := by
   have cp := stepCircuit_carry s prev pubIo w h
-  refine Carried.good_step g (stepCircuit_after s prev hs pubIo w h) fun x hx => ?_
+  refine Carried.good_step g (stepCircuit_after s prev hs hr pubIo w h g) fun x hx => ?_
   rcases List.mem_append.1 hx with hx | hx
   · left
     obtain ⟨j, hj, rfl⟩ := List.mem_map.1 hx
