@@ -1475,9 +1475,13 @@ mod tests {
     /// With a claim on the committed words (`verify_bound_with_words`, full fibers, the hiding
     /// opening's form), the compiled entry (`BinPcsC.verifyBoundWC`) decides as the Rust replay
     /// does: at plan-table shapes it takes the honest opening (a repeated index, and a claim with
-    /// no terms, included) and leaves the transcript where the replay leaves it, and it refuses,
-    /// with `BinPcsError::Refused`, a changed value, a changed weight, a changed index and an
-    /// index past the committed words, each of which the replay refuses too.
+    /// no terms, included) and leaves the transcript where the replay leaves it; and on each
+    /// changed statement or proof it gives the replay's verdict (the compiled entry alone, and
+    /// `verify_bound_with_words` with `BinPcsError::Refused` for a refusal): a changed value, a
+    /// changed weight, an index changed to another committed word, an index past the committed
+    /// words, a term dropped (with the value kept, and with the value of the terms left), the
+    /// sum-check's last message changed, the claim dropped from the statement of an opening that
+    /// carries it, and a claim added to the statement of an opening made without one.
     #[test]
     fn verify_bound_with_words_decides_as_the_rust_replay() {
         for (n, target, dest, k, seed) in [
@@ -1515,22 +1519,45 @@ mod tests {
                 if wc.terms.is_empty() {
                     continue;
                 }
-                let mut cases: Vec<(&str, WordClaim)> = Vec::new();
-                cases.push(("value", WordClaim { value: wc.value + BinExt::ONE, ..wc.clone() }));
+                let mut cases: Vec<(&str, Option<WordClaim>, BinPcsProof)> = Vec::new();
+                let with = |c: WordClaim| (Some(c), proof.clone());
+                let (c, p) = with(WordClaim { value: wc.value + BinExt::ONE, ..wc.clone() });
+                cases.push(("value", c, p));
                 let mut c = wc.clone();
                 c.terms[1].1 += BinExt::ONE;
-                cases.push(("weight", c));
+                let (c, p) = with(c);
+                cases.push(("weight", c, p));
                 let mut c = wc.clone();
                 c.terms[0].0 ^= 1;
-                cases.push(("index", c));
+                let (c, p) = with(c);
+                cases.push(("index", c, p));
                 let mut c = wc.clone();
                 c.terms[3].0 = 1 << params.word_vars;
-                cases.push(("index past the words", c));
-                for (what, c) in &cases {
-                    let rust = verify_bound_replay(&bound, &comm, &claims, Some(c), &proof, FiberWire::Full, &mut start.clone());
-                    assert!(rust.is_err(), "n = {n} {target:?}: the replay refuses a changed {what}");
-                    let got = crate::pcs::verify_bound_with_words(&bound, &comm, &claims, Some(c), &proof, FiberWire::Full, &mut start.clone());
-                    assert_eq!(got, Err(BinPcsError::Refused), "n = {n} {target:?}: a changed {what}");
+                let (c, p) = with(c);
+                cases.push(("index past the words", c, p));
+                let mut c = wc.clone();
+                c.terms.remove(4);
+                let (c, p) = with(c);
+                cases.push(("term dropped", c, p));
+                let mut c = wc.clone();
+                c.terms.remove(4);
+                c.value = value_of(&c.terms);
+                let (c, p) = with(c);
+                cases.push(("term dropped with the value of the rest", c, p));
+                let mut p = proof.clone();
+                p.sumcheck[params.word_vars - 1][0] += BinExt::ONE;
+                cases.push(("last sum-check message", Some(wc.clone()), p));
+                cases.push(("claim dropped from the statement", None, proof.clone()));
+                let (bare, _) = open_bound_with_coins(&bound, &state, &claims, None, &mut start.clone()).expect("honest opening");
+                cases.push(("claim added to the statement", Some(wc.clone()), bare));
+                for (what, c, p) in &cases {
+                    let rust = verify_bound_replay(&bound, &comm, &claims, c.as_ref(), p, FiberWire::Full, &mut start.clone());
+                    let sw = statement_words(&params, c.as_ref());
+                    let mut tl = start.clone();
+                    let refused = compiled_verify_bound(&sw, &claims, p, comm.root, &mut tl).failed();
+                    assert_eq!(refused, rust.is_err(), "n = {n} {target:?}: the compiled entry on a changed {what} ({rust:?})");
+                    let got = crate::pcs::verify_bound_with_words(&bound, &comm, &claims, c.as_ref(), p, FiberWire::Full, &mut start.clone());
+                    assert_eq!(got, if rust.is_err() { Err(BinPcsError::Refused) } else { Ok(()) }, "n = {n} {target:?}: a changed {what}");
                 }
             }
         }
