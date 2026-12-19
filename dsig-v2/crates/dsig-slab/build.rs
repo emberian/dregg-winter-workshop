@@ -25,6 +25,7 @@ fn main() {
             ("sw_wiring_weight", "uint64_t %(uint64_t,uint64_t,uint64_t,uint64_t)"),
             ("sw_wiring_target", "uint64_t %(uint64_t,uint64_t,uint64_t)"),
             ("sw_wiring_receive", "uint64_t %(uint64_t,uint64_t,uint64_t,uint64_t)"),
+            ("sw_words_ok", "uint8_t %(uint64_t)"),
         ],
         "slab_wiring",
     );
