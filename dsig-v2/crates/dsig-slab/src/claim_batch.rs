@@ -48,7 +48,7 @@
 //! `v_1 + d`).
 
 use dsig_binfield::ext::{fold_slice, mul_add_slice, pair_products_c02};
-use dsig_binfield::pcs::{lane_evals, lane_evals_strided};
+use dsig_binfield::pcs::{lane_evals, lane_evals_multi};
 use dsig_binfield::poly::StreamingEq;
 use dsig_binfield::wire::{Reader, Writer};
 use dsig_binfield::zk_masks::SparseQuery;
@@ -329,25 +329,47 @@ struct TermBanks {
     banks: Vec<[BinExt; 64]>,
 }
 
-/// The banks of the term at `point` (bit-in-word coordinates excluded) on `words`, `2^k` words a
-/// block: one pass over the term's support, and over the rest of its block when the support is
-/// smaller than a block (the block's other words enter the batch's message through `M`).
-fn term_banks(words: &[u64], point: &[BinExt], k: usize) -> TermBanks {
-    let (kt, base) = support(point);
-    if kt >= k {
-        let banks = lane_evals_strided(1 << (kt - k), 1 << k, |r| words[base + r], &point[k..kt]);
-        let hi = (kt > k).then(|| StreamingEq::new(&point[k..kt]));
-        TermBanks { h0: base >> k, blocks: 1 << (kt - k), hi, banks }
-    } else {
-        let h0 = base >> k;
-        let banks = (0..1usize << k)
-            .map(|b| {
-                let w = words[(h0 << k) + b];
-                core::array::from_fn(|u| BinExt::from_bit((w >> u) & 1 == 1))
-            })
-            .collect();
-        TermBanks { h0, blocks: 1, hi: None, banks }
+/// The banks of every term (points without their bit-in-word coordinates) on `words`, `2^k` words
+/// a block: terms on one support share one pass over it ([`lane_evals_multi`]: each group of rows
+/// is read and transposed once for all of them), and a term whose support is smaller than a block
+/// reads its block's words as bits (the block's other words enter the batch's message through `M`).
+fn term_banks(words: &[u64], points: &[&[BinExt]], k: usize) -> Vec<TermBanks> {
+    let mut by_support: Vec<((usize, usize), Vec<usize>)> = Vec::new();
+    for (i, p) in points.iter().enumerate() {
+        let key = support(p);
+        match by_support.iter_mut().find(|(s, _)| *s == key && key.0 >= k) {
+            Some((_, ids)) => ids.push(i),
+            None => by_support.push((key, vec![i])),
+        }
     }
+    let groups: Vec<Vec<(usize, TermBanks)>> = par::map_range(by_support.len(), 1, |g| {
+        let ((kt, base), ids) = &by_support[g];
+        let (kt, base) = (*kt, *base);
+        if kt >= k {
+            let eqs: Vec<StreamingEq> = ids.iter().map(|&i| StreamingEq::new(&points[i][k..kt])).collect();
+            let refs: Vec<&StreamingEq> = eqs.iter().collect();
+            let banks = lane_evals_multi(1 << (kt - k), 1 << k, |r| words[base + r], &refs);
+            ids.iter()
+                .zip(banks)
+                .zip(eqs)
+                .map(|((&i, banks), eq)| (i, TermBanks { h0: base >> k, blocks: 1 << (kt - k), hi: (kt > k).then_some(eq), banks }))
+                .collect()
+        } else {
+            let h0 = base >> k;
+            let banks = (0..1usize << k)
+                .map(|b| {
+                    let w = words[(h0 << k) + b];
+                    core::array::from_fn(|u| BinExt::from_bit((w >> u) & 1 == 1))
+                })
+                .collect();
+            vec![(ids[0], TermBanks { h0, blocks: 1, hi: None, banks })]
+        }
+    });
+    let mut out: Vec<Option<TermBanks>> = (0..points.len()).map(|_| None).collect();
+    for (i, tb) in groups.into_iter().flatten() {
+        out[i] = Some(tb);
+    }
+    out.into_iter().map(|tb| tb.expect("every term has its banks")).collect()
 }
 
 /// The message `[c0, c2]` of a round on the bilinear table `gm[x][y] = sum_h K(h, x) M(h, y)`
@@ -744,7 +766,8 @@ fn prove_claim_batch_core<'a, V: ClaimView + ?Sized>(
     // Each term's banks over blocks of `2^k` words, in one pass over its support; its lanes are
     // their combination by `eq(point[..k], .)`.
     let k = STAGE_VARS.min(nc - LANE_VARS);
-    let banks: Vec<TermBanks> = par::map_range(terms.len(), 1, |i| term_banks(words, &terms[i].point, k));
+    let points: Vec<&[BinExt]> = terms.iter().map(|t| t.point.as_slice()).collect();
+    let banks: Vec<TermBanks> = term_banks(words, &points, k);
     let lanes: Vec<[BinExt; 64]> = terms
         .iter()
         .zip(&banks)
