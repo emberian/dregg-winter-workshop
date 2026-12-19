@@ -91,6 +91,8 @@ impl Dense {
                 let bits: Vec<bool> = words.iter().flat_map(|&w| (0..64).map(move |u| (w >> u) & 1 == 1)).collect();
                 mle_eval(&to_field(&bits), &claim.point)
             }
+            // The one-address row table is not a column of the two-address argument.
+            ColumnId::Row => return false,
         };
         value == claim.value
     }
