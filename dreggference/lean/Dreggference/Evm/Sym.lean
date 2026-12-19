@@ -344,6 +344,30 @@ inductive Mem where
   | copy (h : Mem) (dst : Expr) (src : Src) (off len : Expr)
 end
 
+/-- What a frame's gas depends on in the state beyond its own words: the words `SymGas.Tree.meter`
+reads at the nodes whose price or whose gas left after them the frame's terms do not fix. Nothing
+in `Tree.run` reads them; `SymGas.Tree.GasMatch` says they are the run's. -/
+structure GasWords where
+  /-- The account the observation `i` reads was cold: an observing instruction's, `EXTCODECOPY`'s,
+  a call's code address. -/
+  cold : Nat → Bool := fun _ => false
+  /-- Call `i`'s code address holds a delegation designator (where the fork resolves them) whose
+  target was cold (`some true`) or warm (`some false`); `none`, no delegation. -/
+  dcold : Nat → Option Bool := fun _ => none
+  /-- Call `i`'s callee account is empty: a `CALL` of a nonzero value pays for a new account. -/
+  empty : Nat → Bool := fun _ => false
+  /-- Call `i` fails at its entry (the caller's balance below the value, or no depth left): the
+  child's grant comes back. -/
+  fail : Nat → Bool := fun _ => false
+  /-- The gas left of call `i`'s child. -/
+  cgas : Nat → Nat := fun _ => 0
+  /-- What call `i`'s child adds to its caller's refund counter. -/
+  cref : Nat → Int := fun _ => 0
+  /-- Which of the recipient's keys are warm after call `i`. -/
+  warm : Nat → U256 → Bool := fun _ _ => false
+  /-- The recipient's storage after call `i`. -/
+  cur : Nat → U256 → U256 := fun _ _ => 0
+
 /-- What an expression is read against. -/
 structure Env where
   ctx : CallContext
@@ -357,6 +381,8 @@ structure Env where
   mem : Nat → Nat → UInt8 := fun _ _ => 0
   /-- The memory size in bytes of snapshot `b` (`Size.entry`). -/
   msize : Nat → Nat := fun _ => 0
+  /-- The frame's gas words (`SymGas.Tree.meter`). -/
+  gas : GasWords := {}
 
 /-- The byte at `i` of a copy's source; `m` is the memory copied into, before the copy. -/
 def Src.byte (env : Env) (m : Nat → UInt8) : Src → Nat → UInt8
