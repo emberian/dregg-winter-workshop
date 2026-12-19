@@ -40,7 +40,7 @@ element is cached across evaluations (a handle is valid for one).
 ## The encoded key
 
 Lists are a count and the offset of their first record; records have fixed
-sizes. Header (words `0 .. 43`):
+sizes. Header (words `0 .. 44`):
 
 | word | field |
 |---|---|
@@ -55,6 +55,7 @@ sizes. Header (words `0 .. 43`):
 | 16 .. 23 | FFT: `tuple`, `finalVars`, `logInvRate`, `batchVars`, `cwSeg`, `coeffsSeg`, `coeffsSub` |
 | 23 .. 38 | transcript: `keccakSeg`, `tCalls`, pad runs (4), const runs (3: `base`, words), table is some, table `seg`, `base`, entries (4: `wordOffset`, `wordLen`, occurrences of 3), spans (8: `offset`, `seg`, `base`, `stride`, `count`, `streamStride`, `slots`, `elems`), restarts (1) |
 | 38 .. 43 | squeeze: `keccakSeg`, call runs (5: `pStart`, `pStride`, `count`, `used`, `offset`), spans (7: `offset`, `stride`, `seg`, `base`, `strideWords`, `count`, `elemWords`) |
+| 43 | `priors`: the prior claims of the key's unified argument, whose scales come first |
 
 A word row is 18 words: `start`, `count`, three sides of 3 (terms of 5:
 `word`, `op`, lane), `cross` is some, then `seg`, `word`, `wordVars`,
@@ -830,7 +831,7 @@ decreasing_by exact sub_succ_lt h
   (all (rd H 3) fun m => wRegOk H (rd H 4 + 6 * m)) && (all (rd H 5) fun m => eRegOk H (rd H 6 + 10 * m)) &&
   linkOk H && trOk H && rd H 19 < 64 && lt28 (rd H 17) && lt28 (rd H 18) && maxOuter H < 32 &&
   linkR H < 32 && linkL H < 32 && linkP H < 32 && lt28 (rd H 7) && lt28 (rd H 9) && lt28 (rd H 11) &&
-  lt28 (maxSlot H) && maxLane H < 32
+  lt28 (maxSlot H) && maxLane H < 32 && rd H 43 < 256
 
 /-! ## The envelope the line degree is proved in -/
 
@@ -860,7 +861,7 @@ decreasing_by exact sub_succ_lt h
     more than 31 variables, 4 link dimensions above 43 in all, 5 a ladder outside 16 to 18 or
     a transcript wider than it, 6 a squeeze wider than 16, 7 an FFT other than 10 final and 13
     folded variables, 8 a word region's segments, 9 an extension region's segment, 10 the
-    FFT's segments. `PanZk.Zkvm.KeyWeightCFits.fits_sound` makes zero `Key.Fits`. -/
+    FFT's segments, 11 more than 8 prior claims. `PanZk.Zkvm.KeyWeightCFits.fits_sound` makes zero `Key.Fits`. -/
 @[never_extract] def refusal (H : Type) [Ops H] (zw : UInt64) : UInt64 :=
   if !(rd H 0 == 27 || rd H 0 == 28) then 1
   else if rd H 3 + rd H 5 > 128 then 2
@@ -872,6 +873,7 @@ decreasing_by exact sub_succ_lt h
   else if !(all (rd H 3) fun m => wSegOk H (rd H 4 + 6 * m)) then 8
   else if !(all (rd H 5) fun m => eSegOk H (rd H 6 + 10 * m)) then 9
   else if !fftSegOk H then 10
+  else if rd H 43 > 8 then 11
   else 0
 
 /-! ## One key -/
@@ -886,17 +888,18 @@ decreasing_by exact sub_succ_lt h
   let gb : H := Ops.coord (oGb H)
   let mo := maxOuter H
   let jn := min 6 mo
+  let P := rd H 43
   let words := sum nw fun m =>
     let g := rd H 4 + 6 * m
     let rv := wRowVars H g
-    Ops.mono alpha 8 (4 + m) ⊠
+    Ops.mono alpha 8 (P + m) ⊠
       wordConst g 0 jn 6 (min rv (sub0 mo 6)) (6 + rv) (min (rd H (g + 1)) (sub0 mo (6 + rv))) gw
   let exts := sum ne fun m =>
     let g := rd H 6 + 10 * m
     let rv := eRowVars H g
-    Ops.mono alpha 8 (4 + nw + m) ⊠
+    Ops.mono alpha 8 (P + nw + m) ⊠
       extConst g 0 (min rv mo) rv (min (rd H (g + 1)) (sub0 mo rv)) gb
-  words ⊞ exts ⊞ Ops.mono alpha 8 (nw + ne + 7) ⊠ trTarget (nq + 8) zw (Ops.coord (oBt H + 3))
+  words ⊞ exts ⊞ Ops.mono alpha 8 (nw + ne + P + 3) ⊠ trTarget (nq + 8) zw (Ops.coord (oBt H + 3))
 
 /-- `KeyWeight.Key.weight` at `Key.point` of the query coordinates `0 .. nq`
     and the ladders after them, the transcript ladder `zw` long. -/
@@ -910,6 +913,7 @@ decreasing_by exact sub_succ_lt h
   let jn := min 6 mo
   let hb := oRho H
   let hn := rd H 0
+  let P := rd H 43
   let words := sum nw fun m =>
     let g := rd H 4 + 6 * m
     let rv := wRowVars H g
@@ -918,7 +922,7 @@ decreasing_by exact sub_succ_lt h
     let lb := 6 + rv
     let ln := min (rd H (g + 1)) (sub0 mo (6 + rv))
     let sv := 6 + rd H (g + 2) + rd H (g + 1)
-    Ops.mono alpha 8 (4 + m) ⊠
+    Ops.mono alpha 8 (P + m) ⊠
       (segSel (rd H g) hb hn ⊠ wordWeight g 0 jn ib iN lb ln hb (min sv hn) gw ⊞
         wordCross g 0 jn ib iN lb ln hb hn gw)
   let tbb := oTb H
@@ -929,7 +933,7 @@ decreasing_by exact sub_succ_lt h
     let rv := eRowVars H g
     let lv := rd H (g + 1)
     let sv := rd H (g + 2)
-    Ops.mono alpha 8 (4 + nw + m) ⊠ segSel (rd H g) hb hn ⊠
+    Ops.mono alpha 8 (P + nw + m) ⊠ segSel (rd H g) hb hn ⊠
       extWeight g 0 (min rv mo) rv (min lv (sub0 mo rv)) tbb (min 9 (nTb H)) tsb (min sv (nTs H))
         tlb (min lv (nTl H)) hb (min (9 + sv + lv) hn) gb
   let N := nw + ne
@@ -943,13 +947,13 @@ decreasing_by exact sub_succ_lt h
   let bt := oBt H
   let hib := hb + 6
   let hin := sub0 hn 6
-  let links := Ops.mono alpha 8 (N + 4) ⊠
+  let links := Ops.mono alpha 8 (N + P) ⊠
     (eqPair b 6 6 hb (min 6 hn) (min 6 hn) ⊠ linkWeight rb rn lb ln pb pn (Ops.coord bt) hib hin ⊞
       Ops.coord (bt + 1) ⊠ tildeGf 0 hb hn ⊠ dynWeight rb rn hib hin)
   let fft := fftWeight (oR0 H) (dFinal H) (oBatch H) (batchVars H) (oCoeffs H) (finalVars H) hb hn
-    (Ops.mono alpha 8 (N + 5)) (Ops.mono alpha 8 (N + 6))
-  let tr := Ops.mono alpha 8 (N + 7) ⊠ trWeight (nq + 8) zw (Ops.coord (bt + 3)) hb hn
-  let sq := Ops.mono alpha 8 (N + 8) ⊠ sqWeight (nq + 8 + zw) hb hn
+    (Ops.mono alpha 8 (N + P + 1)) (Ops.mono alpha 8 (N + P + 2))
+  let tr := Ops.mono alpha 8 (N + P + 3) ⊠ trWeight (nq + 8) zw (Ops.coord (bt + 3)) hb hn
+  let sq := Ops.mono alpha 8 (N + P + 4) ⊠ sqWeight (nq + 8 + zw) hb hn
   words ⊞ exts ⊞ links ⊞ fft ⊞ tr ⊞ sq
 
 end ops

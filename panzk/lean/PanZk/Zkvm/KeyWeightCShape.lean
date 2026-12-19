@@ -38,6 +38,7 @@ structure KeySmall (w : UInt64 → UInt64) : Prop where
   lists : (w 7).toNat < 2 ^ 28 ∧ (w 9).toNat < 2 ^ 28 ∧ (w 11).toNat < 2 ^ 28
   slot : (decKey w).maxSlot < 2 ^ 28
   lane : (decKey w).maxLane < 32
+  priors : (w 43).toNat < 2 ^ 8
 
 section shapes
 

@@ -3,7 +3,7 @@
 //! its receipts.
 use crate::unified::UnifiedStepSpec;
 use dsig_binfield::BinDigest;
-use dsig_slab::{KeccakCo, Layout, SelfShoutCo, SlabOpening};
+use dsig_slab::{KeccakCo, Layout, PointerLinkCo, SlabOpening};
 
 /// Fixed wiring for one schedule. Supply the pins from the enclosing
 /// transcript, never from an untrusted assignment.
@@ -11,7 +11,7 @@ pub struct Key {
     pub(in crate::transition) layout: Layout,
     pub(in crate::transition) spec: UnifiedStepSpec,
     pub(in crate::transition) keccak: Vec<KeccakCo>,
-    pub(in crate::transition) lookup: SelfShoutCo,
+    pub(in crate::transition) lookup: PointerLinkCo,
     pub(in crate::transition) pcs: dsig_binfield::BinPcsParams,
 }
 
@@ -39,7 +39,7 @@ use dsig_binfield::{
 };
 use dsig_field::rng::XofRng;
 use dsig_slab::claim_batch::ClaimBatchProof;
-use dsig_slab::{Deferred, SelfShoutProof, SlabProver, SlabVerifier, keccak::GkrProof};
+use dsig_slab::{Deferred, PointerLinkProof, SlabProver, SlabVerifier, keccak::GkrProof};
 
 const BAD: &str = "invalid verifier proof packet";
 /// The last part of a held packet: its root and claim batch.
@@ -94,7 +94,7 @@ pub(in crate::transition) struct Replayed {
 /// The packet parts before the opening.
 struct Parts<'p> {
     keccak: Vec<&'p [u8]>,
-    queries: SelfShoutProof,
+    queries: PointerLinkProof,
     unified: UnifiedStepProof,
     last: &'p [u8],
 }
@@ -296,7 +296,7 @@ impl Key {
         let keccak = (0..self.keccak.len())
             .map(|_| part(&mut r).ok_or(BAD))
             .collect::<Result<Vec<_>, _>>()?;
-        let queries = SelfShoutProof::from_bytes(part(&mut r).ok_or(BAD)?).ok_or(BAD)?;
+        let queries = PointerLinkProof::from_bytes(part(&mut r).ok_or(BAD)?).ok_or(BAD)?;
         let unified = UnifiedStepProof::from_bytes(part(&mut r).ok_or(BAD)?).ok_or(BAD)?;
         let last = part(&mut r).ok_or(BAD)?;
         r.finish().ok_or(BAD)?;

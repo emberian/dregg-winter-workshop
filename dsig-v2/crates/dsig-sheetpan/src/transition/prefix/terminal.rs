@@ -26,7 +26,7 @@ use dsig_binfield::BinZkProfile;
 use dsig_compress::{
     SecurityTier, SlabOuterLabParams, SlabOuterLabProof, SlabOuterLabProver, SlabOuterLabVerifier,
 };
-use dsig_slab::SelfShoutProof;
+use dsig_slab::PointerLinkProof;
 use dsig_slab::hidden::{Coprocessor, FieldPayload, HiddenProof};
 use dsig_slab::zk::{ZkSlabError, ZkSlabProver, ZkSlabVerifier, ZkUniformOpening};
 
@@ -185,7 +185,7 @@ pub(super) fn verify_sealed(key: &Key, values: &[u64], packet: &[u8]) -> Result<
         .iter()
         .map(|_| HiddenProof::read_with(&mut r, GkrProof::from_bytes).ok_or(BAD))
         .collect::<Result<Vec<_>, _>>()?;
-    let lookup = HiddenProof::read_with(&mut r, SelfShoutProof::from_bytes).ok_or(BAD)?;
+    let lookup = HiddenProof::read_with(&mut r, PointerLinkProof::from_bytes).ok_or(BAD)?;
     let reduction = HiddenProof::read_with(&mut r, FieldPayload::from_bytes).ok_or(BAD)?;
     let len = r.count().ok_or(BAD)?;
     let opening = ZkUniformOpening::from_bytes(r.part(len).ok_or(BAD)?).ok_or(BAD)?;
@@ -221,7 +221,7 @@ pub(super) fn verify(key: &Key, values: &[u64], packet: &[u8]) -> Result<(), Str
     }
     r.finish().ok_or(BAD)?;
     let n = key.keccak.len();
-    let lookup = SelfShoutProof::from_bytes(parts[n]).ok_or(BAD)?;
+    let lookup = PointerLinkProof::from_bytes(parts[n]).ok_or(BAD)?;
     let u = UnifiedStepProof::from_bytes(parts[n + 1]).ok_or(BAD)?;
     let opening = SlabOuterLabProof::from_bytes(&params, parts[n + 2]).ok_or(BAD)?;
     let mut t = transcript(key);

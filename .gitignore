@@ -371,6 +371,8 @@ dreggference/web/public/*.wasm
 /dsig-v2/crates/dsig-sheetpan/descriptors/blocks.spg
 /dsig-v2/crates/dsig-sheetpan/descriptors/bs.spg
 /dsig-v2/crates/dsig-sheetpan/descriptors/carry.spg
+/dsig-v2/crates/dsig-sheetpan/descriptors/claims_head.spg
+/dsig-v2/crates/dsig-sheetpan/descriptors/claims_tail.spg
 /dsig-v2/crates/dsig-sheetpan/tests/descriptors/leaf_buyer_leg.wiring.run
 /dsig-v2/crates/dsig-sheetpan/tests/descriptors/leaf_buyer_leg.wiring.spg
 /dsig-v2/crates/dsig-sheetpan/descriptors/chain2.spg
@@ -813,6 +815,12 @@ dreggference/web/public/*.wasm
 /panzk/crates/panzk-passkey/vectors/assertions.json
 /panzk/docs/panzk_passkey.wasm
 /dsig-v2/crates/dsig-sheetpan/descriptors/cycle_gate.wprg
+/dsig-v2/crates/dsig-sheetpan/descriptors/tuple_link_13_7.spg
+/dsig-v2/crates/dsig-sheetpan/descriptors/tuple_link_13_7.sps
+/dsig-v2/crates/dsig-sheetpan/descriptors/tuple_link_14_8.spg
+/dsig-v2/crates/dsig-sheetpan/descriptors/tuple_link_14_8.sps
+/dsig-v2/crates/dsig-sheetpan/descriptors/canopy_link.spg
+/dsig-v2/crates/dsig-sheetpan/descriptors/canopy_link.sps
 /dsig-v2/crates/dsig-sheetpan/descriptors/quad_join_gate.wprg
 /dsig-v2/crates/dsig-sheetpan/descriptors/quad_shared_gate.wprg
 /dsig-v2/crates/dsig-sheetpan/descriptors/quad_step_gate.wprg
@@ -904,6 +912,8 @@ dreggference/web/public/*.wasm
 /dsig-v2/crates/dsig-sheetpan/descriptors/blocks.spg
 /dsig-v2/crates/dsig-sheetpan/descriptors/bs.spg
 /dsig-v2/crates/dsig-sheetpan/descriptors/carry.spg
+/dsig-v2/crates/dsig-sheetpan/descriptors/claims_head.spg
+/dsig-v2/crates/dsig-sheetpan/descriptors/claims_tail.spg
 /dsig-v2/crates/dsig-sheetpan/tests/descriptors/leaf_buyer_leg.wiring.run
 /dsig-v2/crates/dsig-sheetpan/tests/descriptors/leaf_buyer_leg.wiring.spg
 /dsig-v2/crates/dsig-sheetpan/descriptors/chain2.spg

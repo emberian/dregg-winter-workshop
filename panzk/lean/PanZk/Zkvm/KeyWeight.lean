@@ -4,9 +4,9 @@ import Dsig.Sheetpan.Shift
 /-! # The weight and correction of one recursion key at a lifted point
 
 The public linear query of one cycle key (`UnifiedStepCo::linear_query` in
-`dsig-sheetpan/src/unified.rs`, with empty pins, no prior claims, four
-skipped scales, no supplied link value, no finals and zero FFT answers) with
-the alpha scales, the transcript's `zeta` and the squeeze's `zeta` replaced
+`dsig-sheetpan/src/unified.rs`, with empty pins, the prior claims' scales
+skipped (`Key.priors` of them), no supplied link value, no finals and zero
+FFT answers) with the alpha scales, the transcript's `zeta` and the squeeze's `zeta` replaced
 by independent power ladders. The result is the pair `(correction, weight)`;
 `Maps::at` (`transition/prefix/cycle.rs`) blends `weight + b · correction`
 over the keys. `Dsig.Sheetpan.KeyWeightC` is the scalar code `Maps::at`
@@ -330,7 +330,9 @@ structure Squeeze where
 /-- What the key weight reads of a registered key (`Key` of `cycle.rs`: the
     layout and the `UnifiedStepSpec`), with the lookup and ring Frobenius
     schedules absent and the FFT, transcript and squeeze present, as the
-    lifted call requires. -/
+    lifted call requires. `priors` is how many prior claims the key's
+    unified argument takes (`UnifiedStepCo::prior_claims`): their scales
+    come first, so a region's scale index starts there. -/
 structure Key where
   layout : Layout
   words : List WordRegion
@@ -342,6 +344,7 @@ structure Key where
   fft : Fft
   transcript : Transcript
   squeeze : Squeeze
+  priors : Nat
   deriving Repr, Inhabited
 
 /-! ## Shapes -/
@@ -713,11 +716,12 @@ def Key.correction (k : Key) (p : Point R) : R :=
   let rJ := p.outer.take 6
   let nw := k.words.length
   let N := k.regions
+  let P := k.priors
   let words := sumMap k.words.zipIdx fun (r, m) =>
-    scale p.alpha (4 + m) * wordConst r.region rJ (r.rI p.outer) (r.rLane p.outer) p.gammaW
+    scale p.alpha (P + m) * wordConst r.region rJ (r.rI p.outer) (r.rLane p.outer) p.gammaW
   let exts := sumMap k.exts.zipIdx fun (r, m) =>
-    scale p.alpha (4 + nw + m) * extConst c r (r.rI p.outer) (r.rLane p.outer) p.gammaBe
-  words + exts + scale p.alpha (N + 7) * trTarget c k.transcript p.zeta p.eta
+    scale p.alpha (P + nw + m) * extConst c r (r.rI p.outer) (r.rLane p.outer) p.gammaBe
+  words + exts + scale p.alpha (N + P + 3) * trTarget c k.transcript p.zeta p.eta
 
 /-- The weight `w_k` of `linear_query` at `rho`. -/
 def Key.weight (k : Key) (p : Point R) : R :=
@@ -726,23 +730,24 @@ def Key.weight (k : Key) (p : Point R) : R :=
   let rho := p.rho
   let nw := k.words.length
   let N := k.regions
+  let P := k.priors
   let words := sumMap k.words.zipIdx fun (r, m) =>
     let rI := r.rI p.outer
     let rLane := r.rLane p.outer
-    scale p.alpha (4 + m) *
+    scale p.alpha (P + m) *
       (segSel L r.region.seg rho * wordWeight r.region rJ rI rLane (rho.take r.segVars) p.gammaW +
         wordCross L r.region rJ rI rLane rho p.gammaW)
   let exts := sumMap k.exts.zipIdx fun (r, m) =>
-    scale p.alpha (4 + nw + m) * segSel L r.seg rho *
+    scale p.alpha (P + nw + m) * segSel L r.seg rho *
       extWeight c r (r.rI p.outer) (r.rLane p.outer) (p.tailBit.take 9)
         (p.tailSlot.take r.slotVars) (p.tailLane.take r.laneVars) (rho.take r.segVars) p.gammaBe
   let rhoHi := rho.drop 6
-  let links := scale p.alpha (N + 4) *
+  let links := scale p.alpha (N + P) *
     (eqPair p.tauB (rho.take 6) * linkWeight k p.tauR p.tauL p.tauP p.betaT rhoHi +
       p.betaF * tildeGf c 0 rho * dynWeight k p.tauR rhoHi)
-  let fft := fftWeight c L k.fft p.r0 p.rBatch p.rCoeffs rho (scale p.alpha (N + 5)) (scale p.alpha (N + 6))
-  let tr := scale p.alpha (N + 7) * trWeight c L k.transcript p.zeta p.eta rho
-  let sq := scale p.alpha (N + 8) * sqWeight c L k.squeeze p.squeeze rho
+  let fft := fftWeight c L k.fft p.r0 p.rBatch p.rCoeffs rho (scale p.alpha (N + P + 1)) (scale p.alpha (N + P + 2))
+  let tr := scale p.alpha (N + P + 3) * trWeight c L k.transcript p.zeta p.eta rho
+  let sq := scale p.alpha (N + P + 4) * sqWeight c L k.squeeze p.squeeze rho
   words + exts + links + fft + tr + sq
 
 end eval

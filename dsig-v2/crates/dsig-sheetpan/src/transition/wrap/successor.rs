@@ -22,7 +22,8 @@ use crate::fft_gkr::{Radix4FftGkrSpec, eval_additive_fft_layers};
 use crate::structured::{LinkRangeRule, StructWordLin as L, StructWordRegion, StructWordTerm as T};
 use dsig_binfield::{BinExt as E, BinPcsParams, pcs::forest::ForestProof};
 use dsig_slab::{
-    Claim, KeccakCo, Layout, SelfShoutCo, ShoutDigitBase, SlabOpening, keccak::Variant,
+    Claim, KeccakCo, Layout, SlabOpening, keccak::Variant,
+    pointer_link::{LinkHost, LinkPort, LinkTarget, PointerLinkCo, TargetPart},
     word_ops::ShiftOp,
 };
 
@@ -103,6 +104,13 @@ macro_rules! names {
 pub(in crate::transition) const SLOTS: [Names; 4] =
     [names!(""), names!("1"), names!("2"), names!("3")];
 
+/// The pointer segment of the codeword lookup: one pointer word per read.
+pub(in crate::transition) const PTRS: &str = "ptrs";
+
+/// The word of a reads row that enables its port, pinned to one. Words
+/// 0..5 hold the value, 5 the address and 6 the draw it is cut from.
+const EN_WORD: usize = 7;
+
 /// The final coefficients of every slot, one 1,024-slot block each, in a
 /// layout whose keys verify two children. The transform to the shared
 /// arena reads them here.
@@ -118,6 +126,7 @@ pub(in crate::transition) fn segments(d: usize, tree: usize) -> Vec<(&'static st
         ("mle", 22),
         ("tuples", d + 9),
         ("reads", 16),
+        (PTRS, 13),
     ];
     segments.extend(super::authenticated::SEGMENTS);
     segments
@@ -579,27 +588,37 @@ pub(in crate::transition) fn finish(
         spec.word_regions.push(tails);
     }
     spec.fft_gkr = Some(fft);
-    let mut arena = vec![0u64; (5 * slots) << d];
-    for (r, block) in read.iter().zip(arena.chunks_exact_mut(5 << d)) {
-        for (tuple, v) in block.chunks_exact_mut(5).zip(&r.code) {
-            tuple.copy_from_slice(&limbs(v));
+    let tuples = layout.word_range(fft.cw_seg).start;
+    for (i, r) in read.iter().enumerate() {
+        for (j, v) in r.code.iter().enumerate() {
+            let at = tuples + 8 * ((i << d) | j);
+            words[at..at + 5].copy_from_slice(&limbs(v));
         }
     }
-    lookup.fill_tuple_arena(&layout, &arena, &mut words);
-    let first: [u64; 5] = arena[..5].try_into().unwrap();
-    let mut queries = vec![(0, first); 128 * slots];
-    for (i, r) in read.iter().enumerate() {
-        queries[128 * i..128 * i + r.queries.len()].copy_from_slice(&r.queries);
+    // Every row is a port: the reads of each opening, then rows of entry
+    // zero, each enabled.
+    let reads = layout.id("reads").ok_or("missing reads segment")?;
+    let base = layout.word_range(reads).start;
+    let first: [u64; 5] = words[tuples..tuples + 5].try_into().unwrap();
+    for row in 0..128 * slots {
+        let at = base + 8 * row;
+        words[at..at + 5].copy_from_slice(&first);
+        words[at + 5] = 0;
+        words[at + 6] = 0;
+        words[at + EN_WORD] = 1;
     }
-    lookup.fill_tuple_queries(&layout, &queries, &mut words);
-    // The lookup assigns its whole reads segment. Word six of a row is
-    // not its own: it holds the draw the row's address is cut from.
-    let base = layout.word_range(lookup.query_seg).start;
     for (i, r) in read.iter().enumerate() {
-        for (q, &raw) in r.raw.iter().enumerate() {
-            words[base + 8 * (128 * i + q) + 6] = raw;
+        for (q, (&(addr, vals), &raw)) in r.queries.iter().zip(&r.raw).enumerate() {
+            let at = base + 8 * (128 * i + q);
+            words[at..at + 5].copy_from_slice(&vals);
+            words[at + 5] = addr as u64;
+            words[at + 6] = raw;
         }
     }
+    let mut enable = StructWordRegion::new(reads, layout.segment(reads).vars - 9, 3);
+    enable.push_xor(0, 128 * slots, L::same(EN_WORD as u32).with_const(1));
+    spec.word_regions.push(enable);
+    lookup.fill_pointers(&layout, &mut words);
     // A key without an opening is completed by its caller, who validates.
     if !read.is_empty() {
         spec.validate(&layout).map_err(why)?;
@@ -612,20 +631,22 @@ pub(in crate::transition) fn finish(
 
 /// The transform from the final coefficients to the codeword, and the
 /// lookup reading it. The FFT and lookup share exactly one copy of each
-/// codeword. Columns 0..5 carry the value, 5 the Base2 address and 6 the
-/// draw. Without the shared coefficient segment there is one codeword,
+/// codeword: entry `j` of `tuples` is eight words, the value in 0..5. A
+/// read is a port of its `reads` row: value 0..5, address 5, enable 7.
+/// Without the shared coefficient segment there is one codeword,
 /// transformed from the slots of `data`. With it there are two, one per
 /// child slot, under one block coordinate.
-fn codeword(layout: &Layout, p: &BinPcsParams) -> Result<(Radix4FftGkrSpec, SelfShoutCo), String> {
+fn codeword(layout: &Layout, p: &BinPcsParams) -> Result<(Radix4FftGkrSpec, PointerLinkCo), String> {
     let d = p.final_vars + p.log_inv_rate;
     let shared = layout.id(COEFFS);
     let batch = usize::from(shared.is_some());
+    let tuples = layout.id("tuples").ok_or("missing codeword segment")?;
     let fft = Radix4FftGkrSpec {
         d0: p.word_vars + p.log_inv_rate,
         total_folds: p.total_folds(),
         final_vars: 10,
         log_inv_rate: d - 10,
-        cw_seg: layout.id("tuples").ok_or("missing codeword segment")?,
+        cw_seg: tuples,
         order: crate::fft_gkr::CodewordOrder::Tuple,
         coeffs_seg: match shared {
             Some(seg) => seg,
@@ -634,24 +655,25 @@ fn codeword(layout: &Layout, p: &BinPcsParams) -> Result<(Radix4FftGkrSpec, Self
         coeffs_sub: 0,
         batch_vars: batch,
     };
-    let lookup = SelfShoutCo::new_tuple(
-        layout,
-        "tuples",
-        "reads",
-        d + batch,
-        7 + batch,
-        6,
-        5,
-        ShoutDigitBase::Base2,
-    )
-    .map_err(why)?;
+    let target = LinkTarget {
+        parts: vec![TargetPart { seg: tuples, entry_vars: d + batch, slot_vars: 9, columns: (0..5).map(|c| 64 * c).collect() }],
+        indexed: true,
+    };
+    let host = LinkHost {
+        seg: layout.id("reads").ok_or("missing reads segment")?,
+        lane_vars: 7 + batch,
+        stride_vars: 9,
+        ptr_seg: layout.id(PTRS).ok_or("missing pointer segment")?,
+        ports: vec![LinkPort { en_word: EN_WORD, addr_word: Some(5), val_words: (0..5).collect() }],
+    };
+    let lookup = PointerLinkCo::new(layout, target, vec![host]).map_err(why)?.bound();
     Ok((fft, lookup))
 }
 
 // Keep the ThreeStage rate and work budget. The smaller verifier table
 // removes rounds at the same tail size. One KeccakCo covers every row of
 // the tree segment.
-fn key(layout: Layout, spec: crate::unified::UnifiedStepSpec, lookup: SelfShoutCo) -> Result<Key, String> {
+fn key(layout: Layout, spec: crate::unified::UnifiedStepSpec, lookup: PointerLinkCo) -> Result<Key, String> {
     let pcs = super::compact_params(layout.committed_vars())?;
     let keccak = layout.id("tree").ok_or("missing Keccak segment")?;
     let instances = layout.word_range(keccak).len() / 64;

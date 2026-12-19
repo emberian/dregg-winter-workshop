@@ -17,7 +17,9 @@ use std::sync::OnceLock;
 pub const VARS: usize = consts::PIN_VARS;
 pub const STATIC_WORD: usize = 8 * consts::PIN_STATIC;
 
-/// Compute static + alpha^(4 + number of finals) * beta_f * pins~(tau_r).
+/// Compute static + alpha^(priors + number of finals) * beta_f * pins~(tau_r): the pins
+/// share the link scale of the child's linear query, after its `priors` prior claims' and
+/// its regions' scales.
 /// Only the registered width and count determine the equations. The rows
 /// and links are `Dsig.Sheetpan.PinGate.template` at these parameters,
 /// loaded from `descriptors/pin_gate.spg`.
@@ -30,6 +32,7 @@ pub fn finish(
     seg: SegId,
     slots: &Slots,
     count: usize,
+    priors: usize,
     static_correction: E,
     words: &mut [u64],
     spec: &mut UnifiedStepSpec,
@@ -51,6 +54,7 @@ pub fn finish(
         || !matches!(slots.rho.len(), 27 | 28)
         || !slots.bs_r_k.is_empty()
         || rows > 128
+        || !(1..=8).contains(&priors)
         || !(3..=32).contains(&bits)
         || !(1..=9600).contains(&count)
         || count as u64 > 1u64 << bits
@@ -61,7 +65,7 @@ pub fn finish(
     let w = &mut words[layout.word_range(seg)];
     w.fill(0);
     Region::write_slot(w, 0, consts::PIN_STATIC, 0, static_correction);
-    let mut params = vec![count, rows, CORRECTION_WORD, slots.alpha_in, slots.beta_f, bits];
+    let mut params = vec![count, priors + rows, CORRECTION_WORD, slots.alpha_in, slots.beta_f, bits];
     params.extend(&slots.tau_r);
     let params: Vec<u64> = params.into_iter().map(|x| x as u64).collect();
     static TEMPLATE: OnceLock<Result<Template, String>> = OnceLock::new();
@@ -81,6 +85,7 @@ pub fn finish(
 
 #[test]
 fn compact_pin_target_matches_dense_mle() {
+    use super::standard_claims::PRIORS;
     use super::standard_unified::compact_pin_word;
     use crate::transition::wrap::opening::empty;
     use dsig_binfield::{BinTranscript, poly::eq_table};
@@ -144,14 +149,14 @@ fn compact_pin_target_matches_dense_mle() {
             }
             let correction = t.challenge_ext();
             let mut expected = sum * beta;
-            for _ in 0..4 + rows {
+            for _ in 0..PRIORS + rows {
                 expected *= alpha;
             }
             expected ^= correction;
 
             let mut spec = empty();
             let actual = finish(
-                &layout, main, seg, &slots, count, correction, &mut words, &mut spec,
+                &layout, main, seg, &slots, count, PRIORS, correction, &mut words, &mut spec,
             )
             .unwrap();
             assert_eq!(actual, expected, "count={count}, mode={mode}");
@@ -213,6 +218,7 @@ fn compact_pin_target_matches_dense_mle() {
                 seg,
                 &slots,
                 count,
+                PRIORS,
                 E::ZERO,
                 &mut words,
                 &mut empty()

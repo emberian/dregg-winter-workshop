@@ -73,6 +73,10 @@ pub const CHAIN10: &[u8] = include_bytes!("../descriptors/chain10.spg");
 pub const LEAF: &[u8] = include_bytes!("../descriptors/leaf.spg");
 /// `Dsig.Sheetpan.Carry.template`: the carry a verified leaf publishes from its receivers' slots.
 pub const CARRY: &[u8] = include_bytes!("../descriptors/carry.spg");
+/// `Dsig.Sheetpan.Claims.head`: a cycle child's prior claims, ragged outer check, inner target and weight.
+pub const CLAIMS_HEAD: &[u8] = include_bytes!("../descriptors/claims_head.spg");
+/// `Dsig.Sheetpan.Claims.tail`: the child's inner final equation.
+pub const CLAIMS_TAIL: &[u8] = include_bytes!("../descriptors/claims_tail.spg");
 /// `Dsig.Sheetpan.Forest.head`: the claim, index rounds and weights of one opening of several tables.
 pub const FOREST_HEAD: &[u8] = include_bytes!("../descriptors/forest_head.spg");
 /// `Dsig.Sheetpan.Forest.fibers`: the tables' folded stage-0 fibers combined by the index weights.

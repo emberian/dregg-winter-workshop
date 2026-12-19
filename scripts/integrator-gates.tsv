@@ -83,7 +83,7 @@ sp-join	dsig-sheetpan	test:cycle	-	mixer_cycle_registration_digests mixer_cycle_
 sp-join	panzk-zkvm	test:cycle_payment	-	-	light	-	-
 sp-lanes	dsig-sheetpan	lib	-	work::tests	light	-	-
 sp-lanes	panzk-zkvm	lib	-	word_ivc::cycle	light	-	-
-sp-leanverifier	dsig-sheetpan	lib	-	fft_layer_finals_match_native masked_digit_and_horner_match_native target pin_gate all_compact_gadgets_match_ground_truth_verifiers lifted_priors_and_ragged_finals	light	-	--nocapture
+sp-leanverifier	dsig-sheetpan	lib	-	fft_layer_finals_match_native masked_digit_and_horner_match_native target pin_gate all_compact_gadgets_match_ground_truth_verifiers lifted_link_priors_and_ragged_finals	light	-	--nocapture
 sp-leanverifier	dsig-sheetpan	test:cycle	-	mixer_cycle_registration_digests	light	-	--nocapture
 sp-leanverifier	dsig-sheetpan	test:lean_pieces	-	-	light	-	-
 sp-ssp1	dsig-sheetpan	test:counter_receipt	-	-	heavy	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
@@ -375,4 +375,5 @@ memtable	dsig-twist	lib	-	shared_tests:: tests::committed tests::fast_prover tes
 memtable	dsig-slab	lib	-	twist::tests::	light	-	-
 sf-vfp	dsig-sidecar	test:measure	op-count	measure_alpenglow_certificate	heavy	ALPENGLOW_N=644	--ignored --nocapture --test-threads=1
 lv-openswitch	dsig-binfield	lib	-	lean_arena::tests::verify_bound pcs::tests::a_bound_opening_refuses_a_root_or_parameters_it_was_not_bound_to	light	-	-
+coproc	dsig-sheetpan	lib	-	link_replay:: lifted_link_priors_and_ragged_finals compact_unified_transcript_matches_native	light	-	-
 gpuprover	dsig-vulkan	lib	-	tests::embedded_spirv_modules_are_well_formed	light	-	-

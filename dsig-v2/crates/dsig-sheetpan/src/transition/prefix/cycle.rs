@@ -826,7 +826,8 @@ pub(super) fn prepare<'a>(
         }
         m.weigh(kind, &fresh)?
     };
-    let correction = pin_gate::finish(layout, main, pin, s, pins.len(), a, words, spec)?;
+    let priors = super::standard_claims::PRIORS;
+    let correction = pin_gate::finish(layout, main, pin, s, pins.len(), priors, a, words, spec)?;
     // `Dsig.Sheetpan.Line.Answers`: the proposed correction and weight are
     // the child verifier's (`LineSound.answered`).
     static ANSWERS: std::sync::OnceLock<Result<crate::lean_piece::Template, String>> =
@@ -1294,7 +1295,10 @@ impl Cycle {
                 }
                 let mut arena = crate::key_weight::Arena::default();
                 let mut code = |k: Option<&Key>| -> Result<Option<crate::key_weight::Code>, String> {
-                    k.map(|k| crate::key_weight::Code::new(&k.layout, &k.spec, next.query.len(), form.lift, &mut arena))
+                    k.map(|k| {
+                        let priors = super::standard_claims::PRIORS;
+                        crate::key_weight::Code::new(&k.layout, &k.spec, priors, next.query.len(), form.lift, &mut arena)
+                    })
                         .transpose()
                 };
                 let codes = [

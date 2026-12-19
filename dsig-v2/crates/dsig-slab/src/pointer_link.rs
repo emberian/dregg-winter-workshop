@@ -425,10 +425,10 @@ impl PointerLinkProof {
     }
 
     /// The values the prover sends, in the order it sends them (`shared`: the link runs
-    /// [`PointerLinkCo::shared_batches`]): what a hiding run pads, for the tests that solve one
-    /// witness's pads from another's view.
-    #[cfg(test)]
-    pub(crate) fn sent_in_order(&self, shared: bool) -> Vec<BinExt> {
+    /// [`PointerLinkCo::shared_batches`]): what a hiding run pads, and the field values a
+    /// transparent verifier absorbs, in stream order (`PanZk.Zkvm.TransparentLinks.verify`'s
+    /// `recv`s), which an in-circuit replay of the verifier writes into its input cells.
+    pub fn sent_in_order(&self, shared: bool) -> Vec<BinExt> {
         let mut log = Vec::new();
         log.push(self.rv);
         log.extend(self.index_rounds.iter().flatten().copied());
@@ -1465,6 +1465,45 @@ impl PointerLinkCo {
     pub fn shared_batches(mut self) -> Self {
         self.shared_batches = true;
         self
+    }
+
+    /// A proof of this link's shape with every value zero (separate batches): what a verifier
+    /// circuit is laid out against before it has a child's proof.
+    pub fn zero_proof(&self, layout: &Layout) -> PointerLinkProof {
+        let z = BinExt::ZERO;
+        let batch = |free: usize| ClaimBatchProof { rounds: vec![vec![z; 2]; free], value: z };
+        let tg = &self.target;
+        let (d, nc) = (self.widths.len(), tg.coords());
+        PointerLinkProof {
+            rv: z,
+            index_rounds: vec![vec![z; 2]; tg.entry_vars()],
+            t_vals: vec![z; tg.parts.len() * tg.columns()],
+            access: z,
+            target_batches: tg.parts.iter().map(|p| batch(layout.segment(p.seg).vars - p.entry_vars)).collect(),
+            hosts: self
+                .hosts
+                .iter()
+                .map(|h| HostLinkProof {
+                    access: z,
+                    rv: z,
+                    row_rounds: vec![vec![z; self.row_degree()]; h.row_vars()],
+                    en: z,
+                    coords: vec![z; nc],
+                    chunk: vec![z; d],
+                    mirror: vec![z; d],
+                    host_batch: batch(h.stride_vars),
+                    ptr_batch: batch(BIT_VARS),
+                })
+                .collect(),
+        }
+    }
+
+    pub fn target(&self) -> &LinkTarget {
+        &self.target
+    }
+
+    pub fn hosts(&self) -> &[LinkHost] {
+        &self.hosts
     }
 
     pub fn widths(&self) -> &[usize] {

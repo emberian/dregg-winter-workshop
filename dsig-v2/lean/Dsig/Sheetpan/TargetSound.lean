@@ -5,7 +5,7 @@ import Dsig.Sheetpan.RegionSem
 # `Dsig.Sheetpan.TargetSound`: what the target rows compute
 
 `total_eq`: on every table satisfying `Target.template` at parameter words
-`ps`, the total slot holds `alpha ^ 4 * acc + correction`, where `acc` is
+`ps` with `np ≥ 1`, the total slot holds `alpha ^ np * acc + correction`, where `acc` is
 the Horner accumulation of the module doc of `Dsig.Sheetpan.Target`. The
 subject is the template `dsig-sheetpan` loads, for all parameter words.
 -/
@@ -37,8 +37,8 @@ def gam (k : Nat) : F := if k < g ps 7 then X d w (g ps 3) else X d w (g ps 2)
 
 /-- Final triple `k`: `a + gamma * (b + gamma * c)`. -/
 def tri (k : Nat) : F :=
-  X d w (g ps (12 + 3 * k)) + gam d w ps k * (X d w (g ps (13 + 3 * k)) +
-    gam d w ps k * X d w (g ps (14 + 3 * k)))
+  X d w (g ps (13 + 3 * k)) + gam d w ps k * (X d w (g ps (14 + 3 * k)) +
+    gam d w ps k * X d w (g ps (15 + 3 * k)))
 
 def acc : Nat → F
   | 0 => alphaV d w ps * accL d w ps
@@ -69,20 +69,33 @@ theorem gate_eq (hd : d.Lawful) (env : List Nat) (a b c : TTerm) (dst : Ex) {r :
   have := hd.char2 (X d w (dst.eval ps env))
   grind
 
+/-- A satisfied `mul` row defines its destination. -/
+theorem mul_eq (hd : d.Lawful) {env : List Nat} {a b : TTerm} {dst : Ex}
+    (h : ((Target.mul a b dst).inst ps env).Holds d 9 w) :
+    X d w (dst.eval ps env) = Term.eval d 9 w 0 (a.inst ps env) * Term.eval d 9 w 0 (b.inst ps env) := by
+  have row := h 0 (Nat.le_refl 0) (by simp [Target.mul, TRow.inst])
+  simp only [Target.mul, TRow.inst, TLin.inst, single, ite_true, ite_false, Bool.false_eq_true] at row
+  rw [Lin.eval_canon d hd] at row
+  simp [Lin.eval, Limbs.eval, hd.zero, List.map] at row
+  rw [show Term.eval d 9 w 0 ((atT dst).inst ps env) = X d w (dst.eval ps env) from at_eval hd env dst] at row
+  have := hd.char2 (X d w (dst.eval ps env))
+  grind
+
 theorem rows_eval :
     (region.inst ps []).rows = [first.inst ps []] ++
       ((if g ps 0 = 0 then [] else (List.range 3).map fun i => lookRow.inst ps [i]) ++
       ([scale.inst ps []] ++ ((List.range (g ps 6)).flatMap (fun k =>
-        [innerRow.inst ps [k], tripleRow.inst ps [k], accRow.inst ps [k]]) ++ [last.inst ps []]))) := by
+        [innerRow.inst ps [k], tripleRow.inst ps [k], accRow.inst ps [k]]) ++
+        ((List.range (g ps 12 - 1)).map (fun i => powRow.inst ps [i]) ++ [last.inst ps []])))) := by
   simp [region, TRegion.inst, Many.eval, lookups, triple, Ex.eval, Target.P, g]
 
 theorem look_eval (env : List Nat) : Ex.eval ps env Target.look = look ps := by
   simp [look, Target.look, Ex.eval, Target.P, g]
 
 theorem total_eq (hd : d.Lawful) (seg : Nat → Seg) (hw : seg 0 = w)
-    (h : (Target.template.piece ps).Holds d seg) :
+    (h : (Target.template.piece ps).Holds d seg) (hnp : 0 < g ps 12) :
     X d w (base + 3 + look ps + 3 * g ps 6) =
-      alphaV d w ps ^ 4 * acc d w ps (g ps 6) + X d w base := by
+      alphaV d w ps ^ g ps 12 * acc d w ps (g ps 6) + X d w base := by
   have hr : (region.inst ps []).Holds d w := by
     have := h.1 (region.inst ps []) (by
       simp [Tmpl.piece, Target.template, Many.eval, TItem.inst, Piece.regions])
@@ -108,7 +121,7 @@ theorem total_eq (hd : d.Lawful) (seg : Nat → Seg) (hw : seg 0 = w)
             simp only [List.mem_append, List.mem_singleton, h0, ite_false, List.mem_map, List.mem_range]
             exact Or.inr (Or.inl ⟨i, hi, rfl⟩)))
         simp only [ev] at r
-        simp only [Target.P, Target.v, Ex.eval, List.getD_cons_zero, eval_add] at r
+        simp only [Target.P, Target.v, Ex.eval, List.getD_cons_zero] at r
         have sel : (if (if i < 1 then 1 else 0) = 0 then if (if i < 2 then 1 else 0) = 0 then 5 else 4
             else 10) = (if i < 1 then 10 else if i < 2 then 4 else 5) := by
           match i, hi with
@@ -143,14 +156,14 @@ theorem total_eq (hd : d.Lawful) (seg : Nat → Seg) (hw : seg 0 = w)
     intro k hk
     have m3 : ∀ r, r = innerRow.inst ps [k] ∨ r = tripleRow.inst ps [k] ∨ r = accRow.inst ps [k] →
         r.Holds d 9 w := fun r hr => mem r (by
-      simp only [List.mem_append, List.mem_flatMap, List.mem_range, List.mem_cons, List.mem_singleton]
+      simp only [List.mem_append, List.mem_flatMap, List.mem_range, List.mem_cons]
       exact Or.inr (Or.inr (Or.inr (Or.inl ⟨k, hk, by rcases hr with h | h | h <;> simp [h]⟩))))
     have r0 := gate_eq hd [k] _ _ _ _ (r := innerRow) rfl (m3 _ (Or.inl rfl))
     have r1 := gate_eq hd [k] _ _ _ _ (r := tripleRow) rfl (m3 _ (Or.inr (Or.inl rfl)))
     have r2 := gate_eq hd [k] _ _ _ _ (r := accRow) rfl (m3 _ (Or.inr (Or.inr rfl)))
     simp only [ev] at r0 r1 r2
     simp only [Ex.eval, Target.P, Target.cell, Target.gammaT, Target.at3, v, look_eval,
-      eval_add, eval_mul, eval_ofNat, List.getD_cons_zero] at r0 r1 r2
+      eval_add, List.getD_cons_zero] at r0 r1 r2
     have gk : X d w (if k < g ps 7 then g ps 3 else g ps 2) = gam d w ps k := by
       simp only [gam]; split <;> rfl
     simp only [g] at gk
@@ -159,9 +172,9 @@ theorem total_eq (hd : d.Lawful) (seg : Nat → Seg) (hw : seg 0 = w)
     simp only [tri, alphaV, g, ← gk] at r0 r1 r2 ⊢
     rw [r2, r1, r0]
     have c2 := hd.char2
-    have e3 : 11 + 3 * k + 1 = 12 + 3 * k := by omega
-    have e4 : 11 + 3 * k + 2 = 13 + 3 * k := by omega
-    have e5 : 11 + 3 * k + 3 = 14 + 3 * k := by omega
+    have e3 : 12 + 3 * k + 1 = 13 + 3 * k := by omega
+    have e4 : 12 + 3 * k + 2 = 14 + 3 * k := by omega
+    have e5 : 12 + 3 * k + 3 = 15 + 3 * k := by omega
     simp only [e3, e4, e5]
     grind
   have all : ∀ k, k ≤ g ps 6 → X d w (base + 2 + look ps + 3 * k) = acc d w ps k := by
@@ -169,10 +182,45 @@ theorem total_eq (hd : d.Lawful) (seg : Nat → Seg) (hw : seg 0 = w)
     induction k with
     | zero => intro _; simpa using es
     | succ k ih => intro hk; rw [step k (by omega), ih (by omega), acc]
+  -- the power of alpha
+  have mp : ∀ i, i < g ps 12 - 1 → (powRow.inst ps [i]).Holds d 9 w := fun i hi => mem _ (by
+    simp only [List.mem_append, List.mem_map, List.mem_range]
+    exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨i, hi, rfl⟩)))))
+  have pw : ∀ i, i < g ps 12 - 1 →
+      X d w (base + 3 + look ps + 3 * g ps 6 + 1 + i) = alphaV d w ps ^ (i + 2) := by
+    intro i
+    induction i with
+    | zero =>
+      intro hi
+      have r := mul_eq hd (env := [0]) (mp 0 hi)
+      simp only [Target.powCell, Target.resultT, ev, Ex.eval, Target.P, Target.v, look_eval,
+        eval_add, eval_sub, List.getD_cons_zero] at r
+      simp only [alphaV, g, ↓reduceIte] at r ⊢
+      rw [r]; simp only [Nat.zero_add, Semiring.pow_succ, Semiring.pow_zero]; grind
+    | succ i ih =>
+      intro hi
+      have r := mul_eq hd (env := [i + 1]) (mp (i + 1) hi)
+      simp only [Target.powCell, Target.resultT, ev, Ex.eval, Target.P, Target.v, look_eval,
+        eval_add, eval_sub, List.getD_cons_zero, Nat.add_one_ne_zero, ↓reduceIte,
+        Nat.add_sub_cancel] at r
+      have ih' := ih (by omega)
+      simp only [alphaV, g] at r ih' ⊢
+      rw [r, ih']; simp only [Semiring.pow_succ]; grind
+  have hpow : X d w (Ex.eval ps [] Target.powNp) = alphaV d w ps ^ g ps 12 := by
+    simp only [Target.powNp, Target.powCell, Target.resultT, Ex.eval, Target.P, look_eval, 
+      eval_sub]
+    by_cases h1 : g ps 12 = 1
+    · simp only [g] at h1; simp only [h1, Nat.sub_self, ↓reduceIte]; simp only [alphaV, g, h1, Semiring.pow_one]
+    · have h1' : ps.getD 12 0 - 1 ≠ 0 := by simp only [g] at h1 hnp; omega
+      simp only [h1', ↓reduceIte]
+      have := pw (g ps 12 - 2) (by omega)
+      simp only [g] at this h1 hnp ⊢
+      rw [this, show ps.getD 12 0 - 2 + 2 = ps.getD 12 0 by omega]
   have fin := gate_eq hd [] _ _ _ _ (r := last) rfl (mem (last.inst ps []) (by
       simp only [List.mem_append, List.mem_singleton]; simp))
-  simp only [Target.last, ev, at_eval2 hd] at fin
-  simp only [Ex.eval, Target.resultT, Target.P, look_eval, eval_add, eval_mul, eval_ofNat] at fin
+  simp only [ev] at fin
+  rw [hpow] at fin
+  simp only [Ex.eval, Target.resultT, Target.P, look_eval, eval_add] at fin
   have := all (g ps 6) (Nat.le_refl _)
   simp only [g, alphaV] at this fin ⊢
   rw [fin, this]

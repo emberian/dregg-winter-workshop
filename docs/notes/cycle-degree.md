@@ -55,7 +55,8 @@ carry two selector factors where a chain's carry one, which is the one
 degree a tree adds. $H_{\rm tree}$ is `CycleSound.blend`, the bilinear form
 over the four maps.
 
-The lifted call uses empty pins, empty prior claims, four skipped scales,
+The lifted call uses empty pins, empty prior claims whose scales it skips
+(`KeyWeight.Key.priors`, five for a cycle child),
 no supplied link value, no finals, and zero FFT answers. The dynamic pin
 **weight** remains. The dynamic pin **target** belongs to `pin_gate` and
 does not occur in $a_k$. In particular, charging an arbitrary vector of

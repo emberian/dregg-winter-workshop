@@ -581,7 +581,8 @@ fn refused(code: u64, spec: &UnifiedStepSpec, zw: usize) -> String {
         7 => "an FFT other than 10 final and 13 folded variables".to_string(),
         8 => "a word region whose segment is not 6 + word + lane variables".to_string(),
         9 => "an extension region whose segment is not 9 + slot + lane variables within the table".to_string(),
-        _ => "FFT segments of the wrong size".to_string(),
+        10 => "FFT segments of the wrong size".to_string(),
+        _ => "more than 8 prior claims".to_string(),
     };
     format!("outside the envelope the line degree is proved in: {why} (links {}, regions {regions})", r + l + p)
 }
@@ -612,12 +613,20 @@ impl Code {
     /// proved in (`PanZk.Zkvm.KeyWeightCFits.fits_sound`: `Key.Fits compact`).
     /// Records the steps of `sp_correction` and `sp_weight`, and refuses the key unless
     /// replaying them at a point drawn from the key gives what the compiled code computes there
-    /// directly.
-    pub(crate) fn new(layout: &Layout, spec: &UnifiedStepSpec, nq: usize, zw: usize, arena: &mut Arena) -> Result<Self, String> {
+    /// directly. `priors` is how many prior claims the key's unified argument takes
+    /// (`UnifiedStepCo::prior_claims`); their scales precede the regions'.
+    pub(crate) fn new(
+        layout: &Layout,
+        spec: &UnifiedStepSpec,
+        priors: usize,
+        nq: usize,
+        zw: usize,
+        arena: &mut Arena,
+    ) -> Result<Self, String> {
         if zw >= 256 {
             return Err("the transcript ladder is wider than the proof covers".into());
         }
-        let words = encode(layout, spec)?;
+        let words = encode(layout, spec, priors)?;
         let coords = nq + 8 + zw + 16;
         // SAFETY (every call below): the compiled code reaches `c` only through the
         // operations above, each given `at`; `c` is not otherwise used until the calls return.
@@ -707,16 +716,18 @@ impl Enc {
 }
 
 /// The encoding `KeyWeightC` reads of a registered key: the layout and the spec, with the FFT,
-/// transcript and squeeze schedules present and no lookup or ring Frobenius schedule.
-fn encode(layout: &Layout, spec: &UnifiedStepSpec) -> Result<Vec<u64>, String> {
+/// transcript and squeeze schedules present and no lookup or ring Frobenius schedule, and the
+/// count of the key's prior claims (word 43).
+fn encode(layout: &Layout, spec: &UnifiedStepSpec, priors: usize) -> Result<Vec<u64>, String> {
     if spec.bshout.is_some() || spec.ring_frob.is_some() {
         return Err("a lifted key has no lookup or ring Frobenius schedule".into());
     }
     let (Some(fft), Some(tr), Some(sq)) = (&spec.fft_gkr, &spec.transcript, &spec.squeeze) else {
         return Err("a lifted key has FFT, transcript and squeeze schedules".into());
     };
-    let mut e = Enc { out: vec![0; 43] };
+    let mut e = Enc { out: vec![0; 44] };
     e.out[0] = layout.bit_vars() as u64;
+    e.out[43] = priors as u64;
     e.list(1, layout.segments(), 2, |e, at, s| e.set(at, &[s.vars as u64, s.offset as u64]));
     e.list(3, &spec.word_regions, 6, |e, at, r| {
         e.set(at, &[r.seg.0 as u64, r.lane_vars as u64, r.word_vars as u64, r.min_row_vars as u64]);

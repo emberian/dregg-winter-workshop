@@ -1,17 +1,17 @@
-//! Lift a child's four coprocessor claims, check the ragged outer terminal,
-//! and bind the unified inner chain to those claims plus the remaining
-//! (already scaled) obligations. The caller must bind both remainder ports.
-use super::{
-    standard_unified::{self, Slots},
-    tuple_lookup::TupleLookup,
-};
+//! Lift a child's five coprocessor claims (two of its Keccak GKR, three of
+//! its codeword lookup), check the ragged outer terminal, and bind the
+//! unified inner chain to those claims plus the remaining (already scaled)
+//! obligations, by the rows of `Dsig.Sheetpan.Claims` (`finish`). The
+//! caller must bind both remainder ports.
+use super::standard_unified::{self, Slots};
 use crate::keccak_gkr::packed::FoldedKeccak;
-use crate::structured::{
-    LinkRangeRule, RowBinExtLin as L, RowBinExtRegion as Region, RowBinExtTerm as T,
-};
+use crate::lean_piece::{CLAIMS_HEAD, CLAIMS_TAIL, Template, install_with};
+use crate::link_replay::LinkReplay;
+use crate::structured::RowBinExtRegion as Region;
 use crate::unified::{UnifiedStepProof, UnifiedStepSpec};
 use dsig_binfield::BinExt as E;
 use dsig_slab::{Claim, Layout, SegId};
+use std::sync::OnceLock;
 
 /// Variables of the narrowest claims segment: one lane of 1,024 cells.
 /// The arithmetic of a child whose key has many regions takes more cells
@@ -30,182 +30,85 @@ pub(super) const fn fits(vars: usize) -> bool {
 }
 pub const TARGET_WORD: usize = 0;
 pub const WEIGHT_WORD: usize = 8;
-// One 32-slot row per lifted point plus its adjacent value. The width
-// follows the registered child, never the proof's claimed dimension.
-const STRIDE: usize = 32;
-type Boundary = [(Vec<usize>, usize); 2];
-const SLOT_VARS: usize = VARS - 9;
 
-fn link(spec: &mut UnifiedStepSpec, src: SegId, dst: SegId, slots: &[(usize, usize)]) {
-    for chunk in slots.chunks(51) {
-        spec.link_ranges.push(LinkRangeRule {
-            src_seg: src,
-            src_word_base: 0,
-            src_stride_log: 0,
-            dst_seg: dst,
-            dst_word_base: 0,
-            dst_stride_log: 0,
-            count: 1,
-            word_pairs: chunk
-                .iter()
-                .flat_map(|&(a, b)| (0..5).map(move |i| (8 * a + i, 8 * b + i)))
-                .collect(),
-        });
-    }
+/// How many prior claims a cycle child hands its parent: its Keccak GKR's
+/// output and input claims and its pointer link's target, host and pointer
+/// claims ([`prepare_link`]). The compiled key weight skips their scales
+/// (`key_weight::Code::new`).
+pub(super) const PRIORS: usize = 5;
+
+/// A child's prior claim as cells of this key: the cells of its segment
+/// coordinates and of its value in segment `seg`, and its point lifted to
+/// the child's table, whose coordinates past the cells are the child
+/// layout's constants.
+pub struct Prior {
+    seg: SegId,
+    low: Vec<usize>,
+    value: usize,
+    point: Vec<E>,
 }
 
-pub fn prepare_tuple(
+/// The child's prior claims in the order its verifier collects them: the
+/// Keccak GKR's output and input claims, then the lookup's target, host
+/// and pointer claims; with their cells.
+pub fn prepare_link(
     layout: &Layout,
-    main: SegId,
     child_layout: &Layout,
     kg: &FoldedKeccak,
-    ss: &TupleLookup,
-    words: &mut [u64],
-    spec: &mut UnifiedStepSpec,
-) -> Result<[Claim; 4], String> {
-    if !matches!(child_layout.bit_vars(), 27 | 28)
-        || child_layout.id("tuples") != Some(ss.arena)
-        || child_layout.id("reads") != Some(ss.queries)
-    {
+    link: &LinkReplay,
+    words: &[u64],
+) -> Result<(Vec<Claim>, Vec<Prior>), String> {
+    if !matches!(child_layout.bit_vars(), 27 | 28) {
         return Err("child prior layout".into());
     }
-    prepare_inner(
-        layout,
-        main,
-        child_layout,
-        kg,
-        "tree",
-        ss.seg,
-        [ss.arena, ss.queries],
-        ss.boundary_slots(),
-        words,
-        spec,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn prepare_inner(
-    layout: &Layout,
-    main: SegId,
-    child_layout: &Layout,
-    kg: &FoldedKeccak,
-    keccak_name: &str,
-    lookup: SegId,
-    [arena, reads]: [SegId; 2],
-    [(a, av), (q, qv)]: Boundary,
-    words: &mut [u64],
-    spec: &mut UnifiedStepSpec,
-) -> Result<[Claim; 4], String> {
-    if layout.segment(main).vars < 16 || words.len() != layout.words() {
-        return Err("prior claim arena".into());
-    }
-    let dim = child_layout.bit_vars();
-    let k = child_layout
-        .id(keccak_name)
-        .ok_or("missing Keccak segment")?;
+    let k = child_layout.id("tree").ok_or("missing Keccak segment")?;
     let [(o, ov), (i, iv)] = kg.boundary_slots();
-    let inputs = [
+    let mut inputs = vec![
         (kg.seg, o.to_vec(), ov, k, Some(E::ONE)),
         (kg.seg, i.to_vec(), iv, k, Some(E::ZERO)),
-        (lookup, a, av, arena, None),
-        (lookup, q, qv, reads, None),
     ];
-    let mut reg = Region::new(main, layout.segment(main).vars - 16, 7);
-    reg.tail_lane_end = 1;
-    let mut prior = Vec::new();
-    for (j, (source, low, value, local, io)) in inputs.into_iter().enumerate() {
+    inputs.extend(link.claims(child_layout).map(|(local, low, value)| (link.seg, low, value, local, None)));
+    let mut claims = Vec::new();
+    let mut priors = Vec::new();
+    for (source, low, value, local, io) in inputs {
         let row = &words[layout.word_range(source)];
-        let mut z: Vec<_> = low
-            .iter()
-            .map(|&s| Region::read_slot(row, 0, s, 0))
-            .collect();
+        let mut z: Vec<_> = low.iter().map(|&s| Region::read_slot(row, 0, s, 0)).collect();
         z.extend(io);
         if z.len() != child_layout.segment(local).vars {
             return Err("prior claim dimension".into());
         }
         let point = child_layout.lift(local, &z);
         let v = Region::read_slot(row, 0, value, 0);
-        let base = j * STRIDE;
-        let mut copies: Vec<_> = low
-            .iter()
-            .enumerate()
-            .map(|(i, &slot)| (slot, base + i))
-            .collect();
-        copies.push((value, base + dim));
-        link(spec, source, main, &copies);
-        for (i, &x) in point.iter().enumerate().skip(low.len()) {
-            reg.push_lin(0, 1, L::same((base + i) as u32).with_const(x));
-        }
-        for (i, &x) in point.iter().chain([&v]).enumerate() {
-            Region::write_slot(&mut words[layout.word_range(main)], 0, base + i, 0, x);
-        }
-        prior.push((point, v));
+        claims.push((point.clone(), v));
+        priors.push(Prior { seg: source, low, value, point });
     }
-    spec.binext_regions.push(reg);
-    prior.try_into().map_err(|_| "expected four claims".into())
+    if priors.len() != PRIORS {
+        return Err("a cycle child hands five prior claims".into());
+    }
+    Ok((claims, priors))
 }
 
-// Cell `i` of the segment is slot `i % 1024` of lane `i / 1024`. Every
-// row is active on the first lane and names a cell of a later lane by
-// that lane.
-struct Arithmetic {
-    reg: Region,
-    wires: Vec<E>,
-    copies: Vec<(usize, usize)>,
-}
-impl Arithmetic {
-    fn input(&mut self, v: E) -> L {
-        let i = self.wires.len();
-        self.wires.push(v);
-        let (lane, slot) = ((i >> SLOT_VARS) as u32, (i & ((1 << SLOT_VARS) - 1)) as u32);
-        if lane == 0 {
-            L::same(slot)
-        } else {
-            L::zero().with_term(T::fixed(slot, 0, lane))
-        }
-    }
-    fn read(&mut self, src: &[u64], slot: usize) -> L {
-        self.copies.push((slot, self.wires.len()));
-        self.input(Region::read_slot(src, 0, slot, 0))
-    }
-    fn eval(&self, a: &L) -> E {
-        // Only identity terms are constructed by this builder: of the
-        // row's own lane, the first, or of a named lane.
-        a.terms.iter().fold(a.constant, |x, t| {
-            let lane = match t.lane_ref {
-                crate::structured::LaneRef::Fixed(lane) => lane as usize,
-                _ => 0,
-            };
-            x ^ self.wires[(lane << SLOT_VARS) + t.slot as usize]
-        })
-    }
-    fn mul(&mut self, a: L, b: L) -> L {
-        let c = self.input(self.eval(&a) * self.eval(&b));
-        self.reg.push_mul(0, 1, a, b, c.clone());
-        c
-    }
-    fn eq(&mut self, point: &[L], other: &[L]) -> L {
-        point
-            .iter()
-            .zip(other)
-            .fold(L::constant(E::ONE), |acc, (x, y)| {
-                self.mul(acc, x.xor_with(y).with_const(E::ONE))
-            })
-    }
-    fn horner(&mut self, alpha: &L, terms: impl DoubleEndedIterator<Item = L>) -> L {
-        terms
-            .rev()
-            .reduce(|acc, x| self.mul(acc, alpha.clone()).xor_with(&x))
-            .unwrap()
-    }
-}
-
+/// Check the ragged outer terminal and bind the inner chain to the prior
+/// claims and the remainders.
+///
+/// The rows and links are `Dsig.Sheetpan.Claims.head` and `tail` at the
+/// parameter words its module doc lays out, loaded from
+/// `descriptors/claims_head.spg` and `claims_tail.spg`; piece-local segment 0
+/// is `main`, 1 the claims segment, and each further one a segment a prior
+/// claim is read from. `head` is installed before the inner rounds are
+/// filled (its target is their first claim), `tail` after.
+/// `Dsig.Sheetpan.ClaimsSound.finish_spec` states that on every satisfying
+/// table the outer terminal check holds, the chain's first claim is the
+/// target remainder plus `Σ_j alpha_in^j v_j` over the priors, and its last
+/// claim `f` satisfies `f + table_val (weight remainder + priorWeight) = 0`,
+/// each prior's point being its cells followed by the constants of its lift.
 #[allow(clippy::too_many_arguments)]
 pub fn finish(
     layout: &Layout,
     main: SegId,
     seg: SegId,
     slots: &Slots,
+    priors: &[Prior],
     proof: &UnifiedStepProof,
     child_spec: &UnifiedStepSpec,
     remainder: [E; 2],
@@ -225,96 +128,98 @@ pub fn finish(
         || slots.be_finals.len() != child_spec.binext_regions.len()
         || max == 0
         || slots.word_finals.is_empty()
+        || priors.is_empty()
+        || priors.iter().any(|p| p.point.len() != dim || p.low.len() > dim)
     {
         return Err("projected claims shape".into());
     }
-    let mut b = Arithmetic {
-        reg: Region::new(seg, layout.segment(seg).vars - VARS, SLOT_VARS),
-        wires: vec![],
-        copies: vec![],
-    };
-    let rest_target = b.input(remainder[0]);
-    let rest_weight = b.input(remainder[1]);
-    let src = &words[layout.word_range(main)];
-    let ai = b.read(src, slots.alpha_in);
-    let rho: Vec<_> = slots.rho.iter().map(|&i| b.read(src, i)).collect();
-    let mut targets = Vec::new();
-    let mut weights = Vec::new();
-    for j in 0..4 {
-        let point: Vec<_> = (0..dim).map(|i| b.read(src, j * STRIDE + i)).collect();
-        weights.push(b.eq(&point, &rho));
-        targets.push(b.read(src, j * STRIDE + dim));
-    }
-    let target = rest_target.xor_with(&b.horner(&ai, targets.into_iter()));
-    let weight = rest_weight.xor_with(&b.horner(&ai, weights.into_iter()));
-    let table = b.read(src, slots.table_val);
-
-    // Ragged regions have different widths. Their common eq(tau,r) is
-    // factored outside the Horner sum. Missing high variables are zero.
-    let tau: Vec<_> = slots.tau_outer.iter().map(|&i| b.read(src, i)).collect();
-    let outer: Vec<_> = slots.r_outer.iter().map(|&i| b.read(src, i)).collect();
-    let eq = b.eq(&tau, &outer);
-    let mut suffix = vec![L::constant(E::ONE); max + 1];
-    for j in (0..max).rev() {
-        suffix[j] = b.mul(suffix[j + 1].clone(), outer[j].clone().with_const(E::ONE));
-    }
-    let sizes = child_spec
-        .word_regions
-        .iter()
-        .map(|x| x.outer_vars())
-        .chain(child_spec.binext_regions.iter().map(|x| x.outer_vars()));
-    let mut terms = Vec::new();
-    for (&triple, n) in slots.word_finals.iter().chain(&slots.be_finals).zip(sizes) {
-        let [a, h, c] = triple.map(|i| b.read(src, i));
-        let residual = b.mul(a, h).xor_with(&c);
-        terms.push(if n == max {
-            residual
-        } else {
-            b.mul(residual, suffix[n].clone())
+    // Piece-local segments: `main`, the claims segment, then the priors' own.
+    let mut segs = vec![main, seg];
+    let mut locals = Vec::with_capacity(priors.len());
+    for p in priors {
+        locals.push(match segs.iter().position(|&s| s == p.seg) {
+            Some(i) => i,
+            None => {
+                segs.push(p.seg);
+                segs.len() - 1
+            }
         });
     }
-    let ao = b.read(src, slots.alpha_outer);
-    let total = b.horner(&ao, terms.into_iter());
-    let final_outer = b.read(src, slots.outer_final);
-    b.reg.push_mul(0, 1, eq, total, final_outer);
-
-    standard_unified::fill_inner(layout, main, proof, b.eval(&target), words)?;
-    let src = &words[layout.word_range(main)];
-    let init = b.read(src, slots.inner_init);
-    let terminal = b.read(src, slots.inner_final);
-    b.reg.push_lin(0, 1, target.xor_with(&init));
-    b.reg.push_mul(0, 1, weight, table, terminal);
-    let w = &mut words[layout.word_range(seg)];
-    if b.wires.len() > w.len() / 8 {
-        return Err(format!(
-            "claim arena exhausted: {} cells for {} word and {} extension regions",
-            b.wires.len(),
+    let finals: Vec<_> = slots.word_finals.iter().chain(&slots.be_finals).collect();
+    let reads: usize = priors.iter().map(|p| p.low.len() + 1).sum();
+    let mut ps = vec![
+        layout.segment(seg).vars - VARS,
+        dim,
+        max,
+        finals.len(),
+        slots.inner_init,
+        slots.inner_final,
+        priors.len(),
+        reads,
+        slots.alpha_in,
+        slots.table_val,
+        slots.alpha_outer,
+        slots.outer_final,
+    ];
+    ps.extend(&slots.rho);
+    ps.extend(&slots.tau_outer);
+    ps.extend(&slots.r_outer);
+    ps.extend(finals.iter().flat_map(|t| t.iter().copied()));
+    ps.extend(child_spec.word_regions.iter().map(|x| x.outer_vars()));
+    ps.extend(child_spec.binext_regions.iter().map(|x| x.outer_vars()));
+    let (mut list, mut base) = (ps.len() + 6 * priors.len(), 0);
+    for (p, &local) in priors.iter().zip(&locals) {
+        // The coordinates past the cells are the bits of the lift.
+        let mut bits = 0;
+        for (t, &x) in p.point[p.low.len()..].iter().enumerate() {
+            if x == E::ONE {
+                bits |= 1 << t;
+            } else if x != E::ZERO {
+                return Err("prior claim constant".into());
+            }
+        }
+        ps.extend([local, p.low.len(), bits, p.value, list, base]);
+        list += p.low.len();
+        base += p.low.len() + 1;
+    }
+    for p in priors {
+        ps.extend(&p.low);
+    }
+    let ps: Vec<u64> = ps.into_iter().map(|x| x as u64).collect();
+    let regions = || {
+        format!(
+            "{} word and {} extension regions",
             child_spec.word_regions.len(),
             child_spec.binext_regions.len()
-        ));
-    }
-    for (i, v) in b.wires.into_iter().enumerate() {
-        Region::write_slot(w, 0, i, 0, v);
-    }
-    link(spec, main, seg, &b.copies);
-    spec.binext_regions.push(b.reg);
-    Ok(())
+        )
+    };
+    let w = &mut words[layout.word_range(seg)];
+    Region::write_slot(w, 0, TARGET_WORD / 8, 0, remainder[0]);
+    Region::write_slot(w, 0, WEIGHT_WORD / 8, 0, remainder[1]);
+    static HEAD: OnceLock<Result<Template, String>> = OnceLock::new();
+    static TAIL: OnceLock<Result<Template, String>> = OnceLock::new();
+    install_with(&HEAD, CLAIMS_HEAD, &ps, layout, &segs, words, spec)
+        .map_err(|e| format!("claims of {}: {e}", regions()))?;
+    // `head` wrote the target into the chain's first claim.
+    let target = Region::read_slot(&words[layout.word_range(main)], 0, slots.inner_init, 0);
+    standard_unified::fill_inner(layout, main, proof, target, words)?;
+    install_with(&TAIL, CLAIMS_TAIL, &ps, layout, &segs, words, spec)
+        .map_err(|e| format!("claims of {}: {e}", regions()))
 }
 
 #[test]
-fn lifted_tuple_priors_and_ragged_finals() {
+fn lifted_link_priors_and_ragged_finals() {
     use crate::structured::{StructWordRegion, quad_next_claim};
     use crate::transition::wrap::opening::empty;
     use dsig_binfield::BinTranscript;
-    use dsig_slab::Bits;
+    use dsig_slab::{Bits, LinkHost, LinkPort, LinkTarget, PointerLinkCo, TargetPart};
 
-    let child = Layout::new(&[("aux", 26), ("tree", 25), ("tuples", 22), ("reads", 16)]).unwrap();
+    let child = Layout::new(&[("aux", 26), ("tree", 25), ("tuples", 22), ("reads", 16), ("ptrs", 13)]).unwrap();
     let dim = child.bit_vars();
-    let lookup_vars = super::tuple_lookup::segment_vars(13, 7);
     let layout = Layout::new(&[
         ("main", standard_unified::SEGMENT_VARS),
         ("kg", crate::keccak_gkr::packed::SEGMENT_VARS),
-        ("ss", lookup_vars),
+        ("ss", LinkReplay::segment_vars("tuple_link_13_7").unwrap()),
         ("claims", VARS),
     ])
     .unwrap();
@@ -322,25 +227,34 @@ fn lifted_tuple_priors_and_ragged_finals() {
     let seg = layout.id("claims").unwrap();
     let kg = FoldedKeccak::new(layout.id("kg").unwrap(), 8192).unwrap();
     let k = child.id("tree").unwrap();
-    let ts = TupleLookup::new(
-        layout.id("ss").unwrap(),
-        child.id("tuples").unwrap(),
-        child.id("reads").unwrap(),
-        13,
-        7,
-    );
-    let lookup = ts.boundary_slots();
+    let co = PointerLinkCo::new(
+        &child,
+        LinkTarget {
+            parts: vec![TargetPart { seg: child.id("tuples").unwrap(), entry_vars: 13, slot_vars: 9, columns: vec![0, 64, 128, 192, 256] }],
+            indexed: true,
+        },
+        vec![LinkHost {
+            seg: child.id("reads").unwrap(),
+            lane_vars: 7,
+            stride_vars: 9,
+            ptr_seg: child.id("ptrs").unwrap(),
+            ports: vec![LinkPort { en_word: 7, addr_word: Some(5), val_words: (0..5).collect() }],
+        }],
+    )
+    .unwrap()
+    .bound();
+    let link = LinkReplay::new(layout.id("ss").unwrap(), &co, &child).unwrap();
     let mut words = vec![0; layout.words()];
     let mut rng = BinTranscript::new(b"claims-ragged");
     let mut expected = Vec::new();
     let [(out, ov), (input, iv)] = kg.boundary_slots();
-    let [(arena, av), (queries, qv)] = lookup;
-    for (s, point, value, local, io) in [
+    let mut inputs = vec![
         (kg.seg, out.to_vec(), ov, k, Some(E::ONE)),
         (kg.seg, input.to_vec(), iv, k, Some(E::ZERO)),
-        (ts.seg, arena, av, ts.arena, None),
-        (ts.seg, queries, qv, ts.queries, None),
-    ] {
+    ];
+    let link_claims = link.claims(&child);
+    inputs.extend(link_claims.clone().map(|(local, low, value)| (link.seg, low, value, local, None)));
+    for (s, point, value, local, io) in inputs {
         let mut z = vec![];
         let row = &mut words[layout.word_range(s)];
         for slot in point {
@@ -354,21 +268,14 @@ fn lifted_tuple_priors_and_ragged_finals() {
         expected.push((child.lift(local, &z), v));
     }
     let mut spec = empty();
-    let prior = prepare_tuple(&layout, main, &child, &kg, &ts, &mut words, &mut spec).unwrap();
+    let (prior, priors) = prepare_link(&layout, &child, &kg, &link, &words).unwrap();
     assert_eq!(&prior[..], &expected);
     assert_eq!(prior[0].0[24], E::ONE);
     assert_eq!(prior[1].0[24], E::ZERO);
+    let (arena, queries) = (child.id("tuples").unwrap(), child.id("reads").unwrap());
     let mut widths = empty();
-    widths.word_regions.push(StructWordRegion::new(
-        ts.arena,
-        child.segment(ts.arena).vars - 15,
-        9,
-    ));
-    widths.binext_regions.push(Region::new(
-        ts.queries,
-        child.segment(ts.queries).vars - 12,
-        3,
-    ));
+    widths.word_regions.push(StructWordRegion::new(arena, child.segment(arena).vars - 15, 9));
+    widths.binext_regions.push(Region::new(queries, child.segment(queries).vars - 12, 3));
     let max = widths.max_outer_vars();
     let inner = standard_unified::INNER;
     let slots = Slots {
@@ -434,7 +341,7 @@ fn lifted_tuple_priors_and_ragged_finals() {
         power *= alpha;
     }
     finish(
-        &layout, main, seg, &slots, &proof, &widths, rest, &mut words, &mut spec,
+        &layout, main, seg, &slots, &priors, &proof, &widths, rest, &mut words, &mut spec,
     )
     .unwrap();
     spec.validate(&layout).unwrap();
@@ -449,10 +356,10 @@ fn lifted_tuple_priors_and_ragged_finals() {
     };
     check(&words).unwrap();
     for (s, i) in [
-        (main, 24 * 8),
-        (main, 8 * (STRIDE * 3 + dim - 1)),
-        (main, 8 * (STRIDE * 2 + dim)),
-        (ts.seg, 8 * qv),
+        (kg.seg, 8 * out[3]),
+        (link.seg, 8 * link_claims[2].1[dim - 15]),
+        (link.seg, 8 * link_claims[0].2),
+        (link.seg, 8 * link_claims[1].2),
         (kg.seg, 8 * ov),
         (main, slots.outer_final * 8),
         (main, slots.rho[0] * 8),

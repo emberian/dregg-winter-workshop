@@ -36,29 +36,31 @@ theorem reading_lawful : reading.Lawful where
 
 /-- **The pin rows of a registered key, over `BinExt320`.** Any table that
     satisfies `PinGate.piece p` has, in its total lane, the registered static
-    answer plus `alpha ^ (finals + 4) * beta` times the multilinear extension
+    answer plus `alpha ^ power * beta` times the multilinear extension
     of the child's `count` public words at `tau`. -/
 theorem pin_total (p : PinGate.Params) (seg : Nat → Seg)
     (hbits : 3 ≤ p.tauR.length) (hcount : 0 < p.count) (hle : p.count ≤ 2 ^ p.tauR.length)
-    (hfin : p.finals + 4 < 2 ^ 8) (h : (PinGate.piece p).Holds reading seg) :
+    (hfin : p.power < 2 ^ 8) (h : (PinGate.piece p).Holds reading seg) :
     PinGateSound.X reading (seg 1) PinGate.total =
       PinGateSound.X reading (seg 1) PinGate.static +
-        PinGateSound.X reading (seg 1) PinGate.alpha ^ (p.finals + 4) *
+        PinGateSound.X reading (seg 1) PinGate.alpha ^ p.power *
           PinGateSound.X reading (seg 1) PinGate.beta *
         PinGateSound.mle (fun k => PinGateSound.X reading (seg 1) (PinGate.tau + k))
           p.tauR.length p.count (PinGateSound.pin reading (seg 1)) :=
   PinGateSound.piece_total reading_lawful p seg hbits hcount hle hfin h
 
 /-- **The target rows of a registered key, over `BinExt320`.** Any table
-    that satisfies `Target.template` at parameter words `ps` has, in its
-    total slot, `alpha ^ 4` times the Horner accumulation of the FFT and
-    lookup values and the final triples, plus the registered correction. -/
+    that satisfies `Target.template` at parameter words `ps` naming
+    `np ≥ 1` prior claims (word 12) has, in its total slot, `alpha ^ np`
+    times the Horner accumulation of the FFT and lookup values and the final
+    triples, plus the registered correction. -/
 theorem target_total (ps : List Nat) (seg : Nat → Seg)
-    (h : (Target.template.piece ps).Holds reading seg) :
+    (h : (Target.template.piece ps).Holds reading seg) (hnp : 0 < TargetSound.g ps 12) :
     TargetSound.X reading (seg 0) (Target.base + 3 + TargetSound.look ps + 3 * TargetSound.g ps 6) =
-      TargetSound.alphaV reading (seg 0) ps ^ 4 * TargetSound.acc reading (seg 0) ps (TargetSound.g ps 6) +
+      TargetSound.alphaV reading (seg 0) ps ^ TargetSound.g ps 12 *
+          TargetSound.acc reading (seg 0) ps (TargetSound.g ps 6) +
         TargetSound.X reading (seg 0) Target.base :=
-  TargetSound.total_eq reading_lawful seg rfl h
+  TargetSound.total_eq reading_lawful seg rfl h hnp
 
 /-- The constant one of the `Gates` rows reads as `1`. -/
 theorem gates_one : GatesSound.T reading Gates.one = 1 := by

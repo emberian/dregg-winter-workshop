@@ -7,20 +7,25 @@ import Dsig.Verifier.UnifiedDyn
 # `Dsig.Sheetpan.ClaimsSound`: what the claims finish states
 
 For all parameter words `ps`, on every table satisfying the templates of
-`Dsig.Sheetpan.Claims` (`X w i` is slot `i` of `main`, `GatesSound.X`):
+`Dsig.Sheetpan.Claims` (`X w i` is slot `i` of a segment, `GatesSound.X`;
+`seg 0` is `main`, `seg 1` the claims segment, `seg s` the segment a prior
+names):
 
-* `lift_spec`: claim `j`'s first `low` coordinates and its value are the
-  source slots, and each later coordinate is the constant its bit names;
 * `head_spec`: `Dsig.Verifier.UnifiedDyn.outerExpected` of the regions'
   `outer_vars` and finals at `tau`, `r`, `alpha` and `f_outer` is zero
   (the outer terminal check of `UnifiedDyn.outer`), the target cell is
   cell 0 plus the prior part of `UnifiedDyn.hidden`
-  (`Σ_i alpha_in^i v_i`), and the weight cell is cell 1 plus
+  (`Σ_j alpha_in^j v_j`), and the weight cell is cell 1 plus
   `UnifiedDyn.priorWeight` of the prior claims at `rho`;
 * `finish_spec` (`head` and `tail`): the inner chain's first claim is cell 0
   plus that prior part, and its last claim `f` satisfies
   `f + table * (cell 1 + priorWeight) = 0`, `dyn`'s final equation with the
   static weight in cell 1.
+
+The prior claims are `priorsOf`: prior `j`'s point has its coordinate
+`i < low_j` at the slot of its segment the parameter words name and each
+later coordinate the constant one or zero its bit names, and its value is
+the slot of its segment its value word names.
 
 Nothing assumes the named cells or slots are distinct. The readings are
 `Decode.Lawful` with the constant one read as one.
@@ -100,6 +105,93 @@ theorem chain_prod (E f : Nat → F) (o : F) (n : Nat)
 
 end algebra
 
+/-! ## Positions -/
+
+section positions
+variable (ps : List Nat)
+
+/-- Parameter word `i`. -/
+def g (i : Nat) : Nat := ps.getD i 0
+def dn : Nat := g ps 1
+def mn : Nat := g ps 2
+def kn : Nat := g ps 3
+def npn : Nat := g ps 6
+def nPr : Nat := g ps 7
+def nSl : Nat := 4 + dn ps + 2 * mn ps + 3 * kn ps
+/-- The first cell of the prior reads. -/
+def pB : Nat := 2 + nSl ps
+/-- The cell holding one. -/
+def kN : Nat := pB ps + nPr ps
+def h0N : Nat := kN ps + 1 + npn ps * dn ps + 2 * mn ps
+/-- The first cell of the region rows. -/
+def r0N : Nat := h0N ps + 2 * npn ps
+/-- Parameter word `t` of prior `j`. -/
+def pwN (j t : Nat) : Nat := g ps (8 + nSl ps + kn ps + 6 * j + t)
+/-- The cell of prior `j`'s coordinate `i < low_j`. -/
+def ptN (j i : Nat) : Nat := pB ps + pwN ps j 5 + i
+/-- The cell of prior `j`'s value. -/
+def pvN (j : Nat) : Nat := pB ps + pwN ps j 5 + pwN ps j 1
+/-- The cell of `eq(p_j, rho)`. -/
+def evN (j : Nat) : Nat := kN ps + 1 + j * dn ps + (dn ps - 1)
+/-- `sCell n`. -/
+def sufN (n : Nat) : Nat := cond (mn ps - n == 0) (kN ps) (kN ps + 1 + npn ps * dn ps + mn ps + (mn ps - 1 - n))
+/-- Region `m`'s `outer_vars`. -/
+def nv (m : Nat) : Nat := g ps (8 + nSl ps + m)
+
+theorem nat_min (a b : Nat) : Nat.min a b = min a b := rfl
+
+/-- `Ex.ite` as `cond`, whose test `simp` can rewrite (an `if` carries a
+    `Decidable` instance of the unrewritten test). -/
+theorem ev_ite (ps env : List Nat) (c a b : Ex) :
+    (Ex.ite c a b).eval ps env = cond (c.eval ps env == 0) (b.eval ps env) (a.eval ps env) := by
+  simp only [Ex.eval]; split <;> simp_all
+
+theorem ev_bit (ps env : List Nat) (a b : Ex) :
+    (Ex.bit a b).eval ps env = cond ((a.eval ps env).testBit (b.eval ps env)) 1 0 := by
+  simp only [Ex.eval]; split <;> simp_all
+
+theorem cond_eq_split {b : Bool} {x y z : Nat} :
+    (cond b x y = z) = ((b = true → x = z) ∧ (b = false → y = z)) := by
+  cases b <;> simp
+
+theorem eq_cond_split {b : Bool} {x y z : Nat} :
+    (z = cond b x y) = ((b = true → z = x) ∧ (b = false → z = y)) := by
+  cases b <;> simp
+
+theorem eq_ite_split {c : Prop} [Decidable c] {x y z : Nat} :
+    (z = if c then x else y) = ((c → z = x) ∧ (¬ c → z = y)) := by
+  by_cases h : c <;> simp [h]
+
+theorem ev_pw (e : Ex) (t : Nat) (env : List Nat) : (Claims.pw e t).eval ps env = pwN ps (e.eval ps env) t := by
+  simp only [Claims.pw, Claims.nSlots, Claims.dim, Claims.mx, Claims.kk, Claims.slots, Forest.P, Ex.eval, pwN, nSl, dn, mn, kn, g]
+
+theorem ev_pSeg (e : Ex) (env : List Nat) : (pSeg e).eval ps env = pwN ps (e.eval ps env) 0 := ev_pw ps e 0 env
+theorem ev_low (e : Ex) (env : List Nat) : (low e).eval ps env = pwN ps (e.eval ps env) 1 := ev_pw ps e 1 env
+theorem ev_bits (e : Ex) (env : List Nat) : (bits e).eval ps env = pwN ps (e.eval ps env) 2 := ev_pw ps e 2 env
+theorem ev_valSlot (e : Ex) (env : List Nat) : (valSlot e).eval ps env = pwN ps (e.eval ps env) 3 :=
+  ev_pw ps e 3 env
+theorem ev_cbase (e : Ex) (env : List Nat) : (cbase e).eval ps env = pwN ps (e.eval ps env) 5 := ev_pw ps e 5 env
+theorem ev_srcSlot (e i : Ex) (env : List Nat) :
+    (srcSlot e i).eval ps env = g ps (pwN ps (e.eval ps env) 4 + i.eval ps env) := by
+  simp only [srcSlot, Ex.eval, ev_pw, g]
+
+end positions
+
+/-- Evaluate the expressions of `Claims` to natural numbers; a prior's
+    parameter words stay `pwN`. -/
+macro "cev" loc:(Lean.Parser.Tactic.location)? : tactic => `(tactic| simp only [ev_ite, ev_bit, ev_pSeg, ev_low,
+      ev_bits, ev_valSlot, ev_cbase, ev_srcSlot, Ex.eval.eq_1, Ex.eval.eq_2, Ex.eval.eq_3, Ex.eval.eq_4,
+      Ex.eval.eq_5, Ex.eval.eq_6, Ex.eval.eq_7, Ex.eval.eq_8, Ex.eval.eq_9, Ex.eval.eq_10, Ex.eval.eq_13,
+      Claims.dim, Claims.mx, Claims.kk, Claims.np, Claims.nPrior, Claims.nSlots, Claims.outerVars, Claims.rd,
+      Claims.aIn, Claims.table, Claims.alpha, Claims.fOuter, Claims.rho, Claims.tau, Claims.rr, Claims.tri,
+      Claims.PB, Claims.priorPt, Claims.priorVal, Claims.K, Claims.eqE, Claims.eqT, Claims.suf, Claims.sCell,
+      Claims.H0, Claims.hT, Claims.tgt, Claims.hW, Claims.wgt, Claims.R0, Claims.prodC, Claims.termC,
+      Claims.hO, Claims.total, Claims.tailBase, Claims.after, Claims.last, Claims.isLow, Claims.bitE,
+      Claims.prevE, Claims.initSlot, Claims.finalSlot, Claims.slots, Forest.P, Forest.v,
+      eval_add, eval_sub, eval_mul, eval_div, eval_mod, eval_ofNat, List.getD_cons_zero,
+      List.getD_cons_succ, nat_min, g, dn, mn, kn, npn, nPr, nSl, pB, kN, h0N, r0N, ptN, pvN, evN, sufN,
+      nv] $(loc)?)
+
 /-! ## Cells -/
 
 section cells
@@ -125,6 +217,18 @@ theorem M_link {w w' : Seg} {a b : Nat} (h : ∀ t, t < 5 → w (8 * a + t) = w'
   rw [show a * 8 = 8 * a by omega, show b * 8 = 8 * b by omega]
   rw [show 8 * a = 8 * a + 0 by rfl, show 8 * b = 8 * b + 0 by rfl, e 0 (by omega), e 1 (by omega),
     e 2 (by omega), e 3 (by omega), e 4 (by omega)]
+
+omit [CommRing F] in
+/-- A satisfied link whose pairs hold the five words of cell `a` against those of cell `b`. -/
+theorem link_M {seg : Nat → Seg} {l : Link} (h : l.Holds seg) (h0 : 0 < l.count) (hs : l.srcBase = 0)
+    (hd : l.dstBase = 0) {s s' a b : Nat} (hss : l.srcSeg = s) (hds : l.dstSeg = s')
+    (hp : ∀ t, t < 5 → (8 * a + t, 8 * b + t) ∈ l.pairs) : M d (seg s) a = M d (seg s') b := by
+  subst hss hds
+  exact M_link fun t ht => by have := h 0 h0 _ (hp t ht); simpa [hs, hd] using this
+
+theorem mem_pair {ps env : List Nat} {e1 e2 : Ex} {x y : Nat} (h1 : e1.eval ps env = x) (h2 : e2.eval ps env = y) :
+    (x, y) ∈ (Many.one (e1, e2)).eval pairInst ps env := by
+  simp [Many.eval, pairInst, h1, h2]
 
 theorem c_eval (hd : d.Lawful) (w : Seg) (ps env : List Nat) (e : Ex) :
     Term.eval d 10 w 0 ((Claims.c e).inst ps env) = M d w (e.eval ps env) := by
@@ -167,71 +271,18 @@ theorem ccheck_eq (hd : d.Lawful) {w : Seg} {ps env : List Nat} {as bs cs : List
   rw [lin_c hd, lin_c hd, lin_c hd, limbs_zero hd] at r
   simp only [msum]; grind
 
-theorem msum_nil {w : Seg} {ps env : List Nat} : msum d w ps env [] = 0 := rfl
-theorem msum_cons {w : Seg} {ps env : List Nat} (e : Ex) (es : List Ex) :
-    msum d w ps env (e :: es) = M d w (e.eval ps env) + msum d w ps env es := rfl
+theorem mem_when {α β : Type} {inst : List Nat → List Nat → α → β} {ps env : List Nat} {c : Ex} {body : Many α}
+    {y : β} (hc : c.eval ps env ≠ 0) (h : y ∈ body.eval inst ps env) : y ∈ (Many.when c body).eval inst ps env := by
+  simp only [Many.eval, hc, ite_false]; exact h
 
 end cells
 
-/-! ## Positions -/
+/-- `omega` with the positions unfolded everywhere. -/
+macro "om" : tactic => `(tactic| ((try simp only [dn, mn, kn, npn, nPr, nSl, pB, kN, h0N, r0N, ptN, pvN, evN,
+  nv, g] at *) <;> omega))
 
-section positions
-variable (ps : List Nat)
-
-/-- Parameter word `i`. -/
-def g (i : Nat) : Nat := ps.getD i 0
-def dn : Nat := g ps 1
-def mn : Nat := g ps 2
-def kn : Nat := g ps 3
-def nPr : Nat := 4 * (dn ps + 1)
-def nSl : Nat := 4 + dn ps + 2 * mn ps + 3 * kn ps
-def nRd : Nat := nPr ps + nSl ps
-/-- The cell of `alpha_in`; the listed slots follow. -/
-def bN : Nat := 2 + nPr ps
-def kN : Nat := 2 + nRd ps
-def h0N : Nat := kN ps + 1 + 4 * dn ps + 2 * mn ps
-/-- The `main` slot of read `r`. -/
-def srcN (r : Nat) : Nat :=
-  if r < nPr ps then 32 * (r / (dn ps + 1)) + r % (dn ps + 1) else g ps (6 + (r - nPr ps))
-/-- `sCell n`. -/
-def sufN (n : Nat) : Nat := cond (mn ps - n == 0) (kN ps) (kN ps + 1 + 4 * dn ps + mn ps + (mn ps - 1 - n))
-
-theorem nat_min (a b : Nat) : Nat.min a b = min a b := rfl
-
-/-- `Ex.ite` as `cond`, whose test `simp` can rewrite (an `if` carries a
-    `Decidable` instance of the unrewritten test). -/
-theorem ev_ite (ps env : List Nat) (c a b : Ex) :
-    (Ex.ite c a b).eval ps env = cond (c.eval ps env == 0) (b.eval ps env) (a.eval ps env) := by
-  simp only [Ex.eval]; split <;> simp_all
-
-theorem ev_bit (ps env : List Nat) (a b : Ex) :
-    (Ex.bit a b).eval ps env = cond ((a.eval ps env).testBit (b.eval ps env)) 1 0 := by
-  simp only [Ex.eval]; split <;> simp_all
-
-theorem cond_eq_split {b : Bool} {x y z : Nat} :
-    (cond b x y = z) = ((b = true → x = z) ∧ (b = false → y = z)) := by
-  cases b <;> simp
-
-theorem eq_cond_split {b : Bool} {x y z : Nat} :
-    (z = cond b x y) = ((b = true → z = x) ∧ (b = false → z = y)) := by
-  cases b <;> simp
-
-theorem eq_ite_split {c : Prop} [Decidable c] {x y z : Nat} :
-    (z = if c then x else y) = ((c → z = x) ∧ (¬ c → z = y)) := by
-  by_cases h : c <;> simp [h]
-
-/-- Evaluate the expressions of `Claims` to natural numbers. -/
-macro "cev" loc:(Lean.Parser.Tactic.location)? : tactic => `(tactic| simp only [ev_ite, ev_bit, Ex.eval.eq_1, Ex.eval.eq_2, Ex.eval.eq_3, Ex.eval.eq_4,
-      Ex.eval.eq_5, Ex.eval.eq_6, Ex.eval.eq_7, Ex.eval.eq_8, Ex.eval.eq_9, Ex.eval.eq_10, Ex.eval.eq_13, Claims.dim, Claims.mx, Claims.kk, Claims.nSlots,
-      Claims.outerVars, Claims.nPrior, Claims.nReads, Claims.src, Claims.rd, Claims.priorPt, Claims.priorVal,
-      Claims.B, Claims.aIn, Claims.table, Claims.alpha, Claims.fOuter, Claims.rho, Claims.tau, Claims.rr,
-      Claims.tri, Claims.K, Claims.eqE, Claims.eqT, Claims.suf, Claims.sCell, Claims.H0, Claims.hT,
-      Claims.hW, Claims.prodC, Claims.termC, Claims.hO, Claims.total, Claims.tailBase, Claims.after,
-      Claims.last, Claims.stride, Claims.initSlot, Claims.finalSlot, Claims.slots, Forest.P, Forest.v,
-      eval_add, eval_sub, eval_mul, eval_div, eval_mod, eval_ofNat, List.getD_cons_zero,
-      List.getD_cons_succ, nat_min, g, dn, mn, kn, nPr, nSl, nRd, bN, kN, h0N, srcN, sufN] $(loc)?)
-
-end positions
+/-- Close the index side conditions of `crow_at`. -/
+macro "idx" : tactic => `(tactic| ((try simp only [List.map_cons, List.map_nil, List.cons.injEq, and_true]) <;> cev <;> first | om | (refine ⟨?_, ?_⟩ <;> om) | (simp only [cond_eq_split, eq_cond_split, eq_ite_split, beq_iff_eq, beq_eq_false_iff_ne] <;> (repeat' (first | intro _ | apply And.intro)) <;> (try trivial) <;> om)))
 
 /-! ## `head`: reads -/
 
@@ -242,56 +293,55 @@ theorem head_region (seg : Nat → Seg) (h : (head.piece ps).Holds d seg) :
     ∀ r ∈ headRows.eval TRow.inst ps [], r.Holds d 10 (seg 1) := by
   have hreg : headRegion.inst ps [] ∈ (head.piece ps).regions := by
     simp only [Piece.regions, Tmpl.piece, head]
-    exact List.mem_filterMap.2 ⟨.region (headRegion.inst ps []), mem_appR (mem_appL (mem_one _)), rfl⟩
+    exact List.mem_filterMap.2 ⟨.region (headRegion.inst ps []), mem_appR (mem_appR (mem_appL (mem_one _))), rfl⟩
   have := (h.1 _ hreg).1
   simpa [headRegion, TRegion.inst, Ex.eval] using this
 
-/-- Read `r` is a copy of its `main` slot. -/
-theorem read_link (seg : Nat → Seg) (h : (head.piece ps).Holds d seg) (r : Nat) (hr : r < nRd ps) :
-    M d (seg 0) (srcN ps r) = M d (seg 1) (2 + r) := by
-  have hr' := hr
-  simp only [nRd, nPr, nSl, dn, mn, kn, g] at hr'
+/-- Read `r` is the `main` slot its parameter word names. -/
+theorem read_at (seg : Nat → Seg) (h : (head.piece ps).Holds d seg) (r : Nat) (hr : r < nSl ps) :
+    M d (seg 1) (2 + r) = GatesSound.X d (seg 0) (g ps (8 + r)) := by
   have hl : readLink.inst ps [r / 51] ∈ (head.piece ps).links := by
     simp only [Piece.links, Tmpl.piece, head]
-    refine List.mem_filterMap.2 ⟨.link (readLink.inst ps [r / 51]), mem_appL (mem_range (j := r / 51) ?_ (mem_one _)), rfl⟩
-    cev; omega
-  have hp := h.2 _ hl 0 (by simp [readLink, TLink.inst])
-  apply M_link
-  intro t ht
-  have := hp _ (mem_range (j := r % 51) (by cev; omega) (mem_range (j := t) (by cev; omega) (mem_one _)))
-  simp only [readLink, TLink.inst, pairInst] at this
-  cev at this
-  have e : 51 * (r / 51) + r % 51 = r := by omega
-  simp only [e, Nat.zero_mul, Nat.zero_add] at this
-  unfold srcN nPr dn g
-  by_cases hc : r < 4 * (ps.getD 1 0 + 1)
-  · have hb : (4 * (ps.getD 1 0 + 1) - r == 0) = false := by simp only [beq_eq_false_iff_ne]; omega
-    simp only [hc, ↓reduceIte]; rw [hb] at this; exact this
-  · have hb : (4 * (ps.getD 1 0 + 1) - r == 0) = true := by simp only [beq_iff_eq]; omega
-    simp only [hc, ↓reduceIte]; rw [hb] at this; exact this
+    refine List.mem_filterMap.2 ⟨.link (readLink.inst ps [r / 51]),
+      mem_appR (mem_appL (mem_range (j := r / 51) ?_ (mem_one _))), rfl⟩
+    cev; om
+  rw [X_eq]
+  refine (link_M (h.2 _ hl) (by simp [readLink, TLink.inst]) (by simp [readLink, TLink.inst])
+    (by simp [readLink, TLink.inst]) (by simp [readLink, TLink.inst])
+    (by simp [readLink, TLink.inst]) fun t ht => ?_).symm
+  simp only [readLink, TLink.inst]
+  refine mem_range (j := r % 51) (by cev; om) (mem_range (j := t) (by cev; om) (mem_pair ?_ ?_)) <;>
+    cev <;> rw [Nat.div_add_mod]
 
-/-- Read `r` past the prior claims is the `main` slot its parameter word names. -/
-theorem read_slot (seg : Nat → Seg) (h : (head.piece ps).Holds d seg) (r : Nat) (h1 : nPr ps ≤ r)
-    (h2 : r < nRd ps) : M d (seg 1) (2 + r) = GatesSound.X d (seg 0) (g ps (6 + (r - nPr ps))) := by
-  rw [← read_link seg h r h2, X_eq]
-  simp only [srcN, show ¬ r < nPr ps by omega, ite_false]
+/-- `read_at` at the cells and words the caller names. -/
+theorem read_at' (seg : Nat → Seg) (h : (head.piece ps).Holds d seg) (k a b : Nat) (hk : k < nSl ps)
+    (ha : a = 2 + k) (hb : b = 8 + k) : M d (seg 1) a = GatesSound.X d (seg 0) (g ps b) := by
+  subst ha hb; exact read_at seg h k hk
 
-theorem div_mod_pt (n j i : Nat) (hi : i ≤ n) :
-    (j * (n + 1) + i) / (n + 1) = j ∧ (j * (n + 1) + i) % (n + 1) = i := by
-  rw [show j * (n + 1) + i = i + (n + 1) * j by rw [Nat.mul_comm]; omega]
-  refine ⟨?_, ?_⟩
-  · rw [Nat.add_mul_div_left _ _ (by omega), Nat.div_eq_of_lt (by omega)]; omega
-  · rw [Nat.add_mul_mod_self_left, Nat.mod_eq_of_lt (by omega)]
-
-/-- Coordinate `i ≤ dim` of prior claim `j < 4` (the value at `i = dim`) is `main` slot `32 j + i`. -/
-theorem read_prior (seg : Nat → Seg) (h : (head.piece ps).Holds d seg) (j i : Nat) (hj : j < 4)
-    (hi : i ≤ dn ps) : M d (seg 1) (2 + (j * (dn ps + 1) + i)) = GatesSound.X d (seg 0) (32 * j + i) := by
-  have hb : j * (dn ps + 1) + i < nPr ps := by
-    have : j * (dn ps + 1) ≤ 3 * (dn ps + 1) := Nat.mul_le_mul_right _ (by omega)
-    simp only [nPr]; omega
-  rw [← read_link seg h _ (by simp only [nRd]; omega), X_eq]
-  obtain ⟨e1, e2⟩ := div_mod_pt (dn ps) j i hi
-  simp only [srcN, hb, ite_true, e1, e2]
+/-- Prior `j`'s read coordinates and its value are the slots of its segment
+    its parameter words name. -/
+theorem prior_link (seg : Nat → Seg) (h : (head.piece ps).Holds d seg) (j : Nat) (hj : j < npn ps) :
+    (∀ i, i < pwN ps j 1 →
+      M d (seg 1) (ptN ps j i) = GatesSound.X d (seg (pwN ps j 0)) (g ps (pwN ps j 4 + i))) ∧
+    M d (seg 1) (pvN ps j) = GatesSound.X d (seg (pwN ps j 0)) (pwN ps j 3) := by
+  have hl : priorLink.inst ps [j] ∈ (head.piece ps).links := by
+    simp only [Piece.links, Tmpl.piece, head]
+    exact List.mem_filterMap.2 ⟨.link (priorLink.inst ps [j]),
+      mem_appL (mem_range (j := j) (by cev; om) (mem_one _)), rfl⟩
+  have L := fun {a b : Nat} (hp : ∀ t, t < 5 → (8 * a + t, 8 * b + t) ∈ (priorLink.inst ps [j]).pairs) =>
+    link_M (d := d) (h.2 _ hl) (by simp [priorLink, TLink.inst]) (by simp [priorLink, TLink.inst])
+      (by simp [priorLink, TLink.inst]) (s := pwN ps j 0) (s' := 1)
+      (by simp only [priorLink, TLink.inst]; cev) (by simp [priorLink, TLink.inst]) hp
+  refine ⟨fun i hi => ?_, ?_⟩
+  · rw [X_eq]
+    refine (L fun t ht => ?_).symm
+    simp only [priorLink, TLink.inst]
+    exact mem_appL (mem_range (j := i) (by cev; om) (mem_range (j := t) (by cev; om)
+      (mem_pair (by cev) (by cev))))
+  · rw [X_eq]
+    refine (L fun t ht => ?_).symm
+    simp only [priorLink, TLink.inst]
+    exact mem_appR (mem_range (j := t) (by cev; om) (mem_pair (by cev) (by cev)))
 
 end head
 
@@ -317,21 +367,6 @@ theorem crow_at (hd : d.Lawful) {env : List Nat} {as bs cs : List Ex} {dst : Ex}
     M d w D = (mv d w A + Limbs.eval d ka) * (mv d w B + Limbs.eval d kb) + mv d w Cs + Limbs.eval d k := by
   rw [← hD, crow_eq hd h, msum_eq hA, msum_eq hB, msum_eq hC]
 
-theorem mv_nil : mv d w [] = 0 := rfl
-theorem mv_cons (i : Nat) (is : List Nat) : mv d w (i :: is) = M d w i + mv d w is := rfl
-
-/-- `omega` with the positions unfolded everywhere. -/
-macro "om" : tactic => `(tactic| ((try simp only [dn, mn, kn, nSl, nPr, nRd, bN, kN, h0N, g] at *) <;> omega))
-
-/-- Close the index side conditions of `crow_at`. -/
-macro "idx" : tactic => `(tactic| ((try simp only [List.map_cons, List.map_nil, List.cons.injEq, and_true]) <;> cev <;> first | om | (refine ⟨?_, ?_⟩ <;> om) | (simp only [cond_eq_split, eq_cond_split, eq_ite_split, beq_iff_eq, beq_eq_false_iff_ne] <;> (repeat' (first | intro _ | apply And.intro)) <;> (try trivial) <;> om)))
-
-local macro "rv" r:term : tactic => `(tactic| (simp only [mv_cons, mv_nil, limbs_zero $r] at *))
-
-variable (hall : ∀ r ∈ headRows.eval TRow.inst ps [], r.Holds d 10 w)
-include hall
-
-omit hall in
 /-- A satisfied `ccheck`, at the cells its expressions evaluate to. -/
 theorem ccheck_at (hd : d.Lawful) {env : List Nat} {as bs cs : List Ex}
     (h : ((ccheck as bs cs).inst ps env).Holds d 10 w) {A B Cs : List Nat}
@@ -339,11 +374,13 @@ theorem ccheck_at (hd : d.Lawful) {env : List Nat} {as bs cs : List Ex}
     mv d w A * mv d w B + mv d w Cs = 0 := by
   rw [← msum_eq hA, ← msum_eq hB, ← msum_eq hC]; exact ccheck_eq hd h
 
-omit hall in
-theorem tw_mem {r : TRow} (hr : r ∈ targetRows ++ weightRows) : r.inst ps [] ∈ headRows.eval TRow.inst ps [] := by
-  refine mem_appR (mem_appR (mem_appR (mem_appR (mem_appL ?_))))
-  rw [GatesSound.ofList_eval]
-  exact List.mem_map.2 ⟨r, hr, rfl⟩
+theorem mv_nil : mv d w [] = 0 := rfl
+theorem mv_cons (i : Nat) (is : List Nat) : mv d w (i :: is) = M d w i + mv d w is := rfl
+
+local macro "rv" r:term : tactic => `(tactic| (simp only [mv_cons, mv_nil, limbs_zero $r] at *))
+
+variable (hall : ∀ r ∈ headRows.eval TRow.inst ps [], r.Holds d 10 w)
+include hall
 
 theorem one_cell (hd : d.Lawful) (hone : d.ext 1 0 0 0 0 = 1) : M d w (kN ps) = 1 := by
   have r := crow_at (A := []) (B := []) (Cs := []) (D := kN ps) hd (hall _ (mem_appL (mem_one oneRow)))
@@ -352,24 +389,46 @@ theorem one_cell (hd : d.Lawful) (hone : d.ext 1 0 0 0 0 = 1) : M d w (kN ps) = 
   have e : Limbs.eval d Forest.one = 1 := hone
   rw [r, e]; grind
 
-theorem eq_cells (hd : d.Lawful) (hone : d.ext 1 0 0 0 0 = 1) (j i : Nat) (hj : j < 4) (hi : i < dn ps) :
+/-- `E_(j,i)`: a read coordinate from its cell, a later one the constant its bit names. -/
+theorem eq_cells (hd : d.Lawful) (hone : d.ext 1 0 0 0 0 = 1) (j i : Nat) (hj : j < npn ps) (hi : i < dn ps) :
     M d w (kN ps + 1 + j * dn ps + i) =
       (if i = 0 then M d w (kN ps) else M d w (kN ps + 1 + j * dn ps + (i - 1))) *
-        (M d w (2 + (j * (dn ps + 1) + i)) + M d w (bN ps + 4 + i) + 1) := by
-  have r := crow_at (A := [if i = 0 then kN ps else kN ps + 1 + j * dn ps + (i - 1)])
-    (B := [2 + (j * (dn ps + 1) + i), bN ps + 4 + i]) (Cs := []) (D := kN ps + 1 + j * dn ps + i) hd
-    (hall _ (mem_appR (mem_appL (mem_range (j := j) (by cev; om)
-      (mem_range (j := i) (by cev; om) (mem_one eqRow)))))) (by idx) (by idx) rfl (by idx)
-  rv hd
+        ((if i < pwN ps j 1 then M d w (ptN ps j i)
+          else if (pwN ps j 2).testBit (i - pwN ps j 1) then 1 else 0) + M d w (6 + i) + 1) := by
+  have h2 := hd.char2
   have e : Limbs.eval d Forest.one = 1 := hone
-  rw [r, e]; by_cases h0 : i = 0 <;> simp only [h0, ite_true, ite_false] <;> grind
+  have mem := fun {x : Row} (hx : x ∈ (Many.app (.when isLow (.one eqLow)) (.app (.when (.ite isLow 0 bitE)
+      (.one eqSet)) (.when (.ite isLow 0 (.ite bitE 0 1)) (.one eqClear)))).eval TRow.inst ps [i, j]) =>
+    hall x (mem_appR (mem_appL (mem_range (j := j) (by cev; om) (mem_range (j := i) (by cev; om) hx))))
+  by_cases hl : i < pwN ps j 1
+  · have r := crow_at (A := [if i = 0 then kN ps else kN ps + 1 + j * dn ps + (i - 1)])
+      (B := [ptN ps j i, 6 + i]) (Cs := []) (D := kN ps + 1 + j * dn ps + i) hd
+      (mem (mem_appL (mem_when (by cev; simp [hl]) (mem_one eqLow)))) (by idx) (by idx) rfl (by idx)
+    rv hd
+    simp only [hl, ite_true]
+    rw [r, e]; by_cases h0 : i = 0 <;> simp only [h0, ite_true, ite_false] <;> grind
+  · by_cases hb : (pwN ps j 2).testBit (i - pwN ps j 1)
+    · have r := crow_at (A := [if i = 0 then kN ps else kN ps + 1 + j * dn ps + (i - 1)])
+        (B := [6 + i]) (Cs := []) (D := kN ps + 1 + j * dn ps + i) hd
+        (mem (mem_appR (mem_appL (mem_when (by cev; simp [hl, hb]) (mem_one eqSet))))) (by idx) (by idx) rfl (by idx)
+      rv hd
+      simp only [hl, hb, ite_true, ite_false]
+      have := h2 1
+      rw [r]; by_cases h0 : i = 0 <;> simp only [h0, ite_true, ite_false] <;> grind
+    · have r := crow_at (A := [if i = 0 then kN ps else kN ps + 1 + j * dn ps + (i - 1)])
+        (B := [6 + i]) (Cs := []) (D := kN ps + 1 + j * dn ps + i) hd
+        (mem (mem_appR (mem_appR (mem_when (by cev; simp [hl, hb]) (mem_one eqClear))))) (by idx) (by idx) rfl
+        (by idx)
+      rv hd
+      simp only [hl, hb, ite_false, Bool.false_eq_true]
+      rw [r, e]; by_cases h0 : i = 0 <;> simp only [h0, ite_true, ite_false] <;> grind
 
 theorem eqT_cells (hd : d.Lawful) (hone : d.ext 1 0 0 0 0 = 1) (i : Nat) (hi : i < mn ps) :
-    M d w (kN ps + 1 + 4 * dn ps + i) =
-      (if i = 0 then M d w (kN ps) else M d w (kN ps + 1 + 4 * dn ps + (i - 1))) *
-        (M d w (bN ps + 4 + dn ps + i) + M d w (bN ps + 4 + dn ps + mn ps + i) + 1) := by
-  have r := crow_at (A := [if i = 0 then kN ps else kN ps + 1 + 4 * dn ps + (i - 1)])
-    (B := [bN ps + 4 + dn ps + i, bN ps + 4 + dn ps + mn ps + i]) (Cs := []) (D := kN ps + 1 + 4 * dn ps + i) hd
+    M d w (kN ps + 1 + npn ps * dn ps + i) =
+      (if i = 0 then M d w (kN ps) else M d w (kN ps + 1 + npn ps * dn ps + (i - 1))) *
+        (M d w (6 + dn ps + i) + M d w (6 + dn ps + mn ps + i) + 1) := by
+  have r := crow_at (A := [if i = 0 then kN ps else kN ps + 1 + npn ps * dn ps + (i - 1)])
+    (B := [6 + dn ps + i, 6 + dn ps + mn ps + i]) (Cs := []) (D := kN ps + 1 + npn ps * dn ps + i) hd
     (hall _ (mem_appR (mem_appR (mem_appL (mem_range (j := i) (by cev; om) (mem_one eqTRow))))))
     (by idx) (by idx) rfl (by idx)
   rv hd
@@ -377,183 +436,224 @@ theorem eqT_cells (hd : d.Lawful) (hone : d.ext 1 0 0 0 0 = 1) (i : Nat) (hi : i
   rw [r, e]; by_cases h0 : i = 0 <;> simp only [h0, ite_true, ite_false] <;> grind
 
 theorem suf_cells (hd : d.Lawful) (hone : d.ext 1 0 0 0 0 = 1) (u : Nat) (hu : u < mn ps) :
-    M d w (kN ps + 1 + 4 * dn ps + mn ps + u) =
-      (if u = 0 then M d w (kN ps) else M d w (kN ps + 1 + 4 * dn ps + mn ps + (u - 1))) *
-        (M d w (bN ps + 4 + dn ps + mn ps + (mn ps - 1 - u)) + 1) := by
-  have r := crow_at (A := [if u = 0 then kN ps else kN ps + 1 + 4 * dn ps + mn ps + (u - 1)])
-    (B := [bN ps + 4 + dn ps + mn ps + (mn ps - 1 - u)]) (Cs := []) (D := kN ps + 1 + 4 * dn ps + mn ps + u) hd
+    M d w (kN ps + 1 + npn ps * dn ps + mn ps + u) =
+      (if u = 0 then M d w (kN ps) else M d w (kN ps + 1 + npn ps * dn ps + mn ps + (u - 1))) *
+        (M d w (6 + dn ps + mn ps + (mn ps - 1 - u)) + 1) := by
+  have r := crow_at (A := [if u = 0 then kN ps else kN ps + 1 + npn ps * dn ps + mn ps + (u - 1)])
+    (B := [6 + dn ps + mn ps + (mn ps - 1 - u)]) (Cs := []) (D := kN ps + 1 + npn ps * dn ps + mn ps + u) hd
     (hall _ (mem_appR (mem_appR (mem_appR (mem_appL (mem_range (j := u) (by cev; om) (mem_one sufRow)))))))
     (by idx) (by idx) rfl (by idx)
   rv hd
   have e : Limbs.eval d Forest.one = 1 := hone
   rw [r, e]; by_cases h0 : u = 0 <;> simp only [h0, ite_true, ite_false] <;> grind
 
-/-- `pv j` is the cell of prior claim `j`'s value. -/
-def pv (ps : List Nat) (j : Nat) : Nat := 2 + (j * (dn ps + 1) + dn ps)
-/-- `ev j` is the cell of `eq(p_j, rho)`. -/
-def ev (ps : List Nat) (j : Nat) : Nat := kN ps + 1 + j * dn ps + (dn ps - 1)
-
-theorem target_cells (hd : d.Lawful) :
-    M d w (h0N ps) = M d w (bN ps) * M d w (pv ps 3) + M d w (pv ps 2) ∧
-    M d w (h0N ps + 1) = M d w (bN ps) * M d w (h0N ps) + M d w (pv ps 1) ∧
-    M d w (h0N ps + 2) = M d w (bN ps) * M d w (h0N ps + 1) + (M d w (pv ps 0) + M d w 0) := by
-  have r0 := crow_at (A := [bN ps]) (B := [pv ps 3]) (Cs := [pv ps 2]) (D := h0N ps) hd
-    (hall _ (tw_mem (r := hornerRow (priorVal 3) [priorVal 2] (hT 0)) (by simp [targetRows]))) (by idx) (by simp only [pv, List.map_cons, List.map_nil, List.cons.injEq, and_true] <;> cev <;> (try refine ⟨?_, ?_⟩) <;> om) (by simp only [pv, List.map_cons, List.map_nil, List.cons.injEq, and_true] <;> cev <;> (try refine ⟨?_, ?_⟩) <;> om) (by idx)
-  have r1 := crow_at (A := [bN ps]) (B := [h0N ps]) (Cs := [pv ps 1]) (D := h0N ps + 1) hd
-    (hall _ (tw_mem (r := hornerRow (hT 0) [priorVal 1] (hT 1)) (by simp [targetRows]))) (by idx) (by idx) (by simp only [pv, List.map_cons, List.map_nil, List.cons.injEq, and_true] <;> cev <;> (try refine ⟨?_, ?_⟩) <;> om) (by idx)
-  have r2 := crow_at (A := [bN ps]) (B := [h0N ps + 1]) (Cs := [pv ps 0, 0]) (D := h0N ps + 2) hd
-    (hall _ (tw_mem (r := hornerRow (hT 1) [priorVal 0, 0] (hT 2)) (by simp [targetRows]))) (by idx) (by idx) (by simp only [pv, List.map_cons, List.map_nil, List.cons.injEq, and_true] <;> cev <;> (try refine ⟨?_, ?_⟩) <;> om) (by idx)
+theorem target_step (hd : d.Lawful) (t : Nat) (ht : t + 1 < npn ps) :
+    M d w (h0N ps + t) = M d w 2 *
+      (if t = 0 then M d w (pvN ps (npn ps - 1)) else M d w (h0N ps + (t - 1))) + M d w (pvN ps (npn ps - 2 - t)) := by
+  have r := crow_at (A := [2]) (B := [if t = 0 then pvN ps (npn ps - 1) else h0N ps + (t - 1)])
+    (Cs := [pvN ps (npn ps - 2 - t)]) (D := h0N ps + t) hd
+    (hall _ (mem_appR (mem_appR (mem_appR (mem_appR (mem_appL (mem_range (j := t) (by cev; om)
+      (mem_one targetStep))))))))
+    (by idx) (by idx) (by idx) (by idx)
   rv hd
-  exact ⟨by rw [r0]; grind, by rw [r1]; grind, by rw [r2]; grind⟩
+  rw [r]; by_cases h0 : t = 0 <;> simp only [h0, ite_true, ite_false] <;> grind
 
-theorem weight_cells (hd : d.Lawful) :
-    M d w (h0N ps + 3) = M d w (bN ps) * M d w (ev ps 3) + M d w (ev ps 2) ∧
-    M d w (h0N ps + 4) = M d w (bN ps) * M d w (h0N ps + 3) + M d w (ev ps 1) ∧
-    M d w (h0N ps + 5) = M d w (bN ps) * M d w (h0N ps + 4) + (M d w (ev ps 0) + M d w 1) := by
-  have r0 := crow_at (A := [bN ps]) (B := [ev ps 3]) (Cs := [ev ps 2]) (D := h0N ps + 3) hd
-    (hall _ (tw_mem (r := hornerRow (last 3) [last 2] (hW 0)) (by simp [weightRows]))) (by idx) (by simp only [ev, List.map_cons, List.map_nil, List.cons.injEq, and_true] <;> cev <;> (try refine ⟨?_, ?_⟩) <;> om) (by simp only [ev, List.map_cons, List.map_nil, List.cons.injEq, and_true] <;> cev <;> (try refine ⟨?_, ?_⟩) <;> om)
-    (by idx)
-  have r1 := crow_at (A := [bN ps]) (B := [h0N ps + 3]) (Cs := [ev ps 1]) (D := h0N ps + 4) hd
-    (hall _ (tw_mem (r := hornerRow (hW 0) [last 1] (hW 1)) (by simp [weightRows]))) (by idx) (by idx) (by simp only [ev, List.map_cons, List.map_nil, List.cons.injEq, and_true] <;> cev <;> (try refine ⟨?_, ?_⟩) <;> om) (by idx)
-  have r2 := crow_at (A := [bN ps]) (B := [h0N ps + 4]) (Cs := [ev ps 0, 1]) (D := h0N ps + 5) hd
-    (hall _ (tw_mem (r := hornerRow (hW 1) [last 0, 1] (hW 2)) (by simp [weightRows]))) (by idx) (by idx) (by simp only [ev, List.map_cons, List.map_nil, List.cons.injEq, and_true] <;> cev <;> (try refine ⟨?_, ?_⟩) <;> om) (by idx)
+theorem target_last (hd : d.Lawful) (hone : d.ext 1 0 0 0 0 = 1) :
+    M d w (h0N ps + npn ps - 1) =
+      cond (npn ps - 1 == 0) (M d w (pvN ps 0)) (M d w (h0N ps + (npn ps - 2))) + M d w 0 := by
+  have r := crow_at (A := []) (B := [cond (npn ps - 1 == 0) (pvN ps 0) (h0N ps + (npn ps - 2))])
+    (Cs := [0]) (D := h0N ps + npn ps - 1) hd
+    (hall _ (mem_appR (mem_appR (mem_appR (mem_appR (mem_appR (mem_appL (mem_one targetLast))))))))
+    rfl (by idx) (by idx) (by idx)
   rv hd
-  exact ⟨by rw [r0]; grind, by rw [r1]; grind, by rw [r2]; grind⟩
+  have e : Limbs.eval d Forest.one = 1 := hone
+  rw [r, e]; cases (npn ps - 1 == 0) <;> simp only [Bool.cond_true, Bool.cond_false] <;> grind
+
+theorem weight_step (hd : d.Lawful) (t : Nat) (ht : t + 1 < npn ps) :
+    M d w (h0N ps + npn ps + t) = M d w 2 *
+      (if t = 0 then M d w (evN ps (npn ps - 1)) else M d w (h0N ps + npn ps + (t - 1))) +
+        M d w (evN ps (npn ps - 2 - t)) := by
+  have r := crow_at (A := [2]) (B := [if t = 0 then evN ps (npn ps - 1) else h0N ps + npn ps + (t - 1)])
+    (Cs := [evN ps (npn ps - 2 - t)]) (D := h0N ps + npn ps + t) hd
+    (hall _ (mem_appR (mem_appR (mem_appR (mem_appR (mem_appR (mem_appR (mem_appL (mem_range (j := t)
+      (by cev; om) (mem_one weightStep))))))))))
+    (by idx) (by idx) (by idx) (by idx)
+  rv hd
+  rw [r]; by_cases h0 : t = 0 <;> simp only [h0, ite_true, ite_false] <;> grind
+
+theorem weight_last (hd : d.Lawful) (hone : d.ext 1 0 0 0 0 = 1) :
+    M d w (h0N ps + 2 * npn ps - 1) =
+      cond (npn ps - 1 == 0) (M d w (evN ps 0)) (M d w (h0N ps + npn ps + (npn ps - 2))) + M d w 1 := by
+  have r := crow_at (A := []) (B := [cond (npn ps - 1 == 0) (evN ps 0) (h0N ps + npn ps + (npn ps - 2))])
+    (Cs := [1]) (D := h0N ps + 2 * npn ps - 1) hd
+    (hall _ (mem_appR (mem_appR (mem_appR (mem_appR (mem_appR (mem_appR (mem_appR (mem_appL
+      (mem_one weightLast))))))))))
+    rfl (by idx) (by idx) (by idx)
+  rv hd
+  have e : Limbs.eval d Forest.one = 1 := hone
+  rw [r, e]; cases (npn ps - 1 == 0) <;> simp only [Bool.cond_true, Bool.cond_false] <;> grind
 
 /-- `tc m t` is the cell of component `t` of region `m`'s finals. -/
-def tc (ps : List Nat) (m t : Nat) : Nat := bN ps + 4 + dn ps + 2 * mn ps + 3 * m + t
-/-- `nv m` is region `m`'s `outer_vars`. -/
-def nv (ps : List Nat) (m : Nat) : Nat := g ps (6 + nSl ps + m)
+def tc (ps : List Nat) (m t : Nat) : Nat := 6 + dn ps + 2 * mn ps + 3 * m + t
 
 theorem region_cells (hd : d.Lawful) (m : Nat) (hm : m < kn ps) :
-    M d w (h0N ps + 6 + 2 * m) = M d w (tc ps m 0) * M d w (tc ps m 1) ∧
-    M d w (h0N ps + 7 + 2 * m) = (M d w (h0N ps + 6 + 2 * m) + M d w (tc ps m 2)) * M d w (sufN ps (nv ps m)) := by
+    M d w (r0N ps + 2 * m) = M d w (tc ps m 0) * M d w (tc ps m 1) ∧
+    M d w (r0N ps + 1 + 2 * m) = (M d w (r0N ps + 2 * m) + M d w (tc ps m 2)) * M d w (sufN ps (nv ps m)) := by
   have mr := fun {x : TRow} (hx : x.inst ps [m] ∈ (Many.app (.one prodRow) (.one termRow)).eval TRow.inst ps [m]) =>
-    hall _ (mem_appR (mem_appR (mem_appR (mem_appR (mem_appR (mem_appL (mem_range (j := m) (by cev; om) hx)))))))
-  have r0 := crow_at (A := [tc ps m 0]) (B := [tc ps m 1]) (Cs := []) (D := h0N ps + 6 + 2 * m) hd
-    (mr (mem_appL (mem_one prodRow))) (by simp only [tc, List.map_cons, List.map_nil, List.cons.injEq, and_true] <;> cev <;> (try refine ⟨?_, ?_⟩) <;> om) (by simp only [tc, List.map_cons, List.map_nil, List.cons.injEq, and_true] <;> cev <;> (try refine ⟨?_, ?_⟩) <;> om) rfl (by idx)
-  have r1 := crow_at (A := [h0N ps + 6 + 2 * m, tc ps m 2]) (B := [sufN ps (nv ps m)]) (Cs := [])
-    (D := h0N ps + 7 + 2 * m) hd (mr (mem_appR (mem_one termRow))) (by simp only [tc, List.map_cons, List.map_nil, List.cons.injEq, and_true] <;> cev <;> (try refine ⟨?_, ?_⟩) <;> om)
-    (by simp only [List.map_cons, List.map_nil, List.cons.injEq, and_true, nv] <;> cev <;> rfl)
+    hall _ (mem_appR (mem_appR (mem_appR (mem_appR (mem_appR (mem_appR (mem_appR (mem_appR (mem_appL
+      (mem_range (j := m) (by cev; om) hx))))))))))
+  have r0 := crow_at (A := [tc ps m 0]) (B := [tc ps m 1]) (Cs := []) (D := r0N ps + 2 * m) hd
+    (mr (mem_appL (mem_one prodRow)))
+    (by simp only [tc, List.map_cons, List.map_nil, List.cons.injEq, and_true] <;> cev <;> om)
+    (by simp only [tc, List.map_cons, List.map_nil, List.cons.injEq, and_true] <;> cev <;> om) rfl (by idx)
+  have r1 := crow_at (A := [r0N ps + 2 * m, tc ps m 2]) (B := [sufN ps (nv ps m)]) (Cs := [])
+    (D := r0N ps + 1 + 2 * m) hd (mr (mem_appR (mem_one termRow)))
+    (by simp only [tc, List.map_cons, List.map_nil, List.cons.injEq, and_true] <;> cev <;> (try refine ⟨?_, ?_⟩) <;> om)
+    (by simp only [List.map_cons, List.map_nil, List.cons.injEq, and_true] <;> cev)
     rfl (by idx)
   rv hd
   exact ⟨by rw [r0]; grind, by rw [r1]; grind⟩
 
 theorem outer_cells (hd : d.Lawful) (t : Nat) (ht : t + 1 < kn ps) :
-    M d w (h0N ps + 6 + 2 * kn ps + t) = M d w (bN ps + 2) *
-      (if t = 0 then M d w (h0N ps + 7 + 2 * (kn ps - 1)) else M d w (h0N ps + 6 + 2 * kn ps + (t - 1))) +
-      M d w (h0N ps + 7 + 2 * (kn ps - 2 - t)) := by
-  have r := crow_at (A := [bN ps + 2])
-    (B := [if t = 0 then h0N ps + 7 + 2 * (kn ps - 1) else h0N ps + 6 + 2 * kn ps + (t - 1)])
-    (Cs := [h0N ps + 7 + 2 * (kn ps - 2 - t)]) (D := h0N ps + 6 + 2 * kn ps + t) hd
-    (hall _ (mem_appR (mem_appR (mem_appR (mem_appR (mem_appR (mem_appR (mem_appL
-      (mem_range (j := t) (by cev; om) (mem_one outerRow))))))))))
+    M d w (r0N ps + 2 * kn ps + t) = M d w 4 *
+      (if t = 0 then M d w (r0N ps + 1 + 2 * (kn ps - 1)) else M d w (r0N ps + 2 * kn ps + (t - 1))) +
+      M d w (r0N ps + 1 + 2 * (kn ps - 2 - t)) := by
+  have r := crow_at (A := [4])
+    (B := [if t = 0 then r0N ps + 1 + 2 * (kn ps - 1) else r0N ps + 2 * kn ps + (t - 1)])
+    (Cs := [r0N ps + 1 + 2 * (kn ps - 2 - t)]) (D := r0N ps + 2 * kn ps + t) hd
+    (hall _ (mem_appR (mem_appR (mem_appR (mem_appR (mem_appR (mem_appR (mem_appR (mem_appR (mem_appR
+      (mem_appL (mem_range (j := t) (by cev; om) (mem_one outerRow)))))))))))))
     (by idx) (by idx) (by idx) (by idx)
   rv hd
   rw [r]; by_cases h0 : t = 0 <;> simp only [h0, ite_true, ite_false] <;> grind
 
 theorem outer_check (hd : d.Lawful) :
-    M d w (kN ps + 1 + 4 * dn ps + (mn ps - 1)) *
-      M d w (cond (kn ps - 1 == 0) (h0N ps + 7) (h0N ps + 6 + 2 * kn ps + (kn ps - 2))) + M d w (bN ps + 3) = 0 := by
-  have r := ccheck_at (A := [kN ps + 1 + 4 * dn ps + (mn ps - 1)])
-    (B := [cond (kn ps - 1 == 0) (h0N ps + 7) (h0N ps + 6 + 2 * kn ps + (kn ps - 2))]) (Cs := [bN ps + 3]) hd
-    (hall _ (mem_appR (mem_appR (mem_appR (mem_appR (mem_appR (mem_appR (mem_appR (mem_one outerCheck)))))))))
+    M d w (kN ps + 1 + npn ps * dn ps + (mn ps - 1)) *
+      M d w (cond (kn ps - 1 == 0) (r0N ps + 1) (r0N ps + 2 * kn ps + (kn ps - 2))) + M d w 5 = 0 := by
+  have r := ccheck_at (A := [kN ps + 1 + npn ps * dn ps + (mn ps - 1)])
+    (B := [cond (kn ps - 1 == 0) (r0N ps + 1) (r0N ps + 2 * kn ps + (kn ps - 2))]) (Cs := [5]) hd
+    (hall _ (mem_appR (mem_appR (mem_appR (mem_appR (mem_appR (mem_appR (mem_appR (mem_appR (mem_appR
+      (mem_appR (mem_one outerCheck))))))))))))
     (by idx) (by idx) (by idx)
   simp only [mv_cons, mv_nil] at r
   grind
 
 end rows
 
+/-! ## Algebra of the Horner rows -/
+
+section horner
+variable {F : Type} [CommRing F]
+
+/-- Horner's rule over `N ≥ 1` terms, last first, plus `c`. -/
+theorem horner_np (gam c T : F) (s Y : Nat → F) (N : Nat) (hN : 1 ≤ N)
+    (h0 : 2 ≤ N → Y 0 = gam * s (N - 1) + s (N - 2))
+    (hs : ∀ m, m + 2 < N → Y (m + 1) = gam * Y m + s (N - 3 - m))
+    (hT : T = cond (N - 1 == 0) (s 0) (Y (N - 2)) + c) :
+    T = c + sumTo (fun i => gam ^ i * s i) N := by
+  by_cases h1 : N = 1
+  · subst h1
+    simp only [Nat.sub_self, BEq.rfl, Bool.cond_true] at hT
+    rw [hT]; simp only [sumTo, Semiring.pow_zero]; grind
+  · have hb : (N - 1 == 0) = false := by simp only [beq_eq_false_iff_ne]; omega
+    rw [hT, hb, Bool.cond_false, horner_top gam s Y N (by omega) (h0 (by omega)) hs]; grind
+
+end horner
+
 /-! ## `head`: what it states -/
 
 section spec
-variable {F : Type} [CommRing F] (d : Decode F) (w : Seg) (ps : List Nat)
+variable {F : Type} [CommRing F] (d : Decode F) (w : Seg) (seg : Nat → Seg) (ps : List Nat)
 
 /-- The `main` slot parameter word `i` names. -/
 def V (i : Nat) : F := GatesSound.X d w (g ps i)
 
-/-- The four prior claims, as `main` holds them: claim `j`'s point at `32 j + i`, its value at `32 j + dim`. -/
-def priorsOf : List (List F × F) :=
-  (List.range 4).map fun j =>
-    ((List.range (dn ps)).map fun i => GatesSound.X d w (32 * j + i), GatesSound.X d w (32 * j + dn ps))
+/-- Coordinate `i` of prior `j`: below `low_j` the slot of its segment its
+    parameter words name, past it the constant one or zero its bit names. -/
+def coordOf (j i : Nat) : F :=
+  if i < pwN ps j 1 then GatesSound.X d (seg (pwN ps j 0)) (g ps (pwN ps j 4 + i))
+  else if (pwN ps j 2).testBit (i - pwN ps j 1) then 1 else 0
 
-def rhoOf : List F := (List.range (dn ps)).map fun i => V d w ps (10 + i)
-def tauOf : List F := (List.range (mn ps)).map fun i => V d w ps (10 + dn ps + i)
-def rOf : List F := (List.range (mn ps)).map fun i => V d w ps (10 + dn ps + mn ps + i)
+/-- The prior claims: point and value of each, from the segments that hold them. -/
+def priorsOf : List (List F × F) :=
+  (List.range (npn ps)).map fun j =>
+    ((List.range (dn ps)).map (coordOf d seg ps j), GatesSound.X d (seg (pwN ps j 0)) (pwN ps j 3))
+
+def rhoOf : List F := (List.range (dn ps)).map fun i => V d w ps (12 + i)
+def tauOf : List F := (List.range (mn ps)).map fun i => V d w ps (12 + dn ps + i)
+def rOf : List F := (List.range (mn ps)).map fun i => V d w ps (12 + dn ps + mn ps + i)
 /-- The regions' `outer_vars`, word regions first. -/
 def nsOf : List Nat := (List.range (kn ps)).map (nv ps)
 /-- The regions' finals `(va, vb, vc)`. -/
 def finalsOf : List (F × F × F) :=
   (List.range (kn ps)).map fun m =>
-    (V d w ps (10 + dn ps + 2 * mn ps + 3 * m), V d w ps (10 + dn ps + 2 * mn ps + 3 * m + 1),
-      V d w ps (10 + dn ps + 2 * mn ps + 3 * m + 2))
+    (V d w ps (12 + dn ps + 2 * mn ps + 3 * m), V d w ps (12 + dn ps + 2 * mn ps + 3 * m + 1),
+      V d w ps (12 + dn ps + 2 * mn ps + 3 * m + 2))
 
-variable {d w ps}
+variable {d w seg ps}
 
-theorem read_at (seg : Nat → Seg) (h : (head.piece ps).Holds d seg) (k : Nat) (hk : k < nSl ps) :
-    M d (seg 1) (bN ps + k) = V d (seg 0) ps (6 + k) := by
-  have := read_slot seg h (nPr ps + k) (by omega) (by simp only [nRd]; omega)
-  simp only [bN, V] at this ⊢
-  rw [show 2 + nPr ps + k = 2 + (nPr ps + k) by omega, this, show nPr ps + k - nPr ps = k by omega]
-
-theorem read_at' (seg : Nat → Seg) (h : (head.piece ps).Holds d seg) (k a b : Nat) (hk : k < nSl ps)
-    (ha : a = bN ps + k) (hb : b = 6 + k) : M d (seg 1) a = V d (seg 0) ps b := by
-  subst ha hb; exact read_at seg h k hk
-
-/-- What `head` states, at the slots of `main` it reads. -/
-theorem head_spec (hd : d.Lawful) (hone : d.ext 1 0 0 0 0 = 1) (seg : Nat → Seg)
-    (h : (head.piece ps).Holds d seg) (hdim : 0 < dn ps) (hmx : 0 < mn ps) (hk : 0 < kn ps) :
-    outerExpected (nsOf ps) (finalsOf d (seg 0) ps) (tauOf d (seg 0) ps) (rOf d (seg 0) ps) (V d (seg 0) ps 8)
-        (V d (seg 0) ps 9) = 0 ∧
-    M d (seg 1) (h0N ps + 2) =
-      M d (seg 1) 0 + sumIdx (fun i (z : List F × F) => pow (V d (seg 0) ps 6) i * z.2) 0 (priorsOf d (seg 0) ps) ∧
-    M d (seg 1) (h0N ps + 5) =
-      M d (seg 1) 1 + priorWeight (priorsOf d (seg 0) ps) (V d (seg 0) ps 6) (rhoOf d (seg 0) ps) := by
+/-- What `head` states, at the slots it reads. -/
+theorem head_spec (hd : d.Lawful) (hone : d.ext 1 0 0 0 0 = 1)
+    (h : (head.piece ps).Holds d seg) (hdim : 0 < dn ps) (hmx : 0 < mn ps) (hk : 0 < kn ps) (hnp : 0 < npn ps) :
+    outerExpected (nsOf ps) (finalsOf d (seg 0) ps) (tauOf d (seg 0) ps) (rOf d (seg 0) ps) (V d (seg 0) ps 10)
+        (V d (seg 0) ps 11) = 0 ∧
+    M d (seg 1) (h0N ps + npn ps - 1) =
+      M d (seg 1) 0 + sumIdx (fun i (z : List F × F) => pow (V d (seg 0) ps 8) i * z.2) 0 (priorsOf d seg ps) ∧
+    M d (seg 1) (h0N ps + 2 * npn ps - 1) =
+      M d (seg 1) 1 + priorWeight (priorsOf d seg ps) (V d (seg 0) ps 8) (rhoOf d (seg 0) ps) := by
   have hall := head_region seg h
   have h2 := hd.char2
   have one := one_cell hall hd hone
   have rd := fun k a b hk ha hb => read_at' (d := d) (ps := ps) seg h k a b hk ha hb
   have hsl : ∀ k, k < 4 + dn ps + 2 * mn ps + 3 * kn ps → k < nSl ps := fun k hk => by simp only [nSl]; omega
+  have ha : M d (seg 1) 2 = V d (seg 0) ps 8 := rd 0 2 8 (hsl _ (by omega)) rfl rfl
   -- eq(p_j, rho)
-  have hE : ∀ j, j < 4 → M d (seg 1) (ev ps j) =
-      Dsig.Spine.Sumcheck.eqEval ((List.range (dn ps)).map fun i => GatesSound.X d (seg 0) (32 * j + i))
-        (rhoOf d (seg 0) ps) := by
+  have hE : ∀ j, j < npn ps → M d (seg 1) (evN ps j) =
+      Dsig.Spine.Sumcheck.eqEval ((List.range (dn ps)).map (coordOf d seg ps j)) (rhoOf d (seg 0) ps) := by
     intro j hj
     rw [rhoOf, eqEval_range h2]
     have c := chain_prod (fun i => M d (seg 1) (kN ps + 1 + j * dn ps + i))
-      (fun i => M d (seg 1) (2 + (j * (dn ps + 1) + i)) + M d (seg 1) (bN ps + 4 + i) + 1) 1 (dn ps)
+      (fun i => (if i < pwN ps j 1 then M d (seg 1) (ptN ps j i)
+          else if (pwN ps j 2).testBit (i - pwN ps j 1) then 1 else 0) + M d (seg 1) (6 + i) + 1) 1 (dn ps)
       (fun i hi => by
         rw [eq_cells hall hd hone j i hj hi]
         by_cases h0 : i = 0 <;> simp only [h0, ite_true, ite_false, one]) (dn ps - 1) (by omega)
-    simp only [ev]
+    simp only [evN]
     rw [c, show dn ps - 1 + 1 = dn ps by omega]
-    have : ∀ t, t < dn ps → M d (seg 1) (2 + (j * (dn ps + 1) + t)) + M d (seg 1) (bN ps + 4 + t) + 1 =
-        1 + GatesSound.X d (seg 0) (32 * j + t) + V d (seg 0) ps (10 + t) := by
+    have : ∀ t, t < dn ps → (if t < pwN ps j 1 then M d (seg 1) (ptN ps j t)
+          else if (pwN ps j 2).testBit (t - pwN ps j 1) then 1 else 0) + M d (seg 1) (6 + t) + 1 =
+        1 + coordOf d seg ps j t + V d (seg 0) ps (12 + t) := by
       intro t ht
-      rw [read_prior seg h j t hj (by omega), rd (4 + t) (bN ps + 4 + t) (10 + t) (hsl _ (by omega)) (by omega) (by omega)]
-      grind
+      rw [rd (4 + t) (6 + t) (12 + t) (hsl _ (by omega)) (by omega) (by omega)]
+      by_cases hl : t < pwN ps j 1
+      · simp only [coordOf, hl, ite_true]
+        rw [(prior_link seg h j hj).1 t hl]
+        simp only [V]; grind
+      · simp only [coordOf, hl, ite_false]; simp only [V]; grind
     rw [prodTo_congr this]; grind
   -- eq(tau, r)
-  have hQ : M d (seg 1) (kN ps + 1 + 4 * dn ps + (mn ps - 1)) =
+  have hQ : M d (seg 1) (kN ps + 1 + npn ps * dn ps + (mn ps - 1)) =
       Dsig.Spine.Sumcheck.eqEval (tauOf d (seg 0) ps) (rOf d (seg 0) ps) := by
     rw [tauOf, rOf, eqEval_range h2]
-    have c := chain_prod (fun i => M d (seg 1) (kN ps + 1 + 4 * dn ps + i))
-      (fun i => M d (seg 1) (bN ps + 4 + dn ps + i) + M d (seg 1) (bN ps + 4 + dn ps + mn ps + i) + 1) 1 (mn ps)
+    have c := chain_prod (fun i => M d (seg 1) (kN ps + 1 + npn ps * dn ps + i))
+      (fun i => M d (seg 1) (6 + dn ps + i) + M d (seg 1) (6 + dn ps + mn ps + i) + 1) 1 (mn ps)
       (fun i hi => by
         rw [eqT_cells hall hd hone i hi]
         by_cases h0 : i = 0 <;> simp only [h0, ite_true, ite_false, one]) (mn ps - 1) (by omega)
     rw [c, show mn ps - 1 + 1 = mn ps by omega]
-    have : ∀ t, t < mn ps → M d (seg 1) (bN ps + 4 + dn ps + t) + M d (seg 1) (bN ps + 4 + dn ps + mn ps + t) + 1 =
-        1 + V d (seg 0) ps (10 + dn ps + t) + V d (seg 0) ps (10 + dn ps + mn ps + t) := by
+    have : ∀ t, t < mn ps → M d (seg 1) (6 + dn ps + t) + M d (seg 1) (6 + dn ps + mn ps + t) + 1 =
+        1 + V d (seg 0) ps (12 + dn ps + t) + V d (seg 0) ps (12 + dn ps + mn ps + t) := by
       intro t ht
-      rw [rd (4 + dn ps + t) (bN ps + 4 + dn ps + t) (10 + dn ps + t) (hsl _ (by omega)) (by omega) (by omega),
-        rd (4 + dn ps + mn ps + t) (bN ps + 4 + dn ps + mn ps + t) (10 + dn ps + mn ps + t) (hsl _ (by omega)) (by omega) (by omega)]
-      grind
+      rw [rd (4 + dn ps + t) (6 + dn ps + t) (12 + dn ps + t) (hsl _ (by omega)) (by omega) (by omega),
+        rd (4 + dn ps + mn ps + t) (6 + dn ps + mn ps + t) (12 + dn ps + mn ps + t) (hsl _ (by omega)) (by omega)
+          (by omega)]
+      simp only [V]; grind
     rw [prodTo_congr this]; grind
   -- suffix r n
-  have hR : ∀ t, t < mn ps → M d (seg 1) (bN ps + 4 + dn ps + mn ps + t) = V d (seg 0) ps (10 + dn ps + mn ps + t) :=
-    fun t ht => rd (4 + dn ps + mn ps + t) (bN ps + 4 + dn ps + mn ps + t) (10 + dn ps + mn ps + t) (hsl _ (by omega)) (by omega) (by omega)
-  have hS : ∀ u, u < mn ps → M d (seg 1) (kN ps + 1 + 4 * dn ps + mn ps + u) =
+  have hR : ∀ t, t < mn ps → M d (seg 1) (6 + dn ps + mn ps + t) = V d (seg 0) ps (12 + dn ps + mn ps + t) :=
+    fun t ht => rd (4 + dn ps + mn ps + t) (6 + dn ps + mn ps + t) (12 + dn ps + mn ps + t) (hsl _ (by omega))
+      (by omega) (by omega)
+  have hS : ∀ u, u < mn ps → M d (seg 1) (kN ps + 1 + npn ps * dn ps + mn ps + u) =
       suffix (rOf d (seg 0) ps) (mn ps - 1 - u) := by
     intro u
     induction u with
@@ -581,242 +681,161 @@ theorem head_spec (hd : d.Lawful) (hone : d.ext 1 0 0 0 0 = 1) (seg : Nat → Se
       simp only [sufN, this, Bool.cond_false]
       rw [hS _ (by omega), show mn ps - 1 - (mn ps - 1 - n) = n by omega]
   -- the region terms
-  have hT : ∀ m, m < kn ps → M d (seg 1) (h0N ps + 7 + 2 * m) =
-      (V d (seg 0) ps (10 + dn ps + 2 * mn ps + 3 * m) * V d (seg 0) ps (10 + dn ps + 2 * mn ps + 3 * m + 1) +
-        V d (seg 0) ps (10 + dn ps + 2 * mn ps + 3 * m + 2)) * suffix (rOf d (seg 0) ps) (nv ps m) := by
+  have hT : ∀ m, m < kn ps → M d (seg 1) (r0N ps + 1 + 2 * m) =
+      (V d (seg 0) ps (12 + dn ps + 2 * mn ps + 3 * m) * V d (seg 0) ps (12 + dn ps + 2 * mn ps + 3 * m + 1) +
+        V d (seg 0) ps (12 + dn ps + 2 * mn ps + 3 * m + 2)) * suffix (rOf d (seg 0) ps) (nv ps m) := by
     intro m hm
     obtain ⟨r0, r1⟩ := region_cells hall hd m hm
-    have t0 := rd (4 + dn ps + 2 * mn ps + 3 * m) (tc ps m 0) _ (hsl _ (by omega)) (by simp only [tc]; omega) rfl
-    have t1 := rd (4 + dn ps + 2 * mn ps + 3 * m + 1) (tc ps m 1) _ (hsl _ (by omega)) (by simp only [tc]; omega) rfl
-    have t2 := rd (4 + dn ps + 2 * mn ps + 3 * m + 2) (tc ps m 2) _ (hsl _ (by omega)) (by simp only [tc]; omega) rfl
+    have t0 := rd (4 + dn ps + 2 * mn ps + 3 * m) (tc ps m 0) (12 + dn ps + 2 * mn ps + 3 * m) (hsl _ (by omega))
+      (by simp only [tc]; omega) (by omega)
+    have t1 := rd (4 + dn ps + 2 * mn ps + 3 * m + 1) (tc ps m 1) (12 + dn ps + 2 * mn ps + 3 * m + 1)
+      (hsl _ (by omega)) (by simp only [tc]; omega) (by omega)
+    have t2 := rd (4 + dn ps + 2 * mn ps + 3 * m + 2) (tc ps m 2) (12 + dn ps + 2 * mn ps + 3 * m + 2)
+      (hsl _ (by omega)) (by simp only [tc]; omega) (by omega)
     rw [r1, r0, t0, t1, t2, hSn]
-    simp only [show 6 + (4 + dn ps + 2 * mn ps + 3 * m) = 10 + dn ps + 2 * mn ps + 3 * m by omega,
-      show 6 + (4 + dn ps + 2 * mn ps + 3 * m + 1) = 10 + dn ps + 2 * mn ps + 3 * m + 1 by omega,
-      show 6 + (4 + dn ps + 2 * mn ps + 3 * m + 2) = 10 + dn ps + 2 * mn ps + 3 * m + 2 by omega]
+    rfl
   -- Horner's rule over the terms
-  have alpha := rd 2 (bN ps + 2) 8 (hsl _ (by omega)) rfl rfl
-  have hTot : M d (seg 1) (cond (kn ps - 1 == 0) (h0N ps + 7) (h0N ps + 6 + 2 * kn ps + (kn ps - 2))) =
-      sumTo (fun i => V d (seg 0) ps 8 ^ i * M d (seg 1) (h0N ps + 7 + 2 * i)) (kn ps) := by
+  have alpha := rd 2 4 10 (hsl _ (by omega)) rfl rfl
+  have hTot : M d (seg 1) (cond (kn ps - 1 == 0) (r0N ps + 1) (r0N ps + 2 * kn ps + (kn ps - 2))) =
+      sumTo (fun i => V d (seg 0) ps 10 ^ i * M d (seg 1) (r0N ps + 1 + 2 * i)) (kn ps) := by
     by_cases h1 : kn ps = 1
     · have : (kn ps - 1 == 0) = true := by simp only [beq_iff_eq]; omega
       simp only [h1, sumTo, Semiring.pow_zero]
       grind
     · have : (kn ps - 1 == 0) = false := by simp only [beq_eq_false_iff_ne]; omega
       simp only [this, Bool.cond_false]
-      have ht := horner_top (V d (seg 0) ps 8) (fun i => M d (seg 1) (h0N ps + 7 + 2 * i))
-        (fun t => M d (seg 1) (h0N ps + 6 + 2 * kn ps + t)) (kn ps) (by omega)
+      have ht := horner_top (V d (seg 0) ps 10) (fun i => M d (seg 1) (r0N ps + 1 + 2 * i))
+        (fun t => M d (seg 1) (r0N ps + 2 * kn ps + t)) (kn ps) (by omega)
         (by
           have := outer_cells hall hd 0 (by omega)
           simp only [ite_true] at this
-          rw [this, alpha, show kn ps - 2 - 0 = kn ps - 2 by omega])
+          rw [this, alpha, show kn ps - 2 - 0 = kn ps - 2 by omega]; rfl)
         (fun t ht => by
           have := outer_cells hall hd (t + 1) (by omega)
           simp only [Nat.add_one_ne_zero, ite_false, Nat.add_sub_cancel] at this
-          rw [this, alpha, show kn ps - 2 - (t + 1) = kn ps - 3 - t by omega])
+          rw [this, alpha, show kn ps - 2 - (t + 1) = kn ps - 3 - t by omega]; rfl)
       exact ht
   have chk := outer_check hall hd
-  rw [hQ, hTot, rd 3 (bN ps + 3) 9 (hsl _ (by omega)) rfl rfl] at chk
+  rw [hQ, hTot, rd 3 5 11 (hsl _ (by omega)) rfl rfl] at chk
   refine ⟨?_, ?_, ?_⟩
   · simp only [outerExpected, nsOf, finalsOf, List.zip_map', sumIdx_range]
-    have e : sumTo (fun m => (V d (seg 0) ps (10 + dn ps + 2 * mn ps + 3 * m) *
-          V d (seg 0) ps (10 + dn ps + 2 * mn ps + 3 * m + 1) + V d (seg 0) ps (10 + dn ps + 2 * mn ps + 3 * m + 2)) *
-        (pow (V d (seg 0) ps 8) m * Dsig.Spine.Sumcheck.eqEval (tauOf d (seg 0) ps) (rOf d (seg 0) ps) *
+    have e : sumTo (fun m => (V d (seg 0) ps (12 + dn ps + 2 * mn ps + 3 * m) *
+          V d (seg 0) ps (12 + dn ps + 2 * mn ps + 3 * m + 1) + V d (seg 0) ps (12 + dn ps + 2 * mn ps + 3 * m + 2)) *
+        (pow (V d (seg 0) ps 10) m * Dsig.Spine.Sumcheck.eqEval (tauOf d (seg 0) ps) (rOf d (seg 0) ps) *
           suffix (rOf d (seg 0) ps) (nv ps m))) (kn ps) =
         Dsig.Spine.Sumcheck.eqEval (tauOf d (seg 0) ps) (rOf d (seg 0) ps) *
-          sumTo (fun i => V d (seg 0) ps 8 ^ i * M d (seg 1) (h0N ps + 7 + 2 * i)) (kn ps) := by
+          sumTo (fun i => V d (seg 0) ps 10 ^ i * M d (seg 1) (r0N ps + 1 + 2 * i)) (kn ps) := by
       rw [sumTo_mul_left]
       exact sumTo_congr fun m hm => by rw [hT m hm, pow_eq]; grind
-    rw [e]; grind
-  · have t := target_cells hall hd
-    simp only [priorsOf, sumIdx_range, sumTo, pow, pv] at t ⊢
-    rw [t.2.2, t.2.1, t.1, rd 0 (bN ps) 6 (hsl _ (by omega)) (by omega) rfl]
-    rw [read_prior seg h 0 (dn ps) (by omega) (Nat.le_refl _), read_prior seg h 1 (dn ps) (by omega) (Nat.le_refl _),
-      read_prior seg h 2 (dn ps) (by omega) (Nat.le_refl _), read_prior seg h 3 (dn ps) (by omega) (Nat.le_refl _)]
-    grind
-  · have t := weight_cells hall hd
-    simp only [priorWeight, priorsOf, sumIdx_range, sumTo, pow] at t ⊢
-    rw [t.2.2, t.2.1, t.1, rd 0 (bN ps) 6 (hsl _ (by omega)) (by omega) rfl, hE 0 (by omega), hE 1 (by omega),
-      hE 2 (by omega), hE 3 (by omega)]
-    grind
+    rw [e]; simp only [V] at chk ⊢; grind
+  · have t := horner_np (M d (seg 1) 2) (M d (seg 1) 0) (M d (seg 1) (h0N ps + npn ps - 1))
+      (fun m => M d (seg 1) (pvN ps m)) (fun t => M d (seg 1) (h0N ps + t)) (npn ps) hnp
+      (fun _ => by have := target_step hall hd 0 (by omega); simpa using this)
+      (fun m hm => by
+        have := target_step hall hd (m + 1) (by omega)
+        simp only [Nat.add_one_ne_zero, ite_false, Nat.add_sub_cancel] at this
+        rw [this, show npn ps - 2 - (m + 1) = npn ps - 3 - m by omega])
+      (target_last hall hd hone)
+    rw [t]
+    simp only [priorsOf, sumIdx_range]
+    congr 1
+    exact sumTo_congr fun m hm => by rw [pow_eq, ha, (prior_link seg h m hm).2]
+  · have t := horner_np (M d (seg 1) 2) (M d (seg 1) 1) (M d (seg 1) (h0N ps + 2 * npn ps - 1))
+      (fun m => M d (seg 1) (evN ps m)) (fun t => M d (seg 1) (h0N ps + npn ps + t)) (npn ps) hnp
+      (fun _ => by have := weight_step hall hd 0 (by omega); simpa using this)
+      (fun m hm => by
+        have := weight_step hall hd (m + 1) (by omega)
+        simp only [Nat.add_one_ne_zero, ite_false, Nat.add_sub_cancel] at this
+        rw [this, show npn ps - 2 - (m + 1) = npn ps - 3 - m by omega])
+      (weight_last hall hd hone)
+    rw [t]
+    simp only [priorWeight, priorsOf, sumIdx_range]
+    congr 1
+    exact sumTo_congr fun m hm => by rw [pow_eq, ha, hE m hm]
 
 /-! ## `tail` and the whole finish -/
 
 /-- `head`'s target is the inner chain's first claim. -/
-theorem target_link (seg : Nat → Seg) (h : (head.piece ps).Holds d seg) :
-    GatesSound.X d (seg 0) (g ps 4) = M d (seg 1) (h0N ps + 2) := by
+theorem target_link (h : (head.piece ps).Holds d seg) :
+    GatesSound.X d (seg 0) (g ps 4) = M d (seg 1) (h0N ps + npn ps - 1) := by
   have hl : targetLink.inst ps [] ∈ (head.piece ps).links := by
     simp only [Piece.links, Tmpl.piece, head]
-    exact List.mem_filterMap.2 ⟨.link (targetLink.inst ps []), mem_appR (mem_appR (mem_one _)), rfl⟩
-  have hp := h.2 _ hl 0 (by simp [targetLink, TLink.inst])
+    exact List.mem_filterMap.2 ⟨.link (targetLink.inst ps []), mem_appR (mem_appR (mem_appR (mem_one _))), rfl⟩
   rw [X_eq]
-  refine (M_link fun t ht => ?_).symm
-  have := hp _ (mem_range (j := t) (by simp [Ex.eval]; omega) (mem_one _))
-  have e1 : (8 * hT 2 + Forest.v 0).eval ps [t] = 8 * (h0N ps + 2) + t := by cev <;> om
-  have e2 : (8 * initSlot + Forest.v 0).eval ps [t] = 8 * g ps 4 + t := by cev
-  simp only [targetLink, TLink.inst, pairInst, e1, e2] at this
-  simp only [Ex.eval, Nat.zero_mul, Nat.zero_add] at this
-  exact this
+  refine (link_M (h.2 _ hl) (by simp [targetLink, TLink.inst]) (by simp [targetLink, TLink.inst])
+    (by simp [targetLink, TLink.inst]) (by simp [targetLink, TLink.inst])
+    (by simp [targetLink, TLink.inst]) fun t ht => ?_).symm
+  simp only [targetLink, TLink.inst]
+  exact mem_range (j := t) (by cev; om) (mem_pair (by cev) (by cev))
 
-theorem tail_spec (hd : d.Lawful) (seg : Nat → Seg) (h : (tail.piece ps).Holds d seg) :
-    GatesSound.X d (seg 0) (g ps 5) = M d (seg 1) (h0N ps + 5) * M d (seg 1) (bN ps + 1) := by
+theorem tail_spec (hd : d.Lawful) (h : (tail.piece ps).Holds d seg) :
+    GatesSound.X d (seg 0) (g ps 5) = M d (seg 1) (h0N ps + 2 * npn ps - 1) * M d (seg 1) 3 := by
   have hreg : tailRegion.inst ps [] ∈ (tail.piece ps).regions := by
     simp only [Piece.regions, Tmpl.piece, tail]
     exact List.mem_filterMap.2 ⟨.region (tailRegion.inst ps []), mem_appR (mem_one _), rfl⟩
-  have hrow := (h.1 _ hreg).1 ((ccheck [hW 2] [table] [tailBase]).inst ps []) (by simp [tailRegion, TRegion.inst, Many.eval])
+  have hrow := (h.1 _ hreg).1 ((ccheck [wgt] [table] [tailBase]).inst ps []) (by simp [tailRegion, TRegion.inst, Many.eval])
   have hl : tailLink.inst ps [] ∈ (tail.piece ps).links := by
     simp only [Piece.links, Tmpl.piece, tail]
     exact List.mem_filterMap.2 ⟨.link (tailLink.inst ps []), mem_appL (mem_one _), rfl⟩
-  have hp := h.2 _ hl 0 (by simp [tailLink, TLink.inst])
-  have l1 : M d (seg 0) (g ps 5) = M d (seg 1) (h0N ps + 6 + 3 * kn ps - 1) := M_link fun t ht => by
-    have := hp _ (mem_range (j := t) (by simp [Ex.eval]; omega) (mem_one _))
-    have e1 : (8 * finalSlot + Forest.v 0).eval ps [t] = 8 * g ps 5 + t := by cev
-    have e2 : (8 * tailBase + Forest.v 0).eval ps [t] = 8 * (h0N ps + 6 + 3 * kn ps - 1) + t := by cev <;> om
-    simp only [tailLink, TLink.inst, pairInst, e1, e2] at this
-    simp only [Ex.eval, Nat.zero_mul, Nat.zero_add] at this
-    exact this
-  have c := ccheck_at (w := seg 1) (A := [h0N ps + 5]) (B := [bN ps + 1]) (Cs := [h0N ps + 6 + 3 * kn ps - 1]) hd
+  have l1 : M d (seg 0) (g ps 5) = M d (seg 1) (r0N ps + 3 * kn ps - 1) :=
+    link_M (h.2 _ hl) (by simp [tailLink, TLink.inst]) (by simp [tailLink, TLink.inst])
+      (by simp [tailLink, TLink.inst]) (by simp [tailLink, TLink.inst])
+      (by simp [tailLink, TLink.inst]) fun t ht => by
+        simp only [tailLink, TLink.inst]
+        exact mem_range (j := t) (by cev; om) (mem_pair (by cev) (by cev))
+  have c := ccheck_at (w := seg 1) (A := [h0N ps + 2 * npn ps - 1]) (B := [3]) (Cs := [r0N ps + 3 * kn ps - 1]) hd
     (by simpa [tailRegion, TRegion.inst, Ex.eval] using hrow) (by idx) (by idx) (by idx)
   simp only [mv_cons, mv_nil] at c
   rw [X_eq, l1]
-  have b := hd.char2 (M d (seg 1) (h0N ps + 5) * M d (seg 1) (bN ps + 1))
+  have b := hd.char2 (M d (seg 1) (h0N ps + 2 * npn ps - 1) * M d (seg 1) 3)
   grind
 
 /-- **The claims finish.** On every table satisfying `head` and `tail` at the
-    same parameter words, with at least one inner round, one outer round and
-    one region:
+    same parameter words, with at least one inner round, one outer round,
+    one region and one prior claim:
 
     * the outer terminal check: `outerExpected` of the regions' `outer_vars`
       and finals at `tau`, `r`, `alpha` and `f_outer` is zero;
     * the inner target: the inner chain's first claim is cell 0 plus
-      `Σ_i alpha_in^i v_i` over the prior claims (`hidden`'s prior part);
+      `Σ_j alpha_in^j v_j` over the prior claims `priorsOf` (`hidden`'s
+      prior part);
     * the final equation: the chain's last claim `f` and `table_val` satisfy
       `f + table_val (cell 1 + priorWeight priors alpha_in rho) = 0`.
 
     These are the premises of `Dsig.Verifier.UnifiedDyn.dyn_of`'s terminal
     check (`outer`) and final equation at `w` = cell 1, with the inner
     sum-check's claim `hidden + c` when cell 0 is `hidden + c` less the prior
-    part. Who discharges the hypotheses: `hd`, `hone` the reading of
-    `BinExt320` words; `hdim`, `hmx`, `hk` the parameter words
-    `standard_claims.rs` passes (it refuses a child without inner rounds, outer
-    rounds or word regions). Cells 0 and 1 are the target piece's total and
-    the cycle fold's weight (`Dsig.Sheetpan.TargetSound.total_eq`, `cycle.rs`). -/
-theorem finish_spec (hd : d.Lawful) (hone : d.ext 1 0 0 0 0 = 1) (seg : Nat → Seg)
+    part, for the prior claims `priorsOf`: prior `j`'s point is its `low_j`
+    cells of its segment followed by the constant bits of its lift, its value
+    a cell of its segment. Who discharges the hypotheses: `hd`, `hone` the
+    reading of `BinExt320` words; `hdim`, `hmx`, `hk`, `hnp` the parameter
+    words `standard_claims.rs` passes (it refuses a child without inner
+    rounds, outer rounds or word regions, and passes its five priors). Cells
+    0 and 1 are the target piece's total and the cycle fold's weight
+    (`Dsig.Sheetpan.TargetSound.total_eq`, `cycle.rs`). -/
+theorem finish_spec (hd : d.Lawful) (hone : d.ext 1 0 0 0 0 = 1)
     (hh : (head.piece ps).Holds d seg) (ht : (tail.piece ps).Holds d seg)
-    (hdim : 0 < dn ps) (hmx : 0 < mn ps) (hk : 0 < kn ps) :
-    outerExpected (nsOf ps) (finalsOf d (seg 0) ps) (tauOf d (seg 0) ps) (rOf d (seg 0) ps) (V d (seg 0) ps 8)
-        (V d (seg 0) ps 9) = 0 ∧
+    (hdim : 0 < dn ps) (hmx : 0 < mn ps) (hk : 0 < kn ps) (hnp : 0 < npn ps) :
+    outerExpected (nsOf ps) (finalsOf d (seg 0) ps) (tauOf d (seg 0) ps) (rOf d (seg 0) ps) (V d (seg 0) ps 10)
+        (V d (seg 0) ps 11) = 0 ∧
     V d (seg 0) ps 4 =
-      M d (seg 1) 0 + sumIdx (fun i (z : List F × F) => pow (V d (seg 0) ps 6) i * z.2) 0 (priorsOf d (seg 0) ps) ∧
-    V d (seg 0) ps 5 + V d (seg 0) ps 7 *
-      (M d (seg 1) 1 + priorWeight (priorsOf d (seg 0) ps) (V d (seg 0) ps 6) (rhoOf d (seg 0) ps)) = 0 := by
-  obtain ⟨o, t, w⟩ := head_spec hd hone seg hh hdim hmx hk
-  have i := target_link seg hh
-  have f := tail_spec hd seg ht
-  have tab := read_at' seg hh 1 (bN ps + 1) 7 (by simp only [nSl]; omega) rfl rfl
+      M d (seg 1) 0 + sumIdx (fun i (z : List F × F) => pow (V d (seg 0) ps 8) i * z.2) 0 (priorsOf d seg ps) ∧
+    V d (seg 0) ps 5 + V d (seg 0) ps 9 *
+      (M d (seg 1) 1 + priorWeight (priorsOf d seg ps) (V d (seg 0) ps 8) (rhoOf d (seg 0) ps)) = 0 := by
+  obtain ⟨o, t, w⟩ := head_spec hd hone hh hdim hmx hk hnp
+  have i := target_link hh
+  have f := tail_spec hd ht
+  have tab := read_at' seg hh 1 3 9 (by simp only [nSl]; omega) rfl rfl
   refine ⟨o, ?_, ?_⟩
   · rw [show V d (seg 0) ps 4 = GatesSound.X d (seg 0) (g ps 4) from rfl, i, t]
-  · rw [show V d (seg 0) ps 5 = GatesSound.X d (seg 0) (g ps 5) from rfl, f, w, tab]
-    have := hd.char2 ((M d (seg 1) 1 + priorWeight (priorsOf d (seg 0) ps) (V d (seg 0) ps 6) (rhoOf d (seg 0) ps)) *
-      V d (seg 0) ps 7)
+  · rw [show V d (seg 0) ps 5 = GatesSound.X d (seg 0) (g ps 5) from rfl, f, w,
+      show V d (seg 0) ps 9 = GatesSound.X d (seg 0) (g ps 9) from rfl, ← tab]
+    have := hd.char2 ((M d (seg 1) 1 + priorWeight (priorsOf d seg ps) (V d (seg 0) ps 8) (rhoOf d (seg 0) ps)) *
+      M d (seg 1) 3)
     grind
 
 end spec
 
-/-! ## `lift` -/
-
-section lift
-variable {F : Type} [CommRing F] {d : Decode F} {ps : List Nat}
-
-/-- Parameter word `t` of prior claim `j`. -/
-def lw (ps : List Nat) (j t : Nat) : Nat := g ps (2 + 5 * j + t)
-
-macro "lev" loc:(Lean.Parser.Tactic.location)? : tactic => `(tactic| simp only [ev_ite, ev_bit, Ex.eval.eq_1,
-  Ex.eval.eq_2, Ex.eval.eq_3, Ex.eval.eq_4, Ex.eval.eq_5, Ex.eval.eq_6, Ex.eval.eq_7, Ex.eval.eq_8, Ex.eval.eq_9,
-  Ex.eval.eq_10, Ex.eval.eq_13, Lift.dim, Lift.cw, Lift.srcSeg, Lift.low, Lift.bits, Lift.valSlot, Lift.srcSlot,
-  Lift.pt, Lift.later, Lift.bitE, Claims.stride, Forest.P, Forest.v, eval_add, eval_sub, eval_mul, eval_ofNat,
-  List.getD_cons_zero, List.getD_cons_succ, lw, g] $(loc)?)
-
-theorem mem_when {α β : Type} {inst : List Nat → List Nat → α → β} {env : List Nat} {c : Ex} {body : Many α}
-    {y : β} (hc : c.eval ps env ≠ 0) (h : y ∈ body.eval inst ps env) : y ∈ (Many.when c body).eval inst ps env := by
-  simp only [Many.eval, hc, ite_false]; exact h
-
-/-- What `lift` states: prior claim `j`'s first `low` coordinates and its value
-    are the source segment's slots, and each later coordinate below `dim` is
-    one or zero as its bit says. Who discharges `hd`, `hone`: the reading of
-    `BinExt320` words. -/
-theorem lift_spec (hd : d.Lawful) (seg : Nat → Seg) (h : (Lift.template.piece ps).Holds d seg) (j : Nat)
-    (hj : j < 4) :
-    (∀ i, i < lw ps j 1 →
-      GatesSound.X d (seg 0) (32 * j + i) = GatesSound.X d (seg (lw ps j 0)) (g ps (lw ps j 4 + i))) ∧
-    (∀ i, lw ps j 1 ≤ i → i < g ps 1 →
-      GatesSound.X d (seg 0) (32 * j + i) =
-        if (lw ps j 2).testBit (i - lw ps j 1) then d.ext 1 0 0 0 0 else 0) ∧
-    GatesSound.X d (seg 0) (32 * j + g ps 1) = GatesSound.X d (seg (lw ps j 0)) (lw ps j 3) := by
-  have hl : Lift.link.inst ps [j] ∈ (Lift.template.piece ps).links := by
-    simp only [Piece.links, Tmpl.piece, Lift.template]
-    exact List.mem_filterMap.2 ⟨.link (Lift.link.inst ps [j]),
-      mem_appL (mem_range (j := j) (by simp [Ex.eval]; omega) (mem_one _)), rfl⟩
-  have hp := h.2 _ hl 0 (by simp [Lift.link, TLink.inst])
-  have hseg : (Lift.link.inst ps [j]).srcSeg = lw ps j 0 := by simp only [Lift.link, TLink.inst]; lev
-  have hreg : Lift.region.inst ps [] ∈ (Lift.template.piece ps).regions := by
-    simp only [Piece.regions, Tmpl.piece, Lift.template]
-    exact List.mem_filterMap.2 ⟨.region (Lift.region.inst ps []), mem_appR (mem_one _), rfl⟩
-  have hall : ∀ r ∈ Lift.rows.eval TRow.inst ps [], r.Holds d 7 (seg 0) := by
-    have := (h.1 _ hreg).1
-    simpa [Lift.region, TRegion.inst, Ex.eval] using this
-  refine ⟨fun i hi => ?_, fun i h1 h2 => ?_, ?_⟩
-  · rw [X_eq, X_eq]
-    refine (M_link fun t ht => ?_).symm
-    have := hp _ (mem_appL (mem_range (j := i) (by lev; simp only [lw, g] at hi; omega) (mem_range (j := t) (by simp [Ex.eval]; omega)
-      (mem_one _))))
-    have e1 : (8 * Lift.srcSlot (Forest.v 2) (Forest.v 1) + Forest.v 0).eval ps [t, i, j] =
-        8 * g ps (lw ps j 4 + i) + t := by lev
-    have e2 : (8 * Lift.pt (Forest.v 2) (Forest.v 1) + Forest.v 0).eval ps [t, i, j] = 8 * (32 * j + i) + t := by
-      lev
-    rw [hseg] at this
-    simp only [Lift.link, TLink.inst, pairInst, e1, e2] at this
-    simp only [Ex.eval, Nat.zero_mul, Nat.zero_add] at this
-    exact this
-  · rw [X_eq]
-    have hw : Lift.later.eval ps [i, j] ≠ 0 := by
-      lev; have : (g ps (2 + 5 * j + 1) - i == 0) = true := by simp only [beq_iff_eq, lw] at h1 ⊢; omega
-      simp only [g] at this; rw [this]; decide
-    have dst : ∀ b : Bool, (Lift.fixRow b).inst ps [i, j] ∈ Lift.rows.eval TRow.inst ps [] →
-        M d (seg 0) (32 * j + i) = Limbs.eval d (if b then Forest.one else {}) := by
-      intro b hb
-      have r := gate_eq hd (hall _ hb) (l := 0) (by simp [Ex.eval])
-      rw [lin_eval hd] at r
-      simp only [tsum, List.foldr_nil] at r
-      rw [limbs_zero hd] at r
-      have te : Term.eval d 7 (seg 0) 0 ((Lift.s (Lift.pt (Forest.v 1) (Forest.v 0))).inst ps [i, j]) =
-          M d (seg 0) (32 * j + i) := by
-        simp only [Lift.s, TTerm.inst, TLane.inst, Term.eval, LaneRef.resolve, Option.map]
-        lev
-        rw [hd.frob, cell_idx (d := d) 7 0 (32 * j + i) (32 * j + i) (seg 0) (by omega), Nat.pow_zero,
-          Semiring.pow_one]
-      rw [← te, r]; grind
-    have mem := fun (b : Bool) (hb : (Lift.fixRow b).inst ps [i, j] ∈
-        (Many.app (.when Lift.bitE (.one (Lift.fixRow true)))
-          (.when (.ite Lift.bitE 0 1) (.one (Lift.fixRow false)))).eval TRow.inst ps [i, j]) =>
-      dst b (mem_range (j := j) (by simp [Ex.eval]; omega) (mem_range (j := i) (by lev; simp only [g] at h2; omega) (mem_when hw hb)))
-    by_cases hb : (lw ps j 2).testBit (i - lw ps j 1)
-    · rw [mem true (mem_appL (mem_when (by lev; simp only [lw, g] at hb; rw [hb]; decide) (mem_one _)))]
-      simp only [hb, ite_true]; rfl
-    · rw [mem false (mem_appR (mem_when (by lev; simp only [lw, g] at hb; simp only [hb]; decide) (mem_one _)))]
-      simp only [hb, Bool.false_eq_true, ite_false, limbs_zero hd]
-  · rw [X_eq, X_eq]
-    refine (M_link fun t ht => ?_).symm
-    have := hp _ (mem_appR (mem_range (j := t) (by simp [Ex.eval]; omega) (mem_one _)))
-    have e1 : (8 * Lift.valSlot (Forest.v 1) + Forest.v 0).eval ps [t, j] = 8 * lw ps j 3 + t := by lev
-    have e2 : (8 * Lift.pt (Forest.v 1) Lift.dim + Forest.v 0).eval ps [t, j] = 8 * (32 * j + g ps 1) + t := by
-      lev
-    rw [hseg] at this
-    simp only [Lift.link, TLink.inst, pairInst, e1, e2] at this
-    simp only [Ex.eval, Nat.zero_mul, Nat.zero_add] at this
-    exact this
-
-end lift
-
-#assert_std_axioms head_spec target_link tail_spec finish_spec lift_spec
+#assert_std_axioms head_spec target_link tail_spec finish_spec
 
 end Dsig.Sheetpan.ClaimsSound
