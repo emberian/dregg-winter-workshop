@@ -399,6 +399,27 @@ pub fn q22_leaf_child() -> Result<TransparentChild<'static>, DagPcdError> {
     Ok(TransparentChild { program, statement: exec.statement, policy, proof })
 }
 
+/// The static-reads book ([`SemVmProgram::embedded_static_reads`]) run on five rows, as a
+/// transparent child at [`q22_leaf_child`]'s tier and destination, every seed fixed. Its adjacent
+/// link has a group of several hosts on one segment: the reading region's own chain, its read of
+/// the next row of the other region and its read of that region's row 0, the last two reduced on
+/// the other region's segment. The fixture `artifacts/sem_vm/transparent_static_reads/` is this
+/// child's.
+pub fn static_reads_child() -> Result<TransparentChild<'static>, SemVmError> {
+    static PROGRAM: std::sync::OnceLock<SemVmProgram> = std::sync::OnceLock::new();
+    let program = match PROGRAM.get() {
+        Some(p) => p,
+        None => {
+            let p = SemVmProgram::embedded_static_reads()?;
+            PROGRAM.get_or_init(|| p)
+        }
+    };
+    let exec = program.execute(0, 5, 0x0123_4567_89ab_cdef, 1 << 30, [0; 4], vec![])?;
+    let policy = SemBinPcsPolicy::new(BinTarget::Everyday80, dsig_binfield::Destination::Chain);
+    let proof = program.prove(&exec, &SemProveOptions::new(policy, [0x72; 32]))?;
+    Ok(TransparentChild { program, statement: exec.statement, policy, proof })
+}
+
 impl TransparentChild<'_> {
     pub fn record(&self) -> Result<TransparentChildTrace, SemVmError> {
         self.program.record_binpcs_child(&self.statement, &self.policy, &self.proof)
