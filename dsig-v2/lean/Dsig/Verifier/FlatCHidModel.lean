@@ -21,8 +21,7 @@ proves as a word claim.
 * `verify_hid_clear`: if the hiding sequence accepts at the model and every query it recorded is
   zero under the bank, the clear run accepts as the transparent batched verifier does
   (`FlatCModel.verify_spec`, ending `1`): every run's receiver at the clear environment, the
-  claims' points of the claim view's length, the claim batch on the clear claims. Runs of the
-  hash prover (kind `2`) are refused at this model until `ArxC` has its map of instances.
+  claims' points of the claim view's length, the claim batch on the clear claims.
 * `fin_binds`: the fold's query, zero under the bank, leaves every recorded query zero or `λ` a
   root of the nonzero polynomial `Σ q_i X^i` whose coefficients the transcript fixed before `λ`
   (`SealCModel.fold_binds` counts those roots).
@@ -100,7 +99,8 @@ structure HFlatEnv (F : Type) [LawfulField F] where
 /-- The clear environment under the bank `b`: the same words and challenges, each received value
 `v + b(s)`, the zero tests `false`. -/
 def HFlatEnv.clear (E : HFlatEnv F) (b : Nat → F) : FlatCModel.FlatEnv F :=
-  ⟨E.w, E.lim, fun k => wrClear (E.wr k) (E.Ph k) b, fun k => imClear (E.im k) (E.Ph k) b, E.ax,
+  ⟨E.w, E.lim, fun k => wrClear (E.wr k) (E.Ph k) b, fun k => imClear (E.im k) (E.Ph k) b,
+    fun k => axClear (E.ax k) (E.Ph k) b,
     fun k => wiClear (E.wi k) (E.Ph k) b, E.cbw, fun _ => false, fun _ h => absurd h (by simp),
     clearP b E.cbPh, E.cbch⟩
 
@@ -119,7 +119,7 @@ structure HRunOut (F : Type) where
   qs : List (BH F)
 
 /-- **Run `k`** of kind `kind` in the hiding mode: the compiled receiver at its hiding instance
-from an empty scratch list. The hash prover (kind `2`) is refused here. -/
+from an empty scratch list. -/
 noncomputable def hrunOf (E : HFlatEnv F) (k kind a b : UInt64) : HRunOut F :=
   if kind = 0 then
     let env := E.wr k.toNat
@@ -128,6 +128,10 @@ noncomputable def hrunOf (E : HFlatEnv F) (k kind a b : UInt64) : HRunOut F :=
   else if kind = 1 then
     let env := E.im k.toNat
     let r := IntMulC.receive (H := ImB env (E.Ph k.toNat) E.lim) (⟨HSt.init, []⟩ : Sh (HSt F) F)
+    ⟨r.log, r.st.ok, r.st.s, drawnOf env.ch r.st.d, r.st.qs⟩
+  else if kind = 2 then
+    let env := E.ax k.toNat
+    let r := ArxC.receive (H := AxB env (E.Ph k.toNat) E.lim) (⟨HSt.init, []⟩ : Sh (HSt F) F)
     ⟨r.log, r.st.ok, r.st.s, drawnOf env.ch r.st.d, r.st.qs⟩
   else if kind = 3 then
     let env := E.wi k.toNat
@@ -172,7 +176,7 @@ def HFlatSt.init : HFlatSt F := ⟨[], true, [], [], 0, 0, 0, 0, [], [], [], non
 /-- The hiding claim batch on the claims `cs` (not deferred, its rounds padded). -/
 noncomputable def hbatchRun (E : HFlatEnv F) (cs : List (List F × BH F)) : Sh (HSt F) F :=
   ClaimBatchC.receive (H := CbB (E.cbEnv (cs.flatMap (·.1))) E.cbPh E.lim)
-    (⟨⟨cs.map (·.2), 0, true, []⟩, []⟩ : Sh (HSt F) F) (UInt64.ofNat cs.length) false
+    (⟨⟨cs.map (·.2), 0, true, [], 0⟩, []⟩ : Sh (HSt F) F) (UInt64.ofNat cs.length) false
 
 /-- The hiding claim batch's effect. -/
 noncomputable def hbatchSt (E : HFlatEnv F) (t : HFlatSt F) : HFlatSt F :=
@@ -352,9 +356,13 @@ theorem hrun_clear (k kind a bb : UInt64) :
       (congrArg IntMulCSound.St.s W).trans (congrArg IntMulCSound.St.s e).symm,
       congrArg (drawnOf (E.im k.toNat).ch) ((congrArg IntMulCSound.St.d W).trans (congrArg IntMulCSound.St.d e).symm)⟩
   by_cases h2 : kind = 2
-  · have h3 : ¬kind = 3 := by rw [h2]; decide
-    simp only [h, hrunOf, h0, h1, h3, ↓reduceIte]
-    intro hh; simp at hh
+  · simp only [h, c, hrunOf, FlatCModel.runOf, h0, h1, eq_true h2, ↓reduceIte]
+    have e := arx_hid (E.ax k.toNat) (E.Ph k.toNat) E.lim b (⟨HSt.init, []⟩ : Sh (HSt F) F)
+    have W := FlatFS.arx_st (axClear (E.ax k.toNat) (E.Ph k.toNat) b) E.lim
+      (⟨⟨[], 0, 0, true⟩, []⟩ : Sh (ArxCSound.St F) F)
+    exact fun hh => ⟨(congrArg ArxCSound.St.ok W).trans ((congrArg ArxCSound.St.ok e).symm.trans hh),
+      (congrArg ArxCSound.St.s W).trans (congrArg ArxCSound.St.s e).symm,
+      congrArg (drawnOf (E.ax k.toNat).ch) ((congrArg ArxCSound.St.d W).trans (congrArg ArxCSound.St.d e).symm)⟩
   by_cases h3 : kind = 3
   · simp only [h, c, hrunOf, FlatCModel.runOf, h0, h1, h2, eq_true h3, ↓reduceIte]
     have e := wiring_hid (E.wi k.toNat) (E.Ph k.toNat) E.lim b (⟨HSt.init, []⟩ : Sh (HSt F) F) a bb
@@ -363,7 +371,7 @@ theorem hrun_clear (k kind a bb : UInt64) :
     exact fun hh => ⟨(congrArg WiringCDyn.St.ok W).trans ((congrArg WiringCDyn.St.ok e).symm.trans hh),
       (congrArg WiringCDyn.St.s W).trans (congrArg WiringCDyn.St.s e).symm,
       congrArg (drawnOf (E.wi k.toNat).ch) ((congrArg WiringCDyn.St.d W).trans (congrArg WiringCDyn.St.d e).symm)⟩
-  · simp only [h, hrunOf, h0, h1, h3, ↓reduceIte]
+  · simp only [h, hrunOf, h0, h1, h2, h3, ↓reduceIte]
     intro hh; simp at hh
 
 theorem qsOk_app (l₁ l₂ : List (BH F)) : qsOk b (l₁ ++ l₂) = (qsOk b l₁ && qsOk b l₂) := by
@@ -534,7 +542,7 @@ theorem verify_hid_clear (hw : FlatC.wordsOk (HTk E) = true) (h2 : E.w 0 = 2)
         (⟨⟨((hmid E).claims.map (·.2)).map (BH.eval b), 0, true⟩, []⟩ : Sh (ClaimBatchCDyn.St F) F)
         (UInt64.ofNat (hmid E).claims.length) false
       have e := claimBatch_hid (E.cbEnv ((hmid E).claims.flatMap (·.1))) E.cbPh E.lim b
-        (⟨⟨(hmid E).claims.map (·.2), 0, true, []⟩, []⟩ : Sh (HSt F) F) (UInt64.ofNat (hmid E).claims.length) false
+        (⟨⟨(hmid E).claims.map (·.2), 0, true, [], 0⟩, []⟩ : Sh (HSt F) F) (UInt64.ofNat (hmid E).claims.length) false
       have hb : (toCb b (hbatchRun E (hmid E).claims)).ok = true := by
         show ((hbatchRun E (hmid E).claims).st.ok && qsOk b (hbatchRun E (hmid E).claims).st.qs) = true
         rw [hbo, hq2]; rfl

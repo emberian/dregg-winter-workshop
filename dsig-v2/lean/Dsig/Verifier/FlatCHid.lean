@@ -6,7 +6,7 @@ In the hiding mode (`dsig-slab` `hidden::Recorder`) a receiver's run carries val
 prover sends is padded by a slot of the mask bank (the wire value `v` stands for `v + b(s)`), a
 check of a carried value is a query on the bank that the opening proves later, and a check of a
 public value is decided at once. Here each compiled receiver's class (`WiringC.RecvOps`,
-`WordRowsC.RecvOps`, `ClaimBatchC.RecvOps`, `IntMulC.Ops`) gets a hiding instance whose handles
+`WordRowsC.RecvOps`, `ClaimBatchC.RecvOps`, `IntMulC.Ops`, `ArxC.Ops`) gets a hiding instance whose handles
 are `BH F`: a public value, or a carried one given by its value as a function of the bank. Its
 token keeps the transcript's log (`Sh`), as the logging instances of `FlatFS` do, and the queries
 recorded so far.
@@ -14,11 +14,11 @@ recorded so far.
 * `BH`, `BH.eval b`: a handle and its value under the bank `b`; `BH.lift` applies a function of
   field values pointwise (carried when an argument is), so `eval_lift` holds for every operation.
 * `HSt`: the scratch list, the challenges drawn, the verdict of the public checks, the queries.
-* `wiHid`, `wrHid`, `cbHid`, `imHid`: the hiding instances. A received value is `pad v s`, from
+* `wiHid`, `wrHid`, `cbHid`, `imHid`, `axHid`: the hiding instances. A received value is `pad v s`, from
   the environment's wire values and bank slots `Ph` (`hrecv`); the log absorbs the wire values.
-* `toWi b`, `toWr b`, `toCb b`, `toIm b`: the clear state the hiding state stands for under the
+* `toWi b`, `toWr b`, `toCb b`, `toIm b`, `toAx b`: the clear state the hiding state stands for under the
   bank `b`: the scratch list evaluated, the verdict joined with every query's value being zero.
-* `wiring_hid`, `wordRows_hid`, `claimBatch_hid`, `intMul_hid`: **the hiding run of the same
+* `wiring_hid`, `wordRows_hid`, `claimBatch_hid`, `intMul_hid`, `arx_hid`: **the hiding run of the same
   compiled `receive`, evaluated under the bank, is the model run at the clear environment**
   (`clear b`: each received value `v + b(s)`), by each module's `receive_hom`. So the hiding
   run's public checks hold and its queries are zero under `b` exactly when the clear run accepts.
@@ -135,15 +135,17 @@ theorem qsOk_append (b : Nat → F) (qs : List (BH F)) (h : BH F) :
   simp [qsOk, List.all_append]
 
 /-- The hiding state: the scratch list, the challenges drawn, the verdict of the public checks,
-and the queries recorded (each states that its value under the bank is zero). -/
+the queries recorded (each states that its value under the bank is zero), and the messages
+received (the hash prover's receiver numbers its messages by this count). -/
 structure HSt (F : Type) where
   s : List (BH F)
   d : Nat
   ok : Bool
   qs : List (BH F)
+  n : Nat
 
 /-- The empty hiding state. -/
-def HSt.init : HSt F := ⟨[], 0, true, []⟩
+def HSt.init : HSt F := ⟨[], 0, true, [], 0⟩
 
 end handles
 
@@ -572,6 +574,150 @@ theorem intMul_hid (env : IntMulCSound.Env F) (Ph : List F → Nat → List (F �
 
 end intMul
 
-#assert_std_axioms eval_lift recv_eval assert_ok wiring_hid wordRows_hid claimBatch_hid intMul_hid
+/-! ## The hash prover -/
+
+section arx
+
+variable {F : Type} [LawfulField F]
+
+open Dsig.Piop.Twist (eqTab sumTo sumTo_congr)
+
+theorem vecH_evalA (bk : Nat → F) (s : List (BH F)) (b n : Nat) :
+    (vecH s b n).map (BH.eval bk) = ArxCSound.vec (s.map (BH.eval bk)) b n := by
+  simp only [vecH, ArxCSound.vec, List.map_map]
+  apply List.map_congr_left
+  intro k _
+  exact eval_getH bk s (b + k)
+
+theorem getD_vec_append (l : List F) (x y n i : Nat) (hi : i < n) :
+    (ArxCSound.vec l x n ++ ArxCSound.vec l y n).getD i zero = l.getD (x + i) zero ∧
+      (ArxCSound.vec l x n ++ ArxCSound.vec l y n).getD (n + i) zero = l.getD (y + i) zero := by
+  have hl : (ArxCSound.vec l x n).length = n := by simp [ArxCSound.vec]
+  constructor
+  · rw [List.getD_eq_getElem?_getD, List.getElem?_append_left (by omega)]
+    simp [ArxCSound.vec, hi]
+  · rw [List.getD_eq_getElem?_getD, List.getElem?_append_right (by omega), hl]
+    simp [ArxCSound.vec, hi]
+
+/-- The handles of the hash prover's hiding instance. -/
+def AxB (_ : ArxCSound.Env F) (_ : List F → Nat → List (F × Nat)) (_ : Limbs F) : Type := BH F
+
+noncomputable instance axHid (env : ArxCSound.Env F) (Ph : List F → Nat → List (F × Nat)) (lim : Limbs F) :
+    ArxC.Ops (AxB env Ph lim) (Sh (HSt F) F) where
+  mul a c := BH.lift2 a c mul
+  add a c := BH.lift2 a c add
+  sub a c := BH.lift2 a c sub
+  zero := BH.pub zero
+  one := BH.pub one
+  inv a := BH.lift1 a LawfulField.inv
+  node i := BH.pub (env.node i.toNat)
+  skipPt j := BH.pub (env.skipPt j.toNat)
+  pinPt i := BH.pub (env.pinPt i.toNat)
+  eqIdx t b n i := BH.lift (vecH t.st.s b.toNat n.toNat) fun l => eqTab l i.toNat
+  word := env.w
+  push := hpush
+  get t i := getH t.st.s i.toNat
+  len t := UInt64.ofNat t.st.s.length
+  recv t _ k :=
+    let l := (List.range k.toNat).map fun i => rcv (Ph (env.ch.take t.st.d) t.st.n) i
+    ⟨{ t.st with s := t.st.s ++ l, n := t.st.n + 1 }, t.log ++ absorbVals lim (l.map (·.pubv))⟩
+  draw := hdraw env.ch
+  assertZero := hassert
+  eqPush t b n := { t with st := { t.st with s := (t.st.s ++
+    (List.range (2 ^ n.toNat)).map (fun i => BH.lift (vecH t.st.s b.toNat n.toNat) fun l => eqTab l i)) } }
+  dot t xb yb n := BH.lift (vecH t.st.s xb.toNat n.toNat ++ vecH t.st.s yb.toNat n.toNat) fun l =>
+    sumTo (fun i => mul (l.getD i zero) (l.getD (n.toNat + i) zero)) n.toNat
+  vadd t xb yb zb n := { t with st := { t.st with s := (t.st.s ++ (List.range n.toNat).map (fun i =>
+    BH.lift [getH t.st.s (xb.toNat + i), getH t.st.s (yb.toNat + i), getH t.st.s (zb.toNat + i)] fun l =>
+      add (add (l.getD 0 zero) (l.getD 1 zero)) (l.getD 2 zero))) } }
+  msum t xb x n := BH.lift (vecH t.st.s xb.toNat n.toNat) fun l =>
+    sumTo (fun b => if x.toNat.testBit b then l.getD b zero else zero) n.toNat
+
+/-- The clear environment under the bank `b`: the `k`-th message is `Ph`'s `k`-th, each value
+`v + b(s)`. -/
+def axClear (env : ArxCSound.Env F) (Ph : List F → Nat → List (F × Nat)) (b : Nat → F) : ArxCSound.Env F :=
+  { env with P := clearP b Ph }
+
+/-- The clear state a hiding state stands for under the bank. -/
+noncomputable def toAx (b : Nat → F) (t : Sh (HSt F) F) : ArxCSound.St F :=
+  ⟨t.st.s.map (BH.eval b), t.st.d, t.st.n, t.st.ok && qsOk b t.st.qs⟩
+
+theorem toAx_assert (b : Nat → F) (t : Sh (HSt F) F) (h : BH F) :
+    toAx b (hassert t h) = ⟨t.st.s.map (BH.eval b), t.st.d, t.st.n,
+      (t.st.ok && qsOk b t.st.qs) && @decide (h.eval b = zero) (Classical.propDecidable _)⟩ := by
+  have hn : (hassert t h).st.n = t.st.n := by unfold hassert; split <;> rfl
+  unfold toAx; rw [assert_s, assert_d, assert_ok, hn]
+
+theorem arxHid (env : ArxCSound.Env F) (Ph : List F → Nat → List (F × Nat)) (lim : Limbs F) (b : Nat → F) :
+    ArxCRecord.Hom (H₁ := AxB env Ph lim) (H₂ := ArxCSound.Model (axClear env Ph b)) (BH.eval b) (toAx b) :=
+  { mul := fun a c => eval_lift2 b a c _
+    add := fun a c => eval_lift2 b a c _
+    sub := fun a c => eval_lift2 b a c _
+    zero := rfl
+    one := rfl
+    inv := fun a => eval_lift1 b a _
+    node := fun _ => rfl
+    skipPt := fun _ => rfl
+    pinPt := fun _ => rfl
+    eqIdx := fun t bb n i => by
+      show BH.eval b (BH.lift _ _) = _
+      rw [eval_lift, vecH_evalA]
+      rfl
+    word := fun _ => rfl
+    push := fun t h => by simp only [toAx, ArxC.Ops.push, hpush, List.map_append]; rfl
+    get := fun t i => eval_getH b _ _
+    len := fun t => by simp [toAx, ArxC.Ops.len]
+    recv := fun t tag k => by
+      simp only [toAx, ArxC.Ops.recv, List.map_append, List.map_map]
+      congr 1
+      apply congrArg
+      apply List.map_congr_left
+      intro i _
+      exact eval_rcv b _ i
+    draw := fun t => by simp [toAx, hdraw, ArxC.Ops.draw, List.map_append, axClear]
+    assertZero := fun t h => toAx_assert b t h
+    eqPush := fun t bb n => by
+      simp only [toAx, ArxC.Ops.eqPush, List.map_append, List.map_map]
+      congr 2
+      apply List.map_congr_left
+      intro i _
+      show BH.eval b (BH.lift _ _) = _
+      rw [eval_lift, vecH_evalA]
+    dot := fun t x y n => by
+      show BH.eval b (BH.lift _ _) = _
+      rw [eval_lift, List.map_append, vecH_evalA, vecH_evalA]
+      apply sumTo_congr
+      intro i hi
+      obtain ⟨e1, e2⟩ := getD_vec_append (t.st.s.map (BH.eval b)) x.toNat y.toNat n.toNat i hi
+      rw [e1, e2]
+      rfl
+    vadd := fun t x y z n => by
+      simp only [toAx, ArxC.Ops.vadd, List.map_append, List.map_map]
+      congr 2
+      apply List.map_congr_left
+      intro i _
+      show BH.eval b (BH.lift _ _) = _
+      rw [eval_lift]
+      simp only [List.map_cons, List.map_nil, eval_getH]
+      rfl
+    msum := fun t x m n => by
+      show BH.eval b (BH.lift _ _) = _
+      rw [eval_lift, vecH_evalA]
+      apply sumTo_congr
+      intro j hj
+      split
+      · simp [ArxCSound.vec, hj, toAx, List.getElem?_map]
+      · rfl }
+
+/-- **The hash prover's hiding run, under the bank, is its clear model run.** -/
+theorem arx_hid (env : ArxCSound.Env F) (Ph : List F → Nat → List (F × Nat)) (lim : Limbs F) (b : Nat → F)
+    (t : Sh (HSt F) F) :
+    toAx b (ArxC.receive (H := AxB env Ph lim) t) =
+      ArxC.receive (H := ArxCSound.Model (axClear env Ph b)) (toAx b t) :=
+  ArxCRecord.receive_hom (arxHid env Ph lim b) t
+
+end arx
+
+#assert_std_axioms eval_lift recv_eval assert_ok wiring_hid wordRows_hid claimBatch_hid intMul_hid arx_hid
 
 end Dsig.Verifier.FlatCHid
