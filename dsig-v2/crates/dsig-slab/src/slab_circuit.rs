@@ -470,15 +470,28 @@ fn lower_arx<'c>(
                         continue;
                     }
                     if hi - lo < ARX_STRIDED_FAMILY {
-                        for i in lo..hi {
-                            for (&(off, stride), runs) in ports.iter().zip(&pieces) {
-                                for &(bit, slot, len) in runs {
-                                    let src = word_co.bit_position(layout, off + (i - first) * stride, bit);
-                                    wiring.equal_run(src, co.word_position(layout, i, slot, 0), len);
-                                    copies += 1;
-                                }
+                        // Inside one part both ends of a run step with the instance, as the
+                        // strided runs below use: the port's words by its stride, the slot's by
+                        // its sub-slot. Each run's ends are found once and stepped.
+                        let co = &co;
+                        let ends: Vec<[usize; 5]> = ports
+                            .iter()
+                            .zip(&pieces)
+                            .flat_map(|(&(off, stride), runs)| {
+                                runs.iter().map(move |&(bit, slot, len)| {
+                                    let src = word_co.bit_position(layout, off + (lo - first) * stride, bit);
+                                    let dst = co.word_position(layout, lo, slot, 0);
+                                    let dst_step = if hi - lo > 1 { co.word_position(layout, lo + 1, slot, 0) - dst } else { 0 };
+                                    [src, stride << 6, dst, dst_step, len]
+                                })
+                            })
+                            .collect();
+                        for k in 0..hi - lo {
+                            for &[src, src_step, dst, dst_step, len] in &ends {
+                                wiring.equal_run(src + k * src_step, dst + k * dst_step, len);
                             }
                         }
+                        copies += (hi - lo) * ends.len();
                         continue;
                     }
                     for (&(off, stride), runs) in ports.iter().zip(&pieces) {
