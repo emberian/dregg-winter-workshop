@@ -6,11 +6,12 @@
 //! checked in microseconds. [`SlabWitnessProof`] is that witness; [`verify_slab_witness`] runs
 //! `Dsig.Verifier.SlbcCheckC.check`, compiled to C from `dsig-v2/lean/Dsig/Verifier/SlbcCheckC.lean`
 //! and linked by `build.rs`, on the circuit's `SLBC` bytes, the public words and the witness.
-//! `Dsig.Verifier.SlbcCheckCSound.check_iff_sat` proves that on the bytes of a circuit `c`
-//! (`encodeSlabCircuitSlbc c`, an `SLBC` v1 or v2 circuit: public words, AND and multiplication
-//! rows, lookup tables and reads, uniform row blocks with template reads; every count and index
-//! within the format, every witness-slice table inside the witness) the check accepts exactly when
-//! `SlabCircuit.Sat c pub_io w` holds, `w` the witness read as zero past its end. Nothing else is trusted: no transcript, no hash, no
+//! `Dsig.Verifier.SlbcCheckCSound.check_iff_sat4` proves that on the bytes of a circuit `c` with
+//! sum rows `sums` (`encodeSlbc4 c sums`: `SLBC` v4 when there are sum rows, v1 or v2 otherwise;
+//! public words, AND and multiplication rows, lookup tables and reads, uniform row blocks with
+//! template reads; every count and index within the format, every witness-slice table inside the
+//! witness) the check accepts exactly when `SlabCircuit.Sat c pub_io w` holds and every sum row
+//! holds modulo `2^320 - 1` (`SumRow.Sat 320`), `w` the witness read as zero past its end. Nothing else is trusted: no transcript, no hash, no
 //! soundness error. The check reads a word past the witness as zero, as `Sat` does.
 //! That `slbc` are the circuit's own bytes, the pinned ones its Lean emitter wrote, is the caller's to ensure.
 //!
@@ -71,10 +72,10 @@ unsafe extern "C" fn sc_pub(cx: u64, k: u64) -> u64 {
     usize::try_from(k).ok().and_then(|k| r.pub_io.get(k)).copied().unwrap_or(0)
 }
 
-/// Whether the compiled check decides circuits of this header: `SLBC` v1, or v2 (uniform row
-/// blocks). The check refuses any other header (v4 sum rows, `SLCL` calls).
+/// Whether the compiled check decides circuits of this header: `SLBC` v1, v2 (uniform row
+/// blocks) or v4 (sum rows). The check refuses any other header (`SLCL` calls).
 pub fn lean_checkable(slbc: &[u8]) -> bool {
-    slbc.starts_with(b"SLBC") && matches!(slbc.get(4..8), Some([1 | 2, 0, 0, 0]))
+    slbc.starts_with(b"SLBC") && matches!(slbc.get(4..8), Some([1 | 2 | 4, 0, 0, 0]))
 }
 
 /// The compiled Lean check (`Dsig.Verifier.SlbcCheckC.check`) on the circuit's bytes, its public
@@ -474,6 +475,10 @@ mod tests {
         let mut v3 = slbc.to_vec();
         v3[4] = 3;
         assert!(!lean_checkable(&v3) && !lean_check(&v3, &pub_io, &witness));
+        // A v1 circuit relabelled v4 reads its public words as block and sum row counts: refused.
+        let mut v4 = slbc.to_vec();
+        v4[4] = 4;
+        assert!(!lean_check(&v4, &pub_io, &witness));
         // A v1 circuit relabelled v2 declares no blocks: refused.
         let mut v2 = slbc.to_vec();
         v2[4] = 2;
