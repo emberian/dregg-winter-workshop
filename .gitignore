@@ -132,6 +132,11 @@ dreggference/web/public/*.wasm
 /rvlift/guests/elf/rv64/keccakchain
 /rvlift/guests/elf/rv64/ed25519
 /rvlift/guests/elf/rv64/ecdsa
+/rvlift/guests/elf/rv64/fibonacci_u64
+/rvlift/guests/elf/rv64/software_sha2_chain
+/rvlift/guests/elf/rv64/software_sha3_chain
+/rvlift/guests/elf/rv64/mul_chain
+/rvlift/guests/elf/rv64/mul_chain_88
 /rvlift/guests/elf/rv32/fib
 /rvlift/guests/elf/rv32/sha2chain
 /rvlift/guests/elf/rv32/keccakchain
