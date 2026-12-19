@@ -244,7 +244,7 @@ theorem transfer_of_gas {w : Nat → BitVec 64} (pub : List WWord) (hlen : pub.l
     rw [hgc]; exact hoA
   have hoB' : origOf ctx s (Nat.toU256 (pubNat vs 5)) = (gaugeOf ctx s).cur (Nat.toU256 (pubNat vs 5)) := by
     rw [hgc]; exact hoB
-  obtain ⟨g', hmeter, hgg, hgr⟩ := meter_transfer_pattern hpr hnet hsen (origOf ctx s) { ctx, store := storeOf ctx s }
+  obtain ⟨g', hmeter, hgg, hgr⟩ := meter_transfer_pattern hpr hnet hsen (origOf ctx s) { ctx, store := storeOf ctx s } hstat
     (transferSpec.plan.loads.getD 0 (.lit 0)) (transferSpec.plan.loads.getD 0 (.lit 0)) wa.1 wa.2
     (transferSpec.plan.loads.getD 1 (.lit 0)) wb.1 wb.2 484 191 16 107 16 1948 (gaugeOf ctx s)
     (Nat.toU256 (pubNat vs 4)) (Nat.toU256 (pubNat vs 5)) (Nat.toU256 (pubNat vs 9))
