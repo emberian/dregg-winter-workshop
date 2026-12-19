@@ -62,16 +62,23 @@ fn packed_witness(c: &LoadedSlabCircuit) -> Vec<u64> {
     w
 }
 
-/// Prove `w` against `pub_io` skipping the prover's witness check. Where the arx segment's honest
-/// run disagrees with the witness's output words, the wiring between them does not hold: the
-/// hiding prover refuses to send it, and any proof it did send is not accepted.
-fn assert_wiring_binds_outputs(c: &LoadedSlabCircuit, w: &[u64], pub_io: &[u64]) {
+/// Prove `w` against `pub_io` skipping the prover's witness check. The prover checks every ARX
+/// instance as it writes its slot (`fill_table_words` refuses `w`), so the table is written from
+/// `honest` (the same inputs, the outputs the program computes) and its word segment then takes
+/// `w`'s words: the arx segment holds the honest run and the word segment the other output words.
+/// Then the wiring between them does not hold: the hiding prover refuses to send it, and any proof
+/// it did send is not accepted.
+fn assert_wiring_binds_outputs(c: &LoadedSlabCircuit, honest: &[u64], w: &[u64], pub_io: &[u64]) {
     let profile = BinZkProfile::Everyday80;
     let plan = c.build_plan(pub_io).unwrap();
     let shapes = plan.shapes();
     let statement = c.statement_bytes(pub_io, b"ctx");
     let mut rng = XofRng::from_seed([9; 32]);
-    let data = c.fill_table_words(&plan, w, &statement, &mut rng).unwrap();
+    assert!(matches!(c.fill_table_words(&plan, w, &statement, &mut rng), Err(SlabCircuitError::ArxUnsatisfied(..))));
+    let mut data = c.fill_table_words(&plan, honest, &statement, &mut rng).unwrap();
+    let words = plan.layout.word_range(plan.word_co.seg);
+    assert!(honest.iter().zip(w).any(|(a, b)| a != b), "the witnesses differ");
+    data[words.start..words.start + w.len()].copy_from_slice(w);
     let proof = loop {
         let mut t = BinTranscript::new(SLAB_CIRCUIT_TRANSCRIPT_TAG);
         let mut prover =
@@ -152,10 +159,11 @@ fn slab_arx_circuit_witness_check_names_the_instance() {
 #[test]
 fn slab_arx_circuit_output_word_is_bound_to_the_program() {
     let c = circuit();
-    let mut w = witness(&c);
+    let honest = witness(&c);
+    let mut w = honest.clone();
     w[24] ^= 1;
     let pub_io = w[24..32].to_vec();
-    assert_wiring_binds_outputs(&c, &w, &pub_io);
+    assert_wiring_binds_outputs(&c, &honest, &w, &pub_io);
 }
 
 #[test]
@@ -188,11 +196,12 @@ fn packed_arx_circuit_proves_one_sha256_compression() {
 #[test]
 fn packed_arx_circuit_pins_both_halves() {
     let c = packed_circuit();
-    let mut w = packed_witness(&c);
+    let honest = packed_witness(&c);
+    let mut w = honest.clone();
     w[13] ^= 1 << 40;
     let pub_io = w[12..16].to_vec();
     assert_eq!(c.check_witness(&pub_io, &w), Err(SlabCircuitError::ArxUnsatisfied(0, 0)));
-    assert_wiring_binds_outputs(&c, &w, &pub_io);
+    assert_wiring_binds_outputs(&c, &honest, &w, &pub_io);
     let mut w = packed_witness(&c);
     w[5] ^= 1 << 33;
     let pub_io = w[12..16].to_vec();
@@ -239,7 +248,7 @@ fn blocks_of_one_program_share_one_arx_coprocessor() {
     w2[45] ^= 1;
     let pub_io2: Vec<u64> = w2[24..32].iter().chain(&w2[44..48]).copied().collect();
     assert_eq!(c.check_witness(&pub_io2, &w2), Err(SlabCircuitError::ArxUnsatisfied(1, 0)));
-    assert_wiring_binds_outputs(&c, &w2, &pub_io2);
+    assert_wiring_binds_outputs(&c, &w, &w2, &pub_io2);
 }
 
 /// The transparent proof of public data (`prove_slab_circuit_transparent`, claims opened directly,
