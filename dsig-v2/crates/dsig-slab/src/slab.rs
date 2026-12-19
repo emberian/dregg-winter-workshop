@@ -153,12 +153,13 @@ pub trait CoVerifier<E: ChallengeField = BinExt> {
     fn verify(&self, layout: &Layout, proof: &Self::Proof, t: &mut BinTranscript) -> Result<Vec<Claim<E>>, Self::Error>;
 }
 
-/// The root, the claim batch (with two claims or more) and the one `BinPcs` opening.
+/// The root, the claim batch (with two claims or more) and the one `BinPcs` opening, over the
+/// challenge field `E`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SlabOpening {
+pub struct SlabOpening<E: ChallengeField = BinExt> {
     pub commitment: BinCommitment,
-    pub batch: Option<ClaimBatchProof>,
-    pub pcs: BinPcsProof,
+    pub batch: Option<ClaimBatchProof<E>>,
+    pub pcs: BinPcsProof<E>,
 }
 
 /// A proved table without its opening ([`SlabProver::defer`]).
@@ -186,7 +187,7 @@ impl Deferred {
     }
 }
 
-impl SlabOpening {
+impl<E: ChallengeField> SlabOpening<E> {
     /// The wire tag names the digest width: `SPO2` at 48 bytes, `SP32` and `SP40` at 32 and 40.
     const fn wire_tag(width: DigestWidth) -> &'static [u8; 4] {
         match width {
@@ -200,7 +201,7 @@ impl SlabOpening {
         COUNT_BYTES
             + self.pcs.digest_width.bytes()
             + COUNT_BYTES
-            + self.batch.as_ref().map_or(0, ClaimBatchProof::byte_len)
+            + self.batch.as_ref().map_or(0, ClaimBatchProof::<E>::byte_len)
             + self.pcs.to_bytes().len()
     }
 
@@ -216,7 +217,8 @@ impl SlabOpening {
         w.finish()
     }
 
-    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+    /// The inverse of [`Self::to_bytes`].
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
         let mut r = Reader::new(bytes);
         let width = DigestWidth::ALL.into_iter().find(|&w| r.optional_tag(Self::wire_tag(w)))?;
         let commitment = BinCommitment { root: r.digest_at(width)? };
@@ -224,11 +226,18 @@ impl SlabOpening {
         let batch = match rounds {
             0 => None,
             // A table has at most 40 variables (`Layout`).
-            1..=40 => Some(ClaimBatchProof::read_from(&mut r, rounds)?),
+            1..=40 => Some(ClaimBatchProof::decode_from(&mut r, rounds)?),
             _ => return None,
         };
         let pcs = BinPcsProof::from_bytes(r.rest(), width)?;
         Some(Self { commitment, batch, pcs })
+    }
+}
+
+impl SlabOpening {
+    /// [`SlabOpening::decode`] at `GF(2^320)`.
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        Self::decode(bytes)
     }
 }
 
@@ -294,11 +303,13 @@ fn params<E>(layout: &Layout, target: BinTarget, dest: Destination) -> Result<Bi
     BinPcsParams::for_destination(layout.committed_vars(), target, dest).map_err(SlabError::Pcs)
 }
 
-fn check_claims<E>(layout: &Layout, claims: &[Claim]) -> Result<(), SlabError<E>> {
+fn check_claims<F: ChallengeField, X>(layout: &Layout, claims: &[Claim<F>]) -> Result<(), SlabError<X>> {
     if claims.iter().all(|(z, _)| z.len() == layout.bit_vars()) { Ok(()) } else { Err(SlabError::ClaimShape) }
 }
 
-pub struct SlabProver {
+/// The prover of one committed table over the challenge field `E`: the constructors commit over
+/// `GF(2^320)` and [`SlabProver::over`] changes the field before the first run.
+pub struct SlabProver<E: ChallengeField = BinExt> {
     layout: Layout,
     params: BinPcsParams,
     bound: BoundStatement,
@@ -307,7 +318,7 @@ pub struct SlabProver {
     /// The committed table, when the layout is tiled (else `words` is committed).
     dense: Option<Vec<u64>>,
     state: BinProverState,
-    claims: Vec<Claim>,
+    claims: Vec<Claim<E>>,
     bound_claims: BoundClaims,
     runs: u64,
     /// The table's device copy inside a GPU scope, freed with the prover.
@@ -364,6 +375,61 @@ impl SlabProver {
         resident: crate::gpu::ResidentGuard,
     ) -> Result<Self, SlabError<core::convert::Infallible>> {
         Self::commit_in(layout, words, pcs_params, statement, t, Some(resident))
+    }
+
+    /// Open every collected claim together.
+    pub fn open(self, t: &mut BinTranscript) -> Result<SlabOpening, BinPcsError> {
+        self.defer(t)?.open(t)
+    }
+
+    /// Batch the collected claims and hand the table over unopened: the claim batch, the claims
+    /// an opening must prove and the committed table. `t` is left aligned, where [`Self::open`]
+    /// starts its opening. Nothing a coprocessor accepted is established until an opening of
+    /// this root, alone or with other tables ([`pcs::forest`]), accepts exactly these claims.
+    pub fn defer(self, t: &mut BinTranscript) -> Result<Deferred, BinPcsError> {
+        let (batch, claims) = consolidate(&self.layout, self.committed_words(), &self.claims, &self.bound_claims, t)?;
+        t.align();
+        Ok(Deferred { batch, claims, state: self.state, bound: self.bound })
+    }
+
+    /// Open every collected claim together and also return each stage's `2^min(canopy_depth, height)`
+    /// depth-`canopy_depth` Merkle canopy digests.
+    pub fn open_with_canopy(
+        self,
+        canopy_depth: usize,
+        t: &mut BinTranscript,
+    ) -> Result<(SlabOpening, Vec<Vec<dsig_binfield::BinDigest>>), BinPcsError> {
+        let (batch, claims) = consolidate(&self.layout, self.committed_words(), &self.claims, &self.bound_claims, t)?;
+        let (pcs, canopies) = pcs::open_bound_with_canopy(&self.bound, &self.state, &claims, canopy_depth, t)?;
+        Ok((SlabOpening { commitment: self.state.commitment().clone(), batch, pcs }, canopies))
+    }
+
+    /// Open every collected claim together using an external consensus PoW payload.
+    pub fn open_with_external_pow(self, external_pow: &[u8], t: &mut BinTranscript) -> Result<SlabOpening, BinPcsError> {
+        let (batch, claims) = consolidate(&self.layout, self.committed_words(), &self.claims, &self.bound_claims, t)?;
+        let pcs = pcs::open_bound_with_external_pow(&self.bound, &self.state, &claims, external_pow, t)?;
+        Ok(SlabOpening { commitment: self.state.commitment().clone(), batch, pcs })
+    }
+}
+
+impl<E: ChallengeField> SlabProver<E> {
+    /// This prover over the challenge field `F`, before any coprocessor has run: the commitment
+    /// and the bound statement are the field's alone.
+    pub fn over<F: ChallengeField>(self) -> SlabProver<F> {
+        assert!(self.claims.is_empty() && self.runs == 0, "a slab prover's field is chosen before its first run");
+        SlabProver {
+            layout: self.layout,
+            params: self.params,
+            bound: self.bound,
+            words: self.words,
+            dense: self.dense,
+            state: self.state,
+            claims: Vec::new(),
+            bound_claims: self.bound_claims,
+            runs: 0,
+            #[cfg(feature = "vulkan")]
+            _resident: self._resident,
+        }
     }
 
     fn commit_in(
@@ -445,7 +511,7 @@ impl SlabProver {
     }
 
     /// Run a coprocessor and keep its claims for the opening.
-    pub fn run<C: CoProver>(&mut self, c: &C, rng: &mut XofRng, t: &mut BinTranscript) -> Result<C::Proof, SlabError<C::Error>> {
+    pub fn run<C: CoProver<E>>(&mut self, c: &C, rng: &mut XofRng, t: &mut BinTranscript) -> Result<C::Proof, SlabError<C::Error>> {
         t.absorb_word(LABEL_RUN, self.runs);
         self.runs += 1;
         let table = Bits { layout: &self.layout, words: &self.words };
@@ -465,11 +531,6 @@ impl SlabProver {
         self.dense.as_deref().unwrap_or(&self.words)
     }
 
-    /// Open every collected claim together.
-    pub fn open(self, t: &mut BinTranscript) -> Result<SlabOpening, BinPcsError> {
-        self.defer(t)?.open(t)
-    }
-
     /// Open the collected claims without the claim batch: the `BinPcs` opening takes them as they
     /// are (its ring-switching step batches up to [`pcs::MAX_CLAIMS`] claims by powers of one
     /// challenge), so the table is summed over once, by the opening, and not a second time by the
@@ -477,7 +538,7 @@ impl SlabProver {
     /// proof carries 64 field elements more per claim, and the verifier evaluates the opening's
     /// weight at each claim's point. Not for a tiled layout, whose claims are linear claims on
     /// the committed table ([`BinPcsError::Claims`]). Checked by [`SlabVerifier::finish_direct`].
-    pub fn open_direct(self, t: &mut BinTranscript) -> Result<SlabOpening, BinPcsError> {
+    pub fn open_direct(self, t: &mut BinTranscript) -> Result<SlabOpening<E>, BinPcsError> {
         if self.layout.is_tiled() || self.claims.is_empty() || self.claims.len() > pcs::MAX_CLAIMS {
             return Err(BinPcsError::Claims);
         }
@@ -490,43 +551,14 @@ impl SlabProver {
         Ok(SlabOpening { commitment: self.state.commitment().clone(), batch: None, pcs })
     }
 
-    /// Batch the collected claims and hand the table over unopened: the claim batch, the claims
-    /// an opening must prove and the committed table. `t` is left aligned, where [`Self::open`]
-    /// starts its opening. Nothing a coprocessor accepted is established until an opening of
-    /// this root, alone or with other tables ([`pcs::forest`]), accepts exactly these claims.
-    pub fn defer(self, t: &mut BinTranscript) -> Result<Deferred, BinPcsError> {
-        let (batch, claims) = consolidate(&self.layout, self.committed_words(), &self.claims, &self.bound_claims, t)?;
-        t.align();
-        Ok(Deferred { batch, claims, state: self.state, bound: self.bound })
-    }
-
-    /// Open every collected claim together and also return each stage's `2^min(canopy_depth, height)`
-    /// depth-`canopy_depth` Merkle canopy digests.
-    pub fn open_with_canopy(
-        self,
-        canopy_depth: usize,
-        t: &mut BinTranscript,
-    ) -> Result<(SlabOpening, Vec<Vec<dsig_binfield::BinDigest>>), BinPcsError> {
-        let (batch, claims) = consolidate(&self.layout, self.committed_words(), &self.claims, &self.bound_claims, t)?;
-        let (pcs, canopies) = pcs::open_bound_with_canopy(&self.bound, &self.state, &claims, canopy_depth, t)?;
-        Ok((SlabOpening { commitment: self.state.commitment().clone(), batch, pcs }, canopies))
-    }
-
-    /// Open every collected claim together using an external consensus PoW payload.
-    pub fn open_with_external_pow(self, external_pow: &[u8], t: &mut BinTranscript) -> Result<SlabOpening, BinPcsError> {
-        let (batch, claims) = consolidate(&self.layout, self.committed_words(), &self.claims, &self.bound_claims, t)?;
-        let pcs = pcs::open_bound_with_external_pow(&self.bound, &self.state, &claims, external_pow, t)?;
-        Ok(SlabOpening { commitment: self.state.commitment().clone(), batch, pcs })
-    }
-
     /// Append externally produced table claims (for example from a batch reduction), absorbing
     /// their count, points and values into `t` before returning (`wire.md` §2.3, §9.5).
     pub fn push_claims(
         &mut self,
-        claims: impl IntoIterator<Item = Claim>,
+        claims: impl IntoIterator<Item = Claim<E>>,
         t: &mut BinTranscript,
     ) -> Result<(), SlabError<core::convert::Infallible>> {
-        let added: Vec<Claim> = claims.into_iter().collect();
+        let added: Vec<Claim<E>> = claims.into_iter().collect();
         check_claims(&self.layout, &added)?;
         self.bound_claims.bind_external(&added, t);
         self.claims.extend(added);
@@ -534,7 +566,7 @@ impl SlabProver {
     }
 
     /// Take all collected claims (for batching into one reduced claim before opening).
-    pub fn take_claims(&mut self) -> Vec<Claim> {
+    pub fn take_claims(&mut self) -> Vec<Claim<E>> {
         core::mem::take(&mut self.claims)
     }
 
@@ -544,12 +576,14 @@ impl SlabProver {
     }
 }
 
-pub struct SlabVerifier {
+/// The verifier of one committed table over the challenge field `E` (constructed over
+/// `GF(2^320)`; [`SlabVerifier::over`] changes the field before the first run).
+pub struct SlabVerifier<E: ChallengeField = BinExt> {
     layout: Layout,
     params: BinPcsParams,
     bound: BoundStatement,
     commitment: BinCommitment,
-    claims: Vec<Claim>,
+    claims: Vec<Claim<E>>,
     bound_claims: BoundClaims,
     runs: u64,
 }
@@ -588,6 +622,22 @@ impl SlabVerifier {
         let bound = bind(&layout, &pcs_params, statement, commitment, t);
         Ok(Self { layout, params: pcs_params, bound, commitment: commitment.clone(), claims: Vec::new(), bound_claims: BoundClaims::empty(), runs: 0 })
     }
+}
+
+impl<E: ChallengeField> SlabVerifier<E> {
+    /// This verifier over the challenge field `F`, before any coprocessor has run.
+    pub fn over<F: ChallengeField>(self) -> SlabVerifier<F> {
+        assert!(self.claims.is_empty() && self.runs == 0, "a slab verifier's field is chosen before its first run");
+        SlabVerifier {
+            layout: self.layout,
+            params: self.params,
+            bound: self.bound,
+            commitment: self.commitment,
+            claims: Vec::new(),
+            bound_claims: self.bound_claims,
+            runs: 0,
+        }
+    }
 
     pub fn layout(&self) -> &Layout {
         &self.layout
@@ -603,7 +653,7 @@ impl SlabVerifier {
     }
 
     /// The table claims collected so far, in the order the runs returned them.
-    pub fn collected_claims(&self) -> &[Claim] {
+    pub fn collected_claims(&self) -> &[Claim<E>] {
         &self.claims
     }
 
@@ -611,10 +661,10 @@ impl SlabVerifier {
     /// before returning (`wire.md` §2.3, §9.5).
     pub fn push_claims(
         &mut self,
-        claims: impl IntoIterator<Item = Claim>,
+        claims: impl IntoIterator<Item = Claim<E>>,
         t: &mut BinTranscript,
     ) -> Result<(), SlabError<core::convert::Infallible>> {
-        let added: Vec<Claim> = claims.into_iter().collect();
+        let added: Vec<Claim<E>> = claims.into_iter().collect();
         check_claims(&self.layout, &added)?;
         self.bound_claims.bind_external(&added, t);
         self.claims.extend(added);
@@ -622,12 +672,12 @@ impl SlabVerifier {
     }
 
     /// Take all collected claims (for batching into one reduced claim before finishing).
-    pub fn take_claims(&mut self) -> Vec<Claim> {
+    pub fn take_claims(&mut self) -> Vec<Claim<E>> {
         core::mem::take(&mut self.claims)
     }
 
     /// Verify a coprocessor's proof and keep its claims for the opening.
-    pub fn run<C: CoVerifier>(&mut self, c: &C, proof: &C::Proof, t: &mut BinTranscript) -> Result<(), SlabError<C::Error>> {
+    pub fn run<C: CoVerifier<E>>(&mut self, c: &C, proof: &C::Proof, t: &mut BinTranscript) -> Result<(), SlabError<C::Error>> {
         t.absorb_word(LABEL_RUN, self.runs);
         self.runs += 1;
         let start = Span::now();
@@ -642,11 +692,11 @@ impl SlabVerifier {
 
     /// Run a custom (for example deferred/holographic) verifier closure under the exact same
     /// coprocessor run counter absorption as [`Self::run`].
-    pub fn run_custom<E>(
+    pub fn run_custom<X>(
         &mut self,
         t: &mut BinTranscript,
-        f: impl FnOnce(&Layout, &mut BinTranscript) -> Result<Vec<Claim>, E>,
-    ) -> Result<(), SlabError<E>> {
+        f: impl FnOnce(&Layout, &mut BinTranscript) -> Result<Vec<Claim<E>>, X>,
+    ) -> Result<(), SlabError<X>> {
         t.absorb_word(LABEL_RUN, self.runs);
         self.runs += 1;
         let claims = f(&self.layout, t).map_err(SlabError::Coprocessor)?;
@@ -655,16 +705,9 @@ impl SlabVerifier {
         Ok(())
     }
 
-    /// Check the one opening of every collected claim. Until this returns `Ok`, nothing a
-    /// coprocessor accepted is established.
-    pub fn finish(self, opening: &SlabOpening, t: &mut BinTranscript) -> Result<(), OpeningError> {
-        let claims = self.opening_claims(opening, t)?;
-        Ok(pcs::verify_bound(&self.bound, &self.commitment, &claims, &opening.pcs, t)?)
-    }
-
     /// Check an opening made by [`SlabProver::open_direct`]: the one `BinPcs` opening of every
     /// collected claim, with no claim batch.
-    pub fn finish_direct(self, opening: &SlabOpening, t: &mut BinTranscript) -> Result<(), OpeningError> {
+    pub fn finish_direct(self, opening: &SlabOpening<E>, t: &mut BinTranscript) -> Result<(), OpeningError> {
         if opening.commitment != self.commitment {
             return Err(OpeningError::Commitment);
         }
@@ -673,6 +716,16 @@ impl SlabVerifier {
         }
         t.align();
         Ok(pcs::verify_bound(&self.bound, &self.commitment, &self.claims, &opening.pcs, t)?)
+    }
+}
+
+/// The batched endings: the claim batch runs over `GF(2^320)`.
+impl SlabVerifier {
+    /// Check the one opening of every collected claim. Until this returns `Ok`, nothing a
+    /// coprocessor accepted is established.
+    pub fn finish(self, opening: &SlabOpening, t: &mut BinTranscript) -> Result<(), OpeningError> {
+        let claims = self.opening_claims(opening, t)?;
+        Ok(pcs::verify_bound(&self.bound, &self.commitment, &claims, &opening.pcs, t)?)
     }
 
     /// Collect prover-side tiling-weight advice for `opening`'s claim batch (empty when the opening
