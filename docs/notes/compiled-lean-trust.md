@@ -235,7 +235,7 @@ What else the theorems leave to Rust:
 
 `dsig-v2/lean/Dsig/Verifier/SlbcCheckC.lean`; linked by `dsig-v2/crates/dsig-slab/build.rs`; Rust: `dsig-v2/crates/dsig-slab/src/witness_proof.rs`; model: `Dsig.Verifier.SlbcCheckCSound.instM`.
 
-Every operation at Dsig.Verifier.SlbcCheckCSound.instM: byte p is byte p of the list (zero past its end), wit i is witness word i, pub k is public word k (zero past the end); check_iff_sat says check on the bytes of an SLBC v1 circuit without tables accepts iff SlabCircuit.Sat holds of the circuit, the public words and the witness.
+Every operation at Dsig.Verifier.SlbcCheckCSound.instM: byte p is byte p of the list (zero past its end), wit i is witness word i, pub k is public word k (zero past the end); check_iff_sat says check on the bytes of an SLBC v1 or v2 circuit without tables or reads accepts iff SlabCircuit.Sat holds of the circuit, the public words and the witness.
 
 | Lean | C symbol | Rust function | model operation | meaning |
 |---|---|---|---|---|
