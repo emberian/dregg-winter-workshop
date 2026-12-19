@@ -894,11 +894,10 @@ theorem memWord_write_unal (env : Env) (h : Mem) (c v : Expr) (A : Nat) (hA : A 
           winMerge_word1 _ _ _ _ (by omega) hs]
     · rw [if_neg h1, if_neg (by rintro ⟨k, hk, he⟩; unfold winCount at hk; omega)]
 
-/-- Whether a base word is not known to be aligned: not a literal and not of the form `ualA`. -/
-def Expr.unal : Expr → Bool
-  | .lit _ => false
-  | .op2 .sub _ (.op2 .mod _ (.lit 32)) => false
-  | _ => true
+/-- Whether an access at this base takes the two-word form above (`ualWord`, `merge0`, `merge1`):
+never. Every access takes the aligned form (`checkBaseW`), whose rows are a ninth of the two-word
+form's on the recorded blocks; the base's offset in its word becomes part of the template's shape. -/
+def Expr.unal (_ : Expr) : Bool := false
 
 /-- The word at a base not known to be aligned, from the two aligned words it overlaps. -/
 def ualWord (h : Mem) (b : Expr) : Expr :=
