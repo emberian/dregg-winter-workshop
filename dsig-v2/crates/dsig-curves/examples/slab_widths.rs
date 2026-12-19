@@ -8,15 +8,22 @@
 //! `DSIG_SLAB_TRACE=1` the prover prints its phases.
 //!
 //! `slab_widths <320|192> <circuit> [runs] [transparent|hiding]`, the circuit an emitted name
-//! (`bench_mul_1024`, `bench_mul_4096`, `fieldmul_chain_32`, ...), transparent unless `hiding`. One
-//! process per field, circuit and mode, so that `perf stat -e instructions:u,cycles:u` counts one
-//! configuration. `SLAB_ARTIFACTS=<dir>` reads the emitted circuits from `<dir>` (a binary run away
-//! from the tree it was built in).
+//! (`bench_mul_1024`, `bench_mul_4096`, `bench_read_4096`, `fieldmul_chain_32`, ...), transparent
+//! unless `hiding`. One process per field, circuit and mode, so that
+//! `perf stat -e instructions:u,cycles:u` counts one configuration. `SLAB_ARTIFACTS=<dir>` reads the
+//! emitted circuits from `<dir>` (a binary run away from the tree it was built in). The inputs are
+//! random words, bytes for the byte-lookup circuits (`bench_read_*`, whose inputs are addresses into
+//! a 256-entry table, as `unit_costs`' `measure_byte_lookups` draws them).
+//!
+//! `slab_widths rows <path.slcl>` proves nothing: it loads a call circuit (the Solana bank step) and
+//! lists its multiplication rows by shape with their counts, whether each is exact at 192 and 320
+//! bits and whether its weights fit 192 bits, the coprocessors of its plan at `GF(2^320)`, and what
+//! building its plan at `GF(2^192)` gives.
 
 use dsig_binfield::{BinExt, BinExt192, BinTarget, BinZkProfile, Destination};
 use dsig_curves::{Artifact, Recipe, curve_hints};
 use dsig_field::rng::XofRng;
-use dsig_slab::intmul::MulField;
+use dsig_slab::intmul::{MulField, SumShape, WEIGHT_ONE};
 use dsig_slab::slab_circuit::{
     LoadedSlabCircuit, prove_slab_circuit_at, prove_slab_circuit_transparent_at, verify_slab_circuit_at,
     verify_slab_circuit_transparent_at,
@@ -66,7 +73,8 @@ fn run<E: MulField>(name: &str, runs: usize, hiding: bool) {
     let c = LoadedSlabCircuit::from_slbc_bytes(&a.slbc).unwrap();
     let r = Recipe::from_bytes(&a.wrec).unwrap();
     let mut rng = XofRng::from_seed([77; 32]);
-    let inputs: Vec<u64> = (0..r.input_words).map(|_| rng.next_u64()).collect();
+    let mask = if name.starts_with("bench_read") { 0xFF } else { u64::MAX };
+    let inputs: Vec<u64> = (0..r.input_words).map(|_| rng.next_u64() & mask).collect();
     let w = r.run(&inputs, &curve_hints).unwrap();
     let io: Vec<u64> = c.pub_io_words().iter().map(|&i| w[i]).collect();
     c.check_witness(&io, &w).unwrap();
@@ -93,9 +101,10 @@ fn run<E: MulField>(name: &str, runs: usize, hiding: bool) {
         verify_slab_circuit_at::<E>(&c, &io, ctx, profile, dest, &proof).unwrap();
         let verify_ms = t0.elapsed().as_secs_f64() * 1e3;
         let parts = format!(
-            "word {} mul {} wiring {} opening {} (claim batch {})",
+            "word {} mul {} lookup {} wiring {} opening {} (claim batch {})",
             proof.and_proof.inner().byte_len() + proof.and_proof.added_bytes(),
             proof.mul_proofs.iter().map(|m| m.inner().byte_len() + m.added_bytes()).sum::<usize>(),
+            proof.shout_proofs.iter().map(|s| s.inner().byte_len() + s.added_bytes()).sum::<usize>(),
             proof.wiring_proof.inner().byte_len() + proof.wiring_proof.added_bytes(),
             proof.opening.byte_len(),
             proof.opening.batch_byte_len(),
@@ -108,9 +117,10 @@ fn run<E: MulField>(name: &str, runs: usize, hiding: bool) {
         verify_slab_circuit_transparent_at::<E>(&c, &io, ctx, target, dest, &proof).unwrap();
         let verify_ms = t0.elapsed().as_secs_f64() * 1e3;
         let parts = format!(
-            "word {} mul {} wiring {} opening {}",
+            "word {} mul {} lookup {} wiring {} opening {}",
             proof.word_proof.byte_len(),
             proof.mul_proofs.iter().map(|m| m.byte_len()).sum::<usize>(),
+            proof.shout_proofs.iter().map(|s| s.byte_len()).sum::<usize>(),
             proof.wiring_proof.byte_len(),
             proof.opening.byte_len(),
         );
@@ -118,8 +128,64 @@ fn run<E: MulField>(name: &str, runs: usize, hiding: bool) {
     }
 }
 
+/// A row shape as its terms: `[w*]a x b` per product, `+`-joined, `=`, `[w*]c` per run (`w` the
+/// weight in hexadecimal when it is not one).
+fn shape_text(s: &SumShape) -> String {
+    let w = |w: &[u64; 5]| {
+        if *w == WEIGHT_ONE {
+            String::new()
+        } else {
+            let top = w.iter().rposition(|&x| x != 0).unwrap_or(0);
+            let hex: String = w[..=top].iter().rev().map(|x| format!("{x:016x}")).collect();
+            format!("0x{}*", hex.trim_start_matches('0'))
+        }
+    };
+    let prods: Vec<String> = s.prods.iter().map(|p| format!("{}{}x{}", w(&p.weight), p.a_bits, p.b_bits)).collect();
+    let lins: Vec<String> = s.lins.iter().map(|l| format!("{}{}", w(&l.weight), l.bits)).collect();
+    format!("{}={}", prods.join("+"), lins.join("+"))
+}
+
+/// `slab_widths rows <path.slcl>`: the circuit's multiplication rows by shape and its plan's
+/// coprocessors (see the module docs).
+fn rows(path: &str) {
+    let c = LoadedSlabCircuit::from_slcl_bytes(&std::fs::read(path).unwrap_or_else(|e| panic!("{path}: {e}"))).unwrap();
+    // The plan's shape does not depend on the public words' values.
+    let io = vec![0u64; c.pub_io_words().len()];
+    let plan = c.build_plan(&io).unwrap();
+    println!(
+        "circuit {path} plan at 320: table 2^{} bits, multipliers {}, lookups {}, arx programs {}, calls {}",
+        plan.layout.bit_vars(),
+        plan.mul_cos.len(),
+        plan.shout_cos.len(),
+        plan.arx_cos.len(),
+        plan.call_cos.len()
+    );
+    let (mut total, mut refused) = (0usize, 0usize);
+    for (shape, n) in c.mul_shapes() {
+        let ok = shape.exact_at(192) && shape.fits(192);
+        total += n;
+        refused += if ok { 0 } else { n };
+        println!(
+            "rows {n} shape {} exact_at_192 {} fits_192 {} exact_at_320 {} at_192 {}",
+            shape_text(&shape),
+            shape.exact_at(192),
+            shape.fits(192),
+            shape.exact_at(320),
+            if ok { "runs" } else { "refused" }
+        );
+    }
+    println!("multiplication rows {total}, refused at 192 {refused}");
+    match c.build_plan_at::<BinExt192>(&io) {
+        Ok(p) => println!("plan at 192: built, table 2^{} bits", p.layout.bit_vars()),
+        Err(e) => println!("plan at 192: {e:?}"),
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("rows") {
+        return rows(args.get(2).expect("usage: slab_widths rows <path.slcl>"));
+    }
     let usage = "usage: slab_widths <320|192> <circuit> [runs] [transparent|hiding]";
     let field: usize = args.get(1).and_then(|s| s.parse().ok()).expect(usage);
     let name = args.get(2).expect(usage);
