@@ -312,4 +312,66 @@ theorem Tree.run_store (env : Env) (σ : U256 → U256) :
 #assert_std_axioms Expr.eval_store Data.bytes_store Store.eval_store Mem.byte_store Size.eval_store
   Tree.run_store
 
+/-! ## The gas words are read by nothing a tree's run evaluates -/
+
+mutual
+@[simp] theorem Expr.eval_gas (env : Env) (g : GasWords) : ∀ e : Expr, e.eval { env with gas := g } = e.eval env
+  | .lit _ => rfl
+  | .env _ => rfl
+  | .obs _ => rfl
+  | .rdsize _ => rfl
+  | .arg b _ => by simp only [Expr.eval, Expr.eval_gas env g b]
+  | .op1 _ a => by simp only [Expr.eval, Expr.eval_gas env g a]
+  | .op2 _ a b => by simp only [Expr.eval, Expr.eval_gas env g a, Expr.eval_gas env g b]
+  | .op3 _ a b c => by simp only [Expr.eval, Expr.eval_gas env g a, Expr.eval_gas env g b, Expr.eval_gas env g c]
+  | .keccak ws => by simp only [Expr.eval, Data.bytes_gas env g ws]
+  | .word d => by simp only [Expr.eval, Data.bytes_gas env g d]
+  | .load h k => by simp only [Expr.eval, Expr.eval_gas env g k, Store.eval_gas env g h]
+  | .keccakR h x l => by simp only [Expr.eval, Mem.byte_gas env g h, Expr.eval_gas env g x, Expr.eval_gas env g l]
+@[simp] theorem Data.bytes_gas (env : Env) (g : GasWords) : ∀ d : Data, d.bytes { env with gas := g } = d.bytes env
+  | .nil => rfl
+  | .cons w ws => by simp only [Data.bytes, Expr.eval_gas env g w, Data.bytes_gas env g ws]
+  | .part e _ _ ws => by simp only [Data.bytes, Expr.eval_gas env g e, Data.bytes_gas env g ws]
+  | .cd b _ _ ws => by simp only [Data.bytes, Expr.eval_gas env g b, Data.bytes_gas env g ws]
+  | .lit _ ws => by simp only [Data.bytes, Data.bytes_gas env g ws]
+  | .rd _ _ _ ws => by simp only [Data.bytes, Data.bytes_gas env g ws]
+  | .zeros _ ws => by simp only [Data.bytes, Data.bytes_gas env g ws]
+  | .mem h c _ _ ws => by simp only [Data.bytes, Mem.byte_gas env g h, Expr.eval_gas env g c, Data.bytes_gas env g ws]
+@[simp] theorem Store.eval_gas (env : Env) (g : GasWords) : ∀ h : Store, h.eval { env with gas := g } = h.eval env
+  | .init => rfl
+  | .write h k v => by
+    funext x
+    simp only [Store.eval, Expr.eval_gas env g k, Expr.eval_gas env g v, Store.eval_gas env g h]
+@[simp] theorem Mem.byte_gas (env : Env) (g : GasWords) : ∀ h : Mem, h.byte { env with gas := g } = h.byte env
+  | .zero => rfl
+  | .entry _ => rfl
+  | .write h c _ d => by
+    funext j
+    simp only [Mem.byte, Mem.byte_gas env g h, Expr.eval_gas env g c, Data.bytes_gas env g d]
+  | .copy h c s o l => by
+    funext j
+    simp only [Mem.byte, Mem.byte_gas env g h, Expr.eval_gas env g c, Expr.eval_gas env g o, Expr.eval_gas env g l]
+    cases s <;> rfl
+end
+
+@[simp] theorem Size.eval_gas (env : Env) (g : GasWords) : ∀ s : Size, s.eval { env with gas := g } = s.eval env
+  | .lit _ => rfl
+  | .entry _ => rfl
+  | .after s x _ => by simp only [Size.eval, Size.eval_gas env g s, Expr.eval_gas env g x]
+  | .afterR s x l => by simp only [Size.eval, Size.eval_gas env g s, Expr.eval_gas env g x, Expr.eval_gas env g l]
+
+@[simp] theorem Mem.range_gas (env : Env) (g : GasWords) (h : Mem) (x l : Expr) :
+    Mem.range { env with gas := g } h x l = Mem.range env h x l := by
+  simp only [Mem.range, Mem.byte_gas, Expr.eval_gas]
+
+/-- **A tree's run does not read the gas words** (`Env.gas`, read only by `SymGas.Tree.meter`). -/
+theorem Tree.run_gas (env : Env) (g : GasWords) : ∀ (t : Tree) (e : Frame.State),
+    t.run { env with gas := g } e = t.run env e := by
+  intro t
+  induction t with
+  | branch c nz z ihnz ihz => intro e; simp only [Tree.run, Expr.eval_gas, ihnz, ihz]
+  | _ => intro e; simp [Tree.run, List.map_map, Function.comp_def, *]
+
+#assert_std_axioms Expr.eval_gas Tree.run_gas
+
 end Dreggference.Evm.Sym
