@@ -1078,7 +1078,7 @@ What remains outside this statement:
 * the sum-check and opening layer that turns an accepted parent proof into a
   satisfied trace whose checks have zero defect at the coins drawn (the links'
   sum-checks, claim batches and the commitment's opening:
-  `PortChecks.static_check_sound`, `PortChecks.aligned_link_sound`,
+  `PortChecks.group_check_sound`, `PortChecks.aligned_link_sound`,
   `Dsig.Piop.PointerLink.lambda_separation`, `Dsig.Spine.ClaimBatch.claim_batch_sound`),
   and that the committed pointer chunks are one-hot;
 * the sponge coprocessor hypotheses `hTab`, `hComp`, `hPerm` and the region

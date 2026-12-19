@@ -15,14 +15,15 @@ theorems of `Dsig.Piop.PointerLink` and `PortChecks` to them.
   the link's hosts (`Host.pv`, `Host.m`, `Host.en`, `Host.port`), `σ` the link's pointers and
   `entry` its entries, at the coins `(τ_b, γ, τ_1 … τ_K, μ)`. Used for `execLink T W`, `arenaLink T`
   and `hashLink T`.
-* `Link.staticCheck`: one host of `AdjacentLinkCo` (ports as rows, `adjacent-link/v2`). The defect is
-  `PortChecks.adjRowsShiftDefect` at the coins `(τ_b, γ, τ)`. Used for `staticLink` and `tableLink`,
-  and for `adjLink` of a region without the single-chain check.
-* `adjChainCheck`: an adjacent host with `AdjacentHost::chain` (`chainOf b`, a function of the
-  book as in `adjacent_co`): `PortChecks.adjRowsDefect`, with one more coin `μ_c`.
-* `execChecks T W`: the pointer link of width `W`, or, when no active region has records of `W`
-  words, a static link to the zero record for each region (`emptyTargetLink`, the Rust's
-  `empty_target_ports`).
+* `regionCheck b T t`: the ONE group of `AdjacentLinkCo` on region `t`'s segment
+  (`adjacent-link/v3`: the hosts of one segment take one shift check). Its hosts are the static
+  links `adjacent_co` builds there (`regionLinks`: the adjacent link, with `AdjacentHost::chain`
+  where `chainOf b` asks; the lookup call ports with no active target, `emptyTargetLink`, the
+  Rust's `empty_target_ports`; the table reads; the static groups), each as a `PortChecks.GHost`
+  (`Link.gHost`). The defect is `PortChecks.groupDefect` over rows of the group's port variables
+  (`regionPv`, the largest of the hosts') and the region's lane variables, compressed with the
+  link's `γ` (`adjC`, the widest record of the trace's hosts), at the coins `(τ_b, γ, τ, w)`, `w`
+  the hosts' weights.
 * `alignedCheck`: one column of one aligned sponge port: the host's and the companion's compressed
   columns agree at `(τ_b, ρ)` (`PortChecks.alignedVal`).
 
@@ -30,17 +31,18 @@ theorems of `Dsig.Piop.PointerLink` and `PortChecks` to them.
 
 ## What is proved
 
-* `Link.pointer_rejects`, `Link.static_rejects`, `adj_rejects`, `aligned_rejects`: a link that
-  does not hold makes its check pass on at most `coins · |S|^(coins - 1)` of the coin tuples
-  (`rows_lookup_rejects`, `static_rows_rejects`, `adjacent_ports_as_rows_port_rejects`,
-  `aligned_link_rejects`). The 64-bit range premises of those theorems are discharged here: every
+* `Link.pointer_rejects`, `region_rejects`, `aligned_rejects`: a link that does not hold makes
+  its check (for a static link, its region's group check) pass on at most
+  `coins · |S|^(coins - 1)` of the coin tuples (`rows_lookup_rejects`,
+  `PortChecks.group_defect_rejects` through `Link.static_broken`, `aligned_link_rejects`). The 64-bit range premises of those theorems are discharged here: every
   word is a `BitVec 64`. Their width premises are `Link.WF`, proved for every link of a trace from
   `LinksWF b`, a decidable property of the book.
 * `trace_sound`: the composed statement. `trace_sound_joint`: the same with one bound on the coin
   tuples on which every check passes. `trace_sound_real`: over the Keccak-p sponge.
   `trace_sound_binExt`: over `GF(2^320)`, the fraction is `coins / 2^320`.
-* `Link.pointer_complete`, `Link.static_complete`, `aligned_complete`: a link that holds passes
-  its check at every coin, so the bound is not met for want of passing.
+* `Link.pointer_complete`, `region_complete`, `aligned_complete`: links that hold pass their
+  checks at every coin (a region's group with its chain host's lanes one chain), so the bound is
+  not met for want of passing.
 * `allSemBooks_linksWF`: the fourteen pinned books meet `LinksWF`.
 * The `example`s of section 9: the two-lane trace of `tinyBook` with concrete pointers meets every
   hypothesis and every link of it holds; with `caller`'s pointer at its own record the exec link
@@ -203,61 +205,50 @@ theorem Link.pointer_rejects (S : List R) (hS : S.Nodup) (L : Link) (hwf : L.WF)
   show 6 + L.C + ((L.hostAt k).pv + (L.hostAt k).m + L.hosts.length) ≤ 6 + L.C + (L.rv.sum + L.hosts.length)
   omega
 
-/-! ## 3. A static link -/
+/-! ## 3. A static link as a host of its segment's group (`AdjacentLinkCo`) -/
 
-/-- **A static link over rows rejects**, whatever its pointer `σ` and its entries
-(`adjacent_ports_as_rows_port_rejects` without the chain term and for any target): if an enabled
-port `p₀ < P` of lane `u₀ < 2^m` holds a tuple different from `entry (σ u₀)`, the shift defect over
-rows vanishes on at most `(6 + C + pv + m) · |S|^(n-1)` of the coins `(τ_b, γ, τ) ∈ S^n`. -/
-theorem static_rows_rejects (S : List R) (hS : S.Nodup) (pv m P C : Nat) (hP : P ≤ 2 ^ pv)
-    (en : Nat → Nat → R) (port : Nat → Nat → List Nat) (σ : Nat → Nat) (entry : Nat → List Nat)
-    (p₀ u₀ : Nat) (hp : p₀ < P) (hu : u₀ < 2 ^ m) (hen : en p₀ u₀ ≠ zero)
-    (hlp : (port p₀ u₀).length = C) (hle : (entry (σ u₀)).length = C)
-    (hwp : ∀ x ∈ port p₀ u₀, x < 2 ^ 64) (hwe : ∀ x ∈ entry (σ u₀), x < 2 ^ 64)
-    (hbad : entry (σ u₀) ≠ port p₀ u₀) :
-    ((tuples S ((6 + C) + (pv + m))).filter (fun y => decide
-        (adjRowsShiftDefect pv m P C en port σ entry
-          ((y.take (6 + C)).take 6) ((y.take (6 + C)).drop 6) (y.drop (6 + C)) = zero))).length * S.length
-      ≤ ((6 + C) + (pv + m)) * S.length ^ ((6 + C) + (pv + m)) := by
-  have hp' : p₀ < 2 ^ pv := Nat.lt_of_lt_of_le hp hP
-  have hx0 : p₀ + 2 ^ pv * u₀ < 2 ^ (pv + m) := by
-    rw [Nat.pow_add]
-    calc p₀ + 2 ^ pv * u₀ < 2 ^ pv + 2 ^ pv * u₀ := by omega
-      _ = 2 ^ pv * (u₀ + 1) := by rw [Nat.mul_add, Nat.mul_one, Nat.add_comm]
-      _ ≤ 2 ^ pv * 2 ^ m := Nat.mul_le_mul_left _ hu
-  have hmod : (p₀ + 2 ^ pv * u₀) % 2 ^ pv = p₀ := by
-    rw [Nat.add_mul_mod_self_left, Nat.mod_eq_of_lt hp']
-  have hdiv : (p₀ + 2 ^ pv * u₀) / 2 ^ pv = u₀ := by
-    rw [Nat.add_mul_div_left _ _ (Nat.two_pow_pos pv), Nat.div_eq_of_lt hp', Nat.zero_add]
-  have hpd := port_defect_rejects S hS (entry (σ u₀)) (port p₀ u₀) (by rw [hle, hlp]) hwe hwp hbad
-  rw [hlp] at hpd
-  refine count_compose S (6 + C) (pv + m) (6 + C) (pv + m)
-    (fun a => decide (portDefect (a.take 6) (a.drop 6) (entry (σ u₀)) (port p₀ u₀) = zero))
-    _ hpd (fun a ha hAa => ?_)
-  have hla := tuples_length S (6 + C) a ha
-  have hpd_ne : portDefect (a.take 6) (a.drop 6) (entry (σ u₀)) (port p₀ u₀) ≠ zero := by
-    intro h0; rw [decide_eq_true h0] at hAa; exact absurd hAa (by decide)
-  have hcg : (tuples S (pv + m)).filter (fun τ => decide
-        (adjRowsShiftDefect pv m P C en port σ entry
-          (((a ++ τ).take (6 + C)).take 6) (((a ++ τ).take (6 + C)).drop 6)
-          ((a ++ τ).drop (6 + C)) = zero))
-      = (tuples S (pv + m)).filter (fun τ => decide
-        (adjRowsShiftDefect pv m P C en port σ entry (a.take 6) (a.drop 6) τ = zero)) := by
-    apply List.filter_congr
-    intro τ _
-    rw [← hla, List.take_left, List.drop_left]
-  rw [hcg]
-  refine mle_zero_count S hS _ (pv + m) ⟨p₀ + 2 ^ pv * u₀, hx0, ?_⟩
-  rw [portRows_at pv P en p₀ u₀ hp hP, hmod, hdiv]
-  exact LawfulIntegralDomain.mul_ne_zero hen hpd_ne
+/-- **A static link (one host, ports as rows) as a host of a group**: its `en`, the tuples its
+ports hold, its pointer and its entries; `act` the active-lane table when the host has
+`AdjacentHost::chain`. -/
+def Link.gHost (L : Link) (act : Option (Nat → R)) : GHost R where
+  P := (L.hostAt 0).ports.length
+  en := (L.hostAt 0).en
+  port := (L.hostAt 0).port L.C
+  σ := fun u => L.ptr 0 0 u
+  entry := L.entry
+  act := act
 
-/-- **The check of a static link** (one host of `AdjacentLinkCo`): the shift defect over rows of
-the link's host, pointer and entries vanishes at the coins `(τ_b, γ, τ)`. -/
-def Link.staticCheck (L : Link) : CoinCheck R where
-  coins := (6 + L.C) + ((L.hostAt 0).pv + (L.hostAt 0).m)
-  pass z := decide (adjRowsShiftDefect (L.hostAt 0).pv (L.hostAt 0).m (L.hostAt 0).ports.length L.C
-    (L.hostAt 0).en ((L.hostAt 0).port L.C) (fun u => L.ptr 0 0 u) L.entry
-    ((z.take (6 + L.C)).take 6) ((z.take (6 + L.C)).drop 6) (z.drop (6 + L.C)) = zero)
+/-- **The check of a group of `AdjacentLinkCo`** (`adjacent-link/v3`: the hosts of one segment, one
+shift check): the group defect of `PortChecks` vanishes at the coins `(τ_b, γ, τ, w)`, `w` the
+hosts' weights `μ_k` (and `μ_c,k` for a chain host). -/
+def groupCheck (pv m C : Nat) (hs : List (GHost R)) : CoinCheck R where
+  coins := ((6 + C) + (pv + m)) + groupWeights hs
+  pass z := decide (groupDefect pv m C hs z = zero)
+
+omit [LawfulIntegralDomain R] [DecidableEq R] in
+theorem groupWeights_pos {hs : List (GHost R)} {h : GHost R} (hh : h ∈ hs) : 1 ≤ groupWeights hs := by
+  unfold groupWeights
+  induction hs with
+  | nil => exact absurd hh List.not_mem_nil
+  | cons a as _ =>
+    rw [List.map_cons, List.sum_cons]
+    have : 1 ≤ a.weights := by
+      unfold GHost.weights
+      cases a.act with
+      | none => exact Nat.le_refl 1
+      | some _ => exact Nat.le_succ 1
+    omega
+
+/-- **A group with a broken host passes on few coins** (`PortChecks.group_defect_rejects`). -/
+theorem groupCheck_small (S : List R) (hS : S.Nodup) (pv m C : Nat) (hs : List (GHost R))
+    (hP : ∀ h ∈ hs, h.P ≤ 2 ^ pv) (hbad : ∃ h ∈ hs, h.Broken m C) : (groupCheck pv m C hs).Small S := by
+  have hw : 1 ≤ groupWeights hs := by
+    obtain ⟨h, hh, _⟩ := hbad
+    exact groupWeights_pos hh
+  show ((tuples S (((6 + C) + (pv + m)) + groupWeights hs)).filter
+      (fun z => decide (groupDefect pv m C hs z = zero))).length * S.length
+    ≤ (((6 + C) + (pv + m)) + groupWeights hs) * S.length ^ (((6 + C) + (pv + m)) + groupWeights hs)
+  exact Nat.le_trans (group_defect_rejects S hS pv m C hs hP hbad) (Nat.mul_le_mul_right _ (by omega))
 
 /-- A static link that does not hold has an enabled port of a lane holding another tuple than
 the entry its lane names. -/
@@ -270,79 +261,38 @@ theorem Link.static_not_ok {H : Host} {C : Nat} {σ : Nat → Nat} {entry : Nat 
   subst hk0
   exact ⟨p, hp, u, hu, hen, hne⟩
 
-/-- **A static link that does not hold passes on few coins.** -/
-theorem Link.static_rejects (S : List R) (hS : S.Nodup) (H : Host) (C : Nat) (σ : Nat → Nat)
-    (entry : Nat → List Nat) (hwf : (Link.static H C σ entry).WF) (hbad : ¬ (Link.static H C σ entry).Ok) :
-    ((Link.static H C σ entry).staticCheck (R := R)).Small S := by
+omit [DecidableEq R] in
+/-- **A static link that does not hold is a broken host** of any group over its lanes whose `γ`
+has at least its record's width. -/
+theorem Link.static_broken (H : Host) (C : Nat) (σ : Nat → Nat) (entry : Nat → List Nat)
+    (hwf : (Link.static H C σ entry).WF) (hbad : ¬ (Link.static H C σ entry).Ok)
+    (act : Option (Nat → R)) (Cg : Nat) (hC : C ≤ Cg) :
+    ((Link.static H C σ entry).gHost act).Broken H.m Cg := by
   obtain ⟨p, hp, u, hu, hen, hne⟩ := Link.static_not_ok hbad
-  exact static_rows_rejects S hS H.pv H.m H.ports.length C (le_two_pow_lg _) H.en (H.port C) σ entry p u hp
-    (Nat.lt_of_lt_of_le hu (le_two_pow_lg _))
-    (by rw [Host.en_at _ hp hu, hen]; exact bitVal_true_ne)
-    (by rw [Host.port_at _ _ hp hu, portWords_length]
-        exact hwf.1 H List.mem_cons_self (ne_nil_of_lt hu) _ (List.getElem_mem hp))
-    (hwf.2 _).1
-    (by rw [Host.port_at _ _ hp hu]; exact portWords_lt _ _)
-    (hwf.2 _).2
-    (by rw [Host.port_at _ _ hp hu]; exact hne)
+  have hw : portWidth H.ports[p] = C :=
+    hwf.1 H List.mem_cons_self (ne_nil_of_lt hu) _ (List.getElem_mem hp)
+  have hpl : (H.port C p u).length = C := by rw [Host.port_at _ _ hp hu, portWords_length, hw]
+  have hel : (entry (σ u)).length = C := (hwf.2 (σ u)).1
+  refine Or.inl ⟨p, u, hp, Nat.lt_of_lt_of_le hu (le_two_pow_lg _), ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · show (H.en p u : R) ≠ zero
+    rw [Host.en_at _ hp hu, hen]; exact bitVal_true_ne
+  · show (H.port C p u).length ≤ Cg
+    rw [hpl]; exact hC
+  · show (entry (σ u)).length = (H.port C p u).length
+    rw [hel, hpl]
+  · show ∀ x ∈ H.port C p u, x < 2 ^ 64
+    rw [Host.port_at _ _ hp hu]; exact portWords_lt _ _
+  · exact (hwf.2 (σ u)).2
+  · show entry (σ u) ≠ H.port C p u
+    rw [Host.port_at _ _ hp hu]; exact hne
 
-/-! ## 4. The adjacent link with the single-chain check -/
+/-! ## 4. The single-chain check's table -/
 
 /-- `a(v)`: bit 0 of lane `v`'s `en` word, the first word of its record. -/
 def laneAct (t : SemSrc × List (Nat → BitVec 64)) (v : Nat) : R :=
   match t.2[v]? with
   | some w => bitVal ((w wEn).getLsbD 0)
   | none => zero
-
-/-- The records of a table already are the Rust's `N`: zero past the last lane. -/
-theorem nextRec_tabRec (C : Nat) (t : SemSrc × List (Nat → BitVec 64)) :
-    nextRec (lg t.2.length) C (tabRec C t) = tabRec C t := by
-  funext j
-  unfold nextRec
-  split
-  · rfl
-  · rename_i hj
-    have hlen : t.2.length ≤ j := Nat.le_trans (le_two_pow_lg _) (Nat.le_of_not_lt hj)
-    unfold tabRec
-    rw [List.getElem?_eq_none hlen]
-
-/-- **The check of an adjacent host with `AdjacentHost::chain`**: the shift defect over rows plus
-`μ_c` times the chain term, at the coins `(τ_b, γ, τ, μ_c)`. -/
-def adjChainCheck (t : SemSrc × List (Nat → BitVec 64)) : CoinCheck R where
-  coins := ((6 + (adjLink t).C) + (((adjLink t).hostAt 0).pv + ((adjLink t).hostAt 0).m)) + 1
-  pass z := decide (adjRowsDefect ((adjLink t).hostAt 0).pv ((adjLink t).hostAt 0).m
-    ((adjLink t).hostAt 0).ports.length (adjLink t).C ((adjLink t).hostAt 0).en
-    (((adjLink t).hostAt 0).port (adjLink t).C) (tabRec (adjLink t).C t) (laneAct t)
-    (((z.take ((6 + (adjLink t).C) + (((adjLink t).hostAt 0).pv + ((adjLink t).hostAt 0).m))).take (6 + (adjLink t).C)).take 6)
-    (((z.take ((6 + (adjLink t).C) + (((adjLink t).hostAt 0).pv + ((adjLink t).hostAt 0).m))).take (6 + (adjLink t).C)).drop 6)
-    ((z.take ((6 + (adjLink t).C) + (((adjLink t).hostAt 0).pv + ((adjLink t).hostAt 0).m))).drop (6 + (adjLink t).C))
-    ((z.drop ((6 + (adjLink t).C) + (((adjLink t).hostAt 0).pv + ((adjLink t).hostAt 0).m))).headD zero) = zero)
-
-/-- **The check of a region's adjacent link**: with the single-chain check where the book asks
-for it (`chainOf`). -/
-def adjCheck (b : SemBook) (t : SemSrc × List (Nat → BitVec 64)) : CoinCheck R :=
-  if chainOf b t.1 then adjChainCheck t else (adjLink t).staticCheck
-
-/-- **An adjacent link that does not hold passes on few coins**, with or without the chain term. -/
-theorem adj_rejects (S : List R) (hS : S.Nodup) (b : SemBook) (t : SemSrc × List (Nat → BitVec 64))
-    (hwf : (adjLink t).WF) (hbad : ¬ (adjLink t).Ok) : (adjCheck (R := R) b t).Small S := by
-  unfold adjCheck
-  split
-  · obtain ⟨p, hp, u, hu, hen, hne⟩ := Link.static_not_ok hbad
-    have hlen : ∀ j, (tabRec (compile t.1).record.length t j).length = (compile t.1).record.length :=
-      fun j => (hwf.2 j).1
-    have hlt : ∀ j, ∀ x ∈ tabRec (compile t.1).record.length t j, x < 2 ^ 64 := fun j => (hwf.2 j).2
-    exact adjacent_ports_as_rows_port_rejects S hS (lg (compile t.1).adjPorts.length) (lg t.2.length)
-      (compile t.1).adjPorts.length (compile t.1).record.length (le_two_pow_lg _)
-      (Host.en ⟨t.2, (compile t.1).adjPorts⟩) (Host.port ⟨t.2, (compile t.1).adjPorts⟩ (compile t.1).record.length)
-      (tabRec (compile t.1).record.length t) (laneAct t) p u hp (Nat.lt_of_lt_of_le hu (le_two_pow_lg _))
-      (by rw [Host.en_at _ hp hu, hen]; exact bitVal_true_ne)
-      (by rw [Host.port_at _ _ hp hu, portWords_length]
-          exact hwf.1 _ List.mem_cons_self (ne_nil_of_lt hu) _ (List.getElem_mem hp))
-      (fun _ => hlen _)
-      (by rw [Host.port_at _ _ hp hu]; exact portWords_lt _ _)
-      (fun _ => hlt _)
-      (by rw [nextRec_tabRec, Host.port_at _ _ hp hu]; exact hne)
-  · exact Link.static_rejects S hS _ _ _ _ hwf hbad
 
 /-! ## 5. The aligned link -/
 
@@ -387,10 +337,11 @@ theorem aligned_rejects (S : List R) (hS : S.Nodup) (T : Trace) (t : SemSrc × L
 
 /-! ## 5b. Completeness: a link that holds passes its check at every coin
 
-So a check is not small for want of passing: on a trace whose links hold, the lookup, static and
-aligned checks pass at every coin tuple. (The single-chain term of `adjChainCheck` asks more than
-`AdjFact`, that the active lanes are one chain; it is not covered here.) A lane past a table's last
-is disabled in `Host.en`, which is why the padding of this model is harmless. -/
+So a check is not small for want of passing: on a trace whose links hold, the lookup and aligned
+checks pass at every coin tuple, and so does a region's group check (`region_complete`, section 7;
+its chain host's single-chain term asks more than `AdjFact`, that the active lanes are one chain,
+which is `region_complete`'s `hchain`). A lane past a table's last is disabled in `Host.en`, which
+is why the padding of this model is harmless. -/
 
 omit [DecidableEq R] in
 theorem Host.en_ne_zero (H : Host) {p u : Nat} (h : (H.en p u : R) ≠ zero) :
@@ -416,24 +367,13 @@ theorem Link.pointer_complete (L : Link) (hok : L.Ok) (z : List R) : (L.pointerC
   rw [Host.port_at _ _ hp hu]
   exact hok k hk p hp u hu hb
 
-/-- **A static link that holds passes its check at every coin.** -/
-theorem Link.static_complete (H : Host) (C : Nat) (σ : Nat → Nat) (entry : Nat → List Nat)
-    (hok : (Link.static H C σ entry).Ok) (z : List R) :
-    ((Link.static H C σ entry).staticCheck (R := R)).pass z = true := by
-  apply decide_eq_true
-  show adjRowsShiftDefect H.pv H.m H.ports.length C H.en (H.port C) σ entry _ _ _ = zero
-  unfold adjRowsShiftDefect
-  rw [mle_congr _ (w := fun _ => (zero : R)) ?_, mle_const]
-  intro x _
-  unfold portRows
-  split
-  · by_cases hen : (H.en (x % 2 ^ H.pv) (x / 2 ^ H.pv) : R) = zero
-    · rw [hen, LawfulCommRing.zero_mul]
-    · obtain ⟨hp, hu, hb⟩ := Host.en_ne_zero _ hen
-      rw [Host.port_at _ _ hp hu, Link.static_ok hok (List.getElem_mem hp) _ hu hb]
-      unfold portDefect
-      rw [LawfulCommRing.sub_self, LawfulCommRing.mul_zero]
-  · exact LawfulCommRing.zero_mul _
+omit [DecidableEq R] in
+/-- **A static link that holds**: every enabled port of its host holds the entry its lane names. -/
+theorem Link.static_holds (H : Host) (C : Nat) (σ : Nat → Nat) (entry : Nat → List Nat)
+    (hok : (Link.static H C σ entry).Ok) (p u : Nat) (hen : (H.en p u : R) ≠ zero) :
+    H.port C p u = entry (σ u) := by
+  obtain ⟨hp, hu, hb⟩ := Host.en_ne_zero _ hen
+  rw [Host.port_at _ _ hp hu, Link.static_ok hok (List.getElem_mem hp) _ hu hb]
 
 /-- **An aligned port that holds its companion passes every column's check at every coin.** -/
 theorem aligned_complete (T : Trace) (t : SemSrc × List (Nat → BitVec 64)) (p : Port) (hok : AlignedOk T t p)
@@ -737,56 +677,195 @@ theorem execEntry_no_parts (tabs : List (SemSrc × List (Nat → BitVec 64))) (W
   rw [hp]
   rfl
 
+/-- The record widths of region `t`'s lookup call ports that no active region's records have,
+ascending (`empty_target_ports`). -/
+def emptyWidths (T : Trace) (t : SemSrc × List (Nat → BitVec 64)) : List Nat :=
+  ((((compile t.1).lookupExecPorts.map fun p => p.vals.length).eraseDups).filter
+    fun W => (execParts T.tabs W).isEmpty).mergeSort
+
+/-- **The hosts `adjacent_co` builds on region `t`'s segment**, in its order, each a static link
+with whether it has `AdjacentHost::chain`: the adjacent link (when the region has adjacent ports;
+`chainOf`), the lookup call ports with no active target by width (`empty_target_ports`), the table
+reads, and the static groups. They are one group of `AdjacentLinkCo` (one segment, one geometry). -/
+def regionLinks (b : SemBook) (T : Trace) (t : SemSrc × List (Nat → BitVec 64)) : List (Link × Bool) :=
+  (if (compile t.1).adjPorts.isEmpty then [] else [(adjLink t, chainOf b t.1)]) ++
+  ((emptyWidths T t).map (fun W => (emptyTargetLink t W, false)) ++
+  (((compile t.1).effects.filterMap treadOf).map (fun tp => (tableLink t tp, false)) ++
+   (staticKeys (compile t.1)).map (fun key => (staticLink b T.tabs t key, false))))
+
+/-- Every host of a region's group is a static link on the region's lanes. -/
+theorem regionLinks_static (b : SemBook) (T : Trace) (t : SemSrc × List (Nat → BitVec 64)) :
+    ∀ l ∈ regionLinks b T t, ∃ ports C σ entry, l.1 = Link.static ⟨t.2, ports⟩ C σ entry := by
+  intro l hl
+  unfold regionLinks at hl
+  rcases List.mem_append.mp hl with h | h
+  · split at h
+    · exact absurd h List.not_mem_nil
+    · obtain rfl := List.mem_singleton.mp h
+      exact ⟨_, _, _, _, rfl⟩
+  rcases List.mem_append.mp h with h | h
+  · obtain ⟨W, _, rfl⟩ := List.mem_map.mp h
+    exact ⟨_, _, _, _, rfl⟩
+  rcases List.mem_append.mp h with h | h
+  · obtain ⟨tp, _, rfl⟩ := List.mem_map.mp h
+    exact ⟨_, _, _, _, rfl⟩
+  · obtain ⟨key, _, rfl⟩ := List.mem_map.mp h
+    exact ⟨_, _, _, _, rfl⟩
+
+/-- Only the adjacent link has the chain check, and only where the book asks. -/
+theorem regionLinks_chain (b : SemBook) (T : Trace) (t : SemSrc × List (Nat → BitVec 64)) :
+    ∀ l ∈ regionLinks b T t, l.2 = true → l.1 = adjLink t ∧ chainOf b t.1 = true := by
+  intro l hl hc
+  unfold regionLinks at hl
+  rcases List.mem_append.mp hl with h | h
+  · split at h
+    · exact absurd h List.not_mem_nil
+    · obtain rfl := List.mem_singleton.mp h
+      exact ⟨rfl, hc⟩
+  rcases List.mem_append.mp h with h | h
+  · obtain ⟨W, _, rfl⟩ := List.mem_map.mp h
+    exact absurd hc Bool.false_ne_true
+  rcases List.mem_append.mp h with h | h
+  · obtain ⟨tp, _, rfl⟩ := List.mem_map.mp h
+    exact absurd hc Bool.false_ne_true
+  · obtain ⟨key, _, rfl⟩ := List.mem_map.mp h
+    exact absurd hc Bool.false_ne_true
+
+/-- The largest of a list. -/
+def maxOf : List Nat → Nat
+  | [] => 0
+  | x :: xs => max x (maxOf xs)
+
+theorem le_maxOf : ∀ (l : List Nat) (x : Nat), x ∈ l → x ≤ maxOf l
+  | [], _, h => absurd h List.not_mem_nil
+  | y :: ys, x, h => by
+    rcases List.mem_cons.mp h with rfl | h
+    · exact Nat.le_max_left _ _
+    · exact Nat.le_trans (le_maxOf ys x h) (Nat.le_max_right _ _)
+
+/-- The coins `γ` of a trace's `AdjacentLinkCo`: as many as its widest record (`bind`). -/
+def adjC (b : SemBook) (T : Trace) : Nat :=
+  maxOf (T.tabs.flatMap fun t => (regionLinks b T t).map fun l => l.1.C)
+
+/-- The port variables of a region's group: the largest of its hosts'. -/
+def regionPv (b : SemBook) (T : Trace) (t : SemSrc × List (Nat → BitVec 64)) : Nat :=
+  maxOf ((regionLinks b T t).map fun l => (l.1.hostAt 0).pv)
+
 section Composed
 
 variable {R : Type} [LawfulIntegralDomain R] [DecidableEq R]
 
-/-- **The checks of the lookup call ports of `W` words.** With an active region whose record has
-`W` words, the pointer link of that width. With none, a static link to the zero record for each
-region (`empty_target_ports`). -/
-def execChecks (T : Trace) (W : Nat) : List (CoinCheck R) :=
-  if (execParts T.tabs W).isEmpty then T.tabs.map fun t => (emptyTargetLink t W).staticCheck
-  else [(execLink T W).pointerCheck]
+/-- The hosts of a region's group, the adjacent host with the active-lane table where it has the
+chain check. -/
+def regionHosts (b : SemBook) (T : Trace) (t : SemSrc × List (Nat → BitVec 64)) : List (GHost R) :=
+  (regionLinks b T t).map fun l => l.1.gHost (if l.2 then some (laneAct t) else none)
 
-/-- **An exec link that does not hold makes one of its checks pass on few coins.** -/
-theorem exec_rejects (S : List R) (hS : S.Nodup) (T : Trace) (W : Nat) (hbad : ¬ (execLink T W).Ok) :
-    ∃ c ∈ execChecks (R := R) T W, c.Small S := by
-  unfold execChecks
-  split
-  · rename_i hemp
-    obtain ⟨H, hH, q, hq, w, hw, hen, j, hne⟩ := Link.not_ok_mem hbad
-    have hne' : List.replicate W 0 ≠ portWords q w := by
-      rw [← execEntry_no_parts T.tabs W hemp j]; exact hne
-    obtain ⟨lp, hlp, hsome⟩ := List.mem_filterMap.mp hH
-    have hHe := hostOf_some hsome
+/-- **The check of a region's group of `AdjacentLinkCo`**: ONE shift check for every static link
+on the region's segment, over rows of the group's port variables and the region's lane variables,
+compressed with the trace's `γ`. -/
+def regionCheck (b : SemBook) (T : Trace) (t : SemSrc × List (Nat → BitVec 64)) : CoinCheck R :=
+  groupCheck (regionPv b T t) (lg t.2.length) (adjC b T) (regionHosts b T t)
+
+omit [DecidableEq R] in
+theorem regionHosts_fit (b : SemBook) (T : Trace) (t : SemSrc × List (Nat → BitVec 64)) :
+    ∀ h ∈ regionHosts (R := R) b T t, h.P ≤ 2 ^ regionPv b T t := by
+  intro h hh
+  obtain ⟨l, hl, rfl⟩ := List.mem_map.mp hh
+  show (l.1.hostAt 0).ports.length ≤ _
+  exact Nat.le_trans (le_two_pow_lg _)
+    (Nat.pow_le_pow_right (by decide) (le_maxOf _ _ (List.mem_map.mpr ⟨l, hl, rfl⟩)))
+
+/-- **A region with a static link that does not hold: its group check passes on few coins.** -/
+theorem region_rejects (S : List R) (hS : S.Nodup) (b : SemBook) (T : Trace)
+    (t : SemSrc × List (Nat → BitVec 64)) (ht : t ∈ T.tabs) (l : Link × Bool) (hl : l ∈ regionLinks b T t)
+    (hwf : l.1.WF) (hbad : ¬ l.1.Ok) : (regionCheck (R := R) b T t).Small S := by
+  obtain ⟨ports, C, σ, entry, he⟩ := regionLinks_static b T t l hl
+  have hC : l.1.C ≤ adjC b T :=
+    le_maxOf _ _ (List.mem_flatMap.mpr ⟨t, ht, List.mem_map.mpr ⟨l, hl, rfl⟩⟩)
+  refine groupCheck_small S hS _ _ _ _ (regionHosts_fit b T t) ⟨_, List.mem_map.mpr ⟨l, hl, rfl⟩, ?_⟩
+  rw [he] at hwf hbad hC ⊢
+  exact Link.static_broken ⟨t.2, ports⟩ C σ entry hwf hbad _ _ hC
+
+/-- **A region whose static links hold passes its group check at every coin**, the chain host's
+lanes one chain where the book asks for the check (`hchain`: an active lane past the first follows
+a lane whose adjacent ports' enables sum to one). -/
+theorem region_complete (b : SemBook) (T : Trace) (t : SemSrc × List (Nat → BitVec 64))
+    (hok : ∀ l ∈ regionLinks b T t, l.1.Ok)
+    (hchain : chainOf b t.1 = true → ∀ u, u + 1 < 2 ^ lg t.2.length → (laneAct t (u + 1) : R) ≠ zero →
+      rowEnSum (compile t.1).adjPorts.length (Host.en (R := R) ⟨t.2, (compile t.1).adjPorts⟩) u = one)
+    (z : List R) (hz : z.length = (regionCheck (R := R) b T t).coins) :
+    (regionCheck (R := R) b T t).pass z = true := by
+  apply decide_eq_true
+  refine group_defect_complete _ _ _ _ (fun h hh p u _ _ hen => ?_) (fun h hh act hact u hu ha => ?_) z hz
+  · obtain ⟨l, hl, rfl⟩ := List.mem_map.mp hh
+    obtain ⟨ports, C, σ, entry, he⟩ := regionLinks_static b T t l hl
+    have hokl := hok l hl
+    rw [he] at hokl hen ⊢
+    exact Link.static_holds _ _ _ _ hokl p u hen
+  · obtain ⟨l, hl, rfl⟩ := List.mem_map.mp hh
+    have hact' : (if l.2 then some (laneAct (R := R) t) else none) = some act := hact
+    have hc : l.2 = true := by
+      cases hl2 : l.2 with
+      | true => rfl
+      | false => rw [hl2] at hact'; exact absurd hact' (by simp)
+    obtain ⟨hadj, hch⟩ := regionLinks_chain b T t l hl hc
+    rw [hc] at hact'
+    have hae : laneAct (R := R) t = act := by simpa using hact'
+    subst hae
+    rw [hadj]
+    exact hchain hch u hu ha
+
+/-- **An exec link with no part that does not hold**: a region's lookup call ports of that width,
+read against the zero record (`emptyTargetLink`), do not hold. -/
+theorem exec_empty_bad (T : Trace) (W : Nat) (hemp : (execParts T.tabs W).isEmpty = true)
+    (hbad : ¬ (execLink T W).Ok) :
+    ∃ t ∈ T.tabs, W ∈ emptyWidths T t ∧ (emptyTargetLink t W).WF ∧ ¬ (emptyTargetLink t W).Ok := by
+  obtain ⟨H, hH, q, hq, w, hw, hen, j, hne⟩ := Link.not_ok_mem hbad
+  have hne' : List.replicate W 0 ≠ portWords q w := by
+    rw [← execEntry_no_parts T.tabs W hemp j]; exact hne
+  obtain ⟨lp, hlp, hsome⟩ := List.mem_filterMap.mp hH
+  have hHe := hostOf_some hsome
+  subst hHe
+  obtain ⟨hq1, hq2⟩ := List.mem_filter.mp hq
+  obtain ⟨t, ht, rfl⟩ := List.mem_map.mp hlp
+  refine ⟨t, ht, ?_, ⟨fun H' hH' _ p hp => ?_, fun _ => replicate_wf W⟩, fun hok => ?_⟩
+  · have hW : q.vals.length = W := of_decide_eq_true hq2
+    exact List.mem_mergeSort.mpr (List.mem_filter.mpr
+      ⟨List.mem_eraseDups.mpr (List.mem_map.mpr ⟨q, hq1, hW⟩), hemp⟩)
+  · have hHe : H' = ⟨t.2, (compile t.1).lookupExecPorts.filter fun p => p.vals.length = W⟩ := by
+      simpa [emptyTargetLink, Link.static] using hH'
     subst hHe
-    obtain ⟨hq1, hq2⟩ := List.mem_filter.mp hq
-    obtain ⟨t, ht, rfl⟩ := List.mem_map.mp hlp
-    refine ⟨_, List.mem_map.mpr ⟨t, ht, rfl⟩,
-      Link.static_rejects S hS _ _ _ _ ⟨fun H' hH' _ p hp => ?_, fun _ => replicate_wf W⟩ (fun hok => ?_)⟩
-    · have hHe : H' = ⟨t.2, (compile t.1).lookupExecPorts.filter fun p => p.vals.length = W⟩ := by
-        simpa [Link.static] using hH'
-      subst hHe
-      obtain ⟨hp1, hp2⟩ := List.mem_filter.mp hp
-      show portWidth p = W
-      rw [portWidth_none (exec_shape ((execPorts_kinds _ p).mpr (Or.inl hp1))).1]
-      exact of_decide_eq_true hp2
-    · obtain ⟨j', hj'⟩ := hok.mem (H := ⟨t.2, (compile t.1).lookupExecPorts.filter fun p => p.vals.length = W⟩)
-        List.mem_cons_self hq hw hen
-      exact hne' hj'
-  · exact ⟨_, List.mem_cons_self, Link.pointer_rejects S hS _ (execLink_wf T W) hbad⟩
+    obtain ⟨hp1, hp2⟩ := List.mem_filter.mp hp
+    show portWidth p = W
+    rw [portWidth_none (exec_shape ((execPorts_kinds _ p).mpr (Or.inl hp1))).1]
+    exact of_decide_eq_true hp2
+  · obtain ⟨j', hj'⟩ := hok.mem (H := ⟨t.2, (compile t.1).lookupExecPorts.filter fun p => p.vals.length = W⟩)
+      List.mem_cons_self hq hw hen
+    exact hne' hj'
 
-/-- **Every check of a trace**: the exec checks by width (`execChecks`), the arena and hash links,
-each region's adjacent link, its static links by group, its table reads, and every column of its
-aligned sponge ports. A link with no host is listed too; its defect is zero at every coin. -/
+/-- **Every check of a trace**: the exec pointer link of each width some active region's records
+have, the arena and hash links, ONE group check per region with a static link (its adjacent link,
+its lookup call ports with no active target, its table reads and its static groups: the hosts of
+one segment of `AdjacentLinkCo`), and every column of its aligned sponge ports. -/
 def Trace.checks (T : Trace) (b : SemBook) : List (CoinCheck R) :=
-  (execWidths T).flatMap (fun W => execChecks T W) ++
+  ((execWidths T).filter fun W => !(execParts T.tabs W).isEmpty).map (fun W => (execLink T W).pointerCheck) ++
   ([(arenaLink T).pointerCheck, (hashLink T).pointerCheck] ++
-  (T.tabs.map (fun t => adjCheck b t) ++
-  (T.tabs.flatMap (fun t => (staticKeys (compile t.1)).map fun key => (staticLink b T.tabs t key).staticCheck) ++
-  (T.tabs.flatMap (fun t => ((compile t.1).effects.filterMap treadOf).map fun tp => (tableLink t tp).staticCheck) ++
+  ((T.tabs.filter fun t => !(regionLinks b T t).isEmpty).map (fun t => regionCheck b T t) ++
    T.tabs.flatMap (fun t => ((compile t.1).alignedPorts.filter fun p => ¬ isPerm p).flatMap fun p =>
-     (List.range p.vals.length).map fun c => alignedCheck T t p c)))))
+     (List.range p.vals.length).map fun c => alignedCheck T t p c)))
+
+/-- A region's static link that does not hold: the region's group check is a check of the trace
+and passes on few coins. -/
+theorem region_small (S : List R) (hS : S.Nodup) (b : SemBook) (T : Trace)
+    (t : SemSrc × List (Nat → BitVec 64)) (ht : t ∈ T.tabs) (l : Link × Bool) (hl : l ∈ regionLinks b T t)
+    (hwf : l.1.WF) (hbad : ¬ l.1.Ok) : ∃ c ∈ T.checks (R := R) b, c.Small S := by
+  refine ⟨regionCheck b T t, ?_, region_rejects S hS b T t ht l hl hwf hbad⟩
+  have hne : (!(regionLinks b T t).isEmpty) = true := by
+    cases hr : regionLinks b T t with
+    | nil => rw [hr] at hl; exact absurd hl List.not_mem_nil
+    | cons _ _ => rfl
+  exact List.mem_append_right _ (List.mem_append_right _ (List.mem_append_left _
+    (List.mem_map.mpr ⟨t, List.mem_filter.mpr ⟨ht, hne⟩, rfl⟩)))
 
 /-- **Every link of a trace holds, or one of its checks passes on few coins.** -/
 theorem links_ok_or_small (S : List R) (hS : S.Nodup) (b : SemBook) (hwf : LinksWF b) (T : Trace)
@@ -796,8 +875,13 @@ theorem links_ok_or_small (S : List R) (hS : S.Nodup) (b : SemBook) (hwf : Links
   case neg =>
     obtain ⟨W, hW⟩ := Classical.not_forall.mp h1
     have hmem : W ∈ execWidths T := Classical.byContradiction fun hn => hW (execLink_ok_of_not_width T W hn)
-    obtain ⟨c, hc, hs⟩ := exec_rejects (R := R) S hS T W hW
-    exact Or.inr ⟨c, List.mem_append_left _ (List.mem_flatMap.mpr ⟨W, hmem, hc⟩), hs⟩
+    by_cases hemp : (execParts T.tabs W).isEmpty = true
+    · obtain ⟨t, ht, hWm, hwf', hbad'⟩ := exec_empty_bad T W hemp hW
+      exact Or.inr (region_small S hS b T t ht (emptyTargetLink t W, false)
+        (List.mem_append_right _ (List.mem_append_left _ (List.mem_map.mpr ⟨W, hWm, rfl⟩))) hwf' hbad')
+    · exact Or.inr ⟨_, List.mem_append_left _ (List.mem_map.mpr ⟨W, List.mem_filter.mpr
+          ⟨hmem, by simpa using hemp⟩, rfl⟩),
+        Link.pointer_rejects S hS _ (execLink_wf T W) hW⟩
   by_cases h2 : (arenaLink T).Ok
   case neg =>
     exact Or.inr ⟨_, List.mem_append_right _ (List.mem_append_left _ List.mem_cons_self),
@@ -810,9 +894,15 @@ theorem links_ok_or_small (S : List R) (hS : S.Nodup) (b : SemBook) (hwf : Links
   case neg =>
     obtain ⟨t, ht⟩ := Classical.not_forall.mp h4
     obtain ⟨ht, hbad⟩ := Classical.not_imp.mp ht
-    exact Or.inr ⟨_, List.mem_append_right _ (List.mem_append_right _ (List.mem_append_left _
-        (List.mem_map.mpr ⟨t, ht, rfl⟩))),
-      adj_rejects S hS b t (adjLink_wf b hwf t (src_of_lanes hSrc ht)) hbad⟩
+    obtain ⟨p, hp, _⟩ := Link.static_not_ok hbad
+    have hports : ¬ (compile t.1).adjPorts.isEmpty = true := by
+      intro he
+      have hp' : p < (compile t.1).adjPorts.length := hp
+      rw [List.isEmpty_iff.mp he] at hp'
+      exact absurd hp' (Nat.not_lt_zero _)
+    exact Or.inr (region_small S hS b T t ht (adjLink t, chainOf b t.1)
+      (List.mem_append_left _ (by rw [ite_eq_right hports]; exact List.mem_singleton_self _))
+      (adjLink_wf b hwf t (src_of_lanes hSrc ht)) hbad)
   by_cases h5 : ∀ t ∈ T.tabs, ∀ key, (staticLink b T.tabs t key).Ok
   case neg =>
     obtain ⟨t, ht⟩ := Classical.not_forall.mp h5
@@ -821,10 +911,10 @@ theorem links_ok_or_small (S : List R) (hS : S.Nodup) (b : SemBook) (hwf : Links
     have hkey : key ∈ staticKeys (compile t.1) := Classical.byContradiction fun hn =>
       hbad (Link.static_ok_of_no_ports (staticGroup_nil _ key hn))
     obtain ⟨p, hp, u, hu, _, _⟩ := Link.static_not_ok hbad
-    exact Or.inr ⟨_, List.mem_append_right _ (List.mem_append_right _ (List.mem_append_right _
-        (List.mem_append_left _ (List.mem_flatMap.mpr ⟨t, ht, List.mem_map.mpr ⟨key, hkey, rfl⟩⟩)))),
-      Link.static_rejects S hS _ _ _ _
-        (staticLink_wf b hwf T.tabs hSrc t ht key (List.getElem_mem hp) (ne_nil_of_lt hu)) hbad⟩
+    exact Or.inr (region_small S hS b T t ht (staticLink b T.tabs t key, false)
+      (List.mem_append_right _ (List.mem_append_right _ (List.mem_append_right _
+        (List.mem_map.mpr ⟨key, hkey, rfl⟩))))
+      (staticLink_wf b hwf T.tabs hSrc t ht key (List.getElem_mem hp) (ne_nil_of_lt hu)) hbad)
   by_cases h6 : ∀ t ∈ T.tabs, ∀ tp, Effect.tread tp ∈ (compile t.1).effects → (tableLink t tp).Ok
   case neg =>
     obtain ⟨t, ht⟩ := Classical.not_forall.mp h6
@@ -832,11 +922,10 @@ theorem links_ok_or_small (S : List R) (hS : S.Nodup) (b : SemBook) (hwf : Links
     obtain ⟨tp, htp⟩ := Classical.not_forall.mp hk
     obtain ⟨htp, hbad⟩ := Classical.not_imp.mp htp
     obtain ⟨p, hp, u, hu, _, _⟩ := Link.static_not_ok hbad
-    exact Or.inr ⟨_, List.mem_append_right _ (List.mem_append_right _ (List.mem_append_right _
-        (List.mem_append_right _ (List.mem_append_left _ (List.mem_flatMap.mpr ⟨t, ht,
-          List.mem_map.mpr ⟨tp, List.mem_filterMap.mpr ⟨_, htp, rfl⟩, rfl⟩⟩))))),
-      Link.static_rejects S hS _ _ _ _
-        (tableLink_wf b hwf t (src_of_lanes hSrc ht (ne_nil_of_lt hu)) tp htp) hbad⟩
+    exact Or.inr (region_small S hS b T t ht (tableLink t tp, false)
+      (List.mem_append_right _ (List.mem_append_right _ (List.mem_append_left _
+        (List.mem_map.mpr ⟨tp, List.mem_filterMap.mpr ⟨_, htp, rfl⟩, rfl⟩))))
+      (tableLink_wf b hwf t (src_of_lanes hSrc ht (ne_nil_of_lt hu)) tp htp) hbad)
   by_cases h7 : ∀ t ∈ T.tabs, ∀ p ∈ (compile t.1).alignedPorts, ¬ isPerm p → AlignedOk T t p
   case neg =>
     obtain ⟨t, ht⟩ := Classical.not_forall.mp h7
@@ -846,9 +935,9 @@ theorem links_ok_or_small (S : List R) (hS : S.Nodup) (b : SemBook) (hwf : Links
     obtain ⟨hperm, hbad⟩ := Classical.not_imp.mp hk
     obtain ⟨c, hc, hsmall⟩ := aligned_rejects (R := R) S hS T t p hbad
     exact Or.inr ⟨_, List.mem_append_right _ (List.mem_append_right _ (List.mem_append_right _
-        (List.mem_append_right _ (List.mem_append_right _ (List.mem_flatMap.mpr ⟨t, ht,
+        (List.mem_flatMap.mpr ⟨t, ht,
           List.mem_flatMap.mpr ⟨p, List.mem_filter.mpr ⟨hp, by simpa using hperm⟩,
-            List.mem_map.mpr ⟨c, List.mem_range.mpr hc, rfl⟩⟩⟩))))), hsmall⟩
+            List.mem_map.mpr ⟨c, List.mem_range.mpr hc, rfl⟩⟩⟩))), hsmall⟩
   exact Or.inl ⟨h1, h2, h3, h4, h5, h6, h7⟩
 
 /-- **A `sem_vm` trace is in the book's semantics, or a link check passes on few coins.**
@@ -857,8 +946,8 @@ For every book and every committed trace whose lanes satisfy their regions' circ
 enabled lane's record is in `BookSem b (heapOf T.arena) T.spongeRel` (the heap is the committed
 arena, the sponge the instances of the committed sponge tables), and so is the entry's record when
 its `en` word is `!0` and the wiring copies it to lane 0 of the entry region (`Trace.RootCopy`); OR some check `c` of the trace (`Trace.checks`: the lookup defect of the
-exec, arena or hash link, the shift defect of an adjacent, static or table link, or one column of
-an aligned link, each instantiated from `compile src`'s ports and this trace) is zero on at most
+exec, arena or hash link, the group defect of a region's adjacent, static and table links, or one
+column of an aligned link, each instantiated from `compile src`'s ports and this trace) is zero on at most
 `c.coins · |S|^(c.coins - 1)` of the `|S|^c.coins` tuples of its coins drawn from `S`.
 
 The hypotheses that remain, and who discharges each:
@@ -873,8 +962,8 @@ The hypotheses that remain, and who discharges each:
 
 What the conclusion leaves to other layers:
 * that an accepting verifier means each check's defect is zero at the coins it drew: the links'
-  sum-checks, claim batches and the commitment's opening (`PortChecks.static_check_sound`,
-  `PortChecks.aligned_link_sound`, `Dsig.Piop.PointerLink.lambda_separation`,
+  sum-checks, claim batches and the commitment's opening (`PortChecks.group_check_sound`,
+  `PortChecks.LaneBatch.adjacent_lane_batch_sound`, `PortChecks.aligned_link_sound`, `Dsig.Piop.PointerLink.lambda_separation`,
   `Dsig.Spine.ClaimBatch.claim_batch_sound` are the pieces; they are not composed with this);
 * that the committed pointer chunks are one-hot, so that a pointer is the index this statement
   takes it to be (`Dsig.Piop.PointerLink.rows_onehot_rejects`); here a pointer is a word;
@@ -1121,8 +1210,8 @@ example : (execLink tinyTrace 8).hosts.length = 1 ∧ execWs tinyTrace.tabs 8 = 
     (execLink tinyTrace 8).entry 1 = recWords idSrc wId ∧
     (execLink tinyTrace 8).entry 2 = List.replicate 8 0 := by decide +kernel
 
-#assert_std_axioms Link.pointer_rejects static_rows_rejects Link.static_rejects adj_rejects aligned_rejects
-  exec_rejects links_ok_or_small trace_sound trace_sound_real joint_small trace_sound_joint allSemBooks_linksWF
-  Link.pointer_complete Link.static_complete aligned_complete trace_sound_binExt
+#assert_std_axioms Link.pointer_rejects groupCheck_small Link.static_broken region_rejects region_complete
+  exec_empty_bad aligned_rejects links_ok_or_small trace_sound trace_sound_real joint_small trace_sound_joint
+  allSemBooks_linksWF Link.pointer_complete Link.static_holds aligned_complete trace_sound_binExt
 
 end PanZk.Zkvm.SemVmLinks
