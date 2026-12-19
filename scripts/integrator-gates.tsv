@@ -378,3 +378,4 @@ lv-openswitch	dsig-binfield	lib	-	lean_arena::tests::verify_bound pcs::tests::a_
 coproc	dsig-sheetpan	lib	-	link_replay:: lifted_link_priors_and_ragged_finals compact_unified_transcript_matches_native	light	-	-
 gpuprover	dsig-vulkan	lib	-	tests::embedded_spirv_modules_are_well_formed	light	-	-
 f192-slab	dsig-slab	lib	-	slab_circuit::tests::hiding_proof_at_192_verifies_at_its_own_field	light	-	-
+gpuprover	dsig-slab	lib	vulkan	arx::tests::program_bytes_round_trip_and_reject_bad_shapes	light	-	-
