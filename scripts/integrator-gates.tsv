@@ -375,3 +375,4 @@ memtable	dsig-twist	lib	-	shared_tests:: tests::committed tests::fast_prover tes
 memtable	dsig-slab	lib	-	twist::tests::	light	-	-
 sf-vfp	dsig-sidecar	test:measure	op-count	measure_alpenglow_certificate	heavy	ALPENGLOW_N=644	--ignored --nocapture --test-threads=1
 lv-openswitch	dsig-binfield	lib	-	lean_arena::tests::verify_bound pcs::tests::a_bound_opening_refuses_a_root_or_parameters_it_was_not_bound_to	light	-	-
+gpuprover	dsig-vulkan	lib	-	tests::embedded_spirv_modules_are_well_formed	light	-	-
