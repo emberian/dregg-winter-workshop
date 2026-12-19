@@ -1201,18 +1201,25 @@ fn verify_phase<S: Scalar>(
     let mut challenges = Vec::with_capacity(n);
     for (k, &[p0, p2]) in proof.deg2_rounds.iter().enumerate() {
         let p1 = claim - p0;
+        use crate::arith_trace::{Tag, record};
+        record(Tag::P0, p0);
+        record(Tag::P2, p2);
         if k == n - 1 && expect_cubic {
             let p3 = proof.last_cubic.unwrap();
+            record(Tag::P3, p3);
             S::absorb_slice(t, label, &[p0, p2, p3]);
             let r = S::sample_transcript(t);
             challenges.push(r);
             claim = eval_deg3(p0, p1, p2, p3, r);
+            record(Tag::R, r);
         } else {
             S::absorb_slice(t, label, &[p0, p2]);
             let r = S::sample_transcript(t);
             challenges.push(r);
             claim = eval_deg2(p0, p1, p2, r);
+            record(Tag::R, r);
         }
+        record(Tag::Out, claim);
     }
     Ok((challenges, claim))
 }
@@ -1485,6 +1492,7 @@ pub(crate) fn verify_layers<S: Scalar, L: QuadLayerOps<S::Base>, I: InputMap<S>>
             (None, S::ZERO, S::ZERO)
         };
 
+        crate::arith_trace::record(crate::arith_trace::Tag::S1, lp.s1);
         S::absorb_slice(t, b"gkr/s1", &[lp.s1]);
         relations.push(MaskRelation::Phase1Sum {
             layer_idx: j,
@@ -1496,12 +1504,15 @@ pub(crate) fn verify_layers<S: Scalar, L: QuadLayerOps<S::Base>, I: InputMap<S>>
 
         let (u_star, v1) = verify_phase(&lp.phase1, layer.log_in(), has_rand_next, cur_claim + lp.s1, b"gkr/p1", t)?;
         S::absorb_slice(t, b"gkr/yu", &[lp.y_u]);
+        crate::arith_trace::record(crate::arith_trace::Tag::Yu, lp.y_u);
+        crate::arith_trace::record(crate::arith_trace::Tag::S2, lp.s2);
 
         S::absorb_slice(t, b"gkr/s2", &[lp.s2]);
         relations.push(MaskRelation::Phase2Sum { layer_idx: j, u_star: u_star.clone(), s2: lp.s2 });
 
         let (v_star, v2) = verify_phase(&lp.phase2, layer.log_in(), has_rand_next, v1 + lp.s2, b"gkr/p2", t)?;
         S::absorb_slice(t, b"gkr/yv", &[lp.y_v]);
+        crate::arith_trace::record(crate::arith_trace::Tag::Yv, lp.y_v);
 
         let c_uv = {
             let _purpose = crate::op_count::enter(crate::op_count::Purpose::GkrWiring);
@@ -1514,11 +1525,14 @@ pub(crate) fn verify_layers<S: Scalar, L: QuadLayerOps<S::Base>, I: InputMap<S>>
                 v: &v_star,
             })
         };
+        crate::arith_trace::record(crate::arith_trace::Tag::Wiring, c_uv);
         let m2_rhs = v2 - lp.y_u * c_uv * lp.y_v;
         relations.push(MaskRelation::Phase2Eval { layer_idx: j, v_star: v_star.clone(), rhs: m2_rhs });
 
         let next_alpha = S::sample_transcript(t);
         let next_beta = S::sample_transcript(t);
+        crate::arith_trace::record(crate::arith_trace::Tag::Alpha, next_alpha);
+        crate::arith_trace::record(crate::arith_trace::Tag::Beta, next_beta);
         cur_p = u_star;
         cur_q = Some(v_star);
         cur_alpha = next_alpha;
@@ -1554,7 +1568,9 @@ fn build_final_linear_claim<S: Scalar, I: InputMap<S>>(
     t: &mut Transcript,
 ) -> FinalLinearClaim<S> {
     let d = log_ins.len();
+    use crate::arith_trace::{Tag, record};
     let eta = S::sample_transcript(t);
+    record(Tag::Eta, eta);
     let mut batch = LinearBatch::new(input.log_len(), eta);
 
     // 1. The input layer's evaluation claim: `alpha V_in~(p_in) + beta V_in~(q_in) == claim_in`.
@@ -1567,20 +1583,26 @@ fn build_final_linear_claim<S: Scalar, I: InputMap<S>>(
         if !(known_p.is_zero() && known_q.is_zero()) {
             batch.claim -= known_p + known_q;
         }
+        record(Tag::Kw, known_p + known_q);
     }
 
     // 2. The pinned slots.
     {
         let _purpose = crate::op_count::enter(crate::op_count::Purpose::Pins);
+        let before = batch.claim;
         input.add_pins(&mut batch, t);
+        record(Tag::Pw, batch.claim - before);
     }
 
     // 3. All `3 * D` mask linear relations, on the mask slots.
     let _purpose = crate::op_count::enter(crate::op_count::Purpose::MaskWeights);
     let stride = S::BASE_SLOTS;
     let mut points = Vec::new();
-    for rel in relations {
+    for (i, rel) in relations.iter().enumerate() {
         let sc = batch.next_scale();
+        if i == 0 {
+            record(Tag::E0, sc);
+        }
         match rel {
             MaskRelation::Phase1Sum {
                 layer_idx,

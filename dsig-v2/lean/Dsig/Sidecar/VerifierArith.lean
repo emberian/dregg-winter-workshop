@@ -1,5 +1,6 @@
 import Dsig.Sidecar.Expr
 import Dsig.Sidecar.Succinct
+import Dsig.Curves.Fp25519
 
 /-!
 # `Dsig.Sidecar.VerifierArith` — the sidecar verifier's arithmetic on the values it reads, as a circuit
@@ -381,5 +382,17 @@ theorem circuit_sound (c2 c6 : Nat) (sh : Shape) (s : OpenShape) (V : Nat → Fi
   unfold Arith batchV
   simp only [batchEx, ev_add, ev_sub, ev_var, hp, hg.1, hg.2] at ho
   exact ho
+
+/-! ## Over `2^255 - 19` -/
+
+/-- `2⁻¹` and `6⁻¹` modulo `2^255 - 19` as residues (the verifier's `INV2`, `INV6`). -/
+def inv2_25519 : Nat := (Dsig.Curves.Fp25519.p + 1) / 2
+def inv6_25519 : Nat := (5 * Dsig.Curves.Fp25519.p + 1) / 6
+
+#guard 2 * inv2_25519 % Dsig.Curves.Fp25519.p == 1 && 6 * inv6_25519 % Dsig.Curves.Fp25519.p == 1
+
+/-- The circuit over `2^255 - 19` for a batch's shape, in the sidecar's `QCR1` bytes. -/
+def artifact25519 (sh : Shape) (s : OpenShape) : ByteArray :=
+  encode (circuit Dsig.Curves.Fp25519.p inv2_25519 inv6_25519 sh s)
 
 end Dsig.Sidecar.VerifierArith
