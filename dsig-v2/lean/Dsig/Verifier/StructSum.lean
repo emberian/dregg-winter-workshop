@@ -894,19 +894,21 @@ end Family
 
 `WordRowsBlocks.Block.weightAt` evaluates a block as `hi · Σ_c refCoeff c · refSum c`, one
 `strideSum` of the instances per affine code (`block_eq`). The plan's key lays a template's slot
-words at `base + j·stride + rank` (`SlabPlan.groupBlock`); with a power-of-two stride `2^s`
-(`SlabPlan.Layout.pow2`) the codes of a slot share their instance sum and differ only in their low
-`s` bits. Here the block is a term over `(instance, word)` at `(r_K, ρ_W)`:
+words in pieces, a piece's word at `start + j·size + rank` (`SlabPlan.groupBlock`); with
+power-of-two sizes on aligned starts (`SlabPlan.Layout.pow2`, `Layout.pieces`) the codes of a
+piece share their instance sum and differ only in their low bits. Here the block is a term over
+`(instance, word)` at `(r_K, ρ_W)`:
 
-* a code whose stride is a multiple of `2^s` belongs to the group `(off / 2^s, stride / 2^s)`
-  (`codeKey`); a group is one `grid 0 s`: the instances' progression `(k, B + k·t)` at the high
-  bits, against the codes' coefficients times `eq(ρ_lo, off mod 2^s)` (`groupTerm`). Its product
-  form needs nothing (the low part always fits), so `eval` takes one instance sum per group
-  (`groupTerm_eval`);
+* each affine code is split at its own exponent `e = ex stride` (`ex` any function; `Nat.log2`
+  splits a power-of-two stride `2^e` at `e`): when `2^e` divides its stride it belongs to the
+  group `(e, off / 2^e, stride / 2^e)` (`codeKey`); a group is one `grid 0 e`: the instances'
+  progression `(k, B + k·t)` at the high bits, against the codes' coefficients times
+  `eq(ρ_lo, off mod 2^e)` (`groupTerm`). Its product form needs nothing (the low part always
+  fits), so `eval` takes one instance sum per group (`groupTerm_eval`);
 * every other affine code is its own progression (`restTerm`).
 
-`blockTerm_eval`: for every block, every split `s` and every coefficient function, `eval` of
-`blockTerm` is `Σ_c coef c · refSum c`; with `refCoeff` it is `Block.weightAt` divided by `hi`
+`blockTerm_eval`: for every block, every exponent function and every coefficient function, `eval`
+of `blockTerm` is `Σ_c coef c · refSum c`; with `refCoeff` it is `Block.weightAt` divided by `hi`
 (`blockTerm_weightAt`), so by `block_eq` the sum of the block's entries. The general theorem
 replaces `block_eq`'s per-code instance sums by per-group ones; the entries-to-codes regrouping
 (`regroup`, `block_factor`) is reused through `Block.weightAt`. `strideSum_pow` is the split of
@@ -952,16 +954,18 @@ def refOff (refs : List BlockRef) (c : Nat) : Nat :=
   | some (.affine off _) => off
   | _ => 0
 
-/-- The group of an affine code at split `s`: `(off / 2^s, stride / 2^s)` when `2^s` divides its
-stride. -/
-def codeKey (refs : List BlockRef) (s c : Nat) : Option (Nat × Nat) :=
+/-- The group of an affine code split at its own exponent `e = ex stride`:
+`(e, off / 2^e, stride / 2^e)` when `2^e` divides its stride. -/
+def codeKey (refs : List BlockRef) (ex : Nat → Nat) (c : Nat) : Option (Nat × Nat × Nat) :=
   match refs[c]? with
-  | some (.affine off stride) => if stride % 2 ^ s = 0 then some (off / 2 ^ s, stride / 2 ^ s) else none
+  | some (.affine off stride) =>
+    if stride % 2 ^ ex stride = 0 then some (ex stride, off / 2 ^ ex stride, stride / 2 ^ ex stride)
+    else none
   | _ => none
 
 /-- The groups of a block's codes, each once. -/
-def codeKeys (refs : List BlockRef) (s : Nat) : List (Nat × Nat) :=
-  uniq ((List.range refs.length).filterMap (codeKey refs s))
+def codeKeys (refs : List BlockRef) (ex : Nat → Nat) : List (Nat × Nat × Nat) :=
+  uniq ((List.range refs.length).filterMap (codeKey refs ex))
 
 variable {F : Type} [LawfulCommRing F]
 
@@ -971,22 +975,23 @@ def codeTerm (refs : List BlockRef) (count c : Nat) : Term F Nat :=
   | some (.affine off stride) => .prog 0 1 off stride count
   | _ => Term.nil
 
-/-- A group `κ = (B, t)`: the instances' progression `(k, B + k·t)` above bit `s` of the word,
-against `Σ_c coef c · eq(ρ_lo, off_c mod 2^s)` over the group's codes. -/
-def groupTerm (refs : List BlockRef) (s count : Nat) (coef : Nat → F) (κ : Nat × Nat) : Term F Nat :=
-  .grid 0 s (.prog 0 1 κ.1 κ.2 count)
-    (Term.unions (((List.range refs.length).filter fun c => decide (codeKey refs s c = some κ)).map
-      fun c => .scale (coef c) (Term.point 0 (refOff refs c % 2 ^ s))))
+/-- A group `κ = (e, B, t)`: the instances' progression `(k, B + k·t)` above bit `e` of the word,
+against `Σ_c coef c · eq(ρ_lo, off_c mod 2^e)` over the group's codes. -/
+def groupTerm (refs : List BlockRef) (ex : Nat → Nat) (count : Nat) (coef : Nat → F)
+    (κ : Nat × Nat × Nat) : Term F Nat :=
+  .grid 0 κ.1 (.prog 0 1 κ.2.1 κ.2.2 count)
+    (Term.unions (((List.range refs.length).filter fun c => decide (codeKey refs ex c = some κ)).map
+      fun c => .scale (coef c) (Term.point 0 (refOff refs c % 2 ^ κ.1))))
 
 /-- The codes in no group, each its own progression. -/
-def restTerm (refs : List BlockRef) (s count : Nat) (coef : Nat → F) : Term F Nat :=
-  Term.unions (((List.range refs.length).filter fun c => decide (codeKey refs s c = none)).map
+def restTerm (refs : List BlockRef) (ex : Nat → Nat) (count : Nat) (coef : Nat → F) : Term F Nat :=
+  Term.unions (((List.range refs.length).filter fun c => decide (codeKey refs ex c = none)).map
     fun c => .scale (coef c) (codeTerm refs count c))
 
 /-- A block's instances over its codes: the groups, then the rest. -/
-def blockTerm (B : Block) (s : Nat) (coef : Nat → F) : Term F Nat :=
-  .union (Term.unions ((codeKeys B.refs s).map (groupTerm B.refs s B.count coef)))
-    (restTerm B.refs s B.count coef)
+def blockTerm (B : Block) (ex : Nat → Nat) (coef : Nat → F) : Term F Nat :=
+  .union (Term.unions ((codeKeys B.refs ex).map (groupTerm B.refs ex B.count coef)))
+    (restTerm B.refs ex B.count coef)
 
 theorem sumList_unroll_scale (φ : Item F → F) (c : F) (s : Term F Nat) :
     sumList ((unroll (.scale c s)).map φ) = sumList ((unroll s).map fun x => φ ⟨mul c x.coef, x.a, x.b⟩) := by
@@ -1061,9 +1066,10 @@ theorem bound_unions (A B : Nat) : ∀ (L : List (Term F Nat)),
     simp only [bound]
     omega
 
-theorem codeKey_some {refs : List BlockRef} {s c : Nat} {κ : Nat × Nat} (h : codeKey refs s c = some κ) :
-    ∃ off stride, refs[c]? = some (.affine off stride) ∧ stride % 2 ^ s = 0 ∧
-      κ = (off / 2 ^ s, stride / 2 ^ s) := by
+theorem codeKey_some {refs : List BlockRef} {ex : Nat → Nat} {c : Nat} {κ : Nat × Nat × Nat}
+    (h : codeKey refs ex c = some κ) :
+    ∃ off stride, refs[c]? = some (.affine off stride) ∧ stride % 2 ^ ex stride = 0 ∧
+      κ = (ex stride, off / 2 ^ ex stride, stride / 2 ^ ex stride) := by
   unfold codeKey at h
   split at h
   · next off stride heq =>
@@ -1082,9 +1088,10 @@ theorem unroll_points (coef : Nat → F) (r : Nat → Nat) (L : List Nat) :
     rw [List.map_cons, List.flatMap_cons, ih, List.map_cons]
     simp [unroll, Term.point, List.range_one]
 
-theorem flatSum_groupTerm (rK ρW : List F) (B : Block) (s : Nat) (coef : Nat → F) (κ : Nat × Nat) :
-    flatSum rK ρW (unroll (groupTerm B.refs s B.count coef κ)) =
-      sumTo (fun c => if codeKey B.refs s c = some κ then mul (coef c) (B.refSum rK ρW c) else zero)
+theorem flatSum_groupTerm (rK ρW : List F) (B : Block) (ex : Nat → Nat) (coef : Nat → F)
+    (κ : Nat × Nat × Nat) :
+    flatSum rK ρW (unroll (groupTerm B.refs ex B.count coef κ)) =
+      sumTo (fun c => if codeKey B.refs ex c = some κ then mul (coef c) (B.refSum rK ρW c) else zero)
         B.refs.length := by
   unfold flatSum groupTerm
   rw [sumList_unroll_grid, unroll_points]
@@ -1103,6 +1110,8 @@ theorem flatSum_groupTerm (rK ρW : List F) (B : Block) (s : Nat) (coef : Nat �
     rw [← sumTo_mul_left]
     apply sumTo_congr
     intro k _
+    dsimp only
+    generalize ex stride = s at hs ⊢
     have e : (off / 2 ^ s + k * (stride / 2 ^ s)) * 2 ^ s + (off % 2 ^ s + 0 * 0) = off + k * stride := by
       have h1 := Nat.div_add_mod off (2 ^ s)
       have h2 := Nat.div_mul_cancel (Nat.dvd_of_mod_eq_zero hs)
@@ -1114,9 +1123,9 @@ theorem flatSum_groupTerm (rK ρW : List F) (B : Block) (s : Nat) (coef : Nat �
     field_alg
   · exact sumTo_eq_zero _ fun _ _ => rfl
 
-theorem flatSum_restTerm (rK ρW : List F) (B : Block) (s : Nat) (coef : Nat → F) :
-    flatSum rK ρW (unroll (restTerm B.refs s B.count coef)) =
-      sumTo (fun c => if codeKey B.refs s c = none then mul (coef c) (B.refSum rK ρW c) else zero)
+theorem flatSum_restTerm (rK ρW : List F) (B : Block) (ex : Nat → Nat) (coef : Nat → F) :
+    flatSum rK ρW (unroll (restTerm B.refs ex B.count coef)) =
+      sumTo (fun c => if codeKey B.refs ex c = none then mul (coef c) (B.refSum rK ρW c) else zero)
         B.refs.length := by
   unfold restTerm
   unfold flatSum
@@ -1135,66 +1144,67 @@ theorem flatSum_restTerm (rK ρW : List F) (B : Block) (s : Nat) (coef : Nat →
     rw [h2]
   · rfl
 
-/-- **A block over its codes, grouped, is `Σ_c coef c · refSum c`**, for every block, every split
-and every coefficient function. Who discharges `h2`: the field. -/
-theorem blockTerm_eval (h2 : Char2 F) (B : Block) (s : Nat) (coef : Nat → F) (rK ρW : List F) :
-    eval rK ρW (blockTerm B s coef) =
+/-- **A block over its codes, grouped, is `Σ_c coef c · refSum c`**, for every block, every
+exponent function and every coefficient function. Who discharges `h2`: the field. -/
+theorem blockTerm_eval (h2 : Char2 F) (B : Block) (ex : Nat → Nat) (coef : Nat → F) (rK ρW : List F) :
+    eval rK ρW (blockTerm B ex coef) =
       sumTo (fun c => mul (coef c) (B.refSum rK ρW c)) B.refs.length := by
   rw [eval_eq h2]
   unfold blockTerm
   unfold flatSum
   rw [sumList_unroll_union, sumList_unroll_unions, List.map_map]
-  have hg : ∀ κ, (fun x => sumList ((unroll x).map (Item.weight rK ρW))) (groupTerm B.refs s B.count coef κ) =
-      sumTo (fun c => if codeKey B.refs s c = some κ then mul (coef c) (B.refSum rK ρW c) else zero)
-        B.refs.length := fun κ => flatSum_groupTerm rK ρW B s coef κ
-  rw [show ((fun x => sumList ((unroll x).map (Item.weight rK ρW))) ∘ groupTerm B.refs s B.count coef) =
+  have hg : ∀ κ, (fun x => sumList ((unroll x).map (Item.weight rK ρW))) (groupTerm B.refs ex B.count coef κ) =
+      sumTo (fun c => if codeKey B.refs ex c = some κ then mul (coef c) (B.refSum rK ρW c) else zero)
+        B.refs.length := fun κ => flatSum_groupTerm rK ρW B ex coef κ
+  rw [show ((fun x => sumList ((unroll x).map (Item.weight rK ρW))) ∘ groupTerm B.refs ex B.count coef) =
     _ from funext hg]
-  have hr := flatSum_restTerm rK ρW B s coef
+  have hr := flatSum_restTerm rK ρW B ex coef
   unfold flatSum at hr
   rw [hr, ← Dsig.Verifier.WordRowsSpec.sumTo_sumList, ← sumTo_add]
   apply sumTo_congr
   intro c hc
-  rw [sumList_keys (codeKeys B.refs s) (nodup_uniq _) (codeKey B.refs s c) (fun κ hκ => by
+  rw [sumList_keys (codeKeys B.refs ex) (nodup_uniq _) (codeKey B.refs ex c) (fun κ hκ => by
       unfold codeKeys
       rw [mem_uniq, List.mem_filterMap]
       exact ⟨c, List.mem_range.2 hc, hκ⟩)]
-  cases codeKey B.refs s c <;> simp [zero_add, add_zero]
+  cases codeKey B.refs ex c <;> simp [zero_add, add_zero]
 
 /-- **The block's closed form through the grouped term.** `hi` times `eval` of `blockTerm` with
 the template's coefficients `refCoeff` is `Block.weightAt`, which `block_eq` proves equal to the
 sum of the block's entries. Who discharges `h2`: the field. -/
-theorem blockTerm_weightAt (h2 : Char2 F) (B : Block) (P : Placed) (s : Nat) (sides rJ rI ρJ ρW : List F) :
-    mul (P.hi rI) (eval (P.rK rI) ρW (blockTerm B s (B.refCoeff sides rJ ρJ (P.rT rI)))) =
+theorem blockTerm_weightAt (h2 : Char2 F) (B : Block) (P : Placed) (ex : Nat → Nat)
+    (sides rJ rI ρJ ρW : List F) :
+    mul (P.hi rI) (eval (P.rK rI) ρW (blockTerm B ex (B.refCoeff sides rJ ρJ (P.rT rI)))) =
       B.weightAt P sides rJ rI ρJ ρW := by
   rw [blockTerm_eval h2]
   rfl
 
-/-- **A group takes one instance sum.** `eval` of a group is its instances' progression at the
-high bits times its codes' coefficients against `eq(ρ_lo, off mod 2^s)`, with no condition: the
-low part always fits. -/
-theorem groupTerm_eval (refs : List BlockRef) (s count : Nat) (coef : Nat → F) (κ : Nat × Nat)
-    (rK ρW : List F) :
-    eval rK ρW (groupTerm refs s count coef κ) =
-      mul (evalProg rK (ρW.drop s) 0 1 κ.1 κ.2 count)
-        (eval [] (ρW.take s) (Term.unions (((List.range refs.length).filter
-          fun c => decide (codeKey refs s c = some κ)).map
-            fun c => .scale (coef c) (Term.point 0 (refOff refs c % 2 ^ s))))) := by
+/-- **A group takes one instance sum.** `eval` of a group `(e, B, t)` is its instances'
+progression at the bits from `e` up times its codes' coefficients against `eq(ρ_lo, off mod 2^e)`,
+with no condition: the low part always fits. -/
+theorem groupTerm_eval (refs : List BlockRef) (ex : Nat → Nat) (count : Nat) (coef : Nat → F)
+    (κ : Nat × Nat × Nat) (rK ρW : List F) :
+    eval rK ρW (groupTerm refs ex count coef κ) =
+      mul (evalProg rK (ρW.drop κ.1) 0 1 κ.2.1 κ.2.2 count)
+        (eval [] (ρW.take κ.1) (Term.unions (((List.range refs.length).filter
+          fun c => decide (codeKey refs ex c = some κ)).map
+            fun c => .scale (coef c) (Term.point 0 (refOff refs c % 2 ^ κ.1))))) := by
   have hb : ∀ (L : List Nat), (bound (F := F) (Term.unions (L.map fun c =>
-      Term.scale (coef c) (Term.point 0 (refOff refs c % 2 ^ s))))).1 ≤ 1 ∧
+      Term.scale (coef c) (Term.point 0 (refOff refs c % 2 ^ κ.1))))).1 ≤ 1 ∧
       (bound (F := F) (Term.unions (L.map fun c =>
-      Term.scale (coef c) (Term.point 0 (refOff refs c % 2 ^ s))))).2 ≤ 2 ^ s := by
+      Term.scale (coef c) (Term.point 0 (refOff refs c % 2 ^ κ.1))))).2 ≤ 2 ^ κ.1 := by
     intro L
     apply bound_unions
     intro t ht
     obtain ⟨c, _, rfl⟩ := List.mem_map.1 ht
-    have hm := Nat.mod_lt (refOff refs c) (Nat.two_pow_pos s)
+    have hm := Nat.mod_lt (refOff refs c) (Nat.two_pow_pos κ.1)
     simp only [bound, Term.point, Nat.one_ne_zero, ↓reduceIte, Nat.sub_self, Nat.zero_mul,
       Nat.add_zero]
     omega
-  have hok : gridOk rK.length ρW.length 0 s (Term.unions (((List.range refs.length).filter
-      fun c => decide (codeKey refs s c = some κ)).map
-        fun c => Term.scale (coef c) (Term.point (F := F) 0 (refOff refs c % 2 ^ s)))) = true := by
-    have := hb ((List.range refs.length).filter fun c => decide (codeKey refs s c = some κ))
+  have hok : gridOk rK.length ρW.length 0 κ.1 (Term.unions (((List.range refs.length).filter
+      fun c => decide (codeKey refs ex c = some κ)).map
+        fun c => Term.scale (coef c) (Term.point (F := F) 0 (refOff refs c % 2 ^ κ.1)))) = true := by
+    have := hb ((List.range refs.length).filter fun c => decide (codeKey refs ex c = some κ))
     simp only [gridOk, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, Nat.pow_zero]
     exact ⟨Or.inl this.1, Or.inl this.2⟩
   show (if gridOk _ _ _ _ _ then _ else _) = _
@@ -1214,16 +1224,22 @@ theorem strideSum_pow (z ρ : List F) (B r t s count : Nat) (hr : r < 2 ^ s) :
     rw [Nat.add_mul, Nat.mul_assoc]; omega, eqVec_split_at ρ s r _ (Or.inl hr)]
   field_alg
 
-/-- A block shaped like a plan template's group under `Layout.pow2`: 100 instances, 20 codes at
-`4096 + rank` with stride 32. -/
-def pow2Block : Block := ⟨100, 0, (List.range 20).map fun i => .affine (4096 + i) 32, []⟩
+/-- A block shaped like a plan template's group under `Layout.pieces`: 100 instances of a slot of
+18 words, a piece of 16 at words `4096 + r + 16 j` and a piece of 2 at `5696 + r + 2 j`. -/
+def piecesBlock : Block :=
+  ⟨100, 0, (List.range 16).map (fun i => .affine (4096 + i) 16) ++
+    (List.range 2).map (fun i => .affine (5696 + i) 2), []⟩
 
-/- Split at bit 5 the 20 codes are one group: one instance sum and 20 `eq`s of five coordinates.
-Unsplit (`s = 0`) each code is its own group: 20 instance sums, as `Block.weightAt` takes today. -/
-#guard calls (F := Dsig.BinField.BinExt320) 7 20 (blockTerm pow2Block 5 fun _ => one) ==
-  { eqs := 40, automata := 1, muls := 41 }
-#guard calls (F := Dsig.BinField.BinExt320) 7 20 (blockTerm pow2Block 0 fun _ => one) ==
-  { eqs := 40, automata := 20, muls := 60 }
+/- Each code at its own exponent (`Nat.log2`): two groups, one per piece, so two instance sums and
+one `eq` of the low bits per code. Split at one exponent (4) for the whole block: the piece of 16
+is one group and the two codes of the piece of 2 stay their own sums. Unsplit (exponent 0): one
+instance sum per code, as `Block.weightAt` takes today. -/
+#guard calls (F := Dsig.BinField.BinExt320) 7 20 (blockTerm piecesBlock Nat.log2 fun _ => one) ==
+  { eqs := 36, automata := 2, muls := 38 }
+#guard calls (F := Dsig.BinField.BinExt320) 7 20 (blockTerm piecesBlock (fun _ => 4) fun _ => one) ==
+  { eqs := 32, automata := 3, muls := 35 }
+#guard calls (F := Dsig.BinField.BinExt320) 7 20 (blockTerm piecesBlock (fun _ => 0) fun _ => one) ==
+  { eqs := 36, automata := 18, muls := 54 }
 
 end UniformBlock
 
