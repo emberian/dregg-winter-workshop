@@ -9,10 +9,8 @@ descriptor, `verifyBoundC` when it does not. Word `wcBase` is the first word aft
 (`rd_after`), so on the descriptor alone it is zero (`wcPresent_model`). On it the entry decides as
 `BinPcsVerify.verifyBound` (`verifyBoundAll_model`, from `BinPcsCVerify.verifyBoundC_model`).
 
-The word claim's branch is stated against `UniformZkByteVerify.verifyBoundWithWords` (taken at
-the statement's Merkle suite) in lv-openswitch's report. Its proof is the same composition as
-`verifyBoundC_model`. It takes the phase lemmas at a statement whose first words are the
-descriptor, together with models of `extW`, `etaPowGo`, `eqIdxGo`, `wcMleGo` and `wcOk`.
+The word claim's branch is proved in `BinPcsCWcVerify` (`verifyBoundAll_words_model`), over the
+phase lemmas here and the loops of `BinPcsCWcLoops`.
 -/
 
 namespace Dsig.Verifier.BinPcsCWords
