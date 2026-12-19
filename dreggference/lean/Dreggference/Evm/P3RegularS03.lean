@@ -28,7 +28,7 @@ open Dreggference.Evm.P3WideLine
 open Dreggference.Evm.P3PolyNorm
 open Dreggference.Evm.P3GateField (F)
 open Dreggference.Evm.P3S03Graph (firstRound)
-open PanZk.Keccak.Keccak256Slab (rcF)
+open Dsig.Compiler.SlabKeccak (rcF)
 set_option autoImplicit false
 
 /-! ## Sums over the cells -/

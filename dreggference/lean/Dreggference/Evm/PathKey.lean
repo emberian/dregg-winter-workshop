@@ -237,7 +237,7 @@ theorem keyOf_carries (c : SlabCircuit) (pubIo : List (BitVec 64)) (Spec : Prop)
       exact hc1 _ (Dsig.Compiler.SlabLinElim.elimCompact_sound h2 pubIo w hs)
 
 /-- Every call of a key is `Keccak-f[1600]`. -/
-theorem keyOf_co (c : SlabCircuit) : ∀ b ∈ (keyOf c).calls, b.co = PanZk.Keccak.KeccakCall.keccakFCo := by
+theorem keyOf_co (c : SlabCircuit) : ∀ b ∈ (keyOf c).calls, b.co = Dsig.Compiler.SlabCall.keccakFCo := by
   intro b hb
   unfold keyOf at hb
   cases h1 : PanZk.Keccak.KeccakCall.liftKeccak c with
@@ -308,7 +308,7 @@ def pathKey (feats : List Feature) (code : ByteArray) (sh : Shape) : Dsig.Compil
 
 /-- Every call of a path template's key is `Keccak-f[1600]`. -/
 theorem pathKey_co {feats : List Feature} {code : ByteArray} {sh : Shape} :
-    ∀ b ∈ (pathKey feats code sh).calls, b.co = PanZk.Keccak.KeccakCall.keccakFCo := by
+    ∀ b ∈ (pathKey feats code sh).calls, b.co = Dsig.Compiler.SlabCall.keccakFCo := by
   intro b hb
   unfold pathKey at hb
   split at hb

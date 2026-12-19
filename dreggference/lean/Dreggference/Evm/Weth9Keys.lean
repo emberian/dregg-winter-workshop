@@ -50,7 +50,7 @@ def txKey (s : TxShape) : Option SlabKey.Key :=
 
 /-- **The transfer's key as a function of its shape** (`SlabKey.Canon`): a proof under
 `txKey s` establishes `Weth9Tx.TxRoot s.acct`. Who discharges `hR`: the node, whose prover for
-the name `keccak-f1600` enforces the Keccak-f permutation (`KeccakCall.keccakFCo.Rel`). -/
+the name `keccak-f1600` enforces the Keccak-f permutation (`Dsig.Compiler.SlabCall.keccakFCo.Rel`). -/
 def txCanon (R : SlabKey.Rels)
     (hR : ∀ i o, R keccakFCo.tag keccakFCo.params i o ↔ keccakFCo.Rel i o) : SlabKey.Canon R TxShape where
   spec := fun s => TxRoot s.acct

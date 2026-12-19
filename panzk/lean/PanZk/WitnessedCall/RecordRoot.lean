@@ -25,8 +25,8 @@ set_option autoImplicit false
 
 section Lanes
 
-open PanZk.Keccak.Keccak256Slab (keccakF keccakFRounds keccakFRounds_congr keccak256Words k256Pad k256Last
-  k256Blocks spongeState absorbLimbs absorbLinAt absorbLinAt_eval)
+open PanZk.Keccak.Keccak256Slab (keccak256Words k256Pad k256Last k256Blocks spongeState absorbLimbs absorbLinAt absorbLinAt_eval)
+open Dsig.Compiler.SlabKeccak (keccakF keccakFRounds keccakFRounds_congr)
 open Dsig.Compiler.SlabCircuit (SlabLin SlabShiftOp)
 open PanZk.Zkvm.WordCompile (ShiftOp)
 
@@ -196,9 +196,9 @@ theorem root_satisfies (H : Hash8) :
     show muxVal64 (PanZk.Zkvm.SemVmRefine.maskOf (a1.getLsbD 0)) _ _ = _
     cases a1.getLsbD 0 <;> rfl
   have hout : ∀ i, i < 25 → w53 (600 + i) =
-      PanZk.Keccak.Keccak256Slab.keccakF (fun j => (rootLanes (lane0 (a1.getLsbD 0)) v3 v4 v7 v8).getD j 0#64) i :=
+      Dsig.Compiler.SlabKeccak.keccakF (fun j => (rootLanes (lane0 (a1.getLsbD 0)) v3 v4 v7 v8).getD j 0#64) i :=
     fun i hi => (kfBlock_sound w53 hsat53 i hi).trans
-      (PanZk.Keccak.Keccak256Slab.keccakFRounds_congr hlanes 24 i hi)
+      (Dsig.Compiler.SlabKeccak.keccakFRounds_congr hlanes 24 i hi)
   have hk := keccak_root (a1.getLsbD 0) v3 v4 v7 v8
   have hrep : [v96, v97, v98, v99] = H [v66, v67, v68, v69, v39, v40, v43, v44] := by
     simpa [spongeOf] using hhash59

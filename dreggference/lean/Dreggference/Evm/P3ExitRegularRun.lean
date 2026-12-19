@@ -41,7 +41,7 @@ open scoped Dreggference.Evm.P3OrdinaryTape
 open Dreggference.Evm.P3PolyNorm (Px toPx lsub ln_px two_F)
 open Dreggference.Evm.P3OrdinaryProg (Returns returns_haltOk returns_error return_two)
 open Dsig.Piop CommRingOps LawfulCommRing
-open PanZk.Keccak.Keccak256Slab (rcF)
+open Dsig.Compiler.SlabKeccak (rcF)
 set_option autoImplicit false
 
 /-! ## The blocks' address facts -/

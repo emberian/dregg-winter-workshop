@@ -72,11 +72,11 @@ def segKeyOf (c : SegCode) : SlabKey.Key := SlabKey.Circuit.key (Seg.segKey c.fe
 
 /-- The node gives the name `keccak-f1600` the Keccak-f permutation's relation. -/
 def KeccakRel (R : SlabKey.Rels) : Prop :=
-  ∀ i o, R PanZk.Keccak.KeccakCall.keccakFCo.tag PanZk.Keccak.KeccakCall.keccakFCo.params i o ↔
-    PanZk.Keccak.KeccakCall.keccakFCo.Rel i o
+  ∀ i o, R Dsig.Compiler.SlabCall.keccakFCo.tag Dsig.Compiler.SlabCall.keccakFCo.params i o ↔
+    Dsig.Compiler.SlabCall.keccakFCo.Rel i o
 
 theorem segKey_co {feats : List Feature} {code : ByteArray} {start : Nat} {sp : MemShape} :
-    ∀ b ∈ (Seg.segKey feats code start sp).calls, b.co = PanZk.Keccak.KeccakCall.keccakFCo := by
+    ∀ b ∈ (Seg.segKey feats code start sp).calls, b.co = Dsig.Compiler.SlabCall.keccakFCo := by
   intro b hb
   unfold Seg.segKey at hb
   split at hb

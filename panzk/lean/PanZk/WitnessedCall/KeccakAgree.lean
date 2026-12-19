@@ -6,7 +6,7 @@ Two definitions of Keccak-256 meet in a witnessed call: the statement's secret c
 pqtlsn's (`PqTlsn.Spec.Wire.satsCommitment` / `catsCommitment`, over
 `PqTlsn.Spec.Keccak.keccak256Sponge` and its permutation `PqTlsn.Spec.Keccak.keccakF` on
 `UInt64` lanes), while the record book's hosted permutation is proved against the workshop's
-`PanZk.Keccak.Keccak256Slab.keccakF` (`keccakRoundBV` on `BitVec 64` limbs) and its digest
+`Dsig.Compiler.SlabKeccak.keccakF` (`keccakRoundBV` on `BitVec 64` limbs) and its digest
 `keccak256Words`. This module proves they agree: round by round, lane by lane
 (`round_agree`), so the permutations agree on every state (`keccakF_agree`), and the digests of
 every message of at most 134 bytes (one block) agree (`keccak256Bytes_eq_sponge`), which covers
@@ -15,11 +15,10 @@ every message of at most 134 bytes (one block) agree (`keccak256Bytes_eq_sponge`
 
 namespace PanZk.WitnessedCall
 
-open PanZk.Keccak.Keccak256Slab (keccakFRounds rcF keccakFRounds_succ)
+open Dsig.Compiler.SlabKeccak (keccakFRounds rcF keccakFRounds_succ)
 open Dsig.Compiler.SlabKeccak (keccakRoundBV rhoPiLimb thetaLimb colParity rhoOff limbOfBytes
   limbOfBytes_bit blockBit byteAt)
-open PanZk.Keccak.Keccak256Slab (k256Pad padAt k256Last k256Blocks spongeState absorbLimbs
-  keccak256Words)
+open PanZk.Keccak.Keccak256Slab (k256Pad padAt k256Last k256Blocks spongeState absorbLimbs keccak256Words)
 
 set_option autoImplicit false
 
@@ -106,7 +105,7 @@ theorem rounds_agree (s : PqTlsn.Spec.Keccak.State) : ∀ n, n ≤ 24 → ∀ i 
 /-- **The permutations agree**: lane `i` of pqtlsn's `Keccak-f[1600]` is limb `i` of the
 workshop's, on every state. -/
 theorem keccakF_agree (s : PqTlsn.Spec.Keccak.State) (i : Nat) (hi : i < 25) :
-    (PqTlsn.Spec.Keccak.keccakF s)[i].toBitVec = PanZk.Keccak.Keccak256Slab.keccakF (lanesOf s) i := by
+    (PqTlsn.Spec.Keccak.keccakF s)[i].toBitVec = Dsig.Compiler.SlabKeccak.keccakF (lanesOf s) i := by
   have h := rounds_agree s 24 (Nat.le_refl _) i hi
   rwa [List.take_of_length_le (by simp [PqTlsn.Spec.Keccak.roundConstants])] at h
 
@@ -189,12 +188,12 @@ theorem keccak256Words_eq (msg : List UInt8) (h : msg.length ≤ 134) :
     by_cases h17 : j < 17
     · simp [absorbLimbs, spongeState, blockState, h17, lane_agree msg h j h17]
     · simp [absorbLimbs, spongeState, blockState, h17]
-  have hk : ∀ i, i < 25 → PanZk.Keccak.Keccak256Slab.keccakF
+  have hk : ∀ i, i < 25 → Dsig.Compiler.SlabKeccak.keccakF
       (absorbLimbs (spongeState (k256Pad msg) 0) (k256Pad msg) 0) i =
         (PqTlsn.Spec.Keccak.keccakF (blockState msg))[i]!.toBitVec := by
     intro i hi
     rw [getElem!_pos _ i hi, keccakF_agree _ i hi]
-    exact PanZk.Keccak.Keccak256Slab.keccakFRounds_congr hlanes 24 i hi
+    exact Dsig.Compiler.SlabKeccak.keccakFRounds_congr hlanes 24 i hi
   simp only [keccak256Words, hb, spongeState]
   simp only [List.range_succ, List.range_zero, List.nil_append, List.map_cons, List.map_nil,
     List.cons_append, List.singleton_append]
