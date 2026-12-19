@@ -37,8 +37,8 @@ and the second message's table) for the linear stage.
 * `chainV4_count`, `chainV4_count'`: **for every prover strategy, if some row of some group is not
   exact, the challenge tuples from a duplicate-free `S` on which the receiver accepts with true
   output claims number at most `errorNumeratorV4 · |S|^(N - 1)`.**
-* `chainV4_count_bin320`: the same at `GF(2^320)` with `φ = phiQ` (`F = 2^145`, `fib_phiQ`) and its
-  generator.
+* `chainV4_count_bin320`, `chainV4_count_bin192`: the same at `GF(2^320)` and `GF(2^192)` with
+  `φ = phiQ` (`F = 2^145`, `fib_phiQ320`; `F = 2^17`, `fib_phiQ192`) and the field's generator.
 -/
 
 open Dsig.Piop Dsig.Piop.Twist CommRingOps LawfulCommRing
@@ -328,7 +328,7 @@ theorem forests_eq (z : Z C) : P.forests seg φ LP g z = { P.forests0 (C := C) L
 /-- **The receiver of protocol v4 is round-by-round sound**: from "every group's residual vanishes
 on every row" to the side claims (lengths, parities) and every forest's leaf claim. Hypotheses:
 `enumQ` enumerates `F_q` (`IntMulBitzLift.enumQ`); `hfib` bounds `φ`'s fibres
-(`IntMulBitzLift.fib_phiQ`, `F = 2^145` at `GF(2^320)`); `hb`, `h` by the challenge field's
+(`IntMulBitzLift.fib_phiQ320`, `F = 2^145` at `GF(2^320)`; `fib_phiQ192`, `F = 2^17` at `GF(2^192)`); `hb`, `h` by the challenge field's
 generator certificate (`ChallengeField.bits_pos`, `generator_hasOrder`); `hOK` by the level plan's
 public check (`Plan.LevelOK`, decidable). -/
 theorem chainV4_sound (dec : List C → List Q) (F : Nat) (decAux : List C → Aux) {bits : Nat}
@@ -431,7 +431,7 @@ end Plan
 open Dsig.BinField (bin320) in
 /-- **The v4 multiplier at `GF(2^320)`**: `chainV4_count'` with the challenges read in `F_q` by
 `phiQ` (the low 176 bits modulo `q`, at most `2^145` drawn values a residue,
-`IntMulBitzLift.fib_phiQ`) and the field's generator `1 + XY` of order `2^320 - 1`. Hypotheses:
+`IntMulBitzLift.fib_phiQ320`) and the field's generator `1 + XY` of order `2^320 - 1`. Hypotheses:
 `hOK`, `hP`, `hq` the plan's public checks (decidable). -/
 theorem chainV4_count_bin320 (P : Plan) (seg : Nat → BitVec 64) (LP : LevelPlan)
     (dec : List bin320.E → List Q) (decAux : List bin320.E → Aux)
@@ -445,8 +445,28 @@ theorem chainV4_count_bin320 (P : Plan) (seg : Nat → BitVec 64) (LP : LevelPla
       ≤ errorNumeratorV4 (2 ^ 145) P.n P.bq P.Mseg (P.nC LP) (LP.nT) (P.DT LP)
           * S.length ^ ((P.chainV4 seg Dsig.Spine.IntMulBitzLift.phiQ LP bin320.generator dec (2 ^ 145)
               bin320.bits decAux).N - 1) :=
-  P.chainV4_count' seg _ LP _ dec (2 ^ 145) decAux Dsig.Spine.IntMulBitzLift.fib_phiQ bin320.bits_pos
+  P.chainV4_count' seg _ LP _ dec (2 ^ 145) decAux Dsig.Spine.IntMulBitzLift.fib_phiQ320 bin320.bits_pos
     bin320.generator_hasOrder hOK hP hq hbad S hS Pr
+
+open Dsig.BinField (bin192) in
+/-- **The v4 multiplier at `GF(2^192)`**: `chainV4_count'` with the challenges read in `F_q` by
+`phiQ` (the low 176 bits modulo `q`, at most `2^17` drawn values a residue,
+`IntMulBitzLift.fib_phiQ192`) and the field's generator `X^3 + Z` of order `2^192 - 1`. Hypotheses:
+`hOK`, `hP`, `hq` the plan's public checks (decidable). -/
+theorem chainV4_count_bin192 (P : Plan) (seg : Nat → BitVec 64) (LP : LevelPlan)
+    (dec : List bin192.E → List Q) (decAux : List bin192.E → Aux)
+    (hOK : P.LevelOK LP bin192.bits) (hP : P.OK) (hq : P.FitsQ)
+    (hbad : ∃ gr, gr < P.G ∧ ∃ x, x < (P.grp gr).count ∧
+      prodsVal seg ((P.grp gr).row x).prods ≠ linsVal seg ((P.grp gr).row x).lins)
+    (S : List bin192.E) (hS : S.Nodup) (Pr : Strat bin192.E) :
+    ((tuples S (P.chainV4 seg Dsig.Spine.IntMulBitzLift.phiQ LP bin192.generator dec (2 ^ 17) bin192.bits decAux).N).filter
+        ((P.chainV4 seg Dsig.Spine.IntMulBitzLift.phiQ LP bin192.generator dec (2 ^ 17) bin192.bits decAux).accepts
+          (P.chainOut seg Dsig.Spine.IntMulBitzLift.phiQ LP bin192.generator) Pr ())).length
+      ≤ errorNumeratorV4 (2 ^ 17) P.n P.bq P.Mseg (P.nC LP) LP.nT (P.DT LP)
+          * S.length ^ ((P.chainV4 seg Dsig.Spine.IntMulBitzLift.phiQ LP bin192.generator dec (2 ^ 17)
+              bin192.bits decAux).N - 1) :=
+  P.chainV4_count' seg _ LP _ dec (2 ^ 17) decAux Dsig.Spine.IntMulBitzLift.fib_phiQ192 bin192.bits_pos
+    bin192.generator_hasOrder hOK hP hq hbad S hS Pr
 
 /-! ## A plan that passes the checks
 
@@ -472,4 +492,5 @@ end Dsig.Spine.IntMulSound
   Dsig.Spine.IntMulSound.Plan.chainV4_count Dsig.Spine.IntMulSound.Plan.chainV4_count'
   Dsig.Spine.IntMulSound.Plan.chainOut_iff Dsig.Spine.IntMulSound.Plan.auxStep_sound
   Dsig.Spine.IntMulSound.Plan.rootStep_sound Dsig.Spine.IntMulSound.chainV4_count_bin320
+  Dsig.Spine.IntMulSound.chainV4_count_bin192
   Dsig.Spine.IntMulSound.batchTreeRed_shape
