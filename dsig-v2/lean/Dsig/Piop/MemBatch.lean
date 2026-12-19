@@ -9,10 +9,10 @@ consumes its old token `(key, old, src)` and emits `(key, new, t)`; nothing more
 sides are structured: the keys are a function of the index (`base + 8 i`), the time is one word,
 the new words are a committed run, and the old tokens are another run's words at one earlier
 time when the cells' last writer was one span (or zero at time `0` when they are fresh). A batch
-is those `n` accesses (`Batch.accesses`). The circuit proves them without committing a tuple per
-cell (`dsig_slab::channel`: fields of a port may be a public function of the row, a broadcast
-word, or a run word), so the batch costs one channel leaf per cell side and one order check per
-batch.
+is those `n` accesses (`Batch.accesses`). A circuit proves them without committing a tuple per
+cell (batch ports: fields of a port may be a public function of the row, a broadcast word, or a
+run word), so the batch costs one channel leaf per cell side and one order check per batch. The
+Rust memory construction is port Twist (`MemTwist`, `dsig_slab::twist::TwistPortCo`).
 
 Nothing new is needed for soundness: a batch's accesses are ordinary `MemCheck` accesses, so
 `MemCheck.valid_of_checks` holds of the scalar accesses and the batches together

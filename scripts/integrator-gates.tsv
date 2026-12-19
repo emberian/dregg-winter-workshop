@@ -317,7 +317,6 @@ ethlc	panzk-zkvm	test:eth_light_bls	-	recorded_mainnet_aggregates_verify_nativel
 intmul-leanc	dsig-slab	lib	-	intmul_lean::tests::	light	-	-
 lv-fs3	dsig-binfield	lib	-	pcs::verify_kat::codeword0_kat_file_is_current	light	-	--exact
 solcons	panzk-zkvm	lib	-	simd_jit::tests::packed_lane_adder_solves_lane_by_lane simd_jit::tests::feedback_matches_serial_rows simd_jit::tests::simd_jit_all_shift_ops	light	-	-
-memtable	dsig-slab	lib	-	mem_table::tests::	light	-	-
 memtable	dsig-slab	lib	-	window::tests::	light	-	-
 leanverifier	dsig-slab	lib	-	claim_batch_lean::tests::	light	-	-
 circuit-ir-bench	panzk-zkvm	test:checked_lanes	-	sixteen_masked_lanes	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
