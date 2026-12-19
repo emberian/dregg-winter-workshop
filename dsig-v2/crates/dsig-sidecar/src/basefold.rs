@@ -52,7 +52,7 @@ use dsig_field::rng::XofRng;
 use dsig_field::Transcript;
 
 use crate::accel::{CommitBytes, CommitJob, CommitShape, DeviceCodeword, DevicePair, DomainSource, DomainWords, PairWeights, SaltStream, SidecarAccelerator};
-use crate::domain::{PairTwiddles, fold_scalar_in_place};
+use crate::domain::{PairTwiddles, fold_scalar_swap};
 use crate::field::{PrimeField, Scalar};
 use crate::linear_form::LinearForm;
 
@@ -1365,6 +1365,7 @@ fn sumcheck_round<S: Scalar>(
     w: &mut Vec<S>,
     claim: &mut S,
     t: &mut Transcript,
+    spares: &mut (Vec<S>, Vec<S>),
 ) -> Result<[S; 2], BaseFoldError> {
     let (cs, ws) = (&c[..], &w[..]);
     let (a0, a1, a2) = par::fold_range(
@@ -1392,8 +1393,8 @@ fn sumcheck_round<S: Scalar>(
     S::absorb_slice(t, b"cbf/sc", &[p0, p2]);
     let r = S::sample_transcript(t);
     *claim = eval_deg2(p0, p1, p2, r);
-    fold_scalar_in_place(c, r);
-    fold_scalar_in_place(w, r);
+    fold_scalar_swap(c, r, &mut spares.0);
+    fold_scalar_swap(w, r, &mut spares.1);
     Ok([p0, p2])
 }
 
@@ -1507,6 +1508,8 @@ fn open_with<S: Scalar>(
         None => None,
     };
     phase.mark("fold0 tables");
+    // The buffers the host rounds' folds alternate with (`fold_scalar_swap`).
+    let mut fold_spares: (Vec<S>, Vec<S>) = (Vec::new(), Vec::new());
     let mut tables = if let Some(mut pair) = device_pair {
         let mut sums = three_sums::<S>(pair.sums().map_err(BaseFoldError::Accelerator)?)?;
         for k in 0..params.fold0 {
@@ -1569,7 +1572,7 @@ fn open_with<S: Scalar>(
     };
 
     for _ in 1..params.fold0 {
-        fold_sumcheck.push(sumcheck_round(&mut cur_c, &mut cur_w, &mut cur_claim, t)?);
+        fold_sumcheck.push(sumcheck_round(&mut cur_c, &mut cur_w, &mut cur_claim, t, &mut fold_spares)?);
     }
     Folded::Host(cur_c, cur_w)
     };
@@ -1672,7 +1675,7 @@ fn open_with<S: Scalar>(
         let mut sumcheck = Vec::with_capacity(s);
         for _ in 0..s {
             match &mut tables {
-                Folded::Host(g, cur_w) => sumcheck.push(sumcheck_round(g, cur_w, &mut g_claim, t)?),
+                Folded::Host(g, cur_w) => sumcheck.push(sumcheck_round(g, cur_w, &mut g_claim, t, &mut fold_spares)?),
                 Folded::Device(pair) => {
                     let [p0, p1, p2] = match pending.take() {
                         Some(sums) => sums,

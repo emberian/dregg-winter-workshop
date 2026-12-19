@@ -434,9 +434,45 @@ pub fn fold_coeffs_base<S: Scalar>(coeffs: &[S::Base], challenges: &[S]) -> Vec<
 /// ([`fold_scalar_step`], the same entries), which replaces it.
 #[inline]
 pub fn fold_scalar_in_place<S: Scalar>(v: &mut Vec<S>, r: S) {
+    fold_scalar_swap(v, r, &mut Vec::new());
+}
+
+/// Make `buf` the `n` entries `f(0), .., f(n - 1)`, written by the worker pool into its memory
+/// when its capacity holds them (so a buffer reused across rounds touches no fresh pages), else
+/// into a new buffer first touched by the workers.
+pub fn fill_scalars<S: Scalar>(buf: &mut Vec<S>, n: usize, f: impl Fn(usize) -> S + Sync) {
+    if buf.capacity() < n {
+        *buf = par::map_range(n, PAR_MIN_PAIRS, f);
+        return;
+    }
+    buf.clear();
+    par::for_each_chunk_mut(&mut buf.spare_capacity_mut()[..n], PAR_MIN_PAIRS, |off, part| {
+        for (k, slot) in part.iter_mut().enumerate() {
+            slot.write(f(off + k));
+        }
+    });
+    // SAFETY: the chunks tile `0..n`, and each entry was written above.
+    unsafe { buf.set_len(n) };
+}
+
+/// Zero `buf` to `n` entries ([`fill_scalars`]).
+pub fn zeroed_scalars<S: Scalar>(buf: &mut Vec<S>, n: usize) {
+    fill_scalars(buf, n, |_| S::ZERO);
+}
+
+/// [`fold_scalar_in_place`] through a second buffer: a table of at least `2 PAR_MIN_PAIRS`
+/// pairs is folded by the worker pool into `spare`'s memory ([`fill_scalars`]), and the two are
+/// swapped, `spare` then holding the table before the fold. Smaller tables fold in place. The
+/// entries are those of [`fold_scalar_step`].
+pub fn fold_scalar_swap<S: Scalar>(v: &mut Vec<S>, r: S, spare: &mut Vec<S>) {
     let half = v.len() / 2;
     if half >= 2 * PAR_MIN_PAIRS && par::threads() > 1 {
-        *v = fold_scalar_step(v, r);
+        let src = &v[..];
+        fill_scalars(spare, half, |i| {
+            let (a, b) = (src[2 * i], src[2 * i + 1]);
+            a + r * (b - a)
+        });
+        core::mem::swap(v, spare);
         return;
     }
     for i in 0..half {

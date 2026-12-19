@@ -344,13 +344,20 @@ fn assert_distinct<B: PrimeField>(a: &[B], b: &[B]) {
         }
     });
     let key = |i: u32| &keys[i as usize * width..(i as usize + 1) * width];
-    let mut buckets: Vec<Vec<(u128, u32)>> = vec![Vec::with_capacity(n / 200); 256];
-    for i in 0..n as u32 {
-        let k = key(i);
-        buckets[k[0] as usize].push((u128::from_le_bytes(k[1..17].try_into().unwrap()), i));
-    }
+    // Each run of positions sorts its keys into 256 buckets by their first byte; bucket `t` of
+    // every run is then one bucket, checked on its own.
+    let runs = (4 * par::threads()).clamp(1, n.div_ceil(PAR_CHUNK).max(1));
+    let per = n.div_ceil(runs);
+    let run_buckets: Vec<Vec<Vec<(u128, u32)>>> = par::map_range(runs, 1, |r| {
+        let mut buckets: Vec<Vec<(u128, u32)>> = vec![Vec::with_capacity(per / 200); 256];
+        for i in (r * per).min(n) as u32..((r + 1) * per).min(n) as u32 {
+            let k = key(i);
+            buckets[k[0] as usize].push((u128::from_le_bytes(k[1..17].try_into().unwrap()), i));
+        }
+        buckets
+    });
     let distinct = par::map_range(256, 1, |t| {
-        let mut ids = buckets[t].clone();
+        let mut ids: Vec<(u128, u32)> = run_buckets.iter().flat_map(|b| b[t].iter().copied()).collect();
         ids.sort_unstable();
         ids.chunk_by(|x, y| x.0 == y.0).all(|run| {
             run.iter().enumerate().all(|(j, x)| run[j + 1..].iter().all(|y| key(x.1) != key(y.1)))
