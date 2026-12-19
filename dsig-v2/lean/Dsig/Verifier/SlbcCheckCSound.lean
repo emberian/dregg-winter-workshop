@@ -36,7 +36,9 @@ offset 12); a `Keccak-f[1600]` instance's 25 output words are the permutation
 advice words are the registers `Arx.evalOps` writes (`at_opVal`: an op in place is `evalOp` of the
 registers before it; `at_arxOps`) and its output words the program's outputs (`at_arxInst0` for
 `arx`; `at_arxInst1` for `arx2`, two 32-bit values a word); `at_arxFams`, `callsGo_step` and
-`at_calls` carry this over the bytes with the advice cursor.
+`at_calls` carry this over the bytes with the advice cursor. `checkSlcl_complete`: for a
+well-formed call circuit (`Circuit.WF`) satisfied by `w`, `checkSlcl` accepts `advWit ks c w`, which
+is `w` on the circuit's words and every add-rotate-xor instance's registers after them.
 
 The route: each shift operation's scalar code is its `SlabShiftOp.eval` (`sll_ok` .. `rsm_ok`;
 the run mask through `maskGo_bit`), the high word of a product is the product's quotient by
@@ -4785,5 +4787,185 @@ theorem checkSlcl_iff (c : Dsig.Compiler.SlabCall.Circuit) (ks : List CallKind) 
     exact ⟨fun h => absurd h (by decide), fun h => absurd h.1.1 hs⟩
 
 #assert_std_axioms checkSlcl_iff checkAt_iff at_calls callsGo_step at_arxFams at_arxInst0 at_arxInst1 at_opVal kperm_ok kround_ok
+
+/-! ## Calls: an honest witness is accepted
+
+`advWit ks c w` is `w` below the base circuit's `numWords` words and, above them, every
+add-rotate-xor instance's registers as `CallKind.adv` computes them from `w` (`blockFill`); past the
+advice it is `w` again. `checkSlcl_complete`: for a well-formed call circuit (`Circuit.WF`, so every
+port word lies below `numWords`) satisfied by `w`, `checkSlcl` accepts `advWit ks c w`, which agrees
+with `w` on the circuit's words. -/
+
+section complete
+open Dsig.Compiler.SlabCall
+
+/-- A word of the linear form's terms lies below `n` when the form is bounded by `n`. -/
+theorem lin_words_lt {n : Nat} {l : SlabLin} (h : l.Bounded n) : ∀ i ∈ linWords l, i < n := by
+  intro i hi
+  obtain ⟨t, ht, rfl⟩ := List.mem_map.1 hi
+  exact h t ht
+
+/-- **A well-formed circuit's satisfaction depends only on its words.** -/
+theorem base_sat_agree (c : SlabCircuit) (hwf : c.WF) (pub : List (BitVec 64)) (w w' : Nat → BitVec 64)
+    (h : ∀ i, i < c.numWords → w' i = w i) (hs : c.Sat pub w) : c.Sat pub w' := by
+  obtain ⟨hpi, hand, hmul, htab, hrdw⟩ := hwf
+  obtain ⟨hlen, hpub, hA, hM, hR⟩ := hs
+  refine ⟨hlen, fun k hk hkw => ?_, fun r hr => ?_, fun r hr => ?_, fun rd hrd => ?_⟩
+  · rw [h _ (hpi _ (List.getElem_mem hkw))]; exact hpub k hk hkw
+  · obtain ⟨ha, hb, hc⟩ := hand r hr
+    refine (row_sat_congr fun i hi => ?_).1 (hA r hr)
+    simp only [rowWords, List.mem_append] at hi
+    rcases hi with (hi | hi) | hi
+    · exact (h i (lin_words_lt ha i hi)).symm
+    · exact (h i (lin_words_lt hb i hi)).symm
+    · exact (h i (lin_words_lt hc i hi)).symm
+  · obtain ⟨h1, h2, h3, h4⟩ := hmul r hr
+    refine (mul_sat_congr fun i hi => ?_).1 (hM r hr)
+    simp only [mulWords, List.mem_append] at hi
+    rcases hi with ((hi | hi) | hi) | hi
+    · exact (h i (lin_words_lt h1 i hi)).symm
+    · exact (h i (lin_words_lt h2 i hi)).symm
+    · exact (h i (lin_words_lt h3 i hi)).symm
+    · exact (h i (lin_words_lt h4 i hi)).symm
+  · obtain ⟨-, hab, hvb⟩ := hrdw rd hrd
+    refine read_sat_agree (fun i hi => ?_) (fun t ht i hi => ?_) (hR rd hrd)
+    · simp only [readWordsOf, List.mem_append, List.mem_flatMap] at hi
+      rcases hi with hi | ⟨v, hv, hi⟩
+      · exact h i (lin_words_lt hab i hi)
+      · exact h i (lin_words_lt (hvb v hv) i hi)
+    · obtain ⟨-, hw⟩ := htab t ht
+      obtain ⟨ab, tw, src⟩ := t
+      cases src with
+      | publicTable rows => simp [tableWords] at hi
+      | witnessSlice off =>
+        simp only [tableWords, List.mem_map, List.mem_range] at hi
+        obtain ⟨j, hj, rfl⟩ := hi
+        exact h _ (by simp at hw; omega)
+
+/-- The advice value an add-rotate-xor family list from word `A` holds at word `i`, if one does. -/
+def famFill (w : Nat → BitVec 64) (k : CallKind) : List Family → Nat → Nat → Option (BitVec 64)
+  | [], _, _ => none
+  | f :: fs, A, i =>
+    if A ≤ i ∧ i < A + f.count * k.nops then
+      some ((k.adv ((f.inWords ((i - A) / k.nops)).map w)).getD ((i - A) % k.nops) 0)
+    else famFill w k fs (A + f.count * k.nops) i
+
+/-- The advice value the blocks from word `A` hold at word `i`, if one does. -/
+def blockFill (w : Nat → BitVec 64) : List CallKind → List CallBlock → Nat → Nat → Option (BitVec 64)
+  | k :: ks, b :: bs, A, i =>
+    match famFill w k b.families A i with
+    | some v => some v
+    | none => blockFill w ks bs (A + famCount b.families * k.nops) i
+  | _, _, _, _ => none
+
+/-- `w` on the circuit's words, every add-rotate-xor instance's registers after them. -/
+def advWit (ks : List CallKind) (c : Circuit) (w : Nat → BitVec 64) (i : Nat) : BitVec 64 :=
+  if i < c.base.numWords then w i else (blockFill w ks c.calls c.base.numWords i).getD (w i)
+
+theorem famFill_above (w : Nat → BitVec 64) (k : CallKind) :
+    ∀ (fs : List Family) (A i : Nat), A + famCount fs * k.nops ≤ i → famFill w k fs A i = none
+  | [], _, _, _ => rfl
+  | f :: fs, A, i, h => by
+    rw [famCount_cons, Nat.add_mul] at h
+    rw [famFill, if_neg (by omega)]
+    exact famFill_above w k fs _ i (by omega)
+
+theorem famFill_below (w : Nat → BitVec 64) (k : CallKind) :
+    ∀ (fs : List Family) (A i : Nat), i < A → famFill w k fs A i = none
+  | [], _, _, _ => rfl
+  | f :: fs, A, i, h => by
+    rw [famFill, if_neg (by omega)]
+    exact famFill_below w k fs _ i (by omega)
+
+theorem blockFill_below (w : Nat → BitVec 64) :
+    ∀ (ks : List CallKind) (bs : List CallBlock) (A i : Nat), i < A → blockFill w ks bs A i = none
+  | [], _, _, _, _ => by cases ‹List CallBlock› <;> rfl
+  | _ :: _, [], _, _, _ => rfl
+  | k :: ks, b :: bs, A, i, h => by
+    rw [blockFill, famFill_below w k b.families A i h]
+    exact blockFill_below w ks bs _ i (by omega)
+
+/-- The families' advice, read off any witness that holds `famFill`'s values and agrees with `w` on
+the instances' input words. -/
+theorem advFams_of_fill (w v : Nat → BitVec 64) (k : CallKind) :
+    ∀ (fs : List Family) (A : Nat),
+      (∀ i x, famFill w k fs A i = some x → v i = x) →
+      (∀ f ∈ fs, ∀ r, r < f.count → (f.inWords r).map v = (f.inWords r).map w) →
+      AdvFams v k fs A
+  | [], _, _, _ => trivial
+  | f :: fs, A, hv, hin => by
+    refine ⟨fun r hr j hj => ?_, advFams_of_fill w v k fs _ (fun i x hx => ?_) (fun f' hf' => hin f' (List.mem_cons_of_mem _ hf'))⟩
+    · have hlt : A + r * k.nops + j < A + f.count * k.nops := by
+        have : (r + 1) * k.nops ≤ f.count * k.nops := Nat.mul_le_mul_right _ hr
+        rw [Nat.add_mul, Nat.one_mul] at this; omega
+      have hdiv : (A + r * k.nops + j - A) / k.nops = r := by
+        rw [show A + r * k.nops + j - A = j + k.nops * r by rw [Nat.mul_comm]; omega,
+          Nat.add_mul_div_left _ _ (by omega), Nat.div_eq_of_lt hj, Nat.zero_add]
+      have hmod : (A + r * k.nops + j - A) % k.nops = j := by
+        rw [show A + r * k.nops + j - A = j + k.nops * r by rw [Nat.mul_comm]; omega, Nat.add_mul_mod_self_left,
+          Nat.mod_eq_of_lt hj]
+      have := hv (A + r * k.nops + j) _ (by rw [famFill, if_pos ⟨by omega, hlt⟩])
+      rw [this, hdiv, hmod, hin f List.mem_cons_self r hr]
+    · by_cases hi : A + f.count * k.nops ≤ i
+      · exact hv i x (by rw [famFill, if_neg (by omega)]; exact hx)
+      · rw [famFill_below w k fs _ i (by omega)] at hx; cases hx
+
+/-- The blocks' advice, read off any witness that holds `blockFill`'s values and agrees with `w` on
+the instances' input words. -/
+theorem advBlocks_of_fill (w v : Nat → BitVec 64) :
+    ∀ (ks : List CallKind) (bs : List CallBlock) (A : Nat),
+      (∀ i x, blockFill w ks bs A i = some x → v i = x) →
+      (∀ b ∈ bs, ∀ f ∈ b.families, ∀ r, r < f.count → (f.inWords r).map v = (f.inWords r).map w) →
+      AdvBlocks v ks bs A
+  | [], _, _, _, _ => by cases ‹List CallBlock› <;> trivial
+  | _ :: _, [], _, _, _ => trivial
+  | k :: ks, b :: bs, A, hv, hin => by
+    refine ⟨advFams_of_fill w v k b.families A (fun i x hx => hv i x (by rw [blockFill, hx])) (hin b List.mem_cons_self),
+      advBlocks_of_fill w v ks bs _ (fun i x hx => ?_) (fun b' hb' => hin b' (List.mem_cons_of_mem _ hb'))⟩
+    by_cases hi : A + famCount b.families * k.nops ≤ i
+    · exact hv i x (by rw [blockFill, famFill_above w k b.families A i hi]; exact hx)
+    · rw [blockFill_below w ks bs _ i (by omega)] at hx; cases hx
+
+/-- In a well-formed call circuit, a witness that agrees with `w` on the circuit's words reads
+every instance's input and output words as `w` does. -/
+theorem ports_agree (c : Circuit) (hwf : c.WF) (w v : Nat → BitVec 64) (h : ∀ i, i < c.base.numWords → v i = w i) :
+    ∀ b ∈ c.calls, ∀ f ∈ b.families, ∀ r, r < f.count →
+      (f.inWords r).map v = (f.inWords r).map w ∧ (f.outWords r).map v = (f.outWords r).map w := by
+  intro b hb f hf r hr
+  have hw := ((hwf.2 b hb) f hf).2.2 r hr
+  exact ⟨List.map_congr_left fun i hi => h i (hw i (List.mem_append.2 (.inl hi))),
+    List.map_congr_left fun i hi => h i (hw i (List.mem_append.2 (.inr hi)))⟩
+
+theorem advWit_low (ks : List CallKind) (c : Circuit) (w : Nat → BitVec 64) :
+    ∀ i, i < c.base.numWords → advWit ks c w i = w i := by
+  intro i hi; simp [advWit, hi]
+
+theorem advWit_fill (ks : List CallKind) (c : Circuit) (w : Nat → BitVec 64) :
+    ∀ i x, blockFill w ks c.calls c.base.numWords i = some x → advWit ks c w i = x := by
+  intro i x hx
+  by_cases hi : i < c.base.numWords
+  · rw [blockFill_below w ks c.calls _ i hi] at hx; cases hx
+  · simp [advWit, hi, hx]
+
+open Classical in
+/-- **An honest witness is accepted.** For a well-formed call circuit within the format (the
+hypotheses of `checkSlcl_iff`) satisfied by `w`, `checkSlcl` accepts `advWit ks c w`: `w` on the
+circuit's words and every add-rotate-xor instance's registers after them. -/
+theorem checkSlcl_complete (c : Circuit) (ks : List CallKind) (pub : List (BitVec 64)) (w : Nat → BitVec 64)
+    (hwf : c.WF) (hfit : c.base.FitsU32) (hbase : (specBytes c.base).length < 2 ^ 32) (hk : KindsFit ks c.calls)
+    (hn : c.calls.length < 2 ^ 32) (hadv : c.base.numWords + advLen ks c.calls < 2 ^ 64)
+    (hlen : (slclBytes c).length < 2 ^ 64 - 1) (hpub : pub.length < 2 ^ 32) (hs : c.Sat pub w) :
+    checkSlcl (M ⟨slclBytes c, advWit ks c w, pub⟩) (UInt64.ofNat (slclBytes c).length) (UInt64.ofNat pub.length) = true := by
+  have hagree := advWit_low ks c w
+  have hports := ports_agree c hwf w (advWit ks c w) hagree
+  rw [checkSlcl_iff c ks pub _ hfit hwf.1.2.2.2.1 hbase hk hn hadv hlen hpub]
+  refine ⟨⟨base_sat_agree c.base hwf.1 pub w _ hagree hs.1, fun b hb f hf r hr => ?_⟩,
+    advBlocks_of_fill w _ ks c.calls _ (advWit_fill ks c w) (fun b hb f hf r hr => (hports b hb f hf r hr).1)⟩
+  rw [(hports b hb f hf r hr).1, (hports b hb f hf r hr).2]
+  exact hs.2 b hb f hf r hr
+
+#assert_std_axioms checkSlcl_complete
+
+end complete
 
 end Dsig.Verifier.SlbcCheckCSound
