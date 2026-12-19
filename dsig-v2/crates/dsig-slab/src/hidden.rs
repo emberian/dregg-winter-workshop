@@ -720,7 +720,7 @@ impl ApprovedHidingPayload for crate::word_ops::RaggedSimdWordAndProof {
     }
 }
 
-fn claim_batch_field_count(b: &crate::pointer_link::ClaimBatchProof) -> Option<usize> {
+fn claim_batch_field_count<E: ChallengeField>(b: &crate::pointer_link::ClaimBatchProof<E>) -> Option<usize> {
     if !b.rounds.iter().all(|r| r.len() == 2) {
         return None;
     }
@@ -758,8 +758,8 @@ impl ApprovedHidingPayload for crate::adjacent_link::AdjacentLinkProof {
     }
 }
 
-impl payload_seal::Sealed for crate::pointer_link::PointerLinkProof {}
-impl ApprovedHidingPayload for crate::pointer_link::PointerLinkProof {
+impl<E: ChallengeField> payload_seal::Sealed for crate::pointer_link::PointerLinkProof<E> {}
+impl<E: ChallengeField> ApprovedHidingPayload for crate::pointer_link::PointerLinkProof<E> {
     fn payload_field_count(&self) -> Option<usize> {
         if self.target_batches.is_empty()
             || self.hosts.is_empty()
