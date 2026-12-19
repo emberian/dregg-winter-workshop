@@ -1,7 +1,4 @@
 //! Rehearsal helper. Only the public request and proof reach either verifier.
-
-// Large tables on transparent huge pages (dsig_field::huge_alloc): fewer page faults when proving.
-dsig_field::huge_pages_allocator!();
 fn main() -> Result<(), String> {
     if std::env::args().nth(1).as_deref() == Some("verify-transfer") {
         let dir = std::path::PathBuf::from(std::env::args_os().nth(2).ok_or("expected DIR")?);

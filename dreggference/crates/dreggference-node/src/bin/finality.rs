@@ -31,9 +31,6 @@
 //! head's own beacon root. Anyone may run it; the program checks the step in full.
 //! The head moves at most one sync period (8192 slots) per step, so it must be
 //! advanced at least once per period.
-
-// Large tables on transparent huge pages (dsig_field::huge_alloc): fewer page faults when proving.
-dsig_field::huge_pages_allocator!();
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use checkpoint_relay::{
     ethereum::{self, onchain, Anchor, Fork, Network},

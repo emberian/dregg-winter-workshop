@@ -1,9 +1,6 @@
 //! A Devnet-only, one-lease PayWord wallet and worker mailbox.
 //! The verified buyer alone handles the payer seed. Only `fund` signs a
 //! transaction. A separate, budgeted sponsor consumes settlement packages.
-
-// Large tables on transparent huge pages (dsig_field::huge_alloc): fewer page faults when proving.
-dsig_field::huge_pages_allocator!();
 #[path = "inference-tab/deposit.rs"]
 mod deposit;
 #[path = "devnet/helius.rs"]

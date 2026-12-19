@@ -30,9 +30,6 @@
 //! Program ids and genesis hashes are 64 hex digits or base58. A grant file holds the bytes of a
 //! `dregg_authmesh::GrantRecord`.
 
-// Large tables on transparent huge pages (dsig_field::huge_alloc): fewer page faults when proving.
-dsig_field::huge_pages_allocator!();
-
 use std::{
     fs,
     io::Write,
