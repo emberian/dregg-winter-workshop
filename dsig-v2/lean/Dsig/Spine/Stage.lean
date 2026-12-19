@@ -1,5 +1,6 @@
 import Dsig.Spine.LinearBatch
 import Dsig.Piop.TwistZeroCheck
+import Dsig.Spine.IntMulSound
 import Dsig.Tactics.StdAxioms
 
 /-!
@@ -521,6 +522,151 @@ theorem stage_sound {C : Type} (Cs : List C) (S : List R) (hS : S.Nodup) (N : Na
 
 end Sound
 
-#assert_std_axioms mle_selTab eqC_coefEq stage_sound evalMle_batch cubeSum_batch termDeg_liftTerm batchTerms_valid
+/-! ## The stage as a reduction of `IntMulSound`'s algebra
+
+The same stage, with `eq` batching, as a `Dsig.Spine.IntMulSound.Red`: the batching coins are a
+zero-check of the claims' differences (`zeroRed`, one flip per coin), a step forms the batched
+claim, and the sum-check of the stage's summand follows (`scRed`). As a `Red` it composes by
+`Red.comp_sound` with the other reductions stated there (the multiplier's, the skip zerocheck of
+`Dsig.Compiler.ArxSkipSound`, a next stage): chaining stages is composition, with no new rule.
+`stageRed_sound` is its round-by-round soundness from "every family's claim holds" to "the final
+claim is the batch of the families' true values at their prefixes of the point"
+(`stageOut_final`), and `Red.count` gives `(b + Σ D) / |S|`. -/
+
+section Red
+
+open Dsig.Spine.IntMulSound (Red Red.step Red.comp Red.Sound zeroRed zeroRed_sound scRed scIn scOut scRed_sound
+  Red.comp_sound Red.step_sound_of_iff)
+
+variable [LawfulIntegralDomain R] [DecidableEq R]
+
+/-- The families a stage of `b` coins, `N` variables and round degrees `D` takes: at most `2^b`
+of them, each on at most `N` variables, with honest flags and its own degrees within `D`. -/
+def StageOk (b N : Nat) (D : Nat → Nat) (fams : List (Family R)) : Prop :=
+  fams.length ≤ 2 ^ b ∧ ∀ f ∈ fams, f.vars ≤ N ∧ TermsValid f.terms ∧
+    ∀ t ∈ f.terms, ∀ i, i < f.vars → termDeg t i ≤ D i
+
+/-- `StageOk` as a Boolean (classical: the flags are propositions about functions). -/
+noncomputable def stageOkB (b N : Nat) (D : Nat → Nat) (fams : List (Family R)) : Bool :=
+  @decide (StageOk b N D fams) (Classical.propDecidable _)
+
+omit [LawfulIntegralDomain R] [DecidableEq R] in
+theorem stageOkB_iff (b N : Nat) (D : Nat → Nat) (fams : List (Family R)) :
+    stageOkB b N D fams = true ↔ StageOk b N D fams := by
+  unfold stageOkB; exact @decide_eq_true_iff _ (Classical.propDecidable _)
+
+/-- The claims' differences from the true sums, as a table on the coins' cube. -/
+def diffTab (fams : List (Family R)) : Nat → R :=
+  tab (fams.map fun f => sub f.claim (cubeSum f.terms f.vars))
+
+/-- The stage's summand at the coins `g`, or nothing for families the stage does not take. -/
+noncomputable def stageTerms (b N : Nat) (D : Nat → Nat) (o : List (Family R) × List R) : List (Term R) :=
+  if stageOkB b N D o.1 then batchTerms (coefEq o.2) o.1 else []
+
+/-- The context the sum-check carries: families the stage takes, `b` coins. -/
+noncomputable def stageCtx (b N : Nat) (D : Nat → Nat) (o : List (Family R) × List R) : Bool :=
+  stageOkB b N D o.1 && decide (o.2.length = b)
+
+/-- The stage: coins, the batched claim, the sum-check. -/
+noncomputable def stageRed (b N : Nat) (D : Nat → Nat) :
+    Red R (List (Family R)) ((List (Family R) × List R) × List R × R) :=
+  (zeroRed b diffTab (stageOkB b N D)).comp
+    ((Red.step 0 (fun o _ => some (o, comb (coefEq o.2) (o.1.map (·.claim))))
+        (fun o => stageOkB b N D o.1 && decide (o.2.length = b) && decide (mle (diffTab o.1) o.2 = zero))).comp
+      (scRed 1 N D (stageTerms b N D) (stageCtx b N D)))
+
+/-- The stage's input claim: the families are ones it takes and every claim holds. -/
+noncomputable def stageIn (b N : Nat) (D : Nat → Nat) (fams : List (Family R)) : Bool :=
+  stageOkB b N D fams && allZero (diffTab fams) b
+
+omit [DecidableEq R] in
+theorem comb_map_sub {α : Type} (u v : α → R) : ∀ (c : Nat → R) (xs : List α),
+    comb c (xs.map fun x => sub (u x) (v x)) = sub (comb c (xs.map u)) (comb c (xs.map v))
+  | _, [] => by show (zero : R) = sub zero zero; rw [sub_self]
+  | c, x :: xs => by
+    show add (mul (c 0) (sub (u x) (v x))) (comb (fun i => c (i + 1)) (xs.map fun x => sub (u x) (v x)))
+      = sub (add (mul (c 0) (u x)) (comb (fun i => c (i + 1)) (xs.map u)))
+          (add (mul (c 0) (v x)) (comb (fun i => c (i + 1)) (xs.map v)))
+    rw [comb_map_sub u v (fun i => c (i + 1)) xs]
+    field_alg
+
+/-- **The stage's input claim is "every family holds"**, for families it takes. -/
+theorem stageIn_iff (b N : Nat) (D : Nat → Nat) (fams : List (Family R)) (hok : StageOk b N D fams) :
+    stageIn b N D fams = true ↔ ∀ f ∈ fams, f.Holds := by
+  unfold stageIn
+  rw [(stageOkB_iff b N D fams).2 hok, Bool.true_and, allZero_iff]
+  constructor
+  · intro h f hf
+    obtain ⟨j, hj, hjf⟩ := List.getElem_of_mem hf
+    have hz := h j (Nat.lt_of_lt_of_le hj hok.1)
+    unfold diffTab tab at hz
+    rw [List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_eq_getElem hj, hjf] at hz
+    exact (LawfulIntegralDomain.sub_eq_zero_iff _ _).1 hz
+  · intro h j _
+    unfold diffTab tab
+    rw [List.getD_eq_getElem?_getD, List.getElem?_map]
+    by_cases hj : j < fams.length
+    · rw [List.getElem?_eq_getElem hj]
+      exact (LawfulIntegralDomain.sub_eq_zero_iff _ _).2 (h _ (List.getElem_mem hj))
+    · rw [List.getElem?_eq_none (by omega)]; rfl
+
+omit [DecidableEq R] in
+/-- The batched claim is the batch of the true sums exactly when the differences' extension
+vanishes at the coins. -/
+theorem batched_iff_zero (b N : Nat) (D : Nat → Nat) (o : List (Family R) × List R) (hok : StageOk b N D o.1) :
+    (comb (coefEq o.2) (o.1.map (·.claim)) = cubeSum (batchTerms (coefEq o.2) o.1) N)
+      ↔ mle (diffTab o.1) o.2 = zero := by
+  rw [cubeSum_batch N _ _ (fun f hf => (hok.2 f hf).1)]
+  unfold diffTab
+  rw [← comb_coefEq, comb_map_sub]
+  exact (LawfulIntegralDomain.sub_eq_zero_iff _ _).symm
+
+/-- **The stage is round-by-round sound**: from "the families are ones it takes and every claim
+holds" to "the final claim is the stage summand's value at the point". -/
+theorem stageRed_sound (b N : Nat) (D : Nat → Nat) (hD1 : ∀ i, 1 ≤ D i) :
+    (stageRed (R := R) b N D).Sound (stageIn b N D) (scOut N (stageTerms b N D) (stageCtx b N D)) := by
+  refine Red.comp_sound (zeroRed_sound b diffTab (stageOkB b N D))
+    (Red.comp_sound (midB := scIn N (stageTerms b N D) (stageCtx b N D)) ?_ ?_)
+  · refine Red.step_sound_of_iff 0 _ _ _ (fun o => ?_)
+    show (stageCtx b N D o && decide (comb (coefEq o.2) (o.1.map (·.claim)) = cubeSum (stageTerms b N D o) N))
+      = (stageOkB b N D o.1 && decide (o.2.length = b) && decide (mle (diffTab o.1) o.2 = zero))
+    unfold stageCtx stageTerms
+    cases hb : stageOkB b N D o.1 with
+    | false => rfl
+    | true =>
+      have hok := (stageOkB_iff b N D o.1).1 hb
+      simp only [Bool.true_and, ite_true]
+      congr 1
+      exact decide_eq_decide.mpr (batched_iff_zero b N D o hok)
+  · refine scRed_sound 1 N D (stageTerms b N D) (stageCtx b N D) (fun o => ?_) (fun o t ht i => ?_)
+    · unfold stageTerms
+      split
+      · rename_i hb
+        exact batchTerms_valid _ _ (fun f hf => ((((stageOkB_iff b N D o.1).1 hb).2 f hf).2).1)
+      · intro t ht; exact absurd ht List.not_mem_nil
+    · unfold stageTerms at ht
+      split at ht
+      · rename_i hb
+        exact batchTerms_deg D hD1 _ _ (fun f hf => ((((stageOkB_iff b N D o.1).1 hb).2 f hf).2).2) t ht i
+      · exact absurd ht List.not_mem_nil
+
+/-- **What the stage's output claim says**: for families it takes and `N` challenges, the final
+value is the batch of each family's selector times its true value at its prefix of the point,
+so each family's own final claim is the next stage's input. -/
+theorem stageOut_final (b N : Nat) (D : Nat → Nat) (o : (List (Family R) × List R) × List R × R)
+    (hout : scOut N (stageTerms b N D) (stageCtx b N D) o = true) :
+    o.2.2 = finalBatch (coefEq o.1.2) o.1.1 o.2.1 (o.1.1.map fun f => evalMle f.terms (o.2.1.take f.vars)) := by
+  unfold scOut stageCtx at hout
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at hout
+  obtain ⟨⟨⟨hb, _⟩, hlen⟩, hval⟩ := hout
+  have hok := (stageOkB_iff b N D _).1 hb
+  rw [hval]
+  unfold stageTerms
+  simp only [hb, ite_true]
+  exact evalMle_batch _ _ _ (fun f hf => by rw [hlen]; exact (hok.2 f hf).1)
+
+end Red
+
+#assert_std_axioms mle_selTab eqC_coefEq stage_sound stageRed_sound stageIn_iff stageOut_final evalMle_batch cubeSum_batch termDeg_liftTerm batchTerms_valid
 
 end Dsig.Spine.Stage
