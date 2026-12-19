@@ -1,4 +1,5 @@
 import RvLift
+import RvLift.Arx.PlanFile
 
 /-!
 `rv-arx whole PROGRAM.elf OUTDIR [--unroll K] [--target T]`: run the guest from its ELF's entry to
@@ -7,9 +8,12 @@ more; runs of equal loop bodies longer than 4,096 instructions become instances 
 `K` times, or enough times to reach `T` instructions; everything else joins into single instances),
 lift each segment's region into an `Arx.Prog 64` (`RvLift.Arx.lift`, with every register and byte
 the abstract state knows as a constant: `RvLift.Arx.segCfg`), and write `OUTDIR/seg<i>.arxp` and
-`OUTDIR/plan.txt`: the ELF's SHA-256, the public output, per segment its region and sources, per
-instance its links and pins. It checks that the receiver's expansion of the plan (`Tier.expand` of the segment tier
-`RvLift.Arx.liftTier`) computes the same instances and that the run
+`OUTDIR/plan.txt`, the plan the receiver reads (`RvLift.Arx.PlanFile`: the ELF's SHA-256, the public
+output and per segment the fields of its `Seg`, no instance), and the expansion the proof check reads
+(`OUTDIR/insts.txt` and `OUTDIR/seg<i>.arxp`: per segment its program, per instance its links and pins).
+The expansion written is the receiver's own computation (`RvLift.Arx.PlanFile.expandBy`, `Tier.expand` of
+the segment tier), checked to agree byte for byte with the instances the emitter computed while cutting;
+`rv-recv` writes the same files from the ELF and `plan.txt` alone. It checks that the run
 ends at the exit call with code `0` and the whole output (`RvLift.Arx.AState.exits`), which is what
 `RvLift.Arx.plan_sound` and `RvLift.Arx.whole_received` need.
 -/
@@ -17,6 +21,7 @@ ends at the exit call with code `0` and the whole output (`RvLift.Arx.AState.exi
 open RvLift RvLift.Isa RvLift.Arx RvLift.Run
 open Dsig.Compiler.Arx (Op Prog encode)
 open Dsig.Compiler.SlabPlan (AVal Inst Tier)
+open RvLift.Arx.PlanFile (planText expandBy expansionFiles writeExpansion)
 
 structure Walk where
   srcs : Array Src := #[]
@@ -227,28 +232,6 @@ partial def segOf (e : Elf) (c : DCache) (pub : List (BitVec 8)) (A : AState) (s
   | .inr (A', insts) => return (g, L, A', insts)
   | .inl (rs, bs, cs) => segOf e c pub A s pc n reps dirs k (dReg ++ rs) (dByte ++ bs) (cr ++ cs)
 
-/-- The port part of a segment's plan line (empty when the segment makes no access): its port reads,
-its carried ranges (address:width in bytes), and each access as key output / port read / written output
-(`r`: a read). -/
-def portStr (g : Seg) (L : Lifted) : String :=
-  if g.nport == 0 then "" else
-    let outs := L.prog.outputs
-    let acc := L.fin.acc.toList.map fun x =>
-      s!"{outs.idxOf x.key}/{x.rd - g.srcs.length}/{match x.wr with | some w => toString (outs.idxOf w) | none => "r"}"
-    s!" port {g.nport} carry {",".intercalate (g.carry.map fun (a, w) => s!"{a.toHex}:{w.bytes}")} acc {",".intercalate acc}"
-
-def hex2 (n : Nat) : String :=
-  let d := "0123456789abcdef".toList
-  String.ofList [d[n / 16 % 16]!, d[n % 16]!]
-
-def avalStr : AVal → String
-  | .const c => s!"c:{c.toHex}"
-  | .out k q => s!"o:{k}:{q}"
-
-def srcStr : Src → String
-  | .reg r => s!"r{r.val}"
-  | .mem a => s!"m{a.toHex}"
-
 def whole (path outDir : String) (unroll : Option Nat) (target : Nat) : IO UInt32 := do
   let bytes ← IO.FS.readBinFile path
   let elf ← match Elf.parse bytes with
@@ -270,14 +253,13 @@ def whole (path outDir : String) (unroll : Option Nat) (target : Nat) : IO UInt3
   IO.FS.createDirAll outDir
   let mut A := AState.init elf
   let mut k := 0
-  let mut plan : Array String := #[s!"elf {Sha256.hex (Sha256.hash bytes)}",
-    s!"output {String.join (pub.map fun b => hex2 b.toNat)}"]
   let mut summary : Array String := #[]
   let mut total := 0
   let mut nacc := 0
   let mut nfl := 0
   let mut nflr := 0
   let mut segs : Array Seg := #[]
+  let mut groups : Array (List (Inst (Prog 64 × Nat))) := #[]
   for h : gi in [0:regions.size] do
     let rg := regions[gi]
     let pc := (pcs[rg.start]!).toBitVec
@@ -288,13 +270,6 @@ def whole (path outDir : String) (unroll : Option Nat) (target : Nat) : IO UInt3
       | .error e => IO.eprintln e; return 1
     let p := L.prog
     let empty := p.inputs == 0 && p.ops.isEmpty && p.outputs.isEmpty
-    let file := s!"seg{gi}.arxp"
-    unless empty do IO.FS.writeBinFile (outDir ++ "/" ++ file) (encode p)
-    let dirStr := String.ofList (dirs.map fun d => if d then '1' else '0')
-    plan := plan.push s!"seg {gi} pc {pc.toHex} n {rg.n} reps {rg.reps} dirs {dirStr} known {",".intercalate (g.known.map fun (r, v) => s!"{r.val}={v.toHex}")} srcs {",".intercalate (g.srcs.map srcStr)} drop {",".intercalate (g.drop.map (·.toHex))} prog {if empty then "none" else file} inputs {p.inputs} advice {p.adviceWords} outputs {p.outputs.length} conds {L.fin.conds.size}{portStr g L}"
-    for j in [0:insts.size] do
-      let ins := insts[j]!
-      plan := plan.push s!"inst {k + j} seg {gi} links {" ".intercalate (ins.links.map avalStr)} pins {" ".intercalate (ins.pins.map fun (q, v) => s!"{q}={v.toHex}")}"
     -- the strided chain of a repeated segment, for `arx_floor_bench`: input `j` of instance
     -- `i + 1` is output `q` of instance `i`
     let chain := if insts.size ≥ 2 then
@@ -311,24 +286,27 @@ def whole (path outDir : String) (unroll : Option Nat) (target : Nat) : IO UInt3
     nfl := nfl + L.fin.nfl * rg.reps
     nflr := nflr + L.fin.nflr * rg.reps
     segs := segs.push g
+    groups := groups.push insts.toList
     k := k + insts.size
     A := A'
   let t4 ← IO.monoMsNow
   unless A.exits elf pub do IO.eprintln "the plan's final state is not the exit call with code 0 and the whole output"; return 1
-  -- the receiver's computation from the ELF and the plan gives the same instances
-  if he : elf.imageOk = true then
-    match (liftTier he pub).expand (AState.init elf) 0 segs.toList with
-    | some (A'', insts) =>
-      let A'' : AState := A''
-      unless insts.length == k && A'' == A do IO.eprintln "expand disagrees with the emitter"; return 1
-    | none => IO.eprintln "expand fails on the plan"; return 1
-  else IO.eprintln "the ELF's segments overlap or do not fit"; return 1
+  -- the receiver's computation from the ELF and the plan (`expandBy`, the segment tier's
+  -- `Tier.expand`) gives, byte for byte, the expansion of the instances computed while cutting
+  let some (Af, yss) := expandBy elf pub (AState.init elf) 0 segs.toList
+    | IO.eprintln "the receiver's expansion fails on the plan"; return 1
   let t5 ← IO.monoMsNow
-  IO.FS.writeFile (outDir ++ "/plan.txt") ("\n".intercalate plan.toList ++ "\n")
+  let own := expansionFiles segs.toList groups.toList A
+  let recv := expansionFiles segs.toList yss Af
+  unless Af == A && own.1 == recv.1 && own.2.map (fun (f, b) => (f, b.data)) == recv.2.map (fun (f, b) => (f, b.data)) do
+    IO.eprintln "the receiver's expansion disagrees with the emitter's instances"; return 1
+  IO.FS.writeFile (outDir ++ "/plan.txt") (planText ⟨Sha256.hex (Sha256.hash bytes), pub, segs.toList⟩)
+  writeExpansion outDir segs.toList yss Af
+  let t6 ← IO.monoMsNow
   for l in summary do IO.println l
   IO.println s!"run: {pcs.size} instructions with the exit call, {total} in {regions.size} segments and {k} instances; output {pub.length} bytes"
   IO.println s!"port: {nacc} accesses ({nacc - nflr} by instructions, {nflr} records in {nfl} flushes), {if total == 0 then 0 else nacc * 1000 / total} per 1000 instructions"
-  IO.println s!"emitter ms: run {t1 - t0}, cut {t2 - t1}, states {t3 - t2}, segments {t4 - t3}, receiver's expand {t5 - t4}"
+  IO.println s!"emitter ms: run {t1 - t0}, cut {t2 - t1}, states {t3 - t2}, segments {t4 - t3}, receiver's expand {t5 - t4}, compare and write {t6 - t5}"
   return 0
 
 def main (args : List String) : IO UInt32 := do

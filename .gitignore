@@ -157,6 +157,7 @@ dreggference/web/public/*.wasm
 /rvlift/guests/elf/rv32/ed25519
 /rvlift/guests/elf/rv32/ecdsa
 /dsig-v2/crates/dsig-slab/tests/data/rvlift/fib/
+/dsig-v2/crates/dsig-slab/tests/data/rvlift/fib-recv/
 /onion/crates/dregg-onion/descriptors/onion_stamp_d16.slbc
 /solana-lift/artifacts/spl_token_transfer_checked.wprg
 /solana-lift/artifacts/spl_token_transfer_checked_elim.slbc

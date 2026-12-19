@@ -1,6 +1,6 @@
 name = "rvLift"
 version = "0.1.0"
-defaultTargets = ["RvLift", "rv-run", "rv-arx"]
+defaultTargets = ["RvLift", "rv-run", "rv-arx", "rv-recv"]
 
 # The RV64IM unprivileged machine (RvLift.Isa), the ELF loader (RvLift.Elf) and a
 # compiled runner of the machine proved equal to it (RvLift.Run). Later modules
@@ -26,3 +26,11 @@ path = "../../dsig-v2/lean"
 [[lean_exe]]
 name = "rv-arx"
 root = "RvArxMain"
+
+# The receiver of a whole-guest proof up to the proof check: `rv-recv PROGRAM.elf PLANDIR OUTDIR` reads
+# the ELF and PLANDIR/plan.txt only, computes the expansion (RvLift.Arx.PlanFile.expandBy, the segment
+# tier's Tier.expand: hx of RvLift.Arx.whole_received), checks AState.exits (hex) and writes
+# OUTDIR/insts.txt and OUTDIR/seg<i>.arxp, which dsig-slab's tests/arx_plan.rs verifier reads.
+[[lean_exe]]
+name = "rv-recv"
+root = "RvRecvMain"
