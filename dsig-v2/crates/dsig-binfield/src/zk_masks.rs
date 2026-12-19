@@ -1,4 +1,4 @@
-//! One hiding commitment for every `BinExt`-valued mask of a protocol.
+//! One hiding commitment for every mask of a protocol, valued in its challenge field.
 //!
 //! A [`MaskBank`] lays masks out at offsets fixed by the protocol's shape (both parties derive
 //! them), the prover commits the bank with [`crate::zk_pcs`] before the first challenge that
@@ -7,21 +7,21 @@
 //! form of the stored coefficients. [`dense_queries`] turns them into the weight tables of one
 //! batched [`crate::zk_pcs::open`].
 
-use crate::ext::BinExt;
+use crate::ext::{BinExt, ChallengeField};
 use crate::zk_pcs::LinearQuery;
 use crate::zk_sumcheck::{Char2Mask, MaskQueries};
 
 /// Mask coefficients in allocation order.
 #[derive(Clone, Debug, Default)]
-pub struct MaskBank {
-    pub values: Vec<BinExt>,
+pub struct MaskBank<E = BinExt> {
+    pub values: Vec<E>,
 }
 
 /// `sum_i coeff_i * bank[slot_i] = value`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SparseQuery {
-    pub terms: Vec<(usize, BinExt)>,
-    pub value: BinExt,
+pub struct SparseQuery<E = BinExt> {
+    pub terms: Vec<(usize, E)>,
+    pub value: E,
 }
 
 /// Offsets of a [`Char2Mask`] stored in a bank: `offsets[k]` is the slot of `g_k`'s constant
@@ -46,19 +46,19 @@ impl MaskLayout {
     }
 }
 
-impl MaskBank {
+impl<E: ChallengeField> MaskBank<E> {
     pub fn new() -> Self {
         Self::default()
     }
 
     /// Store `values`; returns their first slot.
-    pub fn push(&mut self, values: &[BinExt]) -> usize {
+    pub fn push(&mut self, values: &[E]) -> usize {
         let at = self.values.len();
         self.values.extend_from_slice(values);
         at
     }
 
-    pub fn push_mask(&mut self, mask: &Char2Mask) -> MaskLayout {
+    pub fn push_mask(&mut self, mask: &Char2Mask<E>) -> MaskLayout {
         let degrees: Vec<usize> = mask.polys.iter().map(|p| p.len() - 1).collect();
         let (layout, _) = MaskLayout::at(self.values.len(), &degrees);
         mask.polys.iter().for_each(|p| {
@@ -68,16 +68,16 @@ impl MaskBank {
     }
 
     /// The message for [`crate::zk_pcs::commit`]: the bank padded with zeros to `2^vars`.
-    pub fn message(&self, vars: usize) -> Vec<BinExt> {
+    pub fn message(&self, vars: usize) -> Vec<E> {
         assert!(self.values.len() <= 1 << vars, "mask bank exceeds the commitment");
         let mut out = self.values.clone();
-        out.resize(1 << vars, BinExt::ZERO);
+        out.resize(1 << vars, E::ZERO);
         out
     }
 }
 
 /// The queries `g_k(r_k) = e_k`, one per round, for a mask stored at `layout`.
-pub fn sumcheck_queries(layout: &MaskLayout, q: &MaskQueries) -> Vec<SparseQuery> {
+pub fn sumcheck_queries<E: ChallengeField>(layout: &MaskLayout, q: &MaskQueries<E>) -> Vec<SparseQuery<E>> {
     assert_eq!(layout.offsets.len(), q.point.len());
     layout
         .offsets
@@ -85,7 +85,7 @@ pub fn sumcheck_queries(layout: &MaskLayout, q: &MaskQueries) -> Vec<SparseQuery
         .zip(&layout.degrees)
         .zip(q.point.iter().zip(&q.evals))
         .map(|((&off, &d), (&r, &e))| {
-            let mut pow = BinExt::ONE;
+            let mut pow = E::ONE;
             let terms = (0..=d)
                 .map(|c| {
                     let t = (off + c, pow);
@@ -112,9 +112,9 @@ pub fn dense_queries(queries: &[SparseQuery], vars: usize) -> Option<Vec<LinearQ
         .collect()
 }
 
-impl MaskBank {
+impl<E: ChallengeField> MaskBank<E> {
     /// The honest value of a sparse query on this bank (prover side and tests).
-    pub fn evaluate(&self, q: &SparseQuery) -> BinExt {
-        q.terms.iter().fold(BinExt::ZERO, |a, &(slot, c)| a + c * self.values[slot])
+    pub fn evaluate(&self, q: &SparseQuery<E>) -> E {
+        q.terms.iter().fold(E::ZERO, |a, &(slot, c)| a + c * self.values[slot])
     }
 }
