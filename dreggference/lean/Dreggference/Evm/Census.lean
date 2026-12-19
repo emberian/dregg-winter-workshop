@@ -364,14 +364,22 @@ that share subterms (a `DUP` copies a pointer), and those of a Uniswap `mulDiv` 
 exponential as trees: one basic block of gas-08 with 148 distinct nodes took 13 s to key.
 `treeKey` runs `treeKeyImpl`: the same hashes, each node's remembered by its address (one table
 per type, since nodes without fields of two types can share a boxed scalar), so a shared node is
-hashed once. -/
+hashed once. Memories and sizes are memoised too: a frame's memory is one chain of writes that every
+later read, range and call of the block names, so hashing it afresh at each was quadratic in the
+writes and, through their unmemoised expressions, exponential in shared subterms (mainnet block
+26664657 spent over twenty minutes in `memKey`). -/
 
-abbrev KeyMemo := Std.HashMap USize UInt64 × Std.HashMap USize UInt64 × Std.HashMap USize UInt64
+structure KeyMemo where
+  expr : Std.HashMap USize UInt64 := {}
+  data : Std.HashMap USize UInt64 := {}
+  store : Std.HashMap USize UInt64 := {}
+  mem : Std.HashMap USize UInt64 := {}
+  size : Std.HashMap USize UInt64 := {}
 
 mutual
 unsafe def exprKeyM (erase : Bool) (e : Sym.Expr) : StateM KeyMemo UInt64 := do
   let p := ptrAddrUnsafe e
-  if let some h := (← get).1[p]? then return h
+  if let some h := (← get).expr[p]? then return h
   let h ← match e with
     | .lit n => pure (if erase then 11 else mixHash 11 (hash n))
     | .arg b o =>
@@ -406,12 +414,12 @@ unsafe def exprKeyM (erase : Bool) (e : Sym.Expr) : StateM KeyMemo UInt64 := do
     | .keccakR h x l => do
       let kx ← exprKeyM erase x
       let kl ← exprKeyM erase l
-      pure (mixHash (mixHash (mixHash 23 (memKey erase h)) kx) kl)
-  modify fun (a, b, c) => (a.insert p h, b, c)
+      pure (mixHash (mixHash (mixHash 23 (← memKeyM erase h)) kx) kl)
+  modify fun m => { m with expr := m.expr.insert p h }
   return h
 unsafe def dataKeyM (erase : Bool) (d : Sym.Data) : StateM KeyMemo UInt64 := do
   let p := ptrAddrUnsafe d
-  if let some h := (← get).2.1[p]? then return h
+  if let some h := (← get).data[p]? then return h
   let h ← match d with
     | .nil => pure 31
     | .cons w ws => do
@@ -440,12 +448,12 @@ unsafe def dataKeyM (erase : Bool) (d : Sym.Data) : StateM KeyMemo UInt64 := do
     | .mem h c o l ws => do
       let kc ← exprKeyM erase c
       let ks ← dataKeyM erase ws
-      pure (mixHash (mixHash (mixHash 39 (memKey erase h)) (mixHash kc (hash (o, l)))) ks)
-  modify fun (a, b, c) => (a, b.insert p h, c)
+      pure (mixHash (mixHash (mixHash 39 (← memKeyM erase h)) (mixHash kc (hash (o, l)))) ks)
+  modify fun m => { m with data := m.data.insert p h }
   return h
 unsafe def storeKeyM (erase : Bool) (s : Sym.Store) : StateM KeyMemo UInt64 := do
   let p := ptrAddrUnsafe s
-  if let some h := (← get).2.2[p]? then return h
+  if let some h := (← get).store[p]? then return h
   let h ← match s with
     | .init => pure 41
     | .write h k v => do
@@ -453,7 +461,43 @@ unsafe def storeKeyM (erase : Bool) (s : Sym.Store) : StateM KeyMemo UInt64 := d
       let kk ← exprKeyM erase k
       let kv ← exprKeyM erase v
       pure (mixHash (mixHash (mixHash 42 kh) kk) kv)
-  modify fun (a, b, c) => (a, b, c.insert p h)
+  modify fun m => { m with store := m.store.insert p h }
+  return h
+unsafe def memKeyM (erase : Bool) (m : Sym.Mem) : StateM KeyMemo UInt64 := do
+  let p := ptrAddrUnsafe m
+  if let some h := (← get).mem[p]? then return h
+  let h ← match m with
+    | .zero => pure 71
+    | .entry b => pure (mixHash 72 (hash b))
+    | .write h c o d => do
+      let kh ← memKeyM erase h
+      let kc ← exprKeyM erase c
+      let kd ← dataKeyM erase d
+      pure (mixHash (mixHash (mixHash 73 kh) (mixHash kc (hash o))) kd)
+    | .copy h c src o l => do
+      let kh ← memKeyM erase h
+      let kc ← exprKeyM erase c
+      let ko ← exprKeyM erase o
+      let kl ← exprKeyM erase l
+      pure (mixHash (mixHash (mixHash (mixHash (mixHash 74 kh) kc) (srcKey src)) ko) kl)
+  modify fun t => { t with mem := t.mem.insert p h }
+  return h
+unsafe def sizeKeyM (erase : Bool) (s : Size) : StateM KeyMemo UInt64 := do
+  let p := ptrAddrUnsafe s
+  if let some h := (← get).size[p]? then return h
+  let h ← match s with
+    | .lit n => pure (if erase then 81 else mixHash 81 (hash n))
+    | .entry b => pure (mixHash 82 (hash b))
+    | .after s x l => do
+      let ks ← sizeKeyM erase s
+      let kx ← exprKeyM erase x
+      pure (mixHash (mixHash (mixHash 83 ks) kx) (hash l))
+    | .afterR s x l => do
+      let ks ← sizeKeyM erase s
+      let kx ← exprKeyM erase x
+      let kl ← exprKeyM erase l
+      pure (mixHash (mixHash (mixHash 84 ks) kx) kl)
+  modify fun t => { t with size := t.size.insert p h }
   return h
 end
 
@@ -464,7 +508,7 @@ unsafe def treeKeyM (erase : Bool) (acc : UInt64) : Tree → StateM KeyMemo UInt
   | .charge n k => treeKeyM erase (mixHash (mixHash acc 51) (if erase then 0 else hash n)) k
   | .grow n sz rs k => do
     let a ← rs.foldlM (fun a r => do let k ← exprKeyM erase r.1; pure (mixHash (mixHash a k) (hash r.2)))
-      (mixHash (mixHash (mixHash acc 65) (if erase then 0 else hash n)) (sizeKey erase sz))
+      (mixHash (mixHash (mixHash acc 65) (if erase then 0 else hash n)) (← sizeKeyM erase sz))
     treeKeyM erase a k
   | .sload key k => do
     let kk ← exprKeyM erase key
@@ -488,12 +532,12 @@ unsafe def treeKeyM (erase : Bool) (acc : UInt64) : Tree → StateM KeyMemo UInt
     let a ← exprsKeyM erase (mixHash (mixHash (mixHash acc 57) (hash (opName (.next (.plain op))))) (hash out)) args
     treeKeyM erase a k
   | .extcopy args msize j k => do
-    let a ← exprsKeyM erase (mixHash (mixHash (mixHash acc 63) (hash j)) (sizeKey erase msize)) args
+    let a ← exprsKeyM erase (mixHash (mixHash (mixHash acc 63) (hash j)) (← sizeKeyM erase msize)) args
     treeKeyM erase a k
   | .call op args msize input i n k => do
     let ki ← dataKeyM erase input
     let a ← exprsKeyM erase (mixHash (mixHash (mixHash (mixHash acc 58) (hash (opName (.next (.message op)))))
-        ki) (mixHash (hash (if erase then (i, 0) else (i, n))) (sizeKey erase msize))) args
+        ki) (mixHash (hash (if erase then (i, 0) else (i, n))) (← sizeKeyM erase msize))) args
     treeKeyM erase a k
   | .ret d l => do
     let kd ← dataKeyM erase d
@@ -504,7 +548,7 @@ unsafe def treeKeyM (erase : Bool) (acc : UInt64) : Tree → StateM KeyMemo UInt
   | .stop => pure (mixHash acc 61)
   | .selfdestruct x msize => do
     let kx ← exprKeyM erase x
-    pure (mixHash (mixHash (mixHash acc 64) kx) (sizeKey erase msize))
+    pure (mixHash (mixHash (mixHash acc 64) kx) (← sizeKeyM erase msize))
   | .invalid => pure (mixHash acc 62)
   | .growR n w b len sz rs k => do
     let kl ← exprKeyM erase len
@@ -512,28 +556,28 @@ unsafe def treeKeyM (erase : Bool) (acc : UInt64) : Tree → StateM KeyMemo UInt
         let k1 ← exprKeyM erase r.1
         let k2 ← exprKeyM erase r.2
         pure (mixHash (mixHash a k1) k2))
-      (mixHash (mixHash (mixHash (mixHash acc 91) (if erase then 0 else hash (n, w, b))) (sizeKey erase sz)) kl)
+      (mixHash (mixHash (mixHash (mixHash acc 91) (if erase then 0 else hash (n, w, b))) (← sizeKeyM erase sz)) kl)
     treeKeyM erase a k
   | .logR ts h x l k => do
     let kx ← exprKeyM erase x
     let kl ← exprKeyM erase l
-    let a ← exprsKeyM erase (mixHash (mixHash (mixHash (mixHash acc 92) (memKey erase h)) kx) kl) ts
+    let a ← exprsKeyM erase (mixHash (mixHash (mixHash (mixHash acc 92) (← memKeyM erase h)) kx) kl) ts
     treeKeyM erase a k
   | .callR op args msize h i k => do
     let a ← exprsKeyM erase (mixHash (mixHash (mixHash (mixHash acc 93) (hash (opName (.next (.message op)))))
-        (memKey erase h)) (mixHash (hash i) (sizeKey erase msize))) args
+        (← memKeyM erase h)) (mixHash (hash i) (← sizeKeyM erase msize))) args
     treeKeyM erase a k
   | .retR h x l => do
     let kx ← exprKeyM erase x
     let kl ← exprKeyM erase l
-    pure (mixHash (mixHash (mixHash (mixHash acc 94) (memKey erase h)) kx) kl)
+    pure (mixHash (mixHash (mixHash (mixHash acc 94) (← memKeyM erase h)) kx) kl)
   | .revertR h x l => do
     let kx ← exprKeyM erase x
     let kl ← exprKeyM erase l
-    pure (mixHash (mixHash (mixHash (mixHash acc 95) (memKey erase h)) kx) kl)
+    pure (mixHash (mixHash (mixHash (mixHash acc 95) (← memKeyM erase h)) kx) kl)
 
 unsafe def treeKeyImpl (erase : Bool) (acc : UInt64) (t : Tree) : UInt64 :=
-  (treeKeyM erase acc t).run' ({}, {}, {})
+  (treeKeyM erase acc t).run' {}
 
 /-- A hash of a tree, from `acc`. With `erase` (the tree's shape), every literal and every gas
 charge hashes alike: the words a trace guards to literals (offsets, lengths, jump targets,
