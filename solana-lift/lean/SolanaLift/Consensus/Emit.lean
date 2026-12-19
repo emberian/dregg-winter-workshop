@@ -457,24 +457,48 @@ def outDiff (x y : ByteArray) : Nat := Id.run do
     if a[i]! != b[i]! then return i
   return 0
 
+/-- The first 64-byte block where chunk `c` of two images of one length differs. -/
+def firstBlock (x y : ByteArray) (c : Nat) : Nat := Id.run do
+  let lo := 1024 * c
+  let hi := min x.size (lo + 1024)
+  for i in [lo:hi] do
+    if x.get! i != y.get! i then return (i - lo) / 64
+  return 0
+
+/-- Each changed chunk with the block it is hashed from when that block is not its first
+(`BankOpen.Change.partFrom` keeps those before the last chunk that hold no address byte). -/
+def partsOf (x y : ByteArray) (d : List Nat) : List (Nat × Nat) :=
+  d.filterMap fun c => let k := firstBlock x y c; if k = 0 then none else some (c, k)
+
+/-- The new side inherits the rightmost chunk when the image has more than one chunk, its address
+lies in the rightmost chunk, and that chunk is unchanged (`BankOpen.Change.grafted`). -/
+def graftOk (x : ByteArray) (d : List Nat) : Bool :=
+  let n := x.size
+  1024 < n && (n - 32) / 1024 == (n - 1) / 1024 && !d.contains ((n - 1) / 1024)
+
 /-- The change table's shape as `BankOpen.stepCircuit` takes it: a change of one length opens the
-chunks that differ (the address's chunks are opened by the circuit); any other side is whole. An
-old side for which `read` gives a PREV record's index is read from that record instead
+chunks that differ (the address's chunks are opened by the circuit), each from its first changed
+block, and inherits the rightmost chunk when it is unchanged; any other side is whole. An old side
+for which `read` gives a PREV record's index is read from that record instead
 (`BankOpen.Change.read`). -/
 def openShape (b : Bank) (read : Change → Option Nat := fun _ => none) : List BankOpen.Change :=
   b.changes.toList.map fun c =>
     let r := if c.old.isSome then read c else none
     match c.old, c.new with
     | some x, some y =>
-      if x.size == y.size then ⟨some x.size, some y.size, diffChunks x y, outDiff x y, r⟩
-      else ⟨some x.size, some y.size, [], 0, r⟩
-    | _, _ => ⟨c.old.map (·.size), c.new.map (·.size), [], 0, r⟩
+      if x.size == y.size then
+        let d := diffChunks x y
+        { old := some x.size, new := some y.size, opened := d, diff := outDiff x y, read := r,
+          parts := partsOf x y d, graft := graftOk x d }
+      else { old := some x.size, new := some y.size, opened := [], diff := 0, read := r }
+    | _, _ => { old := c.old.map (·.size), new := c.new.map (·.size), opened := [], diff := 0, read := r }
 
-/-- The closed subtrees of a skeleton over `n` chunks from chunk `a`, in the order
-`TreeSlab.emit` gives them chaining value words. -/
-def closedOf : TreeSlab.Skel → Nat → Nat → List (Nat × Nat)
-  | .closed, n, a => [(n, a)]
+/-- The closed subtrees of a skeleton over `n` chunks from chunk `a` and its chunks given from a
+block (`some` that block), in the order `TreeSlab.emit` gives them chaining value words. -/
+def closedOf : TreeSlab.Skel → Nat → Nat → List (Nat × Nat × Option Nat)
+  | .closed, n, a => [(n, a, none)]
   | .chunk, _, _ => []
+  | .part j, _, a => [(1, a, some j)]
   | .join l r, n, a =>
     closedOf l (Blake3.splitAt n) a ++ closedOf r (n - Blake3.splitAt n) (a + Blake3.splitAt n)
 
@@ -482,35 +506,53 @@ def closedOf : TreeSlab.Skel → Nat → Nat → List (Nat × Nat)
 def subtreeCv (img : ByteArray) (n a : Nat) : Vector UInt32 8 :=
   (Svm.Crypto.Blake3.subtree 64 img (1024 * a) (min (1024 * n) (img.size - 1024 * a)) a).chainingValue
 
-/-- A side's words: the bytes of every open chunk at the words `TreeSlab.emit` gave it. Open
-chunks are `256` words apart, so a chunk before the image's last one is its `256` words alone. -/
-def Vec.side (v : Vec) (img : ByteArray) (r : TreeSlab.Res) : Vec :=
-  r.chunks.foldl (fun v (c, ib) =>
-    let bytes := img.extract (1024 * c) (min img.size (1024 * c + 1024))
-    if 1024 * c + 1024 < img.size then v.fill 256 (ib + ·) (leWord bytes) else v.imageAt bytes ib) v
+/-- The chaining value of chunk `a` of `img` after its first `j` blocks. -/
+def midCv (img : ByteArray) (a j : Nat) : Vector UInt32 8 :=
+  (List.range j).foldl (init := Svm.Crypto.Blake3.iv) fun cv i =>
+    (Svm.Crypto.Blake3.compress cv (Svm.Crypto.Blake3.blockWords img (1024 * a + 64 * i) 64) a 64
+      (if i = 0 then Svm.Crypto.Blake3.flagChunkStart else 0)).take 8
 
-/-- A pair's shared words: the chaining value of every closed subtree. -/
+/-- A side's words: the bytes of every open chunk at the words `TreeSlab.emit` gave it, and of
+every chunk given from a block from that block on. Open chunks are `256` words apart, the last one
+laid out its `imageWords`; a chunk given from block `j` is its `256 - 16 j` words. -/
+def Vec.side (v : Vec) (img : ByteArray) (r : TreeSlab.Res) : Vec :=
+  let last := r.chunks.getLast?
+  let v := r.chunks.foldl (fun v (c, ib) =>
+    let bytes := img.extract (1024 * c) (min img.size (1024 * c + 1024))
+    if some (c, ib) == last then v.imageAt bytes ib else v.fill 256 (ib + ·) (leWord bytes)) v
+  r.parts.foldl (fun v (c, j, ib) =>
+    let bytes := img.extract (1024 * c + 64 * j) (min img.size (1024 * c + 1024))
+    v.fill (bytes.size / 4) (ib + ·) (leWord bytes)) v
+
+/-- A pair's shared words: the chaining value of every closed subtree, and of every chunk given from
+a block after the blocks before it. -/
 def Vec.closed (v : Vec) (img : ByteArray) (S : TreeSlab.Skel) (n cvb : Nat) : Vec := Id.run do
   let mut v := v
   let mut k := 0
-  for (m, a) in closedOf S n 0 do
-    let cv := subtreeCv img m a
+  for (m, a, j) in closedOf S n 0 do
+    let cv := match j with | none => subtreeCv img m a | some j => midCv img a j
     v := v.fill 8 (cvb + 8 * k + ·) (fun i => (cv[i]!).toUInt64)
     k := k + 1
   return v
 
 /-- The words of an image's record from its 33rd (`BankOpen.recPack`): the 13 packed root inputs
 (`LatticeSlab.packRows`: chaining value pairs, message pairs, block length and flags with the root
-flag) and the 256 lattice words, from one pass over the image. -/
+flag), the 256 lattice words, and the packed chaining value of the rightmost chunk
+(`BankOpen.recTail`; zero for an image of one chunk). -/
 def recordTail (img : ByteArray) : Array UInt64 := Id.run do
   let o := Svm.Crypto.Blake3.subtree 64 img 0 img.size 0
   let pair (x y : UInt32) : UInt64 := x.toUInt64 ||| (y.toUInt64 <<< 32)
-  let mut out : Array UInt64 := Array.emptyWithCapacity 269
+  let mut out : Array UInt64 := Array.emptyWithCapacity 273
   for k in [0:4] do out := out.push (pair o.cv.toArray[2 * k]! o.cv.toArray[2 * k + 1]!)
   for k in [0:8] do out := out.push (pair o.block.toArray[2 * k]! o.block.toArray[2 * k + 1]!)
   out := out.push (pair o.len (o.flags ||| Svm.Crypto.Blake3.flagRoot))
   let lat := o.rootBytes 2048
   for r in [0:256] do out := out.push (packedWord lat r)
+  if 1024 < img.size then
+    let t := subtreeCv img 1 ((img.size - 1) / 1024)
+    for k in [0:4] do out := out.push (pair t[2 * k]! t[2 * k + 1]!)
+  else
+    for _ in [0:4] do out := out.push 0
   return out
 
 /-- Record `j` of the region from `base` (`BankOpen.recordWords` each): the address bytes a word
@@ -518,7 +560,7 @@ each, the image length `len`, then the image's `recordTail`. -/
 def Vec.record (v : Vec) (base j : Nat) (key : ByteArray) (len : Nat) (tail : Array UInt64) : Vec :=
   let at_ := base + BankOpen.recordWords * j
   let v := (v.fill 32 (at_ + ·) (fun i => (key.get! i).toUInt64)).put (BankOpen.recLen at_) len.toUInt64
-  v.fill 269 (BankOpen.recPack at_ + ·) (fun i => tail[i]!)
+  v.fill 273 (BankOpen.recPack at_ + ·) (fun i => tail[i]!)
 
 /-- `BankOpen.stepCircuit` of the whole bank and its vector: the PREV records `prev` (address,
 image), the CARRY records (copies of the PREV records `carry` names), every side's open chunks,
@@ -549,15 +591,18 @@ def emitOpenStep (dir : System.FilePath) (b : Bank) (tag : String := "")
     let p :: rest := placed | throw (IO.userError "placement is shorter than the change table")
     placed := rest
     if let (some x, some (l, _, base)) := (ch.old, p.old) then
-      v ← (v.side x (p.side l base)).drain h
-      if p.change.paired then v ← (v.closed x (p.skel l) (Blake3.chunks l) p.cvb).drain h
+      v ← (v.side x (p.side false l base)).drain h
+      if p.change.paired then v ← (v.closed x (p.skel true l) (Blake3.chunks l) p.cvb).drain h
     if let (some x, some _) := (ch.old, p.read) then
-      if p.change.paired then v ← (v.closed x (p.skel x.size) (Blake3.chunks x.size) p.cvb).drain h
-    if let (some x, some (l, _, base)) := (ch.new, p.new) then v ← (v.side x (p.side l base)).drain h
+      if p.change.paired then v ← (v.closed x (p.skel true x.size) (Blake3.chunks x.size) p.cvb).drain h
+    if let (some x, some (l, _, base)) := (ch.new, p.new) then v ← (v.side x (p.side true l base)).drain h
   h.write (v.finish b.frozen)
   let pairs := s.filter (·.paired)
   let reads := s.filter (·.read.isSome)
-  IO.println s!"bank step with tree openings {tag}, {b.changes.size} changes ({pairs.length} pairs, {pairs.foldl (fun n c => n + c.opened.length) 0} changed chunks; {reads.length} old sides read, {(reads.filter (·.paired)).length} of them pairs; {prev.size} PREV records, {BankOpen.recordWords * prev.size} words; {carry.size} CARRY records; {BankOpen.afterCount s} after records): {stats c}"
+  let grafted := s.filter fun c => match c.new with | some l => c.grafted l | none => false
+  let parts := pairs.foldl (fun n c => n + ((List.range (Blake3.chunks (c.new.getD 0))).filter fun j =>
+    c.isOpen (c.new.getD 0) j && c.partFrom (c.new.getD 0) j != 0).length) 0
+  IO.println s!"bank step with tree openings {tag}, {b.changes.size} changes ({pairs.length} pairs, {pairs.foldl (fun n c => n + c.opened.length) 0} changed chunks, {parts} hashed from a later block, {grafted.length} rightmost chunks inherited; {reads.length} old sides read, {(reads.filter (·.paired)).length} of them pairs; {prev.size} PREV records, {BankOpen.recordWords * prev.size} words; {carry.size} CARRY records; {BankOpen.afterCount s} after records): {stats c}"
   emitRun (dir / s!"{stem}.slrn") c (Dsig.Compiler.SlabCall.arxFns (BankOpen.stepCalls s prev.size carry.toList)) v.words
 
 open PanZk.Solana.FoldJoin in
