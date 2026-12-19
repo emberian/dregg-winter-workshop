@@ -102,10 +102,12 @@ who discharges it:
     the touched-account sweep is asked only of forks that sweep (`SweepNeeds`). Built towards it: a path frame's environment is a function of its
     published words (`CallTree.keyStmt`, `SymLoads`); every instruction a frame runs reads the
     world's state only at the keys its accesses record or the recipient's existence
-    (`CallTreeSwap`, `CallTreeAcc.step_swap`); two states on which one frame's accesses replay
-    run it alike (`CallTreeSwap.Tree.acc_re`). Open: the accesses and links described by the
-    published words alone, warmth as a word of the replay, `RootEnd.Rest` from the frames' logs and
-    metered trees); none
+    (`CallTreeSwap`, `CallTreeAcc.step_swap`); warmth is a word of the replay (`TxAccess.Acc.touch`,
+    `Acc.wsteps`; what each instruction and the frame boundary do to Jaune's accessed sets:
+    `SymWarm`), and a frame's accesses touch every key its price reads and thread its gauge
+    (`CallTreeAcc.Tree.acc`). Open: the walk that turns the warm replay into the gas-word match
+    (`Tree.GasMatch` from what remains of it), the accesses and links described by the published
+    words alone, `RootEnd.Rest` from the frames' logs and metered trees); none
     for a codeless
     target (`TxTreeStmt.emptyRuns` is proved); for a delegating target, the delegate's frame; for
     a precompile target (`preStmt`), the precompile's run at entry, a circuit per precompile (none

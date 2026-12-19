@@ -715,9 +715,10 @@ transaction is an instance on its own pre-state; the theorem that discharges it 
 is not built. What it still needs: the frames' accesses and links described by their published
 words alone (children by call index, a child's context from its caller's call record), so that
 `KeyTree.acc` and `KeyTree.Linked` are the same on every state on which the accesses replay; the
-warmth of each key as a word of the replay (then `Tree.GasMatch` follows from the replay); and
-`RootEnd.Rest` from the frames' published logs and their metered trees (no `SELFDESTRUCT` runs). Built towards the two-state route:
-`CallTreeSwap.Tree.acc_re`, `ChildRe`, `enter_run_re`, `origAt_of_replays`. -/
+walk that derives `Tree.GasMatch`'s warmth, current-word and cold-bit clauses from the warm replay
+of the accesses (`Acc.touch`, `Acc.wsteps`, with Jaune's accessed sets as `SymWarm` states them);
+and `RootEnd.Rest` from the frames' published logs and their metered trees (no `SELFDESTRUCT`
+runs). -/
 theorem keyTree_rootRuns {block : BlockContext} {tx : Jaune.Transaction} {t : Address} {code : ByteArray}
     {A : Transaction.Admitted → Prop} {evs : List Acc} {o : RootEnd} (hp : Priced block.rules)
     (hts : block.rules.settlement.touchedSweep = false)

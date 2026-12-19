@@ -35,6 +35,10 @@ inductive Acc where
   | wr (k : Key) (v : Val)
   /-- A child frame's accesses; `keep = false` where it reverts or halts. -/
   | frame (evs : List Acc) (keep : Bool)
+  /-- The key enters the transaction's accessed sets (EIP-2929), having been warm (`was`) or cold
+  before: the warmth a price depends on, as a word of the replay (`Acc.wsteps`). The view of words
+  is unchanged. -/
+  | touch (k : Key) (was : Bool)
 
 /-- The words the block's table gives a frame's accesses that the frame's own circuit does not
 compute: per observation index, the word an observing instruction's key holds; per call index, the
@@ -53,6 +57,7 @@ def Acc.step : (Key → Val) → Acc → Option (Key → Val)
   | f, .rd k v => if f k = v then some f else none
   | f, .wr k v => some (setV f k v)
   | f, .frame evs keep => (Acc.steps f evs).map fun g => if keep then g else f
+  | f, .touch _ _ => some f
 def Acc.steps : (Key → Val) → List Acc → Option (Key → Val)
   | f, [] => some f
   | f, e :: es => (Acc.step f e).bind fun g => Acc.steps g es
@@ -68,6 +73,7 @@ def Acc.chk : List (Key × Val) → Acc → Option (List (Key × Val) × List (K
     | none => some ([(k, v)], ws)
   | ws, .wr k v => some ([], ws ++ [(k, v)])
   | ws, .frame evs keep => (Acc.chks ws evs).map fun (r, ws') => (r, if keep then ws' else ws)
+  | ws, .touch _ _ => some ([], ws)
 def Acc.chks : List (Key × Val) → List Acc → Option (List (Key × Val) × List (Key × Val))
   | ws, [] => some ([], ws)
   | ws, e :: es =>
@@ -144,6 +150,13 @@ theorem Acc.step_iff : ∀ (e : Acc) (f : Key → Val) (ws : List (Key × Val)) 
       obtain ⟨rfl, rfl⟩ := he
       rw [(Acc.steps_iff evs f ws (upd f ws1)).mpr ⟨r1, ws1, hc, hr, rfl⟩]
       cases keep <;> rfl
+  | .touch k b, f, ws, g => by
+    simp only [Acc.step, Acc.chk, Option.some.injEq]
+    constructor
+    · rintro rfl; exact ⟨[], ws, rfl, ⟨fun _ h => absurd h List.not_mem_nil, rfl⟩⟩
+    · rintro ⟨r, ws', h, _, rfl⟩
+      simp only [Option.some.injEq, Prod.mk.injEq] at h
+      rw [h.2]
 theorem Acc.steps_iff : ∀ (es : List Acc) (f : Key → Val) (ws : List (Key × Val)) (g : Key → Val),
     Acc.steps (upd f ws) es = some g ↔
       ∃ r ws', Acc.chks ws es = some (r, ws') ∧ (∀ x ∈ r, f x.1 = x.2) ∧ g = upd f ws'
@@ -212,6 +225,7 @@ def Acc.firstAt (k : Key) : Acc → Option (Option Val)
   | .rd k' v => if k' = k then some (some v) else none
   | .wr k' _ => if k' = k then some none else none
   | .frame evs _ => Acc.firstIn k evs
+  | .touch _ _ => none
 /-- The first access of `k` in a list of accesses. -/
 def Acc.firstIn (k : Key) : List Acc → Option (Option Val)
   | [] => none
@@ -270,6 +284,9 @@ theorem Acc.ReadsFirst.frame {evs es : List Acc} {keep : Bool} (h1 : Acc.ReadsFi
 
 theorem Acc.ReadsFirst.nil : Acc.ReadsFirst [] := fun _ h => by cases h
 
+theorem Acc.ReadsFirst.cons_touch {k : Key} {b : Bool} {es : List Acc} (h : Acc.ReadsFirst es) :
+    Acc.ReadsFirst (.touch k b :: es) := fun x hx => h x (by simpa [Acc.firstIn, Acc.firstAt] using hx)
+
 mutual
 /-- An access that does not touch `k` leaves no visible write of `k`. -/
 theorem Acc.chk_untouched : ∀ (e : Acc) (ws : List (Key × Val)) (r ws' : List (Key × Val)) (k : Key),
@@ -296,6 +313,9 @@ theorem Acc.chk_untouched : ∀ (e : Acc) (ws : List (Key × Val)) (r ws' : List
     cases keep
     · exact hl
     · exact Acc.chks_untouched evs ws r1 ws1 k hc hl hf
+  | .touch _ _, ws, r, ws', k, h, hl, _ => by
+    simp only [Acc.chk, Option.some.injEq, Prod.mk.injEq] at h
+    rw [← h.2]; exact hl
 theorem Acc.chks_untouched : ∀ (es : List Acc) (ws : List (Key × Val)) (r ws' : List (Key × Val)) (k : Key),
     Acc.chks ws es = some (r, ws') → look ws k = none → Acc.firstIn k es = none → look ws' k = none
   | [], ws, r, ws', k, h, hl, _ => by
@@ -339,6 +359,7 @@ theorem Acc.chk_first : ∀ (e : Acc) (ws : List (Key × Val)) (r ws' : List (Ke
     simp only [Prod.mk.injEq] at he
     obtain ⟨rfl, rfl⟩ := he
     exact Acc.chks_first evs ws r1 ws1 k v hc hl hf
+  | .touch _ _, _, _, _, _, _, _, _, hf => by cases hf
 theorem Acc.chks_first : ∀ (es : List Acc) (ws : List (Key × Val)) (r ws' : List (Key × Val)) (k : Key) (v : Val),
     Acc.chks ws es = some (r, ws') → look ws k = none → Acc.firstIn k es = some (some v) → (k, v) ∈ r
   | [], _, _, _, _, _, _, _, hf => by cases hf
@@ -368,6 +389,35 @@ theorem Acc.net_first {evs : List Acc} {reads writes : List (Key × Val)} {k : K
     (h : Acc.net evs = some (reads, writes)) (hf : Acc.firstIn k evs = some (some v)) : (k, v) ∈ reads :=
   Acc.chks_first evs [] reads writes k v h rfl hf
 
-#assert_std_axioms Acc.step_iff Acc.steps_iff Acc.net_iff Acc.net_first Acc.ReadsFirst.append
+/-! ## Warmth as a word of the replay
+
+Jaune prices an access by whether its key is in the transaction's accessed sets (EIP-2929). A
+`touch` records that word: the key was warm (`was`) or cold, and is warm after. `Acc.wsteps` replays
+the warmth on a view of the accessed sets (`Key → Bool`): a touch must see `was` and warms its key;
+a kept frame's warmth joins its caller's (Jaune's `Substate.absorb` takes the union), a discarded
+frame's is dropped (Jaune's `resume` keeps the caller's saved sets); reads and writes leave it. -/
+
+mutual
+/-- Replay one access on a warm view: a touch must see its `was` and warms its key. -/
+def Acc.wstep : (Key → Bool) → Acc → Option (Key → Bool)
+  | w, .touch k was => if w k = was then some (fun x => decide (x = k) || w x) else none
+  | w, .frame evs keep => (Acc.wsteps w evs).map fun w' => if keep then (fun x => w x || w' x) else w
+  | w, .rd _ _ => some w
+  | w, .wr _ _ => some w
+def Acc.wsteps : (Key → Bool) → List Acc → Option (Key → Bool)
+  | w, [] => some w
+  | w, e :: es => (Acc.wstep w e).bind fun w' => Acc.wsteps w' es
+end
+
+theorem Acc.wsteps_append : ∀ (w : Key → Bool) (as bs : List Acc),
+    Acc.wsteps w (as ++ bs) = (Acc.wsteps w as).bind fun w' => Acc.wsteps w' bs
+  | w, [], bs => by simp [Acc.wsteps]
+  | w, a :: as, bs => by
+    simp only [List.cons_append, Acc.wsteps]
+    cases Acc.wstep w a with
+    | none => rfl
+    | some w' => exact Acc.wsteps_append w' as bs
+
+#assert_std_axioms Acc.step_iff Acc.steps_iff Acc.net_iff Acc.net_first Acc.ReadsFirst.append Acc.wsteps_append
 
 end Dreggference.Evm.BlockLog

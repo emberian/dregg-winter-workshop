@@ -2,7 +2,7 @@
 import Dreggference.Evm.Census
 import Dreggference.Evm.LowerCost
 import Dreggference.Evm.SlabSolve
-import Dreggference.Evm.CallTreeAcc
+import Dreggference.Evm.SymWarm
 
 /-!
 # The frames of a recorded transaction as path templates, linked through their call records
@@ -420,6 +420,7 @@ partial def firstFail (d : Nat) : (BlockLog.Key → BlockLog.Val) → List Block
       published {match v with | .word n => s!"{n}" | .acct w => s!"acct nonce {w.nonce} balance {w.balance}"}, view \
       {match f k with | .word n => s!"{n}" | .acct w => s!"acct nonce {w.nonce} balance {w.balance}"}"
   | f, .wr k v :: es => firstFail d (BlockLog.setV f k v) es
+  | f, .touch _ _ :: es => firstFail d f es
   | f, .frame evs keep :: es =>
     match firstFail (d + 1) f evs with
     | some w => some w
@@ -540,7 +541,22 @@ partial def linkedAcc (frames : Array FrameRec) (keys : Std.HashMap Nat KeyRes) 
     | .done _ => []
     | .run cr' => ((pickKid frames keys feats fr child cr').bind fun kf => linkedAcc frames keys feats kf cr').getD []
   let wd := wordsRun sub env p.path (strip cr.state) {}
-  return p.path.acc subAcc sub wd env env.store (strip cr.state)
+  let env := { env with gas := gasWordsRun sub env p.path (strip cr.state) {} }
+  return p.path.acc subAcc sub wd env (origOf env.ctx cr.state) (gaugeOf env.ctx (strip cr.state)) (strip cr.state)
+
+/-- The first touch whose warmth the warm replay does not see, named with its nesting depth. -/
+partial def firstWarmFail (d : Nat) : (BlockLog.Key → Bool) → List BlockLog.Acc → Option String
+  | _, [] => none
+  | w, .touch k was :: es =>
+    if w k = was then firstWarmFail d (fun x => decide (x = k) || w x) es
+    else some s!"depth {d}: touch of {match k with | .acct a => s!"account {addrHex a}" | .slot a x => s!"slot {addrHex a} {x.toNat}"}: published {if was then "warm" else "cold"}"
+  | w, .frame evs keep :: es =>
+    match firstWarmFail (d + 1) w evs with
+    | some m => some m
+    | none => match BlockLog.Acc.wsteps w evs with
+      | some w' => firstWarmFail d (if keep then fun x => w x || w' x else w) es
+      | none => some s!"depth {d}: frame"
+  | w, _ :: es => firstWarmFail d w es
 
 /-- The number of accesses, frames counted with their contents. -/
 partial def accCount : List BlockLog.Acc → Nat
@@ -557,7 +573,10 @@ def accCheck (frames : Array FrameRec) (keys : Std.HashMap Nat KeyRes) (feats : 
   | some evs =>
     let n := accCount evs
     match BlockLog.Acc.steps (BlockLog.view cr.state.world.state) evs, BlockLog.Acc.net evs with
-    | some _, some (r, w) => (n, if false then some s!"{r.length} {w.length}" else none)
+    | some _, some _ =>
+      match BlockLog.Acc.wsteps (warmOf cr.state.substate) evs with
+      | some _ => (n, none)
+      | none => (n, some s!"the accesses' warmth does not replay on the entry's accessed sets: {(firstWarmFail 0 (warmOf cr.state.substate) evs).getD "?"}")
     | none, _ => (n, some s!"the accesses do not replay on the entry view: {(firstFail 0 (BlockLog.view cr.state.world.state) evs).getD "?"}")
     | some _, none => (n, some "the accesses replay but are not consistent in themselves")
 
