@@ -222,7 +222,8 @@ theorem m_pword45 (s : Nat) (hs : s < 2 ^ 64) :
     simp [pwordM, toNat_small hs, List.getD_eq_getElem?_getD]
 
 /-- **What `finalCheck_model` states**, in the form `stagesC_model` takes it: the final check at
-the last stage's positions `lq` (words from `pq`, below `2^64`) and folds `lf` (scratch indices
+the last stage's positions `lq` (words from `pq`, below `2^(finalVars + logInvRate)`, the final
+codeword's length) and folds `lf` (scratch indices
 from `pfi`), with the twiddle table `rowWords D L` from word `pre.length`, keeps the evaluation's
 verdict exactly when `fin lq lf`. `finalCheck_model` (to prove) discharges it with `fin` the
 model's check against `finalCodeword`. -/
@@ -231,7 +232,7 @@ def FinalCheckSpec (pre : List UInt64) (D : Nat) (L : List (GF2_64 × List GF2_6
   ∀ (t : Tok) (X : List UInt64) (pq pfi : Nat) (lq : List Nat) (lf : List E),
     t.ws = pre ++ rowWords D L ++ X →
     (∀ i < lq.length, t.ws.getD (pq + i) 0 = UInt64.ofNat (lq.getD i 0)) → (∀ x ∈ lq, x < 2 ^ 64) →
-    pq + lq.length ≤ t.ws.length →
+    (∀ x ∈ lq, x < 2 ^ (r.finalVars + r.logInvRate)) → pq + lq.length ≤ t.ws.length →
     (∀ i < lq.length, t.s.getD (t.ws.getD (pfi + i) 0).toNat zero = lf.getD i zero) →
     pfi + lq.length ≤ t.ws.length → lf.length = lq.length → lq.length < 2 ^ 24 →
     t.s.length < 2 ^ 40 → t.ws.length < 2 ^ 55 →
@@ -253,6 +254,7 @@ theorem stagesC_model (hr : RowOk r) (hfit : Fits pf) (L : List (GF2_64 × List 
     (fin : List Nat → List E → Bool) (hfin : FinalCheckSpec ms r pf claims pre (d0 r) L fin) :
     ∀ (ks : List Nat) (s d step pq pfi : Nat) (prev : List Nat) (folds : List E) (t : Tok) (X : List UInt64),
       ks = r.folds.drop s → 1 ≤ s → step + ks.sum ≤ T → ks.sum ≤ d → d < 64 →
+      d = r.finalVars + r.logInvRate + ks.sum → (∀ x ∈ prev, x < 2 ^ d) →
       t.ws = pre ++ rowWords (d0 r) L ++ X →
       (∀ rr < T, c0 + 3 + 2 * rr < t.s.length ∧ t.s.getD (c0 + 2 + 2 * rr) zero = (fc.getD rr (zero, zero)).1 ∧
         t.s.getD (c0 + 3 + 2 * rr) zero = (fc.getD rr (zero, zero)).2) →
@@ -272,15 +274,16 @@ theorem stagesC_model (hr : RowOk r) (hfit : Fits pf) (L : List (GF2_64 × List 
   intro ks
   induction ks with
   | nil =>
-    intro s d step pq pfi prev folds t X _ _ _ _ _ hws _ hpv hpq hp64 hp24 hfo hpfi hfl hsz hwz
+    intro s d step pq pfi prev folds t X _ _ _ _ _ hdF hpd hws _ hpv hpq hp64 hp24 hfo hpfi hfl hsz hwz
     rw [stagesC]
     simp only [List.length_nil, not_lt_zero', ↓reduceDIte]
     rw [stagesOk_nil]
     simp only [List.length_nil, Nat.zero_mul, Nat.add_zero] at hsz hwz
-    exact hfin t X pq pfi prev folds hws hpv hp64 hpq hfo hpfi hfl hp24 hsz (by omega)
+    simp only [List.sum_nil, Nat.add_zero] at hdF
+    exact hfin t X pq pfi prev folds hws hpv hp64 (by rw [← hdF]; exact hpd) hpq hfo hpfi hfl hp24 hsz (by omega)
   | cons k ks ih =>
-    intro s d step pq pfi prev folds t X hks hs hT' hd hd64 hws hco hpv hpq hp64 hp24 hfo hpfi hfl hsz hwz
-    simp only [List.length_cons, List.sum_cons] at hT' hd hsz hwz
+    intro s d step pq pfi prev folds t X hks hs hT' hd hd64 hdF hpd hws hco hpv hpq hp64 hp24 hfo hpfi hfl hsz hwz
+    simp only [List.length_cons, List.sum_cons] at hT' hd hsz hwz hdF
     have hmem : k ∈ r.folds := List.mem_of_mem_drop (by rw [← hks]; exact List.mem_cons_self)
     have hk16 : k ≤ 16 := hr.folds k hmem
     have hslt : s < r.folds.length := by
@@ -318,6 +321,11 @@ theorem stagesC_model (hr : RowOk r) (hfit : Fits pf) (L : List (GF2_64 × List 
       intro q hq; rw [← hQ] at hq
       obtain ⟨p, hp', e⟩ := List.mem_map.1 (mem_ds_sub _ _ hq)
       exact ⟨p, hp', e.symm⟩
+    have hQd : ∀ q ∈ Q, q < 2 ^ (d - k) := by
+      intro q hq; obtain ⟨p, hp', rfl⟩ := hQmem q hq
+      rw [Nat.shiftRight_eq_div_pow]
+      have h2 : 2 ^ d = 2 ^ (d - k) * 2 ^ k := by rw [← Nat.pow_add]; congr 1; omega
+      exact Nat.div_lt_of_lt_mul (by rw [Nat.mul_comm, ← h2]; exact hpd p hp')
     have hQ64 : ∀ q ∈ Q, q < 2 ^ 64 := by
       intro q hq; obtain ⟨p, hp', rfl⟩ := hQmem q hq
       exact Nat.lt_of_le_of_lt (Nat.shiftRight_le _ _) (hp64 p hp')
@@ -449,7 +457,7 @@ theorem stagesC_model (hr : RowOk r) (hfit : Fits pf) (L : List (GF2_64 × List 
         (foldsOf L.toArray fc pf k s step prev folds)
         { tr := t.tr, s := t.s ++ F ++ s', ws := t.ws ++ List.map UInt64.ofNat Q ++ ws1 ++ ws', last := t.last, ok := okv,
           ds := t.ds ++ [pf.roots.getD (s - 1) []] ++ ds1 }
-        (X ++ List.map UInt64.ofNat Q ++ ws1 ++ ws') hks' (by omega) (by omega) (by omega) (by omega)
+        (X ++ List.map UInt64.ofNat Q ++ ws1 ++ ws') hks' (by omega) (by omega) (by omega) (by omega) (by omega) hQd
         (by rw [hws]; simp)
         (fun rr hrr => by
           obtain ⟨a1, a2, a3⟩ := hco rr hrr

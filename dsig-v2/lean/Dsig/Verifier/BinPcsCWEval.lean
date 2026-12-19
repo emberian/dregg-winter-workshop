@@ -324,9 +324,10 @@ theorem wEvalC_model (eta alpha : W) (rb m : Nat) (hm : m ≤ 64) (rp : List E) 
     (hcl : ∀ cl ∈ claims, cl.1.length = 6 + m) (hK : claims.length ≤ 1024) (tk : Tok)
     (hrc : ∀ j < m, rb + 2 * j < tk.s.length ∧ tk.s.getD (rb + 2 * j) zero = rp.getD j zero)
     (hl : tk.s.length < 2 ^ 30) (hw : tk.ws.length < 2 ^ 30) :
-    ∃ mid wsx, mid.length ≤ 709 + m + 30000 * claims.length ∧ wEvalC (H := W) eta alpha (UInt64.ofNat rb) (UInt64.ofNat m) tk =
+    ∃ mid wsx, mid.length ≤ 709 + m + 30000 * claims.length ∧ wsx.length = 4160 ∧
+      wEvalC (H := W) eta alpha (UInt64.ofNat rb) (UInt64.ofNat m) tk =
       { tk with s := tk.s ++ mid ++ [wEvalOf claims eta alpha rp], ws := tk.ws ++ wsx } := by
-  obtain ⟨m1, wsx, hm1, h1⟩ := frobCoeffsC_model words pf claims alpha tk hl hw
+  obtain ⟨m1, wsx, hm1, hwx, h1⟩ := frobCoeffsC_model words pf claims alpha tk hl hw
   generalize hFC : frobCoeffs (powersAlpha (show E from alpha)) = fc at h1
   have hfcl : fc.toList.length = 320 := by rw [← hFC]; simp [frobCoeffs]
   generalize hs1 : tk.s ++ m1 ++ fc.toList = s1 at h1
@@ -360,7 +361,7 @@ theorem wEvalC_model (eta alpha : W) (rb m : Nat) (hm : m ≤ 64) (rp : List E) 
     (by omega) hK (by simp [hrp]; omega)
   rw [show (UInt64.ofNat 0 : UInt64) = 0 from rfl] at hmid
   rw [hmid]
-  refine ⟨m1 ++ fc.toList ++ rp.map (add one ·) ++ mid, wsx, ?_, ?_⟩
+  refine ⟨m1 ++ fc.toList ++ rp.map (add one ·) ++ mid, wsx, ?_, hwx, ?_⟩
   · simp only [List.length_append, List.length_map, hm1, hfcl, hrp]
     generalize 30000 * claims.length = X at hmidl ⊢
     omega
