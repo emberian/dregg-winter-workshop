@@ -4848,7 +4848,9 @@ impl<E: ChallengeField> WordAndProof<E> {
         w.finish()
     }
 
-    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+    /// The inverse of [`Self::to_bytes`] over `E`; [`WordAndProof::from_bytes`] is its form at
+    /// `GF(2^320)`, which callers name without a field.
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
         let mut r = Reader::new(bytes);
         let outer = r.field_rounds()?;
         let finals: [E; 3] = r.fields(3)?.try_into().ok()?;
@@ -4856,6 +4858,13 @@ impl<E: ChallengeField> WordAndProof<E> {
         let seg_val = r.field()?;
         r.finish()?;
         Some(Self { outer, finals, inner, seg_val })
+    }
+}
+
+impl WordAndProof {
+    /// [`WordAndProof::decode`] at `GF(2^320)`.
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        Self::decode(bytes)
     }
 }
 

@@ -3459,7 +3459,7 @@ type DecodedHiddenMemberProofs<E = BinExt> = (
 );
 
 fn decode_hidden_member_proofs<E: MulField>(r: &mut WireReader<'_>) -> Option<DecodedHiddenMemberProofs<E>> {
-    let and_proof = HiddenProof::decode_with(r, WordAndProof::from_bytes)?;
+    let and_proof = HiddenProof::decode_with(r, WordAndProof::decode)?;
     // One multiplier per row shape: the count is bounded by the bytes left.
     let n_mul = r.count_within(usize::MAX, COUNT_BYTES * 2)?;
     let mul_proofs = (0..n_mul)
