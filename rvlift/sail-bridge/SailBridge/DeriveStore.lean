@@ -2,11 +2,11 @@ import SailBridge.Derive
 
 /-! # The derived stores, compared with the hand table
 
-Each entry's theorem has the four uniform hypotheses, `MemRegion σ s m` once per region, and
+Each entry's theorem has the four uniform hypotheses, `MemRegion σ s m c` once per region, and
 the access checks of its normal form per access (`accessLeaves`); it concludes `RetiresMem`
 (Sail's byte map holds the memory after the store). -/
 
-open Sail LeanRV64D.Functions RvLift.Isa
+open Sail LeanRV64D LeanRV64D.Functions RvLift.Isa
 
 namespace RvLift.SailBridge.Derived
 
@@ -25,5 +25,7 @@ derive_sem sh (rs1 rs2 : Reg) (imm : BitVec 12) :
 derive_sem sw (rs1 rs2 : Reg) (imm : BitVec 12) :
   execute_STORE imm (.Regidx (rbits rs2)) (.Regidx (rbits rs1)) 4
   table sem (.store .sw rs1 rs2 imm)
+
+derive_check_axioms
 
 end RvLift.SailBridge.Derived
