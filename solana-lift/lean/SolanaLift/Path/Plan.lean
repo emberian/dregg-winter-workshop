@@ -1,5 +1,6 @@
 import SolanaLift.Path.Bridge
 import Trjitt.Decompile.SymPlan
+import Std.Data.HashSet.Lemmas
 
 /-!
 # A run cut into segment instances, to `Svm.bpfExecute`
@@ -69,10 +70,127 @@ def evalFast (ρ : Env) (e : E) : UInt64 := evalArr ρ.vars.toArray ρ e
 @[csimp] theorem eval_csimp : @E.eval = @evalFast := by
   funext ρ e; exact (evalArr_eq ρ e).symm
 
+/-! ### Compaction with a set of covered bytes
+
+`compactLog` asks of each entry whether every byte has a newer store by scanning the newer
+entries, quadratic in the log; a plan's census compacts every instance's logs. `compactSet`
+keeps the covered bytes in a hash set instead, and `compactSet_eq` shows it keeps the same
+entries. -/
+
+/-- `s` with the bytes `o, ..., o + n - 1`. -/
+def insertRange {α : Type} [BEq α] [Hashable α] (s : Std.HashSet α) (f : Nat → α) (o n : Nat) :
+    Std.HashSet α :=
+  (List.range n).foldl (fun s i => s.insert (f (o + i))) s
+
+theorem insertRange_contains {α : Type} [BEq α] [Hashable α] [EquivBEq α] [LawfulHashable α]
+    (f : Nat → α) (o : Nat) (a : α) : ∀ (n : Nat) (s : Std.HashSet α),
+    (insertRange s f o n).contains a = ((List.range n).any (fun i => f (o + i) == a) || s.contains a)
+  | 0, s => by simp [insertRange]
+  | n + 1, s => by
+    have ih := insertRange_contains f o a n s
+    simp only [insertRange, List.range_succ, List.foldl_append, List.foldl_cons, List.foldl_nil,
+      Std.HashSet.contains_insert, List.any_append, List.any_cons, List.any_nil] at ih ⊢
+    rw [ih]
+    cases f (o + n) == a <;> simp
+
+def compactSetGo (s : Std.HashSet Nat) : Log → Log
+  | [] => []
+  | (o, w, v) :: l =>
+    if (List.range w.bytes.toNat).all (fun i => s.contains (o + i)) then compactSetGo s l
+    else (o, w, v) :: compactSetGo (insertRange s id o w.bytes.toNat) l
+
+theorem byteAt_cons_isSome (o j : Nat) (w : MemWidth) (v : E) (l : Log) :
+    (Log.byteAt ((o, w, v) :: l) j).isSome = (decide (o ≤ j ∧ j < o + w.bytes.toNat) || (Log.byteAt l j).isSome) := by
+  by_cases h : o ≤ j ∧ j < o + w.bytes.toNat <;> simp [Log.byteAt, h]
+
+theorem any_range_eq (o j n : Nat) {α : Type} [BEq α] [LawfulBEq α] (f : Nat → α) (hf : ∀ a b, f a = f b → a = b) :
+    ((List.range n).any fun i => f (o + i) == f j) = decide (o ≤ j ∧ j < o + n) := by
+  rw [Bool.eq_iff_iff]
+  simp only [List.any_eq_true, List.mem_range, beq_iff_eq, decide_eq_true_eq]
+  constructor
+  · rintro ⟨i, hi, he⟩; have := hf _ _ he; omega
+  · intro ⟨h1, h2⟩; exact ⟨j - o, by omega, by rw [show o + (j - o) = j by omega]⟩
+
+theorem compactSetGo_eq : ∀ (l newer : Log) (s : Std.HashSet Nat),
+    (∀ j, s.contains j = (Log.byteAt newer j).isSome) → compactSetGo s l = compactGo newer l
+  | [], _, _, _ => rfl
+  | (o, w, v) :: l, newer, s, hs => by
+    have hcov : ((List.range w.bytes.toNat).all fun i => s.contains (o + i)) = covered newer o w := by
+      simp only [covered, hs]
+    unfold compactSetGo compactGo
+    rw [hcov]
+    split
+    · exact compactSetGo_eq l newer s hs
+    · congr 1
+      refine compactSetGo_eq l _ _ fun j => ?_
+      rw [insertRange_contains, byteAt_cons_isSome, hs j]
+      congr 1
+      exact any_range_eq o j _ id (fun _ _ h => h)
+
+def compactSet (l : Log) : Log := compactSetGo {} l
+
+theorem compactSet_eq (l : Log) : compactSet l = compactLog l :=
+  compactSetGo_eq l [] {} fun j => by simp [Log.byteAt]
+
+def compactExtSetGo (s : Std.HashSet (Nat × Nat)) :
+    List (Nat × Nat × MemWidth × E) → List (Nat × Nat × MemWidth × E)
+  | [] => []
+  | (r, o, w, v) :: l =>
+    if (List.range w.bytes.toNat).all (fun i => s.contains (r, o + i)) then compactExtSetGo s l
+    else (r, o, w, v) :: compactExtSetGo (insertRange s (fun j => (r, j)) o w.bytes.toNat) l
+
+theorem extByteAt_cons_isSome (r o i j : Nat) (w : MemWidth) (v : E) (l : List (Nat × Nat × MemWidth × E)) :
+    (extByteAt ((r, o, w, v) :: l) i j).isSome =
+      (decide (r = i ∧ o ≤ j ∧ j < o + w.bytes.toNat) || (extByteAt l i j).isSome) := by
+  by_cases h : r = i ∧ o ≤ j ∧ j < o + w.bytes.toNat <;> simp [extByteAt, h]
+
+theorem compactExtSetGo_eq : ∀ (l newer : List (Nat × Nat × MemWidth × E)) (s : Std.HashSet (Nat × Nat)),
+    (∀ i j, s.contains (i, j) = (extByteAt newer i j).isSome) → compactExtSetGo s l = compactExtGo newer l
+  | [], _, _, _ => rfl
+  | (r, o, w, v) :: l, newer, s, hs => by
+    have hcov : ((List.range w.bytes.toNat).all fun i => s.contains (r, o + i)) = coveredExt newer r o w := by
+      simp only [coveredExt, hs]
+    unfold compactExtSetGo compactExtGo
+    rw [hcov]
+    split
+    · exact compactExtSetGo_eq l newer s hs
+    · congr 1
+      refine compactExtSetGo_eq l _ _ fun i j => ?_
+      rw [insertRange_contains, extByteAt_cons_isSome, hs i j]
+      congr 1
+      by_cases hr : r = i
+      · subst hr
+        rw [any_range_eq o j _ (fun j => (r, j)) (fun _ _ h => (Prod.mk.inj h).2)]
+        simp
+      · rw [Bool.eq_iff_iff]
+        simp only [List.any_eq_true, List.mem_range, beq_iff_eq, Prod.mk.injEq, decide_eq_true_eq]
+        constructor
+        · rintro ⟨k, _, h1, _⟩; exact absurd h1 hr
+        · rintro ⟨h1, _⟩; exact absurd h1 hr
+
+def compactExtSet (l : List (Nat × Nat × MemWidth × E)) : List (Nat × Nat × MemWidth × E) :=
+  compactExtSetGo {} l
+
+theorem compactExtSet_eq (l : List (Nat × Nat × MemWidth × E)) : compactExtSet l = compactExt l :=
+  compactExtSetGo_eq l [] {} fun i j => by simp [extByteAt]
+
+/-- `St.compact` with the covered bytes in hash sets. -/
+def compactSt (σ : St) : St :=
+  { σ with stack := compactSet σ.stack, heap := compactSet σ.heap, input := compactSet σ.input,
+           ext := compactExtSet σ.ext }
+
+theorem compactSt_eq (σ : St) : compactSt σ = σ.compact := by
+  simp only [compactSt, St.compact, compactSet_eq, compactExtSet_eq]
+
+def absStCSet (b : Nat) (σ : St) : St := absSt b (compactSt σ)
+
+@[csimp] theorem absStC_csimp : @absStC = @absStCSet := by
+  funext b σ; simp only [absStC, absStCSet, compactSt_eq]
+
 /-- `linkValsC` reading the variables from one array. -/
 def linkValsCFast (ρ : Env) (σ : St) : List UInt64 :=
   let a := ρ.vars.toArray
-  let σ := σ.compact
+  let σ := compactSt σ
   (List.range 11).map (fun i => evalArr a ρ (σ.regs[i]!)) ++
   σ.frames.toList.flatMap (fun f => [evalArr a ρ f.r6, evalArr a ρ f.r7, evalArr a ρ f.r8,
     evalArr a ρ f.r9, evalArr a ρ f.r10]) ++
@@ -81,7 +199,7 @@ def linkValsCFast (ρ : Env) (σ : St) : List UInt64 :=
 
 @[csimp] theorem linkValsC_csimp : @linkValsC = @linkValsCFast := by
   funext ρ σ
-  simp only [linkValsC, linkValsCFast, linkVals, logVals, extVals, evalArr_eq]
+  simp only [linkValsC, linkValsCFast, linkVals, logVals, extVals, evalArr_eq, compactSt_eq]
 
 instance Cond.holdsDec (ρ : Env) : (c : Cond) → Decidable (c.holds ρ)
   | .jcc w32 jc a b t => inferInstanceAs (Decidable (evalJcc w32 jc (a.eval ρ) (b.eval ρ) = t))
