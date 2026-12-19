@@ -191,7 +191,7 @@ theorem lane_run_sat {P : PathSpec} {c L : SlabCircuit} (hc : pathCircuit? P = s
   obtain ⟨w', hL'⟩ := hL.complete hsc hsat
   have hfn : Dsig.Compiler.SlabCall.FnOk (Dsig.Compiler.SlabCall.Circuit.mk L []) (fun _ => none) :=
     fun _ _ _ _ h => by cases h
-  have hA : P.atoms.length ≤ P.size := by simp [PathSpec.size]
+  have hA : P.atoms.length ≤ P.size := by simp [PathSpec.size]; omega
   refine sat_congr_scoped (circScoped_of hok.1) hL' fun k hk =>
     Dsig.Compiler.SlabCall.Circuit.run_eq _ _ hfn _ _ hok.2 _ w' w0
       ((Dsig.Compiler.SlabCall.Circuit.sat_base L _ w').2 hL') (fun i hi => ?_) k hk
@@ -207,8 +207,8 @@ theorem lane_run_sat {P : PathSpec} {c L : SlabCircuit} (hc : pathCircuit? P = s
     rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hjA, Option.getD_some]
   simp only [laneInputs, List.getElem_take]
   rw [h1, ← hg, hw0 j hjA, ha, List.getElem_append_left (by rw [pathPub_length]; omega)]
-  show _ = ((P.atoms ++ published P.outs).map fun e => (e.eval ρ).toBitVec)[j]'(by simp; omega)
-  rw [List.getElem_map, List.getElem_append_left hjA]
+  show _ = ((P.atoms ++ published P.outs ++ P.reqs).map fun e => (e.eval ρ).toBitVec)[j]'(by simp; omega)
+  rw [List.getElem_map, List.getElem_append_left (by simp; omega), List.getElem_append_left hjA]
 
 /-! ## The mainnet TransferChecked lane -/
 
@@ -216,7 +216,8 @@ theorem lane_run_sat {P : PathSpec} {c L : SlabCircuit} (hc : pathCircuit? P = s
 of the circuit `checkedPath_run` is about (its hypotheses `slots`, `ran`, `hc`: computations
 `solana-lift-path` evaluates), every witness satisfying the lane on public words `pub`
 followed by `1` (`hsat`, the proof system's verifier) gives the run `checkedPath_run`
-describes from `pub`. The receiver discharges `hsize`, `hknown`, `hbud` and `hin` from its
+describes from `pub`. The coprocessors' proofs discharge `hreq` (`ReqsHold`). The receiver
+discharges `hsize`, `hknown`, `hbud` and `hin` from its
 input `b`: on the runtime's serialized buffer of an instruction of `checkedShape`, `checked_shape`
 (`SolanaLift.Path.ShapeRun`) gives its size and shape bytes; `hin` says the first public words
 are the path's atoms read from `b` (`shape_lowerPath_run` is the same statement on that buffer). -/
@@ -229,7 +230,8 @@ theorem checkedLane_run {elf : ByteArray} (c : CheckedCertificate elf)
     {b : ByteArray} (cu : Int64) (r2 : UInt64) (hsize : b.size = checkedSize)
     (hknown : ∀ j v, lookup checkedKnown j = some v → b.get! j = v)
     (hbud : (checkedBudget : Int) ≤ cu.toInt)
-    (hin : AtomsHold pub (envOf c.prog b r2) (runSpec (checkedCtx c) final conds).atoms) :
+    (hin : AtomsHold pub (envOf c.prog b r2) (runSpec (checkedCtx c) final conds).atoms)
+    (hreq : ReqsHold {} pub (runSpec (checkedCtx c) final conds)) :
     ∃ out k, (∀ F, runFuel c.prog (SvmSyscalls.solanaBuiltinSyscallHandler (.ofProgram c.prog)) (k + F)
         (scenarioVm c.image c.prog b cu r2) = .halt .ok out) ∧
       out.regs[0]!.toBitVec = ((runSpec (checkedCtx c) final conds).outputs pub).getD 0 0#64 ∧
@@ -244,7 +246,7 @@ theorem checkedLane_run {elf : ByteArray} (c : CheckedCertificate elf)
         out.mem.input.data.get! j = b.get! j) := by
   obtain ⟨pub', w', hp, hs⟩ := hL.sound hsat
   obtain ⟨rfl, -⟩ := List.append_inj' hp rfl
-  exact checkedPath_run c slots ran hc hs cu r2 hsize hknown hbud hin
+  exact checkedPath_run c slots ran hc hs cu r2 hsize hknown hbud hin hreq
 
 /-! ## What `solana-lift-path` writes -/
 

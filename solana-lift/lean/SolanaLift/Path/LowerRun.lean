@@ -124,7 +124,9 @@ circuit of that path. Both are computations. `hsat` is what the proof system's v
 establishes of public words `pubIo` and a witness `w`. `slots` and `hsys` are facts of the
 program certificate and of the syscall handler (`sys_ok_builtin` for the built-in one). The
 receiver discharges the rest from its input `b`, register 2 `r2` and units `cu`: `hsize`,
-`hknown` (the layout), `hbud` (the units cover the path's budget) and `hin` (the first public
+`hknown` (the layout), `hbud` (the units cover the path's budget), `hreq` (the published requests of the path's
+call records meet the hash and curve decision, `ReqsHold`: the hash coprocessor's and curve
+sidecar's proofs) and `hin` (the first public
 words are the path's atoms on `b` and `r2`).
 
 Then the reference machine halts successfully from `scenarioVm loaded prog b cu r2` in a state
@@ -144,7 +146,8 @@ theorem lowerPath_run {loaded : LoadedElf} {prog : VerifiedProgram} {sys : Sysca
     {b : ByteArray} (cu : Int64) (r2 : UInt64) (hsize : b.size = size)
     (hknown : ∀ j v, lookup known j = some v → b.get! j = v) (hbud : (budget : Int) ≤ cu.toInt)
     (hin : AtomsHold pubIo (envOf prog b r2)
-      (runSpec (entryCtx loaded prog size known) final conds).atoms) :
+      (runSpec (entryCtx loaded prog size known) final conds).atoms)
+    (hreq : ReqsHold {} pubIo (runSpec (entryCtx loaded prog size known) final conds)) :
     ∃ out k, (∀ F, runFuel prog sys (k + F) (scenarioVm loaded prog b cu r2) = .halt .ok out) ∧
       out.regs[0]!.toBitVec =
         ((runSpec (entryCtx loaded prog size known) final conds).outputs pubIo).getD 0 0#64 ∧
@@ -157,7 +160,7 @@ theorem lowerPath_run {loaded : LoadedElf} {prog : VerifiedProgram} {sys : Sysca
             0#64).extractLsb' (8 * i) 8) ∧
       (∀ j, j < size → (∀ p ∈ writes final, ¬ (p.1 ≤ j ∧ j < p.1 + p.2.bytes.toNat)) →
         out.mem.input.data.get! j = b.get! j) := by
-  obtain ⟨hconds, houts⟩ := pathCircuit_sound hc hsat (envOf prog b r2) rfl hin
+  obtain ⟨hconds, houts⟩ := pathCircuit_sound hc hsat (envOf prog b r2) rfl hin hreq
   obtain ⟨out, k, hrun, hr0, hcu, hsz, hbytes⟩ :=
     path_run slots hsys ran cu r2 hsize hknown hbud hconds
   refine ⟨out, k, hrun, ?_, hcu, hsz, ?_, ?_⟩

@@ -574,7 +574,8 @@ set_option maxHeartbeats 1000000 in
 
     Who discharges the hypotheses: `rc`, `certifyRuntime`; `slots`, the program certificate;
     `ran`, `hc`, `hL`, computations (the executor, the lowering and the lane form); `hs`, `hp`,
-    what the proof system's verifier establishes of the lane; `hin`, `hknown`, `hcode`, the
+    what the proof system's verifier establishes of the lane; `hreq`, the hash coprocessor's and
+    curve sidecar's proofs over the published requests (`ReqsHold`); `hin`, `hknown`, `hcode`, the
     receiver's, of the public words and the space; `ok`, `lay`, `hsh`, `hspace`, `hok`,
     `hregs`, `hstack`, `hheap`, computations on the instruction and its serialized regions;
     `hsv`, the receiver's, of the path's sysvar words against the bank's sysvar cache; `hco`,
@@ -608,6 +609,7 @@ theorem bpfExecute_fail_of_liftLane (invoke : Svm.Invoker) (env : Svm.ExecEnv) {
     (hco : env.sysvars.Coherent) (hgs : env.features.active .get_sysvar_syscall_enabled = true)
     (htop : t.stackHeight = 1)
     (hin : AtomsHold pub (spaceEnv rc.prog space vars) (exitSpec rc.prog.version final conds).atoms)
+    (hreq : ReqsHold svmCrypto pub (exitSpec rc.prog.version final conds))
     (hcode : ((exitSpec rc.prog.version final conds).outputs pub).getD 0 0#64 ≠ 0#64)
     (cu : Nat) (hcu : cu < 2 ^ 63) (heapMax : env.heapSize ≤ Svm.heapMax)
     (hbud : Svm.heapCost env.heapSize + budget ≤ cu) :
@@ -621,7 +623,7 @@ theorem bpfExecute_fail_of_liftLane (invoke : Svm.Invoker) (env : Svm.ExecEnv) {
       ((cu - Svm.heapCost env.heapSize : Nat) : Int) := by
     rw [Int64.toInt_ofInt, Int.bmod_eq_of_le (by simp [Int64.size]) (by simp [Int64.size]; omega)]
   obtain ⟨w', hw'⟩ := laneForm_sound hL hs hp
-  obtain ⟨hconds, houts⟩ := pathCircuit_sound hc hw' (spaceEnv rc.prog space vars) rfl hin
+  obtain ⟨hconds, houts⟩ := pathCircuit_sound hc hw' (spaceEnv rc.prog space vars) rfl hin hreq
   obtain ⟨out, k, hk, rel⟩ := lift_path_rel slots env.features env.sysvars ran
     (Int64.ofInt ((cu - Svm.heapCost env.heapSize : Nat) : Int)) hok hknown hsv
     (by rw [hc0]; omega) (pruneConds_holds hconds)
@@ -661,7 +663,8 @@ set_option maxHeartbeats 1000000 in
     Who discharges the hypotheses: `rc`, `certifyRuntime`; `slots`, the program certificate;
     `ran`, `hc`, `hL`, computations of the template (the executor, the lowering, the lane form);
     `htpl`, `hok`, `hknownS`, `hregs`, `hstack`, computations on the template's shape (`decide`
-    on the template); `hs`, `hp`, what the proof system's verifier establishes of the lane; `hin`,
+    on the template); `hs`, `hp`, what the proof system's verifier establishes of the lane; `hreq`,
+    as in `bpfExecute_fail_of_liftLane`; `hin`,
     `hcode`, the receiver's, of the public words and the transaction's accounts; `fm`, the bank's
     feature set; `count`, `prog`, `res`, transaction loading; `hS`, `hW`, the instruction's shape
     and its accounts' owners against the template's; `hco`, `hgs`, `htop` as in
@@ -693,6 +696,7 @@ theorem bpfExecute_fail_of_mappedLane (invoke : Svm.Invoker) (env : Svm.ExecEnv)
       (spaceEnv rc.prog (legacyBuf (.ofFeatures env.features) t instr pk) vars) (tableOf env.sysvars))
     (hin : AtomsHold pub (spaceEnv rc.prog (legacyBuf (.ofFeatures env.features) t instr pk) vars)
       (exitSpec rc.prog.version final conds).atoms)
+    (hreq : ReqsHold svmCrypto pub (exitSpec rc.prog.version final conds))
     (hcode : ((exitSpec rc.prog.version final conds).outputs pub).getD 0 0#64 ≠ 0#64)
     (cu : Nat) (hcu : cu < 2 ^ 63) (heapMax : env.heapSize ≤ Svm.heapMax)
     (hbud : Svm.heapCost env.heapSize + budget ≤ cu) :
@@ -726,6 +730,6 @@ theorem bpfExecute_fail_of_mappedLane (invoke : Svm.Invoker) (env : Svm.ExecEnv)
     rw [hknownS, ← hS] at h
     exact legacyBuf_known _ t instr pk count prog res j v h
   exact bpfExecute_fail_of_liftLane invoke env rc slots ran hc hL hs hp ok (mo.laid (by omega)) hsh
-    mo.space hok' hregs' hstack hheap hknown hsv hco hgs htop hin hcode cu hcu heapMax hbud
+    mo.space hok' hregs' hstack hheap hknown hsv hco hgs htop hin hreq hcode cu hcu heapMax hbud
 
 end SolanaLift.Path

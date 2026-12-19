@@ -70,7 +70,8 @@ slot (`slots`), whose executor run succeeds (`ran`), and whose path circuit the 
 (`hc`): every witness `w` and public words `pubIo` satisfying the circuit (`hsat`, the proof
 system's verifier), on an input `b` of the shape's size holding the shape bytes (`hsize`,
 `hknown`), with units covering the budget (`hbud`) and first public words the path's atoms on
-`b` and `r2` (`hin`) — these four the receiver checks of its input — give a successful run of
+`b` and `r2` (`hin`) — these four the receiver checks of its input — and the published requests
+meeting the hash and curve decision (`hreq`, `ReqsHold`: the coprocessors' proofs) give a successful run of
 the reference machine from `scenarioVm c.image c.prog b cu r2` under trjitt's built-in syscall
 handler, with register 0 and the written regions read from the public words and every other
 input byte `b`'s. `slots`, `ran` and `hc` are computations; `solana-lift-path` evaluates them. -/
@@ -82,7 +83,8 @@ theorem checkedPath_run {elf : ByteArray} (c : CheckedCertificate elf)
     {b : ByteArray} (cu : Int64) (r2 : UInt64) (hsize : b.size = checkedSize)
     (hknown : ∀ j v, lookup checkedKnown j = some v → b.get! j = v)
     (hbud : (checkedBudget : Int) ≤ cu.toInt)
-    (hin : AtomsHold pubIo (envOf c.prog b r2) (runSpec (checkedCtx c) final conds).atoms) :
+    (hin : AtomsHold pubIo (envOf c.prog b r2) (runSpec (checkedCtx c) final conds).atoms)
+    (hreq : ReqsHold {} pubIo (runSpec (checkedCtx c) final conds)) :
     ∃ out k, (∀ F, runFuel c.prog (SvmSyscalls.solanaBuiltinSyscallHandler (.ofProgram c.prog)) (k + F)
         (scenarioVm c.image c.prog b cu r2) = .halt .ok out) ∧
       out.regs[0]!.toBitVec = ((runSpec (checkedCtx c) final conds).outputs pubIo).getD 0 0#64 ∧
@@ -97,6 +99,6 @@ theorem checkedPath_run {elf : ByteArray} (c : CheckedCertificate elf)
         out.mem.input.data.get! j = b.get! j) :=
   lowerPath_run (size := checkedSize) (known := checkedKnown) (budget := checkedBudget)
     (fuel := checkedFuel) (hints := checkedHints) slots (sys_ok_builtin (.ofProgram c.prog) rfl) ran hc hsat cu r2 hsize
-    hknown hbud hin
+    hknown hbud hin hreq
 
 end SolanaLift.Path
