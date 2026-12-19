@@ -920,12 +920,32 @@ pub(crate) fn to_u32(n: usize, what: &str) -> Result<u32, Error> {
 mod tests {
     use super::*;
 
+    /// Each module's storage buffers are bindings `0..n` of descriptor set 0 with `n` the count its
+    /// `KERNELS` row declares (a pipeline's set layout is built from that count), and no kernel
+    /// asks for more bindings than the runtime builds layouts for.
     #[test]
     fn embedded_spirv_modules_are_well_formed() {
-        for (bytes, bindings, _, _, _) in KERNELS {
+        const OP_DECORATE: u32 = 71;
+        const DECORATION_BINDING: u32 = 33;
+        const DECORATION_DESCRIPTOR_SET: u32 = 34;
+        for (kernel, (bytes, bindings, _, _, _)) in KERNELS.iter().enumerate() {
             let w = spirv_words(bytes);
-            assert!(w.len() > 100);
-            assert!((1..=6).contains(&bindings));
+            let mut found = Vec::new();
+            let mut i = 5;
+            while i < w.len() {
+                let (count, op) = ((w[i] >> 16) as usize, w[i] & 0xffff);
+                assert!(count > 0 && i + count <= w.len(), "kernel {kernel}: the instruction at word {i} leaves the module");
+                if op == OP_DECORATE && count == 4 && w[i + 2] == DECORATION_BINDING {
+                    found.push(w[i + 3] as usize);
+                }
+                if op == OP_DECORATE && count == 4 && w[i + 2] == DECORATION_DESCRIPTOR_SET {
+                    assert_eq!(w[i + 3], 0, "kernel {kernel}: a buffer outside descriptor set 0");
+                }
+                i += count;
+            }
+            found.sort_unstable();
+            assert_eq!(found, (0..*bindings).collect::<Vec<_>>(), "kernel {kernel}: its KERNELS row declares {bindings} bindings");
+            assert!((1..=ffi::MAX_BINDINGS).contains(bindings), "kernel {kernel}: {bindings} bindings");
         }
     }
 

@@ -134,7 +134,7 @@ const VK_ACCESS_HOST_READ_BIT: u32 = 8192;
 
 const FEATURE_SHADER_INT64_INDEX: usize = 40;
 const MAX_SETS: u32 = 1024;
-const MAX_BINDINGS: usize = 8;
+pub(crate) const MAX_BINDINGS: usize = 8;
 pub(crate) const PUSH_BYTES: usize = 32;
 
 type VkInstance = *mut c_void;
