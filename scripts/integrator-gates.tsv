@@ -373,3 +373,4 @@ sf-vfp	dsig-sidecar	test:measure	op-count	measure_ed25519_batch	heavy	ED25519_SL
 sf-vfp	dsig-sidecar	test:measure	op-count	measure_ed25519_batch	heavy	ED25519_N=8 ED25519_PROFILE=everyday80	--ignored --nocapture --test-threads=1
 floor	dsig-slab	lib	-	witness_proof::	light	-	-
 memtable	dsig-twist	lib	-	shared_tests:: tests::committed tests::fast_prover tests::regression	light	-	-
+sf-vfp	dsig-sidecar	test:measure	op-count	measure_alpenglow_certificate	heavy	ALPENGLOW_N=644	--ignored --nocapture --test-threads=1

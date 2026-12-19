@@ -180,8 +180,16 @@ fn print_split<S: dsig_sidecar::Scalar>(
     split: &[(dsig_sidecar::op_count::Purpose, dsig_sidecar::op_count::Counts)],
     proof: &dsig_sidecar::sidecar::SidecarProof<S>,
 ) {
-    if split.iter().all(|(_, c)| c.muls == 0 && c.perms == 0) {
+    if !print_counts(label, n, split) {
         return;
+    }
+    print_elements(label, n, proof);
+}
+
+/// The per-purpose lines of [`print_split`]; false when nothing was counted (no `op-count`).
+fn print_counts(label: &str, n: usize, split: &[(dsig_sidecar::op_count::Purpose, dsig_sidecar::op_count::Counts)]) -> bool {
+    if split.iter().all(|(_, c)| c.muls == 0 && c.perms == 0) {
+        return false;
     }
     let (mut pm, mut qm, mut perms, mut ch) = (0u64, 0u64, 0u64, 0u64);
     for (p, c) in split {
@@ -198,6 +206,11 @@ fn print_split<S: dsig_sidecar::Scalar>(
         ch += c.challenges;
     }
     println!("split {label} n={n} | total | mul {} (pub {pm}, prf {qm}) | perm {perms} | challenges {ch}", pm + qm);
+    true
+}
+
+/// The field elements a proof's verifier reads, by part, and the `VerifierArith` shape.
+fn print_elements<S: dsig_sidecar::Scalar>(label: &str, n: usize, proof: &dsig_sidecar::sidecar::SidecarProof<S>) {
     let phase = |ph: &dsig_sidecar::quad_gkr::PhaseSumcheckProof<S>| 2 * ph.deg2_rounds.len() + ph.last_cubic.is_some() as usize;
     let gkr: usize = proof.gkr.layers.iter().map(|l| 4 + phase(&l.phase1) + phase(&l.phase2)).sum();
     let bf = &proof.basefold;
@@ -413,8 +426,10 @@ fn timed<B: dsig_sidecar::PrimeField, S: dsig_sidecar::Scalar<Base = B>>(
     let (pubs, proof) = sc.prove_chained::<S>(copies, fin, &mut rng).unwrap();
     let prove = t1.elapsed().as_secs_f64() * 1e3;
     let t2 = Instant::now();
+    let _ = dsig_sidecar::op_count::take_split();
     sc.verify_chained(&pubs, fin, &proof).unwrap();
     let verify = t2.elapsed().as_secs_f64() * 1e3;
+    print_counts(label, copies.len(), &dsig_sidecar::op_count::take_split());
     let bytes = proof.byte_len(sc);
     print_timed(label, sc, copies.len(), prove, verify, bytes);
     (prove, verify, bytes)
@@ -447,8 +462,10 @@ fn timed_epoch<S: dsig_sidecar::Scalar<Base = dsig_sidecar::fields::FpBls381>>(
     let (pubs, proof, table) = sc.prove_committing_table::<S>(copies, &[], &mut rng).unwrap();
     let prove = t1.elapsed().as_secs_f64() * 1e3;
     let t2 = Instant::now();
+    let _ = dsig_sidecar::op_count::take_split();
     let tc = sc.verify_committing_table(&pubs, &[], &proof).unwrap();
     let verify = t2.elapsed().as_secs_f64() * 1e3;
+    print_counts("bls epoch", copies.len(), &dsig_sidecar::op_count::take_split());
     assert_eq!(tc, table.commitment);
     let bytes = proof.byte_len(sc);
     print_timed("epoch", sc, copies.len(), prove, verify, bytes);
@@ -470,8 +487,10 @@ fn timed_cert<S: dsig_sidecar::Scalar<Base = dsig_sidecar::fields::FpBls381>>(
     let (pubs, proof) = sc.prove_on_table::<S>(copies, &fin, table, &mut rng).unwrap();
     let prove = t1.elapsed().as_secs_f64() * 1e3;
     let t2 = Instant::now();
+    let _ = dsig_sidecar::op_count::take_split();
     sc.verify_on_table(&pubs, &fin, &table.commitment, &proof).unwrap();
     let verify = t2.elapsed().as_secs_f64() * 1e3;
+    print_counts("bls cert", n, &dsig_sidecar::op_count::take_split());
     let bytes = proof.byte_len(sc);
     print_timed("cert", sc, n, prove, verify, bytes);
     (prove, verify, bytes)
