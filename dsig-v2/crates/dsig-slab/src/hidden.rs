@@ -788,11 +788,11 @@ impl ApprovedHidingPayload for crate::wiring::WiringProof {
     }
 }
 
-impl payload_seal::Sealed for crate::intmul::IntMulProof {}
+impl<E: crate::intmul::MulField> payload_seal::Sealed for crate::intmul::IntMulProof<E> {}
 /// Every field element of an [`crate::intmul::IntMulProof`] is padded except its `columns`, which
 /// the coprocessor sends with [`Tx::send_public`]: each is a value plus a field element of the
 /// coprocessor's mask segment, committed with the table and used nowhere else in the clear.
-impl ApprovedHidingPayload for crate::intmul::IntMulProof {
+impl<E: crate::intmul::MulField> ApprovedHidingPayload for crate::intmul::IntMulProof<E> {
     fn payload_field_count(&self) -> Option<usize> {
         self.padded_fields()
     }
