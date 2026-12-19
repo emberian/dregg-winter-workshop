@@ -568,6 +568,8 @@ pub struct ReceiveMs {
     pub bank: f64,
     /// The signature batches' layouts, built for the receipt's count.
     pub setup: f64,
+    /// User-mode instructions of each part, in the order above (Linux; 0 elsewhere).
+    pub instructions: [u64; 7],
 }
 
 impl ReceiveMs {
@@ -597,32 +599,29 @@ impl Receiver {
     /// the next receiver's parent, the receive's time by part and the receipt's bytes by part.
     pub fn receive_bytes(&self, receipt: &[u8]) -> Result<(Statement, ReceiveMs, Bytes), String> {
         let mut ms = ReceiveMs::default();
-        let t = Instant::now();
+        let mut lap = Lap::start();
         let parts = ReceiptParts::read(receipt)?;
         let bytes = parts.bytes(receipt.len())?;
-        let ts = Instant::now();
+        let read = lap.next();
         let batches = batch_layouts(parts.signatures)?;
-        ms.setup = ts.elapsed().as_secs_f64() * 1e3;
+        (ms.setup, ms.instructions[6]) = lap.next();
         let r = SlotReceipt::from_parts(&parts, &self.epoch, &self.cert, &batches)?;
-        ms.decode = t.elapsed().as_secs_f64() * 1e3 - ms.setup;
+        let decode = lap.next();
+        (ms.decode, ms.instructions[0]) = (read.0 + decode.0, read.1 + decode.1);
 
-        let t = Instant::now();
         let st = lean_receive(&self.held, &r.shared)?;
-        ms.lean = t.elapsed().as_secs_f64() * 1e3;
+        (ms.lean, ms.instructions[1]) = lap.next();
         if st.items.len() != parts.signatures {
             return Err(format!("the receipt counts {} signatures, the block {}", parts.signatures, st.items.len()));
         }
 
-        let t = Instant::now();
         let table = self.epoch.verify(&st.keys, &r.proofs.epoch).map_err(|e| format!("epoch: {e:?}"))?;
-        ms.epoch = t.elapsed().as_secs_f64() * 1e3;
+        (ms.epoch, ms.instructions[2]) = lap.next();
 
-        let t = Instant::now();
         let public = BlsCertificatePublic { bits: st.bits.clone(), sig: st.sig, h: hash_to_g2(&st.payload) };
         self.cert.verify(&table, &public, &r.proofs.cert).map_err(|e| format!("certificate: {e:?}"))?;
-        ms.certificate = t.elapsed().as_secs_f64() * 1e3;
+        (ms.certificate, ms.instructions[3]) = lap.next();
 
-        let t = Instant::now();
         let mut start = 0;
         for (sc, proof) in batches.iter().zip(&r.proofs.sigs) {
             let k = sc.n;
@@ -633,13 +632,32 @@ impl Receiver {
             ed25519::verify_batch(sc, &items, proof).map_err(|e| format!("signatures: {e:?}"))?;
             start += k;
         }
-        ms.signatures = t.elapsed().as_secs_f64() * 1e3;
+        (ms.signatures, ms.instructions[4]) = lap.next();
 
-        let t = Instant::now();
         verify_slab_circuit_transparent(&self.bank, &st.pub_io, CONTEXT, BinTarget::Everyday80, Destination::Offchain, &r.proofs.bank)
             .map_err(|e| format!("bank: {e:?}"))?;
-        ms.bank = t.elapsed().as_secs_f64() * 1e3;
+        (ms.bank, ms.instructions[5]) = lap.next();
         Ok((st, ms, bytes))
+    }
+}
+
+/// Wall time and user-mode instructions retired (`dsig_field::traffic::instructions`: Linux; the
+/// calling thread and threads that have exited) since the last lap.
+#[cfg(feature = "lean-native")]
+struct Lap(Instant, u64);
+
+#[cfg(feature = "lean-native")]
+impl Lap {
+    fn start() -> Self {
+        Lap(Instant::now(), dsig_field::traffic::instructions())
+    }
+
+    /// Milliseconds and instructions since the last lap; the next lap starts now.
+    fn next(&mut self) -> (f64, u64) {
+        let now = Self::start();
+        let lap = ((now.0 - self.0).as_secs_f64() * 1e3, now.1.saturating_sub(self.1));
+        *self = now;
+        lap
     }
 }
 

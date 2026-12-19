@@ -316,19 +316,22 @@ fn main() {
     }
     println!("cargo:rustc-link-lib=static=panzk_native");
     if slot {
-        for lib in ["leancpp", "Lean", "Std"] {
+        // `crypto`: the toolchain's OpenSSL, which the runtime's `openssl.cpp` asks for once the
+        // `Lean` package is linked.
+        for lib in ["leancpp", "Lean", "Std", "crypto"] {
             println!("cargo:rustc-link-lib=static:-bundle={lib}");
         }
     }
     for lib in ["Init", "leanrt", "gmp", "uv", "cadical"] {
         println!("cargo:rustc-link-lib=static:-bundle={lib}");
     }
-    println!(
-        "cargo:rustc-link-lib={}",
-        if env::var("CARGO_CFG_TARGET_OS").unwrap() == "macos" {
-            "c++"
-        } else {
-            "stdc++"
+    // Lean's C++ libraries are built against libc++: the system's on macOS, the toolchain's own
+    // (`lib/libc++.a`, `libc++abi.a`) elsewhere, as Lean links its own executables.
+    if env::var("CARGO_CFG_TARGET_OS").unwrap() == "macos" {
+        println!("cargo:rustc-link-lib=c++");
+    } else {
+        for lib in ["c++", "c++abi"] {
+            println!("cargo:rustc-link-lib=static:-bundle={lib}");
         }
-    );
+    }
 }

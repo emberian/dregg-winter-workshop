@@ -103,22 +103,25 @@ fn receive(a: &Args) -> Result<(), String> {
                     hex(&st.last),
                     st.signatures
                 );
-                println!("  {:<40} {:>10} {:>10}", "part", "bytes", "ms");
-                for (part, bytes, m) in [
-                    ("frame (tag, counts, lengths)", b.frame, f64::NAN),
-                    ("decode (read and decode the proofs)", 0, ms.decode),
-                    ("certificate and BlockId opening", b.certificate_and_opening, f64::NAN),
-                    ("entries and transactions", b.entries, f64::NAN),
-                    ("Lean receive (shared fields)", 0, ms.lean),
-                    ("epoch key table proof", b.epoch, ms.epoch),
-                    ("certificate proofs (+ H)", b.certificate, ms.certificate),
-                    ("Ed25519 batches (+ k)", b.signatures, ms.signatures),
-                    ("bank step", b.bank, ms.bank),
-                    ("whole receipt", b.total(), ms.total()),
-                ] {
-                    println!("  {part:<40} {bytes:>10} {m:>10.1}");
+                println!("  {:<40} {:>10} {:>10} {:>16}", "part", "bytes", "ms", "instructions");
+                let i = ms.instructions;
+                let rows: [(&str, usize, f64, Option<u64>); 10] = [
+                    ("frame (tag, counts, lengths)", b.frame, f64::NAN, None),
+                    ("decode (read and decode the proofs)", 0, ms.decode, Some(i[0])),
+                    ("certificate and BlockId opening", b.certificate_and_opening, f64::NAN, None),
+                    ("entries and transactions", b.entries, f64::NAN, None),
+                    ("Lean receive (shared fields)", 0, ms.lean, Some(i[1])),
+                    ("epoch key table proof", b.epoch, ms.epoch, Some(i[2])),
+                    ("certificate proofs (+ H)", b.certificate, ms.certificate, Some(i[3])),
+                    ("Ed25519 batches (+ k)", b.signatures, ms.signatures, Some(i[4])),
+                    ("bank step", b.bank, ms.bank, Some(i[5])),
+                    ("whole receipt", b.total(), ms.total(), Some(i[..6].iter().sum())),
+                ];
+                for (part, bytes, m, n) in rows {
+                    let n = n.map_or(String::new(), |n| n.to_string());
+                    println!("  {part:<40} {bytes:>10} {m:>10.1} {n:>16}");
                 }
-                println!("  signature batch layouts (not in the total): {:.1} ms", ms.setup);
+                println!("  signature batch layouts (not in the total): {:.1} ms, {} instructions", ms.setup, ms.instructions[6]);
             }
         }
     }
