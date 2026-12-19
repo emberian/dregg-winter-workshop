@@ -53,16 +53,28 @@ impl<S, F: Fn(usize, &mut S) + Sync> Kernel<S> for Step<F> {
     }
 }
 
-/// Run `chain` on the tiles `0..tiles`: each worker makes one `scratch()` and runs every kernel in
-/// order on each tile of its contiguous range (at least `min_tiles` tiles per worker).
+/// Run `chain` on the tiles `0..tiles`: each worker (one per `min_tiles` tiles at most) makes one
+/// `scratch()` and runs every kernel in order on each tile it takes. Workers take contiguous runs
+/// of tiles, about a quarter of an even share each, from one counter, so a worker on a slower core
+/// (an efficiency core, or one shared with another process) takes fewer runs instead of holding up
+/// the pass. A tile's output depends only on the tile, so the result does not depend on who ran it.
 #[track_caller]
 pub fn run<S>(tiles: usize, min_tiles: usize, scratch: impl Fn() -> S + Sync, chain: &[&dyn Kernel<S>]) {
     let workers = par::threads().min(tiles.div_ceil(min_tiles.max(1))).max(1);
-    par::for_each_worker(workers, |w| {
-        let mut s = scratch();
-        for tile in w * tiles / workers..(w + 1) * tiles / workers {
-            for k in chain {
-                k.run(tile, &mut s);
+    let run_len = tiles.div_ceil(4 * workers).max(1);
+    let next = core::sync::atomic::AtomicUsize::new(0);
+    par::for_each_worker(workers, |_| {
+        let mut s = None;
+        loop {
+            let first = next.fetch_add(run_len, core::sync::atomic::Ordering::Relaxed);
+            if first >= tiles {
+                break;
+            }
+            let s = s.get_or_insert_with(&scratch);
+            for tile in first..(first + run_len).min(tiles) {
+                for k in chain {
+                    k.run(tile, s);
+                }
             }
         }
     });

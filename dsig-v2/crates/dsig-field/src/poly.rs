@@ -14,8 +14,36 @@ use crate::field::Field;
 use crate::fp::Fp;
 use crate::par;
 
+/// Variables of the table of the low coordinates that [`eq_table`] multiplies by each entry of
+/// the high coordinates' table: `2^EQ_LOW` entries, in a core's L2 for a 40-byte field.
+const EQ_LOW: usize = 12;
+
 /// `eq(point, x)` for every `x` in `{0,1}^k`, little-endian.
+///
+/// Up to [`EQ_LOW`] coordinates the table doubles in place, one layer per coordinate. Past that,
+/// `eq(point, x) = eq(point_lo, x_lo) eq(point_hi, x_hi)` for the low `EQ_LOW` coordinates and
+/// the rest: the two small tables, then one parallel pass that writes each entry once as their
+/// product, where the doubling went over the whole table once per coordinate. The entries are
+/// the same field elements: each is the product of one factor per coordinate (`r_i` or
+/// `1 - r_i`), and the fields here store elements canonically, so they are the same bits.
 pub fn eq_table<F: Field>(point: &[F]) -> Vec<F> {
+    if point.len() <= EQ_LOW {
+        return eq_table_doubling(point);
+    }
+    let lo = eq_table_doubling(&point[..EQ_LOW]);
+    let hi = eq_table(&point[EQ_LOW..]);
+    crate::traffic::pass::<F>(1 << point.len(), 0, 1);
+    let block = lo.len();
+    par::fill_vec_aligned(1 << point.len(), F::ZERO, block, 1, |off, part| {
+        for (b, out) in part.chunks_exact_mut(block).enumerate() {
+            F::scale_into(hi[off / block + b], &lo, out);
+        }
+    })
+}
+
+/// [`eq_table`] by doubling: the table of the first `i` coordinates splits into its products by
+/// `1 - r_i` and by `r_i`.
+fn eq_table_doubling<F: Field>(point: &[F]) -> Vec<F> {
     const CHUNK: usize = 1 << 12;
     // Every layer reads and writes the part it doubles: about twice the table, each way.
     crate::traffic::pass::<F>(2 << point.len(), 1, 1);
@@ -235,6 +263,21 @@ mod tests {
         let fp_pt: Vec<Fp> = (0..4).map(|_| rng.fp()).collect();
         let fp_eq = eq_table(&fp_pt);
         assert_eq!(mle_eval(&base, &fp_pt), base.iter().zip(&fp_eq).map(|(a, b)| *a * *b).sum());
+    }
+
+    /// Past `EQ_LOW` coordinates the table is the product of two small tables: the same entries
+    /// as doubling over every coordinate, a zero coordinate included.
+    #[test]
+    fn split_eq_table_is_the_doubled_table() {
+        let mut rng = SplitMix64::new(7);
+        for k in [EQ_LOW + 1, EQ_LOW + 4] {
+            let mut point: Vec<Ext5> = (0..k).map(|_| rng.ext5()).collect();
+            point[1] = Ext5::ZERO;
+            point[k - 2] = Ext5::ZERO;
+            assert_eq!(eq_table(&point), eq_table_doubling(&point), "Ext5, {k} coordinates");
+            let fp_pt: Vec<Fp> = (0..k).map(|_| rng.fp()).collect();
+            assert_eq!(eq_table(&fp_pt), eq_table_doubling(&fp_pt), "Fp, {k} coordinates");
+        }
     }
 
     #[test]
