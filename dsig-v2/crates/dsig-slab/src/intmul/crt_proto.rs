@@ -2,6 +2,12 @@
 //! against [`IntMulCo`] on the same core. Not a protocol of the crate: the test times the
 //! prover's work of each half at its fields and checks nothing but the kernels' algebra.
 //!
+//! Decided 2026-12-19 (persvati bench core, one thread, `2^16` rows, us a row inside this one
+//! harness): `(V, E) = (192, 192)` 19.8, the mod `2^64 - 1` half `(64, 192)` 13.5, the torus half
+//! in the tower `(128, 384)` 35.8, `(64, 128)` 13.0, `(128, 128)` 17.8. The CRT variant costs 2.5
+//! times the single check at `GF(2^192)` in the tower and 1.56 times with a `GF(2^128)` challenge
+//! field: not built. Kept as the record of that measurement.
+//!
 //! A `64 x 64 -> 128` product is determined by `a b mod (2^64 - 1)` and `a b mod (2^64 + 1)` plus
 //! the parity of the low bit (Lean `Dsig.Spine.IntMulCrt.crt_roots_exact`). Each congruence is
 //! one run of [`IntMulCo`]'s reduction in its own group: `GF(2^64)^*` for the first, the norm-one

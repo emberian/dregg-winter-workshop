@@ -2903,6 +2903,11 @@ mod bitz_proto;
 #[cfg(test)]
 mod crt_proto;
 
+/// The forest reduction that binds a tree's slot variables before the columns, for the
+/// multiplier's BitZ front: measured by `bitz_proto`, not yet called by the prover.
+#[allow(dead_code)]
+mod forest;
+
 #[cfg(test)]
 mod tests {
     use super::*;
