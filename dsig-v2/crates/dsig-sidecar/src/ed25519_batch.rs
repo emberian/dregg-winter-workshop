@@ -16,6 +16,12 @@
 //!   zLimb(z_i, a) Σ_t 2^t kbit_{i, 64 b + t}`, so the committed `C` are the sums of `z_i k_i` limb
 //!   products (Lean `tie_side`).
 //!
+//! The key proof can instead read the **epoch key table** (`Dsig.Sidecar.Ed25519KeyTab`, a
+//! prototype whose soundness is not yet proved; [`Batch::new_tab`]): a table proof, once an epoch
+//! a key ([`TableProver`]), decodes `A_enc` (public bits) and stores `A_m = [2^{lam m}] A`; the
+//! slot's key copy ([`KeyTabLayout`], one key a copy) pins its rows to those values (a linear
+//! claim drawn after both commitments) and runs one doubling a bit over `lam`-bit scalar parts.
+//!
 //! Each copy's input vector is computed by the Lean run orders (`Dsig.Sidecar.Ed25519BatchRun`,
 //! `circuits/ed25519_{sig128,sig80,key}.qrun`) from slots set here (`R' = [8⁻¹] R`, the chain's
 //! points, the key copy's limb sums, quotient and carries) and checked against the loaded circuit
@@ -384,6 +390,8 @@ pub struct Public {
     pub key_of: Vec<usize>,
     pub z: Vec<u128>,
     pub seed: [u8; 64],
+    /// The epoch key table's rows for `keys` ([`KeyTable`]), when the key proof reads it.
+    pub table: Option<KeyTable>,
 }
 
 impl Public {
@@ -421,7 +429,7 @@ impl Public {
                 if lam == 128 { v } else { v & ((1u128 << lam) - 1) }
             })
             .collect();
-        Self { layout, lam, items, keys, key_of, z, seed }
+        Self { layout, lam, items, keys, key_of, z, seed, table: None }
     }
 
     /// The signature proof's public bits: per copy each row's `z`, `lam` bits, least significant
@@ -485,6 +493,48 @@ fn limb_sums(public: &Public) -> (Vec<[u64; 3]>, Vec<[u64; 8]>) {
         mul_acc(&mut full[j], &zl, &k);
     }
     (c, full)
+}
+
+/// `2^e` in the field.
+fn pow2(e: u32) -> F {
+    let mut l = [0u64; 4];
+    l[(e / 64) as usize] = 1 << (e % 64);
+    fe_from_limbs(&l)
+}
+
+/// The six limb columns' carries `kap_m = (pos_m - Σ q_t ℓ_u - r_m) / 2^64` (`m < 5`) of
+/// `Σ_ab 2^{64 (a + b)} C_ab = q ℓ + r`, each offset by `2^off` and checked below `2^(off + 1)`:
+/// `off = 80` in `Ed25519Key`'s columns, `78` in `Ed25519KeyTab`'s.
+fn carries(cf: &[F], q: &[u64], r: &[u64; 4], off: u32) -> Result<[[u8; 32]; 5], SidecarError> {
+    let two64_inv = pow2(64).inverse();
+    let ell: Vec<F> = ELL.iter().map(|&x| F::from_u64(x)).collect();
+    let qf: Vec<F> = q[..3].iter().map(|&x| F::from_u64(x)).collect();
+    let rf: Vec<F> = r.iter().map(|&x| F::from_u64(x)).collect();
+    let konst = pow2(64 + off) - pow2(off);
+    let nb = off as usize + 1;
+    let mut kap = [F::ZERO; 5];
+    let mut kap_bytes = [[0u8; 32]; 5];
+    for m in 0..5 {
+        let mut pos = konst + if m == 0 { pow2(off) } else { kap[m - 1] };
+        for a in 0..2 {
+            if m >= a && m - a < 4 {
+                pos += cf[4 * a + (m - a)];
+            }
+        }
+        let mut neg = if m < 4 { rf[m] } else { F::ZERO };
+        for t in 0..3 {
+            if m >= t && m - t < 4 {
+                neg += qf[t] * ell[m - t];
+            }
+        }
+        kap[m] = (pos - neg) * two64_inv;
+        kap_bytes[m] = fe_bytes(kap[m]);
+        let b = &kap_bytes[m];
+        if b[nb / 8 + 1..].iter().any(|&x| x != 0) || u32::from(b[nb / 8]) >> (nb % 8) != 0 {
+            return Err(SidecarError::Witness("a limb carry out of range"));
+        }
+    }
+    Ok(kap_bytes)
 }
 
 /// Rows and chained copies: what both proofs' witnesses are made of.
@@ -583,12 +633,6 @@ pub fn key_witness(
     let rows_k = nk + nk % 2;
     let mut c = vec![F::ZERO; 8 * rows_k];
     let mut extra_slots: Vec<Vec<(usize, F)>> = vec![Vec::new(); rows_k];
-    let two64 = {
-        let t = F::from_u64(1 << 32);
-        t * t
-    };
-    let two64_inv = two64.inverse();
-    let ell: Vec<F> = ELL.iter().map(|&x| F::from_u64(x)).collect();
     let mut krows = Vec::with_capacity(rows_k);
     for j in 0..rows_k {
         let (cj, total): ([[u64; 3]; 8], [u64; 8]) = if j < nk {
@@ -600,31 +644,7 @@ pub fn key_witness(
         assert!(q[3..].iter().all(|&x| x == 0) && q[2] < 1 << 18, "q below 2^146");
         let cf: Vec<F> = cj.iter().map(|l| fe_from_limbs(l)).collect();
         c[8 * j..8 * j + 8].copy_from_slice(&cf);
-        // Carries `kap_m = (pos_m - Σ q_t ℓ_u - r_m) / 2^64` with the offsets of `Ed25519Key.pos`.
-        let qf: Vec<F> = q[..3].iter().map(|&x| F::from_u64(x)).collect();
-        let rf: Vec<F> = r.iter().map(|&x| F::from_u64(x)).collect();
-        let off = fe_from_limbs(&[0, 0, 1 << 16]) - fe_from_limbs(&[0, 1 << 16]);
-        let mut kap = [F::ZERO; 5];
-        let mut kap_bytes = [[0u8; 32]; 5];
-        for m in 0..5 {
-            let mut pos = off + if m == 0 { fe_from_limbs(&[0, 1 << 16]) } else { kap[m - 1] };
-            for a in 0..2 {
-                if m >= a && m - a < 4 {
-                    pos += cf[4 * a + (m - a)];
-                }
-            }
-            let mut neg = if m < 4 { rf[m] } else { F::ZERO };
-            for t in 0..3 {
-                if m >= t && m - t < 4 {
-                    neg += qf[t] * ell[m - t];
-                }
-            }
-            kap[m] = (pos - neg) * two64_inv;
-            kap_bytes[m] = fe_bytes(kap[m]);
-            if kap_bytes[m][11..].iter().any(|&x| x != 0) || kap_bytes[m][10] > 1 {
-                return Err(SidecarError::Witness("a carry above 2^81"));
-            }
-        }
+        let kap_bytes = carries(&cf, &q, &r, 80)?;
         // The `k` region: the 146 bits of `q`, then the 81 bits of carry 0.
         let mut kreg = [0u8; 32];
         let qb = bytes_of_limbs(&q[..3]);
@@ -682,6 +702,287 @@ pub fn witness(
 }
 
 // ---------------------------------------------------------------------------------------------
+// The epoch key table (`Dsig.Sidecar.Ed25519KeyTab`; prototype, its soundness not yet proved)
+// ---------------------------------------------------------------------------------------------
+
+/// The per-slot key copy that reads the key table (`Ed25519KeyTab.copy lam (128 / lam)`): one key a
+/// copy, rows `A_m = [2^{lam m}] A` (`m < 256 / lam`) whose `x, y` the verifier pins to the table's
+/// values, the key's 256-bit scalar `r` as the rows' `lam`-bit parts, one doubling a bit, and the
+/// limb check (`C`, 144 bits of `q`, five 79-bit carries offset by `2^78`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeyTabLayout {
+    pub lam: usize,
+}
+
+impl KeyTabLayout {
+    pub fn new(lam: usize) -> Self {
+        assert!(lam == 64 || lam == 32, "rows of 64 or 32 bits");
+        Self { lam }
+    }
+    pub fn rows(&self) -> usize {
+        256 / self.lam
+    }
+    fn fb(&self) -> usize {
+        1 + 256
+    }
+    fn xr(&self, r: usize) -> usize {
+        self.fb() + 3 * r
+    }
+    fn cb(&self) -> usize {
+        let ab = self.fb() + 3 * self.rows() + 2 * self.rows();
+        ab + 3 * self.lam + 4
+    }
+    fn kb(&self) -> usize {
+        self.cb() + 4
+    }
+    pub fn in_size(&self) -> usize {
+        self.kb() + 547
+    }
+    pub fn chain(&self, init: [F; 2]) -> ChainPin<F> {
+        let c = self.cb();
+        ChainPin { ins: vec![c, c + 1], outs: vec![c + 2, c + 3], init: init.to_vec() }
+    }
+    /// The pinned slots of a copy, in the order of [`KeyTable::coords`]' entries.
+    fn pins(&self) -> Vec<usize> {
+        (0..self.rows()).flat_map(|r| [self.xr(r), self.xr(r) + 1]).collect()
+    }
+}
+
+/// The epoch key table: per key `A_enc`, `A' = [8⁻¹] A`, and the affine `A_m = [2^{sp m}] A`,
+/// `m < 256 / sp` (the table copy `Ed25519KeyTab.table sp 4`).
+#[derive(Clone, Debug)]
+pub struct KeyTable {
+    pub sp: usize,
+    pub keys: Vec<[u8; 32]>,
+    pub pre: Vec<(F, F)>,
+    pub coords: Vec<Vec<(F, F)>>,
+}
+
+impl KeyTable {
+    /// The rows of `keys`, or why a key does not fit (it does not decode, or lies outside the
+    /// subgroup `ℓ` kills).
+    pub fn new(curve: &Curve, keys: &[[u8; 32]], sp: usize) -> Result<Self, SidecarError> {
+        let rs = Rows { curve, inv8: inv8() };
+        let (mut pre, mut coords) = (Vec::with_capacity(keys.len()), Vec::with_capacity(keys.len()));
+        for key in keys {
+            let row = rs.row(*key, [0; 32], [0; 4])?;
+            pre.push(row.pre);
+            let mut a = row.pt;
+            let mut cs = Vec::with_capacity(256 / sp);
+            for m in 0..256 / sp {
+                if m > 0 {
+                    for _ in 0..sp {
+                        a = curve.add(&a, &a);
+                    }
+                }
+                cs.push(curve.affine(&a));
+            }
+            coords.push(cs);
+        }
+        Ok(Self { sp, keys: keys.to_vec(), pre, coords })
+    }
+
+    /// The table's rows for `keys` (each a key of this table).
+    pub fn select(&self, keys: &[[u8; 32]]) -> Self {
+        let at = |k: &[u8; 32]| self.keys.iter().position(|x| x == k).expect("a key of the table");
+        Self {
+            sp: self.sp,
+            keys: keys.to_vec(),
+            pre: keys.iter().map(|k| self.pre[at(k)]).collect(),
+            coords: keys.iter().map(|k| self.coords[at(k)].clone()).collect(),
+        }
+    }
+}
+
+/// The table copy's slots (`Ed25519KeyTab.table sp 4`): `A_enc` bits `1 ..`, `x_A` at 511, `y_A` at
+/// 512, `A'` at 513, 514, the accumulators from 521, then the affine `A_m`.
+fn table_out(sp: usize) -> usize {
+    521 + 3 * (sp * (256 / sp - 1) / 4)
+}
+
+fn table_in_size(sp: usize) -> usize {
+    table_out(sp) + 2 * (256 / sp - 1)
+}
+
+/// The table proof's pinned slots of a copy, in the order of [`KeyTable::coords`]' entries.
+fn table_pins(sp: usize) -> Vec<usize> {
+    let mut out = vec![511, 512];
+    out.extend((1..256 / sp).flat_map(|m| [table_out(sp) + 2 * (m - 1), table_out(sp) + 2 * (m - 1) + 1]));
+    out
+}
+
+/// The table proof's copies, one a key, each checked against its circuit.
+pub fn table_witness(table: &KeyTable, (circ, order): (&QCircuit<F>, &RunOrder<F>)) -> Result<Vec<Vec<F>>, SidecarError> {
+    let sp = table.sp;
+    if circ.in_size != table_in_size(sp) {
+        return Err(SidecarError::Layout);
+    }
+    let pins = table_pins(sp);
+    let mut copies = Vec::with_capacity(table.keys.len());
+    for (j, key) in table.keys.iter().enumerate() {
+        let mut v = vec![F::ZERO; circ.in_size];
+        v[0] = F::ONE;
+        set_bits(&mut v, 1, key, 256);
+        v[513] = table.pre[j].0;
+        v[514] = table.pre[j].1;
+        for (m, &(x, y)) in table.coords[j].iter().enumerate().skip(1) {
+            v[pins[2 * m]] = x;
+            v[pins[2 * m + 1]] = y;
+        }
+        copies.push(run_copy(order, circ, &v)?);
+    }
+    Ok(copies)
+}
+
+/// The key proof's copies over the table (one key a copy) chained from `p`, the chain's end `Q`,
+/// and the limb sums `C_{j,ab}` (index `8 j + 4 a + b`).
+pub fn key_tab_witness(
+    curve: &Curve,
+    public: &Public,
+    p: Pt,
+    lay: KeyTabLayout,
+    (circ, order): (&QCircuit<F>, &RunOrder<F>),
+) -> Result<(Vec<Vec<F>>, Pt, Vec<F>), SidecarError> {
+    let table = public.table.as_ref().ok_or(SidecarError::Layout)?;
+    if circ.in_size != lay.in_size() || table.sp != lay.lam || table.keys != public.keys {
+        return Err(SidecarError::Layout);
+    }
+    let (c_int, full) = limb_sums(public);
+    let nk = public.keys.len();
+    let mut c = vec![F::ZERO; 8 * nk];
+    let mut acc = p;
+    let mut copies = Vec::with_capacity(nk);
+    for j in 0..nk {
+        let (q, r) = divmod_ell(&full[j]);
+        assert!(q[3..].iter().all(|&x| x == 0) && q[2] < 1 << 16, "q below 2^144");
+        let cf: Vec<F> = c_int[8 * j..8 * j + 8].iter().map(|l| fe_from_limbs(l)).collect();
+        c[8 * j..8 * j + 8].copy_from_slice(&cf);
+        let kap = carries(&cf, &q, &r, 78)?;
+        let mut v = vec![F::ZERO; circ.in_size];
+        v[0] = F::ONE;
+        set_bits(&mut v, 1, &bytes_of_limbs(&r), 256);
+        for (m, &(x, y)) in table.coords[j].iter().enumerate() {
+            v[lay.xr(m)] = x;
+            v[lay.xr(m) + 1] = y;
+        }
+        let kb = lay.kb();
+        v[kb..kb + 8].copy_from_slice(&cf);
+        set_bits(&mut v, kb + 8, &bytes_of_limbs(&q[..3]), 144);
+        for (m, kb_m) in kap.iter().enumerate() {
+            set_bits(&mut v, kb + 152 + 79 * m, kb_m, 79);
+        }
+        let (x0, y0) = table.coords[j][0];
+        let (xi, yi) = curve.affine(&acc);
+        acc = curve.add(&acc, &curve.mul(&curve.from_affine(x0, y0), &r));
+        let (xo, yo) = curve.affine(&acc);
+        let x = lay.cb();
+        v[x..x + 4].copy_from_slice(&[xi, yi, xo, yo]);
+        copies.push(run_copy(order, circ, &v)?);
+    }
+    Ok((copies, acc, c))
+}
+
+/// Both proofs' witnesses with the key proof over the table ([`key_tab_witness`]).
+pub fn witness_tab(
+    curve: &Curve,
+    public: &Public,
+    sig: (&QCircuit<F>, &RunOrder<F>),
+    lay: KeyTabLayout,
+    key: (&QCircuit<F>, &RunOrder<F>),
+) -> Result<Witness, SidecarError> {
+    let (sig_copies, p) = sig_witness(curve, public, sig)?;
+    let (key_copies, q, c) = key_tab_witness(curve, public, p, lay, key)?;
+    let (px, py) = curve.affine(&p);
+    let (qx, qy) = curve.affine(&q);
+    Ok(Witness { sig_copies, key_copies, p: [px, py], q: [qx, qy], c })
+}
+
+/// `Σ_i mu_i V[slot_i] = Σ_i mu_i val_i` for the pins `(copy, slot, val)`: the points (scaled by
+/// `lambda`) and the value.
+fn value_pins<S: fld::Scalar<Base = F>>(sc: &Sidecar<F>, pins: &[(usize, usize, F)], mu: &[S], lambda: S) -> Vec<(usize, S)> {
+    pins.iter().zip(mu).map(|(&(c, s, _), &m)| (sc.layout.slot(c, s), lambda * m)).collect()
+}
+
+fn pin_value<S: fld::Scalar<Base = F>>(pins: &[(usize, usize, F)], mu: &[S]) -> S {
+    let mut acc = S::wide_zero();
+    for (&(_, _, x), &m) in pins.iter().zip(mu) {
+        S::wide_add_prod_base(&mut acc, m, x);
+    }
+    S::wide_reduce(acc)
+}
+
+/// The key copies' pins: row `m` of key `j`'s copy holds the table's `A_m`.
+fn key_tab_pins(lay: KeyTabLayout, table: &KeyTable) -> Vec<(usize, usize, F)> {
+    let slots = lay.pins();
+    table.coords.iter().enumerate().flat_map(|(j, cs)| {
+        let slots = &slots;
+        cs.iter().enumerate().flat_map(move |(m, &(x, y))| [(j, slots[2 * m], x), (j, slots[2 * m + 1], y)])
+    })
+    .collect()
+}
+
+/// The table proof (one copy a key, `A_enc` public bits, every stored coordinate pinned).
+pub struct TableProver {
+    pub sc: Sidecar<F>,
+    pub sp: usize,
+}
+
+impl TableProver {
+    pub fn new<S: fld::Scalar<Base = F>>(
+        qcir: &[u8],
+        sp: usize,
+        keys: usize,
+        profile: CircleP256Profile,
+        rate: BatchRate,
+    ) -> Result<Self, SidecarError> {
+        let sc = Sidecar::new::<S>(qcir, keys, profile, rate)?;
+        if sc.circuit.in_size != table_in_size(sp) {
+            return Err(SidecarError::Layout);
+        }
+        Ok(Self { sc, sp })
+    }
+
+    fn pins(&self, table: &KeyTable) -> Vec<(usize, usize, F)> {
+        let slots = table_pins(self.sp);
+        table.coords.iter().enumerate().flat_map(|(j, cs)| {
+            let slots = &slots;
+            cs.iter().enumerate().flat_map(move |(m, &(x, y))| [(j, slots[2 * m], x), (j, slots[2 * m + 1], y)])
+        })
+        .collect()
+    }
+
+    fn pin_transcript(root: &CircleCommitment) -> Transcript {
+        let mut t = Transcript::with_domain(b"dsig-sidecar/ed25519-key-table/pins", b"v0");
+        t.absorb(b"root", &root.root);
+        t
+    }
+
+    pub fn prove<S: fld::Scalar<Base = F>>(&self, copies: &[Vec<F>], table: &KeyTable, rng: &mut XofRng) -> Result<SidecarProof<S>, SidecarError> {
+        let part = Batch::commit::<S>(&self.sc, copies, &[], rng)?;
+        let pins = self.pins(table);
+        let mut pt = Self::pin_transcript(&part.commitment);
+        let mu: Vec<S> = Batch::rho(&mut pt, pins.len());
+        let v = pin_value(&pins, &mu);
+        Batch::finish(&self.sc, part, &[], &pt, v, |l| value_pins(&self.sc, &pins, &mu, l))
+    }
+
+    pub fn verify<S: fld::Scalar<Base = F>>(&self, table: &KeyTable, proof: &SidecarProof<S>) -> Result<(), SidecarError> {
+        if table.keys.len() != self.sc.n || table.sp != self.sp {
+            return Err(SidecarError::PublicInput("key count"));
+        }
+        let mut pub_bits = Vec::with_capacity(256 * table.keys.len());
+        for key in &table.keys {
+            pub_bits.extend((0..256).map(|t| (key[t / 8] >> (t % 8)) & 1 == 1));
+        }
+        let pins = self.pins(table);
+        let mut pt = Self::pin_transcript(&proof.commitment);
+        let mu: Vec<S> = Batch::rho(&mut pt, pins.len());
+        let v = pin_value(&pins, &mu);
+        Batch::check(&self.sc, &pub_bits, &[], proof, &pt, v, |l| value_pins(&self.sc, &pins, &mu, l))
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // The two proofs
 // ---------------------------------------------------------------------------------------------
 
@@ -705,6 +1006,9 @@ pub struct Batch {
     pub sig: Sidecar<F>,
     key: Option<Sidecar<F>>,
     pub layout: CopyLayout,
+    /// The key proof's copy: `Ed25519Key.circuit` (two keys a copy, decoded in the copy) or, when
+    /// set, `Ed25519KeyTab.copy` over the epoch key table (`public.table`).
+    pub tab: Option<KeyTabLayout>,
 }
 
 /// One proof's committed part.
@@ -746,7 +1050,50 @@ impl Batch {
         if sig.circuit.in_size != layout.in_size() || key.circuit.in_size != kb(0) + 688 {
             return Err(SidecarError::Layout);
         }
-        Ok(Self { sig, key: Some(key), layout })
+        Ok(Self { sig, key: Some(key), layout, tab: None })
+    }
+
+    /// [`Self::new`] with the key proof over the epoch key table (`key_qcir` the copy of `tab`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_tab<S: fld::Scalar<Base = F>>(
+        sig_qcir: &[u8],
+        key_qcir: &[u8],
+        layout: CopyLayout,
+        tab: KeyTabLayout,
+        signatures: usize,
+        keys: usize,
+        profile: CircleP256Profile,
+        rate: BatchRate,
+    ) -> Result<Self, SidecarError> {
+        let make = |q: &[u8], n: usize| Sidecar::new::<S>(q, n, profile, rate);
+        let sig = make(sig_qcir, signatures.div_ceil(layout.g))?.with_chain(layout.chain([F::ZERO, F::ONE]))?;
+        let key = make(key_qcir, keys)?;
+        if sig.circuit.in_size != layout.in_size() || key.circuit.in_size != tab.in_size() {
+            return Err(SidecarError::Layout);
+        }
+        Ok(Self { sig, key: Some(key), layout, tab: Some(tab) })
+    }
+
+    /// Key rows the tie covers: two a copy, or one a copy over the table.
+    fn key_rows(&self) -> usize {
+        let n = self.key_sidecar().n;
+        if self.tab.is_some() { n } else { 2 * n }
+    }
+
+    /// The value pins of the key copies over the table, and their challenges from the tie.
+    fn tab_pins<S: fld::Scalar<Base = F>>(&self, public: &Public, tie: &mut Transcript) -> Result<(Vec<(usize, usize, F)>, Vec<S>), SidecarError> {
+        match self.tab {
+            None => Ok((Vec::new(), Vec::new())),
+            Some(lay) => {
+                let table = public.table.as_ref().ok_or(SidecarError::PublicInput("no key table"))?;
+                if table.keys != public.keys || table.sp != lay.lam {
+                    return Err(SidecarError::PublicInput("key table rows"));
+                }
+                let pins = key_tab_pins(lay, table);
+                let mu = Self::rho(tie, pins.len());
+                Ok((pins, mu))
+            }
+        }
     }
 
     pub fn key_sidecar(&self) -> &Sidecar<F> {
@@ -755,7 +1102,11 @@ impl Batch {
 
     fn set_key_init(&mut self, p: [F; 2]) -> Result<(), SidecarError> {
         let key = self.key.take().expect("key");
-        self.key = Some(key.with_chain(CopyLayout::pair(254).chain(p))?);
+        let chain = match self.tab {
+            Some(lay) => lay.chain(p),
+            None => CopyLayout::pair(254).chain(p),
+        };
+        self.key = Some(key.with_chain(chain)?);
         Ok(())
     }
 
@@ -809,10 +1160,14 @@ impl Batch {
         out
     }
 
-    fn key_points<S: fld::Scalar<Base = F>>(sc: &Sidecar<F>, rho: &[S], lambda: S) -> Vec<(usize, S)> {
+    fn key_points<S: fld::Scalar<Base = F>>(sc: &Sidecar<F>, tab: Option<KeyTabLayout>, rho: &[S], lambda: S) -> Vec<(usize, S)> {
         (0..rho.len()).map(|idx| {
             let (j, e) = (idx / 8, idx % 8);
-            (sc.layout.slot(j / 2, kb(j % 2) + e), lambda * rho[idx])
+            let at = match tab {
+                Some(lay) => sc.layout.slot(j, lay.kb() + e),
+                None => sc.layout.slot(j / 2, kb(j % 2) + e),
+            };
+            (at, lambda * rho[idx])
         })
         .collect()
     }
@@ -876,12 +1231,18 @@ impl Batch {
         }
         let v = S::wide_reduce(acc);
         S::absorb_slice(&mut tie, b"tie value", &[v]);
+        let (pins, mu) = self.tab_pins::<S>(public, &mut tie)?;
+        let vk = v + pin_value(&pins, &mu);
         times.tie = ms(t0);
         let t0 = std::time::Instant::now();
         let sig = Self::finish(&self.sig, sig_part, &w.p, &tie, v, |l| Self::sig_points(&self.sig, public, &rho, l))?;
         times.sig_finish = ms(t0);
         let t0 = std::time::Instant::now();
-        let key = Self::finish(key_sc, key_part, &w.q, &tie, v, |l| Self::key_points(key_sc, &rho, l))?;
+        let key = Self::finish(key_sc, key_part, &w.q, &tie, vk, |l| {
+            let mut pts = Self::key_points(key_sc, self.tab, &rho, l);
+            pts.extend(value_pins(key_sc, &pins, &mu, l));
+            pts
+        })?;
         times.key_finish = ms(t0);
         Ok((BatchProof { p: w.p, v, sig, key }, times))
     }
@@ -923,22 +1284,29 @@ impl Batch {
         public: &Public,
         proof: &BatchProof<S>,
     ) -> Result<(), SidecarError> {
-        if public.items.len().div_ceil(public.layout.g) != self.sig.n || public.layout.g != self.layout.g || public.keys.len().div_ceil(2) != self.key_sidecar().n {
+        let key_copies = if self.tab.is_some() { public.keys.len() } else { public.keys.len().div_ceil(2) };
+        if public.items.len().div_ceil(public.layout.g) != self.sig.n || public.layout.g != self.layout.g || key_copies != self.key_sidecar().n {
             return Err(SidecarError::PublicInput("signature or key count"));
         }
         let sigma = public.sigma().ok_or(SidecarError::PublicInput("an S at least l"))?;
         let q = curve.affine(&curve.mul(&curve.base, &sigma));
         let q = [q.0, q.1];
         self.set_key_init(proof.p)?;
-        let key_sc = self.key.as_ref().expect("key");
-        let rows_k = 2 * key_sc.n;
+        let rows_k = self.key_rows();
         let mut tie = Self::tie_transcript(public, &proof.sig.commitment, &proof.key.commitment, &proof.p);
         let rho: Vec<S> = Self::rho(&mut tie, 8 * rows_k);
         S::absorb_slice(&mut tie, b"tie value", &[proof.v]);
+        let (pins, mu) = self.tab_pins::<S>(public, &mut tie)?;
+        let vk = proof.v + pin_value(&pins, &mu);
+        let key_sc = self.key.as_ref().expect("key");
         // The `z` bits, when the signature proof pins them (a measurement may clear `sig.pins`).
         let z_bits = if self.sig.pins.is_empty() { Vec::new() } else { public.z_bits() };
         Self::check(&self.sig, &z_bits, &proof.p, &proof.sig, &tie, proof.v, |l| Self::sig_points(&self.sig, public, &rho, l))?;
-        Self::check(key_sc, &[], &q, &proof.key, &tie, proof.v, |l| Self::key_points(key_sc, &rho, l))?;
+        Self::check(key_sc, &[], &q, &proof.key, &tie, vk, |l| {
+            let mut pts = Self::key_points(key_sc, self.tab, &rho, l);
+            pts.extend(value_pins(key_sc, &pins, &mu, l));
+            pts
+        })?;
         Ok(())
     }
 }

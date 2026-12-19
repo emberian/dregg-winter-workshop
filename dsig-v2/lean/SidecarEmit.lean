@@ -1,6 +1,7 @@
 import Dsig.Sidecar.Ed25519Witness
 import Dsig.Sidecar.Ed25519Run
 import Dsig.Sidecar.Ed25519BatchRun
+import Dsig.Sidecar.Ed25519KeyTab
 import Dsig.Sidecar.Secp256k1Witness
 import Dsig.Sidecar.P256Witness
 import Dsig.Sidecar.Bls.PairingWitness
@@ -37,12 +38,16 @@ each certificate's chain ends at the aggregate of its included keys. -/
 
 open Dsig.Sidecar
 
-/-- The Ed25519 batch's copy circuits (`Ed25519Sig.circuit` at `lam = 128` and `80`, `Ed25519Key.circuit`)
-and their run orders (`Ed25519BatchRun`). -/
+/-- The Ed25519 batch's copy circuits (`Ed25519Sig.circuit` at `lam = 128` and `80`, `Ed25519Key.circuit`,
+the key-table copies `Ed25519KeyTab.copy` at `(64, 2)` and `(32, 4)` and the table copies at spacings 64 and 32) and their run orders. -/
 def ed25519Batch (_ : Unit) : List (String × ByteArray) :=
   [("ed25519_sig128.qcir", Dsig.Sidecar.encode (Ed25519Sig.circuit 128)), ("ed25519_sig128.qrun", Ed25519BatchRun.sigArtifact 128),
     ("ed25519_sig80.qcir", Dsig.Sidecar.encode (Ed25519Sig.circuit 80)), ("ed25519_sig80.qrun", Ed25519BatchRun.sigArtifact 80),
-    ("ed25519_key.qcir", Dsig.Sidecar.encode Ed25519Key.circuit), ("ed25519_key.qrun", Ed25519BatchRun.keyArtifact)]
+    ("ed25519_key.qcir", Dsig.Sidecar.encode Ed25519Key.circuit), ("ed25519_key.qrun", Ed25519BatchRun.keyArtifact),
+    ("ed25519_keytab64.qcir", Dsig.Sidecar.encode (Ed25519KeyTab.copy 64 2)), ("ed25519_keytab64.qrun", Ed25519KeyTab.copyArtifact 64 2),
+    ("ed25519_keytab32.qcir", Dsig.Sidecar.encode (Ed25519KeyTab.copy 32 4)), ("ed25519_keytab32.qrun", Ed25519KeyTab.copyArtifact 32 4),
+    ("ed25519_ktable64.qcir", Dsig.Sidecar.encode (Ed25519KeyTab.table 64 4)), ("ed25519_ktable64.qrun", Ed25519KeyTab.tableArtifact 64 4),
+    ("ed25519_ktable32.qcir", Dsig.Sidecar.encode (Ed25519KeyTab.table 32 4)), ("ed25519_ktable32.qrun", Ed25519KeyTab.tableArtifact 32 4)]
 
 def artifacts (_ : Unit) : List (String × ByteArray) :=
   [("ed25519.qcir", Ed25519.artifact), ("ed25519.qrun", Ed25519Run.artifact)] ++ ed25519Batch () ++

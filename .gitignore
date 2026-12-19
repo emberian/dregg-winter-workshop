@@ -361,6 +361,14 @@ dreggference/web/public/*.wasm
 /dsig-v2/crates/dsig-sidecar/circuits/ed25519.qrun
 /dsig-v2/crates/dsig-sidecar/circuits/ed25519_key.qcir
 /dsig-v2/crates/dsig-sidecar/circuits/ed25519_key.qrun
+/dsig-v2/crates/dsig-sidecar/circuits/ed25519_keytab32.qcir
+/dsig-v2/crates/dsig-sidecar/circuits/ed25519_keytab32.qrun
+/dsig-v2/crates/dsig-sidecar/circuits/ed25519_keytab64.qcir
+/dsig-v2/crates/dsig-sidecar/circuits/ed25519_keytab64.qrun
+/dsig-v2/crates/dsig-sidecar/circuits/ed25519_ktable32.qcir
+/dsig-v2/crates/dsig-sidecar/circuits/ed25519_ktable32.qrun
+/dsig-v2/crates/dsig-sidecar/circuits/ed25519_ktable64.qcir
+/dsig-v2/crates/dsig-sidecar/circuits/ed25519_ktable64.qrun
 /dsig-v2/crates/dsig-sidecar/circuits/ed25519_sig128.qcir
 /dsig-v2/crates/dsig-sidecar/circuits/ed25519_sig128.qrun
 /dsig-v2/crates/dsig-sidecar/circuits/ed25519_sig80.qcir
