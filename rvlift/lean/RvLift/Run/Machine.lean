@@ -5,8 +5,9 @@ import RvLift.Run.Mem
 
 `IState` is a concrete machine: `UInt64` registers in a `Vector`, paged memory, the input
 as a list and the output as an array. `IState.abs` is the specification state it
-represents. `execI`, `stepI` and `runFromI` mirror `exec`, `step` and `runFrom` of
-`RvLift.Isa.Exec` case by case, with the `UInt64` operations of `RvLift.Run.Word`;
+represents. `execI`, `stepI` and `runFromI` compute `exec` (the table entry `sem i` run by
+`Sem.run`), `step` and `runFrom` of `RvLift.Isa.Exec` one instruction class at a time, with
+the `UInt64` operations of `RvLift.Run.Word` (`abs_execI` unfolds the table);
 the decoder is the specification's `decode` itself, run once per word of the
 executable segments ahead of the run (`DCache`: each entry carries `decode w = some i`,
 and is used only when the word fetched at the pc is `w`).
@@ -195,57 +196,58 @@ def execI (i : Instr) (s : IState) : IState :=
   | .ebreak => s.stop (.ebreak s.pc.toBitVec)
 
 theorem abs_execI (i : Instr) (s : IState) : (execI i s).abs = exec i s.abs := by
-  cases i with
-  | rtype op rd rs1 rs2 =>
-    simp only [execI, exec, abs_nextPc, abs_setReg, toBitVec_ROp_evalU, toBitVec_reg]
-  | itype op rd rs1 imm =>
-    simp only [execI, exec, abs_nextPc, abs_setReg, toBitVec_IOp_evalU, toBitVec_reg]
-  | shiftiop op rd rs1 sh =>
-    simp only [execI, exec, abs_nextPc, abs_setReg, toBitVec_SOp_evalU, toBitVec_reg]
-  | rtypew op rd rs1 rs2 =>
-    simp only [execI, exec, abs_nextPc, abs_setReg, toBitVec_RWOp_evalU, toBitVec_reg]
-  | shiftiwop op rd rs1 sh =>
-    simp only [execI, exec, abs_nextPc, abs_setReg, toBitVec_SOp_evalWU, toBitVec_reg]
-  | addiw rd rs1 imm =>
-    simp only [execI, exec, abs_nextPc, abs_setReg, toBitVec_addiwU, toBitVec_reg]
-  | utype op rd imm =>
-    cases op <;> simp only [execI, exec, abs_nextPc, abs_setReg, toBitVec_immU64,
-      UInt64.toBitVec_add, abs_pc]
-  | jal rd imm =>
-    simp only [execI, exec, alignedU_eq, UInt64.toBitVec_add, toBitVec_immJ64, abs_pc]
-    split
-    · rw [abs_setPc, abs_setReg]; simp only [UInt64.toBitVec_add, toBitVec_immJ64, abs_pc]; rfl
-    · rfl
-  | jalr rd rs1 imm =>
+  rw [exec]
+  cases i <;> simp only [sem, Sem.run, Sem.apply, Sem.jumpTo, Term.eval, Term.eval_pcPlus,
+    Term.eval_addr, Op1.eval, Op2.eval]
+  case rtype op rd rs1 rs2 =>
+    simp only [execI, abs_nextPc, abs_setReg, toBitVec_ROp_evalU, toBitVec_reg]
+  case itype op rd rs1 imm =>
+    simp only [execI, abs_nextPc, abs_setReg, toBitVec_IOp_evalU, toBitVec_reg]
+  case shiftiop op rd rs1 sh =>
+    simp only [execI, abs_nextPc, abs_setReg, toBitVec_SOp_evalU, toBitVec_reg]
+  case rtypew op rd rs1 rs2 =>
+    simp only [execI, abs_nextPc, abs_setReg, toBitVec_RWOp_evalU, toBitVec_reg]
+  case shiftiwop op rd rs1 sh =>
+    simp only [execI, abs_nextPc, abs_setReg, toBitVec_SOp_evalWU, toBitVec_reg]
+  case addiw rd rs1 imm =>
+    simp only [execI, abs_nextPc, abs_setReg, toBitVec_addiwU, toBitVec_reg]
+  case utype op rd imm =>
+    cases op <;> simp only [execI, Term.eval, Term.eval_pcPlus, abs_nextPc, abs_setReg,
+      toBitVec_immU64, UInt64.toBitVec_add, abs_pc]
+  case jal rd imm =>
+    simp only [execI, alignedU_eq, UInt64.toBitVec_add, toBitVec_immJ64, abs_pc,
+      apply_ite IState.abs]
+    refine ite_congr rfl (fun _ => ?_) (fun _ => rfl)
+    rw [abs_setPc, abs_setReg]; simp only [UInt64.toBitVec_add, toBitVec_immJ64, abs_pc]; rfl
+  case jalr rd rs1 imm =>
     have t1 : UInt64.toBitVec 1 = 1 := rfl
     have t4 : UInt64.toBitVec 4 = 4 := rfl
-    simp only [execI, exec, alignedU_eq, UInt64.toBitVec_add, UInt64.toBitVec_and,
+    simp only [execI, ROp.eval, alignedU_eq, UInt64.toBitVec_add, UInt64.toBitVec_and,
       UInt64.toBitVec_not, toBitVec_immI64, toBitVec_reg, t1, apply_ite IState.abs]
     refine ite_congr rfl (fun _ => ?_) (fun _ => rfl)
     rw [abs_setPc, abs_setReg]
     simp only [UInt64.toBitVec_add, UInt64.toBitVec_and, UInt64.toBitVec_not, toBitVec_immI64,
       toBitVec_reg, abs_pc, t1, t4]
-  | branch op rs1 rs2 imm =>
-    simp only [execI, exec, BOp.condU_eq, toBitVec_reg, jumpTo]
-    split
-    · simp only [alignedU_eq, UInt64.toBitVec_add, toBitVec_immB64, abs_pc, apply_ite IState.abs]
-      refine ite_congr rfl (fun _ => ?_) (fun _ => rfl)
-      rw [abs_setPc, UInt64.toBitVec_add, toBitVec_immB64]; rfl
-    · rfl
-  | load op rd rs1 imm =>
-    simp only [execI, exec, abs_nextPc, abs_setReg, toBitVec_loadI, UInt64.toBitVec_add,
+  case branch op rs1 rs2 imm =>
+    simp only [execI, BOp.condU_eq, toBitVec_reg, apply_ite IState.abs]
+    refine ite_congr rfl (fun _ => ?_) (fun _ => rfl)
+    simp only [alignedU_eq, UInt64.toBitVec_add, toBitVec_immB64, abs_pc]
+    refine ite_congr rfl (fun _ => ?_) (fun _ => rfl)
+    rw [abs_setPc, UInt64.toBitVec_add, toBitVec_immB64]; rfl
+  case load op rd rs1 imm =>
+    simp only [execI, abs_nextPc, abs_setReg, toBitVec_loadI, UInt64.toBitVec_add,
       toBitVec_immI64, toBitVec_reg]
     rfl
-  | store op rs1 rs2 imm =>
-    simp only [execI, exec, abs_nextPc]
+  case store op rs1 rs2 imm =>
+    simp only [execI, abs_nextPc]
     simp only [abs, abs_storeI, UInt64.toBitVec_add, toBitVec_immI64, toBitVec_reg]
-  | mul op rd rs1 rs2 =>
-    simp only [execI, exec, abs_nextPc, abs_setReg, toBitVec_MOp_evalU, toBitVec_reg]
-  | mulw op rd rs1 rs2 =>
-    simp only [execI, exec, abs_nextPc, abs_setReg, toBitVec_MWOp_evalU, toBitVec_reg]
-  | fence => rfl
-  | ecall => exact abs_ecallI s
-  | ebreak => rfl
+  case mul op rd rs1 rs2 =>
+    simp only [execI, abs_nextPc, abs_setReg, toBitVec_MOp_evalU, toBitVec_reg]
+  case mulw op rd rs1 rs2 =>
+    simp only [execI, abs_nextPc, abs_setReg, toBitVec_MWOp_evalU, toBitVec_reg]
+  case fence => rfl
+  case ecall => exact abs_ecallI s
+  case ebreak => rfl
 
 /-- The instruction word at the pc. -/
 @[inline] def fetchI (s : IState) : UInt32 := (s.mem.read32F s.pc).toUInt32

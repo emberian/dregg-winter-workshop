@@ -11,9 +11,9 @@ completely — the pc, every register, memory, input, output and status.
   at `pc'`; memory, input, output and status unchanged.
 * `step_rtype`, `step_itype`, `step_addiw`, `step_load`: `Effect s (step s) rd value (s.pc + 4)`
   with the manual's value; `step_branch`: no register changes, pc at the target when the
-  condition holds (the lifter's lazy sums, `RvLift.Arx.lazy_ok`). Every other instruction's step
-  is its meaning's (`RvLift.Isa.sem_run`).
-* `step_x_zero`: no step changes `x0`.
+  condition holds (the lifter's lazy sums, `RvLift.Arx.lazy_ok`). Every step is its table
+  entry's run (`step_of_fetched`, `exec`).
+* `Sem.run_x_zero`: no meaning writes `x0`; so no step changes it (`step_x_zero`).
 -/
 
 namespace RvLift.Isa
@@ -74,14 +74,14 @@ theorem step_branch {s : State} {op rs1 rs2 imm} (h : Fetched s (.branch op rs1 
   rw [step_of_fetched h]
   have e := effect_setReg s 0 0
   simp only [State.setReg, ite_true] at e
-  simp only [exec, jumpTo]
+  simp only [exec, sem, Sem.run, Sem.jumpTo, Sem.apply, Term.eval, Term.eval_pcPlus]
   by_cases hc : op.cond (s.reg rs1) (s.reg rs2) = true
   · simp only [hc, ht hc, ite_true]; exact e _
   · simp only [hc, Bool.false_eq_true, ite_false]; exact e _
 
 theorem step_exit {s : State} (h : Fetched s .ecall) (h7 : s.reg ABI.regA7 = ABI.callExit) :
     step s = { s with status := .halted (s.reg ABI.regA0) } := by
-  rw [step_of_fetched h]; simp only [exec, ecallExec, h7, ite_true]
+  rw [step_of_fetched h]; simp only [exec, sem, Sem.run, ecallExec, h7, ite_true]
 
 theorem step_write {s : State} (h : Fetched s .ecall) (h7 : s.reg ABI.regA7 = ABI.callWrite)
     (h0 : s.reg ABI.regA0 = 1) :
@@ -89,7 +89,7 @@ theorem step_write {s : State} (h : Fetched s .ecall) (h7 : s.reg ABI.regA7 = AB
       output := (s.output ++ s.mem.readBytes (s.reg ABI.regA1) (s.reg ABI.regA2).toNat)
       pc := s.pc + 4 } := by
   rw [step_of_fetched h]
-  simp only [exec, ecallExec, h7, h0, ite_true]
+  simp only [exec, sem, Sem.run, ecallExec, h7, h0, ite_true]
   have : ¬ ABI.callWrite = ABI.callExit := by decide
   simp only [this, ite_false]; rfl
 
@@ -101,7 +101,7 @@ theorem step_marker {s : State} (h : Fetched s .ecall) (h7 : s.reg ABI.regA7 = A
   have h1 : ¬ ABI.callMarker = ABI.callExit := by decide
   have h2 : ¬ ABI.callMarker = ABI.callWrite := by decide
   have h3 : ¬ ABI.callMarker = ABI.callRead := by decide
-  simp only [exec, ecallExec, h7, h1, h2, h3, ite_true, ite_false]
+  simp only [exec, sem, Sem.run, ecallExec, h7, h1, h2, h3, ite_true, ite_false]
   exact e
 
 theorem setReg_x_zero (s : State) (r : Reg) (v : Word) : (s.setReg r v).x 0 = s.x 0 := by
@@ -110,8 +110,11 @@ theorem setReg_x_zero (s : State) (r : Reg) (v : Word) : (s.setReg r v).x 0 = s.
   · rfl
   · rename_i h; simp only [show (0 : Reg) ≠ r from fun e => h e.symm, ite_false]
 
-theorem exec_x_zero (i : Instr) (s : State) : (exec i s).x 0 = s.x 0 := by
-  cases i <;> simp only [exec, jumpTo, ecallExec] <;> (repeat' split) <;>
+/-- No meaning writes `x0`: its register write goes through `setReg`, and nothing else
+(a store, a jump, a fault, the environment call) touches the registers but `ecallExec`'s
+`setReg` of `a0`. -/
+theorem Sem.run_x_zero (m : Sem) (s : State) : (m.run s).x 0 = s.x 0 := by
+  simp only [Sem.run, Sem.jumpTo, Sem.apply, ecallExec] <;> (repeat' split) <;>
     simp only [State.nextPc, State.setPc, State.stop, setReg_x_zero]
 
 /-- `x0` is never written: every step leaves it as it was. -/
@@ -120,7 +123,7 @@ theorem step_x_zero (s : State) : (step s).x 0 = s.x 0 := by
   split
   · split
     · split
-      · exact exec_x_zero _ _
+      · exact Sem.run_x_zero _ _
       · rfl
     · rfl
   · rfl
