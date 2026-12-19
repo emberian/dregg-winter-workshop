@@ -1005,9 +1005,46 @@ fn stream(work: &SlotWork, slots: usize, workers: usize, interval: f64, receive:
 /// certificate is the slot's when captured, else slot 482,658,308's; the signatures are the slot's.
 /// The bank step's prover checks its witness itself, the whole of what `check_witness` checks: a
 /// witness with one wrong arx output word, and one with one wrong word of an AND row, make
-/// `prove()` return the error `check_witness` names (`ArxUnsatisfied` with the block and instance,
-/// `AndRowUnsatisfied` with the row), on the CPU and, with `SOLANA_BLOCK_GPU` set, inside a GPU
+/// `prove()` return the error `check_witness` returns (`Unsatisfied` at the arx block and
+/// instance, at the AND row), on the CPU and, with `SOLANA_BLOCK_GPU` set, inside a GPU
 /// scope, where the arx slots are written and compared on the device.
+/// The witness check of the slot's bank step (the compiled Lean check, every arx instance's
+/// registers computed first) and the location of a refused witness, timed on one thread: what a
+/// prover's pre-check costs at this size.
+#[test]
+#[ignore = "needs the slot's bank step in SOLANA_BLOCK_DIR"]
+fn bank_step_witness_check_time() {
+    let slot = slot();
+    let at = |name: &str| from_dirs("SOLANA_BLOCK_DIR", &format!("{slot}/{name}"));
+    let stem = ["solana_bank_step_open", "solana_bank_step"].into_iter().find(|s| at(&format!("{s}.slcl")).is_some()).expect("the slot's bank step");
+    let (slcl, vec) = (at(&format!("{stem}.slcl")).unwrap(), at(&format!("{stem}.vec")).unwrap());
+    let circuit = LoadedSlabCircuit::from_slcl_bytes(&slcl).unwrap();
+    let (index, values, _) = placed(&vec);
+    let good = bank_witness(&circuit, &index, &values, at(&format!("{stem}.slrn")).as_deref());
+    let io: Vec<u64> = circuit.pub_io_words().iter().map(|&i| good[i]).collect();
+    for _ in 0..3 {
+        let t = std::time::Instant::now();
+        let regs = circuit.arx_registers(&good);
+        let t_regs = t.elapsed();
+        let t = std::time::Instant::now();
+        assert_eq!(circuit.check_witness(&io, &good), Ok(()));
+        println!(
+            "  bank step {stem}: {} words, {} bytes, {} registers ({t_regs:?}); check_witness {:?}",
+            good.len(),
+            slcl.len(),
+            regs.len(),
+            t.elapsed()
+        );
+    }
+    let mut w = good.clone();
+    let i = *circuit.arx_output_words().last().unwrap();
+    w[i] ^= 1;
+    let io: Vec<u64> = circuit.pub_io_words().iter().map(|&k| w[k]).collect();
+    let t = std::time::Instant::now();
+    let e = circuit.check_witness(&io, &w).unwrap_err();
+    println!("  bank step: {e:?} in {:?} (check and locate)", t.elapsed());
+}
+
 #[test]
 #[ignore = "needs the slot's bank step in SOLANA_BLOCK_DIR"]
 fn bank_step_prover_names_the_failing_row_and_instance() {
@@ -1033,8 +1070,8 @@ fn bank_step_prover_names_the_failing_row_and_instance() {
         panic!("no candidate word gives the wanted error");
     };
     let outputs: Vec<usize> = circuit.arx_output_words().into_iter().rev().step_by(997).collect();
-    let arx = flipped(outputs, |e| matches!(e, SlabCircuitError::ArxUnsatisfied(..)));
-    let and = flipped((good.len() / 3..good.len()).step_by(4099).collect(), |e| matches!(e, SlabCircuitError::AndRowUnsatisfied(_)));
+    let arx = flipped(outputs, |e| matches!(e, SlabCircuitError::Unsatisfied { at: Some(dsig_slab::slab_circuit::Location::Arx(..)) }));
+    let and = flipped((good.len() / 3..good.len()).step_by(4099).collect(), |e| matches!(e, SlabCircuitError::Unsatisfied { at: Some(dsig_slab::slab_circuit::Location::AndRow(_)) }));
     for (w, want) in [arx, and] {
         let io = io_of(&w);
         let prove = || {

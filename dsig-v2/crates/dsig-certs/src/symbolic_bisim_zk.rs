@@ -600,7 +600,7 @@ mod tests {
         let real = load_upgrade_gate(spec.num_rows, spec.chain_rows).unwrap();
         assert!(matches!(
             prove_with_circuit(spec, &real, wit, words, rng),
-            Err(SymbolicUpgradeError::Circuit(SlabCircuitError::AndRowUnsatisfied(_)))
+            Err(SymbolicUpgradeError::Circuit(SlabCircuitError::Unsatisfied { at: Some(dsig_slab::slab_circuit::Location::AndRow(_)) }))
         ));
     }
 

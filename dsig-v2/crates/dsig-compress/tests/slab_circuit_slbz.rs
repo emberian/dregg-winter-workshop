@@ -197,7 +197,7 @@ fn slbz_v2_proves_verifies_and_rejects_tamper_for_slbc_v1_all_coprocessors() {
     let mut rng = XofRng::from_seed([0xBB; 32]);
     assert_eq!(
         prove_slab_circuit_slbz_v2(&c, &pub_io, &bad_w, b"slbc-v1-ctx", SecurityTier::Everyday80, &mut rng),
-        Err(SlabCircuitSlbzError::Circuit(SlabCircuitError::AndRowUnsatisfied(0)))
+        Err(SlabCircuitSlbzError::Circuit(SlabCircuitError::Unsatisfied { at: Some(dsig_slab::slab_circuit::Location::AndRow(0)) }))
     );
 }
 

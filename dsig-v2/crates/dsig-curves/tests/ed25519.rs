@@ -130,12 +130,13 @@ fn measure_ed25519_proof() {
     );
 }
 
-/// The compiled Lean check (`dsig_slab::witness_proof::lean_check`, Lean `check_iff_sat4`) agrees
-/// with `check_witness` on the signatures the tests above accept and reject, and on traces with one
-/// word changed at spread positions; prints the time of each check.
+/// The compiled Lean check (`dsig_slab::witness_proof::lean_check`, Lean `check_iff_sat4`) on the
+/// signatures the tests above accept and reject and on traces with one word changed at spread
+/// positions: it refuses exactly where Lean's locator names a failing constraint. Prints the time
+/// of each check.
 #[test]
-fn ed25519_lean_check_agrees_with_check_witness() {
-    use dsig_slab::witness_proof::{lean_check, lean_checkable};
+fn ed25519_lean_check_and_locate() {
+    use dsig_slab::witness_proof::{lean_check, lean_checkable, lean_locate};
     let slbc = Artifact::load(ED25519_2).unwrap().slbc;
     let (c, r) = load();
     assert!(lean_checkable(&slbc));
@@ -163,7 +164,7 @@ fn ed25519_lean_check_agrees_with_check_witness() {
         let t = std::time::Instant::now();
         let lean = lean_check(&slbc, &io, w);
         let dt = t.elapsed();
-        assert_eq!(lean, c.check_witness(&io, w).is_ok());
+        assert_eq!(lean, lean_locate(&slbc, false, &io, w) == 0);
         accepted += usize::from(lean);
         eprintln!("lean_check {lean} in {dt:?}");
     }

@@ -261,13 +261,14 @@ fn wfs_dual_rank_honest_verifies_on_zkslab_and_spoofs_rejected() {
     }
 }
 
-/// The compiled Lean check (`dsig_slab::witness_proof::lean_check`, `check_iff_sat`) and the Rust
-/// `check_witness` agree on this circuit, whose block reads the rule-summary arena (a witness-slice
-/// table): on the honest witness, on every witness with one word changed, and on the circular
-/// spoof `adminA = adminB = T`.
+/// The compiled Lean check (`dsig_slab::witness_proof::lean_check`, `check_iff_sat`) on this
+/// circuit, whose block reads the rule-summary arena (a witness-slice table): it accepts the honest
+/// witness, refuses the circular spoof `adminA = adminB = T`, and on every witness with one word
+/// changed (the public words following the witness) refuses exactly where Lean's locator names a
+/// failing constraint.
 #[test]
-fn wfs_dual_rank_lean_check_agrees_with_check_witness() {
-    use dsig_slab::witness_proof::{lean_check, lean_checkable};
+fn wfs_dual_rank_lean_check_and_locate() {
+    use dsig_slab::witness_proof::{lean_check, lean_checkable, lean_locate};
     let circuit = LoadedSlabCircuit::from_slbc_bytes(DEMO_SLBC).expect("load Lean-emitted SLBC v2");
     assert!(lean_checkable(DEMO_SLBC));
     let honest_t = [true, true, false, false, false, false, false];
@@ -280,9 +281,10 @@ fn wfs_dual_rank_lean_check_agrees_with_check_witness() {
         for flip in [1u64, 1 << 32, !0] {
             let mut w = witness.clone();
             w[i] ^= flip;
-            let rust = circuit.check_witness(&pub_io, &w).is_ok();
-            assert_eq!(lean_check(DEMO_SLBC, &pub_io, &w), rust, "word {i} flip {flip:#x}");
-            refused += usize::from(!rust);
+            let io: Vec<u64> = circuit.pub_io_words().iter().map(|&k| w[k]).collect();
+            let none = lean_locate(DEMO_SLBC, false, &io, &w) == 0;
+            assert_eq!(lean_check(DEMO_SLBC, &io, &w), none, "word {i} flip {flip:#x}");
+            refused += usize::from(!none);
         }
     }
     assert!(refused > witness.len(), "{refused}");
