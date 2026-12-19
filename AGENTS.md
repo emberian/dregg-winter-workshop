@@ -37,7 +37,8 @@ The table is a map by directory, from those headers. It is not a status report.
 | `dreggference/lean/Dreggference/Evm` (350) | The EVM lifter (`Sym*`, `Seg*`, `SegCost`, `LowerExpr`, `CompileSound*`), block and trie state, transactions, verifiers written in the EVM DSL |
 | `dreggference/lean/Dreggference` (rest) | Ethereum light-client finality, the row service, courts and disputes, vault and interchain conservation, naming |
 | `solana-lift/lean`, `rvlift/lean`, `rvlift/sail-bridge` | The sBPF lifter and its refinement to `Svm`; the RISC-V lifter, plans and the Sail bridge |
-| `qsag/lean` (390 files, 0.48M lines), `qsag/aeneas` | Custody: aggregation, signing and threshold protocols, machine models (x86-64, AArch64, Rust MIR bridges), oracles (QROM), a UC engine, top-level compositions; Rust extracted by Aeneas with proofs |
+| `qsag/lean/Qsag/Machine` (51 files) | Real hardware as Lean: decoded x86-64 and AArch64 semantics with leakage traces (`IsaCt`, `X86Step`, `Arm64Step`), constant-time verifiers, ELF and `.rlib` parsers, compiled machine-code bytes proved equivalent to specs (`ElfFunctionalEquiv/*`: Keccak, GFNI, carry-less multiply), cut-point translation validation (`SydTv`), binary SPIR-V compute semantics with data-race freedom and the shipped GPU kernels proved against field specs (`SpirvSimt`, `SpirvPoseidon2FullEquiv`, `SpirvNttFixture`) |
+| `qsag/lean` (rest; 390 files, 0.48M lines in all), `qsag/aeneas` | Custody: WHIR schedules and multi-round Fiat-Shamir in the QROM, hash-signature and threshold protocols, a UC execution engine, coding theory, ideal functionalities and end-to-end compositions; `Tactic/CathedralKit` (GPaco, polynomial (co)algebra proof repair, `#assert_no_scar`); Rust extracted by Aeneas with proofs |
 | `hfhss/lean` (237) | Homomorphic secret sharing and threshold computation: soundness, erasure, concrete security |
 | `consensus`, `activities`, `aikwua/lean`, `dragons-breath/lean`, `veil`, `docs/Coordination` | Recovery and dispatch compilers; finite activities; telemetry attestation; coded inference; the operatorless agent model (`CommonsMind`); coordination and clearing |
 | `docs/foundations/survey` | A survey (2026-12-10/11) of obend, breadstuffs, minidregg and this tree against one frame: `FRAME.md`, `SYNTHESIS.md` and a report per repository |
@@ -47,9 +48,15 @@ checker with its meaning, refuting clauses, a planted refusal and a trust base),
 (a cached choice usable while its supports hold), `Category/Refines` and `Projection` (graded
 simulation with both compositions; when a change of representation preserves every observation),
 `Logic/Rewrite` (rewrite certificates sound at an observer level), `Judge/Genealogy` (a checker
-replacing itself with labelled trust), `Lower/*` (a Lean kernel, inductives and LCNF lowered to RTL);
+replacing itself with labelled trust), `Lower/*` (a Lean kernel as a pure function; inductives and LCNF lowered to a core calculus with soundness and a converse on the typed fragment; a narrow fragment on to RTL);
 trjitt's `Lcnf/ReflectDef` (a Lean definition reflected with a kernel-checked equation) and its
-verified compilers to sBPF and x86-64; breadstuffs' `metatheory/CONSTRUCTIVE-KNOWLEDGE.md`.
+verified compilers to sBPF and x86-64. Read before designing an IR, a lowering, a rewrite pass, a
+backend choice or a proof gate: minidregg's `ATLAS.md` (what breadstuffs taught; seventeen design laws),
+`docs/KERNEL-NECESSITY.md`, `Theory/Signature.lean` (one term language, every reading a fold, agreement by
+`fold_unique`), `Effects/EffectSpec.lean`, `Compiler/DistributiveLaw.lean`, `PROOF-ENG-DESIGN.md`
+(`StepCases`); breadstuffs' `metatheory/CONSTRUCTIVE-KNOWLEDGE.md`, `Dregg2/Circuit/Argus/`,
+`Dregg2/Metatheory/CertifiedPresentationChange.lean` and its neighbours (representations as objects,
+certified changes with costs, certified search), `Dregg2/Circuit/GateExpr.lean`, `Dregg2/Verify/`.
 
 # Independent reviews during active workshop work
 
