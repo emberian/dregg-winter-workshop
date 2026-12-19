@@ -919,37 +919,10 @@ appends exactly this list is the Rust's, read from its source.
 
 section Family
 
-open Dsig.Verifier.WiringSpec (Run copyRun)
+open Dsig.Verifier.WiringSpec (Run copyRun Fam Fam.off Fam.stride Fam.src Fam.dst)
 
-/-- One template group's family of a call block whose ports are copies of `w` bits. -/
-structure Fam where
-  /-- Instances. -/
-  n : Nat
-  /-- Bits a port copies. -/
-  w : Nat
-  /-- The witness side's unit, `2^gs` bits. -/
-  gs : Nat
-  /-- The slot side's unit, `2^gd` bits. -/
-  gd : Nat
-  /-- Per port `(off, stride)`: instance `i` reads witness unit `off + i·stride`. -/
-  ports : List (Nat × Nat)
-  /-- Instance `0`'s port `0` slot unit. -/
-  d0 : Nat
-  /-- An instance's slot is `2^pq` slot units. -/
-  pq : Nat
-  deriving DecidableEq, Repr
-
-def Fam.off (f : Fam) (p : Nat) : Nat := (f.ports.getD p (0, 0)).1
-def Fam.stride (f : Fam) (p : Nat) : Nat := (f.ports.getD p (0, 0)).2
-
-/-- The bit position instance `i`'s port `p` copies from. -/
-def Fam.src (f : Fam) (i p : Nat) : Nat := (f.off p + i * f.stride p) * 2 ^ f.gs
-
-/-- The bit position it copies to. -/
-def Fam.dst (f : Fam) (i p : Nat) : Nat := (f.d0 + i * 2 ^ f.pq + p) * 2 ^ f.gd
-
-/-- The family's runs, instance by instance, port by port. -/
-def Fam.runs (f : Fam) : List Run :=
+/-- The family's runs, instance by instance, port by port (`WiringSpec.Fam`: today's records). -/
+def _root_.Dsig.Verifier.WiringSpec.Fam.runs (f : Fam) : List Run :=
   (List.range f.n).flatMap fun i => (List.range f.ports.length).map fun p => copyRun (f.src i p) (f.dst i p) f.w
 
 variable {F : Type} [LawfulCommRing F]

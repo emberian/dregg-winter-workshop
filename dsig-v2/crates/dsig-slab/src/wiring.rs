@@ -1359,9 +1359,11 @@ impl Wiring {
     /// What the compiled evaluator's theorems assume of the statement and `validate_bounds` does
     /// not check (`WiringCWords.WordsOk`, the first conjunct of `WiringSpec.Wiring.ok`): at least
     /// 6 and at most 64 table variables, each of the six lists below `2^32` entries, the strided
-    /// copies, strided zeros and slices together below `2^16`. `WordsOk`'s last conjunct, every
-    /// slice's values inside the first `2^63` words, holds for any word vector in memory; the
-    /// placement conjunct of `ok` is the evaluator's own refusal (`muOf` = 255).
+    /// copies, strided zeros, slices and families together below `2^16`, fewer than `2^10` family
+    /// tables, each family's instances and ports below `2^32`. `WordsOk`'s conjuncts on where
+    /// values lie (every slice's values and every family's ports inside the first `2^63` words)
+    /// hold for any word vector in memory; the placement conjunct of `ok` is the evaluator's own
+    /// refusal (`muOf` = 255).
     fn check_evaluable(&self, bit_vars: usize) -> Result<(), WiringError> {
         let lists = [
             self.equal.len(),
@@ -1372,7 +1374,12 @@ impl Wiring {
             self.subword_fixed.len(),
         ];
         let descriptors = self.strided_copies.len() + self.strided_zeros.len() + self.fixed_word_slices.len() + self.families.len();
-        if !(6..=64).contains(&bit_vars) || lists.iter().any(|&n| n as u64 >= 1 << 32) || descriptors >= 1 << 16 {
+        if !(6..=64).contains(&bit_vars)
+            || lists.iter().any(|&n| n as u64 >= 1 << 32)
+            || descriptors >= 1 << 16
+            || self.families.iter().any(|f| f.n as u64 >= 1 << 32 || f.ports.len() as u64 >= 1 << 32)
+            || crate::wiring_lean::fam_pairs(&self.families).len() >= 1 << 10
+        {
             return Err(WiringError::Shape);
         }
         Ok(())
@@ -2948,6 +2955,17 @@ mod compact_wiring_tests {
         w.fix_word_slice((rc.start + 8) << 6, 3, consts);
         tamper_bits.push(((rc.start + 8 + 9) << 6) + 27);
 
+        // 9. A port-copy family: 6 instances of a stride-1 port and a broadcast port of 64 bits
+        // into 2-word slots.
+        let fam = CopyFamily { n: 6, w: 64, gs: 6, gd: 6, ports: vec![(rb.start + 58, 1), (rb.start + 57, 0)], d0: rc.start + 100, pq: 1 };
+        for i in 0..fam.n {
+            for p in 0..fam.ports.len() {
+                words[fam.dst(i, p) >> 6] = words[fam.src(i, p) >> 6];
+            }
+        }
+        tamper_bits.push(fam.dst(4, 1) + 17);
+        w.families.push(fam);
+
         assert!(w.holds(&Bits { layout: &layout, words: &words }));
         (layout, w, words, tamper_bits)
     }
@@ -3010,6 +3028,46 @@ mod compact_wiring_tests {
         let vars: Vec<usize> = placed.iter().map(|b| b.4).collect();
         assert_eq!(vars, vec![6 + 2 + 3, 6 + 1 + 3]);
         assert_eq!(mu, 12);
+        literal_weights_at_independent_points(&layout, &w, b"family-literal-small");
+    }
+
+    /// The compiled evaluator (`WiringC.famAt`) against the literal weights, on families that
+    /// take each of its paths: a broadcast port (the instances' range sum), power-of-two strides
+    /// read from the family tables (bands of more than one group of 64 instances too), a stride
+    /// that is not a power of two (term by term), a port count that is not a power of two, and a
+    /// family of 16-bit units (copy by copy from the run table).
+    #[test]
+    fn family_evaluator_matches_literal_weights() {
+        let layout = Layout::new(&[("words", 16), ("slots", 16)]).unwrap();
+        let (sw, ss) = (layout.word_range(layout.id("words").unwrap()), layout.word_range(layout.id("slots").unwrap()));
+        let mut rng = XofRng::from_seed([0x6e; 32]);
+        let mut words: Vec<u64> = (0..layout.words()).map(|_| rng.next_u64()).collect();
+        let fams = [
+            CopyFamily { n: 40, w: 32, gs: 5, gd: 5, ports: vec![(2 * sw.start + 1, 0), (2 * sw.start + 100, 2), (2 * sw.start + 300, 7), (2 * sw.start + 700, 4)], d0: 2 * ss.start, pq: 2 },
+            CopyFamily { n: 70, w: 64, gs: 6, gd: 6, ports: vec![(sw.start + 400, 1), (sw.start + 500, 8)], d0: ss.start + 200, pq: 1 },
+            CopyFamily { n: 5, w: 20, gs: 5, gd: 6, ports: (0..5).map(|p| (2 * sw.start + 1300 + p, 16)).collect(), d0: ss.start + 400, pq: 3 },
+            CopyFamily { n: 3, w: 16, gs: 4, gd: 5, ports: vec![(4 * sw.start + 3000, 3), (4 * sw.start + 3001, 0)], d0: 2 * ss.start + 1000, pq: 1 },
+        ];
+        let set = |words: &mut [u64], pos: usize, bit: bool| {
+            if bit { words[pos >> 6] |= 1 << (pos & 63) } else { words[pos >> 6] &= !(1 << (pos & 63)) }
+        };
+        let get = |words: &[u64], pos: usize| (words[pos >> 6] >> (pos & 63)) & 1 == 1;
+        for f in &fams {
+            for i in 0..f.n {
+                for p in 0..f.ports.len() {
+                    for b in 0..f.w {
+                        let v = get(&words, f.src(i, p) + b);
+                        set(&mut words, f.dst(i, p) + b, v);
+                    }
+                }
+            }
+        }
+        let w = Wiring { families: fams.to_vec(), ..Wiring::default() };
+        assert!(w.validate_bounds(&layout).is_ok());
+        assert!(w.holds(&Bits { layout: &layout, words: &words }));
+        assert_eq!(crate::wiring_lean::fam_pairs(&w.families), vec![(8, 6), (8, 7), (7, 6), (7, 9), (9, 9)]);
+        assert!(w.place_compact_blocks().unwrap().1 >= 15);
+        literal_weights_at_independent_points(&layout, &w, b"family-literal");
     }
 
     #[test]

@@ -54,7 +54,7 @@ use crate::hidden::Algebra;
 use crate::intmul::MulField;
 use crate::intmul_lean::{Arena as RecvArena, Labels};
 use crate::lean_arena::Arena;
-use crate::wiring::Wiring;
+use crate::wiring::{CopyFamily, Wiring};
 
 unsafe extern "C" {
     #[cfg(test)]
@@ -358,10 +358,33 @@ pub(crate) fn strided_side(
     arena.result(t)
 }
 
-/// The words of a wiring statement, in the layout `WiringC`'s module doc fixes (`bit_vars`, the
-/// nine counts, the records list after list, then every slice's values): what the compiled
-/// evaluator reads through `sw_word`, and what `Dsig.Verifier.WiringCEval.decode` reads back as
-/// the `Wiring` of `Dsig.Verifier.WiringSpec`.
+/// The family tables a statement asks for (`Dsig.Verifier.WiringCEncode.famPairs`): per family and
+/// per port whose stride is a power of two `2^e`, the pair `(6 + pv, gs + e)` (the diagonal table of
+/// the index coordinates from `6 + pv` against the table point's from `gs + e`), without repeats,
+/// in order of first appearance. A pair is a hint the compiled evaluator checks before it reads the
+/// table (`WiringC.famPort`): no value depends on it.
+pub(crate) fn fam_pairs(families: &[CopyFamily]) -> Vec<(u64, u64)> {
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    for f in families {
+        let zb = 6 + f.port_vars() as u64;
+        for &(_, stride) in &f.ports {
+            if stride.is_power_of_two() {
+                let pair = (zb, (f.gs + stride.trailing_zeros() as usize) as u64);
+                if !out.contains(&pair) {
+                    out.push(pair);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The words of a wiring statement, `Dsig.Verifier.WiringCEncode.encode` (`WiringC`'s module doc
+/// fixes the layout): `bit_vars`, the nine counts, the records list after list, the family count,
+/// the family tables' pairs ([`fam_pairs`]), the family records `[n, w, gs, gd, d0, pq, P, at]`,
+/// then every slice's values and every family's ports `(off, stride)`. What the compiled evaluator
+/// reads through `sw_word`, and what `Dsig.Verifier.WiringCWords.decode` reads back as the `Wiring`
+/// of `Dsig.Verifier.WiringSpec` (`WiringCEncode.decode_encode`).
 pub(crate) fn words(w: &Wiring, bit_vars: usize) -> Vec<u64> {
     let counts = [
         w.equal.len(),
@@ -375,8 +398,11 @@ pub(crate) fn words(w: &Wiring, bit_vars: usize) -> Vec<u64> {
         w.fixed_word_slices.len(),
     ];
     let records = 2 * (counts[0] + counts[1] + counts[2] + counts[3]) + 3 * (counts[4] + counts[5]) + 6 * counts[6] + 4 * (counts[7] + counts[8]);
+    let pairs = fam_pairs(&w.families);
     let values: usize = w.fixed_word_slices.iter().map(|s| s.values.len()).sum();
-    let mut out = Vec::with_capacity(10 + records + values);
+    let ports: usize = w.families.iter().map(|f| 2 * f.ports.len()).sum();
+    let val_start = 10 + records + 2 + 2 * pairs.len() + 8 * w.families.len();
+    let mut out = Vec::with_capacity(val_start + values + ports);
     out.push(bit_vars as u64);
     out.extend(counts.iter().map(|&c| c as u64));
     out.extend(w.equal.iter().flat_map(|&(p, q)| [p as u64, q as u64]));
@@ -389,13 +415,21 @@ pub(crate) fn words(w: &Wiring, bit_vars: usize) -> Vec<u64> {
         w.strided_copies.iter().flat_map(|s| [s.src_bit, s.src_stride, s.dst_bit, s.dst_stride, s.count, s.bit_width].map(|x| x as u64)),
     );
     out.extend(w.strided_zeros.iter().flat_map(|s| [s.start_bit, s.stride, s.count, s.bit_width].map(|x| x as u64)));
-    let mut at = 10 + records;
+    let mut at = val_start;
     for s in &w.fixed_word_slices {
         out.extend([s.start_bit as u64, s.stride_words as u64, s.values.len() as u64, at as u64]);
         at += s.values.len();
     }
     debug_assert_eq!(out.len(), 10 + records);
+    out.extend([w.families.len() as u64, pairs.len() as u64]);
+    out.extend(pairs.iter().flat_map(|&(z, x)| [z, x]));
+    for f in &w.families {
+        out.extend([f.n, f.w, f.gs, f.gd, f.d0, f.pq, f.ports.len(), at].map(|x| x as u64));
+        at += 2 * f.ports.len();
+    }
+    debug_assert_eq!(out.len(), val_start);
     out.extend(w.fixed_word_slices.iter().flat_map(|s| s.values.iter().copied()));
+    out.extend(w.families.iter().flat_map(|f| f.ports.iter().flat_map(|&(off, stride)| [off as u64, stride as u64])));
     out
 }
 
@@ -523,6 +557,37 @@ mod tests {
             }
         }
         assert_eq!(cases, 9 * 12 * 6 * 9);
+    }
+
+    /// [`words`] is Lean's `WiringCEncode.encode` on the two keys that module pins with `#guard`:
+    /// `WiringSpec.exampleKey` and `WiringCEncode.famKey` (one word copy, a slice of two values, two
+    /// families with broadcast, power-of-two and unit strides).
+    #[test]
+    fn words_are_lean_encode() {
+        use crate::wiring::{CopyFamily, FixedWordSlice, StridedCopy};
+        let example = Wiring {
+            equal: vec![(1, 2), (3, 4), (5, 6)],
+            word_copies: vec![(1, 2)],
+            strided_copies: vec![StridedCopy { src_bit: 0, src_stride: 64, dst_bit: 1024, dst_stride: 64, count: 4, bit_width: 64 }],
+            ..Wiring::default()
+        };
+        assert_eq!(words(&example, 12), [12, 3, 0, 1, 0, 0, 0, 1, 0, 0, 1, 2, 3, 4, 5, 6, 1, 2, 0, 64, 1024, 64, 4, 64, 0, 0]);
+        let fam = Wiring {
+            word_copies: vec![(1, 2)],
+            fixed_word_slices: vec![FixedWordSlice { start_bit: 640, stride_words: 1, values: vec![5, 7] }],
+            families: vec![
+                CopyFamily { n: 3, w: 32, gs: 5, gd: 6, ports: vec![(4, 0), (8, 2), (12, 4)], d0: 40, pq: 2 },
+                CopyFamily { n: 2, w: 64, gs: 6, gd: 6, ports: vec![(20, 1), (30, 0)], d0: 50, pq: 1 },
+            ],
+            ..Wiring::default()
+        };
+        assert_eq!(
+            words(&fam, 12),
+            [
+                12, 0, 0, 1, 0, 0, 0, 0, 0, 1, 1, 2, 640, 1, 2, 40, 2, 3, 8, 6, 8, 7, 7, 6, 3, 32, 5, 6, 40, 2, 3, 42, 2, 64, 6, 6, 50, 1, 2, 48,
+                5, 7, 4, 0, 8, 2, 12, 4, 20, 1, 30, 0
+            ]
+        );
     }
 
     /// The scratch list refuses a push through a token that is not its length and a read at or

@@ -194,25 +194,30 @@ theorem offsets_hom : oFx H₁ = oFx H₂ ∧ oWc H₁ = oWc H₂ ∧ oFw H₁ =
     oSf H₁ = oSf H₂ ∧ oSt H₁ = oSt H₂ ∧ oSz H₁ = oSz H₂ ∧ oSl H₁ = oSl H₂ := by
   simp only [oSl, oSz, oSt, oSf, oSc, oFw, oWc, oFx, cnt_hom hφ, and_self]
 
-theorem nItems_hom : nItems H₁ = nItems H₂ := by simp only [nItems, cnt_hom hφ]
+theorem fam_hom : oFm H₁ = oFm H₂ ∧ famCount H₁ = famCount H₂ ∧ nTab H₁ = nTab H₂ ∧ oFr H₁ = oFr H₂ := by
+  obtain ⟨-, -, -, -, -, -, -, h8⟩ := offsets_hom hφ
+  simp only [oFr, nTab, famCount, oFm, cnt_hom hφ, h8, rd_hom hφ, and_self]
 
-theorem legacyFlat_hom : legacyFlat H₁ = legacyFlat H₂ := by simp only [legacyFlat, cnt_hom hφ]
+theorem nItems_hom : nItems H₁ = nItems H₂ := by simp only [nItems, cnt_hom hφ, (fam_hom hφ).2.1]
 
-theorem itemCountAt_hom (c6 c7 o6 o7 o8 j : UInt64) :
-    itemCountAt H₁ c6 c7 o6 o7 o8 j = itemCountAt H₂ c6 c7 o6 o7 o8 j := by
-  simp only [itemCountAt, cnt_hom hφ, rd_hom hφ]
+theorem legacyFlat_hom : legacyFlat H₁ = legacyFlat H₂ := by
+  simp only [legacyFlat, cnt_hom hφ, (fam_hom hφ).2.1]
 
-theorem itemWidthAt_hom (c6 c7 o6 o7 o8 j : UInt64) :
-    itemWidthAt H₁ c6 c7 o6 o7 o8 j = itemWidthAt H₂ c6 c7 o6 o7 o8 j := by
+theorem itemCountAt_hom (c6 c7 c8 o6 o7 o8 o9 j : UInt64) :
+    itemCountAt H₁ c6 c7 c8 o6 o7 o8 o9 j = itemCountAt H₂ c6 c7 c8 o6 o7 o8 o9 j := by
+  simp only [itemCountAt, famRecs, cnt_hom hφ, rd_hom hφ]
+
+theorem itemWidthAt_hom (c6 c7 c8 o6 o7 o8 o9 j : UInt64) :
+    itemWidthAt H₁ c6 c7 c8 o6 o7 o8 o9 j = itemWidthAt H₂ c6 c7 c8 o6 o7 o8 o9 j := by
   simp only [itemWidthAt, rd_hom hφ]
 
-theorem itemVarsAt_hom (c6 c7 o6 o7 o8 j : UInt64) :
-    itemVarsAt H₁ c6 c7 o6 o7 o8 j = itemVarsAt H₂ c6 c7 o6 o7 o8 j := by
+theorem itemVarsAt_hom (c6 c7 c8 o6 o7 o8 o9 j : UInt64) :
+    itemVarsAt H₁ c6 c7 c8 o6 o7 o8 o9 j = itemVarsAt H₂ c6 c7 c8 o6 o7 o8 o9 j := by
   simp only [itemVarsAt, itemCountAt_hom hφ, itemWidthAt_hom hφ]
 
 theorem itemVars_hom (j : UInt64) : itemVars H₁ j = itemVars H₂ j := by
   obtain ⟨-, -, -, -, -, h6, h7, h8⟩ := offsets_hom hφ
-  simp only [itemVars, cnt_hom hφ, h6, h7, h8, itemVarsAt_hom hφ]
+  simp only [itemVars, cnt_hom hφ, h6, h7, h8, (fam_hom hφ).2.2.2, itemVarsAt_hom hφ]
 
 theorem sizeFrom_hom (nI j acc : UInt64) : sizeFrom H₁ nI j acc = sizeFrom H₂ nI j acc := by
   conv => lhs; rw [sizeFrom]
@@ -223,12 +228,12 @@ theorem sizeFrom_hom (nI j acc : UInt64) : sizeFrom H₁ nI j acc = sizeFrom H�
 termination_by (nI - j).toNat
 decreasing_by exact sub_succ_lt h
 
-theorem maxFrom_hom (c6 c7 o6 o7 o8 nI j acc : UInt64) :
-    maxFrom H₁ c6 c7 o6 o7 o8 nI j acc = maxFrom H₂ c6 c7 o6 o7 o8 nI j acc := by
+theorem maxFrom_hom (c6 c7 c8 o6 o7 o8 o9 nI j acc : UInt64) :
+    maxFrom H₁ c6 c7 c8 o6 o7 o8 o9 nI j acc = maxFrom H₂ c6 c7 c8 o6 o7 o8 o9 nI j acc := by
   conv => lhs; rw [maxFrom]
   conv => rhs; rw [maxFrom]
   by_cases h : j < nI
-  · simp only [h, ↓reduceDIte, itemVarsAt_hom hφ, maxFrom_hom c6 c7 o6 o7 o8 nI (j + 1)]
+  · simp only [h, ↓reduceDIte, itemVarsAt_hom hφ, maxFrom_hom c6 c7 c8 o6 o7 o8 o9 nI (j + 1)]
   · simp only [h, ↓reduceDIte]
 termination_by (nI - j).toNat
 decreasing_by exact sub_succ_lt h
@@ -358,6 +363,102 @@ theorem sumRuns_hom (t : T₁) (tb wb n o rs c kV : UInt64) :
   unfold sumRuns
   simp only [sumEq_hom hφ, grp_hom hφ, zero_hom hφ]
 
+theorem bandAbs_hom (t : T₁) (td zb nz xb nx : UInt64) :
+    ∀ (m k x : UInt64) (acc : H₁), φ (bandAbs t td zb nz xb nx k x m acc) =
+      bandAbs (ψ t) td zb nz xb nx k x m (φ acc) := by
+  suffices H : ∀ M (m k x : UInt64) (acc : H₁), m.toNat = M →
+      φ (bandAbs t td zb nz xb nx k x m acc) = bandAbs (ψ t) td zb nz xb nx k x m (φ acc) from
+    fun m k x acc => H _ m k x acc rfl
+  intro M
+  induction M using Nat.strongRecOn with
+  | _ M ih =>
+  intro m k x acc hM
+  conv => lhs; rw [bandAbs]
+  conv => rhs; rw [bandAbs]
+  by_cases h : 0 < m
+  · simp only [h, ↓reduceDIte]
+    generalize (if m ≤ 64 - (k &&& 63) then m else 64 - (k &&& 63)) = s
+    by_cases hs : 1 ≤ s ∧ s ≤ m
+    · rw [dite_eq_left hs, dite_eq_left hs, ih _ (by rw [← hM]; exact sub_lt_of_le hs.1 hs.2) _ _ _ _ rfl]
+      congr 1
+      simp only [apply_ite φ, hφ.addEqMul, band_hom hφ, zero_hom hφ]
+      simp only [← zero_hom hφ, ← band_hom hφ, hφ.isZero]
+    · rw [dite_eq_right hs, dite_eq_right hs]
+  · simp only [h, ↓reduceDIte]
+
+theorem eqPreGo_hom (b c : UInt64) : ∀ (U : Nat) (u : UInt64) (acc pre : H₁), u.toNat = U →
+    φ (eqPreGo b c u acc pre) = eqPreGo b c u (φ acc) (φ pre) := by
+  intro U
+  induction U with
+  | zero =>
+    intro u acc pre hu
+    have h : ¬ 0 < u := fun h => by have := UInt64.lt_iff_toNat_lt.1 h; simp at this; omega
+    conv => lhs; rw [eqPreGo]
+    conv => rhs; rw [eqPreGo]
+    simp only [h, ↓reduceDIte]
+  | succ m ih =>
+    intro u acc pre hu
+    have h : 0 < u := UInt64.lt_iff_toNat_lt.2 (by simp only [UInt64.reduceToNat]; omega)
+    have hu1 : (u - 1).toNat = m := by
+      rw [UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.2 (by simp only [UInt64.reduceToNat]; omega)), hu]; rfl
+    conv => lhs; rw [eqPreGo]
+    conv => rhs; rw [eqPreGo]
+    simp only [h, ↓reduceDIte]
+    split
+    · rw [ih _ _ _ hu1, hφ.add, hφ.mul, hφ.mul, hφ.add, one_hom hφ, hφ.coord]
+    · rw [ih _ _ _ hu1, hφ.mul, hφ.add, one_hom hφ, hφ.coord]
+
+theorem eqPre_hom (b K c : UInt64) : φ (eqPre (H := H₁) b K c) = eqPre (H := H₂) b K c := by
+  unfold eqPre
+  split
+  · exact one_hom hφ
+  · rw [eqPreGo_hom hφ b c _ K _ _ rfl, zero_hom hφ, one_hom hφ]
+
+theorem tabFind_hom (od nT zb xo : UInt64) : ∀ k, tabFind H₁ od nT zb xo k = tabFind H₂ od nT zb xo k := by
+  intro k
+  induction k using tabFind.induct H₁ od nT zb xo with
+  | case1 k hk hm =>
+    rw [tabFind, dite_eq_left hk, ite_eq_left hm, tabFind, dite_eq_left hk, ite_eq_left (by
+      simpa only [rd_hom hφ] using hm)]
+  | case2 k hk hm ih =>
+    conv => lhs; rw [tabFind, dite_eq_left hk, ite_eq_right hm]
+    conv => rhs; rw [tabFind, dite_eq_left hk, ite_eq_right (by simpa only [rd_hom hφ] using hm)]
+    exact ih
+  | case3 k hk => rw [tabFind, dite_eq_right hk, tabFind, dite_eq_right hk]
+
+theorem unitBits_hom (t : T₁) (tb g w : UInt64) :
+    φ (unitBits (H := H₁) t tb g w) = unitBits (H := H₂) (ψ t) tb g w := by
+  unfold unitBits; simp only [apply_ite φ, hφ.get, hφ.add]
+
+theorem famPort_hom (t : T₁) (tb mu n gs zb nI B : UInt64) (q : H₁) (od nT off st : UInt64) :
+    φ (famPort t tb mu n gs zb nI B q od nT off st) = famPort (ψ t) tb mu n gs zb nI B (φ q) od nT off st := by
+  unfold famPort
+  simp only [apply_ite φ, mulz_hom hφ, hφ.eq, bandAbs_hom hφ, zero_hom hφ, sum_hom hφ, tabFind_hom hφ]
+
+theorem famAt_hom (t : T₁) (tb mu n o base : UInt64) :
+    φ (famAt (H := H₁) t tb mu n o base) = famAt (H := H₂) (ψ t) tb mu n o base := by
+  unfold famAt
+  simp only [rd_hom hφ, (fam_hom hφ).1, (fam_hom hφ).2.2.1]
+  split
+  · rw [hφ.add, hφ.mul, hφ.mul, unitBits_hom hφ, unitBits_hom hφ, sumEq_hom hφ]
+    congr 2
+    · congr 1; funext p; rw [famPort_hom hφ, mulz_hom hφ, hφ.eq, eqPre_hom hφ]
+    · congr 1
+      exact loop_map φ _ _ _ (fun a i => bandAbs_hom hφ _ _ _ _ _ _ _ _ _ a) 0 _ _ (zero_hom hφ)
+  · rw [sum_hom hφ]
+    congr 1; funext i
+    rw [sum_hom hφ]
+    congr 1; funext p
+    rw [mulz_hom hφ, runAt_hom hφ, runAt_hom hφ, zero_hom hφ, hφ.eq]
+
+theorem famTables_hom (t : T₁) (od nT wb : UInt64) :
+    ψ (famTables (H := H₁) t od nT wb) = famTables (H := H₂) (ψ t) od nT wb := by
+  unfold famTables
+  apply loop_map
+  · intro a k
+    rw [diagTable_hom hφ, rd_hom hφ, rd_hom hφ]
+  · rfl
+
 theorem listAt_hom (tgt : Bool) (t : T₁) (tb wb n j bV kV : UInt64) :
     φ (listAt tgt t tb wb n j bV kV) = listAt tgt (ψ t) tb wb n j bV kV := by
   obtain ⟨h1, h2, h3, h4, h5, -, -, -⟩ := offsets_hom hφ
@@ -365,30 +466,30 @@ theorem listAt_hom (tgt : Bool) (t : T₁) (tb wb n j bV kV : UInt64) :
   simp only [apply_ite φ, zero_hom hφ, sumEq_hom hφ, sumIf_hom hφ, sum_hom hφ, hφ.eq, hφ.add, hφ.mul,
     hφ.get, bitsAt_hom hφ, runAt_hom hφ, rd_hom hφ, cnt_hom hφ, h1, h2, h3, h4, h5, sumRuns_hom hφ]
 
-theorem blockAt_hom (tgt : Bool) (t : T₁) (mu n tb c6 c7 o6 o7 o8 j base : UInt64) :
-    ψ (blockAt (H := H₁) tgt t mu n tb c6 c7 o6 o7 o8 j base) =
-      blockAt (H := H₂) tgt (ψ t) mu n tb c6 c7 o6 o7 o8 j base := by
+theorem blockAt_hom (tgt : Bool) (t : T₁) (mu n tb c6 c7 c8 o6 o7 o8 o9 j base : UInt64) :
+    ψ (blockAt (H := H₁) tgt t mu n tb c6 c7 c8 o6 o7 o8 o9 j base) =
+      blockAt (H := H₂) tgt (ψ t) mu n tb c6 c7 c8 o6 o7 o8 o9 j base := by
   unfold blockAt
   simp only [itemWidthAt_hom hφ, itemCountAt_hom hφ]
   simp only [apply_ite ψ, hφ.push, hφ.mul, hφ.add, hφ.eq, listAt_hom hφ, zero_hom hφ, stridedSide_hom hφ,
-    top_hom hφ, rd_hom hφ, sum_hom hφ, bitsAt_hom hφ]
+    top_hom hφ, rd_hom hφ, sum_hom hφ, bitsAt_hom hφ, famAt_hom hφ]
 
-theorem walk_hom (tgt : Bool) (mu n nI tb c6 c7 o6 o7 o8 : UInt64) (t : T₁) (v j nxt cursor : UInt64)
+theorem walk_hom (tgt : Bool) (mu n nI tb c6 c7 c8 o6 o7 o8 o9 : UInt64) (t : T₁) (v j nxt cursor : UInt64)
     (acc : H₁) :
-    ψ (walk (H := H₁) tgt mu n nI tb c6 c7 o6 o7 o8 t v j nxt cursor acc) =
-      walk (H := H₂) tgt mu n nI tb c6 c7 o6 o7 o8 (ψ t) v j nxt cursor (φ acc) := by
+    ψ (walk (H := H₁) tgt mu n nI tb c6 c7 c8 o6 o7 o8 o9 t v j nxt cursor acc) =
+      walk (H := H₂) tgt mu n nI tb c6 c7 c8 o6 o7 o8 o9 (ψ t) v j nxt cursor (φ acc) := by
   conv => lhs; rw [walk]
   conv => rhs; rw [walk]
   by_cases h : j < nI
   · simp only [h, ↓reduceDIte, itemVarsAt_hom hφ]
     split
-    · rw [walk_hom tgt mu n nI tb c6 c7 o6 o7 o8 _ v (j + 1), blockAt_hom hφ, hφ.add, top_hom hφ,
+    · rw [walk_hom tgt mu n nI tb c6 c7 c8 o6 o7 o8 o9 _ v (j + 1), blockAt_hom hφ, hφ.add, top_hom hφ,
         blockAt_hom hφ]
-    · rw [walk_hom tgt mu n nI tb c6 c7 o6 o7 o8 _ v (j + 1)]
+    · rw [walk_hom tgt mu n nI tb c6 c7 c8 o6 o7 o8 o9 _ v (j + 1)]
   · simp only [h, ↓reduceDIte]
     by_cases hv : nxt < v
     · simp only [hv, ↓reduceDIte]
-      rw [walk_hom tgt mu n nI tb c6 c7 o6 o7 o8 _ _ 0]
+      rw [walk_hom tgt mu n nI tb c6 c7 c8 o6 o7 o8 o9 _ _ 0]
     · simp only [hv, ↓reduceDIte]
       rw [hφ.push]
 termination_by (v.toNat, (nI - j).toNat)
@@ -401,13 +502,14 @@ decreasing_by
 theorem evalAt_hom (tgt : Bool) (t : T₁) (mu n : UInt64) :
     ψ (evalAt (H := H₁) tgt t mu n) = evalAt (H := H₂) tgt (ψ t) mu n := by
   obtain ⟨h1, -, -, -, -, h6, h7, h8⟩ := offsets_hom hφ
+  obtain ⟨f1, f2, f3, f4⟩ := fam_hom hφ
   unfold evalAt
-  simp only [legacyFlat_hom hφ, nItems_hom hφ, cnt_hom hφ, h1, h6, h7, h8, hφ.len, maxFrom_hom hφ]
+  simp only [legacyFlat_hom hφ, nItems_hom hφ, cnt_hom hφ, h1, h6, h7, h8, f1, f2, f3, f4, hφ.len, maxFrom_hom hφ]
   split
   · simp only [apply_ite ψ, hφ.push, sumIf_hom hφ, sum_hom hφ, hφ.eq, hφ.add, hφ.mul, rd_hom hφ, cnt_hom hφ,
       h1]
   · rw [walk_hom hφ, zero_hom hφ]
-    simp only [apply_ite ψ, runTable_hom hφ, diagTable_hom hφ]
+    simp only [apply_ite ψ, runTable_hom hφ, diagTable_hom hφ, famTables_hom hφ]
 
 end hom
 
