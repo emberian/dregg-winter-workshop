@@ -612,7 +612,7 @@ theorem megacircuit_shard_stitch_sound {D : Type} [DecidableEq D]
       rw [heq]
       exact LawfulField.mul_inv_cancel _ hrNz
   · intro hnotPerm
-    exact (Dsig.Piop.LinearCapabilityChannel.ufd_channel_eval_sound_bound_binExt320
+    exact (Dsig.Piop.LinearCapabilityChannel.ufd_channel_eval_sound_bound_field Dsig.BinField.bin320
       (allShardEmits shards) (allShardRecvs shards) hnotPerm).1
 
 /-- **Tooth 3 (`tooth_megacircuit_dropped_boundary_cap`):** if Shard 0 emits capability `c` and

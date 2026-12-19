@@ -84,7 +84,8 @@ theorem zkHolRootContract_implies_deriv
     CollisionAmong H (fun b => QRun b ∨ b ∈ stmtBlocks) ∨
     HolEmptyLeafPreimageAmong H QRun ∨
       (let bundlePtr := (readHash4 mem (hdrPtr + 2#64)).2.2.2
-       let (nNames, nStrs) := mem (bundlePtr + 12#64)
+       let nNames := (mem (bundlePtr + 12#64)).1
+       let nStrs := (mem (bundlePtr + 12#64)).2
        let tbExt := extendHolTables tb nNames.toNat nStrs.toNat
        let D := extractHolDag mem bundlePtr tbExt
        ∃ tHyps tConcl : Nat,
@@ -111,7 +112,8 @@ theorem zkHolRootContract_implies_deriv
     · exact Or.inr (Or.inl hPre)
     · refine Or.inr (Or.inr ?_)
       let bundlePtr := (readHash4 mem (hdrPtr + 2#64)).2.2.2
-      let (nNames, nStrs) := mem (bundlePtr + 12#64)
+      let nNames := (mem (bundlePtr + 12#64)).1
+      let nStrs := (mem (bundlePtr + 12#64)).2
       let tbExt := extendHolTables tb nNames.toNat nStrs.toNat
       let D := extractHolDag mem bundlePtr tbExt
       dsimp only [ZkHolRootContract] at hRoot
@@ -145,7 +147,10 @@ theorem zkHolRootContract_implies_deriv
           | .abs bty body _ => ((extractHolWitness mem bundlePtr tbExt).memo.any fun q =>
               q.kind == 3 && q.src == body && q.env == bty && q.cut == 0)
           | _ => true) = true
-        cases hv : viewAt (extractHolArena mem bundlePtr) idx <;> simp_all
+        cases hv : viewAt (extractHolArena mem bundlePtr) idx <;>
+          (have hv' : viewAt (extractHolArena mem (readHash4 mem (hdrPtr + 2#64)).2.2.2) idx = _ := hv
+           simp only [hv'] at hAbs
+           first | exact hAbs | simp_all)
       have hTablesOk : tablesOk D.w.ar D.w.tb = true := by
         refine tablesOk_of_holSort pEq0 pAr1 pBo2 pNdN pNdS hArenaOk ?_
           (by rw [hArLen]; exact hSortLen)
@@ -200,7 +205,8 @@ theorem zkHolRootContract_implies_deriv
         exact ((hStepCerts k hkNS hkNS).2 hMemoPin hStepPin tbExt).1
       have hCheckDag : checkDag D = true := by
         unfold checkDag
-        simp [hBaseOk, hStepsOk]
+        rw [Bool.and_eq_true]
+        exact ⟨hBaseOk, hStepsOk⟩
       let targetStepIdx := (readHash4 mem (hdrPtr + 6#64)).2.2.1
       let tStepRec := (mem ((mem (bundlePtr + 3#64)).1 + targetStepIdx)).2
       let tHyps := (readHash4 mem tStepRec).1.toNat
@@ -215,7 +221,8 @@ theorem zkHolRootContract_implies_deriv
           have hLt : targetStepIdx.toNat < D.steps.length := by rwa [hStepsLen]
           rw [List.getElem?_eq_getElem hLt]; rfl
         refine ⟨stepAt D targetStepIdx.toNat, List.mem_of_getElem? hStepGet, ?_⟩
-        simp [hSH, hSC, tHyps, tConcl, tStepRec]
+        simp only [Bool.and_eq_true, beq_iff_eq]
+        exact ⟨hSH, hSC⟩
       have hSemAll : ∀ k < D.w.ar.length, NodeSemHashStep H QRun D.w.ar (extractHolSemAt mem bundlePtr) k := by
         intro k hk
         have hkNA : k < ((mem (bundlePtr + 13#64)).2 &&& 0xFFFF#64).toNat := by
@@ -235,13 +242,13 @@ theorem zkHolRootContract_implies_deriv
           H (domHolRoot, BitVec.ofNat 64 thDepth, _, _,
             thTree.root.1, thTree.root.2.1, thTree.root.2.2.1, thTree.root.2.2.2) :=
           hThEqs.2.1.trans hLoEq
-        have hStmtThQ : Q (domHolRoot, BitVec.ofNat 64 thDepth, _, _,
-            thTree.root.1, thTree.root.2.1, thTree.root.2.2.1, thTree.root.2.2.2) := by
-          apply hStmtSub
-          simp [stmtBlocks, holStatementBlocks, holTheoryRootBlocks]
+        have hStmtThQ :=
+          (fun (b : Block64) (_ : H _ = H b) (hb : b ∈ stmtBlocks) => hStmtSub b hb) _ hCalcEq
+            (by simp [stmtBlocks, holStatementBlocks, holTheoryRootBlocks])
         obtain ⟨_, hDWord, _, _, hm0, hm1, hm2, hm3⟩ :=
           block64_eq (hInj _ _ (hRunSub _ hThEqs.1) hStmtThQ hCalcEq)
         have hThDLt64 : thDepth < 2 ^ 64 := by omega
+        have hDWord : (mem (bundlePtr + 13#64)).1 &&& 0xFF#64 = BitVec.ofNat 64 thDepth := hDWord
         have hDEq : ((mem (bundlePtr + 13#64)).1 &&& 0xFF#64).toNat = thDepth := by
           rw [hDWord, BitVec.toNat_ofNat, Nat.mod_eq_of_lt hThDLt64]
         exact ⟨hash256_of_words hm0 hm1 hm2 hm3, hDWord, hDEq⟩
@@ -268,7 +275,7 @@ theorem zkHolRootContract_implies_deriv
         let rawAux := ((readHash4 mem (mem ((mem ((mem (bundlePtr + 14#64)).1 + 1#64)).1 + BitVec.ofNat 64 k)).2).2.1 >>> 32).toNat
         have hClimbSubQ : ∀ b ∈ merkleClimbBlocks H _ rawAux path, Q b :=
           fun b hb => hRunSub b (hqClimb b hb)
-        have hLeafEq := merkleClimb_sound_on hInj thTree _ rawAux path hPathLen hRawLt hTreeBlocksQ hClimbSubQ hClimb
+        have hLeafEq := merkleClimb_sound_on hInj thTree _ rawAux path hTreeBlocksQ hClimbSubQ hPathLen hRawLt hClimb
         have hTreeAt := hTree.2 rawAux hRawLt
         cases hAxAt : theoryAxioms[rawAux]? with
         | none =>
@@ -306,14 +313,18 @@ theorem zkHolRootContract_implies_deriv
                 block64_eq (hInj _ _ (hRunSub _ hqL) hStmtLeafQ hLeafMatch)
               obtain ⟨hSemAh, hSemAc⟩ :=
                 hInj.hashPair_inj (hRunSub _ hqP) hStmtPairQ (hash256_of_words hw2 hw3 hw4 hw5)
-              rw [← hPairEq] at hAhLt hAcLt hSemAh hSemAc ⊢
               obtain ⟨hDecL1, _⟩ := semAt_decL_eq_on hInj hRunSub hTbWf pAgN pAgS hSemAll axHyps
                 (by simpa [D, extractHolDag, extractHolWitness] using hAhLt) hLH hAxHypsQ hSemAh
               obtain ⟨hDecC1, _⟩ := semAt_decTm_eq_on hInj hRunSub hTbWf pAgN pAgS hSemAll axConcl
                 (by simpa [D, extractHolDag, extractHolWitness] using hAcLt) hCH hAxConclQ hSemAc
               change (decL (extractHolArena mem bundlePtr) tbExt pair.1,
                       decTm (extractHolArena mem bundlePtr) tbExt pair.2) ∈ theoryAxioms
-              rw [← hPairEq, hDecL1, hDecC1]
+              rw [← hPairEq]
+              have hL : decL (extractHolArena mem bundlePtr) tbExt (holAxiomPairAt mem bundlePtr k).1 = axHyps :=
+                hDecL1
+              have hC : decTm (extractHolArena mem bundlePtr) tbExt (holAxiomPairAt mem bundlePtr k).2 = axConcl :=
+                hDecC1
+              rw [hL, hC]
               exact List.mem_of_getElem? hAxAt
       dsimp only at hGoalHash
       have hGoalSubStmt : ∀ b ∈ holSequentBlocks H tb goalHyps goalConcl, Q b := by
@@ -348,9 +359,8 @@ theorem zkHolRootContract_implies_deriv
           obtain ⟨hDecGC_ext, hDecGC_tb⟩ := semAt_decTm_eq_on hInj hRunSub hTbWf pAgN pAgS hSemAll goalConcl hTCAr hGC hGConclQ hSemTC
           have hDerivExt : Deriv (axsOf D) (decL D.w.ar D.w.tb tHyps) (decTm D.w.ar D.w.tb tConcl) :=
             zkHolDag_exports_sound hExports
-          change Deriv (axsOf D) (decL (extractHolArena mem bundlePtr) tbExt tHyps)
-            (decTm (extractHolArena mem bundlePtr) tbExt tConcl) at hDerivExt
-          rw [hDecGL_ext, hDecGC_ext] at hDerivExt
+          rw [show decL D.w.ar D.w.tb tHyps = goalHyps from hDecGL_ext,
+            show decTm D.w.ar D.w.tb tConcl = goalConcl from hDecGC_ext] at hDerivExt
           have hDerivGoal : Deriv theoryAxioms goalHyps goalConcl :=
             deriv_mono_axs hAxsSub hDerivExt
           have hSettledGoal :
@@ -432,7 +442,8 @@ theorem zkHolSemBook_regions_sound
           b ∈ holStatementBlocks H tb tablesDigest thTree theoryAxioms goalHyps goalConcl) ∨
        HolEmptyLeafPreimageAmong H (· ∈ traceBlocks) ∨
        (let bundlePtr := (readHash4 mem (rec.arg0 + 2#64)).2.2.2
-        let (nNames, nStrs) := mem (bundlePtr + 12#64)
+        let nNames := (mem (bundlePtr + 12#64)).1
+        let nStrs := (mem (bundlePtr + 12#64)).2
         let tbExt := extendHolTables tb nNames.toNat nStrs.toNat
         let D := extractHolDag mem bundlePtr tbExt
         ∃ tHyps tConcl : Nat,

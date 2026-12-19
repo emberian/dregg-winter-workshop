@@ -98,7 +98,7 @@ theorem tree_cancelled_sparse_ram_sound (T : RamPcdTree) (hver : T.TreeVerified)
     intro l; induction l with | nil => rfl | cons e es ih => show enc e :: activeCaps (ramEntryRows enc es) = enc e :: es.map enc; rw [ih]
   have hne : ¬ (activeCaps (ramEntryRows enc claimed)).Perm (activeCaps (ramEntryRows enc actual)) := by
     rw [hact, hact]; exact hnotPerm
-  have hsz := (ufd_channel_eval_sound_bound_binExt320 (ramEntryRows enc claimed) (ramEntryRows enc actual) hne).1
+  have hsz := (ufd_channel_eval_sound_bound_field Dsig.BinField.bin320 (ramEntryRows enc claimed) (ramEntryRows enc actual) hne).1
   rw [hact, hact, List.length_map, List.length_map] at hsz
   exact hsz
 
@@ -300,7 +300,7 @@ theorem tooth_stale_read_across_shards_fails_cancellation
       fun hp => hnoWit rows hsort ⟨hL, hpermInj _ _ hp⟩
     have hne : ¬ (activeCaps (ramEntryRows enc (reconPreR rows))).Perm
         (activeCaps (ramEntryRows enc [⟨a, v₀⟩])) := by rw [hact, hact]; exact hnotR
-    have hsz := (ufd_channel_eval_sound_bound_binExt320
+    have hsz := (ufd_channel_eval_sound_bound_field Dsig.BinField.bin320
       (ramEntryRows enc (reconPreR rows)) (ramEntryRows enc [⟨a, v₀⟩]) hne).1
     rw [hact, hact, List.length_map, List.length_map] at hsz
     exact hsz
@@ -309,7 +309,7 @@ theorem tooth_stale_read_across_shards_fails_cancellation
       fun hp => hL (hpermInj _ _ hp)
     have hne : ¬ (activeCaps (ramEntryRows enc (reconPostL rows))).Perm
         (activeCaps (ramEntryRows enc [⟨a, v₁⟩])) := by rw [hact, hact]; exact hnotL
-    have hsz := (ufd_channel_eval_sound_bound_binExt320
+    have hsz := (ufd_channel_eval_sound_bound_field Dsig.BinField.bin320
       (ramEntryRows enc (reconPostL rows)) (ramEntryRows enc [⟨a, v₁⟩]) hne).1
     rw [hact, hact, List.length_map, List.length_map] at hsz
     exact hsz

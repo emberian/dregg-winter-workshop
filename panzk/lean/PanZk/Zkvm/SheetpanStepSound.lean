@@ -135,7 +135,7 @@ structure SheetpanPcsBundle where
   wEval : BinExt320 → BinExt320 → List BinExt320 → BinExt320
   baseFoldAccepts : BinExt320 → BinExt320 → List (BinExt320 × BinExt320) → List BinExt320 →
     List Nat → Bool
-  member : BinPcsMember
+  member : BinPcsMember bin320
 
 /-- The committed word table the step's claims are read on. -/
 def SheetpanPcsBundle.wTable (b : SheetpanPcsBundle) : Nat → GF2_64 := b.member.wTable
@@ -147,16 +147,16 @@ list member, which is what lets a step contract speak of one decoded table. -/
 def SheetpanPcsBundle.WellFormed (b : SheetpanPcsBundle) (merkleCollision : Prop) : Prop :=
   b.claims.length ≤ 1024 ∧
   (∀ cl ∈ b.claims, cl.1.length = 6 + sheetpanShape.wordVars) ∧
-  b.member.Honest sheetpanShape b.claims b.finalEval b.wEval ∧
-  (∀ η α, CWYZ26_AffineBaseFoldSound sheetpanShape (b.baseFoldAccepts η α) [b.member.trueFinal]
-    merkleCollision)
+  b.member.Honest sheetpanShape b.claims none b.finalEval b.wEval ∧
+  (∀ η α, CWYZ26_AffineBaseFoldSound bin320 sheetpanShape (b.baseFoldAccepts η α)
+    [b.member.trueFinal] merkleCollision)
 
 /-- Concrete `dsig-sheetpan` step verifier on coin `(powWord, (η, α, rs, qIdx))`:
 checks BOTH the `20`-bit pre-query PoW gate (`powWord % 2^20 == 0`) AND `binPcsVerifyAt`. -/
 def sheetpanVerifyWithPow (b : SheetpanPcsBundle) (coin : SheetpanCoin) : Bool :=
   (coin.1 % 2 ^ sheetpanPowBits == 0) &&
-  binPcsVerifyAt sheetpanShape b.claims b.laneEvals b.ringP b.finalOf b.finalEval b.wEval
-    b.baseFoldAccepts coin.2.1.1 coin.2.1.2 coin.2.2.1 coin.2.2.2
+  binPcsVerifyAt bin320 sheetpanShape b.claims none b.laneEvals b.ringP b.finalOf b.finalEval
+    b.wEval b.baseFoldAccepts coin.2.1.1 coin.2.1.2 coin.2.2.1 coin.2.2.2
 
 private theorem frac_ofDiv_le_twoNeg_mul (n d k : Nat) (hd : 0 < d)
     (h : Frac.ofDiv n d ≤ Frac.twoNeg k) : n * 2 ^ k ≤ d := by
@@ -189,10 +189,10 @@ theorem sheetpan_pow_binPcs_opening_sound
     ((sheetpanStepCoins N).filter (sheetpanVerifyWithPow b)).length * 2 ^ 184 ≤
       (sheetpanStepCoins N).length := by
   obtain ⟨hK, hclLen, hhon, hbf⟩ := hwf
-  have h := Dsig.Spine.sheetpan_binPcs_pow_opening_sound N hN b.claims hK hclLen b.laneEvals b.ringP
-    b.finalOf b.finalEval b.wEval b.baseFoldAccepts merkleCollision [b.member]
+  have h := Dsig.Spine.sheetpan_binPcs_pow_opening_sound bin320 rfl N hN b.claims none hK hclLen
+    b.laneEvals b.ringP b.finalOf b.finalEval b.wEval b.baseFoldAccepts merkleCollision [b.member]
     (fun m hm => by rw [List.mem_singleton.mp hm]; exact hhon) hbf
-    (fun m hm => by rw [List.mem_singleton.mp hm]; exact hfalse) hnocoll
+    (fun m hm => by rw [List.mem_singleton.mp hm]; exact Or.inl hfalse) hnocoll
   have hTotPos : 0 < (sheetpanStepCoins N).length := by
     unfold sheetpanStepCoins sheetpanBinPcsCoins
     dsimp only
