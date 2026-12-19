@@ -317,6 +317,10 @@ structure FrameSegs where
   /-- The frame's memory table records (`tableRun`): reads and writes. -/
   mreads : Nat := 0
   mwrites : Nat := 0
+  /-- The links a single circuit of the block would carry: each handed-in word the next
+  instance's template reads (an atom of its plan), by the route of the cut word it is linked to
+  (a literal, a handed-in word of the instance, a word the instance published). -/
+  lk : Array Nat := #[0, 0, 0]
 
 def FrameSegs.note (f : FrameSegs) (k : String) : FrameSegs :=
   { f with why := f.why.insert k (f.why.getD k 0 + 1), first := if f.first.isEmpty then k else f.first }
@@ -493,6 +497,13 @@ def frameSegs (feats : List Feature) (fr : FrameRec) (solve : Bool) (tm : Tmpls)
         for d in diffs do
           IO.eprintln s!"  byte {d}: next snapshot {env.mem s'.base d}, cut {cm.getD d 0}, \
             Mem.byte {st.state.mem.byte envI d}, this block's entry snapshot {env.mem s.base d}"
+      if let some (some p') := plans[k + 1]? then
+        for e in p'.spec.plan.base do
+          if let .obs j := e then
+            if j < p'.depth then
+              let i := match routeAt 0 p.depth st.state (s.hand.drop + j) with
+                | .lit _ => 0 | .slot _ => 1 | .pub _ => 2
+              f := { f with lk := f.lk.modify i (· + 1) }
       slow s!"hand-off {k}" [("jump words", tHand), ("handed-in words", tWords), ("memory", tMem)]
   say "hand-offs checked"
   -- the frame's read/write table over the instances' records
@@ -534,6 +545,7 @@ structure RunAcc where
   frameWhy : Std.HashMap String Nat := {}
   mreads : Nat := 0
   mwrites : Nat := 0
+  lk : Array Nat := #[0, 0, 0]
   /-- Frames whose table was run, and in how many it held. -/
   tables : Nat := 0
   tablesOk : Nat := 0
@@ -573,6 +585,7 @@ def runTx (feats : List Feature) (txi : Nat) (frames : Array FrameRec) (solve : 
                     a.tot[7]! + f.memOk],
                   why := f.why.fold (fun m k v => m.insert k (m.getD k 0 + v)) a.why,
                   mreads := a.mreads + f.mreads, mwrites := a.mwrites + f.mwrites,
+                  lk := (a.lk.zip f.lk).map fun (x, y) => x + y,
                   tables := a.tables + (if f.table.isSome then 1 else 0),
                   tablesOk := a.tablesOk + (if f.table == some true then 1 else 0) }
     if !f.chains then
@@ -626,7 +639,9 @@ def run (dir : System.FilePath) (tx : Option Nat) (solve : Bool) (only : Option 
       instance AND rows {sumBy (·.ands)}, multiplication rows {sumBy (·.muls)}, words {sumBy (·.words)}, \
       public words {sumBy (·.pub)}, Keccak-f calls of the keys {sumBy (·.kec)}; distinct templates' AND rows \
       {distinctBy (·.ands)}, words {distinctBy (·.words)}; memory table: {a.mreads} reads and \
-      {a.mwrites} writes over {a.tables} frames whose every block has a template, the table holds in {a.tablesOk}"
+      {a.mwrites} writes over {a.tables} frames whose every block has a template, the table holds in {a.tablesOk}; \
+      links of one block circuit (handed-in words the next template reads, by the route of the cut word): \
+      literal {a.lk[0]!}, handed-in {a.lk[1]!}, published {a.lk[2]!}"
   if let some o := outDir then
     -- one batch member per template: its satisfied instances side by side (`SegStack.stack`)
     let mut nm := 0
