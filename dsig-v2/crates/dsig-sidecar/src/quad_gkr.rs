@@ -13,7 +13,7 @@ use dsig_field::rng::XofRng;
 use dsig_field::Transcript;
 
 use crate::basefold::PAD_SLOTS;
-use crate::domain::{PAR_MIN_PAIRS, eq_table, eq_table_scaled, fold_scalar_in_place};
+use crate::domain::{PAR_MIN_PAIRS, eq_table, eq_table_scaled, fold_scalar_in_place, fill_scalars, fold_scalar_swap, zeroed_scalars};
 use crate::field::{PrimeField, Scalar};
 use crate::accel::{DeviceGkr, GkrJob, GkrWiring, SidecarAccelerator};
 use crate::linear_form::{LinearForm, push_slot_weight};
@@ -212,6 +212,10 @@ struct HostTables<'a, S: Scalar, L> {
     w_g: Vec<S>,
     f: Vec<S>,
     v: Vec<S>,
+    /// The buffers the folds alternate with `f` and `v` ([`fold_scalar_swap`]), reused by the
+    /// next phase's tables: the rounds of a proof touch no fresh pages after its first layer.
+    f_spare: Vec<S>,
+    v_spare: Vec<S>,
     j: usize,
     /// `v` is still `vals[j + 1]` (no fold yet).
     base: bool,
@@ -219,7 +223,23 @@ struct HostTables<'a, S: Scalar, L> {
 
 impl<'a, S: Scalar, L: QuadLayerOps<S::Base>> HostTables<'a, S, L> {
     fn new(layers: &'a [L], vals: &'a [Vec<S::Base>]) -> Self {
-        Self { layers, vals, w_g: Vec::new(), f: Vec::new(), v: Vec::new(), j: 0, base: true }
+        Self { layers, vals, w_g: Vec::new(), f: Vec::new(), v: Vec::new(), f_spare: Vec::new(), v_spare: Vec::new(), j: 0, base: true }
+    }
+
+    /// A zeroed table of `2^log_in` entries in the larger of `f`'s and its spare's memory; the
+    /// other becomes the spare.
+    fn phase_table(&mut self, log_in: usize) -> Vec<S> {
+        let (mut a, mut b) = (core::mem::take(&mut self.f), core::mem::take(&mut self.f_spare));
+        if a.capacity() < b.capacity() {
+            core::mem::swap(&mut a, &mut b);
+        }
+        self.f_spare = b;
+        let v = core::mem::take(&mut self.v);
+        if v.capacity() > self.v_spare.capacity() {
+            self.v_spare = v;
+        }
+        zeroed_scalars(&mut a, 1usize << log_in);
+        a
     }
 }
 
@@ -238,7 +258,7 @@ impl<S: Scalar, L: QuadLayerOps<S::Base>> LayerTables<S> for HostTables<'_, S, L
     }
 
     fn phase1(&mut self, j: usize) -> Result<(), GkrError> {
-        let mut a_tbl = par::fill_vec(1usize << self.layers[j].log_in(), S::ZERO, 1 << 14, |_, _| {});
+        let mut a_tbl = self.phase_table(self.layers[j].log_in());
         self.layers[j].accumulate_phase1(&self.w_g, &self.vals[j + 1], &mut a_tbl);
         (self.f, self.v, self.j, self.base) = (a_tbl, Vec::new(), j, true);
         Ok(())
@@ -246,7 +266,7 @@ impl<S: Scalar, L: QuadLayerOps<S::Base>> LayerTables<S> for HostTables<'_, S, L
 
     fn phase2(&mut self, j: usize, u_star: &[S]) -> Result<(), GkrError> {
         let eq_u = eq_table(u_star);
-        let mut h_tbl = par::fill_vec(1usize << self.layers[j].log_in(), S::ZERO, 1 << 14, |_, _| {});
+        let mut h_tbl = self.phase_table(self.layers[j].log_in());
         self.layers[j].accumulate_phase2(&self.w_g, &eq_u, &mut h_tbl);
         (self.f, self.v, self.j, self.base) = (h_tbl, Vec::new(), j, true);
         Ok(())
@@ -293,16 +313,18 @@ impl<S: Scalar, L: QuadLayerOps<S::Base>> LayerTables<S> for HostTables<'_, S, L
     }
 
     fn fold(&mut self, r: S) -> Result<(), GkrError> {
-        fold_scalar_in_place(&mut self.f, r);
+        fold_scalar_swap(&mut self.f, r, &mut self.f_spare);
         if self.base {
             let v_base = &self.vals[self.j + 1];
-            self.v = par::map_range(v_base.len() / 2, PAR_MIN_PAIRS, |i| {
+            let mut v = core::mem::take(&mut self.v_spare);
+            fill_scalars(&mut v, v_base.len() / 2, |i| {
                 let (v0, v1) = (v_base[2 * i], v_base[2 * i + 1]);
                 S::from_base(v0) + r.mul_base(v1 - v0)
             });
+            self.v = v;
             self.base = false;
         } else {
-            fold_scalar_in_place(&mut self.v, r);
+            fold_scalar_swap(&mut self.v, r, &mut self.v_spare);
         }
         Ok(())
     }
