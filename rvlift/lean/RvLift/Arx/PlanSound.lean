@@ -30,13 +30,22 @@ namespace RvLift.Arx
 open RvLift RvLift.Isa Dsig.Compiler.Arx
 open Dsig.Compiler.SlabPlan (AVal Outs Inst Iface Tier)
 
+/-- The port's memory after `A`'s accesses under `W`: the image with their writes. -/
+def AState.pmem (e : Elf) (W : Outs) (A : AState) : Mem := portMem e.initMem (A.acc.map (AAcc.eval W))
+
+/-- `A`'s accesses run against the image under `W` (`PortRun` at the keys the port holds). This is
+what the port's contract gives (`portRun_of_valid`). -/
+def AState.PortOk (e : Elf) (W : Outs) (A : AState) : Prop :=
+  PortRun e.portKey e.imageByte (A.acc.map (AAcc.eval W))
+
 /-- The machine state `s` is what `A` says, given every instance's output words `W`, and its
-output is the first `A.outLen` bytes of `pub`. -/
+output is the first `A.outLen` bytes of `pub`. Memory is the port's memory (`AState.pmem`) under
+`A`'s stores. -/
 structure Desc (e : Elf) (pub : List (BitVec 8)) (W : Outs) (A : AState) (s : State) : Prop where
   running : s.status = .running
   pc : s.pc = A.pc
   regs : ∀ r, s.reg r = (A.reg r).eval W
-  mem : s.mem = storeMem e.initMem (AVal.eval W) A.log
+  mem : s.mem = storeMem (A.pmem e W) (AVal.eval W) A.log
   input : s.input = []
   output : s.output = pub.take A.outLen
 
@@ -45,8 +54,31 @@ variable {e : Elf} {pub : List (BitVec 8)} {W : Outs} {A : AState} {s : State}
 
 theorem initMem_fun (he : e.imageOk = true) : e.initMem = e.imageByte := funext (initMem_eq e he)
 
-theorem byteC_ok (he : e.imageOk = true) (hd : Desc e pub W A s) {x : Word} {b : BitVec 8}
-    (h : A.byteC e x = some b) : s.mem x = b := by
+theorem PortRun.mono {ok ok' : Word → Bool} (h : ∀ k, ok k = true → ok' k = true) :
+    ∀ {P : Mem} {ops : List PW}, PortRun ok P ops → PortRun ok' P ops
+  | _, [], _ => trivial
+  | _, _ :: _, ⟨h1, h2, h3, h4⟩ => ⟨h _ h1, h2, h3, PortRun.mono h h4⟩
+
+/-- A byte no allowed cell holds keeps its value through the accesses. -/
+theorem portMem_far {ok : Word → Bool} {x : Word} (hx : ∀ k, ok k = true → ¬ (x - k).toNat < 8) :
+    ∀ {P : Mem} {ops : List PW}, PortRun ok P ops → portMem P ops x = P x
+  | _, [], _ => rfl
+  | P, o :: t, ⟨h1, _, _, h4⟩ => by
+    show portMem (P.write64 o.key o.wr) t x = P x
+    rw [portMem_far hx h4, RvLift.Isa.Mem.write64_apply, if_neg (hx _ h1)]
+
+/-- A byte of a non-writable segment is in no cell the port holds. -/
+theorem portKey_far {k x : Word} (hk : e.portKey k = true) (hx : (e.romByte x).isSome = true) :
+    ¬ (x - k).toNat < 8 := by
+  intro hlt
+  simp only [Elf.portKey, Bool.and_eq_true, List.all_eq_true, List.mem_range, Option.isNone_iff_eq_none] at hk
+  have := hk.2 _ hlt
+  rw [show k + BitVec.ofNat 64 (x - k).toNat = x by
+    rw [BitVec.ofNat_toNat, BitVec.setWidth_eq]; bv_omega] at this
+  rw [this] at hx; cases hx
+
+theorem byteC_ok (he : e.imageOk = true) (hd : Desc e pub W A s) (hp : A.PortOk e W) {x : Word}
+    {b : BitVec 8} (h : A.byteC e x = some b) : s.mem x = b := by
   rw [hd.mem, storeMem_apply]
   unfold AState.byteC at h
   split at h
@@ -59,10 +91,17 @@ theorem byteC_ok (he : e.imageOk = true) (hd : Desc e pub W A s) {x : Word} {b :
     · cases h
   · rename_i hr
     rw [hr]
-    simp only [Option.some.injEq] at h; subst h
-    exact initMem_eq e he x
+    unfold AState.imageC at h
+    split at h
+    · rename_i hc
+      simp only [Option.some.injEq] at h; subst h
+      rw [AState.pmem, initMem_fun he]
+      rcases Bool.or_eq_true_iff.1 hc with h0 | h0
+      · rw [List.isEmpty_iff.1 h0]; rfl
+      · exact portMem_far (fun k hk => portKey_far hk h0) hp
+    · cases h
 
-theorem srcOf_ok (he : e.imageOk = true) (hd : Desc e pub W A s) {src : Src} {v : AVal}
+theorem srcOf_ok (he : e.imageOk = true) (hd : Desc e pub W A s) (hp : A.PortOk e W) {src : Src} {v : AVal}
     (h : A.srcOf e src = some v) : srcVal s src = v.eval W := by
   cases src with
   | reg r =>
@@ -78,13 +117,13 @@ theorem srcOf_ok (he : e.imageOk = true) (hd : Desc e pub W A s) {src : Src} {v 
       intro i hi
       have hs := List.all_eq_true.1 hall i (List.mem_range.2 hi)
       obtain ⟨b, hb⟩ := Option.isSome_iff_exists.1 hs
-      rw [byteC_ok he hd hb, hb]; rfl
+      rw [byteC_ok he hd hp hb, hb]; rfl
     · split at h
       · rename_i r hf
         split at h
         · rename_i hr
           simp only [Option.some.injEq] at h; subst h
-          have := load_storeMem_some .ld e.initMem (AVal.eval W) A.log a r hf
+          have := load_storeMem_some .ld (A.pmem e W) (AVal.eval W) A.log a r hf
             (by rw [hr.1, hr.2]; simp [LOp.width, SWidth.bytes])
           simp only [LOp.load, LOp.ext, hr.1, BitVec.sub_self, BitVec.toNat_ofNat, Nat.zero_mod, Nat.mul_zero,
             BitVec.ushiftRight_zero] at this
@@ -240,26 +279,73 @@ theorem symA_ok (hd : Desc e pub W A s) {L : Lifted} {k : Nat} {y : Sym} {v : AV
     exact hd.regs r
   | off => simp [symA] at h
 
+theorem lift_cfg {cfg : Cfg} {pc : Word} {n : Nat} {dirs : List Bool} {L : Lifted}
+    (hL : lift cfg pc n dirs = some L) : L.cfg = cfg := by
+  unfold lift at hL
+  split at hL
+  · split at hL
+    · obtain ⟨σf, -, rfl⟩ := Option.map_eq_some_iff.1 hL; rfl
+    · cases hL
+  · cases hL
+
+theorem cellFree_of_portKey {cfg : Cfg} (hro : cfg.ro = fun x => (e.romByte x).isSome) {k : Word}
+    (hk : e.portKey k = true) : cellFree cfg k = true := by
+  have hk' := hk
+  simp only [Elf.portKey, Bool.and_eq_true, beq_iff_eq, List.all_eq_true, List.mem_range,
+    Option.isNone_iff_eq_none] at hk'
+  have hc : k &&& ~~~7 = k := aligned_self hk'.1
+  simp only [cellFree, hro, hc, List.all_eq_true, List.mem_range, Bool.not_eq_true']
+  intro i hi
+  simp [hk'.2 i hi]
+
 /-- **One instance.** If the machine state is what `A` says, the instance's program is the lift of
-its region with a configuration whose code is the ELF's, the receiver's checks pass, its input
-words are its links' values, its words are in the program's relation with its outputs `W[k]`, and
-its pinned output words hold, then after the region's length the machine state is what `A.next`
-says. -/
+its region with a configuration whose code is the ELF's and whose port configuration is `A`'s (the
+carried stores, the non-writable bytes), the receiver's checks pass, its input words are its links'
+values and its port reads, its words are in the program's relation with its outputs `W[k]`, and its
+pinned output words hold, then after the region's length the machine state is what `A.next` says,
+when every access up to the new abstract state's runs against the image (`AState.PortOk`). -/
 theorem inst_sound (he : e.imageOk = true) (hd : Desc e pub W A s) {cfg : Cfg} (hcode : cfg.code = e.codeWord)
+    (hro : cfg.ro = fun x => (e.romByte x).isSome)
     {pc : Word} {n : Nat} {dirs : List Bool} {L : Lifted} (hL : lift cfg pc n dirs = some L)
     (hc : A.check e cfg L.flat pc = true) {k : Nat} {A' : AState} (hnx : A.next L.flat k = some A')
     {P : List (Nat × Word)} (hp : A.pins L.flat pub = some P) {ls : List AVal} (hls : A.links e cfg.srcs = some ls)
-    {adv : List Word} (hrel : Rel L.prog (ls.map (AVal.eval W)) adv ((List.range L.prog.outputs.length).map (W k)))
-    (hpin : ∀ q ∈ P, W k q.1 = q.2) :
+    {adv : List Word}
+    (hrel : Rel L.prog (ls.map (AVal.eval W) ++ (List.range cfg.nport).map (fun j => W k (L.prog.outputs.length + j)))
+      adv ((List.range L.prog.outputs.length).map (W k)))
+    (hpin : ∀ q ∈ P, W k q.1 = q.2) (hport : A'.PortOk e W) :
     Desc e pub W A' (run n s).2 := by
   have hm := initMem_fun he
+  have hLc := lift_cfg hL
+  -- the new abstract state
+  unfold AState.next at hnx
+  split at hnx
+  case isFalse => cases hnx
+  rename_i hok
+  simp only [Option.some.injEq] at hnx; subst hnx
+  simp only [Bool.and_eq_true, List.all_eq_true] at hok
+  obtain ⟨⟨hregs, hlog⟩, hacc⟩ := hok
+  have hacc' : ∀ x ∈ L.fin.acc.toList, x.key ∈ L.prog.outputs ∧ ∀ w ∈ x.wr, w ∈ L.prog.outputs := by
+    intro x hx
+    rw [← Array.all_toList] at hacc
+    have := List.all_eq_true.1 hacc x (by simpa [Lifted.flat] using hx)
+    simp only [Bool.and_eq_true, List.contains_iff_mem, Option.all_eq_true] at this
+    exact ⟨by simpa [Lifted.flat] using this.1, fun w hw => by simpa [Lifted.flat] using this.2 w hw⟩
+  have hPA : A.PortOk e W := by
+    have := hport
+    simp only [AState.PortOk, List.map_append] at this
+    exact (PortRun.append.1 this).1
   rcases hcs : codeSpan L.fin.pcs with ⟨lo, len⟩
   have hc' := hc
   simp only [AState.check, Lifted.flat] at hc'
   rw [hcs] at hc'
   simp only [Bool.and_eq_true, beq_iff_eq, List.all_eq_true] at hc'
-  obtain ⟨⟨⟨hpc, hkn⟩, hspan⟩, hrom⟩ := hc'
+  obtain ⟨⟨⟨⟨⟨hpc, hkn⟩, hspan⟩, hrom⟩, hro'⟩, hcar⟩ := hc'
   -- the inputs
+  have hlen : ls.length = cfg.srcs.length := by
+    unfold AState.links at hls
+    split at hls
+    · simp only [Option.some.injEq] at hls; subst hls; simp
+    · cases hls
   have hinp' : ls.map (AVal.eval W) = cfg.srcs.map (srcVal s) := by
     unfold AState.links at hls
     split at hls
@@ -267,7 +353,7 @@ theorem inst_sound (he : e.imageOk = true) (hd : Desc e pub W A s) {cfg : Cfg} (
       simp only [Option.some.injEq] at hls; subst hls
       rw [List.map_map]; apply List.map_congr_left; intro x hx
       simp only [Function.comp]
-      rw [srcOf_ok he hd (getD_isSome (List.all_eq_true.1 hall x hx))]
+      rw [srcOf_ok he hd hPA (getD_isSome (List.all_eq_true.1 hall x hx))]
     · cases hls
   -- the known registers, code and read-only bytes
   have hknown : ∀ p ∈ cfg.known, s.reg p.1 = p.2 := by
@@ -280,8 +366,21 @@ theorem inst_sound (he : e.imageOk = true) (hd : Desc e pub W A s) {cfg : Cfg} (
     rw [hd.mem, read32_storeMem _ _ _ _ (fun r hr => by
       have := hspan r hr
       simp only [Bool.not_eq_true'] at this
-      exact overlaps_of_span r lo p len hb.1 hb.2 this), hm, hcode]
-    rfl
+      exact overlaps_of_span r lo p len hb.1 hb.2 this), hcode]
+    have hpm : (A.pmem e W).read32 p = e.initMem.read32 p := by
+      rcases Bool.or_eq_true_iff.1 hro' with h0 | h0
+      · simp only [AState.pmem, List.isEmpty_iff.1 h0]; rfl
+      · apply read32_congr
+        intro i hi
+        simp only [AState.pmem]
+        rw [← Array.all_toList] at h0
+        have hx : (e.romByte (p + BitVec.ofNat 64 i)).isSome = true := by
+          have := List.all_eq_true.1 h0 p hp'
+          simp only [List.all_eq_true, List.mem_range] at this
+          exact this i hi
+        rw [initMem_fun he]
+        exact portMem_far (fun k hk => portKey_far hk hx) hPA
+    rw [hpm, hm]; rfl
   have hrom' : ∀ x ∈ L.fin.roms.toList, s.mem x = (cfg.rom x).getD 0 := by
     intro x hx
     have hrom2 := hrom
@@ -291,106 +390,206 @@ theorem inst_sound (he : e.imageOk = true) (hd : Desc e pub W A s) {cfg : Cfg} (
     obtain ⟨hs, hb⟩ := this
     obtain ⟨b, hb'⟩ := Option.isSome_iff_exists.1 hs
     rw [hb'] at hb ⊢
-    exact byteC_ok he hd hb
+    exact byteC_ok he hd hPA hb
+  -- the port memory at the region's entry and the region's accesses
+  let P0 : Mem := if L.fin.flushed then A.pmem e W else s.mem
+  have hP0 : ∀ x, (∀ p ∈ cfg.carry, ¬ (x - p.1).toNat < p.2.bytes) → s.mem x = P0 x := by
+    intro x hx
+    simp only [P0]
+    split
+    · rename_i hfl
+      have hcar' : ∀ r ∈ A.log, ∃ p ∈ cfg.carry, carries r p = true := by
+        rw [hfl] at hcar
+        simpa [List.any_eq_true] using hcar
+      rw [hd.mem]
+      refine storeMem_far _ _ _ _ fun r hr => ?_
+      obtain ⟨p, hp, hw⟩ := hcar' r hr
+      have := hx p hp
+      have hb := bytes_le8 r.w; have hb' := bytes_le8 p.2
+      simp only [carries, decide_eq_true_eq] at hw
+      simp only [Rec.covers, decide_eq_false_iff_not]
+      intro hc
+      apply this
+      simp only [BitVec.toNat_sub] at hw hc ⊢
+      have := x.isLt; have := r.a.isLt; have := p.1.isLt
+      omega
+    · rfl
+  let out := (List.range L.prog.outputs.length).map (W k)
+  let inp := ls.map (AVal.eval W) ++ (List.range cfg.nport).map (fun j => W k (L.prog.outputs.length + j))
+  have hav : ∀ x ∈ L.fin.acc.toList, (accA L.flat k x).eval W = L.accVal s inp out x := by
+    intro x hx
+    obtain ⟨hk, hw⟩ := hacc' x hx
+    obtain ⟨r1, r2⟩ := lift_acc_rd hL x hx
+    have hrd : inp.getD x.rd 0 = W k (L.prog.outputs.length + (x.rd - cfg.srcs.length)) := by
+      simp only [inp]
+      rw [List.getD_eq_getElem?_getD, List.getElem?_append_right (by simp [hlen]; omega)]
+      simp [hlen, List.getElem?_range (show x.rd - cfg.srcs.length < cfg.nport by omega)]
+    simp only [accA, AAcc.eval, Lifted.accVal, Lifted.flat, hLc]
+    simp only [PW.mk.injEq]
+    refine ⟨?_, ?_, ?_⟩
+    · simp only [AVal.eval, Lifted.outVal]
+      exact (getD_range_map (List.idxOf_lt_length_of_mem hk)).symm
+    · simp only [AVal.eval]; exact hrd.symm
+    · cases hx2 : x.wr with
+      | none => simp only [AVal.eval]; exact hrd.symm
+      | some w =>
+        have hw' := hw w (by simp [hx2])
+        simp only [AVal.eval, Lifted.outVal]
+        exact (getD_range_map (List.idxOf_lt_length_of_mem hw')).symm
+  have hregion : PortRun (cellFree cfg) P0 (L.fin.acc.toList.map (L.accVal s inp out)) := by
+    cases hfl : L.fin.flushed
+    case false => rw [lift_acc_flushed hL hfl]; trivial
+    simp only [P0, hfl, ite_true]
+    have := hport
+    simp only [AState.PortOk, List.map_append] at this
+    have h2 := (PortRun.append.1 this).2
+    rw [List.map_map] at h2
+    rw [show L.fin.acc.toList.map (L.accVal s inp out) =
+        L.flat.fin.acc.toList.map (AAcc.eval W ∘ accA L.flat k) by
+      simp only [Lifted.flat]
+      exact (List.map_congr_left fun x hx => hav x hx).symm]
+    rw [AState.pmem, initMem_fun he]
+    exact PortRun.mono (fun _ hk => cellFree_of_portKey hro hk) h2
   -- the pinned words
   unfold AState.pins at hp
   dsimp only at hp
   split at hp
-  · rename_i hpo
-    simp only [Option.some.injEq] at hp; subst hp
-    have hcond : ∀ q < L.fin.conds.size, ((List.range L.prog.outputs.length).map (W k)).getD q 0 = 1 :=
-      fun q hq => (getD_range_map (Nat.lt_of_lt_of_le hq (conds_le hL))).trans <|
-      hpin (q, 1) (List.mem_append_left _ (List.mem_map.2 ⟨q, List.mem_range.2 hq, rfl⟩))
-    obtain ⟨_, a1, a2, a3, a4, a5, a6⟩ := lift_out hL s hd.running (by rw [hd.pc, hpc]) _ adv _ hinp'
-      hknown hcode' hrom' hrel hcond
-    unfold AState.next at hnx
-    split at hnx
-    · rename_i hok
-      simp only [Option.some.injEq] at hnx; subst hnx
-      simp only [Bool.and_eq_true, List.all_eq_true] at hok
-      obtain ⟨hregs, hlog⟩ := hok
-      refine ⟨a1, a2, fun r => ?_, ?_, by rw [a5, hd.input], ?_⟩
-      · -- registers
-        rw [a3]
-        by_cases h0 : r = 0
-        · subst h0
-          simp [St.rd, Lifted.outVal, AState.reg, AVal.eval, Sym.val]
-        · have hr := r.isLt
-          have hs := hregs r (List.mem_finRange r)
-          rw [flat_rd] at hs
-          simp only [AState.reg, h0, ite_false, List.getD_eq_getElem?_getD, List.getElem?_map,
-            List.getElem?_range hr, Option.map_some, Option.getD_some, hr, dite_true, Fin.eta]
-          rw [flat_rd]
-          exact symA_ok hd (getD_isSome hs)
-      · -- memory
-        rw [a4, hd.mem]
-        show _ = storeMem e.initMem (AVal.eval W) (A.log.filter (fun r => !L.fin.log.any fun x => r.within x) ++
-          L.fin.log.map fun r => { a := r.a, w := r.w, y := (symA L k A r.y).getD (AVal.const 0) })
-        rw [storeMem_dropAll, storeMem_append, storeMem_map]
-        · intro r hr
-          refine ⟨rfl, rfl, ?_⟩
-          exact (symA_ok hd (getD_isSome (hlog r hr))).symm
-        · intro r _ hkr
-          simp only [Bool.not_eq_false', List.any_eq_true] at hkr
-          obtain ⟨r', hr', hw⟩ := hkr
-          exact ⟨_, List.mem_map_of_mem hr', hw⟩
-      · -- output
-        rw [a6, hd.output]
-        simp only [Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at hpo
-        obtain ⟨hlen, hall⟩ := hpo
-        have hlen' : A.outLen + L.fin.out.size ≤ pub.length := hlen
-        show _ = List.take (A.outLen + L.fin.out.size) pub
-        rw [List.take_add]
-        congr 1
-        apply List.ext_getElem
-        · simp only [List.length_map, Array.length_toList, List.length_take, List.length_drop]; omega
-        · intro j h1 h2
-          simp only [List.length_map, Array.length_toList] at h1
-          simp only [List.getElem_map, List.getElem_take, List.getElem_drop]
-          have hmem : (L.fin.out.toList[j]'(by simpa using h1), j) ∈ L.fin.out.toList.zipIdx :=
-            List.mem_zipIdx_iff_getElem?.2 (by simp)
-          have hj := hall _ hmem
-          have hjl : A.outLen + j < pub.length := by omega
-          have hpub : pub.getD (A.outLen + j) 0 = pub[A.outLen + j]'hjl := by
-            rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hjl]; rfl
-          generalize hy : L.fin.out.toList[j]'(by simpa using h1) = y at hj hmem
-          cases y with
-          | const c =>
-            simp only [beq_iff_eq] at hj
-            show c.setWidth 8 = _
-            rw [hj, hpub]
-          | reg i nz =>
-            have hq := hpin (L.prog.outputs.idxOf i, (pub.getD (A.outLen + j) 0).setWidth 64)
-              (List.mem_append_right _ (List.mem_filterMap.2 ⟨_, hmem, rfl⟩))
-            have hi : i ∈ L.prog.outputs := of_decide_eq_true hj
-            show (((List.range L.prog.outputs.length).map (W k)).getD (L.prog.outputs.idxOf i) 0).setWidth 8 = _
-            rw [getD_range_map (List.idxOf_lt_length_of_mem hi), hq, BitVec.setWidth_setWidth_of_le _ (by decide), BitVec.setWidth_eq, hpub]
-          | init r => simp at hj
-          | off => simp at hj
-    · cases hnx
-  · cases hp
+  case isFalse => cases hp
+  rename_i hpo
+  simp only [Option.some.injEq] at hp; subst hp
+  have hcond : ∀ q < L.fin.conds.size, out.getD q 0 = 1 :=
+    fun q hq => (getD_range_map (Nat.lt_of_lt_of_le hq (conds_le hL))).trans <|
+    hpin (q, 1) (List.mem_append_left _ (List.mem_map.2 ⟨q, List.mem_range.2 hq, rfl⟩))
+  obtain ⟨_, a1, a2, a3, a4, a5, a6⟩ := lift_out hL s hd.running (by rw [hd.pc, hpc]) inp adv out
+    (prd := (List.range cfg.nport).map (fun j => W k (L.prog.outputs.length + j))) (hinp := by simp only [inp, hinp'])
+    (hprd := by simp) (hknown := hknown) (hcode := hcode') (hrom := hrom') (hrel := hrel) (hcond := hcond)
+    (P0 := P0) (hP0 := hP0) (hport := hregion)
+  refine ⟨a1, a2, fun r => ?_, ?_, by rw [a5, hd.input], ?_⟩
+  · -- registers
+    rw [a3]
+    by_cases h0 : r = 0
+    · subst h0
+      simp [St.rd, Lifted.outVal, AState.reg, AVal.eval, Sym.val]
+    · have hr := r.isLt
+      have hs := hregs r (List.mem_finRange r)
+      rw [flat_rd] at hs
+      simp only [AState.reg, h0, ite_false, List.getD_eq_getElem?_getD, List.getElem?_map,
+        List.getElem?_range hr, Option.map_some, Option.getD_some, hr, dite_true, Fin.eta]
+      rw [flat_rd]
+      exact symA_ok hd (getD_isSome hs)
+  · -- memory
+    rw [a4]
+    have hmap : ∀ M, storeMem M (L.outVal s out) L.fin.log =
+        storeMem M (AVal.eval W) (L.fin.log.map fun r => { r with y := (symA L.flat k A r.y).getD (AVal.const 0) }) :=
+      fun M => (storeMem_map M (AVal.eval W) (L.outVal s out) _ L.fin.log
+        (fun r hr => ⟨rfl, rfl, (symA_ok hd (getD_isSome (hlog r hr))).symm⟩)).symm
+    rw [hmap]
+    cases hfl : L.fin.flushed
+    · -- no access: the stores go on over the carried ones
+      have he0 := lift_acc_flushed hL hfl
+      simp only [AState.pmem, Lifted.flat, hfl, he0, Bool.false_eq_true, ite_false, Array.toList_empty,
+        List.map_nil, List.append_nil]
+      rw [storeMem_dropAll, storeMem_append, ← AState.pmem, ← hd.mem]
+      intro r _ hkr
+      simp only [Bool.not_eq_false', List.any_eq_true] at hkr
+      obtain ⟨r', hr', hw⟩ := hkr
+      exact ⟨_, List.mem_map_of_mem hr', hw⟩
+    · -- the stores went into the port: memory is the port's after every access, under the new stores
+      simp only [AState.pmem, Lifted.flat, hfl, ite_true, List.nil_append, P0, List.map_append, portMem_append]
+      congr 2
+      rw [List.map_map]
+      exact List.map_congr_left fun x hx => (hav x hx).symm
+  · -- output
+    rw [a6, hd.output]
+    simp only [Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at hpo
+    obtain ⟨hlen, hall⟩ := hpo
+    have hlen' : A.outLen + L.fin.out.size ≤ pub.length := hlen
+    show _ = List.take (A.outLen + L.fin.out.size) pub
+    rw [List.take_add]
+    congr 1
+    apply List.ext_getElem
+    · simp only [List.length_map, Array.length_toList, List.length_take, List.length_drop]; omega
+    · intro j h1 h2
+      simp only [List.length_map, Array.length_toList] at h1
+      simp only [List.getElem_map, List.getElem_take, List.getElem_drop]
+      have hmem : (L.fin.out.toList[j]'(by simpa using h1), j) ∈ L.fin.out.toList.zipIdx :=
+        List.mem_zipIdx_iff_getElem?.2 (by simp)
+      have hj := hall _ hmem
+      have hjl : A.outLen + j < pub.length := by omega
+      have hpub : pub.getD (A.outLen + j) 0 = pub[A.outLen + j]'hjl := by
+        rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hjl]; rfl
+      generalize hy : L.fin.out.toList[j]'(by simpa using h1) = y at hj hmem
+      cases y with
+      | const c =>
+        simp only [beq_iff_eq] at hj
+        show c.setWidth 8 = _
+        rw [hj, hpub]
+      | reg i nz =>
+        have hq := hpin (L.prog.outputs.idxOf i, (pub.getD (A.outLen + j) 0).setWidth 64)
+          (List.mem_append_right _ (List.mem_filterMap.2 ⟨_, hmem, rfl⟩))
+        have hi : i ∈ L.prog.outputs := of_decide_eq_true hj
+        show (out.getD (L.prog.outputs.idxOf i) 0).setWidth 8 = _
+        rw [getD_range_map (List.idxOf_lt_length_of_mem hi), hq, BitVec.setWidth_setWidth_of_le _ (by decide), BitVec.setWidth_eq, hpub]
+      | init r => simp at hj
+      | off => simp at hj
 
 end
 
 /-! ## The segment tier -/
 
-/-- What an instance's `ArxCo` proof establishes of its program: its words are in the program's
-relation for some advice words, with its linked inputs and its outputs. -/
-def progRel : Dsig.Compiler.SlabPlan.Rel (Prog 64) :=
-  fun p ins outs => ∃ adv, Rel p ins adv ((List.range p.outputs.length).map outs)
+/-- What an instance's `ArxCo` proof establishes of its program with `np` port reads: its words are
+in the program's relation for some advice words, with its linked inputs, then its port reads (its
+words after its outputs), and its outputs. -/
+def progRel : Dsig.Compiler.SlabPlan.Rel (Prog 64 × Nat) :=
+  fun t ins outs => ∃ adv, Rel t.1 (ins ++ (List.range t.2).map fun j => outs (t.1.outputs.length + j)) adv
+    ((List.range t.1.outputs.length).map outs)
+
+theorem PortOk.of_prefix {e : Elf} {W : Outs} {A A' : AState} (h : ∃ t, A'.acc = A.acc ++ t)
+    (hp : A'.PortOk e W) : A.PortOk e W := by
+  obtain ⟨t, ht⟩ := h
+  simp only [AState.PortOk, ht, List.map_append] at hp
+  exact (PortRun.append.1 hp).1
+
+theorem next_acc {L : Lifted} {k : Nat} {A A' : AState} (h : A.next L k = some A') : ∃ t, A'.acc = A.acc ++ t := by
+  unfold AState.next at h
+  split at h
+  · simp only [Option.some.injEq] at h; subst h; exact ⟨_, rfl⟩
+  · cases h
+
+theorem expandReps_acc {e : Elf} {pub : List (BitVec 8)} {g : Seg} {cfg : Cfg} {L : Lifted} :
+    ∀ (r k : Nat) (A A' : AState) (xs : List (Inst (Prog 64 × Nat))),
+      expandReps e pub g cfg L r k A = some (A', xs) → ∃ t, A'.acc = A.acc ++ t
+  | 0, _, A, A', xs, h => by
+    simp only [expandReps, Option.some.injEq, Prod.mk.injEq] at h
+    obtain ⟨rfl, rfl⟩ := h; exact ⟨[], by simp⟩
+  | r + 1, k, A, A', xs, h => by
+    simp only [expandReps] at h
+    split at h
+    · split at h
+      · rename_i ls ps A1 _ _ hnx
+        obtain ⟨⟨A2, ys⟩, hy, he2⟩ := Option.map_eq_some_iff.1 h
+        simp only [Prod.mk.injEq] at he2
+        obtain ⟨rfl, rfl⟩ := he2
+        obtain ⟨t1, h1⟩ := next_acc hnx
+        obtain ⟨t2, h2⟩ := expandReps_acc r (k + 1) A1 A2 ys hy
+        exact ⟨t1 ++ t2, by rw [h2, h1, List.append_assoc]⟩
+      · cases h
+    · cases h
 
 theorem expandReps_sound {e : Elf} (he : e.imageOk = true) {pub : List (BitVec 8)} {W : Outs}
-    {g : Seg} {cfg : Cfg} (hcode : cfg.code = e.codeWord) (hsrcs : cfg.srcs = g.srcs) {L0 : Lifted}
+    {g : Seg} {cfg : Cfg} (hcode : cfg.code = e.codeWord) (hsrcs : cfg.srcs = g.srcs) (hnp : cfg.nport = g.nport)
+    (hro : cfg.ro = fun x => (e.romByte x).isSome) {L0 : Lifted}
     (hL : lift cfg g.pc g.n g.dirs = some L0) :
-    ∀ (r k : Nat) (A A' : AState) (xs : List (Inst (Prog 64))),
+    ∀ (r k : Nat) (A A' : AState) (xs : List (Inst (Prog 64 × Nat))),
       expandReps e pub g cfg L0.flat r k A = some (A', xs) →
       (∀ j (h : j < xs.length), (xs[j]).Ok progRel W (k + j)) →
-      ∀ s, Desc e pub W A s → Desc e pub W A' (run (r * g.n) s).2
-  | 0, k, A, A', xs, h, _, s, hd => by
+      ∀ s, (A.PortOk e W → Desc e pub W A s) → A'.PortOk e W → Desc e pub W A' (run (r * g.n) s).2
+  | 0, k, A, A', xs, h, _, s, hd, hp => by
     simp only [expandReps, Option.some.injEq, Prod.mk.injEq] at h
     obtain ⟨rfl, rfl⟩ := h
-    simpa [run, runFrom] using hd
-  | r + 1, k, A, A', xs, h, hok, s, hd => by
+    simpa [run, runFrom] using hd hp
+  | r + 1, k, A, A', xs, h, hok, s, hd, hp => by
+    have hacc := expandReps_acc (r + 1) k A A' xs h
     simp only [expandReps] at h
     split at h
     · rename_i hc
@@ -401,10 +600,12 @@ theorem expandReps_sound {e : Elf} (he : e.imageOk = true) {pub : List (BitVec 8
         obtain ⟨rfl, rfl⟩ := he2
         obtain ⟨⟨adv, hrel⟩, hpin⟩ := hok 0 (by simp)
         simp only [List.getElem_cons_zero, Nat.add_zero] at hrel hpin
-        have hd' := inst_sound he hd hcode hL hc hnx hps (by rw [hsrcs]; exact hls) hrel hpin
-        have := expandReps_sound he hcode hsrcs hL r (k + 1) A1 A2 ys hy (fun j hj => by
+        have hd' : A1.PortOk e W → Desc e pub W A1 (run g.n s).2 := fun hp1 =>
+          inst_sound he (hd (PortOk.of_prefix (next_acc hnx) hp1)) hcode hro hL hc hnx hps
+            (by rw [hsrcs]; exact hls) (by rw [hnp]; exact hrel) hpin hp1
+        have := expandReps_sound he hcode hsrcs hnp hro hL r (k + 1) A1 A2 ys hy (fun j hj => by
           have := hok (j + 1) (by simp; omega)
-          simpa [Nat.add_assoc, Nat.add_comm 1 j] using this) _ hd'
+          simpa [Nat.add_assoc, Nat.add_comm 1 j] using this) _ hd' hp
         rwa [show (r + 1) * g.n = g.n + r * g.n by rw [Nat.succ_mul, Nat.add_comm], run_add]
       · cases h
     · cases h
@@ -418,15 +619,17 @@ theorem Leads.trans {s₁ s₂ s₃ : State} : Leads s₁ s₂ → Leads s₂ s�
   | ⟨a, ha⟩, ⟨b, hb⟩ => ⟨a + b, by rw [run_add, ha, hb]⟩
 
 /-- The RISC-V machine's interface to the plan protocol: the receiver's abstract states, and
-`Desc`. -/
-def iface (e : Elf) (pub : List (BitVec 8)) : Iface State := ⟨AState, fun A W s => Desc e pub W A s⟩
+`Desc` under the run of the accesses so far (`AState.PortOk`), which the port's contract gives at
+the end (`portRun_of_valid`). -/
+def iface (e : Elf) (pub : List (BitVec 8)) : Iface State :=
+  ⟨AState, fun A W s => A.PortOk e W → Desc e pub W A s⟩
 
 /-- **The segment tier.** A region is a segment (`Seg`); it expands by `segNext` (its region lifted
 once at the abstract state where it starts, then its `reps` instances), and each instance's
-template is the lifted program, proved by its `ArxCo` instance (`progRel`). `sound` is
-`expandReps_sound`, which rests on `inst_sound` and `lift_out`. -/
+template is the lifted program with its port reads, proved by its `ArxCo` instance (`progRel`).
+`sound` is `expandReps_sound`, which rests on `inst_sound` and `lift_out`. -/
 def liftTier {e : Elf} (he : e.imageOk = true) (pub : List (BitVec 8)) :
-    Tier Leads (iface e pub) (Prog 64) progRel where
+    Tier Leads (iface e pub) (Prog 64 × Nat) progRel where
   Region := Seg
   next := segNext e pub
   sound := by
@@ -434,7 +637,7 @@ def liftTier {e : Elf} (he : e.imageOk = true) (pub : List (BitVec 8)) :
     simp only [segNext] at hn
     split at hn
     · rename_i L hL
-      exact ⟨_, ⟨_, rfl⟩, expandReps_sound he rfl rfl hL g.reps k A A' xs hn hok s hd⟩
+      exact ⟨_, ⟨_, rfl⟩, expandReps_sound he rfl rfl rfl rfl hL g.reps k A A' xs hn hok s hd⟩
     · cases hn
 
 theorem init_desc (e : Elf) (pub : List (BitVec 8)) (W : Outs) :
@@ -451,24 +654,34 @@ theorem init_desc (e : Elf) (pub : List (BitVec 8)) (W : Outs) :
     · have : r ≠ 2 := fun h => h2 (by rw [h]; rfl)
       simp [h2, this, AVal.eval]
 
-
 /-- At the exit call with code `0` and all of `pub` written, one step halts with code `0` and the
 output `pub`. -/
 theorem exits_halts {e : Elf} (he : e.imageOk = true) {pub : List (BitVec 8)} {W : Outs} {A : AState}
-    {s : State} (hd : Desc e pub W A s) (hex : A.exits e pub = true) :
+    {s : State} (hd : Desc e pub W A s) (hp : A.PortOk e W) (hex : A.exits e pub = true) :
     (run 1 s).2.status = .halted 0 ∧ (run 1 s).2.output = pub := by
   simp only [AState.exits, Bool.and_eq_true] at hex
-  obtain ⟨⟨⟨⟨⟨hal, hdec⟩, h7⟩, h0⟩, hlen⟩, hlog⟩ := hex
+  obtain ⟨⟨⟨⟨⟨⟨hal, hdec⟩, h7⟩, h0⟩, hlen⟩, hlog⟩, hro⟩ := hex
   have hdec := beq_iff_eq.1 hdec
   have h7 := beq_iff_eq.1 h7
   have h0 := beq_iff_eq.1 h0
   have hlen := beq_iff_eq.1 hlen
   have hlog : ∀ r ∈ A.log, r.overlaps A.pc 4 = false := fun r hr => by
     simpa using List.all_eq_true.1 hlog r hr
+  have hpm : (A.pmem e W).read32 A.pc = e.initMem.read32 A.pc := by
+    rcases Bool.or_eq_true_iff.1 hro with h0 | h0
+    · simp only [AState.pmem, List.isEmpty_iff.1 h0]; rfl
+    · apply read32_congr
+      intro i hi
+      simp only [AState.pmem]
+      have hx : (e.romByte (A.pc + BitVec.ofNat 64 i)).isSome = true := by
+        simp only [List.all_eq_true, List.mem_range] at h0
+        exact h0 i hi
+      rw [initMem_fun he]
+      exact portMem_far (fun k hk => portKey_far hk hx) hp
   have hf : Fetched s .ecall := by
     refine ⟨hd.running, by rw [hd.pc]; exact hal, ?_⟩
     show decode (s.mem.read32 s.pc) = _
-    rw [hd.mem, hd.pc, read32_storeMem _ _ _ _ hlog, initMem_fun he]
+    rw [hd.mem, hd.pc, read32_storeMem _ _ _ _ hlog, hpm, initMem_fun he]
     exact hdec
   have hs := step_exit hf (by rw [hd.regs, h7]; rfl)
   have h1 : (run 1 s).2 = step s := by simp [run, runFrom, hd.running]
@@ -483,35 +696,41 @@ theorem exits_halts {e : Elf} (he : e.imageOk = true) {pub : List (BitVec 8)} {W
 /-- **A plan of any tier over the RISC-V interface is a run.** For every tier `t` over `iface e pub`
 (the segment tier, the one-instruction tier, their sum) and every plan: if the receiver's
 `t.expand` from `AState.init e` gives the final abstract state `Af` and its instances, `Af` is the
-exit call with code `0` and all of `pub` written (`AState.exits`), and every instance holds of the
-outputs `W`, then the machine run from the ELF's initial state halts with exit code `0` and has
-written exactly `pub`. A corollary of `Dsig.Compiler.SlabPlan.Tier.plan_run`. Who discharges the
-hypotheses: `he` is checked by `Elf.parse`; `hx` and `hex` are the receiver's computations; `hok`
-is `planKey_sat` of a witness of the plan's key. -/
+exit call with code `0` and all of `pub` written (`AState.exits`), every instance holds of the
+outputs `W`, and the plan's port accesses under `W` meet the port's contract (`PortValid`), then the
+machine run from the ELF's initial state halts with exit code `0` and has written exactly `pub`. A
+corollary of `Dsig.Compiler.SlabPlan.Tier.plan_run`. Who discharges the hypotheses: `he` is
+checked by `Elf.parse`; `hx` and `hex` are the receiver's computations; `hok` is `planKey_sat` of
+a witness of the plan's key; `hport` is the memory argument's (`MemRel`, through the key's `rvmem`
+call: `RvLift.Arx.rvKey_sat`), and holds of the empty list when the plan makes no access. -/
 theorem tier_run {e : Elf} (he : e.imageOk = true) {pub : List (BitVec 8)} {T : Type}
     {rel : Dsig.Compiler.SlabPlan.Rel T} (t : Tier Leads (iface e pub) T rel) {plan : List t.Region}
     {Af : AState} {insts : List (Inst T)} (hx : t.expand (AState.init e) 0 plan = some (Af, insts))
-    (hex : Af.exits e pub = true) (W : Outs) (hok : ∀ k (h : k < insts.length), (insts[k]).Ok rel W k) :
+    (hex : Af.exits e pub = true) (W : Outs) (hok : ∀ k (h : k < insts.length), (insts[k]).Ok rel W k)
+    (hport : PortValid e (Af.acc.map (AAcc.eval W))) :
     ∃ N, (run N (e.initState [])).2.status = .halted 0 ∧ (run N (e.initState [])).2.output = pub := by
   obtain ⟨_, ⟨n, rfl⟩, hd⟩ := t.plan_run Leads.refl (fun _ _ _ => Leads.trans) plan _ 0 Af insts hx W _
-    (fun j hj => by simpa using hok j hj) (init_desc e pub W)
-  obtain ⟨h1, h2⟩ := exits_halts he hd hex
+    (fun j hj => by simpa using hok j hj) (fun _ => init_desc e pub W)
+  have hp : Af.PortOk e W := portRun_of_valid hport
+  obtain ⟨h1, h2⟩ := exits_halts he (hd hp) hp hex
   exact ⟨n + 1, by rw [run_add]; exact h1, by rw [run_add]; exact h2⟩
 
 /-- **The whole run.** If the receiver's expansion of `plan` by the segment tier succeeds and ends
-at the exit call with code `0` and all of `pub` written, and every instance's words are in its
-program's relation (`progRel`: some advice words, its links' values as inputs, `W k` as outputs) with
-its pinned outputs as pinned, then the machine run from the ELF's initial state halts with exit code
-`0` and has written exactly `pub`. `tier_run` at `liftTier`. -/
+at the exit call with code `0` and all of `pub` written, every instance's words are in its
+program's relation (`progRel`: some advice words, its links' values and its port reads as inputs,
+`W k` as outputs) with its pinned outputs as pinned, and the port's accesses meet its contract,
+then the machine run from the ELF's initial state halts with exit code `0` and has written exactly
+`pub`. `tier_run` at `liftTier`. -/
 theorem plan_sound {e : Elf} (he : e.imageOk = true) {pub : List (BitVec 8)} {plan : List Seg}
-    {Af : AState} {insts : List (Inst (Prog 64))}
+    {Af : AState} {insts : List (Inst (Prog 64 × Nat))}
     (hx : (liftTier he pub).expand (AState.init e) 0 plan = some (Af, insts))
     (hex : Af.exits e pub = true) (W : Outs)
-    (hok : ∀ k (h : k < insts.length), (insts[k]).Ok progRel W k) :
+    (hok : ∀ k (h : k < insts.length), (insts[k]).Ok progRel W k)
+    (hport : PortValid e (Af.acc.map (AAcc.eval W))) :
     ∃ N, (run N (e.initState [])).2.status = .halted 0 ∧ (run N (e.initState [])).2.output = pub :=
-  tier_run he (liftTier he pub) hx hex W hok
+  tier_run he (liftTier he pub) hx hex W hok hport
 
 #assert_std_axioms plan_sound tier_run exits_halts liftTier expandReps_sound inst_sound srcOf_ok byteC_ok
-  symA_ok overlaps_of_span codeSpan_mem run_add init_desc conds_le
+  symA_ok overlaps_of_span codeSpan_mem run_add init_desc conds_le portMem_far PortRun.mono expandReps_acc
 
 end RvLift.Arx

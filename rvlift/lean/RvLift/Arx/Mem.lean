@@ -295,4 +295,41 @@ theorem storeMem_drop (m : Mem) (val : α → Word) (log : List (Rec α)) (r : R
     · rw [covers_within (by simpa using hw) h'] at hc; cases hc
   · rfl
 
+/-! ## The memory port
+
+A port access is three words: the cell's key (an aligned address), the word read, the word written.
+`portMem P ops` is byte memory `P` after the accesses' writes, in order; `PortRun ok P ops` says the
+accesses run against `P`: each key is aligned and allowed by `ok`, each access reads its cell's word
+in the memory the earlier accesses left, then writes its word. -/
+
+/-- A port access's words. -/
+structure PW where
+  key : Word
+  rd : Word
+  wr : Word
+  deriving DecidableEq, Repr
+
+/-- The memory after the accesses' writes, in order. -/
+def portMem (P : Mem) (ops : List PW) : Mem := ops.foldl (fun P o => P.write64 o.key o.wr) P
+
+/-- **The accesses run against `P`**: each key aligned and allowed by `ok`, each read the cell's
+word in the memory the earlier accesses left. -/
+def PortRun (ok : Word → Bool) : Mem → List PW → Prop
+  | _, [] => True
+  | P, o :: t => ok o.key = true ∧ o.key &&& 7 = 0 ∧ o.rd = P.read64 o.key ∧ PortRun ok (P.write64 o.key o.wr) t
+
+theorem portMem_append (P : Mem) (l t : List PW) : portMem P (l ++ t) = portMem (portMem P l) t := by
+  simp [portMem, List.foldl_append]
+
+theorem PortRun.append {ok : Word → Bool} : ∀ {P : Mem} {l t : List PW},
+    PortRun ok P (l ++ t) ↔ PortRun ok P l ∧ PortRun ok (portMem P l) t
+  | P, [], t => by simp [PortRun, portMem]
+  | P, o :: l, t => by
+    simp only [List.cons_append, PortRun]
+    rw [PortRun.append]
+    simp only [portMem, List.foldl_cons]
+    constructor
+    · rintro ⟨h1, h2, h3, h4, h5⟩; exact ⟨⟨h1, h2, h3, h4⟩, h5⟩
+    · rintro ⟨⟨h1, h2, h3, h4⟩, h5⟩; exact ⟨h1, h2, h3, h4, h5⟩
+
 end RvLift.Arx
