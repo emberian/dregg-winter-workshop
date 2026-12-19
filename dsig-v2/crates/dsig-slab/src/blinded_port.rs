@@ -174,6 +174,21 @@ pub fn salt_words(salt: &PortSalt256) -> [u64; 4] {
     core::array::from_fn(|j| u64::from_le_bytes(salt[8 * j..8 * j + 8].try_into().unwrap()))
 }
 
+/// The buyer leg ([`BUYER_LEG_SLBC`]) on fixed values: its public words (the anchor's seven words)
+/// and a satisfying witness (inner words `[900000, 887500, 37500, 0xA55E0042, 12500, 4200, 50000]`,
+/// port words 3 to 5, salt `0x5a` bytes). A small word-only circuit with a touched wiring block,
+/// which `examples/wiring_statement.rs` and dsig-sheetpan's verified cycle leaf test prove.
+pub fn buyer_leg_fixture() -> (Vec<u64>, Vec<u64>) {
+    let y = [0xA55E_0042u64, 12_500, 4200];
+    let inner = [900_000, 900_000 - y[1], 50_000 - y[1], y[0], y[1], y[2], 50_000];
+    let salt = [0x5au8; BLIND_PORT_SALT_BYTES];
+    let port: Vec<u64> = [3, 4, 5].iter().map(|&i| inner[i]).collect();
+    let anchor = compute_blinded_port_anchor(&port, &salt);
+    let trace = turboshake12_commit_trace(&encode_blinded_port_preimage(&port, &salt), BLIND_PORT_DOMAIN_BYTE)
+        .expect("a port of three words hashes in one block");
+    (digest50_pub_words(&anchor).to_vec(), [inner.as_slice(), &salt_words(&salt), &trace].concat())
+}
+
 /// Errors produced by blinded-port proving or verification.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BlindedPortError {
