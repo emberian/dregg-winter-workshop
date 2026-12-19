@@ -30,6 +30,8 @@ pub mod libra;
 #[cfg(feature = "std")]
 pub mod arena;
 #[cfg(feature = "std")]
+pub mod huge_alloc;
+#[cfg(feature = "std")]
 pub mod memstat;
 #[cfg(feature = "alloc")]
 pub mod merkle;
