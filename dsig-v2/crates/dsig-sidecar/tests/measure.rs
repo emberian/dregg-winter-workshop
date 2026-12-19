@@ -145,12 +145,14 @@ fn run_batch<B: dsig_sidecar::PrimeField, S: dsig_sidecar::Scalar<Base = B>>(
     let (pubs, proof) = sc.prove::<S>(&copies, &mut rng).unwrap();
     let prove = t1.elapsed().as_secs_f64() * 1e3;
     let _ = dsig_sidecar::op_count::take();
+    let _ = dsig_sidecar::op_count::take_split();
     let t2 = Instant::now();
     sc.verify(&pubs, &proof).unwrap();
     let verify = t2.elapsed().as_secs_f64() * 1e3;
     // Base-field multiplications and Keccak-p permutations of the verifier (zero unless built
     // with `--features op-count`).
     let (muls, perms) = dsig_sidecar::op_count::take();
+    print_split(label, n, &dsig_sidecar::op_count::take_split(), &proof);
     let bytes = proof.byte_len(&sc);
     // The commitment, GKR and opening bytes (a table opening's are left out), for comparing builds.
     let mut wire = proof.commitment.root.clone();
@@ -164,6 +166,53 @@ fn run_batch<B: dsig_sidecar::PrimeField, S: dsig_sidecar::Scalar<Base = B>>(
         bytes as f64 / n as f64,
         short_digest(&wire),
         peak_rss(),
+    );
+}
+
+/// The verifier's work by purpose ([`dsig_sidecar::op_count::take_split`], all zero without
+/// `--features op-count`): multiplications, Keccak-p[1600, 12] permutations and challenges drawn
+/// per region, each marked `pub` when its products read only the circuit, the public input and the
+/// challenges; then the field elements the verifier reads from the proof, by part. One line each,
+/// prefixed `split`, for a log to keep.
+fn print_split<S: dsig_sidecar::Scalar>(
+    label: &str,
+    n: usize,
+    split: &[(dsig_sidecar::op_count::Purpose, dsig_sidecar::op_count::Counts)],
+    proof: &dsig_sidecar::sidecar::SidecarProof<S>,
+) {
+    if split.iter().all(|(_, c)| c.muls == 0 && c.perms == 0) {
+        return;
+    }
+    let (mut pm, mut qm, mut perms, mut ch) = (0u64, 0u64, 0u64, 0u64);
+    for (p, c) in split {
+        println!(
+            "split {label} n={n} | {:13} | {:3} | mul {:9} | perm {:6} | challenges {:5}",
+            p.name(),
+            if p.public_only() { "pub" } else { "prf" },
+            c.muls,
+            c.perms,
+            c.challenges
+        );
+        if p.public_only() { pm += c.muls } else { qm += c.muls }
+        perms += c.perms;
+        ch += c.challenges;
+    }
+    println!("split {label} n={n} | total | mul {} (pub {pm}, prf {qm}) | perm {perms} | challenges {ch}", pm + qm);
+    let phase = |ph: &dsig_sidecar::quad_gkr::PhaseSumcheckProof<S>| 2 * ph.deg2_rounds.len() + ph.last_cubic.is_some() as usize;
+    let gkr: usize = proof.gkr.layers.iter().map(|l| 4 + phase(&l.phase1) + phase(&l.phase2)).sum();
+    let bf = &proof.basefold;
+    let rounds_sc: usize = bf.rounds.iter().map(|r| 2 * r.sumcheck.len()).sum();
+    let rounds_open: usize = bf.rounds.iter().map(|r| r.opened.len()).sum();
+    let digests: usize = bf.merkle_siblings.len() + bf.rounds.iter().map(|r| r.merkle_siblings.len()).sum::<usize>();
+    println!(
+        "split {label} n={n} | proof elements | gkr {gkr} ({} layers) | fold sumcheck {} | mask claim 1 | round sumchecks {rounds_sc} | final poly {} | opened fibers {} | opened r {} | round fibers {rounds_open} | total {} | digest bytes {digests} | salt bytes {}",
+        proof.gkr.layers.len(),
+        2 * bf.fold_sumcheck.len(),
+        bf.final_poly.len(),
+        bf.opened_fibers.len(),
+        bf.opened_r.len(),
+        gkr + 2 * bf.fold_sumcheck.len() + 1 + rounds_sc + bf.final_poly.len() + bf.opened_fibers.len() + bf.opened_r.len() + rounds_open,
+        bf.opened_salts.len(),
     );
 }
 

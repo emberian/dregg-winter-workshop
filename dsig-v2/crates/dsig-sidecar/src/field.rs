@@ -1103,6 +1103,8 @@ impl<const N: usize, P: MontParams<N>> PrimeField for MontFp<N, P> {
         Self::from_canonical(limbs)
     }
     fn sample_transcript(t: &mut Transcript) -> Self {
+        let _purpose = crate::op_count::enter(crate::op_count::Purpose::Challenge);
+        crate::op_count::challenge();
         Self::sample_limbs(|| t.next_u64())
     }
     fn sample_rng(rng: &mut XofRng) -> Self {
