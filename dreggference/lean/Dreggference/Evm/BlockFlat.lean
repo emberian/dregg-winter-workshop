@@ -95,18 +95,21 @@ who discharges it:
     `frameRuns_rootRuns`; one frame, WETH9's `transfer` instantiated), or a call tree
     (`TxTreeStmt.treeStmt`, whose `hdet` on every admitted state no theorem yet discharges. The
     root's gas left and refund come from its published ending (`hend`, a check on published
-    words; `CallTreeAcc.keyTree_acc_run` proves the composed result ends so, from each frame's
-    gas rows `FrameGas.Meters` and `SymMeter.Tree.meter_runWith`); `hdet` holds the links with
-    each frame's gas rows and gas-word match (`KeyTree.Linked`), that the tree's accesses are
-    `evs` (`KeyTree.acc`), and a finished result's logs and no self-destruct (`RootEnd.Rest`);
-    the touched-account sweep is asked only of forks that sweep (`SweepNeeds`). Built towards it: a path frame's environment is a function of its
-    published words (`CallTree.keyStmt`, `SymLoads`); every instruction a frame runs reads the
-    world's state only at the keys its accesses record or the recipient's existence
+    words; `CallTreeGas.keyTree_acc_run` proves the composed result ends so, from each frame's
+    gas rows `FrameGas.Meters` and `SymMeter.Tree.meter_runWith`; `hw`, the transaction's accesses
+    replay on its initial accessed sets `TxTreeStmt.txWarm`, a check on published words);
+    `hdet` holds the links with each frame's gas rows and the gas words the replay does not settle
+    (`KeyTree.Linked` with `CallTreeGas.Tree.GasRest`: original words, the callees' account words,
+    the call records' child endings), that the tree's accesses are `evs` (`KeyTree.acc`), and a
+    finished result's logs and no self-destruct (`RootEnd.Rest`); the touched-account sweep is
+    asked only of forks that sweep (`SweepNeeds`). Built towards it: a path frame's environment is
+    a function of its published words (`CallTree.keyStmt`, `SymLoads`); every instruction a frame
+    runs reads the world's state only at the keys its accesses record or the recipient's existence
     (`CallTreeSwap`, `CallTreeAcc.step_swap`); warmth is a word of the replay (`TxAccess.Acc.touch`,
     `Acc.wsteps`; what each instruction and the frame boundary do to Jaune's accessed sets:
-    `SymWarm`), and a frame's accesses touch every key its price reads and thread its gauge
-    (`CallTreeAcc.Tree.acc`). Open: the walk that turns the warm replay into the gas-word match
-    (`Tree.GasMatch` from what remains of it), the accesses and links described by the published
+    `SymWarm`), and the replay of a frame's accesses, words and warmth, gives every warmth,
+    current-word and cold-bit clause of its gas-word match (`CallTreeGas.Tree.acc_gas`). Open: the
+    accesses and links described by the published
     words alone, `RootEnd.Rest` from the frames' logs and metered trees); none
     for a codeless
     target (`TxTreeStmt.emptyRuns` is proved); for a delegating target, the delegate's frame; for
