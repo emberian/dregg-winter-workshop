@@ -764,6 +764,9 @@ structure PC where
   sums, or those rows in every instance (us, the slot-only part only). -/
   hybridUs : Float := 0
   hybridGrouped : Nat := 0
+  /-- The same under the per-instance block reference. -/
+  hybridRefUs : Float := 0
+  hybridRefGrouped : Nat := 0
 deriving Inhabited
 
 /-- The least power of two at least `n` (1 for 0). -/
@@ -791,6 +794,9 @@ def planCount (atoms : Array Atom) (pstat : Std.HashMap UInt64 PStat) (slotAtom 
   -- per distinct template: instances; per adapter (pure terms, slot words, reference template
   -- terms, has slot-only rows)
   let mut bySym : Std.HashMap Nat (Nat × Array (Nat × Nat × Nat × Bool)) := {}
+  -- per distinct template, summed over its instances: rows' terms, and per adapter the port
+  -- rows' terms and the terms that read an input
+  let mut perSym : Std.HashMap Nat (Nat × Array (Nat × Nat)) := {}
   for s in [0:n] do
     if !alive[s]! then continue
     let a0 := atoms[s]!
@@ -834,12 +840,16 @@ def planCount (atoms : Array Atom) (pstat : Std.HashMap UInt64 PStat) (slotAtom 
         { c with insts := c.insts + 1, portT := c.portT + portT[X]!, mulP := c.mulP + mulP,
                  refInstT := c.refInstT + ref[X]!, flatT := c.flatT + rowsT }
     let k := sym[s]!
+    let (f0, q0) := perSym.getD k (0, #[(0, 0), (0, 0)])
+    perSym := perSym.insert k (f0 + rowsT, (List.range 2).toArray.map fun X =>
+      ((q0[X]!).1 + portT[X]!, (q0[X]!).2 + ref[X]!))
     match bySym[k]? with
     | some (u, v) => bySym := bySym.insert k (u + 1, v)
     | none =>
       bySym := bySym.insert k (1, (List.range 2).toArray.map fun X =>
         (pureT[X]! + inner[X]!, free[X]! + 4 * innerPorts, rowsT - ref[X]!, pureAny[X]! || inner[X]! > 0))
-  for (_, (u, v)) in bySym.toList do
+  for (sk, (u, v)) in bySym.toList do
+    let (fT, q) := perSym.getD sk (0, #[(0, 0), (0, 0)])
     for X in [0:2] do
       let (pt, fr, rt, any) := v[X]!
       acc := acc.modify X fun c =>
@@ -857,8 +867,12 @@ def planCount (atoms : Array Atom) (pstat : Std.HashMap UInt64 PStat) (slotAtom 
           wordsSlot := c.wordsSlot + u * (if any then pow2Up fr else fr),
           wordsGroup := c.wordsGroup + (if any then pow2Up (u * pow2Up fr) else u * fr),
           byCount := c.byCount.modify (log2Up u) fun (t, i) => (t + 1, i + u),
-          hybridUs := c.hybridUs + min (usTerm * (u * pt).toFloat) (usTerm * pt.toFloat + (if any then 5.0 * fr.toFloat else 0)),
-          hybridGrouped := c.hybridGrouped + (if usTerm * pt.toFloat + (if any then 5.0 * fr.toFloat else 0) < usTerm * (u * pt).toFloat then 1 else 0) }
+          hybridUs := c.hybridUs + min (usTerm * fT.toFloat)
+            (usTerm * (pt + (q[X]!).1).toFloat + (if any then 5.0 * fr.toFloat else 0)),
+          hybridGrouped := c.hybridGrouped + (if usTerm * (pt + (q[X]!).1).toFloat + (if any then 5.0 * fr.toFloat else 0) < usTerm * fT.toFloat then 1 else 0),
+          hybridRefUs := c.hybridRefUs + min (usTerm * fT.toFloat)
+            (usTerm * (rt + (q[X]!).2).toFloat + (if rt > 0 then 5.0 * fr.toFloat else 0)),
+          hybridRefGrouped := c.hybridRefGrouped + (if usTerm * (rt + (q[X]!).2).toFloat + (if rt > 0 then 5.0 * fr.toFloat else 0) < usTerm * fT.toFloat then 1 else 0) }
   return acc
 
 def adapterName (X : Nat) : String := if X == 0 then "S (entry stack words are the inputs)" else "R (every word the template does not compute is an input)"
@@ -876,7 +890,7 @@ def planLines (what : String) (pcs : Array PC) (pool : Nat) : IO Unit := do
     let grouped := usTerm * landed.toFloat + 5.0 * c.sums.toFloat
     let aligned := usTerm * landed.toFloat + 0.025 * (c.rangeProd + c.tableReads).toFloat
     say s!"      FLAT {fmt flatT} terms = {ms (usTerm * flatT.toFloat)} ms | GROUPED as landed {ms (usTerm * landed.toFloat)} ms terms + {fmt c.sums} strided sums x 5 us (200 products x 25 ns, lv-wiring) {ms (5.0 * c.sums.toFloat)} ms = {ms grouped} ms | ALIGNED {ms (usTerm * landed.toFloat)} ms terms + {fmt c.rangeProd} range-sum products + {fmt c.tableReads} table reads at 25 ns each {ms (0.025 * (c.rangeProd + c.tableReads).toFloat)} ms = {ms aligned} ms"
-    say s!"      HYBRID (a template grouped only where its strided sums cost less than its slot-only rows in every instance): {fmt c.hybridGrouped} of {fmt c.tmpls} templates grouped; {ms (c.hybridUs + usTerm * (pool + c.portT + c.mulP).toFloat)} ms"
+    say s!"      HYBRID (a template grouped only where its strided sums cost less than its slot-only rows in every instance): {fmt c.hybridGrouped} of {fmt c.tmpls} templates grouped; {ms (c.hybridUs + usTerm * (pool + c.mulP).toFloat)} ms; under the per-instance reference {fmt c.hybridRefGrouped} grouped, {ms (c.hybridRefUs + usTerm * (pool + c.mulP).toFloat)} ms"
     say s!"      aligned padding: committed slot words exact {fmt c.wordsExact}, slots rounded up {fmt c.wordsSlot} ({f1 (100 * c.wordsSlot.toFloat / (max c.wordsExact 1).toFloat)}%, +{ms (0.4 * (c.wordsSlot - c.wordsExact).toFloat)} ms at 0.4 us a word), groups rounded up too {fmt c.wordsGroup} ({f1 (100 * c.wordsGroup.toFloat / (max c.wordsExact 1).toFloat)}%, +{ms (0.4 * (c.wordsGroup - c.wordsExact).toFloat)} ms)"
     if X == 0 then
       say s!"      templates / instances by instances per template: {", ".intercalate ((List.range 20).filterMap fun k => let (t, i) := c.byCount[k]!; if t == 0 then none else some s!"{if k == 0 then "1" else s!"{2 ^ (k - 1) + 1}-{2 ^ k}"}: {fmt t} / {fmt i} ({pct i c.insts})")}"
