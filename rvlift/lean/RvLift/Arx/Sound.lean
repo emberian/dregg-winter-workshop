@@ -76,13 +76,39 @@ include hl
 theorem whole_res {i : Nat} (hi : i < (b.vals inp).length) :
     b.Ext (b.whole i).1 ∧ (b.whole i).2 < ((b.whole i).1.vals inp).length ∧
       ((b.whole i).1.vals inp).getD (b.whole i).2 0 = (b.vals inp).getD i 0 := by
-  have hcopy : b.Ext (b.push (.copy i)).1 ∧ (b.push (.copy i)).2 < ((b.push (.copy i)).1.vals inp).length ∧
-      ((b.push (.copy i)).1.vals inp).getD (b.push (.copy i)).2 0 = (b.vals inp).getD i 0 :=
-    ⟨B.push_ext _ _, by rw [push_len hl, B.push_idx hl]; omega, by rw [push_get hl]; rfl⟩
+  have hcopy := share_res hl (.copy i)
   unfold B.whole
   split
   · exact ⟨B.Ext.refl _, hi, rfl⟩
   · split <;> first | exact ⟨B.Ext.refl _, hi, rfl⟩ | exact hcopy
+
+omit hl in
+theorem mulHigh_comm (x y : Word) : mulHigh x y = mulHigh y x := by simp only [mulHigh, Nat.mul_comm]
+
+/-- The pair `B.prodPair` names, an existing one or a new one, holds the low and the high word of
+the product of registers `i` and `j`. -/
+theorem prodPair_res {i j : Nat} (hi : i < (b.vals inp).length) (hj : j < (b.vals inp).length) :
+    b.Ext (b.prodPair i j).1 ∧ (b.prodPair i j).2 + 1 < ((b.prodPair i j).1.vals inp).length ∧
+      ((b.prodPair i j).1.vals inp).getD (b.prodPair i j).2 0 =
+        (b.vals inp).getD i 0 * (b.vals inp).getD j 0 ∧
+      ((b.prodPair i j).1.vals inp).getD ((b.prodPair i j).2 + 1) 0 =
+        mulHigh ((b.vals inp).getD i 0) ((b.vals inp).getD j 0) := by
+  unfold B.prodPair
+  split
+  · rename_i l hf
+    obtain ⟨hf, hh⟩ := Option.filter_eq_some_iff.1 hf
+    obtain ⟨-, v1⟩ := B.holds_get hl (B.find_holds hf)
+    obtain ⟨l2, v2⟩ := B.holds_get hl hh
+    exact ⟨B.Ext.refl _, l2, v1, v2⟩
+  · have hl1 : inp.length = (b.push (.mul i j)).1.nin := hl
+    have hidx : (b.push (.mul i j)).2 + 1 = ((b.push (.mul i j)).1.push (.mulhi i j)).2 := by
+      rw [B.push_idx hl1, B.push_idx hl, push_len hl]
+    refine ⟨((B.push_ext _ _).trans (B.push_ext _ _)).trans (B.note_ext _ _), ?_, ?_, ?_⟩
+    · rw [B.note_vals, push_len hl1, push_len hl, B.push_idx hl]; omega
+    · rw [B.note_vals, push_get_lt hl1 _ (by rw [push_len hl, B.push_idx hl]; omega), push_get hl]; rfl
+    · rw [B.note_vals, hidx, push_get hl1]
+      simp only [evalOp]
+      rw [push_get_lt hl _ hi, push_get_lt hl _ hj]
 
 /-- The multiplier pair holds the low and the high word of the product of the operands' values. -/
 theorem mulPair_res {x y : Sym} {b' : B} {lo hi : Nat} (h : b.mulPair x y = some (b', lo, hi))
@@ -115,20 +141,16 @@ theorem mulPair_res {x y : Sym} {b' : B} {lo hi : Nat} (h : b.mulPair x y = some
   have yj : (((b2.whole i).1.whole j).1.vals inp).getD ((b2.whole i).1.whole j).2 0 =
       y.val s0 (b.vals inp) := by
     rw [v3, htu, getD_append_lt lj, vj, hy1.2]
-  let B3 := ((b2.whole i).1.whole j).1
-  have hl3 : inp.length = (B3.push (.mul (b2.whole i).2 ((b2.whole i).1.whole j).2)).1.nin := by
-    rw [B.push_nin]; exact hlv
-  refine ⟨e1.trans (e2.trans (u1.trans (v1.trans ((B.push_ext _ _).trans (B.push_ext _ _))))), ?_, ?_, ?_, ?_⟩
-  · rw [push_len hl3, push_len hlv, B.push_idx hlv]; omega
-  · rw [push_len hl3, B.push_idx hl3]; omega
-  · rw [push_get_lt hl3 _ (by rw [push_len hlv, B.push_idx hlv]; omega), push_get hlv]
-    simp only [evalOp, xi, yj]
-  · have lu3 : (b2.whole i).2 < (B3.vals inp).length := by
-      show _ < (((b2.whole i).1.whole j).1.vals inp).length
-      rw [htv, List.length_append]; omega
-    rw [push_get hl3]
-    simp only [evalOp]
-    rw [push_get_lt hlv _ lu3, push_get_lt hlv _ v2, xi, yj]
+  have lu : (b2.whole i).2 < (((b2.whole i).1.whole j).1.vals inp).length := by
+    rw [htv, List.length_append]; omega
+  have e3 : b.Ext ((b2.whole i).1.whole j).1 := e1.trans (e2.trans (u1.trans v1))
+  split
+  · obtain ⟨e, l, w1, w2⟩ := prodPair_res hlv lu v2
+    rw [xi, yj] at w1 w2
+    exact ⟨e3.trans e, by omega, l, w1, w2⟩
+  · obtain ⟨e, l, w1, w2⟩ := prodPair_res hlv v2 lu
+    rw [xi, yj] at w1 w2
+    exact ⟨e3.trans e, by omega, l, by rw [w1, BitVec.mul_comm], by rw [w2, mulHigh_comm]⟩
 
 theorem mul_res {x y : Sym} {p : B × Sym} (h : b.mul x y = some p) (hx : x.Ok (b.vals inp))
     (hy : y.Ok (b.vals inp)) : Res (s0 := s0) inp b p (x.val s0 (b.vals inp) * y.val s0 (b.vals inp)) := by

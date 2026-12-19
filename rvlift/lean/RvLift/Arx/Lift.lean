@@ -2,6 +2,7 @@ import RvLift.Isa.StepLemmas
 import RvLift.Isa.Sem
 import RvLift.Arx.Bits
 import Dsig.Compiler.ArxReloc
+import Std.Data.HashMap
 
 /-!
 # Lifting a straight-line region of RV64IM code into an `Arx.Prog 64`
@@ -42,8 +43,11 @@ no op: it is a **pending condition**, and at the region's end (`St.finish`) the 
 conditions on one register are checked together: the values `-c` they exclude form runs of
 consecutive numbers, and one comparison per run (`B.chk`) says the register avoids the whole run.
 A loop body unrolled `k` times whose counter counts down by one checks its exit once, not `k`
-times. Instructions the lifter does not take (variable shifts, signed comparisons, other
-loads and stores, products, `ecall`) end it: `lift` returns `none`.
+times. A product (`mul`, `mulhu`, `mulw`) is a `mul`, `mulhi` pair, the one row of the
+multiplier that gives both words of the 128-bit product; the low and the high word of the same
+operands share it (`B.prodPair`, through `B.find`, the lookup of an op already written). Instructions
+the lifter does not take (variable shifts, signed comparisons, other loads and stores, signed high
+words and quotients, `ecall`) end it: `lift` returns `none`.
 
 An instruction is lifted from its meaning (`RvLift.Isa.sem`): `Term.sym` evaluates each of its
 terms over the lifter's values (operators by `Op1.sym` / `Op2.sym`, the per-operator domain functions;
@@ -138,13 +142,51 @@ def Rec.overlapsN {α : Type} (r : Rec α) (a : Word) (n : Nat) : Bool := subLt 
 
 def ones : Word := BitVec.allOnes 64
 
-/-- The ops written so far after `nin` inputs; the next op's register is `nin + ops.size`. -/
+/-- A hash of an op for `B.memo`: its kind and registers (constants and terms only in part; equal
+ops have equal hashes, which is all the table needs). -/
+def opHash : AOp → UInt64
+  | .add i j => mixHash 0 (mixHash (hash i) (hash j))
+  | .addc i c => mixHash 1 (mixHash (hash i) (hash c.toNat))
+  | .lin c ts => mixHash 2 (mixHash (hash c.toNat) (hash (ts.map (·.1))))
+  | .andx i j k => mixHash 3 (mixHash (hash i) (mixHash (hash j) (hash k)))
+  | .mul i j => mixHash 4 (mixHash (hash i) (hash j))
+  | .mulhi i j => mixHash 5 (mixHash (hash i) (hash j))
+  | .copy i => mixHash 6 (hash i)
+  | .sub i j => mixHash 7 (mixHash (hash i) (hash j))
+  | .ltu i j => mixHash 8 (mixHash (hash i) (hash j))
+  | .andc i c => mixHash 9 (mixHash (hash i) (hash c.toNat))
+  | .sar i k => mixHash 10 (mixHash (hash i) (hash k))
+
+instance : Hashable AOp := ⟨opHash⟩
+
+/-- The ops written so far after `nin` inputs; the next op's register is `nin + ops.size`.
+`memo` names, for some ops, a register written earlier with that op: a hint, which `B.find`
+checks against `ops` before using it, so nothing is assumed of it. -/
 structure B where
   nin : Nat
   ops : Array AOp
+  memo : Std.HashMap AOp Nat := {}
 
 /-- Append an op; its register. -/
-def B.push (b : B) (op : AOp) : B × Nat := (⟨b.nin, b.ops.push op⟩, b.nin + b.ops.size)
+def B.push (b : B) (op : AOp) : B × Nat := (⟨b.nin, b.ops.push op, b.memo⟩, b.nin + b.ops.size)
+
+/-- Register `r` is an op of the program equal to `op`, and `op` reads only registers before
+`r`: it holds `op`'s value (`B.holds_get`). -/
+def B.holds (b : B) (r : Nat) (op : AOp) : Bool :=
+  decide (b.nin ≤ r) && decide (b.ops[r - b.nin]? = some op) && decide (op.WF r)
+
+/-- **An existing op computing the same term**: a register already holding `op`'s value, the
+memo's entry for `op` when `B.holds` confirms it. -/
+def B.find (b : B) (op : AOp) : Option Nat := b.memo[op]?.filter (b.holds · op)
+
+/-- Record that register `r` holds `op`. -/
+def B.note (b : B) (op : AOp) (r : Nat) : B := { b with memo := b.memo.insert op r }
+
+/-- A register holding `op`'s value: an existing one (`B.find`), else `op` appended and noted. -/
+def B.share (b : B) (op : AOp) : B × Nat :=
+  match b.find op with
+  | some r => (b, r)
+  | none => let p := b.push op; (p.1.note op p.2, p.2)
 
 /-- Append an op whose register has the bits of `nz` at most. -/
 def B.emit (b : B) (op : AOp) (nz : Word) : B × Sym :=
@@ -510,22 +552,32 @@ def St.flushCarry (cfg : Cfg) : List (Word × SWidth) → St → Option St
       (p.1.flushOne cfg ⟨a, w, p.2⟩).bind (St.flushCarry cfg rs)
 
 /-- The register holding `r_i`'s value whole: `r_i` itself when it is an input or a product or copy
-register, which the multiplier reads as committed words, else a copy of it. -/
+register, which the multiplier reads as committed words, else a copy of it (one already written,
+`B.share`). -/
 def B.whole (b : B) (i : Nat) : B × Nat :=
   if i < b.nin then (b, i)
   else match b.ops[i - b.nin]? with
     | some (.mul ..) | some (.mulhi ..) | some (.copy _) => (b, i)
-    | _ => b.push (.copy i)
+    | _ => b.share (.copy i)
 
-/-- `x * y` as the adjacent `mul i j`, `mulhi i j` pair the multiplier proves: the low word's and
-the high word's registers. -/
+/-- The adjacent `mul i j`, `mulhi i j` pair the multiplier proves as one row: one already written
+(`B.find` of the `mul`, the `mulhi` checked next to it), else appended; the low word's register,
+the high word's being the next. -/
+def B.prodPair (b : B) (i j : Nat) : B × Nat :=
+  match (b.find (.mul i j)).filter fun l => b.holds (l + 1) (.mulhi i j) with
+  | some l => (b, l)
+  | none =>
+    let l := b.push (.mul i j)
+    ((l.1.push (.mulhi i j)).1.note (.mul i j) l.2, l.2)
+
+/-- `x * y` as a `mul`, `mulhi` pair on the operands' whole registers, the lower register first so
+that both operand orders find the same pair: the low word's and the high word's registers. -/
 def B.mulPair (b : B) (x y : Sym) : Option (B × Nat × Nat) :=
   (b.asReg x).bind fun p => (p.1.asReg y).map fun q =>
     let u := q.1.whole p.2
     let v := u.1.whole q.2
-    let l := v.1.push (.mul u.2 v.2)
-    let h := l.1.push (.mulhi u.2 v.2)
-    (h.1, l.2, h.2)
+    let w := if u.2 ≤ v.2 then v.1.prodPair u.2 v.2 else v.1.prodPair v.2 u.2
+    (w.1, w.2, w.2 + 1)
 
 /-- The low word of `x * y`. -/
 def B.mul (b : B) : Sym → Sym → Option (B × Sym)
@@ -828,7 +880,7 @@ def B.bits (b : B) (r : Nat) : List Nat → B × List Nat
 /-- Append a block written against registers `0 … ins.length - 1`, reading them from `ins`
 (`Dsig.Compiler.Arx.relocate`); its last register. -/
 def B.block (b : B) (ins : List Nat) (ops : List AOp) : B × Nat :=
-  (⟨b.nin, b.ops ++ (Dsig.Compiler.Arx.relocate ins (b.nin + b.ops.size) ops).toArray⟩,
+  (⟨b.nin, b.ops ++ (Dsig.Compiler.Arx.relocate ins (b.nin + b.ops.size) ops).toArray, b.memo⟩,
     b.nin + b.ops.size + ops.length - 1)
 
 /-- A load of `op`'s width at `base + x`, where register `r` holds `x` and is zero outside the
@@ -1025,7 +1077,7 @@ def St.start (cfg : Cfg) (pc : Word) : St where
       | some c => .const c
       | none => if Src.reg r ∈ cfg.srcs then .reg (cfg.srcs.idxOf (.reg r)) ones else .init r
   log := []
-  b := ⟨cfg.srcs.length + cfg.nport, #[]⟩
+  b := { nin := cfg.srcs.length + cfg.nport, ops := #[] }
   conds := #[]
   pend := []
   pcs := #[]
