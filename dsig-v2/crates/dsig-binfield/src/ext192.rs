@@ -2087,10 +2087,12 @@ impl ChallengeField for BinExt192 {
         bound: &crate::pcs::BoundStatement,
         commitment: &crate::pcs::BinCommitment,
         claims: &[(Vec<Self>, Self)],
+        words: Option<&crate::pcs::WordClaim<Self>>,
         proof: &crate::pcs::BinPcsProof<Self>,
+        wire: crate::pcs::FiberWire,
         t: &mut crate::BinTranscript,
     ) -> Result<(), crate::pcs::BinPcsError> {
-        crate::pcs::verify_bound_replay(bound, commitment, claims, proof, t)
+        crate::pcs::verify_bound_replay(bound, commitment, claims, words, proof, wire, t)
     }
 }
 

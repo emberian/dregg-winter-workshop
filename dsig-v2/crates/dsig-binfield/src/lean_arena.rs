@@ -59,7 +59,7 @@
 //! the tests run one at a time.
 
 use crate::merkle::{BinDigest, BinMerkleHash, DigestWidth};
-use crate::pcs::{BinCommitment, BinPcsError, BoundStatement, OpeningEncoding};
+use crate::pcs::{BinCommitment, BinPcsError, BoundStatement, FiberWire, OpeningEncoding, WordClaim};
 use crate::{BinExt, BinPcsProof, BinTranscript, GF2_64};
 
 unsafe extern "C" {
@@ -938,29 +938,33 @@ pub(crate) fn compiled_verify_bound<'a>(
     a
 }
 
-/// The verifier of an opening inside a proof that bound `bound` before it, at `GF(2^320)`
-/// ([`crate::pcs::verify_bound`]).
+/// The verifier of an opening inside a proof that bound `bound` before it, at `GF(2^320)`, with an
+/// optional claim `words` on the committed words, in the fiber encoding `wire`
+/// ([`crate::pcs::verify_bound`], `verify_bound_with_words`).
 ///
 /// The statement's checks are the receiver's own: its parameters are the canonical ones
 /// ([`crate::pcs::BinPcsParams::canonical`], which fixes the domain's offset at `2^d0`, the one
 /// `BinPcsVerify.twBases` lays out) and `bound` names `commitment`'s root, else
 /// [`BinPcsError::Shape`]. The proof's digests hold the parameters' width, as those of a proof
 /// `decodeProof` reads do, else [`BinPcsError::Shape`]. Then the compiled entry
-/// (`BinPcsC.verifyBoundC`, the export `bp_verify_bound`) at the descriptor's words decides; a
-/// refusal is [`BinPcsError::Refused`].
+/// (`BinPcsC.verifyBoundAll`, the export `bp_verify_bound`) decides at the statement
+/// [`statement_words`]; a refusal is [`BinPcsError::Refused`].
 ///
-/// The compiled entry does not cover the canopy-path encoding (descriptor word 7, bit 0) yet: such
-/// a statement is checked by the Rust replay ([`crate::pcs::verify_bound_replay`]).
+/// The compiled entry does not cover the canopy-path encoding (descriptor word 7, bit 0) or the
+/// reduced fiber encoding yet: such a statement is checked by the Rust replay
+/// ([`crate::pcs::verify_bound_replay`]).
 pub(crate) fn verify_bound(
     bound: &BoundStatement,
     commitment: &BinCommitment,
     claims: &[(Vec<BinExt>, BinExt)],
+    words: Option<&WordClaim>,
     proof: &BinPcsProof,
+    wire: FiberWire,
     t: &mut BinTranscript,
 ) -> Result<(), BinPcsError> {
     let params = bound.params();
-    if params.encoding == OpeningEncoding::CanopyPaths {
-        return crate::pcs::verify_bound_replay(bound, commitment, claims, proof, t);
+    if params.encoding == OpeningEncoding::CanopyPaths || wire == FiberWire::Reduced {
+        return crate::pcs::verify_bound_replay(bound, commitment, claims, words, proof, wire, t);
     }
     if *params != params.canonical()? || *bound.root() != commitment.root {
         return Err(BinPcsError::Shape);
@@ -968,11 +972,28 @@ pub(crate) fn verify_bound(
     if proof.digest_width != params.digest_width() || !proof.digests_hold_width() {
         return Err(BinPcsError::Shape);
     }
-    let words = params.descriptor_words();
-    if compiled_verify_bound(&words, claims, proof, commitment.root, t).failed {
+    let statement = statement_words(params, words);
+    if compiled_verify_bound(&statement, claims, proof, commitment.root, t).failed {
         return Err(BinPcsError::Refused);
     }
     Ok(())
+}
+
+/// The compiled entry's statement: the parameters' descriptor words, then, when there is a word
+/// claim, its section (`BinPcsC.wcBase`): `1 + n` for `n` terms, per term its index and its
+/// weight's five limbs, then the value's five limbs.
+pub(crate) fn statement_words(params: &crate::pcs::BinPcsParams, words: Option<&WordClaim>) -> Vec<u64> {
+    let mut out = params.descriptor_words();
+    if let Some(wc) = words {
+        out.reserve(6 + 6 * wc.terms.len());
+        out.push(1 + wc.terms.len() as u64);
+        for (i, w) in &wc.terms {
+            out.push(*i as u64);
+            out.extend(w.0.iter().map(|c| c.0));
+        }
+        out.extend(wc.value.0.iter().map(|c| c.0));
+    }
+    out
 }
 
 #[cfg(test)]
@@ -982,6 +1003,17 @@ mod tests {
     use crate::poly::mle_eval_bits;
     use crate::{BinTarget, Destination};
     use dsig_field::rng::SplitMix64;
+
+    /// The Rust replay of an opening inside a proof without a word claim, full fibers.
+    fn replay(
+        bound: &BoundStatement,
+        commitment: &crate::pcs::BinCommitment,
+        claims: &[(Vec<BinExt>, BinExt)],
+        proof: &BinPcsProof,
+        t: &mut BinTranscript,
+    ) -> Result<(), BinPcsError> {
+        verify_bound_replay(bound, commitment, claims, None, proof, FiberWire::Full, t)
+    }
 
     fn rand_ext(rng: &mut SplitMix64) -> BinExt {
         BinExt([(); 5].map(|_| GF2_64(rng.next_u64())))
@@ -1040,7 +1072,7 @@ mod tests {
             drop(a);
 
             let mut tr = start.clone();
-            assert_eq!(verify_bound_replay(&bound, &comm, &claims, &proof, &mut tr), Ok(()));
+            assert_eq!(replay(&bound, &comm, &claims, &proof, &mut tr), Ok(()));
             assert_eq!(tl.state(), tr.state(), "n = {n} {target:?}: the transcript ends where the Rust's does");
             assert_eq!((tl.pending_len(), tl.squeeze_pos()), (tr.pending_len(), tr.squeeze_pos()));
         }
@@ -1103,7 +1135,7 @@ mod tests {
             let products = a.products;
             drop(a);
             let mut tr = start.clone();
-            assert_eq!(verify_bound_replay(&bound, &comm, &claims, &proof, &mut tr), Ok(()));
+            assert_eq!(replay(&bound, &comm, &claims, &proof, &mut tr), Ok(()));
             assert_eq!(tl.state(), tr.state(), "n = {n} {target:?}: the transcript ends where the Rust's does");
             assert!(products[0] > 0 && products[1] > 0 && products[2] > 0);
 
@@ -1126,7 +1158,7 @@ mod tests {
             cases.push(("final coefficient", claims.clone(), p));
             for (what, c, p) in &cases {
                 let mut tr = start.clone();
-                assert!(verify_bound_replay(&bound, &comm, c, p, &mut tr).is_err(), "n = {n} {target:?} {what}");
+                assert!(replay(&bound, &comm, c, p, &mut tr).is_err(), "n = {n} {target:?} {what}");
                 let mut tl = start.clone();
                 assert!(algebra(&desc, c, p, &mut tl).failed(), "n = {n} {target:?}: a changed {what} is refused");
             }
@@ -1267,7 +1299,7 @@ mod tests {
         ] {
             let (params, comm, claims, proof, start) = honest_case(n, target, dest, k, seed);
             let bound = BoundStatement::new(&params, &comm);
-            assert_eq!(verify_bound_replay(&bound, &comm, &claims, &proof, &mut start.clone()), Ok(()));
+            assert_eq!(replay(&bound, &comm, &claims, &proof, &mut start.clone()), Ok(()));
             let (refused, hashes, last) = query_run(&params, &claims, &proof, comm.root, &start);
             assert!(!refused, "n = {n} {target:?}: the compiled query phase takes an honest opening");
             let leaves_and_nodes: usize = proof.openings.len() * params.queries * (params.word_vars + params.log_inv_rate);
@@ -1313,7 +1345,7 @@ mod tests {
             }
             for (what, p, root) in &cases {
                 let c = crate::pcs::BinCommitment { root: *root };
-                assert!(verify_bound_replay(&bound, &c, &claims, p, &mut start.clone()).is_err(), "n = {n} {target:?} {what}");
+                assert!(replay(&bound, &c, &claims, p, &mut start.clone()).is_err(), "n = {n} {target:?} {what}");
                 let (refused, _, _) = query_run(&params, &claims, p, *root, &start);
                 assert!(refused, "n = {n} {target:?}: a changed {what} is refused");
             }
@@ -1362,7 +1394,7 @@ mod tests {
             let bound = BoundStatement::new(&params, &comm);
             let desc = params.descriptor_words();
             let mut tr = start.clone();
-            assert_eq!(verify_bound_replay(&bound, &comm, &claims, &proof, &mut tr), Ok(()));
+            assert_eq!(replay(&bound, &comm, &claims, &proof, &mut tr), Ok(()));
             let mut tv = start.clone();
             assert_eq!(verify_bound(&bound, &comm, &claims, &proof, &mut tv), Ok(()));
             assert_eq!(tv.state(), tr.state(), "n = {n} {target:?}: verify_bound ends where the replay does");
@@ -1428,7 +1460,7 @@ mod tests {
             for (what, c, p, root, always) in &cases {
                 let cm = crate::pcs::BinCommitment { root: *root };
                 let bound = BoundStatement::new(&params, &cm);
-                let rust = verify_bound_replay(&bound, &cm, c, p, &mut start.clone());
+                let rust = replay(&bound, &cm, c, p, &mut start.clone());
                 assert!(!always || rust.is_err(), "n = {n} {target:?} {what}");
                 let mut tl = start.clone();
                 let refused = compiled_verify_bound(&desc, c, p, *root, &mut tl).failed();
@@ -1438,6 +1470,70 @@ mod tests {
             }
         }
         assert_eq!(forms, [true, true], "the shapes reach the point form and the whole codeword");
+    }
+
+    /// With a claim on the committed words (`verify_bound_with_words`, full fibers, the hiding
+    /// opening's form), the compiled entry (`BinPcsC.verifyBoundWC`) decides as the Rust replay
+    /// does: at plan-table shapes it takes the honest opening (a repeated index, and a claim with
+    /// no terms, included) and leaves the transcript where the replay leaves it, and it refuses,
+    /// with `BinPcsError::Refused`, a changed value, a changed weight, a changed index and an
+    /// index past the committed words, each of which the replay refuses too.
+    #[test]
+    fn verify_bound_with_words_decides_as_the_rust_replay() {
+        for (n, target, dest, k, seed) in [
+            (14usize, BinTarget::Qrom128, Destination::Offchain, 1usize, 61u64),
+            (18, BinTarget::Everyday80, Destination::Chain, 2, 62),
+            (20, BinTarget::Common128, Destination::Offchain, 1, 63),
+        ] {
+            let mut rng = SplitMix64::new(seed);
+            let params = BinPcsParams::for_destination(n, target, dest).expect("a plan-table shape");
+            let words: Vec<u64> = (0..1usize << params.word_vars).map(|_| rng.next_u64()).collect();
+            let (comm, state) = commit(&params, &words);
+            let claims: Vec<(Vec<BinExt>, BinExt)> = (0..k)
+                .map(|_| {
+                    let z: Vec<BinExt> = (0..n).map(|_| rand_ext(&mut rng)).collect();
+                    let v = mle_eval_bits(&words, &z);
+                    (z, v)
+                })
+                .collect();
+            let mask = (1usize << params.word_vars) - 1;
+            let mut terms: Vec<(usize, BinExt)> = (0..7).map(|i| ((i * 37 + 3) & mask, rand_ext(&mut rng))).collect();
+            terms.push((terms[2].0, rand_ext(&mut rng)));
+            let value_of = |terms: &[(usize, BinExt)]| terms.iter().fold(BinExt::ZERO, |acc, &(i, w)| acc + w.mul_gf64(GF2_64(words[i])));
+            let start = BinTranscript::new(b"binpcs-lean/words");
+            let bound = BoundStatement::new(&params, &comm);
+            for wc in [WordClaim { value: value_of(&terms), terms: terms.clone() }, WordClaim { terms: Vec::new(), value: BinExt::ZERO }] {
+                let (proof, _) = open_bound_with_coins(&bound, &state, &claims, Some(&wc), &mut start.clone()).expect("honest opening");
+                let mut tr = start.clone();
+                assert_eq!(verify_bound_replay(&bound, &comm, &claims, Some(&wc), &proof, FiberWire::Full, &mut tr), Ok(()));
+                let mut tv = start.clone();
+                let got = crate::pcs::verify_bound_with_words(&bound, &comm, &claims, Some(&wc), &proof, FiberWire::Full, &mut tv);
+                assert_eq!(got, Ok(()), "n = {n} {target:?}: {} terms", wc.terms.len());
+                assert_eq!(tv.state(), tr.state(), "n = {n} {target:?}: the transcript ends where the replay's does");
+                let mut tl = start.clone();
+                assert!(!compiled_verify_bound(&statement_words(&params, Some(&wc)), &claims, &proof, comm.root, &mut tl).failed());
+                if wc.terms.is_empty() {
+                    continue;
+                }
+                let mut cases: Vec<(&str, WordClaim)> = Vec::new();
+                cases.push(("value", WordClaim { value: wc.value + BinExt::ONE, ..wc.clone() }));
+                let mut c = wc.clone();
+                c.terms[1].1 += BinExt::ONE;
+                cases.push(("weight", c));
+                let mut c = wc.clone();
+                c.terms[0].0 ^= 1;
+                cases.push(("index", c));
+                let mut c = wc.clone();
+                c.terms[3].0 = 1 << params.word_vars;
+                cases.push(("index past the words", c));
+                for (what, c) in &cases {
+                    let rust = verify_bound_replay(&bound, &comm, &claims, Some(c), &proof, FiberWire::Full, &mut start.clone());
+                    assert!(rust.is_err(), "n = {n} {target:?}: the replay refuses a changed {what}");
+                    let got = crate::pcs::verify_bound_with_words(&bound, &comm, &claims, Some(c), &proof, FiberWire::Full, &mut start.clone());
+                    assert_eq!(got, Err(BinPcsError::Refused), "n = {n} {target:?}: a changed {what}");
+                }
+            }
+        }
     }
 
     /// The compiled opening's phases timed beside the Rust replay (ignored; a measurement). For each
@@ -1484,7 +1580,7 @@ mod tests {
             for r in 0..runs {
                 eprintln!("[opening 2^{n} {target:?} {dest:?} run {r}]");
                 let t = Instant::now();
-                assert_eq!(verify_bound_replay(&bound, &comm, &claims, &proof, &mut start.clone()), Ok(()));
+                assert_eq!(replay(&bound, &comm, &claims, &proof, &mut start.clone()), Ok(()));
                 best[0] = best[0].min(ms(t));
 
                 let mut tl = start.clone();

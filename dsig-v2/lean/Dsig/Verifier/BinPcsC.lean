@@ -32,7 +32,9 @@ The module imports nothing beyond the prelude (`lean-c-link` compiles it on its 
   last stage's positions: with many positions the codeword whole (`final_codeword`: `fcFill`,
   `fcLayers`) read at them, else the point form of `final_codeword_at` at each (`finalGo`), the
   choice `final_evaluator`'s (`fcWhole`).
-* All of it in order, the one entry: `verifyBoundC`, exported as `bp_verify_bound`.
+* All of it in order: `verifyBoundC`; with a claim on the committed words after the descriptor,
+  `verifyBoundWC` (`wcOk`, `sumcheckWC`); the one entry `verifyBoundAll` chooses between them by
+  the statement, exported as `bp_verify_bound`.
 
 Values the code computes and reads back later are pushed on the scratch list; a computation
 that pushes returns the token, its value pushed last.
@@ -763,6 +765,112 @@ def algebraChecked (t : T) : T :=
   if wordsOk H && room (H := H) t && claimsOk H && shapeOk H then algebra (H := H) t
   else Ops.assertZero t (Ops.one : H)
 
+/-! ## A claim on the committed words (`WordClaim`, `verify_bound_with_words`)
+
+The statement may carry, after the descriptor, a claim `V~(r') = value` on the committed words,
+`V~(r) = Σ_j w_j eq(r, idx_j)` (`UniformZkByteVerify.WordClaim.mle`). From word `wcBase = 10 +
+nStages`: `0` when there is none, else `1 + n` for `n` terms; then per term `j` its index (word
+`wcBase + 1 + 6 j`) and its weight's five limbs (`c₀` first); then the value's five limbs. The
+claim enters the sum-check's last claim as the `K`-th batched claim does (`sumcheckOkWithWords`):
+`σ + η^K value` and `W~(r') + η^K V~(r')`. -/
+
+/-- Word `wcBase`: `0`, or one more than the word claim's number of terms. -/
+@[inline] def wcBase (H : Type) {T : Type} [Ops H T] : UInt64 := 10 + nStages H
+
+/-- Whether the statement carries a word claim. -/
+@[inline] def wcPresent (H : Type) {T : Type} [Ops H T] : Bool := rd H (wcBase H) != 0
+
+/-- The word claim's number of terms. -/
+@[inline] def wcTerms (H : Type) {T : Type} [Ops H T] : UInt64 := rd H (wcBase H) - 1
+
+/-- The element whose limbs are the statement words `b + k, …, b + k + n - 1`, the first lowest:
+`ofG w_k + Y (ofG w_(k+1) + Y (…))` (`BinPcsVerify.extOf`). -/
+def extW (b k n : UInt64) : H :=
+  if h : 0 < n then Ops.add (Ops.ofG (H := H) (Ops.word H (b + k))) (Ops.mulY (extW b (k + 1) (n - 1)))
+  else Ops.zero
+termination_by n.toNat
+decreasing_by exact pred_lt h
+
+/-- `acc` or'd with the indices of terms `j, …, j + n - 1` from word `b`. -/
+def wcMaskGo (H : Type) {T : Type} [Ops H T] (b j n acc : UInt64) : UInt64 :=
+  if h : 0 < n then wcMaskGo H b (j + 1) (n - 1) (acc ||| Ops.word H (b + 1 + 6 * j)) else acc
+termination_by n.toNat
+decreasing_by exact pred_lt h
+
+/-- `acc` plus the number of set bits among bits `i, …, i + n - 1` of `m`. -/
+def popGo (m i n acc : UInt64) : UInt64 :=
+  if h : 0 < n then popGo m (i + 1) (n - 1) (acc + ((m >>> i) &&& 1)) else acc
+termination_by n.toNat
+decreasing_by exact pred_lt h
+
+/-- `BinPcsVerify`'s `wcBad` negated, for a statement that carries a word claim: fewer than
+`2^24` terms, fewer than 1,024 evaluation claims, every index below `2^wordVars`, and at most 22
+index bits used between them (`WORD_CLAIM_INDEX_BITS`). -/
+def wcOk (H : Type) {T : Type} [Ops H T] : Bool :=
+  let b := wcBase H
+  let n := wcTerms H
+  let wv := wordVars H
+  n < 0x1000000 && Ops.claim H 0 0 < 1024
+    && allFrom n (fun j => 64 ≤ wv || (Ops.word H (b + 1 + 6 * j) >>> wv) == 0) 0
+    && popGo (wcMaskGo H b 0 n 0) 0 64 0 ≤ 22
+
+/-- `acc η^n`. -/
+def etaPowGo (eta : H) (n : UInt64) (acc : H) : H :=
+  if h : 0 < n then etaPowGo eta (n - 1) (Ops.mul acc eta) else acc
+termination_by n.toNat
+decreasing_by exact pred_lt h
+
+/-- `acc ∏_(b ≤ i < b + n) (r_i if bit i of idx else 1 + r_i)`, `r_i` the coins' first coordinate
+at scratch entry `rb + 2 i` (`eqAtIndex r' idx`). -/
+def eqIdxGo (t0 : T) (rb idx i n : UInt64) (acc : H) : H :=
+  if h : 0 < n then
+    let r := Ops.get (H := H) t0 (rb + 2 * i)
+    let f := if (idx >>> i) &&& 1 == 1 then r else Ops.add Ops.one r
+    eqIdxGo t0 rb idx (i + 1) (n - 1) (Ops.mul acc f)
+  else acc
+termination_by n.toNat
+decreasing_by exact pred_lt h
+
+/-- `acc + Σ_j w_j eq(r', idx_j)` over terms `j, …, j + n - 1` of the word claim from word `b`,
+`r'` the `m` coins' first coordinates from `rb` (`WordClaim.mle`). -/
+def wcMleGo (t0 : T) (rb m b j n : UInt64) (acc : H) : H :=
+  if h : 0 < n then
+    let e := eqIdxGo (H := H) t0 rb (Ops.word H (b + 1 + 6 * j)) 0 m Ops.one
+    wcMleGo t0 rb m b (j + 1) (n - 1) (Ops.add acc (Ops.mul (extW (H := H) (b + 2 + 6 * j) 0 5) e))
+  else acc
+termination_by n.toNat
+decreasing_by exact pred_lt h
+
+/-- **The sum-check's last claim with the word claim** (`sumcheckOkWithWords`): `sumcheckC` with
+`σ + η^K value` for `σ` and `W~(r') + η^K V~(r')` for `W~(r')`. -/
+def sumcheckWC (c0 : UInt64) (t : T) : T :=
+  let eta := Ops.get (H := H) t c0
+  let alpha := Ops.get (H := H) t (c0 + 1)
+  let wv := wordVars H
+  let tf := totalFolds H
+  let K := Ops.claim H 0 0
+  let wb := wcBase H
+  let n := wcTerms H
+  let b := Ops.len (H := H) t
+  let t := pushComb (H := H) eta K 0 64 t
+  let ek := etaPowGo (H := H) eta K Ops.one
+  let sig := Ops.add (sigGo (H := H) t b alpha 0 320) (Ops.mul ek (extW (H := H) (wb + 1 + 6 * n) 0 5))
+  let fin := claimLoop (H := H) t (c0 + 2) tf 0 wv sig
+  let t := finalEvalC (H := H) (c0 + 2 + 2 * tf) (finalVars H) (wv - tf) t
+  let fe := Ops.get (H := H) t (Ops.len (H := H) t - 1)
+  let t := wEvalC (H := H) eta alpha (c0 + 2) wv t
+  let wAll := Ops.add (Ops.get (H := H) t (Ops.len (H := H) t - 1))
+    (Ops.mul ek (wcMleGo (H := H) t (c0 + 2) wv wb 0 n Ops.zero))
+  Ops.assertZero t (Ops.add fin (Ops.mul fe wAll))
+
+/-- `algebra` with the word claim's sum-check (`sumcheckWC`). -/
+def algebraWC (t : T) : T :=
+  let c0 := Ops.len (H := H) t
+  let w0 := Ops.lenW (H := H) t
+  let t := colsC (H := H) (coinsBound (H := H) t)
+  let t := sumcheckWC (H := H) c0 t
+  if powOk H (Ops.getW (H := H) t w0) then t else Ops.assertZero t (Ops.one : H)
+
 /-! ## The query phase: the twiddle table (`BinPcsVerify.twBases`, `twiddle`, `point`)
 
 The table of `Subspaces::coset(d, steps)` lies on the word list from `tb`, `d + 1` words a step:
@@ -1282,6 +1390,26 @@ def verifyBoundC (rh : UInt64) (t : T) : T :=
     queryStages (H := H) c0 tb qb (Ops.lenW (H := H) t - qb) rh t
   else refuse (H := H) t
 
+/-- **The verifier of an opening inside a proof with a word claim** (`UniformZkByteVerify.verifyBoundWithWords`):
+`verifyBoundC` with the word claim's checks (`wcOk`) and sum-check (`algebraWC`). -/
+def verifyBoundWC (rh : UInt64) (t : T) : T :=
+  if wordsOk H && room (H := H) t && claimsOk H && wcOk H && shapeOk H then
+    let c0 := Ops.len (H := H) t
+    let w0 := Ops.lenW (H := H) t
+    let t := algebraWC (H := H) t
+    let tb := Ops.lenW (H := H) t
+    let t := twTable (H := H) t
+    let t := msortGo (H := H) (w0 + 1) (queries H) t
+    let qb := Ops.lenW (H := H) t
+    let t := dedupGo (H := H) t (qb - queries H) 0 (queries H) t
+    queryStages (H := H) c0 tb qb (Ops.lenW (H := H) t - qb) rh t
+  else refuse (H := H) t
+
+/-- **The one entry**: `verifyBoundWC` when the statement carries a word claim (`wcPresent`),
+else `verifyBoundC`. -/
+def verifyBoundAll (rh : UInt64) (t : T) : T :=
+  if wcPresent H then verifyBoundWC (H := H) rh t else verifyBoundC (H := H) rh t
+
 end ops
 
 /-! ## Exports -/
@@ -1324,9 +1452,10 @@ of them), the commitment root the digest `rh`; the token after them. -/
 @[export bp_query_stages] def queryStagesC (cx t c0 tb qb nq rh : UInt64) : UInt64 :=
   queryStages (H := Hd cx) (T := Tk cx) c0 tb qb nq rh t
 
-/-- **The opening's verifier** (`verifyBoundC`) from the token `t`, the commitment root the digest
-`rh`; the token after it. -/
+/-- **The opening's verifier** (`verifyBoundAll`: `verifyBoundC`, or `verifyBoundWC` when the
+statement carries a word claim) from the token `t`, the commitment root the digest `rh`; the token
+after it. -/
 @[export bp_verify_bound] def verifyBoundE (cx t rh : UInt64) : UInt64 :=
-  verifyBoundC (H := Hd cx) (T := Tk cx) rh t
+  verifyBoundAll (H := Hd cx) (T := Tk cx) rh t
 
 end Dsig.Verifier.BinPcsC
