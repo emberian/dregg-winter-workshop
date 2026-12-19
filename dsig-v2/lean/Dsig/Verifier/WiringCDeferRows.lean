@@ -152,6 +152,12 @@ open Lean.Grind
 
 variable {F : Type} [CommRing F] (d : Decode F) (seg : Seg)
 
+/-- `F`'s ring operations (`lawful F`) as an integral domain, for a field. -/
+@[reducible] def domainOf (h01 : (0 : F) ≠ 1) (hdom : ∀ a b : F, a * b = 0 → a = 0 ∨ b = 0) :
+    Dsig.Piop.LawfulIntegralDomain F :=
+  { lawful F with zero_ne_one := h01, mul_eq_zero := hdom }
+
+
 /-- The deferred wiring's layout: its point is its challenges. -/
 def wiringInpD (L : LeafLay) (w : UInt64 → UInt64) (bw nB dj : UInt64) : Leaf → Nat :=
   L.inpOf (recordedEventsD w bw nB dj) fun i => L.chSlot (recordedEventsD w bw nB dj) i.toNat
@@ -196,8 +202,59 @@ theorem wiringD_leaf [Permutation] (L : LeafLay) (A : AbsLay) (w : UInt64 → UI
       (wiringD_atEnv d seg L w bw nB dj (zeroRow_spec ps hd hone _ hz)) bw nB dj h hc,
     drawn_range L A seg _ d0 (wiringD_draws w bw nB dj) ht⟩
 
+open Dsig.Verifier.WiringCRun (rOf fullB share Qb rhoB valB dB)
+open Dsig.Verifier.WiringCWords (WordsOk decode)
+open Dsig.Spine.IntMulSound (scRunC)
+open Dsig.Piop.Twist (sumTo)
+open Dsig.Verifier.WiringCDyn (Model St)
+
+attribute [local instance] lawful
+
+/-- **The deferred wiring's leaf with its carried value's claim.** On a table on which the zero
+    row and the recorded deferred receiver's rows and check rows hold, if the weight slot
+    `L.cstSlot 5 0 0` holds the wiring's weight at block `dj`'s point (`hv`: the carry's claim,
+    which the cycle's final receiver decides by evaluating the deferred map), then at the model the
+    slots hold (`wiringEnvD`) the target check holds and every block's rounds end at its value times
+    the weight at its point (`WiringCRun.receive_model`'s conclusion), the compiled `WiringC.receive`
+    accepts when its scratch list ends below `2^58` entries, and the duplex draws the challenge
+    slots' limbs in order. Hypotheses: `wiringD_leaf`'s; `h01`, `hdom`, `h2` (`F` is a field of
+    characteristic two: `GF(2^320)`); `hw`, `hok` (Rust's `check_evaluable`, `validate_bounds`);
+    `hrecv` (`receive`'s own first check); `hch` (the draw slots hold every challenge the run draws,
+    by the layout); `hv` (the final receiver). -/
+theorem wiringD_leaf_sound [Permutation] (h01 : (0 : F) ≠ 1) (hdom : ∀ a b : F, a * b = 0 → a = 0 ∨ b = 0)
+    (L : LeafLay) (A : AbsLay) (w : UInt64 → UInt64) (bw nB dj : UInt64)
+    (maxT n0 : Nat) (d0 : Dsig.Emit.Duplex.Duplex)
+    (hz : AllHold (d := d) (w := seg) (ps := ps) [zeroRow L.zSlot])
+    (h : AllHold (d := d) (w := seg) (ps := ps)
+      (receiveRowsD w bw nB dj (wiringInpD L w bw nB dj) maxT n0).rows.toList)
+    (hc : AllHold (d := d) (w := seg) (ps := ps)
+      (receiveChecksD w bw nB dj (wiringInpD L w bw nB dj) maxT n0).toList)
+    (ht : TranscriptHolds L A seg (recordedEventsD w bw nB dj) d0)
+    (h2 : Dsig.Piop.Twist.Char2 F) (hw : WordsOk w) (hok : (decode w).ok)
+    (hrecv : recvOk (H := Model (wiringEnvD d seg L w bw nB dj)) bw nB = true)
+    (hch : dB (wiringEnvD d seg L w bw nB dj) bw (decode w).mu nB.toNat ≤ (wiringEnvD d seg L w bw nB dj).ch.length)
+    (hv : X d seg (L.cstSlot 5 0 0) = (decode w).weightAt (rOf (wiringEnvD d seg L w bw nB dj) (decode w).mu)
+      (fullB (wiringEnvD d seg L w bw nB dj) bw (decode w).bitVars (decode w).mu dj.toNat)) :
+    (Dsig.Piop.CommRingOps.add ((decode w).target (rOf (wiringEnvD d seg L w bw nB dj) (decode w).mu))
+        (sumTo (share (wiringEnvD d seg L w bw nB dj) (decode w).mu) nB.toNat) = Dsig.Piop.CommRingOps.zero ∧
+      ∀ j, j < nB.toNat →
+        @scRunC F (domainOf h01 hdom) (Qb (wiringEnvD d seg L w bw nB dj) bw (decode w).mu j) 2 []
+            (share (wiringEnvD d seg L w bw nB dj) (decode w).mu j) (rhoB (wiringEnvD d seg L w bw nB dj) bw (decode w).mu j)
+          = Dsig.Piop.CommRingOps.mul ((decode w).weightAt (rOf (wiringEnvD d seg L w bw nB dj) (decode w).mu)
+              (fullB (wiringEnvD d seg L w bw nB dj) bw (decode w).bitVars (decode w).mu j))
+              (valB (wiringEnvD d seg L w bw nB dj) bw (decode w).mu j)) ∧
+    ((receive (H := Model (wiringEnvD d seg L w bw nB dj)) (⟨[], 0, true⟩ : St F) bw nB).s.length < 2 ^ 58 →
+      (receive (H := Model (wiringEnvD d seg L w bw nB dj)) (⟨[], 0, true⟩ : St F) bw nB).ok = true) ∧
+    (run (schedule L A seg (recordedEventsD w bw nB dj)) d0).1 =
+      (List.range (draws (recordedEventsD w bw nB dj))).flatMap fun e => limbs seg (L.drawSlot e) := by
+  letI inst : Dsig.Piop.LawfulIntegralDomain F := domainOf h01 hdom
+  obtain ⟨hok', hdr⟩ := wiringD_leaf ps hd hone L A w bw nB dj maxT n0 d0 hz h hc ht
+  have := @Dsig.Verifier.WiringCDefer.receiveD_sound F inst h2 (wiringEnvD d seg L w bw nB dj) hw hok
+    (X d seg (L.cstSlot 5 0 0)) dj bw nB hrecv hch hv hok'
+  exact ⟨this.1, this.2, hdr⟩
+
 end leaf
 
-#assert_std_axioms modelRunD_eq recordReceiveD_ok receiveRowsD_ok wiringD_draws wiringD_leaf
+#assert_std_axioms modelRunD_eq recordReceiveD_ok receiveRowsD_ok wiringD_draws wiringD_leaf wiringD_leaf_sound
 
 end Dsig.Verifier.WiringCDeferRows
