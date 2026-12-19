@@ -703,12 +703,14 @@ fn dense_session_on_streams_and_points_has_the_cpu_messages() {
 /// counted and placed by the device, are the host's classification of them (in-word runs of
 /// packed blocks by key, the rest left to the host), and each block's cross sums and the messages of its sum-check on the weights the
 /// device builds at the group scales equal the host's, with host entries in bit groups, in the
-/// device's run keys and in groups of their own; one block finishes on the host.
+/// device's run keys and in groups of their own, and with entries the device writes from affine
+/// runs and row terms beside them in shared and new groups; one block finishes on the host; row
+/// terms whose ops' counts are not their numbers of terms are reported.
 #[test]
 fn wiring_blocks_have_the_cpu_entries_sums_and_messages() {
     use dsig_binfield::poly::{WordBitMap, fold};
     use dsig_binfield::{BinExt, GF2_64};
-    use dsig_vulkan::wiring::{BlockPlan, BlockWords, CopyLists, KEYS, Overflow, RAW_OTHER, WiringBlocks};
+    use dsig_vulkan::wiring::{BlockExpand, BlockPlan, BlockWords, CopyLists, KEYS, Overflow, RAW_OTHER, RowTerms, WiringBlocks};
     use std::collections::{BTreeMap, BTreeSet};
 
     let Some(dev) = gpu("wiring_blocks") else { return };
@@ -798,7 +800,37 @@ fn wiring_blocks_have_the_cpu_entries_sums_and_messages() {
             .collect();
         host.push(groups);
     }
-    let plans: Vec<BlockPlan<'_>> = words.iter().zip(&host).map(|(w, h)| BlockPlan { words: BlockWords::Host(w), host: h.clone() }).collect();
+    // Slot 0's compact entries: affine runs (a stride of 0, a run of nothing, a group of the
+    // host's) and row terms of three ops (two in groups of the host's), 30 rows of three sides.
+    let runs: Vec<[u32; 6]> = vec![[5, 3, 7, 20, 10, 50], [RAW_OTHER + 7, 100, 0, 5, 200, 3], [64 + 64, 0, 1, 256, 100, 399], [9, 4, 1, 0, 0, 0], [5, 200, 2, 28, 300, 7]];
+    let ops: [(u32, u32); 3] = [(17, 3), (900, RAW_OTHER + 9), (5000, 63)];
+    let (mut terms, mut offsets) = (Vec::new(), vec![0u32]);
+    for _ in 0..90 {
+        for _ in 0..rng.next_u64() % 4 {
+            terms.extend([(rng.next_u64() % 256) as u32, ops[(rng.next_u64() % 3) as usize].0]);
+        }
+        offsets.push((terms.len() / 2) as u32);
+    }
+    let op_counts: Vec<(u32, u32, u32)> = ops.iter().map(|&(op, g)| (op, g, terms.chunks_exact(2).filter(|t| t[1] == op).count() as u32)).collect();
+    let (a_at, b_at) = (0u32, 390u32);
+    let mut want_expanded: BTreeMap<u32, Vec<[u32; 3]>> = BTreeMap::new();
+    for r in &runs {
+        for i in 0..r[3] {
+            want_expanded.entry(r[0]).or_default().push([r[1] + i * r[2], r[4] + i, r[5]]);
+        }
+    }
+    for u in 0..90usize {
+        for t in terms[2 * offsets[u] as usize..2 * offsets[u + 1] as usize].chunks_exact(2) {
+            let g = ops.iter().find(|o| o.0 == t[1]).unwrap().1;
+            want_expanded.entry(g).or_default().push([t[0], a_at + u as u32 / 3, b_at + u as u32 % 3]);
+        }
+    }
+    let expand = || BlockExpand {
+        runs: runs.clone(),
+        rows: Some(RowTerms { terms: &terms, offsets: &offsets, sides: 3, a_at, b_at, ops: op_counts.clone() }),
+    };
+    let plans: Vec<BlockPlan<'_>> =
+        words.iter().zip(&host).enumerate().map(|(slot, (w, h))| BlockPlan { words: BlockWords::Host(w), host: h.clone(), expand: (slot == 0).then(expand) }).collect();
     let placed = device.place(&plans, &tables).unwrap();
     for (slot, (block, w)) in placed.iter().zip(&words).enumerate() {
         // Every group's entries, host's and device's, in the device's group order.
@@ -808,6 +840,11 @@ fn wiring_blocks_have_the_cpu_entries_sums_and_messages() {
         }
         for (raw, e) in &want_entries[slot] {
             groups.entry(*raw).or_default().extend(e);
+        }
+        if slot == 0 {
+            for (raw, e) in &want_expanded {
+                groups.entry(*raw).or_default().extend(e);
+            }
         }
         assert_eq!(block.raw, groups.keys().copied().collect::<Vec<_>>(), "slot {slot} raw groups");
         let mut want = vec![BinExt::ZERO; 64 * groups.len()];
@@ -840,6 +877,14 @@ fn wiring_blocks_have_the_cpu_entries_sums_and_messages() {
         }
         assert_eq!(session.final_wm(), Some((w_cpu[0], m_cpu[0])), "slot {slot} final");
     }
+    // An op's count one short of its terms (and the next one over) is reported.
+    let mut wrong = op_counts.clone();
+    wrong[0].2 -= 1;
+    wrong[1].2 += 1;
+    let (mut device, _) = WiringBlocks::touch(&dev, None, &[(0, 256 * 64 - 1)]).unwrap();
+    device.count(&[Some(0)], 1).unwrap();
+    let plan = BlockPlan { words: BlockWords::Host(&words[0]), host: Vec::new(), expand: Some(BlockExpand { runs: Vec::new(), rows: Some(RowTerms { terms: &terms, offsets: &offsets, sides: 3, a_at, b_at, ops: wrong }) }) };
+    assert!(device.place(&[plan], &tables).is_err(), "ops' counts that are not their terms'");
 }
 
 /// A packed zerocheck region's 729 bit sums on the device equal their definition on the host:

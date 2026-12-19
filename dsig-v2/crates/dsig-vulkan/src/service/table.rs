@@ -7,7 +7,7 @@ use std::rc::Rc;
 use dsig_binfield::pcs::{AcceleratedBinProverState, BinCommitment, BinPcsParams};
 
 use super::{GpuClient, Lent, Server, ServiceBinState};
-use crate::wiring::BlockWords;
+use crate::wiring::{BlockExpand, BlockWords, RowTerms};
 use crate::{Buffer, Error};
 
 thread_local! {
@@ -165,11 +165,40 @@ impl LentWords {
     }
 }
 
-/// A packed block for [`super::ServiceWiringBlocks::place`]: its words and the host's entries
-/// ([`crate::wiring::BlockPlan`]).
+/// A packed block for [`super::ServiceWiringBlocks::place`]: its words, the host's entries and
+/// the entries the device writes from a compact description ([`crate::wiring::BlockPlan`]).
 pub struct ServiceBlockPlan<'a> {
     pub words: ServiceWords<'a>,
     pub host: Vec<(u32, Vec<u32>)>,
+    pub expand: Option<BlockExpand<'a>>,
+}
+
+/// A [`BlockExpand`] carried to the service thread: its row terms lent.
+pub(super) struct LentExpand {
+    runs: Vec<[u32; 6]>,
+    rows: Option<(Lent<u32>, Lent<u32>, [u32; 3], Vec<(u32, u32, u32)>)>,
+}
+
+impl LentExpand {
+    pub(super) fn new(e: BlockExpand<'_>) -> Self {
+        let rows = e.rows.map(|r| (Lent::new(r.terms), Lent::new(r.offsets), [r.sides, r.a_at, r.b_at], r.ops));
+        Self { runs: e.runs, rows }
+    }
+
+    /// SAFETY: call only inside the job the lender is blocked on.
+    pub(super) unsafe fn get(&self) -> BlockExpand<'_> {
+        BlockExpand {
+            runs: self.runs.clone(),
+            rows: self.rows.as_ref().map(|(t, o, [sides, a_at, b_at], ops)| RowTerms {
+                terms: unsafe { t.get() },
+                offsets: unsafe { o.get() },
+                sides: *sides,
+                a_at: *a_at,
+                b_at: *b_at,
+                ops: ops.clone(),
+            }),
+        }
+    }
 }
 
 /// [`crate::skip::fold_slots`] on the service's device: blocks of `words` (a range of a resident

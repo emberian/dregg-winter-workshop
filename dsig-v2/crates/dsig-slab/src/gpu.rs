@@ -27,7 +27,7 @@ pub use dsig_vulkan::service::{
 pub use dsig_vulkan::skip::SkipTables;
 pub use dsig_vulkan::{Device, TransferStats, VulkanError};
 use dsig_vulkan::sumcheck::{CHIMERA_CPU_TAIL_ELEMS, SumcheckStats};
-pub use dsig_vulkan::wiring::{CopyLists, EntryCounts, Overflow, PlacedBlock, RAW_OTHER};
+pub use dsig_vulkan::wiring::{BlockExpand, CopyLists, EntryCounts, Overflow, PlacedBlock, RAW_OTHER, RowTerms};
 
 /// Error returned by explicit Vulkan `dsig-slab` helpers.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -424,21 +424,22 @@ pub(crate) fn wiring_count(gpu: &mut WiringGpu, slots: &[Option<u32>], n_slots: 
 }
 
 /// A WordAndCo segment's step weights on the device of a scope as one block of entries by shift
-/// ([`dsig_vulkan::wiring::WiringBlocks`], no copy lists): `host` gives the entries by shift and
-/// their factor table; returns the block, kept for its word rounds, and each shift's 64 cross
-/// sums against the segment's `words`. `None` outside a scope and below
-/// [`ZEROCHECK_GPU_MIN_ROWS`] words (`host` is not called).
-pub(crate) fn maybe_word_inner_block(words: &[u64], host: impl FnOnce() -> (Vec<(u32, Vec<u32>)>, Vec<BinExt>)) -> Option<(WiringGpu, PlacedBlock)> {
+/// ([`dsig_vulkan::wiring::WiringBlocks`], no copy lists): `expand` gives the entries by shift,
+/// which the device writes from their compact description ([`BlockExpand`]), and their factor
+/// table; returns the block, kept for its word rounds, and each shift's 64 cross sums against the
+/// segment's `words`. `None` outside a scope and below [`ZEROCHECK_GPU_MIN_ROWS`] words
+/// (`expand` is not called).
+pub(crate) fn maybe_word_inner_block<'s>(words: &[u64], expand: impl FnOnce() -> (BlockExpand<'s>, Vec<BinExt>)) -> Option<(WiringGpu, PlacedBlock)> {
     if words.len() < ZEROCHECK_GPU_MIN_ROWS || words.len() > 1 << 26 {
         return None;
     }
     let Backend { client, tail_threshold, auto: false } = backend_for(words.len())? else { return None };
-    let (host, tables) = host();
+    let (expand, tables) = expand();
     let fail = |e: dsig_vulkan::Error| -> ! { panic!("Vulkan word inner block failed inside try_with_gpu scope: {e}") };
     let (blocks, _) = ServiceWiringBlocks::touch(&client, None, &[(0, (words.len() * 64 - 1) as u32)]).unwrap_or_else(|e| fail(e));
     blocks.count(&[Some(0)], 1).unwrap_or_else(|e| fail(e));
     let range = table_range(words);
-    let placed = blocks.place(vec![BlockPlan { words: range.words(), host }], &tables).unwrap_or_else(|e| fail(e)).pop().expect("one block");
+    let placed = blocks.place(vec![BlockPlan { words: range.words(), host: Vec::new(), expand: Some(expand) }], &tables).unwrap_or_else(|e| fail(e)).pop().expect("one block");
     Some((WiringGpu { blocks, tail_threshold, auto: false, lists: false }, placed))
 }
 
