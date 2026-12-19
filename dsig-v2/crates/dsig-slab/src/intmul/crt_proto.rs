@@ -120,15 +120,13 @@ macro_rules! ext_ring {
 ext_ring!(BinExt192);
 ext_ring!(BinExt);
 
-/// `k` with `Tr(X^k) = 1`: `u^2 + u + X^k` is irreducible over `GF(2^64)` and over `GF(2^192)`.
-fn beta_shift() -> u32 {
-    static K: OnceLock<u32> = OnceLock::new();
-    *K.get_or_init(|| (1..64).find(|&k| GF2_64(1u64 << k).trace() == 1).expect("a power of trace one"))
-}
+/// `k` with `Tr(X^k) = 1`, the least (`crt_fields_are_fields` checks it): `u^2 + u + X^k` is
+/// irreducible over `GF(2^64)` and over `GF(2^192)`.
+const BETA_SHIFT: u32 = 61;
 
 #[inline(always)]
 fn mul_beta64(x: GF2_64) -> GF2_64 {
-    GF2_64(reduce128(u128::from(x.0) << beta_shift()))
+    GF2_64(reduce128(u128::from(x.0) << BETA_SHIFT))
 }
 
 /// `GF(2^128) = GF(2^64)[u] / (u^2 + u + beta)`, `[c0, c1]` for `c0 + c1 u`.
@@ -150,7 +148,7 @@ impl Ring for F128 {
         let p0 = clmul_u64(a0.0, b0.0);
         let p1 = reduce128(clmul_u64(a1.0, b1.0));
         let p2 = clmul_u64(a0.0 ^ a1.0, b0.0 ^ b1.0);
-        let c0 = reduce128(p0 ^ (u128::from(p1) << beta_shift()));
+        let c0 = reduce128(p0 ^ (u128::from(p1) << BETA_SHIFT));
         F128([GF2_64(c0), GF2_64(reduce128(p2 ^ p0))])
     }
     fn rand(rng: &mut XofRng) -> Self {
@@ -176,6 +174,53 @@ impl Over<F128> for F128 {
     }
     #[inline(always)]
     fn mulv(self, v: F128) -> Self {
+        self.mul(v)
+    }
+}
+
+/// `GF(2^128) = GF(2)[x] / (x^128 + x^7 + x^2 + x + 1)` in the polynomial basis, the field a
+/// `GF(2^128)` challenge field would use (Binary Jolt's and Binius64's width): three carryless
+/// products and a reduction by shifts.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+struct F128P(u128);
+
+/// `h x^128 mod (x^128 + x^7 + x^2 + x + 1)` for a 128-bit `h`.
+#[inline(always)]
+fn fold128(h: u128) -> u128 {
+    let o = (h >> 127) ^ (h >> 126) ^ (h >> 121);
+    h ^ (h << 1) ^ (h << 2) ^ (h << 7) ^ o ^ (o << 1) ^ (o << 2) ^ (o << 7)
+}
+
+impl Ring for F128P {
+    fn one() -> Self {
+        F128P(1)
+    }
+    #[inline(always)]
+    fn add(self, o: Self) -> Self {
+        F128P(self.0 ^ o.0)
+    }
+    #[inline(always)]
+    fn mul(self, o: Self) -> Self {
+        let (a0, a1, b0, b1) = (self.0 as u64, (self.0 >> 64) as u64, o.0 as u64, (o.0 >> 64) as u64);
+        let lo = clmul_u64(a0, b0);
+        let hi = clmul_u64(a1, b1);
+        let mid = clmul_u64(a0 ^ a1, b0 ^ b1) ^ lo ^ hi;
+        let low = lo ^ (mid << 64);
+        let high = hi ^ (mid >> 64);
+        F128P(low ^ fold128(high))
+    }
+    fn rand(rng: &mut XofRng) -> Self {
+        F128P(u128::from(rng.next_u64()) | (u128::from(rng.next_u64()) << 64))
+    }
+}
+
+impl Over<F128P> for F128P {
+    #[inline(always)]
+    fn emb(v: F128P) -> Self {
+        v
+    }
+    #[inline(always)]
+    fn mulv(self, v: F128P) -> Self {
         self.mul(v)
     }
 }
@@ -459,7 +504,7 @@ fn product_sumcheck_ev<V: Ring, E: Over<V>>(b: &[E], a: &[V], rng: &mut XofRng, 
     point
 }
 
-/// Nanoseconds a product over `count` independent chains.
+/// Nanoseconds a product, `count` products over 1024 independent chains.
 fn mul_ns<V: Ring, E: Over<V>>(count: usize) -> (f64, f64) {
     let mut rng = XofRng::from_seed([9; 32]);
     let xs: Vec<E> = (0..1024).map(|_| E::rand(&mut rng)).collect();
@@ -530,6 +575,18 @@ fn crt_fields_are_fields() {
         }
     }
     check::<F128>(&mut rng);
+    check::<F128P>(&mut rng);
+    assert_eq!(GF2_64(1u64 << BETA_SHIFT).trace(), 1);
+    assert!((1..BETA_SHIFT).all(|k| GF2_64(1u64 << k).trace() == 0));
+    let z = F128P::rand(&mut rng);
+    let mut zz = z;
+    for i in 1..=128 {
+        zz = zz.mul(zz);
+        if i == 64 {
+            assert_ne!(zz, z);
+        }
+    }
+    assert_eq!(zz, z, "x^128 + x^7 + x^2 + x + 1 is irreducible");
     check::<F384>(&mut rng);
     // The subfield products agree with the embedding.
     for _ in 0..64 {
@@ -598,15 +655,17 @@ fn crt_prototype_prices() {
     run("V=GF(2^64) E=GF(2^192) (mod 2^64-1 half, in the tower)", &|| half::<GF2_64, BinExt192>(n, 3));
     run("V=GF(2^128) E=GF(2^384) (torus half, in the tower)", &|| half::<F128, F384>(n, 3));
     run("V=GF(2^64) E=GF(2^128) (mod 2^64-1 half, 128-bit challenges)", &|| half::<GF2_64, F128>(n, 3));
-    run("V=GF(2^128) E=GF(2^128) (torus half, or Binius64's whole GF(2^128)^* check)", &|| half::<F128, F128>(n, 3));
+    run("V=GF(2^128) E=GF(2^128) (torus half, or Binius64's whole GF(2^128)^* check)", &|| half::<F128P, F128P>(n, 3));
+    run("V=GF(2^128) E=GF(2^128) in the tower basis", &|| half::<F128, F128>(n, 3));
     for (label, (ee, ev)) in [
         ("GF(2^320) x GF(2^320) | x GF(2^64)", mul_ns::<GF2_64, BinExt>(1 << 24)),
         ("GF(2^192) x GF(2^192) | x GF(2^64)", mul_ns::<GF2_64, BinExt192>(1 << 24)),
-        ("GF(2^128) x GF(2^128) | x GF(2^64)", mul_ns::<GF2_64, F128>(1 << 24)),
+        ("GF(2^128) tower x GF(2^128) | x GF(2^64)", mul_ns::<GF2_64, F128>(1 << 24)),
+        ("GF(2^128) polynomial basis x GF(2^128) | same", mul_ns::<F128P, F128P>(1 << 24)),
         ("GF(2^384) x GF(2^384) | x GF(2^128)", mul_ns::<F128, F384>(1 << 24)),
         ("GF(2^64) x GF(2^64)", mul_ns::<GF2_64, GF2_64>(1 << 24)),
     ] {
-        println!("crt prototype products, dependent chains: {label}: {ee:.2} ns | {ev:.2} ns");
+        println!("crt prototype products (1024 independent chains, ns a product): {label}: {ee:.2} ns | {ev:.2} ns");
     }
     let co320 = intmul_prove_ms::<BinExt>(n, 3);
     let co192 = intmul_prove_ms::<BinExt192>(n, 3);

@@ -24,6 +24,7 @@
 //! the protocol's change from any kernel change.
 
 use super::*;
+use std::hint::black_box;
 use std::time::Instant;
 
 // ------------------------------------------------------------------------------------------------
@@ -167,8 +168,9 @@ impl Fq {
     }
 
     /// An element from a challenge of the transcript: its low 176 bits, reduced.
-    fn from_challenge(c: BinExt) -> Self {
-        let mut v = [c.0[0].0, c.0[1].0, c.0[2].0 & 0xffff_ffff_ffff];
+    fn from_challenge<E: ChallengeField>(c: E) -> Self {
+        let w = c.words();
+        let mut v = [w[0].0, w[1].0, w[2].0 & 0xffff_ffff_ffff];
         if geq_q(&v) {
             sub_q(&mut v);
         }
@@ -176,9 +178,13 @@ impl Fq {
     }
 
     /// As a field element of the transcript (the canonical integer's limbs).
-    fn to_ext(self) -> BinExt {
+    fn to_ext<E: ChallengeField>(self) -> E {
         let c = self.canonical();
-        BinExt([GF2_64(c[0]), GF2_64(c[1]), GF2_64(c[2]), GF2_64(0), GF2_64(0)])
+        let mut w = vec![GF2_64(0); E::WORDS];
+        for (o, v) in w.iter_mut().zip(c) {
+            *o = GF2_64(v);
+        }
+        E::from_words(&w)
     }
 }
 
@@ -202,7 +208,7 @@ fn fq_eq_table(point: &[Fq]) -> Vec<Fq> {
 
 /// Rounds `[h(0), h(2)]` of `sum_x eq(tau, x) (A B - C)`, binding the low variable first; returns
 /// the rounds, the point and `A~, B~, C~` at it.
-fn zero_check(mut a: Vec<Fq>, mut b: Vec<Fq>, mut c: Vec<Fq>, tau: &[Fq], tx: &mut Tx<'_>) -> (Vec<[Fq; 2]>, Vec<Fq>, [Fq; 3]) {
+fn zero_check<E: MulField>(mut a: Vec<Fq>, mut b: Vec<Fq>, mut c: Vec<Fq>, tau: &[Fq], tx: &mut Tx<'_, E>) -> (Vec<[Fq; 2]>, Vec<Fq>, [Fq; 3]) {
     let n = tau.len();
     let mut e = fq_eq_table(&tau[1..]);
     let mut rounds = Vec::with_capacity(n);
@@ -258,8 +264,8 @@ fn zero_check_holds(rounds: &[[Fq; 2]], tau: &[Fq], point: &[Fq], abc: [Fq; 3]) 
 // ------------------------------------------------------------------------------------------------
 
 /// `g^e` for `e < 2^176` from the generator's byte tables.
-fn g_pow(tabs: &[[BinExt; 256]], e: [u64; 3]) -> BinExt {
-    let mut acc = BinExt::ONE;
+fn g_pow<E: MulField>(tabs: &[[E; 256]], e: [u64; 3]) -> E {
+    let mut acc = E::ONE;
     for (m, tab) in tabs.iter().enumerate() {
         let byte = (e[m / 8] >> (8 * (m % 8))) & 0xFF;
         if byte != 0 {
@@ -283,9 +289,9 @@ fn double_mod_q(v: [u64; 3]) -> ([u64; 3], bool) {
 /// The weights of one `(x_lo, v)` block: `abar_s = lambda e 2^s mod q` for `s < 64` (canonical)
 /// and their bases `g^(abar_s)` by doubling: `g^(2 abar) = (g^abar)^2`, times `g^(-q)` when `q`
 /// was subtracted.
-fn block_bases(tabs: &[[BinExt; 256]], g_neg_q: BinExt, w0: Fq) -> ([[u64; 3]; 64], [BinExt; 64]) {
+fn block_bases<E: MulField>(tabs: &[[E; 256]], g_neg_q: E, w0: Fq) -> ([[u64; 3]; 64], [E; 64]) {
     let mut abar = [[0u64; 3]; 64];
-    let mut base = [BinExt::ONE; 64];
+    let mut base = [E::ONE; 64];
     abar[0] = w0.canonical();
     base[0] = g_pow(tabs, abar[0]);
     for s in 1..64 {
@@ -311,9 +317,9 @@ fn add_into(acc: &mut [u64; 4], v: &[u64; 3]) {
 }
 
 /// `g^T` for a 256-bit `T` (the receiver's computation of a column root).
-fn g_pow_wide(t: [u64; 4]) -> BinExt {
-    let g2 = <BinExt as MulField>::g_pow2();
-    let mut acc = BinExt::ONE;
+fn g_pow_wide<E: MulField>(t: [u64; 4]) -> E {
+    let g2 = E::g_pow2();
+    let mut acc = E::ONE;
     for (s, &g) in g2.iter().enumerate().take(256) {
         if (t[s / 64] >> (s % 64)) & 1 == 1 {
             acc *= g;
@@ -398,7 +404,7 @@ fn run(n: usize, k: usize, seed: u8) -> Times {
         words[4 * x..4 * x + 4].copy_from_slice(&[a, b, c as u64, (c >> 64) as u64]);
     }
     let mut t = BinTranscript::new(b"bitz-proto");
-    let mut tx = Tx::plain(&mut t);
+    let mut tx: Tx<'_, BinExt> = Tx::plain(&mut t);
 
     let t0 = Instant::now();
     let fa: Vec<Fq> = (0..rows).map(|x| Fq::from_u128(u128::from(words[4 * x]))).collect();
@@ -487,7 +493,7 @@ fn run(n: usize, k: usize, seed: u8) -> Times {
     let r0_masked = t0.elapsed().as_secs_f64() * 1e3;
     assert_eq!(r0_mat, r0_msk, "the leaf layer's first round from masked sums");
     for (j, t) in partial.iter().enumerate().take(4) {
-        assert_eq!(root[j], g_pow_wide(*t), "column {j}'s root is g^(T_j)");
+        assert_eq!(root[j], g_pow_wide::<BinExt>(*t), "column {j}'s root is g^(T_j)");
     }
 
     // The forest's reduction on a transcript of its own, so that the run with public leaves below
@@ -546,6 +552,262 @@ fn run(n: usize, k: usize, seed: u8) -> Times {
         r0_masked,
         public_build,
         public_gkr,
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// Multi-level partial sums, committed (Binary Jolt 6.4; Lean `Dsig.Spine.IntMulBitzLevels`)
+// ------------------------------------------------------------------------------------------------
+
+/// Phase times (ms) of one multi-level run, and its shape.
+#[derive(Default)]
+struct LevelTimes {
+    zero_check: f64,
+    bases: f64,
+    partial_sums: f64,
+    forest_build: f64,
+    forest_gkr: f64,
+    column_evals: f64,
+    /// Bits committed in the auxiliary table (every nonterminal level's expansions).
+    aux_bits: usize,
+    /// Columns per level, the terminal last.
+    columns: Vec<usize>,
+}
+
+/// One level's two forests over `cols` columns, both public: the left forest (`fixed` leaves,
+/// `left_depth` slot variables) and the right forest over the 256-bit expansions `limbs[m][j]` of
+/// the partial sums, bases `g^(2^h)` (`1` at and above the field's bits, where the weights are
+/// zero). Builds both, reduces them together from one column point, evaluates the leaf columns,
+/// and checks that the roots agree column by column (`g^(A_j) = g^(B_j)`).
+fn level_forests<E: MulField>(
+    fixed: &[FixedCol<'_, E>],
+    left_words: &[Vec<u64>],
+    left_depth: usize,
+    limbs: &[Vec<u64>],
+    cols: usize,
+    spare: &mut Spare<E>,
+    tx: &mut Tx<'_, E>,
+    t: &mut LevelTimes,
+) {
+    let g2 = E::g_pow2();
+    let right: Vec<FixedCol<'_, E>> = (0..256)
+        .map(|h| FixedCol { word: &limbs[h / 64], bit: h % 64, constant: if h < E::BITS { g2[h] } else { E::ONE } })
+        .collect();
+    let t0 = Instant::now();
+    let (mut ll, lroot, lpub) = fixed_tree(fixed, left_depth, cols, spare);
+    let (mut rl, rroot, rpub) = fixed_tree(&right, 8, cols, spare);
+    t.forest_build += t0.elapsed().as_secs_f64() * 1e3;
+    assert_eq!(lroot, rroot, "every column's partial sum is its committed expansion");
+    let t0 = Instant::now();
+    let kappa = tx.draw_challenges(cols.trailing_zeros() as usize);
+    let ek = eq_table(&kappa);
+    let y = E::dot(&ek, &lroot);
+    let sent = tx.send(LABEL_ROOT, &[y, y]);
+    ll.push(lroot);
+    rl.push(rroot);
+    let mut trees = vec![ll, rl];
+    let public = [lpub.then_some(fixed), rpub.then_some(right.as_slice())];
+    let (_, leaves) = prove_batch(&mut trees, &public, kappa, &sent, LABEL_TREES_ROUND, LABEL_TREES_CHILDREN, tx);
+    t.forest_gkr += t0.elapsed().as_secs_f64() * 1e3;
+    drop(trees);
+    // The leaf claims are linear in the bits: one evaluation of every operand word at the leaf
+    // point's column part.
+    let t0 = Instant::now();
+    let cv = cols.trailing_zeros() as usize;
+    black_box(column_evals(left_words, &eq_table(&leaves[0].point[..cv]), cols));
+    black_box(column_evals(limbs, &eq_table(&leaves[1].point[..cv]), cols));
+    t.column_evals += t0.elapsed().as_secs_f64() * 1e3;
+}
+
+/// The residue of a 256-bit integer.
+fn reduce256(t: &[u64; 4]) -> Fq {
+    let lo = Fq::from_canonical([t[0], t[1], t[2]]);
+    lo.add(Fq::from_u128(u128::from(t[3])).mul(Fq::from_u128(233u128 << 16)))
+}
+
+/// One honest run of multi-level BitZ on `2^n` random WORD rows at the field `E`: the zero-check
+/// over `F_q`, level 0 with `k` row bits a column (`256 2^k` leaves a tree, `2^(n - k)` columns),
+/// then levels whose rows are the committed 256-bit expansions of `2^s` consecutive columns
+/// (`s <= 4`), down to at most 16 terminal columns, whose sums are checked against `u`. Every
+/// level's weighted sum is checked against `u` and every column's two roots against each other.
+fn run_levels<E: MulField>(n: usize, k: usize, seed: u8) -> LevelTimes {
+    let rows = 1usize << n;
+    let cols0 = 1usize << (n - k);
+    let mut rng = XofRng::from_seed([seed; 32]);
+    let mut words = vec![0u64; 4 * rows];
+    for x in 0..rows {
+        let (a, b) = (rng.next_u64(), rng.next_u64());
+        let c = u128::from(a) * u128::from(b);
+        words[4 * x..4 * x + 4].copy_from_slice(&[a, b, c as u64, (c >> 64) as u64]);
+    }
+    let mut t = BinTranscript::new(b"bitz-levels");
+    let mut tx: Tx<'_, E> = Tx::plain(&mut t);
+    let mut times = LevelTimes::default();
+
+    let t0 = Instant::now();
+    let fa: Vec<Fq> = (0..rows).map(|x| Fq::from_u128(u128::from(words[4 * x]))).collect();
+    let fb: Vec<Fq> = (0..rows).map(|x| Fq::from_u128(u128::from(words[4 * x + 1]))).collect();
+    let fc: Vec<Fq> = (0..rows).map(|x| Fq::from_u128(u128::from(words[4 * x + 2]) | (u128::from(words[4 * x + 3]) << 64))).collect();
+    let tau: Vec<Fq> = (0..n).map(|_| Fq::from_challenge(tx.draw_challenge())).collect();
+    let (rounds, rho, abc) = zero_check(fa, fb, fc, &tau, &mut tx);
+    tx.send(LABEL_ROOT, &[abc[0].to_ext::<E>(), abc[1].to_ext::<E>(), abc[2].to_ext::<E>()]);
+    assert!(zero_check_holds(&rounds, &tau, &rho, abc), "the zero-check's rounds");
+    let lam: Vec<Fq> = (0..3).map(|_| Fq::from_challenge(tx.draw_challenge())).collect();
+    let lam_v = [lam[0], lam[1], lam[2], lam[2].mul(Fq::from_u128(1u128 << 64))];
+    let u = lam[0].mul(abc[0]).add(lam[1].mul(abc[1])).add(lam[2].mul(abc[2]));
+    times.zero_check = t0.elapsed().as_secs_f64() * 1e3;
+
+    // Level 0: slot `s + 64 (4 x_lo + v)`, column `x_hi`.
+    let t0 = Instant::now();
+    let tabs = byte_tables(E::GENERATOR, 176);
+    let g_neg_q = g_pow(&tabs, Q).inverse();
+    let eq_lo = fq_eq_table(&rho[..k]);
+    let blocks: Vec<([[u64; 3]; 64], [E; 64])> =
+        (0..(4usize << k)).map(|blk| block_bases(&tabs, g_neg_q, lam_v[blk % 4].mul(eq_lo[blk / 4]))).collect();
+    times.bases += t0.elapsed().as_secs_f64() * 1e3;
+    let opnd: Vec<Vec<u64>> = (0..(4usize << k)).map(|blk| (0..cols0).map(|j| words[4 * ((j << k) + blk / 4) + blk % 4]).collect()).collect();
+    let t0 = Instant::now();
+    let mut sums: Vec<[u64; 4]> = (0..cols0)
+        .map(|j| {
+            let mut acc = [0u64; 4];
+            for (blk, (abar, _)) in blocks.iter().enumerate() {
+                let mut w = opnd[blk][j];
+                while w != 0 {
+                    add_into(&mut acc, &abar[w.trailing_zeros() as usize]);
+                    w &= w - 1;
+                }
+            }
+            acc
+        })
+        .collect();
+    times.partial_sums += t0.elapsed().as_secs_f64() * 1e3;
+    let mut cpt: Vec<Fq> = rho[k..].to_vec();
+    let check = |sums: &[[u64; 4]], cpt: &[Fq]| {
+        let e = fq_eq_table(cpt);
+        let lhs = sums.iter().zip(&e).fold(Fq::ZERO, |acc, (t, &c)| acc.add(c.mul(reduce256(t))));
+        assert_eq!(lhs, u, "the level's weighted sum is u (mod q)");
+    };
+    check(&sums, &cpt);
+    let mut spare = Spare::default();
+    let fixed: Vec<FixedCol<'_, E>> = blocks
+        .iter()
+        .enumerate()
+        .flat_map(|(blk, (_, base))| {
+            let w = &opnd[blk];
+            (0..64).map(move |s| FixedCol { word: w, bit: s, constant: base[s] })
+        })
+        .collect();
+    let mut cols = cols0;
+    times.columns.push(cols);
+    let limbs = |sums: &[[u64; 4]]| -> Vec<Vec<u64>> { (0..4).map(|m| sums.iter().map(|t| t[m]).collect()).collect() };
+    let lim0 = limbs(&sums);
+    level_forests(&fixed, &opnd, 8 + k, &lim0, cols, &mut spare, &mut tx, &mut times);
+    drop(fixed);
+
+    // Levels 1..: rows `h + 256 t` (bit `h` of the expansion of column `2^s j' + t`), columns `j'`.
+    let mut prev_limbs = lim0;
+    while cols > 16 {
+        times.aux_bits += 256 * cols;
+        let s = 4usize.min(cols.trailing_zeros() as usize);
+        let next = cols >> s;
+        let t0 = Instant::now();
+        let eq_t = fq_eq_table(&cpt[..s]);
+        let two64 = Fq::from_u128(1u128 << 64);
+        // Block `4 t + m`: bits `64 m ..` of the expansion of column `2^s j' + t`, weight `2^h eq_t[t]`
+        // (zero at and above the field's bits).
+        let blocks: Vec<([[u64; 3]; 64], [E; 64])> = (0..(4usize << s))
+            .map(|blk| {
+                let (tt, m) = (blk / 4, blk % 4);
+                if 64 * m >= E::BITS {
+                    ([[0u64; 3]; 64], [E::ONE; 64])
+                } else {
+                    let mut w0 = eq_t[tt];
+                    for _ in 0..m {
+                        w0 = w0.mul(two64);
+                    }
+                    block_bases(&tabs, g_neg_q, w0)
+                }
+            })
+            .collect();
+        times.bases += t0.elapsed().as_secs_f64() * 1e3;
+        let opnd: Vec<Vec<u64>> =
+            (0..(4usize << s)).map(|blk| (0..next).map(|j| prev_limbs[blk % 4][(j << s) + blk / 4]).collect()).collect();
+        let t0 = Instant::now();
+        sums = (0..next)
+            .map(|j| {
+                let mut acc = [0u64; 4];
+                for (blk, (abar, _)) in blocks.iter().enumerate() {
+                    let mut w = opnd[blk][j];
+                    while w != 0 {
+                        add_into(&mut acc, &abar[w.trailing_zeros() as usize]);
+                        w &= w - 1;
+                    }
+                }
+                acc
+            })
+            .collect();
+        times.partial_sums += t0.elapsed().as_secs_f64() * 1e3;
+        cpt = cpt[s..].to_vec();
+        check(&sums, &cpt);
+        let fixed: Vec<FixedCol<'_, E>> = blocks
+            .iter()
+            .enumerate()
+            .flat_map(|(blk, (_, base))| {
+                let w = &opnd[blk];
+                (0..64).map(move |b| FixedCol { word: w, bit: b, constant: base[b] })
+            })
+            .collect();
+        cols = next;
+        times.columns.push(cols);
+        let lim = limbs(&sums);
+        if cols > 1 {
+            level_forests(&fixed, &opnd, 8 + s, &lim, cols, &mut spare, &mut tx, &mut times);
+        }
+        drop(fixed);
+        prev_limbs = lim;
+    }
+    times
+}
+
+#[test]
+fn bitz_levels_claims_hold() {
+    let t = run_levels::<BinExt192>(10, 2, 4);
+    assert!(t.columns.len() >= 2);
+    let t = run_levels::<BinExt>(10, 4, 5);
+    assert!(t.columns.len() >= 2);
+}
+
+/// `DSIG_THREADS=1 <lib test binary> bitz_levels_prices --ignored --nocapture`: per-row phase times
+/// of multi-level BitZ at both fields, `2^16` rows, level-0 trees of `256 2^k` leaves.
+#[test]
+#[ignore = "measurement: run on the bench core with --ignored --nocapture"]
+fn bitz_levels_prices() {
+    let n = 16usize;
+    let per = |ms: f64| ms * 1e3 / (1u64 << n) as f64;
+    fn line<E: MulField>(n: usize, k: usize, per: &dyn Fn(f64) -> f64) {
+        let _ = run_levels::<E>(n, k, 6);
+        let t = run_levels::<E>(n, k, 6);
+        let total = t.zero_check + t.bases + t.partial_sums + t.forest_build + t.forest_gkr + t.column_evals;
+        println!(
+            "bitz levels GF(2^{}) 2^{n} rows k={k}: us/row zero_check {:.3} bases {:.3} partial_sums {:.3} forest_build {:.3} forest_gkr {:.3} column_evals {:.3} total {:.3} | aux bits/row {:.2} | columns {:?} | threads {}",
+            E::BITS,
+            per(t.zero_check),
+            per(t.bases),
+            per(t.partial_sums),
+            per(t.forest_build),
+            per(t.forest_gkr),
+            per(t.column_evals),
+            per(total),
+            t.aux_bits as f64 / (1u64 << n) as f64,
+            t.columns,
+            par::threads()
+        );
+    }
+    for k in [2usize, 4, 6, 8] {
+        line::<BinExt192>(n, k, &per);
+    }
+    for k in [4usize, 8] {
+        line::<BinExt>(n, k, &per);
     }
 }
 
