@@ -1,5 +1,5 @@
 import Dsig.Spine.IntMulExponent
-import Dsig.Sidecar.Prime
+import Dsig.Spine.PrimeField
 
 /-!
 # `Dsig.Spine.IntMulBitz` — the integer facts under a BitZ front for the multiplier
@@ -124,6 +124,9 @@ def qCert : Dsig.Sidecar.Prime.Cert where
 
 theorem q_prime : Dsig.Sidecar.Prime.IsPrime q :=
   Dsig.Sidecar.Prime.check_sound (c := qCert) (by decide +kernel)
+
+/-- `Z / q` is the integral domain of the front's sum-checks (`Dsig.Spine.PrimeField.PField q`). -/
+instance : Dsig.Spine.PrimeField.PrimeModulus q := ⟨q_prime⟩
 
 /-- Both sides of a `64 x 64 -> 128` row stay below `q`, so a row modulo `q` is the row. -/
 theorem word_row_exact {a b c : List Nat} {w : Nat → BitVec 64} (ha : a.length = 1) (hb : b.length = 1)
