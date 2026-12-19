@@ -11,12 +11,14 @@ configuration computes the hash and the curve decision as the runtime does (`svm
 * `Sys.Ret.readSliceDescs_frame`, `Sys.Ret.readDescBytes_of`, `Sys.Ret.seedsLoop`,
   `Sys.Ret.translatePdaInputs_of`: the runtime's `translatePdaInputs` (the descriptor array's
   codec, its loop over the descriptors, the program id) returns the seeds trjitt's `pdaRead`
-  concatenates and the same program id, for descriptors on the stack or the heap at an 8-aligned
-  offset (`pdaOnFrame`, the placement the symbolic executor's rule makes).
+  concatenates and the same program id, for descriptors on the stack, the heap or the read-only
+  image at a host offset that is a multiple of 8 (`descsOnFrame`, the placements the symbolic
+  executor's rule makes; `fixed_translate`: the runtime translates them at that host address).
 * `sha256_size`: the runtime's SHA-256 returns 32 bytes. `translate_setBytes`: rewriting a
   region's bytes at their size translates every address as before.
-* `pdaOnFrame`: a derivation stops unless its seed descriptors lie on the stack or the heap, the
-  placement the symbolic executor's rule makes; `sysOk_pdaOnFrame` keeps the executor's assumption.
+* `descsOnFrame`: a derivation stops unless its seed descriptors lie on the stack, the heap or the
+  read-only image, the placements the symbolic executor's rule makes; `sysOk_descsOnFrame` keeps the
+  executor's assumption.
 * `create_keyRel`: `KeyRel` for `sol_create_program_address`.
 * For the search: `Sys.Ret.translateMut_bumpOut` (its two destinations), `Sys.Ret.findLoop_none`,
   `Sys.Ret.findLoop_some` (the runtime's loop over 255 candidates with its early return),
@@ -129,21 +131,44 @@ theorem sha256_size (msg : ByteArray) : (Svm.Crypto.Sha256.hash msg).size = 32 :
   rw [Array.length_toList, h8] at this
   exact this
 
-/-- A slice trjitt locates on the stack or the heap is one the runtime translates there, loading or
-storing, at a host address equal to trjitt's offset. -/
-theorem frame_translate {cfgT : AgaveConfig} {cfg : Svm.MemCfg} {j : GuestMem} {s : Svm.Memory}
+/-- A slice whose host offset trjitt computes without the input regions' host addresses
+(`fixedHostOffset`: on the stack, the heap or the read-only image) is one the runtime translates for
+reading, at a host address equal to that offset. -/
+theorem fixed_translate {cfgT : AgaveConfig} {cfg : Svm.MemCfg} {j : GuestMem} {s : Svm.Memory}
     (hgap : cfgT.enableStackFrameGaps = cfg.stackGaps) (hfs : cfgT.stackFrameSize = 4096)
-    (hm : MemRel cfg j s) {a len : UInt64} (hz : len ≠ 0) {d : SliceDst} {off : Nat}
-    (hl : locateWrite cfgT j a len = some (d, off)) (hd : d = .stack ∨ d = .heap) (wr : Bool) :
-    ∃ l, s.translate cfg a len.toNat wr = some l ∧ s.hostAddr l = off := by
-  obtain ⟨-, hst, hoth⟩ := Decompile.Contract.locate_some hl
-  rcases hd with rfl | rfl
-  · obtain ⟨ht, -⟩ := translate_stack_slice hgap hfs hm wr (toNat_pos hz) (hst rfl)
-    exact ⟨_, ht, rfl⟩
-  · have ho := hoth (by decide)
-    obtain ⟨hreg, hoff, hfit⟩ := window_addr hm.heap (R := 3) rfl (by decide) ho (toNat_pos hz)
-    rw [Nat.zero_add] at hoff
-    exact ⟨_, translate_heap cfg s wr hreg hoff (by omega), rfl⟩
+    (hm : MemRel cfg j s) {a len : UInt64} (hz : len ≠ 0) {off : Nat}
+    (hf : fixedHostOffset cfgT j a len = some off) :
+    ∃ l, s.translate cfg a len.toNat false = some l ∧ s.hostAddr l = off := by
+  have hlen := toNat_pos hz
+  unfold fixedHostOffset at hf
+  cases h1 : j.stack.sliceOffset cfgT a len with
+  | some o =>
+    rw [h1] at hf; cases hf
+    exact ⟨_, (translate_stack_slice hgap hfs hm false hlen h1).1, rfl⟩
+  | none =>
+    rw [h1] at hf
+    cases h2 : j.input.offsetOf a len with
+    | some _ => rw [h2] at hf; cases hf
+    | none =>
+      rw [h2] at hf
+      cases h3 : j.heap.offsetOf a len with
+      | some o =>
+        rw [h3] at hf; cases hf
+        obtain ⟨hreg, hoff, hfit⟩ := window_addr hm.heap (R := 3) rfl (by decide) h3 hlen
+        rw [Nat.zero_add] at hoff
+        exact ⟨_, translate_heap cfg s false hreg hoff (by omega), rfl⟩
+      | none =>
+        rw [h3] at hf
+        cases h4 : j.rodata.offsetOf a len with
+        | none => rw [h4] at hf; cases hf
+        | some o =>
+          rw [h4] at hf
+          simp only [Option.map_some, Option.some.injEq] at hf
+          subst hf
+          obtain ⟨k, hw⟩ := hm.rodata
+          obtain ⟨hreg, hoff, hfit⟩ := window_addr hw (R := if cfg.lowerRodata then 0 else 1)
+            (by cases cfg.lowerRodata <;> rfl) (by split <;> decide) h4 hlen
+          exact ⟨_, translate_rodata cfg s hreg hoff hfit, hoff.symm⟩
 
 /-- The descriptor of seed `i` trjitt reads from the array `D` at `dOff`. -/
 def descAt (D : ByteArray) (dOff i : Nat) : Svm.Sys.SliceDesc :=
@@ -152,17 +177,18 @@ def descAt (D : ByteArray) (dOff i : Nat) : Svm.Sys.SliceDesc :=
 namespace Sys
 open Svm Svm.Sys
 
-/-- **The seed descriptors.** At most 16 descriptors trjitt reads from the stack or the heap at an
-8-aligned offset decode, on the runtime's side, to the words trjitt reads. -/
+/-- **A descriptor array.** At most 10,000 descriptors (within the runtime's count limit `mc`, if
+any) trjitt reads from the stack, the heap or the read-only image at a host offset that is a
+multiple of 8 decode, on the runtime's side, to the words trjitt reads. -/
 theorem Ret.readSliceDescs_frame {c : SyscallCfg} {p : Svm.Program} (hcr : CfgRel c.vm p)
     {j : GuestMem} {st : SysState} (hm : MemRel p.memCfg j st.vm.mem) (hcfg : st.memCfg = p.memCfg)
-    {v n : UInt64} (hn : n ≤ 16) {D : ByteArray} {dOff : Nat}
+    {v n : UInt64} (hn : n ≤ 10000) {D : ByteArray} {dOff : Nat}
     (hres : resolveReadSlice c.vm j v (n * 16) = some (D, dOff))
-    (hal : n ≠ 0 → ∃ d off, locateWrite c.vm j v (n * 16) = some (d, off) ∧ (d = .stack ∨ d = .heap) ∧
-      off % 8 = 0) (e : SyscallErr) :
-    Ret (readSliceDescs v.toNat n.toNat (some (16, e))) st
+    (hal : n ≠ 0 → ∃ off, fixedHostOffset c.vm j v (n * 16) = some off ∧ off % 8 = 0)
+    (mc : Option (Nat × SyscallErr)) (hmc : ∀ lim e, mc = some (lim, e) → n.toNat ≤ lim) :
+    Ret (readSliceDescs v.toNat n.toNat mc) st
       ((Array.range n.toNat).map (descAt D dOff)) st := by
-  have hn' : n.toNat ≤ 16 := UInt64.le_iff_toNat_le.mp hn
+  have hn' : n.toNat ≤ 10000 := UInt64.le_iff_toNat_le.mp hn
   have h16 : (n * 16).toNat = n.toNat * 16 := by
     rw [UInt64.toNat_mul]; show n.toNat * 16 % 2 ^ 64 = _; omega
   have hsat : satMul n.toNat SliceDesc.size = n.toNat * 16 := by
@@ -172,17 +198,21 @@ theorem Ret.readSliceDescs_frame {c : SyscallCfg} {p : Svm.Program} (hcr : CfgRe
   by_cases hz : n = 0
   · subst hz
     refine Ret.bind (Ret.sliceLd_zero _) ?_
-    refine Ret.ite_neg (by decide) (Ret.bind (Ret.readSlice_none _ _) ?_)
-    have e0 : ∀ (f : Nat → SliceDesc), Array.map f (Array.range (UInt64.toNat 0)) = #[] := fun f => by
-      rw [show UInt64.toNat 0 = 0 from rfl]; simp
-    rw [e0, e0]
-    exact Ret.pure (#[] : Array SliceDesc) st
+    rcases mc with _ | ⟨lim, e⟩
+    refine Ret.bind (Ret.readSlice_none _ _) ?_
+    rotate_left
+    refine Ret.ite_neg (by show ¬ (UInt64.toNat 0 > lim); simp) (Ret.bind (Ret.readSlice_none _ _) ?_)
+    all_goals
+      have e0 : ∀ (f : Nat → SliceDesc), Array.map f (Array.range (UInt64.toNat 0)) = #[] := fun f => by
+        rw [show UInt64.toNat 0 = 0 from rfl]; simp
+      rw [e0, e0]
+      exact Ret.pure (#[] : Array SliceDesc) st
   have hz' : n * 16 ≠ 0 := fun h0 => hz (by
     have := congrArg UInt64.toNat h0; rw [h16] at this
     exact UInt64.toNat_inj.mp (by simp at this ⊢; omega))
   obtain ⟨l, ht, hu, hfit, -, hbytes⟩ := read_slice hcr.gaps hcr.frame hm hz' hres
-  obtain ⟨d, off, hl, hd, h8⟩ := hal hz
-  obtain ⟨l', ht', hh⟩ := frame_translate hcr.gaps hcr.frame hm hz' hl hd false
+  obtain ⟨off, hf, h8⟩ := hal hz
+  obtain ⟨l', ht', hh⟩ := fixed_translate hcr.gaps hcr.frame hm hz' hf
   rw [ht] at ht'
   cases ht'
   rw [h16] at ht hfit hbytes
@@ -192,31 +222,35 @@ theorem Ret.readSliceDescs_frame {c : SyscallCfg} {p : Svm.Program} (hcr : CfgRe
     · exact h
   refine Ret.bind (Ret.sliceLd (by unfold longMax; omega) (by omega)
     (by rw [hcfg, UInt64.ofNat_toNat]; exact ht) hu (fun _ => by rw [hh]; exact h8)) ?_
-  refine Ret.ite_neg (by omega) (Ret.bind (Ret.readSlice_some _ _ _) ?_)
-  show Ret (Pure.pure _) _ _ _
-  have hmap : (Array.range n.toNat).map (fun i => SliceDesc.codec.readAt SliceDesc.size
-      ((st.vm.mem.bytes l.region).extract l.off (l.off + n.toNat * SliceDesc.size)) (i * SliceDesc.size)) =
-      (Array.range n.toNat).map (descAt D dOff) := by
-    rw [show SliceDesc.size = 16 from rfl]
-    apply Array.ext (by simp)
-    intro i h1 h2
-    simp only [Array.getElem_map, Array.getElem_range, Array.size_map, Array.size_range] at h1 ⊢
-    have hraw : ((st.vm.mem.bytes l.region).extract l.off (l.off + n.toNat * 16)).size = n.toNat * 16 :=
-      extract_size hfit
-    show SliceDesc.codec.readAt 16 _ (i * 16) = _
-    rw [sliceDesc_readAt _ _ (by rw [hraw]; omega)]
-    simp only [descAt, Svm.Sys.SliceDesc.mk.injEq]
-    constructor
-    · rw [loadLE8]
-      refine congrArg UInt64.toNat (read64_congr fun k hk => ?_)
-      rw [extract_get! hfit (by omega), hbytes _ (by omega)]
-      congr 1; omega
-    · rw [loadLE8]
-      refine congrArg UInt64.toNat (read64_congr fun k hk => ?_)
-      rw [extract_get! hfit (by omega), hbytes _ (by omega)]
-      congr 1; omega
-  rw [hmap]
-  exact Ret.pure _ _
+  rcases mc with _ | ⟨lim, e⟩
+  refine Ret.bind (Ret.readSlice_some _ _ _) ?_
+  rotate_left
+  refine Ret.ite_neg (by have := hmc lim e rfl; omega) (Ret.bind (Ret.readSlice_some _ _ _) ?_)
+  all_goals
+    show Ret (Pure.pure _) _ _ _
+    have hmap : (Array.range n.toNat).map (fun i => SliceDesc.codec.readAt SliceDesc.size
+        ((st.vm.mem.bytes l.region).extract l.off (l.off + n.toNat * SliceDesc.size)) (i * SliceDesc.size)) =
+        (Array.range n.toNat).map (descAt D dOff) := by
+      rw [show SliceDesc.size = 16 from rfl]
+      apply Array.ext (by simp)
+      intro i h1 h2
+      simp only [Array.getElem_map, Array.getElem_range, Array.size_map, Array.size_range] at h1 ⊢
+      have hraw : ((st.vm.mem.bytes l.region).extract l.off (l.off + n.toNat * 16)).size = n.toNat * 16 :=
+        extract_size hfit
+      show SliceDesc.codec.readAt 16 _ (i * 16) = _
+      rw [sliceDesc_readAt _ _ (by rw [hraw]; omega)]
+      simp only [descAt, Svm.Sys.SliceDesc.mk.injEq]
+      constructor
+      · rw [loadLE8]
+        refine congrArg UInt64.toNat (read64_congr fun k hk => ?_)
+        rw [extract_get! hfit (by omega), hbytes _ (by omega)]
+        congr 1; omega
+      · rw [loadLE8]
+        refine congrArg UInt64.toNat (read64_congr fun k hk => ?_)
+        rw [extract_get! hfit (by omega), hbytes _ (by omega)]
+        congr 1; omega
+    rw [hmap]
+    exact Ret.pure _ _
 
 
 /-- **A seed.** A slice trjitt reads (`readGuestSlice`) is the runtime's `readDescBytes` of the
@@ -313,13 +347,12 @@ def seedStep (d : SliceDesc) (seeds : Array ByteArray) : SysM (ForInStep (Array 
   else readDescBytes d >>= fun b => Pure.pure (ForInStep.yield (seeds.push b))
 
 /-- **A derivation's inputs.** When trjitt reads seeds and a program id (`pdaRead`, at most 16
-descriptors, on the stack or the heap at an 8-aligned offset), the runtime's
-`translatePdaInputs` returns as many seeds, concatenating to trjitt's, and the same id. -/
+descriptors, placed as `DescsOk` says), the runtime's `translatePdaInputs` returns as many
+seeds, concatenating to trjitt's, and the same id. -/
 theorem Ret.translatePdaInputs_of {c : SyscallCfg} {p : Svm.Program} (hcr : CfgRel c.vm p)
     {j : Sbpf.VmState} {st : SysState} (hm : MemRel p.memCfg j.mem st.vm.mem) (hcfg : st.memCfg = p.memCfg)
     {maxS : UInt64} (hmax : maxS ≤ 16) {SB PB : ByteArray} (hrd : pdaRead c.vm j maxS = some (SB, PB))
-    (hal : j.getReg 2 ≠ 0 → ∃ d off, locateWrite c.vm j.mem (j.getReg 1) (j.getReg 2 * 16) = some (d, off) ∧
-      (d = .stack ∨ d = .heap) ∧ off % 8 = 0) :
+    (hal : Decompile.Sym.DescsOk c.vm j) :
     ∃ seeds : Array ByteArray, seeds.foldl (· ++ ·) ByteArray.empty = SB ∧
       seeds.size = (j.getReg 2).toNat ∧ (j.getReg 2) ≤ maxS ∧
       Ret (translatePdaInputs (j.getReg 1).toNat (j.getReg 2).toNat (j.getReg 3).toNat) st (seeds, PB) st := by
@@ -355,7 +388,9 @@ theorem Ret.translatePdaInputs_of {c : SyscallCfg} {p : Svm.Program} (hcr : CfgR
   obtain ⟨h1, h2, h3⟩ := Ret.seedsLoop (F := seedStep) hF (j.getReg 2).toNat 0 #[] ByteArray.empty SB' hsb rfl
   refine ⟨_, h1, by rw [h2]; simp, hle', ?_⟩
   unfold translatePdaInputs
-  refine Ret.bind (Ret.readSliceDescs_frame hcr hm hcfg (UInt64.le_trans hle' hmax) hres hal _) ?_
+  refine Ret.bind (Ret.readSliceDescs_frame hcr hm hcfg
+    (UInt64.le_trans (UInt64.le_trans hle' hmax) (by decide)) hres hal _
+    (fun lim e h => by cases h; exact UInt64.le_iff_toNat_le.mp (UInt64.le_trans hle' hmax))) ?_
   dsimp only
   rw [← Array.forIn_toList, Array.toList_map, Array.toList_range, List.range_eq_range']
   refine Ret.bind h3 ?_
@@ -401,98 +436,88 @@ theorem key_find (f : Svm.FeatureSet) :
     cases f.active .enable_get_epoch_stake_syscall <;>
     cases f.active .enable_big_mod_exp_syscall <;> decide +kernel
 
-/-- Whether a derivation's seed descriptors (`r1`, `r2` of them) lie on the stack or the heap. -/
-def pdaSlot (cfg : AgaveConfig) (t : VmState) : Bool :=
-  t.getReg 2 == 0 ||
-    match locateWrite cfg t.mem (t.getReg 1) (t.getReg 2 * 16) with
-    | some (.stack, _) | some (.heap, _) => true
-    | _ => false
+/-- Whether a descriptor array (`r1`, `r2` descriptors: a derivation's seeds, `sol_log_data`'s
+slices) lies on the stack, the heap or the read-only image, where trjitt knows its host address
+(`fixedHostOffset`). -/
+def descsSlot (cfg : AgaveConfig) (t : VmState) : Bool :=
+  t.getReg 2 == 0 || (fixedHostOffset cfg t.mem (t.getReg 1) (t.getReg 2 * 16)).isSome
 
-/-- `sys`, except that a derivation stops the program unless its seed descriptors lie on the stack
-or the heap: the only placement the symbolic executor's rule makes (`Sym.pdaDescs`), and one whose
-host address trjitt and the runtime compute alike (`hostOffset_frame`). -/
-def pdaOnFrame (cfg : AgaveConfig) (sys : SyscallHandler) : SyscallHandler := fun key t =>
-  if (key = SYS_SOL_CREATE_PROGRAM_ADDRESS ∨ key = SYS_SOL_TRY_FIND_PROGRAM_ADDRESS) ∧ pdaSlot cfg t = false then
+/-- `sys`, except that a derivation or `sol_log_data` stops the program unless its descriptor array
+lies on the stack, the heap or the read-only image: the placements the symbolic executor's rules
+make (`Sym.descArray`), whose host address trjitt and the runtime compute alike (`fixed_translate`).
+A descriptor array in an input region is the remaining placement the runtime accepts; its host
+address depends on the input regions' host addresses, which `MemRel` does not relate. -/
+def descsOnFrame (cfg : AgaveConfig) (sys : SyscallHandler) : SyscallHandler := fun key t =>
+  if (key = SYS_SOL_CREATE_PROGRAM_ADDRESS ∨ key = SYS_SOL_TRY_FIND_PROGRAM_ADDRESS ∨ key = SYS_SOL_LOG_DATA) ∧
+      descsSlot cfg t = false then
     .halt .syscallAbort t
   else sys key t
 
-theorem pdaOnFrame_ne {cfg : AgaveConfig} {sys : SyscallHandler} {key : UInt32}
-    (h1 : key ≠ SYS_SOL_CREATE_PROGRAM_ADDRESS) (h2 : key ≠ SYS_SOL_TRY_FIND_PROGRAM_ADDRESS) (t : VmState) :
-    pdaOnFrame cfg sys key t = sys key t := by
-  unfold pdaOnFrame
-  rw [ite_eq_right (fun h => h.1.elim h1 h2)]
+theorem descsOnFrame_ne {cfg : AgaveConfig} {sys : SyscallHandler} {key : UInt32}
+    (h1 : key ≠ SYS_SOL_CREATE_PROGRAM_ADDRESS) (h2 : key ≠ SYS_SOL_TRY_FIND_PROGRAM_ADDRESS)
+    (h3 : key ≠ SYS_SOL_LOG_DATA) (t : VmState) :
+    descsOnFrame cfg sys key t = sys key t := by
+  unfold descsOnFrame
+  rw [ite_eq_right (fun h => h.1.elim h1 (fun h' => h'.elim h2 h3))]
 
-/-- A derivation whose descriptors the symbolic executor placed (`PdaDescsOk`) passes `pdaOnFrame`. -/
-theorem pdaOnFrame_of_descs {cfg : AgaveConfig} {sys : SyscallHandler} {key : UInt32} {t : VmState}
-    (hd : Decompile.Sym.PdaDescsOk cfg t) : pdaOnFrame cfg sys key t = sys key t := by
-  have hs : pdaSlot cfg t = true := by
-    unfold pdaSlot
+/-- A derivation whose descriptors the symbolic executor placed (`DescsOk`) passes `descsOnFrame`. -/
+theorem descsOnFrame_of_descs {cfg : AgaveConfig} {sys : SyscallHandler} {key : UInt32} {t : VmState}
+    (hd : Decompile.Sym.DescsOk cfg t) : descsOnFrame cfg sys key t = sys key t := by
+  have hs : descsSlot cfg t = true := by
+    unfold descsSlot
     by_cases hz : t.getReg 2 = 0
     · simp [hz]
-    · obtain ⟨d, off, hl, hd', -⟩ := hd hz
-      rw [hl]; rcases hd' with rfl | rfl <;> simp
-  unfold pdaOnFrame
+    · obtain ⟨off, hf, -⟩ := hd hz
+      simp [hf]
+  unfold descsOnFrame
   rw [ite_eq_right (fun h => by rw [hs] at h; exact absurd h.2 (by decide))]
 
-/-- `pdaOnFrame` keeps the executor's assumption: its rules for the derivations place the seed
-descriptors on the stack or the heap. -/
-theorem sysOk_pdaOnFrame {ks : List UInt32} {cfg : AgaveConfig} {sv : SysvarTable}
+/-- `descsOnFrame` keeps the executor's assumption: its rules for the derivations place the seed
+descriptors as `DescsOk` says. -/
+theorem sysOk_descsOnFrame {ks : List UInt32} {cfg : AgaveConfig} {sv : SysvarTable}
     {height : Nat} {cr : Crypto} {sys : SyscallHandler} (h : Decompile.Sym.SysOkOn ks cfg sv height cr sys) :
-    Decompile.Sym.SysOkOn ks cfg sv height cr (pdaOnFrame cfg sys) := by
+    Decompile.Sym.SysOkOn ks cfg sv height cr (descsOnFrame cfg sys) := by
   refine ⟨fun hm t hc' hcost hpre => ?_, fun hm t hc' hcost hpre => ?_,
     fun hm t hc' hcost hpre => ?_, fun hm t hc' hcost hz h1 h2 h4 => ?_,
     fun hm t hc' hcost hpre => ?_,
     fun key id size n cost hty hm t hc' hcost hout hloc b hf hsz => ?_,
     fun hm t hc' hcost hout hdst buf o hres hov b hf => ?_, fun hm t hc' hcost => ?_,
     fun hm t hc' hcost hd seeds pid hr hsz => ?_,
-    fun hm t hc' hd seeds pid hr k hh hf hsz hcost ho hb hap => ?_⟩
-  · rw [pdaOnFrame_ne (by decide) (by decide)]; exact h.memcpy hm t hc' hcost hpre
-  · rw [pdaOnFrame_ne (by decide) (by decide)]; exact h.memmove hm t hc' hcost hpre
-  · rw [pdaOnFrame_ne (by decide) (by decide)]; exact h.memset hm t hc' hcost hpre
-  · rw [pdaOnFrame_ne (by decide) (by decide)]; exact h.memcmp hm t hc' hcost hz h1 h2 h4
-  · rw [pdaOnFrame_ne (by decide) (by decide)]; exact h.log hm t hc' hcost hpre
-  · rw [pdaOnFrame_ne (by rcases hty with ⟨rfl, -⟩ | ⟨rfl, -⟩ <;> decide)
-      (by rcases hty with ⟨rfl, -⟩ | ⟨rfl, -⟩ <;> decide)]
+    fun hm t hc' hd seeds pid hr k hh hf hsz hcost ho hb hap => ?_,
+    fun hm t hc' hcost hrd => ?_, fun hm t hc' hmax hd D dOff hres hfits hcost hread => ?_⟩
+  · rw [descsOnFrame_ne (by decide) (by decide) (by decide)]; exact h.memcpy hm t hc' hcost hpre
+  · rw [descsOnFrame_ne (by decide) (by decide) (by decide)]; exact h.memmove hm t hc' hcost hpre
+  · rw [descsOnFrame_ne (by decide) (by decide) (by decide)]; exact h.memset hm t hc' hcost hpre
+  · rw [descsOnFrame_ne (by decide) (by decide) (by decide)]; exact h.memcmp hm t hc' hcost hz h1 h2 h4
+  · rw [descsOnFrame_ne (by decide) (by decide) (by decide)]; exact h.log hm t hc' hcost hpre
+  · rw [descsOnFrame_ne (by rcases hty with ⟨rfl, -⟩ | ⟨rfl, -⟩ <;> decide)
+      (by rcases hty with ⟨rfl, -⟩ | ⟨rfl, -⟩ <;> decide) (by rcases hty with ⟨rfl, -⟩ | ⟨rfl, -⟩ <;> decide)]
     exact h.typed key id size n cost hty hm t hc' hcost hout hloc b hf hsz
-  · rw [pdaOnFrame_ne (by decide) (by decide)]; exact h.getSysvar hm t hc' hcost hout hdst buf o hres hov b hf
-  · rw [pdaOnFrame_ne (by decide) (by decide)]; exact h.stackHeight hm t hc' hcost
-  · rw [pdaOnFrame_of_descs hd]; exact h.create hm t hc' hcost hd seeds pid hr hsz
-  · rw [pdaOnFrame_of_descs hd]; exact h.find hm t hc' hd seeds pid hr k hh hf hsz hcost ho hb hap
+  · rw [descsOnFrame_ne (by decide) (by decide) (by decide)]; exact h.getSysvar hm t hc' hcost hout hdst buf o hres hov b hf
+  · rw [descsOnFrame_ne (by decide) (by decide) (by decide)]; exact h.stackHeight hm t hc' hcost
+  · rw [descsOnFrame_of_descs hd]; exact h.create hm t hc' hcost hd seeds pid hr hsz
+  · rw [descsOnFrame_of_descs hd]; exact h.find hm t hc' hd seeds pid hr k hh hf hsz hcost ho hb hap
+  · rw [descsOnFrame_ne (by decide) (by decide) (by decide)]; exact h.logPubkey hm t hc' hcost hrd
+  · rw [descsOnFrame_of_descs hd]; exact h.logData hm t hc' hmax hd D dOff hres hfits hcost hread
 
-theorem pdaSlot_spec {cfg : AgaveConfig} {t : VmState} (h : pdaSlot cfg t = true) (hz : t.getReg 2 ≠ 0) :
-    ∃ d off, locateWrite cfg t.mem (t.getReg 1) (t.getReg 2 * 16) = some (d, off) ∧ (d = .stack ∨ d = .heap) := by
-  unfold pdaSlot at h
-  simp only [Bool.or_eq_true, beq_iff_eq, hz, false_or] at h
-  split at h
-  · exact ⟨_, _, by assumption, Or.inl rfl⟩
-  · exact ⟨_, _, by assumption, Or.inr rfl⟩
-  · cases h
+theorem descsSlot_spec {cfg : AgaveConfig} {t : VmState} (h : descsSlot cfg t = true) (hz : t.getReg 2 ≠ 0) :
+    ∃ off, fixedHostOffset cfg t.mem (t.getReg 1) (t.getReg 2 * 16) = some off := by
+  unfold descsSlot at h
+  simp only [Bool.or_eq_true, beq_iff_eq, hz, false_or, Option.isSome_iff_exists] at h
+  exact h
 
-/-- The descriptors of a derivation trjitt's handler accepts, on the stack or the heap: an
-8-aligned offset there. -/
-theorem descs_frame {c : SyscallCfg} (hal : c.checkAligned = true) {t : VmState} (hs : pdaSlot c.vm t = true)
-    {maxS : UInt64} (hmax : maxS ≤ 16) {SB PB : ByteArray} (hin : pdaInputs c t maxS = some (SB, PB)) :
-    pdaRead c.vm t maxS = some (SB, PB) ∧
-    (t.getReg 2 ≠ 0 → ∃ d off, locateWrite c.vm t.mem (t.getReg 1) (t.getReg 2 * 16) = some (d, off) ∧
-      (d = .stack ∨ d = .heap) ∧ off % 8 = 0) := by
-  unfold pdaInputs at hin
-  split at hin
-  · cases hin
-  rename_i hchk
-  have hle : (t.getReg 2).toNat ≤ 16 := by
-    have h := hin
-    unfold pdaRead at h
-    split at h
-    · cases h
-    exact UInt64.le_iff_toNat_le.mp (UInt64.le_trans (UInt64.not_lt.mp ‹_›) hmax)
-  refine ⟨hin, fun hz => ?_⟩
-  obtain ⟨d, off, hl, hd⟩ := pdaSlot_spec hs hz
-  refine ⟨d, off, hl, hd, ?_⟩
-  have hz' : (t.getReg 2 != 0) = true := by simpa using hz
-  simp only [hz', Bool.true_and, Bool.not_eq_true', Bool.not_eq_false] at hchk
+/-- A descriptor array on the stack, the heap or the read-only image (`descsSlot`) that passes the
+handler's alignment check is placed as `DescsOk` says. -/
+theorem descsOk_of_aligned {c : SyscallCfg} (hal : c.checkAligned = true) {t : VmState}
+    (hs : descsSlot c.vm t = true)
+    (hchk : hostAligned c t.mem (t.getReg 1) (t.getReg 2 * 16) 8 = true) (hle : (t.getReg 2).toNat ≤ 10000) :
+    Decompile.Sym.DescsOk c.vm t := by
+  intro hz
+  obtain ⟨off, hf⟩ := descsSlot_spec hs hz
+  refine ⟨off, hf, ?_⟩
   unfold hostAligned at hchk
   simp only [hal, Bool.not_true, Bool.false_or, Bool.or_eq_true, beq_iff_eq] at hchk
-  rw [hostOffset_frame hl hd] at hchk
+  rw [hostOffset_of_fixed hf] at hchk
   rcases hchk with h0 | h0
   · exact absurd h0 (by
       intro h16
@@ -503,6 +528,27 @@ theorem descs_frame {c : SyscallCfg} (hal : c.checkAligned = true) {t : VmState}
       simp at this ⊢
       omega)
   · exact h0
+
+/-- The descriptors of a derivation trjitt's handler accepts, where trjitt knows their host
+address: a host offset that is a multiple of 8. -/
+theorem descs_frame {c : SyscallCfg} (hal : c.checkAligned = true) {t : VmState} (hs : descsSlot c.vm t = true)
+    {maxS : UInt64} (hmax : maxS ≤ 16) {SB PB : ByteArray} (hin : pdaInputs c t maxS = some (SB, PB)) :
+    pdaRead c.vm t maxS = some (SB, PB) ∧ Decompile.Sym.DescsOk c.vm t := by
+  unfold pdaInputs at hin
+  split at hin
+  · cases hin
+  rename_i hchk
+  have hle : (t.getReg 2).toNat ≤ 16 := by
+    have h := hin
+    unfold pdaRead at h
+    split at h
+    · cases h
+    exact UInt64.le_iff_toNat_le.mp (UInt64.le_trans (UInt64.not_lt.mp ‹_›) hmax)
+  refine ⟨hin, descsOk_of_aligned hal hs ?_ (by omega)⟩
+  by_cases hz : t.getReg 2 = 0
+  · simp [hostAligned, hz]
+  · have hz' : (t.getReg 2 != 0) = true := by simpa using hz
+    simpa [hz'] using hchk
 
 
 theorem pdaMarker_eq : SvmSyscalls.pdaMarker = Svm.pdaMarker := rfl
@@ -519,18 +565,18 @@ theorem derive_none {seeds : Array ByteArray} {SB PB : ByteArray} (hk : seeds.si
   split <;> simp_all
 
 /-- **`sol_create_program_address`.** Whenever trjitt's handler continues on a derivation whose
-seed descriptors lie on the stack or the heap, the runtime's body charges the same units, reads
-the same seeds and program id, takes the same branch on the curve decision, writes the same 32
+seed descriptors lie on the stack, the heap or the read-only image, the runtime's body charges the
+same units, reads the same seeds and program id, takes the same branch on the curve decision, writes the same 32
 bytes at `r4` or none, and sets the same `r0`. Who discharges the hypotheses: `hcr` the program
 certificate (`ProgRel.cfgRel`); `hal` and `hcy` the syscall configuration (its alignment check on,
 its hash and curve decision the runtime's). -/
 theorem create_keyRel {p : Svm.Program} {c : SyscallCfg} (hcr : CfgRel c.vm p) (hal : c.checkAligned = true)
     (hcy : c.crypto = svmCrypto) (f : Svm.FeatureSet) (invoke : Svm.Invoker) :
-    KeyRel p Eq SYS_SOL_CREATE_PROGRAM_ADDRESS (pdaOnFrame c.vm (solanaBuiltinSyscallHandler c))
+    KeyRel p Eq SYS_SOL_CREATE_PROGRAM_ADDRESS (descsOnFrame c.vm (solanaBuiltinSyscallHandler c))
       (Svm.syscallHandler f p.memCfg invoke) := by
   intro j s env hs _
-  unfold pdaOnFrame
-  by_cases hslot : pdaSlot c.vm j = true
+  unfold descsOnFrame
+  by_cases hslot : descsSlot c.vm j = true
   case neg =>
     rw [ite_eq_left ⟨Or.inl rfl, by simpa using hslot⟩]; trivial
   rw [ite_eq_right (fun h => by rw [hslot] at h; exact absurd h.2 (by decide))]
@@ -800,20 +846,21 @@ theorem rel_withR0Mem {p : Svm.Program} {j : VmState} {s : Svm.VmState} {env : S
   exact rel_resultR hs hcu hc hm (UInt64.ofNat x)
 
 /-- **`sol_try_find_program_address`.** Whenever trjitt's handler continues on a search whose seed
-descriptors lie on the stack or the heap, the runtime's body charges the same units (1500 for the
+descriptors lie on the stack, the heap or the read-only image, the runtime's body charges the same
+units (1500 for the
 call and 1500 for each candidate it passes over), reads the same seeds and program id, takes the
 same candidate, writes the same 32 address bytes at `r4` and bump byte at `r5` (or nothing, with
 `r0 = 1`, when no candidate gives an address), and sets the same `r0`. Who discharges the
 hypotheses: as in `create_keyRel`. -/
 theorem find_keyRel {p : Svm.Program} {c : SyscallCfg} (hcr : CfgRel c.vm p) (hal : c.checkAligned = true)
     (hcy : c.crypto = svmCrypto) (f : Svm.FeatureSet) (invoke : Svm.Invoker) :
-    KeyRel p Eq SYS_SOL_TRY_FIND_PROGRAM_ADDRESS (pdaOnFrame c.vm (solanaBuiltinSyscallHandler c))
+    KeyRel p Eq SYS_SOL_TRY_FIND_PROGRAM_ADDRESS (descsOnFrame c.vm (solanaBuiltinSyscallHandler c))
       (Svm.syscallHandler f p.memCfg invoke) := by
   intro j s env hs _
-  unfold pdaOnFrame
-  by_cases hslot : pdaSlot c.vm j = true
+  unfold descsOnFrame
+  by_cases hslot : descsSlot c.vm j = true
   case neg =>
-    rw [ite_eq_left ⟨Or.inr rfl, by simpa using hslot⟩]; trivial
+    rw [ite_eq_left ⟨Or.inr (Or.inl rfl), by simpa using hslot⟩]; trivial
   rw [ite_eq_right (fun h => by rw [hslot] at h; exact absurd h.2 (by decide))]
   have e : solanaBuiltinSyscallHandler c SYS_SOL_TRY_FIND_PROGRAM_ADDRESS j =
       handlePdaSyscall c SYS_SOL_TRY_FIND_PROGRAM_ADDRESS j := rfl
