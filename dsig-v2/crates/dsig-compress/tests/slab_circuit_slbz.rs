@@ -51,7 +51,7 @@ fn block_bytes(count: u32, idx_base: u32, refs: &[Vec<u8>], ands: &[Vec<u8>], re
 const PUBLIC_TABLE: [[u64; 2]; 4] = [[10, 11], [20, 21], [30, 31], [40, 41]];
 
 /// `SLBC` v1 circuit exercising all four coprocessors: `WordAndCo`, one 64-bit `IntMulCo` row,
-/// shared-address tuple-batched `SelfShoutCo` (both public and witness-slice tables), and `Wiring`.
+/// one indexed `PointerLinkCo` per read table (both public and witness-slice tables), and `Wiring`.
 fn slbc_v1_all_coprocessors() -> (LoadedSlabCircuit, Vec<u64>, Vec<u64>) {
     let mut b = b"SLBC".to_vec();
     for v in [1u32, 13, 2, 1, 1, 2, 2] {
@@ -82,7 +82,7 @@ fn slbc_v1_all_coprocessors() -> (LoadedSlabCircuit, Vec<u64>, Vec<u64>) {
 }
 
 /// `SLBC` v2 circuit with a compact `UniformRowBlock` (sublinear verifier weights) + witness-slice
-/// tuple-batched `SelfShoutCo` + flat AND row + public IO wiring.
+/// indexed `PointerLinkCo` + flat AND row + public IO wiring.
 fn slbc_v2_uniform_blocks() -> (LoadedSlabCircuit, Vec<u64>, Vec<u64>) {
     let refs = vec![affine(0, 2), affine(1, 2), index_ref(), affine(8, 1)];
     let tmpl_and = [word(0), lin(0, &[(2, 2, 1)]), word(1)].concat();
