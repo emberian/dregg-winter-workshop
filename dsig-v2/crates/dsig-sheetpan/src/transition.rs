@@ -12,7 +12,7 @@ use crate::stmt::{BATCH_LANE_WORDS, BATCH_LANES, StepStmt, state_to_words, words
 use crate::structured::LinkRangeRule;
 use dsig_field::keccak::Digest;
 use dsig_slab::SegId;
-use dsig_slab::word_ops::{WordCircuitBundle, WordLin, WordSystem};
+use dsig_slab::word_ops::{WordCircuitBundle, WordSystem};
 
 pub type State = [u64; 4];
 pub type Lane = [u64; BATCH_LANE_WORDS];
@@ -249,18 +249,11 @@ impl Transition {
                 "invalid transition dimensions, ports or gates",
             ));
         }
-        let width = BATCH_LANE_WORDS
-            .max(system.word_count)
-            .max(2 * system.num_rows())
-            .next_power_of_two();
-        if !(1..=BATCH_WORDS / width).contains(&ports.lanes) {
+        system.pad_square(BATCH_LANE_WORDS);
+        if !(1..=BATCH_WORDS / system.word_count).contains(&ports.lanes) {
             return Err(StepError::BadStatement(
                 "too many lanes for transition width",
             ));
-        }
-        system.word_count = width;
-        while system.num_rows() < width / 2 {
-            system.push_lin(&WordLin::zero(), &WordLin::zero(), &WordLin::zero());
         }
         let vk = StepVk::build_application(Some((system, &ports, hashes)))?;
         Ok(Self { vk, ports })
@@ -399,10 +392,13 @@ impl Transition {
     }
 
     fn fixed_receipt_bytes(&self) -> usize {
-        let parent = crate::circuit_layout::genesis_dummy_for_batch(
+        let parent = crate::circuit_layout::genesis_dummy_parent(
             self.key_digest(),
-            self.vk.slots.batch_tau_l.len(),
-        );
+            &self.vk.layout,
+            &self.vk.segs,
+            &self.vk.batch_sys,
+        )
+        .expect("a built key has its batch rows");
         let mut skeleton = SheetpanStepProof {
             stmt: parent.stmt,
             opening: parent.opening,

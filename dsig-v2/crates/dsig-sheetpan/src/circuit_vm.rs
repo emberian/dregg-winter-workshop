@@ -1,14 +1,15 @@
 //! Compiler translating every algebraic verification equation of the parent `SpineStep`
-//! (`SimdWordAndCo`, `KeccakCo`, `UnifiedStepCo` including `BinExtShout`,
-//! `RingFrobGkr`, `Radix4FftGkr`, `TranscriptCheckSpec`, `SqueezeCheckSpec`, and `BinPcs::verify_bound`)
-//! into a static multi-bank [`EvalVmProgram`].
+//! (`KeccakCo`, `UnifiedStepCo` including `BinExtShout`, `RingFrobGkr`, `Radix4FftGkr`,
+//! `TranscriptCheckSpec`, `SqueezeCheckSpec`, and `BinPcs::verify_bound`, with the claims of the
+//! parent's batch coprocessor and canopy lookup, whose verifiers are the rows of `batchrows` and
+//! `canopy_ss`) into a static multi-bank [`EvalVmProgram`].
 
 use std::collections::{BTreeMap, HashMap};
 
 use dsig_binfield::pcs::{Subspaces, dual_y_frob_tables};
 use dsig_binfield::{BinExt, GF2_64};
 use dsig_field::keccak::DOMAIN_DUPLEX;
-use dsig_slab::word_ops::{ShiftOp, WordSystem};
+use dsig_slab::word_ops::ShiftOp;
 use dsig_slab::{Layout, SegId};
 
 use crate::circuit_layout::{
@@ -85,214 +86,16 @@ fn const_bit_sum_vm(
     res
 }
 
-/// Pull a wide batch's wiring query through runs of word indices advancing
-/// in lockstep with row indices. One run contributes
-/// Σ_i eq(r_i, i) eq(ρ_w, i + δ), multiplied by the side and bit-shift
-/// factors. The extra high bit of the word index is zero on the row side.
-/// The source tape remains the ordinary validated flat WordSystem.
-fn wide_batch_weight(
-    vm: &mut EvalVmBuilder,
-    sys: &WordSystem,
-    rows: &[SlotId],
-    cols: &[SlotId],
-    r_j: &[SlotId],
-    rho_j: &[SlotId],
-    sides: [SlotId; 3],
-) -> SlotId {
-    let mut row_point = rows.to_vec();
-    row_point.resize(cols.len(), vm.zero());
-    let mut ranges = BTreeMap::<(u32, usize, isize), Vec<usize>>::new();
-    for i in 0..sys.num_rows() {
-        for side in 0..3 {
-            for term in sys.row_terms(i, side) {
-                let delta = term.word_index() as isize - i as isize;
-                ranges.entry((term.op, side, delta)).or_default().push(i);
-            }
-        }
-    }
-    let mut factors = BTreeMap::<(u32, usize), Vec<SlotId>>::new();
-    for ((op, side, delta), indices) in ranges {
-        let mut rest = indices.as_slice();
-        let accumulator = factors.entry((op, side)).or_default();
-        while let Some(&start) = rest.first() {
-            let mut count = 1;
-            while rest.get(count) == Some(&(start + count)) {
-                count += 1;
-            }
-            let column = start.checked_add_signed(delta).expect("validated word index");
-            accumulator.push(vm.eq_shifted_range(&row_point, cols, start, column, count));
-            rest = &rest[count..];
-        }
-    }
-    let mut a = Vec::with_capacity(factors.len());
-    let mut b = Vec::with_capacity(factors.len());
-    for ((op, side), ranges) in factors {
-        let shift = vm.shift_bilinear(ShiftOp::unpack(op).expect("validated shift"), r_j, rho_j);
-        a.push(vm.mul(shift, sides[side]));
-        b.push(vm.sum_xor(&ranges));
-    }
-    vm.dot(&a, &b)
-}
-
-/// Circular correlation of the two low five-bit equality tables. Entry d
-/// sums all pairs whose source index minus destination index is d mod 32.
-/// Insert bits from high to low. Equal bits double the old displacement,
-/// unequal bits double it and add or subtract one.
-fn rotations32(vm: &mut EvalVmBuilder, dst: &[SlotId], src: &[SlotId]) -> Vec<SlotId> {
-    let mut weights = vec![vm.one()];
-    for i in (0..5).rev() {
-        let pos = vm.mul_one_xor(src[i], dst[i]);
-        let neg = vm.mul_one_xor(dst[i], src[i]);
-        let same = vm.sum_xor(&[vm.one(), dst[i], src[i]]);
-        let n = weights.len();
-        let mut next = Vec::with_capacity(2 * n);
-        for k in 0..n {
-            next.push(vm.mul(same, weights[k]));
-            next.push(vm.dot(&[pos, neg], &[weights[k], weights[(k + 1) % n]]));
-        }
-        weights = next;
-    }
-    weights
-}
-
-fn irregular_shift(
-    vm: &mut EvalVmBuilder,
-    op: ShiftOp,
-    r_j: &[SlotId],
-    rho_j: &[SlotId],
-    rotations: &mut Option<Vec<SlotId>>,
-) -> SlotId {
-    match op {
-        ShiftOp::LaneRot32 { src_hi, dst_hi, rotr, sll1 } => {
-            let table = rotations.get_or_insert_with(|| rotations32(vm, r_j, rho_j));
-            // A post-rotate shift moves the displacement
-            // down one and drops the term at destination 0.
-            let d = (rotr.wrapping_sub(sll1 as u8) & 31) as usize;
-            let mut low = table[d];
-            if sll1 {
-                let dst0 = vm.eq_at_index(&r_j[..5], 0);
-                let src_d = vm.eq_at_index(&rho_j[..5], d);
-                low = vm.fma(dst0, src_d, low);
-            }
-            let dst = vm.eq_at_index(&r_j[5..], dst_hi as usize);
-            let src = vm.eq_at_index(&rho_j[5..], src_hi as usize);
-            vm.prod(&[dst, src, low])
-        }
-        ShiftOp::Rotr32(k) => {
-            let table = rotations.get_or_insert_with(|| rotations32(vm, r_j, rho_j));
-            let lane = vm.eq_eval(&r_j[5..], &rho_j[5..]);
-            vm.mul(lane, table[(k & 31) as usize])
-        }
-        _ => vm.shift_bilinear(op, r_j, rho_j),
-    }
-}
-
-fn group_by_coefficient(
-    vm: &mut EvalVmBuilder,
-    edges: BTreeMap<usize, Vec<SlotId>>,
-) -> BTreeMap<SlotId, Vec<usize>> {
-    let mut row = BTreeMap::<SlotId, Vec<usize>>::new();
-    for (word, terms) in edges {
-        let c = vm.sum_xor(&terms);
-        if c != vm.zero() {
-            row.entry(c).or_default().push(word);
-        }
-    }
-    row
-}
-
-/// Group by the complete coefficient of each edge (i, w), including
-/// all shifts and sides. For a coefficient c and word set W shared by
-/// rows I, the contribution is c * (Σ_{i∈I} eq(r,i)) * (Σ_{w∈W} eq(ρ,w)).
-/// Each edge appears once. XOR cancels duplicate terms.
-fn irregular_batch_weight(
-    vm: &mut EvalVmBuilder,
-    sys: &WordSystem,
-    rows: &[SlotId],
-    cols: &[SlotId],
-    r_j: &[SlotId],
-    rho_j: &[SlotId],
-    sides: [SlotId; 3],
-) -> SlotId {
-    let mut rotations = None;
-    let mut weights = BTreeMap::new();
-    let mut groups = BTreeMap::<(usize, SlotId), BTreeMap<Vec<usize>, Vec<SlotId>>>::new();
-    let mut block = BTreeMap::<usize, Vec<SlotId>>::new();
-    for i in 0..sys.num_rows() {
-        let mut edges = BTreeMap::<usize, Vec<SlotId>>::new();
-        for (side, &scale) in sides.iter().enumerate() {
-            for term in sys.row_terms(i, side) {
-                let weight = weights.entry((side, term.op)).or_insert_with(|| {
-                    let shift = irregular_shift(vm, term.shift_op(), r_j, rho_j, &mut rotations);
-                    vm.mul(scale, shift)
-                });
-                edges.entry(term.word_index()).or_default().push(*weight);
-            }
-        }
-        // For sparse supports, evaluate the low bit of both indices
-        // inside each 2x2 block. Adjacent rows often have identical
-        // wiring up to this bit. Keep larger sets intact for prefix reuse.
-        for (c, words) in group_by_coefficient(vm, edges) {
-            // A singleton index domain has no low bit to split out.
-            if words.len() > 4 || rows.is_empty() || cols.is_empty() {
-                groups.entry((0, c)).or_default().entry(words).or_default().push(vm.eq_at_index(rows, i));
-                continue;
-            }
-            let lo_i = vm.eq_at_index(&rows[..1], i & 1);
-            for w in words {
-                let lo_w = vm.eq_at_index(&cols[..1], w & 1);
-                let term = vm.prod(&[lo_i, lo_w, c]);
-                block.entry(w >> 1).or_default().push(term);
-            }
-        }
-        if i & 1 != 0 || i + 1 == sys.num_rows() {
-            for (c, words) in group_by_coefficient(vm, std::mem::take(&mut block)) {
-                let hi = vm.eq_at_index(&rows[1..], i >> 1);
-                groups.entry((1, c)).or_default().entry(words).or_default().push(hi);
-            }
-        }
-    }
-
-    let mut coefficients = Vec::new();
-    let mut values = Vec::new();
-    for ((skip, c), rectangles) in groups {
-        let mut a = Vec::new();
-        let mut b = Vec::new();
-        // Lexicographic traversal visits a prefix before all extensions.
-        // Reuse that sum for nested selectors (e.g. HOL memo).
-        let mut prefixes = Vec::<(Vec<usize>, SlotId)>::new();
-        for (words, row_terms) in rectangles {
-            while prefixes.last().is_some_and(|(p, _)| !words.starts_with(p)) {
-                prefixes.pop();
-            }
-            let (start, prev) = prefixes.last().map_or((0, vm.zero()), |(p, s)| (p.len(), *s));
-            let mut terms = vec![prev];
-            for &w in &words[start..] {
-                terms.push(vm.eq_at_index(&cols[skip..], w));
-            }
-            let sum = vm.sum_xor(&terms);
-            prefixes.push((words, sum));
-            a.push(vm.sum_xor(&row_terms));
-            b.push(sum);
-        }
-        coefficients.push(c);
-        values.push(vm.dot(&a, &b));
-    }
-    vm.dot(&coefficients, &values)
-}
-
 /// Compile the complete parent verifier into one static [`EvalVmProgram`].
 #[allow(clippy::too_many_arguments)]
 pub fn compile_parent_verifier_vm(
     layout: &Layout,
     segs: &StepSegs,
-    batch_sys: &WordSystem,
     slots: &ParentSlots,
     spec: &UnifiedStepSpec,
     geom: EvalVmGeometry,
 ) -> EvalVmProgram {
-    try_compile_parent_verifier_vm(layout, segs, batch_sys, slots, spec, geom)
-        .unwrap_or_else(|err| panic!("{err}"))
+    try_compile_parent_verifier_vm(layout, segs, slots, spec, geom).unwrap_or_else(|err| panic!("{err}"))
 }
 
 /// Compile a registered application against the fixed recursive geometry.
@@ -301,31 +104,9 @@ pub fn compile_parent_verifier_vm(
 pub fn try_compile_parent_verifier_vm(
     layout: &Layout,
     segs: &StepSegs,
-    batch_sys: &WordSystem,
     slots: &ParentSlots,
     spec: &UnifiedStepSpec,
     geom: EvalVmGeometry,
-) -> Result<EvalVmProgram, EvalVmCapacityError> {
-    let compile = |irregular, geometry| {
-        compile_with_wiring(layout, segs, batch_sys, slots, spec, geometry, irregular)
-    };
-    // Keep the original lowering whenever it fits. Retry exhausted
-    // arithmetic banks with a fresh builder and the same geometry.
-    // Both failures report the original first exhausted resource.
-    match compile(false, geom.clone()) {
-        Err(e) if !matches!(e.resource, "constants" | "assertions") => compile(true, geom).map_err(|_| e),
-        result => result,
-    }
-}
-
-fn compile_with_wiring(
-    layout: &Layout,
-    segs: &StepSegs,
-    batch_sys: &WordSystem,
-    slots: &ParentSlots,
-    spec: &UnifiedStepSpec,
-    geom: EvalVmGeometry,
-    irregular: bool,
 ) -> Result<EvalVmProgram, EvalVmCapacityError> {
     let mut vm = EvalVmBuilder::new(geom);
 
@@ -353,117 +134,9 @@ fn compile_with_wiring(
     let beta_0_rho = vm.tilde_beta_frob(0, &uni_rho[..SLOT_BIT_VARS]);
 
     // --------------------------------------------------------------------------------------------
-    // 1. Parent Coprocessor 0: `SimdWordAndCo` (`S_BATCH`, 4096 words)
+    // 1. Parent Coprocessor 0, `SimdWordAndCo`, is the `batchrows` region's rows (Lean
+    //    `BatchRows.batch_sound`); its claim is prior 0 below.
     // --------------------------------------------------------------------------------------------
-    let batch_r_outer = SumcheckMap::deg3_chals(sc.batch_outer, 17);
-    let lane_start = 17 - slots.batch_tau_l.len();
-    let inner_rounds = 18 - slots.batch_tau_l.len();
-    let batch_rho_step = SumcheckMap::deg2_chals(sc.batch_inner, inner_rounds);
-    {
-        let r_j = &batch_r_outer[0..6];
-        let r_i = &batch_r_outer[6..lane_start];
-        let rho_lane = &batch_r_outer[lane_start..];
-
-        vm.assert_zero_if_nz(SumcheckMap::deg2_init(sc.batch_outer));
-        let eq_j = vm.eq_eval(&slots.batch_tau_j, r_j);
-        let eq_i = if batch_sys.num_rows() == (1usize << slots.batch_tau_i.len()) {
-            vm.eq_eval(&slots.batch_tau_i, r_i)
-        } else {
-            vm.eq_shifted_range(&slots.batch_tau_i, r_i, 0, 0, batch_sys.num_rows())
-        };
-        let eq_l = vm.eq_eval(&slots.batch_tau_l, rho_lane);
-        let e_ji = vm.mul(eq_j, eq_i);
-        let e_all = vm.mul(e_ji, eq_l);
-        let [va, vb, vc] = slots.batch_finals;
-        let q_fin = vm.fma(va, vb, vc);
-        let exp_outer = vm.mul(e_all, q_fin);
-        vm.assert_eq_if_nz(SumcheckMap::deg2_final(sc.batch_outer, 17), exp_outer);
-
-        let g = slots.batch_gamma;
-        let g2 = vm.square(g);
-        let eq_r_j = vm.eq_table(r_j);
-        // Dense row/column tables no longer fit typical applications
-        // beyond 256 rows. Smaller keys retain the original lowering.
-        let wide = irregular || r_i.len() > 8;
-        let eq_r_i = if wide { Vec::new() } else { vm.eq_table(r_i) };
-        let mut const_terms_a = Vec::new();
-        let mut const_terms_b = Vec::new();
-        let mut batch_cbs_cache: HashMap<u64, SlotId> = HashMap::new();
-        let mut i = 0;
-        while i < batch_sys.num_rows() {
-            let mut count = 1;
-            if wide {
-                while batch_sys.consts.get(i + count) == Some(&batch_sys.consts[i]) {
-                    count += 1;
-                }
-            }
-            let [ca, cb, cc] = batch_sys.consts[i];
-            let sa = const_bit_sum_vm(&mut vm, ca, r_j, &eq_r_j, &mut batch_cbs_cache);
-            let sb = const_bit_sum_vm(&mut vm, cb, r_j, &eq_r_j, &mut batch_cbs_cache);
-            let sc_v = const_bit_sum_vm(&mut vm, cc, r_j, &eq_r_j, &mut batch_cbs_cache);
-            let row_c = vm.dot(&[vm.one(), g, g2], &[sa, sb, sc_v]);
-            if row_c != vm.zero() {
-                const_terms_a.push(if wide { vm.eq_range_sum(r_i, i, count) } else { eq_r_i[i] });
-                const_terms_b.push(row_c);
-            }
-            i += count;
-        }
-        let const_sum = if irregular {
-            // Many nonadjacent rows use the same constant. Pay for
-            // one multiplication per distinct coefficient.
-            let mut groups = BTreeMap::<SlotId, Vec<SlotId>>::new();
-            for (a, b) in const_terms_a.into_iter().zip(const_terms_b) {
-                groups.entry(b).or_default().push(a);
-            }
-            let (a, b): (Vec<_>, Vec<_>) = groups.into_iter().map(|(b, a)| (b, vm.sum_xor(&a))).unzip();
-            vm.dot(&a, &b)
-        } else {
-            vm.dot(&const_terms_a, &const_terms_b)
-        };
-        let inner_target = vm.dot(&[vm.one(), g, g2, vm.one()], &[va, vb, vc, const_sum]);
-        vm.assert_eq_if_nz(SumcheckMap::deg2_init(sc.batch_inner), inner_target);
-
-        // `eval_step_weight` grouped by `(word_idx, op)`.
-        let rho_step_j = &batch_rho_step[..6];
-        let rho_step_w = &batch_rho_step[6..];
-        let side_g = [vm.one(), g, g2];
-        let w_rho = if irregular {
-            irregular_batch_weight(&mut vm, batch_sys, r_i, rho_step_w, r_j, rho_step_j, side_g)
-        } else if wide {
-            wide_batch_weight(&mut vm, batch_sys, r_i, rho_step_w, r_j, rho_step_j, side_g)
-        } else {
-            let eq_rho_w = vm.eq_table(rho_step_w);
-            let mut op_sb_cache: HashMap<u32, SlotId> = HashMap::new();
-            let mut by_wop: BTreeMap<(usize, u32), Vec<SlotId>> = BTreeMap::new();
-            for i in 0..batch_sys.num_rows() {
-                for side in 0..3usize {
-                    let c_row = vm.mul(eq_r_i[i], side_g[side]);
-                    for &term in batch_sys.row_terms(i, side) {
-                        by_wop.entry((term.word_idx as usize, term.op)).or_default().push(c_row);
-                    }
-                }
-            }
-            let mut wa = Vec::with_capacity(by_wop.len());
-            let mut wb = Vec::with_capacity(by_wop.len());
-            for ((w_idx, op_packed), coeffs) in by_wop {
-                let coeff = vm.sum_xor(&coeffs);
-                let sb = if let Some(&cached) = op_sb_cache.get(&op_packed) {
-                    cached
-                } else {
-                    let op = ShiftOp::unpack(op_packed).expect("valid batch op");
-                    let v = vm.shift_bilinear(op, r_j, rho_step_j);
-                    op_sb_cache.insert(op_packed, v);
-                    v
-                };
-                let w_sb = vm.mul(eq_rho_w[w_idx], sb);
-                wa.push(coeff);
-                wb.push(w_sb);
-            }
-            vm.dot(&wa, &wb)
-        };
-        let exp_inner = vm.mul(w_rho, slots.batch_seg_val);
-        vm.assert_eq_if_nz(SumcheckMap::deg2_final(sc.batch_inner, inner_rounds), exp_inner);
-    }
 
     // --------------------------------------------------------------------------------------------
     // 2. Parent Coprocessor 1: `KeccakCo`. The layers are `KeccakGkrLayout`'s; here, on its mirrors,
@@ -771,7 +444,7 @@ fn compile_with_wiring(
 
         // The prior claim values.
         let [c0, c1, c2] = slots.canopy_values;
-        let prior_vals = [slots.batch_seg_val, slots.keccak_top, slots.keccak_below, c0, c1, c2];
+        let prior_vals = [slots.batch_value, slots.keccak_top, slots.keccak_below, c0, c1, c2];
         {
             target_a.extend(sc_prior);
             target_b.extend(prior_vals);
@@ -975,11 +648,9 @@ fn compile_with_wiring(
 
         // (i) The prior claims' weights (`sc_prior[i] * seg_sel * eq_eval(z_local, rho_local)`).
         {
-            // Prior 0: `batch` (`batch_rho_step || batch_r_outer[lane_start..]`)
-            let mut z0 = Vec::with_capacity(18);
-            z0.extend_from_slice(&batch_rho_step);
-            z0.extend_from_slice(&batch_r_outer[lane_start..]);
-            let eq0 = vm.eq_eval(&z0, &uni_rho[..18]);
+            // Prior 0: `batch` (its segment point, linked from the batch replay's export slots)
+            let z0 = &slots.batch_point;
+            let eq0 = vm.eq_eval(z0, &uni_rho[..z0.len()]);
             let sel0 = seg_selector_eq(&mut vm, layout, segs.batch, &uni_rho);
             let s0 = vm.mul(sc_prior[0], sel0);
             w_terms.push(vm.mul(s0, eq0));
@@ -2231,8 +1902,7 @@ fn parent_compiler_reports_first_exhausted_resource() {
     let check = |resource, shrink: fn(&mut EvalVmGeometry)| {
         let mut geom = vk.vm_program.geom.clone();
         shrink(&mut geom);
-        let err = try_compile_parent_verifier_vm(&vk.layout, &vk.segs, &vk.batch_sys, &vk.slots, &vk.spec, geom)
-            .unwrap_err();
+        let err = try_compile_parent_verifier_vm(&vk.layout, &vk.segs, &vk.slots, &vk.spec, geom).unwrap_err();
         assert_eq!(err.resource, resource);
     };
     check("constants", |geom| geom.const_slots.clear());
@@ -2244,98 +1914,4 @@ fn parent_compiler_reports_first_exhausted_resource() {
         // A spare pair can still compute a*b + c*1.
         geom.dot2_pair_banks.clear();
     });
-}
-
-#[test]
-fn wide_wiring_matches_direct_terminal_query() {
-    check_wiring(false);
-}
-
-#[test]
-fn irregular_wiring_matches_direct_terminal_query() {
-    check_wiring(true);
-}
-
-#[cfg(test)]
-fn check_wiring(irregular: bool) {
-    use dsig_binfield::poly::eq_table;
-    use dsig_field::rng::SplitMix64;
-    use dsig_slab::word_ops::WordLin;
-
-    // Include disjoint runs, duplicate terms, both signs of delta, a
-    // column in the upper half, and an isolated irregular term.
-    let mut sys = WordSystem::new(1024);
-    for i in 0..512 {
-        let mut left = WordLin::shifted(i + 512, ShiftOp::Rotr64(41));
-        if i == 140 {
-            left.terms.extend([(23, ShiftOp::Id), (23, ShiftOp::Id), (1, ShiftOp::Sll(3))]);
-        }
-        if irregular && i < 48 {
-            // Repeated and nested word sets, a branch from the
-            // common prefix and a lane permutation on multiple sides.
-            for w in 0..=(i / 2) {
-                left.terms.push((w, ShiftOp::Sar(63)));
-            }
-            let op = ShiftOp::LaneRot32 {
-                src_hi: i & 1 != 0,
-                dst_hi: i & 2 != 0,
-                rotr: if i & 8 != 0 { 0 } else { 13 },
-                sll1: i & 4 != 0,
-            };
-            left.terms.push((i + 1, op));
-            left.terms.push((i + 2, ShiftOp::Rotr32((i & 31) as u8)));
-            if i % 4 == 0 {
-                left.terms.push((89, ShiftOp::Sar(63)));
-            }
-        }
-        let mid = if (30..99).contains(&i) || i >= 219 { WordLin::word(i - 27) } else { WordLin::zero() };
-        sys.push_lin(&left, &mid, &WordLin::word(i + 1));
-    }
-    let layout = Layout::new(&[("arena", if irregular { 24 } else { 22 })]).unwrap();
-    let seg = layout.id("arena").unwrap();
-    let geom = if irregular {
-        EvalVmGeometry::single_segment(seg, 12, 8, 4, 16, 1300, 1316, 700, 2016, 500, 2516, 500, 0, 0, 7, 0)
-    } else {
-        EvalVmGeometry::single_segment(seg, 10, 8, 4, 16, 480, 496, 128, 624, 128, 752, 256, 0, 0, 7, 0)
-    };
-    let mut vm = EvalVmBuilder::new(geom);
-    let slots: Vec<SlotId> = (0..34).collect();
-    let weight = if irregular { irregular_batch_weight } else { wide_batch_weight };
-    let singleton = irregular.then(|| {
-        let mut tiny = WordSystem::new(1);
-        tiny.push_lin(&WordLin::word(0), &WordLin::zero(), &WordLin::zero());
-        weight(&mut vm, &tiny, &[], &[], &slots[19..25], &slots[25..31], [31, 32, 33]) as usize
-    });
-    let out = weight(
-        &mut vm, &sys, &slots[..9], &slots[9..19], &slots[19..25], &slots[25..31], [31, 32, 33],
-    ) as usize;
-    let program = vm.try_finish().unwrap();
-    let mut rng = SplitMix64::new(92);
-    for _ in 0..3 {
-        let mut table = vec![0u64; layout.words()];
-        let point: Vec<_> = (0..slots.len()).map(|_| BinExt([(); 5].map(|_| GF2_64(rng.next_u64())))).collect();
-        for (i, &v) in point.iter().enumerate() {
-            RowBinExtRegion::write_slot(&mut table[layout.word_range(seg)], 3, i >> 3, i & 7, v);
-        }
-        program.execute(&layout, &mut table);
-        let got = RowBinExtRegion::read_slot(&table[layout.word_range(seg)], 3, out >> 3, out & 7);
-        if let Some(k) = singleton {
-            let value = RowBinExtRegion::read_slot(&table[layout.word_range(seg)], 3, k >> 3, k & 7);
-            assert_eq!(value, point[31] * dsig_binfield::poly::eq_eval(&point[19..25], &point[25..31]));
-        }
-        let rows = eq_table(&point[..9]);
-        let cols = eq_table(&point[9..19]);
-        let r = eq_table(&point[19..25]);
-        let rho = eq_table(&point[25..31]);
-        let mut direct = BinExt::ZERO;
-        for (i, er) in rows.iter().enumerate() {
-            for side in 0..3 {
-                for &term in sys.row_terms(i, side) {
-                    let shift = crate::structured::shift_bilinear(term.shift_op(), &r, &rho);
-                    direct ^= *er * cols[term.word_index()] * shift * point[31 + side];
-                }
-            }
-        }
-        assert_eq!(got, direct);
-    }
 }
