@@ -1640,6 +1640,16 @@ impl LoadedSlabCircuit {
         &self.pub_io_words
     }
 
+    /// The multiplication rows by shape, in the order of the multipliers' groups (the 64-bit
+    /// word rows first, then the sum rows' shapes in order of first appearance), with the number
+    /// of rows of each.
+    pub fn mul_shapes(&self) -> Vec<(SumShape, usize)> {
+        self.mul_rows().into_iter().map(|(shape, words)| {
+            let rows = words.len() / shape.row_words();
+            (shape, rows)
+        }).collect()
+    }
+
     /// Whether every constraint of this circuit lives in `word_system()` plus `pub_io_words()`
     /// (no integer-multiplication coprocessor rows, lookup tables/reads, or projection words).
     /// The `[lhs, rhs, lo, hi]` words of each multiplication row (`mulRows`), when the circuit is AND
@@ -1919,6 +1929,11 @@ impl LoadedSlabCircuit {
             WordAndCo::bound(layout, &format!("{prefix}words"), &self.system).map_err(SlabCircuitError::WordOps)?.over::<E>();
         let mut mul_cos: Vec<IntMulCo<E>> = Vec::new();
         for (k, group) in self.mul_groups().into_iter().enumerate() {
+            // A row means its congruence modulo `2^320 - 1` (`SlabCircuit.Sat`); modulo another
+            // field's order it means the same only when it is exact there.
+            if !crate::hidden::is_320::<E>() && group.iter().any(|(shape, _)| !shape.exact_at(E::BITS)) {
+                return Err(SlabCircuitError::Unsupported(INEXACT_ROWS));
+            }
             let parts = group
                 .into_iter()
                 .map(|(shape, rows)| IntMulPart::listed(shape, rows))
@@ -2830,6 +2845,12 @@ fn prove_transparent_opened(
 
 /// What a plan at a field other than `GF(2^320)` cannot run yet.
 pub const FIXED_COS: &str = "arx programs, Keccak-f calls and a transparent proof's batched opening run over GF(2^320) only";
+
+/// What a plan at a field other than `GF(2^320)` refuses of a circuit's multiplication rows: a
+/// row of the circuit holds modulo `2^320 - 1` (Lean `SlabCircuit.Sat`, `SumRow.Sat 320`), and
+/// modulo the order of a smaller field it says the same only when neither side reaches that
+/// order ([`SumShape::exact_at`], Lean `shapeExactAt`, `SumRow.exact_of_exactAt`).
+pub const INEXACT_ROWS: &str = "a multiplication row not exact at the field (SumShape::exact_at) runs over GF(2^320) only";
 
 /// `x` as `U` when they are one type (a field's instance of a generic, decided per instance when
 /// it is compiled), else `x` back.
@@ -4074,6 +4095,8 @@ mod tests {
     /// fail to decode there or decode to a proof the verifier refuses. A circuit with lookups (the
     /// KAT's two read tables) proves and verifies at `GF(2^192)` too, hiding and transparent, is
     /// smaller than at `GF(2^320)`, and a changed lookup value in either table's proof is refused.
+    /// A `128 x 128 -> 256` row, exact at `GF(2^320)` and not at `GF(2^192)`, is refused there
+    /// ([`INEXACT_ROWS`]).
     #[test]
     fn hiding_proof_at_192_verifies_at_its_own_field() {
         use dsig_binfield::BinExt192;
@@ -4126,6 +4149,9 @@ mod tests {
         }
         let k320 = prove_slab_circuit(&k, &kio, &kw, b"f192", profile, dest, &mut XofRng::from_seed([0x19; 32])).unwrap();
         assert!(k192.byte_len() < k320.byte_len(), "{} < {}", k192.byte_len(), k320.byte_len());
+        let wide = LoadedSlabCircuit::from_slbc_bytes(&slbc4(&[product_row()])).unwrap();
+        assert!(wide.build_plan(&[]).is_ok());
+        assert_eq!(wide.build_plan_at::<BinExt192>(&[]).err(), Some(SlabCircuitError::Unsupported(INEXACT_ROWS)));
         let target = BinTarget::Everyday80;
         let t192 = prove_slab_circuit_transparent_at::<BinExt192>(&k, &kio, &kw, b"f192", target, dest, &mut XofRng::from_seed([0x19; 32])).unwrap();
         assert_eq!(verify_slab_circuit_transparent_at(&k, &kio, b"f192", target, dest, &t192), Ok(()));
