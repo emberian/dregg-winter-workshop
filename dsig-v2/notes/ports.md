@@ -135,10 +135,11 @@ under ~20% are noise (the lookup `merkle 512` at one thread took 166 ms in the `
   (`adjacent_gives_hExec`, `aligned_gives_hHash`, `hExec_of_kinds`, `hHash_of_kinds`). Teeth:
   `tooth_book_sound_ports_satisfiable`, `tooth_adjacent_last_row`, `tooth_adjacent_second_row`,
   `tooth_aligned_other_row`.
-* `PortChecks`: `shift_link_rejects` (the adjacent defect is the pointer link's with
-  `sigma(u) = u + 1`; a corollary of `lookup_link_rejects`, error `(6 + C + m + P) / |S|`),
-  `shift_check_sound` (with the degree-3 sum-check: `(6 + C + m + P + 3 m) / |S|`),
-  `aligned_link_rejects` / `aligned_link_sound` (`(6 + m) / |S|`), `succEval` with
+* `PortChecks`: `group_defect_rejects` (the hosts of one segment are one group, each host's
+  defect over `(port, lane)` rows with any pointer of the lane, batched by per-host weights;
+  error `(6 + C + pv + m + 1) / |S|`), `group_check_sound` (with the one degree-3 sum-check over
+  the prover's tables: `+ 3 (pv + m) / |S|`), `LaneBatch.adjacent_lane_batch_sound` (the lane and
+  word batch as one linear batch on the segment), `aligned_link_rejects` / `aligned_link_sound` (`(6 + m) / |S|`), `succEval` with
   `succEval_bits` and `succ_sum` (the verifier's closed form is the successor relation's
   extension, the identity the lane batch uses). Teeth over `Int`: a holding chain, a chain whose
   second row disagrees, an enabled port at the last lane, a swapped companion row, and
@@ -225,9 +226,10 @@ A static link across regions or to one row sends the host's columns at the shift
 takes one word batch there, then reduces `N(rho)` on the source (a word batch at the Boolean row
 `r`, or one degree-2 sum-check `sum_v S_s(rho, v) A(v)` with both points padded to `max(m, mB)`
 bits). Two claims per host instead of one; its prover is cheaper than the local link's lane batch.
-Lean (`PortChecks`): `staticDefect` with any pointer `σ` that is a fixed function of the row, into
-any entries: `static_link_rejects`, `static_link_complete`, `staticDefect_cube`,
-`static_check_sound`, `row_link_rejects`, `cross_shift_link_rejects`; `shiftW_bits` (the automaton
+Since `adjacent-link/v3` every host of one segment shares one shift check, one lane batch and one
+claim (`adjacent_link.rs`, groups). Lean (`PortChecks`): a `GHost` has any pointer `σ` that is a
+fixed function of the lane, into any entries: `group_defect_rejects`, `group_defect_complete`,
+`group_check_sound`, `LaneBatch.adjacent_lane_batch_sound`; `shiftW_bits` (the automaton
 is `[y = x + s]` on the cube) and `mle_shiftTab` (it is the multilinear extension in its second
 argument at every first argument).
 
