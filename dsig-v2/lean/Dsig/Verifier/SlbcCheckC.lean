@@ -3,9 +3,9 @@
 `check` reads the `SLBC` bytes of a circuit (`Dsig.Compiler.SlabCircuit.encodeSlabCircuitSlbc`) a
 byte at a time and evaluates every row of it on a witness, so that a receiver that holds the
 witness itself (a public statement small enough that its witness is cheaper to send than a proof)
-decides `SlabCircuit.Sat` directly. It covers the circuits written as `SLBC` v1 or v2: public
+decides `SlabCircuit.Sat` directly. It covers the circuits written as `SLBC` v1, v2 or v4: public
 words, AND rows, 64-bit multiplication rows, lookup tables (public or witness slices) and their
-reads, and uniform row blocks of AND rows and reads. Any other header is refused.
+reads, uniform row blocks of AND rows and reads, and sum rows. Any other header is refused.
 
 The module imports nothing beyond the prelude: `lean-c-link` compiles it on its own and
 `dsig-slab` links it. Every value is a `UInt64` and every loop a tail call, so the C needs no Lean
@@ -15,9 +15,12 @@ runtime. The caller supplies three operations, as a type class specialised at ea
 * `wit i`: witness word `i` (zero past the witness);
 * `pub k`: public word `k`.
 
-`Dsig.Verifier.SlbcCheckCSound.check_iff_sat` proves that on the bytes of a circuit `c` (every
-count and index within the format, every witness-slice table inside the witness), `check` with
-the byte count and the public word count answers `true` exactly when `c.Sat pub w` holds.
+`Dsig.Verifier.SlbcCheckCSound.check_iff_sat4` proves that on the bytes of a circuit `c` with sum
+rows (every count and index within the format, every witness-slice table inside the witness),
+`check` with the byte count and the public word count answers `true` exactly when `c.Sat pub w`
+holds and every sum row holds modulo `2^320 - 1`. `checkSlcl` reads an `SLCL` call circuit: its
+base circuit in place (`checkAt`), then call blocks of the `keccak-f1600` coprocessor, whose
+instances it runs as 24 rounds on 25 lanes (`checkSlcl_iff`).
 
 A position past a failed row is `bad`; every later stage passes it on, and the check ends by
 comparing the position after the last row with the byte count.
@@ -434,33 +437,6 @@ reduced. -/
 @[inline] def termEndS (pr p : UInt64) : UInt64 :=
   if pr == 1 then runEnd C (runEnd C (p + 40)) else runEnd C (p + 40)
 
-/-- Limb `c` of the term at `p`. -/
-@[inline] def termLimb (c pr p : UInt64) : UInt64 := if pr == 1 then prodLimb C c p else linLimb C c p
-
-/-- Limb `c` of `a` plus the `k` terms from `p` (product terms when `pr = 1`), reduced. -/
-def termsGo (c pr p a0 a1 a2 a3 a4 k : UInt64) : UInt64 :=
-  if h : k = 0 then sel c a0 a1 a2 a3 a4
-  else
-    let t0 := termLimb C 0 pr p
-    let t1 := termLimb C 1 pr p
-    let t2 := termLimb C 2 pr p
-    let t3 := termLimb C 3 pr p
-    let t4 := termLimb C 4 pr p
-    termsGo c pr (termEndS C pr p) (addM 0 a0 a1 a2 a3 a4 t0 t1 t2 t3 t4) (addM 1 a0 a1 a2 a3 a4 t0 t1 t2 t3 t4)
-      (addM 2 a0 a1 a2 a3 a4 t0 t1 t2 t3 t4) (addM 3 a0 a1 a2 a3 a4 t0 t1 t2 t3 t4)
-      (addM 4 a0 a1 a2 a3 a4 t0 t1 t2 t3 t4) (k - 1)
-termination_by k.toNat
-decreasing_by exact dec_lt h
-
-/-- The position after `k` terms from `p`. -/
-def termsSkip (pr p k : UInt64) : UInt64 :=
-  if h : k = 0 then p else termsSkip pr (termEndS C pr p) (k - 1)
-termination_by k.toNat
-decreasing_by exact dec_lt h
-
-/-- Limb `c` of the sum of the `k` terms from `p`, reduced. -/
-@[inline] def side (c pr p k : UInt64) : UInt64 := termsGo C c pr p 0 0 0 0 0 k
-
 /-- Whether two residues are congruent modulo `2^320 - 1`: equal, or one `0` and the other
 `2^320 - 1`. -/
 @[inline] def eqM (a0 a1 a2 a3 a4 b0 b1 b2 b3 b4 : UInt64) : Bool :=
@@ -470,16 +446,40 @@ decreasing_by exact dec_lt h
     || (a0 == z && a1 == z && a2 == z && a3 == z && a4 == z && b0 == o && b1 == o && b2 == o && b3 == o && b4 == o)
     || (a0 == o && a1 == o && a2 == o && a3 == o && a4 == o && b0 == z && b1 == z && b2 == z && b3 == z && b4 == z)
 
-/-- The sum row at `p` (`SumRow.Sat 320`: its product terms, then its linear terms): the position
-after it, or `bad` when its two sides differ modulo `2^320 - 1`. -/
-@[inline] def sumOne (p : UInt64) : UInt64 :=
-  let np := u32At C p
-  let pl := termsSkip C 1 (p + 4) np
-  let nl := u32At C pl
-  if eqM (side C 0 1 (p + 4) np) (side C 1 1 (p + 4) np) (side C 2 1 (p + 4) np) (side C 3 1 (p + 4) np)
-      (side C 4 1 (p + 4) np) (side C 0 0 (pl + 4) nl) (side C 1 0 (pl + 4) nl) (side C 2 0 (pl + 4) nl)
-      (side C 3 0 (pl + 4) nl) (side C 4 0 (pl + 4) nl)
-  then termsSkip C 0 (pl + 4) nl else bad
+/-- The `k` linear terms from `p` added to `b`, then compared with `a` (`eqM`): the position after
+them, or `bad` when the sums differ modulo `2^320 - 1`. -/
+def linsGo (p k a0 a1 a2 a3 a4 b0 b1 b2 b3 b4 : UInt64) : UInt64 :=
+  if h : k = 0 then (if eqM a0 a1 a2 a3 a4 b0 b1 b2 b3 b4 then p else bad)
+  else
+    let t0 := linLimb C 0 p
+    let t1 := linLimb C 1 p
+    let t2 := linLimb C 2 p
+    let t3 := linLimb C 3 p
+    let t4 := linLimb C 4 p
+    linsGo (termEndS C 0 p) (k - 1) a0 a1 a2 a3 a4 (addM 0 b0 b1 b2 b3 b4 t0 t1 t2 t3 t4)
+      (addM 1 b0 b1 b2 b3 b4 t0 t1 t2 t3 t4) (addM 2 b0 b1 b2 b3 b4 t0 t1 t2 t3 t4)
+      (addM 3 b0 b1 b2 b3 b4 t0 t1 t2 t3 t4) (addM 4 b0 b1 b2 b3 b4 t0 t1 t2 t3 t4)
+termination_by k.toNat
+decreasing_by exact dec_lt h
+
+/-- The `k` product terms from `p` added to `a`, then the row's linear terms (`linsGo`, their
+count at the position after the products). -/
+def prodsGo (p k a0 a1 a2 a3 a4 : UInt64) : UInt64 :=
+  if h : k = 0 then linsGo C (p + 4) (u32At C p) a0 a1 a2 a3 a4 0 0 0 0 0
+  else
+    let t0 := prodLimb C 0 p
+    let t1 := prodLimb C 1 p
+    let t2 := prodLimb C 2 p
+    let t3 := prodLimb C 3 p
+    let t4 := prodLimb C 4 p
+    prodsGo (termEndS C 1 p) (k - 1) (addM 0 a0 a1 a2 a3 a4 t0 t1 t2 t3 t4) (addM 1 a0 a1 a2 a3 a4 t0 t1 t2 t3 t4)
+      (addM 2 a0 a1 a2 a3 a4 t0 t1 t2 t3 t4) (addM 3 a0 a1 a2 a3 a4 t0 t1 t2 t3 t4) (addM 4 a0 a1 a2 a3 a4 t0 t1 t2 t3 t4)
+termination_by k.toNat
+decreasing_by exact dec_lt h
+
+/-- The sum row at `p` (`SumRow.Sat 320`: its product terms, then its linear terms), in one pass:
+the position after it, or `bad` when its two sides differ modulo `2^320 - 1`. -/
+@[inline] def sumOne (p : UInt64) : UInt64 := prodsGo C (p + 4) (u32At C p) 0 0 0 0 0
 
 /-- `k` sum rows from `p`: the position after them, or `bad` at the first refused row or when `p`
 is already `bad`. -/
@@ -490,25 +490,141 @@ def sumGo (p k : UInt64) : UInt64 :=
 termination_by k.toNat
 decreasing_by exact dec_lt h
 
-/-- The witness check of the circuit whose `len` bytes `byte` reads, with `npub` public words: a
+/-- The witness check of the circuit whose bytes stand at `o ..< e`, with `npub` public words: a
 v1 header, a v2 header with blocks or a v4 header with sum rows, and `npub` public words; every
 public word in place; every AND row, multiplication row, read, block instance's template row and
-read and sum row satisfied; and the sections ending at the last byte. -/
-def check (len npub : UInt64) : Bool :=
-  let ver := u32At C 4
+read and sum row satisfied; and the sections ending at `e`. -/
+def checkAt (o e npub : UInt64) : Bool :=
+  let ver := u32At C (o + 4)
   let hdr : UInt64 := if ver == 4 then 40 else if ver == 2 then 36 else 32
-  let nBlk := if ver == 2 || ver == 4 then u32At C 32 else 0
-  let nSum := if ver == 4 then u32At C 36 else 0
-  let nt := u32At C 24
-  let pt := mulGo C (andGo C 0 0 0 0 0 (hdr + 4 * npub) (u32At C 16)) (u32At C 20)
+  let nBlk := if ver == 2 || ver == 4 then u32At C (o + 32) else 0
+  let nSum := if ver == 4 then u32At C (o + 36) else 0
+  let nt := u32At C (o + 24)
+  let pt := mulGo C (andGo C 0 0 0 0 0 (o + hdr + 4 * npub) (u32At C (o + 16))) (u32At C (o + 20))
   let pr := if pt == bad then bad else tabSkip C pt nt
-  u32At C 0 == magic && (ver == 1 || (ver == 2 && nBlk != 0) || (ver == 4 && nSum != 0)) && u32At C 12 == npub
-    && pubGo C hdr 0 npub &&
-    (sumGo C (blockGo C pt nt (readGo C 0 0 0 0 0 pt nt pr (u32At C 28)) nBlk) nSum == len && len != bad)
+  u32At C o == magic && (ver == 1 || (ver == 2 && nBlk != 0) || (ver == 4 && nSum != 0)) && u32At C (o + 12) == npub
+    && pubGo C (o + hdr) 0 npub &&
+    (sumGo C (blockGo C pt nt (readGo C 0 0 0 0 0 pt nt pr (u32At C (o + 28))) nBlk) nSum == e && e != bad)
+
+/-- `checkAt` on the whole of the `len` bytes. -/
+def check (len npub : UInt64) : Bool := checkAt C 0 len npub
+
+/-! ## Calls (`SLCL`): `Keccak-f[1600]`
+
+A call circuit (`Dsig.Compiler.SlabCall.encode`) is a base circuit and call blocks; a block names
+its coprocessor by tag and its instances by families of `(offset, stride)` ports. The permutation
+runs on 25 lanes
+
+The state is 25 lanes `s0 .. s24` (lane `x + 5 y`). `kround i rc` is lane `i` of one round
+(`Dsig.Compiler.SlabKeccak.keccakRoundBV`); `kperm` runs the rounds from `24 - n` on and compares
+the final lanes with the 25 output words. -/
+
+/-- Lane `j` of the state. -/
+@[inline] def lane (j s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 s12 s13 s14 s15 s16 s17 s18 s19 s20 s21 s22 s23 s24 : UInt64) : UInt64 :=
+  if j == 0 then s0 else if j == 1 then s1 else if j == 2 then s2 else if j == 3 then s3 else if j == 4 then s4 else if j == 5 then s5 else if j == 6 then s6 else if j == 7 then s7 else if j == 8 then s8 else if j == 9 then s9 else if j == 10 then s10 else if j == 11 then s11 else if j == 12 then s12 else if j == 13 then s13 else if j == 14 then s14 else if j == 15 then s15 else if j == 16 then s16 else if j == 17 then s17 else if j == 18 then s18 else if j == 19 then s19 else if j == 20 then s20 else if j == 21 then s21 else if j == 22 then s22 else if j == 23 then s23 else s24
+
+/-- `x` rotated left by `k < 64`. -/
+@[inline] def rotl (x k : UInt64) : UInt64 := if k == 0 then x else (x <<< k) ||| (x >>> (64 - k))
+
+/-- The parity of column `x < 5`. -/
+@[inline] def colP (x s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 s12 s13 s14 s15 s16 s17 s18 s19 s20 s21 s22 s23 s24 : UInt64) : UInt64 :=
+  lane x s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 s12 s13 s14 s15 s16 s17 s18 s19 s20 s21 s22 s23 s24 ^^^ lane (x + 5) s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 s12 s13 s14 s15 s16 s17 s18 s19 s20 s21 s22 s23 s24 ^^^ lane (x + 10) s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 s12 s13 s14 s15 s16 s17 s18 s19 s20 s21 s22 s23 s24 ^^^ lane (x + 15) s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 s12 s13 s14 s15 s16 s17 s18 s19 s20 s21 s22 s23 s24 ^^^ lane (x + 20) s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 s12 s13 s14 s15 s16 s17 s18 s19 s20 s21 s22 s23 s24
+
+/-- Lane `l` after `theta`. -/
+@[inline] def thetaL (l s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 s12 s13 s14 s15 s16 s17 s18 s19 s20 s21 s22 s23 s24 : UInt64) : UInt64 :=
+  lane l s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 s12 s13 s14 s15 s16 s17 s18 s19 s20 s21 s22 s23 s24 ^^^ (colP ((l % 5 + 4) % 5) s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 s12 s13 s14 s15 s16 s17 s18 s19 s20 s21 s22 s23 s24 ^^^ rotl (colP ((l % 5 + 1) % 5) s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 s12 s13 s14 s15 s16 s17 s18 s19 s20 s21 s22 s23 s24) 1)
+
+/-- The `rho` offset of lane `l`. -/
+@[inline] def rhoOffU (l : UInt64) : UInt64 :=
+  if l == 0 then 0 else if l == 1 then 1 else if l == 2 then 62 else if l == 3 then 28 else if l == 4 then 27 else if l == 5 then 36 else if l == 6 then 44 else if l == 7 then 6 else if l == 8 then 55 else if l == 9 then 20 else if l == 10 then 3 else if l == 11 then 10 else if l == 12 then 43 else if l == 13 then 25 else if l == 14 then 39 else if l == 15 then 41 else if l == 16 then 45 else if l == 17 then 15 else if l == 18 then 21 else if l == 19 then 8 else if l == 20 then 18 else if l == 21 then 2 else if l == 22 then 61 else if l == 23 then 56 else 14
+
+/-- The lane `pi` moves to lane `i`. -/
+@[inline] def piSrcU (i : UInt64) : UInt64 := (i % 5 + 3 * (i / 5)) % 5 + 5 * (i % 5)
+
+/-- Lane `i` after `pi ∘ rho ∘ theta`. -/
+@[inline] def rhoPiL (i s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 s12 s13 s14 s15 s16 s17 s18 s19 s20 s21 s22 s23 s24 : UInt64) : UInt64 := rotl (thetaL (piSrcU i) s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 s12 s13 s14 s15 s16 s17 s18 s19 s20 s21 s22 s23 s24) (rhoOffU (piSrcU i))
+
+/-- Lane `i` of one round with round constant `rc`. -/
+@[inline] def kround (i rc s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 s12 s13 s14 s15 s16 s17 s18 s19 s20 s21 s22 s23 s24 : UInt64) : UInt64 :=
+  (rhoPiL i s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 s12 s13 s14 s15 s16 s17 s18 s19 s20 s21 s22 s23 s24 ^^^ (~~~ rhoPiL ((i + 1) % 5 + 5 * (i / 5)) s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 s12 s13 s14 s15 s16 s17 s18 s19 s20 s21 s22 s23 s24 &&& rhoPiL ((i + 2) % 5 + 5 * (i / 5)) s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 s12 s13 s14 s15 s16 s17 s18 s19 s20 s21 s22 s23 s24))
+    ^^^ (if i == 0 then rc else 0)
+
+/-- The round constant of round `k < 24`. -/
+@[inline] def rcU (k : UInt64) : UInt64 :=
+  if k == 0 then 0x1 else if k == 1 then 0x8082 else if k == 2 then 0x800000000000808a else if k == 3 then 0x8000000080008000 else if k == 4 then 0x808b else if k == 5 then 0x80000001 else if k == 6 then 0x8000000080008081 else if k == 7 then 0x8000000000008009 else if k == 8 then 0x8a else if k == 9 then 0x88 else if k == 10 then 0x80008009 else if k == 11 then 0x8000000a else if k == 12 then 0x8000808b else if k == 13 then 0x800000000000008b else if k == 14 then 0x8000000000008089 else if k == 15 then 0x8000000000008003 else if k == 16 then 0x8000000000008002 else if k == 17 then 0x8000000000000080 else if k == 18 then 0x800a else if k == 19 then 0x800000008000000a else if k == 20 then 0x8000000080008081 else if k == 21 then 0x8000000000008080 else if k == 22 then 0x80000001 else 0x8000000080008008
+
+/-- The word port `j` of a family names in instance `r` (`SlabCall.portWord`), its
+`(offset, stride)` pairs from `q`. -/
+@[inline] def portW (q r j : UInt64) : UInt64 :=
+  Src.wit C (u32At C (q + 8 * j) + r * u32At C (q + 8 * j + 4))
+
+/-- Lanes `j ..` of the state against the words the pairs from `q` name in instance `r`. -/
+def outsOk (q r j s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 s12 s13 s14 s15 s16 s17 s18 s19 s20 s21 s22 s23 s24 : UInt64) : Bool :=
+  if h : j < 25 then (lane j s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 s12 s13 s14 s15 s16 s17 s18 s19 s20 s21 s22 s23 s24 == portW C q r j) && outsOk q r (j + 1) s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 s12 s13 s14 s15 s16 s17 s18 s19 s20 s21 s22 s23 s24 else true
+termination_by (25 - j).toNat
+decreasing_by
+  have hj : j.toNat < 25 := UInt64.lt_iff_toNat_lt.1 h
+  have h1 : (j + 1).toNat = j.toNat + 1 := by rw [UInt64.toNat_add]; simp; omega
+  rw [UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.2 (by simp; omega)),
+    UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.2 (by simp; omega)), h1]
+  simp; omega
+
+/-- Rounds `24 - n .. 23` of `Keccak-f[1600]` from the state, the final lanes against the words
+the pairs from `q` name in instance `r`. -/
+def kperm (q r n s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 s12 s13 s14 s15 s16 s17 s18 s19 s20 s21 s22 s23 s24 : UInt64) : Bool :=
+  if h : n = 0 then outsOk C q r 0 s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 s12 s13 s14 s15 s16 s17 s18 s19 s20 s21 s22 s23 s24 else kperm q r (n - 1) (kround 0 (rcU (24 - n)) s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 s12 s13 s14 s15 s16 s17 s18 s19 s20 s21 s22 s23 s24) (kround 1 (rcU (24 - n)) s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 s12 s13 s14 s15 s16 s17 s18 s19 s20 s21 s22 s23 s24) (kround 2 (rcU (24 - n)) s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 s12 s13 s14 s15 s16 s17 s18 s19 s20 s21 s22 s23 s24) (kround 3 (rcU (24 - n)) s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 s12 s13 s14 s15 s16 s17 s18 s19 s20 s21 s22 s23 s24) (kround 4 (rcU (24 - n)) s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 s12 s13 s14 s15 s16 s17 s18 s19 s20 s21 s22 s23 s24) (kround 5 (rcU (24 - n)) s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 s12 s13 s14 s15 s16 s17 s18 s19 s20 s21 s22 s23 s24) (kround 6 (rcU (24 - n)) s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 s12 s13 s14 s15 s16 s17 s18 s19 s20 s21 s22 s23 s24) (kround 7 (rcU (24 - n)) s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 s12 s13 s14 s15 s16 s17 s18 s19 s20 s21 s22 s23 s24) (kround 8 (rcU (24 - n)) s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 s12 s13 s14 s15 s16 s17 s18 s19 s20 s21 s22 s23 s24) (kround 9 (rcU (24 - n)) s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 s12 s13 s14 s15 s16 s17 s18 s19 s20 s21 s22 s23 s24) (kround 10 (rcU (24 - n)) s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 s12 s13 s14 s15 s16 s17 s18 s19 s20 s21 s22 s23 s24) (kround 11 (rcU (24 - n)) s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 s12 s13 s14 s15 s16 s17 s18 s19 s20 s21 s22 s23 s24) (kround 12 (rcU (24 - n)) s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 s12 s13 s14 s15 s16 s17 s18 s19 s20 s21 s22 s23 s24) (kround 13 (rcU (24 - n)) s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 s12 s13 s14 s15 s16 s17 s18 s19 s20 s21 s22 s23 s24) (kround 14 (rcU (24 - n)) s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 s12 s13 s14 s15 s16 s17 s18 s19 s20 s21 s22 s23 s24) (kround 15 (rcU (24 - n)) s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 s12 s13 s14 s15 s16 s17 s18 s19 s20 s21 s22 s23 s24) (kround 16 (rcU (24 - n)) s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 s12 s13 s14 s15 s16 s17 s18 s19 s20 s21 s22 s23 s24) (kround 17 (rcU (24 - n)) s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 s12 s13 s14 s15 s16 s17 s18 s19 s20 s21 s22 s23 s24) (kround 18 (rcU (24 - n)) s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 s12 s13 s14 s15 s16 s17 s18 s19 s20 s21 s22 s23 s24) (kround 19 (rcU (24 - n)) s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 s12 s13 s14 s15 s16 s17 s18 s19 s20 s21 s22 s23 s24) (kround 20 (rcU (24 - n)) s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 s12 s13 s14 s15 s16 s17 s18 s19 s20 s21 s22 s23 s24) (kround 21 (rcU (24 - n)) s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 s12 s13 s14 s15 s16 s17 s18 s19 s20 s21 s22 s23 s24) (kround 22 (rcU (24 - n)) s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 s12 s13 s14 s15 s16 s17 s18 s19 s20 s21 s22 s23 s24) (kround 23 (rcU (24 - n)) s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 s12 s13 s14 s15 s16 s17 s18 s19 s20 s21 s22 s23 s24) (kround 24 (rcU (24 - n)) s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 s12 s13 s14 s15 s16 s17 s18 s19 s20 s21 s22 s23 s24)
+termination_by n.toNat
+decreasing_by exact dec_lt h
+
+/-- Instances `r .. count - 1` of the `Keccak-f` family at `f`: its count, 25 input pairs, 25
+output pairs. -/
+def keccakGo (f r count : UInt64) : Bool :=
+  if h : r < count then
+    if kperm C (f + 204) r 24 (portW C (f + 4) r 0) (portW C (f + 4) r 1) (portW C (f + 4) r 2) (portW C (f + 4) r 3) (portW C (f + 4) r 4) (portW C (f + 4) r 5) (portW C (f + 4) r 6) (portW C (f + 4) r 7) (portW C (f + 4) r 8) (portW C (f + 4) r 9) (portW C (f + 4) r 10) (portW C (f + 4) r 11) (portW C (f + 4) r 12) (portW C (f + 4) r 13) (portW C (f + 4) r 14) (portW C (f + 4) r 15) (portW C (f + 4) r 16) (portW C (f + 4) r 17) (portW C (f + 4) r 18) (portW C (f + 4) r 19) (portW C (f + 4) r 20) (portW C (f + 4) r 21) (portW C (f + 4) r 22) (portW C (f + 4) r 23) (portW C (f + 4) r 24) then keccakGo f (r + 1) count else false
+  else true
+termination_by (count - r).toNat
+decreasing_by
+  have hi : r.toNat < count.toNat := UInt64.lt_iff_toNat_lt.1 h
+  have hn : count.toNat < 2 ^ 64 := count.toNat_lt
+  have h1 : (r + 1).toNat = r.toNat + 1 := by rw [UInt64.toNat_add]; simp; omega
+  rw [UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.2 (by omega)),
+    UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.2 (by omega)), h1]
+  omega
+
+/-- `k` `Keccak-f` families from `p`: the position after them, or `bad` at the first with an
+instance whose outputs are not the permutation of its inputs, or when `p` is already `bad`. -/
+def keccakFams (p k : UInt64) : UInt64 :=
+  if p == bad then bad
+  else if h : k = 0 then p
+  else if keccakGo C p 0 (u32At C p) then keccakFams (p + 404) (k - 1) else bad
+termination_by k.toNat
+decreasing_by exact dec_lt h
+
+/-- `k` call blocks from `p`: the position after them, or `bad` at the first whose tag is not
+`keccak-f1600` (no parameters, 25 words to 25 words) or with a refused instance, or when `p` is
+already `bad`. -/
+def callsGo (p k : UInt64) : UInt64 :=
+  if p == bad then bad
+  else if h : k = 0 then p
+  else if u32At C p == 12 && u32At C (p + 4) == 1667458411 && u32At C (p + 8) == 1714252641
+      && u32At C (p + 12) == 808465969 && u32At C (p + 16) == 0 && u32At C (p + 20) == 25 && u32At C (p + 24) == 25
+  then callsGo (keccakFams C (p + 32) (u32At C (p + 28))) (k - 1) else bad
+termination_by k.toNat
+decreasing_by exact dec_lt h
+
+/-- The witness check of an `SLCL` circuit of `len` bytes with `npub` public words: its base
+circuit in place (`checkAt`), then its call blocks, ending at the last byte. -/
+def checkSlcl (len npub : UInt64) : Bool :=
+  let n := u32At C 8
+  u32At C 0 == 1279478867 && u32At C 4 == 1 && checkAt C 12 (12 + n) npub &&
+    (callsGo C (16 + n) (u32At C (12 + n)) == len && len != bad)
 
 end src
 
 /-- `check` on the evaluation `cx`: `1` when it holds. -/
 @[export sc_check] def checkC (cx len npub : UInt64) : UInt64 := if check (Cx cx) len npub then 1 else 0
+
+/-- `checkSlcl` on the evaluation `cx`: `1` when it holds. -/
+@[export sc_check_slcl] def checkSlclC (cx len npub : UInt64) : UInt64 := if checkSlcl (Cx cx) len npub then 1 else 0
 
 end Dsig.Verifier.SlbcCheckC

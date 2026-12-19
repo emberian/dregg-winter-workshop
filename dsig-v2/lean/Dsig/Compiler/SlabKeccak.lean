@@ -225,6 +225,30 @@ theorem keccakRounds_congr {s t : Nat → BitVec 64} (h : ∀ j, j < 25 → s j 
     rw [keccakRounds_succ, keccakRounds_succ]
     exact keccakRoundBV_congr _ (fun j hj => keccakRounds_congr h n j hj) i
 
+/-- Round constant `k` of `Keccak-f[1600]`. -/
+def rcF (k : Nat) : BitVec 64 := (keccakRC.getD k 0).toBitVec
+
+/-- The first `n` rounds of `Keccak-f[1600]`. -/
+def keccakFRounds (n : Nat) (s : Nat → BitVec 64) : Nat → BitVec 64 :=
+  (List.range n).foldl (fun st k => keccakRoundBV (rcF k) st) s
+
+/-- `Keccak-f[1600]` on 25 limbs (`PanZk.Keccak.Keccak256Slab.keccakFArray_bridge` identifies it
+with the FIPS 202 reference `Dsig.Emit.MlDsa.keccakF`). -/
+def keccakF (s : Nat → BitVec 64) : Nat → BitVec 64 := keccakFRounds 24 s
+
+theorem keccakFRounds_succ (n : Nat) (s : Nat → BitVec 64) :
+    keccakFRounds (n + 1) s = keccakRoundBV (rcF n) (keccakFRounds n s) := by
+  unfold keccakFRounds
+  rw [List.range_succ, List.foldl_append]
+  rfl
+
+theorem keccakFRounds_congr {s t : Nat → BitVec 64} (h : ∀ j, j < 25 → s j = t j) :
+    ∀ n i, i < 25 → keccakFRounds n s i = keccakFRounds n t i
+  | 0, i, hi => h i hi
+  | n + 1, i, _ => by
+    rw [keccakFRounds_succ, keccakFRounds_succ]
+    exact keccakRoundBV_congr _ (fun j hj => keccakFRounds_congr h n j hj) i
+
 /-! ## The chi rows -/
 
 /-- `(colParity (w (b + ·)) x).rotateLeft k` as a linear form. -/

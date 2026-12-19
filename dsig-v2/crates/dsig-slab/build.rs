@@ -121,12 +121,13 @@ fn main() {
         "slab_seal",
     );
     // The witness check of a public statement sent with its witness
-    // (dsig-v2/lean/Dsig/Verifier/SlbcCheckC.lean, which decides `SlabCircuit.Sat` on the circuit's
-    // bytes by `Dsig.Verifier.SlbcCheckCSound.check_iff_sat`); `src/witness_proof.rs` supplies its reads.
+    // (dsig-v2/lean/Dsig/Verifier/SlbcCheckC.lean, which decides `SlabCircuit.Sat` on an SLBC
+    // circuit's bytes by `Dsig.Verifier.SlbcCheckCSound.check_iff_sat4`, and `SlabCall.Circuit.Sat` on
+    // an SLCL circuit's by `checkSlcl_iff`); `src/witness_proof.rs` supplies its reads.
     lean_c_link::link(
         &std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("../../lean"),
         "Dsig/Verifier/SlbcCheckC.lean",
-        &[("sc_check", "uint64_t %(uint64_t,uint64_t,uint64_t)")],
+        &[("sc_check", "uint64_t %(uint64_t,uint64_t,uint64_t)"), ("sc_check_slcl", "uint64_t %(uint64_t,uint64_t,uint64_t)")],
         "slab_slbc_check",
     );
 }

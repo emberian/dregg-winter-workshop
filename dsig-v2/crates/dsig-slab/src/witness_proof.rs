@@ -39,6 +39,7 @@ use crate::slab_circuit::{
 
 unsafe extern "C" {
     fn sc_check(cx: u64, len: u64, npub: u64) -> u64;
+    fn sc_check_slcl(cx: u64, len: u64, npub: u64) -> u64;
 }
 
 /// What the compiled check reads, behind the address it carries.
@@ -90,6 +91,20 @@ pub fn lean_check(slbc: &[u8], pub_io: &[u64], witness: &[u64]) -> bool {
     // SAFETY: the compiled code reaches `r` only through `sc_byte`, `sc_wit` and `sc_pub`, each
     // given `cx`, for the duration of this call.
     unsafe { sc_check(cx, slbc.len() as u64, pub_io.len() as u64) == 1 }
+}
+
+/// The compiled Lean check of an `SLCL` call circuit (`Dsig.Verifier.SlbcCheckC.checkSlcl`) on its
+/// bytes, its public words and a witness: `true` exactly when the circuit is satisfied
+/// (`Dsig.Verifier.SlbcCheckCSound.checkSlcl_iff`, for a base circuit within the format and call
+/// blocks of the `keccak-f1600` coprocessor); `false` for any other, `arx` blocks included.
+pub fn lean_check_slcl(slcl: &[u8], pub_io: &[u64], witness: &[u64]) -> bool {
+    if pub_io.len() >= 1 << 32 {
+        return false;
+    }
+    let r = Reads { slbc: slcl, witness, pub_io };
+    let cx = &r as *const Reads<'_> as usize as u64;
+    // SAFETY: as in `lean_check`.
+    unsafe { sc_check_slcl(cx, slcl.len() as u64, pub_io.len() as u64) == 1 }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

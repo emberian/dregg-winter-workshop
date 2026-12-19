@@ -1,4 +1,5 @@
 import PanZk.Keccak.Keccak256Slab
+import Dsig.Compiler.SlabCallKeccak
 import Dsig.Compiler.SlabRun
 import Dsig.Compiler.SlabPiece
 
@@ -29,13 +30,8 @@ open PanZk.Keccak.Keccak256Slab
 
 set_option autoImplicit false
 
-/-- `Keccak-f[1600]`: the 25 output words are `keccakF` of the 25 input words. -/
-def keccakFCo : Coprocessor where
-  tag := "keccak-f1600"
-  ins := 25
-  outs := 25
-  Rel := fun i o => i.length = 25 ∧ o.length = 25 ∧
-    ∀ k, k < 25 → o.getD k 0 = keccakF (fun j => i.getD j 0) k
+/-! `keccakFCo` itself is `Dsig.Compiler.SlabCallKeccak`'s; this name stands for it. -/
+export Dsig.Compiler.SlabCall (keccakFCo)
 
 /-- The slot of `emitKeccakF`: state `n` of the permutation at words `25 n ..< 25 n + 25`. -/
 def keccakFSlot : Slot where
