@@ -5,10 +5,14 @@ import Dsig.BinField.ChallengeField
 /-!
 # `Dsig.Spine.IntMulBitzChain` — the v4 multiplier (multi-level BitZ) as one counted reduction
 
-Protocol v4 of `dsig_slab::intmul::IntMulCo` (`~/.dww-xbus/mulfam/design-v4.md`) on the row groups
-of a `Plan` over the committed segment `seg`, the level plan `LP` (`LevelPlan`), challenges drawn
-in a ring `C` (`GF(2^320)` or `GF(2^192)`) and read in `F_q` through `φ`, a generator `g ∈ C` of
-order `2^bits - 1`. `Plan.chainV4` is the receiver, in protocol order:
+A protocol model: the multiplier's BitZ front with committed partial sums (design
+`~/.dww-xbus/mulfam/design-v4.md`), on the row groups of a `Plan` over the committed segment `seg`,
+the level plan `LP` (`LevelPlan`), challenges drawn in a ring `C` (`GF(2^320)` or `GF(2^192)`) and
+read in `F_q` through `φ`, a generator `g ∈ C` of order `2^bits - 1`. `dsig_slab::intmul::IntMulCo`
+runs protocol v3; of this one there is no Rust prover and no compiled receiver yet, only the
+measurement prototypes `dsig-slab/src/intmul/bitz_proto.rs` and `forest.rs`. `Plan.chainV4` is the
+reduction (a `Red`: the checks a receiver of the protocol runs, called the receiver below), in
+protocol order:
 
 1. – 5. the front over `F_q` (`Dsig.Spine.IntMulBitzChainFront`): `τ`, `|τ| = n`, the mapped stage
    of the groups' families, the sent run values, `λ`;
@@ -31,6 +35,13 @@ parity claim (`parityOK`: `Σ_y (a_y mod 2) x_(y,j) = x'_(0,j)` mod 2 per level 
 terminal: `= T_j` mod 2), and every forest's leaf claim (`chainOut_iff`: the leaf table's
 extension at its point), all of them claims on the bit tables (the operand words read in place
 and the second message's table) for the linear stage.
+
+**What the output claim leaves open.** It is not reduced further here: it holds one parity
+equation for every column of every level and one leaf claim for every forest, each a statement
+about the bit tables as functions. Reducing the parity equations to one point, the leaf claims to
+evaluation claims the commitment opens, and committing the second message (here a message in the
+clear; `Dsig.Spine.JointOpening`) are not in this module, so the count below bounds acceptance
+with claims that no receiver checks yet.
 
 * `chainV4_sound`: round by round from the input claim to the output claim.
 * `chainV4_degSum`: the flips sum to `errorNumeratorV4 F n b M nC T a k =

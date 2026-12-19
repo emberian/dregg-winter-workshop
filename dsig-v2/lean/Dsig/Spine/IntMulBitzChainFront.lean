@@ -5,7 +5,8 @@ import Dsig.Spine.IntMulBitz
 /-!
 # `Dsig.Spine.IntMulBitzChainFront` — the multiplier's v4 front over `F_q`, as one reduction
 
-Protocol v4 of `dsig_slab::intmul::IntMulCo` (`~/.dww-xbus/mulfam/design-v4.md`) argues every row
+The protocol model of the multiplier's BitZ front (`~/.dww-xbus/mulfam/design-v4.md`; not yet a
+Rust prover or a compiled receiver: `Dsig.Spine.IntMulBitzChain`) argues every row
 of every row group over the prime field `F_q`, `q = 2^176 - 233` (`Dsig.Spine.IntMulBitz.q`), with
 its challenges drawn in the challenge ring `C` and read through `φ : C → F_q`
 (`Dsig.Spine.MappedSumcheck`). The row groups are those of a v3 `Plan`
