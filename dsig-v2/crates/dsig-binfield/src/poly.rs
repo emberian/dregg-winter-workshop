@@ -17,6 +17,17 @@ use crate::gf64::GF2_64;
 /// Transpose a 64 x 64 bit matrix in-place: bit `c` of word `r` moves to bit `r` of word `c`.
 #[inline]
 pub fn transpose64(a: &mut [u64; 64]) {
+    #[cfg(target_arch = "x86_64")]
+    if crate::clmul::has_avx512_gfni_vbmi() {
+        // SAFETY: the features `transpose64_gfni` enables are present.
+        return unsafe { transpose64_gfni(a) };
+    }
+    transpose64_portable(a);
+}
+
+/// [`transpose64`] by shifts and masks.
+#[inline]
+pub fn transpose64_portable(a: &mut [u64; 64]) {
     let mut j = 32usize;
     let mut m: u64 = 0x0000_0000_FFFF_FFFF;
     while j != 0 {
@@ -29,6 +40,67 @@ pub fn transpose64(a: &mut [u64; 64]) {
         }
         j >>= 1;
         m ^= m << j;
+    }
+}
+
+/// Byte `8 C + 7 - j` of each group of eight words is byte `C` of word `j`: qword `C` then holds
+/// the 8 x 8 bit block of columns `8 C ..` in byte-reversed rows, as `vgf2p8affineqb` reads a matrix.
+#[cfg(target_arch = "x86_64")]
+const BLOCK_ROWS: Align64 = {
+    let mut a = [0u8; 64];
+    let mut c = 0usize;
+    while c < 8 {
+        let mut j = 0usize;
+        while j < 8 {
+            a[8 * c + 7 - j] = (8 * j + c) as u8;
+            j += 1;
+        }
+        c += 1;
+    }
+    Align64(a)
+};
+
+/// [`transpose64`] with AVX-512 and GFNI: the 64 words as eight registers of eight; in each, the
+/// 8 x 8 bit blocks gathered into qwords (a byte permutation), each block transposed by one
+/// `vgf2p8affineqb` against the unit bytes (qword `C` of register `R`, byte `k`, bit `b` is then bit
+/// `8 C + k` of word `8 R + b`), the 8 x 8 qwords transposed across the registers, and each
+/// register's 8 x 8 bytes transposed into words.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vbmi,gfni")]
+unsafe fn transpose64_gfni(a: &mut [u64; 64]) {
+    use core::arch::x86_64::*;
+    // SAFETY: the index tables are 64-byte aligned; `a` is 512 readable and writable bytes.
+    unsafe {
+        let rows = _mm512_load_si512(BLOCK_ROWS.0.as_ptr().cast());
+        let bytes = _mm512_load_si512(TRANSPOSE_8X8_BYTES.0.as_ptr().cast());
+        let unit = _mm512_set1_epi64(0x8040_2010_0804_0201u64 as i64);
+        let r: [__m512i; 8] = core::array::from_fn(|g| {
+            let v = _mm512_loadu_si512(a.as_ptr().add(8 * g).cast());
+            _mm512_gf2p8affine_epi64_epi8::<0>(unit, _mm512_permutexvar_epi8(rows, v))
+        });
+        let i = |x: [i64; 8]| _mm512_setr_epi64(x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7]);
+        let (a_lo, a_hi) = (i([0, 8, 2, 10, 4, 12, 6, 14]), i([1, 9, 3, 11, 5, 13, 7, 15]));
+        let (b_lo, b_hi) = (i([0, 1, 8, 9, 4, 5, 12, 13]), i([2, 3, 10, 11, 6, 7, 14, 15]));
+        let (c_lo, c_hi) = (i([0, 1, 2, 3, 8, 9, 10, 11]), i([4, 5, 6, 7, 12, 13, 14, 15]));
+        let mut s = [_mm512_setzero_si512(); 8];
+        for m in 0..4 {
+            s[2 * m] = _mm512_permutex2var_epi64(r[2 * m], a_lo, r[2 * m + 1]);
+            s[2 * m + 1] = _mm512_permutex2var_epi64(r[2 * m], a_hi, r[2 * m + 1]);
+        }
+        let mut t = [_mm512_setzero_si512(); 8];
+        for n in 0..2 {
+            for p in 0..2 {
+                let k = 4 * n + p;
+                t[k] = _mm512_permutex2var_epi64(s[k], b_lo, s[k + 2]);
+                t[k + 2] = _mm512_permutex2var_epi64(s[k], b_hi, s[k + 2]);
+            }
+        }
+        for k in 0..4 {
+            let lo = _mm512_permutex2var_epi64(t[k], c_lo, t[k + 4]);
+            let hi = _mm512_permutex2var_epi64(t[k], c_hi, t[k + 4]);
+            _mm512_storeu_si512(a.as_mut_ptr().add(8 * k).cast(), _mm512_permutexvar_epi8(bytes, lo));
+            _mm512_storeu_si512(a.as_mut_ptr().add(8 * (k + 4)).cast(), _mm512_permutexvar_epi8(bytes, hi));
+        }
     }
 }
 
@@ -1150,6 +1222,27 @@ mod tests {
                 }
             }
             assert_eq!(got, want, "2^{k}");
+        }
+    }
+
+    /// The dispatched transpose is the portable one.
+    #[test]
+    fn transpose64_matches_the_portable_transpose() {
+        let mut rng = SplitMix64::new(0x7A64);
+        for round in 0..64 {
+            let mut m: [u64; 64] = core::array::from_fn(|_| rng.next_u64());
+            if round == 0 {
+                m = core::array::from_fn(|r| 1u64 << r);
+            }
+            let (mut x, mut y) = (m, m);
+            transpose64(&mut x);
+            transpose64_portable(&mut y);
+            assert_eq!(x, y, "round {round}");
+            for r in 0..64 {
+                for c in 0..64 {
+                    assert_eq!((x[c] >> r) & 1, (m[r] >> c) & 1);
+                }
+            }
         }
     }
 
