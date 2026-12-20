@@ -1,4 +1,4 @@
-# Recheck at HEAD c1f8da4d (paths under dreggference/crates/dreggference-node/src/; HN = http_node.rs, DJ = defense_journal.rs, CW = court_watcher.rs)
+# Recheck at HEAD 11c051fc (paths under dreggference/crates/dreggference-node/src/; HN = http_node.rs, DJ = defense_journal.rs, CW = court_watcher.rs)
 
 Window recomputed from current constants: ROUND_TIMEOUT_SLOTS (challenger) is now 4,320 = WORKER_ROUND_TIMEOUT_SLOTS (hfhss col_dispute.rs:558-563), MAX_CASE_SLOTS = 7*4,320 = 30,240, COURT_WINDOW_SLOTS = 30,390, open window 14,400 (protocol.rs:85). A receipt must stay defensible ~44,790 slots (~5 h).
 

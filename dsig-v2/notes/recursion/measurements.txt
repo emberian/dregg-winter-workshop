@@ -1,5 +1,5 @@
 # Raw measurements for dsig-v2/notes/recursion.md (lane V, 2026-12-11)
-# Tree: a copy of 378ad040 with measure.patch applied, on bb2 (AMD EPYC-Milan, 32 vCPU).
+# Tree: a copy of 6696e4c9 with measure.patch applied, on bb2 (AMD EPYC-Milan, 32 vCPU).
 # Op counts: cargo run --release -p panzk-zkvm --features dsig-field/opcount --example sem_vm_verifier_ops <tree|merkle> [qrom|zk] <sizes>
 # The first verification in each process also pays one-time static tables (8,128 GF(2^64)
 # multiplications, 320 squarings, in `pcs: ring W eval`): tree 4 and merkle 8 below include them.

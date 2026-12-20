@@ -65,7 +65,7 @@ The scalar permutation and its constants, and `keccak::bitsliced` (64 instances 
 dsig-keccak-gkr, the dsig-vulkan CPU reference and the dsig-agg threshold signer.
 
 - The lane-interleaved four-way permutation (`keccak_p_x4`, `hash_node_x4`) was deleted: it
-  was slower than four scalar calls on aarch64 and on x86-64 (972c748).
+  was slower than four scalar calls on aarch64 and on x86-64 (ddecb72).
 - The GLSL permutation in `dsig-vulkan/shaders/include/keccak.glsl`: a GPU kernel cannot call
   Rust; it is checked against the CPU by `dsig-vulkan/tests/differential.rs` where a device is
   present.

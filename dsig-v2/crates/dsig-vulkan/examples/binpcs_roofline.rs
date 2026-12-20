@@ -83,7 +83,7 @@ fn at_field<E: ChallengeField>(dev: &Rc<Device>, params: &BinPcsParams, words: &
     let subs = params.subspaces(params.word_vars + 1);
     let karatsuba = (E::WORDS * (E::WORDS + 1) / 2) as f64;
     println!("-- at GF(2^{})", E::BITS);
-    // The old stage-0 code fold (before 31e0c7c0d): 2^(d0-1) + .. products of E by GF(2^64) and
+    // The old stage-0 code fold (before 87f316250): 2^(d0-1) + .. products of E by GF(2^64) and
     // E by E.
     let steps: Vec<(E, E)> = (0..k0).map(|_| (rand_e(rng), rand_e(rng))).collect();
     let ms = least(dev, reps, || drop(dev.binpcs_fold_code_base(code, 0, &steps, &subs).unwrap()));

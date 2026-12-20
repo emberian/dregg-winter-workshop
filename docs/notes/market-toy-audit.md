@@ -1,6 +1,6 @@
 # Which parts of the market are still an experiment?
 
-15 December 2026. This source audit follows the capability wave through 39443bf86. It reads the actual callers and their fixed expectations. The accounting implementation is changing concurrently. Line references below identify the audited baseline.
+15 December 2026. This source audit follows the capability wave through 0441a3496. It reads the actual callers and their fixed expectations. The accounting implementation is changing concurrently. Line references below identify the audited baseline.
 
 The primary problem is that the integration test became the product interface. Its real verifier and payment operations remained useful, while its predetermined story escaped into the CLI, display validator, price calculators and success messages. A small synthetic model was an economical way to run a real proof. Requiring every customer to reproduce its exact bill was an architectural mistake.
 

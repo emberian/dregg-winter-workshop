@@ -354,7 +354,7 @@ automaton, and the SHA-256, ECDSA and automaton checks on one committed table.
 
 *Gap:*
 - **Hiding.** dsig-v2's spine now has a zero-knowledge mode (`crates/dsig-spine/src/zk.rs`,
-  `32200e1`). Its Lean simulator (`Dsig.Crypto.ZkSpine.spine_simulator`) gives honest-verifier zero
+  `cb4daf9`). Its Lean simulator (`Dsig.Crypto.ZkSpine.spine_simulator`) gives honest-verifier zero
   knowledge with ideal commitments, under hypotheses that file lists, and without modelling Fiat–Shamir.
   panzk's XOR-AND SHA-256 has a hiding coprocessor. The P-256 and automaton coprocessors do not yet,
   and the demonstration uses the plain spine. So today's proof must be assumed to reveal the records,
@@ -364,8 +364,8 @@ automaton, and the SHA-256, ECDSA and automaton checks on one committed table.
 - **Aggregation.** One proof per quarter instead of one per batch. A cumulative budget ("at most
   N joules of training-like intervals") needs arithmetic over all batches, not an automaton. The
   pattern exists in dsig-v2 for a different quantity: `crates/dsig-agg/src/guardrail_envelope.rs`
-  (`71d5b04`) proves per turn, over committed private state, that `spend_total + cost ≤ spend_cap`
-  (`guardrailTurn_sound`, `lean/Dsig/Emit/GuardrailTurnSound.lean`, `2c8e589`). A per-epoch nullifier
+  (`ced3651`) proves per turn, over committed private state, that `spend_total + cost ≤ spend_cap`
+  (`guardrailTurn_sound`, `lean/Dsig/Emit/GuardrailTurnSound.lean`, `1e79284`). A per-epoch nullifier
   makes a second use of one state reveal its secret, so forks and rollbacks are caught. Applying it
   to metered energy means replacing agent spend with the meter's batches; that is not built.
 - **Signature schemes.** Only P-256 (and ML-DSA-65) circuits exist. A meter or attestation report
@@ -614,7 +614,7 @@ a commitment device, a meter that signs Merkle roots, and acceptance of a non-po
 generic-group assumption. Its own observation is that the use is thin, since whoever holds the
 violating batch can usually just show it to the inspector.
 
-The escrow is also built as a library: hfhss `crates/witness-enc` (`src/escrow.rs`, `e1368fc`)
+The escrow is also built as a library: hfhss `crates/witness-enc` (`src/escrow.rs`, `98e6f67`)
 encrypts a fresh per-epoch key to exactly that statement, over this repository's batch format, meter
 id and epoch. It is tested at toy parameters; its note says real-parameter measurements are pending.
 The meter's signature is checked by whoever encrypts, outside the statement.
@@ -741,7 +741,7 @@ unrecorded work, given a stated coverage premise:
   beacon expects at most `1/q` corrupt rounds, at every finite horizon. That is the formal version of the `1-(1-f)^k` arguments in 2.7. It is about the population
   that is sampled, so it inherits the coverage premise.
 - **Epochs.** The demonstration's public epoch counter, dsig-v2's per-epoch nullifier (§3.1) and
-  hfhss's epoch tickets (`crates/dark-pouw/src/epoch_pouw.rs`, `50728df`; "one epoch of verified
+  hfhss's epoch tickets (`crates/dark-pouw/src/epoch_pouw.rs`, `3dcc1f2`; "one epoch of verified
   products buys exactly one draw") force one accounting per epoch and catch double use. They do not
   reach activity the meter never saw.
 - **Memory saturation** (speculation). During declared idle windows, the verifier fills most of

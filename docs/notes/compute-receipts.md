@@ -27,7 +27,7 @@ swarm-build taskset -c 10,11 "$examples/packed_receipt_cost" "$examples/private_
 
 The original path rebuilt the same Dispute58 Merkle tree for each of
 96 QAUTH signatures after already computing it to check staging.
-[77ffce00a](../../hfhss/crates/dark-pouw/src/stream_reinspire.rs)
+[74a869720](../../hfhss/crates/dark-pouw/src/stream_reinspire.rs)
 stores only the first upload's root on that immutable session. A new
 session starts empty. Every query still gets a fresh sequence, root
 over the query residues and signature. The worker attestation and the

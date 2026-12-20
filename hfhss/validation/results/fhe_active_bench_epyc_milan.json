@@ -1,7 +1,7 @@
 {
  "machine": "epyc_milan, 32-core EPYC; load average 18.1 at start and 15.4 at the end (other jobs on the box), so the timings are upper bounds",
- "commit": "84fd39d",
- "note": "keygen proof and fingerprint checks as in b6c5f3e; the 'coholder_key_share_half_ms' and 'key_component_bytes' fields belong to the published-key-share design that b440af1 removed",
+ "commit": "fb07c74",
+ "note": "keygen proof and fingerprint checks as in de317ba; the 'coholder_key_share_half_ms' and 'key_component_bytes' fields belong to the published-key-share design that 97bf146 removed",
  "runs": [
   {
    "dims_k_n_t": [

@@ -309,7 +309,7 @@ Measured on all 589 test windows:
 An earlier version of the stress set re-centred its windows on the sink token, which removed the sink. A review
 caught it. Its numbers, which looked clean, are discarded.
 
-**Run A: windows cut from running text, stress = position-1 sinks** (commit `5a7f6ae`):
+**Run A: windows cut from running text, stress = position-1 sinks** (commit `7caab2d`):
 
 | Student | Plain ppl | Plain KL | Stress KL | Tail KL mean / p99 / max | Windows worse than skip | Non-finite steps |
 |---|---:|---:|---:|---|---:|---:|
@@ -321,7 +321,7 @@ caught it. Its numbers, which looked clean, are discarded.
 | looped, weight-tied `poly` core (`loop`), alignment only | 24.81 | 0.122 | non-finite | not reached | | 96 of 1,200 |
 
 **Run B: BOS on every window, half the training windows given one `<|endoftext|>`, stress = an `<|endoftext|>`
-at a window-dependent position** (`static`: commit `09b1594`; `_tok`: `e085244`):
+at a window-dependent position** (`static`: commit `2255386`; `_tok`: `1a95437`):
 
 | Student | Plain ppl | Plain KL | Stress KL | Tail KL mean / p99 / max | Non-finite steps |
 |---|---:|---:|---:|---|---:|

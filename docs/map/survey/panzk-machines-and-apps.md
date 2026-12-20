@@ -1,12 +1,12 @@
 # Survey: panzk machines, compilers and applications
 
-Commit read: `b2ef0bf4` (main), 2026-12-11. Working tree had uncommitted edits in
+Commit read: `95298427` (main), 2026-12-11. Working tree had uncommitted edits in
 `dsig-v2/crates/dsig-sheetpan/` and `panzk/lean/PanZk/Bushel/VatProofs/CommonsMindSimulation.lean`
 (another lane); nothing in `panzk/crates/panzk-zkvm` was dirty when read. Paths below are from the
 workshop root; `Z/` = `panzk/crates/panzk-zkvm/src/`, `PZ/` = `panzk/lean/PanZk/`.
 
 Tags: **[R]** read at the cited `path:line`; **[I]** inferred. **[Inv]** = taken from
-`panzk/docs/ZKVM_INVENTORY.md` (2026-12-09, read whole) for files that `git diff 44821d33 HEAD`
+`panzk/docs/ZKVM_INVENTORY.md` (2026-12-09, read whole) for files that `git diff 35c788b5 HEAD`
 shows unchanged or touched only by the drift fixes of `DRIFT_LEDGER.md`; I spot-checked those
 citations where they carry weight (tab step, conservation kernel, emitters) and say so.
 
@@ -63,13 +63,13 @@ beyond the spot checks; `panzk-passkey-wasm/src/chan.rs` beyond its header.
   Two words in, one word out (wider data via arena records or the new carried inputs).
 - **New 2026-12-10/11** [R]: (1) the body tape is gone: a region runs by staged solving of its
   own emitted rows between effects (`CompiledWordWitness::compile_staged`, header `:6-13`; commits
-  `fb7af653`, `02545035`); (2) calls are lookups of an 8-word record `(en, region, arg0, arg1,
+  `3907bd70`, `02545035`); (2) calls are lookups of an 8-word record `(en, region, arg0, arg1,
   fuel_in, ret0, fuel_out, status)` with no call id (`:24-33`); (3) ports and entry layout come
   from Lean (`SVB3`→`SVB5`, `SVE1`), Rust checks shape only (`:11-13`); (4) field rows in
   `GF(2^320)` (`FieldBlock`, `SimdBinExtMulCo`, `:2537-2550`); (5) adjacent ports (next lane of
   the same region), aligned ports (companion table entry per lane) including the 25-word Keccak-p
-  permutation port, carried inputs (`:343-357`, `:378-398`; `d8aa6112`); (6) tiling: transparent
-  proofs commit only live lanes per segment (`SemTileCounts`, `:1055-1066`; `1c31a285`).
+  permutation port, carried inputs (`:343-357`, `:378-398`; `1c4bab6f`); (6) tiling: transparent
+  proofs commit only live lanes per segment (`SemTileCounts`, `:1055-1066`; `6c2cd5ec`).
 - **Hiding-mode gaps** [R]: the hiding mode refuses field rows ("the hiding mode proves no field
   rows", `:2552-2556`) and adjacent/aligned ports and carried inputs (`:2559-2561`). So every
   feature added on 2026-12-11 is transparent/OuterLab71 only.
@@ -128,7 +128,7 @@ beyond the spot checks; `panzk-passkey-wasm/src/chan.rs` beyond its header.
 - **Overlaps**: `WordCompile.compileWordRegion` (the Pancake/Bushel route to the same
   `WordCircuit` format, with a different cost model); `PZ/Zkvm/TotalFuel.lean`
   (`word_compile_total_sound`, no Rust consumer [Inv]).
-- **State**: rebuilt 2026-12-11 (`92b8fb97`, `5d431edb`, `0d640bfc`). The inventory's V2-1 name
+- **State**: rebuilt 2026-12-11 (`7091f216`, `7643a119`, `fb375743`). The inventory's V2-1 name
   `compileSemRegion` no longer appears in the module doc [R `:1-41`].
 
 ### 1.3 `WPRG` / `WordCompile.WordCircuit` (constraint format)
@@ -403,7 +403,7 @@ public I/O); panzk emits these statements in it:
   slab (`XorAndZkCo` + a batched linear co, "the only engine"); P-256 ECDSA by
   `dsig-sidecar`'s linked mode (`P256Linked`, the Lean-emitted circuit `Dsig.Sidecar.P256.circuit`
   under Circle-BaseFold + ZK Quad-GKR over `F_{p256}`; 83,319 B at `Everyday80`, 160,217 B at
-  `Standard128`, d5928e92f); linked by a 3-repetition `GF(2^128)` Frigo-shelat MAC over the 768
+  `Standard128`, 17b6a1a33); linked by a 3-repetition `GF(2^128)` Frigo-shelat MAC over the 768
   interface bits `(qx, qy, e)` (`mac.rs:1-25`;
   `const _: () = assert!(dsig_sidecar::mac_link::REPS == mac::REPS)` `zk_passkey.rs:48`).
 - **Formats**: XOR-AND text; `cdj_dfa.dsig.cbor` (a `PiopDescriptor`); `.schedule`. Rust
@@ -416,7 +416,7 @@ public I/O); panzk emits these statements in it:
   composed RBR theorem is about a *VOLE-in-the-head* binary half (`ZkPasskeyParams.vole :
   VoleQsRbr.Params`, `deployedQromS := ⟨VoleQsRbr.qromS, MacLink.REPS, 128⟩`,
   `PZ/Passkey/ZkPasskeySound.lean:205-219`; its composition with a WHIR P-256 opening through
-  `JointWhirP256` was deleted with the linked `F_p` descriptor in 1a51e1381), while the Rust has no
+  `JointWhirP256` was deleted with the linked `F_p` descriptor in b606afdc2), while the Rust has no
   VOLE dependency (`panzk-passkey/Cargo.toml`) and uses ZK-Ligero on the slab and the sidecar's
   linked P-256 proof. The Lean composition no longer describes the
   deployed system. Also `lib.rs:1` calls the crate "on the semantic zkVM", meaning the

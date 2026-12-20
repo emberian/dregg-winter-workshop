@@ -4,7 +4,7 @@ Audience: the coordinator working on this tree. This is a read-only review of `d
 confidential-inference constructions in `hfhss`, the on-chain verifier in `dsig-v2`, and the Bonsai
 model code, followed by a re-check of the fixes that landed while the review ran.
 
-- Reviewed against commit `c1f8da4d` (2026-12-08 16:07) plus the uncommitted working tree at that time.
+- Reviewed against commit `11c051fc` (2026-12-08 16:07) plus the uncommitted working tree at that time.
 - Nothing was built or run. Every claim comes from reading code. No file outside `docs/review/` and
   `docs/atlas/` was written.
 - Per-lane notes with file and line for every claim are in `docs/review/notes/`. A file ending
@@ -24,7 +24,7 @@ Confidence labels used below:
 
 1. **Confirm the test module of `dreggference-node` compiles at HEAD.** One reviewer reports that
    several `prove_pool_bundle(program, …)` calls in the `http_node.rs` test module reference an
-   undefined `program` at `c1f8da4d`, fixed only in the uncommitted diff. [suspected; nobody built it]
+   undefined `program` at `11c051fc`, fixed only in the uncommitted diff. [suspected; nobody built it]
    If true, the committed fixes were not tested at the commit that contains them.
 2. **Fix the ZkSpineVault before anything funds one** (section 1.1).
 3. **Decide the fate of the 2026-12-06 purge** (section 7). It is the owner's decision, not ours.
@@ -335,7 +335,7 @@ structs. Splitting that seam so the clear and encrypted clients are first-class 
 
 ## 7. Constructions are not dead code
 
-Commit `7d9510b7` (2026-12-06, "purge dead museum modules") deleted about 45,000 lines from
+Commit `87fa6c24` (2026-12-06, "purge dead museum modules") deleted about 45,000 lines from
 `hfhss/crates/dark-pouw/src` on the grounds of having no callers, including `single_server_fhe.rs`,
 `half_server_fhe.rs`, the `c127_*` family, `partial_uplift.rs`, `zero_custodian_pouw.rs`,
 `private_finetune.rs`, `request_ceremony.rs` and `sandwich_pack.rs`. The owner did not want this and
@@ -343,7 +343,7 @@ says it has happened before. `hfhss/README.md`, `hfhss/docs/SINGLE_SERVER_FHE.md
 `hfhss/docs/SECURITY_MODEL.md` still describe the deleted code as present.
 
 - **Do not restore or delete anything here without the owner's instruction.** Everything is
-  recoverable from `7d9510b7^`.
+  recoverable from `87fa6c24^`.
 - A construction with no caller in the serving path is research. "Zero callers" selects for whatever
   the coordinator last wired up: the three-custodian path survived because it has a daemon binary.
 - `bonsai-lora` (17,900 lines) has no dependents, binaries or examples. It is protected on the same
@@ -436,4 +436,4 @@ So that nobody re-audits these from scratch:
 - The Galois packing algebra and noise bounds of StreamReinsPIRe were checked for arithmetic, not
   re-derived.
 - The PoUW findings and the threshold-service findings were not re-checked after the fixes.
-- Whether commit `c1f8da4d` moved the program to the deployment-bound fraud-statement verifiers.
+- Whether commit `11c051fc` moved the program to the deployment-bound fraud-statement verifiers.

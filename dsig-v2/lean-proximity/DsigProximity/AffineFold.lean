@@ -7,7 +7,7 @@ public import Mathlib.Algebra.CharP.Basic
 # Novel-Basis Additive-Domain Affine Fold Correspondence
 
 Links the Rust/main-tree BaseFold fiber combiner (`BinPcsVerify.foldPair`, `pcs.rs::fold_pair`) and
-canonical final codeword (`BinPcsVerify.finalCodeword`, length `2^finalVars + 1` per `c9d97697`) to
+canonical final codeword (`BinPcsVerify.finalCodeword`, length `2^finalVars + 1` per `5ec899a3`) to
 the `[CWYZ26]` Section 1.1 / Theorem 4.10 affine combiner `f_e + (α + β Y) f_o` over characteristic-2
 fields:
 
@@ -27,7 +27,7 @@ fields:
    with `deg P ≤ 2 d ↔ deg P_e ≤ d ∧ deg P_o ≤ d - 1` (`1 ≤ d`). Recursive novel-basis evaluation
    `novelListPoly` on coefficient lists of exact length `2^f + 1` maps injectively into
    `{P : F[X] | P.natDegree ≤ 2^f}`, whereas dropping the length guard breaks injectivity
-   (`novelFinalPoly_length_tooth`, matching `c9d97697`).
+   (`novelFinalPoly_length_tooth`, matching `5ec899a3`).
 4. **Concrete `GF(4)` non-vacuity instance & perturbation tooth (`F4` section).**
 -/
 
@@ -724,7 +724,7 @@ theorem foldPair_eval_eq_polyFoldStep_eval {a : F} (ha : a ≠ 0) (P : F[X]) (x 
   rw [foldPair_liftPoly_eval]
   rfl
 
-/-! ### Recursive novel-basis final polynomial (`finalCodeword` & `c9d97697` length `2^f + 1`) -/
+/-! ### Recursive novel-basis final polynomial (`finalCodeword` & `5ec899a3` length `2^f + 1`) -/
 
 /-- Recursive novel-basis polynomial corresponding to `BinPcsVerify.finalCodeword`'s `m`-layer
 butterfly starting at normalization index `step`. -/
@@ -855,7 +855,7 @@ theorem list_getD_eq_of_le {α : Type*} (l : List α) (d : α) {i : ℕ} (hi : l
   rfl
 
 omit [CharP F 2] in
-/-- A final coefficient list of exact length `2^f + 1` (`c9d97697` / `shapeBad`) decodes to a
+/-- A final coefficient list of exact length `2^f + 1` (`5ec899a3` / `shapeBad`) decodes to a
 polynomial of degree at most `2^f`. -/
 theorem novelFinalPoly_natDegree_le (a : ℕ → F) (step f : ℕ)
     (ha : ∀ t < f, a (step + t) ≠ 0) {fc : List F} (hlen : fc.length = 2 ^ f + 1) :
@@ -863,7 +863,7 @@ theorem novelFinalPoly_natDegree_le (a : ℕ → F) (step f : ℕ)
   refine novelListPoly_natDegree_le_of_support_lt a f step ha fun i hi => ?_
   exact list_getD_eq_of_le fc 0 (by omega)
 
-/-- **Canonical final-list injectivity (`c9d97697`).** Two lists of exact length `2^f + 1` with the
+/-- **Canonical final-list injectivity (`5ec899a3`).** Two lists of exact length `2^f + 1` with the
 same novel-basis polynomial are identical as lists. -/
 theorem novelFinalPoly_injective_of_length (a : ℕ → F) (step f : ℕ)
     (ha : ∀ t < f, a (step + t) ≠ 0) {fc₁ fc₂ : List F}
@@ -880,7 +880,7 @@ theorem novelFinalPoly_injective_of_length (a : ℕ → F) (step f : ℕ)
     List.getElem?_eq_getElem hi₂] using hget
 
 omit [CharP F 2] in
-/-- **Tooth for the `c9d97697` length guard:** without `fc.length = 2^f + 1`, the empty list `[]`
+/-- **Tooth for the `5ec899a3` length guard:** without `fc.length = 2^f + 1`, the empty list `[]`
 and the canonical zero list `List.replicate (2^f + 1) 0` produce the exact same `novelFinalPoly`
 (`0`), refuting unguarded injectivity. -/
 theorem novelFinalPoly_length_tooth (a : ℕ → F) (step f : ℕ) :

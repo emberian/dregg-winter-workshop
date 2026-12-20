@@ -111,10 +111,10 @@ per triple falls as `1/N`).
 
 ## Review rounds
 
-- 78deb48..bd1b118: the vector DPF packed control bits in a `u32` (wrong leaves at 17+ levels; fixed by
-  another lane in 2ea20cf, covered here by a 2^21 test); layout and scatter memory (fixed in ff7289c); unchecked
+- 05a2813..7b95f9c: the vector DPF packed control bits in a `u32` (wrong leaves at 17+ levels; fixed by
+  another lane in d934584, covered here by a 2^21 test); layout and scatter memory (fixed in ca86629); unchecked
   shapes in `validate`; traffic per batch in the bench.
-- ff7289c: ff7289c had dropped the bucket-size bound (restored in 8df3b45); doc fixes on `a, a'`, the
+- ca86629: ca86629 had dropped the bucket-size bound (restored in 8455da6); doc fixes on `a, a'`, the
   leaf-word count and the subgroup hardness; `A_h` is pseudorandom only within the left subalgebra, so `D` is
   opened once per `(r, i)`.
 

@@ -1,5 +1,5 @@
 {
- "description": "Checks behind notes/distill-plan.md section 4 finding 4. eot_tail_*: spikes/distill_eot_tail.py on the students saved by the run_B runs of distill_feasibility_smollm2.json (static: commit 09b1594; static_tok, poly_tok: e085244). sink_tokens: spikes/distill_sink_tokens.py over the whole vocabulary.",
+ "description": "Checks behind notes/distill-plan.md section 4 finding 4. eot_tail_*: spikes/distill_eot_tail.py on the students saved by the run_B runs of distill_feasibility_smollm2.json (static: commit 2255386; static_tok, poly_tok: 1a95437). sink_tokens: spikes/distill_sink_tokens.py over the whole vocabulary.",
  "eot_tail_one_per_window": {
   "windows": 589,
   "eots_per_window": 1,

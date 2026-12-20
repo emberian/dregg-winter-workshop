@@ -1,4 +1,4 @@
-# Recheck of failover/scheduling review against HEAD c1f8da4d (commit 992f2ef7)
+# Recheck of failover/scheduling review against HEAD 11c051fc (commit 425c77f0)
 
 Paths under dreggference/crates/dreggference-node/src/. Working tree has uncommitted edits in
 bonsai_engine.rs, dsketch.rs, http_node.rs, worker_ed448.rs; line numbers are from the tree as read.
@@ -23,7 +23,7 @@ Session/secret discipline re-read: still sound (drop_session on every exit, ledg
 quarantine() now also refuses to downgrade a permanent state, which closes a race where a lost hedge
 timing out could turn Quarantined into Suspect.
 
-## Discovery review (worker_discovery.rs, new in 992f2ef7)
+## Discovery review (worker_discovery.rs, new in 425c77f0)
 
 What it is: a library. Workers serve `GET /v1/worker/advert` (http_node.rs:4052, built at
 http_node.rs:1868-1900) as a DRGWADV1 advert signed by Ed448 identity key AND an ML-DSA-44 key over

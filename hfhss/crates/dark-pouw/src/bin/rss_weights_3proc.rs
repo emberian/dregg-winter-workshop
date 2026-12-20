@@ -383,7 +383,7 @@ fn diagnostic_suite(suite_dims: &Dims, threads: usize) -> Result<(Vec<String>, b
     ));
     // Privacy row: custodian 1, honest but curious, solves the shares of `W^T r` it receives from custodian 0 in the
     // check for its own missing key part. With the hand-off re-randomized the candidate must miss `Delta_1`; with
-    // the 53b41ec hand-off (`--weaken rss_mask`) it must hit it exactly.
+    // the e525f8d hand-off (`--weaken rss_mask`) it must hit it exactly.
     let cand = |r: &Run| -> Option<u64> {
         let c = &r.custodians[1];
         let i = c.find("\"curious_delta\":\"")? + 17;
@@ -397,7 +397,7 @@ fn diagnostic_suite(suite_dims: &Dims, threads: usize) -> Result<(Vec<String>, b
     let privacy_ok = masked_hides && unmasked_leaks && masked.mismatches == 0 && unmasked.mismatches == 0;
     all_ok &= privacy_ok;
     println!(
-        "rss_curious (custodian 1 solves the check's hand-off for Delta_1): re-randomized hand-off {}; 53b41ec hand-off (--weaken rss_mask) {} -> {}",
+        "rss_curious (custodian 1 solves the check's hand-off for Delta_1): re-randomized hand-off {}; e525f8d hand-off (--weaken rss_mask) {} -> {}",
         if masked_hides { "key not recovered" } else { "KEY RECOVERED" },
         if unmasked_leaks { "key recovered exactly" } else { "not recovered" },
         if privacy_ok { "ok" } else { "FAIL" }

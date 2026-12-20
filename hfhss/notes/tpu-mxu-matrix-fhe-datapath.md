@@ -49,8 +49,8 @@ against 48.2 ms (minima). From those minima, about `1.4e13` int8 MAC/s, about ha
 packed-dot peak (derivation in [`gpu-fhe-rx6750xt.md`](gpu-fhe-rx6750xt.md)).
 
 Earlier CPU versions of the same pass, same shape, on a 32-vCPU EPYC-Milan: 5,219 / 5,309 ms per plaintext
-prime at `36ed70f`, 3,584 / 3,504 ms at `bd7b8f9` (`[Measured]` `validation/results/c127_ctct_lora.json`),
-3,045 / 3,082 ms at `fd6a570` (`[Measured]` `validation/results/c127_shape_sweep_epyc.json`), and 3,085 ms for
+prime at `ad04ce0`, 3,584 / 3,504 ms at `2d78117` (`[Measured]` `validation/results/c127_ctct_lora.json`),
+3,045 / 3,082 ms at `0e79334` (`[Measured]` `validation/results/c127_shape_sweep_epyc.json`), and 3,085 ms for
 the whole pass in the per-phase run (`cpu_baseline_epyc_milan_32_vcpu` in `gpu_fhe_rx6750xt.json`).
 
 ### 0.2 What is between this and the target

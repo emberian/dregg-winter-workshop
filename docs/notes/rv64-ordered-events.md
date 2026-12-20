@@ -1,6 +1,6 @@
 # Joining RV64 memory events to Twist
 
-The [boundary verifier at 4825a630](rv64-boundary.md) checks a SemVM
+The [boundary verifier at 2e7ee28c](rv64-boundary.md) checks a SemVM
 execution with a settled event digest and a separate Twist continuation
 with the same RAM endpoints. The prover [constructs both witnesses and
 compares final images](../../panzk/crates/panzk-zkvm/src/rv64im_gpt.rs#L1729-L1784).

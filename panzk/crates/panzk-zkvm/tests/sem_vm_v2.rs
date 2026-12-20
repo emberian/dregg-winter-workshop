@@ -461,7 +461,7 @@ fn scenario5_adversarial_falsifiers_outerlab_compression_and_hiding_zk() {
     // (Qrom128) against OuterLab71: 24,078 / 40,952 B at 2^16 bits (4 steps), 40,302 / 46,633 at 2^17,
     // 68,208 / 51,834 at 2^18, 104,144 / 57,965 at 2^19 (32 steps), 143,598 / 62,798 at 2^20. Below
     // about 2^18 bits plain BinPcs is the smaller proof, so this part proves a 32-step path.
-    // Since the affine fold (2026-12-11, 51e5dbbd) BinPcs is smaller again: 63,022 B against OuterLab71's
+    // Since the affine fold (2026-12-11, 144f3c50) BinPcs is smaller again: 63,022 B against OuterLab71's
     // 51,859 B on this path (1.22x). The ratio is a measurement that moves with the opening, so the
     // assertion below is only that OuterLab71 is the smaller one here.
     let mut b_arena = Vec::new();

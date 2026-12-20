@@ -2,7 +2,7 @@
 
 Reviewer: outside review lane T2a  
 Date: 2026-12-12  
-Reviewed revision: `16e43650` (`main`)
+Reviewed revision: `a774fe46` (`main`)
 
 ## Scope and method
 

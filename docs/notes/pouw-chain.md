@@ -113,7 +113,7 @@ and earns γW (γ = 1/2 by default). The burn rate is governed by the chain's ow
 | Honest vs zero-activation shortcut | measured | c_eff ≤ 1.0031 kernel on 8 GPU configs | same, §5 |
 | Winning-tile proof | measured | 13,608 B; verify 1.17 to 1.92 ms | `hfhss/validation/results/dark_pouw_gpu_chain_and_lpn.json` |
 | Vulkan miner bit-exact with the CPU miner | measured | `all_gpu_cpu_bit_exact: true` | lpn-pouw note §2.2 |
-| 20-block GPU chain run (ASERT, escrow) | measured, historical | 8.74 s on RX 6750 XT | lpn-pouw note §6; its binary `dark_pouw_chain_bench.rs` was deleted on 2026-12-06 (7d9510b7f), so it cannot be rerun |
+| 20-block GPU chain run (ASERT, escrow) | measured, historical | 8.74 s on RX 6750 XT | lpn-pouw note §6; its binary `dark_pouw_chain_bench.rs` was deleted on 2026-12-06 (87fa6c249), so it cannot be rerun |
 | `chain.rs` block templates and the ticket's own relation (`verify_dpwt_ticket`: signatures, bond at the era, registry, tile) | test | `dpwt_ticket_leaf_era_gate_weight_registry_and_both_signatures` | `hfhss/crates/dark-pouw/src/chain.rs`; ASERT, `ChainState`, the governor and the chain half of the checkpoint check were deleted when the spine host began evaluating the emitted chain class |
 | `epoch_pouw` (one ticket per token, folded check) | test | designated-verifier check by custodians | `epoch_pouw.rs` |
 | `skinny_denoise_exact`, `marginal_tile_uniform_bijection_mat`, `overhead_amgm`, `public_freivalds_sound_ratProb` | theorem (algebra, general) | | `hfhss/lean/Hfhss/DarkPouw.lean` |
@@ -131,10 +131,10 @@ The Manual has no Dark-PoUW chapter; ch14 mentions only a local helper binary.
 |---|---|---|
 | `NecessityState` (note MMR root, sorted-gap nullifier tree, era ring, fee excess, height, cum_work, weight registry root, mortal ring) and its one transition | test (24 tests, e.g. `layerless_spine_end_to_end_conservation_permuted_bushel_tab_nft_tct_dpwt_and_fork_choice`) | `panzk/crates/panzk-zkvm/src/layerless_spine.rs` |
 | Same, in Lean (`spineStep_*`, `nf_reorg_invariant`, `price_path_independent`) | theorem about a model; the Rust is a hand mirror checked by value parity (`fake_exp_and_telescoping_match_lean_spine_transition`) | `panzk/lean/PanZk/Layerless/SpineTransition.lean` |
-| One block as a cell-class step (ledger by `spineStep`, ticket statement as a leaf, ASERT, time window, content binding, governed work): `accepts_iff`, `valid_cumWork_lt`, `run_cumWork`, `prefers_trichotomous` | theorem (b8d79fc13); emitted as `chain_step.{wprog,ports,hints,layout}` (`ChainProg.lean`, 11245146e), evaluated by the spine host (`panzk-zkvm/src/chain_cell.rs`) | `panzk/lean/PanZk/Layerless/ChainBlock.lean` |
+| One block as a cell-class step (ledger by `spineStep`, ticket statement as a leaf, ASERT, time window, content binding, governed work): `accepts_iff`, `valid_cumWork_lt`, `run_cumWork`, `prefers_trichotomous` | theorem (56482b105); emitted as `chain_step.{wprog,ports,hints,layout}` (`ChainProg.lean`, 718c09be0), evaluated by the spine host (`panzk-zkvm/src/chain_cell.rs`) | `panzk/lean/PanZk/Layerless/ChainBlock.lean` |
 | Conservation kernel as emitted bytes | theorem about the artifact (`conservationWprg_sound_iff`, `permutedConservationSlab_sound`) | `WprgEmit.lean`, `PermutedConservationSlab.lean` |
 | `panzk-spined` daemon: framed TCP, 26 opcodes incl. `APPLY_CHECKPOINT_BLOCK`, hash-chained journal | test (9) | `panzk/crates/panzk-zkvm/src/spined.rs` |
-| `ForkTracker` (multi-branch, finality depth) and its block producer `produce_at` (`dark_pouw::chain::LpnProducer`) | test `three_nodes_agree_on_the_heaviest_chain_by_cumulative_work` (7ab3f0779; was dormant) | `panzk/crates/panzk-zkvm/src/spine_forks.rs` |
+| `ForkTracker` (multi-branch, finality depth) and its block producer `produce_at` (`dark_pouw::chain::LpnProducer`) | test `three_nodes_agree_on_the_heaviest_chain_by_cumulative_work` (f319563b8; was dormant) | `panzk/crates/panzk-zkvm/src/spine_forks.rs` |
 | Light-client checkpoint: a sheetpan proof that the nullifier tree took exactly the block's nullifiers and the burned fee | test (2) | `spine_sheetpan.rs`, `dsig-v2/crates/dsig-sheetpan/src/{block,nft_step}.rs`; does not cover turn validity |
 | Spine throughput | missing ("3 ms" in `layerless_bridge.rs` has no measurement) | |
 | `LAYERLESS-EXPERIMENTAL.md`, cited by `DpwtForkChoice.lean` | missing from the tree and its history | |
@@ -247,8 +247,8 @@ Light clients of other chains (Ethereum, Alpenglow) enter as cells too, which gi
 | Block validity receipt (fold of turns, nullifiers, ticket, work arithmetic) | Large | Four-child joins, sheetpan nullifier step, conservation slab; the ticket check in a circuit is unwritten |
 | Lean statement of the block relation over what runs (the spine is a hand mirror today) | Large | `SpineTransition.lean`, `DpwtForkChoice.lean` as models; conservation artifacts proved |
 | Data availability | Medium | ZODA (`dsig-binfield/src/zoda.rs`) and k-of-n coding, attached to nothing |
-| Block producer loop (miner to `DpwtCheckpointBlock` to `apply_checkpoint_block`) | Done for one process (7ab3f0779) | `ForkTracker::produce_at`, `LpnProducer::mine_useful` |
-| Fork handling under test | Done (three trackers agree, 7ab3f0779) | `ForkTracker` |
+| Block producer loop (miner to `DpwtCheckpointBlock` to `apply_checkpoint_block`) | Done for one process (f319563b8) | `ForkTracker::produce_at`, `LpnProducer::mine_useful` |
+| Fork handling under test | Done (three trackers agree, f319563b8) | `ForkTracker` |
 | Mempool and fee market | Medium | Era-pinned bucket fees and fee-excess telescoping (`price_path_independent`) |
 | Genesis and upgrade (re-genesis) | Small / medium | `panzk-spined init`, `SpinedGenesis`; re-genesis appears only in `docs/foundations/survey/minidregg.md:488` |
 | Economics: subsidy, issuance, custodian pay | Medium, needs ember | Burn governor (theorem about model); nothing on issuance |
@@ -307,7 +307,7 @@ small turns).
   (`panzk/crates/panzk-zkvm/artifacts/`) is 13,858 B.
 * `SpineTransition.lean` lists 8 `NecessityState` fields; the structure has 9 (`mortalRing`).
 * `DpwtForkChoice.lean` cites `LAYERLESS-EXPERIMENTAL.md`, which is not in the tree or its history.
-* `hfhss/notes/lpn-pouw-and-bounty-chain.md` §7 runs `dark_pouw_chain_bench`, deleted in 7d9510b7f.
+* `hfhss/notes/lpn-pouw-and-bounty-chain.md` §7 runs `dark_pouw_chain_bench`, deleted in 87fa6c249.
 * The cuPOW citation in `hfhss/paper-dark-pouw/main.typ:320` had "R. Schen" and the v1 title; corrected to v4 (two authors), noting that v1 to v3 list Itamar Schen.
 * Manual ch18, ch20 and `docs/map/survey/wraps-recursion-chain.md` predate the cycle receipts and the
   light clients ("recursion is a hypothesis", "predicts no proving time").

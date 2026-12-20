@@ -1,7 +1,7 @@
 {
  "benchmark": "sarvam_moe_rns_overhead",
  "what": "Sarvam-30B MoE layer 1 on three custodian processes, two planes (Zm = F_p61 x F_m61: trunc_rns, spline_v2) against --trunc-bits (Fp61, bit-dealt trunc_v and spline_v), same binary, same box, same inputs",
- "commit": "dd2744e",
+ "commit": "26a92d4",
  "box": "build box, dispatcher timing job (reserved cores), release, -C target-cpu=native",
  "job": "69604696989c72-rns-sarvam",
  "runs": {

@@ -38,7 +38,7 @@ padding word is free). Mutation-checked: a block covering half the slots fails i
 
 Before: the runs right after the claim batch (load 65-80); after: load 30-42. Wall times on this
 box swing 2x between runs, so the structural numbers are the verify times and the sponge phases.
-The after-runs also include the regions lane's small-value outer zerocheck (6fcbc06f), which
+The after-runs also include the regions lane's small-value outer zerocheck (b506b71f), which
 accounts for much of the tree's prove time; the verify times and the sponge's weights and inner
 sum-check are this change.
 

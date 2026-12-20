@@ -214,5 +214,5 @@
    ]
   }
  ],
- "pending": "t=8 prefilled, t=8 prefilled with 1 ms online latency, dealer t=8 with 1 ms latency: the first was OOM-killed at 9855543 (whole-pool generation in one call); fixed in e8ed525 and resubmitted."
+ "pending": "t=8 prefilled, t=8 prefilled with 1 ms online latency, dealer t=8 with 1 ms latency: the first was OOM-killed at 9855543 (whole-pool generation in one call); fixed in 39339a7 and resubmitted."
 }

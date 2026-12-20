@@ -25,7 +25,7 @@ overlapped other workshop workloads.
 
 At width 16 the average transfer row cost 7,035,859 gas. The
 certificate and root publication added 802,088 gas per payment.
-The earlier runs at revision b038d5430 averaged 8,086,517 and 8,127,496
+The earlier runs at revision fa7ee924c averaged 8,086,517 and 8,127,496
 gas respectively. All proofs completed on the first attempt in this
 sample. The earlier sample included one local rank retry.
 

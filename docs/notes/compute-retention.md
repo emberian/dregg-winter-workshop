@@ -1,6 +1,6 @@
 # Which encrypted payout records can an operator retire?
 
-16 December 2026 · hbox · local R1 Everyday80 · D12 Pool5 · market path at 9f6249771
+16 December 2026 · hbox · local R1 Everyday80 · D12 Pool5 · market path at 1c9c585c0
 
 **Keep the complete attempt until the ordered host resolves it.** If
 the host confirms the original settlement, receipt recovery can proceed

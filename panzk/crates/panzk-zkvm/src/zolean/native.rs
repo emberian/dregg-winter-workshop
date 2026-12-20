@@ -291,7 +291,7 @@ mod tests {
         }
     }
 
-    // Captured from the pre-projection implementation (f6ba10f6). Keep a
+    // Captured from the pre-projection implementation (6895e18c). Keep a
     // byte-level control independent of both current row implementations.
     #[test]
     fn everyday_receipt_matches_original() {

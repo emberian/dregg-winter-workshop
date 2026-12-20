@@ -33,7 +33,7 @@ Fickes, He and Lin, *A Low-Communication Garbled RAM from Homomorphic Secret Sha
 
 `probe/we/pir-scan` times one server's work for a two-server DPF-PIR read of N 61-bit records. That
 work is hfhss's fixed-key-AES GGM full-domain evaluation (`aes_ggm::vdpf_eval_full_into`, hfhss
-`8055c76`) plus the inner product with the database. The run used one thread on a 24-core Linux workstation
+`68593c6`) plus the inner product with the database. The run used one thread on a 24-core Linux workstation
 (`X86AesNi`, `-C target-cpu=native`), and the answer was checked to reconstruct the record.
 
 | N | ns / record | µs / query |

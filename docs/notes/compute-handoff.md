@@ -1,6 +1,6 @@
 # Replacing an encrypted Bonsai worker mid-token
 
-**16 December update.** The [signed suffix tender](compute-tender.md) now selects the operator and reserves exactly four. The measurements below describe the original fixed assignment at 46eb77ae0.
+**16 December update.** The [signed suffix tender](compute-tender.md) now selects the operator and reserves exactly four. The measurements below describe the original fixed assignment at 7f3254852.
 
 15 December 2026 · hbox RX 6750 XT · R1 Everyday80 · local Pool5 D12
 

@@ -8,7 +8,7 @@ Each query needs its rank among the distinct indices already drawn. The [Lean EV
 
 At each descending power of two n, skip the next n sorted entries iff the last of them is strictly below the key. This determines one bit of the number of smaller entries. All probes fit the padded region because the steps total 31 or 255. On equality the key is already present. Otherwise MCOPY shifts the suffix one slot right and the key replaces its first word. Before insertion the prefix contains fewer keys than the draw budget. This preserves both sorted uniqueness and a sentinel for the next draw. This invariant is an argument on paper. The existing compiler refinement theorem is a separate result.
 
-| Seeded WHIR opening | Execution gas at bc396d8b | Binary rank search |
+| Seeded WHIR opening | Execution gas at 4820ad5f | Binary rank search |
 |---|---:|---:|
 | Primary n20 ZK, original capacity schedule | 10,533,856 | 10,145,042 |
 | Late n16 ZK, original capacity schedule | 7,895,672 | 7,564,164 |

@@ -73,7 +73,7 @@ the "slack" column of `notes/probe-lattice.md` (b). The statement is about the s
 ### Sizes and times
 
 `bench_lab_rings` (EPYC Milan server, release, `target-cpu=native`, one thread, timing run at
-903de5e; the host reported cores 28 to 96% busy, so times are upper bounds).
+0f742c1; the host reported cores 28 to 96% busy, so times are upper bounds).
 The witness lengths are those of a `2^20`-bit opening in each design. `R = 0` is the shipped
 schedule through `tail.rs`. Sizes are exact; the plan picks the round count.
 
@@ -96,8 +96,8 @@ three-batch projections and, for `Phi_71`, the geometry factor all charged. The 
 unproven "slack 1" model put `R = 2` at 141.6 / 113.3 KiB; the built protocol with proven bounds
 reaches 132.1 / 111.7 KiB at `R = 4`, because arity 2 keeps the loss weight at `1 + ||x||_1`.
 
-Prove and verify times after the fix: not yet measured. The first run (903de5e) had the tail at 0.7 to 1.8 s,
-against 55 and 21 ms shipped. The JL matrix decoded entry by entry; 84c0c5b decodes word by
+Prove and verify times after the fix: not yet measured. The first run (0f742c1) had the tail at 0.7 to 1.8 s,
+against 55 and 21 ms shipped. The JL matrix decoded entry by entry; 8c55e45 decodes word by
 word and makes one pass for all three batches.
 
 ## 2. The int8 Ajtai path

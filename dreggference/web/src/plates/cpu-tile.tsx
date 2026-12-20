@@ -4,7 +4,7 @@ import pins from "../flows/service-pins.json";
 
 const q = 288230373735792641n;
 const shift = 1n << 31n;
-const source = "https://github.com/emberian/dregg-winter-workshop/blob/1bb45ac511846750c2f5de6efd42c0efa36b066e/";
+const source = "https://github.com/emberian/dregg-winter-workshop/blob/62c96058ab8cf325842855ce7b2c00d8171d483a/";
 const scan = source+"dark-pouw/stream-reinspire.cpp";
 const range = (n:number)=>Array.from({length:n},(_,i)=>i);
 const rows=range(8), banks=range(8);
@@ -127,7 +127,7 @@ export function CpuTile(){
       <p><code>{tile.tensor}</code> · column {selected()} · PTQ1_0 block 0</p>
       <code class="ct-block">{col().block.match(/../g)?.join(" ")}</code>
       <p>First eight trits [{col().trits.join(", ")}] × {col().scale} from <a href={scan+"#L2009-L2144"} target="_blank" rel="noopener">ColMaxNorm7 ↗</a>.
-        The <a href={source.replace("1bb45ac511846750c2f5de6efd42c0efa36b066e","3c711825053d26e33bf43675fc2c7b4e2f822260")+"dreggference/web/scripts/bonsai-slice.py"} target="_blank" rel="noopener">extractor ↗</a> pins the whole GGUF before reading 64 public blocks.</p>
+        The <a href={source.replace("62c96058ab8cf325842855ce7b2c00d8171d483a","f5ae5d16e51ea87925ce375bc62cca81fffa842c")+"dreggference/web/scripts/bonsai-slice.py"} target="_blank" rel="noopener">extractor ↗</a> pins the whole GGUF before reading 64 public blocks.</p>
     </details>
     <p class="ct-note">This replay uses eight of 2,048 inputs from the first projection. You supply the example row.
       JavaScript checks the split against a direct integer dot product. The worker can also use scalar 128-bit sums.

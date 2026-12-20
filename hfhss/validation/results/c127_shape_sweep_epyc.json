@@ -1,5 +1,5 @@
 {
- "what": "C127 HybridR2 kernel sweep over T at private-LoRA product shapes (keys T_K_N, r = 32), 32-core EPYC-Milan build box, commit fd6a570 (includes the CRT slot convolution 3e88992 and the persistent thread pool 53e91f9), one run each",
+ "what": "C127 HybridR2 kernel sweep over T at private-LoRA product shapes (keys T_K_N, r = 32), 32-core EPYC-Milan build box, commit 0e79334 (includes the CRT slot convolution c52610e and the persistent thread pool dd11df1), one run each",
  "runs": {
   "16_3584_1024": {
    "what": "encrypted rank-r LoRA X*A*B via C127^(7) ct x ct: rank-r tensor (b_v as Z-coefficients for c_0, c_1), rank-r relinearization + extraction, W-trace on r R-ciphertexts, tensor, fused relinearization + ModSwitch to q_0, then BGV switch to the 39-bit q_out (bit-packed download); exact via CRT over two plaintext primes",

@@ -42,9 +42,9 @@ each row is uniform, independently, so the family is `2^-(320 r)`-universal at e
 length. The prover sends `u~ = H(u_0)` and `h_V = RO(H(V_col))`. The verifier recomputes
 `H(Q_col) + Delta_col u~`. The round's error is FAEST v3 Corollary 10.27: a union bound over the
 triples of the at most `2^{n_Delta}` openings. This needs `320 r >= 3 n_Delta + B` (§2). Up to
-`be80d4e` the hash had 144 bits, taken from FAEST v1. That fails this bound even at the
+`7fdeb37` the hash had 144 bits, taken from FAEST v1. That fails this bound even at the
 classical level, where it needs 490 bits at `n_Delta = 121`. The bound the note cited for it was
-vacuous, and `488f026` replaced the hash. Lean records the failure as
+vacuous, and `095a0a8` replaced the hash. Lean records the failure as
 `faest128s_old_hash_not_ok`.
 
 **Quicksilver.** Each nonlinear row and each claim is a constraint `A B + C' = 0`, where `C'` is
@@ -200,7 +200,7 @@ table of §2; `qromS_ok`, `faest128s_ok` and `faest128f_ok` are checked by `deci
 
 ## 5. Measurements
 
-### 5.1 The QROM sets (`48701ca`)
+### 5.1 The QROM sets (`ca88e56`)
 
 Single-threaded, built with `-C target-cpu=native`, on a shared build box through the dispatcher's
 aux queue: **sizes are exact; times are indicative** (the box was not reserved). The spine column
@@ -223,7 +223,7 @@ is `XorAndCo` + BinPcs, which is not zero-knowledge.
   openings took 9 ms (`prove_timed` in the run's output). At 64 compressions verification costs
   about 3.9 µs per committed wire at `qrom_s` and 1.6 µs at `faest_128s`.
 * **Cost of the field and hash change at the classical level:** `faest_128s` on SHA-256 went
-  from 34,783 B at `be80d4e` to 36,067 B (+3.7%). The new bytes are the wider consistency hash
+  from 34,783 B at `7fdeb37` to 36,067 B (+3.7%). The new bytes are the wider consistency hash
   and its mask, 400-bit digests and 320-bit `A~`/`B~`.
 * **Where it pays at the QROM level:** on the zkVM slice with a 32-byte payload, `qrom_s` is
   smaller than the non-hiding spine (92,849 against 108,538 B) and zero-knowledge. At 128 bytes it
@@ -234,7 +234,7 @@ is `XorAndCo` + BinPcs, which is not zero-knowledge.
   (1,294,904 B), so the measured crossing is between those two shapes.
 * A box run with reserved cores is queued, and will replace the times.
 
-### 5.3 The aggregate (`5a956aa`)
+### 5.3 The aggregate (`d96c105`)
 
 `examples/agg.rs`: `M` SHA-256 compressions (each with `H_in = H0` fixed and its digest claimed,
 its block secret) as one aggregate, against one leaf proved alone by the plain protocol. Single
@@ -271,13 +271,13 @@ Peak RSS at `M = 256` is 4.3 GB.
   hiding spine (3.3 to 4.7 × 10^5 committed wires, §5.1).
 * **Not measured here:** the hiding spine and the non-hiding spine on these exact statements.
 
-### 5.2 The protocol as of `be80d4e`
+### 5.2 The protocol as of `7fdeb37`
 
-**These tables are the protocol as of `be80d4e`**: `GF(2^128)`, the 144-bit hash and 32-byte
-digests, FAEST-128 sets only. The QROM sets' numbers replace them when the box run at `c768bcc`
+**These tables are the protocol as of `7fdeb37`**: `GF(2^128)`, the 144-bit hash and 32-byte
+digests, FAEST-128 sets only. The QROM sets' numbers replace them when the box run at `cc0a21a`
 lands.
 
-All runs are on a 32-thread build box at `be80d4e`, single-threaded (`DSIG_THREADS=1`), built with
+All runs are on a 32-thread build box at `7fdeb37`, single-threaded (`DSIG_THREADS=1`), built with
 `-C target-cpu=native`, with peak RSS from `/usr/bin/time -v`. The box was shared (load average
 65 to 90 on 32 threads), so times are indicative. Sizes are exact. A second run on a 24-thread
 box (load 15 to 50) gave identical sizes, with times within a factor of 1.6 of these. Each spine comparison uses

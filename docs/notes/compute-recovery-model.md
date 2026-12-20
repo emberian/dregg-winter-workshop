@@ -40,7 +40,7 @@ checks below were modeled cases, not live jobs.
 
 The node policy modeled the intended safety contract of the
 managed [controller](../../dreggference/crates/dreggference-node/src/market/encrypted.rs)
-at 0d66a8d44. It holds if the durable lease checkpoint is absent. The
+at 929ff4e2b. It holds if the durable lease checkpoint is absent. The
 first example row deliberately fails against that baseline.
 The proposed policy adds final voucher reconciliation. With an independently
 checked saved result and final authorization, redeliver the **same**

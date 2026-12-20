@@ -84,7 +84,7 @@ where the stock model's bf16 activations decide), and on 8/8 of the T = 8 batch.
 within 0.006-0.026 of the propagated gate-error bound (`reference.rs`) and its client MAC checks, at T = 1
 (stub, leaky, dlsn, dense, union, pir) and T = 8 (stub, leaky, dlsn, union). Maxima over the 384 calibration tokens (same file):
 `|logit| 8.1`, `|gate| 6.9`, `|up| 2.1`, `|act| 3.8`, `|y| 1.7`, minimum routing sum 0.12; the runs use `--bounds
-5,4,3,5,6,4` (recorded in the result files from 89367c5 on; the earlier files predate that field) (about 2x margin; the SiLU table then covers `[-16, 16)`).
+5,4,3,5,6,4` (recorded in the result files from 2f30344 on; the earlier files predate that field) (about 2x margin; the SiLU table then covers `[-16, 16)`).
 
 **Sarvam layer 1, per token, per custodian (mean over custodians).**
 
@@ -113,7 +113,7 @@ within 0.006-0.026 of the propagated gate-error bound (`reference.rs`) and its c
   model's 1,304 B constant: each element goes through about five verified truncations (61 dealt bits and a range
   check each) in the current gate construction. The model's constant predates it.
 
-**After the split-`i64` GEMM (commits c9ab822, 706140b; same box, same inputs).** The public-weight products sum
+**After the split-`i64` GEMM (commits 842b6bb, 23e6e60; same box, same inputs).** The public-weight products sum
 each share's 32-bit halves in `i64` runs instead of one `i128` multiply per term (exact; tested at the extreme
 values). Against the previous commit, custodian 0, T = 1 (`..._t1_ryzen_hx370.json` vs `..._t1_splitgemm_first_ryzen_hx370.json`):
 dlsn's all-expert select 4,351 -> 450 ms and its down 943 -> 301 ms, leaky's gate/up 277 -> 31 ms (leaky wall

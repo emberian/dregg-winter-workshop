@@ -139,5 +139,5 @@ cargo test --manifest-path crates/dark-pouw/Cargo.toml --lib 'vulkan_miner::test
 ```
 
 The benchmark binary that produced §4 to §6 (`dark_pouw_chain_bench`, with the `BountyPool` escrow) was
-removed on 2026-12-06 (7d9510b7f) and `bounty_pool` on 2026-12-08 (67d210254). The numbers above stand as
+removed on 2026-12-06 (87fa6c249) and `bounty_pool` on 2026-12-08 (f5ebcd3a5). The numbers above stand as
 recorded in `validation/results/dark_pouw_gpu_chain_and_lpn.json`; they cannot be rerun from this tree.

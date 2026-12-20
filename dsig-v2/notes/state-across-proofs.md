@@ -481,8 +481,8 @@ already committed), and reads the phase timers `DSIG_SLAB_TRACE=1` prints (`link
 opening. The first rep of each point verifies the link and checks every claim it returns against
 the table.
 
-The prover was then rewritten without its dense passes (2026-12-11, commits 55db89f4, 94c4da67,
-e3626794; `pointer-link.md` section 9; every proof byte unchanged). **Before** is the first
+The prover was then rewritten without its dense passes (2026-12-11, commits 1dee099e, e936f29f,
+881f5d6d; `pointer-link.md` section 9; every proof byte unchanged). **Before** is the first
 measurement; **after** was taken on the same box with load 12-16 against 1-3 for a same-day
 re-run of *before* (`k = 256`), so the after-numbers are if anything pessimistic.
 

@@ -132,13 +132,13 @@ the chaining and the digest goes through the same three position helpers for bot
 Every slice test, including the five teeth, runs with both.
 
 Under the same backend the program's gate table is checked as XOR-AND rows too
-(`lean/PanZk/Zkvm/GatesXorAnd.lean`, `7aa90af`): `lower` writes each live gate as one row whose
+(`lean/PanZk/Zkvm/GatesXorAnd.lean`, `abd3e82`): `lower` writes each live gate as one row whose
 forms read the operand wires, and `lowerSat` gives the hypothesis of `binary_compile_sound`
 (`binary_compile_sound_xorand`). The program segment shrinks from 2^16 bits (`o, x, y`) to
 2^14, and the wiring loses its 18,436 operand copies. A test checks that the lowered table's
 wires are the gate table's for every embedded size.
 
-### 5.4 The passkey (`crates/panzk-passkey`, `f999df6`)
+### 5.4 The passkey (`crates/panzk-passkey`, `5a2ceb4`)
 
 `ShaCall::new(name, len, ShaBackend::XorAnd)` proves the passkey's three calls (seven blocks)
 the same way; `tests/passkey.rs` runs its whole suite against the backend `PANZK_SHA_BACKEND`
@@ -148,7 +148,7 @@ names.
 
 Linux i9-12900 (24 threads, shared, load average 22–24), `RUSTFLAGS='-C target-cpu=native'`, median of 5.
 
-One compression, digest pinned by wiring (`crates/panzk-xorand/examples/sha256.rs`, `77d61ea`):
+One compression, digest pinned by wiring (`crates/panzk-xorand/examples/sha256.rs`, `ea83d6e`):
 
 | | threads | prove | of which coprocessor | verify | proof | of which coprocessor | table |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -157,7 +157,7 @@ One compression, digest pinned by wiring (`crates/panzk-xorand/examples/sha256.r
 | `F_p` + BitZ | 4 | 1.57 s | 1.56 s | 31 ms | 370,606 | 282,574 | 2^17 |
 | XOR-AND | 4 | 30.0 ms | 24.6 ms | 11.8 ms | 28,502 | 3,160 | 2^15 |
 
-The vertical slice (`examples/slice.rs`, `0c2fbd7`: SHA-256 on XOR-AND, the program still on
+The vertical slice (`examples/slice.rs`, `3f4a426`: SHA-256 on XOR-AND, the program still on
 the gate rows), prove / verify / proof bytes:
 
 | payload | blocks | threads | `F_p` + BitZ | XOR-AND |
@@ -169,7 +169,7 @@ the gate rows), prove / verify / proof bytes:
 | 128 B | 3 | 1 | 9.25 s / 186 ms / 1,176,388 | 201 ms / 52 ms / 214,256 |
 | 128 B | 3 | 4 | 5.50 s / 151 ms | 171 ms / 53 ms |
 
-With the program's gates lowered too (`7aa90af`, i9-12900, same conditions), XOR-AND only:
+With the program's gates lowered too (`abd3e82`, i9-12900, same conditions), XOR-AND only:
 
 | payload | threads | prove | verify | proof (opening) | table | wiring copies |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -189,7 +189,7 @@ opening (131,090 bytes): the next thing to cut is the opening, not a coprocessor
 the XOR-AND prover does not speed up on this shared box (load 20 to 44): its sumchecks are 2^15
 rows, too small to amortize the thread pool.
 
-The passkey (`examples/passkey.rs valid 3`, EPYC-Milan, 32 threads, load 5 to 15, `f999df6`,
+The passkey (`examples/passkey.rs valid 3`, EPYC-Milan, 32 threads, load 5 to 15, `5a2ceb4`,
 median of 3):
 
 | SHA-256 backend | prove | of which SHA-256 (7 blocks) | P-256 | verify | proof | of which SHA-256 |

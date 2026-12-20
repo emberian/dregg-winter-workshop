@@ -146,7 +146,7 @@ bytes of registration. The earlier compatibility records came from
 ## A second consumer cares about intent
 
 The [operator regression](../../dreggference/crates/dreggference-node/src/market/payout_test.rs)
-at `7d41a573b` kills the local payout host after commit, then advances the
+at `dbb44bab9` kills the local payout host after commit, then advances the
 ledger with another deposit. Cold worker copies have identical operator
 identity, provider descriptor, claim opening and paid journal with frontier
 (5,391 bytes). Above that baseline, 591,799 bytes of attempt files alone

@@ -140,7 +140,7 @@ run). Real layer-0 weights (`lq = 12`): `gate|up` stacked (`K 5120 x N 34816`) a
 input is a clipped rounded Gaussian int8 whose sigma keeps every row inside Mlwe5's message window (32.0 for
 `gate|up`, 13.5 for `down`; LPN has no such window). Times are medians of 3 reps after a warm-up, and every rep is
 checked exact against an independent `i64` product. Data: `validation/results/lpn_delegate_bench_epyc_milan.json`
-(binary at 08fc639; two earlier runs at 77deb5e and 0f77908, with smaller `t`, give the same ratios within 15%).
+(binary at 4475924; two earlier runs at 50a6026 and 5367fc6, with smaller `t`, give the same ratios within 15%).
 
 | Weight | `T` | Mlwe5 miner | Mlwe5 custodians | Mlwe5 settle (public) | LPN miner | LPN online rest | LPN offline (max custodian) |
 |---|---:|---:|---:|---:|---:|---:|---:|

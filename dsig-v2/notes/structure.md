@@ -1,7 +1,7 @@
 # The structure of `sem_vm`, and what closes its recursion fixed point
 
 2026-12-12, lane `lane-structure`. A design, with the measurements it rests on. Code at
-`5e46f9a0`. Nothing in the tree was changed for it: the measurements were taken on a copy with
+`3efe45e2`. Nothing in the tree was changed for it: the measurements were taken on a copy with
 `dsig-v2/notes/structure/measure.patch` applied (hbox, i9-12900, 8 threads, release,
 `-C target-cpu=native`, `--features dsig-field/opcount`, one run each; operation counts are
 deterministic, and an `opcount` build is not a timing). Raw output:
@@ -368,9 +368,9 @@ slot block, two axes cut at the larger extent, which the present tiling already 
 bytes of every proof of a book with field rows. A layout change, not a commitment change, but
 it moves bytes: ember's call (section 7).
 
-*Built* (2026-12-12, lane `lane-structure-2`; `tiling.md` 7.8. The layout is `982e8c67`; the
-`sem_vm` side and its tests are in `14f11284`, a checkpoint commit of the whole working tree that
-another session made while this change was in the gate, which it then passed on `cf50423e`). The first fix. A segment of the layout is a list of parts, each its own axes
+*Built* (2026-12-12, lane `lane-structure-2`; `tiling.md` 7.8. The layout is `119f8e04`; the
+`sem_vm` side and its tests are in `20250984`, a checkpoint commit of the whole working tree that
+another session made while this change was in the gate, which it then passed on `a3d70f63`). The first fix. A segment of the layout is a list of parts, each its own axes
 (`Layout::tiled_parts`, `Pad::Only`), and a region with a field block is two: the body's words
 by the lanes, and five limbs of eight words by the live slots at the block's index by the lanes.
 The body ends one past the last word below the block that a word row, the record, an effect or a
@@ -405,7 +405,7 @@ layout takes the coarsest of three cuts (two digits, three, exact) whose committ
 larger than the exact extents would make it (`build_plain_layout`, `CUT_DIGITS`); both sides
 derive it from the book and the counts.
 
-**Measured** (hbox, `opcount` builds of `1eaacfb8` and of it with this change, one run each,
+**Measured** (hbox, `opcount` builds of `a4c0ebf6` and of it with this change, one run each,
 deterministic; the verifier of the program's own proof):
 
 | shape | committed table, data bits | proof B | products | permutations | claim batch | opening |
@@ -478,7 +478,7 @@ and of each public table at its link's point: 15 + 10 + the tables' claims at `v
 is what "carried claims" carries, to a decider who holds the description (section 4.1 (c)). The
 digest itself it absorbs and never opens.
 
-**Measured**, `vp_c22` (hbox, `opcount` build of origin/main `3a65aa35` plus this change, one
+**Measured**, `vp_c22` (hbox, `opcount` build of origin/main `57d227f1` plus this change, one
 run, deterministic): permutations 44,856 to 15,991 (predicted about 17k); products 855,038 to
 855,038; proof 710,299 to 708,199 B (the challenges moved, the protocol's messages did not). By
 phase: the opening 4,801, arena link 2,291, permutations in place 1,890, calls with carried
@@ -734,23 +734,23 @@ not fetch one paper (Mikros). Prover times here are from an `opcount` build and 
 
 ## 8. Files
 
-`dsig-v2/notes/structure/`: `measure.patch` (the trace and prints, against `5e46f9a0`),
+`dsig-v2/notes/structure/`: `measure.patch` (the trace and prints, against `3efe45e2`),
 `parse_vslab.py` (section 1.2's table from the log), `measure-1-vp.txt`, `gather_bench.rs` (an
 example for `dsig-slab`, run with `--features dsig-field/opcount`), `gather-1.txt`.
 
 ## 9. What remains, for the next agent (rewritten 2026-12-12 by `lane-structure-2`)
 
-**State.** Committed: this note; ports as rows in the pointer link (`ab68837c`, section 4.1,
+**State.** Committed: this note; ports as rows in the pointer link (`4eac8a8f`, section 4.1,
 `pointer-link.md` 10); the book bound by its digest and no description absorbed by a coprocessor
 (section 4.6); rows packed by live ranges (section 4.5, `tiling.md` 7.8). The keyed static read is in (item 3 below). Not
 started: the single-chain check, the arena at a public position, ports as rows for the other
 links, carried claims. The wire switch is
-`lane-switch`'s (`dsig-v2/notes/wire.md`, section 9 there); the hosted circuits are `9b1cef5c`.
+`lane-switch`'s (`dsig-v2/notes/wire.md`, section 9 there); the hosted circuits are `9dad3bc6`.
 
-**A red default target.** `panzk/lean`'s default target fails on `origin/main` `7e78d4bc` in
+**A red default target.** `panzk/lean`'s default target fails on `origin/main` `e5c6ba0a` in
 `PanZk.Bushel.SurfaceSyntax` (lines 1037 to 1051, "failed to synthesize") and its test
 [M, bb2 shared tree synced from `origin/main`]; its imports are Bushel's and the last change
-under `PanZk/Bushel` is the checkpoint `14f11284`. The `SemVm*` modules build (210 jobs).
+under `PanZk/Bushel` is the checkpoint `20250984`. The `SemVm*` modules build (210 jobs).
 
 **How to measure** (hbox, `/home/hbox/lanes/dww-lane-structure`, its own source copy and target;
 scripts there). `s2-count.sh <tag>` copies the files under `s2-after/` over `src/`, builds the
@@ -815,7 +815,7 @@ come out byte-identical to the committed ones; copy `vp_t13.sembook`, `vp_t13.qp
      *reader* instead of the source: the called source chain stays at rows `0..n`, a second
      valid chain sits at rows `n..2n`, and the start's call (a lookup, which pins no row) lands
      on a reader chain at rows `n..2n`, whose `.shift 1` reads see the second chain. Its
-     regression, verbatim, on `origin/main` `7e78d4bc`: `prove_verify` returns `Ok` (the test
+     regression, verbatim, on `origin/main` `e5c6ba0a`: `prove_verify` returns `Ok` (the test
      fails at its `expect_err`); the same after the keyed read, as it must, since the keyed read
      pins row `0` of the source and nothing pins the reader's row. It is committed as
      `a_reader_at_another_row_reads_a_second_chain`, which asserts the forgery verifies and
@@ -868,7 +868,7 @@ come out byte-identical to the committed ones; copy `vp_t13.sembook`, `vp_t13.qp
    * The hosted ChaCha block's docstring (same report, finding 3: it says `counter >= 1` and the
      relation is total) is untouched.
 4. **Ports as rows** for the adjacent and static links and the permutations in place: 1,565 and
-   1,890 permutations and 45,419 and 114,889 products at `vp_c22` [M, `1eaacfb8`]. Not started.
+   1,890 permutations and 45,419 and 114,889 products at `vp_c22` [M, `a4c0ebf6`]. Not started.
    The pointer link's change (`pointer-link.md` 10) is the template: a row is one port of one
    lane, the row sum-check runs over port and lane variables, and the host's claims become
    gathers (`Weight::Gather`), which the link's claim batch already takes.

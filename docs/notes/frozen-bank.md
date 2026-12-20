@@ -22,7 +22,7 @@ established feasibility. The subsequent runs use released 4.5.0
 `889c59a6`, with Alpenglow active at genesis. Release archive SHA-256 is
 `cac2dbc6ac279d0742baa5750d6ce09fded5fbac18409afce862ff97b56ceb5f`.
 
-Run7 rebuilt the SBF from workshop `6e4009ba0` with platform tools v1.53,
+Run7 rebuilt the SBF from workshop `3b2765ca2` with platform tools v1.53,
 SBPFv3, row-verifier and two jobs. ELF SHA-256 is
 `e0f8bb2d89821817af666383010c83ead568d98c122da30b55f142760d374f5d`.
 Its complete account replay agrees with both the live freeze log and the

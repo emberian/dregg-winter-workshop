@@ -1,7 +1,7 @@
 # What hiding should be
 
 2026-12-12, lane `lane-hiding-design`. Tags: **[M]** measured (machine and run stated), **[C]** counted
-from code at `66e94778` plus this lane's files, **[E]** estimated (derivation stated).
+from code at `7a0b59b0` plus this lane's files, **[E]** estimated (derivation stated).
 
 ## 0. Answer
 
@@ -186,7 +186,7 @@ Everyday80, `sem_vm_bus_profile tree zk 10 13`, median of 3 runs, 1-minute load 
 start of each run (the box was not idle between this job's own runs; the three runs agree to
 0.6%) [M]:
 
-| `tree 13` | before (`87dfc0f9`) | word rows on the layer | transparent (`Classical128`) |
+| `tree 13` | before (`461f2f01`) | word rows on the layer | transparent (`Classical128`) |
 |---|---|---|---|
 | prove | 3,274 ms | 1,599 ms | 415 ms |
 | verify | 121 ms | 64 ms | 2.2 ms |
@@ -454,7 +454,7 @@ ember, not something to change in rows transparent proofs use.
 ### 5.4 What it would cost
 
 Proof bytes of the openings alone on equal tables, one evaluation claim (and two mask queries
-for Ligero), from `examples/zk_opening_profile.rs` at `3a65aa35` (sizes do not depend on the
+for Ligero), from `examples/zk_opening_profile.rs` at `57d227f1` (sizes do not depend on the
 machine; run on the Mac in the dev profile) [M]:
 
 | table | transparent `Classical128` | transparent `Qrom128` | ZK-Ligero `Everyday80` |
@@ -463,7 +463,7 @@ machine; run on the Mac in the dev profile) [M]:
 | 2^26 bits, 950 mask slots | 214,188 B | not run | 593,133 B |
 | 2^20 / 2^21 bits | 82,386 / 123,208 B | not run | 104,213 B at 2^19, 78,293 B at 2^17 |
 
-ZK-Ligero's numbers are after `11a574b0` (it now commits only the rows that hold payload), so
+ZK-Ligero's numbers are after `ffac9a48` (it now commits only the rows that hold payload), so
 they are below section 3a's 1,116,726 B for the same table. Coset ZK-BaseFold was not run on
 these tables, and no times were taken with this example: hbox stayed above the load limit.
 
@@ -492,8 +492,8 @@ openings, Ligero as the default, and do not move coset ZK-BaseFold to the affine
 
 ### 5.5 Built: the two parameters, the layout and the prover's check (lane `lane-hiding-opening`)
 
-Commits `5d46ee07` (the parameters, the layout, the check), `5b7f3452` (the check by the stage's
-transpose, the real-size run), `b3e57323`, `01546420`, `c3402f88` (Lean).
+Commits `15b82cba` (the parameters, the layout, the check), `0b64a3b3` (the check by the stage's
+transpose, the real-size run), `42225023`, `01546420`, `5a752377` (Lean).
 
 **In the one opening** (`dsig-binfield/src/pcs.rs`). `BinPcsParams::domain_offset` (`on_coset`,
 `subspaces`): `Subspaces::on_coset` adds each step's image of the offset to `twiddle`, `point` and
@@ -525,7 +525,7 @@ types; it is not a user of this one.
 
 *Controls* [M]: the eight transparent digests of `sem_vm_bus_profile` (`tree 10 13`,
 `merkle 512 4096`, `Classical128` and `Qrom128`; hbox, `--release`, `-C target-cpu=native`) are
-identical between `bd559506` and that revision plus the change;
+identical between `3a3a59ce` and that revision plus the change;
 `pcs::verify_kat::binpcs_verify_kat_file_is_current` passes without rewriting its file (the 51
 verdicts of the Lean model); the fast gate passes. The second piece of work (the cheap check,
 below) does not touch `pcs.rs`; its control is the opening profile's digests, identical between
@@ -648,7 +648,7 @@ Fiat-Shamir.
 
 **In Lean** (core Lean, standard axioms, the default target built whole on bb2, 935 jobs,
 spec-locked; an instance and a tooth for each statement).
-`Dsig/Crypto/OpeningMask.lean` (`b3e57323`, `01546420`): the three steps as named hypotheses
+`Dsig/Crypto/OpeningMask.lean` (`42225023`, `01546420`): the three steps as named hypotheses
 on additive maps `Fib`, `S`, `LR` (`PadsReachFibers`, `RowsReachStage`, `KernelReachesEarly`,
 the last with the premise `Fib x = 0`, `S x = 0` that the relation above forces), their
 composition `masked_of_three`, the translation of the uniform words with its inverse
@@ -662,7 +662,7 @@ six-word model for every opened point and data weight (`six_affine_rowsReach`); 
 weights on the uniform rows the reach fails and so does the conclusion
 (`six_plain_not_rowsReach`, `six_plain_not_reaches`), which is
 `five_uniform_rows_are_one_element_short_under_the_affine_fold` in miniature.
-`Dsig/Crypto/OpeningPads.lean` (`c3402f88`): step 1 for `2^s` opened points. `mlRead` is the
+`Dsig/Crypto/OpeningPads.lean` (`5a752377`): step 1 for `2^s` opened points. `mlRead` is the
 multilinear read of a pad block (tied to `FiberPads` by `mlRead_one_char_two` and
 `padFactor_eq_padWeight`); `mlRead_reaches_novel` is the change of basis to
 `PadsInterpolation`'s novel basis; `pad_block_interpolates` takes `2^s` pad words to any
@@ -786,7 +786,7 @@ Tests of the word rows on the layer: `dsig-slab` `word_ops::tests::`
 
 ## 7a. An outside review (2026-12-12), unverified here
 
-A different model, working from a clone at `16e43650`, reviewed the layer and the single opening.
+A different model, working from a clone at `a774fe46`, reviewed the layer and the single opening.
 Its reports are `docs/review/2026-12-12-astra/report-t3a-hidden-layer.md` and
 `report-t3b-uniform-opening.md`. They are claims, source-reviewed and not run: whoever takes
 section 8 item 5 reads both first and reproduces each point before building on or against it.
@@ -809,10 +809,10 @@ What they say, in their own ranking:
 ## 8. What remains, for the next agent
 
 Written for someone who has not read the conversations behind this note. Paths are from the
-repository root; line numbers are at `3a65aa35` and will drift, so each item names the symbol
+repository root; line numbers are at `57d227f1` and will drift, so each item names the symbol
 too. Read sections 0, 3, 3a and 5 first. The numbers to measure against are section 3a's
 (hbox, 8 threads, `Everyday80`, `sem_vm_bus_profile tree zk 13` and `merkle zk 512`), and the
-binaries for "before" (`profile.base-87dfc0f9`) and "word rows on the layer"
+binaries for "before" (`profile.base-461f2f01`) and "word rows on the layer"
 (`profile.layer-words`) may still be in `/home/hbox/lanes/dww-lane-hiding-design/bin`.
 
 **How a coprocessor goes onto the layer** (do this the same way each time). Implement
@@ -837,7 +837,7 @@ transparent transcript must not change: the control is the gate's transparent su
    nothing. `WiringZk` has many other callers (below); only `sem_vm`'s moves.
 2. **The pointer link.** Twin: `PointerLinkZkCo` (`dsig-slab/src/pointer_link_zk.rs:147`).
    Callers: `sem_vm.rs` only (`exec_zk_link` at `2770`, the arena and hash links at `2782`,
-   blinding sizes at `2814`). The transparent link became "ports as rows" in `ab68837c`
+   blinding sizes at `2814`). The transparent link became "ports as rows" in `4eac8a8f`
    (`pointer_link.rs`, `notes/pointer-link.md`), so the padded values per link no longer grow
    with the ports. Measure against: call link 416 ms and arena link 309 ms hiding, 44 ms and
    23 ms transparent, `tree 13`; three links of about 100 ms each at `merkle 512`. Keep

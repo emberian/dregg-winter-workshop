@@ -6,7 +6,7 @@ system's own security claim and where it comes from. The model does not price th
 the rows a cost table compares against.
 
 `arxfloor`, 2026-12-17: persvati, one isolated Zen 5 core (bench-mode cpu 2, 4.0 GHz, box load
-48 to 70), Plonky3 at `0d80373` (the tree's pin), witness and trace included; ours at `4498b7173`
+48 to 70), Plonky3 at `0d80373` (the tree's pin), witness and trace included; ours at `efa45dc3a`
 on the Classical128 plan rows (rate 1/8). Logs: persvati
 `/home/ember/mdpool/dww-arxfloor/run/{F1,P2,S-floor.q-*}.log`.
 -/

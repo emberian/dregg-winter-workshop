@@ -1,6 +1,6 @@
 {
   "what": "weight registry records of the real Ternary Bonsai 2.5 27B layer-0 weights: minimum rank of any 128 x 128 block modulo the five Q5 plane primes",
-  "command": "bonsai27b_dark_pouw_e2e --registry-only (lq = 12), built at 45c5563 plus the --registry-only flag of 0958d66",
+  "command": "bonsai27b_dark_pouw_e2e --registry-only (lq = 12), built at dee8263 plus the --registry-only flag of aace54f",
   "machine": "shared 12-core Apple M2 Max development Mac (timings are indicative only)",
   "r": 128,
   "rank_slack": 1,

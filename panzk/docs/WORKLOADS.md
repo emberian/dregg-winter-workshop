@@ -184,7 +184,7 @@ The same Merkle-climb book at four depths, default schedule:
 | 160 | 102,171 | 897 | 233,808 B | 2²⁴ bits, rate 1/32, two stages |
 | 1,280 | 800,795 | 1,016 | 423,504 B | 2²⁷ bits, plan table |
 
-(hbox, December 17, 4c1a8f884; under the plan table the 160-level climb was
+(hbox, December 17, b63e1c253; under the plan table the 160-level climb was
 284,496 B.)
 
 Twenty times the work adds 28 KB, and of that 24 KB is the step to the next
@@ -201,7 +201,7 @@ the next lane by an adjacent call, and the last call hashes the cells into the
 post-state root. Every call is one Lean fragment (`tabLaneM`) proved once. The
 operations are read from the arena and are not public; the totals (accepted
 calls, asset, sum of deltas) are. `what_a_turn_costs_in_a_batch` in the cost
-test, hbox, `DSIG_THREADS=4`, December 17 (4c1a8f884). The bytes are exact; the
+test, hbox, `DSIG_THREADS=4`, December 17 (b63e1c253). The bytes are exact; the
 box ran at load average 50 to 90 and the times are not quiet:
 
 | Calls | Data words | Mask slots | Opening | Default | Per call | Everyday80 per call | Compact per call | Prove, whole batch |
@@ -487,7 +487,7 @@ premise buffers and reuse sub-DAG costs when no exact redirects occurred.
 | ZkLeanBench.u64_roundtrip | 25,085 | 10,856 | 849.762 ms | 43.131 ms |
 
 These are medians for `ProofCompiler::compile` alone on December 15, 2026.
-A local comparison compiled the old (workshop `4c43af53`) and new compiler
+A local comparison compiled the old (workshop `c6f1e001`) and new compiler
 sections together at opt-level 3 against the same library, alternating order
 over nine pairs. The resulting witness debug representations agreed. Both
 executions reproduced each export's goal hash. The timings exclude parsing,

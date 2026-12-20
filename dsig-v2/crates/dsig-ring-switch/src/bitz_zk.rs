@@ -257,7 +257,7 @@
 //!
 //! **The composed zero-knowledge bridge, measured** (`bitz_bridge::zk::commit_and_open_zk`, one
 //! shared hiding opening). `examples/bench_bitz_zk_components` and `examples/bench_bitz_vs_whir_seam`
-//! at commit cef91b8, on a 16-thread build box with `-C target-cpu=native`; prove is one run, verify
+//! at commit 81612d4, on a 16-thread build box with `-C target-cpu=native`; prove is one run, verify
 //! the median of five. Committed codewords are two `zk_pcs` codewords of `2^(vars + 1 + 2)` symbols.
 //! The WHIR proof at 13 is 502 KiB here and 506 KiB in the earlier table, which has no recorded
 //! commit; the comparisons below use this table only.

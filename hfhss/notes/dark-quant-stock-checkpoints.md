@@ -25,7 +25,7 @@ four fixed prompts (32 tokens; a fragile metric, one near-tie flips it).
 
 ### Qwen3.5-0.8B-Base (186 decoder linears, 96 activation conversions)
 
-epyc_milan, commit f387f27, 32 x 512 WikiText-2 test tokens (16,352 predicted), calibration 16 x 512 train tokens.
+epyc_milan, commit 6027256, 32 x 512 WikiText-2 test tokens (16,352 predicted), calibration 16 x 512 train tokens.
 `validation/results/dark_quant_qwen35_08b.json`.
 
 | config | ppl | top-1 agreement | greedy prefix (of 32) | a8 clamped / elements |
@@ -60,7 +60,7 @@ What this shows, and what it does not:
 ### Mistral-7B-v0.1 (224 decoder linears, 128 activation conversions)
 
 Not finished: the first run was killed by the box's OOM killer at a 44 GB peak (f32 weights on a shared box); the
-rerun at 78deb48 (bf16 storage, f32 compute) is still running on epyc_milan under a load average of 100-300. Its plane
+rerun at 05a2813 (bf16 storage, f32 compute) is still running on epyc_milan under a load average of 100-300. Its plane
 measurements are in section 2.
 
 ## 2. Wider weights through `lpn_mask`: stacked digit planes
@@ -113,7 +113,7 @@ public weight.
 The cost of `lpn_mask` depends on the shape and the number of stacked columns, not on the entries, so this is the
 ternary baseline against what a stock checkpoint of the same shape would cost.
 
-i9_12900 (i9-12900, 16 threads), commit 877bbb4, load average 80 before the run, so not a quiet box: two encodings with
+i9_12900 (i9-12900, 16 threads), commit 32712a8, load average 80 before the run, so not a quiet box: two encodings with
 the same kernel differ by up to 25% there. Medians of 3 after a warm-up, `T` input rows, milliseconds;
 `validation/results/dark_quant_stock_lpn_i9_12900_loaded.json`.
 
@@ -128,7 +128,7 @@ the same kernel differ by up to 25% there. Medians of 3 after a warm-up, `T` inp
 
 The rotation figures in that file were taken with each custodian's rows on one thread (3.4 ms for `gate|up` and
 12.3 ms for `down` at `T = 16`, three custodians summed), against GEMMs on 16 threads. The bench now rotates each
-custodian's rows in parallel (898e78a); a rerun on a quiet box is queued.
+custodian's rows in parallel (50a2240); a rerun on a quiet box is queued.
 
 * Rotated `int8` costs what ternary costs: the same `i8` GEMM, hint and corrections, one plane.
 * 16-bit as two digit planes roughly doubles the miner's GEMM, the hint `L^T W` and the corrections; the upload

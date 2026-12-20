@@ -13,12 +13,12 @@ fitted fixed and marginal costs to the one- and two-token leases, and
 checked all three predictions against the four-token trace. The recorded
 five-token private run took 76.4 s with encrypted Vulkan execution and
 fixture funding. Its propagation RTT and bandwidth were not measured.
-These are sensitivity calculations for the native buyer at bfd2becc5,
+These are sensitivity calculations for the native buyer at 9ae6438d5,
 without any measured speedup or claim about that run's bottleneck.
 
 | Five paid tokens, two leases | Serial exchanges | Transport floor at 20 ms RTT and 100 Mbps each way |
 |---|---:|---:|
-| Serial at bfd2becc5 | 701 | 16.721 s |
+| Serial at 9ae6438d5 | 701 | 16.721 s |
 | Window 16 | 521 | 13.121 s |
 | Window 96 | 511 | 12.921 s |
 

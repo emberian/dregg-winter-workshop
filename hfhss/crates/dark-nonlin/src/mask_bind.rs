@@ -236,7 +236,7 @@ pub(crate) fn bind_prepare(
     let l = spec.payload_len;
     let mut flags = BindFlags::default();
     if faults.legacy_dealer_w {
-        // f26863a: `W_m` supplied by the key dealer, here as its own input matching the key it generated.
+        // 3a3d9a5: `W_m` supplied by the key dealer, here as its own input matching the key it generated.
         let w0 = fp61_pow(fp61_root_of_unity(spec.k_bits), key_alpha as u64);
         let mut w = Vec::with_capacity(l);
         let mut v = w0;
@@ -354,7 +354,7 @@ pub(crate) fn bind_finish_scalar_output(
     }
     let (c_p, a_p, b_p) = (gate % 3, (gate + 1) % 3, (gate + 2) % 3); // the key dealer's slot `c_p` stays 0
     if faults.legacy_output_shares {
-        // 2272ab2: the value shares of `[y]` leave the MPC without their MACs, the key dealer's included.
+        // 3385b30: the value shares of `[y]` leave the MPC without their MACs, the key dealer's included.
         let mut y = acc.val;
         if let Some((g, d)) = faults.output_share_delta {
             if g == gate {

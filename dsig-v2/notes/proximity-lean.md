@@ -194,7 +194,7 @@ to every main-tree module that would import Mathlib, and the 7 GB applies to eve
 
 ## 6. What remains, for the next prover (corrected 2026-12-12 after reading ArkLib)
 
-**The hypothesis itself changed on 2026-12-12 (`2136aa1e`, `c9d97697`).** An outside prover's report
+**The hypothesis itself changed on 2026-12-12 (`50d659da`, `5ec899a3`).** An outside prover's report
 (`docs/review/2026-12-12-astra/report-proof-b-query-phase.md`) argued that
 `CWYZ26_AffineBaseFoldSound` was refutable as stated, because it ranged over finals of any length
 and the query phase reads a missing coefficient as zero. The kernel confirmed it

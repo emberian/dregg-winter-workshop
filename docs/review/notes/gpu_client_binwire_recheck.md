@@ -1,5 +1,5 @@
-# Recheck at HEAD c1f8da4d (commit 992f2ef7) - gpu client / binwire lane
-Paths under dreggference/crates/dreggference-node/src/. binwire.rs, admissibility.rs, inference.rs are unchanged by 992f2ef7 (git diff --stat empty).
+# Recheck at HEAD 11c051fc (commit 425c77f0) - gpu client / binwire lane
+Paths under dreggference/crates/dreggference-node/src/. binwire.rs, admissibility.rs, inference.rs are unchanged by 425c77f0 (git diff --stat empty).
 
 | # | finding | status | now at | fix correct? | test | new issues |
 |---|---|---|---|---|---|---|

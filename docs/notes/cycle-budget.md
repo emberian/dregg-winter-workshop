@@ -94,7 +94,7 @@ and costs a little over twice a Step.
 Keccak rows of each key, from `Cycle::hash_rows` (the Merkle-path rows are
 reserved for every key of a registration, whether it verifies a child or
 not). The tree rows are from the run of 2026-12-17 14:39 on the tree at
-`08e284d91` (payment trees, test `cycle_merge` and `cycle_shared`): a
+`9c8bad42d` (payment trees, test `cycle_merge` and `cycle_shared`): a
 fold's stream is its two answers and its quotient, a tree has four keys,
 and a child's statement and prior claims enter its transcript once. The
 chain rows were measured before both changes and should each have about
@@ -132,7 +132,7 @@ The fourth key of a tree (kind 3) verifies one opening of both its
 children's tables in circuit (`Cycle::join_shared`, `panzk-zkvm` test
 `cycle_shared`). Its transcript is 2,080 Keccak rows against the Join
 key's 2,278 and a Step's 1,125, on the same 10,614 rows reserved for paths
-(it uses 7,395 of them). These counts are after `08e284d91`: a child's
+(it uses 7,395 of them). These counts are after `9c8bad42d`: a child's
 statement and its four prior claims enter its transcript once, which took
 109 calls per child off every recursive key (a Step had 1,234, a Join
 2,496, the fourth key 2,298). Measured on hbox on 2026-12-17 14:43 in a
@@ -173,7 +173,7 @@ calls, a Join's 2,378 and the fourth key's 4,184:
 That tape is past the 4,096 calls that sixteen binary powers of the
 transcript coordinate index, so the fresh claims of this registration
 carry seventeen (`Cycle::transcript_powers`; the number is registration
-data, sized from the longest tape, `a221849c0`). The fourth key has 626
+data, sized from the longest tape, `a80663b16`). The fourth key has 626
 Keccak rows left for the join program's digest blocks and hashes over its
 three applications, a Step key 3,637.
 

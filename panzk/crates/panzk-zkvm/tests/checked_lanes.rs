@@ -31,7 +31,7 @@
 //! accounts and authority, their states solved from the rows.
 //!
 //! Measured 2026-12-17 on persvati (prover sources of dsig-slab, dsig-binfield and dsig-field as
-//! committed at c2bb885b4), best of three, SIMD form (one-region ragged form in brackets). One
+//! committed at 478448449), best of three, SIMD form (one-region ragged form in brackets). One
 //! thread, bench mode on CPU 1 at 4.0 GHz: 16 lanes 6.9 ms; 4,096 lanes 704 ms (668); 65,536
 //! lanes 10.0 s (9.16 s), 4.0 GB peak (3.2 GB), proof 396 KB (opening 377 KB), verification
 //! 9.9 ms. Slope 4,096 to 65,536: 151 us per lane (138): commitment 32, lane rows 46 (34), links
@@ -49,7 +49,7 @@
 //! `spl_token_transfer_checked_elim.keep` names, checked against the reduced circuit with ports
 //! `before ++ published ++ after ++ [1]`; it commits 2^13 bits (128 words, 90 used).
 //!
-//! Measured 2026-12-17 on persvati (working tree over 57b4860ad), one thread, bench mode on CPU 1
+//! Measured 2026-12-17 on persvati (working tree over 82eec6da8), one thread, bench mode on CPU 1
 //! at 4.0 GHz, best of three, step rows / reduced: 16 lanes 7.2 / 4.5 ms, 64.6 / 49.4 KB;
 //! 4,096 lanes 731 / 341 ms, 227 / 204 KB, verification 2.6 / 3.0 ms, 372 / 189 MiB peak;
 //! 65,536 lanes 10.09 / 5.32 s, 396 / 368 KB, verification 10.1 / 10.1 ms, 4.04 / 1.54 GB peak.
@@ -90,7 +90,7 @@
 //! atoms to the start, the last lane's written balances to the end.
 //! `spl_token_checked_path.lanes` names the balance atoms, their public words and the amount, and
 //! holds the atoms of the example input; lane `u` moves `1 + u % 8`. Measured (svmexec) on
-//! persvati, working tree over 4581fcd63, bench mode CPU 1 at 4.0 GHz, one thread, best of three,
+//! persvati, working tree over f755e2b7f, bench mode CPU 1 at 4.0 GHz, one thread, best of three,
 //! slope 4,096 to 65,536: path 45.0 us per lane (commitment 8.0, rows 17.4, links 3.5, opening
 //! 16.1), path-elim 39.4 (7.9, 11.0, 3.3, 17.2); in the same session the step rows 150.0 and the
 //! lane form 24.2. 65,536 lanes: path 2.92 s, 329,696 B, verification 31.4 ms, 1.09 GB peak;

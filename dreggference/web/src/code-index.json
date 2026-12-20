@@ -7,7 +7,7 @@
       "name": "WasmPool5Vault::prove_evm_direct",
       "scope": "The wallet checks the public prefix of its witness and wraps one direct proof.",
       "language": "Rust",
-      "revision": "3af7e5a710979e6c418aeb585b77c3aa99efa01f",
+      "revision": "d422d898df96fb976db6611c0897f2aba8bff244",
       "excerpt": "let proof = crate::p3_native::prove(&trace, &public, entropy)"
     },
     {
@@ -17,7 +17,7 @@
       "name": "sepoliaDelivery",
       "scope": "The Sepolia router accepts spendDelivered with one salted proof. Shared-book batching is disabled.",
       "language": "Lean",
-      "revision": "3af7e5a710979e6c418aeb585b77c3aa99efa01f",
+      "revision": "d422d898df96fb976db6611c0897f2aba8bff244",
       "excerpt": "def sepoliaDelivery (l : Links) := configuredFor l false true true 11155111"
     },
     {
@@ -27,7 +27,7 @@
       "name": "sepoliaDelivery_refines",
       "scope": "For matching compiled code and an empty initial stack, EVM execution agrees with the program on exit. This concerns compilation, not proof privacy.",
       "language": "Lean",
-      "revision": "3af7e5a710979e6c418aeb585b77c3aa99efa01f",
+      "revision": "d422d898df96fb976db6611c0897f2aba8bff244",
       "excerpt": "ExitObsEq (Jaune.Frame.run ⟨0,ctx,frame⟩) ((sepoliaDelivery l).eval ctx frame) :="
     }
   ],
@@ -39,7 +39,7 @@
       "name": "Pool5JoinSplitEvmWitness::build_with_layout",
       "scope": "The witness builder checks ownership and paths for real notes, then balances all three outputs plus the withdrawal.",
       "language": "Rust",
-      "revision": "3af7e5a710979e6c418aeb585b77c3aa99efa01f",
+      "revision": "d422d898df96fb976db6611c0897f2aba8bff244",
       "excerpt": "if in_sum != out_sum {"
     },
     {
@@ -49,7 +49,7 @@
       "name": "vFnCommitRoot",
       "scope": "Permissionless publication folds the four-way tree frontier into a known root.",
       "language": "Lean",
-      "revision": "3af7e5a710979e6c418aeb585b77c3aa99efa01f",
+      "revision": "d422d898df96fb976db6611c0897f2aba8bff244",
       "excerpt": "cur := eQuadNodeHash c0 c1 c2 c3;"
     },
     {
@@ -59,7 +59,7 @@
       "name": "paymentVault",
       "scope": "The vault gates private spending on the linked verifier and exposes deposit and commitRoot separately.",
       "language": "Lean",
-      "revision": "3af7e5a710979e6c418aeb585b77c3aa99efa01f",
+      "revision": "d422d898df96fb976db6611c0897f2aba8bff244",
       "excerpt": "check 196 0, vaultSpendPrivate])"
     }
   ],
@@ -71,7 +71,7 @@
       "name": "Pool5JoinSplitEvmPublic::fields",
       "scope": "Each of the eleven ABI fields supplies four little-endian 64-bit circuit words.",
       "language": "Rust",
-      "revision": "3af7e5a710979e6c418aeb585b77c3aa99efa01f",
+      "revision": "d422d898df96fb976db6611c0897f2aba8bff244",
       "excerpt": "u64::from_le_bytes(f[k][8 * i..8 * i + 8].try_into().unwrap())"
     },
     {
@@ -81,7 +81,7 @@
       "name": "delivered",
       "scope": "The router checks the memo hash, two fresh nullifiers and a proof before applying the spend and emitting Delivery.",
       "language": "Lean",
-      "revision": "3af7e5a710979e6c418aeb585b77c3aa99efa01f",
+      "revision": "d422d898df96fb976db6611c0897f2aba8bff244",
       "excerpt": "need (eEq (eKeccakMem (c data) (c 6386)) (cd 452)),"
     },
     {
@@ -91,7 +91,7 @@
       "name": "Pool5JoinSplitEvmPublic::vault_spend_digest",
       "scope": "Keccak binds scope and spend fields, packing withdrawal and recipient without ABI padding.",
       "language": "Rust",
-      "revision": "3af7e5a710979e6c418aeb585b77c3aa99efa01f",
+      "revision": "d422d898df96fb976db6611c0897f2aba8bff244",
       "excerpt": "put(&self.pub_out.to_be_bytes());"
     },
     {
@@ -101,7 +101,7 @@
       "name": "cashOut",
       "scope": "A full exit proves three canonical empty notes. The vault call and event replace those commitments with zero slots.",
       "language": "Lean",
-      "revision": "3af7e5a710979e6c418aeb585b77c3aa99efa01f",
+      "revision": "d422d898df96fb976db6611c0897f2aba8bff244",
       "excerpt": "calldataCopy (c (data+64)) (c 132) (c 352), omitEmpty (data+64+128),"
     }
   ],
@@ -113,7 +113,7 @@
       "name": "prove",
       "scope": "Commit two shares, bind the program and statement to the root, then reduce gate and wiring claims to one evaluation.",
       "language": "Rust",
-      "revision": "3af7e5a710979e6c418aeb585b77c3aa99efa01f",
+      "revision": "d422d898df96fb976db6611c0897f2aba8bff244",
       "excerpt": "let init = [program().as_slice(), statement.as_slice(), root.as_slice()].concat();"
     },
     {
@@ -123,7 +123,7 @@
       "name": "reduce",
       "scope": "The AIR returns the root, point and value. A separate opening check binds them to the salted packet and public fields.",
       "language": "Lean",
-      "revision": "3af7e5a710979e6c418aeb585b77c3aa99efa01f",
+      "revision": "d422d898df96fb976db6611c0897f2aba8bff244",
       "excerpt": "need (eStaticCall eGas (c l.air) (c data) (c (if batch then 3384 else 3192)) (c data) (c 608)),"
     },
     {
@@ -133,7 +133,7 @@
       "name": "prove",
       "scope": "The opening carries folded ring advice, query rows, salts and shared authentication hashes. The local disclosure screen alone cannot establish hiding.",
       "language": "Rust",
-      "revision": "3af7e5a710979e6c418aeb585b77c3aa99efa01f",
+      "revision": "d422d898df96fb976db6611c0897f2aba8bff244",
       "excerpt": "proof.extend_from_slice(&tree.salts);"
     },
     {
@@ -143,7 +143,7 @@
       "name": "transcribe",
       "scope": "Log inverse rate 8 selects 27, 22 and 17 rows in the three trees.",
       "language": "Rust",
-      "revision": "3af7e5a710979e6c418aeb585b77c3aa99efa01f",
+      "revision": "d422d898df96fb976db6611c0897f2aba8bff244",
       "excerpt": "[27, 22, 17]"
     }
   ],
@@ -155,7 +155,7 @@
       "name": "Pool5JoinSplitWitness::build_statement_and_trace_in",
       "scope": "Checks distinct nullifiers and balances both outputs, public withdrawal and relay fee.",
       "language": "Rust",
-      "revision": "32ead062975f7ece77ce157cdcde02e13baecf9f",
+      "revision": "5afda45773704adb101087a7f69e37be831fe68e",
       "excerpt": "if in_sum != total_out {"
     },
     {
@@ -165,7 +165,7 @@
       "name": "pool5JoinSplitCircuit_sat_implies_valid",
       "scope": "A satisfying flat circuit witness yields a valid JoinSplit under the stated size bounds.",
       "language": "Lean",
-      "revision": "32ead062975f7ece77ce157cdcde02e13baecf9f",
+      "revision": "5afda45773704adb101087a7f69e37be831fe68e",
       "excerpt": "Nonempty (ValidPool5JoinSplit d poolRoot poolScope nf0 nf1 cmOut0 cmOut1 pubAsset"
     },
     {
@@ -175,7 +175,7 @@
       "name": "Pool5JoinSplitPublic::public_words",
       "scope": "Orders the 42 public words and computes the single-transfer statement root.",
       "language": "Rust",
-      "revision": "32ead062975f7ece77ce157cdcde02e13baecf9f",
+      "revision": "5afda45773704adb101087a7f69e37be831fe68e",
       "excerpt": "push32(&mut out, &mut cur, &self.relayer_recipient_binding);"
     }
   ],
@@ -187,7 +187,7 @@
       "name": "check_pool5_conservation",
       "scope": "Balances the two inputs against three notes and the public amount in the funding spend.",
       "language": "Rust",
-      "revision": "32ead062975f7ece77ce157cdcde02e13baecf9f",
+      "revision": "5afda45773704adb101087a7f69e37be831fe68e",
       "excerpt": "let total_out = out012.checked_add(pub_out).ok_or(Pool5Error::Overflow)?;"
     },
     {
@@ -197,7 +197,7 @@
       "name": "pool5SpendCircuit_sat_implies_valid",
       "scope": "The spend circuit conserves value and requires two different nullifiers.",
       "language": "Lean",
-      "revision": "32ead062975f7ece77ce157cdcde02e13baecf9f",
+      "revision": "5afda45773704adb101087a7f69e37be831fe68e",
       "excerpt": "eff0.toNat + eff1.toNat = o0.toNat + o1.toNat + o2.toNat + pubOut.toNat ∧"
     },
     {
@@ -207,7 +207,7 @@
       "name": "Pool5SpendPublic::public_words",
       "scope": "Places the two nullifiers at words 8 and 12 and the three commitments at 16, 20 and 24.",
       "language": "Rust",
-      "revision": "32ead062975f7ece77ce157cdcde02e13baecf9f",
+      "revision": "5afda45773704adb101087a7f69e37be831fe68e",
       "excerpt": "put32(20, &self.cm_out[1]);"
     }
   ],
@@ -219,7 +219,7 @@
       "name": "CoReceiptFillWitness::build_statement_and_trace",
       "scope": "Rejects delivery below the order minimum before committing the proceeds.",
       "language": "Rust",
-      "revision": "32ead062975f7ece77ce157cdcde02e13baecf9f",
+      "revision": "5afda45773704adb101087a7f69e37be831fe68e",
       "excerpt": "if self.buy_delivered < self.min_buy_required {"
     },
     {
@@ -229,7 +229,7 @@
       "name": "tooth_fill_underpay_buy_unsat",
       "scope": "No witness satisfies the fill circuit when the delivered amount falls below the stated minimum.",
       "language": "Lean",
-      "revision": "32ead062975f7ece77ce157cdcde02e13baecf9f",
+      "revision": "5afda45773704adb101087a7f69e37be831fe68e",
       "excerpt": "(hshort : buyDelivered.toNat < minBuyReq.toNat)"
     },
     {
@@ -239,7 +239,7 @@
       "name": "CoReceiptFillPublic::public_words",
       "scope": "Encodes the minimum, delivered amount and proceeds commitment in the 50-word statement.",
       "language": "Rust",
-      "revision": "32ead062975f7ece77ce157cdcde02e13baecf9f",
+      "revision": "5afda45773704adb101087a7f69e37be831fe68e",
       "excerpt": "out[cur] = self.buy_delivered;"
     }
   ],
@@ -251,7 +251,7 @@
       "name": "Pool5PayWordSettleWitness::build_statement_and_trace",
       "scope": "Selects the authorized owner and computes the payment and unused deposit from the tick count.",
       "language": "Rust",
-      "revision": "32ead062975f7ece77ce157cdcde02e13baecf9f",
+      "revision": "5afda45773704adb101087a7f69e37be831fe68e",
       "excerpt": "let is_refund = self.k == 0;"
     },
     {
@@ -261,7 +261,7 @@
       "name": "pool5PayWordSettleCircuit_host_sound",
       "scope": "Circuit satisfaction plus the modeled host check implies valid settlement and gates refunds by expiry.",
       "language": "Lean",
-      "revision": "32ead062975f7ece77ce157cdcde02e13baecf9f",
+      "revision": "5afda45773704adb101087a7f69e37be831fe68e",
       "excerpt": "(settleMode = 1#64 → expirySlot.toNat ≤ currentSlot.toNat) := by"
     },
     {
@@ -271,7 +271,7 @@
       "name": "ShieldedPayWordVerifier::verify_wire_tick",
       "scope": "Checks the voucher domain, increasing tick number and hash chain.",
       "language": "Rust",
-      "revision": "32ead062975f7ece77ce157cdcde02e13baecf9f",
+      "revision": "5afda45773704adb101087a7f69e37be831fe68e",
       "excerpt": "let reached = payword_chain_ts12(&self.chan_domain, &frame.preimage, delta);"
     },
     {
@@ -281,7 +281,7 @@
       "name": "Pool5PayWordSettlePublic::public_words",
       "scope": "Encodes proceeds and refund commitments in the 26 public words. The tick count stays private.",
       "language": "Rust",
-      "revision": "32ead062975f7ece77ce157cdcde02e13baecf9f",
+      "revision": "5afda45773704adb101087a7f69e37be831fe68e",
       "excerpt": "push32(&mut out, &mut cur, &self.payer_refund_cm);"
     }
   ],
@@ -293,7 +293,7 @@
       "name": "verify",
       "scope": "Browser verifier checks the Solana key digest and replays a single Everyday80 proof.",
       "language": "Rust",
-      "revision": "32ead062975f7ece77ce157cdcde02e13baecf9f",
+      "revision": "5afda45773704adb101087a7f69e37be831fe68e",
       "excerpt": "match verify_solana_slab_host(vk, &slab) {"
     },
     {
@@ -303,7 +303,7 @@
       "name": "verify_solana_slab_host",
       "scope": "Runs the staged SLAB verifier to completion on the host.",
       "language": "Rust",
-      "revision": "32ead062975f7ece77ce157cdcde02e13baecf9f",
+      "revision": "5afda45773704adb101087a7f69e37be831fe68e",
       "excerpt": "if verify_crank_step(&HostKeccak256, &vk, &mut stage, 0)? {"
     },
     {
@@ -313,7 +313,7 @@
       "name": "fOuter",
       "scope": "Related EVM verifier program binds the SLAB transcript. Its accepted keys and tiers differ from Solana.",
       "language": "Lean",
-      "revision": "32ead062975f7ece77ce157cdcde02e13baecf9f",
+      "revision": "5afda45773704adb101087a7f69e37be831fe68e",
       "excerpt": "sw rTRS (pushNat (trInitState \"solana-keccak-slab\")), sw rTRC (pushNat 0),"
     }
   ],
@@ -325,7 +325,7 @@
       "name": "sbf_vk_digest",
       "scope": "Small verification keys hash directly. Larger keys bind the length and two leaf hashes.",
       "language": "Rust",
-      "revision": "32ead062975f7ece77ce157cdcde02e13baecf9f",
+      "revision": "5afda45773704adb101087a7f69e37be831fe68e",
       "excerpt": "if payload.len() <= SBF_VK_SINGLE_HASH_LIMIT {"
     },
     {
@@ -335,7 +335,7 @@
       "name": "validate_proof_prefix",
       "scope": "Checks the SLAB header dimensions against the parsed key.",
       "language": "Rust",
-      "revision": "32ead062975f7ece77ce157cdcde02e13baecf9f",
+      "revision": "5afda45773704adb101087a7f69e37be831fe68e",
       "excerpt": "if wv_s != vk.wprg.word_vars_for_tier(expected_tier) || rv_s != vk.row_vars() {"
     }
   ],
@@ -347,7 +347,7 @@
       "name": "check_receipt_min_tier",
       "scope": "Checks the PQVERF02 receipt against an expected key, statement root, batch size and minimum tier.",
       "language": "Rust",
-      "revision": "32ead062975f7ece77ce157cdcde02e13baecf9f",
+      "revision": "5afda45773704adb101087a7f69e37be831fe68e",
       "excerpt": "|| &receipt[RECEIPT_STATEMENTS_ROOT..RECEIPT_BATCH_COUNT] != expected_statements_root"
     },
     {
@@ -357,7 +357,7 @@
       "name": "OP_FINALIZE_EPHEMERAL_CLOSE",
       "scope": "Reads a verified stage, emits the receipt and returns the stage rent.",
       "language": "Rust",
-      "revision": "32ead062975f7ece77ce157cdcde02e13baecf9f",
+      "revision": "5afda45773704adb101087a7f69e37be831fe68e",
       "excerpt": "emit_verified_receipt(&vk_digest, &statements_root, batch_count, tier, proof_len);"
     },
     {
@@ -367,7 +367,7 @@
       "name": "zkReceipt_encoded_length",
       "scope": "The shared PQVERF02 field encoding occupies 80 bytes. This theorem concerns the codec only.",
       "language": "Lean",
-      "revision": "32ead062975f7ece77ce157cdcde02e13baecf9f",
+      "revision": "5afda45773704adb101087a7f69e37be831fe68e",
       "excerpt": "theorem zkReceipt_encoded_length (r : ZkReceipt) : (encodeZkReceipt r).length = 80 := by"
     }
   ],
@@ -379,7 +379,7 @@
       "name": "OP_FREEZE_STAGE",
       "scope": "Binds the written proof to the frozen verification key.",
       "language": "Rust",
-      "revision": "32ead062975f7ece77ce157cdcde02e13baecf9f",
+      "revision": "5afda45773704adb101087a7f69e37be831fe68e",
       "excerpt": "|| &s[STAGE_VK_DIGEST..STAGE_STATEMENTS_ROOT] != &v[VK_DIGEST..VK_PHASE]"
     },
     {
@@ -389,7 +389,7 @@
       "name": "OP_VERIFY_CRANK",
       "scope": "Advances verification within the instruction’s step budget.",
       "language": "Rust",
-      "revision": "32ead062975f7ece77ce157cdcde02e13baecf9f",
+      "revision": "5afda45773704adb101087a7f69e37be831fe68e",
       "excerpt": "let done = verify_crank_step(&SolKeccak256, &vk_view, &mut s, row_chunk)"
     },
     {
@@ -399,7 +399,7 @@
       "name": "OP_FINALIZE_EPHEMERAL_CLOSE",
       "scope": "Emits a receipt only after the stage passes verification.",
       "language": "Rust",
-      "revision": "32ead062975f7ece77ce157cdcde02e13baecf9f",
+      "revision": "5afda45773704adb101087a7f69e37be831fe68e",
       "excerpt": "read_verified_stage(id, writer, stage)?;"
     }
   ],
@@ -411,7 +411,7 @@
       "name": "encode_public_io",
       "scope": "Encodes indexed little-endian words and commits to the ordered batch of statement digests.",
       "language": "Rust",
-      "revision": "32ead062975f7ece77ce157cdcde02e13baecf9f",
+      "revision": "5afda45773704adb101087a7f69e37be831fe68e",
       "excerpt": "let (blk, d) = encode_public_io(pw);"
     },
     {
@@ -421,7 +421,7 @@
       "name": "fPrefix",
       "scope": "Related EVM code checks the single-block SLAB statement root.",
       "language": "Lean",
-      "revision": "32ead062975f7ece77ce157cdcde02e13baecf9f",
+      "revision": "5afda45773704adb101087a7f69e37be831fe68e",
       "excerpt": "needF (eEq (eKeccakMem (pushNat mFrontBig) (pushNat 34)) (ld rSTR)) errPublicIo,"
     }
   ],
@@ -433,7 +433,7 @@
       "name": "Pool5State::insert_leaf",
       "scope": "Appends a commitment, updates the four-way frontier and records the new root.",
       "language": "Rust",
-      "revision": "32ead062975f7ece77ce157cdcde02e13baecf9f",
+      "revision": "5afda45773704adb101087a7f69e37be831fe68e",
       "excerpt": "cur = quad_node_hash(&children);"
     },
     {
@@ -443,7 +443,7 @@
       "name": "pool5SpendCircuit_sound",
       "scope": "Each real input resolves to the matching slot, an empty leaf commitment or a path hash collision.",
       "language": "Lean",
-      "revision": "32ead062975f7ece77ce157cdcde02e13baecf9f",
+      "revision": "5afda45773704adb101087a7f69e37be831fe68e",
       "excerpt": "SlotResolved d leaves"
     }
   ],
@@ -455,7 +455,7 @@
       "name": "quad_path_root",
       "scope": "Hashes the current node and three ordered siblings at every level using TurboSHAKE.",
       "language": "Rust",
-      "revision": "32ead062975f7ece77ce157cdcde02e13baecf9f",
+      "revision": "5afda45773704adb101087a7f69e37be831fe68e",
       "excerpt": "cur = quad_node_hash(&step.children(&cur));"
     },
     {
@@ -465,7 +465,7 @@
       "name": "cur_path5",
       "scope": "The path rows reconstruct both the climbing hash and the low base-four digits of the leaf index.",
       "language": "Lean",
-      "revision": "32ead062975f7ece77ce157cdcde02e13baecf9f",
+      "revision": "5afda45773704adb101087a7f69e37be831fe68e",
       "excerpt": "curOf5 w d i t = pathRoot ps (curOf5 w d i 0) ∧"
     }
   ],
@@ -477,7 +477,7 @@
       "name": "SparsePool5Tree::opening_at",
       "scope": "Builds the three sibling hashes at each level for a chosen prefix of the pool.",
       "language": "Rust",
-      "revision": "32ead062975f7ece77ce157cdcde02e13baecf9f",
+      "revision": "5afda45773704adb101087a7f69e37be831fe68e",
       "excerpt": "path.push(QuadStep { position, siblings });"
     },
     {
@@ -487,7 +487,7 @@
       "name": "cur_path5",
       "scope": "Satisfying path rows agree with the root and indexed position in the spend circuit.",
       "language": "Lean",
-      "revision": "32ead062975f7ece77ce157cdcde02e13baecf9f",
+      "revision": "5afda45773704adb101087a7f69e37be831fe68e",
       "excerpt": "(w (inB d i + 21)).toNat % 2 ^ (2 * t) = pathIdx ps 0"
     }
   ],
@@ -499,7 +499,7 @@
       "name": "create_pool5_nullifier",
       "scope": "Rejects an occupied marker account and records a fresh nullifier under the pool address.",
       "language": "Rust",
-      "revision": "32ead062975f7ece77ce157cdcde02e13baecf9f",
+      "revision": "5afda45773704adb101087a7f69e37be831fe68e",
       "excerpt": "return Err(perr(Pool5Error::NullifierAlreadySpent));"
     },
     {
@@ -509,7 +509,7 @@
       "name": "pool5_nullifier",
       "scope": "Derives a spend marker from the spend key, note commitment, index and pool scope.",
       "language": "Rust",
-      "revision": "32ead062975f7ece77ce157cdcde02e13baecf9f",
+      "revision": "5afda45773704adb101087a7f69e37be831fe68e",
       "excerpt": "tshake_one_block_32(POOL5_NULLIFIER_TAG, &body)"
     },
     {
@@ -519,7 +519,7 @@
       "name": "tooth_joinsplit_distinct_nullifiers_unsat",
       "scope": "Repeated nullifiers are impossible within one JoinSplit. The ledger checks reuse across spends.",
       "language": "Lean",
-      "revision": "32ead062975f7ece77ce157cdcde02e13baecf9f",
+      "revision": "5afda45773704adb101087a7f69e37be831fe68e",
       "excerpt": "(mkJoinSplitPubIo poolRoot poolScope nf nf cmOut0 cmOut1 pubAsset"
     }
   ],
@@ -531,7 +531,7 @@
       "name": "eval_row",
       "scope": "Evaluates three XOR expressions and checks each AND row.",
       "language": "Rust",
-      "revision": "32ead062975f7ece77ce157cdcde02e13baecf9f",
+      "revision": "5afda45773704adb101087a7f69e37be831fe68e",
       "excerpt": "if (a & b) ^ c != 0 {"
     },
     {
@@ -541,7 +541,7 @@
       "name": "encodeSlabCircuitWprg",
       "scope": "Emits WPRG v1 constants, offsets and terms for the circuit’s AND rows.",
       "language": "Lean",
-      "revision": "32ead062975f7ece77ce157cdcde02e13baecf9f",
+      "revision": "5afda45773704adb101087a7f69e37be831fe68e",
       "excerpt": "let buf := ByteArray.mk #[0x57, 0x50, 0x52, 0x47]"
     }
   ],
@@ -553,7 +553,7 @@
       "name": "crank_outer",
       "scope": "Checks the final cubic sumcheck claim against the weighted gate residual.",
       "language": "Rust",
-      "revision": "32ead062975f7ece77ce157cdcde02e13baecf9f",
+      "revision": "5afda45773704adb101087a7f69e37be831fe68e",
       "excerpt": "if outer_claim != e_eval * ((va * vb) ^ vc) {"
     },
     {
@@ -563,7 +563,7 @@
       "name": "Consistent",
       "scope": "Defines consistency of honest round polynomials, including the first and last claims.",
       "language": "Lean",
-      "revision": "32ead062975f7ece77ce157cdcde02e13baecf9f",
+      "revision": "5afda45773704adb101087a7f69e37be831fe68e",
       "excerpt": "last : ∀ k, k + 1 = n → ev (deg k) (W k) (r k) = final"
     }
   ],
@@ -575,7 +575,7 @@
       "name": "prove_solana_slab_batch_tier",
       "scope": "Accumulates one weighted evaluation for each of the 64 bit positions.",
       "language": "Rust",
-      "revision": "32ead062975f7ece77ce157cdcde02e13baecf9f",
+      "revision": "5afda45773704adb101087a7f69e37be831fe68e",
       "excerpt": "s_vec[u] ^= ey;"
     },
     {
@@ -585,7 +585,7 @@
       "name": "query_eq_sigma_row",
       "scope": "Algebraic identity expressing a packed query as a polynomial in the bit rows.",
       "language": "Lean",
-      "revision": "32ead062975f7ece77ce157cdcde02e13baecf9f",
+      "revision": "5afda45773704adb101087a7f69e37be831fe68e",
       "excerpt": "∀ Y : Nat, query N Y b P α = sigma N (row Y b P) α"
     }
   ],
@@ -597,7 +597,7 @@
       "name": "prove_solana_slab_batch_tier",
       "scope": "Samples distinct queries, fills missing slots and emits shared authentication siblings.",
       "language": "Rust",
-      "revision": "32ead062975f7ece77ce157cdcde02e13baecf9f",
+      "revision": "5afda45773704adb101087a7f69e37be831fe68e",
       "excerpt": "let unique_q = t.sample_queries(&h, params.stage0_leaves(), params.queries, &mut q_buf);"
     },
     {
@@ -607,7 +607,7 @@
       "name": "queryPhase",
       "scope": "Related binary PCS query model with its own wire format and folding rules.",
       "language": "Lean",
-      "revision": "32ead062975f7ece77ce157cdcde02e13baecf9f",
+      "revision": "5afda45773704adb101087a7f69e37be831fe68e",
       "excerpt": "let qs := dedupSorted (qIdx.mergeSort (· ≤ ·))"
     }
   ],
@@ -619,7 +619,7 @@
       "name": "crank_bf_sumcheck",
       "scope": "Replays the BaseFold rounds and absorbs each scheduled tree root.",
       "language": "Rust",
-      "revision": "32ead062975f7ece77ce157cdcde02e13baecf9f",
+      "revision": "5afda45773704adb101087a7f69e37be831fe68e",
       "excerpt": "bf_claim = quad_next_claim_f(bf_claim, c0, c2, r);"
     },
     {
@@ -629,7 +629,7 @@
       "name": "BaseFoldParams::everyday80",
       "scope": "Both D12 word widths use thirteen folds across seven trees.",
       "language": "Rust",
-      "revision": "32ead062975f7ece77ce157cdcde02e13baecf9f",
+      "revision": "5afda45773704adb101087a7f69e37be831fe68e",
       "excerpt": "fold_schedule: [1, 2, 2, 2, 2, 2, 2], // sum = 13 = 16 - 3"
     },
     {
@@ -639,7 +639,7 @@
       "name": "fSum",
       "scope": "Related EVM implementation of the quadratic BaseFold claim update and scheduled roots.",
       "language": "Lean",
-      "revision": "32ead062975f7ece77ce157cdcde02e13baecf9f",
+      "revision": "5afda45773704adb101087a7f69e37be831fe68e",
       "excerpt": "sw rClm (eXor (ld rT0) (ld rT2)),"
     }
   ],
@@ -651,7 +651,7 @@
       "name": "verify_pow",
       "scope": "Checks the POW1 nonce and binds it before sampling queries.",
       "language": "Rust",
-      "revision": "32ead062975f7ece77ce157cdcde02e13baecf9f",
+      "revision": "5afda45773704adb101087a7f69e37be831fe68e",
       "excerpt": "if pow_bits > 0 && lo.trailing_zeros() < pow_bits {"
     },
     {
@@ -661,7 +661,7 @@
       "name": "fPowQ",
       "scope": "Related EVM code for checking the work nonce and drawing query indices.",
       "language": "Lean",
-      "revision": "32ead062975f7ece77ce157cdcde02e13baecf9f",
+      "revision": "5afda45773704adb101087a7f69e37be831fe68e",
       "excerpt": "need (isZ (eAnd (ld rU64) (eSub (eShl (pn 1) (ld rPow)) (pn 1)))) errPow,"
     }
   ],
@@ -673,7 +673,7 @@
       "name": "buy",
       "scope": "Native Bonsai buyer replays each continuation before releasing the final tick.",
       "language": "Rust",
-      "revision": "32ead062975f7ece77ce157cdcde02e13baecf9f",
+      "revision": "5afda45773704adb101087a7f69e37be831fe68e",
       "excerpt": "if decoder.transcript != replay.transcript {"
     },
     {
@@ -683,7 +683,7 @@
       "name": "PreDecryptSketchBlocksReactionOracle",
       "scope": "Model bounds active distinguishing advantage using passive leakage, sketch forgery and noise events.",
       "language": "Lean",
-      "revision": "32ead062975f7ece77ce157cdcde02e13baecf9f",
+      "revision": "5afda45773704adb101087a7f69e37be831fe68e",
       "excerpt": "forgeOrNoiseCount false + forgeOrNoiseCount true := by"
     }
   ],
@@ -695,7 +695,7 @@
       "name": "PackedDirectStreamSketch::verify_packed_slice",
       "scope": "Compares two private probe equations for each packed response row.",
       "language": "Rust",
-      "revision": "32ead062975f7ece77ce157cdcde02e13baecf9f",
+      "revision": "5afda45773704adb101087a7f69e37be831fe68e",
       "excerpt": "diff |= (lhs0 ^ rhs0) | (lhs1 ^ rhs1);"
     },
     {
@@ -705,7 +705,7 @@
       "name": "scan_probe_adjoint",
       "scope": "Proves the matrix identity behind moving a probe from the output to the input.",
       "language": "Lean",
-      "revision": "32ead062975f7ece77ce157cdcde02e13baecf9f",
+      "revision": "5afda45773704adb101087a7f69e37be831fe68e",
       "excerpt": "sumTo (fun j => rho j * sumTo (fun k => B k * W k j) K) N ="
     },
     {
@@ -715,7 +715,7 @@
       "name": "PackedStreamServerLayer::apply_prestaged_scan_slice",
       "scope": "Adds the precomputed mask to each live result coefficient to produce b*.",
       "language": "Rust",
-      "revision": "32ead062975f7ece77ce157cdcde02e13baecf9f",
+      "revision": "5afda45773704adb101087a7f69e37be831fe68e",
       "excerpt": "b_star.push(addq(y[idx], mask_slice[idx]));"
     }
   ],
@@ -727,7 +727,7 @@
       "name": "EndpointIvc::verify",
       "scope": "Native verification pins genesis, call count and final frontier. Browser replay checks a subset.",
       "language": "Rust",
-      "revision": "c88f9ce3b65f8b32561e987025decd9da39ebf23",
+      "revision": "5817ee797d7994efa03f91ecc87f2fe88c0fafea",
       "excerpt": ".verify(proof, genesis.commitment(), steps, expected.commitment())"
     },
     {
@@ -737,7 +737,7 @@
       "name": "accepted_suffix",
       "scope": "The endpoint model derives a legal suffix or identifies a mismatch, collision or proof failure under its stated assumptions.",
       "language": "Lean",
-      "revision": "32ead062975f7ece77ce157cdcde02e13baecf9f",
+      "revision": "5afda45773704adb101087a7f69e37be831fe68e",
       "excerpt": "(Trace p n g (commit f) ∧ Path legal f.root xs (xs.foldl advance f).root) ∨"
     },
     {
@@ -747,7 +747,7 @@
       "name": "worker",
       "scope": "The cold verification test also changes the history digest, count and frame padding.",
       "language": "Rust",
-      "revision": "c88f9ce3b65f8b32561e987025decd9da39ebf23",
+      "revision": "5817ee797d7994efa03f91ecc87f2fe88c0fafea",
       "excerpt": "key.verify(genesis, n as u64, frontier, &frame).unwrap();"
     }
   ],
@@ -759,7 +759,7 @@
       "name": "paymentBook",
       "scope": "Defines one or two transfers per invocation, charging one unit per transfer.",
       "language": "Lean",
-      "revision": "c88f9ce3b65f8b32561e987025decd9da39ebf23",
+      "revision": "5817ee797d7994efa03f91ecc87f2fe88c0fafea",
       "excerpt": "let debit ← SP.addK amount 1#64"
     },
     {
@@ -769,7 +769,7 @@
       "name": "block",
       "scope": "Builds the invocation sequence and payment witness in the induction experiment.",
       "language": "Rust",
-      "revision": "c88f9ce3b65f8b32561e987025decd9da39ebf23",
+      "revision": "5817ee797d7994efa03f91ecc87f2fe88c0fafea",
       "excerpt": "state = [a - x - y - fees, b + x + y, c + fees];"
     }
   ],
@@ -781,7 +781,7 @@
       "name": "EndpointIvc::extend",
       "scope": "Extends the history digest with each invocation and the preceding frontier commitment.",
       "language": "Rust",
-      "revision": "c88f9ce3b65f8b32561e987025decd9da39ebf23",
+      "revision": "5817ee797d7994efa03f91ecc87f2fe88c0fafea",
       "excerpt": "history: join(cursor.commitment(), self.op(request)?),"
     },
     {
@@ -791,7 +791,7 @@
       "name": "advance",
       "scope": "Defines the corresponding update in the abstract endpoint model.",
       "language": "Lean",
-      "revision": "32ead062975f7ece77ce157cdcde02e13baecf9f",
+      "revision": "5afda45773704adb101087a7f69e37be831fe68e",
       "excerpt": "⟨r.root, hashPair (commit f) r.op⟩"
     }
   ],
@@ -803,7 +803,7 @@
       "name": "SheetpanStepProof::to_bytes",
       "scope": "Serializes the SSP1 statement, five length-prefixed proof parts and the canopy digests.",
       "language": "Rust",
-      "revision": "c88f9ce3b65f8b32561e987025decd9da39ebf23",
+      "revision": "5817ee797d7994efa03f91ecc87f2fe88c0fafea",
       "excerpt": "w.part(&self.stmt.to_wire_bytes());"
     },
     {
@@ -813,7 +813,7 @@
       "name": "recursive_payments",
       "scope": "Under an extraction hypothesis, acceptance of a prepared payment suffix implies a path or a located failure.",
       "language": "Lean",
-      "revision": "32ead062975f7ece77ce157cdcde02e13baecf9f",
+      "revision": "5afda45773704adb101087a7f69e37be831fe68e",
       "excerpt": "Accepted r base ∧ Path (policy b) base.state xs c.state ∨"
     }
   ],
@@ -825,7 +825,7 @@
       "name": "KeccakGkrLayout::emit_rows",
       "scope": "Emits the Keccak GKR region constraints and prepares the twelve layer witnesses.",
       "language": "Rust",
-      "revision": "c88f9ce3b65f8b32561e987025decd9da39ebf23",
+      "revision": "5817ee797d7994efa03f91ecc87f2fe88c0fafea",
       "excerpt": "layer_program(&mut p, &zero);"
     }
   ],
@@ -837,7 +837,7 @@
       "name": "TabStepCircuit::pinned",
       "scope": "Pins the Lean-emitted tab program by its SHA-256 digest.",
       "language": "Rust",
-      "revision": "32ead062975f7ece77ce157cdcde02e13baecf9f",
+      "revision": "5afda45773704adb101087a7f69e37be831fe68e",
       "excerpt": "assert_eq!(got_sha, TAB_STEP_WPROG_SHA256, \"tab_step.wprog SHA-256\");"
     },
     {
@@ -847,7 +847,7 @@
       "name": "tab_step_circuit_refines",
       "scope": "A satisfying encoded call decodes to the specified tab step. Caller authentication is external.",
       "language": "Lean",
-      "revision": "32ead062975f7ece77ce157cdcde02e13baecf9f",
+      "revision": "5afda45773704adb101087a7f69e37be831fe68e",
       "excerpt": "tabDecode s cells = some (tabStep c s o) := by"
     },
     {
@@ -857,7 +857,7 @@
       "name": "TabStepCircuit::run",
       "scope": "Evaluates the pinned circuit with supplied context, state cells and fuel.",
       "language": "Rust",
-      "revision": "32ead062975f7ece77ce157cdcde02e13baecf9f",
+      "revision": "5afda45773704adb101087a7f69e37be831fe68e",
       "excerpt": "let (_, out) = self.bundle.evaluate(&input, &[]).map_err(|e| HostError::Circuit(format!(\"{e:?}\")))?;"
     }
   ],
@@ -869,7 +869,7 @@
       "name": "Pool5PayWordChannelTerms::recover_refund",
       "scope": "Tries each permitted tick count to recover a positive refund from its commitment.",
       "language": "Rust",
-      "revision": "32ead062975f7ece77ce157cdcde02e13baecf9f",
+      "revision": "5afda45773704adb101087a7f69e37be831fe68e",
       "excerpt": "let amount = channel.amount.checked_sub(k.checked_mul(self.unit_price)?)?;"
     },
     {
@@ -879,7 +879,7 @@
       "name": "payword_refund_recoverable",
       "scope": "For a valid settlement with a nonzero refund, some bounded tick count reconstructs its commitment.",
       "language": "Lean",
-      "revision": "32ead062975f7ece77ce157cdcde02e13baecf9f",
+      "revision": "5afda45773704adb101087a7f69e37be831fe68e",
       "excerpt": "change = note5Commit v.asset (BitVec.ofNat 64 (v.depositAmt.toNat - k * v.unitPrice.toNat))"
     },
     {
@@ -889,7 +889,7 @@
       "name": "refresh",
       "scope": "Checks a pool opening against the old root and validates its update against the new root.",
       "language": "Rust",
-      "revision": "32ead062975f7ece77ce157cdcde02e13baecf9f",
+      "revision": "5afda45773704adb101087a7f69e37be831fe68e",
       "excerpt": "if quad_path_root(&leaf, &path) != new.root {"
     }
   ],
@@ -901,7 +901,7 @@
       "name": "run",
       "scope": "The browser checks Osaka order evidence from a supplied tip. The caller chooses that tip.",
       "language": "Rust",
-      "revision": "32ead062975f7ece77ce157cdcde02e13baecf9f",
+      "revision": "5afda45773704adb101087a7f69e37be831fe68e",
       "excerpt": "let answers = plan.verify(|h| get(h as u32), |q| get(if q == a { 3 } else { 4 }))?;"
     },
     {
@@ -911,7 +911,7 @@
       "name": "same_answers",
       "scope": "A successful shared parent scan answers the same queries as separate walks using the same checker.",
       "language": "Lean",
-      "revision": "32ead062975f7ece77ce157cdcde02e13baecf9f",
+      "revision": "5afda45773704adb101087a7f69e37be831fe68e",
       "excerpt": "(walk parent r.distance tip).bind (check r.claim) := by"
     },
     {
@@ -921,7 +921,7 @@
       "name": "verify",
       "scope": "Checks ordered receipt evidence for a fill under the checkpoint.",
       "language": "Rust",
-      "revision": "32ead062975f7ece77ce157cdcde02e13baecf9f",
+      "revision": "5afda45773704adb101087a7f69e37be831fe68e",
       "excerpt": "verify_receipts(pin, &ctx, prefix, &events)"
     },
     {
@@ -931,7 +931,7 @@
       "name": "verify_empty",
       "scope": "Requires a missing fill key after expiry under the checkpoint.",
       "language": "Rust",
-      "revision": "32ead062975f7ece77ce157cdcde02e13baecf9f",
+      "revision": "5afda45773704adb101087a7f69e37be831fe68e",
       "excerpt": "if ctx.timestamp <= ctx.terms.expiry_timestamp {"
     }
   ],
@@ -943,7 +943,7 @@
       "name": "main",
       "scope": "Constructs the shared wiring certificate inputs for the batch gas experiments.",
       "language": "Rust",
-      "revision": "32ead062975f7ece77ce157cdcde02e13baecf9f",
+      "revision": "5afda45773704adb101087a7f69e37be831fe68e",
       "excerpt": "let mut row = public_row(take(3192), vk, salted, &mut outputs);"
     },
     {
@@ -953,7 +953,7 @@
       "name": "saltedDelivery_refines",
       "scope": "Relates compiled EVM execution to the salted delivery program. Gas costs come from the measured runs.",
       "language": "Lean",
-      "revision": "32ead062975f7ece77ce157cdcde02e13baecf9f",
+      "revision": "5afda45773704adb101087a7f69e37be831fe68e",
       "excerpt": "ExitObsEq (Jaune.Frame.run ⟨0,ctx,frame⟩) ((saltedDelivery l batch).eval ctx frame) :="
     }
   ],
@@ -965,7 +965,7 @@
       "name": "Plan::check_budget",
       "scope": "Checks awarded leases against the buyer’s price, tick and reserve limits.",
       "language": "Rust",
-      "revision": "32ead062975f7ece77ce157cdcde02e13baecf9f",
+      "revision": "5afda45773704adb101087a7f69e37be831fe68e",
       "excerpt": "|| self.leases.iter().any(|l| l.unit_price > policy.max_price)"
     },
     {
@@ -975,7 +975,7 @@
       "name": "settlement",
       "scope": "Accounting model for an approved award. Paid and unused amounts sum to the reserve.",
       "language": "Lean",
-      "revision": "32ead062975f7ece77ce157cdcde02e13baecf9f",
+      "revision": "5afda45773704adb101087a7f69e37be831fe68e",
       "excerpt": "p + r = a.sum reserve ∧ p + r ≤ b.cap ∧"
     }
   ],
@@ -987,7 +987,7 @@
       "name": "handle_lab_request",
       "scope": "Routes requests to the native protocol experiments and limits concurrent work.",
       "language": "Rust",
-      "revision": "32ead062975f7ece77ce157cdcde02e13baecf9f",
+      "revision": "5afda45773704adb101087a7f69e37be831fe68e",
       "excerpt": "let handler: fn(&Value) -> (u16, Value) = match path {"
     }
   ],
@@ -999,7 +999,7 @@
       "name": "SemVmProgram::verify_zk",
       "scope": "Verifies a SemVM proof against a statement and security profile in uniform mode.",
       "language": "Rust",
-      "revision": "32ead062975f7ece77ce157cdcde02e13baecf9f",
+      "revision": "5afda45773704adb101087a7f69e37be831fe68e",
       "excerpt": "self.verify_zk_with_mode(stmt, profile, ZkPcsMode::Uniform, proof)"
     },
     {
@@ -1009,7 +1009,7 @@
       "name": "entry_sound",
       "scope": "Satisfying compiled regions with matched calls, reads, hashes and tables imply the entry semantics.",
       "language": "Lean",
-      "revision": "32ead062975f7ece77ce157cdcde02e13baecf9f",
+      "revision": "5afda45773704adb101087a7f69e37be831fe68e",
       "excerpt": "BookSem b heap sponge (recOfVals (entryRecord.map we)) := by"
     },
     {
@@ -1019,7 +1019,7 @@
       "name": "ZoleanCert::verify_closed",
       "scope": "Pins the goal and environment and refuses imported hypotheses in a closed certificate.",
       "language": "Rust",
-      "revision": "32ead062975f7ece77ce157cdcde02e13baecf9f",
+      "revision": "5afda45773704adb101087a7f69e37be831fe68e",
       "excerpt": ".any(|p| p.direction == BusPortDir::ImportHyp)"
     }
   ],
@@ -1031,7 +1031,7 @@
       "name": "verify_non_existence_proof",
       "scope": "Checks that the requested name lies inside a live gap authenticated by the directory root.",
       "language": "Rust",
-      "revision": "32ead062975f7ece77ce157cdcde02e13baecf9f",
+      "revision": "5afda45773704adb101087a7f69e37be831fe68e",
       "excerpt": "if root != trusted_root.gap_root {"
     },
     {
@@ -1041,7 +1041,7 @@
       "name": "pir_lookup_gap_verifies_existence_and_nonexistence",
       "scope": "A valid interior gap implies absence or a hash collision, assuming a partitioned directory.",
       "language": "Lean",
-      "revision": "32ead062975f7ece77ce157cdcde02e13baecf9f",
+      "revision": "5afda45773704adb101087a7f69e37be831fe68e",
       "excerpt": "nameKey ∉ registered ∨ HashPairCollision nodeHash ∨ HashCollision gapLeafHash) ∧"
     },
     {
@@ -1051,7 +1051,7 @@
       "name": "verify_zero_reveal_action",
       "scope": "Binds a registration or update to its action digest and verifies the supplied proof.",
       "language": "Rust",
-      "revision": "32ead062975f7ece77ce157cdcde02e13baecf9f",
+      "revision": "5afda45773704adb101087a7f69e37be831fe68e",
       "excerpt": "if !ct_eq_32(&expected_act, &stmt.action_digest) {"
     }
   ],
@@ -1063,7 +1063,7 @@
       "name": "DaIntermediatedBleEscrow::verify",
       "scope": "Checks the ciphertext against the availability root, directory, recipient tag and receipt.",
       "language": "Rust",
-      "revision": "32ead062975f7ece77ce157cdcde02e13baecf9f",
+      "revision": "5afda45773704adb101087a7f69e37be831fe68e",
       "excerpt": "if compute_da_root(ct_bytes) != anchor.da_root {"
     },
     {
@@ -1073,7 +1073,7 @@
       "name": "hiding_lnp_ble_escrow_grief_free_sound",
       "scope": "With a valid registered path, noise bound and escrow witness, decryption recovers the committed key or exposes a hash collision.",
       "language": "Lean",
-      "revision": "32ead062975f7ece77ce157cdcde02e13baecf9f",
+      "revision": "5afda45773704adb101087a7f69e37be831fe68e",
       "excerpt": "(kDec = hEscrow.kNote ∧ noteCommit = noteCommitFn kDec hEscrow.rho) ∨"
     }
   ]

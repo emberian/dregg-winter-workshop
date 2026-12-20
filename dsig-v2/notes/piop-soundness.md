@@ -64,7 +64,7 @@ soundness is a separate theorem, and the composition is a corollary.
 5. Falsifiers: a verifier missing each step (no `gamma` batching, no leaf check, no balance check)
    has a concrete accepting run on an unsatisfying `C`.
 
-## State (2026-11-30, through 62711e2) and continuation
+## State (2026-11-30, through e02648b) and continuation
 
 ### Done
 
@@ -144,17 +144,17 @@ soundness is a separate theorem, and the composition is a corollary.
    with deferred columns are `pubWith`'s without (`colTab_deferred`, from distinct table and
    column names, `names_of_validate`); a list `deferredOk` rejects gives no accepting run. No
    inhabitation lemma for a deferred run yet (the KAT has accepting deferred cases).
-2. **KAT gaps.** Deferred columns and LinMem are now in the KAT (b172c56: `box_deferred` honest
+2. **KAT gaps.** Deferred columns and LinMem are now in the KAT (ecd4769: `box_deferred` honest
    and tampered, `box_deferred_order`, `box_deferred_committed`, `box_deferred_other`, `umem`,
    `umem_time_travel`, `umem_bad_final`); the Lean `initState` binds the deferred list as
    `bind_statement` does. `ZeroDenominator` is not reachable from an honest or tampered proof
    of an existing witness (the balance check sees true roots unless the leaf evaluations are
    forged after `mu`, which needs a prover that re-derives the transcript); `balance_zero_root`
-   checks the Lean branch only. The Lean side of the regenerated KAT passed on a box at bfd30e0
+   checks the Lean branch only. The Lean side of the regenerated KAT passed on a box at c379726
    (`lake env lean Dsig/Piop/PiopKat.lean`: every `#guard` holds, 64 cases, 17 min, 0.5 GB). A
    forging prover in the Rust test (fake leaf tree with a zero denominator, evaluations chosen
    after `mu`) would make `ZeroDenominator` differential (open).
-   **Model gap since fbc99bd:** `verify_deferring` now runs eval checks (`plan.evals`: `rho`, the
+   **Model gap since 2ab3b08:** `verify_deferring` now runs eval checks (`plan.evals`: `rho`, the
    check weights, a degree-2 sum-check per eval table, `EvalCheck`), and `Verifier.verify` does
    not. On descriptors without `evalChecks` nothing changed (no draws); on one with them the model
    is not the Rust verifier, and `piop_sound` (about `Sat`, which ignores `evalChecks`) says
@@ -169,14 +169,14 @@ soundness is a separate theorem, and the composition is a corollary.
    openings, the up-front shape checks, the transcript), and the differential KAT
    `piop_zk_verifier_kat.rs` / `PiopZkKat.lean`. The WHIR changes of explore-pcs (pinned fold
    plans, paired openings) are all in the openings and do not touch the model; the eval checks of
-   fbc99bd are refused by the model (`.unmodelled`). **Pending:** the KAT run on a box.
+   2ab3b08 are refused by the model (`.unmodelled`). **Pending:** the KAT run on a box.
 4. **PCS composition**: `ClaimsOk` is discharged by the commitment scheme's opening soundness
    (WHIR / binary PCS); the corollary composing it is not stated.
 
 ## The hiding mode (`verify_zk`), design
 
 `verify_zk` is a different protocol from `verify_deferring`, not `verify` plus masks: there is
-no GKR. Read at 94a2341 (`zk.rs:1316`):
+no GKR. Read at 1760c71 (`zk.rs:1316`):
 
 1. Statement binding; the batch WHIR commitment absorbed; `alpha`, `beta` (as in `verify`);
    the `psi` commitment (blinded denominator inverses, five base-field limbs per term).

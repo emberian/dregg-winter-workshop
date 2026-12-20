@@ -1,7 +1,7 @@
 {
  "description": "Feasibility run for notes/distill-plan.md section 4: SmolLM2-135M blocks 12-15 replaced by student blocks; see spikes/distill_feasibility.py",
  "run_A_no_bos": {
-  "commit": "5a7f6ae",
+  "commit": "7caab2d",
   "result": {
    "teacher": {
     "ppl": 22.158939656573892,
@@ -2475,7 +2475,7 @@
   }
  },
  "run_B_bos_eot_static": {
-  "commit": "09b1594",
+  "commit": "2255386",
   "note": "stopped after the static variant to free the GPU for run_B_tok",
   "result": {
    "teacher": {
@@ -3313,7 +3313,7 @@
   }
  },
  "run_B_bos_eot_tok": {
-  "commit": "e085244",
+  "commit": "1a95437",
   "result": {
    "teacher": {
     "ppl": 22.76845908269075,

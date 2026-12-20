@@ -1,6 +1,6 @@
 export PATH=$HOME/.cargo/bin:$HOME/.elan/bin:$PATH
 set -e
-cd ~/hfhss-df && git fetch -q origin && git checkout -q 97ccde6 && cd crates/dark-pouw
+cd ~/hfhss-df && git fetch -q origin && git checkout -q 1f9728a && cd crates/dark-pouw
 O=/tmp/dfchecks; rm -rf $O; mkdir -p $O; S=$O/summary.txt; : > $S
 CARGO_BUILD_JOBS=8 RAYON_NUM_THREADS=4 cargo test -q --release --bin bonsai27b_full_layer0_3proc pcgcorr::tests > $O/unit.log 2>&1 && echo "unit: ok" >> $S || echo "unit: FAILED" >> $S
 grep -E "^test |test result|panicked" $O/unit.log | head -20 >> $S

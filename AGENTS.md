@@ -158,5 +158,5 @@ to copy this checkout's as they are on disk (`scripts/hbox_gate.sh` does that).
 * Captured data no program here can regenerate (chain captures, browser-made proofs, recorded
   sessions, standards vectors, measurements, external tool exports) stays tracked, as do the
   SPIR-V shaders (two glslang releases) and generated source files.
-* History was rewritten on 2026-12-17 to remove the artifacts; an old commit hash translates
+* History was rewritten on 2026-12-17 and 2026-12-20; an old commit hash translates
   with `awk -v h=<old> 'index($1,h)==1{print substr($2,1,length(h))}' ~/.dww-xbus/artifacts/commit-map`.

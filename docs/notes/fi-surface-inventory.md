@@ -1,6 +1,6 @@
 # What can a participant do from DreggFi?
 
-15 December 2026 · Source snapshot `a6037d3a1` · Local checks only. No observation of the public deployment.
+15 December 2026 · Source snapshot `f19e1189d` · Local checks only. No observation of the public deployment.
 
 **Keep one wallet, one receipt inspector and a separate place to experiment.** Give each participant a starting action and a way to reopen the result. Preserve the source of each result on screen. A wallet scan, a local proof check, a daemon response and a historical capture answer different questions.
 

@@ -1,6 +1,6 @@
 # F · Signed account XOF through a frozen bank
 
-15 December 2026 · [compiler and receiver](../../panzk/research/bank) · fea8d2bdf and 200764952
+15 December 2026 · [compiler and receiver](../../panzk/research/bank) · 9e78852bf and 200764952
 
 **17 December 2026: the whole bank is now authored and proved in Lean.**
 The BLAKE3 compression ([Blake3Slab](../../panzk/lean/PanZk/Solana/Blake3Slab.lean),
@@ -120,7 +120,7 @@ digest would lose the signed-difference argument.
 
 ## Streaming the first six rounds
 
-The shared prover change starts at `4273814d2`.
+The shared prover change starts at `e2e4b3e95`.
 
 Two different sumchecks independently materialized far too much state.
 A 4096-lane slab has 2^26 padded row bits per column. Expanding half

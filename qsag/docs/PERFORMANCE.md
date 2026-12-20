@@ -22,7 +22,7 @@ Measured on `2026-12-02` on an idle-ish `AMD Ryzen 9 9950X` (24 hardware threads
 | `QSAGIVC2`, 16 shards | 477,147 | 5,840.0 | **1,275.8** | **4.6×** | 48.5 → 32.2 |
 | `QSAGIVC2`, 256 shards | 761,549 | 82,240.9 | **18,018.3** | **4.6×** | 80.4 → 35.4 |
 
-The subnet-aggregator prove of the 128-signer Beam workload (`1,641 ms`) now fits the `~2.28 s` one-subnet-prove budget of a 4 s Beacon slot with margin. `QSAGIVC2` "sequential" is the parallel-capable binary under `QSAG_WORKERS=1` (the pre-change binary cannot run this benchmark end-to-end: `c92934ef` gated the `QSAGIVC2` row-sumcheck verifier at degree 8 while the wire carries the degree-9 round polynomial of SECURITY.md §4, so every honest proof was rejected until the gate was corrected to `params::ROW_DEGREE`; wire bytes are unaffected). Reproduce with:
+The subnet-aggregator prove of the 128-signer Beam workload (`1,641 ms`) now fits the `~2.28 s` one-subnet-prove budget of a 4 s Beacon slot with margin. `QSAGIVC2` "sequential" is the parallel-capable binary under `QSAG_WORKERS=1` (the pre-change binary cannot run this benchmark end-to-end: `026678c1` gated the `QSAGIVC2` row-sumcheck verifier at degree 8 while the wire carries the degree-9 round polynomial of SECURITY.md §4, so every honest proof was rejected until the gate was corrected to `params::ROW_DEGREE`; wire bytes are unaffected). Reproduce with:
 
 ```sh
 cargo test --locked --release -p qsag-agg --lib hqm2_small_committee_timings -- --ignored --nocapture

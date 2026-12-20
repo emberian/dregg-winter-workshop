@@ -741,15 +741,15 @@ is compiled along two independent backends and verified bit-for-bit on identical
 * **Target B (succinct ZK):** proved and verified via `panzk-zkvm`'s zero-knowledge hiding spine
   (`System::embedded_zk(k)`).
 
-Measured dual-target verification on 32-core x86-64 Linux (`DSIG_THREADS=32`, `--release`, `target-cpu=native`), updated onto the unified `GF(2^64)` `ZK-Ligero` + Frigo–shelat Trace Bit-Packing `ZkSpine` (`dsig-v2 @ d176fe8`):
+Measured dual-target verification on 32-core x86-64 Linux (`DSIG_THREADS=32`, `--release`, `target-cpu=native`), updated onto the unified `GF(2^64)` `ZK-Ligero` + Frigo–shelat Trace Bit-Packing `ZkSpine` (`dsig-v2 @ 757c1ca`):
 
 | Payload (`k`) | Profile / Backend | Target B `zk_prove` / `zk_verify` | ZK proof size | Peak RSS |
 | --- | --- | --- | ---: | ---: |
-| 32 B (`k=4`) | Legacy two-tree `ZkSpine` (`7c0e27b`) | 1,179 ms / 716 ms | 1,048,690 B | — |
+| 32 B (`k=4`) | Legacy two-tree `ZkSpine` (`17c840e`) | 1,179 ms / 716 ms | 1,048,690 B | — |
 | **32 B (`k=4`)** | **Unified `GF(2^64)` `ZkSpine` (`Everyday80`, opt-in)** | **341.3 ms / 81.5 ms** | **130,282 B** (`127.2 KiB`) | **146 MiB** |
 | **32 B (`k=4`)** | **Unified `GF(2^64)` `ZkSpine` (`Standard128`, `QROM-128`)** | **324.4 ms / 78.9 ms** | **214,964 B** (`209.9 KiB`) | **146 MiB** |
-| 64 B (`k=8`) | Legacy two-tree `ZkSpine` (`7c0e27b`) | 2,075 ms / 1,456 ms | 1,136,390 B | — |
-| 128 B (`k=16`) | Legacy two-tree `ZkSpine` (`7c0e27b`) | 2,349 ms / 1,737 ms | 1,145,200 B | — |
+| 64 B (`k=8`) | Legacy two-tree `ZkSpine` (`17c840e`) | 2,075 ms / 1,456 ms | 1,136,390 B | — |
+| 128 B (`k=16`) | Legacy two-tree `ZkSpine` (`17c840e`) | 2,349 ms / 1,737 ms | 1,145,200 B | — |
 
 On valid messages both targets return `0` and agree on all 32 digest bytes while Target B's ZK
 proof verifies; on tampered magic or tampered payload both targets compute the identical nonzero
@@ -897,8 +897,8 @@ descriptor and its two bridges were 2.03 s, with a 1,121,300-byte proof over a `
 **x86 builds.** `clmul_u64` used `PCLMULQDQ` only when the build enabled it, which the default
 `x86_64` target does not, so a plain `cargo build` on x86 ran a 64-step software product for
 every binary-field multiplication: the slice at one thread on an EPYC did not finish in 23
-minutes. It now finds the instruction at run time (dsig-v2 `05d66e4`; `47d7758` fixes the build
-when the feature is enabled at compile time, which `05d66e4` broke); the example prints the
+minutes. It now finds the instruction at run time (dsig-v2 `c3059d1`; `e431b2a` fixes the build
+when the feature is enabled at compile time, which `c3059d1` broke); the example prints the
 backend it used. A timing run of the fixed build on that EPYC is queued and not yet back.
 
 **Across payload sizes** (timings on the shared machine were too noisy to quote, so only the
@@ -915,7 +915,7 @@ BitZ bridges; the program's gate check stays at 2,360 bytes. The cost per block 
 coprocessor's (section 3.3), which is where the next work is.
 
 **The XOR-AND backend** (section 3.5; i9-12900 workstation shared at load 18–44, native build,
-median of 5, `7aa90af`; `notes/explore-zkvm.md` has the full table). One thread:
+median of 5, `abd3e82`; `notes/explore-zkvm.md` has the full table). One thread:
 
 | payload | `F_p` + BitZ: prove / proof | XOR-AND: prove / proof | committed |
 | --- | --- | --- | --- |
@@ -951,7 +951,7 @@ new axiom; *tested* means Rust tests with teeth and no Lean proof.
 | 5 | a `call` step is a Pancake/crepLang `ExtCall` | `PanSemPort.evalWithOracle`, `pan_evaluate_port_oracle_extCall`, `hol_panSem_appGlue_witness_sound` | proved for `Pan.evaluate` (`evalWithOracle`); **open** for `Crep.evaluate` (whose port FFI oracle remains fixed) |
 | 6 | externalized run + handlers ⟹ source run | `run_sound`, `slice_sound`, `AppGlue.angelic_witness_sound`, `CodecGlue.cose_slice_glue_sound`, `CodecGlue.jwt_claims_slice_glue_sound` | proved |
 | 6a | VOLEitH Quicksilver RBR soundness on concrete `BinExt320` (`hemb`, `hadd`, `hsmul`, `huniv` discharged via `voleHashExt`) | `BinExtVole`, `VoleQsRbr.delta_round_binExt320`, `chi_round_binExt320`, `kos_line_voleHash`, `kos_round_voleHash_qromS` | proved |
-| 6b | Sub-500 KB WebAuthn passkey hybrid WHIR Round-0 (400-bit Merkle) + `Ring71`/OuterLab tail + VOLE/MAC-link RBR soundness (`444 KB` `faest-128s`, `492 KB` `qrom-s`) | `PanZk.Passkey.JointWhirP256` (`whirR0Ring71TailCheck_sound`; the schedule pin `p256LinkedRing71TailSchedule_ok` and `ZkPasskeySound.zk_passkey_ring71_tail_rbr_sound` were deleted) | **retired** (1a51e1381): the passkey's P-256 half is `dsig-sidecar`'s linked proof over the Lean-emitted circuit (`Dsig.Sidecar.P256.p256Sidecar_sound`) |
+| 6b | Sub-500 KB WebAuthn passkey hybrid WHIR Round-0 (400-bit Merkle) + `Ring71`/OuterLab tail + VOLE/MAC-link RBR soundness (`444 KB` `faest-128s`, `492 KB` `qrom-s`) | `PanZk.Passkey.JointWhirP256` (`whirR0Ring71TailCheck_sound`; the schedule pin `p256LinkedRing71TailSchedule_ok` and `ZkPasskeySound.zk_passkey_ring71_tail_rbr_sound` were deleted) | **retired** (b606afdc2): the passkey's P-256 half is `dsig-sidecar`'s linked proof over the Lean-emitted circuit (`Dsig.Sidecar.P256.p256Sidecar_sound`) |
 | 7 | handlers read responses and requests from the initial and final state | `PanZk.Zkvm.ProgramBundle.program_run_eq_runF`, `PanZk.Passkey.passkey_run_eq_runF` | **proved** for every well-formed `ZkvmProgram` (`P.wfB = true`) and for the passkey program (`docs/PASSKEY.md`), by `run_eq_runF` |
 | 8 | load with ghost variables = plain load | — | open (section 5) |
 | 9 | `mexec` of the externalized statement ⟸ the binary gate table is satisfied | `binary_compile_sound`, `binary_region_sound` | proved; for the `F_p` descriptor `compile_sound`, fully public column |

@@ -93,7 +93,7 @@ costs `K N r` multiply-adds. It also ran the denoise every nonce, although the p
 For each strategy's first winning nonce at the mining target, it records whether the root-only verifier and the
 registered verifier accept the proof.
 
-**Measured on epyc_milan** (AMD EPYC-Milan, 32 cores, `-C target-cpu=native`), at `3915af5`, before the randomizer.
+**Measured on epyc_milan** (AMD EPYC-Milan, 32 cores, `-C target-cpu=native`), at `b7a131a`, before the randomizer.
 Times are ms per nonce, one plane, the minimum of 5 after a warm-up
 (`validation/results/stacked_cheater_binding_epyc_milan_t{1,8,32}_3915af5.json`). Ratios are against the best honest
 schedule; "rejected"/"accepted" is the registered verifier's verdict on each strategy's first winning proof at the
@@ -112,7 +112,7 @@ mining target.
 | 32 | `(16, 1024, 3584)` | 10.94 | 13.20 | 10.19 (1.07x), rejected | 10.82 (1.01x), accepted |
 
 Measured against the faster honest schedule, the stacked miner on an unbound job is 0.57-1.76x as fast, and every one
-of its proofs is rejected. The registry-valid zero-activation miner runs at 0.96-1.06x. **With the randomizer** (`cd52aaa`, interleaved rounds:
+of its proofs is rejected. The registry-valid zero-activation miner runs at 0.96-1.06x. **With the randomizer** (`e8efbc6`, interleaved rounds:
 every strategy is timed once per round, and each takes its minimum over 9 rounds;
 `validation/results/stacked_cheater_binding_epyc_milan_t{1,8,32}_cd52aaa.json`). An aux Lean build shared the host during
 this run, and the zero-activation miner, which does the same work as the honest one, measured 0.84-1.02x of it, so

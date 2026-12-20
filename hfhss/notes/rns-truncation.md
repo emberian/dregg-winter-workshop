@@ -55,13 +55,13 @@ The privacy statement covers a custodian's whole view of one gate. The dealer `d
 | `trunc_v` (bit-dealt `trunc_x` + its range check, today's default) | `9,976.4` | 6 | most of it |
 | `trunc_x` alone (range check off) | `4,920.2` | 3 | |
 
-The unit most of the block is made of, a Beaver product followed by a truncation (`product_then_truncation_cost_per_element`, 1000 elements, `vb = 40`, `s = 10`, at 1a2a518): `mul` + `trunc_v` `10,096.5` bytes and 8 rounds per element; `mul_map2` + `trunc_rns` `320.2` bytes and 4 rounds (`31.5x` fewer bytes). The two-plane product itself costs about twice the one-plane product (`~240` against `~120` bytes), as expected.
+The unit most of the block is made of, a Beaver product followed by a truncation (`product_then_truncation_cost_per_element`, 1000 elements, `vb = 40`, `s = 10`, at 0e58489): `mul` + `trunc_v` `10,096.5` bytes and 8 rounds per element; `mul_map2` + `trunc_rns` `320.2` bytes and 4 rounds (`31.5x` fewer bytes). The two-plane product itself costs about twice the one-plane product (`~240` against `~120` bytes), as expected.
 
 Protocol ideal of `trunc_rns`: 10 words per element (dealer hand-over: value and MAC share to `a`, value to `b`, in each plane; the evaluators' halves, one per plane each way), 80 bytes; the measured `80.1` is that plus the flush digests. An estimate of `16 B` per element assumes a replicated sharing in which each component of `xhat` is already held by two custodians and no MAC is sent; with this path's 3-way additive MAC'd shares the dealer's share has to be handed over. A replicated layout would bring the opening to about 4 words.
 
 ## 5. Amdahl decomposition of the 48-token Bonsai baseline (from the existing run, not a new measurement)
 
-`validation/results/bonsai27b_3proc_bit_truncation_overhead.json` (3f6b0e8, 48 tokens, Mode A, dual splines): `97.64 GB`, `bit_checked_elements = 18,794,784` per custodian. At that commit `trunc_x` ran once for each `trunc_v` element and once more inside its range check, and once per spline dual-check range check (`1,684,704` gates). So about `8.55 M` `trunc_v` elements and `10.2 M` range-checked elements: `8.55 M * 9,976 + 1.68 M * 5,056 ~ 93.8 GB` of the `97.64 GB` is truncation and range checks. With those at zero the run would move about `3.8 GB`: the Amdahl gate passes by a factor of about 25.
+`validation/results/bonsai27b_3proc_bit_truncation_overhead.json` (a93b384, 48 tokens, Mode A, dual splines): `97.64 GB`, `bit_checked_elements = 18,794,784` per custodian. At that commit `trunc_x` ran once for each `trunc_v` element and once more inside its range check, and once per spline dual-check range check (`1,684,704` gates). So about `8.55 M` `trunc_v` elements and `10.2 M` range-checked elements: `8.55 M * 9,976 + 1.68 M * 5,056 ~ 93.8 GB` of the `97.64 GB` is truncation and range checks. With those at zero the run would move about `3.8 GB`: the Amdahl gate passes by a factor of about 25.
 
 The `3.93 MB` estimate counts only `5,120` `down_proj` truncations per token (`245,760` at 48 tokens). The path truncates about `8.5 M` elements at 48 tokens (every rescale in the block, the GDN forward substitution's per-step rescales, the spline inputs), 35 times more, at 80 bytes each rather than 16: about `0.7 GB` of truncation openings, not `4 MB`.
 
@@ -131,7 +131,7 @@ Code: `Party::batch_zero2`, `batch_open`, the batched MAC-half opening in `splin
 
 ### Measured cost
 
-`spline_v2_cost_on_block_tables` (1000 elements per call, three custodians; the exact itemization `gate_bytes` is asserted to add up to the measured bytes less a per-call constant of under 1 KB). Before: 4abdfa8 (i9_12900-aux job `69608859729e70`); after: db582e7 (job `69609018529bb6`). Five online rounds before and after (incl. flush).
+`spline_v2_cost_on_block_tables` (1000 elements per call, three custodians; the exact itemization `gate_bytes` is asserted to add up to the measured bytes less a per-call constant of under 1 KB). Before: 2096118 (i9_12900-aux job `69608859729e70`); after: 4b96b1b (job `69609018529bb6`). Five online rounds before and after (incl. flush).
 
 | Table (sites) | Bytes per gate before | after | Ratio | After, itemized: keys / bits / opening / square MAC words / square openings |
 |---|---:|---:|---:|---|
@@ -166,7 +166,7 @@ Bytes are exact (sums over the three custodians, online + offline). Rounds are t
 
 ### Sarvam-30B MoE layer 1 (`sarvam_moe_3proc`, whole layer: router, top-k, shared and routed experts, splines on `spline_v2`)
 
-`validation/results/sarvam_moe_rns_overhead.json` (dd2744e, timing job). PIR and ORAM strategies have no two-plane construction yet and refuse without `--trunc-bits`.
+`validation/results/sarvam_moe_rns_overhead.json` (26a92d4, timing job). PIR and ORAM strategies have no two-plane construction yet and refuse without `--trunc-bits`.
 
 | T | Strategy | Fp61 (bit-dealt) | Rounds | Two planes | Rounds | Bytes ratio | max abs err Fp61 / Zm | Client MAC |
 |---:|---|---:|---:|---:|---:|---:|---|---|
@@ -208,7 +208,7 @@ Total: 15,243.5 MB and 1,109 stage rounds (bit-dealt) against 1,694.9 MB and 384
 
 ### Ternary Bonsai 2.5 27B layer 0, Mode A, 48 tokens (the baseline's shape)
 
-`validation/results/bonsai27b_3proc_rns_overhead_t48.json` (35fd9c0, timing job on 8 reserved cores). The `--trunc-bits` run reproduces the baseline: 96,313.3 MB (the bit-dealt-spline baseline in `notes/bonsai27b-3proc-malicious.md` is 96.30 GB). Two planes: **10,523.3 MB, 9.15x fewer bytes**; 1,349 -> 464 stage rounds (2.9x); wall 501.9 s -> 68.5 s (7.3x). Output against the f64 reference: cos `0.9999992` / `0.9999991`, max abs error `0.047` / `0.060`; client MAC ok in both; `rns_stat_dist` `4.7e-13`.
+`validation/results/bonsai27b_3proc_rns_overhead_t48.json` (cf76aba, timing job on 8 reserved cores). The `--trunc-bits` run reproduces the baseline: 96,313.3 MB (the bit-dealt-spline baseline in `notes/bonsai27b-3proc-malicious.md` is 96.30 GB). Two planes: **10,523.3 MB, 9.15x fewer bytes**; 1,349 -> 464 stage rounds (2.9x); wall 501.9 s -> 68.5 s (7.3x). Output against the f64 reference: cos `0.9999992` / `0.9999991`, max abs error `0.047` / `0.060`; client MAC ok in both; `rns_stat_dist` `4.7e-13`.
 
 | Stage | Bits MB | Rounds | Two planes MB | Rounds | Ratio |
 |---|---:|---:|---:|---:|---:|
@@ -233,7 +233,7 @@ Where the 10.5 GB goes: `silu_mlp` 4.92 GB and `silu_conv` 2.70 GB and `gated_no
 
 ### Ternary Bonsai 2.5 27B layer 0, Mode A, 48 tokens, with `spline_v2`'s batched checks
 
-`validation/results/bonsai27b_3proc_rns_overhead_t48_spline_batched.json` (db582e7, timing job on 8 reserved cores, same binary for both runs, same box as the run above). `--trunc-bits` again 96,313.3 MB (identical: it does not use `spline_v2`). Two planes: **5,742.5 MB**, against 10,523.3 MB before the batching (**1.83x**) and **16.77x** fewer bytes than `--trunc-bits` (was 9.15x). Stage rounds 464, unchanged. Wall 68.4 s (`--trunc-bits` 497.0 s). Output against the f64 reference: cos `0.9999992`, max abs error `0.053`; client MAC ok.
+`validation/results/bonsai27b_3proc_rns_overhead_t48_spline_batched.json` (4b96b1b, timing job on 8 reserved cores, same binary for both runs, same box as the run above). `--trunc-bits` again 96,313.3 MB (identical: it does not use `spline_v2`). Two planes: **5,742.5 MB**, against 10,523.3 MB before the batching (**1.83x**) and **16.77x** fewer bytes than `--trunc-bits` (was 9.15x). Stage rounds 464, unchanged. Wall 68.4 s (`--trunc-bits` 497.0 s). Output against the f64 reference: cos `0.9999992`, max abs error `0.053`; client MAC ok.
 
 | Stage | Bits MB | Rounds | Two planes before MB | Two planes now MB | Rounds | Ratio to bits |
 |---|---:|---:|---:|---:|---:|---:|
@@ -252,7 +252,7 @@ Where the 10.5 GB goes: `silu_mlp` 4.92 GB and `silu_conv` 2.70 GB and `gated_no
 | `gates_beta_g` | 120.8 | 30 | 25.3 | 12.2 | 10 | 9.9x |
 | `input_auth` | 5.9 | 1 | 11.8 | 11.8 | 1 | 0.5x |
 
-The spline stages roughly halve, as the per-gate measurement predicts (`2.11x` on the `quad256` tables, section 7); the rest is the two-plane products and the stages' truncations. The same run showed that the driver's two-plane malicious-dealer test (`rs_blend` on custodian 0) no longer fired on one-slot keys (`ACCEPTED (check failed to fire)`); fixed in e012cac (on one-slot keys `rs_blend` is the two-point key), which does not change any byte count above.
+The spline stages roughly halve, as the per-gate measurement predicts (`2.11x` on the `quad256` tables, section 7); the rest is the two-plane products and the stages' truncations. The same run showed that the driver's two-plane malicious-dealer test (`rs_blend` on custodian 0) no longer fired on one-slot keys (`ACCEPTED (check failed to fire)`); fixed in 6b3f55c (on one-slot keys `rs_blend` is the two-point key), which does not change any byte count above.
 
 ## 9. The degree-0 spline proposal, checked against `spline_v2`
 

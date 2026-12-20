@@ -51,7 +51,7 @@
   "threads_per_process": 2,
   "tokens": 48,
   "before": {
-   "source": "commit e7c52ff (semi-honest primitives)",
+   "source": "commit 26cf8e4 (semi-honest primitives)",
    "runs": [
     {
      "wall_ms": 19203.7,
@@ -84,7 +84,7 @@
    ]
   },
   "after": {
-   "source": "commit 41c5d94 (authenticated shares)",
+   "source": "commit f5176cd (authenticated shares)",
    "runs": [
     {
      "wall_ms": 26917.9,
@@ -174,9 +174,9 @@
  "idle_build_box_48_tokens": {
   "what": "honest Mode A, 48 tokens, 3 custodian processes x 8 threads on a 32-core build box (load average about 10 at the end), two runs each",
   "revs": {
-   "e7c52ff": "semi-honest",
-   "dc56949": "first MAC layer",
-   "06c1cda": "verified gates, all checks",
+   "26cf8e4": "semi-honest",
+   "1e9f3ea": "first MAC layer",
+   "4285a6d": "verified gates, all checks",
    "06c1cda_norange": "verified gates without precondition range checks",
    "06c1cda_df": "verified gates, --dealer-free"
   },
@@ -263,21 +263,21 @@
    }
   },
   "summary": {
-   "e7c52ff": {
+   "26cf8e4": {
     "wall_s_mean": 16.2,
     "peer_GB": 1.8,
     "bytes_ratio": 1.0,
     "wall_ratio": 1.0,
     "rounds": 722
    },
-   "dc56949": {
+   "1e9f3ea": {
     "wall_s_mean": 24.5,
     "peer_GB": 2.5,
     "bytes_ratio": 1.39,
     "wall_ratio": 1.51,
     "rounds": 911
    },
-   "06c1cda": {
+   "4285a6d": {
     "wall_s_mean": 56.2,
     "peer_GB": 10.87,
     "bytes_ratio": 6.03,

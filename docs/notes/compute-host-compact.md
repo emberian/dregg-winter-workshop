@@ -13,7 +13,7 @@ had performed both exits on hbox.
 
 ## Predict before running
 
-[Predictions](compute-exit-model.md) were recorded at ba969a6a5 before
+[Predictions](compute-exit-model.md) were recorded at 1a500e554 before
 the independent reader inspected the implementation. Start with these
 pairs. Ask what the other participant can still know before consulting
 the trace.

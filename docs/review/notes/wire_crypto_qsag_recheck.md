@@ -1,7 +1,7 @@
-# recheck at c1f8da4d
+# recheck at 11c051fc
 
 ## Part 1
-1. Pool spend runnable alone: FIXED (d1bd2a75). qsag treasury.rs require_matching_pool_deposit (fn ~214-276), called from the
+1. Pool spend runnable alone: FIXED (23f4e578). qsag treasury.rs require_matching_pool_deposit (fn ~214-276), called from the
    opcode-6 arm (~315-325), before any state change. Checks: current top-level ix program == qsag (blocks CPI wrapper), next
    ix exists, recipient.owner == next program, 5 metas, data == [18,1,id_leaf], pool PDA ["anonpool",pool_id] under next
    program, pool/vault/qsag_vault/qsag_program/sysvar keys and flags. Instructions::try_from checks sysvar address
@@ -16,9 +16,9 @@
    qsag to dreggference opcodes. Plain opcode 1 still exists but needs a signature over the non-pool tag.
 2. Leaf-order griefing: OPEN (unchanged, low, inherent to the latch: treasury.rs ~366-368, belt_latch.rs:391-394). Fix 1
    narrows it: a mempool observer can only replay a complete spend+deposit pair, so it can only reorder pairs it can see.
-3. Equivocation slot key lacks statement-type discriminator: OPEN (suspected, unchanged). slash.rs:186. d1bd2a75 adds
+3. Equivocation slot key lacks statement-type discriminator: OPEN (suspected, unchanged). slash.rs:186. 23f4e578 adds
    DRGSLSH2 deployment-bound signatures (program id + cluster genesis) which stop cross-cluster replay only. The program
-   still calls non-_in verifiers at ed448_slash.rs unless c1f8da4d switched (not re-read).
+   still calls non-_in verifiers at ed448_slash.rs unless 11c051fc switched (not re-read).
 
 ## Part 2: ZkSpineVault (program spine_vault.rs 671 lines read in full; wire spine_vault.rs lines 1-1350 read in full;
 host builders 1350-1838 and tests not read; sdk and svm_spine_vault.rs only skimmed)
@@ -76,5 +76,5 @@ funder must verify the address (spine_vault.rs :200-204).
  - Nullifier gap step (nft_gap_apply) and header fold math, lane Merkle and fold accumulator read and consistent.
 
 ## Not read
-wire spine_vault.rs 1350-1838 (host builders/tests), sdk spine_vault.rs, svm_spine_vault.rs bodies, c1f8da4d diff,
+wire spine_vault.rs 1350-1838 (host builders/tests), sdk spine_vault.rs, svm_spine_vault.rs bodies, 11c051fc diff,
 verifier program (dsig-solana-sbf) VK registration rules (assumed permissionless: INIT_VK), ScanEvidenceHeader internals.

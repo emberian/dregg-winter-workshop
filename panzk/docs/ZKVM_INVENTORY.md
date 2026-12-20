@@ -4,7 +4,7 @@ What every module of `panzk/crates/panzk-zkvm` is, which machine it runs on, wha
 calls it, and what Lean stands behind it. The companion plan is
 [`ZKVM_CONVERGENCE.md`](ZKVM_CONVERGENCE.md).
 
-Tree: `main` at `805ef369` (2026-12-09), with other agents editing `sem_vm.rs` and
+Tree: `main` at `378e9590` (2026-12-09), with other agents editing `sem_vm.rs` and
 `pointer_link*.rs` while this was read, so `sem_vm.rs` line numbers can be off by a few lines
 (the file went from 3,749 to 3,755 lines during the reading). Paths are relative to the
 workshop root; `src/` means `panzk/crates/panzk-zkvm/src/`, `PZ/` means `panzk/lean/PanZk/`.

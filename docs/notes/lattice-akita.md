@@ -9,7 +9,7 @@ renamed: `co_akita71` is `co_outerlab71`, `SlabAkita*` is `SlabOuterLab*`, `Akit
 otherwise means the published scheme.
 
 Evaluation by the `lattice` seat. Read-only on code; parameters and protocols unchanged.
-Sources: the tree at `93536500b` plus the uncommitted working set; the Akita paper (ePrint
+Sources: the tree at `f038f8e2a` plus the uncommitted working set; the Akita paper (ePrint
 2026/1983, revision 4, 2026-11-23); the Whiteout paper (`people.cs.georgetown.edu/jthaler/whiteout.pdf`,
 2026-12-17); the Akita book and README (github.com/LayerZero-Labs/akita); issue akita#120;
 PR a16z/jolt#2349; the announcement thread (x.com/SuccinctJT/status/2133639240550330805);
@@ -23,7 +23,7 @@ Greyhound family, not a descendant of the LayerZero code:
 
 * First appearance: `~/dev/dsig-v2` commit `18d1b3b` (2026-11-28, ember's agents), "Sub-64 KiB
   Multi-Tier Akita / LaBRADOR Outer Lattice PCS over `Z_p61[X]/(X^64+1)`". Imported into the
-  workshop at `ee850ac25` (2026-12-05). No file in the tree cites ePrint 2026/1983, LayerZero,
+  workshop at `6d09caa72` (2026-12-05). No file in the tree cites ePrint 2026/1983, LayerZero,
   Greyhound or Hachi (grep over `dsig-v2/crates`, `dsig-v2/lean`, `docs`); the only Hachi
   citation is `docs/foundations/stream-code.md:43`. The name was borrowed; the code was not.
 * The ring moved from `X^64+1` (64 NTT slots) to `Phi_71` early on; `ring64.rs` survives only under

@@ -105,7 +105,7 @@ prices.
 ### The same slot with hbox's GPU
 
 gpu-sidecar-2's run of `one_slot_every_part` with `SOLANA_BLOCK_GPU=1` and one host thread on hbox
-(RX 6750 XT, HEAD 0676114da plus the working tree of 07:00, load 8; log
+(RX 6750 XT, HEAD 01877cdfa plus the working tree of 07:00, load 8; log
 `hbox:/tank/lanes/gpuprover/run/gpu-sidecar-2/sb2.log`; the compare run `sb1.log` found every part
 equal to the CPU's). The bank witness is the step's run order here.
 
@@ -120,15 +120,15 @@ equal to the CPU's). The bank witness is the step's run order here.
 The proofs now take **9.1 s a slot** of one host thread and the GPU, so the keep-up count is set
 by what still runs on the CPU: the Lean witness emitters (Ed25519 vectors 39 ms a signature, 43 s
 for this slot; the certificate's copies at most 28 s) and the estimated parts (30.5 core-s). With
-those, 124.6 core-seconds a slot: 311 cores and about 23 GPUs at 400 ms. Since this run, 801b7891f
-brings Ed25519 to 0.60 s warm and dfb85d383 the bank step to 1.9 s at 16 threads.
+those, 124.6 core-seconds a slot: 311 cores and about 23 GPUs at 400 ms. Since this run, 7a64a2f7c
+brings Ed25519 to 0.60 s warm and 4b46dc63d the bank step to 1.9 s at 16 threads.
 
 ### Every witness in the process, on the GPU and on hbox's CPU
 
 The same slot with no input read from a file except the epoch's key copies: the certificate's
-copies (02c0b1f12), the Ed25519 vectors (f195b074c) and the bank witness (d2e5ff7ac) are
+copies (32b0071a5), the Ed25519 vectors (ddc3344d7) and the bank witness (688c8b1cc) are
 computed for the slot by the run, and the sidecar proofs open at rate 1/4 off chain
-(48a69bfdb). gpu-stream's runs on hbox, HEAD dc3a2eb87 with dsig-slab and dsig-vulkan at HEAD
+(894605644). gpu-stream's runs on hbox, HEAD 32e3bf446 with dsig-slab and dsig-vulkan at HEAD
 (another lane's uncommitted edits there made the bank step's GPU proof fail its receiver),
 RX 6750 XT on AMDVLK in the COMPUTE power profile, 2026-12-18 13:20-13:40. The box was not
 otherwise loaded; the load beside each run is mostly the run itself. Logs in
@@ -155,7 +155,7 @@ signature Merkle roots 1.6, the Ed25519 link 1.05, BlockId opening 0.05: **31.6 
 one host thread (30.7 s on the CPU alone). **Throughput**, from
 `consecutive_slots_in_parallel_keep_a_finite_lag` (each slot's work computed again, then its
 proofs received; the throughput is over the second half of the finishes with every slot queued
-at once), measured at 9aff18483 on 2026-12-19, 14:57 to 16:13: a `measure`-profile binary built
+at once), measured at ba727c739 on 2026-12-19, 14:57 to 16:13: a `measure`-profile binary built
 on hbox from an export of that commit (its tracked files under `dsig-v2/crates` and
 `panzk/crates` compared blob by blob with the commit's), the 2^32-bit bank step of
 `/tank/lanes/solblock`, the RX 6750 XT in the COMPUTE power profile, hbox's load 0.1 to 4.1 at
@@ -178,7 +178,7 @@ process's pool, which the workers share.
 | AMDVLK, 1, 1 | 0.239, 0.252, 0.236 | 0.232, 0.276, 0.219 | 4.0 to 4.2 s | none | 10.3 | `s1-amdvlk-w1-t1-r{1,2,3}.log` |
 | AMDVLK, 2, 1 | 0.333, 0.291, 0.319 | 0.274, 0.252, 0.281 | 6.1 to 6.5 s | 11.7, 12.4, 11.9 s | 7.5 to 8.6 | `s1-amdvlk-w2-t1-r{1,2,3}.log` |
 | AMDVLK, 4, 1 | 0.343, 0.312, 0.316 | 0.289, 0.353, 0.304 | 9.9 to 10.7 s | 41.4, 42.7, 38.9 s | 7.3 to 8.0 | `s1-amdvlk-w4-t1-r{1,2,3}.log` |
-| CPU, 2 workers, 16 threads, dc3a2eb87 on 12-18, profile not recorded | 0.034 | | 56.5 s | | 73 | `gpu-stream/c2.log` |
+| CPU, 2 workers, 16 threads, 32e3bf446 on 12-18, profile not recorded | 0.034 | | 56.5 s | | 73 | `gpu-stream/c2.log` |
 
 On RADV the two runs of a setup differ by at most 5% received and 7% proved only, so its steps
 from one worker to two (0.257 to 0.394) and to four (0.485) are measured. The pool's size is
@@ -192,18 +192,18 @@ with 16 threads takes 3.64 to 3.67 s with the receiver (certificate 225 to 242 m
 inputs 161 to 164, Ed25519 proof 624 to 669, bank witness 483, bank proof 1,477 to 1,504,
 receive 639 to 643). With arrivals every 1.25 / throughput the lag stays flat: 3.5 to 4.1 s at
 one worker (arrivals every 4.8 to 4.9 s), 3.7 to 6.2 s at four (every 2.6 s). A `cargo test`
-binary's times are not these: since 99664c52f the test profile runs the whole compiled witness
+binary's times are not these: since 3b3f468d9 the test profile runs the whole compiled witness
 check before each bank proof (`prover_check` under debug assertions), 6.8 s on this step.
 
 With one worker the GPU service's queue holds work 38 to 41% of the received stream (3,741 jobs
-in 23 to 25 s, its thread busy 46 to 50%): the card waits on the host parts. Since 7878bdf9c
+in 23 to 25 s, its thread busy 46 to 50%): the card waits on the host parts. Since 7954b04b1
 every device buffer is
 charged to the account of the proof phase that allocated it, and each phase reserves its bytes
 before its device work starts: a sidecar proof (Ed25519 batch, epoch table, certificate, pairing)
 its peak from exact formulas (on slot 482,658,308 the Ed25519 batch reserves 4.62 GB and peaks at
 4.62 GB with its domain resident), granted by the GPU service in arrival order when the card has
 room; an allocation past a phase's estimate is `OverEstimate`, a phase that can never fit is
-`NoRoom`. Since bf6386287 a slab proof (the bank step) has no formula and reserves the whole card:
+`NoRoom`. Since 09ec38149 a slab proof (the bank step) has no formula and reserves the whole card:
 it waits until no other phase holds memory and then takes all the room there is, so slab proofs
 run one at a time and a sidecar phase that arrives after a waiting slab proof queues behind it.
 Outside every account sit the idle buffer pool (uncapped; evicted oldest first when an
@@ -211,12 +211,12 @@ allocation would pass the capacity, the device-local heap less a 64th), the side
 twiddle domains (evicted least recently used unless an open phase holds them), and buffers a
 closed phase left behind, which count as fixed until freed. A thread with no reservation gets
 only the room the accounts leave, and an allocation past it is `OverEstimate` at once (phase "no
-phase"), not a wait. At 9aff18483 the stream passes at 1, 2 and 4 workers on RADV and AMDVLK
+phase"), not a wait. At ba727c739 the stream passes at 1, 2 and 4 workers on RADV and AMDVLK
 with no `OverEstimate`, `NoRoom` or `DeviceFull` in the 30 runs above (8 workers not run). The
 whole-card reservation bounds the throughput: on RADV at 4 workers and 4 threads the slab proofs
 hold the card 1.4 s each and wait 33 s in all for it over 18 reservations, a slot's bank proof
 takes 3.6 to 3.8 s under load against 1.5 s alone, and the queue holds work 67 to 68% of the
-stream. bf6386287's commit message gives 0.254 / 0.284 slots/s at 2 workers and 8 threads and a
+stream. 09ec38149's commit message gives 0.254 / 0.284 slots/s at 2 workers and 8 threads and a
 re-run of that commit 0.122 to 0.140 / 0.152 to 0.213, and neither is that commit on a quiet
 box: the message's binary was built from a working tree with 53 files modified by other lanes
 and ran 4 slots (a rate over 2 finishes) at load 27 to 37, and the re-run was the committed tree
@@ -228,16 +228,16 @@ keeps it holding work 1.4 to 1.5 s (40% of 3.86 s at one worker, 67% of 2.05 s a
 witnesses set the box count. The workers x threads sweep on the CPU (1, 2, 4 workers) was not run.
 
 Before and after each change, on the rows it moves (the earlier figures are the table above
-and sb2's run of 0676114da at load 8; today's are `q3.log`, one host thread):
+and sb2's run of 01877cdfa at load 8; today's are `q3.log`, one host thread):
 
-* rate 1/4 off chain (48a69bfdb): certificate 752 to 186 ms, epoch table 2,130 to 660 ms,
-  Ed25519 1,806 to 605 ms (with 801b7891f's kernels); proof bytes 582,158 to 893,422,
+* rate 1/4 off chain (894605644): certificate 752 to 186 ms, epoch table 2,130 to 660 ms,
+  Ed25519 1,806 to 605 ms (with 7a64a2f7c's kernels); proof bytes 582,158 to 893,422,
   538,570 to 867,370 and 339,824 to 521,712.
-* parity link up to 8,192 copies (23aabf6e3): the slot's 1,110 signatures link in one batch;
-  the link's estimate is 0.95 ms a signature, 1.05 core-s (f9de16b0d), where it had no price.
-* bank run order (d2e5ff7ac): bank witness 76,397 ms by the generic solver on a bench core to
+* parity link up to 8,192 copies (efba139a0): the slot's 1,110 signatures link in one batch;
+  the link's estimate is 0.95 ms a signature, 1.05 core-s (a2309eac5), where it had no price.
+* bank run order (688c8b1cc): bank witness 76,397 ms by the generic solver on a bench core to
   532 ms.
-* witnesses in the process (f195b074c, 02c0b1f12): Ed25519 vectors 57.1 core-s (the Lean
+* witnesses in the process (ddc3344d7, 32b0071a5): Ed25519 vectors 57.1 core-s (the Lean
   emitter, Mac) to 0.18 s; certificate copies at most 27.9 core-s to 0.18 s.
 * the GPU: the proved parts of a slot 30.7 s at 16 threads on the CPU to 3.5 s with the GPU,
   and 5.6 s with one host thread; core-seconds a slot (proved, one thread) 124.6 with the
@@ -251,7 +251,7 @@ written.
 
 `panzk_zkvm::solana_slot` holds the slot as one object with one byte form: the shared fields (the
 certificate, the BlockId opening, the block's 802 entries with their 804 transactions) and the four
-proofs, each in its own wire form after its length (`SlotReceipt::to_bytes`, `SLOTRCP1`; e6998a086).
+proofs, each in its own wire form after its length (`SlotReceipt::to_bytes`, `SLOTRCP1`; aab6d28ed).
 One receiver reads the bytes, runs the Lean receiver `Solana.SlotReceipt.receive` compiled and linked
 into the process (feature `lean-native`; no child process) and checks every proof on the public inputs
 it returns. Those inputs are the certificate's message, bits and signature; the epoch's ranked keys;
@@ -267,7 +267,7 @@ The file: `slot-receipt prove` wrote 4,066,128 B (persvati `/home/ember/mdpool/s
 `slot-receipt prove --root <repo> --slot 482658308 --carrier 482658310 --bank-dir <solblock dir> -o <file>`,
 36 s wall at 8 threads, 8.4 GB peak). `slot-receipt receive` on persvati's bench CPU 1 (bench mode,
 4,000 MHz, load 4.3, one thread), the third of three receives in one process, with the user-mode
-instructions of each part (6584372d4):
+instructions of each part (ef5e42127):
 
 | part | bytes | receive ms | instructions |
 |---|---|---|---|
@@ -290,7 +290,7 @@ instructions of each part (6584372d4):
 * Against the process receiver (sf-bundle, persvati CPU 0, not a bench core): the Lean part was
   1,953 ms, almost all module initialization (2.1 s, 1.66 GB) of circuits it never ran. Its
   definitions now sit in modules that import no circuit (`Solana.AlpenglowRun`,
-  `Solana.SlotReceive`; 898d8955b), and it is linked. What remains, 192.5 ms, is parsing the 804
+  `Solana.SlotReceive`; e4b695f2c), and it is linked. What remains, 192.5 ms, is parsing the 804
   transactions and recomputing the proof of history over lists; a `csimp` `ByteArray` SHA-256 proved
   equal to `Dsig.Sha256.sha256` would cut it.
 * The 4,073,136 B of the earlier table was a sum of `byte_len`s from another proving run. Sidecar
@@ -298,7 +298,7 @@ instructions of each part (6584372d4):
   `byte_len` left out its members' count words; the encoding's length is now `byte_len` for every
   proof and the file is the sum of its parts.
 * The bank step's receive time is the per-slot key's weights. sf-leaf counted 50.6 M
-  extension-field products on slot 308 (9efa14dee), and 49.7 M of them are the key's weights:
+  extension-field products on slot 308 (7ec5897cb), and 49.7 M of them are the key's weights:
   wiring 45.1 M and word rows 4.5 M; at 2,315 ms that is about 46 ns a product on this core.
   `bankstep`'s slot-independent key removes it. At the chain rows the bank proof is 412,576 B
   (sf-leaf), 385,000 B with the claim batch; `Destination::Chain` is one argument away in

@@ -115,7 +115,7 @@ recorded EPYC figures are.
 ### Current state: one submission, int8 GEMM, both relinearization modes
 
 Taken with the host nearly idle (load average 1 to 9, the upper end from this benchmark's own CPU side), AMDVLK,
-the binary at `60a4f6d`. Device times are wall times of the driver call; the kernel breakdowns inside a batch are
+the binary at `524f4d5`. Device times are wall times of the driver call; the kernel breakdowns inside a batch are
 GPU timestamp intervals. CPU times are the same functions on the i9-12900 (22 threads) and on the 32-core EPYC
 (per-phase run of the same benchmark; see below).
 
@@ -264,7 +264,7 @@ result crosses back.
 ### The per-phase EPYC baseline
 
 `c127_gpu_fhe_bench --cpu-only --n 512 --k1 285 --rank 32` on the EPYC-Milan (32 dedicated vCPU, all used), at
-`407193f`, through the build queue; copied into `validation/results/gpu_fhe_rx6750xt.json`
+`e09725d`, through the build queue; copied into `validation/results/gpu_fhe_rx6750xt.json`
 (`cpu_baseline_epyc_milan_32_vcpu`). The box was not idle: load average 6.9 before the run and 12.7 after.
 
 | Phase | EPYC ms | i9 ms (idle, final run) | Device ms |
@@ -289,7 +289,7 @@ tensor GEMMs. Its 3,085 ms whole pass is below the 5,035 to 5,055 ms recorded in
 `validation/results/c127_ctct_lora.json` on the same machine because the CPU path has been optimized since then.
 Against this per-phase EPYC run the device pass is 36 times faster (`HybridR2`, one submission).
 
-Until `abd8bf4` the device `mod_down` row ran on an uninitialised accumulator (pooled device memory) while the CPU
+Until `19d5a74` the device `mod_down` row ran on an uninitialised accumulator (pooled device memory) while the CPU
 row ran on a real one; it now gets a device copy of the CPU's accumulator, made before its clock starts. The
 time did not move (8.90 ms before, 8.98 ms after), since the kernels have no data-dependent branches beyond
 conditional subtractions, but the row was not a same-input comparison and is now.

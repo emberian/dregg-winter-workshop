@@ -81,8 +81,8 @@ high ones (1,024 positions: 9 word variables and the share).
 History. At (4, 3, 3) the screen could not pass on any tape: split after 7
 folds it had 130 columns for at least 195 rows, and split at 6 the second
 tree's rows needed two high rows each. At (6, 3) over 2^14 words no 64-word
-block was free and every tape failed the root check. From 4cb206b57 to
-b7217abb3 the prover committed 2^15-word shares whose upper half no gate
+block was free and every tape failed the root check. From f68e7024a to
+f5f5f355a the prover committed 2^15-word shares whose upper half no gate
 read, opened at (7, 3) and then (6, 4); the larger table cost proving time
 and the 64-symbol first-tree rows cost fold gas. The (5, 4) layout above
 replaced it on 2026-12-17.

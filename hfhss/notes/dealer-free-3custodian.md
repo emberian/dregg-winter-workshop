@@ -152,7 +152,7 @@ online `3.43 s`). Full-layer numbers on the build box are in
 `validation/results/bonsai27b_3proc_epyc_milan_*.json`.
 
 **Re-randomised product correlations (removed).** Round 2 had `d` deal product correlations and `a`, `b` shift them
-by offsets only they held. Since `07cd4fc` the products come from the verified PCG instead (section 8), and the shift
+by offsets only they held. Since `c44aea3` the products come from the verified PCG instead (section 8), and the shift
 path and its Lean model are deleted.
 
 **What a malicious helper can do in the DKG.** It controls only B's commodity shares (bit products, OLEs) and the
@@ -189,7 +189,7 @@ Helper tamper classes: `dkg_product` and `dkg_ole` (rejected by the DKG sacrific
 evaluators, with sacrificed arithmetic shares of every bit. `p61_pad` gives a `Z_p61 -> Z` unwrap pad without a
 comparison (`h + 1 = 2^60`). It is not used by the verified truncation, whose floors stay dealt (see below).
 
-**qwen35 at the worst-case Delta** (`e85d01e`). Both 3-custodian paths now encrypt and decrypt with
+**qwen35 at the worst-case Delta** (`80723d2`). Both 3-custodian paths now encrypt and decrypt with
 `JointRoundParams::worstcase_3c(K)`: `Delta = 2^21` (window `+-20,874,497`) for gate/up and `Delta = 2^23`
 (window `+-5,218,624`) for down. Round-trip tests at both widths include the window edges, and the control decrypts the
 same ciphertext with `2^20` parameters. Each projection records `msg_abs_max` against `msg_window`.
@@ -211,7 +211,7 @@ correlations).
 ## 6a. Build-box measurements
 
 **48 tokens, Mode A, epyc_milan, 8 threads per process** (`bonsai27b_3proc_epyc_milan_dealer.json`,
-`bonsai27b_3proc_epyc_milan_dealer_free.json`, commit `5a27b40`):
+`bonsai27b_3proc_epyc_milan_dealer_free.json`, commit `f5989be`):
 
 | | Rotating dealer | `--dealer-free` |
 |---|---:|---:|
@@ -223,11 +223,11 @@ correlations).
 | preprocessing | none | 349 s, 10.6–14.5 GB per custodian |
 
 The online cost is unchanged. The preprocessing cost was dominated by `dpf_dkg3` running on one thread while each
-process had eight. `c8277b2` parallelises the per-gate work and drops the unneeded `Z_{2^128}` products for the high
+process had eight. `81a1830` parallelises the per-gate work and drops the unneeded `Z_{2^128}` products for the high
 bits of `u`. The rerun at that commit (`bonsai27b_3proc_epyc_milan_dealer_free_parallel.json`, epyc_milan, 8 threads, the box under
 load 7-12) gives preprocessing **258 s** (from 349 s) and 9.0-11.9 GB per custodian (from 10.6-14.5 GB), online
 53.1 s, cos 0.9999991, client output MAC ok. The `mpc.rs:338` MAC-check panics at the end of that log come from the
-binary's built-in malicious-dealer test, which runs in dealer mode after the measured run and must abort. `017b34b`
+binary's built-in malicious-dealer test, which runs in dealer mode after the measured run and must abort. `cbd8385`
 adds a serial-vs-parallel test (identical material and traffic) and makes the worker count per calling thread.
 
 **Malicious suite with `--dealer-free`** (epyc_milan, 2 tokens, `bonsai27b_3proc_malicious_suite_dealer_free.json`):
@@ -237,7 +237,7 @@ dealer-free mode because no dealer generates spline keys there; its counterparts
 why the file reports its overall pass flag as false; marking the class not applicable is a change to the suite code (asked of
 the malicious lane). The Mode B body and decryption-share deviations remain accepted (open gaps of that lane).
 
-**qwen35 at the worst-case Delta** (i9-12900, `qwen35_dark_pouw_e2e*.json`, commit `e85d01e`): the largest
+**qwen35 at the worst-case Delta** (i9-12900, `qwen35_dark_pouw_e2e*.json`, commit `80723d2`): the largest
 decrypted messages are `11,797,078` (gate) and `9,407,334` (up) against the `+-20,874,497` window, and `579,694`
 (down) against `+-5,218,624`. Top-1 tokens are unchanged (Paris, the, inf). Logit cosines are within `1e-7` of the
 `Delta = 2^20` run, and SwiGLU cosine is `0.99982` (V1 and V2). So the real messages fit the worst-case windows.
@@ -252,7 +252,7 @@ bound into every zero-share label, so a custodian out of step breaks the shares 
 share of `z = F(x, y)` covers the nine component products once; its MAC share of `z` needs `Delta_i z_i`, which it
 cannot form, so it re-shares `z_i` (one message per custodian); `d` hands its shares to `a` masked by a zero share.
 
-**Why the first version was not secure (`cde0831`, `pcg_oracle`).** Through its re-share a custodian can give its
+**Why the first version was not secure (`cd2e9ac`, `pcg_oracle`).** Through its re-share a custodian can give its
 own product share any value with a consistent MAC, and the primitive's sacrifice coin came from the `a`-`b` pair seed,
 which the cheating evaluator holds, so it adapted its sacrifice share.
 
@@ -260,12 +260,12 @@ which the cheating evaluator holds, so it adapted its sacrifice share.
 `pcg_corr`:
 - the coin is the hash of fresh OS randomness from `a` and `b` and the call index, so it comes from no party's seed;
 - `b` sends its contribution only after `d`'s release byte, and `d` sends that only after it has `a`'s re-share
-  (`cbb9978`), so every share is bound before the coin is visible to anyone who could still change one
+  (`2cf1fd1`), so every share is bound before the coin is visible to anyone who could still change one
   (`pcg_rush`: an `a` that reads the coin first wins under the old order, `--weaken pcg_order`, and cannot under the
   release order);
 - the evaluators open `rho = t X - X_2` MAC-checked and zero-test `sum_e tau_e (t Z - Z_2 - F(rho, Y))_e` by MACs
   only (`record_test`), since a value-only test lets the cheater cancel the residual in its own reported share;
-- the primitive's own sacrifice is skipped for PCG products (`4be35b9`): running both opened `t X - X_2` and
+- the primitive's own sacrifice is skipped for PCG products (`deedb20`): running both opened `t X - X_2` and
   `t' X - X_2`, which give the mask `X` and with it the input (review finding; test
   `evaluator_recovers_mul_input_when_the_pcg_sacrifice_mask_is_opened_twice`).
 
@@ -276,7 +276,7 @@ missing MAC key part), at most `3 N^2` of `N^3` triples pass the MAC-only test (
 (`sacrifice_accepts_error_chosen_after_coin`, `sacrifice_mac_accepts_error_chosen_after_coin`). Not proved: the
 release order itself and the hash as a random oracle.
 
-Attack checks at `97ccde6` (epyc_milan, 2 tokens, 4 threads; `validation/results/bonsai27b_3proc_dealer_free_checks.json`,
+Attack checks at `1f9728a` (epyc_milan, 2 tokens, 4 threads; `validation/results/bonsai27b_3proc_dealer_free_checks.json`,
 script alongside): `pcg_oracle`, `pcg_rush`, `dfbit_pair`, `pcg_handoff`, `pcg_reshare` and `pcg_desync` abort
 against the current construction; `pcg_oracle` with `--weaken pcg_verify`, `pcg_rush` with `--weaken pcg_order` and
 `dfbit_pair` with `--weaken mac` complete; `--dealer-free --trunc-dual` is refused before READY. The honest run
@@ -320,7 +320,7 @@ Each item is an obligation on the 3-custodian path, with the construction that c
   leave the online path, at about 144 us and 976 bytes of pool per mask (737 k masks at t=2). The comparison is
   narrow: on loopback, and the dealer arm deals inline on its online clock while the prefilled arm pays before
   the input, so the online ratio favours dealer-free; the 1 ms latency cells at t=8 are pending (the first attempt
-  was OOM-killed by whole-pool generation, fixed in `e8ed525`). Open cost: mask generation (two verified products
+  was OOM-killed by whole-pool generation, fixed in `39339a7`). Open cost: mask generation (two verified products
   per bit, 61 bits per mask) dominates preprocessing.
 - **`--dealer-free` is opt-in.** It becomes the default once the study and the attack checks at the current commit
   are archived.

@@ -1,6 +1,6 @@
 {
  "machine": "shared laptop, 2 threads, other jobs running",
- "commit": "9b4f4c8",
+ "commit": "3dd3267",
  "dims_k_n_t": [
   6144,
   5120,

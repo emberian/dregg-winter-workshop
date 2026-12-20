@@ -993,7 +993,7 @@ impl Party {
             (ch * CH..((ch + 1) * CH).min(n))
                 .map(|i| {
                     let t = tab(i);
-                    // the evaluator's root has its control bit cleared; `from_cw_bytes` refuses a root with it set (2ea20cf)
+                    // the evaluator's root has its control bit cleared; `from_cw_bytes` refuses a root with it set (d934584)
                     let mut root = roots[i];
                     root[0] &= 0xfe;
                     let key = VdpfKey::from_cw_bytes(t.k_bits, 2 * l, party_bit, root, &off[i * kb_cw..(i + 1) * kb_cw]).expect("cw");
@@ -1105,7 +1105,7 @@ impl Party {
                 (chn * CH..((chn + 1) * CH).min(n))
                     .map(|i| {
                         let t = tab(i);
-                        // the evaluator's root has its control bit cleared; `from_cw_bytes` refuses a root with it set (2ea20cf)
+                        // the evaluator's root has its control bit cleared; `from_cw_bytes` refuses a root with it set (d934584)
                         let mut root = roots[i];
                         root[0] &= 0xfe;
                         let key = VdpfKey::from_cw_bytes(t.k_bits, 2 * l, party_bit, root, &cws[i * kb_cw..(i + 1) * kb_cw]).expect("cw");
@@ -1367,7 +1367,7 @@ impl Party {
                 (chn * CH..((chn + 1) * CH).min(n))
                     .map(|i| {
                         let t = tab(i);
-                        // the evaluator's root has its control bit cleared; `from_cw_bytes` refuses a root with it set (2ea20cf)
+                        // the evaluator's root has its control bit cleared; `from_cw_bytes` refuses a root with it set (d934584)
                         let mut root = roots[i];
                         root[0] &= 0xfe;
                         let key = VdpfKey::from_cw_bytes(t.k_bits, 2 * l, party_bit, root, &off[i * kb_cw..(i + 1) * kb_cw]).expect("cw");

@@ -204,7 +204,7 @@ linear-attention shape; synthetic inputs in the magnitudes measured on the real 
 
 The cost does not depend on the context length: the state is `d_k x d_v` whatever came before. Verified truncations
 (1.3-2.5 KB per element) are nearly all of it; the Freivalds checks are under 1% (3.3 MB of 446 MB at `C = 16`). The
-chunk end truncates every state entry once (after the merge in 3affc78; it was twice), which is why it dominates
+chunk end truncates every state entry once (after the merge in 718f7fd; it was twice), which is why it dominates
 small chunks; the in-chunk cost grows with the position `j` in the chunk. For comparison with the existing dark path's
 attention-free layer (`validation/results/bonsai27b_3proc_epyc_milan_dealer_native.json`, Bonsai 27B layer 0, a 48-token
 prefill from a zero state): its Gated-DeltaNet core stages (`gdn_forward_sub`, `gdn_gram`, `gdn_mix`, `decay_exp`,
@@ -216,8 +216,8 @@ against the decode's 1.9 MB per head per token at `C = 64`.
 
 Each class is one custodian deviating once; the real checker must abort at the check that targets it, and the
 weakened checker must let the same deviation through. Run at full width on epyc_milan (attention: `D = 256`, `T = 64`,
-row-maximum mode, at c954ff9, `validation/results/dark_attention_3proc_suite_epyc_milan.json`; GDN: 4 heads, `d = 128`,
-`C = 8`, at 58aa8be, `validation/results/dark_gdn_3proc_suite_epyc_milan.json`), all classes passing, and at small shapes on
+row-maximum mode, at 9ac12f2, `validation/results/dark_attention_3proc_suite_epyc_milan.json`; GDN: 4 heads, `d = 128`,
+`C = 8`, at 7860d41, `validation/results/dark_gdn_3proc_suite_epyc_milan.json`), all classes passing, and at small shapes on
 the Mac after every change.
 
 * Attention (`--suite`, 9 classes): forged forwards of the cached keys, cached values, new key, new value, query and
@@ -231,7 +231,7 @@ the Mac after every change.
   Freivalds and range checks. The output effect is reported, not required: a forged `S_0^T k` entry reaches `u`
   scaled by the token's cumulative decay.
 * `final_bit_dealer`: the dealer of the last truncation deals a non-bit mask bit with consistent MACs. The real
-  checker rejects it at the final flush; without that flush (the construction before 04ac2a0) the client's output MAC
+  checker rejects it at the final flush; without that flush (the construction before 07f352a) the client's output MAC
   accepts an output off by the injected amount.
 
 ## 7. Open

@@ -42,7 +42,7 @@
 //! it goes through the layer's batched MAC check. For `u = e_alpha` the binding check holds iff
 //! `alpha = -r_top (mod K)` (`mask_bound_key` in `lean/Hfhss/MaskBinding.lean`).
 //!
-//! An earlier version (commit f26863a) bound the key to a `W` the key dealer dealt from its own stream, so a
+//! An earlier version (commit 3a3d9a5) bound the key to a `W` the key dealer dealt from its own stream, so a
 //! corrupt dealer could shift the key and `W` together and pass; that is
 //! `a_shifted_key_with_matching_bits_passes_dealer_w_fails_tie` in `tests/mask_binding.rs`, with
 //! [`FaultInjection::legacy_dealer_w`] reproducing the old design.
@@ -129,7 +129,7 @@ pub struct FaultInjection {
     pub substitute_own_share: Option<(usize, usize)>,
     /// Evaluator changes one reported table coefficient after key evaluation.
     pub coefficient_delta: Option<(usize, usize, u64)>,
-    /// The design of f26863a: the key dealer supplies `W` (here: inputs `W_m` matching the key it generated); no
+    /// The design of 3a3d9a5: the key dealer supplies `W` (here: inputs `W_m` matching the key it generated); no
     /// bits, square checks or tie.
     pub legacy_dealer_w: bool,
     /// Weakened checker: skip the binding zero check `A - W`.
@@ -152,10 +152,10 @@ pub struct FaultInjection {
     /// [`Self::legacy_scalar_output`]: deal a 2PC Beaver triple whose product share for `b` is off by `delta`.
     /// Otherwise its only handle is its broadcast share of the first opening of the output product: off by `delta`.
     pub output_triple_delta: Option<(usize, u64)>,
-    /// The scalar output of f26863a..7d32103: the key dealer deals the `r_low` shares and the 2PC Beaver triples of
+    /// The scalar output of 3a3d9a5..648f188: the key dealer deals the `r_low` shares and the 2PC Beaver triples of
     /// the output polynomial, unchecked.
     pub legacy_scalar_output: bool,
-    /// The scalar output of 2272ab2: the value shares of the authenticated `[y]`, the key dealer's included, leave
+    /// The scalar output of 3385b30: the value shares of the authenticated `[y]`, the key dealer's included, leave
     /// the MPC without their MACs.
     pub legacy_output_shares: bool,
     /// Malicious key dealer (scalar gates): add `delta` to its share of the output. With

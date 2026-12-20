@@ -6,7 +6,7 @@
 # its definition; use_c_at_bool.art uses c, undefined there, at bool and
 # exports |- c = c. Neither records an axiom, so the name-based linker leaves
 # nothing open; the verified check refuses the pair because bool is not an
-# instance of bool -> bool. Before 08b9344 the exit status followed the
+# instance of bool -> bool. Before afd77ed the exit status followed the
 # name-based linker's open count, so this pair exited 0.
 #
 # Usage: tests/refused_link_exits_nonzero.sh [PANZK_ART]   (from lean/)

@@ -640,13 +640,13 @@ theorem zk_passkey_mac_hvzk {Fmac : Type} [Lean.Grind.Field Fmac] [Lean.Grind.Is
 
 /-! ## 8. Composed Joint 3-Commitment Staggered P-256 + VOLE + MAC-Link RBR & QROM-128 Soundness
 
-Concerns the retired `F_p` linked P-256 opening (its descriptor was deleted in 1a51e1381); the
+Concerns the retired `F_p` linked P-256 opening (its descriptor was deleted in b606afdc2); the
 passkey's P-256 half is now `dsig-sidecar`'s linked proof (`PanZk.Passkey.SidecarPasskeySound`).
 The current composition is `PanZk.Passkey.SidecarPasskeySound`. -/
 
 open Classical in
 /-- **Composed `ZkPasskeySystem` joint 3-commitment staggered RBR & QROM-128 soundness
-(`zk_passkey_joint_staggered_rbr_sound`).** Concerns the retired `F_p` linked P-256 opening (its descriptor was deleted in 1a51e1381); the
+(`zk_passkey_joint_staggered_rbr_sound`).** Concerns the retired `F_p` linked P-256 opening (its descriptor was deleted in b606afdc2); the
 passkey's P-256 half is now `dsig-sidecar`'s linked proof (`PanZk.Passkey.SidecarPasskeySound`).
 
 Unifies `zk_passkey_rbr_sound_qromS` (binary VOLE-in-the-head over `BinExt320` + 3-repetition
@@ -759,7 +759,7 @@ theorem zk_passkey_joint_staggered_rbr_sound
     exact ⟨hwhir, hkos, Or.inr (Or.inr hst)⟩
 
 open Classical in
-/-- Concerns the retired `F_p` linked P-256 opening (its descriptor was deleted in 1a51e1381); the
+/-- Concerns the retired `F_p` linked P-256 opening (its descriptor was deleted in b606afdc2); the
 passkey's P-256 half is now `dsig-sidecar`'s linked proof (`PanZk.Passkey.SidecarPasskeySound`).
  Concrete instantiation of `zk_passkey_joint_staggered_rbr_sound` at the deployed
 `p256LinkedCompressedSchedule` (`(20, 18, 13, grind=16)` 3-round `G`, `EvalCollapse` + 1-bit
@@ -837,7 +837,7 @@ theorem zk_passkey_compressed_staggered_rbr_sound
     qxVole qyVole eVole qxFp qyFp eFp r s hbinExtract hfpOrStack bsVole bsFp hbV hbF
 
 open Classical in
-/-- Concerns the retired `F_p` linked P-256 opening (its descriptor was deleted in 1a51e1381); the
+/-- Concerns the retired `F_p` linked P-256 opening (its descriptor was deleted in b606afdc2); the
 passkey's P-256 half is now `dsig-sidecar`'s linked proof (`PanZk.Passkey.SidecarPasskeySound`).
  Concrete instantiation of `zk_passkey_joint_staggered_rbr_sound` at the deployed `3752663`
 `p256LinkedJointSchedule_3752663` (`(21, 19, 14, grind=16)` 4-round `G`, certified by
@@ -915,7 +915,7 @@ theorem zk_passkey_joint_3752663_rbr_sound
     qxVole qyVole eVole qxFp qyFp eFp r s hbinExtract hfpOrStack bsVole bsFp hbV hbF
 
 open Classical in
-/-- Concerns the retired `F_p` linked P-256 opening (its descriptor was deleted in 1a51e1381); the
+/-- Concerns the retired `F_p` linked P-256 opening (its descriptor was deleted in b606afdc2); the
 passkey's P-256 half is now `dsig-sidecar`'s linked proof (`PanZk.Passkey.SidecarPasskeySound`).
  **Composed `ZkPasskeySystem` deployed `< 500 KB` hybrid WHIR Round-0 (400-bit Merkle) +
 `Ring71`/OuterLab tail RBR & QROM-128 soundness (`zk_passkey_ring71_tail_rbr_sound`).**

@@ -74,7 +74,7 @@ four-tick leases A and B.
 
 ## Offline check
 
-A temporary Python subclass against revision `482ca322c` exercised the
+A temporary Python subclass against revision `18f25ba76` exercised the
 real grant authentication, capacity check, directory publication, hard-link
 lock, voucher verification and receipt reconciliation with synthetic
 lease and RPC responses. The first collection was at block 10 with the

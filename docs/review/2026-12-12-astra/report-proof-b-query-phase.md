@@ -1,6 +1,6 @@
 # Query phase of the affine opening
 
-Outside prover B, base `16e43650`, local branch `astra-proof-pb`. This is the Mathlib side of item 3.
+Outside prover B, base `a774fe46`, local branch `astra-proof-pb`. This is the Mathlib side of item 3.
 The targets are the three clauses in `Batch.lean` and the query and list terms of
 `accounting.rs`. The model uses [CWYZ26](https://arxiv.org/pdf/2611.15128) §1.1, Definition 3.1,
 Lemma 3.2 and Theorem 4.10. Section 5 folds rows on a common domain. Here each step halves

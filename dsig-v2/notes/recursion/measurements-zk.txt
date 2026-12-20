@@ -1,5 +1,5 @@
 # Raw measurements for dsig-v2/notes/recursion.md section 1.8 (lane V, 2026-12-11)
-# sem_vm hiding mode, ZK-Ligero against CosetBaseFold. Tree: a copy of 3ea67a4f with measure.patch and
+# sem_vm hiding mode, ZK-Ligero against CosetBaseFold. Tree: a copy of add28c09 with measure.patch and
 # zk-backend.patch applied, on bb2 (AMD EPYC-Milan, 32 vCPU), release, swarm-build (nice 10), under bb2-bench.
 # Counts (ops-*): --features dsig-field/opcount, DSIG_THREADS=8, one verification. Times (t<threads>-*):
 # DSIG_THREADS=8|1, DSIG_SLAB_TRACE=1, min over 3 proves / 3 verifications (1 prove for tree 13 and

@@ -158,9 +158,9 @@ and compared each replacement with its accelerated original. All matched
 byte for byte. Ordinary registration took 23.06 s versus 1.62 s with the
 same prepared cache. The confirmed purchase still settled 8 / 132.
 
-Implementation commits 546a38f10 (Vulkan) and 95ff8b6f7 (buyer). The
+Implementation commits d6e12c9db (Vulkan) and 236e4d4fe (buyer). The
 helper and worker built from the CMake targets with a warm GGML library.
 A persvati run with the old, non-atomic controller was excluded from the
 browser result above, not from setup timing. The new buyer keeps the helper process isolated.
-See 0ff2abad7, 0fbad2e57, 77ffce00a, 83c726ee3 and 41bdf0ecb for the
+See a6069d79e, 1f92af972, 74a869720, 323a066ff and 44ccc984b for the
 subsequent CPU, transport, receipt, durability and integration changes.

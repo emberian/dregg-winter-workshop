@@ -1,6 +1,6 @@
-# Packed batch receipt dispute trace (tree at HEAD 992f2ef7 + uncommitted edits; read-only)
+# Packed batch receipt dispute trace (tree at HEAD 425c77f0 + uncommitted edits; read-only)
 
-VERDICT: NO on the current tree. The earlier finding is stale: HEAD 992f2ef7 ("batch dispute defense") added a batch-level defense.
+VERDICT: NO on the current tree. The earlier finding is stale: HEAD 425c77f0 ("batch dispute defense") added a batch-level defense.
 Residual honest-worker-slash routes exist only under operational/config conditions listed at the bottom.
 
 Paths below are relative to dreggference/crates unless noted (hfhss = hfhss/crates). Line numbers drift; names are authoritative.

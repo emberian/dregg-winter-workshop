@@ -1,6 +1,6 @@
 # Target 3b • Uniform opening and the two ranks
 
-Static mathematical review of `16e43650d4`, 2026-12-12. All source references are relative to `dsig-v2/`. Rust basenames refer to `crates/dsig-binfield/src/` and Lean basenames to `lean/Dsig/Crypto/`. I used source inspection and arguments only. No Cargo or Lean invocation, no measurements. The single opening is a prototype. The integration and retry loop in `notes/hiding.md:849–869,890–891` are future work.
+Static mathematical review of `a774fe466e`, 2026-12-12. All source references are relative to `dsig-v2/`. Rust basenames refer to `crates/dsig-binfield/src/` and Lean basenames to `lean/Dsig/Crypto/`. I used source inspection and arguments only. No Cargo or Lean invocation, no measurements. The single opening is a prototype. The integration and retry loop in `notes/hiding.md:849–869,890–891` are future work.
 
 ## Ranked conclusions
 

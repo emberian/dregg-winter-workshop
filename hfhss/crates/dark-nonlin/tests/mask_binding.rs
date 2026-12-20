@@ -157,10 +157,10 @@ fn is_bit(e: &SplineError) -> bool {
     matches!(e, SplineError::BitCheckFailed { .. })
 }
 
-/// Honest layers pass every check. Their reconstructed outputs are bit-identical to those of the tree at 67f91e8,
+/// Honest layers pass every check. Their reconstructed outputs are bit-identical to those of the tree at 991b3b7,
 /// whose outputs were themselves share-for-share identical to the tree before any mask-binding check (`sums`,
-/// recorded by running these inputs and context seeds at 67f91e8). The vector gates' output shares are bit-identical
-/// to the pre-mask-binding tree (`shares[3..]`, recorded there before f26863a). The scalar gates' output shares
+/// recorded by running these inputs and context seeds at 991b3b7). The vector gates' output shares are bit-identical
+/// to the pre-mask-binding tree (`shares[3..]`, recorded there before 3a3d9a5). The scalar gates' output shares
 /// changed deliberately: they are now evaluator shares re-shared from an authenticated `[y]` with the MAC
 /// preprocessor's randomness, not 2-of-2 shares built from the key dealer's `r_low` shares and triples;
 /// `shares[..3]` holds the new digests.
@@ -177,7 +177,7 @@ fn honest_outputs_unchanged_by_mask_binding() {
 }
 
 /// (a) The attack the earlier design missed: the key dealer shifts the key by `j` and inputs the bits of the mask
-/// that shifted key belongs to. With `W` supplied by the dealer to match its key (the design of f26863a) every
+/// that shifted key belongs to. With `W` supplied by the dealer to match its key (the design of 3a3d9a5) every
 /// check passes and the gate output is wrong. With `W` computed from the bits, the bits no longer reconstruct the
 /// authenticated `r_a + r_b + r_c`, and the linear tie rejects.
 #[test]
@@ -364,7 +364,7 @@ fn output_triple_old_accepts_new_rejects() {
     }
 }
 
-/// The scalar output shares. Old construction (2272ab2, [`FaultInjection::legacy_output_shares`]): the value shares of
+/// The scalar output shares. Old construction (3385b30, [`FaultInjection::legacy_output_shares`]): the value shares of
 /// `[y]` leave the MPC without MACs, so the key dealer adding `delta` to its own share passes every check and moves
 /// that gate's output. New construction: `[y]` is re-shared to the evaluators through a MAC-checked opening of
 /// `y - rho` and the dealer's output share is `0`; adding `delta` to its share of that opening moves the output too,

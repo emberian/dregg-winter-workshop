@@ -109,7 +109,7 @@ function Query(p:{narrow:boolean;layer:number;matrix:number;progress:number;insp
   return <>
     <div class="lr-flow-title">
       <div><small>Worker · Parallel paths</small><h3>One row, two independent jobs</h3></div>
-      <a href="https://github.com/emberian/dregg-winter-workshop/blob/1bb45ac511846750c2f5de6efd42c0efa36b066e/dark-pouw/dark-pouw-worker.cpp#L1791-L1873"
+      <a href="https://github.com/emberian/dregg-winter-workshop/blob/62c96058ab8cf325842855ce7b2c00d8171d483a/dark-pouw/dark-pouw-worker.cpp#L1791-L1873"
         target="_blank" rel="noopener">Worker loop ↗</a>
     </div>
     <div class="lr-route-scroll">
@@ -243,7 +243,7 @@ function Query(p:{narrow:boolean;layer:number;matrix:number;progress:number;insp
 // accompanying buyer's timings, number of requests or values of the vouchers.
 // Those measurements are from docs/notes/fi-operations.md, 15 December.
 const runSource = "Devnet run report · 15 Dec 2026 · docs/notes/fi-operations.md";
-const runReport = "https://github.com/emberian/dregg-winter-workshop/blob/32ead062975f7ece77ce157cdcde02e13baecf9f/docs/notes/fi-operations.md#independent-recovery";
+const runReport = "https://github.com/emberian/dregg-winter-workshop/blob/5afda45773704adb101087a7f69e37be831fe68e/docs/notes/fi-operations.md#independent-recovery";
 const deposit = "9c1hb5P2CB4Z9dKBJoVcFjeWsrQKVWThVLVuPrwYNbcZJC2vaBhseBy92yE63E1XHj9Wju66JQ4XhSarCDJECCY";
 const fields = ["Pool root","Pool scope","Nullifier","Worker note","Refund","Expiry","Mode","Binding"];
 const colors = [cyan,cyan,orange,green,violet,muted,orange,violet];

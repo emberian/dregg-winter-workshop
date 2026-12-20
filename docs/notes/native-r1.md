@@ -100,7 +100,7 @@ Those ten are separate from the pinned model evidence. Cargo built the
 executables and library tests from the full workspace with the locked
 iroh dependency. The live integration test harness was linked directly
 with rustc against the matching warm Cargo libraries to avoid rebuilding
-unrelated binaries. The private build used base `8bbd4bcc2` plus the
+unrelated binaries. The private build used base `2ca9747d7` plus the
 changes to the managed purchase and its tests.
 
 | Buyer interrupted | Observable obligation |

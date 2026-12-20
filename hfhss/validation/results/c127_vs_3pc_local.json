@@ -1,6 +1,6 @@
 {
  "what": "C127 HybridR2 kernel at the shapes of validation/results/lora_3pc_bench.json, same shared 12-core laptop, one run each under heavy unrelated load (load average 27 to 58); keys are T_K_N or fuse_r_N",
- "commit": "0e00296",
+ "commit": "4f69232",
  "not_saved": "T=1, K=3584, N=1024 ran without --json: server 1920 + 1623 ms, download 44,826,624 B per prime, 0 mismatches of 1024",
  "runs": {
   "1_17408_5120": {

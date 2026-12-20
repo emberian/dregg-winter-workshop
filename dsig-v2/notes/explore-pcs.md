@@ -3,7 +3,7 @@
 2026-11-29/30. Every number below is from our own code: the WHIR schedule
 calculator (`crates/dsig-whir/src/schedule.rs`, printed by `examples/size_breakdown.rs`), the
 measured breakdown of the shipped proofs (`dsig_realcrypto::proof_size::breakdown`, run on the
-build box at `99e985e`), and `examples/pair_bench.rs`.
+build box at `5b30dee`), and `examples/pair_bench.rs`.
 
 ## 1. Soundness audit: what each shipped parameter set rests on
 
@@ -24,7 +24,7 @@ field at `2^25` points, and their per-query gain below rate 1/4 is smaller than 
 
 Findings and their fixes:
 
-1. **The Johnson-linear term divided by `rho` where the theorem has `rho_-`** (`abdae69`). DKT26
+1. **The Johnson-linear term divided by `rho` where the theorem has `rho_-`** (`331d870`). DKT26
    Thm 5.12 is stated for degree `D = dim - 1`, `rho_- = D/n`, agreement `sqrt(rho_-) + eta_0`,
    `t = max(ceil(sqrt(rho_-)/(2 eta_0)), 3) + 1/2`. The calculator used `rho = dim/n` and
    `m` from `sqrt(rho)/(2 eta)`, and evaluated the bound once, at the round's largest domain with
@@ -32,7 +32,7 @@ Findings and their fixes:
    stated and `codes_mca_bits` takes the weakest of the `k + 1` codes met while folding. Falsifier
    `johnson_linear_charges_rho_minus` (hand value `2^20.79898` at rate 1/4 on `2^10` points; the
    old formula gives `2^20.79333`). The per-code `eta_j` first lost an ulp and moved a ceiling; it
-   is now exact (`93dc55e`), and the Johnson lines the Lean gate pins match again.
+   is now exact (`1ace792`), and the Johnson lines the Lean gate pins match again.
 2. **Open, handed to the owner of `lean/Dsig/ConcreteSecurity/Whir.lean`** (board #3415): that
    file transcribes the old Johnson-linear formula, so `tests/lean_concrete_security.rs` is red on
    two Johnson-linear lines (an `eta` index of one round, and one sixteenth of a bit). The gate is
@@ -47,7 +47,7 @@ Findings and their fixes:
 
 ## 2. Why the proofs are big: measured
 
-Hiding-mode proofs at `99e985e` (x86_64 Linux workstation, release, native). WHIR is 94 to 97% of every proof.
+Hiding-mode proofs at `5b30dee` (x86_64 Linux workstation, release, native). WHIR is 94 to 97% of every proof.
 
 | circuit | proof | batch WHIR | psi WHIR | sumchecks |
 |---|---|---|---|---|
@@ -149,7 +149,7 @@ Measured (`pair_bench`, two zero-knowledge tables, the shipped plan):
 | 25 | UD | 3,547,464 | 2,467,686 | 0.696 | 86.8 -> 52.2 s | 64.5 -> 48.2 ms |
 | 25 | JL | the fixed-fold Johnson-linear schedule is infeasible at `2^25` (round 4); needs the other plan | | | | |
 
-x86_64 Linux workstation at `b2610ce`, release, `-C target-cpu=native`, peak RSS 5.8 GB for the `2^25` run (both
+x86_64 Linux workstation at `6b86ee3`, release, `-C target-cpu=native`, peak RSS 5.8 GB for the `2^25` run (both
 ways). Prove times are commit plus open under background load, so they are
 indicative only; the byte counts are exact. With the pair in place of ML-DSA-65's two openings
 (3,557,314 bytes), the proof would be about 2.57 MB instead of 3.66 (-30%), under the proven
@@ -237,7 +237,7 @@ v4.36.0 (Lake adopts the newest dependency toolchain); restore v4.33.1 before bu
 `lean-real` (v4.36) and `lean-arklib` (v4.33) both build `../lean` into the same `.lake`, so each
 switch rebuilds dsig (~2 min) and the two must not build concurrently in one checkout.
 
-**After the plan table (`578fc52`).** `WhirShipped.lean` pins every `plans::PLANS` row
+**After the plan table (`73b30cd`).** `WhirShipped.lean` pins every `plans::PLANS` row
 (`plan=shipped`, 47: unique decoding and Johnson-linear, none plain Johnson, so `shippedJ` and its
 theorems are gone), the 16 `with_regime` rows `dsig-ring-switch` still opens, the 17
 `Schedule::optimized` rows `dsig-dark-coord` still opens, and all 23 `PAIR_PLANS` pairs; the gate
@@ -278,7 +278,7 @@ the items of section 5 and of that decision:
   domain sits in a proper subfield of the challenge field (BinPcs's shape). `BinPcs` uses the
   unique-decoding radius; `proximity_radius` and its test pin that.
 
-Measured on an x86_64 Linux workstation, A/B at `4996366` (before) and `9422fad` (after), release, native, one test
+Measured on an x86_64 Linux workstation, A/B at `4996366` (before) and `4cf905c` (after), release, native, one test
 thread; bytes exact, times indicative (load 25 to 50):
 
 | circuit | before | after | change | prove | peak RSS (MiB) |
@@ -303,7 +303,7 @@ Still open:
 Closed the proof-size and unequal-pair gaps while preserving full QROM-128 BHT collision resistance:
 
 - **400-bit (`50 B`) `TurboSHAKE256` Merkle trees restored**: an interim 32-byte salted Merkle
-  prototype (`c6e15bf5`) cut sibling bytes by 36%, but left a `~56`-bit quantum BHT collision window
+  prototype (`d918efc5`) cut sibling bytes by 36%, but left a `~56`-bit quantum BHT collision window
   (`32 T^3 / 2^256`) and lowered the classical ROM bound from `2^-200` to `2^-125` (breaking
   `lean-arklib` and `lean-real`). `dsig-whir` and `dsig-dark-coord` now use 400-bit (`50 B`)
   Merkle digests across all trees, restoring the full `[CDHZ25]` Merkle collision term
@@ -323,7 +323,7 @@ Closed the proof-size and unequal-pair gaps while preserving full QROM-128 BHT c
 
 Historical 32-byte prototype measurements on a 32-core EPYC build server (`--release`, `-C target-cpu=native`, before restoring 50-byte Merkle siblings):
 
-| circuit | prior (`9422fad`) | now | change | WHIR bytes | prove / verify | peak RSS |
+| circuit | prior (`4cf905c`) | now | change | WHIR bytes | prove / verify | peak RSS |
 |---|---|---|---|---|---|---|
 | SHA-256 | 701,565 B | **274,553 B** | **-60.9%** | (single staggered pair) | 5.6 s (test) | 84.5 MiB peak heap |
 | AES-128-GCM | 1,278,607 B | **526,043 B** | **-58.9%** | (single staggered pair) | 16.5 s (test) | 385.9 MiB peak heap |
@@ -565,7 +565,7 @@ filtered to the three opening tests (3); `dsig-ring-switch --test seam` (3) and 
 `bitz_opening_roundtrip`, `regression_*`, `masked_round_is_simulatable` (4); `dsig-agg --lib --
 batch::` (1); `panzk-zkvm --test sem_vm_v2` filtered to `scenario1_*` and `trap_outcome_*` (2).
 
-[measured] `sem_vm_bus_profile`, before and after built from the same source (HEAD `45e235e1`,
+[measured] `sem_vm_bus_profile`, before and after built from the same source (HEAD `90a68008`,
 then the flip's six files), `--release`, `-C target-cpu=native`, on bb2 (EPYC Milan), interleaved,
 least of 3 (prove and verify are each the least over the three runs; phases are those of the
 fastest run), `DSIG_SLAB_TRACE=1`:
@@ -681,7 +681,7 @@ measurements changes 15 rows' shapes, among them `2^26` classical: rate 1/8, `[5
 22 bits (was 1/16, `[6,3]`, 11, 20).
 
 [measured, bb2, `pcs` alone, plan rows, least of 3, 8 threads / 1 thread, commit + open ms and
-bytes; before = `378ad040`, after = it plus this change]
+bytes; before = `6696e4c9`, after = it plus this change]
 
 | bits, target | bytes | commit | open |
 |---|---|---|---|
@@ -847,7 +847,7 @@ sheetpan's in-circuit verifier and its Lean constants), and the Lean opening mod
 `CWYZ26_AffineBaseFoldSound` replaces `BCIKS20_UniqueDecodingBaseFoldSound`, the verifier coins
 gain a `beta` per fold, and the plan pins re-prove over the new table.
 
-### Built (`51e5dbbd`, sheetpan `09d8faa3`) and measured
+### Built (`144f3c50`, sheetpan `725ed00b`) and measured
 
 **As built.** `pcs.rs` as designed above; the prover works on the Möbius coefficients
 (`mobius_gf64` of the words at open time) against the monomial-table weight
@@ -865,7 +865,7 @@ with a final size of `2^6` the affine analysis is *worse* than unique decoding (
 the agreement loss is `2/2^7` of the final domain and (4.5) needs a large `eta` on `2^7` points);
 the rule never picks such a shape.
 
-[measured, bb2, `pcs` alone at the plan rows, before = `7f422b2a`, after = it plus `51e5dbbd`'s
+[measured, bb2, `pcs` alone at the plan rows, before = `2dcafa27`, after = it plus `144f3c50`'s
 dsig-binfield files, `-C target-cpu=native`, least of 3, 8 threads / 1 thread, commit / open /
 verify ms; rows may differ in shape between the tables]
 
@@ -902,7 +902,7 @@ because the rule (priced at 8 threads) took rate `1/16` there.
 (`ExtScalarMul` moves with the final size and rate: the verifier evaluates the final polynomial,
 now on `F + 1` variables, over its whole `2^(F+R)`-point domain, and the new rows' shapes differ.)
 
-[measured, bb2, `sem_vm_bus_profile`, 8 threads, one run each, after = also sheetpan `09d8faa3`]
+[measured, bb2, `sem_vm_bus_profile`, 8 threads, one run each, after = also sheetpan `725ed00b`]
 
 | workload | target | proof B | opening B | prove ms | verify ms |
 |---|---|---|---|---|---|

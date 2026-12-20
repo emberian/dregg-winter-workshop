@@ -64,12 +64,12 @@ The script asserts at least 128 bits at `n = 512`. `n = 256` (`N = 4,608`) gives
 Setup:
 - Shape `T = 512`, `K = 5120`, `r = 32`, `N_out = 5120`; random INT8 `X`, `A`, `B`.
 - AMD EPYC-Milan, 32 dedicated vCPU, `rustc 1.99.1`. One run per build, OS-entropy seeds.
-- "Before" is commit `36ed70f`. "After" is `bd7b8f9`: 38-bit output prime, in-place slot transform, rank-`r` stage-1 tensor, fused `R2`-key inner product. Both ran on the same machine in the same session.
-- Later, at `fd6a570` on the same machine, with the CRT slot convolution (`3e88992`) and the persistent thread pool (`53e91f9`), the same shape ran in **3,045 / 3,082 ms** server time (`HybridR2`), exact (`validation/results/c127_shape_sweep_epyc.json`):
+- "Before" is commit `ad04ce0`. "After" is `2d78117`: 38-bit output prime, in-place slot transform, rank-`r` stage-1 tensor, fused `R2`-key inner product. Both ran on the same machine in the same session.
+- Later, at `0e79334` on the same machine, with the CRT slot convolution (`c52610e`) and the persistent thread pool (`dd11df1`), the same shape ran in **3,045 / 3,082 ms** server time (`HybridR2`), exact (`validation/results/c127_shape_sweep_epyc.json`):
   - trace `481 / 443 -> 212 / 215 ms` (thread spawns gone);
   - relinearize + extract `1,202 -> 1,085 ms`; output step `1,255 -> 1,173 / 1,189 ms`;
   - stage 1 `422 / 387 -> 370 / 377 ms`.
-- Result: **all 2,621,440 outputs exact** in both modes, before and after. `validation/results/c127_ctct_lora.json` holds the `bd7b8f9` run, with the `36ed70f` run as its baseline.
+- Result: **all 2,621,440 outputs exact** in both modes, before and after. `validation/results/c127_ctct_lora.json` holds the `2d78117` run, with the `ad04ce0` run as its baseline.
 
 | per plaintext prime, ms (`t_0` / `t_1`) | `HybridR2` before | `HybridR2` after | `GaloisBsgs` before | `GaloisBsgs` after |
 |---|---|---|---|---|
@@ -84,7 +84,7 @@ Setup:
 
 Notes on the table:
 - Client decrypt grew by about 125 ms. The download is now in the coefficient domain modulo `q_out`, so the client runs one forward `R2` NTT modulo `q_out` before multiplying by `s`.
-- The trace touches only `32` `R` elements per prime, yet it takes about `480 ms` here and about `70 ms` on a 12-thread laptop. It makes about 180 parallel calls, and each call used to spawn 32 threads. `53e91f9` targets this.
+- The trace touches only `32` `R` elements per prime, yet it takes about `480 ms` here and about `70 ms` on a 12-thread laptop. It makes about 180 parallel calls, and each call used to spawn 32 threads. `dd11df1` targets this.
 - In the same build-box profile (`profile_relin_phases`), one `R2`-key inner product into fresh accumulators took `587 ms`, against `42 ms` on the laptop. glibc maps each 37.7 MB buffer fresh, so first-touch page faults are the leading suspect. This is not yet measured separately.
 
 Noise, as `log2` of the largest decrypted integer (`t_0`):
@@ -109,7 +109,7 @@ Noise, as `log2` of the largest decrypted integer (`t_0`):
 
 On this machine the cleartext frozen projection `X W_pub` (`512 x 5120 x 5120`, INT8) takes `185 ms`, and the cleartext LoRA takes `18 ms`.
 
-The encrypted LoRA now costs `7.1 s` of server time over both plaintext primes (`HybridR2`, `bd7b8f9`), down from `10.5 s` at `36ed70f` on the same machine. The cleartext base projection there takes `185 ms`, so this is still about `38x` it.
+The encrypted LoRA now costs `7.1 s` of server time over both plaintext primes (`HybridR2`, `2d78117`), down from `10.5 s` at `ad04ce0` on the same machine. The cleartext base projection there takes `185 ms`, so this is still about `38x` it.
 
 What remains is set by the ring:
 - The stage-1 relinearization `ModUp` touches all `4.7 M` points of `R2` per prime, whatever `r` is.

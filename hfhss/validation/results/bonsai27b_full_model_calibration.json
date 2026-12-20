@@ -1,11 +1,11 @@
 {
 "model": "Ternary-Bonsai-2.5-27B (64 layers, MLX pack, packed ternary projections)",
-"commit": "24d7839b8dcb2d0876121d9415201e2c20545e9a",
+"commit": "bb074fb4b9af7e24673f0421bc585f5ba2a19403",
 "greedy": {"prompt_ids": [248045, 846, 198, 19041, 16076, 342, 5212, 1754, 3222, 264, 4055, 29261, 4191, 314, 411, 11316, 13, 79091, 303, 799, 13901, 3069, 6643, 314, 1070, 7249, 628, 1301, 424, 11, 321, 1092, 279, 81787, 9197, 5728, 1503, 440, 1754, 3817, 13, 248046, 198, 248045, 74455, 198, 248068, 198], "ids": [760, 1156, 369, 9859, 883, 264, 11316, 421, 369, 6507, 1083, 2250, 328, 72493, 1, 5467, 539, 2250, 16076, 342, 5212, 13, 2302, 1318, 728, 310, 10033, 3069, 6643, 314, 1070, 7249], "text": "The user is asking about a sentence that is split into three \"shares\" held by three custodians. They want me to explain why none of them alone", "margins": [8.5254, 10.3700, 6.6678, 8.1625, 0.1262, 0.5309, 0.3071, 1.3700, 1.6761, 0.6946, 0.8157, 1.6566, 0.9718, 2.1616, 5.9498, 4.1190, 13.6347, 0.7341, 1.7613, 11.6083, 12.2679, 0.0969, 2.4343, 4.7103, 7.9943, 17.3185, 2.5977, 0.1073, 1.8258, 0.7123, 2.6431, 3.1413], "one_pass_agrees": true, "baseline": null},
 "timing_s": {"load": 2.93, "prefill_48": 66.313, "decode_per_token_mean": 2.0622, "one_pass_79_tokens_with_32_logit_rows": 110.272, "calibration": 841.10, "threads": 14},
 "private_check": {"text": "PROMPT first 48 tokens + 32 greedy tokens", "margin": 2, "outside": [{"layer": 48, "site": "core_ss", "why": "max 2.422087250355924e-3 > 2 x public max 5.467647217039288e-4"}, {"layer": 54, "site": "core_ss", "why": "min 8.807097863622692e-10 < public min 6.018957146950964e-9 / 2"}, {"layer": 56, "site": "core_ss", "why": "min 1.546444524596973e-10 < public min 2.1569942270541166e-9 / 2"}]},
 "calibration": {
-  "commit": "24d7839b8dcb2d0876121d9415201e2c20545e9a",
+  "commit": "bb074fb4b9af7e24673f0421bc585f5ba2a19403",
   "texts": [{"name": "CALIB (chat template)", "tokens": 67}, {"name": "code (chat template)", "tokens": 195}, {"name": "numbers (chat template)", "tokens": 203}, {"name": "dialogue (chat template)", "tokens": 122}],
   "site_units": "real values; *_ss are per-row sums of squares (D = 5120 for x/h1/final, 128 per GDN head for q/k/core, 256 per attention head for q/k); [min, max] over every row, head and text",
   "layers": [

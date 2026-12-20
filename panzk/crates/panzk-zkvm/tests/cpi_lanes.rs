@@ -23,7 +23,7 @@
 //! cost per lane does not depend on the values.
 //!
 //! Measured 2026-12-17 on persvati, one thread, bench mode on CPU 1 at 4.0 GHz (other cores at load
-//! 16-23), prover sources as committed at 9cce87378 (dsig-slab, dsig-binfield, dsig-field), best
+//! 16-23), prover sources as committed at 49165c913 (dsig-slab, dsig-binfield, dsig-field), best
 //! of three, transparent / hiding (`LANES_HIDING=1`). Run 2 (112 instructions; lane form 26 words,
 //! 27 rows, stride 32): 4,096 lanes 77.3 / 175.6 ms; 65,536 lanes 1,399 / 1,508 ms (commitment 186 /
 //! 177, rows 704 / 701, links 116 / 128, opening 393 / 502), 292,184 / 554,736 B, verification

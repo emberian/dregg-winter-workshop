@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # arxfloor on the borrowed measurement box: the batched hash floor (ArxCo for BLAKE3 and SHA-256,
-# KeccakCo for Keccak-f) before and after the opening's first-stage change (05eb10a06), its thread
+# KeccakCo for Keccak-f) before and after the opening's first-stage change (903833e05), its thread
 # scaling, hiding mode, the WordAndCo scaling bench, and Flock and Plonky3's STARK at the same
 # thread counts. Run after scripts/lassie/setup.sh, from a clone at a pinned commit:
 #
@@ -9,7 +9,7 @@
 #   CPUS     CPUs in the order threads take them (default 0-31,64-95: one socket's cores, then
 #            their SMT siblings; every run here moves gigabytes, so the default stays on one socket)
 #   THREADS  thread counts, comma separated (default 1,2,4,8,16,32,64); 1 runs pinned to the first CPU
-#   BEFORE   the commit measured as "before" (default 05eb10a06~1)
+#   BEFORE   the commit measured as "before" (default 903833e05~1)
 #
 # Time bound: about 3 hours on a 2 x 32-core EPYC (builds about 30 minutes; each floor run is under
 # 2 minutes at one thread; Flock and Plonky3 about 20 minutes). Every run has its own `timeout`.
@@ -27,7 +27,7 @@ set -uo pipefail
 ROOT=${EMBER_PERF_ROOT:?set EMBER_PERF_ROOT}
 CPUS=${1:-0-31,64-95}
 THREADS=${2:-1,2,4,8,16,32,64}
-BEFORE=${3:-05eb10a06~1}
+BEFORE=${3:-903833e05~1}
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
 export RUSTUP_HOME=$ROOT/rustup CARGO_HOME=$ROOT/cargo ELAN_HOME=$ROOT/elan
 export CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=${JOBS:-32}

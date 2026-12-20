@@ -60,13 +60,13 @@ inputs and count conventions are recorded in artifacts/measurements.csv.
 | 5 | DarkLadder, dark-ladder.py, claim_laws.py, tree_law.py and claim_floor.py |
 | 6 | Activity.Core, BranchRights and branch_rights.py |
 | 7 | turnover.json, open-measurements.json, measurements.csv and eager_control.py |
-| 7.3 | artifacts/protocol and the separate permit experiment at revision 5f63461e3 |
+| 7.3 | artifacts/protocol and the separate permit experiment at revision 786ec035d |
 | 8 | GlobalMinimum, ClippedSignal, DecisionTube, OneSeam and the inference experiments |
 | 9 | ChoiceResource, soft_support.py, refine_plan.py and the ingress experiment |
 | 10 | IndependentCover and the recovery case studies |
 
 The ZIP includes selected files from workshop revision
-`fab41c09c8d8e48f2bf1ac695eb2840bcbb6f27e` under evidence/. Some numbers
+`ce4e9f2b2d81c36a6c0d5070a54ee5ec40820615` under evidence/. Some numbers
 are historical measurements. The portable checks do not replay the
 million-ticket workload or private communications. The archive also includes the fixed-readout aggregate JSON, without the model checkpoint or hidden-state captures. The full Rust proof
 experiment requires a separate source checkout at its specified revision.
@@ -94,9 +94,9 @@ python3 -B evidence/docs/notes/epoch-mpc/market_tube.py
 The main text includes component experiments, negative results and models
 with different boundaries. The rights after upgrade and reference to the
 semantic VM in Section 10 draw on the workshop notes
-[SemVM cuts](https://github.com/emberian/dregg-winter-workshop/blob/23d4b135b/docs/foundations/semvm-cuts.md),
-[live agent upgrade](https://github.com/emberian/dregg-winter-workshop/blob/23d4b135b/docs/notes/live-agent-upgrade.md)
-and [provider choice](https://github.com/emberian/dregg-winter-workshop/blob/23d4b135b/docs/notes/stapled-api.md).
+[SemVM cuts](https://github.com/emberian/dregg-winter-workshop/blob/6f4acee2c/docs/foundations/semvm-cuts.md),
+[live agent upgrade](https://github.com/emberian/dregg-winter-workshop/blob/6f4acee2c/docs/notes/live-agent-upgrade.md)
+and [provider choice](https://github.com/emberian/dregg-winter-workshop/blob/6f4acee2c/docs/notes/stapled-api.md).
 
 ## Release history and rights
 
@@ -106,7 +106,7 @@ them. [v0.2.0](https://doi.org/10.5281/zenodo.25311238) rewrote
 [v0.1.0](https://doi.org/10.5281/zenodo.25310949) as a continuous article,
 tied its shared-policy counterexample to the wallet experiment, and added
 failed reductions and evidence. The earlier layout can be recovered from
-workshop commit b277351fb.
+workshop commit 7bab5ac3e.
 
 The text is licensed under CC BY 4.0. Existing code retains its original
 notices. The Cargo workspace declares AGPL-3.0-or-later for the Rust

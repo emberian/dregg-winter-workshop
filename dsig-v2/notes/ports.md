@@ -3,7 +3,7 @@
 A *port* is a group of words in a row of a region (a call's record, a memory cell, a hash
 instance) that must equal a record somewhere else. Until 2026-12-11 every port was a lookup. This
 note adds two cheaper kinds for regular data flow, fixed per port by the program, says what each
-costs, and what the Lean says. Code at `d8aa6112`; measurements against `7f422b2a` (the tree
+costs, and what the Lean says. Code at `1c4bab6f`; measurements against `2dcafa27` (the tree
 state the work started from). Tags: **[M]** measured, **[C]** from code, **[E]** estimated.
 
 ## 1. The kinds
@@ -68,7 +68,7 @@ grinding). Raw: `dsig-v2/notes/ports/measure-1.log`.
 | `Digest50` climb, depth 16 | carried + aligned perm | 2^18 | 138,416 | 106,646 | 3,042 | 3.26M | |
 | perm chain, 64 rows | carried + aligned perm | 2^19 | 158,669 | 95,488 | 3,146 | 3.14M | |
 
-The lookup rows match the `7f422b2a` build to within the proof's own variation (`merkle 512`
+The lookup rows match the `2dcafa27` build to within the proof's own variation (`merkle 512`
 verify 175,921 / 6,405 before, 176,029 / 6,515 after: the codec and labels changed, the protocol
 did not).
 
@@ -90,7 +90,7 @@ words, each link run by itself):
 ## 3. Timings [M]
 
 Same box and build without `opcount`, min of 3, 8 and 1 threads (`DSIG_THREADS`), both versions
-from one tree state (`after` = `7f422b2a` + this work; the lookup rows are the same programs).
+from one tree state (`after` = `2dcafa27` + this work; the lookup rows are the same programs).
 Load average 2.9-5.2 at the start of the run (another tenant), 1.6-4.3 at the end: differences
 under ~20% are noise (the lookup `merkle 512` at one thread took 166 ms in the `before` build and
 199 ms in the `after` build, with no protocol change).
@@ -198,7 +198,7 @@ fixes the lane counts, so nothing more is needed beyond the hiding mode.
 
 ## 10. Since: the permutation in place, static links, coefficients (2026-12-12)
 
-Commits `3dc75c5f`, `f45d9d03` (round 2), `16715033`, `c2cc767c` (round 3). Raw runs:
+Commits `f65cb0c6`, `91c2bd01` (round 2), `16715033`, `6d88cd81` (round 3). Raw runs:
 `dsig-v2/notes/ports/{measure-2-inplace-shift,bench-2-inplace-shift,measure-3-coef}.txt`.
 
 **The permutation in place** (`dsig-slab/src/keccak_in_place.rs`). The Keccak GKR's instance table
@@ -252,7 +252,7 @@ block is 8 slots with 7 or 5 of them used, so its two saved rows save no committ
 Timings [M, bb2, 8 threads, min of 5; each run started only when the 1-minute load read under
 1.5, and it read 1.21 to 1.48]:
 
-| workload | before (`a083f8c7`) | after (`16715033`) |
+| workload | before (`5e4464f2`) | after (`16715033`) |
 |---|---|---|
 | permutation chain, 4,096 / 8,192 rows | 334 / 606 ms | 350 / 524 ms |
 | `Digest50` climb, 1,024 / 4,096 rows | 304 / 744 ms | 324 / 815 ms |
@@ -429,7 +429,7 @@ challenge masks `M1[17]`, `SEL[17]`, `M0[17]` and the query words' cell and pari
 public table, read at the lane's own row keyed by `u`. The hash chain (`H(template_u ‖ h_{u+1})`,
 three permutations, 46 arena reads) is deleted. A template that agrees with a forged label is
 now refused by the table link (`TABLE_LIE` in the executor; verifies with `skip_check("table")`).
-Counts before (`e569b5be`) and after, [M, Mac, opcount, one run, `measure-6-transcript-table.txt`]:
+Counts before (`70b572a5`) and after, [M, Mac, opcount, one run, `measure-6-transcript-table.txt`]:
 
 | shape | perms per lane | chain region | committed table | proof | verifier products | verifier perms |
 |---|---|---|---|---|---|---|
@@ -620,7 +620,7 @@ program makes. Not proved: that each compiled region computes the model's functi
 `fcwSrc` `finalCodeword`, `fieldSrc` `colsOk` and `sumcheckOk`, `stmtWords` `stmtDigest`):
 statements about the regions' `evalSrc`, run by the known-answer tests, not proved.
 
-**Tests** (`sem_vm_query_tests.rs`, run on a clean export of `c5d44040` with these files on hbox):
+**Tests** (`sem_vm_query_tests.rs`, run on a clean export of `34773679` with these files on hbox):
 `verifier_program_gives_every_case_the_models_verdict` (all 51 cases: 41 run and get the model's
 verdict; 10 have no advice of the row's layout and are refused by construction: the four decode
 cases, the two claims cases, the four fixed-count shape cases); `query_phase_final_codeword`

@@ -20,7 +20,7 @@ layer, and a 1.6x factor in the end-to-end estimate.
 
 ## Findings
 
-**1. One rsqrt per row is already what both dark paths do.** It was not introduced by fd1373e. That commit removed
+**1. One rsqrt per row is already what both dark paths do.** It was not introduced by 0d17340. That commit removed
 per-element truncations from the custodiand norm; the per-row rsqrt was there before it.
 
 * `dark_custodiand` (`crates/dark-pouw/src/bin/dark_custodiand/ops.rs`, `rms_norm`): the sum of squares is summed per

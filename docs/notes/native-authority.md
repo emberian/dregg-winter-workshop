@@ -120,7 +120,7 @@ swarm-build taskset -c 4,5 cargo test --locked --offline -j2 -p panzk-zkvm --lib
 ```
 
 On persvati the full workspace lacked the offline iroh index entry.
-I used a private source export at `14e559dad` plus the two test changes,
+I used a private source export at `b34eefd6d` plus the two test changes,
 narrowed the private workspace member list to panzk-zkvm and its path
 dependencies, and let Cargo prune the private lock offline. The fresh Cargo
 test build took 14m36s. The R1 test was linked with rustc 1.99.1 against

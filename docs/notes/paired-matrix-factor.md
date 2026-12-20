@@ -57,7 +57,7 @@ With smaller shapes exercised first, the complete fragment path was 2.7–6.4% s
 
 ## Reproduce
 
-Use the checkout containing `39fd6c17` and an existing matching std-enabled dsig-field rlib. The hbox run used `libdsig_field-13904f3ad0da3a12.rlib`. The extra module needs internal transcript access, so include it only in a private disposable copy. Keep CPU affinity appropriate to the machine. The final probe also checks smaller shapes and negative controls before benchmarking the 20-variable openings.
+Use the checkout containing `68a79005` and an existing matching std-enabled dsig-field rlib. The hbox run used `libdsig_field-13904f3ad0da3a12.rlib`. The extra module needs internal transcript access, so include it only in a private disposable copy. Keep CPU affinity appropriate to the machine. The final probe also checks smaller shapes and negative controls before benchmarking the 20-variable openings.
 
 ```sh
 export DSIG_THREADS=2 RAYON_NUM_THREADS=2

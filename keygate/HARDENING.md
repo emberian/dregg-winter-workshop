@@ -1,6 +1,6 @@
 # keygate hardening record
 
-This file records the second and third hardening rounds: a 19-item second-order audit of the tree at `c75d655`, an eleven-point follow-up review (K-P1..K-P6), an independent six-item review of `a5253ab` (K-A1..K-A6), and seven additional findings from the third-round audit (C-1..C-7). Every item has a disposition and, where it was fixed, the code that fixes it and the test that would fail without the fix.
+This file records the second and third hardening rounds: a 19-item second-order audit of the tree at `d74fb92`, an eleven-point follow-up review (K-P1..K-P6), an independent six-item review of `641be31` (K-A1..K-A6), and seven additional findings from the third-round audit (C-1..C-7). Every item has a disposition and, where it was fixed, the code that fixes it and the test that would fail without the fix.
 
 Dispositions: **fixed**, **already fixed** (before this round), **fixed differently** (the proposed remedy was replaced, with the reason), **declined in part** (with the reason).
 
@@ -45,7 +45,7 @@ The earlier specification stated "<100 µs" for revocation as if it were the end
 
 ## Audit findings
 
-**1. Crash retention of in-flight tickets (high).** *Already fixed* at `c75d655`: `Journal::open` demotes `InFlight` to `Uncertain` with `now + retention_s` (`journal.rs`, test `tooth_crash_recovery_uses_terminal_retention`). The shutdown half is *fixed* in this round: `Broker::shutdown` cuts every flight, waits up to `shutdown_grace_ms` for outcomes to be journaled and refuses new calls; `serve` calls it on SIGTERM/SIGINT. Test: `tooth_shutdown_cuts_flights_and_records_their_outcomes`.
+**1. Crash retention of in-flight tickets (high).** *Already fixed* at `d74fb92`: `Journal::open` demotes `InFlight` to `Uncertain` with `now + retention_s` (`journal.rs`, test `tooth_crash_recovery_uses_terminal_retention`). The shutdown half is *fixed* in this round: `Broker::shutdown` cuts every flight, waits up to `shutdown_grace_ms` for outcomes to be journaled and refuses new calls; `serve` calls it on SIGTERM/SIGINT. Test: `tooth_shutdown_cuts_flights_and_records_their_outcomes`.
 
 **2. Journal write failures (high).** The compaction-reopen subclaim was *already fixed* (the compaction's own descriptor becomes the journal). *Fixed* here: `Inner::commit` tracks the committed length; a short write is cut back to it and only that operation fails; a failed cut-back, a failed `fdatasync`, or a failed directory sync after a compaction install poisons the journal, which then refuses every commit until restart. Memory is never ahead of disk. The audit log cuts back torn lines too. Tests: `tooth_short_write_is_rolled_back_and_the_journal_stays_bootable`, `tooth_unremovable_torn_record_poisons_the_journal`, `tooth_fsync_failure_poisons_and_memory_does_not_advance`, `tooth_compaction_directory_sync_failure_poisons`, `tooth_failed_compaction_before_install_changes_nothing`, the full-filesystem test above, and at the broker boundary `tooth_journal_failures_fail_closed_before_the_network`.
 
@@ -79,7 +79,7 @@ The earlier specification stated "<100 µs" for revocation as if it were the end
 
 **17. `null` handled inconsistently (low).** *Fixed.* An explicit `null` is absent everywhere, and one function decides whether a body asks for a stream. Test: `tooth_reservation_covers_choices_cache_prices_and_null_fields`.
 
-**18. Root path.** *Already fixed* at `c75d655` (`/` is the zero-segment path; `path.rs` tests).
+**18. Root path.** *Already fixed* at `d74fb92` (`/` is the zero-segment path; `path.rs` tests).
 
 **19. Bind window, unverified server, clock fail-open, config custody (low).** *Fixed.* The socket is bound under a private name, given its mode, then renamed into place. The client verifies the listener from kernel peer credentials before sending. A clock before the epoch or before 2025-06-15 is an error (`clock_failed`), never zero. The config must be a regular file owned by the broker or root and not writable by others. Tests: `tooth_client_verifies_the_broker_and_socket_mode_is_never_wider`, `tooth_client_refuses_an_unexpected_listener`, `tooth_broken_clocks_fail_closed`, `tooth_config_custody`.
 

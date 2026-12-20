@@ -18,10 +18,10 @@ keygate-core = { path = "crates/keygate-core" }
 keygate-solana-policy = { path = "crates/keygate-solana-policy" }
 keygate-broker = { path = "crates/keygate-broker" }
 
-dsig-agg = { git = "https://github.com/emberian/dsig-v2.git", rev = "b8a25364a242827bab0fc040203f7e7a2f140c1d" }
-dsig-certs = { git = "https://github.com/emberian/dsig-v2.git", rev = "b8a25364a242827bab0fc040203f7e7a2f140c1d" }
-dsig-field = { git = "https://github.com/emberian/dsig-v2.git", rev = "b8a25364a242827bab0fc040203f7e7a2f140c1d" }
-dsig-piop = { git = "https://github.com/emberian/dsig-v2.git", rev = "b8a25364a242827bab0fc040203f7e7a2f140c1d" }
+dsig-agg = { git = "https://github.com/emberian/dsig-v2.git", rev = "7b9748b9f71ad9aebb17ba81bec04f1ba4219feb" }
+dsig-certs = { git = "https://github.com/emberian/dsig-v2.git", rev = "7b9748b9f71ad9aebb17ba81bec04f1ba4219feb" }
+dsig-field = { git = "https://github.com/emberian/dsig-v2.git", rev = "7b9748b9f71ad9aebb17ba81bec04f1ba4219feb" }
+dsig-piop = { git = "https://github.com/emberian/dsig-v2.git", rev = "7b9748b9f71ad9aebb17ba81bec04f1ba4219feb" }
 
 base64 = "0.22"
 blake3 = "1"

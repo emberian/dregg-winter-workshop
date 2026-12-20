@@ -3,7 +3,7 @@
 2026-12-11. A reading of the prover's code paths for costs that belong to how we built things,
 not to the construction, so that measurements taken through them say little about the
 construction. Tags: **[read]** from the source, **[measured]** on the Mac (M-series, 8 P-cores,
-load ~8, `sem_vm_bus_profile` at HEAD 25ae94a1, min of 3, test profile), **[est]** an estimate
+load ~8, `sem_vm_bus_profile` at HEAD 7fcd7beb, min of 3, test profile), **[est]** an estimate
 not built. `pointer_link`'s index side is being fixed separately (`state-across-proofs.md`
 section 4); it is not repeated here.
 
@@ -67,7 +67,7 @@ means for the source program is `PanZk.Zkvm.SemVmRefine` (`compile_refines`, `bo
 
 ## 2. The security accounting sets three multipliers at once
 
-**Update (2026-12-11, `51e5dbbd`).** `BinPcs` now folds with the affine combiner and is analysed
+**Update (2026-12-11, `144f3c50`).** `BinPcs` now folds with the affine combiner and is analysed
 inside the Johnson radius in exact arithmetic (`notes/explore-pcs.md` section 10): at the plan
 rows `2^24..2^28` the queries fell from 205-210 to 88-120 (classical) and from 306-308 to 173-174
 (QROM), and the opening bytes by 33-46% [measured, bb2]. The targets, the `2^64` budget,
@@ -200,7 +200,7 @@ cross-proof reads want (a prior table is a separate commitment, `state-across-pr
 what binding to a published table wants (`docs/foundations/open-world.md`, P2). The single table
 may be hiding the natural unit, not only wasting a third.
 
-**Tiling (built 2026-12-11, `1c31a285`; `tiling.md` section 7).** Inside the segments the plain
+**Tiling (built 2026-12-11, `6c2cd5ec`; `tiling.md` section 7).** Inside the segments the plain
 `sem_vm` tables were 47-54% data [exact]: unused words of a lane, the sponge's 448 unused bits a
 row, and padding lanes (29% of the Merkle tables). The slab now commits the dense table of each
 segment's live pieces and one padding instance per segment, and proves the coprocessors' claims
@@ -260,7 +260,7 @@ workers still idle or runs on its own thread. `DSIG_PAR_TRACE=1` records every c
 
 **Before and after, 8 threads over 1** [measured, bb2: 16-core EPYC-Milan KVM guest, `--release`,
 `-C target-cpu=native`, threads unpinned by `taskset`, min of 5, before and after alternating, built
-from one tree (`d3cf18ae`) differing only by `dsig-field`; load average 1-10 from other lanes' builds
+from one tree (`a4adfa48`) differing only by `dsig-field`; load average 1-10 from other lanes' builds
 during the runs]. Times in ms at 1 / 8 threads; the 1-thread times of both builds agree within
 noise (a quieter control, min of 8: `tree 13` 2257.7 / 2268.3, `merkle 512` 179.8 / 176.8):
 
@@ -339,7 +339,7 @@ same rounds, the GKR alone at `2^17` permutations [measured, min of 3; full tabl
 At `2^12` the after/leanVM rows are 13,896 / 65,300 (8 threads) and 13,365 / 33,900 (1 thread):
 our fixed per-layer cost is 0.6 ms on one thread and 5-10 ms on eight. The whole proof (commit,
 GKR, opening) at `2^17` on 8 threads is 40,209 a second for us (`Classical128`, the `BinPcs` of
-`378ad040`; 51,848 with lane O's `91386107`) against leanVM's 253,500, on 4,096 committed bits a
+`6696e4c9`; 51,848 with lane O's `91386107`) against leanVM's 253,500, on 4,096 committed bits a
 permutation against 1,600. The new layers (`keccak-gkr.md`) close 10x of the GKR's gap on 8
 threads; of the 2.8x that remains on one thread, the `GF(2^320)` field accounts for about two
 thirds by the per-pass costs scaled to 128-bit weights [est]. In `sem_vm`, `merkle 4096` proves

@@ -766,7 +766,7 @@ fn estimates(txs: usize, sigs: usize, rows: &mut Vec<Row>) {
         sigs as f64 * 0.95e-3,
         "the linked mode (A_enc, R_enc and k by the parity link) costs 44.05 against 43.1 ms a signature standalone for slot \
          482,658,308's 1,110 (Everyday80, rate 1/16; 42.65 against 42.33 at 554; sidecar-ed, one bench core, 1,936-slot circuit, \
-         link of 2^24 positions since 23aabf6e3: 8,192 copies a batch)"
+         link of 2^24 positions since efba139a0: 8,192 copies a batch)"
             .into(),
     ));
     rows.push(Row::estimate(
@@ -774,7 +774,7 @@ fn estimates(txs: usize, sigs: usize, rows: &mut Vec<Row>) {
         "PanZk.Solana.PohSlab.segCircuit; PanZk.Solana.MerkleSlab",
         format!("about {} SHA-256 compressions (2(2k-1) a k-signature entry, 2 for its mixin)", 4 * sigs),
         4.0 * sigs as f64 * 0.36e-3,
-        format!("PohSlab.segCircuit with the mixin in circuit (77f9e255b), not emitted for a slot; about 0.36 ms a compression ({note})"),
+        format!("PohSlab.segCircuit with the mixin in circuit (93ab6bacd), not emitted for a slot; about 0.36 ms a compression ({note})"),
     ));
     rows.push(Row::estimate(
         "finality: BlockId opening to the bank hash",

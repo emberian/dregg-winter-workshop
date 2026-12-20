@@ -13,7 +13,7 @@
 //! ```
 //!
 //! `tab_escrow_batch_capacity` puts several calls in one step. The unrolled
-//! rows are the earlier form, one flat circuit of chained copies (025cfa478,
+//! rows are the earlier form, one flat circuit of chained copies (65579c6a6,
 //! Mac, `DSIG_THREADS=4`), measured when the compiled step tested a cell's
 //! address against every cell on each load and store and had 15,836 words;
 //! it now reads and writes cells at fixed addresses

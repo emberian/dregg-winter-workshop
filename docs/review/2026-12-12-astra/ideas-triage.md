@@ -3,7 +3,7 @@
 2026-12-12. Written by a read-only agent of the workshop's coordinator, who had it judge each idea
 against the workshop's own notes (structure.md, wire.md, hiding.md, explore-pcs.md, recursion.md,
 proximity-lean.md, MAP.md). The reports themselves are not in this repository: twelve `ideas-b*.md`
-and three `analysis-semvm-*.md`, written against `16e43650`, kept in
+and three `analysis-semvm-*.md`, written against `a774fe46`, kept in
 `~/archive/locke-reports-2026-12-12/dww/`. Nothing here was built or run; claims checked against
 code are marked "checked", everything else is taken from the reports or the notes.
 

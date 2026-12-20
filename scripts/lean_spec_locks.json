@@ -23,7 +23,7 @@
     "dsig-v2/lean/Dsig/Piop/PointerLinkZk.lean": "6800d7c21cb28cd0125500dab0d64f7a79cd14dab82027c47a8e1d6c4cdc556e",
     "dsig-v2/lean/Dsig/Sidecar/Prime.lean": "0becde02d2f5b108607108e58a9039638c768879f3394140b66242890eedb592",
     "dsig-v2/lean/Dsig/Sidecar/QuadCircuit.lean": "17cb210d1312a942ba5428661853fe7f9054abdcee764370382266f343bb97ee",
-    "dsig-v2/lean/Dsig/Spine/BinPcsFinalLength.lean": "f2e61d56ced93b634211366e1fee7867be5ad1f657930fe22bfea322550c4725",
+    "dsig-v2/lean/Dsig/Spine/BinPcsFinalLength.lean": "4bc7677ddbe6d36092d1c6564d8b0df6e00ad57bc2398f141e1ed234e6f83c1a",
     "dsig-v2/lean/Dsig/Spine/BinPcsPaths.lean": "fe95d2df17ec6f71382c358d2e7243bfa1af56046c8fb6149714838a93b02b56",
     "dsig-v2/lean/Dsig/Spine/BinPcsVerify.lean": "6f670d19591168da79f2659606899b665354d0749455647cf5a8ca65a6f0ef5d",
     "dsig-v2/lean/Dsig/Spine/BinPcsVerifyEval.lean": "2f7d184b5cdee5c9d4187b23861e05e34b5579a5b2bbdf1be50ceda7c243c9aa",
@@ -812,30 +812,9 @@
         }
       ],
       "ops": [
-        {
-          "lean": "cByte",
-          "symbol": "sc_byte",
-          "rust": "dsig-v2/crates/dsig-slab/src/witness_proof.rs::sc_byte",
-          "member": "Dsig.Verifier.SlbcCheckC.Src.byte",
-          "model": "Dsig.Verifier.SlbcCheckCSound.instM",
-          "meaning": "byte p of the circuit's SLBC bytes, zero past their end"
-        },
-        {
-          "lean": "cWit",
-          "symbol": "sc_wit",
-          "rust": "dsig-v2/crates/dsig-slab/src/witness_proof.rs::sc_wit",
-          "member": "Dsig.Verifier.SlbcCheckC.Src.wit",
-          "model": "Dsig.Verifier.SlbcCheckCSound.instM",
-          "meaning": "witness word i, zero past the witness"
-        },
-        {
-          "lean": "cPub",
-          "symbol": "sc_pub",
-          "rust": "dsig-v2/crates/dsig-slab/src/witness_proof.rs::sc_pub",
-          "member": "Dsig.Verifier.SlbcCheckC.Src.pub",
-          "model": "Dsig.Verifier.SlbcCheckCSound.instM",
-          "meaning": "public word k, zero past the public words"
-        }
+        {"lean": "cByte", "symbol": "sc_byte", "rust": "dsig-v2/crates/dsig-slab/src/witness_proof.rs::sc_byte", "member": "Dsig.Verifier.SlbcCheckC.Src.byte", "model": "Dsig.Verifier.SlbcCheckCSound.instM", "meaning": "byte p of the circuit's SLBC bytes, zero past their end"},
+        {"lean": "cWit", "symbol": "sc_wit", "rust": "dsig-v2/crates/dsig-slab/src/witness_proof.rs::sc_wit", "member": "Dsig.Verifier.SlbcCheckC.Src.wit", "model": "Dsig.Verifier.SlbcCheckCSound.instM", "meaning": "witness word i, zero past the witness"},
+        {"lean": "cPub", "symbol": "sc_pub", "rust": "dsig-v2/crates/dsig-slab/src/witness_proof.rs::sc_pub", "member": "Dsig.Verifier.SlbcCheckC.Src.pub", "model": "Dsig.Verifier.SlbcCheckCSound.instM", "meaning": "public word k, zero past the public words"}
       ]
     }
   }

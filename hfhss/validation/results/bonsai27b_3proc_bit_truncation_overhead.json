@@ -1,7 +1,7 @@
 {
  "benchmark": "bonsai27b_3proc_bit_truncation_overhead",
  "what": "48-token Mode A, 3 custodian processes x 8 threads, honest: bit-dealt truncation (default) vs the old two-dealer truncation (--trunc-dual), same binary; runs interleaved new, dual, new, dual",
- "commit": "3f6b0e8",
+ "commit": "a93b384",
  "box": "32-core build box, release, RUSTFLAGS=-C target-cpu=native, memory-capped build wrapper",
  "box_load_average_before": [
   32.53,
@@ -1867,7 +1867,7 @@
  ],
  "mode_b_8_tokens": {
   "what": "honest Mode B (out_proj outsourced, Freivalds-checked), 8 tokens, one run each, same binary",
-  "commit": "5a6a30b",
+  "commit": "6a52bab",
   "box_load_average_before": [
    5.32,
    4.57,

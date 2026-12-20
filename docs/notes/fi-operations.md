@@ -968,7 +968,7 @@ Run on the build host with elan, cargo, `anvil` and solc 0.8.30 under
 lists each operator's escrow terms: `[{"worker": signer address,
 "workerOwner": Pool5 owner root (32 bytes), "weiPerTick": "1000000000000"}]`.
 
-The rehearsal of step 3 passed whole on persvati at 342bf46f1 (anvil 1.7.1,
+The rehearsal of step 3 passed whole on persvati at 0bd060c20 (anvil 1.7.1,
 solc 0.8.30): 25 CREATEs, both records verified, the S03 transfer (11,339,015
 gas), the ExitP withdrawal refused on chain id 31337 and accepted on 11155111
 (9,674,125 gas), the replay refused, and the escrow opened, collected and

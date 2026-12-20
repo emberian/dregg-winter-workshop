@@ -72,7 +72,7 @@ That would duplicate an external payment. The integrated path removed it.
 
 ## Evidence and costs
 
-With the adapter and SDK at `aa0c48995`, one unoptimized run took 4.68 s
+With the adapter and SDK at `1aa5cba72`, one unoptimized run took 4.68 s
 after compilation for both orders and controls. The approval was 3,786 B,
 the delayed DRGFEV04 proof 4,324 B, the terminal account 605 B and the
 paid authority directory 24,777 B. Proof sizes vary. The directory excludes

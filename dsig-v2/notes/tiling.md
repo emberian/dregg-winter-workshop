@@ -1,7 +1,7 @@
 # Tiling: pay for the bits we use
 
 2026-12-11, lane T. Phase 1 (sections 1-6): measure, design, prototype. Phase 2 (section 7):
-tiling built in the slab (`1c31a285`), with linear claims in the claim batch and the Lean model.
+tiling built in the slab (`6c2cd5ec`), with linear claims in the claim batch and the Lean model.
 Tags: **[exact]** counted from the assembled tables (`panzk/crates/panzk-zkvm/examples/sem_vm_tiling.rs`,
 `cargo run --profile test -p panzk-zkvm --example sem_vm_tiling [tree|merkle] [sizes]`) or from a
 layout formula read in the code; **[measured]** with the machine, threads and runs stated;
@@ -313,7 +313,7 @@ Three things make that work:
 
 ## 3. Prototype and measurements
 
-`panzk/crates/panzk-zkvm/examples/sem_vm_tiling.rs` as of `6e929552` (since phase 2 it keeps only
+`panzk/crates/panzk-zkvm/examples/sem_vm_tiling.rs` as of `5e2edee6` (since phase 2 it keeps only
 the bit accounting, reading the plain table's axes from its tiled layout; the tiling and the
 bench below are superseded by section 7). For each workload it built the plain table,
 cut every segment into canonical pieces (policy `All`: every axis by its live extent; `Instances`:
@@ -459,7 +459,7 @@ As planned in phase 1; what was built is section 7.3.
 * The hiding numbers are sizes, not times; the blinding-piece size per claim (`c`) needs the span
   check on real points.
 
-## 7. Phase 2: tiling in the slab (built, `1c31a285`)
+## 7. Phase 2: tiling in the slab (built, `6c2cd5ec`)
 
 Recommendation 1 of section 4, as built. Tags as in the header.
 
@@ -548,7 +548,7 @@ Recommendation 1 of section 4, as built. Tags as in the header.
 
 [measured, bb2: KVM guest on AMD EPYC-Milan, 32 vCPUs; `--release`, `-C target-cpu=native`;
 `prove_claim_batch` alone on a synthetic table with claims lifted onto sub-cubes of `2^(n-1)` ..
-`2^(n-6)` bits, as coprocessors make them; min of 5; old = `6e929552`'s batch, new = this one,
+`2^(n-6)` bits, as coprocessors make them; min of 5; old = `5e2edee6`'s batch, new = this one,
 built from one tree]
 
 | table, claims | old, 1 thread | old, 8 threads | new, 1 thread | new, 8 threads |
@@ -575,7 +575,7 @@ the table generation dominates, 8,776 / 11,810 against 9,352 / 11,125 [measured,
 
 [measured, bb2 (KVM guest on AMD EPYC-Milan, 32 vCPUs); `--release`, `-C target-cpu=native`;
 `DSIG_THREADS` 1 or 8; `sem_vm_bus_profile` with `DSIG_SLAB_TRACE=1 DSIG_PCS_TRACE=1`. Before
-and after are built back to back from one tree state (the shared tree at `1c31a285`'s parent with
+and after are built back to back from one tree state (the shared tree at `6c2cd5ec`'s parent with
 lanes K, O and R's work in it), differing only by this change, and run alternately. Commit and
 claim batch: min of 6 runs over two sessions; opening and total: min of 3 with the PCS trace; verify:
 median of 6. Load average 0.6-3.7. The plan rows are the shipped ones, with grinding; since a

@@ -1,4 +1,4 @@
-# http_node.rs re-check at HEAD c1f8da4d (+ uncommitted working-tree edits)
+# http_node.rs re-check at HEAD 11c051fc (+ uncommitted working-tree edits)
 
 Line numbers are http_node.rs unless named. Working tree is dirty: connections.rs (MAX_PER_PEER 16 -> 4, new test) and http_node.rs (test-module repairs only: `program` -> `program_id`, stray formatting) are uncommitted. At HEAD the test module's `prove_pool_bundle(program, ...)` lines referenced an undefined `program`, so the HEAD test module likely did not compile; every test cited below is only as good as that.
 

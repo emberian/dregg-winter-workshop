@@ -4,11 +4,11 @@ Area: `consumers-and-paths`. Who uses the proof constructions, end to end: `dreg
 (programs, wire, SDK, node), `hfhss/` (wire, `dark-pouw`, 3PC), `keygate/`, `identity/`, `onion/`,
 `dragons-breath/`, `aikwua/`, `tee-verify/`, `qsag/` (core, credentials, treasury).
 
-- Commit read: `b2ef0bf4` (`main`), 2026-12-11. Working tree had uncommitted edits in
+- Commit read: `95298427` (`main`), 2026-12-11. Working tree had uncommitted edits in
   `dsig-sheetpan` and one `total_system.rs` test; nothing in this area was mid-edit except that
-  test file. Commits since 12-08 that touch this area: only `842c57ad` (12-10, on-chain prover
-  entropy, consumed by `dreggference-sdk` tests) and `b8c1e26b` (12-10, `aikwua` path deps). The
-  rest of this area last changed 12-08 (`08f2f5c9`, `36776aef`, `313ea60a`, `225236ef`).
+  test file. Commits since 12-08 that touch this area: only `387ce4ba` (12-10, on-chain prover
+  entropy, consumed by `dreggference-sdk` tests) and `efa583c7` (12-10, `aikwua` path deps). The
+  rest of this area last changed 12-08 (`f99d3d2a`, `44e1fa2c`, `a5e4e0c7`, `4cc33129`).
 - **Read whole:** all eighteen `docs/atlas/p*.typ` pages; the `//!` headers of every module of
   `dreggference-wire`, `dreggference-program`, `dreggference-sdk`, `dreggference-col-dispute`,
   `dreggference-node` (all 37 files), `hfhss-wire`, `keygate*` (all four crates), `dregg-id`,
@@ -87,7 +87,7 @@ Freivalds probe set; the **court** is `Dispute58`; a **tip** is a `SpineTip` ass
 - **Lean**: none.
 - **Used by**: `stream_failover.rs`, `dpw_packed_gpu.rs` only. [R] grep. Atlas p07/p08 already say routing
   all seven backends through it is in flight.
-- **State**: 12-08 (`08f2f5c9`).
+- **State**: 12-08 (`f99d3d2a`).
 
 ### C4. `Dispute58` court (bisection)
 - **What**: two-round (coarse ≤ 64 sums, fine 32×16) bisection of one 58-bit cell, Case B
@@ -182,7 +182,7 @@ Freivalds probe set; the **court** is `Dispute58`; a **tip** is a `SpineTip` ass
   wire; the circuit itself from `panzk/lean/PanZk/Pool/PoolSpendSlabEmit.lean` (emitted artifact).
 - **Used by**: SDK builders; the prover (`dsig_solana_sbf::prover::prove_solana_slab`) is called only
   from SDK tests (`tests/svm_e2e.rs:3443`). [R] grep.
-- **State**: prover entropy changed 12-10 (`842c57ad`: 32-byte keyed entropy replaces a 64-bit seed).
+- **State**: prover entropy changed 12-10 (`387ce4ba`: 32-byte keyed entropy replaces a 64-bit seed).
 
 ### C12. Anonymous pool spend, off chain (`DRGPOOL2` + `DRGDEL02` passkey delegation)
 - **What**: the node's `AnonPoolLedger` mirrors a **binary BLAKE3** pool and accepts a `panzk-passkey`
@@ -280,7 +280,7 @@ Freivalds probe set; the **court** is `Dispute58`; a **tip** is a `SpineTip` ass
 - **What**: hiding `dsig-piop` (Libra + hiding WHIR, Fp61) proof of one epoch transition of a meter.
   [R] `aikwua-telemetry/src/lib.rs` header; README. Tier E80 default (80 q / 104 c).
 - **State**: excluded from the workspace (root `Cargo.toml:107-109`); README pins its descriptor to
-  "`dsig-v2 @ 38b5aa8`" while `Cargo.toml` now takes `dsig-*` by path (`b8c1e26b`, 12-10). No consumer.
+  "`dsig-v2 @ 44eea8e`" while `Cargo.toml` now takes `dsig-*` by path (`efa583c7`, 12-10). No consumer.
 
 ### C23. Single-server C127 FHE result check (`verify_before_indcpad_decrypt`)
 - **What**: exact shape, canonical residues, 4-probe ring-Freivalds on GEMM stages (< 2^-112) before

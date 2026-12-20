@@ -2,7 +2,7 @@
 
 Each item retains its original review ID. Several items may share one underlying issue. Read the current caller before acting on a proposed check.
 
-The [second market cycle](market-cycle-dec15.md) left 98 checks. The [disruption cycle](market-disruption.md) exercised R096-3 across fresh controllers and R106-2 across the signed sponsor workflow and a scripted bank. The list now holds 94 checks: R035-3 and R067-2 closed when the two-block permutation and counter parent-control proofs became ordinary cargo tests. The proof lane closed R041-2 by separating theorem parents from resource transitions in [6715a37e](theorem-parents.md). F002-1 moved to interruption testing after automated deposit reconciliation landed.
+The [second market cycle](market-cycle-dec15.md) left 98 checks. The [disruption cycle](market-disruption.md) exercised R096-3 across fresh controllers and R106-2 across the signed sponsor workflow and a scripted bank. The list now holds 94 checks: R035-3 and R067-2 closed when the two-block permutation and counter parent-control proofs became ordinary cargo tests. The proof lane closed R041-2 by separating theorem parents from resource transitions in [2f89f166](theorem-parents.md). F002-1 moved to interruption testing after automated deposit reconciliation landed.
 
 ## Test (22)
 

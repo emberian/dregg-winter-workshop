@@ -1,6 +1,6 @@
 # Proof A · merged openings and the affine fold
 
-Base `16e43650`. Local branch `astra-proof-pa`. The new modules belong to
+Base `a774fe46`. Local branch `astra-proof-pa`. The new modules belong to
 `dsig-v2/lean-proximity/DsigProximity`. This report concerns items 1 and 2 only.
 The existing verifier and the hypothesis in `Batch.lean` stay unchanged.
 

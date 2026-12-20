@@ -39,7 +39,7 @@ What `lean/PanZk/HolMeta` proves about the OpenTheory checker in
       ../articles/panzk/panZkArticle.art
   ```
 
-  prints, at a68aa6f and since (the run is a few seconds and 65 MB):
+  prints, at 8aff7e4 and since (the run is a few seconds and 65 MB):
 
   | figure | line | what it counts |
   |---|---|---|
@@ -98,13 +98,13 @@ What `lean/PanZk/HolMeta` proves about the OpenTheory checker in
 Wall time is within 20% either way (bitstring 28 s whole, 23 s streaming).
 What is left is the store: about 2.5 million interned terms for words.
 
-`panzk-art --link`, at 3843ca0 and since:
+`panzk-art --link`, at d9241fb and since:
 
 - the eight vendored articles: 70 / 4114 / 125 / 310 as above, exit 3,
   1.1 s, 71 MB;
 - all 99 Pancake articles in `articles/pancake/ORDER`: 7.5 min, peak RSS
   377 MB for the process (1.36 GB for the job's whole cgroup, page cache
-  included). With `eraseTm`-based linking (before 61a9692) the same run
+  included). With `eraseTm`-based linking (before 800c740) the same run
   hit a 40 GB address-space cap, and was killed at 64 GB without one. The
   verified check refuses the closure at the instance check. The
   diagnostics show why: in `string.ot.art`,

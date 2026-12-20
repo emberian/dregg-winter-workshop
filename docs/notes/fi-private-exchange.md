@@ -15,7 +15,7 @@ or paid fees. No proof went to a network service.
 
 ## Reproduce
 
-Both captures were recorded at ec87f8132 against the pinned public
+Both captures were recorded at 820d2f414 against the pinned public
 `dreggference_program.so` and `dsig_solana_sbf.so` images, with the pool
 header of the [current deployment](fi-operations.md). Each run generated
 and verified new proofs, so proof lengths and timings vary. The capture

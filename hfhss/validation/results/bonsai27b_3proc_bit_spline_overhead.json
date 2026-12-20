@@ -1,7 +1,7 @@
 {
  "benchmark": "bonsai27b_3proc_bit_spline_overhead",
  "what": "48-token Mode A, 3 custodian processes x 8 threads, honest: bit-dealt spline (default) vs the old two-dealer spline (--spline-dual), same binary, bit-dealt truncation in both; runs interleaved new, dual, new, dual",
- "commit_mode_a": "972b4b9 (the later commits a0de0f7, ddc39c0 change no traffic: padded hand-overs keep the message sizes, the opening echo is local)",
+ "commit_mode_a": "5052812 (the later commits a39bea2, 303cec1 change no traffic: padded hand-overs keep the message sizes, the opening echo is local)",
  "box": "32-core build box, release, RUSTFLAGS=-C target-cpu=native, memory-capped build wrapper; other lanes' jobs running alongside, wall-clock indicative only",
  "mode_a_runs": {
   "new_1": {
@@ -73,7 +73,7 @@
   }
  },
  "mode_b_8_tokens": {
-  "commit": "a7db281",
+  "commit": "0be9ed7",
   "box_load_average": "about 120 (other lanes' jobs); wall-clock not comparable",
   "wall_ms": 219559.7,
   "cos_y_vs_f64_reference": 0.9999753,

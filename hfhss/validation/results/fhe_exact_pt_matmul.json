@@ -1,6 +1,6 @@
 {
  "device": "AMD Radeon RX 6750 XT, AMDVLK",
- "binary_commit": "f472f5c",
+ "binary_commit": "f3d38a8",
  "n": 512,
  "reps": 3,
  "note": "one submission per call, min of reps, GPU idle 15 s before each run; device ms",
@@ -117,7 +117,7 @@
   }
  ],
  "sweep": {
-  "note": "gemm_pt register blocking, one job (69609704933f72) at 32a5615, each build gated at n = 16; the default 4x2 build measured 1063 ms in the first run and 1586 ms here at 5120x5120, so absolute figures carry that spread",
+  "note": "gemm_pt register blocking, one job (69609704933f72) at 72ad0d6, each build gated at n = 16; the default 4x2 build measured 1063 ms in the first run and 1586 ms here at 5120x5120, so absolute figures carry that spread",
   "rows": [
    {
     "blocking": "4x2",

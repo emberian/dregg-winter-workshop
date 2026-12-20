@@ -1,6 +1,6 @@
 # Sealed agent runs: one proof for a tree of notarized requests
 
-2026-12-12. Tree state `5e46f9a0`; pqtlsn read at `16cd32e` (read only). Tags: **[M]** measured by
+2026-12-12. Tree state `3efe45e2`; pqtlsn read at `16cd32e` (read only). Tags: **[M]** measured by
 this note (machine, threads, runs stated), **[M-o]** measured by another note of this repository
 (named), **[C]** counted from code or from a published parameter, **[E]** estimated (the
 assumption is stated), **[R]** read in a paper or document.
@@ -369,7 +369,7 @@ What ran: `prove_tls_record_word_spine` of `panzk-zktls`, the hiding slab with t
 it has no Keccak commitment and no signature in it: the ciphertext is a public input, which is
 why its verifier is linear. Harness `docs/sealed-runs/measure/sealed_record_bench.rs`, raw output
 `docs/sealed-runs/measure/time-{A,B}.txt`. hbox (i9-12900), `DSIG_THREADS=8`, release,
-`-C target-cpu=native`, tree `5e46f9a0`, through `swarm-build` under the `hbox-bench` lock,
+`-C target-cpu=native`, tree `3efe45e2`, through `swarm-build` under the `hbox-bench` lock,
 1-minute load 0.60 to 0.85 at the start of each size, min of 3 runs (spread under 4%) [M]:
 
 | plaintext | words | AND rows | 130-bit products | table | prove | verify | proof | peak RSS |

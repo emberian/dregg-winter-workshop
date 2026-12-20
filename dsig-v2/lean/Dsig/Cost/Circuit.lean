@@ -92,10 +92,10 @@ structure Prices where
 
 /-- Calibration, one persvati Zen 5 core at 4.0 GHz:
 * commitment 0.133 µs per stride word per lane, the stride counting link words (`circuit-ir`,
-  `dsig-slab` `56392896f`; held on escrow at 4,096 lanes: 1,124 / 574 µs a lane measured against
+  `dsig-slab` `f12126990`; held on escrow at 4,096 lanes: 1,124 / 574 µs a lane measured against
   1,090 / 545 for the slab and eliminated forms);
 * the table's opening by `Timing.openPs` at rate `1/8`, plus 3 µs a lane. Fitted against
-  `circuit-ir`'s slab openings taken before the first stage's change (`ca708129f`), with the
+  `circuit-ir`'s slab openings taken before the first stage's change (`0047ac8a0`), with the
   opening fit of that time: TransferChecked's eliminated form (stride `2^7`, 4,096 lanes, 102.1 ms;
   model then 97.6), its lane form (stride `2^5`, 65,536 lanes, 508.8 ms; 537.5), escrow (`2^30`
   bits, 2.86 s; 2.74) and the slab form (`2^31` bits, 4.91 s; 5.46). At `Timing.runHead`'s opening
@@ -109,14 +109,14 @@ structure Prices where
   lane of link prover, 0.07 µs a port a lane, and the link's claims add 30% (stride `2^7`) to 51%
   (escrow, stride `2^13`) to the table's opening, priced at 35%; the verifier 0.6 ms a link plus
   4.3 µs a port; the link proof 11,640 bytes at any port count;
-* a 64×64 multiplier row 17.2 µs (`intmul`, protocol v3, `dfb9b4c09`);
+* a 64×64 multiplier row 17.2 µs (`intmul`, protocol v3, `4a6d4f64b`);
 * the verifier 37 ns per linear term it reads. -/
 def circuitIr : Prices :=
   { commitPerStrideWord := 133000, openRate := 3, openPerLane := 3000000, perRow := 320000,
     perTerm := 14000, perLinkLane := 3200000, perLinkPort := 70000, linkOpenPercent := 35,
     perMulRow := 17200000, verifierPerTerm := 37000, verifierPerLink := 600000000,
     verifierPerLinkPort := 4300000,
-    calibration := "persvati Zen 5 4.0 GHz, one core: circuit-ir (dsig-slab 56392896f, link bench 2026-12-17), Timing.run20261217, intmul dfb9b4c09" }
+    calibration := "persvati Zen 5 4.0 GHz, one core: circuit-ir (dsig-slab f12126990, link bench 2026-12-17), Timing.run20261217, intmul 4a6d4f64b" }
 
 /-- The link proof's bytes, at any port count (`circuit-ir`). -/
 def linkProofBytes : Nat := 11640
@@ -160,7 +160,7 @@ def hidingClass (target : Target) (bits bank : Nat) : Option Row :=
 
 /-! ## A multiplier instance's fixed cost
 
-`intmul` (bus, 2026-12-17, protocol v3 at `dfb9b4c09`, `IntMulCo::hidden_shape` in
+`intmul` (bus, 2026-12-17, protocol v3 at `4a6d4f64b`, `IntMulCo::hidden_shape` in
 `crates/dsig-slab/src/intmul.rs`): one `IntMulCo` instance over `2^n` rows of `G` row groups and
 `K` products sends `S` padded field elements and checks `P` products of hidden values, whatever
 the row count; each of its `S + 3 P` bank slots is 320 committed bits and 40 proof bytes, and each
@@ -224,7 +224,7 @@ opening (at `Timing.runHead`'s opening) and 15.7 link: 110.8 µs a lane before t
 reported).
 
 `circuit-ir`'s escrow, eliminated form, 4,096 lanes of 3,665 rows and stride `2^12` (no links): the
-commitment 2.32 s and the opening 2.86 s measured before `ca708129f`; 2.23 s and 1.07 s here
+commitment 2.32 s and the opening 2.86 s measured before `0047ac8a0`; 2.23 s and 1.07 s here
 (`tableOpenPs`, at the current opening). -/
 
 def svmexecLane : Shape :=

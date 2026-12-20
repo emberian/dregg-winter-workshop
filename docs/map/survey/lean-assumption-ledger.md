@@ -1,6 +1,6 @@
 # Survey: `lean-assumption-ledger` (what the Lean proves and what it rests on)
 
-- **Commit read:** `b2ef0bf4` (branch `main`), working tree as on disk on **2026-12-11** (uncommitted: `dsig-v2/lean/Dsig/Spine/Batch.lean` modified, `dsig-v2/lean/Dsig/ConcreteSecurity/BinPcsAffine.lean` untracked, `panzk/lean/PanZk/Bushel/VatProofs/CommonsMindSimulation.lean` modified).
+- **Commit read:** `95298427` (branch `main`), working tree as on disk on **2026-12-11** (uncommitted: `dsig-v2/lean/Dsig/Spine/Batch.lean` modified, `dsig-v2/lean/Dsig/ConcreteSecurity/BinPcsAffine.lean` untracked, `panzk/lean/PanZk/Bushel/VatProofs/CommonsMindSimulation.lean` modified).
 - **Read-only.** Nothing was built, no `lake`, no `lean`. Every "would not elaborate" below is inferred from the source text, tagged [I].
 - **Tags:** **[R]** read at the cited `path:line`; **[I]** inferred. Paths are relative to `/Users/ember/dev/dregg-winter-workshop/`.
 
@@ -260,7 +260,7 @@ The other trees' ledger rows, with their discharge status and satisfiability, ar
    - 13 in dsig-v2: `ConcreteSecurity/BinPcsPlan`, `BinPcsShipped`, `Piop/KeccakRmfe`, `Piop/PointerLink{Batch,BinExt,Mirror,Parts,Rust,Sound,Zk}`, `Spine/{ClaimBatch,Tiling,WiringBlocks}`;
    - 8 in panzk: `Bushel/{CommonsMindModel,IdealVatWorld,PrefixUmem,RefinementContract,UmemPcm}`, `Zkvm/{ExecLookup,SemVmFuelDescent,SemVmRefine}`;
    - 1 in veil: `veil/CommonsMind.lean`.
-   - **Present state:** I recomputed the hashes by reading the files. **`dsig-v2/lean/Dsig/ConcreteSecurity/BinPcsShipped.lean` does not match its lock.** It was changed in `51e5dbbd` (HEAD) without a re-lock, so `--check` fails at HEAD [R]. The other 21 match.
+   - **Present state:** I recomputed the hashes by reading the files. **`dsig-v2/lean/Dsig/ConcreteSecurity/BinPcsShipped.lean` does not match its lock.** It was changed in `144f3c50` (HEAD) without a re-lock, so `--check` fails at HEAD [R]. The other 21 match.
    - **Not locked:**
      - the opening model `Spine/Batch.lean` (where the named hypothesis lives, and which is being rewritten now);
      - `ConcreteSecurity/BinPcsAffine.lean` (new) and `Whir.lean` (all WHIR named hypotheses);
@@ -308,7 +308,7 @@ The other trees' ledger rows, with their discharge status and satisfiability, ar
 
 ### 4.4 Other gates in the trees
 
-- `#concrete_security_audit` (`Dsig/ConcreteSecurity/Audit.lean`) lists each theorem's named hypotheses by the docstring convention `**Named hypothesis`. Only 9 files in the whole repo used that convention (Whir 10, CircleP256 4, JointP256 3 (deleted with the linked `F_p` P-256 descriptor, 1a51e1381), HashSig 3, lean-real 3, Batch 1, qsag EllipticCurves 1). **Most of the hypotheses in §2 and the appendices are not marked** (`contract`, `SlabPiopCompilation`, `hExec`, `hRoots`, `hUnforgeable`, `merkleCollision`), so the audit does not list them [R grep].
+- `#concrete_security_audit` (`Dsig/ConcreteSecurity/Audit.lean`) lists each theorem's named hypotheses by the docstring convention `**Named hypothesis`. Only 9 files in the whole repo used that convention (Whir 10, CircleP256 4, JointP256 3 (deleted with the linked `F_p` P-256 descriptor, b606afdc2), HashSig 3, lean-real 3, Batch 1, qsag EllipticCurves 1). **Most of the hypotheses in §2 and the appendices are not marked** (`contract`, `SlabPiopCompilation`, `hExec`, `hRoots`, `hUnforgeable`, `merkleCollision`), so the audit does not list them [R grep].
 - `dsig-emit --check` compares emitted descriptor bytes (Appendix A §C1).
 - The qsag comparator manifests replay the challenge statements (Appendix C §D).
 
@@ -318,7 +318,7 @@ The other trees' ledger rows, with their discharge status and satisfiability, ar
 
 **O1. The BinPcs opening is mid-rewrite, and both the commit and the working tree are inconsistent** [R/I].
 
-- **HEAD `51e5dbbd`.** `BinPcsShipped.lean` has 10-field rows and an "under `[CWYZ26]`" docstring. But the committed `BinPcsPlan.Row` has 7 fields and `Row.OpeningSound` still states BCIKS20. So HEAD would not elaborate [I], and its spec-lock hash is stale (verified).
+- **HEAD `144f3c50`.** `BinPcsShipped.lean` has 10-field rows and an "under `[CWYZ26]`" docstring. But the committed `BinPcsPlan.Row` has 7 fields and `Row.OpeningSound` still states BCIKS20. So HEAD would not elaborate [I], and its spec-lock hash is stale (verified).
 - **On disk.** `Batch.lean` (uncommitted) states the CWYZ26 model, and `BinPcsBridge`, `BinPcsPlan`, `SheetpanIvcBridge` and panzk `SheetpanStepSound` still use the deleted names (`SheetpanIvcBridge` and `SheetpanStepSound` since ported).
 - **Missing proof.** Under either version, the proximity statement the opening rests on (L1/L1′) is a hypothesis whose only witness is a query phase that rejects everything. The new one is CWYZ26 Lemma 3.2 + Thm 4.10 on `GF(2^64)`-subspace codes, a preprint (arXiv 2611.15128). No Lean development proves it, and lean-arklib's discharges are for prime-field RS codes.
 
@@ -384,7 +384,7 @@ Helper reader output, reproduced whole (`dsig-emit.md`); headings demoted two le
 
 ### Ledger: dsig-v2 descriptor/compiler half (Emit, Compiler, Ir, Hypergraph, Horn, DarkCoord, ...)
 
-Read-only survey, 2026-12-11, HEAD b2ef0bf4. Root: `/Users/ember/dev/dregg-winter-workshop/dsig-v2/lean`.
+Read-only survey, 2026-12-11, HEAD 95298427. Root: `/Users/ember/dev/dregg-winter-workshop/dsig-v2/lean`.
 All paths are relative to that root unless they start with `crates/` (= `dsig-v2/crates/`) or `notes/`.
 
 **Coverage.** 233 `.lean` files, ~152.8K lines: Emit 91 files/44.4K lines, Compiler 35/35.0K, Hypergraph 25/12.6K,
@@ -487,7 +487,7 @@ are 272 `decide +kernel`. **[R]**
      (P256EcdsaDescriptor.lean:23-29). **[R]**
    - Main.lean `descriptorArtifact` (Main.lean:94-112) re-runs `validateDescriptor`, `validateEvalChecks` and
      `validateSecondPhase`, then checks the canonical CBOR, the decode round trip and the pin. **[R]**
-   - `dsig-emit --check` now runs in 40 s (commit 43e2c6cd; it was killed at 600 s on 11-29). **[R git log]**
+   - `dsig-emit --check` now runs in 40 s (commit 56c65414; it was killed at 600 s on 11-29). **[R git log]**
 2. **Lean `Sat` to Rust interpreter: tested, much wider than on 11-29.** `dsig-satcheck` (SatCheck.lean) evaluates
    `checkSatBool` on Rust-written columns and reports the failing clauses plus a weakened-descriptor pin. The KAT
    files in `crates/dsig-satkat/kat/` hold 242 `sat` lines **[R]**:
@@ -502,7 +502,7 @@ are 272 `decide +kernel`. **[R]**
 
    theorem-chain's "11 sat lines, piop only" is stale. The eval-check and phase-2 descriptors (`mldsa65_residue`,
    `eval_product`, `phase2_parity`) are covered only by Rust protocol tests (`protocol-tests.tsv`, 3 rows since
-   the linked `F_p` P-256 rows were retired in 1a51e1381), with no Lean `SatEval` verdicts. **[R]** This is still testing, not a
+   the linked `F_p` P-256 rows were retired in b606afdc2), with no Lean `SatEval` verdicts. **[R]** This is still testing, not a
    refinement theorem (GROUNDING.md "A general refinement theorem remains open").
 3. **Verifier accepts ⇒ `Sat`: no descriptor theorem composes with it.** `Dsig.Piop.Verifier.piop_sound`
    (Piop/PiopSoundSat.lean:1306, surveyor's tree) bounds accepting runs when `¬ Sat d pub C` over ideal oracles, and
@@ -551,7 +551,7 @@ are 272 `decide +kernel`. **[R]**
 - **In-file axiom checks.** `#audit_iacr_theorems` appears 9 times and `assert_std_axioms` 25 times. In
   Tactics/AxiomAudit.lean, "vacuity: clean" means only that the statement is not syntactically `P → P`
   (Tactics/AxiomAudit.lean:16, :390); it would pass the `Collision ∨ …` theorems. **[R]**
-- **Evaluated checks.** There are 234 `#guard`s. Commit d648eda4 (12-10) moved the PiopKat, PiopZkKat and seven
+- **Evaluated checks.** There are 234 `#guard`s. Commit 30c0cf9b (12-10) moved the PiopKat, PiopZkKat and seven
   Aes128Gcm*Falsifiers* checks from `#guard` to compiled `kat_*` functions run by `lake exe dsig-kats` (KatMain.lean).
   - `dsig-kats` is **not a default target** (`defaultTargets = ["Dsig","dsig-emit","dsigc"]`). It runs only through
     `check_lean_spec_lock.py --kats`.
@@ -635,7 +635,7 @@ are 272 `decide +kernel`. **[R]**
 
 Helper reader output, reproduced whole (`panzk.md`); headings demoted two levels. Section letters A-E inside are that reader's own (headline, ledger, composition, gates, observations).
 
-### panzk Lean assumption ledger (tree: `panzk/lean`, HEAD b2ef0bf4, read 2026-12-11)
+### panzk Lean assumption ledger (tree: `panzk/lean`, HEAD 95298427, read 2026-12-11)
 
 Paths below are relative to `/Users/ember/dev/dregg-winter-workshop/panzk/lean/` unless they start
 with `dsig-v2/` or `panzk/` (workshop root).
@@ -833,7 +833,7 @@ The `emitted_*` theorems compose with `pan_sound_strong`, **not** with the HOL4 
 `emitted_pan_sound` variant concluding about `panSem$evaluate` [I from grep of CompilerBridge].
 Verifier → `Sat d pub wit` (theorem-chain row 7A): panzk has no theorem using dsig's
 `PiopZkSoundMain`/`SlabExtractorBridge` on `panDescriptor` (grep: only `Passkey/JointWhirP256.lean`
-and `RefinementContract` touch those bridges; JointWhirP256's linked P-256 schedule pins were deleted in 1a51e1381).
+and `RefinementContract` touch those bridges; JointWhirP256's linked P-256 schedule pins were deleted in b606afdc2).
 
 **Mirrors / hand models.** `PanZk.Pancake.Pan.evaluate` is a hand port; it is now related to HOL4
 `panSem$evaluate` by `pan_evaluate_port` under B-19..22 (previously only 79 vector replays). ZkLean's
@@ -853,7 +853,7 @@ and `RefinementContract` touch those bridges; JointWhirP256's linked P-256 sched
   `emitted_pan_sound`, `compile_prog_correct`, `checkText_sound` (their files carry no
   `#assert_std_axioms`; theorem-chain.md checked them by hand on 2026-11-29), and
   `PortChecks.shift_check_sound`, `aligned_link_sound`. With 0 axioms/sorry in the tree the risk is low.
-- `#guard`: 264 occurrences [R grep count]. Per commit d648eda4 (2026-12-10) dsig KAT/falsifier checks
+- `#guard`: 264 occurrences [R grep count]. Per commit 30c0cf9b (2026-12-10) dsig KAT/falsifier checks
   moved to a compiled `dsig-kats` exe; panzk `#guard`s remain.
 - Run-time gates: `panzk-art --check-port` / `--link` / `--residual` (`ArtCheck.lean:226-357`), driven by
   `panzk/articles/pancake/check.sh`; `tests/refused_link_exits_nonzero.sh`; `panzk-emit --check`
@@ -908,7 +908,7 @@ and `RefinementContract` touch those bridges; JointWhirP256's linked P-256 sched
   `tooth_field_rows_load_bearing`, `tooth_field_tail_load_bearing`, `tooth_unconstrained_lane_forges`,
   `tooth_equal_fuel_cycle_forges`, `tooth_cost_zero_no_descent`). ZkTls provenance is stated as
   "accept ⇒ fact ∨ named forgery event" with no assumption on primitives.
-- **E-9 (ZKVM_INVENTORY status).** `panzk/docs/ZKVM_INVENTORY.md` was last touched dec83eb7 (2026-12-11)
+- **E-9 (ZKVM_INVENTORY status).** `panzk/docs/ZKVM_INVENTORY.md` was last touched 8119fe11 (2026-12-11)
   and already annotates V2-3, V2-4, V2-5, V2-6 as closed on 2026-12-11; V2-8 (arena not bound to
   `pre_root`), V2-9, V2-10, V2-11, V2-12 have no closing note [R `:470-499`] and are consistent with B-2
   and C.6.
@@ -920,7 +920,7 @@ Helper reader output, reproduced whole (`hfhss-qsag.md`); headings demoted two l
 
 ### Lean assumption ledger: hfhss + qsag
 
-Survey date 2026-12-11, repo HEAD b2ef0bf4. Read-only; nothing was built or run. **[R]** = read at the cited path:line. **[I]** = inferred.
+Survey date 2026-12-11, repo HEAD 95298427. Read-only; nothing was built or run. **[R]** = read at the cited path:line. **[I]** = inferred.
 
 #### Coverage
 
@@ -1118,7 +1118,7 @@ Helper reader output, reproduced whole (`small-trees.md`); headings demoted two 
 
 ### Small Lean trees: assumption ledger
 
-Repo `/Users/ember/dev/dregg-winter-workshop`, HEAD b2ef0bf4, read 2026-12-11. Read-only; nothing built.
+Repo `/Users/ember/dev/dregg-winter-workshop`, HEAD 95298427, read 2026-12-11. Read-only; nothing built.
 Tags: **[R]** = read at the cited `path:line`. **[I]** = inferred.
 
 | tree | files / lines | toolchain | depends on | local build state |
@@ -1308,7 +1308,7 @@ theorems it has nothing to check [I].
   `TabEscrow` (51 theorems), `VaultInvariants` (22), `AvailabilityAndIcGames` (20), `BondSlash` (13), `Manifest` (11), `Tactics` (14) [R count].
   `Dreggference.lean` imports all 8 modules [R].
 - `dsig-v2/lean-arklib/DsigArk/Axioms.lean`: `#guard_msgs in #print axioms` pins on 10 theorems (exact `[propext, Classical.choice, Quot.sound]`,
-  the older exact-pin style the main tree dropped on 2026-12-10, commit `9f15e721`). `DsigArk.lean` imports all 4 modules [R].
+  the older exact-pin style the main tree dropped on 2026-12-10, commit `3f881abf`). `DsigArk.lean` imports all 4 modules [R].
 - `dsig-v2/lean-real/DsigReal/Audit.lean`: `#concrete_security_audit` output pinned by `#guard_msgs`; it lists "named hypotheses" per theorem
   and "axioms: std" [R `:11-80`]. `DsigReal.lean` imports all 4 [R].
 - `veil`: 6 modules carry `#guard_msgs` on model-check outputs, with 18 attack counterexamples claimed [R header `CommonsMind.lean:13`].
@@ -1354,8 +1354,8 @@ checked only by `#model_check` at `keeper, mail := Fin 2`, `nonce := Fin 1`, `ma
 and by bounded traces. The per-subsystem files have `#check_invariants` (5 of them), and those rely on the SMT backend.
 
 **E6. lean-arklib is very likely unbuildable as checked in [I].** Its toolchain is v4.33.1, and it builds `dsig` (`../lean`) under that
-toolchain [R lakefile comment]. `dsig-v2/lean` moved to v4.37.0-rc2 on 2026-12-10 (`8f48a2c2`), and its `StdAxioms` was rewritten for 4.37
-behaviour (`9f15e721`). lean-arklib has not been touched since the subtree import `ee850ac2` (12-05) [R git log]. Its docstrings also
+toolchain [R lakefile comment]. `dsig-v2/lean` moved to v4.37.0-rc2 on 2026-12-10 (`12b5d01f`), and its `StdAxioms` was rewritten for 4.37
+behaviour (`3f881abf`). lean-arklib has not been touched since the subtree import `6d09caa7` (12-05) [R git log]. Its docstrings also
 still say lean-real is "on Lean v4.36.0" [R `Johnson.lean:19-21`]. lean-real's lakefile comment likewise says v4.36.0 while it pins
 v4.37.0-rc2 [R]. Neither package is in any gate, so a break would go unseen.
 

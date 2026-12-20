@@ -15,8 +15,8 @@ import re
 import subprocess
 import sys
 
-LEAN_REV = "38b5aa821b5ca798f81b670b86dca29826a6c603"
-RUST_REV = "38b5aa821b5ca798f81b670b86dca29826a6c603"
+LEAN_REV = "0150c033540a8cd608c6ae23384a50ebcf25622d"
+RUST_REV = "0150c033540a8cd608c6ae23384a50ebcf25622d"
 LEAN_ROOTS = [
     "Dsig.Emit.Relations",
     "Dsig.Automata.Compositional",

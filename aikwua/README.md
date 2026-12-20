@@ -16,7 +16,7 @@ The telemetry proof system ships with two first-class security tiers wired direc
 Rather than unilateral randomized ECDSA (`ES256`, which exposes a 256-bit/batch nonce subliminal channel), each meter enrolls a static FIPS 204 ML-DSA-65 public-key leaf `(tr, Com(A), t_1)` paired with its enclave secret `sk` (`enrolled_pk_leaf`), eliminating `165 / 175` Keccak-f permutations (`17.5×` dynamic reduction, `staticPk_keccak_reduction`). Each epoch's attestation is deterministically co-committed with a fresh host boundary-diode challenge (`host_nonce_commit`), giving unique attestation tags (`subliminal_channel_capacity_zero`).
 
 ### Hiding Cumulative ZK State Chain (`lean/Aikwua/StateChain*.lean`, `crates/aikwua-telemetry/src/state_chain.rs`)
-A single Lean-emitted 6-table canonical dCBOR descriptor ([`crates/aikwua-telemetry/artifacts/state_chain.dsig.cbor`](crates/aikwua-telemetry/artifacts/state_chain.dsig.cbor), `119,082 B`, pinned identically across Lean and Rust to `dsig-v2 @ 38b5aa8`) proves an epoch transition `S_{e-1} -> S_e` in hiding mode (`dsig_piop::prove_zk_with_tier` / `verify_zk_closed_with_tier`):
+A single Lean-emitted 6-table canonical dCBOR descriptor ([`crates/aikwua-telemetry/artifacts/state_chain.dsig.cbor`](crates/aikwua-telemetry/artifacts/state_chain.dsig.cbor), `119,082 B`, pinned identically across Lean and Rust to `dsig-v2 @ 44eea8e`) proves an epoch transition `S_{e-1} -> S_e` in hiding mode (`dsig_piop::prove_zk_with_tier` / `verify_zk_closed_with_tier`):
 
 ```text
 enrolled_pk_leaf   = Poseidon2(DOM_ENROLL, meter_id, tr[0..2], Com(A)[0..2], t_1[0..2], sk[0..2])

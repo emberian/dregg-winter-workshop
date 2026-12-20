@@ -77,7 +77,7 @@ The proof enforces all-or-nothing route selection, exclusivity, correct masking 
 
 | Optimized Cargo test | Proof bytes | Role execution and proof | Decode and verify |
 |---|---:|---:|---:|
-| One permit, revision f11ed4815 | 337,187 | 14.37 s | 3.37 s |
+| One permit, revision 9d2169579 | 337,187 | 14.37 s | 3.37 s |
 | 64 independent permits, same five owners | 338,287 | 16.52 s | 3.34 s |
 
 The packed run had 21 idle, six three-leg and 37 two-leg results. The proof sizes are individual observations and can vary with the proof opening. Both tests hash five schedules, and the packed case shares the surrounding proof. This is 320 values from five participants. It does not price 320 independent commitments or one large interconnected constraint. Public statements and communication between proving roles are excluded from proof size.

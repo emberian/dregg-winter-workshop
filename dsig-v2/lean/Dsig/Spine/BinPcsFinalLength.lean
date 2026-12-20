@@ -17,7 +17,7 @@ query set of all `128` fibers at every fold coin with any all-zero final polynom
 member, so a hypothesis ranging over every final polynomial asks that every coin be bad or all
 `128` fibers good, and its two counting clauses forbid both (`no_full_cover`). That hypothesis is
 false there for every list (`unrestricted_final_refuted`); it was the one `verify_opening_sound`
-took (commit `2136aa1e` proves it in that form, `baseFoldOf_hyp_false`).
+took (commit `50d659da` proves it in that form, `baseFoldOf_hyp_false`).
 
 `CWYZ26_AffineBaseFoldSound` therefore quantifies only over final polynomials of the length
 `verify` accepts (`2^finalVars + 1` coefficients, `shapeBad`), and `binPcsVerifyAt` checks that

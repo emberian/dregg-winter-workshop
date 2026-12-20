@@ -17,7 +17,7 @@ what can be reused between updates from what still has to be proved.
 
 ## Executable record
 
-On hbox in a private checkout of workshop 03e45f1d plus this crate, run
+On hbox in a private checkout of workshop 1998a414 plus this crate, run
 
 ```sh
 cd consensus

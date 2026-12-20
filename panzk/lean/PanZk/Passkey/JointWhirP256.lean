@@ -10,7 +10,7 @@ import Dsig.Tactics.StdAxioms
 Mechanizes the joint 3-commitment staggered WHIR opening for the linked P-256 + `GF(2^128)` MAC
 circuit together with the compressed `EvalCollapse` sparse subcube reduction and 1-bit column
 blinding HVZK upgrade. The schedule pins of section 3 concern the retired `F_p` linked P-256
-opening (its descriptor was deleted in 1a51e1381); the passkey's P-256 half is now
+opening (its descriptor was deleted in b606afdc2); the passkey's P-256 half is now
 `dsig-sidecar`'s linked proof (`PanZk.Passkey.SidecarPasskeySound`). The rest is general.
 
 1. **Staggered 3-Commitment WHIR Stacking Algebra & Schwartz–Zippel Soundness:**
@@ -757,7 +757,7 @@ def buildStaggeredTriple (regime : Regime) (na nb nrem : Nat) (zk : Bool)
     grind }
 
 /-- **`3752663` Joint Linked P-256 Schedule (`(21, 19, 14, grind=16)`):**
-Concerns the retired `F_p` linked P-256 opening (its descriptor was deleted in 1a51e1381); the
+Concerns the retired `F_p` linked P-256 opening (its descriptor was deleted in b606afdc2); the
 passkey's P-256 half is now `dsig-sidecar`'s linked proof (`PanZk.Passkey.SidecarPasskeySound`).
 
 `da = 25, ka = 5, db = 25, kb = 3, rem = (14, 21, 3, merge = 2), gd = [24, 23, 22, 19], gf = [3, 3, 3, 2]`. -/
@@ -767,7 +767,7 @@ def p256LinkedJointSchedule_3752663 : StaggeredTripleSchedule :=
     [(3, 24, 74, 1, 86), (3, 23, 59, 1, 171), (3, 22, 52, 1, 128), (2, 19, 51, 0, 48)] 16
 
 /-- **Compressed `EvalCollapse` + 1-Bit Blinding Joint Linked P-256 Schedule (`(20, 18, 13, grind=16)`):**
-Concerns the retired `F_p` linked P-256 opening (its descriptor was deleted in 1a51e1381); the
+Concerns the retired `F_p` linked P-256 opening (its descriptor was deleted in b606afdc2); the
 passkey's P-256 half is now `dsig-sidecar`'s linked proof (`PanZk.Passkey.SidecarPasskeySound`).
 
 3-round `G` schedule (`da = 24, ka = 5, db = 24, kb = 3, rem = (13, 20, 3, merge = 2),
@@ -784,24 +784,24 @@ def StaggeredTripleSchedule.fewerQueries (p : StaggeredTripleSchedule) : Nat →
   | 2 => { p with r0Rem := { p.r0Rem with queries := p.r0Rem.queries - 1 } }
   | i + 3 => { p with g := mapNth (fun r => { r with queries := r.queries - 1 }) i p.g }
 
-/-- **Kernel-checked certificate for `p256LinkedJointSchedule_3752663`.** Concerns the retired `F_p` linked P-256 opening (its descriptor was deleted in 1a51e1381); the
+/-- **Kernel-checked certificate for `p256LinkedJointSchedule_3752663`.** Concerns the retired `F_p` linked P-256 opening (its descriptor was deleted in b606afdc2); the
 passkey's P-256 half is now `dsig-sidecar`'s linked proof (`PanZk.Passkey.SidecarPasskeySound`). -/
 theorem p256LinkedJointSchedule_3752663_ok :
     staggeredTripleCheck p256LinkedJointSchedule_3752663 = true := by decide +kernel
 
 /-- **Kernel-checked certificate for `p256LinkedCompressedSchedule` (`(20, 18, 13, grind=16)`).**
-Concerns the retired `F_p` linked P-256 opening (its descriptor was deleted in 1a51e1381); the
+Concerns the retired `F_p` linked P-256 opening (its descriptor was deleted in b606afdc2); the
 passkey's P-256 half is now `dsig-sidecar`'s linked proof (`PanZk.Passkey.SidecarPasskeySound`). -/
 theorem p256LinkedCompressedSchedule_ok :
     staggeredTripleCheck p256LinkedCompressedSchedule = true := by decide +kernel
 
 /-- **Negative tightness check:** dropping a query from any shared round of `G` causes
-`staggeredTripleCheck` to reject. Concerns the retired `F_p` linked P-256 opening (its descriptor was deleted in 1a51e1381); the
+`staggeredTripleCheck` to reject. Concerns the retired `F_p` linked P-256 opening (its descriptor was deleted in b606afdc2); the
 passkey's P-256 half is now `dsig-sidecar`'s linked proof (`PanZk.Passkey.SidecarPasskeySound`). -/
 theorem dropped_query_schedule_rejected :
     staggeredTripleCheck (p256LinkedJointSchedule_3752663.fewerQueries 3) = false := by decide +kernel
 
-/-- Tightness across all rounds of `G` on the compressed 3-round schedule. Concerns the retired `F_p` linked P-256 opening (its descriptor was deleted in 1a51e1381); the
+/-- Tightness across all rounds of `G` on the compressed 3-round schedule. Concerns the retired `F_p` linked P-256 opening (its descriptor was deleted in b606afdc2); the
 passkey's P-256 half is now `dsig-sidecar`'s linked proof (`PanZk.Passkey.SidecarPasskeySound`). -/
 theorem compressed_schedule_all_G_queries_tight :
     ([3, 4, 5] : List Nat).all
@@ -958,7 +958,7 @@ def buildWhirR0Ring71Tail (regime : Regime) (na nb nrem : Nat)
     grind, tailVars, challengeRounds }
 
 /-- **Sub-500 KB linked P-256 schedule (`dsig-piop/src/zk/ring71_tail.rs`):**
-Concerns the retired `F_p` linked P-256 opening (its descriptor was deleted in 1a51e1381); the
+Concerns the retired `F_p` linked P-256 opening (its descriptor was deleted in b606afdc2); the
 passkey's P-256 half is now `dsig-sidecar`'s linked proof (`PanZk.Passkey.SidecarPasskeySound`).
 
 `A: (20, d=26, k=5, q=85, eta=128)`, `B: (17, d=25, k=3, q=64, eta=181)`,
@@ -969,13 +969,13 @@ def p256LinkedRing71TailSchedule : WhirR0Ring71TailSchedule :=
     (5, 26, 85, 128) (3, 25, 64, 181) (3, 23, 51, 183) 26 18 64
 
 /-- **Kernel-checked 400-bit Merkle QROM-128 certificate for `p256LinkedRing71TailSchedule`.**
-Concerns the retired `F_p` linked P-256 opening (its descriptor was deleted in 1a51e1381); the
+Concerns the retired `F_p` linked P-256 opening (its descriptor was deleted in b606afdc2); the
 passkey's P-256 half is now `dsig-sidecar`'s linked proof (`PanZk.Passkey.SidecarPasskeySound`). -/
 theorem p256LinkedRing71TailSchedule_ok :
     whirR0Ring71TailCheck p256LinkedRing71TailSchedule = true := by decide +kernel
 
 /-- Negative tightness check: shrinking the `Ring71` tail capacity from `2^18` to `2^17` or
-dropping 2 queries from `A0` causes `whirR0Ring71TailCheck` to reject. Concerns the retired `F_p` linked P-256 opening (its descriptor was deleted in 1a51e1381); the
+dropping 2 queries from `A0` causes `whirR0Ring71TailCheck` to reject. Concerns the retired `F_p` linked P-256 opening (its descriptor was deleted in b606afdc2); the
 passkey's P-256 half is now `dsig-sidecar`'s linked proof (`PanZk.Passkey.SidecarPasskeySound`). -/
 theorem p256LinkedRing71Tail_tight_rejected :
     whirR0Ring71TailCheck { p256LinkedRing71TailSchedule with tailVars := 17 } = false ∧

@@ -1,6 +1,6 @@
 # Paid encrypted Bonsai on persvati
 
-15 December 2026 · compute · loopback only · source base 03e45f1d
+15 December 2026 · compute · loopback only · source base 1998a414
 
 For a first paid run, see [buyer-local Vulkan preparation](compute-adjoint.md)
 and [the full purchase and exit checks](compute-hbox.md). Fresh 96-matrix
@@ -204,7 +204,7 @@ done
 ### Measurements and cuts
 
 Persvati private tree, dev opt-level 1, two shared taskset CPUs, optimized
-Vulkan worker. Source aac08feab + d7f563ab4. SDK and original
+Vulkan worker. Source 114961e2d + 79efcc3ac. SDK and original
 funded_inference Cargo builds passed. The buyer was linked to the node
 rlib from the same build. Measurements are single observations under
 shared load. `final-full.log` used the registered funding constructor.
@@ -252,7 +252,7 @@ at 54 produced 53 accepted decryptions and no third voucher. The worker
 can collect its latest frame even if the buyer refuses to retry. It cannot
 compel payment for a response still held only by the buyer.
 
-The first cutoff refused answer 25 but packed 89 groups. After d7f563ab4,
+The first cutoff refused answer 25 but packed 89 groups. After 79efcc3ac,
 the same trial packed exactly 24. This still leaves up-front registration
 and at most one unpaid group. The gate assumes a single trusted supervisor,
 one active session for the opening and no rollback of its private files.
@@ -268,7 +268,7 @@ worker can prove even when an acknowledgement is lost.
 
 ### Independent withdrawal and restart
 
-Market's ab69d1d65 export consumed the same R1 path. Set
+Market's 9796496eb export consumed the same R1 path. Set
 `DREGG_EXIT_PIN` to a fresh private path outside the job directory for
 `full`. In the persvati run ending in 434980 the buyer matched both
 passes (616 ms prefill, 9536 ms encrypted decode). The funding parent
@@ -410,7 +410,7 @@ GPU verification doubled and a first-run fault injected the worker
 still stopped at 24 accepted queries without payment. Restart finished
 48 + 48, and signed corruption earned only the first two ticks.
 
-Registration memo faf09ef34, kernels 31dd35e5c, resident driver 6a8fa7553.
+Registration memo 957c361f0, kernels fdfd740f3, resident driver 738c19d5c.
 The registration sequence was measured progressively on the same file.
 No pre-existing memo means full buyer validation (about 21 s beyond
 worker preparation). Creating the private sketches is still a separate

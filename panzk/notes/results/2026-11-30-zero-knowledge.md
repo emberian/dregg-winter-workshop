@@ -6,15 +6,15 @@ show scale. Timing runs belong on an idle box with `-C target-cpu=native`.
 **Host.** 24-core Linux workstation, load average 37 to 60 during the runs. `cargo test --release`,
 `CARGO_BUILD_JOBS=8`, `RAYON_NUM_THREADS=8`, with a 24 GB cgroup memory cap.
 
-**Revisions.** panzk `75bc285`; dsig-v2 `e4acdf7`, and `bdcc336` for the two spine tests fixed
+**Revisions.** panzk `b17d361`; dsig-v2 `7ee3f51`, and `3163b30` for the two spine tests fixed
 after this run.
 
 ## Results
 
 | test | result | size | time (loaded box) |
 | --- | --- | --- | --- |
-| `dsig-spine` `zk::tests` (region rules, joint rank) | 5 passed (at `bdcc336`) | | |
-| `dsig-spine` `tests/zk_spine.rs` | 4 passed (at `bdcc336`) | 9,000 gates with wiring: 885,120 B | prove and verify 1.76 s |
+| `dsig-spine` `zk::tests` (region rules, joint rank) | 5 passed (at `3163b30`) | | |
+| `dsig-spine` `tests/zk_spine.rs` | 4 passed (at `3163b30`) | 9,000 gates with wiring: 885,120 B | prove and verify 1.76 s |
 | `dsig-spine` `tests/zk_twist.rs` (1,024 cycles, 16 cells) | 1 passed | | 9.4 s for the test |
 | `dsig-binfield` `zk_pcs` `pads_factor_has_no_zero_on_the_domain`, `high_basis_is_the_factor_times_the_low_basis` | 2 passed | | |
 | `panzk-xorand` `tests/zk.rs` (SHA-256 in zero knowledge, distinguisher, rank check) | 3 passed | SHA 5,160 B, wiring 2,240 B, opening 876,780 to 885,890 B | 2.7 s for the test |
@@ -22,7 +22,7 @@ after this run.
 | `panzk-zkvm` `tests/slice.rs` (plain, both backends) | 14 passed | | |
 | `panzk-xorand` `tests/circuit.rs`, `tests/prove.rs` | 5 and 3 passed | | |
 
-At `e4acdf7`, two spine tests failed. Both failures are fixed in `bdcc336`.
+At `7ee3f51`, two spine tests failed. Both failures are fixed in `3163b30`.
 - The unit test `two_claims_on_one_region_need_joint_rank` asked for rank 640 from a 9-variable
   span, which has only 512 vectors.
 - The integration test that runs the circuit twice on one segment still expected the refusal

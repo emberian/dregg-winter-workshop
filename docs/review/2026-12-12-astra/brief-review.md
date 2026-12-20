@@ -67,23 +67,23 @@ being executed now. The flip has not happened: a finding here is cheapest today.
 
 ## Target 2: what landed in the transparent machine
 
-- **Ports as rows** (`ab68837c`): `dsig-v2/crates/dsig-slab/src/pointer_link.rs`, Lean
+- **Ports as rows** (`4eac8a8f`): `dsig-v2/crates/dsig-slab/src/pointer_link.rs`, Lean
   `dsig-v2/lean/Dsig/Piop/PointerLinkRows.lean` and `PointerLinkBatch.lean`, note
   `dsig-v2/notes/pointer-link.md` section 10. The port index is now a variable of the link's
   sum-check and the port list a public gather. One departure from the design: a row of no port holds
   zero and the mirror check weights by the rows that are ports. No single Lean statement covers
   `PointerLinkCo::verify`.
-- **Reads without a lookup** (`7e1eef31`, `fa5d2838`, `c2cc767c`): fixed-offset, fixed-row,
+- **Reads without a lookup** (`f11bdcc0`, `066c4c3a`, `6d88cd81`): fixed-offset, fixed-row,
   cross-region and public-table reads (`adjacent_link.rs`; `panzk/lean/PanZk/Zkvm/PortChecks.lean`;
   `dsig-v2/notes/ports.md` sections 12 to 16). A rule was found by forgery: a read by position
   guarantees only "some valid row there". Find the next instance of that class in the verifier
   program (`SemVmTranscript.lean`, `SemVmQueryPhase.lean`) or in a test program.
-- **The statement names the program by a digest** (`c9763f02`): `sem_vm.rs` `statement_bytes`, the
+- **The statement names the program by a digest** (`86009698`): `sem_vm.rs` `statement_bytes`, the
   slab's `bind`, `SemVmBookDigest.lean`. No coprocessor of `sem_vm` absorbs a description any more.
   What is now bound only through the digest, and is everything a verifier uses actually determined by
   the digested bytes (port lists, public tables, entry circuits, the hash kind, the layout)? Is the
   encoding injective (no Lean decoder exists)?
-- **Hosted circuits** (`9b1cef5c`): `SOp.block` in `SemVmRegionsEmit.lean`, `SemVmRefine.lean`,
+- **Hosted circuits** (`9dad3bc6`): `SOp.block` in `SemVmRegionsEmit.lean`, `SemVmRefine.lean`,
   `SemVmChaCha.lean`. A region's rows contain an emitted circuit; the reply is held to the circuit's
   relation. No theorem ties the ChaCha20 model to RFC 8439, and the region's trap is tested, not
   proved.
@@ -96,12 +96,12 @@ being executed now. The flip has not happened: a finding here is cheapest today.
 
 `dsig-v2/notes/hiding.md`, all of it.
 
-- **The layer** (`87dfc0f9`, `1749cbd5`): `dsig-v2/crates/dsig-slab/src/hidden.rs`, `run_hidden` in
+- **The layer** (`461f2f01`, `bc883592`): `dsig-v2/crates/dsig-slab/src/hidden.rs`, `run_hidden` in
   `zk.rs`, Lean `dsig-v2/lean/Dsig/Crypto/HiddenAlgebra.lean`. Every value a prover sends is padded
   from a committed bank; the verifier's checks become linear queries on the bank; products cost
   extra slots. Attack soundness (a pad reused, a product check skipped by shape, a hidden value
   treated as public) and zero knowledge (what the shape, the queries and their number reveal).
-- **The single hiding opening** (`5d46ee07`, `b3e57323`, `c3402f88`): `pcs_uniform.rs`,
+- **The single hiding opening** (`15b82cba`, `42225023`, `5a752377`): `pcs_uniform.rs`,
   `pcs_fiber_pads.rs`, Lean `OpeningMask.lean`, `FiberPads.lean`; hiding.md sections 5 and 5.5. The
   transparent opening run on a table with uniform rows and a pad block, the code on a coset. Before
   the first fold the opening sends 440 words that no uniform row has masked; the design has the
@@ -114,7 +114,7 @@ being executed now. The flip has not happened: a finding here is cheapest today.
   they vanish that survives the entries being `GF(2^64)` limbs of `GF(2^320)` challenges
   (hiding.md 5.5, "route (ii)"). That would remove the prover's check.
 - The two older hiding openings and the ten hand-written hiding coprocessors still serve every
-  deployed path; an earlier audit covered them (`d6a3c52f`, `5542cc56`, `2d6bec16`). They are in
+  deployed path; an earlier audit covered them (`5811626a`, `46b80afa`, `f8375096`). They are in
   scope only where the new layer meets them.
 
 ## Stopping processes: exact PIDs only, never a pattern (incident 2026-10-10; orphans 2026-12-12)

@@ -11,7 +11,7 @@ the original prompt and a signed reply. It has no payment or submission
 interface. The local supervisor can keep just the signed ciphertext for
 a later handoff if the buyer disappears with both sockets open.
 
-* `504831248`, `f94d638f3` and `cdfbb4a85` establish the trace, private
+* `504831248`, `4aab233ad` and `d19d25478` establish the trace, private
   opening and portability laws. The Rust client checks the actual private
   prefix before opening the last answer. A review pointed out that
   quantized inputs lose the clear scale. The rolling commitment now covers
@@ -19,12 +19,12 @@ a later handoff if the buyer disappears with both sockets open.
   the first 95 decoded outputs. The aggregate activities Lake build passed
   74 jobs. Cryptographic soundness and the Rust implementation of the
   specified operations remain assumptions.
-* `2737c4fb2` exercised both sockets closing before the supervisor received
+* `e6a3bd3cc` exercised both sockets closing before the supervisor received
   the reply. A 10-second bounded drain completed in the private fixture,
   followed by a cold export and owner read. The full native purchase suite
   passed in 92.85 seconds. Two readers recovered the same original answer
   both at three paid ticks and at four, with one signer nonce per order.
-* `60b8a82cd` and `d14067b6b` connect the browser to the same Rust reader.
+* `184e46633` and `fafa48d3b` connect the browser to the same Rust reader.
   The first live Chrome purchase stopped before decryption with the reply
   durable. It passed in 475.14 seconds on the initial prompt-pinned build.
   The second used the strengthened trace and kept only the private query in
@@ -58,12 +58,12 @@ holder can exercise the exact charge without either signing key.
 The [joint law](../../activities/ChargedProjection.lean) relates this
 change to the worker’s external payment and the returning holder's read.
 
-* `d8bf007dd`, `a89141879` and `0eeb95db5` replaced the interpreted lease
+* `768d11a8d`, `00589ff27` and `3aef1ad22` replaced the interpreted lease
   programs with direct Rust and a compiled Lean decision. The kernel
   checked the recovered calls across 335 completed paths, 331 interrupted
-  effects and 64 capacity cases. `0ea86d1a7`, `1b3ba6b85` and `a29a046ce`
+  effects and 64 capacity cases. `ce018eccb`, `b0ccce8fa` and `02c6c22f9`
   replaced the remaining web operators. The units have not been deployed.
-* `a6c7fa852` and `f43b53d39` connected the authenticated form, signed
+* `a1cb7d41e` and `bdcd7e66f` connected the authenticated form, signed
   encrypted answer, result cell, two-unit debit and actual claim. In the
   75.13 s acceptance run two fresh collectors returned the same transaction
   with one signer nonce. The payer received the unused two ticks.
@@ -71,17 +71,17 @@ change to the worker’s external payment and the returning holder's read.
   Bushel evidence including its 303-byte independent head. Public deployment
   pins, transaction selection and access to the canonical bank are additional.
   The original custody, operator and buyer directories were gone.
-  After Market changed the parked-reply representation in `f666bb126`,
+  After Market changed the parked-reply representation in `2048d0edf`,
   both node charge tests and the full query-48 path passed again using
-  a buyer, checker and Bushel companion rebuilt together at `167bf1d35`.
+  a buyer, checker and Bushel companion rebuilt together at `1f4e35b46`.
   The second archive plus head occupied 102,822 bytes. These are observed
   sizes for individual orders, not a fixed wire size.
 * The [commands](conditional-projection.md#reproduce) run on a reserved
   workshop GPU. All 53 lease tests passed across the ordinary, local chain,
   private capture and GPU invocations. The [FAEST handoff](faest-applications.md)
-  in `599c26b95` covered an already selected claim. The earlier
+  in `906d39771` covered an already selected claim. The earlier
   [Res repair](../../activities/res-bushel/README.md) now runs as a Cargo
-  integration with a local Live Image ML build in `0322da107`.
+  integration with a local Live Image ML build in `1e272aec9`.
 
 The reviews prompted two changes that affect the architecture. Recovery
 checks the original evidence digest and current policy after commitment

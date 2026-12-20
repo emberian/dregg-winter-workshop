@@ -54,7 +54,7 @@ The phase is never opened, so the decryption noise `E W` stays hidden and Mode B
 
 ## 4. Results
 
-### Mode B suite (`bonsai27b_full_layer0_3proc --suite-modeb`, real processes, 2 tokens, real layer-0 weights; result of record from i9_12900 at `bb8d648`)
+### Mode B suite (`bonsai27b_full_layer0_3proc --suite-modeb`, real processes, 2 tokens, real layer-0 weights; result of record from i9_12900 at `0615059`)
 
 Honest: `cos(y, f64) = 0.99998`, about `11.5 s` per run on 2 threads per process. That is in line with the unchecked Mode B run on the same laptop (`29.5 s` under heavier load), but the two are not back-to-back measurements.
 
@@ -120,7 +120,7 @@ So the proof path is deleted rather than kept half-built:
 - `dark-fhe-active/src/wf.rs`, the proof and key-share wire encodings, the bench's keygen section and the `dsig-field` / `dsig-lattice-pcs` dependencies;
 - the Lean statements that modeled it: `wf_extract_nowrap` and its control, the ternary zero-check, the quotient-digit bound, and the binding of co-held components to a published key.
 
-Its last measurements stay as historical records of the commits they name (`validation/results/fhe_active_bench.json` at `9b4f4c8`, `fhe_active_bench_epyc_milan.json` at `84fd39d`). They were `518,700 B` at `K = 6144` (`379,144 B` at the `K = 256` test size) and not zero-knowledge. That was against a `64 KiB` target that no longer applies.
+Its last measurements stay as historical records of the commits they name (`validation/results/fhe_active_bench.json` at `3dd3267`, `fhe_active_bench_epyc_milan.json` at `fb07c74`). They were `518,700 B` at `K = 6144` (`379,144 B` at the `K = 256` test size) and not zero-knowledge. That was against a `64 KiB` target that no longer applies.
 
 If a deployment ever needs keys that are not pair-derived (custodians outside a single honest-majority MPC, or a public key for outside encryptors), it needs that proof back. It would then need zero-knowledge masking inside the PCS (a hiding commitment and a masked final opening) and a smaller PCS opening; the old breakdown put 58% of the bytes in the rank-12 commitments.
 

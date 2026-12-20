@@ -1,7 +1,7 @@
 # Which hosts does fi-demo need?
 
 15 December 2026, 20:08–20:10 Eastern. Baseline before any changes, compared
-with the workshop checkout at `cab401d5f`. The browser wallet needs the
+with the workshop checkout at `5fb4048a2`. The browser wallet needs the
 [gateway](../../dreggference/crates/dreggference-lease/src/bin/gateway.rs), the
 [Devnet daemon](../../dreggference/crates/dreggference-node/src/bin/dreggfi-devnetd.rs)
 and the wallet's Wasm vault. The daemon already serves the encrypted feed,
@@ -38,7 +38,7 @@ only.
 
 At 20:15 Eastern I tested the catalog and all nine POST routes on a fresh
 loopback listener, then stopped it. The example, node and SDK were built
-from `ce7ffcaca` with Rust 1.99.1 and prebuilt dependencies from the shared
+from `3dd10c53c` with Rust 1.99.1 and prebuilt dependencies from the shared
 target. Those lower dependencies were reused without a full revision check.
 The tested executable had SHA-256
 `17d64a2108944d937c404ac14c75b572b2904f0d59fb714a98e6fc905a3a0c69`.

@@ -106,7 +106,7 @@ row count alone. Even one pair needs wiring and a fitting verifier
 program. [Registration](../../dsig-v2/crates/dsig-sheetpan/src/transition.rs)
 uses four-word state ports and [the endpoint compiler](../../panzk/crates/panzk-zkvm/src/word_ivc/sem.rs)
 currently offers one-block TurboSHAKE12. There is no demonstrated SSZ
-lowering into those slots. The [64-compression benchmark](../../panzk/docs/VOLEITH.md#52-the-protocol-as-of-be80d4e)
+lowering into those slots. The [64-compression benchmark](../../panzk/docs/VOLEITH.md#52-the-protocol-as-of-7fdeb37)
 reports 2.31 s proving, 0.44 s verifying and 341,152 bytes for the
 non-hiding XOR-AND spine on independent compressions. The probe has
 the same compression count with different wiring. The measured payment

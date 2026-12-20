@@ -16,7 +16,7 @@ export const groups = [
   { start: 100, count: 3, label: "Triple", detail: "Adjacent columns combined as T₀ + βT₁ + β²T₂" },
 ];
 export const columns = 103, rows = 12, fieldBytes = 40;
-const source = "Sheetpan · payment-32.ssp1 · c88f9ce3b";
+const source = "Sheetpan · payment-32.ssp1 · 5817ee797";
 const replay = "Local replay · payment.sembook";
 const part = (start: number, end: number, label: string, detail: string, children?: ProofPart[]): ProofPart =>
   ({ start, end, label, detail, ...(children && { children }) });

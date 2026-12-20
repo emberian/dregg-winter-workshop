@@ -27,7 +27,7 @@
 //!
 //! Measured 2026-12-17 23:26-23:32, before the product by 9 became a shift and an addition (it was
 //! then the third multiplication row) on persvati, one thread, bench mode on CPU 1 at 4.0 GHz (load of
-//! the other cores 1.6-8.9), sources of be693efe9 with this test's working tree, best of three
+//! the other cores 1.6-8.9), sources of d90e19d5a with this test's working tree, best of three
 //! (`LANES_TARGET`, `LANES_HIDING`). Lane form 125 words (stride 128), 110 rows, 3 multiplication
 //! rows; with the multiplier's mask segment the table is 2^30 bits at 65,536 lanes.
 //! Transparent, `Classical128`: 4,096 / 16,384 / 65,536 lanes 708 / 2,386 / 9,586 ms; slope 144.5 us

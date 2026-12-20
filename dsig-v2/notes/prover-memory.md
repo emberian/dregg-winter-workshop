@@ -31,7 +31,7 @@ blinding):
 | P-256 ECDSA | ec (9, 3652), fin (1, 3592), key (1, 2718) | 1,882,444 |
 | ML-DSA-65 verify | m (16, 56), h (11, 124), sb (14, 12), kout (14, 11), kin (14, 7), st (7, 31), and one more | 4,419,776 |
 
-## Baseline: `0e33096` (instrumented, before any change)
+## Baseline: `25d8ad4` (instrumented, before any change)
 
 Peak / end-of-phase live heap in MiB.
 
@@ -64,46 +64,46 @@ Largest phase peak of the prove (MiB), peak RSS of the whole test (MiB), proof b
 
 | commit | change | SHA-256 peak / RSS | AES peak / RSS | P-256 peak / RSS | ML-DSA peak / RSS | proof bytes SHA / AES / P-256 / ML-DSA | digests |
 |---|---|---|---|---|---|---|---|
-| `0e33096` | baseline | 50 / 90 | 626 / 1,091 | 1,382 / 2,060 | 21,151 / 21,351 | 1,695,582 / 4,199,074 / 3,966,104 / 9,180,058 | |
-| `9a678ff` | blind and extend only committed columns | 50 / 102 | 624 / 1,073 | 1,381 / 2,070 | 21,115 / 21,449 | same | = |
-| `834507d` | each WHIR stack built in place, no `stack_columns` copy | 51 / 99 | 628 / 1,006 | 1,388 / 2,071 | 21,136 / 21,354 | same | = |
-| `51b9820` | masked sumcheck's first round reads base-field columns in place | 51 / 94 | 625 / 1,045 | 1,388 / 2,127 | 21,136 / 22,324 | same | = |
-| `bf081da` | bus terms stay at their own table's size (lifted layout) | 51 / 97 | 632 / 1,046 | 1,388 / 2,128 | 21,136 / 21,120 | same | = |
-| `13737d2` | WHIR residue over the nonzero monomials only | 48 / 71 | 564 / 734 | 1,388 / 1,623 | 21,136 / 21,652 | same | = |
+| `25d8ad4` | baseline | 50 / 90 | 626 / 1,091 | 1,382 / 2,060 | 21,151 / 21,351 | 1,695,582 / 4,199,074 / 3,966,104 / 9,180,058 | |
+| `48c1342` | blind and extend only committed columns | 50 / 102 | 624 / 1,073 | 1,381 / 2,070 | 21,115 / 21,449 | same | = |
+| `ed6882f` | each WHIR stack built in place, no `stack_columns` copy | 51 / 99 | 628 / 1,006 | 1,388 / 2,071 | 21,136 / 21,354 | same | = |
+| `e7937c9` | masked sumcheck's first round reads base-field columns in place | 51 / 94 | 625 / 1,045 | 1,388 / 2,127 | 21,136 / 22,324 | same | = |
+| `638072c` | bus terms stay at their own table's size (lifted layout) | 51 / 97 | 632 / 1,046 | 1,388 / 2,128 | 21,136 / 21,120 | same | = |
+| `b111705` | WHIR residue over the nonzero monomials only | 48 / 71 | 564 / 734 | 1,388 / 1,623 | 21,136 / 21,652 | same | = |
 | `6385821` | later rounds drop their bit-reversed codeword | 44 / 68 | 555 / 732 | 1,313 / 1,551 | 19,936 / 20,376 | same | = |
-| `881376e` | one batched commitment and opening, one block per table | 79 / 104 | 634 / 872 | 2,459 / 2,507 | 19,772 / 19,701 | 1,477,496 / 2,829,712 / 2,820,986 / 4,023,322 | new |
+| `72107f6` | one batched commitment and opening, one block per table | 79 / 104 | 634 / 872 | 2,459 / 2,507 | 19,772 / 19,701 | 1,477,496 / 2,829,712 / 2,820,986 / 4,023,322 | new |
 | `3574322` | `psi` limb columns packed at their own sizes | 79 / 104 | 620 / 828 | 2,458 / 2,519 | 9,747 / 10,104 | 1,477,496 / 2,572,032 / 2,632,976 / 3,652,186 | new |
-| `2cc7948` | one batch block per committed column | 41 / 62 | 320 / 480 | 1,263 / 1,355 | 9,747 / 10,015 | 1,403,066 / 2,368,566 / 2,521,496 / 3,656,296 | new |
-| `11ffcec` | codewords permuted into fiber order in place | 37 / 56 | 279 / 437 | 1,098 / 1,208 | 8,418 / 9,139 | same | = |
-| `680e985` | committed coefficients freed after the first fold | 33 / 53 | 247 / 417 | 970 / 1,143 | 7,394 / 8,551 | same | = |
-| `62c48df` | sumchecks read `psi` from its committed limb columns | 33 / 53 | 245 / 416 | 969 / 1,142 | 7,249 / 8,474 | same | = |
-| `ba8b91f` | later WHIR rounds keep coefficients, codewords streamed by block | 27 / 38 | 206 / 297 | 739 / 759 | 4,498 / 5,464 | same | = |
-| `6829e33` | streamed blocks computed in waves when small and many | 27 / 40 | 206 / 297 | 739 / 752 | 4,498 / 5,467 | same | = |
-| `9422fad` | shipped plan table (Johnson-linear where cheaper, same initial domain) and the ML-DSA-65 batch/psi pair opening; measured A/B against `4996366` on an x86_64 Linux workstation, see notes/explore-pcs.md section 7 | | RSS 39 -> 41 | RSS 242 -> 225 | RSS 670 -> 624 | RSS 4,890 -> 5,712 (peak phase 5,055, `zk/whir-open`) | 1,403,066 -> 701,565 / 2,368,566 -> 1,278,607 / 2,521,496 -> 1,413,917 / 4,167,880 -> 2,055,324 | new |
+| `b8432d2` | one batch block per committed column | 41 / 62 | 320 / 480 | 1,263 / 1,355 | 9,747 / 10,015 | 1,403,066 / 2,368,566 / 2,521,496 / 3,656,296 | new |
+| `365b6a8` | codewords permuted into fiber order in place | 37 / 56 | 279 / 437 | 1,098 / 1,208 | 8,418 / 9,139 | same | = |
+| `f67ff2e` | committed coefficients freed after the first fold | 33 / 53 | 247 / 417 | 970 / 1,143 | 7,394 / 8,551 | same | = |
+| `556974c` | sumchecks read `psi` from its committed limb columns | 33 / 53 | 245 / 416 | 969 / 1,142 | 7,249 / 8,474 | same | = |
+| `b749270` | later WHIR rounds keep coefficients, codewords streamed by block | 27 / 38 | 206 / 297 | 739 / 759 | 4,498 / 5,464 | same | = |
+| `9797b58` | streamed blocks computed in waves when small and many | 27 / 40 | 206 / 297 | 739 / 752 | 4,498 / 5,467 | same | = |
+| `4cf905c` | shipped plan table (Johnson-linear where cheaper, same initial domain) and the ML-DSA-65 batch/psi pair opening; measured A/B against `4996366` on an x86_64 Linux workstation, see notes/explore-pcs.md section 7 | | RSS 39 -> 41 | RSS 242 -> 225 | RSS 670 -> 624 | RSS 4,890 -> 5,712 (peak phase 5,055, `zk/whir-open`) | 1,403,066 -> 701,565 / 2,368,566 -> 1,278,607 / 2,521,496 -> 1,413,917 / 4,167,880 -> 2,055,324 | new |
 
 Per-phase effects that the largest-peak column hides (MiB):
 
-- `51b9820`: P-256 zerocheck phase peak 898 to 748 over the same 575 live; ML-DSA 9,796 to 9,499.
-- `bf081da`: ML-DSA channel-check phase peak 10,750 to 9,364.
-- `13737d2`: peak RSS falls (P-256 2,128 to 1,623, AES 1,046 to 734) while the largest phase
+- `e7937c9`: P-256 zerocheck phase peak 898 to 748 over the same 575 live; ML-DSA 9,796 to 9,499.
+- `638072c`: ML-DSA channel-check phase peak 10,750 to 9,364.
+- `b111705`: peak RSS falls (P-256 2,128 to 1,623, AES 1,046 to 734) while the largest phase
   peak of the heap does not move (it is set by a later phase). The change removed a dense
   monomial table per claim and worker; why the resident set fell by more than the heap peak
   (allocator retention of those buffers is the likely reason) was not measured. Prove times fell
   with it (P-256 16.9 s to 12.8 s, AES 11.7 s to 7.3 s, ML-DSA 48.7 s to 41.9 s).
-- `881376e`: one block per table doubled P-256's committed table. Its stacks are 8,454,144 cells
+- `72107f6`: one block per table doubled P-256's committed table. Its stacks are 8,454,144 cells
   (each table rounds its column count up to a power of two) and the batch rounds the sum up again
-  to 16,777,216. `2cc7948` packs one block per column: 7,529,776 cells, rounded to 8,388,608.
+  to 16,777,216. `b8432d2` packs one block per column: 7,529,776 cells, rounded to 8,388,608.
 - `3574322`: ML-DSA's `psi` commitment fell from about 8 GiB live to about 2 GiB.
-- `ba8b91f` took ML-DSA from about 21 s to 116 s on the box. Late rounds have many small blocks
+- `b749270` took ML-DSA from about 21 s to 116 s on the box. Late rounds have many small blocks
   and they were computed one after another, each with its own parallel NTT and hash where large
-  enough; the cause of the slowdown was not profiled. `6829e33` computes many small blocks in
+  enough; the cause of the slowdown was not profiled. `9797b58` computes many small blocks in
   waves of one block per thread (P-256 locally at four threads: 5.5 s back to 5.1 s, 4.6 s
   before streaming). On the box ML-DSA then proved in 38.9 s: back from 116 s, but not to the
   21 s before streaming, on a loaded queue (AES-128-GCM took 16.7 s in the same job against 7 to
   11 s in earlier ones). **Open:** the streamed oracle's time cost on ML-DSA-65 is not settled; an
-  idle-box timing of `62c48df` against HEAD is the measurement that would.
+  idle-box timing of `556974c` against HEAD is the measurement that would.
 
-## HEAD (`ba8b91f`) phase by phase
+## HEAD (`b749270`) phase by phase
 
 | phase | SHA-256 | AES-128-GCM | P-256 ECDSA | ML-DSA-65 |
 |---|---|---|---|---|

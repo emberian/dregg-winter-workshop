@@ -137,7 +137,7 @@ cited works for this note; their entries in section 3.4 are as Aker reports them
 128s for scale: qsag 2,121,729 calls (7 x 286,720 + 114,688 + 1); Aker prefix ~959,000; hybrid OTS ~549.
 
 Wall time: no qsag FIPS 205 threshold-signing time is recorded anywhere in the tree. The 128f
-parity test ran green through the integrator on hbox (batch 20261217-232218, HEAD eb293a9d4):
+parity test ran green through the integrator on hbox (batch 20261217-232218, HEAD 8b4e0c6a6):
 52.6 s for the whole test (128f threshold key generation, threshold signing, the reference signer
 and a TSW sweep), box load not recorded. Its `MPC sign:` line is behind `cfg(feature = "std")`,
 which that test build did not enable, so the signing share is not separated.
@@ -324,7 +324,7 @@ so today TurboSHAKE gives no saving in our prover; the argument waits on that fi
 Measured 2026-12-18 on persvati (AMD Ryzen AI 9 HX PRO 370): one-core runs on its isolated Zen 5
 core at 4.0 GHz (`bench-mode exec`), 16-thread runs on its 16 Zen5c CPUs (load 1 to 15 recorded per
 run), measure-profile binaries (no debug assertions), logs `persvati:~/mdpool/qsag/runs/`. Ours at
-HEAD 450362f90 (Keccak-GKR with the constant-tail prover, 016de17d6; the wiring prover of 450818ca7);
+HEAD 40a96c8ca (Keccak-GKR with the constant-tail prover, 4110d30e8; the wiring prover of ab13c010d);
 leanVM at 029b584a0d with its own `target-cpu=native` build. `dsig-agg` tests
 `qax_certificate_bench` (`QAX_BENCH`, `DSIG_QAX_TRACE` stages) and example `bench_leanxmss`.
 
@@ -342,7 +342,7 @@ conjecture", `verifier/src/whir.rs` 223 level-0 queries at rate 1/2 with 17 grin
 
 leanVM's leanXMSS is its 160-bit variant (n = 20, `w` = 4, 80 chains, one 32-level tree, ~2.3 KB
 signatures, 2^16.36 Keccak calls for 644); ours is the two-layer EthLib leanXMSS (186 permutations a
-signature). The 16-thread leanXMSS row predates the wiring prover of 450818ca7.
+signature). The 16-thread leanXMSS row predates the wiring prover of ab13c010d.
 
 qAx certificates of epoch 1117 (644 voters, all signing unless noted), 16 threads, 2 reps:
 
@@ -356,7 +356,7 @@ qAx certificates of epoch 1117 (644 voters, all signing unless noted), 16 thread
 | `q128` Keccak common128 Offchain | 56,672 | 0.62-0.71 s | 513,760 | 52-80 ms |
 | `q128` Keccak common128 Chain | 56,672 | 1.00-1.10 s | 302,952 | 54-73 ms |
 | `q128` TurboSHAKE common128 Chain | 56,672 | 0.90-1.07 s | 250,920 | 64-75 ms |
-| after the wiring prover's second step (bf71b51a9), quiet box (load 1-4): `q128` Keccak common128 Offchain | 56,672 | 0.34-0.40 s | 513,760 | 33-34 ms |
+| after the wiring prover's second step (ebc9137ec), quiet box (load 1-4): `q128` Keccak common128 Offchain | 56,672 | 0.34-0.40 s | 513,760 | 33-34 ms |
 | same, Chain | 56,672 | 0.53-0.60 s | 302,952 | 33-34 ms |
 | same, `q128` TurboSHAKE Chain | 56,672 | 0.55-0.58 s | 250,920 | 36-38 ms |
 | same, `ax192` Keccak common128 Offchain | 293,020 | 1.78-2.03 s | 675,216 | 0.15-0.16 s |
@@ -376,8 +376,8 @@ are single transcripts: the `q128` Chain proofs at 0.53-0.60 s had 0.1 s of grin
 shape took 1.8-2.0 s on another transcript. The Offchain rows grind 18 bits (0.7 ms). A bytes-first
 row with bounded grinding (leanVM's is 17 bits at rate 1/4) is asked of the cost model.
 
-With the wiring's statement binding and block equations (667f3770b; `Solana.QAxWiring`), measured at
-ebe445a26 (load 6-10): verification of 644 `ax192` votes 39-46 ms (wiring 17-21 ms), of 644 `q128`
+With the wiring's statement binding and block equations (1ce797126; `Solana.QAxWiring`), measured at
+086f64cb7 (load 6-10): verification of 644 `ax192` votes 39-46 ms (wiring 17-21 ms), of 644 `q128`
 votes 12-14 ms (wiring 5 ms), the fast bitmap 26-28 ms.
 
 Latency after the quorum's last vote: only the vote tracing, the call layout and the GKR's bitsliced
@@ -386,13 +386,13 @@ commitment is one Reed-Solomon codeword of the whole table, and the GKR layers, 
 follow its challenges: about 0.3 s of the 0.34-0.40 s Offchain `q128` proof remains after the last
 vote, two 200 ms slots.
 
-One isolated Zen 5 core at 4.0 GHz, 644 signatures each, at ebe445a26 (`r13-1core.log`): ours, `q128`
+One isolated Zen 5 core at 4.0 GHz, 644 signatures each, at 086f64cb7 (`r13-1core.log`): ours, `q128`
 votes, common128 Offchain 1.54-1.59 s (GKR, commitment and opening 1.28-1.35 s, wiring 0.20-0.22 s),
 519,120 B, verify 18-21 ms; ours, `ax192` 10.1 s (8.86 s and 1.08 s), 686,720 B, verify 83-93 ms;
 leanVM, leanXMSS-160 at rate 1/4, 2.78 s, 243.2 KiB, verify 12.8 ms; Binary Jolt, the same
 leanXMSS, 9.44 s, 482,504 B, verify 6.1 ms.
 
-One core, `ax192` Keccak common128 Offchain (before 450818ca7): 11.05 s, of which the GKR, commitment
+One core, `ax192` Keccak common128 Offchain (before ab13c010d): 11.05 s, of which the GKR, commitment
 and opening 8.28 s (28 us a permutation) and the wiring 2.62 s. The GPU path (hbox, RX 6750 XT, proof
 bytes identical to the CPU's) runs the GKR, commitment and opening of `ax192` in 1.8-2.2 s and of
 `q128` in 0.35-0.50 s; the box's CPU was at load 40-58, so its end-to-end times are not given.
@@ -403,7 +403,7 @@ time on its own workload, before the wiring change. The vote parameters are the 
 `q128` (`Solana.QAx.q128`, 88 calls a vote, 1,032 B on the wire) proves 644 votes in 0.62-0.71 s,
 against `ax192`'s 455 calls. Its 128-bit digest and 16-byte values match the common128 tier;
 `ax192` keeps Ax's 192 bits and costs 5x the permutations. The verifier is still linear in the
-signers' calls, at a few tens of nanoseconds a call since 667f3770b (39-46 ms at `ax192`, 12-14 ms
+signers' calls, at a few tens of nanoseconds a call since 1ce797126 (39-46 ms at `ax192`, 12-14 ms
 at `q128`); the GKR and opening verify in 7-10 ms.
 
 #### (f) The literature table

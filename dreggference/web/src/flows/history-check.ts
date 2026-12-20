@@ -6,7 +6,7 @@ import bookUrl from "../../../../panzk/crates/panzk-zkvm/tests/sem_payment/payme
 import frameUrl from "./payment-32.ssp1?url";
 
 // The complete public 'tip' of lair::tests::journal::induction::independent_processes
-// with DWW_IVC_BLOCKS=8, commit c88f9ce3b. The key and frame pins are external
+// with DWW_IVC_BLOCKS=8, commit 5817ee797. The key and frame pins are external
 // to the statement. The frame fingerprint identifies this specific capture.
 const key =
   "17bbfcbafc658af56469576d7dbfab2cb93193b3e6f40491e329cf52bcf84dcdb91de6cec85b20bf3e9d2693cdfb7913a902";

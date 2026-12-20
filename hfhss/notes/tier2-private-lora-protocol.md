@@ -148,7 +148,7 @@ So, for the question "at what model size, rank and batch does C127 beat 3PC":
 
 Two adapters cost one call. Only the trace and stage 2 grow with `r`.
 
-**Reference machine (32-core EPYC, `fd6a570`, C127 only; `validation/results/c127_shape_sweep_epyc.json`).** Server time per call over both primes, all exact:
+**Reference machine (32-core EPYC, `0e79334`, C127 only; `validation/results/c127_shape_sweep_epyc.json`).** Server time per call over both primes, all exact:
 
 | shape | `T = 1` | `T = 16` | `T = 512` |
 |---|---:|---:|---:|

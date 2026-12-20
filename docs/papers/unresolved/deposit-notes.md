@@ -16,7 +16,7 @@ preprint is 14 pages. The ZIP contains the five-page supplement, the editable
 paper and its figures, the arithmetic experiments, a Lean suite and the
 optional protocol patch. The local directory is
 `output/pdf/dark-coordination-v0.3.0`. Its evidence files are from workshop
-revision fab41c09c.
+revision ce4e9f2b2.
 
 Version 0.3.0 corrects the Lean support cited for settlement conservation,
 derives the reserve band, and adds Lean proofs of the greatest permitted

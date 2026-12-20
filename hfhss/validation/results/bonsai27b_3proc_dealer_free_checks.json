@@ -1,6 +1,6 @@
 {
  "benchmark": "bonsai27b_full_layer0_3proc --dealer-free attack checks",
- "commit": "97ccde6",
+ "commit": "1f9728a",
  "box": "epyc_milan (epyc_milan-aux queue)",
  "tokens": 2,
  "threads_per_process": 4,
@@ -148,6 +148,6 @@
    "sacrifice_residuals": 0
   }
  ],
- "unit_tests": "8 run: 7 passed, 1 failed (mask_slack tightness assertion; fixed in 4f8af8e)",
+ "unit_tests": "8 run: 7 passed, 1 failed (mask_slack tightness assertion; fixed in 3ca3458)",
  "lean": "lake build Hfhss.AuditAxioms: Build completed successfully (41 jobs)"
 }

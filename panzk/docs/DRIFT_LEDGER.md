@@ -23,11 +23,11 @@ behaviour restored and failed.
 
 | id | drift | decision | status |
 |---|---|---|---|
-| B-1 | slot grant may wrap past `2^64` | (b) | fixed, `617eb7ad` |
+| B-1 | slot grant may wrap past `2^64` | (b) | fixed, `962c509c` |
 | B-4 | Rust refuses attenuation from a wrapping parent, Lean has no such condition | (d) | follows from B-1 |
-| S-1 | fork-choice tie-break byte order | (b) | fixed, `cefc1233` |
-| S-2 | empty mortal batch / ring order | (c) | fixed, `cefc1233` |
-| C-1 | CommonsMind `temperature = 0` | (a) | fixed, `fbf92804` |
+| S-1 | fork-choice tie-break byte order | (b) | fixed, `8556e85c` |
+| S-2 | empty mortal batch / ring order | (c) | fixed, `8556e85c` |
+| C-1 | CommonsMind `temperature = 0` | (a) | fixed, `8a0515f4` |
 | B-2 | peer exit: Lean owner-only, Rust admits the owner's delegates | (a) | fixed |
 | V1-11, S-9 | stale crate name / snapshot magic in docs | doc | fixed |
 | V1-10 | `ProgramBundle` doc cites a tooth that does not exist | open | obligation below |
@@ -241,7 +241,7 @@ is editing. The `sem_vm.rs` doc claim is corrected in place (it said the arena i
 ## V2-6: `hUniqueId` — superseded
 
 The inventory's drift (Rust's single 8-tuple exec channel vs `ActivationChannel`'s two channels
-and its unique-call-id hypothesis) is gone with the exec pointer link (commit `43384d72`,
+and its unique-call-id hypothesis) is gone with the exec pointer link (commit `c5366d01`,
 `dsig-v2/notes/pointer-link.md` section 5): one lookup of the combined call/return record per
 caller port, and the argument uses neither multiplicities nor unique call ids. What remains is the
 Lean statement of that argument (`proc_activation_trace_sound` with subset hypotheses and one
@@ -311,10 +311,10 @@ which side is stronger. None is fixed unless it says so.
 
 * **S-10: the work ticket's content binding.** Rust refuses a checkpoint whose `tx_root` is not
   bound to the block's own content (`verify_dpwt_checkpoint_block_with_content`,
-  `hfhss/crates/dark-pouw/src/chain.rs`; rule `F11-POW-F2`, added in `313ea60a` / `392692e5`).
+  `hfhss/crates/dark-pouw/src/chain.rs`; rule `F11-POW-F2`, added in `a5e4e0c7` / `50050692`).
   Lean's `verifyDpwtCheckpoint` (`PanZk/Layerless/DpwtForkChoice.lean`) checks
   `cp.txRoot = HSigma tip nextH requiredTarget jobId payloadDigest minerPk`, with no content
-  argument. Rust is strictly stronger. Nine tests still mined unbound tickets until `a083f8c7`.
+  argument. Rust is strictly stronger. Nine tests still mined unbound tickets until `5e4464f2`.
 * **S-11: the timestamp window.** `ChainState::timestamp_valid_at` caps a timestamp at
   `min(tip_time, validator_now) + 6 * target_spacing`. Lean models no timestamp window. The rule's
   shape (the validator's clock matters only when it reads earlier than the tip) is to be confirmed
@@ -326,14 +326,14 @@ which side is stronger. None is fixed unless it says so.
   legacy slab (64 revealed lanes, two BaseFold openings, a dense blinding half). What ships
   (`dsig-slab/src/zk.rs`) is one ZK-Ligero or coset ZK-BaseFold opening with the trace layer,
   `p_otp` / `mu_blind`, the sparse prefix and a masked batch: no simulator. ZK-Ligero has no Lean
-  at all (its leaves are salted since `5542cc56`). `CosetZkBaseFold.lean`'s round-0 theorem leaves
+  at all (its leaves are salted since `46b80afa`). `CosetZkBaseFold.lean`'s round-0 theorem leaves
   the trace slots and `p_otp` out of the committed table.
 * **Z-2: two accounting inputs are argued, not modelled.** The hiding accounting
   (`dsig-binfield/src/accounting.rs`, pinned by `Dsig/ConcreteSecurity/BinZkPlan.lean`) takes
   ZK-Ligero's round bound (64) and proximity term (`2^25`) from comments. `BinZkPlan` proves the
   arithmetic from them, nothing about Ligero.
 * Fixed: the hiding openings' and the P-256 opening's quantum levels credited all the grinding;
-  they now credit half, with the Lean restated (`a2d6df37`, `eda17318`).
+  they now credit half, with the Lean restated (`9bae7cd3`, `8ae32a01`).
 
 **The transparent opening**
 
@@ -357,9 +357,9 @@ which side is stronger. None is fixed unless it says so.
   form). The field rows' Lean reaches the single-lane coprocessor, not the lane-batched one that
   runs.
 
-**Tests that contradicted the Lean, fixed:** the grant-merge test (`bcf47887`,
+**Tests that contradicted the Lean, fixed:** the grant-merge test (`2dedf91d`,
 `UmemPcm.SlicesAdjacent`); the layerless-spine leg order against `ConservationKernel.WellRun`
-(`a083f8c7`).
+(`5e4464f2`).
 
 ## Capability-ring book and source, observed 2026-12-14
 

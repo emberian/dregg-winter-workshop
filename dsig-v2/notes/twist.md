@@ -457,7 +457,7 @@ worst case for the address rounds; the initial memory is a random image. The com
 `BinPcs` at rate 1/4, 128-bit classical target. `prove` is the Twist sum-checks only; `open` is
 the batched opening of the claims Twist leaves; `verify` is both.
 
-Sections 6.1 and 6.2 were measured at commit 57050d9 and section 6.3 at be56c9f, before the
+Sections 6.1 and 6.2 were measured at commit 31b29da and section 6.3 at 06afb07, before the
 link term of identity (L) existed. Rows with one-bit digits are unchanged by it. Rows with
 one-hot digits now carry `2 log K` more committed bits per cycle (the address bit columns:
 340 instead of 320 for `K = 2^10`, `d = 2`; 488 instead of 448 for `K = 2^20`, `d = 4`),
@@ -515,9 +515,9 @@ Reading it:
 
 ### 6.3 Time, size and memory on 32 cores (AMD EPYC Milan)
 
-Measured with `bench/run-twist-sweep.sh` at be56c9f (before the link term: one-hot rows lack
+Measured with `bench/run-twist-sweep.sh` at 06afb07 (before the link term: one-hot rows lack
 their `2 sum c_i` link claims), built with `-C target-cpu=native` (`PCLMULQDQ` inline). A first
-run at 05e15bb was built without it, measured the bit-serial fallback (15x to 45x slower
+run at ede8e3d was built without it, measured the bit-serial fallback (15x to 45x slower
 everywhere) and is discarded. The single-thread pass stops at `T = 2^20`.
 
 32 threads:
@@ -584,11 +584,11 @@ Reading it:
   1 ms except for evaluating an explicit memory image (3 ms for `2^16` cells, 20 to 30 ms for
   `2^20`). The proof is 1.0 to 1.2 MB, of which the Twist part is 8 to 44 kB.
 
-#### After the parallel address rounds (c58d9d2, same box, 32 threads)
+#### After the parallel address rounds (404d56f, same box, 32 threads)
 
 Measured against the run above, so one-hot rows now also carry their link claims:
 
-| `T` | `K` | `d` | claims | prove s at be56c9f | prove s now | speed-up | open s now | peak RSS now |
+| `T` | `K` | `d` | claims | prove s at 06afb07 | prove s now | speed-up | open s now | peak RSS now |
 |---|---|---|---|---|---|---|---|---|
 | `2^18` | `2^10` | 2 | 38 | 1.06 | 0.82 | 1.29x | 2.18 | 3.7 GB |
 | `2^18` | `2^10` | 10 | 34 | 1.18 | 0.92 | 1.28x | 1.15 | 1.7 GB |

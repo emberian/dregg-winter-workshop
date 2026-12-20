@@ -9,7 +9,7 @@ routes; a recommendation; a staged plan with its Lean work. No shared code was c
 Tags: **[M]** measured (operation counts are exact counts of the running verifier; times name the
 machine, threads and runs), **[C]** computed from code (file:line), **[R]** read in code, docs or
 papers, **[E]** estimated (the assumption is stated). Paths are relative to the repository root.
-Counts are at commit `378ad040` with the plan table of that commit; lanes K and O are changing
+Counts are at commit `6696e4c9` with the plan table of that commit; lanes K and O are changing
 the Keccak GKR and the opening while this was written (section 7).
 
 ## 0. Summary
@@ -84,7 +84,7 @@ the claims (`verify_claim_batch`, `claim_batch.rs:225`) and verify one `BinPcs` 
 `dsig-field` has an `opcount` feature that counts `GF(2^320)` multiplications (`ExtMul`),
 `GF(2^320) x GF(2^64)` (`ExtScalarMul`), squarings, `GF(2^64)` multiplications (`BaseMul`),
 carry-less products and Keccak-p permutations (`dsig-v2/crates/dsig-field/src/opcount.rs`).
-I built a copy of `378ad040` on bb2 with marks between the verifier's phases and counters of
+I built a copy of `6696e4c9` on bb2 with marks between the verifier's phases and counters of
 challenges and absorbed bytes (`dsig-v2/notes/recursion/measure.patch`; applied to the copy only)
 and ran `sem_vm_verifier_ops` (`dsig-v2/notes/recursion/`, an example to copy into
 `panzk-zkvm/examples/`): it proves `tree d` / `merkle d` exactly as `sem_vm_bus_profile` does,
@@ -306,11 +306,11 @@ The hiding slab has two opening backends (`dsig-v2/crates/dsig-slab/src/zk.rs:59
 `ZkPcsMode`): one-level ZK-Ligero (`ZKO2`, the default) and `CosetBaseFold` (`ZKB1`), the
 disjoint-coset interleaved ZK BaseFold of `dsig-v2/crates/dsig-binfield/src/zk_basefold.rs`.
 `sem_vm`'s hiding mode commits with `ZkSlabProver::commit_with_profile` (`sem_vm.rs:2525` at
-`3ea67a4f`) and verifies with `ZkSlabVerifier::new_with_profile` and `finish` (`:2691`, `:2743`):
+`add28c09`) and verifies with `ZkSlabVerifier::new_with_profile` and `finish` (`:2691`, `:2743`):
 Ligero, the backend of the counts in section 1.3. The other backend needs no new protocol code in
 `sem_vm`, only the switch; the default stays Ligero until it is decided.
 
-**Method.** A bb2 copy of `3ea67a4f` with `measure.patch` and `zk-backend.patch`
+**Method.** A bb2 copy of `add28c09` with `measure.patch` and `zk-backend.patch`
 (`dsig-v2/notes/recursion/`, applied to the copy only). With `SEMVM_ZK_PCS=basefold`,
 `prove_zk_with_shape` calls `commit_with_mode(.., ZkPcsMode::CosetBaseFold, ..)` and
 `open_slab`, `SemVmZkProof::opening` is a `ZkSlabOpening`, and `verify_zk_inner` calls
@@ -362,12 +362,12 @@ Measured, bb2, per workload [M] ("8t / 1t": 8 threads / one thread):
 The hiding tables are the ZK layout's data half: 2^25, 2^28, 2^27 and 2^30 bits against the
 plain tables' 2^24, 2^27, 2^23 and 2^26 (section 0). Twice for the tree; 16 times for the Merkle
 loop, whose hiding sponge is a word-level trace with a 1,024-word slot per Keccak-f instance
-(`keccak_zk_instance`, `sem_vm.rs:258` at `3ea67a4f`: 25 x 25 words for Keccak-256, padded to 1,024), where
+(`keccak_zk_instance`, `sem_vm.rs:258` at `add28c09`: 25 x 25 words for Keccak-256, padded to 1,024), where
 the transparent proof runs the Keccak GKR [C].
 
 **What recursion would pay.** The BaseFold verifier of `tree 13` is 171,639 `GF(2^320)`
 products, 63,910 by `GF(2^64)` and 14,561 permutations (Everyday80), 18,932 (Standard128): 4.3x
-the transparent verifier's products (40,104 at `378ad040`, section 1.2) and 1.8-2.3x its
+the transparent verifier's products (40,104 at `6696e4c9`, section 1.2) and 1.8-2.3x its
 permutations (8,292). Ligero's is 8.48M products, 50x the BaseFold one, with about as many
 permutations. The BaseFold verifier grows slowly with the table (130k to 264k products from
 2^25 to 2^30 bits, half of the growth in the coprocessors, half in the folded weight below);
@@ -490,7 +490,7 @@ Weaker than its summary:
 * **The 45-53 s** is one run on persvati (2026-12-07) of a test binary at `opt-level = 3`,
   `taskset -c 0-15`, with a second test binary started on other cores during it, before the
   claim batch, the 400-bit receipts and the PCS descriptor change. Re-measured for this note on
-  bb2 at `378ad040` (8 threads, release, load 0.4-2.8, one run per height) [M]: **h = 0 32.2 s,
+  bb2 at `6696e4c9` (8 threads, release, load 0.4-2.8, one run per height) [M]: **h = 0 32.2 s,
   h = 1 32.3 s**, verify 65 ms, 694,281 B, 11,938 permutations (`t_abs` 3,088, `t_refill` 879,
   `n_prog` 1,435). Of h = 1: commit 0.43 s, `KeccakCo` (16,384 instances) 2.19 s, `SelfShoutCo`
   0.19 s, **`UnifiedStepCo` 28.9 s (89%)**, the rest (witness synthesis and opening) 0.6 s. The
@@ -869,7 +869,7 @@ own segment.
   batch's word-level pass in the same stage.
 * **Not in stage 1**: transcript, hashing, proof decoding.
 
-**Stage 1, done (2026-12-11, commits `0d640bfc`, `7977baf2`, `02545035`).**
+**Stage 1, done (2026-12-11, commits `fb375743`, `0818a7b8`, `02545035`).**
 
 * What changed against the plan: `SimdBinExtMulCo` put the lane in the low bit variables and
   checked the tail of every slot of its segment, so it could not share a region's segment. It now
@@ -928,7 +928,7 @@ to 0.75 before each run, `hbox-bench` held; prove time excludes generating the c
 | c27 | 2^28 (221.0M) | 1,996 / 5,508 ms | 43.3 / 42.4 ms | 1,997,245 B |
 | `tree 13`'s | 2^28 (221.5M) | 1,930 / 4,984 ms | 43.7 / 42.8 ms | 2,012,565 B |
 
-c22 at `5e46f9a0` (before this work, the same program, the same proof digest): 1,632 / 4,154 ms,
+c22 at `3efe45e2` (before this work, the same program, the same proof digest): 1,632 / 4,154 ms,
 38.6 / 37.6 ms. Both thresholds hold at the `2^27` row: 2.0 s at 8 threads (under 5 s), a `2^28`
 table (under `2^29`). The program's data grow ~16M bits per doubling of the child from c22 to c27.
 
@@ -1010,6 +1010,6 @@ only what crosses a port), and narrowing today's lanes would tune a structure ab
   interleaved mask fold, trace masking and a round-0 simulator bijection; whether it covers the
   slab's trace variant (blinding prefix, `p_otp`, mask bank) and every fold stage I did not read.
   Section 1.8 measured the backend and checked one refusal per workload, nothing more.
-* Section 1.8 is at `3ea67a4f`. Since then `sem_vm` gained field rows (`7977baf2`) and the
-  transparent opening changed (`91386107`); `zk-backend.patch` applies to `3ea67a4f` after
-  `measure.patch`, and the transparent counts it is compared with are those of `378ad040`.
+* Section 1.8 is at `add28c09`. Since then `sem_vm` gained field rows (`0818a7b8`) and the
+  transparent opening changed (`91386107`); `zk-backend.patch` applies to `add28c09` after
+  `measure.patch`, and the transparent counts it is compared with are those of `6696e4c9`.

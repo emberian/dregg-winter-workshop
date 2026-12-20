@@ -13,10 +13,10 @@
  "binary": {
   "repo": "https://github.com/emberian/llama-dark-pouw",
   "commit": "f1222757ea4f1948eb10e58403eff918b885bad8",
-  "why_this_commit": "the fork commit recording the 470x / 250x run (DARK_POUW_ARCHITECTURE.md section 9), pushed one minute after hfhss b0eee9d added notes/bonsai27b-mtp-dark-gpu.md",
+  "why_this_commit": "the fork commit recording the 470x / 250x run (DARK_POUW_ARCHITECTURE.md section 9), pushed one minute after hfhss b3a421e added notes/bonsai27b-mtp-dark-gpu.md",
   "hook": "none (stock llama.cpp code paths; LLAMA_MUL_MAT_HOOK_LIB unset, LLAMA_DARK_POUW off)",
   "cmake": "-DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON -DLLAMA_CURL=OFF, plus -DGGML_VULKAN=ON with the LunarG SDK 1.4.313 glslc on the GPU box; GGML_NATIVE is -march=native",
-  "greedy_tool": "validation/llama_greedy_ids.cpp at hfhss 9075a57, linked against that build: token-id prompt, argmax over the full logit row, one untimed warm-up pass, 3 timed repetitions; n_gpu_layers 0 = empty device list and op_offload off"
+  "greedy_tool": "validation/llama_greedy_ids.cpp at hfhss e87d1e6, linked against that build: token-id prompt, argmax over the full logit row, one untimed warm-up pass, 3 timed repetitions; n_gpu_layers 0 = empty device list and op_offload off"
  },
  "prompt": {
   "text_source": "crates/dark-pouw/src/bin/bonsai27b_full_layer0_3proc/model.rs PROMPT through chat_render(None, PROMPT)",

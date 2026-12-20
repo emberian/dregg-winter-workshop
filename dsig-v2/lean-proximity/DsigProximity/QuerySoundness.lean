@@ -14,7 +14,7 @@ fields of size `2^320`, composing:
 2. `DsigProximity.card_le_listBound` (`[CWYZ26]` Lemma 3.2 at `listBound?`);
 3. `DsigProximity.AffineFold` (domain-halving novel-basis affine fold link `foldPair` ↔
    `f_e + (α + β Y) f_o`, exact even/odd polynomial decomposition `liftPoly` / `polyFoldStep`, and
-   canonical length-`(2^finalVars + 1)` final encoding matching `c9d97697`).
+   canonical length-`(2^finalVars + 1)` final encoding matching `5ec899a3`).
 
 ## Headline results
 
@@ -27,7 +27,7 @@ fields of size `2^320`, composing:
 * `card_isBadFold_le_sum`: adaptive multi-round exceptional challenge count
   `#BadFold * 2^640 ≤ (∑_{k < s} N_k) * (2^640)^s` via `cwyz26_thm4_10`.
 * `basefold_list_query_soundness` & `basefold_joint_query_error`: conditioned on canonical final
-  length `(finalCoeffs coins).length = 2^f + 1` (`c9d97697`), off `BadFold` either the prover's
+  length `(finalCoeffs coins).length = 2^f + 1` (`5ec899a3`), off `BadFold` either the prover's
   final coefficient list equals `canonicalFinalCoeffs` of the `s`-fold polynomial of a stage-`0`
   Johnson list member (`#L ≤ l`), or `q` i.i.d. stage-`0` fiber draws pass with probability at most
   `(c / 2^20)^q` and at most `((A_0 + (2^(s+1) - 2)) / |D_0|)^q`.
@@ -770,7 +770,7 @@ open Classical
 /-- **Multi-round backward extraction (`s` levels, `1` lost point per level).**
 Off `tr.IsBadFold`, if a set `R` of passing level-`0` positions has enough density at each projected
 depth `k + 1` (`k < s`) to cover threshold `A_at k` plus accumulated loss `2^(s - k) - 2`, and the
-sent final list has canonical length `2^f + 1` (`c9d97697`), then there is a polynomial `P₀` of
+sent final list has canonical length `2^f + 1` (`5ec899a3`), then there is a polynomial `P₀` of
 degree `≤ 2^(s + f)` whose `s`-fold polynomial is `novelFinalPoly` of `finalCoeffs` and which misses
 `tr.currentWord` on at most `2^(s + 1) - 2` positions of `R`. -/
 theorem tower_backward_extract {F : Type*} [Field F] [CharP F 2] [DecidableEq F]
@@ -1080,7 +1080,7 @@ any stage-`0` fiber width `2^k₀` (`numFibers * 2^k₀ = n₀ = 2^(w + r)`), an
 
 1. **Johnson list bound:** `#L ≤ l` for `L = stage0JohnsonList T.startDom tr.committedWord w r f c`.
 2. **Exceptional fold bound:** `#BadFold * 2^640 ≤ mca * (2^640)^(s1 + 1)`.
-3. **Off-exceptional soundness dichotomy (under canonical final length `2^f + 1`, `c9d97697`):**
+3. **Off-exceptional soundness dichotomy (under canonical final length `2^f + 1`, `5ec899a3`):**
    for every `coins ∉ BadFold` with `(tr.finalCoeffs coins).length = 2^f + 1`, either
    - `tr.finalCoeffs coins` equals `canonicalFinalCoeffs aFinal 0 f (T.polyFold coins P₀)` for some
      stage-`0` list member `P₀ ∈ L`, OR

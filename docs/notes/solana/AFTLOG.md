@@ -37,7 +37,7 @@ alone could not release the strict reservation. An authenticated
 post-expiry storage gap could. The alternative challenge policy still
 depends on timely publication. See [origin policy](../solana-origin.md),
 [receipt evidence](../solana-fill-evidence.md) and
-[browser controls](../solana-exit.md). Commit `da587c3d`.
+[browser controls](../solana-exit.md). Commit `5c076a55`.
 
 ## ETH → named SOL invoice → withdrawal → onward payment
 
@@ -91,7 +91,7 @@ collection. Status 3 with a live adapter pin still meant the maker was
 waiting for money. The Lair observed a refund only after collection.
 The separate [four-order regression](../../../dreggference/scripts/reverse_origin_batch.py)
 uses synthetic bank inputs to isolate concurrent pooled refunds and
-swapped proof controls. Commits `7ecda65d`, `9c6a8c28` and `77e2ed7d`.
+swapped proof controls. Commits `4a31c6a6`, `b5cf83b6` and `d08a4752`.
 
 ## Replay
 

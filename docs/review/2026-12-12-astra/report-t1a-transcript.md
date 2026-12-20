@@ -1,6 +1,6 @@
 # Target 1a review: unlabeled transcript schedule and omitted rebinding
 
-Reviewed repository `emberian/dregg-winter-workshop` at `16e43650d431d42f679033d6e10435277a82b584`.
+Reviewed repository `emberian/dregg-winter-workshop` at `a774fe466e9b6aef540afa29f6cf7b44677be49f`.
 
 ## Scope and method
 
@@ -35,7 +35,7 @@ Replacing `z` with any other same-length point gives the identical sponge input 
 
 The same unsafe source exists in the two lattice wrappers that expose `push_claims` and then call the shared slab claim batch: `dsig-v2/crates/dsig-compress/src/wrap.rs:798-806`, `:849-859`, with the shared calls at `:676` and `:733`; and `dsig-v2/crates/dsig-compress/src/labinius71.rs:2857-2864`, `:2908-2915`, importing the shared batch at `:90`. Their wrappers always batch, but removing the points from that batch has the same effect.
 
-Who gains: a malicious prover using the supported external-claim API. It can choose the linear functional after seeing the transcript prefix, and the Fiat-Shamir challenges no longer commit it to the statement whose opening is being checked. I am classifying this as a pre-flip design blocker, not claiming that commit `16e43650` already accepts a forged proof: at this commit the two absorptions above are still present.
+Who gains: a malicious prover using the supported external-claim API. It can choose the linear functional after seeing the transcript prefix, and the Fiat-Shamir challenges no longer commit it to the statement whose opening is being checked. I am classifying this as a pre-flip design blocker, not claiming that commit `a774fe46` already accepts a forged proof: at this commit the two absorptions above are still present.
 
 The fix should make the distinction explicit rather than rely on caller discipline: either bind raw/external points when they enter the slab (including the one-claim, non-tiled case), or require `push_claims` to take a non-forgeable `TranscriptDerivedClaim`/bound-claim token produced by the coprocessor transcript. A raw `Claim` must retain bare statement binding. The `BoundStatement` split planned in E3 (`wire.md:856-862`) proves that the slab bound the root and descriptor; by itself it says nothing about where an external point came from, so it does not repair this case.
 

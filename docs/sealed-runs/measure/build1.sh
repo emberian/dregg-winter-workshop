@@ -1,5 +1,5 @@
 #!/bin/bash
-# lane-sealed-runs: release build of the record bench example at 5e46f9a0 (git archive) + the example file
+# lane-sealed-runs: release build of the record bench example at 3efe45e2 (git archive) + the example file
 D=/home/hbox/lanes/dww-lane-sealed-runs
 cd $D/src || exit 2
 export CARGO_TARGET_DIR=$D/target RUSTFLAGS='-C target-cpu=native' RUSTC_WRAPPER=sccache

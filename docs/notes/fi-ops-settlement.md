@@ -1,6 +1,6 @@
 # Who finishes a payment when the browser closes?
 
-15 December 2026, 20:08–20:18 Eastern · Workshop baseline `cab401d5f` · [Host inventory](fi-ops-host.md)
+15 December 2026, 20:08–20:18 Eastern · Workshop baseline `5fb4048a2` · [Host inventory](fi-ops-host.md)
 
 **The public Solana relayer answered. A user still depends on the next caller for some work.** Give the last payment in a quiet market the same recovery test as a busy batch. Turn off the submitter, restart the operator after sending a packet, allow no unrelated transactions and check the recipient's spend or the original payer's refund.
 

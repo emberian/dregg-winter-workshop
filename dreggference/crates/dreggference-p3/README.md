@@ -219,7 +219,7 @@ What is established, and how:
   and one selection of it per lane, part and vector
   ([P3ExitGraph.lean](../../lean/Dreggference/Evm/P3ExitGraph.lean), "Layout and
   the screen before release", has the counts). On one 4.0 GHz bench core of
-  persvati (test builds, 27ee622aa) the screen takes 0.39 s of a 5.4 s S03 proof
+  persvati (test builds, 12f907c28) the screen takes 0.39 s of a 5.4 s S03 proof
   and 0.20 s of a 1.16 s ExitP proof natively, and 2.0 s of 14.7 s and 0.61 s of
   2.85 s in Wasm. Over 64 seeds S03 releases 64 packets and ExitP 62 (two
   refused at the root check, position 512).
@@ -324,7 +324,7 @@ the linked withdrawal saves 1,458,967 gas (13.11%). In Node the ExitP proof
 took 31.4 s and the fresh action 28.6 s at 300.1 MiB, against 33.3 s for the
 S03 proof. The Chrome rows above predate the change; their ExitP figures are
 for the earlier opening. Of those 31 s about 10 were the screen before release
-building one correction cell per lane and logical pair; since 3271eada6 it
+building one correction cell per lane and logical pair; since a71166a90 it
 builds one cell sum per lane and binary part. The fifth run, the same harness
 and opening on persvati with the wallet pinned to CPUs 1 to 3 of an otherwise
 loaded box, took 12.9 s for the ExitP proof and 11.5 s for the fresh action
@@ -339,7 +339,7 @@ and WHIR folds 5 then 4 with 15 and 13 bits of query grinding (see the opening
 table), and the screen's five kernel vectors share their parts. The sixth run in
 [osaka.json](osaka.json), the same harness on persvati with the single-thread
 Node Wasm wallet, Anvil and the harness all on one 4.0 GHz bench core
-(`bench-mode exec --cpu 1`, tree d6cd1ad7c), paid the S03 withdrawal in
+(`bench-mode exec --cpu 1`, tree 29a20f662), paid the S03 withdrawal in
 11,120,302 gas, ExitP on the matching statement in 8,616,828 (42,308 calldata
 bytes, 53,156 in the fifth run) and as a fresh wallet action in 8,616,575: the
 linked withdrawal saves 2,503,474 gas (22.51%). The ExitP proof took 2.96 s after
@@ -352,7 +352,7 @@ run then sixth: exit_pcs 5,166,419 then 4,201,607, exit_air 3,503,876 then
 231,326, exit_transcript 233,577 then 232,900; S03's modules are as in the fifth
 run but for pcs (5,005,596) and merkle (421,383), which follow the packet. In a
 wasm32-wasip1 test build on the same core (`exitp_prover_phase_times`, seed 198,
-27ee622aa) the ExitP proof takes 2.85 s: commitment 1.20 s, opening 0.85 s and
+12f907c28) the ExitP proof takes 2.85 s: commitment 1.20 s, opening 0.85 s and
 the screen 0.61 s, of which building the correction rows (`make_rows`) is
 0.18 s, 0.71 s before the vectors shared their parts. Natively on that core the
 proof takes 1.16 s, against 1.71 to 1.82 s at the (6, 4) opening.

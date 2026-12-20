@@ -53,7 +53,7 @@ authentication side information, and any change to the verifier's question.
 ## Recode the 456 entries to reduce the degree
 
 The [row tree](../../dsig-v2/crates/dsig-binfield/src/row_tree.rs)
-at 753b64a0 interpreted 512 entries as Boolean values. A unit at retained index 511
+at f0e76ec9 interpreted 512 entries as Boolean values. A unit at retained index 511
 contributes a degree-511 novel-basis polynomial. Deleting 56 Boolean
 values does **not** justify a degree-455 bound.
 

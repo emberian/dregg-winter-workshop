@@ -837,7 +837,7 @@ mod tests {
     }
 
     /// The input of a dealer-free `mul_map` is hidden from each evaluator only if the PCG sacrifice mask is opened once.
-    /// With the primitive's own sacrifice also run (the 07cd4fc construction, `force_prim_sac`), an evaluator holds
+    /// With the primitive's own sacrifice also run (the c44aea3 construction, `force_prim_sac`), an evaluator holds
     /// `t X - X_2` and `t' X - X_2`, solves for the Beaver mask `X`, and adds it to the opened `x - X`.
     #[test]
     fn evaluator_recovers_mul_input_when_the_pcg_sacrifice_mask_is_opened_twice() {
@@ -917,7 +917,7 @@ mod tests {
     }
 
     /// Dealer-free truncation masks must be uniform mod `p`: with the rejection every mask is below `p - 1`; without
-    /// it (the 4be35b9 construction) masks at or above `p - 1` occur at rate `2^-7`, which skews `x + u mod p`.
+    /// it (the deedb20 construction) masks at or above `p - 1` occur at rate `2^-7`, which skews `x + u mod p`.
     #[test]
     fn dealer_free_masks_at_or_above_p_minus_one_are_rejected() {
         const N: usize = 2048;

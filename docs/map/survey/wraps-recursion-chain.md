@@ -1,6 +1,6 @@
 # Survey: wraps, recursion, aggregation and the on-chain verifier (`wraps-recursion-chain`)
 
-* Commit read: `b2ef0bf4` (branch `main`), 2026-12-11. Working tree had uncommitted edits in
+* Commit read: `95298427` (branch `main`), 2026-12-11. Working tree had uncommitted edits in
   `dsig-v2/crates/dsig-sheetpan/src/{circuit,circuit_layout,circuit_vm,gadgets}.rs` (594+/236-,
   the step's opening moving to the affine fold) and an untracked
   `dsig-v2/lean/Dsig/ConcreteSecurity/BinPcsAffine.lean`. Facts about sheetpan's opening
@@ -258,7 +258,7 @@ Local names used throughout:
   `dsig-compress/tests/{wrap,slab_outerlab_tiled}.rs`, `dsig-slab/tests/slab_law1_ast_gate.rs` [R].
 * **Overlaps**: SLB1 (1.10) and SLBZ (1.11) are successors with a different Tier-0 and a ring
   switch instead of the bridge.
-* **State**: `e59677d1` (2026-12-11) "compare OuterLab71 with BinPcs above their crossover" (test).
+* **State**: `ef71965c` (2026-12-11) "compare OuterLab71 with BinPcs above their crossover" (test).
 
 ### 1.10 LaBinius71 `SLB1`: `R_243` Tier-0 + ring switch + Ring71 OuterLab weld
 
@@ -529,7 +529,7 @@ Local names used throughout:
   (`wire.rs:85-134`); VK `<= 1 MiB` (`wire.rs:81`) [R].
 * **Security**: Everyday80 only (1.20); HVZK exactly when `VkView::hvzk` (every SLBC VK, and WPRG
   VKs without ShoutRead) and the prover's 32 bytes of entropy are secret [R `lib.rs:3-5`].
-  Blinding moved from a u64 SplitMix64 seed to 32 bytes of keyed entropy in `842c57ad`
+  Blinding moved from a u64 SplitMix64 seed to 32 bytes of keyed entropy in `387ce4ba`
   (2026-12-10) [R git log].
 * **Lean**: none for the verifier, the SLIR lowering, or the ring switch [R grep]. The circuits it
   runs are Lean-emitted.

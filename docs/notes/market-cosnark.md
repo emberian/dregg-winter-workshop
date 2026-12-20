@@ -4,7 +4,7 @@ Use the trees retained by each committing seat and compute both authenticated pa
 
 ## Three seats, Qrom128, inverse rates 4 × 4
 
-At revision `374eaacd`, the table measures one setup plus K distinct sibling extractions and MAC-checked partial evaluations, in milliseconds. Each cell is the median of five per-trial sums, after one warmup. Speedups divide the two medians.
+At revision `0c49f4a5`, the table measures one setup plus K distinct sibling extractions and MAC-checked partial evaluations, in milliseconds. Each cell is the median of five per-trial sums, after one warmup. Speedups divide the two medians.
 
 | Matrix per seat | K | Rebuild + scalar | Cached + row-wise | Speedup | New ms/open including setup |
 |---|---:|---:|---:|---:|---:|

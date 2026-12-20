@@ -1,6 +1,6 @@
 # Fold the consumer's query with the witness
 
-15 December 2026 · PanZK · hbox · baseline `3ae5f6aa`
+15 December 2026 · PanZK · hbox · baseline `c11f28a4`
 
 A payment leaf enters `FixedPointChildInput::Leaf` in
 [fixed_point_recursion.rs](../../panzk/crates/panzk-zkvm/src/fixed_point_recursion.rs).

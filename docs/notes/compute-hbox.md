@@ -15,9 +15,9 @@ encrypted continuation followed by a local head selects 13.
 | Hybrid, fresh worker and warm buyer | 2.09 s | 3.71 s | 11.38 s |
 | Hybrid, both warm, two leases | 174–177 ms | 3.30–3.33 s | 9.02–9.23 s |
 
-The first row uses the C++ worker at 12f82996b, with the current Rust
-driver and empty registration memos. The other rows use 31dd35e5c with
-4c42a3239 stage telemetry, authenticated memos and one new worker per
+The first row uses the C++ worker at 45d500e9a, with the current Rust
+driver and empty registration memos. The other rows use fdfd740f3 with
+dcd4bd643 stage telemetry, authenticated memos and one new worker per
 three-lease series. These are wall observations on a shared machine,
 not medians. All exclude the initial private sketch build, **367.84 s**
 for 43,786,990 B on hbox, compared with 249 s on persvati. Do not

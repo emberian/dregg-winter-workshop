@@ -1,7 +1,7 @@
 # helper-speakers: who speaks the binary transcript format, what mirrors it, what is pinned to its bytes
 
 Repository `/Users/ember/dev/dregg-winter-workshop`, branch `main`, working tree as of 2026-12-12 14:30 EST
-(HEAD `93d36740`). Read-only search; nothing built or run.
+(HEAD `1890cec1`). Read-only search; nothing built or run.
 
 **The tree was being edited while I read it.** Uncommitted edits by other lanes touch
 `dsig-v2/crates/dsig-field/src/keccak.rs` (+`DOMAIN_SEM_BOOK = 0x2F`), `dsig-v2/crates/dsig-slab/src/{binext_mul,word_ops}.rs`,

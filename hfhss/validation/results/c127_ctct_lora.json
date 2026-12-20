@@ -192,8 +192,8 @@
    ]
   }
  ],
- "commit": "bd7b8f9",
- "machine": "AMD EPYC-Milan, 32 dedicated vCPU, rustc 1.99.1; this run and the 36ed70f baseline on the same machine, same session, OsEntropy seeds, one run each",
+ "commit": "2d78117",
+ "machine": "AMD EPYC-Milan, 32 dedicated vCPU, rustc 1.99.1; this run and the ad04ce0 baseline on the same machine, same session, OsEntropy seeds, one run each",
  "baseline_commit_36ed70f": {
   "what": "encrypted rank-r LoRA X*A*B via C127^(7) ct x ct: tensor, rank-r relinearization + extraction, W-trace on r R-ciphertexts, tensor, fused relinearization + ModSwitch to q_0; exact via CRT over two plaintext primes",
   "ring": {

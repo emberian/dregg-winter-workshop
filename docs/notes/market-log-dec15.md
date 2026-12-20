@@ -109,7 +109,7 @@ The [first review](review-cycle.md) led to 282 open items. A later full-file rea
 
 The [backlog](market-backlog-dec15.md) originally included one implementation repair, 25 tests, 11 proofs, 32 measurements, 29 design choices and one uncertain interpretation. Of the other leads, reviewers marked 241 resolved and dismissed eight. Resolved includes new implementations, checks and corrected claims. The totals do not imply 241 independent defects or a complete integration run.
 
-Of the first round's 66 proposed fixes, 65 were marked resolved. R041-2 became a design problem. A theorem export carries a proposition hash. The DAG payment consumer expects an epoch, cumulative value, state tag and history accumulator. Passing a missing environment alone cannot supply the economic transition. The proof lane subsequently [separated the consumers](theorem-parents.md) in commit 6715a37e.
+Of the first round's 66 proposed fixes, 65 were marked resolved. R041-2 became a design problem. A theorem export carries a proposition hash. The DAG payment consumer expects an epoch, cumulative value, state tag and history accumulator. Passing a missing environment alone cannot supply the economic transition. The proof lane subsequently [separated the consumers](theorem-parents.md) in commit 2f89f166.
 
 The local notebook at `output/kimi-review-1215/blitz/index.html` includes the original questions and decisions.
 

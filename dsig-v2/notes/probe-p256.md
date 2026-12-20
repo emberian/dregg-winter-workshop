@@ -10,7 +10,7 @@ Source: an outside model's proposal (§4 of "boundary politeness", 2026-11-29). 
    `α` per step, with every coefficient bound discharged by a batched byte-lookup range check.
 3. Claimed result: about 36 KiB per proof and under 10 ms of prover time.
 
-Baseline is the pinned `p256_ecdsa` descriptor at `57bb75a`. Its `ec` table has 512 rows of
+Baseline is the pinned `p256_ecdsa` descriptor at `99f9858`. Its `ec` table has 512 rows of
 3,652 committed columns. Of those columns, 307 hold values and 3,345 hold bits: 13 flags,
 2,144 bits of numbers and 1,188 carry bits. The `fin` and `key` tables have 2 rows each, and
 the total is 1,882,444 committed cells. I proved it on a quiet 24-core workstation (load 8 to 11,
@@ -152,15 +152,15 @@ Prove time does not scale with committed cells across our own circuits. On the s
 A projected time for a 145k to 260k-cell variant from these points is therefore not a measurement,
 and I do not give one.
 
-The proof has one WHIR batch block per committed column (`2cc7948`), so cutting the columns
+The proof has one WHIR batch block per committed column (`b8432d2`), so cutting the columns
 from 3,652 to 456 should shrink it too. That is also not measured. In the passkey, P-256's
 adapter costs 2.29 MB: every committed column is evaluated as bits of the spine table and then
-bridged, so that cost scales with the column count. The panzk design note (747b564) proposes
+bridged, so that cost scales with the column count. The panzk design note (74a0198) proposes
 bridging only the interface columns. The two changes are independent.
 
 ## Build plan
 
-What would change the verdict is the built descriptor measured against `57bb75a` on the same
+What would change the verdict is the built descriptor measured against `99f9858` on the same
 box: committed cells, rows, prove time and proof bytes.
 
 1. **Range lookups with Solinas limbs, today's IR (W = 8).**

@@ -19,7 +19,7 @@ weakened version would accept. Everything else is **OPEN**.
 
 ## G1: odd-conductor ring
 
-`5aeeb29` moved `validation/`, `benches/`, `spikes/traced_matrix_hss_projected_epoch.py` and
+`88e6c81` moved `validation/`, `benches/`, `spikes/traced_matrix_hss_projected_epoch.py` and
 `notes/crosspollinated-dark-matrix-hss-vfhe.md` from a power-of-two `W^κ + 1` to the index-7 Gaussian-period subring
 `C_127^(7)` (`deg_W = 18`, conductor `127`, `n_Y` = the next power of two `≥ max(d, 256)`, `gcd(2 n_Y, 127) = 1`, `N_sec = 18 n_Y ≥ 4,608`).
 In `validation/src/custody.rs` the ring enters only through the two slot tables `C127_OMEGA_D27` and
@@ -27,13 +27,13 @@ In `validation/src/custody.rs` the ring enters only through the two slot tables 
 degree-18 field because the field is the fixed field of `<2>` (`2` has order `7` mod `127`), and `p61` splits
 completely because `p61 ≡ 1 (mod 127)`.
 
-- Test `custody::gate_tests::c127_tables_are_the_conductor_127_period_ring` (`a0310d3`): rebuilds the period
+- Test `custody::gate_tests::c127_tables_are_the_conductor_127_period_ring` (`a2f90b8`): rebuilds the period
   basis `η_w(σ_l) = Σ_{h ∈ <2>} ω^{g^{l+w} h}` from a primitive 127th root of unity `ω ∈ F_p61` and a generator
   `g` of `(Z/127)^* / <2>`, and finds the committed `F_p61` table among those bases. It also checks that the
   `Z/2^27` table has rank 18 (odd determinant) and that `gcd(2 n_Y, 127) = 1` for every `d` in `1..=512`. Negative checks: a
   perturbed `F_p61` entry has no witness, and a degenerate `Z/2^27` table loses rank.
 - Test `custody::gate_tests::c127_slot_tables_are_one_integral_ring_in_both_coordinates` (`9665752`, bound
-  tightened in `a0310d3`): for every pair of basis elements the slot products have the same integer structure
+  tightened in `a2f90b8`): for every pair of basis elements the slot products have the same integer structure
   constants (`|n| ≤ 7`, the sharp bound for this ring) in both coordinates, and the periods sum to `-1`. Negative check:
   changing one entry of either table fails the check.
 - Spike Falsifier T3 (`spikes/traced_matrix_hss_projected_epoch.py`, section 6) exhibits the public projection
@@ -50,11 +50,11 @@ a search for a splitting map on the new ring is in this repository.
 
 ## G3: share lift
 
-Protocol: `lift_round1_vec`, `lift_round2_vec`, `lift_finish_vec` in `validation/src/custody.rs` (`5aeeb29`),
+Protocol: `lift_round1_vec`, `lift_round2_vec`, `lift_finish_vec` in `validation/src/custody.rs` (`88e6c81`),
 with lift pads from the dealerless Ring-LPN PCG since `8898577`. Custodians open only `X mod 2^16` masked by a
 16-bit pad and `κ + r_k mod 2^27` masked by `r_k`, both uniform by the PCG assumption; no custodian or controller sees `u`.
 
-- `lean/Hfhss/ValidationLiftAndRounding.lean` (`559c6a3`): `lift_carry_exact`, `lift_exact`. For every share split
+- `lean/Hfhss/ValidationLiftAndRounding.lean` (`3e9e4a4`): `lift_carry_exact`, `lift_exact`. For every share split
   and every pad the lift is exact everywhere inside the window `-29 · 2^54 - 3 ≤ u + 2^51 ≤ 32 · 2^54 - 3`.
   Negative checks `lift_wrong_one_past_window_top`, `lift_wrong_one_past_window_bottom`: one step past either end, a concrete split and pad give the
   wrong `Z_{2^27}` coordinate, so this contiguous window cannot be widened. (This is not an "iff" over all `u`:
@@ -63,7 +63,7 @@ with lift pads from the dealerless Ring-LPN PCG since `8898577`. Custodians open
   the real functions on the window edges, every reachable wrap count, extreme splits and extreme pads.
 - The `Dark-GDN` residuals the code lifts are tiny (`|u| ≤ 2` in the benchmark).
 
-- `lift_open16_onto`, `lift_open16_inj`, `lift_open27_bij` (`fc993a2`): each opening is a bijection of its pad for
+- `lift_open16_onto`, `lift_open16_inj`, `lift_open27_bij` (`fa71ca0`): each opening is a bijection of its pad for
   every secret, so under uniform independent pads the opened pair is uniform and independent of the secret. Negative
   check `lift_opening_without_pad_top_bit_tells_secrets_apart`: with a pad missing its top bit, one opening is
   reachable from one valid secret and not from another, so the opening tells them apart.
@@ -76,16 +76,16 @@ is not mechanized, and the PCG pads' uniformity is an assumption.
 The readout rounding (`masked` / `extract`) adds `Δ/4` and is exact only for noise in `[-Δ/4, Δ/4)`.
 
 - `readout_exact`, `readout_worstcase`, `readout_d128` (`|S| < 2^18`), `readout_d256` (`|S| < 2^17`) at
-  `Δ = 2^27`; negative check `readout_wrong_for_row_of_2pow17_plus_1_at_d256` (`559c6a3`).
+  `Δ = 2^27`; negative check `readout_wrong_for_row_of_2pow17_plus_1_at_d256` (`3e9e4a4`).
 - Rust `w0_functional_reads_minus_eta0` (`9665752`) and `connector_readout_noise_is_the_row_times_the_client_noise`
-  (`a0310d3`): `connector_traced` returns the noise it sampled as seen through `L_0` (`ε_j`, `|ε_j| ≤ 1`), and
+  (`a2f90b8`): `connector_traced` returns the noise it sampled as seen through `L_0` (`ε_j`, `|ε_j| ≤ 1`), and
   through the real `contract` every row reads exactly `Δ <S_i, k> + Σ_j S_ij ε_j`. This is checked on unit rows
   (each reads exactly its `ε_u`) and on unequal mixed rows at `d = 256` with entries up to `2^17 - 1`. So the
   budget is `‖S_i‖_1 < 2^25`: with `|ε_j| ≤ 1` the noise then lies in `[-2^25, 2^25)`, which is the hypothesis of
   `readout_exact`. (`readout_worstcase` assumes the coarser `d · ‖S‖_∞ < 2^25`.)
 - `readout_budget_ok` guards every `S_{t-1}` and `S_t` row in the `gdn` benchmark controller; negative check
   `readout_budget_rejects_the_first_row_past_quarter`.
-- **Correction (`acc6c7d`):** Falsifier P7 had checked the compact regime against `Δ/2` and concluded that
+- **Correction (`41b99a0`):** Falsifier P7 had checked the compact regime against `Δ/2` and concluded that
   `SubChunk-2` fits `q = 2^28 p61`. Against `Δ/4` it does not (`77,205,504 ≈ 2^26.20 > 2^26`). `C = 1` fits
   `Δ = 2^27`, and `C = 2` needs `Δ = 2^29`. The spike asserts this; the dark-matrix note and `paper/` are updated.
 
@@ -117,7 +117,7 @@ the spike only; `validation/` runs `C = 1` with `α_t = 1`.
    samples. Result files are self-asserted; they are not signed. `HFHSS_BOX` is a label;
    the CPU model string and the affinity-mask size are recorded beside it.
 
-   **Isolation** (`validation/measure.py`, `53990db` to `8055c76`). The harness measures on a core set rather than
+   **Isolation** (`validation/measure.py`, `cc3a183` to `68593c6`). The harness measures on a core set rather than
    waiting for the box: `HFHSS_CPUS=auto` takes whole physical cores from the quietest up while their summed busy
    load fits `0.10 + 0.05 n` cores, keeps 8 (or `HFHSS_AUTO_OUTSIDE`) logical CPUs outside for the driver and the
    box's own work, and exits 75 within seconds below 5 physical cores. Each case runs on one hardware thread per
@@ -148,12 +148,12 @@ the spike only; `validation/` runs `C = 1` with `α_t = 1`.
 
 ## Precision fixes
 
-- `OZAKI_M17` (`5aeeb29`): `benches/src/lib.rs:347` is
+- `OZAKI_M17` (`88e6c81`): `benches/src/lib.rs:347` is
   `[256, 255, 253, 251, 247, 241, 239, 233, 229, 227, 223, 211, 199, 197, 193, 191, 181]`; pairwise coprimality is
   asserted when the tables are built (`benches/src/lib.rs:365`).
-- `H_max = 511` (`5aeeb29`): `spikes/ozaki_subring_matrix_boot_spike.py` asserts `h_i32_m256 == 511` and that
+- `H_max = 511` (`88e6c81`): `spikes/ozaki_subring_matrix_boot_spike.py` asserts `h_i32_m256 == 511` and that
   `H = 512` overflows `int32`; `notes/crosspollinated-ozaki-subring-matrix-fhe.md` states `H_max = 511`.
-- Lazy-MAC guard (`5aeeb29`, cleaned up): `rtl/p61_systolic_pe.v` enforces the 68-bit lazy guard band solely via the
+- Lazy-MAC guard (`88e6c81`, cleaned up): `rtl/p61_systolic_pe.v` enforces the 68-bit lazy guard band solely via the
   hardware `ovf == 127` pre-fold (`guard_sat`). The redundant 7-bit `mac_guard_cnt_q` / `cnt_fold` counter has been
   removed (`889 -> 882` `FDRE`s/PE, `1,000 -> 955` LCs/PE; `14,224 -> 14,112` `FDRE`s and `15,952 -> 15,008` LCs per
   `4x4` tile under `rtl/synth_check.ys`), and `rtl/check_guard_mutants.sh` verifies both `rtl/tb_p61_pe.cpp` and the
@@ -162,7 +162,7 @@ the spike only; `validation/` runs `C = 1` with `α_t = 1`.
 ## Open items (2026-11-30)
 
 - **G5.** Archive one uncontested `validation_headline_ryzen_hx370.json`, with its transcript, from
-  `validation/measure.py` at `8055c76` or later. Then mark the custody and benchmark notes' headline rows
+  `validation/measure.py` at `68593c6` or later. Then mark the custody and benchmark notes' headline rows
   measured, citing that file and the thread counts it ran at. If ryzen_hx370 stays contested, the remaining options are confining the foreign niced job to the outside cores for one run
   (needs the owner's or the human's agreement) or a root-configured cpuset on one box.
 - **G1b.** Mechanize, or test, that `Z[ζ_{2 n_Y}] ⊗ O_M` admits no public splitting.

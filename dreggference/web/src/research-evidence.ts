@@ -35,7 +35,7 @@ async function sheetpan(id: string): Promise<Inspectable[]> {
   const { frame, book, statement, check } = await paymentHistory();
   const { genesis, tip, key, roots, size } = statement;
   const original = check("original");
-  const source = "payment-32.ssp1 · journal::induction · c88f9ce3b";
+  const source = "payment-32.ssp1 · journal::induction · 5817ee797";
   const scope = "Checks endpoints, frame fingerprint and both Merkle canopies. Full recursive verification requires native Sheetpan.";
   const replay = (change: "original" | "swap"): Inspectable => {
     const result = check(change);

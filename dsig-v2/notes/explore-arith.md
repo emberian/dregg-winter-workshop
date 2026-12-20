@@ -83,7 +83,7 @@ arity), `T = 2^logRows` rows.
 Measured on the fixtures (columns from the emitted descriptors; times on a 32-core x86_64 server,
 `-C target-cpu=native`, `--release`; proof bytes from `ZkPiopProof::to_bytes`):
 
-Run on a 32-core x86_64 server at `1c5ac29` (load 4 to 7, two repetitions; numbers are from the second):
+Run on a 32-core x86_64 server at `0edf97c` (load 4 to 7, two repetitions; numbers are from the second):
 
 | fixture | R | V | S | w | committed cols (fact table) | rows | EDB facts | prove | verify | proof |
 |---|---|---|---|---|---|---|---|---|---|---|

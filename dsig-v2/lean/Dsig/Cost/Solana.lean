@@ -141,7 +141,7 @@ height. The rest price whole sub-steps.
 Calibrated on 2026-12-17 against each sub-step's consumed compute (the verifier's `meter-log`
 feature logs both) on a local Agave 4.5.0 validator with Devnet's feature set, cranking the banked
 D12 JoinSplit key (640,801 B) and the flat D12 JoinSplit key (2,820,996 B, whose rows include
-Keccak chi cycles) with the opening of `b430f32eb` (98 queries); each price is at or above every
+Keccak chi cycles) with the opening of `4632b1d3b` (98 queries); each price is at or above every
 measured sub-step it covers. `slirUnit` and `slirTail` (template-row runs and closing
 steps, which those keys do not take) keep the `slbc.rs` estimate of about 350 CU a unit; `shout`
 is not measured and equals the budget, so a `ShoutRead` step runs only as a crank's first unit. -/

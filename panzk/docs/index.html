@@ -222,7 +222,7 @@
     <div class="section-head">
       <div>
         <div class="eyebrow">Interactive Proof-Byte Anatomy</div>
-        <h2>WebAuthn Passkey Compression Explorer (Original &rarr; <code>ea8ccb3</code> &rarr; <code>7c0e27b</code> &rarr; sidecar)</h2>
+        <h2>WebAuthn Passkey Compression Explorer (Original &rarr; <code>cf2b6f1</code> &rarr; <code>17c840e</code> &rarr; sidecar)</h2>
       </div>
       <p class="section-note">
         Compare exact canonical wire proof bytes (<code>ZkPasskeyProof::to_bytes</code>) on the 132-byte <code>valid</code> vector. Sidecar profiles: <code>panzk-passkey</code>'s <code>proof_budget</code> test on persvati, 2026-12-17 (bytes only; the budget is 300 KiB at <code>Standard128</code>). Earlier profiles: AMD EPYC-Milan, 32 threads, seed 0, with times.
@@ -233,10 +233,10 @@
       <div class="toggle-row" role="group" aria-label="Passkey profile selector">
         <button class="chip active" data-profile="sidecar-e80" type="button">Sidecar · Everyday80</button>
         <button class="chip" data-profile="sidecar-s128" type="button">Sidecar · Standard128</button>
-        <button class="chip" data-profile="now-faest" type="button">Retired (7c0e27b) · faest-128s</button>
-        <button class="chip" data-profile="now-qrom" type="button">Retired (7c0e27b) · qrom-s</button>
-        <button class="chip" data-profile="after-faest" type="button">Staggered (ea8ccb3) · faest-128s</button>
-        <button class="chip" data-profile="after-qrom" type="button">Staggered (ea8ccb3) · qrom-s</button>
+        <button class="chip" data-profile="now-faest" type="button">Retired (17c840e) · faest-128s</button>
+        <button class="chip" data-profile="now-qrom" type="button">Retired (17c840e) · qrom-s</button>
+        <button class="chip" data-profile="after-faest" type="button">Staggered (cf2b6f1) · faest-128s</button>
+        <button class="chip" data-profile="after-qrom" type="button">Staggered (cf2b6f1) · qrom-s</button>
         <button class="chip" data-profile="before-faest" type="button">Original · faest-128s</button>
         <button class="chip" data-profile="before-qrom" type="button">Original · qrom-s</button>
       </div>
@@ -332,7 +332,7 @@
             <td><code>954.6 MiB</code></td>
           </tr>
           <tr>
-            <td>Passkey Staggered (<code>ea8ccb3</code>) · <code>faest-128s</code></td>
+            <td>Passkey Staggered (<code>cf2b6f1</code>) · <code>faest-128s</code></td>
             <td><code>158,835 B</code></td>
             <td><code>11.50 s</code></td>
             <td><code>8.80–11.22 s</code></td>
@@ -341,7 +341,7 @@
             <td><code>1,712.0 MiB</code></td>
           </tr>
           <tr>
-            <td>Passkey Staggered (<code>ea8ccb3</code>) · <code>qrom-s</code></td>
+            <td>Passkey Staggered (<code>cf2b6f1</code>) · <code>qrom-s</code></td>
             <td><code>323,409 B</code></td>
             <td><code>11.45 s</code></td>
             <td><code>10.58–11.12 s</code></td>
@@ -350,7 +350,7 @@
             <td><code>1,710.0 MiB</code></td>
           </tr>
           <tr class="hi-row">
-            <td><strong>Passkey Current (<code>7c0e27b</code>) · <code>faest-128s</code></strong></td>
+            <td><strong>Passkey Current (<code>17c840e</code>) · <code>faest-128s</code></strong></td>
             <td><strong><code>151,341 B</code></strong></td>
             <td><strong><code>7.29 s</code></strong></td>
             <td><strong><code>7.67–7.89 s</code></strong></td>
@@ -359,7 +359,7 @@
             <td><code>2,645.5 MiB</code></td>
           </tr>
           <tr class="hi-row">
-            <td><strong>Passkey Current (<code>7c0e27b</code>) · <code>qrom-s</code></strong></td>
+            <td><strong>Passkey Current (<code>17c840e</code>) · <code>qrom-s</code></strong></td>
             <td><strong><code>199,235 B</code></strong></td>
             <td><strong><code>7.87 s</code></strong></td>
             <td><strong><code>7.41–7.59 s</code></strong></td>
@@ -446,7 +446,7 @@
         <ul class="plain-list">
           <li><strong>Concrete <code>min</code>/<code>bool</code> article instantiation:</strong> <code>CompilerBridge</code> is non-vacuous via <code>StdBase</code>, but automatically extracting <code>PanSemRep</code> directly from the concrete linked <code>min</code>/<code>bool</code>/<code>panSem</code> OpenTheory article closure remains open (checked against HOL4 vectors today).</li>
           <li><strong>General <code>.sexp</code> <code>System::wiring</code> emission:</strong> <code>panzk-zkvm</code>'s <code>System::wiring</code> and <code>panzk-zktls</code>'s word-spine wiring and HTTP framing check are authored and falsifier-tested in Rust rather than emitted with a Lean proof for arbitrary <code>.sexp</code> programs.</li>
-          <li><strong>End-to-end Rust verifier soundness:</strong> Mechanized refinement from Rust's hiding <code>verify_zk</code>, <code>Ring71</code>/OuterLab tail, and VOLE ROM extraction to <code>Sat</code> remains open (aligned pin: <code>dsig-v2 @ 7c0e27b</code>, <code>509/509</code> <code>lake build</code> green).</li>
+          <li><strong>End-to-end Rust verifier soundness:</strong> Mechanized refinement from Rust's hiding <code>verify_zk</code>, <code>Ring71</code>/OuterLab tail, and VOLE ROM extraction to <code>Sat</code> remains open (aligned pin: <code>dsig-v2 @ 17c840e</code>, <code>509/509</code> <code>lake build</code> green).</li>
           <li><strong>Passkey subset:</strong> ES256 only, 37-byte authenticator data, <code>1 &le; prefix_len &lt; cdj_len &le; 512</code> (real macOS, iOS and Android assertions run 260–450 bytes), no extensions or cross-origin assertions.</li>
         </ul>
       </article>

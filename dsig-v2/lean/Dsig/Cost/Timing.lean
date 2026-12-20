@@ -13,12 +13,12 @@ ran as its own process, stopped after setup, after the commitment, after the ope
 end, under `perf stat -e instructions:u,cycles:u`; a phase's counts are the difference of two
 stops (`CALIB_STOP`). Conditions: persvati, one isolated Zen 5 core (`bench-mode exec --cpu 2`,
 CPUs 1-3 boot-isolated, 4.0 GHz pinned, box load 31 then 17 on the other CCX), one thread
-(`DSIG_THREADS=1`), `dsig-field` + `dsig-binfield` at `3c4afddcd` (test profile, `opt-level = 3`),
+(`DSIG_THREADS=1`), `dsig-field` + `dsig-binfield` at `db93cb8aa` (test profile, `opt-level = 3`),
 2026-12-17 15:35-15:50 EST. The instruction counts are the box-independent column, given the
 instruction set the kernels select at run time (VPCLMULQDQ and AVX-512 on Zen 5); cycles are user
 cycles at 4.0 GHz; wall times are one run each, kernel time included.
 
-`runHead` repeats the run at `99b439213` (after `ca708129f` moved the first stage's ring-switching
+`runHead` repeats the run at `16d59fc25` (after `0047ac8a0` moved the first stage's ring-switching
 contractions onto `StageColumns`; 17:00 EST, box load 22 on the other CCX). The commitment did not
 change. The opening did: 1.5 to 3.7 times faster at `2^26 .. 2^30` bits and rates `1/2 .. 1/8`
 (`2^30` bits at rate `1/2`: 0.57 s against 2.12 s), and no longer linear in the data: per data
@@ -131,7 +131,7 @@ def run20261217 : List Sample := [
     ⟨26, 4, [6, 3, 3], 8, 16, 91, 2254753809, 1812181194, 26296129, 790244204, 676160023, 263210, 202090, 1849, 213480, 70947⟩,
     ⟨26, 4, [5, 3, 3], 9, 24, 86, 2396251744, 6820275434, 29104937, 823040554, 2847648566, 279540, 765390, 2363, 201200, 15170969⟩ ]
 
-/-- The same rows at `99b439213`, after the first stage's change (`ca708129f`). -/
+/-- The same rows at `16d59fc25`, after the first stage's change (`0047ac8a0`). -/
 def runHead : List Sample := [
     ⟨20, 1, [4], 10, 0, 400, 6471288, 73225783, 18396697, 1824553, 19979441, 610, 4910, 1286, 125392, 0⟩,
     ⟨24, 1, [5, 2], 11, 0, 396, 88656508, 326278408, 42793250, 26571208, 90158057, 8110, 22920, 2835, 370832, 0⟩,

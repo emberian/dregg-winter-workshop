@@ -1,6 +1,6 @@
 # Survey: the `Fp61` proof system and the descriptor pipeline
 
-- Commit read: `b2ef0bf4` (branch `main`), working tree on 2026-12-11. Paths below are relative to
+- Commit read: `95298427` (branch `main`), working tree on 2026-12-11. Paths below are relative to
   `/Users/ember/dev/dregg-winter-workshop/dsig-v2/` unless they start with another top-level
   directory of the workshop.
 - Surveyor area: `fp61-and-descriptors`.
@@ -8,7 +8,7 @@
   `lean/Dsig/ConcreteSecurity/BinPcsAffine.lean` untracked (binary lane, not read);
   `crates/dsig-sheetpan/*` modified (not my area). Nothing in my crates was dirty.
 - Changed on 2026-12-10/11 inside my area: Rust only in `dsig-vulkan` (`gkr.rs`, `cpu.rs`,
-  `lib.rs`, `tests/differential.rs`, follow-on of the Keccak-GKR RMFE change `d60c2c1d`); Lean
+  `lib.rs`, `tests/differential.rs`, follow-on of the Keccak-GKR RMFE change `0fec8af8`); Lean
   `Piop/{KeccakRmfe,BitVecReducer,Ext5Field,PiopKat,PiopZkKat,PiopZkEvalChecks,PiopZkSoundMain,SlabExtractorBridge,PointerLinkParts}`,
   `Compiler/{FutamuraSlabEmit,SlabPiopSound}`, `Emit/*Falsifiers*`, `Emit/Dcbor.lean` (linear-time
   decode), `ConcreteSecurity/{BinPcsPlan,BinPcsShipped,Audit}` and `lean-real` (toolchain move to
@@ -58,7 +58,7 @@ Local names used throughout (defined once here):
   `lean/Dsig/Compiler/`.
 - **Binary slab**: the other proof system (`dsig-binfield`, `dsig-slab`; `GF(2^64)` tables,
   `GF(2^320)` challenges, `BinPcs` opening). Called `dsig-spine` before 2026-12-07 (crate deleted
-  `c6a4bea9`); several documents still use the old name.
+  `97c85194`); several documents still use the old name.
 
 ---
 
@@ -146,7 +146,7 @@ Local names used throughout (defined once here):
   `Mutex<HashMap>` keyed by `(n_a, n_b, n_rem, grind, tier)` (`pair.rs:139-169`) [R].
 - **Lean**: `WhirShipped.shippedPairs` covers the table `PAIR_PLANS` (equal sizes, `n` = 8..30);
   the staggered three-commitment schedules have no Lean lines: the only two were the linked `F_p`
-  P-256 shapes in `lean/Dsig/Crypto/JointP256Opening.lean`, deleted with that descriptor (1a51e1381).
+  P-256 shapes in `lean/Dsig/Crypto/JointP256Opening.lean`, deleted with that descriptor (b606afdc2).
 - **Used by**: `dsig-piop` `WhirPlan::Pair` "whenever `psi` exists" (`zk.rs:411-418`) [R]; that is every
   hiding-mode descriptor with a bus.
 - **State**: see observation O3 (runtime-computed schedules outside the Lean pin).
@@ -203,7 +203,7 @@ Local names used throughout (defined once here):
   `DsigArk/JL.lean` header) [R].
 - **Used by**: nothing imports them; they are leaves [R: lakefiles]. The `Regime::JohnsonLinear`
   doc in Rust cites the ArkLib proof (`schedule.rs:88-93`) [R].
-- **State**: `lean-real` moved to `v4.37.0-rc2` on 2026-12-10 (`8f48a2c2`). `lean-arklib` stays on
+- **State**: `lean-real` moved to `v4.37.0-rc2` on 2026-12-10 (`12b5d01f`). `lean-arklib` stays on
   `v4.33.1` while it builds `../lean`, which is now `v4.37.0-rc2` (`lean/lean-toolchain`) [R]; whether
   `dsig` still builds under `v4.33.1` is unknown [I]. Comments in `lean-arklib/lakefile.toml` and
   `DsigArk/Johnson.lean` still say `lean-real` is on `v4.36.0` [R stale]. The two packages state the
@@ -323,7 +323,7 @@ Local names used throughout (defined once here):
 - **Lean**: none for the unified path: no file under `lean/Dsig/Piop/` mentions `unified`,
   `EvalCollapse` or `ZKU1` [R grep].
 - **Used by**: no pinned descriptor since the linked `F_p` P-256 descriptor (`p256_ecdsa_a_linked`,
-  `dsig-realcrypto/src/p256_link.rs`) was retired (1a51e1381). Its own loader test plants a
+  `dsig-realcrypto/src/p256_link.rs`) was retired (b606afdc2). Its own loader test plants a
   synthetic non-P-256 descriptor that qualifies (`ir/loader/tests.rs:386`) [R].
 - **State**: see O4.
 
@@ -586,12 +586,12 @@ Local names used throughout (defined once here):
   hiding one-round interleaved Circle-BaseFold PCS, ZK layered "Quad-GKR", a 3-repetition `GF(2^128)`
   MAC link by multiplicative sign encoding, and P-256 ECDSA (`e G + r Q - s R = O`) standalone and
   passkey-linked, over the Lean-emitted circuit `Dsig.Sidecar.P256.circuit`
-  (`circuits/p256_ecdsa.qcir`). Linked proof of one signature (d5928e92f): 83,319 B at
+  (`circuits/p256_ecdsa.qcir`). Linked proof of one signature (17b6a1a33): 83,319 B at
   `Everyday80`, 160,217 B at `Standard128`.
 - **Where**: `crates/dsig-sidecar` (was `dsig-circle-p256`, ~13.6k): `basefold.rs` (`CircleBaseFoldParams`,
   `CircleP256Profile::{Everyday80, Standard128}`, `commit/open/verify`), `quad_gkr.rs` (`QuadProgram`,
   `prove/verify`), `mac_link.rs`, `linked.rs`, `p256.rs` (`P256Linked`, `P256LinkedProof`), `fp256.rs`.
-  The hand-written `ecdsa.rs` (`CircleEcdsaLinked`) was deleted in cfdb6dafe.
+  The hand-written `ecdsa.rs` (`CircleEcdsaLinked`) was deleted in 2329569fb.
 - **Layer**: commitment+opening, claim reduction, relation, program. **Proof system**: Circle-BaseFold over
   `F_{p256}` (challenges `Fp256` or `Fp256Ext2`); not `Fp61` at all.
 - **Security**: Everyday80: >= 80-bit QROM at `2^40`, BCIKS20 Johnson, `rho = 1/32`, grind 20, 73 queries;
@@ -607,7 +607,7 @@ Local names used throughout (defined once here):
   wire magic `PL02`): this is the passkey's P-256 half.
 - **Overlaps**: 1.22's P-256 descriptor. The MAC challenge derivation (`panzk-passkey/mac/v2`) is
   implemented twice: `dsig-sidecar/src/mac_link.rs` and `panzk-passkey`'s `mac`; the `F_p` copy in
-  `dsig-realcrypto/src/p256_link.rs` was deleted with the linked descriptor (1a51e1381).
+  `dsig-realcrypto/src/p256_link.rs` was deleted with the linked descriptor (b606afdc2).
   It uses `dsig_binfield::clmul::clmul_u64` (`mac_link.rs:9`) [R].
 
 ### 1.26 `dsig-satkat`: Lean/Rust satisfaction KATs
@@ -715,7 +715,7 @@ Edges, each with its seam.
    second-phase public columns from the challenge [R `zk.rs:44-57, 226-280`]. Lean: `piop_sound_phase2`
    (first-phase columns fixed before `c`) [R]. Used by the P-256 MAC link: the binary half
    (VOLE-in-the-head) and the `Fp61` half committed the same 768 bits and checked MACs under challenges
-   derived by TurboSHAKE from a link string. That `Fp61` half (`p256_link.rs`) was retired in 1a51e1381;
+   derived by TurboSHAKE from a link string. That `Fp61` half (`p256_link.rs`) was retired in b606afdc2;
    the passkey's P-256 half is the sidecar's linked proof (1.25). `dsig-piop`'s `phase2_parity` KAT
    still exercises the two-phase path.
 9. **Region IR -> three back ends** (1.15): `compileRegionW` (`Fp61` descriptor), `lowerChecked`
@@ -731,7 +731,7 @@ Edges, each with its seam.
 11. **Hypergraph prover <- `dsig-piop`?** None. `dsig-hypergraph` depends on `dsig-field` and `dsig-whir`
     only (manifest) [R]: its claims go straight to WHIR, not through `Claims`/`Oracle`.
 12. **Pinned P-256 schedules shared across crates.** None remain for `Fp61`: the two staggered schedules
-    `JointP256Opening.lean` pinned were deleted with the linked descriptor (1a51e1381).
+    `JointP256Opening.lean` pinned were deleted with the linked descriptor (b606afdc2).
 13. **Constants that must agree with no shared code**: MAC challenge derivation `panzk-passkey/mac/v2`
     (two copies, 1.25); Poseidon2 round constants (two Rust copies; dark-coord's checked against Lean
     `Dsig.Emit.Guardrail.permute`, `dsig-field`'s presumably too) [R/I]; `BinExt = GF(2^64)[Y]/(Y^5+Y^2+1)`
@@ -818,7 +818,7 @@ ML-DSA-65 and residue circuits are called only by `dsig-realcrypto` tests/exampl
 unified/staggered WHIR code paths (O3, O4) [I].
 
 O9. **Law #1 has one visible hole in my area** (the other, the Rust-assembled Circle-P256 ECDSA
-template, closed in cfdb6dafe: the sidecar loads the Lean-emitted circuit). `veiled_region.rs` says its one-hot-selector lowering "is written in Rust, not
+template, closed in 2329569fb: the sidecar loads the Lean-emitted circuit). `veiled_region.rs` says its one-hot-selector lowering "is written in Rust, not
 emitted by the Lean compiler", via `OpenHypergraph::lower_for_veil` (`open_hypergraph.rs:1035-1063`),
 which is not among the `SCOPED_HOMES` items for that file (`law1_ast_gate.rs:141-170`) [R]. Both fit
 the gate's documented blind spot ("specialized prover arithmetic") [R], so the gate passing is not

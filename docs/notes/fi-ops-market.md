@@ -36,7 +36,7 @@ Finalized `getAccountInfo` at Devnet slot **533532924** returned pool `2gYTLsbLG
 
 | Source | Keccak digest |
 | --- | --- |
-| Live pool and flat hash of the artifact at `0530b2a93` | `3af824279879abaa65e4d5b46a82406a3ea62e36dcf7a7123cb5e0d1b5b78187` |
+| Live pool and flat hash of the artifact at `034ab3aeb` | `3af824279879abaa65e4d5b46a82406a3ea62e36dcf7a7123cb5e0d1b5b78187` |
 | Current host | `bdccff1b0c29feb7aa792cda5f95b826f653efa9a1ec2ffd2566775ae5e4e579` |
 | Current [SBF settlement pin](../../dreggference/crates/dreggference-sdk/src/pool_tab/payword.rs#L6) | `aec13b76f22bd2def69b255296540486b7cba8486d6e2242dd02ed4e7a04a3c6` |
 

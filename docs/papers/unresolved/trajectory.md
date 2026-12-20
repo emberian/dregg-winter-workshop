@@ -10,7 +10,7 @@ This appendix follows the investigation in rough order. **Controls** exercise sp
 
 The bank started with synthetic notes. One process created both wallets and knew their terms. This left a prior question unanswered. How could a buyer and seller discover that they agree without showing a matching service both orders?
 
-`ec87f8132` · `docs/notes/fi-private-exchange.md` · `docs/notes/fi-private-exchange-signed.json`
+`820d2f414` · `docs/notes/fi-private-exchange.md` · `docs/notes/fi-private-exchange-signed.json`
 
 ## 2. Give the market perfect confidentiality
 
@@ -18,7 +18,7 @@ The bank started with synthetic notes. One process created both wallets and knew
 
 A simpler test dispenses with arithmetic. Give the only bidder a fill whenever an eligible seller exists. With no other source of inventory, the buyer learns whether the seller exists. Encrypting that answer for the buyer preserves the test. We turned to changing what the buyer bought.
 
-`40c95b1f8` · `docs/notes/private-market-functionality.md`
+`002444f94` · `docs/notes/private-market-functionality.md`
 
 ## 3. Keep the promise fixed while the supplier changes
 
@@ -26,7 +26,7 @@ A simpler test dispenses with arithmetic. Give the only bidder a fill whenever a
 
 This separates award, sourcing and discharge. A delayed announcement alone leaves the seller’s existence observable at collection if delivery depends on that seller. Even with full backing, an immediate second quote can reveal when the maker’s capacity was replenished. Future admissions belong in the observation history.
 
-`c26b99763` · `docs/notes/private-market-functionality.md`
+`3c334a865` · `docs/notes/private-market-functionality.md`
 
 ## 4. Ask whether waiting actually helps
 
@@ -34,7 +34,7 @@ This separates award, sourcing and discharge. A delayed announcement alone leave
 
 In a second example, two generating plants face demand starting at two units. With ramp constraints and no storage, a fall to zero requires initial outputs of (0,2) or (1,1). A rise to six requires (2,0). Both complete histories have feasible plans. Nobody can issue the first dispatch in time for both. An algorithm needs a strategy using information available at each deadline.
 
-`86731c3b2` · `docs/notes/private-dispatch.py` · `docs/notes/private-dispatch.md`
+`f17d26afa` · `docs/notes/private-dispatch.py` · `docs/notes/private-dispatch.md`
 
 ## 5. Remove the running account
 
@@ -42,7 +42,7 @@ In a second example, two generating plants face demand starting at two units. Wi
 
 One hidden integer still leaves clues. A provider who can also buy a lot may learn exactly how many of its own cheaper lots have sold. Reversing the purchase can recover all principal. A test confined to the provider interface misses the observation.
 
-`26ec70cd5` · `docs/notes/DarkLadder.lean` · `docs/notes/dark-ladder.md`
+`5bd028342` · `docs/notes/DarkLadder.lean` · `docs/notes/dark-ladder.md`
 
 ## 6. Leave ownership undecided
 
@@ -50,7 +50,7 @@ One hidden integer still leaves clues. A provider who can also buy a lot may lea
 
 An exact comparison against advance permutations agreed in 12,964 small cases with two exits. The intervening order could depend on the first payout. This mattered because a match on the first payout alone would miss a changed correlation. The experiment assumes no selective retry.
 
-`26ec70cd5` · `docs/notes/dark-ladder.py`
+`5bd028342` · `docs/notes/dark-ladder.py`
 
 ## 7. Separate admission from ranking
 
@@ -60,7 +60,7 @@ Time still mattered for entry. A separate Lean argument uses intersecting quorum
 
 Reporting frequency mattered too. In a synthetic two-day history with eight persistent trader directions and known participation windows, daily net payouts uniquely identified 8 of 256 possible direction vectors. Half-day payouts identified 176.
 
-`fac07fef2` · `docs/notes/PositionCross.lean` · `docs/notes/EpochInclusion.lean` · `docs/notes/standing-positions.md` · `docs/notes/epoch-privacy.py`
+`2ab56eb1f` · `docs/notes/PositionCross.lean` · `docs/notes/EpochInclusion.lean` · `docs/notes/standing-positions.md` · `docs/notes/epoch-privacy.py`
 
 ## 8. Run the opaque policy twice
 
@@ -68,7 +68,7 @@ Reporting frequency mattered too. In a synthetic two-day history with eight pers
 
 Reusing the seller’s output mask let an outsider recover the exclusive OR of the two encoded replies, nine. Binding the mask to the ranked book addressed that reuse. The seller could still compare both answers if given them. A separate gate required three of four signatures before intake. With one equivocating signer it refused an alternative book and a changed tie seed, while accepting repeat presentation of the original certificate. The signer locks lived in memory.
 
-`fac07fef2` · `docs/notes/epoch-mpc/fork.py` · `docs/notes/epoch-mpc/decision.py`
+`2ab56eb1f` · `docs/notes/epoch-mpc/fork.py` · `docs/notes/epoch-mpc/decision.py`
 
 ## 9. Find what a neighboring market can distinguish
 
@@ -76,7 +76,7 @@ Reusing the seller’s output mask let an outsider recover the exclusive OR of t
 
 Even the complete current cost curve can forget too much. Exchange the limits of a reversible provider and a one-time seller. The two books have the same aggregate costs of 0, 4 and 9 and print four twice. Only the provider can reverse a sale. The final seller gets four Y in one history and retains X in the other. Persistent components need a comparison of successor states.
 
-`10f572e8a` · `docs/notes/OpenMarket.lean` · `docs/notes/epoch-mpc/composition_check.py`
+`27d452fa6` · `docs/notes/OpenMarket.lean` · `docs/notes/epoch-mpc/composition_check.py`
 
 ## 10. Separate scale from evidence of correct execution
 
@@ -84,7 +84,7 @@ Even the complete current cost curve can forget too much. Exchange the limits of
 
 A smaller experiment put two competing routes under a single permit. Three roles jointly proved 64 independent decisions over five owners’ schedules. The harness knew the inputs and the prover assumed honest multiplication. We set aside a two-ticket proof for private distributed proving because its helper reconstructed the combined witness. Its short proof said little about who learned the orders.
 
-`10f572e8a` · `docs/notes/open-markets.md` · `docs/notes/epoch-mpc/open-measurements.json` · `panzk/crates/panzk-voleith/src/collab.rs`
+`27d452fa6` · `docs/notes/open-markets.md` · `docs/notes/epoch-mpc/open-measurements.json` · `panzk/crates/panzk-voleith/src/collab.rs`
 
 ## 11. Change the population, then the withdrawal right
 
@@ -92,7 +92,7 @@ A smaller experiment put two competing routes under a single permit. Three roles
 
 What if everyone waited for one terminal allocation? With oldest-first priority, no early withdrawal and no use of interim proceeds, the venue could aggregate at each call and reconstruct individual fills later. Across 32 mixed-price calls the simulated online traffic fell from 81.703 to 7.815 MB against eager allocation under identical rules. The added sensitivity check in the archive skips publicly vacant slots and reduces that baseline to 64.085 MB. Deferred traffic was 29.891 MB on the rising fixture, which also changed order quantities. These counts exclude admission, preprocessing and settlement.
 
-`132ae651e` · `docs/notes/epoch-mpc/participant_flow.md` · `docs/notes/epoch-mpc/turnover.json` · `docs/notes/market-arithmetic.md`
+`94e379982` · `docs/notes/epoch-mpc/participant_flow.md` · `docs/notes/epoch-mpc/turnover.json` · `docs/notes/market-arithmetic.md`
 
 ## 12. Borrow a question from machine learning
 
@@ -102,7 +102,7 @@ The same Lean criterion applies to markets. Two states may share a label only if
 
 A cleartext experiment ran the same 69-gate graph as probabilistic inference and as route selection. Splitting one shared variable into independent copies changed a posterior probability from 606/960 to one half. In the market interpretation the same edit let both routes spend the permit.
 
-`5f63461e3` · `docs/notes/DecisionInterface.lean` · `scripts/epoch27/decision_menu.json` · `docs/notes/decision-crossover.md` · `docs/notes/epoch-mpc/shared_cut.py`
+`786ec035d` · `docs/notes/DecisionInterface.lean` · `scripts/epoch27/decision_menu.json` · `docs/notes/decision-crossover.md` · `docs/notes/epoch-mpc/shared_cut.py`
 
 ## 13. Put a classifier inside the allocation proof
 
@@ -110,7 +110,7 @@ A cleartext experiment ran the same 69-gate graph as probabilistic inference and
 
 Elsewhere, a route optimizer refined just 37 of 564 dot products exactly. Its Python median rose from 9.90 to 19.95 ms because of repeated optimization. Two inputs with the same final winner also caused different exact reads. Counting avoided arithmetic overlooked both elapsed time and observable addresses.
 
-`5f63461e3` · `dsig-v2/crates/dsig-dark-coord/src/bundle_proof.rs` · `docs/notes/epoch-mpc/refine_plan.py`
+`786ec035d` · `dsig-v2/crates/dsig-dark-coord/src/bundle_proof.rs` · `docs/notes/epoch-mpc/refine_plan.py`
 
 ## 14. Distinguish freedom, chance and secrecy
 
@@ -118,7 +118,7 @@ Elsewhere, a route optimizer refined just 37 of 564 dot products exactly. Its Py
 
 For freedom, two schedulers choose slots without communicating and leave other jobs for later. Fourteen mandatory jobs force the two choices to differ exactly when both private switches are on. With two slots, independent uniform inputs and classical shared randomness alone, success is at most three quarters. A third slot permits every initial pair. For chance, two trading histories preserved a provider’s expected return while the probability of both its lots surviving changed from zero to 1/36. Concealing a choice repairs neither defect.
 
-`1c7a977bf` · `docs/notes/SwitchChoice.lean` · `docs/notes/epoch-mpc/claim_laws.py` · `docs/notes/unassigned-rights.md`
+`7e99d91d2` · `docs/notes/SwitchChoice.lean` · `docs/notes/epoch-mpc/claim_laws.py` · `docs/notes/unassigned-rights.md`
 
 ## 15. Identify what can safely move earlier
 
@@ -126,7 +126,7 @@ For freedom, two schedulers choose slots without communicating and leave other j
 
 Some proceeds can be guaranteed before any draw. Pay a unit for each edge of a random spanning tree of a connected graph, with every tree possible. Delete a holder’s edges. If this leaves k components, every tree must use at least k − 1 of the holder’s edges to reconnect them. Some tree achieves equality. All 2,048 portfolios on an eleven-edge example agreed with explicit minimization. Spending this floor would require encumbering the residual claim.
 
-`b44f012c1` · `c7eb2a3c7` · `docs/notes/ChoiceEffects.lean` · `docs/notes/epoch-mpc/claim_floor.py`
+`8a4a91c61` · `698df4a28` · `docs/notes/ChoiceEffects.lean` · `docs/notes/epoch-mpc/claim_floor.py`
 
 ## 16. Give the caller every preview
 
@@ -134,7 +134,7 @@ Some proceeds can be guaranteed before any draw. Pay a unit for each edge of a r
 
 In this experiment, replaying an edge gives exactly the same answer. Each branch can consume its local permission once. The advantage comes from retaining knowledge across discarded branches. A coupling can remove this advantage for every single target precisely on bipartite graphs. Protecting every set of acceptable outcomes requires a complete bipartite graph after ignoring unused vertices.
 
-`23d4b135b` · `activities/Core.lean` · `docs/notes/BranchRights.lean` · `docs/notes/epoch-mpc/branch_rights.py`
+`6f4acee2c` · `activities/Core.lean` · `docs/notes/BranchRights.lean` · `docs/notes/epoch-mpc/branch_rights.py`
 
 ## 17. Take away the complete snapshot
 
@@ -142,4 +142,4 @@ In this experiment, replaying an edge gives exactly the same answer. Each branch
 
 Return to the seller in entry 8. Copy everything the seller and one operator actually possess. Let them propose both books while an independent participant accepts only the first. Lose the authorized reply, restart, and try to recover it. Which observations can the coalition obtain, including refusals and timing? Can the seller still collect exactly once? The preview theorem assumes the answers are available. The volatile quorum assumes its signers remember. Establishing both the limit on observation and the right to recover in one distributed execution remains open.
 
-`a3ebe70e5` · `docs/notes/CommonPlan.lean` · `docs/notes/common-plan.md` · `docs/notes/personal-departure.md`
+`e63e9f3e1` · `docs/notes/CommonPlan.lean` · `docs/notes/common-plan.md` · `docs/notes/personal-departure.md`

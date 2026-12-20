@@ -103,7 +103,7 @@ construction change with its own tests, not a measurement change.
 
 ## Backend (a) measured on CPU
 
-`validation/results/dark_ram_bench_shared/` (commit `8fdcf2c`, `bench_dark_ram`, `-C target-cpu=native`, a 32-thread EPYC Milan build box through
+`validation/results/dark_ram_bench_shared/` (commit `18586a6`, `bench_dark_ram`, `-C target-cpu=native`, a 32-thread EPYC Milan build box through
 the dispatcher's shared queue: load 11 to 29 on 32 threads, 8 threads used; the timing queue had not started a job
 for hours). Calibrated in the same run: one thread's read bandwidth 33 GB/s, eight threads 51–100 GB/s; the GGM's
 MMO path costs 3.1–4.8 ns per AES block on one thread (`X86AesNi`).
@@ -155,8 +155,8 @@ even that floor, so the conclusion (DPF evaluation, not memory, bounds the scan)
 measured: quiet-core timings (the timing queue did not start a job during this lane), and three custodians on
 three machines over a real link.
 
-Doing the MMO feed-forward in place in `dpf::eval_subtree_into` (commit `7bee185`, no temporary copy or separate
-XOR pass per level) showed no consistent change against `f99024c` in an interleaved before/after run on the same
+Doing the MMO feed-forward in place in `dpf::eval_subtree_into` (commit `f3d1d30`, no temporary copy or separate
+XOR pass per level) showed no consistent change against `4e04e79` in an interleaved before/after run on the same
 box (`validation/results/dark_ram_eval_inplace/`, load 22–31): rows moved both ways by up to 27%. The copies are
 not what bounds the pass at this noise level; a quiet-core run is needed to rank the remaining costs (AES rounds,
 per-node control-bit handling, the dot products).
@@ -234,9 +234,9 @@ at a reduced rounding gap, check the observed failure count against `sum_j |nois
 ### Measured (CPU, through the dispatcher, `-C target-cpu=native`)
 
 Scalar radix-2 Montgomery NTT from `hfhss-benches`, 61/62-bit limbs; `num-bigint` for Paillier. Per party.
-Box A = i9-12900 (Alder Lake, no AVX-512), one timing core, commit `2dda53a`. box B = EPYC Milan (no AVX-512),
-8 timing cores (their SMT siblings were 5–100% busy with other jobs, so the box B rows are noisier), commits `a3303a5` and
-`40ec335` (the `2^13` rows).
+Box A = i9-12900 (Alder Lake, no AVX-512), one timing core, commit `52cd155`. box B = EPYC Milan (no AVX-512),
+8 timing cores (their SMT siblings were 5–100% busy with other jobs, so the box B rows are noisier), commits `1c45636` and
+`f0e57c0` (the `2^13` rows).
 The floor is the exact count times this box's single-operation times (NTT, pointwise product, PRG word, rounding);
 additions, lifts and copies are not in it, which is the measured/floor excess.
 
@@ -374,7 +374,7 @@ rows below are the rerun it proposed, minus quiet cores: the timing queues did n
 shared boxes (load 15 to 25), which the per-seed ranges reflect. The scan's `sub_depth` stayed at 9 (its sweep was
 in a pilot that never started). Every tree row's online rounds equal `Layout::ideal`.
 
-### Measured (commit `bf510b4`, `-C target-cpu=native`, one thread per custodian)
+### Measured (commit `09bf3f2`, `-C target-cpu=native`, one thread per custodian)
 `2^16` and `2^20`: a shared 32-thread EPYC Milan build box, 3 seeds x 20 accesses (tree) or 10 (scan) after
 warm-up (`validation/results/tree_ram_bench/sweep_n16_n20_epyc_milan_shared.jsonl`). `2^24`: a shared Ryzen AI 9
 HX 370 workstation, 2 seeds (`.../sweep_n24_ryzen_ai9_shared.jsonl`). ms per access, median over seeds; bytes per

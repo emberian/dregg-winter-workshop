@@ -1,7 +1,7 @@
 //! A count of what the compiled wiring receiver (`Dsig.Verifier.WiringC.evalAt`) does to evaluate
 //! `W~` once, on a real circuit's wiring, under three readings of its copy records:
 //!
-//! * (a) the receiver as landed (87aa95c13): word and subword copy records summed stretch by
+//! * (a) the receiver as landed (360303fc7): word and subword copy records summed stretch by
 //!   stretch (`WiringC.grp`, `sumRuns`): a stretch is consecutive records of one group of 64
 //!   indices whose two positions each step by one 32- or 64-bit unit with one run length; each of
 //!   its two sides is one product per group of 64 units it meets (`band`) and one by the run's

@@ -181,8 +181,8 @@
     hybrid: {
       title: "Stage 04 · Sub-500 KB Passkey (VOLE + WHIR-R0 + Ring71 Tail)",
       body: "Binary glue + 3x SHA-256 + JSON suffix automaton run in wire-deduplicated VOLE-in-the-head (151.3 KB faest-128s / 199.2 KB qrom-s tau=14), while P-256 ECDSA runs a unified linked sumcheck with ec_collapse/fk_collapse, 61-bit packing, 400-bit Merkle WHIR Round-0, and a Ring71/OuterLab tail (292.6–294.2 KB P-256), bound by three 128-bit masked MACs.",
-      badges: ["dsig-v2 @ 7c0e27b", "444 / 492 KB", "retired"],
-      note: "Retired: the passkey's P-256 half is now dsig-sidecar's linked proof over the Lean-emitted circuit (p256Sidecar_sound); this stage's Fp61 opening, its JointWhirP256 schedule pins and zk_passkey_ring71_tail_rbr_sound were deleted (1a51e1381).",
+      badges: ["dsig-v2 @ 17c840e", "444 / 492 KB", "retired"],
+      note: "Retired: the passkey's P-256 half is now dsig-sidecar's linked proof over the Lean-emitted circuit (p256Sidecar_sound); this stage's Fp61 opening, its JointWhirP256 schedule pins and zk_passkey_ring71_tail_rbr_sound were deleted (b606afdc2).",
     },
     hol: {
       title: "Stage 05 · HOL4 OpenTheory Kernel & CompilerBridge",

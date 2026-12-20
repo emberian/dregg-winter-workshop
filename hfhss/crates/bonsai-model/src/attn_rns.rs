@@ -423,7 +423,7 @@ pub struct AttnCalib {
 }
 
 impl Default for AttnCalib {
-    /// Layer 3 on the 48-token prompt (`attn_rns_calibration`, at 73015d9): `|x0|^2` in `[56.5, 3405.5]`, `|q_h|^2`,
+    /// Layer 3 on the 48-token prompt (`attn_rns_calibration`, at 42c8423): `|x0|^2` in `[56.5, 3405.5]`, `|q_h|^2`,
     /// `|k_g|^2` in `[35.2, 760.1]`, `|gate| <= 9.26`; each widened by a factor of 2 to 4 before the plan's own margins.
     fn default() -> Self {
         Self { x_ss: (16.0, 8192.0), qk_ss: (8.0, 2048.0), gate: 16.0 }

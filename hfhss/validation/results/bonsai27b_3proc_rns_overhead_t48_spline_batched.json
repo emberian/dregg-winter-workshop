@@ -1,7 +1,7 @@
 {
  "benchmark": "bonsai27b_3proc_rns_overhead",
- "what": "Ternary Bonsai 2.5 27B layer 0, Mode A, 48 tokens, three custodian processes x 8 threads: --trunc-bits (bit-dealt trunc_v, spline_v) against the two-plane default with spline_v2's batched checks and one-slot keys (trunc_rns, spline_v2, range_check_rns), same binary, same box. Bytes summed over the three custodians per stage; rounds max custodian per stage. rns_before_batching: the two-plane stage figures of bonsai27b_3proc_rns_overhead_t48.json (35fd9c0).",
- "commit": "db582e7",
+ "what": "Ternary Bonsai 2.5 27B layer 0, Mode A, 48 tokens, three custodian processes x 8 threads: --trunc-bits (bit-dealt trunc_v, spline_v) against the two-plane default with spline_v2's batched checks and one-slot keys (trunc_rns, spline_v2, range_check_rns), same binary, same box. Bytes summed over the three custodians per stage; rounds max custodian per stage. rns_before_batching: the two-plane stage figures of bonsai27b_3proc_rns_overhead_t48.json (cf76aba).",
+ "commit": "4b96b1b",
  "box": "build box, dispatcher timing job, 8 reserved cores, release, -C target-cpu=native",
  "tokens": 48,
  "cos_y_vs_f64_reference": {

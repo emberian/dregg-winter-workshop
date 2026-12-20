@@ -111,7 +111,7 @@ fresh buffers).
 
 ## 2. The binary-field opening, hiding (`UniformPlan`, `HidingRows`)
 
-Who chose: until 6f0022586 the hiding plan inherited the transparent row's first fold; the hiding
+Who chose: until 2d1df9d93 the hiding plan inherited the transparent row's first fold; the hiding
 rows with their own first fold (75 rows, 2^18-2^39, `Dsig.ConcreteSecurity.HidingRows`, try order
 by `Dsig.Cost.hidingRowsFrom`: largest capacity within 1% of fewest bytes) are emitted, approved by
 ember, and being wired by `arxfloor`. Accounting: the same `Row.meets` and `Row.OpeningSound`;
@@ -226,7 +226,7 @@ adversary that hashes, and the per-round form is what `opening_fs_sound` consume
 
 Ember: use the parameterization other people use (the `2^64` query budget was a guess); cut the
 digests; bytes on chain hurt more than prover speed gains; take the data-capacity win; take the
-affine-combiner result; protocol changes are allowed. What that became (b125aac91):
+affine-combiner result; protocol changes are allowed. What that became (d9351cff9):
 
 ### The common profile, from what deployed systems and the public requirement use
 
@@ -273,7 +273,7 @@ every schedule. `chain` takes the fewest expected bytes among rows whose prover 
 `chainProverCap` (4) times the fastest row's, ties to fewer Solana compute units, then to less time
 (ember: bytes first on chain); `offchain` the least bytes plus prover time at 0.3 ms a kilobyte.
 Prover time is the opening's commitment and opening on one core (`Timing.runHead`, refitted after
-`ca708129f`) plus the expected grinding over 10 threads (`grindThreadsBox`: grinding runs on idle
+`0047ac8a0`) plus the expected grinding over 10 threads (`grindThreadsBox`: grinding runs on idle
 cores). Consumers pick by tier and destination: `everydayChainRows` / `everydayHidingChainRows` and
 the off-chain sets (the default tier), `commonChainRows` and the rest (comparison only).
 
@@ -371,7 +371,7 @@ Where the width is fixed (the switch seat's work list, a big-bang):
 
 ### Data capacity: who still takes the transparent row for a hiding table
 
-- `dsig-slab` `select_uniform_plan`: switched (`arxfloor`, 8d18849e8): every slab proof without a
+- `dsig-slab` `select_uniform_plan`: switched (`arxfloor`, 730323c44): every slab proof without a
   pinned plan, which includes the SemVM's tables above its own rows and the recursion's
   `commit_uniform`.
 - SemVM `SMALL_TABLE_ROWS` / `COMPACT_TABLE_ROWS`: already rows of their own (first fold 5-6).
@@ -478,8 +478,8 @@ What would have to move (draft; `profile` corrects it, as for the digest width):
 ### Per-level rates: sound with WHIR's boundary link; priced at 0 to 7%; not built
 
 Closed 2026-12-17 (root): the gain does not pay for a second prover and verifier path and a second
-soundness account. The Lean stays in the tree as the worked argument (commits `425ae49c8`,
-`a4438add0`).
+soundness account. The Lean stays in the tree as the worked argument (commits `48c980533`,
+`cdbb4708a`).
 
 **The argument.** A rate change cannot be checked by reading the new, lower-rate oracle at the old
 query walk's points: its domain would have to contain the fold image, and a word equal to the fold
@@ -531,7 +531,7 @@ segment's queries stay at its own high rate. Only the first segment should grind
 
 Audit of 2026-12-18 (ember: "what other 'round numbers' are 'constraining' us as if they have
 power but really don't"), after the parity link's 1,024 copies turned out to be a round number in
-the theorem rather than its need (now `k <= 17`, 2^24 positions, `23aabf6e3`). Every cap, bound,
+the theorem rather than its need (now `k <= 17`, 2^24 positions, `efba139a0`). Every cap, bound,
 pinned size and magic constant found that refuses a statement, sizes a table or fixes a shape, by
 kind: **(a)** required by a proof (the theorem, and the true bound when the stated one is slack),
 **(b)** a representation width, **(c)** a resource guard, **(d)** a number someone chose. Ranked by

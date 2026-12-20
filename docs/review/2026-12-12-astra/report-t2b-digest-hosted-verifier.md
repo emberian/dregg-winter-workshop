@@ -1,6 +1,6 @@
 # Target 2b review: digest binding, hosted circuits, and the verifier program
 
-Reviewed tree: `16e43650d431d42f679033d6e10435277a82b584` (`main`).
+Reviewed tree: `a774fe466e9b6aef540afa29f6cf7b44677be49f` (`main`).
 
 ## Ranked result
 
@@ -12,7 +12,7 @@ I found no flaw in the general mechanism that embeds a hosted circuit's rows int
 
 ## Scope and method
 
-I read `brief-review.md` first and then read the named files in full: `sem_vm.rs`, `SemVmBookDigest.lean`, `SemVmRegionsEmit.lean`, `SemVmRefine.lean`, `SemVmChaCha.lean`, `SemVmTranscript.lean`, `SemVmQueryPhase.lean`, and `BinPcsVerify.lean`. I followed the hosted-circuit change through commit `9b1cef5c`, read the relevant ChaCha reference definitions and soundness theorem in `ChaChaPolyEmit.lean`, and inspected the verifier-program differential tests in `sem_vm_query_tests.rs`. I did not read another lane's report.
+I read `brief-review.md` first and then read the named files in full: `sem_vm.rs`, `SemVmBookDigest.lean`, `SemVmRegionsEmit.lean`, `SemVmRefine.lean`, `SemVmChaCha.lean`, `SemVmTranscript.lean`, `SemVmQueryPhase.lean`, and `BinPcsVerify.lean`. I followed the hosted-circuit change through commit `9dad3bc6`, read the relevant ChaCha reference definitions and soundness theorem in `ChaChaPolyEmit.lean`, and inspected the verifier-program differential tests in `sem_vm_query_tests.rs`. I did not read another lane's report.
 
 Per the review instructions, I ran no Cargo or Lean build or test. The regression below is code for the owner to run.
 

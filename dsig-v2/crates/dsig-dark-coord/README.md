@@ -130,8 +130,8 @@ The mechanism reveals `(tick*, volume*)` and each owner's own fill by design.
 
 ## Legacy Spartan+WHIR benchmarks (`i9-12900`, 22 worker threads, `--release`, 128-bit QROM at `t = 2^64`)
 
-Measured at `7de9e8b` (2026-11-28). The prover has changed since (`96065a7`, `a41a4b3`,
-`626ca16` refactor `proof.rs`), so these numbers are not current; a re-measurement at the current
+Measured at `ebc1fa9` (2026-11-28). The prover has changed since (`5364fe5`, `63947d5`,
+`1ddaaf2` refactor `proof.rs`), so these numbers are not current; a re-measurement at the current
 commit is queued.
 
 Command: `cargo run --release -p dsig-dark-coord --example bench_dark_coord` (`K = 64` price ticks):

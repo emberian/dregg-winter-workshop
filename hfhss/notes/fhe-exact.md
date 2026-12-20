@@ -85,7 +85,7 @@ LoRA pass. It feeds the existing pass only through a layout change, which is not
 ### Measured
 
 RX 6750 XT, AMDVLK, `n = 512`, operands, weights and keys on the device. Each figure is one submission,
-minimum of 3, with the GPU idle for 15 s before each run. The binary is at `f472f5c`; results are in
+minimum of 3, with the GPU idle for 15 s before each run. The binary is at `f3d38a8`; results are in
 `validation/results/fhe_exact_pt_matmul.json`.
 
 Gate first: at `n = 16` and `n = 128` (both relinearization modes) and `n = 512` (tensor stages and the
@@ -273,7 +273,7 @@ not yet argued out with a second reviewer; see that note for its scope and what 
 - The CPU coefficient GEMM uses two 27-bit limbs through a generic `i32 x i8` GEMM. A byte-sliced CPU kernel
   using VNNI would be the CPU analogue of the device kernel and is not built.
 - Wall 2 implementation: see `fhe-exact-bootstrap.md` for the stages built and not built.
-- The refresh and device bounds, NaN handling, fold scheduling, and CRT regression tests were corrected in `0285a2a`.
+- The refresh and device bounds, NaN handling, fold scheduling, and CRT regression tests were corrected in `4322223`.
 - The device `matmul_plain` now certifies its bound, but `DevRVec` does not carry one, so a chain of device
   operations still relies on the caller to thread the bound through.
 - The refresh mutation tests assert only that the output differs from the right one. None of them shows

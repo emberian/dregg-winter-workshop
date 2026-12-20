@@ -552,7 +552,7 @@ fn spine_outerlab_multi_coprocessor_simd_lookup_channel_compresses_opening() {
     // openings (2026-12-11): at 2^18 bits (128 lanes) OuterLab71 51,624 B against BinPcs Qrom128
     // 65,344 B (1.27x); at 2^20 (512 lanes) 62,838 B against 140,558 B (2.24x); at 2^21 OuterLab71 is
     // 67,273 B, over the 64 KiB bound below.
-    // Since the affine fold (2026-12-11, 51e5dbbd) BinPcs Qrom128 at 2^20 is 100,574 B (1.60x), so
+    // Since the affine fold (2026-12-11, 144f3c50) BinPcs Qrom128 at 2^20 is 100,574 B (1.60x), so
     // the assertion below is that OuterLab71 is the smaller one, not a fixed ratio.
     let lane_vars = 9usize;
     let n_lanes = 1usize << lane_vars;

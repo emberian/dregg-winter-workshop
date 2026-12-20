@@ -7,7 +7,7 @@ of that execution budget (91.5%). This is the work left on every row
 after [sharing the wiring](p3-joint.md).
 
 These are standalone calls to [P3NativePCS](../../dreggference/lean/Dreggference/Evm/P3NativePCS.lean)
-on four public browser exports, with Lean kernels through `6d99b6c29`.
+on four public browser exports, with Lean kernels through `42669184c`.
 The host derives the opening point from the public transcript. A real
 payment also checks the AIR, binds that reading to the payment and
 executes vault policy. A payment supplies a different transaction envelope

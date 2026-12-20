@@ -11,7 +11,7 @@
 //! (`2^8` rows over `2^8` words per lane), on one [`SlabProver`] with the checked-lanes target,
 //! best of `WORD_AND_TERMS_REPS` (default 3).
 //!
-//! Measured 2026-12-17 on persvati (working tree over 57b4860ad), one thread, bench mode on CPU 1
+//! Measured 2026-12-17 on persvati (working tree over 82eec6da8), one thread, bench mode on CPU 1
 //! at 4.0 GHz, `t1` / `t8w` / `t8op` / `t8wop`. Flat (131,072 terms, then 1,048,576): the
 //! coprocessor's prover 17.4 / 29.2 / 31.6 / 32.6 ms, its verifier 13.7 / 47.5 / 49.6 / 49.4 ms.
 //! SIMD (512 template terms, then 4,096): prover 53.5 / 57.2 / 58.6 / 57.7 ms, verifier 1.40 /

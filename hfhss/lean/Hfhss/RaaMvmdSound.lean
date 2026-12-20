@@ -5,7 +5,7 @@ import Dsig.Tactics.StdAxioms
 /-!
 # Maverick RAA-Code Transparent `vMVMD` & Recursive Batch Soundness
 
-**Rust status.** `crates/dark-pouw/src/request_ceremony.rs` (deleted in `7d9510b7`, restored on 2026-12-08)
+**Rust status.** `crates/dark-pouw/src/request_ceremony.rs` (deleted in `87fa6c24`, restored on 2026-12-08)
 carries the verifier: `RaaPhoneVerifier::verify_recursive_batch` gates `RequestCeremony::verify_raa_and_decrypt`,
 which only then builds the sealed `RaaVerifiedVerdict` that `StreamSession::decrypt_with_raa_verdict`
 requires. No serving binary calls it yet. This file specifies the protocol; `RaaProfile` below is not

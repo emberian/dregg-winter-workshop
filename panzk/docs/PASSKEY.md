@@ -43,7 +43,7 @@ one-time-padded MACs:
    Circle-FFT) with a multiplicative sign-encoded (`sigma(x) = 1 - 2x`) 3-rep `GF(2^128)` `MacLink`
    with zero Phase-2 commitment, and opens with one-round interleaved hiding Circle-BaseFold. The
    linked proof of one signature is 83,319 B at `Everyday80` and 160,217 B at `Standard128`
-   (d5928e92f). The earlier `F_p` constructions (the `Fp61` linked descriptor `p256_ecdsa_a_linked`
+   (17b6a1a33). The earlier `F_p` constructions (the `Fp61` linked descriptor `p256_ecdsa_a_linked`
    with its WHIR and `Ring71`-tail openings, and the hand-written circle circuit) are deleted.
 2. **Binary half (Unified `GF(2^64)` Binary Spine, `ZkSpinePasskeyProof`, magic `ZKP2`):** commits
    the wire-deduplicated Pancake glue, the SHA-256 compressions, and the `clientDataJSON` DFA on
@@ -71,16 +71,16 @@ Sizes are exact canonical wire lengths (`to_bytes().len()`).
 | Build / Backend | Profile | Binary Half (B) | P-256 Half (B) | Total Proof (B) | Warm Prove | Verify | Peak RSS (MiB) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | Legacy `Fp61` split WHIR | `qrom-s` (`QROM-128`) | 323,409 | 954,811–957,307 | 1,278,268–1,280,764 | 9.99 s | 656–713 ms | 932 |
-| Legacy `Fp61` staggered WHIR (`ea8ccb3`) | `qrom-s` (`QROM-128`) | 323,409 | 787,100–787,420 | 1,110,557–1,110,877 | 10.58–11.12 s | 492–503 ms | 1,670 |
-| Legacy `Fp61` WHIR+`Ring71` (`7c0e27b`) | `qrom-s` (`tau=14`, heuristic tail) | 199,235 | 292,636–293,145 | 491,919–492,428 | 7.41–7.59 s | 1,718–1,976 ms | 3,376 |
+| Legacy `Fp61` staggered WHIR (`cf2b6f1`) | `qrom-s` (`QROM-128`) | 323,409 | 787,100–787,420 | 1,110,557–1,110,877 | 10.58–11.12 s | 492–503 ms | 1,670 |
+| Legacy `Fp61` WHIR+`Ring71` (`17c840e`) | `qrom-s` (`tau=14`, heuristic tail) | 199,235 | 292,636–293,145 | 491,919–492,428 | 7.41–7.59 s | 1,718–1,976 ms | 3,376 |
 | Unified Binary Spine + hand-written circle P-256 | `Everyday80` (opt-in) | 114,846 | 81,677 | 196,580 (`192.0 KiB`) | 513.6 ms | 129.5 ms | 264 |
 | Unified Binary Spine + hand-written circle P-256 | `Standard128` (`QROM-128`) | 175,622–177,022 | 157,153–158,753 | 334,232–335,382 (`326.4–327.5 KiB`) | 599.0 ms | 191.7–197.7 ms | 307 |
 | **Binary Spine + sidecar linked P-256 (Lean-emitted circuit)** | **`Everyday80` (opt-in)** | **89,292** | **83,383** | **172,732** (`168.7 KiB`) | — | — | — |
 | **Binary Spine + sidecar linked P-256 (Lean-emitted circuit)** | **`Standard128` (`QROM-128`)** | **109,116** | **160,667** | **269,840** (`263.5 KiB`) | — | — | — |
 
 The two bold rows are the current construction: the P-256 half is the Lean-emitted circuit in the
-sidecar's linked mode (cfdb6dafe, d5928e92f). Sizes only, from `panzk-passkey`'s `proof_budget` test on
-persvati after d5928e92f (`persvati:/home/ember/mdpool/sidecar-lane/logs/run-t3-proof_budget.log`;
+sidecar's linked mode (2329569fb, 17b6a1a33). Sizes only, from `panzk-passkey`'s `proof_budget` test on
+persvati after 17b6a1a33 (`persvati:/home/ember/mdpool/sidecar-lane/logs/run-t3-proof_budget.log`;
 `valid` vector, `clientDataJSON` 132 B; each total is the two halves, 48 B of MACs and 9 B of framing). At `Standard128` the
 `valid_uv_required` vector is 268,766 B and `valid_chrome_member` (`clientDataJSON` 241 B) is
 296,728 B. The rows above them are the hand-written circle circuit. The two hand-written unified rows' sizes were measured on 2026-12-12 (four seeds at `Standard128`, one at
@@ -103,7 +103,7 @@ Fresh-process `ZkPasskeySystem::new` setup (circuit construction and wire dedupl
 embedded `Fp61` descriptor cache loading) runs in `324–393 ms`.
 
 Standalone `dsig-sidecar` P-256 ECDSA (one signature, without `MacLink`), measured on persvati at load
-43-64 (d5928e92f; bytes exact, times indicative): `Everyday80` `70,890 B`, prove `22-23 ms`, verify
+43-64 (17b6a1a33; bytes exact, times indicative): `Everyday80` `70,890 B`, prove `22-23 ms`, verify
 `15 ms`; `Standard128` (`QROM-128`) `133,390 B`, prove `52 ms`, verify `31 ms`. Linked: `83,319 B` /
 `160,217 B`, prove `36-37 ms` / `216-219 ms`, verify `17 ms` / `35-37 ms`.
 

@@ -54,9 +54,9 @@ one batch each, so a wrong product aborts before the conv or any spline reads it
 - A corrupt custodian can abort. Whether it aborts depends on its own deviation and the coin, not on the inputs.
 - The client (input owner, model owner) sees what the enclosing protocol opens to it.
 
-### A leak found and fixed in this lane (45523c2)
+### A leak found and fixed in this lane (063513d)
 
-The first version of the check (53b41ec) handed custodian 0's value and MAC shares of `W^T r` to custodian 1 in
+The first version of the check (e525f8d) handed custodian 0's value and MAC shares of `W^T r` to custodian 1 in
 clear (`to_pair`). Custodian 0's MAC share is `m_0 = Delta_2 v_0 + Delta_1 (v_0 + W_1^T r)` with `v_0 = W_0^T r`,
 and custodian 1 holds `Delta_2`, `W_1` and `r`, so every entry gives `Delta_1 = (m_0 - Delta_2 v_0) /
 (v_0 + W_1^T r)`: custodian 1's missing key part, hence the whole MAC key. The suite's `rss_curious` row runs this
@@ -101,7 +101,7 @@ MAC). Suite, each row against the real checker and against the weakened one:
 | `rss_check_wr` | 2: shifts its share of `W^T r` inside the check | rejects by check | (none: no check, no deviation) |
 | `rss_curious` | 1, honest but curious | key candidate misses `Delta_1` | `rss_mask` off: candidate equals `Delta_1` |
 
-On the real Bonsai layer 0 (mode s, 2 tokens, i9_12900, aed7923): `--deviate rss_local:1` aborts at the
+On the real Bonsai layer 0 (mode s, 2 tokens, i9_12900, a8a9cab): `--deviate rss_local:1` aborts at the
 `linear_gdn_in` batch's flush (MAC-stream comparison), and with `:freivalds` completes (the `2^8` shift at `2^37`
 does not move the output measurably: cos 0.999999); `--deviate rss_vec_copy:1` (wrong copy of the secret
 `ln_in` share) aborts at the first opening that uses it (`rmsnorm_in`), and with `:mac` completes.
@@ -111,7 +111,7 @@ the lazily reduced kernel exact at `p61 - 1` and against one `fp61_mul` per term
 
 ## Measured
 
-`validation/results/rss_weights_3proc_i9_12900.json`, i9_12900 (i9-12900, 24 threads), 9a4673f, three custodian processes
+`validation/results/rss_weights_3proc_i9_12900.json`, i9_12900 (i9-12900, 24 threads), 6ab9421, three custodian processes
 x 8 threads, `-C target-cpu=native`. **The box was at load 120-142 throughout** (other tenants' aux jobs), so
 the milliseconds below are upper bounds under contention, not a quiet-box measurement. Bytes and rounds do not
 depend on load.
@@ -135,7 +135,7 @@ hand-offs, one inner product of length `sum k` and one zero test per batch; at T
 All six suite rows pass on i9_12900 (`suite` in the JSON).
 
 **Full layer 0, real Bonsai weights, 2 tokens** (`validation/results/bonsai27b_layer0_mode_{a,s}_t2_i9_12900.json`,
-aed7923, 4 threads per custodian, i9_12900 at load 21-40, one run each, back to back):
+a8a9cab, 4 threads per custodian, i9_12900 at load 21-40, one run each, back to back):
 
 | | mode a (public weights) | mode s (secret weights) |
 |---|---|---|

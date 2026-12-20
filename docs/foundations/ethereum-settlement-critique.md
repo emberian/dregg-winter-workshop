@@ -130,7 +130,7 @@ Please identify the strongest complete design and the most tempting dead end. Gi
 
 ## Scope and reproducibility
 
-The report was prepared against workshop code around d5abdb9e with concurrent lanes continuing to work. Key settlement revisions are bf98b2e3, 4222bb42, f60687ff, 47fa4e7f, fb0244fc and 2168b0ba. Core reproduction entry points are docs/notes/joined-row.md, docs/notes/row-accumulation.md, dreggference/web/scripts/evm-check.mjs --settle, row_accumulate.py and row_cut_cost.py. The new experiment scripts are supplied alongside this report. The packet includes the Solana companion with complete fees, locked capital and persistent-state costs.
+The report was prepared against workshop code around 4cc887b8 with concurrent lanes continuing to work. Key settlement revisions are 5d7e8a60, 584c9d87, b3bd34b9, 3a7a6d30, 3a4dfc21 and 55a75b15. Core reproduction entry points are docs/notes/joined-row.md, docs/notes/row-accumulation.md, dreggference/web/scripts/evm-check.mjs --settle, row_accumulate.py and row_cut_cost.py. The new experiment scripts are supplied alongside this report. The packet includes the Solana companion with complete fees, locked capital and persistent-state costs.
 
 Measurements, synthetic controls, arithmetic censuses and proposals are labeled where used. The annexes give paper scopes and reproduction details. A general lower bound ruling out an economical private payment has not been established.
 

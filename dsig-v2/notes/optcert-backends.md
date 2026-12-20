@@ -5,7 +5,7 @@
 Code: `crates/dsig-dark-coord/src/optcert/assignment.rs` (the LP, generator, exact
 shortest-augmenting-path solver, negative tests), `optcert/sinkhorn.rs` (log-domain ε-scaled
 Sinkhorn in `f64` and fixed point, `certify`), measurement
-`crates/dsig-dark-coord/examples/optcert_assignment.rs`. Commits cce36c7, 7a2b6a9, 0e3831c.
+`crates/dsig-dark-coord/examples/optcert_assignment.rs`. Commits 6f811f3, 56cd442, 492feae.
 
 **What is certified.** `certify(&Assignment, &Params) -> Result<Certified, CertifyError>` returns
 an `LpCertificate` on `Assignment::to_lp()` (x = a permutation matrix, y = −(u, v)) only after
@@ -52,11 +52,11 @@ the logs; certificate extraction adds one more tropical mat-vec (`n²` compariso
 `column_min`). The polish is data-dependent (Dijkstra searches) and is not costed for MPC here.
 
 **Measurement.** Counts (iterations, augmentations, dual steps, scans, bits) are deterministic
-and come from the code at 0162b85. Wall times come from an exclusive timing run on a quiet box
-(four reserved cores) at 0e3831c: the f64 kernel there differs from 0162b85 only by one
+and come from the code at 6552841. Wall times come from an exclusive timing run on a quiet box
+(four reserved cores) at 492feae: the f64 kernel there differs from 6552841 only by one
 redundant subtraction per entry, but the fixed kernel there was the earlier one (i64
 potentials, `P = 20`, `Inv` from the unrounded λ), so the fixed-point times are for that kernel; the
-timing run at 0162b85 is queued. All counts at 0e3831c were identical on two machines. Release,
+timing run at 6552841 is queued. All counts at 492feae were identical on two machines. Release,
 `-C target-cpu=native`, scalar code (no SIMD written). Instances
 `Assignment::generate(n, family, seed)`, seeds 0–4. Schedule `β_k = min(β₀·g^k, κ·ln n)`,
 `β₀ = 1/max|c|`. 1640 JSON rows per run.
@@ -78,7 +78,7 @@ median wall time.
 Iterations to an exact dual **without polish** (first k with `Σ round(f) + Σ column_min = OPT`;
 — = not within the 4096 cap), per seed 0–4, and median wall time per iteration:
 
-| n | family | g / κ | f64 iters | fixed iters | f64 µs/iter | fixed µs/iter (0e3831c kernel) |
+| n | family | g / κ | f64 iters | fixed iters | f64 µs/iter | fixed µs/iter (492feae kernel) |
 |---|---|---|---|---|---|---|
 | 64 | C=100 | 1.02 / 4 | 325 344 372 250 — | 325 326 369 250 346 | 39 | 22 |
 | 64 | C=100 | 1.05 / 4 | 143 149 147 106 173 | 143 149 147 104 170 | 45 | 23 |
@@ -196,7 +196,7 @@ measurements; no accelerator run was made. The fixed-point form maps to integer 
 4096-entry table in shared memory, the same unit count as the f32 form without the SFU.
 
 **Open:**
-- The quiet-box timing run of the 0162b85 fixed kernel.
+- The quiet-box timing run of the 6552841 fixed kernel.
 - Polish in MPC: the Dijkstra searches are data-dependent; an oblivious polish (auction rounds
   at ε < 1/n from the Sinkhorn duals) is the natural candidate and is not built.
 - Vectorized CPU kernels (the measured per-iteration times are scalar).
@@ -240,7 +240,7 @@ Kirchhoff row per chord, integer data. 50 buses: 90 variables, 79 rows, 339–42
 and raises every load by 10%; the step optimum is 1.46–2.41× the base optimum at 50 buses and 1.21–1.29× at 300. 50-bus seed 6's
 stepped case is infeasible, certified by the elastic relaxation at 54.64 MW, and is excluded below.
 
-Measured on a shared build box at load ~30 (`examples/optcert_dcopf*`, 15afcba–6e31334). Pivot and iteration
+Measured on a shared build box at load ~30 (`examples/optcert_dcopf*`, 7ac8206–db7891b). Pivot and iteration
 counts do not depend on load; times are upper bounds. The `--timing` run on a quiet timing core
 is queued.
 
@@ -251,7 +251,7 @@ is queued.
 | 50 | 7 | 87–93 | 5–12 | 0.9 / 0.2–0.3 | 16–22 | 150–177 | 16 |
 | 300 | 3 | 510–532 | 12–19 | 222–290 / 42–47 | 1100–1360 | 971–991 | 64–128 |
 
-After fa7c327 (sparse Dixon residual and integer verification) the exact step on the same box
+After 5640099 (sparse Dixon residual and integer verification) the exact step on the same box
 is 10–14 ms at 50 buses (seeds 0–1) and 665–788 ms at 300 (seeds 0–1), 1.5–1.7× less.
 
 The warm counts agree with the HiGHS probe's 4–15 and 8–15 on the earlier instances. Warm start
@@ -262,7 +262,7 @@ the previous basis's factorization instead of a fresh lift, or certifying with a
 
 **PDHG**, iterations to a certificate passing the exact check at a 0.5% relative gap. The solver
 runs on the LP with line limits tightened by the margin and is certified against the true LP.
-Cap 5000 (50 buses) and 3000 (300 buses). Run at 6e31334 (primal weight started at PDLP's
+Cap 5000 (50 buses) and 3000 (300 buses). Run at db7891b (primal weight started at PDLP's
 `‖c̃‖/‖b̃‖`). Cells: certified/seeds, then median iterations and range. "fixed weight" is PDLP's
 adaptive steps and restarts with the primal-weight update switched off.
 
@@ -287,10 +287,10 @@ What the failures are, from the run's own diagnostics (`NoCertificateWithin` car
   tightened optimum by about the margin, so the certified primal is about 0.5% over the optimum
   before any solver error, and the 0.5% budget is spent.
 * Extraction needed feasibility polishing. Before the room-weighted least-norm correction of the
-  equality residual (1b1bc43), every 50-bus seed-0 extraction was refused `OutOfBox`: the exact
+  equality residual (fe4bcbd), every 50-bus seed-0 extraction was refused `OutOfBox`: the exact
   repair put the whole residual on line flows sitting at the tightened limit. A polishing pass
   is kept only if it adds no inequality violation, and the unpolished point is tried second
-  (ad9f782, 1355ead).
+  (5573757, ebdd1ec).
 * The constant-step variants (vanilla, and fixed point with its guaranteed `√(‖Ã‖₁‖Ã‖∞)` step and
   doubling restarts) mostly finish 3000 iterations at 300 buses with no iterate inside the float
   gap screen. Their step is 2–4× below the adaptive one. Open: a public step schedule for the
@@ -369,7 +369,7 @@ computed in `i128`, exact for every game `Polymatrix::new` accepts (n, m ≤ 2^1
 check is Lean's `Int` check there too.
 
 **Negative tests** (27 tests, `cargo test -p dsig-dark-coord --lib optcert::cce`, all pass on a shared build
-box at cf733c5; verdicts compare against `ref_is_cce` / `ref_is_ce`, which evaluate the joint utility
+box at 052b21f; verdicts compare against `ref_is_cce` / `ref_is_ce`, which evaluate the joint utility
 in `BigInt` by their own loops). Each one rejects a specific mutation:
 - `check_cce_rejects_mu_with_one_profile_dropped`
 - `check_cce_rejects_one_unit_moved_onto_a_profile_where_a_deviation_pays`
@@ -395,7 +395,7 @@ action, the echo of that action. It carries nothing else of the draw. Public: n,
 equilibrium kind and the fact that μ passed. s_i is correlated with s_{−i} under μ; that leak is
 inherent to any correlated recommendation.
 
-**Measurement** (`optcert_cce -- 4 64 512` at 6f4c579, seeds 0–3, on a shared build box under load
+**Measurement** (`optcert_cce -- 4 64 512` at 5cf9019, seeds 0–3, on a shared build box under load
 13–21, so times are indicative only; the run on a quiet timing box is queued). Since then Hedge
 samples from integer weights (exact for its quantized strategy, so the pools differ slightly) and
 a positive margin on a row that is zero over the pool is refused instead of dropped (no measured

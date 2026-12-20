@@ -75,8 +75,8 @@ the position rounds run on 2048-entry tables.
 All on bb2 (Hetzner CCX53, AMD EPYC Milan VM: `PCLMULQDQ`, no `VPCLMULQDQ`, no `GFNI`), release,
 `-C target-cpu=native` (ours also `-C force-frame-pointers=yes`), 8 threads one per physical core
 (CPUs 0,2,..,14), 1 thread on CPU 0, load below 3 from other lanes, min of 3 runs unless marked
-(1). "Before" is HEAD `378ad040`; "after" is that plus this lane's commits, with the `BinPcs` of
-`378ad040` on both sides so the rows isolate the GKR [measured]. Permutations per second:
+(1). "Before" is HEAD `6696e4c9`; "after" is that plus this lane's commits, with the `BinPcs` of
+`6696e4c9` on both sides so the rows isolate the GKR [measured]. Permutations per second:
 
 **GKR alone, 24 rounds, no commitment** (ours `gkr_bench keccak24`; leanVM `hash_batch`
 `KECCAK_DEPTH=24`, its "layers and openings", mean of 3; Hashcaster 2 `main_protocol`, median of 3)
@@ -105,7 +105,7 @@ opening, min of the 3 passes)
 | ours before, `Classical128` | 5,572 | 6,973 | 1,254 (1) | 1,237 (1) |
 | ours after, `Classical128` | 14,311 | 40,209 | 7,579 | 7,826 (1) |
 | ours after, `Qrom128` | 15,080 | 42,095 | 8,214 | 8,165 (1) |
-| ours HEAD `1c31a285` (lane O's `BinPcs`), `Classical128` | 14,555 | 51,848 | | |
+| ours HEAD `6c2cd5ec` (lane O's `BinPcs`), `Classical128` | 14,555 | 51,848 | | |
 | leanVM depth 24 | 53,900 | 253,500 | 22,800 | 35,600 |
 
 Committed bits a permutation [exact]: ours 4,096 (`Input` and `Output` in 2,048-bit slots,
@@ -120,7 +120,7 @@ XMSS program, 8,492 bits a permutation.
 | before, `Classical128` | 18,599 ms | 105,419 ms (1) | 694,572 |
 | after, `Classical128` | 3,640 ms | 17,434 ms (1) | 722,912 |
 | after, `Qrom128` | 3,601 ms | 16,779 ms (1) | 939,394 |
-| HEAD `1c31a285`, `Classical128` / `Qrom128` | 3,224 / 2,983 ms | | 705,680 / 912,740 |
+| HEAD `6c2cd5ec`, `Classical128` / `Qrom128` | 3,224 / 2,983 ms | | 705,680 / 912,740 |
 | ZoltraaK leaf, 1,300 signatures, 130,000 Keccak-f | 862 ms (+82 ms witness) | 6,107 ms (1) | 263,361 |
 
 **`sem_vm_bus_profile merkle`**, `Classical128`, the sponge coprocessor and the whole prove
