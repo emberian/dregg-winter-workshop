@@ -17,20 +17,22 @@ in the environment `planOf` gives it (`hconds`: the recorded space, the run's sy
 words `linkValsC` of the instance before), and the last instance's register 0 and units are the
 record's. On another input of the shape `hconds` is what the instances' circuits check:
 `pathCircuit_sound` of each instance's spec below, its atoms the input bytes, the sysvar words and
-its link words, which the plan's wiring makes the previous instance's values. The rest of the
+its link words, which are public words of earlier instances (`planLinks`; `bpfExecute_of_planLanes`
+is the statement with the instances' proofs and the comparison of those words). The rest of the
 theorem's hypotheses are the bank's, the program's and the instruction's, as in
 `bpfExecute_of_mappedChain`; `executeTxn_of_chain` carries it to `Svm.executeTxn`.
 
-Per instance: entry pc, instructions, conditions, conditions after `pruneConds`, link words read,
-outputs, and its circuit (`pathCircuit?`): words, AND rows, multiplication rows. Totals: 167
+Per instance: entry pc, instructions, conditions, conditions after `pruneConds`, words read from
+earlier instances, outputs (what later instances and the run's result take, `planSpecs`), and its
+circuit (`pathCircuit?`): words, AND rows, multiplication rows. Totals: 101
 AND rows, 1 multiplication rows.
 
 | instance | entry | insns | conds | pruned | links in | outputs | words | AND rows | mul rows |
 |---|---|---|---|---|---|---|---|---|---|
-| 0 | 5491 | 118 | 13 | 13 | 0 | 1 | 21 | 19 | 0 |
-| 1 | 7235 | 37 | 5 | 5 | 0 | 2 | 10 | 13 | 0 |
-| 2 | 7235 | 30 | 2 | 2 | 1 | 3 | 16 | 9 | 0 |
-| 3 | 3247 | 323 | 25 | 22 | 2 | 65 | 125 | 126 | 1 |
+| 0 | 5491 | 118 | 13 | 13 | 0 | 0 | 20 | 18 | 0 |
+| 1 | 7235 | 37 | 5 | 5 | 0 | 1 | 9 | 12 | 0 |
+| 2 | 7235 | 30 | 2 | 2 | 1 | 1 | 14 | 7 | 0 |
+| 3 | 3247 | 323 | 25 | 22 | 2 | 4 | 59 | 64 | 1 |
 -/
 
 namespace SolanaLift.Path.Runs.Tx14Run0

@@ -2,7 +2,7 @@ import SolanaLift.Path.RunDump
 import SolanaLift.Path.RunLift
 import SolanaLift.Path.Plan
 import SolanaLift.Path.Shape
-import PanZk.Zkvm.LaneBytes
+import SolanaLift.Path.LaneFiles
 
 /-!
 `solana-lift-mixed <dir>...` reads the run records `svm-test dump-tx` wrote
@@ -24,10 +24,8 @@ oracle run took, checked against the record (steps, register 0, units left); the
 that all take one path of one shape, the conditions, the atoms, `exitSpec`'s circuit
 (`pathCircuit?`), its eliminated lane and its lane form (`laneForm`), with their sizes. These
 are the computations `run_lane` takes as hypotheses (`slots`, `hok`, `ran`, `hc`, `hL`).
-With `--out DIR` it writes, as `DIR/tx<k>_run<i>`: the lane form (`.slbc`, `.keep`, `.forms`,
-`PanZk.Zkvm.LaneBytes.lanesBytes`), `withOne` of the circuit and its definitions from the atom
-words (`_plain.slbc`, `.slrn`, `laneBytes`), and `.lanes`: little-endian `u64`s, the atom
-count, the run count, then each run's atom values.
+With `--out DIR` it writes the lane files of the path (`SolanaLift.Path.writeLane`) as
+`DIR/tx<k>_run<i>`.
 `solana-lift-mixed lift-diff <run.bin>` steps the executor and trjitt's machine side by side
 and prints where they first differ.
 -/
@@ -151,9 +149,6 @@ structure Lifted where
   P : PathSpec
   env : Env
 
-def u64Bytes (ws : List UInt64) : ByteArray :=
-  ws.foldl (fun b v => Dsig.Compiler.SlabCircuit.pushU64LE b v.toBitVec) ByteArray.empty
-
 /-- Lift run `d`: evaluate what `run_lane` takes as computations (`slots`, `hok`, `ran`) on it,
 and that its record is the run the path describes (steps, register 0, units left). -/
 def liftOne (d : RunDump.Run) : ExceptT String IO Lifted := do
@@ -250,7 +245,6 @@ def liftMain (files : List String) (outDir : Option String) : IO UInt32 := do
     match ← (liftOne d).run with
     | .error e => IO.println s!"{f}: {e}"; return 1
     | .ok L =>
-      let P := L.P
       IO.println s!"{f}: sBPF v{d.version}, {d.input.size} input regions, {L.known.length} known bytes, {L.final.steps} instructions, {L.conds.length} conditions, units {L.final.used}, register 0 = {eStr (L.final.regs[0]!)} ({d.r0})"
       IO.println s!"  template facts of executeTxn_of_failLane hold on the record: regions = Shape.mapped of the layout ({L.sh.regions.size} regions, {L.space.size} bytes), reserved ranges consecutive from 0, entry registers r2 = {L.sh.regs[2]!}"
       lifted := lifted.push L
@@ -276,35 +270,12 @@ def liftMain (files : List String) (outDir : Option String) : IO UInt32 := do
     unless Supported P.atoms e do IO.println s!"  output not lowered: {eStr e}"
   IO.println s!"Ok {P.Ok}"
   let some c := pathCircuit? P | IO.println "the lowering built no circuit"; return 1
-  IO.println s!"circuit: {c.numWords} words, {c.pubIoWords.length} public, {c.andRows.length} AND rows, {c.mulRows.length} multiplication rows"
-  let A := P.atoms.length
-  let plain := withOne c
-  let some (elim, _) := laneElim c | IO.println "linear witness elimination refused the lane"; return 1
-  IO.println s!"eliminated lane: {elim.numWords} words, {elim.pubIoWords.length} public, {elim.andRows.length} AND rows"
-  let some (c3, forms, kept) := laneForm c | IO.println "the lane form was refused"; return 1
-  let nw := forms.countP fun | .word _ => true | _ => false
-  let nc := forms.countP fun | .const _ => true | _ => false
-  IO.println s!"lane form: {c3.base.numWords} words, {c3.base.andRows.length} AND rows, {c3.base.mulRows.length} multiplication rows; {forms.length} port positions: {nw} words, {nc} constants, {forms.length - nw - nc} free values"
-  unless c3.base.mulRows.all (fun r => [r.lhs, r.rhs, r.lo, r.hi].all fun l =>
-      (Dsig.Compiler.SlabCall.bareWord? l).isSome) do
-    IO.println "a multiplication row of the lane form is not on four words"; return 1
-  unless laneOk plain A do IO.println "laneOk fails on the plain lane"; return 1
   let vals := lifted.toList.map fun M => P.atoms.map fun e => e.eval M.env
   IO.println s!"register 0 output: {(P.outputs []).getD 0 0#64} (constant outputs have no public word)"
-  if let some dir := outDir then
-    IO.FS.createDirAll dir
-    let (slbc, keep, fbytes) := PanZk.Zkvm.LaneBytes.lanesBytes c3 forms kept
-    let stem := s!"{dir}/tx{L.d.tx}_run{L.d.index}"
-    IO.FS.writeBinFile s!"{stem}.slbc" slbc
-    IO.FS.writeBinFile s!"{stem}.keep" keep
-    IO.FS.writeBinFile s!"{stem}.forms" fbytes
-    let (plainSlbc, slrn) := laneBytes plain A
-    IO.FS.writeBinFile s!"{stem}_plain.slbc" plainSlbc
-    IO.FS.writeBinFile s!"{stem}.slrn" slrn
-    IO.FS.writeBinFile s!"{stem}.lanes"
-      (u64Bytes ([A, lifted.size].map Nat.toUInt64 ++ vals.flatten))
-    IO.println s!"wrote {stem}.slbc, .keep, .forms (the lane form), _plain.slbc, .slrn (withOne of the circuit and its definitions) and .lanes"
-  return 0
+  if let some dir := outDir then IO.FS.createDirAll dir
+  match ← (writeLane c P.atoms.length vals (outDir.map (s!"{·}/tx{L.d.tx}_run{L.d.index}"))).run with
+  | .ok () => return 0
+  | .error e => IO.println e; return 1
 
 /-- Step the executor (with the oracle) and trjitt's machine side by side from a run's entry and
 print where their program counters first differ. -/

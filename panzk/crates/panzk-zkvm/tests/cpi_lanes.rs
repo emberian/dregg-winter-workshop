@@ -39,8 +39,7 @@
 //! ```
 mod lane_kit;
 
-use dsig_slab::LoadedSlabCircuit;
-use lane_kit::{Form, Lanes, Template, port_forms, prove, reps, sizes, table, u32s};
+use lane_kit::{Form, Lanes, PathLane, prove, reps, sizes, table};
 
 const RUN2_SLBC: &[u8] = include_bytes!("../../../../solana-lift/artifacts/slot482658242/tx167_run2.slbc");
 const RUN2_KEEP: &[u8] = include_bytes!("../../../../solana-lift/artifacts/slot482658242/tx167_run2.keep");
@@ -54,51 +53,6 @@ const RUN3_FORMS: &[u8] = include_bytes!("../../../../solana-lift/artifacts/slot
 const RUN3_PLAIN: &[u8] = include_bytes!("../../../../solana-lift/artifacts/slot482658242/tx167_run3_plain.slbc");
 const RUN3_SLRN: &[u8] = include_bytes!("../../../../solana-lift/artifacts/slot482658242/tx167_run3.slrn");
 const RUN3_LANES: &[u8] = include_bytes!("../../../../solana-lift/artifacts/slot482658242/tx167_run3.lanes");
-
-/// One lifted run: its lane template, and the circuit, definitions and atoms its lane is solved
-/// from.
-struct PathLane {
-    tpl: Template,
-    plain: LoadedSlabCircuit,
-    slrn: &'static [u8],
-    keep: Vec<usize>,
-    atoms: Vec<u64>,
-}
-
-impl PathLane {
-    fn load(slbc: &[u8], keep: &[u8], forms: &[u8], plain: &[u8], slrn: &'static [u8], lanes: &[u8]) -> Self {
-        let c = LoadedSlabCircuit::from_slbc_bytes(slbc).unwrap();
-        assert!(c.is_word_and_only(), "the lane form has AND rows only");
-        assert_eq!(c.pub_io_len(), 0);
-        let forms = port_forms(forms);
-        let p = forms.len() - 1;
-        let tpl = Template::rows(c.word_system().unrolled(), forms, 0, p);
-        let plain = LoadedSlabCircuit::from_slbc_bytes(plain).unwrap();
-        let d: Vec<u64> = lanes.chunks_exact(8).map(|b| u64::from_le_bytes(b.try_into().unwrap())).collect();
-        let (a, runs) = (d[0] as usize, d[1] as usize);
-        assert_eq!(runs, 1);
-        let atoms = d[2..2 + a].to_vec();
-        Self { tpl, plain, slrn, keep: u32s(keep), atoms }
-    }
-
-    /// The run's lane: its published words and its lane words.
-    fn lane(&self) -> (Vec<u64>, Vec<u64>) {
-        let w = self.plain.run(self.slrn, &self.atoms).unwrap();
-        let io: Vec<u64> = self.plain.pub_io_words().iter().map(|&i| w[i]).collect();
-        self.plain.check_witness(&io, &w).unwrap();
-        assert_eq!(&io[..self.atoms.len()], &self.atoms[..], "the run starts from the atoms");
-        assert_eq!(io.last(), Some(&1), "the held word");
-        let lane: Vec<u64> = self.keep.iter().map(|&k| w[k]).collect();
-        self.tpl.check_ports(&io, &lane).unwrap_or_else(|k| panic!("port position {k}"));
-        (io[..io.len() - 1].to_vec(), lane)
-    }
-
-    /// `n` copies of the run's lane.
-    fn lanes(&self, n: usize) -> Lanes {
-        let (x, lane) = self.lane();
-        Lanes { start: vec![], public: vec![x; n], traces: vec![lane; n], after: vec![vec![]; n] }
-    }
-}
 
 fn run(i: usize) -> PathLane {
     match i {

@@ -309,6 +309,8 @@ svmexec-real	panzk-zkvm	test:checked_lanes	-	sixteen_path_lanes	light	DSIG_THREA
 svmexec-real	panzk-zkvm	test:checked_lanes	-	sixteen_path_elim_lanes	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
 svmexec-mixed2	panzk-zkvm	test:cpi_lanes	-	sixteen_cpi_lanes	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
 svmexec-mul	panzk-zkvm	test:fail_lanes	-	sixteen_fail_lanes	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
+fsd-planlanes	panzk-zkvm	test:plan_lanes	-	plan_proved_instance_by_instance	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
+fsd-planlanes	panzk-zkvm	test:plan_lanes	-	plan_proved_in_one_proof	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
 evmlift	dreggference-sdk	test:evm_uniswap_v3_swap	-	uniswap_v3_swap	light	-	--nocapture
 evmlift-tmpl	dreggference-sdk	test:evm_plain_tmpl	-	plain_transfers_one_template	light	-	--nocapture
 evmlift-nodes2	dreggference-sdk	test:evm_block_state	-	block_state_proves_and_verifies	heavy	-	--nocapture

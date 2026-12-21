@@ -1,5 +1,6 @@
 import SolanaLift.Path.SegCensus
-import SolanaLift.Path.TxnOk
+import SolanaLift.Path.PlanLinks
+import SolanaLift.Path.LaneFiles
 
 /-!
 `solana-lift-segments [--calls] [--diag] <run.bin>...` cuts each recorded run into segments at its
@@ -18,7 +19,15 @@ last instance gives (`Path.PlanExecutes`, by `bpfExecute_of_mappedChain`). Befor
 checks, by computation, what the theorem leaves to the receiver on the recorded input: the chain
 of the descriptions under `liftCtx` computes, every instance's conditions hold in the environment
 `planOf` gives it (the recorded space, the run's sysvar words), the last instance's register 0
-and units are the record's, and every instance's spec lowers (`pathCircuit?`).
+and units are the record's, every instance's spec (`planSpecs`) lowers (`pathCircuit?`), and the
+instances' public words on the recorded input agree as `planLinks` lists (`LinksHold`).
+
+`solana-lift-segments plan-lanes <run.bin> --out DIR` makes the same checks and writes the plan's
+proof inputs, with `S = DIR/tx<t>_run<i>`: per instance `k` the lane files of its circuit
+(`writeLane`) at `S_inst<k>`; `S.links`, the link file (`linkFile`: which words each instance's
+atoms and the run's result must equal); `S.input`, what the receiver reads the other links in: a
+`u64` byte count, the input space's bytes, then the sysvar words. `bpfExecute_of_planLanes` is what
+the receiver of the instances' proofs has when the listed words agree.
 -/
 
 open SolanaLift.Path Trjitt Trjitt.Decompile.Sym
@@ -27,40 +36,84 @@ def boolsLean (l : List Bool) : String := "[" ++ ", ".intercalate (l.map fun b =
 def natsLean (l : List Nat) : String := "[" ++ ", ".intercalate (l.map toString) ++ "]"
 def wordsLean (l : List UInt64) : String := "[" ++ ", ".intercalate (l.map fun w => s!"{w}") ++ "]"
 
-def planMain (file modName out : String) : IO UInt32 := do
-  let d ← IO.ofExcept (RunDump.Run.parse (← IO.FS.readBinFile file))
-  let (F, c) ← IO.ofExcept (SegCensus.runCensus d false)
+/-- A recorded run as a plan, checked on the recorded input. -/
+structure PlanRun where
+  F : SegCensus.Fixed
+  descs : List Desc
+  segs : List Seg
+  insts : List Inst
+  last : Inst
+  specs : List PathSpec
+  circs : List Dsig.Compiler.SlabCircuit.SlabCircuit
+  links : List (List Link)
+  finals : List Link
+
+def loadPlan (file : String) : ExceptT String IO PlanRun := do
+  let d ← liftExcept (RunDump.Run.parse (← IO.FS.readBinFile file))
+  let (F, c) ← liftExcept (SegCensus.runCensus d false)
   unless c.breaks == 0 && c.unlowered == 0 && c.outside == 0 do
-    IO.eprintln s!"{file}: not a plan under liftCtx: {c.breaks} breaks, {c.unlowered} instances that do not lower, {c.outside} rules outside liftSymKeys"
-    return 1
-  let (image, prog) ← IO.ofExcept (RunDump.program d)
+    throw s!"not a plan under liftCtx: {c.breaks} breaks, {c.unlowered} instances that do not lower, {c.outside} rules outside liftSymKeys"
+  let (image, prog) ← liftExcept (RunDump.program d)
   let cxL := liftCtx image prog F.sh F.cx.known
-  let ds := c.descs.toList
-  let segs ← match chain cxL d.cu F.pre.length (runSt prog F.sh []) ds with
-    | .ok s => pure s
-    | .error e => IO.eprintln s!"{file}: the chain does not compute: {e}"; return 1
-  let insts := planOf F.pre (spaceEnv prog F.space F.pre) segs c.xs.toList
-  let some last := insts.getLast? | IO.eprintln "empty plan"; return 1
+  let descs := c.descs.toList
+  let b := F.pre.length
+  let segs ← liftExcept (chain cxL d.cu b (runSt prog F.sh []) descs)
+  let ρ0 := spaceEnv prog F.space F.pre
+  let insts := planOf F.pre ρ0 segs c.xs.toList
+  let some last := insts.getLast? | throw "empty plan"
   unless insts.all (fun J => J.conds.all (condHolds J.ρ)) do
-    IO.eprintln s!"{file}: a condition does not hold on the recorded input"; return 1
+    throw "a condition does not hold on the recorded input"
   unless (last.out.st.regs[0]!).eval last.ρ == d.r0 && (d.cu : Int) - last.out.st.used == d.cuLeft do
-    IO.eprintln s!"{file}: the last instance's register 0 or units differ from the record"; return 1
-  -- each instance's spec, as the census lowers it
+    throw "the last instance's register 0 or units differ from the record"
+  let specs := planSpecs b prog.version segs
+  let some circs := allSome pathCircuit? specs | throw "an instance's circuit does not lower"
+  let some (links, finals) := planLinks b prog.version [] [] (segs.zip specs) | throw "planLinks refuses the plan's circuits"
+  -- the comparison on the recorded input
+  let pubs := (specs.zip insts).toArray.map fun (P, J) => pathPub P J.ρ
+  let pub := fun k => pubs.getD k []
+  for (L, k) in links.zipIdx do
+    for (l, p) in L.zipIdx do
+      unless (pub k).getD p 0#64 == l.val F.pre ρ0 pub (ownWord L (pub k)) do
+        throw s!"public word {p} of instance {k} is not the word {repr l} names"
+  unless finals.map (Link.val F.pre ρ0 pub fun _ => 0#64) == (finalExprs last.out.st).map (fun e => (e.eval last.ρ).toBitVec) do
+    throw "the result words are not the run's result"
+  return { F, descs, segs, insts, last, specs, circs, links, finals }
+
+/-- The links of an instance that name another instance's words. -/
+def handOffs (L : List Link) : Nat := L.countP fun | .out .. => true | _ => false
+
+def planLanesMain (file dir : String) : IO UInt32 := do
+  let r ← ExceptT.run do
+    let R ← loadPlan file
+    let d := R.F.d
+    let some links := linkFile R.F.pre.length R.last.out.st R.links R.finals | throw "a link has no encoding"
+    IO.FS.createDirAll dir
+    let stem := s!"{dir}/tx{d.tx}_run{d.index}"
+    for ((P, c), (J, L), k) in ((R.specs.zip R.circs).zip (R.insts.zip R.links)).zipIdx.map (fun ((a, b), k) => (a, b, k)) do
+      IO.println s!"instance {k}: {J.out.st.steps - J.σ.steps} instructions from pc {J.σ.pc}, {P.conds.length} conditions, {P.atoms.length} atoms ({handOffs L} of earlier instances), {(published P.outs).length} outputs"
+      writeLane c P.atoms.length [P.atoms.map (·.eval J.ρ)] (some s!"{stem}_inst{k}")
+    IO.FS.writeBinFile s!"{stem}.links" (u64Bytes links)
+    IO.FS.writeBinFile s!"{stem}.input" (u64Bytes [R.F.space.size.toUInt64] ++ R.F.space ++ u64Bytes R.F.pre)
+    IO.println s!"wrote {stem}.links ({(R.links.map handOffs).sum} hand-off words, {R.finals.length} result values, {handOffs R.finals} of them public words) and .input ({R.F.space.size} bytes, {R.F.pre.length} sysvar words)"
+  match r with
+  | .ok () => return 0
+  | .error e => IO.eprintln s!"{file}: {e}"; return 1
+
+def planMain (file modName out : String) : IO UInt32 := do
+  let R ← match ← (loadPlan file).run with
+    | .ok R => pure R
+    | .error e => IO.eprintln s!"{file}: {e}"; return 1
+  let d := R.F.d
+  let ds := R.descs
+  let insts := R.insts
+  let last := R.last
   let mut rows : Array String := #[]
   let mut totAnd := 0
   let mut totMul := 0
-  for (J, k) in insts.zipIdx do
-    let t := J.out.st
-    let outs := t.regs.toList.filter (fun e => !keepE e) ++
-      (SegCensus.newStores J.σ t).filter fun e => !keepE e
-    let P : PathSpec := { ver := cxL.ver, conds := pruneConds J.conds, outs }
-    let some circ := pathCircuit? P | IO.eprintln s!"{file}: instance {k} does not lower"; return 1
-    let links := P.atoms.foldl (fun n e => match e with
-      | .var i => if i ≥ F.pre.length then n + 1 else n
-      | _ => n) 0
+  for ((P, circ), (J, L), k) in ((R.specs.zip R.circs).zip (insts.zip R.links)).zipIdx.map (fun ((a, b), k) => (a, b, k)) do
     totAnd := totAnd + circ.andRows.length
     totMul := totMul + circ.mulRows.length
-    rows := rows.push s!"| {k} | {J.σ.pc} | {t.steps - J.σ.steps} | {J.conds.length} | {P.conds.length} | {links} | {(published outs).length} | {circ.numWords} | {circ.andRows.length} | {circ.mulRows.length} |"
+    rows := rows.push s!"| {k} | {J.σ.pc} | {J.out.st.steps - J.σ.steps} | {J.conds.length} | {P.conds.length} | {handOffs L} | {(published P.outs).length} | {circ.numWords} | {circ.andRows.length} | {circ.mulRows.length} |"
   let descsText := ",\n    ".intercalate (ds.map fun x =>
     s!"⟨{natsLean x.stops}, {x.n}, {boolsLean x.hints}, {wordsLean x.gs}⟩")
   let text := s!"import SolanaLift.Path.TxnOk
@@ -82,12 +135,14 @@ in the environment `planOf` gives it (`hconds`: the recorded space, the run's sy
 words `linkValsC` of the instance before), and the last instance's register 0 and units are the
 record's. On another input of the shape `hconds` is what the instances' circuits check:
 `pathCircuit_sound` of each instance's spec below, its atoms the input bytes, the sysvar words and
-its link words, which the plan's wiring makes the previous instance's values. The rest of the
+its link words, which are public words of earlier instances (`planLinks`; `bpfExecute_of_planLanes`
+is the statement with the instances' proofs and the comparison of those words). The rest of the
 theorem's hypotheses are the bank's, the program's and the instruction's, as in
 `bpfExecute_of_mappedChain`; `executeTxn_of_chain` carries it to `Svm.executeTxn`.
 
-Per instance: entry pc, instructions, conditions, conditions after `pruneConds`, link words read,
-outputs, and its circuit (`pathCircuit?`): words, AND rows, multiplication rows. Totals: {totAnd}
+Per instance: entry pc, instructions, conditions, conditions after `pruneConds`, words read from
+earlier instances, outputs (what later instances and the run's result take, `planSpecs`), and its
+circuit (`pathCircuit?`): words, AND rows, multiplication rows. Totals: {totAnd}
 AND rows, {totMul} multiplication rows.
 
 | instance | entry | insns | conds | pruned | links in | outputs | words | AND rows | mul rows |
@@ -118,6 +173,10 @@ def main (args : List String) : IO UInt32 := do
     match args with
     | [_, f, m, o] => return (← planMain f m o)
     | _ => IO.eprintln "usage: solana-lift-segments plan <run.bin> <Module.Name> <out.lean>"; return 2
+  if args.head? == some "plan-lanes" then
+    match args with
+    | [_, f, "--out", dir] => return (← planLanesMain f dir)
+    | _ => IO.eprintln "usage: solana-lift-segments plan-lanes <run.bin> --out DIR"; return 2
   let calls := args.contains "--calls"
   let diag := args.contains "--diag"
   let files := args.filter fun a => a != "--calls" && a != "--diag"
