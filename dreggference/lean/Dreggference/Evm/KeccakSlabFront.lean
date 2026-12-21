@@ -305,8 +305,9 @@ def evmParams : List (Nat × Nat × Nat × Nat) :=
 
 /-- Validate the envelope's VK and the proof prefix; fill the hand-off parameters, `rRows`,
 `rTerms`, the WPRG section offsets and `fNumWords`; the proof cursor `rCUR` ends after the
-public I/O. `tier`, `queries` and `pow` are the contract's fixed tier. -/
-def fPrefix (tier queries pow : Nat) : EvmFn := {
+public I/O. `tier`, `queriesEven` and `queriesOdd` (at an even and an odd `code_word_vars`, below
+`256`) and `pow` are the contract's fixed tier. -/
+def fPrefix (tier queriesEven queriesOdd pow : Nat) : EvmFn := {
   name := "_prefix"
   body := seqList [
     -- VK payload: keccak256 = vkDigest (copied above every other region, hashed, then dead)
@@ -365,11 +366,12 @@ def fPrefix (tier queries pow : Nat) : EvmFn := {
     needF (eEq (eKeccakMem (pushNat mFrontBig) (pushNat 34)) (ld rSTR)) errPublicIo,
     sw rCUR (eAdd (pushNat 44) (ld fTp)),
     -- BaseFoldParams::evm(wv)
-    sw hoTier (pushNat tier), sw hoQueries (pushNat queries), sw hoPow (pushNat pow),
+    sw hoTier (pushNat tier), sw hoPow (pushNat pow),
     sw hoLir (pushNat 4), sw hoPad (pushNat 9),
     seqList (evmParams.map fun (wv, cwv, fin, trees) =>
       whenDo (eEq (ld hoWv) (pushNat wv)) (seqList [
-        sw hoCwv (pushNat cwv), sw hoFinalVars (pushNat fin), sw hoTrees (pushNat trees)])),
+        sw hoCwv (pushNat cwv), sw hoQueries (pushNat (if cwv % 2 = 0 then queriesEven else queriesOdd)),
+        sw hoFinalVars (pushNat fin), sw hoTrees (pushNat trees)])),
     -- descriptor = [tier, wv, cwv, pad, lir, final, trees, fs0..fs5, q_lo, q_hi, pow]
     mstore (pushNat mDesc) (xorList [
       pushNat (tier <<< 248), eShl (ld hoWv) (pushNat 240), eShl (ld hoCwv) (pushNat 232),
@@ -382,7 +384,7 @@ def fPrefix (tier queries pow : Nat) : EvmFn := {
       eShl (eMul (pushNat 2) (eGt (ld hoTrees) (pushNat 3))) (pushNat 168),
       eShl (eMul (pushNat 2) (eGt (ld hoTrees) (pushNat 4))) (pushNat 160),
       eShl (eMul (pushNat 2) (eGt (ld hoTrees) (pushNat 5))) (pushNat 152),
-      pushNat (((queries &&& 0xff) <<< 144) ||| ((queries >>> 8) <<< 136) ||| (pow <<< 128))])]
+      eShl (ld hoQueries) (pushNat 144), pushNat (pow <<< 128)])]
 }
 
 /-- Absorb the `n` proof `Ext3`s starting at proof byte `rSrc` (already absolute) under `tag`. -/
@@ -656,8 +658,8 @@ def fInnerFinal : EvmFn := {
 }
 
 /-- The constraint-phase functions in index order. -/
-def frontFns (tier queries pow : Nat) : Array EvmFn :=
-  #[fReject, fPExt, fDeg3, fQuad, fPrefixDot, fDp, fShiftBil, fPrefix tier queries pow, fOuter, fConst, fPubInner,
+def frontFns (tier queriesEven queriesOdd pow : Nat) : Array EvmFn :=
+  #[fReject, fPExt, fDeg3, fQuad, fPrefixDot, fDp, fShiftBil, fPrefix tier queriesEven queriesOdd pow, fOuter, fConst, fPubInner,
     fWeights, fFold, fInnerFinal]
 
 /-- Run every constraint phase (the envelope registers are set). -/

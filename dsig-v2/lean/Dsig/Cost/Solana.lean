@@ -144,7 +144,15 @@ D12 JoinSplit key (640,801 B) and the flat D12 JoinSplit key (2,820,996 B, whose
 Keccak chi cycles) with the opening of `4632b1d3b` (98 queries); each price is at or above every
 measured sub-step it covers. `slirUnit` and `slirTail` (template-row runs and closing
 steps, which those keys do not take) keep the `slbc.rs` estimate of about 350 CU a unit; `shout`
-is not measured and equals the budget, so a `ShoutRead` step runs only as a crank's first unit. -/
+is not measured and equals the budget, so a `ShoutRead` step runs only as a crank's first unit.
+
+`bfWfinal` is not that calibration's `800000` any more: since proof format 3 the step also weighs
+the outer mask's coefficients (`slab.rs` `zk_mask_weights_f`: one 64-entry equality table and one
+product a coefficient, where the inner mask alone was folded). On the six-row benchmark key in
+LiteSVM the step went from 503,170 to 667,946 CU (131 more field products, about 1,260 CU each);
+at the largest shapes (21 inner and 24 outer variables) it is at most 223 more products than
+before, about 281,000 CU, so the price is the calibrated one plus that, rounded up. It has not been
+measured again on the D12 keys. -/
 structure MeterPrices where
   budget : Nat := 1250000
   crank : Nat := 6000
@@ -180,7 +188,7 @@ structure MeterPrices where
   innerFinal : Nat := 90000
   ringSwitch : Nat := 480000
   bfSumcheck : Nat := 690000
-  bfWfinal : Nat := 800000
+  bfWfinal : Nat := 1100000
   tree0Leaves : Nat := 800000
   tree0Merkle : Nat := 590000
   finalCheck : Nat := 300000
@@ -221,7 +229,7 @@ def MeterPrices.line (m : MeterPrices) : String :=
   s!"treeSetup={m.treeSetup} treeFiber={m.treeFiber} treeLevel={m.treeLevel}"
 
 /--
-info: solmeter budget=1250000 crank=6000 eqSetup=8000 eqParent=890 eqTile=110000 constSetup=15000 constChunk=29000 weightSetup=20000 weightRow=2600 weightTerm=220 weightSparseTerm=800 chiCycle=22000 chiRun=40000 foldSetup=85000 foldOp=24000 slirSetup=20000 slirUnit=350 slirStatic=125 slirMember=12000 slirTail=300000 rotSetup=80000 rotTerm=160 rotRef=2000 rotStrip=1000 rotMember=30000 rotScan=1500 rotFill=80000 rotKernel=280000 outer=200000 shout=1250000 pubInner=255000 innerFinal=90000 ringSwitch=480000 bfSumcheck=690000 bfWfinal=800000 tree0Leaves=800000 tree0Merkle=590000 finalCheck=300000 treeSetup=15000 treeFiber=2450 treeLevel=300
+info: solmeter budget=1250000 crank=6000 eqSetup=8000 eqParent=890 eqTile=110000 constSetup=15000 constChunk=29000 weightSetup=20000 weightRow=2600 weightTerm=220 weightSparseTerm=800 chiCycle=22000 chiRun=40000 foldSetup=85000 foldOp=24000 slirSetup=20000 slirUnit=350 slirStatic=125 slirMember=12000 slirTail=300000 rotSetup=80000 rotTerm=160 rotRef=2000 rotStrip=1000 rotMember=30000 rotScan=1500 rotFill=80000 rotKernel=280000 outer=200000 shout=1250000 pubInner=255000 innerFinal=90000 ringSwitch=480000 bfSumcheck=690000 bfWfinal=1100000 tree0Leaves=800000 tree0Merkle=590000 finalCheck=300000 treeSetup=15000 treeFiber=2450 treeLevel=300
 -/
 #guard_msgs in
 #eval IO.println meter.line

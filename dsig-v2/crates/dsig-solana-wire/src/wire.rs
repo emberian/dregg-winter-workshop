@@ -237,8 +237,10 @@ pub const MMR_BYTES: usize = MMR_RECENT_RING + MMR_RECENT_RING_LEN * 32;
 
 /// `StageBuffer` PDA layout:
 /// * `[0..STAGE_STATE_OFF]`: fixed metadata header (`168 B`)
-/// * `[STAGE_STATE_OFF..STAGE_SCRATCH_OFF]`: persistent verifier crank state (`2,432 B`)
-/// * `[STAGE_SCRATCH_OFF..STAGE_PAYLOAD_OFF]`: shared zero-alloc scratch workspace (`28,672 B`)
+/// * `[STAGE_STATE_OFF..STAGE_SCRATCH_OFF]`: persistent verifier crank state (`2,496 B`;
+///   `4,160 B` for `Standard128`)
+/// * `[STAGE_SCRATCH_OFF..STAGE_PAYLOAD_OFF]`: shared zero-alloc scratch workspace (`28,608 B`;
+///   `56,256 B` for `Standard128`)
 /// * `[STAGE_PAYLOAD_OFF..STAGE_PAYLOAD_OFF + written]`: immutable proof prefix.
 /// * `[STAGE_PAYLOAD_OFF + head..][..tail_len]`: scratch tail, present only for a circuit
 ///   above `2^9` words or rows (`WprgView::scratch_tail_bytes`): its row and word `eq` tables and
@@ -282,10 +284,10 @@ pub const STAGE_PAYLOAD_OFF: usize = STAGE_SCRATCH_OFF + STAGE_SCRATCH_BYTES;
 
 /// Persistent crank state and scratch workspace for `Standard128` (`Ext5 = 40 B`, `48 B` digests,
 /// `307` queries). Fixed `168 B` header (including `STAGE_TIER = 136`, `STAGE_PHASE = 137`) is
-/// identical across both tiers.
-pub const STAGE_STATE_BYTES_S128: usize = 4_096;
+/// identical across both tiers. `STAGE_PAYLOAD_OFF_S128` stays `60_584 B`.
+pub const STAGE_STATE_BYTES_S128: usize = 4_160;
 pub const STAGE_SCRATCH_OFF_S128: usize = STAGE_STATE_OFF + STAGE_STATE_BYTES_S128;
-pub const STAGE_SCRATCH_BYTES_S128: usize = 56_320;
+pub const STAGE_SCRATCH_BYTES_S128: usize = 56_256;
 pub const STAGE_PAYLOAD_OFF_S128: usize = STAGE_SCRATCH_OFF_S128 + STAGE_SCRATCH_BYTES_S128;
 
 pub const STAGE_COMPACT_HEAD: usize = 8192;
@@ -588,5 +590,5 @@ const _: () = {
     );
     assert!(STAGE_KIND + 1 <= STAGE_STATE_OFF);
     assert!(STAGE_PAYLOAD_OFF == 31_272);
-    assert!(STAGE_PAYLOAD_OFF_S128 == 168 + 4_096 + 56_320);
+    assert!(STAGE_PAYLOAD_OFF_S128 == 168 + 4_160 + 56_256);
 };

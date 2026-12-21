@@ -12,47 +12,33 @@
 //! coefficients past the end of every `Y p` add up to one high coefficient, sent after the final
 //! polynomial, whose basis polynomial is the coordinate of step `code_word_vars`.
 //!
-//! # Security (`Everyday80`)
-//! The rows are `dsig-v2/lean/Dsig/ConcreteSecurity/SolanaOpening.lean` (`rows_check`, kernel-checked):
+//! # Security
+//! Every tier's rows are `dsig-v2/lean/Dsig/ConcreteSecurity/SolanaOpening.lean` (`rows_check`,
+//! kernel-checked: each count meets its tier's target and one query fewer does not), and
+//! `tests/lean_sol_open.rs` requires [`BaseFoldParams::for_tier`] to be those rows. The accounting is
 //! `BinPcsAffine`'s proximity analysis with `w = code_word_vars + 1` (the mask join is the affine
-//! fold of the interleaved word from a virtual step below), Theorem 4.10's numerator at
-//! `q = 2^192`, the ring switch's degree `63`, and `Everyday80` as its own definition: `[CDHZ25]`
-//! QROM error at most `2^-80` at `2^40` quantum queries (half the grinding credited) and classical
-//! error at most `2^-104` at `2^64` queries, `32 B` digests. Rate `1/16`, `16` grinding bits,
-//! `98` queries at even `code_word_vars` (final `3`), `109` at odd (final `2`); the same shapes at
-//! unique decoding needed `195` at rate `1/8`. `tests/lean_sol_open.rs` requires
-//! [`BaseFoldParams::everyday80`] to be those rows.
+//! fold of the interleaved word from a virtual step below), Theorem 4.10's numerator at the tier's
+//! field, and the ring switch's degree `63`. QROM errors are `[CDHZ25]`'s with half the grinding
+//! credited; classical errors credit all of it.
 //!
-//! # Ethereum L1 profiles (`EvmUnique80`, `EvmJohnson128`)
-//! Both keep the `Everyday80` field, hashes, salts, transcript, wire format, rate (`1/16`) and fold
-//! shapes, and change only the grinding (`pow_bits = 20`) and the query count. Their counts below
-//! were sized for the one-challenge fold the opening had before the affine combiner; they fold with
-//! it now (as does the EVM verifier, `dreggference/lean/Dreggference/Evm/KeccakSlabPcs.lean`), and
-//! their own rows are still to be sized in `SolanaOpening.lean`.
-//! * `EvmUnique80` (`174` queries) was analysed at the unique decoding radius
-//!   `delta = 15/32` (`per_query = -log2(17/32) = 0.912537`), MCA term `192 - d0` (`[BCIKS20]`):
-//!   `>= 80.29` `[CDHZ25]` QROM bits at `t = 2^40`, `>= 107.98` classical ROM bits at `t = 2^64`
-//!   (`d0 = 20` at `m = 16` caps it one bit under `Everyday80`), round-by-round `>= 171.98`.
-//! * `EvmJohnson128` (`59` queries) is analysed in the list-decoding regime at proximity
-//!   `gamma = 1 - (1 + 1/(2 mu)) sqrt(rho)` with multiplicity `mu = 5` (agreement `0.275`,
-//!   `per_query = 1.862496` bits). The scalar fold's mutual correlated agreement up to that
-//!   radius is Haboeck's generalisation of `[BCIKS20]` Thm 5.1 (`[H25]`, ePrint 2025/2110,
-//!   Thm 2): at most `l^7 / 3 * k^2` exceptional challenges, `l = (mu + 1/2) / sqrt(rho)`,
-//!   `k = 2^m - 1`, i.e. `>= 130.37` bits per fold over `GF(2^192)` at `m = 16`. The opening binds
-//!   to a list of at most `16` codewords (Johnson bound at that agreement), charged as a factor on
-//!   the sum-check and ring-switch terms, which stay below `2^-180`. Round-by-round classical
-//!   soundness is `>= 129.10` bits. This is the security notion of "128-bit" FRI/STARK
-//!   deployments, not of `Everyday80`: a `t = 2^64` classical attacker succeeds with probability
-//!   up to `2^-65.1`, and under `[CDHZ25]` the QROM figure is only `31.5` bits at `t = 2^40`.
-//!   `[CWYZ26]` (affine combiners, kernel-checked in `dsig-v2/lean-proximity`) does not cover
-//!   this scalar fold.
-//! * `EvmJohnson106` (`43` queries, `22` PoW bits) is the same analysis at `mu = 16` (agreement
-//!   `(1 + 1/32) / 4`, `1.955606` bits per query, per-fold MCA `>= 119.27` bits, list `<= 49`):
-//!   `>= 106.09` round-by-round classical bits, for comparison with `~106`-bit STARK
-//!   parameterisations; `42.09` bits at `t = 2^64`, no post-quantum claim.
+//! | tier | target | rate | grinding | queries, even / odd `code_word_vars` |
+//! |---|---|---|---|---|
+//! | `Everyday80` | QROM `<= 2^-80` at `2^40` queries, classical `<= 2^-104` at `2^64` | `1/16` | `16` | `98` / `109` |
+//! | `Standard128` | QROM `<= 2^-128` at `2^64` queries, classical `<= 2^-210` at `2^64` | `1/8` | `20` | `223` / `255` |
+//! | `EvmUnique80` | `Everyday80`'s | `1/16` | `20` | `97` / `108` |
+//! | `EvmJohnson128` | round-by-round classical `<= 2^-128` | `1/16` | `20` | `66` / `74` |
+//! | `EvmJohnson106` | round-by-round classical `<= 2^-106` | `1/16` | `22` | `52` / `57` |
 //!
-//! Tiers are not totally ordered: [`SolanaSecurityTier::satisfies`] accepts a tier only where its
-//! guarantees dominate on every axis, so neither EVM profile stands in for `Everyday80`.
+//! An even `code_word_vars` ends at `final_vars = 3`, an odd one at `2`. `Standard128` works over
+//! `Ext5 = GF(2^320)` with `48 B` digests; the others over `Ext3` with `32 B` digests, and the three
+//! EVM tiers keep `Everyday80`'s field, hashes, salts, transcript, wire format and fold shapes.
+//! `EvmUnique80` is `Everyday80`'s claim with four more grinding bits, which save one query. The two
+//! round-by-round targets have no query budget and make no post-quantum claim: this is the notion
+//! of "128-bit" and "106-bit" FRI/STARK deployments, not `Everyday80`'s.
+//!
+//! [`SolanaSecurityTier::satisfies`] accepts another tier only where its target dominates on every
+//! axis; `EvmUnique80` and `Everyday80` have one target but different parameters, and a receipt
+//! pinned to either refuses the other.
 
 use crate::field::{
     EXT3_BYTES, EXT5_BYTES, Ext3, Ext5, GF2_64, PreMulExt3, SlabExt, eq_at_index,
@@ -61,19 +47,14 @@ use crate::keccak::{DIGEST32_BYTES, DIGEST48_BYTES, Digest, Digest48, Keccak256O
 
 /// Security tier ID stored in receipts, `StageBuffer` headers, and MMR leaves.
 pub const TIER_EVERYDAY80: u8 = 1;
-/// `Standard128` security tier ID (`Ext5 = GF(2^320)`, `48 B` double-Keccak digests, `307`
-/// queries, `20` PoW bits -> `>= 128.48` `[CDHZ25]` QROM bits at `t = 2^64`, `>= 210.83` classical
-/// ROM bits at `t = 2^64`).
+/// `Standard128` security tier ID (`Ext5 = GF(2^320)`, `48 B` double-Keccak digests, rate `1/8`).
 pub const TIER_STANDARD128: u8 = 2;
-/// `EvmUnique80` security tier ID (`Ext3`, `32 B` Keccak-256 digests, `rho = 1/16`, `174`
-/// queries, `20` PoW bits, unique decoding).
+/// `EvmUnique80` security tier ID (`Everyday80`'s target at `20` PoW bits).
 pub const TIER_EVM_UNIQUE80: u8 = 3;
-/// `EvmJohnson128` security tier ID (`Ext3`, `32 B` Keccak-256 digests, `rho = 1/16`, `59`
-/// queries, `20` PoW bits, list decoding at multiplicity `5` of the Johnson radius).
+/// `EvmJohnson128` security tier ID (round-by-round classical error `<= 2^-128`).
 pub const TIER_EVM_JOHNSON128: u8 = 4;
-/// `EvmJohnson106` comparison tier ID (`Ext3`, `32 B` Keccak-256 digests, `rho = 1/16`, `43`
-/// queries, `22` PoW bits, list decoding at multiplicity `16`): `>= 106.09` round-by-round
-/// classical bits, the parameterisation of `~106`-bit STARK deployments.
+/// `EvmJohnson106` comparison tier ID (round-by-round classical error `<= 2^-106`, the level of
+/// `~106`-bit STARK deployments).
 pub const TIER_EVM_JOHNSON106: u8 = 5;
 
 /// Explicit security tier for on-chain `SolanaKeccakSlab` proofs, receipts, and MMR leaves.
@@ -85,17 +66,16 @@ pub enum SolanaSecurityTier {
     /// `2^64` (`SolanaOpening.lean`).
     Everyday80 = TIER_EVERYDAY80,
     /// `Ext5 = GF(2^320)`, `48 B` (`384`-bit) domain-separated double-Keccak-256 Merkle digests,
-    /// `32 B` salts, `307` queries, `20` PoW bits: `>= 128.48` `[CDHZ25]` QROM bits at `t = 2^64`,
-    /// `>= 210.83` classical ROM bits at `t = 2^64`.
+    /// `32 B` salts, rate `1/8`, `223` or `255` queries, `20` PoW bits: QROM error `<= 2^-128` and
+    /// classical `<= 2^-210`, both at `2^64` queries.
     Standard128 = TIER_STANDARD128,
-    /// `Ext3 = GF(2^192)`, `32 B` Keccak-256 digests, `rho = 1/16`, `174` queries, `20` PoW bits:
-    /// `>= 80.29` `[CDHZ25]` QROM bits at `t = 2^40`, `>= 107.98` classical ROM bits at `2^64`.
+    /// `Everyday80`'s target and layout at `20` PoW bits, `97` or `108` queries.
     EvmUnique80 = TIER_EVM_UNIQUE80,
-    /// `Ext3 = GF(2^192)`, `32 B` Keccak-256 digests, `rho = 1/16`, `59` queries, `20` PoW bits,
-    /// list decoding (`[H25]` MCA): `>= 129.10` round-by-round classical bits.
+    /// `Everyday80`'s layout, `66` or `74` queries, `20` PoW bits: round-by-round classical error
+    /// `<= 2^-128`.
     EvmJohnson128 = TIER_EVM_JOHNSON128,
-    /// `Ext3 = GF(2^192)`, `32 B` Keccak-256 digests, `rho = 1/16`, `43` queries, `22` PoW bits,
-    /// list decoding (`[H25]` MCA, `mu = 16`): `>= 106.09` round-by-round classical bits.
+    /// `Everyday80`'s layout, `52` or `57` queries, `22` PoW bits: round-by-round classical error
+    /// `<= 2^-106`.
     EvmJohnson106 = TIER_EVM_JOHNSON106,
 }
 
@@ -131,9 +111,8 @@ impl SolanaSecurityTier {
 
     /// Returns `true` iff a proof at `self` may stand in where `min_required` is demanded: every
     /// tier satisfies itself, `Standard128` satisfies `Everyday80`, and `EvmJohnson128` satisfies
-    /// `EvmJohnson106` (it dominates on every axis). No EVM profile dominates `Everyday80` on both
-    /// the QROM and the `t = 2^64` classical axis, so a receipt or Stage PDA pinned to
-    /// `Everyday80` refuses them.
+    /// `EvmJohnson106` (it dominates on every axis). A receipt or Stage PDA pinned to `Everyday80`
+    /// refuses every EVM profile.
     #[inline]
     pub const fn satisfies(self, min_required: Self) -> bool {
         matches!(
@@ -167,16 +146,16 @@ impl SolanaSecurityTier {
         if self.is_ext3_layout() { EXT3_BYTES } else { EXT5_BYTES }
     }
 
-    /// The most queries of the tier's shapes (`Everyday80`: `98` or `109` by size;
-    /// [`BaseFoldParams`] carries each shape's count).
+    /// The most queries of the tier's shapes (an odd `code_word_vars`; [`BaseFoldParams`]
+    /// carries each shape's count).
     #[inline]
     pub const fn queries(self) -> usize {
         match self {
             Self::Everyday80 => NUM_QUERIES_ODD,
-            Self::Standard128 => NUM_QUERIES_S128,
-            Self::EvmUnique80 => NUM_QUERIES_EVM_UNIQUE80,
-            Self::EvmJohnson128 => NUM_QUERIES_EVM_JOHNSON128,
-            Self::EvmJohnson106 => NUM_QUERIES_EVM_JOHNSON106,
+            Self::Standard128 => NUM_QUERIES_S128_ODD,
+            Self::EvmUnique80 => NUM_QUERIES_EVM_UNIQUE80_ODD,
+            Self::EvmJohnson128 => NUM_QUERIES_EVM_JOHNSON128_ODD,
+            Self::EvmJohnson106 => NUM_QUERIES_EVM_JOHNSON106_ODD,
         }
     }
 
@@ -200,9 +179,9 @@ impl SolanaSecurityTier {
     }
 }
 
-/// `Everyday80` BaseFold constants, the rows of `dsig-v2/lean/Dsig/ConcreteSecurity/SolanaOpening.lean`
-/// (`rows_check`; `tests/lean_sol_open.rs` requires them): rate `1/16`, `16` grinding bits, `98`
-/// queries at an even `code_word_vars` (final `3`) and `109` at an odd one (final `2`).
+/// The counts and grinding below are the rows of `dsig-v2/lean/Dsig/ConcreteSecurity/SolanaOpening.lean`
+/// (`rows_check`; `tests/lean_sol_open.rs` requires them). `Everyday80`: rate `1/16`, `16` grinding
+/// bits, `98` queries at an even `code_word_vars` (final `3`) and `109` at an odd one (final `2`).
 pub const LOG_INV_RATE_E80: usize = 4; // rho = 1/16
 pub const POW_BITS: u32 = 16;
 pub const NUM_QUERIES: usize = 98;
@@ -214,22 +193,21 @@ pub const STAGE0_SALT_BYTES: usize = 16;
 
 /// Canonical `Standard128` BaseFold constants (`Ext5 = GF(2^320)`, `48 B` digests, `32 B` salts).
 pub const POW_BITS_S128: u32 = 20;
-pub const NUM_QUERIES_S128: usize = 307;
+pub const NUM_QUERIES_S128: usize = 223;
+pub const NUM_QUERIES_S128_ODD: usize = 255;
 pub const MAX_QUERIES_S128: usize = 312;
 pub const STAGE0_SALT_BYTES_S128: usize = 32;
 
 /// Ethereum L1 profile constants (`Ext3`, `32 B` digests, `16 B` salts, `Everyday80` shapes).
 pub const LOG_INV_RATE_EVM: usize = 4; // rho = 1/16
 pub const POW_BITS_EVM: u32 = 20;
-pub const NUM_QUERIES_EVM_UNIQUE80: usize = 174;
-pub const NUM_QUERIES_EVM_JOHNSON128: usize = 59;
-/// Guruswami-Sudan multiplicity `mu` fixing the `EvmJohnson128` proximity parameter
-/// `gamma = 1 - (1 + 1/(2 mu)) sqrt(rho)`.
-pub const JOHNSON_MULTIPLICITY_EVM: usize = 5;
-pub const NUM_QUERIES_EVM_JOHNSON106: usize = 43;
+pub const NUM_QUERIES_EVM_UNIQUE80: usize = 97;
+pub const NUM_QUERIES_EVM_UNIQUE80_ODD: usize = 108;
+pub const NUM_QUERIES_EVM_JOHNSON128: usize = 66;
+pub const NUM_QUERIES_EVM_JOHNSON128_ODD: usize = 74;
 pub const POW_BITS_EVM_JOHNSON106: u32 = 22;
-/// Multiplicity of the `EvmJohnson106` proximity parameter (agreement `(1 + 1/32) / 4`).
-pub const JOHNSON_MULTIPLICITY_EVM_JOHNSON106: usize = 16;
+pub const NUM_QUERIES_EVM_JOHNSON106: usize = 52;
+pub const NUM_QUERIES_EVM_JOHNSON106_ODD: usize = 57;
 
 pub const MAX_TREES: usize = 7;
 pub const MAX_FINAL_COEFFS: usize = 8;
@@ -349,9 +327,10 @@ impl BaseFoldParams {
     }
 
     /// Construct canonical `Standard128` BaseFold parameters for `word_vars in 9..=14`
-    /// (`Ext5 = GF(2^320)`, `48 B` double-Keccak-256 Merkle digests, `32 B` salts, `307` queries,
-    /// `20` PoW bits, `1,024` upper-subcube pads). `word_vars <= 8` is refused because `2^8 = 256`
-    /// blind bits cannot information-theoretically mask a `320`-bit `Ext5` ring-switch `s[u]`.
+    /// (`Ext5 = GF(2^320)`, `48 B` double-Keccak-256 Merkle digests, `32 B` salts, `223` queries at
+    /// an even `code_word_vars` and `255` at an odd one, `20` PoW bits, `1,024` upper-subcube pads).
+    /// `word_vars <= 8` is refused because `2^8 = 256` blind bits cannot
+    /// information-theoretically mask a `320`-bit `Ext5` ring-switch `s[u]`.
     pub const fn standard128(word_vars: usize) -> Option<Self> {
         match word_vars {
             // `pad_vars = 10` (1,024 pads) + 320 Ext5 mask slots need `m >= 12` (`2^11 + 320 <= 3,072`).
@@ -376,7 +355,7 @@ impl BaseFoldParams {
                 final_vars: 2,
                 num_trees: 6,
                 fold_schedule: [1, 2, 2, 2, 2, 2, 0], // sum = 11 = 13 - 2
-                queries: NUM_QUERIES_S128,
+                queries: NUM_QUERIES_S128_ODD,
                 pow_bits: POW_BITS_S128,
             }),
             12 => Some(Self {
@@ -400,7 +379,7 @@ impl BaseFoldParams {
                 final_vars: 2,
                 num_trees: 7,
                 fold_schedule: [1, 2, 2, 2, 2, 2, 2], // sum = 13 = 15 - 2
-                queries: NUM_QUERIES_S128,
+                queries: NUM_QUERIES_S128_ODD,
                 pow_bits: POW_BITS_S128,
             }),
             14 => Some(Self {
@@ -421,19 +400,20 @@ impl BaseFoldParams {
 
     /// Construct canonical Ethereum L1 parameters (`EvmUnique80`, `EvmJohnson128`, `EvmJohnson106`)
     /// for `word_vars in 8..=14`: the `Everyday80` shape (code size, pads, final size, trees, fold
-    /// schedule) at `rho = 1/16` (`d0 = m + 4 <= 20`) with the tier's PoW bits and query count.
+    /// schedule) at `rho = 1/16` (`d0 = m + 4 <= 20`) with the tier's PoW bits and its query count
+    /// at that size.
     pub const fn evm(tier: SolanaSecurityTier, word_vars: usize) -> Option<Self> {
-        let security_tier = match tier {
-            SolanaSecurityTier::EvmUnique80
-            | SolanaSecurityTier::EvmJohnson128
-            | SolanaSecurityTier::EvmJohnson106 => tier.tag(),
+        let even = match tier {
+            SolanaSecurityTier::EvmUnique80 => NUM_QUERIES_EVM_UNIQUE80,
+            SolanaSecurityTier::EvmJohnson128 => NUM_QUERIES_EVM_JOHNSON128,
+            SolanaSecurityTier::EvmJohnson106 => NUM_QUERIES_EVM_JOHNSON106,
             _ => return None,
         };
         match Self::everyday80(word_vars) {
             Some(p) => Some(Self {
-                security_tier,
+                security_tier: tier.tag(),
                 log_inv_rate: LOG_INV_RATE_EVM,
-                queries: tier.queries(),
+                queries: if p.code_word_vars % 2 == 0 { even } else { tier.queries() },
                 pow_bits: tier.pow_bits(),
                 ..p
             }),
@@ -925,125 +905,24 @@ mod tests {
         }
     }
 
-    /// `(qrom@2^40, classical@2^64, classical round-by-round)` of an `Ext3` tier at `q` queries,
-    /// per-query bits `pq` and per-fold MCA bits `mca`, in the unique-decoding `[CDHZ25]` model of `EvmUnique80`.
-    fn ext3_security(p: &BaseFoldParams, q: usize, pq: f64, mca: f64) -> (f64, f64, f64) {
-        fn sum_bits(a: f64, b: f64) -> f64 {
-            let (lo, hi) = if a < b { (a, b) } else { (b, a) };
-            lo - (1.0 + (lo - hi).exp2()).log2()
-        }
-        let rounds = 6 + p.code_word_vars + p.num_trees + 1;
-        let pair = 80.0 + (2 * rounds + 1) as f64 * (-40.0f64).exp2() * core::f64::consts::LOG2_E;
-        let rbr_qrom = sum_bits(q as f64 * pq + 0.5 * p.pow_bits as f64, mca);
-        let qrom = sum_bits(rbr_qrom - 8.322 - pair, 123.36) - 0.023;
-        let rbr_classical = sum_bits(q as f64 * pq + p.pow_bits as f64, mca);
-        let classical = sum_bits(rbr_classical - 64.0, 126.0);
-        (qrom, classical, rbr_classical)
-    }
-
-    /// `[H25]` Thm 2 at multiplicity `mu`: per-query bits at agreement `(1 + 1/(2 mu)) sqrt(rho)`
-    /// (with `rho <= 2^-R`), and per-fold MCA bits `192 - log2(l^7 / 3 * k^2)` with
-    /// `k = 2^m - 1`, `rho = k / 2^d0`, `l = (mu + 1/2) / sqrt(rho)`.
-    fn johnson_terms(p: &BaseFoldParams, mu: usize) -> (f64, f64) {
-        let mu = mu as f64;
-        let pq = -((1.0 + 1.0 / (2.0 * mu)) * (-(p.log_inv_rate as f64) / 2.0).exp2()).log2();
-        let k = ((1u64 << p.code_word_vars) - 1) as f64;
-        let rho = k / (1u64 << p.d0()) as f64;
-        let ell = (mu + 0.5) / rho.sqrt();
-        let mca = 192.0 - (7.0 * ell.log2() - 3.0f64.log2() + 2.0 * k.log2());
-        (pq, mca)
-    }
-
     #[test]
-    fn evm_profiles_security_is_recomputed_and_query_counts_are_least() {
-        let ud_pq = -(17.0f64 / 32.0).log2();
-        let mut u80 = (f64::MAX, f64::MAX, f64::MAX);
-        let mut j128 = (f64::MAX, f64::MAX, f64::MAX);
-        let mut j_mca = f64::MAX;
-        let mut j106 = (f64::MAX, f64::MAX, f64::MAX);
-        let mut j106_mca = f64::MAX;
+    fn evm_tiers_keep_the_everyday80_shapes_and_the_tier_order() {
+        use SolanaSecurityTier::*;
         for wv in 8..=14 {
             let e = BaseFoldParams::everyday80(wv).unwrap();
-            for tier in [
-                SolanaSecurityTier::EvmUnique80,
-                SolanaSecurityTier::EvmJohnson128,
-                SolanaSecurityTier::EvmJohnson106,
-            ] {
+            for tier in [EvmUnique80, EvmJohnson128, EvmJohnson106] {
                 let p = BaseFoldParams::for_tier(tier, wv).unwrap();
                 assert_eq!(p.tier(), tier);
-                assert_eq!((p.log_inv_rate, p.pow_bits), (4, tier.pow_bits()));
                 assert_eq!(
-                    (p.code_word_vars, p.pad_vars, p.final_vars, p.num_trees, p.fold_schedule),
-                    (e.code_word_vars, e.pad_vars, e.final_vars, e.num_trees, e.fold_schedule),
-                    "EVM tiers keep the Everyday80 fold shapes"
+                    (p.code_word_vars, p.pad_vars, p.final_vars, p.num_trees, p.fold_schedule, p.log_inv_rate),
+                    (e.code_word_vars, e.pad_vars, e.final_vars, e.num_trees, e.fold_schedule, e.log_inv_rate),
                 );
-                // The EVM tiers keep `Everyday80`'s rate too (`1/16`), so its domain.
-                assert_eq!((p.log_inv_rate, p.d0()), (e.log_inv_rate, e.d0()));
-                assert!(p.d0() <= crate::field::MAX_COSET_D);
                 assert!(2 * p.queries < (1usize << p.pad_vars));
-                assert!(p.queries <= MAX_QUERIES);
+                assert!(p.queries <= tier.queries() && tier.queries() <= MAX_QUERIES);
                 assert_ne!(p.descriptor(), e.descriptor());
             }
-            let pu = BaseFoldParams::for_tier(SolanaSecurityTier::EvmUnique80, wv).unwrap();
-            let mca_ud = 192.0 - pu.d0() as f64;
-            let su = ext3_security(&pu, pu.queries, ud_pq, mca_ud);
-            // Least query count with QROM >= 80 at `t = 2^40`.
-            assert!(su.0 >= 80.0);
-            u80 = (u80.0.min(su.0), u80.1.min(su.1), u80.2.min(su.2));
-
-            let pj = BaseFoldParams::for_tier(SolanaSecurityTier::EvmJohnson128, wv).unwrap();
-            let (pq, mca) = johnson_terms(&pj, JOHNSON_MULTIPLICITY_EVM);
-            let sj = ext3_security(&pj, pj.queries, pq, mca);
-            assert!(sj.2 >= 128.0, "wv={wv} J128 RBR {} < 128", sj.2);
-            j128 = (j128.0.min(sj.0), j128.1.min(sj.1), j128.2.min(sj.2));
-            j_mca = j_mca.min(mca);
-
-            let p6 = BaseFoldParams::for_tier(SolanaSecurityTier::EvmJohnson106, wv).unwrap();
-            let (pq6, mca6) = johnson_terms(&p6, JOHNSON_MULTIPLICITY_EVM_JOHNSON106);
-            let s6 = ext3_security(&p6, p6.queries, pq6, mca6);
-            assert!(s6.2 >= 106.0, "wv={wv} J106 RBR {} < 106", s6.2);
-            j106 = (j106.0.min(s6.0), j106.1.min(s6.1), j106.2.min(s6.2));
-            j106_mca = j106_mca.min(mca6);
         }
-        let p16j6 = BaseFoldParams::for_tier(SolanaSecurityTier::EvmJohnson106, 14).unwrap();
-        let (pq6, mca6) = johnson_terms(&p16j6, JOHNSON_MULTIPLICITY_EVM_JOHNSON106);
-        assert!(ext3_security(&p16j6, p16j6.queries - 1, pq6, mca6).2 < 106.0);
-        assert!((pq6 - 1.955_606).abs() < 1e-6, "{pq6}");
-        assert!(j106.2 >= 106.09 && j106.2 < 106.10, "J106 RBR {}", j106.2);
-        assert!(j106.1 >= 42.09 && j106.1 < 42.10, "J106 classical@2^64 {}", j106.1);
-        assert!(j106.0 < 8.0, "J106 makes no post-quantum claim: QROM {}", j106.0);
-        assert!(j106_mca >= 119.27, "J106 per-fold MCA {j106_mca}");
-        let a6 = (1.0f64 + 1.0 / 32.0) / 4.0;
-        // Johnson bound at `rho = 1/16` (the code's rate is `(2^m - 1) / 2^d0`, just below).
-        assert_eq!(((a6 - 1.0 / 16.0) / (a6 * a6 - 1.0 / 16.0)).floor(), 49.0);
-        // Minimum over the shapes is set by `m = 16` (`d0 = 20`); one query fewer misses the target.
-        let p16u = BaseFoldParams::for_tier(SolanaSecurityTier::EvmUnique80, 14).unwrap();
-        assert!(ext3_security(&p16u, p16u.queries - 1, ud_pq, 172.0).0 < 80.0);
-        let p16j = BaseFoldParams::for_tier(SolanaSecurityTier::EvmJohnson128, 14).unwrap();
-        let (pq16, mca16) = johnson_terms(&p16j, JOHNSON_MULTIPLICITY_EVM);
-        assert!(ext3_security(&p16j, p16j.queries - 1, pq16, mca16).2 < 128.0);
-
-        assert!((ud_pq - 0.912_537).abs() < 1e-6);
-        assert!((pq16 - 1.862_496).abs() < 1e-6, "{pq16}");
-        assert!(u80.0 >= 80.28 && u80.0 < 80.30, "U80 qrom {}", u80.0);
-        assert!(u80.1 >= 107.98 && u80.1 < 108.0, "U80 classical {}", u80.1);
-        assert!(u80.2 >= 171.98 && u80.2 < 172.0, "U80 RBR {}", u80.2);
-        assert!(j128.2 >= 129.10 && j128.2 < 129.12, "J128 RBR {}", j128.2);
-        assert!(j128.1 >= 65.10 && j128.1 < 65.12, "J128 classical@2^64 {}", j128.1);
-        assert!(j128.0 < 32.0, "J128 makes no post-quantum claim: QROM {}", j128.0);
-        assert!(j_mca >= 130.36, "J128 per-fold MCA {j_mca}");
-
-        // The list a `J128` opening binds to: Johnson bound `n (A - k) / (A^2 - n k)` at agreement
-        // `A = 0.275 n` and `k <= n / 16` is at most `16` codewords; charged on the degree-2
-        // sum-check and the `64`-term ring switch it stays below `2^-180` over `GF(2^192)`.
-        let (a, r) = (0.275f64, 1.0 / 16.0);
-        let list = ((a - r) / (a * a - r)).floor();
-        assert_eq!(list, 16.0);
-        assert!((list * 64.0).log2() - 192.0 < -180.0);
-
-        use SolanaSecurityTier::*;
-        let all = [Everyday80, Standard128, EvmUnique80, EvmJohnson128, EvmJohnson106];
-        for t in all {
+        for t in [Everyday80, Standard128, EvmUnique80, EvmJohnson128, EvmJohnson106] {
             assert_eq!(SolanaSecurityTier::from_tag(t.tag()), Some(t));
             assert!(t.satisfies(t));
         }
@@ -1128,8 +1007,11 @@ mod tests {
             let sum_f: usize = p.fold_schedule[..p.num_trees].iter().sum();
             assert_eq!(sum_f, p.total_folds());
             assert_eq!(p.code_word_vars, (wv + 2).max(11));
-            // The HVZK mask block sits at the bottom of the upper half, below the pads.
-            let mask_end = crate::slab::zk_mask_offset(p.code_word_vars) + crate::slab::ZK_MASK_SLOTS;
+            // The HVZK mask block (both masks' coefficients) sits at the bottom of the upper half,
+            // below the pads, and every fold but the last binds one of its low variables or its
+            // half-select bit.
+            let mask_end = crate::slab::zk_mask_offset(p.code_word_vars) + crate::slab::zk_mask_block_slots::<Ext3>();
+            assert!(p.total_folds() > 6 + <Ext3 as SlabExt>::MASK_LIMB_VARS);
             assert!(1usize << (wv + 1) <= crate::slab::zk_mask_offset(p.code_word_vars));
             assert!(mask_end <= (1usize << p.code_word_vars) - (1usize << p.pad_vars));
             assert!(p.fold_schedule[1..p.num_trees].iter().all(|&f| f == 2));
@@ -1151,47 +1033,24 @@ mod tests {
     }
 
     #[test]
-    fn standard128_security_is_recomputed_not_extrapolated() {
-        fn sum_bits(a: f64, b: f64) -> f64 {
-            let (lo, hi) = if a < b { (a, b) } else { (b, a) };
-            lo - (1.0 + (lo - hi).exp2()).log2()
-        }
-        fn security_s128(p: &BaseFoldParams) -> (f64, f64, f64) {
-            let per_query = -(9.0f64 / 16.0).log2();
-            let mca = 320.0 - p.d0() as f64;
-            let rounds = 6 + p.code_word_vars + p.num_trees + 1;
-            let pair64 = 128.0
-                + (2 * rounds + 1) as f64 * (-64.0f64).exp2() * core::f64::consts::LOG2_E;
-            let rbr_qrom = sum_bits(p.queries as f64 * per_query + 0.5 * p.pow_bits as f64, mca);
-            let merkle_qrom = 384.0 - 12.640 - 192.0; // 179.36 bits at t = 2^64
-            let qrom = sum_bits(rbr_qrom - 8.322 - pair64, merkle_qrom) - 0.023;
-            let rbr_classical = sum_bits(p.queries as f64 * per_query + p.pow_bits as f64, mca);
-            let merkle_classical = 384.0 - 2.0 - 128.0; // 254.0 bits at t = 2^64
-            let classical = sum_bits(rbr_classical - 64.0, merkle_classical);
-            (qrom, classical, rbr_classical)
-        }
-
+    fn standard128_shapes_fit_their_layout_and_pads() {
         for wv in 9..=14 {
             let p = BaseFoldParams::standard128(wv).unwrap();
             assert_eq!(p.security_tier, TIER_STANDARD128);
-            assert_eq!((p.queries, p.pow_bits), (NUM_QUERIES_S128, POW_BITS_S128));
+            assert!(p.queries <= SolanaSecurityTier::Standard128.queries());
+            assert!(SolanaSecurityTier::Standard128.queries() <= MAX_QUERIES_S128);
             assert_eq!(p.digest_bytes(), DIGEST48_BYTES);
             assert_eq!(p.salt_bytes(), STAGE0_SALT_BYTES_S128);
             let sum_f: usize = p.fold_schedule[..p.num_trees].iter().sum();
             assert_eq!(sum_f, p.total_folds());
-            assert!(p.total_folds() >= 9, "all 9 mask low variables must fold");
+            assert!(p.total_folds() >= 9, "all 9 low variables of a half of the mask block must fold");
             assert!(p.total_folds() <= crate::slab::MAX_TOTAL_FOLDS);
             assert!(p.d0() <= crate::field::MAX_COSET_D);
             assert!(2 * p.queries < (1usize << p.pad_vars));
-            // 5 limbs * 64 = 320 Ext5 mask slots fit cleanly below the 1,024 upper-subcube pads.
+            // The mask block's two halves (1,024 slots) fit below the 1,024 upper-subcube pads.
             let mask_off = crate::slab::zk_mask_offset(p.code_word_vars);
             assert!(1usize << (wv + 1) <= mask_off);
-            assert!(mask_off + 5 * crate::slab::ZK_MASK_MAX_COEFFS <= (1usize << p.code_word_vars) - (1usize << p.pad_vars));
-
-            let (q, c, r) = security_s128(&p);
-            assert!(q >= 128.48, "wv={wv} S128 QROM@2^64 {q} < 128.48");
-            assert!(c >= 210.83, "wv={wv} S128 classical@2^64 {c} < 210.83");
-            assert!(r >= 274.83, "wv={wv} S128 RBR {r} < 274.83");
+            assert!(mask_off + crate::slab::zk_mask_block_slots::<Ext5>() <= (1usize << p.code_word_vars) - (1usize << p.pad_vars));
         }
         assert!(BaseFoldParams::standard128(8).is_none());
         assert!(BaseFoldParams::standard128(15).is_none());

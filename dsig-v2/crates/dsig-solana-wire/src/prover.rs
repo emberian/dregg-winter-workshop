@@ -1,4 +1,4 @@
-//! Host & Browser-WASM `SolanaKeccakSlab` v2 prover (`std` feature): builds single-instance
+//! Host & Browser-WASM `SolanaKeccakSlab` prover (`std` feature): builds single-instance
 //! (`B = 1`) and algebraically batched (`B = 2^{log_b}`, `1 <= B <= 8`) Lean `WPRG` + `ShoutRead`
 //! + `PublicIO` proofs over both:
 //! * [`SolanaSecurityTier::Everyday80`] (`Ext3 = GF(2^192)`, `32 B` Keccak-256 Merkle digests,
@@ -152,6 +152,16 @@ trait ProverTier: Sync {
     fn record_inner_round(f: [Self::F; 2], c: [Self::F; 2], w: [Self::F; 2], m: [Self::F; 2], r: Self::F);
     #[cfg(test)]
     fn forge_mask_sum_override() -> Option<Self::F>;
+    /// Tests: a value added to the outer mask's `a0` in the rounds, its sum and its evaluation
+    /// but not in the committed coefficients.
+    #[cfg(test)]
+    fn uncommitted_outer_mask_shift() -> Option<Self::F>;
+    /// Tests: the values to send for outer round `k` in place of the computed ones.
+    #[cfg(test)]
+    fn scripted_outer_round(k: usize) -> Option<[Self::F; 3]>;
+    /// Tests: an outer round's zero-check values without the mask, what was sent, its challenge.
+    #[cfg(test)]
+    fn record_outer_round(g: [Self::F; 3], sent: [Self::F; 3], r: Self::F);
 }
 
 struct ProverE80;
@@ -214,6 +224,21 @@ impl ProverTier for ProverE80 {
     fn forge_mask_sum_override() -> Option<Ext3> {
         hvzk_tests::FORGE_MASK_SUM.with(|f| f.get())
     }
+
+    #[cfg(test)]
+    fn uncommitted_outer_mask_shift() -> Option<Ext3> {
+        hvzk_tests::UNCOMMITTED_OUTER_SHIFT.with(|f| f.get())
+    }
+
+    #[cfg(test)]
+    fn scripted_outer_round(k: usize) -> Option<[Ext3; 3]> {
+        hvzk_tests::OUTER_SCRIPT.with(|s| s.borrow().as_ref().map(|rounds| rounds[k]))
+    }
+
+    #[cfg(test)]
+    fn record_outer_round(g: [Ext3; 3], sent: [Ext3; 3], r: Ext3) {
+        hvzk_tests::OUTER_TRACE.with(|tr| tr.borrow_mut().push(hvzk_tests::OuterRound { g, sent, r }));
+    }
 }
 
 struct ProverS128;
@@ -266,6 +291,19 @@ impl ProverTier for ProverS128 {
     fn forge_mask_sum_override() -> Option<Ext5> {
         None
     }
+
+    #[cfg(test)]
+    fn uncommitted_outer_mask_shift() -> Option<Ext5> {
+        None
+    }
+
+    #[cfg(test)]
+    fn scripted_outer_round(_k: usize) -> Option<[Ext5; 3]> {
+        None
+    }
+
+    #[cfg(test)]
+    fn record_outer_round(_g: [Ext5; 3], _sent: [Ext5; 3], _r: Ext5) {}
 }
 
 /// Complete Merkle tree for smaller inner BaseFold stages (`O(2^h * DIGEST_BYTES)` packed bytes).
@@ -1180,7 +1218,7 @@ pub(crate) fn masked_inner_sumcheck<F: SlabExt>(
     (rho, m_tbl[0], (mask.a0 * p) ^ acc)
 }
 
-/// Output of the host prover: canonical v2 binary proof + digests for Solana instructions.
+/// Output of the host prover: canonical binary proof + digests for Solana instructions.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProvedSlab {
     pub proof_bytes: Vec<u8>,
@@ -1360,12 +1398,115 @@ fn shift_bilinear_f<F: SlabExt>(op: LeanShiftOp, eq_r_j: &[F; 64], eq_rho_j: &[F
     acc
 }
 
+/// The HVZK mask polynomial of the outer zero-check over [`SlabExt`]:
+/// `g(x) = a0 prod x_i + sum_k (d_k + c_k x_k^2 + b_k x_k^3) prod_(i != k) x_i`, its coefficients
+/// in the order `a0, d, c, b` ([`zk_outer_mask_monomials_with`]).
+pub(crate) struct OuterMask<F: SlabExt> {
+    a0: F,
+    d: Vec<F>,
+    c: Vec<F>,
+    b: Vec<F>,
+}
+
+impl<F: SlabExt> OuterMask<F> {
+    pub(crate) fn new(coeffs: &[F], n: usize) -> Self {
+        assert_eq!(coeffs.len(), zk_outer_mask_coeff_count(n));
+        Self {
+            a0: coeffs[0],
+            d: coeffs[1..1 + n].to_vec(),
+            c: coeffs[1 + n..1 + 2 * n].to_vec(),
+            b: coeffs[1 + 2 * n..].to_vec(),
+        }
+    }
+
+    /// `sum_x g(x)` over the hypercube: `a0 + sum_k (c_k + b_k)`.
+    pub(crate) fn hypercube_sum(&self) -> F {
+        self.c.iter().zip(&self.b).fold(self.a0, |acc, (&c, &b)| acc ^ c ^ b)
+    }
+}
+
+/// The outer mask through the zero-check's rounds. With `p = prod_(j < k) r_j`, round `k`'s
+/// polynomial of the mask is `M_k(X) = p (d_k + c_k X^2 + b_k X^3) + X L_k`,
+/// `L_k = a0 p + acc_k + p sum_(j > k) (c_j + b_j)` and
+/// `acc_k = sum_(j < k) (d_j + c_j r_j^2 + b_j r_j^3) prod_(i < k, i != j) r_i`.
+pub(crate) struct OuterMaskRun<'a, F: SlabExt> {
+    mask: &'a OuterMask<F>,
+    lambda: F,
+    k: usize,
+    p: F,
+    acc: F,
+    later: F,
+}
+
+impl<'a, F: SlabExt> OuterMaskRun<'a, F> {
+    pub(crate) fn new(mask: &'a OuterMask<F>, lambda: F) -> Self {
+        let later = mask.c.iter().zip(&mask.b).skip(1).fold(F::ZERO, |acc, (&c, &b)| acc ^ c ^ b);
+        Self { mask, lambda, k: 0, p: F::ONE, acc: F::ZERO, later }
+    }
+
+    /// `lambda M_k` at the round's three points `0, X_0, X_0 + 1` (`X_0^2 = X_0 + 1`, `X_0^3 = 1`).
+    fn message(&self) -> [F; 3] {
+        let (d, c, b) = (self.mask.d[self.k], self.mask.c[self.k], self.mask.b[self.k]);
+        let l = (self.mask.a0 * self.p) ^ self.acc ^ (self.p * self.later);
+        let (cx, lx, u) = (c.mul_x0(), l.mul_x0(), d ^ b);
+        [
+            self.lambda * (self.p * d),
+            self.lambda * ((self.p * (u ^ cx ^ c)) ^ lx),
+            self.lambda * ((self.p * (u ^ cx)) ^ lx ^ l),
+        ]
+    }
+
+    fn bind(&mut self, r: F) {
+        let (d, c, b) = (self.mask.d[self.k], self.mask.c[self.k], self.mask.b[self.k]);
+        let r2 = r * r;
+        self.acc = (r * self.acc) ^ (self.p * (d ^ (c * r2) ^ (b * r2 * r)));
+        self.p *= r;
+        self.k += 1;
+        if self.k < self.mask.d.len() {
+            self.later ^= self.mask.c[self.k] ^ self.mask.b[self.k];
+        }
+    }
+
+    /// `g(r)` once every variable is bound.
+    fn eval(&self) -> F {
+        (self.mask.a0 * self.p) ^ self.acc
+    }
+}
+
+/// Send one outer round: the zero-check's values at `0, X_0, X_0 + 1` plus the mask's, then the
+/// round's challenge, at which the mask is bound.
+fn send_outer_round<P: ProverTier>(
+    t: &mut P::T,
+    proof: &mut Vec<u8>,
+    mask: &mut OuterMaskRun<'_, P::F>,
+    g: [P::F; 3],
+) -> P::F {
+    let h = HostKeccak256;
+    let m = mask.message();
+    let sent = [g[0] ^ m[0], g[1] ^ m[1], g[2] ^ m[2]];
+    #[cfg(test)]
+    let sent = P::scripted_outer_round(mask.k).unwrap_or(sent);
+    for v in sent {
+        P::push_elem(v, proof);
+    }
+    t.absorb_elems(&h, TAG_OUTER_RD, &sent);
+    let r = t.challenge(&h);
+    #[cfg(test)]
+    P::record_outer_round(g, sent, r);
+    mask.bind(r);
+    r
+}
+
 /// Row-local 6-bit-round outer zerocheck (`s = 0..6`) followed by the remaining `rv_total + 1`
 /// rounds over the compact `2^{rv_total + 1}` folded table (`53x` less RAM than the `2^{6+rv+1}` table!).
+/// Every round carries the outer mask ([`OuterMaskRun`]); the last value returned is the mask's
+/// evaluation at the outer point.
 #[allow(clippy::too_many_arguments)]
 fn run_outer_zerocheck<P: ProverTier>(
     t: &mut P::T,
     proof: &mut Vec<u8>,
+    mask: &OuterMask<P::F>,
+    lambda: P::F,
     rows: &[HostRow],
     data_words: &[u64],
     blind_words: &[u64],
@@ -1375,8 +1516,9 @@ fn run_outer_zerocheck<P: ProverTier>(
     rv_total: usize,
     mv: usize,
     quad_stride: usize,
-) -> (Vec<P::F>, [P::F; 3]) {
+) -> (Vec<P::F>, [P::F; 3], P::F) {
     let h = HostKeccak256;
+    let mut mask = OuterMaskRun::new(mask, lambda);
     let single_words = 1usize << wv_s;
     let mut tau_j = [P::F::ZERO; 6];
     let mut tau_i = vec![P::F::ZERO; rv_s];
@@ -1439,11 +1581,7 @@ fn run_outer_zerocheck<P: ProverTier>(
             g2 ^= ex * acc[k];
             g3 ^= (ex ^ de) * acc[k];
         }
-        P::push_elem(g0, proof);
-        P::push_elem(g2, proof);
-        P::push_elem(g3, proof);
-        t.absorb_elems(&h, TAG_OUTER_RD, &[g0, g2, g3]);
-        let r0 = t.challenge(&h);
+        let r0 = send_outer_round::<P>(t, proof, &mut mask, [g0, g2, g3]);
         r_outer.push(r0);
         eq_j = fold_ext_vec(&eq_j, r0);
     }
@@ -1511,11 +1649,7 @@ fn run_outer_zerocheck<P: ProverTier>(
             g2 ^= ex * s2;
             g3 ^= (ex ^ de) * s3;
         }
-        P::push_elem(g0, proof);
-        P::push_elem(g2, proof);
-        P::push_elem(g3, proof);
-        t.absorb_elems(&h, TAG_OUTER_RD, &[g0, g2, g3]);
-        let r1 = t.challenge(&h);
+        let r1 = send_outer_round::<P>(t, proof, &mut mask, [g0, g2, g3]);
         r_outer.push(r1);
         eq_j = fold_ext_vec(&eq_j, r1);
     }
@@ -1606,11 +1740,7 @@ fn run_outer_zerocheck<P: ProverTier>(
             g2 ^= ei * r2;
             g3 ^= ei * r3;
         }
-        P::push_elem(g0, proof);
-        P::push_elem(g2, proof);
-        P::push_elem(g3, proof);
-        t.absorb_elems(&h, TAG_OUTER_RD, &[g0, g2, g3]);
-        let r_s = t.challenge(&h);
+        let r_s = send_outer_round::<P>(t, proof, &mut mask, [g0, g2, g3]);
         r_outer.push(r_s);
         eq_j = fold_ext_vec(&eq_j, r_s);
     }
@@ -1659,18 +1789,14 @@ fn run_outer_zerocheck<P: ProverTier>(
             g2 ^= ex * ((ax * bx) ^ cx);
             g3 ^= (ex ^ de) * (((ax ^ da) * (bx ^ db)) ^ (cx ^ dc));
         }
-        P::push_elem(g0, proof);
-        P::push_elem(g2, proof);
-        P::push_elem(g3, proof);
-        t.absorb_elems(&h, TAG_OUTER_RD, &[g0, g2, g3]);
-        let r = t.challenge(&h);
+        let r = send_outer_round::<P>(t, proof, &mut mask, [g0, g2, g3]);
         r_outer.push(r);
         e_tbl = fold_ext_vec(&e_tbl, r);
         a_tbl = fold_ext_vec(&a_tbl, r);
         b_tbl = fold_ext_vec(&b_tbl, r);
         c_tbl = fold_ext_vec(&c_tbl, r);
     }
-    (r_outer, [a_tbl[0], b_tbl[0], c_tbl[0]])
+    (r_outer, [a_tbl[0], b_tbl[0], c_tbl[0]], mask.eval())
 }
 
 /// Op-bucketed 6-bit-round inner sumcheck (`s = 0..6`), then materialized `2^{wv_total + 1}`
@@ -2091,11 +2217,16 @@ fn prove_solana_slab_batch_tier<P: ProverTier>(
         let mask_coeffs: Vec<P::F> = (0..zk_mask_coeff_count(inner_vars))
             .map(|_| P::next_elem(&mut rng))
             .collect();
+        let outer_vars = 6 + rv_total + 1;
+        let outer_mask_coeffs: Vec<P::F> = (0..zk_outer_mask_coeff_count(outer_vars))
+            .map(|_| P::next_elem(&mut rng))
+            .collect();
         let mask_off = zk_mask_offset(m);
-        assert!(half_words << 1 <= mask_off && mask_off + P::F::LIMBS * ZK_MASK_MAX_COEFFS <= pad_start);
-        for (v, coeff) in mask_coeffs.iter().enumerate() {
+        assert!(half_words << 1 <= mask_off && mask_off + zk_mask_block_slots::<P::F>() <= pad_start);
+        let slots = (0..).zip(&mask_coeffs).chain((ZK_OUTER_MASK_BASE..).zip(&outer_mask_coeffs));
+        for (slot, coeff) in slots {
             for limb in 0..P::F::LIMBS {
-                p_m[mask_off + ((limb << 6) | v)] = GF2_64(coeff.limb(limb));
+                p_m[mask_off + zk_mask_slot::<P::F>(slot, limb)] = GF2_64(coeff.limb(limb));
             }
         }
         let omega: Vec<P::F> = (0..(1usize << m)).map(|_| P::next_elem(&mut rng)).collect();
@@ -2129,7 +2260,7 @@ fn prove_solana_slab_batch_tier<P: ProverTier>(
         };
         let root0 = upper_tree.root();
 
-        // Assemble v2 proof header + batched public I/O blocks.
+        // Assemble the proof header + batched public I/O blocks.
         let mut proof = Vec::with_capacity(if P::DIGEST_BYTES == 48 { 280_000 } else { 120_000 });
         proof.extend_from_slice(PROOF_MAGIC);
         proof.push(PROOF_VERSION);
@@ -2152,10 +2283,26 @@ fn prove_solana_slab_batch_tier<P: ProverTier>(
         let sub_total = wv_total - 2;
         let quad_stride = 1usize << sub_total;
 
-        // 1. WPRG Outer Zerocheck (streaming 6 bit rounds -> compact `2^{rv_total + 1}` tail).
-        let (r_outer, finals) = run_outer_zerocheck::<P>(
+        // 1. WPRG Outer Zerocheck (streaming 6 bit rounds -> compact `2^{rv_total + 1}` tail) on
+        // `eq (a b + c) + lambda g`, `g` the committed outer mask: its hypercube sum first, then
+        // `lambda`, then the rounds.
+        #[cfg(not(test))]
+        let outer_mask = OuterMask::new(&outer_mask_coeffs, outer_vars);
+        #[cfg(test)]
+        let outer_mask = {
+            let mut shifted = outer_mask_coeffs.clone();
+            shifted[0] ^= P::uncommitted_outer_mask_shift().unwrap_or(P::F::ZERO);
+            OuterMask::new(&shifted, outer_vars)
+        };
+        let outer_mask_sum = outer_mask.hypercube_sum();
+        P::push_elem(outer_mask_sum, &mut proof);
+        t.absorb_elems(&h, TAG_ZK_OUTER_SUM, &[outer_mask_sum]);
+        let outer_lambda = t.challenge_nonzero(&h);
+        let (r_outer, finals, outer_mask_eval) = run_outer_zerocheck::<P>(
             &mut t,
             &mut proof,
+            &outer_mask,
+            outer_lambda,
             rows.as_ref().unwrap(),
             &data_words,
             &blind_words,
@@ -2170,7 +2317,13 @@ fn prove_solana_slab_batch_tier<P: ProverTier>(
             P::push_elem(f, &mut proof);
         }
         t.absorb_elems(&h, TAG_OUTER_FIN, &finals);
+        P::push_elem(outer_mask_eval, &mut proof);
+        t.absorb_elems(&h, TAG_ZK_OUTER_EVAL, &[outer_mask_eval]);
         let gamma_word = t.challenge_nonzero(&h);
+        // A zero challenge would leave the rounds after it without their mask terms.
+        if r_outer.iter().any(|r| r.is_zero()) {
+            continue;
+        }
 
         let r_j = &r_outer[0..6];
         let r_i = &r_outer[6..6 + rv_s];
@@ -2438,13 +2591,20 @@ fn prove_solana_slab_batch_tier<P: ProverTier>(
             w_rs[y] = eval_phi_f(alpha_rs, eq_zhi[y]);
         }
         drop(eq_zhi);
-        let mut mono = [P::F::ZERO; ZK_MASK_MAX_COEFFS];
-        zk_mask_monomials_f(&rho, &mut mono);
-        for v in 0..mask_coeffs.len() {
+        // The mask block's weight: `mu` times the inner mask's monomials at `rho` and `mu^2`
+        // times the outer mask's at the outer point, each on its coefficient's limb slots.
+        zk_mask_monomials_with(&rho, |v, mono| {
             for limb in 0..P::F::LIMBS {
-                w_rs[mask_off + ((limb << 6) | v)] = zk_mu * P::F::limb_basis(limb) * mono[v];
+                w_rs[mask_off + zk_mask_slot::<P::F>(v, limb)] = zk_mu * P::F::limb_basis(limb) * mono;
             }
-        }
+        });
+        let zk_mu2 = zk_mu.square();
+        zk_outer_mask_monomials_with(&r_outer, |v, mono| {
+            for limb in 0..P::F::LIMBS {
+                w_rs[mask_off + zk_mask_slot::<P::F>(ZK_OUTER_MASK_BASE + v, limb)] =
+                    zk_mu2 * P::F::limb_basis(limb) * mono;
+            }
+        });
         // The mask joins the committed word by the affine combiner ([CWYZ26]), as a fold does:
         // `m + (gamma + delta Y) omega` on the step-0 domain, `Y` its coordinate. The sum-check runs
         // on `m + gamma omega + delta T` (`T` the values of `low(Y omega)`) against the claim
@@ -3425,8 +3585,7 @@ mod hvzk_tests {
     use crate::field::{eq_at_index, fill_eq_table, quad_next_claim};
     use crate::pcs::{TIER_EVERYDAY80, TIER_STANDARD128};
     use crate::slab::{
-        verify_crank_step, zk_mask_limb_basis, zk_mask_monomials, zk_mask_weight_mle,
-        zk_mask_weight_mle_f,
+        verify_crank_step, zk_mask_limb_basis, zk_mask_monomials, zk_mask_weights_f,
     };
     use core::cell::{Cell, RefCell};
 
@@ -3439,10 +3598,22 @@ mod hvzk_tests {
         pub r: Ext3,
     }
 
+    /// One outer round: the zero-check's values at `0, X_0, X_0 + 1` without the mask, the values
+    /// sent, and the round's challenge.
+    #[derive(Clone, Copy)]
+    pub(super) struct OuterRound {
+        pub g: [Ext3; 3],
+        pub sent: [Ext3; 3],
+        pub r: Ext3,
+    }
+
     std::thread_local! {
         pub(super) static INNER_TRACE: RefCell<Vec<RoundTrace>> = const { RefCell::new(Vec::new()) };
         pub(super) static TAPE_TRACE: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
         pub(super) static FORGE_MASK_SUM: Cell<Option<Ext3>> = const { Cell::new(None) };
+        pub(super) static UNCOMMITTED_OUTER_SHIFT: Cell<Option<Ext3>> = const { Cell::new(None) };
+        pub(super) static OUTER_SCRIPT: RefCell<Option<Vec<[Ext3; 3]>>> = const { RefCell::new(None) };
+        pub(super) static OUTER_TRACE: RefCell<Vec<OuterRound>> = const { RefCell::new(Vec::new()) };
     }
 
     fn take_tape() -> Vec<u64> {
@@ -3509,54 +3680,73 @@ mod hvzk_tests {
         assert_eq!(claim, (w_rho * seg) ^ (lambda * g_eval));
     }
 
+    /// The mask block's two half weights against a dense fold of the block: the inner mask's
+    /// monomials times `mu` and the outer mask's times `mu^2`, each on its coefficient's limb
+    /// slots, folded over the low variables of a half; and a coefficient read back from its limb
+    /// slots against those weights is the coefficient times its monomial.
+    fn mask_block_weights_match_a_dense_fold<F: SlabExt>(mut next: impl FnMut() -> F) {
+        let (n_in, n_out) = (15, 24);
+        let rho: Vec<F> = (0..n_in).map(|_| next()).collect();
+        let r_outer: Vec<F> = (0..n_out).map(|_| next()).collect();
+        let mu = next();
+        let low = 6 + F::MASK_LIMB_VARS;
+        let half = 1usize << low;
+        let mut dense = vec![F::ZERO; 2 * half];
+        zk_mask_monomials_with(&rho, |v, m| {
+            for limb in 0..F::LIMBS {
+                dense[zk_mask_slot::<F>(v, limb)] = mu * F::limb_basis(limb) * m;
+            }
+        });
+        zk_outer_mask_monomials_with(&r_outer, |v, m| {
+            for limb in 0..F::LIMBS {
+                let at = zk_mask_slot::<F>(ZK_OUTER_MASK_BASE + v, limb);
+                assert_eq!(dense[at], F::ZERO, "the two masks' slots are disjoint");
+                dense[at] = mu.square() * F::limb_basis(limb) * m;
+            }
+        });
+        assert_eq!(zk_mask_block_slots::<F>(), 2 * half);
+        assert!(ZK_OUTER_MASK_BASE + zk_outer_mask_coeff_count(n_out) > ZK_MASK_MAX_COEFFS, "the outer mask reaches the second half");
+        // Committed coefficients against the weights: `mu g_in(rho) + mu^2 g_out(r_outer)`.
+        let c_in: Vec<F> = (0..zk_mask_coeff_count(n_in)).map(|_| next()).collect();
+        let c_out: Vec<F> = (0..zk_outer_mask_coeff_count(n_out)).map(|_| next()).collect();
+        let mut packed = F::ZERO;
+        for (slot, c) in (0..).zip(&c_in).chain((ZK_OUTER_MASK_BASE..).zip(&c_out)) {
+            for limb in 0..F::LIMBS {
+                packed ^= dense[zk_mask_slot::<F>(slot, limb)].mul_gf64(GF2_64(c.limb(limb)));
+            }
+        }
+        let (mut g_in, mut g_out) = (F::ZERO, F::ZERO);
+        zk_mask_monomials_with(&rho, |v, m| g_in ^= c_in[v] * m);
+        zk_outer_mask_monomials_with(&r_outer, |v, m| g_out ^= c_out[v] * m);
+        assert_eq!(packed, (mu * g_in) ^ (mu.square() * g_out));
+        // The outer mask's monomials are its evaluation's: `OuterMask` through its rounds.
+        let mask = OuterMask::new(&c_out, n_out);
+        let mut run = OuterMaskRun::new(&mask, F::ONE);
+        let mut claim = mask.hypercube_sum();
+        for &r in &r_outer {
+            let [m0, m2, m3] = run.message();
+            claim = crate::field::deg3_next_claim_f(claim, m0, m2, m3, r);
+            run.bind(r);
+        }
+        assert_eq!(run.eval(), g_out);
+        assert_eq!(claim, g_out, "the mask's rounds are a sum-check of its hypercube sum");
+        // The verifier's two values are the dense fold of each half.
+        let r_low: Vec<F> = (0..low).map(|_| next()).collect();
+        let fold = |part: &[F]| r_low.iter().fold(part.to_vec(), |cur, &r| fold_ext_vec(&cur, r))[0];
+        assert_eq!(zk_mask_weights_f(&rho, &r_outer, mu, &r_low), [fold(&dense[..half]), fold(&dense[half..])]);
+    }
+
     #[test]
-    fn mask_weight_mle_matches_dense_fold_and_limb_packing_for_ext3_and_ext5() {
+    fn mask_block_weights_match_a_dense_fold_for_ext3_and_ext5() {
         let mut rng = ext_rng(0xFA);
-        let n = 15;
-        let rho: Vec<Ext3> = (0..n).map(|_| rng.next_ext3()).collect();
-        let coeffs: Vec<Ext3> = (0..zk_mask_coeff_count(n)).map(|_| rng.next_ext3()).collect();
+        mask_block_weights_match_a_dense_fold::<Ext3>(|| rng.next_ext3());
+        mask_block_weights_match_a_dense_fold::<Ext5>(|| rng.next_ext5());
+        // The inner mask alone, in its `Ext3` monomial table.
+        let rho: Vec<Ext3> = (0..15).map(|_| rng.next_ext3()).collect();
         let mut mono = [Ext3::ZERO; ZK_MASK_MAX_COEFFS];
         zk_mask_monomials(&rho, &mut mono);
-        let mut dense_w = vec![Ext3::ZERO; 256];
-        let mut packed = Ext3::ZERO;
-        for (v, c) in coeffs.iter().enumerate() {
-            for limb in 0..3 {
-                let s = (limb << 6) | v;
-                dense_w[s] = zk_mask_limb_basis(limb) * mono[v];
-                packed ^= Ext3::from_gf64(GF2_64(c.0[limb])) * dense_w[s];
-            }
-        }
-        let direct = coeffs.iter().zip(&mono).fold(Ext3::ZERO, |acc, (&c, &mv)| acc ^ (c * mv));
-        assert_eq!(packed, direct);
-        let r8: Vec<Ext3> = (0..8).map(|_| rng.next_ext3()).collect();
-        let mut cur = dense_w;
-        for &r in &r8 {
-            cur = fold_ext_vec(&cur, r);
-        }
-        assert_eq!(cur[0], zk_mask_weight_mle(&rho, &r8));
-
-        // Ext5 (5 limbs in 512 slots, 9 low fold vars).
-        let rho5: Vec<Ext5> = (0..n).map(|_| rng.next_ext5()).collect();
-        let coeffs5: Vec<Ext5> = (0..zk_mask_coeff_count(n)).map(|_| rng.next_ext5()).collect();
-        let mut mono5 = [Ext5::ZERO; ZK_MASK_MAX_COEFFS];
-        zk_mask_monomials_f(&rho5, &mut mono5);
-        let mut dense_w5 = vec![Ext5::ZERO; 512];
-        let mut packed5 = Ext5::ZERO;
-        for (v, c) in coeffs5.iter().enumerate() {
-            for limb in 0..5 {
-                let s = (limb << 6) | v;
-                dense_w5[s] = Ext5::limb_basis(limb) * mono5[v];
-                packed5 ^= Ext5::from_gf64(GF2_64(c.0[limb])) * dense_w5[s];
-            }
-        }
-        let direct5 = coeffs5.iter().zip(&mono5).fold(Ext5::ZERO, |acc, (&c, &mv)| acc ^ (c * mv));
-        assert_eq!(packed5, direct5);
-        let r9: Vec<Ext5> = (0..9).map(|_| rng.next_ext5()).collect();
-        let mut cur5 = dense_w5;
-        for &r in &r9 {
-            cur5 = fold_ext_vec(&cur5, r);
-        }
-        assert_eq!(cur5[0], zk_mask_weight_mle_f(&rho5, &r9));
+        zk_mask_monomials_with(&rho, |v, m| assert_eq!(mono[v], m));
+        assert_eq!(zk_mask_limb_basis(2), Ext3::limb_basis(2));
     }
 
     fn secret_word_circuit() -> Vec<u8> {
@@ -3660,9 +3850,25 @@ mod hvzk_tests {
         assert_eq!(sorted.len(), residuals.len());
     }
 
-    /// The bytes of the outer rounds `run_outer_zerocheck` writes for the data words `words` with
-    /// all-zero blind rows, on the transcript of `proved` (its public header and stage-0 root).
-    fn outer_rounds_from_data_rows(vk: &VkView<'_>, proved: &ProvedSlab, words: &[u64]) -> Vec<u8> {
+    /// What a proof shows of the outer zero-check: the mask's hypercube sum, each round's three
+    /// values, and the mask's evaluation (after the three finals).
+    fn outer_view(vk: &VkView<'_>, proved: &ProvedSlab) -> (Ext3, Vec<[Ext3; 3]>, Ext3) {
+        let p = &proved.proof_bytes;
+        let off = 12 + ProverE80::DIGEST_BYTES + u16::from_le_bytes([p[10], p[11]]) as usize;
+        let at = |i: usize| Ext3::read_le(p, off + i * crate::field::EXT3_BYTES);
+        let rounds = 6 + vk.row_vars() + 1;
+        (at(0), (0..rounds).map(|k| [at(1 + 3 * k), at(2 + 3 * k), at(3 + 3 * k)]).collect(), at(1 + 3 * rounds + 3))
+    }
+
+    /// The outer zero-check run for the data words `words` with all-zero blind rows and an
+    /// all-zero mask on the public transcript of `proved` (its header, stage-0 root and mask sum),
+    /// sending `script`'s rounds when given: the mask's scalar `lambda` and each round.
+    fn replay_outer(
+        vk: &VkView<'_>,
+        proved: &ProvedSlab,
+        words: &[u64],
+        script: Option<Vec<[Ext3; 3]>>,
+    ) -> (Ext3, Vec<OuterRound>) {
         let tier = SolanaSecurityTier::Everyday80;
         let wv = vk.wprg.word_vars_for_tier(tier.tag());
         let rv = vk.row_vars();
@@ -3675,12 +3881,19 @@ mod hvzk_tests {
         t.absorb_u64_val(&h, TAG_BATCH, 1);
         t.absorb_bytes(&h, TAG_PARAMS, &params.descriptor());
         t.absorb_bytes(&h, TAG_ROOT0, &p[12..12 + ProverE80::DIGEST_BYTES]);
+        t.absorb_elems(&h, TAG_ZK_OUTER_SUM, &[outer_view(vk, proved).0]);
+        let lambda = t.challenge_nonzero(&h);
         let mut data_words = vec![0u64; 1 << wv];
         data_words[..words.len()].copy_from_slice(words);
-        let mut out = Vec::new();
+        let outer_vars = 6 + rv + 1;
+        let no_mask = OuterMask::new(&vec![Ext3::ZERO; zk_outer_mask_coeff_count(outer_vars)], outer_vars);
+        OUTER_SCRIPT.with(|s| *s.borrow_mut() = script);
+        OUTER_TRACE.with(|tr| tr.borrow_mut().clear());
         run_outer_zerocheck::<ProverE80>(
             &mut t,
-            &mut out,
+            &mut Vec::new(),
+            &no_mask,
+            lambda,
             &host_rows(vk),
             &data_words,
             &vec![0u64; 1 << wv],
@@ -3691,35 +3904,157 @@ mod hvzk_tests {
             rv.min(wv - 2),
             1 << (wv - 2),
         );
-        out
+        OUTER_SCRIPT.with(|s| *s.borrow_mut() = None);
+        (lambda, OUTER_TRACE.with(|tr| core::mem::take(&mut *tr.borrow_mut())))
+    }
+
+    /// The one outer mask (coefficients `a0, d, c, b`) with hypercube sum `sum` whose rounds,
+    /// times `lambda`, are the differences `sent - g` of `rounds`. Round `k` fixes `d_k` at the
+    /// point `0` and `(c_k, b_k)` at `X_0, X_0 + 1`, where they enter as `c_k + (X_0 + 1) b_k`
+    /// and `c_k + X_0 b_k`; `a0` is what the sum leaves.
+    fn explain_outer(sum: Ext3, lambda: Ext3, rounds: &[OuterRound]) -> Vec<Ext3> {
+        let n = rounds.len();
+        let (w, w2) = (Ext3::X0, Ext3::X0_PLUS_ONE);
+        let l_inv = lambda.inverse();
+        let (mut d, mut c, mut b) = (vec![Ext3::ZERO; n], vec![Ext3::ZERO; n], vec![Ext3::ZERO; n]);
+        let (mut p, mut acc, mut before) = (Ext3::ONE, Ext3::ZERO, Ext3::ZERO);
+        for (k, round) in rounds.iter().enumerate() {
+            let m: [Ext3; 3] = core::array::from_fn(|i| (round.sent[i] ^ round.g[i]) * l_inv);
+            let p_inv = p.inverse();
+            let rest = (p * (sum ^ before)) ^ acc;
+            d[k] = m[0] * p_inv;
+            let at_w = (m[1] ^ m[0] ^ (w * rest)) * p_inv;
+            let at_w2 = (m[2] ^ m[0] ^ (w2 * rest)) * p_inv;
+            b[k] = at_w ^ at_w2;
+            c[k] = at_w ^ (w2 * b[k]);
+            before ^= c[k] ^ b[k];
+            let r = round.r;
+            acc = (r * acc) ^ (p * (d[k] ^ (c[k] * r * r) ^ (b[k] * r * r * r)));
+            p *= r;
+        }
+        core::iter::once(sum ^ before).chain(d).chain(c).chain(b).collect()
+    }
+
+    /// The row `w0 & w1 = w2` reads two private words; `w` and `other` are two witnesses of one
+    /// statement (the public word `w2 = 0`).
+    fn private_operand_witnesses() -> (Vec<u8>, [u64; 4], [u64; 4]) {
+        let (vk_payload, _) = encode_vk_payload(&secret_word_circuit(), &[], &[]);
+        let w = [0x5555_5555_5555_5555u64, 0xAAAA_AAAA_AAAA_AAAA, 0, 7];
+        let other = [0x0F0F_0F0F_0F0F_0F0Fu64, 0xF0F0_F0F0_F0F0_F0F0, 0, 7];
+        (vk_payload, w, other)
     }
 
     /// The outer zero-check's rounds are part of a proof's view, so they must not follow from the
-    /// data rows and the public transcript: the row `w0 & w1 = w2` reads two private words, and the
-    /// rounds recomputed from the proved witness with no blind rows must differ from the proof's
-    /// in every round.
+    /// data rows and the public transcript: recomputed from the proved witness, or from another
+    /// witness of the statement, with no blind rows and no mask, every round differs from the
+    /// one sent.
     #[test]
     fn outer_rounds_do_not_follow_from_the_data_rows() {
-        let (vk_payload, _) = encode_vk_payload(&secret_word_circuit(), &[], &[]);
+        let (vk_payload, w, other) = private_operand_witnesses();
         let vk = VkView::parse(&vk_payload).unwrap();
-        // Two witnesses of one statement (the public word `w2 = 0`).
-        let w = [0x5555_5555_5555_5555u64, 0xAAAA_AAAA_AAAA_AAAA, 0, 7];
-        let other = [0x0F0F_0F0F_0F0F_0F0Fu64, 0xF0F0_F0F0_F0F0_F0F0, 0, 7];
         let proved = prove_solana_slab(&vk_payload, &w, &[(2, 0)], &[0x31; 32]);
         host_verify(&vk_payload, &proved).expect("the proof verifies");
-        let p = &proved.proof_bytes;
-        let off = 12 + ProverE80::DIGEST_BYTES + u16::from_le_bytes([p[10], p[11]]) as usize;
-        let round = 3 * crate::field::EXT3_BYTES;
-        let rounds = 6 + vk.row_vars() + 1;
-        let sent = &p[off..off + rounds * round];
-        let from_rows = outer_rounds_from_data_rows(&vk, &proved, &w);
-        let from_other = outer_rounds_from_data_rows(&vk, &proved, &other);
-        let same = |x: &[u8]| (0..rounds).filter(|k| x[k * round..(k + 1) * round] == sent[k * round..(k + 1) * round]).count();
+        let (_, sent, _) = outer_view(&vk, &proved);
+        let same = |words: &[u64]| {
+            let (_, rounds) = replay_outer(&vk, &proved, words, None);
+            rounds.iter().zip(&sent).filter(|(r, s)| r.sent == **s).count()
+        };
         assert_eq!(
-            (same(&from_rows), same(&from_other)),
+            (same(&w), same(&other)),
             (0, 0),
-            "of {rounds} outer rounds, the proved witness's data rows alone give this many of the sent ones, and another witness of the same statement this many"
+            "of {} outer rounds, the proved witness's data rows alone give this many of the sent ones, and another witness of the same statement this many",
+            sent.len()
         );
+    }
+
+    /// What a proof sends in the outer rounds is what any witness of the statement sends under
+    /// some mask: on the proof's own challenges, each witness's zero-check rounds (with other
+    /// blind rows than the prover's) differ from the sent ones by `lambda` times the rounds of
+    /// one mask with the sent hypercube sum. So the rounds and the sum together are as likely
+    /// under one witness as under another.
+    #[test]
+    fn outer_rounds_are_explained_by_a_mask_for_every_witness() {
+        let (vk_payload, w, other) = private_operand_witnesses();
+        let vk = VkView::parse(&vk_payload).unwrap();
+        let proved = prove_solana_slab(&vk_payload, &w, &[(2, 0)], &[0x32; 32]);
+        host_verify(&vk_payload, &proved).expect("the proof verifies");
+        let (sum, sent, _) = outer_view(&vk, &proved);
+        let mut challenges = Vec::new();
+        for words in [&w, &other] {
+            let (lambda, rounds) = replay_outer(&vk, &proved, words, Some(sent.clone()));
+            assert_eq!(rounds.len(), sent.len());
+            let coeffs = explain_outer(sum, lambda, &rounds);
+            let mask = OuterMask::new(&coeffs, rounds.len());
+            assert_eq!(mask.hypercube_sum(), sum);
+            let mut run = OuterMaskRun::new(&mask, lambda);
+            for (k, round) in rounds.iter().enumerate() {
+                let m = run.message();
+                assert_eq!([round.g[0] ^ m[0], round.g[1] ^ m[1], round.g[2] ^ m[2]], sent[k], "round {k}");
+                run.bind(round.r);
+            }
+            challenges.push(rounds.iter().map(|r| r.r).collect::<Vec<_>>());
+        }
+        assert_eq!(challenges[0], challenges[1]);
+        // The two witnesses' rounds are not the same rounds: the masks that explain them differ.
+        let g = |words: &[u64]| replay_outer(&vk, &proved, words, Some(sent.clone())).1.iter().map(|r| r.g).collect::<Vec<_>>();
+        assert_ne!(g(&w), g(&other));
+    }
+
+    /// The outer values a proof sends fix its mask: the one mask [`explain_outer`] finds from the
+    /// prover's own rounds has the sent sum and, at the outer point, the sent evaluation; and two
+    /// proofs of one witness have different masks.
+    #[test]
+    fn sent_outer_values_determine_the_committed_mask() {
+        let (vk_payload, w, _) = private_operand_witnesses();
+        let vk = VkView::parse(&vk_payload).unwrap();
+        let mut masks = Vec::new();
+        for entropy in [[0x33u8; 32], [0x34; 32]] {
+            OUTER_TRACE.with(|tr| tr.borrow_mut().clear());
+            let proved = prove_solana_slab(&vk_payload, &w, &[(2, 0)], &entropy);
+            let rounds = OUTER_TRACE.with(|tr| core::mem::take(&mut *tr.borrow_mut()));
+            let (sum, sent, eval) = outer_view(&vk, &proved);
+            // The last attempt's rounds are the proof's.
+            let rounds = &rounds[rounds.len() - sent.len()..];
+            assert!(rounds.iter().zip(&sent).all(|(r, s)| r.sent == *s));
+            let (lambda, _) = replay_outer(&vk, &proved, &w, None);
+            let coeffs = explain_outer(sum, lambda, rounds);
+            assert_eq!(coeffs.len(), zk_outer_mask_coeff_count(sent.len()));
+            let r: Vec<Ext3> = rounds.iter().map(|x| x.r).collect();
+            let mut at_r = Ext3::ZERO;
+            zk_outer_mask_monomials_with(&r, |v, m| at_r ^= coeffs[v] * m);
+            assert_eq!(at_r, eval);
+            assert!(rounds.iter().all(|x| x.g != x.sent));
+            masks.push(coeffs);
+        }
+        assert!(masks[0].iter().zip(&masks[1]).all(|(x, y)| x != y));
+    }
+
+    /// The outer mask of the rounds is the committed one: rounds, sum and evaluation of a mask
+    /// whose `a0` is not the committed `a0` pass the outer step and are refused by the opening.
+    #[test]
+    fn an_outer_mask_other_than_the_committed_one_is_refused() {
+        let (vk_payload, w, _) = private_operand_witnesses();
+        for (k, e) in [Ext3([1, 0, 0]), Ext3([0x5EED, 0xC0DE, 0xF00D])].into_iter().enumerate() {
+            UNCOMMITTED_OUTER_SHIFT.with(|f| f.set(Some(e)));
+            let shifted = prove_solana_slab(&vk_payload, &w, &[(2, 0)], &[0x50 + k as u8; 32]);
+            UNCOMMITTED_OUTER_SHIFT.with(|f| f.set(None));
+            let _ = (take_trace(), take_tape());
+            assert_eq!(host_verify_at(&vk_payload, &shifted), Err((STEP_BF_WFINAL, ERR_BASEFOLD_SUMCHECK)));
+        }
+        let honest = prove_solana_slab(&vk_payload, &w, &[(2, 0)], &[0x50; 32]);
+        let _ = (take_trace(), take_tape());
+        host_verify(&vk_payload, &honest).expect("the committed mask verifies");
+        // A changed evaluation alone fails the outer step's own check.
+        let vk = VkView::parse(&vk_payload).unwrap();
+        let mut changed = honest.clone();
+        let p = &changed.proof_bytes;
+        let off = 12 + ProverE80::DIGEST_BYTES + u16::from_le_bytes([p[10], p[11]]) as usize;
+        let eval_at = off + (1 + 3 * (6 + vk.row_vars() + 1) + 3) * crate::field::EXT3_BYTES;
+        changed.proof_bytes[eval_at] ^= 1;
+        assert_eq!(host_verify_at(&vk_payload, &changed), Err((STEP_OUTER, ERR_OUTER_SUMCHECK)));
+        let mut changed = honest;
+        changed.proof_bytes[off] ^= 1;
+        assert_eq!(host_verify_at(&vk_payload, &changed), Err((STEP_OUTER, ERR_OUTER_SUMCHECK)));
     }
 
     #[test]
@@ -3735,8 +4070,8 @@ mod hvzk_tests {
         let p = BaseFoldParams::everyday80(8).unwrap();
         assert_eq!(p.code_word_vars, 11);
         let n = 6 + 8 + 1;
-        assert!(zk_mask_offset(11) + ZK_MASK_SLOTS <= (1 << 11) - (1 << p.pad_vars));
-        assert!(zk_mask_coeff_count(n) <= ZK_MASK_MAX_COEFFS);
+        assert!(zk_mask_offset(11) + zk_mask_block_slots::<Ext3>() <= (1 << 11) - (1 << p.pad_vars));
+        assert!(zk_mask_coeff_count(n) <= ZK_OUTER_MASK_BASE);
     }
 
     fn prove_secret(secret: u64, entropy: &[u8; 32]) -> (Vec<u8>, ProvedSlab, Vec<u64>) {

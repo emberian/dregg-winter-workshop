@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dreggference.Evm.KeccakSlabKernels
+import Dreggference.Evm.KeccakSlabTiers
 
 /-!
 # `Dreggference.Evm.KeccakSlabPcs` — the commitment phases of the EVM `SolanaKeccakSlab` verifier
@@ -841,11 +842,6 @@ def fFinal : EvmFn := {
       need (eEq (eXor (ldD (ld rSrcA) (ld rT1)) (ldI mHP (eShr (ld rT1) (ld rFv))))
         (eAnd (ld rT0) (pn m192))) errFinalPoly])]
 }
-
-/-- `(tier, log_inv_rate, queries at even code_word_vars, at odd, pow_bits)` of the `Ext3`-layout
-tiers (`pcs.rs`; `Everyday80`'s are the rows of `Dsig/ConcreteSecurity/SolanaOpening.lean`). -/
-def tierParams : List (Nat × Nat × Nat × Nat × Nat) :=
-  [(1, 4, 98, 109, 16), (3, 4, 174, 174, 20), (4, 4, 59, 59, 20), (5, 4, 43, 43, 22)]
 
 /-- `(word_vars, code_word_vars, final_vars, num_trees)` of `BaseFoldParams::everyday80`
 (pad 9, fold schedule `1, 2, 2, ...`). -/

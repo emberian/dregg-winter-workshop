@@ -1,12 +1,12 @@
-//! Gate between `BaseFoldParams::everyday80` and the Lean rows.
+//! Gate between `BaseFoldParams::for_tier` and the Lean rows.
 //!
-//! `lean/Dsig/ConcreteSecurity/SolanaOpening.lean` proves (`rows_check`) that every row meets
-//! `Everyday80` under the affine-combiner accounting over `GF(2^192)` and misses it with one query
-//! fewer, and prints one line per row under `#guard_msgs`, so the lines are Lean's output. This test
-//! requires every `Everyday80` shape the wire uses to be one of those rows (size, rate, final size,
-//! grinding, queries) and every row to be a shape the wire uses.
+//! `lean/Dsig/ConcreteSecurity/SolanaOpening.lean` proves (`rows_check`) that every row meets its
+//! tier's target under the affine-combiner accounting over the tier's challenge field and misses it
+//! with one query fewer, and prints one line per row under `#guard_msgs`, so the lines are Lean's
+//! output. This test requires every shape the wire uses, at every tier, to be one of those rows
+//! (target, size, rate, final size, grinding, queries) and every row to be a shape the wire uses.
 
-use dsig_solana_wire::pcs::BaseFoldParams;
+use dsig_solana_wire::pcs::{BaseFoldParams, SolanaSecurityTier};
 
 const LEAN: &str = include_str!("../../../lean/Dsig/ConcreteSecurity/SolanaOpening.lean");
 
@@ -34,15 +34,15 @@ fn guarded_lines(src: &str) -> Vec<&str> {
     out
 }
 
-/// `(m, rate, final, pow, queries)` of a Lean line.
-fn fields(line: &str) -> (usize, usize, usize, u32, usize) {
+/// `(target, m, rate, final, pow, queries)` of a Lean line.
+fn fields(line: &str) -> (&str, usize, usize, usize, u32, usize) {
     let get = |key: &str| -> &str {
         line.split_whitespace()
             .find_map(|kv| kv.strip_prefix(key).and_then(|v| v.strip_prefix('=')))
             .unwrap_or_else(|| panic!("{key} missing in {line}"))
     };
-    assert_eq!(get("target"), "e80", "{line}");
     (
+        get("target"),
         get("m").parse().unwrap(),
         get("rate").parse().unwrap(),
         get("final").parse().unwrap(),
@@ -51,18 +51,34 @@ fn fields(line: &str) -> (usize, usize, usize, u32, usize) {
     )
 }
 
+/// The Lean target (`Target.tag`) a tier claims.
+fn target(tier: SolanaSecurityTier) -> &'static str {
+    match tier {
+        SolanaSecurityTier::Everyday80 | SolanaSecurityTier::EvmUnique80 => "e80",
+        SolanaSecurityTier::Standard128 => "s128",
+        SolanaSecurityTier::EvmJohnson128 => "c128",
+        SolanaSecurityTier::EvmJohnson106 => "c106",
+    }
+}
+
 #[test]
-fn everyday80_shapes_are_the_lean_rows() {
+fn every_tiers_shapes_are_the_lean_rows() {
     let rows: Vec<_> = guarded_lines(LEAN).into_iter().map(fields).collect();
-    assert_eq!(rows.len(), 6, "one row per committed size 11..=16");
     let mut used = vec![false; rows.len()];
-    for wv in 8..=14 {
-        let p = BaseFoldParams::everyday80(wv).unwrap();
-        let shape = (p.code_word_vars, p.log_inv_rate, p.final_vars, p.pow_bits, p.queries);
-        let at = rows.iter().position(|r| *r == shape).unwrap_or_else(|| panic!("word_vars {wv}: {shape:?} is no Lean row"));
-        used[at] = true;
-        assert_eq!(p.fold_schedule[0], 1, "first tree folds once (the mask join is the other fold)");
-        assert!(p.fold_schedule[1..p.num_trees].iter().all(|&k| k == 2));
+    for tag in 1..=5 {
+        let tier = SolanaSecurityTier::from_tag(tag).unwrap();
+        let mut shapes = 0;
+        for p in (0..=20).filter_map(|wv| BaseFoldParams::for_tier(tier, wv)) {
+            let shape = (target(tier), p.code_word_vars, p.log_inv_rate, p.final_vars, p.pow_bits, p.queries);
+            let at = rows.iter().position(|r| *r == shape).unwrap_or_else(|| panic!("{tier:?}: {shape:?} is no Lean row"));
+            used[at] = true;
+            shapes += 1;
+            assert!(p.queries <= tier.queries(), "{tier:?}");
+            assert_eq!(p.fold_schedule[0], 1, "first tree folds once (the mask join is the other fold)");
+            assert!(p.fold_schedule[1..p.num_trees].iter().all(|&k| k == 2));
+            assert_eq!(p.fold_schedule[..p.num_trees].iter().sum::<usize>(), p.total_folds());
+        }
+        assert_eq!(shapes, if tier == SolanaSecurityTier::Standard128 { 6 } else { 7 }, "{tier:?}");
     }
     assert!(used.iter().all(|&u| u), "every Lean row is a shape the wire uses");
 }

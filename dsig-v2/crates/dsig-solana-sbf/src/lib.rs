@@ -2,11 +2,13 @@
 //! Lean-emitted 36-byte `WPRG` v1 word circuits with `ShoutRead` public table lookups and Lean
 //! `SLBC` v1/v2 circuits (`UniformRowBlock`, `ShoutRead`, `IntMul`, lowered to `SLIR`) over
 //! native `sol_keccak256` and the Wiedemann binary tower:
-//! * `Everyday80` (`TIER_EVERYDAY80 = 1`): `Ext3 = GF(2^192)`, `32 B` digests, `190` queries, `24`
-//!   PoW bits (`>= 81.22` QROM bits at `2^40` / `>= 108.99` classical ROM bits at `2^64`).
+//! * `Everyday80` (`TIER_EVERYDAY80 = 1`): `Ext3 = GF(2^192)`, `32 B` digests (QROM error
+//!   `<= 2^-80` at `2^40` queries, classical `<= 2^-104` at `2^64`).
 //! * `Standard128` (`TIER_STANDARD128 = 2`): `Ext5 = GF(2^320)`, `48 B` domain-separated
-//!   double-Keccak-256 digests, `307` queries, `20` PoW bits (`>= 128.48` QROM bits at `2^64` /
-//!   `>= 210.83` classical ROM bits at `2^64`).
+//!   double-Keccak-256 digests (QROM error `<= 2^-128` and classical `<= 2^-210`, both at `2^64`
+//!   queries).
+//!
+//! Rates, queries and grinding: `dsig_solana_wire::pcs`.
 
 #![cfg_attr(target_os = "solana", no_std)]
 

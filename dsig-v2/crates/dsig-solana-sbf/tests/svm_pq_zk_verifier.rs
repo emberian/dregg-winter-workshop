@@ -1564,10 +1564,11 @@ fn litesvm_sbfv3_adversarial_tamper_suite_batch_instance_and_all_phases() {
     h.close_stage(st_b2b).unwrap();
     println!("  [tamper PASS] Tampered batch instance b=2 pub_io rejected (both statements_root & transcript binding)");
 
-    // 3. All 7 cryptographic phase tamper checks on v2 proof!
+    // 3. One changed bit in each part of the proof, each refused by the step that reads it.
     let pub_io_len = 2 + 10 * pub_words.len();
     let outer_off = PROOF_HEADER_BYTES + pub_io_len;
-    let outer_bytes = (6 + rv + 1) * 72 + 72;
+    // The outer mask's sum, the rounds, the three finals, the outer mask's evaluation.
+    let outer_bytes = 24 + (6 + rv + 1) * 72 + 72 + 24;
     let shout_off = outer_off + outer_bytes;
     let shout_bytes = 24 + 8 * 48 + 24 + (4 + 5 + 6) * 72 + 3 * 48;
     let inner_off = shout_off + shout_bytes;
@@ -1576,11 +1577,15 @@ fn litesvm_sbfv3_adversarial_tamper_suite_batch_instance_and_all_phases() {
     let rs_off = inner_off + inner_bytes;
     let bf_off = rs_off + 64 * 24;
     let bf = dsig_solana_sbf::pcs::BaseFoldParams::everyday80(wv).unwrap();
-    let pow_off = bf_off + 24 + bf.total_folds() * 48 + (bf.num_trees - 1) * 32 + (1 << bf.final_vars) * 24;
+    // The mask join's two values, four values a fold round, the inner roots, the final
+    // coefficients and their high coefficient; then the grinding nonce.
+    let pow_off = bf_off + 2 * 24 + bf.total_folds() * 4 * 24 + (bf.num_trees - 1) * 32 + ((1 << bf.final_vars) + 1) * 24;
     let last_byte = proved.proof_bytes.len() - 1;
 
     for (case_idx, (name, flip_off, expect_err)) in [
-        ("tampered WPRG outer sumcheck", outer_off + 72, ERR_OUTER_SUMCHECK),
+        ("changed outer mask sum", outer_off, ERR_OUTER_SUMCHECK),
+        ("tampered WPRG outer sumcheck", outer_off + 24 + 72, ERR_OUTER_SUMCHECK),
+        ("changed outer mask evaluation", outer_off + outer_bytes - 24, ERR_OUTER_SUMCHECK),
         ("tampered ShoutRead v_read", shout_off, ERR_SHOUT_SUMCHECK),
         ("tampered unified inner sumcheck", inner_off, ERR_INNER_SUMCHECK),
         ("tampered Ring-Switching s[0]", rs_off, ERR_RING_SWITCH),
@@ -2194,7 +2199,7 @@ fn litesvm_sbfv3_standard128_roundtrip_mmr_and_downgrade_rejection() {
     let witness = [a, bv, a & bv, 0xDEAD_BEEF_9999_0001u64];
     let pub_words = [(2u16, a & bv)];
 
-    // 1. Prove under Standard128 (`Ext5`, 48 B double-Keccak digests, 307 queries, 20 PoW bits).
+    // 1. Prove under Standard128 (`Ext5`, 48 B double-Keccak digests).
     let s128 = prove_solana_slab_with_tier(
         &vk_payload,
         &witness,
@@ -2205,7 +2210,7 @@ fn litesvm_sbfv3_standard128_roundtrip_mmr_and_downgrade_rejection() {
     assert_eq!(s128.security_tier, TIER_STANDARD128);
     assert_eq!(s128.vk_digest, vk_digest);
     println!(
-        "\n=== Standard128 On-Chain SBF Test: proof={} B ({:.2} KiB), 307 queries, 20 PoW bits ===",
+        "\n=== Standard128 On-Chain SBF Test: proof={} B ({:.2} KiB) ===",
         s128.proof_bytes.len(),
         s128.proof_bytes.len() as f64 / 1024.0
     );

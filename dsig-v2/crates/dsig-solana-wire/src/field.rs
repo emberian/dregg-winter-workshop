@@ -805,9 +805,9 @@ impl MulAssign for Ext3 {
 /// Element `c0 + c1 Y + c2 Y^2 + c3 Y^3 + c4 Y^4` of `Ext5 = T_6[Y] / (Y^5 + Y^2 + 1)`
 /// (`|Ext5| = 2^320`, `40 B`; irreducible over `T_6 = GF(2^64)` since `gcd(5, 64) = 1`).
 ///
-/// Challenge field for `SolanaSecurityTier::Standard128` (`>= 128.48` `[CDHZ25]` QROM bits at
-/// `t = 2^64` queries and `>= 210.83` classical ROM bits at `t = 2^64` queries), reusing the exact
-/// same `T_6` `LOG16` / `EXP16` `.rodata` tables with zero extra static tables.
+/// Challenge field for `SolanaSecurityTier::Standard128` (QROM error `<= 2^-128` and
+/// classical `<= 2^-210`, both at `2^64` queries), reusing the exact same `T_6` `LOG16` / `EXP16`
+/// `.rodata` tables with zero extra static tables.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Ext5(pub [u64; 5]);
 

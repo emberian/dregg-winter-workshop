@@ -1,4 +1,4 @@
-//! Zero-alloc stateful cursor verifier for `SolanaKeccakSlab` v2 proofs (Lean `WPRG` + `ShoutRead`
+//! Zero-alloc stateful cursor verifier for `SolanaKeccakSlab` proofs of format [`PROOF_VERSION`] (Lean `WPRG` + `ShoutRead`
 //! + `PublicIO` + Multi-Statement Batching `B = 2^{log_b}` + Wiedemann-Tower Galois–Vandermonde
 //! Ring-Switching + Disjoint-Coset Interleaved ZK BaseFold) over both:
 //! * [`TIER_EVERYDAY80`] (`Ext3 = GF(2^192)`, `32 B` Keccak-256 Merkle digests, rate `1/16`, `98` queries at an
@@ -34,7 +34,9 @@ use crate::wire::*;
 use crate::wprg::{LeanShiftOp, MAX_ROW_VARS, MAX_WORD_VARS, VkView, WEIGHT_BUCKETS, bucket_amount};
 
 pub const PROOF_MAGIC: &[u8; 4] = b"SLAB";
-pub const PROOF_VERSION: u8 = 2;
+/// Format `3`: the outer zero-check carries a committed mask (its hypercube sum before the
+/// rounds, its evaluation after the finals), and the mask block holds both masks' coefficients.
+pub const PROOF_VERSION: u8 = 3;
 
 /// Maximum total word-index variables including batch axis (`wv_s + log_b <= 14`).
 pub const MAX_WORD_VARS_TOTAL: usize = MAX_WORD_VARS;
@@ -96,6 +98,8 @@ pub const TAG_PARAMS: u8 = 0x03;
 pub const TAG_ROOT0: u8 = 0x04;
 pub const TAG_OUTER_RD: u8 = 0x10;
 pub const TAG_OUTER_FIN: u8 = 0x11;
+pub const TAG_ZK_OUTER_SUM: u8 = 0x12;
+pub const TAG_ZK_OUTER_EVAL: u8 = 0x13;
 pub const TAG_SHOUT_VREAD: u8 = 0x20;
 pub const TAG_SHOUT_T_RD: u8 = 0x21;
 pub const TAG_SHOUT_EK: u8 = 0x22;
@@ -111,15 +115,16 @@ pub const TAG_BF_FINAL: u8 = 0x53;
 pub const TAG_ZK_MASK_SUM: u8 = 0x32;
 pub const TAG_ZK_MASK_EVAL: u8 = 0x33;
 
-/// Mask coefficient slots: up to `64` coefficients per `GF(2^64)` limb (`3` limbs for `Ext3`, `5` for `Ext5`).
+/// Coefficient slots of one half of the mask block, for each `GF(2^64)` limb.
 pub const ZK_MASK_MAX_COEFFS: usize = 64;
-/// `Everyday80` (`Ext3`) mask slot count (`3 * 64 = 192`).
-pub const ZK_MASK_SLOTS: usize = 3 * ZK_MASK_MAX_COEFFS;
-/// `Standard128` (`Ext5`) mask slot count (`5 * 64 = 320`).
-pub const ZK_MASK_SLOTS_S128: usize = 5 * ZK_MASK_MAX_COEFFS;
+/// The mask block numbers `2 * ZK_MASK_MAX_COEFFS` coefficient slots. The inner sumcheck's mask
+/// has its coefficients from slot `0`, the outer zero-check's from this slot.
+pub const ZK_OUTER_MASK_BASE: usize = 48;
 const MAX_INNER_VARS: usize = 6 + MAX_WORD_VARS_TOTAL + 1;
+const MAX_OUTER_VARS: usize = 6 + MAX_ROW_VARS_TOTAL + 1;
 
-const _: () = assert!(2 * MAX_INNER_VARS + 1 <= ZK_MASK_MAX_COEFFS);
+const _: () = assert!(2 * MAX_INNER_VARS + 1 <= ZK_OUTER_MASK_BASE);
+const _: () = assert!(ZK_OUTER_MASK_BASE + 3 * MAX_OUTER_VARS + 1 <= 2 * ZK_MASK_MAX_COEFFS);
 
 /// Number of mask coefficients for an inner sumcheck of `inner_vars` variables.
 #[inline(always)]
@@ -127,10 +132,31 @@ pub const fn zk_mask_coeff_count(inner_vars: usize) -> usize {
     2 * inner_vars + 1
 }
 
+/// Number of mask coefficients for an outer zero-check of `outer_vars` variables: `a0`, then
+/// `d_k`, `c_k`, `b_k` for each variable.
+#[inline(always)]
+pub const fn zk_outer_mask_coeff_count(outer_vars: usize) -> usize {
+    3 * outer_vars + 1
+}
+
 /// First `P_M` slot of the mask block: the bottom of the upper half of the `m`-variable code.
 #[inline(always)]
 pub const fn zk_mask_offset(code_word_vars: usize) -> usize {
     1usize << (code_word_vars - 1)
+}
+
+/// `P_M` slots the mask block spans: two halves, each `ZK_MASK_MAX_COEFFS` coefficients for each
+/// of the field's limb slots (`512` for `Ext3`, `1,024` for `Ext5`).
+#[inline(always)]
+pub const fn zk_mask_block_slots<F: SlabExt>() -> usize {
+    2usize << (6 + F::MASK_LIMB_VARS)
+}
+
+/// The `P_M` slot, from the block's first, of limb `limb` of the coefficient in slot `slot`: the
+/// low six bits of `slot`, then the limb, then the half.
+#[inline(always)]
+pub const fn zk_mask_slot<F: SlabExt>(slot: usize, limb: usize) -> usize {
+    ((slot >> 6) << (6 + F::MASK_LIMB_VARS)) | (limb << 6) | (slot & 63)
 }
 
 /// `Ext3` basis element `Y^limb` (`limb < 3`): `Ext3([l0, l1, l2]) = sum_t from_gf64(l_t) * Y^t`.
@@ -141,9 +167,11 @@ pub const fn zk_mask_limb_basis(limb: usize) -> Ext3 {
     Ext3(v)
 }
 
-/// Generic `mono[v]` over [`SlabExt`] such that `g(rho) = sum_v coeff_v * mono[v]`.
+/// The inner mask `g(x) = a0 prod x_i + sum_k (d_k + c_k x_k^2) prod_(i != k) x_i` at `rho`:
+/// `g(rho) = sum_v coeff_v mono_v`, the coefficients in the order `a0, d, c`; `each(v, mono_v)` is
+/// called once for each.
 #[inline(never)]
-pub fn zk_mask_monomials_f<F: SlabExt>(rho: &[F], mono: &mut [F; ZK_MASK_MAX_COEFFS]) {
+pub fn zk_mask_monomials_with<F: SlabExt>(rho: &[F], mut each: impl FnMut(usize, F)) {
     let n = rho.len();
     let mut suffix = [F::ZERO; MAX_INNER_VARS];
     let mut acc = F::ONE;
@@ -152,14 +180,19 @@ pub fn zk_mask_monomials_f<F: SlabExt>(rho: &[F], mono: &mut [F; ZK_MASK_MAX_COE
         acc *= rho[i];
     }
     let total = acc;
-    *mono = [F::ZERO; ZK_MASK_MAX_COEFFS];
-    mono[0] = total;
+    each(0, total);
     let mut prefix = F::ONE;
     for i in 0..n {
-        mono[1 + i] = prefix * suffix[i];
-        mono[1 + n + i] = rho[i] * total;
+        each(1 + i, prefix * suffix[i]);
+        each(1 + n + i, rho[i] * total);
         prefix *= rho[i];
     }
+}
+
+/// Generic `mono[v]` over [`SlabExt`] such that `g(rho) = sum_v coeff_v * mono[v]`.
+pub fn zk_mask_monomials_f<F: SlabExt>(rho: &[F], mono: &mut [F; ZK_MASK_MAX_COEFFS]) {
+    *mono = [F::ZERO; ZK_MASK_MAX_COEFFS];
+    zk_mask_monomials_with(rho, |v, m| mono[v] = m);
 }
 
 /// `mono[v]` for `Ext3` (`Everyday80`).
@@ -167,46 +200,69 @@ pub fn zk_mask_monomials(rho: &[Ext3], mono: &mut [Ext3; ZK_MASK_MAX_COEFFS]) {
     zk_mask_monomials_f(rho, mono);
 }
 
-/// Generic `sum_{s} L[s] * eq(r_low, s)` over [`SlabExt`] (`r_low.len() == 6 + F::MASK_LIMB_VARS`).
+/// The outer mask `g(x) = a0 prod x_i + sum_k (d_k + c_k x_k^2 + b_k x_k^3) prod_(i != k) x_i` at
+/// `r`: `g(r) = sum_v coeff_v mono_v`, the coefficients in the order `a0, d, c, b`;
+/// `each(v, mono_v)` is called once for each.
 #[inline(never)]
-pub fn zk_mask_weight_mle_f<F: SlabExt>(rho: &[F], r_low: &[F]) -> F {
-    let mut v = [F::ZERO; ZK_MASK_MAX_COEFFS];
-    zk_mask_monomials_f(rho, &mut v);
-    // Fold only the live prefix. The untouched sibling of an odd
-    // last slot is zero on every level, even when v still holds old data.
-    let mut len = zk_mask_coeff_count(rho.len());
-    for &r in &r_low[..6] {
-        let pairs = len / 2;
-        for i in 0..pairs {
-            let (a, b) = (v[2 * i], v[2 * i + 1]);
-            v[i] = a ^ (r * (a ^ b));
-        }
-        if len & 1 != 0 {
-            v[pairs] = v[2 * pairs] * (F::ONE ^ r);
-        }
-        len = len.div_ceil(2);
+pub fn zk_outer_mask_monomials_with<F: SlabExt>(r: &[F], mut each: impl FnMut(usize, F)) {
+    let n = r.len();
+    let mut suffix = [F::ZERO; MAX_OUTER_VARS];
+    let mut acc = F::ONE;
+    for i in (0..n).rev() {
+        suffix[i] = acc;
+        acc *= r[i];
     }
-    // v[1..] is dead. Reuse it for the padded 3- or 5-limb basis
-    // instead of separately multiplying out each equality polynomial.
-    for limb in 0..F::LIMBS {
-        v[1 + limb] = F::limb_basis(limb);
+    let total = acc;
+    each(0, total);
+    let mut prefix = F::ONE;
+    for i in 0..n {
+        each(1 + i, prefix * suffix[i]);
+        let rt = r[i] * total;
+        each(1 + n + i, rt);
+        each(1 + 2 * n + i, r[i] * rt);
+        prefix *= r[i];
+    }
+}
+
+/// `sum_limb Y^limb eq(r_limb, limb)`: the weight of a coefficient's limb slots
+/// (`r_limb.len() == F::MASK_LIMB_VARS`).
+#[inline(never)]
+fn zk_mask_limb_weight_f<F: SlabExt>(r_limb: &[F]) -> F {
+    let mut v = [F::ZERO; 8];
+    for (limb, slot) in v.iter_mut().enumerate().take(F::LIMBS) {
+        *slot = F::limb_basis(limb);
     }
     let mut live = F::LIMBS;
-    for &r in &r_low[6..6 + F::MASK_LIMB_VARS] {
+    for &r in r_limb {
         for i in 0..live.div_ceil(2) {
-            let a = v[1 + 2 * i];
-            let b = if 2 * i + 1 < live { v[2 + 2 * i] } else { F::ZERO };
-            v[1 + i] = a ^ (r * (a ^ b));
+            let a = v[2 * i];
+            let b = if 2 * i + 1 < live { v[2 * i + 1] } else { F::ZERO };
+            v[i] = a ^ (r * (a ^ b));
         }
         live = live.div_ceil(2);
     }
-    let limbs = v[1];
-    limbs * v[0]
+    v[0]
 }
 
-/// `sum_{s < 256} L[s] * eq(r8, s)` for `Ext3` (`Everyday80`).
-pub fn zk_mask_weight_mle(rho: &[Ext3], r8: &[Ext3]) -> Ext3 {
-    zk_mask_weight_mle_f(rho, r8)
+/// The mask block's weight in the opening, one value for each half of the block, at the point
+/// `r_low` of the block's low variables (`r_low.len() == 6 + F::MASK_LIMB_VARS`): the multilinear
+/// extension over a half's slots of `mu mono_in(rho)` on the inner mask's coefficients and
+/// `mu^2 mono_out(r_outer)` on the outer mask's, each times its limb's basis element. Against the
+/// committed coefficients the two halves' weights give `mu g_in(rho) + mu^2 g_out(r_outer)`.
+#[inline(never)]
+pub fn zk_mask_weights_f<F: SlabExt>(rho: &[F], r_outer: &[F], mu: F, r_low: &[F]) -> [F; 2] {
+    let mut eq = [F::ZERO; ZK_MASK_MAX_COEFFS];
+    fill_eq_table_f(&r_low[..6], &mut eq);
+    let mut inner = F::ZERO;
+    zk_mask_monomials_with(rho, |v, m| inner ^= m * eq[v]);
+    let mut outer = [F::ZERO; 2];
+    zk_outer_mask_monomials_with(r_outer, |v, m| {
+        let slot = ZK_OUTER_MASK_BASE + v;
+        outer[slot >> 6] ^= m * eq[slot & 63];
+    });
+    let limbs = zk_mask_limb_weight_f(&r_low[6..6 + F::MASK_LIMB_VARS]);
+    let mu2 = mu.square();
+    [limbs * ((mu * inner) ^ (mu2 * outer[0])), limbs * mu2 * outer[1]]
 }
 
 #[inline(always)]
@@ -304,9 +360,11 @@ trait TierLayout: Sized {
     const ST_ZK_LAMBDA: usize = Self::ST_SLIR_FLAG + 8;
     const ST_ZK_MU: usize = Self::ST_ZK_LAMBDA + Self::F::BYTES;
     const ST_ZK_G_EVAL: usize = Self::ST_ZK_MU + Self::F::BYTES;
+    /// The outer mask's evaluation at the outer point, from `STEP_OUTER` to the ring switch.
+    const ST_ZK_G_OUT: usize = Self::ST_ZK_G_EVAL + Self::F::BYTES;
     /// `u64`: bit `b` set once block `b`'s weight is in `ST_W_DATA_ACC` through its rotation
     /// class (at most [`MAX_SLIR_BLOCKS`](crate::slbc::MAX_SLIR_BLOCKS) blocks).
-    const ST_SLIR_DONE: usize = Self::ST_ZK_G_EVAL + Self::F::BYTES;
+    const ST_SLIR_DONE: usize = Self::ST_ZK_G_OUT + Self::F::BYTES;
 
     // Layout A scratch offsets.
     const SCR_EQ_R_J: usize = 0;
@@ -538,6 +596,7 @@ pub const EXT3_CRANK_FIELDS: &[(&str, usize, usize)] = &[
     ("zk_lambda", STAGE_STATE_OFF + <TierE80 as TierLayout>::ST_ZK_LAMBDA, EXT3_BYTES),
     ("zk_mu", STAGE_STATE_OFF + <TierE80 as TierLayout>::ST_ZK_MU, EXT3_BYTES),
     ("zk_g_eval", STAGE_STATE_OFF + <TierE80 as TierLayout>::ST_ZK_G_EVAL, EXT3_BYTES),
+    ("zk_g_out", STAGE_STATE_OFF + <TierE80 as TierLayout>::ST_ZK_G_OUT, EXT3_BYTES),
     ("active_idx_u32", STAGE_SCRATCH_OFF + <TierE80 as TierLayout>::SCR_ACTIVE_IDX, <TierE80 as TierLayout>::Q_CAP * 4),
     ("roots", STAGE_SCRATCH_OFF + <TierE80 as TierLayout>::SCR_ROOTS, MAX_TREES * DIGEST32_BYTES),
     ("final_coeffs", STAGE_SCRATCH_OFF + <TierE80 as TierLayout>::SCR_FINAL_COEFFS, (MAX_FINAL_COEFFS + 1) * EXT3_BYTES),
@@ -570,7 +629,7 @@ const _: () = {
     // With Shout disabled, the prefix through inner final fits even at
     // maximum public I/O. Ring switch starts after all scratch is released.
     let prefix = PROOF_HEADER_BYTES + MAX_BATCH_COUNT * (2 + 10 * 64);
-    let outer = 3 * (6 + MAX_ROW_VARS_TOTAL + 1) + 3;
+    let outer = 3 * (6 + MAX_ROW_VARS_TOTAL + 1) + 3 + 2;
     let inner = 2 * (6 + MAX_WORD_VARS_TOTAL + 1) + 3;
     assert!(prefix + (outer + inner) * EXT3_BYTES <= STAGE_COMPACT_HEAD);
     assert!(TierE80::ST_SLIR_DONE + 8 <= STAGE_STATE_BYTES);
@@ -602,12 +661,12 @@ const _: () = {
     assert!(DOM_W >= crate::field::MAX_COSET_D);
 };
 
-/// Fixed v2 proof header length for `Everyday80` (`44 B`: `12 B` prefix + `32 B` `root0`).
+/// Fixed proof header length for `Everyday80` (`44 B`: `12 B` prefix + `32 B` `root0`).
 pub const PROOF_HEADER_BYTES: usize = 44;
-/// Fixed v2 proof header length for `Standard128` (`60 B`: `12 B` prefix + `48 B` `root0`).
+/// Fixed proof header length for `Standard128` (`60 B`: `12 B` prefix + `48 B` `root0`).
 pub const PROOF_HEADER_BYTES_S128: usize = 60;
 
-/// Fixed v2 proof header length for `tier` (`44` for `Everyday80`, `60` for `Standard128`).
+/// Fixed proof header length for `tier` (`44` for `Everyday80`, `60` for `Standard128`).
 #[inline]
 pub const fn proof_header_bytes_for_tier(tier: u8) -> Option<usize> {
     match tier {
@@ -684,7 +743,7 @@ pub fn compute_statements_root<H: Keccak256Oracle>(
     Some(h.keccak256(&root_buf[..2 + 32 * batch_count]))
 }
 
-/// Validate the v2 proof header and batched public I/O prefix when freezing a Stage PDA.
+/// Validate the proof header and batched public I/O prefix when freezing a Stage PDA.
 /// Refuses any tier mismatch between `expected_tier` and `proof[5]` (preventing `E80 -> S128`
 /// downgrades or cross-tier confusion).
 pub fn validate_proof_prefix<H: Keccak256Oracle>(
@@ -1771,6 +1830,12 @@ fn crank_outer<L: TierLayout, H: Keccak256Oracle>(
     t.absorb_bytes(h, TAG_PARAMS, &params.descriptor());
     t.absorb_bytes(h, TAG_ROOT0, root0);
 
+    // The outer mask's hypercube sum, then its scalar: the zero-check runs on
+    // `eq (a b + c) + lambda g`, whose sum is `lambda` times that sum.
+    let outer_mask_sum = read_proof_elem::<L::F>(proof, &mut cur)?;
+    t.absorb_elems(h, TAG_ZK_OUTER_SUM, &[outer_mask_sum]);
+    let outer_lambda = t.challenge_nonzero(h);
+
     let mut tau_j = [L::F::ZERO; 6];
     let mut tau_i = [L::F::ZERO; MAX_ROW_VARS];
     let mut tau_b = [L::F::ZERO; MAX_LOG_BATCH];
@@ -1780,7 +1845,7 @@ fn crank_outer<L: TierLayout, H: Keccak256Oracle>(
 
     let outer_vars = 6 + rv_s + log_b + 1;
     let mut r_outer = [L::F::ZERO; 6 + MAX_ROW_VARS_TOTAL + 1];
-    let mut outer_claim = L::F::ZERO;
+    let mut outer_claim = outer_lambda * outer_mask_sum;
     for r_slot in r_outer.iter_mut().take(outer_vars) {
         let g0 = read_proof_elem::<L::F>(proof, &mut cur)?;
         let g2 = read_proof_elem::<L::F>(proof, &mut cur)?;
@@ -1795,6 +1860,8 @@ fn crank_outer<L: TierLayout, H: Keccak256Oracle>(
     let vb = read_proof_elem::<L::F>(proof, &mut cur)?;
     let vc = read_proof_elem::<L::F>(proof, &mut cur)?;
     t.absorb_elems(h, TAG_OUTER_FIN, &[va, vb, vc]);
+    let outer_mask_eval = read_proof_elem::<L::F>(proof, &mut cur)?;
+    t.absorb_elems(h, TAG_ZK_OUTER_EVAL, &[outer_mask_eval]);
     let gamma_word = t.challenge_nonzero(h);
 
     let r_j: [L::F; 6] = r_outer[0..6].try_into().unwrap();
@@ -1808,7 +1875,7 @@ fn crank_outer<L: TierLayout, H: Keccak256Oracle>(
     let i_dot = prefix_eq_dot_f(&tau_i[..rv_s], r_i, vk.row_span());
     let b_dot = eq_eval_f(&tau_b[..log_b], r_b);
     let e_eval = scale_data * eq_eval_f(&tau_j, &r_j) * i_dot * b_dot;
-    if outer_claim != e_eval * ((va * vb) ^ vc) {
+    if outer_claim != (e_eval * ((va * vb) ^ vc)) ^ (outer_lambda * outer_mask_eval) {
         return Err(ERR_OUTER_SUMCHECK);
     }
 
@@ -1832,6 +1899,7 @@ fn crank_outer<L: TierLayout, H: Keccak256Oracle>(
     gamma_word.write_le(state_buf, L::ST_GAMMA_WORD);
     scale_data.write_le(state_buf, L::ST_SCALE_DATA);
     r_rb.write_le(state_buf, L::ST_R_RB);
+    outer_mask_eval.write_le(state_buf, L::ST_ZK_G_OUT);
     word_target.write_le(state_buf, L::ST_W_DATA_ACC);
     for k in 0..6 {
         r_j[k].write_le(state_buf, L::ST_R_J + k * L::F::BYTES);
@@ -4038,8 +4106,10 @@ fn crank_ring_switch<L: TierLayout, H: Keccak256Oracle>(
     let alpha_rs = t.challenge_nonzero(h);
     let zk_mu = t.challenge_nonzero(h);
 
+    // Both masks' evaluations join the opening's claim: `mu g_in(rho) + mu^2 g_out(r_outer)`.
     let target_rs = ring_switch_lhs_d4_in_scratch::<L>(scratch, alpha_rs)
-        ^ (zk_mu * L::F::read_le(state_buf, L::ST_ZK_G_EVAL));
+        ^ (zk_mu * L::F::read_le(state_buf, L::ST_ZK_G_EVAL))
+        ^ (zk_mu.square() * L::F::read_le(state_buf, L::ST_ZK_G_OUT));
 
     t.write_state(state_buf, L::ST_TRANSCRIPT);
     alpha_rs.write_le(state_buf, L::ST_ALPHA_RS);
@@ -4055,6 +4125,8 @@ const S_WORK_Z1_SLOT: usize = 16;
 const S_WORK_WLO_SLOT: usize = 32;
 const S_WORK_WHI_SLOT: usize = 36;
 const S_WORK_AP_SLOT: usize = 40;
+/// The mask block's two final weights, between `Standard128`'s mask call and its last call.
+const S_WORK_MASK_SLOT: usize = 41;
 
 #[inline(never)]
 fn crank_bf_sumcheck<L: TierLayout, H: Keccak256Oracle>(
@@ -4277,13 +4349,20 @@ fn ring_switch_w_final_paired_chunk<F: SlabExt>(
     }
 }
 
-/// Outlined HVZK mask weight evaluation (keeps `crank_bf_wfinal_and_pow` stack `< 2 KiB` on SBF!).
+/// Outlined HVZK mask weight evaluation (keeps `crank_bf_wfinal_and_pow`'s frame small on SBF):
+/// the mask block's weight on the final polynomial's entries `n_final / 2` and `n_final / 2 + 1`.
+/// The block sits at the bottom of the upper half, so every variable above its half-select bit
+/// is zero but the top one. The half-select bit is variable `6 + MASK_LIMB_VARS`: where a fold
+/// binds it, both halves weigh entry `n_final / 2`; where it is the final polynomial's first
+/// variable (`Standard128` at `m = 12`), the second half weighs the entry beside it.
 #[inline(never)]
 fn eval_zk_mask_final<L: TierLayout>(
     state_buf: &[u8],
     r_fold: &[L::F],
     wv_total: usize,
-) -> L::F {
+    rv_s: usize,
+    log_b: usize,
+) -> [L::F; 2] {
     let inner_vars = 6 + wv_total + 1;
     let mut rho = [L::F::ZERO; MAX_INNER_VARS];
     for k in 0..6 {
@@ -4293,12 +4372,35 @@ fn eval_zk_mask_final<L: TierLayout>(
         rho[6 + k] = L::F::read_le(state_buf, L::ST_RHO_W + k * L::F::BYTES);
     }
     rho[6 + wv_total] = L::F::read_le(state_buf, L::ST_RHO_B);
-    let low_vars = 6 + L::F::MASK_LIMB_VARS;
-    let mut tail = L::F::read_le(state_buf, L::ST_ZK_MU);
-    for &r in &r_fold[low_vars..] {
-        tail *= L::F::ONE ^ r;
+    let outer_vars = 6 + rv_s + log_b + 1;
+    let mut r_outer = [L::F::ZERO; MAX_OUTER_VARS];
+    for k in 0..6 {
+        r_outer[k] = L::F::read_le(state_buf, L::ST_R_J + k * L::F::BYTES);
     }
-    tail * zk_mask_weight_mle_f(&rho[..inner_vars], &r_fold[..low_vars])
+    for k in 0..rv_s {
+        r_outer[6 + k] = L::F::read_le(state_buf, L::ST_R_I + k * L::F::BYTES);
+    }
+    for k in 0..log_b {
+        r_outer[6 + rv_s + k] = L::F::read_le(state_buf, L::ST_R_B + k * L::F::BYTES);
+    }
+    r_outer[6 + rv_s + log_b] = L::F::read_le(state_buf, L::ST_R_RB);
+    let low_vars = 6 + L::F::MASK_LIMB_VARS;
+    let [w0, w1] = zk_mask_weights_f(
+        &rho[..inner_vars],
+        &r_outer[..outer_vars],
+        L::F::read_le(state_buf, L::ST_ZK_MU),
+        &r_fold[..low_vars],
+    );
+    match r_fold.get(low_vars) {
+        Some(&half) => {
+            let mut tail = L::F::ONE;
+            for &r in &r_fold[low_vars + 1..] {
+                tail *= L::F::ONE ^ r;
+            }
+            [tail * (w0 ^ (half * (w0 ^ w1))), L::F::ZERO]
+        }
+        None => [w0, w1],
+    }
 }
 
 /// Outlined PoW verification and query sampling (keeps `crank_bf_wfinal_and_pow` stack `< 2 KiB`!).
@@ -4360,28 +4462,36 @@ fn crank_bf_wfinal_and_pow<L: TierLayout, H: Keccak256Oracle>(
         ap = L::F::read_le(scratch, L::SCR_S_WORK + S_WORK_AP_SLOT * L::F::BYTES);
     }
 
-    // Short Standard128 domains fit ten pairs then six plus mask and
-    // sampling. Preserve the smaller chunks on larger domains.
-    let r_end = if L::TIER == TIER_STANDARD128 {
+    // The row cursor counts the sixteen pair rounds; `Standard128`, whose field products cost
+    // more than twice `Everyday80`'s, goes on to `16` (rounds done, the mask block's weights
+    // next, in a call of their own) and `17` (weights stored, the dot check, grinding and
+    // sampling next). Short Standard128 domains fit ten pairs then six; larger ones eight, then
+    // four at a time.
+    let split = L::TIER == TIER_STANDARD128;
+    let r_end = if r_cur >= 16 {
+        16
+    } else if split {
         if params.code_word_vars == 12 {
             if r_cur == 0 { 10 } else { (r_cur + 6).min(16) }
         } else if r_cur == 0 { 8 } else { (r_cur + 4).min(16) }
     } else {
         16
     };
-    ring_switch_w_final_paired_chunk(
-        alpha_rs,
-        &r_fold[..total_folds],
-        &mut z1[..z_len],
-        params.final_vars,
-        r_cur,
-        r_end,
-        &mut ap,
-        &mut w_lo,
-        &mut w_hi,
-    );
+    if r_cur < 16 {
+        ring_switch_w_final_paired_chunk(
+            alpha_rs,
+            &r_fold[..total_folds],
+            &mut z1[..z_len],
+            params.final_vars,
+            r_cur,
+            r_end,
+            &mut ap,
+            &mut w_lo,
+            &mut w_hi,
+        );
+    }
 
-    if r_end < 16 {
+    if r_end < 16 || (split && r_cur < 16) {
         for k in 0..z_len {
             z1[k].write_le(scratch, L::SCR_S_WORK + (S_WORK_Z1_SLOT + k) * L::F::BYTES);
         }
@@ -4403,12 +4513,23 @@ fn crank_bf_wfinal_and_pow<L: TierLayout, H: Keccak256Oracle>(
     }
     let a32 = a16.square();
     let s_hi = a32 * a16;
-    // The extra mask variable selects a disjoint half of the domain:
-    // only its index-zero entry has nonzero weight in that half.
+    // The upper half of the domain holds the mask block alone: its weight is on the half's first
+    // entry, and on the next one where the block's half-select bit is not folded.
     xor_transform_f(&mut final_hyp[..n_final]);
     let active_u = n_final / 2;
-    let mut dot_val = eval_zk_mask_final::<L>(state_buf, &r_fold[..total_folds], wv_total)
-        * final_hyp[active_u];
+    let mask_at = L::SCR_S_WORK + S_WORK_MASK_SLOT * L::F::BYTES;
+    let mask_w = if split && r_cur == 16 {
+        let w = eval_zk_mask_final::<L>(state_buf, &r_fold[..total_folds], wv_total, vk.row_vars(), log_b);
+        w[0].write_le(scratch, mask_at);
+        w[1].write_le(scratch, mask_at + L::F::BYTES);
+        wr_u32(header, STAGE_ROW_CURSOR, 17);
+        return Ok(());
+    } else if split {
+        [L::F::read_le(scratch, mask_at), L::F::read_le(scratch, mask_at + L::F::BYTES)]
+    } else {
+        eval_zk_mask_final::<L>(state_buf, &r_fold[..total_folds], wv_total, vk.row_vars(), log_b)
+    };
+    let mut dot_val = (mask_w[0] * final_hyp[active_u]) ^ (mask_w[1] * final_hyp[active_u + 1]);
     for i in 0..active_u {
         let w = L::F::read_le(scratch, L::SCR_FINAL_TMP + i * L::F::BYTES)
             ^ (a16 * w_lo[i]) ^ (s_hi * w_hi[i]);

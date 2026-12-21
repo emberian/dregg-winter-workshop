@@ -1,13 +1,15 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dreggference.Evm.KeccakSlabFront
+import Dreggference.Evm.KeccakSlabTiers
 
 /-!
 # `Dreggference.Evm.KeccakSlabVerifier` — `IDreggFiProofVerifier` for `SolanaKeccakSlab` proofs
 
 `verifyReceipt(bytes32 vkDigest, bytes32 statementsRoot, bytes envelope) returns (bool)` verifies
 one unbatched `SolanaKeccakSlab` v2 proof of a `WPRG` circuit at a fixed tier
-(`KeccakSlabVerifierJ128`: `EvmJohnson128`, tier 4, 59 queries; `KeccakSlabVerifierU80`:
-`EvmUnique80`, tier 3, 174 queries), with `envelope = vkLen (4 B big-endian) ‖ vkPayload ‖ proof`.
+(`KeccakSlabVerifierJ128`: `EvmJohnson128`, tier 4; `KeccakSlabVerifierU80`: `EvmUnique80`, tier 3;
+`KeccakSlabVerifierJ106`: `EvmJohnson106`, tier 5; their queries and grinding are `tierParams`),
+with `envelope = vkLen (4 B big-endian) ‖ vkPayload ‖ proof`.
 
 The work is split at the coarse phase boundary between the constraint system and the
 polynomial commitment: this contract runs `KeccakSlabFront` (prefix, statement and VK binding,
@@ -72,9 +74,10 @@ def callPcs : EvmStmt := seqList [
     eReturndataSize, pushNat 0, .halt .revertOp]),
   needF (eAnd (eGe eReturndataSize (pushNat 32)) (eEq (ld 0x0c00) (pushNat 1))) errProofFormat]
 
-/-- The structured program of `KeccakSlabVerifier` at `tier` with `queries` queries. -/
-def keccakSlabVerifierProg (tier queries pow : Nat) : EvmProg := {
-  fns := kernelFns ++ frontFns tier queries pow
+/-- The structured program of `KeccakSlabVerifier` at `tier`, with `queriesEven` or `queriesOdd`
+queries by the parity of `code_word_vars` and `pow` grinding bits. -/
+def keccakSlabVerifierProg (tier queriesEven queriesOdd pow : Nat) : EvmProg := {
+  fns := kernelFns ++ frontFns tier queriesEven queriesOdd pow
   main := selectorDispatch [
     ("verifyReceipt(bytes32,bytes32,bytes)", seqList [
       parseEnvelope, frontRun, callPcs, returnWords [pushNat 1]]),
@@ -97,11 +100,15 @@ def keccakSlabVerifierProg (tier queries pow : Nat) : EvmProg := {
   ] (revertErr "InvalidTerms()")
 }
 
-/-- `EvmJohnson128` (tier 4, 59 queries, 20 PoW bits), `EvmUnique80` (tier 3, 174 queries, 20 PoW
-bits) and `EvmJohnson106` (tier 5, 43 queries, 22 PoW bits). -/
-def keccakSlabVerifierJ128 : EvmProg := keccakSlabVerifierProg 4 59 20
-def keccakSlabVerifierU80 : EvmProg := keccakSlabVerifierProg 3 174 20
-def keccakSlabVerifierJ106 : EvmProg := keccakSlabVerifierProg 5 43 22
+/-- `KeccakSlabVerifier` at a tier of `tierParams`. -/
+def keccakSlabVerifierAt (tier : Nat) : EvmProg :=
+  let (_, _, qe, qo, pow) := (tierParams.find? fun p => p.1 == tier).getD (tier, 0, 0, 0, 0)
+  keccakSlabVerifierProg tier qe qo pow
+
+/-- `EvmJohnson128` (tier 4), `EvmUnique80` (tier 3) and `EvmJohnson106` (tier 5). -/
+def keccakSlabVerifierJ128 : EvmProg := keccakSlabVerifierAt 4
+def keccakSlabVerifierU80 : EvmProg := keccakSlabVerifierAt 3
+def keccakSlabVerifierJ106 : EvmProg := keccakSlabVerifierAt 5
 
 #guard match keccakSlabVerifierJ128.compile with | .ok c => c.size ≤ maxCodeSize | .error _ => false
 #guard match keccakSlabVerifierU80.compile with | .ok c => c.size ≤ maxCodeSize | .error _ => false

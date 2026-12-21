@@ -679,17 +679,18 @@ impl<'a> VkView<'a> {
         Self { wprg: s.flat, shout: ShoutSpec::DISABLED, slbc: Some(s) }
     }
 
-    /// Whether this VK has no `ShoutRead` reads, a condition every hiding proof under it needs:
-    /// the `ShoutRead` sub-protocol publishes `v_read`, its table-sumcheck messages, `ek` and
-    /// every GKR layer value, all fixed by the read addresses and values and the public
-    /// challenges (GLM S-5).
+    /// Whether proofs under this VK are honest-verifier zero-knowledge.
     ///
-    /// It is not sufficient. The inner sumcheck is masked (GLM S-1) and the outer finals are
-    /// blinded by the blind rows, but the `AND`-row (outer) zero-check sends every round before
-    /// its last as computed from the data rows: those rounds are fixed by the row operands and
-    /// the public challenges (`prover::hvzk_tests::outer_rounds_do_not_follow_from_the_data_rows`
-    /// shows it and stays red until the outer rounds carry a committed mask as the inner ones
-    /// do). A proof under any VK whose rows read private words therefore depends on them.
+    /// Every sum-check a proof sends is masked by committed randomness: the `AND`-row (outer)
+    /// zero-check by a degree-3 mask in every round (`prover::OuterMask`; Lean
+    /// `Dsig.Spine.SlabOuterMask.sent_rounds_unique_mask`: for fixed nonzero challenges the sent
+    /// sum and rounds are those of exactly one mask whatever the rows hold), its finals by the
+    /// blind rows, and the public I/O and inner sumcheck by the inner mask (GLM S-1). Both masks'
+    /// evaluations are tied to their committed coefficients by the opening. The `ShoutRead`
+    /// sub-protocol is not masked: it publishes `v_read`, its table-sumcheck messages, `ek` and
+    /// every GKR layer value, all fixed by the read addresses and values and the public
+    /// challenges (GLM S-5). So a VK with `ShoutRead` reads is not zero-knowledge; every `SLBC`
+    /// VK (tables lowered to `AND` rows) is.
     #[inline]
     pub fn hvzk(&self) -> bool {
         !self.shout.enabled()

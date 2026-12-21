@@ -124,7 +124,7 @@ pub const METER: MeterPrices = MeterPrices {
     inner_final: 90_000,
     ring_switch: 480_000,
     bf_sumcheck: 690_000,
-    bf_wfinal: 800_000,
+    bf_wfinal: 1_100_000,
     tree0_leaves: 800_000,
     tree0_merkle: 590_000,
     final_check: 300_000,
