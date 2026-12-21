@@ -5,14 +5,14 @@ import Dsig.Piop.LinearCapabilityChannel
 import Dsig.Tactics.StdAxioms
 
 /-!
-# `PanZk.Zkvm.GigacircuitSparseRam` — Gigacircuit Tree-Cancelled Sparse-Dictionary Mutable `TwistCo` RAM Across Parallel Shards (0 Global Timestamp Sort)
+# `PanZk.Zkvm.GigacircuitSparseRam` — Gigacircuit Tree-Cancelled Sparse-Dictionary Mutable RAM Across Parallel Shards (0 Global Timestamp Sort)
 
 Eliminates the distributed `(addr, timestamp)` merge-sort wall at Gigacircuit scale (`10^9–10^11`
 steps across thousands of parallel shards):
 
 1. **Shard-Local Mutable RAM & Strictly-Sorted Sparse Boundary Dictionaries:**
    Each parallel shard `s` executes mutable read/write RAM locally on its touched address set `D_s`
-   (`|D_s| <= shard_steps`, backed in ZK by hiding `Qrom148` `UmemTwistCo`) and summarizes its
+   (`|D_s| <= shard_steps`; the shard book's op rows are the memory argument, `GigacircuitShardOps`) and summarizes its
    boundary as a strictly address-sorted sparse dictionary `(pre_dict_s, post_dict_s)` (`BoundarySlot`).
    Duplicate or out-of-order addresses within a shard trap deterministically
    (`tooth_duplicate_within_shard_addr_rejected`).
@@ -190,7 +190,7 @@ def applyPost (slots : List BoundarySlot) (mem : Nat → Nat) (a : Nat) : Nat :=
   | some s => s.postVal
   | none => mem a
 
-/-- Local mutable RAM operations executed inside a shard (`TwistCo` / `UmemTwistCo`). -/
+/-- Local mutable RAM operations executed inside a shard. -/
 inductive LocalRamOp where
   | read (addr val : Nat)
   | write (addr val : Nat)
@@ -223,7 +223,7 @@ theorem execLocalRamOps_append ( ops1 ops2 : List LocalRamOp ) :
     | write a v =>
       simp only [List.cons_append, execLocalRamOps, ih]
 
-/-- Local soundness of one shard's `TwistCo` + `SemVm` proof with boundary `slots`:
+/-- What one shard's proof establishes about its boundary `slots` (`shardCheck_sound`):
 `slots` is strictly address-sorted, and on EVERY global RAM `mem₀` agreeing with `preDict slots`,
 executing `ops` succeeds and transitions `mem₀` to `applyPost slots mem₀`. -/
 def ShardRefinesRam (slots : List BoundarySlot) (ops : List LocalRamOp) : Prop :=

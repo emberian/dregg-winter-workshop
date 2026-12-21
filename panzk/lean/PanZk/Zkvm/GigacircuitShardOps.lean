@@ -108,7 +108,8 @@ private theorem allFrom_iff {α : Type} (p : Nat → α → Bool) :
       have := h (i + 1) a (by rw [List.getElem?_cons_succ]; exact ha)
       rwa [Nat.add_assoc, Nat.add_comm 1 i]
 
-private theorem opRowOk_iff (dict : List DictRec) (ops : List OpRec) (i : Nat) (r : OpRec) :
+/-- What an op's row check says. -/
+theorem opRowOk_iff (dict : List DictRec) (ops : List OpRec) (i : Nat) (r : OpRec) :
     opRowOk dict ops i r = true ↔
       ∃ d, dict[r.slot]? = some d ∧ d.slot.addr = r.addr ∧ (r.isW = true ∨ r.val = r.curV) ∧
         ((r.prev1 = 0 ∧ r.curV = d.slot.preVal ∧ d.first = i) ∨
@@ -125,12 +126,14 @@ private theorem opRowOk_iff (dict : List DictRec) (ops : List OpRec) (i : Nat) (
       cases hP : ops[r.prev1 - 1]? <;> cases hN : ops[r.next1 - 1]? <;>
       simp [hp, hn, and_assoc]
 
-private theorem dictRowOk_iff (ops : List OpRec) (k : Nat) (d : DictRec) :
+/-- What a dictionary row's check says. -/
+theorem dictRowOk_iff (ops : List OpRec) (k : Nat) (d : DictRec) :
     dictRowOk ops k d = true ↔ ∃ f, ops[d.first]? = some f ∧ f.slot = k ∧ f.prev1 = 0 := by
   unfold dictRowOk
   cases ops[d.first]? <;> simp
 
-private theorem shardCheck_iff (dict : List DictRec) (ops : List OpRec) :
+/-- The shard's check is the sorted dictionary and every row's check. -/
+theorem shardCheck_iff (dict : List DictRec) (ops : List OpRec) :
     shardCheck dict ops = true ↔
       StrictlySortedSlots (dict.map (·.slot)) = true ∧
       (∀ k d, dict[k]? = some d → dictRowOk ops k d = true) ∧

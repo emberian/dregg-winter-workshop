@@ -288,7 +288,7 @@ fn transparent_leaf_trace_replays() {
 const RUN_NAMES: &[&str] = &[
     "regions", "field", "field", "arena_link", "exec_link", "exec_link",
     "adjacent_link", "perm", "companion", "companion", "companion", "companion", "companion", "companion",
-    "companion", "companion", "companion", "aligned_link", "wiring",
+    "companion", "companion", "companion", "companion", "aligned_link", "wiring",
 ];
 
 /// `replay` follows the proof: a change of one absorbed word, in the header, in each run or

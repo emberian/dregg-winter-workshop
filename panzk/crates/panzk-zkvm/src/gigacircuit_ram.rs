@@ -1,12 +1,13 @@
-//! Gigacircuit Tree-Cancelled Sparse-Dictionary Mutable `TwistCo` RAM Across Parallel Shards
+//! Gigacircuit Tree-Cancelled Sparse-Dictionary Mutable RAM Across Parallel Shards
 //! (`PanZk.Zkvm.GigacircuitSparseRam` -> `gigacircuit_sparse_ram_shard.sembook` &
 //! `gigacircuit_sparse_ram_merge.sembook`).
 //!
 //! Eliminates the distributed `(addr, timestamp)` merge-sort wall at Gigacircuit scale:
-//! - Each parallel shard `s` executes mutable read/write RAM locally on its touched 64-bit address
-//!   set `D_s` (`|D_s| <= shard_steps`) backed in zero-knowledge by hiding `Qrom148` [`UmemTwistCo`]
-//!   + `gigacircuit_sparse_ram_shard.sembook`, summarizing its boundary as a strictly sorted sparse
-//!   dictionary `(pre_dict_s, post_dict_s)`.
+//! - Each parallel shard `s` runs its reads and writes on its touched 64-bit address set `D_s`
+//!   (`|D_s| <= shard_steps`). `gigacircuit_sparse_ram_shard.sembook` checks the ops as one chain
+//!   per address from the pre value to the post value (`PanZk.Zkvm.GigacircuitShardOps`:
+//!   `shardCheck_sound`), summarizes the boundary as a strictly sorted sparse dictionary
+//!   `(pre_dict_s, post_dict_s)`, and states a digest of its op list ([`shard_ops_digest`]).
 //! - Internal `DagPcd` binary-tree nodes merge `(L, R)` in `O(|D_L| + |D_R|)` linear two-pointer
 //!   time (`0` global timestamp sorting, worker memory bounded by touched boundary addresses),
 //!   algebraically cancelling internal handoffs `a ∈ post_L ∩ pre_R` (`post_L[a] == pre_R[a]`) in
@@ -16,20 +17,13 @@
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
-use dsig_binfield::{BinDigest, BinExt, BinZkProfile, GF2_64};
+use dsig_binfield::{BinDigest, BinExt, GF2_64};
 use dsig_field::keccak::keccak_p;
 use dsig_field::rng::XofRng;
-use dsig_slab::Layout;
-use dsig_slab::twist::{
-    UmemChainProof, params as twist_params, prove_umem_chain, segments as twist_segments,
-    verify_umem_chain,
-};
-use dsig_twist::{Init, Op as TwistOp, TwistParams, TwistWitness, UmemRoot};
-
 use crate::dag_pcd::{DagPcdError, DagPcdSecurityBudget};
 use crate::fixed_point_recursion::{
-    ChildTwistTurnInput, ClosedFixedPointProof, ClosedFixedPointRecursiveProver,
-    FixedPointChildInput, FixedPointRegistration,
+    ClosedFixedPointProof, ClosedFixedPointRecursiveProver, FixedPointChildInput,
+    FixedPointRegistration,
 };
 use crate::sem_vm::{SemExecution, SemOutcome, SemVmError, SemVmProgram, SemVmStatement, SemVmZkProof, SemHidingPolicy, SemProveOptions};
 use crate::zolean::{BusPortDir, ZoleanBusPort, ZoleanBusWitness};
@@ -47,9 +41,6 @@ pub const GIGACIRCUIT_SPARSE_RAM_MERGE_SEMBOOK: &[u8] =
 pub const SCHEMA_GIGA_RAM_BUS: u64 = 0x314D_4152_4147_4947;
 /// Domain tag `"GIGASUM1"` matching `PanZk.Zkvm.GigacircuitSparseRam.domGigaSummary`.
 pub const DOM_GIGA_SUMMARY: u64 = 0x314D_5553_4147_4947;
-/// Domain tag `"GIGAUMEM"` compressing a 48-byte [`UmemRoot`] into a 256-bit shard boundary root.
-pub const DOM_GIGA_UMEM_COMPRESS: u64 = 0x4D45_4D55_4147_4947;
-
 pub fn embedded_gigacircuit_shard_program() -> Result<&'static SemVmProgram, SemVmError> {
     static PROG: OnceLock<SemVmProgram> = OnceLock::new();
     if let Some(p) = PROG.get() {
@@ -78,24 +69,6 @@ fn ext_to_words(e: BinExt) -> [u64; 5] {
 
 fn words_to_ext(w: [u64; 5]) -> BinExt {
     BinExt(w.map(GF2_64))
-}
-
-/// Compress a 48-byte `UmemTwistCo` [`UmemRoot`] into a canonical 256-bit (`4 × u64`) root.
-pub fn compress_giga_umem_root(root: UmemRoot) -> [u64; 4] {
-    let mut words = [0u64; 6];
-    for (i, chunk) in root.as_bytes().chunks_exact(8).enumerate().take(6) {
-        words[i] = u64::from_le_bytes(chunk.try_into().unwrap());
-    }
-    ts12([
-        DOM_GIGA_UMEM_COMPRESS,
-        u64::from(root.tag()),
-        words[0],
-        words[1],
-        words[2],
-        words[3],
-        words[4],
-        words[5],
-    ])
 }
 
 /// Domain-separated per-node seed derivation (closing freestanding wasm entropy-reuse hazards).
@@ -223,17 +196,14 @@ pub fn merge_sparse_boundaries(
     Ok((merged, rows))
 }
 
-/// Verified hiding `Qrom148` proof of one parallel mutable-RAM leaf shard (`UmemTwistCo` +
-/// `gigacircuit_sparse_ram_shard.sembook`).
+/// Hiding proof of one mutable-RAM leaf shard (`gigacircuit_sparse_ram_shard.sembook`). Its
+/// statement's settled root is [`shard_settled_root`] of `ops_digest` and the export commitment.
 #[derive(Clone, Debug)]
 pub struct GigacircuitLeafShardProof {
     pub shard_index: usize,
     pub budget: DagPcdSecurityBudget,
-    pub log_k: usize,
-    pub log_t: usize,
-    pub pre_umem_root: UmemRoot,
-    pub post_umem_root: UmemRoot,
-    pub umem_chain: UmemChainProof,
+    /// [`shard_ops_digest`] of the shard's reads and writes in order.
+    pub ops_digest: [u64; 4],
     pub pre_dict_digest: [u64; 4],
     pub post_dict_digest: [u64; 4],
     pub export_bus_port: ZoleanBusPort,
@@ -283,31 +253,28 @@ pub struct GigacircuitTreeProof {
     pub root_export_salt: [u64; 4],
 }
 
-fn shard_twist_layout(num_slots: usize, num_ops: usize) -> Result<( usize, usize, TwistParams, Layout ), DagPcdError> {
-    let log_k = (num_slots.max(16)).next_power_of_two().trailing_zeros() as usize;
-    let log_t = (num_ops.max(16)).next_power_of_two().trailing_zeros() as usize;
-    let tp = twist_params(log_k, log_t)
-        .map_err(|e| DagPcdError::SemVm(SemVmError::Opening(format!("twist params: {e:?}"))))?;
-    let segs: Vec<(String, usize)> = twist_segments(&tp)
-        .iter()
-        .map(|(s, v)| (format!("ram/{s}"), *v))
-        .collect();
-    let seg_refs: Vec<(&str, usize)> = segs.iter().map(|(n, v)| (n.as_str(), *v)).collect();
-    let layout = Layout::new(&seg_refs)
-        .map_err(|e| DagPcdError::SemVm(SemVmError::Layout(format!("twist layout: {e:?}"))))?;
-    Ok((log_k, log_t, tp, layout))
+/// The digest of a shard's op list that its leaf states: `d' = ts12(d, isW, addr, val, index)`
+/// from zero, one step an op in order (`gigaShardOpRowSrc`). A proof of an execution whose loads
+/// and stores are these ops recomputes it from its own trace.
+pub fn shard_ops_digest(ops: &[SparseRamOp]) -> [u64; 4] {
+    ops_digest_of(ops.iter().map(|op| match *op {
+        SparseRamOp::Read { addr, val } => (0, addr, val),
+        SparseRamOp::Write { addr, val } => (1, addr, val),
+    }))
 }
 
-/// The settled root `gigaShardEntrySrc` states: a chain over both compressed memory roots and
-/// all six words of the export commitment.
-fn shard_settled_root(pre_umem: [u64; 4], post_umem: [u64; 4], bus48: &BinDigest) -> [u64; 4] {
+fn ops_digest_of(ops: impl Iterator<Item = (u64, u64, u64)>) -> [u64; 4] {
+    ops.enumerate().fold([0u64; 4], |d, (i, (is_w, addr, val))| {
+        ts12([d[0], d[1], d[2], d[3], is_w, addr, val, i as u64])
+    })
+}
+
+/// The settled root `gigaShardEntrySrc` states: a chain over all six words of the export
+/// commitment and the four of the op-list digest.
+pub fn shard_settled_root(ops_digest: [u64; 4], bus48: &BinDigest) -> [u64; 4] {
     let bw = digest48_to_words(bus48);
-    let um_h = ts12([
-        pre_umem[0], pre_umem[1], pre_umem[2], pre_umem[3],
-        post_umem[0], post_umem[1], post_umem[2], post_umem[3],
-    ]);
-    let mid = ts12([um_h[0], um_h[1], um_h[2], um_h[3], bw[0], bw[1], bw[2], bw[3]]);
-    ts12([mid[0], mid[1], mid[2], mid[3], bw[4], bw[5], 0, 0])
+    let mid = ts12([bw[0], bw[1], bw[2], bw[3], bw[4], bw[5], ops_digest[0], ops_digest[1]]);
+    ts12([mid[0], mid[1], mid[2], mid[3], ops_digest[2], ops_digest[3], 0, 0])
 }
 
 /// The settled root `gigaMergeEntrySrc` states: a chain over the interval and all six words of
@@ -380,42 +347,41 @@ fn shard_records(
     Ok((records, first_ops))
 }
 
-/// The cell of op 0's record in a shard arena: the header, roots, salt, commitment and settled
-/// root take cells `0..22`, the challenges `22..27` and the accumulator `27..30`.
-const SHARD_P_OPS: usize = 30;
+/// The cell of op 0's record in a shard arena: the header takes cells `0..4`, the salt `4..6`, the
+/// commitment `6..9`, the settled root's hash record `10..12` (a hash record starts at an even
+/// cell), the challenges `12..17` and the accumulator `17..20`.
+const SHARD_P_OPS: usize = 20;
 
 /// A shard book's arena with what its entry region states about it.
 struct ShardArena {
     arena: Vec<u64>,
     export_port: ZoleanBusPort,
     settled_root: [u64; 4],
+    ops_digest: [u64; 4],
     pre_d: [u64; 4],
     post_d: [u64; 4],
 }
 
 /// Lays out the arena `gigaShardEntrySrc` reads: the dictionary `slots` with `first_ops[k]` (the
-/// index of the slot's first op) as slot `k`'s fourth word, the op records as given, the challenges `(alpha, gamma)` drawn from the
-/// dictionary digests, the accumulator, the salted export commitment and the settled root. The
-/// records and `first_ops` are written as they are: the book decides whether they are a trace.
+/// index of the slot's first op) as slot `k`'s fourth word, the op records as given, the
+/// challenges `(alpha, gamma)` drawn from the dictionary digests, the accumulator, the salted
+/// export commitment and the settled root over it and the records' op-list digest. The records
+/// and `first_ops` are written as they are: the book decides whether they are a trace.
 fn shard_arena(
     shard_index: usize,
     slots: &[SparseBoundarySlot],
     op_records: &[[u64; 8]],
     first_ops: &[u64],
-    pre_umem: [u64; 4],
-    post_umem: [u64; 4],
     export_salt: [u64; 4],
 ) -> Result<ShardArena, DagPcdError> {
     let (pre_d, post_d) = sparse_dict_digests(slots);
     let mut fs_st = [0u64; 25];
     fs_st[0] = shard_index as u64;
     fs_st[1] = slots.len() as u64;
-    fs_st[2..6].copy_from_slice(&pre_umem);
-    fs_st[6..10].copy_from_slice(&post_umem);
-    fs_st[10..14].copy_from_slice(&pre_d);
-    fs_st[14..18].copy_from_slice(&post_d);
-    fs_st[18] = 0x1F;
-    fs_st[19] = 0x8000_0000_0000_0000;
+    fs_st[2..6].copy_from_slice(&pre_d);
+    fs_st[6..10].copy_from_slice(&post_d);
+    fs_st[10] = 0x1F;
+    fs_st[11] = 0x8000_0000_0000_0000;
     keccak_p(&mut fs_st, 12);
     let alpha = words_to_ext(fs_st[0..5].try_into().unwrap());
     let gamma = words_to_ext(fs_st[5..10].try_into().unwrap());
@@ -439,15 +405,14 @@ fn shard_arena(
         salt: export_salt,
     }
     .to_public();
-    let settled_root = shard_settled_root(pre_umem, post_umem, &export_port.commit);
+    let ops_digest = ops_digest_of(op_records.iter().map(|r| (r[0], r[2], r[3])));
+    let settled_root = shard_settled_root(ops_digest, &export_port.commit);
 
-    // `rootCell = 20`, words `40..44`.
-    let mut arena = vec![0u64; 44];
-    arena[8..12].copy_from_slice(&pre_umem);
-    arena[12..16].copy_from_slice(&post_umem);
-    arena[16..20].copy_from_slice(&export_salt);
-    arena[20..26].copy_from_slice(&digest48_to_words(&export_port.commit));
-    arena[40..44].copy_from_slice(&settled_root);
+    // `rootCell = 10`, words `20..24`.
+    let mut arena = vec![0u64; 24];
+    arena[8..12].copy_from_slice(&export_salt);
+    arena[12..18].copy_from_slice(&digest48_to_words(&export_port.commit));
+    arena[20..24].copy_from_slice(&settled_root);
     let p_chal = arena.len() / 2;
     arena.extend_from_slice(&fs_st[0..10]);
     let p_acc = arena.len() / 2;
@@ -472,7 +437,7 @@ fn shard_arena(
         p_acc as u64,
     ]);
     arena.resize(arena.len() + 32, 0);
-    Ok(ShardArena { arena, export_port, settled_root, pre_d, post_d })
+    Ok(ShardArena { arena, export_port, settled_root, ops_digest, pre_d, post_d })
 }
 
 /// Gigacircuit Sparse-Dictionary Mutable-RAM Sharder & Binary `DagPcd` Tree-Cancellation Engine.
@@ -513,22 +478,18 @@ pub fn q22_registered_fixture() -> Vec<GigacircuitShardSpec> {
 }
 
 /// The native execution of leaf `shard_index` of [`q22_registered_fixture`] with the leaf's
-/// hiding randomness (the twist turn's seed and the export salt) fixed, so the execution, and
-/// any transparent proof of it under a fixed seed, is the same in every process.
-/// [`GigacircuitSparseRamSharder::prove_leaf_shard_zk`] draws both fresh.
+/// export salt fixed, so the execution, and any transparent proof of it under a fixed seed, is
+/// the same in every process. [`GigacircuitSparseRamSharder::prove_leaf_shard_zk`] draws it fresh.
 pub fn q22_registered_leaf_execution(shard_index: usize) -> Result<SemExecution, DagPcdError> {
     let specs = q22_registered_fixture();
     let spec = specs.get(shard_index).ok_or(DagPcdError::EmptyBatch)?;
-    let profile = DagPcdSecurityBudget::ZERO_LOSS_128_1M.node_zk_profile()?;
     let salt = core::array::from_fn(|i| 0x7132_3200 + i as u64);
-    Ok(GigacircuitSparseRamSharder::leaf_shard_run(spec, profile, [0x42; 32], salt)?.exec)
+    Ok(GigacircuitSparseRamSharder::leaf_shard_run(spec, salt)?.exec)
 }
 
 /// What a leaf shard has before its `SemVm` proof ([`GigacircuitSparseRamSharder::leaf_shard_run`]).
 struct LeafShardRun {
-    log_k: usize,
-    log_t: usize,
-    umem_chain: UmemChainProof,
+    ops_digest: [u64; 4],
     pre_dict_digest: [u64; 4],
     post_dict_digest: [u64; 4],
     export_bus_port: ZoleanBusPort,
@@ -594,26 +555,22 @@ impl GigacircuitSparseRamSharder {
         Ok((specs, live_ram))
     }
 
-    /// Prove one parallel mutable-RAM shard in hiding `Qrom148` (or `budget`-certified) ZK:
-    /// 1. Proves local mutable RAM execution `(init_local_mem -> final_local_mem)` via hiding
-    ///    [`UmemTwistCo`] (`prove_umem_chain` under `ZKU1`),
-    /// 2. Proves `gigacircuit_sparse_ram_shard.sembook` in hiding `SemVmZkProof`, enforcing strict
-    ///    ascending address order (`prev_addr < addr`), local RMW consistency, `UmemRoot` binding,
-    ///    `GF(2^320)` UFD rational accumulator `Acc_s * P_pre == P_post`, and salted 48-byte
-    ///    `DRGLINK/BUS/v1` export commitment!
+    /// Prove one mutable-RAM shard in hiding ZK at `budget`: a `SemVmZkProof` of
+    /// `gigacircuit_sparse_ram_shard.sembook`, which checks strict ascending address order of the
+    /// dictionary, the ops as one chain per address from the pre value to the post value, and
+    /// states the salted 48-byte `DRGLINK/BUS/v1` export commitment and the op-list digest.
     pub fn prove_leaf_shard_zk(
         spec: &GigacircuitShardSpec,
         budget: DagPcdSecurityBudget,
         caller_entropy: [u8; 32],
     ) -> Result<(GigacircuitLeafShardProof, GigacircuitNodeWitness), DagPcdError> {
         let profile = budget.node_zk_profile()?;
-        let twist_seed = derive_node_seed(b"panzk-zkvm/gigacircuit/twist-leaf/v1", spec.shard_index as u64, caller_entropy)?;
         let export_salt = sample_node_salt4(
             b"panzk-zkvm/gigacircuit/leaf-bus-salt/v1",
             spec.shard_index as u64,
             caller_entropy,
         )?;
-        let run = Self::leaf_shard_run(spec, profile, twist_seed, export_salt)?;
+        let run = Self::leaf_shard_run(spec, export_salt)?;
         let sem_seed = derive_node_seed(b"panzk-zkvm/gigacircuit/leaf-semvm/v1", spec.shard_index as u64, caller_entropy)?;
         let sem_zk_proof = embedded_gigacircuit_shard_program()?.prove(&run.exec, &SemProveOptions::new(SemHidingPolicy::new(profile, dsig_binfield::Destination::Offchain), sem_seed))?;
 
@@ -630,11 +587,7 @@ impl GigacircuitSparseRamSharder {
             GigacircuitLeafShardProof {
                 shard_index: spec.shard_index,
                 budget,
-                log_k: run.log_k,
-                log_t: run.log_t,
-                pre_umem_root: run.umem_chain.roots[0],
-                post_umem_root: run.umem_chain.roots[1],
-                umem_chain: run.umem_chain,
+                ops_digest: run.ops_digest,
                 pre_dict_digest: run.pre_dict_digest,
                 post_dict_digest: run.post_dict_digest,
                 export_bus_port: run.export_bus_port,
@@ -645,16 +598,10 @@ impl GigacircuitSparseRamSharder {
         ))
     }
 
-    /// Everything a leaf shard does before its `SemVm` proof: the hiding [`UmemTwistCo`] turn
-    /// drawn from `twist_seed`, and the native execution of
-    /// `gigacircuit_sparse_ram_shard.sembook` on the arena built from the turn's roots, the
-    /// dictionary and `export_salt`. A function of its arguments.
-    fn leaf_shard_run(
-        spec: &GigacircuitShardSpec,
-        profile: BinZkProfile,
-        twist_seed: [u8; 32],
-        export_salt: [u64; 4],
-    ) -> Result<LeafShardRun, DagPcdError> {
+    /// The native execution of `gigacircuit_sparse_ram_shard.sembook` on the arena built from the
+    /// shard's dictionary, the records of its trace and `export_salt`. A function of its
+    /// arguments.
+    fn leaf_shard_run(spec: &GigacircuitShardSpec, export_salt: [u64; 4]) -> Result<LeafShardRun, DagPcdError> {
         if spec.slots.is_empty() || spec.ops.is_empty() {
             return Err(DagPcdError::EmptyBatch);
         }
@@ -665,51 +612,10 @@ impl GigacircuitSparseRamSharder {
                 ));
             }
         }
-        let (log_k, log_t, tp, twist_layout) = shard_twist_layout(spec.slots.len(), spec.ops.len())?;
-        let num_cells = 1usize << log_k;
-        let num_cycles = 1usize << log_t;
-
-        let mut init_mem = vec![0u64; num_cells];
-        let mut final_mem = vec![0u64; num_cells];
-        for (idx, s) in spec.slots.iter().enumerate() {
-            init_mem[idx] = s.pre_val;
-            final_mem[idx] = s.post_val;
-        }
         let (op_records, first_ops) = shard_records(&spec.slots, &spec.ops)?;
-        let mut twist_ops: Vec<TwistOp> = op_records
-            .iter()
-            .map(|r| if r[0] == 1 { TwistOp::Write(r[1] as u32, r[3]) } else { TwistOp::Read(r[1] as u32) })
-            .collect();
-        while twist_ops.len() < num_cycles {
-            twist_ops.push(TwistOp::Read(0));
-        }
-
-        // 1. Prove hiding `UmemTwistCo` turn (`pre_umem_root -> post_umem_root`)!
-        let (twist_wit, twist_post) = TwistWitness::execute_ops(&tp, &Init::Image(init_mem.clone()), &twist_ops)
-            .map_err(|e| DagPcdError::SemVm(SemVmError::Prove(format!("Twist trace: {e:?}"))))?;
-        debug_assert_eq!(twist_post, final_mem);
-        let mut twist_rng = XofRng::from_seed(twist_seed);
-        let umem_chain = prove_umem_chain(
-            &twist_layout,
-            "ram",
-            &tp,
-            init_mem,
-            &[twist_wit],
-            vec![final_mem],
-            profile,
-            dsig_binfield::Destination::Offchain,
-            &mut twist_rng,
-        )
-        .map_err(|e| DagPcdError::SemVm(SemVmError::Prove(format!("UmemTwistCo prove: {e:?}"))))?;
-        let pre_umem_root = umem_chain.roots[0];
-        let post_umem_root = umem_chain.roots[1];
-        let pre_umem = compress_giga_umem_root(pre_umem_root);
-        let post_umem = compress_giga_umem_root(post_umem_root);
-
-        // 2. The arena of `gigacircuit_sparse_ram_shard.sembook`.
-        let ShardArena { arena, export_port, settled_root, pre_d, post_d } = shard_arena(
-            spec.shard_index, &spec.slots, &op_records, &first_ops, pre_umem, post_umem, export_salt,
-        )?;
+        let ShardArena { arena, export_port, settled_root, ops_digest, pre_d, post_d } =
+            shard_arena(spec.shard_index, &spec.slots, &op_records, &first_ops, export_salt)?;
+        debug_assert_eq!(ops_digest, shard_ops_digest(&spec.ops));
 
         let prog = embedded_gigacircuit_shard_program()?;
         let exec = prog.execute(0, 0, 0, 1 << 26, [0; 4], arena)?;
@@ -718,9 +624,7 @@ impl GigacircuitSparseRamSharder {
         }
         debug_assert_eq!(exec.statement.settled_root, settled_root);
         Ok(LeafShardRun {
-            log_k,
-            log_t,
-            umem_chain,
+            ops_digest,
             pre_dict_digest: pre_d,
             post_dict_digest: post_d,
             export_bus_port: export_port,
@@ -920,8 +824,8 @@ impl GigacircuitSparseRamSharder {
     }
 
     /// Verify a complete [`GigacircuitTreeProof`] against `expected_budget` (`Qrom148`), enforcing
-    /// every leaf's hiding `UmemTwistCo` proof, every leaf's `gigacircuit_sparse_ram_shard.sembook`
-    /// proof, every internal node's `gigacircuit_sparse_ram_merge.sembook` proof, and exact
+    /// every leaf's `gigacircuit_sparse_ram_shard.sembook` proof under the statement its op-list
+    /// digest and export commitment give, every internal node's `gigacircuit_sparse_ram_merge.sembook` proof, and exact
     /// 48-byte `DRGLINK/BUS/v1` commitments up the binary `DagPcd` tree!
     pub fn verify_ram_tree_zk(
         tree: &GigacircuitTreeProof,
@@ -970,26 +874,7 @@ impl GigacircuitSparseRamSharder {
             {
                 return Err(DagPcdError::BusLinkMismatch("invalid leaf GIGARAM1 bus port"));
             }
-            let tp = twist_params(leaf.log_k, leaf.log_t)
-                .map_err(|e| DagPcdError::SemVm(SemVmError::Opening(format!("{e:?}"))))?;
-            let segs: Vec<(String, usize)> = twist_segments(&tp)
-                .iter()
-                .map(|(s, v)| (format!("ram/{s}"), *v))
-                .collect();
-            let seg_refs: Vec<(&str, usize)> = segs.iter().map(|(n, v)| (n.as_str(), *v)).collect();
-            let layout = Layout::new(&seg_refs)
-                .map_err(|e| DagPcdError::SemVm(SemVmError::Layout(format!("{e:?}"))))?;
-            verify_umem_chain(&layout, "ram", &tp, &leaf.umem_chain, profile, dsig_binfield::Destination::Offchain)
-                .map_err(|e| DagPcdError::SemVm(SemVmError::Opening(format!("UmemTwistCo verify: {e:?}"))))?;
-            if leaf.umem_chain.roots.len() != 2
-                || leaf.umem_chain.roots[0] != leaf.pre_umem_root
-                || leaf.umem_chain.roots[1] != leaf.post_umem_root
-            {
-                return Err(DagPcdError::BusLinkMismatch("UmemTwistCo roots mismatch leaf shard roots"));
-            }
-            let pre_umem = compress_giga_umem_root(leaf.pre_umem_root);
-            let post_umem = compress_giga_umem_root(leaf.post_umem_root);
-            let want_settled = shard_settled_root(pre_umem, post_umem, &leaf.export_bus_port.commit);
+            let want_settled = shard_settled_root(leaf.ops_digest, &leaf.export_bus_port.commit);
             let st = &leaf.sem_statement;
             if st.outcome != SemOutcome::Ok || st.entry_region != 0 || st.arg0 != 0 || st.arg1 != 0 || st.settled_root != want_settled {
                 return Err(DagPcdError::StatementMismatch("leaf shard statement pins or settled_root mismatch"));
@@ -1054,7 +939,7 @@ impl GigacircuitSparseRamSharder {
     }
 
     /// Fold RAM shards into a fixed-arity parallel frontier. The host checks
-    /// the shard and companion Twist proofs. The recursive post-state commits
+    /// the shard proofs. The recursive post-state commits
     /// to ordered child digests, independently of the merged sparse dictionary.
     pub fn fold_leaves_into_closed_fixed_point_zk(
         tree: &GigacircuitTreeProof,
@@ -1109,12 +994,7 @@ impl GigacircuitSparseRamSharder {
                 pre_state: l0.pre_dict_digest,
                 post_state: l0.post_dict_digest,
                 vp_settled_root: None,
-                twist_turn: Some(ChildTwistTurnInput {
-                    log_k: l0.log_k,
-                    log_t: l0.log_t,
-                    turn_idx: 0,
-                    turn_proof: &l0.umem_chain.turns[0],
-                }),
+                twist_turn: None,
             };
             return prove_node(leaf_prog, tree.budget, &[c0], caller_entropy, registration);
         }
@@ -1129,19 +1009,13 @@ impl GigacircuitSparseRamSharder {
                     pre_state: l.pre_dict_digest,
                     post_state: l.post_dict_digest,
                     vp_settled_root: None,
-                    twist_turn: Some(ChildTwistTurnInput {
-                        log_k: l.log_k,
-                        log_t: l.log_t,
-                        turn_idx: 0,
-                        turn_proof: &l.umem_chain.turns[0],
-                    }),
+                    twist_turn: None,
                 })
                 .collect()
         }
 
         // The ordinary path checks the full source tree first. The registered
-        // path carries leaf PCS evidence into the book; Twist remains a
-        // separate native preflight in either path.
+        // path carries leaf PCS evidence into the book.
         let left_inputs = mk_leaf_inputs(&tree.leaves[..mid], leaf_prog);
         let right_inputs = mk_leaf_inputs(&tree.leaves[mid..], leaf_prog);
         let ent_l = derive_node_seed(b"panzk-zkvm/gigacircuit/fp-left/v1", 1, caller_entropy)?;
@@ -1179,7 +1053,81 @@ impl GigacircuitSparseRamSharder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fixed_point_recursion::fixed_point_semvm_verifier_program;
+    use crate::fixed_point_recursion::{ChildTwistTurnInput, fixed_point_semvm_verifier_program};
+    use dsig_slab::Layout;
+    use dsig_slab::twist::{UmemChainProof, params as twist_params, prove_umem_chain, segments as twist_segments};
+    use dsig_twist::{Init, Op as TwistOp, TwistWitness};
+
+    /// A hiding Twist turn over a shard's trace, its memory indexed by slot: `(log_k, log_t,
+    /// chain)`. The RAM leaf carries none (its op rows are the memory argument). The fixed-point
+    /// recursion can fold a leaf beside a turn, and the fold test below runs that path.
+    fn twist_turn_of(
+        spec: &GigacircuitShardSpec,
+        budget: DagPcdSecurityBudget,
+        seed: [u8; 32],
+    ) -> (usize, usize, UmemChainProof) {
+        let log_k = spec.slots.len().max(16).next_power_of_two().trailing_zeros() as usize;
+        let log_t = spec.ops.len().max(16).next_power_of_two().trailing_zeros() as usize;
+        let tp = twist_params(log_k, log_t).unwrap();
+        let segs: Vec<(String, usize)> =
+            twist_segments(&tp).iter().map(|(s, v)| (format!("ram/{s}"), *v)).collect();
+        let seg_refs: Vec<(&str, usize)> = segs.iter().map(|(n, v)| (n.as_str(), *v)).collect();
+        let layout = Layout::new(&seg_refs).unwrap();
+        let (mut init, mut fin) = (vec![0u64; 1 << log_k], vec![0u64; 1 << log_k]);
+        for (i, s) in spec.slots.iter().enumerate() {
+            (init[i], fin[i]) = (s.pre_val, s.post_val);
+        }
+        let (records, _) = shard_records(&spec.slots, &spec.ops).unwrap();
+        let mut ops: Vec<TwistOp> = records
+            .iter()
+            .map(|r| if r[0] == 1 { TwistOp::Write(r[1] as u32, r[3]) } else { TwistOp::Read(r[1] as u32) })
+            .collect();
+        while ops.len() < 1 << log_t {
+            ops.push(TwistOp::Read(0));
+        }
+        let (wit, post) = TwistWitness::execute_ops(&tp, &Init::Image(init.clone()), &ops).unwrap();
+        assert_eq!(post, fin);
+        let chain = prove_umem_chain(
+            &layout,
+            "ram",
+            &tp,
+            init,
+            &[wit],
+            vec![fin],
+            budget.node_zk_profile().unwrap(),
+            dsig_binfield::Destination::Offchain,
+            &mut XofRng::from_seed(seed),
+        )
+        .unwrap();
+        (log_k, log_t, chain)
+    }
+
+    /// Leaves 0 and 1 of `tree` as fold inputs, each beside its Twist turn, with `first` as leaf
+    /// 0's proof.
+    fn pair_inputs<'a>(
+        tree: &'a GigacircuitTreeProof,
+        prog: &'a SemVmProgram,
+        first: &'a SemVmZkProof,
+        turns: &'a [(usize, usize, UmemChainProof); 2],
+    ) -> [FixedPointChildInput<'a>; 2] {
+        [0usize, 1].map(|i| {
+            let leaf = &tree.leaves[i];
+            FixedPointChildInput::Leaf {
+                program: prog,
+                statement: &leaf.sem_statement,
+                zk_proof: if i == 0 { first } else { &leaf.sem_zk_proof },
+                pre_state: leaf.pre_dict_digest,
+                post_state: leaf.post_dict_digest,
+                vp_settled_root: None,
+                twist_turn: Some(ChildTwistTurnInput {
+                    log_k: turns[i].0,
+                    log_t: turns[i].1,
+                    turn_idx: 0,
+                    turn_proof: &turns[i].2.turns[0],
+                }),
+            }
+        })
+    }
 
     /// The shard book run on an arena laid out from the given dictionary and op records.
     fn shard_outcome(
@@ -1188,7 +1136,7 @@ mod tests {
         first_ops: &[u64],
         patch: impl FnOnce(&mut Vec<u64>),
     ) -> SemOutcome {
-        let mut a = shard_arena(0, slots, ops, first_ops, [1, 2, 3, 4], [5, 6, 7, 8], [9; 4]).unwrap();
+        let mut a = shard_arena(0, slots, ops, first_ops, [9; 4]).unwrap();
         patch(&mut a.arena);
         let prog = embedded_gigacircuit_shard_program().unwrap();
         prog.execute(0, 0, 0, 1 << 20, [0; 4], a.arena).unwrap().statement.outcome
@@ -1287,22 +1235,39 @@ mod tests {
         let digest = |seed: u8| -> BinDigest { core::array::from_fn(|i| seed.wrapping_mul(31).wrapping_add(i as u8)) };
         let (l, r, o) = (digest(1), digest(2), digest(3));
         let merge = merge_settled_root(4, 9, &l, &r, &o);
-        let shard = shard_settled_root([1, 2, 3, 4], [5, 6, 7, 8], &o);
+        let shard = shard_settled_root([1, 2, 3, 4], &o);
         for byte in 0..48 {
             let flip = |d: &BinDigest| { let mut d = *d; d[byte] ^= 1; d };
             assert_ne!(merge_settled_root(4, 9, &flip(&l), &r, &o), merge, "left byte {byte}");
             assert_ne!(merge_settled_root(4, 9, &l, &flip(&r), &o), merge, "right byte {byte}");
             assert_ne!(merge_settled_root(4, 9, &l, &r, &flip(&o)), merge, "out byte {byte}");
-            assert_ne!(shard_settled_root([1, 2, 3, 4], [5, 6, 7, 8], &flip(&o)), shard, "bus byte {byte}");
+            assert_ne!(shard_settled_root([1, 2, 3, 4], &flip(&o)), shard, "bus byte {byte}");
         }
         for w in 0..4 {
-            let mut pre = [1, 2, 3, 4];
-            pre[w] ^= 1;
-            assert_ne!(shard_settled_root(pre, [5, 6, 7, 8], &o), shard);
-            let mut post = [5, 6, 7, 8];
-            post[w] ^= 1;
-            assert_ne!(shard_settled_root([1, 2, 3, 4], post, &o), shard);
+            let mut ops = [1, 2, 3, 4];
+            ops[w] ^= 1;
+            assert_ne!(shard_settled_root(ops, &o), shard, "op-list digest word {w}");
         }
+    }
+
+    /// The op-list digest names the ops and their order.
+    #[test]
+    fn the_ops_digest_follows_each_op_and_the_order() {
+        use SparseRamOp::{Read, Write};
+        let ops = [Write { addr: A0, val: 7 }, Read { addr: A0, val: 7 }, Write { addr: A1, val: 6 }];
+        let d = shard_ops_digest(&ops);
+        assert_ne!(shard_ops_digest(&[ops[1], ops[0], ops[2]]), d);
+        assert_ne!(shard_ops_digest(&ops[..2]), d);
+        assert_ne!(shard_ops_digest(&[ops[0], Write { addr: A0, val: 7 }, ops[2]]), d);
+        assert_ne!(shard_ops_digest(&[ops[0], ops[1], Write { addr: A1, val: 5 }]), d);
+        assert_ne!(shard_ops_digest(&[ops[0], ops[1], Write { addr: A0, val: 6 }]), d);
+        // The arena's digest is the one of the records it lays out.
+        let (slots, records, first_ops) = chain_fixture();
+        let trace = [Write { addr: A0, val: 7 }, Write { addr: A1, val: 6 }, Read { addr: A0, val: 7 }, Write { addr: A0, val: 999 }];
+        let a = shard_arena(0, &slots, &records, &first_ops, [9; 4]).unwrap();
+        assert_eq!(a.ops_digest, shard_ops_digest(&trace));
+        let exec = embedded_gigacircuit_shard_program().unwrap().execute(0, 0, 0, 1 << 20, [0; 4], a.arena).unwrap();
+        assert_eq!((exec.statement.outcome, exec.statement.settled_root), (SemOutcome::Ok, a.settled_root));
     }
 
     // Spawned explicitly below. Only the expected public frontier crosses
@@ -1388,6 +1353,14 @@ mod tests {
                 SparseBoundarySlot { addr: a3, pre_val: 0, post_val: 2387 },
             ]
         );
+        // Each leaf states the digest of its own op list, and stands for no other.
+        for (leaf, spec) in tree.leaves.iter().zip(&specs) {
+            assert_eq!(leaf.ops_digest, shard_ops_digest(&spec.ops));
+        }
+        let mut changed = tree.clone();
+        changed.leaves[1].ops_digest = shard_ops_digest(&specs[1].ops[..3]);
+        assert!(GigacircuitSparseRamSharder::verify_ram_tree_zk(&changed, budget).is_err());
+        drop(changed);
         let mut changed = tree.clone();
         changed.root_slots[0].post_val ^= 1;
         (changed.root_pre_dict_digest, changed.root_post_dict_digest) = sparse_dict_digests(&changed.root_slots);
@@ -1401,6 +1374,20 @@ mod tests {
         GigacircuitSparseRamSharder::verify_ram_tree_zk(&tree, budget)
             .expect("verify 4-shard Qrom148 Gigacircuit sparse-RAM tree");
 
+        // The fixed-point book folds a leaf beside a hiding Twist turn. The RAM leaf carries
+        // none, so the turns here are made for this fold alone.
+        let leaf_prog = embedded_gigacircuit_shard_program().unwrap();
+        let turns = [0usize, 1].map(|i| twist_turn_of(&specs[i], budget, [0x40 + i as u8; 32]));
+        ClosedFixedPointRecursiveProver::prove_step_zk(
+            leaf_prog,
+            budget,
+            false,
+            &pair_inputs(&tree, leaf_prog, &tree.leaves[0].sem_zk_proof, &turns),
+            &[],
+            [0x79; 32],
+        )
+        .expect("two leaves, each beside a Twist turn, fold");
+
         // Bypass the tree convenience verifier for this one control. The
         // parallel fixed-point book must reject a complete child opening
         // whose PCS Merkle sibling changed, after the issuer records its
@@ -1410,32 +1397,14 @@ mod tests {
             .name()
             == "fixed_point_with_parallel_opening"
         {
-            let leaf_prog = embedded_gigacircuit_shard_program().unwrap();
             let mut changed = tree.leaves[0].sem_zk_proof.clone();
             let dsig_slab::zk::ZkSlabOpening::Uniform(op) = &mut changed.opening;
             op.pcs.openings[0].siblings[0][0] ^= 1;
-            let inputs = [0usize, 1].map(|i| {
-                let leaf = &tree.leaves[i];
-                FixedPointChildInput::Leaf {
-                    program: leaf_prog,
-                    statement: &leaf.sem_statement,
-                    zk_proof: if i == 0 { &changed } else { &leaf.sem_zk_proof },
-                    pre_state: leaf.pre_dict_digest,
-                    post_state: leaf.post_dict_digest,
-                    vp_settled_root: None,
-                    twist_turn: Some(ChildTwistTurnInput {
-                        log_k: leaf.log_k,
-                        log_t: leaf.log_t,
-                        turn_idx: 0,
-                        turn_proof: &leaf.umem_chain.turns[0],
-                    }),
-                }
-            });
             let err = ClosedFixedPointRecursiveProver::prove_step_zk(
                 leaf_prog,
                 budget,
                 false,
-                &inputs,
+                &pair_inputs(&tree, leaf_prog, &changed, &turns),
                 &[],
                 [0x78; 32],
             )

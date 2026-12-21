@@ -378,14 +378,18 @@ The row reads both neighbours inside the op list (`prev < opIdx < next < nOps`) 
 they are on its slot and name it back, the first op is the one the dictionary names and starts
 from the pre value, and the last ends at the post value: the trap conditions are
 `GigacircuitShardOps.opRowOk`, and `shardCheck_sound` makes a list of records passing them a run
-of the RAM from the pre dictionary to the post dictionary. -/
-def gigaShardOpRowSrc : SemSrc := SP.regionC 2 "giga_shard_op_row" 1 3 do
+of the RAM from the pre dictionary to the post dictionary. The rows also chain a digest of the
+ops in order, `d' = ts12 (d, isW, addr, val, opIdx)` from zero, which the entry
+puts into the leaf's statement: a proof of an execution checks its loads and stores against it. -/
+def gigaShardOpRowSrc : SemSrc := SP.regionC 2 "giga_shard_op_row" 1 7 do
   let one ← SP.const 1#64; let z ← SP.const 0#64; let two ← SP.const 2#64; let selfId ← SP.const 2#64
   let opIdx ← SP.arg0; let nOps ← SP.arg1
   let pDict ← SP.carryIn 0; let pOps ← SP.carryIn 1; let nDict ← SP.carryIn 2
+  let od ← (List.range 4).mapM fun k => SP.carryIn (3 + k)
   let ow ← readCells one (← SP.add pOps (← SP.shl opIdx 2)) 4
   let isW := ow.getD 0 z; let slot := ow.getD 1 z; let addr := ow.getD 2 z; let val := ow.getD 3 z
   let curV := ow.getD 4 z; let prev1 := ow.getD 5 z; let next1 := ow.getD 6 z
+  let nod ← ts12Al (od.getD 0 z) (od.getD 1 z) (od.getD 2 z) (od.getD 3 z) isW addr val opIdx
   let slotOk ← SP.ltu slot nDict
   let dw ← readCells slotOk (← SP.add pDict (← SP.shl slot 1)) 2
   let afterV ← SP.mux (← SP.bit0 isW) val curV
@@ -408,36 +412,42 @@ def gigaShardOpRowSrc : SemSrc := SP.regionC 2 "giga_shard_op_row" 1 3 do
     ← SP.and isLast (← neqWords [afterV] [dw.getD 2 z]),
     ← SP.and hasNext (← SP.or (← SP.isZero nextOk)
         (← neqWords [nw.getD 1 z, nw.getD 5 z] [slot, opIdx1]))])
-  let more ← SP.ltu opIdx1 nOps
-  let r ← SP.callNext more selfId opIdx1 nOps [pDict, pOps, nDict]
-  SP.mux more r opIdx1
+  let more ← SP.ltu opIdx1 nOps; let fin ← SP.isZero more
+  let r ← SP.callNext more selfId opIdx1 nOps ([pDict, pOps, nDict] ++ nod)
+  SP.mux more r (← SP.hashAlloc fin (nod.getD 0 z) (nod.getD 1 z) (nod.getD 2 z) (nod.getD 3 z))
 
+/-- Region 0 of `gigacircuit_sparse_ram_shard`. The arena's head is the header cells `0..3`
+(`sIdx, nDict, pDict, nOps, pOps, pChal, pAcc`), the export salt at cells `4, 5`, the claimed
+export commitment at `6..8` and the settled root's hash record at `10, 11` (a hash record starts
+at an even cell: the statement reads cells `c` and `c ^ 1`). The entry runs the dictionary rows
+and the op rows, derives `(alpha, gamma)` from the two dictionary digests, and states as its
+settled root a chain over all six words of the export commitment and the four of the op-list
+digest. The commitment is what a merge consumes; the op-list digest is what an execution is
+checked against. -/
 def gigaShardEntrySrc : SemSrc := SP.region 0 "giga_shard_entry" 1 do
-  let one ← SP.const 1#64; let z ← SP.const 0#64; let rootCell ← SP.const 20#64
+  let one ← SP.const 1#64; let z ← SP.const 0#64; let rootCell ← SP.const 10#64
   let h ← readCells one z 4
   let sIdx := h.getD 0 z; let nDict := h.getD 1 z; let pDict := h.getD 2 z
   let nOps := h.getD 3 z; let pOps := h.getD 4 z; let pChal := h.getD 5 z; let pAcc := h.getD 6 z
-  let preUmem ← readCells one (← SP.const 4#64) 2; let postUmem ← readCells one (← SP.const 6#64) 2
-  let salt ← readCells one (← SP.const 8#64) 2; let claimedBus48 ← readCells one (← SP.const 10#64) 3
+  let salt ← readCells one (← SP.const 4#64) 2; let claimedBus48 ← readCells one (← SP.const 6#64) 3
   let topPtr ← SP.callC one (← SP.const 1#64) z nDict
     ([z] ++ List.replicate 8 z ++ [one, z, z, z, z, one, z, z, z, z, pDict, pChal, pOps, nOps])
-  let _ ← SP.callC one (← SP.const 2#64) z nOps [pDict, pOps, nDict]
+  let opsPtr ← SP.callC one (← SP.const 2#64) z nOps [pDict, pOps, nDict, z, z, z, z]
+  let (od0, od1, od2, od3) ← SP.hashRead one opsPtr
   let (pD, pP) ← SP.consRead one topPtr
   let (pPrD, pPoD) ← SP.consRead one pD; let (pPrP, pPoP) ← SP.consRead one pP
   let (prd0, prd1, prd2, prd3) ← SP.hashRead one pPrD; let (pod0, pod1, pod2, pod3) ← SP.hashRead one pPoD
   let preD := [prd0, prd1, prd2, prd3]; let postD := [pod0, pod1, pod2, pod3]
-  let fsOut ← SP.perm ([sIdx, nDict] ++ preUmem ++ postUmem ++ preD ++ postD ++ [← SP.const 0x1F#64, ← SP.const 0x8000000000000000#64] ++ List.replicate 5 z)
+  let fsOut ← SP.perm ([sIdx, nDict] ++ preD ++ postD ++ [← SP.const 0x1F#64, ← SP.const 0x8000000000000000#64] ++ List.replicate 13 z)
   let chalW ← readCells one pChal 5
   let preP ← SP.extFromWords (← unpackExt5 one pPrP); let postP ← SP.extFromWords (← unpackExt5 one pPoP)
   let accE ← SP.extFromWords ((← readCells one pAcc 3).take 5)
   let sum256 ← gigaSummary256SP sIdx (← SP.addK sIdx 1#64) preD postD
   let bus48 ← drglinkCommit48AlSP (← SP.const schemaGigaRamBus) sum256 salt
-  let umH ← ts12Al (preUmem.getD 0 z) (preUmem.getD 1 z) (preUmem.getD 2 z) (preUmem.getD 3 z)
-    (postUmem.getD 0 z) (postUmem.getD 1 z) (postUmem.getD 2 z) (postUmem.getD 3 z)
-  let rootMid ← ts12Al (umH.getD 0 z) (umH.getD 1 z) (umH.getD 2 z) (umH.getD 3 z)
-    (bus48.getD 0 z) (bus48.getD 1 z) (bus48.getD 2 z) (bus48.getD 3 z)
+  let rootMid ← ts12Al (bus48.getD 0 z) (bus48.getD 1 z) (bus48.getD 2 z) (bus48.getD 3 z)
+    (bus48.getD 4 z) (bus48.getD 5 z) od0 od1
   let wantRoot ← ts12Al (rootMid.getD 0 z) (rootMid.getD 1 z) (rootMid.getD 2 z) (rootMid.getD 3 z)
-    (bus48.getD 4 z) (bus48.getD 5 z) z z
+    od2 od3 z z
   SP.trapIf (← orAll [← SP.isZero (← SP.ltu z nDict), ← SP.isZero (← SP.ltu z nOps),
     ← neqWords chalW (fsOut.take 10), ← SP.isZero (← extNonZeroMask preP),
     ← extNonZeroMask (← SP.extAdd (← SP.extMul accE preP) postP),
