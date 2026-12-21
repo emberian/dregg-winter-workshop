@@ -655,6 +655,14 @@ impl Code {
             return Err("recording ended early".into());
         };
         let tape = Tape::new(ins, consts, coords, out)?;
+        if dsig_slab::slab::trace_enabled() {
+            let products = tape.steps.iter().filter(|s| matches!(s, Step::Mul(..))).count();
+            eprintln!(
+                "[cycle] key weight tape: {} steps ({products} products), {} registers, {coords} coordinates",
+                tape.steps.len(),
+                tape.regs
+            );
+        }
         let mut rng = dsig_field::rng::SplitMix64::new(words.iter().fold(0x6b77, |h, &w| (h ^ w).wrapping_mul(0x9e37_79b9_7f4a_7c15)));
         let point: Vec<E> = (0..coords).map(|_| E(core::array::from_fn(|_| GF2_64(rng.next_u64())))).collect();
         arena.reset(&point, coords, false);

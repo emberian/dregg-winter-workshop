@@ -339,42 +339,132 @@ impl Maps {
         if x.len() != S {
             return Err("cycle point length".into());
         }
-        let value = |kind: u64| -> Result<E, String> {
-            let [a, w] = self.weigh(kind, x)?;
-            Ok(w ^ x[B] * a)
-        };
-        let a = value(ck::LEAF)?;
-        let lo = x[self.form.lo()];
-        let low = a ^ lo * (a ^ value(ck::STEP)?);
-        let keys = match (self.form.hi(), &self.join, &self.shared) {
-            (Some(hi), Some(_), Some(_)) => {
-                let j = value(ck::JOIN)?;
-                let high = j ^ lo * (j ^ value(ck::SHARED)?);
-                low ^ x[hi] * (low ^ high)
+        // The maps of the blend by index: the keys' at 0 to 3, the deferred maps at 4 to 7, an
+        // absent one the zero map.
+        let value = |index: usize| -> Result<E, String> {
+            if index < 4 {
+                let [a, w] = self.weigh(index as u64, x)?;
+                return Ok(w ^ x[B] * a);
             }
-            _ => low,
-        };
-        let Some(sel2) = self.form.sel2() else {
-            return Ok(keys);
-        };
-        // The deferred maps blended by the same `hi` and `lo`, absent ones
-        // the zero map; then the keys' blend and theirs by `sel2`.
-        let map = |index: usize| -> Result<E, String> {
-            match self.deferred.iter().find(|d| d.index == index) {
+            match self.deferred.iter().find(|d| d.index == index - 4) {
                 Some(d) => (d.eval)(x),
                 None => Ok(E::ZERO),
             }
         };
-        let (m0, m1) = (map(0)?, map(1)?);
-        let dlow = m0 ^ lo * (m0 ^ m1);
-        let flat = match self.form.hi() {
-            Some(hi) => {
-                let (m2, m3) = (map(2)?, map(3)?);
-                dlow ^ x[hi] * (dlow ^ (m2 ^ lo * (m2 ^ m3)))
+        let hi = self.form.hi().map(|hi| x[hi]);
+        let tree = self.join.is_some() && self.shared.is_some();
+        blended(x[self.form.lo()], hi, tree, self.form.sel2().map(|s| x[s]), &value)
+    }
+}
+
+/// The blend of the maps `value(0 .. 8)` at the selectors: `lo` between the two maps of a pair,
+/// `hi` (a tree's) between the pairs, `sel2` (a registration with deferred maps) between the keys'
+/// blend (indices 0 to 3; without `tree` keys, the first pair alone) and the deferred maps' (4 to
+/// 7). Each blend is `u + s (u + v)`, so a selector that is zero or one keeps one side, and the
+/// other side's maps are not evaluated. A line whose two ends select keys of the same pair (the
+/// fold of a leaf's or a Step's claim into a carry no Join has entered) is at `hi = 0` at every
+/// node, and the Join's and the fourth key's weights are evaluated at none of them.
+fn blended(
+    lo: E,
+    hi: Option<E>,
+    tree: bool,
+    sel2: Option<E>,
+    value: &dyn Fn(usize) -> Result<E, String>,
+) -> Result<E, String> {
+    fn blend(
+        s: E,
+        u: impl FnOnce() -> Result<E, String>,
+        v: impl FnOnce() -> Result<E, String>,
+    ) -> Result<E, String> {
+        if s == E::ZERO {
+            u()
+        } else if s == E::ONE {
+            v()
+        } else {
+            let (u, v) = (u()?, v()?);
+            Ok(u ^ s * (u ^ v))
+        }
+    }
+    let pair = |first: usize| blend(lo, || value(first), || value(first + 1));
+    let keys = || match hi {
+        Some(hi) if tree => blend(hi, || pair(0), || pair(2)),
+        _ => pair(0),
+    };
+    let Some(sel2) = sel2 else {
+        return keys();
+    };
+    let flat = || match hi {
+        Some(hi) => blend(hi, || pair(4), || pair(6)),
+        None => pair(4),
+    };
+    blend(sel2, keys, flat)
+}
+
+#[cfg(test)]
+mod blend_tests {
+    use super::*;
+    use dsig_binfield::BinTranscript;
+    use std::cell::RefCell;
+
+    /// At every choice of zero, one or a drawn element for each selector, the blend is the
+    /// formula over all eight maps, and it evaluates exactly the maps whose coefficient in that
+    /// formula is not identically zero at those selectors.
+    #[test]
+    fn a_blend_is_its_formula_and_evaluates_only_the_maps_it_keeps() {
+        let mut t = BinTranscript::new(b"cycle blend");
+        let maps = t.challenge_exts(8);
+        let drawn = t.challenge_exts(3);
+        let choices = |r: E| [E::ZERO, E::ONE, r];
+        let mix = |s: E, u: E, v: E| u ^ s * (u ^ v);
+        for lo in choices(drawn[0]) {
+            for hi in [None].into_iter().chain(choices(drawn[1]).map(Some)) {
+                for tree in [false, true] {
+                    for sel2 in [None].into_iter().chain(choices(drawn[2]).map(Some)) {
+                        let pair = |i: usize| mix(lo, maps[i], maps[i + 1]);
+                        let keys = match hi {
+                            Some(hi) if tree => mix(hi, pair(0), pair(2)),
+                            _ => pair(0),
+                        };
+                        let flat = match hi {
+                            Some(hi) => mix(hi, pair(4), pair(6)),
+                            None => pair(4),
+                        };
+                        let expected = match sel2 {
+                            Some(s) => mix(s, keys, flat),
+                            None => keys,
+                        };
+                        // The maps a side keeps: both of a pair unless `lo` is zero or one.
+                        let side = |s: E| if s == E::ZERO { vec![0] } else if s == E::ONE { vec![1] } else { vec![0, 1] };
+                        let pairs = |first: usize, of: Option<E>, both: bool| -> Vec<usize> {
+                            let halves = match of {
+                                Some(hi) if both => side(hi),
+                                _ => vec![0],
+                            };
+                            halves.into_iter().flat_map(|h| side(lo).into_iter().map(move |l| first + 2 * h + l)).collect()
+                        };
+                        let mut kept = vec![];
+                        for half in sel2.map_or(vec![0], side) {
+                            kept.extend(if half == 0 { pairs(0, hi, tree) } else { pairs(4, hi, true) });
+                        }
+                        kept.sort_unstable();
+                        let asked = RefCell::new(vec![]);
+                        let got = blended(lo, hi, tree, sel2, &|i| {
+                            asked.borrow_mut().push(i);
+                            Ok(maps[i])
+                        })
+                        .unwrap();
+                        assert_eq!(got, expected, "lo {lo:?} hi {hi:?} tree {tree} sel2 {sel2:?}");
+                        let mut asked = asked.into_inner();
+                        asked.sort_unstable();
+                        assert_eq!(asked, kept, "lo {lo:?} hi {hi:?} tree {tree} sel2 {sel2:?}");
+                    }
+                }
             }
-            None => dlow,
-        };
-        Ok(keys ^ x[sel2] * (keys ^ flat))
+        }
+        // A map's failure is the blend's only when the blend keeps that map.
+        let fails = |i: usize| if i == 2 { Err("no key of that kind".to_string()) } else { Ok(maps[i]) };
+        assert_eq!(blended(drawn[0], Some(E::ZERO), true, None, &fails), Ok(mix(drawn[0], maps[0], maps[1])));
+        assert!(blended(drawn[0], Some(drawn[1]), true, None, &fails).is_err());
     }
 }
 
@@ -1694,7 +1784,9 @@ impl Cycle {
 
     fn hold(&self, node: Node, seed: [u8; 32]) -> Result<Held, StepError> {
         let (kind, count) = (node.kind, node.count);
+        let mut phase = dsig_slab::slab::PhaseTimer::start();
         let (key, id, head, public, words) = self.frame(node, seed)?;
+        phase.lap("cycle/frame: the node against its registration and statement");
         if dsig_slab::slab::trace_enabled() {
             trace_occupancy(kind, &key.layout, &words);
         }
@@ -1865,7 +1957,9 @@ impl Cycle {
     /// The line restriction's quotient by T(T+1), as an honest issuer
     /// computes it for [`Self::advance_with_quotient`].
     pub fn quotient(&self, old: &[E], fresh: &[E], out: &mut [E]) -> Result<(), String> {
+        let mut phase = dsig_slab::slab::PhaseTimer::start();
         let q = line_poly::prove(old, fresh, self.maps.form.degree(), |x| self.maps.at(x))?;
+        phase.lap("cycle/line quotient: the registered map at every node of the line");
         out.copy_from_slice(&q);
         Ok(())
     }
@@ -1893,12 +1987,15 @@ impl Cycle {
         witness: &[u64],
         seed: [u8; 32],
     ) -> Result<Held, StepError> {
+        let mut phase = dsig_slab::slab::PhaseTimer::start();
         let frame = self.read(count, bytes)?;
         self.program
             .check(&frame.work[..self.program.state_words()], witness)?;
+        phase.lap("cycle/step: the program on the witness");
         let node = self.step_node(frame, count, witness, |old, fresh, out| {
             self.quotient(old, fresh, out)
         })?;
+        phase.lap("cycle/step: the child's verifier, the line fold and the key's table");
         self.hold(node, seed)
     }
 
@@ -2038,6 +2135,7 @@ impl Cycle {
         if witness.len() != program.witness_words() {
             return Err(StepError::BadStatement("cycle witness length"));
         }
+        let mut phase = dsig_slab::slab::PhaseTimer::start();
         let frames = [self.read(left.0, left.1)?, self.read(right.0, right.1)?];
         if checked {
             let s = self.program.state_words();
@@ -2076,6 +2174,7 @@ impl Cycle {
             });
         }
         let c = compile_mode(&children, None, false, job).map_err(StepError::Prover)?;
+        phase.lap("cycle/join: the program, the children's verifiers, the line folds and the key's table");
         let node = Node {
             kind: ck::JOIN,
             count,
