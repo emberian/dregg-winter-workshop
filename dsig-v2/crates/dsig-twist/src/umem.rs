@@ -28,6 +28,8 @@ use crate::zk::boundary_blinding_rank;
 const LABEL_UMEM_BATCH_ETA: &[u8] = b"dsig-twist/umem-uniform/eta";
 const LABEL_UMEM_BATCH_ROUND: &[u8] = b"dsig-twist/umem-uniform/round";
 const LABEL_UMEM_BATCH_VAL: &[u8] = b"dsig-twist/umem-uniform/val";
+/// The label under which [`commit_umem_uniform`] rekeys the prover's generator.
+const LABEL_UMEM_PROVER_RNG: &[u8] = b"dsig-twist/umem-uniform/prover-rng/v1";
 
 /// Total bit variables of a blinded `umem` memory snapshot (`6` lane bits + `log_k` address bits + `1` blinding bit).
 #[inline]
@@ -333,6 +335,11 @@ impl UmemUniformState {
 }
 
 /// Commit a `umem` memory snapshot `data` (`2^log_k` words) under hiding `UniformPlan` (`BinPcs`).
+///
+/// The generator is rekeyed first on the caller's stream and on what is committed (the size, the
+/// profile, the destination and the memory's words), as the slab prover rekeys on its statement
+/// and witness: a seed used for two memories gives unrelated blinding words, pads and uniform
+/// words.
 pub fn commit_umem_uniform(
     log_k: usize,
     data: Vec<u64>,
@@ -340,6 +347,11 @@ pub fn commit_umem_uniform(
     dest: Destination,
     rng: &mut XofRng,
 ) -> Result<(UmemRoot, UmemUniformState), UmemError> {
+    let dest_id = match dest {
+        Destination::Chain => 0u8,
+        Destination::Offchain => 1,
+    };
+    rng.rebind(LABEL_UMEM_PROVER_RNG, &[&(log_k as u64).to_le_bytes(), &[profile.id(), dest_id]], &[&data]);
     let memory = UmemMemory::random(log_k, data, rng)?;
     let layout = umem_uniform_plan(log_k, profile, dest)?;
     let packed = memory.packed_words();
@@ -561,4 +573,40 @@ pub fn verify_umem_uniform(
     let wc = bank_word_claim(&layout, &coeffs, c_const ^ (proof.val * w_at_rho));
     let commitment = BinCommitment { root: digest };
     Ok(layout.plan.verify(&commitment, &[(rho, proof.val)], Some(&wc), &proof.pcs, t)?)
+}
+
+#[cfg(test)]
+mod rekey_tests {
+    use super::*;
+
+    /// One seed, two memories: the blinding words, the pads and the uniform words of the two
+    /// commitments share nothing, and the same seed with the same memory gives the same commitment.
+    #[test]
+    fn one_seed_with_two_memories_gives_unrelated_blinding() {
+        let log_k = 4;
+        let commit = |data: Vec<u64>| {
+            let mut rng = XofRng::from_seed([0x5a; 32]);
+            commit_umem_uniform(log_k, data, BinZkProfile::Everyday80, Destination::Offchain, &mut rng).unwrap().1
+        };
+        let mem: Vec<u64> = (0..1u64 << log_k).map(|i| i.wrapping_mul(0x9E37_79B9_7F4A_7C15)).collect();
+        let mut other = mem.clone();
+        other[3] ^= 1;
+        let (a, b, again) = (commit(mem.clone()), commit(other), commit(mem));
+        assert_eq!(a.root, again.root);
+        assert_eq!(a.committed_table, again.committed_table);
+        assert_ne!(a.root, b.root);
+        // The random words of a commitment: the memory's blind half, the pads, the plan's uniform words.
+        let random_words = |s: &UmemUniformState| -> Vec<u64> {
+            let uniform = s.committed_table.iter().enumerate().filter(|(i, _)| s.layout.plan.is_uniform(*i)).map(|(_, w)| *w);
+            s.memory.blind.iter().copied().chain(s.pads.iter().flat_map(|p| p.0.map(|l| l.0))).chain(uniform).collect()
+        };
+        let (ra, rb) = (random_words(&a), random_words(&b));
+        assert_eq!(ra.len(), rb.len());
+        assert!(ra.len() > 64);
+        assert_eq!(ra.iter().zip(&rb).filter(|(x, y)| x == y).count(), 0, "no random word is shared");
+        // A different profile or destination is another stream too.
+        let mut rng = XofRng::from_seed([0x5a; 32]);
+        let chain = commit_umem_uniform(log_k, a.memory.data.clone(), BinZkProfile::Everyday80, Destination::Chain, &mut rng).unwrap().1;
+        assert_ne!(chain.memory.blind, a.memory.blind);
+    }
 }
