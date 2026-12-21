@@ -3,7 +3,7 @@
 # shared warm tree there. Use this instead of building a test tree of your own: a private copy
 # costs about 20 GB and a cold build each time, and several lanes were doing that side by side.
 #
-#   scripts/hbox_gate.sh <lane-name> [--dry-run] [--as <file> <path>]... [--patch <file>]... [paths you changed ...]
+#   scripts/hbox_gate.sh <lane-name> [--dry-run] [--run '<command>'] [--as <file> <path>]... [--patch <file>]... [paths you changed ...]
 #
 # Paths are relative to the repository root, files or directories (name a directory if you
 # deleted files in it). With no paths it gates origin/main alone. The gate sees exactly
@@ -17,6 +17,9 @@
 #                        after the paths are laid over it
 #   --dry-run            stage only: print which files the gate would see differently from
 #                        origin/main, and stop without taking the lock or touching hbox
+#   --run '<command>'    run this one command in the synced tree instead of scripts/fast_gate.sh
+#                        (a filtered `cargo test -p <crate> --lib -- <names>`, never a bare suite):
+#                        the narrowest test that could refute your change, on the warm target
 #
 # One gate runs at a time (xbus lock `hbox-gate`); the source is synced by checksum
 # without touching timestamps, so cargo rebuilds only what differs from the last gate.
@@ -28,10 +31,12 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 LANE=${1:?usage: scripts/hbox_gate.sh <lane-name> [--dry-run] [--as <file> <path>]... [--patch <file>]... [paths ...]}
 shift || true
-DRY=0; PATHS=(); AS_SRC=(); AS_DST=(); PATCHES=()
+DRY=0; RUN=""; PATHS=(); AS_SRC=(); AS_DST=(); PATCHES=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --dry-run) DRY=1; shift ;;
+    --run) [ $# -ge 2 ] || { echo "hbox_gate: --run needs a command" >&2; exit 2; }
+          RUN=$2; shift 2 ;;
     --as) [ $# -ge 3 ] || { echo "hbox_gate: --as needs <file> <path>" >&2; exit 2; }
           AS_SRC+=("$2"); AS_DST+=("$3"); shift 3 ;;
     --patch) [ $# -ge 2 ] || { echo "hbox_gate: --patch needs <file>" >&2; exit 2; }
@@ -116,6 +121,11 @@ RENEW=$!
 rsync -rlzc --no-times --delete --exclude /target/ -e "ssh -o ServerAliveInterval=15" "$STAGE/" "hbox:$D/src/"
 echo "hbox_gate: origin/main $BASE plus $NCHANGED change(s), for $LANE"
 rc=0
+if [ -n "$RUN" ]; then
+  printf '%s\n' "$RUN" | "${SSH[@]}" "cat > $D/run-$LANE.sh"
+  "${SSH[@]}" "cd $D/src && CARGO_TARGET_DIR=$D/target RUSTC_WRAPPER=sccache SWARM_MEM_MAX=32G swarm-build bash $D/run-$LANE.sh" || rc=$?
+  exit "$rc"
+fi
 "${SSH[@]}" "cd $D/src && CARGO_TARGET_DIR=$D/target RUSTC_WRAPPER=sccache SWARM_MEM_MAX=32G swarm-build bash scripts/fast_gate.sh" || rc=$?
 if [ "$rc" -ne 0 ]; then
   mkdir -p target

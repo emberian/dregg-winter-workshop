@@ -46,7 +46,7 @@ fn field_rows_sumcheck_rounds_native() {
     let prog = SemVmProgram::embedded_sumcheck_rounds().unwrap();
     let r = &prog.regions()[0];
     let fb = r.field.as_ref().expect("the round region has a field system");
-    assert_eq!((fb.slot_base, fb.system.slot_vars, fb.system.num_rows(), r.system.word_count), (64, 3, 2, 128));
+    assert_eq!((fb.slot_base, fb.system.slot_vars, fb.system.num_rows(), r.system.word_count), (128, 3, 2, 192));
 
     let k = 8;
     let exec = run(&prog, k, rounds_arena(k, 1));

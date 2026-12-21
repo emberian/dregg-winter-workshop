@@ -8024,10 +8024,12 @@ mod tests {
         let entry = prog.entry_system(false);
         let (r0, kz) = (&prog.regions[0], keccak_zk_system(kind));
         let lies: [(&str, &str, &WordSystem, usize); 3] = [
-            ("entry", "entry zk", &entry.sys, 0),
+            // The entry's rows are region 0 of the regions batch.
+            ("entry", "regions zk", &entry.sys, 0),
             // The second lane of the first region, and the second sponge instance.
             ("r0", "regions zk", &r0.system, 1 << r0.system.transparent_word_vars()),
-            ("keccak", "keccak zk", kz, 1 << kz.transparent_word_vars()),
+            // A hiding proof's sponge rows are the last region of the same batch.
+            ("keccak", "regions zk", kz, 1 << kz.transparent_word_vars()),
         ];
         for (seg, step, sys, at) in lies {
             let flipped = std::cell::Cell::new(false);
