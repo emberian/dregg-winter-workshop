@@ -46,9 +46,12 @@
 //! certificate, the bank step is a one-block chain from the held parent ending at the certified bank
 //! hash, the entries give its last blockhash and signature count), `receive_signatures` (with the
 //! batches' statements: every signature of every entry satisfies `verify_strict`), and
-//! `SolanaLift.Consensus.Finality.slot_is_execution`. No theorem covers the byte forms: the Rust
-//! decoding of the receipt and its proofs, the Lean receiver's decoding of its input (`input`) and
-//! the Rust decoding of its answer ([`Statement`]).
+//! `SolanaLift.Consensus.Finality.slot_is_execution`. The shared fields have one byte form, proved
+//! of the Lean receiver's reader (`Solana.SlotReceiveBytes`: `shared_iff`, `shared_injective`,
+//! `input_injective`). No theorem covers the other byte forms: the Rust decoding of the receipt's
+//! frame and its proofs, what the Lean receiver returns for the bytes of what it holds (`held`,
+//! with the stake rows), and the writing of its answer (`encode`) with the Rust decoding of it
+//! (`Statement::decode`).
 use core::marker::PhantomData;
 use std::path::Path;
 use std::time::Instant;

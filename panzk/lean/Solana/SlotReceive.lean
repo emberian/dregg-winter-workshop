@@ -206,9 +206,15 @@ def receive (h : Held) (r : SlotReceipt) : Option Statement := do
 
 `receiveBytes` is the compiled receiver's entry, which `panzk-zkvm` (`solana_slot`, feature
 `lean-native`) links as `dww_slot_receive`: it reads what the receiver holds and a receipt's
-shared fields from bytes (`input`), evaluates `receive` and writes the statement (`encode`).
-The decoding is outside every theorem here: `receive_sound` speaks of `receive` on the decoded
-values.
+shared fields from bytes (`input`: `held`, then `shared` to the end), evaluates `receive` and
+writes the statement (`encode`).
+
+`Solana.SlotReceiveBytes` proves of `shared` and `input` that a receipt's shared fields have
+exactly one byte form: `shared` returns `r` exactly on the bytes `SlotReceipt.encode r`
+(`shared_iff`, `shared_injective`), and the bytes `input` reads after the held prefix are
+`encode` of the receipt it returns (`input_bytes`, `input_injective`). No theorem speaks of what
+`held` returns for its bytes (the stake rows go through `admitted`, and a row's last byte is read
+as "is it 1"), nor of the statement's bytes (`encode` here and its Rust reader, `Statement::decode`).
 
 Input, little-endian (`SLOTRCV1`):
 * held: network, shred version, epoch width, epoch, anchor (`u64` each); the epoch's stake rows
@@ -257,6 +263,10 @@ def aggregate : Reader Votor.Aggregate := do
   let bits ← many n flag
   return ⟨bits, PanZk.Passkey.beNat (← bytes 96)⟩
 
+/-- A flag, then the finalize aggregate when it is set. -/
+def finalizeAggregate : Reader (Option Votor.Aggregate) := do
+  if ← flag then some <$> aggregate else pure none
+
 def packet : Reader AlpenglowBlock.Packet := do
   let header ← bytes 24
   let body ← bytes (← le 4)
@@ -269,7 +279,8 @@ def entry : Reader EntryRec := do
   let n ← le 4
   return ⟨numHashes, hash, ← many n (do bytes (← le 2))⟩
 
-def input : Reader (Held × SlotReceipt) := do
+/-- What the receiver holds, the first part of its input. -/
+def held : Reader Held := do
   unless (← bytes 8) == "SLOTRCV1".toUTF8.toList do throw "not SLOTRCV1"
   let network ← le 8
   let version ← le 8
@@ -284,20 +295,29 @@ def input : Reader (Held × SlotReceipt) := do
     return (⟨PanZk.Passkey.beNat vote, PanZk.Passkey.beNat node, stake, key, (← le 1) == 1⟩ : StakeRow))
   let parent ← bytes 32
   let parentLast ← bytes 32
+  return ⟨⟨network, version, width, epoch, anchor, admitted rows⟩, parent, parentLast⟩
+
+/-- A receipt's shared fields, the rest of the input. -/
+def shared : Reader SlotReceipt := do
   let slot ← le 8
   let block ← bytes 32
   let notar ← aggregate
-  let finalize ← if ← flag then some <$> aggregate else pure none
+  let finalize ← finalizeAggregate
   let parentSlot ← le 8
   let parentId ← bytes 32
   let roots ← many (← le 4) (bytes 20)
   let [before, first, stop, tick, last] ← many 5 packet | throw "five shreds"
   let entries ← many (← le 4) entry
+  return ⟨⟨slot, PanZk.Passkey.beNat block, notar, finalize⟩,
+    ⟨roots, before, first, stop, tick, last, parentSlot, parentId⟩, entries⟩
+
+/-- The receiver's whole input: what it holds, then a receipt's shared fields, then nothing. -/
+def input : Reader (Held × SlotReceipt) := do
+  let h ← held
+  let r ← shared
   let b ← read
   unless (← get) == b.size do throw "bytes after the entries"
-  return (⟨⟨network, version, width, epoch, anchor, admitted rows⟩, parent, parentLast⟩,
-    ⟨⟨slot, PanZk.Passkey.beNat block, notar, finalize⟩,
-      ⟨roots, before, first, stop, tick, last, parentSlot, parentId⟩, entries⟩)
+  return (h, r)
 
 def leBytes (k n : Nat) : List UInt8 := PanZk.Solana.leBytes k n
 
