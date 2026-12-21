@@ -672,6 +672,14 @@ impl<B: PrimeField> Sidecar<B> {
         if n == 0 {
             return Err(SidecarError::Layout);
         }
+        // The profile and the challenge field are separate arguments, and Lean checks each profile's
+        // schedules for one pairing: `Standard128` with challenges in the quadratic extension
+        // (`Dsig.Crypto.CircleP256.standard128Standalone`, `extDeg := 2`, which
+        // `EcfftSchedules.batch128` inherits). `Standard128` over the base field would be a proof no
+        // checked schedule describes, so no layout is built for it.
+        if profile == CircleP256Profile::Standard128 && S::BASE_SLOTS < 2 {
+            return Err(SidecarError::Layout);
+        }
         let circuit = QCircuit::<B>::from_bytes(qcr1).map_err(|_| SidecarError::Layout)?;
         if circuit.pub_bits.contains(&0) {
             return Err(SidecarError::Layout);
@@ -1333,6 +1341,20 @@ mod tests {
     fn qcr1_sidecar_roundtrip_over_ecfft_25519() {
         roundtrip::<Fp25519>(CircleP256Profile::Everyday80);
         roundtrip::<Fp25519Ext2>(CircleP256Profile::Standard128);
+    }
+
+    /// `Standard128` lays out only with challenges in the quadratic extension, the pairing its
+    /// schedules are checked for; with the base field as the challenge field there is no layout,
+    /// whatever the opening.
+    #[test]
+    fn standard128_has_no_layout_over_base_field_challenges() {
+        let bytes = toy_bytes();
+        let profile = CircleP256Profile::Standard128;
+        assert!(matches!(Sidecar::<Fp25519>::new::<Fp25519>(&bytes, 1, profile, Destination::Offchain), Err(SidecarError::Layout)));
+        assert!(matches!(Sidecar::<Fp25519>::new::<Fp25519>(&bytes, 5, profile, Destination::Chain), Err(SidecarError::Layout)));
+        assert!(matches!(Sidecar::<Fp25519>::one_round::<Fp25519>(&bytes, profile), Err(SidecarError::Layout)));
+        assert!(Sidecar::<Fp25519>::new::<Fp25519Ext2>(&bytes, 1, profile, Destination::Offchain).is_ok());
+        assert!(Sidecar::<Fp25519>::new::<Fp25519>(&bytes, 1, CircleP256Profile::Everyday80, Destination::Offchain).is_ok());
     }
 
     /// One step over 2^255 − 19, in `QCR1`: input slots 1 = `in`, 2 = `x`, 3 = `out`; height 1
