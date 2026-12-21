@@ -607,6 +607,8 @@ pub struct ZkSlabProver<E: ChallengeField = BinExt> {
     next: usize,
     claims: Vec<(Vec<E>, Hid<E>)>,
     sparse: Vec<SparseQuery<E>>,
+    #[cfg(feature = "vulkan")]
+    _gpu_reservation: Option<crate::gpu::ProofReservation>,
 }
 
 impl<E: ChallengeField> Drop for ZkSlabProver<E> {
@@ -750,6 +752,8 @@ impl<E: MulField> ZkSlabProver<E> {
         if let UniformBackend::RowLab = backend {
             pcs::row_lab::shorten(&mut committed_table);
         }
+        #[cfg(feature = "vulkan")]
+        let gpu_reservation = crate::gpu::reserve_proof("zk slab proof");
         let pcs_state = backend.commit(&plan, &committed_table);
         if crate::slab::trace_enabled() {
             crate::slab::trace(
@@ -782,6 +786,8 @@ impl<E: MulField> ZkSlabProver<E> {
             next: 0,
             claims: Vec::new(),
             sparse: Vec::new(),
+            #[cfg(feature = "vulkan")]
+            _gpu_reservation: gpu_reservation,
         })
     }
 

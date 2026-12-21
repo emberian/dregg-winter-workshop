@@ -65,6 +65,7 @@ pub mod proof_compiler;
 pub mod reflective_tactics;
 pub mod residual_membrane;
 pub mod rv64im_gpt;
+pub mod sbpf_zk_exec;
 pub mod sem_vm;
 #[cfg(feature = "full")]
 pub mod settlement_wire;

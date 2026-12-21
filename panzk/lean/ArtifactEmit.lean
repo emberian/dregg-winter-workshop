@@ -6,6 +6,7 @@ import PanZk.Pool.Pool5JoinSplitAndPoiSlabEmit
 import PanZk.ZkLean.ProofCompiler
 import PanZk.ZkLean.U64RoundtripFutamura
 import PanZk.Zkvm.Rv64ImGptMmap
+import PanZk.Zkvm.SbpfZkExec
 import PanZk.Zkvm.PancakeSemVmWeld
 import PanZk.ZkTls.HkdfSha256Emit
 import PanZk.ZkTls.JsonStringByteEmit
@@ -27,6 +28,8 @@ executable of their own. Each subcommand writes the bytes its consumer embeds.
   (`panzk-zkvm/artifacts/zolean/futamura_upgrade_policy.sembook`).
 * `rv64im OUT.sembook`: `PanZk.Zkvm.Rv64ImGptMmap.rv64ImGptBook`
   (`panzk-zkvm/artifacts/rv64im/rv64im_gpt_mmap.sembook`).
+* `sbpf-zk-exec OUT_DIR`: `sbpf_zk_exec.sembook` and `sbpf_lifted_token_settlement.wprog`
+  (`PanZk.Zkvm.SbpfZkExec`, `panzk-zkvm/artifacts/sbpf`).
 * `pancake-cap-ring OUT.sembook`: `PanZk.Zkvm.PancakeSemVmWeld.pancakeCapRingBook`
   (`panzk-zkvm/artifacts/sem_vm/pancake_cap_ring.sembook`).
 * `defeasible-policy OUT.sembook`: `DefeasibleReasonsAndIntention.defeasiblePolicyBook`
@@ -42,7 +45,7 @@ open PanZk.Pool.Pool5JoinSplitAndPoi
 def usage : String :=
   "usage: panzk-artifact-emit onion-stamp OUT | prefix-spine OUT | uniform-blind-vc C R H OUT | " ++
   "pool5-poi D OUT | pool5-joinsplit D OUT | futamura-upgrade-policy OUT | rv64im OUT | " ++
-  "pancake-cap-ring OUT | defeasible-policy OUT | u64-roundtrip DIR | zktls-hkdf DIR | " ++
+  "sbpf-zk-exec DIR | pancake-cap-ring OUT | defeasible-policy OUT | u64-roundtrip DIR | zktls-hkdf DIR | " ++
   "zktls-json-string DIR"
 
 def natArg (s : String) : IO Nat :=
@@ -65,6 +68,7 @@ def main (args : List String) : IO UInt32 := do
     IO.println s!"futamura_upgrade_policy.sembook bytes={bytes.size}"
     return 0
   | ["rv64im", out] => PanZk.Zkvm.Rv64ImGptMmap.emitRv64ImGptSemBook out; return 0
+  | ["sbpf-zk-exec", dir] => PanZk.Zkvm.SbpfZkExec.emitSbpfZkExecArtifacts dir; return 0
   | ["pancake-cap-ring", out] => PanZk.Zkvm.PancakeSemVmWeld.emitPancakeCapRingSemBook out; return 0
   | ["defeasible-policy", out] =>
     PanZk.Bushel.DefeasibleReasonsAndIntention.emitDefeasiblePolicySemBook out

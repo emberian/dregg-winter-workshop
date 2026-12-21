@@ -255,6 +255,7 @@ import PanZk.Zkvm.FixedPointSemVmSpec
 import PanZk.Zkvm.FixedPointSemVmVerifier
 import PanZk.Zkvm.GigacircuitSparseRamAlgebra
 import PanZk.Zkvm.GigacircuitSparseRam
+import PanZk.Zkvm.SbpfZkExec
 import PanZk.Zkvm.Rv64ImGptMmap
 import PanZk.Zkvm.Rv64ImGptTeeth
 import PanZk.Bushel.CapTpVatMesh

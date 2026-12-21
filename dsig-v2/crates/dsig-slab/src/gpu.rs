@@ -747,18 +747,36 @@ pub(crate) fn record_pointer_link_row_stats(session_stats: PointerLinkRowStats) 
     });
 }
 
+thread_local! {
+    static PROOF_RESERVED: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+/// Re-entrant-safe whole-card reservation guard for one slab proof on the active GPU scope.
+pub(crate) struct ProofReservation {
+    _inner: dsig_vulkan::service::Reservation,
+}
+
+impl Drop for ProofReservation {
+    fn drop(&mut self) {
+        PROOF_RESERVED.with(|r| r.set(false));
+    }
+}
+
 /// Reserve the device memory of one slab proof on this thread's [`try_with_gpu`] scope before its
-/// device work starts (`None` outside a scope). A slab proof's coprocessors size their device
-/// sessions from block plans and entry counts they build during the proof, so no formula bounds
-/// its peak before it starts: it reserves the whole card ([`PhaseBytes::CARD`]), waiting until
-/// no other phase holds memory. Sidecar phases run beside each other and beside the slab
-/// prover's host work.
-pub(crate) fn reserve_proof(phase: &'static str) -> Option<dsig_vulkan::service::Reservation> {
+/// device work starts (`None` outside a scope, or when an enclosing caller on this thread already
+/// holds a proof reservation). A slab proof's coprocessors size their device sessions from block
+/// plans and entry counts they build during the proof, so no formula bounds its peak before it
+/// starts: it reserves the whole card ([`PhaseBytes::CARD`]), waiting until no other phase holds
+/// memory. Sidecar phases run beside each other and beside the slab prover's host work.
+pub(crate) fn reserve_proof(phase: &'static str) -> Option<ProofReservation> {
     use dsig_vulkan::service::PhaseBytes;
     let client = scoped_client()?;
-    Some(
-        client
-            .reserve(PhaseBytes { phase, own: PhaseBytes::CARD, shared: Vec::new() })
-            .unwrap_or_else(|e| panic!("Vulkan reservation failed inside try_with_gpu scope: {e}")),
-    )
+    if PROOF_RESERVED.with(|r| r.get()) {
+        return None;
+    }
+    let inner = client
+        .reserve(PhaseBytes { phase, own: PhaseBytes::CARD, shared: Vec::new() })
+        .unwrap_or_else(|e| panic!("Vulkan reservation failed inside try_with_gpu scope: {e}"));
+    PROOF_RESERVED.with(|r| r.set(true));
+    Some(ProofReservation { _inner: inner })
 }

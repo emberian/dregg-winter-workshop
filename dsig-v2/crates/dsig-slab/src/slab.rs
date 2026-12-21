@@ -222,6 +222,8 @@ impl Deferred {
     /// Open this table alone, on the transcript where [`SlabProver::defer`] left it: the opening
     /// [`SlabProver::open`] makes, which is this after [`SlabProver::defer`].
     pub fn open(self, t: &mut BinTranscript) -> Result<SlabOpening, BinPcsError> {
+        #[cfg(feature = "vulkan")]
+        let _gpu_reservation = crate::gpu::reserve_proof("slab deferred open");
         let start = Span::now();
         let pcs = pcs::open_bound(&self.bound, &self.state, &self.claims, t)?;
         if trace_enabled() {
@@ -370,6 +372,8 @@ pub struct SlabProver<E: ChallengeField = BinExt> {
     /// The table's device copy inside a GPU scope, freed with the prover.
     #[cfg(feature = "vulkan")]
     _resident: Option<crate::gpu::ResidentGuard>,
+    #[cfg(feature = "vulkan")]
+    _gpu_reservation: Option<crate::gpu::ProofReservation>,
 }
 
 impl SlabProver {
@@ -509,6 +513,8 @@ impl<E: ChallengeField> SlabProver<E> {
             runs: 0,
             #[cfg(feature = "vulkan")]
             _resident: self._resident,
+            #[cfg(feature = "vulkan")]
+            _gpu_reservation: self._gpu_reservation,
         }
     }
 
@@ -536,6 +542,8 @@ impl<E: ChallengeField> SlabProver<E> {
             trace("tile", start, format_args!("2^{} -> 2^{} bits, {} pieces", layout.bit_vars(), layout.committed_vars(), layout.pieces()));
         }
         let start = Span::now();
+        #[cfg(feature = "vulkan")]
+        let gpu_reservation = crate::gpu::reserve_proof("slab proof");
         // Inside a GPU scope an untiled table goes to the device once, for its commitment and for
         // every coprocessor that reads a range of it ([`crate::gpu::maybe_resident_table`]).
         #[cfg(feature = "vulkan")]
@@ -571,6 +579,8 @@ impl<E: ChallengeField> SlabProver<E> {
             runs: 0,
             #[cfg(feature = "vulkan")]
             _resident: resident,
+            #[cfg(feature = "vulkan")]
+            _gpu_reservation: gpu_reservation,
         })
     }
 
