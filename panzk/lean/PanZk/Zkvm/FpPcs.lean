@@ -275,8 +275,7 @@ def checkTail (grammars : List Grammar) (route : Route) (mode : FixedPointSemVmV
       for g in candidates do
         let selected ← SP.and en (← SP.and (← SP.eq count (← SP.const (BitVec.ofNat 64 g.masks)))
           (← SP.eq v.nClaims (← SP.const (BitVec.ofNat 64 g.claims))))
-        let check := if mode == .parallel then FpBank.checkRegisteredWithTwist else FpBank.checkRegistered
-        check g.runs selected v.childCops v.cumCops v.pCops
+        FpBank.checkRegistered g.runs selected v.childCops v.cumCops v.pCops
           v.aUnifOff v.start v.nClaims v.bits count coeff lambda scale
         hits ← SP.add hits selected
       SP.trapIf (← SP.neZero (← SP.xor hits en))

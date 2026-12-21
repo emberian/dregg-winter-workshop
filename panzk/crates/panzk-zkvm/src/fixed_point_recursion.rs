@@ -1683,9 +1683,13 @@ impl ClosedFixedPointRecursiveProver {
             // book reads this section, so the transcript replay, the folds
             // and both openings still hold: the section count, the first
             // leaf's outer squeeze ordinal, its first wiring source ordinal,
-            // and the second leaf's first wiring group.
+            // and the second leaf's first wiring group. The unchanged
+            // arena runs, so each trap is the changed word's.
+            let honest = self_prog.execute(0, 0, 0, 1 << 30, [0; 4], arena.clone())?;
+            assert_eq!(honest.statement.outcome, SemOutcome::Ok, "honest registered run, activations {:?}", honest.activation_counts);
             let section = 2 * arena[15] as usize + 4 * arena[14] as usize;
-            for word in [section, section + 2 + 10, section + 2 + 16 + 6, section + 2 + 40 + 16 + 4] {
+            let second = section + 2 + leaf_sources[0].words.len();
+            for word in [section, section + 2 + 10, section + 2 + 16 + 6, second + 16 + 4] {
                 let mut changed = arena.clone();
                 changed[word] ^= 1;
                 let bad = self_prog.execute(0, 0, 0, 1 << 30, [0; 4], changed)?;

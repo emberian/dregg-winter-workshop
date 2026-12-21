@@ -110,9 +110,12 @@ def checkParent := checkSchedule true [] none
 /-- The verifier selects the entire run grammar before emission. -/
 def checkRegistered (runs : List Run) := checkSchedule false runs none
 
-/-- A parallel RAM leaf has one additional parent-level Twist descriptor
-after its 21 registered SemVM coprocessors. It contributes no child PCS
-query exponent, but its position and family are fixed by the caller. -/
+/-- A leaf folded beside a Twist turn has one additional parent-level Twist
+descriptor after its registered SemVM coprocessors. It contributes no child
+PCS query exponent, but its position and family are fixed by the caller. The
+parallel RAM leaves carry no turn (their op rows are the memory argument,
+`GigacircuitShardRegions.shardBook_sound`), so `FpPcs` registers them with
+`checkRegistered`. -/
 def checkRegisteredWithTwist (runs : List Run) := checkSchedule false runs (some 10)
 
 end PanZk.Zkvm.FpBank

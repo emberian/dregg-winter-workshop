@@ -58,8 +58,11 @@ This is a real recursive child subclaim, not yet a closed general
 recursion theorem. `FixedPointLeafSound.Q22BookExtraction` remains the
 weakest-precondition bridge from successful emitted-book execution to
 the two checked child batch relations and frontier fields.
-`FpTwistSource.Q22TwistExtraction` and the Twist continuation/PCS
-soundness needed to remove the four native Twist checks are also open.
+The q22 RAM leaves carry no Twist turn: the shard book's op rows are the
+memory argument (`GigacircuitShardRegions.shardBook_sound`), and the
+parallel book registers each leaf's own runs only. `FpTwistSource`
+describes a leaf folded beside a turn; its extraction and the Twist
+continuation/PCS soundness are open for that case.
 Rust lowering, primitive opening soundness, the Fiat–Shamir good event
 and full correlated hiding of the four child proofs, two parents and
 root remain explicit assumptions or obligations. The two root-level
