@@ -414,6 +414,27 @@ theorem relation_executes {s x t : List Word} (rel : Relation transferStep ports
       omega)
     (fun j hj => by rw [view_out w (62 + j) (by omega), ite_eq_right (by omega)]) post
 
+/-- **What the path does to the buffer, whatever regions it is cut into.** A step of the
+    registered relation on a serialized input meets the lifted path's precondition, and the
+    path's final buffer is the input with the two balance words of `t` stored. -/
+theorem relation_path {s x t : List Word} (rel : Relation transferStep ports s x t)
+    {elf : ByteArray} (c : Certificate elf) {n : UInt64} {b : ByteArray} (ser : Input n b s x) :
+    OwnerInput ⟨165, 165, n⟩ b ∧ ∀ r2, (Trjitt.Decompile.SplToken.transfer b 0x200001000 r2).data =
+      write64 (write64 b 160 (U (view t x 9))) 10664 (U (view t x 40)) := by
+  have input : OwnerInput ⟨165, 165, n⟩ b := by
+    obtain ⟨w, sat, _, rfl, rfl, rfl⟩ := rel
+    exact ownerInput (tokenRows_sound sat.1)
+      (Serialized.congr (fun j hj => (view_in w (0 + j) (by omega)).symm)
+        (fun j hj => (view_in w (31 + j) (by omega)).symm)
+        (fun j hj => (view_in w (62 + j) (by omega)).symm) ser)
+  refine ⟨input, fun r2 => ?_⟩
+  obtain ⟨out, run, -, -, stores, -, -⟩ :=
+    relation_executes rel c ser defaultSyscallHandler 76 0 (by decide) r2
+  have run' := c.scenario input.guard defaultSyscallHandler 76 0 (by decide) r2
+  have e := (StepOutcome.halt.inj (run'.symm.trans run)).2
+  rw [← e] at stores
+  exact stores
+
 /-- What a step is, to someone who holds the program bytes: a successful
     run of them on any serialized input holding the step's pre-state. -/
 def Ran (elf : ByteArray) (s x t : List Word) : Prop :=
@@ -454,6 +475,6 @@ theorem transfers (elf : ByteArray)
       relation_executes rel c ser sys cu fuel budget),
     exec.mono (fun _ _ _ rel => (relation_effect rel).1), digest⟩
 
-#assert_std_axioms relation_executes transfers
+#assert_std_axioms relation_executes relation_path transfers
 
 end SolanaLift.Transfer

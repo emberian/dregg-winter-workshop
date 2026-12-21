@@ -21,7 +21,9 @@ flags, the compute budget, the fee payer's validation
 words and the program's account rules. What stays a hypothesis is what only
 the bank decides: that it admits the transaction (`admit`) unseen by its
 status cache (`unseen`), that its accounts load (`hload`), that it holds the
-three accounts as recorded and the token program's ELF (the program account
+three accounts as recorded, that its feature set is the slot's in what the
+input layout depends on (`fm`: the runtime maps each account's data as its
+own region), that it holds the token program's ELF (the program account
 and the program-data account of the upgradeable loader, as mainnet has held
 them since slot 419,472,000), that its rent
 sysvar makes an empty account of 28,827,387 lamports rent exempt (`exempt`),
@@ -98,14 +100,13 @@ set_option maxHeartbeats 4000000 in
     before to the accounts mainnet recorded after, are among them; and every
     change is one of those three or leaves its account as it was.
 
-    `hvas`, the bank's feature set: the leaf is proved for the copied single-buffer input of a
-    runtime without `virtual_address_space_adjustments`. With that feature active the runtime
-    maps the input region by region and this theorem does not apply. Mainnet has had it active
-    since slot 473,472,000, before this slot, so the bank that executed the transaction does not
-    meet `hvas`. -/
+    `fm`, the bank's feature set: `virtual_address_space_adjustments` and
+    `account_data_direct_mapping` are active. Mainnet activated them at slots 473,472,000 and
+    473,904,000, before this slot, so the runtime mapped the input as a metadata region and a
+    data region per account, and it is on those regions that the bytecode is run here. -/
 theorem tx66_commit (b : Svm.SlotBank) (a : Svm.Admitted) {elf : ByteArray}
     (rc : RuntimeCertificate b.features elf) (tc : Decompile.SplToken.Certificate elf)
-    (hvas : b.features.active .virtual_address_space_adjustments = false)
+    (fm : Path.Mapped b.features)
     (admit : Svm.admitTxn b.toBank txn = .ok a)
     (unseen : (a.nonce.isNone && b.toBank.alreadyProcessed txn) = false)
     (hload : (Svm.loadAccounts b.toBank txn a.keys (a.instructionContext txn 28827387).accounts
@@ -243,7 +244,7 @@ theorem tx66_commit (b : Svm.SlotBank) (a : Svm.Admitted) {elf : ByteArray}
     show a.keys[4]? = _
     rw [keys, ← tokenProgramKey_eq]; rfl
   obtain ⟨r, exec, runC, -, -, effIn, cls, payerIs, payerIn⟩ :=
-    transfer_commit rel b txn a rc tc hvas admit unseen hfee hload hsys
+    transfer_commit rel b txn a rc tc (.inr fm) admit unseen hfee hload hsys
     (m := 0) rfl
     (fun j c hj h => by
       rw [Array.getElem?_eq_none (by show 1 ≤ j; omega)] at h; cases h)

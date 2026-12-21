@@ -29,8 +29,10 @@ not hold at the start and `certifyRuntime` refuses them.
 `certifyRuntime` builds one; `solana-lift-replay` runs it on the pinned
 `spl_token.so`. With every feature active except
 `virtual_address_space_adjustments`, every field of `ProgRel` and all 12,826
-slots agree. Mainnet has had that feature on since slot 473,472,000; the path
-certificates below are for a runtime without it.
+slots agree. `solana-lift-slot` builds one under the feature set of a mainnet
+slot with that feature active. A path certificate is stated with the stack
+frame gaps of a runtime without it; the leaves on mainnet's mapped input take
+from it only the image, the entry and the code (`SolanaLift.Path.CutLeaf`).
 -/
 
 namespace SolanaLift.Refine

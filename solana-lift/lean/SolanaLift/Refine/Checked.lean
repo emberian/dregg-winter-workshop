@@ -1,5 +1,6 @@
 import SolanaLift.Refine.DataLeaf
 import SolanaLift.CheckedTransfer
+import SolanaLift.Path.CutToken
 
 /-!
 # The TransferChecked leaf's input is the buffer the runtime serializes
@@ -17,6 +18,11 @@ the runtime's transaction context, through the general `records_at`.
 * `checked_input`: `serializeParameters` succeeds with one writable region
   holding a buffer that satisfies `CheckedSerialized`, records every account
   at `recOff`, and records each account's data length.
+* `checked_exec_mapped`: on current mainnet's layout, where the runtime maps a
+  metadata region and a data region per account, the bytecode runs on those
+  regions and the runtime reads them back.
+* `checked_bpfExecute`, `checked_commit`: the leaf as `Svm.bpfExecute` and as
+  the commit of the transaction, on either layout (`Path.InputLayout`).
 -/
 
 namespace SolanaLift.Refine
@@ -316,6 +322,96 @@ theorem checked_input (cfg : Svm.SerializeCfg) (hc : cfg.vasAdjust = false) {t :
     rw [show (instr.accounts.getD i default).indexInTxn = idxOf instr i from rfl, call.hacc i hi]
     rfl
 
+/-! ## The mapped layout -/
+
+/-- The buffer `checked_input` serializes is the aligned buffer of the mapped layout. -/
+theorem checked_legacy (cfg : Svm.SerializeCfg) {t : Svm.TxnCtx} {instr : Svm.InstrInfo}
+    {pk : Svm.Pubkey} {acc : Nat → Svm.Account} {key : Nat → Svm.Pubkey} {w : Nat → Word} {n : UInt64}
+    (prog : t.programKey? instr = some pk) (call : CheckedCall t instr acc key w n) {sr : Svm.Serialized}
+    (ok : Svm.serializeParameters (Path.legacyCfg cfg) t instr false = .ok sr) :
+    sr.buffer = Path.legacyBuf cfg t instr pk := by
+  have res : Resolves t instr := fun i hi _ => by
+    rw [show (instr.accounts.getD i default).indexInTxn = idxOf instr i from rfl, call.hacc i hi,
+      call.hkey i hi]
+    exact ⟨rfl, rfl⟩
+  obtain ⟨sr', ok', buf⟩ := Path.legacyBuf_serialized cfg t instr pk (by rw [call.count]; decide) prog res
+  rw [← buf, Except.ok.inj (ok.symm.trans ok')]
+
+set_option maxHeartbeats 1000000 in
+/-- **The TransferChecked bytecode on the runtime's mapped regions.** On a bank with current
+    mainnet's layout, the program run on the instruction's regions executes as `Svm.bpfExecute`
+    with the two balance words stored: `transferChecked_cut` at the certified code, its accesses
+    inside the regions (`transferChecked_access`), and `bpfExecute_of_cut`. -/
+theorem checked_exec_mapped (invoke : Svm.Invoker) (env : Svm.ExecEnv) {elf : ByteArray}
+    (rc : RuntimeCertificate env.features elf) (tc : SplToken.CheckedCertificate elf)
+    (fm : Path.Mapped env.features) {s x tt : List Word}
+    (rel : Relation checkedStep checkedPorts s x tt) {t : Svm.TxnCtx} {instr : Svm.InstrInfo}
+    {pk : Svm.Pubkey} {acc : Nat → Svm.Account} {key : Nat → Svm.Pubkey} {n : UInt64}
+    (prog : t.programKey? instr = some pk) (count : instr.accounts.size = 4)
+    (fresh : ∀ i, i < instr.accounts.size →
+      Svm.Serialize.duplicateOf instr.accounts i (instr.accounts.getD i default) = none)
+    (hacc : ∀ i, i < instr.accounts.size → t.accounts[idxOf instr i]? = some (acc i))
+    (hkey : ∀ i, i < instr.accounts.size → t.keys[idxOf instr i]? = some (key i))
+    (s₀ : (acc 0).data.size = 165) (s₁ : (acc 1).data.size = 82) (s₂ : (acc 2).data.size = 165)
+    (hn : n = UInt64.ofNat (acc 3).data.size) (authSize : (acc 3).data.size ≤ 10 * 1024 * 1024)
+    (wr₀ : (instr.accounts.getD 0 default).isWritable = true)
+    (wr₂ : (instr.accounts.getD 2 default).isWritable = true)
+    (own₀ : (acc 0).owner = pk) (own₂ : (acc 2).owner = pk)
+    (ser : CheckedInputs n (Path.legacyBuf (.ofFeatures env.features) t instr pk) s x)
+    (small : (Path.legacyBuf (.ofFeatures env.features) t instr pk).size < 2 ^ 32)
+    (lam : ∀ i, i < instr.accounts.size → (acc i).lamports < 2 ^ 64)
+    (big : ∀ i, i < instr.accounts.size → (acc i).data.size ≤ Svm.maxPermittedDataLength) {B' : ByteArray}
+    (hB : B' = write64 (write64 (Path.legacyBuf (.ofFeatures env.features) t instr pk) 160
+      (U (checkedView tt x 9))) 21088 (U (checkedView tt x 61)))
+    (frame : ∀ j, (∀ i, i < instr.accounts.size →
+      ¬ (recOff acc i + 88 ≤ j ∧ j < recOff acc i + 88 + (acc i).data.size)) →
+        B'.get! j = (Path.legacyBuf (.ofFeatures env.features) t instr pk).get! j)
+    (mayWrite : ∀ i, i < instr.accounts.size →
+      ((instr.accounts.getD i default).isWritable = true ∧ (acc i).owner = pk) ∨
+        recordData B' (recOff acc i) (acc i).data.size = (acc i).data)
+    (cu : Nat) (hcu : cu < 2 ^ 63) (heap : 32768 ≤ env.heapSize) (heapMax : env.heapSize ≤ Svm.heapMax)
+    (budget : Svm.heapCost env.heapSize + 105 ≤ cu) :
+    Svm.bpfExecute invoke env t instr cu ⟨rc.loaded, rc.loaded.toProgram env.features⟩ false =
+      ⟨writeBack t instr B' acc instr.accounts.size, cu - Svm.heapCost env.heapSize - 105, .ok ()⟩ := by
+  have res : Resolves t instr := fun i hi _ => by
+    rw [show (instr.accounts.getD i default).indexInTxn = idxOf instr i from rfl, hacc i hi, hkey i hi]
+    exact ⟨rfl, rfl⟩
+  have himg : tc.image = rc.image := Except.ok.inj (tc.loaded.symm.trans rc.parsed)
+  have hver : rc.image.version = .v0 := himg ▸ tc.version
+  have hv := rc.verified
+  rw [hver] at hv
+  obtain ⟨dec, hentry, -⟩ := decoded_config _ hv
+  have pc : rc.prog.entryPc = 225 := by rw [hentry, ← himg]; exact tc.start
+  have code := himg ▸ tc.code
+  -- The path's input facts and what it stores.
+  obtain ⟨inp, stores⟩ := checked_path rel tc ser
+  have hW : ∀ i, i < instr.accounts.size → (instr.accounts.getD i default).isWritable = true →
+      (acc i).owner = pk → Path.canChange t instr i = true := fun i hi wr own => by
+    have hia := getD_get? instr.accounts i hi
+    have a0 := Path.instrAccount_of hi (hacc i hi)
+    show (t.canDataBeChanged instr i).isOk = true
+    simp only [Svm.TxnCtx.canDataBeChanged, hia, a0, prog, wr, own, Bool.not_true, Bool.false_eq_true,
+      ite_false, ne_eq, not_true_eq_false]
+    rfl
+  have nNat : n.toNat = (acc 3).data.size := by rw [hn, UInt64.toNat_ofNat']; omega
+  have acc_ : ∀ r2, CutRun.transferCheckedAccess (CutRun.leafShape
+      (Path.Shape.of (.ofFeatures env.features) t instr) (Path.canChange t instr) r2)
+      (Path.legacyBuf (.ofFeatures env.features) t instr pk) := fun r2 => by
+    refine CutRun.transferChecked_access inp (W := Path.canChange t instr) (hW 0 (by omega) wr₀ own₀)
+      (hW 2 (by omega) wr₂ own₂) ?_
+    show (Path.Shape.of (.ofFeatures env.features) t instr).mapped _ = _
+    rw [CutRun.checked_regions _ _ count fresh hacc s₀ s₁ s₂, Path.legacyBuf_size, nNat]
+  refine CutRun.bpfExecute_of_cut invoke env rc fm (by rw [count]; decide) prog fresh hacc hkey lam big small
+    (ks := [18446744073709549536])
+    (fun k hk => by rw [List.mem_singleton.mp hk]; decide +kernel) (N := 105)
+    (last := fun r2 => SplToken.transferChecked (Path.legacyBuf (.ofFeatures env.features) t instr pk)
+      0x200001000 r2)
+    (ws := fun r2 => SplToken.transferCheckedSpills (Path.legacyBuf (.ofFeatures env.features) t instr pk)
+      0x200001000 r2)
+    (fun r2 => ?_) (fun r2 => (stores r2).trans hB.symm) (fun _ => rfl) frame mayWrite cu hcu heap heapMax budget
+  rw [pc]
+  exact CutRun.transferChecked_cut 0x200001000 _ dec code inp.guard (acc_ r2)
+
 /-! ## The instruction -/
 
 /-- The account rules the read-back applies to an owner `TransferChecked`:
@@ -400,7 +496,7 @@ theorem checked_bpfExecute {s x tt : List Word} (rel : Relation checkedStep chec
     (rules : CheckedRules t instr pk acc) (cu : Nat) (hcu : cu < 2 ^ 63)
     (heap : 32768 ≤ env.heapSize) (heapMax : env.heapSize ≤ Svm.heapMax)
     (budget : Svm.heapCost env.heapSize + 105 ≤ cu)
-    (hvas : (Svm.SerializeCfg.ofFeatures env.features).vasAdjust = false) :
+    (layout : Path.InputLayout env.features) :
     ∃ B' : ByteArray,
       Svm.bpfExecute invoke env t instr cu ⟨rc.loaded, rc.loaded.toProgram env.features⟩ false =
         ⟨writeBack t instr B' acc instr.accounts.size, cu - Svm.heapCost env.heapSize - 105, .ok ()⟩ ∧
@@ -410,30 +506,18 @@ theorem checked_bpfExecute {s x tt : List Word} (rel : Relation checkedStep chec
       checkedEffect s tt = ⟨[leafChange acc key B' 0, leafChange acc key B' 1, leafChange acc key B' 2]⟩ ∧
       recordData B' (recOff acc 1) (acc 1).data.size = (acc 1).data ∧
       recordData B' (recOff acc 3) (acc 3).data.size = (acc 3).data := by
-  obtain ⟨sr, ok, input, regions, layout, small, R, pre⟩ :=
-    checked_input (Svm.SerializeCfg.ofFeatures env.features) hvas prog call src mint dst
+  -- The aligned buffer: the runtime's input, or the space its mapped regions are windows of.
+  obtain ⟨sr, ok, input, regions, ser, small, R, pre⟩ :=
+    checked_input (Path.legacyCfg (.ofFeatures env.features)) rfl prog call src mint dst
   have count := call.count
   have cost₀ : (105 : Int64).toInt ≤
       (Int64.ofInt ((cu - Svm.heapCost env.heapSize : Nat) : Int)).toInt := by
     rw [Int64.toInt_ofInt, Int.bmod_eq_of_le (by simp [Int64.size])
       (by simp [Int64.size]; omega)]
     simp; omega
-  obtain ⟨hi, hp⟩ := rc.checked tc hvas
   let B' := write64 (write64 sr.buffer 160 (U (checkedView tt x 9))) 21088 (U (checkedView tt x 61))
-  have run : ∀ r2 : UInt64, ∃ out : VmState, ∃ F : Nat, runFuel rc.prog defaultSyscallHandler F
-        (MainnetBench.scenarioVm rc.image rc.prog sr.buffer
-          (Int64.ofInt ((cu - Svm.heapCost env.heapSize : Nat) : Int)) r2) = .halt .ok out ∧
-      out.getReg 0 = 0 ∧
-      out.cu = Int64.ofInt ((cu - Svm.heapCost env.heapSize : Nat) : Int) - OfNat.ofNat 105 ∧
-      out.mem.input.data = B' := by
-    intro r2
-    obtain ⟨out, run, r0, left, stores, -, -⟩ :=
-      checked_relation_executes rel tc layout defaultSyscallHandler
-        (Int64.ofInt ((cu - Svm.heapCost env.heapSize : Nat) : Int)) 0 cost₀ r2
-    rw [hi, hp] at run
-    exact ⟨out, _, run, r0, left, stores⟩
   obtain ⟨out₀, -, -, -, stores, post, -⟩ :=
-    checked_relation_executes rel tc layout defaultSyscallHandler
+    checked_relation_executes rel tc ser defaultSyscallHandler
       (Int64.ofInt ((cu - Svm.heapCost env.heapSize : Nat) : Int)) 0 cost₀ 0
   -- Offsets and facts about the four accounts.
   have o₁ : recOff acc 1 = 10512 := by
@@ -460,34 +544,64 @@ theorem checked_bpfExecute {s x tt : List Word} (rel : Relation checkedStep chec
     intro i hi d₁ d₂
     have seg := ((R i hi).dataSeg.frame size' fun j hj => get_after _ _ _ _ (by omega) (by omega))
     exact seg.extract
-  have back := deserialize_frame (Svm.SerializeCfg.ofFeatures env.features) hvas t instr sr.preLens
-    sr.buffer B' acc prog rules.growth call.fresh call.hacc pre (fun i hi => ⟨_, _, R i hi⟩)
-    (fun i hi => by
-      rcases below i hi with rfl | rfl | rfl | rfl
-      · rw [src.lamports]; exact (checkedView s x srcW).isLt
-      · rw [mint.lamports]; exact (checkedView s x mintW).isLt
-      · rw [dst.lamports]; exact (checkedView s x dstW).isLt
-      · exact rules.authLamports)
-    (fun i hi => by
-      unfold Svm.maxPermittedDataLength
-      rcases below i hi with rfl | rfl | rfl | rfl
-      · rw [src.size]; decide
-      · rw [mint.size]; decide
-      · rw [dst.size]; decide
-      · exact authSize)
-    size'
-    (fun j hj => by
-      have h₀ := hj 0 (by omega)
-      have h₂ := hj 2 (by omega)
-      rw [show recOff acc 0 = 8 from rfl, src.size] at h₀
-      rw [o₂, dst.size] at h₂
-      exact get_after _ _ _ _ (by omega) (by omega))
-    (fun i hi => by
-      rcases below i hi with rfl | rfl | rfl | rfl
-      · exact .inl ⟨rules.writable₀, own₀.trans rules.program.symm⟩
-      · exact .inr (kept 1 hi (by rw [o₁]; omega) (by rw [o₁, mint.size]; omega))
-      · exact .inl ⟨rules.writable₂, own₂.trans rules.program.symm⟩
-      · exact .inr (kept 3 hi (by rw [o₃]; omega) (by rw [o₃]; omega)))
+  have lam : ∀ i, i < instr.accounts.size → (acc i).lamports < 2 ^ 64 := fun i hi => by
+    rcases below i hi with rfl | rfl | rfl | rfl
+    · rw [src.lamports]; exact (checkedView s x srcW).isLt
+    · rw [mint.lamports]; exact (checkedView s x mintW).isLt
+    · rw [dst.lamports]; exact (checkedView s x dstW).isLt
+    · exact rules.authLamports
+  have big : ∀ i, i < instr.accounts.size → (acc i).data.size ≤ Svm.maxPermittedDataLength := fun i hi => by
+    unfold Svm.maxPermittedDataLength
+    rcases below i hi with rfl | rfl | rfl | rfl
+    · rw [src.size]; decide
+    · rw [mint.size]; decide
+    · rw [dst.size]; decide
+    · exact authSize
+  have frame : ∀ j, (∀ i, i < instr.accounts.size →
+      ¬ (recOff acc i + 88 ≤ j ∧ j < recOff acc i + 88 + (acc i).data.size)) →
+        B'.get! j = sr.buffer.get! j := fun j hj => by
+    have h₀ := hj 0 (by omega)
+    have h₂ := hj 2 (by omega)
+    rw [show recOff acc 0 = 8 from rfl, src.size] at h₀
+    rw [o₂, dst.size] at h₂
+    exact get_after _ _ _ _ (by omega) (by omega)
+  have mayWrite : ∀ i, i < instr.accounts.size →
+      ((instr.accounts.getD i default).isWritable = true ∧ (acc i).owner = pk) ∨
+        recordData B' (recOff acc i) (acc i).data.size = (acc i).data := fun i hi => by
+    rcases below i hi with rfl | rfl | rfl | rfl
+    · exact .inl ⟨rules.writable₀, own₀.trans rules.program.symm⟩
+    · exact .inr (kept 1 hi (by rw [o₁]; omega) (by rw [o₁, mint.size]; omega))
+    · exact .inl ⟨rules.writable₂, own₂.trans rules.program.symm⟩
+    · exact .inr (kept 3 hi (by rw [o₃]; omega) (by rw [o₃]; omega))
+  have exec : Svm.bpfExecute invoke env t instr cu ⟨rc.loaded, rc.loaded.toProgram env.features⟩ false =
+      ⟨writeBack t instr B' acc instr.accounts.size, cu - Svm.heapCost env.heapSize - 105, .ok ()⟩ := by
+    rcases layout with hv | fm
+    · -- One copied region.
+      have hvas : (Svm.SerializeCfg.ofFeatures env.features).vasAdjust = false := hv
+      rw [Path.legacyCfg_of hvas] at ok
+      obtain ⟨hi, hp⟩ := rc.checked tc hv
+      have run : ∀ r2 : UInt64, ∃ out : VmState, ∃ F : Nat, runFuel rc.prog defaultSyscallHandler F
+            (MainnetBench.scenarioVm rc.image rc.prog sr.buffer
+              (Int64.ofInt ((cu - Svm.heapCost env.heapSize : Nat) : Int)) r2) = .halt .ok out ∧
+          out.getReg 0 = 0 ∧
+          out.cu = Int64.ofInt ((cu - Svm.heapCost env.heapSize : Nat) : Int) - OfNat.ofNat 105 ∧
+          out.mem.input.data = B' := by
+        intro r2
+        obtain ⟨out, run, r0, left, stores, -, -⟩ :=
+          checked_relation_executes rel tc ser defaultSyscallHandler
+            (Int64.ofInt ((cu - Svm.heapCost env.heapSize : Nat) : Int)) 0 cost₀ r2
+        rw [hi, hp] at run
+        exact ⟨out, _, run, r0, left, stores⟩
+      exact bpfExecute_of_run invoke env rc ok input regions small cu 105 hcu heap heapMax budget size' run
+        (deserialize_frame _ hvas t instr sr.preLens sr.buffer B' acc prog rules.growth call.fresh call.hacc
+          pre (fun i hi => ⟨_, _, R i hi⟩) lam big size' frame mayWrite)
+    · -- A metadata region and a data region per account.
+      have hL := checked_legacy (.ofFeatures env.features) prog call ok
+      rw [hL] at small ser frame stores
+      exact checked_exec_mapped invoke env rc tc fm rel prog call.count call.fresh call.hacc call.hkey
+        src.size mint.size dst.size call.authLen authSize rules.writable₀ rules.writable₂
+        (own₀.trans rules.program.symm) (own₂.trans rules.program.symm) ser small lam big
+        (by show write64 (write64 sr.buffer _ _) _ _ = _; rw [hL]) frame mayWrite cu hcu heap heapMax budget
   have post' : CheckedInputs n (write64 (write64 sr.buffer 160 (U (checkedView tt x 9))) 21088
       (U (checkedView tt x 61))) tt x := by
     rw [← stores]; exact post
@@ -511,8 +625,7 @@ theorem checked_bpfExecute {s x tt : List Word} (rel : Relation checkedStep chec
     unfold checkedEffect leafChange
     rw [checked_change (by decide) src post₀, checked_change (by decide) dst post₂,
       checked_mintChange mint same, kept₁, show recOff acc 0 = 8 from rfl, o₂, src.size, dst.size]
-  refine ⟨B', bpfExecute_of_run invoke env rc ok input regions small cu 105 hcu heap heapMax budget
-    size' run back, post', fun i hi => ?_, eff, kept₁, kept₃⟩
+  refine ⟨B', exec, post', fun i hi => ?_, eff, kept₁, kept₃⟩
   have fits := (R i hi).fits
   unfold recordData
   rw [ByteArray.size_extract, size', show recOff acc i + Svm.AlignedRecord.dataOff = recOff acc i + 88 from rfl]
@@ -555,12 +668,13 @@ set_option maxHeartbeats 4000000 in
     (evaluations of `Svm.validateFeePayer` and `Svm.loadAccounts` on the
     bank), `hsys` (no instructions sysvar among the keys), `budgetIxs` and
     `room` (the transaction's other instructions), the compute budget's
-    limits, and `hvas`: the bank's feature set, without
-    `virtual_address_space_adjustments` (the leaf is proved for the copied single-buffer input). -/
+    limits, and `layout`: the bank's feature set, whose input layout is current mainnet's
+    (`virtual_address_space_adjustments` and `account_data_direct_mapping` active) or the copied
+    single buffer from before it. -/
 theorem checked_commit {s x tt : List Word} (rel : Relation checkedStep checkedPorts s x tt)
     (b : Svm.SlotBank) (tx : Svm.Txn) (a : Svm.Admitted) {elf : ByteArray}
     (rc : RuntimeCertificate b.features elf) (tc : SplToken.CheckedCertificate elf)
-    (hvas : b.features.active .virtual_address_space_adjustments = false)
+    (layout : Path.InputLayout b.features)
     (admit : Svm.admitTxn b.toBank tx = .ok a)
     (unseen : (a.nonce.isNone && b.toBank.alreadyProcessed tx) = false) {L : Nat}
     (hfee : (if tx.isWritableInMessage 0 then
@@ -632,7 +746,7 @@ theorem checked_commit {s x tt : List Word} (rel : Relation checkedStep checkedP
     (Svm.executeInstrN 4 (a.executionEnv b.toBank (a.instructionContext tx L).accounts))
     (a.executionEnv b.toBank (a.instructionContext tx L).accounts) rc tc prog' call' src mint dst rules'
     (a.budget.unitLimit - Svm.computeBudgetUnits * m) (by omega) heap heapMax
-    (by rw [heapEnv, cb]; omega) hvas
+    (by rw [heapEnv, cb]; omega) layout
   -- The fee payer is a system account; the three token accounts are not it.
   obtain ⟨hk, hbefore, -⟩ := admitTxn_ok admit
   have hsize : a.before.size = a.keys.size := by rw [hbefore, Array.size_map]

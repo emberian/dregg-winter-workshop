@@ -1,4 +1,5 @@
 import SolanaLift.Refine.DataLeaf
+import SolanaLift.Path.CutToken
 
 /-!
 # The Transfer leaf in the bank
@@ -15,6 +16,10 @@ Transfer circuit and a transaction the runtime model admits against a bank:
 * every other change is the fee payer's, or leaves its account as it was
   (the authority's, when it does not pay); the fee payer's change is
   `commitAt` of the fee payer charged.
+
+`transfer_effect_mapped` is `transfer_effect` on current mainnet's input, where the runtime maps
+a metadata region and a data region per account; `transfer_commit` takes either layout
+(`Path.InputLayout`).
 -/
 
 namespace SolanaLift.Refine
@@ -22,6 +27,169 @@ open Trjitt Trjitt.Sbpf SolanaLift SolanaLift.Transfer PanZk.Solana
 open PanZk.Zkvm.WordCompile PanZk.Zkvm.CycleSound
 
 set_option autoImplicit false
+
+/-! ## The mapped layout -/
+
+set_option maxHeartbeats 2000000 in
+/-- **The leaf's published effect is the runtime's change to the account table, on current
+    mainnet's input.** `transfer_effect` for a bank whose runtime maps the input region by region
+    (`fm`): the lifted path runs on the regions (`transfer_cut`, its accesses inside them by
+    `transfer_access`), and the runtime copies the data regions back (`bpfExecute_of_cut`). -/
+theorem transfer_effect_mapped {s x tt : List Word} (rel : Relation transferStep ports s x tt)
+    (invoke : Svm.Invoker) (env : Svm.ExecEnv) {elf : ByteArray}
+    (rc : RuntimeCertificate env.features elf) (tc : Decompile.SplToken.Certificate elf)
+    {t : Svm.TxnCtx} {instr : Svm.InstrInfo}
+    {pk k₀ k₁ k₂ : Svm.Pubkey} {a₀ a₁ a₂ : Svm.Account} {n : UInt64}
+    (prog : t.programKey? instr = some pk)
+    (call : TransferCall t instr k₀ k₁ k₂ a₀ a₁ a₂ (view s x) n)
+    (src : AccountWords k₀ a₀ (view s x) srcW) (dst : AccountWords k₁ a₁ (view s x) dstW)
+    (rules : TransferRules t instr pk a₂) (cu : Nat) (hcu : cu < 2 ^ 63)
+    (heap : 32768 ≤ env.heapSize) (heapMax : env.heapSize ≤ Svm.heapMax)
+    (budget : Svm.heapCost env.heapSize + 76 ≤ cu) (fm : Path.Mapped env.features) :
+    ∃ B' : ByteArray,
+      Svm.bpfExecute invoke env t instr cu ⟨rc.loaded, rc.loaded.toProgram env.features⟩ false =
+        ⟨writeBack t instr B' (transferAcc a₀ a₁ a₂) instr.accounts.size,
+          cu - Svm.heapCost env.heapSize - 76, .ok ()⟩ ∧
+      effect s tt = ⟨[leafChange (transferAcc a₀ a₁ a₂) (transferAcc k₀ k₁ k₂) B' 0,
+        leafChange (transferAcc a₀ a₁ a₂) (transferAcc k₀ k₁ k₂) B' 1]⟩ ∧
+      (∀ i, i < instr.accounts.size →
+        (recordData B' (recOff (transferAcc a₀ a₁ a₂) i) (transferAcc a₀ a₁ a₂ i).data.size).size =
+          (transferAcc a₀ a₁ a₂ i).data.size) ∧
+      recordData B' (recOff (transferAcc a₀ a₁ a₂) 2) a₂.data.size = a₂.data := by
+  obtain ⟨sr, ok, -, -, ser, small, -, -, R₀, R₁, R₂⟩ :=
+    transfer_input (Path.legacyCfg (.ofFeatures env.features)) rfl prog call src dst
+  have count := call.count
+  let acc : Nat → Svm.Account := transferAcc a₀ a₁ a₂
+  let key : Nat → Svm.Pubkey := transferAcc k₀ k₁ k₂
+  have below : ∀ i, i < instr.accounts.size → i = 0 ∨ i = 1 ∨ i = 2 := fun i hi => by omega
+  have hacc : ∀ i, i < instr.accounts.size → t.accounts[idxOf instr i]? = some (acc i) := by
+    intro i hi
+    rcases below i hi with rfl | rfl | rfl
+    · exact call.acc₀
+    · exact call.acc₁
+    · exact call.acc₂
+  have hkey : ∀ i, i < instr.accounts.size → t.keys[idxOf instr i]? = some (key i) := by
+    intro i hi
+    rcases below i hi with rfl | rfl | rfl
+    · exact call.key₀
+    · exact call.key₁
+    · exact call.key₂
+  have fresh : ∀ i, i < instr.accounts.size →
+      Svm.Serialize.duplicateOf instr.accounts i (instr.accounts.getD i default) = none :=
+    fun i hi => call.fresh i (by omega)
+  have res : Resolves t instr := fun i hi _ => by
+    rw [show (instr.accounts.getD i default).indexInTxn = idxOf instr i from rfl, hacc i hi, hkey i hi]
+    exact ⟨rfl, rfl⟩
+  have hL : sr.buffer = Path.legacyBuf (.ofFeatures env.features) t instr pk := by
+    obtain ⟨sr', ok', buf⟩ := Path.legacyBuf_serialized (.ofFeatures env.features) t instr pk
+      (by rw [count]; decide) prog res
+    rw [← buf, Except.ok.inj (ok.symm.trans ok')]
+  generalize hb : sr.buffer = L at ser small R₀ R₁ R₂ hL
+  obtain ⟨inp, stores⟩ := relation_path rel tc ser
+  obtain ⟨owner₀, owner₁⟩ := owner_of_relation rel src dst
+  have own₀ : a₀.owner = pk := owner₀.trans rules.program.symm
+  have own₁ : a₁.owner = pk := owner₁.trans rules.program.symm
+  obtain ⟨-, kept₂⟩ := transfer_deserialize (Path.legacyCfg (.ofFeatures env.features)) rfl prog call
+    src dst rules own₀ own₁ R₀ R₁ R₂ (U (view tt x 9)) (U (view tt x 40))
+  obtain ⟨out₀, -, -, -, stores₀, post, -⟩ := relation_executes rel tc ser defaultSyscallHandler 76 0 (by decide)
+  have post' : SolanaLift.Transfer.Serialized n
+      (Decompile.write64 (Decompile.write64 L 160 (U (view tt x 9))) 10664 (U (view tt x 40))) (view tt x) srcW dstW :=
+    stores₀ ▸ post
+  let B' := Decompile.write64 (Decompile.write64 L 160 (U (view tt x 9))) 10664 (U (view tt x 40))
+  have size' : B'.size = L.size := by
+    show (Decompile.write64 (Decompile.write64 L 160 _) 10664 _).size = _
+    rw [Decompile.write64_size, Decompile.write64_size]
+  have authSize := call.authSize
+  unfold Svm.maxPermittedDataLength at authSize
+  have off₁ : recOff acc 1 = 10512 := by
+    show 8 + (Decompile.Layout.aligned a₀.data.size + 10336) = 10512
+    rw [src.size]; rfl
+  have off₂ : recOff acc 2 = 21016 := by
+    show 8 + (Decompile.Layout.aligned a₀.data.size + 10336) + (Decompile.Layout.aligned a₁.data.size + 10336) = 21016
+    rw [src.size, dst.size]; rfl
+  -- The run on the runtime's regions.
+  have himg : tc.image = rc.image := Except.ok.inj (tc.loaded.symm.trans rc.parsed)
+  have hver : rc.image.version = .v0 := himg ▸ tc.version
+  have hv := rc.verified
+  rw [hver] at hv
+  obtain ⟨dec, hentry, -⟩ := Decompile.decoded_config _ hv
+  have pc : rc.prog.entryPc = 225 := by rw [hentry, ← himg]; exact tc.start
+  have code := himg ▸ tc.code
+  have hW : ∀ i, i < instr.accounts.size → (instr.accounts.getD i default).isWritable = true →
+      (acc i).owner = pk → Path.canChange t instr i = true := fun i hi wr own => by
+    have hia := getD_get? instr.accounts i hi
+    have a0 := Path.instrAccount_of hi (hacc i hi)
+    show (t.canDataBeChanged instr i).isOk = true
+    simp only [Svm.TxnCtx.canDataBeChanged, hia, a0, prog, wr, own, Bool.not_true, Bool.false_eq_true,
+      ite_false, ne_eq, not_true_eq_false]
+    rfl
+  have nNat : n.toNat = a₂.data.size := by rw [call.authLen, UInt64.toNat_ofNat']; omega
+  have acc_ : ∀ r2, CutRun.transferAccess (CutRun.leafShape
+      (Path.Shape.of (.ofFeatures env.features) t instr) (Path.canChange t instr) r2) L := fun r2 => by
+    refine CutRun.transfer_access inp (W := Path.canChange t instr) (hW 0 (by omega) rules.writable₀ own₀)
+      (hW 1 (by omega) rules.writable₁ own₁) ?_
+    show (Path.Shape.of (.ofFeatures env.features) t instr).mapped _ = _
+    rw [CutRun.transfer_regions (acc := acc) _ _ count fresh hacc src.size dst.size, hL, Path.legacyBuf_size, nNat]
+    rfl
+  have mayWrite : ∀ i, i < instr.accounts.size →
+      ((instr.accounts.getD i default).isWritable = true ∧ (acc i).owner = pk) ∨
+        recordData B' (recOff acc i) (acc i).data.size = (acc i).data := fun i hi => by
+    rcases below i hi with rfl | rfl | rfl
+    · exact .inl ⟨rules.writable₀, own₀⟩
+    · exact .inl ⟨rules.writable₁, own₁⟩
+    · exact .inr kept₂
+  have exec := CutRun.bpfExecute_of_cut (acc := acc) (key := key) invoke env rc fm (by rw [count]; decide) prog
+    fresh hacc hkey
+    (fun i hi => by
+      rcases below i hi with rfl | rfl | rfl
+      · show a₀.lamports < 2 ^ 64; rw [src.lamports]; exact (view s x srcW).isLt
+      · show a₁.lamports < 2 ^ 64; rw [dst.lamports]; exact (view s x dstW).isLt
+      · exact rules.authLamports)
+    (fun i hi => by
+      unfold Svm.maxPermittedDataLength
+      rcases below i hi with rfl | rfl | rfl
+      · show a₀.data.size ≤ _; rw [src.size]; decide
+      · show a₁.data.size ≤ _; rw [dst.size]; decide
+      · exact authSize)
+    (hL ▸ small) (ks := []) (fun k hk => absurd hk (List.not_mem_nil)) (N := 76)
+    (last := fun r2 => Decompile.SplToken.transfer L 0x200001000 r2) (ws := fun _ => [])
+    (fun r2 => by
+      rw [pc, ← hL]
+      exact CutRun.transfer_cut 0x200001000 _ dec code inp.guard (acc_ r2))
+    (B' := B') stores (fun _ => rfl)
+    (fun j hj => by
+      have h₀ : ¬ (8 + 88 ≤ j ∧ j < 8 + 88 + a₀.data.size) := hj 0 (by omega)
+      have h₁ : ¬ (recOff acc 1 + 88 ≤ j ∧ j < recOff acc 1 + 88 + a₁.data.size) := hj 1 (by omega)
+      rw [src.size] at h₀
+      rw [off₁, dst.size] at h₁
+      rw [← hL]
+      exact get_after _ _ _ _ (by omega) (by omega))
+    mayWrite cu hcu heap heapMax budget
+  -- What the leaf publishes.
+  have post₀ : AccountWords k₀ { a₀ with data := recordData B' 8 165 } (view tt x) srcW :=
+    AccountWords.after R₀ _ _ post'.src (by rw [src.lamports]; exact (view s x srcW).isLt) src.size
+      (by omega) (by omega) (by omega) (by omega)
+  have post₁ : AccountWords k₁ { a₁ with data := recordData B' 10512 165 } (view tt x) dstW :=
+    AccountWords.after R₁ _ _ post'.dst (by rw [dst.lamports]; exact (view s x dstW).isLt) dst.size
+      (by omega) (by omega) (by omega) (by omega)
+  refine ⟨B', exec, ?_, fun i hi => ?_, kept₂⟩
+  · unfold effect leafChange
+    rw [change_ofSvm (by decide) src post₀, change_ofSvm (by decide) dst post₁,
+      show recOff (transferAcc a₀ a₁ a₂) 1 = 10512 from off₁,
+      show recOff (transferAcc a₀ a₁ a₂) 0 = 8 from rfl]
+    simp only [transferAcc]
+    rw [src.size, dst.size]
+  · have fits : recOff acc i + 88 + (acc i).data.size ≤ L.size := by
+      rcases below i hi with rfl | rfl | rfl
+      · have := R₀.fits; show 8 + 88 + a₀.data.size ≤ _; omega
+      · have := R₁.fits; rw [off₁]; show 10512 + 88 + a₁.data.size ≤ _; omega
+      · have := R₂.fits; rw [off₂]; show 21016 + 88 + a₂.data.size ≤ _; omega
+    show (B'.extract _ _).size = (acc i).data.size
+    rw [ByteArray.size_extract, size']
+    show min (recOff acc i + 88 + (acc i).data.size) _ - (recOff acc i + 88) = _
+    omega
+
+/-! ## The bank -/
 
 set_option maxHeartbeats 4000000 in
 /-- **The Transfer leaf in the bank.** For a step `(s, x, tt)` of the
@@ -41,12 +209,13 @@ set_option maxHeartbeats 4000000 in
     by the transaction and the bank's program account): `hfee`, `hload`
     (evaluations of `Svm.validateFeePayer` and `Svm.loadAccounts`), `hsys` (no
     instructions sysvar among the keys), `budgetIxs`, `room`, and the compute
-    budget's limits, and `hvas`: the bank's feature set, without
-    `virtual_address_space_adjustments` (the leaf is proved for the copied single-buffer input). -/
+    budget's limits, and `layout`: the bank's feature set, whose input layout is current mainnet's
+    (`virtual_address_space_adjustments` and `account_data_direct_mapping` active) or the copied
+    single buffer from before it. -/
 theorem transfer_commit {s x tt : List Word} (rel : Relation transferStep ports s x tt)
     (b : Svm.SlotBank) (tx : Svm.Txn) (a : Svm.Admitted) {elf : ByteArray}
     (rc : RuntimeCertificate b.features elf) (tc : Decompile.SplToken.Certificate elf)
-    (hvas : b.features.active .virtual_address_space_adjustments = false)
+    (layout : Path.InputLayout b.features)
     (admit : Svm.admitTxn b.toBank tx = .ok a)
     (unseen : (a.nonce.isNone && b.toBank.alreadyProcessed tx) = false) {L : Nat}
     (hfee : (if tx.isWritableInMessage 0 then
@@ -109,11 +278,18 @@ theorem transfer_commit {s x tt : List Word} (rel : Relation transferStep ports 
     rw [fkeys]; exact prog
   have heapEnv : (a.executionEnv b.toBank (a.instructionContext tx L).accounts).heapSize =
       a.budget.heapSize := rfl
-  obtain ⟨B', run, eff, sizes, kept₂⟩ := transfer_effect rel
-    (Svm.executeInstrN 4 (a.executionEnv b.toBank (a.instructionContext tx L).accounts))
-    (a.executionEnv b.toBank (a.instructionContext tx L).accounts) rc tc prog' call' src dst rules'
-    (a.budget.unitLimit - Svm.computeBudgetUnits * m) (by omega) heap heapMax
-    (by rw [heapEnv, cb]; omega) hvas
+  have leaf := Or.elim layout
+    (fun hv => transfer_effect rel
+      (Svm.executeInstrN 4 (a.executionEnv b.toBank (a.instructionContext tx L).accounts))
+      (a.executionEnv b.toBank (a.instructionContext tx L).accounts) rc tc prog' call' src dst rules'
+      (a.budget.unitLimit - Svm.computeBudgetUnits * m) (by omega) heap heapMax
+      (by rw [heapEnv, cb]; omega) hv)
+    (fun fm => transfer_effect_mapped rel
+      (Svm.executeInstrN 4 (a.executionEnv b.toBank (a.instructionContext tx L).accounts))
+      (a.executionEnv b.toBank (a.instructionContext tx L).accounts) rc tc prog' call' src dst rules'
+      (a.budget.unitLimit - Svm.computeBudgetUnits * m) (by omega) heap heapMax
+      (by rw [heapEnv, cb]; omega) fm)
+  obtain ⟨B', run, eff, sizes, kept₂⟩ := leaf
   -- The fee payer is a system account; the source and the destination are not it.
   obtain ⟨hk, hbefore, -⟩ := admitTxn_ok admit
   have hsize : a.before.size = a.keys.size := by rw [hbefore, Array.size_map]

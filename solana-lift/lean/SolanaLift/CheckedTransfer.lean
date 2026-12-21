@@ -507,7 +507,30 @@ theorem checked_relation_executes {s x t : List Word} (rel : Relation checkedSte
       omega)
     (fun j hj => by rw [view_out w (83 + j) (by omega), ite_eq_right (by omega)]) post
 
-#assert_std_axioms checked_relation_executes checked_relation_program checked_relation_live
+/-- **What the path does to the buffer, whatever regions it is cut into.** A step of the
+    registered relation on a serialized input meets the lifted path's precondition, and the
+    path's final buffer is the input with the two balance words of `t` stored. -/
+theorem checked_path {s x t : List Word} (rel : Relation checkedStep checkedPorts s x t)
+    {elf : ByteArray} (c : CheckedCertificate elf) {n : UInt64} {b : ByteArray}
+    (ser : CheckedInputs n b s x) :
+    CheckedInput ⟨165, 82, 165, n⟩ b ∧ ∀ r2, (transferChecked b 0x200001000 r2).data =
+      write64 (write64 b 160 (U (checkedView t x 9))) 21088 (U (checkedView t x 61)) := by
+  have input : CheckedInput ⟨165, 82, 165, n⟩ b := by
+    obtain ⟨w, sat, _, rfl, rfl, rfl⟩ := rel
+    exact checkedInput (checkedRows_sound sat.1)
+      (CheckedSerialized.congr (fun j hj => (view_in w (0 + j) (by omega)).symm)
+        (fun j hj => (view_in w (31 + j) (by omega)).symm)
+        (fun j hj => (view_in w (52 + j) (by omega)).symm)
+        (fun j hj => (view_in w (83 + j) (by omega)).symm) ser)
+  refine ⟨input, fun r2 => ?_⟩
+  obtain ⟨out, run, -, -, stores, -, -⟩ :=
+    checked_relation_executes rel c ser defaultSyscallHandler 105 0 (by decide) r2
+  have run' := c.scenario input.guard defaultSyscallHandler 105 0 (by decide) r2
+  have e := (StepOutcome.halt.inj (run'.symm.trans run)).2
+  rw [← e] at stores
+  exact stores
+
+#assert_std_axioms checked_relation_executes checked_relation_program checked_relation_live checked_path
 
 /-! ## The decoded mint account is the serialized mint record -/
 

@@ -14,6 +14,14 @@ globs = ["SolanaLift.+"]
 name = "solana-lift-emit"
 root = "SolanaLiftEmit"
 
+# A bank of mainnet slot 482,625,338 on which every hypothesis of
+# SolanaLift.Mainnet.tx66_commit holds, checked by computation; then Svm.executeTxn on it
+# against what mainnet recorded:
+# `solana-lift-slot ../programs/spl_token.so ../vectors/features-482625338.txt`.
+[[lean_exe]]
+name = "solana-lift-slot"
+root = "SolanaLiftSlot"
+
 # Certifies programs/spl_token.so and writes artifacts/spl_token_transfer.chain.
 [[lean_exe]]
 name = "solana-lift-replay"

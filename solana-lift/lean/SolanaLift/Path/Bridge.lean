@@ -37,8 +37,10 @@ runtime model.
 * `bpfExecute_fail_of_mappedLane`: the same on mainnet's layout for every instruction of the
   template's shape, the region facts discharged by `serialize_mapped`.
 
-What is open: the read-back `deserializeParameters` after direct mapping in closed form (for
-succeeding paths); syscall keys under `virtual_address_space_adjustments` (the memory and log
+The read-back after direct mapping in closed form, for instructions whose accounts are first
+references and programs that change only account data, is `SolanaLift.Path.ReadBack`. What is
+open: that read-back with repeated references, and for programs that change lamports, owners or
+lengths; syscall keys under `virtual_address_space_adjustments` (the memory and log
 keys are proved with it inactive).
 -/
 
@@ -645,6 +647,14 @@ theorem bpfExecute_fail_of_liftLane (invoke : Svm.Invoker) (env : Svm.ExecEnv) {
 structure Mapped (f : Svm.FeatureSet) : Prop where
   vas : f.active .virtual_address_space_adjustments = true
   direct : f.active .account_data_direct_mapping = true
+
+/-- The input layouts the token leaves are proved for: the copied single buffer of a runtime
+    without `virtual_address_space_adjustments`, or current mainnet's mapped regions. -/
+def InputLayout (f : Svm.FeatureSet) : Prop :=
+  f.active .virtual_address_space_adjustments = false ∨ Mapped f
+
+theorem legacyCfg_of {cfg : Svm.SerializeCfg} (h : cfg.vasAdjust = false) : legacyCfg cfg = cfg := by
+  cases cfg; simp only at h; subst h; rfl
 
 /-- The instruction-data address the runtime passes in r2 on a shape (SIMD-0321). -/
 def r2Of (f : Svm.FeatureSet) (S : Shape) : UInt64 :=
