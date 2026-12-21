@@ -298,15 +298,21 @@ fn shard_twist_layout(num_slots: usize, num_ops: usize) -> Result<( usize, usize
     Ok((log_k, log_t, tp, layout))
 }
 
+/// The settled root `gigaShardEntrySrc` states: a chain over both compressed memory roots and
+/// all six words of the export commitment.
 fn shard_settled_root(pre_umem: [u64; 4], post_umem: [u64; 4], bus48: &BinDigest) -> [u64; 4] {
     let bw = digest48_to_words(bus48);
     let um_h = ts12([
         pre_umem[0], pre_umem[1], pre_umem[2], pre_umem[3],
         post_umem[0], post_umem[1], post_umem[2], post_umem[3],
     ]);
-    ts12([um_h[0], um_h[1], bw[0], bw[1], bw[2], bw[3], bw[4], bw[5]])
+    let mid = ts12([um_h[0], um_h[1], um_h[2], um_h[3], bw[0], bw[1], bw[2], bw[3]]);
+    ts12([mid[0], mid[1], mid[2], mid[3], bw[4], bw[5], 0, 0])
 }
 
+/// The settled root `gigaMergeEntrySrc` states: a chain over the interval and all six words of
+/// each of the three commitments. A root over fewer words of a child's commitment would let a
+/// merge stand for any child whose commitment agrees on those words.
 fn merge_settled_root(
     l_start: u64,
     r_end: u64,
@@ -317,8 +323,156 @@ fn merge_settled_root(
     let lb = digest48_to_words(l_bus);
     let rb = digest48_to_words(r_bus);
     let ob = digest48_to_words(out_bus);
-    let b_mid = ts12([l_start, r_end, lb[0], lb[1], rb[0], rb[1], ob[0], ob[1]]);
+    let b_l = ts12([l_start, r_end, lb[0], lb[1], lb[2], lb[3], lb[4], lb[5]]);
+    let b_r = ts12([b_l[0], b_l[1], b_l[2], b_l[3], rb[0], rb[1], rb[2], rb[3]]);
+    let b_mid = ts12([b_r[0], b_r[1], b_r[2], b_r[3], rb[4], rb[5], ob[0], ob[1]]);
     ts12([b_mid[0], b_mid[1], b_mid[2], b_mid[3], ob[2], ob[3], ob[4], ob[5]])
+}
+
+/// The op records and first-op words of a shard's trace, as `gigaShardOpRowSrc` and
+/// `gigaShardDictRowSrc` read them. An op record is `(isW, slot, addr, val, curV, prev1, next1, 0)`:
+/// `curV` is the value the address holds before the op, and `prev1` and `next1` are zero at the
+/// ends of the slot's chain and otherwise one more than the index of the previous and the next op
+/// on the slot. A slot's first-op word is the index of its first op. Refuses a trace that is not a
+/// run from the pre values to the post values touching every slot.
+fn shard_records(
+    slots: &[SparseBoundarySlot],
+    ops: &[SparseRamOp],
+) -> Result<(Vec<[u64; 8]>, Vec<u64>), DagPcdError> {
+    let addr_to_slot: BTreeMap<u64, usize> = slots.iter().enumerate().map(|(i, s)| (s.addr, i)).collect();
+    let mut last_op: Vec<Option<usize>> = vec![None; slots.len()];
+    let mut first_ops = vec![0u64; slots.len()];
+    let mut cur_vals: Vec<u64> = slots.iter().map(|s| s.pre_val).collect();
+    let mut records: Vec<[u64; 8]> = Vec::with_capacity(ops.len());
+    for (op_idx, op) in ops.iter().enumerate() {
+        let (is_w, addr, val) = match *op {
+            SparseRamOp::Read { addr, val } => (0, addr, val),
+            SparseRamOp::Write { addr, val } => (1, addr, val),
+        };
+        let &slot = addr_to_slot
+            .get(&addr)
+            .ok_or(DagPcdError::ComplianceTrap("op address missing from shard slots"))?;
+        let cur_v = cur_vals[slot];
+        if is_w == 1 {
+            cur_vals[slot] = val;
+        } else if cur_v != val {
+            return Err(DagPcdError::ComplianceTrap("shard read value mismatch"));
+        }
+        let prev1 = match last_op[slot].replace(op_idx) {
+            Some(prev) => {
+                records[prev][6] = op_idx as u64 + 1;
+                prev as u64 + 1
+            }
+            None => {
+                first_ops[slot] = op_idx as u64;
+                0
+            }
+        };
+        records.push([is_w, slot as u64, addr, val, cur_v, prev1, 0, 0]);
+    }
+    for (slot, s) in slots.iter().enumerate() {
+        if last_op[slot].is_none() || cur_vals[slot] != s.post_val {
+            return Err(DagPcdError::ComplianceTrap(
+                "untouched slot in sparse shard dictionary or post_val mismatch",
+            ));
+        }
+    }
+    Ok((records, first_ops))
+}
+
+/// The cell of op 0's record in a shard arena: the header, roots, salt, commitment and settled
+/// root take cells `0..22`, the challenges `22..27` and the accumulator `27..30`.
+const SHARD_P_OPS: usize = 30;
+
+/// A shard book's arena with what its entry region states about it.
+struct ShardArena {
+    arena: Vec<u64>,
+    export_port: ZoleanBusPort,
+    settled_root: [u64; 4],
+    pre_d: [u64; 4],
+    post_d: [u64; 4],
+}
+
+/// Lays out the arena `gigaShardEntrySrc` reads: the dictionary `slots` with `first_ops[k]` (the
+/// index of the slot's first op) as slot `k`'s fourth word, the op records as given, the challenges `(alpha, gamma)` drawn from the
+/// dictionary digests, the accumulator, the salted export commitment and the settled root. The
+/// records and `first_ops` are written as they are: the book decides whether they are a trace.
+fn shard_arena(
+    shard_index: usize,
+    slots: &[SparseBoundarySlot],
+    op_records: &[[u64; 8]],
+    first_ops: &[u64],
+    pre_umem: [u64; 4],
+    post_umem: [u64; 4],
+    export_salt: [u64; 4],
+) -> Result<ShardArena, DagPcdError> {
+    let (pre_d, post_d) = sparse_dict_digests(slots);
+    let mut fs_st = [0u64; 25];
+    fs_st[0] = shard_index as u64;
+    fs_st[1] = slots.len() as u64;
+    fs_st[2..6].copy_from_slice(&pre_umem);
+    fs_st[6..10].copy_from_slice(&post_umem);
+    fs_st[10..14].copy_from_slice(&pre_d);
+    fs_st[14..18].copy_from_slice(&post_d);
+    fs_st[18] = 0x1F;
+    fs_st[19] = 0x8000_0000_0000_0000;
+    keccak_p(&mut fs_st, 12);
+    let alpha = words_to_ext(fs_st[0..5].try_into().unwrap());
+    let gamma = words_to_ext(fs_st[5..10].try_into().unwrap());
+
+    let mut pre_prod = BinExt::ONE;
+    let mut post_prod = BinExt::ONE;
+    for s in slots {
+        pre_prod *= ram_ufd_factor(alpha, gamma, s.addr, s.pre_val);
+        post_prod *= ram_ufd_factor(alpha, gamma, s.addr, s.post_val);
+    }
+    if pre_prod == BinExt::ZERO {
+        return Err(DagPcdError::BoundaryZeroDenominator { shard_index });
+    }
+    let acc_s = post_prod * pre_prod.inverse();
+
+    let summary = giga_summary_256(shard_index as u64, (shard_index + 1) as u64, pre_d, post_d);
+    let export_port = ZoleanBusWitness {
+        direction: BusPortDir::Export,
+        schema: SCHEMA_GIGA_RAM_BUS,
+        payload_words: summary,
+        salt: export_salt,
+    }
+    .to_public();
+    let settled_root = shard_settled_root(pre_umem, post_umem, &export_port.commit);
+
+    // `rootCell = 20`, words `40..44`.
+    let mut arena = vec![0u64; 44];
+    arena[8..12].copy_from_slice(&pre_umem);
+    arena[12..16].copy_from_slice(&post_umem);
+    arena[16..20].copy_from_slice(&export_salt);
+    arena[20..26].copy_from_slice(&digest48_to_words(&export_port.commit));
+    arena[40..44].copy_from_slice(&settled_root);
+    let p_chal = arena.len() / 2;
+    arena.extend_from_slice(&fs_st[0..10]);
+    let p_acc = arena.len() / 2;
+    arena.extend_from_slice(&ext_to_words(acc_s));
+    arena.push(0);
+    let p_ops = arena.len() / 2;
+    debug_assert_eq!(p_ops, SHARD_P_OPS);
+    for rec in op_records {
+        arena.extend_from_slice(rec);
+    }
+    let p_dict = arena.len() / 2;
+    for (s, &first) in slots.iter().zip(first_ops) {
+        arena.extend_from_slice(&[s.addr, s.pre_val, s.post_val, first]);
+    }
+    arena[0..7].copy_from_slice(&[
+        shard_index as u64,
+        slots.len() as u64,
+        p_dict as u64,
+        op_records.len() as u64,
+        p_ops as u64,
+        p_chal as u64,
+        p_acc as u64,
+    ]);
+    arena.resize(arena.len() + 32, 0);
+    Ok(ShardArena { arena, export_port, settled_root, pre_d, post_d })
 }
 
 /// Gigacircuit Sparse-Dictionary Mutable-RAM Sharder & Binary `DagPcd` Tree-Cancellation Engine.
@@ -515,58 +669,19 @@ impl GigacircuitSparseRamSharder {
         let num_cells = 1usize << log_k;
         let num_cycles = 1usize << log_t;
 
-        let mut addr_to_slot = BTreeMap::new();
         let mut init_mem = vec![0u64; num_cells];
         let mut final_mem = vec![0u64; num_cells];
         for (idx, s) in spec.slots.iter().enumerate() {
-            addr_to_slot.insert(s.addr, idx);
             init_mem[idx] = s.pre_val;
             final_mem[idx] = s.post_val;
         }
-
-        // Build `TwistOp` schedule + per-slot linked RMW operation descriptors for `giga_shard_op_row`.
-        let mut twist_ops = Vec::with_capacity(num_cycles);
-        let mut slot_op_indices: Vec<Vec<usize>> = vec![Vec::new(); spec.slots.len()];
-        let mut cur_vals: Vec<u64> = spec.slots.iter().map(|s| s.pre_val).collect();
-        let mut op_records: Vec<[u64; 8]> = Vec::with_capacity(spec.ops.len());
-
-        for (op_idx, op) in spec.ops.iter().enumerate() {
-            match *op {
-                SparseRamOp::Read { addr, val } => {
-                    let &slot = addr_to_slot
-                        .get(&addr)
-                        .ok_or(DagPcdError::ComplianceTrap("op address missing from shard slots"))?;
-                    let cur_v = cur_vals[slot];
-                    if cur_v != val {
-                        return Err(DagPcdError::ComplianceTrap("shard read value mismatch"));
-                    }
-                    let is_first = u64::from(slot_op_indices[slot].is_empty());
-                    slot_op_indices[slot].push(op_idx);
-                    twist_ops.push(TwistOp::Read(slot as u32));
-                    op_records.push([0, slot as u64, addr, val, cur_v, is_first, 0, 0]);
-                }
-                SparseRamOp::Write { addr, val } => {
-                    let &slot = addr_to_slot
-                        .get(&addr)
-                        .ok_or(DagPcdError::ComplianceTrap("op address missing from shard slots"))?;
-                    let cur_v = cur_vals[slot];
-                    cur_vals[slot] = val;
-                    let is_first = u64::from(slot_op_indices[slot].is_empty());
-                    slot_op_indices[slot].push(op_idx);
-                    twist_ops.push(TwistOp::Write(slot as u32, val));
-                    op_records.push([1, slot as u64, addr, val, cur_v, is_first, 0, 0]);
-                }
-            }
-        }
+        let (op_records, first_ops) = shard_records(&spec.slots, &spec.ops)?;
+        let mut twist_ops: Vec<TwistOp> = op_records
+            .iter()
+            .map(|r| if r[0] == 1 { TwistOp::Write(r[1] as u32, r[3]) } else { TwistOp::Read(r[1] as u32) })
+            .collect();
         while twist_ops.len() < num_cycles {
             twist_ops.push(TwistOp::Read(0));
-        }
-        for (slot, indices) in slot_op_indices.iter().enumerate() {
-            if indices.is_empty() || cur_vals[slot] != spec.slots[slot].post_val {
-                return Err(DagPcdError::ComplianceTrap(
-                    "untouched slot in sparse shard dictionary or post_val mismatch",
-                ));
-            }
         }
 
         // 1. Prove hiding `UmemTwistCo` turn (`pre_umem_root -> post_umem_root`)!
@@ -591,86 +706,10 @@ impl GigacircuitSparseRamSharder {
         let pre_umem = compress_giga_umem_root(pre_umem_root);
         let post_umem = compress_giga_umem_root(post_umem_root);
 
-        // 2. Compute Fiat–Shamir `(α, γ)` & `Acc_s` matching `gigaShardEntrySrc`!
-        let (pre_d, post_d) = sparse_dict_digests(&spec.slots);
-        let mut fs_st = [0u64; 25];
-        fs_st[0] = spec.shard_index as u64;
-        fs_st[1] = spec.slots.len() as u64;
-        fs_st[2..6].copy_from_slice(&pre_umem);
-        fs_st[6..10].copy_from_slice(&post_umem);
-        fs_st[10..14].copy_from_slice(&pre_d);
-        fs_st[14..18].copy_from_slice(&post_d);
-        fs_st[18] = 0x1F;
-        fs_st[19] = 0x8000_0000_0000_0000;
-        keccak_p(&mut fs_st, 12);
-        let alpha = words_to_ext(fs_st[0..5].try_into().unwrap());
-        let gamma = words_to_ext(fs_st[5..10].try_into().unwrap());
-
-        let mut pre_prod = BinExt::ONE;
-        let mut post_prod = BinExt::ONE;
-        for s in &spec.slots {
-            pre_prod *= ram_ufd_factor(alpha, gamma, s.addr, s.pre_val);
-            post_prod *= ram_ufd_factor(alpha, gamma, s.addr, s.post_val);
-        }
-        if pre_prod == BinExt::ZERO {
-            return Err(DagPcdError::BoundaryZeroDenominator { shard_index: spec.shard_index });
-        }
-        let acc_s = post_prod * pre_prod.inverse();
-
-        let summary = giga_summary_256(spec.shard_index as u64, (spec.shard_index + 1) as u64, pre_d, post_d);
-        let export_port = ZoleanBusWitness {
-            direction: BusPortDir::Export,
-            schema: SCHEMA_GIGA_RAM_BUS,
-            payload_words: summary,
-            salt: export_salt,
-        }
-        .to_public();
-        let settled_root = shard_settled_root(pre_umem, post_umem, &export_port.commit);
-
-        // 3. Build arena for `gigacircuit_sparse_ram_shard.sembook` (`rootCell = 20`, words `40..44`).
-        let mut arena = vec![0u64; 44];
-        arena[8..12].copy_from_slice(&pre_umem);
-        arena[12..16].copy_from_slice(&post_umem);
-        arena[16..20].copy_from_slice(&export_salt);
-        arena[20..26].copy_from_slice(&digest48_to_words(&export_port.commit));
-        arena[40..44].copy_from_slice(&settled_root);
-
-        let p_chal = arena.len() / 2;
-        arena.extend_from_slice(&fs_st[0..10]);
-        let p_acc = arena.len() / 2;
-        arena.extend_from_slice(&ext_to_words(acc_s));
-        arena.push(0);
-        let p_ops = arena.len() / 2;
-        for indices in &slot_op_indices {
-            for (pos, &oi) in indices.iter().enumerate() {
-                if pos + 1 == indices.len() {
-                    op_records[oi][6] = 1;
-                    op_records[oi][7] = 0;
-                } else {
-                    let next_oi = indices[pos + 1];
-                    op_records[oi][6] = 0;
-                    op_records[oi][7] = (p_ops + 4 * next_oi) as u64;
-                }
-            }
-        }
-        for rec in &op_records {
-            arena.extend_from_slice(rec);
-        }
-        let p_dict = arena.len() / 2;
-        for (slot, s) in spec.slots.iter().enumerate() {
-            let first_cell = p_ops + 4 * slot_op_indices[slot][0];
-            arena.extend_from_slice(&[s.addr, s.pre_val, s.post_val, first_cell as u64]);
-        }
-        arena[0..7].copy_from_slice(&[
-            spec.shard_index as u64,
-            spec.slots.len() as u64,
-            p_dict as u64,
-            spec.ops.len() as u64,
-            p_ops as u64,
-            p_chal as u64,
-            p_acc as u64,
-        ]);
-        arena.resize(arena.len() + 32, 0);
+        // 2. The arena of `gigacircuit_sparse_ram_shard.sembook`.
+        let ShardArena { arena, export_port, settled_root, pre_d, post_d } = shard_arena(
+            spec.shard_index, &spec.slots, &op_records, &first_ops, pre_umem, post_umem, export_salt,
+        )?;
 
         let prog = embedded_gigacircuit_shard_program()?;
         let exec = prog.execute(0, 0, 0, 1 << 26, [0; 4], arena)?;
@@ -1142,6 +1181,130 @@ mod tests {
     use super::*;
     use crate::fixed_point_recursion::fixed_point_semvm_verifier_program;
 
+    /// The shard book run on an arena laid out from the given dictionary and op records.
+    fn shard_outcome(
+        slots: &[SparseBoundarySlot],
+        ops: &[[u64; 8]],
+        first_ops: &[u64],
+        patch: impl FnOnce(&mut Vec<u64>),
+    ) -> SemOutcome {
+        let mut a = shard_arena(0, slots, ops, first_ops, [1, 2, 3, 4], [5, 6, 7, 8], [9; 4]).unwrap();
+        patch(&mut a.arena);
+        let prog = embedded_gigacircuit_shard_program().unwrap();
+        prog.execute(0, 0, 0, 1 << 20, [0; 4], a.arena).unwrap().statement.outcome
+    }
+
+    const A0: u64 = 0x1000;
+    const A1: u64 = 0x2000;
+
+    /// A three-op trace on one address (100 -> 7 -> 999, the read between the writes) and one
+    /// write on a second, with the records the prover lays out for it.
+    fn chain_fixture() -> (Vec<SparseBoundarySlot>, Vec<[u64; 8]>, Vec<u64>) {
+        use SparseRamOp::{Read, Write};
+        let slots = vec![
+            SparseBoundarySlot { addr: A0, pre_val: 100, post_val: 999 },
+            SparseBoundarySlot { addr: A1, pre_val: 5, post_val: 6 },
+        ];
+        let trace = [
+            Write { addr: A0, val: 7 },
+            Write { addr: A1, val: 6 },
+            Read { addr: A0, val: 7 },
+            Write { addr: A0, val: 999 },
+        ];
+        let (records, first_ops) = shard_records(&slots, &trace).unwrap();
+        (slots, records, first_ops)
+    }
+
+    /// The shard book accepts the records of a trace, and traps on each way of presenting ops
+    /// that are not one chain per address from its pre value to its post value. Each case changes
+    /// the honest records in one place and keeps every other row check satisfied where it can.
+    #[test]
+    fn shard_book_accepts_a_trace_and_refuses_each_broken_chain() {
+        let (slots, records, first_ops) = chain_fixture();
+        let run = |slots: &[SparseBoundarySlot], r: &[[u64; 8]], f: &[u64]| shard_outcome(slots, r, f, |_| ());
+        assert_eq!(run(&slots, &records, &first_ops), SemOutcome::Ok);
+        // (isW, slot, addr, val, curV, prev1, next1): ops 0, 2, 3 are the chain of slot 0.
+        assert_eq!(records[2], [0, 0, A0, 7, 7, 1, 4, 0]);
+        let with = |edit: &dyn Fn(&mut Vec<[u64; 8]>, &mut Vec<u64>)| {
+            let (mut r, mut f) = (records.clone(), first_ops.clone());
+            edit(&mut r, &mut f);
+            run(&slots, &r, &f)
+        };
+        let cases: [(&str, &dyn Fn(&mut Vec<[u64; 8]>, &mut Vec<u64>)); 12] = [
+            // The next op starts from the forged value, so only the read's own row objects.
+            ("a read of a value the address never held", &|r, _| {
+                r[2][3] = 5555; r[2][4] = 5555; r[3][4] = 5555;
+            }),
+            // Two whole chains from the one pre value: op 0 alone, and ops 2 and 3. Every row
+            // check passes except that the dictionary names op 0, not op 2, as the first.
+            ("a second chain from the pre value", &|r, _| {
+                r[0] = [1, 0, A0, 999, 100, 0, 0, 0];
+                r[2] = [0, 0, A0, 100, 100, 0, 4, 0];
+                r[3] = [1, 0, A0, 999, 100, 3, 0, 0];
+            }),
+            ("the same two chains with the dictionary naming the second", &|r, f| {
+                r[0] = [1, 0, A0, 999, 100, 0, 0, 0];
+                r[2] = [0, 0, A0, 100, 100, 0, 4, 0];
+                r[3] = [1, 0, A0, 999, 100, 3, 0, 0];
+                f[0] = 2;
+            }),
+            ("two ops after the same op: the last write follows op 0 and skips op 2", &|r, _| {
+                r[3][4] = 7; r[3][5] = 1;
+            }),
+            ("a previous op that comes later", &|r, _| r[2][5] = 4),
+            ("a previous op outside the list", &|r, _| r[2][5] = 1000),
+            ("a previous op on another address", &|r, _| { r[2][5] = 2; r[2][3] = 6; r[2][4] = 6; }),
+            ("a wrong final value behind a next op outside the list", &|r, _| { r[3][3] = 998; r[3][6] = 5; }),
+            ("a last op that leaves another value than the post value", &|r, _| r[3][3] = 998),
+            ("a chain cut short: op 2 presented as last", &|r, _| r[2][6] = 0),
+            ("a first op outside the list", &|_, f| f[1] = 4),
+            ("a first op on another address", &|_, f| f[1] = 0),
+        ];
+        for (name, edit) in cases {
+            assert_eq!(with(edit), SemOutcome::Trap, "{name}");
+        }
+        // The dictionary: one address twice (each copy with a whole chain of its own), then two
+        // addresses out of order.
+        let twice = [
+            SparseBoundarySlot { addr: A0, pre_val: 100, post_val: 125 },
+            SparseBoundarySlot { addr: A0, pre_val: 100, post_val: 150 },
+        ];
+        let two_chains = [[1, 0, A0, 125, 100, 0, 0, 0], [1, 1, A0, 150, 100, 0, 0, 0]];
+        assert_eq!(run(&twice, &two_chains, &[0, 1]), SemOutcome::Trap, "one address in two slots");
+        let apart = [twice[0], SparseBoundarySlot { addr: A1, ..twice[1] }];
+        let mut apart_chains = two_chains;
+        apart_chains[1][2] = A1;
+        assert_eq!(run(&apart, &apart_chains, &[0, 1]), SemOutcome::Ok);
+        let unsorted = [apart[1], apart[0]];
+        let mut unsorted_chains = apart_chains;
+        (unsorted_chains[0][1], unsorted_chains[1][1]) = (1, 0);
+        assert_eq!(run(&unsorted, &unsorted_chains, &[1, 0]), SemOutcome::Trap, "addresses out of order");
+    }
+
+    /// Each settled root depends on every word of every commitment it is taken over.
+    #[test]
+    fn settled_roots_bind_every_commitment_word() {
+        let digest = |seed: u8| -> BinDigest { core::array::from_fn(|i| seed.wrapping_mul(31).wrapping_add(i as u8)) };
+        let (l, r, o) = (digest(1), digest(2), digest(3));
+        let merge = merge_settled_root(4, 9, &l, &r, &o);
+        let shard = shard_settled_root([1, 2, 3, 4], [5, 6, 7, 8], &o);
+        for byte in 0..48 {
+            let flip = |d: &BinDigest| { let mut d = *d; d[byte] ^= 1; d };
+            assert_ne!(merge_settled_root(4, 9, &flip(&l), &r, &o), merge, "left byte {byte}");
+            assert_ne!(merge_settled_root(4, 9, &l, &flip(&r), &o), merge, "right byte {byte}");
+            assert_ne!(merge_settled_root(4, 9, &l, &r, &flip(&o)), merge, "out byte {byte}");
+            assert_ne!(shard_settled_root([1, 2, 3, 4], [5, 6, 7, 8], &flip(&o)), shard, "bus byte {byte}");
+        }
+        for w in 0..4 {
+            let mut pre = [1, 2, 3, 4];
+            pre[w] ^= 1;
+            assert_ne!(shard_settled_root(pre, [5, 6, 7, 8], &o), shard);
+            let mut post = [5, 6, 7, 8];
+            post[w] ^= 1;
+            assert_ne!(shard_settled_root([1, 2, 3, 4], post, &o), shard);
+        }
+    }
+
     // Spawned explicitly below. Only the expected public frontier crosses
     // separately from the receipt. The book and budget come from this binary.
     #[test]
@@ -1408,21 +1571,6 @@ mod tests {
             GigacircuitSparseRamSharder::prove_leaf_shard_zk(&dup_spec, budget, [0x11; 32]).is_err(),
             "duplicate within-shard boundary address must be rejected"
         );
-        let mut bad_shard_arena = vec![0u64; 128];
-        // Header: `sIdx=0, nDict=2, pDict=30, nOps=1, pOps=26, pChal=22, pAcc=25`
-        bad_shard_arena[0..7].copy_from_slice(&[0, 2, 30, 1, 26, 22, 25]);
-        // Op at cell 26 (word 52): `slot=0, isF=1` and cell 34 (word 68): `slot=1, isF=1`
-        bad_shard_arena[52..60].copy_from_slice(&[1, 0, a0, 125, 100, 1, 1, 0]);
-        bad_shard_arena[68..76].copy_from_slice(&[1, 1, a0, 150, 125, 1, 1, 0]);
-        // Duplicate `a0` at `pDict = 30` (words 60..68):
-        bad_shard_arena[60..68].copy_from_slice(&[a0, 100, 125, 26, a0, 125, 150, 34]);
-        let bad_shard_exec = leaf_prog.execute(0, 0, 0, 1 << 20, [0; 4], bad_shard_arena).unwrap();
-        assert_eq!(
-            bad_shard_exec.statement.outcome,
-            SemOutcome::Trap,
-            "gigacircuit_sparse_ram_shard.sembook must trap in-circuit on duplicate within-shard address"
-        );
-
         // 5. Negative Tooth C: `fixed_point_semvm_verifier.sembook` traps in-circuit on degraded
         //    `Qrom148` budget header (`target=128, headroom=20` with `reqProf=1 (Standard128)` downgrade)!
         let fp_prog = fixed_point_semvm_verifier_program().unwrap();

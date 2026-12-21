@@ -1,4 +1,5 @@
 import PanZk.Zkvm.GigacircuitSparseRamAlgebra
+import PanZk.Zkvm.GigacircuitShardOps
 
 /-!
 # `PanZk.Zkvm.GigacircuitSparseRam` — Binary `DagPcd` Tree-Cancelled Sparse-Dictionary Mutable RAM Soundness, Negative Teeth, & `SemBook`s
@@ -336,8 +337,10 @@ def ramFactorSP (alpha alpha2 gamma addr val : Nat) : SP Nat := do
   SP.extLin 0 [(gamma, 0), (t1, 0), (t2, 0)]
 
 /-- Region 1 of `gigacircuit_sparse_ram_shard`: enforces strict address order `prevAddr < addr`,
-links each slot to its first RMW op, hashes `(preDict, postDict)`, and evaluates `GF(2^320)` UFD products. -/
-def gigaShardDictRowSrc : SemSrc := SP.regionC 1 "giga_shard_dict_row" 1 21 do
+checks that the slot's first op is an op of the list, on this slot, with no previous op
+(`GigacircuitShardOps.dictRowOk`), hashes `(preDict, postDict)`, and evaluates `GF(2^320)` UFD
+products. A dictionary record is `(addr, preVal, postVal, first)`, `first` an op index. -/
+def gigaShardDictRowSrc : SemSrc := SP.regionC 1 "giga_shard_dict_row" 1 23 do
   let one ← SP.const 1#64; let z ← SP.const 0#64; let selfId ← SP.const 1#64
   let idx ← SP.arg0; let nDict ← SP.arg1
   let prevAddr ← SP.carryIn 0
@@ -346,12 +349,13 @@ def gigaShardDictRowSrc : SemSrc := SP.regionC 1 "giga_shard_dict_row" 1 21 do
   let preProdW ← (List.range 5).mapM fun k => SP.carryIn (9 + k)
   let postProdW ← (List.range 5).mapM fun k => SP.carryIn (14 + k)
   let pDict ← SP.carryIn 19; let pChalCell ← SP.carryIn 20
+  let pOps ← SP.carryIn 21; let nOps ← SP.carryIn 22
   let sw ← readCells one (← SP.add pDict (← SP.shl idx 1)) 2
-  let addr := sw.getD 0 z; let preV := sw.getD 1 z; let postV := sw.getD 2 z; let firstOpCell := sw.getD 3 z
+  let addr := sw.getD 0 z; let preV := sw.getD 1 z; let postV := sw.getD 2 z; let firstIdx := sw.getD 3 z
   let badOrder ← SP.and (← SP.neZero idx) (← SP.isZero (← SP.ltu prevAddr addr))
-  let fop ← readCells one firstOpCell 4
-  let badFirstOp ← orAll [← SP.isZero (← SP.neZero firstOpCell),
-    ← neqWords [fop.getD 1 z, fop.getD 5 z] [idx, one]]
+  let firstOk ← SP.ltu firstIdx nOps
+  let fop ← readCells firstOk (← SP.add pOps (← SP.shl firstIdx 2)) 4
+  let badFirstOp ← SP.or (← SP.isZero firstOk) (← neqWords [fop.getD 1 z, fop.getD 5 z] [idx, z])
   SP.trapIf (← SP.or badOrder badFirstOp)
   let cw ← readCells one pChalCell 5
   let alpha ← SP.extFromWords (cw.take 5); let gamma ← SP.extFromWords ((cw.drop 5).take 5)
@@ -361,36 +365,52 @@ def gigaShardDictRowSrc : SemSrc := SP.regionC 1 "giga_shard_dict_row" 1 21 do
   let nPreD ← ts12Al (preDig.getD 0 z) (preDig.getD 1 z) (preDig.getD 2 z) (preDig.getD 3 z) addr preV idx one
   let nPostD ← ts12Al (postDig.getD 0 z) (postDig.getD 1 z) (postDig.getD 2 z) (postDig.getD 3 z) addr postV idx (← SP.const 2#64)
   let idx1 ← SP.addK idx 1#64; let more ← SP.ltu idx1 nDict; let fin ← SP.isZero more
-  let r ← SP.callNext more selfId idx1 nDict ([addr] ++ nPreD ++ nPostD ++ nPreP ++ nPostP ++ [pDict, pChalCell])
+  let r ← SP.callNext more selfId idx1 nDict ([addr] ++ nPreD ++ nPostD ++ nPreP ++ nPostP ++ [pDict, pChalCell, pOps, nOps])
   let pD ← SP.consAlloc fin (← SP.hashAlloc fin (nPreD.getD 0 z) (nPreD.getD 1 z) (nPreD.getD 2 z) (nPreD.getD 3 z))
     (← SP.hashAlloc fin (nPostD.getD 0 z) (nPostD.getD 1 z) (nPostD.getD 2 z) (nPostD.getD 3 z))
   let pP ← SP.consAlloc fin (← packExt5 fin nPreP) (← packExt5 fin nPostP)
   SP.mux more r (← SP.consAlloc fin pD pP)
 
-/-- Region 2 of `gigacircuit_sparse_ram_shard`: verifies time-ordered local mutable RMW operations. -/
+/-- Region 2 of `gigacircuit_sparse_ram_shard`: one local read or write a row, in time order. An op
+record is `(isW, slot, addr, val, curV, prev1, next1)`: `prev1` is zero on its slot's first op and
+otherwise one more than the index of the slot's previous op, and `next1` likewise names the next.
+The row reads both neighbours inside the op list (`prev < opIdx < next < nOps`) and traps unless
+they are on its slot and name it back, the first op is the one the dictionary names and starts
+from the pre value, and the last ends at the post value: the trap conditions are
+`GigacircuitShardOps.opRowOk`, and `shardCheck_sound` makes a list of records passing them a run
+of the RAM from the pre dictionary to the post dictionary. -/
 def gigaShardOpRowSrc : SemSrc := SP.regionC 2 "giga_shard_op_row" 1 3 do
   let one ← SP.const 1#64; let z ← SP.const 0#64; let two ← SP.const 2#64; let selfId ← SP.const 2#64
   let opIdx ← SP.arg0; let nOps ← SP.arg1
   let pDict ← SP.carryIn 0; let pOps ← SP.carryIn 1; let nDict ← SP.carryIn 2
-  let opCell ← SP.add pOps (← SP.shl opIdx 2)
-  let ow ← readCells one opCell 4
+  let ow ← readCells one (← SP.add pOps (← SP.shl opIdx 2)) 4
   let isW := ow.getD 0 z; let slot := ow.getD 1 z; let addr := ow.getD 2 z; let val := ow.getD 3 z
-  let curV := ow.getD 4 z; let isF := ow.getD 5 z; let isL := ow.getD 6 z; let nextCell := ow.getD 7 z
-  let dw ← readCells one (← SP.add pDict (← SP.shl slot 1)) 2
+  let curV := ow.getD 4 z; let prev1 := ow.getD 5 z; let next1 := ow.getD 6 z
+  let slotOk ← SP.ltu slot nDict
+  let dw ← readCells slotOk (← SP.add pDict (← SP.shl slot 1)) 2
   let afterV ← SP.mux (← SP.bit0 isW) val curV
-  let hasNext ← SP.isZero isL
-  let nw ← readCells hasNext nextCell 4
-  SP.trapIf (← orAll [← SP.isZero (← SP.ltu isW two), ← SP.isZero (← SP.ltu isF two),
-    ← SP.isZero (← SP.ltu isL two), ← SP.isZero (← SP.ltu slot nDict),
+  let opIdx1 ← SP.addK opIdx 1#64
+  let hasPrev ← SP.neZero prev1; let isFirst ← SP.isZero prev1
+  let prevIdx ← SP.subK prev1 1#64
+  let prevOk ← SP.and hasPrev (← SP.ltu prevIdx opIdx)
+  let pw ← readCells prevOk (← SP.add pOps (← SP.shl prevIdx 2)) 4
+  let prevAfter ← SP.mux (← SP.bit0 (pw.getD 0 z)) (pw.getD 3 z) (pw.getD 4 z)
+  let hasNext ← SP.neZero next1; let isLast ← SP.isZero next1
+  let nextIdx ← SP.subK next1 1#64
+  let nextOk ← SP.and hasNext (← SP.and (← SP.ltu opIdx nextIdx) (← SP.ltu nextIdx nOps))
+  let nw ← readCells nextOk (← SP.add pOps (← SP.shl nextIdx 2)) 4
+  SP.trapIf (← orAll [← SP.isZero (← SP.ltu isW two), ← SP.isZero slotOk,
     ← neqWords [dw.getD 0 z] [addr],
-    ← SP.and (← SP.bit0 isF) (← neqWords [curV] [dw.getD 1 z]),
     ← SP.and (← SP.isZero isW) (← neqWords [val] [curV]),
-    ← SP.and (← SP.bit0 isL) (← SP.or (← neqWords [afterV] [dw.getD 2 z]) (← SP.neZero nextCell)),
-    ← SP.and hasNext (← orAll [← SP.isZero (← SP.ltu opCell nextCell),
-      ← neqWords [nw.getD 1 z, nw.getD 4 z, nw.getD 5 z] [slot, afterV, z]])])
-  let op1 ← SP.addK opIdx 1#64; let more ← SP.ltu op1 nOps
-  let r ← SP.callNext more selfId op1 nOps [pDict, pOps, nDict]
-  SP.mux more r op1
+    ← SP.and isFirst (← neqWords [curV, dw.getD 3 z] [dw.getD 1 z, opIdx]),
+    ← SP.and hasPrev (← SP.or (← SP.isZero prevOk)
+        (← neqWords [pw.getD 1 z, prevAfter, pw.getD 6 z] [slot, curV, opIdx1])),
+    ← SP.and isLast (← neqWords [afterV] [dw.getD 2 z]),
+    ← SP.and hasNext (← SP.or (← SP.isZero nextOk)
+        (← neqWords [nw.getD 1 z, nw.getD 5 z] [slot, opIdx1]))])
+  let more ← SP.ltu opIdx1 nOps
+  let r ← SP.callNext more selfId opIdx1 nOps [pDict, pOps, nDict]
+  SP.mux more r opIdx1
 
 def gigaShardEntrySrc : SemSrc := SP.region 0 "giga_shard_entry" 1 do
   let one ← SP.const 1#64; let z ← SP.const 0#64; let rootCell ← SP.const 20#64
@@ -400,7 +420,7 @@ def gigaShardEntrySrc : SemSrc := SP.region 0 "giga_shard_entry" 1 do
   let preUmem ← readCells one (← SP.const 4#64) 2; let postUmem ← readCells one (← SP.const 6#64) 2
   let salt ← readCells one (← SP.const 8#64) 2; let claimedBus48 ← readCells one (← SP.const 10#64) 3
   let topPtr ← SP.callC one (← SP.const 1#64) z nDict
-    ([z] ++ List.replicate 8 z ++ [one, z, z, z, z, one, z, z, z, z, pDict, pChal])
+    ([z] ++ List.replicate 8 z ++ [one, z, z, z, z, one, z, z, z, z, pDict, pChal, pOps, nOps])
   let _ ← SP.callC one (← SP.const 2#64) z nOps [pDict, pOps, nDict]
   let (pD, pP) ← SP.consRead one topPtr
   let (pPrD, pPoD) ← SP.consRead one pD; let (pPrP, pPoP) ← SP.consRead one pP
@@ -414,8 +434,10 @@ def gigaShardEntrySrc : SemSrc := SP.region 0 "giga_shard_entry" 1 do
   let bus48 ← drglinkCommit48AlSP (← SP.const schemaGigaRamBus) sum256 salt
   let umH ← ts12Al (preUmem.getD 0 z) (preUmem.getD 1 z) (preUmem.getD 2 z) (preUmem.getD 3 z)
     (postUmem.getD 0 z) (postUmem.getD 1 z) (postUmem.getD 2 z) (postUmem.getD 3 z)
-  let wantRoot ← ts12Al (umH.getD 0 z) (umH.getD 1 z) (bus48.getD 0 z) (bus48.getD 1 z)
-    (bus48.getD 2 z) (bus48.getD 3 z) (bus48.getD 4 z) (bus48.getD 5 z)
+  let rootMid ← ts12Al (umH.getD 0 z) (umH.getD 1 z) (umH.getD 2 z) (umH.getD 3 z)
+    (bus48.getD 0 z) (bus48.getD 1 z) (bus48.getD 2 z) (bus48.getD 3 z)
+  let wantRoot ← ts12Al (rootMid.getD 0 z) (rootMid.getD 1 z) (rootMid.getD 2 z) (rootMid.getD 3 z)
+    (bus48.getD 4 z) (bus48.getD 5 z) z z
   SP.trapIf (← orAll [← SP.isZero (← SP.ltu z nDict), ← SP.isZero (← SP.ltu z nOps),
     ← neqWords chalW (fsOut.take 10), ← SP.isZero (← extNonZeroMask preP),
     ← extNonZeroMask (← SP.extAdd (← SP.extMul accE preP) postP),
@@ -541,7 +563,12 @@ def gigaMergeEntrySrc : SemSrc := SP.region 0 "giga_merge_entry" 1 do
   let aw ← readCells one pAccs 8
   let accL ← SP.extFromWords (aw.take 5); let accR ← SP.extFromWords ((aw.drop 5).take 5); let accN ← SP.extFromWords ((aw.drop 10).take 5)
   let wantOutBus ← drglinkCommit48AlSP sch (← gigaSummary256SP lStart rEnd [np0, np1', np2', np3'] [nq0, nq1, nq2, nq3]) outSalt
-  let bMid ← ts12Al lStart rEnd (lBus48.getD 0 z) (lBus48.getD 1 z) (rBus48.getD 0 z) (rBus48.getD 1 z) (outBus48.getD 0 z) (outBus48.getD 1 z)
+  let bL ← ts12Al lStart rEnd (lBus48.getD 0 z) (lBus48.getD 1 z) (lBus48.getD 2 z) (lBus48.getD 3 z)
+    (lBus48.getD 4 z) (lBus48.getD 5 z)
+  let bR ← ts12Al (bL.getD 0 z) (bL.getD 1 z) (bL.getD 2 z) (bL.getD 3 z)
+    (rBus48.getD 0 z) (rBus48.getD 1 z) (rBus48.getD 2 z) (rBus48.getD 3 z)
+  let bMid ← ts12Al (bR.getD 0 z) (bR.getD 1 z) (bR.getD 2 z) (bR.getD 3 z)
+    (rBus48.getD 4 z) (rBus48.getD 5 z) (outBus48.getD 0 z) (outBus48.getD 1 z)
   let wantRoot ← ts12Al (bMid.getD 0 z) (bMid.getD 1 z) (bMid.getD 2 z) (bMid.getD 3 z)
     (outBus48.getD 2 z) (outBus48.getD 3 z) (outBus48.getD 4 z) (outBus48.getD 5 z)
   SP.trapIf (← orAll [← SP.isZero (← SP.ltu lStart lEnd), ← neqWords [lEnd] [rStart],
