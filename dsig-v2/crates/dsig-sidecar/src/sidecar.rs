@@ -292,12 +292,16 @@ impl TableLayout {
 }
 
 /// What a receiver keeps of a committed table: its root, the point `zeta` drawn after the root by
-/// the committing proof, and `value = T~(zeta)`.
+/// the committing proof, `value = T~(zeta)`, and the committed shape `(rows, cols)` (`n` copies
+/// and `pin.slots.len()` columns, so an opening at another copy count inside the same `2^k`
+/// block cannot read zero-padded rows as table entries).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TableCommitment<S: Scalar> {
     pub root: CircleCommitment,
     pub zeta: Vec<S>,
     pub value: S,
+    pub rows: usize,
+    pub cols: usize,
 }
 
 /// A committed table, which its prover keeps to open it in later proofs.
@@ -550,6 +554,9 @@ pub struct Sidecar<B: PrimeField> {
     /// range in linked mode.
     pub pins: Vec<usize>,
     pub(crate) digest: [u8; 32],
+    /// Base-field slots per challenge scalar (`S::BASE_SLOTS`) this layout's mask region was
+    /// sized for.
+    pub(crate) scalar_slots: usize,
     chain: Option<ChainPin<B>>,
     table: Option<(TablePin, TableLayout)>,
     pub(crate) linked: Option<crate::linked::LinkedSlots>,
@@ -602,6 +609,7 @@ impl<S: Scalar> SidecarProof<S> {
     where
         S: Scalar<Base = B>,
     {
+        sc.check_scalar::<S>().ok()?;
         let take = |input: &mut &[u8], n: usize| -> Option<Vec<u8>> {
             let (head, tail) = input.split_at_checked(n)?;
             *input = tail;
@@ -677,11 +685,9 @@ impl<B: PrimeField> Sidecar<B> {
         // (`Dsig.Crypto.CircleP256.standard128Standalone`, `extDeg := 2`, which
         // `EcfftSchedules.batch128` inherits). `Standard128` over the base field would be a proof no
         // checked schedule describes, so no layout is built for it.
-        if profile == CircleP256Profile::Standard128 && S::BASE_SLOTS < 2 {
-            return Err(SidecarError::Layout);
-        }
+        profile.check_scalar::<S>().map_err(|_| SidecarError::Layout)?;
         let circuit = QCircuit::<B>::from_bytes(qcr1).map_err(|_| SidecarError::Layout)?;
-        if circuit.pub_bits.contains(&0) {
+        if !circuit.pub_bits_are_constrained_bool() {
             return Err(SidecarError::Layout);
         }
         let digest = keccak256(qcr1);
@@ -706,7 +712,7 @@ impl<B: PrimeField> Sidecar<B> {
                 false => None,
             };
             if linked.as_ref().map_or(below, |l| l.end(below)) <= layout.lowest() {
-                params.validate()?;
+                params.validate_for_scalar::<S>()?;
                 if B::fold_depth(params.log_domain()) < log_deg {
                     return Err(SidecarError::Layout);
                 }
@@ -726,6 +732,7 @@ impl<B: PrimeField> Sidecar<B> {
                     gkr_mask_base,
                     pins,
                     digest,
+                    scalar_slots: S::BASE_SLOTS,
                     chain: None,
                     table: None,
                     linked,
@@ -776,6 +783,16 @@ impl<B: PrimeField> Sidecar<B> {
 
     pub fn table_layout(&self) -> Option<&TableLayout> {
         self.table.as_ref().map(|(_, tl)| tl)
+    }
+
+    /// Enforce that `S` satisfies the profile's extension-degree requirement and matches the
+    /// scalar slot width this layout's mask region was sized for.
+    pub(crate) fn check_scalar<S: Scalar<Base = B>>(&self) -> Result<(), SidecarError> {
+        self.params.profile.check_scalar::<S>()?;
+        if S::BASE_SLOTS != self.scalar_slots {
+            return Err(SidecarError::Layout);
+        }
+        Ok(())
     }
 
     /// The chain's end values must match its slot count (none without a chain).
@@ -836,6 +853,14 @@ impl<B: PrimeField> Sidecar<B> {
         let c = &self.circuit;
         if copies.len() != self.n || copies.iter().any(|v| v.len() + 1 != c.in_size) {
             return Err(SidecarError::Witness("copy count or slot count"));
+        }
+        for slots in copies {
+            for &s in &self.pins {
+                let v = slots[s - 1];
+                if v != B::ZERO && v != B::ONE {
+                    return Err(SidecarError::Witness("a public slot is not a bit"));
+                }
+            }
         }
         self.check_fin(fin)?;
         if let Some(chain) = &self.chain {
@@ -985,6 +1010,7 @@ impl<B: PrimeField> Sidecar<B> {
         mode: TableMode<'_, S>,
         rng: &mut XofRng,
     ) -> Result<(Vec<bool>, SidecarProof<S>, Option<TableState<S>>), SidecarError> {
+        self.check_scalar::<S>()?;
         if self.linked.is_some() || self.table.is_some() == matches!(mode, TableMode::Off) {
             return Err(SidecarError::Layout);
         }
@@ -1029,10 +1055,21 @@ impl<B: PrimeField> Sidecar<B> {
                 }
                 let value = S::wide_reduce(acc);
                 S::absorb_slice(&mut t, b"table value", &[value]);
-                committed = Some(TableState { commitment: TableCommitment { root, zeta, value }, state: st });
+                committed = Some(TableState {
+                    commitment: TableCommitment { root, zeta, value, rows: self.n, cols: pin.slots.len() },
+                    state: st,
+                });
                 None
             }
             TableMode::Open(ts) => {
+                let (pin, tl) = self.table.as_ref().expect("a table");
+                if ts.commitment.rows != self.n
+                    || ts.commitment.cols != pin.slots.len()
+                    || ts.commitment.zeta.len() != tl.params.log_deg
+                    || ts.commitment.root.root.len() != tl.params.digest_bytes
+                {
+                    return Err(SidecarError::PublicInput("table commitment"));
+                }
                 Self::absorb_table(&mut t, &ts.commitment);
                 Some((ts.commitment.clone(), &ts.state))
             }
@@ -1177,6 +1214,7 @@ impl<B: PrimeField> Sidecar<B> {
         check: TableCheck<'_, S>,
         proof: &SidecarProof<S>,
     ) -> Result<Option<TableCommitment<S>>, SidecarError> {
+        self.check_scalar::<S>()?;
         if pub_bits.len() != self.n * self.pins.len() {
             return Err(SidecarError::PublicInput("public bit count"));
         }
@@ -1190,18 +1228,22 @@ impl<B: PrimeField> Sidecar<B> {
         let table = match (&check, &proof.table) {
             (TableCheck::Off, None) => None,
             (TableCheck::Commit, Some(TableOpening { committed: Some((root, value)), .. })) => {
-                let (_, tl) = self.table.as_ref().expect("a table");
+                let (pin, tl) = self.table.as_ref().expect("a table");
                 if root.root.len() != tl.params.digest_bytes {
                     return Err(SidecarError::PublicInput("table root"));
                 }
                 t.absorb(b"table root", &root.root);
                 let zeta: Vec<S> = (0..tl.params.log_deg).map(|_| S::sample_transcript(&mut t)).collect();
                 S::absorb_slice(&mut t, b"table value", &[*value]);
-                Some(TableCommitment { root: root.clone(), zeta, value: *value })
+                Some(TableCommitment { root: root.clone(), zeta, value: *value, rows: self.n, cols: pin.slots.len() })
             }
             (TableCheck::Open(tc), Some(TableOpening { committed: None, .. })) => {
-                let (_, tl) = self.table.as_ref().expect("a table");
-                if tc.zeta.len() != tl.params.log_deg || tc.root.root.len() != tl.params.digest_bytes {
+                let (pin, tl) = self.table.as_ref().expect("a table");
+                if tc.rows != self.n
+                    || tc.cols != pin.slots.len()
+                    || tc.zeta.len() != tl.params.log_deg
+                    || tc.root.root.len() != tl.params.digest_bytes
+                {
                     return Err(SidecarError::PublicInput("table commitment"));
                 }
                 Self::absorb_table(&mut t, tc);
@@ -1353,8 +1395,133 @@ mod tests {
         assert!(matches!(Sidecar::<Fp25519>::new::<Fp25519>(&bytes, 1, profile, Destination::Offchain), Err(SidecarError::Layout)));
         assert!(matches!(Sidecar::<Fp25519>::new::<Fp25519>(&bytes, 5, profile, Destination::Chain), Err(SidecarError::Layout)));
         assert!(matches!(Sidecar::<Fp25519>::one_round::<Fp25519>(&bytes, profile), Err(SidecarError::Layout)));
-        assert!(Sidecar::<Fp25519>::new::<Fp25519Ext2>(&bytes, 1, profile, Destination::Offchain).is_ok());
-        assert!(Sidecar::<Fp25519>::new::<Fp25519>(&bytes, 1, CircleP256Profile::Everyday80, Destination::Offchain).is_ok());
+        let sc128 = Sidecar::<Fp25519>::new::<Fp25519Ext2>(&bytes, 1, profile, Destination::Offchain).unwrap();
+        let sc80 = Sidecar::<Fp25519>::new::<Fp25519>(&bytes, 1, CircleP256Profile::Everyday80, Destination::Offchain).unwrap();
+        // Cross-call mismatch on an erased `Sidecar<B>` is also refused: a `Standard128` layout
+        // built for `Fp25519Ext2` refuses `prove::<Fp25519>` and `verify::<Fp25519>`, and an
+        // `Everyday80` layout built for `Fp25519` refuses `prove::<Fp25519Ext2>`.
+        let copies = vec![vec![Fp25519::from_u64(2), Fp25519::from_u64(3)]];
+        let mut rng = XofRng::from_seed([0x91; 32]);
+        assert!(matches!(sc128.prove::<Fp25519>(&copies, &mut rng), Err(SidecarError::BaseFold(BaseFoldError::Params) | SidecarError::Layout)));
+        assert!(matches!(sc80.prove::<Fp25519Ext2>(&copies, &mut rng), Err(SidecarError::Layout)));
+        let (pubs80, proof80) = sc80.prove::<Fp25519>(&copies, &mut rng).unwrap();
+        assert!(matches!(sc128.verify::<Fp25519>(&pubs80, &proof80), Err(SidecarError::BaseFold(BaseFoldError::Params) | SidecarError::Layout)));
+        let (pubs128, proof128) = sc128.prove::<Fp25519Ext2>(&copies, &mut rng).unwrap();
+        assert!(matches!(sc80.verify::<Fp25519Ext2>(&pubs128, &proof128), Err(SidecarError::Layout)));
+    }
+
+    /// A `QCR1` circuit over `2^255 - 19` with `inSize = 3` (slots 1, 2) and configurable
+    /// `pub_bits` and boolean checks `V[s]^2 - V[s] * V[0] = 0`.
+    fn pub_bit_circuit_bytes(pub_bits: &[u32], bool_slots: &[u32]) -> Vec<u8> {
+        let le = |x: u32| x.to_le_bytes();
+        let coeff = |v: Fp25519| {
+            let mut b = vec![0u8; 32];
+            v.write_le(&mut b);
+            b
+        };
+        let term = |out: &mut Vec<u8>, l: u32, r: u32, c: Fp25519| {
+            out.extend(le(l));
+            out.extend(le(r));
+            out.extend(coeff(c));
+        };
+        let mut out = b"QCR1".to_vec();
+        out.extend(le(32));
+        out.push(0xed);
+        out.extend([0xff; 30]);
+        out.push(0x7f);
+        for w in [1u32, 3, 1, 1] {
+            out.extend(le(w)); // depth=1, inSize=3, layer 0 wires=1, layer 0 entries=1
+        }
+        out.extend(le(0));
+        term(&mut out, 0, 0, Fp25519::ONE);
+        out.extend(le(bool_slots.len() as u32));
+        for &s in bool_slots {
+            out.extend(le(2));
+            term(&mut out, s, s, Fp25519::ONE);
+            term(&mut out, 0, s, -Fp25519::ONE);
+        }
+        out.extend(le(0)); // linkStart
+        out.extend(le(0)); // linkCount
+        out.extend(le(pub_bits.len() as u32));
+        for &s in pub_bits {
+            out.extend(le(s));
+        }
+        out
+    }
+
+    /// Packed public-bit pinning requires every declared `pub_bits` slot to be distinct, non-zero,
+    /// and explicitly constrained to `{0, 1}` in the circuit's input layer (`V[s]^2 - V[s] = 0`),
+    /// and `Sidecar::input` refuses non-boolean witness elements on public slots.
+    #[test]
+    fn sidecar_enforces_public_bit_boolean_constraints_and_refuses_non_boolean_slots() {
+        // Unconstrained public slot 1 (where `(2, 0)` and `(0, 1)` would collide under `2^t` packing!).
+        let unconstrained = pub_bit_circuit_bytes(&[1, 2], &[2]);
+        assert!(matches!(
+            Sidecar::<Fp25519>::new::<Fp25519>(&unconstrained, 1, CircleP256Profile::Everyday80, Destination::Offchain),
+            Err(SidecarError::Layout)
+        ));
+        // Duplicate public slot `[1, 1]`.
+        let duplicate = pub_bit_circuit_bytes(&[1, 1], &[1, 2]);
+        assert!(matches!(
+            Sidecar::<Fp25519>::new::<Fp25519>(&duplicate, 1, CircleP256Profile::Everyday80, Destination::Offchain),
+            Err(SidecarError::Layout)
+        ));
+        // Trailing bytes after `QCR1` `pub_bits`.
+        let mut trailing = pub_bit_circuit_bytes(&[1, 2], &[1, 2]);
+        trailing.push(0);
+        assert!(QCircuit::<Fp25519>::from_bytes(&trailing).is_err());
+        assert!(matches!(
+            Sidecar::<Fp25519>::new::<Fp25519>(&trailing, 1, CircleP256Profile::Everyday80, Destination::Offchain),
+            Err(SidecarError::Layout)
+        ));
+        // Properly boolean-constrained `[1, 2]` lays out, proves on `{0, 1}`, and refuses `v = 2`.
+        let valid = pub_bit_circuit_bytes(&[1, 2], &[1, 2]);
+        let sc = Sidecar::<Fp25519>::new::<Fp25519>(&valid, 1, CircleP256Profile::Everyday80, Destination::Offchain).unwrap();
+        let mut rng = XofRng::from_seed([0x92; 32]);
+        let (pubs, proof) = sc.prove::<Fp25519>(&[vec![Fp25519::ONE, Fp25519::ZERO]], &mut rng).unwrap();
+        assert_eq!(pubs, vec![true, false]);
+        sc.verify(&pubs, &proof).unwrap();
+        assert!(matches!(
+            sc.prove::<Fp25519>(&[vec![Fp25519::from_u64(2), Fp25519::ZERO]], &mut rng),
+            Err(SidecarError::Witness("a public slot is not a bit"))
+        ));
+    }
+
+    /// A `TableCommitment` binds its exact committed `(rows, cols)` shape, refusing any attempt to
+    /// open a 5-row table from a 6-copy batch even though both share `log_copies = 3` (`2^3 = 8`
+    /// padded rows, where rows `5..8` are zero-padded).
+    #[test]
+    fn table_commitment_refuses_mismatched_row_count_within_same_power_of_two() {
+        let bytes = flat_toy_bytes();
+        let pin = TablePin { slots: vec![1, 2] };
+        let sc5 = Sidecar::<Fp25519>::new::<Fp25519>(&bytes, 5, CircleP256Profile::Everyday80, Destination::Offchain)
+            .unwrap()
+            .with_table(pin.clone())
+            .unwrap();
+        let sc6 = Sidecar::<Fp25519>::new::<Fp25519>(&bytes, 6, CircleP256Profile::Everyday80, Destination::Offchain)
+            .unwrap()
+            .with_table(pin)
+            .unwrap();
+        assert_eq!(sc5.layout.log_copies, sc6.layout.log_copies);
+        let row = vec![Fp25519::from_u64(2), Fp25519::from_u64(3), Fp25519::from_u64(6)];
+        let copies5 = vec![row.clone(); 5];
+        let copies6 = vec![row; 6];
+        let mut rng = XofRng::from_seed([0x93; 32]);
+        let (pubs5, cproof5, tstate5) = sc5.prove_committing_table::<Fp25519>(&copies5, &[], &mut rng).unwrap();
+        let tc5 = sc5.verify_committing_table::<Fp25519>(&pubs5, &[], &cproof5).unwrap();
+        assert_eq!((tc5.rows, tc5.cols), (5, 2));
+        // Opening on the matching 5-row layout succeeds.
+        let (opubs5, oproof5) = sc5.prove_on_table::<Fp25519>(&copies5, &[], &tstate5, &mut rng).unwrap();
+        sc5.verify_on_table::<Fp25519>(&opubs5, &[], &tc5, &oproof5).unwrap();
+        // Opening on the 6-row layout (same `log_copies = 3` and `tl.params.log_deg`) is refused.
+        assert!(matches!(
+            sc6.prove_on_table::<Fp25519>(&copies6, &[], &tstate5, &mut rng),
+            Err(SidecarError::PublicInput("table commitment"))
+        ));
+        assert!(matches!(
+            sc6.verify_on_table::<Fp25519>(&opubs5, &[], &tc5, &oproof5),
+            Err(SidecarError::PublicInput("table commitment"))
+        ));
     }
 
     /// One step over 2^255 − 19, in `QCR1`: input slots 1 = `in`, 2 = `x`, 3 = `out`; height 1

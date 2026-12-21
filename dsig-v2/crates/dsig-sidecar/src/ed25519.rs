@@ -324,4 +324,126 @@ mod tests {
         prove_three::<Fp25519>(CircleP256Profile::Everyday80);
         prove_three::<Fp25519Ext2>(CircleP256Profile::Standard128);
     }
+
+    /// Build one signature's full input block `[1, slots_1..slots_{IN_SIZE-1}]` from raw 256-bit
+    /// `(key, r_enc, k, s)` bytes via [`ED25519_QRUN`].
+    fn run_raw_ed25519_input(key: &[u8; 32], r_enc: &[u8; 32], k: &[u8; 32], s: &[u8; 32]) -> Vec<Fp25519> {
+        let mut sig = [0u8; 64];
+        sig[..32].copy_from_slice(r_enc);
+        sig[32..].copy_from_slice(s);
+        let one = <Fp25519 as PrimeField>::ONE;
+        let zero = <Fp25519 as PrimeField>::ZERO;
+        let start: Vec<Fp25519> = core::iter::once(one)
+            .chain(public_bits(key, &sig, k).into_iter().map(|b| if b { one } else { zero }))
+            .collect();
+        run_order().run(&start).expect("run order executes from slot 0 and 1,024 public bits")
+    }
+
+    /// Specification conformance against `Dsig.Curves.Spec.VerifyStrict` / `ed25519-dalek`:
+    /// 1. `challenge` agrees bit-for-bit with `Spec.lean`'s `#guard` vectors (empty 1-block and
+    ///    100-byte 2-block messages);
+    /// 2. Malleated scalar `S + L < 2^256` (satisfying `[S + L] B + [k](-A) = R`) is refused by
+    ///    `S < L`;
+    /// 3. Non-canonical point encodings `y >= p` (`y = p` and `y = p + 1 < 2^255`, congruent to
+    ///    `0` and `1` mod `p`) and negative-zero `x = 0` with sign bit `1` (`[0x01, 0.., 0x80]`)
+    ///    are refused;
+    /// 4. Small-order / 8-torsion points (`(0, -1)` order 2, `(sqrt(-1), 0)` order 4) satisfying
+    ///    `[0] B + [1](-A) = R` are refused by `X([8] A) != 0` and `X([8] R) != 0`;
+    /// 5. Mixed-order `R' = R + (0, -1) = (-x_R, -y_R)`, of order `2 L`: `[8] R' = [8] R` is not the
+    ///    identity, so the small-order clause passes and a cofactored equation
+    ///    `[8]([S] B + [k](-A)) = [8] R'` would hold; the circuit's equation is the cofactorless
+    ///    `[S] B + [k](-A) = R'`, which fails.
+    #[test]
+    fn ed25519_conforms_to_verify_strict_and_refuses_malleable_noncanonical_and_torsion_inputs() {
+        use crate::qcir::{QCircuit, tests::failing_checks};
+
+        // 1. `Dsig.Curves.Spec` `#guard` challenge vectors (big-endian hex literals in Lean).
+        let tv1_key = hex32("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a");
+        let tv1_sig = hex64("e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b");
+        let mut want_empty = hex32("0454522e167e3e8a132cec316125d8f86cdf00c6e70405293d19964c8ebcea86");
+        want_empty.reverse();
+        assert_eq!(challenge(&tv1_key, &tv1_sig, &[]), want_empty);
+        let msg_100: Vec<u8> = (0u8..100).collect();
+        let mut want_100 = hex32("07e8b9289533e767b664e22bc57266f8ee00b7e2f3ba1835b35019361512d8d4");
+        want_100.reverse();
+        assert_eq!(challenge(&tv1_key, &tv1_sig, &msg_100), want_100);
+
+        let c = QCircuit::<Fp25519>::from_bytes(ED25519_QCIR).unwrap();
+        assert!(c.pub_bits_are_constrained_bool());
+        let sc = batch::<Fp25519>(1, CircleP256Profile::Everyday80, crate::Destination::Offchain).unwrap();
+        let mut rng = XofRng::from_seed([0x27; 32]);
+
+        let tv1_r: [u8; 32] = tv1_sig[..32].try_into().unwrap();
+        let tv1_s: [u8; 32] = tv1_sig[32..].try_into().unwrap();
+        let tv1_k = challenge(&tv1_key, &tv1_sig, &[]);
+        let ok_in = run_raw_ed25519_input(&tv1_key, &tv1_r, &tv1_k, &tv1_s);
+        assert!(failing_checks(&c, &ok_in).is_empty());
+
+        let assert_refused = |input: Vec<Fp25519>, label: &str, rng: &mut XofRng| {
+            assert!(!failing_checks(&c, &input).is_empty(), "{label}: circuit checks unexpectedly vanished");
+            assert!(
+                matches!(sc.prove::<Fp25519>(&[input[1..].to_vec()], rng), Err(SidecarError::Witness(_))),
+                "{label}: prover must refuse witness"
+            );
+        };
+
+        // 2. Malleated scalar `S + L < 2^256` with the original challenge `k` (passes group equation, fails `S < L`).
+        let mut s_plus_l = [0u8; 32];
+        let mut carry = 0u128;
+        for i in 0..4 {
+            let sw = u64::from_le_bytes(tv1_s[8 * i..8 * i + 8].try_into().unwrap()) as u128;
+            let sum = sw + ELL[i] as u128 + carry;
+            s_plus_l[8 * i..8 * i + 8].copy_from_slice(&(sum as u64).to_le_bytes());
+            carry = sum >> 64;
+        }
+        assert_eq!(carry, 0, "S + L fits in 256 bits");
+        assert_refused(run_raw_ed25519_input(&tv1_key, &tv1_r, &tv1_k, &s_plus_l), "S + L >= L", &mut rng);
+
+        // 3a. Non-canonical `y >= p` (`y = p + 1 = 2^255 - 18 < 2^255`, congruent to `1 mod p`) on `A` and on `R`.
+        let mut y_p_plus_1 = [0xffu8; 32];
+        y_p_plus_1[0] = 0xee;
+        y_p_plus_1[31] = 0x7f;
+        assert_refused(run_raw_ed25519_input(&y_p_plus_1, &tv1_r, &tv1_k, &tv1_s), "non-canonical y_A = p + 1", &mut rng);
+        assert_refused(run_raw_ed25519_input(&tv1_key, &y_p_plus_1, &tv1_k, &tv1_s), "non-canonical y_R = p + 1", &mut rng);
+
+        // 3b. Negative-zero `x = 0` with sign bit `1` (`y = 1, sign = 1`: `[0x01, 0.., 0x80]`).
+        let mut neg_zero_id = [0u8; 32];
+        neg_zero_id[0] = 1;
+        neg_zero_id[31] = 0x80;
+        assert_refused(run_raw_ed25519_input(&neg_zero_id, &tv1_r, &tv1_k, &tv1_s), "negative-zero x_A = 0, sign = 1", &mut rng);
+        assert_refused(run_raw_ed25519_input(&tv1_key, &neg_zero_id, &tv1_k, &tv1_s), "negative-zero x_R = 0, sign = 1", &mut rng);
+
+        // 4a. Order-2 small-order points `A = (0, -1)` and `R = (0, -1)` with `S = 0, k = 1`
+        // (`[0] B + [1](-(0, -1)) = (0, -1)` holds on the curve!).
+        let mut order2 = [0xffu8; 32];
+        order2[0] = 0xec; // p - 1 = 2^255 - 20
+        order2[31] = 0x7f;
+        let zero32 = [0u8; 32];
+        let mut one32 = [0u8; 32];
+        one32[0] = 1;
+        assert_refused(run_raw_ed25519_input(&order2, &order2, &one32, &zero32), "order-2 A and R", &mut rng);
+        // Order-1 identity `R = (0, 1)` with valid `A`, `S = 0, k = 0` (`[0] B + [0](-A) = (0, 1)`).
+        assert_refused(run_raw_ed25519_input(&tv1_key, &one32, &zero32, &zero32), "order-1 R = (0, 1)", &mut rng);
+
+        // 4b. Order-4 small-order points `A = (x_4, 0)` (sign 0) and `R = (-x_4, 0)` (sign 1) with
+        // `S = 0, k = 1` (`[0] B + [1](-(x_4, 0)) = (-x_4, 0)` holds on the curve!).
+        let ord4_a = [0u8; 32]; // y = 0, sign = 0 -> even sqrt(-1)
+        let mut ord4_r = [0u8; 32];
+        ord4_r[31] = 0x80; // y = 0, sign = 1 -> odd -sqrt(-1)
+        assert_refused(run_raw_ed25519_input(&ord4_a, &ord4_r, &one32, &zero32), "order-4 A and R", &mut rng);
+
+        // 5. Mixed-torsion `R' = R + (0, -1) = (-x_R, -y_R)`: passes `X([8] R') != 0` and
+        // cofactored `[8]([S] B + [k](-A)) = [8] R'`, but must fail cofactorless `verify_strict`.
+        let curve = crate::ed25519_batch::Curve::new();
+        let pt_r = curve.decode(&tv1_r).unwrap();
+        let pt_t2 = curve.decode(&order2).unwrap();
+        let r_plus_t2 = curve.encode(&curve.add(&pt_r, &pt_t2));
+        assert_ne!(r_plus_t2, tv1_r);
+        let mixed_in = run_raw_ed25519_input(&tv1_key, &r_plus_t2, &tv1_k, &tv1_s);
+        // Only the final projective equality checks `Q_128 == R'` (2 checks in layer 0) fail;
+        // decoding, ranges and `X([8] R') != 0` all pass!
+        let mixed_fails = failing_checks(&c, &mixed_in);
+        assert_eq!(mixed_fails.len(), 2, "expected only Q_128 == R' checks to fail on R + T_2, got {mixed_fails:?}");
+        assert_refused(mixed_in, "mixed-torsion R + T_2 (cofactorless strict equation)", &mut rng);
+    }
 }

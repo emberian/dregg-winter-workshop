@@ -1068,4 +1068,376 @@ mod tests {
         swapped.swap(15, 16);
         assert!(epoch.verify(&swapped, &eproof).is_err());
     }
+
+    /// Build a complete 1,952-slot `BLS_KEY_QCIR` input block `[1, slots_1..1951]` for a candidate
+    /// compressed 48-byte key encoding `enc` and affine point `(x, y)` (following
+    /// `Dsig.Sidecar.Bls.Key` slot layout), so individual specification constraints can be tested
+    /// in isolation.
+    fn build_bls_key_input(enc: &[u8; 48], x: FpBls381, y: FpBls381) -> Vec<FpBls381> {
+        let mut w = vec![ZERO; 1952];
+        w[0] = ONE;
+        for (t, b) in key_public_bits(enc).into_iter().enumerate() {
+            w[1 + t] = if b { ONE } else { ZERO };
+        }
+        // Moduli `p` and `(p + 1) / 2` in little-endian bytes.
+        let mut pm1 = [0u8; 48];
+        (-ONE).write_le(&mut pm1);
+        let mut p = pm1;
+        for b in &mut p {
+            let (v, c) = b.overflowing_add(1);
+            *b = v;
+            if !c {
+                break;
+            }
+        }
+        let mut half = [0u8; 48];
+        for i in 0..48 {
+            let hi = if i + 1 < 48 { pm1[i + 1] } else { 0 };
+            half[i] = (pm1[i] >> 1) | (hi << 7);
+        }
+        let mut ph = half;
+        for b in &mut ph {
+            let (v, c) = b.overflowing_add(1);
+            *b = v;
+            if !c {
+                break;
+            }
+        }
+        let le_bytes = |v: FpBls381| {
+            let mut b = [0u8; 48];
+            v.write_le(&mut b);
+            b
+        };
+        let lt_le = |a: &[u8; 48], b: &[u8; 48]| {
+            for i in (0..48).rev() {
+                if a[i] != b[i] {
+                    return a[i] < b[i];
+                }
+            }
+            false
+        };
+        let y_le = le_bytes(y);
+        let t = if lt_le(&half, &y_le) { -y } else { y };
+        let t_le = le_bytes(t);
+        w[385] = x;
+        w[386] = x * x;
+        w[387] = y;
+        w[388] = t;
+        for k in 0..380 {
+            w[389 + k] = if (t_le[k / 8] >> (k % 8)) & 1 == 1 { ONE } else { ZERO };
+        }
+        let put_lt = |w: &mut [FpBls381], base: usize, width: usize, v: &[u8; 48], c: &[u8; 48]| {
+            let mut zv = [0u8; 48];
+            let mut borrow = 1i32;
+            for i in 0..48 {
+                let d = c[i] as i32 - v[i] as i32 - borrow;
+                borrow = i32::from(d < 0);
+                zv[i] = d.rem_euclid(256) as u8;
+            }
+            for k in 0..width {
+                w[base + k] = if (zv[k / 8] >> (k % 8)) & 1 == 1 { ONE } else { ZERO };
+            }
+            let nch = width.div_ceil(128);
+            let mut cy = 0u32;
+            for j in 0..nch - 1 {
+                let mut carry = cy;
+                for i in 16 * j..16 * (j + 1) {
+                    carry = (v[i] as u32 + zv[i] as u32 + carry) >> 8;
+                }
+                cy = carry;
+                w[base + width + j] = FpBls381::from_u64(cy as u64);
+            }
+        };
+        // Low 381 bits of `enc` in little-endian for `ltX`:
+        let mut x_raw = [0u8; 48];
+        for (i, &b) in enc.iter().rev().enumerate() {
+            x_raw[i] = b;
+        }
+        x_raw[47] &= 0x1f;
+        put_lt(&mut w, 769, 381, &x_raw, &p);
+        put_lt(&mut w, 1152, 380, &t_le, &ph);
+
+        // Two 63-step ladders by `|x| = 0xd201_0000_0001_0000`.
+        const X_ABS: u64 = 0xd201_0000_0001_0000;
+        let three = FpBls381::from_u64(3);
+        let mut pos = 1534usize;
+        let (mut bx, mut by) = (x, y);
+        for ladder in 0..2 {
+            let (mut qx, mut qy) = (bx, by);
+            for m in 0..63 {
+                let l = three * (qx * qx) * <FpBls381 as PrimeField>::inverse(qy + qy);
+                let xd = l * l - qx - qx;
+                let yd = l * (qx - xd) - qy;
+                w[pos] = l;
+                w[pos + 1] = xd;
+                w[pos + 2] = yd;
+                pos += 3;
+                if (X_ABS >> (62 - m)) & 1 == 1 {
+                    let inv = <FpBls381 as PrimeField>::inverse(bx - xd);
+                    let la = (by - yd) * inv;
+                    let xa = la * la - xd - bx;
+                    let ya = la * (xd - xa) - yd;
+                    w[pos] = la;
+                    w[pos + 1] = inv;
+                    w[pos + 2] = xa;
+                    w[pos + 3] = ya;
+                    pos += 4;
+                    (qx, qy) = (xa, ya);
+                } else {
+                    (qx, qy) = (xd, yd);
+                }
+            }
+            if ladder == 0 {
+                (bx, by) = (qx, qy);
+            }
+        }
+        assert_eq!(pos, 1952);
+        w
+    }
+
+    /// `BLS_KEY_QCIR` conforms to `Dsig.Bls12381.decodeG1` + `InG1`: refuses uncompressed flags,
+    /// infinity encodings (`0xc000..00` and `0xc000..01`), flipped ZCash sign bit, non-canonical
+    /// `x = p < 2^381` (where `(0, 2)` is on `E1` mod `p`!), off-curve points, and an on-curve
+    /// `E1(Fp)` point outside the prime-order subgroup `G1` (`x = 4`, `y^2 = 68`).
+    #[test]
+    fn bls_key_circuit_refuses_noncanonical_infinity_off_curve_and_out_of_subgroup_g1() {
+        use crate::qcir::{QCircuit, tests::failing_checks};
+
+        let c = QCircuit::<FpBls381>::from_bytes(BLS_KEY_QCIR).unwrap();
+        assert!(c.pub_bits_are_constrained_bool());
+        let epoch1 = BlsEpoch::new::<FpBls381>(1, CircleP256Profile::Everyday80, crate::Destination::Offchain).unwrap();
+        let mut rng = XofRng::from_seed([0xb4; 32]);
+
+        let valid_slots = parse_witnesses(KEYS8_WIT, c.in_size).unwrap().remove(0);
+        let mut valid_in = vec![ONE];
+        valid_in.extend_from_slice(&valid_slots);
+        assert!(failing_checks(&c, &valid_in).is_empty());
+
+        let assert_refused = |input: &[FpBls381], label: &str, rng: &mut XofRng| {
+            let fails = failing_checks(&c, input);
+            assert!(!fails.is_empty(), "{label}: circuit checks unexpectedly vanished");
+            assert!(
+                matches!(epoch1.prove::<FpBls381>(&[input[1..].to_vec()], rng), Err(SidecarError::Witness(_))),
+                "{label}: BlsEpoch::prove must refuse witness"
+            );
+            fails
+        };
+
+        // 1. Uncompressed flag (bit 383 clear -> slot 384 = 0).
+        let mut uncomp = valid_in.clone();
+        uncomp[384] = ZERO;
+        assert_refused(&uncomp, "uncompressed G1 flag", &mut rng);
+
+        // 2. Infinity flag set (`0xc000..00` and non-canonical `0xc000..01`).
+        let mut inf_enc = [0u8; 48];
+        inf_enc[0] = 0xc0;
+        let inf_in = build_bls_key_input(&inf_enc, ZERO, FpBls381::from_u64(2));
+        assert_refused(&inf_in, "canonical infinity G1 key", &mut rng);
+        inf_enc[47] = 1;
+        let noncanon_inf_in = build_bls_key_input(&inf_enc, ONE, FpBls381::from_u64(2));
+        assert_refused(&noncanon_inf_in, "non-canonical infinity G1 key", &mut rng);
+
+        // 3. Flipped ZCash sign bit (slot 382).
+        let mut bad_sign = valid_in.clone();
+        bad_sign[382] = ONE - bad_sign[382];
+        assert_refused(&bad_sign, "flipped ZCash G1 sign bit", &mut rng);
+
+        // 4. Non-canonical `x = p < 2^381`: `p ≡ 0 (mod p)` and `(0, 2)` is on `E1` (`2^2 = 0^3 + 4`),
+        // so `pack` and `decodeRes` both hold and ONLY `ltX` (`x < p`) catches it!
+        let mut p_le = [0u8; 48];
+        (-ONE).write_le(&mut p_le);
+        for b in &mut p_le {
+            let (v, cy) = b.overflowing_add(1);
+            *b = v;
+            if !cy {
+                break;
+            }
+        }
+        let mut p_be_comp = [0u8; 48];
+        for i in 0..48 {
+            p_be_comp[47 - i] = p_le[i];
+        }
+        p_be_comp[0] |= 0x80; // compressed, infinity=0, sign=0 (`y = 2 <= (p-1)/2`)
+        let x_eq_p_in = build_bls_key_input(&p_be_comp, ZERO, FpBls381::from_u64(2));
+        assert_refused(&x_eq_p_in, "non-canonical x = p >= p", &mut rng);
+
+        // 5. Off-curve point (`y` perturbed by +1).
+        let mut off_curve = valid_in.clone();
+        off_curve[387] += ONE;
+        assert_refused(&off_curve, "off-curve G1 point", &mut rng);
+
+        // 6. On-curve `E1(Fp)` point NOT in prime-order subgroup `G1`: `x = 4`, `y = sqrt(68)`
+        // (`Dsig.Bls12381.Endo` `#guard`: `OnCurve b1 P && !EndoTest P && !InG1 P`).
+        // Compute `y = 68^((p + 1) / 4) mod p`:
+        let mut exp = p_le;
+        for b in &mut exp {
+            let (v, cy) = b.overflowing_add(1);
+            *b = v;
+            if !cy {
+                break;
+            }
+        }
+        let mut e_div4 = [0u8; 48];
+        for i in 0..48 {
+            let hi = if i + 1 < 48 { exp[i + 1] } else { 0 };
+            e_div4[i] = (exp[i] >> 2) | (hi << 6);
+        }
+        let base68 = FpBls381::from_u64(68);
+        let mut y4 = ONE;
+        for &byte in e_div4.iter().rev() {
+            for bit in (0..8).rev() {
+                y4 = <FpBls381 as PrimeField>::square(y4);
+                if (byte >> bit) & 1 == 1 {
+                    y4 *= base68;
+                }
+            }
+        }
+        assert_eq!(y4 * y4, base68, "68 is a quadratic residue in Fp");
+        let x4 = FpBls381::from_u64(4);
+        // Determine canonical ZCash sign bit of `y4`:
+        let mut pm1 = [0u8; 48];
+        (-ONE).write_le(&mut pm1);
+        let mut half = [0u8; 48];
+        for i in 0..48 {
+            let hi = if i + 1 < 48 { pm1[i + 1] } else { 0 };
+            half[i] = (pm1[i] >> 1) | (hi << 7);
+        }
+        let mut y4_le = [0u8; 48];
+        y4.write_le(&mut y4_le);
+        let sign4 = (0..48).rev().find(|&i| half[i] != y4_le[i]).is_some_and(|i| half[i] < y4_le[i]);
+        let mut enc4 = [0u8; 48];
+        enc4[0] = 0x80 | if sign4 { 0x20 } else { 0 };
+        enc4[47] = 4;
+        let torsion_in = build_bls_key_input(&enc4, x4, y4);
+        let torsion_fails = assert_refused(&torsion_in, "on-curve E1 point outside G1 subgroup (x = 4)", &mut rng);
+        // Every boolean, flag, pack, range, curve-decode and 126-step ladder check passes;
+        // ONLY the two GLV endomorphism checks (`endoRes`, prepended last by `Compile.addCheck`
+        // into check indices `0` and `1` of layer 0) fail!
+        assert_eq!(
+            torsion_fails,
+            vec![(0, 0), (0, 1)],
+            "expected only endoRes to fail on E1 cofactor point, got {torsion_fails:?}"
+        );
+    }
+
+    /// `BLS_CERT_QCIR` and `BLS_PAIRING_QCIR` specification conformance:
+    /// 1. Empty signer set (`bits = [false; 8]`, identity accumulator `O`) is refused;
+    /// 2. Cross-size `TableCommitment` (`epoch n = 5` vs `cert n = 6`, same `log_copies = 3`) is
+    ///    refused by `BlsCertificate::verify`;
+    /// 3. `decode_g2` refuses uncompressed, infinity (`0xc000..00`, `0xc000..01`), and `x >= p`;
+    /// 4. An on-twist `E2(Fp2)` point outside the prime-order subgroup `G2` decodes as a witness
+    ///    and the pairing circuit has a failing check on it (the circuit's `[r] S = O`,
+    ///    `Sig.cancelRes`, is the clause the Lean statement rests on; this case does not separate it
+    ///    from the residue checks, which fail on it too);
+    /// 5. Corrupted residue witnesses (`c * c' != 1`, `c = 0`, perturbed `W`) are refused.
+    #[test]
+    fn bls_cert_and_pairing_refuse_empty_signers_mismatched_table_torsion_g2_and_bad_residue() {
+        use crate::qcir::{QCircuit, tests::failing_checks};
+
+        let cert_qcir = QCircuit::<FpBls381>::from_bytes(BLS_CERT_QCIR).unwrap();
+        let pair_qcir = QCircuit::<FpBls381>::from_bytes(BLS_PAIRING_QCIR).unwrap();
+        assert!(cert_qcir.pub_bits_are_constrained_bool());
+        assert!(pair_qcir.pub_bits_are_constrained_bool());
+
+        let profile = CircleP256Profile::Everyday80;
+        let mut rng = XofRng::from_seed([0xb5; 32]);
+        let key_copies8 = parse_witnesses(KEYS8_WIT, 1952).unwrap();
+
+        // 1. Empty signer set (`bits = [false; 8]`): sum is `O` (`fOut = 1`), refused against `chain_end(&apk)`.
+        let epoch8 = BlsEpoch::new::<FpBls381>(8, profile, crate::Destination::Offchain).unwrap();
+        let cert8 = BlsCertificate::new::<FpBls381>(8, profile, crate::Destination::Offchain).unwrap();
+        let (_, _, table8) = epoch8.prove::<FpBls381>(&key_copies8, &mut rng).unwrap();
+        let (empty_copies, empty_end) = cert_copies(&key_copies8, &[false; 8]);
+        assert_eq!(empty_end, [ONE, ZERO, ZERO]);
+        let pair_valid = parse_witnesses(PAIRING_WIT, pair_qcir.in_size).unwrap().remove(0);
+        assert!(matches!(
+            cert8.prove::<FpBls381>(&table8, &empty_copies, &pair_valid, &mut rng),
+            Err(SidecarError::Witness(_))
+        ));
+
+        // 2. Cross-size `TableCommitment` (`n_epoch = 5` vs `n_cert = 6`, both `log_copies = 3`).
+        let epoch5 = BlsEpoch::new::<FpBls381>(5, profile, crate::Destination::Offchain).unwrap();
+        let cert5 = BlsCertificate::new::<FpBls381>(5, profile, crate::Destination::Offchain).unwrap();
+        let cert6 = BlsCertificate::new::<FpBls381>(6, profile, crate::Destination::Offchain).unwrap();
+        let (keys5, eproof5, table5) = epoch5.prove::<FpBls381>(&key_copies8[..5], &mut rng).unwrap();
+        let tc5 = epoch5.verify(&keys5, &eproof5).unwrap();
+        let bits5 = vec![true, false, true, false, false];
+        let (cc5, end5) = cert_copies(&key_copies8[..5], &bits5);
+        let sig_sepolia: [u8; 96] = unhex(SEPOLIA_SIGNATURE).try_into().unwrap();
+        let h_sepolia = blst_hash(&signing_root());
+        let end5_fin = chain_end(&[end5[1], end5[2]]);
+        let (pubs5, cproof5) = cert5.cert.prove_on_table::<FpBls381>(&cc5, &end5_fin, &table5, &mut rng).unwrap();
+        cert5.cert.verify_on_table(&pubs5, &end5_fin, &tc5, &cproof5).unwrap();
+        // The six-row receiver refuses the five-row table's commitment before it reads either
+        // proof, so the certificate proof stands in for the pairing proof here.
+        let dummy_pub6 = BlsCertificatePublic {
+            bits: vec![true, false, true, false, false, true],
+            sig: sig_sepolia,
+            h: h_sepolia,
+        };
+        let dummy_pf = BlsCertificateProof { apk: [end5[1], end5[2]], cert: cproof5.clone(), pairing: cproof5 };
+        assert!(matches!(
+            cert6.verify(&tc5, &dummy_pub6, &dummy_pf),
+            Err(SidecarError::PublicInput("table commitment"))
+        ));
+
+        // 3. `decode_g2` canonical compressed checks.
+        let mut uncomp_g2 = sig_sepolia;
+        uncomp_g2[0] &= 0x7f;
+        assert!(witness::decode_g2(&uncomp_g2).is_none());
+        let mut inf_g2 = [0u8; 96];
+        inf_g2[0] = 0xc0;
+        assert!(witness::decode_g2(&inf_g2).is_none());
+        inf_g2[95] = 1;
+        assert!(witness::decode_g2(&inf_g2).is_none());
+        // `x.c1 = 0` and `x.c0 = 2^384 - 1`, which is not below `p`.
+        let mut noncanon_x0 = [0u8; 96];
+        noncanon_x0[0] = 0x80;
+        noncanon_x0[48..].fill(0xff);
+        assert!(witness::decode_g2(&noncanon_x0).is_none());
+
+        // 4. On-twist `E2(Fp2)` point NOT in prime-order subgroup `G2`:
+        // Take `x = (k, 1)` on `E2 : y^2 = x^3 + 4(1 + u)` for the smallest `k >= 1` whose RHS is a
+        // square in `Fp2` (its cofactor component is non-trivial, so `[r] S != O`).
+        let mut torsion_sig = None;
+        for k in 1u64..64 {
+            let mut cand = [0u8; 96];
+            cand[0] = 0x80;
+            cand[47] = 1; // x.c1 = 1
+            cand[95] = k as u8; // x.c0 = k
+            if witness::decode_g2(&cand).is_some() {
+                // Verify via blst that `cand` is on `E2` (`deserialize` ok) and NOT in `G2` (`sig_validate` err)!
+                if blst::min_pk::Signature::deserialize(&cand).is_ok()
+                    && blst::min_pk::Signature::sig_validate(&cand, true).is_err()
+                {
+                    torsion_sig = Some(cand);
+                    break;
+                }
+            }
+        }
+        let torsion_sig = torsion_sig.expect("found on-twist E2 point outside prime-order subgroup G2");
+        let torsion_pair = witness::pairing_copy(&torsion_sig, &h_sepolia, &[end5[1], end5[2]])
+            .expect("decode_g2 decodes affine E2 point so pairing_copy fills witness");
+        let mut torsion_in = vec![ONE];
+        torsion_in.extend_from_slice(&torsion_pair);
+        let pair_sc = pairing::<FpBls381>(profile, crate::Destination::Offchain).unwrap();
+        assert!(!failing_checks(&pair_qcir, &torsion_in).is_empty());
+        assert!(matches!(pair_sc.prove::<FpBls381>(&[torsion_pair], &mut rng), Err(SidecarError::Witness(_))));
+
+        // 5. Pairing residue witness constraints (`c * c' = 1` and `conj(F_63) * ι(W) = c^λ`).
+        let mut valid_pair_in = vec![ONE];
+        valid_pair_in.extend_from_slice(&pair_valid);
+        assert!(failing_checks(&pair_qcir, &valid_pair_in).is_empty());
+        // Perturb `c` (slot 7085), `c'` (slot 7097), and `W` (slot 7109), and zero `c = c' = 0`:
+        for (slot, label) in [(7085usize, "residue c"), (7097, "residue c'"), (7109, "residue W")] {
+            let mut bad = valid_pair_in.clone();
+            bad[slot] += ONE;
+            assert!(!failing_checks(&pair_qcir, &bad).is_empty(), "{label} perturbation must fail");
+        }
+        let mut zero_unit = valid_pair_in;
+        for s in 7085..7115 {
+            zero_unit[s] = ZERO;
+        }
+        assert!(!failing_checks(&pair_qcir, &zero_unit).is_empty(), "c = c' = W = 0 must fail c * c' = 1");
+    }
 }

@@ -217,6 +217,7 @@ impl<B: PrimeField> Sidecar<B> {
         mac_masks: &[u128],
         rng: &mut XofRng,
     ) -> Result<SidecarLinkedCommitted<'_, B, S>, SidecarError> {
+        self.check_scalar::<S>()?;
         let ls = self.linked.as_ref().ok_or(SidecarError::Layout)?;
         let (mut v_d, v_in) = self.input(copies, &[], rng)?;
         let (start, count) = (self.circuit.link_start, self.circuit.link_count);
@@ -277,6 +278,7 @@ impl<B: PrimeField> Sidecar<B> {
         macs: &[u128],
         proof: &SidecarLinkedProof<S>,
     ) -> Result<[u8; 40], SidecarError> {
+        self.check_scalar::<S>()?;
         let ls = self.linked.as_ref().ok_or(SidecarError::Layout)?;
         if pub_bits.len() != self.n * self.pins.len() {
             return Err(SidecarError::PublicInput("public bit count"));
@@ -338,6 +340,7 @@ impl<B: PrimeField> Sidecar<B> {
     }
 
     pub fn linked_proof_from_bytes<S: Scalar<Base = B>>(&self, bytes: &[u8]) -> Option<SidecarLinkedProof<S>> {
+        self.check_scalar::<S>().ok()?;
         let d = self.params.digest_bytes;
         let mut rest = bytes.get(d..)?;
         let root = bytes[..d].to_vec();

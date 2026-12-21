@@ -100,6 +100,26 @@ impl CircleP256Profile {
             Self::Standard128 => "standard-128",
         }
     }
+
+    /// Minimum challenge-field extension degree (`Scalar::BASE_SLOTS`) for which Lean's concrete
+    /// security schedules prove soundness (`Dsig.Crypto.CircleP256`, `EcfftSchedules`:
+    /// `extDeg := 1` under `Everyday80`, `extDeg := 2` under `Standard128`).
+    pub const fn min_ext_deg(self) -> usize {
+        match self {
+            Self::Everyday80 => 1,
+            Self::Standard128 => 2,
+        }
+    }
+
+    /// Refuse a scalar field `S` whose extension degree over `S::Base` is below what this
+    /// profile's checked schedules require.
+    pub const fn check_scalar<S: Scalar>(self) -> Result<(), BaseFoldError> {
+        if S::BASE_SLOTS < self.min_ext_deg() {
+            Err(BaseFoldError::Params)
+        } else {
+            Ok(())
+        }
+    }
 }
 
 /// Pinned BaseFold parameters mirrored verbatim in `lean/Dsig/Crypto/CircleP256.lean`
@@ -389,6 +409,13 @@ impl CircleBaseFoldParams {
             return Err(BaseFoldError::Params);
         }
         Ok(())
+    }
+
+    /// Validate both structural parameter bounds ([`Self::validate`]) and that `S`'s extension
+    /// degree satisfies [`CircleP256Profile::check_scalar`].
+    pub fn validate_for_scalar<S: Scalar>(&self) -> Result<(), BaseFoldError> {
+        self.profile.check_scalar::<S>()?;
+        self.validate()
     }
 }
 
@@ -1043,7 +1070,7 @@ impl<S: Scalar> CircleBaseFoldProof<S> {
     /// delimits itself (every count is the parameters' or written before its elements).
     pub fn read(input: &mut &[u8], expected: &CircleBaseFoldParams) -> Option<Self> {
         let bytes = *input;
-        expected.validate().ok()?;
+        expected.validate_for_scalar::<S>().ok()?;
         let header = if expected.multi_round() { 10 } else { 8 };
         if bytes.len() < header || &bytes[0..4] != WIRE_MAGIC {
             return None;
@@ -1181,7 +1208,7 @@ pub fn commit<S: Scalar>(
     coeffs: Vec<S::Base>,
     rng: &mut XofRng,
 ) -> Result<(CircleCommitment, CircleProverState<S>), BaseFoldError> {
-    params.validate()?;
+    params.validate_for_scalar::<S>()?;
     let deg = 1usize << params.log_deg;
     if coeffs.len() != deg {
         return Err(BaseFoldError::Shape);
@@ -1454,6 +1481,7 @@ fn open_with<S: Scalar>(
     shifted_round: Option<usize>,
 ) -> Result<CircleBaseFoldProof<S>, BaseFoldError> {
     let params = &state.params;
+    params.validate_for_scalar::<S>()?;
     let mut phase = crate::sidecar::Phases::new();
     let accel_now = crate::accel::active();
     // The first rounds run on the device over the coefficients it kept at the commitment.
@@ -1837,7 +1865,7 @@ pub fn verify<S: Scalar>(
     proof: &CircleBaseFoldProof<S>,
     t: &mut Transcript,
 ) -> Result<(), BaseFoldError> {
-    params.validate()?;
+    params.validate_for_scalar::<S>()?;
     let d = params.digest_bytes;
     let steps = params.round_steps();
     if commitment.root.len() != d
@@ -2142,6 +2170,41 @@ mod tests {
             run_roundtrip::<Fp256Ext2>(CircleBaseFoldParams::for_profile(CircleP256Profile::Standard128, 12));
         assert!(e80_bytes < 60_000, "Everyday80 BaseFold opening was {e80_bytes} B");
         assert!(s128_bytes < 105_000, "Standard128 BaseFold opening was {s128_bytes} B");
+    }
+
+    /// `Standard128` schedules require quadratic-extension scalars (`extDeg >= 2`); committing,
+    /// decoding or verifying a `Standard128` parameter set over base-field scalars (`extDeg = 1`)
+    /// is refused with [`BaseFoldError::Params`].
+    #[test]
+    fn standard128_basefold_refuses_base_field_scalars() {
+        let mut rng = XofRng::from_seed([0x77; 32]);
+        for params in [
+            CircleBaseFoldParams::for_profile(CircleP256Profile::Standard128, 12),
+            CircleBaseFoldParams::batch(CircleP256Profile::Standard128, 14, Destination::Offchain),
+            CircleBaseFoldParams::batch(CircleP256Profile::Standard128, 14, Destination::Chain),
+        ] {
+            assert_eq!(params.validate_for_scalar::<Fp256>(), Err(BaseFoldError::Params));
+            assert!(params.validate_for_scalar::<Fp256Ext2>().is_ok());
+            let coeffs = vec![Fp256::ZERO; 1 << params.log_deg];
+            assert!(matches!(commit::<Fp256>(&params, coeffs, &mut rng), Err(BaseFoldError::Params)));
+            let dummy = CircleBaseFoldProof::<Fp256> {
+                fold_sumcheck: Vec::new(),
+                mask_claim: Fp256::ZERO,
+                rounds: Vec::new(),
+                final_poly: Vec::new(),
+                pow_nonce: 0,
+                opened_fibers: Vec::new(),
+                opened_r: Vec::new(),
+                opened_salts: Vec::new(),
+                merkle_siblings: Vec::new(),
+            };
+            let wire = dummy.to_bytes(&params);
+            assert!(CircleBaseFoldProof::<Fp256>::from_bytes(&wire, &params).is_none());
+            let form = LinearForm::<Fp256>::new(params.log_deg);
+            let com = CircleCommitment { root: vec![0u8; params.digest_bytes] };
+            let mut tv = Transcript::new(b"test-cbf-extdeg");
+            assert_eq!(verify::<Fp256>(&params, &com, &form, Fp256::ZERO, &dummy, &mut tv), Err(BaseFoldError::Params));
+        }
     }
 
     /// The multi-round mode over the symmetric circle domain.

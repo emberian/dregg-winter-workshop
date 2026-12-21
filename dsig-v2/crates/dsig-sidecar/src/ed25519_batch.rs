@@ -1116,6 +1116,7 @@ impl Batch {
         fin: &[F],
         rng: &mut XofRng,
     ) -> Result<Committed<S>, SidecarError> {
+        sc.check_scalar::<S>()?;
         let (mut v_d, v_in) = sc.input(copies, fin, rng)?;
         let pub_bits = sc.public_bits(copies);
         let masks = QuadGkrMasks::<S>::sample_and_write_log_ins(sc.template.log_ins(), sc.gkr_mask_base, &mut v_d, rng)?;
@@ -1256,6 +1257,7 @@ impl Batch {
         v: S,
         points: impl FnOnce(S) -> Vec<(usize, S)>,
     ) -> Result<(), SidecarError> {
+        sc.check_scalar::<S>()?;
         if pub_bits.len() != sc.n * sc.pins.len() || proof.table.is_some() {
             return Err(SidecarError::PublicInput("public bit count"));
         }

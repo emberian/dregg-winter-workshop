@@ -144,6 +144,9 @@ impl<B: PrimeField> QCircuit<B> {
         let link_count = r.usize()?;
         let n_pub = r.usize()?;
         let pub_bits = (0..n_pub).map(|_| r.usize()).collect::<Result<Vec<_>, _>>()?;
+        if !r.bytes.is_empty() {
+            return Err(QcirError::Shape("trailing bytes"));
+        }
         if link_start + link_count > in_size || pub_bits.iter().any(|&s| s >= in_size) {
             return Err(QcirError::Shape("link or public slots out of range"));
         }
@@ -165,6 +168,69 @@ impl<B: PrimeField> QCircuit<B> {
     /// Input bits of one copy's block (Lean `lgStride 0` for a circuit satisfying `WF`).
     pub fn log_block(&self) -> usize {
         clog2(self.in_size)
+    }
+
+    /// Whether every public slot (`self.pub_bits`) lies in `1 .. self.in_size`, appears at most
+    /// once, and has an explicit input-layer boolean zero check `c * (V[s]^2 - V[s] * V[0]) = 0`
+    /// (`c != 0`, Lean `Gadget.bool s`). Both `SidecarInput::add_pins` (which packs 128 public
+    /// slots per chunk via `Bits.bitsVal_of_packField`) and the MAC links rely on this invariant.
+    pub fn pub_bits_are_constrained_bool(&self) -> bool {
+        let mut seen = vec![false; self.in_size];
+        for &s in &self.pub_bits {
+            if s == 0 || s >= self.in_size || seen[s] {
+                return false;
+            }
+            seen[s] = true;
+        }
+        if self.pub_bits.is_empty() {
+            return true;
+        }
+        let Some(input_layer) = self.layers.last() else {
+            return false;
+        };
+        let mut bool_checked = vec![false; self.in_size];
+        for chk in &input_layer.checks {
+            let mut slot: Option<usize> = None;
+            let mut c_00 = B::ZERO;
+            let mut c_0s = B::ZERO;
+            let mut c_ss = B::ZERO;
+            let mut ok = true;
+            for t in chk {
+                let (l, r) = (t.left as usize, t.right as usize);
+                match (l, r) {
+                    (0, 0) => c_00 += t.coeff,
+                    (0, s) | (s, 0) if s < self.in_size => {
+                        if slot.is_some_and(|prev| prev != s) {
+                            ok = false;
+                            break;
+                        }
+                        slot = Some(s);
+                        c_0s += t.coeff;
+                    }
+                    (s, u) if s == u && s > 0 && s < self.in_size => {
+                        if slot.is_some_and(|prev| prev != s) {
+                            ok = false;
+                            break;
+                        }
+                        slot = Some(s);
+                        c_ss += t.coeff;
+                    }
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok
+                && let Some(s) = slot
+                && c_00.is_zero()
+                && !c_ss.is_zero()
+                && (c_ss + c_0s).is_zero()
+            {
+                bool_checked[s] = true;
+            }
+        }
+        self.pub_bits.iter().all(|&s| bool_checked[s])
     }
 
     /// The template of one copy, reading its input block (slot 0 the one); stack it with
