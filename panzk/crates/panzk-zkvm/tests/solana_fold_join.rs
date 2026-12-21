@@ -38,7 +38,7 @@ use solana_vector::placed;
 
 #[test]
 fn join_closes_a_captured_bank_at_agaves_frozen_bank_hash() {
-    let mut blocked = Blocked::new(SLBC, FROM);
+    let blocked = Blocked::new(SLBC, FROM);
     assert_eq!(blocked.io, (0..3 * STATE).collect::<Vec<_>>());
 
     let (index, values, frozen) = placed(VEC);

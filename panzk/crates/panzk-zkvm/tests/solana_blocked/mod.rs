@@ -20,10 +20,29 @@
 //! nothing reads is an input of value 0, which satisfies every row as well as the value `.from`
 //! gives it. Every word the rows do not determine is then given, and the solver fills the rest
 //! from the blocked circuit's own rows, expanded into flat rows.
+//!
+//! The vectors of one program name the same words, so the words a solver takes as known and the
+//! solver compiled for them are made once ([`Plan`]) and every application after the first only
+//! runs it. `solve` takes `&self`: the applications of independent lines of a fold are solved on
+//! different threads. It does not evaluate the rows on its result: the registered program does
+//! (`Program::check`, which every caller runs on the witness, the provers inside
+//! `Cycle::advance` and `Cycle::join`).
 
 use dsig_slab::slab_circuit::LoadedSlabCircuit;
 use dsig_slab::word_ops::WordSystem;
 use panzk_zkvm::simd_jit::CompiledWordWitness;
+use std::sync::{Arc, Mutex};
+
+/// The solver for the vectors that name the written-out words `index`.
+struct Plan {
+    index: Vec<usize>,
+    /// The blocked words given as inputs: the free words no vector word is placed at, which are
+    /// 0, then the placed word of each entry of `index`.
+    known: Vec<usize>,
+    /// How many of `known` are the zero words.
+    zeros: usize,
+    solver: CompiledWordWitness,
+}
 
 pub struct Blocked {
     pub system: WordSystem,
@@ -34,7 +53,7 @@ pub struct Blocked {
     /// The blocked words that are 0 unless a vector's word is placed there: those taking no
     /// written-out word, and those no row and no public word reads.
     free: Vec<usize>,
-    compiled: Option<(Vec<usize>, CompiledWordWitness)>,
+    plan: Mutex<Option<Arc<Plan>>>,
 }
 
 impl Blocked {
@@ -66,12 +85,16 @@ impl Blocked {
             }
         }
         let free = (0..system.word_count).filter(|&k| src[k] == u32::MAX || !read[k]).collect();
-        Self { system, io, place, free, compiled: None }
+        Self { system, io, place, free, plan: Mutex::new(None) }
     }
 
-    /// Every word of the blocked circuit from the values of written-out words `index`, every row
-    /// checked.
-    pub fn solve(&mut self, index: &[usize], values: &[u64]) -> Vec<u64> {
+    /// The plan for vectors naming `index`: the one in hand if it is for these words, else a new
+    /// one, which replaces it.
+    fn plan(&self, index: &[usize]) -> Arc<Plan> {
+        let mut held = self.plan.lock().unwrap();
+        if let Some(plan) = held.as_ref().filter(|p| p.index == index) {
+            return plan.clone();
+        }
         let placed: Vec<usize> = index
             .iter()
             .map(|&i| {
@@ -84,20 +107,26 @@ impl Blocked {
         for &k in &placed {
             named[k] = true;
         }
-        let zeros: Vec<usize> = self.free.iter().copied().filter(|&k| !named[k]).collect();
-        let known: Vec<usize> = zeros.iter().copied().chain(placed).collect();
-        if self.compiled.as_ref().is_none_or(|(k, _)| *k != known) {
-            let solver = CompiledWordWitness::compile(&self.system, &known).unwrap();
-            self.compiled = Some((known.clone(), solver));
-        }
-        let (_, solver) = self.compiled.as_ref().unwrap();
-        let inputs: Vec<u64> = std::iter::repeat_n(0, zeros.len()).chain(values.iter().copied()).collect();
-        let mut witness = solver.eval_1_vec(&inputs);
+        let mut known: Vec<usize> = self.free.iter().copied().filter(|&k| !named[k]).collect();
+        let zeros = known.len();
+        known.extend(placed);
+        let solver = CompiledWordWitness::compile(&self.system, &known).unwrap();
+        let plan = Arc::new(Plan { index: index.to_vec(), known, zeros, solver });
+        *held = Some(plan.clone());
+        plan
+    }
+
+    /// Every word of the blocked circuit from the values of written-out words `index`.
+    pub fn solve(&self, index: &[usize], values: &[u64]) -> Vec<u64> {
+        assert_eq!(index.len(), values.len(), "one value per named word");
+        let plan = self.plan(index);
+        let mut inputs = vec![0; plan.zeros + values.len()];
+        inputs[plan.zeros..].copy_from_slice(values);
+        let mut witness = plan.solver.eval_1_vec(&inputs);
         witness.truncate(self.system.word_count);
-        for (&k, &v) in known.iter().zip(&inputs) {
+        for (&k, &v) in plan.known.iter().zip(&inputs) {
             assert_eq!(witness[k], v, "input word {k}");
         }
-        assert!(self.system.eval_check(&witness), "a row does not hold");
         witness
     }
 }
