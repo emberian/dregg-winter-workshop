@@ -167,17 +167,18 @@ theorem gather_vec (X : List F) (i j : Nat) (ok : Bool) (b n : UInt64) (bn nn : 
 
 /-- **`gatherRev` copies entries backwards.** -/
 theorem gatherRev_eq (s : List F) (i j : Nat) (ok : Bool) (b n : UInt64)
-    (hb : b.toNat < s.length) (hn : n.toNat ≤ b.toNat + 1) (hs : s.length + n.toNat < 2 ^ 64) :
+    (hb : ∀ k, k < n.toNat → b.toNat < s.length) (hn : n.toNat ≤ b.toNat + 1) (hs : s.length + n.toNat < 2 ^ 64) :
     gatherRev (H := Model env) (⟨s, i, j, ok⟩ : Tok env) b n =
       ⟨s ++ (List.range n.toNat).map (fun k => s.getD (b.toNat - k) 0), i, j, ok⟩ := by
   unfold gatherRev
   rw [loop_eq]
-  generalize hm : n.toNat = m at hn hs ⊢
+  generalize hm : n.toNat = m at hb hn hs ⊢
   clear hm
   induction m with
   | zero => simp
   | succ m ih =>
-    rw [List.range_succ, List.foldl_append, ih (by omega) (by omega)]
+    have hb' := hb m (Nat.lt_succ_self m)
+    rw [List.range_succ, List.foldl_append, ih (fun _ _ => hb') (by omega) (by omega)]
     simp only [List.foldl_cons, List.foldl_nil, Ops.push, Ops.get, List.map_append,
       List.map_cons, List.map_nil, List.append_assoc]
     have e : (b - UInt64.ofNat m).toNat = b.toNat - m := by

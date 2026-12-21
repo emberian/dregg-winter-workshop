@@ -358,7 +358,10 @@ decreasing_by exact pred_lt h
 | 7 .. 11 | the FFT-GKR spec: `d0`, `total_folds`, `final_vars`, `log_inv_rate`, `batch_vars` |
 | 12 | the number of prior claims |
 | 13 | the number of pinned words |
-| 14 .. | each region's `outer_vars` (word regions, then extension regions), then the pinned words |
+| 14 | 1 when the spec has a transcript part, else 0 |
+| 15 | 1 when the spec has a squeeze part, else 0 |
+| 16 | 1 when the spec has an FFT-GKR part, else 0 (then words 7 .. 11 are not used) |
+| 17 .. | each region's `outer_vars` (word regions, then extension regions), then the pinned words |
 
 The scratch list starts with the prior claims, claim `i` at `i (bit_vars + 1)`: its point
 (`bit_vars` entries), then its value. -/
@@ -368,12 +371,18 @@ The scratch list starts with the prior claims, claim `i` at `i (bit_vars + 1)`: 
 
 /-- `max_outer_vars`: the largest of the `k` regions' outer variables. -/
 @[inline] def maxOuterK (H : Type) {T : Type} [Ops H T] (k : UInt64) : UInt64 :=
-  loop k (fun a j => if a < wd H (14 + j) then wd H (14 + j) else a) 0 0
+  loop k (fun a j => if a < wd H (17 + j) then wd H (17 + j) else a) 0 0
 
-/-- The words' counts are below `2 ^ 16`: what makes the index arithmetic of `dynK` exact. -/
+/-- The words' counts are below `2 ^ 16`, what makes the index arithmetic of `dynK` exact, and the
+    three part words are 0 or 1. -/
 @[inline] def wordsOkK (H : Type) {T : Type} [Ops H T] : Bool :=
-  loop 14 (fun ok i => ok && wd H i < 65536) 0 true &&
-    loop (wd H 0 + wd H 1) (fun ok j => ok && wd H (14 + j) < 65536) 0 true
+  loop 17 (fun ok i => ok && wd H i < 65536) 0 true &&
+    loop (wd H 0 + wd H 1) (fun ok j => ok && wd H (17 + j) < 65536) 0 true && wd H 14 < 2 && wd H 15 < 2 &&
+    wd H 16 < 2
+
+/-- Word `i` of the FFT-GKR spec: zero when the spec has no such part, whose point and claims then
+    take no room. -/
+@[inline] def fftW (H : Type) {T : Type} [Ops H T] (i : UInt64) : UInt64 := if wd H 16 == 0 then 0 else wd H i
 
 /-- One region's part of the inner target, its finals at `fb + 3 j`: `(va + vb g + vc g^2)
     alpha_in^e`. -/
@@ -383,7 +392,7 @@ The scratch list starts with the prior claims, claim `i` at `i (bit_vars + 1)`: 
 
 /-- **The proof-dependent part of `UnifiedStepCo::verify_with`** (`UnifiedDyn.dyn`) on the
     scratch list holding the prior claims: the outer sum-check and its terminal check (skipped
-    without regions), the FFT-GKR verifier, the draws of `alpha_in`, the gammas and the rest of
+    without regions), the FFT-GKR verifier (skipped when the spec has no such part), the draws of `alpha_in`, the gammas and the rest of
     the linear query, the inner target `hidden`, the inner degree-two rounds from `hidden`, the
     table value received, then the coordinates `r_outer`, `r0`, `r_batch`, `r_coeffs`, `rho`
     and the query draws pushed (`UnifiedDyn.Out.coords`), the static values `c = corr` and
@@ -396,30 +405,32 @@ The scratch list starts with the prior claims, claim `i` at `i (bit_vars + 1)`: 
   let nE := wd H 1
   let bv := wd H 2
   let lr := wd H 4
-  let fv := wd H 9
-  let bb := wd H 11
+  let fv := fftW H 9
+  let bb := fftW H 11
   let np := wd H 12
   let k := nW + nE
   let m := maxOuterK H k
-  let t1 := if k == 0 then t else outerK (H := H) t k m 14
+  let t1 := if k == 0 then t else outerK (H := H) t k m 17
   let e1 := Ops.len (H := H) t1
   let fb := e1 - m - 3 * k
-  let d := fv + wd H 10
-  let t2 := fftK (H := H) t1 d bb (wd H 7) (wd H 8 + fv) (wd H 8) (fv / 2)
+  let d := fv + fftW H 10
+  let t2 := if wd H 16 == 0 then t1 else fftK (H := H) t1 d bb (wd H 7) (wd H 8 + fv) (wd H 8) (fv / 2)
   let a := Ops.len (H := H) t2
   let gw := a + 1
   let gb := gw + (if nW == 0 then 0 else 1)
   let tr := gb + (if nE == 0 then 0 else 1) + wd H 3 + 6
-  let nq := tr + lr + wd H 5 + wd H 6 + 5 - a
+  let nq := tr + lr + wd H 5 + wd H 6 + 2 + 2 * wd H 14 + wd H 15 - a
   let t3 := draws (H := H) t2 nq
   let aIn : H := Ops.get t3 a
-  let hid : H :=
+  let head : H :=
     sumK np (fun i => powK aIn i ⊠ Ops.get t3 (i * (bv + 1) + bv)) ⊞
       sumK nW (fun j => finalK t3 (Ops.get t3 gw) aIn fb j (np + j)) ⊞
       sumK nE (fun j => finalK t3 (Ops.get t3 gb) aIn (fb + 3 * nW) j (np + nW + j)) ⊞
       powK aIn (np + k) ⊠ Ops.get t3 (tr + lr + wd H 5 + wd H 6 + 1) ⊠
-        sumK (wd H 13) (fun i => eqAtK t3 tr lr i ⊠ Ops.gf (wd H (14 + k + i))) ⊞
-      Ops.get t3 (e1 + d + bb) ⊠ powK aIn (np + k + 1) ⊞ Ops.get t3 (a - 1) ⊠ powK aIn (np + k + 2)
+        sumK (wd H 13) (fun i => eqAtK t3 tr lr i ⊠ Ops.gf (wd H (17 + k + i)))
+  let hid : H :=
+    if wd H 16 == 0 then head
+    else head ⊞ Ops.get t3 (e1 + d + bb) ⊠ powK aIn (np + k + 1) ⊞ Ops.get t3 (a - 1) ⊠ powK aIn (np + k + 2)
   let q0 := Ops.len (H := H) t3
   let t4 := quadRounds t3 hid bv
   let fH : H := top t4

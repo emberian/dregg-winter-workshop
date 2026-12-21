@@ -5,9 +5,10 @@ import Dsig.Tactics.StdAxioms
 # `Dsig.Verifier.UnifiedDyn`: the proof-dependent part of `UnifiedStepCo`'s verifier
 
 `UnifiedStepCo::verify_with` (`dsig-sheetpan/src/unified.rs`) in the transparent mode, for a
-spec with word and extension regions, a Radix-4 FFT-GKR argument and no BinExtShout or RingFrob
-part (every child of a cycle registration: `Maps::check`, `Query::evaluate_at`), split as the
-compiled verifier `V` is split per coprocessor:
+spec with word and extension regions and no BinExtShout or RingFrob part, with or without a
+Radix-4 FFT-GKR argument (`spec.fft_gkr`), the transcript's word-duplex identity
+(`spec.transcript`) and the squeeze's (`spec.squeeze`) (a child of a cycle registration has all
+three: `Maps::check`, `Query::evaluate_at`), split as the compiled verifier `V` is split per coprocessor:
 
 * **Static**: the two values `linear_query` computes from the key and the drawn points alone,
   the public target (`correction`) and the table weight at `rho` (`weight`). They are
@@ -34,8 +35,8 @@ the Rust function's checks in its order. The transcript enters as what the verif
 `ch k` is the `k`-th challenge in draw order (`schedule`): `tau` (`w_max`), `alpha`, the outer
 rounds (`w_max`), the FFT-GKR argument's draws, `alpha_in`, `gamma_w` (when there are word
 regions), `gamma_be` (when there are extension regions), the extension tails, `tau_b`,
-`tau_r`, `tau_l`, `tau_p`, `beta_t`, `beta_f`, the transcript's `zeta` and `eta`, the squeeze's
-`zeta` (`Shape.rest`; of these only `tau_r` and `beta_f` are read here, by the pins' term), then
+`tau_r`, `tau_l`, `tau_p`, `beta_t`, `beta_f`, the transcript's `zeta` and `eta` (when the spec has
+that part), the squeeze's `zeta` (when it has that part) (`Shape.rest`; of these only `tau_r` and `beta_f` are read here, by the pins' term), then
 the inner rounds (`bitVars`). That
 the prover's messages were absorbed before each draw, and the header (`bind_header`) before the
 first, is the transcript's statement, not this file's.
@@ -59,8 +60,8 @@ structure Shape where
   words : List Nat
   /-- `RowBinExtRegion::outer_vars` of each extension region, in order. -/
   exts : List Nat
-  /-- The FFT-GKR argument. -/
-  fft : Radix4FftGkr.Spec
+  /-- The FFT-GKR argument (`spec.fft_gkr`), when the spec has one. -/
+  fft : Option Radix4FftGkr.Spec
   /-- `Layout::bit_vars`: the inner rounds. -/
   bitVars : Nat
   /-- The extension regions' tail draws (`SLOT_BIT_VARS` and the widest slot and lane
@@ -70,12 +71,18 @@ structure Shape where
   linkR : Nat
   linkL : Nat
   linkP : Nat
+  /-- `spec.transcript.is_some()`: the linear query draws that part's `zeta` and `eta`. -/
+  transcript : Bool
+  /-- `spec.squeeze.is_some()`: the linear query draws that part's `zeta`. -/
+  squeeze : Bool
   deriving Repr, DecidableEq
 
 /-- The linear query's draws after `alpha_in` and the gammas: the tails, `tau_b` (6), `tau_r`,
-    `tau_l`, `tau_p`, `beta_t`, `beta_f`, the transcript's `zeta` and `eta`, the squeeze's
-    `zeta`. Only `tau_r` and `beta_f` are read here (the dynamic pins' term). -/
-def Shape.rest (sh : Shape) : Nat := sh.tails + 6 + sh.linkR + sh.linkL + sh.linkP + 5
+    `tau_l`, `tau_p`, `beta_t`, `beta_f`, the transcript's `zeta` and `eta` when the spec has
+    that part, the squeeze's `zeta` when it has that one. Only `tau_r` and `beta_f` are read here (the dynamic pins' term). -/
+def Shape.rest (sh : Shape) : Nat :=
+  sh.tails + 6 + sh.linkR + sh.linkL + sh.linkP + 2 + (if sh.transcript then 2 else 0) +
+    (if sh.squeeze then 1 else 0)
 
 /-- `max_outer_vars`. -/
 def Shape.maxOuter (sh : Shape) : Nat := (sh.words ++ sh.exts).foldr max 0
@@ -87,6 +94,18 @@ def Shape.regions (sh : Shape) : Nat := sh.words.length + sh.exts.length
     two betas. -/
 def fftDraws (s : Radix4FftGkr.Spec) : Nat :=
   s.d + s.batchVars + ((List.range s.layers).map fun l => s.q l + 2).sum
+
+/-- The draws of the spec's FFT-GKR argument: none without one. -/
+def Shape.fftDraws (sh : Shape) : Nat :=
+  match sh.fft with
+  | none => 0
+  | some s => UnifiedDyn.fftDraws s
+
+/-- The coordinates of its obligation: `r0`, `r_batch` and `r_coeffs`. -/
+def Shape.fftCoords (sh : Shape) : Nat :=
+  match sh.fft with
+  | none => 0
+  | some s => s.d + s.batchVars + s.finalVars
 
 /-- The draw positions, in transcript order. -/
 structure Schedule where
@@ -110,7 +129,7 @@ structure Schedule where
 def schedule (sh : Shape) : Schedule :=
   let m := sh.maxOuter
   let fft := if sh.regions = 0 then 0 else 2 * m + 1
-  let a := fft + fftDraws sh.fft
+  let a := fft + sh.fftDraws
   let gw := a + 1
   let gb := gw + (if sh.words.isEmpty then 0 else 1)
   let rest := gb + (if sh.exts.isEmpty then 0 else 1)
@@ -125,7 +144,7 @@ structure Proof (F : Type) where
   /-- `[va, vb, vc]` per word region and per extension region. -/
   wordFinals : List (F × F × F)
   extFinals : List (F × F × F)
-  fft : Radix4FftGkr.Proof F
+  fft : Option (Radix4FftGkr.Proof F)
   /-- The inner rounds, `[c0, c2]` each. -/
   inner : List (F × F)
   tableVal : F
@@ -136,19 +155,24 @@ structure Out (F : Type) where
   tau : List F
   alpha : F
   rOuter : List F
-  /-- The FFT-GKR obligation: its points and its two claims. -/
-  fft : Radix4FftGkr.Obligation F
+  /-- The FFT-GKR obligation, when the spec has that argument: its points and its two claims. -/
+  fft : Option (Radix4FftGkr.Obligation F)
   /-- `alpha_in`, the gammas and the `rest` draws, in draw order. -/
   query : List F
   /-- The inner point and the table's value there: the claim the opening verifies. -/
   rho : List F
   tableVal : F
 
+/-- The points of an FFT-GKR obligation, none without one. -/
+def fftPoints {F : Type} : Option (Radix4FftGkr.Obligation F) → List F
+  | none => []
+  | some ob => ob.r0 ++ ob.rBatch ++ ob.rCoeffs
+
 /-- The coordinates the static values are read at, in `Query::new`'s order (the `coords` of
     `PanZk.Zkvm.KeyWeight.Key.point`): `r_outer`, the FFT obligation's `r0`, `r_batch` and
-    `r_coeffs`, `rho`, then `alpha_in`, the gammas and the `rest` draws. -/
+    `r_coeffs` when there is one, `rho`, then `alpha_in`, the gammas and the `rest` draws. -/
 def Out.coords {F : Type} (o : Out F) : List F :=
-  o.rOuter ++ o.fft.r0 ++ o.fft.rBatch ++ o.fft.rCoeffs ++ o.rho ++ o.query
+  o.rOuter ++ fftPoints o.fft ++ o.rho ++ o.query
 
 section model
 
@@ -178,14 +202,13 @@ def outerExpected (vars : List Nat) (finals : List (F × F × F)) (tau r : List 
 def finalTerm (gamma aIn : F) (j : Nat) (v : F × F × F) : F :=
   (v.1 + v.2.1 * gamma + v.2.2 * (gamma * gamma)) * pow aIn j
 
-/-- The statement-dependent and proof-dependent part of the inner target: prior `i` at
+/-- The inner target's part before the FFT obligation's: prior `i` at
     `alpha_in^i`, word region `m` at `alpha_in^(p + m)` with `gamma_w`, extension region `m`
     at `alpha_in^(p + k_w + m)` with `gamma_be`, the dynamic pins' term
     `alpha_in^(p + k) beta_f Σ_i eq(tau_r, i) pins_i` (`dyn_sum`; the static correction is
-    read with no pins), and the FFT obligation's two claims at `alpha_in^(p + k + 1)` and
-    `alpha_in^(p + k + 2)`, for `p` priors and `k` regions. -/
-def hidden (emb : GF2_64 → F) (sh : Shape) (priors : List (List F × F)) (pins : List GF2_64) (pf : Proof F)
-    (ob : Radix4FftGkr.Obligation F) (ch : Nat → F) : F :=
+    read with no pins), for `p` priors and `k` regions. -/
+def hiddenHead (emb : GF2_64 → F) (sh : Shape) (priors : List (List F × F)) (pins : List GF2_64) (pf : Proof F)
+    (ch : Nat → F) : F :=
   let sc := schedule sh
   let aIn := ch sc.alphaIn
   let p := priors.length
@@ -194,8 +217,20 @@ def hidden (emb : GF2_64 → F) (sh : Shape) (priors : List (List F × F)) (pins
   sumIdx (fun i (z : List F × F) => pow aIn i * z.2) 0 priors +
     sumIdx (fun m v => finalTerm (ch sc.gammaW) aIn (p + m) v) 0 pf.wordFinals +
     sumIdx (fun m v => finalTerm (ch sc.gammaBe) aIn (p + sh.words.length + m) v) 0 pf.extFinals +
-    pow aIn (p + k) * ch sc.betaF * sumIdx (fun i v => Sumcheck.eqAt tauR i * emb v) 0 pins +
-    ob.cwVal * pow aIn (p + k + 1) + ob.coeffsVal * pow aIn (p + k + 2)
+    pow aIn (p + k) * ch sc.betaF * sumIdx (fun i v => Sumcheck.eqAt tauR i * emb v) 0 pins
+
+/-- The statement-dependent and proof-dependent part of the inner target: `hiddenHead`, and with
+    an FFT obligation its two claims at `alpha_in^(p + k + 1)` and `alpha_in^(p + k + 2)`. Without
+    one no power of `alpha_in` is spent on it. -/
+def hidden (emb : GF2_64 → F) (sh : Shape) (priors : List (List F × F)) (pins : List GF2_64) (pf : Proof F)
+    (ob : Option (Radix4FftGkr.Obligation F)) (ch : Nat → F) : F :=
+  let aIn := ch (schedule sh).alphaIn
+  let p := priors.length
+  let k := sh.regions
+  let head := hiddenHead emb sh priors pins pf ch
+  match ob with
+  | none => head
+  | some ob => head + ob.cwVal * pow aIn (p + k + 1) + ob.coeffsVal * pow aIn (p + k + 2)
 
 /-- The proof-dependent half of the weight at `rho`: prior `i`'s `alpha_in^i eq(z_i, rho)`. -/
 def priorWeight (priors : List (List F × F)) (aIn : F) (rho : List F) : F :=
@@ -217,6 +252,15 @@ def outer (sh : Shape) (pf : Proof F) (ch : Nat → F) : Option (List F × F × 
       if outerExpected (sh.words ++ sh.exts) (pf.wordFinals ++ pf.extFinals) tau r alpha f = 0
       then some (tau, alpha, r) else none
 
+/-- The FFT-GKR phase of `verify_prefix_in`: the argument's verifier when the spec and the proof
+    both have one, nothing (no draw, no obligation) when neither does, refused when one does. -/
+def fftVerify (spec : Option Radix4FftGkr.Spec) (ch : Nat → F) (pf : Option (Radix4FftGkr.Proof F)) :
+    Option (Option (Radix4FftGkr.Obligation F)) :=
+  match spec, pf with
+  | some s, some p => (Radix4FftGkr.verify emb s ch p).map some
+  | none, none => some none
+  | _, _ => none
+
 /-- **The proof-dependent part of `UnifiedStepCo::verify_with`**, at the static values `c`
     (the public target) and `w` (the table weight at `rho`) and the prior claims `priors`. -/
 def dyn (sh : Shape) (priors : List (List F × F)) (pins : List GF2_64) (pf : Proof F) (ch : Nat → F)
@@ -226,7 +270,7 @@ def dyn (sh : Shape) (priors : List (List F × F)) (pins : List GF2_64) (pf : Pr
   match outer node inv sh pf ch with
   | none => none
   | some (tau, alpha, rOuter) =>
-    match Radix4FftGkr.verify emb sh.fft (fun k => ch (sc.fft + k)) pf.fft with
+    match fftVerify emb sh.fft (fun k => ch (sc.fft + k)) pf.fft with
     | none => none
     | some ob =>
       let aIn := ch sc.alphaIn
@@ -250,7 +294,7 @@ def dyn (sh : Shape) (priors : List (List F × F)) (pins : List GF2_64) (pf : Pr
 theorem dyn_eq {sh : Shape} {priors : List (List F × F)} {pins : List GF2_64} {pf : Proof F} {ch : Nat → F} {c w : F}
     {o : Out F} (h : dyn node inv emb sh priors pins pf ch c w = some o) :
     ∃ tau alpha rOuter ob fInner, outer node inv sh pf ch = some (tau, alpha, rOuter) ∧
-      Radix4FftGkr.verify emb sh.fft (fun k => ch ((schedule sh).fft + k)) pf.fft = some ob ∧
+      fftVerify emb sh.fft (fun k => ch ((schedule sh).fft + k)) pf.fft = some ob ∧
       Sumcheck.verifyQuad (hidden emb sh priors pins pf ob ch + c) pf.inner sh.bitVars ch (schedule sh).inner = some (o.rho, fInner) ∧
       fInner + pf.tableVal * (w + priorWeight priors (ch (schedule sh).alphaIn) o.rho) = 0 ∧
       o = { tau, alpha, rOuter, fft := ob,
@@ -265,7 +309,7 @@ theorem dyn_eq {sh : Shape} {priors : List (List F × F)} {pins : List GF2_64} {
     obtain ⟨tau, alpha, rOuter⟩ := v
     rw [ho] at h
     dsimp only at h
-    cases hf : Radix4FftGkr.verify emb sh.fft (fun k => ch ((schedule sh).fft + k)) pf.fft with
+    cases hf : fftVerify emb sh.fft (fun k => ch ((schedule sh).fft + k)) pf.fft with
     | none => rw [hf] at h; simp at h
     | some ob =>
       rw [hf] at h
@@ -303,9 +347,9 @@ theorem dyn_rho {sh : Shape} {priors : List (List F × F)} {pins : List GF2_64} 
     `Sumcheck.quadRounds`); the terminal check, the inner target and the final equation are the
     hand-written rows of `standard_claims.rs`. -/
 theorem dyn_of {sh : Shape} {priors : List (List F × F)} {pins : List GF2_64} {pf : Proof F} {ch : Nat → F} {c w : F}
-    {tau : List F} {alpha : F} {rOuter : List F} {ob : Radix4FftGkr.Obligation F} {rho : List F} {fInner : F}
+    {tau : List F} {alpha : F} {rOuter : List F} {ob : Option (Radix4FftGkr.Obligation F)} {rho : List F} {fInner : F}
     (ho : outer node inv sh pf ch = some (tau, alpha, rOuter))
-    (hf : Radix4FftGkr.verify emb sh.fft (fun k => ch ((schedule sh).fft + k)) pf.fft = some ob)
+    (hf : fftVerify emb sh.fft (fun k => ch ((schedule sh).fft + k)) pf.fft = some ob)
     (hq : Sumcheck.verifyQuad (hidden emb sh priors pins pf ob ch + c) pf.inner sh.bitVars ch (schedule sh).inner = some (rho, fInner))
     (hfin : fInner + pf.tableVal * (w + priorWeight priors (ch (schedule sh).alphaIn) rho) = 0) :
     dyn node inv emb sh priors pins pf ch c w = some

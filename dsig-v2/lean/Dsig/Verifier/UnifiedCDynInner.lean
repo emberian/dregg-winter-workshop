@@ -18,6 +18,18 @@ set_option autoImplicit false
 
 variable {F : Type} [CommRing F] [DecidableEq F] (env : Env F)
 
+theorem u_add5 (a b c d e : UInt64) (h : a.toNat + b.toNat + c.toNat + d.toNat + e.toNat < 2 ^ 64) :
+    (a + b + c + d + e).toNat = a.toNat + b.toNat + c.toNat + d.toNat + e.toNat := by
+  have h1 := u_add (a := a) (b := b) (by omega)
+  have h2 := u_add (a := a + b) (b := c) (by rw [h1]; omega)
+  have h3 := u_add (a := a + b + c) (b := d) (by rw [h2, h1]; omega)
+  rw [u_add (by rw [h3, h2, h1]; exact h), h3, h2, h1]
+
+theorem u_add6 (a b c d e f : UInt64) (h : a.toNat + b.toNat + c.toNat + d.toNat + e.toNat + f.toNat < 2 ^ 64) :
+    (a + b + c + d + e + f).toNat = a.toNat + b.toNat + c.toNat + d.toNat + e.toNat + f.toNat := by
+  have h1 := u_add5 a b c d e (by omega)
+  rw [u_add (by rw [h1]; exact h), h1]
+
 /-- `dynK` after the inner target. -/
 def finishK (t3 : Tok env) (hid : F) (np bv m d bb fv e1 a nq : UInt64) : Tok env :=
   let aIn : Model env := Ops.get (H := Model env) t3 a
@@ -49,7 +61,7 @@ theorem finishK_eq (S : List F) (i j : Nat) (ok : Bool) (hid : F) (np bv m d bb 
     (hpr : ∀ q, q < np.toNat → q * (bv.toNat + 1) + bv.toNat ≤ S.length ∧
       vec S (q * (bv.toNat + 1)) bv.toNat = (priors.getD q ([], 0)).1)
     (hme : m.toNat ≤ e1.toNat) (he1 : e1.toNat + d.toNat + bb.toNat ≤ S.length)
-    (ha : a.toNat + nq.toNat = S.length) (hfa : fv.toNat + 2 ≤ a.toNat)
+    (ha : a.toNat + nq.toNat = S.length) (hfa : ∀ k, k < fv.toNat → fv.toNat + 2 ≤ a.toNat)
     (hrO : vec S (e1.toNat - m.toNat) m.toNat = rO) (hrB : vec S e1.toNat (d.toNat + bb.toNat) = rB)
     (hrC : (List.range fv.toNat).map (fun k => S.getD (a.toNat - 2 - k) 0) = rC) (hQ : vec S a.toNat nq.toNat = Q) :
     ∃ X, finishK env (⟨S, i, j, ok⟩ : Tok env) hid np bv m d bb fv e1 a nq =
@@ -113,14 +125,24 @@ theorem finishK_eq (S : List F) (i j : Nat) (ok : Bool) (hid : F) (np bv m d bb 
       vec_pre _ _ _ _ h1, List.append_assoc]
   have e1m : (e1 - m).toNat = e1.toNat - m.toNat := UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.2 hme)
   have hdb : (d + bb).toNat = d.toNat + bb.toNat := u_add (by omega)
-  have ha2 : (a - 2).toNat = a.toNat - 2 := UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.2 (by simp only [UInt64.reduceToNat]; omega))
+  have ha2 : ∀ k, k < fv.toNat → (a - 2).toNat = a.toNat - 2 := fun k h => by
+    have := hfa k h
+    exact UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.2 (by simp only [UInt64.reduceToNat]; omega))
   rw [ga X (e1 - m) m _ _ e1m rfl (by omega) (by omega), hrO,
     ga (X ++ rO) e1 (d + bb) _ _ rfl hdb (by omega) (by rw [List.length_append]; omega), hrB]
-  rw [gatherRev_eq env _ _ _ _ _ _ (by rw [ha2, List.length_append]; omega) (by rw [ha2]; omega)
+  rw [gatherRev_eq env _ _ _ _ _ _ (fun k h => by have := hfa k h; rw [ha2 k h, List.length_append]; omega)
+    (by
+      rcases Nat.eq_zero_or_pos fv.toNat with h | h
+      · rw [h]; exact Nat.zero_le _
+      · have := hfa 0 h
+        rw [ha2 0 h]; omega)
     (by simp only [List.length_append]; omega)]
   have hrC' : (List.range fv.toNat).map (fun k => (S ++ (X ++ rO ++ rB)).getD ((a - 2).toNat - k) 0) = rC := by
     rw [← hrC]
-    exact List.map_congr_left fun k _ => by rw [ha2, getD_pre (by omega)]
+    exact List.map_congr_left fun k hk => by
+      have h := List.mem_range.1 hk
+      have := hfa k h
+      rw [ha2 k h, getD_pre (by omega)]
   rw [hrC']
   have hq3 : (q0 + 3).toNat = S.length + 3 := by simp only [UInt64.toNat_add, UInt64.reduceToNat, hL]; omega
   rw [gather_eq env _ _ _ _ (q0 + 3) 4 bv (by
@@ -139,9 +161,9 @@ theorem finishK_eq (S : List F) (i j : Nat) (ok : Bool) (hid : F) (np bv m d bb 
     rw [← hC]; simp only [List.length_append]; omega
   rw [show S ++ (X ++ rO ++ rB ++ rC ++ rho ++ Q) = S ++ X ++ C by rw [← hC]; simp, hC]
   have hnc : (m + d + bb + fv + bv + nq).toNat = C.length := by
-    rw [hCl]; simp only [UInt64.toNat_add]; omega
+    rw [hCl]; exact u_add6 _ _ _ _ _ _ (by omega)
   have hrhoB : (cb + m + d + bb + fv).toNat = (S ++ X).length + (m.toNat + d.toNat + bb.toNat + fv.toNat) := by
-    simp only [UInt64.toNat_add, hCb]; omega
+    rw [u_add5 _ _ _ _ _ (by rw [hCb, lSX]; omega), hCb]; simp only [Nat.add_assoc]
   generalize cb + m + d + bb + fv = rhoB at hrhoB ⊢
   have hvC : vec (S ++ X ++ C) cb.toNat (m + d + bb + fv + bv + nq).toNat = C := by
     rw [hCb, hnc, vec_app _ _ _ (Nat.le_refl _), List.take_length]

@@ -13,6 +13,7 @@ import Dsig.Verifier.UnifiedCDynFft
   conjoins the terminal check `UnifiedDyn.outerExpected = 0` at the claim
   `Sumcheck.verifyRounds` returns. `outerPhase_eq`: with the case of no
   region, its verdict is `UnifiedDyn.outer`'s.
+* `fftPhase_eq`: the FFT-GKR phase, run or skipped, is `UnifiedDyn.fftVerify`.
 -/
 
 namespace Dsig.Verifier.UnifiedCDyn
@@ -175,19 +176,22 @@ def wn (w : UInt64 → UInt64) (n : Nat) : Nat := (w (UInt64.ofNat n)).toNat
 
 /-- The shape the statement's words hold (the table in `Dsig.Verifier.UnifiedC`). -/
 def decode (w : UInt64 → UInt64) : Shape where
-  words := (List.range (wn w 0)).map fun j => wn w (14 + j)
-  exts := (List.range (wn w 1)).map fun j => wn w (14 + (wn w 0 + j))
-  fft := { d0 := wn w 7, totalFolds := wn w 8, finalVars := wn w 9, logInvRate := wn w 10, batchVars := wn w 11 }
+  words := (List.range (wn w 0)).map fun j => wn w (17 + j)
+  exts := (List.range (wn w 1)).map fun j => wn w (17 + (wn w 0 + j))
+  fft := if wn w 16 = 0 then none else
+    some { d0 := wn w 7, totalFolds := wn w 8, finalVars := wn w 9, logInvRate := wn w 10, batchVars := wn w 11 }
   bitVars := wn w 2
   tails := wn w 3
   linkR := wn w 4
   linkL := wn w 5
   linkP := wn w 6
+  transcript := wn w 14 == 1
+  squeeze := wn w 15 == 1
 
 /-- The pinned words the statement holds after the regions' variables. -/
 def pinsOf (w : UInt64 → UInt64) : List Dsig.BinField.GF2_64 :=
   (List.range (wn w 13)).map fun i =>
-    ⟨(w (UInt64.ofNat (14 + (wn w 0 + wn w 1) + i))).toNat, (w (UInt64.ofNat (14 + (wn w 0 + wn w 1) + i))).toNat_lt⟩
+    ⟨(w (UInt64.ofNat (17 + (wn w 0 + wn w 1) + i))).toNat, (w (UInt64.ofNat (17 + (wn w 0 + wn w 1) + i))).toNat_lt⟩
 
 theorem foldl_and (P : Nat → Bool) : ∀ (n : Nat) (b : Bool),
     (List.range n).foldl (fun ok k => ok && P k) b = true ↔ b = true ∧ ∀ k, k < n → P k = true
@@ -203,16 +207,20 @@ theorem foldl_and (P : Nat → Bool) : ∀ (n : Nat) (b : Bool),
     · rintro ⟨h1, h2⟩
       exact ⟨⟨h1, fun k hk => h2 k (by omega)⟩, h2 n (by omega)⟩
 
-/-- **What `wordsOkK` checks**: the fourteen counts and every region's variables are below `2 ^ 16`. -/
+/-- **What `wordsOkK` checks**: the counts and every region's variables are below `2 ^ 16`, and
+    the three part words are 0 or 1. -/
 theorem wordsOk_lt (h : wordsOkK (Model env) = true) :
-    (∀ n, n < 14 → wn env.w n < 65536) ∧ ∀ j, j < wn env.w 0 + wn env.w 1 → wn env.w (14 + j) < 65536 := by
+    (∀ n, n < 17 → wn env.w n < 65536) ∧ (∀ j, j < wn env.w 0 + wn env.w 1 → wn env.w (17 + j) < 65536) ∧
+      wn env.w 14 < 2 ∧ wn env.w 15 < 2 ∧ wn env.w 16 < 2 := by
   unfold wordsOkK at h
-  rw [Bool.and_eq_true, loop_eq, loop_eq] at h
+  rw [Bool.and_eq_true, Bool.and_eq_true, Bool.and_eq_true, Bool.and_eq_true, loop_eq, loop_eq] at h
+  obtain ⟨⟨⟨h, h14⟩, h15⟩, h16⟩ := h
   have h1 := ((foldl_and (fun k => decide (wd (Model env) (UInt64.ofNat k) < 65536)) _ _).1 h.1).2
-  have h2 := ((foldl_and (fun k => decide (wd (Model env) (14 + UInt64.ofNat k) < 65536)) _ _).1 h.2).2
-  have h1' : ∀ n, n < 14 → wn env.w n < 65536 := fun n hn => by
+  have h2 := ((foldl_and (fun k => decide (wd (Model env) (17 + UInt64.ofNat k) < 65536)) _ _).1 h.2).2
+  have h1' : ∀ n, n < 17 → wn env.w n < 65536 := fun n hn => by
     have := UInt64.lt_iff_toNat_lt.1 (of_decide_eq_true (h1 n hn)); exact this
-  refine ⟨h1', fun j hj => ?_⟩
+  refine ⟨h1', fun j hj => ?_, UInt64.lt_iff_toNat_lt.1 (of_decide_eq_true h14),
+    UInt64.lt_iff_toNat_lt.1 (of_decide_eq_true h15), UInt64.lt_iff_toNat_lt.1 (of_decide_eq_true h16)⟩
   have e : (wd (Model env) 0 + wd (Model env) 1).toNat = wn env.w 0 + wn env.w 1 :=
     u_add (by have := h1' 0 (by decide); have := h1' 1 (by decide); show wn env.w 0 + wn env.w 1 < _; omega)
   have := UInt64.lt_iff_toNat_lt.1 (of_decide_eq_true (h2 j (by rw [e]; exact hj)))
@@ -231,7 +239,7 @@ theorem foldr_max_lt (B : Nat) (hB : 0 < B) : ∀ (l : List Nat), (∀ x ∈ l, 
 
 omit [CommRing F] [DecidableEq F] in
 theorem decode_vars : (decode env.w).words ++ (decode env.w).exts =
-    (List.range (wn env.w 0 + wn env.w 1)).map fun j => wn env.w (14 + j) := by
+    (List.range (wn env.w 0 + wn env.w 1)).map fun j => wn env.w (17 + j) := by
   simp only [decode, List.range_add, List.map_append, List.map_map, Function.comp_def]
 
 theorem maxOuterK_eq (k : UInt64) (hk : k.toNat = wn env.w 0 + wn env.w 1) :
@@ -244,13 +252,19 @@ theorem maxOuterK_eq (k : UInt64) (hk : k.toNat = wn env.w 0 + wn env.w 1) :
   | succ n ih =>
     rw [List.range_succ, List.foldl_append, List.map_append, List.foldl_cons, List.foldl_nil, List.map_cons, List.map_nil,
       foldr_max_snoc, ← ih]
-    have e : wn env.w (14 + n) = (wd (Model env) (14 + UInt64.ofNat n)).toNat := by rw [wn, UInt64.ofNat_add]; rfl
+    have e : wn env.w (17 + n) = (wd (Model env) (17 + UInt64.ofNat n)).toNat := by rw [wn, UInt64.ofNat_add]; rfl
     rw [e]
     split
     · rename_i h; have := UInt64.lt_iff_toNat_lt.1 h; omega
     · rename_i h; have := mt UInt64.lt_iff_toNat_lt.2 h; omega
 
 /-! ## The proof the stream holds -/
+
+/-- The values the FFT-GKR proof of a shape holds: none without that part. -/
+def fftSendsOf (sh : Shape) : Nat :=
+  match sh.fft with
+  | none => 0
+  | some s => fftSends s
 
 /-- The proof whose `UnifiedStepProof::to_fields` is the prover's stream: the outer rounds, the
     finals of the word and of the extension regions, the FFT-GKR proof, the inner rounds and the
@@ -261,18 +275,20 @@ def pfOf (sh : Shape) : Proof F :=
   { outer := cubicMsgs env 0 m
     wordFinals := trips env (3 * m) sh.words.length
     extFinals := trips env (3 * m + 3 * sh.words.length) sh.exts.length
-    fft := fftOf env sh.fft i
-    inner := quadMsgs env (i + fftSends sh.fft) sh.bitVars
-    tableVal := env.rs (i + fftSends sh.fft + 2 * sh.bitVars) }
+    fft := sh.fft.map fun s => fftOf env s i
+    inner := quadMsgs env (i + fftSendsOf sh) sh.bitVars
+    tableVal := env.rs (i + fftSendsOf sh + 2 * sh.bitVars) }
 
 /-- `hidden_shape().sends`: the values a proof of this shape holds. -/
-def sends (sh : Shape) : Nat := 3 * sh.maxOuter + 3 * sh.regions + fftSends sh.fft + 2 * sh.bitVars + 1
+def sends (sh : Shape) : Nat := 3 * sh.maxOuter + 3 * sh.regions + fftSendsOf sh + 2 * sh.bitVars + 1
 
 /-- `UnifiedStepProof::to_fields`. -/
 def toFields (pf : Proof F) : List F :=
   pf.outer.flatten ++ (pf.wordFinals ++ pf.extFinals).flatMap (fun v => [v.1, v.2.1, v.2.2]) ++
-    pf.fft.cwVal :: pf.fft.layers.flatMap (fun l => l.rounds.flatMap (fun r => [r.1, r.2.1, r.2.2.1, r.2.2.2]) ++
-      [l.finals.1, l.finals.2.1, l.finals.2.2.1, l.finals.2.2.2]) ++
+    (match pf.fft with
+      | none => []
+      | some f => f.cwVal :: f.layers.flatMap (fun l => l.rounds.flatMap (fun r => [r.1, r.2.1, r.2.2.1, r.2.2.2]) ++
+          [l.finals.1, l.finals.2.1, l.finals.2.2.1, l.finals.2.2.2])) ++
     pf.inner.flatMap (fun r => [r.1, r.2]) ++ [pf.tableVal]
 
 /-- The `n` values from position `i`. -/
@@ -317,9 +333,19 @@ theorem toFields_pfOf (sh : Shape) : toFields (pfOf env sh) = (List.range (sends
   have hi : ∀ i n, (quadMsgs env i n).flatMap (fun v => [v.1, v.2]) = rd env i (2 * n) := by
     intro i n; rw [← rd_chunks, quadMsgs, List.flatMap_map]; rfl
   rw [h]
-  simp only [toFields, pfOf, ho, ← trips_add, ht, hi, fftOf, layers_fields, sends, fftSends, List.range_eq_range',
-    UnifiedDyn.Shape.regions]
-  rw [rd_add, rd_add, rd_add, rd_add, rd_add]
+  have hf : ∀ i, (match (sh.fft.map fun s => fftOf env s i) with
+      | none => []
+      | some f => f.cwVal :: f.layers.flatMap (fun l => l.rounds.flatMap (fun r => [r.1, r.2.1, r.2.2.1, r.2.2.2]) ++
+          [l.finals.1, l.finals.2.1, l.finals.2.2.1, l.finals.2.2.2])) = rd env i (fftSendsOf sh) := by
+    intro i
+    unfold fftSendsOf
+    cases sh.fft with
+    | none => rfl
+    | some s =>
+      simp only [Option.map_some, fftOf, layers_fields, fftSends, List.range_eq_range']
+      rw [rd_add]; rfl
+  simp only [toFields, pfOf, ho, ← trips_add, ht, hi, hf, sends, UnifiedDyn.Shape.regions]
+  rw [rd_add, rd_add, rd_add, rd_add]
   simp only [Nat.zero_add, List.append_assoc, Nat.add_assoc]
   rfl
 
@@ -370,13 +396,13 @@ theorem flat_read (n : Nat) (priors : List (List F × F)) (hz : ∀ z ∈ priors
 theorem outerPhase_eq (hw : wordsOkK (Model env) = true) (p : List F) (hp : p.length < 2 ^ 40) (k m : UInt64)
     (hk : k.toNat = wn env.w 0 + wn env.w 1) (hm : m.toNat = (decode env.w).maxOuter) :
     ∃ x tau alpha rO ok, (if k == 0 then (⟨p, 0, 0, true⟩ : Tok env) else
-        outerK (H := Model env) (⟨p, 0, 0, true⟩ : Tok env) k m 14) =
+        outerK (H := Model env) (⟨p, 0, 0, true⟩ : Tok env) k m 17) =
         ⟨p ++ x ++ (List.range (3 * k.toNat)).map (fun j => env.rs (3 * m.toNat + j)) ++ rO,
           3 * m.toNat + 3 * k.toNat, (UnifiedDyn.schedule (decode env.w)).fft, ok⟩ ∧
       x.length ≤ 6 * m.toNat + 2 ∧ rO.length = m.toNat ∧ m.toNat < 65536 ∧
       UnifiedDyn.outer env.node env.inv (decode env.w) (pfOf env (decode env.w)) env.ch =
         if ok then some (tau, alpha, rO) else none := by
-  obtain ⟨hw1, hw2⟩ := wordsOk_lt env hw
+  obtain ⟨hw1, hw2, -, -, -⟩ := wordsOk_lt env hw
   have w0 := hw1 0 (by decide)
   have w1 := hw1 1 (by decide)
   have l0 : (decode env.w).words.length = wn env.w 0 := by simp [decode]
@@ -401,7 +427,7 @@ theorem outerPhase_eq (hw : wordsOkK (Model env) = true) (p : List F) (hp : p.le
     · simp [hm0]
     · simp [pfOf, ← hm, hm0, cubicMsgs]
   · have hk0 : k.toNat ≠ 0 := fun h' => h (UInt64.toNat_inj.1 h')
-    obtain ⟨x, f, h1, h2, h3⟩ := outerK_eq env p true k m 14 ((decode env.w).words ++ (decode env.w).exts)
+    obtain ⟨x, f, h1, h2, h3⟩ := outerK_eq env p true k m 17 ((decode env.w).words ++ (decode env.w).exts)
       (by rw [List.length_append, l0, l1, hk])
       (fun j hj => by rw [decode_vars, getD_map_range _ _ (by omega), wn, UInt64.ofNat_add]; rfl)
       (by omega) (by omega) hp
@@ -421,7 +447,122 @@ theorem outerPhase_eq (hw : wordsOkK (Model env) = true) (p : List F) (hp : p.le
       rw [hpo, hf, h3, ← ho]
       simp only [Bool.true_and, decide_eq_true_eq]
 
+/-! ## The FFT-GKR phase -/
+
+/-- **The FFT-GKR phase is `UnifiedDyn.fftVerify`**, run or skipped. From any token it appends a list
+    `W` in which the points of the obligation `ob` (none when the spec has no such part) and its two
+    claims are where `dynK` reads them, reads and draws what the shape says, and its verdict is
+    `fftVerify`'s on the proof the stream holds. -/
+theorem fftPhase_eq (hw : wordsOkK (Model env) = true) (S : List F) (hS : S.length < 2 ^ 40) (i j : Nat) (ok : Bool)
+    (d bb fv : UInt64) (hfv : fv = fftW (Model env) 9) (hbb : bb = fftW (Model env) 11)
+    (hd : d = fv + fftW (Model env) 10) :
+    ∃ W ob ok2, (if wd (Model env) 16 == 0 then (⟨S, i, j, ok⟩ : Tok env) else
+        fftK (H := Model env) (⟨S, i, j, ok⟩ : Tok env) d bb (wd (Model env) 7) (wd (Model env) 8 + fv) (wd (Model env) 8)
+          (fv / 2)) = ⟨S ++ W, i + fftSendsOf (decode env.w), j + (decode env.w).fftDraws, ok2⟩ ∧
+      W.length < 2 ^ 40 ∧ d.toNat < 2 ^ 17 ∧ bb.toNat < 65536 ∧ fv.toNat < 65536 ∧
+      d.toNat + bb.toNat + fv.toNat = (decode env.w).fftCoords ∧ d.toNat + bb.toNat ≤ W.length ∧
+      (∀ k, k < fv.toNat → fv.toNat + 2 ≤ W.length) ∧
+      UnifiedDyn.fftPoints ob = vec (S ++ W) S.length (d.toNat + bb.toNat) ++
+        (List.range fv.toNat).map (fun k => (S ++ W).getD ((S ++ W).length - 2 - k) 0) ∧
+      ((wd (Model env) 16 == 0) = true → ob = none) ∧
+      ((wd (Model env) 16 == 0) = false → ∃ o, ob = some o ∧ d.toNat + bb.toNat + 1 ≤ W.length ∧
+        (S ++ W).getD (S.length + d.toNat + bb.toNat) 0 = o.cwVal ∧ (S ++ W).getD ((S ++ W).length - 1) 0 = o.coeffsVal) ∧
+      (if ok then UnifiedDyn.fftVerify env.emb (decode env.w).fft (fun k => env.ch (j + k))
+          ((decode env.w).fft.map fun s => fftOf env s i) else none) = if ok2 then some ob else none := by
+  obtain ⟨hw1, -, -, -, -⟩ := wordsOk_lt env hw
+  have w8 := hw1 8 (by decide)
+  have w9 := hw1 9 (by decide)
+  have w10 := hw1 10 (by decide)
+  have w11 := hw1 11 (by decide)
+  clear hw1 hw
+  by_cases h : wd (Model env) 16 = 0
+  · have hb : (wd (Model env) 16 == 0) = true := by simp [h]
+    have h0 : wn env.w 16 = 0 := congrArg UInt64.toNat h
+    have hf : ∀ n, fftW (Model env) n = 0 := fun n => by rw [fftW, hb]; rfl
+    rw [hf] at hfv hbb hd
+    subst hfv hbb
+    have hd0 : d.toNat = 0 := by rw [hd]; rfl
+    have hsh : (decode env.w).fft = none := by simp [decode, h0]
+    simp only [hb, hsh, fftSendsOf, UnifiedDyn.Shape.fftDraws, UnifiedDyn.Shape.fftCoords, ite_true]
+    refine ⟨[], none, ok, by simp, by simp, by omega, by decide, by decide, by simp [hd0], by simp [hd0], by simp,
+      by simp [hd0, vec, UnifiedDyn.fftPoints], fun _ => rfl, by simp, ?_⟩
+    simp [UnifiedDyn.fftVerify]
+  · have hb : (wd (Model env) 16 == 0) = false := by simp [h]
+    have h0 : wn env.w 16 ≠ 0 := fun h' => h (UInt64.toNat_inj.1 h')
+    have hf : ∀ n, fftW (Model env) n = wd (Model env) n := fun n => by rw [fftW, hb]; rfl
+    rw [hf] at hfv hbb hd
+    obtain ⟨s, hs⟩ : ∃ s : Radix4FftGkr.Spec,
+      (⟨wn env.w 7, wn env.w 8, wn env.w 9, wn env.w 10, wn env.w 11⟩ : Radix4FftGkr.Spec) = s := ⟨_, rfl⟩
+    have hsh : (decode env.w).fft = some s := by simp [decode, h0, hs]
+    have s1 : s.finalVars = wn env.w 9 := by rw [← hs]
+    have s2 : s.batchVars = wn env.w 11 := by rw [← hs]
+    have s3 : s.totalFolds = wn env.w 8 := by rw [← hs]
+    have s4 : s.d = wn env.w 9 + wn env.w 10 := by rw [← hs]; rfl
+    have s5 : s.layers = wn env.w 9 / 2 := by rw [← hs]; rfl
+    have s6 : s.d0 = wn env.w 7 := by rw [← hs]
+    have ef : fv.toNat = wn env.w 9 := by rw [hfv]; rfl
+    have eb : bb.toNat = wn env.w 11 := by rw [hbb]; rfl
+    have e10 : (wd (Model env) 10).toNat = wn env.w 10 := rfl
+    have e8 : (wd (Model env) 8).toNat = wn env.w 8 := rfl
+    have ed : d.toNat = s.d := by rw [hd, u_add (by omega), ef, e10, s4]
+    clear hs h h0 hf hfv hbb hd
+    have hlb : (s.layers + 1) * (8 * s.d + 9) ≤ 65536 * 1048577 := Nat.mul_le_mul (by omega) (by omega)
+    obtain ⟨y, h2, hyl⟩ := fftK_eq env s d bb (wd (Model env) 7) (wd (Model env) 8 + fv) (wd (Model env) 8) (fv / 2) ed
+      (by omega) (by rw [s6]; rfl) (by rw [u_add (by omega)]; omega) (by omega)
+      (by rw [UInt64.toNat_div, ef, s5]; rfl) (by omega) S i j ok (by omega)
+    have hver := fft_verify env s i j ok
+    obtain ⟨hpi, hpj⟩ := fftSt_pos env s i j ok
+    have hrl : (fftSt env s i j ok).r.length = s.d := lsteps_length env _ _ (by simp) _ (by omega)
+    have hcv : (fftOb env s i j ok).coeffsVal = (fftSt env s i j ok).v := rfl
+    have hcc : (fftOb env s i j ok).cwVal = env.rs i := rfl
+    have hr0 : (fftOb env s i j ok).r0.length = s.d := by simp [fftOb]
+    have hrB : (fftOb env s i j ok).rBatch.length = s.batchVars := by simp [fftOb]
+    have hrC : (List.range s.finalVars).map (fun k => (fftSt env s i j ok).r.getD (s.d - 1 - k) 0) =
+        (fftOb env s i j ok).rCoeffs := rfl
+    rw [← hcv, ← hcc, hpi, hpj] at h2
+    generalize fftOb env s i j ok = ob at h2 hver hcv hcc hr0 hrB hrC
+    generalize (fftSt env s i j ok).r = r at h2 hrl hrC
+    generalize (fftSt env s i j ok).ok = ok2 at h2 hver
+    clear hcv hcc hpi hpj
+    have hyl' : y.length ≤ 65536 * 1048577 := by rw [Nat.succ_mul] at hlb; omega
+    clear hyl hlb
+    obtain ⟨W, hW⟩ : ∃ W, ob.r0 ++ ob.rBatch ++ [ob.cwVal] ++ y ++ r ++ [ob.coeffsVal] = W := ⟨_, rfl⟩
+    have hWl : W.length = s.d + s.batchVars + 1 + y.length + s.d + 1 := by
+      rw [← hW]; simp only [List.length_append, List.length_singleton, hr0, hrB, hrl]
+    have hSW : S ++ ob.r0 ++ ob.rBatch ++ [ob.cwVal] ++ y ++ r ++ [ob.coeffsVal] = S ++ W := by rw [← hW]; simp
+    have hSWl : (S ++ W).length = S.length + W.length := List.length_append
+    rw [hSW] at h2
+    simp only [hb, hsh, fftSendsOf, UnifiedDyn.Shape.fftDraws, UnifiedDyn.Shape.fftCoords, Bool.false_eq_true, ite_false]
+    refine ⟨W, some ob, ok2, h2, by omega, by omega, by omega, by omega, by omega, by omega, fun _ _ => by omega, ?_,
+      by simp, fun _ => ⟨ob, rfl, by omega, ?_, ?_⟩, ?_⟩
+    · have v1 : vec (S ++ W) S.length (d.toNat + bb.toNat) = ob.r0 ++ ob.rBatch :=
+        seg_vec _ S (ob.r0 ++ ob.rBatch) ([ob.cwVal] ++ y ++ r ++ [ob.coeffsVal]) _ _ (by rw [← hW]; simp) rfl
+          (by rw [List.length_append]; omega)
+      rw [v1, UnifiedDyn.fftPoints, ← hrC, ef, ← s1]
+      congr 1
+      refine List.map_congr_left fun q hq => ?_
+      have hq' := List.mem_range.1 hq
+      rw [seg_get (S ++ W) (S ++ ob.r0 ++ ob.rBatch ++ [ob.cwVal] ++ y) r [ob.coeffsVal] _ (s.d - 1 - q)
+        (by rw [← hW]; simp)
+        (by rw [hSWl, hWl]; simp only [List.length_append, List.length_singleton, hr0, hrB]; omega) (by omega)]
+    · rw [seg_get (S ++ W) (S ++ ob.r0 ++ ob.rBatch) [ob.cwVal] (y ++ r ++ [ob.coeffsVal]) _ 0
+        (by rw [← hW]; simp) (by simp only [List.length_append]; omega) (by simp)]
+      rfl
+    · rw [seg_get (S ++ W) (S ++ ob.r0 ++ ob.rBatch ++ [ob.cwVal] ++ y ++ r) [ob.coeffsVal] [] _ 0
+        (by rw [← hW]; simp)
+        (by rw [hSWl, hWl]; simp only [List.length_append, List.length_singleton, hr0, hrB, hrl]; omega) (by simp)]
+      rfl
+    · simp only [UnifiedDyn.fftVerify, Option.map_some]
+      cases ok
+      · simp only [Bool.false_eq_true, ite_false] at hver ⊢
+        cases ok2
+        · rfl
+        · simp at hver
+      · simp only [ite_true] at hver ⊢
+        rw [hver]
+        cases ok2 <;> rfl
+
 #assert_std_axioms seg_get seg_vec sumK_idx outerK_eq wordsOk_lt maxOuterK_eq toFields_pfOf flat_length flat_read
-  outerPhase_eq
+  outerPhase_eq fftPhase_eq
 
 end Dsig.Verifier.UnifiedCDyn
