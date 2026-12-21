@@ -2,7 +2,7 @@
 //! (`B = 1`) and algebraically batched (`B = 2^{log_b}`, `1 <= B <= 8`) Lean `WPRG` + `ShoutRead`
 //! + `PublicIO` proofs over both:
 //! * [`SolanaSecurityTier::Everyday80`] (`Ext3 = GF(2^192)`, `32 B` Keccak-256 Merkle digests,
-//!   `195` queries, `16` PoW bits), and
+//!   rate `1/16`, `98` or `109` queries, `16` PoW bits), and
 //! * [`SolanaSecurityTier::Standard128`] (`Ext5 = GF(2^320)`, `48 B` double-Keccak-256 Merkle
 //!   digests, `307` queries, `20` PoW bits; `>= 128.48` QROM bits at `t = 2^64`).
 //!
@@ -3658,6 +3658,68 @@ mod hvzk_tests {
         sorted.sort();
         sorted.dedup();
         assert_eq!(sorted.len(), residuals.len());
+    }
+
+    /// The bytes of the outer rounds `run_outer_zerocheck` writes for the data words `words` with
+    /// all-zero blind rows, on the transcript of `proved` (its public header and stage-0 root).
+    fn outer_rounds_from_data_rows(vk: &VkView<'_>, proved: &ProvedSlab, words: &[u64]) -> Vec<u8> {
+        let tier = SolanaSecurityTier::Everyday80;
+        let wv = vk.wprg.word_vars_for_tier(tier.tag());
+        let rv = vk.row_vars();
+        let params = ProverE80::params(tier, wv).unwrap();
+        let p = &proved.proof_bytes;
+        let h = HostKeccak256;
+        let mut t = <ProverE80 as ProverTier>::T::init(&h, b"solana-keccak-slab");
+        t.absorb_bytes(&h, TAG_VK, &proved.vk_digest);
+        t.absorb_bytes(&h, TAG_PUB_IO, &proved.statements_root);
+        t.absorb_u64_val(&h, TAG_BATCH, 1);
+        t.absorb_bytes(&h, TAG_PARAMS, &params.descriptor());
+        t.absorb_bytes(&h, TAG_ROOT0, &p[12..12 + ProverE80::DIGEST_BYTES]);
+        let mut data_words = vec![0u64; 1 << wv];
+        data_words[..words.len()].copy_from_slice(words);
+        let mut out = Vec::new();
+        run_outer_zerocheck::<ProverE80>(
+            &mut t,
+            &mut out,
+            &host_rows(vk),
+            &data_words,
+            &vec![0u64; 1 << wv],
+            1,
+            wv,
+            rv,
+            rv,
+            rv.min(wv - 2),
+            1 << (wv - 2),
+        );
+        out
+    }
+
+    /// The outer zero-check's rounds are part of a proof's view, so they must not follow from the
+    /// data rows and the public transcript: the row `w0 & w1 = w2` reads two private words, and the
+    /// rounds recomputed from the proved witness with no blind rows must differ from the proof's
+    /// in every round.
+    #[test]
+    fn outer_rounds_do_not_follow_from_the_data_rows() {
+        let (vk_payload, _) = encode_vk_payload(&secret_word_circuit(), &[], &[]);
+        let vk = VkView::parse(&vk_payload).unwrap();
+        // Two witnesses of one statement (the public word `w2 = 0`).
+        let w = [0x5555_5555_5555_5555u64, 0xAAAA_AAAA_AAAA_AAAA, 0, 7];
+        let other = [0x0F0F_0F0F_0F0F_0F0Fu64, 0xF0F0_F0F0_F0F0_F0F0, 0, 7];
+        let proved = prove_solana_slab(&vk_payload, &w, &[(2, 0)], &[0x31; 32]);
+        host_verify(&vk_payload, &proved).expect("the proof verifies");
+        let p = &proved.proof_bytes;
+        let off = 12 + ProverE80::DIGEST_BYTES + u16::from_le_bytes([p[10], p[11]]) as usize;
+        let round = 3 * crate::field::EXT3_BYTES;
+        let rounds = 6 + vk.row_vars() + 1;
+        let sent = &p[off..off + rounds * round];
+        let from_rows = outer_rounds_from_data_rows(&vk, &proved, &w);
+        let from_other = outer_rounds_from_data_rows(&vk, &proved, &other);
+        let same = |x: &[u8]| (0..rounds).filter(|k| x[k * round..(k + 1) * round] == sent[k * round..(k + 1) * round]).count();
+        assert_eq!(
+            (same(&from_rows), same(&from_other)),
+            (0, 0),
+            "of {rounds} outer rounds, the proved witness's data rows alone give this many of the sent ones, and another witness of the same statement this many"
+        );
     }
 
     #[test]

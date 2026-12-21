@@ -1,30 +1,24 @@
 import Dsig.Verifier.UnifiedCSound
 import Dsig.Verifier.WiringCSound
 
-/-! # The compiled `dynK` is `UnifiedDyn.dyn` at the model
+/-! # The compiled `dynK`: its scratch moves and loops
 
-`Dsig.Verifier.UnifiedC.dynK` is the proof-dependent part of
-`UnifiedStepCo::verify_with` as scalar code. At the model instance of
-`Dsig.Verifier.UnifiedCSound` (the field's own operations, the prover's values
-a stream `rs`, the challenges a stream `ch`, the static values functions
-`corr` and `wt` of the coordinates they are read at), run from the scratch
-list holding the prior claims, it accepts exactly when
-`Dsig.Verifier.UnifiedDyn.dyn` accepts the proof the stream holds (`pfOf`, in
-`UnifiedStepProof::to_fields`'s order) for the shape the statement's words
-hold (`decode`), at the static values read at the coordinates it pushed; and
-then those coordinates are `dyn`'s `Out.coords` and its last entry is the
-table value (`dynK_eq`).
-
-The phases:
+The first of the modules proving `Dsig.Verifier.UnifiedC.dynK`, the
+proof-dependent part of `UnifiedStepCo::verify_with` as scalar code, equal at
+the model instance of `Dsig.Verifier.UnifiedCSound` to
+`Dsig.Verifier.UnifiedDyn.dyn`. Here:
 
 * `draws_eq`, `recvs_eq`, `gather_eq`, `gatherRev_eq`: the scratch moves.
 * `powK_eq`, `sumK_eq`, `prodK_eq`, `eqAtK_eq`, `suffixK_eq`: the loops of
   field values.
-* `outerK_eq`: the outer sum-check and its terminal check.
-* `fftLayer_eq`, `fftK_eq`: the FFT-GKR verifier against
-  `Radix4FftGkr.verify`.
 * `quadRounds_add`: the inner rounds' claim is affine in the starting
   claim, so `dynK` adds the public target after the rounds.
+
+Then `Dsig.Verifier.UnifiedCDynFft` has the FFT-GKR verifier,
+`Dsig.Verifier.UnifiedCDynOuter` the statement's words, the proof the stream
+holds and the outer sum-check, `Dsig.Verifier.UnifiedCDynInner` the inner
+rounds and the final check, and `Dsig.Verifier.UnifiedCDynK` the inner target
+and the theorem about `dynK` (`dynK_eq`).
 -/
 
 namespace Dsig.Verifier.UnifiedCDyn
@@ -163,6 +157,13 @@ theorem gather_eq (s : List F) (i j : Nat) (ok : Bool) (b st n : UInt64)
   unfold gather
   rw [loop_eq]
   exact gather_fold env s i j ok b st n.toNat hb hs
+
+/-- `gather` of consecutive entries pushes them. -/
+theorem gather_vec (X : List F) (i j : Nat) (ok : Bool) (b n : UInt64) (bn nn : Nat) (hb : b.toNat = bn)
+    (hn : n.toNat = nn) (h1 : bn + nn ≤ X.length) (h2 : X.length + nn < 2 ^ 64) :
+    gather (H := Model env) (⟨X, i, j, ok⟩ : Tok env) b 1 n = ⟨X ++ vec X bn nn, i, j, ok⟩ := by
+  rw [gather_eq env _ _ _ _ _ _ _ (by intro k hk; simp only [UInt64.reduceToNat]; omega) (by omega)]
+  simp only [UInt64.reduceToNat, hb, hn, map_vec]
 
 /-- **`gatherRev` copies entries backwards.** -/
 theorem gatherRev_eq (s : List F) (i j : Nat) (ok : Bool) (b n : UInt64)
@@ -382,193 +383,7 @@ theorem quadTail_getD : ∀ (m i j : Nat) (c : F) (k : Nat), k < m →
     rw [show 4 + (4 * k + 2) - 4 = 4 * k + 2 by omega, quadTail_getD m _ _ _ k (by omega)]
     congr 1; omega
 
-/-! ## The FFT-GKR verifier -/
-
-/-- The state of the FFT-GKR verifier between layers: the point, the claim, the stream
-    positions and the verdict. -/
-structure LSt (F : Type) where
-  r : List F
-  v : F
-  i : Nat
-  j : Nat
-  ok : Bool
-
-/-- Four values received from position `i`. -/
-def fin4 (i : Nat) : F × F × F × F := (env.rs i, env.rs (i + 1), env.rs (i + 2), env.rs (i + 3))
-
-/-- Layer `l` of `Radix4FftGkr.verifyLayers` with the messages and challenges read from the
-    streams, the check conjoined to the verdict instead of stopping. -/
-def lstep (s : Radix4FftGkr.Spec) (st : LSt F) (l : Nat) : LSt F :=
-  let q := s.q l
-  let rho := (List.range q).map fun k => env.ch (st.j + k)
-  let fin := fin4 env (st.i + 4 * q)
-  let claim := Radix4FftGkr.chain st.v (quartMsgs env st.i q) rho
-  let rhs := Radix4FftGkr.layerRhs env.emb s.subs (s.totalFolds + 2 * l) (st.r.getD 0 0) (st.r.getD 1 0)
-    ((st.r.drop 2).take q) rho fin
-  let b0 := env.ch (st.j + q)
-  let b1 := env.ch (st.j + q + 1)
-  { r := rho ++ [b0, b1] ++ st.r.drop (2 + q), v := Radix4FftGkr.foldFinals b0 b1 fin,
-    i := st.i + 4 * q + 4, j := st.j + q + 2, ok := st.ok && decide (claim + rhs = 0) }
-
-theorem fftLayer_eq (s : Radix4FftGkr.Spec) (d d0 nsub tf l : UInt64) (hd : d.toNat = s.d)
-    (hd0 : d0.toNat = s.d0) (hn : nsub.toNat = s.totalFolds + s.finalVars) (htf : tf.toNat = s.totalFolds)
-    (hl : 2 * l.toNat + 2 ≤ s.d) (hstep : s.totalFolds + s.d < 2 ^ 63) (p : List F) (st : LSt F)
-    (hr : st.r.length = s.d)
-    (hlen : (p ++ st.r ++ [st.v]).length + 8 * s.d + 8 < 2 ^ 64) :
-    ∃ p', fftLayer (H := Model env) d d0 nsub tf (⟨p ++ st.r ++ [st.v], st.i, st.j, st.ok⟩ : Tok env) l =
-      ⟨p' ++ (lstep env s st l.toNat).r ++ [(lstep env s st l.toNat).v], (lstep env s st l.toNat).i,
-        (lstep env s st l.toNat).j, (lstep env s st l.toNat).ok⟩ ∧
-      p'.length = (p ++ st.r ++ [st.v]).length + 7 * s.q l.toNat + 7 := by
-  obtain ⟨r, v, i, j, ok⟩ := st
-  simp only at hr hlen ⊢
-  have hS : (p ++ r ++ [v]).length = p.length + s.d + 1 := by simp [hr]; omega
-  rw [hS] at hlen ⊢
-  obtain ⟨q, hq'⟩ : ∃ q, s.q l.toNat = q := ⟨_, rfl⟩
-  have hqd : q + 2 ≤ s.d := by rw [← hq']; simp only [Radix4FftGkr.Spec.q]; omega
-  have hql : q = s.d - 2 * l.toNat - 2 := by rw [← hq']; rfl
-  unfold fftLayer
-  dsimp only
-  have hLn : (Ops.len (H := Model env) (⟨p ++ r ++ [v], i, j, ok⟩ : Tok env)).toNat = p.length + s.d + 1 := by
-    show (UInt64.ofNat (p ++ r ++ [v]).length).toNat = _; rw [hS, u_lt (by omega)]
-  rw [top_eq env (p ++ r) v i j ok (by simp; omega)]
-  generalize Ops.len (H := Model env) (⟨p ++ r ++ [v], i, j, ok⟩ : Tok env) = L at hLn ⊢
-  have hq : (d - 2 * l - 2).toNat = q := by
-    rw [hql]; simp only [UInt64.toNat_sub, UInt64.toNat_mul, UInt64.reduceToNat, hd]; omega
-  generalize d - 2 * l - 2 = Q at hq ⊢
-  -- the positions the layer reads and writes
-  have u0 : At (L - d - 1) (p.length) := by
-    unfold At; simp only [UInt64.toNat_sub, UInt64.reduceToNat, hLn, hd]; omega
-  have u1 : At (L - d - 1 + 1) (p.length + 1) := by
-    unfold At; simp only [UInt64.toNat_add, UInt64.reduceToNat, u0.eq]; omega
-  have u5 : At (L + 5) (p.length + s.d + 1 + 5) := by
-    unfold At; simp only [UInt64.toNat_add, UInt64.reduceToNat, hLn]; omega
-  have uF : ∀ k : UInt64, k.toNat < 6 → At (L + 1 + 6 * Q + Q + k) (p.length + s.d + 2 + 6 * q + q + k.toNat) := by
-    intro k hk; unfold At; simp only [UInt64.toNat_add, UInt64.toNat_mul, UInt64.reduceToNat, hLn, hq]; omega
-  have u2 : At (L - d - 1 + 2) (p.length + 2) := by
-    unfold At; simp only [UInt64.toNat_add, UInt64.reduceToNat, u0.eq]; omega
-  have uR : At (L + 1 + 6 * Q) (p.length + s.d + 2 + 6 * q) := by
-    unfold At;
-    simp only [UInt64.toNat_add, UInt64.toNat_mul, UInt64.reduceToNat, hLn, hq]; omega
-  have uS : At (tf + 2 * l) (s.totalFolds + 2 * l.toNat) := by
-    unfold At;
-    simp only [UInt64.toNat_add, UInt64.toNat_mul, UInt64.reduceToNat, htf]; omega
-  have ud : At (L - d - 1 + 2 + Q) (p.length + 2 + q) := by
-    unfold At;
-    simp only [UInt64.toNat_add, UInt64.reduceToNat, u0.eq, hq]; omega
-  have un : At (d - 2 - Q) (s.d - 2 - q) := by
-    unfold At; simp only [UInt64.toNat_sub, UInt64.reduceToNat, hd, hq]; omega
-  have uF0 := uF 0 (by decide)
-  have uF1 := uF 1 (by decide)
-  have uF2 := uF 2 (by decide)
-  have uF3 := uF 3 (by decide)
-  have uF4 := uF 4 (by decide)
-  have uF5 := uF 5 (by decide)
-  simp only [UInt64.reduceToNat, Nat.add_zero, UInt64.add_zero] at uF0 uF1 uF2 uF3 uF4 uF5
-  -- the lists
-  have hQT := quartTail_length env q i j v
-  obtain ⟨rho, hrho⟩ : ∃ rho, (List.range q).map (fun k => env.ch (j + k)) = rho := ⟨_, rfl⟩
-  have hrl : rho.length = q := by rw [← hrho]; simp
-  obtain ⟨fins, hfin⟩ : ∃ fins, [env.rs (i + 4 * q), env.rs (i + 4 * q + 1), env.rs (i + 4 * q + 2),
-      env.rs (i + 4 * q + 3)] = fins := ⟨_, rfl⟩
-  have hfl : fins.length = 4 := by rw [← hfin]; rfl
-  obtain ⟨B, hB⟩ : ∃ B, [env.ch (j + q), env.ch (j + q + 1)] = B := ⟨_, rfl⟩
-  have hBl : B.length = 2 := by rw [← hB]; rfl
-  obtain ⟨S3, hS3⟩ : ∃ S3, p ++ (r ++ v :: v :: (quartTail env i j v q ++ (rho ++ fins))) = S3 := ⟨_, rfl⟩
-  have hS3l : S3.length = p.length + s.d + 2 + 6 * q + q + 4 := by rw [← hS3]; simp [hr, hQT, hrl, hfl]; omega
-  have hS5 : (S3 ++ B).length = p.length + s.d + 2 + 6 * q + q + 6 := by
-    simp only [List.length_append, hS3l, hBl]
-  have hS6 : (S3 ++ B ++ rho).length = p.length + s.d + 2 + 6 * q + q + 6 + q := by
-    simp only [List.length_append, hS3l, hBl, hrl]
-  -- the reads
-  have hr0 : 0 < r.length := by omega
-  have hr1 : 1 < r.length := by omega
-  have g0 : S3.getD p.length 0 = r.getD 0 0 := by
-    have := getD_mid p (r ++ v :: v :: (quartTail env i j v q ++ (rho ++ fins))) 0
-    rw [Nat.add_zero, getD_pre hr0] at this
-    rw [← hS3, this]
-  have g1 : S3.getD (p.length + 1) 0 = r.getD 1 0 := by rw [← hS3, getD_mid, getD_pre hr1]
-  have hF : ∀ k, k < 4 → S3.getD (p.length + s.d + 2 + 6 * q + q + k) 0 = fins.getD k 0 := by
-    intro k hk
-    rw [← hS3, show p.length + s.d + 2 + 6 * q + q + k = p.length + (r.length + ((6 * q + (q + k)) + 1 + 1)) by omega,
-      getD_mid, getD_mid, List.getD_cons_succ, List.getD_cons_succ, ← hQT, getD_mid, ← hrl, getD_mid]
-  have hF0 := hF 0 (by decide)
-  simp only [Nat.add_zero] at hF0
-  have hv1 : vec S3 (p.length + 2) q = (r.drop 2).take q := by
-    rw [← hS3, vec_mid, vec_pre _ _ _ _ (by omega), vec_slice _ _ _ (by omega)]
-  have hv2 : vec S3 (p.length + s.d + 2 + 6 * q) q = rho := by
-    rw [show S3 = (p ++ r ++ [v, v] ++ quartTail env i j v q) ++ (rho ++ fins) by rw [← hS3]; simp,
-      show p.length + s.d + 2 + 6 * q = (p ++ r ++ [v, v] ++ quartTail env i j v q).length by simp [hr, hQT]; omega,
-      vec_app _ _ _ (by simp; omega), List.take_append_of_le_length (by omega), ← hrl, List.take_length]
-  have hv2' : vec (S3 ++ B) (p.length + s.d + 2 + 6 * q) q = rho := by
-    rw [vec_pre _ _ _ _ (by omega), hv2]
-  have hvB : vec (S3 ++ B ++ rho) S3.length 2 = B := by
-    rw [vec_pre _ _ _ _ (by simp only [List.length_append, hBl]; omega), vec_app _ _ _ (by omega),
-      List.take_of_length_le (by omega)]
-  have hv3 : vec (S3 ++ B ++ rho ++ B) (p.length + 2 + q) (s.d - 2 - q) = r.drop (2 + q) := by
-    rw [vec_pre _ _ _ _ (by simp only [List.length_append, hS6]; omega),
-      vec_pre _ _ _ _ (by simp only [List.length_append, hS5]; omega),
-      vec_pre _ _ _ _ (by omega), ← hS3, show p.length + 2 + q = p.length + (2 + q) by omega, vec_mid,
-      vec_pre _ _ _ _ (by omega), vec_slice _ _ _ (by omega), List.take_of_length_le (by simp; omega)]
-  have hb0 : (S3 ++ B).getD S3.length 0 = env.ch (j + q) := by
-    rw [← Nat.add_zero S3.length, getD_mid, ← hB]; rfl
-  have hb1 : (S3 ++ B).getD (S3.length + 1) 0 = env.ch (j + q + 1) := by rw [getD_mid, ← hB]; rfl
-  have n1 : p.length + s.d + 2 + 6 * q + q ≤ (S3 ++ B).length ∧ (S3 ++ B).length + q < 2 ^ 64 := by
-    rw [hS5]; omega
-  have n2 : S3.length + 2 ≤ (S3 ++ B ++ rho).length ∧ (S3 ++ B ++ rho).length + 2 < 2 ^ 64 := by
-    rw [hS6, hS3l]; omega
-  have n3 : p.length + 2 + q + (s.d - 2 - q) ≤ (S3 ++ B ++ rho ++ B).length ∧
-      (S3 ++ B ++ rho ++ B).length + (s.d - 2 - q) < 2 ^ 64 := by
-    simp only [List.length_append, hS6, hBl] at *; omega
-  have n4 : p.length + 2 + q < 2 ^ 64 ∧ p.length + s.d + 2 + 6 * q + q < 2 ^ 64 ∧ q + 1 < 2 ^ 64 ∧
-      s.totalFolds + 2 * l.toNat + 1 < 2 ^ 64 := by omega
-  have n5 : ∀ k, k < q → p.length + s.d + 1 + 5 + 6 * k < (p ++ r ++ [v] ++ v :: quartTail env i j v q).length := by
-    intro k hk; simp [hQT, hr]; omega
-  have n6 : (p ++ r ++ [v] ++ v :: quartTail env i j v q).length + q < 2 ^ 64 := by simp [hQT, hr]; omega
-  have u4 : At (L + 1 + 6 * Q + Q + 4) S3.length := by rw [hS3l]; exact uF4
-  -- the gathers
-  have hg1 : gather (H := Model env) (⟨p ++ r ++ [v] ++ v :: quartTail env i j v q, i + 4 * q, j + q, ok⟩ : Tok env)
-      (L + 5) 6 Q = ⟨p ++ r ++ [v] ++ v :: quartTail env i j v q ++ rho, i + 4 * q, j + q, ok⟩ := by
-    rw [gather_eq env _ _ _ _ _ _ _ (by intro k hk; rw [u5.eq]; rw [hq] at hk; exact n5 k hk) (by rw [hq]; exact n6),
-      ← hrho]
-    simp only [hq, u5.eq, UInt64.reduceToNat, St.mk.injEq, and_true, List.append_cancel_left_eq]
-    apply List.map_congr_left
-    intro k hk
-    have hk' := List.mem_range.1 hk
-    rw [show p.length + s.d + 1 + 5 + 6 * k = (p ++ r ++ [v]).length + 1 + (6 * k + 4) by simp [hr]; omega,
-      List.getD_eq_getElem?_getD, List.getElem?_append_right (by omega)]
-    rw [show (p ++ r ++ [v]).length + 1 + (6 * k + 4) - (p ++ r ++ [v]).length = (6 * k + 4) + 1 by omega,
-      List.getElem?_cons_succ, ← List.getD_eq_getElem?_getD, quartTail_getD env q i j v k hk']
-  have ga : ∀ (X : List F) (i' j' : Nat) (o : Bool) (b n : UInt64) (bn nn : Nat), b.toNat = bn → n.toNat = nn →
-      bn + nn ≤ X.length → X.length + nn < 2 ^ 64 →
-      gather (H := Model env) (⟨X, i', j', o⟩ : Tok env) b 1 n = ⟨X ++ vec X bn nn, i', j', o⟩ := by
-    intro X i' j' o b n bn nn hb hn h1 h2
-    rw [gather_eq env _ _ _ _ _ _ _ (by intro k hk; simp only [UInt64.reduceToNat]; omega) (by omega)]
-    simp only [UInt64.reduceToNat, hb, hn, map_vec]
-  have hga1 := ga (S3 ++ B) (i + 4 * q + 4) (j + q + 2) (ok && decide (Radix4FftGkr.chain v (quartMsgs env i q) rho +
-      Radix4FftGkr.layerRhs env.emb s.subs (s.totalFolds + 2 * l.toNat) (r.getD 0 0) (r.getD 1 0) ((r.drop 2).take q)
-        rho (fins.getD 0 0, fins.getD 1 0, fins.getD 2 0, fins.getD 3 0) = 0))
-      (L + 1 + 6 * Q) Q _ _ uR hq n1.1 n1.2
-  rw [hv2'] at hga1
-  have hga2 := ga (S3 ++ B ++ rho) (i + 4 * q + 4) (j + q + 2) (ok && decide (Radix4FftGkr.chain v (quartMsgs env i q) rho +
-      Radix4FftGkr.layerRhs env.emb s.subs (s.totalFolds + 2 * l.toNat) (r.getD 0 0) (r.getD 1 0) ((r.drop 2).take q)
-        rho (fins.getD 0 0, fins.getD 1 0, fins.getD 2 0, fins.getD 3 0) = 0))
-      (L + 1 + 6 * Q + Q + 4) 2 S3.length 2 u4 rfl n2.1 n2.2
-  rw [hvB] at hga2
-  have hga3 := ga (S3 ++ B ++ rho ++ B) (i + 4 * q + 4) (j + q + 2) (ok && decide (Radix4FftGkr.chain v
-      (quartMsgs env i q) rho + Radix4FftGkr.layerRhs env.emb s.subs (s.totalFolds + 2 * l.toNat) (r.getD 0 0)
-        (r.getD 1 0) ((r.drop 2).take q) rho (fins.getD 0 0, fins.getD 1 0, fins.getD 2 0, fins.getD 3 0) = 0))
-      (L - d - 1 + 2 + Q) (d - 2 - Q) _ _ ud un n3.1 n3.2
-  rw [hv3] at hga3
-  have hrhs := layerRhsK_eq env (⟨S3, i + 4 * q + 4, j + q, ok⟩ : Tok env) (L - d - 1 + 2) (L + 1 + 6 * Q) Q d0 nsub
-    (tf + 2 * l) (r.getD 0 0) (r.getD 1 0) (fins.getD 0 0) (fins.getD 1 0) (fins.getD 2 0) (fins.getD 3 0)
-    (by rw [u2.eq, hq]; exact n4.1) (by rw [uR.eq, hq]; exact n4.2.1) (by rw [hq]; exact n4.2.2.1)
-    (by rw [uS.eq]; exact n4.2.2.2)
-  simp only [u2.eq, uR.eq, hq, uS.eq, hd0, hn, hv1, hv2] at hrhs
-  have e4 : (List.range (4 : UInt64).toNat).map (fun k => env.rs (i + 4 * q + k)) = fins := by
-    rw [← hfin]; simp [List.range_succ]
-  have e2 : (List.range (2 : UInt64).toNat).map (fun k => env.ch (j + q + k)) = B := by
-    rw [← hB]; simp [List.range_succ]
-
-  sorry
+#assert_std_axioms draws_eq recvs_eq gather_eq gather_vec gatherRev_eq powK_eq sumK_eq prodK_eq quadRounds_add bit_eq eqAtK_eq
+  suffixK_eq quartTail_getD cubicTail_getD quadTail_getD
 
 end Dsig.Verifier.UnifiedCDyn

@@ -1,7 +1,8 @@
 //! Zero-alloc stateful cursor verifier for `SolanaKeccakSlab` v2 proofs (Lean `WPRG` + `ShoutRead`
 //! + `PublicIO` + Multi-Statement Batching `B = 2^{log_b}` + Wiedemann-Tower Galois–Vandermonde
 //! Ring-Switching + Disjoint-Coset Interleaved ZK BaseFold) over both:
-//! * [`TIER_EVERYDAY80`] (`Ext3 = GF(2^192)`, `32 B` Keccak-256 Merkle digests, `195` queries, `16` PoW bits),
+//! * [`TIER_EVERYDAY80`] (`Ext3 = GF(2^192)`, `32 B` Keccak-256 Merkle digests, rate `1/16`, `98` queries at an
+//!   even code size and `109` at an odd one, `16` PoW bits),
 //! * [`TIER_EVM_UNIQUE80`] / [`TIER_EVM_JOHNSON128`] / [`TIER_EVM_JOHNSON106`] (the `Everyday80` layout at
 //!   `rho = 1/16`, `174` / `59` / `43` queries, `20` / `20` / `22` PoW bits; see `pcs.rs`), and
 //! * [`TIER_STANDARD128`] (`Ext5 = GF(2^320)`, `48 B` double-Keccak-256 Merkle digests, `307` queries, `20` PoW bits;

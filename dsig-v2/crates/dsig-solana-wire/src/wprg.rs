@@ -679,11 +679,17 @@ impl<'a> VkView<'a> {
         Self { wprg: s.flat, shout: ShoutSpec::DISABLED, slbc: Some(s) }
     }
 
-    /// Whether proofs under this VK are honest-verifier zero-knowledge. The `AND`-row, public
-    /// I/O and inner sumchecks are masked (GLM S-1), but the `ShoutRead` sub-protocol publishes
-    /// `v_read`, its table-sumcheck messages, `ek` and every GKR layer value, all fixed by the
-    /// read addresses and values and the public challenges (GLM S-5). So a VK with `ShoutRead`
-    /// reads is not zero-knowledge; every `SLBC` VK (tables lowered to `AND` rows) is.
+    /// Whether this VK has no `ShoutRead` reads, a condition every hiding proof under it needs:
+    /// the `ShoutRead` sub-protocol publishes `v_read`, its table-sumcheck messages, `ek` and
+    /// every GKR layer value, all fixed by the read addresses and values and the public
+    /// challenges (GLM S-5).
+    ///
+    /// It is not sufficient. The inner sumcheck is masked (GLM S-1) and the outer finals are
+    /// blinded by the blind rows, but the `AND`-row (outer) zero-check sends every round before
+    /// its last as computed from the data rows: those rounds are fixed by the row operands and
+    /// the public challenges (`prover::hvzk_tests::outer_rounds_do_not_follow_from_the_data_rows`
+    /// shows it and stays red until the outer rounds carry a committed mask as the inner ones
+    /// do). A proof under any VK whose rows read private words therefore depends on them.
     #[inline]
     pub fn hvzk(&self) -> bool {
         !self.shout.enabled()

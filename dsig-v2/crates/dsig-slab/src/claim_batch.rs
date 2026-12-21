@@ -601,7 +601,10 @@ pub fn prove_claim_batch_hidden<V: ClaimView + ?Sized, E: ChallengeField>(
     let (rounds, point, value, w_at) = {
         let mut tx = Tx::padded(t, pads);
         let res = prove_claim_batch_core(view, words, claims.iter().map(|(z, _)| z.as_slice()), &gammas, &[], SentRounds(&mut tx))?;
-        debug_assert!(tx.used_exactly(2 * nc));
+        // Every round value left under its own pad, and no pad is left over.
+        if !tx.used_exactly(2 * nc) {
+            return Err(ClaimBatchError::Shape);
+        }
         res
     };
     t.absorb_ext(LABEL_FINAL, &[value]);

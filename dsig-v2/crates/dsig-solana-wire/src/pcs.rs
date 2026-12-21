@@ -977,7 +977,8 @@ mod tests {
                     (e.code_word_vars, e.pad_vars, e.final_vars, e.num_trees, e.fold_schedule),
                     "EVM tiers keep the Everyday80 fold shapes"
                 );
-                assert_eq!(p.d0(), e.d0() + 1);
+                // The EVM tiers keep `Everyday80`'s rate too (`1/16`), so its domain.
+                assert_eq!((p.log_inv_rate, p.d0()), (e.log_inv_rate, e.d0()));
                 assert!(p.d0() <= crate::field::MAX_COSET_D);
                 assert!(2 * p.queries < (1usize << p.pad_vars));
                 assert!(p.queries <= MAX_QUERIES);
@@ -1134,7 +1135,9 @@ mod tests {
             assert!(p.fold_schedule[1..p.num_trees].iter().all(|&f| f == 2));
             assert!(p.total_folds() <= crate::slab::MAX_TOTAL_FOLDS);
             assert!(p.d0() <= crate::field::MAX_COSET_D);
-            assert!(p.stage0_leaves() <= 262_144);
+            // Two symbols a leaf: half the domain, at most `2^19` leaves at rate `1/16`.
+            assert_eq!(p.stage0_leaves(), 1usize << (p.d0() - 1));
+            assert!(p.stage0_leaves() <= 1usize << (crate::field::MAX_COSET_D - 1));
             // 190 two-symbol Stage-0 openings stay below the 512 uniform pads.
             assert!(2 * p.queries < (1usize << p.pad_vars));
         }
