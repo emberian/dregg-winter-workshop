@@ -3675,6 +3675,8 @@ mod tests {
 
     use super::*;
 
+    mod whole_proof;
+
     fn lin(constant: u64, terms: &[(u32, u8, u8)]) -> Vec<u8> {
         let mut out = constant.to_le_bytes().to_vec();
         out.extend_from_slice(&(terms.len() as u32).to_le_bytes());
