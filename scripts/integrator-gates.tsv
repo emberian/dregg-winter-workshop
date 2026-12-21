@@ -101,6 +101,7 @@ sp-ssp1	panzk-zkvm	lib	-	word_ivc::arena::projection::requests::tests::mixed_ari
 sp-ssp1	panzk-zkvm	lib	-	word_ivc::sem::tests lair::tests::journal::induction::registration	heavy	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
 wibe	dreggference-sdk	test:mesh_release	-	role_and_two_seats_deliver_one_bounded_delegation policy_ids_differ_by_scope_and_a_policy_requires_an_operation	light	-	-
 wibe	dsig-dark-coord	lib	-	authmesh_gate	light	-	-
+wibe	dsig-dark-coord	lib	-	t_minus_one_seats_learn_nothing_about_the_master_secret a_dealer_package_off_its_committed_polynomial_names_the_dealer a_key_contribution_without_a_short_opening_is_not_accepted release_shares_are_authenticated_and_a_share_off_the_polynomial_is_outvoted drgwibe1_seed_fault_slashing_judges_envelopes_and_combination_outvotes_a_wrong_value	light	-	-
 pyret-g2	dreggference-sdk	test:personal_continuation	-	fill_evidence_on_local_osaka	heavy	-	--ignored --exact --nocapture
 hiding	dreggference-p3	lib	-	ordinary_tape_matches_the_ordinary_terms exit_tape_matches_the_ordinary_terms exit_kernel_matches_the_dummy_rounds forms_are_the_lean_gates exit_forms_are_the_lean_gates	light	-	-
 hiding	dreggference-p3	test:payment	-	transfer_then_recipient_exit	heavy	-	--nocapture
