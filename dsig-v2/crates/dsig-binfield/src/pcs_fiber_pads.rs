@@ -397,10 +397,11 @@ fn a_word_claim_is_proved_in_the_one_sumcheck_and_refused_when_false() {
         let lie_words = WordClaim { value: value_of(&lie, &words.terms), terms: words.terms.clone() };
         assert_ne!(lie_words.value, words.value);
         let forged = open_with_words(&params, &forged_state, &lie_claims, &lie_words, &mut BinTranscript::new(b"word-claim")).unwrap();
-        assert_eq!(
+        assert_refused_at::<BinExt>(
             verify_with_words(&params, &commitment, &lie_claims, &lie_words, &forged, &mut BinTranscript::new(b"word-claim")),
-            Err(BinPcsError::FinalPoly),
-            "the committed code is not the code of the table the sum-check ran on"
+            verify_replay(Binding::Bare, &params, &commitment, &lie_claims, Some(&lie_words), &forged, FiberWire::Full, &mut BinTranscript::new(b"word-claim")),
+            BinPcsError::FinalPoly,
+            "the committed code is not the code of the table the sum-check ran on",
         );
     }
 }
@@ -880,10 +881,11 @@ fn uniform_round_trip(bits: usize, uniform_rows: usize) {
         } else {
             plan.open(&forged_state, &lie_claims, Some(&lie_words), &mut BinTranscript::new(b"uniform")).expect("general position")
         };
-        assert_eq!(
+        assert_refused_at::<BinExt>(
             do_verify(&lie_claims, Some(&lie_words), &forged),
-            Err(BinPcsError::FinalPoly),
-            "the committed code is not the code of the table the sum-check ran on"
+            plan.replay_for_test(Binding::Bare, &commitment, &lie_claims, Some(&lie_words), &forged, &mut BinTranscript::new(b"uniform")),
+            BinPcsError::FinalPoly,
+            "the committed code is not the code of the table the sum-check ran on",
         );
 
         let transparent = BinPcsParams::for_target(bits, BinTarget::Classical128).unwrap();

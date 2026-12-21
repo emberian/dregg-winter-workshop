@@ -41,6 +41,11 @@ pub fn with_keccak_merkle_witness<R>(f: impl FnOnce() -> R) -> (R, Vec<KeccakMer
     (result, witnesses)
 }
 
+/// Whether [`with_keccak_merkle_witness`] is collecting on this thread.
+pub(crate) fn keccak_merkle_witness_active() -> bool {
+    WITNESSES.with(|slot| slot.borrow().is_some())
+}
+
 pub(super) struct MerkleOpeningCheck<'a> {
     pub params: &'a BinPcsParams,
     pub tree_id: u64,

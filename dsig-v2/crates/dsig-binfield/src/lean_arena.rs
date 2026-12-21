@@ -1008,9 +1008,16 @@ pub(crate) fn verify_opening(
     if proof.digest_width != params.digest_width() || !proof.digests_hold_width() {
         return Err(BinPcsError::Shape);
     }
+    // The witnesses [`crate::pcs::with_keccak_merkle_witness`] collects are the multiproofs the
+    // Rust replay root-checks: when it is collecting, the replay runs on the opening the compiled
+    // entry accepted, from the transcript as it was before the entry drew.
+    let recorder = (params.uses_keccak_merkle() && crate::pcs::keccak_merkle_witness_active()).then(|| t.clone());
     let statement = statement_words(params, binding, words);
     if compiled_verify_bound(&statement, claims, proof, commitment.root, t).failed {
         return Err(BinPcsError::Refused);
+    }
+    if let Some(mut before) = recorder {
+        crate::pcs::verify_replay(binding, params, commitment, claims, words, proof, wire, &mut before)?;
     }
     Ok(())
 }

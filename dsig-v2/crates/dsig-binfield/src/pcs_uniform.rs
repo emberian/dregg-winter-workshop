@@ -952,6 +952,23 @@ impl UniformPlan {
         self.verify_inner_unchecked(commitment, claims, words, proof, t)
     }
 
+    /// The Rust replay's verdict ([`verify_replay`]) on an opening of this plan under `binding`,
+    /// with full fibers: the check a refused opening fails.
+    #[cfg(test)]
+    pub(super) fn replay_for_test<E: ChallengeField>(
+        &self,
+        binding: Binding<'_>,
+        commitment: &BinCommitment,
+        claims: &[(Vec<E>, E)],
+        words: Option<&WordClaim<E>>,
+        proof: &BinPcsProof<E>,
+        t: &mut BinTranscript,
+    ) -> Result<(), BinPcsError> {
+        let claims = self.code_claims(claims);
+        let words = words.map(|w| self.code_words(w));
+        verify_replay(binding, &self.params, commitment, &claims, words.as_ref(), proof, FiberWire::Full, t)
+    }
+
     fn verify_inner_unchecked<E: ChallengeField>(
         &self,
         commitment: &BinCommitment,
@@ -1937,12 +1954,18 @@ mod tests {
         let bound_v = bind_hdr(&mut tv, &comm_a);
         plan.verify_bound(&bound_v, &comm_a, &claims, Some(&words), &proof_a, &mut tv).unwrap();
 
-        // False WordClaim value is refused directly with `Sumcheck`.
+        // A word claim of another value is refused, at the sum-check's last claim.
         let mut bad_words = words.clone();
         bad_words.value ^= E::ONE;
         let mut tv_bad = BinTranscript::new(b"bound-uniform");
         let bound_bad = bind_hdr(&mut tv_bad, &comm_a);
-        assert_eq!(plan.verify_bound(&bound_bad, &comm_a, &claims, Some(&bad_words), &proof_a, &mut tv_bad), Err(BinPcsError::Sumcheck));
+        let mut tv_replay = tv_bad.clone();
+        assert_refused_at::<E>(
+            plan.verify_bound(&bound_bad, &comm_a, &claims, Some(&bad_words), &proof_a, &mut tv_bad),
+            plan.replay_for_test(Binding::InProof(&bound_bad), &comm_a, &claims, Some(&bad_words), &proof_a, &mut tv_replay),
+            BinPcsError::Sumcheck,
+            "a word claim of another value",
+        );
 
         // Exact shift solver: compute `delta_u` so `full_b = data_b ^ u_b` has IDENTICAL `(F, S, LR)` to `full_a`!
         let solver = UniformShiftSolver::new(&plan, &claims, Some(&words), &coins).expect("solver");

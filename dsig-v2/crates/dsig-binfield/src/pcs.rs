@@ -55,6 +55,7 @@ pub mod first_stage;
 pub use merged_budget::merged_sibling_max;
 use pcs_merkle::MerkleOpeningCheck;
 pub use pcs_merkle::{KeccakMerkleWitness, with_keccak_merkle_witness};
+pub(crate) use pcs_merkle::keccak_merkle_witness_active;
 
 #[cfg(feature = "row-lab")]
 #[path = "row_lab.rs"]
@@ -3468,6 +3469,21 @@ pub mod verification_trace {
     }
 }
 
+/// On an opening the Rust replay refuses at `reason`: the replay's verdict `replay` names that
+/// check, and the field's own verifier (`own`: [`verify`], [`verify_with_words`], [`verify_bound`])
+/// refuses the opening too, as [`BinPcsError::Refused`] at `GF(2^320)` (the compiled `BinPcsC`, in
+/// the merged encoding with full fibers) and as the replay does at the other fields.
+#[cfg(test)]
+pub(crate) fn assert_refused_at<E: ChallengeField>(
+    own: Result<(), BinPcsError>,
+    replay: Result<(), BinPcsError>,
+    reason: BinPcsError,
+    what: &str,
+) {
+    assert_eq!(replay, Err(reason.clone()), "{what}: the replay's check");
+    assert_eq!(own, Err(if E::BITS == 320 { BinPcsError::Refused } else { reason }), "{what}: the field's verifier");
+}
+
 fn verify_inner<E: ChallengeField>(
     binding: Binding<'_>,
     params: &BinPcsParams,
@@ -4669,9 +4685,11 @@ mod tests {
         assert!(verify(&native, &commitment, &claims, &proof, &mut new_transcript()).is_err());
         let mut corrupted = proof;
         corrupted.openings[0].base_fibers[0] ^= GF2_64::ONE;
-        assert_eq!(
+        assert_refused_at::<BinExt>(
             verify(&params, &commitment, &claims, &corrupted, &mut new_transcript()),
-            Err(BinPcsError::Merkle { tree: 0 })
+            verify_replay(Binding::Bare, &params, &commitment, &claims, None, &corrupted, FiberWire::Full, &mut new_transcript()),
+            BinPcsError::Merkle { tree: 0 },
+            "a changed stage-0 symbol",
         );
     }
 
@@ -4948,11 +4966,13 @@ mod tests {
             let proof = open(&params, &state, &claims, &mut BinTranscript::new(&l)).unwrap();
             let lands = proof.openings[0].base_fibers.chunks_exact(f0).any(|f| f == &state.code0[bad_fiber * f0..(bad_fiber + 1) * f0]);
             let got = verify(&params, &comm, &claims, &proof, &mut BinTranscript::new(&l));
+            let replay = verify_replay(Binding::Bare, &params, &comm, &claims, None, &proof, FiberWire::Full, &mut BinTranscript::new(&l));
             if lands {
-                assert_eq!(got, Err(BinPcsError::FinalPoly), "label {label}");
+                assert_refused_at::<BinExt>(got, replay, BinPcsError::FinalPoly, &format!("label {label}"));
                 hit += 1;
             } else {
                 assert_eq!(got, Ok(()), "label {label}");
+                assert_eq!(replay, Ok(()), "label {label}");
                 missed += 1;
             }
             if hit > 0 && missed > 0 {
@@ -5069,12 +5089,14 @@ mod tests {
         assert_eq!(BinPcsProof::from_bytes(&wire, proof.digest_width).unwrap(), proof);
         verify(&params, &comm, &claims, &proof, &mut BinTranscript::new(b"pow-int")).unwrap();
 
-        // Tampered pow_nonce must fail with BinPcsError::Pow.
+        // A changed nonce is refused, at the grinding check.
         let mut bad_pow = proof.clone();
         bad_pow.pow_nonce ^= 1;
-        assert_eq!(
+        assert_refused_at::<BinExt>(
             verify(&params, &comm, &claims, &bad_pow, &mut BinTranscript::new(b"pow-int")),
-            Err(BinPcsError::Pow)
+            verify_replay(Binding::Bare, &params, &comm, &claims, None, &bad_pow, FiberWire::Full, &mut BinTranscript::new(b"pow-int")),
+            BinPcsError::Pow,
+            "a changed nonce",
         );
 
         // External "Prove-Your-Parent" consensus PoW round-trip + bad-header rejection.
