@@ -2798,6 +2798,32 @@ mod tests {
         .is_err());
     }
 
+    /// `verify_stitched` refuses a deferred shard whose proof leaves out a coprocessor the program
+    /// and the trace shape name.
+    #[test]
+    fn a_stitched_shard_without_a_named_coprocessor_is_refused() {
+        let env_root: BinDigest = core::array::from_fn(|i| 0xA5 ^ (i as u8).wrapping_mul(7));
+        let caps = vec![ShardCapability { cap_id: 101, state_val: 0x1111_2222 }];
+        let (specs, egress) = MegacircuitSharder::partition_continuations(env_root, &caps, 4, 2).unwrap();
+        let prove = || {
+            MegacircuitSharder::prove_shards_with_tree_folded_matrices(env_root, caps.clone(), egress.clone(), &specs, BinTarget::Everyday80, [0x92; 32]).unwrap()
+        };
+        let count = |s: &StitchedMegacircuitProof| {
+            let ShardBackendProof::DeferredBinPcs { proof, .. } = &s.shards[0].backend else { panic!("a deferred shard") };
+            let i = &proof.inner;
+            [usize::from(i.arena_link.is_some()), i.exec_links.len(), usize::from(i.adjacent.is_some()), usize::from(i.hash_link.is_some()), i.channels.len()]
+        };
+        let whole = prove();
+        MegacircuitSharder::verify_stitched(&env_root, &whole).unwrap();
+        crate::sem_vm::SKIP_CHECK.with(|c| c.set("adjacent+static+exec+table"));
+        let part = prove();
+        crate::sem_vm::SKIP_CHECK.with(|c| c.set(""));
+        eprintln!("[arena, exec, adjacent, hash, channels]: whole {:?}, part {:?}", count(&whole), count(&part));
+        assert_ne!(count(&whole), count(&part));
+        let got = MegacircuitSharder::verify_stitched(&env_root, &part).map(|_| ());
+        assert!(got.is_err(), "verify_stitched accepted a shard without a named coprocessor");
+    }
+
     #[test]
     fn horizontal_megacircuit_sharding_associative_boundary_and_tree_folded_matrices() {
         let env_root: BinDigest = core::array::from_fn(|i| 0xA5 ^ (i as u8).wrapping_mul(7));

@@ -76,6 +76,8 @@ impl VirtualCalls {
     /// only its actual coordinates. A mixed host must pay its *widest* port
     /// because the final port evaluation is off cube. The tag is known from
     /// the port selector and width list, so needs no witness or masked send.
+    /// Every host's record and pointer claims share one word batch (`shared_batches`,
+    /// which every SemVM link sets): two values a host, and the rounds of its widest claim.
     fn cost(&self, layout: &Layout) -> (HiddenShape, usize) {
         let d = self.chunks.len();
         let mut sends = 2 + 2 * self.chunks.iter().sum::<usize>();
@@ -83,11 +85,12 @@ impl VirtualCalls {
             sends += p.columns.len() + 2 * (layout.segment(p.seg).vars - p.entry_vars) + 1;
         }
         let mut ptr_words = 0;
-        for (_, lv, stride, widths) in &self.hosts {
+        for (_, lv, _, widths) in &self.hosts {
             let pv = widths.len().next_power_of_two().trailing_zeros() as usize;
             ptr_words += 1 << (pv + lv);
-            sends += 2 + (pv + lv) * (d + 2) + 1 + widths.iter().max().unwrap() + 2 * d + 2 * stride + 1 + 13;
+            sends += 2 + (pv + lv) * (d + 2) + 1 + widths.iter().max().unwrap() + 2 * d + 2;
         }
+        sends += 2 * self.hosts.iter().map(|h| h.2.max(6)).max().unwrap_or(0);
         (
             HiddenShape {
                 sends,

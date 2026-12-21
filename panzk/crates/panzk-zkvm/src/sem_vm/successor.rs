@@ -135,8 +135,9 @@ impl SemVmProgram {
         let runs = plan.runs();
         assert_eq!(runs.len(), trace.coprocessors.len());
         let ends = trace.coprocessors.iter().skip(1).map(|c| c.a_run_off).chain([trace.a_cb_start]);
-        for ((r, c), end) in runs.iter().zip(&trace.coprocessors).zip(ends) {
+        for (((r, c), &counts), end) in runs.iter().zip(&trace.coprocessors).zip(&trace.run_counts).zip(ends) {
             assert_eq!((r.tag, r.sends, r.products), (c.family_tag as usize, c.sends, c.products));
+            assert_eq!((r.claims.len(), r.queries.len()), counts, "{}: (claims, queries)", r.family);
             let header = end.checked_sub(c.a_run_off + 5 * r.slots.len()).unwrap();
             assert!(header > 0);
             grammar.push_str(&format!(

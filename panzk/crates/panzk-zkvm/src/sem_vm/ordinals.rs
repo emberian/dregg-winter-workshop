@@ -76,23 +76,19 @@ impl SemVmProgram {
                 (parts + 2 * h, 3 + h + parts + usize::from(h != 0))
             }};
             (4, $co:expr, $p:expr) => {{
-                let mut claims = 0;
-                let mut checks = 0;
-                for host in &($co).hosts {
-                    // Always a shift check and host batch. A public
-                    // lookup or local shift needs one more check. A
-                    // separate source needs a batch and, if shifted,
-                    // a lane check as well.
-                    let (n, q) = match (&host.source, host.target) {
-                        (RecordSource::Public(_), _)
-                        | (RecordSource::Host, StaticTarget::Shift(_)) => (1, 3),
-                        (_, StaticTarget::Row(_)) => (2, 3),
-                        (_, StaticTarget::Shift(_)) => (2, 4),
-                    };
-                    claims += n;
-                    checks += q;
-                }
-                (claims, checks)
+                // The hosts of one segment and geometry are one group: a
+                // shift check and a word batch, one claim. A host reading a
+                // public table adds the table's check, one reading another
+                // segment that segment's word batch and claim.
+                let hosts = &($co).hosts;
+                let groups = hosts
+                    .iter()
+                    .map(|h| (h.seg.0, h.lane_vars, h.stride_vars))
+                    .collect::<BTreeSet<_>>()
+                    .len();
+                let tables = hosts.iter().filter(|h| matches!(h.source, RecordSource::Public(_))).count();
+                let sources = hosts.iter().filter(|h| matches!(h.source, RecordSource::Segment(_))).count();
+                (groups + sources, 2 * groups + tables + sources)
             }};
             (5, $co:expr, $p:expr) => {{
                 // perm_co uses packed GKR, separate gathers: projection
@@ -251,19 +247,22 @@ mod tests {
             .unwrap();
         let mut shape = prog.compute_shape(&exec, true, false);
         let runs = prog.zk_query_ordinals(&exec.statement, &shape).unwrap();
+        // The regions batch holds the entry rows and the aligned-sponge
+        // companion beside the leaf's one region: three claims.
         assert_eq!(
-            runs.iter().map(|r| r.queries.len()).collect::<Vec<_>>(),
-            [4, 4, 17, 12, 4, 2, 2]
+            runs.iter().map(|r| (r.family, r.claims.len(), r.queries.len())).collect::<Vec<_>>(),
+            [("regions", 3, 10), ("arena_link", 5, 17), ("aligned_link", 2, 2), ("wiring", 2, 3)]
         );
         let end = runs.last().unwrap();
         assert_eq!(
             (end.slots.end, end.claims.end, end.queries.end),
-            (465, 14, 45)
+            (345, 12, 32)
         );
-        let mut zeros = vec![BinExt::ZERO; 505];
+        let mut zeros = vec![BinExt::ZERO; end.slots.end + 2 * 20];
         assert!(check_bank_scales(&runs, 20, BinExt::ZERO, &zeros));
         assert!(!check_bank_scales(&runs, 19, BinExt::ZERO, &zeros));
-        zeros[57] = BinExt::ONE;
+        // The alpha slot of the first run's first product.
+        zeros[runs[0].slots.start + runs[0].sends + 1] = BinExt::ONE;
         assert!(!check_bank_scales(&runs, 20, BinExt::ZERO, &zeros));
         shape.region_lane_vars.clear();
         assert!(prog.zk_query_ordinals(&exec.statement, &shape).is_err());
@@ -284,6 +283,33 @@ mod tests {
         let proof = prog.prove(&exec, &options).unwrap();
         let grammar = prog.registered_grammar(&exec.statement, &proof, profile).unwrap();
         std::fs::write(dir.join("counter.txt"), grammar).unwrap();
+    }
+
+    /// The adjacent link's claims and checks are the recorder's for each way a record is read:
+    /// the host's next lane, another segment by position and by row, a public table
+    /// (`registered_grammar` holds the structural runs to the recorded ones).
+    #[test]
+    fn adjacent_link_ordinals_match_the_recorder() {
+        let profile = DagPcdSecurityBudget::ZERO_LOSS_128_1M.node_zk_profile().unwrap();
+        let grammar = |prog: &SemVmProgram, exec: &SemExecution| {
+            let options = SemProveOptions::new(SemHidingPolicy::new(profile, dsig_binfield::Destination::Chain), [0x42; 32]);
+            let proof = prog.prove(exec, &options).unwrap();
+            assert!(proof.adjacent.is_some());
+            prog.registered_grammar(&exec.statement, &proof, profile).unwrap()
+        };
+        let prog = SemVmProgram::embedded_static_reads().unwrap();
+        let exec = prog.execute(0, 5, 0x0123_4567_89ab_cdef, 1 << 30, [0; 4], vec![]).unwrap();
+        grammar(&prog, &exec);
+
+        let table = std::sync::Arc::new(PublicTable { lane_vars: 1, rows: vec![vec![u64::MAX, 0, 55], vec![u64::MAX, 1, 77]] });
+        for (target, arg0, arg1) in [(StaticTarget::Row(1), 1, 77), (StaticTarget::Shift(0), 0, 55)] {
+            let mut prog = SemVmProgram::embedded_guarded_trap().unwrap();
+            let exec = prog.execute(0, arg0, arg1, 20, [0; 4], vec![]).unwrap();
+            let r = &mut prog.regions[0];
+            let port = TableReadPort { en_word: r.en_word, key_word: r.arg0_word, val_words: vec![r.arg1_word], target, table: table.clone() };
+            r.effects.push(SemEffect::TableRead(port));
+            grammar(&prog, &exec);
+        }
     }
 
     // The caller has already checked this entire receipt. Independently

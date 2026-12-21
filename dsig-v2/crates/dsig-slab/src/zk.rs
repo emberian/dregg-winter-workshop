@@ -449,8 +449,15 @@ pub(crate) fn bind_uniform_statement(
     profile: BinZkProfile,
     commitment: &BinCommitment,
 ) -> BoundStatement {
-    t.absorb_words(LABEL_STATEMENT, &uniform_statement_words(plan, shapes, num_masks, statement, layout, profile, commitment));
-    BoundStatement::bind_with(&plan.params, commitment, &mut BinTranscript::new(b""), b"", b"", |_| {}, |_| {})
+    BoundStatement::bind_with(
+        &plan.params,
+        commitment,
+        t,
+        LABEL_STATEMENT,
+        LABEL_ROOTS,
+        |t| t.absorb_header(LABEL_STATEMENT, LABEL_PCS_MODE_UNIFORM),
+        |t| t.absorb_words(LABEL_STATEMENT, &uniform_inner_words(plan, shapes, num_masks, statement, layout, profile)),
+    )
 }
 
 /// The words [`bind_uniform_statement`] absorbs, in order: the mode tag as a byte string, the
@@ -472,11 +479,7 @@ pub(crate) fn uniform_statement_words(
     let mut h = crate::hidden::PublicHeader::recording(&mut words);
     h.absorb_header(LABEL_STATEMENT, LABEL_PCS_MODE_UNIFORM);
     h.absorb_words(LABEL_STATEMENT, &plan.params.descriptor_words());
-    h.absorb_words(LABEL_STATEMENT, &[plan.uniform_rows as u64, plan.pad_bits as u64, num_masks as u64]);
-    h.absorb_words(LABEL_STATEMENT, &encode_shapes_words(shapes));
-    h.absorb_words(LABEL_STATEMENT, &layout.descriptor_words());
-    h.absorb_header(LABEL_STATEMENT, statement);
-    h.absorb_small(LABEL_STATEMENT, &[profile.id()]);
+    h.absorb_words(LABEL_STATEMENT, &uniform_inner_words(plan, shapes, num_masks, statement, layout, profile));
     let root: Vec<u64> = commitment
         .root
         .chunks(8)
@@ -484,6 +487,26 @@ pub(crate) fn uniform_statement_words(
         .map(|c| u64::from_le_bytes(c.try_into().expect("whole words")))
         .collect();
     h.absorb_words(LABEL_ROOTS, &root);
+    words
+}
+
+/// The statement's words between the opening's descriptor words and the root
+/// ([`uniform_statement_words`]).
+fn uniform_inner_words(
+    plan: &UniformPlan,
+    shapes: &[Vec<Vec<usize>>],
+    num_masks: usize,
+    statement: &[u8],
+    layout: &Layout,
+    profile: BinZkProfile,
+) -> Vec<u64> {
+    let mut words = Vec::new();
+    let mut h = crate::hidden::PublicHeader::recording(&mut words);
+    h.absorb_words(LABEL_STATEMENT, &[plan.uniform_rows as u64, plan.pad_bits as u64, num_masks as u64]);
+    h.absorb_words(LABEL_STATEMENT, &encode_shapes_words(shapes));
+    h.absorb_words(LABEL_STATEMENT, &layout.descriptor_words());
+    h.absorb_header(LABEL_STATEMENT, statement);
+    h.absorb_small(LABEL_STATEMENT, &[profile.id()]);
     words
 }
 

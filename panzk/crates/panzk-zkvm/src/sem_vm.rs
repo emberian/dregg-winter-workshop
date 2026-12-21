@@ -4907,25 +4907,20 @@ impl SemVmProgram {
         let wiring_co = self.build_plain_wiring(layout, &entry, stmt, shape)?;
         let channel_cos = self.channel_cos(layout, shape)?;
 
-        let active_regions = shape.region_lane_vars.iter().filter(|x| x.is_some()).count();
-        if inner.regions.num_regions() != 1 + active_regions
-            || inner.fields.len() != field_cos.len()
-            || inner.arena_link.is_some() != arena_link.is_some()
-            || inner.keccak.is_some() != shape.hash_log_instances.is_some()
-            || inner.hash_link.is_some() != hash_link.is_some()
-            || inner.intmul.is_some() != shape.intmul_log_n.is_some()
-            || inner.exec_links.len() != exec_cos.len()
-            || inner.adjacent.is_some() != adjacent_co.is_some()
-            || inner.perm.is_some() != perm_co.is_some()
-            || inner.companions.len() != companions.len()
-            || inner.aligned.is_some() != aligned_co.is_some()
-            || inner.channels.len() != channel_cos.len()
-        {
-            return Err(SemVmError::Rejected {
-                coprocessor: "shape".into(),
-                reason: "proof component presence mismatch".into(),
-            });
-        }
+        inner.check_components([
+            1 + shape.region_lane_vars.iter().flatten().count(),
+            field_cos.len(),
+            usize::from(arena_link.is_some()),
+            usize::from(shape.hash_log_instances.is_some()),
+            usize::from(hash_link.is_some()),
+            usize::from(shape.intmul_log_n.is_some()),
+            exec_cos.len(),
+            usize::from(adjacent_co.is_some()),
+            usize::from(perm_co.is_some()),
+            companions.len(),
+            usize::from(aligned_co.is_some()),
+            channel_cos.len(),
+        ])?;
 
         sv.run_co("regions", &regions_co, &inner.regions, t)?;
         crate::transparent_child::run_shape("ragged_word_and", || regions_co.transparent_shape(layout));
@@ -5790,15 +5785,26 @@ impl SemVmProgram {
         let arena_link = self.build_link(LinkKind::Arena, &layout, &entry, shape)?;
         let hash_link = self.build_link(LinkKind::Hash, &layout, &entry, shape)?;
         let exec_cos = self.exec_links(&layout, &entry, shape)?;
-        if proof.inner.exec_links.len() != exec_cos.len() {
-            return Err(SemVmError::Rejected { coprocessor: "shape".into(), reason: "exec link count mismatch".into() });
-        }
         let adjacent_co = self.adjacent_co(&layout, shape)?;
         let perm_co = self.perm_co(&layout, shape)?.filter(|_| !skip_check("perm"));
         let companions = self.companions(&shape.region_lane_vars);
         let aligned_co = self.aligned_co_mode(&layout, shape, false)?.filter(|_| !skip_check("aligned"));
         let wiring_co = self.build_plain_wiring(&layout, &entry, stmt, shape)?;
         let channel_cos = self.channel_cos(&layout, shape)?;
+        proof.inner.check_components([
+            1 + shape.region_lane_vars.iter().flatten().count(),
+            field_cos.len(),
+            usize::from(arena_link.is_some()),
+            usize::from(shape.hash_log_instances.is_some()),
+            usize::from(hash_link.is_some()),
+            usize::from(shape.intmul_log_n.is_some()),
+            exec_cos.len(),
+            usize::from(adjacent_co.is_some()),
+            usize::from(perm_co.is_some()),
+            companions.len(),
+            usize::from(aligned_co.is_some()),
+            channel_cos.len(),
+        ])?;
 
         let mut t = BinTranscript::new(PROTOCOL_BINPCS);
         let stmt_bytes = self.statement_bytes(stmt, shape);
@@ -5911,15 +5917,26 @@ impl SemVmProgram {
         let arena_link = self.build_link(LinkKind::Arena, &layout, &entry, shape)?;
         let hash_link = self.build_link(LinkKind::Hash, &layout, &entry, shape)?;
         let exec_cos = self.exec_links(&layout, &entry, shape)?;
-        if proof.inner.exec_links.len() != exec_cos.len() {
-            return Err(SemVmError::Rejected { coprocessor: "shape".into(), reason: "exec link count mismatch".into() });
-        }
         let adjacent_co = self.adjacent_co(&layout, shape)?;
         let perm_co = self.perm_co(&layout, shape)?.filter(|_| !skip_check("perm"));
         let companions = self.companions(&shape.region_lane_vars);
         let aligned_co = self.aligned_co_mode(&layout, shape, false)?.filter(|_| !skip_check("aligned"));
         let wiring_co = self.build_plain_wiring(&layout, &entry, stmt, shape)?;
         let channel_cos = self.channel_cos(&layout, shape)?;
+        proof.inner.check_components([
+            1 + shape.region_lane_vars.iter().flatten().count(),
+            field_cos.len(),
+            usize::from(arena_link.is_some()),
+            usize::from(shape.hash_log_instances.is_some()),
+            usize::from(hash_link.is_some()),
+            usize::from(shape.intmul_log_n.is_some()),
+            exec_cos.len(),
+            usize::from(adjacent_co.is_some()),
+            usize::from(perm_co.is_some()),
+            companions.len(),
+            usize::from(aligned_co.is_some()),
+            channel_cos.len(),
+        ])?;
 
         if perm_co.is_some() != advice.perm.is_some() {
             return Err(SemVmError::Rejected {
@@ -6140,6 +6157,8 @@ impl SemVmProgram {
         let mut all_claims: Vec<(Vec<BinExt>, dsig_slab::hidden::Hid)> = Vec::new();
         let mut all_sparse = Vec::new();
         let mut cop_steps = Vec::with_capacity(shapes.len());
+        #[cfg(test)]
+        let mut run_counts = Vec::with_capacity(shapes.len());
         let mut mask_base = 0usize;
 
         #[cfg(test)]
@@ -6172,6 +6191,8 @@ impl SemVmProgram {
                     a_cross_off,
                     seal_squeeze,
                 });
+                #[cfg(test)]
+                run_counts.push((hid.len(), qs.len()));
                 mask_base += hs.slots().max(1);
                 all_claims.extend(hid);
                 all_sparse.extend(qs);
@@ -6278,6 +6299,8 @@ impl SemVmProgram {
             code_point_rho,
             opening_stmt_digest,
             coprocessors: cop_steps,
+            #[cfg(test)]
+            run_counts,
             pcs_view,
         })
     }
@@ -6362,6 +6385,9 @@ pub(crate) struct ExtractedChildZkTrace {
     pub code_point_rho: Vec<BinExt>,
     pub opening_stmt_digest: [u64; 4],
     pub coprocessors: Vec<ExtractedCoprocessorStep>,
+    /// Per coprocessor run, how many claims it returned and how many bank queries it stated.
+    #[cfg(test)]
+    pub run_counts: Vec<(usize, usize)>,
 }
 
 /// The arena as a link target: `2^(log_k - 1)` pair records (cons cells) of two words, entry `p`
@@ -6507,7 +6533,7 @@ impl Companion {
 // by nothing else (the mutation half of a refusal test).
 #[cfg(test)]
 thread_local! {
-    static SKIP_CHECK: core::cell::Cell<&'static str> = const { core::cell::Cell::new("") };
+    pub(crate) static SKIP_CHECK: core::cell::Cell<&'static str> = const { core::cell::Cell::new("") };
     /// A test's lie in the native executor: every static read by region `.0` of row `.2` of region
     /// `.1` has word `.3` of its values XORed with `.4`, and the run goes on from there (a forgery
     /// consistent everywhere but at the static links).
@@ -6937,6 +6963,41 @@ pub struct SemTransparentInner {
     pub wiring: WiringProof,
     /// Optional zero-column linear capability multiset channels ([`ChannelCo`]).
     pub channels: Vec<ChannelProof>,
+}
+
+impl SemTransparentInner {
+    /// The proofs carried per coprocessor family, in the order the coprocessors run (the wiring,
+    /// always one, left out).
+    fn components(&self) -> [usize; 12] {
+        let Self { regions, fields, arena_link, keccak, hash_link, intmul, exec_links, adjacent, perm, companions, aligned, wiring: _, channels } = self;
+        [
+            regions.num_regions(),
+            fields.len(),
+            usize::from(arena_link.is_some()),
+            usize::from(keccak.is_some()),
+            usize::from(hash_link.is_some()),
+            usize::from(intmul.is_some()),
+            exec_links.len(),
+            usize::from(adjacent.is_some()),
+            usize::from(perm.is_some()),
+            companions.len(),
+            usize::from(aligned.is_some()),
+            channels.len(),
+        ]
+    }
+
+    /// The proof carries exactly the coprocessors `expected` that the program and the trace shape
+    /// name, in the order of [`Self::components`]: every transparent verifier asks this before it
+    /// pairs coprocessors with proofs, since a pairing passes over a coprocessor without one.
+    fn check_components(&self, expected: [usize; 12]) -> Result<(), SemVmError> {
+        if self.components() != expected {
+            return Err(SemVmError::Rejected {
+                coprocessor: "shape".into(),
+                reason: "proof component presence mismatch".into(),
+            });
+        }
+        Ok(())
+    }
 }
 
 fn write_blob(out: &mut Vec<u8>, b: &[u8]) {
@@ -8141,6 +8202,51 @@ mod tests {
             let err = prove_verify(&prog, &e, "").expect_err(what);
             assert!(err.contains("adjacent_link"), "{what}: {err}");
             prove_verify(&prog, &e, "static").unwrap_or_else(|x| panic!("{what}: without the static links the lie verifies: {x}"));
+        }
+    }
+
+    /// The deferred verifier asks for every coprocessor the program and the trace shape name: the
+    /// run of `static_reads_lie`, whose answer is false and which only the static links refuse,
+    /// proved without them. The proof carries no adjacent link, and both verifiers refuse it for
+    /// that.
+    #[test]
+    fn a_deferred_proof_without_a_named_coprocessor_is_refused() {
+        use dsig_slab::carried_public::CarriedMatrixAccumulator;
+
+        let prog = SemVmProgram::embedded_static_reads().unwrap();
+        let (n, s0) = (7u64, 0x0123_4567_89ab_cdefu64);
+        let e = static_reads_lie(&prog, n, s0, (2, 1, 3, 6, 1 << 40));
+        assert_ne!(e.statement.ret0, static_reads_ref(n, s0), "the answer is false");
+        let policy = SemBinPcsPolicy::new(BinTarget::Everyday80, dsig_binfield::Destination::Offchain);
+        SKIP_CHECK.with(|c| c.set("static+adjacent+exec+table"));
+        let made = (|| {
+            let table = prog.assemble_plain_table(&e, false)?;
+            let proof = prog.prove(SemProveInput::PlainTable { statement: &e.statement, table }, &SemProveOptions::new(policy, [7; 32]))?;
+            let (advice, _) = prog.collect_binpcs_deferred_advice(&e.statement, &policy, &proof)?;
+            Ok::<_, SemVmError>((proof, advice))
+        })();
+        SKIP_CHECK.with(|c| c.set(""));
+        let (proof, advice) = made.unwrap();
+        assert!(proof.inner.adjacent.is_none());
+
+        let missing = |e: SemVmError| assert!(format!("{e:?}").contains("presence mismatch"), "{e:?}");
+        missing(prog.verify(&e.statement, &proof, &policy).expect_err("the eager verifier"));
+        missing(prog.collect_binpcs_deferred_advice(&e.statement, &policy, &proof).map(|_| ()).expect_err("the advice"));
+        let mut acc = CarriedMatrixAccumulator::new();
+        match prog.verify_binpcs_deferred(&e.statement, &policy, &proof, &advice, true, &mut acc) {
+            Err(e) => {
+                acc.discard_on_error();
+                missing(e);
+            }
+            Ok((_, oracles)) => {
+                let mut pending = acc.into_grouped_by_matrix();
+                for oracle in oracles {
+                    if !pending.claims_for(&oracle.matrix_id()).is_empty() {
+                        pending.decide(&*oracle).unwrap();
+                    }
+                }
+                panic!("the deferred verifier accepted a false answer, every carried claim decided: {}", pending.is_empty());
+            }
         }
     }
 

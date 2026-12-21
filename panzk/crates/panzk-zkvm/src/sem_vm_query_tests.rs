@@ -412,9 +412,10 @@ fn query_phase_refuses_the_tampered_openings() {
     assert_eq!(exec(&r.prog, lay_out(r.tx_arena, &r.qp, &r.adv)).statement.outcome, SemOutcome::Trap, "a descriptor not the row's");
 }
 
-/// Build an otherwise-valid `c13` opening with `pow_nonce = 1` (at `pow_bits = 0`): every
-/// transcript, field, leaf, Merkle, and codeword check is honest, so ONLY `ck.nonce` refuses it.
-fn c13_with_nonzero_nonce() -> Kat {
+/// A `c13` opening (`pow_bits = 0`) carrying `nonce`, its query openings recomputed at the queries
+/// that nonce draws: every transcript, field, leaf, Merkle and codeword check is honest, so the
+/// native verifier accepts it at nonce `0`, and at any other only `ck.nonce` refuses it.
+fn c13_with_nonce(nonce: u64) -> Kat {
     use dsig_field::rng::SplitMix64;
     let mut rng = SplitMix64::new(0xC13_0001);
     let p = BinPcsParams::for_target(13, BinTarget::Classical128).unwrap();
@@ -427,7 +428,7 @@ fn c13_with_nonzero_nonce() -> Kat {
     let claims = vec![(z, v)];
     let proto = b"binpcs-kat/c13".to_vec();
     let mut proof = dsig_binfield::pcs::open(&p, &state, &claims, &mut BinTranscript::new(&proto)).unwrap();
-    proof.pow_nonce = 1;
+    proof.pow_nonce = nonce;
     let mut k = kat_of(proto.clone(), &p, &comm.root, &claims, &proof, None);
     let (_, native) = replay(&k, &p);
     let plan = tx_plan(C13.tx);
@@ -477,7 +478,8 @@ fn c13_with_nonzero_nonce() -> Kat {
     proof.openings[0] = TreeOpening { base_fibers, ext_fibers: Vec::new(), siblings: tree0.open(&qs_usize) };
     assert_eq!(
         dsig_binfield::pcs::verify(&p, &comm, &claims, &proof, &mut BinTranscript::new(&proto)),
-        Err(dsig_binfield::pcs::BinPcsError::Shape)
+        if nonce == 0 { Ok(()) } else { Err(dsig_binfield::pcs::BinPcsError::Refused) },
+        "nonce {nonce}"
     );
     k.proof = proof.to_bytes();
     k
@@ -510,8 +512,11 @@ fn query_phase_run_proves_and_each_check_refuses_its_forgery() {
     adv.stages[0].sibs.push([5; 6]);
     adv.stages[0].nsib += 1;
     forgeries.push(("sib", lay_out(r.tx_arena.clone(), &r.qp, &adv), include_bytes!("../artifacts/sem_vm/vp_c13_nosib.sembook")));
-    // 5. Nonzero nonce at a row without grinding (all Merkle/field checks consistent with nonce = 1).
-    let (rn, _, _) = the_case(&C13, &c13_with_nonzero_nonce(), None).unwrap();
+    // 5. Nonzero nonce at a row without grinding (all Merkle/field checks consistent with nonce = 1):
+    // the same opening at nonce 0 runs.
+    let (r0, _, _) = the_case(&C13, &c13_with_nonce(0), None).unwrap();
+    assert_eq!(exec(&r.prog, lay_out(r0.tx_arena, &r0.qp, &r0.adv)).statement.outcome, SemOutcome::Ok, "nonce 0");
+    let (rn, _, _) = the_case(&C13, &c13_with_nonce(1), None).unwrap();
     forgeries.push(("nonce", lay_out(rn.tx_arena, &rn.qp, &rn.adv), include_bytes!("../artifacts/sem_vm/vp_c13_nononce.sembook")));
     for (what, a, without) in forgeries {
         assert_ne!(a, a0, "{what}");

@@ -5098,6 +5098,19 @@ mod tests {
             BinPcsError::Pow,
             "a changed nonce",
         );
+        // Without grinding the nonce is zero, and any other is refused as a shape.
+        let free = BinPcsParams::new(15, 4, 3, BinTarget::Everyday80).unwrap();
+        assert_eq!(free.pow_bits, 0);
+        let (comm0, state0) = commit(&free, &words);
+        let mut stray = open(&free, &state0, &claims, &mut BinTranscript::new(b"pow-none")).unwrap();
+        verify(&free, &comm0, &claims, &stray, &mut BinTranscript::new(b"pow-none")).unwrap();
+        stray.pow_nonce = 1;
+        assert_refused_at::<BinExt>(
+            verify(&free, &comm0, &claims, &stray, &mut BinTranscript::new(b"pow-none")),
+            verify_replay(Binding::Bare, &free, &comm0, &claims, None, &stray, FiberWire::Full, &mut BinTranscript::new(b"pow-none")),
+            BinPcsError::Shape,
+            "a nonce where nothing is ground",
+        );
 
         // External "Prove-Your-Parent" consensus PoW round-trip + bad-header rejection.
         let header_prefix = b"block-header-v1:parent-hash-0123456789abcdef";
