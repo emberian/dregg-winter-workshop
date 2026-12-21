@@ -21,7 +21,9 @@ flags, the compute budget, the fee payer's validation
 words and the program's account rules. What stays a hypothesis is what only
 the bank decides: that it admits the transaction (`admit`) unseen by its
 status cache (`unseen`), that its accounts load (`hload`), that it holds the
-three accounts as recorded and the token program's ELF, that its rent
+three accounts as recorded and the token program's ELF (the program account
+and the program-data account of the upgradeable loader, as mainnet has held
+them since slot 419,472,000), that its rent
 sysvar makes an empty account of 28,827,387 lamports rent exempt (`exempt`),
 and the authority's data length and lamports; and the two certificates of
 the ELF (`rc`, `tc`), which `solana-lift-replay` checks on
@@ -86,8 +88,8 @@ set_option maxHeartbeats 4000000 in
 /-- **Mainnet slot 482,625,338, transaction 66, in the bank.** For every
     bank `b` that admits the transaction (unseen by its status cache), whose
     accounts load, holding the fee payer, the source and the destination as
-    mainnet recorded them before the transaction and the token program's ELF
-    (certified by `rc` and `tc`), whose rent sysvar makes the fee payer's
+    mainnet recorded them before the transaction and the token program under
+    the upgradeable loader (its ELF certified by `rc` and `tc`), whose rent sysvar makes the fee payer's
     balance after the fee rent exempt, and whose authority account is not a
     multisignature account and fits the runtime's limits: `Svm.executeTxn`
     executes the transaction without error; committing it is a run of its
@@ -98,7 +100,9 @@ set_option maxHeartbeats 4000000 in
 
     `hvas`, the bank's feature set: the leaf is proved for the copied single-buffer input of a
     runtime without `virtual_address_space_adjustments`. With that feature active the runtime
-    maps the input region by region and this theorem does not apply. -/
+    maps the input region by region and this theorem does not apply. Mainnet has had it active
+    since slot 473,472,000, before this slot, so the bank that executed the transaction does not
+    meet `hvas`. -/
 theorem tx66_commit (b : Svm.SlotBank) (a : Svm.Admitted) {elf : ByteArray}
     (rc : RuntimeCertificate b.features elf) (tc : Decompile.SplToken.Certificate elf)
     (hvas : b.features.active .virtual_address_space_adjustments = false)
@@ -110,7 +114,18 @@ theorem tx66_commit (b : Svm.SlotBank) (a : Svm.Admitted) {elf : ByteArray}
     (exempt : Svm.rentExemptMinimum a.rent 0 ≤ 28827387)
     (heldSource : b.account sourceKey = some source)
     (heldDestination : b.account destinationKey = some destination)
-    (heldProgram : ∃ p, b.account tokenProgramKey = some p ∧ p.owner = Svm.Pubkey.bpfLoader ∧ p.data = elf)
+    {program programData : Svm.Account} {programDataKey : Svm.Pubkey} {deployedAt : Nat}
+    {upgradeAuthority : Option Svm.Pubkey}
+    (heldProgram : b.account tokenProgramKey = some program)
+    (programOwner : program.owner = Svm.Pubkey.bpfLoaderUpgradeable)
+    (programState : Svm.LoaderState.decode program.data = some (.program programDataKey))
+    (notListed : programDataKey ∉ txn.staticKeys)
+    (heldData : b.account programDataKey = some programData) (dataFunded : programData.lamports ≠ 0)
+    (dataOwner : programData.owner = Svm.Pubkey.bpfLoaderUpgradeable)
+    (dataMeta : Svm.programdataMetadataSize ≤ programData.data.size)
+    (dataState : Svm.LoaderState.decode programData.data = some (.programData deployedAt upgradeAuthority))
+    (deployedBefore : deployedAt < b.toBank.slot)
+    (dataElf : programData.data.extract Svm.programdataMetadataSize programData.data.size = elf)
     (authOrdinary : ((b.account authority).getD Svm.emptyAccount).data.size ≠ 355)
     (authSize : ((b.account authority).getD Svm.emptyAccount).data.size ≤ Svm.maxPermittedDataLength)
     (authLamports : ((b.account authority).getD Svm.emptyAccount).lamports < 2 ^ 64) :
@@ -215,10 +230,14 @@ theorem tx66_commit (b : Svm.SlotBank) (a : Svm.Admitted) {elf : ByteArray}
       Svm.Pubkey.tokenProgram auth :=
     ⟨by rw [wr]; decide +kernel, by rw [wr]; decide +kernel, rfl,
       by show (0 : Int) ≤ _; decide, authLamports⟩
-  obtain ⟨p, hp, howner, hdata⟩ := heldProgram
-  have pa : ProgramAccount (a.instructionContext txn 28827387) (txn.instrInfo a.writable ix) elf :=
-    ⟨⟨p, by rw [show (txn.instrInfo a.writable ix).programIdx = 4 from rfl, held 4 tokenProgramKey
-      (by decide) rfl, hp]; rfl, howner, hdata⟩⟩
+  have hprogAcc : (a.instructionContext txn 28827387).accounts[4]? = some program := by
+    rw [held 4 tokenProgramKey (by decide) rfl, heldProgram]; rfl
+  have dep : Deployed (a.executionEnv b.toBank (a.instructionContext txn 28827387).accounts)
+      (a.instructionContext txn 28827387) (txn.instrInfo a.writable ix) elf :=
+    .v3 program programData programDataKey deployedAt upgradeAuthority hprogAcc programOwner programState
+      (executableAccount_held a b.toBank txn _ hprogAcc programOwner programState
+        (by rw [keys]; exact notListed) heldData dataFunded)
+      dataOwner dataMeta dataState deployedBefore dataElf
   have prog : (a.instructionContext txn 28827387).programKey? (txn.instrInfo a.writable ix) =
       some Svm.Pubkey.tokenProgram := by
     show a.keys[4]? = _
@@ -228,7 +247,7 @@ theorem tx66_commit (b : Svm.SlotBank) (a : Svm.Admitted) {elf : ByteArray}
     (m := 0) rfl
     (fun j c hj h => by
       rw [Array.getElem?_eq_none (by show 1 ≤ j; omega)] at h; cases h)
-    (by decide) prog call src dst rules pa
+    (by decide) prog call src dst rules dep
     (by rw [bud.1]; decide) (by rw [bud.2.1]; exact Nat.le_refl _) (by rw [bud.2.1]; decide)
     (by rw [bud.1, bud.2.1]; decide +kernel)
   rw [after_eq, effect_recorded] at effIn cls

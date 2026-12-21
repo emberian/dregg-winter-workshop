@@ -163,7 +163,7 @@ theorem writeBack_other {t : Svm.TxnCtx} {instr : Svm.InstrInfo} {buf : ByteArra
 set_option maxHeartbeats 1000000 in
 /-- **A data-only instruction at the top level.** For an instruction whose
     positions are all first references resolving to `a i`, sent at the top
-    level to a certified program in a BPFLoader2 account whose key is not a
+    level to a certified deployed program (`Deployed`) whose key is not a
     precompile: if `Svm.bpfExecute` of the program on the transaction as the
     loader receives it (`cleared`) returns that transaction with its accounts
     written back, then `Svm.executeTopLevel` succeeds with that result, the
@@ -174,7 +174,7 @@ set_option maxHeartbeats 1000000 in
 theorem dataLeaf_executeTopLevel (env : Svm.ExecEnv) {elf : ByteArray}
     (rc : RuntimeCertificate env.features elf) {t : Svm.TxnCtx} {instr : Svm.InstrInfo}
     {pk : Svm.Pubkey} (prog : t.programKey? instr = some pk)
-    (plain : Svm.precompiles.contains pk = false) (pa : ProgramAccount t instr elf)
+    (plain : Svm.precompiles.contains pk = false) (dep : Deployed env t instr elf)
     (top : TopLevel t) (cu index : Nat) {a : Nat → Svm.Account}
     (fresh : ∀ i, i < instr.accounts.size →
       Svm.Serialize.duplicateOf instr.accounts i (instr.accounts.getD i default) = none)
@@ -186,9 +186,8 @@ theorem dataLeaf_executeTopLevel (env : Svm.ExecEnv) {elf : ByteArray}
     Svm.executeTopLevel env t instr cu index =
       ⟨{ writeBack (cleared t instr index) instr B' a instr.accounts.size with stack := [] }, cu',
         .ok ()⟩ := by
-  have pa' : ProgramAccount (pushed t instr index) instr elf := ⟨pa.account⟩
-  have hd := dispatch_certified (Svm.executeInstrN 4 env) env rc
-    (t := pushed t instr index) prog plain pa' cu
+  have hd := dispatch_deployed (Svm.executeInstrN 4 env) env rc
+    (t := pushed t instr index) prog plain (dep.congr rfl rfl) cu
   rw [hrun] at hd
   have key : (t.programKey? instr).isSome = true := by rw [prog]; rfl
   have hacc' : ∀ i, i < instr.accounts.size →
@@ -197,6 +196,56 @@ theorem dataLeaf_executeTopLevel (env : Svm.ExecEnv) {elf : ByteArray}
     (writeBack_stack _ _ _ _ _)
     (instrLamports_congr instr fun j =>
       writeBack_lamports hacc' (fresh_distinct fresh) _ (Nat.le_refl _) j)]
+
+/-! ## The program data the bank supplies -/
+
+/-- **The program data of an upgradeable program the transaction names.** When the instruction
+    context holds the program at position `i`, the transaction does not list its program-data
+    account `pd`, and the bank holds that account with lamports, the execution environment of the
+    transaction finds it: the `hpda` of `Deployed.v3`. -/
+theorem executableAccount_held (a : Svm.Admitted) (bank : Svm.Bank) (tx : Svm.Txn) (L : Nat)
+    {i : Nat} {p pda : Svm.Account} {pd : Svm.Pubkey}
+    (hp : (a.instructionContext tx L).accounts[i]? = some p)
+    (owner : p.owner = Svm.Pubkey.bpfLoaderUpgradeable)
+    (state : Svm.LoaderState.decode p.data = some (.program pd)) (unlisted : pd ∉ a.keys)
+    (held : bank.account pd = some pda) (funded : pda.lamports ≠ 0) :
+    (a.executionEnv bank (a.instructionContext tx L).accounts).executableAccount
+      (a.instructionContext tx L) pd = some pda := by
+  have none_ : (a.instructionContext tx L).keys.findIdx? (· = pd) = none := by
+    rw [Array.findIdx?_eq_none_iff]
+    intro x hx
+    simp only [decide_eq_false_iff_not]
+    rintro rfl
+    exact unlisted hx
+  have here : (pd, pda) ∈ (a.executionEnv bank (a.instructionContext tx L).accounts).executables := by
+    simp only [Svm.Admitted.executionEnv, Array.mem_filterMap]
+    exact ⟨p, Array.mem_of_getElem? hp, by simp [Svm.programDataOf, owner, state, unlisted, held]⟩
+  have only : ∀ q ∈ (a.executionEnv bank (a.instructionContext tx L).accounts).executables,
+      q.1 = pd → q = (pd, pda) := by
+    intro q hq e
+    simp only [Svm.Admitted.executionEnv, Array.mem_filterMap] at hq
+    obtain ⟨x, -, hx⟩ := hq
+    simp only [bind, Option.bind_eq_some_iff] at hx
+    obtain ⟨k, -, hx⟩ := hx
+    split at hx
+    · simp at hx
+    · simp only [Option.bind_eq_some_iff, pure, Option.some.injEq] at hx
+      obtain ⟨v, hv, eq⟩ := hx
+      subst eq
+      have key : k = pd := e
+      subst key
+      rw [held] at hv
+      cases hv
+      rfl
+  have found : (a.executionEnv bank (a.instructionContext tx L).accounts).executables.find? (·.1 = pd) =
+      some (pd, pda) := by
+    cases h : (a.executionEnv bank (a.instructionContext tx L).accounts).executables.find? (·.1 = pd) with
+    | none =>
+      rw [Array.find?_eq_none] at h
+      exact absurd (by simp) (h _ here)
+    | some q =>
+      rw [only q (Array.mem_of_find?_eq_some h) (by simpa using Array.find?_some h)]
+  simp [Svm.ExecEnv.executableAccount, none_, found, funded]
 
 /-! ## The transaction -/
 
@@ -234,7 +283,8 @@ theorem dataLeaf_executeAdmitted (bank : Svm.Bank) (tx : Svm.Txn) (a : Svm.Admit
     {pk : Svm.Pubkey}
     (prog : (a.instructionContext tx L).programKey? (tx.instrInfo a.writable ix) = some pk)
     (plain : Svm.precompiles.contains pk = false)
-    (pa : ProgramAccount (a.instructionContext tx L) (tx.instrInfo a.writable ix) elf)
+    (dep : Deployed (a.executionEnv bank (a.instructionContext tx L).accounts)
+      (a.instructionContext tx L) (tx.instrInfo a.writable ix) elf)
     {acc : Nat → Svm.Account}
     (fresh : ∀ i, i < (tx.instrInfo a.writable ix).accounts.size →
       Svm.Serialize.duplicateOf (tx.instrInfo a.writable ix).accounts i
@@ -274,7 +324,7 @@ theorem dataLeaf_executeAdmitted (bank : Svm.Bank) (tx : Svm.Txn) (a : Svm.Admit
     show tm.keys[instr.programIdx]? = _; rw [fkeys]; exact prog
   have hacc' : ∀ i, i < n → tm.accounts[idxOf instr i]? = some (acc i) := by
     intro i hi; rw [facc]; exact hacc i hi
-  have leaf := dataLeaf_executeTopLevel (a.executionEnv bank ctx.accounts) rc prog' plain ⟨by rw [facc]; exact pa.account⟩ top
+  have leaf := dataLeaf_executeTopLevel (a.executionEnv bank ctx.accounts) rc prog' plain (dep.congr facc fkeys) top
     (a.budget.unitLimit - Svm.computeBudgetUnits * m) m fresh hacc' hrun
   let W := writeBack (cleared tm instr m) instr B' acc n
   have hacc'' : ∀ i, i < n → (cleared tm instr m).accounts[idxOf instr i]? = some (acc i) := hacc'
@@ -354,7 +404,8 @@ theorem dataLeaf_commit (b : Svm.SlotBank) (tx : Svm.Txn) (a : Svm.Admitted) {el
     {pk : Svm.Pubkey}
     (prog : (a.instructionContext tx L).programKey? (tx.instrInfo a.writable ix) = some pk)
     (plain : Svm.precompiles.contains pk = false)
-    (pa : ProgramAccount (a.instructionContext tx L) (tx.instrInfo a.writable ix) elf)
+    (dep : Deployed (a.executionEnv b.toBank (a.instructionContext tx L).accounts)
+      (a.instructionContext tx L) (tx.instrInfo a.writable ix) elf)
     {acc : Nat → Svm.Account} {k : Nat → Svm.Pubkey}
     (fresh : ∀ i, i < (tx.instrInfo a.writable ix).accounts.size →
       Svm.Serialize.duplicateOf (tx.instrInfo a.writable ix).accounts i
@@ -407,7 +458,7 @@ theorem dataLeaf_commit (b : Svm.SlotBank) (tx : Svm.Txn) (a : Svm.Admitted) {el
     · exfalso; apply payer; rw [Array.getElem?_eq_none (by omega)]; rfl
     · exact p
   obtain ⟨t', exec, hafter⟩ := dataLeaf_executeAdmitted b.toBank tx a rc hfee hload hsize hpos hsys hix
-    budgetIxs room prog plain pa fresh hacc sizes hcu₀ hrun hcu₁
+    budgetIxs room prog plain dep fresh hacc sizes hcu₀ hrun hcu₁
   have ctx := instructionContext_accounts a tx L hsize hsys
   have written := writeBack_written (buf := B') hacc (fresh_distinct fresh) _ (Nat.le_refl _)
   obtain ⟨r, exec', runC, mem, cls, payerOf, payerIn⟩ := commit_of_after b tx a admit unseen exec

@@ -42,8 +42,9 @@ open Trjitt.Decompile.SplToken SolanaLift SolanaLift.Transfer
 /-- `sha256` of `spl_token.so` in trjitt's `corpus/mainnet.sha256`. -/
 def pinned : String := "8190d3f7ceb6cb7a7a8d8924bff89f9f611e15ce1f806f2b6237f3311a98f697"
 
-/-- Every feature active except `virtual_address_space_adjustments`, which is
-pending on mainnet (`Svm`'s `data/mainnet_features.json`). -/
+/-- Every feature active except `virtual_address_space_adjustments`: the runtime the
+Transfer and TransferChecked certificates are for. Mainnet has had that feature active
+since slot 473,472,000 (`Svm`'s `data/mainnet_features.json` is from slot 469,268,065). -/
 def features : Svm.FeatureSet := { active := fun g => g != Svm.Feature.virtual_address_space_adjustments }
 
 def amounts : List UInt64 := [250000, 1, 4242, 99999, 7, 123456, 3, 65536]

@@ -37,7 +37,7 @@ set_option maxHeartbeats 4000000 in
     as it was.
 
     The instance of `dataLeaf_commit` at `transfer_effect`. Hypotheses beyond
-    the leaf's (`TransferCall`, `TransferRules`, `ProgramAccount`, discharged
+    the leaf's (`TransferCall`, `TransferRules`, `Deployed`, discharged
     by the transaction and the bank's program account): `hfee`, `hload`
     (evaluations of `Svm.validateFeePayer` and `Svm.loadAccounts`), `hsys` (no
     instructions sysvar among the keys), `budgetIxs`, `room`, and the compute
@@ -66,7 +66,8 @@ theorem transfer_commit {s x tt : List Word} (rel : Relation transferStep ports 
       (view s x) n)
     (src : AccountWords k₀ a₀ (view s x) srcW) (dst : AccountWords k₁ a₁ (view s x) dstW)
     (rules : TransferRules (a.instructionContext tx L) (tx.instrInfo a.writable ix) pk a₂)
-    (pa : ProgramAccount (a.instructionContext tx L) (tx.instrInfo a.writable ix) elf)
+    (dep : Deployed (a.executionEnv b.toBank (a.instructionContext tx L).accounts)
+      (a.instructionContext tx L) (tx.instrInfo a.writable ix) elf)
     (hcu : a.budget.unitLimit < 2 ^ 63) (heap : 32768 ≤ a.budget.heapSize)
     (heapMax : a.budget.heapSize ≤ Svm.heapMax)
     (budget : Svm.heapCost a.budget.heapSize + 76 + Svm.computeBudgetUnits * (tx.instrs.size - 1) ≤
@@ -162,7 +163,7 @@ theorem transfer_commit {s x tt : List Word} (rel : Relation transferStep ports 
   have wr₁ := rules.writable₁
   rw [instrInfo_writable tx a.writable ix 1 (by omega)] at wr₁
   obtain ⟨r, exec, runC, held, mem, cls, payerOf⟩ := dataLeaf_commit b tx a rc admit unseen hfee hload hsys hix
-    budgetIxs room prog (rules.program ▸ token_not_precompile) pa (fun i hi => call.fresh i (by omega))
+    budgetIxs room prog (rules.program ▸ token_not_precompile) dep (fun i hi => call.fresh i (by omega))
     hacc hkey sizes (by rw [cb]; omega) run (by rw [heapEnv, cb]; omega)
   have bank₀ : b.account k₀ = some a₀ := by
     rw [show k₀ = transferAcc k₀ k₁ k₂ 0 from rfl, held 0 (by omega) ne₀]

@@ -550,7 +550,7 @@ set_option maxHeartbeats 4000000 in
     The instance of `dataLeaf_commit` at `checked_bpfExecute`. The source, the
     mint and the destination are owned by the token program, so none is the
     fee payer; the authority may be. Hypotheses beyond the leaf's
-    (`CheckedCall`, `CheckedRules`, `ProgramAccount`, discharged by the
+    (`CheckedCall`, `CheckedRules`, `Deployed`, discharged by the
     transaction and the bank's program account): `hfee`, `hload`
     (evaluations of `Svm.validateFeePayer` and `Svm.loadAccounts` on the
     bank), `hsys` (no instructions sysvar among the keys), `budgetIxs` and
@@ -576,7 +576,8 @@ theorem checked_commit {s x tt : List Word} (rel : Relation checkedStep checkedP
     (room : tx.instrs.size ≤ Svm.maxInstructionTraceLength)
     {pk : Svm.Pubkey}
     (prog : (a.instructionContext tx L).programKey? (tx.instrInfo a.writable ix) = some pk)
-    (pa : ProgramAccount (a.instructionContext tx L) (tx.instrInfo a.writable ix) elf)
+    (dep : Deployed (a.executionEnv b.toBank (a.instructionContext tx L).accounts)
+      (a.instructionContext tx L) (tx.instrInfo a.writable ix) elf)
     {acc : Nat → Svm.Account} {key : Nat → Svm.Pubkey} {n : UInt64}
     (call : CheckedCall (a.instructionContext tx L) (tx.instrInfo a.writable ix) acc key
       (checkedView s x) n)
@@ -674,7 +675,7 @@ theorem checked_commit {s x tt : List Word} (rel : Relation checkedStep checkedP
   have wr₂ := rules.writable₂
   rw [instrInfo_writable tx a.writable ix 2 (by omega)] at wr₂
   obtain ⟨r, exec, runC, held, mem, cls, payerOf⟩ := dataLeaf_commit b tx a rc admit unseen hfee hload hsys hix
-    budgetIxs room prog (rules.program ▸ token_not_precompile) pa call.fresh call.hacc call.hkey
+    budgetIxs room prog (rules.program ▸ token_not_precompile) dep call.fresh call.hacc call.hkey
     sizes (by rw [cb]; omega) run (by rw [heapEnv, cb]; omega)
   have bank : ∀ i, i < 3 → b.account (key i) = some (acc i) := fun i hi => by
     rw [held i (by omega) (token i hi), stored_live (live i hi)]

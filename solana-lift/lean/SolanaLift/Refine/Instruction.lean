@@ -6,10 +6,11 @@ import SolanaLift.Refine.Account
 `Svm.executeTopLevel` records the instruction in the trace, pushes it on the
 instruction stack, dispatches on the program's loader, pops, and checks that
 the instruction left the lamports of its accounts balanced. This file walks
-that path for a program held in a BPFLoader2 account whose bytes a
+that path for a deployed program (`Deployed`: held in a BPFLoader2 account,
+or in the program-data account of an upgradeable program) whose bytes a
 `RuntimeCertificate` certifies:
 
-* `dispatch_certified`: `Svm.dispatch` is `Svm.bpfExecute` of the certified
+* `dispatch_deployed`: `Svm.dispatch` is `Svm.bpfExecute` of the certified
   program on the transaction with its return data cleared;
 * `executeTopLevel_of_dispatch`: a top-level instruction whose dispatch
   succeeds, keeps the stack and the lamports of its accounts, succeeds with
@@ -38,41 +39,86 @@ theorem bpfLoaders_bpfLoader : Svm.bpfLoaders.contains Svm.Pubkey.bpfLoader = tr
 theorem token_not_precompile : Svm.precompiles.contains Svm.Pubkey.tokenProgram = false := by
   decide
 
-/-- The program account of a certified BPFLoader2 program: owned by that
-    loader, holding the certified bytes.
+theorem upgradeable_ne_native : Svm.Pubkey.bpfLoaderUpgradeable ≠ Svm.Pubkey.nativeLoader := by decide
 
-    Discharged by: the bank's account at the program's address. -/
-structure ProgramAccount (t : Svm.TxnCtx) (instr : Svm.InstrInfo) (elf : ByteArray) : Prop where
-  account : ∃ p, t.accounts[instr.programIdx]? = some p ∧ p.owner = Svm.Pubkey.bpfLoader ∧
-    p.data = elf
+theorem upgradeable_ne_deprecated : Svm.Pubkey.bpfLoaderUpgradeable ≠ Svm.Pubkey.bpfLoaderDeprecated := by
+  decide
 
-/-- **Dispatch runs the certified program.** For a program in a BPFLoader2
-    account whose key is not a precompile, `Svm.dispatch` is `Svm.bpfExecute`
-    of the certified program, on the transaction with its return data
-    cleared. -/
-theorem dispatch_certified (invoke : Svm.Invoker) (env : Svm.ExecEnv) {elf : ByteArray}
+/-- The program account of a deployed program whose ELF is `elf`: a BPFLoader2 account holding
+    the ELF, or an upgradeable program whose program-data account was deployed before this slot
+    and holds it after its metadata. Mainnet's SPL Token is the second since slot 419,472,000
+    (SIMD-0266 installed the certified `spl_token.so` under the upgradeable loader).
+
+    Discharged by: the bank's accounts at the program's address and its program data
+    (`executableAccount_held` finds the latter). -/
+inductive Deployed (env : Svm.ExecEnv) (t : Svm.TxnCtx) (instr : Svm.InstrInfo) (elf : ByteArray) :
+    Prop where
+  | v2 (p : Svm.Account) (hp : t.accounts[instr.programIdx]? = some p)
+      (owner : p.owner = Svm.Pubkey.bpfLoader) (hdata : p.data = elf)
+  | v3 (p pda : Svm.Account) (pd : Svm.Pubkey) (slot : Nat) (auth : Option Svm.Pubkey)
+      (hp : t.accounts[instr.programIdx]? = some p) (owner : p.owner = Svm.Pubkey.bpfLoaderUpgradeable)
+      (hprog : Svm.LoaderState.decode p.data = some (.program pd))
+      (hpda : env.executableAccount t pd = some pda)
+      (powner : pda.owner = Svm.Pubkey.bpfLoaderUpgradeable)
+      (hmeta : Svm.programdataMetadataSize ≤ pda.data.size)
+      (hdata : Svm.LoaderState.decode pda.data = some (.programData slot auth))
+      (hslot : slot < env.slot)
+      (helf : pda.data.extract Svm.programdataMetadataSize pda.data.size = elf)
+
+/-- `Deployed` reads only the transaction's accounts and keys. -/
+theorem Deployed.congr {env : Svm.ExecEnv} {t t' : Svm.TxnCtx} {instr : Svm.InstrInfo} {elf : ByteArray}
+    (d : Deployed env t instr elf) (ha : t'.accounts = t.accounts) (hk : t'.keys = t.keys) :
+    Deployed env t' instr elf := by
+  cases d with
+  | v2 p hp owner hdata => exact .v2 p (by rw [ha]; exact hp) owner hdata
+  | v3 p pda pd slot auth hp owner hprog hpda powner hmeta hdata hslot helf =>
+    exact .v3 p pda pd slot auth (by rw [ha]; exact hp) owner hprog
+      (by simp only [Svm.ExecEnv.executableAccount, ha, hk]; exact hpda) powner hmeta hdata hslot helf
+
+/-- **Dispatch runs the certified program.** For a deployed program whose key is not a
+    precompile, `Svm.dispatch` is `Svm.bpfExecute` of the certified program on the transaction
+    with its return data cleared. -/
+theorem dispatch_deployed (invoke : Svm.Invoker) (env : Svm.ExecEnv) {elf : ByteArray}
     (rc : RuntimeCertificate env.features elf) {t : Svm.TxnCtx} {instr : Svm.InstrInfo}
     {pk : Svm.Pubkey} (prog : t.programKey? instr = some pk)
-    (plain : Svm.precompiles.contains pk = false) (pa : ProgramAccount t instr elf) (cu : Nat) :
+    (plain : Svm.precompiles.contains pk = false) (d : Deployed env t instr elf) (cu : Nat) :
     Svm.dispatch invoke env t instr cu =
       Svm.bpfExecute invoke env { t with returnData := {} } instr cu
         ⟨rc.loaded, rc.loaded.toProgram env.features⟩ false := by
-  obtain ⟨p, hp, howner, hdata⟩ := pa.account
   have prog' : Svm.TxnCtx.programKey? { t with returnData := {} } instr = some pk := prog
-  have ready : Svm.readyProgram env.features p =
-      some ⟨rc.loaded, rc.loaded.toProgram env.features⟩ := by
-    simp [Svm.readyProgram, Svm.loadProgram, howner, hdata, bpfLoader_ne_upgradeable, rc.load,
-      rc.valid, Except.toOption]
-  have image : Svm.ExecEnv.bpfImage? env { t with returnData := {} } p = some p := by
-    simp [Svm.ExecEnv.bpfImage?, howner, bpfLoader_ne_upgradeable]
-  have loader : Svm.bpfLoaderExecute invoke env { t with returnData := {} } instr cu =
-      Svm.bpfExecute invoke env { t with returnData := {} } instr cu
-        ⟨rc.loaded, rc.loaded.toProgram env.features⟩ false := by
-    simp [Svm.bpfLoaderExecute, prog', hp, howner, bpfLoader_ne_native,
-      bpfLoader_ne_deprecated, image, Svm.executeImage, ready]
   have plain' : pk ∉ Svm.precompiles := by simpa using plain
-  have mem : Svm.Pubkey.bpfLoader ∈ Svm.bpfLoaders := by decide
-  simp [Svm.dispatch, prog, hp, plain', howner, bpfLoader_ne_native, mem, loader]
+  cases d with
+  | v2 p hp howner hdata =>
+    have ready : Svm.readyProgram env.features p =
+        some ⟨rc.loaded, rc.loaded.toProgram env.features⟩ := by
+      simp [Svm.readyProgram, Svm.loadProgram, howner, hdata, bpfLoader_ne_upgradeable, rc.load,
+        rc.valid, Except.toOption]
+    have image : Svm.ExecEnv.bpfImage? env { t with returnData := {} } p = some p := by
+      simp [Svm.ExecEnv.bpfImage?, howner, bpfLoader_ne_upgradeable]
+    have loader : Svm.bpfLoaderExecute invoke env { t with returnData := {} } instr cu =
+        Svm.bpfExecute invoke env { t with returnData := {} } instr cu
+          ⟨rc.loaded, rc.loaded.toProgram env.features⟩ false := by
+      simp [Svm.bpfLoaderExecute, prog', hp, howner, bpfLoader_ne_native,
+        bpfLoader_ne_deprecated, image, Svm.executeImage, ready]
+    have mem : Svm.Pubkey.bpfLoader ∈ Svm.bpfLoaders := by decide
+    simp [Svm.dispatch, prog, hp, plain', howner, bpfLoader_ne_native, mem, loader]
+  | v3 p pda pd slot auth hp owner hprog hpda powner hmeta hdata hslot helf =>
+    have ready : Svm.readyProgram env.features pda =
+        some ⟨rc.loaded, rc.loaded.toProgram env.features⟩ := by
+      have hm : ¬ pda.data.size < Svm.programdataMetadataSize := by omega
+      simp [Svm.readyProgram, Svm.loadProgram, powner, hm, hdata, helf, rc.load, rc.valid,
+        Except.toOption]
+    have hpda' : env.executableAccount { t with returnData := {} } pd = some pda := hpda
+    have hm : ¬ pda.data.size < Svm.programdataMetadataSize := by omega
+    have image : Svm.ExecEnv.bpfImage? env { t with returnData := {} } p = some pda := by
+      simp [Svm.ExecEnv.bpfImage?, owner, hprog, hpda', hm, hdata, hslot]
+    have loader : Svm.bpfLoaderExecute invoke env { t with returnData := {} } instr cu =
+        Svm.bpfExecute invoke env { t with returnData := {} } instr cu
+          ⟨rc.loaded, rc.loaded.toProgram env.features⟩ false := by
+      simp [Svm.bpfLoaderExecute, prog', hp, owner, upgradeable_ne_native,
+        upgradeable_ne_deprecated, image, Svm.executeImage, ready]
+    have mem : Svm.Pubkey.bpfLoaderUpgradeable ∈ Svm.bpfLoaders := by decide
+    simp [Svm.dispatch, prog, hp, plain', owner, upgradeable_ne_native, mem, loader]
 
 /-! ## Push, pop and the lamport balance -/
 

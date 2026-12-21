@@ -11,9 +11,6 @@ that through the runtime's dispatch, the top-level instruction and the instructi
 ComputeBudget instructions (the shape of slot 482,658,242's transactions 104, 244, 528 and 56:
 the failing program's instruction first).
 
-* `Deployed`: the program account of a deployed program, owned by BPFLoader2 (holding the ELF)
-  or by the upgradeable loader (its program-data account, deployed before this slot, holding
-  it); `dispatch_deployed`: dispatch runs `Svm.bpfExecute` of the certified program.
 * `executeTopLevel_of_failedDispatch`: a top-level instruction whose dispatch fails fails with
   the same error and units.
 * `executeAdmitted_fail`, `executeTxn_fail`: an admitted transaction whose instruction `m`
@@ -84,74 +81,6 @@ theorem Same.resolves {t t' : Svm.TxnCtx} (h : Same t t') {instr : Svm.InstrInfo
 theorem Same.programKey {t t' : Svm.TxnCtx} (h : Same t t') (instr : Svm.InstrInfo) :
     t'.programKey? instr = t.programKey? instr := by
   simp only [Svm.TxnCtx.programKey?, h.keys]
-
-theorem Same.executableAccount {t t' : Svm.TxnCtx} (h : Same t t') (env : Svm.ExecEnv) (k : Svm.Pubkey) :
-    env.executableAccount t' k = env.executableAccount t k := by
-  simp only [Svm.ExecEnv.executableAccount, h.accounts, h.keys]
-
-/-! ## Dispatch of a deployed program -/
-
-/-- The program account of a deployed program whose ELF is `elf`: a BPFLoader2 account holding
-    the ELF, or an upgradeable program whose program-data account was deployed before this slot
-    and holds it after its metadata.
-
-    Discharged by: the bank's accounts at the program's address (and its program data). -/
-inductive Deployed (env : Svm.ExecEnv) (t : Svm.TxnCtx) (instr : Svm.InstrInfo) (elf : ByteArray) :
-    Prop where
-  | v2 (pa : ProgramAccount t instr elf)
-  | v3 (p pda : Svm.Account) (pd : Svm.Pubkey) (slot : Nat) (auth : Option Svm.Pubkey)
-      (hp : t.accounts[instr.programIdx]? = some p) (owner : p.owner = Svm.Pubkey.bpfLoaderUpgradeable)
-      (hprog : Svm.LoaderState.decode p.data = some (.program pd))
-      (hpda : env.executableAccount t pd = some pda)
-      (powner : pda.owner = Svm.Pubkey.bpfLoaderUpgradeable)
-      (hmeta : Svm.programdataMetadataSize ≤ pda.data.size)
-      (hdata : Svm.LoaderState.decode pda.data = some (.programData slot auth))
-      (hslot : slot < env.slot)
-      (helf : pda.data.extract Svm.programdataMetadataSize pda.data.size = elf)
-
-theorem Deployed.same {env : Svm.ExecEnv} {t t' : Svm.TxnCtx} {instr : Svm.InstrInfo} {elf : ByteArray}
-    (d : Deployed env t instr elf) (h : Same t t') : Deployed env t' instr elf := by
-  cases d with
-  | v2 pa => exact .v2 ⟨by rw [h.accounts]; exact pa.account⟩
-  | v3 p pda pd slot auth hp owner hprog hpda powner hmeta hdata hslot helf =>
-    exact .v3 p pda pd slot auth (by rw [h.accounts]; exact hp) owner hprog
-      (by rw [h.executableAccount]; exact hpda) powner hmeta hdata hslot helf
-
-theorem upgradeable_ne_native : Svm.Pubkey.bpfLoaderUpgradeable ≠ Svm.Pubkey.nativeLoader := by decide
-theorem upgradeable_ne_deprecated : Svm.Pubkey.bpfLoaderUpgradeable ≠ Svm.Pubkey.bpfLoaderDeprecated := by
-  decide
-
-/-- **Dispatch runs the certified program.** For a deployed program whose key is not a
-    precompile, `Svm.dispatch` is `Svm.bpfExecute` of the certified program on the transaction
-    with its return data cleared. -/
-theorem dispatch_deployed (invoke : Svm.Invoker) (env : Svm.ExecEnv) {elf : ByteArray}
-    (rc : RuntimeCertificate env.features elf) {t : Svm.TxnCtx} {instr : Svm.InstrInfo}
-    {pk : Svm.Pubkey} (prog : t.programKey? instr = some pk)
-    (plain : Svm.precompiles.contains pk = false) (d : Deployed env t instr elf) (cu : Nat) :
-    Svm.dispatch invoke env t instr cu =
-      Svm.bpfExecute invoke env { t with returnData := {} } instr cu
-        ⟨rc.loaded, rc.loaded.toProgram env.features⟩ false := by
-  cases d with
-  | v2 pa => exact dispatch_certified invoke env rc prog plain pa cu
-  | v3 p pda pd slot auth hp owner hprog hpda powner hmeta hdata hslot helf =>
-    have prog' : Svm.TxnCtx.programKey? { t with returnData := {} } instr = some pk := prog
-    have ready : Svm.readyProgram env.features pda =
-        some ⟨rc.loaded, rc.loaded.toProgram env.features⟩ := by
-      have hm : ¬ pda.data.size < Svm.programdataMetadataSize := by omega
-      simp [Svm.readyProgram, Svm.loadProgram, powner, hm, hdata, helf, rc.load, rc.valid,
-        Except.toOption]
-    have hpda' : env.executableAccount { t with returnData := {} } pd = some pda := hpda
-    have hm : ¬ pda.data.size < Svm.programdataMetadataSize := by omega
-    have image : Svm.ExecEnv.bpfImage? env { t with returnData := {} } p = some pda := by
-      simp [Svm.ExecEnv.bpfImage?, owner, hprog, hpda', hm, hdata, hslot]
-    have loader : Svm.bpfLoaderExecute invoke env { t with returnData := {} } instr cu =
-        Svm.bpfExecute invoke env { t with returnData := {} } instr cu
-          ⟨rc.loaded, rc.loaded.toProgram env.features⟩ false := by
-      simp [Svm.bpfLoaderExecute, prog', hp, owner, upgradeable_ne_native,
-        upgradeable_ne_deprecated, image, Svm.executeImage, ready]
-    have plain' : pk ∉ Svm.precompiles := by simpa using plain
-    have mem : Svm.Pubkey.bpfLoaderUpgradeable ∈ Svm.bpfLoaders := by decide
-    simp [Svm.dispatch, prog, hp, plain', owner, upgradeable_ne_native, mem, loader]
 
 /-! ## A failing top-level instruction -/
 
@@ -375,7 +304,7 @@ theorem executeTxn_of_failLane (bank : Svm.Bank) (tx : Svm.Txn) (a : Svm.Admitte
   have same : Same ctx (cleared tm instr m) := ⟨facc, fkeys⟩
   have sameP : Same ctx (pushed tm instr m) := ⟨facc, fkeys⟩
   have prog' : (pushed tm instr m).programKey? instr = some pk := by rw [sameP.programKey]; exact prog
-  have hd := dispatch_deployed (Svm.executeInstrN 4 env) env rc prog' plain (dep.same sameP) cu₀
+  have hd := dispatch_deployed (Svm.executeInstrN 4 env) env rc prog' plain (dep.congr sameP.accounts sameP.keys) cu₀
   have fail := bpfExecute_fail_of_mappedLane (Svm.executeInstrN 4 env) env rc slots ran hc hL hs hp
     htpl hok hknownS hregs hstack hheap fm hco hgs (t := cleared tm instr m) rfl count
     (by rw [same.programKey]; exact prog) (same.resolves res) (by rw [same.shape]; exact hS)

@@ -27,9 +27,10 @@ and trjitt's harness at the top of its own shorter one, so `StateRel` does
 not hold at the start and `certifyRuntime` refuses them.
 
 `certifyRuntime` builds one; `solana-lift-replay` runs it on the pinned
-`spl_token.so`. With every feature active except the pending
+`spl_token.so`. With every feature active except
 `virtual_address_space_adjustments`, every field of `ProgRel` and all 12,826
-slots agree.
+slots agree. Mainnet has had that feature on since slot 473,472,000; the path
+certificates below are for a runtime without it.
 -/
 
 namespace SolanaLift.Refine

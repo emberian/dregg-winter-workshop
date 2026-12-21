@@ -218,7 +218,7 @@ theorem executeTxn_of_chain (bank : Svm.Bank) (tx : Svm.Txn) (a : Svm.Admitted)
   have same : Same ctx (cleared tm instr m) := ⟨facc, fkeys⟩
   have sameP : Same ctx (pushed tm instr m) := ⟨facc, fkeys⟩
   have prog' : (pushed tm instr m).programKey? instr = some pk := by rw [sameP.programKey]; exact prog
-  have hd := dispatch_deployed (Svm.executeInstrN 4 env) env rc prog' plain (dep.same sameP) cu₀
+  have hd := dispatch_deployed (Svm.executeInstrN 4 env) env rc prog' plain (dep.congr sameP.accounts sameP.keys) cu₀
   have hb := bpfExecute_of_mappedChain (Svm.executeInstrN 4 env) env rc slots hchain htpl hok hknownS
     hregs hstack hheap fm hco hgs (t := cleared tm instr m) rfl count (by rw [same.programKey]; exact prog)
     (same.resolves res) (by rw [same.shape]; exact hS) (fun k hk => by rw [same.canChange]; exact hW k hk)
