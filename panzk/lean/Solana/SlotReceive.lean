@@ -47,20 +47,26 @@ signature count, the offset of its signers' keys and of its signatures. Legacy a
 short-vec of signatures before the message, whose header's first byte counts them and whose
 short-vec of account keys follows the three header bytes; v1 (first byte `0x81`, SIMD-0385) puts
 the message first, its signature count at byte 1, its key count at byte 41 and its keys at byte 42,
-and the signatures after it. The signers are the message's first keys. -/
+and the signatures after it. The signers are the message's first keys.
+
+A transaction has at least one signature (its fee payer's; Agave's sanitizer refuses a message
+whose header counts none). Bytes that count none are refused here: they would add an entry to the
+block's transactions that no signature check and no proof-of-history mixin speaks of. -/
 def layout (t : Bytes) : Option (Bytes × Nat × Nat × Nat) :=
   if t.getD 0 0 = 0x81 then
     let nsig := (t.getD 1 0).toNat
     let nkeys := (t.getD 41 0).toNat
-    if nsig ≤ nkeys ∧ 42 + 32 * nkeys + 64 * nsig ≤ t.length then
+    if 0 < nsig ∧ nsig ≤ nkeys ∧ 42 + 32 * nkeys + 64 * nsig ≤ t.length then
       some (t.take (t.length - 64 * nsig), nsig, 42, t.length - 64 * nsig)
     else none
   else
-    let (nsig, p) := shortVec t 0
+    let nsig := (shortVec t 0).1
+    let p := (shortVec t 0).2
     let m := p + 64 * nsig
     let h := if t.getD m 0 = 0x80 then m + 1 else m
-    let (nkeys, q) := shortVec t (h + 3)
-    if (t.getD h 0).toNat = nsig ∧ nsig ≤ nkeys ∧ q + 32 * nkeys ≤ t.length then
+    let nkeys := (shortVec t (h + 3)).1
+    let q := (shortVec t (h + 3)).2
+    if 0 < nsig ∧ (t.getD h 0).toNat = nsig ∧ nsig ≤ nkeys ∧ q + 32 * nkeys ≤ t.length then
       some (t.drop m, nsig, q, p)
     else none
 
@@ -68,6 +74,19 @@ def layout (t : Bytes) : Option (Bytes × Nat × Nat × Nat) :=
 def parse (t : Bytes) : Option Signed :=
   (layout t).map fun (msg, n, ko, so) =>
     ⟨msg, (List.range n).map fun j => slice t (ko + 32 * j) 32, (List.range n).map fun j => slice t (so + 64 * j) 64⟩
+
+/-- A parsed transaction has a signature, and as many signers as signatures. -/
+theorem parse_signed {t : Bytes} {s : Signed} (h : parse t = some s) :
+    0 < s.sigs.length ∧ s.keys.length = s.sigs.length := by
+  simp only [parse, Option.map_eq_some_iff] at h
+  obtain ⟨⟨msg, n, ko, so⟩, hl, rfl⟩ := h
+  have pos : 0 < n := by
+    unfold layout at hl
+    split at hl <;>
+    · simp only [Option.ite_none_right_eq_some, Option.some.injEq, Prod.mk.injEq] at hl
+      obtain ⟨c, -, rfl, -⟩ := hl
+      exact c.1
+  simpa using pos
 
 /-- The batch's signatures of a transaction, in Link's order: message, signer, signature. -/
 def Signed.items (s : Signed) : List (Bytes × Bytes × Bytes) :=
@@ -197,7 +216,7 @@ Input, little-endian (`SLOTRCV1`):
   `u8`), from which `admitted` takes the voters; the parent bank hash (32) and its last blockhash (32);
 * the receipt's shared fields (`solana_slot::SlotReceipt`'s consensus section): the certificate
   (slot `u64`, BlockId 32, the notarize aggregate, a flag and the finalize aggregate; an aggregate is
-  `u32` bit count, one byte a bit, signature 96); the opening (parent slot `u64`, parent BlockId 32,
+  `u32` bit count, one byte a bit, signature 96; the flag and every bit is the byte `0` or `1`); the opening (parent slot `u64`, parent BlockId 32,
   `u32` count of 20-byte batch roots, five shreds each header 24, `u32` body length, body, chained
   root 32, six 20-byte siblings); the entries (`u32` count, each `num_hashes` `u64`, hash 32,
   `u32` transaction count, each transaction `u16` length and bytes).
@@ -226,9 +245,16 @@ def many {α : Type} (n : Nat) (f : Reader α) : Reader (List α) := do
   for _ in [0:n] do out := out.push (← f)
   return out.toList
 
+/-- A flag of the receipt: one byte, `0` or `1`. Any other byte is refused, so a receipt's flags
+and inclusion bits have one byte form. -/
+def flag : Reader Bool := do
+  let b ← le 1
+  unless b ≤ 1 do throw s!"a flag byte is {b}, not 0 or 1"
+  return b == 1
+
 def aggregate : Reader Votor.Aggregate := do
   let n ← le 4
-  let bits ← many n (return (← le 1) == 1)
+  let bits ← many n flag
   return ⟨bits, PanZk.Passkey.beNat (← bytes 96)⟩
 
 def packet : Reader AlpenglowBlock.Packet := do
@@ -261,7 +287,7 @@ def input : Reader (Held × SlotReceipt) := do
   let slot ← le 8
   let block ← bytes 32
   let notar ← aggregate
-  let finalize ← if (← le 1) == 1 then some <$> aggregate else pure none
+  let finalize ← if ← flag then some <$> aggregate else pure none
   let parentSlot ← le 8
   let parentId ← bytes 32
   let roots ← many (← le 4) (bytes 20)

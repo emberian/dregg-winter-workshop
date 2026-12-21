@@ -3,8 +3,17 @@
 //!
 //! ```sh
 //! slot-receipt prove   --root <repo> --slot 482658308 --carrier 482658310 --bank-dir <dirs> -o <file>
-//! slot-receipt receive <file> --root <repo> --slot 482658308 --carrier 482658310 --bank-dir <dirs> [--repeat N]
+//!                      [--level everyday-80|standard-128] [--deterministic-seed N]
+//! slot-receipt receive <file> --root <repo> --slot 482658308 --carrier 482658310 --bank-dir <dirs>
+//!                      [--level everyday-80|standard-128] [--repeat N]
 //! ```
+//!
+//! `--level` is the receipt's security level ([`panzk_zkvm::solana_slot::Level`]; `everyday-80`
+//! when absent): the prover's and the receiver's must be the same, and a receiver refuses a receipt
+//! of the other level. `prove` draws its proofs' randomness from the operating system
+//! (`XofRng::from_os`). `--deterministic-seed N` (a byte) replaces that with a fixed seed, so that
+//! two runs write the same bytes: for a measurement or a vector, never for a receipt that leaves
+//! the prover.
 //!
 //! `prove` reads the slot's captured data ([`Capture`]) and writes the receipt's bytes
 //! ([`SlotReceipt::to_bytes`]). `receive` reads only what a receiver holds from the same capture
@@ -24,7 +33,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use dsig_field::rng::XofRng;
-use panzk_zkvm::solana_slot::{Capture, ProveMs, Receiver};
+use panzk_zkvm::solana_slot::{Capture, Everyday80, Level, ProveMs, Receiver, Standard128};
 
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
@@ -34,7 +43,9 @@ struct Args {
     file: Option<PathBuf>,
     capture: Capture,
     repeat: usize,
-    seed: u8,
+    /// `Some` only under `--deterministic-seed`.
+    seed: Option<u8>,
+    standard128: bool,
 }
 
 fn args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
@@ -42,7 +53,8 @@ fn args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         file: None,
         capture: Capture { root: PathBuf::from("."), slot: 482_658_308, carrier: 482_658_310, bank_dirs: String::new() },
         repeat: 1,
-        seed: 0x5b,
+        seed: None,
+        standard128: false,
     };
     while let Some(x) = it.next() {
         let mut val = || it.next().ok_or(format!("{x} wants a value"));
@@ -52,7 +64,14 @@ fn args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             "--carrier" => a.capture.carrier = val()?.parse().map_err(|e| format!("--carrier: {e}"))?,
             "--bank-dir" => a.capture.bank_dirs = val()?,
             "--repeat" => a.repeat = val()?.parse().map_err(|e| format!("--repeat: {e}"))?,
-            "--seed" => a.seed = val()?.parse().map_err(|e| format!("--seed: {e}"))?,
+            "--deterministic-seed" => a.seed = Some(val()?.parse().map_err(|e| format!("--deterministic-seed: {e}"))?),
+            "--level" => {
+                a.standard128 = match val()?.as_str() {
+                    "everyday-80" | "80" => false,
+                    "standard-128" | "128" => true,
+                    l => return Err(format!("--level {l}: everyday-80 or standard-128")),
+                }
+            }
             "-o" => a.file = Some(PathBuf::from(val()?)),
             f if !f.starts_with('-') && a.file.is_none() => a.file = Some(PathBuf::from(f)),
             f => return Err(format!("unknown argument {f}")),
@@ -61,26 +80,36 @@ fn args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
     Ok(a)
 }
 
-fn prove(a: &Args) -> Result<(), String> {
+fn prove<L: Level>(a: &Args) -> Result<(), String> {
     let c = &a.capture;
     let out = a.file.as_ref().ok_or("prove wants -o <file>")?;
     let t = Instant::now();
     let ranks = c.ranks()?;
     let cert = c.certificate(c.carrier, ranks)?;
-    let prover = c.prover(ranks, &cert, c.bank()?)?;
+    let prover = c.prover::<L>(ranks, &cert, c.bank()?)?;
     let shared = c.shared(&cert, |_, _| ())?;
     let setup = t.elapsed().as_secs_f64();
-    let (receipt, ms) = prover.prove(shared, &mut XofRng::from_seed([a.seed; 32]))?;
+    let (mut rng, randomness) = match a.seed {
+        None => (XofRng::from_os().map_err(|e| format!("the operating system's randomness: {e}"))?, "the operating system's"),
+        Some(seed) => (XofRng::from_seed([seed; 32]), "a fixed seed (--deterministic-seed): reproducible, not for a receipt that leaves the prover"),
+    };
+    let (receipt, ms) = prover.prove(shared, &mut rng)?;
     let bytes = prover.receipt_bytes(&receipt);
     std::fs::write(out, &bytes).map_err(|e| format!("{}: {e}", out.display()))?;
-    println!("slot {} proved (layouts and inputs {setup:.1} s), {} bytes written to {}", c.slot, bytes.len(), out.display());
+    println!(
+        "slot {} proved at {} (layouts and inputs {setup:.1} s), {} bytes written to {}; randomness: {randomness}",
+        c.slot,
+        L::name(),
+        bytes.len(),
+        out.display()
+    );
     for (n, m) in ProveMs::NAMES.iter().zip(ms.0) {
         println!("  {n:<24} {m:>10.1} ms");
     }
     Ok(())
 }
 
-fn receive(a: &Args) -> Result<(), String> {
+fn receive<L: Level>(a: &Args) -> Result<(), String> {
     let c = &a.capture;
     let file = a.file.as_ref().ok_or("receive wants <file>")?;
     let t = Instant::now();
@@ -89,10 +118,12 @@ fn receive(a: &Args) -> Result<(), String> {
     let held = c.held(cert.shred_version.into())?;
     let held_bytes = held.byte_len();
     let slcl = c.bank()?.slcl;
-    let receiver = Receiver::new(held, ranks, &slcl)?;
+    let receiver = Receiver::<L>::new(held, ranks, &slcl)?;
     let setup = t.elapsed().as_secs_f64() * 1e3;
     println!(
-        "receiver: {held_bytes} B of schedule and checkpoint ({ranks} ranked voters), the bank key {} B; layouts {setup:.0} ms",
+        "receiver at {}: {held_bytes} B of schedule and checkpoint ({ranks} ranked voters), the bank key {} B (read from --bank-dir, \
+         not derived from the block's shape here); layouts {setup:.0} ms",
+        L::name(),
         slcl.len()
     );
     let receipt = std::fs::read(file).map_err(|e| format!("{}: {e}", file.display()))?;
@@ -139,9 +170,11 @@ fn receive(a: &Args) -> Result<(), String> {
 fn main() {
     let mut it = std::env::args().skip(1);
     let cmd = it.next().unwrap_or_default();
-    let r = args(it).and_then(|a| match cmd.as_str() {
-        "prove" => prove(&a),
-        "receive" => receive(&a),
+    let r = args(it).and_then(|a| match (cmd.as_str(), a.standard128) {
+        ("prove", false) => prove::<Everyday80>(&a),
+        ("prove", true) => prove::<Standard128>(&a),
+        ("receive", false) => receive::<Everyday80>(&a),
+        ("receive", true) => receive::<Standard128>(&a),
         _ => Err("usage: slot-receipt prove|receive ... (see the module doc)".into()),
     });
     if let Err(e) = r {

@@ -64,7 +64,7 @@ use dsig_sidecar::basefold::CircleP256Profile;
 use dsig_sidecar::bls12381::alpenglow::{FastCertificate, rank_map, solcap_rows};
 use dsig_sidecar::bls12381::witness::pairing_copy;
 use dsig_sidecar::bls12381::{cert_copies as cert_copies_of, BlsCertificate, BlsCertificatePublic, BlsEpoch, G2Coords, parse_witnesses};
-use panzk_zkvm::solana_slot::{Prover, hash_to_g2, wire_transactions};
+use panzk_zkvm::solana_slot::{hash_to_g2, wire_transactions};
 use dsig_sidecar::ed25519;
 use dsig_sidecar::fields::{Fp25519, FpBls381};
 use dsig_slab::slab_circuit::{
@@ -288,9 +288,9 @@ fn finality(slot: u64, rows: &mut Vec<Row>) {
 }
 
 /// Every signature of a block in `SVMWIRE1` form, in block order (signer key, signature `R || S`,
-/// signed message), and the transaction count: `solana_slot`'s readings of the wire.
+/// signed message), and the transaction count: the slot prover's readings of the wire.
 fn wire_signatures(b: &[u8]) -> (usize, Vec<([u8; 32], [u8; 64], Vec<u8>)>) {
-    (wire_transactions(b).unwrap().len(), Prover::wire_signatures(b).unwrap())
+    (wire_transactions(b).unwrap().len(), dsig_sidecar::ed25519::wire_signatures(b).unwrap())
 }
 
 /// The slot's Ed25519 signatures as one batch of the sidecar's circuit
