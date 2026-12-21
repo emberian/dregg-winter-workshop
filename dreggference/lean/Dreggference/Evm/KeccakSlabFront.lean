@@ -6,7 +6,8 @@ import Dreggference.Evm.KeccakSlabKernels
 
 Straight-line port of the `dsig-solana-wire/src/slab.rs` crank steps that check the AND-row
 constraint system of a `WPRG` verification key, for the `Everyday80` layout shared by the tiers
-`EvmUnique80` (3) and `EvmJohnson128` (4): `validate_proof_prefix`, `STEP_OUTER` (with
+`EvmUnique80` (3), `EvmJohnson128` (4) and `EvmJohnson106` (5), proof format 3:
+`validate_proof_prefix`, `STEP_OUTER` (with
 `STEP_OUTER_EQ` / `STEP_OUTER_CONST`), `STEP_PUB_AND_INNER`, `STEP_INNER_EQ`, `STEP_WPRG_WEIGHTS`
 with `STEP_WEIGHT_FOLD`, and `STEP_INNER_FINAL`. The cranked Rust splits these steps across
 Solana transactions; the sums they accumulate are the same here in one pass.
@@ -101,6 +102,7 @@ def dpK : Nat := fr 58
 def dpP11 : Nat := fr 59
 def dpPeq : Nat := fr 60
 def dpT : Nat := fr 61
+def fOutLam : Nat := fr 62     -- the outer mask's scalar
 
 /-- Word arrays. -/
 def mTauJ : Nat := 0x4800
@@ -339,10 +341,10 @@ def fPrefix (tier queriesEven queriesOdd pow : Nat) : EvmFn := {
     whileDo (eLt (eShl (pushNat 1) (ld hoWv)) (ld fNumWords)) (inc hoWv),
     sw hoRv (pushNat 4),
     whileDo (eLt (eShl (pushNat 1) (ld hoRv)) (ld rRows)) (inc hoRv),
-    -- proof header: "SLAB", version 2, tier, wv, rv, log_b = 0, reserved 0
+    -- proof header: "SLAB", format 3, tier, wv, rv, log_b = 0, reserved 0
     needF (eGe (ld rPLEN) (pushNat 46)) errProofFormat,
     needF (eEq (eShr (cd (ld rP0)) (pushNat 224)) (pushNat 0x534c4142)) errProofFormat,
-    needF (eEq (pByte 4) (pushNat 2)) errProofFormat,
+    needF (eEq (pByte 4) (pushNat 3)) errProofFormat,
     needF (eEq (pByte 5) (pushNat tier)) errTier,
     needF (eEq (pByte 6) (ld hoWv)) errProofFormat,
     needF (eEq (pByte 7) (ld hoRv)) errProofFormat,
@@ -391,7 +393,11 @@ def fPrefix (tier queriesEven queriesOdd pow : Nat) : EvmFn := {
 def absorbFrom (tag n : Nat) : EvmStmt :=
   seqList [sw rTag (pushNat tag), sw rCnt (pushNat n), .callFn fnTrAbsorbExtCd]
 
-/-- `STEP_OUTER`: transcript binding, the degree-3 outer zerocheck and its final evaluation. -/
+/-- `STEP_OUTER`: transcript binding, the masked degree-3 outer zerocheck and its final evaluation.
+The zerocheck runs on `eq (a b + c) + lambda g` for the committed outer mask `g`: the proof sends
+`g`'s hypercube sum before the rounds (the claim starts at `lambda` times it) and `g(r)` after the
+finals (the claim ends at `e (va vb + vc) + lambda g(r)`). `g(r)` and the outer point `r` go to
+the commitment phases, whose opening checks `g(r)` against the committed coefficients. -/
 def fOuter : EvmFn := {
   name := "_outer"
   body := seqList [
@@ -401,9 +407,12 @@ def fOuter : EvmFn := {
     sw rTag (pushNat 0x05), sw rU64 (pushNat 1), .callFn fnTrAbsorbU64,
     sw rTag (pushNat 0x03), sw rSrc (pushNat mDesc), sw rLen (pushNat 16), .callFn fnTrAbsorbMem,
     sw rTag (pushNat 0x04), sw rSrc (pAt (pushNat 12)), sw rLen (pushNat 32), .callFn fnTrAbsorbCd,
+    sw rSrc (pAt (ld rCUR)), readExt rClaim, absorbFrom 0x12 1,
+    .callFn fnTrChalNZ, sw fOutLam (ld rCh),
+    emul rClaim (ld fOutLam) (ld rClaim),
     fillChallenges mTauJ (pushNat 6),
     fillChallenges mTauI (ld hoRv),
-    sw rClaim (pushNat 0), sw rI (pushNat 0),
+    sw rI (pushNat 0),
     whileDo (eLt (ld rI) (eAdd (ld hoRv) (pushNat 7))) (seqList [
       sw rSrc (pAt (ld rCUR)),
       readExt rG0, readExt rG2, readExt rG3,
@@ -414,7 +423,9 @@ def fOuter : EvmFn := {
     sw rSrc (pAt (ld rCUR)),
     readExt rVa, readExt rVb, readExt rVc,
     absorbFrom 0x11 3,
+    sw rSrc (pAt (ld rCUR)), readExt hoZkGOut, absorbFrom 0x13 1,
     .callFn fnTrChalNZ, sw hoGamma (ld rCh),
+    mcopy (pushNat hoROut) (pushNat mROut) (eShl (eAdd (ld hoRv) (pushNat 7)) (pushNat 5)),
     sw fRRb (ldI mROut (eAdd (ld hoRv) (pushNat 6))),
     needF (eGt (ld fRRb) (pushNat 1)) errOuter,
     sw rScale (eXor (ld fRRb) (pushNat 1)),
@@ -424,7 +435,8 @@ def fOuter : EvmFn := {
     emul fT0 (ld fT0) (ld fT2),
     emul fT1 (ld rVa) (ld rVb),
     emul fT0 (ld fT0) (eXor (ld fT1) (ld rVc)),
-    needF (eEq (ld rClaim) (ld fT0)) errOuter,
+    emul fT1 (ld fOutLam) (ld hoZkGOut),
+    needF (eEq (ld rClaim) (eXor (ld fT0) (ld fT1))) errOuter,
     sw rEqDst (pushNat mEqRJ), sw rEqR (pushNat mROut), sw rEqN (pushNat 6), .callFn fnEqFill,
     emul fGamma2 (ld hoGamma) (ld hoGamma),
     emul fT0 (ld hoGamma) (ld rVb),

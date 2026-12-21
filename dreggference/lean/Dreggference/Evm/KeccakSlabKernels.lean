@@ -71,9 +71,9 @@ def mTR : Nat := 0x2000
 def mTREnd : Nat := 0x3000
 
 /-- Hand-off block between the constraint phases (`KeccakSlabFront`) and the commitment phases
-(`KeccakSlabPcs`): one word each, polynomial basis for field elements. If the verifier is split
-into two contracts, the first passes these `hoWords` words and the `eq(rho_j)` table to the
-second in calldata and the second copies them back to the same addresses. -/
+(`KeccakSlabPcs`): one word each, polynomial basis for field elements. The constraint contract
+passes these `hoWords` words to the commitment contract in calldata, which copies them back to the
+same addresses. -/
 def mHO : Nat := 0x3000
 def hoSegVal : Nat := mHO + 32 * 0
 def hoRhoB : Nat := mHO + 32 * 1
@@ -92,11 +92,18 @@ def hoQueries : Nat := mHO + 32 * 13
 def hoPow : Nat := mHO + 32 * 14
 def hoTier : Nat := mHO + 32 * 15
 def hoRoot0 : Nat := mHO + 32 * 16       -- 32-byte stage-0 root (proof bytes 12..44) as a word
+def hoZkGOut : Nat := mHO + 32 * 17      -- the outer mask at the outer point (`ST_ZK_G_OUT`)
 def hoRhoJ : Nat := mHO + 32 * 20        -- 6 words: rho[0..6]
 def hoRhoW : Nat := mHO + 32 * 26        -- up to 14 words: rho[6 .. 6 + wv]
-def hoWords : Nat := 40
+def hoROut : Nat := mHO + 32 * 40        -- up to 21 words: r_outer = r_j (6), r_i (rv), r_rb
+def hoWords : Nat := 61
+/-- Words of the commitment contract's `state` argument: the hand-off block, then the transcript
+state, the squeeze counter and the proof cursor. -/
+def stateWords : Nat := hoWords + 3
 /-- `eq(rho_j, ·)` over `0..64` (64 words; `SCR_EQ_RHO_J` after `STEP_PUB_AND_INNER`). -/
 def mEqRhoJ : Nat := 0x3800
+-- The hand-off block holds the longest outer point (`row_vars ≤ 14`) and ends below the tables.
+#guard hoROut + 32 * (6 + 14 + 1) = mHO + 32 * hoWords ∧ mHO + 32 * hoWords ≤ mEqRhoJ
 /-- `eq(r_j, ·)` over `0..64` (64 words; `SCR_EQ_R_J`). -/
 def mEqRJ : Nat := 0x3800 + 64 * 32
 /-- Free memory for the commitment phases starts here (`0x20000`, above the `phi` tables);

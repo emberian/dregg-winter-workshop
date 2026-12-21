@@ -9,10 +9,10 @@ Straight-line port of the `dsig-solana-wire/src/slab.rs` crank steps `STEP_RING_
 `STEP_BF_SUMCHECK`, `STEP_BF_WFINAL` (with the proof of work and the query draw),
 `STEP_TREE0_LEAVES`, `STEP_TREE0_MERKLE`, `STEP_INNER_TREES` and `STEP_FINAL_CHECK` for the
 `Ext3` / 32-byte Keccak-256 / 16-byte salt layout (`TierE80`: tiers `Everyday80` (1),
-`EvmUnique80` (3), `EvmJohnson128` (4), `EvmJohnson106` (5)).
+`EvmUnique80` (3), `EvmJohnson128` (4), `EvmJohnson106` (5)), proof format 3.
 
-Entry point `pcsVerify(uint256[43] state, bytes proof) returns (bool)`: words `0 .. 39` of `state`
-are the hand-off block `mHO` of the constraint phases (polynomial basis), words `40, 41, 42` the
+Entry point `pcsVerify(uint256[64] state, bytes proof) returns (bool)`: words `0 .. 60` of `state`
+are the hand-off block `mHO` of the constraint phases (polynomial basis), words `61, 62, 63` the
 transcript state, the squeeze counter and the proof cursor after `STEP_INNER_FINAL`. The BaseFold
 parameters are `BaseFoldParams::for_tier(tier, word_vars)` (`hoTier`, `hoWv`); the hand-off
 parameter words must agree with them.
@@ -50,6 +50,15 @@ then the `X` fold). The tower constants the Rust multiplies by (`X_0 .. X_5`, th
   polynomial is followed by one high coefficient: the final check adds
   `high · point(code_word_vars, pos >> final_vars)` at each query position. `W_rs` and the
   `W_final` dot product read only the `r`s and the low coefficients.
+* **Mask block (`zk_mask_weights_f`, `eval_zk_mask_final`).** The opening's target is
+  `LHS + μ g_in(ρ) + μ² g_out(r)`: the inner sum-check's mask at `ρ` and the outer zero-check's at
+  the outer point `r`. Both masks' coefficients are committed in one block of `512` slots at the
+  bottom of the upper half of the code: a slot is `(coefficient mod 64, limb, half)`, the inner
+  mask's `2 n_in + 1` coefficients from coefficient slot `0` and the outer mask's `3 n_out + 1`
+  from slot `48`, so the outer mask runs from the first half into the second. The block's weight
+  on the final polynomial is the multilinear extension of `μ mono_in(ρ)` and `μ² mono_out(r)` over
+  the coefficient index (`r_fold[0..6]`), times the limb weight (`r_fold[6], r_fold[7]`), the
+  half select (`r_fold[8]`) and `Π_(t ≥ 9) (1 + r_fold[t])`.
 -/
 
 namespace Dreggference.Evm.KeccakSlab.Pcs
@@ -137,7 +146,7 @@ def spreadModel (x : Nat) : Nat :=
 
 /-! ## 2. Memory map (all below the `phi` tables' end `0x20000`, so no extra expansion) -/
 
-def mHB : Nat := 0x3500          -- hash frame (0x300 bytes)
+-- 0x3000 .. 0x37A0 is the hand-off block `mHO`
 -- 0x3800 .. 0x4000 is the constraint phases' `eq(rho_j)` table, not read here
 def mBF : Nat := 0x3800          -- beta of every fold round (16)
 def mDel : Nat := 0x3A00         -- delta of the mask join
@@ -151,9 +160,9 @@ def mS : Nat := 0xCB00           -- s_u (64) / nibble tables (3 × 80, over mL1,
 def mNbA : Nat := 0xCB00
 def mNbB : Nat := 0xCB00 + 80 * 32
 def mNbC : Nat := 0xCB00 + 160 * 32
-def mL1 : Nat := 0xD300          -- layer buffer (64) / mask monomials
-def mL2 : Nat := 0xDB00          -- layer buffer (64) / suffix products
-def mK : Nat := 0xE300           -- conjugate constants (64) / table columns
+def mL1 : Nat := 0xD300          -- layer buffer (64) / mask monomials, first half of the block
+def mL2 : Nat := 0xDB00          -- layer buffer (64) / mask monomials, second half
+def mK : Nat := 0xE300           -- conjugate constants (64) / table columns / suffix products
 def mRF : Nat := 0xEB00          -- r_fold (16)
 def mZ : Nat := 0xED00           -- z chain (16)
 def mRoots : Nat := 0xEF00       -- roots (8)
@@ -249,7 +258,11 @@ def rTb : Nat := 0x3CC0
 def rTc : Nat := 0x3CE0
 def rBe0 : Nat := 0x3D00         -- the betas of a fiber's two folds
 def rBe1 : Nat := 0x3D20
-#guard mHP + 16 * 32 ≤ rSc ∧ rBe1 + 32 ≤ mA
+def mHB : Nat := 0x3E00          -- hash frame (0x200 bytes; the longest preimage is 97)
+#guard mHP + 16 * 32 ≤ rSc ∧ rBe1 + 32 ≤ mHB ∧ mHB + 0x200 ≤ mA
+-- The hand-off block ends below this module's first buffer; the two halves of the mask block's
+-- monomials are one array of 128 words.
+#guard mHO + 32 * hoWords ≤ mBF ∧ mL1 + 64 * 32 = mL2 ∧ mL2 + 64 * 32 = mK
 -- low slots (`0x40 ..`, below every DSL buffer)
 def xWo : Nat := 0x40
 def xWl : Nat := 0x60
@@ -548,7 +561,9 @@ def fRing : EvmFn := {
       emul rT1 (ld rT0) (ld rT1),
       sw rH (eXor (ld rT1) (ldD (ld rIn) (ld rJ))),
       sqrTo rT0 (ld rT0)]),
-    emul rT1 (ld rMu) (ld hoZkGEval),
+    -- both masks' evaluations join the target: `μ g_in(ρ) + μ² g_out(r) = μ (g_in + μ g_out)`
+    emul rT1 (ld rMu) (ld hoZkGOut),
+    emul rT1 (ld rMu) (eXor (ld rT1) (ld hoZkGEval)),
     sw rTgt (eXor (ld rH) (ld rT1))]
 }
 
@@ -626,7 +641,15 @@ def fW : EvmFn := {
       forR rJ (ld rZl) (sqrTo rT0 (ldI mZ (ld rJ)) |>.seq (swI mZ (ld rJ) (ld rT0)))])]
 }
 
-/-- `STEP_BF_WFINAL` up to the dot check: HVZK mask weight, xor transform, `Σ w_final h`. -/
+/-- `STEP_BF_WFINAL` up to the dot check: the mask block's weight, xor transform, `Σ w_final h`.
+
+The block's monomials are laid out as its coefficient slots, 128 words at `mL1` (the first half)
+and `mL2` (the second): the inner mask's `a0, d_k, c_k` monomials at `ρ` from slot `0`
+(`zk_mask_monomials_with`), and the outer mask's `a0, d_k, c_k, b_k` monomials at the outer point
+from slot `48`, each times `μ` (`zk_outer_mask_monomials_with`; the suffix products start at `μ`).
+Each half folds over `r_fold[0..6]`; with `F_0`, `F_1` the two folds, the weight on entry
+`n_final / 2` is `μ L (F_0 + r_8 (F_0 + F_1)) Π_(t ≥ 9) (1 + r_t)`, `L` the limb weight
+(`total_folds ≥ 9` in every row of `wvParams`, so the half select is always folded). -/
 def fWFin : EvmFn := {
   name := "_bf_wfinal"
   body := seqList [
@@ -634,19 +657,39 @@ def fWFin : EvmFn := {
     mcopy (pn mRho) (pn hoRhoJ) (eShl (eAdd (ld rWv) (pn 6)) (pn 5)),
     swI mRho (eAdd (ld rWv) (pn 6)) (ld hoRhoB),
     sw rM (eAdd (ld rWv) (pn 7)),
+    -- the first half is read whole: clear it (the second is folded on its leading entries)
+    calldataCopy (pn mL1) eCalldataSize (pn (64 * 32)),
+    -- inner monomials: slot 0 the product, 1 + i the product without rho_i, 1 + n + i rho_i times it
     sw rAcc (pn 1), sw rI (ld rM),
     whileDo (ld rI) (seqList [
-      dec rI, swI mL2 (ld rI) (ld rAcc), emul rAcc (ld rAcc) (ldI mRho (ld rI))]),
+      dec rI, swI mK (ld rI) (ld rAcc), emul rAcc (ld rAcc) (ldI mRho (ld rI))]),
     sw mL1 (ld rAcc),
     sw rT3 (pn 1),
     forR rI (ld rM) (seqList [
-      emul rT0 (ld rT3) (ldI mL2 (ld rI)),
+      emul rT0 (ld rT3) (ldI mK (ld rI)),
       swI mL1 (eAdd (ld rI) (pn 1)) (ld rT0),
       emul rT0 (ldI mRho (ld rI)) (ld rAcc),
       swI mL1 (eAdd (eAdd (ld rI) (pn 1)) (ld rM)) (ld rT0),
       emul rT3 (ld rT3) (ldI mRho (ld rI))]),
-    -- multilinear fold of the 2n + 1 monomials over r_fold[0..6]
-    sw rIn (pn mL1), sw rB (pn mRF), sw rM (eAdd (eShl (ld rM) (pn 1)) (pn 1)), .callFn fnFold6,
+    -- outer monomials times mu, from slot 48: n = 7 + rv variables `r_j ‖ r_i ‖ r_rb`
+    sw rP (eAdd (ld hoRv) (pn 7)),
+    sw rAcc (ld rMu), sw rI (ld rP),
+    whileDo (ld rI) (seqList [
+      dec rI, swI mK (ld rI) (ld rAcc), emul rAcc (ld rAcc) (ldI hoROut (ld rI))]),
+    sw (mL1 + 48 * 32) (ld rAcc),
+    sw rT3 (pn 1),
+    forR rI (ld rP) (seqList [
+      emul rT0 (ld rT3) (ldI mK (ld rI)),
+      swI (mL1 + 49 * 32) (ld rI) (ld rT0),
+      emul rT0 (ldI hoROut (ld rI)) (ld rAcc),
+      swI (mL1 + 49 * 32) (eAdd (ld rI) (ld rP)) (ld rT0),
+      emul rT0 (ldI hoROut (ld rI)) (ld rT0),
+      swI (mL1 + 49 * 32) (eAdd (ld rI) (eShl (ld rP) (pn 1))) (ld rT0),
+      emul rT3 (ld rT3) (ldI hoROut (ld rI))]),
+    -- multilinear fold of each half over r_fold[0..6]: 64 slots, then the outer mask's
+    -- 3 n + 1 - 16 slots of the second half
+    sw rIn (pn mL1), sw rB (pn mRF), sw rM (pn 64), .callFn fnFold6,
+    sw rIn (pn mL2), sw rB (pn mRF), sw rM (eSub (eMul (ld rP) (pn 3)) (pn 15)), .callFn fnFold6,
     -- limb basis: eq(r6 r7, 0) + eq(., 1) Y + eq(., 2) Y^2
     sw rT2 (ld (mRF + 6 * 32)), sw rT3 (ld (mRF + 7 * 32)),
     emul rT0 (eXor (pn 1) (ld rT2)) (eXor (pn 1) (ld rT3)),
@@ -656,9 +699,11 @@ def fWFin : EvmFn := {
     emul rT1 (eXor (pn 1) (ld rT2)) (ld rT3),
     emul rT1 (ld rT1) (pn (1 <<< 128)),
     sw rT0 (eXor (ld rT0) (ld rT1)),
-    emul rT0 (ld rT0) (ld mL1),
+    -- half select: F_0 + r_8 (F_0 + F_1)
+    emul rT1 (ld (mRF + 8 * 32)) (eXor (ld mL1) (ld mL2)),
+    emul rT0 (ld rT0) (eXor (ld rT1) (ld mL1)),
     sw rT1 (ld rMu),
-    sw rI (pn 8),
+    sw rI (pn 9),
     whileDo (eLt (ld rI) (ld rTf)) (seqList [emul rT1 (ld rT1) (ldI mOneR (ld rI)), inc rI]),
     emul rProd (ld rT1) (ld rT0),
     -- hyp = xor_transform(final_coeffs)
@@ -863,26 +908,35 @@ def tierWord : Nat :=
 #guard tierParams.all fun (t, lir, qe, qo, pw) => t < 6 && 0 < lir && lir < 256 && qe < 256 &&
   qo < 256 && pw < 256 && (tierWord >>> (32 * t)) % 2 ^ 32 == lir + 2 ^ 8 * qe + 2 ^ 16 * qo + 2 ^ 24 * pw
 #guard (tierWord >>> 0) % 256 == 0 && (tierWord >>> 64) % 256 == 0 && wvWord < 2 ^ 168
+-- The mask block's nine low variables (coefficient, limb, half) are all folded (`fWFin`).
+#guard wvParams.all fun (_, c, f, _) => 9 + f ≤ c
 
 def dbgAt (n : Nat) : EvmStmt := whenDo (eEq (ld rStop) (pn n)) (.callFn fnDbg)
+
+/-- Calldata offset of word `i` of the `state` argument. -/
+def cdState (i : Nat) : Nat := 4 + 32 * i
 
 /-- The commitment phases on the `(state, proof)` calldata. -/
 def fPcs : EvmFn := {
   name := "_pcs"
   body := seqList [
-    -- calldata: state words at 4, the `bytes` offset at 4 + 43 * 32
-    need (eGe eCalldataSize (pn 1412)) errProofFormat,
-    calldataCopy (pn mHO) (pn 4) (pn (40 * 32)),
-    sw rTRS (cd (pn 1284)), sw rTRC (cd (pn 1316)), sw rCUR (cd (pn 1348)),
-    sw rT0 (cd (pn 1380)),
+    -- calldata: the state words at 4, then the `bytes` offset
+    need (eGe eCalldataSize (pn (cdState stateWords + 32))) errProofFormat,
+    calldataCopy (pn mHO) (pn 4) (pn (hoWords * 32)),
+    sw rTRS (cd (pn (cdState hoWords))), sw rTRC (cd (pn (cdState (hoWords + 1)))),
+    sw rCUR (cd (pn (cdState (hoWords + 2)))),
+    sw rT0 (cd (pn (cdState stateWords))),
     need (eLt (ld rT0) eCalldataSize) errProofFormat,
     sw rPLEN (cd (eAdd (pn 4) (ld rT0))), sw rP0 (eAdd (pn 36) (ld rT0)),
     need (eAnd (eLt (ld rPLEN) (pn (2 ^ 32))) (eLe (eAdd (ld rP0) (ld rPLEN)) eCalldataSize)) errProofFormat,
     need (eAnd (eLt (ld rTRC) (pn (2 ^ 32))) (eLe (ld rCUR) (ld rPLEN))) errProofFormat,
     need (eGe (ld rPLEN) (pn 44)) errProofFormat,
-    -- field words are canonical packed Ext3
-    forR rI (pn 40) (whenDo (eOr (eLt (ld rI) (pn 6)) (eGt (ld rI) (pn 19)))
+    -- field words are canonical packed Ext3: every word but the parameters (6 .. 15), the root
+    -- (16) and the two unused words (18, 19)
+    forR rI (pn hoWords) (whenDo (eOr (eOr (eLt (ld rI) (pn 6)) (eGt (ld rI) (pn 19))) (eEq (ld rI) (pn 17)))
       (need (eLt (ldI mHO (ld rI)) (pn (2 ^ 192))) errProofFormat)),
+    -- row_vars = ceil log2 max(rows, 16), rows ≤ 2^14: the outer point has 7 + row_vars words
+    need (eLt (eSub (ld hoRv) (pn 4)) (pn 11)) errProofFormat,
     -- BaseFoldParams::for_tier(tier, wv), read from the packed rows
     need (eLt (eSub (ld hoWv) (pn 8)) (pn 7)) errProofFormat,
     sw rT0 (eShr (pn wvWord) (eMul (eSub (ld hoWv) (pn 8)) (pn 24))),
@@ -941,18 +995,19 @@ def pruneUnreached (p : EvmProg) : EvmProg :=
     (mark (Array.replicate p.fns.size false) p.main)
   { p with fns := p.fns.mapIdx fun i f => if live[i]! then f else { f with body := .skip } }
 
-/-- `pcsVerify(uint256[43] state, bytes proof) returns (bool)`; `pcsDebug(state, proof, stop)`
+/-- `pcsVerify(uint256[64] state, bytes proof) returns (bool)`; `pcsDebug(state, proof, stop)`
 returns the phase registers after phase `stop` (`1 ..= 7`). The kernels the commitment phases do
 not call (`mle`, `eq`, the memory and `u64` absorbs) are emptied. -/
 def keccakSlabPcsProg : EvmProg := pruneUnreached {
   fns := kernelFns ++ pcsFns
   main := selectorDispatch [
-    ("pcsVerify(uint256[43],bytes)", seqList [sw rStop (pn 0xff), .callFn fnPcs]),
-    ("pcsDebug(uint256[43],bytes,uint256)", seqList [sw rStop (cd (pn 1412)), .callFn fnPcs])
+    ("pcsVerify(uint256[64],bytes)", seqList [sw rStop (pn 0xff), .callFn fnPcs]),
+    ("pcsDebug(uint256[64],bytes,uint256)", seqList [sw rStop (cd (pn (cdState stateWords + 32))), .callFn fnPcs])
   ] (revertErr "InvalidTerms()")
 }
 
 #guard pcsFns.size + kernelCount - 1 == fnPcs
+#guard stateWords == 64
 #guard match keccakSlabPcsProg.compile with | .ok c => c.size ≤ maxCodeSize | .error _ => false
 
 /-! ## 7. Kernel test program -/

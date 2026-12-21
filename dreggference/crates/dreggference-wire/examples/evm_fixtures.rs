@@ -6,8 +6,9 @@
 //!
 //! Every proof is a complete, unbatched proof of the shipped circuit, proved and then verified
 //! here by the cranked `#![no_std]` verifier (`verify_crank_step`). Statement and proof tampers
-//! (one flipped bit in each proof region, a swapped nullifier pair, a changed public amount, a
-//! changed pool root, a wrong VK) are each re-verified and must be rejected.
+//! (one flipped bit in each proof region, in the outer mask's sum and in its evaluation, a swapped
+//! nullifier pair, a changed public amount, a changed pool root, a wrong VK) are each re-verified
+//! and must be rejected.
 //!
 //! ```text
 //! cargo run --release -p dreggference-wire --features std --example evm_fixtures -- <out_dir> [2] [12] [16] [b12] [b16]
@@ -15,7 +16,7 @@
 //! ```
 //!
 //! Files per `(circuit, tier)` (lower-case hex, no `0x`):
-//! * `<circuit>_<tier>.proof.hex`: the `SLAB` v2 proof bytes;
+//! * `<circuit>_<tier>.proof.hex`: the `SLAB` proof bytes (format `PROOF_VERSION`);
 //! * `<circuit>_<tier>.pubio.hex`: the batched public I/O section (`B = 1`: `num_pub u16 |
 //!   (word_idx u16, value u64) * num_pub`), also inside the proof after the header;
 //! * `<circuit>_<tier>.json`: digests, parameters, sizes, timings, verifier work counts;
@@ -46,7 +47,8 @@ use dsig_solana_wire::pcs::{BaseFoldParams, SolanaSecurityTier};
 use dsig_solana_wire::prover::{
     encode_vk_payload, extend_slbc_witness, prove_solana_slab_with_tier, LeanWprgBuilder, ProvedSlab,
 };
-use dsig_solana_wire::slab::{verify_crank_step, EXT3_CRANK_FIELDS, PROOF_HEADER_BYTES};
+use dsig_solana_wire::field::EXT3_BYTES;
+use dsig_solana_wire::slab::{verify_crank_step, EXT3_CRANK_FIELDS, PROOF_HEADER_BYTES, STEP_OUTER};
 use dsig_solana_wire::wire::*;
 use dsig_solana_wire::wprg::{LeanShiftOp, VkView};
 
@@ -241,7 +243,9 @@ fn shape_json(p: &BaseFoldParams) -> String {
 }
 
 /// One bit flip inside every proof region a verifier phase consumes, located by the proof cursor
-/// the honest verification recorded at each step transition, plus `root0`: `(name, offset)`.
+/// the honest verification recorded at each step transition, plus `root0`: `(name, offset)`. The
+/// outer step's region opens with the outer mask's hypercube sum and closes with its evaluation at
+/// the outer point; each gets a flip of its own beside the region's (which lands in a round).
 fn tamper_points(v: &Verified, first: usize) -> Vec<(String, usize)> {
     let mut pts = vec![("root0".to_string(), 12usize)];
     let mut start = first;
@@ -249,6 +253,10 @@ fn tamper_points(v: &Verified, first: usize) -> Vec<(String, usize)> {
         let end = *cur as usize;
         if end > start {
             pts.push((format!("{}_bytes_{start}_{end}", step_name(*step)), start + (end - start) / 2));
+            if *step == STEP_OUTER {
+                pts.push((format!("STEP_OUTER_mask_sum_{start}"), start));
+                pts.push((format!("STEP_OUTER_mask_eval_{}", end - EXT3_BYTES), end - 1));
+            }
             start = end;
         }
     }

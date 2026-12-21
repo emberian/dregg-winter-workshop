@@ -2,8 +2,8 @@
 pragma solidity ^0.8.24;
 
 /// @notice The commitment phases of the Lean-emitted `SolanaKeccakSlab` verifier
-///         (`KeccakSlabPcs.bin`, `pcsVerify(uint256[43],bytes)`) on real proofs (`test/fixtures`):
-///         ring switch, BaseFold sum-check, `W_final`, proof of work, query draw, the stage-0 and
+///         (`KeccakSlabPcs.bin`, `pcsVerify(uint256[64],bytes)`) on real format-3 proofs
+///         (`test/fixtures`): ring switch (both masks' evaluations in its target), BaseFold sum-check, `W_final`, proof of work, query draw, the stage-0 and
 ///         inner Merkle openings and the final-polynomial check. The hand-off state is seeded both
 ///         from the Rust crank state after `STEP_INNER_FINAL` (`*.kat.json`, tower basis carried to
 ///         the polynomial basis) and, for the tiers the constraint-phase contract serves, from its
@@ -22,8 +22,8 @@ interface PVm {
 }
 
 interface IPcs {
-    function pcsVerify(uint256[43] calldata state, bytes calldata proof) external view returns (bool);
-    function pcsDebug(uint256[43] calldata state, bytes calldata proof, uint256 stop)
+    function pcsVerify(uint256[64] calldata state, bytes calldata proof) external view returns (bool);
+    function pcsDebug(uint256[64] calldata state, bytes calldata proof, uint256 stop)
         external
         view
         returns (uint256[21] memory);
@@ -43,7 +43,7 @@ interface IFrontState {
     function frontState(bytes32 vkDigest, bytes32 statementsRoot, bytes calldata envelope)
         external
         view
-        returns (uint256[43] memory);
+        returns (uint256[64] memory);
 }
 
 contract KeccakSlabPcsTest {
@@ -130,7 +130,7 @@ contract KeccakSlabPcsTest {
     }
 
     /// The hand-off state from the Rust crank state after `STEP_INNER_FINAL`.
-    function katState(Fx memory f) internal view returns (uint256[43] memory st) {
+    function katState(Fx memory f) internal view returns (uint256[64] memory st) {
         string memory k = checkpoint(f.kat, "STEP_INNER_FINAL");
         st[0] = ext(hexField(f.kat, string.concat(k, ".seg_val")), 0);
         st[1] = ext(hexField(f.kat, string.concat(k, ".rho_b")), 0);
@@ -140,6 +140,8 @@ contract KeccakSlabPcsTest {
         st[5] = ext(hexField(f.kat, string.concat(k, ".gamma_word")), 0);
         uint256 wv = vm.parseJsonUint(f.meta, ".params.word_vars");
         st[6] = wv;
+        uint256 rv = uint256(uint8(f.proof[7]));
+        st[7] = rv;
         st[8] = vm.parseJsonUint(f.meta, ".params.code_word_vars");
         st[9] = vm.parseJsonUint(f.meta, ".params.pad_vars");
         st[10] = vm.parseJsonUint(f.meta, ".params.log_inv_rate");
@@ -149,15 +151,22 @@ contract KeccakSlabPcsTest {
         st[14] = vm.parseJsonUint(f.meta, ".params.pow_bits");
         st[15] = vm.parseJsonUint(f.meta, ".params.security_tier");
         st[16] = word32(f.proof, 12);
+        st[17] = ext(hexField(f.kat, string.concat(k, ".zk_g_out")), 0);
         bytes memory rhoJ = hexField(f.kat, string.concat(k, ".rho_j"));
         for (uint256 i = 0; i < 6; i++) st[20 + i] = ext(rhoJ, i);
         bytes memory rhoW = hexField(f.kat, string.concat(k, ".rho_w"));
         for (uint256 i = 0; i < wv; i++) st[26 + i] = ext(rhoW, i);
+        // the outer point: r_j (6), r_i (row_vars), r_rb
+        bytes memory rJ = hexField(f.kat, string.concat(k, ".r_j"));
+        for (uint256 i = 0; i < 6; i++) st[40 + i] = ext(rJ, i);
+        bytes memory rI = hexField(f.kat, string.concat(k, ".r_i"));
+        for (uint256 i = 0; i < rv; i++) st[46 + i] = ext(rI, i);
+        st[46 + rv] = ext(hexField(f.kat, string.concat(k, ".r_rb")), 0);
         bytes memory tr = hexField(f.kat, string.concat(k, ".transcript"));
-        st[40] = word32(tr, 0);
-        st[41] = uint256(uint8(tr[32])) | (uint256(uint8(tr[33])) << 8) | (uint256(uint8(tr[34])) << 16)
+        st[61] = word32(tr, 0);
+        st[62] = uint256(uint8(tr[32])) | (uint256(uint8(tr[33])) << 8) | (uint256(uint8(tr[34])) << 16)
             | (uint256(uint8(tr[35])) << 24);
-        st[42] = vm.parseJsonUint(f.kat, string.concat(k, ".proof_cursor"));
+        st[63] = vm.parseJsonUint(f.kat, string.concat(k, ".proof_cursor"));
     }
 
     function vkOf(string memory circuit) internal view returns (bytes memory) {
@@ -165,7 +174,7 @@ contract KeccakSlabPcsTest {
         return vm.readFileBinary(string.concat(FX, circuit, ".vk.bin"));
     }
 
-    function frontSeed(IFrontState front, string memory circuit, Fx memory f) internal view returns (uint256[43] memory) {
+    function frontSeed(IFrontState front, string memory circuit, Fx memory f) internal view returns (uint256[64] memory) {
         bytes32 vkd = bytes32(vm.parseBytes(string.concat("0x", vm.parseJsonString(f.meta, ".vk_digest"))));
         bytes32 str = bytes32(vm.parseBytes(string.concat("0x", vm.parseJsonString(f.meta, ".statements_root"))));
         return front.frontState(vkd, str, abi.encodePacked(uint32(vkOf(circuit).length), vkOf(circuit), f.proof));
@@ -173,7 +182,7 @@ contract KeccakSlabPcsTest {
 
     /* ---------------------------------------------------------------- runs */
 
-    function verify(string memory label, uint256[43] memory st, bytes memory proof) internal {
+    function verify(string memory label, uint256[64] memory st, bytes memory proof) internal {
         uint256 g0 = gasleft();
         bool ok = pcs.pcsVerify(st, proof);
         uint256 used = g0 - gasleft();
@@ -181,7 +190,7 @@ contract KeccakSlabPcsTest {
         emit log_named_uint(string.concat(label, " pcsVerify gas"), used);
     }
 
-    function expectReject(string memory what, uint256[43] memory st, bytes memory proof, uint256 code) internal view {
+    function expectReject(string memory what, uint256[64] memory st, bytes memory proof, uint256 code) internal view {
         (bool ok, bytes memory ret) =
             address(pcs).staticcall(abi.encodeWithSelector(IPcs.pcsVerify.selector, st, proof));
         if (ok || keccak256(ret) != keccak256(abi.encodeWithSignature("SlabReject(uint256)", code))) {
@@ -196,11 +205,10 @@ contract KeccakSlabPcsTest {
 
     function runFront(IFrontState front, string memory circuit, string memory tier) internal {
         Fx memory f = load(circuit, tier);
-        uint256[43] memory fs = frontSeed(front, circuit, f);
-        uint256[43] memory ks = katState(f);
-        // the two seeds agree on every word the commitment phases read
-        for (uint256 i = 0; i < 43; i++) {
-            if (i == 7 || (i > 16 && i < 20)) continue;
+        uint256[64] memory fs = frontSeed(front, circuit, f);
+        uint256[64] memory ks = katState(f);
+        // the two seeds agree on every word
+        for (uint256 i = 0; i < 64; i++) {
             if (fs[i] != ks[i]) revert Mismatch(string.concat("front vs kat word ", vm.toString(i)), fs[i], ks[i]);
         }
         verify(string.concat(circuit, " ", tier, " (front seed)"), fs, f.proof);
@@ -249,7 +257,7 @@ contract KeccakSlabPcsTest {
     /// The phase registers after the ring switch and the sum-check are the Rust crank state's.
     function test_checkpoints_smoke_evmjohnson128() public view {
         Fx memory f = load("smoke_and_row", "evmjohnson128");
-        uint256[43] memory st = katState(f);
+        uint256[64] memory st = katState(f);
         uint256[21] memory d = pcs.pcsDebug(st, f.proof, 1);
         string memory k = checkpoint(f.kat, "STEP_RING_SWITCH");
         checkTranscript(f.kat, k, d);
@@ -301,7 +309,7 @@ contract KeccakSlabPcsTest {
     /// One bit flip in each proof range of the commitment phases: the Rust's error code.
     function tampers(string memory circuit, string memory tier) internal view returns (uint256 n) {
         Fx memory f = load(circuit, tier);
-        uint256[43] memory st = katState(f);
+        uint256[64] memory st = katState(f);
         string[6] memory phases = [
             "bitflip_STEP_RING_SWITCH",
             "bitflip_STEP_BF_SUMCHECK",
@@ -346,8 +354,8 @@ contract KeccakSlabPcsTest {
 
     function test_state_and_proof_negatives_smoke_evmjohnson128() public view {
         Fx memory f = load("smoke_and_row", "evmjohnson128");
-        uint256[43] memory st = katState(f);
-        uint256 cur = st[42];
+        uint256[64] memory st = katState(f);
+        uint256 cur = st[63];
         // every element of the ring-switch vector s: the first and the last byte of the range
         bytes memory bad = bytes.concat(f.proof);
         bad[cur] = bad[cur] ^ 0x80;
@@ -365,20 +373,36 @@ contract KeccakSlabPcsTest {
         expectReject("truncated", st, shortP, 13);
         expectReject("trailing byte", st, bytes.concat(f.proof, hex"00"), 5);
         // the stage-0 root in the hand-off
-        uint256[43] memory s2 = st;
+        uint256[64] memory s2 = st;
         s2[16] ^= 1;
         expectReject("root0", s2, f.proof, 13);
         // the transcript state
         s2 = katState(f);
-        s2[40] ^= 1 << 200;
+        s2[61] ^= 1 << 200;
         expectReject("transcript state", s2, f.proof, 11);
-        // the ring-switch claim and the HVZK mask evaluation
+        // the ring-switch claim and the inner mask's evaluation
         s2 = katState(f);
         s2[0] ^= 1;
         expectReject("seg_val", s2, f.proof, 10);
         s2 = katState(f);
         s2[2] ^= 1;
         expectReject("zk_g_eval", s2, f.proof, 11);
+        // the outer mask: its evaluation, each coordinate of the outer point (r_j, r_i, r_rb) and
+        // the number of them. The opening holds the committed coefficients to all of these.
+        s2 = katState(f);
+        s2[17] ^= 1;
+        expectReject("zk_g_out", s2, f.proof, 11);
+        for (uint256 i = 0; i < 7 + st[7]; i++) {
+            s2 = katState(f);
+            s2[40 + i] ^= 1 << 70;
+            expectReject("r_outer", s2, f.proof, 11);
+        }
+        s2 = katState(f);
+        s2[7] += 1;
+        expectReject("row_vars + 1", s2, f.proof, 11);
+        s2 = katState(f);
+        s2[7] = 15;
+        expectReject("row_vars out of range", s2, f.proof, 5);
         // a rho_w coordinate
         s2 = katState(f);
         s2[26] ^= 1 << 70;
@@ -395,7 +419,7 @@ contract KeccakSlabPcsTest {
         expectReject("non-canonical rho_b", s2, f.proof, 5);
         // the cursor past the proof
         s2 = katState(f);
-        s2[42] = f.proof.length + 1;
+        s2[63] = f.proof.length + 1;
         expectReject("cursor", s2, f.proof, 5);
     }
 

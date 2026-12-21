@@ -6,7 +6,7 @@ import Dreggference.Evm.KeccakSlabTiers
 # `Dreggference.Evm.KeccakSlabVerifier` — `IDreggFiProofVerifier` for `SolanaKeccakSlab` proofs
 
 `verifyReceipt(bytes32 vkDigest, bytes32 statementsRoot, bytes envelope) returns (bool)` verifies
-one unbatched `SolanaKeccakSlab` v2 proof of a `WPRG` circuit at a fixed tier
+one unbatched `SolanaKeccakSlab` proof (format 3) of a `WPRG` circuit at a fixed tier
 (`KeccakSlabVerifierJ128`: `EvmJohnson128`, tier 4; `KeccakSlabVerifierU80`: `EvmUnique80`, tier 3;
 `KeccakSlabVerifierJ106`: `EvmJohnson106`, tier 5; their queries and grinding are `tierParams`),
 with `envelope = vkLen (4 B big-endian) ‖ vkPayload ‖ proof`.
@@ -14,7 +14,7 @@ with `envelope = vkLen (4 B big-endian) ‖ vkPayload ‖ proof`.
 The work is split at the coarse phase boundary between the constraint system and the
 polynomial commitment: this contract runs `KeccakSlabFront` (prefix, statement and VK binding,
 outer zerocheck, row constants, public I/O, inner sumcheck, `WPRG` weights, inner final check) and
-then `STATICCALL`s `KeccakSlabPcs` (`pcsVerify(uint256[43],bytes)`, configured once with
+then `STATICCALL`s `KeccakSlabPcs` (`pcsVerify(uint256[64],bytes)`, configured once with
 `initialize(address)`) with the hand-off block (`mHO`), the transcript state and the proof cursor.
 Every failure reverts with `SlabReject(code)` (the `dsig-solana-wire` error numbers), the
 commitment contract's revert data passed through unchanged.
@@ -46,19 +46,27 @@ def parseEnvelope : EvmStmt := seqList [
 /-- Storage slot of the `KeccakSlabPcs` address. -/
 def slotPcs : Nat := 0
 
-/-- Lay out `pcsVerify(state, proof)` at `mFrontBig`: selector, the 40 hand-off words, transcript
-state, counter, cursor, the `bytes` head and the proof. Leaves the size in `rKt`. -/
-def pcsCallData : EvmStmt := seqList [
-  mstore (pushNat mFrontBig) (pushWord (abiSelectorLeftWord "pcsVerify(uint256[43],bytes)")),
-  mcopy (pushNat (mFrontBig + 4)) (pushNat mHO) (pushNat (32 * hoWords)),
-  mstore (pushNat (mFrontBig + 4 + 32 * 40)) (ld rTRS),
-  mstore (pushNat (mFrontBig + 4 + 32 * 41)) (ld rTRC),
-  mstore (pushNat (mFrontBig + 4 + 32 * 42)) (ld rCUR),
-  mstore (pushNat (mFrontBig + 4 + 32 * 43)) (pushNat (32 * 44)),
-  mstore (pushNat (mFrontBig + 4 + 32 * 44)) (ld rPLEN),
-  mstore (eAdd (pushNat (mFrontBig + 4 + 32 * 45)) (ld rPLEN)) (pushNat 0),
-  calldataCopy (pushNat (mFrontBig + 4 + 32 * 45)) (ld rP0) (ld rPLEN),
-  sw rKt (eAdd (pushNat (4 + 32 * 45)) (eShl (eShr (eAdd (ld rPLEN) (pushNat 31)) (pushNat 5)) (pushNat 5)))]
+/-- The commitment contract's `state` at `dst`: the hand-off block, the transcript state, the
+squeeze counter and the proof cursor (`stateWords` words). -/
+def stateAt (dst : Nat) : EvmStmt := seqList [
+  mcopy (pushNat dst) (pushNat mHO) (pushNat (32 * hoWords)),
+  mstore (pushNat (dst + 32 * hoWords)) (ld rTRS),
+  mstore (pushNat (dst + 32 * (hoWords + 1))) (ld rTRC),
+  mstore (pushNat (dst + 32 * (hoWords + 2))) (ld rCUR)]
+
+/-- Lay out `pcsVerify(state, proof)` at `mFrontBig`: selector, the state, the `bytes` head and
+the proof. Leaves the size in `rKt`. -/
+def pcsCallData : EvmStmt :=
+  let head := mFrontBig + 4 + 32 * stateWords
+  seqList [
+    mstore (pushNat mFrontBig) (pushWord (abiSelectorLeftWord "pcsVerify(uint256[64],bytes)")),
+    stateAt (mFrontBig + 4),
+    mstore (pushNat head) (pushNat (32 * (stateWords + 1))),
+    mstore (pushNat (head + 32)) (ld rPLEN),
+    mstore (eAdd (pushNat (head + 64)) (ld rPLEN)) (pushNat 0),
+    calldataCopy (pushNat (head + 64)) (ld rP0) (ld rPLEN),
+    sw rKt (eAdd (pushNat (4 + 32 * (stateWords + 2)))
+      (eShl (eShr (eAdd (ld rPLEN) (pushNat 31)) (pushNat 5)) (pushNat 5)))]
 
 /-- `STATICCALL` the commitment contract; bubble its revert data; require it returned `1`. -/
 def callPcs : EvmStmt := seqList [
@@ -81,14 +89,11 @@ def keccakSlabVerifierProg (tier queriesEven queriesOdd pow : Nat) : EvmProg := 
   main := selectorDispatch [
     ("verifyReceipt(bytes32,bytes32,bytes)", seqList [
       parseEnvelope, frontRun, callPcs, returnWords [pushNat 1]]),
-    -- the hand-off block, transcript state, counter and cursor after the constraint phases
+    -- the commitment contract's state after the constraint phases (laid out above every register)
     ("frontState(bytes32,bytes32,bytes)", seqList [
       parseEnvelope, frontRun,
-      mcopy (pushNat 0x0c00) (pushNat mHO) (pushNat (32 * hoWords)),
-      mstore (pushNat (0x0c00 + 32 * 40)) (ld rTRS),
-      mstore (pushNat (0x0c00 + 32 * 41)) (ld rTRC),
-      mstore (pushNat (0x0c00 + 32 * 42)) (ld rCUR),
-      pushNat (32 * 43), pushNat 0x0c00, .halt .returnOp]),
+      stateAt mFrontBig,
+      pushNat (32 * stateWords), pushNat mFrontBig, .halt .returnOp]),
     ("initialize(address)", seqList [
       needF (eIsZero eCallvalue) errProofFormat,
       needF (eIsZero (eSload (pushNat slotPcs))) errProofFormat,
@@ -110,6 +115,8 @@ def keccakSlabVerifierJ128 : EvmProg := keccakSlabVerifierAt 4
 def keccakSlabVerifierU80 : EvmProg := keccakSlabVerifierAt 3
 def keccakSlabVerifierJ106 : EvmProg := keccakSlabVerifierAt 5
 
+-- The selector's array length is the state's.
+#guard stateWords == 64
 #guard match keccakSlabVerifierJ128.compile with | .ok c => c.size ≤ maxCodeSize | .error _ => false
 #guard match keccakSlabVerifierU80.compile with | .ok c => c.size ≤ maxCodeSize | .error _ => false
 #guard match keccakSlabVerifierJ106.compile with | .ok c => c.size ≤ maxCodeSize | .error _ => false
