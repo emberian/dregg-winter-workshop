@@ -4,9 +4,12 @@
 //! * [`TIER_EVERYDAY80`] (`Ext3 = GF(2^192)`, `32 B` Keccak-256 Merkle digests, rate `1/16`, `98` queries at an
 //!   even code size and `109` at an odd one, `16` PoW bits),
 //! * [`TIER_EVM_UNIQUE80`] / [`TIER_EVM_JOHNSON128`] / [`TIER_EVM_JOHNSON106`] (the `Everyday80` layout at
-//!   `rho = 1/16`, `174` / `59` / `43` queries, `20` / `20` / `22` PoW bits; see `pcs.rs`), and
-//! * [`TIER_STANDARD128`] (`Ext5 = GF(2^320)`, `48 B` double-Keccak-256 Merkle digests, `307` queries, `20` PoW bits;
-//!   `>= 128.48` `[CDHZ25]` QROM bits at `t = 2^64`, `>= 210.83` classical ROM bits at `t = 2^64`).
+//!   `rho = 1/16`; `97` / `66` / `52` queries at an even code size and `108` / `74` / `57` at an odd one;
+//!   `20` / `20` / `22` PoW bits), and
+//! * [`TIER_STANDARD128`] (`Ext5 = GF(2^320)`, `48 B` double-Keccak-256 Merkle digests, rate `1/8`, `223` queries
+//!   at an even code size and `255` at an odd one, `20` PoW bits).
+//!
+//! The counts and each tier's target are the rows of `pcs.rs`'s table.
 //!
 //! All working tables (`eq_r_j`, `eq_r_i`, `eq_rho_j`, `eq_rho_w`, `s_work`,
 //! `active_values`, `merkle_hashes`, `final_code`) live inside the caller-owned `StageBuffer`
@@ -509,8 +512,8 @@ impl TierLayout for TierS128 {
     const CONST_BUDGET: usize = 8_000;
     const FOLD_OPS: usize = 16;
     const MERKLE_BUDGET: usize = MERKLE_HASH_BUDGET_S128;
-    // A standard draw has at most 307 unique leaves. Two balanced
-    // slices now fit thanks to the precomputed affine domain.
+    // A standard draw has at most 255 unique leaves (`NUM_QUERIES_S128_ODD`): two slices,
+    // which fit thanks to the precomputed affine domain.
     const LEAF0_CHUNK: usize = 154;
     const INNER_FIBER_CHUNK: usize = 144;
     const ALWAYS_CHUNK_MERKLE: bool = true;
@@ -5125,7 +5128,8 @@ fn compact_banked_d12_retires_only_dead_bytes() {
     let run = |layout: u8, p: &[u8]| -> Result<usize, u32> {
         let tail = compact_tail_len(&vk);
         let bytes = compact_size(TIER_EVERYDAY80, layout, p.len(), tail).unwrap();
-        assert_eq!(bytes, STAGE_PAYLOAD_OFF + p.len());
+        // The account holds the proof, or the layout's head and the scratch where those are longer.
+        assert_eq!(bytes, STAGE_PAYLOAD_OFF + p.len().max(compact_head(layout).unwrap() + tail));
         let mut s = std::vec![0u8; bytes];
         s[..8].copy_from_slice(STAGE_MAGIC);
         s[STAGE_VK_DIGEST..STAGE_STATEMENTS_ROOT].copy_from_slice(&digest);
@@ -5161,6 +5165,11 @@ fn compact_banked_d12_retires_only_dead_bytes() {
         }
         panic!("compact D12 did not finish");
     };
+    // Under the shared layout the scratch lies wholly inside the proof's bytes.
+    assert_eq!(
+        compact_size(TIER_EVERYDAY80, COMPACT_SHARED, proof.len(), compact_tail_len(&vk)),
+        Some(STAGE_PAYLOAD_OFF + proof.len()),
+    );
     assert_eq!(run(COMPACT_SHARED, &proof), Ok(1));
     assert_eq!(run(COMPACT_SHARED_ROOMY, &proof), Ok(1));
     let mut altered = proof.clone();

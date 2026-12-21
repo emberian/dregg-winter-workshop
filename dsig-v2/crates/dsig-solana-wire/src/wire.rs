@@ -2,9 +2,8 @@
 
 use crate::keccak::Digest;
 use crate::pcs::{
-    BaseFoldParams, MAX_QUERIES_S128, NUM_QUERIES_EVM_JOHNSON106, NUM_QUERIES_ODD,
-    NUM_QUERIES_EVM_JOHNSON128, NUM_QUERIES_EVM_UNIQUE80, SolanaSecurityTier, TIER_EVERYDAY80,
-    TIER_EVM_JOHNSON106, TIER_EVM_JOHNSON128, TIER_EVM_UNIQUE80, TIER_STANDARD128,
+    BaseFoldParams, MAX_QUERIES_S128, SolanaSecurityTier, TIER_EVERYDAY80, TIER_EVM_JOHNSON106,
+    TIER_EVM_JOHNSON128, TIER_EVM_UNIQUE80, TIER_STANDARD128,
 };
 use crate::wprg::{MAX_ROW_VARS, MAX_SHOUT_LOG_T, MAX_SHOUT_READS};
 
@@ -139,12 +138,14 @@ pub const FREEZE_VK_TERM_CHUNK: usize = 65_536;
 pub const MAX_PROOF_BYTES: usize = 655_360;
 
 /// Maximum supported `Standard128` proof payload size (`1.5 MiB`, covering `m = 16`, `Ext5 = 40 B`,
-/// `48 B` digests, `307` queries, and conservative worst-case Merkle sibling count).
+/// `48 B` digests, the `MAX_QUERIES_S128` query cap, and the conservative worst-case Merkle sibling
+/// count).
 pub const MAX_PROOF_BYTES_S128: usize = 1_572_864;
 
 /// Conservative proof byte bound at `m = 16` (`word_vars = 14`) for `tier`: maximum public I/O,
-/// outer/inner sumchecks, ShoutRead GKR, all openings, and `queries * tree_height` siblings, with
-/// `q` the tier's query cap.
+/// outer/inner sumchecks with their masks' sums and evaluations, ShoutRead GKR, all openings, and
+/// `queries * tree_height` siblings, with `q` at least the most queries of the tier's shapes
+/// ([`SolanaSecurityTier::queries`]).
 const fn conservative_proof_bytes_upper_bound(tier: SolanaSecurityTier, q: usize) -> usize {
     let p = match BaseFoldParams::for_tier(tier, 14) {
         Some(p) => p,
@@ -155,7 +156,8 @@ const fn conservative_proof_bytes_upper_bound(tier: SolanaSecurityTier, q: usize
     let hdr = if tier.is_ext3_layout() { 44 } else { 60 };
     let header_and_pub = hdr + MAX_BATCH_COUNT * (2 + 10 * 64);
     let outer_vars = 6 + MAX_ROW_VARS + MAX_LOG_BATCH + 1;
-    let outer = outer_vars * 3 * ext + 3 * ext;
+    // three values a round, the three finals, the mask's hypercube sum and its evaluation
+    let outer = outer_vars * 3 * ext + 3 * ext + 2 * ext;
     let shout_rvars = MAX_SHOUT_READS.trailing_zeros() as usize + MAX_LOG_BATCH;
     let shout_depth = MAX_SHOUT_LOG_T;
     let shout_gkr_rounds = shout_depth * (2 * shout_rvars + shout_depth - 1) / 2;
@@ -164,7 +166,8 @@ const fn conservative_proof_bytes_upper_bound(tier: SolanaSecurityTier, q: usize
         + shout_gkr_rounds * 3 * ext
         + shout_depth * 2 * ext;
     let inner = (6 + p.word_vars + 1) * 2 * ext + 3 * ext;
-    let ring_switch_and_mask = 64 * ext + ext;
+    // the 64 ring-switch values and the mask join's two inner products
+    let ring_switch_and_mask = 64 * ext + 2 * ext;
     let basefold = p.total_folds() * 4 * ext
         + (p.num_trees - 1) * dig
         + ((1usize << p.final_vars) + 1) * ext
@@ -283,7 +286,7 @@ pub const STAGE_SCRATCH_BYTES: usize = 28_608;
 pub const STAGE_PAYLOAD_OFF: usize = STAGE_SCRATCH_OFF + STAGE_SCRATCH_BYTES;
 
 /// Persistent crank state and scratch workspace for `Standard128` (`Ext5 = 40 B`, `48 B` digests,
-/// `307` queries). Fixed `168 B` header (including `STAGE_TIER = 136`, `STAGE_PHASE = 137`) is
+/// `223` or `255` queries). Fixed `168 B` header (including `STAGE_TIER = 136`, `STAGE_PHASE = 137`) is
 /// identical across both tiers. `STAGE_PAYLOAD_OFF_S128` stays `60_584 B`.
 pub const STAGE_STATE_BYTES_S128: usize = 4_160;
 pub const STAGE_SCRATCH_OFF_S128: usize = STAGE_STATE_OFF + STAGE_STATE_BYTES_S128;
@@ -571,22 +574,23 @@ const _: () = {
     assert!(VK_HEADER_BYTES == 84);
     assert!(RECEIPT_BYTES == 80);
     assert!(MMR_BYTES == 1_680);
-    assert!(conservative_proof_bytes_upper_bound(SolanaSecurityTier::Everyday80, NUM_QUERIES_ODD) <= MAX_PROOF_BYTES);
+    // Every `Ext3` tier at the most queries of its shapes; `Standard128` at its query cap.
+    let ext3_tiers = [
+        SolanaSecurityTier::Everyday80,
+        SolanaSecurityTier::EvmUnique80,
+        SolanaSecurityTier::EvmJohnson128,
+        SolanaSecurityTier::EvmJohnson106,
+    ];
+    let mut i = 0;
+    while i < ext3_tiers.len() {
+        let tier = ext3_tiers[i];
+        assert!(conservative_proof_bytes_upper_bound(tier, tier.queries()) <= MAX_PROOF_BYTES);
+        i += 1;
+    }
+    assert!(SolanaSecurityTier::Standard128.queries() <= MAX_QUERIES_S128);
     assert!(
         conservative_proof_bytes_upper_bound(SolanaSecurityTier::Standard128, MAX_QUERIES_S128)
             <= MAX_PROOF_BYTES_S128
-    );
-    assert!(
-        conservative_proof_bytes_upper_bound(SolanaSecurityTier::EvmUnique80, NUM_QUERIES_EVM_UNIQUE80)
-            <= MAX_PROOF_BYTES
-    );
-    assert!(
-        conservative_proof_bytes_upper_bound(SolanaSecurityTier::EvmJohnson128, NUM_QUERIES_EVM_JOHNSON128)
-            <= MAX_PROOF_BYTES
-    );
-    assert!(
-        conservative_proof_bytes_upper_bound(SolanaSecurityTier::EvmJohnson106, NUM_QUERIES_EVM_JOHNSON106)
-            <= MAX_PROOF_BYTES
     );
     assert!(STAGE_KIND + 1 <= STAGE_STATE_OFF);
     assert!(STAGE_PAYLOAD_OFF == 31_272);

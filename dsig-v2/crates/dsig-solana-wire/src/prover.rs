@@ -4,7 +4,7 @@
 //! * [`SolanaSecurityTier::Everyday80`] (`Ext3 = GF(2^192)`, `32 B` Keccak-256 Merkle digests,
 //!   rate `1/16`, `98` or `109` queries, `16` PoW bits), and
 //! * [`SolanaSecurityTier::Standard128`] (`Ext5 = GF(2^320)`, `48 B` double-Keccak-256 Merkle
-//!   digests, `307` queries, `20` PoW bits; `>= 128.48` QROM bits at `t = 2^64`).
+//!   digests, rate `1/8`, `223` or `255` queries, `20` PoW bits).
 //!
 //! Uses row-local 6-bit-round outer zerocheck, op-bucketed 6-bit-round inner sumcheck, fused
 //! step-0 BaseFold folding, and streaming `O(log N)`-RAM Stage-0 Merkle commitment/opening so
@@ -4155,7 +4155,7 @@ mod hvzk_tests {
         prove_secret(3, &[0x66; 32]);
     }
 
-    /// Standard128 (`Ext5`, `48 B` digests, `307` queries, `20` PoW bits): round-trip positive,
+    /// Standard128 (`Ext5`, `48 B` digests, `223` or `255` queries, `20` PoW bits): round-trip positive,
     /// batching (`B = 2`), SLBC round-trip, downgrade rejection (`E80 -> S128`), header-flip tamper
     /// rejection, and HVZK witness-hiding tape independence!
     #[test]
@@ -4303,7 +4303,7 @@ mod hvzk_tests {
         .unwrap();
     }
 
-    /// `EvmUnique80` / `EvmJohnson128` (`Ext3`, `rho = 1/16`, `174` / `59` queries, `20` PoW bits):
+    /// `EvmUnique80` / `EvmJohnson128` (`Ext3`, `rho = 1/16`, `97` or `108` / `66` or `74` queries, `20` PoW bits):
     /// round trip, the tier gate in both directions, relabelling across the three `Ext3` tiers
     /// (the params descriptor in the transcript differs, so every relabel fails), a body tamper,
     /// and the size order the query counts promise.

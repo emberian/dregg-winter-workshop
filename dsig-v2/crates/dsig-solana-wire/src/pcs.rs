@@ -241,7 +241,7 @@ impl BaseFoldParams {
             8 => Some(Self {
                 security_tier: TIER_EVERYDAY80,
                 word_vars: 8,
-                code_word_vars: 11, // 512 M words + 192 mask slots + 512 pads <= 2,048
+                code_word_vars: 11, // 512 M words + 512 mask slots + 512 pads <= 2,048
                 pad_vars: 9,
                 log_inv_rate: LOG_INV_RATE_E80,
                 final_vars: 2, // 4 final coeffs, d_final = 5 (32 pts)
@@ -1020,7 +1020,7 @@ mod tests {
             // Two symbols a leaf: half the domain, at most `2^19` leaves at rate `1/16`.
             assert_eq!(p.stage0_leaves(), 1usize << (p.d0() - 1));
             assert!(p.stage0_leaves() <= 1usize << (crate::field::MAX_COSET_D - 1));
-            // 190 two-symbol Stage-0 openings stay below the 512 uniform pads.
+            // Two symbols a query: the Stage-0 openings stay below the 512 uniform pads.
             assert!(2 * p.queries < (1usize << p.pad_vars));
         }
         assert!(BaseFoldParams::everyday80(15).is_none());
