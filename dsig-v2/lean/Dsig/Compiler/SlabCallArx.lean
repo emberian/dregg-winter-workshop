@@ -84,6 +84,61 @@ def groupRuns : Nat → List (List Nat × List Nat) → List Family
         ⟨n + 1, List.zip x.1 si, List.zip x.2 so⟩ :: groupRuns fuel (rest.drop n)
       | _, _ => Family.one x.1 x.2 :: groupRuns fuel rest
 
+/-! What runs of `runLength` and `groupRuns` are loops: a circuit has as many families as it has
+irregular instances, and a call a family would need a stack in proportion. -/
+
+def runLengthLoop (x : List Nat × List Nat) (si so : List Nat) : Nat → Nat → List (List Nat × List Nat) → Nat
+  | n, _, [] => n
+  | n, k, y :: ys =>
+    if y = ((List.zip x.1 si).map fun p => p.1 + (k + 1) * p.2,
+        (List.zip x.2 so).map fun p => p.1 + (k + 1) * p.2) then runLengthLoop x si so (n + 1) (k + 1) ys
+    else n
+
+theorem runLengthLoop_eq (x : List Nat × List Nat) (si so : List Nat) : ∀ (ys : List (List Nat × List Nat)) (n k : Nat),
+    runLengthLoop x si so n k ys = n + runLength x si so k ys
+  | [], _, _ => rfl
+  | y :: ys, n, k => by
+    simp only [runLengthLoop, runLength]
+    split
+    · rw [runLengthLoop_eq x si so ys]; omega
+    · rfl
+
+def runLengthRun (x : List Nat × List Nat) (si so : List Nat) (k : Nat) (ys : List (List Nat × List Nat)) : Nat :=
+  runLengthLoop x si so 0 k ys
+
+@[csimp] theorem runLength_eq_run : @runLength = @runLengthRun := by
+  funext x si so k ys
+  rw [runLengthRun, runLengthLoop_eq, Nat.zero_add]
+
+/-- `groupRuns` after the families of `out`, the latest first. -/
+def groupRunsLoop : List Family → Nat → List (List Nat × List Nat) → List Family
+  | out, 0, _ => out.reverse
+  | out, _ + 1, [] => out.reverse
+  | out, fuel + 1, x :: rest =>
+    match rest with
+    | [] => (Family.one x.1 x.2 :: out).reverse
+    | y :: _ =>
+      match portStrides x.1 y.1, portStrides x.2 y.2 with
+      | some si, some so =>
+        let n := runLength x si so 0 rest
+        groupRunsLoop (⟨n + 1, List.zip x.1 si, List.zip x.2 so⟩ :: out) fuel (rest.drop n)
+      | _, _ => groupRunsLoop (Family.one x.1 x.2 :: out) fuel rest
+
+theorem groupRunsLoop_eq : ∀ (fuel : Nat) (xs : List (List Nat × List Nat)) (out : List Family),
+    groupRunsLoop out fuel xs = out.reverse ++ groupRuns fuel xs
+  | 0, _, _ => by simp [groupRunsLoop, groupRuns]
+  | _ + 1, [], _ => by simp [groupRunsLoop, groupRuns]
+  | _ + 1, [x], _ => by simp [groupRunsLoop, groupRuns]
+  | fuel + 1, x :: y :: rest, out => by
+    rw [groupRunsLoop, groupRuns]
+    cases portStrides x.1 y.1 <;> cases portStrides x.2 y.2 <;> simp [groupRunsLoop_eq fuel]
+
+def groupRunsRun (fuel : Nat) (xs : List (List Nat × List Nat)) : List Family := groupRunsLoop [] fuel xs
+
+@[csimp] theorem groupRuns_eq_run : @groupRuns = @groupRunsRun := by
+  funext fuel xs
+  simp [groupRunsRun, groupRunsLoop_eq]
+
 /-- **The instances as strided families**, checked: the greedy runs when they expand to exactly
 the instance list, one family per instance otherwise. -/
 def group (xs : List (List Nat × List Nat)) : List Family :=

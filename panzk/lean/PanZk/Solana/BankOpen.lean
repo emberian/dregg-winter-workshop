@@ -322,6 +322,24 @@ def place : List Change → Nat → Nat → Nat → List Placed
   | c :: cs, P, a, b => placeOne c (!cs.isEmpty) P a b ::
       place cs P (placeOne c (!cs.isEmpty) P a b).nextRec (placeOne c (!cs.isEmpty) P a b).next
 
+/-- `place` after the changes of `out`, the latest first: a loop, where `place` is a call a change. -/
+def placeLoop : List Placed → List Change → Nat → Nat → Nat → List Placed
+  | out, [], _, _, _ => out.reverse
+  | out, c :: cs, P, a, b =>
+    let p := placeOne c (!cs.isEmpty) P a b
+    placeLoop (p :: out) cs P p.nextRec p.next
+
+theorem placeLoop_eq : ∀ (s : List Change) (out : List Placed) (P a b : Nat),
+    placeLoop out s P a b = out.reverse ++ place s P a b
+  | [], _, _, _, _ => by simp [placeLoop, place]
+  | c :: cs, out, P, a, b => by simp [placeLoop, place, placeLoop_eq cs]
+
+def placeRun (s : List Change) (P a b : Nat) : List Placed := placeLoop [] s P a b
+
+@[csimp] theorem place_eq_run : @place = @placeRun := by
+  funext s P a b
+  simp [placeRun, placeLoop_eq]
+
 def placeEnd : List Change → Nat → Nat → Nat → Nat
   | [], _, _, b => b
   | c :: cs, P, a, b => placeEnd cs P (placeOne c (!cs.isEmpty) P a b).nextRec (placeOne c (!cs.isEmpty) P a b).next
@@ -545,7 +563,7 @@ def stepBlocks : List Placed → Nat × Nat → List UniformRowBlock
 
 /-! `stepFixed`, `stepBlocks` and `stepAcc` need only the accumulator after a change, which
 `changeRows` gives after every row of the change's lattice terms (512 a side): what runs reads it from
-the layout. -/
+the layout, and is a loop over the changes. -/
 
 /-- The accumulator after a change's old side. -/
 def oldAcc (p : Placed) (acc : Nat × Nat) : Nat × Nat :=
@@ -575,27 +593,40 @@ theorem stepRows_acc : ∀ (ps : List Placed) (acc : Nat × Nat), (stepRows ps a
   | [], _ => rfl
   | p :: ps, acc => by simp only [stepRows, List.foldl_cons, stepRows_acc ps, changeRows_acc]
 
-def stepFixedRun : List Placed → Nat × Nat → List SlabAndRow
-  | [], _ => []
-  | p :: ps, acc =>
-    changeFixed p ++ (match ps with | [] => [] | q :: _ => orderRows p q) ++ stepFixedRun ps (nextAcc acc p)
+def stepFixedLoop : Array SlabAndRow → List Placed → Nat × Nat → Array SlabAndRow
+  | out, [], _ => out
+  | out, p :: ps, acc =>
+    stepFixedLoop (out ++ changeFixed p ++ (show List SlabAndRow from match ps with | [] => [] | q :: _ => orderRows p q)) ps (nextAcc acc p)
 
-def stepBlocksRun : List Placed → Nat × Nat → List UniformRowBlock
-  | [], _ => []
-  | p :: ps, acc =>
-    oldBlocks p acc ++ termAtBlocks p true (oldAcc p acc) p.new ++ stepBlocksRun ps (nextAcc acc p)
+def stepBlocksLoop : Array UniformRowBlock → List Placed → Nat × Nat → Array UniformRowBlock
+  | out, [], _ => out
+  | out, p :: ps, acc =>
+    stepBlocksLoop (out ++ oldBlocks p acc ++ termAtBlocks p true (oldAcc p acc) p.new) ps (nextAcc acc p)
+
+theorem stepFixedLoop_eq : ∀ (ps : List Placed) (out : Array SlabAndRow) (acc : Nat × Nat),
+    (stepFixedLoop out ps acc).toList = out.toList ++ stepFixed ps acc
+  | [], _, _ => by simp [stepFixedLoop, stepFixed]
+  | p :: ps, out, acc => by
+    simp only [stepFixedLoop, stepFixed, stepFixedLoop_eq ps, changeRows_acc, Array.toList_appendList, List.append_assoc]
+
+theorem stepBlocksLoop_eq : ∀ (ps : List Placed) (out : Array UniformRowBlock) (acc : Nat × Nat),
+    (stepBlocksLoop out ps acc).toList = out.toList ++ stepBlocks ps acc
+  | [], _, _ => by simp [stepBlocksLoop, stepBlocks]
+  | p :: ps, out, acc => by
+    simp only [stepBlocksLoop, stepBlocks, changeBlocks, stepBlocksLoop_eq ps, changeRows_acc, oldAt_acc,
+      Array.toList_appendList, List.append_assoc]
+
+def stepFixedRun (ps : List Placed) (acc : Nat × Nat) : List SlabAndRow := (stepFixedLoop #[] ps acc).toList
+
+def stepBlocksRun (ps : List Placed) (acc : Nat × Nat) : List UniformRowBlock := (stepBlocksLoop #[] ps acc).toList
 
 @[csimp] theorem stepFixed_eq_run : @stepFixed = @stepFixedRun := by
-  funext ps
-  induction ps with
-  | nil => rfl
-  | cons p ps ih => funext acc; simp only [stepFixed, stepFixedRun, ih, changeRows_acc]
+  funext ps acc
+  simp [stepFixedRun, stepFixedLoop_eq]
 
 @[csimp] theorem stepBlocks_eq_run : @stepBlocks = @stepBlocksRun := by
-  funext ps
-  induction ps with
-  | nil => rfl
-  | cons p ps ih => funext acc; simp only [stepBlocks, stepBlocksRun, changeBlocks, ih, changeRows_acc, oldAt_acc]
+  funext ps acc
+  simp [stepBlocksRun, stepBlocksLoop_eq]
 
 theorem termAt_cov (p : Placed) (add : Bool) (acc : Nat × Nat) (x : Option Side) :
     ∀ r ∈ (termAt p add acc x).1, Cov (termAtFixed p add x) (termAtBlocks p add acc x) r := by
