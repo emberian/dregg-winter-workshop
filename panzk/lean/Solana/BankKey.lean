@@ -3,6 +3,7 @@ import Solana.FoldChain
 import Dsig.Compiler.SlabKey
 import Dsig.Compiler.SlabCallArx
 import Solana.OpenStep
+import PanZk.Solana.BankOpenKey
 
 /-!
 # A Solana bank under the key of its own block: two keys, and what each proves beside the fold
@@ -43,7 +44,7 @@ bank states under that header. Nothing in the statement names a witness word or 
 
 `openCanon` is the same for the tree-opened circuit: `openKey s` for an `OpenShape` that checks
 (`openShapeOk`: every change has a side, lengths within Agave's bounds, the differing word of a
-pair within the circuit's 24), and its statement `RootBank`: a parent vector that opens from the
+pair within the circuit's 24: `PanZk.Solana.BankOpenKey`), and its statement `RootBank`: a parent vector that opens from the
 parent hash, a child vector and a table of root records that make a `Root.Step` under the same
 header. `RootBank` carries no change count: its table removes and adds records, a change with two
 sides is a record on each, and the count is not a function of the table. The two circuits have
@@ -109,6 +110,7 @@ open PanZk.Passkey.Sha256Slab (u)
 open PanZk.Passkey.Sha256Words (stream stream_add stream_congr length_stream)
 open Chain (State Block Chain Step Collision)
 open FoldChain (Opened BankInv)
+open PanZk.Solana.BankOpen (openShapeOk openChangeOk_wf openChangeOk_read)
 
 set_option autoImplicit false
 
@@ -582,38 +584,6 @@ theorem open_pub {s : List PanZk.Solana.BankOpen.Change} (hs : ∀ c ∈ s, c.WF
 chunks the change opens and, for a pair of one length, a word where the two differ. -/
 abbrev OpenShape := List PanZk.Solana.BankOpen.Change
 
-/-- The check of one change of an `OpenShape`: it has a side, each image is 73 bytes to Agave's
-largest, the differing word is within the circuit's 24, and its old side is opened, not read: the
-key's circuit holds no PREV records (`stepCircuit s 0`), and `RootBank` is a statement on public
-words alone. A step that reads old sides states its `Root.Step` under a good PREV table
-(`OpenStep.stepCircuit_step`), which the seam between two slot proofs discharges. -/
-def openChangeOk (c : PanZk.Solana.BankOpen.Change) : Bool :=
-  (c.old.isSome || c.new.isSome) &&
-    (match c.old with | none => true | some l => decide (73 ≤ l ∧ l ≤ maxImage)) &&
-    (match c.new with | none => true | some l => decide (73 ≤ l ∧ l ≤ maxImage)) &&
-    decide (c.diff < 24) && c.read.isNone
-
-theorem openChangeOk_read {c : PanZk.Solana.BankOpen.Change} (h : openChangeOk c = true) : c.read = none := by
-  simp only [openChangeOk, Bool.and_eq_true, Option.isNone_iff_eq_none] at h
-  exact h.2
-
-theorem openChangeOk_wf {c : PanZk.Solana.BankOpen.Change} (h : openChangeOk c = true) : c.WF := by
-  obtain ⟨o, n, op, d, r⟩ := c
-  simp only [openChangeOk, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, Option.isNone_iff_eq_none] at h
-  obtain ⟨⟨⟨⟨hp, ho⟩, hn⟩, hd⟩, hr⟩ := h
-  refine ⟨?_, ?_, ?_, hd, fun k e => by simp [hr] at e⟩
-  · rcases hp with hp | hp
-    · left; intro e; simp [show o = none from e] at hp
-    · right; intro e; simp [show n = none from e] at hp
-  · intro l e
-    simp only [show o = some l from e] at ho
-    exact of_decide_eq_true ho
-  · intro l e
-    simp only [show n = some l from e] at hn
-    exact of_decide_eq_true hn
-
-def openShapeOk (s : OpenShape) : Bool := s.all openChangeOk
-
 /-- **The tree-opened key of a shape**: the tree-opened circuit, its BLAKE3 and SHA-256
 compressions as calls of the coprocessors `arx` and `arx2` (the root compressions, packed); none for a
 shape that does not check. -/
@@ -645,6 +615,27 @@ def openCanon (R : SlabKey.Rels) (hR : ArxRels R) : SlabKey.Canon R OpenShape wh
       · exact hR.sha256 i o
       · exact hR.blake3Packed i o
     · cases hk
+
+/-- **The key a receiver computes from a shape's bytes is the tree-opened key of the shape they
+encode** (`BankOpen.openKeyBytes`, which `panzk-zkvm`'s receiver runs on the shape a receipt
+carries): when it answers `k`, the bytes are the encoding of one shape `s`, `openKey s` is the key of
+`stepCircuit s`, and `k` is that circuit's `SLCL`. -/
+theorem openKeyBytes_key {limit : Nat} {b k : ByteArray} (h : PanZk.Solana.BankOpen.openKeyBytes limit b = .ok k) :
+    ∃ s : OpenShape, PanZk.Solana.BankOpen.decode b.toList = some s ∧
+      openKey s = some (SlabKey.Circuit.key (PanZk.Solana.BankOpen.stepCircuit s)) ∧
+      k = SlabCall.encode (PanZk.Solana.BankOpen.stepCircuit s) := by
+  obtain ⟨s, hs, ok, _, hk⟩ := PanZk.Solana.BankOpen.openKeyBytes_ok h
+  exact ⟨s, hs, by rw [openKey, ite_eq_left ok], hk⟩
+
+/-- **What a proof under a key computed from bytes says.** When `openKeyBytes` answers for `b`, the
+answer is the `SLCL` of a circuit whose key gives `RootBank` of a proof's public words. What is
+left outside: that the Rust reads the `SLCL` as that circuit (`SlabCall.encode` has no decoder here
+to be the inverse of). -/
+theorem openKeyBytes_sound (R : SlabKey.Rels) (hR : ArxRels R) {limit : Nat} {b k : ByteArray}
+    (h : PanZk.Solana.BankOpen.openKeyBytes limit b = .ok k) :
+    ∃ c : SlabCall.Circuit, k = SlabCall.encode c ∧ SlabKey.Refines ((SlabKey.Circuit.key c).proves R) RootBank := by
+  obtain ⟨s, _, hs, hk⟩ := openKeyBytes_key h
+  exact ⟨_, hk, (openCanon R hR).sound s _ hs⟩
 
 /-! ## The tree-opened statement beside the whole-image one -/
 

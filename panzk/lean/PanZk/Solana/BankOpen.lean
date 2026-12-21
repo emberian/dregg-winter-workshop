@@ -133,6 +133,72 @@ def Change.partFrom (c : Change) (len j : Nat) : Nat :=
 
 def Change.skel (c : Change) (len : Nat) : Skel := Skel.of (c.isOpen len) (c.partFrom len) (chunks len) 0
 
+/-- `n` flags, those `l` names set. -/
+def marks (n : Nat) (l : List Nat) : Array Bool := l.foldl (·.setIfInBounds · true) (Array.replicate n false)
+
+/-- `n` numbers: `k` at `j` for the first `(j, k)` of `l`, `0` where there is none. -/
+def firsts (n : Nat) (l : List (Nat × Nat)) : Array Nat := l.foldr (fun x a => a.setIfInBounds x.1 x.2) (Array.replicate n 0)
+
+theorem marks_get (n : Nat) (l : List Nat) (j : Nat) (hj : j < n) : (marks n l)[j]! = l.contains j := by
+  have go : ∀ (l : List Nat) (a : Array Bool), a.size = n →
+      (l.foldl (·.setIfInBounds · true) a)[j]! = (a[j]! || l.contains j) := by
+    intro l
+    induction l with
+    | nil => intro a _; simp
+    | cons x l ih =>
+      intro a sz
+      rw [List.foldl_cons, ih _ (by simpa using sz), List.contains_cons]
+      by_cases e : j = x
+      · subst e; simp [sz, hj]
+      · have e' : x ≠ j := fun h => e h.symm
+        simp [sz, hj, e', show (j == x) = false by simpa using e]
+  rw [marks, go l _ (by simp)]
+  simp [hj]
+
+theorem firsts_get (n : Nat) (l : List (Nat × Nat)) (j : Nat) (hj : j < n) :
+    (firsts n l)[j]! = (l.lookup j).getD 0 ∧ (firsts n l).size = n := by
+  induction l with
+  | nil => simp [firsts, hj]
+  | cons x l ih =>
+    obtain ⟨i, k⟩ := x
+    have e : firsts n ((i, k) :: l) = (firsts n l).setIfInBounds i k := rfl
+    rw [e, List.lookup_cons]
+    refine ⟨?_, by simpa using ih.2⟩
+    by_cases h : j = i
+    · subst h; simp [ih.2, hj]
+    · have h' : i ≠ j := fun x => h x.symm
+      rw [show (j == i) = false by simpa using h, ← ih.1]
+      simp [ih.2, hj, h']
+
+/-- `Change.skel` with the chunks a change names looked up in arrays: linear in the image's chunks
+and the change's lists, where `isOpen` and `partFrom` search the lists for every chunk. What runs
+(`Change.skel_eq_fast`). -/
+def Change.skelFast (c : Change) (len : Nat) : Skel :=
+  let n := chunks len
+  if c.paired then
+    let key := keyChunks len
+    let op := marks n c.opened
+    let pt := firsts n c.parts
+    Skel.of (fun j => op[j]! || key.contains j)
+      (fun j => if decide (j + 1 < n) && !key.contains j then (let k := pt[j]!; if k < 16 then k else 0) else 0) n 0
+  else Skel.of (fun _ => true) (fun _ => 0) n 0
+
+@[csimp] theorem Change.skel_eq_fast : @Change.skel = @Change.skelFast := by
+  funext c len
+  unfold Change.skel Change.skelFast
+  cases hp : c.paired
+  · simp only [Bool.false_eq_true, ↓reduceIte]
+    exact Skel.of_congr _ _ fun j _ _ => by simp [Change.isOpen, Change.partFrom, hp]
+  · simp only [↓reduceIte]
+    refine Skel.of_congr _ _ fun j _ hj => ?_
+    have hj : j < chunks len := by omega
+    rw [marks_get _ _ _ hj, (firsts_get _ _ _ hj).1]
+    refine ⟨by simp [Change.isOpen, hp], ?_⟩
+    simp only [Change.partFrom, hp, Bool.true_and]
+    split
+    · cases c.parts.lookup j <;> simp
+    · rfl
+
 /-- The new side of a pair of `len` bytes inherits its rightmost chunk (decision 1b): the change
 asks for it, the image has more than one chunk, and its address lies in the rightmost chunk. -/
 def Change.grafted (c : Change) (len : Nat) : Bool :=
@@ -338,8 +404,9 @@ def Placed.side (p : Placed) (nw : Bool) (l b : Nat) : Res := sideOf l (p.skel n
 side holds none: the old side's opening or record gives them). -/
 def keyRows (p : Placed) (nw : Bool) : Option Side → List SlabAndRow
   | none => []
-  | some (l, _, b) => if nw && p.change.grafted l then [] else (List.range 32).map fun i =>
-      byteRow (chunkBase (p.side nw l b).chunks ((l - 32 + i) / 1024)) ((l - 32 + i) % 1024) (p.sb + i)
+  | some (l, _, b) => if nw && p.change.grafted l then [] else
+      let open_ := (p.side nw l b).chunks
+      (List.range 32).map fun i => byteRow (chunkBase open_ ((l - 32 + i) / 1024)) ((l - 32 + i) % 1024) (p.sb + i)
 
 /-- Root output word `d` of a side: chaining value word `d < 8`, else message word `d - 8`. -/
 def outWord (o : OutLoc) (d : Nat) : Nat :=
@@ -475,6 +542,60 @@ def stepFixed : List Placed → Nat × Nat → List SlabAndRow
 def stepBlocks : List Placed → Nat × Nat → List UniformRowBlock
   | [], _ => []
   | p :: ps, acc => changeBlocks acc p ++ stepBlocks ps (changeRows acc p).2
+
+/-! `stepFixed`, `stepBlocks` and `stepAcc` need only the accumulator after a change, which
+`changeRows` gives after every row of the change's lattice terms (512 a side): what runs reads it from
+the layout. -/
+
+/-- The accumulator after a change's old side. -/
+def oldAcc (p : Placed) (acc : Nat × Nat) : Nat × Nat :=
+  match p.read with
+  | some (_, n) => LatticePack.laneSumAcc n
+  | none => match p.old with
+    | none => acc
+    | some (l, _, b) => sideSumAcc l (p.skel false l) b
+
+/-- The accumulator after a change. -/
+def nextAcc (acc : Nat × Nat) (p : Placed) : Nat × Nat :=
+  match p.new with
+  | none => oldAcc p acc
+  | some (l, _, b) => sideSumAcc l (p.skel true l) b
+
+theorem oldAt_acc (p : Placed) (acc : Nat × Nat) : (oldAt p acc).2 = oldAcc p acc := by
+  unfold oldAt oldAcc
+  split
+  · rfl
+  · unfold termAt; split <;> rfl
+
+theorem changeRows_acc (acc : Nat × Nat) (p : Placed) : (changeRows acc p).2 = nextAcc acc p := by
+  simp only [changeRows, nextAcc, ← oldAt_acc]
+  unfold termAt; split <;> rfl
+
+theorem stepRows_acc : ∀ (ps : List Placed) (acc : Nat × Nat), (stepRows ps acc).2 = ps.foldl nextAcc acc
+  | [], _ => rfl
+  | p :: ps, acc => by simp only [stepRows, List.foldl_cons, stepRows_acc ps, changeRows_acc]
+
+def stepFixedRun : List Placed → Nat × Nat → List SlabAndRow
+  | [], _ => []
+  | p :: ps, acc =>
+    changeFixed p ++ (match ps with | [] => [] | q :: _ => orderRows p q) ++ stepFixedRun ps (nextAcc acc p)
+
+def stepBlocksRun : List Placed → Nat × Nat → List UniformRowBlock
+  | [], _ => []
+  | p :: ps, acc =>
+    oldBlocks p acc ++ termAtBlocks p true (oldAcc p acc) p.new ++ stepBlocksRun ps (nextAcc acc p)
+
+@[csimp] theorem stepFixed_eq_run : @stepFixed = @stepFixedRun := by
+  funext ps
+  induction ps with
+  | nil => rfl
+  | cons p ps ih => funext acc; simp only [stepFixed, stepFixedRun, ih, changeRows_acc]
+
+@[csimp] theorem stepBlocks_eq_run : @stepBlocks = @stepBlocksRun := by
+  funext ps
+  induction ps with
+  | nil => rfl
+  | cons p ps ih => funext acc; simp only [stepBlocks, stepBlocksRun, changeBlocks, ih, changeRows_acc, oldAt_acc]
 
 theorem termAt_cov (p : Placed) (add : Bool) (acc : Nat × Nat) (x : Option Side) :
     ∀ r ∈ (termAt p add acc x).1, Cov (termAtFixed p add x) (termAtBlocks p add acc x) r := by
@@ -1527,6 +1648,13 @@ def stepPlace (s : List Change) (prev : Nat := 0) (carry : List Nat := []) : Lis
 /-- The child's vector: the accumulator after every change. -/
 def stepAcc (s : List Change) (prev : Nat := 0) (carry : List Nat := []) : Nat × Nat :=
   (stepRows (stepPlace s prev carry) parentAccA).2
+
+def stepAccRun (s : List Change) (prev : Nat) (carry : List Nat) : Nat × Nat :=
+  (stepPlace s prev carry).foldl nextAcc parentAccA
+
+@[csimp] theorem stepAcc_eq_run : @stepAcc = @stepAccRun := by
+  funext s prev carry
+  exact stepRows_acc _ _
 
 /-- The parent's opening: the 800 words after the changes (`BankStep.openRowsAt`). -/
 def openBase (s : List Change) (prev : Nat := 0) (carry : List Nat := []) : Nat :=

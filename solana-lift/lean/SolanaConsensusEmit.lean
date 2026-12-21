@@ -4,6 +4,7 @@ import SolanaLift.Consensus.Block
 /-!
 `solana-consensus-emit OUT_DIR CHANGES_JSON [bank [BANK ...] | fold [BANK ...]]`,
 `solana-consensus-emit OUT_FILE key SHAPE_FILE` or
+`solana-consensus-emit OUT_FILE open-key SHAPE_FILE [WORDS]` or
 `solana-consensus-emit OUT_DIR replay FILE ...` or
 `solana-consensus-emit OUT_DIR replay-lookup FILE PREV` or
 `solana-consensus-emit OUT_DIR replay-carry W TARGET FILE ...`, from solana-lift/lean:
@@ -22,7 +23,9 @@ lattice term of its largest new image. With `fold` it writes `solana_fold_<k>.sc
 of the `k` named consecutive banks (default `rollback.json fill.json`) into one chain. With `bank BANK ...` it
 writes `solana_bank_step_<bank>.{shape,slcl,vec}` for each named bank (`rollback fill` are
 consecutive), and `solana-consensus-emit OUT_FILE key SHAPE_FILE` writes the circuit of a shape
-from the shape alone: the key a node recomputes. `Emit`
+from the shape alone: the key a node recomputes. `open-key` does the same for the tree-opened step,
+from the `solana_bank_step_open.shape` written beside its circuit, for a circuit of at most `WORDS`
+words (default 2^24): the function a slot receipt's receiver runs (`BankOpen.openKeyBytes`). `Emit`
 documents the vector format, `Fold` the script. With `replay` the banks come from Svm's replay of
 real blocks (`SolanaLift.Consensus.Block`, files written by `svm-test bankchange`); with
 `replay-lookup` the tree-opened step of `FILE` holds the after records of the bank `PREV` before it
@@ -41,6 +44,15 @@ def main (args : List String) : IO UInt32 := do
   if let [out, "key", shapeFile] := args then
     emitKey out shapeFile
     return 0
+  if let out :: "open-key" :: shapeFile :: limit := args then
+    let limit ← match limit with
+      | [] => pure (2 ^ 24)
+      | [w] => match w.toNat? with
+        | some n => pure n
+        | none => throw (IO.userError s!"{w} is not a word count")
+      | _ => throw (IO.userError "open-key takes a shape file and at most one word count")
+    emitOpenKey out shapeFile limit
+    return 0
   if let dir :: path :: "bank" :: name :: names := args then
     let json ← IO.ofExcept (Lean.Json.parse (← IO.FS.readFile path))
     for n in name :: names do
@@ -52,7 +64,7 @@ def main (args : List String) : IO UInt32 := do
     | [dir, path] => pure ((dir : System.FilePath), path, "", [])
     | [dir, path, "bank"] => pure ((dir : System.FilePath), path, "bank", [])
     | dir :: path :: "fold" :: names => pure ((dir : System.FilePath), path, "fold", names)
-    | _ => IO.eprintln "usage: solana-consensus-emit OUT_DIR (CHANGES_JSON [bank | fold [BANK ...]] | replay FILE ... | replay-lookup FILE PREV | replay-carry W TARGET FILE ...)"; return 2
+    | _ => IO.eprintln "usage: solana-consensus-emit OUT_DIR (CHANGES_JSON [bank | fold [BANK ...]] | key SHAPE_FILE | open-key SHAPE_FILE [WORDS] | replay FILE ... | replay-lookup FILE PREV | replay-carry W TARGET FILE ...)"; return 2
   let text ← IO.FS.readFile path
   let json ← IO.ofExcept (Lean.Json.parse text)
   if mode == "fold" then

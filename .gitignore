@@ -1016,6 +1016,7 @@ dreggference/web/public/*.wasm
 /panzk/crates/panzk-zkvm/descriptors/solana_bank_step.slcl
 /panzk/crates/panzk-zkvm/descriptors/solana_bank_step.vec
 /panzk/crates/panzk-zkvm/descriptors/solana_bank_step.slrn
+/panzk/crates/panzk-zkvm/descriptors/solana_bank_step_open.shape
 /panzk/crates/panzk-zkvm/descriptors/solana_bank_step_open.slcl
 /panzk/crates/panzk-zkvm/descriptors/solana_bank_step_open.vec
 /panzk/crates/panzk-zkvm/descriptors/solana_bank_step_open.slrn

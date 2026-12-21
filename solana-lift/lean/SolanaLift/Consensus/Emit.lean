@@ -3,6 +3,7 @@ import Svm.Spec.Crypto.Blake3
 import Svm.Spec.Crypto.Sha256
 import PanZk.Solana.BankStep
 import PanZk.Solana.BankOpen
+import PanZk.Solana.BankOpenKey
 import PanZk.Solana.BankRun
 import PanZk.Solana.FoldJoinRows
 import Dsig.Compiler.SlabCallArx
@@ -368,6 +369,16 @@ def emitKey (out : System.FilePath) (shapeFile : System.FilePath) : IO Unit := d
   IO.FS.writeBinFile out (encodeCircuit c)
   IO.println s!"bank key of {s.length} changes: {stats c}"
 
+/-- **The tree-opened step's key from its shape's bytes alone** (`BankOpen.openKeyBytes`, the
+function `panzk-zkvm`'s receiver runs), for a circuit of at most `limit` words. -/
+def emitOpenKey (out : System.FilePath) (shapeFile : System.FilePath) (limit : Nat) : IO Unit := do
+  let b ← IO.FS.readBinFile shapeFile
+  let t0 ← IO.monoMsNow
+  let k ← IO.ofExcept (BankOpen.openKeyBytes limit b)
+  IO.FS.writeBinFile out k
+  let t1 ← IO.monoMsNow
+  IO.println s!"tree-opened bank key of a shape of {b.size} bytes: SLCL {k.size} bytes, {t1 - t0} ms"
+
 /-! ## Run orders -/
 
 open Dsig.Compiler.SlabCall (Def Fns) in
@@ -566,14 +577,16 @@ def Vec.record (v : Vec) (base j : Nat) (key : ByteArray) (len : Nat) (tail : Ar
 image), the CARRY records (copies of the PREV records `carry` names), every side's open chunks,
 every pair's closed chaining values, the parent coordinates, the message words of the bank hash
 and of the parent opening, then the frozen bank hash. The after records are written by the
-circuit's rows. With a `tag`, the files are `solana_bank_step_open_<tag>.{slcl,vec,slrn}`. An old
-side for which `read` gives an index is read from that PREV record. -/
+circuit's rows. With a `tag`, the files are `solana_bank_step_open_<tag>.{shape,slcl,vec,slrn}`; the
+shape (`BankOpen.encode`) gives the key back (`emitOpenKey`) when the step holds no PREV and no CARRY
+record. An old side for which `read` gives an index is read from that PREV record. -/
 def emitOpenStep (dir : System.FilePath) (b : Bank) (tag : String := "")
     (read : Change → Option Nat := fun _ => none) (prev : Array (ByteArray × ByteArray) := #[])
     (carry : Array Nat := #[]) : IO Unit := do
   let s := openShape b read
   let c := BankOpen.stepCircuit s prev.size carry.toList
   let stem := if tag.isEmpty then "solana_bank_step_open" else s!"solana_bank_step_open_{tag}"
+  IO.FS.writeBinFile (dir / s!"{stem}.shape") ⟨(BankOpen.encode s).toArray⟩
   IO.FS.writeBinFile (dir / s!"{stem}.slcl") (encodeCircuit c)
   let h ← IO.FS.Handle.mk (dir / s!"{stem}.vec") .write
   let mut v := (Vec.empty.bankHash b 0).fill 256 (accWord BankStep.parentAccA) (packedWord b.parent)

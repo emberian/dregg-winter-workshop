@@ -67,6 +67,97 @@ def Skel.of (isOpen : Nat → Bool) (pf : Nat → Nat) (n a : Nat) : Skel :=
   else .closed
 termination_by n
 
+/-- `Skel.of` from its leaves up: it asks once about each chunk, where `Skel.of` asks again at every
+level above it. What runs (`Skel.of_eq_up`). -/
+def Skel.up (isOpen : Nat → Bool) (pf : Nat → Nat) (n a : Nat) : Skel :=
+  if h : n ≤ 1 then
+    if n = 1 && isOpen a then (if pf a = 0 then .chunk else .part (pf a)) else .closed
+  else
+    have := splitAt_lt (n := n) (by omega)
+    have := splitAt_pos n
+    match Skel.up isOpen pf (splitAt n) a, Skel.up isOpen pf (n - splitAt n) (a + splitAt n) with
+    | .closed, .closed => .closed
+    | l, r => .join l r
+termination_by n
+
+theorem Skel.of_closed (isOpen : Nat → Bool) (pf : Nat → Nat) (n a : Nat) :
+    Skel.of isOpen pf n a = .closed ↔ (List.range n).any (fun j => isOpen (a + j)) = false := by
+  rw [Skel.of]
+  split
+  · next h =>
+    simp only [h, Bool.true_eq_false, iff_false]
+    split
+    · split <;> exact Skel.noConfusion
+    · exact Skel.noConfusion
+  · next h => simpa using h
+
+theorem Skel.of_up (isOpen : Nat → Bool) (pf : Nat → Nat) : ∀ n a, Skel.of isOpen pf n a = Skel.up isOpen pf n a := by
+  intro n
+  induction n using Nat.strongRecOn with
+  | _ n ih =>
+  intro a
+  rw [Skel.up]
+  split
+  · next h =>
+    rw [Skel.of]
+    rcases (show n = 0 ∨ n = 1 by omega) with rfl | rfl
+    · simp
+    · cases ho : isOpen a <;> simp [ho]
+  · next h =>
+    have lt := splitAt_lt (n := n) (by omega)
+    have pos := splitAt_pos n
+    rw [← ih _ lt, ← ih _ (by omega)]
+    split
+    · next hl hr =>
+      rw [Skel.of_closed] at hl hr ⊢
+      simp only [List.any_eq_false, List.mem_range] at hl hr ⊢
+      intro j hj
+      by_cases c : j < splitAt n
+      · exact hl j c
+      · have := hr (j - splitAt n) (by omega)
+        rwa [show a + splitAt n + (j - splitAt n) = a + j by omega] at this
+    · next ne =>
+      rw [Skel.of]
+      split
+      · rfl
+      · next none =>
+        exfalso
+        simp only [Bool.not_eq_true, List.any_eq_false, List.mem_range] at none
+        refine ne ((Skel.of_closed _ _ _ _).2 ?_) ((Skel.of_closed _ _ _ _).2 ?_)
+        · simp only [List.any_eq_false, List.mem_range]
+          exact fun j hj => by simp [none j (by omega)]
+        · simp only [List.any_eq_false, List.mem_range]
+          intro j hj
+          simp [Nat.add_assoc, none (splitAt n + j) (by omega)]
+
+@[csimp] theorem Skel.of_eq_up : @Skel.of = @Skel.up := by
+  funext isOpen pf n a
+  exact Skel.of_up isOpen pf n a
+
+/-- A skeleton depends on what is asked of its own chunks. -/
+theorem Skel.of_congr {isOpen isOpen' : Nat → Bool} {pf pf' : Nat → Nat} : ∀ n a,
+    (∀ j, a ≤ j → j < a + n → isOpen j = isOpen' j ∧ pf j = pf' j) →
+    Skel.of isOpen pf n a = Skel.of isOpen' pf' n a := by
+  intro n
+  induction n using Nat.strongRecOn with
+  | _ n ih =>
+  intro a h
+  rw [Skel.of_up, Skel.of_up]
+  by_cases two : n ≤ 1
+  · unfold Skel.up
+    simp only [two, ↓reduceDIte]
+    by_cases one : n = 1
+    · subst one
+      rw [(h a (by omega) (by omega)).1, (h a (by omega) (by omega)).2]
+    · simp [one]
+  · unfold Skel.up
+    simp only [two, ↓reduceDIte]
+    have lt := splitAt_lt (n := n) (by omega)
+    have pos := splitAt_pos n
+    simp only [← Skel.of_up]
+    rw [ih _ lt a fun j lo hi => h j lo (by omega),
+      ih _ (by omega) (a + splitAt n) fun j lo hi => h j (by omega) (by omega)]
+
 /-- `S` splits `n` chunks from chunk `a` of an image of `len` bytes as `Blake3.node` does, and a
 chunk given from block `k ≥ 1` has more than `k` blocks. -/
 def Skel.Fits (len : Nat) : Skel → Nat → Nat → Prop
@@ -654,7 +745,8 @@ def sideSumAcc (len : Nat) (S : Skel) (b : Nat) : Nat × Nat := LatticePack.lane
 
 /-- The AND rows of one side that are not the accumulation or the shared constants. -/
 def sideFixed (len : Nat) (S : Skel) (cb cvb rb b : Nat) : List SlabAndRow :=
-  (sideOf len S cb cvb b).rows ++ packRows (sideOf len S cb cvb b).loc.outLoc (sidePack rb)
+  let r := sideOf len S cb cvb b
+  r.rows ++ packRows r.loc.outLoc (sidePack rb)
 
 /-- Its accumulation into the accumulator `A` as one block (`LatticePack.laneBlock`). -/
 def sideBlock (len : Nat) (S : Skel) (add : Bool) (A : Nat × Nat) (rb b : Nat) : UniformRowBlock :=

@@ -102,7 +102,7 @@ def wholeStep : BankCircuit where
 /-- The emitted tree-opened bank step: some shape that checks and a trace of its circuit. -/
 def openStep : BankCircuit where
   Proved p := ∃ (shape : BankKey.OpenShape) (w : Nat → Word),
-    BankKey.openShapeOk shape = true ∧ (PanZk.Solana.BankOpen.stepCircuit shape).Sat p w
+    PanZk.Solana.BankOpen.openShapeOk shape = true ∧ (PanZk.Solana.BankOpen.stepCircuit shape).Sat p w
   parent := parentHash
   child := childHash
 
@@ -115,9 +115,9 @@ theorem wholeStep_whole : wholeStep.Whole := by
 /-- **The emitted tree-opened step is a bank over root records**, by `BankKey.open_pub`. -/
 theorem openStep_roots : openStep.Roots := by
   intro p ⟨shape, w, ok, sat⟩
-  simp only [BankKey.openShapeOk, List.all_eq_true] at ok
-  obtain ⟨pr, cr, d, st, op⟩ := BankKey.open_pub (fun c hc => BankKey.openChangeOk_wf (ok c hc))
-    (fun c hc => BankKey.openChangeOk_read (ok c hc)) sat
+  simp only [PanZk.Solana.BankOpen.openShapeOk, List.all_eq_true] at ok
+  obtain ⟨pr, cr, d, st, op⟩ := BankKey.open_pub (fun c hc => PanZk.Solana.BankOpen.openChangeOk_wf (ok c hc))
+    (fun c hc => PanZk.Solana.BankOpen.openChangeOk_read (ok c hc)) sat
   exact ⟨⟨parentHash p, pr⟩, ⟨childHash p, cr⟩, [⟨BankKey.signatures p, BankKey.lastHash p, d⟩],
     rfl, rfl, Root.Chain.snoc (Root.Chain.nil _) st, rfl, fun _ => op⟩
 
