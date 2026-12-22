@@ -328,10 +328,10 @@ fn plan(word_vars: usize) -> Option<TensorZodaPlan> {
     TensorZodaPlan::for_word_table(word_vars, 2, ZodaSecurityTarget::Das128).ok()
 }
 
-/// The point of the opening, drawn after the header, which has the commitment, and the bytes' digest.
-fn point(plan: &TensorZodaPlan, header: &Header, published: &Digest) -> (BinTranscript, Vec<BinExt>, Vec<BinExt>) {
+/// The point of the opening, drawn after `bound`, which has the commitment, and the bytes' digest.
+fn point(plan: &TensorZodaPlan, bound: &[u8], published: &Digest) -> (BinTranscript, Vec<BinExt>, Vec<BinExt>) {
     let mut t = BinTranscript::new(b"solana-squared/availability/v1");
-    t.absorb_header(b"header", &header.to_bytes());
+    t.absorb_header(b"header", bound);
     t.absorb_header(b"published", published);
     let col = (0..plan.col_vars).map(|_| t.challenge_ext()).collect();
     let row = (0..plan.row_vars).map(|_| t.challenge_ext()).collect();
@@ -348,32 +348,47 @@ pub fn publish(bytes: &[u8]) -> Result<([u8; 144], ZodaProverState), BatchError>
 
 impl Availability {
     pub fn open(header: &Header, bytes: &[u8], state: &ZodaProverState) -> Result<Self, BatchError> {
+        Self::open_under(&header.to_bytes(), bytes, state)
+    }
+
+    /// Open what is committed for whoever reads `bound`: the bytes that name the commitment and what it is for.
+    pub fn open_under(bound: &[u8], bytes: &[u8], state: &ZodaProverState) -> Result<Self, BatchError> {
         let published = digest50(b"solana-squared.published/v1", &[bytes]);
-        let (mut t, row, col) = point(state.plan(), header, &published);
+        let (mut t, row, col) = point(state.plan(), bound, &published);
         let (sample, _) = open_zoda_mle(state, &row, &col, &mut t).map_err(|_| BatchError::Availability)?;
         Ok(Availability { word_vars: matrix(bytes).0 as u8, published, sample })
     }
 
     /// The samples open under the header's commitment: the evaluation they show, and its point.
-    fn evaluation(&self, header: &Header) -> Option<(BinExt, Vec<BinExt>)> {
+    fn evaluation(&self, bound: &[u8], zoda: &[u8; 144]) -> Option<(BinExt, Vec<BinExt>)> {
         let plan = plan(self.word_vars as usize)?;
-        let (mut t, row, col) = point(&plan, header, &self.published);
-        let com = ZodaCommitment::from_bytes(&header.zoda);
+        let (mut t, row, col) = point(&plan, bound, &self.published);
+        let com = ZodaCommitment::from_bytes(zoda);
         let v = verify_zoda_mle(&plan, &com, &row, &col, &self.sample, &mut t).ok()?;
         Some((v, [col, row].concat()))
     }
 
     /// The light client's check.
     pub fn sample_ok(&self, header: &Header) -> bool {
-        self.evaluation(header).is_some()
+        self.sample_ok_under(&header.to_bytes(), &header.zoda)
+    }
+
+    /// [`Self::sample_ok`] for [`Self::open_under`].
+    pub fn sample_ok_under(&self, bound: &[u8], zoda: &[u8; 144]) -> bool {
+        self.evaluation(bound, zoda).is_some()
     }
 
     /// The header commits to `bytes`.
     pub fn binds(&self, header: &Header, bytes: &[u8]) -> bool {
+        self.binds_under(&header.to_bytes(), &header.zoda, bytes)
+    }
+
+    /// [`Self::binds`] for [`Self::open_under`].
+    pub fn binds_under(&self, bound: &[u8], zoda: &[u8; 144], bytes: &[u8]) -> bool {
         let (vars, words) = matrix(bytes);
         vars == self.word_vars as usize
             && self.published == digest50(b"solana-squared.published/v1", &[bytes])
-            && self.evaluation(header).is_some_and(|(v, at)| v == dsig_binfield::poly::mle_eval_gf64(&words, &at))
+            && self.evaluation(bound, zoda).is_some_and(|(v, at)| v == dsig_binfield::poly::mle_eval_gf64(&words, &at))
     }
 }
 
@@ -475,20 +490,26 @@ pub struct LightProof {
     pub path: Vec<u8>,
 }
 
+/// A header a light client takes: of the roster that hand-offs from `anchor` lead to, signed by its quorum, its data sampled.
+pub(super) fn light_header(
+    anchor: &Handoff, walk: &[Step], header: &Header, cert: &Certificate, availability: &Availability,
+) -> Result<(), BatchError> {
+    let no = |why| Err(BatchError::Header(why));
+    let Some(roster) = follow(anchor, walk) else { return no("hand-offs") };
+    if header.instance != anchor.instance || header.epoch != roster.epoch {
+        return no("another instance or epoch");
+    }
+    if !certified(&roster, &cert_message(&header.digest(&HostKeccak256)), cert) {
+        return no("certificate");
+    }
+    if availability.sample_ok(header) { Ok(()) } else { Err(BatchError::Availability) }
+}
+
 /// The account at `key` after the batch, `None` where there is none. The batch's execution is the
 /// committee's word: a light client checks none of its proofs.
 pub fn light_verify(anchor: &Handoff, p: &LightProof, key: &Key, claimed: Option<&Account>) -> Result<(), BatchError> {
     let no = |why| Err(BatchError::Header(why));
-    let Some(roster) = follow(anchor, &p.walk) else { return no("hand-offs") };
-    if p.header.instance != anchor.instance || p.header.epoch != roster.epoch {
-        return no("another instance or epoch");
-    }
-    if !certified(&roster, &cert_message(&p.header.digest(&HostKeccak256)), &p.cert) {
-        return no("certificate");
-    }
-    if !p.availability.sample_ok(&p.header) {
-        return Err(BatchError::Availability);
-    }
+    light_header(anchor, &p.walk, &p.header, &p.cert, &p.availability)?;
     if p.state.digest() != p.header.post_state {
         return no("state");
     }

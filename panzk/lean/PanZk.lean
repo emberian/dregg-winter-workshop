@@ -307,6 +307,8 @@ import PanZk.Zkvm.DagPcdAndMegacircuit
 import PanZk.Zkvm.FixedPointSemVmSpec
 import PanZk.Zkvm.FixedPointSemVmVerifier
 import PanZk.Zkvm.FractalSolanaSquared
+import PanZk.Zkvm.BlindSequencing
+import PanZk.Zkvm.SequencerEconomics
 import PanZk.Zkvm.InferenceActionGate
 import PanZk.Zkvm.WithdrawalScreen
 import PanZk.Zkvm.SlabRepeat

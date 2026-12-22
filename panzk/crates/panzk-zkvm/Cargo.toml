@@ -59,6 +59,9 @@ curve25519-dalek = { version = "4.1", optional = true }
 # The ledger's tree, the committee's and accounts' signatures (`solana_squared`).
 blake3 = { workspace = true, optional = true }
 ed25519-dalek = { version = "2.2", optional = true }
+# The committee's schedule of ML-KEM-768 keys and its votes (`solana_squared::blind_seq`).
+pqtr-sched = { git = "https://github.com/emberian/pqtr", rev = "756c413fcb9c4c6eb1c6316c92536dfdeed498f9", optional = true }
+pqtr-core = { git = "https://github.com/emberian/pqtr", rev = "756c413fcb9c4c6eb1c6316c92536dfdeed498f9", optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom = { workspace = true, features = ["custom"] }
@@ -117,6 +120,8 @@ full = [
     "dep:curve25519-dalek",
     "dep:blake3",
     "dep:ed25519-dalek",
+    "dep:pqtr-sched",
+    "dep:pqtr-core",
 ]
 # `bushel_cap_fold`: zero-knowledge folded capability presentations as `BushelHost` call authority.
 cap-fold = ["full", "dep:qsag-cred"]

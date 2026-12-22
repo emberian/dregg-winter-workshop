@@ -5688,6 +5688,12 @@ impl SemVmProgram {
         Ok(self.build_zk_systems_and_layout(&shape, false)?.layout)
     }
 
+    /// The bits of the table a hiding proof of this shape commits ([`SemVmZkProof::trace_shape`]).
+    pub fn zk_trace_bits(&self, shape: &SemTraceShape) -> Result<u64, SemVmError> {
+        self.validate_shape(shape, true)?;
+        Ok(64 * self.build_zk_systems_and_layout(shape, false)?.layout.words() as u64)
+    }
+
     /// Mask slots in verifier order for the standard hiding schedule.
     /// Excludes the `2 * bit_vars` ClaimBatch slots added by the uniform
     /// planner. This uses only shape and statement, without proving.

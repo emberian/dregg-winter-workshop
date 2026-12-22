@@ -5857,6 +5857,8 @@ dependencies = [
  "ml-dsa",
  "panzk-zktls",
  "panzk-zkvm",
+ "pqtr-core",
+ "pqtr-sched",
  "qsag-cred",
  "sha2 0.10.9",
  "solana-account",

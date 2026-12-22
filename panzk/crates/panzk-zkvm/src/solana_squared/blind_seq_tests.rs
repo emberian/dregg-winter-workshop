@@ -1,0 +1,295 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Every refusal stands beside the control that is accepted.
+
+use dsig_solana_wire::bridge_vault::two_thirds_rule;
+use ed25519_dalek::{Signer as _, SigningKey as Ed};
+
+use super::*;
+
+const BITS: u8 = 3;
+const INSTANCE: [u8; 32] = [0x51; 32];
+
+fn key(n: u8) -> Ed {
+    Ed::from_bytes(&[n; 32])
+}
+fn addr(k: &Ed) -> Address {
+    k.verifying_key().to_bytes()
+}
+
+/// Four members, one of them corrupt: quorum three, two open an order.
+struct Fix {
+    com: Committee,
+    members: Vec<Member>,
+}
+
+fn fix(epoch: u64) -> Fix {
+    let keys: Vec<Ed> = (1..=4).map(key).collect();
+    let addrs: Vec<Address> = keys.iter().map(addr).collect();
+    let roster = Handoff {
+        instance: INSTANCE,
+        epoch,
+        prev_entry: [0; 32],
+        prev_closing_batch: [0; 32],
+        members_root: members_root(&HostKeccak256, addrs.as_flattened()),
+        committee_size: 4,
+        fault_bound: 1,
+        quorum: two_thirds_rule(4, 1),
+    };
+    let members: Vec<Member> = (0..4).map(|i| Member::new(&roster, i, &[i as u8 + 9; 32], 7..9, 3, BITS).unwrap()).collect();
+    let regs: Vec<_> = members.iter().zip(&keys).map(|(m, k)| m.register(&roster, |b| k.sign(b).to_bytes())).collect();
+    Fix { com: Committee::new(roster, &addrs, BITS, &regs).unwrap(), members }
+}
+
+fn payload(n: u8) -> Payload {
+    Payload { message: vec![n; 200 + n as usize], signatures: vec![[n; 64]] }
+}
+
+impl Fix {
+    fn keys(&self, lane: Lane) -> impl Fn(u32) -> Result<Vec<PublishedTicketKey>, BlindError> + '_ {
+        move |t| self.members.iter().map(|m| m.publish(&lane, t)).collect()
+    }
+
+    fn signed(&self, lane: Lane, ticket: u32, payer: &Ed, ciphertext: Vec<u8>) -> SealedOrder {
+        let fee = vec![ticket as u8; 40];
+        let fee_signature = payer.sign(&fee).to_bytes();
+        let mut o = SealedOrder { ticket, payer: addr(payer), ciphertext, bits: 5_000, tip: 0, fee, fee_signature, signature: [0; 64] };
+        o.signature = payer.sign(&o.digest(&lane)).to_bytes();
+        o
+    }
+
+    fn order(&self, lane: Lane, ticket: u32, payer: &Ed, plaintext: &[u8]) -> SealedOrder {
+        let access = self.com.access(&lane, ticket, &self.keys(lane)(ticket).unwrap()).unwrap();
+        self.signed(lane, ticket, payer, seal(&access, &lane, &addr(payer), plaintext).unwrap())
+    }
+
+    fn batch(&self, lane: Lane, orders: Vec<SealedOrder>) -> (BlindBatch, Availability) {
+        BlindBatch::new(lane, [3; 50], orders, Vec::new(), [4; 50]).unwrap()
+    }
+
+    /// The members `who` prevote `b` in `round`, and the certificate if they are a quorum.
+    fn prevote(&mut self, who: &[usize], round: u8, b: &BlindBatch, valid: Option<&Certificate>) -> Result<Certificate, BlindError> {
+        let lane = Lane { round, ..b.lane };
+        let votes: Vec<Vote> = who
+            .iter()
+            .filter_map(|&i| {
+                let m = &mut self.members[i];
+                let v = m.prevote(&self.com, lane, b, valid)?;
+                m.sign(&[v]).pop()
+            })
+            .collect();
+        Certificate::gather(&self.com, Ballot { lane, phase: Phase::Prevote, batch: b.root() }, &votes)
+    }
+
+    fn precommit(&mut self, who: &[usize], polka: &Certificate) -> Result<Certificate, BlindError> {
+        let votes: Vec<Vote> = who.iter().filter_map(|&i| self.members[i].precommit(&self.com, polka).and_then(|b| self.members[i].sign(&[b]).pop())).collect();
+        Certificate::gather(&self.com, Ballot { phase: Phase::Precommit, ..polka.ballot }, &votes)
+    }
+}
+
+/// Five orders: two transactions, one that holds no transaction, one of garbled bytes, and one that the batch leaves out.
+#[test]
+fn a_locked_batch_opens_and_nothing_else_does() {
+    let mut f = fix(2);
+    let (lane, users) = (f.com.lane(7, 0), (10..15).map(key).collect::<Vec<_>>());
+    let holders: Vec<Address> = users.iter().map(addr).collect();
+    let mut orders: Vec<SealedOrder> = (0..3).map(|i| f.order(lane, i, &users[i as usize], &if i == 2 { vec![] } else { payload(i as u8).to_bytes() })).collect();
+    let mut bent = f.order(lane, 3, &users[3], &payload(3).to_bytes()).ciphertext;
+    let at = bent.len() - 60 - payload(3).to_bytes().len();
+    bent[at] ^= 1;
+    orders.push(f.signed(lane, 3, &users[3], bent));
+    let left_out = f.order(lane, 4, &users[4], &payload(4).to_bytes());
+    let (b, a) = f.batch(lane, orders);
+    b.check(&f.com, &[3; 50], &holders, &a).unwrap();
+    assert!(BlindBatch::sample_ok(&b.root(), &b.zoda, &a));
+
+    let polka = f.prevote(&[0, 1, 3], 0, &b, None).unwrap();
+    assert!(f.members[0].release(&f.com, &polka, &b).is_err(), "a prevote is no lock");
+    let lock = f.precommit(&[0, 1, 2], &polka).unwrap();
+    let opened: Vec<TicketRelease> = (0..3).map(|i| f.members[i].release(&f.com, &lock, &b).unwrap().unwrap()).collect();
+    assert_eq!(f.members[0].release(&f.com, &lock, &b), Err(BlindError::Batch("released before")));
+
+    let want = vec![Some(payload(0)), Some(payload(1)), None, None];
+    for pair in [[0, 1], [1, 2], [0, 2]] {
+        let some: Vec<_> = pair.iter().map(|&i: &usize| opened[i].clone()).collect();
+        assert_eq!(f.com.open(&b, &f.keys(lane), &some).unwrap(), want);
+        assert_eq!(f.com.open(&b, &f.keys(lane), &some[..1]), Err(BlindError::Short));
+    }
+    // The one left out: the releases do not reach its ticket, and with the corrupt member's share there is one.
+    let access = f.com.access(&lane, 4, &f.keys(lane)(4).unwrap()).unwrap();
+    let try_open = |r: &[TicketRelease]| access.decrypt(&context(&lane, &left_out.payer), &left_out.ciphertext, r);
+    let mut all = opened.clone();
+    all.push(f.members[3].leak(&lane, &[4]).unwrap());
+    assert!(try_open(&all).is_err());
+    // An honest member cannot be made to give it later: it erased the round.
+    assert!(f.members[1].leak(&lane, &[4]).is_err());
+    let control = fix(2);
+    assert_eq!(try_open(&[control.members[1].leak(&lane, &[4]).unwrap(), all[3].clone()]).unwrap(), payload(4).to_bytes());
+    // Who gave it is convicted, and who released what the lock asks for is not.
+    assert!(f.com.convicts_opening(&lock, &b, &all[3].opening(4).unwrap()));
+    assert!(!f.com.convicts_opening(&lock, &b, &opened[0].opening(1).unwrap()));
+}
+
+/// Round 0's proposal gets two prevotes of four. Its orders are sealed anew for round 1, which locks: with the shares of
+/// round 1 and the corrupt member's of round 0, round 0's ciphertext stays shut (Lean `no_cross_round_share_leak`).
+#[test]
+fn a_failed_rounds_shares_do_not_add_up() {
+    let mut f = fix(0);
+    let u = key(10);
+    let (l0, l1) = (f.com.lane(8, 0), f.com.lane(8, 1));
+    let first = f.order(l0, 0, &u, &payload(1).to_bytes());
+    let (b0, _) = f.batch(l0, vec![first.clone()]);
+    assert_eq!(f.prevote(&[0, 3], 0, &b0, None).unwrap_err(), BlindError::Certificate("no quorum"));
+    // The ciphertext of round 0 is not one of round 1.
+    let (stale, a) = f.batch(l1, vec![first.clone()]);
+    assert_eq!(stale.check(&f.com, &[3; 50], &[addr(&u)], &a), Err(BlindError::Order(0, "sealed to another ticket or round")));
+    let again = f.order(l1, 0, &u, &payload(1).to_bytes());
+    let (b1, a) = f.batch(l1, vec![again]);
+    b1.check(&f.com, &[3; 50], &[addr(&u)], &a).unwrap();
+    let leaked = f.members[3].leak(&l0, &[0]).unwrap();
+    let polka = f.prevote(&[0, 1, 2], 1, &b1, None).unwrap();
+    let lock = f.precommit(&[0, 1, 2], &polka).unwrap();
+    let mut r: Vec<_> = (0..3).map(|i| f.members[i].release(&f.com, &lock, &b1).unwrap().unwrap()).collect();
+    assert_eq!(f.com.open(&b1, &f.keys(l1), &r).unwrap(), [Some(payload(1))]);
+    r.push(leaked.clone());
+    let access = f.com.access(&l0, 0, &f.keys(l0)(0).unwrap()).unwrap();
+    assert!(access.decrypt(&context(&l0, &addr(&u)), &first.ciphertext, &r).is_err());
+    assert!(f.com.convicts_opening(&lock, &b1, &leaked.opening(0).unwrap()));
+}
+
+/// Three members precommit in round 0 and one of the certificates' votes is lost: nobody has the lock, two members are locked.
+/// Another batch gets no quorum in round 1, and the first one does, proposed again as it was sealed.
+#[test]
+fn one_sequence_number_locks_one_batch() {
+    let mut f = fix(0);
+    let u = key(10);
+    let (l0, l1) = (f.com.lane(7, 0), f.com.lane(7, 1));
+    let (b0, _) = f.batch(l0, vec![f.order(l0, 0, &u, &payload(1).to_bytes())]);
+    let (other, _) = f.batch(l1, vec![f.order(l1, 0, &u, &payload(2).to_bytes())]);
+    let polka = f.prevote(&[0, 1, 2], 0, &b0, None).unwrap();
+    assert!(f.precommit(&[0, 1], &polka).is_err());
+    assert!(f.members[0].prevote(&f.com, l0, &other, None).is_none(), "prevoted in this round");
+    assert!(f.prevote(&[0, 1, 2, 3], 1, &other, None).is_err(), "two are locked and two may");
+    assert!(f.members[0].prevote(&f.com, l1, &b0, None).is_none(), "sealed before, and no quorum shown");
+    let polka1 = f.prevote(&[0, 1], 1, &b0, Some(&polka));
+    assert!(polka1.is_err(), "two of them voted for the other in round 1");
+    let polka2 = f.prevote(&[0, 1, 2, 3], 2, &b0, Some(&polka)).unwrap();
+    let lock = f.precommit(&[0, 1, 2], &polka2).unwrap();
+    // Locked in round 2, sealed to round 0: the keys of round 0 open it.
+    let r: Vec<_> = (0..2).map(|i| f.members[i].release(&f.com, &lock, &b0).unwrap().unwrap()).collect();
+    assert_eq!(f.com.open(&b0, &f.keys(l0), &r).unwrap(), [Some(payload(1))]);
+    assert_eq!(f.com.locks(&lock, &other), Err(BlindError::Certificate("not a lock of this batch")));
+}
+
+#[test]
+fn orders_and_batches_refused() {
+    let f = fix(0);
+    let (u, thief) = (key(10), key(11));
+    let lane = f.com.lane(7, 0);
+    let o = f.order(lane, 0, &u, &payload(1).to_bytes());
+    let holders = [addr(&u), addr(&thief)];
+    let of = |orders: Vec<SealedOrder>| {
+        let (b, a) = f.batch(lane, orders);
+        b.check(&f.com, &[3; 50], &holders, &a)
+    };
+    assert_eq!(of(vec![o.clone()]), Ok(()));
+    let no = |why| Err(BlindError::Order(0, why));
+    // A copy of the ciphertext at the thief's ticket, or under the thief's name at the payer's.
+    assert_eq!(of(vec![f.signed(lane, 1, &thief, o.ciphertext.clone())]), no("sealed to another ticket or round"));
+    assert_eq!(of(vec![f.signed(lane, 0, &thief, o.ciphertext.clone())]), no("the ticket is another's"));
+    let access = f.com.access(&lane, 1, &f.keys(lane)(1).unwrap()).unwrap();
+    let for_u = seal(&access, &lane, &addr(&u), b"x").unwrap();
+    assert_eq!(of(vec![f.signed(lane, 1, &thief, for_u)]), no("sealed for another payer"));
+    assert_eq!(of(vec![SealedOrder { bits: 1, ..o.clone() }]), no("the payer's signature"));
+    assert_eq!(of(vec![SealedOrder { fee: vec![9; 40], ..o.clone() }]), no("the payer's signature"));
+    assert_eq!(of(vec![o.clone(), o.clone()]), Err(BlindError::Batch("the orders' tickets")));
+    let (b, a) = f.batch(lane, vec![o.clone()]);
+    assert_eq!(b.check(&f.com, &[5; 50], &holders, &a), Err(BlindError::Batch("of another instance, epoch or history")));
+    // The header is of other ciphertexts than the orders'.
+    let (mut lie, _) = f.batch(lane, vec![]);
+    lie.orders = b.orders.clone();
+    assert_eq!(lie.check(&f.com, &[3; 50], &holders, &a), Err(BlindError::Batch("the ciphertexts are not the header's")));
+    let ask = |k: &Ed, seq| Reservation { payer: addr(k), signature: k.sign(&Reservation::message(&INSTANCE, seq, &addr(k))).to_bytes() };
+    for (seq, ok) in [(8, true), (9, false)] {
+        let (b, a) = BlindBatch::new(lane, [3; 50], vec![], vec![ask(&u, seq)], [4; 50]).unwrap();
+        assert_eq!(b.check(&f.com, &[3; 50], &holders, &a).is_ok(), ok);
+    }
+    // A server's own key in place of a member's.
+    let mut keys = f.keys(lane)(0).unwrap();
+    keys[2] = fix(1).members[2].publish(&fix(1).com.lane(7, 0), 0).unwrap();
+    assert!(f.com.access(&lane, 0, &keys).is_err());
+}
+
+/// A certificate holds a quorum of different members' votes on one ballot, with their signatures or with one proof of them.
+#[test]
+fn certificates() {
+    let mut f = fix(0);
+    let lane = f.com.lane(7, 0);
+    let (b, _) = f.batch(lane, vec![]);
+    let c = f.prevote(&[0, 1, 2], 0, &b, None).unwrap();
+    f.com.certified(&c).unwrap();
+    let bent = |g: &dyn Fn(&mut Certificate)| {
+        let mut c = c.clone();
+        g(&mut c);
+        f.com.certified(&c).unwrap_err()
+    };
+    let no = BlindError::Certificate;
+    assert_eq!(bent(&|c| c.votes[1] = c.votes[0].clone()), no("no quorum"));
+    assert_eq!(bent(&|c| drop(c.votes.pop())), no("no quorum"));
+    assert_eq!(bent(&|c| c.ballot.phase = Phase::Precommit), no("a root without the ballot"));
+    assert_eq!(bent(&|c| c.ballot.batch[0] ^= 1), no("a root without the ballot"));
+    assert_eq!(bent(&|c| c.ballot.lane.round = 1), no("a root without the ballot"));
+    assert_eq!(bent(&|c| c.ballot.lane.epoch = 1), no("of another instance or epoch"));
+    assert_eq!(bent(&|c| c.votes[0].1.siblings.push([0; 32])), no("a root without the ballot"));
+    assert_eq!(bent(&|c| if let Seal::Signed(s) = &mut c.seal { s.swap(0, 1) }), no("a signature"));
+    let t = std::time::Instant::now();
+    let p = c.proved(&f.com, [5; 32]).unwrap();
+    let made = t.elapsed();
+    let t = std::time::Instant::now();
+    f.com.certified(&p).unwrap();
+    println!("3 votes: {} B signed; proved in {made:?}: {} B, checked in {:?}", c.wire_len(), p.wire_len(), t.elapsed());
+    let mut q = p.clone();
+    if let Seal::Proved(p) = &mut q.seal {
+        p.0.swap(0, 1);
+    }
+    assert_eq!(f.com.certified(&q), Err(no("the proof of the signatures")));
+}
+
+/// One signature for the ballots of several instances and sequence numbers, and what convicts who votes twice.
+#[test]
+fn one_signature_a_tick() {
+    let f = fix(0);
+    let ballot = |instance: u8, batch: u8| Ballot { lane: Lane { instance: [instance; 32], ..f.com.lane(7, 0) }, phase: Phase::Prevote, batch: [batch; 50] };
+    let many: Vec<Ballot> = (0..20).map(|i| ballot(i, 1)).chain([ballot(0x51, 1)]).collect();
+    let votes = f.members[2].sign(&many);
+    assert!(votes.len() == 21 && votes.iter().all(|v| v.signature == votes[0].signature));
+    assert!(votes.iter().zip(&many).all(|(v, b)| f.com.vote_ok(v) && v.ballot == *b));
+    assert!(!f.com.vote_ok(&Vote { ballot: many[1], ..votes[0].clone() }));
+    let again = f.members[2].sign(&[ballot(0x51, 2)]).pop().unwrap();
+    assert_eq!(f.com.convicts_votes(&votes[20], &again), Some(2));
+    assert_eq!(f.com.convicts_votes(&votes[20], &votes[20]), None);
+    assert_eq!(f.com.convicts_votes(&votes[3], &again), None);
+}
+
+/// A roster takes over with no message between its members: each one's keys are its own, signed by the key the roster has.
+#[test]
+fn a_roster_needs_its_members_signatures() {
+    let f = fix(3);
+    let keys: Vec<Ed> = (1..=4).map(key).collect();
+    let addrs: Vec<Address> = keys.iter().map(addr).collect();
+    let regs = |r: &Handoff| f.members.iter().zip(&keys).map(|(m, k)| m.register(r, |b| k.sign(b).to_bytes())).collect::<Vec<_>>();
+    let roster = f.com.roster;
+    let new = |r: Handoff, regs: &[Registration], bits| Committee::new(r, &addrs, bits, regs).map(|_| ()).unwrap_err();
+    let no = BlindError::Committee;
+    let mut two = regs(&roster);
+    two.swap(0, 1);
+    assert_eq!(new(roster, &two, BITS), no("a schedule of another member, instance or epoch"));
+    let mut forged = regs(&roster);
+    forged[1].schedule.root[0] ^= 1;
+    assert_eq!(new(roster, &forged, BITS), no("a registration's signature"));
+    assert_eq!(new(roster, &regs(&roster), BITS + 1), no("a registration's signature"));
+    let next = Handoff { epoch: 4, ..roster };
+    assert_eq!(new(next, &regs(&next), BITS), no("a schedule of another member, instance or epoch"));
+    // Two of four are no threshold when two may be corrupt.
+    let weak = Handoff { fault_bound: 2, quorum: 4, ..roster };
+    assert_eq!(new(weak, &regs(&weak), BITS), no("no threshold above the corrupt members and within a quorum's honest ones"));
+}

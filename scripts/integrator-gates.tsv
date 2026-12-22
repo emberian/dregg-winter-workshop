@@ -451,3 +451,4 @@ hiding-memory	panzk-zkvm	lib	-	pancake_weld::	light	-	-
 hiding-memory	panzk-zkvm	lib	-	proof_compiler::tests::half_a	heavy	-	-
 mag-router	dsig-slab	lib	-	twist::one_hot::tests binary_router::tests	light	-	-
 ssq-wallet-ext	panzk-zkvm	test:solana_squared_wallet_ext	-	the_browser_wallet	light	-	-
+solana-squared	panzk-zkvm	lib	-	solana_squared::blind_seq solana_squared::economics solana_squared::simulator	light	-	-

@@ -1,0 +1,155 @@
+# SolanaSquared: who orders, who pays, and what it costs
+
+Three modules of `panzk/crates/panzk-zkvm/src/solana_squared/`, their Lean, and the measurements of 2026-12-22.
+
+| Rust | Lean | What |
+|---|---|---|
+| `blind_seq` | `PanZk/Zkvm/BlindSequencing.lean` | orders sealed to a round of the committee, ordered as ciphertexts, opened by the batch the committee locks |
+| `economics` | `PanZk/Zkvm/SequencerEconomics.lean` | what an action pays, and how much a bonded sequencer may promise |
+| `simulator` | | an instance over several epochs with people in it who cheat |
+
+`examples/qualify_solana_squared.rs` makes the tables below; its head lists the parts.
+
+## What stands in for consensus
+
+L1 does. It holds the state root, takes batches in one order, and a second history cannot settle. Three roles stand in front of it.
+
+* **The sequencer** is one seated operator with a `$DREGG` bond. It orders, and it promises outcomes before L1 has them. Two different
+  promises for one sequence number, a lapsed lease or a bad strip of published data burn nine tenths of the bond. It cannot make an
+  invalid state: that is the proof's and the committee's to say.
+* **The committee** (`n` members, `f` corrupt, quorum `q` with `n + f + 1 ≤ 2q`) certifies batches, keeps the published data and hands off to
+  its successor. With `blind_seq` it also holds the keys of the orders. It votes twice on a batch, by Tendermint's rule, so one sequence
+  number locks one batch over all its rounds (`one_lock_per_seq`). That vote is needed because opening cannot be undone: two locked batches
+  would open two sets of orders and settle one.
+* **Anyone** settles a batch whose lease lapsed, and anyone brings evidence for the tenth of the bond that is not burnt.
+
+Staking backs *promises*, not validity. A bond is needed for what the sequencer says before L1 settles and for nothing after.
+
+## What threshold release adds
+
+The sequencer and the committee order ciphertexts. They read an order only after the batch that holds it is locked, so nobody can trade
+against its contents, and nobody can leave it out for its contents.
+
+* **No ceremony.** A member commits to an epoch's ML-KEM-768 keys by one Merkle root, from its own 32-byte secret, and signs the root. A new
+  roster's members exchange nothing.
+* **A key for each ticket, not one for each round.** The first design released one seed for `(instance, seq, round)`. That seed also opens
+  every order sealed to the round that the sequencer *left out*: it could censor an order, read it after the release and trade on it in the
+  next batch (`tooth_key_without_ticket_opens_an_excluded_order`). So each order has a ticket reserved in the batch before, and a member
+  releases the least set of seed nodes above the locked batch's tickets: 256 bytes for a full batch of 32, paths included. What was left out has `f` shares at most
+  (`excluded_order_stays_sealed`).
+* **Rounds do not add up.** What a failed round held stays shut when the next one locks (`no_cross_round_share_leak`,
+  `tooth_key_without_round_opens_a_failed_proposal`).
+* **Garbage costs its sender the fee.** Whoever opens a ciphertext makes it again and compares, so everyone reads the same bytes or the same
+  nothing (`opening_is_everyones`). Fees run before the vote, on the public state. An order that opens to nothing leaves the state alone
+  (`garbage_changes_nothing`), and what settles is an ordinary batch of the kernel (`blind_batch_is_a_kernel_batch`).
+* **A copy is refused unread.** The ciphertext is bound to its payer.
+
+What it does not hide: who pays, the size, the trace bits asked for, and that there is an order. A sequencer can still leave out a *payer*.
+More than `f` colluding members (`q - f` of them) read orders early, and no evidence shows it unless they publish a seed.
+
+## Fees
+
+An action pays for its published bytes, its trace bits, a tenth over the two and a tip, in lamports, by System transfers of its own message to
+four accounts: whoever settles, the prover, the seat, the committee. The kernel's conservation covers them and the shares add up to the
+fee (`shares_add_up`). Fees in other registered assets would be the same message with token transfers; that is not built.
+
+`$DREGG` is the bond, not the fee.
+
+## Capacity
+
+A desk promises only while `at risk ≤ p · 9/10 · bond`, the bond taken at a price less a haircut. It holds after every event
+(`book_stays_covered`), and a broken promise is a loss in expectation until the price has fallen by the haircut (`covered_is_deterred`). A full desk
+goes on sequencing and stops promising. Three inputs are policy, and the law is as good as they are: the audit probability, the price of
+`$DREGG`, and what an order is worth. The price needs an oracle that nobody has chosen.
+
+## Under people who cheat
+
+A script of six epochs of seven batches, over 1,100 actions, from one seed. A transaction in it is run again where a real one is proved, and L1 is
+the vault's own functions without the program; everything else is the protocol's code. The fast tests run 52 seeds with token moves by
+the conservation rule. 20 more seeds ran mainnet's token program as bytecode (23,443 actions, 840 batches):
+
+| | count | |
+|---|---|---|
+| orders filled | 8,357 | |
+| garbled, without a transaction, of another instance, overdrawn, or over their bits | 2,726 | each paid its fee and changed nothing |
+| tries to open an order that no lock asks for | 1,252 | none opened; each leaked share convicted its member |
+| copied ciphertexts | 1,036 | all refused before the vote |
+| double votes | 1,059 | all convicted |
+| equivocations, lapses, bad strips | 67, 61, 71 | all convicted; 90% burnt, 10% to the finder |
+| made-up evidence against honest operators | 5,040 | none convicted |
+| hand-offs, and forged ones | 100, 800 | a light client follows the first and none of the others |
+| deposits, and those made to be in the way | 1,250, 410 | the second kind went back by themselves |
+| children that asked for more than their port | 158 | all refused |
+| orders the full desk sequenced without a promise | 227 | |
+
+After every batch each asset's supply was its vault's and L1 held to the lamport what it owed.
+
+What the script does not have: message delays beyond a round that fails, more than `f` corrupt members, a real language-model gate (its payments
+are counted at the desk; `solana_squared_qwen24l_gate` settles real receipts), and sealed wallet legs, exits or child batches, which are public.
+
+## Costs
+
+One Zen 5 core of a shared machine at its default clock; the least of three runs for all that takes under a second, one run for the rest. Bytes, bits and L1 units do not depend on the machine.
+
+**Blind orders**, 32 of them, 465 bytes of transaction each:
+
+| members, corrupt | order sealed | ciphertext | batch checked by a member | certificate | batch to lock | release | lock to plaintexts |
+|---|---|---|---|---|---|---|---|
+| 4, 1 | 0.14 ms | 5.1 KB | 31 ms | 10 KB | 32 ms | 1.2 ms, 256 B | 15 ms |
+| 16, 5 | 0.48 ms | 18.6 KB | 49 ms | 37 KB | 53 ms | 5.8 ms, 256 B | 66 ms |
+| 64, 21 | 2.0 ms | 72 KB | 120 ms | 144 KB | 144 ms | 18 ms, 256 B | 237 ms |
+
+These are computing times. A pre-confirmation also takes the batch and two votes on the wire, and the plaintexts one message more: about a
+round trip and a half and two. The ciphertext grows by 1,120 bytes a member and is most of what an order publishes.
+
+**Votes and wallets, ML-DSA-65.** One proof is shorter than the signatures from about 50 of them on. For the quorum of a small committee it is
+longer, and slower to make than a round lasts:
+
+| signatures | as they are | proved | made | checked |
+|---|---|---|---|---|
+| 4 | 13 KB | 147 KB | 0.68 s | 39 ms |
+| 16 | 53 KB | 162 KB | 2.1 s | 76 ms |
+| 64 | 212 KB | 178 KB | 5.6 s | 131 ms |
+| 256 | 847 KB | 209 KB | 19 s | 256 ms |
+
+So a certificate carries its signatures, and a proof is for wallets' legs in large batches. L1 sees neither: it takes the roster's Ed25519
+signatures.
+
+**Published data.** 64 KiB go under the 144-byte header in 13 ms, 1 MiB in 173 ms. A sample takes 7.6 ms to check at 64 KiB (513 KB) and
+26 ms at 1 MiB (2.5 MB). The 2 ms figure is of a 4.5 KB batch (65 KB of samples, the certificate and an account's path with it).
+
+**Transactions**, each proved by itself:
+
+| | trace bits | made and checked | checked |
+|---|---|---|---|
+| a transfer of lamports or tokens by conservation steps | 32,768 | 0.04 to 0.06 s | 3 ms |
+| the same by the token program's bytecode, 105 units | 2^30 | 7.0 s | 50 ms |
+| a swap with a maker by bytecode | 2^30 + 32,768 | 4.6 s | 49 ms |
+
+The bits of a run are of its whole table, most of it padding for so short a run. A run costs some hundred times a transfer in time and
+thirty thousand times in bits, so a price by the bit alone overcharges short runs; a price by the lane would be better.
+
+**A batch of the step ledger**, one core:
+
+| | 21 actions | 101 actions |
+|---|---|---|
+| hiding, Everyday80 | 25.5 s, 919 KB, checked in 87 ms | 41 s, 1.1 MB, 51 ms |
+| for L1 over GF(2^192), Everyday80 | 10.5 s, 329 KB, 10 ms | 20.5 s, 374 KB, 7 ms |
+| for L1 over GF(2^192), Common128 | 12.0 s, 274 KB, 12 ms | 23.5 s, 313 KB, 7 ms |
+
+**L1**, in LiteSVM. A batch settled on the committee's word is one transaction of 12,430 units (18,464 for the step ledger), and an exit's claim
+9,464. A batch settled by its proof took 122.0M units in 119 transactions for 21 actions, with the proof over GF(2^320); no
+number here is of L1 checking a proof over GF(2^192).
+
+**The mix** (50% transfers, 25% swaps by bytecode, 15% wallets, 5% deposits and exits, 5% children and gated withdrawals), at a lamport a byte, a
+millionth of one a bit, and 150 USD a SOL, all three assumed:
+
+| | lamports an action | USD |
+|---|---|---|
+| mean fee | 4,778 | 0.00072 |
+| L1's fee on the committee's word, 21 actions | 238 | 0.00004 |
+| L1's fee by the proof, 21 actions | 28,333 | 0.0043 |
+
+**At 21 actions a proof on L1 costs six times what the actions pay.** The 119 transactions are 595,000 lamports however many actions the batch
+has, so these fees cover them from about 125 actions on, more if the prover and the seat are to keep their shares. Proofs belong on L1 for
+large batches, or for many batches folded into one.

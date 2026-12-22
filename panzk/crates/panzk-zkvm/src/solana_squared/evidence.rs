@@ -441,7 +441,7 @@ pub fn exit_data(amount: u64, recipient: &Address) -> Vec<u8> {
 }
 
 /// What `message` pays account `child` as deposits, and what it pays out of it.
-fn bridged_with(message: &[u8], child: &Address) -> Result<(Vec<Deposit>, Vec<Exit>), String> {
+pub(super) fn bridged_with(message: &[u8], child: &Address) -> Result<(Vec<Deposit>, Vec<Exit>), String> {
     let (mut deposits, mut paid) = (Vec::new(), Vec::new());
     for m in moves(&parse(message)?)? {
         match m {
@@ -697,62 +697,72 @@ impl SolanaProof {
     pub fn verify_as(
         &self, chain: &Chain, st: &SvmStatement, read: &dyn Fn(&AccountInfoSnapshot) -> Result<Account, String>,
     ) -> Result<(), String> {
-        if tx_digest(&self.message) != st.tx {
-            return Err("another transaction".into());
-        }
-        if !chain.names(&self.message) {
-            return Err("a transaction of another instance".into());
-        }
-        let msg = parse(&self.message)?;
-        if self.signatures.len() != msg.num_required_signatures {
-            return Err("the number of signatures".into());
-        }
-        if !msg.static_keys.iter().zip(&self.signatures).all(|(k, s)| signed_by(k, &self.message, s)) {
-            return Err("a signature of the message".into());
-        }
-        // The accounts before are the ledger's.
-        let address = |k: &Key| -> Result<Address, String> {
-            let a: Address = k[..32].try_into().expect("32 bytes");
-            if solana_key(&a) == *k { Ok(a) } else { Err("a write at no Solana address".into()) }
-        };
-        let named = st.before.iter().map(|b| address(&b.0)).collect::<Result<Vec<_>, _>>()?;
-        if named.iter().collect::<BTreeSet<_>>().len() != named.len() || st.after.len() != named.len() {
-            return Err("an account written twice".into());
-        }
-        let images = images_of(named.into_iter(), &self.before)?;
-        for ((_, was), image) in st.before.iter().zip(&images) {
-            let there = self.before.iter().any(|b| b.pubkey == image.pubkey);
-            let ok = match was {
-                Some(a) => there && read(image)? == *a,
-                None => !there,
-            };
-            if !ok {
-                return Err("an account before is not the ledger's".into());
-            }
-        }
-        let calls = native_calls(st.calls.iter().map(|c| (&c.0, &c.2[..])))?;
         let mut used = 0;
         let mut run = |i: usize, txn: &Txn, instr: &Instr| {
             used += 1;
             let p = self.runs.get(&i).ok_or("an instruction with no run")?;
             cpi::verify_run(&chain.programs, txn, instr, INSTRUCTION_UNITS, chain.profile, p).map(|o| o.0).map_err(|e| format!("{e:?}"))
         };
-        let w = walk(chain, &self.message, &images, &calls, &mut run)?;
+        let w = rerun(chain, st, &self.message, &self.signatures, &self.before, read, &mut run)?;
         if used != self.runs.len() {
             return Err("a run of no instruction".into());
         }
-        verify_batched_conservation_zk(&w.ports, &[], chain.profile, &self.steps).map_err(conservation_error)?;
-        let exits: Vec<(Asset, u64)> = w.exits.iter().map(|e| (NATIVE, e.amount)).collect();
-        if (w.fee, &exits) != (st.fee, &st.exits) {
-            return Err("the fee or the exits".into());
-        }
-        for (image, (k, a)) in w.after.iter().zip(&st.after) {
-            if solana_key(&image.pubkey) != *k || read(image)? != *a {
-                return Err("an account after".into());
-            }
-        }
-        Ok(())
+        verify_batched_conservation_zk(&w.ports, &[], chain.profile, &self.steps).map_err(conservation_error)
     }
+}
+
+/// Check that `message`, signed, takes the accounts `st` has before to the ones it has after, `run` answering for the
+/// instructions of deployed programs. `images` are of the accounts that were there.
+pub(super) fn rerun(
+    chain: &Chain, st: &SvmStatement, message: &[u8], signatures: &[[u8; 64]], images: &[AccountInfoSnapshot],
+    read: &dyn Fn(&AccountInfoSnapshot) -> Result<Account, String>, run: &mut RunStep<'_>,
+) -> Result<Walked, String> {
+    if tx_digest(message) != st.tx {
+        return Err("another transaction".into());
+    }
+    if !chain.names(message) {
+        return Err("a transaction of another instance".into());
+    }
+    let msg = parse(message)?;
+    if signatures.len() != msg.num_required_signatures {
+        return Err("the number of signatures".into());
+    }
+    if !msg.static_keys.iter().zip(signatures).all(|(k, s)| signed_by(k, message, s)) {
+        return Err("a signature of the message".into());
+    }
+    // The accounts before are the ledger's.
+    let address = |k: &Key| -> Result<Address, String> {
+        let a: Address = k[..32].try_into().expect("32 bytes");
+        if solana_key(&a) == *k { Ok(a) } else { Err("a write at no Solana address".into()) }
+    };
+    let named = st.before.iter().map(|b| address(&b.0)).collect::<Result<Vec<_>, _>>()?;
+    if named.iter().collect::<BTreeSet<_>>().len() != named.len() || st.after.len() != named.len() {
+        return Err("an account written twice".into());
+    }
+    let there = images;
+    let images = images_of(named.into_iter(), there)?;
+    for ((_, was), image) in st.before.iter().zip(&images) {
+        let there = there.iter().any(|b| b.pubkey == image.pubkey);
+        let ok = match was {
+            Some(a) => there && read(image)? == *a,
+            None => !there,
+        };
+        if !ok {
+            return Err("an account before is not the ledger's".into());
+        }
+    }
+    let calls = native_calls(st.calls.iter().map(|c| (&c.0, &c.2[..])))?;
+    let w = walk(chain, message, &images, &calls, run)?;
+    let exits: Vec<(Asset, u64)> = w.exits.iter().map(|e| (NATIVE, e.amount)).collect();
+    if (w.fee, &exits) != (st.fee, &st.exits) {
+        return Err("the fee or the exits".into());
+    }
+    for (image, (k, a)) in w.after.iter().zip(&st.after) {
+        if solana_key(&image.pubkey) != *k || read(image)? != *a {
+            return Err("an account after".into());
+        }
+    }
+    Ok(w)
 }
 
 /// The images of `named`, in order, empty where `before` has none. `before` may hold no other.

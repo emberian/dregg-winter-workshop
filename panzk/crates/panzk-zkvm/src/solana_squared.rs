@@ -20,6 +20,10 @@
 //!   receipt, a matured bond or time;
 //! * [`step`]: a ledger of accounts under keys whose batches are one proof, by the Lean-authored program
 //!   `solanaSquaredStepBook`;
+//! * [`blind_seq`]: orders sealed to a round of the committee, ordered as ciphertexts and opened by the batch it locks
+//!   (`BlindSequencing.lean`);
+//! * [`economics`]: what an action pays, and how much a bonded sequencer may promise (`SequencerEconomics.lean`);
+//! * [`simulator`]: an instance over several epochs with people in it who cheat;
 //! * [`operator`]: committee certificates and hand-offs, and the operator's faults
 //!   (`FractalSolanaSquared.lean`, sections 4 and 5).
 //!
@@ -29,12 +33,15 @@
 //! port that would go below zero whatever the child's proof says.
 
 pub mod batch;
+pub mod blind_seq;
+pub mod economics;
 pub mod evidence;
 pub mod fission;
 pub mod gate;
 pub mod operator;
 pub mod pq_wallet;
 pub mod qwen_gate;
+pub mod simulator;
 pub mod step;
 pub mod tree;
 

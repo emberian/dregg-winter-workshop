@@ -1,0 +1,690 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Blind sequencing: orders sealed to a round of the committee, ordered as ciphertexts, and opened by the batch the
+//! committee locks. Lean `PanZk.Zkvm.BlindSequencing`.
+//!
+//! **Keys.** A member commits, by one Merkle root an epoch, to an ML-KEM-768 key for each ticket of each round
+//! `(instance, seq, round)`, all of them from one 32-byte secret (`pqtr_sched::Master`). Members do not talk to each other
+//! for it: a new roster's members each sign their root ([`Registration`]), and the roster is the hand-off's.
+//!
+//! **Orders.** A payer reserves a ticket of a sequence number in the batch before ([`Reservation`]), seals its transaction to
+//! `t` of the `n` members' keys for that ticket ([`seal`]), and signs the ciphertext's digest with the message that pays for
+//! it. The sequencer sees who pays, how much, and how many trace bits are asked for. It sees nothing of the transaction, and a
+//! copy of the ciphertext under another payer is refused before it is ordered.
+//!
+//! **The lock.** The members vote twice on a [`BlindBatch`]: prevotes, then precommits of what a quorum prevoted. A member that
+//! precommitted prevotes another batch only on a later quorum of prevotes for it, so one sequence number locks one batch over
+//! all its rounds (Lean `one_lock_per_seq`). A member signs one Merkle root for everything it votes on in a tick
+//! ([`Vote`]), and a certificate carries either the quorum's 3,309-byte signatures or one proof of them ([`Seal`]).
+//!
+//! **The release.** Only a locked batch makes a member hand out keys ([`Member::release`]): those of its tickets, by the least
+//! set of seed nodes above them. It then erases the sequence number's keys. So an order that the batch left out, and everything
+//! sealed to a round that failed, stays sealed (Lean `excluded_order_stays_sealed`, `no_cross_round_share_leak`), and a seed
+//! seen for anything else convicts the member that gave it ([`Committee::convicts_opening`]).
+//!
+//! **The opening.** Whoever has `t` members' releases opens an order to the same bytes or to the same nothing
+//! ([`Committee::open`], Lean `opening_is_everyones`): the opener makes the ciphertext again and compares.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
+use std::sync::Arc;
+
+use dsig_realcrypto::mldsa65::{self, CTILDE_BYTES, Signature};
+use dsig_realcrypto::mldsa65_dovetail::KeyData;
+use dsig_solana_wire::bridge_vault::{Handoff, members_root};
+use dsig_solana_wire::keccak::HostKeccak256;
+use pqtr_core::merkle::{Path, Tree};
+use pqtr_core::sig::{self, SigningKey, VerifyKey};
+use pqtr_core::{Hash, Slot, keccak, shake256};
+use pqtr_sched::{Access, Commitment, Epoch, ExcludedTicket, Master, PublishedTicketKey, Tag, Ticket, TicketOpening, TicketRelease};
+
+use super::batch::{Availability, publish};
+use super::evidence::Address;
+use super::operator::signed_by;
+use super::pq_wallet::{Aggregate, record};
+use super::{Digest, digest50};
+
+/// Rounds of a sequence number (Lean `lane`: the low eight bits).
+pub const ROUNDS: u64 = 256;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BlindError {
+    /// The roster's numbers, or a member's registration.
+    Committee(&'static str),
+    /// The order's number in the batch, and why it may not be in it.
+    Order(usize, &'static str),
+    Batch(&'static str),
+    Certificate(&'static str),
+    /// Fewer than `t` valid releases are at hand: nobody can say what the orders are.
+    Short,
+    Keys(pqtr_sched::Error),
+}
+
+impl From<pqtr_sched::Error> for BlindError {
+    fn from(e: pqtr_sched::Error) -> Self {
+        BlindError::Keys(e)
+    }
+}
+
+/// A round of a sequence number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Lane {
+    pub instance: [u8; 32],
+    pub epoch: u64,
+    pub seq: u64,
+    pub round: u8,
+}
+
+impl Lane {
+    pub fn bytes(&self) -> [u8; 49] {
+        let mut b = [0; 49];
+        b[..32].copy_from_slice(&self.instance);
+        b[32..40].copy_from_slice(&self.epoch.to_le_bytes());
+        b[40..48].copy_from_slice(&self.seq.to_le_bytes());
+        b[48] = self.round;
+        b
+    }
+
+    /// The schedule's name of the round's keys. It has eight bytes of the instance: a member's secret is another for every
+    /// instance ([`Member::new`]), and what is sealed names all 32 ([`context`]).
+    fn tag(&self) -> Result<Tag, BlindError> {
+        let lane = self.seq.checked_mul(ROUNDS).ok_or(BlindError::Batch("the sequence number"))? + u64::from(self.round);
+        let chain_id = u64::from_le_bytes(self.instance[..8].try_into().expect("8 bytes"));
+        Ok(Tag::round(Slot { chain_id, epoch: self.epoch, round: lane, outcome: 0 }))
+    }
+
+    fn ticket(&self, bits: u8, index: u32) -> Result<Ticket, BlindError> {
+        Ok(Ticket::new(self.tag()?, bits, index)?)
+    }
+}
+
+// --- The committee ---
+
+/// What a member of a roster signs of its keys, with the Ed25519 key the roster has of it.
+#[derive(Clone, Debug)]
+pub struct Registration {
+    pub schedule: Commitment,
+    /// Its ML-DSA-65 key for votes.
+    pub votes: Vec<u8>,
+    pub signature: [u8; 64],
+}
+
+impl Registration {
+    fn message(roster: &Handoff, bits: u8, c: &Commitment, votes: &[u8]) -> Digest {
+        let numbers = [&c.member.to_le_bytes()[..], &c.chain_id.to_le_bytes(), &c.epoch.to_le_bytes(), &c.count.to_le_bytes(), &[bits]].concat();
+        digest50(b"solana-squared.committee-keys/v1", &[&roster.digest(&HostKeccak256), &numbers, &c.root, votes])
+    }
+}
+
+/// A roster with its members' keys.
+pub struct Committee {
+    pub roster: Handoff,
+    /// How many members open an order. More than the corrupt ones, and no more than a quorum has honest ones.
+    pub threshold: usize,
+    /// A round has `2^bits` tickets.
+    pub bits: u8,
+    schedules: Vec<Commitment>,
+    votes: Vec<(VerifyKey, Arc<KeyData>)>,
+}
+
+impl Committee {
+    /// Take the members' registrations, in the roster's order.
+    pub fn new(roster: Handoff, members: &[Address], bits: u8, registrations: &[Registration]) -> Result<Self, BlindError> {
+        let no = |why| Err(BlindError::Committee(why));
+        let (n, f, q) = (roster.committee_size as usize, roster.fault_bound as usize, roster.quorum as usize);
+        if !roster.numbers_sound() || members.len() != n || registrations.len() != n {
+            return no("the roster's numbers");
+        }
+        if members.iter().collect::<BTreeSet<_>>().len() != n {
+            return no("a key named twice");
+        }
+        if members_root(&HostKeccak256, members.as_flattened()) != roster.members_root {
+            return no("the members are not the roster's");
+        }
+        let threshold = q.saturating_sub(f);
+        if threshold <= f {
+            return no("no threshold above the corrupt members and within a quorum's honest ones");
+        }
+        let chain_id = u64::from_le_bytes(roster.instance[..8].try_into().expect("8 bytes"));
+        let mut votes = Vec::with_capacity(n);
+        for (i, (k, r)) in members.iter().zip(registrations).enumerate() {
+            let c = &r.schedule;
+            if (c.member, c.chain_id, c.epoch) != (i as u32, chain_id, roster.epoch) {
+                return no("a schedule of another member, instance or epoch");
+            }
+            if !signed_by(k, &Registration::message(&roster, bits, c, &r.votes), &r.signature) {
+                return no("a registration's signature");
+            }
+            let key = r.votes[..].try_into().ok().and_then(VerifyKey::from_bytes).zip(KeyData::new(&r.votes));
+            votes.push(key.ok_or(BlindError::Committee("a vote key"))?);
+        }
+        if votes.iter().map(|v| &v.1.pk.bytes[..]).collect::<BTreeSet<_>>().len() != n {
+            return no("a vote key named twice");
+        }
+        Ok(Committee { roster, threshold, bits, schedules: registrations.iter().map(|r| r.schedule).collect(), votes })
+    }
+
+    pub fn lane(&self, seq: u64, round: u8) -> Lane {
+        Lane { instance: self.roster.instance, epoch: self.roster.epoch, seq, round }
+    }
+
+    /// The policy of a ticket: `t` of the members, by the keys each published for it. The keys are checked against the
+    /// members' roots, so whoever serves them is not trusted.
+    pub fn access(&self, lane: &Lane, ticket: u32, keys: &[PublishedTicketKey]) -> Result<Access, BlindError> {
+        if keys.len() != self.schedules.len() {
+            return Err(BlindError::Committee("a key of each member"));
+        }
+        let members: Vec<_> = self.schedules.iter().copied().zip(keys.iter().cloned()).collect();
+        Ok(Access::ticket_threshold(lane.ticket(self.bits, ticket)?, self.threshold, &members)?)
+    }
+
+    /// Whether a member's release is of the batch's tickets and of no other.
+    pub fn release_ok(&self, batch: &BlindBatch, r: &TicketRelease) -> bool {
+        let (Some(c), Ok(tag)) = (self.schedules.get(r.member as usize), batch.lane.tag()) else { return false };
+        r.verify_exact(c, tag, self.bits, &batch.tickets()).is_ok()
+    }
+
+    /// A member gave out a seed that the lock of its sequence number did not ask for: of a ticket the locked batch left out,
+    /// or of another round. `true` convicts [`TicketOpening::member`].
+    pub fn convicts_opening(&self, lock: &Certificate, batch: &BlindBatch, o: &TicketOpening) -> bool {
+        let tag = o.ticket.tag;
+        let (seq, round) = (tag.lane() / ROUNDS, (tag.lane() % ROUNDS) as u8);
+        let lane = self.lane(seq, round);
+        if self.locks(lock, batch).is_err() || seq != batch.lane.seq || lane.tag() != Ok(tag) {
+            return false;
+        }
+        let included = if round == batch.lane.round { batch.tickets() } else { Vec::new() };
+        let Some(c) = self.schedules.get(o.member as usize) else { return false };
+        o.ticket.bits == self.bits && ExcludedTicket(o.clone()).verify(c, tag, &included).is_ok()
+    }
+
+    /// The member that voted for two batches in one phase of one round.
+    pub fn convicts_votes(&self, a: &Vote, b: &Vote) -> Option<u32> {
+        let twice = a.signed.member == b.signed.member && (a.ballot.lane, a.ballot.phase) == (b.ballot.lane, b.ballot.phase) && a.ballot.batch != b.ballot.batch;
+        (twice && self.vote_ok(a) && self.vote_ok(b)).then_some(a.signed.member)
+    }
+
+    /// Whether the vote is its member's. What instance it is of is the ballot's to say.
+    fn vote_ok(&self, v: &Vote) -> bool {
+        let key = self.votes.get(v.signed.member as usize);
+        v.signed.holds(&v.ballot, &v.path) && key.is_some_and(|k| k.0.verify(VOTE_CTX, &v.signed.digest(), &v.signature))
+    }
+
+    /// Whether `c` is a quorum's on its ballot.
+    pub fn certified(&self, c: &Certificate) -> Result<(), BlindError> {
+        let no = |why| Err(BlindError::Certificate(why));
+        let b = &c.ballot;
+        if (b.lane.instance, b.lane.epoch) != (self.roster.instance, self.roster.epoch) {
+            return no("of another instance or epoch");
+        }
+        let members: BTreeSet<u32> = c.votes.iter().map(|v| v.0.member).collect();
+        if members.len() != c.votes.len() || members.len() < self.roster.quorum as usize {
+            return no("no quorum");
+        }
+        for (s, path) in &c.votes {
+            if s.member as usize >= self.votes.len() || !s.holds(b, path) {
+                return no("a root without the ballot");
+            }
+        }
+        match &c.seal {
+            Seal::Signed(sigs) => {
+                let ok = |((s, _), sig): (&(Tick, Path), &Vec<u8>)| self.votes[s.member as usize].0.verify(VOTE_CTX, &s.digest(), sig);
+                if sigs.len() != c.votes.len() || !c.votes.iter().zip(sigs).all(ok) {
+                    return no("a signature");
+                }
+            }
+            Seal::Proved(p) => {
+                let records = p.0.iter().zip(&c.votes).map(|(h, (s, _))| record(&self.votes[s.member as usize].1, &s.digest(), VOTE_CTX, *h));
+                let records = records.collect::<Result<Vec<_>, _>>().map_err(|_| BlindError::Certificate("a challenge hash"))?;
+                if records.len() != c.votes.len() || p.1.verify_records(records).is_err() {
+                    return no("the proof of the signatures");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `c` locks `batch`.
+    pub fn locks(&self, c: &Certificate, batch: &BlindBatch) -> Result<(), BlindError> {
+        let b = &c.ballot;
+        if b.phase != Phase::Precommit || b.batch != batch.root() || b.lane.seq != batch.lane.seq {
+            return Err(BlindError::Certificate("not a lock of this batch"));
+        }
+        self.certified(c)
+    }
+
+    /// Open a locked batch's orders from its members' releases: each order's transaction, or `None` where it holds none.
+    /// `keys` are the members' keys for the batch's round. Every caller with `t` valid releases gets the same.
+    pub fn open(&self, batch: &BlindBatch, keys: &dyn Fn(u32) -> Result<Vec<PublishedTicketKey>, BlindError>, releases: &[TicketRelease]) -> Result<Vec<Option<Payload>>, BlindError> {
+        let valid: Vec<&TicketRelease> = releases.iter().filter(|r| self.release_ok(batch, r)).collect();
+        if valid.iter().map(|r| r.member).collect::<BTreeSet<_>>().len() < self.threshold && !batch.orders.is_empty() {
+            return Err(BlindError::Short);
+        }
+        let one = |o: &SealedOrder| {
+            use pqtr_sched::Error as E;
+            let access = self.access(&batch.lane, o.ticket, &keys(o.ticket)?)?;
+            match access.decrypt(&context(&batch.lane, &o.payer), &o.ciphertext, &valid) {
+                Ok(bytes) => Ok(Payload::from_bytes(&bytes)),
+                // A member whose seed is not its key's opens nothing, and the others are too few.
+                Err(E::InsufficientReleases | E::KeyMismatch | E::WrongRoot | E::WrongMember | E::NotIncluded) => Err(BlindError::Short),
+                // What the ciphertext is, whoever opens it.
+                Err(_) => Ok(None),
+            }
+        };
+        batch.orders.iter().map(one).collect()
+    }
+}
+
+// --- Orders ---
+
+/// What a sealed order holds: a message of the instance with its signatures.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Payload {
+    pub message: Vec<u8>,
+    pub signatures: Vec<[u8; 64]>,
+}
+
+impl Payload {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        [&[self.signatures.len() as u8][..], self.signatures.as_flattened(), &self.message].concat()
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Option<Self> {
+        let (&n, rest) = b.split_first()?;
+        let (sigs, message) = rest.split_at_checked(64 * n as usize)?;
+        let signatures = sigs.chunks_exact(64).map(|s| s.try_into().expect("64 bytes")).collect();
+        Some(Payload { message: message.to_vec(), signatures })
+    }
+}
+
+/// What an order's ciphertext is bound to beside its keys. The payer is in it: under another it does not open, and an
+/// admission check sees that without a key.
+fn context(lane: &Lane, payer: &Address) -> Digest {
+    digest50(b"solana-squared.sealed-to/v1", &[&lane.bytes(), payer])
+}
+
+/// An order as the sequencer gets it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SealedOrder {
+    pub ticket: u32,
+    pub payer: Address,
+    pub ciphertext: Vec<u8>,
+    /// The trace bits its transaction may take. One that takes more does not run.
+    pub bits: u64,
+    /// Lamports over what the bytes and bits cost.
+    pub tip: u64,
+    /// The message that pays for the order, and its signature.
+    pub fee: Vec<u8>,
+    pub fee_signature: [u8; 64],
+    /// The payer's signature of [`Self::digest`].
+    pub signature: [u8; 64],
+}
+
+impl SealedOrder {
+    /// The number in the fee message that ties it to the ciphertext.
+    pub fn fee_nonce(ciphertext: &[u8]) -> u64 {
+        u64::from_le_bytes(*digest50(b"solana-squared.sealed/v1", &[ciphertext]).first_chunk().expect("8 bytes"))
+    }
+
+    /// What the payer signs, and all of the order that a batch's root has.
+    pub fn digest(&self, lane: &Lane) -> Digest {
+        let sealed = digest50(b"solana-squared.sealed/v1", &[&self.ciphertext]);
+        let fee = digest50(b"solana-squared.tx/v1", &[&self.fee]);
+        digest50(
+            b"solana-squared.order/v1",
+            &[&lane.bytes(), &self.ticket.to_le_bytes(), &self.payer, &sealed, &self.bits.to_le_bytes(), &self.tip.to_le_bytes(), &fee],
+        )
+    }
+
+    fn check(&self, lane: &Lane, bits: u8, holder: Option<&Address>) -> Result<(), &'static str> {
+        if holder != Some(&self.payer) {
+            return Err("the ticket is another's");
+        }
+        let ticket = lane.ticket(bits, self.ticket).map_err(|_| "no such ticket")?;
+        if pqtr_sched::sealed_to(&self.ciphertext) != Ok(vec![(ticket.tag, Some(ticket))]) {
+            return Err("sealed to another ticket or round");
+        }
+        if pqtr_sched::sealed_under(&self.ciphertext, &context(lane, &self.payer)) != Ok(true) {
+            return Err("sealed for another payer");
+        }
+        if !signed_by(&self.payer, &self.fee, &self.fee_signature) || !signed_by(&self.payer, &self.digest(lane), &self.signature) {
+            return Err("the payer's signature");
+        }
+        Ok(())
+    }
+}
+
+/// Seal `plaintext` for the ticket of `access` ([`Committee::access`]).
+pub fn seal(access: &Access, lane: &Lane, payer: &Address, plaintext: &[u8]) -> Result<Vec<u8>, BlindError> {
+    Ok(access.encrypt(&context(lane, payer), plaintext)?)
+}
+
+/// A payer asks for a ticket of a coming sequence number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reservation {
+    pub payer: Address,
+    pub signature: [u8; 64],
+}
+
+impl Reservation {
+    pub fn message(instance: &[u8; 32], seq: u64, payer: &Address) -> Digest {
+        digest50(b"solana-squared.reservation/v1", &[instance, &seq.to_le_bytes(), payer])
+    }
+}
+
+// --- Batches ---
+
+/// What the committee votes on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlindBatch {
+    /// The sequence number, and the round its orders are sealed to.
+    pub lane: Lane,
+    /// The root of the batch before.
+    pub prev: Digest,
+    /// By ascending ticket.
+    pub orders: Vec<SealedOrder>,
+    /// Who holds tickets 0, 1, … of the next sequence number.
+    pub next: Vec<Reservation>,
+    /// A digest of what the batch does in public: deposits, legs, exits.
+    pub public: Digest,
+    /// The commitment to the ciphertexts ([`Self::matrix`]).
+    pub zoda: [u8; 144],
+}
+
+impl BlindBatch {
+    /// A batch over the orders that a proposer has, and the opening of its ciphertext matrix.
+    pub fn new(lane: Lane, prev: Digest, mut orders: Vec<SealedOrder>, next: Vec<Reservation>, public: Digest) -> Result<(Self, Availability), BlindError> {
+        orders.sort_by_key(|o| o.ticket);
+        let mut b = BlindBatch { lane, prev, orders, next, public, zoda: [0; 144] };
+        let bytes = b.matrix();
+        let no = |_| BlindError::Batch("the ciphertexts' commitment");
+        let (zoda, state) = publish(&bytes).map_err(no)?;
+        b.zoda = zoda;
+        let a = Availability::open_under(&b.root(), &bytes, &state).map_err(no)?;
+        Ok((b, a))
+    }
+
+    /// The bytes under the 144-byte header.
+    pub fn matrix(&self) -> Vec<u8> {
+        self.orders.iter().flat_map(|o| [&o.ticket.to_le_bytes()[..], &(o.ciphertext.len() as u32).to_le_bytes(), &o.ciphertext].concat()).collect()
+    }
+
+    pub fn tickets(&self) -> Vec<u32> {
+        self.orders.iter().map(|o| o.ticket).collect()
+    }
+
+    pub fn root(&self) -> Digest {
+        let orders: Vec<u8> = self.orders.iter().flat_map(|o| o.digest(&self.lane)).collect();
+        let next: Vec<u8> = self.next.iter().flat_map(|r| r.payer).collect();
+        digest50(b"solana-squared.blind-batch/v1", &[&self.lane.bytes(), &self.prev, &orders, &next, &self.public, &self.zoda])
+    }
+
+    /// What a light client samples: that the ciphertexts of the batch with this root are there.
+    pub fn sample_ok(root: &Digest, zoda: &[u8; 144], a: &Availability) -> bool {
+        a.sample_ok_under(root, zoda)
+    }
+
+    /// What anyone can check of a batch before it is opened. `holders` are the payers of the batch before's
+    /// [`Self::next`].
+    pub fn check(&self, com: &Committee, prev: &Digest, holders: &[Address], a: &Availability) -> Result<(), BlindError> {
+        let no = |why| Err(BlindError::Batch(why));
+        if self.lane != com.lane(self.lane.seq, self.lane.round) || self.prev != *prev {
+            return no("of another instance, epoch or history");
+        }
+        if !self.orders.is_sorted_by(|a, b| a.ticket < b.ticket) {
+            return no("the orders' tickets");
+        }
+        for (i, o) in self.orders.iter().enumerate() {
+            o.check(&self.lane, com.bits, holders.get(o.ticket as usize)).map_err(|why| BlindError::Order(i, why))?;
+        }
+        let ask = |r: &Reservation| signed_by(&r.payer, &Reservation::message(&self.lane.instance, self.lane.seq + 1, &r.payer), &r.signature);
+        if self.next.len() > 1 << com.bits || !self.next.iter().all(ask) {
+            return no("a reservation");
+        }
+        if !a.binds_under(&self.root(), &self.zoda, &self.matrix()) {
+            return no("the ciphertexts are not the header's");
+        }
+        Ok(())
+    }
+}
+
+// --- Votes ---
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Phase {
+    Prevote = 0,
+    Precommit = 1,
+}
+
+/// A vote's content.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ballot {
+    /// The round of the vote, which a batch proposed again was not sealed to.
+    pub lane: Lane,
+    pub phase: Phase,
+    pub batch: Digest,
+}
+
+impl Ballot {
+    fn leaf(&self) -> Hash {
+        keccak(&[b"solana-squared/ballot/v1", &self.lane.bytes(), &[self.phase as u8], &self.batch])
+    }
+}
+
+/// The FIPS 204 context of a vote's signature.
+const VOTE_CTX: &[u8] = b"solana-squared/votes/v1";
+
+/// What a member signs at once: the root of all its ballots of a tick, of any instances.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Tick {
+    pub member: u32,
+    pub count: u32,
+    pub root: Hash,
+}
+
+impl Tick {
+    fn digest(&self) -> Hash {
+        keccak(&[b"solana-squared/tick/v1", &self.member.to_le_bytes(), &self.count.to_le_bytes(), &self.root])
+    }
+
+    fn holds(&self, b: &Ballot, path: &Path) -> bool {
+        self.count != 0 && path.verify(&self.root, self.count, b.leaf())
+    }
+}
+
+/// A ballot, its place under what its member signed, and the signature.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Vote {
+    pub ballot: Ballot,
+    pub signed: Tick,
+    pub path: Path,
+    pub signature: Vec<u8>,
+}
+
+/// How a certificate shows its votes' signatures.
+#[derive(Clone, Debug)]
+pub enum Seal {
+    /// One 3,309-byte signature a vote.
+    Signed(Vec<Vec<u8>>),
+    /// The signatures' challenge hashes, and one proof of all.
+    Proved(Box<(Vec<[u8; CTILDE_BYTES]>, Aggregate)>),
+}
+
+/// A quorum's votes for one ballot.
+#[derive(Clone, Debug)]
+pub struct Certificate {
+    pub ballot: Ballot,
+    /// What each member signed in the tick, and the ballot under its root.
+    pub votes: Vec<(Tick, Path)>,
+    pub seal: Seal,
+}
+
+impl Certificate {
+    /// Gather a quorum of valid votes; the others are left out.
+    pub fn gather(com: &Committee, ballot: Ballot, votes: &[Vote]) -> Result<Self, BlindError> {
+        let mut good: BTreeMap<u32, &Vote> = BTreeMap::new();
+        for v in votes {
+            if good.len() < com.roster.quorum as usize && !good.contains_key(&v.signed.member) && v.ballot == ballot && com.vote_ok(v) {
+                good.insert(v.signed.member, v);
+            }
+        }
+        if good.len() < com.roster.quorum as usize {
+            return Err(BlindError::Certificate("no quorum"));
+        }
+        let seal = Seal::Signed(good.values().map(|v| v.signature.clone()).collect());
+        Ok(Certificate { ballot, votes: good.values().map(|v| (v.signed, v.path.clone())).collect(), seal })
+    }
+
+    /// The certificate with one proof in place of its signatures. `None` where a signature is one the proof cannot take.
+    pub fn proved(&self, com: &Committee, seed: [u8; 32]) -> Option<Self> {
+        let Seal::Signed(sigs) = &self.seal else { return None };
+        let sigs = sigs.iter().map(|s| Signature::from_bytes(s).filter(|s| mldsa65::sample_in_ball_blocks(&s.c_tilde, 2).is_some())).collect::<Option<Vec<_>>>()?;
+        let hashes: Vec<_> = sigs.iter().map(|s| s.c_tilde).collect();
+        let keys = self.votes.iter().map(|v| com.votes.get(v.0.member as usize));
+        let records = keys.zip(&self.votes).zip(&hashes).map(|((k, v), h)| record(&k?.1, &v.0.digest(), VOTE_CTX, *h).ok()).collect::<Option<Vec<_>>>()?;
+        let proof = Aggregate::prove_records(records, &sigs, seed).ok()?;
+        Some(Certificate { seal: Seal::Proved(Box::new((hashes, proof))), ..self.clone() })
+    }
+
+    pub fn wire_len(&self) -> usize {
+        let votes: usize = self.votes.iter().map(|(_, p)| 4 + 4 + 32 + 4 + 32 * p.siblings.len()).sum();
+        let seal = match &self.seal {
+            Seal::Signed(s) => s.iter().map(Vec::len).sum(),
+            Seal::Proved(p) => p.0.len() * CTILDE_BYTES + p.1.wire_len(),
+        };
+        49 + 1 + 50 + votes + seal
+    }
+}
+
+// --- A member ---
+
+/// Where a member stands in a sequence number.
+#[derive(Clone, Debug, Default)]
+struct Stand {
+    prevoted: BTreeSet<u8>,
+    precommitted: BTreeSet<u8>,
+    /// The last batch it precommitted, and the round.
+    locked: Option<(u8, Digest)>,
+    released: bool,
+}
+
+/// A member of a committee for an epoch.
+pub struct Member {
+    index: u32,
+    bits: u8,
+    rounds: u8,
+    master: Master,
+    /// Its schedule, which is public.
+    epoch: Epoch,
+    key: SigningKey,
+    votes: Vec<u8>,
+    stands: BTreeMap<u64, Stand>,
+}
+
+impl Member {
+    /// The member at place `index` of the roster, with keys for `rounds` rounds of each of `seqs`. All of it is from `secret`,
+    /// the instance and the epoch, and from nobody else.
+    pub fn new(roster: &Handoff, index: u32, secret: &[u8; 32], seqs: Range<u64>, rounds: u8, bits: u8) -> Result<Self, BlindError> {
+        let derive = |what: &[u8]| {
+            let mut out = [0; 32];
+            shake256(&[b"solana-squared/member/v1/", what, secret, &roster.instance, &roster.epoch.to_le_bytes(), &index.to_le_bytes()], &mut out);
+            out
+        };
+        let master = Master::from_secret(derive(b"schedule").into());
+        let lane = |seq, round| Lane { instance: roster.instance, epoch: roster.epoch, seq, round };
+        let tags = seqs.flat_map(|s| (0..rounds).map(move |r| (s, r))).map(|(s, r)| Ok((lane(s, r).tag()?, bits))).collect::<Result<Vec<_>, BlindError>>()?;
+        let epoch = master.commit_ticketed(index, &[], &tags)?;
+        let (votes, key) = sig::keygen(&derive(b"votes"));
+        Ok(Member { index, bits, rounds, master, epoch, key, votes: votes.bytes().to_vec(), stands: BTreeMap::new() })
+    }
+
+    /// The member's keys as its roster's key signs them.
+    pub fn register(&self, roster: &Handoff, sign: impl FnOnce(&[u8]) -> [u8; 64]) -> Registration {
+        let schedule = self.epoch.commitment();
+        let signature = sign(&Registration::message(roster, self.bits, &schedule, &self.votes));
+        Registration { schedule, votes: self.votes.clone(), signature }
+    }
+
+    /// The member's key for a ticket, for whoever seals to it or opens.
+    pub fn publish(&self, lane: &Lane, ticket: u32) -> Result<PublishedTicketKey, BlindError> {
+        Ok(self.epoch.publish_ticket(lane.ticket(self.bits, ticket)?)?)
+    }
+
+    /// Whether the member prevotes `batch` in the round of `lane`: once a round, and where it is locked on another batch only
+    /// with a quorum's later prevotes for this one. The caller has checked the batch ([`BlindBatch::check`]).
+    pub fn prevote(&mut self, com: &Committee, lane: Lane, batch: &BlindBatch, valid: Option<&Certificate>) -> Option<Ballot> {
+        let root = batch.root();
+        let later = |from: u8| {
+            valid.is_some_and(|c| {
+                let b = &c.ballot;
+                b.phase == Phase::Prevote && b.batch == root && b.lane.seq == lane.seq && (from..lane.round).contains(&b.lane.round) && com.certified(c).is_ok()
+            })
+        };
+        // A batch sealed to an earlier round is one a quorum prevoted then.
+        if batch.lane.seq != lane.seq || batch.lane.round > lane.round || (batch.lane.round < lane.round && !later(batch.lane.round)) {
+            return None;
+        }
+        let s = self.stands.entry(lane.seq).or_default();
+        if s.prevoted.contains(&lane.round) || s.released {
+            return None;
+        }
+        if s.locked.is_some_and(|(r, v)| v != root && !later(r)) {
+            return None;
+        }
+        s.prevoted.insert(lane.round);
+        Some(Ballot { lane, phase: Phase::Prevote, batch: root })
+    }
+
+    /// The member precommits what `polka` shows a quorum prevoted, once a round, and is locked on it.
+    pub fn precommit(&mut self, com: &Committee, polka: &Certificate) -> Option<Ballot> {
+        let b = polka.ballot;
+        if b.phase != Phase::Prevote || com.certified(polka).is_err() {
+            return None;
+        }
+        let s = self.stands.entry(b.lane.seq).or_default();
+        // A round before the one it is locked in is over for it.
+        if s.released || s.locked.is_some_and(|(r, _)| b.lane.round <= r) || !s.precommitted.insert(b.lane.round) {
+            return None;
+        }
+        s.locked = Some((b.lane.round, b.batch));
+        Some(Ballot { phase: Phase::Precommit, ..b })
+    }
+
+    /// Sign everything the member votes on now, for any instances and sequence numbers, by one signature.
+    pub fn sign(&self, ballots: &[Ballot]) -> Vec<Vote> {
+        let Some(tree) = Tree::new(ballots.iter().map(Ballot::leaf).collect()) else { return Vec::new() };
+        let signed = Tick { member: self.index, count: ballots.len() as u32, root: tree.root() };
+        let signature = self.key.sign(VOTE_CTX, &signed.digest());
+        let vote = |(i, b): (usize, &Ballot)| Vote { ballot: *b, signed, path: tree.path(i as u32).expect("a leaf"), signature: signature.clone() };
+        ballots.iter().enumerate().map(vote).collect()
+    }
+
+    /// Hand out the keys of `batch`'s tickets, which `lock` locks, and erase every key of its sequence number. `None` for a
+    /// batch without orders.
+    pub fn release(&mut self, com: &Committee, lock: &Certificate, batch: &BlindBatch) -> Result<Option<TicketRelease>, BlindError> {
+        com.locks(lock, batch)?;
+        let s = self.stands.entry(batch.lane.seq).or_default();
+        if s.released {
+            return Err(BlindError::Batch("released before"));
+        }
+        let tickets = batch.tickets();
+        let r = match &tickets[..] {
+            [] => None,
+            some => Some(self.master.ticket_release(&self.epoch, batch.lane.tag()?, some)?),
+        };
+        s.released = true;
+        for round in 0..self.rounds {
+            self.master.puncture_lane(Lane { round, ..batch.lane }.tag()?);
+        }
+        Ok(r)
+    }
+
+    /// A corrupt member's share of whatever it likes, for the simulator and tests.
+    #[doc(hidden)]
+    pub fn leak(&self, lane: &Lane, tickets: &[u32]) -> Result<TicketRelease, BlindError> {
+        Ok(self.master.ticket_release(&self.epoch, lane.tag()?, tickets)?)
+    }
+}
+
+#[cfg(test)]
+#[path = "blind_seq_tests.rs"]
+mod tests;

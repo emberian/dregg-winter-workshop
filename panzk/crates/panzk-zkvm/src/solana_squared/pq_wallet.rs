@@ -166,15 +166,18 @@ fn params_for(records: usize) -> Result<Arc<OuterLab71Params>, String> {
     Ok(p)
 }
 
-/// The aggregate's statement: one record a claim, the last repeated up to a power of two.
-fn statement(keys: &DeviceKeys, claims: &[SigClaim]) -> Result<Statement, String> {
-    let mut records = claims
-        .iter()
-        .map(|c| {
-            let m_prime = mldsa65::format_message(&c.signed, WALLET_CTX).expect("the context fits");
-            PublicRecord::for_key(keys.get(&c.device)?, &m_prime, c.c_tilde).ok_or_else(|| "a challenge hash the aggregate cannot prove".to_string())
-        })
-        .collect::<Result<Vec<_>, String>>()?;
+/// The record of a signature by `key` on `message` under the FIPS 204 context `ctx`.
+pub(super) fn record(key: &Arc<KeyData>, message: &[u8], ctx: &[u8], c_tilde: [u8; CTILDE_BYTES]) -> Result<PublicRecord, String> {
+    let m_prime = mldsa65::format_message(message, ctx).ok_or("a context of more than 255 bytes")?;
+    PublicRecord::for_key(key, &m_prime, c_tilde).ok_or_else(|| "a challenge hash the aggregate cannot prove".to_string())
+}
+
+fn records(keys: &DeviceKeys, claims: &[SigClaim]) -> Result<Vec<PublicRecord>, String> {
+    claims.iter().map(|c| record(keys.get(&c.device)?, &c.signed, WALLET_CTX, c.c_tilde)).collect()
+}
+
+/// The aggregate's statement: the records, the last repeated up to a power of two.
+fn statement(mut records: Vec<PublicRecord>) -> Result<Statement, String> {
     let last = records.last().ok_or("no claims")?.clone();
     records.resize(records.len().next_power_of_two(), last);
     Ok(Statement::new(records))
@@ -187,10 +190,15 @@ fn transcript() -> BinTranscript {
 impl Aggregate {
     /// Prove `claims` from the signatures they are of, in their order.
     pub fn prove(keys: &DeviceKeys, claims: &[SigClaim], signatures: &[Signature], seed: [u8; 32]) -> Result<Self, String> {
-        if signatures.len() != claims.len() {
+        Self::prove_records(records(keys, claims)?, signatures, seed)
+    }
+
+    /// [`Self::prove`] of any records: a wallet's, or votes of a committee ([`super::blind_seq`]).
+    pub(super) fn prove_records(records: Vec<PublicRecord>, signatures: &[Signature], seed: [u8; 32]) -> Result<Self, String> {
+        if signatures.len() != records.len() {
             return Err("a signature for each claim".into());
         }
-        let st = statement(keys, claims)?;
+        let st = statement(records)?;
         let mut signatures = signatures.to_vec();
         let last = signatures.last().ok_or("no claims")?.clone();
         signatures.resize(st.len(), last);
@@ -202,7 +210,12 @@ impl Aggregate {
     /// Every claim's signature exists: for each, `z` and `h` that FIPS 204 verification accepts
     /// with the claim's `c̃` under its device's key.
     pub fn verify(&self, keys: &DeviceKeys, claims: &[SigClaim]) -> Result<(), String> {
-        let st = statement(keys, claims)?;
+        self.verify_records(records(keys, claims)?)
+    }
+
+    /// [`Self::verify`] of any records.
+    pub(super) fn verify_records(&self, records: Vec<PublicRecord>) -> Result<(), String> {
+        let st = statement(records)?;
         let prm = params_for(st.len())?;
         verify(&prm, &self.root, &st, &self.proof, &mut transcript()).map_err(|e| format!("the signatures' aggregate: {e:?}"))
     }

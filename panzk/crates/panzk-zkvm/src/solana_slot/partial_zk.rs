@@ -1304,6 +1304,8 @@ fn solve_trace(g: &Ports) -> [u64; STEP_TOTAL_WORDS] {
 /// Words from one step's first to the next's: a power of two, for which the receiver evaluates the
 /// repeated rows once.
 const STEP_STRIDE: usize = 256;
+/// Trace bits a proof of conservation steps commits for each of them.
+pub const STEP_BITS: u64 = 64 * STEP_STRIDE as u64;
 
 /// `count` copies of the step's rows, one uniform block.
 fn steps_system(bundle: &WordCircuitBundle, count: usize) -> WordSystem {
@@ -1362,6 +1364,12 @@ impl<'a> StepsPlan<'a> {
             self.wiring.hidden_shape(&self.layout).mask_shape(),
         ]
     }
+}
+
+/// What [`prove_batched_conservation_zk`] proves of `ports`, checked by evaluating the rows.
+pub fn check_conservation_steps(ports: &[Ports]) -> Result<(), String> {
+    let bundle = pinned_partial_conservation_bundle()?;
+    ports.iter().enumerate().try_for_each(|(k, p)| solve_partial_conservation_witness(bundle, p).map(|_| ()).map_err(|e| format!("step {k}: {e}")))
 }
 
 /// Prove that the steps with `ports` satisfy the circuit, bound to the bank commitments `banks`.
