@@ -279,6 +279,47 @@ theorem settles (bc : BookCfg H Q cfg) {pre inst post : Dg} {x : Left} (sigs : T
   rintro ⟨acts, s', run, g', w', r', e', len, ex⟩
   exact ⟨acts, s', run, g', w', r', e', by rw [len]; exact o₀, by rw [ex, e0]⟩
 
+theorem applyAll_append {s m n : L2State} : ∀ {l l' : List (Action P)}, applyAll cfg be s l = some m → applyAll cfg be m l' = some n →
+    applyAll cfg be s (l ++ l') = some n := by
+  intro l
+  induction l generalizing s with
+  | nil => intro l' h h'; obtain rfl := Option.some.inj h; exact h'
+  | cons a l ih =>
+    intro l' h h'
+    simp only [applyAll] at h
+    split at h
+    · cases h
+    · rename_i t e
+      simp only [List.cons_append, applyAll, e]
+      exact ih h h'
+
+/-- What a receiver compares of one batch: a run of the book from `pre` to `post` with no claims, whose outputs name `n`
+actions, the deposits `ds` and the exits `es`. -/
+structure Checked (H : Comp) (Q : Asked) (inst pre post : Dg) (n : Word) (ds es : List (Dg × Word)) : Prop where
+  run : ∃ x : Left, BookStep H Q pre inst post x ∧ zeroAc.In H Q x ∧
+    (zeroAc.after H x).words = n :: (Dg.zero.words ++ ((chain H (inBlocks ds)).words ++ (chain H (outBlocks es)).words))
+  deposits : ChainIn H Q Dg.zero (inBlocks ds)
+  exits : ChainIn H Q Dg.zero (outBlocks es)
+
+/-- **What the receiver of a fold gets** (`SolanaSquaredFold.foldProg`): two such runs of one instance, the second from where the
+first ends, are one batch of the kernel from the first root to the last, whose exits are both batches'. `second`: the
+deposits said of the second batch are the next ones at the state between them. -/
+theorem settles_two (bc : BookCfg H Q cfg) {inst pre mid post : Dg} (sigs : TakesSigs H Q be inst) {n₁ n₂ : Word} {ds₁ ds₂ es₁ es₂ : List (Dg × Word)}
+    (one : Checked H Q inst pre mid n₁ ds₁ es₁) (two : Checked H Q inst mid post n₂ ds₂ es₂) {s : L2State} (g : Good s) (w : StateIn H Q s)
+    (ri : RootIn H Q s) (e : rootOf H s = pre) (first : NextDeposits cfg s.inbox ds₁)
+    (second : ∀ m, rootOf H m = mid → NextDeposits cfg m.inbox ds₂) :
+    Broken H Q ∨ ∃ (acts : List (Action P)) (s' : L2State), applyAll cfg be s acts = some s' ∧ Good s' ∧ rootOf H s' = post ∧
+      w64 acts.length = n₁ + n₂ ∧ acts.flatMap exitsOf = (es₁ ++ es₂).map fun e => (native, e.2.toNat) := by
+  obtain ⟨x, hx, inx, ox⟩ := one.run
+  obtain ⟨y, hy, iny, oy⟩ := two.run
+  rcases settles bc sigs hx inx one.deposits one.exits ox g w ri e first with b | ⟨as, m, run, gm, wm, rm, em, len, ex⟩
+  · exact .inl b
+  rcases settles bc sigs hy iny two.deposits two.exits oy gm wm rm em (second m em) with b | ⟨bs, s', run', g', _, _, e', len', ex'⟩
+  · exact .inl b
+  refine .inr ⟨as ++ bs, s', applyAll_append run run', g', e', ?_, by rw [List.flatMap_append, ex, ex', List.map_append]⟩
+  rw [List.length_append, w64, BitVec.ofNat_add]
+  exact congr (congrArg _ len) len'
+
 /-! ## Recursion -/
 
 section Recursion
@@ -338,7 +379,7 @@ theorem chain_runs (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {inst : Dg} (sigs
     ∀ {xs : List (Header × Header)} {h h' : Header}, ChainTransitions xs h h' → (∀ x ∈ xs, ∃ y, BookLeaf H Q cfg be inst x y) →
       ∀ {s : L2State}, Kept H Q s → header (commit H) s = h →
         ∃ (acts : List (Action P)) (s' : L2State), applyAll cfg be s acts = some s' ∧ Kept H Q s' ∧ header (commit H) s' = h' := by
-  intro ch
+  intro xs h h' ch
   induction ch with
   | single a b =>
     intro all s hs e
@@ -351,20 +392,6 @@ theorem chain_runs (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {inst : Dg} (sigs
     obtain ⟨acts, s', run, k', e', _⟩ := leaf_runs nb bc sigs hy hs e
     obtain ⟨acts', s'', run', k'', e''⟩ := ih (fun x m => all x (List.mem_cons_of_mem _ m)) k' e'
     exact ⟨acts ++ acts', s'', applyAll_append run run', k'', e''⟩
-where
-  applyAll_append {s m n : L2State} : ∀ {l l' : List (Action P)}, applyAll cfg be s l = some m → applyAll cfg be m l' = some n →
-      applyAll cfg be s (l ++ l') = some n := by
-    intro l
-    induction l generalizing s with
-    | nil => intro l' h h'; obtain rfl := Option.some.inj h; exact h'
-    | cons a l ih =>
-      intro l' h h'
-      simp only [applyAll] at h
-      split at h
-      · cases h
-      · rename_i t e
-        simp only [List.cons_append, applyAll, e]
-        exact ih h h'
 
 /-- **A chain of leaves of one action each is a claim**: the kernel's own run, action by action, with the leaves' headers, through
 states the book keeps. -/
@@ -570,7 +597,7 @@ def stepStateBook : ByteArray := encodeStateBook solanaSquaredStepBook stepAbi
 def stepBookDigest : List UInt8 :=
   Dsig.Emit.turboShake256List stepStateBook.data.toList SemVmBookDigest.bookDomain SemVmBookDigest.digestBytes
 
-#assert_std_axioms run_refines step_refines solanaSquaredStepBook_regions solanaSquaredStepBook_semantics solanaSquaredStepBook_sound settles
+#assert_std_axioms run_refines step_refines solanaSquaredStepBook_regions solanaSquaredStepBook_semantics solanaSquaredStepBook_sound settles settles_two
   chain_runs chain_claim book_claim_unrefuted fractal_book_settlement tooth_unbalanced_execution_refused tooth_exit_beyond_the_vault tooth_port_overdrawn
   tooth_mint_of_the_bridged_asset a_run
   bookCfg_ok sigBackend_ok

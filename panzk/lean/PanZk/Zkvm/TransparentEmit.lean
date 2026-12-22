@@ -317,7 +317,20 @@ theorem bookCheckedWith_eq (steps : List Step) (calls : List (Nat × Bool)) (op 
 def shapeLine (shape : List (List String)) (key : List String) : Option (List Nat) :=
   (shape.find? fun r => r.take key.length == key).bind fun r => (r.drop key.length).mapM parseNat
 
-def emit (dir : String) : IO Unit := do
+/-- A book built from a child-shape directory. -/
+structure Built where
+  steps : List Step
+  calls : List (Nat × Bool)
+  op : Opening
+  /-- The absorbed words whose checks are in the step of pinned words. -/
+  shared : List (Nat × BitVec 64)
+  rootPos : Nat
+  claimOff : Nat
+
+/-- Build the child's book from the files of `dir`. `free` names header words besides the commitment root that are
+absorbed unchecked, and `extra` gives a run's family more parameters than `runs.txt` does. -/
+def build_ (dir : String) (free : Nat → Bool := fun _ => false) (extra : String → List Nat → List Nat := fun _ ps => ps) :
+    IO Built := do
   let header ← (rows (← IO.FS.readFile s!"{dir}/header.txt")).mapM fun r =>
     match r with
     | [_, w] => match parseNat w with
@@ -342,7 +355,7 @@ def emit (dir : String) : IO Unit := do
   let some openStart := cursors.find? (·.name == "opening_start")
     | throw (IO.userError "cursors.txt: no opening_start line")
   let some close := cursors.find? (·.name == "close") | throw (IO.userError "cursors.txt: no close line")
-  let (_, st) := build {} (headerProg header fun i => rootPos ≤ i && i < rootPos + rootLen)
+  let (_, st) := build {} (headerProg header fun i => (rootPos ≤ i && i < rootPos + rootLen) || free i)
   unless st.cur == first.cur do
     throw (IO.userError s!"header ends at {repr st.cur}, the first run starts at {repr first.cur}")
   unless st.calls == allCalls.take first.ncalls do
@@ -356,6 +369,7 @@ def emit (dir : String) : IO Unit := do
   for r in runRows do
     let idx :: fam :: params := r | throw (IO.userError "runs.txt: expected <run index> <family> <parameter>..")
     let some ps := params.mapM parseNat | throw (IO.userError s!"runs.txt: bad parameters for {idx} {fam}")
+    let ps := extra fam ps
     -- A run starts at its cursor and absorbs its index first (`SlabVerifier::run`), pinned so that
     -- equal runs share a region; the closing step `end closing ..` runs from the cursor named
     -- `end` to `opening_start`.
@@ -441,6 +455,12 @@ def emit (dir : String) : IO Unit := do
       (TransparentOpening.stateWord r) (TransparentOpening.rootWord r) (TransparentOpening.claimWord r)
       (SemVmTranscript.digestWords r)),
     TransparentOpening.openingBook r desc (4 + nRegions steps), p, r⟩
+  return { steps, calls, op, shared, rootPos, claimOff }
+
+/-- The checks of `bookChecked` on `B`'s book, and the book with its regions compiled. -/
+def Built.checked (B : Built) : IO (SemBook × List CompiledSemRegion) := do
+  let { steps, calls, op, .. } := B
+  let (r, p) := (op.row, op.plan)
   -- `bookChecked steps calls op`, by `bookCheckedWith_eq`, on the book built once.
   let book := book steps calls op
   let regs := book.regions
@@ -453,10 +473,22 @@ def emit (dir : String) : IO Unit := do
       s!"opening plan in order with the grinding word first: {TransparentOpening.planChecked p}, " ++
       s!"opening coins at the field half's positions: {TransparentOpening.coinsChecked r p}, " ++
       s!"opening proof shape: {TransparentOpening.shapeChecked r p}"))
-  IO.FS.writeBinFile s!"{dir}/transparent_runs.sembook" (encodeSemBookWith book regs)
+  return (book, regs)
+
+/-- The plans `panzk-zkvm` lays a child's opening out from. -/
+def Built.writePlans (B : Built) (dir : String) : IO Unit := do
+  let (r, p) := (B.op.row, B.op.plan)
   IO.FS.writeBinFile s!"{dir}/opening.txplan" (SemVmTranscript.encodeTxPlan p)
   IO.FS.writeBinFile s!"{dir}/opening.qpplan"
     (SemVmQueryPhase.encodeQpPlan p.arena r.powBits .merged true (SemVmQueryPhase.qpStages r p))
+
+def emit (dir : String) : IO Unit := do
+  let B ← build_ dir
+  let (book, regs) ← B.checked
+  IO.FS.writeBinFile s!"{dir}/transparent_runs.sembook" (encodeSemBookWith book regs)
+  B.writePlans dir
+  let { steps, calls, op, shared, rootPos, claimOff } := B
+  let p := op.plan
   let lines := (steps.map fun s =>
       if s.selector == pinsSelector then s!"{s.selector} pins {" ".intercalate (shared.map (toString ·.1))}"
       else s!"{s.selector} {s.name} {s.first} {s.last}") ++

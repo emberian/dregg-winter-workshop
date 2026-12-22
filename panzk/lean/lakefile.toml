@@ -57,6 +57,12 @@ root = "XorAndEmit"
 name = "panzk-transparent-emit"
 root = "TransparentRunsEmit"
 
+# The fold of two batches of a SolanaSquared ledger, from the shape of one batch's transparent proof:
+# `lake exe ssq-fold-emit <panzk-zkvm/artifacts/sem_vm/solana_squared_fold>`.
+[[lean_exe]]
+name = "ssq-fold-emit"
+root = "SsqFoldEmit"
+
 [[lean_exe]]
 name = "panzk-passkey-emit"
 root = "PasskeyEmit"

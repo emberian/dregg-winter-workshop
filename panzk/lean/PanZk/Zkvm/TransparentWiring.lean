@@ -31,7 +31,12 @@ for one statement thus checks the child's table against that statement.
 block point `ρ_B` followed by the bits of the block's offset (`block_table_point`),
 and the value `m~` the prover sent there.
 
-**What it takes as given.** Nothing: every weight is computed in the program.
+**A child of any statement.** With `Wiring.free` the values of some `fixed_words` are the child's and not the
+program's: the header absorbs them unchecked, and whoever runs the program compares them with the statement's words
+(`SolanaSquaredFold`). `target` is not linear in such a word's field value but in its bits, so the prover gives the bits
+in the exports stream; the program checks that each is `0` or `1` and that they are the absorbed words (`freeBits`).
+
+**What it takes as given.** Nothing but those bits, which it checks: every weight is computed in the program.
 Strided descriptors (`strided_copies`, `strided_zeros`) are evaluated as the
 direct sum over their bits rather than by `eval_affine_sum`'s carry automaton;
 it is the same polynomial, at a cost of a product per constrained bit. -/
@@ -85,6 +90,9 @@ structure Wiring where
   stridedCopies : List StridedCopy := []
   stridedZeros : List StridedZero := []
   slices : List WordSlice := []
+  /-- Places among `fixedWords` whose values are the child's, and the exports word their bits start at. -/
+  free : List Nat := []
+  bitsAt : Nat := 0
 
 /-- `Wiring::is_legacy_flat`: only `equal` and `fixed` are populated. -/
 def Wiring.legacyFlat (W : Wiring) : Bool :=
@@ -218,9 +226,15 @@ def wiring : Parse Wiring := do
   pure { bitVars, segs, equal, fixed, wordCopies, fixedWords, subwordCopies, subwordFixed, stridedCopies,
          stridedZeros, slices }
 
+/-- The shape's words, then, for a child of any statement, the exports word of the free words' bits and the places of
+those words among `fixedWords`. -/
 def parse (ps : List Nat) : Option Wiring :=
   match wiring.run ps with
   | some (W, []) => if W.ok then some W else none
+  | some (W, bitsAt :: free) =>
+    -- The free words lie on whole words of the header, in whole windows of a field value.
+    if W.ok && !W.legacyFlat && W.equal.isEmpty && W.fixed.isEmpty && free.all (· < W.fixedWords.length) &&
+        5 ≤ 2 * W.fixedWords.length then some { W with free, bitsAt } else none
   | _ => none
 
 /-! ## The header -/
@@ -228,13 +242,20 @@ def parse (ps : List Nat) : Option Wiring :=
 /-- `x.to_le_bytes()` of a `u64`. -/
 def le8 (x : Nat) : List Nat := (List.range 8).map fun i => x / 256 ^ i % 256
 
+/-- Bytes as little-endian words, zero-padded. -/
+def leWords (bytes : List Nat) : List Nat :=
+  (List.range ((bytes.length + 7) / 8)).map fun i =>
+    ((bytes.drop (8 * i)).take 8).zipIdx.foldl (fun acc (b, j) => acc + b * 256 ^ j) 0
+
 /-- `BinTranscript::absorb_header`: one word holding the byte length, then the
-bytes as little-endian words, zero-padded. -/
-def absorbHeader (bytes : List Nat) : VM Unit := do
+bytes as little-endian words. The words at the places `free` names are absorbed unchecked. -/
+def absorbHeader (bytes : List Nat) (free : Nat → Bool := fun _ => false) : VM Unit := do
   absorbConst (BitVec.ofNat 64 bytes.length)
-  for i in List.range ((bytes.length + 7) / 8) do
-    let chunk := (bytes.drop (8 * i)).take 8
-    absorbConst (BitVec.ofNat 64 (chunk.zipIdx.foldl (fun acc (b, j) => acc + b * 256 ^ j) 0))
+  for (w, i) in (leWords bytes).zipIdx do
+    if free i then
+      let _ ← absorbFree 1
+    else
+      absorbConst (BitVec.ofNat 64 w)
 
 /-- The legacy header of `Wiring::weights_in` (only `equal` and `fixed`). -/
 def Wiring.legacyBytes (W : Wiring) : List Nat :=
@@ -254,6 +275,36 @@ def Wiring.compactBytes (W : Wiring) : List Nat :=
     ++ W.stridedCopies.flatMap (fun s => [s.src, s.srcStride, s.dst, s.dstStride, s.count, s.width].flatMap le8)
     ++ W.stridedZeros.flatMap (fun s => [s.start, s.stride, s.count, s.width].flatMap le8)
     ++ W.slices.flatMap fun s => le8 s.start ++ le8 s.strideWords ++ le8 s.values.length ++ s.values.flatMap le8
+
+/-- The place of the value of fixed word `k` among the header's words, in a shape without bit constraints. -/
+def Wiring.valuePlace (W : Wiring) (k : Nat) : Nat := 9 + 2 * W.wordCopies.length + 2 * k + 1
+
+/-- The bits of the free words, each with its place among `fixedWords`: given, `0` or `1`, and the words of the header
+that starts at absorbed word `at_`. A field value read at five words of the header is `Σ_l w_l Y^l`, which its 320 bits
+determine; the windows cover every word of the list of fixed words. -/
+def freeBits (W : Wiring) (at_ : Nat) : VM (List (Nat × List V)) := do
+  let bits ← W.free.zipIdx.mapM fun (k, j) => do
+    let bs ← (List.range 64).mapM fun b => do
+      let v ← value (.input 2 (W.bitsAt + exportWords * (64 * j + b)))
+      assertZero (← add v (← mul v v))
+      return v
+    return (k, bs)
+  let words := leWords W.compactBytes
+  let first := W.valuePlace 0 - 1
+  let last := first + 2 * W.fixedWords.length
+  let places := (List.range ((last - first + 4) / 5)).map fun i => min (first + 5 * i) (last - 5)
+  unless W.free.isEmpty do
+    for p in places do
+      let limb := fun (l n : Nat) => BinExt320.ofWords (if l = 0 then n else 0) (if l = 1 then n else 0) (if l = 2 then n else 0)
+        (if l = 3 then n else 0) (if l = 4 then n else 0)
+      let owner := fun (i : Nat) => bits.find? fun (k, _) => W.valuePlace k == i
+      let fixed := (List.range 5).foldl (fun acc l => if (owner (p + l)).isSome then acc else acc + limb l (words.getD (p + l) 0)) 0
+      let terms := (List.range 5).flatMap fun l => match owner (p + l) with
+        | some (_, bs) => bs.zipIdx.map fun (v, b) => (v, limb l (2 ^ b))
+        | none => []
+      -- The word before the header's words is its length.
+      assertZero (← lin fixed ((← value (.input 0 (at_ + 1 + p)), 1) :: terms))
+  return bits
 
 /-! ## The constraint index space -/
 
@@ -309,6 +360,8 @@ structure Challenges where
   r : List V
   e : List V := []
   blocks : List (Placed × V × List V)
+  /-- The bits of the words the statement decides. -/
+  free : List (Nat × List V) := []
 
 /-- `Wiring::weights_in` without a recipe: the header, then `μ` draws. -/
 def weights (W : Wiring) : VM Challenges := do
@@ -317,11 +370,12 @@ def weights (W : Wiring) : VM Challenges := do
     let r ← challenges (ceilLog2 (max (W.equal.length + W.fixed.length) 1))
     return { r, e := ← eqTable r, blocks := [] }
   let (placed, mu) := W.place
-  absorbHeader W.compactBytes
+  let at_ := (← get).cur.apos
+  absorbHeader W.compactBytes fun i => W.free.any fun k => W.valuePlace k == i
   let r ← challenges mu
   let blocks ← placed.mapM fun b => do
     return (b, ← prod (← eqIndexFactors (r.drop b.vars) (b.base >>> b.vars)), ← eqTable ((r.drop b.bVars).take (b.vars - b.bVars)))
-  return { r, blocks }
+  return { r, blocks, free := ← freeBits W at_ }
 
 /-! ## The target and the weight -/
 
@@ -342,7 +396,11 @@ def target (W : Wiring) (ch : Challenges) : VM V := do
     -- The kinds without constants contribute nothing.
     let contrib : Option V ← match b.kind with
       | .legacyFixed => some <$> sum ((W.fixed.zipIdx.filter (·.1.2)).map fun (_, k) => ek.getD k 0)
-      | .fixedWords => some <$> wordsTarget eqR6 ek (W.fixedWords.map (·.2))
+      | .fixedWords => do
+        -- A free word counts by its bits, the others by the constants they are.
+        let fixed ← wordsTarget eqR6 ek (W.fixedWords.zipIdx.map fun ((_, c), k) => if W.free.contains k then 0 else c)
+        let free ← ch.free.mapM fun (k, bs) => do mul (ek.getD k 0) (← dot eqR6 bs)
+        if free.isEmpty then pure (some fixed) else some <$> sum (fixed :: free)
       | .subwordFixed => some <$> wordsTarget eqR6 ek (W.subwordFixed.map fun (_, v, len) => v &&& mask len)
       | .slice i => some <$> wordsTarget eqR6 ek ((W.slices.getD i { start := 0, strideWords := 0, values := [] }).values)
       | _ => pure none

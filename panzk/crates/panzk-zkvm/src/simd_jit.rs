@@ -9,6 +9,9 @@
 //!   [`dsig_slab::word_ops::SimdWordAndCo`] segment word buffer using explicit AVX2 4x64-bit
 //!   (`x86_64`), ARM64 2x64-bit (`aarch64`), or portable 4-lane SoA vector loops.
 
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+
 use dsig_slab::word_ops::{PackedWordTerm, ShiftOp, WordSystem};
 
 const TAG_ID: u8 = 0;
@@ -169,6 +172,76 @@ fn is_strict_upward_64(op: ShiftOp) -> bool {
 
 fn is_strict_upward_32(op: ShiftOp) -> bool {
     matches!(op, ShiftOp::Sll32(s) if s >= 1)
+}
+
+/// The rows [`CompiledWordWitness::compile_staged`] has to look at, in the order a scan of all rows, repeated
+/// until it solves none, would come to them. [`classify_row`] depends on which words of its row are known, and
+/// solves none with more than two unknown.
+struct ReadyRows {
+    /// The rows of word `w` are `rows[offs[w]..offs[w + 1]]`, each once.
+    offs: Vec<u32>,
+    rows: Vec<u32>,
+    unknown: Vec<u32>,
+    /// Waiting for this pass or for the next one.
+    queued: Vec<bool>,
+    pass: BinaryHeap<Reverse<u32>>,
+    later: Vec<u32>,
+}
+
+impl ReadyRows {
+    fn new(sys: &WordSystem, defined: &[bool]) -> Self {
+        let m = sys.num_rows();
+        // The distinct words of a row.
+        let words = |row: usize, out: &mut Vec<usize>| {
+            out.clear();
+            out.extend((0..3).flat_map(|side| sys.row_terms(row, side)).map(|t| t.word_index()));
+            out.sort_unstable();
+            out.dedup();
+        };
+        let mut of = Vec::new();
+        let mut offs = vec![0u32; sys.word_count + 1];
+        let mut unknown = vec![0u32; m];
+        for (row, n) in unknown.iter_mut().enumerate() {
+            words(row, &mut of);
+            of.iter().for_each(|&w| offs[w + 1] += 1);
+            *n = of.iter().filter(|&&w| !defined[w]).count() as u32;
+        }
+        (0..sys.word_count).for_each(|w| offs[w + 1] += offs[w]);
+        let (mut at, mut rows) = (offs.clone(), vec![0u32; offs[sys.word_count] as usize]);
+        for row in 0..m {
+            words(row, &mut of);
+            for &w in &of {
+                rows[at[w] as usize] = row as u32;
+                at[w] += 1;
+            }
+        }
+        let queued: Vec<bool> = unknown.iter().map(|&n| n <= 2).collect();
+        let pass = (0..m as u32).filter(|&r| queued[r as usize]).map(Reverse).collect();
+        ReadyRows { offs, rows, unknown, queued, pass, later: Vec::new() }
+    }
+
+    /// `w` became known when the scan had passed the rows before `from`.
+    fn define(&mut self, w: usize, from: usize) {
+        for &r in &self.rows[self.offs[w] as usize..self.offs[w + 1] as usize] {
+            let row = r as usize;
+            self.unknown[row] -= 1;
+            if self.unknown[row] <= 2 && !core::mem::replace(&mut self.queued[row], true) {
+                if row >= from { self.pass.push(Reverse(r)) } else { self.later.push(r) }
+            }
+        }
+    }
+
+    fn next(&mut self) -> Option<usize> {
+        let Reverse(r) = self.pass.pop()?;
+        self.queued[r as usize] = false;
+        Some(r as usize)
+    }
+
+    /// Begin the next pass, if there is anything to look at.
+    fn again(&mut self) -> bool {
+        self.pass.extend(self.later.drain(..).map(Reverse));
+        !self.pass.is_empty()
+    }
 }
 
 /// Inspect row `row` of `sys` against `defined`. If the row defines exactly one currently
@@ -396,6 +469,7 @@ impl CompiledWordWitness {
         let m = sys.num_rows();
         let masks = mask_rows(sys);
         let mut row_used = vec![false; m];
+        let mut ready = ReadyRows::new(sys, &defined);
         let mut steps = Vec::with_capacity(wc.saturating_sub(input_count));
         let mut stage_ends = Vec::with_capacity(stages.len());
         let mut terms = Vec::with_capacity(sys.num_terms());
@@ -410,12 +484,14 @@ impl CompiledWordWitness {
                     return Err(SimdJitError::DuplicateInput(w));
                 }
                 defined[w] = true;
+                ready.define(w, 0);
                 inputs_u32.push(w as u32);
             }
 
+            // Every row in order, again and again until none can be solved: only rows of which a word became
+            // known since they were last looked at can have become solvable.
             loop {
-                let mut progress = false;
-                for row in 0..m {
+                while let Some(row) = ready.next() {
                     if row_used[row] {
                         continue;
                     }
@@ -468,11 +544,11 @@ impl CompiledWordWitness {
                             const_c,
                         });
                         defined[dst] = true;
+                        ready.define(dst, row + 1);
                         row_used[row] = true;
-                        progress = true;
                     }
                 }
-                if !progress {
+                if !ready.again() {
                     break;
                 }
             }
@@ -1664,6 +1740,54 @@ mod tests {
                 assert_eq!(ls[k], (la[k] + lx[k]) & 0xFFFF, "sum lane {k} of case {i}");
                 assert_eq!(ld[k], la[k].wrapping_sub(lx[k]) & 0xFFFF, "difference lane {k} of case {i}");
             }
+        }
+    }
+
+    /// The schedule is the one a scan of every row makes, repeated in each stage until it solves none: on systems
+    /// whose rows stand in any order, with words that become known in several stages.
+    #[test]
+    fn staged_schedule_is_the_repeated_scans() {
+        let mut rng = XofRng::from_seed([29; 32]);
+        for case in 0..40 {
+            let (inputs, words) = (8, 120);
+            let mut below = |n: usize| (rng.next_u64() % n as u64) as usize;
+            // Word `w` is a function of earlier ones; now and then of its own lower bits.
+            let mut rows: Vec<_> = (inputs..words)
+                .map(|w| {
+                    let own = if below(4) == 0 { WordLin::shifted(w, ShiftOp::Sll(1)) } else { WordLin::zero() };
+                    let (a, b, c) = (WordLin::word(below(w)).xor_with(&own), WordLin::word(below(w)), WordLin::word(below(w)));
+                    (a, b, c.xor_with(&WordLin::word(w)))
+                })
+                .collect();
+            (1..rows.len()).rev().for_each(|i| rows.swap(i, below(i + 1)));
+            let mut sys = WordSystem::new(words);
+            rows.iter().for_each(|(a, b, c)| sys.push_lin(a, b, c));
+            let stages: [&[usize]; 3] = [&[0, 1, 2], &[3, 4], &[5, 6, 7]];
+            let jit = CompiledWordWitness::compile_staged(&sys, &stages, &[], &[]).unwrap();
+
+            let (masks, mut defined, mut used) = (mask_rows(&sys), vec![false; words], vec![false; sys.num_rows()]);
+            let (mut order, mut ends) = (Vec::new(), Vec::new());
+            for stage in stages {
+                stage.iter().for_each(|&w| defined[w] = true);
+                loop {
+                    let before = order.len();
+                    for row in 0..sys.num_rows() {
+                        if used[row] {
+                            continue;
+                        }
+                        if let Some((dst, ..)) = classify_row(&sys, row, &defined, &masks) {
+                            order.push(dst as u32);
+                            (defined[dst], used[row]) = (true, true);
+                        }
+                    }
+                    if order.len() == before {
+                        break;
+                    }
+                }
+                ends.push(order.len());
+            }
+            assert_eq!(jit.steps.iter().map(|s| s.dst).collect::<Vec<_>>(), order, "case {case}");
+            assert_eq!(jit.stage_ends, ends, "case {case}");
         }
     }
 
