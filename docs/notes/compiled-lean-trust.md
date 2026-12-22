@@ -207,7 +207,7 @@ One instance, `Dsig.Verifier.IntMulCSound.model`, for every operation.
 What else the theorems leave to Rust:
 
 * A value is public (a field element) or as the mode carries it (`A::V`): a sum or difference with a carried value is carried, a product of a public value and a carried one is the carried value scaled, a product of two carried values is [`Algebra::mul`]. (`dsig-v2/crates/dsig-slab/src/intmul_lean.rs`)
-* [`receive`] runs it for `IntMulCo::verify_in` on the statement words of [`plan_words`]. (`dsig-v2/crates/dsig-slab/src/intmul_lean.rs`)
+* Every verifier runs [`crate::native::intmul`]; the compiled code is what [`Receivers::Lean`] runs and the tests hold that equal to. [`receive`] runs either for `IntMulCo::verify_by` on the statement words of [`plan_words`]. (`dsig-v2/crates/dsig-slab/src/intmul_lean.rs`)
 
 ## `Dsig.Verifier.SealC`
 

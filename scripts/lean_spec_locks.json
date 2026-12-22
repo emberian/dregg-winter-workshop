@@ -5,7 +5,7 @@
     "dreggference/lean/Dreggference/ColDispute.lean": "765e0225bfa4e8de9690e9621cd169c655f3b6579c80468efcaa20f53cb723e8",
     "dreggference/lean/Dreggference/CourtNoFramingReduction.lean": "c11653e9bae9bf0a348f830c4f988a0667423a2948f0d0ef0b8a5cc61d717cd5",
     "dsig-v2/lean/Dsig/ConcreteSecurity/BinPcsAffine.lean": "433c8da537238d0faaec5233e54199a03880e35b0be68f988da837125657af39",
-    "dsig-v2/lean/Dsig/ConcreteSecurity/BinPcsPlan.lean": "be7bc7ebe096a066f63cc19cbcdd1b4899c0fb1c9a03ab9b6e53fd5e5fa19616",
+    "dsig-v2/lean/Dsig/ConcreteSecurity/BinPcsPlan.lean": "bd600281f788e144025ad67754794d88249dac0998acc8126cfea4ddb5eaf859",
     "dsig-v2/lean/Dsig/ConcreteSecurity/BinPcsShipped.lean": "aa92dadc726323a263a63b070472fd6766916e4a1fea79b4775bff4b6b67e95e",
     "dsig-v2/lean/Dsig/ConcreteSecurity/BinZkPlan.lean": "71a19ce35163da9eae8d230784692c095205e07a11a9724cb1637bb6b17395ab",
     "dsig-v2/lean/Dsig/Crypto/OpeningMask.lean": "6c4e74e1517797982c980f3ab50f4f7a8391f7ccf0606eac9702d58e747e48f0",
@@ -25,9 +25,9 @@
     "dsig-v2/lean/Dsig/Sidecar/QuadCircuit.lean": "c9df7afb9fe4a8abb503a816cbea01a91fd8ed02cf482c78c72fd0a0600002d4",
     "dsig-v2/lean/Dsig/Spine/BinPcsFinalLength.lean": "4bc7677ddbe6d36092d1c6564d8b0df6e00ad57bc2398f141e1ed234e6f83c1a",
     "dsig-v2/lean/Dsig/Spine/BinPcsPaths.lean": "fe95d2df17ec6f71382c358d2e7243bfa1af56046c8fb6149714838a93b02b56",
-    "dsig-v2/lean/Dsig/Spine/BinPcsVerify.lean": "5efdd54aa28b71359987bb45bd67cc10a29a49ff18c4c1df88e8bc2589e83bfc",
-    "dsig-v2/lean/Dsig/Spine/BinPcsVerifyEval.lean": "2f7d184b5cdee5c9d4187b23861e05e34b5579a5b2bbdf1be50ceda7c243c9aa",
-    "dsig-v2/lean/Dsig/Spine/BinPcsVerifySound.lean": "c30e927422d0887300b3a6fe82227f68a713818d70c541af252857b1686da7d4",
+    "dsig-v2/lean/Dsig/Spine/BinPcsVerify.lean": "23f4aab63f13fc87c516088d9c2d3768aedde25e628f1381468a8bb12ee29209",
+    "dsig-v2/lean/Dsig/Spine/BinPcsVerifyEval.lean": "340927b11e49aedd974ce9270f29876910808bffe77185ceb602754b5372d402",
+    "dsig-v2/lean/Dsig/Spine/BinPcsVerifySound.lean": "e955eafbae8413d3181a3dc4ca52de9fe7daefb562c5a3d339731878e7c6b846",
     "dsig-v2/lean/Dsig/Spine/ClaimBatch.lean": "c55734b99ff8091bfa49728e2a0f2c3ed95141e050f35fb2e669471ee6a40a1e",
     "dsig-v2/lean/Dsig/Spine/Tiling.lean": "bdc311c14ae1c0face69bb69eb37f9b5df416537e7736b31dd243b4979e98c8c",
     "dsig-v2/lean/Dsig/Spine/WiringBlocks.lean": "6bcd0cd889ce66ba4715e5df84961bcc3d8a5cf3ce5a5aceabb4665bc8141c48",
@@ -42,7 +42,7 @@
     "panzk/lean/PanZk/Bushel/UmemPcm.lean": "d4bba43cc0b3aee95cda7e49f3ec92ff4923371df6a1c5c9ade40ed90f6f8057",
     "panzk/lean/PanZk/Zkvm/ExecLookup.lean": "685c96b3d34b5556e7e46d9df9cf6a00aca6c2f6a19d69ca53a26501e6529a32",
     "panzk/lean/PanZk/Zkvm/SemVmFuelDescent.lean": "af795cd168bd9e518c5675e76d7b4b92ad8367f607a0c1eaf34b6b028f63d7ce",
-    "panzk/lean/PanZk/Zkvm/SemVmRefine.lean": "644eb0371fddd82899dc9199361d76cce8ba9cac6084e0eace0de4afa0107375",
+    "panzk/lean/PanZk/Zkvm/SemVmRefine.lean": "8f692284a213c553ab3f91c6524bc44c8118c2a7f7870c6a0316138c2887a072",
     "panzk/lean/PanZk/Zkvm/SemVmRefineCanaries.lean": "1657a838bc8f689b9fe49fc918a1dbca98888c4390d55ec22abfa0bc40015160",
     "veil/CommonsMind.lean": "5a808e82090e1122218c39051bab60cfae44fd6e513115248033575c382efe74"
   },
@@ -545,7 +545,7 @@
         },
         {
           "source": "dsig-v2/crates/dsig-slab/src/intmul_lean.rs",
-          "text": "[`receive`] runs it for `IntMulCo::verify_in` on the statement words of [`plan_words`]."
+          "text": "Every verifier runs [`crate::native::intmul`]; the compiled code is what [`Receivers::Lean`] runs and the tests hold that equal to. [`receive`] runs either for `IntMulCo::verify_by` on the statement words of [`plan_words`]."
         }
       ],
       "ops": [
