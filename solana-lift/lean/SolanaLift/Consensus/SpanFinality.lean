@@ -50,8 +50,8 @@ theorem span_is_execution (hE : Dsig.Bls12381.EndoG1) {sched : List (Nat × Svm.
     (ok : Solana.SpanReceipt.receive rh r = some st) (parent : rh.parent = cp.bank)
     (cert : Dsig.Sidecar.Bls.Received st.tip.payload
       (Solana.Consensus.keyTable (Solana.Votor.ranks rh.schedule) r.tip.cert.notar.bits) st.tip.signature)
-    (banks : ∀ p ∈ st.pubIos, ∃ (s : List PanZk.Solana.BankOpen.Change) (w : Nat → BitVec 64),
-      (∀ c ∈ s, c.WF) ∧ (∀ c ∈ s, c.read = none) ∧ (PanZk.Solana.BankOpen.stepCircuit s).Sat p w)
+    {steps : List Solana.BankKey.Reading} (banks : ∀ x ∈ steps, x.Ok) (seam : Solana.BankKey.Seamed steps)
+    (pubs : steps.map (·.pubIo) = st.pubIos)
     {e : (Solana.Consensus.alpenglow Solana.AlpenglowBlock.opensTarget transition).Evidence}
     (fin : (Solana.Consensus.alpenglow Solana.AlpenglowBlock.opensTarget transition).Finalizes (rh.schedule, [])
       e st.tip.target.slot (final b h os).hash)
@@ -67,7 +67,7 @@ theorem span_is_execution (hE : Dsig.Bls12381.EndoG1) {sched : List (Nat × Svm.
           (∃ k : Nat, ∃ y : Solana.Root.Block, ∃ x : Block, bs[k]? = some y ∧ xs[k]? = some x ∧
             Solana.Root.Relation y.delta (Solana.Root.block x).delta) ∨
           PanZk.Solana.Blake3.Collision) := by
-  obtain ⟨received, chain⟩ := Solana.SpanReceipt.receive_span_sound hE ok cert banks
+  obtain ⟨received, chain⟩ := Solana.SpanReceipt.receive_span_sound hE ok cert banks seam pubs
   rcases chain with col | ⟨s0, s, bs, l, ⟨oh, x, xl, hx⟩, hc, ends, gives⟩
   · exact .inl col
   · have o : Opens cp s0 := ⟨oh.trans parent, x, xl, parent ▸ hx⟩

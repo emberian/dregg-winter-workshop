@@ -15,15 +15,16 @@ computes the key itself. This module is that computation, on bytes:
   flag is the byte `0` or `1`; a list is its length and its members; the bytes end with the last
   change.
 * `openChangeOk`, `openShapeOk`: what a shape must satisfy for a proof under its key to say anything
-  (`Solana.BankKey.openCanon`).
-* `openKeyBytes limit b`: the key's `SLCL` bytes, for a shape that reads, checks, and whose circuit
-  has at most `limit` words. `openKeyBytes_ok` is what an answer means; `Solana.BankKey`
-  (`openKeyBytes_key`) states it of `openKey`.
+  (`BankOpen.Shape.Ok`, `Solana.BankKey`).
+* `openKeyBytes limit before b`: the shape the bytes are and the key's `SLCL` bytes, for a shape that
+  reads, checks, and whose circuit has at most `limit` words; `before` is the number of steps before
+  it in its span, whose records it may read. `openKeyBytes_ok` is what an answer means;
+  `Solana.BankKey` (`openKeyBytes_sound`) states it of `openKey`.
 
 The shape comes from the prover, so nothing here does work the limit does not bound. Before the
 bytes are read: a shape of `b.size` bytes is refused when `16 * b.size` passes the limit (a change
-takes 306 words for its record, an opened chunk 256), and so is a number of more than nine
-continued digits. Before the circuit is laid out: the chunks of all its images
+takes 320 words for a record, an opened chunk 256), and so is a number of more than nine
+continued digits. Before the circuit is laid out: the changes (`Shape.count`), and the chunks of all its images
 (`chunkCount`) are counted against the limit. Before a row is built: the circuit's words
 (`stepWords`, `stepWords_eq`), which the layout gives without its rows.
 
@@ -39,26 +40,18 @@ set_option autoImplicit false
 /-! ## What a shape must satisfy -/
 
 /-- The check of one change of a shape: it has a side, each image is 73 bytes to Agave's largest,
-the differing word is within the circuit's 24, and its old side is opened, not read: the key's
-circuit holds no PREV records (`stepCircuit s`), and the statement a proof under it gives
-(`Solana.BankKey.RootBank`) is on public words alone. A step that reads old sides states its
-`Root.Step` under a good PREV table (`Solana.OpenStep.stepCircuit_step`), which the seam between two
-slot proofs discharges. -/
+the differing word is within the circuit's 24, and an old side that is read is there. -/
 def openChangeOk (c : Change) : Bool :=
   (c.old.isSome || c.new.isSome) &&
     (match c.old with | none => true | some l => decide (73 ≤ l ∧ l ≤ BankStep.maxImage)) &&
     (match c.new with | none => true | some l => decide (73 ≤ l ∧ l ≤ BankStep.maxImage)) &&
-    decide (c.diff < 24) && c.read.isNone
-
-theorem openChangeOk_read {c : Change} (h : openChangeOk c = true) : c.read = none := by
-  simp only [openChangeOk, Bool.and_eq_true, Option.isNone_iff_eq_none] at h
-  exact h.2
+    decide (c.diff < 24) && (!c.read || c.old.isSome)
 
 theorem openChangeOk_wf {c : Change} (h : openChangeOk c = true) : c.WF := by
   obtain ⟨o, n, op, d, r⟩ := c
-  simp only [openChangeOk, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, Option.isNone_iff_eq_none] at h
+  simp only [openChangeOk, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, Bool.not_eq_true'] at h
   obtain ⟨⟨⟨⟨hp, ho⟩, hn⟩, hd⟩, hr⟩ := h
-  refine ⟨?_, ?_, ?_, hd, fun k e => by simp [hr] at e⟩
+  refine ⟨?_, ?_, ?_, hd, fun e => ?_⟩
   · rcases hp with hp | hp
     · left; intro e; simp [show o = none from e] at hp
     · right; intro e; simp [show n = none from e] at hp
@@ -68,8 +61,47 @@ theorem openChangeOk_wf {c : Change} (h : openChangeOk c = true) : c.WF := by
   · intro l e
     simp only [show n = some l from e] at hn
     exact of_decide_eq_true hn
+  · intro eo
+    simp only [show o = none from eo, show r = true from e] at hr
+    simp at hr
 
-def openShapeOk (s : List Change) : Bool := s.all openChangeOk
+/-- Every number below `n` is in `l`, and `l` has `n` members: `l` lists the numbers below `n` once
+each (`Shape.Ok.order`). -/
+def listsAll (n : Nat) (l : List Nat) : Bool := l.length == n && (marks n l).all id
+
+/-- What a shape must satisfy for a step with `before` steps before it in its span: every group's
+change checks, the order lists every change once, every read old side names the record it is
+(`Shape.Ok`), and that record is of a step of the span. A step on its own (`before = 0`) reads
+nothing (`openShapeOk_alone`). Whether the record's number is one that step added is checked where the
+steps are together (`Solana.BankKey.Seamed`). -/
+def openShapeOk (before : Nat) (s : Shape) : Bool :=
+  s.groups.all (fun g => openChangeOk g.1) && listsAll s.count s.order && s.picks.length == s.reads &&
+    s.picks.all fun p => decide (1 ≤ p.1 ∧ p.1 ≤ before)
+
+theorem openShapeOk_alone {s : Shape} (h : openShapeOk 0 s = true) : s.reads = 0 := by
+  simp only [openShapeOk, Bool.and_eq_true, beq_iff_eq, List.all_eq_true, decide_eq_true_eq] at h
+  obtain ⟨⟨_, hp⟩, hb⟩ := h
+  cases e : s.picks with
+  | nil => rw [← hp, e]; rfl
+  | cons p l => have := hb p (by rw [e]; exact List.mem_cons_self); omega
+
+theorem openShapeOk_ok {n : Nat} {s : Shape} (h : openShapeOk n s = true) : s.Ok := by
+  simp only [openShapeOk, listsAll, Bool.and_eq_true, List.all_eq_true, beq_iff_eq, Array.all_eq_true, id] at h
+  obtain ⟨⟨⟨hg, hl, hm⟩, hp⟩, -⟩ := h
+  refine ⟨fun g m => openChangeOk_wf (hg g m), hl, fun m lt => ?_, hp⟩
+  have g := marks_get s.count s.order m lt
+  have sz : (marks s.count s.order).size = s.count := by
+    unfold marks
+    generalize s.order = l
+    have : ∀ (l : List Nat) (a : Array Bool), (l.foldl (·.setIfInBounds · true) a).size = a.size := by
+      intro l; induction l with
+      | nil => intro a; rfl
+      | cons x l ih => intro a; rw [List.foldl_cons, ih]; simp
+    rw [this]; simp
+  have t := hm m (by omega)
+  rw [getElem!_pos _ m (by omega)] at g
+  rw [t] at g
+  exact List.contains_iff_mem.1 g.symm
 
 /-! ## The shape's bytes -/
 
@@ -256,33 +288,38 @@ def list {α : Type} (A : Wire α) : Wire (List α) where
 
 /-- A change's fields in the order `Change` declares them. -/
 def change : Wire Change :=
-  (pair (opt nat) <| pair (opt nat) <| pair (list nat) <| pair nat <| pair (opt nat) <|
+  (pair (opt nat) <| pair (opt nat) <| pair (list nat) <| pair nat <| pair bool <|
     pair (list (pair nat nat)) bool).iso
     (fun (old, new, opened, diff, read, parts, graft) => ⟨old, new, opened, diff, read, parts, graft⟩)
     (fun c => (c.old, c.new, c.opened, c.diff, c.read, c.parts, c.graft))
     (fun _ => rfl) (fun _ => rfl)
 
-def shape : Wire (List Change) := list change
+/-- A shape's fields in the order `Shape` declares them. -/
+def shape : Wire Shape :=
+  (pair (list (pair change nat)) <| pair (list nat) (list (pair nat nat))).iso
+    (fun (groups, order, picks) => ⟨groups, order, picks⟩)
+    (fun s => (s.groups, s.order, s.picks))
+    (fun _ => rfl) (fun _ => rfl)
 
 end Wire
 
 /-- A shape's bytes (module docs). -/
-def encode (s : List Change) : List UInt8 := Wire.shape.put s
+def encode (s : Shape) : List UInt8 := Wire.shape.put s
 
 /-- The shape bytes are exactly one encoding of. -/
-def decode (b : List UInt8) : Option (List Change) :=
+def decode (b : List UInt8) : Option (Shape) :=
   match Wire.shape.get b with
   | some (s, []) => some s
   | _ => none
 
 /-- **Every shape reads back from its bytes.** -/
-theorem decode_encode (s : List Change) : decode (encode s) = some s := by
+theorem decode_encode (s : Shape) : decode (encode s) = some s := by
   have h := Wire.shape.get_put s []
   rw [List.append_nil] at h
   simp only [decode, encode, h]
 
 /-- **A shape has one byte form**: bytes that read are the encoding of what they read to. -/
-theorem encode_decode {b : List UInt8} {s : List Change} (h : decode b = some s) : b = encode s := by
+theorem encode_decode {b : List UInt8} {s : Shape} (h : decode b = some s) : b = encode s := by
   unfold decode at h
   split at h
   · next t e =>
@@ -295,13 +332,13 @@ theorem encode_decode {b : List UInt8} {s : List Change} (h : decode b = some s)
 /-! ## What the circuit costs, before it is built -/
 
 /-- The chunks of a shape's images. -/
-def chunkCount (s : List Change) : Nat :=
-  s.foldl (fun n c => n + ((c.old.map chunks).getD 0 + (c.new.map chunks).getD 0)) 0
+def chunkCount (s : Shape) : Nat :=
+  s.groups.foldl (fun n g => n + g.2 * ((g.1.old.map chunks).getD 0 + (g.1.new.map chunks).getD 0)) 0
 
 /-- The words of the shape's circuit, from its layout. -/
-def stepWords (s : List Change) : Nat := openBase s + 800
+def stepWords (s : Shape) : Nat := openBase s + 800
 
-theorem stepWords_eq (s : List Change) : (stepCircuit s).base.numWords = stepWords s := rfl
+theorem stepWords_eq (s : Shape) : (stepCircuit s).base.numWords = stepWords s := rfl
 
 /-- No run of ten bytes of `128` or more: every number has at most nine continued digits, so a
 number is read in few steps and is small. `n` bytes of the run before `b` are still allowed. -/
@@ -313,24 +350,26 @@ def digitsOk : Nat → List UInt8 → Bool
 
 /-! ## The key -/
 
-/-- **The key of a shape's bytes**, for a circuit of at most `limit` words: the `SLCL` bytes of
-`stepCircuit` of the shape they read to (module docs), or why there is none. -/
-def openKeyBytes (limit : Nat) (b : ByteArray) : Except String ByteArray :=
+/-- **The shape of a step's bytes and its key**, for a circuit of at most `limit` words and `before`
+steps before it in its span: the shape the bytes are, and the `SLCL` bytes of its `stepCircuit`; or
+why there is none. -/
+def openKeyBytes (limit before : Nat) (b : ByteArray) : Except String (Shape × ByteArray) :=
   if limit < 16 * b.size then .error s!"the shape is {b.size} bytes, past what a circuit of {limit} words has" else
   let l := b.toList
   if digitsOk 9 l = false then .error "a number of the shape has more than ten digits" else
   match decode l with
   | none => .error "the bytes are not one shape"
   | some s =>
-    if openShapeOk s = false then .error "a change of the shape does not check" else
+    if limit < s.count then .error s!"the shape has {s.count} changes, past the limit of {limit}" else
+    if openShapeOk before s = false then .error "the shape does not check" else
     if limit < chunkCount s then .error s!"the shape's images are {chunkCount s} chunks, past the limit of {limit}" else
     if limit < stepWords s then .error s!"the shape's circuit is {stepWords s} words, past the limit of {limit}" else
-    .ok (Dsig.Compiler.SlabCall.encode (stepCircuit s))
+    .ok (s, Dsig.Compiler.SlabCall.encode (stepCircuit s))
 
-/-- **What an answer of `openKeyBytes` is**: the bytes are the encoding of one shape, which checks,
-and the answer is the `SLCL` of that shape's circuit, of at most `limit` words. -/
-theorem openKeyBytes_ok {limit : Nat} {b k : ByteArray} (h : openKeyBytes limit b = .ok k) :
-    ∃ s, decode b.toList = some s ∧ openShapeOk s = true ∧ (stepCircuit s).base.numWords ≤ limit ∧
+/-- **What an answer of `openKeyBytes` is**: the bytes are the encoding of the shape it gives, which
+checks, and its key is the `SLCL` of that shape's circuit, of at most `limit` words. -/
+theorem openKeyBytes_ok {limit before : Nat} {b k : ByteArray} {s : Shape} (h : openKeyBytes limit before b = .ok (s, k)) :
+    decode b.toList = some s ∧ openShapeOk before s = true ∧ (stepCircuit s).base.numWords ≤ limit ∧
       k = Dsig.Compiler.SlabCall.encode (stepCircuit s) := by
   simp only [openKeyBytes] at h
   split at h
@@ -339,7 +378,9 @@ theorem openKeyBytes_ok {limit : Nat} {b k : ByteArray} (h : openKeyBytes limit 
   · cases h
   split at h
   · cases h
-  next s hs =>
+  next s' hs =>
+  split at h
+  · cases h
   split at h
   · cases h
   next ok =>
@@ -348,14 +389,26 @@ theorem openKeyBytes_ok {limit : Nat} {b k : ByteArray} (h : openKeyBytes limit 
   split at h
   · cases h
   next hw =>
-  refine ⟨s, hs, by simpa using ok, by rw [stepWords_eq]; omega, ?_⟩
-  simpa using h.symm
+  simp only [Except.ok.injEq, Prod.mk.injEq] at h
+  obtain ⟨rfl, rfl⟩ := h
+  exact ⟨hs, by simpa using ok, by rw [stepWords_eq]; omega, rfl⟩
 
-/-- The receiver's entry: a byte `1` and the key, or a byte `0` and why there is none. -/
+/-- `x` in eight bytes, least first. -/
+def pushU64 (b : ByteArray) (x : Nat) : ByteArray :=
+  (List.range 8).foldl (fun b k => b.push (UInt8.ofNat (x >>> (8 * k)))) b
+
+/-- The receiver's entry: a byte `0` and why there is no key; or a byte `1`, where the step's records
+lie, and the key. The records, eight bytes a number: how many are added, read and opened, the first
+word of the heads and of the lattice words (record `k` of the step has its head `headWords * k` and its
+lattice words `latWords * k` on; the added ones come first, then the read ones), and the step back and
+number each read one names. -/
 @[export dww_slot_open_key]
-def openKeyAnswer (limit : UInt64) (b : ByteArray) : ByteArray :=
-  match openKeyBytes limit.toNat b with
-  | .ok k => (ByteArray.emptyWithCapacity (k.size + 1)).push 1 ++ k
+def openKeyAnswer (limit before : UInt64) (b : ByteArray) : ByteArray :=
+  match openKeyBytes limit.toNat before.toNat b with
+  | .ok (s, k) =>
+    let out := (ByteArray.emptyWithCapacity (k.size + 48 + 16 * s.reads)).push 1
+    let out := [s.adds, s.reads, s.opens, headBase, latBase s].foldl pushU64 out
+    s.picks.foldl (fun out p => pushU64 (pushU64 out p.1) p.2) out ++ k
   | .error e => ByteArray.empty.push 0 ++ e.toUTF8
 
 end PanZk.Solana.BankOpen

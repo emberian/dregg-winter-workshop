@@ -297,7 +297,7 @@ theorem slot_is_execution (hE : Dsig.Bls12381.EndoG1) {sched : List (Nat × Svm.
     (ok : Solana.SlotReceipt.receive rh r = some st) (parent : rh.parent = cp.bank)
     (cert : Dsig.Sidecar.Bls.Received st.payload
       (Solana.Consensus.keyTable (Solana.Votor.ranks rh.schedule) r.cert.notar.bits) st.signature)
-    {s : List PanZk.Solana.BankOpen.Change} (hs : ∀ c ∈ s, c.WF) (hr : ∀ c ∈ s, c.read = none)
+    {s : PanZk.Solana.BankOpen.Shape} (hs : s.Ok) (hr : s.reads = 0)
     {w : Nat → BitVec 64} (bank : (PanZk.Solana.BankOpen.stepCircuit s).Sat st.pubIo w)
     {e : (Solana.Consensus.alpenglow Solana.AlpenglowBlock.opensTarget transition).Evidence}
     (fin : (Solana.Consensus.alpenglow Solana.AlpenglowBlock.opensTarget transition).Finalizes (rh.schedule, [])

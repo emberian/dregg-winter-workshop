@@ -468,7 +468,7 @@ mod lean {
     unsafe extern "C" {
         fn dww_slot_init() -> i32;
         fn dww_slot_run(input: *const u8, n: usize) -> *mut c_void;
-        fn dww_slot_key(shape: *const u8, n: usize, limit: u64) -> *mut c_void;
+        fn dww_slot_key(shape: *const u8, n: usize, limit: u64, before: u64) -> *mut c_void;
         fn dww_span_run(input: *const u8, n: usize) -> *mut c_void;
         fn dww_slot_len(out: *const c_void) -> usize;
         fn dww_slot_bytes(out: *const c_void) -> *const u8;
@@ -498,9 +498,9 @@ mod lean {
         answer(|| unsafe { dww_slot_run(input.as_ptr(), input.len()) })
     }
 
-    pub fn open_key(shape: &[u8], limit: u64) -> Result<Vec<u8>, String> {
+    pub fn open_key(shape: &[u8], limit: u64, before: u64) -> Result<Vec<u8>, String> {
         // SAFETY: `shape` outlives the call, which copies it.
-        answer(|| unsafe { dww_slot_key(shape.as_ptr(), shape.len(), limit) })
+        answer(|| unsafe { dww_slot_key(shape.as_ptr(), shape.len(), limit, before) })
     }
 
     /// The span receiver's answer (`Solana.SpanReceipt.receiveBytes`).
@@ -522,24 +522,132 @@ pub fn lean_receive(held: &Held, shared: &[u8]) -> Result<Statement, String> {
 
 /// The most witness words a received shape's bank circuit may have. The shape is the prover's, and
 /// the work of computing its key and checking a proof under it grows with the circuit, so a larger
-/// one is refused before it is built. Slot 482,658,308 (1,654 changes) has 3,724,332 words.
+/// one is refused before it is built. Slot 482,658,308 (1,654 changes) has 4,169,971 words, 3,104,696
+/// when it reads the old sides the two slots before it wrote.
 pub const BANK_WORDS: u64 = 1 << 24;
 
-/// The bank step's key from the bytes of the block's change-table shape, computed by the compiled
-/// Lean (`PanZk.Solana.BankOpen.openKeyBytes`, `panzk/lean/PanZk/Solana/BankOpenKey.lean`): the
-/// `SLCL` of the shape's circuit, or why there is none (the bytes are not one shape, a change does
-/// not check, or the circuit passes `limit` words).
+/// Where a bank step's records lie among its words (`PanZk.Solana.BankOpen.RecAt`): the heads one
+/// array of [`Self::HEAD_WORDS`] a record from `heads`, the lattice words another of
+/// [`Self::LATTICE_WORDS`] a record from `lattice`; the added records first, then the read ones, then
+/// the opened old sides'.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BankRecords {
+    pub added: usize,
+    pub read: usize,
+    pub opened: usize,
+    pub heads: usize,
+    pub lattice: usize,
+}
+
+impl BankRecords {
+    /// `BankOpen.headWords`.
+    pub const HEAD_WORDS: usize = 64;
+    /// The words of a head that are the record's (`BankOpen.recordWords`): the address, the length, the
+    /// packed root inputs and the tail. The rest are the step's own.
+    pub const RECORD_WORDS: usize = 50;
+    /// `BankOpen.latWords`.
+    pub const LATTICE_WORDS: usize = 256;
+
+    /// `BankOpen.headBase`.
+    const HEADS: usize = 1216;
+
+    /// The records of the step of a shape, and the record each read old side is, as
+    /// [`BankKey`] has them: the numbers of `PanZk.Solana.BankOpen.encode`'s bytes, read by a
+    /// prover, which knows its shape checks. A receiver takes them from [`lean_step_key`].
+    pub fn of_shape(shape: &[u8]) -> Result<(Self, Vec<(usize, usize)>), String> {
+        /// A number: base-128 digits, least first.
+        fn number(b: &mut &[u8]) -> Option<usize> {
+            let (mut n, mut shift) = (0usize, 0);
+            loop {
+                let (&d, rest) = b.split_first()?;
+                *b = rest;
+                n |= ((d & 127) as usize).checked_shl(shift)?;
+                shift += 7;
+                if d < 128 {
+                    return Some(n);
+                }
+            }
+        }
+        /// An optional number: is there one.
+        fn side(b: &mut &[u8]) -> Option<bool> {
+            Some(number(b)? == 1 && number(b).is_some())
+        }
+        fn read(mut b: &[u8]) -> Option<(BankRecords, Vec<(usize, usize)>)> {
+            let b = &mut b;
+            let mut r = BankRecords { added: 0, read: 0, opened: 0, heads: BankRecords::HEADS, lattice: 0 };
+            for _ in 0..number(b)? {
+                let (old, new) = (side(b)?, side(b)?);
+                for _ in 0..number(b)? {
+                    number(b)?;
+                }
+                number(b)?;
+                let from_record = number(b)? == 1;
+                for _ in 0..2 * number(b)? {
+                    number(b)?;
+                }
+                number(b)?;
+                let n = number(b)?;
+                r.added += if new { n } else { 0 };
+                r.read += if from_record { n } else { 0 };
+                r.opened += if old && !from_record { n } else { 0 };
+            }
+            for _ in 0..number(b)? {
+                number(b)?;
+            }
+            let picks = (0..number(b)?).map(|_| Some((number(b)?, number(b)?))).collect::<Option<Vec<_>>>()?;
+            let heads = r.heads + BankRecords::HEAD_WORDS * (r.added + r.read + r.opened);
+            r.lattice = heads.next_multiple_of(BankRecords::LATTICE_WORDS);
+            (b.is_empty() && picks.len() == r.read).then_some((r, picks))
+        }
+        read(shape).ok_or("the bytes are not one shape".into())
+    }
+
+    /// The first head word and the first lattice word of record `k`.
+    pub fn at(&self, k: usize) -> (usize, usize) {
+        (self.heads + Self::HEAD_WORDS * k, self.lattice + Self::LATTICE_WORDS * k)
+    }
+}
+
+/// A bank step's key as the compiled Lean computes it from the bytes of its shape
+/// (`PanZk.Solana.BankOpen.openKeyAnswer`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BankKey {
+    pub records: BankRecords,
+    /// The record each read old side is: how many steps back in the span, and its number among that
+    /// step's added records.
+    pub picks: Vec<(usize, usize)>,
+    /// The step's circuit, `SLCL`.
+    pub slcl: Vec<u8>,
+}
+
+/// The bank step's key from the bytes of the block's shape, computed by the compiled Lean
+/// (`PanZk.Solana.BankOpen.openKeyBytes`, `panzk/lean/PanZk/Solana/BankOpenKey.lean`), for a step with
+/// `before` steps before it in its span, whose records it may read; or why there is none (the bytes
+/// are not one shape, the shape does not check, or its circuit passes `limit` words).
+#[cfg(feature = "lean-native")]
+pub fn lean_step_key(shape: &[u8], limit: u64, before: u64) -> Result<BankKey, String> {
+    let answer = lean::open_key(shape, limit, before)?;
+    match answer.first() {
+        Some(1) => {}
+        Some(0) => return Err(String::from_utf8_lossy(&answer[1..]).into_owned()),
+        _ => return Err("the Lean key's answer has no status byte".into()),
+    }
+    let mut at = 1;
+    let mut number = || -> Result<usize, String> {
+        let b = answer.get(at..at + 8).ok_or("the Lean key's answer ends in its numbers")?;
+        at += 8;
+        Ok(u64::from_le_bytes(b.try_into().unwrap()) as usize)
+    };
+    let records = BankRecords { added: number()?, read: number()?, opened: number()?, heads: number()?, lattice: number()? };
+    let picks = (0..records.read).map(|_| Ok((number()?, number()?))).collect::<Result<_, String>>()?;
+    Ok(BankKey { records, picks, slcl: answer[at..].to_vec() })
+}
+
+/// The key (`SLCL`) of a bank step on its own, which reads no record of another
+/// ([`lean_step_key`] with no step before it).
 #[cfg(feature = "lean-native")]
 pub fn lean_open_key(shape: &[u8], limit: u64) -> Result<Vec<u8>, String> {
-    let mut answer = lean::open_key(shape, limit)?;
-    match answer.first() {
-        Some(1) => {
-            answer.remove(0);
-            Ok(answer)
-        }
-        Some(0) => Err(String::from_utf8_lossy(&answer[1..]).into_owned()),
-        _ => Err("the Lean key's answer has no status byte".into()),
-    }
+    lean_step_key(shape, limit, 0).map(|k| k.slcl)
 }
 
 /// The four proofs of a slot at level `L`.
@@ -1290,24 +1398,36 @@ mod tests {
         assert_ne!(Everyday80::tag(), Standard128::tag());
     }
 
-    /// The bytes of a shape of `n` changes, each of two images of `len` bytes, `edit` applied to one
-    /// change's fields: old, new, opened, differing word, read, parts, graft
-    /// (`PanZk.Solana.BankOpen.encode`).
+    /// A number of a shape: base-128 digits, least first.
     #[cfg(feature = "lean-native")]
-    fn shape(n: usize, len: usize, edit: impl FnOnce(&mut [Vec<u8>; 7])) -> Vec<u8> {
-        fn number(mut n: usize) -> Vec<u8> {
-            let mut o = Vec::new();
-            while n >= 128 {
-                o.push((n % 128 + 128) as u8);
-                n /= 128;
-            }
-            o.push(n as u8);
-            o
+    fn number(mut n: usize) -> Vec<u8> {
+        let mut o = Vec::new();
+        while n >= 128 {
+            o.push((n % 128 + 128) as u8);
+            n /= 128;
         }
+        o.push(n as u8);
+        o
+    }
+
+    /// The bytes of a shape of one form with `n` changes of it, each of two images of `len` bytes,
+    /// `edit` applied to the form's fields (old, new, opened, differing word, read, parts, graft),
+    /// then the order and the picks (`PanZk.Solana.BankOpen.encode`).
+    #[cfg(feature = "lean-native")]
+    fn shape_with(n: usize, len: usize, edit: impl FnOnce(&mut [Vec<u8>; 7]), order: &[usize], picks: &[(usize, usize)]) -> Vec<u8> {
         let image = [vec![1], number(len)].concat();
         let mut change = [image.clone(), image, vec![0], vec![0], vec![0], vec![0], vec![0]];
         edit(&mut change);
-        [number(n), change.concat().repeat(n)].concat()
+        let mut o = [vec![1], change.concat(), number(n), number(order.len())].concat();
+        order.iter().for_each(|&m| o.extend(number(m)));
+        o.extend(number(picks.len()));
+        picks.iter().for_each(|&(back, index)| o.extend([number(back), number(index)].concat()));
+        o
+    }
+
+    #[cfg(feature = "lean-native")]
+    fn shape(n: usize, len: usize, edit: impl FnOnce(&mut [Vec<u8>; 7])) -> Vec<u8> {
+        shape_with(n, len, edit, &(0..n).collect::<Vec<_>>(), &[])
     }
 
     /// The key is computed for a shape that reads as exactly one, checks and has at most the limit's
@@ -1329,16 +1449,35 @@ mod tests {
         refused(&ok, words - 1, &format!("circuit is {words} words"));
         // Another differing word is another key.
         assert_ne!(lean_open_key(&shape(3, 174, |c| c[3] = vec![1]), BANK_WORDS).unwrap(), key);
-        // Changes that do not check: an old side read from a record, no side, an image too short or
-        // too long, a differing word past the root output.
+        // Changes that do not check: no side, an image too short or too long, a differing word past
+        // the root output.
         for edit in [
-            (|c: &mut [Vec<u8>; 7]| c[4] = vec![1, 0]) as fn(&mut [Vec<u8>; 7]),
-            |c| (c[0], c[1]) = (vec![0], vec![0]),
+            (|c: &mut [Vec<u8>; 7]| (c[0], c[1]) = (vec![0], vec![0])) as fn(&mut [Vec<u8>; 7]),
             |c| c[0] = vec![1, 72],
             |c| c[1] = vec![1, 0xff, 0xff, 0xff, 0x7f],
             |c| c[3] = vec![24],
         ] {
             refused(&shape(3, 174, edit), BANK_WORDS, "does not check");
+        }
+        // Orders that do not list every change once.
+        for order in [&[0, 1][..], &[0, 1, 1], &[0, 1, 3], &[0, 1, 2, 2]] {
+            refused(&shape_with(3, 174, |_| (), order, &[]), BANK_WORDS, "does not check");
+        }
+        // Old sides read from records: refused for a step on its own, taken with as many steps before
+        // it as a pick goes back, and never with fewer picks than reads or a step that is not back.
+        let reads = |picks: &[(usize, usize)]| shape_with(3, 174, |c| c[4] = vec![1], &[2, 0, 1], picks);
+        let picks = [(1, 7), (2, 0), (1, 300)];
+        refused(&reads(&picks), BANK_WORDS, "does not check");
+        assert!(lean_step_key(&reads(&picks), BANK_WORDS, 1).unwrap_err().contains("does not check"));
+        let step = lean_step_key(&reads(&picks), BANK_WORDS, 2).unwrap();
+        assert_eq!((step.records.added, step.records.read, step.records.opened, &step.picks[..]), (3, 3, 0, &picks[..]));
+        assert!(LoadedSlabCircuit::from_slcl_bytes(&step.slcl).is_ok(), "a step that opens no old side loads");
+        // The prover's own reading of a shape's records is the key's.
+        assert_eq!(BankRecords::of_shape(&reads(&picks)), Ok((step.records, step.picks)));
+        let alone = lean_step_key(&ok, BANK_WORDS, 0).unwrap();
+        assert_eq!(BankRecords::of_shape(&ok), Ok((alone.records, alone.picks)));
+        for bad in [&picks[..2], &[(1, 7), (0, 0), (1, 300)]] {
+            assert!(lean_step_key(&reads(bad), BANK_WORDS, 2).unwrap_err().contains("does not check"));
         }
         // Bytes that are not one shape: a flag that is not 0 or 1, a number with a zero last
         // digit, a byte more, a byte less, a count past the end.
@@ -1346,7 +1485,7 @@ mod tests {
         refused(&shape(3, 174, |c| c[3] = vec![0x80, 0]), BANK_WORDS, "not one shape");
         refused(&[&ok[..], &[0]].concat(), BANK_WORDS, "not one shape");
         refused(&ok[..ok.len() - 1], BANK_WORDS, "not one shape");
-        refused(&[&[4], &ok[1..]].concat(), BANK_WORDS, "not one shape");
+        refused(&[&[2], &ok[1..]].concat(), BANK_WORDS, "not one shape");
         refused(b"", BANK_WORDS, "not one shape");
         // Past the limit before the circuit is laid out: the bytes, a number's digits, the chunks
         // of the images.
@@ -1360,7 +1499,14 @@ mod tests {
     #[cfg(feature = "lean-native")]
     #[test]
     fn bank_key_of_a_large_shape_needs_little_stack() {
-        let large = shape(2000, 3835, |c| c[2] = vec![4, 0, 1, 2, 3]);
+        // Two thousand forms of one change each.
+        let one = shape(1, 3835, |c| c[2] = vec![4, 0, 1, 2, 3]);
+        let mut large = number(2000);
+        // The form and its count: all but the count of forms, and the order `[0]` and picks `[]`.
+        large.extend(one[1..one.len() - 3].repeat(2000));
+        large.extend(number(2000));
+        (0..2000).for_each(|m| large.extend(number(m)));
+        large.push(0);
         let key = std::thread::Builder::new()
             .stack_size(512 << 10)
             .spawn(move || lean_open_key(&large, BANK_WORDS))

@@ -35,7 +35,7 @@ set_option autoImplicit false
 
 /-- What a received slot receipt gives: `receive_sound`'s conclusion for some trace of the bank
 step, and `receive_signatures`'. -/
-def Gives (h : Held) (r : SlotReceipt) (st : Statement) (s : List PanZk.Solana.BankOpen.Change) : Prop :=
+def Gives (h : Held) (r : SlotReceipt) (st : Statement) (s : PanZk.Solana.BankOpen.Shape) : Prop :=
   Votor.receive (AlpenglowBlock.runChecks r.opening) h.schedule [] r.cert ⟨st.target, 0⟩ = some st.target ∧
   (∃ w : Nat → BitVec 64, Chain.Opens ⟨h.parent, st.target.slot⟩ (Step.parentState w) ∧
     Root.Chain (Step.parentState w) [OpenStep.blockOf w s] (OpenStep.childState w s) ∧
@@ -48,8 +48,8 @@ def Gives (h : Held) (r : SlotReceipt) (st : Statement) (s : List PanZk.Solana.B
 
 /-- The three statements give what the receipt gives (`receive_sound`, `receive_signatures`). -/
 theorem gives_of (hE : Dsig.Bls12381.EndoG1) {h : Held} {r : SlotReceipt} {st : Statement}
-    (ok : receive h r = some st) {s : List PanZk.Solana.BankOpen.Change} (hs : ∀ c ∈ s, c.WF)
-    (hr : ∀ c ∈ s, c.read = none)
+    (ok : receive h r = some st) {s : PanZk.Solana.BankOpen.Shape} (hs : s.Ok)
+    (hr : s.reads = 0)
     (batches : List (List (Bytes × Bytes × Bytes))) (cover : batches.flatten = st.items)
     (cert : Dsig.Sidecar.Bls.Received st.payload (Consensus.keyTable (ranks h.schedule) r.cert.notar.bits)
       st.signature)
@@ -86,8 +86,8 @@ discharges it:
 
 `hs`, `hr`, `hE`, `cover`: as in `receive_sound` and `receive_signatures`. -/
 theorem receive_count {β : Type} (hE : Dsig.Bls12381.EndoG1) {h : Held} {r : SlotReceipt} {st : Statement}
-    (ok : receive h r = some st) {s : List PanZk.Solana.BankOpen.Change} (hs : ∀ c ∈ s, c.WF)
-    (hr : ∀ c ∈ s, c.read = none)
+    (ok : receive h r = some st) {s : PanZk.Solana.BankOpen.Shape} (hs : s.Ok)
+    (hr : s.reads = 0)
     (batches : List (List (Bytes × Bytes × Bytes))) (cover : batches.flatten = st.items)
     (Ss : List (List β)) (hk : Ss.length = 4) (acc esc : Nat → List β → Bool) (e : Nat → Nat)
     (hbls : ¬ Dsig.Sidecar.Bls.Received st.payload (Consensus.keyTable (ranks h.schedule) r.cert.notar.bits)
@@ -138,8 +138,8 @@ theorem receive_count {β : Type} (hE : Dsig.Bls12381.EndoG1) {h : Held} {r : Sl
 challenges, the four checks accept a receipt whose `Gives` fails on at most `2 ε` of the joint
 tuples (the `2` is the table pin's union over the epoch and certificate proofs). -/
 theorem receive_count_frac {β : Type} (hE : Dsig.Bls12381.EndoG1) {h : Held} {r : SlotReceipt}
-    {st : Statement} (ok : receive h r = some st) {s : List PanZk.Solana.BankOpen.Change}
-    (hs : ∀ c ∈ s, c.WF) (hr : ∀ c ∈ s, c.read = none)
+    {st : Statement} (ok : receive h r = some st) {s : PanZk.Solana.BankOpen.Shape}
+    (hs : s.Ok) (hr : s.reads = 0)
     (batches : List (List (Bytes × Bytes × Bytes))) (cover : batches.flatten = st.items)
     (Ss : List (List β)) (hk : Ss.length = 4) (acc esc : Nat → List β → Bool) (e : Nat → Nat) (ε : Frac)
     (hbls : ¬ Dsig.Sidecar.Bls.Received st.payload (Consensus.keyTable (ranks h.schedule) r.cert.notar.bits)

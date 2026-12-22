@@ -370,11 +370,12 @@ def emitKey (out : System.FilePath) (shapeFile : System.FilePath) : IO Unit := d
   IO.println s!"bank key of {s.length} changes: {stats c}"
 
 /-- **The tree-opened step's key from its shape's bytes alone** (`BankOpen.openKeyBytes`, the
-function `panzk-zkvm`'s receiver runs), for a circuit of at most `limit` words. -/
-def emitOpenKey (out : System.FilePath) (shapeFile : System.FilePath) (limit : Nat) : IO Unit := do
+function `panzk-zkvm`'s receiver runs), for a circuit of at most `limit` words and `before` steps
+before it in its span. -/
+def emitOpenKey (out : System.FilePath) (shapeFile : System.FilePath) (limit before : Nat) : IO Unit := do
   let b ← IO.FS.readBinFile shapeFile
   let t0 ← IO.monoMsNow
-  let k ← IO.ofExcept (BankOpen.openKeyBytes limit b)
+  let (_, k) ← IO.ofExcept (BankOpen.openKeyBytes limit before b)
   IO.FS.writeBinFile out k
   let t1 ← IO.monoMsNow
   IO.println s!"tree-opened bank key of a shape of {b.size} bytes: SLCL {k.size} bytes, {t1 - t0} ms"
@@ -460,14 +461,6 @@ def rootWords (x : ByteArray) : Array UInt32 :=
   let o := Svm.Crypto.Blake3.subtree 64 x 0 x.size 0
   o.cv.toArray ++ o.block.toArray
 
-/-- The first root output word where two images' root outputs differ. -/
-def outDiff (x y : ByteArray) : Nat := Id.run do
-  let a := rootWords x
-  let b := rootWords y
-  for i in [0:24] do
-    if a[i]! != b[i]! then return i
-  return 0
-
 /-- The first 64-byte block where chunk `c` of two images of one length differs. -/
 def firstBlock (x y : ByteArray) (c : Nat) : Nat := Id.run do
   let lo := 1024 * c
@@ -487,22 +480,66 @@ def graftOk (x : ByteArray) (d : List Nat) : Bool :=
   let n := x.size
   1024 < n && (n - 32) / 1024 == (n - 1) / 1024 && !d.contains ((n - 1) / 1024)
 
-/-- The change table's shape as `BankOpen.stepCircuit` takes it: a change of one length opens the
-chunks that differ (the address's chunks are opened by the circuit), each from its first changed
-block, and inherits the rightmost chunk when it is unchanged; any other side is whole. An old side
-for which `read` gives a PREV record's index is read from that record instead
-(`BankOpen.Change.read`). -/
-def openShape (b : Bank) (read : Change → Option Nat := fun _ => none) : List BankOpen.Change :=
-  b.changes.toList.map fun c =>
-    let r := if c.old.isSome then read c else none
-    match c.old, c.new with
-    | some x, some y =>
-      if x.size == y.size then
-        let d := diffChunks x y
-        { old := some x.size, new := some y.size, opened := d, diff := outDiff x y, read := r,
-          parts := partsOf x y d, graft := graftOk x d }
-      else { old := some x.size, new := some y.size, opened := [], diff := 0, read := r }
-    | _, _ => { old := c.old.map (·.size), new := c.new.map (·.size), opened := [], diff := 0, read := r }
+/-- The root output words (`BankOpen.outVal`'s order) where two images' root outputs differ, a bit each. -/
+def outDiffs (x y : ByteArray) : UInt32 := Id.run do
+  let a := rootWords x
+  let b := rootWords y
+  let mut m : UInt32 := 0
+  for i in [0:24] do
+    if a[i]! != b[i]! then m := m ||| (1 <<< i.toUInt32)
+  return m
+
+/-- The lowest bit set in `m` (0 when none is). -/
+def lowBit (m : UInt32) : Nat := ((List.range 24).find? fun i => (m >>> i.toUInt32) &&& 1 == 1).getD 0
+
+/-- One change's form, with no differing word named: a change of one length opens the chunks that
+differ (the address's chunks are opened by the circuit), each from its first changed block, and
+inherits the rightmost chunk when it is unchanged; any other side is whole. -/
+def formOf (c : Change) (read : Bool) : BankOpen.Change :=
+  match c.old, c.new with
+  | some x, some y =>
+    if x.size == y.size then
+      let d := diffChunks x y
+      { old := some x.size, new := some y.size, opened := d, diff := 0, read, parts := partsOf x y d, graft := graftOk x d }
+    else { old := some x.size, new := some y.size, opened := [], diff := 0, read }
+  | _, _ => { old := c.old.map (·.size), new := c.new.map (·.size), opened := [], diff := 0, read }
+
+/-- The bank's shape as `BankOpen.stepCircuit` takes it, and the bank's changes in the shape's order
+(change `k` of the shape is `b.changes[flat[k]]`). Changes of one form are one group, in address
+order; a group of pairs names a root output word where every one of its pairs differs, and splits by
+each pair's first when there is none. `read` gives the record an old side is (steps back, index);
+such a side is read, not opened. -/
+def openShape (b : Bank) (read : Change → Option (Nat × Nat) := fun _ => none) : BankOpen.Shape × Array Nat := Id.run do
+  let mut index : Std.HashMap (List UInt8) Nat := {}
+  let mut groups : Array (BankOpen.Change × UInt32 × Array (Nat × UInt32)) := #[]
+  for i in [0:b.changes.size] do
+    let c := b.changes[i]!
+    let f := formOf c (read c).isSome
+    let m := match c.old, c.new with
+      | some x, some y => if x.size == y.size then outDiffs x y else 0xffffff
+      | _, _ => 0xffffff
+    let k := BankOpen.Wire.change.put f
+    match index.get? k with
+    | some g => groups := groups.modify g fun (f, a, l) => (f, a &&& m, l.push (i, m))
+    | none =>
+      index := index.insert k groups.size
+      groups := groups.push (f, m, #[(i, m)])
+  let mut parts : Array (BankOpen.Group × Array Nat) := #[]
+  for (f, a, l) in groups do
+    if a != 0 then parts := parts.push (({ f with diff := lowBit a }, l.size), l.map (·.1))
+    else
+      for d in [0:24] do
+        let part := l.filter fun x => lowBit x.2 == d
+        if part.size != 0 then parts := parts.push (({ f with diff := d }, part.size), part.map (·.1))
+  -- Larger slots first, so that every group starts at a multiple of its own; single changes last.
+  let slot (g : BankOpen.Group) : Nat := if g.2 = 1 then 0 else (BankOpen.placeOne g.1 default default default 0).next.nextPowerOfTwo
+  let sorted := (parts.map fun p => (slot p.1, p)).qsort fun x y => x.1 > y.1
+  let out := sorted.map fun p => p.2.1
+  let flat := sorted.flatMap fun p => p.2.2
+  let mut order : Array Nat := Array.replicate flat.size 0
+  for k in [0:flat.size] do order := order.set! flat[k]! k
+  let picks := flat.filterMap fun i => read b.changes[i]!
+  return (⟨out.toList, order.toList, picks.toList⟩, flat)
 
 /-- The closed subtrees of a skeleton over `n` chunks from chunk `a` and its chunks given from a
 block (`some` that block), in the order `TreeSlab.emit` gives them chaining value words. -/
@@ -546,10 +583,10 @@ def Vec.closed (v : Vec) (img : ByteArray) (S : TreeSlab.Skel) (n cvb : Nat) : V
     k := k + 1
   return v
 
-/-- The words of an image's record from its 33rd (`BankOpen.recPack`): the 13 packed root inputs
+/-- What an image's record holds of it past its address and length: the 13 packed root inputs
 (`LatticeSlab.packRows`: chaining value pairs, message pairs, block length and flags with the root
-flag), the 256 lattice words, and the packed chaining value of the rightmost chunk
-(`BankOpen.recTail`; zero for an image of one chunk). -/
+flag), the packed chaining value of the rightmost chunk (`BankOpen.recTail`; zero for an image of one
+chunk), then the 256 lattice words. -/
 def recordTail (img : ByteArray) : Array UInt64 := Id.run do
   let o := Svm.Crypto.Blake3.subtree 64 img 0 img.size 0
   let pair (x y : UInt32) : UInt64 := x.toUInt64 ||| (y.toUInt64 <<< 32)
@@ -557,66 +594,77 @@ def recordTail (img : ByteArray) : Array UInt64 := Id.run do
   for k in [0:4] do out := out.push (pair o.cv.toArray[2 * k]! o.cv.toArray[2 * k + 1]!)
   for k in [0:8] do out := out.push (pair o.block.toArray[2 * k]! o.block.toArray[2 * k + 1]!)
   out := out.push (pair o.len (o.flags ||| Svm.Crypto.Blake3.flagRoot))
-  let lat := o.rootBytes 2048
-  for r in [0:256] do out := out.push (packedWord lat r)
   if 1024 < img.size then
     let t := subtreeCv img 1 ((img.size - 1) / 1024)
     for k in [0:4] do out := out.push (pair t[2 * k]! t[2 * k + 1]!)
   else
     for _ in [0:4] do out := out.push 0
+  let lat := o.rootBytes 2048
+  for r in [0:256] do out := out.push (packedWord lat r)
   return out
 
-/-- Record `j` of the region from `base` (`BankOpen.recordWords` each): the address bytes a word
-each, the image length `len`, then the image's `recordTail`. -/
-def Vec.record (v : Vec) (base j : Nat) (key : ByteArray) (len : Nat) (tail : Array UInt64) : Vec :=
-  let at_ := base + BankOpen.recordWords * j
-  let v := (v.fill 32 (at_ + ·) (fun i => (key.get! i).toUInt64)).put (BankOpen.recLen at_) len.toUInt64
-  v.fill 273 (BankOpen.recPack at_ + ·) (fun i => tail[i]!)
+/-- The record at `r`: the address bytes a word each, the image length `len`, the image's
+`recordTail`. -/
+def Vec.record (v : Vec) (r : BankOpen.RecAt) (key : ByteArray) (len : Nat) (tail : Array UInt64) : Vec :=
+  let v := (v.fill 32 (r.head + ·) (fun i => (key.get! i).toUInt64)).put (BankOpen.recLen r) len.toUInt64
+  (v.fill 17 (BankOpen.recPack r + ·) (fun i => tail[i]!)).fill 256 (r.lat + ·) (fun i => tail[17 + i]!)
 
-/-- `BankOpen.stepCircuit` of the whole bank and its vector: the PREV records `prev` (address,
-image), the CARRY records (copies of the PREV records `carry` names), every side's open chunks,
-every pair's closed chaining values, the parent coordinates, the message words of the bank hash
-and of the parent opening, then the frozen bank hash. The after records are written by the
-circuit's rows. With a `tag`, the files are `solana_bank_step_open_<tag>.{shape,slcl,vec,slrn}`; the
-shape (`BankOpen.encode`) gives the key back (`emitOpenKey`) when the step holds no PREV and no CARRY
-record. An old side for which `read` gives an index is read from that PREV record. -/
+/-- Zero in the words from `lo` below `hi`. -/
+def Vec.zero (v : Vec) (lo hi : Nat) : Vec := v.fill (hi - lo) (lo + ·) fun _ => 0
+
+/-- `BankOpen.stepCircuit` of the whole bank and its vector: the records its read old sides are, the
+words of an opened old side's record that no row writes, every side's open chunks, every pair's
+closed chaining values, the parent coordinates, the message words of the bank hash and of the parent
+opening, the words of the sums and of the borrows nothing reads, then the frozen bank hash. Every
+other word is written by the circuit's rows. With a `tag`, the files are
+`solana_bank_step_open_<tag>.{shape,slcl,vec,slrn}`; the shape (`BankOpen.encode`) gives the key back
+(`emitOpenKey`). `before` is how many steps come before it in its span. Returns the records the step adds, in the circuit's order: what a later step may
+read. -/
 def emitOpenStep (dir : System.FilePath) (b : Bank) (tag : String := "")
-    (read : Change → Option Nat := fun _ => none) (prev : Array (ByteArray × ByteArray) := #[])
-    (carry : Array Nat := #[]) : IO Unit := do
-  let s := openShape b read
-  let c := BankOpen.stepCircuit s prev.size carry.toList
+    (before : Nat := 0) (read : Change → Option (Nat × Nat) := fun _ => none) : IO (Array (ByteArray × ByteArray)) := do
+  let (s, flat) := openShape b read
+  let c := BankOpen.stepCircuit s
   let stem := if tag.isEmpty then "solana_bank_step_open" else s!"solana_bank_step_open_{tag}"
-  IO.FS.writeBinFile (dir / s!"{stem}.shape") ⟨(BankOpen.encode s).toArray⟩
+  let shape : ByteArray := ⟨(BankOpen.encode s).toArray⟩
+  unless BankOpen.openShapeOk before s do throw (IO.userError "the bank's shape does not check")
+  IO.FS.writeBinFile (dir / s!"{stem}.shape") shape
   IO.FS.writeBinFile (dir / s!"{stem}.slcl") (encodeCircuit c)
   let h ← IO.FS.Handle.mk (dir / s!"{stem}.vec") .write
   let mut v := (Vec.empty.bankHash b 0).fill 256 (accWord BankStep.parentAccA) (packedWord b.parent)
-  v := v.fill 528 (BankStep.openMsgAt (BankOpen.openBase s prev.size carry.toList))
-    (beWord (sha256Padded (b.parentInner ++ b.parent)))
-  let tails := prev.map fun (_, img) => recordTail img
-  for j in [0:prev.size] do
-    let (key, img) := prev[j]!
-    v ← (v.record BankStep.changesBase j key img.size tails[j]!).drain h
-  for j in [0:carry.size] do
-    let (key, img) := prev[carry[j]!]!
-    v ← (v.record (BankOpen.carryBase prev.size) j key img.size tails[carry[j]!]!).drain h
-  let mut placed := BankOpen.stepPlace s prev.size carry.toList
-  for ch in b.changes do
-    let p :: rest := placed | throw (IO.userError "placement is shorter than the change table")
-    placed := rest
-    if let (some x, some (l, _, base)) := (ch.old, p.old) then
-      v ← (v.side x (p.side false l base)).drain h
-      if p.change.paired then v ← (v.closed x (p.skel true l) (Blake3.chunks l) p.cvb).drain h
-    if let (some x, some _) := (ch.old, p.read) then
-      if p.change.paired then v ← (v.closed x (p.skel true x.size) (Blake3.chunks x.size) p.cvb).drain h
-    if let (some x, some (l, _, base)) := (ch.new, p.new) then v ← (v.side x (p.side true l base)).drain h
+  v := v.fill 528 (BankStep.openMsgAt (BankOpen.openBase s)) (beWord (sha256Padded (b.parentInner ++ b.parent)))
+  v := (v.zero BankStep.changesBase BankOpen.headBase).zero (BankOpen.headBase + BankOpen.headWords * s.records) (BankOpen.latBase s)
+  if s.count != 0 then v := v.zero (BankOpen.borrowBase s + 4 * (s.count - 1)) (BankOpen.bodyBase s)
+  let mut (at_, P, O, a, after) := (0, BankOpen.readRec s, BankOpen.openRec s, BankOpen.addRec s, BankOpen.bodyBase s)
+  let mut added : Array (ByteArray × ByteArray) := #[]
+  for ((form, _), x) in s.groups.zip (BankOpen.stepPlace s) do
+    v ← (v.zero after x.p.cvb).drain h
+    after := x.p.cvb + x.n * x.slot
+    for k in [0:x.n] do
+      let ch := b.changes[flat[at_]!]!
+      at_ := at_ + 1
+      let p := BankOpen.placeOne form P O a (x.p.cvb + k * x.slot)
+      -- The words of a head that hold nothing, and the packed address of a record that is not the
+      -- change's address.
+      let spare (v : Vec) (r : BankOpen.RecAt) : Vec :=
+        if r.head == p.sb then v.zero (if form.paired then r.head + 55 else BankOpen.recDiff r.head) (r.head + BankOpen.headWords)
+        else v.zero (BankOpen.recKey r.head) (r.head + BankOpen.headWords)
+      if let some x := ch.old then
+        if let some r := p.read then v ← (spare (v.record r ch.key x.size (recordTail x)) r).drain h
+        if let some (l, r, body) := p.old then
+          if ch.new.isSome then v := v.zero r.head (BankOpen.recLen r)
+          v := spare ((v.put (BankOpen.recLen r) 0).zero (BankOpen.recTail r) (BankOpen.recKey r.head)) r
+          v ← (v.side x (p.side false l body)).drain h
+        if p.change.paired then v ← (v.closed x (p.skel true x.size) (Blake3.chunks x.size) p.cvb).drain h
+      if let (some x, some (l, r, body)) := (ch.new, p.new) then
+        v ← ((spare v r).side x (p.side true l body)).drain h
+        added := added.push (ch.key, x)
+      v ← (v.zero p.next (x.p.cvb + (k + 1) * x.slot)).drain h
+      (P, O, a) := (P.on form.reads, O.on form.opens, a.on form.adds)
   h.write (v.finish b.frozen)
-  let pairs := s.filter (·.paired)
-  let reads := s.filter (·.read.isSome)
-  let grafted := s.filter fun c => match c.new with | some l => c.grafted l | none => false
-  let parts := pairs.foldl (fun n c => n + ((List.range (Blake3.chunks (c.new.getD 0))).filter fun j =>
-    c.isOpen (c.new.getD 0) j && c.partFrom (c.new.getD 0) j != 0).length) 0
-  IO.println s!"bank step with tree openings {tag}, {b.changes.size} changes ({pairs.length} pairs, {pairs.foldl (fun n c => n + c.opened.length) 0} changed chunks, {parts} hashed from a later block, {grafted.length} rightmost chunks inherited; {reads.length} old sides read, {(reads.filter (·.paired)).length} of them pairs; {prev.size} PREV records, {BankOpen.recordWords * prev.size} words; {carry.size} CARRY records; {BankOpen.afterCount s} after records): {stats c}"
-  emitRun (dir / s!"{stem}.slrn") c (Dsig.Compiler.SlabCall.arxFns (BankOpen.stepCalls s prev.size carry.toList)) v.words
+  let largest := s.groups.foldl (fun m g => max m g.2) 0
+  IO.println s!"bank step with tree openings {tag}, {s.count} changes in {s.groups.length} forms (the commonest {largest} times), {s.adds} records added, {s.reads} old sides read, {s.opens} opened; shape {shape.size} bytes: {stats c}"
+  emitRun (dir / s!"{stem}.slrn") c (Dsig.Compiler.SlabCall.arxFns (BankOpen.stepCalls s)) v.words
+  return added
 
 open PanZk.Solana.FoldJoin in
 open PanZk.Solana.Fold (stateWords tagAt h0At hAt kAt nAt firstAt lastAt accAt) in

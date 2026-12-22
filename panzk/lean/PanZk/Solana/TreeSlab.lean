@@ -9,8 +9,8 @@ of a static shape (`Skel`): an open chunk is read from its own words and hashed 
 `LatticeSlab.chunkEmit` does, a chunk given from block `k` (`Skel.part`) is hashed from eight words
 holding its chaining value after `k` blocks and its bytes from `64 k` on, a closed subtree is eight
 words holding its chaining value, and a parent compresses each open child once for its chaining
-value. The root output is compressed 32 times for the 2048-byte extended output and its 1024
-coordinates are added to (or subtracted from) an accumulator, as in `termRows`.
+value. The root output is compressed 32 times for the 2048-byte extended output, four coordinates of
+the lattice hash a word.
 
 `emit` lays the opening out by kind (`Lay`: open chunk `k`'s image words at stride 256, its
 blocks' outputs at stride 256, its counter word at stride 1; the chunks given from a block one
@@ -29,7 +29,7 @@ rightmost node of one chunk whose value its eight words hold (`side_lastClosed`)
 
 `sideRows_sound`: on every trace satisfying the rows and the compression instances, the opening
 the trace holds (`Res.tree`: the open chunks' bytes, the closed values) has the image's shape
-(`Tree.Fits`) and an output whose lattice hash the accumulator moved by, and the words `Res.tl`
+(`Tree.Fits`) and an output whose lattice hash the 256 words its root compressions write hold, and the words `Res.tl`
 hold its rightmost chunk's chaining value. What that output binds is `Blake3.Tree.root_binds` and
 `Solana.Root`.
 -/
@@ -41,7 +41,7 @@ open PanZk.Passkey.Sha256Slab (u u_ofNat wd)
 open PanZk.Solana.Blake3
 open PanZk.Solana.Blake3Arx (inst InstSat)
 open PanZk.Solana.LatticeSlab
-open PanZk.Solana.LatticePack (coordOf PInstSat)
+open PanZk.Solana.LatticePack (PInstSat)
 
 set_option autoImplicit false
 
@@ -711,9 +711,8 @@ def Skel.lastWhole (len : Nat) : Skel → Nat → Nat → Nat
 root's, the open chunks' blocks (`256` words a chunk, the last open chunk's blocks and chaining
 compression after them), their image words (`256` a chunk, then the last one's `imageWords`), their
 counters, then the chunks given from a block (their blocks' outputs, their image words, `16` words
-a block each, and their counters; `sideAcc` after them). Its 13 packed root inputs and 256 packed
-root output words are placed apart, from `rb` (`sidePack`, `sideRoot`): a bank step puts a new
-side's there inside its after record. Every word is written once. -/
+a block each, and their counters; `sideEnd` after them). Its 13 packed root inputs and 256 packed
+root output words are placed apart, in the side's record (`BankOpen.RecAt`). Every word is written once. -/
 def sideLay (len : Nat) (S : Skel) (b : Nat) : Lay :=
   let last := S.lastWhole len (chunks len) 0
   let par := b
@@ -732,31 +731,14 @@ shared constants at `cb`, closed chaining values from `cvb`. -/
 def sideOf (len : Nat) (S : Skel) (cb cvb b : Nat) : Res :=
   emit cb len (sideLay len S b) S true (chunks len) 0 (ixAt cvb)
 
-/-- Where the side's packed root inputs and root output words live, from `rb`, and its
-accumulation words, after its body. -/
-def sidePack (rb : Nat) : Nat := rb
-def sideRoot (rb : Nat) : Nat := sidePack rb + 13
-def sideAcc (len : Nat) (S : Skel) (b : Nat) : Nat := (sideLay len S b).pctr + S.partCount
-/-- The first word after the side. -/
-def sideEnd (len : Nat) (S : Skel) (b : Nat) : Nat := sideAcc len S b + 256
+/-- The first word after the side's body. -/
+def sideEnd (len : Nat) (S : Skel) (b : Nat) : Nat := (sideLay len S b).pctr + S.partCount
 
-/-- The new accumulator of a side: its sum words. -/
-def sideSumAcc (len : Nat) (S : Skel) (b : Nat) : Nat × Nat := LatticePack.laneSumAcc (sideAcc len S b)
-
-/-- The AND rows of one side that are not the accumulation or the shared constants. -/
-def sideFixed (len : Nat) (S : Skel) (cb cvb rb b : Nat) : List SlabAndRow :=
+/-- The AND rows of one side that are not the shared constants: its opening's, and the packing of its
+root inputs in the 13 words from `pb`. -/
+def sideRows (len : Nat) (S : Skel) (cb cvb pb b : Nat) : List SlabAndRow :=
   let r := sideOf len S cb cvb b
-  r.rows ++ packRows r.loc.outLoc (sidePack rb)
-
-/-- Its accumulation into the accumulator `A` as one block (`LatticePack.laneBlock`). -/
-def sideBlock (len : Nat) (S : Skel) (add : Bool) (A : Nat × Nat) (rb b : Nat) : UniformRowBlock :=
-  LatticePack.laneBlock add A (sideRoot rb) (sideAcc len S b)
-
-/-- The AND rows of one side added (`add`) to or subtracted from the accumulator `A`: the fixed
-rows and the block's rows. -/
-def sideRows (len : Nat) (S : Skel) (cb cvb : Nat) (add : Bool) (A : Nat × Nat) (rb b : Nat) :
-    List SlabAndRow :=
-  sideFixed len S cb cvb rb b ++ (sideBlock len S add A rb b).unrollAnd
+  r.rows ++ packRows r.loc.outLoc pb
 
 /-- Its BLAKE3 compressions below the root, by kind. -/
 def sideInsts (len : Nat) (S : Skel) (cb cvb b : Nat) : List (List Nat × List Nat) :=
@@ -764,12 +746,11 @@ def sideInsts (len : Nat) (S : Skel) (cb cvb b : Nat) : List (List Nat × List N
 
 /-- Its 32 packed root compressions: they read only the side's packed root inputs, wherever the
 opening put the root output. -/
-def sideRootInsts (cb rb : Nat) : List (List Nat × List Nat) := rootP cb (sidePack rb) (sideRoot rb)
+def sideRootInsts (cb pb rb : Nat) : List (List Nat × List Nat) := rootP cb pb rb
 
 /-- The layout check of one side: the compressions writing each of the body's two compression
 regions read only words of that region an earlier one wrote, and all of them write every word of
-the two regions once; the root's write the 256 words from
-`sideRoot`; the open chunks' image words fill their region, and the chunks given from a block fill
+the two regions once; the root's write their 256 words; the open chunks' image words fill their region, and the chunks given from a block fill
 theirs. -/
 def sideLayOk (len : Nat) (S : Skel) : Bool :=
   let b := constWords + 269
@@ -779,7 +760,7 @@ def sideLayOk (len : Nat) (S : Skel) : Bool :=
   readsWritten (within L.par L.img) L.par L.img && readsWritten (within L.pout L.pimg) L.pout L.pimg &&
   ((sideInsts len S 0 0 b).flatMap (·.2)).mergeSort (· ≤ ·) ==
       List.range' L.par (L.img - L.par) ++ List.range' L.pout (L.pimg - L.pout) &&
-    (sideRootInsts 0 constWords).flatMap (·.2) == List.range' (sideRoot constWords) 256 &&
+    (sideRootInsts 0 constWords (constWords + 13)).flatMap (·.2) == List.range' (constWords + 13) 256 &&
     ((r.chunks.map fun (c, ib) => List.range' ib
       (if (c, ib) = r.chunks.getLast! then imageWords (chunkSize len c) else 256)).flatten.mergeSort (· ≤ ·)) ==
       List.range' L.img (L.ctr - L.img) &&
@@ -822,36 +803,29 @@ theorem side_lastClosed (w : Nat → BitVec 64) (len : Nat) (S : Skel) (cb cvb b
   emit_lastClosed w _ _ _ S true _ _ _ s f
 
 /-- **One side.** On every trace satisfying the rows and compressions of a side whose skeleton
-fits the image and is not closed at the root, the opening the trace holds has the image's shape,
-each output coordinate is the input coordinate plus (`add`) or minus coordinate `i` of the lattice
-hash of the opening's output, modulo `2^16`, and over more than one chunk the words `Res.tl` hold
-the opening's rightmost chunk's chaining value. -/
+fits the image and is not closed at the root, the opening the trace holds has the image's shape and
+an output, the 256 words from `rb` hold the output's lattice hash four coordinates a word, and
+over more than one chunk the words `Res.tl` hold the opening's rightmost chunk's chaining value. -/
 theorem sideRows_sound (len : Nat) (S : Skel) (cb cvb : Nat) (hl : 0 < len) (hc : chunks len ≤ 2 ^ 32)
-    (hS : S.Fits len (chunks len) 0) (hroot : S ≠ .closed) (add : Bool) (A : Nat × Nat) (rb b : Nat)
-    (w : Nat → BitVec 64) (hk : ∀ r ∈ constRows cb, r.Sat w) (h : ∀ r ∈ sideRows len S cb cvb add A rb b, r.Sat w)
-    (hb : ∀ x ∈ sideInsts len S cb cvb b, InstSat w x) (hp : ∀ x ∈ sideRootInsts cb rb, PInstSat w x) :
+    (hS : S.Fits len (chunks len) 0) (hroot : S ≠ .closed) (pb rb b : Nat)
+    (w : Nat → BitVec 64) (hk : ∀ r ∈ constRows cb, r.Sat w) (h : ∀ r ∈ sideRows len S cb cvb pb b, r.Sat w)
+    (hb : ∀ x ∈ sideInsts len S cb cvb b, InstSat w x) (hp : ∀ x ∈ sideRootInsts cb pb rb, PInstSat w x) :
     ((sideOf len S cb cvb b).tree w).Fits len (chunks len) 0 ∧
     (∃ o, ((sideOf len S cb cvb b).tree w).out (chunks len) 0 = some o ∧
-      OutInv w (sideOf len S cb cvb b).loc.outLoc o ∧ ∀ i : Fin 1024, (coordOf w (sideSumAcc len S b) i.val : Int) =
-        ((coordOf w A i.val : Int) + (if add then 1 else -1) * ((o.lat i).val : Int)) % 65536) ∧
+      OutInv w (sideOf len S cb cvb b).loc.outLoc o ∧
+      ∀ i : Fin 1024, LatticePack.laneOf (w (rb + i.val / 4)) (i.val % 4) = (o.lat i).val) ∧
     (2 ≤ chunks len → ∀ v, ((sideOf len S cb cvb b).tree w).lastCv (chunks len) 0 = some v →
       CvInv w (fun i => (sideOf len S cb cvb b).tl + i.val) v) := by
-  simp only [sideRows, sideFixed, List.mem_append] at h
+  simp only [sideRows, List.mem_append] at h
   have k := consts_of cb w hk
   have e := emit_sound w cb len (sideLay len S b) k hl hc S true (chunks len) 0 (ixAt cvb) hS (by omega)
-    (fun r hr => h r (.inl (.inl hr))) hb
+    (fun r hr => h r (.inl hr)) hb
   have hout := emit_out cb len (sideLay len S b) S (chunks len) 0 (ixAt cvb) hroot
   refine ⟨e.2.1, ?_, fun two => e.2.2 (.inr two)⟩
   have li := e.1
   rw [hout] at li
   obtain ⟨o, ho, inv⟩ := li
-  refine ⟨o, ho, inv, ?_⟩
-  have root := rootP_sound w cb (const_word cb w hk)
-    _ (sidePack rb) (sideRoot rb) (fun r hr => h r (.inl (.inr hr))) hp o inv
-  intro i
-  have acc := LatticePack.laneBlock_sound add A (sideRoot rb) (sideAcc len S b) w
-    (fun r hr => h r (.inr hr)) i.val i.isLt
-  rw [root i] at acc
-  exact acc
+  exact ⟨o, ho, inv, rootP_sound w cb (const_word cb w hk) _ pb rb
+    (fun r hr => h r (.inr hr)) hp o inv⟩
 
 end PanZk.Solana.TreeSlab

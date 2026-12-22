@@ -2,6 +2,7 @@
 import Solana.SlotReceive
 import Solana.AlpenglowBlock
 import Solana.OpenStep
+import Solana.BankKey
 import Solana.PohChain
 import Dsig.Sidecar.Link
 
@@ -103,7 +104,7 @@ theorem stream_words (b : Bytes) (n : Nat) (hb : b.length = 4 * n) (f : Nat → 
 
 open PanZk.Solana.BankSlab (innerOf innerMsg digestOf digestBase outerOut) in
 /-- A trace satisfying the bank step on `pubWords inner bank` holds those words at its public places. -/
-theorem pins {s : List PanZk.Solana.BankOpen.Change} {inner bank : Bytes} {w : Nat → BitVec 64}
+theorem pins {s : PanZk.Solana.BankOpen.Shape} {inner bank : Bytes} {w : Nat → BitVec 64}
     (h : (PanZk.Solana.BankOpen.stepCircuit s).Sat (pubWords inner bank) w) :
     (∀ j, j < 18 → w (innerMsg 0 j) = word inner j) ∧ (∀ j, j < 8 → w (digestBase 0 + j) = word bank j) := by
   obtain ⟨⟨_, pin, _⟩, _⟩ := h
@@ -114,7 +115,7 @@ theorem pins {s : List PanZk.Solana.BankOpen.Change} {inner bank : Bytes} {w : N
     simpa [PanZk.Solana.BankOpen.stepCircuit, pubWords, words, List.getElem_append_right, hj] using this
 
 open PanZk.Solana.BankSlab (innerOf innerMsg digestOf digestBase outerOut) in
-theorem innerOf_of {s : List PanZk.Solana.BankOpen.Change} {inner bank : Bytes} {w : Nat → BitVec 64}
+theorem innerOf_of {s : PanZk.Solana.BankOpen.Shape} {inner bank : Bytes} {w : Nat → BitVec 64}
     (h : (PanZk.Solana.BankOpen.stepCircuit s).Sat (pubWords inner bank) w) (hl : inner.length = 72) :
     innerOf w 0 = inner := by
   simp only [innerOf, PanZk.Passkey.Sha256ArxChain.msgBytes]
@@ -122,7 +123,7 @@ theorem innerOf_of {s : List PanZk.Solana.BankOpen.Change} {inner bank : Bytes} 
   exact stream_words inner 18 hl _ fun j hj => by rw [(pins h).1 j hj]
 
 open PanZk.Solana.BankSlab (innerOf innerMsg digestOf digestBase outerOut) in
-theorem digest_of {s : List PanZk.Solana.BankOpen.Change} {inner bank : Bytes} {w : Nat → BitVec 64}
+theorem digest_of {s : PanZk.Solana.BankOpen.Shape} {inner bank : Bytes} {w : Nat → BitVec 64}
     (h : (PanZk.Solana.BankOpen.stepCircuit s).Sat (pubWords inner bank) w) (hl : bank.length = 32) :
     PanZk.Passkey.digestBytes (digestOf 0 w) = bank := by
   rw [digestBytes_stream]
@@ -173,6 +174,24 @@ theorem lamports_le64 (n : Nat) (hn : n < 2 ^ 64) (rest : Bytes) :
   rw [List.take_left' len, e]
   exact hl
 
+/-- **The certificate of a received receipt.** When `receive` returns `st` and the certificate's proofs
+are received on it (`cert`, as in `receive_sound`), Votor's receiver with `runChecks` accepts the
+certificate for `st.target`. -/
+theorem receive_votor (hE : Dsig.Bls12381.EndoG1) {h : Held} {r : SlotReceipt} {st : Statement}
+    (ok : receive h r = some st)
+    (cert : Dsig.Sidecar.Bls.Received st.payload (Consensus.keyTable (ranks h.schedule) r.cert.notar.bits)
+      st.signature) :
+    Votor.receive (AlpenglowBlock.runChecks r.opening) h.schedule [] r.cert ⟨st.target, 0⟩ = some st.target := by
+  obtain ⟨_, hrecv, hpay, hsig, _⟩ := receive_some ok
+  refine Votor.receive_mono (h := checks r.opening h.schedule r.cert) (h' := AlpenglowBlock.runChecks r.opening) ?_ (fun _ _ o => o) (fun _ _ a => a) hrecv
+  intro v keys sig q
+  simp only [checks, query, Bool.and_eq_true, beq_iff_eq] at q
+  obtain ⟨⟨rfl, rfl⟩, rfl⟩ := q
+  rw [hsig] at cert
+  have c := Consensus.received_bls (opens := AlpenglowBlock.opensTarget) (transition := fun _ _ => False) hpay cert
+  have b := Consensus.circuit_bls hE _ _ _ c
+  simpa [Consensus.checks, AlpenglowBlock.runChecks] using b
+
 /-- **What a received slot receipt gives, with its proofs' statements.** When `receive` returns a
 statement `st` and
 
@@ -183,9 +202,9 @@ statement `st` and
   those proofs' soundness error;
 * `bank`: a trace satisfies the bank step of shape `s` on `st.pubIo`: discharged by
   `verify_slab_circuit_transparent` of the slot's key (the circuit `BankOpen.stepCircuit s` emits) on
-  `st.pubIo`, up to its soundness error; `hs`: the shape's changes are well formed, and `hr`: they
-  open their old sides rather than read them (the key's circuit holds no PREV records), both of which
-  the key's emitter (`solana-consensus-emit`) checks;
+  `st.pubIo`, up to its soundness error; `hs`, `hr`: the shape checks and reads no
+  record of another step, both of which the receiver's `BankOpen.openKeyBytes` checks
+  (`BankKey.openKeyBytes_sound`);
 * `hE`: `G1` membership by the endomorphism test (`DsigReal.Bls12381Group.endoG1`, in `dsig_real`),
 
 then Votor's receiver with `runChecks` (`blsVerify` on the aggregate, the opening computed) accepts
@@ -197,7 +216,7 @@ theorem receive_sound (hE : Dsig.Bls12381.EndoG1) {h : Held} {r : SlotReceipt} {
     (ok : receive h r = some st)
     (cert : Dsig.Sidecar.Bls.Received st.payload (Consensus.keyTable (ranks h.schedule) r.cert.notar.bits)
       st.signature)
-    {s : List PanZk.Solana.BankOpen.Change} (hs : ∀ c ∈ s, c.WF) (hr : ∀ c ∈ s, c.read = none)
+    {s : PanZk.Solana.BankOpen.Shape} (hs : s.Ok) (hr : s.reads = 0)
     {w : Nat → BitVec 64} (bank : (PanZk.Solana.BankOpen.stepCircuit s).Sat st.pubIo w) :
     Votor.receive (AlpenglowBlock.runChecks r.opening) h.schedule [] r.cert ⟨st.target, 0⟩ = some st.target ∧
     Chain.Opens ⟨h.parent, st.target.slot⟩ (Step.parentState w) ∧
@@ -205,7 +224,7 @@ theorem receive_sound (hE : Dsig.Bls12381.EndoG1) {h : Held} {r : SlotReceipt} {
     (OpenStep.childState w s).hash = PanZk.Passkey.beBytes 32 st.target.bank ∧
     PanZk.Solana.Poh.Gives .alpenglow h.parentLast st.poh (OpenStep.blockOf w s).last
       (OpenStep.blockOf w s).signatures := by
-  obtain ⟨_, hrecv, hpay, hsig, _, _, _, slotOk, fin, count, lt, plen, _, pub⟩ := receive_some ok
+  obtain ⟨_, _, _, _, _, _, _, slotOk, fin, count, lt, plen, _, pub⟩ := receive_some ok
   rw [pub] at bank
   have l8 : (PanZk.Solana.BankSlab.le64 (UInt64.ofNat st.signatures)).length = 8 := PanZk.Solana.leBytes_length 8 _
   have l32 : (PanZk.Passkey.beBytes 32 st.target.last).length = 32 := PanZk.Passkey.Sha256Words.beBytes_length 32 _
@@ -214,18 +233,10 @@ theorem receive_sound (hE : Dsig.Bls12381.EndoG1) {h : Held} {r : SlotReceipt} {
   have top : (PanZk.Solana.BankSlab.innerOf w 0).take 32 = h.parent := by
     rw [inner, List.append_assoc, List.take_left' plen]
   refine ⟨?_, ?_, ?_, digest, slotOk, ?_, ?_⟩
-  · refine Votor.receive_mono (h := checks r.opening h.schedule r.cert) (h' := AlpenglowBlock.runChecks r.opening) ?_ (fun _ _ o => o) (fun _ _ a => a) hrecv
-    intro v keys sig q
-    simp only [checks, query, Bool.and_eq_true, beq_iff_eq] at q
-    obtain ⟨⟨rfl, rfl⟩, rfl⟩ := q
-    rw [hsig] at cert
-    have c := Consensus.received_bls (opens := AlpenglowBlock.opensTarget) (transition := fun _ _ => False) hpay cert
-    have b := Consensus.circuit_bls hE _ _ _ c
-    simpa [Consensus.checks, AlpenglowBlock.runChecks] using b
+  · exact receive_votor hE ok cert
   · obtain ⟨x, xl, hx⟩ := PanZk.Solana.BankOpen.stepCircuit_opens (s := s) (w := w) (h := bank)
     exact ⟨top, x, xl, by rw [← top]; exact hx⟩
-  · exact Root.Chain.snoc (Root.Chain.nil _) (OpenStep.stepCircuit_step s 0 hs
-      (fun c hc k e => by rw [hr c hc] at e; cases e) _ w bank Carried.good_nil)
+  · exact Root.Chain.snoc (Root.Chain.nil _) (OpenStep.stepCircuit_step s hs _ w bank (BankKey.no_reads hr w))
   · show (PanZk.Solana.BankSlab.innerOf w 0).drop 40 = _
     rw [inner, ← fin, List.drop_append_of_le_length (by simp [plen, l8]), List.drop_eq_nil_of_le (by simp [plen, l8])]
     simp

@@ -297,10 +297,13 @@ theorem receive_some {h : Held} {r : SpanReceipt} {st : SpanStatement} (ok : rec
 * `cert`: the epoch proof and the certificate's two proofs are received on the tip's keys, bits,
   signature and the receiver's own `H` of the tip's payload (`Dsig.Sidecar.Bls.Received`), ONCE
   for the span: discharged as in `Solana.SlotReceipt.receive_sound`;
-* `banks`: for each block's public words (`st.pubIos`, one per block), a trace satisfies the bank
-  step of some shape whose changes are well formed and open their old sides: discharged by
-  `verify_slab_circuit_transparent` of that block's key on those words (`panzk-zkvm`
-  `solana_slot::span`), up to its soundness error, the shape's conditions by the key's emitter;
+* `banks`, `pubs`: for each block's public words (`st.pubIos`, one per block), a trace satisfies the
+  bank step of a shape that checks: discharged by the verifier of that block's key on those words
+  (`panzk-zkvm` `solana_slot::span`), up to its soundness error, the shape's check by
+  `BankOpen.openKeyBytes` (`BankKey.openKeyBytes_sound`);
+* `seam`: every record a block's step reads instead of opening is the one its shape names among those
+  an earlier block's step of the span added: discharged by the span's seam proof (`panzk-zkvm`
+  `solana_slot::seam`), whose claims are opened with each bank proof's own, up to its soundness error;
 * `hE`: `G1` membership by the endomorphism test,
 
 then Votor's receiver with `runChecks` accepts the certificate for the tip's target, and either a
@@ -313,8 +316,8 @@ theorem receive_span_sound (hE : Dsig.Bls12381.EndoG1) {h : Held} {r : SpanRecei
     (ok : receive h r = some st)
     (cert : Dsig.Sidecar.Bls.Received st.tip.payload
       (Consensus.keyTable (ranks h.schedule) r.tip.cert.notar.bits) st.tip.signature)
-    (banks : ∀ p ∈ st.pubIos, ∃ (s : List PanZk.Solana.BankOpen.Change) (w : Nat → BitVec 64),
-      (∀ c ∈ s, c.WF) ∧ (∀ c ∈ s, c.read = none) ∧ (PanZk.Solana.BankOpen.stepCircuit s).Sat p w) :
+    {steps : List BankKey.Reading} (banks : ∀ x ∈ steps, x.Ok) (seam : BankKey.Seamed steps)
+    (pubs : steps.map (·.pubIo) = st.pubIos) :
     Votor.receive (AlpenglowBlock.runChecks r.tip.opening) h.schedule [] r.tip.cert ⟨st.tip.target, 0⟩ =
         some st.tip.target ∧
       (Collision ∨ ∃ (s0 s : State) (bs : List Root.Block), bs.length = r.links.length + 1 ∧
@@ -327,12 +330,12 @@ theorem receive_span_sound (hE : Dsig.Bls12381.EndoG1) {h : Held} {r : SpanRecei
   obtain ⟨seams, starts, len, paired⟩ := links_meet r.links h.parent h.parentLast st.links p q hlinks
     st.tip.pubIo st.tip.poh tp tg
   refine ⟨?_, ?_⟩
-  · obtain ⟨s, w, hs, hr, sat⟩ := banks st.tip.pubIo (tip_mem st.links st.tip.pubIo)
-    exact (Solana.SlotReceipt.receive_sound hE htip cert hs hr sat).1
+  · exact Solana.SlotReceipt.receive_votor (h := ⟨h.schedule, p, q⟩) hE htip cert
   · obtain ⟨x, rest, ex⟩ := pubIosFrom_ne st.links st.tip.pubIo
     have roots : ∀ q ∈ x :: rest, RootBank q := fun q hq => by
-      obtain ⟨s, w, hs, hr, sat⟩ := banks q (by simp only [SpanStatement.pubIos]; rw [ex]; exact hq)
-      exact BankKey.open_pub hs hr sat
+      have hq : q ∈ steps.map (·.pubIo) := by rw [pubs, SpanStatement.pubIos, ex]; exact hq
+      obtain ⟨y, hy, rfl⟩ := List.mem_map.1 hq
+      exact BankKey.readings_pub banks seam y hy
     rcases root_chain_blocks x rest roots (ex ▸ seams) with ⟨s0, t, bs, h0, ⟨y, yl, hy⟩, ch, ht, pd⟩ | col
     · have hx : parentHash x = h.parent := starts x rest ex
       have pd' := pd.comp (T := fun (b : Root.Block) (z : Bytes × List Entry) =>

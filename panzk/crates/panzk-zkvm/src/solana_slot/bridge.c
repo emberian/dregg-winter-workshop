@@ -12,7 +12,7 @@ extern lean_object *initialize_PanZk_Solana_BankOpenKey(uint8_t);
 extern lean_object *initialize_Solana_SpanReceive(uint8_t);
 extern lean_object *dww_slot_receive(lean_obj_arg);
 extern lean_object *dww_span_receive(lean_obj_arg);
-extern lean_object *dww_slot_open_key(uint64_t, lean_obj_arg);
+extern lean_object *dww_slot_open_key(uint64_t, uint64_t, lean_obj_arg);
 
 // Initialize the runtime and both entries' modules, as a Lean executable's `main` does (once per
 // process, before any call). The closure holds the `Lean` package, so the runtime is
@@ -49,9 +49,10 @@ lean_object *dww_slot_run(const uint8_t *input, size_t n) { return dww_slot_rece
 // to the `n` bytes at `input`, which are copied.
 lean_object *dww_span_run(const uint8_t *input, size_t n) { return dww_span_receive(bytes_of(input, n)); }
 
-// The key of the `n` shape bytes at `shape`, which are copied, for a circuit of at most `limit` words.
-lean_object *dww_slot_key(const uint8_t *shape, size_t n, uint64_t limit) {
-    return dww_slot_open_key(limit, bytes_of(shape, n));
+// The key of the `n` shape bytes at `shape`, which are copied, for a circuit of at most `limit` words and
+// `before` steps before it in its span.
+lean_object *dww_slot_key(const uint8_t *shape, size_t n, uint64_t limit, uint64_t before) {
+    return dww_slot_open_key(limit, before, bytes_of(shape, n));
 }
 
 size_t dww_slot_len(b_lean_obj_arg out) { return lean_sarray_size(out); }

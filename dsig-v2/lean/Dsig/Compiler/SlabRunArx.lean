@@ -4,8 +4,8 @@ import Dsig.Compiler.SlabCallArx
 /-!
 # `Dsig.Compiler.SlabRunArx` — running a circuit's add-rotate-xor call blocks
 
-A circuit whose call blocks are `arx` blocks (`ofArxBlock`) and packed `arx2` blocks
-(`ofPackedBlock`) is run by `Circuit.run` with `arxFns`: an instance's output words are the
+A circuit whose call blocks are `arx` blocks (`arxCo`, as `ofArxBlock` writes) and packed `arx2`
+blocks (`arxCoPacked`, `ofPackedBlock`) is run by `Circuit.run` with `arxFns`: an instance's output words are the
 program evaluated at its input words.
 
 A packed block's relation is a function of its input words (`arxCoPacked`: every bit of a port word
@@ -22,14 +22,14 @@ open Dsig.Compiler.SlabCircuit
 
 set_option autoImplicit false
 
-/-- An `arx` or packed call block, by its program and instances. -/
+/-- An `arx` or packed call block, by its program and families. -/
 inductive ArxCall where
-  | arx (width : Nat) (prog : Arx.Prog width) (insts : List (List Nat × List Nat))
-  | packed (prog : Arx.Prog 32) (insts : List (List Nat × List Nat))
+  | arx (width : Nat) (prog : Arx.Prog width) (families : List Family)
+  | packed (prog : Arx.Prog 32) (families : List Family)
 
 def ArxCall.block : ArxCall → CallBlock
-  | .arx W p xs => ofArxBlock ⟨W, p, xs⟩
-  | .packed p xs => ofPackedBlock p xs
+  | .arx W p fs => ⟨arxCo W p, fs⟩
+  | .packed p fs => ⟨arxCoPacked p, fs⟩
 
 /-- An `arx` instance's output words: the program at the low `W` bits of the input words, each
 value zero above bit `W`. -/
