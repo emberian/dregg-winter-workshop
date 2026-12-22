@@ -389,6 +389,37 @@ theorem spectral_scan (hR : Rejects R) (T : Nat → UInt8) :
     · omega
   exact he ▸ hok hn
 
+/-- Even an arbitrary 256-bit table item selects a single aligned row.
+    The product's truncation does not affect the nine index bits. -/
+theorem phaseOffset (p i : Nat) :
+    (wmul p (freqWord i) &&& (511*32)) = 32 * ((p * (4*i+1)) % 512) := by
+  have mask (x : Nat) : (x % 2^256) &&& (511*32) = x &&& (511*32) := by
+    apply Nat.eq_of_testBit_eq
+    intro j
+    rw [Nat.testBit_and,Nat.testBit_and,Nat.testBit_mod_two_pow]
+    by_cases h : j < 256
+    · simp [h]
+    · have hb : 511*32 < 2^j := Nat.lt_of_lt_of_le (by decide : 511*32 < 2^256)
+        (Nat.pow_le_pow_right (by decide) (by omega))
+      simp [Nat.testBit_lt_two_pow hb]
+  have e : freqWord i = (4*i+1)*32 := by unfold freqWord; omega
+  rw [wmul,mask,e,← Nat.mul_assoc]
+  have sh (x : Nat) : x * 32 = x <<< 5 := by rw [Nat.shiftLeft_eq]
+  rw [sh, sh 511, ← Nat.shiftLeft_and_distrib, show (511 : Nat) = 2^9-1 by decide,
+      Nat.and_two_pow_sub_one_eq_mod,Nat.shiftLeft_eq,Nat.mul_comm]
+
+theorem rootTerm_eq (T : Nat → UInt8) (i b j : Nat) (hb : b < 5) (hj : j < 16) :
+    rootTerm T (itemPtr b) (freqWord i) j =
+      val T (memCosSin + 32*((val T (memChalItems + 32*(16*b+j)) * (4*i+1)) % 512)) := by
+  have e : wadd (itemPtr b) (32*j) = memChalItems + 32*(16*b+j) := by
+    rw [itemPtr,show memChalItems = 0xbac0 by decide,wadd_small (by omega)]
+    omega
+  dsimp only [rootTerm]
+  rw [phaseOffset,e,wadd_small (by rw [show memCosSin = 0xd500 by decide]; omega)]
+
+/-- A zero packed sum has two negative centered coordinates. -/
+#tooth pkf_zero_quad_rejected : pkfOp18MaxSq < normPair 0 0 := by decide
+
 end Dreggference.Evm.PikkuFoldSeam
 
 #assert_std_axioms
@@ -398,3 +429,6 @@ end Dreggference.Evm.PikkuFoldSeam
   Dreggference.Evm.PikkuFoldSeam.block_prun
   Dreggference.Evm.PikkuFoldSeam.block_loop
   Dreggference.Evm.PikkuFoldSeam.spectral_scan
+  Dreggference.Evm.PikkuFoldSeam.phaseOffset
+  Dreggference.Evm.PikkuFoldSeam.rootTerm_eq
+  Dreggference.Evm.PikkuFoldSeam.pkf_zero_quad_rejected

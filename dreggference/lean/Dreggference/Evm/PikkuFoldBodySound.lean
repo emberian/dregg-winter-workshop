@@ -470,14 +470,31 @@ theorem range_spec (hR : Rejects R) (hr : 11 < rank) (head : HeaderOk ctx.callda
 
 /-! ### Connecting the two loops to both public entry points -/
 
+/-- Retain the actual range execution, including the high-memory JL cache
+    that the input registers alone do not characterize. -/
+def AfterRanges (ctx : CallContext) (w : World) (j : Nat) (s : Frame.State) : Prop :=
+  St w (Sections ctx.calldata j) s ∧ ∃ t, St w (Inputs ctx.calldata j) t ∧
+    evalStmt pikkuFoldVerifierProg.fns ctx pikkuFoldVerifierProg.fns.size pkfRangeChecks 0 t = .cont s
+
+private theorem remember {P Q : Frame.State → Prop} {stmt : EvmStmt}
+    (h : Hoare ctx rank hidden P Q R stmt) :
+    Hoare ctx rank hidden P
+      (fun u => Q u ∧ ∃ t, P t ∧ evalStmt pikkuFoldVerifierProg.fns ctx rank stmt hidden t = .cont u)
+      R stmt := by
+  intro t ht
+  have spec := h t ht
+  cases e : evalStmt pikkuFoldVerifierProg.fns ctx rank stmt hidden t with
+  | cont u => rw [e] at spec; exact ⟨spec,t,ht,e⟩
+  | halt o => rw [e] at spec; exact spec
+
 /-- A continuation rule at the first transcript instruction. In particular
     the rank witnessed by the head and the rank used by the body agree. -/
-theorem receipt_run_of_suffix {code : ByteArray} (hComp : pikkuFoldVerifierProg.compile = .ok code)
+theorem receipt_run_reachable {code : ByteArray} (hComp : pikkuFoldVerifierProg.compile = .ok code)
     (hCode : ctx.code = code)
     (hsel : selectorOf ctx.calldata = selReceipt ∨ selectorOf ctx.calldata = selPikkuFold)
     (s : Frame.State) (hEmpty : s.machine.stack = []) {C : Prop}
     (suffix : ∀ j, HeaderOk ctx.calldata j → RangeOk ctx.calldata j →
-      Hoare ctx pikkuFoldVerifierProg.fns.size 0 (St s.world (Sections ctx.calldata j))
+      Hoare ctx pikkuFoldVerifierProg.fns.size 0 (AfterRanges ctx s.world j)
         (fun _ => True) (Accepts C) pkfTranscriptAndFinal) :
     Accepts C (Frame.run ⟨0,ctx,s⟩) := by
   have hR := rejects_accepts C
@@ -495,9 +512,21 @@ theorem receipt_run_of_suffix {code : ByteArray} (hComp : pikkuFoldVerifierProg.
   · refine hoare_seq (head_live hR (by decide)) ?_
     intro t ⟨v,⟨j,hk,h26,hf,hbind⟩,hv⟩
     have hj : HeaderOk ctx.calldata j := ⟨hf,hbind⟩
-    refine hoare_seq (range_spec (w := s.world) hR (by decide) hj) ?_ t ⟨v,⟨hk,h26⟩,hv⟩
-    intro u ⟨z,⟨sec,r⟩,hu⟩
-    exact suffix j hj r u ⟨z,sec,hu⟩
+    refine hoare_seq (remember (range_spec (w := s.world) hR (by decide) hj)) ?_ t ⟨v,⟨hk,h26⟩,hv⟩
+    intro u ⟨⟨z,⟨sec,r⟩,hu⟩,trace⟩
+    exact suffix j hj r u ⟨⟨z,sec,hu⟩,trace⟩
+
+theorem receipt_run_of_suffix {code : ByteArray} (hComp : pikkuFoldVerifierProg.compile = .ok code)
+    (hCode : ctx.code = code)
+    (hsel : selectorOf ctx.calldata = selReceipt ∨ selectorOf ctx.calldata = selPikkuFold)
+    (s : Frame.State) (hEmpty : s.machine.stack = []) {C : Prop}
+    (suffix : ∀ j, HeaderOk ctx.calldata j → RangeOk ctx.calldata j →
+      Hoare ctx pikkuFoldVerifierProg.fns.size 0 (St s.world (Sections ctx.calldata j))
+        (fun _ => True) (Accepts C) pkfTranscriptAndFinal) :
+    Accepts C (Frame.run ⟨0,ctx,s⟩) := by
+  refine receipt_run_reachable hComp hCode hsel s hEmpty ?_
+  intro j hj r
+  exact hoare_weaken (fun _ h => h.1) (fun _ h => h) (fun _ h => h) (suffix j hj r)
 
 theorem pkf_true_ranges {code : ByteArray} (hComp : pikkuFoldVerifierProg.compile = .ok code)
     (hCode : ctx.code = code)
@@ -567,6 +596,7 @@ end Dreggference.Evm.PikkuFoldSeam
   Dreggference.Evm.PikkuFoldSeam.jl_exact
   Dreggference.Evm.PikkuFoldSeam.jl_cache
   Dreggference.Evm.PikkuFoldSeam.range_spec
+  Dreggference.Evm.PikkuFoldSeam.receipt_run_reachable
   Dreggference.Evm.PikkuFoldSeam.receipt_run_of_suffix
   Dreggference.Evm.PikkuFoldSeam.pkf_true_ranges
   Dreggference.Evm.PikkuFoldSeam.probe_unique
