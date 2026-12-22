@@ -1,6 +1,6 @@
 name = "rvLift"
 version = "0.1.0"
-defaultTargets = ["RvLift", "rv-run", "rv-arx", "rv-recv"]
+defaultTargets = ["RvLift", "rv-run", "rv-arx", "rv-recv", "rv-key"]
 
 # The RV64IM unprivileged machine (RvLift.Isa), the ELF loader (RvLift.Elf) and a
 # compiled runner of the machine proved equal to it (RvLift.Run). Later modules
@@ -34,3 +34,9 @@ root = "RvArxMain"
 [[lean_exe]]
 name = "rv-recv"
 root = "RvRecvMain"
+
+# A guest's key, derived once per program: `rv-key PROGRAM.elf PLANDIR OUTDIR` writes guest.slcl (the
+# key of RvLift.Arx.rvCanon, loaded by dsig_slab::slab_circuit) and guest.slrn (its witness definitions).
+[[lean_exe]]
+name = "rv-key"
+root = "RvKeyMain"
