@@ -1082,3 +1082,9 @@ docs/papers/consensus-release/lanes/early-context/
 docs/papers/consensus-release/lanes/transcript-audit/
 docs/papers/consensus-release/**/__pycache__/
 docs/papers/consensus-release/**/*.tar.gz
+
+# dsig-sidecar: generated circuits, runs and witnesses are never tracked (the per-file
+# entries above predate this rule; new fixtures no longer need their own line).
+/dsig-v2/crates/dsig-sidecar/circuits/*.wit
+/dsig-v2/crates/dsig-sidecar/circuits/*.qcir
+/dsig-v2/crates/dsig-sidecar/circuits/*.qrun
