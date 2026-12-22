@@ -110,6 +110,19 @@ theorem prodPair_res {i j : Nat} (hi : i < (b.vals inp).length) (hj : j < (b.val
       simp only [evalOp]
       rw [push_get_lt hl _ hi, push_get_lt hl _ hj]
 
+theorem asShared_res {x : Sym} {b' : B} {i : Nat} (h : b.asShared x = some (b', i)) (hx : x.Ok (b.vals inp)) :
+    b.Ext b' ∧ i < (b'.vals inp).length ∧ (b'.vals inp).getD i 0 = x.val s0 (b.vals inp) := by
+  cases x with
+  | const c =>
+    simp only [B.asShared, Option.some.injEq] at h
+    have := share_res hl (.lin c [])
+    rw [h] at this; exact this
+  | reg r nz =>
+    simp only [B.asShared, Option.some.injEq, Prod.mk.injEq] at h
+    obtain ⟨rfl, rfl⟩ := h
+    exact ⟨B.Ext.refl _, hx.1, rfl⟩
+  | _ => simp [B.asShared] at h
+
 /-- The multiplier pair holds the low and the high word of the product of the operands' values. -/
 theorem mulPair_res {x y : Sym} {b' : B} {lo hi : Nat} (h : b.mulPair x y = some (b', lo, hi))
     (hx : x.Ok (b.vals inp)) (hy : y.Ok (b.vals inp)) :
@@ -121,10 +134,10 @@ theorem mulPair_res {x y : Sym} {b' : B} {lo hi : Nat} (h : b.mulPair x y = some
   obtain ⟨⟨b2, j⟩, h2, h⟩ := Option.map_eq_some_iff.1 h
   simp only [Prod.mk.injEq] at h
   obtain ⟨rfl, rfl, rfl⟩ := h
-  obtain ⟨e1, li, vi⟩ := asReg_res (s0 := s0) hl h1 hx
+  obtain ⟨e1, li, vi⟩ := asShared_res (s0 := s0) hl h1 hx
   have hl1 : inp.length = b1.nin := by rw [e1.1]; exact hl
   have hy1 := Sym.ok_ext (s0 := s0) e1 hy
-  obtain ⟨e2, lj, vj⟩ := asReg_res (s0 := s0) hl1 h2 hy1.1
+  obtain ⟨e2, lj, vj⟩ := asShared_res (s0 := s0) hl1 h2 hy1.1
   have hl2 : inp.length = b2.nin := by rw [e2.1]; exact hl1
   obtain ⟨t2, ht2⟩ := e2.vals (inp := inp)
   have li2 : i < (b2.vals inp).length := by rw [ht2, List.length_append]; omega
@@ -184,6 +197,415 @@ theorem lo32_mul (a b : Word) : lo32 (a * b) = lo32 a * lo32 b := BitVec.setWidt
 theorem mulw_eq (a b : Word) : sext32 (lo32 a * lo32 b) = ((a * b) <<< (32 + 0)).sshiftRight (32 + 0) := by
   rw [← lo32_mul, ← sext_lo]
 
+/-! ## Shifts by a register, signed high words and division -/
+
+/-- The symbol `y` names a register of `b`'s program (or is a constant) and stands for `v`. -/
+def Is (s0 : State) (inp : List Word) (b : B) (y : Sym) (v : Word) : Prop :=
+  y.Ok (b.vals inp) ∧ y.val s0 (b.vals inp) = v
+
+section arith
+variable {s0 : State} {inp : List Word} {b : B}
+
+theorem Res.is {p : B × Sym} {v : Word} (h : Res (s0 := s0) inp b p v) : Is s0 inp p.1 p.2 v := h.2
+
+theorem Is.mono {b' : B} {y : Sym} {v : Word} (h : Is s0 inp b y v) (e : b.Ext b') : Is s0 inp b' y v :=
+  ⟨(Sym.ok_ext (s0 := s0) e h.1).1, (Sym.ok_ext (s0 := s0) e h.1).2.trans h.2⟩
+
+theorem Is.konst (c : Word) : Is s0 inp b (.const c) c := ⟨trivial, rfl⟩
+
+theorem Is.reg {i : Nat} (h : i < (b.vals inp).length) : Is s0 inp b (.reg i ones) ((b.vals inp).getD i 0) :=
+  ⟨⟨h, mask_ones _⟩, rfl⟩
+
+theorem ext_nin {b' : B} (e : b.Ext b') (hl : inp.length = b.nin) : inp.length = b'.nin := by rw [e.1]; exact hl
+
+variable {x y : Sym} {u w : Word} {p : B × Sym} (hl : inp.length = b.nin)
+include hl
+
+theorem xor_is (h : b.xor x y = some p) (hx : Is s0 inp b x u) (hy : Is s0 inp b y w) :
+    Res (s0 := s0) inp b p (u ^^^ w) := hx.2 ▸ hy.2 ▸ xor_res hl h hx.1 hy.1
+theorem and_is (h : b.and x y = some p) (hx : Is s0 inp b x u) (hy : Is s0 inp b y w) :
+    Res (s0 := s0) inp b p (u &&& w) := hx.2 ▸ hy.2 ▸ and_res hl h hx.1 hy.1
+theorem or_is (h : b.or x y = some p) (hx : Is s0 inp b x u) (hy : Is s0 inp b y w) :
+    Res (s0 := s0) inp b p (u ||| w) := hx.2 ▸ hy.2 ▸ or_res hl h hx.1 hy.1
+theorem sub_is (h : b.sub x y = some p) (hx : Is s0 inp b x u) (hy : Is s0 inp b y w) :
+    Res (s0 := s0) inp b p (u - w) := hx.2 ▸ hy.2 ▸ sub_res hl h hx.1 hy.1
+theorem ltu_is (h : b.ltu x y = some p) (hx : Is s0 inp b x u) (hy : Is s0 inp b y w) :
+    Res (s0 := s0) inp b p (bit (u.ult w)) := hx.2 ▸ hy.2 ▸ ltu_res hl h hx.1 hy.1
+theorem not1_is (h : b.not1 x = some p) (hx : Is s0 inp b x u) :
+    Res (s0 := s0) inp b p (u ^^^ 1) := hx.2 ▸ not1_res hl h hx.1
+theorem shl_is {k : Nat} (h : b.shl k x = some p) (hx : Is s0 inp b x u) :
+    Res (s0 := s0) inp b p (u <<< k) := hx.2 ▸ shl_res hl h hx.1
+theorem shr_is {k : Nat} (h : b.shr k x = some p) (hx : Is s0 inp b x u) :
+    Res (s0 := s0) inp b p (u >>> k) := hx.2 ▸ shr_res hl h hx.1
+theorem sar_is {k : Nat} (h : b.sar k x = some p) (hx : Is s0 inp b x u) :
+    Res (s0 := s0) inp b p (u.sshiftRight k) := hx.2 ▸ sar_res hl h hx.1
+theorem mulhu_is (h : b.mulhu x y = some p) (hx : Is s0 inp b x u) (hy : Is s0 inp b y w) :
+    Res (s0 := s0) inp b p (mulHigh u w) := by
+  rw [mulHigh_eq]; exact hx.2 ▸ hy.2 ▸ mulhu_res hl h hx.1 hy.1
+/-- The low 32 bits sign-extended. -/
+theorem sextw_is (h : b.shlSar 0 0 x = some p) (hx : Is s0 inp b x u) :
+    Res (s0 := s0) inp b p (sext32 (lo32 u)) := by
+  have := shlSar_res (s0 := s0) hl h hx.1
+  rw [hx.2, Nat.add_zero, ← sext_lo] at this; exact this
+
+/-! ### Shifts -/
+
+theorem shC_is {op : SOp} {k : Nat} (h : b.shC op k x = some p) (hx : Is s0 inp b x u) :
+    Res (s0 := s0) inp b p (shV op u k) := by
+  cases op
+  · exact shl_is hl h hx
+  · exact shr_is hl h hx
+  · exact sar_is hl h hx
+
+/-- `B.splat`: a bit of a register in every bit of one. -/
+theorem splat_is {j k : Nat} (hk : k < 64) :
+    b.Ext (b.splat j k).1 ∧ Is s0 inp (b.splat j k).1 (.reg (b.splat j k).2 ones)
+      (if ((b.vals inp).getD j 0).getLsbD k then BitVec.allOnes 64 else 0) := by
+  have hl1 : inp.length = (b.push (.lin 0 [(j, .shl (63 - k))])).1.nin := hl
+  refine ⟨(B.push_ext _ _).trans (B.push_ext _ _), ⟨?_, mask_ones _⟩, ?_⟩
+  · show (B.push _ _).2 < _
+    rw [B.push_idx hl1]; unfold B.splat; rw [push_len hl1]; omega
+  · show ((B.push _ _).1.vals inp).getD (B.push _ _).2 0 = _
+    rw [push_get hl1]; simp only [evalOp]; rw [push_get hl]
+    simp only [evalOp, linVal, List.foldl, Sh.eval, zxor]
+    show signV _ = _
+    rw [signV_eq, BitVec.msb_eq_getLsbD_last, BitVec.getLsbD_shiftLeft]
+    simp [show 63 - (63 - k) = k by omega]
+
+/-- `B.sel`: `y` where the register is all ones, `x` where it is zero. -/
+theorem sel_is {s : Nat} {c : Bool} (h : b.sel s y x = some p) (hs : Is s0 inp b (.reg s ones) (if c then BitVec.allOnes 64 else 0))
+    (hy : Is s0 inp b y w) (hx : Is s0 inp b x u) : Res (s0 := s0) inp b p (if c then w else u) := by
+  obtain ⟨d, h1, h⟩ := Option.bind_eq_some_iff.1 h
+  obtain ⟨e, h2, h3⟩ := Option.bind_eq_some_iff.1 h
+  have r1 := xor_is hl h1 hx hy
+  have hl1 := r1.nin hl
+  have r2 := and_is hl1 h2 r1.is (hs.mono r1.1)
+  have r3 := xor_is (r2.nin hl1) h3 (hx.mono (r1.1.trans r2.1)) r2.is
+  have := Res.seq r1 (Res.seq r2 r3)
+  cases c
+  · simpa using this
+  · simp only [↓reduceIte, BitVec.and_allOnes, ← BitVec.xor_assoc, BitVec.xor_self, BitVec.zero_xor] at this ⊢
+    exact this
+
+omit hl in
+/-- `B.barrel`: the shifts by `2^k` for the set bits of the amount. -/
+theorem barrel_is {op : SOp} {j : Nat} {m : Word} : ∀ (ks : List Nat) {b : B} {x : Sym} {u : Word} {p : B × Sym},
+    inp.length = b.nin → (∀ k ∈ ks, k < 64) → b.barrel op j m ks x = some p → (Sym.reg j m).Ok (b.vals inp) →
+    Is s0 inp b x u → Res (s0 := s0) inp b p (barrelV op ((b.vals inp).getD j 0) ks u)
+  | [], b, x, u, p, _, _, h, _, hx => by
+    simp only [B.barrel, Option.some.injEq] at h; subst h; exact ⟨B.Ext.refl _, hx⟩
+  | k :: ks, b, x, u, p, hl, hk, h, hj, hx => by
+    simp only [B.barrel] at h
+    split at h
+    · obtain ⟨y, h1, h⟩ := Option.bind_eq_some_iff.1 h
+      obtain ⟨z, h2, h3⟩ := Option.bind_eq_some_iff.1 h
+      obtain ⟨e0, s0'⟩ := splat_is (s0 := s0) (j := j) hl (hk k (List.mem_cons_self ..))
+      have hl0 := ext_nin e0 hl
+      have r1 := shC_is hl0 h1 (hx.mono e0)
+      have hl1 := r1.nin hl0
+      have r2 := sel_is hl1 h2 (s0'.mono r1.1) r1.is (hx.mono (e0.trans r1.1))
+      have e := e0.trans (r1.1.trans r2.1)
+      have kj := Sym.ok_ext (s0 := s0) e hj
+      have r3 := barrel_is ks (r2.nin hl1) (fun k' h' => hk k' (List.mem_cons_of_mem _ h')) h3 kj.1 r2.is
+      have hv := kj.2; simp only [Sym.val] at hv; rw [hv] at r3
+      exact Res.trans e r3
+    · rename_i hm
+      have hb : ((b.vals inp).getD j 0).getLsbD k = false := by
+        cases hc : ((b.vals inp).getD j 0).getLsbD k
+        · rfl
+        · exact absurd ((mask_iff _ _).1 hj.2 k hc) hm
+      have := barrel_is ks hl (fun k' h' => hk k' (List.mem_cons_of_mem _ h')) h hj hx
+      simp only [barrelV, hb, Bool.false_eq_true, ↓reduceIte]; exact this
+
+theorem shR_is {op : SOp} {ks : List Nat} (hk : ∀ k ∈ ks, k < 64) (h : b.shR op ks x y = some p) (hx : Is s0 inp b x u)
+    (hy : Is s0 inp b y w) : Res (s0 := s0) inp b p (shV op u (amtOf w ks)) := by
+  obtain ⟨oy, rfl⟩ := hy
+  cases y with
+  | const c => exact shC_is hl h hx
+  | reg j m => rw [← barrelV_eq]; exact barrel_is ks hl hk h oy hx
+  | _ => simp [B.shR] at h
+
+theorem shRW_is {op : SOp} (h : b.shRW op x y = some p) (hx : Is s0 inp b x u) (hy : Is s0 inp b y w) :
+    Res (s0 := s0) inp b p (op.evalW u (w.extractLsb' 0 5)) := by
+  have hk : (w.extractLsb' 0 5).toNat < 32 := (w.extractLsb' 0 5).isLt
+  have h5 : ∀ k ∈ [0, 1, 2, 3, 4], k < 64 := by decide
+  cases op with
+  | slli =>
+    obtain ⟨q, h1, h2⟩ := Option.bind_eq_some_iff.1 h
+    have r1 := shR_is hl h5 h1 hx hy
+    have r2 := sextw_is (r1.nin hl) h2 r1.is
+    rw [amtOf5] at r2
+    have e : sext32 (lo32 (u <<< (w.extractLsb' 0 5).toNat)) = SOp.evalW .slli u (w.extractLsb' 0 5) := by
+      show _ = sext32 (lo32 u <<< (w.extractLsb' 0 5).toNat)
+      rw [sext_lo, slliw_eq _ _ hk, ← BitVec.shiftLeft_add, Nat.add_comm]
+    exact Res.seq r1 (e ▸ r2)
+  | srli =>
+    obtain ⟨t, h0, h⟩ := Option.bind_eq_some_iff.1 h
+    obtain ⟨q, h1, h2⟩ := Option.bind_eq_some_iff.1 h
+    have r0 := shl_is hl h0 hx
+    have r1 := shR_is (r0.nin hl) h5 h1 r0.is (hy.mono r0.1)
+    have r2 := sar_is (r1.nin (r0.nin hl)) h2 r1.is
+    rw [amtOf5] at r2
+    have e : ((u <<< 32) >>> (w.extractLsb' 0 5).toNat).sshiftRight 32 = SOp.evalW .srli u (w.extractLsb' 0 5) :=
+      (srlw_sar u _ hk).symm
+    exact Res.seq r0 (Res.seq r1 (e ▸ r2))
+  | srai =>
+    obtain ⟨t, h0, h⟩ := Option.bind_eq_some_iff.1 h
+    obtain ⟨q, h1, h2⟩ := Option.bind_eq_some_iff.1 h
+    have r0 := shl_is hl h0 hx
+    have r1 := shR_is (r0.nin hl) h5 h1 r0.is (hy.mono r0.1)
+    have r2 := sar_is (r1.nin (r0.nin hl)) h2 r1.is
+    rw [amtOf5] at r2
+    have e : ((u <<< 32).sshiftRight (w.extractLsb' 0 5).toNat).sshiftRight 32 = SOp.evalW .srai u (w.extractLsb' 0 5) := by
+      show _ = sext32 ((lo32 u).sshiftRight (w.extractLsb' 0 5).toNat)
+      rw [sraiw_eq _ _ hk, ← BitVec.sshiftRight_add, Nat.add_comm]
+    exact Res.seq r0 (Res.seq r1 (e ▸ r2))
+
+/-! ### Signed high words -/
+
+theorem subNeg_is {t : Sym} {v : Word} (h : b.subNeg t x y = some p) (ht : Is s0 inp b t v) (hx : Is s0 inp b x u)
+    (hy : Is s0 inp b y w) : Res (s0 := s0) inp b p (v - (signV u &&& w)) := by
+  obtain ⟨s, h1, h⟩ := Option.bind_eq_some_iff.1 h
+  obtain ⟨m, h2, h3⟩ := Option.bind_eq_some_iff.1 h
+  have r1 := sar_is hl h1 hx
+  have r2 := and_is (r1.nin hl) h2 r1.is (hy.mono r1.1)
+  have r3 := sub_is (r2.nin (r1.nin hl)) h3 (ht.mono (r1.1.trans r2.1)) r2.is
+  exact Res.seq r1 (Res.seq r2 r3)
+
+theorem mulhs_is {both : Bool} (h : b.mulhs both x y = some p) (hx : Is s0 inp b x u) (hy : Is s0 inp b y w) :
+    Res (s0 := s0) inp b p (if both then MOp.eval .mulh u w else MOp.eval .mulhsu u w) := by
+  obtain ⟨t, h1, h⟩ := Option.bind_eq_some_iff.1 h
+  obtain ⟨m, h2, h3⟩ := Option.bind_eq_some_iff.1 h
+  have r1 := mulhu_is hl h1 hx hy
+  have hl1 := r1.nin hl
+  have r2 := subNeg_is hl1 h2 r1.is (hx.mono r1.1) (hy.mono r1.1)
+  cases both
+  · simp only [Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at h3 ⊢
+    subst h3; rw [mulhsu_eq]; exact Res.seq r1 r2
+  · simp only [↓reduceIte] at h3 ⊢
+    have e := r1.1.trans r2.1
+    have r3 := subNeg_is (r2.nin hl1) h3 r2.is (hy.mono e) (hx.mono e)
+    rw [mulh_eq]; exact Res.seq r1 (Res.seq r2 r3)
+
+/-! ### Division -/
+
+theorem mulPair_is {b' : B} {lo hi : Nat} (h : b.mulPair x y = some (b', lo, hi)) (hx : Is s0 inp b x u)
+    (hy : Is s0 inp b y w) : b.Ext b' ∧ Is s0 inp b' (.reg lo ones) (u * w) ∧ Is s0 inp b' (.reg hi ones) (mulHigh u w) := by
+  obtain ⟨e, l1, l2, v1, v2⟩ := mulPair_res (s0 := s0) hl h hx.1 hy.1
+  rw [hx.2, hy.2] at v1 v2
+  exact ⟨e, ⟨⟨l1, mask_ones _⟩, v1⟩, ⟨⟨l2, mask_ones _⟩, v2⟩⟩
+
+omit hl in
+theorem divCond {c d z : Bool} (h : ((bit d ^^^ bit z) ^^^ (bit c <<< 1)) ^^^ 1 = 1) : c = false ∧ d = z := by
+  revert h; cases c <;> cases d <;> cases z <;> decide
+
+omit hl in
+theorem xor_one {v : Word} (h : v ^^^ 1 = 1) : v = 0 := by
+  have := congrArg (· ^^^ (1 : Word)) h
+  simpa [BitVec.xor_assoc] using this
+
+/-- **The division core**: whatever the quotient's register holds, the remainder is `a - q * y`, and
+when the two conditions are `1` they are the quotient (up to a zero divisor, `zeroV`) and the remainder. -/
+theorem divCore_is {q : Nat} {b' : B} {r z g t : Sym} {Q : Word} (h : b.divCore q x y = some (b', r, z, g, t))
+    (hq : Is s0 inp b (.reg q ones) Q) (hx : Is s0 inp b x u) (hy : Is s0 inp b y w) :
+    b.Ext b' ∧ Is s0 inp b' r (u - Q * w) ∧ Is s0 inp b' z (bit ((0 : Word).ult w)) ∧ g.Ok (b'.vals inp) ∧ t.Ok (b'.vals inp) ∧
+      (g.val s0 (b'.vals inp) = 1 → t.val s0 (b'.vals inp) = 1 → Q ||| zeroV w = divU u w ∧ u - Q * w = remU u w) := by
+  unfold B.divCore at h
+  obtain ⟨⟨b1, lo, hi⟩, h1, h⟩ := Option.bind_eq_some_iff.1 h
+  obtain ⟨r2, h2, h⟩ := Option.bind_eq_some_iff.1 h
+  obtain ⟨c, h3, h⟩ := Option.bind_eq_some_iff.1 h
+  obtain ⟨d, h4, h⟩ := Option.bind_eq_some_iff.1 h
+  obtain ⟨z', h5, h⟩ := Option.bind_eq_some_iff.1 h
+  obtain ⟨c2, h6, h⟩ := Option.bind_eq_some_iff.1 h
+  obtain ⟨e, h7, h⟩ := Option.bind_eq_some_iff.1 h
+  obtain ⟨f, h8, h⟩ := Option.bind_eq_some_iff.1 h
+  obtain ⟨g', h9, h⟩ := Option.bind_eq_some_iff.1 h
+  obtain ⟨t', h10, h⟩ := Option.map_eq_some_iff.1 h
+  simp only [Prod.mk.injEq] at h
+  obtain ⟨rfl, rfl, rfl, rfl, rfl⟩ := h
+  dsimp only at h2 h3 h4 h5 h6 h7 h8 h9 h10
+  obtain ⟨e1, vlo, vhi⟩ := mulPair_is hl h1 hq hy
+  have l1 := ext_nin e1 hl
+  have s2 := sub_is l1 h2 (hx.mono e1) vlo
+  have l2 := s2.nin l1
+  have s3 := ltu_is l2 h3 (hx.mono (e1.trans s2.1)) (vlo.mono s2.1)
+  have l3 := s3.nin l2
+  have e3 := e1.trans (s2.1.trans s3.1)
+  have s4 := ltu_is l3 h4 (s2.is.mono s3.1) (hy.mono e3)
+  have l4 := s4.nin l3
+  have e4 := e3.trans s4.1
+  have s5 := ltu_is l4 h5 (Is.konst 0) (hy.mono e4)
+  have l5 := s5.nin l4
+  have s6 := shl_is l5 h6 (s3.is.mono (s4.1.trans s5.1))
+  have l6 := s6.nin l5
+  have s7 := xor_is l6 h7 (s4.is.mono (s5.1.trans s6.1)) (s5.is.mono s6.1)
+  have l7 := s7.nin l6
+  have s8 := xor_is l7 h8 s7.is (s6.is.mono s7.1)
+  have l8 := s8.nin l7
+  have s9 := not1_is l8 h9 s8.is
+  have l9 := s9.nin l8
+  have e29 := s2.1.trans (s3.1.trans (s4.1.trans (s5.1.trans (s6.1.trans (s7.1.trans (s8.1.trans s9.1))))))
+  have s10 := not1_is l9 h10 (vhi.mono e29)
+  refine ⟨e1.trans (e29.trans s10.1), s2.is.mono ((s3.1.trans (s4.1.trans (s5.1.trans (s6.1.trans (s7.1.trans (s8.1.trans s9.1)))))).trans s10.1),
+    s5.is.mono ((s6.1.trans (s7.1.trans (s8.1.trans s9.1))).trans s10.1), (s9.is.mono s10.1).1, s10.is.1, fun hg ht => ?_⟩
+  rw [(s9.is.mono s10.1).2] at hg
+  rw [s10.is.2] at ht
+  obtain ⟨hc, hd⟩ := divCond hg
+  exact udiv_unique (xor_one ht) hc hd
+
+theorem negIf_is {s : Sym} {v : Word} (h : b.negIf s x = some p) (hs : Is s0 inp b s v) (hx : Is s0 inp b x u) :
+    Res (s0 := s0) inp b p (negIf v u) := by
+  obtain ⟨q, h1, h2⟩ := Option.bind_eq_some_iff.1 h
+  have r1 := xor_is hl h1 hx hs
+  exact Res.seq r1 (sub_is (r1.nin hl) h2 r1.is (hs.mono r1.1))
+
+theorem orZero_is {z : Sym} (h : b.orZero x z = some p) (hx : Is s0 inp b x u) (hz : Is s0 inp b z (bit ((0 : Word).ult w))) :
+    Res (s0 := s0) inp b p (u ||| zeroV w) := by
+  obtain ⟨n, h1, h⟩ := Option.bind_eq_some_iff.1 h
+  obtain ⟨t, h2, h⟩ := Option.bind_eq_some_iff.1 h
+  obtain ⟨m, h3, h4⟩ := Option.bind_eq_some_iff.1 h
+  have r1 := not1_is hl h1 hz
+  have l1 := r1.nin hl
+  have r2 := shl_is l1 h2 r1.is
+  have l2 := r2.nin l1
+  have r3 := sar_is l2 h3 r2.is
+  have r4 := or_is (r3.nin l2) h4 (hx.mono (r1.1.trans (r2.1.trans r3.1))) r3.is
+  have hm : ((bit ((0 : Word).ult w) ^^^ 1) <<< 63).sshiftRight 63 = zeroV w := by
+    rw [zero_ult]; unfold zeroV
+    by_cases hw : w = 0
+    · subst hw; decide
+    · rw [show (w != 0) = true by simpa using hw]; simp only [hw, ↓reduceIte]; decide
+  rw [hm] at r4
+  exact Res.seq r1 (Res.seq r2 (Res.seq r3 r4))
+
+/-- An operand of a division at 64 bits. -/
+def DivOp.arg (d : DivOp) (u : Word) : Word :=
+  if d.w then if d.sgn then sext32 (lo32 u) else (lo32 u).setWidth 64 else u
+
+omit hl in
+theorem and_lo (u : Word) : u &&& 0xffffffff = (lo32 u).setWidth 64 := by
+  apply BitVec.eq_of_toNat_eq
+  rw [BitVec.toNat_and, show (0xffffffff : Word).toNat = 2 ^ 32 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod,
+    BitVec.toNat_setWidth, lo32_toNat]
+  omega
+
+theorem divArg_is {d : DivOp} (h : b.divArg d x = some p) (hx : Is s0 inp b x u) : Res (s0 := s0) inp b p (d.arg u) := by
+  unfold B.divArg at h; unfold DivOp.arg
+  split at h <;> rename_i hw <;> simp only [hw, ↓reduceIte, Bool.false_eq_true]
+  · split at h <;> rename_i hs <;> simp only [hs, ↓reduceIte, Bool.false_eq_true]
+    · exact sextw_is hl h hx
+    · rw [← and_lo]; exact and_is hl h hx (Is.konst _)
+  · simp only [Option.some.injEq] at h; subst h; exact ⟨B.Ext.refl _, hx⟩
+
+theorem signAbs_is {sgn : Bool} {b' : B} {s a : Sym} (h : b.signAbs sgn x = some (b', s, a)) (hx : Is s0 inp b x u) :
+    b.Ext b' ∧ Is s0 inp b' s (if sgn then signV u else 0) ∧ Is s0 inp b' a (if sgn then absV u else u) := by
+  unfold B.signAbs at h
+  cases sgn
+  · simp only [Bool.false_eq_true, ↓reduceIte, Option.some.injEq, Prod.mk.injEq] at h ⊢
+    obtain ⟨rfl, rfl, rfl⟩ := h
+    exact ⟨B.Ext.refl _, Is.konst 0, hx⟩
+  · simp only [↓reduceIte] at h ⊢
+    obtain ⟨m, h1, h⟩ := Option.bind_eq_some_iff.1 h
+    obtain ⟨n, h2, h⟩ := Option.map_eq_some_iff.1 h
+    simp only [Prod.mk.injEq] at h
+    obtain ⟨rfl, rfl, rfl⟩ := h
+    have r1 := sar_is hl h1 hx
+    have r2 := negIf_is (r1.nin hl) h2 r1.is (hx.mono r1.1)
+    exact ⟨r1.1.trans r2.1, r1.is.mono r2.1, r2.is⟩
+
+/-- The value of a division. -/
+def DivOp.val (d : DivOp) (a c : Word) : Word :=
+  let v := if d.rem then if d.sgn then remS (d.arg a) (d.arg c) else remU (d.arg a) (d.arg c)
+    else if d.sgn then divS (d.arg a) (d.arg c) else divU (d.arg a) (d.arg c)
+  if d.w then sext32 (lo32 v) else v
+
+omit hl in
+/-- **A division operator is its `DivOp`.** -/
+theorem divOp_eval {f : Op2} {d : DivOp} (h : f.divOp = some d) (a c : Word) : d.val a c = f.eval a c := by
+  cases f with
+  | m op => cases op <;> simp only [Op2.divOp, Option.some.injEq, reduceCtorEq] at h <;> subst h <;> rfl
+  | mw op =>
+    cases op <;> simp only [Op2.divOp, Option.some.injEq, reduceCtorEq] at h <;> subst h <;>
+      simp only [DivOp.val, DivOp.arg, ↓reduceIte, Bool.false_eq_true, Op2.eval, MWOp.eval, divw_eq, divuw_eq, remw_eq, remuw_eq]
+  | _ => simp [Op2.divOp] at h
+
+/-- **A division's law**: when the two conditions `B.divide` names are `1`, the result is the
+operator's value, whatever the free input word `q` holds. -/
+theorem divide_is {q : Nat} {d : DivOp} {b' : B} {v g t : Sym} (h : b.divide q d x y = some (b', v, g, t))
+    (hq : q < (b.vals inp).length) (hx : Is s0 inp b x u) (hy : Is s0 inp b y w) :
+    b.Ext b' ∧ v.Ok (b'.vals inp) ∧ g.Ok (b'.vals inp) ∧ t.Ok (b'.vals inp) ∧
+      (g.val s0 (b'.vals inp) = 1 → t.val s0 (b'.vals inp) = 1 → v.val s0 (b'.vals inp) = d.val u w) := by
+  unfold B.divide at h
+  obtain ⟨p1, h1, h⟩ := Option.bind_eq_some_iff.1 h
+  obtain ⟨p2, h2, h⟩ := Option.bind_eq_some_iff.1 h
+  obtain ⟨⟨b3, sa, a⟩, h3, h⟩ := Option.bind_eq_some_iff.1 h
+  obtain ⟨⟨b4, sc, c⟩, h4, h⟩ := Option.bind_eq_some_iff.1 h
+  obtain ⟨⟨b5, r, z, g', t'⟩, h5, h⟩ := Option.bind_eq_some_iff.1 h
+  obtain ⟨o, h6, h⟩ := Option.bind_eq_some_iff.1 h
+  obtain ⟨f, h7, h⟩ := Option.map_eq_some_iff.1 h
+  simp only [Prod.mk.injEq] at h
+  obtain ⟨rfl, rfl, rfl, rfl⟩ := h
+  dsimp only at h3 h4 h5 h6 h7
+  have r1 := divArg_is hl h1 hx
+  have l1 := r1.nin hl
+  have r2 := divArg_is l1 h2 (hy.mono r1.1)
+  have l2 := r2.nin l1
+  obtain ⟨e3, vsa, va⟩ := signAbs_is l2 h3 (r1.is.mono r2.1)
+  have l3 := ext_nin e3 l2
+  obtain ⟨e4, vsc, vc⟩ := signAbs_is l3 h4 (r2.is.mono e3)
+  have l4 := ext_nin e4 l3
+  have e04 := r1.1.trans (r2.1.trans (e3.trans e4))
+  have vq : Is s0 inp b4 (.reg q ones) ((b.vals inp).getD q 0) := (Is.reg hq).mono e04
+  generalize (b.vals inp).getD q 0 = Q at vq
+  -- recording the quotient changes no register
+  have hquo : ∀ u : Quo, ∀ y v, Is s0 inp b4 y v → Is s0 inp (b4.addQuo u) y v := fun _ _ _ h => h
+  obtain ⟨e5, vr, vz, og, ot, hdiv⟩ := divCore_is (s0 := s0) (b := b4.addQuo ⟨q, b4.ops.size, a, c⟩) l4 h5
+    (hquo _ _ _ vq) (hquo _ _ _ (va.mono e4)) (hquo _ _ _ vc)
+  replace e5 : b4.Ext b5 := e5
+  have l5 := ext_nin e5 l4
+  -- the result at 64 bits, given the core's
+  have r6 : ∃ V, Res (s0 := s0) inp b5 o V ∧ (Q ||| zeroV (if d.sgn then absV (d.arg w) else d.arg w) =
+        divU (if d.sgn then absV (d.arg u) else d.arg u) (if d.sgn then absV (d.arg w) else d.arg w) ∧
+      (if d.sgn then absV (d.arg u) else d.arg u) - Q * (if d.sgn then absV (d.arg w) else d.arg w) =
+        remU (if d.sgn then absV (d.arg u) else d.arg u) (if d.sgn then absV (d.arg w) else d.arg w) →
+      V = if d.rem then if d.sgn then remS (d.arg u) (d.arg w) else remU (d.arg u) (d.arg w)
+        else if d.sgn then divS (d.arg u) (d.arg w) else divU (d.arg u) (d.arg w)) := by
+    obtain ⟨rem, sgn, wd⟩ := d
+    cases rem <;> cases sgn <;> simp only [Bool.false_eq_true, ↓reduceIte] at h6 vr vz vsa vsc ⊢
+    · -- divu
+      obtain ⟨o1, h61, h62⟩ := Option.bind_eq_some_iff.1 h6
+      simp only [Option.some.injEq] at h61; subst h61
+      exact ⟨_, orZero_is l5 h62 (vq.mono e5) vz, fun hv => hv.1⟩
+    · -- div
+      obtain ⟨o1, h61, h62⟩ := Option.bind_eq_some_iff.1 h6
+      obtain ⟨o0, h60, h61⟩ := Option.bind_eq_some_iff.1 h61
+      have k0 := xor_is l5 h60 (vsa.mono (e4.trans e5)) (vsc.mono e5)
+      have k1 := negIf_is (k0.nin l5) h61 k0.is (vq.mono (e5.trans k0.1))
+      have k2 := orZero_is (k1.nin (k0.nin l5)) h62 k1.is (vz.mono (k0.1.trans k1.1))
+      refine ⟨_, Res.seq k0 (Res.seq k1 k2), fun hv => ?_⟩
+      rw [divS_eq, ← hv.1]
+      unfold zeroV; simp only [absV_zero]
+      split
+      · rw [orOnes, orOnes]
+      · simp only [or0]
+    · simp only [Option.some.injEq] at h6; subst h6
+      exact ⟨_, ⟨B.Ext.refl _, vr⟩, fun hv => hv.2⟩
+    · have k1 := negIf_is l5 h6 (vsa.mono (e4.trans e5)) vr
+      exact ⟨_, k1, fun hv => by rw [remS_eq, ← hv.2]⟩
+  obtain ⟨V, k6, hV⟩ := r6
+  have k7 : Res (s0 := s0) inp o.1 f (if d.w then sext32 (lo32 V) else V) := by
+    cases hw : d.w <;> simp only [hw, ↓reduceIte, Bool.false_eq_true] at h7 ⊢
+    · simp only [Option.some.injEq] at h7; subst h7; exact ⟨B.Ext.refl _, k6.is⟩
+    · exact sextw_is (k6.nin l5) h7 k6.is
+  have e57 := k6.1.trans k7.1
+  have kg := Sym.ok_ext (s0 := s0) e57 og
+  have kt := Sym.ok_ext (s0 := s0) e57 ot
+  refine ⟨e04.trans (e5.trans e57), k7.is.1, kg.1, kt.1, fun hg ht => ?_⟩
+  rw [kg.2] at hg; rw [kt.2] at ht
+  rw [k7.is.2, hV (hdiv hg ht)]; rfl
+
+end arith
+
 section laws
 variable {s0 : State} {inp : List Word} {b : B}
 
@@ -192,8 +614,9 @@ theorem Op1.sym_res {f : Op1} {x : Sym} {p : B × Sym} (hl : inp.length = b.nin)
     (hx : x.Ok (b.vals inp)) : Res (s0 := s0) inp b p (f.eval (x.val s0 (b.vals inp))) := by
   cases f with
   | i op imm =>
-    cases op <;> simp only [Op1.sym, reduceCtorEq] at h
+    cases op <;> simp only [Op1.sym] at h
     · exact add_res hl h hx trivial
+    · have r := slt_res (s0 := s0) hl h hx trivial; simp only [Sym.val] at r; exact r
     · exact ltu_res hl h hx trivial
     · exact xor_res hl h hx trivial
     · exact or_res hl h hx trivial
@@ -236,15 +659,23 @@ theorem Op2.sym_res {f : Op2} {x y : Sym} {p : B × Sym} (hl : inp.length = b.ni
     Res (s0 := s0) inp b p (f.eval (x.val s0 (b.vals inp)) (y.val s0 (b.vals inp))) := by
   cases f with
   | r op =>
-    cases op <;> simp only [Op2.sym, reduceCtorEq] at h
+    have h6 : ∀ k ∈ [0, 1, 2, 3, 4, 5], k < 64 := by decide
+    cases op <;> simp only [Op2.sym] at h
     · exact add_res hl h hx hy
     · exact sub_res hl h hx hy
+    · have := shR_is (s0 := s0) hl h6 h ⟨hx, rfl⟩ ⟨hy, rfl⟩; rw [amtOf6] at this; exact this
+    · exact slt_res hl h hx hy
     · exact ltu_res hl h hx hy
     · exact xor_res hl h hx hy
+    · have := shR_is (s0 := s0) hl h6 h ⟨hx, rfl⟩ ⟨hy, rfl⟩; rw [amtOf6] at this; exact this
+    · have := shR_is (s0 := s0) hl h6 h ⟨hx, rfl⟩ ⟨hy, rfl⟩; rw [amtOf6] at this; exact this
     · exact or_res hl h hx hy
     · exact and_res hl h hx hy
   | rw op =>
-    cases op <;> simp only [Op2.sym, reduceCtorEq] at h
+    cases op <;> simp only [Op2.sym] at h
+    case sllw => exact shRW_is hl h ⟨hx, rfl⟩ ⟨hy, rfl⟩
+    case srlw => exact shRW_is hl h ⟨hx, rfl⟩ ⟨hy, rfl⟩
+    case sraw => exact shRW_is hl h ⟨hx, rfl⟩ ⟨hy, rfl⟩
     all_goals obtain ⟨p1, h1, h2⟩ := Option.bind_eq_some_iff.1 h
     · have r1 := add_res (s0 := s0) hl h1 hx hy
       have r2 := shlSar_res (s0 := s0) (r1.nin hl) h2 r1.2.1
@@ -257,6 +688,8 @@ theorem Op2.sym_res {f : Op2} {x y : Sym} {p : B × Sym} (hl : inp.length = b.ni
   | m op =>
     cases op <;> simp only [Op2.sym, reduceCtorEq] at h
     · exact mul_res hl h hx hy
+    · exact mulhs_is hl h ⟨hx, rfl⟩ ⟨hy, rfl⟩
+    · exact mulhs_is hl h ⟨hx, rfl⟩ ⟨hy, rfl⟩
     · exact mulhu_res hl h hx hy
   | mw op =>
     cases op <;> simp only [Op2.sym, reduceCtorEq] at h
@@ -1846,6 +2279,59 @@ theorem liftEcall_ok (hinp : Entry cfg s0 P0 inp) {len : Word} {σ σ' : St} {di
       · simp at hl
   · simp at hl
 
+/-- **A division instruction**: the invariant is kept, and at a machine state the old lifter state
+describes, with the new state's condition registers `1`, the new state describes the meaning's run.
+The quotient's word is free: nothing is asked of it. -/
+theorem divWrite_ok {σ σ' : St} {m : Sem} (h : OkInv cfg inp σ) (hd : σ.divWrite cfg m = some σ') :
+    OkInv cfg inp σ' ∧ St.Le cfg σ σ' ∧ σ'.pcs = σ.pcs ∧
+      ∀ s, Agrees s0 P0 inp σ s → (∀ q ∈ σ'.conds.toList, (σ'.b.vals inp).getD q 0 = 1) →
+        Agrees s0 P0 inp σ' (m.run s) := by
+  unfold St.divWrite at hd
+  split at hd
+  · rename_i rd f r1 r2 len
+    obtain ⟨d, hop, hd⟩ := Option.bind_eq_some_iff.1 hd
+    split at hd
+    · cases hd
+    rename_i x y _
+    split at hd
+    · rename_i hn
+      obtain ⟨⟨b', v, g, t⟩, hdiv, hd⟩ := Option.bind_eq_some_iff.1 hd
+      dsimp only at hd
+      cases g with
+      | reg c1 n1 =>
+        cases t with
+        | reg c2 n2 =>
+          simp only [Option.some.injEq] at hd; subst hd
+          have hq : cfg.srcs.length + (cfg.nport - 1 - σ.b.quos.size) < (σ.b.vals inp).length := by
+            rw [B.vals_length h.nin, h.nport]; omega
+          obtain ⟨e, ov, og, ot, hv⟩ := divide_is (s0 := s0) h.nin hdiv hq ⟨h.regs r1, rfl⟩ ⟨h.regs r2, rfl⟩
+          have rs : Res (s0 := s0) inp σ.b (b', v) (v.val s0 (b'.vals inp)) := ⟨e, ov, rfl⟩
+          obtain ⟨w1, w2⟩ := wrTo_ok (rd := rd) (pc' := σ.pc + len) h rs
+          refine ⟨⟨w1.nin, w1.regs, w1.log, w1.out, fun q hq => ?_, w1.pend, w1.nport, w1.acc, w1.unflushed, w1.carry⟩,
+            ?_, by show (σ.wrTo rd b' v (σ.pc + len)).pcs = _; rw [wrTo_pcs], fun s ha hc => ?_⟩
+          · show q < ((σ.wrTo rd b' v (σ.pc + len)).b.vals inp).length
+            rw [wrTo_b]
+            simp only [Array.toList_push, List.mem_append, List.mem_singleton] at hq
+            rcases hq with (hq | rfl) | rfl
+            · have := w1.conds q (by rw [wrTo_conds]; exact hq); rw [wrTo_b] at this; exact this
+            · exact og.1
+            · exact ot.1
+          · obtain ⟨a1, -, a3, a4, a5, a6, a7, a8⟩ := w2
+            exact ⟨a1, ⟨[c1, c2], by simp⟩, a3, a4, a5, a6, a7, a8⟩
+          · have hb : (σ.wr len rd b' v).b = b' := wrTo_b ..
+            have hc' : ∀ q ∈ ((σ.conds.push c1).push c2).toList, (b'.vals inp).getD q 0 = 1 := by
+              intro q hq; have := hc q hq; rw [← hb]; exact this
+            have hval := hv (hc' c1 (by simp)) (hc' c2 (by simp))
+            rw [← ha.regs r1, ← ha.regs r2, divOp_eval hop] at hval
+            have he : Effect s (Sem.run ⟨some (rd, .bin f (.reg r1) (.reg r2)), none, .fall, len⟩ s) rd (v.val s0 (b'.vals inp)) (σ.pc + len) := by
+              rw [hval, ← ha.pc]; exact effect_setReg_nextPc s rd _ _
+            have ag := wrTo_agrees ha h rs he
+            exact ⟨ag.running, ag.pc, ag.regs, ag.mem, ag.input, ag.output⟩
+        | _ => cases hd
+      | _ => cases hd
+    · cases hd
+  · cases hd
+
 /-- **A meaning that falls through, jumps or branches, in the lifter.** For every meaning whose
 continuation is not the environment call, from a state with the invariant: if `St.liftSem` gives
 a state, it keeps the invariant and continues the old one, and at every machine state the old
@@ -1872,6 +2358,15 @@ theorem liftSem_ok (hinp : Entry cfg s0 P0 inp) {σ σ' : St} {m : Sem} {dirs di
         (SEff.Ok.ext (s0 := s0) g oe).2 hs⟩⟩
   rcases hn : m.next with _ | t | ⟨op, a, b, t⟩ | _ | _ <;> simp only [hn] at hl ⊢
   · -- fall through
+    split at hl
+    · -- a division
+      rename_i σ1 hdw
+      simp only [Option.some.injEq, Prod.mk.injEq] at hl
+      obtain ⟨rfl, rfl⟩ := hl
+      obtain ⟨k1, k2, k3, k4⟩ := divWrite_ok h hdw
+      refine ⟨k1, k2, k3, fun s ha hc _ _ => ?_⟩
+      have := k4 s ha hc
+      unfold Sem.run at this; rw [hn] at this; exact this
     obtain ⟨⟨σ1, w, e⟩, he, h2⟩ := Option.bind_eq_some_iff.1 hl
     obtain ⟨⟨σ2, r⟩, hsa, hp⟩ := Option.map_eq_some_iff.1 h2
     simp only [Prod.mk.injEq] at hp

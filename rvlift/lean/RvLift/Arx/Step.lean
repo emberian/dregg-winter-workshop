@@ -25,7 +25,7 @@ code, where pointers are not constants, this is the main path.
 
 Everything about the instruction is read off its meaning (`RvLift.Isa.sem`): `covers i` is
 `(sem i).liftable` (every operator of its terms one the lifter takes, `Op1.total` / `Op2.total`; a
-branch on registers by `beq`, `bne`, `bltu` or `bgeu`), and `operandsOk` asks that its jump and
+branch on registers), and `operandsOk` asks that its jump and
 branch targets be aligned constants of the abstract state (`Term.cval`), a load's address be a
 constant whose bytes are known or linked or the load be a port access, and a store's address be
 a constant whose bytes are not the instruction's or the store be a port access (`portOk`: the
@@ -40,9 +40,8 @@ constant folding in `Term.sym`) and the port's readiness (`portLoad_some`, `port
 are non-writable once the plan made a port access, the output written so far fits the public
 output, and `operandsOk`, then `next` gives the next abstract state and the instance.
 
-`covers` leaves out what the lifter has no ops for: `mulh`, `mulhsu`, quotients and remainders,
-shifts by a register (`sll`, `srl`, `sra`, `sllw`, `srlw`, `sraw`), signed comparisons (`slt`,
-`slti`, `blt`, `bge`), and `ecall` and `ebreak` (the exit call ends the plan; `write` needs its
+`covers` leaves out quotients and remainders (each needs a free input word, which this tier's
+template does not have), and `ecall` and `ebreak` (the exit call ends the plan; `write` needs its
 arguments as constants and its bytes checked against the public output). `operandsOk` leaves out a
 jump through a register that holds an output word (the abstract pc is a constant), an access that
 straddles two cells, and a port access while a store record of the abstract state cannot be
@@ -51,7 +50,7 @@ known nor one linked eight-byte word: a store narrower than eight bytes of an ou
 
 `mixedTier` is `Tier.sumLib segTier stepTier`: a plan may use a one-instruction region wherever the
 lifter refuses a segment. `mixed_received` is `tier_received` at it, with the node's memory argument
-(`MemRel`) and the key `rvKey`.
+(`MemAccepted`) and the key `rvKey`.
 -/
 
 namespace RvLift.Arx
@@ -214,20 +213,70 @@ theorem POk.bind {o : Option (B × Sym)} {f : B × Sym → Option (B × Sym)} (h
   obtain ⟨p, rfl, hp⟩ := h
   exact hf p hp
 
-theorem B.cond_ok (b : B) {x y : Sym} (hx : x.plain = true) (hy : y.plain = true) {op : BOp}
-    (hop : op = .beq ∨ op = .bne ∨ op = .bltu ∨ op = .bgeu) : POk (b.cond op x y) := by
+theorem B.slt_ok (b : B) {x y : Sym} (hx : x.plain = true) (hy : y.plain = true) : POk (b.slt x y) :=
+  POk.bind (B.xor_ok b hx rfl) fun p hp => POk.bind (B.xor_ok p.1 hy rfl) fun q hq => B.ltu_ok q.1 hp hq
+
+theorem B.shC_ok (b : B) {x : Sym} (hx : x.plain = true) (op : SOp) (k : Nat) : POk (b.shC op k x) := by
+  cases op
+  · exact B.shl_ok b hx k
+  · exact B.shr_ok b hx k
+  · exact B.sar_ok b hx k
+
+theorem B.sel_ok (b : B) {x y : Sym} (hx : x.plain = true) (hy : y.plain = true) (s : Nat) : POk (b.sel s y x) :=
+  POk.bind (B.xor_ok b hx hy) fun p hp => POk.bind (B.and_ok p.1 hp rfl) fun q hq => B.xor_ok q.1 hx hq
+
+theorem B.barrel_ok (op : SOp) (j : Nat) (m : Word) : ∀ (ks : List Nat) (b : B) {x : Sym}, x.plain = true →
+    POk (b.barrel op j m ks x)
+  | [], b, x, hx => ⟨_, rfl, hx⟩
+  | k :: ks, b, x, hx => by
+    simp only [B.barrel]
+    split
+    · exact POk.bind (B.shC_ok _ hx op _) fun p hp => POk.bind (B.sel_ok p.1 hx hp _) fun q hq =>
+        B.barrel_ok op j m ks q.1 hq
+    · exact B.barrel_ok op j m ks b hx
+
+theorem B.shR_ok (b : B) {x y : Sym} (hx : x.plain = true) (hy : y.plain = true) (op : SOp) (ks : List Nat) :
+    POk (b.shR op ks x y) := by
+  rcases Sym.plain_cases hy with ⟨c, rfl⟩ | ⟨j, m, rfl⟩
+  · exact B.shC_ok b hx op _
+  · exact B.barrel_ok op j m ks b hx
+
+theorem B.shRW_ok (b : B) {x y : Sym} (hx : x.plain = true) (hy : y.plain = true) (op : SOp) :
+    POk (b.shRW op x y) := by
+  have hr : ∀ op, POk ((b.shl 32 x).bind fun p => (p.1.shR op [0, 1, 2, 3, 4] p.2 y).bind fun q => q.1.sar 32 q.2) :=
+    fun op => POk.bind (B.shl_ok b hx 32) fun p hp => POk.bind (B.shR_ok p.1 hp hy op _) fun q hq => B.sar_ok q.1 hq 32
+  cases op
+  · exact POk.bind (B.shR_ok b hx hy _ _) fun p hp => B.shlSar_ok p.1 hp 0 0
+  · exact hr .srli
+  · exact hr .srai
+
+theorem B.subNeg_ok (b : B) {t x y : Sym} (ht : t.plain = true) (hx : x.plain = true) (hy : y.plain = true) :
+    POk (b.subNeg t x y) :=
+  POk.bind (B.sar_ok b hx 63) fun s hs => POk.bind (B.and_ok s.1 hs hy) fun m hm => B.sub_ok m.1 ht hm
+
+theorem B.mulhs_ok (b : B) {x y : Sym} (hx : x.plain = true) (hy : y.plain = true) (both : Bool) :
+    POk (b.mulhs both x y) :=
+  POk.bind (B.mulhu_ok b hx hy) fun h hh => POk.bind (B.subNeg_ok h.1 hh hx hy) fun p hp => by
+    cases both
+    · exact ⟨p, rfl, hp⟩
+    · exact B.subNeg_ok p.1 hp hy hx
+
+theorem B.cond_ok (b : B) {x y : Sym} (hx : x.plain = true) (hy : y.plain = true) {op : BOp} :
+    POk (b.cond op x y) := by
   have hne : ∀ b : B, POk (b.ne x y) := fun b =>
     POk.bind (B.xor_ok b hx hy) fun p hp => B.ltu_ok p.1 rfl hp
-  rcases hop with rfl | rfl | rfl | rfl
+  cases op
   · exact POk.bind (hne b) fun p hp => B.xor_ok p.1 hp rfl
   · exact hne b
+  · exact B.slt_ok b hx hy
+  · exact POk.bind (B.slt_ok b hx hy) fun p hp => B.xor_ok p.1 hp rfl
   · exact B.ltu_ok b hx hy
   · exact POk.bind (B.ltu_ok b hx hy) fun p hp => B.xor_ok p.1 hp rfl
 
 theorem B.dirCond_ok (b : B) {x y : Sym} (hx : x.plain = true) (hy : y.plain = true) {op : BOp}
-    (hop : op = .beq ∨ op = .bne ∨ op = .bltu ∨ op = .bgeu) (d : Bool) : POk (b.dirCond op x y d) := by
+    (d : Bool) : POk (b.dirCond op x y d) := by
   unfold B.dirCond
-  refine POk.bind (B.cond_ok b hx hy hop) fun p hp => ?_
+  refine POk.bind (B.cond_ok b hx hy) fun p hp => ?_
   cases d
   · exact B.xor_ok p.1 hp rfl
   · exact ⟨p, rfl, hp⟩
@@ -449,13 +498,11 @@ theorem St.lazy_frame {cfg : Cfg} {σ σ' : St} {len : Word} {i : Instr} {dirs d
 
 /-- The operators the lifter takes on every pair of constants and registers. -/
 def _root_.RvLift.Isa.Op1.total : Op1 → Bool
-  | .i op _ => op != .slti
   | _ => true
 
 def _root_.RvLift.Isa.Op2.total : Op2 → Bool
-  | .r op => op == .add || op == .sub || op == .xor || op == .or || op == .and || op == .sltu
-  | .rw op => op == .addw || op == .subw
-  | .m op => op == .mul || op == .mulhu
+  | .r _ | .rw _ => true
+  | .m op => op == .mul || op == .mulhu || op == .mulh || op == .mulhsu
   | .mw op => op == .mulw
 
 /-- A term of taken operators, without loads. -/
@@ -467,7 +514,7 @@ def _root_.RvLift.Isa.Term.total : Term → Bool
 
 /-- **A meaning the one-instruction tier lifts**: its written value a term of taken operators or a
 load at one, its store's address and value such terms, and it falls through, jumps to such a
-term, or branches on `beq`, `bne`, `bltu` or `bgeu` of two registers to such a term. -/
+term, or branches on two registers to such a term. -/
 def _root_.RvLift.Isa.Sem.liftable (m : Sem) : Bool :=
   (match m.write with
     | some (_, .load _ a) => a.total
@@ -479,8 +526,7 @@ def _root_.RvLift.Isa.Sem.liftable (m : Sem) : Bool :=
   (match m.next with
     | .fall => true
     | .jump t => t.total
-    | .branch op (.reg _) (.reg _) t =>
-      (op == .beq || op == .bne || op == .bltu || op == .bgeu) && t.total
+    | .branch _ (.reg _) (.reg _) t => t.total
     | _ => false)
 
 /-- The instructions the one-instruction tier lifts: those whose meaning it takes. -/
@@ -849,16 +895,34 @@ theorem B.ne_reg (b : B) {x y : Sym} (hx : x.plain = true) (hy : y.plain = true)
   rw [h1]
   exact B.ltu_reg b1 (x := .const 0) rfl rfl (.inr ⟨j, m, rfl⟩)
 
+theorem B.slt_reg (b : B) {x y : Sym} (hx : x.plain = true) (hy : y.plain = true)
+    (h : (∃ j m, x = .reg j m) ∨ ∃ j m, y = .reg j m) : RegRes (b.slt x y) := by
+  unfold B.slt
+  rcases h with h | h
+  · obtain ⟨b1, j, m, h1⟩ := B.xor_reg b hx (y := .const (BitVec.intMin 64)) rfl (.inl h)
+    obtain ⟨⟨b2, z⟩, h2, hz⟩ := B.xor_ok b1 hy (y := .const (BitVec.intMin 64)) rfl
+    rw [h1, Option.bind_some, h2, Option.bind_some]
+    exact B.ltu_reg b2 rfl hz (.inl ⟨j, m, rfl⟩)
+  · obtain ⟨⟨b1, z⟩, h1, hz⟩ := B.xor_ok b hx (y := .const (BitVec.intMin 64)) rfl
+    obtain ⟨b2, j, m, h2⟩ := B.xor_reg b1 hy (y := .const (BitVec.intMin 64)) rfl (.inl h)
+    rw [h1, Option.bind_some, h2, Option.bind_some]
+    exact B.ltu_reg b2 hz rfl (.inr ⟨j, m, rfl⟩)
+
 theorem B.dirCond_reg (b : B) {x y : Sym} (hx : x.plain = true) (hy : y.plain = true)
     (h : (∃ j m, x = .reg j m) ∨ ∃ j m, y = .reg j m) {op : BOp}
-    (hop : op = .beq ∨ op = .bne ∨ op = .bltu ∨ op = .bgeu) (d : Bool) : RegRes (b.dirCond op x y d) := by
+    (d : Bool) : RegRes (b.dirCond op x y d) := by
   have hc : RegRes (b.cond op x y) := by
-    rcases hop with rfl | rfl | rfl | rfl
+    cases op
     · obtain ⟨b1, j, m, h1⟩ := B.ne_reg b hx hy h
       simp only [B.cond]
       rw [h1]
       exact RegRes.not1 ⟨b1, j, m, rfl⟩
     · exact B.ne_reg b hx hy h
+    · exact B.slt_reg b hx hy h
+    · obtain ⟨b1, j, m, h1⟩ := B.slt_reg b hx hy h
+      simp only [B.cond]
+      rw [h1]
+      exact RegRes.not1 ⟨b1, j, m, rfl⟩
     · exact B.ltu_reg b hx hy h
     · obtain ⟨b1, j, m, h1⟩ := B.ltu_reg b hx hy h
       simp only [B.cond]
@@ -879,8 +943,9 @@ theorem Op1.sym_plain {f : Op1} (hf : f.total = true) (b : B) {x : Sym} (hx : x.
     POk (f.sym b x) := by
   cases f with
   | i op imm =>
-    cases op <;> simp only [Op1.total, bne_self_eq_false, Bool.false_eq_true] at hf <;> simp only [Op1.sym]
+    cases op <;> simp only [Op1.sym]
     · exact B.add_ok b hx rfl
+    · exact B.slt_ok b hx rfl
     · exact B.ltu_ok b hx rfl
     · exact B.xor_ok b hx rfl
     · exact B.or_ok b hx rfl
@@ -905,20 +970,29 @@ theorem Op2.sym_plain {f : Op2} (hf : f.total = true) (b : B) {x y : Sym} (hx : 
     (hy : y.plain = true) : POk (f.sym b x y) := by
   cases f with
   | r op =>
-    cases op <;> simp [Op2.total] at hf <;> simp only [Op2.sym]
+    cases op <;> simp only [Op2.sym]
     · exact B.add_ok b hx hy
     · exact B.sub_ok b hx hy
+    · exact B.shR_ok b hx hy _ _
+    · exact B.slt_ok b hx hy
     · exact B.ltu_ok b hx hy
     · exact B.xor_ok b hx hy
+    · exact B.shR_ok b hx hy _ _
+    · exact B.shR_ok b hx hy _ _
     · exact B.or_ok b hx hy
     · exact B.and_ok b hx hy
   | rw op =>
-    cases op <;> simp [Op2.total] at hf <;> simp only [Op2.sym]
+    cases op <;> simp only [Op2.sym]
     · exact POk.bind (B.add_ok b hx hy) fun p hp => B.shlSar_ok _ hp 0 0
     · exact POk.bind (B.sub_ok b hx hy) fun p hp => B.shlSar_ok _ hp 0 0
+    · exact B.shRW_ok b hx hy _
+    · exact B.shRW_ok b hx hy _
+    · exact B.shRW_ok b hx hy _
   | m op =>
     cases op <;> simp [Op2.total] at hf <;> simp only [Op2.sym]
     · exact B.mul_ok b hx hy
+    · exact B.mulhs_ok b hx hy _
+    · exact B.mulhs_ok b hx hy _
     · exact B.mulhu_ok b hx hy
   | mw op =>
     cases op <;> simp [Op2.total] at hf
@@ -980,19 +1054,17 @@ theorem Term.sym_cval (cfg : Cfg) (κ : Reg → Option Word) : ∀ (t : Term) (�
   | .load .., _, _, hv, _ => by simp [Term.cval] at hv
 
 /-- A taken branch condition on two constants is the semantics' condition, writing no op. -/
-theorem B.cond_const (b : B) {op : BOp} (hop : op = .beq ∨ op = .bne ∨ op = .bltu ∨ op = .bgeu)
-    (x y : Word) : b.cond op (.const x) (.const y) = some (b, .const (bit (op.cond x y))) := by
+theorem B.cond_const (b : B) {op : BOp} (x y : Word) : b.cond op (.const x) (.const y) = some (b, .const (bit (op.cond x y))) := by
   have h0 : ∀ z : Word, bit ((0 : Word).ult z) = bit (z != 0) := fun z => by rw [zero_ult]
   have h1 : ∀ c : Bool, bit c ^^^ (1 : Word) = bit (!c) := bit_xor_one
-  rcases hop with rfl | rfl | rfl | rfl <;>
-    simp only [B.cond, B.ne, B.not1, B.xor, B.ltu, BOp.cond, bind, Option.bind, h0, xor_ne_zero, h1]
+  cases op <;>
+    simp only [B.cond, B.ne, B.slt, ← slt_eq_flip, B.not1, B.xor, B.ltu, BOp.cond, bind, Option.bind, h0, xor_ne_zero, h1]
   · simp [bne]
 
 /-- A branch on two constants along its condition's way has the condition register `1`. -/
-theorem B.dirCond_const (b : B) {op : BOp} (hop : op = .beq ∨ op = .bne ∨ op = .bltu ∨ op = .bgeu)
-    (x y : Word) : b.dirCond op (.const x) (.const y) (op.cond x y) = some (b, .const 1) := by
+theorem B.dirCond_const (b : B) {op : BOp} (x y : Word) : b.dirCond op (.const x) (.const y) (op.cond x y) = some (b, .const 1) := by
   unfold B.dirCond
-  rw [B.cond_const b hop]
+  rw [B.cond_const b]
   cases op.cond x y <;> simp [B.not1, B.xor, bit]
 
 /-! ## Port accesses and the flush, from a region's start -/
@@ -1419,6 +1491,21 @@ theorem storeSym_step (h : StepOk cfg pc σ m κ dirs) {σ1 : St} (hm : Mid cfg 
         .inr (.inr ⟨hnx, σ3, by simp [St.storeAct, h3], ((Mid.refl _ _).withB b').trans m3⟩)⟩
       simp only [addrSym_base, hrj, Option.bind_some, hy, Option.map_some]
 
+/-- A meaning this tier takes writes no division. -/
+theorem divWrite_none {cfg : Cfg} {σ : St} {m : Sem} (h : m.liftable = true) : σ.divWrite cfg m = none := by
+  unfold St.divWrite
+  split
+  · rename_i rd f r1 r2 len
+    have hf : f.total = true := by simpa [Sem.liftable, Term.total] using h
+    have : f.divOp = none := by
+      cases f with
+      | r op => rfl
+      | rw op => rfl
+      | m op => cases op <;> first | rfl | simp [Op2.total] at hf
+      | mw op => cases op <;> first | rfl | simp [Op2.total] at hf
+    rw [this]; rfl
+  · rfl
+
 /-- **A taken meaning lifts at the start of its region**: from the start state, with the meaning's
 operands constants or registers, its address terms constants of the abstract state, its targets
 aligned, its load's bytes read-only or an input word or its load through a ready port, its store
@@ -1481,7 +1568,7 @@ theorem liftSem_step (h : StepOk cfg pc σ m κ dirs) {F : Prop} (hF : σ.flushe
   unfold St.liftSem
   rcases hnx : m.next with _ | t | ⟨op, a, b, t⟩ | _ | _ <;> simp only [hnx] at hn ⊢
   · -- fall through
-    rw [h.nodirs fun _ _ _ _ h' => by simp [hnx] at h', he]
+    rw [divWrite_none h.liftable, h.nodirs fun _ _ _ _ h' => by simp [hnx] at h', he]
     simp only [Option.bind_some, h3, Option.map_some]
     obtain ⟨c1, c2, c3, c4, c5, -, -, c8⟩ := hc (σ.pc + m.len)
     exact ⟨_, rfl, c1, c2, c3, c4, c5, c8⟩
@@ -1500,10 +1587,7 @@ theorem liftSem_step (h : StepOk cfg pc σ m κ dirs) {F : Prop} (hF : σ.flushe
     | reg ra =>
       cases b with
       | reg rb =>
-        simp only [Bool.and_eq_true] at hn
-        obtain ⟨hop, htt⟩ := hn
-        have hop' : op = .beq ∨ op = .bne ∨ op = .bltu ∨ op = .bgeu := by
-          cases op <;> simp at hop <;> simp
+        have htt := hn
         obtain ⟨d, rfl, hcase⟩ := h.branch op ra rb t hnx
         obtain ⟨v, hv, hal4⟩ := h.jump t (.inr ⟨op, .reg ra, .reg rb, hnx⟩)
         have hal := aligned2_of_aligned4 hal4
@@ -1518,10 +1602,10 @@ theorem liftSem_step (h : StepOk cfg pc σ m κ dirs) {F : Prop} (hF : σ.flushe
         have hq : ∃ q, σ3.b.dirCond op (σ.rd ra) (σ.rd rb) d = some q ∧
             (σ3.commit w r σ.pc).branchTo q (if d then v else σ.pc + m.len) ≠ none := by
           rcases hcase with hreg | ⟨x, y, hx, hy, rfl⟩
-          · obtain ⟨b1, j, n, hb⟩ := B.dirCond_reg σ3.b hpx hpy hreg hop' d
+          · obtain ⟨b1, j, n, hb⟩ := B.dirCond_reg σ3.b hpx hpy hreg d
             exact ⟨_, hb, by simp [St.branchTo]⟩
           · rw [hx, hy]
-            exact ⟨_, B.dirCond_const σ3.b hop' x y, by simp [St.branchTo]⟩
+            exact ⟨_, B.dirCond_const σ3.b x y, by simp [St.branchTo]⟩
         obtain ⟨q, hq1, hq2⟩ := hq
         rw [hq1, Option.bind_some]
         obtain ⟨σ', hσ'⟩ := Option.ne_none_iff_exists'.1 hq2
@@ -1890,7 +1974,7 @@ theorem stepNext_some {e : Elf} {pub : List (BitVec 8)} {A : AState} {i : Instr}
       -- the first attempt, before the flush, makes no port access and so fails
       have hnone : liftCore cfg σ1 4 i (stepDir A i d) = none := by
         unfold liftCore St.liftSem
-        rw [hnx]
+        rw [hnx, divWrite_none (by simp only [Sem.liftable, Bool.and_eq_true]; exact hlift)]
         dsimp only
         by_cases hlp : loadPort e A i = true
         · obtain ⟨rd, op, a, hw⟩ := loadPort_write hlp
@@ -2132,9 +2216,9 @@ def mixedTier {e : Elf} (he : e.imageOk = true) (pub : List (BitVec 8)) {R : Rel
 /-- **What a receiver of a whole RISC-V proof planned by segments and single instructions
 establishes.** `tier_received` at `mixedTier`: the proof's key is `rvKey` of the instances the
 mixed tier expands. Who discharges the hypotheses: as for `whole_received` (`hR` the node's `ArxCo`
-prover, `hM` its memory argument for the call `rvmem`). -/
+prover, `hn` `nodes_bin320` or `nodes_bin192`, `hM` its rule for the call `rvmem`). -/
 theorem mixed_received {e : Elf} (he : e.imageOk = true) {pub : List (BitVec 8)} {R : Rels}
-    (hR : ArxRel R) (hM : MemRel R e)
+    (hR : ArxRel R) {F : Dsig.BinField.ChallengeField} {node : Nat → F.E} (hn : Nodes F node) (hM : MemAccepted F node R e)
     {Proof Pt Val : Type} {Bad : Prop} {wiring : Key → Pt → Val} {point : List Word → Proof → Pt}
     {check : List Word → Proof → Val → Prop}
     (sound : ∀ k io π, check io π (wiring k (point io π)) → Bad ∨ k.proves R io)
@@ -2148,7 +2232,7 @@ theorem mixed_received {e : Elf} (he : e.imageOk = true) {pub : List (BitVec 8)}
     (hx : (mixedTier he pub hR).expand (AState.init e) 0 plan = some (Af, insts))
     (hex : Af.exits e pub = true) :
     Bad ∨ ∃ N, (run N (e.initState [])).2.status = .halted 0 ∧ (run N (e.initState [])).2.output = pub :=
-  tier_received he hM (mixedTier he pub hR) sound hw hval hcheck hx hex
+  tier_received he (memRel_of_accepted hn hM) (mixedTier he pub hR) sound hw hval hcheck hx hex
 
 #assert_std_axioms St.finish_some St.forceRegs_spec St.forceLog_spec St.finish_flushed Term.sym_plain
   Term.sym_cval portLoad_some portStore_some flush_some writeSym_step storeSym_step liftSem_step
@@ -2191,7 +2275,7 @@ def stepRun : Option (AState × List (Inst (Prog 64 × Nat))) := do
   r.2.map fun x => (x.tmpl.1.ops.map fun o => match o with
     | .mul .. => 1 | .mulhi .. => 2 | .copy _ => 3 | _ => 0)) == some [[1, 2]]
 #guard covers (.mul .mul 10 10 11) && covers (.mul .mulhu 10 10 11) && covers (.mulw .mulw 10 10 11) &&
-  !covers (.mul .mulh 10 10 11) && !covers (.mul .div 10 10 11)
+  covers (.mul .mulh 10 10 11) && covers (.rtype .srl 10 10 11) && !covers (.mul .div 10 10 11)
 
 /-! ## Port accesses on three instructions
 

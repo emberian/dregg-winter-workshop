@@ -1,6 +1,6 @@
 import RvLift.Isa.StepLemmas
 import RvLift.Isa.Sem
-import RvLift.Arx.Bits
+import RvLift.Arx.Arith
 import Dsig.Compiler.ArxReloc
 import Std.Data.HashMap
 
@@ -45,9 +45,12 @@ consecutive numbers, and one comparison per run (`B.chk`) says the register avoi
 A loop body unrolled `k` times whose counter counts down by one checks its exit once, not `k`
 times. A product (`mul`, `mulhu`, `mulw`) is a `mul`, `mulhi` pair, the one row of the
 multiplier that gives both words of the 128-bit product; the low and the high word of the same
-operands share it (`B.prodPair`, through `B.find`, the lookup of an op already written). Instructions
-the lifter does not take (variable shifts, signed comparisons, other loads and stores, signed high
-words and quotients, `ecall`) end it: `lift` returns `none`.
+operands share it (`B.prodPair`, through `B.find`, the lookup of an op already written); the signed
+high words are that row less the operands the signs select (`B.mulhs`). A shift by a register is one
+AND per bit of the amount that can be set (`B.barrel`). A division's quotient is a free input word
+which two condition registers pin (`B.divide`): one multiplier row. An instruction the lifter does
+not take (an access it can neither forward nor make through the port, an `ecall` of other than
+constant arguments, `ebreak`) ends it: `lift` returns `none`.
 
 An instruction is lifted from its meaning (`RvLift.Isa.sem`): `Term.sym` evaluates each of its
 terms over the lifter's values (operators by `Op1.sym` / `Op2.sym`, the per-operator domain functions;
@@ -159,16 +162,27 @@ def opHash : AOp → UInt64
 
 instance : Hashable AOp := ⟨opHash⟩
 
+/-- A free input word `q` that must be the quotient of `num` by `den`, unsigned (`0` when `den` is
+zero): what the prover computes it from once the first `pos` ops have run. -/
+structure Quo where
+  q : Nat
+  pos : Nat
+  num : Sym
+  den : Sym
+  deriving Repr, Inhabited
+
 /-- The ops written so far after `nin` inputs; the next op's register is `nin + ops.size`.
 `memo` names, for some ops, a register written earlier with that op: a hint, which `B.find`
-checks against `ops` before using it, so nothing is assumed of it. -/
+checks against `ops` before using it, so nothing is assumed of it. `quos` lists the quotients the
+program takes as free input words, for the prover, who has to supply them; no theorem reads it. -/
 structure B where
   nin : Nat
   ops : Array AOp
   memo : Std.HashMap AOp Nat := {}
+  quos : Array Quo := #[]
 
 /-- Append an op; its register. -/
-def B.push (b : B) (op : AOp) : B × Nat := (⟨b.nin, b.ops.push op, b.memo⟩, b.nin + b.ops.size)
+def B.push (b : B) (op : AOp) : B × Nat := ({ b with ops := b.ops.push op }, b.nin + b.ops.size)
 
 /-- Register `r` is an op of the program equal to `op`, and `op` reads only registers before
 `r`: it holds `op`'s value (`B.holds_get`). -/
@@ -317,6 +331,11 @@ def B.ltu (b : B) : Sym → Sym → Option (B × Sym)
   | .const x, .const y => some (b, .const (bit (x.ult y)))
   | x, y => b.op2 x y .ltu 1
 
+/-- `1` when `x < y` signed, else `0`: the unsigned order with the sign bits flipped. -/
+def B.slt (b : B) (x y : Sym) : Option (B × Sym) :=
+  (b.xor x (.const (BitVec.intMin 64))).bind fun p => (p.1.xor y (.const (BitVec.intMin 64))).bind fun q =>
+    q.1.ltu p.2 q.2
+
 /-- `1` when `x ≠ y`, else `0`: `0 < x ⊕ y` unsigned. -/
 def B.ne (b : B) (x y : Sym) : Option (B × Sym) := do
   let (b, z) ← b.xor x y
@@ -332,7 +351,8 @@ def B.cond (b : B) (op : BOp) (x y : Sym) : Option (B × Sym) :=
   | .beq => do let (b, q) ← b.ne x y; b.not1 q
   | .bltu => b.ltu x y
   | .bgeu => do let (b, q) ← b.ltu x y; b.not1 q
-  | _ => none
+  | .blt => b.slt x y
+  | .bge => do let (b, q) ← b.slt x y; b.not1 q
 
 /-- The value a load writes from the bytes `x` it read (`LOp.ext`): shifts and a mask. -/
 def B.ext (b : B) (op : LOp) (x : Sym) : Option (B × Sym) :=
@@ -582,10 +602,17 @@ def B.prodPair (b : B) (i j : Nat) : B × Nat :=
     let l := b.push (.mul i j)
     ((l.1.push (.mulhi i j)).1.note (.mul i j) l.2, l.2)
 
+/-- A register holding the value, a constant's `lin` written once (`B.share`), so that two products
+by the same constant are on the same registers. -/
+def B.asShared (b : B) : Sym → Option (B × Nat)
+  | .reg i _ => some (b, i)
+  | .const c => some (b.share (.lin c []))
+  | _ => none
+
 /-- `x * y` as a `mul`, `mulhi` pair on the operands' whole registers, the lower register first so
 that both operand orders find the same pair: the low word's and the high word's registers. -/
 def B.mulPair (b : B) (x y : Sym) : Option (B × Nat × Nat) :=
-  (b.asReg x).bind fun p => (p.1.asReg y).map fun q =>
+  (b.asShared x).bind fun p => (p.1.asShared y).map fun q =>
     let u := q.1.whole p.2
     let v := u.1.whole q.2
     let w := if u.2 ≤ v.2 then v.1.prodPair u.2 v.2 else v.1.prodPair v.2 u.2
@@ -601,10 +628,137 @@ def B.mulhu (b : B) : Sym → Sym → Option (B × Sym)
   | .const x, .const y => some (b, .const (MOp.eval .mulhu x y))
   | x, y => (b.mulPair x y).map fun p => (p.1, .reg p.2.2 ones)
 
+/-- `h` less `y` when `x` is negative. -/
+def B.subNeg (b : B) (h x y : Sym) : Option (B × Sym) :=
+  (b.sar 63 x).bind fun s => (s.1.and s.2 y).bind fun t => t.1.sub h t.2
+
+/-- The high word of the signed `x` times the signed `y` (`both`), or times the unsigned `y`: the
+unsigned high word (the multiplier row `mul` has) less `y` when `x` is negative, and for `both`
+less `x` when `y` is negative (`mulh_eq`, `mulhsu_eq`). -/
+def B.mulhs (b : B) (both : Bool) (x y : Sym) : Option (B × Sym) :=
+  (b.mulhu x y).bind fun h => (h.1.subNeg h.2 x y).bind fun p =>
+    if both then p.1.subNeg p.2 y x else some p
+
+/-! ## Shifts by a register -/
+
+/-- `x` shifted by the constant `k < 64`. -/
+def B.shC (b : B) (op : SOp) (k : Nat) (x : Sym) : Option (B × Sym) :=
+  match op with
+  | .slli => b.shl k x
+  | .srli => b.shr k x
+  | .srai => b.sar k x
+
+/-- Bit `k` of register `j` in every bit of a register. No advice. -/
+def B.splat (b : B) (j k : Nat) : B × Nat :=
+  let p := b.push (.lin 0 [(j, .shl (63 - k))])
+  p.1.push (.sar p.2 63)
+
+/-- `y` where register `s` (all ones or zero) is ones, else `x`: one AND. -/
+def B.sel (b : B) (s : Nat) (y x : Sym) : Option (B × Sym) :=
+  (b.xor x y).bind fun d => (d.1.and d.2 (.reg s ones)).bind fun e => e.1.xor x e.2
+
+/-- `x` shifted by the amount in register `j` (zero outside `m`), over the amount's bits `ks`: for
+each that can be set, `x` or `x` shifted by `2^k` (one AND). -/
+def B.barrel (b : B) (op : SOp) (j : Nat) (m : Word) : List Nat → Sym → Option (B × Sym)
+  | [], x => some (b, x)
+  | k :: ks, x =>
+    if m.getLsbD k then
+      let s := b.splat j k
+      (s.1.shC op (2 ^ k) x).bind fun y => (y.1.sel s.2 y.2 x).bind fun z => z.1.barrel op j m ks z.2
+    else b.barrel op j m ks x
+
+/-- `x` shifted by the bits `ks` of the value `y`. -/
+def B.shR (b : B) (op : SOp) (ks : List Nat) (x y : Sym) : Option (B × Sym) :=
+  match y with
+  | .const c => b.shC op (amtOf c ks) x
+  | .reg j m => b.barrel op j m ks x
+  | _ => none
+
+/-- `sllw`, `srlw`, `sraw`: the low word shifted (for the right shifts from the top half), then its
+32 bits sign-extended (`sllw_eq`, `srlw_sar`, `sraw_eq`). -/
+def B.shRW (b : B) (op : SOp) (x y : Sym) : Option (B × Sym) :=
+  match op with
+  | .slli => (b.shR .slli [0, 1, 2, 3, 4] x y).bind fun p => p.1.shlSar 0 0 p.2
+  | op => (b.shl 32 x).bind fun p => (p.1.shR op [0, 1, 2, 3, 4] p.2 y).bind fun q => q.1.sar 32 q.2
+
+/-! ## Division
+
+A quotient is a **free input word** of the program: one the receiver ties to nothing, taken from the
+last of the `Cfg.nport` words the port's reads are taken from the front of. The program's condition
+registers say it is the quotient (`udiv_unique`), so no value of it but the right one meets them. -/
+
+/-- A division operator: the remainder or the quotient, signed, on 32-bit words. -/
+structure DivOp where
+  rem : Bool
+  sgn : Bool
+  w : Bool
+  deriving DecidableEq, Repr
+
+/-- The division an operator node is. -/
+def _root_.RvLift.Isa.Op2.divOp : Op2 → Option DivOp
+  | .m .div => some ⟨false, true, false⟩
+  | .m .divu => some ⟨false, false, false⟩
+  | .m .rem => some ⟨true, true, false⟩
+  | .m .remu => some ⟨true, false, false⟩
+  | .mw .divw => some ⟨false, true, true⟩
+  | .mw .divuw => some ⟨false, false, true⟩
+  | .mw .remw => some ⟨true, true, true⟩
+  | .mw .remuw => some ⟨true, false, true⟩
+  | _ => none
+
+/-- Record a quotient for the prover. -/
+def B.addQuo (b : B) (u : Quo) : B := { b with quos := b.quos.push u }
+
+/-- `x` negated when `s` is all ones, itself when `s` is zero (`negIf`). -/
+def B.negIf (b : B) (s x : Sym) : Option (B × Sym) := (b.xor x s).bind fun p => p.1.sub p.2 s
+
+/-- `x ∨` (all ones when `y` is zero, `zeroV`), from the register or constant `z` that is `1` when `y`
+is not zero. -/
+def B.orZero (b : B) (x z : Sym) : Option (B × Sym) :=
+  (b.not1 z).bind fun n => (n.1.shl 63 n.2).bind fun t => (t.1.sar 63 t.2).bind fun m => m.1.or x m.2
+
+/-- **The unsigned division core**: with `q` the quotient's register, the remainder `a - q * y`, the
+value that is `1` when `y` is not zero, and the two values that must be `1`: the product has high
+word zero; and the product's low word does not exceed `a` and the remainder is less than `y`
+exactly when `y` is not zero. -/
+def B.divCore (b : B) (q : Nat) (a y : Sym) : Option (B × Sym × Sym × Sym × Sym) :=
+  (b.mulPair (.reg q ones) y).bind fun p =>
+  (p.1.sub a (.reg p.2.1 ones)).bind fun r =>
+  (r.1.ltu a (.reg p.2.1 ones)).bind fun c =>
+  (c.1.ltu r.2 y).bind fun d =>
+  (d.1.ltu (.const 0) y).bind fun z =>
+  (z.1.shl 1 c.2).bind fun c2 =>
+  (c2.1.xor d.2 z.2).bind fun e =>
+  (e.1.xor e.2 c2.2).bind fun f =>
+  (f.1.not1 f.2).bind fun g =>
+  (g.1.not1 (.reg p.2.2 ones)).map fun h => (h.1, r.2, z.2, g.2, h.2)
+
+/-- A division's operand: its low 32 bits extended for a W form, else itself. -/
+def B.divArg (b : B) (d : DivOp) (x : Sym) : Option (B × Sym) :=
+  if d.w then if d.sgn then b.shlSar 0 0 x else b.and x (.const 0xffffffff) else some (b, x)
+
+/-- An operand's sign (all ones or zero; zero for an unsigned division) and magnitude. -/
+def B.signAbs (b : B) (sgn : Bool) (x : Sym) : Option (B × Sym × Sym) :=
+  if sgn then (b.sar 63 x).bind fun s => (s.1.negIf s.2 x).map fun a => (a.1, s.2, a.2)
+  else some (b, .const 0, x)
+
+/-- **A division**, the quotient's magnitude in the free input register `q`: the core on the
+operands' magnitudes, the sign put on the result asked for, all ones for a quotient by zero, and a
+W form's result sign-extended. The result, and the two values that must be `1`. -/
+def B.divide (b : B) (q : Nat) (d : DivOp) (x y : Sym) : Option (B × Sym × Sym × Sym) :=
+  (b.divArg d x).bind fun p1 => (p1.1.divArg d y).bind fun p2 =>
+  (p2.1.signAbs d.sgn p1.2).bind fun a => (a.1.signAbs d.sgn p2.2).bind fun c =>
+  ((c.1.addQuo ⟨q, c.1.ops.size, a.2.2, c.2.2⟩).divCore q a.2.2 c.2.2).bind fun k =>
+  (if d.rem then (if d.sgn then k.1.negIf a.2.1 k.2.1 else some (k.1, k.2.1))
+    else (if d.sgn then (k.1.xor a.2.1 c.2.1).bind fun s => s.1.negIf s.2 (.reg q ones)
+      else some (k.1, .reg q ones)).bind fun u => u.1.orZero u.2 k.2.2.1).bind fun u =>
+  (if d.w then u.1.shlSar 0 0 u.2 else some u).map fun v => (v.1, v.2, k.2.2.2.1, k.2.2.2.2)
+
 /-! ## The operators over the lifter's values
 
 The lifter's value for an operator's result, from its operands' (`RvLift.Isa.Op1`, `Op2`: the
-operator nodes of an instruction's meaning). `none` for operators the lifter does not take. -/
+operator nodes of an instruction's meaning). `none` for the divisions, which need a free input word
+and condition registers: `St.divWrite`. -/
 
 def _root_.RvLift.Isa.Op1.sym (b : B) : Op1 → Sym → Option (B × Sym)
   | .i op imm, x =>
@@ -615,7 +769,7 @@ def _root_.RvLift.Isa.Op1.sym (b : B) : Op1 → Sym → Option (B × Sym)
     | .ori => b.or x c
     | .andi => b.and x c
     | .sltiu => b.ltu x c
-    | .slti => none
+    | .slti => b.slt x c
   | .s op sh, x =>
     match op with
     | .slli => b.shl sh.toNat x
@@ -637,16 +791,23 @@ def _root_.RvLift.Isa.Op2.sym (b : B) : Op2 → Sym → Sym → Option (B × Sym
     | .or => b.or x y
     | .and => b.and x y
     | .sltu => b.ltu x y
-    | _ => none
+    | .slt => b.slt x y
+    | .sll => b.shR .slli [0, 1, 2, 3, 4, 5] x y
+    | .srl => b.shR .srli [0, 1, 2, 3, 4, 5] x y
+    | .sra => b.shR .srai [0, 1, 2, 3, 4, 5] x y
   | .rw op, x, y =>
     match op with
     | .addw => (b.add x y).bind fun p => p.1.shlSar 0 0 p.2
     | .subw => (b.sub x y).bind fun p => p.1.shlSar 0 0 p.2
-    | _ => none
+    | .sllw => b.shRW .slli x y
+    | .srlw => b.shRW .srli x y
+    | .sraw => b.shRW .srai x y
   | .m op, x, y =>
     match op with
     | .mul => b.mul x y
     | .mulhu => b.mulhu x y
+    | .mulh => b.mulhs true x y
+    | .mulhsu => b.mulhs false x y
     | _ => none
   | .mw op, x, y =>
     match op with
@@ -770,6 +931,26 @@ def St.liftEcall (cfg : Cfg) (σ : St) (dirs : List Bool) : Option (St × List B
     else none
   | _ => none
 
+/-- **A meaning that writes a division** of two registers and falls through: the program's next free
+input word is the quotient (`B.divide`), its two conditions become condition registers, and the
+result is written. `none` for every other meaning, when both operands are constants (`Term.sym`
+folds them) and when no free word is left. -/
+def St.divWrite (cfg : Cfg) (σ : St) (m : Sem) : Option St :=
+  match m with
+  | ⟨some (rd, .bin f (.reg r1) (.reg r2)), none, .fall, len⟩ =>
+    f.divOp.bind fun d =>
+      match σ.rd r1, σ.rd r2 with
+      | .const _, .const _ => none
+      | x, y =>
+        if σ.acc.size + σ.b.quos.size < cfg.nport then
+          (σ.b.divide (cfg.srcs.length + (cfg.nport - 1 - σ.b.quos.size)) d x y).bind fun p =>
+            match p.2.2.1, p.2.2.2 with
+            | .reg c1 _, .reg c2 _ =>
+              some { σ.wr len rd p.1 p.2.1 with conds := (σ.conds.push c1).push c2 }
+            | _, _ => none
+        else none
+  | _ => none
+
 /-- **A meaning's effect on the lifter's state**, and the directions left: its written value and
 store (`St.effects`), then its continuation. A jump's target must be a constant; a conditional
 branch takes the next direction, its condition becomes a condition register (`St.branchTo`), and
@@ -778,8 +959,11 @@ def St.liftSem (cfg : Cfg) (σ : St) (m : Sem) (dirs : List Bool) : Option (St �
   match m.next with
   | .ecall => σ.liftEcall cfg dirs
   | .ebreak => none
-  | .fall => (σ.effects cfg m).bind fun e => (e.1.storeAct cfg e.2.2).map fun f =>
-      (f.1.commit e.2.1 f.2 (σ.pc + m.len), dirs)
+  | .fall =>
+    match σ.divWrite cfg m with
+    | some σ' => some (σ', dirs)
+    | none => (σ.effects cfg m).bind fun e => (e.1.storeAct cfg e.2.2).map fun f =>
+        (f.1.commit e.2.1 f.2 (σ.pc + m.len), dirs)
   | .jump t => (σ.effects cfg m).bind fun e => (t.sym cfg e.1).bind fun p =>
       match p.2 with
       | .const v => if aligned2 v then (p.1.storeAct cfg e.2.2).map fun f => (f.1.commit e.2.1 f.2 v, dirs)
@@ -892,7 +1076,7 @@ def B.bits (b : B) (r : Nat) : List Nat → B × List Nat
 /-- Append a block written against registers `0 … ins.length - 1`, reading them from `ins`
 (`Dsig.Compiler.Arx.relocate`); its last register. -/
 def B.block (b : B) (ins : List Nat) (ops : List AOp) : B × Nat :=
-  (⟨b.nin, b.ops ++ (Dsig.Compiler.Arx.relocate ins (b.nin + b.ops.size) ops).toArray, b.memo⟩,
+  ({ b with ops := b.ops ++ (Dsig.Compiler.Arx.relocate ins (b.nin + b.ops.size) ops).toArray },
     b.nin + b.ops.size + ops.length - 1)
 
 /-- A load of `op`'s width at `base + x`, where register `r` holds `x` and is zero outside the

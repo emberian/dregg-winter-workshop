@@ -299,10 +299,13 @@ partial def segOf (e : Elf) (c' : DCache) (pub : List (BitVec 8)) (A : AState) (
       match lift (segCfg e A g1) pc n dirs with
       | none => throw (refusal (segCfg e A g1))
       | some L1 =>
-        let g2 : Seg := { g1 with nport := L1.fin.acc.size }
+        -- the free words are the port reads and the quotients; a region that never wrote its stores
+        -- into the port (it divides, and forwards every load) carries none
+        let nport := L1.fin.acc.size + L1.fin.b.quos.size
+        let g2 : Seg := if L1.fin.flushed then { g1 with nport } else { g0 with srcs := linked g0.srcs, nport }
         match lift (segCfg e A g2) pc n dirs with
         | some L2 => pure (g2, L2)
-        | none => throw s!"region {pc.toHex}: lifts with {g1.nport} port reads but not with the {g2.nport} it makes"
+        | none => throw s!"region {pc.toHex}: lifts with {g1.nport} free words but not with the {g2.nport} it uses"
   match lifted, best with
   | .error m, none => throw m
   | .error _, some b => return b
@@ -342,16 +345,17 @@ theorem evalOpA_eq (vs : Array Word) (op : Op 64) : evalOpA vs op = Dsig.Compile
     simp [Array.getD_eq_getD_getElem?, List.getD_eq_getElem?_getD]
   cases op <;> simp only [evalOpA, Dsig.Compiler.Arx.evalOp, Dsig.Compiler.Arx.linVal, h]
 
-/-- The words of every instance's free inputs, its port reads: each instance's program run on its links'
-values, an access reading its cell (the image's, `Elf.cell`, until an access writes it) as soon as its key is
+/-- The words of every instance's free inputs, its port reads and quotients: each instance's program run
+on its links' values, a quotient computed when its operands are (`B.quos`), an
+access reading its cell (the image's, `Elf.cell`, until an access writes it) as soon as its key is
 computed and the accesses before it have written. A pinned output word that does not get its pinned
 value is an error. -/
-def freeWords (e : Elf) (segs : Array (Prog 64 × Nat × Array PA)) (groups : Array (List (Inst (Prog 64 × Nat)))) :
+def freeWords (e : Elf) (segs : Array (Prog 64 × Nat × Array PA × Array Quo)) (groups : Array (List (Inst (Prog 64 × Nat)))) :
     Except String (Array (Array Word)) := do
   let mut cells : Std.HashMap Nat Word := {}
   let mut outs : Array (Array Word) := #[]
   let mut frees : Array (Array Word) := #[]
-  for ((p, nl, acc), xs) in segs.toList.zip groups.toList do
+  for ((p, nl, acc, quos), xs) in segs.toList.zip groups.toList do
     let ops := p.ops.toArray
     for x in xs do
       let k := outs.size
@@ -374,6 +378,11 @@ def freeWords (e : Elf) (segs : Array (Prog 64 × Nat × Array PA)) (groups : Ar
               cells := cells.insert key.toNat (vs.getD w 0)
             read := false
             j := j + 1
+        for u in quos do
+          if u.pos == t then
+            let val : Sym → Word := fun | .const c => c | .reg r _ => vs.getD r 0 | _ => 0
+            let d := val u.den
+            vs := vs.set! u.q (if d == 0 then 0 else val u.num / d)
         if let some op := ops[t]? then vs := vs.push (evalOpA vs op)
       if j != acc.size then throw s!"instance {k}: port access {j} has no key or written word"
       let out := p.outputs.toArray.map fun r => vs.getD r 0
@@ -440,7 +449,8 @@ def whole (path outDir : String) (unroll : Option Nat) (target : Nat) : IO UInt3
   let mut segs : Array Seg := #[]
   let mut groups : Array (List (Inst (Prog 64 × Nat))) := #[]
   let mut loads : Loads := {}
-  let mut progs : Array (Prog 64 × Nat × Array PA) := #[]
+  let mut progs : Array (Prog 64 × Nat × Array PA × Array Quo) := #[]
+  let mut nquo := 0
   for h : gi in [0:regions.size] do
     let rg := regions[gi]
     let pc := (pcs[rg.start]!).toBitVec
@@ -473,7 +483,8 @@ def whole (path outDir : String) (unroll : Option Nat) (target : Nat) : IO UInt3
       loads := ⟨loads.fwd + ld.fwd * g.reps, loads.image + ld.image * g.reps, loads.port + ld.port * g.reps⟩
       nflr := nflr + L.fin.nflr * g.reps
       segs := segs.push g
-      progs := progs.push (p, g.srcs.length, L.fin.acc)
+      progs := progs.push (p, g.srcs.length, L.fin.acc, L.fin.b.quos)
+      nquo := nquo + L.fin.b.quos.size * g.reps
       groups := groups.push insts.toList
       k := k + insts.size
       A := A'
@@ -493,7 +504,7 @@ def whole (path outDir : String) (unroll : Option Nat) (target : Nat) : IO UInt3
     IO.eprintln "the receiver's expansion disagrees with the emitter's instances"; return 1
   IO.FS.writeFile (outDir ++ "/plan.txt") (planText ⟨Sha256.hex (Sha256.hash bytes), pub, segs.toList⟩)
   writeExpansion outDir segs.toList yss Af
-  if nacc > 0 then
+  if nacc + nquo > 0 then
     match freeWords elf progs groups with
     | .error m => IO.eprintln m; return 1
     | .ok fs => IO.FS.writeFile (outDir ++ "/free.txt") ("".intercalate (fs.toList.zipIdx.map fun (f, k) =>
@@ -502,6 +513,7 @@ def whole (path outDir : String) (unroll : Option Nat) (target : Nat) : IO UInt3
   for l in summary do IO.println l
   IO.println s!"run: {pcs.size} instructions with the exit call, {total} in {segs.size} segments and {k} instances; output {pub.length} bytes"
   IO.println s!"port: {nacc} accesses ({nacc - nflr} by instructions, {nflr} records in {nfl} flushes), {if total == 0 then 0 else nacc * 1000 / total} per 1000 instructions"
+  IO.println s!"divisions: {nquo}"
   IO.println s!"loads: forwarded {loads.fwd}, image {loads.image}, port {loads.port}"
   IO.println s!"emitter ms: run {t1 - t0}, cut {t2 - t1}, states {t3 - t2}, segments {t4 - t3}, receiver's expand {t5 - t4}, compare and write {t6 - t5}"
   return 0

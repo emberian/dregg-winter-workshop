@@ -301,13 +301,13 @@ theorem add_res {x y : Sym} {p : B × Sym} (h : b.add x y = some p) (hx : x.Ok (
       exact Res.emit hl _ _ _ (by simp [evalOp, Sym.val]) (mask_ones _)
 
 theorem getD_push (op : AOp) :
-    (B.vals inp ⟨b.nin, b.ops.push op, b.memo⟩).getD (b.nin + b.ops.size) 0 = evalOp (b.vals inp) op := by
+    (B.vals inp { b with ops := b.ops.push op }).getD (b.nin + b.ops.size) 0 = evalOp (b.vals inp) op := by
   have := B.push_vals inp b op
   simp only [B.push] at this
   rw [this, ← B.vals_length hl]; simp
 
 theorem getD_push_lt (op : AOp) {j : Nat} (h : j < (b.vals inp).length) :
-    (B.vals inp ⟨b.nin, b.ops.push op, b.memo⟩).getD j 0 = (b.vals inp).getD j 0 := by
+    (B.vals inp { b with ops := b.ops.push op }).getD j 0 = (b.vals inp).getD j 0 := by
   have := B.push_vals inp b op
   simp only [B.push] at this
   rw [this]; exact getD_append_lt h
@@ -607,12 +607,26 @@ theorem ne_res {x y : Sym} {p : B × Sym} (h : b.ne x y = some p) (hx : x.Ok (b.
     rw [show Sym.val s0 (B.vals inp r.1) (Sym.const 0) = 0 from rfl, zero_ult, xor_ne_zero] at r2
     exact Res.seq r1 r2
 
+theorem slt_res {x y : Sym} {p : B × Sym} (h : b.slt x y = some p) (hx : x.Ok (b.vals inp))
+    (hy : y.Ok (b.vals inp)) : Res (s0 := s0) inp b p (bit ((x.val s0 (b.vals inp)).slt (y.val s0 (b.vals inp)))) := by
+  obtain ⟨p1, h1, h⟩ := Option.bind_eq_some_iff.1 h
+  obtain ⟨p2, h2, h3⟩ := Option.bind_eq_some_iff.1 h
+  have r1 := xor_res (s0 := s0) hl h1 hx trivial
+  have ky := r1.keep (s0 := s0) hy
+  have r2 := xor_res (s0 := s0) (r1.nin hl) h2 ky.1 trivial
+  have k1 := r2.keep (s0 := s0) r1.2.1
+  have r3 := ltu_res (s0 := s0) (r2.nin (r1.nin hl)) h3 k1.1 r2.2.1
+  rw [k1.2, r1.2.2, r2.2.2, ky.2] at r3
+  simp only [Sym.val] at r3
+  rw [← slt_eq_flip] at r3
+  exact Res.seq r1 (Res.seq r2 r3)
+
 theorem not1_res {x : Sym} {p : B × Sym} (h : b.not1 x = some p) (hx : x.Ok (b.vals inp)) :
     Res (s0 := s0) inp b p (x.val s0 (b.vals inp) ^^^ 1) := xor_res hl h hx trivial
 
 theorem cond_res {op : BOp} {x y : Sym} {p : B × Sym} (h : b.cond op x y = some p) (hx : x.Ok (b.vals inp))
     (hy : y.Ok (b.vals inp)) : Res (s0 := s0) inp b p (bit (op.cond (x.val s0 (b.vals inp)) (y.val s0 (b.vals inp)))) := by
-  cases op <;> simp only [B.cond, reduceCtorEq] at h
+  cases op <;> simp only [B.cond] at h
   · cases h1 : b.ne x y with
     | none => simp [h1] at h
     | some r =>
@@ -622,6 +636,14 @@ theorem cond_res {op : BOp} {x y : Sym} {p : B × Sym} (h : b.cond op x y = some
       have := Res.seq r1 r2
       simpa [BOp.cond, bne] using this
   · simpa [BOp.cond] using ne_res hl h hx hy
+  · simpa [BOp.cond] using slt_res (s0 := s0) hl h hx hy
+  · cases h1 : b.slt x y with
+    | none => simp [h1] at h
+    | some r =>
+      have r1 := slt_res (s0 := s0) hl h1 hx hy
+      have r2 := not1_res (s0 := s0) (r1.nin hl) (show r.1.not1 r.2 = some p by rw [h1] at h; exact h) r1.2.1
+      rw [r1.2.2, bit_xor_one] at r2
+      simpa [BOp.cond] using Res.seq r1 r2
   · simpa [BOp.cond] using ltu_res (s0 := s0) hl h hx hy
   · cases h1 : b.ltu x y with
     | none => simp [h1] at h
