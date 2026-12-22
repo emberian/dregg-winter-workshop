@@ -905,6 +905,18 @@ impl<E: ChallengeField> ApprovedHidingPayload for crate::twist::one_hot::Frobeni
     }
 }
 
+impl<E: ChallengeField> payload_seal::Sealed for crate::binary_router::BinaryRouterProof<E> {}
+impl<E: ChallengeField> ApprovedHidingPayload for crate::binary_router::BinaryRouterProof<E> {
+    fn payload_field_count(&self) -> Option<usize> {
+        let degree = self.lane_rounds.first().map_or(0, Vec::len);
+        if !self.lane_rounds.iter().all(|r| r.len() == degree) {
+            return None;
+        }
+        let rounds = self.route_rounds.len().checked_mul(2)?.checked_add(self.lane_rounds.len().checked_mul(degree)?)?;
+        rounds.checked_add(self.evals.len())?.checked_add(2)
+    }
+}
+
 impl payload_seal::Sealed for crate::aligned_link::AlignedLinkProof {}
 impl ApprovedHidingPayload for crate::aligned_link::AlignedLinkProof {
     fn payload_field_count(&self) -> Option<usize> {

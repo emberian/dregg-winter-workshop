@@ -29,6 +29,8 @@
 //!   proof of their own, linked to each circuit's port words (`Dsig.Compiler.SlabCallDefer`).
 //! * [`twist`]: the read/write memory argument of `dsig-twist` on columns of the table, and
 //!   "at most one bit of a field is set" from two evaluations ([`twist::one_hot`]).
+//! * [`binary_router`]: 64-bit shifts, rotations and sub-word stores as bit routings between words of a lane,
+//!   with nothing committed for them ([`BinaryRouterCo`]).
 //! * [`keccak`], [`ext5`]: the Keccak-GKR and a bare `Ext5` evaluation claim as coprocessors;
 //!   together they are `dsig_ring_switch::seam::prove_keccak_bitz`.
 //!
@@ -45,6 +47,7 @@
 pub mod adjacent_link;
 pub mod arx;
 pub mod aligned_link;
+pub mod binary_router;
 pub mod binext_mul;
 mod bit_stream;
 pub mod blinded_port;
@@ -87,6 +90,7 @@ pub mod zk;
 pub use adjacent_link::{AdjacentHost, AdjacentLinkCo, AdjacentLinkError, AdjacentLinkProof};
 pub use arx::{ArxCo, ArxError, ArxOp, ArxProgram, ArxProof};
 pub use aligned_link::{AlignedHost, AlignedLinkCo, AlignedLinkError, AlignedLinkProof, AlignedPort};
+pub use binary_router::{BinaryRouterCo, BinaryRouterProof, RouterError, Routing, Selector, ShiftKind};
 pub use binext_mul::{
     BinExtLin, BinExtMulCo, BinExtMulError, BinExtMulProof, BinExtSystem, PackedBinExtTerm,
     SLOT_BIT_VARS, SLOT_WORD_STRIDE, SimdBinExtMulCo, SimdBinExtMulProof, apply_frob,
