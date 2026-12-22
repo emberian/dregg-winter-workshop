@@ -9,6 +9,7 @@ description = "Reusable Ternary Bonsai 2.5 (2B/27B + MTP) model library with plu
 [dependencies]
 dark-3pc-core = { path = "../dark-3pc-core" }
 dark-nonlin = { path = "../dark-nonlin" }
+dsig-binfield = { workspace = true }
 dsig-field = { workspace = true, features = ["std"] }
 dsig-lattice-pcs = { workspace = true }
 dsig-whir = { workspace = true }

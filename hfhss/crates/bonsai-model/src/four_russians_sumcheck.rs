@@ -37,6 +37,7 @@
 //!    The `OuterLab71` path above stays for the homomorphic MPC callers.
 
 mod registered;
+pub mod segmented;
 pub mod whir;
 
 pub use whir::{

@@ -826,6 +826,7 @@ dependencies = [
  "dark-3pc-core",
  "dark-nonlin",
  "dark-pcg-custody",
+ "dsig-binfield",
  "dsig-field",
  "dsig-lattice-pcs",
  "dsig-whir",

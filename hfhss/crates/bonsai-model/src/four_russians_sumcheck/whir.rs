@@ -155,7 +155,7 @@ impl TableLayout {
     }
 }
 
-fn whir_params(num_vars: usize, zk: bool) -> Result<WhirParams, SumcheckVerifyError> {
+pub(super) fn whir_params(num_vars: usize, zk: bool) -> Result<WhirParams, SumcheckVerifyError> {
     WhirParams::new(num_vars, zk)
         .map_err(|e| SumcheckVerifyError::InvalidShape(format!("no shipped WHIR schedule for 2^{num_vars} (zk={zk}): {e:?}")))
 }
@@ -312,7 +312,7 @@ mod streaming_tests {
 }
 
 /// Write matrix `w`'s effective weights into its slot, one 4-row strip per task.
-fn fill_effective_weights(region: &mut [Fp], w: &PackedFourRussiansTernary, col_vars: usize) {
+pub(super) fn fill_effective_weights(region: &mut [Fp], w: &PackedFourRussiansTernary, col_vars: usize) {
     let stride = 1usize << col_vars;
     let strip_cells = 4 * stride;
     let lut: [[i8; 4]; 81] = std::array::from_fn(|c| decode_4_trits(c as u8));
@@ -565,7 +565,7 @@ fn absorb_whir_commitment(tr: &mut FourRussiansTranscript, layout: &TableLayout,
 }
 
 /// A WHIR transcript chained to the current state of the outer transcript.
-fn chained_whir_transcript(tr: &FourRussiansTranscript, domain: &[u8]) -> DsigTranscript {
+pub(super) fn chained_whir_transcript(tr: &FourRussiansTranscript, domain: &[u8]) -> DsigTranscript {
     let mut t = DsigTranscript::new(domain);
     t.absorb(b"4r-state", &tr.digest());
     t
@@ -578,7 +578,7 @@ struct ProjectionChallenges {
 }
 
 /// One inner-dimension sumcheck over `f(k) = X~(r_t, k)`, `g(k) = W~(r_n, k)` (both `2^log_k`).
-fn prove_inner_sumcheck(
+pub(super) fn prove_inner_sumcheck(
     tr: &mut FourRussiansTranscript,
     mut f: Vec<B61Ext5>,
     mut g: Vec<B61Ext5>,
