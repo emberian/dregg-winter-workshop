@@ -1739,7 +1739,11 @@ fn changed(key: &[u64], proof: &[u64], at: usize) -> Vec<u64> {
 impl L1 {
     /// Seal the key of `proof`'s room.
     fn seal(&mut self, proof: &L1Proof, programs: &[u8]) -> L1Key {
-        let words = proof.key(programs).unwrap();
+        self.seal_words(proof.key(programs).unwrap())
+    }
+
+    /// Seal a key.
+    fn seal_words(&mut self, words: Vec<u64>) -> L1Key {
         let payload = [&[0xFF; 4][..], machine::bytes(&words)].concat();
         let (payer, salt) = (self.payer.pubkey(), H.keccak256(&payload));
         let account = Pubkey::find_program_address(&[wire::VK_SEED, payer.as_ref(), &salt], &PROGRAM).0;
@@ -2121,4 +2125,87 @@ fn l1_refuses_a_changed_proof_and_a_false_header() {
     l.settle_with(&h, &l.certificate(&h, &all), true, &[check]).unwrap();
     let next = Header { seq: 1, prev_state: after.commitment(), exits_root: exit_tree(&l.place(), &[]).0, exits_total: 0, ..h };
     assert_eq!(error_of(l.settle_with(&next, &l.certificate(&next, &all), true, &[check])), DENIED);
+}
+
+/// A key of `limbs` words a value whose program is `ops`, on one turn of the transcript that takes `absorbed` words and draws
+/// `draws`, and a second that waits for one word more: the program ends waiting for it.
+fn priced_key(limbs: usize, ops: &[u16], absorbed: usize, draws: usize, scalars: &[u64]) -> Vec<u64> {
+    use dsig_solana_wire::semvm::key;
+    let mut k = vec![0u64; key_word::LEN];
+    (k[key_word::MAGIC], k[key_word::LIMBS], k[key_word::ABSORBED], k[key_word::DRAWS], k[key_word::REGS]) = (machine::KEY_MAGIC, limbs as u64, absorbed as u64 + 1, draws as u64, 100);
+    let mut table = |at: usize, words: Vec<u64>| {
+        k[at] = k.len() as u64;
+        k.extend(words);
+    };
+    let ops: Vec<u16> = ops.iter().copied().chain([machine::op::WORD as u16, absorbed as u16, 0, 0, 0, 0, machine::op::END as u16]).collect();
+    table(key_word::OPS, ops.chunks(4).map(|c| c.iter().rev().fold(0, |w, u| w << 16 | *u as u64)).collect());
+    table(key_word::TURNS, vec![absorbed as u64, draws as u64, 1, 0]);
+    table(key_word::SCALARS, scalars.iter().flat_map(|x| key::scalar(*x)).collect());
+    let (x, y) = key::ring_tables(limbs);
+    table(key_word::FROB_X, x);
+    table(key_word::FROB_Y, y);
+    (k[key_word::OPS + 1], k[key_word::TURNS + 1], k[key_word::SCALARS + 1]) = (ops.len() as u64, 2, scalars.len() as u64);
+    k
+}
+
+/// The machine counts what it spends by its own prices, and a transaction's limit is the validator's count. For each kind of work,
+/// in both fields: no call takes more units than the machine was given for it, and what the prices leave unused is said.
+#[test]
+fn the_prices_of_a_check_cover_what_l1_counts() {
+    use machine::op;
+    let mut l = L1::open_with(&[0; 50], [0; 32]);
+    l.svm.airdrop(&l.payer.pubkey(), 1_000_000_000_000).unwrap();
+    let mut salt = 100;
+    for limbs in [3usize, 5] {
+        let d = limbs as u16;
+        // Registers 0..8 are drawn values; a value read is the next of the absorbed.
+        let drawn: Vec<u16> = (0..8).flat_map(|i| [op::DRAWN as u16, i, d * i]).collect();
+        let n = 22u16;
+        let work: [(&str, Vec<u16>, usize); 6] = [
+            ("1,500 products", (0..1500).flat_map(|i| [op::MUL as u16, 8 + i % 8, i % 8, (i + 3) % 8]).collect(), 0),
+            ("1,500 products added", (0..1500).flat_map(|i| [op::MUL_ADD as u16, 8 + i % 8, i % 8, (i + 1) % 8, (i + 3) % 8]).collect(), 0),
+            (
+                "300 sums of 6 values, 4 products of sums of two and 2 by the base field",
+                (0..300)
+                    .flat_map(|i| {
+                        let r = |j: u16| (i + j) % 8;
+                        let product = |j: u16| [2 | 2 << 8, r(j), r(j + 1), r(j + 2), r(j + 3)];
+                        [op::SUM as u16 | 6 << 8, 4 | 2 << 8, 8 + i % 8, r(0), r(1), r(2), r(3), r(4), r(5)].into_iter().chain((0..4).flat_map(product)).chain([0, r(6), 1, r(7)]).collect::<Vec<_>>()
+                    })
+                    .collect(),
+                0,
+            ),
+            ("3,000 values read", (0..3000).flat_map(|i| [op::ABSORBED as u16, 8 + i % 8, d * i]).collect(), 3000 * limbs),
+            ("the ring switch's weight at 22 variables", [op::FROB as u16 | n << 8, 40, 0].into_iter().chain((0..2 * n).map(|i| 1 + i % 7)).collect(), 0),
+            ("the ring switch's sum", vec![op::RING as u16, 40, 0, 0], 64 * limbs),
+        ];
+        for (what, ops, absorbed) in work {
+            let key = priced_key(limbs, &[drawn.clone(), ops].concat(), absorbed, 8 * limbs, &[0x1234_5678_9abc_def1, 3]);
+            let proof: Vec<u64> = (0..absorbed as u64 + 1).map(|i| i.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x5555).collect();
+            // By the machine's prices.
+            let states = machine::state_words(&key).unwrap();
+            let mut account = vec![0; states + proof.len()];
+            (account[machine::c::MAGIC], account[machine::c::PHASE], account[machine::c::PROOF]) = (machine::CHECK_MAGIC, machine::PROGRAM, proof.len() as u64);
+            account[states..].copy_from_slice(&proof);
+            let mut priced = Vec::new();
+            loop {
+                let (done, left) = machine::spend(&H, &key, &mut account, CRANK as u64, absorbed as u64).unwrap();
+                assert!(!done);
+                if left == CRANK as u64 - machine::price::CALL {
+                    break;
+                }
+                priced.push(CRANK as u64 - left);
+            }
+            // By the validator's count.
+            let sealed = l.seal_words(key);
+            salt += 1;
+            let (check, _) = l.upload(&sealed, &proof, salt);
+            l.put(check, &proof[..absorbed.max(1)]);
+            let counted: Vec<u64> = priced.iter().map(|_| l.crank(&sealed, check, None, absorbed).unwrap().compute_units_consumed).collect();
+            assert!(counted.iter().all(|c| *c <= CRANK_LIMIT as u64), "{what}: {counted:?}");
+            assert!(counted.iter().zip(&priced).all(|(c, p)| c <= p), "{limbs} words, {what}: counted {counted:?}, priced {priced:?}");
+            let (c, p) = (counted.iter().sum::<u64>(), priced.iter().sum::<u64>());
+            println!("{limbs} words, {what}: {c} units counted, {p} priced ({}%), in {} calls", 100 * c / p, priced.len());
+        }
+    }
 }

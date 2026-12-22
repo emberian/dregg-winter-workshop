@@ -769,6 +769,17 @@ pub(super) fn conjugates() -> Vec<u64> {
     [conj, inv].concat()
 }
 
+/// The five words of a key's constant of the base field: `x`, in the proof's basis, as the machine multiplies by it.
+pub fn scalar(x: u64) -> [u64; 5] {
+    let l = PreMulGf64::new(GF2_64(to_tower(x))).logs;
+    core::array::from_fn(|j| l[2 * j] as u64 | l.get(2 * j + 1).map_or(0, |h| (*h as u64) << 32))
+}
+
+/// The tables of the ring switch, which are the same in every key of a field: `(FROB_X, FROB_Y)`.
+pub fn ring_tables(limbs: usize) -> (Vec<u64>, Vec<u64>) {
+    (conjugates(), dual_y(limbs))
+}
+
 /// What the program does at its top, in the order it is written.
 #[derive(Clone, Copy)]
 enum Item {
@@ -924,10 +935,7 @@ pub fn make(form: &Form<'_>) -> Made<Vec<u64>> {
     key[k::CONSTS + 1] = consts.len() as u64;
     table(&mut key, k::CONSTS, consts.iter().flat_map(|c| c[..d].to_vec()).collect());
     let mut scalars = vec![[0; 5]; w.scalars.len()];
-    for (x, i) in &w.scalars {
-        let l = PreMulGf64::new(GF2_64(to_tower(*x))).logs;
-        scalars[*i as usize] = core::array::from_fn(|j| l[2 * j] as u64 | l.get(2 * j + 1).map_or(0, |h| (*h as u64) << 32));
-    }
+    w.scalars.iter().for_each(|(x, i)| scalars[*i as usize] = scalar(*x));
     key[k::SCALARS + 1] = scalars.len() as u64;
     table(&mut key, k::SCALARS, scalars.concat());
     key[k::OPS + 1] = code.len() as u64;

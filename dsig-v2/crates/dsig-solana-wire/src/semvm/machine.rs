@@ -223,12 +223,12 @@ impl Fe for Ext5 {
 impl Fe for Ext3 {
     const FORMS: usize = 5;
     const LOAD: u64 = 300;
-    const MUL: u64 = 1_340;
+    const MUL: u64 = 1_170;
     const ADD: u64 = 110;
     const TERM: u64 = 35;
-    const PRODUCT: u64 = 1_370;
-    const SQUARE: u64 = 440;
-    const SCALED: u64 = 620;
+    const PRODUCT: u64 = 1_190;
+    const SQUARE: u64 = 260;
+    const SCALED: u64 = 560;
 
     #[inline(always)]
     fn of(l: impl Fn(usize) -> u64) -> Self {
