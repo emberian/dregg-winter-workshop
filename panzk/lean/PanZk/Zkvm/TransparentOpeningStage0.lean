@@ -220,7 +220,7 @@ folds of the base fibers (`arenaProof`'s, in chunks of `2 ^ f0`) at its queries 
 the arena's fold coins, and stage `0` opens the leaves of the queries and base fibers to the root at
 `rootWord r`. These are `StagesOk`'s first two conjuncts with `L 0 = queryList r heap` and
 `V 0 = fold0Tab r heap`. Hypotheses as `TransparentOpeningEntry.opening_chain`'s. -/
-theorem opening_stage0 (steps : List Step) (calls : List (Nat × Bool)) (op : Opening) (r : Row) (desc : List Nat)
+theorem opening_stage0 (steps : List (Step Dsig.BinField.bin320)) (calls : List (Nat × Bool)) (op : Opening) (r : Row) (desc : List Nat)
     (rootPos claimOff : Nat)
     (hop : op = ⟨bindProg (bindPairs (TransparentEmit.drawnWords calls) rootPos claimOff r.bitVars
       (stateWord r) (rootWord r) (claimWord r) (SemVmTranscript.digestWords r)), openingBook r desc (4 + nRegions steps), openingPlan r, r⟩)

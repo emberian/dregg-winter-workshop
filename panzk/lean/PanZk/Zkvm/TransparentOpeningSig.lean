@@ -774,7 +774,7 @@ theorem openingBook_sig (r : Row) (desc : List Nat) (o : Nat) :
 /-- **The sigma region's first record, from the derivation**: its sources are `sigSrc` of the
 opening's shape, and its record on limb `4`, the zero sum and the header's codeword cell derives
 with status `0`. -/
-theorem opening_sig (steps : List Step) (calls : List (Nat × Bool)) (op : Opening) (r : Row)
+theorem opening_sig (steps : List (Step Dsig.BinField.bin320)) (calls : List (Nat × Bool)) (op : Opening) (r : Row)
     (desc : List Nat) (rootPos claimOff : Nat)
     (hop : op = ⟨bindProg (bindPairs (TransparentEmit.drawnWords calls) rootPos claimOff r.bitVars
       (stateWord r) (rootWord r) (claimWord r) (SemVmTranscript.digestWords r)), openingBook r desc (4 + nRegions steps), openingPlan r, r⟩)
@@ -828,7 +828,7 @@ of the arena's proof at the coins. The sigma region's first record derives with 
 (`opening_sig`); along its chain the advice is the five limbs' folds of the comb table's rows
 (`sig_chain`), which is `sigma` of the rows (`sigSum_eq`), which is `sigmaOf` (`sigma_comb`).
 Hypotheses as `TransparentOpeningEntry.opening_chain`'s, and `hcomb`. -/
-theorem obligations_sigOfComb (steps : List Step) (calls : List (Nat × Bool)) (op : Opening) (r : Row)
+theorem obligations_sigOfComb (steps : List (Step Dsig.BinField.bin320)) (calls : List (Nat × Bool)) (op : Opening) (r : Row)
     (desc : List Nat) (rootPos claimOff : Nat)
     (hop : op = ⟨bindProg (bindPairs (TransparentEmit.drawnWords calls) rootPos claimOff r.bitVars
       (stateWord r) (rootWord r) (claimWord r) (SemVmTranscript.digestWords r)), openingBook r desc (4 + nRegions steps), openingPlan r, r⟩)
@@ -866,7 +866,7 @@ theorem obligations_sigOfComb (steps : List Step) (calls : List (Nat × Bool)) (
 on the header's codeword cell (`TransparentOpeningField.opening_fieldP`), and with the opening's one
 claim its run writes lane `u` of the arena's lane block to the cell `pFC + comb + 3 u`
 (`TransparentOpeningField.tri_colsProg`). Hypotheses as `TransparentOpeningEntry.opening_chain`'s. -/
-theorem obligations_comb (steps : List Step) (calls : List (Nat × Bool)) (op : Opening) (r : Row)
+theorem obligations_comb (steps : List (Step Dsig.BinField.bin320)) (calls : List (Nat × Bool)) (op : Opening) (r : Row)
     (desc : List Nat) (rootPos claimOff : Nat)
     (hop : op = ⟨bindProg (bindPairs (TransparentEmit.drawnWords calls) rootPos claimOff r.bitVars
       (stateWord r) (rootWord r) (claimWord r) (SemVmTranscript.digestWords r)), openingBook r desc (4 + nRegions steps), openingPlan r, r⟩)
@@ -924,7 +924,7 @@ theorem obligations_comb (steps : List Step) (calls : List (Nat × Bool)) (op : 
 /-- **The open lemma `sig`, from the derivation**: the advice cell the sum-check's end reads as
 `sigma` holds `sigmaOf` of the arena's proof at the coins (`obligations_sigOfComb` with the comb
 table of `obligations_comb`). Hypotheses as `TransparentOpeningEntry.opening_chain`'s. -/
-theorem obligations_sig (steps : List Step) (calls : List (Nat × Bool)) (op : Opening) (r : Row)
+theorem obligations_sig (steps : List (Step Dsig.BinField.bin320)) (calls : List (Nat × Bool)) (op : Opening) (r : Row)
     (desc : List Nat) (rootPos claimOff : Nat)
     (hop : op = ⟨bindProg (bindPairs (TransparentEmit.drawnWords calls) rootPos claimOff r.bitVars
       (stateWord r) (rootWord r) (claimWord r) (SemVmTranscript.digestWords r)), openingBook r desc (4 + nRegions steps), openingPlan r, r⟩)

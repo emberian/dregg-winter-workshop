@@ -64,7 +64,7 @@ name = "ssq-fold-emit"
 root = "SsqFoldEmit"
 
 # The verifier of a batch's transparent proof as straight-line programs, for the L1 program's key:
-# `lake exe ssq-l1-emit <panzk-zkvm/artifacts/sem_vm/solana_squared_l1/<form>>`.
+# `lake exe ssq-l1-emit <panzk-zkvm/artifacts/sem_vm/solana_squared_l1/<form>> [192|320]`, the field of the proofs.
 [[lean_exe]]
 name = "ssq-l1-emit"
 root = "SsqL1Emit"

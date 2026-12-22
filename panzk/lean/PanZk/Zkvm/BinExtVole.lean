@@ -1,4 +1,5 @@
 import Dsig.BinField.BinExt
+import Dsig.BinField.ChallengeFieldAlg
 import PanZk.Zkvm.VoleQs
 
 /-! # `PanZk.Zkvm.BinExtVole` — `BinExt320` as a `Grind.Field`, basis embedding, and `VoleHash` extension
@@ -46,133 +47,33 @@ theorem binExt_neg_eq (a : BinExt320) : CommRingOps.neg a = a := by
     LawfulCommRing.zero_add] at h3
   exact h3
 
-private def natCastBinExt (n : Nat) : BinExt320 :=
-  if n % 2 = 0 then CommRingOps.zero else CommRingOps.one
+/-! The instances are those of every challenge field (`Dsig.BinField.ChallengeFieldAlg`) at `bin320`, whose carrier
+`bin320.E` is `BinExt320`: a term written over `BinExt320` and a statement over a field `F` read at `bin320` have the
+same operations. -/
 
-private def intCastBinExt (i : Int) : BinExt320 :=
-  if i % 2 = 0 then CommRingOps.zero else CommRingOps.one
-
-private def zpowBinExt (a : BinExt320) : Int → BinExt320
-  | .ofNat n => npow a n
-  | .negSucc n => LawfulField.inv (npow a (n + 1))
-
-private theorem inv_one_binExt : LawfulField.inv (CommRingOps.one : BinExt320) = CommRingOps.one := by
-  have h := LawfulField.mul_inv_cancel (F := BinExt320) CommRingOps.one
-    (fun e => LawfulIntegralDomain.zero_ne_one e.symm)
-  rwa [LawfulCommRing.one_mul] at h
-
-private theorem inv_inv_binExt (a : BinExt320) :
-    LawfulField.inv (LawfulField.inv a) = a := by
-  by_cases ha : a = CommRingOps.zero
-  · subst ha; rw [LawfulField.inv_zero, LawfulField.inv_zero]
-  · have hia : LawfulField.inv a ≠ CommRingOps.zero := by
-      intro h
-      have hm := LawfulField.mul_inv_cancel a ha
-      rw [h, LawfulCommRing.mul_zero] at hm
-      exact LawfulIntegralDomain.zero_ne_one hm
-    have h1 := LawfulField.mul_inv_cancel a ha
-    have h2 := LawfulField.mul_inv_cancel (LawfulField.inv a) hia
-    have h3 : CommRingOps.mul (LawfulField.inv a) a =
-        CommRingOps.mul (LawfulField.inv a) (LawfulField.inv (LawfulField.inv a)) := by
-      rw [LawfulCommRing.mul_comm (LawfulField.inv a) a, h1, h2]
-    exact (LawfulIntegralDomain.mul_left_cancel hia h3).symm
-
-instance instAddBinExt320 : Add BinExt320 := ⟨CommRingOps.add⟩
-instance instMulBinExt320 : Mul BinExt320 := ⟨CommRingOps.mul⟩
-instance instNegBinExt320 : Neg BinExt320 := ⟨CommRingOps.neg⟩
-instance instSubBinExt320 : Sub BinExt320 := ⟨CommRingOps.sub⟩
-instance instInvBinExt320 : Inv BinExt320 := ⟨LawfulField.inv⟩
-instance instDivBinExt320 : Div BinExt320 := ⟨fun a b => CommRingOps.mul a (LawfulField.inv b)⟩
-instance instNatCastBinExt320 : NatCast BinExt320 := ⟨natCastBinExt⟩
-instance instIntCastBinExt320 : IntCast BinExt320 := ⟨intCastBinExt⟩
-instance instOfNatBinExt320 (n : Nat) : OfNat BinExt320 n := ⟨natCastBinExt n⟩
-instance instNSMulBinExt320 : SMul Nat BinExt320 := ⟨fun n a => CommRingOps.mul (natCastBinExt n) a⟩
-instance instZSMulBinExt320 : SMul Int BinExt320 := ⟨fun i a => CommRingOps.mul (intCastBinExt i) a⟩
-instance instNPowBinExt320 : HPow BinExt320 Nat BinExt320 := ⟨npow⟩
-instance instZPowBinExt320 : HPow BinExt320 Int BinExt320 := ⟨zpowBinExt⟩
+instance instAddBinExt320 : Add BinExt320 := ChallengeField.instAddE bin320
+instance instMulBinExt320 : Mul BinExt320 := ChallengeField.instMulE bin320
+instance instNegBinExt320 : Neg BinExt320 := ChallengeField.instNegE bin320
+instance instSubBinExt320 : Sub BinExt320 := ChallengeField.instSubE bin320
+instance instInvBinExt320 : Inv BinExt320 := ChallengeField.instInvE bin320
+instance instDivBinExt320 : Div BinExt320 := ChallengeField.instDivE bin320
+instance instNatCastBinExt320 : NatCast BinExt320 := ChallengeField.instNatCastE bin320
+instance instIntCastBinExt320 : IntCast BinExt320 := ChallengeField.instIntCastE bin320
+instance instOfNatBinExt320 (n : Nat) : OfNat BinExt320 n := ChallengeField.instOfNatE bin320 n
+instance instNSMulBinExt320 : SMul Nat BinExt320 := ChallengeField.instNSMulE bin320
+instance instZSMulBinExt320 : SMul Int BinExt320 := ChallengeField.instZSMulE bin320
+instance instNPowBinExt320 : HPow BinExt320 Nat BinExt320 := ChallengeField.instNPowE bin320
+instance instZPowBinExt320 : HPow BinExt320 Int BinExt320 := ChallengeField.instZPowE bin320
 
 private theorem ofNat_zero_eq : (0 : BinExt320) = CommRingOps.zero := rfl
 private theorem ofNat_one_eq : (1 : BinExt320) = CommRingOps.one := rfl
 
-instance instGrindSemiringBinExt320 : Lean.Grind.Semiring BinExt320 where
-  add_zero := LawfulCommRing.add_zero
-  add_comm := LawfulCommRing.add_comm
-  add_assoc := LawfulCommRing.add_assoc
-  mul_assoc := LawfulCommRing.mul_assoc
-  mul_one := LawfulCommRing.mul_one
-  one_mul := LawfulCommRing.one_mul
-  left_distrib := LawfulCommRing.left_distrib
-  right_distrib := LawfulCommRing.right_distrib
-  zero_mul := LawfulCommRing.zero_mul
-  mul_zero := LawfulCommRing.mul_zero
-  pow_zero _ := rfl
-  pow_succ a n := LawfulCommRing.mul_comm a (npow a n)
-  ofNat_succ n := by
-    show natCastBinExt (n + 1) = CommRingOps.add (natCastBinExt n) CommRingOps.one
-    unfold natCastBinExt
-    by_cases h : n % 2 = 0
-    · have h1 : (n + 1) % 2 ≠ 0 := by omega
-      simp [h, h1, LawfulCommRing.zero_add]
-    · have h1 : (n + 1) % 2 = 0 := by omega
-      simp [h, h1, binExt_add_self]
-  ofNat_eq_natCast _ := rfl
-  nsmul_eq_natCast_mul _ _ := rfl
-
-instance instGrindCommSemiringBinExt320 : Lean.Grind.CommSemiring BinExt320 where
-  mul_comm := LawfulCommRing.mul_comm
-
-instance instGrindRingBinExt320 : Lean.Grind.Ring BinExt320 where
-  neg_add_cancel := LawfulCommRing.add_left_neg
-  sub_eq_add_neg := LawfulCommRing.sub_eq_add_neg
-  neg_zsmul i a := by
-    show CommRingOps.mul (intCastBinExt (-i)) a = CommRingOps.neg (CommRingOps.mul (intCastBinExt i) a)
-    rw [binExt_neg_eq]
-    unfold intCastBinExt
-    by_cases h : i % 2 = 0 <;> simp [h]
-  zsmul_natCast_eq_nsmul n a := by
-    show CommRingOps.mul (intCastBinExt (n : Int)) a = CommRingOps.mul (natCastBinExt n) a
-    unfold intCastBinExt natCastBinExt
-    have hiff : ((n : Int) % 2 = 0) ↔ (n % 2 = 0) := by omega
-    by_cases h : n % 2 = 0 <;> simp [h, hiff]
-  intCast_ofNat n := by
-    show intCastBinExt (n : Int) = natCastBinExt n
-    unfold intCastBinExt natCastBinExt
-    have hiff : ((n : Int) % 2 = 0) ↔ (n % 2 = 0) := by omega
-    by_cases h : n % 2 = 0 <;> simp [h, hiff]
-  intCast_neg i := by
-    show intCastBinExt (-i) = CommRingOps.neg (intCastBinExt i)
-    rw [binExt_neg_eq]
-    unfold intCastBinExt
-    by_cases h : i % 2 = 0 <;> simp [h]
-
-instance instGrindCommRingBinExt320 : Lean.Grind.CommRing BinExt320 where
-  mul_comm := LawfulCommRing.mul_comm
-
-instance instGrindFieldBinExt320 : Lean.Grind.Field BinExt320 where
-  div_eq_mul_inv _ _ := rfl
-  zero_ne_one := LawfulIntegralDomain.zero_ne_one
-  inv_zero := LawfulField.inv_zero
-  mul_inv_cancel := @LawfulField.mul_inv_cancel BinExt320 _
-  zpow_zero _ := rfl
-  zpow_succ a n := by
-    show zpowBinExt a ((n : Int) + 1) = CommRingOps.mul (zpowBinExt a (n : Int)) a
-    exact LawfulCommRing.mul_comm a (npow a n)
-  zpow_neg a i := by
-    show zpowBinExt a (-i) = LawfulField.inv (zpowBinExt a i)
-    cases i with
-    | ofNat n =>
-      cases n with
-      | zero => exact inv_one_binExt.symm
-      | succ n => rfl
-    | negSucc n =>
-      exact (inv_inv_binExt (npow a (n + 1))).symm
-
-instance instIsCharPBinExt320 : Lean.Grind.IsCharP BinExt320 2 where
-  ofNat_ext_iff {x y} := by
-    show natCastBinExt x = natCastBinExt y ↔ x % 2 = y % 2
-    unfold natCastBinExt
-    have hne : (CommRingOps.zero : BinExt320) ≠ CommRingOps.one := LawfulIntegralDomain.zero_ne_one
-    by_cases hx : x % 2 = 0 <;> by_cases hy : y % 2 = 0 <;> simp [hx, hy, hne, Ne.symm hne] <;> omega
+instance instGrindSemiringBinExt320 : Lean.Grind.Semiring BinExt320 := ChallengeField.instGrindSemiringE bin320
+instance instGrindCommSemiringBinExt320 : Lean.Grind.CommSemiring BinExt320 := ChallengeField.instGrindCommSemiringE bin320
+instance instGrindRingBinExt320 : Lean.Grind.Ring BinExt320 := ChallengeField.instGrindRingE bin320
+instance instGrindCommRingBinExt320 : Lean.Grind.CommRing BinExt320 := ChallengeField.instGrindCommRingE bin320
+instance instGrindFieldBinExt320 : Lean.Grind.Field BinExt320 := ChallengeField.instGrindFieldE bin320
+instance instIsCharPBinExt320 : Lean.Grind.IsCharP BinExt320 2 := ChallengeField.instIsCharPE bin320
 
 /-! ## Bit coordinates, basis expansion, and injective embedding (`hemb`) -/
 

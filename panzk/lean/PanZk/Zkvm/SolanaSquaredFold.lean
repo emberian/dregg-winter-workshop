@@ -154,16 +154,17 @@ def foldBook (at_ : Places) (child : SemBook) : SemBook :=
 
 /-! ## Emission -/
 
-/-- The verifier of a batch's transparent proof, from the shape of the batch in a directory. -/
-structure Shape where
-  verifier : TransparentEmit.Built
+/-- The steps of the verifier of a batch's transparent proof over `F`, from the shape of the batch in a directory. -/
+structure Shape (F : Dsig.BinField.ChallengeField) where
+  verifier : TransparentEmit.Steps F
   places : Places
   /-- The exports word the bits of the varying statement words start at. -/
   bitsAt : Nat
 
 open PanZk.Zkvm.TransparentEmit in
-/-- The verifier of a batch of the shape in `dir` (`panzk-zkvm` `solana_squared::fold::shape_files`), for any statement. -/
-def shape (dir : String) : IO Shape := do
+/-- The steps of the verifier of a batch over `F` of the shape in `dir` (`panzk-zkvm` `solana_squared::fold::shape_files`
+at that field), for any statement. -/
+def shape (F : Dsig.BinField.ChallengeField) (dir : String) : IO (Shape F) := do
   let bad {α : Type} (s : String) : IO α := throw (IO.userError s)
   let shape := rows (← IO.FS.readFile s!"{dir}/shape.txt")
   let some [stAt, _] := shapeLine shape ["header", "statement"] | bad "shape.txt: expected header statement <first word> <count>"
@@ -174,7 +175,7 @@ def shape (dir : String) : IO Shape := do
   let runs := rows (← IO.FS.readFile s!"{dir}/runs.txt")
   let some wr := runs.find? fun r => r.getD 1 "" == "wiring" | bad "runs.txt: no wiring run"
   let some ps := (wr.drop 2).mapM parseNat | bad "runs.txt: bad wiring parameters"
-  let some W := TransparentWiring.parse ps | bad "runs.txt: the wiring family rejects its parameters"
+  let some W := TransparentWiring.parse F.words ps | bad "runs.txt: the wiring family rejects its parameters"
   let cursors := (rows (← IO.FS.readFile s!"{dir}/cursors.txt")).filterMap parseCursor
   let some run := cursors[((wr.getD 0 "").toNat?).getD cursors.length]? | bad "cursors.txt: no wiring run"
   let some close := cursors.find? (·.name == "close") | bad "cursors.txt: no close line"
@@ -185,7 +186,7 @@ def shape (dir : String) : IO Shape := do
     | some k => free := free ++ [(i, k)]
     | none => bad s!"the wiring does not pin statement word {i}"
   unless W.fixedWords.all (fun (w, _) => (W.fixedWords.filter (·.1 == w)).length == 1) do bad "a word pinned twice"
-  let B ← build_ dir (fun i => varying.any fun j => header + j == i)
+  let B ← buildSteps F dir (fun i => varying.any fun j => header + j == i)
     fun fam ps => if fam == "wiring" then ps ++ close.epos :: free.map (·.2) else ps
   -- The run absorbs its index and the header's length before the header's words.
   let at_ : Places := ⟨header, free.map fun (i, k) => (i, run.cur.apos + 2 + W.valuePlace k)⟩
@@ -194,7 +195,8 @@ def shape (dir : String) : IO Shape := do
 /-- `ssq-fold-emit <dir>`: from the shape of a batch's transparent proof in `dir`, the fold's state book and the plans of
 a child's opening. -/
 def emit (dir : String) : IO Unit := do
-  let { verifier := B, places := at_, bitsAt } ← shape dir
+  let { verifier := P, places := at_, bitsAt } ← shape Dsig.BinField.bin320 dir
+  let B ← P.withOpening
   let (child, _) ← B.checked
   let book := foldBook at_ child
   let regs := book.regions

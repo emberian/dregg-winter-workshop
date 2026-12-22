@@ -37,6 +37,9 @@ open Dsig.BinField
 
 set_option autoImplicit false
 
+-- The field of a proof, for what any verifier computes with: the `field` run itself is of rows over `bin320`.
+variable {C : ChallengeField}
+
 /-! ## The shape -/
 
 /-- `binext_mul::PackedBinExtTerm`: `coef · X_slot^(2^frob)`. -/
@@ -142,17 +145,17 @@ def parse (ps : List Nat) : Option Field :=
 
 /-! ## Public scalars -/
 
-def prod : List V → VM V
+def prod : List V → VM C V
   | [] => const 1
   | x :: xs => xs.foldlM mul x
 
-def dot (xs ys : List V) : VM V := do sum (← (xs.zip ys).mapM fun (x, y) => mul x y)
+def dot (xs ys : List V) : VM C V := do sum (← (xs.zip ys).mapM fun (x, y) => mul x y)
 
 /-- `dsig_field::poly::eq_eval`: `Π (1 + x_i + y_i)`. -/
-def eqEval (xs ys : List V) : VM V := do prod (← (xs.zip ys).mapM fun (x, y) => lin 1 [(x, 1), (y, 1)])
+def eqEval (xs ys : List V) : VM C V := do prod (← (xs.zip ys).mapM fun (x, y) => lin 1 [(x, 1), (y, 1)])
 
 /-- `dsig_field::poly::eq_table`, variable 0 the low bit. -/
-def eqTable : List V → VM (List V)
+def eqTable : List V → VM C (List V)
   | [] => do return [← const 1]
   | r0 :: rest => do
     let mut table := [← lin 1 [(r0, 1)], r0]
@@ -166,7 +169,7 @@ def eqTable : List V → VM (List V)
 with `e_k(1) = τ_k r_k`, `e_k(0) = (1 + τ_k)(1 + r_k)`, the indices below `n`
 are those that agree with `n` above some set bit `k` of `n` and are `0` at
 `k`, so the sum is `Σ_{n_k = 1} Π_{j > k} e_j(n_j) · e_k(0) · Π_{j < k} (e_j(0) + e_j(1))`. -/
-def prefixEqDot (tau r : List V) (n : Nat) : VM V := do
+def prefixEqDot (tau r : List V) (n : Nat) : VM C V := do
   let one ← (tau.zip r).mapM fun (t, x) => mul t x
   let zero ← (tau.zip r).mapM fun (t, x) => do mul (← lin 1 [(t, 1)]) (← lin 1 [(x, 1)])
   let both ← (one.zip zero).mapM fun (a, b) => add a b
@@ -196,7 +199,7 @@ def yPows (f : Nat) : List BinExt320 :=
 /-- `binext_mul::tilde_beta_frob_with_eq_k5`: the extension in the 9 bit
 variables of `b ↦ β_b^(2^f)` (zero past bit 320), `eqK5` the first five
 entries of the `eq` table of `ρ_bit[6..9]`. -/
-def tildeBeta (xs : List BinExt320) (f : Nat) (rhoBit eqK5 : List V) : VM V := do
+def tildeBeta (xs : List BinExt320) (f : Nat) (rhoBit eqK5 : List V) : VM bin320 V := do
   let yp := yPows f
   let yPart ← lin 0 ((eqK5.zip yp).map fun (e, c) => (e, c))
   -- `(1 + ρ_u) + ρ_u x_frob[f + u] = 1 + ρ_u (1 + x_frob[f + u])`.
@@ -207,7 +210,7 @@ def tildeBeta (xs : List BinExt320) (f : Nat) (rhoBit eqK5 : List V) : VM V := d
 
 /-- `SimdBinExtMulCo::verify_in` in the transparent mode for the shape `F`,
 after the run's counter word. It ends by exporting its table claim. -/
-def verify (F : Field) : VM Unit := do
+def verify (F : Field) : VM bin320 Unit := do
   -- `SimdBinExtMulCo::bind`, bound: no digest, then the placement words.
   for w in [F.laneVars, F.laneBitVars, F.block, F.seg] do
     absorbConst (BitVec.ofNat 64 w)
@@ -291,6 +294,6 @@ def verify (F : Field) : VM Unit := do
   «export» (rhoStep ++ blockBits ++ rhoLane ++ selBits ++ [segVal])
 
 /-- The `field` family of `TransparentEmit.families`. -/
-def family (ps : List Nat) : Option (VM Unit) := (parse ps).map verify
+def family (ps : List Nat) : Option (VM bin320 Unit) := (parse ps).map verify
 
 end PanZk.Zkvm.TransparentMults

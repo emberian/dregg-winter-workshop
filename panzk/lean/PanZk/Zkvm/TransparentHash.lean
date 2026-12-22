@@ -65,14 +65,16 @@ open Dsig.BinField
 
 set_option autoImplicit false
 
+variable {F : ChallengeField}
+
 /-! ## Words the schedule fixes and the Keccak constants -/
 
 /-- `BinTranscript::absorb_small`: one word per byte. -/
-def absorbSmall (bytes : List Nat) : VM Unit := bytes.forM fun b => absorbConst (BitVec.ofNat 64 b)
+def absorbSmall (bytes : List Nat) : VM F Unit := bytes.forM fun b => absorbConst (BitVec.ofNat 64 b)
 
 /-- `BinTranscript::absorb_header`: the length in bytes, then the bytes as little-endian
 words, zero-padded. -/
-def absorbHeader (s : String) : VM Unit := do
+def absorbHeader (s : String) : VM F Unit := do
   let bytes := s.toUTF8.toList
   absorbConst (BitVec.ofNat 64 bytes.length)
   for k in List.range ((bytes.length + 7) / 8) do
@@ -111,16 +113,16 @@ def Variant.rcIndex (v : Variant) (l : Nat) : Nat := if v.tag == 1 then 12 + (l 
 /-! ## Public scalars of a GKR layer -/
 
 /-- `x + y`, `x + y + z` as one linear value. -/
-def add3 (x y z : V) : VM V := lin 0 [(x, 1), (y, 1), (z, 1)]
+def add3 (x y z : V) : VM F V := lin 0 [(x, 1), (y, 1), (z, 1)]
 
 /-- `Σ_k c_k x^k` by Horner's rule (`layer::poly_eval_v`). -/
-def horner (cs : List V) (x : V) : VM V := do
+def horner (cs : List V) (x : V) : VM F V := do
   match cs.reverse with
   | [] => const 0
   | c :: rest => rest.foldlM (fun acc c => do add (← mul acc x) c) c
 
 /-- `dsig_field::poly::mle_eval`: fold variable 0 first. -/
-def mleEval (table point : List V) : VM V := do
+def mleEval (table point : List V) : VM F V := do
   let mut cur := table
   for r in point do
     let mut next := []
@@ -132,7 +134,7 @@ def mleEval (table point : List V) : VM V := do
 
 /-- `layer::place_weights`: `e(unit_i)(s)` for the `pack` places, from `s^0 .. s^23`, and
 their sum `κ`. -/
-def placeWeights (s : V) (pack : Nat) : VM (List V × V) := do
+def placeWeights (s : V) (pack : Nat) : VM F (List V × V) := do
   let mut pw := [← const 1, s]
   for _ in List.range 22 do
     pw := pw ++ [← mul (pw.getD (pw.length - 1) 0) s]
@@ -143,13 +145,13 @@ def placeWeights (s : V) (pack : Nat) : VM (List V × V) := do
 /-- The product polynomial projected as in `layer::verify_layer_with`: `Σ_c π_c U_c` with
 `layer::projection`'s `π_c = Σ_{i : bit c of PROJECT[i]} μ_i`, summed by place:
 `Σ_i μ_i Σ_{c ∈ PROJECT[i]} U_c`. -/
-def projected (prodV mu : List V) : VM V := do
+def projected (prodV mu : List V) : VM F V := do
   sum (← (mu.zip Dsig.Piop.KeccakRmfe.PROJECT).mapM fun (m, p) => do
     mul m (← sum (((List.range 47).filter (p.testBit ·)).map fun c => prodV.getD c 0)))
 
 /-- `verifier::eq_prefix_1600`: `Σ_{j < 1600} eq(a, j) eq(b, j)` over 11 variables, split as
 `[0, 1024) ∪ [1024, 1536) ∪ [1536, 1600)`. -/
-def eqPrefix1600 (a b : List V) : VM V := do
+def eqPrefix1600 (a b : List V) : VM F V := do
   let at_ := fun i => a.getD i 0
   let bt := fun i => b.getD i 0
   let p6 ← eqEval (a.take 6) (b.take 6)
@@ -165,14 +167,14 @@ def eqPrefix1600 (a b : List V) : VM V := do
   add3 t0 t1 t2
 
 /-- `verifier::top_iota_eval`: `Σ_{z ∈ rc} eq(j, z)` over the 11 row variables (`z < 64`). -/
-def topIotaEval (j : List V) (rcv : Nat) : VM V := do
+def topIotaEval (j : List V) (rcv : Nat) : VM F V := do
   let high ← prod (← (j.drop 6).mapM fun x => lin 1 [(x, 1)])
   let terms ← ((List.range 64).filter (rcv.testBit ·)).mapM fun z => do prod (← eqIndexFactors (j.take 6) z)
   mul high (← sum terms)
 
 /-- `wiring::rotations`: for every cyclic offset `t`, `Σ_z eq(u, z) eq(j, z + t)` over the six
 bit variables, peeling the low bit from the top variable down. -/
-def rotations (u j : List V) : VM (List V) := do
+def rotations (u j : List V) : VM F (List V) := do
   let mut a : Array V := #[← const 1]
   for (x, y) in (u.zip j).reverse do
     let n := a.size
@@ -193,7 +195,7 @@ def rotations (u j : List V) : VM (List V) := do
 horizontal offsets 0, 1, 2, so lane `i = x + 5 y` weighs
 `Σ_k β^k eq(j_≥6, 5 ((2x + 3y) mod 5) + (y - k) mod 5)`. Both weights of a folded row (`at` and
 `shift`) are sums of its lanes against these 25 weights. -/
-def laneWeights (j : List V) (beta : V) : VM (List V) := do
+def laneWeights (j : List V) (beta : V) : VM F (List V) := do
   let eqJ ← eqTable (j.drop 6)
   let beta2 ← mul beta beta
   (List.range 25).mapM fun i => do
@@ -204,7 +206,7 @@ def laneWeights (j : List V) (beta : V) : VM (List V) := do
 /-- `wiring::linear_sides` before its projection: the 25 lanes of `theta` and `rho` applied to
 `eq(u)` at the bit point `jLow = j[..6]`, theta adding the previous column and the next column
 rotated by one, rho shifting both by the lane's rotation. -/
-def linearLanes (u jLow : List V) : VM (List V) := do
+def linearLanes (u jLow : List V) : VM F (List V) := do
   let w ← eqTable (u.drop 6)
   let r ← rotations (u.take 6) jLow
   let c ← (List.range 5).mapM fun x => sum ((List.range 5).map fun y => w.getD (x + 5 * y) 0)
@@ -217,7 +219,7 @@ def linearLanes (u jLow : List V) : VM (List V) := do
 /-- `wiring::round_sides` before its projection: the round constant `rcv`, injected in lane
 `(0, 0)` and spread by `theta` to columns 1 and 4 (the latter rotated by one), at the bit point
 `jLow`; only those lanes are not zero. -/
-def roundLanes (jLow : List V) (rcv : Nat) : VM (List (Nat × V)) := do
+def roundLanes (jLow : List V) (rcv : Nat) : VM F (List (Nat × V)) := do
   let z ← eqTable jLow
   let ks := [0, 1, 3, 7, 15, 31, 63].filter (rcv.testBit ·)
   ((List.range 25).filter fun i => i == 0 || i % 5 == 1 || i % 5 == 4).mapM fun i => do
@@ -232,12 +234,12 @@ inductive Row where
   | folded (jLow : List V) (w : List V)
 
 /-- `Row::at`: the weight at the position point `u`. -/
-def Row.at : Row → List V → VM V
+def Row.at : Row → List V → VM F V
   | .top j, u => eqPrefix1600 j u
   | .folded jLow w, u => do dot (← linearLanes u jLow) w
 
 /-- `Row::shift`: the weight of the round constant `rcv`. -/
-def Row.shift : Row → Nat → VM V
+def Row.shift : Row → Nat → VM F V
   | .top j, rcv => topIotaEval j rcv
   | .folded jLow w, rcv => do sum (← (← roundLanes jLow rcv).mapM fun (i, v) => mul v (w.getD i 0))
 
@@ -255,7 +257,7 @@ def GkrShape.new (log : Nat) : GkrShape := { packVars := min log 4, yVars := log
 output with place weights `muIn` and pack point `point`, and the row weights `row`. Returns
 the claim on the layer's input: its value, place weights, pack point, position point and `β`. -/
 def layer (sh : GkrShape) (claimV : V) (muIn point : List V) (row : Row) :
-    VM (V × List V × List V × List V × V) := do
+    VM F (V × List V × List V × List V × V) := do
   -- 2. The product polynomial meets the claim.
   let prodV ← recv 47
   assertZero (← add (← projected prodV muIn) claimV)
@@ -293,7 +295,7 @@ def layer (sh : GkrShape) (claimV : V) (muIn point : List V) (row : Row) :
 /-- `dsig_keccak_gkr::verify_with_r0` in `Mode::Packed` for `2^log` instances of a variant
 without midpoints, from the drawn point `r0` (`11 + log` values): the `Output` claim's value
 (at `r0`), and the `Input` claim's point and value. -/
-def gkr (v : Variant) (log : Nat) (r0 : List V) : VM (V × List V × V) := do
+def gkr (v : Variant) (log : Nat) (r0 : List V) : VM F (V × List V × V) := do
   let sh := GkrShape.new log
   let topV ← recv1
   let mut row : Row := .top (r0.take rowVars)
@@ -324,7 +326,7 @@ def gkr (v : Variant) (log : Nat) (r0 : List V) : VM (V × List V × V) := do
   return (topV, rho ++ point, below)
 
 /-- `bind_params` and the draw of `r0` (`bind_and_draw_r0`) under the boundary statement `stmt`. -/
-def bindAndDraw (v : Variant) (log : Nat) (stmt : String) : VM (List V) := do
+def bindAndDraw (v : Variant) (log : Nat) (stmt : String) : VM F (List V) := do
   absorbSmall [v.tag, log]
   absorbHeader stmt
   challenges (rowVars + log)
@@ -333,7 +335,7 @@ def bindAndDraw (v : Variant) (log : Nat) (stmt : String) : VM (List V) := do
 
 /-- `eq(hi, w)` for each word `w` (`dsig_field::poly::eq_at_index`), one product per distinct
 word, or the `eq` table of `hi` when that is cheaper. -/
-def wordEqs (hi : List V) (words : List Nat) : VM (List V) := do
+def wordEqs (hi : List V) (words : List Nat) : VM F (List V) := do
   let used := words.eraseDups
   let wordEq : List (Nat × V) ←
     if used.length * hi.length ≤ 2 ^ (hi.length + 1) then
@@ -344,7 +346,7 @@ def wordEqs (hi : List V) (words : List Nat) : VM (List V) := do
   return words.map fun w => (wordEq.lookup w).getD 0
 
 /-- `low · eq(hi, w)` for each word `w`: the weight of a point `(low bits, w)`. -/
-def wordWeights (low : V) (hi : List V) (words : List Nat) : VM (List V) := do
+def wordWeights (low : V) (hi : List V) (words : List Nat) : VM F (List V) := do
   (← wordEqs hi words).mapM (mul low)
 
 /-- The claim on segment `s` at the segment point `pt` with value `value`, as the exports
@@ -353,7 +355,7 @@ coordinates of the other `bitVars - s.vars` variables), then the value. The sele
 coordinates are constants the closing step checks (`TransparentClosing.claimPoint`); this
 program passes them unread (`skipExport`), so runs that differ only in their segment's
 selector build equal programs. -/
-def exportLifted (bitVars : Nat) (s : Seg) (pt : List V) (value : V) : VM Unit := do
+def exportLifted (bitVars : Nat) (s : Seg) (pt : List V) (value : V) : VM F Unit := do
   «export» pt
   for i in List.range (bitVars - s.vars) do
     skipExport (s.sel.testBit i)
@@ -389,7 +391,7 @@ def Sponge.ok (S : Sponge) : Bool :=
 /-- `Σ_{b ∈ [lo, 2^n)} eq(τ, b) eq(ρ, b)` over `n = τ.length` variables: with
 `g_i(0) = (1 + τ_i)(1 + ρ_i)`, `g_i(1) = τ_i ρ_i` and `g_i(0) + g_i(1) = 1 + τ_i + ρ_i`, the
 whole cube plus each block `[lo with bit k cleared and the bits below free]` below `lo`. -/
-def eqDotFrom (tau rho : List V) (lo : Nat) : VM V := do
+def eqDotFrom (tau rho : List V) (lo : Nat) : VM F V := do
   let n := tau.length
   let both ← (tau.zip rho).mapM fun (t, r) => lin 1 [(t, 1), (r, 1)]
   let g1 ← (tau.zip rho).mapM fun (t, r) => mul t r
@@ -404,7 +406,7 @@ def eqDotFrom (tau rho : List V) (lo : Nat) : VM V := do
 /-- `KeccakSponge1BlockCo::verify` after the run's counter word: the GKR (`KeccakCo::verify`
 with the statement `dsig-spine/keccak`), then the pad check. Exports the `Output`, `Input` and
 pad claims. -/
-def verifySponge (S : Sponge) : VM Unit := do
+def verifySponge (S : Sponge) : VM F Unit := do
   let r0 ← bindAndDraw S.variant S.log SemVmLabels.keccakStatement
   let (outV, inPt, inV) ← gkr S.variant S.log r0
   let one ← const 1
@@ -436,7 +438,7 @@ def parseSponge : List Nat → Option Sponge
     if S.ok then some S else none
   | _ => none
 
-def spongeFamily (ps : List Nat) : Option (VM Unit) := (parseSponge ps).map verifySponge
+def spongeFamily (ps : List Nat) : Option (VM F Unit) := (parseSponge ps).map verifySponge
 
 /-! ## `perm`: `KeccakInPlaceCo` -/
 
@@ -477,7 +479,7 @@ def Perm.ok (P : Perm) : Bool :=
 
 /-- `KeccakInPlaceCo::pad_term` of the `Output` boundary: `(1 + Σ_b w_b) Z~(r_b, r_w)` with
 `Z = Keccak-p(0)` and `eqW` the `eq` table of `r_w`. -/
-def padTerm (v : Variant) (rB eqW : List V) (total : V) : VM V := do
+def padTerm (v : Variant) (rB eqW : List V) (total : V) : VM F V := do
   let z := keccakPZero v.rounds
   let eqB ← eqTable rB
   let mut terms := []
@@ -490,7 +492,7 @@ def padTerm (v : Variant) (rB eqW : List V) (total : V) : VM V := do
 /-- `KeccakInPlaceCo::verify_in` after the run's counter word: the GKR (statement
 `dsig-spine/keccak-in-place`), then per boundary the hosts' gathered values and one batch per
 host (`verify_boundaries_in`). Exports one claim per boundary and host. -/
-def verifyPerm (P : Perm) : VM Unit := do
+def verifyPerm (P : Perm) : VM F Unit := do
   let (blocks, n) := P.blocks
   let r0 ← bindAndDraw P.variant n SemVmLabels.keccakInPlaceStatement
   let (outV, inPt, inV) ← gkr P.variant n r0
@@ -508,7 +510,7 @@ def verifyPerm (P : Perm) : VM Unit := do
     assertZero (← sum (pad :: hv ++ [value]))
     let ws := weights
     for (h, k) in P.hosts.zipIdx do
-      let g : SegClaims :=
+      let g : SegClaims F :=
         { seg := h.seg, lo := h.strideVars, shared := rI.take h.laneVars, values := [hv.getD k 0],
           -- `BilinearGather::eval`: `eq(r_b, x_<6) Σ_p w_p Σ_j eq(r_w, j) eq(x_≥6, word(p, j))`.
           weights := fun x => do
@@ -550,7 +552,7 @@ def parsePerm (ps : List Nat) : Option Perm :=
   | some (P, []) => if P.ok then some P else none
   | _ => none
 
-def permFamily (ps : List Nat) : Option (VM Unit) := (parsePerm ps).map verifyPerm
+def permFamily (ps : List Nat) : Option (VM F Unit) := (parsePerm ps).map verifyPerm
 
 /-! ## `aligned_link`: `AlignedLinkCo` -/
 
@@ -596,7 +598,7 @@ def columnWord (slotVars entryVars base : Nat) : Nat :=
 
 /-- `AlignedLinkCo::verify_in` after the run's counter word. Exports per host the host's claim
 and then one claim per port on its companion. -/
-def verifyAligned (A : Aligned) : VM Unit := do
+def verifyAligned (A : Aligned) : VM F Unit := do
   -- `bind` of a bound link absorbs nothing.
   let tauB ← challenges 6
   let rhos ← A.hosts.mapM fun h => challenges h.laneVars
@@ -604,14 +606,14 @@ def verifyAligned (A : Aligned) : VM Unit := do
   for (h, rho) in A.hosts.zip rhos do
     let hv ← recv (h.ports.map (·.valWords.length)).sum
     -- `seg_claims`: on the host at `(τ_b, word, ρ)`, on each companion at `(τ_b, column, ρ)`.
-    let host : SegClaims :=
+    let host : SegClaims F :=
       { seg := h.seg, lo := h.strideVars, shared := rho, values := hv,
         weights := fun x => do
           wordWeights (← prod (← eqFactors tauB (x.take 6))) (x.drop 6) (h.ports.flatMap (·.valWords)) }
     claims := claims ++ [← verifyBatch A.bitVars host]
     let mut i := 0
     for p in h.ports do
-      let target : SegClaims :=
+      let target : SegClaims F :=
         { seg := p.target, lo := p.slotVars, shared := rho, values := (hv.drop i).take p.valWords.length,
           weights := fun x => do
             wordWeights (← prod (← eqFactors tauB (x.take 6))) (x.drop 6)
@@ -650,7 +652,7 @@ def parseAligned (ps : List Nat) : Option Aligned :=
   | some (A, []) => if A.ok then some A else none
   | _ => none
 
-def alignedFamily (ps : List Nat) : Option (VM Unit) := (parseAligned ps).map verifyAligned
+def alignedFamily (ps : List Nat) : Option (VM F Unit) := (parseAligned ps).map verifyAligned
 
 -- `Keccak-f[1600]` of the zero state begins with `0xf1258f7940e1dde7` (FIPS 202).
 #guard (keccakPZero 24).getD 0 0 == 0xf1258f7940e1dde7

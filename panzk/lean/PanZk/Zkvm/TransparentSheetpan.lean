@@ -141,7 +141,7 @@ depend on it. -/
 def LSt.exportDst (st : LSt) (c : Lin) : Option Nat :=
   c.terms.findIdx? fun t => st.inputs.any fun (x, s, _) => s == 2 && cellTerm x == t
 
-def LSt.step (st : LSt) : VOp → LSt
+def LSt.step (st : LSt) : VOp bin320 → LSt
   | .input s off =>
     { st with next := st.next + 1, forms := st.forms.push (Aff.cell st.next),
               inputs := st.inputs.push (st.next, s, off) }
@@ -163,7 +163,7 @@ def LSt.step (st : LSt) : VOp → LSt
   | .zero a => { st with rows := st.rows.push (gate {} {} (st.form a).lin (st.exportDst (st.form a).lin)) }
   | .word s off w => { st with words := st.words.push (s, off, w) }
 
-def lower (prog : List VOp) : LSt := prog.foldl LSt.step {}
+def lower (prog : List (VOp bin320)) : LSt := prog.foldl LSt.step {}
 
 /-! ## The meaning of a cell -/
 
@@ -299,7 +299,7 @@ theorem linFold_le (src : LSt) : ∀ (acc : Aff × LSt) (ts : List (Nat × BinEx
 
 theorem push_le (st : LSt) (f : Aff) : st.Le (st.push f) := ⟨fun _ h => h, fun _ h => h, fun _ h => h⟩
 
-theorem step_le (st : LSt) (op : VOp) : st.Le (st.step op) := by
+theorem step_le (st : LSt) (op : VOp bin320) : st.Le (st.step op) := by
   cases op with
   | input s off => exact ⟨fun _ h => h, fun x h => mem_push _ _ _ h, fun _ h => h⟩
   | const c => exact push_le st _
@@ -316,7 +316,7 @@ theorem step_le (st : LSt) (op : VOp) : st.Le (st.step op) := by
   | zero a => exact ⟨fun r h => mem_push _ _ _ h, fun _ h => h, fun _ h => h⟩
   | word s off w => exact ⟨fun _ h => h, fun _ h => h, fun x h => mem_push _ _ _ h⟩
 
-theorem foldl_le : ∀ (prog : List VOp) (st : LSt), st.Le (prog.foldl LSt.step st)
+theorem foldl_le : ∀ (prog : List (VOp bin320)) (st : LSt), st.Le (prog.foldl LSt.step st)
   | [], st => LSt.Le.refl st
   | op :: prog, st => (step_le st op).trans (foldl_le prog (st.step op))
 
@@ -326,11 +326,11 @@ theorem foldl_le : ∀ (prog : List VOp) (st : LSt), st.Le (prog.foldl LSt.step 
 words `w` and streams `S`. -/
 structure Good (fin : LSt) (w : Seg) (S : Streams) : Prop where
   rows : ∀ r ∈ fin.rows.toList, r.Holds dec 6 w
-  inputs : ∀ x ∈ fin.inputs.toList, cellVal w x.1 = extAt S x.2.1 x.2.2
+  inputs : ∀ x ∈ fin.inputs.toList, cellVal w x.1 = extAt (F := bin320) S x.2.1 x.2.2
   words : ∀ x ∈ fin.words.toList, S x.1 x.2.1 = x.2.2
 
 /-- Every form evaluates to the program's value, and every check so far held. -/
-structure Inv (w : Seg) (st : LSt) (vs : VSt) : Prop where
+structure Inv (w : Seg) (st : LSt) (vs : VSt bin320) : Prop where
   ok : vs.ok = true
   len : st.forms.size = vs.regs.length
   val : ∀ i, (st.form i).eval w = vs.x i
@@ -340,8 +340,8 @@ theorem LSt.form_push (st : LSt) (f : Aff) (i : Nat) :
   simp only [LSt.form, LSt.push, Array.getD_eq_getD_getElem?, Array.getElem?_push]
   split <;> simp_all
 
-theorem VSt.x_append (vs : VSt) (v : BinExt320) (i : Nat) :
-    ({ vs with regs := vs.regs ++ [v] } : VSt).x i = if i = vs.regs.length then v else vs.x i := by
+theorem VSt.x_append (vs : VSt bin320) (v : BinExt320) (i : Nat) :
+    ({ vs with regs := vs.regs ++ [v] } : VSt bin320).x i = if i = vs.regs.length then v else vs.x i := by
   simp only [VSt.x, List.getD_eq_getElem?_getD]
   by_cases hlt : i < vs.regs.length
   · rw [ite_eq_right (by omega), List.getElem?_append_left hlt]
@@ -352,7 +352,7 @@ theorem VSt.x_append (vs : VSt) (v : BinExt320) (i : Nat) :
       simp only [List.getElem?_singleton]
       rw [ite_eq_right (by omega)]
 
-theorem Inv.pushF {w : Seg} {st : LSt} {vs : VSt} (h : Inv w st vs) (st' : LSt) (f : Aff)
+theorem Inv.pushF {w : Seg} {st : LSt} {vs : VSt bin320} (h : Inv w st vs) (st' : LSt) (f : Aff)
     (hf' : st'.forms = st.forms.push f) (v : BinExt320) (hf : f.eval w = v) :
     Inv w st' { vs with regs := vs.regs ++ [v] } where
   ok := h.ok
@@ -364,7 +364,7 @@ theorem Inv.pushF {w : Seg} {st : LSt} {vs : VSt} (h : Inv w st vs) (st' : LSt) 
     · exact hf
     · exact h.val i
 
-theorem Inv.pushOf {w : Seg} {st : LSt} {vs : VSt} (h : Inv w st vs) (st' : LSt) (f : Aff)
+theorem Inv.pushOf {w : Seg} {st : LSt} {vs : VSt bin320} (h : Inv w st vs) (st' : LSt) (f : Aff)
     (hfs : st'.forms = st.forms) {v : BinExt320} (hf : f.eval w = v) :
     Inv w (st'.push f) { vs with regs := vs.regs ++ [v] } :=
   h.pushF _ f (by simp only [LSt.push, hfs]) v hf
@@ -406,7 +406,7 @@ theorem bound_eval {fin : LSt} {w : Seg} {S : Streams} (hg : Good fin w S) (st :
     have h2 : a.eval w + cellVal w st.next = 0 := by grind
     exact (eq_of_add_eq_zero h2).symm
 
-theorem linFold_eval {fin : LSt} {w : Seg} {S : Streams} (hg : Good fin w S) (src : LSt) {vs : VSt}
+theorem linFold_eval {fin : LSt} {w : Seg} {S : Streams} (hg : Good fin w S) (src : LSt) {vs : VSt bin320}
     (hsrc : ∀ i, (src.form i).eval w = vs.x i) :
     ∀ (acc : Aff × LSt) (accV : BinExt320) (ts : List (Nat × BinExt320)),
       (linFold src acc ts).2.Le fin → acc.1.eval w = accV →
@@ -419,7 +419,7 @@ theorem linFold_eval {fin : LSt} {w : Seg} {S : Streams} (hg : Good fin w S) (sr
     apply linFold_eval hg src hsrc _ _ ts hle
     simp only [Aff.eval_add, hs, h, hsrc i]
 
-theorem step_inv {fin : LSt} {w : Seg} {S : Streams} (hg : Good fin w S) (st : LSt) (vs : VSt) (op : VOp)
+theorem step_inv {fin : LSt} {w : Seg} {S : Streams} (hg : Good fin w S) (st : LSt) (vs : VSt bin320) (op : VOp bin320)
     (hle : (st.step op).Le fin) (h : Inv w st vs) : Inv w (st.step op) (vstep S vs op) := by
   cases op with
   | input s off =>
@@ -465,7 +465,7 @@ theorem step_inv {fin : LSt} {w : Seg} {S : Streams} (hg : Good fin w S) (st : L
     simpa using hw
 
 theorem foldl_inv {fin : LSt} {w : Seg} {S : Streams} (hg : Good fin w S) :
-    ∀ (prog : List VOp) (st : LSt) (vs : VSt), (prog.foldl LSt.step st).Le fin → Inv w st vs →
+    ∀ (prog : List (VOp bin320)) (st : LSt) (vs : VSt bin320), (prog.foldl LSt.step st).Le fin → Inv w st vs →
       Inv w (prog.foldl LSt.step st) (prog.foldl (vstep S) vs)
   | [], _, _, _, h => h
   | op :: prog, st, vs, hle, h =>
@@ -475,7 +475,7 @@ theorem foldl_inv {fin : LSt} {w : Seg} {S : Streams} (hg : Good fin w S) :
 /-- **Soundness of the lowering.** Rows that hold, input cells that hold
 their stream values and public words that hold on the streams make the
 program accept the streams. -/
-theorem lower_sound (prog : List VOp) (S : Streams) (w : Seg) (hg : Good (lower prog) w S) :
+theorem lower_sound (prog : List (VOp bin320)) (S : Streams) (w : Seg) (hg : Good (lower prog) w S) :
     accepts prog S := by
   have h := foldl_inv hg prog {} ⟨[], true⟩ (LSt.Le.refl _) ⟨rfl, rfl, fun i => by
     show ({} : Aff).eval w = ([] : List BinExt320).getD i 0
@@ -491,13 +491,13 @@ def ceilLog2 (n : Nat) : Nat := if n ≤ 1 then 0 else Nat.log2 (n - 1) + 1
 def laneVars (st : LSt) : Nat := ceilLog2 ((st.next + 63) / 64)
 
 /-- The scalar region of `prog`'s rows, piece-local segment `0`. -/
-def region (prog : List VOp) : Region :=
+def region (prog : List (VOp bin320)) : Region :=
   let st := lower prog
   { seg := 0, laneVars := laneVars st, slotVars := 6, rows := st.rows.toList }
 
 /-- A region that holds on `w`, with inputs and words that hold on `S`. -/
-theorem region_sound (prog : List VOp) (S : Streams) (w : Seg) (hr : (region prog).Holds dec w)
-    (hin : ∀ x ∈ (lower prog).inputs.toList, cellVal w x.1 = extAt S x.2.1 x.2.2)
+theorem region_sound (prog : List (VOp bin320)) (S : Streams) (w : Seg) (hr : (region prog).Holds dec w)
+    (hin : ∀ x ∈ (lower prog).inputs.toList, cellVal w x.1 = extAt (F := bin320) S x.2.1 x.2.2)
     (hw : ∀ x ∈ (lower prog).words.toList, S x.1 x.2.1 = x.2.2) : accepts prog S :=
   lower_sound prog S w ⟨hr.1, hin, hw⟩
 
@@ -574,10 +574,10 @@ theorem litRegion_inst (ps env : List Nat) (r : Region) : (litRegion r).inst ps 
       exact List.map_congr_left fun t _ => litRow_inst ps env t
 
 /-- The template the emitter writes for `prog`. -/
-def tmpl (prog : List VOp) : Tmpl := .one (.region (litRegion (region prog)))
+def tmpl (prog : List (VOp bin320)) : Tmpl := .one (.region (litRegion (region prog)))
 
 /-- The emitted template denotes `prog`'s region and nothing else. -/
-theorem tmpl_piece (prog : List VOp) (ps : List Nat) : (tmpl prog).piece ps = ⟨[.region (region prog)]⟩ := by
+theorem tmpl_piece (prog : List (VOp bin320)) (ps : List Nat) : (tmpl prog).piece ps = ⟨[.region (region prog)]⟩ := by
   simp [tmpl, Tmpl.piece, Many.eval, TItem.inst, litRegion_inst]
 
 /-! ## The transcript schedule -/
@@ -596,8 +596,8 @@ inductive Ev where
 and word count of each absorbing one. An input's cell is its position among
 the inputs (`lower` numbers its cells in program order, so this is the cell
 it gets when it is the first thing a cell is made for). -/
-def steps (prog : List VOp) (cells : List Nat) : List (Option (Nat × Nat) × Ev) :=
-  let rec go : List VOp → List Nat → List (Option (Nat × Nat) × Ev)
+def steps (prog : List (VOp bin320)) (cells : List Nat) : List (Option (Nat × Nat) × Ev) :=
+  let rec go : List (VOp bin320) → List Nat → List (Option (Nat × Nat) × Ev)
     | [], _ => []
     | .input 0 off :: ops, c :: cs => (some (off, 5), .absorb c 1) :: go ops cs
     | .input 1 _ :: ops, c :: cs => (none, .draw c) :: go ops cs
@@ -635,7 +635,7 @@ transcript steps in program order, the pinned words placed by offset. None
 when they do not take every absorbed word once in order, the program reads a
 stream other than the three or checks a word outside stream 0, or it skips
 export values. -/
-def schedule (prog : List VOp) (st : St) : Option (List Ev) :=
+def schedule (prog : List (VOp bin320)) (st : St bin320) : Option (List Ev) :=
   let l := lower prog
   let es := withPins (st.pins.mergeSort fun a b => decide (a.1 ≤ b.1)) (steps prog (l.inputs.toList.map (·.1)))
   if tiles 0 es st.cur.apos && st.consts.isEmpty && l.inputs.toList.all (·.2.1 < 3)

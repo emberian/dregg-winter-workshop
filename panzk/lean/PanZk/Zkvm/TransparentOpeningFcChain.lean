@@ -205,7 +205,7 @@ layer (`fcb_chain`, `fc_table`), which is `finalCodeword` (`finalCodeword_fcS`).
 `1 ≤ logInvRate`, `finalVars + logInvRate < 64` (`openingChecked_fc`) and that the final polynomial lies
 below word `2^64` (`TransparentOpeningFe.openingChecked_finPos`). Hypotheses as
 `TransparentOpeningEntry.opening_chain`'s. -/
-theorem obligations_fc (steps : List Step) (calls : List (Nat × Bool)) (op : Opening) (r : Row)
+theorem obligations_fc (steps : List (Step Dsig.BinField.bin320)) (calls : List (Nat × Bool)) (op : Opening) (r : Row)
     (desc : List Nat) (rootPos claimOff : Nat)
     (hop : op = ⟨bindProg (bindPairs (TransparentEmit.drawnWords calls) rootPos claimOff r.bitVars
       (stateWord r) (rootWord r) (claimWord r) (SemVmTranscript.digestWords r)), openingBook r desc (4 + nRegions steps), openingPlan r, r⟩)

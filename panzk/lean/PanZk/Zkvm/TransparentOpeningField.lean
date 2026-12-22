@@ -771,7 +771,7 @@ arena's claim and proof. The claims region's lane `0` derives with status `0`
 proof's 64 lane values from the arena, folds the lanes by the point's first six coordinates
 (`mleSP`, `laneDot_eq_mleF`) and traps unless the fold is the value (`tri_colsProg`).
 Hypotheses as `TransparentOpeningEntry.opening_chain`'s. -/
-theorem obligations_cols (steps : List Step) (calls : List (Nat × Bool)) (op : Opening) (r : Row)
+theorem obligations_cols (steps : List (Step Dsig.BinField.bin320)) (calls : List (Nat × Bool)) (op : Opening) (r : Row)
     (desc : List Nat) (rootPos claimOff : Nat)
     (hop : op = ⟨bindProg (bindPairs (TransparentEmit.drawnWords calls) rootPos claimOff r.bitVars
       (stateWord r) (rootWord r) (claimWord r) (SemVmTranscript.digestWords r)), openingBook r desc (4 + nRegions steps), openingPlan r, r⟩)
@@ -1118,7 +1118,7 @@ theorem qpEntryMerged_fieldP (E : Env) (pws : List (BitVec 64)) (ar : TxArena) (
 /-- **The field half's records on the header's codeword cell, from the derivation**:
 `TransparentOpeningEntry.opening_field` with the cell the entry passes the field half, the second
 word of the header cell after the stages' headers. Hypotheses as `opening_chain`'s. -/
-theorem opening_fieldP (steps : List Step) (calls : List (Nat × Bool)) (op : Opening) (r : Row)
+theorem opening_fieldP (steps : List (Step Dsig.BinField.bin320)) (calls : List (Nat × Bool)) (op : Opening) (r : Row)
     (desc : List Nat) (rootPos claimOff : Nat)
     (hop : op = ⟨bindProg (bindPairs (TransparentEmit.drawnWords calls) rootPos claimOff r.bitVars
       (stateWord r) (rootWord r) (claimWord r) (SemVmTranscript.digestWords r)), openingBook r desc (4 + nRegions steps), openingPlan r, r⟩)
@@ -1160,7 +1160,7 @@ theorem openingBook_fin (r : Row) (desc : List Nat) (o : Nat) :
 
 /-- **The sum-check end's record, from the derivation**: its sources are `finSrc` of the opening's
 shape, and its record on the header's codeword cell derives with status `0`. -/
-theorem opening_fin (steps : List Step) (calls : List (Nat × Bool)) (op : Opening) (r : Row)
+theorem opening_fin (steps : List (Step Dsig.BinField.bin320)) (calls : List (Nat × Bool)) (op : Opening) (r : Row)
     (desc : List Nat) (rootPos claimOff : Nat)
     (hop : op = ⟨bindProg (bindPairs (TransparentEmit.drawnWords calls) rootPos claimOff r.bitVars
       (stateWord r) (rootWord r) (claimWord r) (SemVmTranscript.digestWords r)), openingBook r desc (4 + nRegions steps), openingPlan r, r⟩)
@@ -1345,7 +1345,7 @@ open Dsig.Spine.BinPcsVerify (sumcheckOk sigmaOf finalEvalOf wEvalOf totalFolds 
 status `0` (`opening_fin`); its run replays the rounds on the arena's messages and coins
 (`roundsAt_coins`) from the advice `sigma` and checks the claim against the advice product
 (`tri_finProg`). -/
-theorem obligations_sumcheck (steps : List Step) (calls : List (Nat × Bool)) (op : Opening) (r : Row)
+theorem obligations_sumcheck (steps : List (Step Dsig.BinField.bin320)) (calls : List (Nat × Bool)) (op : Opening) (r : Row)
     (desc : List Nat) (rootPos claimOff : Nat)
     (hop : op = ⟨bindProg (bindPairs (TransparentEmit.drawnWords calls) rootPos claimOff r.bitVars
       (stateWord r) (rootWord r) (claimWord r) (SemVmTranscript.digestWords r)), openingBook r desc (4 + nRegions steps), openingPlan r, r⟩)

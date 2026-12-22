@@ -493,7 +493,7 @@ accepted run over the real sponge, the opening's entry makes every stage's calls
 `s`'s climb chain, on head `0`, tail `Ks s`, sibling position `0`, the header's queue pointer,
 sibling pointer and sibling count, level `1` and half `2 ^ (h - 1)`, meets `ClimbG`
 (`climb_chain`). Hypotheses as `TransparentOpeningEntry.opening_chain`'s. -/
-theorem opening_climbs (steps : List Step) (calls : List (Nat × Bool)) (op : Opening)
+theorem opening_climbs (steps : List (Step Dsig.BinField.bin320)) (calls : List (Nat × Bool)) (op : Opening)
     (r : Dsig.ConcreteSecurity.BinPcsPlan.Row) (desc : List Nat) (rootPos claimOff : Nat)
     (hop : op = ⟨bindProg (bindPairs (TransparentEmit.drawnWords calls) rootPos claimOff r.bitVars
       (stateWord r) (rootWord r) (claimWord r) (SemVmTranscript.digestWords r)), openingBook r desc (4 + nRegions steps), openingPlan r, r⟩)
@@ -561,7 +561,7 @@ leaves `(2 ^ h + q, d)` of nonempty, increasing positions `q < 2 ^ h`, `rootFrom
 leaves and the stage's siblings as `arenaProof` reads them is the root digest at `rootPos`
 (`opening_climbs`, `climb_root`, `sibsOf_eq`). The queue's contents are what the stage's leaf
 chain checks. Hypotheses as `TransparentOpeningEntry.opening_chain`'s. -/
-theorem opening_roots (steps : List Step) (calls : List (Nat × Bool)) (op : Opening)
+theorem opening_roots (steps : List (Step Dsig.BinField.bin320)) (calls : List (Nat × Bool)) (op : Opening)
     (r : Dsig.ConcreteSecurity.BinPcsPlan.Row) (desc : List Nat) (rootPos claimOff : Nat)
     (hop : op = ⟨bindProg (bindPairs (TransparentEmit.drawnWords calls) rootPos claimOff r.bitVars
       (stateWord r) (rootWord r) (claimWord r) (SemVmTranscript.digestWords r)), openingBook r desc (4 + nRegions steps), openingPlan r, r⟩)

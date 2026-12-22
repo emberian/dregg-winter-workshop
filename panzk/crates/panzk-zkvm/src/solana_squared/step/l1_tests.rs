@@ -91,31 +91,51 @@ fn dir(room: &str) -> std::path::PathBuf {
 }
 
 fn programs(room: &str) -> Vec<u8> {
-    let p = dir(room).join("verifier.vops");
+    programs_in::<BinExt>(room)
+}
+
+/// Lean's programs for proofs in `room` over `E`.
+fn programs_in<E: SemField>(room: &str) -> Vec<u8> {
+    let p = dir(&room_dir::<E>(room)).join("verifier.vops");
     std::fs::read(&p).unwrap_or_else(|e| panic!("{}: {e} (scripts/emit-all panzk/solana-squared-l1)", p.display()))
 }
 
-/// The shapes the emitter reads are the rooms'. With `SSQ_L1_WRITE` set, write them.
+/// The shapes the emitter reads are the rooms', over each field. With `SSQ_L1_WRITE` set, write them.
 #[test]
 fn the_shapes_are_the_rooms() {
-    for (name, room) in ROOMS {
-        for (file, text) in room.shape_files().unwrap() {
-            let path = dir(name).join(file);
-            if std::env::var_os("SSQ_L1_WRITE").is_some() {
-                std::fs::create_dir_all(dir(name)).unwrap();
-                std::fs::write(&path, &text).unwrap();
+    fn of<E: SemField>() {
+        for (name, room) in ROOMS {
+            let at = dir(&room_dir::<E>(name));
+            for (file, text) in room.shape_files_in::<E>().unwrap() {
+                let path = at.join(file);
+                if std::env::var_os("SSQ_L1_WRITE").is_some() {
+                    std::fs::create_dir_all(&at).unwrap();
+                    std::fs::write(&path, &text).unwrap();
+                }
+                let committed = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+                assert!(committed == text, "{}: run with SSQ_L1_WRITE=1 and emit the programs again", path.display());
             }
-            let committed = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-            assert!(committed == text, "{name}/{file}: run with SSQ_L1_WRITE=1 and emit the programs again");
         }
     }
+    of::<BinExt>();
+    of::<dsig_binfield::BinExt192>();
 }
 
 /// Batches of either size pass the machine in calls that fit a transaction, all in one room under one key.
 #[test]
 fn a_batch_is_checked_a_piece_at_a_time() {
+    pieces::<BinExt>(Opening1::EVERYDAY);
+}
+
+/// The same over `GF(2^192)` at the Common128 target, by the programs of that field.
+#[test]
+fn a_batch_over_192_bits_is_checked_a_piece_at_a_time() {
+    pieces::<dsig_binfield::BinExt192>(Opening1::COMMON);
+}
+
+fn pieces<E: SemField>(opening: Opening1) {
     for (name, room) in ROOMS {
-        let (programs, counts) = (programs(name), room.counts().unwrap());
+        let (programs, counts) = (programs_in::<E>(name), room.counts().unwrap());
         let sizes: &[u64] = match name {
             "small" => &[0, 1],
             "large" | "open" => &[1, 10],
@@ -127,7 +147,7 @@ fn a_batch_is_checked_a_piece_at_a_time() {
             // In the room for every item, once with each and once with none of the others.
             let b = batch_of(*n, name == "open" && i == 0);
             let acts = b.acts;
-            let (p, _) = b.prove_l1(&counts, [i as u8; 32]).unwrap();
+            let (p, _) = b.prove_l1_in::<E>(opening, &counts, [i as u8; 32]).unwrap();
             let proved = t.elapsed();
             let of_this = p.key(&programs).unwrap();
             assert!(key.replace(of_this.clone()).is_none_or(|k| k == of_this), "a room has one key");
@@ -136,22 +156,32 @@ fn a_batch_is_checked_a_piece_at_a_time() {
             // The proof written 450 words before each call: the check keeps up with it, and what the transcript took stays.
             let beside = check_in(&of_this, &words, 1_300_000, Some(450)).unwrap();
             assert!(beside.calls >= words.len().div_ceil(450) && beside.calls <= all.calls + words.len().div_ceil(450));
-            println!("{name}, {} actions: proved in {proved:?}, {} bytes ({} absorbed), key {} bytes; {all:?}; beside its words {} calls", acts, 8 * words.len(), 8 * of_this[machine::k::ABSORBED], 8 * of_this.len(), beside.calls);
+            println!("{name}, {} actions over {} bits at {:?}: proved in {proved:?}, {} bytes ({} absorbed), key {} bytes; {all:?}; beside its words {} calls", acts, E::BITS, opening.target, 8 * words.len(), 8 * of_this[machine::k::ABSORBED], 8 * of_this.len(), beside.calls);
             println!("  {:?}", dsig_solana_wire::semvm::key::profile(&of_this).unwrap());
         }
     }
     // A room for no deposit in the way has none.
-    assert!(batch_of(1, true).prove_l1(&ROOMS[1].1.counts().unwrap(), [0; 32]).is_err());
-    assert!(batch(1).prove_l1(&Room { legs: 2, ..ROOMS[0].1 }.counts().unwrap(), [0; 32]).is_err());
+    assert!(batch_of(1, true).prove_l1_in::<E>(opening, &ROOMS[1].1.counts().unwrap(), [0; 32]).is_err());
+    assert!(batch(1).prove_l1_in::<E>(opening, &Room { legs: 2, ..ROOMS[0].1 }.counts().unwrap(), [0; 32]).is_err());
 }
 
 /// A changed word is refused, by the check that reads it: the prover grinds again after its change, so that the transcript is one a
 /// verifier takes up to the word's own check.
 #[test]
 fn a_changed_word_is_refused_where_it_is_read() {
+    changed_words::<BinExt>(Opening1::EVERYDAY);
+}
+
+/// The same over `GF(2^192)` at the Common128 target.
+#[test]
+fn a_changed_word_over_192_bits_is_refused_where_it_is_read() {
+    changed_words::<dsig_binfield::BinExt192>(Opening1::COMMON);
+}
+
+fn changed_words<E: SemField>(opening: Opening1) {
     let room = ROOMS[0];
-    let (p, _) = batch(1).prove_l1(&room.1.counts().unwrap(), [9; 32]).unwrap();
-    let mut key = p.key(&programs(room.0)).unwrap();
+    let (p, _) = batch(1).prove_l1_in::<E>(opening, &room.1.counts().unwrap(), [9; 32]).unwrap();
+    let mut key = p.key(&programs_in::<E>(room.0)).unwrap();
     // No grinding: what the program checks of the drawn word is that its low bits are zero.
     let ops = key[machine::k::OPS] as usize;
     let unit = |key: &[u64], i: usize| (key[ops + i / 4] >> (16 * (i % 4))) as u16;
@@ -179,7 +209,7 @@ fn a_changed_word_is_refused_where_it_is_read() {
     // Everything the prover sends before the queries: rounds, values and links of each coprocessor, the claim batch, the opening's
     // sum-check and its final polynomial's low half. A root of an inner tree is absorbed there too and is the trees' to check.
     let roots: Vec<usize> = (1..key[machine::k::STAGES] as usize).map(|s| key[machine::k::STAGE_ROOTS + s] as usize).collect();
-    for i in (header..last + 5 * 64).step_by(211).filter(|i| !roots.iter().any(|r| (*r..r + 4).contains(i))) {
+    for i in (header..last + E::WORDS * 64).step_by(211).filter(|i| !roots.iter().any(|r| (*r..r + 4).contains(i))) {
         assert_eq!(refused(i, i as u32 % 64), (machine::PROGRAM, Refused::Program), "word {i} of {absorbed}");
     }
     // The root before and after, the instance, a digest: the program ties the statement to the table.

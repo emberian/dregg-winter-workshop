@@ -1272,7 +1272,7 @@ theorem openingBook_frob (r : Row) (desc : List Nat) (o : Nat) :
 
 /-- **A field region's sources, from the emitter's check**: the book's sources with the id of the
 opening's source `3 + 2 · stages + j` are that source. -/
-theorem opening_srcAt (steps : List Step) (calls : List (Nat × Bool)) (op : Opening) (r : Row)
+theorem opening_srcAt (steps : List (Step Dsig.BinField.bin320)) (calls : List (Nat × Bool)) (op : Opening) (r : Row)
     (desc : List Nat) (rootPos claimOff : Nat)
     (hop : op = ⟨bindProg (bindPairs (TransparentEmit.drawnWords calls) rootPos claimOff r.bitVars
       (stateWord r) (rootWord r) (claimWord r) (SemVmTranscript.digestWords r)), openingBook r desc (4 + nRegions steps), openingPlan r, r⟩)
@@ -1305,7 +1305,7 @@ calls the weight region's first lane (`tri_colsW`) on the claim's coordinates af
 the weight `1` (`wStart`); along the chain (`w_chain`) the advice cell holds the sum of the `320`
 terms, which is `wEvalOf` (`wEvalOf_gSum`), with the sum-check's coins the arena's
 (`TransparentOpeningField.roundsAt_coins`). Hypotheses as `TransparentOpeningEntry.opening_chain`'s. -/
-theorem obligations_w (steps : List Step) (calls : List (Nat × Bool)) (op : Opening) (r : Row)
+theorem obligations_w (steps : List (Step Dsig.BinField.bin320)) (calls : List (Nat × Bool)) (op : Opening) (r : Row)
     (desc : List Nat) (rootPos claimOff : Nat)
     (hop : op = ⟨bindProg (bindPairs (TransparentEmit.drawnWords calls) rootPos claimOff r.bitVars
       (stateWord r) (rootWord r) (claimWord r) (SemVmTranscript.digestWords r)), openingBook r desc (4 + nRegions steps), openingPlan r, r⟩)

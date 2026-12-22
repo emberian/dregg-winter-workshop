@@ -444,7 +444,7 @@ attribute [local irreducible] TransparentEmit.driverSrc TransparentReplay.replay
   TransparentReplay.finishSrc
 
 /-- The book's source whose id is that of the opening's `i`-th region is that region. -/
-theorem book_opening_at (steps : List Step) (calls : List (Nat × Bool)) (op : Opening)
+theorem book_opening_at (steps : List (Step Dsig.BinField.bin320)) (calls : List (Nat × Bool)) (op : Opening)
     (hids : ∀ i (hi : i < op.book.srcs.length), op.book.srcs[i].regionId = 4 + nRegions steps + i)
     (hsize : nRegions steps + 4 + op.book.srcs.length < 2 ^ 64) (i : Nat) (hi : i < op.book.srcs.length) :
     ∀ src ∈ (book steps calls op).srcs, BitVec.ofNat 64 src.regionId = BitVec.ofNat 64 (4 + nRegions steps + i) →
@@ -495,7 +495,7 @@ theorem openingBook_src1 (r : Row) (desc : List Nat) (o : Nat) :
 in an accepted run over the real sponge (`hder`, `hreg`, `hsel`, `hstatus`), the book's sources with
 the opening's base id are the bound merged entry with the opening's query-phase entry
 (`qpEntryMerged`, every check on), and a record of it derives with status `0`. -/
-theorem opening_entry (steps : List Step) (calls : List (Nat × Bool)) (op : Opening) (r : Row)
+theorem opening_entry (steps : List (Step Dsig.BinField.bin320)) (calls : List (Nat × Bool)) (op : Opening) (r : Row)
     (desc : List Nat) (rootPos claimOff : Nat)
     (hop : op = ⟨bindProg (bindPairs (TransparentEmit.drawnWords calls) rootPos claimOff r.bitVars
       (stateWord r) (rootWord r) (claimWord r) (SemVmTranscript.digestWords r)), openingBook r desc (4 + nRegions steps), openingPlan r, r⟩)
@@ -559,7 +559,7 @@ sponge from the 25 words at the arena's state cell.
 
 Who discharges the hypotheses: `hop` and `hchk` are how `TransparentEmit.emit` builds and checks
 the book; `hder`, `hreg`, `hsel`, `hstatus` as in `TransparentDuplex.driver_sound_real`. -/
-theorem opening_chain (steps : List Step) (calls : List (Nat × Bool)) (op : Opening) (r : Row)
+theorem opening_chain (steps : List (Step Dsig.BinField.bin320)) (calls : List (Nat × Bool)) (op : Opening) (r : Row)
     (desc : List Nat) (rootPos claimOff : Nat)
     (hop : op = ⟨bindProg (bindPairs (TransparentEmit.drawnWords calls) rootPos claimOff r.bitVars
       (stateWord r) (rootWord r) (claimWord r) (SemVmTranscript.digestWords r)), openingBook r desc (4 + nRegions steps), openingPlan r, r⟩)
@@ -609,7 +609,7 @@ theorem opening_chain (steps : List Step) (calls : List (Nat × Bool)) (op : Ope
 /-- **The open lemma `coins`, from the derivation**: from any sponge state whose lanes are the 25
 words at the arena's state cell, the coins the bound verifier draws on the proof the arena holds
 are the arena's copies (`coinsAt`). Hypotheses as `opening_chain`'s. -/
-theorem obligations_coins (steps : List Step) (calls : List (Nat × Bool)) (op : Opening) (r : Row)
+theorem obligations_coins (steps : List (Step Dsig.BinField.bin320)) (calls : List (Nat × Bool)) (op : Opening) (r : Row)
     (desc : List Nat) (rootPos claimOff : Nat)
     (hop : op = ⟨bindProg (bindPairs (TransparentEmit.drawnWords calls) rootPos claimOff r.bitVars
       (stateWord r) (rootWord r) (claimWord r) (SemVmTranscript.digestWords r)), openingBook r desc (4 + nRegions steps), openingPlan r, r⟩)
@@ -631,7 +631,7 @@ theorem obligations_coins (steps : List Step) (calls : List (Nat × Bool)) (op :
 /-- **The open lemma `nonce`, from the derivation**: with no grinding, the nonce of the proof the
 arena holds is `0`. The opening's entry (`opening_entry`) checks it (`qpEntryMerged_nonce`), and a
 status-`0` run of the entry satisfies the check (`entry_tri`). Hypotheses as `opening_chain`'s. -/
-theorem obligations_nonce (steps : List Step) (calls : List (Nat × Bool)) (op : Opening) (r : Row)
+theorem obligations_nonce (steps : List (Step Dsig.BinField.bin320)) (calls : List (Nat × Bool)) (op : Opening) (r : Row)
     (desc : List Nat) (rootPos claimOff : Nat)
     (hop : op = ⟨bindProg (bindPairs (TransparentEmit.drawnWords calls) rootPos claimOff r.bitVars
       (stateWord r) (rootWord r) (claimWord r) (SemVmTranscript.digestWords r)), openingBook r desc (4 + nRegions steps), openingPlan r, r⟩)
@@ -657,7 +657,7 @@ theorem obligations_nonce (steps : List Step) (calls : List (Nat × Bool)) (op :
 accepted run over the real sponge, the opening's entry calls each region of the field half (base
 `4 + nRegions steps + 3 + 2 · folds`, `SpTri.FieldCallsP`), and each call's record derives with
 status `0`. Hypotheses as `opening_chain`'s. -/
-theorem opening_field (steps : List Step) (calls : List (Nat × Bool)) (op : Opening) (r : Row)
+theorem opening_field (steps : List (Step Dsig.BinField.bin320)) (calls : List (Nat × Bool)) (op : Opening) (r : Row)
     (desc : List Nat) (rootPos claimOff : Nat)
     (hop : op = ⟨bindProg (bindPairs (TransparentEmit.drawnWords calls) rootPos claimOff r.bitVars
       (stateWord r) (rootWord r) (claimWord r) (SemVmTranscript.digestWords r)), openingBook r desc (4 + nRegions steps), openingPlan r, r⟩)
@@ -684,7 +684,7 @@ accepted run over the real sponge, the book's sources with the claims region's i
 `colsSrc` of the opening's shape, and its lane `0` on the first claim's point and lane words (weight
 `1`, the codeword table at some cell `p`) derives with status `0`. Hypotheses as
 `opening_chain`'s. -/
-theorem opening_cols (steps : List Step) (calls : List (Nat × Bool)) (op : Opening) (r : Row)
+theorem opening_cols (steps : List (Step Dsig.BinField.bin320)) (calls : List (Nat × Bool)) (op : Opening) (r : Row)
     (desc : List Nat) (rootPos claimOff : Nat)
     (hop : op = ⟨bindProg (bindPairs (TransparentEmit.drawnWords calls) rootPos claimOff r.bitVars
       (stateWord r) (rootWord r) (claimWord r) (SemVmTranscript.digestWords r)), openingBook r desc (4 + nRegions steps), openingPlan r, r⟩)

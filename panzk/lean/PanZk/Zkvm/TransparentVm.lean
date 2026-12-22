@@ -2,7 +2,9 @@ import PanZk.Zkvm.TransparentRun
 
 /-! # Writing a child's verifier against its transcript
 
-`VM` is the monad a coprocessor's transparent verifier is written in. It
+`VM F` is the monad a coprocessor's transparent verifier is written in, for
+proofs over the challenge field `F` (`bin320`: five words a value; `bin192`:
+three). It
 plays the part `dsig_slab::hidden::Algebra` and `BinTranscript` play in Rust:
 `recv` is a value the prover sent (absorbed), `challenge` a drawn value, and
 `mul`, `lin`, `assertZero` the verifier's arithmetic and checks. Running a
@@ -21,10 +23,10 @@ so stream offsets are fixed when the book is emitted:
   consecutive draws are consecutive words even across a call boundary;
 * stream 2 holds what a run exports to the rest of the book (its table claims
   and public-matrix claims) and what it takes as given from there, each field
-  value in six words (`exportWords`): its five limbs, then a word no program
-  reads. Every exports offset is then a multiple of six, a whole number of
-  cells, so two runs whose programs differ only in where their exports start
-  have equal programs relative to their origins. -/
+  value in `exportWords F = F.words + 1` words: its limbs, then a word no
+  program reads. Both fields have an odd number of limbs, so every exports
+  offset is a whole number of cells, and two runs whose programs differ only in
+  where their exports start have equal programs relative to their origins. -/
 
 namespace PanZk.Zkvm.TransparentVm
 
@@ -46,9 +48,9 @@ structure Cursor where
   sblocks : Nat := 0
   deriving Repr, DecidableEq, Inhabited
 
-structure St where
+structure St (F : ChallengeField) where
   /-- The program, last step first. -/
-  rops : List VOp := []
+  rops : List (VOp F) := []
   nreg : Nat := 0
   cur : Cursor := {}
   /-- The duplex calls, last first: block length and whether drawn from. -/
@@ -64,18 +66,20 @@ structure St where
   closing step to check each. -/
   consts : List (Nat × Bool) := []
 
-def St.prog (st : St) : List VOp := st.rops.reverse
-def St.calls (st : St) : List (Nat × Bool) := st.rcalls.reverse
+variable {F : ChallengeField}
 
-abbrev VM := StateM St
+def St.prog (st : St F) : List (VOp F) := st.rops.reverse
+def St.calls (st : St F) : List (Nat × Bool) := st.rcalls.reverse
+
+abbrev VM (F : ChallengeField) := StateM (St F)
 
 /-- A field value of the program under construction. -/
 abbrev V := Nat
 
-def value (op : VOp) : VM V :=
+def value (op : VOp F) : VM F V :=
   modifyGet fun st => (st.nreg, { st with rops := op :: st.rops, nreg := st.nreg + 1 })
 
-def check (op : VOp) : VM Unit := modify fun st => { st with rops := op :: st.rops }
+def check (op : VOp F) : VM F Unit := modify fun st => { st with rops := op :: st.rops }
 
 /-- `Duplex::absorb` on the position: the cursor after it and the call it
 makes, `[(16, false)]` when it flushes a full block. -/
@@ -98,19 +102,19 @@ def Cursor.align (c : Cursor) : Cursor × List (Nat × Bool) :=
     if !c.squeezing && c.pend > 0 then [(c.pend, false)] else [])
 
 /-- `Duplex::absorb`: the absorbed word's offset in stream 0. -/
-def tickAbsorb : VM Nat := modifyGet fun st =>
+def tickAbsorb : VM F Nat := modifyGet fun st =>
   (st.cur.apos, { st with cur := st.cur.absorb.1, rcalls := st.cur.absorb.2.reverse ++ st.rcalls })
 
 /-- `Duplex::draw`: the drawn word's offset in stream 1. -/
-def tickDraw : VM Nat := modifyGet fun st =>
+def tickDraw : VM F Nat := modifyGet fun st =>
   (st.cur.draw.1, { st with cur := st.cur.draw.2.1, rcalls := st.cur.draw.2.2.reverse ++ st.rcalls })
 
 /-- `Duplex::align`. -/
-def align : VM Unit := modify fun st =>
+def align : VM F Unit := modify fun st =>
   { st with cur := st.cur.align.1, rcalls := st.cur.align.2.reverse ++ st.rcalls }
 
 /-- Absorb a word the schedule fixes (a header word, a run counter, a count). -/
-def absorbConst (w : BitVec 64) : VM Unit := do
+def absorbConst (w : BitVec 64) : VM F Unit := do
   let off ← tickAbsorb
   check (.word 0 off w)
 
@@ -118,113 +122,172 @@ def absorbConst (w : BitVec 64) : VM Unit := do
 programs are otherwise equal (a run's index, a segment's index): the program
 does not check it, so equal runs share one region, and `St.pins` records it
 for the emitter's step of pinned words. -/
-def absorbPinned (w : BitVec 64) : VM Unit := do
+def absorbPinned (w : BitVec 64) : VM F Unit := do
   let off ← tickAbsorb
   modify fun st => { st with pins := (off, w) :: st.pins }
 
 /-- Absorb `n` words this program does not constrain; their first offset. -/
-def absorbFree (n : Nat) : VM Nat := do
+def absorbFree (n : Nat) : VM F Nat := do
   let off := (← get).cur.apos
   for _ in List.range n do
     let _ ← tickAbsorb
   return off
 
-/-- A field value the prover sent: five absorbed words. -/
-def recv1 : VM V := do
-  let off ← absorbFree 5
+/-- A field value the prover sent: `F.words` absorbed words. -/
+def recv1 : VM F V := do
+  let off ← absorbFree F.words
   value (.input 0 off)
 
-def recv (n : Nat) : VM (List V) := (List.range n).mapM fun _ => recv1
+def recv (n : Nat) : VM F (List V) := (List.range n).mapM fun _ => recv1
 
 /-- Draw `n` words; the first one's offset in stream 1. -/
-def drawWords (n : Nat) : VM Nat := do
+def drawWords (n : Nat) : VM F Nat := do
   let off ← tickDraw
   for _ in List.range (n - 1) do
     let _ ← tickDraw
   return off
 
-/-- A drawn field value: five drawn words. -/
-def challenge : VM V := do
-  let off ← drawWords 5
+/-- A drawn field value: `F.words` drawn words. -/
+def challenge : VM F V := do
+  let off ← drawWords F.words
   value (.input 1 off)
 
-def challenges (n : Nat) : VM (List V) := (List.range n).mapM fun _ => challenge
+def challenges (n : Nat) : VM F (List V) := (List.range n).mapM fun _ => challenge
 
-def const (c : BinExt320) : VM V := value (.const c)
-def lin (c : BinExt320) (ts : List (V × BinExt320)) : VM V := value (.lin c ts)
-def add (a b : V) : VM V := lin 0 [(a, 1), (b, 1)]
-def sum (xs : List V) : VM V := lin 0 (xs.map fun x => (x, 1))
-def scale (k : BinExt320) (a : V) : VM V := lin 0 [(a, k)]
-def mul (a b : V) : VM V := value (.mul a b)
-def assertZero (a : V) : VM Unit := check (.zero a)
-def assertEq (a b : V) : VM Unit := do assertZero (← add a b)
+def const (c : F.E) : VM F V := value (.const c)
+def lin (c : F.E) (ts : List (V × F.E)) : VM F V := value (.lin c ts)
+def add (a b : V) : VM F V := lin 0 [(a, 1), (b, 1)]
+def sum (xs : List V) : VM F V := lin 0 (xs.map fun x => (x, 1))
+def scale (k : F.E) (a : V) : VM F V := lin 0 [(a, k)]
+def mul (a b : V) : VM F V := value (.mul a b)
+def assertZero (a : V) : VM F Unit := check (.zero a)
+def assertEq (a b : V) : VM F Unit := do assertZero (← add a b)
 
-/-- The words a field value takes in the exports stream: five limbs and one
+/-- The words a field value takes in the exports stream: its limbs and one
 unread word, so that every value starts on a cell. -/
-def exportWords : Nat := 6
+def exportWords (F : ChallengeField) : Nat := F.words + 1
+
+theorem exportWords_bin320 : exportWords bin320 = 6 := rfl
+theorem exportWords_bin192 : exportWords bin192 = 4 := rfl
+
+/-- A value of the field is drawn from one block of the duplex: at most 17 words, so the words of a value drawn after
+an absorb are consecutive words of one call's output. Both fields proofs are made over are such. -/
+class OneBlock (F : ChallengeField) : Prop where
+  words_le : F.words ≤ 17
+
+instance : OneBlock bin320 := ⟨by decide⟩
+instance : OneBlock bin192 := ⟨by decide⟩
 
 /-- The next field value of the exports stream, taken as given. -/
-def given : VM V := do
-  let off ← modifyGet fun st => (st.epos, { st with epos := st.epos + exportWords })
+def given : VM F V := do
+  let off ← modifyGet fun st => (st.epos, { st with epos := st.epos + exportWords F })
   value (.input 2 off)
 
 /-- State that the next field value of the exports stream is `v`. -/
-def export1 (v : V) : VM Unit := do assertEq (← given) v
+def export1 (v : V) : VM F Unit := do assertEq (← given) v
 
-def «export» (vs : List V) : VM Unit := vs.forM export1
+def «export» (vs : List V) : VM F Unit := vs.forM export1
 
 /-- Pass the next field value of the exports stream, which must be the
 constant `b`, without reading it: a coordinate of a lifted claim that the
 closing step checks (`TransparentClosing.claimPoint`). `St.consts` records it,
 and the emitter writes no book unless the closing step checks it. -/
-def skipExport (b : Bool) : VM Unit :=
-  modify fun st => { st with epos := st.epos + exportWords, consts := (st.epos, b) :: st.consts }
+def skipExport (b : Bool) : VM F Unit :=
+  modify fun st => { st with epos := st.epos + exportWords F, consts := (st.epos, b) :: st.consts }
 
 /-- `eq(x, y) = Π_i (1 + x_i + y_i)` in characteristic two. -/
-def eqEval (xs ys : List V) : VM V := do
+def eqEval (xs ys : List V) : VM F V := do
   let mut acc ← const 1
   for (x, y) in xs.zip ys do
     acc ← mul acc (← lin 1 [(x, 1), (y, 1)])
   return acc
 
-/-- `dsig_field`'s interpolation node `i` (`BinExt::domain_node`). -/
-def node (i : Nat) : BinExt320 := BinExt320.ofWords i 0 0 0 0
+/-- `dsig_field`'s interpolation node `i` (`BinExt::domain_node`): the element `i` of the base field. -/
+def node (i : Nat) : F.E := F.base i
+
+theorem node_bin320 (i : Nat) : node (F := bin320) i = BinExt320.ofWords i 0 0 0 0 := rfl
 
 /-- `1 / Π_{j ≠ i} (node i + node j)` over the nodes `0 .. d`. -/
-def lagrangeWeights (d : Nat) : List BinExt320 :=
+def lagrangeWeights (F : ChallengeField) (d : Nat) : List F.E :=
   (List.range (d + 1)).map fun i =>
-    BinExt320.inv (((List.range (d + 1)).filter (· != i)).foldl (fun acc j => acc * (node i + node j)) 1)
+    F.inv (((List.range (d + 1)).filter (· != i)).foldl (fun acc j => acc * (node i + node j)) 1)
 
-/-- `lagrangeWeights d` for `d < 32`, each computed once, at its first use: an
-inversion in `BinExt320` takes about half a second in the interpreter that runs
+/-- `lagrangeWeights F d` for `d < 32`, each computed at its first use: an
+inversion in `GF(2^320)` takes about half a second in the interpreter that runs
 the emitter, and every round of a sum-check needs the weights of its degree. -/
-def lagrangeCache : Array (Thunk (List BinExt320)) :=
-  (Array.range 32).map fun d => Thunk.mk fun _ => lagrangeWeights d
+def lagrangeThunks (F : ChallengeField) : Array (Thunk (List F.E)) :=
+  (Array.range 32).map fun d => Thunk.mk fun _ => lagrangeWeights F d
 
-/-- `lagrangeWeights`, read from `lagrangeCache` when it holds the degree. -/
-def cachedWeights (d : Nat) : List BinExt320 :=
-  match lagrangeCache[d]? with
-  | some w => w.get
-  | none => lagrangeWeights d
+theorem lagrangeThunks_get (F : ChallengeField) (d : Nat) (w : Thunk (List F.E))
+    (h : (lagrangeThunks F)[d]? = some w) : w.get = lagrangeWeights F d := by
+  unfold lagrangeThunks at h
+  simp only [Array.getElem?_map, Array.getElem?_range, Option.map_eq_some_iff] at h
+  obtain ⟨d', h1, rfl⟩ := h
+  split at h1 <;> simp_all [Thunk.get]
 
-theorem cachedWeights_eq (d : Nat) : cachedWeights d = lagrangeWeights d := by
-  unfold cachedWeights lagrangeCache
+/-- The thunks of the two fields proofs are made over, each array built once. -/
+def lagrangeCache320 : Array (Thunk (List bin320.E)) := lagrangeThunks bin320
+def lagrangeCache192 : Array (Thunk (List bin192.E)) := lagrangeThunks bin192
+
+/-- Whether `F` is `G`, by their data: the modulus, the width and the generator. -/
+def sameField (F G : ChallengeField) : Decidable (F = G) :=
+  if h1 : F.m.low = G.m.low then
+    if h2 : F.bits = G.bits then
+      if h3 : F.generator.1 = G.generator.1 then
+        isTrue (by
+          obtain ⟨⟨fl, _⟩, _, _, _, ⟨fg, _⟩, _⟩ := F
+          obtain ⟨⟨gl, _⟩, _, _, _, ⟨gg, _⟩, _⟩ := G
+          dsimp only at h1 h2 h3
+          subst h1 h2 h3
+          rfl)
+      else isFalse fun e => h3 (by subst e; rfl)
+    else isFalse fun e => h2 (by subst e; rfl)
+  else isFalse fun e => h1 (by subst e; rfl)
+
+/-- `lagrangeWeights`, read from the field's cache when it holds the degree. -/
+def cachedWeights (F : ChallengeField) (d : Nat) : List F.E :=
+  match sameField F bin320 with
+  | isTrue h => h ▸ (match lagrangeCache320[d]? with
+    | some w => w.get
+    | none => lagrangeWeights bin320 d)
+  | isFalse _ =>
+    match sameField F bin192 with
+    | isTrue h => h ▸ (match lagrangeCache192[d]? with
+      | some w => w.get
+      | none => lagrangeWeights bin192 d)
+    | isFalse _ => lagrangeWeights F d
+
+theorem cachedWeights_eq (F : ChallengeField) (d : Nat) : cachedWeights F d = lagrangeWeights F d := by
+  unfold cachedWeights
   split
-  · next w h =>
-    simp only [Array.getElem?_map, Array.getElem?_range, Option.map_eq_some_iff] at h
-    obtain ⟨d', h1, rfl⟩ := h
-    split at h1 <;> simp_all [Thunk.get]
-  · rfl
+  · next h _ =>
+    subst h
+    show (match lagrangeCache320[d]? with
+      | some w => w.get
+      | none => lagrangeWeights bin320 d) = _
+    split
+    · next w hw => exact lagrangeThunks_get bin320 d w hw
+    · rfl
+  · split
+    · next h _ =>
+      subst h
+      show (match lagrangeCache192[d]? with
+        | some w => w.get
+        | none => lagrangeWeights bin192 d) = _
+      split
+      · next w hw => exact lagrangeThunks_get bin192 d w hw
+      · rfl
+    · rfl
 
 /-- `dsig_field::sumcheck::reduce_round`: the round polynomial of degree `d`
 with message `[p(0), p(node 2), .., p(node d)]` and `p(1) = claim + p(0)`,
 evaluated at `r`. -/
-def reduceRound (d : Nat) (claim : V) (msg : List V) (r : V) : VM V := do
+def reduceRound (d : Nat) (claim : V) (msg : List V) (r : V) : VM F V := do
   let p1 ← add claim (msg.getD 0 0)
   let ys := [msg.getD 0 0, p1] ++ msg.drop 1
   let ds ← (List.range (d + 1)).mapM fun j => lin (node j) [(r, 1)]
-  let ws := cachedWeights d
-  let mut terms : List (V × BinExt320) := []
+  let ws := cachedWeights F d
+  let mut terms : List (V × F.E) := []
   for i in List.range (d + 1) do
     let mut acc := ys.getD i 0
     for j in (List.range (d + 1)).filter (· != i) do
@@ -234,7 +297,7 @@ def reduceRound (d : Nat) (claim : V) (msg : List V) (r : V) : VM V := do
 
 /-- `dsig_slab::hidden::verify_rounds` in the transparent mode: `vars` rounds
 of degree `d` against `claim`; the point and the reduced claim. -/
-def verifyRounds (claim : V) (vars d : Nat) : VM (List V × V) := do
+def verifyRounds (claim : V) (vars d : Nat) : VM F (List V × V) := do
   let mut claim := claim
   let mut point : List V := []
   for _ in List.range vars do
@@ -247,7 +310,7 @@ def verifyRounds (claim : V) (vars d : Nat) : VM (List V × V) := do
 /-- `dsig_slab::hidden::verify_quad_rounds`: messages `(c0, c2)` of
 `g = c0 + c1 X + c2 X^2` with `c1 = claim + c2`, so
 `g(r) = c0 + (claim + c2 + c2 r) r`. -/
-def verifyQuadRounds (claim : V) (vars : Nat) : VM (List V × V) := do
+def verifyQuadRounds (claim : V) (vars : Nat) : VM F (List V × V) := do
   let mut claim := claim
   let mut point : List V := []
   for _ in List.range vars do
@@ -260,6 +323,6 @@ def verifyQuadRounds (claim : V) (vars : Nat) : VM (List V × V) := do
   return (point, claim)
 
 /-- Run `m` from the duplex position `cur`. -/
-def build {α : Type} (cur : Cursor) (m : VM α) : α × St := m.run { cur }
+def build {α : Type} (cur : Cursor) (m : VM F α) : α × St F := m.run { cur }
 
 end PanZk.Zkvm.TransparentVm

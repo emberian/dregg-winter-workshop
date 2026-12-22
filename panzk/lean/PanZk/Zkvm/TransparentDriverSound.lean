@@ -222,7 +222,7 @@ end Sat
 
 attribute [local irreducible] driverSrc replaySrc runSrc finishSrc SP.regionC
 
-theorem mem_book (steps : List Step) (calls : List (Nat × Bool)) (op : Opening) (src : SemSrc)
+theorem mem_book (steps : List (Step Dsig.BinField.bin320)) (calls : List (Nat × Bool)) (op : Opening) (src : SemSrc)
     (h : src ∈ (book steps calls op).srcs) :
     src = driverSrc (stepCalls steps) (1 + nRegions steps) calls ∨
       (∃ i, ∃ hi : i < nRegions steps,
@@ -252,7 +252,7 @@ theorem mem_book (steps : List Step) (calls : List (Nat × Bool)) (op : Opening)
 /-- Every region id of the book is below the book's region count, when the
 opening's regions are numbered from `4 + nRegions steps` below that plus their
 count. -/
-theorem book_regionId (steps : List Step) (calls : List (Nat × Bool)) (op : Opening)
+theorem book_regionId (steps : List (Step Dsig.BinField.bin320)) (calls : List (Nat × Bool)) (op : Opening)
     (hdense : ∀ s ∈ op.book.srcs, 4 + nRegions steps ≤ s.regionId ∧
       s.regionId < 4 + nRegions steps + op.book.srcs.length) (src : SemSrc)
     (h : src ∈ (book steps calls op).srcs) : src.regionId < 4 + nRegions steps + op.book.srcs.length := by
@@ -265,7 +265,7 @@ theorem book_regionId (steps : List Step) (calls : List (Nat × Bool)) (op : Ope
   · exact (hdense src hs).2
 
 /-- A region id below `2 ^ 64` names the source whose id it is. -/
-theorem book_id_eq (steps : List Step) (calls : List (Nat × Bool)) (op : Opening)
+theorem book_id_eq (steps : List (Step Dsig.BinField.bin320)) (calls : List (Nat × Bool)) (op : Opening)
     (hdense : ∀ s ∈ op.book.srcs, 4 + nRegions steps ≤ s.regionId ∧
       s.regionId < 4 + nRegions steps + op.book.srcs.length)
     (hsize : nRegions steps + 4 + op.book.srcs.length < 2 ^ 64)
@@ -276,7 +276,7 @@ theorem book_id_eq (steps : List Step) (calls : List (Nat × Bool)) (op : Openin
   rwa [toNat_small _ (by omega), toNat_small _ (by omega)] at this
 
 /-- The source the book holds at region id `t < 4 + nRegions steps`. -/
-theorem book_at (steps : List Step) (calls : List (Nat × Bool)) (op : Opening)
+theorem book_at (steps : List (Step Dsig.BinField.bin320)) (calls : List (Nat × Bool)) (op : Opening)
     (hdense : ∀ s ∈ op.book.srcs, 4 + nRegions steps ≤ s.regionId ∧
       s.regionId < 4 + nRegions steps + op.book.srcs.length)
     (hsize : nRegions steps + 4 + op.book.srcs.length < 2 ^ 64) (t : Nat) (ht : t < 4 + nRegions steps)
@@ -284,7 +284,7 @@ theorem book_at (steps : List Step) (calls : List (Nat × Bool)) (op : Opening)
     ∀ src ∈ (book steps calls op).srcs, BitVec.ofNat 64 src.regionId = BitVec.ofNat 64 t → src = target :=
   fun src h hid => hpick src h (book_id_eq steps calls op hdense hsize src h t ht hid)
 
-theorem book_driver (steps : List Step) (calls : List (Nat × Bool)) (op : Opening)
+theorem book_driver (steps : List (Step Dsig.BinField.bin320)) (calls : List (Nat × Bool)) (op : Opening)
     (hdense : ∀ s ∈ op.book.srcs, 4 + nRegions steps ≤ s.regionId ∧
       s.regionId < 4 + nRegions steps + op.book.srcs.length)
     (hsize : nRegions steps + 4 + op.book.srcs.length < 2 ^ 64) :
@@ -299,7 +299,7 @@ theorem book_driver (steps : List Step) (calls : List (Nat × Bool)) (op : Openi
     · rw [runSrc_regionId] at he; omega
     · have := hdense src hs; omega
 
-theorem book_step (steps : List Step) (calls : List (Nat × Bool)) (op : Opening)
+theorem book_step (steps : List (Step Dsig.BinField.bin320)) (calls : List (Nat × Bool)) (op : Opening)
     (hdense : ∀ s ∈ op.book.srcs, 4 + nRegions steps ≤ s.regionId ∧
       s.regionId < 4 + nRegions steps + op.book.srcs.length)
     (hsize : nRegions steps + 4 + op.book.srcs.length < 2 ^ 64) (i : Nat) (hi : i < nRegions steps) :
@@ -316,7 +316,7 @@ theorem book_step (steps : List Step) (calls : List (Nat × Bool)) (op : Opening
     · rw [runSrc_regionId] at he; omega
     · have := hdense src hs; omega
 
-theorem book_replay (steps : List Step) (calls : List (Nat × Bool)) (op : Opening)
+theorem book_replay (steps : List (Step Dsig.BinField.bin320)) (calls : List (Nat × Bool)) (op : Opening)
     (hdense : ∀ s ∈ op.book.srcs, 4 + nRegions steps ≤ s.regionId ∧
       s.regionId < 4 + nRegions steps + op.book.srcs.length)
     (hsize : nRegions steps + 4 + op.book.srcs.length < 2 ^ 64) :
@@ -331,7 +331,7 @@ theorem book_replay (steps : List Step) (calls : List (Nat × Bool)) (op : Openi
     · rw [runSrc_regionId] at he; omega
     · have := hdense src hs; omega
 
-theorem book_finish (steps : List Step) (calls : List (Nat × Bool)) (op : Opening)
+theorem book_finish (steps : List (Step Dsig.BinField.bin320)) (calls : List (Nat × Bool)) (op : Opening)
     (hdense : ∀ s ∈ op.book.srcs, 4 + nRegions steps ≤ s.regionId ∧
       s.regionId < 4 + nRegions steps + op.book.srcs.length)
     (hsize : nRegions steps + 4 + op.book.srcs.length < 2 ^ 64) :
@@ -346,7 +346,7 @@ theorem book_finish (steps : List Step) (calls : List (Nat × Bool)) (op : Openi
     · rw [runSrc_regionId] at he; omega
     · have := hdense src hs; omega
 
-theorem book_bind (steps : List Step) (calls : List (Nat × Bool)) (op : Opening)
+theorem book_bind (steps : List (Step Dsig.BinField.bin320)) (calls : List (Nat × Bool)) (op : Opening)
     (hdense : ∀ s ∈ op.book.srcs, 4 + nRegions steps ≤ s.regionId ∧
       s.regionId < 4 + nRegions steps + op.book.srcs.length)
     (hsize : nRegions steps + 4 + op.book.srcs.length < 2 ^ 64) :
@@ -363,7 +363,7 @@ theorem book_bind (steps : List Step) (calls : List (Nat × Bool)) (op : Opening
 
 /-! ## The step regions -/
 
-theorem addRegion_mono (acc : List (String × List VOp)) (s : Step) : ∀ x ∈ acc, x ∈ addRegion acc s := by
+theorem addRegion_mono (acc : List (String × List (VOp Dsig.BinField.bin320))) (s : Step Dsig.BinField.bin320) : ∀ x ∈ acc, x ∈ addRegion acc s := by
   intro x hx
   unfold addRegion
   dsimp only
@@ -371,7 +371,7 @@ theorem addRegion_mono (acc : List (String × List VOp)) (s : Step) : ∀ x ∈ 
   · exact hx
   · exact List.mem_append_left _ hx
 
-theorem addRegion_has (acc : List (String × List VOp)) (s : Step) :
+theorem addRegion_has (acc : List (String × List (VOp Dsig.BinField.bin320))) (s : Step Dsig.BinField.bin320) :
     ∃ x ∈ addRegion acc s, x.2 = relProg s.prog := by
   unfold addRegion
   dsimp only
@@ -381,12 +381,12 @@ theorem addRegion_has (acc : List (String × List VOp)) (s : Step) :
     exact ⟨x, hx, beq_iff_eq.mp he⟩
   · exact ⟨_, List.mem_append_right _ (List.mem_singleton_self _), rfl⟩
 
-theorem foldRegions_mono : ∀ (steps : List Step) (acc : List (String × List VOp)),
+theorem foldRegions_mono : ∀ (steps : List (Step Dsig.BinField.bin320)) (acc : List (String × List (VOp Dsig.BinField.bin320))),
     ∀ x ∈ acc, x ∈ steps.foldl addRegion acc
   | [], _, _, hx => hx
   | s :: rest, acc, x, hx => foldRegions_mono rest _ x (addRegion_mono acc s x hx)
 
-theorem foldRegions_has : ∀ (steps : List Step) (acc : List (String × List VOp)), ∀ s ∈ steps,
+theorem foldRegions_has : ∀ (steps : List (Step Dsig.BinField.bin320)) (acc : List (String × List (VOp Dsig.BinField.bin320))), ∀ s ∈ steps,
     ∃ x ∈ steps.foldl addRegion acc, x.2 = relProg s.prog
   | [], _, _, hs => absurd hs List.not_mem_nil
   | t :: rest, acc, s, hs => by
@@ -398,7 +398,7 @@ theorem foldRegions_has : ∀ (steps : List Step) (acc : List (String × List VO
 
 /-- **Every step's program less its origin is a step region's program**: the
 one at the index `stepCalls` gives the step. -/
-theorem regionProgs_spec (steps : List Step) (s : Step) (hs : s ∈ steps) :
+theorem regionProgs_spec (steps : List (Step Dsig.BinField.bin320)) (s : Step Dsig.BinField.bin320) (hs : s ∈ steps) :
     ∃ h : (regionProgs steps).findIdx (·.2 == relProg s.prog) < (regionProgs steps).length,
       (regionProgs steps)[(regionProgs steps).findIdx (·.2 == relProg s.prog)].2 = relProg s.prog := by
   obtain ⟨x, hx, he⟩ := foldRegions_has steps [] s hs
@@ -428,7 +428,7 @@ Who discharges each hypothesis: `hwf`, `hbind`, `hne`, `hlen16`, `hn`,
 writes (`bookChecked`); `hder`, `hreg` and `hstatus` are what
 `SemVmRefine.book_sound` gives for the entry record; `hsel` is the entry's
 selector. -/
-theorem driver_sound (steps : List Step) (calls : List (Nat × Bool)) (op : Opening)
+theorem driver_sound (steps : List (Step Dsig.BinField.bin320)) (calls : List (Nat × Bool)) (op : Opening)
     (hwf : ∀ s ∈ steps, wellFormed 1 s.prog = true) (hbind : wellFormed 2 op.bind = true) (hne : calls ≠ [])
     (hlen16 : ∀ c ∈ calls, c.1 ≤ 16) (hn : calls.length < 2 ^ 64)
     (hdense : ∀ s ∈ op.book.srcs, 4 + nRegions steps ≤ s.regionId ∧

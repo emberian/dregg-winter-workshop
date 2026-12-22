@@ -65,8 +65,8 @@ theorem mle_lift (W : Nat → Nat) (s : Seg) (bv : Nat) (pt : List BinExt320) (h
 def cells (k : Nat) (f : Nat → BinExt320) : Nat → BitVec 64 := fun off => BitVec.ofNat 64 (limbOf (f (off / k)) (off % k))
 
 theorem extAt_cells (k : Nat) (hk : 5 ≤ k) (f : Nat → BinExt320) (S : Streams) (s i : Nat) (hS : S s = cells k f) :
-    extAt S s (k * i) = f i := by
-  unfold extAt
+    extAt (F := bin320) S s (k * i) = f i := by
+  rw [extAt_bin320]
   rw [hS]
   unfold cells
   have hd : ∀ l, l < k → (k * i + l) / k = i := fun l hl => by
@@ -230,8 +230,8 @@ def streamsOf (L : Link) (P : One.Prover BinExt320) (u : List BinExt320) (W : Na
     else cells 6 fun i => ((trueClaims L u W).flatten).getD i 0
 
 theorem extAt_limbs (S : Streams) (s off : Nat) (x : BinExt320)
-    (h : ∀ l, l < 5 → S s (off + l) = BitVec.ofNat 64 (limbOf x l)) : extAt S s off = x := by
-  unfold extAt
+    (h : ∀ l, l < 5 → S s (off + l) = BitVec.ofNat 64 (limbOf x l)) : extAt (F := bin320) S s off = x := by
+  rw [extAt_bin320]
   rw [show off = off + 0 from rfl, h 0 (by omega), h 1 (by omega), h 2 (by omega), h 3 (by omega), h 4 (by omega)]
   simp only [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (TransparentSheetpan.limbOf_lt _ _)]
   exact TransparentSheetpan.ofWords_limbOf _
@@ -400,8 +400,8 @@ theorem extAt_abs (k : Nat) : extAt (streamsOf L P u W) 0 (5 * k) = absVal (shap
 
 omit H in
 theorem rndMsg_abs (a d i : Nat) :
-    rndMsg (streamsOf L P u W) (5 * a) d i = (List.range d).map fun k => absVal (shapeOf L) P u (a + d * i + k) := by
-  unfold rndMsg
+    rndMsg (F := bin320) (streamsOf L P u W) (5 * a) d i = (List.range d).map fun k => absVal (shapeOf L) P u (a + d * i + k) := by
+  rw [PanZk.Zkvm.TransparentVmFive.rndMsg_five]
   refine List.map_congr_left fun k _ => ?_
   rw [show 5 * a + 5 * d * i + 5 * k = 5 * (a + d * i + k) by rw [Nat.mul_add, Nat.mul_add, Nat.mul_assoc], extAt_abs]
 
@@ -428,18 +428,18 @@ theorem pos_cells : (pos L p h 0 0).a0 = 5 * 0 ∧ (pos L p h 0 0).a0 + 5 = 5 * 
 theorem prover_streams :
     proverOf (streamsOf L P u W) L {} =
       { rv := fun _ => (run (streamsOf L P u W) L p h (pos L p h 0 0)).rv,
-        idx := fun q => rndMsg (streamsOf L P u W) ((pos L p h 0 0).a0 + 5) 2 (q.length - (shapeOf L).c1),
+        idx := fun q => rndMsg (F := bin320) (streamsOf L P u W) ((pos L p h 0 0).a0 + 5) 2 (q.length - (shapeOf L).c1),
         tvals := fun _ => (run (streamsOf L P u W) L p h (pos L p h 0 0)).tv,
         access := fun _ => (run (streamsOf L P u W) L p h (pos L p h 0 0)).acc,
-        tb := fun q => rndMsg (streamsOf L P u W) (pos L p h 0 0).a2 2 (q.length - ((shapeOf L).c2 + 1)),
+        tb := fun q => rndMsg (F := bin320) (streamsOf L P u W) (pos L p h 0 0).a2 2 (q.length - ((shapeOf L).c2 + 1)),
         tbv := fun _ => (run (streamsOf L P u W) L p h (pos L p h 0 0)).tbv,
         shares := fun _ => ((run (streamsOf L P u W) L p h (pos L p h 0 0)).s0,
           (run (streamsOf L P u W) L p h (pos L p h 0 0)).s1),
-        row := fun q => rndMsg (streamsOf L P u W) (pos L p h 0 0).a3 (shapeOf L).D (q.length - ((shapeOf L).c3 + 2)),
+        row := fun q => rndMsg (F := bin320) (streamsOf L P u W) (pos L p h 0 0).a3 (shapeOf L).D (q.length - ((shapeOf L).c3 + 2)),
         vals := fun _ => (run (streamsOf L P u W) L p h (pos L p h 0 0)).vals,
-        hb := fun q => rndMsg (streamsOf L P u W) (pos L p h 0 0).a4 2 (q.length - ((shapeOf L).c4 + 1)),
+        hb := fun q => rndMsg (F := bin320) (streamsOf L P u W) (pos L p h 0 0).a4 2 (q.length - ((shapeOf L).c4 + 1)),
         hbv := fun _ => (run (streamsOf L P u W) L p h (pos L p h 0 0)).hbv,
-        pb := fun q => rndMsg (streamsOf L P u W) (pos L p h 0 0).a5 2 (q.length - ((shapeOf L).c5 + 1)),
+        pb := fun q => rndMsg (F := bin320) (streamsOf L P u W) (pos L p h 0 0).a5 2 (q.length - ((shapeOf L).c5 + 1)),
         pbv := fun _ => (run (streamsOf L P u W) L p h (pos L p h 0 0)).pbv } :=
   prover_eq H _ {}
 
@@ -664,7 +664,7 @@ end Read
 /-! ## The lowered rows -/
 
 /-- The verifier program run from a fresh duplex, its exports from word `0`. -/
-def progOf (L : Link) : List VOp := ((verify L).run { cur := {}, epos := 0 }).2.prog
+def progOf (L : Link) : List (VOp bin320) := ((verify (F := bin320) L).run { cur := {}, epos := 0 }).2.prog
 
 /-- It is the program `TransparentSheetpanEmit.emit` lowers. -/
 theorem progOf_eq_build (L : Link) : progOf L = (build {} (verify L)).2.prog := rfl
@@ -676,13 +676,13 @@ claims it returns hold on the segment tables of `W`. -/
 theorem lowered_sound {L : Link} {p : Part} {h : Host} (H : OneShape L p h) (P : One.Prover BinExt320)
     (u : List BinExt320) (hu : u.length = (shapeOf L).N) (W : Nat → Nat) (w : Dsig.Sheetpan.Seg)
     (hg : TransparentSheetpan.Good (TransparentSheetpan.lower (progOf L)) w (streamsOf L P u W)) :
-    One.V.Accepts (shapeOf L) (fitP (shapeOf L) P) TransparentVm.node u ∧
+    One.V.Accepts (shapeOf L) (fitP (shapeOf L) P) (TransparentVm.node (F := bin320)) u ∧
       One.V.ClaimsHold (shapeOf L) (tablesOf L W) (fitP (shapeOf L) P) u := by
   have hacc := TransparentSheetpan.lower_sound _ _ _ hg
   obtain ⟨hA, hE⟩ := verify_refines H (streamsOf L P u W) {} rfl 0 hacc
   rw [chal_streams H P u W hu] at hA hE
   obtain ⟨a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13⟩ := streams_agree H P u W hu
-  obtain ⟨hiff, htbv, hhbv, hpbv⟩ := accepts_congr (shapeOf L) _ _ TransparentVm.node u hu a1 a2 a3 a4 a5 a6 a7 a8 a9
+  obtain ⟨hiff, htbv, hhbv, hpbv⟩ := accepts_congr (shapeOf L) _ _ (TransparentVm.node (F := bin320)) u hu a1 a2 a3 a4 a5 a6 a7 a8 a9
     a10 a11 a12 a13
   obtain ⟨v1, v2, v3⟩ := values_true P u W _ hE
   obtain ⟨l1, l2, l3⟩ := claims_lift H u W hu

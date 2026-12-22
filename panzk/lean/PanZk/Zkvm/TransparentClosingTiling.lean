@@ -39,60 +39,62 @@ open Dsig.BinField Dsig.Spine
 
 set_option autoImplicit false
 
+variable {F : ChallengeField}
+
 variable {S : Streams}
 
 /-! ## Constant-folded arithmetic -/
 
 /-- A computation of a `Co` that checks nothing, keeps both positions and
 returns a `Co` standing for `x`. -/
-def CoSpec (S : Streams) (s : St) (m : VM Co) (x : BinExt320) : Prop :=
+def CoSpec (S : Streams) (s : St F) (m : VM F Co) (x : F.E) : Prop :=
   Spec S s m True (fun c s' => CoHolds S s' c x ∧ Same s s')
 
-theorem bitc_false : bitc false = 0 := rfl
-theorem bitc_true : bitc true = 1 := rfl
+theorem bitc_false : bitc (F := F) false = 0 := rfl
+theorem bitc_true : bitc (F := F) true = 1 := rfl
 
-theorem Spec.map' {α β : Type} {s : St} {m : VM α} (f : α → β) {c : Prop} {Q : β → St → Prop}
+theorem Spec.map' {α β : Type} {s : St F} {m : VM F α} (f : α → β) {c : Prop} {Q : β → St F → Prop}
     (h : Spec S s m c (fun a s' => Q (f a) s')) : Spec S s (f <$> m) c Q := h
 
-theorem coVal_spec {s : St} {m : VM V} {x : BinExt320} (hm : Spec S s m True (Val S s x)) :
+theorem coVal_spec {s : St F} {m : VM F V} {x : F.E} (hm : Spec S s m True (Val S s x)) :
     CoSpec S s (Co.val <$> m) x :=
   Spec.map' _ (hm.conseq Iff.rfl fun _ _ _ hq => ⟨hq.1, hq.2⟩)
 
-theorem coPure {s : St} (h : Inv S s) {c : Co} {x : BinExt320} (hc : CoHolds S s c x) : CoSpec S s (pure c) x :=
+theorem coPure {s : St F} (h : Inv S s) {c : Co} {x : F.E} (hc : CoHolds S s c x) : CoSpec S s (pure c) x :=
   Spec.pure h c ⟨hc, rfl, rfl⟩
 
-theorem lin1_spec {s : St} (h : Inv S s) (c : BinExt320) {v : V} {x : BinExt320} (hv : Holds S s v x) :
+theorem lin1_spec {s : St F} (h : Inv S s) (c : F.E) {v : V} {x : F.E} (hv : Holds S s v x) :
     Spec S s (TransparentVm.lin c [(v, 1)]) True (Val S s (c + x)) := by
   refine (lin_spec' h c (.cons hv .nil)).conseq Iff.rfl fun _ _ _ hq => ?_
-  have e : ([(v, (1 : BinExt320))].zip [x]).foldl (fun acc p => acc + p.1.2 * p.2) c = c + x := by
+  have e : ([(v, (1 : F.E))].zip [x]).foldl (fun acc p => acc + p.1.2 * p.2) c = c + x := by
     simp only [List.zip_cons_cons, List.zip_nil_right, List.foldl_cons, List.foldl_nil]; grind
   rw [e] at hq; exact hq
 
-theorem lin2_spec {s : St} (h : Inv S s) (c : BinExt320) {v w : V} {x y : BinExt320} (hv : Holds S s v x)
+theorem lin2_spec {s : St F} (h : Inv S s) (c : F.E) {v w : V} {x y : F.E} (hv : Holds S s v x)
     (hw : Holds S s w y) : Spec S s (TransparentVm.lin c [(v, 1), (w, 1)]) True (Val S s (c + x + y)) := by
   refine (lin_spec' h c (.cons hv (.cons hw .nil))).conseq Iff.rfl fun _ _ _ hq => ?_
-  have e : ([(v, (1 : BinExt320)), (w, 1)].zip [x, y]).foldl (fun acc p => acc + p.1.2 * p.2) c = c + x + y := by
+  have e : ([(v, (1 : F.E)), (w, 1)].zip [x, y]).foldl (fun acc p => acc + p.1.2 * p.2) c = c + x + y := by
     simp only [List.zip_cons_cons, List.zip_nil_right, List.foldl_cons, List.foldl_nil]; grind
   rw [e] at hq; exact hq
 
-theorem coMul_spec {s : St} (h : Inv S s) {a b : Co} {x y : BinExt320} (ha : CoHolds S s a x)
+theorem coMul_spec {s : St F} (h : Inv S s) {a b : Co} {x y : F.E} (ha : CoHolds S s a x)
     (hb : CoHolds S s b y) : CoSpec S s (a.mul b) (x * y) := by
   cases a with
   | bit ba =>
     have hx : x = bitc ba := ha
     cases ba with
     | false => exact coPure h (show x * y = bitc false by rw [hx, bitc_false]; grind)
-    | true => exact coPure h (by rw [hx, bitc_true, show (1 : BinExt320) * y = y by grind]; exact hb)
+    | true => exact coPure h (by rw [hx, bitc_true, show (1 : F.E) * y = y by grind]; exact hb)
   | val va =>
     cases b with
     | bit bb =>
       have hy : y = bitc bb := hb
       cases bb with
       | false => exact coPure h (show x * y = bitc false by rw [hy, bitc_false]; grind)
-      | true => exact coPure h (by rw [hy, bitc_true, show x * (1 : BinExt320) = x by grind]; exact ha)
+      | true => exact coPure h (by rw [hy, bitc_true, show x * (1 : F.E) = x by grind]; exact ha)
     | val vb => exact coVal_spec (mul_spec h ha hb)
 
-theorem coNot_spec {s : St} (h : Inv S s) {a : Co} {x : BinExt320} (ha : CoHolds S s a x) :
+theorem coNot_spec {s : St F} (h : Inv S s) {a : Co} {x : F.E} (ha : CoHolds S s a x) :
     CoSpec S s a.not (1 + x) := by
   cases a with
   | bit b =>
@@ -102,51 +104,51 @@ theorem coNot_spec {s : St} (h : Inv S s) {a : Co} {x : BinExt320} (ha : CoHolds
     · exact coPure h (show 1 + x = bitc false by rw [hx, bitc_false, bitc_true]; grind)
   | val v => exact coVal_spec (lin1_spec h 1 ha)
 
-theorem coAdd_spec {s : St} (h : Inv S s) {a b : Co} {x y : BinExt320} (ha : CoHolds S s a x)
+theorem coAdd_spec {s : St F} (h : Inv S s) {a b : Co} {x y : F.E} (ha : CoHolds S s a x)
     (hb : CoHolds S s b y) : CoSpec S s (a.add b) (x + y) := by
   cases a with
   | bit ba =>
     have hx : x = bitc ba := ha
     cases ba
-    · exact coPure h (by rw [hx, bitc_false, show (0 : BinExt320) + y = y by grind]; exact hb)
+    · exact coPure h (by rw [hx, bitc_false, show (0 : F.E) + y = y by grind]; exact hb)
     · have := coNot_spec h hb; rw [hx, bitc_true]; exact this
   | val va =>
     cases b with
     | bit bb =>
       have hy : y = bitc bb := hb
       cases bb
-      · exact coPure h (by rw [hy, bitc_false, show x + (0 : BinExt320) = x by grind]; exact ha)
-      · have := coNot_spec h ha; rw [hy, bitc_true, show x + (1 : BinExt320) = 1 + x by grind]; exact this
+      · exact coPure h (by rw [hy, bitc_false, show x + (0 : F.E) = x by grind]; exact ha)
+      · have := coNot_spec h ha; rw [hy, bitc_true, show x + (1 : F.E) = 1 + x by grind]; exact this
     | val vb => exact coVal_spec (add_spec h ha hb)
 
 /-- `eq(c, r) = 1 + c + r`. -/
-theorem coEqV_spec {s : St} (h : Inv S s) {c : Co} {x : BinExt320} {r : V} {ρ : BinExt320}
+theorem coEqV_spec {s : St F} (h : Inv S s) {c : Co} {x : F.E} {r : V} {ρ : F.E}
     (hc : CoHolds S s c x) (hr : Holds S s r ρ) : CoSpec S s (c.eqV r) (1 + x + ρ) := by
   cases c with
   | bit b =>
     have hx : x = bitc b := hc
     cases b
-    · rw [hx, bitc_false, show (1 : BinExt320) + 0 + ρ = 1 + ρ by grind]; exact coVal_spec (lin1_spec h 1 hr)
-    · rw [hx, bitc_true, show (1 : BinExt320) + 1 + ρ = ρ by grind]; exact coPure h hr
+    · rw [hx, bitc_false, show (1 : F.E) + 0 + ρ = 1 + ρ by grind]; exact coVal_spec (lin1_spec h 1 hr)
+    · rw [hx, bitc_true, show (1 : F.E) + 1 + ρ = ρ by grind]; exact coPure h hr
   | val v => exact coVal_spec (lin2_spec h 1 hc hr)
 
 /-! ## `eqBits` -/
 
 /-- `Π_t (x_t if bit j + t of k, else 1 + x_t)`. -/
-def eqKj (k : Nat) : List BinExt320 → Nat → BinExt320
+def eqKj (k : Nat) : List F.E → Nat → F.E
   | [], _ => 1
   | x :: xs, j => (if k.testBit j then x else 1 + x) * eqKj k xs (j + 1)
 
-theorem eqBits_loop (k : Nat) (body : Co × Nat → Co → VM (ForInStep Co))
-    (hbody : ∀ (c : Co) (i : Nat) (acc : Co) (x a : BinExt320) (s : St), Inv S s → CoHolds S s c x →
+theorem eqBits_loop (k : Nat) (body : Co × Nat → Co → VM F (ForInStep Co))
+    (hbody : ∀ (c : Co) (i : Nat) (acc : Co) (x a : F.E) (s : St F), Inv S s → CoHolds S s c x →
       CoHolds S s acc a → Spec S s (body (c, i) acc) True (fun r s' => ∃ acc', r = .yield acc' ∧
         CoHolds S s' acc' (a * (if k.testBit i then x else 1 + x)) ∧ Same s s')) :
-    ∀ (z : List Co) (zv : List BinExt320) (j : Nat) (acc : Co) (a : BinExt320) (s : St), Inv S s →
+    ∀ (z : List Co) (zv : List F.E) (j : Nat) (acc : Co) (a : F.E) (s : St F), Inv S s →
       All₂ (CoHolds S s) z zv → CoHolds S s acc a → CoSpec S s (forIn (z.zipIdx j) acc body) (a * eqKj k zv j)
   | [], zv, j, acc, a, s, h, hz, ha => by
     cases hz
     rw [List.zipIdx_nil, List.forIn_nil]
-    exact coPure h (by show CoHolds S s acc (a * 1); rw [show a * (1 : BinExt320) = a by grind]; exact ha)
+    exact coPure h (by show CoHolds S s acc (a * 1); rw [show a * (1 : F.E) = a by grind]; exact ha)
   | c :: z, zv, j, acc, a, s, h, hz, ha => by
     cases hz with
     | cons hc hz =>
@@ -161,7 +163,7 @@ theorem eqBits_loop (k : Nat) (body : Co × Nat → Co → VM (ForInStep Co))
       rw [eqKj]; grind
     rw [e]; exact hr
 
-theorem eqKj_zero (k : Nat) : ∀ (zv : List BinExt320) (j i : Nat), i < zv.length →
+theorem eqKj_zero (k : Nat) : ∀ (zv : List F.E) (j i : Nat), i < zv.length →
     (if k.testBit (j + i) then zv.getD i 0 else 1 + zv.getD i 0) = 0 → eqKj k zv j = 0
   | [], _, _, hi, _ => absurd hi (by simp)
   | x :: xs, j, 0, _, h0 => by
@@ -172,7 +174,7 @@ theorem eqKj_zero (k : Nat) : ∀ (zv : List BinExt320) (j i : Nat), i < zv.leng
     rw [eqKj, eqKj_zero k xs (j + 1) i (by simp at hi; omega) h0]; grind
 
 /-- **`eqBits`** stands for `acc · eqKj k z 0`. -/
-theorem eqBits_spec {s : St} (h : Inv S s) {acc : Co} {a : BinExt320} {z : List Co} {zv : List BinExt320}
+theorem eqBits_spec {s : St F} (h : Inv S s) {acc : Co} {a : F.E} {z : List Co} {zv : List F.E}
     (ha : CoHolds S s acc a) (hz : All₂ (CoHolds S s) z zv) (k : Nat) :
     CoSpec S s (eqBits acc z k) (a * eqKj k zv 0) := by
   unfold eqBits
@@ -223,7 +225,7 @@ theorem eqBits_spec {s : St} (h : Inv S s) {acc : Co} {a : BinExt320} {z : List 
         exact Spec.pure hE.inv _ ⟨hr, hc1, he1⟩
 
 /-- **`eqKj` is `Tiling.eqAt`** for an index below `2 ^ |z|`, the bits read from `j`. -/
-theorem eqKj_eqAt (k : Nat) : ∀ (zv : List BinExt320) (j : Nat), k / 2 ^ j < 2 ^ zv.length →
+theorem eqKj_eqAt (k : Nat) : ∀ (zv : List F.E) (j : Nat), k / 2 ^ j < 2 ^ zv.length →
     eqKj k zv j = Tiling.eqAt zv (k / 2 ^ j)
   | [], j, hk => by
     have : k / 2 ^ j = 0 := by simpa using hk
@@ -239,19 +241,19 @@ theorem eqKj_eqAt (k : Nat) : ∀ (zv : List BinExt320) (j : Nat), k / 2 ^ j < 2
 
 /-! ## `prefixEq` -/
 
-theorem prefixW_cons (x : BinExt320) (xs : List BinExt320) (n : Nat) :
+theorem prefixW_cons (x : F.E) (xs : List F.E) (n : Nat) :
     Tiling.prefixW (x :: xs) n =
       if n % 2 = 1 then Tiling.prefixW xs (n / 2) + (1 + x) * Tiling.eqAt xs (n / 2) else Tiling.prefixW xs (n / 2) := by
   show (if n % 2 = 1 then Tiling.prefixW xs (n / 2) + (1 - x) * Tiling.eqAt xs (n / 2) else _) = _
   split <;> grind
 
-theorem eqAt_cons (x : BinExt320) (xs : List BinExt320) (n : Nat) :
+theorem eqAt_cons (x : F.E) (xs : List F.E) (n : Nat) :
     Tiling.eqAt (x :: xs) n = (if n % 2 = 1 then x else 1 + x) * Tiling.eqAt xs (n / 2) := by
   show (if n % 2 = 1 then x else 1 - x) * Tiling.eqAt xs (n / 2) = _
   split <;> grind
 
 /-- **`prefixEq`** stands for `(Tiling.prefixW z n, Tiling.eqAt z n)`. -/
-theorem prefixEq_spec : ∀ {s : St} (z : List Co) (zv : List BinExt320) (n : Nat), Inv S s →
+theorem prefixEq_spec : ∀ {s : St F} (z : List Co) (zv : List F.E) (n : Nat), Inv S s →
     All₂ (CoHolds S s) z zv →
     Spec S s (prefixEq z n) True (fun pe s' => CoHolds S s' pe.1 (Tiling.prefixW zv n) ∧
       CoHolds S s' pe.2 (Tiling.eqAt zv n) ∧ Same s s')
@@ -301,9 +303,9 @@ theorem prefixEq_spec : ∀ {s : St} (z : List Co) (zv : List BinExt320) (n : Na
 /-! ## Products, selectors and `eq` over two points -/
 
 /-- `Π_i x_i`. -/
-def prodL (xs : List BinExt320) : BinExt320 := xs.foldr (· * ·) 1
+def prodL (xs : List F.E) : F.E := xs.foldr (· * ·) 1
 
-theorem foldlM_mul_spec : ∀ {s : St} (xs : List V) (xv : List BinExt320) (acc : V) (a : BinExt320), Inv S s →
+theorem foldlM_mul_spec : ∀ {s : St F} (xs : List V) (xv : List F.E) (acc : V) (a : F.E), Inv S s →
     HoldsL S s xs xv → Holds S s acc a → Spec S s (xs.foldlM TransparentVm.mul acc) True (Val S s (a * prodL xv))
   | s, [], _, acc, a, h, hx, ha => by
     cases hx
@@ -322,7 +324,7 @@ theorem foldlM_mul_spec : ∀ {s : St} (xs : List V) (xv : List BinExt320) (acc 
     rw [show a * prodL (y :: ys) = a * y * prodL ys from by show a * (y * prodL ys) = _; grind]
     exact hr
 
-theorem prod_spec {s : St} (h : Inv S s) {xs : List V} {xv : List BinExt320} (hx : HoldsL S s xs xv) :
+theorem prod_spec {s : St F} (h : Inv S s) {xs : List V} {xv : List F.E} (hx : HoldsL S s xs xv) :
     Spec S s (TransparentLinks.prod xs) True (Val S s (prodL xv)) := by
   cases hx with
   | nil => exact const_spec h 1
@@ -334,20 +336,20 @@ theorem prod_spec {s : St} (h : Inv S s) {xs : List V} {xv : List BinExt320} (hx
     exact hq
 
 /-- The factors `x_t` or `1 + x_t` by the bits of `k` from `j`. -/
-def facs (k : Nat) : List BinExt320 → Nat → List BinExt320
+def facs (k : Nat) : List F.E → Nat → List F.E
   | [], _ => []
   | x :: xs, j => (if k.testBit j then x else 1 + x) :: facs k xs (j + 1)
 
-theorem prodL_facs (k : Nat) : ∀ (xs : List BinExt320) (j : Nat), prodL (facs k xs j) = eqKj k xs j
+theorem prodL_facs (k : Nat) : ∀ (xs : List F.E) (j : Nat), prodL (facs k xs j) = eqKj k xs j
   | [], _ => rfl
   | x :: xs, j => by
     show _ * prodL (facs k xs (j + 1)) = _
     rw [prodL_facs k xs (j + 1)]; rfl
 
-theorem idxFactors_loop (k : Nat) (f : V × Nat → VM V)
-    (hf : ∀ (r : V) (i : Nat) (x : BinExt320) (s : St), Inv S s → Holds S s r x →
+theorem idxFactors_loop (k : Nat) (f : V × Nat → VM F V)
+    (hf : ∀ (r : V) (i : Nat) (x : F.E) (s : St F), Inv S s → Holds S s r x →
       Spec S s (f (r, i)) True (Val S s (if k.testBit i then x else 1 + x))) :
-    ∀ (pt : List V) (ρ : List BinExt320) (j : Nat) (s : St), Inv S s → HoldsL S s pt ρ →
+    ∀ (pt : List V) (ρ : List F.E) (j : Nat) (s : St F), Inv S s → HoldsL S s pt ρ →
       Spec S s ((pt.zipIdx j).mapM f) True (fun fs s' => HoldsL S s' fs (facs k ρ j) ∧ Same s s')
   | [], _, j, s, h, hp => by
     cases hp
@@ -365,7 +367,7 @@ theorem idxFactors_loop (k : Nat) (f : V × Nat → VM V)
     exact Spec.pure hE2.inv (g :: gs) ⟨.cons (hg.mono hE2) hgs, hc2.trans hc, he2.trans he⟩
 
 /-- **A selector factor**: `prod (eqIndexFactors pt k)` holds `eqKj k ρ 0`. -/
-theorem selector_spec {s : St} (h : Inv S s) {pt : List V} {ρ : List BinExt320} (hp : HoldsL S s pt ρ) (k : Nat) :
+theorem selector_spec {s : St F} (h : Inv S s) {pt : List V} {ρ : List F.E} (hp : HoldsL S s pt ρ) (k : Nat) :
     Spec S s (do TransparentLinks.prod (← TransparentLinks.eqIndexFactors pt k)) True (Val S s (eqKj k ρ 0)) := by
   refine Spec.bindT (idxFactors_loop k _ ?_ pt ρ 0 s h hp) ?_
   · intro r i x s' h' hr
@@ -378,10 +380,10 @@ theorem selector_spec {s : St} (h : Inv S s) {pt : List V} {ρ : List BinExt320}
     exact ⟨by rw [prodL_facs] at hv; exact hv, hc2.trans hc, he2.trans he⟩
 
 /-- `mapM` of a computation that checks nothing and keeps the positions. -/
-theorem mapM_all {β γ : Type} (f : β → VM γ) (R : γ → β → St → Prop) (P : St → Prop)
+theorem mapM_all {β γ : Type} (f : β → VM F γ) (R : γ → β → St F → Prop) (P : St F → Prop)
     (hR : ∀ g b s s' c, Ext S s s' c → R g b s → R g b s') (hP : ∀ s s' c, Ext S s s' c → P s → P s')
     (hf : ∀ b s, Inv S s → P s → Spec S s (f b) True (fun g s' => R g b s' ∧ Same s s')) :
-    ∀ (l : List β) (s : St), Inv S s → P s →
+    ∀ (l : List β) (s : St F), Inv S s → P s →
       Spec S s (l.mapM f) True (fun gs s' => All₂ (fun g b => R g b s') gs l ∧ Same s s')
   | [], s, h, _ => by
     rw [List.mapM_nil]; exact Spec.pure h [] ⟨.nil, rfl, rfl⟩
@@ -406,18 +408,18 @@ theorem All₂.takeN {α β : Type} {R : α → β → Prop} : ∀ (n : Nat) {as
   | n + 1, _, _, .cons h1 h => .cons h1 (All₂.takeN n h)
 
 /-- A piece's selector factor `eq(ρ_{≥ vars}, sel)` at the batch point. -/
-def selVal (ρ : List BinExt320) (p : Piece) : BinExt320 := eqKj p.sel (ρ.drop p.vars) 0
+def selVal (ρ : List F.E) (p : Piece) : F.E := eqKj p.sel (ρ.drop p.vars) 0
 
 /-- The selector registers of a tiling: one per piece, holding `selVal`. -/
-def Sels (S : Streams) (segs : List TSeg) (ρ : List BinExt320) (sels : List (List V)) (s : St) : Prop :=
+def Sels (S : Streams) (segs : List TSeg) (ρ : List F.E) (sels : List (List V)) (s : St F) : Prop :=
   All₂ (fun row (seg : TSeg) => All₂ (fun v (p : Piece) => Holds S s v (selVal ρ p)) row seg.pieces) sels segs
 
-theorem Sels.mono {segs : List TSeg} {ρ : List BinExt320} {sels : List (List V)} {s s' : St} {c : Prop}
+theorem Sels.mono {segs : List TSeg} {ρ : List F.E} {sels : List (List V)} {s s' : St F} {c : Prop}
     (hE : Ext S s s' c) (h : Sels S segs ρ sels s) : Sels S segs ρ sels s' :=
   h.imp fun _ _ hr => hr.imp fun _ _ hv => hv.mono hE
 
 /-- **`pieceSelectors`** holds every piece's `selVal`. -/
-theorem pieceSelectors_spec {s : St} (h : Inv S s) (segs : List TSeg) {pt : List V} {ρ : List BinExt320}
+theorem pieceSelectors_spec {s : St F} (h : Inv S s) (segs : List TSeg) {pt : List V} {ρ : List F.E}
     (hp : HoldsL S s pt ρ) :
     Spec S s (pieceSelectors segs pt) True (fun sels s' => Sels S segs ρ sels s' ∧ Same s s') := by
   unfold pieceSelectors
@@ -433,15 +435,15 @@ theorem pieceSelectors_spec {s : St} (h : Inv S s) (segs : List TSeg) {pt : List
   exact ⟨hv, hc, he⟩
 
 /-- `eq(x, r) = Π_t (1 + x_t + r_t)`, to the shorter point's length. -/
-def eqP : List BinExt320 → List BinExt320 → BinExt320
+def eqP : List F.E → List F.E → F.E
   | x :: xs, r :: rs => (1 + x + r) * eqP xs rs
   | _, _ => 1
 
-theorem eqP_loop (body : Co × V → Co → VM (ForInStep Co))
-    (hbody : ∀ (c : Co) (r : V) (w : Co) (x ρ a : BinExt320) (s : St), Inv S s → CoHolds S s c x → Holds S s r ρ →
+theorem eqP_loop (body : Co × V → Co → VM F (ForInStep Co))
+    (hbody : ∀ (c : Co) (r : V) (w : Co) (x ρ a : F.E) (s : St F), Inv S s → CoHolds S s c x → Holds S s r ρ →
       CoHolds S s w a → Spec S s (body (c, r) w) True (fun q s' => ∃ w', q = .yield w' ∧
         CoHolds S s' w' (a * (1 + x + ρ)) ∧ Same s s')) :
-    ∀ (z : List Co) (zv : List BinExt320) (rs : List V) (ρ : List BinExt320) (w : Co) (a : BinExt320) (s : St),
+    ∀ (z : List Co) (zv : List F.E) (rs : List V) (ρ : List F.E) (w : Co) (a : F.E) (s : St F),
       Inv S s → All₂ (CoHolds S s) z zv → HoldsL S s rs ρ → CoHolds S s w a →
       CoSpec S s (forIn (z.zip rs) w body) (a * eqP zv ρ)
   | [], _, _, _, w, a, s, h, hz, _, ha => by
@@ -469,10 +471,10 @@ theorem eqP_loop (body : Co × V → Co → VM (ForInStep Co))
       show a * ((1 + x + ρ0) * eqP xs ρs) = _; grind]
     exact hq
 
-theorem eqP_foldlM (g : Co → Co × V → VM Co)
-    (hg : ∀ (c : Co) (r : V) (w : Co) (x ρ a : BinExt320) (s : St), Inv S s → CoHolds S s c x → Holds S s r ρ →
+theorem eqP_foldlM (g : Co → Co × V → VM F Co)
+    (hg : ∀ (c : Co) (r : V) (w : Co) (x ρ a : F.E) (s : St F), Inv S s → CoHolds S s c x → Holds S s r ρ →
       CoHolds S s w a → CoSpec S s (g w (c, r)) (a * (1 + x + ρ))) :
-    ∀ (z : List Co) (zv : List BinExt320) (rs : List V) (ρ : List BinExt320) (w : Co) (a : BinExt320) (s : St),
+    ∀ (z : List Co) (zv : List F.E) (rs : List V) (ρ : List F.E) (w : Co) (a : F.E) (s : St F),
       Inv S s → All₂ (CoHolds S s) z zv → HoldsL S s rs ρ → CoHolds S s w a →
       CoSpec S s ((z.zip rs).foldlM g w) (a * eqP zv ρ)
   | [], _, _, _, w, a, s, h, hz, _, ha => by
@@ -501,7 +503,7 @@ theorem eqP_foldlM (g : Co → Co × V → VM Co)
     exact hq
 
 /-- The body `w ← w.mul (← c.eqV r)` of the `eq` products. -/
-theorem eqStep_spec {s : St} (h : Inv S s) {c w : Co} {r : V} {x ρ a : BinExt320} (hc : CoHolds S s c x)
+theorem eqStep_spec {s : St F} (h : Inv S s) {c w : Co} {r : V} {x ρ a : F.E} (hc : CoHolds S s c x)
     (hr : Holds S s r ρ) (hw : CoHolds S s w a) :
     CoSpec S s (do let d ← c.eqV r; w.mul d) (a * (1 + x + ρ)) := by
   refine Spec.bindT (coEqV_spec h hc hr) ?_
@@ -513,7 +515,7 @@ theorem eqStep_spec {s : St} (h : Inv S s) {c w : Co} {r : V} {x ρ a : BinExt32
 /-! ## A piece's weight and point -/
 
 /-- The factor of a cover on the axis of `a` variables from position `pos` of `zv`. -/
-def coverVal (zv : List BinExt320) (pos a : Nat) : Cover → BinExt320
+def coverVal (zv : List F.E) (pos a : Nat) : Cover → F.E
   | .block f off => eqKj (off >>> f) (((zv.drop pos).take a).drop f) 0
   | .repeat live => 1 + Tiling.prefixW ((zv.drop pos).take a) live
 
@@ -522,7 +524,7 @@ def coverPt {α : Type} (z : List α) (pos a : Nat) : Cover → List α
   | .block f _ => ((z.drop pos).take a).take f
   | .repeat _ => []
 
-def loopVal (zv : List BinExt320) : Nat → List (Nat × Cover) → BinExt320
+def loopVal (zv : List F.E) : Nat → List (Nat × Cover) → F.E
   | _, [] => 1
   | pos, (a, cov) :: L => coverVal zv pos a cov * loopVal zv (pos + a) L
 
@@ -535,7 +537,7 @@ theorem All₂.append {α β : Type} {R : α → β → Prop} : ∀ {as cs : Lis
   | _, _, _, _, .nil, h => h
   | _, _, _, _, .cons h1 h, h2 => .cons h1 (All₂.append h h2)
 
-theorem loopPt_holds {s : St} {z : List Co} {zv : List BinExt320} (hz : All₂ (CoHolds S s) z zv) :
+theorem loopPt_holds {s : St F} {z : List Co} {zv : List F.E} (hz : All₂ (CoHolds S s) z zv) :
     ∀ (pos : Nat) (L : List (Nat × Cover)), All₂ (CoHolds S s) (loopPt z pos L) (loopPt zv pos L)
   | _, [] => .nil
   | pos, (a, cov) :: L => by
@@ -545,19 +547,19 @@ theorem loopPt_holds {s : St} {z : List Co} {zv : List BinExt320} (hz : All₂ (
       | «repeat» _ => exact .nil
     exact All₂.append hc (loopPt_holds hz (pos + a) L)
 
-theorem piece_loop (z : List Co) (zv : List BinExt320)
-    (body : Nat × Cover → Co × List Co × Nat → VM (ForInStep (Co × List Co × Nat)))
-    (hbody : ∀ (a : Nat) (cov : Cover) (c : Co) (pt : List Co) (pos : Nat) (x : BinExt320) (s : St), Inv S s →
+theorem piece_loop (z : List Co) (zv : List F.E)
+    (body : Nat × Cover → Co × List Co × Nat → VM F (ForInStep (Co × List Co × Nat)))
+    (hbody : ∀ (a : Nat) (cov : Cover) (c : Co) (pt : List Co) (pos : Nat) (x : F.E) (s : St F), Inv S s →
       All₂ (CoHolds S s) z zv → CoHolds S s c x →
       Spec S s (body (a, cov) (c, pt, pos)) True (fun r s' => ∃ c', r = .yield (c', pt ++ coverPt z pos a cov, pos + a) ∧
         CoHolds S s' c' (x * coverVal zv pos a cov) ∧ Same s s')) :
-    ∀ (L : List (Nat × Cover)) (c : Co) (pt : List Co) (pos : Nat) (x : BinExt320) (s : St), Inv S s →
+    ∀ (L : List (Nat × Cover)) (c : Co) (pt : List Co) (pos : Nat) (x : F.E) (s : St F), Inv S s →
       All₂ (CoHolds S s) z zv → CoHolds S s c x →
       Spec S s (forIn L (c, pt, pos) body) True (fun r s' => CoHolds S s' r.1 (x * loopVal zv pos L) ∧
         r.2.1 = pt ++ loopPt z pos L ∧ Same s s')
   | [], c, pt, pos, x, s, h, _, hc => by
     rw [List.forIn_nil]
-    exact Spec.pure h _ ⟨by show CoHolds S s c (x * 1); rw [show x * (1 : BinExt320) = x by grind]; exact hc,
+    exact Spec.pure h _ ⟨by show CoHolds S s c (x * 1); rw [show x * (1 : F.E) = x by grind]; exact hc,
       by simp [loopPt], rfl, rfl⟩
   | (a, cov) :: L, c, pt, pos, x, s, h, hz, hc => by
     rw [List.forIn_cons]
@@ -574,8 +576,8 @@ theorem piece_loop (z : List Co) (zv : List BinExt320)
 /-- **`pieceWeight`** from a coefficient standing for `a0`: the coefficient
 stands for `a0 · loopVal`, and the point is `loopPt`, over the axes and covers
 from position 6 (the word's six coordinates come first). -/
-theorem pieceWeight_spec {s : St} (h : Inv S s) {acc : Co} {a0 : BinExt320} (ha : CoHolds S s acc a0)
-    (axes : List Nat) (p : Piece) {z : List Co} {zv : List BinExt320} (hz : All₂ (CoHolds S s) z zv) :
+theorem pieceWeight_spec {s : St F} (h : Inv S s) {acc : Co} {a0 : F.E} (ha : CoHolds S s acc a0)
+    (axes : List Nat) (p : Piece) {z : List Co} {zv : List F.E} (hz : All₂ (CoHolds S s) z zv) :
     Spec S s (pieceWeight acc axes p z) True (fun r s' => CoHolds S s' r.1 (a0 * loopVal zv 6 (axes.zip p.covers)) ∧
       r.2 = loopPt z 6 (axes.zip p.covers) ∧ Same s s') := by
   unfold pieceWeight
@@ -617,7 +619,7 @@ def AxisOk (ac : Nat × Cover) : Prop :=
 
 /-- **`loopVal` and `loopPt` are `Tiling.pieceWeight` and `Tiling.piecePoint`**
 when every block's index fits its free variables and the point covers the axes. -/
-theorem loop_model (zv : List BinExt320) : ∀ (L : List (Nat × Cover)) (pos : Nat), (∀ ac ∈ L, AxisOk ac) →
+theorem loop_model (zv : List F.E) : ∀ (L : List (Nat × Cover)) (pos : Nat), (∀ ac ∈ L, AxisOk ac) →
     pos + (L.map (·.1)).sum ≤ zv.length →
     loopVal zv pos L = Tiling.pieceWeight (convL L) (zv.drop pos) ∧
       loopPt zv pos L = Tiling.piecePoint (convL L) (zv.drop pos)
@@ -656,37 +658,37 @@ theorem loop_model (zv : List BinExt320) : ∀ (L : List (Nat × Cover)) (pos : 
 /-! ## `tilingWeight` -/
 
 /-- `Σ_i x_i`. -/
-def sumL (l : List BinExt320) : BinExt320 := l.foldr (· + ·) 0
+def sumL (l : List F.E) : F.E := l.foldr (· + ·) 0
 
-theorem sumL_zero {α : Type} (g : α → BinExt320) : ∀ (l : List α), sumL (l.map fun a => 0 * g a) = 0
+theorem sumL_zero {α : Type} (g : α → F.E) : ∀ (l : List α), sumL (l.map fun a => 0 * g a) = 0
   | [] => rfl
   | a :: l => by
     show 0 * g a + sumL (l.map fun a => 0 * g a) = 0
     rw [sumL_zero g l]; grind
 
 /-- The shared lane factor is known when it has been computed. -/
-def LaneOk (S : Streams) (lv : BinExt320) (lane : Option Co) (s : St) : Prop :=
+def LaneOk (S : Streams) (lv : F.E) (lane : Option Co) (s : St F) : Prop :=
   ∀ l, lane = some l → CoHolds S s l lv
 
-theorem LaneOk.mono {lv : BinExt320} {lane : Option Co} {s s' : St} {c : Prop} (hE : Ext S s s' c)
+theorem LaneOk.mono {lv : F.E} {lane : Option Co} {s s' : St F} {c : Prop} (hE : Ext S s s' c)
     (h : LaneOk S lv lane s) : LaneOk S lv lane s' := fun l hl => (h l hl).mono hE
 
 /-- A loop that adds `val b` to its total per element. -/
-theorem sum_loop {α β : Type} (F : St → Prop) (hF : ∀ s s' c, Ext S s s' c → F s → F s')
-    (Rel : α → β → St → Prop) (hRel : ∀ a b s s' c, Ext S s s' c → Rel a b s → Rel a b s')
-    (lv : BinExt320) (val : β → BinExt320)
-    (body : β × α → Option Co × Co → VM (ForInStep (Option Co × Co)))
-    (hbody : ∀ (b : β) (a : α) (lane : Option Co) (total : Co) (t : BinExt320) (s : St), Inv S s → F s →
+theorem sum_loop {α β : Type} (P : St F → Prop) (hP : ∀ s s' c, Ext S s s' c → P s → P s')
+    (Rel : α → β → St F → Prop) (hRel : ∀ a b s s' c, Ext S s s' c → Rel a b s → Rel a b s')
+    (lv : F.E) (val : β → F.E)
+    (body : β × α → Option Co × Co → VM F (ForInStep (Option Co × Co)))
+    (hbody : ∀ (b : β) (a : α) (lane : Option Co) (total : Co) (t : F.E) (s : St F), Inv S s → P s →
       Rel a b s → LaneOk S lv lane s → CoHolds S s total t →
       Spec S s (body (b, a) (lane, total)) True (fun r s' => ∃ lane' total', r = .yield (lane', total') ∧
         LaneOk S lv lane' s' ∧ CoHolds S s' total' (t + val b) ∧ Same s s')) :
-    ∀ (bs : List β) (as : List α) (lane : Option Co) (total : Co) (t : BinExt320) (s : St), Inv S s → F s →
+    ∀ (bs : List β) (as : List α) (lane : Option Co) (total : Co) (t : F.E) (s : St F), Inv S s → P s →
       All₂ (fun a b => Rel a b s) as bs → LaneOk S lv lane s → CoHolds S s total t →
       Spec S s (forIn (bs.zip as) (lane, total) body) True (fun r s' => LaneOk S lv r.1 s' ∧
         CoHolds S s' r.2 (t + sumL (bs.map val)) ∧ Same s s')
   | [], _, lane, total, t, s, h, _, _, hl, ht => by
     rw [List.zip_nil_left, List.forIn_nil]
-    exact Spec.pure h _ ⟨hl, by show CoHolds S s total (t + 0); rw [show t + (0 : BinExt320) = t by grind]; exact ht,
+    exact Spec.pure h _ ⟨hl, by show CoHolds S s total (t + 0); rw [show t + (0 : F.E) = t by grind]; exact ht,
       rfl, rfl⟩
   | b :: bs, as, lane, total, t, s, h, hf, hr, hl, ht => by
     cases hr with
@@ -695,7 +697,7 @@ theorem sum_loop {α β : Type} (F : St → Prop) (hF : ∀ s s' c, Ext S s s' c
     rw [List.zip_cons_cons, List.forIn_cons]
     refine Spec.bindT (hbody b a lane total t s h hf hr1 hl ht) ?_
     rintro r s1 hE ⟨lane', total', rfl, hl', ht', hc1, he1⟩
-    refine (sum_loop F hF Rel hRel lv val body hbody bs as' lane' total' _ s1 hE.inv (hF _ _ _ hE hf)
+    refine (sum_loop P hP Rel hRel lv val body hbody bs as' lane' total' _ s1 hE.inv (hP _ _ _ hE hf)
       (hrs.imp fun _ _ h => hRel _ _ _ _ _ hE h) hl' ht').conseq Iff.rfl ?_
     rintro q s2 _ ⟨hq1, hq2, hc2, he2⟩
     refine ⟨hq1, ?_, hc2.trans hc1, he2.trans he1⟩
@@ -705,26 +707,26 @@ theorem sum_loop {α β : Type} (F : St → Prop) (hF : ∀ s s' c, Ext S s s' c
 
 section Values
 
-variable (zv ρ : List BinExt320)
+variable (zv ρ : List F.E)
 
 /-- `eq(z_{<6}, ρ_{<6})`, the factor every term shares. -/
-def laneV : BinExt320 := eqP (zv.take 6) (ρ.take 6)
+def laneV : F.E := eqP (zv.take 6) (ρ.take 6)
 
 /-- A segment's factor `eq(z_{≥ vars}, sel)`. -/
-def fv (seg : TSeg) : BinExt320 := eqKj seg.sel (zv.drop seg.vars) 0
+def fv (seg : TSeg) : F.E := eqKj seg.sel (zv.drop seg.vars) 0
 
 /-- A piece's axes with their covers. -/
 def axesOf (seg : TSeg) (p : Piece) : List (Nat × Cover) := (seg.parts.getD p.part []).zip p.covers
 
 /-- What the program adds for piece `p` of `seg`, without the segment's factor. -/
-def pieceV (seg : TSeg) (p : Piece) : BinExt320 :=
+def pieceV (seg : TSeg) (p : Piece) : F.E :=
   loopVal (zv.take seg.vars) 6 (axesOf seg p) * laneV zv ρ *
     eqP (loopPt (zv.take seg.vars) 6 (axesOf seg p)) (ρ.drop 6) * selVal ρ p
 
-def segV (seg : TSeg) : BinExt320 := sumL (seg.pieces.map fun p => fv zv seg * pieceV zv ρ seg p)
+def segV (seg : TSeg) : F.E := sumL (seg.pieces.map fun p => fv zv seg * pieceV zv ρ seg p)
 
 /-- The value `tilingWeight` computes. -/
-def twVal (tiling : Option (List TSeg)) : BinExt320 :=
+def twVal (tiling : Option (List TSeg)) : F.E :=
   match tiling with
   | none => eqP zv ρ
   | some segs => sumL (segs.map (segV zv ρ))
@@ -733,8 +735,8 @@ end Values
 
 /-- **`tilingWeight`** stands for `twVal`: from a claim point standing for `zv`,
 the batch point's registers holding `ρ` and the selectors' registers. -/
-theorem tilingWeight_spec {s : St} (h : Inv S s) (tiling : Option (List TSeg)) {sels : List (List V)}
-    {z : List Co} {zv : List BinExt320} {r : List V} {ρ : List BinExt320} (hz : All₂ (CoHolds S s) z zv)
+theorem tilingWeight_spec {s : St F} (h : Inv S s) (tiling : Option (List TSeg)) {sels : List (List V)}
+    {z : List Co} {zv : List F.E} {r : List V} {ρ : List F.E} (hz : All₂ (CoHolds S s) z zv)
     (hr : HoldsL S s r ρ) (hsel : Sels S (tiling.getD []) ρ sels s) :
     CoSpec S s (tilingWeight tiling sels z r) (twVal zv ρ tiling) := by
   cases tiling with
@@ -745,7 +747,7 @@ theorem tilingWeight_spec {s : St} (h : Inv S s) (tiling : Option (List TSeg)) {
     · intro c ri w x ρ0 a s1 h1 hc hri hw
       exact eqStep_spec h1 hc hri hw
     · rintro q s1 _ ⟨hq, hc1, he1⟩
-      exact ⟨by rw [show (1 : BinExt320) * eqP zv ρ = eqP zv ρ by grind] at hq; exact hq, hc1, he1⟩
+      exact ⟨by rw [show (1 : F.E) * eqP zv ρ = eqP zv ρ by grind] at hq; exact hq, hc1, he1⟩
   | some segs =>
     unfold tilingWeight
     dsimp only
@@ -758,7 +760,7 @@ theorem tilingWeight_spec {s : St} (h : Inv S s) (tiling : Option (List TSeg)) {
     case fin =>
       rintro q s1 hE ⟨-, hq, hc1, he1⟩
       refine Spec.pure hE.inv _ ⟨?_, hc1, he1⟩
-      rw [show (0 : BinExt320) + sumL (segs.map (segV zv ρ)) = twVal zv ρ (some segs) by
+      rw [show (0 : F.E) + sumL (segs.map (segV zv ρ)) = twVal zv ρ (some segs) by
         show _ = sumL (segs.map (segV zv ρ)); grind] at hq
       exact hq
     case outer =>
@@ -766,7 +768,7 @@ theorem tilingWeight_spec {s : St} (h : Inv S s) (tiling : Option (List TSeg)) {
       refine Spec.bindT (eqBits_spec h1 (show CoHolds S s1 (Co.bit true) 1 from rfl)
         (All₂.dropN seg.vars hz1) seg.sel) ?_
       rintro f s2 hE2 ⟨hf, hc2, he2⟩
-      rw [show (1 : BinExt320) * eqKj seg.sel (zv.drop seg.vars) 0 = fv zv seg by
+      rw [show (1 : F.E) * eqKj seg.sel (zv.drop seg.vars) 0 = fv zv seg by
         show _ = eqKj seg.sel (zv.drop seg.vars) 0; grind] at hf
       split
       · have hf0 : fv zv seg = 0 := hf
@@ -794,9 +796,9 @@ theorem tilingWeight_spec {s : St} (h : Inv S s) (tiling : Option (List TSeg)) {
           split
           · have hc0 : fv zv seg * loopVal (zv.take seg.vars) 6 ((seg.parts.getD p.part []).zip p.covers) = 0 := hc
             refine Spec.pure hE4.inv _ ⟨lane, total, rfl, hl3.mono hE4, ?_, hc4, he4⟩
-            rw [hval, hc0, show ∀ a b c : BinExt320, t + 0 * a * b * c = t from fun _ _ _ => by grind]
+            rw [hval, hc0, show ∀ a b c : F.E, t + 0 * a * b * c = t from fun _ _ _ => by grind]
             exact ht3.mono hE4
-          · have jp : ∀ (l : Co) (s5 : St), Inv S s5 → Ext S s4 s5 True → Same s3 s5 →
+          · have jp : ∀ (l : Co) (s5 : St F), Inv S s5 → Ext S s4 s5 True → Same s3 s5 →
                 CoHolds S s5 l (laneV zv ρ) →
                 Spec S s5 (do
                   let w ← c.mul l
@@ -847,7 +849,7 @@ theorem tilingWeight_spec {s : St} (h : Inv S s) (tiling : Option (List TSeg)) {
                 intro c' ri w x ρ0 a s5 h5 hc' hri hw
                 exact eqStep_spec h5 hc' hri hw
               rintro l s5 hE5 ⟨hl, hc5, he5⟩
-              rw [show (1 : BinExt320) * eqP (zv.take 6) (ρ.take 6) = laneV zv ρ by
+              rw [show (1 : F.E) * eqP (zv.take 6) (ρ.take 6) = laneV zv ρ by
                 show _ = eqP (zv.take 6) (ρ.take 6); grind] at hl
               exact jp l s5 hE5.inv hE5 ⟨hc5.trans hc4, he5.trans he4⟩ hl
         rintro q s3 hE3 ⟨hq1, hq2, hc3, he3⟩
@@ -866,18 +868,18 @@ def convSeg (seg : TSeg) : Dsig.Verifier.ClaimBatchSpec.Seg := ⟨seg.sel * 2 ^ 
 def layout (C : Closing) : Dsig.Verifier.ClaimBatchSpec.Shape :=
   ⟨C.claimVars, C.committedVars, C.tiling.isSome, (C.tiling.getD []).map convSeg⟩
 
-theorem eqP_eqPt : ∀ (z ρ : List BinExt320), eqP z ρ = ClaimBatch.eqPt z ρ
+theorem eqP_eqPt : ∀ (z ρ : List F.E), eqP z ρ = ClaimBatch.eqPt z ρ
   | [], _ => rfl
   | _ :: _, [] => rfl
   | x :: z, r :: ρ => by
     show (1 + x + r) * eqP z ρ = ((1 - x) * (1 - r) + x * r) * ClaimBatch.eqPt z ρ
     rw [eqP_eqPt z ρ]; grind
 
-theorem eqP_nil_right : ∀ (u : List BinExt320), eqP u [] = 1
+theorem eqP_nil_right : ∀ (u : List F.E), eqP u [] = 1
   | [] => rfl
   | _ :: _ => rfl
 
-theorem eqP_append : ∀ (u v ρ : List BinExt320), eqP (u ++ v) ρ = eqP u ρ * eqP v (ρ.drop u.length)
+theorem eqP_append : ∀ (u v ρ : List F.E), eqP (u ++ v) ρ = eqP u ρ * eqP v (ρ.drop u.length)
   | [], v, ρ => by
     rw [List.nil_append, List.length_nil, List.drop_zero]; show _ = 1 * _; grind
   | x :: u, v, [] => by
@@ -886,7 +888,7 @@ theorem eqP_append : ∀ (u v ρ : List BinExt320), eqP (u ++ v) ρ = eqP u ρ *
     show (1 + x + r) * eqP (u ++ v) ρ = ((1 + x + r) * eqP u ρ) * eqP v ((r :: ρ).drop (u.length + 1))
     rw [List.drop_succ_cons, eqP_append u v ρ]; grind
 
-theorem eqP_take : ∀ (u ρ : List BinExt320) (n : Nat), u.length ≤ n → eqP u (ρ.take n) = eqP u ρ
+theorem eqP_take : ∀ (u ρ : List F.E) (n : Nat), u.length ≤ n → eqP u (ρ.take n) = eqP u ρ
   | [], _, _, _ => rfl
   | _ :: _, [], _, _ => by rw [List.take_nil]
   | _ :: _, _ :: _, 0, h => by simp at h
@@ -896,7 +898,7 @@ theorem eqP_take : ∀ (u ρ : List BinExt320) (n : Nat), u.length ≤ n → eqP
     rw [eqP_take u ρ n (by simp at h; omega)]
 
 /-- A selector's bits against the point: `eq(bits(k), ρ) = eqKj k ρ`. -/
-theorem eqP_lsbBits (k : Nat) : ∀ (ρ : List BinExt320) (j : Nat),
+theorem eqP_lsbBits (k : Nat) : ∀ (ρ : List F.E) (j : Nat),
     eqP ((lsbBits ρ.length (k / 2 ^ j)).map Dsig.Category.bit) ρ = eqKj k ρ j
   | [], _ => rfl
   | r :: ρ, j => by
@@ -910,7 +912,7 @@ theorem eqP_lsbBits (k : Nat) : ∀ (ρ : List BinExt320) (j : Nat),
     · simp only [h1, decide_false, Bool.false_eq_true, ↓reduceIte]
       show (1 + 0 + r) * _ = (1 + r) * _; grind
 
-theorem termsPt_append (ρ : List BinExt320) : ∀ (a b : List (BinExt320 × ClaimBatch.Weight BinExt320)),
+theorem termsPt_append (ρ : List F.E) : ∀ (a b : List (F.E × ClaimBatch.Weight F.E)),
     ClaimBatch.termsPt (a ++ b) ρ = ClaimBatch.termsPt a ρ + ClaimBatch.termsPt b ρ
   | [], b => by show _ = 0 + _; grind
   | (c, w) :: a, b => by
@@ -918,14 +920,14 @@ theorem termsPt_append (ρ : List BinExt320) : ∀ (a b : List (BinExt320 × Cla
       (c * ClaimBatch.weightPt w ρ + ClaimBatch.termsPt a ρ) + _
     rw [termsPt_append ρ a b]; grind
 
-theorem termsPt_map {α : Type} (ρ : List BinExt320) (g : α → BinExt320 × ClaimBatch.Weight BinExt320) :
+theorem termsPt_map {α : Type} (ρ : List F.E) (g : α → F.E × ClaimBatch.Weight F.E) :
     ∀ (l : List α), ClaimBatch.termsPt (l.map g) ρ = sumL (l.map fun x => (g x).1 * ClaimBatch.weightPt (g x).2 ρ)
   | [] => rfl
   | x :: l => by
     show (g x).1 * ClaimBatch.weightPt (g x).2 ρ + ClaimBatch.termsPt (l.map g) ρ = _ + sumL _
     rw [termsPt_map ρ g l]
 
-theorem termsPt_flatMap {α : Type} (ρ : List BinExt320) (g : α → List (BinExt320 × ClaimBatch.Weight BinExt320)) :
+theorem termsPt_flatMap {α : Type} (ρ : List F.E) (g : α → List (F.E × ClaimBatch.Weight F.E)) :
     ∀ (l : List α), ClaimBatch.termsPt (l.flatMap g) ρ = sumL (l.map fun x => ClaimBatch.termsPt (g x) ρ)
   | [] => rfl
   | x :: l => by
@@ -982,7 +984,7 @@ theorem freeVars_convL : ∀ (L : List (Nat × Cover)),
     show Dsig.Verifier.ClaimBatchSpec.freeVars (convL L) = _
     rw [freeVars_convL L]; simp [Cover.free]
 
-theorem loopPt_length (zv : List BinExt320) : ∀ (L : List (Nat × Cover)) (pos : Nat), (∀ ac ∈ L, AxisOk ac) →
+theorem loopPt_length (zv : List F.E) : ∀ (L : List (Nat × Cover)) (pos : Nat), (∀ ac ∈ L, AxisOk ac) →
     pos + (L.map (·.1)).sum ≤ zv.length → (loopPt zv pos L).length = (L.map fun ac => ac.2.free).sum
   | [], _, _, _ => rfl
   | (a, cov) :: L, pos, hok, hlen => by
@@ -1001,7 +1003,7 @@ theorem loopPt_length (zv : List BinExt320) : ∀ (L : List (Nat × Cover)) (pos
     | «repeat» _ => rfl
 
 /-- **One segment's terms are what the program adds for it.** -/
-theorem seg_terms (cw nc : Nat) (zv ρ : List BinExt320) (hzv : zv.length = cw) (hρ : ρ.length = nc)
+theorem seg_terms (cw nc : Nat) (zv ρ : List F.E) (hzv : zv.length = cw) (hρ : ρ.length = nc)
     (seg : TSeg) (hseg : SegOk cw nc seg) :
     ClaimBatch.termsPt ((convSeg seg).terms nc zv) ρ = segV zv ρ seg := by
   obtain ⟨h6, hv, hsel, hps⟩ := hseg
@@ -1056,7 +1058,7 @@ theorem seg_terms (cw nc : Nat) (zv ρ : List BinExt320) (hzv : zv.length = cw) 
 /-- **The program's weight is the layout's**: for parameters `Closing.ok`
 accepts, a claim point of `claimVars` values and a batch point of
 `committedVars`, `twVal` is `Shape.weight` of `layout C`. -/
-theorem twVal_eq (C : Closing) (hok : C.ok = true) (zv ρ : List BinExt320) (hzv : zv.length = C.claimVars)
+theorem twVal_eq (C : Closing) (hok : C.ok = true) (zv ρ : List F.E) (hzv : zv.length = C.claimVars)
     (hρ : ρ.length = C.committedVars) : twVal zv ρ C.tiling = (layout C).weight zv ρ := by
   unfold Dsig.Verifier.ClaimBatchSpec.Shape.weight Dsig.Verifier.ClaimBatchSpec.Shape.terms
   cases ht : C.tiling with
@@ -1080,7 +1082,7 @@ theorem twVal_eq (C : Closing) (hok : C.ok = true) (zv ρ : List BinExt320) (hzv
 parameters `Closing.ok` accepts (which `TransparentClosing.parse` requires
 before the emitter builds the step). -/
 def closingTiling (S : Streams) (C : Closing) (hok : C.ok = true) :
-    TilingSpec S C (fun z ρ => (layout C).weight z ρ) where
+    TilingSpec (F := F) S C (fun z ρ => (layout C).weight z ρ) where
   Sel ρ sels s := Sels S (C.tiling.getD []) ρ sels s
   mono _ _ _ _ _ hE h := Sels.mono hE h
   sel _ _ _ h hp _ := pieceSelectors_spec h _ hp

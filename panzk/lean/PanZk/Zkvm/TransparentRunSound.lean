@@ -170,14 +170,14 @@ theorem extAt_heap (heap : BitVec 64 → BitVec 64 × BitVec 64) (base : Nat →
   obtain hr | hr := Nat.mod_two_eq_zero_or_one off
   · obtain ⟨c, rfl⟩ : ∃ c, off = 2 * c := ⟨off / 2, by omega⟩
     rw [ite_eq_left_of_eq_true _ _ (eq_true hr), Nat.mul_div_cancel_left c (by decide : 0 < 2)]
-    simp only [extAt, baseStreams]
+    simp only [extAt_bin320, baseStreams]
     rw [show 2 * c + 2 = 2 * (c + 1) by omega, show 2 * c + 3 = 2 * (c + 1) + 1 by omega,
       show 2 * c + 4 = 2 * (c + 2) by omega]
     simp only [heapStream_even, heapStream_odd]
   · obtain ⟨c, rfl⟩ : ∃ c, off = 2 * c + 1 := ⟨off / 2, by omega⟩
     have hne : ¬ ((2 * c + 1) % 2 = 0) := by omega
     rw [ite_eq_right_of_eq_false _ _ (eq_false hne), show (2 * c + 1) / 2 = c by omega]
-    simp only [extAt, baseStreams]
+    simp only [extAt_bin320, baseStreams]
     rw [show 2 * c + 1 + 1 = 2 * (c + 1) by omega, show 2 * c + 1 + 2 = 2 * (c + 1) + 1 by omega,
       show 2 * c + 1 + 3 = 2 * (c + 2) by omega, show 2 * c + 1 + 4 = 2 * (c + 2) + 1 by omega]
     simp only [heapStream_even, heapStream_odd]
@@ -305,7 +305,7 @@ if the status after them is `0` and the log is the heap's, the same held before
 them, and from equal field values the reference step's check holds and the
 field values stay equal. -/
 theorem compileOp_sound (heap : BitVec 64 → BitVec 64 × BitVec 64) (sponge : List (BitVec 64) → Prop)
-    (one : Nat) (base : Nat → BitVec 64) (op : VOp) (es : ESt) (xs : List BinExt320) (vst : VSt)
+    (one : Nat) (base : Nat → BitVec 64) (op : VOp bin320) (es : ESt) (xs : List BinExt320) (vst : VSt bin320)
     (hwf : VOp.wf one op = true) (hpre : Pre one base es) :
     (((compileOp one es.vals.length op).foldl estepX (es, xs)).1.vals.length = es.vals.length + op.words) ∧
     Pre one base ((compileOp one es.vals.length op).foldl estepX (es, xs)).1 ∧
@@ -476,7 +476,7 @@ is the heap's, the same held before them, and from equal field values with
 every earlier check holding, every check of `prog` holds. -/
 theorem compileFrom_sound (heap : BitVec 64 → BitVec 64 × BitVec 64) (sponge : List (BitVec 64) → Prop)
     (one : Nat) (base : Nat → BitVec 64) :
-    ∀ (prog : List VOp) (es : ESt) (xs : List BinExt320) (vst : VSt),
+    ∀ (prog : List (VOp bin320)) (es : ESt) (xs : List BinExt320) (vst : VSt bin320),
       prog.all (VOp.wf one) = true → Pre one base es →
       ((compileFrom one es.vals.length prog).foldl estepX (es, xs)).1.status = 0#64 →
       (∀ q ∈ ((compileFrom one es.vals.length prog).foldl estepX (es, xs)).1.log, ReplyOk heap sponge q) →
@@ -506,7 +506,7 @@ pointers.
 on the program it emits; `hcs`, `hstatus` and `hreplies` are the content of
 `SemVmRefine.Runs` for the lane's record (`runs_accepts`), which
 `SemVmRefine.book_sound` gives for every enabled lane of an accepted trace. -/
-theorem compiled_run_accepts (prog : List VOp) (src : SemSrc)
+theorem compiled_run_accepts (prog : List (VOp bin320)) (src : SemSrc)
     (hops : src.ops = compileOps src.ncarry prog) (hwf : wellFormed src.ncarry prog = true)
     (heap : BitVec 64 → BitVec 64 × BitVec 64) (sponge : List (BitVec 64) → Prop)
     (a0 a1 fuelIn : BitVec 64) (cs : List (BitVec 64)) (rs : List Reply)
@@ -565,17 +565,17 @@ theorem regionC_regionId (regionId : Nat) (name : String) (cost ncarry : Nat) (b
   split <;> rfl
 
 /-- The operations of `runSrc` are the compiled operations of its program. -/
-theorem runSrc_ops (regionId : Nat) (name : String) (ncarry : Nat) (prog : List VOp) :
+theorem runSrc_ops (regionId : Nat) (name : String) (ncarry : Nat) (prog : List (VOp bin320)) :
     (runSrc regionId name ncarry prog).ops = compileOps ncarry prog := by
   unfold runSrc
   rw [regionC_ops]
   show ((compileOps ncarry prog).reverse ++ []).reverse = _
   rw [List.append_nil, List.reverse_reverse]
 
-theorem runSrc_ncarry (regionId : Nat) (name : String) (ncarry : Nat) (prog : List VOp) :
+theorem runSrc_ncarry (regionId : Nat) (name : String) (ncarry : Nat) (prog : List (VOp bin320)) :
     (runSrc regionId name ncarry prog).ncarry = ncarry := regionC_ncarry ..
 
-theorem runSrc_regionId (regionId : Nat) (name : String) (ncarry : Nat) (prog : List VOp) :
+theorem runSrc_regionId (regionId : Nat) (name : String) (ncarry : Nat) (prog : List (VOp bin320)) :
     (runSrc regionId name ncarry prog).regionId = regionId := regionC_regionId ..
 
 /-- **A record of the verifier region.** In a book whose sources with the
@@ -588,7 +588,7 @@ inputs.
 `hwf` is decided by the emitter on `prog`; `hruns` is what
 `SemVmRefine.book_sound` gives for every enabled lane of an accepted trace;
 `hstatus` is read from the record. -/
-theorem runs_accepts (b : SemBook) (regionId : Nat) (name : String) (ncarry : Nat) (prog : List VOp)
+theorem runs_accepts (b : SemBook) (regionId : Nat) (name : String) (ncarry : Nat) (prog : List (VOp bin320))
     (heap : BitVec 64 → BitVec 64 × BitVec 64) (sponge : List (BitVec 64) → Prop) (r : SRec) (calls : List SRec)
     (hsrc : ∀ src ∈ b.srcs, BitVec.ofNat 64 src.regionId = r.region → src = runSrc regionId name ncarry prog)
     (hwf : wellFormed ncarry prog = true) (hruns : Runs b heap sponge r calls) (hstatus : r.status = 0#64) :
@@ -607,7 +607,7 @@ status `2`. -/
 
 /-- `x + x'` is zero, for `x` at words `1 .. 5` of stream 0 and `x'` at words
 `0 .. 4` of stream 1. -/
-private def sumProg : List VOp :=
+private def sumProg : List (VOp bin320) :=
   [.input 0 1, .input 1 0, .lin 0 [(0, BinExt320.ofWords 1 0 0 0 0), (1, BinExt320.ofWords 1 0 0 0 0)], .zero 2]
 
 #guard (evalSrc (runSrc 7 "t" 0 sumProg) 100#64 200#64 5#64 []
@@ -621,7 +621,8 @@ private def sumProg : List VOp :=
 #guard (evalSrc (runSrc 7 "t" 1 [.word 2 3 7#64]) 0#64 0#64 5#64 [300#64] [[7#64, 5#64]]).status == 2#64
 #guard (evalSrc (runSrc 7 "t" 1 [.word 2 3 7#64]) 0#64 0#64 5#64 [300#64] [[5#64, 7#64]]).log ==
   [(.read 301#64, [5#64, 7#64])]
-#guard wellFormed 0 sumProg && wellFormed 1 [.word 2 3 7#64] && !wellFormed 0 [.word 2 3 7#64]
+#guard wellFormed 0 sumProg && wellFormed (F := bin320) 1 [.word 2 3 7#64] &&
+  !wellFormed (F := bin320) 0 [.word 2 3 7#64]
 
 #assert_std_axioms compileOp_sound compileFrom_sound compiled_run_accepts runSrc_ops runSrc_ncarry
   runSrc_regionId runs_accepts

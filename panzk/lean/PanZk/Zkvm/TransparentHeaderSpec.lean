@@ -21,12 +21,14 @@ open PanZk.Zkvm.TransparentRun PanZk.Zkvm.TransparentVm PanZk.Zkvm.TransparentVm
 
 set_option autoImplicit false
 
+variable {F : Dsig.BinField.ChallengeField}
+
 variable {S : Streams}
 
 /-- **The header's checks.** Run from `s`, `headerProg words free` checks that
 the absorbed word at `apos + i` is `words[i]` for every `i` that `free` does
 not name, and ends `words.length` absorbed words later. -/
-theorem headerProg_spec {s : St} (h : Inv S s) (words : List Nat) (free : Nat → Bool) :
+theorem headerProg_spec {s : St F} (h : Inv S s) (words : List Nat) (free : Nat → Bool) :
     Spec S s (TransparentEmit.headerProg words free)
       (∀ i (hi : i < words.length), free i = false → S 0 (s.cur.apos + i) = BitVec.ofNat 64 words[i])
       (fun _ s' => s'.cur = absorbN words.length s.cur ∧ s'.epos = s.epos) := by
@@ -68,9 +70,9 @@ header (from the empty duplex position) accepts on streams `S` exactly when
 every absorbed word `i` outside the free positions is the receiver's
 `header[i]`. -/
 theorem headerProg_accepts_iff (words : List Nat) (free : Nat → Bool) :
-    accepts (build {} (TransparentEmit.headerProg words free)).2.prog S ↔
+    accepts (build (F := F) {} (TransparentEmit.headerProg words free)).2.prog S ↔
       ∀ i (hi : i < words.length), free i = false → S 0 i = BitVec.ofNat 64 words[i] := by
-  have h := (headerProg_spec (S := S) (s := { cur := {}, epos := 0 }) (inv_init {} 0) words free).1
+  have h := (headerProg_spec (S := S) (s := ({ cur := {}, epos := 0 } : St F)) (inv_init {} 0) words free).1
   rw [build, accepts_iff _ {} 0 h]
   simp
 

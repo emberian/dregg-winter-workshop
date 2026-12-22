@@ -308,15 +308,15 @@ def bindPairs (qTail rootPos claimOff cv stateW rootW claimW dw : Nat) : List Pa
 
 /-- The program of one pair `k`: its two field values (registers `3 k`,
 `3 k + 1`), their sum (`3 k + 2`) and the check that the sum is zero. -/
-def pairOps (k : Nat) (p : Pair) : List VOp :=
+def pairOps (k : Nat) (p : Pair) : List (VOp bin320) :=
   [.input p.1 p.2.1, .input p.2.2.1 p.2.2.2, .lin 0 [(3 * k, 1), (3 * k + 1, 1)], .zero (3 * k + 2)]
 
-def pairsOps : Nat → List Pair → List VOp
+def pairsOps : Nat → List Pair → List (VOp bin320)
   | _, [] => []
   | k, p :: ps => pairOps k p ++ pairsOps (k + 1) ps
 
 /-- **The binding step**: every pair's two field values are equal. -/
-def bindProg (pairs : List Pair) : List VOp := pairsOps 0 pairs
+def bindProg (pairs : List Pair) : List (VOp bin320) := pairsOps 0 pairs
 
 /-! ## What the binding step establishes -/
 
@@ -332,18 +332,18 @@ check that the sum is zero. -/
 theorem pairOps_fold (S : Streams) (k : Nat) (p : Pair) (regs : List BinExt320) (ok : Bool)
     (hl : regs.length = 3 * k) :
     (pairOps k p).foldl (vstep S) ⟨regs, ok⟩ =
-      ⟨regs ++ [extAt S p.1 p.2.1, extAt S p.2.2.1 p.2.2.2,
-          0 + 1 * extAt S p.1 p.2.1 + 1 * extAt S p.2.2.1 p.2.2.2],
-        ok && decide (0 + 1 * extAt S p.1 p.2.1 + 1 * extAt S p.2.2.1 p.2.2.2 = 0)⟩ := by
-  have g0 : (regs ++ [extAt S p.1 p.2.1] ++ [extAt S p.2.2.1 p.2.2.2]).getD (3 * k) 0 = extAt S p.1 p.2.1 := by
+      ⟨regs ++ [extAt (F := bin320) S p.1 p.2.1, extAt (F := bin320) S p.2.2.1 p.2.2.2,
+          0 + 1 * extAt (F := bin320) S p.1 p.2.1 + 1 * extAt (F := bin320) S p.2.2.1 p.2.2.2],
+        ok && decide (0 + 1 * extAt (F := bin320) S p.1 p.2.1 + 1 * extAt (F := bin320) S p.2.2.1 p.2.2.2 = 0)⟩ := by
+  have g0 : (regs ++ [extAt (F := bin320) S p.1 p.2.1] ++ [extAt (F := bin320) S p.2.2.1 p.2.2.2]).getD (3 * k) 0 = extAt (F := bin320) S p.1 p.2.1 := by
     rw [← hl, List.append_assoc, List.singleton_append, getD_len]
-  have g1 : (regs ++ [extAt S p.1 p.2.1] ++ [extAt S p.2.2.1 p.2.2.2]).getD (3 * k + 1) 0 =
-      extAt S p.2.2.1 p.2.2.2 := by
-    have : 3 * k + 1 = (regs ++ [extAt S p.1 p.2.1]).length := by rw [List.length_append, hl]; rfl
+  have g1 : (regs ++ [extAt (F := bin320) S p.1 p.2.1] ++ [extAt (F := bin320) S p.2.2.1 p.2.2.2]).getD (3 * k + 1) 0 =
+      extAt (F := bin320) S p.2.2.1 p.2.2.2 := by
+    have : 3 * k + 1 = (regs ++ [extAt (F := bin320) S p.1 p.2.1]).length := by rw [List.length_append, hl]; rfl
     rw [this, getD_len]
-  have g2 : ∀ c, (regs ++ [extAt S p.1 p.2.1] ++ [extAt S p.2.2.1 p.2.2.2] ++ [c]).getD (3 * k + 2) 0 = c := by
+  have g2 : ∀ c, (regs ++ [extAt (F := bin320) S p.1 p.2.1] ++ [extAt (F := bin320) S p.2.2.1 p.2.2.2] ++ [c]).getD (3 * k + 2) 0 = c := by
     intro c
-    have : 3 * k + 2 = (regs ++ [extAt S p.1 p.2.1] ++ [extAt S p.2.2.1 p.2.2.2]).length := by
+    have : 3 * k + 2 = (regs ++ [extAt (F := bin320) S p.1 p.2.1] ++ [extAt (F := bin320) S p.2.2.1 p.2.2.2]).length := by
       rw [List.length_append, List.length_append, hl]; rfl
     rw [this, getD_len]
   simp only [pairOps, List.foldl_cons, List.foldl_nil, vstep, VSt.x, g0, g1, g2]
@@ -365,7 +365,7 @@ theorem eq_of_sum_zero (a b : BinExt320) (h : 0 + 1 * a + 1 * b = 0) : a = b := 
 theorem run_pairsOps (S : Streams) :
     ∀ (ps : List Pair) (k : Nat) (regs : List BinExt320) (ok : Bool), regs.length = 3 * k →
       ((pairsOps k ps).foldl (vstep S) ⟨regs, ok⟩).ok = true →
-        ok = true ∧ ∀ p ∈ ps, extAt S p.1 p.2.1 = extAt S p.2.2.1 p.2.2.2
+        ok = true ∧ ∀ p ∈ ps, extAt (F := bin320) S p.1 p.2.1 = extAt (F := bin320) S p.2.2.1 p.2.2.2
   | [], _, _, _, _, h => ⟨h, fun _ hp => absurd hp List.not_mem_nil⟩
   | p :: ps, k, regs, ok, hl, h => by
     rw [pairsOps, List.foldl_append, pairOps_fold S k p regs ok hl] at h
@@ -377,18 +377,18 @@ theorem run_pairsOps (S : Streams) :
     · exact h2 q hq
 
 /-- Equal field values at two stream offsets have equal words. -/
-theorem words_of_extAt (S : Streams) (s o s' o' : Nat) (h : extAt S s o = extAt S s' o') :
+theorem words_of_extAt (S : Streams) (s o s' o' : Nat) (h : extAt (F := bin320) S s o = extAt (F := bin320) S s' o') :
     ∀ i < 5, S s (o + i) = S s' (o' + i) := by
   have hl := fun i => congrArg (fun x => limbOf x i) h
   have w : ∀ (x : BitVec 64), x.toNat % 2 ^ 64 = x.toNat := fun x => Nat.mod_eq_of_lt x.isLt
   intro i hi
   apply BitVec.eq_of_toNat_eq
   obtain rfl | rfl | rfl | rfl | rfl : i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3 ∨ i = 4 := by omega
-  · have := hl 0; simp only [extAt, limbOf_ofWords_0, w] at this; simpa using this
-  · have := hl 1; simp only [extAt, limbOf_ofWords_1, w] at this; exact this
-  · have := hl 2; simp only [extAt, limbOf_ofWords_2, w] at this; exact this
-  · have := hl 3; simp only [extAt, limbOf_ofWords_3, w] at this; exact this
-  · have := hl 4; simp only [extAt, limbOf_ofWords_4, w] at this; exact this
+  · have := hl 0; simp only [extAt_bin320, limbOf_ofWords_0, w] at this; simpa using this
+  · have := hl 1; simp only [extAt_bin320, limbOf_ofWords_1, w] at this; exact this
+  · have := hl 2; simp only [extAt_bin320, limbOf_ofWords_2, w] at this; exact this
+  · have := hl 3; simp only [extAt_bin320, limbOf_ofWords_3, w] at this; exact this
+  · have := hl 4; simp only [extAt_bin320, limbOf_ofWords_4, w] at this; exact this
 
 /-- **What an accepting run of the binding step gives**: for every pair, the
 five words of the one stream equal the five words of the other. -/
@@ -401,7 +401,7 @@ theorem bind_accepts (pairs : List Pair) (S : Streams) (h : accepts (bindProg pa
 theorem bindProg_wf (pairs : List Pair) (h : pairs.all (fun p => p.1 < 4 && p.2.2.1 < 4) = true) :
     wellFormed 2 (bindProg pairs) = true := by
   unfold bindProg wellFormed
-  suffices ∀ k, (pairsOps k pairs).all (VOp.wf 4) = true from this 0
+  suffices ∀ k, (pairsOps k pairs).all (VOp.wf (F := bin320) 4) = true from this 0
   intro k
   induction pairs generalizing k with
   | nil => rfl

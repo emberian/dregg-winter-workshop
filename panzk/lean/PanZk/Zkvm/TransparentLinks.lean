@@ -49,6 +49,8 @@ open Dsig.BinField
 
 set_option autoImplicit false
 
+variable {F : ChallengeField}
+
 /-! ## The shape -/
 
 /-- A committed segment as `Layout::lift` sees it: its variables and the index
@@ -224,23 +226,23 @@ def parse (ps : List Nat) : Option Link :=
 /-! ## Public scalars -/
 
 /-- The product of `xs` (one for none). -/
-def prod : List V → VM V
+def prod : List V → VM F V
   | [] => const 1
   | x :: xs => xs.foldlM mul x
 
 /-- `Σ_i x_i y_i`. -/
-def dot (xs ys : List V) : VM V := do sum (← (xs.zip ys).mapM fun (x, y) => mul x y)
+def dot (xs ys : List V) : VM F V := do sum (← (xs.zip ys).mapM fun (x, y) => mul x y)
 
 /-- The factors `1 + x_i + y_i` of `dsig_field::poly::eq_eval` in characteristic two. -/
-def eqFactors (xs ys : List V) : VM (List V) := (xs.zip ys).mapM fun (x, y) => lin 1 [(x, 1), (y, 1)]
+def eqFactors (xs ys : List V) : VM F (List V) := (xs.zip ys).mapM fun (x, y) => lin 1 [(x, 1), (y, 1)]
 
 /-- The factors of `dsig_field::poly::eq_at_index`: `r_i` where bit `i` of
 `idx` is set, `1 + r_i` where it is not. -/
-def eqIndexFactors (pt : List V) (idx : Nat) : VM (List V) :=
+def eqIndexFactors (pt : List V) (idx : Nat) : VM F (List V) :=
   pt.zipIdx.mapM fun (r, i) => if idx.testBit i then pure r else lin 1 [(r, 1)]
 
 /-- `dsig_field::poly::eq_table`: `eq(pt, x)` for every `x`, variable 0 the low bit. -/
-def eqTable : List V → VM (List V)
+def eqTable : List V → VM F (List V)
   | [] => do return [← const 1]
   | r0 :: rest => do
     let mut table := [← lin 1 [(r0, 1)], r0]
@@ -251,11 +253,11 @@ def eqTable : List V → VM (List V)
     return table
 
 /-- `pointer_link::bits_point`: the bits of `value` as field constants. -/
-def bitsPoint (value vars : Nat) : VM (List V) :=
+def bitsPoint (value vars : Nat) : VM F (List V) :=
   (List.range vars).mapM fun i => const (if value.testBit i then 1 else 0)
 
 /-- `Layout::lift`: the table point of a segment point. -/
-def lift (bitVars : Nat) (s : Seg) (pt : List V) : VM (List V) := do
+def lift (bitVars : Nat) (s : Seg) (pt : List V) : VM F (List V) := do
   return pt ++ (← bitsPoint s.sel (bitVars - s.vars))
 
 /-! ## Claim batches -/
@@ -264,27 +266,27 @@ def lift (bitVars : Nat) (s : Seg) (pt : List V) : VM (List V) := do
 `shared` of the block of variables from `lo`. `values` are the claimed values
 and `weights x` computes each claim's weight `L_i~(x)` at a point `x` over the
 free variables (`Weight::eval`: a point's `eq`, or a `Gather`). -/
-structure SegClaims where
+structure SegClaims (F : ChallengeField) where
   seg : Seg
   lo : Nat
   shared : List V
   values : List V
-  weights : List V → VM (List V)
+  weights : List V → VM F (List V)
 
 /-- `SegClaims::free_vars`. -/
-def SegClaims.freeVars (g : SegClaims) : Nat := g.seg.vars - g.shared.length
+def SegClaims.freeVars (g : SegClaims F) : Nat := g.seg.vars - g.shared.length
 
 /-- `SegClaims::point`: the segment point of a point over the free variables. -/
-def SegClaims.point (g : SegClaims) (free : List V) : List V := free.take g.lo ++ g.shared ++ free.drop g.lo
+def SegClaims.point (g : SegClaims F) (free : List V) : List V := free.take g.lo ++ g.shared ++ free.drop g.lo
 
 /-- `SegClaims::target`: `Σ_i β^i v_i`, by Horner's rule from the last value. -/
-def SegClaims.target (g : SegClaims) (beta : V) : VM V := do
+def SegClaims.target (g : SegClaims F) (beta : V) : VM F V := do
   match g.values.reverse with
   | [] => const 0
   | v :: vs => vs.foldlM (fun acc v => do add (← mul acc beta) v) v
 
 /-- `SegClaims::weight_eval`: `Σ_i β^i L_i~(x)`. -/
-def SegClaims.weightEval (g : SegClaims) (beta : V) (x : List V) : VM V := do
+def SegClaims.weightEval (g : SegClaims F) (beta : V) (x : List V) : VM F V := do
   match ← g.weights x with
   | [] => const 0
   | l0 :: rest =>
@@ -299,7 +301,7 @@ def SegClaims.weightEval (g : SegClaims) (beta : V) (x : List V) : VM V := do
 /-- `PointerLinkCo::verify_batch_in`: the batching challenge, the degree-2
 sum-check over the free variables, the segment's value at its end and the
 check `reduced + value · W~(x) = 0`. Returns the table claim. -/
-def verifyBatch (bitVars : Nat) (g : SegClaims) : VM (List V × V) := do
+def verifyBatch (bitVars : Nat) (g : SegClaims F) : VM F (List V × V) := do
   let beta ← challenge
   let (x, reduced) ← verifyRounds (← g.target beta) g.freeVars 2
   let value ← recv1
@@ -320,7 +322,7 @@ structure Coins where
 
 /-- `PointerLinkCo::bind` for a bound link: with shared batches the word
 `PLSGB001` (`SemVmLabels.pointerLinkSharedWord`), then the draws. -/
-def bind (L : Link) : VM Coins := do
+def bind (L : Link) : VM F Coins := do
   if L.shared then
     absorbConst SemVmLabels.pointerLinkSharedWord
   let tauB ← challenges 6
@@ -338,7 +340,7 @@ def bind (L : Link) : VM Coins := do
 `tVals` (part-major), each part weighted by its selector
 `eq(r_≥w_k, first_k >> w_k)` (`LinkTarget::part_selectors`), and for an indexed
 target `γ_a Σ_{b < w} eq(τ_b, b) r_b`. -/
-def entryEval (L : Link) (c : Coins) (tVals r : List V) : VM V := do
+def entryEval (L : Link) (c : Coins) (tVals r : List V) : VM F V := do
   let nc := L.ncols
   let mut terms := []
   for ((p, first), k) in (L.parts.zip L.placement.2).zipIdx do
@@ -354,7 +356,7 @@ def entryEval (L : Link) (c : Coins) (tVals r : List V) : VM V := do
 part's entry point `r_<w_k`. Column `c`'s weight is `eq` of
 `TargetPart::column_point`, whose coordinates are `τ_b` and then the bits of
 the column's word in the slot and above the entries. -/
-def targetClaims (L : Link) (c : Coins) (r tVals : List V) : List SegClaims :=
+def targetClaims (L : Link) (c : Coins) (r tVals : List V) : List (SegClaims F) :=
   let nc := L.ncols
   L.parts.zipIdx.map fun (p, k) =>
     { seg := p.seg, lo := p.slotVars, shared := r.take p.entryVars, values := (tVals.drop (k * nc)).take nc,
@@ -366,7 +368,7 @@ def targetClaims (L : Link) (c : Coins) (r tVals : List V) : List SegClaims :=
 
 /-- `pointer_link::mirror_pi` of each chunk's part of `r`:
 `π_w(x) = Π_h x_h (1 + x_h)`. -/
-def chunkPis (L : Link) (r : List V) : VM (List V) :=
+def chunkPis (L : Link) (r : List V) : VM F (List V) :=
   L.widths.zipIdx.mapM fun (wi, i) => do
     let ri := (r.drop (L.chunkShift i)).take wi
     prod (← ri.mapM fun x => do mul x (← lin 1 [(x, 1)]))
@@ -374,7 +376,7 @@ def chunkPis (L : Link) (r : List V) : VM (List V) :=
 /-- `PointerLinkCo::row_target`: `access + λ₂ rv + λ live Σ_i α_i π(r_i)` with
 `live` the sum of the first `P` entries of the `eq` table of the row point's
 port variables. `pis` is `chunkPis`. -/
-def rowTarget (h : Host) (tau alpha pis : List V) (lambda lambda2 access rv : V) : VM V := do
+def rowTarget (h : Host) (tau alpha pis : List V) (lambda lambda2 access rv : V) : VM F V := do
   let live ← sum ((← eqTable (tau.take h.portVars)).take h.ports.length)
   let oh ← dot alpha pis
   lin 0 [(access, 1), (← mul rv lambda2, 1), (← mul (← mul lambda live) oh, 1)]
@@ -382,7 +384,7 @@ def rowTarget (h : Host) (tau alpha pis : List V) (lambda lambda2 access rv : V)
 /-- `PointerLinkCo::row_summand`: from the row values `v = [en, coords..,
 chunk.., mirror..]`, `μ en (Π_i chunk_i + λ₂ Σ_c γ_c coord_c) + λ Σ_i α_i
 chunk_i mirror_i`. -/
-def rowSummand (L : Link) (c : Coins) (mu : V) (alpha : List V) (lambda lambda2 : V) (v : List V) : VM V := do
+def rowSummand (L : Link) (c : Coins) (mu : V) (alpha : List V) (lambda lambda2 : V) (v : List V) : VM F V := do
   let (d, nc) := (L.widths.length, L.coords)
   let chunk := (v.drop (1 + nc)).take d
   let mirror := v.drop (1 + nc + d)
@@ -401,11 +403,11 @@ and `τ_b` for a coordinate.
 
 On the pointer segment at `(π, ρ)`: each chunk's two forms, at the points
 `r_i` and `1 + r_i` followed by the bits of the chunk's offset. -/
-def rowClaims (L : Link) (c : Coins) (h : Host) (r point vals : List V) : VM (SegClaims × SegClaims) := do
+def rowClaims (L : Link) (c : Coins) (h : Host) (r point vals : List V) : VM F (SegClaims F × SegClaims F) := do
   let (d, nc) := (L.widths.length, L.coords)
   let eqPi ← eqTable (point.take h.portVars)
   let words := h.ports.map fun p => p.enWord :: p.coordWords
-  let host : SegClaims :=
+  let host : SegClaims F :=
     { seg := h.seg, lo := h.strideVars, shared := point.drop h.portVars, values := vals.take (1 + nc),
       weights := fun x => do
         let high := x.drop 6
@@ -424,7 +426,7 @@ def rowClaims (L : Link) (c : Coins) (h : Host) (r point vals : List V) : VM (Se
           prod (gathered :: (if col == 0 then lowEn else lowCoord)) }
   let chunk := (vals.drop (1 + nc)).take d
   let mirror := vals.drop (1 + nc + d)
-  let ptr : SegClaims :=
+  let ptr : SegClaims F :=
     { seg := h.ptrSeg, lo := 6, shared := point, values := (chunk.zip mirror).flatMap fun (a, b) => [a, b],
       weights := fun x => do
         let mut out := []
@@ -443,10 +445,10 @@ host and pointer segment's claims. Each segment has its own batching challenge
 (drawn first, two per host) and its own mixing challenge, drawn at the round
 where as many variables remain as the segment has free; its target enters the
 running claim there. The rounds end at `Σ value · mix · W~(x_suffix)`. -/
-def sharedVerify (L : Link) (groups : List (SegClaims × SegClaims)) : VM (List (List V × V)) := do
+def sharedVerify (L : Link) (groups : List (SegClaims F × SegClaims F)) : VM F (List (List V × V)) := do
   let n := groups.foldl (fun acc g => max acc (max g.1.freeVars g.2.freeVars)) 0
   let coins ← challenges (2 * groups.length)
-  let segs : List SegClaims := groups.flatMap fun g => [g.1, g.2]
+  let segs : List (SegClaims F) := groups.flatMap fun g => [g.1, g.2]
   let mut mixes : List (Nat × V) := []
   let mut claim ← const 0
   let mut point := []
@@ -477,7 +479,7 @@ def sharedVerify (L : Link) (groups : List (SegClaims × SegClaims)) : VM (List 
 
 /-- `PointerLinkCo::verify_in` in the transparent mode for the shape `L`,
 after the run's counter word. It ends by exporting the table claims. -/
-def verify (L : Link) : VM Unit := do
+def verify (L : Link) : VM F Unit := do
   let c ← bind L
   let (d, nc) := (L.widths.length, L.coords)
   let rv ← recv1
@@ -516,7 +518,7 @@ def verify (L : Link) : VM Unit := do
     «export» (pt ++ [value])
 
 /-- The `pointer_link` family of `TransparentEmit.families`. -/
-def family (ps : List Nat) : Option (VM Unit) := (parse ps).map verify
+def family (ps : List Nat) : Option (VM F Unit) := (parse ps).map verify
 
 -- Two parts of 4 and 8 entries: the larger is placed first, and the 12 entries
 -- take 4 variables.

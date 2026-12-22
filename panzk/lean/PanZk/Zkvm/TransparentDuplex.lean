@@ -376,25 +376,25 @@ def cursorRun : List Event → Cursor → CRun
     ⟨r.aoffs, r.doffs, r.cur, c.align.2 ++ r.calls⟩
 
 /-- An event as the verifier's `VM` step. -/
-def Event.tick : Event → TransparentVm.VM Unit
+def Event.tick : Event → TransparentVm.VM Dsig.BinField.bin320 Unit
   | .absorb _ => discard TransparentVm.tickAbsorb
   | .draw => discard TransparentVm.tickDraw
   | .align => TransparentVm.align
 
 /-- `tickAbsorb` returns the cursor's absorbed count and steps it by `Cursor.absorb`. -/
-theorem tickAbsorb_run (st : TransparentVm.St) :
+theorem tickAbsorb_run (st : TransparentVm.St Dsig.BinField.bin320) :
     TransparentVm.tickAbsorb.run st =
       (st.cur.apos, { st with cur := st.cur.absorb.1, rcalls := st.cur.absorb.2.reverse ++ st.rcalls }) := rfl
 
 /-- `tickDraw` returns `Cursor.draw`'s offset and steps the cursor by it. -/
-theorem tickDraw_run (st : TransparentVm.St) :
+theorem tickDraw_run (st : TransparentVm.St Dsig.BinField.bin320) :
     TransparentVm.tickDraw.run st =
       (st.cur.draw.1, { st with cur := st.cur.draw.2.1, rcalls := st.cur.draw.2.2.reverse ++ st.rcalls }) := rfl
 
 /-- **The `VM`'s cursor is `cursorRun`.** Running the events' `VM` steps from
 any state leaves the cursor `cursorRun` reaches from its cursor and appends
 `cursorRun`'s calls to its call list. -/
-theorem tick_run : ∀ (es : List Event) (st : TransparentVm.St),
+theorem tick_run : ∀ (es : List Event) (st : TransparentVm.St Dsig.BinField.bin320),
     ((es.forM Event.tick).run st).2.cur = (cursorRun es st.cur).cur ∧
       ((es.forM Event.tick).run st).2.calls = st.calls ++ (cursorRun es st.cur).calls
   | [], st => ⟨rfl, (List.append_nil _).symm⟩
@@ -798,14 +798,16 @@ open PanZk.Zkvm.SemVmRegionsEmit PanZk.Zkvm.SemVmRefine
 open PanZk.Zkvm.TransparentRun (VOp VSt Streams vstep run accepts extAt readsBelow wellFormed laneStreams heapStream)
 open PanZk.Zkvm.TransparentEmit (Step Opening book bookChecked)
 
-theorem vstep_congr (S S' : Streams) (s n : Nat) (hS : ∀ i w, (i ≠ s ∨ w < n) → S i w = S' i w) (st : VSt)
-    (op : VOp) (h : op.readsBelow s n = true) : vstep S st op = vstep S' st op := by
+theorem vstep_congr (S S' : Streams) (s n : Nat) (hS : ∀ i w, (i ≠ s ∨ w < n) → S i w = S' i w) (st : VSt Dsig.BinField.bin320)
+    (op : VOp Dsig.BinField.bin320) (h : op.readsBelow s n = true) : vstep S st op = vstep S' st op := by
   cases op with
   | input i off =>
     simp only [VOp.readsBelow, Bool.or_eq_true, bne_iff_ne, ne_eq, decide_eq_true_eq] at h
+    rw [Dsig.BinField.ChallengeField.words_bin320] at h
     have hw : ∀ j < 5, S i (off + j) = S' i (off + j) := fun j hj => hS i (off + j) (by omega)
     have h0 : S i off = S' i off := hw 0 (by decide)
-    simp only [vstep, extAt, h0, hw 1 (by decide), hw 2 (by decide), hw 3 (by decide), hw 4 (by decide)]
+    simp only [vstep, PanZk.Zkvm.TransparentRun.extAt_bin320, h0, hw 1 (by decide), hw 2 (by decide),
+      hw 3 (by decide), hw 4 (by decide)]
   | word i off w =>
     simp only [VOp.readsBelow, Bool.or_eq_true, bne_iff_ne, ne_eq, decide_eq_true_eq] at h
     simp only [vstep, hS i off (by omega)]
@@ -816,16 +818,16 @@ theorem vstep_congr (S S' : Streams) (s n : Nat) (hS : ∀ i w, (i ≠ s ∨ w <
 
 /- A challenge at offset 12 reads words 12 .. 16 of one drawn-from call; at 13 it
 reads word 17, which a one-call table does not draw. -/
-#guard readsBelow 1 17 [.input 1 12, .word 1 16 0#64, .input 0 40] == true
-#guard readsBelow 1 17 [.input 1 13] == false
-#guard readsBelow 1 17 [.word 1 17 0#64] == false
+#guard readsBelow (F := Dsig.BinField.bin320) 1 17 [.input 1 12, .word 1 16 0#64, .input 0 40] == true
+#guard readsBelow (F := Dsig.BinField.bin320) 1 17 [.input 1 13] == false
+#guard readsBelow (F := Dsig.BinField.bin320) 1 17 [.word 1 17 0#64] == false
 
 /-- **A program sees only the words it reads.** Two stream families that agree
 on every word except words `≥ n` of stream `s` give the same verdict to a
 program that reads no word of stream `s` at or past `n`. -/
-theorem accepts_congr (prog : List VOp) (S S' : Streams) (s n : Nat) (hb : readsBelow s n prog = true)
+theorem accepts_congr (prog : List (VOp Dsig.BinField.bin320)) (S S' : Streams) (s n : Nat) (hb : readsBelow s n prog = true)
     (hS : ∀ i w, (i ≠ s ∨ w < n) → S i w = S' i w) : accepts prog S ↔ accepts prog S' := by
-  have key : ∀ (ops : List VOp) (init : VSt), ops.all (VOp.readsBelow s n) = true →
+  have key : ∀ (ops : List (VOp Dsig.BinField.bin320)) (init : VSt Dsig.BinField.bin320), ops.all (VOp.readsBelow s n) = true →
       ops.foldl (vstep S) init = ops.foldl (vstep S') init := by
     intro ops
     induction ops with
@@ -845,7 +847,7 @@ theorem laneStreams_three (heap : BitVec 64 → BitVec 64 × BitVec 64) (a0 a1 p
 
 /-- **The lemma `driver_sound_real` follows from**, with `bookChecked`'s facts
 as separate hypotheses (see `bookChecked_facts`). -/
-theorem driver_sound_real_of (steps : List Step) (calls : List (Nat × Bool)) (op : Opening)
+theorem driver_sound_real_of (steps : List (Step Dsig.BinField.bin320)) (calls : List (Nat × Bool)) (op : Opening)
     (hwf : ∀ s ∈ steps, wellFormed 1 s.prog = true)
     (hdraw : ∀ s ∈ steps, readsBelow 1 (17 * drawn calls) s.prog = true) (hbind : wellFormed 2 op.bind = true)
     (hne : calls ≠ []) (hlen16 : ∀ c ∈ calls, c.1 ≤ 16) (hn : calls.length < 2 ^ 64)
@@ -877,7 +879,7 @@ theorem driver_sound_real_of (steps : List Step) (calls : List (Nat × Bool)) (o
   · rw [ite_eq_right hi]
 
 /-- The facts `bookChecked` decides. -/
-theorem bookChecked_facts (steps : List Step) (calls : List (Nat × Bool)) (op : Opening)
+theorem bookChecked_facts (steps : List (Step Dsig.BinField.bin320)) (calls : List (Nat × Bool)) (op : Opening)
     (h : bookChecked steps calls op = true) :
     (∀ s ∈ steps, wellFormed 1 s.prog = true) ∧ (∀ s ∈ steps, readsBelow 1 (17 * drawn calls) s.prog = true) ∧
       wellFormed 2 op.bind = true ∧ calls ≠ [] ∧ (∀ c ∈ calls, c.1 ≤ 16) ∧ calls.length < 2 ^ 64 ∧
@@ -915,7 +917,7 @@ for the entry record (its sponge relation is `realSponge rounds dom`), and
 `hreg`, `hsel`, `hstatus` are the entry record's region, selector and status,
 fixed by the fold driver that calls it (`child_steps_of_trace` composes the
 two). -/
-theorem driver_sound_real (steps : List Step) (calls : List (Nat × Bool)) (op : Opening)
+theorem driver_sound_real (steps : List (Step Dsig.BinField.bin320)) (calls : List (Nat × Bool)) (op : Opening)
     (hchk : bookChecked steps calls op = true)
     (heap : BitVec 64 → BitVec 64 × BitVec 64) (rounds : Nat) (dom : UInt8) (r : SRec)
     (hder : BookSem (book steps calls op) heap (realSponge rounds dom) r) (hreg : r.region = 0#64)
@@ -953,7 +955,7 @@ arena, the heap's words from cell `0`,
 
 and a record of the opening's entry derives with status `0`. Who discharges the hypotheses: `driver_sound_real`'s; `hop` is how
 `emit` builds the binding step. -/
-theorem opening_inputs (steps : List Step) (calls : List (Nat × Bool)) (op : Opening)
+theorem opening_inputs (steps : List (Step Dsig.BinField.bin320)) (calls : List (Nat × Bool)) (op : Opening)
     (rootPos claimOff cv stateW rootW claimW dw : Nat) (hdw : dw ≤ 10)
     (hop : op.bind = bindProg (bindPairs (TransparentEmit.drawnWords calls) rootPos claimOff cv stateW rootW claimW dw))
     (hchk : bookChecked steps calls op = true)
@@ -1007,7 +1009,7 @@ theorem opening_inputs (steps : List Step) (calls : List (Nat × Bool)) (op : Op
 theorem driverSrc_cost (steps : List (Nat × Nat × TransparentRun.Origin)) (replayId : Nat) (calls : List (Nat × Bool)) :
     (TransparentEmit.driverSrc steps replayId calls).cost = 1 := TransparentReplay.regionC_cost ..
 
-theorem runSrc_cost (regionId : Nat) (name : String) (ncarry : Nat) (prog : List VOp) :
+theorem runSrc_cost (regionId : Nat) (name : String) (ncarry : Nat) (prog : List (VOp Dsig.BinField.bin320)) :
     (TransparentRun.runSrc regionId name ncarry prog).cost = 1 := TransparentReplay.regionC_cost ..
 
 theorem replaySrc_cost (regionId : Nat) (calls : List (Nat × Bool)) :
@@ -1023,7 +1025,7 @@ theorem finishSrc_cost (regionId off : Nat) : (TransparentReplay.finishSrc regio
 
 /-- Every region of the book costs at least one step and less than `2 ^ 64`
 (`trace_sound`'s `hcost`), when the opening's regions do. -/
-theorem book_cost (steps : List Step) (calls : List (Nat × Bool)) (op : Opening)
+theorem book_cost (steps : List (Step Dsig.BinField.bin320)) (calls : List (Nat × Bool)) (op : Opening)
     (hop : ∀ s ∈ op.book.srcs, 1 ≤ s.cost ∧ s.cost < 2 ^ 64) :
     ∀ src ∈ (book steps calls op).srcs, 1 ≤ src.cost ∧ src.cost < 2 ^ 64 := by
   intro src h
@@ -1040,7 +1042,7 @@ domain byte `0x1F` and `12` rounds (`SemVmBookDigest.hashKindBytes`, the
 bytes `HashSpongeKind::{domain_byte, rounds}` writes), and its sponge circuit
 (`turboshake12_64b.wprog`) is `keccakSponge64Circuit 12 0x1F`. So the
 `rounds = 12`, `dom = 0x1F` of `child_steps_of_trace` are the book's. -/
-theorem book_hashKind (steps : List Step) (calls : List (Nat × Bool)) (op : Opening) :
+theorem book_hashKind (steps : List (Step Dsig.BinField.bin320)) (calls : List (Nat × Bool)) (op : Opening) :
     (book steps calls op).hashKind = .turboShake12 ∧
       SemVmBookDigest.hashKindBytes (book steps calls op).hashKind = [0x1F, 12] ∧
       turboShake12Sponge64Circuit = keccakSponge64Circuit 12 0x1F :=
@@ -1086,7 +1088,7 @@ What remains outside this statement:
 * that each step's `VM` program is the Rust verifier it stands for (the
   emitter checks its duplex positions and calls against the native run, not its
   arithmetic). -/
-theorem child_steps_of_trace (S : List R) (hS : S.Nodup) (steps : List Step) (calls : List (Nat × Bool))
+theorem child_steps_of_trace (S : List R) (hS : S.Nodup) (steps : List (Step Dsig.BinField.bin320)) (calls : List (Nat × Bool))
     (op : Opening) (hchk : bookChecked steps calls op = true) (T : Trace)
     (hSat : ∀ l ∈ tableLanes T.tabs,
       l.1 ∈ (book steps calls op).srcs ∧ (compile l.1).circuit.Sat l.2 ∧ (compile l.1).FieldSat l.2)

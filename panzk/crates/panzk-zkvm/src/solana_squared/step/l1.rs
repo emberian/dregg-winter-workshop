@@ -3,16 +3,18 @@
 //!
 //! The proof is transparent and hashes with Keccak-256. [`L1Proof::words`] writes it down as the words its transcript absorbs and the
 //! openings of its trees, which is what `dsig_solana_wire::semvm` reads. A batch is proved in a [`Room`], a number of items of each
-//! kind it may have, and all proofs of one room are checked by one key ([`L1Proof::key`]), made from the verifier `ssq-l1-emit` writes
-//! for the room ([`Room::shape_files`], Lean `PanZk.Zkvm.SolanaSquared.L1`).
+//! kind it may have, and all proofs of one room over one challenge field are checked by one key ([`L1Proof::key`]), made from the
+//! verifier `ssq-l1-emit` writes for the room and the field ([`Room::shape_files_in`], [`room_dir`], Lean
+//! `PanZk.Zkvm.SolanaSquared.L1`).
 //!
 //! Such a proof hides nothing: an L1 vault's batches are public, and whoever settles one publishes what it did.
 
 use dsig_binfield::transcript::{ChainEvent, with_chain_tap};
-use dsig_binfield::{BinExt, BinTarget};
+use dsig_binfield::{BinExt, BinTarget, ChallengeField};
 use dsig_solana_wire::semvm::key::{Event, Form, Opening, make};
 
-use super::fold::{Child, shape_files};
+use super::fold::shape_files_of;
+use crate::transparent_child::TransparentChild;
 use super::{Auth, Batch, Keys, Ledger, Moves, Root, StepError, StepLeg, Transaction, ZERO, account, step_book, tx_of};
 use crate::sem_vm::{ChainOpening, SemBinPcsPolicy, SemField, SemProveInput, SemProveOptions, SemTileCounts, SemVmBinPcsProof, SemVmError, SemVmStatement};
 
@@ -70,6 +72,12 @@ pub const ROOMS: [(&str, Room); 4] = [
     ("open", Room { ticks: 4, deposits: 4, credits: 4, refunds: 4, registers: 2, creates: 2, transactions: 20, legs: 31, exits: 16 }),
 ];
 
+/// Where a room's shape and its programs for proofs over `E` are, under `artifacts/sem_vm/solana_squared_l1`: the room's name for
+/// `GF(2^320)`, and that with the field's bits for another (`large-192`).
+pub fn room_dir<E: SemField>(name: &str) -> String {
+    if E::WORDS == BinExt::WORDS { name.into() } else { format!("{name}-{}", E::BITS) }
+}
+
 impl Room {
     /// A batch that fills it.
     fn full(&self) -> Result<Batch, StepError> {
@@ -110,14 +118,21 @@ impl Room {
         Ok(SemTileCounts::of(&self.full()?.run()?))
     }
 
-    /// What `ssq-l1-emit` reads of the room: the shape of a proof in it, `(name, text)`. The programs are of the coprocessors and the
-    /// claim batch, which are the same under either hash; the emitter reads the transcript of the kind recursion uses.
+    /// What `ssq-l1-emit` reads of the room: the shape of a proof in it over `GF(2^320)`, `(name, text)`. The programs are of the
+    /// coprocessors and the claim batch, which are the same under either hash; the emitter reads the transcript of the kind recursion
+    /// uses.
     pub fn shape_files(&self) -> Result<Vec<(&'static str, String)>, StepError> {
+        self.shape_files_in::<BinExt>()
+    }
+
+    /// [`Self::shape_files`] of a proof over the challenge field `E`. A value of `GF(2^192)` is absorbed and drawn as three words
+    /// where one of `GF(2^320)` is five, so each field has its transcript, its shape and its programs.
+    pub fn shape_files_in<E: SemField>(&self) -> Result<Vec<(&'static str, String)>, StepError> {
         let exec = self.full()?.run()?;
         let table = step_book().assemble_with_room(&exec, &SemTileCounts::of(&exec))?;
-        let options = SemProveOptions::new(super::fold::policy(), [0; 32]);
-        let proof = step_book().prove(SemProveInput::PlainTable { statement: &exec.statement, table }, &options)?;
-        Ok(shape_files(&Child { statement: exec.statement, proof })?)
+        let policy = super::fold::policy().over::<E>();
+        let proof = step_book().prove(SemProveInput::PlainTable { statement: &exec.statement, table }, &SemProveOptions::new(policy, [0; 32]))?;
+        Ok(shape_files_of(&TransparentChild { program: step_book(), statement: exec.statement, policy, proof })?)
     }
 }
 

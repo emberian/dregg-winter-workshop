@@ -20,6 +20,8 @@ open Dsig.Sheetpan (srcBit opOk)
 
 set_option autoImplicit false
 
+variable {F : ChallengeField}
+
 /-! ## The shape -/
 
 /-- `word_ops::PackedWordTerm`: a word and a packed `ShiftOp`. -/
@@ -55,11 +57,11 @@ def rowsP (n : Nat) : Parse (List Row) :=
 
 /-- `word_ops::const_bit_sum`: `Σ_{bit j of c} eq(r_j, j)` from the `eq` table
 of `r_j`. -/
-def constBitSum (c : Nat) (eqRJ : List V) : VM V :=
+def constBitSum (c : Nat) (eqRJ : List V) : VM F V :=
   lin 0 ((List.range 64).filterMap fun j => if c.testBit j then some (eqRJ.getD j 0, 1) else none)
 
 /-- `word_ops::shift_bilinear`: `Σ_dst eq(r_j, dst) eq(ρ_j, src_op(dst))`. -/
-def shiftBilinear (op : Nat) (eqRJ eqRhoJ : List V) : VM V := do
+def shiftBilinear (op : Nat) (eqRJ eqRhoJ : List V) : VM F V := do
   let ps ← (List.range 64).filterMapM fun dst => do
     match srcBit op dst with
     | some src => return some (← mul (eqRJ.getD dst 0) (eqRhoJ.getD src 0))
@@ -69,7 +71,7 @@ def shiftBilinear (op : Nat) (eqRJ eqRhoJ : List V) : VM V := do
 /-- `word_ops::compute_const_sum` on flat rows placed at `0`: the rows'
 constants at `(r_j, r_i)`, `Σ_i eq(r_i, i) (A_i + γ B_i + γ² C_i)(r_j)`, from the
 `eq` tables of `r_j` and `r_i` (`flat_scale` is one: the rows fill `r_i`). -/
-def constSum (rows : List Row) (eqRJ eqRI : List V) (gamma g2 : V) : VM V := do
+def constSum (rows : List Row) (eqRJ eqRI : List V) (gamma g2 : V) : VM F V := do
   let constSide := fun (side : Nat) => do
     let perRow ← rows.zipIdx.mapM fun (row, i) => do
       let c := row.consts.getD side 0
@@ -85,7 +87,7 @@ def constSum (rows : List Row) (eqRJ eqRI : List V) (gamma g2 : V) : VM V := do
 term `eq(r_i, i) · eq(ρ_w, word) · Σ_dst eq(r_j, dst) eq(ρ_j, src_op(dst))`,
 the sides weighted `1, γ, γ²`, from the `eq` tables of `r_j`, `r_i`, `ρ_j` and
 `ρ_w`; one shift form per distinct shift (`ShiftBilinearCache`). -/
-def stepWeight (rows : List Row) (eqRJ eqRI eqRhoJ eqRhoW : List V) (gamma g2 : V) : VM V := do
+def stepWeight (rows : List Row) (eqRJ eqRI eqRhoJ eqRhoW : List V) (gamma g2 : V) : VM F V := do
   let mut shifts : List (Nat × V) := []
   for row in rows do
     for side in row.sides do
@@ -106,7 +108,7 @@ def stepWeight (rows : List Row) (eqRJ eqRI eqRhoJ eqRhoW : List V) (gamma g2 : 
 
 /-- The selector bits `Layout::lift` appends to a point of a segment of
 `segVars` variables at selector `sel`, in a table of `bitVars` variables. -/
-def liftBits (bitVars segVars sel : Nat) : VM (List V) :=
+def liftBits (bitVars segVars sel : Nat) : VM F (List V) :=
   (List.range (bitVars - segVars)).mapM fun i => const (if sel.testBit i then 1 else 0)
 
 /-! ## The ragged batch of a program's regions
@@ -199,7 +201,7 @@ def parseRagged (ps : List Nat) : Option Ragged :=
 `G`, after the run's counter word (`bind`, the shared outer zero-check, then
 `verify_inner_in` per region). It exports each region's table claim as it
 reaches it. -/
-def verifyRagged (G : Ragged) : VM Unit := do
+def verifyRagged (G : Ragged) : VM F Unit := do
   -- `RaggedSimdWordAndCo::bind`, bound: no digest, then the number of regions.
   absorbConst (BitVec.ofNat 64 G.regions.length)
   let w := G.maxOuter
@@ -244,6 +246,6 @@ def verifyRagged (G : Ragged) : VM Unit := do
     «export» (rho ++ rhoLane ++ (← liftBits G.bitVars R.segVars R.sel) ++ [val])
 
 /-- The `ragged_word_and` family of `TransparentEmit.families`. -/
-def raggedFamily (ps : List Nat) : Option (VM Unit) := (parseRagged ps).map verifyRagged
+def raggedFamily (ps : List Nat) : Option (VM F Unit) := (parseRagged ps).map verifyRagged
 
 end PanZk.Zkvm.TransparentWords

@@ -1,5 +1,5 @@
 import PanZk.Zkvm.TransparentLinks
-import PanZk.Zkvm.TransparentVmSumcheck
+import PanZk.Zkvm.TransparentVmFive
 import PanZk.Zkvm.TransparentClosingTiling
 
 /-! # What the pointer link's verifier operations compute
@@ -30,8 +30,11 @@ the program computes it (`eqTabL` for `eqTable`, Horner's rule for
 
 namespace PanZk.Zkvm.TransparentLinksSpec
 
-open PanZk.Zkvm.TransparentRun PanZk.Zkvm.TransparentVm PanZk.Zkvm.TransparentVmSpec
-open PanZk.Zkvm.TransparentVmSumcheck PanZk.Zkvm.TransparentClosingSpec PanZk.Zkvm.TransparentClosingTiling
+open PanZk.Zkvm.TransparentRun PanZk.Zkvm.TransparentVm
+open PanZk.Zkvm.TransparentVmSpec hiding challenge_spec export_spec
+open PanZk.Zkvm.TransparentVmSumcheck hiding recv1_at challenge_at recv_at verifyRounds_spec
+open PanZk.Zkvm.TransparentVmFive
+open PanZk.Zkvm.TransparentClosingSpec PanZk.Zkvm.TransparentClosingTiling
 open PanZk.Zkvm.TransparentLinks
 open Dsig.BinField
 
@@ -78,8 +81,8 @@ theorem DrawAt.sblocks {c : Cursor} {b t : Nat} (h : DrawAt c b t) : c.sblocks =
   rcases h with ⟨rfl, -, hb⟩ | ⟨-, -, h1, h2, h3, h4⟩ <;> omega
 
 /-- **A drawn value in a run of draws.** -/
-theorem challenge_dr {s : St} (h : Inv S s) {b t : Nat} (hd : DrawAt s.cur b t) :
-    Spec S s challenge True (fun a s' => Holds S s' a (extAt S 1 (17 * b + t)) ∧ DrawAt s'.cur b (t + 5) ∧
+theorem challenge_dr {s : St bin320} (h : Inv S s) {b t : Nat} (hd : DrawAt s.cur b t) :
+    Spec S s challenge True (fun a s' => Holds S s' a (extAt (F := bin320) S 1 (17 * b + t)) ∧ DrawAt s'.cur b (t + 5) ∧
       s'.cur.apos = s.cur.apos ∧ s'.epos = s.epos) := by
   obtain ⟨d1, d2, d3⟩ := draw_at hd
   obtain ⟨d4, d5⟩ := drawN_at 4 d2
@@ -88,12 +91,12 @@ theorem challenge_dr {s : St} (h : Inv S s) {b t : Nat} (hd : DrawAt s.cur b t) 
   · rw [hq.2.1, d5, d3]
 
 /-- **`challenges n`**: `n` values from consecutive words of the drawn stream. -/
-theorem challenges_dr {s : St} (h : Inv S s) {b t : Nat} (hd : DrawAt s.cur b t) (n : Nat) :
+theorem challenges_dr {s : St bin320} (h : Inv S s) {b t : Nat} (hd : DrawAt s.cur b t) (n : Nat) :
     Spec S s (challenges n) True (fun gs s' =>
-      HoldsL S s' gs ((List.range n).map fun j => extAt S 1 (17 * b + (t + 5 * j))) ∧
+      HoldsL S s' gs ((List.range n).map fun j => extAt (F := bin320) S 1 (17 * b + (t + 5 * j))) ∧
       DrawAt s'.cur b (t + 5 * n) ∧ s'.cur.apos = s.cur.apos ∧ s'.epos = s.epos) := by
   unfold challenges
-  refine (Spec.mapM _ (List.range n) (fun j g s' => Holds S s' g (extAt S 1 (17 * b + (t + 5 * j))))
+  refine (Spec.mapM _ (List.range n) (fun j g s' => Holds S s' g (extAt (F := bin320) S 1 (17 * b + (t + 5 * j))))
     (fun j s' => DrawAt s'.cur b (t + 5 * j) ∧ s'.cur.apos = s.cur.apos ∧ s'.epos = s.epos) (fun _ => True)
     (fun _ _ _ _ _ hE hg => hg.mono hE) ?_ s h ⟨hd, rfl, rfl⟩).conseq (by simp) ?_
   · rintro j hj s1 h1 ⟨hd1, ha1, he1⟩
@@ -108,7 +111,7 @@ theorem challenges_dr {s : St} (h : Inv S s) {b t : Nat} (hd : DrawAt s.cur b t)
 
 /-! ## Sums, products and `eq` factors -/
 
-theorem sum_spec {s : St} (h : Inv S s) {xs : List V} {ys : List BinExt320} (hx : HoldsL S s xs ys) :
+theorem sum_spec {s : St bin320} (h : Inv S s) {xs : List V} {ys : List BinExt320} (hx : HoldsL S s xs ys) :
     Spec S s (TransparentVm.sum xs) True (Val S s (sumL ys)) := by
   show Spec S s (TransparentVm.lin 0 (xs.map fun x => (x, 1))) _ _
   refine (lin_spec' h 0 (pairs_holds hx)).conseq Iff.rfl ?_
@@ -117,15 +120,15 @@ theorem sum_spec {s : St} (h : Inv S s) {xs : List V} {ys : List BinExt320} (hx 
   rw [sum_val hx, show ∀ y : BinExt320, (0 : BinExt320) + y = y from fun y => by grind] at hv
   exact hv
 
-theorem ldot_spec {s : St} (h : Inv S s) {ps xs : List V} {as bs : List BinExt320} (hp : HoldsL S s ps as)
+theorem ldot_spec {s : St bin320} (h : Inv S s) {ps xs : List V} {as bs : List BinExt320} (hp : HoldsL S s ps as)
     (hx : HoldsL S s xs bs) : Spec S s (TransparentLinks.dot ps xs) True (Val S s (wsum as bs)) :=
   dot_spec h hp hx
 
-theorem lmul_spec {s : St} (h : Inv S s) {a b : V} {x y : BinExt320} (ha : Holds S s a x) (hb : Holds S s b y) :
+theorem lmul_spec {s : St bin320} (h : Inv S s) {a b : V} {x y : BinExt320} (ha : Holds S s a x) (hb : Holds S s b y) :
     Spec S s (TransparentVm.mul a b) True (Val S s (x * y)) := mul_spec h ha hb
 
 /-- `ts.mapM (mul · r)`. -/
-theorem mulBy_spec : ∀ {s : St} (ts : List V) (tv : List BinExt320) (r : V) (rv : BinExt320), Inv S s →
+theorem mulBy_spec : ∀ {s : St bin320} (ts : List V) (tv : List BinExt320) (r : V) (rv : BinExt320), Inv S s →
     HoldsL S s ts tv → Holds S s r rv →
     Spec S s (ts.mapM fun t => TransparentVm.mul t r) True (fun hs s' => HoldsL S s' hs (tv.map (· * rv)) ∧ Same s s')
   | s, [], _, _, _, h, ht, _ => by
@@ -143,7 +146,7 @@ theorem mulBy_spec : ∀ {s : St} (ts : List V) (tv : List BinExt320) (r : V) (r
     exact Spec.pure hE2.inv (m :: ms) ⟨.cons (hm.mono hE2) hms, hc2.trans hc, he2.trans he⟩
 
 /-- `(ts.zip hs).mapM add`. -/
-theorem addZip_spec : ∀ {s : St} (ts hs : List V) (tv hv : List BinExt320), Inv S s → HoldsL S s ts tv →
+theorem addZip_spec : ∀ {s : St bin320} (ts hs : List V) (tv hv : List BinExt320), Inv S s → HoldsL S s ts tv →
     HoldsL S s hs hv →
     Spec S s ((ts.zip hs).mapM fun (t, h) => TransparentVm.add t h) True
       (fun ls s' => HoldsL S s' ls (List.zipWith (· + ·) tv hv) ∧ Same s s')
@@ -176,7 +179,7 @@ def eqTabL : List BinExt320 → List BinExt320
   | [] => [1]
   | r0 :: rest => rest.foldl tabStep [1 + r0, r0]
 
-theorem eqTable_spec {s : St} (h : Inv S s) {pt : List V} {ρ : List BinExt320} (hp : HoldsL S s pt ρ) :
+theorem eqTable_spec {s : St bin320} (h : Inv S s) {pt : List V} {ρ : List BinExt320} (hp : HoldsL S s pt ρ) :
     Spec S s (eqTable pt) True (fun t s' => HoldsL S s' t (eqTabL ρ) ∧ Same s s') := by
   cases hp with
   | nil =>
@@ -217,7 +220,7 @@ theorem eqTable_spec {s : St} (h : Inv S s) {pt : List V} {ρ : List BinExt320} 
 #assert_std_axioms sum_spec mulBy_spec addZip_spec eqTable_spec
 
 /-- `eqFactors xs ys`: the factors `1 + x_i + y_i`. -/
-theorem eqFactors_spec : ∀ {s : St} (xs ys : List V) (xv yv : List BinExt320), Inv S s → HoldsL S s xs xv →
+theorem eqFactors_spec : ∀ {s : St bin320} (xs ys : List V) (xv yv : List BinExt320), Inv S s → HoldsL S s xs xv →
     HoldsL S s ys yv →
     Spec S s (eqFactors xs ys) True (fun fs s' => HoldsL S s' fs (List.zipWith (fun a b => 1 + a + b) xv yv) ∧ Same s s')
   | s, [], _, _, _, h, hx, _ => by
@@ -244,7 +247,7 @@ theorem eqFactors_spec : ∀ {s : St} (xs ys : List V) (xv yv : List BinExt320),
     exact Spec.pure hE2.inv (m :: ms) ⟨.cons (hm.mono hE2) hms, hc2.trans hc, he2.trans he⟩
 
 /-- `eqIndexFactors pt k`: `x_i` where bit `i` of `k` is set, `1 + x_i` where it is not. -/
-theorem eqIdx_spec {s : St} (h : Inv S s) {pt : List V} {ρ : List BinExt320} (hp : HoldsL S s pt ρ) (k : Nat) :
+theorem eqIdx_spec {s : St bin320} (h : Inv S s) {pt : List V} {ρ : List BinExt320} (hp : HoldsL S s pt ρ) (k : Nat) :
     Spec S s (eqIndexFactors pt k) True (fun fs s' => HoldsL S s' fs (facs k ρ 0) ∧ Same s s') := by
   refine idxFactors_loop k _ ?_ pt ρ 0 s h hp
   intro r i x s' h' hr
@@ -266,7 +269,7 @@ theorem All₂.reverse' {α β : Type} {R : α → β → Prop} {as : List α} {
   | nil => exact .nil
   | cons h1 _ ih => rw [List.reverse_cons, List.reverse_cons]; exact All₂.snoc ih h1
 
-theorem horner_loop : ∀ {s : St} (xs : List V) (xv : List BinExt320) (acc : V) (a : BinExt320) (beta : V)
+theorem horner_loop : ∀ {s : St bin320} (xs : List V) (xv : List BinExt320) (acc : V) (a : BinExt320) (beta : V)
     (β : BinExt320), Inv S s → HoldsL S s xs xv → Holds S s acc a → Holds S s beta β →
     Spec S s (xs.foldlM (fun acc v => do TransparentVm.add (← TransparentVm.mul acc beta) v) acc) True
       (Val S s (xv.foldl (fun acc v => acc * β + v) a))
@@ -292,7 +295,7 @@ theorem horner_loop : ∀ {s : St} (xs : List V) (xv : List BinExt320) (acc : V)
     exact ⟨hr, hc2.trans hc, he2.trans he⟩
 
 /-- **`SegClaims.target`** holds Horner's rule over the values. -/
-theorem target_spec {s : St} (h : Inv S s) (g : SegClaims) {vs : List BinExt320} (hv : HoldsL S s g.values vs)
+theorem target_spec {s : St bin320} (h : Inv S s) (g : SegClaims bin320) {vs : List BinExt320} (hv : HoldsL S s g.values vs)
     {beta : V} {β : BinExt320} (hb : Holds S s beta β) :
     Spec S s (g.target beta) True (Val S s (hornerV β vs)) := by
   have hR := All₂.reverse' hv
@@ -345,7 +348,7 @@ theorem powTerms_succ (β : BinExt320) (y0 : BinExt320) (ys : List BinExt320) (i
   simp [hi]
 
 /-- **`SegClaims.weightEval`** holds `Σ_i β^i L_i` over the weights' values. -/
-theorem weightEval_spec {s : St} (g : SegClaims) {beta : V} {β : BinExt320} (hb : Holds S s beta β)
+theorem weightEval_spec {s : St bin320} (g : SegClaims bin320) {beta : V} {β : BinExt320} (hb : Holds S s beta β)
     {x : List V} {lv : List BinExt320}
     (hw : Spec S s (g.weights x) True (fun ls s' => HoldsL S s' ls lv ∧ Same s s')) :
     Spec S s (g.weightEval beta x) True (Val S s (Dsig.Spine.rlc β lv)) := by
@@ -412,7 +415,7 @@ theorem weightEval_spec {s : St} (g : SegClaims) {beta : V} {β : BinExt320} (hb
 /-- The field constants of the low `k` bits of `v`. -/
 def bitsV (v k : Nat) : List BinExt320 := (List.range k).map fun i => if v.testBit i then 1 else 0
 
-theorem bitsPoint_spec {s : St} (h : Inv S s) (v k : Nat) :
+theorem bitsPoint_spec {s : St bin320} (h : Inv S s) (v k : Nat) :
     Spec S s (bitsPoint v k) True (fun ps s' => HoldsL S s' ps (bitsV v k) ∧ Same s s') := by
   unfold bitsPoint
   refine (Spec.mapM _ (List.range k) (fun i g s' => Holds S s' g (if v.testBit i then 1 else 0))
@@ -427,7 +430,7 @@ theorem bitsPoint_spec {s : St} (h : Inv S s) (v k : Nat) :
     rw [List.length_range] at hl
     exact ⟨hl ▸ All₂.of_index gs _ hP, hI⟩
 
-theorem lift_spec {s : St} (h : Inv S s) (bitVars : Nat) (sg : Seg) {pt : List V} {ptv : List BinExt320}
+theorem lift_spec {s : St bin320} (h : Inv S s) (bitVars : Nat) (sg : Seg) {pt : List V} {ptv : List BinExt320}
     (hp : HoldsL S s pt ptv) :
     Spec S s (lift bitVars sg pt) True
       (fun out s' => HoldsL S s' out (ptv ++ bitsV sg.sel (bitVars - sg.vars)) ∧ Same s s') := by
@@ -444,19 +447,19 @@ absorbed words and `b` drawn-from calls: `β` is drawn at word `17 b`, the `fv` 
 read their messages from word `a` and their challenges from the calls after it, the value is
 read after them, and the check is `reduced + value · Σ_i β^i W_i(x) = 0`. It returns the lifted
 point and the value. -/
-theorem verifyBatch_spec {s : St} (h : Inv S s) (bitVars : Nat) (g : SegClaims)
+theorem verifyBatch_spec {s : St bin320} (h : Inv S s) (bitVars : Nat) (g : SegClaims bin320)
     {vs sh : List BinExt320} (hv : HoldsL S s g.values vs) (hsh : HoldsL S s g.shared sh)
     (hq : s.cur.squeezing = false) (W : List BinExt320 → List BinExt320)
-    (hw : ∀ (x : List V) (xv : List BinExt320) (s' : St) (c : Prop), Ext S s s' c → HoldsL S s' x xv →
+    (hw : ∀ (x : List V) (xv : List BinExt320) (s' : St bin320) (c : Prop), Ext S s s' c → HoldsL S s' x xv →
       xv.length = g.freeVars → Spec S s' (g.weights x) True (fun ls s'' => HoldsL S s'' ls (W xv) ∧ Same s' s'')) :
     Spec S s (verifyBatch bitVars g)
-      (rndClaim S s.cur.apos (s.cur.sblocks + 1) 2 (Dsig.Spine.rlc (extAt S 1 (17 * s.cur.sblocks)) vs) g.freeVars +
-        extAt S 0 (s.cur.apos + 10 * g.freeVars) *
-          Dsig.Spine.rlc (extAt S 1 (17 * s.cur.sblocks))
+      (rndClaim S s.cur.apos (s.cur.sblocks + 1) 2 (Dsig.Spine.rlc (extAt (F := bin320) S 1 (17 * s.cur.sblocks)) vs) g.freeVars +
+        extAt (F := bin320) S 0 (s.cur.apos + 10 * g.freeVars) *
+          Dsig.Spine.rlc (extAt (F := bin320) S 1 (17 * s.cur.sblocks))
             (W ((List.range g.freeVars).map (roundCh S (s.cur.sblocks + 1)))) = 0)
       (fun r s' => HoldsL S s' r.1 (pointV g.lo sh ((List.range g.freeVars).map (roundCh S (s.cur.sblocks + 1))) ++
           bitsV g.seg.sel (bitVars - g.seg.vars)) ∧
-        Holds S s' r.2 (extAt S 0 (s.cur.apos + 10 * g.freeVars)) ∧
+        Holds S s' r.2 (extAt (F := bin320) S 0 (s.cur.apos + 10 * g.freeVars)) ∧
         s'.cur.apos = s.cur.apos + 10 * g.freeVars + 5 ∧ s'.cur.sblocks = s.cur.sblocks + 1 + g.freeVars ∧
         s'.cur.squeezing = false ∧ s'.epos = s.epos) := by
   unfold verifyBatch
@@ -502,10 +505,10 @@ theorem verifyBatch_spec {s : St} (h : Inv S s) (bitVars : Nat) (g : SegClaims)
 /-! ## The row side -/
 
 /-- `mapM` of a computation that checks nothing and keeps the positions, for the list's members. -/
-theorem mapM_mem {β γ : Type} (f : β → VM γ) (R : γ → β → St → Prop) (P : St → Prop)
+theorem mapM_mem {β γ : Type} (f : β → VM bin320 γ) (R : γ → β → St bin320 → Prop) (P : St bin320 → Prop)
     (hR : ∀ g b s s' c, Ext S s s' c → R g b s → R g b s') (hP : ∀ s s' c, Ext S s s' c → P s → P s') :
     ∀ (l : List β), (∀ b ∈ l, ∀ s, Inv S s → P s → Spec S s (f b) True (fun g s' => R g b s' ∧ Same s s')) →
-      ∀ (s : St), Inv S s → P s →
+      ∀ (s : St bin320), Inv S s → P s →
       Spec S s (l.mapM f) True (fun gs s' => All₂ (fun g b => R g b s') gs l ∧ Same s s')
   | [], _, s, h, _ => by
     rw [List.mapM_nil]; exact Spec.pure h [] ⟨.nil, rfl, rfl⟩
@@ -519,9 +522,9 @@ theorem mapM_mem {β γ : Type} (f : β → VM γ) (R : γ → β → St → Pro
     exact Spec.pure hE2.inv (g :: gs) ⟨.cons (hR _ _ _ _ _ hE2 hg) hgs, hc2.trans hc, he2.trans he⟩
 
 /-- `mapM` of a register map whose value is a function of its argument's. -/
-theorem mapV_spec (f : V → VM V) (F : BinExt320 → BinExt320)
-    (hf : ∀ (v : V) (x : BinExt320) (s : St), Inv S s → Holds S s v x → Spec S s (f v) True (Val S s (F x))) :
-    ∀ {s : St} (vs : List V) (xv : List BinExt320), Inv S s → HoldsL S s vs xv →
+theorem mapV_spec (f : V → VM bin320 V) (F : BinExt320 → BinExt320)
+    (hf : ∀ (v : V) (x : BinExt320) (s : St bin320), Inv S s → Holds S s v x → Spec S s (f v) True (Val S s (F x))) :
+    ∀ {s : St bin320} (vs : List V) (xv : List BinExt320), Inv S s → HoldsL S s vs xv →
       Spec S s (vs.mapM f) True (fun out s' => HoldsL S s' out (xv.map F) ∧ Same s s')
   | s, [], _, h, hx => by
     cases hx
@@ -538,19 +541,19 @@ theorem mapV_spec (f : V → VM V) (F : BinExt320 → BinExt320)
     exact Spec.pure hE2.inv (m :: ms) ⟨.cons (hm.mono hE2) hms, hc2.trans hc, he2.trans he⟩
 
 theorem All₂.map_of {β : Type} {gs : List V} {l : List β} {F : β → BinExt320}
-    {S' : Streams} {s : St} (h : All₂ (fun g b => Holds S' s g (F b)) gs l) : HoldsL S' s gs (l.map F) := by
+    {S' : Streams} {s : St bin320} (h : All₂ (fun g b => Holds S' s g (F b)) gs l) : HoldsL S' s gs (l.map F) := by
   induction h with
   | nil => exact .nil
   | cons h1 _ ih => exact .cons h1 ih
 
-theorem HoldsL.getD {s : St} {vs : List V} {xs : List BinExt320} (h : HoldsL S s vs xs) (i : Nat)
+theorem HoldsL.getD {s : St bin320} {vs : List V} {xs : List BinExt320} (h : HoldsL S s vs xs) (i : Nat)
     (hi : i < vs.length) : Holds S s (vs.getD i 0) (xs.getD i 0) := All₂.getD h 0 0 i hi
 
 /-- The slice of chunk `i` of the index point. -/
 def sliceV (L : Link) (rv : List BinExt320) (wi i : Nat) : List BinExt320 := (rv.drop (L.chunkShift i)).take wi
 
 /-- **`chunkPis`**: per chunk, `Π_h x_h (1 + x_h)` over its slice of the index point. -/
-theorem chunkPis_spec {s : St} (h : Inv S s) (L : Link) {r : List V} {rv : List BinExt320} (hr : HoldsL S s r rv) :
+theorem chunkPis_spec {s : St bin320} (h : Inv S s) (L : Link) {r : List V} {rv : List BinExt320} (hr : HoldsL S s r rv) :
     Spec S s (chunkPis L r) True (fun out s' =>
       HoldsL S s' out (L.widths.zipIdx.map fun q => prodL ((sliceV L rv q.1 q.2).map fun x => x * (1 + x))) ∧
       Same s s') := by
@@ -576,7 +579,7 @@ theorem chunkPis_spec {s : St} (h : Inv S s) (L : Link) {r : List V} {rv : List 
   · rintro out s' _ ⟨hout, hc, he⟩
     exact ⟨All₂.map_of hout, hc, he⟩
 
-theorem lin3_spec {s : St} (h : Inv S s) {u v w : V} {x y z : BinExt320} (hu : Holds S s u x)
+theorem lin3_spec {s : St bin320} (h : Inv S s) {u v w : V} {x y z : BinExt320} (hu : Holds S s u x)
     (hv : Holds S s v y) (hw : Holds S s w z) :
     Spec S s (TransparentVm.lin 0 [(u, 1), (v, 1), (w, 1)]) True (Val S s (x + y + z)) := by
   refine (lin_spec' h 0 (.cons hu (.cons hv (.cons hw .nil)))).conseq Iff.rfl fun _ _ _ hq => ?_
@@ -587,7 +590,7 @@ theorem lin3_spec {s : St} (h : Inv S s) {u v w : V} {x y z : BinExt320} (hu : H
 
 /-- **`rowTarget`**: `access + rv λ₂ + (λ live) Σ_i α_i π_i` with `live` the sum of the first
 `P` entries of the `eq` table of the row point's port variables. -/
-theorem rowTarget_spec {s : St} (h : Inv S s) (hs : Host) {tau alpha pis : List V}
+theorem rowTarget_spec {s : St bin320} (h : Inv S s) (hs : Host) {tau alpha pis : List V}
     {τv αv πv : List BinExt320} (htau : HoldsL S s tau τv) (hal : HoldsL S s alpha αv) (hpi : HoldsL S s pis πv)
     {lam lam2 access rv : V} {l l2 ac r : BinExt320} (hl : Holds S s lam l) (hl2 : Holds S s lam2 l2)
     (hac : Holds S s access ac) (hrv : Holds S s rv r) :
@@ -615,7 +618,7 @@ theorem rowTarget_spec {s : St} (h : Inv S s) (hs : Host) {tau alpha pis : List 
 
 /-- **`rowSummand`**: `(en (Π chunk + val λ₂)) μ + (Σ_i chunk_i mirror_i α_i) λ`, `val` the coordinates
 against `γ`. -/
-theorem rowSummand_spec {s : St} (h : Inv S s) (L : Link) (c : Coins) {γv : List BinExt320}
+theorem rowSummand_spec {s : St bin320} (h : Inv S s) (L : Link) (c : Coins) {γv : List BinExt320}
     (hg : HoldsL S s c.gamma γv) {mu lam lam2 : V} {μ l l2 : BinExt320} (hmu : Holds S s mu μ)
     (hl : Holds S s lam l) (hl2 : Holds S s lam2 l2) {alpha v : List V} {αv vv : List BinExt320}
     (hal : HoldsL S s alpha αv) (hv : HoldsL S s v vv) (hv0 : 0 < v.length) :
@@ -665,7 +668,7 @@ theorem rowSummand_spec {s : St} (h : Inv S s) (L : Link) (c : Coins) {γv : Lis
 /-- **`entryEval`** for one part placed at entry `0` of an indexed target: the part's selector
 `Π (1 + r_i)` over the index point above its entries times its columns against `γ`, plus
 `γ_C` times the index point against the `eq` table of `τ_b`. -/
-theorem entryEval_spec {s : St} (h : Inv S s) (L : Link) (p : Part) (hp : L.parts = [p])
+theorem entryEval_spec {s : St bin320} (h : Inv S s) (L : Link) (p : Part) (hp : L.parts = [p])
     (hpl : L.placement.2 = [0]) (hix : L.indexed = true) (c : Coins) {γv τv tv rv : List BinExt320}
     (hg : HoldsL S s c.gamma γv) (hgl : L.ncols < c.gamma.length) (htau : HoldsL S s c.tauB τv)
     {tVals r : List V} (ht : HoldsL S s tVals tv) (hr : HoldsL S s r rv) :
@@ -697,7 +700,7 @@ theorem entryEval_spec {s : St} (h : Inv S s) (L : Link) (p : Part) (hp : L.part
 #assert_std_axioms entryEval_spec
 
 /-- The weights of the target part's claims (`targetClaims`, one per column). -/
-def tWeights (c : Coins) (p : Part) (x : List V) : VM (List V) := do
+def tWeights (c : Coins) (p : Part) (x : List V) : VM bin320 (List V) := do
   let low ← eqFactors c.tauB (x.take 6)
   p.columns.mapM fun base => do
     let word := base % 2 ^ p.slotVars / 64 + base / 2 ^ (p.slotVars + p.entryVars) * 2 ^ (p.slotVars - 6)
@@ -713,7 +716,7 @@ theorem targetClaims_one (L : Link) (p : Part) (hp : L.parts = [p]) (c : Coins) 
 
 /-- The weights of the host segment's claims (`rowClaims`): per row column, the `Gather` of the
 ports' words. -/
-def hWeights (nc : Nat) (c : Coins) (words : List (List Nat)) (eqPi : List V) (x : List V) : VM (List V) := do
+def hWeights (nc : Nat) (c : Coins) (words : List (List Nat)) (eqPi : List V) (x : List V) : VM bin320 (List V) := do
   let high := x.drop 6
   let used := words.flatten.eraseDups
   let wordEq : List (Nat × V) ←
@@ -729,7 +732,7 @@ def hWeights (nc : Nat) (c : Coins) (words : List (List Nat)) (eqPi : List V) (x
     prod (gathered :: (if col == 0 then lowEn else lowCoord))
 
 /-- The weights of the pointer segment's claims (`rowClaims`): per chunk its two forms. -/
-def pWeights (L : Link) (r : List V) (x : List V) : VM (List V) := do
+def pWeights (L : Link) (r : List V) (x : List V) : VM bin320 (List V) := do
   let mut out := []
   for (wi, i) in L.widths.zipIdx do
     let ri := (r.drop (L.chunkShift i)).take wi
@@ -851,7 +854,7 @@ def tWord (p : Part) (base : Nat) : Nat :=
 
 /-- **The target part's weights** at a free point `x`: per column, `Π_i (1 + τ_b,i + x_i)` over the
 low six variables times the factors of the column's word over the rest. -/
-theorem tWeights_spec {s : St} (h : Inv S s) (c : Coins) (p : Part) {τv : List BinExt320}
+theorem tWeights_spec {s : St bin320} (h : Inv S s) (c : Coins) (p : Part) {τv : List BinExt320}
     (htau : HoldsL S s c.tauB τv) {x : List V} {xv : List BinExt320} (hx : HoldsL S s x xv) :
     Spec S s (tWeights c p x) True (fun out s' => HoldsL S s' out (p.columns.map fun base =>
       prodL (List.zipWith (fun a b => 1 + a + b) τv (xv.take 6) ++ facs (tWord p base) (xv.drop 6) 0)) ∧
@@ -875,7 +878,7 @@ theorem tWeights_spec {s : St} (h : Inv S s) (c : Coins) (p : Part) {τv : List 
     exact ⟨All₂.map_of hout, hc.trans hc1, he.trans he1⟩
 
 /-- A lookup in a list of words with registers, each holding the value of its word. -/
-theorem lookup_holds {s : St} (F : Nat → BinExt320) : ∀ (we : List (Nat × V)), (∀ q ∈ we, Holds S s q.2 (F q.1)) →
+theorem lookup_holds {s : St bin320} (F : Nat → BinExt320) : ∀ (we : List (Nat × V)), (∀ q ∈ we, Holds S s q.2 (F q.1)) →
     ∀ w, w ∈ we.map Prod.fst → Holds S s ((we.lookup w).getD 0) (F w)
   | [], _, w, hw => by simp at hw
   | q :: we, hq, w, hw => by
@@ -908,7 +911,7 @@ def gatherV (τv πv xv : List BinExt320) (words : List (List Nat)) (col : Nat) 
   prodL (wsum πv (words.map fun ws => prodL (facs (ws.getD col 0) (xv.drop 6) 0)) ::
     (if col == 0 then facs 0 (xv.take 6) 0 else List.zipWith (fun a b => 1 + a + b) τv (xv.take 6)))
 
-theorem gather_spec {s : St} (h : Inv S s) (nc : Nat) (c : Coins) (words : List (List Nat)) {eqPi : List V}
+theorem gather_spec {s : St bin320} (h : Inv S s) (nc : Nat) (c : Coins) (words : List (List Nat)) {eqPi : List V}
     {πv : List BinExt320} (hpi : HoldsL S s eqPi πv) {τv : List BinExt320} (htau : HoldsL S s c.tauB τv)
     {x : List V} {xv : List BinExt320} (hx : HoldsL S s x xv) (hlen : ∀ ws ∈ words, 1 + nc ≤ ws.length)
     (we : List (Nat × V)) (hwe : ∀ q ∈ we, Holds S s q.2 (prodL (facs q.1 (xv.drop 6) 0)))
@@ -953,7 +956,7 @@ theorem gather_spec {s : St} (h : Inv S s) (nc : Nat) (c : Coins) (words : List 
   · rintro out s' _ ⟨hout, hc, he⟩
     exact ⟨All₂.map_of hout, by rw [hc, hc2, hc1], by rw [he, he2, he1]⟩
 
-theorem All₂.pairs_holds {β : Type} {F : β → BinExt320} {s : St} :
+theorem All₂.pairs_holds {β : Type} {F : β → BinExt320} {s : St bin320} :
     ∀ {gs : List (β × V)} {l : List β}, All₂ (fun g w => g.1 = w ∧ Holds S s g.2 (F w)) gs l →
       ∀ q ∈ gs, Holds S s q.2 (F q.1)
   | _, _, .nil, _, hq => by simp at hq
@@ -972,7 +975,7 @@ theorem All₂.mem_fst {β γ : Type} {P : β × γ → β → Prop} :
 
 /-- **The host segment's weights** at a free point `x`: the `Gather` of each row column. Each port
 names `1 + nc` words, all below `2 ^ (|x| - 6)`. -/
-theorem hWeights_spec {s : St} (h : Inv S s) (nc : Nat) (c : Coins) (words : List (List Nat)) {eqPi : List V}
+theorem hWeights_spec {s : St bin320} (h : Inv S s) (nc : Nat) (c : Coins) (words : List (List Nat)) {eqPi : List V}
     {πv : List BinExt320} (hpi : HoldsL S s eqPi πv) {τv : List BinExt320} (htau : HoldsL S s c.tauB τv)
     {x : List V} {xv : List BinExt320} (hx : HoldsL S s x xv) (hlen : ∀ ws ∈ words, 1 + nc ≤ ws.length)
     (hw : ∀ ws ∈ words, ∀ w ∈ ws, w < 2 ^ (xv.length - 6)) :
@@ -1023,7 +1026,7 @@ theorem hWeights_spec {s : St} (h : Inv S s) (nc : Nat) (c : Coins) (words : Lis
 #assert_std_axioms gather_spec hWeights_spec
 
 /-- `(ri.zip xw).mapM add`, the pair's components named by projections. -/
-theorem addZipP_spec : ∀ {s : St} (ts hs : List V) (tv hv : List BinExt320), Inv S s → HoldsL S s ts tv →
+theorem addZipP_spec : ∀ {s : St bin320} (ts hs : List V) (tv hv : List BinExt320), Inv S s → HoldsL S s ts tv →
     HoldsL S s hs hv →
     Spec S s ((ts.zip hs).mapM fun x => TransparentVm.add x.1 x.2) True
       (fun ls s' => HoldsL S s' ls (List.zipWith (· + ·) tv hv) ∧ Same s s')
@@ -1058,7 +1061,7 @@ def ptrW (L : Link) (rv xv : List BinExt320) (wi i : Nat) : List BinExt320 :=
     prodL (List.zipWith (· + ·) (sliceV L rv wi i) (xv.take wi) ++
       tailV (facs (L.chunkOffset i >>> wi) (xv.drop wi) 0))]
 
-theorem ptrStep_spec {s : St} (h : Inv S s) {ri xw tl : List V} {riv xwv tlv : List BinExt320}
+theorem ptrStep_spec {s : St bin320} (h : Inv S s) {ri xw tl : List V} {riv xwv tlv : List BinExt320}
     (hri : HoldsL S s ri riv) (hxw : HoldsL S s xw xwv) (htl : HoldsL S s tl tlv) (out : List V) :
     Spec S s (do
       let a ← eqFactors ri xw
@@ -1082,7 +1085,7 @@ theorem ptrStep_spec {s : St} (h : Inv S s) {ri xw tl : List V} {riv xwv tlv : L
     by rw [he4, he3, he2, he1]⟩
 
 /-- **The pointer segment's weights** at a free point `x`: per chunk its two weights. -/
-theorem pWeights_spec {s : St} (h : Inv S s) (L : Link) {r : List V} {rv : List BinExt320} (hr : HoldsL S s r rv)
+theorem pWeights_spec {s : St bin320} (h : Inv S s) (L : Link) {r : List V} {rv : List BinExt320} (hr : HoldsL S s r rv)
     {x : List V} {xv : List BinExt320} (hx : HoldsL S s x xv) :
     Spec S s (pWeights L r x) True (fun out s' =>
       HoldsL S s' out (L.widths.zipIdx.flatMap fun p => ptrW L rv xv p.1 p.2) ∧ Same s s') := by
@@ -1097,7 +1100,7 @@ theorem pWeights_spec {s : St} (h : Inv S s) (L : Link) {r : List V} {rv : List 
     rw [List.length_zipIdx] at hi
     refine Spec.bindT (eqIdx_spec h1 (All₂.dropN L.widths[i] hx1) _) ?_
     rintro tl s2 hE2 ⟨htl, hc2, he2⟩
-    have hfin : ∀ (tl' : List V) (s3 : St), Inv S s3 → Ext S s1 s3 True → s3.cur = s.cur → s3.epos = s.epos →
+    have hfin : ∀ (tl' : List V) (s3 : St bin320), Inv S s3 → Ext S s1 s3 True → s3.cur = s.cur → s3.epos = s.epos →
         HoldsL S s3 tl' (tailV (facs (L.chunkOffset (0 + i) >>> L.widths[i]) (xv.drop L.widths[i]) 0)) →
         Spec S s3 (do
           let a ← eqFactors (List.take L.widths[i] (List.drop (L.chunkShift (0 + i)) r)) (List.take L.widths[i] x)
@@ -1153,36 +1156,36 @@ theorem pWeights_spec {s : St} (h : Inv S s) (L : Link) {r : List V} {rv : List 
 #assert_std_axioms addZipP_spec ptrStep_spec pWeights_spec
 
 /-- `challenges n` from draw `o` of a run: the values at words `17 b + 5 (o + j)`. -/
-theorem challenges_at {s : St} (h : Inv S s) {b o : Nat} (hd : DrawAt s.cur b (5 * o)) (n : Nat) :
+theorem challenges_at {s : St bin320} (h : Inv S s) {b o : Nat} (hd : DrawAt s.cur b (5 * o)) (n : Nat) :
     Spec S s (challenges n) True (fun gs s' =>
-      HoldsL S s' gs ((List.range n).map fun j => extAt S 1 (17 * b + 5 * (o + j))) ∧
+      HoldsL S s' gs ((List.range n).map fun j => extAt (F := bin320) S 1 (17 * b + 5 * (o + j))) ∧
       DrawAt s'.cur b (5 * (o + n)) ∧ s'.cur.apos = s.cur.apos ∧ s'.epos = s.epos) := by
   refine (challenges_dr h hd n).conseq Iff.rfl ?_
   rintro gs s' _ ⟨hg, hd', ha, he⟩
   refine ⟨?_, by rw [show 5 * (o + n) = 5 * o + 5 * n by omega]; exact hd', ha, he⟩
-  rw [show ((List.range n).map fun j => extAt S 1 (17 * b + 5 * (o + j))) =
-      (List.range n).map fun j => extAt S 1 (17 * b + (5 * o + 5 * j)) from
+  rw [show ((List.range n).map fun j => extAt (F := bin320) S 1 (17 * b + 5 * (o + j))) =
+      (List.range n).map fun j => extAt (F := bin320) S 1 (17 * b + (5 * o + 5 * j)) from
     List.map_congr_left fun j _ => by rw [show 5 * (o + j) = 5 * o + 5 * j by omega]]
   exact hg
 
-theorem challenge_at' {s : St} (h : Inv S s) {b o : Nat} (hd : DrawAt s.cur b (5 * o)) :
-    Spec S s challenge True (fun a s' => Holds S s' a (extAt S 1 (17 * b + 5 * o)) ∧
+theorem challenge_at' {s : St bin320} (h : Inv S s) {b o : Nat} (hd : DrawAt s.cur b (5 * o)) :
+    Spec S s challenge True (fun a s' => Holds S s' a (extAt (F := bin320) S 1 (17 * b + 5 * o)) ∧
       DrawAt s'.cur b (5 * (o + 1)) ∧ s'.cur.apos = s.cur.apos ∧ s'.epos = s.epos) :=
   (challenge_dr h hd).conseq Iff.rfl fun _ _ _ hq => ⟨hq.1, by rw [show 5 * (o + 1) = 5 * o + 5 by omega]; exact hq.2.1,
     hq.2.2⟩
 
 /-- **`bind`** for a bound link of one host without shared batches: `τ_b`, `γ`, the host's `τ`, `μ`
 and `α` are consecutive draws, at draw offsets `0`, `6`, `6 + K`, `6 + K + n`, `6 + K + n + 1`. -/
-theorem bind_spec {s : St} (h0 : Inv S s) (L : Link) (h : Host) (hh : L.hosts = [h]) (hsh : L.shared = false)
+theorem bind_spec {s : St bin320} (h0 : Inv S s) (L : Link) (h : Host) (hh : L.hosts = [h]) (hsh : L.shared = false)
     (hq : s.cur.squeezing = false) :
     Spec S s (TransparentLinks.bind L) True (fun c s' =>
-      HoldsL S s' c.tauB ((List.range 6).map fun j => extAt S 1 (17 * s.cur.sblocks + 5 * (0 + j))) ∧
-      HoldsL S s' c.gamma ((List.range L.coords).map fun j => extAt S 1 (17 * s.cur.sblocks + 5 * (6 + j))) ∧
+      HoldsL S s' c.tauB ((List.range 6).map fun j => extAt (F := bin320) S 1 (17 * s.cur.sblocks + 5 * (0 + j))) ∧
+      HoldsL S s' c.gamma ((List.range L.coords).map fun j => extAt (F := bin320) S 1 (17 * s.cur.sblocks + 5 * (6 + j))) ∧
       HoldsL S s' (c.tau.getD 0 []) ((List.range h.rowVars).map fun j =>
-        extAt S 1 (17 * s.cur.sblocks + 5 * (6 + L.coords + j))) ∧
-      Holds S s' (c.mu.getD 0 0) (extAt S 1 (17 * s.cur.sblocks + 5 * (6 + L.coords + h.rowVars))) ∧
+        extAt (F := bin320) S 1 (17 * s.cur.sblocks + 5 * (6 + L.coords + j))) ∧
+      Holds S s' (c.mu.getD 0 0) (extAt (F := bin320) S 1 (17 * s.cur.sblocks + 5 * (6 + L.coords + h.rowVars))) ∧
       HoldsL S s' (c.alpha.getD 0 []) ((List.range L.widths.length).map fun j =>
-        extAt S 1 (17 * s.cur.sblocks + 5 * (6 + L.coords + h.rowVars + 1 + j))) ∧
+        extAt (F := bin320) S 1 (17 * s.cur.sblocks + 5 * (6 + L.coords + h.rowVars + 1 + j))) ∧
       DrawAt s'.cur s.cur.sblocks (5 * (6 + L.coords + h.rowVars + 1 + L.widths.length)) ∧
       s'.cur.apos = s.cur.apos ∧ s'.epos = s.epos) := by
   unfold TransparentLinks.bind
@@ -1273,34 +1276,34 @@ def run (S : Streams) (L : Link) (p : Part) (h : Host) (P : Pos) : Run :=
   let d := L.widths.length
   let ft := p.seg.vars - p.entryVars
   let st := h.strideVars
-  { tb := (List.range 6).map fun j => extAt S 1 (17 * P.b0 + 5 * (0 + j))
-    ga := (List.range K).map fun j => extAt S 1 (17 * P.b0 + 5 * (6 + j))
-    tau := (List.range n).map fun j => extAt S 1 (17 * P.b0 + 5 * (6 + K + j))
-    mu := extAt S 1 (17 * P.b0 + 5 * (6 + K + n))
-    al := (List.range d).map fun j => extAt S 1 (17 * P.b0 + 5 * (6 + K + n + 1 + j))
-    rv := extAt S 0 P.a0
+  { tb := (List.range 6).map fun j => extAt (F := bin320) S 1 (17 * P.b0 + 5 * (0 + j))
+    ga := (List.range K).map fun j => extAt (F := bin320) S 1 (17 * P.b0 + 5 * (6 + j))
+    tau := (List.range n).map fun j => extAt (F := bin320) S 1 (17 * P.b0 + 5 * (6 + K + j))
+    mu := extAt (F := bin320) S 1 (17 * P.b0 + 5 * (6 + K + n))
+    al := (List.range d).map fun j => extAt (F := bin320) S 1 (17 * P.b0 + 5 * (6 + K + n + 1 + j))
+    rv := extAt (F := bin320) S 0 P.a0
     r := (List.range L.entryVars).map (roundCh S P.b1)
-    tv := (List.range L.ncols).map fun k => extAt S 0 (P.a1 + 5 * k)
-    acc := extAt S 0 (P.a1 + 5 * L.ncols)
-    bt := extAt S 1 (17 * (P.b1 + L.entryVars))
+    tv := (List.range L.ncols).map fun k => extAt (F := bin320) S 0 (P.a1 + 5 * k)
+    acc := extAt (F := bin320) S 0 (P.a1 + 5 * L.ncols)
+    bt := extAt (F := bin320) S 1 (17 * (P.b1 + L.entryVars))
     xt := (List.range ft).map (roundCh S (P.b1 + L.entryVars + 1))
-    tbv := extAt S 0 (P.a2 + 10 * ft)
-    s0 := extAt S 0 (P.a2 + 10 * ft + 5)
-    s1 := extAt S 0 (P.a2 + 10 * ft + 10)
-    lam := extAt S 1 (17 * P.b3)
-    lam2 := extAt S 1 (17 * P.b3 + 5)
+    tbv := extAt (F := bin320) S 0 (P.a2 + 10 * ft)
+    s0 := extAt (F := bin320) S 0 (P.a2 + 10 * ft + 5)
+    s1 := extAt (F := bin320) S 0 (P.a2 + 10 * ft + 10)
+    lam := extAt (F := bin320) S 1 (17 * P.b3)
+    lam2 := extAt (F := bin320) S 1 (17 * P.b3 + 5)
     pt := (List.range n).map (roundCh S (P.b3 + 1))
-    vals := (List.range (1 + K + 2 * d)).map fun k => extAt S 0 (P.a3 + 5 * L.rowDegree * n + 5 * k)
-    bh := extAt S 1 (17 * (P.b3 + 1 + n))
+    vals := (List.range (1 + K + 2 * d)).map fun k => extAt (F := bin320) S 0 (P.a3 + 5 * L.rowDegree * n + 5 * k)
+    bh := extAt (F := bin320) S 1 (17 * (P.b3 + 1 + n))
     xh := (List.range st).map (roundCh S (P.b3 + 1 + n + 1))
-    hbv := extAt S 0 (P.a4 + 10 * st)
-    bp := extAt S 1 (17 * (P.b3 + 1 + n + 1 + st))
+    hbv := extAt (F := bin320) S 0 (P.a4 + 10 * st)
+    bp := extAt (F := bin320) S 1 (17 * (P.b3 + 1 + n + 1 + st))
     xp := (List.range 6).map (roundCh S (P.b3 + 1 + n + 1 + st + 1))
-    pbv := extAt S 0 (P.a5 + 10 * 6) }
+    pbv := extAt (F := bin320) S 0 (P.a5 + 10 * 6) }
 
 /-- Each value of the exports stream from `e` on is the list's. -/
 def ExportsAt (S : Streams) (e : Nat) (l : List BinExt320) : Prop :=
-  ∀ i, i < l.length → extAt S 2 (e + 6 * i) = l.getD i 0
+  ∀ i, i < l.length → extAt (F := bin320) S 2 (e + 6 * i) = l.getD i 0
 
 /-- **What `verify` checks** at one part and one host, on the values `R` it reads at the positions
 `P`: the index sum-check's end, the target batch, the two shares, the row sum-check's end, the
@@ -1349,14 +1352,14 @@ theorem rowClaims_eq (L : Link) (c : Coins) (h : Host) (r point vals : List V) :
            weights := pWeights L r })) := by
   rfl
 
-theorem HoldsL.getElem_holds {s : St} {vs : List V} {xs : List BinExt320} (h : HoldsL S s vs xs) :
+theorem HoldsL.getElem_holds {s : St bin320} {vs : List V} {xs : List BinExt320} (h : HoldsL S s vs xs) :
     ∀ i (hi : i < vs.length), Holds S s vs[i] (xs.getD i 0) := by
   intro i hi
   have := HoldsL.getD h i hi
   rwa [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hi, Option.getD_some] at this
 
 /-- **An exported claim**: the point's registers, then the value's. -/
-theorem exportClaim_spec {s : St} (h : Inv S s) {pts : List V} {ptv : List BinExt320} (hp : HoldsL S s pts ptv)
+theorem exportClaim_spec {s : St bin320} (h : Inv S s) {pts : List V} {ptv : List BinExt320} (hp : HoldsL S s pts ptv)
     {v : V} {x : BinExt320} (hv : Holds S s v x) :
     Spec S s («export» (pts ++ [v])) (ExportsAt S s.epos (ptv ++ [x]))
       (fun _ s' => s'.cur = s.cur ∧ s'.epos = s.epos + 6 * (ptv ++ [x]).length) := by
@@ -1366,7 +1369,7 @@ theorem exportClaim_spec {s : St} (h : Inv S s) {pts : List V} {ptv : List BinEx
   · unfold ExportsAt; rw [hlen]
   · rintro _ s' _ ⟨hc, he⟩; exact ⟨hc, by rw [he, hlen]⟩
 
-theorem HoldsL.zipFlat {s : St} : ∀ {as bs : List V} {av bv : List BinExt320}, HoldsL S s as av → HoldsL S s bs bv →
+theorem HoldsL.zipFlat {s : St bin320} : ∀ {as bs : List V} {av bv : List BinExt320}, HoldsL S s as av → HoldsL S s bs bv →
     HoldsL S s ((as.zip bs).flatMap fun x => [x.fst, x.snd]) ((av.zip bv).flatMap fun q => [q.1, q.2])
   | _, _, _, _, .nil, _ => by simp; exact .nil
   | _, _, _, _, .cons _ _, .nil => by simp; exact .nil
@@ -1383,10 +1386,10 @@ theorem verify_spec (L : Link) (p : Part) (h : Host) (hp : L.parts = [p]) (hh : 
     (hlen : ∀ ws ∈ h.ports.map (fun q => q.enWord :: q.coordWords), 1 + L.coords ≤ ws.length)
     (hwd : ∀ ws ∈ h.ports.map (fun q => q.enWord :: q.coordWords), ∀ w ∈ ws, w < 2 ^ (h.strideVars - 6))
     (cur : Cursor) (hq : cur.squeezing = false) (epos : Nat) :
-    Spec S { cur, epos } (verify L)
+    Spec S { cur, epos } (verify (F := bin320) L)
       (VChecks S L p h (pos L p h cur.apos cur.sblocks) (run S L p h (pos L p h cur.apos cur.sblocks)) epos)
       (fun _ _ => True) := by
-  have h0 : Inv S ({ cur, epos } : St) := inv_init cur epos
+  have h0 : Inv S ({ cur, epos } : St bin320) := inv_init cur epos
   have hK : L.coords = L.ncols + 1 := by simp [Link.coords, hix]
   unfold verify
   simp only [hp, hh, hsh, targetClaims_one L p hp, rowClaims_eq, List.forIn_cons, List.forIn_nil, List.mapM_cons,
@@ -1635,7 +1638,7 @@ theorem verify_accepts_iff (L : Link) (p : Part) (h : Host) (hp : L.parts = [p])
     (hlen : ∀ ws ∈ h.ports.map (fun q => q.enWord :: q.coordWords), 1 + L.coords ≤ ws.length)
     (hwd : ∀ ws ∈ h.ports.map (fun q => q.enWord :: q.coordWords), ∀ w ∈ ws, w < 2 ^ (h.strideVars - 6))
     (cur : Cursor) (hq : cur.squeezing = false) (epos : Nat) :
-    accepts ((verify L).run { cur, epos }).2.prog S ↔
+    accepts ((verify (F := bin320) L).run { cur, epos }).2.prog S ↔
       VChecks S L p h (pos L p h cur.apos cur.sblocks) (run S L p h (pos L p h cur.apos cur.sblocks)) epos :=
   accepts_iff _ cur epos (verify_spec L p h hp hh hsh hix hpl hwk hC hD hhs hps hlen hwd cur hq epos).1
 

@@ -708,7 +708,7 @@ theorem openingBook_fe (r : Row) (desc : List Nat) (o : Nat) :
 /-- **The final evaluation's first record, from the derivation**: its sources are `feSrc` of the
 opening's shape, and its record on block `0` of `2 ^ (fv - fm)`, the zero sum and the header's
 codeword cell derives with status `0`. -/
-theorem opening_fe (steps : List Step) (calls : List (Nat × Bool)) (op : Opening) (r : Row)
+theorem opening_fe (steps : List (Step Dsig.BinField.bin320)) (calls : List (Nat × Bool)) (op : Opening) (r : Row)
     (desc : List Nat) (rootPos claimOff : Nat)
     (hop : op = ⟨bindProg (bindPairs (TransparentEmit.drawnWords calls) rootPos claimOff r.bitVars
       (stateWord r) (rootWord r) (claimWord r) (SemVmTranscript.digestWords r)), openingBook r desc (4 + nRegions steps), openingPlan r, r⟩)
@@ -747,7 +747,7 @@ evaluation region's first record derives with status `0` (`opening_fe`); along i
 is the sum of the blocks' terms (`fe_chain`), which is `finalEvalOf` (`fe_model`), with the
 coefficients the arena's and the tail coins the arena's (`TransparentOpeningField.roundsAt_coins`).
 Hypotheses as `TransparentOpeningEntry.opening_chain`'s. -/
-theorem obligations_fe (steps : List Step) (calls : List (Nat × Bool)) (op : Opening) (r : Row)
+theorem obligations_fe (steps : List (Step Dsig.BinField.bin320)) (calls : List (Nat × Bool)) (op : Opening) (r : Row)
     (desc : List Nat) (rootPos claimOff : Nat)
     (hop : op = ⟨bindProg (bindPairs (TransparentEmit.drawnWords calls) rootPos claimOff r.bitVars
       (stateWord r) (rootWord r) (claimWord r) (SemVmTranscript.digestWords r)), openingBook r desc (4 + nRegions steps), openingPlan r, r⟩)

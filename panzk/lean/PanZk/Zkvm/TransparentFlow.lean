@@ -40,6 +40,8 @@ open Dsig.BinField
 
 set_option autoImplicit false
 
+variable {F : ChallengeField}
+
 /-! ## The shape -/
 
 /-- `adjacent_link::RecordSource`. -/
@@ -156,7 +158,7 @@ def parse (ps : List Nat) : Option Adjacent :=
 
 /-- `adjacent_link::shift_eval`: the extension of `[y = x + s]` on `n`-bit
 integers (low bit first, no wrap), a two-state carry automaton. -/
-def shiftEval (xs ys : List V) (s : Nat) : VM V := do
+def shiftEval (xs ys : List V) (s : Nat) : VM F V := do
   let n := xs.length
   if s >>> n != 0 then return ← const 0
   let mut c0 ← const 1
@@ -178,12 +180,12 @@ def shiftEval (xs ys : List V) (s : Nat) : VM V := do
   return c0
 
 /-- `x` padded with zeros to `n` coordinates (`adjacent_link::pad`). -/
-def pad (xs : List V) (n : Nat) : VM (List V) := do
+def pad (xs : List V) (n : Nat) : VM F (List V) := do
   return xs ++ (← (List.range (n - xs.length)).mapM fun _ => const 0)
 
 /-- `eq_at_index(high, w)` for each word `w` of `used`: one product per word, or
 the `eq` table of `high` when that is cheaper (`BilinearGather::eval`). -/
-def wordEqs (high : List V) (used : List Nat) : VM (List (Nat × V)) :=
+def wordEqs (high : List V) (used : List Nat) : VM F (List (Nat × V)) :=
   if used.length * high.length ≤ 2 ^ high.length then
     used.mapM fun w => do return (w, ← prod (← eqIndexFactors high w))
   else do
@@ -193,7 +195,7 @@ def wordEqs (high : List V) (used : List Nat) : VM (List (Nat × V)) :=
 /-- `adjacent_link::BilinearGather` with the bit point `low` (`none` for the
 zero point): `eq(low, x_<6) Σ_p row_p Σ_c col_c eq_at_index(x_≥6, words_{p,c})`.
 `rows` pairs each row weight with its words, one per column weight. -/
-def gather (low : Option (List V)) (rows : List (V × List Nat)) (cols : List V) (x : List V) : VM V := do
+def gather (low : Option (List V)) (rows : List (V × List Nat)) (cols : List V) (x : List V) : VM F V := do
   let used := (rows.flatMap (·.2)).eraseDups
   let eqs ← wordEqs (x.drop 6) used
   let lowF ← match low with
@@ -206,7 +208,7 @@ def gather (low : Option (List V)) (rows : List (V × List Nat)) (cols : List V)
   prod ((← sum terms) :: lowF)
 
 /-- `[1, β, β², ..]`, `n` of them. -/
-def powers (beta : V) (n : Nat) : VM (List V) := do
+def powers (beta : V) (n : Nat) : VM F (List V) := do
   let mut out := [← const 1]
   for _ in List.range (n - 1) do
     out := out ++ [← mul (out.getLast?.getD 0) beta]
@@ -248,7 +250,7 @@ structure Coins where
 
 /-- `AdjacentLinkCo::bind` for a bound link: no description, then the draws:
 per group its row point, then per host of the group `μ_k` (and `μ_c`). -/
-def bind (A : Adjacent) : VM Coins := do
+def bind (A : Adjacent) : VM F Coins := do
   let tauB ← challenges 6
   let gamma ← challenges (A.hosts.foldl (fun m h => max m h.cols) 0)
   let mut tau := []
@@ -265,7 +267,7 @@ def bind (A : Adjacent) : VM Coins := do
 /-- `AdjacentLinkCo::shift_final_eval` on the sent values `v` (per host
 `[en, P, N, (E)]`): `eq(τ, point) Σ_k μ_k en_k (P_k + N_k)
 + eq(τ_u, ρ) Σ_chain μ_c,k E_k (δ₀(π) + en_k)`. -/
-def shiftFinal (g : Group) (c : Coins) (tau point v : List V) : VM V := do
+def shiftFinal (g : Group) (c : Coins) (tau point v : List V) : VM F V := do
   let pv := g.portVars
   let delta0 ← prod (← eqIndexFactors (point.take pv) 0)
   let mut main := []
@@ -284,13 +286,13 @@ def shiftFinal (g : Group) (c : Coins) (tau point v : List V) : VM V := do
 
 /-- The host's `(en, P)` gathers at the port point `π` (`en_gather`,
 `port_gather`), and the record gather (`record_gather`). -/
-def enWeight (h : AHost) (eqPi : List V) (x : List V) : VM V := do
+def enWeight (h : AHost) (eqPi : List V) (x : List V) : VM F V := do
   gather none ((eqPi.zip h.ports).map fun (e, p) => (e, [p.1])) [← const 1] x
 
-def portWeight (h : AHost) (c : Coins) (eqPi : List V) (x : List V) : VM V :=
+def portWeight (h : AHost) (c : Coins) (eqPi : List V) (x : List V) : VM F V :=
   gather (some c.tauB) ((eqPi.zip h.ports).map fun (e, p) => (e, p.2)) (c.gamma.take h.cols) x
 
-def recordWeight (h : AHost) (c : Coins) (x : List V) : VM V := do
+def recordWeight (h : AHost) (c : Coins) (x : List V) : VM F V := do
   gather (some c.tauB) [(← const 1, h.record)] (c.gamma.take h.cols) x
 
 /-- `adjacent_link::LaneW`: the lane weight a value of the lane batch is read
@@ -301,7 +303,7 @@ inductive LaneW where
   | row (r : Nat)
 
 /-- `LaneW::eval`: `W~(ρ, ρ₂)`. -/
-def LaneW.eval : LaneW → List V → List V → VM V
+def LaneW.eval : LaneW → List V → List V → VM F V
   | .eq, rho, rho2 => do prod (← eqFactors rho rho2)
   | .shift s, rho, rho2 => shiftEval rho rho2 s
   | .row r, _, rho2 => do prod (← eqIndexFactors rho2 r)
@@ -315,7 +317,7 @@ def AHost.localN (h : AHost) : Option LaneW :=
 
 /-- `AdjacentLinkCo::lane_claims`: each value the lane batch reduces, as its
 index among the sent values, its lane weight and its gather. -/
-def laneClaims (g : Group) (c : Coins) (eqPi : List V) : List (Nat × LaneW × (List V → VM V)) := Id.run do
+def laneClaims (g : Group) (c : Coins) (eqPi : List V) : List (Nat × LaneW × (List V → VM F V)) := Id.run do
   let mut out := []
   let mut off := 0
   for (_, h) in g.hosts do
@@ -328,7 +330,7 @@ def laneClaims (g : Group) (c : Coins) (eqPi : List V) : List (Nat × LaneW × (
   return out
 
 /-- `AdjacentLinkCo::public_y`: `Y(v) = Σ_c γ_c Σ_b eq(τ_b, b) bit_b(row_v[c])`. -/
-def publicY (h : AHost) (c : Coins) (rows : List (List Nat)) : VM (List V) := do
+def publicY (h : AHost) (c : Coins) (rows : List (List Nat)) : VM F (List V) := do
   let eqB ← eqTable c.tauB
   rows.mapM fun row => do
     let words ← row.mapM fun w => lin 0 (((List.range 64).filter w.testBit).map fun b => (eqB.getD b 0, 1))
@@ -336,7 +338,7 @@ def publicY (h : AHost) (c : Coins) (rows : List (List Nat)) : VM (List V) := do
 
 /-- `AdjacentLinkCo::public_n`: `Σ_v S_s(ρ, v) Y(v)` with both points padded to
 `max(m, m_B)` bits, or `Y(r)`. -/
-def publicN (h : AHost) (tblLaneVars : Nat) (rho y : List V) : VM V := do
+def publicN (h : AHost) (tblLaneVars : Nat) (rho y : List V) : VM F V := do
   if h.shift then
     let x ← pad rho (max h.laneVars tblLaneVars)
     let s := h.offset
@@ -351,7 +353,7 @@ def publicN (h : AHost) (tblLaneVars : Nat) (rho y : List V) : VM V := do
 /-- `AdjacentLinkCo::verify_group`: the shift check over the group's rows, the
 public tables' `N~(ρ)`, the lane batch ending in the one word batch on the
 group's segment, then each other segment's source. -/
-def verifyGroup (bitVars : Nat) (g : Group) (c : Coins) (tau : List V) : VM (List (List V × V)) := do
+def verifyGroup (bitVars : Nat) (g : Group) (c : Coins) (tau : List V) : VM F (List (List V × V)) := do
   let pv := g.portVars
   let nv := g.hosts.foldl (fun n (_, h) => n + h.values) 0
   let (point, reduced) ← verifyRounds (← const 0) g.rowVars 3
@@ -369,7 +371,7 @@ def verifyGroup (bitVars : Nat) (g : Group) (c : Coins) (tau : List V) : VM (Lis
   let claimed ← dot pows (claims.map fun (i, _, _) => sv.getD i 0)
   let (rho2, reduced) ← verifyRounds claimed g.laneVars 2
   let coefs ← (claims.zip pows).mapM fun ((_, w, _), b) => do mul b (← w.eval rho rho2)
-  let wordClaims : SegClaims :=
+  let wordClaims : SegClaims F :=
     { seg := g.seg, lo := g.strideVars, shared := rho2, values := [reduced],
       weights := fun x => do
         let terms ← (claims.zip coefs).mapM fun ((_, _, l), k) => do mul k (← l x)
@@ -387,7 +389,7 @@ def verifyGroup (bitVars : Nat) (g : Group) (c : Coins) (tau : List V) : VM (Lis
         let scale ← shiftEval (← pad rho n) (← pad rho2s n) h.offset
         pure (rho2s, reduced, some scale)
       else pure (← bitsPoint h.offset srcLaneVars, nRho, none)
-    let sourceClaims : SegClaims :=
+    let sourceClaims : SegClaims F :=
       { seg := srcSeg, lo := srcStride, shared := pt, values := [value],
         weights := fun x => do
           let l ← recordWeight h c x
@@ -399,7 +401,7 @@ def verifyGroup (bitVars : Nat) (g : Group) (c : Coins) (tau : List V) : VM (Lis
 
 /-- `AdjacentLinkCo::verify_in` in the transparent mode for the shape `A`,
 after the run's counter word. It ends by exporting the table claims. -/
-def verify (A : Adjacent) : VM Unit := do
+def verify (A : Adjacent) : VM F Unit := do
   let c ← bind A
   let mut claims := []
   for (g, gi) in (groups A).zipIdx do
@@ -408,6 +410,6 @@ def verify (A : Adjacent) : VM Unit := do
     «export» (pt ++ [value])
 
 /-- The `adjacent_link` family of `TransparentEmit.families`. -/
-def family (ps : List Nat) : Option (VM Unit) := (parse ps).map verify
+def family (ps : List Nat) : Option (VM F Unit) := (parse ps).map verify
 
 end PanZk.Zkvm.TransparentFlow

@@ -55,7 +55,7 @@ theorem openingChecked_query (r : Row) (p : TxPlan) (srcs : List SemSrc) (base :
   exact h.2
 
 /-- **The emitter's query-phase checks, from `bookChecked`.** -/
-theorem opening_queryChecked (steps : List Step) (calls : List (Nat × Bool)) (op : Opening) (r : Row)
+theorem opening_queryChecked (steps : List (Step Dsig.BinField.bin320)) (calls : List (Nat × Bool)) (op : Opening) (r : Row)
     (desc : List Nat) (rootPos claimOff : Nat)
     (hop : op = ⟨bindProg (bindPairs (TransparentEmit.drawnWords calls) rootPos claimOff r.bitVars
       (stateWord r) (rootWord r) (claimWord r) (SemVmTranscript.digestWords r)), openingBook r desc (4 + nRegions steps), openingPlan r, r⟩)
@@ -171,7 +171,7 @@ theorem openingBook_src2 (r : Row) (desc : List Nat) (o : Nat) :
 in an accepted run over the real sponge (`hder`, `hreg`, `hsel`, `hstatus`), the `K` cells from
 `sCell` (`K` the count at `kCell`) hold the sorted, deduplicated query indices of the coins the
 arena holds. Hypotheses as `TransparentOpeningEntry.opening_chain`'s. -/
-theorem obligations_queries (steps : List Step) (calls : List (Nat × Bool)) (op : Opening) (r : Row)
+theorem obligations_queries (steps : List (Step Dsig.BinField.bin320)) (calls : List (Nat × Bool)) (op : Opening) (r : Row)
     (desc : List Nat) (rootPos claimOff : Nat)
     (hop : op = ⟨bindProg (bindPairs (TransparentEmit.drawnWords calls) rootPos claimOff r.bitVars
       (stateWord r) (rootWord r) (claimWord r) (SemVmTranscript.digestWords r)), openingBook r desc (4 + nRegions steps), openingPlan r, r⟩)
@@ -533,7 +533,7 @@ run over the real sponge, the opening's entry makes every stage's calls (`StageC
 count at `kCell`, the codeword table at the second word of the cell after the stage headers, and
 each call's record derives with status `0` (a later stage's leaf chain returning the count its
 climb chain and the next stage run on). Hypotheses as `TransparentOpeningEntry.opening_chain`'s. -/
-theorem opening_stages (steps : List Step) (calls : List (Nat × Bool)) (op : Opening) (r : Row)
+theorem opening_stages (steps : List (Step Dsig.BinField.bin320)) (calls : List (Nat × Bool)) (op : Opening) (r : Row)
     (desc : List Nat) (rootPos claimOff : Nat)
     (hop : op = ⟨bindProg (bindPairs (TransparentEmit.drawnWords calls) rootPos claimOff r.bitVars
       (stateWord r) (rootWord r) (claimWord r) (SemVmTranscript.digestWords r)), openingBook r desc (4 + nRegions steps), openingPlan r, r⟩)

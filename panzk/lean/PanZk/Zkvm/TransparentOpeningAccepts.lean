@@ -51,7 +51,7 @@ stage's folds on the final codeword (`TransparentOpeningLater.opening_later`) an
 values, the sum-check's end (`TransparentOpeningField.obligations_sumcheck`). Who discharges the
 hypotheses: `hop` and `hchk` are how `TransparentEmit.emit` builds and checks the book; `hder`,
 `hreg`, `hsel`, `hstatus` as in `TransparentDuplex.driver_sound_real`. -/
-theorem opening_accepts (steps : List TransparentEmit.Step) (calls : List (Nat × Bool))
+theorem opening_accepts (steps : List (TransparentEmit.Step Dsig.BinField.bin320)) (calls : List (Nat × Bool))
     (op : TransparentEmit.Opening) (r : Row) (desc : List Nat) (rootPos claimOff : Nat)
     (hop : op = ⟨bindProg (bindPairs (TransparentEmit.drawnWords calls) rootPos claimOff r.bitVars
       (stateWord r) (rootWord r) (claimWord r) (SemVmTranscript.digestWords r)), TransparentOpening.openingBook r desc (4 + TransparentEmit.nRegions steps),

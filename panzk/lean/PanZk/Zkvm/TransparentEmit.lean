@@ -13,7 +13,9 @@ import PanZk.Zkvm.TransparentOpening
 /-! # Emitting the transparent child verifier's book
 
 `emit dir` (the executable `panzk-transparent-emit`) reads the receiver's description of one child shape from `dir`
-(written by `panzk-zkvm`'s example `transparent_child_fixture`):
+(written by `panzk-zkvm`'s example `transparent_child_fixture`). A child's coprocessor runs and its claim batch are
+written for any challenge field (`buildSteps F`); the book, whose regions compute in SemVM's `GF(2^320)`, and the
+opening are of a child over `bin320` (`build_`):
 
 * `header.txt`: the words the child's transcript absorbs before its first
   coprocessor run (format word, context, opening parameters, layout,
@@ -86,6 +88,7 @@ binds those words, and the binding step makes them the opening's root. -/
 namespace PanZk.Zkvm.TransparentEmit
 
 open PanZk.Zkvm.SemVmRegionsEmit PanZk.Zkvm.TransparentRun PanZk.Zkvm.TransparentVm
+open Dsig.BinField
 
 set_option autoImplicit false
 
@@ -125,20 +128,25 @@ def parseCursor (r : List String) : Option RunStart := do
   let (squeezing, spos) ← if q == "-1" then some (false, 0) else (parseNat q).map fun x => (true, x)
   return { name, cur := { apos, pend, squeezing, spos, sblocks }, ncalls, epos }
 
-/-- A registered family: its verifier for the given parameters. -/
-abbrev Family := List Nat → Option (VM Unit)
+/-- A registered family: its verifier for the given parameters, of proofs over `F`. -/
+abbrev Family (F : ChallengeField) := List Nat → Option (VM F Unit)
 
-/-- The families a book can be emitted with. -/
-def families : List (String × Family) :=
-  [("pointer_link", TransparentLinks.family), ("field", TransparentMults.family),
-    ("adjacent_link", TransparentFlow.family),
+/-- The families a book can be emitted with. The `field` run is of rows over `GF(2^320)`, and a proof over another
+field has none. -/
+def families (F : ChallengeField) : List (String × Family F) :=
+  [("pointer_link", TransparentLinks.family), ("adjacent_link", TransparentFlow.family),
     ("ragged_word_and", TransparentWords.raggedFamily),
     ("sponge", TransparentHash.spongeFamily), ("perm", TransparentHash.permFamily),
-    ("aligned_link", TransparentHash.alignedFamily), ("wiring", TransparentWiring.family)]
+    ("aligned_link", TransparentHash.alignedFamily), ("wiring", TransparentWiring.family)] ++
+  match sameField F bin320 with
+  | isTrue h => [("field", h ▸ TransparentMults.family)]
+  | isFalse _ => []
+
+variable {F : ChallengeField}
 
 /-- The header's program: every word is the receiver's, except the words at
 the positions `free` names (the commitment root), which it absorbs unchecked. -/
-def headerProg (words : List Nat) (free : Nat → Bool) : VM Unit :=
+def headerProg (words : List Nat) (free : Nat → Bool) : VM F Unit :=
   words.zipIdx.forM fun (w, i) => do
     if free i then
       let _ ← absorbFree 1
@@ -212,16 +220,16 @@ def driverSrc (steps : List (Nat × Nat × Origin)) (replayId : Nat) (calls : Li
       ops := (driverOps steps replayId calls).reverse ++ st.ops }
     pure 2
 
-structure Step where
+structure Step (F : ChallengeField) where
   selector : Nat
   name : String
   first : Nat
   last : Nat
-  prog : List VOp
+  prog : List (VOp F)
 
 /-- `acc` with the step's program less its origin (`relProg`) added, named
 after the step, unless `acc` holds that program already. -/
-def addRegion (acc : List (String × List VOp)) (s : Step) : List (String × List VOp) :=
+def addRegion (acc : List (String × List (VOp F))) (s : Step F) : List (String × List (VOp F)) :=
   let p := relProg s.prog
   if acc.any (·.2 == p) then acc else acc ++ [(s.name, p)]
 
@@ -229,19 +237,19 @@ def addRegion (acc : List (String × List VOp)) (s : Step) : List (String × Lis
 each distinct program once, in the order of the first step that has it. Runs
 of one coprocessor with one shape differ only in their origins (and in words
 pinned out of their programs), so they share one region. -/
-def regionProgs (steps : List Step) : List (String × List VOp) := steps.foldl addRegion []
+def regionProgs (steps : List (Step F)) : List (String × List (VOp F)) := steps.foldl addRegion []
 
 /-- The number of step regions. -/
-def nRegions (steps : List Step) : Nat := (regionProgs steps).length
+def nRegions (steps : List (Step F)) : Nat := (regionProgs steps).length
 
 /-- Each step's call: its selector, its region (`1 +` the index of its
 relative program in `regionProgs`) and its origin. -/
-def stepCalls (steps : List Step) : List (Nat × Nat × Origin) :=
+def stepCalls (steps : List (Step F)) : List (Nat × Nat × Origin) :=
   let regs := regionProgs steps
   steps.map fun s => (s.selector, regs.findIdx (·.2 == relProg s.prog) + 1, origin s.prog)
 
 /-- The step regions: region `j + 1` runs program `j` of `regionProgs`. -/
-def stepSrcs (steps : List Step) : List SemSrc :=
+def stepSrcs (steps : List (Step bin320)) : List SemSrc :=
   ((regionProgs steps).zipIdx 1).map fun ((name, p), region) => runSrc region name 1 p
 
 /-- What the book runs after the replay: the binding step's program and the
@@ -249,7 +257,7 @@ opening's verifier book, its regions numbered from `4 + nRegions steps`
 (`TransparentOpening.openingBook`), and the transcript plan the book's
 transcript chain was built from (`TransparentOpening.openingPlan`). -/
 structure Opening where
-  bind : List VOp
+  bind : List (VOp bin320)
   book : SemBook
   plan : SemVmTranscript.TxPlan
   /-- The plan-table row of the child's opening. -/
@@ -260,7 +268,7 @@ regions (`stepSrcs`), region `1 + nRegions steps` the replay chain over
 `calls`, `2 + nRegions steps` its hand-off, `3 + nRegions steps` the binding
 step, and the opening's regions (`op.book.srcs`, numbered from
 `4 + nRegions steps` on) after them. -/
-def book (steps : List Step) (calls : List (Nat × Bool)) (op : Opening) : SemBook :=
+def book (steps : List (Step bin320)) (calls : List (Nat × Bool)) (op : Opening) : SemBook :=
   { name := "transparent_runs", hashKind := .turboShake12, rootMode := .retWord,
     srcs := driverSrc (stepCalls steps) (1 + nRegions steps) calls :: stepSrcs steps ++
       [TransparentReplay.replaySrc (1 + nRegions steps) calls,
@@ -280,7 +288,7 @@ proof shape, its regions numbered in order); and the book's region count
 (`nRegions steps + 4` and the opening's) is below `2 ^ 64`; and the widths of the book's ports agree with their
 links' records (`SemVmLinks.LinksWF`, what `sem_vm.rs` checks when it loads a
 book), the hypothesis `SemVmLinks.trace_sound_real` takes. -/
-def bookChecked (steps : List Step) (calls : List (Nat × Bool)) (op : Opening) : Bool :=
+def bookChecked (steps : List (Step bin320)) (calls : List (Nat × Bool)) (op : Opening) : Bool :=
   steps.all (fun s => wellFormed 1 s.prog && readsBelow 1 (drawnWords calls) s.prog) &&
     wellFormed 2 op.bind &&
     !calls.isEmpty && calls.all (·.1 ≤ 16) && decide (calls.length < 2 ^ 64) &&
@@ -293,7 +301,7 @@ def bookChecked (steps : List Step) (calls : List (Nat × Bool)) (op : Opening) 
 /-- `bookChecked` on the book `b` and its compiled regions `regs`, as `emit` decides it: the book
 is built once and each region compiled once, for this check and for the file
 (`bookCheckedWith_eq`). -/
-def bookCheckedWith (b : SemBook) (regs : List CompiledSemRegion) (steps : List Step) (calls : List (Nat × Bool))
+def bookCheckedWith (b : SemBook) (regs : List CompiledSemRegion) (steps : List (Step bin320)) (calls : List (Nat × Bool))
     (op : Opening) : Bool :=
   steps.all (fun s => wellFormed 1 s.prog && readsBelow 1 (drawnWords calls) s.prog) &&
     wellFormed 2 op.bind &&
@@ -304,7 +312,7 @@ def bookCheckedWith (b : SemBook) (regs : List CompiledSemRegion) (steps : List 
     TransparentOpening.openingChecked op.row op.plan op.book.srcs (4 + nRegions steps) &&
     decide (nRegions steps + 4 + op.book.srcs.length < 2 ^ 64) && regs.all (fun r => decide (SemVmLinks.RegionWF b r))
 
-theorem bookCheckedWith_eq (steps : List Step) (calls : List (Nat × Bool)) (op : Opening) :
+theorem bookCheckedWith_eq (steps : List (Step bin320)) (calls : List (Nat × Bool)) (op : Opening) :
     bookCheckedWith (book steps calls op) (book steps calls op).regions steps calls op = bookChecked steps calls op := by
   have h : ((book steps calls op).regions.all fun r => decide (SemVmLinks.RegionWF (book steps calls op) r)) =
       decide (SemVmLinks.LinksWF (book steps calls op)) := by
@@ -317,9 +325,30 @@ theorem bookCheckedWith_eq (steps : List Step) (calls : List (Nat × Bool)) (op 
 def shapeLine (shape : List (List String)) (key : List String) : Option (List Nat) :=
   (shape.find? fun r => r.take key.length == key).bind fun r => (r.drop key.length).mapM parseNat
 
-/-- A book built from a child-shape directory. -/
+/-- The steps of a child's verifier over `F`, built from a child-shape directory: the header, every registered run, the
+claim batch and the pinned words, with what the opening is built from. -/
+structure Steps (F : ChallengeField) where
+  steps : List (Step F)
+  /-- The child's duplex calls, the opening's included. -/
+  allCalls : List (Nat × Bool)
+  openStart : RunStart
+  close : RunStart
+  /-- The opening's descriptor words. -/
+  desc : List Nat
+  /-- The absorbed words whose checks are in the step of pinned words. -/
+  shared : List (Nat × BitVec 64)
+  rootPos : Nat
+  rootLen : Nat
+  claimOff : Nat
+  /-- The variables of the claim batch's point. -/
+  claimVars : Nat
+
+/-- The duplex calls up to the opening: what the replay chain covers. -/
+def Steps.calls (P : Steps F) : List (Nat × Bool) := P.allCalls.take P.openStart.ncalls
+
+/-- A book built from a child-shape directory, of a child over `bin320`. -/
 structure Built where
-  steps : List Step
+  steps : List (Step bin320)
   calls : List (Nat × Bool)
   op : Opening
   /-- The absorbed words whose checks are in the step of pinned words. -/
@@ -327,10 +356,10 @@ structure Built where
   rootPos : Nat
   claimOff : Nat
 
-/-- Build the child's book from the files of `dir`. `free` names header words besides the commitment root that are
-absorbed unchecked, and `extra` gives a run's family more parameters than `runs.txt` does. -/
-def build_ (dir : String) (free : Nat → Bool := fun _ => false) (extra : String → List Nat → List Nat := fun _ ps => ps) :
-    IO Built := do
+/-- Build the steps of a child over `F` from the files of `dir`. `free` names header words besides the commitment root
+that are absorbed unchecked, and `extra` gives a run's family more parameters than `runs.txt` does. -/
+def buildSteps (F : ChallengeField) (dir : String) (free : Nat → Bool := fun _ => false)
+    (extra : String → List Nat → List Nat := fun _ ps => ps) : IO (Steps F) := do
   let header ← (rows (← IO.FS.readFile s!"{dir}/header.txt")).mapM fun r =>
     match r with
     | [_, w] => match parseNat w with
@@ -355,12 +384,12 @@ def build_ (dir : String) (free : Nat → Bool := fun _ => false) (extra : Strin
   let some openStart := cursors.find? (·.name == "opening_start")
     | throw (IO.userError "cursors.txt: no opening_start line")
   let some close := cursors.find? (·.name == "close") | throw (IO.userError "cursors.txt: no close line")
-  let (_, st) := build {} (headerProg header fun i => (rootPos ≤ i && i < rootPos + rootLen) || free i)
+  let (_, st) := build (F := F) {} (headerProg header fun i => (rootPos ≤ i && i < rootPos + rootLen) || free i)
   unless st.cur == first.cur do
     throw (IO.userError s!"header ends at {repr st.cur}, the first run starts at {repr first.cur}")
   unless st.calls == allCalls.take first.ncalls do
     throw (IO.userError "the header's duplex calls are not the native verifier's")
-  let mut steps : List Step := [⟨1, "header", 0, st.cur.apos, st.prog⟩]
+  let mut steps : List (Step F) := [⟨1, "header", 0, st.cur.apos, st.prog⟩]
   -- Each step's pinned words, in the order of `steps`, and the constant export coordinates the
   -- runs pass unread.
   let mut pins : List (List (Nat × BitVec 64)) := [st.pins.reverse]
@@ -377,15 +406,15 @@ def build_ (dir : String) (free : Nat → Bool := fun _ => false) (extra : Strin
       if idx == "end" then
         let some start := cursors.find? (·.name == "end") | throw (IO.userError "cursors.txt: no end line")
         unless fam == "closing" do throw (IO.userError s!"runs.txt: {fam} is not the closing step")
-        let some body := TransparentClosing.family ps | throw (IO.userError s!"runs.txt: closing rejects {ps}")
+        let some body := TransparentClosing.family (F := F) ps | throw (IO.userError s!"runs.txt: closing rejects {ps}")
         pure (closingSelector, start, openStart, body)
       else
         let some i := parseNat idx | throw (IO.userError s!"runs.txt: bad run index {idx}")
         let some start := cursors[i]? | throw (IO.userError s!"runs.txt: no run {i}")
         let some next := cursors[i + 1]? | throw (IO.userError s!"runs.txt: run {i} has no successor cursor")
-        let some family := families.lookup fam | throw (IO.userError s!"runs.txt: unknown family {fam}")
+        let some family := (families F).lookup fam | throw (IO.userError s!"runs.txt: unknown family {fam}")
         let some body := family ps | throw (IO.userError s!"runs.txt: family {fam} rejects {ps}")
-        pure (i + 2, start, next, (do absorbPinned (BitVec.ofNat 64 i); body : VM Unit))
+        pure (i + 2, start, next, (do absorbPinned (BitVec.ofNat 64 i); body : VM F Unit))
     let (_, st) := body.run { cur := start.cur, epos := start.epos }
     unless st.cur == next.cur do
       throw (IO.userError s!"{idx} ({fam}) ends at {repr st.cur}, the next step starts at {repr next.cur}")
@@ -396,7 +425,7 @@ def build_ (dir : String) (free : Nat → Bool := fun _ => false) (extra : Strin
     if idx == "end" then
       -- `closing` exports its claim last: `committedVars` coordinates, then the value.
       let some C := TransparentClosing.parse ps | throw (IO.userError s!"runs.txt: closing rejects {ps}")
-      closing := some (st.epos - exportWords * (C.committedVars + 1), C.committedVars, C)
+      closing := some (st.epos - exportWords F * (C.committedVars + 1), C.committedVars, C)
     steps := steps ++ [⟨selector, start.name, start.cur.apos, next.cur.apos, st.prog⟩]
     pins := pins ++ [st.pins.reverse]
     consts := consts ++ st.consts.reverse
@@ -404,9 +433,9 @@ def build_ (dir : String) (free : Nat → Bool := fun _ => false) (extra : Strin
   -- Every constant a run leaves unread in the exports stream is a coordinate of a claim whose
   -- value the closing step checks against that constant (`TransparentClosing.claimPoint`).
   for (off, b) in consts do
-    let f := off / exportWords
+    let f := off / exportWords F
     let (k, i) := (f / (C.claimVars + 1), f % (C.claimVars + 1))
-    let checked := off % exportWords == 0 && i < C.claimVars && match C.claims[k]? with
+    let checked := off % exportWords F == 0 && i < C.claimVars && match C.claims[k]? with
       | some (mask, bits) => mask.testBit i && bits.testBit i == b
       | none => false
     unless checked do
@@ -415,7 +444,7 @@ def build_ (dir : String) (free : Nat → Bool := fun _ => false) (extra : Strin
   -- words of steps that share a region are checked by one step of their own.
   let rels := steps.map fun s => relProg s.prog
   let mut shared : List (Nat × BitVec 64) := []
-  let mut withPins : List Step := []
+  let mut withPins : List (Step F) := []
   for (s, ps) in steps.zip pins do
     let p := relProg s.prog
     if (rels.filter (· == p)).length == 1 then
@@ -438,7 +467,13 @@ def build_ (dir : String) (free : Nat → Bool := fun _ => false) (extra : Strin
   let calls := allCalls.take openStart.ncalls
   unless absorbedWords calls == openStart.cur.apos do
     throw (IO.userError s!"the call table up to the opening absorbs {absorbedWords calls} words, the transcript {openStart.cur.apos}")
-  -- The opening: its parameters are the descriptor's, and its plan is the rest of the transcript.
+  return { steps, allCalls, openStart, close, desc, shared, rootPos, rootLen, claimOff, claimVars := cv }
+
+/-- The steps of a child over `bin320` with the child's opening: its parameters are the descriptor's, and its plan is
+the rest of the transcript. -/
+def Steps.withOpening (P : Steps bin320) : IO Built := do
+  let { steps, allCalls, openStart, close, desc, shared, rootPos, rootLen, claimOff, claimVars := cv } := P
+  let calls := P.calls
   let some r := TransparentOpening.openingRow desc
     | throw (IO.userError s!"no plan-table row has the opening descriptor {desc}")
   unless r.bitVars == cv do
@@ -456,6 +491,11 @@ def build_ (dir : String) (free : Nat → Bool := fun _ => false) (extra : Strin
       (SemVmTranscript.digestWords r)),
     TransparentOpening.openingBook r desc (4 + nRegions steps), p, r⟩
   return { steps, calls, op, shared, rootPos, claimOff }
+
+/-- Build the child's book from the files of `dir`: the steps over `bin320` and the opening. -/
+def build_ (dir : String) (free : Nat → Bool := fun _ => false) (extra : String → List Nat → List Nat := fun _ ps => ps) :
+    IO Built := do
+  (← buildSteps bin320 dir free extra).withOpening
 
 /-- The checks of `bookChecked` on `B`'s book, and the book with its regions compiled. -/
 def Built.checked (B : Built) : IO (SemBook × List CompiledSemRegion) := do

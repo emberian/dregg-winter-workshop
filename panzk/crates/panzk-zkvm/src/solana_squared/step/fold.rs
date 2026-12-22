@@ -14,7 +14,7 @@
 use dsig_binfield::{BinTarget, BinZkProfile, Destination};
 
 use super::{Batch, FUEL, LIMIT, Ledger, Root, StepError, flows, step_book};
-use crate::sem_vm::{SemBinPcsPolicy, SemHidingPolicy, SemOutcome, SemProveOptions, SemVmBinPcsProof, SemVmError, SemVmProgram, SemVmStatement, SemVmZkProof, StateAbi};
+use crate::sem_vm::{SemBinPcsPolicy, SemField, SemHidingPolicy, SemOutcome, SemProveOptions, SemVmBinPcsProof, SemVmError, SemVmProgram, SemVmStatement, SemVmZkProof, StateAbi};
 use crate::transparent_child::{EXPORT_WORDS, TransparentChild, TransparentChildTrace};
 
 /// The statement's first word past its length and the program's name in a child's header (Lean `emit`).
@@ -57,7 +57,14 @@ impl Child {
 
 /// The files the Lean emitter reads of a form, from one batch of it: `(name, text)`.
 pub fn shape_files(child: &Child) -> Result<Vec<(&'static str, String)>, SemVmError> {
-    let (c, trace) = child.recorded()?;
+    let (c, _) = child.recorded()?;
+    shape_files_of(&c)
+}
+
+/// [`shape_files`] of a transparent proof of the step book over the challenge field `E`: the transcript's positions, and
+/// so the files, are of that field.
+pub fn shape_files_of<E: SemField>(c: &TransparentChild<'_, E>) -> Result<Vec<(&'static str, String)>, SemVmError> {
+    let trace = c.record()?;
     let line = |of: String, words: &[u64]| [of].into_iter().chain(words.iter().map(u64::to_string)).collect::<Vec<_>>().join(" ") + "\n";
     let mut runs: String = trace.run_shapes.iter().map(|(run, family, words)| line(format!("{run} {family}"), words)).collect();
     runs += &line("end closing".into(), &trace.closing_parameters());

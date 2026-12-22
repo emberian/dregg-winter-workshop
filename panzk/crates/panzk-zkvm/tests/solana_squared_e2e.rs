@@ -1904,7 +1904,7 @@ fn l1_takes_in_a_deposit_made_to_be_in_the_way() {
     assert_eq!(b.ledger().get(&root_of(&bob)).unwrap().holds(), [(NATIVE, 3_000_000)]);
 
     // The same queue taken in by a proof, in the room that has every kind of item.
-    let (counts, programs) = room("open");
+    let (counts, programs) = room::<BinExt>("open");
     let paid = [(root_of(&squat), 2_000_000)];
     let (proof, after) = b.prove_l1(&counts, [5; 32]).unwrap();
     let words = proof.words().unwrap();
@@ -1931,8 +1931,9 @@ use dsig_solana_wire::semvm::machine::{self, Refused as Unchecked, k as key_word
 use dsig_solana_wire::semvm::settle;
 use dsig_solana_wire::wire;
 use dsig_binfield::BinTarget;
-use panzk_zkvm::sem_vm::ChainOpening;
-use panzk_zkvm::solana_squared::step::l1::{L1Proof, Opening1, ROOMS};
+use dsig_binfield::BinExt192;
+use panzk_zkvm::sem_vm::{ChainOpening, SemField};
+use panzk_zkvm::solana_squared::step::l1::{L1Proof, Opening1, ROOMS, room_dir};
 
 /// What a call that checks spends, by its count; what its transaction may use, by the validator's.
 const CRANK: u32 = 1_350_000;
@@ -1977,10 +1978,16 @@ fn refused_by<T>(r: Result<T, String>, e: Unchecked) -> bool {
     r.is_err_and(|r| r.starts_with("InstructionError(") && r.ends_with(&format!(", Custom({}))", e as u32)))
 }
 
-fn room(name: &str) -> (panzk_zkvm::sem_vm::SemTileCounts, Vec<u8>) {
-    let room = ROOMS.iter().find(|r| r.0 == name).unwrap().1;
+/// Where the shape and the programs of the room `name` over `E` are.
+fn room_at<E: SemField>(name: &str) -> std::path::PathBuf {
     let dir = std::env::var_os("SSQ_L1_DIR").map_or_else(|| root().join("panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_l1"), Into::into);
-    let path = dir.join(name).join("verifier.vops");
+    dir.join(room_dir::<E>(name))
+}
+
+/// The counts of the room `name` and Lean's programs for its proofs over `E`.
+fn room<E: SemField>(name: &str) -> (panzk_zkvm::sem_vm::SemTileCounts, Vec<u8>) {
+    let room = ROOMS.iter().find(|r| r.0 == name).unwrap().1;
+    let path = room_at::<E>(name).join("verifier.vops");
     (room.counts().unwrap(), std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e} (scripts/emit-all panzk/solana-squared-l1)", path.display())))
 }
 
@@ -2019,7 +2026,7 @@ fn changed(key: &[u64], proof: &[u64], at: usize) -> Vec<u64> {
 
 impl L1 {
     /// Seal the key of `proof`'s room.
-    fn seal(&mut self, proof: &L1Proof, programs: &[u8]) -> L1Key {
+    fn seal<E: SemField>(&mut self, proof: &L1Proof<E>, programs: &[u8]) -> L1Key {
         self.seal_words(proof.key(programs).unwrap())
     }
 
@@ -2186,9 +2193,14 @@ struct Cost {
 /// Prove the batch `pairs` describes (a number of transfers and payments, or the hundred actions) in the room `name` with `opening`,
 /// have L1 check the proof and settle the batch by it. With `run`, also what running the same batch on L1 costs.
 fn settle_by_proof(name: &str, pairs: Option<usize>, opening: Opening1, run: bool) -> (Cost, Option<Cost>) {
+    settle_by_proof_in::<BinExt>(name, pairs, opening, run)
+}
+
+/// [`settle_by_proof`] with a proof over the challenge field `E`, checked by the key of that field's programs.
+fn settle_by_proof_in<E: SemField>(name: &str, pairs: Option<usize>, opening: Opening1, run: bool) -> (Cost, Option<Cost>) {
     let (vault, bob) = (L1::vault_address(), addr(&users().bob));
     let genesis = step_ledger(solana_key(&vault.to_bytes())).ledger;
-    let (counts, programs) = room(name);
+    let (counts, programs) = room::<E>(name);
     let mut c = step_ledger(solana_key(&vault.to_bytes()));
     let Paid { batch, deposits, exits } = match pairs {
         Some(n) => paid(&mut c, n, bob),
@@ -2197,7 +2209,7 @@ fn settle_by_proof(name: &str, pairs: Option<usize>, opening: Opening1, run: boo
     let actions = 1 + pairs.map_or(99, |n| 2 * n);
     let items = batch.l1_items(PAIRS).unwrap();
     let t = Instant::now();
-    let (proof, after) = batch.prove_l1_with(opening, &counts, [5; 32]).unwrap();
+    let (proof, after) = batch.prove_l1_in::<E>(opening, &counts, [5; 32]).unwrap();
     let proved = t.elapsed();
     let words = proof.words().unwrap();
     // The key names the vault, so it is made before there is one.
@@ -2289,16 +2301,61 @@ fn l1_checks_the_proof_of_a_hundred_actions() {
     assert!(steep.units < common.units && common.units < plain.units && steep.transactions < common.transactions);
 }
 
+/// L1 checks and settles by a proof over `GF(2^192)` at the Common128 target, whose values are three words: in the small room and
+/// in the large, at rates `2^-4` and `2^-6`, and in the room of every kind of item. It takes fewer transactions and fewer units
+/// than the proof of the same batch over `GF(2^320)` at the same opening.
+#[test]
+fn l1_checks_the_proof_of_a_batch_over_192_bits() {
+    let at = |log_inv_rate| Opening1 { target: BinTarget::Common128, shape: ChainOpening { log_inv_rate, ..ChainOpening::EVEN } };
+    let (few, _) = settle_by_proof_in::<BinExt192>("small", Some(1), Opening1::COMMON, false);
+    settle_by_proof_in::<BinExt192>("small", Some(1), at(6), false);
+    let (some, _) = settle_by_proof_in::<BinExt192>("large", Some(1), Opening1::COMMON, false);
+    let (many, _) = settle_by_proof_in::<BinExt192>("large", Some(10), Opening1::COMMON, false);
+    let (steep, _) = settle_by_proof_in::<BinExt192>("large", Some(10), at(6), false);
+    settle_by_proof_in::<BinExt192>("open", Some(10), at(6), false);
+    let (wide, _) = settle_by_proof("large", Some(10), Opening1::COMMON, false);
+    let (wide_steep, _) = settle_by_proof("large", Some(10), at(6), false);
+    assert!(few.units < some.units && many.units.abs_diff(some.units) < some.units / 20);
+    assert!(many.units < wide.units && many.transactions < wide.transactions && many.bytes < wide.bytes);
+    assert!(steep.units < wide_steep.units && steep.transactions < wide_steep.transactions && steep.bytes < wide_steep.bytes);
+    assert!(steep.transactions < many.transactions && steep.bytes < many.bytes);
+}
+
+/// A hundred actions in one batch, proved over `GF(2^192)` at the Common128 target and checked on L1, at rates `2^-4` and `2^-5`
+/// (the lowest whose codeword fits the memory a test has), beside the same over `GF(2^320)`.
+#[test]
+#[ignore = "proves a hundred actions four times"]
+fn l1_checks_the_proof_of_a_hundred_actions_over_192_bits() {
+    let at = |log_inv_rate| Opening1 { target: BinTarget::Common128, shape: ChainOpening { log_inv_rate, ..ChainOpening::EVEN } };
+    let (common, _) = settle_by_proof_in::<BinExt192>("huge", None, Opening1::COMMON, false);
+    let (steep, _) = settle_by_proof_in::<BinExt192>("huge", None, at(5), false);
+    let (wide, _) = settle_by_proof("huge", None, Opening1::COMMON, false);
+    let (wide_steep, _) = settle_by_proof("huge", None, at(5), false);
+    assert!(common.units < wide.units && common.transactions < wide.transactions && common.bytes < wide.bytes);
+    assert!(steep.units < wide_steep.units && steep.transactions < wide_steep.transactions && steep.bytes < wide_steep.bytes);
+    assert!(steep.transactions < common.transactions);
+}
+
 /// L1 refuses a proof with a word changed, wherever the word is, though the prover grinds for its change; and with a good proof, a
 /// header that says anything else, whoever signs it.
 #[test]
 fn l1_refuses_a_changed_proof_and_a_false_header() {
+    refuses_a_changed_proof_and_a_false_header::<BinExt>(Opening1::EVERYDAY);
+}
+
+/// The same of a proof over `GF(2^192)` at the Common128 target.
+#[test]
+fn l1_refuses_a_changed_proof_over_192_bits_and_a_false_header() {
+    refuses_a_changed_proof_and_a_false_header::<BinExt192>(Opening1::COMMON);
+}
+
+fn refuses_a_changed_proof_and_a_false_header<E: SemField>(opening: Opening1) {
     let (vault, bob, thief) = (L1::vault_address(), addr(&users().bob), [0x7E; 32]);
     let mut c = step_ledger(solana_key(&vault.to_bytes()));
     let genesis = c.ledger.clone();
-    let (counts, programs) = room("small");
+    let (counts, programs) = room::<E>("small");
     let Paid { batch, deposits, exits } = paid(&mut c, 1, bob);
-    let (proof, after) = batch.prove_l1(&counts, [5; 32]).unwrap();
+    let (proof, after) = batch.prove_l1_in::<E>(opening, &counts, [5; 32]).unwrap();
     let words = proof.words().unwrap();
     let digest = H.keccak256(&[&[0xFF; 4][..], machine::bytes(&proof.key(&programs).unwrap())].concat());
     // A second key the vault names, which nobody has.
@@ -2309,7 +2366,7 @@ fn l1_refuses_a_changed_proof_and_a_false_header() {
     let key = l.seal(&proof, &programs);
 
     // Where each part of the transcript starts, from the shape the key's programs are of: its header is of other words.
-    let cursors = std::fs::read_to_string(root().join("panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_l1/small/cursors.txt")).unwrap();
+    let cursors = std::fs::read_to_string(room_at::<E>("small").join("cursors.txt")).unwrap();
     let starts: Vec<(&str, usize)> = cursors.lines().filter(|l| !l.starts_with('#')).map(|l| (l.split(' ').next().unwrap(), l.split(' ').nth(1).unwrap().parse().unwrap())).collect();
     let header = key.words[key_word::HEADER] as usize;
     let part = |name: &str, more: usize| header + starts.iter().find(|s| s.0 == name).unwrap().1 - starts[0].1 + more;
@@ -2321,7 +2378,7 @@ fn l1_refuses_a_changed_proof_and_a_false_header() {
         ("a pointer link", part("arena_link", 40), program),
         ("the adjacent link", part("adjacent_link", 30), program),
         ("the wiring", part("wiring", 300), program),
-        ("the opening's sum-check", part("opening_start", 5 * 64 + 3), program),
+        ("the opening's sum-check", part("opening_start", E::WORDS * 64 + 3), program),
         ("a committed fiber", absorbed + 77, tree),
         ("a sibling of the last tree", words.len() - 2, tree),
         ("the root after", statement + 11, program),

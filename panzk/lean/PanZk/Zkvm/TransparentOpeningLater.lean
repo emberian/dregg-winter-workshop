@@ -227,7 +227,7 @@ roots (`MerkleLater`), and the last stage's folds are the final codeword's value
 (`TransparentOpeningFcChain.obligations_fc`: the last stage's queries are below
 `2 ^ (finalVars + logInvRate)`, its height). Hypotheses as
 `TransparentOpeningStage0.opening_stage0`'s. -/
-theorem opening_later (steps : List Step) (calls : List (Nat × Bool)) (op : Opening) (r : Row) (desc : List Nat)
+theorem opening_later (steps : List (Step Dsig.BinField.bin320)) (calls : List (Nat × Bool)) (op : Opening) (r : Row) (desc : List Nat)
     (rootPos claimOff : Nat)
     (hop : op = ⟨bindProg (bindPairs (TransparentEmit.drawnWords calls) rootPos claimOff r.bitVars
       (stateWord r) (rootWord r) (claimWord r) (SemVmTranscript.digestWords r)), openingBook r desc (4 + nRegions steps), openingPlan r, r⟩)

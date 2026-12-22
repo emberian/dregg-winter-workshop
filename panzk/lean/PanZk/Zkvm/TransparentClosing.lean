@@ -13,8 +13,8 @@ following `dsig_slab::claim_batch::verify_claim_batch_bound_in`,
 * The count word is the receiver's number of claims.
 * Every claim value the transcript absorbs here is the value its run
   exported (the runs state their claims in the exports stream, claim `k` at
-  field offset `(claimVars + 1) · k`, point first, each field value six words,
-  `TransparentVm.exportWords`). This is what makes the
+  field offset `(claimVars + 1) · k`, point first, each field value
+  `TransparentVm.exportWords F` words). This is what makes the
   batch a batch of the runs' own claims.
 * The degree-2 sum-check of `committedVars` rounds from `Σ γ^k v_k`, and the
   final check `claim = value · Σ γ^k t_k`, with `t_k` the tiling weight of
@@ -44,6 +44,8 @@ open PanZk.Zkvm.TransparentLinks (Parse nat many eqIndexFactors prod)
 open Dsig.BinField
 
 set_option autoImplicit false
+
+variable {F : ChallengeField}
 
 /-! ## The shape -/
 
@@ -160,23 +162,23 @@ inductive Co where
   | bit (b : Bool)
   | val (v : V)
 
-def Co.toV : Co → VM V
+def Co.toV : Co → VM F V
   | .bit b => const (if b then 1 else 0)
   | .val v => pure v
 
 /-- `1 + c`. -/
-def Co.not : Co → VM Co
+def Co.not : Co → VM F Co
   | .bit b => pure (.bit !b)
   | .val v => .val <$> lin 1 [(v, 1)]
 
-def Co.mul : Co → Co → VM Co
+def Co.mul : Co → Co → VM F Co
   | .bit false, _ => pure (.bit false)
   | .bit true, c => pure c
   | .val _, .bit false => pure (.bit false)
   | .val a, .bit true => pure (.val a)
   | .val a, .val b => .val <$> TransparentVm.mul a b
 
-def Co.add : Co → Co → VM Co
+def Co.add : Co → Co → VM F Co
   | .bit false, c => pure c
   | .bit true, c => c.not
   | .val a, .bit false => pure (.val a)
@@ -184,7 +186,7 @@ def Co.add : Co → Co → VM Co
   | .val a, .val b => .val <$> TransparentVm.add a b
 
 /-- `eq(c, r) = 1 + c + r` for a value `r`. -/
-def Co.eqV (c : Co) (r : V) : VM Co :=
+def Co.eqV (c : Co) (r : V) : VM F Co :=
   match c with
   | .bit true => pure (.val r)
   | .bit false => .val <$> lin 1 [(r, 1)]
@@ -193,7 +195,7 @@ def Co.eqV (c : Co) (r : V) : VM Co :=
 /-- `layout::eq_bits`: `Π_i (z_i if bit i of k, else 1 + z_i)`, times `acc`. A
 constant coordinate that differs from its bit of `k` makes the product zero
 before anything is computed. -/
-def eqBits (acc : Co) (z : List Co) (k : Nat) : VM Co := do
+def eqBits (acc : Co) (z : List Co) (k : Nat) : VM F Co := do
   let differs := z.zipIdx.any fun (c, i) =>
     match c with
     | .bit b => b != k.testBit i
@@ -205,7 +207,7 @@ def eqBits (acc : Co) (z : List Co) (k : Nat) : VM Co := do
   return acc
 
 /-- `layout::prefix_eq`: `(Σ_{l < min(n, 2^|z|)} eq(z, l), eq(z, n))`. -/
-def prefixEq : List Co → Nat → VM (Co × Co)
+def prefixEq : List Co → Nat → VM F (Co × Co)
   | [], n => pure (if n == 0 then (.bit false, .bit true) else (.bit true, .bit false))
   | z0 :: rest, n => do
     let (p, e) ← prefixEq rest (n / 2)
@@ -219,7 +221,7 @@ def prefixEq : List Co → Nat → VM (Co × Co)
 /-- `layout::weight_and_point_of`: a piece's coefficient at the segment point
 `z` (times `acc`) and the free coordinates of its point after the six
 bit-in-word ones. -/
-def pieceWeight (acc : Co) (axes : List Nat) (p : Piece) (z : List Co) : VM (Co × List Co) := do
+def pieceWeight (acc : Co) (axes : List Nat) (p : Piece) (z : List Co) : VM F (Co × List Co) := do
   let mut c := acc
   let mut pt : List Co := []
   let mut pos := 6
@@ -236,7 +238,7 @@ def pieceWeight (acc : Co) (axes : List Nat) (p : Piece) (z : List Co) : VM (Co 
 /-- Per piece of the tiling, `eq(r_≥vars, offset >> vars)`: the part of
 `Term::weight_at(r)` that the piece's place in the committed table fixes. It
 does not depend on the claim. -/
-def pieceSelectors (segs : List TSeg) (r : List V) : VM (List (List V)) :=
+def pieceSelectors (segs : List TSeg) (r : List V) : VM F (List (List V)) :=
   segs.mapM fun s => s.pieces.mapM fun p => do prod (← eqIndexFactors (r.drop p.vars) p.sel)
 
 /-- `Σ` over `Layout::terms(z)` (`terms_of`) of `Term::weight_at(r)`: per
@@ -244,7 +246,7 @@ segment `eq(z_≥vars, offset >> vars)`, per piece its coefficient, and the
 term `Term::eq(c, point)` at `r`, which is `c · Π_i eq(point_i, r_i)` with
 the point's last coordinates the bits of the piece's place. With no axis cut
 the one term `Term::eq(1, z)`. -/
-def tilingWeight (tiling : Option (List TSeg)) (sels : List (List V)) (z : List Co) (r : List V) : VM Co := do
+def tilingWeight (tiling : Option (List TSeg)) (sels : List (List V)) (z : List Co) (r : List V) : VM F Co := do
   let some segs := tiling
     | (z.zip r).foldlM (fun acc (c, ri) => do acc.mul (← c.eqV ri)) (.bit true)
   -- The six bit-in-word factors `eq(z_j, r_j)`, shared by every term of the claim.
@@ -269,16 +271,16 @@ def tilingWeight (tiling : Option (List TSeg)) (sels : List (List V)) (z : List 
 /-! ## The step -/
 
 /-- The field value at field offset `k` of the exports stream. -/
-def exported (k : Nat) : VM V := value (.input 2 (exportWords * k))
+def exported (k : Nat) : VM F V := value (.input 2 (exportWords F * k))
 
 /-- `Σ_k p_k · x_k`. -/
-def dot (ps xs : List V) : VM V := do
+def dot (ps xs : List V) : VM F V := do
   let terms ← (ps.zip xs).mapM fun (p, x) => mul p x
   sum terms
 
 /-- Claim `k`'s point as the runs exported it: a coordinate the shape says is
 constant is checked against its constant, any other is read. -/
-def claimPoint (C : Closing) (k mask bits : Nat) : VM (List Co) :=
+def claimPoint (C : Closing) (k mask bits : Nat) : VM F (List Co) :=
   (List.range C.claimVars).mapM fun i => do
     let x ← exported ((C.claimVars + 1) * k + i)
     if mask.testBit i then
@@ -288,7 +290,7 @@ def claimPoint (C : Closing) (k mask bits : Nat) : VM (List Co) :=
 
 /-- `opening_claims` on the claims of `C` against a committed table of
 `committedVars` variables. -/
-def closing (C : Closing) : VM Unit := do
+def closing (C : Closing) : VM F Unit := do
   let nClaims := C.claims.length
   -- `bind_claims_bound`: the count, each claim's value, then γ.
   absorbConst (BitVec.ofNat 64 nClaims)
@@ -312,6 +314,6 @@ def closing (C : Closing) : VM Unit := do
   align
 
 /-- The closing step for a parameter list (`shape`). -/
-def family (ps : List Nat) : Option (VM Unit) := (parse ps).map closing
+def family (ps : List Nat) : Option (VM F Unit) := (parse ps).map closing
 
 end PanZk.Zkvm.TransparentClosing

@@ -49,6 +49,8 @@ open Dsig.BinField
 
 set_option autoImplicit false
 
+variable {F : ChallengeField}
+
 /-! ## The shape -/
 
 /-- `wiring::StridedCopy`: bit `src + k srcStride + b` equals bit `dst + k dstStride + b`
@@ -227,14 +229,14 @@ def wiring : Parse Wiring := do
          stridedZeros, slices }
 
 /-- The shape's words, then, for a child of any statement, the exports word of the free words' bits and the places of
-those words among `fixedWords`. -/
-def parse (ps : List Nat) : Option Wiring :=
+those words among `fixedWords`. `words` is the number of words of a field value of the proof. -/
+def parse (words : Nat) (ps : List Nat) : Option Wiring :=
   match wiring.run ps with
   | some (W, []) => if W.ok then some W else none
   | some (W, bitsAt :: free) =>
     -- The free words lie on whole words of the header, in whole windows of a field value.
     if W.ok && !W.legacyFlat && W.equal.isEmpty && W.fixed.isEmpty && free.all (· < W.fixedWords.length) &&
-        5 ≤ 2 * W.fixedWords.length then some { W with free, bitsAt } else none
+        words ≤ 2 * W.fixedWords.length then some { W with free, bitsAt } else none
   | _ => none
 
 /-! ## The header -/
@@ -249,7 +251,7 @@ def leWords (bytes : List Nat) : List Nat :=
 
 /-- `BinTranscript::absorb_header`: one word holding the byte length, then the
 bytes as little-endian words. The words at the places `free` names are absorbed unchecked. -/
-def absorbHeader (bytes : List Nat) (free : Nat → Bool := fun _ => false) : VM Unit := do
+def absorbHeader (bytes : List Nat) (free : Nat → Bool := fun _ => false) : VM F Unit := do
   absorbConst (BitVec.ofNat 64 bytes.length)
   for (w, i) in (leWords bytes).zipIdx do
     if free i then
@@ -280,27 +282,27 @@ def Wiring.compactBytes (W : Wiring) : List Nat :=
 def Wiring.valuePlace (W : Wiring) (k : Nat) : Nat := 9 + 2 * W.wordCopies.length + 2 * k + 1
 
 /-- The bits of the free words, each with its place among `fixedWords`: given, `0` or `1`, and the words of the header
-that starts at absorbed word `at_`. A field value read at five words of the header is `Σ_l w_l Y^l`, which its 320 bits
-determine; the windows cover every word of the list of fixed words. -/
-def freeBits (W : Wiring) (at_ : Nat) : VM (List (Nat × List V)) := do
+that starts at absorbed word `at_`. A field value read at `n = F.words` words of the header is `Σ_l w_l Y^l`, which its
+`64 n` bits determine; the windows of `n` words cover every word of the list of fixed words. -/
+def freeBits (W : Wiring) (at_ : Nat) : VM F (List (Nat × List V)) := do
   let bits ← W.free.zipIdx.mapM fun (k, j) => do
     let bs ← (List.range 64).mapM fun b => do
-      let v ← value (.input 2 (W.bitsAt + exportWords * (64 * j + b)))
+      let v ← value (.input 2 (W.bitsAt + exportWords F * (64 * j + b)))
       assertZero (← add v (← mul v v))
       return v
     return (k, bs)
   let words := leWords W.compactBytes
   let first := W.valuePlace 0 - 1
   let last := first + 2 * W.fixedWords.length
-  let places := (List.range ((last - first + 4) / 5)).map fun i => min (first + 5 * i) (last - 5)
+  let n := F.words
+  let places := (List.range ((last - first + (n - 1)) / n)).map fun i => min (first + n * i) (last - n)
   unless W.free.isEmpty do
     for p in places do
-      let limb := fun (l n : Nat) => BinExt320.ofWords (if l = 0 then n else 0) (if l = 1 then n else 0) (if l = 2 then n else 0)
-        (if l = 3 then n else 0) (if l = 4 then n else 0)
       let owner := fun (i : Nat) => bits.find? fun (k, _) => W.valuePlace k == i
-      let fixed := (List.range 5).foldl (fun acc l => if (owner (p + l)).isSome then acc else acc + limb l (words.getD (p + l) 0)) 0
-      let terms := (List.range 5).flatMap fun l => match owner (p + l) with
-        | some (_, bs) => bs.zipIdx.map fun (v, b) => (v, limb l (2 ^ b))
+      let fixed : F.E := (List.range n).foldl
+        (fun acc l => if (owner (p + l)).isSome then acc else acc + F.limb l (words.getD (p + l) 0)) 0
+      let terms := (List.range n).flatMap fun l => match owner (p + l) with
+        | some (_, bs) => bs.zipIdx.map fun (v, b) => (v, F.limb l (2 ^ b))
         | none => []
       -- The word before the header's words is its length.
       assertZero (← lin fixed ((← value (.input 0 (at_ + 1 + p)), 1) :: terms))
@@ -364,7 +366,7 @@ structure Challenges where
   free : List (Nat × List V) := []
 
 /-- `Wiring::weights_in` without a recipe: the header, then `μ` draws. -/
-def weights (W : Wiring) : VM Challenges := do
+def weights (W : Wiring) : VM F Challenges := do
   if W.legacyFlat then
     absorbHeader W.legacyBytes
     let r ← challenges (ceilLog2 (max (W.equal.length + W.fixed.length) 1))
@@ -380,13 +382,13 @@ def weights (W : Wiring) : VM Challenges := do
 /-! ## The target and the weight -/
 
 /-- `target_words_xor`: `Σ_b eq(r_<6, b) Σ_{k : bit b of c_k} e_k`. -/
-def wordsTarget (eqR6 : List V) (ek : List V) (cs : List Nat) : VM V := do
+def wordsTarget (eqR6 : List V) (ek : List V) (cs : List Nat) : VM F V := do
   let accs ← (List.range 64).mapM fun b =>
     sum ((cs.zipIdx.filter fun (c, _) => c.testBit b).map fun (_, k) => ek.getD k 0)
   dot eqR6 accs
 
 /-- `Wiring::target`: `Σ_{constants c_i = 1} e_i`. -/
-def target (W : Wiring) (ch : Challenges) : VM V := do
+def target (W : Wiring) (ch : Challenges) : VM F V := do
   if W.legacyFlat then
     let (e, base) := (ch.e, W.equal.length)
     return ← sum ((W.fixed.zipIdx.filter (·.1.2)).map fun (_, k) => e.getD (base + k) 0)
@@ -415,16 +417,16 @@ structure Halves where
   hi : List V := []
   deriving Inhabited
 
-def halves (rho : List V) : VM Halves := do
+def halves (rho : List V) : VM F Halves := do
   let h := rho.length / 2
   return { h, lo := ← eqTable (rho.take h), hi := ← eqTable (rho.drop h) }
 
-def Halves.at (t : Halves) (pos : Nat) : VM V := mul (t.lo.getD (pos % 2 ^ t.h) 0) (t.hi.getD (pos / 2 ^ t.h) 0)
+def Halves.at (t : Halves) (pos : Nat) : VM F V := mul (t.lo.getD (pos % 2 ^ t.h) 0) (t.hi.getD (pos / 2 ^ t.h) 0)
 
 /-- `eval_bit_run_dp` for a run of `len` bits from bit `off < 64` of a word:
 `dp_c = Σ_{b < len, (off + b) >> 6 = c} eq(r_<6, b) eq(ρ_<6, (off + b) & 63)`,
 from the `eq` tables of `r_<6` and `ρ_<6`. -/
-def bitRun (eqR6 eqRho6 : List V) (off len : Nat) : VM (V × V) := do
+def bitRun (eqR6 eqRho6 : List V) (off len : Nat) : VM F (V × V) := do
   let term := fun (b : Nat) => mul (eqR6.getD b 0) (eqRho6.getD ((off + b) % 64) 0)
   let lo ← sum (← ((List.range len).filter fun b => off + b < 64).mapM term)
   let hi ← sum (← ((List.range len).filter fun b => 64 ≤ off + b).mapM term)
@@ -445,7 +447,7 @@ def Wiring.usedWords (W : Wiring) : List Nat :=
 /-- `eval_strided_side`: `Σ_{k < count} Σ_{b < width} eq(r_k, k) eq(r_b, b)
 eq(ρ, start + k stride + b)` with `r_b = r_<bv` (`bv = ceil_log2(width)`) and
 `ek` the block's table of `eq(r_k, k)`, as the direct sum over the bits. -/
-def side (r ek : List V) (t : Halves) (count width start stride : Nat) : VM V := do
+def side (r ek : List V) (t : Halves) (count width start stride : Nat) : VM F V := do
   let eb ← eqTable (r.take (ceilLog2 width))
   let rows ← (List.range count).mapM fun k => do
     let inner ← sum (← (List.range width).mapM fun b => do mul (eb.getD b 0) (← t.at (start + k * stride + b)))
@@ -457,7 +459,7 @@ per placed block its `hi_scale` times the block's closed form:
 `Σ_i e_i (eq(ρ, p_i) + eq(ρ, q_i))` for a copy list, `Σ_i e_i eq(ρ, p_i)` for a
 constant list, with `e_i = eq(r_k, i)` and, for word kinds,
 `eq(r_<6, ρ_<6) eq(ρ_≥6, word)` or the bit run's `eval_bit_run_dp` split. -/
-def weightAt (W : Wiring) (ch : Challenges) (rho : List V) : VM V := do
+def weightAt (W : Wiring) (ch : Challenges) (rho : List V) : VM F V := do
   if W.legacyFlat then
     let e := ch.e
     let t ← halves rho
@@ -521,7 +523,7 @@ weights' draws, every touched block's share in one receive, the check
 sum-check (`verify_quad_rounds`), the value `m~` at its end and the check
 `claim + m~ W~ = 0` at the block's table point. It ends by exporting the table
 claims. -/
-def verify (W : Wiring) : VM Unit := do
+def verify (W : Wiring) : VM F Unit := do
   let ch ← weights W
   let blocks := W.blocks
   let sums ← recv blocks.length
@@ -537,7 +539,7 @@ def verify (W : Wiring) : VM Unit := do
     «export» (pt ++ [value])
 
 /-- The `wiring` family of `TransparentEmit.families`. -/
-def family (ps : List Nat) : Option (VM Unit) := (parse ps).map verify
+def family (ps : List Nat) : Option (VM F Unit) := (parse F.words ps).map verify
 
 -- A 2^8-bit table with one segment of 2^6 bits at 64: the cover is the
 -- segment, and aligned blocks around it.
