@@ -146,6 +146,7 @@ import PanZk.Zkvm.PortChecks
 import PanZk.Zkvm.SemVmHiddenPointerTables
 import PanZk.Zkvm.SemVmHiddenHvzk
 import PanZk.Zkvm.SemVmHiddenLinks
+import PanZk.Zkvm.SemVmZkBookSound
 import PanZk.Zkvm.SemVmTranscript
 import PanZk.Zkvm.SemVmQueryPhase
 import PanZk.Layerless.NecessityLaws

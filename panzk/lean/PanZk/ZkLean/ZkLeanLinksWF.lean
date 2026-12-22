@@ -8,7 +8,7 @@ import PanZk.ZkLean.SemVmBook
 circuits to a derivation in the book's semantics `BookSem`, or to a link check that passes on few
 of its coins. It asks two decidable properties of the book, the regions' costs and `LinksWF`; both
 hold of `zkLeanSemBook` and `zkHolSemBook`, so the theorem applies to them as they are. Every
-region of either book uses pointer calls and eight-word hashes only (`linksWF_of_plain`).
+region of either book passes the scan of its operations (`linksWF_of_ops`).
 -/
 
 namespace PanZk.ZkLean.SemVmBookSound
@@ -25,10 +25,10 @@ set_option autoImplicit false
 set_option maxRecDepth 8192
 
 theorem zkLeanSemBook_linksWF : LinksWF zkLeanSemBook :=
-  linksWF_of_plain zkLeanSemBook (by kernel_decide)
+  linksWF_of_ops zkLeanSemBook (by kernel_decide)
 
 theorem zkHolSemBook_linksWF : LinksWF zkHolSemBook :=
-  linksWF_of_plain zkHolSemBook (by kernel_decide)
+  linksWF_of_ops zkHolSemBook (by kernel_decide)
 
 section Traces
 
