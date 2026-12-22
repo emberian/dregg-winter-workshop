@@ -613,6 +613,7 @@ dreggference/web/public/*.wasm
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/turboshake12_64b.wprog
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/twist_vm_mux.sembook
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/twist_vm.sembook
+/panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_step.semstate
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/tab_batch.semstate
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/tab_turn.semstate
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/tx_c13_nob.sembook

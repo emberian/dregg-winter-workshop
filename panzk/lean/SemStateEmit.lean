@@ -1,19 +1,22 @@
 import PanZk.Zkvm.SemVmTabTurnSound
 import PanZk.Zkvm.SemVmTabBatchSound
+import PanZk.Zkvm.SolanaSquaredBook.Sound
 
 /-! `panzk-semstate-emit OUT_DIR`: the SemVM state books (`SVS1`: a book with its plain and
 oblivious state entries) that `panzk-zkvm` embeds, and `state_book_digests.txt`, one line per
 book: its file name and the digest that names it in a statement.
 
 * `tab_turn.semstate`: one Bushel tab escrow call (`PanZk.Zkvm.SemVmTabTurn.tabTurnStateBook`).
-* `tab_batch.semstate`: `n` calls under one context (`PanZk.Zkvm.SemVmTabBatch.tabBatchStateBook`). -/
+* `tab_batch.semstate`: `n` calls under one context (`PanZk.Zkvm.SemVmTabBatch.tabBatchStateBook`).
+* `solana_squared_step.semstate`: a batch of a SolanaSquared ledger (`PanZk.Zkvm.SolanaSquared.Book.stepStateBook`). -/
 
 open PanZk.Zkvm
 
 /-- File name, `SVS1` bytes and digest of each state book. -/
 def stateBooks (_ : Unit) : List (String × ByteArray × List UInt8) :=
   [("tab_turn.semstate", SemVmTabTurn.tabTurnStateBook, SemVmTabTurn.tabTurnDigest),
-   ("tab_batch.semstate", SemVmTabBatch.tabBatchStateBook, SemVmTabBatch.tabBatchDigest)]
+   ("tab_batch.semstate", SemVmTabBatch.tabBatchStateBook, SemVmTabBatch.tabBatchDigest),
+   ("solana_squared_step.semstate", SolanaSquared.Book.stepStateBook, SolanaSquared.Book.stepBookDigest)]
 
 def main (args : List String) : IO UInt32 := do
   match args with
