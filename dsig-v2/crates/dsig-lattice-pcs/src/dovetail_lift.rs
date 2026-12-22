@@ -485,10 +485,47 @@ pub struct DovetailProof {
     pub opening: OuterLab71Proof,
 }
 
+/// Bytes of `C'` on the wire: `382` coefficients of 61 bits, little-endian bit stream.
+pub const LIFT_WIRE_BYTES: usize = (LIFT_COEFFS * 61).div_ceil(8);
+
 impl DovetailProof {
     /// `C'` as `382` canonical 61-bit integers, plus the opening.
     pub fn wire_bytes(&self) -> usize {
-        (self.c_prime.len() * 61).div_ceil(8) + self.opening.wire_bytes()
+        LIFT_WIRE_BYTES + self.opening.wire_bytes()
+    }
+
+    /// `C'` packed 61 bits per coefficient, then [`OuterLab71Proof::to_bytes`].
+    pub fn to_bytes(&self) -> Vec<u8> {
+        assert_eq!(self.c_prime.len(), LIFT_COEFFS);
+        let mut out = vec![0u8; LIFT_WIRE_BYTES];
+        for (i, &c) in self.c_prime.iter().enumerate() {
+            assert!(c < 1 << 61);
+            for b in 0..61 {
+                let bit = i * 61 + b;
+                out[bit / 8] |= (((c >> b) & 1) as u8) << (bit % 8);
+            }
+        }
+        out.extend_from_slice(&self.opening.to_bytes());
+        out
+    }
+
+    pub fn from_bytes(params: &OuterLab71Params, bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < LIFT_WIRE_BYTES {
+            return None;
+        }
+        let (lift, rest) = bytes.split_at(LIFT_WIRE_BYTES);
+        // The three padding bits after the last coefficient are zero.
+        if lift[LIFT_WIRE_BYTES - 1] >> ((LIFT_COEFFS * 61) % 8) != 0 {
+            return None;
+        }
+        let c_prime = (0..LIFT_COEFFS)
+            .map(|i| (0..61).fold(0u64, |acc, b| {
+                let bit = i * 61 + b;
+                acc | ((((lift[bit / 8] >> (bit % 8)) & 1) as u64) << b)
+            }))
+            .collect();
+        let opening = OuterLab71Proof::from_bytes(params, ColumnKind::Bit, rest)?;
+        Some(Self { c_prime, opening })
     }
 }
 
@@ -740,6 +777,9 @@ mod tests {
         assert_eq!(proof.c_prime.len(), LIFT_COEFFS);
         assert!(proof.opening.fastbool_proj.is_some());
         run_verify(&f, &state.root, &f.st, &proof).unwrap();
+        let bytes = proof.to_bytes();
+        assert_eq!(bytes.len(), proof.wire_bytes());
+        assert_eq!(DovetailProof::from_bytes(&f.params, &bytes).as_ref(), Some(&proof));
 
         // A false binary claim with the honest `C_H`: parity check.
         let mut st_bad = f.st.clone();

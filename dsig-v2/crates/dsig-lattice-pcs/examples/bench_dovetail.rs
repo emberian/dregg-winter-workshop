@@ -10,8 +10,8 @@ use dsig_field::rng::SplitMix64;
 use dsig_field::transcript::Transcript;
 use dsig_lattice_pcs::commit::commit_bits_packed;
 use dsig_lattice_pcs::dovetail_lift::{
-    DovetailLayout, DovetailStatement, Gf128, LIFT_COEFFS, hash_claim, lift_poly, place_words, prove, verify,
-    word_balance,
+    DovetailLayout, DovetailStatement, Gf128, LIFT_COEFFS, LIFT_WIRE_BYTES, hash_claim, lift_poly, place_words,
+    prove, verify, word_balance,
 };
 use dsig_lattice_pcs::params::OuterLab71Params;
 
@@ -30,8 +30,9 @@ fn main() {
     let args: Vec<usize> = std::env::args().skip(1).filter_map(|a| a.parse().ok()).collect();
     let scales = if args.is_empty() { vec![14, 16, 18, 20, 22] } else { args };
     println!(
-        "{:>6} {:>14} {:>7} {:>9} {:>9} {:>10} {:>10} {:>10} {:>10} {:>10}",
-        "log N", "chunks", "words", "C' B", "proof B", "setup ms", "commit ms", "lift ms", "prove ms", "verify ms"
+        "{:>6} {:>14} {:>7} {:>9} {:>9} {:>12} {:>10} {:>10} {:>10} {:>10} {:>10}",
+        "log N", "chunks", "words", "C' B", "proof B", "7623 floor", "setup ms", "commit ms", "lift ms", "prove ms",
+        "verify ms"
     );
     for log_n in scales {
         let layout = layout_for(log_n);
@@ -73,13 +74,19 @@ fn main() {
         verify(&params, &state.root, &st, &proof, &mut Transcript::new(b"bench-dovetail")).unwrap();
         let verify_ms = t.elapsed().as_secs_f64() * 1e3;
 
+        // EIP-7623 floor of a transaction carrying only these bytes: 21,000 + 10 per token,
+        // a zero byte one token and any other byte four.
+        let bytes = proof.to_bytes();
+        let zeros = bytes.iter().filter(|&&b| b == 0).count();
+        let floor = 21_000 + 10 * (zeros + 4 * (bytes.len() - zeros));
         println!(
-            "{:>6} {:>14} {:>7} {:>9} {:>9} {:>10.1} {:>10.1} {:>10.1} {:>10.1} {:>10.2}",
+            "{:>6} {:>14} {:>7} {:>9} {:>9} {:>12} {:>10.1} {:>10.1} {:>10.1} {:>10.1} {:>10.2}",
             log_n,
             format!("{:?}", layout.chunks),
             layout.num_words,
-            (LIFT_COEFFS * 61).div_ceil(8),
-            proof.wire_bytes(),
+            LIFT_WIRE_BYTES,
+            bytes.len(),
+            floor,
             setup_ms,
             commit_ms,
             lift_ms,
