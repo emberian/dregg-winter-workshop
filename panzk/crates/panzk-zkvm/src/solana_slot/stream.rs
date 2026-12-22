@@ -36,13 +36,11 @@ use super::account_proof::{
 };
 #[cfg(feature = "lean-native")]
 use super::partial_zk::PartialVerifyStats;
-use super::partial_zk::{
-    PartialExecProof, extract_slot_partial_conservation, parse_sbnk_v2_changes,
-};
+use super::partial_zk::{BlockData, HeldAccounts, PartialExecProof, ProvedBlock, extract_conservation, parse_sbnk_v2_changes};
 #[cfg(feature = "lean-native")]
 use super::{Bytes, Held, ReceiveMs, Received, Receiver, Statement};
 use super::{
-    CONTEXT, Capture, Level, SlotProofs, SlotReceipt, batch_layouts, hash_to_g2,
+    BankRecords, CONTEXT, Capture, Level, SlotProofs, SlotReceipt, batch_layouts, hash_to_g2,
 };
 
 #[cfg(feature = "vulkan")]
@@ -131,7 +129,7 @@ pub struct ProvedStreamSlot<L: Level> {
     pub receipt_bytes: Vec<u8>,
     pub prove_ms: WarmSlotProveMs,
     pub covered_accounts: usize,
-    pub covered_transfers: usize,
+    pub covered_steps: usize,
     pub bank_circuit: LoadedSlabCircuit,
     pub retained_bank_table: Option<CommittedSlabTable>,
 }
@@ -149,6 +147,8 @@ pub struct WarmSlotProver<L: Level> {
     /// Milliseconds of [`Self::initialize`]: reading and laying out, then the epoch proof.
     pub warmup_layout_ms: f64,
     pub warmup_epoch_prove_ms: f64,
+    /// The mints and lookup tables the receiver of the next receipt holds, which sections may read.
+    pub accounts: HeldAccounts,
     batch_cache: BTreeMap<usize, Vec<Sidecar<Fp25519>>>,
     level: PhantomData<L>,
 }
@@ -202,6 +202,7 @@ impl<L: Level> WarmSlotProver<L> {
             epoch_table,
             warmup_layout_ms,
             warmup_epoch_prove_ms,
+            accounts: HeldAccounts::default(),
             batch_cache,
             level: PhantomData,
         })
@@ -336,28 +337,26 @@ impl<L: Level> WarmSlotProver<L> {
         ms.bank_prove = t.elapsed().as_secs_f64() * 1e3;
 
         // 4. Optional Partial-Execution ZK Conservation proof (`PARTZK01`)
-        let (mut covered_accounts, mut covered_transfers) = (0usize, 0usize);
+        let (mut covered_accounts, mut covered_steps) = (0usize, 0usize);
         let partial_proof = if let Some(sp) = sbnk_path {
             let t = Instant::now();
             let sbnk_bytes =
                 std::fs::read(sp).map_err(|err| format!("{}: {err}", sp.display()))?;
-            let (accounts, steps) = extract_slot_partial_conservation(
-                &wire_bytes,
-                &sbnk_bytes,
-                &bank_circuit,
-                &bank_witness,
-            )?;
+            let accounts = parse_sbnk_v2_changes(&sbnk_bytes)?;
+            let changes = BankRecords::changes(&bank_in.shape)?;
+            let block = BlockData { items: &all_sigs, accounts: &accounts, changes: &changes, words: &bank_witness };
+            let section = extract_conservation(&[block], capture.slot, &self.accounts)?;
             ms.partial_zk_extract = t.elapsed().as_secs_f64() * 1e3;
-            if steps.is_empty() {
+            if section.blocks.is_empty() {
                 None
             } else {
-                covered_accounts = accounts.len();
-                covered_transfers = steps.len();
-                let tbl_ref = maybe_table.as_ref().expect("table retained");
+                covered_accounts = section.blocks[0].accounts.len();
+                covered_steps = section.blocks[0].steps.len();
+                let table = maybe_table.as_ref().expect("table retained");
+                let block = ProvedBlock { items: &all_sigs, changes: &changes, table };
                 let t = Instant::now();
-                let pp = run_slab_scope(use_gpu, || {
-                    PartialExecProof::prove::<L>(accounts, steps, &bank_circuit, tbl_ref, rng)
-                })??;
+                let held = &self.accounts;
+                let pp = run_slab_scope(use_gpu, || PartialExecProof::prove::<L>(section, &[block], capture.slot, held, rng))??;
                 ms.partial_zk_prove = t.elapsed().as_secs_f64() * 1e3;
                 Some(pp)
             }
@@ -369,6 +368,7 @@ impl<L: Level> WarmSlotProver<L> {
             maybe_table = None;
         }
 
+        self.accounts.learn(capture.slot, partial_proof.as_ref().map_or(&[], |p| &p.seen));
         let receipt = SlotReceipt {
             shared,
             shape: bank_in.shape,
@@ -390,7 +390,7 @@ impl<L: Level> WarmSlotProver<L> {
             receipt_bytes,
             prove_ms: ms,
             covered_accounts,
-            covered_transfers,
+            covered_steps,
             bank_circuit,
             retained_bank_table: maybe_table,
         })
@@ -477,6 +477,8 @@ pub fn build_rpc_account_proof_from_slot<L: Level>(
 #[cfg(feature = "lean-native")]
 pub struct WarmChainReceiver<L: Level> {
     pub held: Held,
+    /// The mints and lookup tables it holds: those it starts with, and those of the sections it received.
+    pub accounts: HeldAccounts,
     pub ranks: usize,
     pub verified_slots: Vec<u64>,
     level: PhantomData<L>,
@@ -487,6 +489,7 @@ impl<L: Level> WarmChainReceiver<L> {
     pub fn new(initial_held: Held, ranks: usize) -> Self {
         Self {
             held: initial_held,
+            accounts: HeldAccounts::default(),
             ranks,
             verified_slots: Vec::new(),
             level: PhantomData,
@@ -509,8 +512,9 @@ impl<L: Level> WarmChainReceiver<L> {
                 "non-consecutive slot {expected_slot} after {prev_slot}"
             ));
         }
-        let rx = Receiver::<L>::new(self.held.clone(), self.ranks)?;
-        let Received { statement: st, ms, bytes, partial: partial_stats, bank_circuit, bank_table } =
+        let mut rx = Receiver::<L>::new(self.held.clone(), self.ranks)?;
+        rx.accounts = self.accounts.clone();
+        let Received { statement: st, ms, bytes, partial: partial_stats, seen, bank_circuit, bank_table } =
             rx.receive_bytes_with_partial(receipt_bytes)?;
         if st.slot != expected_slot {
             return Err(format!(
@@ -528,6 +532,7 @@ impl<L: Level> WarmChainReceiver<L> {
 
         self.held.parent = st.bank;
         self.held.parent_last = st.last;
+        self.accounts.learn(st.slot, &seen);
         self.verified_slots.push(st.slot);
 
         Ok((st, ms, bytes, partial_stats, anchor))
