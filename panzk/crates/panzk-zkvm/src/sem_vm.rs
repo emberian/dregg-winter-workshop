@@ -5433,12 +5433,15 @@ impl SemVmProgram {
         tamper: Option<&dyn Fn(&Layout, &mut [u64])>,
     ) -> Result<SemVmZkProof, SemVmError> {
         let oblivious = fuel_envelope.is_some();
+        let mut laps = dsig_slab::slab::PhaseTimer::start();
         self.validate_shape(&shape, true)?;
         let plan = self.build_zk_systems_and_layout(&shape, oblivious)?;
         let layout = &plan.layout;
+        laps.lap("sem zk: systems and layout");
         let mut rng = self.zk_prover_rng(exec, pub_stmt, &shape, fuel_envelope, seed);
         rng.rebind(schedule.protocol, &[], &[]);
-        let mut data_words = vec![0u64; layout.words()];
+        laps.lap("sem zk: prover generator");
+        let mut data_words = dsig_field::par::fill_vec(layout.words(), 0u64, 1 << 16, |_, _| {});
 
         // 1. Entry segment: one lane of the entry circuit.
         let entry_w = fill_entry_witness(&plan.entry, &exec.statement, exec.post_root, fuel_envelope, &exec.arena_words);
@@ -5472,7 +5475,10 @@ impl SemVmProgram {
                 }
             }
         }
+        laps.lap("sem zk: entry and region witnesses");
         let regions_co = self.build_ragged_regions_co(layout, &shape, &plan.entry, true)?;
+
+        laps.lap("sem zk: regions coprocessor");
 
         // 3. Write-once ADT arena: its words, read by the arena pointer link.
         if let Some(a) = shape.arena {
@@ -5507,6 +5513,8 @@ impl SemVmProgram {
             None
         };
 
+        laps.lap("sem zk: arena, sponge, companion and multiplier witnesses");
+
         if let Some(f) = tamper {
             f(layout, &mut data_words);
         }
@@ -5520,6 +5528,7 @@ impl SemVmProgram {
         for link in arena_link.iter().chain(&hash_link).chain(&exec_links) {
             link.fill_pointers(layout, &mut data_words);
         }
+        laps.lap("sem zk: links and pointers");
         let adjacent_co = self.adjacent_co(layout, &shape)?;
         let perm_co = self.perm_co(layout, &shape)?.filter(|_| !skip_check("perm"));
         let aligned_co = self.aligned_co_mode(layout, &shape, true)?.filter(|_| !skip_check("aligned"));
@@ -5559,10 +5568,13 @@ impl SemVmProgram {
         let cop_slots: usize = shapes.iter().flatten().flatten().map(|d| d + 1).sum();
         let opening_plan = schedule.opening_plan(layout, cop_slots)?;
 
+        laps.lap("sem zk: wiring, shapes and opening plan");
+
+        let data_words = dsig_slab::zk::SecretWords::new(data_words);
         const MAX_GP_RETRIES: usize = 16;
         for _ in 0..MAX_GP_RETRIES {
             let mut t = BinTranscript::new(schedule.protocol);
-            let mut sp = ZkSlabProver::commit_uniform(
+            let mut sp = ZkSlabProver::commit_uniform_shared(
                 layout.clone(),
                 &data_words,
                 &shapes,

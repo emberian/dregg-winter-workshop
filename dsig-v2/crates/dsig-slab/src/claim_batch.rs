@@ -373,6 +373,33 @@ fn term_banks<E: ChallengeField>(words: &[u64], points: &[&[E]], k: usize) -> Ve
             None => by_support.push((key, vec![i])),
         }
     }
+    let mut out: Vec<Option<TermBanks<E>>> = (0..points.len()).map(|_| None).collect();
+    // Large supports of a table on the device are folded there, `2^slot` words a block, and the
+    // block's variables above `k` here.
+    #[cfg(feature = "vulkan")]
+    by_support.retain(|((kt, base), ids)| {
+        let (kt, base) = (*kt, *base);
+        if kt < k {
+            return true;
+        }
+        // `2^(kt - slot)` weights go up and `2^(slot + 6)` sums come back: about as many of each.
+        let slot = (kt.saturating_sub(5) / 2).clamp(k, kt);
+        for &i in ids {
+            let Some(folded) = crate::gpu::maybe_lane_fold(&words[base..base + (1 << kt)], 1 << slot, || dsig_binfield::poly::eq_table(&points[i][slot..kt])) else {
+                return true;
+            };
+            let mid = dsig_binfield::poly::eq_table(&points[i][k..slot]);
+            let banks = par::map_range(1 << k, 1, |b| {
+                let mut bank = [E::ZERO; 64];
+                for (j, &e) in mid.iter().enumerate() {
+                    mul_add_slice(e, &folded[64 * ((j << k) | b)..][..64], &mut bank);
+                }
+                bank
+            });
+            out[i] = Some(TermBanks { h0: base >> k, blocks: 1 << (kt - k), hi: (kt > k).then(|| StreamingEq::new(&points[i][k..kt])), banks });
+        }
+        false
+    });
     let groups: Vec<Vec<(usize, TermBanks<E>)>> = par::map_range(by_support.len(), 1, |g| {
         let ((kt, base), ids) = &by_support[g];
         let (kt, base) = (*kt, *base);
@@ -396,7 +423,6 @@ fn term_banks<E: ChallengeField>(words: &[u64], points: &[&[E]], k: usize) -> Ve
             vec![(ids[0], TermBanks { h0, blocks: 1, hi: None, banks })]
         }
     });
-    let mut out: Vec<Option<TermBanks<E>>> = (0..points.len()).map(|_| None).collect();
     for (i, tb) in groups.into_iter().flatten() {
         out[i] = Some(tb);
     }

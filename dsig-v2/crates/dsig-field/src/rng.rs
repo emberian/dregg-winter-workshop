@@ -211,6 +211,16 @@ impl XofRng {
         u64::from_le_bytes(b)
     }
 
+    /// Fill `out` with the words `out.len()` calls of [`Self::next_u64`] return, whole blocks at a
+    /// time and spread over the worker pool ([`Self::fill`]).
+    pub fn fill_words(&mut self, out: &mut [u64]) {
+        // SAFETY: every byte pattern is a `u64`, and the bytes of `out` are its own.
+        let bytes = unsafe { core::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), core::mem::size_of_val(out)) };
+        self.fill(bytes);
+        #[cfg(target_endian = "big")]
+        out.iter_mut().for_each(|w| *w = w.swap_bytes());
+    }
+
     pub fn fp(&mut self) -> Fp {
         loop {
             let v = self.next_u64() & ((1 << 61) - 1);
@@ -340,6 +350,20 @@ mod tests {
             first(XofRng::bound(seed, b"t", &[b"ab", b"c"], &[])),
             first(XofRng::bound(seed, b"t", &[b"a", b"bc"], &[]))
         );
+    }
+
+    #[test]
+    fn fill_words_is_the_stream_of_next_u64() {
+        for (skip, n) in [(0usize, 0usize), (0, 1), (3, 100), (5, 4096), (0, 50_000), (17, 50_001)] {
+            let (mut a, mut b) = (XofRng::from_seed([0x5a; 32]), XofRng::from_seed([0x5a; 32]));
+            // An unaligned start in the buffer too.
+            a.fill(&mut alloc::vec![0u8; skip]);
+            b.fill(&mut alloc::vec![0u8; skip]);
+            let mut out = alloc::vec![0u64; n];
+            a.fill_words(&mut out);
+            assert!(out.iter().all(|&w| w == b.next_u64()), "skip={skip} n={n}");
+            assert_eq!(a.next_u64(), b.next_u64(), "the streams go on together, skip={skip} n={n}");
+        }
     }
 
     #[test]

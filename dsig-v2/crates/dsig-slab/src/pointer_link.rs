@@ -774,6 +774,11 @@ pub(crate) fn fold_shared<E: ChallengeField>(seg: &[u64], vars: usize, lo: usize
     let mut m = vec![E::ZERO; 1 << (vars - k)];
     for h in 0..1usize << (vars - lo - k) {
         let base = h << (lo - BIT_VARS + k);
+        #[cfg(feature = "vulkan")]
+        if let Some(folded) = crate::gpu::maybe_lane_fold(&seg[base..base + (stride << k)], stride, || eq_table(shared)) {
+            m[h << lo..][..folded.len()].copy_from_slice(&folded);
+            continue;
+        }
         let lanes = lane_evals_strided(1 << k, stride, |i| seg[base + i], shared);
         for (q, s) in lanes.iter().enumerate() {
             m[(h << lo) | (q << BIT_VARS)..][..64].copy_from_slice(s);

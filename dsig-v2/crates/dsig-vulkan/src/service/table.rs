@@ -7,6 +7,7 @@ use std::rc::Rc;
 use dsig_binfield::pcs::{AcceleratedBinProverState, BinCommitment, BinPcsParams};
 
 use super::{GpuClient, Lent, Server, ServiceBinState};
+use crate::binpcs::TableOrder;
 use crate::wiring::{BlockExpand, BlockWords, RowTerms};
 use crate::{Buffer, Error};
 
@@ -81,14 +82,14 @@ impl ServiceTable {
         self.words
     }
 
-    /// Commit the whole table (`2^params.word_vars` words) on the device, in the calling thread's
-    /// innermost scope ([`super::with_service`]): the accelerated prover state its opening runs on.
-    pub fn commit(&self, params: &BinPcsParams) -> Result<(BinCommitment, Box<dyn AcceleratedBinProverState>), Error> {
+    /// Commit the whole table (`2^params.word_vars` words, held in `order`) on the device, in the
+    /// calling thread's innermost scope ([`super::with_service`]): the accelerated prover state its opening runs on.
+    pub fn commit(&self, params: &BinPcsParams, order: TableOrder) -> Result<(BinCommitment, Box<dyn AcceleratedBinProverState>), Error> {
         let scope = SCOPES.with(|s| s.borrow().last().copied()).ok_or(Error::Unsupported("a resident table commits inside a GPU service scope"))?;
         let (table, params) = (self.id, params.clone());
         let (commitment, id) = self.client.call(false, move |s| -> Result<(BinCommitment, u64), Error> {
             let words = s.tables.get(&table).expect("resident table live").clone();
-            let (commitment, state) = s.scope(scope).commit_resident(&params, &words)?;
+            let (commitment, state) = s.scope(scope).commit_resident(&params, &words, order)?;
             let id = s.id();
             s.bin.insert(id, (scope, Box::new(state)));
             Ok((commitment, id))

@@ -1,0 +1,34 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+
+// The committed (code) order of a UniformPlan's table (dsig_binfield::pcs::uniform::UniformPlan::
+// code_index): the table is 2^f0 rows of 2^row_bits words, and word y of row u is committed at
+// y 2^f0 + u. So dst[(y << f0) | u] = src[(u << row_bits) | y].
+//
+// Each invocation writes 8 consecutive words, a workgroup 2048, so a workgroup's reads take whole
+// cache lines of every row it touches (at f0 = 7, 16 words of each of 128 rows).
+//
+// Bindings: 0 src, 1 dst (a uvec2 a 64-bit word). Push: n words, f0, row_bits.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer BufSrc { uvec2 src[]; };
+layout(std430, set = 0, binding = 1) writeonly buffer BufDst { uvec2 dst[]; };
+
+layout(push_constant) uniform Push {
+    uint n;
+    uint f0;
+    uint row_bits;
+    uint pad;
+} pc;
+
+void main() {
+    uint first = gl_GlobalInvocationID.x * 8u;
+    uint rows = (1u << pc.f0) - 1u;
+    [[unroll]] for (uint k = 0u; k < 8u; ++k) {
+        uint c = first + k;
+        if (c < pc.n) {
+            dst[c] = src[((c & rows) << pc.row_bits) | (c >> pc.f0)];
+        }
+    }
+}

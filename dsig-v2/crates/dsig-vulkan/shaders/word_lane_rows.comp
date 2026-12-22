@@ -1,0 +1,80 @@
+#version 460
+#extension GL_ARB_gpu_shader_int64 : require
+
+// The packed A, B, C words of a word system's rows in every lane of a segment, for a zerocheck
+// region (dsig_slab::word_ops::WordSystem::eval_lane_rows, bit for bit): side s of row i in lane l
+// is consts[3 i + s] XOR the row's terms, each a shifted word of the lane:
+//   out[s * rows + (l << row_vars) + i],  rows = lanes << row_vars.
+// The rows past the system's are the caller's zeros.
+//
+// A term is four uints (word, form, mask low, mask high), form = kind | rot << 8 | ash << 16 |
+// flags << 24 (dsig_vulkan::zerocheck::LaneRows):
+//   kind 0: ((x rotr rot) >>a ash) & mask
+//   kind 1: both 32-bit halves of x rotated right by rot
+//   kind 2: one half of x (flag 1: the high one) rotated right by rot, then shifted left by one
+//           (flag 4), placed in the low or (flag 2) high half
+//
+// Bindings: 0 the table (two uints a word), 1 the program: offsets (3 m + 1 uints), then at
+// terms_at the terms, then at consts_at the constants (two uints each), 2 out.
+// Push: the segment's first word, lanes, log2 of the lane stride in words, row_vars, m, terms_at,
+// consts_at, rows a workgroup. A workgroup takes 256 lanes (its invocations) and a run of rows, so
+// a subgroup runs one program.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer BufWords { uvec2 words[]; };
+layout(std430, set = 0, binding = 1) readonly buffer BufProgram { uint prog[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer BufOut { uvec2 sides[]; };
+
+layout(push_constant) uniform Push {
+    uint at;
+    uint lanes;
+    uint stride_log;
+    uint row_vars;
+    uint m;
+    uint terms_at;
+    uint consts_at;
+    uint per;
+} pc;
+
+uint rotr32(uint x, uint r) {
+    return r == 0u ? x : ((x >> r) | (x << (32u - r)));
+}
+
+uvec2 shifted(uvec2 x, uint form, uvec2 mask) {
+    uint kind = form & 0xffu;
+    uint rot = (form >> 8u) & 0xffu;
+    if (kind == 0u) {
+        uint64_t v = packUint2x32(x);
+        if (rot != 0u) v = (v >> rot) | (v << (64u - rot));
+        v = uint64_t(int64_t(v) >> ((form >> 16u) & 0xffu));
+        return unpackUint2x32(v) & mask;
+    }
+    if (kind == 1u) return uvec2(rotr32(x.x, rot), rotr32(x.y, rot));
+    uint flags = form >> 24u;
+    uint half_ = rotr32((flags & 1u) != 0u ? x.y : x.x, rot);
+    if ((flags & 4u) != 0u) half_ <<= 1u;
+    return (flags & 2u) != 0u ? uvec2(0u, half_) : uvec2(half_, 0u);
+}
+
+void main() {
+    uint runs = (pc.m + pc.per - 1u) / pc.per;
+    uint lane = (gl_WorkGroupID.x / runs) * 256u + gl_LocalInvocationID.x;
+    if (lane >= pc.lanes) return;
+    uint first = (gl_WorkGroupID.x % runs) * pc.per;
+    uint end = min(first + pc.per, pc.m);
+    uint base = pc.at + (lane << pc.stride_log);
+    uint rows = pc.lanes << pc.row_vars;
+    for (uint i = first; i < end; ++i) {
+        for (uint s = 0u; s < 3u; ++s) {
+            uint c = pc.consts_at + 2u * (3u * i + s);
+            uvec2 acc = uvec2(prog[c], prog[c + 1u]);
+            uint hi = prog[3u * i + s + 1u];
+            for (uint k = prog[3u * i + s]; k < hi; ++k) {
+                uint t = pc.terms_at + 4u * k;
+                acc ^= shifted(words[base + prog[t]], prog[t + 1u], uvec2(prog[t + 2u], prog[t + 3u]));
+            }
+            sides[s * rows + (lane << pc.row_vars) + i] = acc;
+        }
+    }
+}

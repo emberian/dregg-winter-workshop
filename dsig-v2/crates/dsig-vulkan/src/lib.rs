@@ -243,6 +243,8 @@ pub(crate) enum Kernel {
     BinPcsFirstStage192 = 81,
     DuplexRound = 82,
     DuplexRound192 = 83,
+    BinPcsCodeOrder = 84,
+    WordLaneRows = 85,
 }
 
 /// A kernel written for both challenge fields (its source includes `shaders/include/bx_width.glsl`
@@ -284,7 +286,7 @@ impl Wide {
 
 /// `(SPIR-V, storage-buffer bindings, required subgroup size, requires subgroup32, requires KHR_coopmat int8)`
 /// per [`Kernel`], compiled by `tools/regenerate_spirv.sh`.
-const KERNELS: [(&[u8], usize, Option<u32>, bool, bool); 84] = [
+const KERNELS: [(&[u8], usize, Option<u32>, bool, bool); 86] = [
     (include_bytes!("../shaders/keccak_trace.spv"), 3, None, false, false),
     (include_bytes!("../shaders/merkle_leaf.spv"), 2, None, false, false),
     (include_bytes!("../shaders/merkle_node.spv"), 1, None, false, false),
@@ -369,6 +371,8 @@ const KERNELS: [(&[u8], usize, Option<u32>, bool, bool); 84] = [
     (include_bytes!("../shaders/binpcs_first_stage_192.spv"), 4, Some(32), true, false),
     (include_bytes!("../shaders/duplex_round.spv"), 4, None, false, false),
     (include_bytes!("../shaders/duplex_round_192.spv"), 4, None, false, false),
+    (include_bytes!("../shaders/binpcs_code_order.spv"), 2, None, false, false),
+    (include_bytes!("../shaders/word_lane_rows.spv"), 3, Some(32), true, false),
 ];
 
 pub(crate) fn spirv_words(bytes: &[u8]) -> Vec<u32> {

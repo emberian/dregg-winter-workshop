@@ -293,6 +293,30 @@ impl ShiftOp {
         }
     }
 
+    /// The operation as `word_lane_rows.comp` runs it, `(form, mask)`; `None` when it is zero.
+    #[cfg(feature = "vulkan")]
+    fn device_form(self) -> Option<(u32, u64)> {
+        // ((x rotr rot) >>a ash) & mask
+        let rsm = |rot: u32, ash: u32, mask: u64| Some((((rot & 63) << 8) | ((ash & 63) << 16), mask));
+        let halves = |m: u32| u64::from(m) | (u64::from(m) << 32);
+        match self {
+            ShiftOp::Id => rsm(0, 0, u64::MAX),
+            ShiftOp::Sll(s) if s < 64 => rsm(64 - u32::from(s), 0, u64::MAX << s),
+            ShiftOp::Srl(s) if s < 64 => rsm(u32::from(s), 0, u64::MAX >> s),
+            ShiftOp::Sar(s) => rsm(0, u32::from(s.min(63)), u64::MAX),
+            ShiftOp::Rotr64(s) => rsm(u32::from(s), 0, u64::MAX),
+            ShiftOp::Sll32(s) if s < 32 => rsm(64 - u32::from(s), 0, halves(u32::MAX << s)),
+            ShiftOp::Srl32(s) if s < 32 => rsm(u32::from(s), 0, halves(u32::MAX >> s)),
+            ShiftOp::Sll(_) | ShiftOp::Srl(_) | ShiftOp::Sll32(_) | ShiftOp::Srl32(_) => None,
+            ShiftOp::Rotr32(s) => Some((1 | (u32::from(s & 31) << 8), u64::MAX)),
+            ShiftOp::LaneRot32 { src_hi, dst_hi, rotr, sll1 } => {
+                let flags = u32::from(src_hi) | (u32::from(dst_hi) << 1) | (u32::from(sll1) << 2);
+                Some((2 | (u32::from(rotr & 31) << 8) | (flags << 24), u64::MAX))
+            }
+            ShiftOp::Rsm { rot, ash, mask } => rsm(u32::from(rot), u32::from(ash), mask.bits()),
+        }
+    }
+
     /// Source bit index `in 0..64` supplying destination bit `dst_bit in 0..64`, or `None` if zero.
     #[inline]
     pub fn src_bit(self, dst_bit: usize) -> Option<usize> {
@@ -1314,6 +1338,29 @@ impl WordSystem {
                 out_c[dst] = acc_c[l];
             }
         }
+    }
+
+    /// The rows as the device evaluates them in every lane ([`crate::gpu::maybe_lane_rows`]):
+    /// flat rows only.
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn device_rows(&self) -> Option<dsig_vulkan::zerocheck::LaneRows> {
+        if !self.blocks.is_empty() || self.consts.is_empty() {
+            return None;
+        }
+        let mut offsets = Vec::with_capacity(3 * self.consts.len() + 1);
+        let mut terms = Vec::with_capacity(self.terms.len());
+        offsets.push(0);
+        for i in 0..self.consts.len() {
+            for side in 0..3 {
+                for t in self.row_terms(i, side) {
+                    if let Some((form, mask)) = t.shift_op().device_form() {
+                        terms.push([t.word_idx, form, mask as u32, (mask >> 32) as u32]);
+                    }
+                }
+                offsets.push(terms.len() as u32);
+            }
+        }
+        Some(dsig_vulkan::zerocheck::LaneRows { word_count: self.word_count, offsets, terms, consts: self.consts.clone() })
     }
 
     /// `(A, B, C)` of every lane, lane `l` at rows `l << row_vars ..` of each
@@ -3633,8 +3680,8 @@ impl<E: ChallengeField> DenseRegion<E> {
     ) -> Self {
         let eq6: [E; 64] = eq_table(rho).try_into().expect("six bound variables");
         let e6 = dot(&eq6, &eq_table(tau_j));
-        let rows = a.len();
         let RowWeight::Eq(tau_rows) = weight;
+        let rows = 1usize << tau_rows.len();
         let weight = DenseWeight::Eq { tau_rows, k: e6 };
         #[cfg(feature = "vulkan")]
         if let DenseWeight::Eq { tau_rows, .. } = &weight
@@ -4247,8 +4294,15 @@ fn prove_word_inner_factored<E: ChallengeField>(
     }
     let wv = sys.transparent_word_vars();
     let num_words = 1usize << wv;
-    let transpose = eq_rho_lane.is_some_and(|lanes| lanes.len() >= num_words);
     let mut phase = crate::slab::PhaseTimer::start();
+    // The segment folded over its lanes on the device that holds it: `folded[64 w + b]` is bit `b`
+    // of word `w` at the lanes' point, which both the bit profiles and the word table are read off.
+    #[cfg(feature = "vulkan")]
+    let folded: Option<Vec<E>> = eq_rho_lane.and_then(|eq_l| crate::gpu::maybe_lane_fold(seg_words, num_words, || eq_l.to_vec()));
+    #[cfg(not(feature = "vulkan"))]
+    let folded: Option<Vec<E>> = None;
+    phase.lap("word inner: lanes folded on the device");
+    let transpose = folded.is_none() && eq_rho_lane.is_some_and(|lanes| lanes.len() >= num_words);
     let factored = factor_word_step_weights(sys, eq_r_j, r_i, scale_data, gamma, transpose, lin);
     if crate::slab::trace_enabled() {
         let dense = factored.q_ops.iter().filter(|q| matches!(q, WordCoefficients::Dense(_))).count();
@@ -4263,6 +4317,11 @@ fn prove_word_inner_factored<E: ChallengeField>(
         Vec::new()
     } else {
         match eq_rho_lane {
+            _ if let Some(folded) = &folded => par::map_range(k_op, 1, |oi| {
+                let mut s = vec![E::ZERO; 64];
+                factored.q_ops[oi].for_nonzero(|w, c| mul_add_slice(c, &folded[64 * w..64 * w + 64], &mut s));
+                s
+            }),
             None => {
                 debug_assert_eq!(seg_words.len(), num_words);
                 let word_batches = num_words.div_ceil(64);
@@ -4528,6 +4587,7 @@ fn prove_word_inner_factored<E: ChallengeField>(
         }
     };
     let m_word: Vec<E> = match eq_rho_lane {
+        _ if let Some(folded) = &folded => par::map_range(num_words, 64, |w| dot(&eq_j, &folded[64 * w..64 * w + 64])),
         None => unreachable!("the word rounds without lanes read the words (returned above)"),
         Some(eq_l) => par::fold_range(
             eq_l.len(),
@@ -4572,6 +4632,20 @@ struct OuterRegion<E: ChallengeField> {
     a_words: Vec<u64>,
     b_words: Vec<u64>,
     c_words: Vec<u64>,
+    /// The three sides already on the device ([`lane_sides`]); the host's are then empty.
+    device: Option<RegionWords>,
+}
+
+/// The three sides of `sys`'s rows in every lane of `seg_words` ([`WordSystem::eval_lane_rows`]):
+/// on the device that holds the segment, when it takes the region, else on the host.
+fn lane_sides(sys: &WordSystem, seg_words: &[u64], lane_stride: usize, num_lanes: usize, row_vars: usize) -> ([Vec<u64>; 3], Option<RegionWords>) {
+    #[cfg(feature = "vulkan")]
+    if num_lanes << row_vars >= DENSE_ALONE
+        && let Some(words) = crate::gpu::maybe_lane_rows(seg_words, lane_stride, num_lanes, row_vars, || sys.device_rows())
+    {
+        return (Default::default(), Some(words));
+    }
+    (sys.eval_lane_rows(seg_words, lane_stride, num_lanes, row_vars), None)
 }
 
 /// The transparent outer zerocheck of one or more regions over `w_max` shared rounds:
@@ -4627,7 +4701,7 @@ pub fn prove_mixed_zerocheck_in<E: ChallengeField>(
     };
     let packed = words.into_iter().map(|[a_words, b_words, c_words]| {
         let w_m = BIT_VARS + a_words.len().trailing_zeros() as usize;
-        OuterRegion { w_m, weight: next(), rows: RowWeight::Eq(tau[BIT_VARS..w_m].to_vec()), a_words, b_words, c_words }
+        OuterRegion { w_m, weight: next(), rows: RowWeight::Eq(tau[BIT_VARS..w_m].to_vec()), a_words, b_words, c_words, device: None }
     }).collect();
     let dense = fields.into_iter().map(|tables| (next(), tables)).collect();
     prove_joint_outer(tau, packed, dense, label, tx)
@@ -4676,18 +4750,18 @@ fn prove_joint_outer<E: ChallengeField>(
     let mut phase = crate::slab::PhaseTimer::start();
     let mut acc = vec![E::ZERO; TERN];
     let mut packed = Vec::with_capacity(k_words);
-    for reg in regions {
+    for mut reg in regions {
         let words_m = 1usize << (reg.w_m - BIT_VARS);
-        assert!(reg.a_words.len() == words_m && reg.b_words.len() == words_m && reg.c_words.len() == words_m);
+        assert!(reg.device.is_some() || (reg.a_words.len() == words_m && reg.b_words.len() == words_m && reg.c_words.len() == words_m));
         let RowWeight::Eq(tau_rows) = &reg.rows;
         assert_eq!(tau_rows.len(), reg.w_m - BIT_VARS);
         let scale = reg.weight * suf[reg.w_m];
         // A region the device takes uploads its words once: its bit sums run there and its
         // session starts there from the same words after the six bit rounds.
         #[cfg(feature = "vulkan")]
-        let words = if crate::hidden::is_320::<E>() { crate::gpu::maybe_upload_zerocheck_words(&reg.a_words, &reg.b_words, &reg.c_words) } else { None };
+        let words = if reg.device.is_some() { reg.device.take() } else if crate::hidden::is_320::<E>() { crate::gpu::maybe_upload_zerocheck_words(&reg.a_words, &reg.b_words, &reg.c_words) } else { None };
         #[cfg(not(feature = "vulkan"))]
-        let words: Option<RegionWords> = None;
+        let words: Option<RegionWords> = reg.device.take();
         let reg_acc = match &words {
             #[cfg(feature = "vulkan")]
             Some(words) => {
@@ -4749,14 +4823,14 @@ fn prove_joint_outer<E: ChallengeField>(
             on_regions(
                 &mut becoming,
                 |(_, _, _, b)| match b {
-                    Becoming::Words(reg, _, _) => reg.a_words.len(),
+                    Becoming::Words(reg, _, _) => 1usize << (reg.w_m - BIT_VARS),
                     Becoming::Dense(dense) => dense.len(),
                     Becoming::Taken => 0,
                 },
                 |(_, _, _, b)| {
                     let Becoming::Words(reg, reg_acc, words) = core::mem::replace(b, Becoming::Taken) else { unreachable!("each region once") };
                     let start = crate::slab::Span::now();
-                    let rows = reg.a_words.len();
+                    let rows = 1usize << (reg.w_m - BIT_VARS);
                     let claim = eval_bit_claim(&reg_acc, &challenges);
                     let dense = DenseRegion::new(&tau[..BIT_VARS], &challenges, claim, reg.rows, reg.a_words, reg.b_words, reg.c_words, words);
                     if crate::slab::trace_enabled() {
@@ -5124,7 +5198,7 @@ impl<E: MulField> Coprocessor<E> for WordAndCo<'_, E> {
         let rows_weight = RowWeight::Eq(tau_i.clone());
 
         let tau: Vec<E> = tau_j.iter().chain(&tau_i).copied().collect();
-        let region = OuterRegion { w_m: BIT_VARS + rv, weight: E::ONE, rows: rows_weight, a_words, b_words, c_words };
+        let region = OuterRegion { w_m: BIT_VARS + rv, weight: E::ONE, rows: rows_weight, a_words, b_words, c_words, device: None };
         let (outer, r_outer, finals) = prove_outer_zerocheck(BIT_VARS + rv, &tau, vec![region], LABEL_PLAIN_OUTER, tx);
         phase.lap("word_and: outer zerocheck");
         let finals: [E; 3] = tx.send(LABEL_PLAIN_FINALS, &finals[0]).try_into().expect("three finals sent");
@@ -5406,7 +5480,7 @@ impl Coprocessor for SimdWordAndCo<'_> {
 
         let mut phase = crate::slab::PhaseTimer::start();
         // The product rows' `(A, B, C)` across all `2^lane_vars` lanes, in 64-lane batches.
-        let [a_words, b_words, c_words] = self.prod.eval_lane_rows(seg_words, lane_stride, num_lanes, rv);
+        let ([a_words, b_words, c_words], device) = lane_sides(&self.prod, seg_words, lane_stride, num_lanes, rv);
         phase.lap("simd word_and: row words");
 
         // Every row of the row space is weighed: a padding row's sides are zero, so it holds.
@@ -5414,7 +5488,7 @@ impl Coprocessor for SimdWordAndCo<'_> {
         let w = BIT_VARS + rv + lv;
         let rows_weight = RowWeight::Eq(tau[BIT_VARS..w].to_vec());
 
-        let region = OuterRegion { w_m: w, weight: BinExt::ONE, rows: rows_weight, a_words, b_words, c_words };
+        let region = OuterRegion { w_m: w, weight: BinExt::ONE, rows: rows_weight, a_words, b_words, c_words, device };
         let (outer, r_outer, finals) = prove_outer_zerocheck(w, &tau, vec![region], LABEL_SIMD_OUTER, tx);
         phase.lap("simd word_and: outer zerocheck");
         let finals: [BinExt; 3] = tx.send(LABEL_SIMD_FINALS, &finals[0]).try_into().expect("three finals sent");
@@ -5816,7 +5890,7 @@ impl Coprocessor for RaggedSimdWordAndCo<'_> {
             let lv = r.lane_vars;
             let lane_stride = 1usize << wv;
             let num_lanes = 1usize << lv;
-            let [a_words, b_words, c_words] = r.system.eval_lane_rows(seg_words, lane_stride, num_lanes, rv);
+            let ([a_words, b_words, c_words], device) = lane_sides(r.system, seg_words, lane_stride, num_lanes, rv);
             let w_m = BIT_VARS + rv + lv;
             packed_regions.push(OuterRegion {
                 w_m,
@@ -5827,6 +5901,7 @@ impl Coprocessor for RaggedSimdWordAndCo<'_> {
                 a_words,
                 b_words,
                 c_words,
+                device,
             });
         }
 
@@ -6855,6 +6930,7 @@ mod tests {
             a_words: a.to_vec(),
             b_words: b.to_vec(),
             c_words: c.to_vec(),
+            device: None,
         };
         let regions = vec![region(6, alpha_pow[0], &a0, &b0, &c0), region(8, alpha_pow[1], &a1, &b1, &c1)];
         let t0 = std::time::Instant::now();

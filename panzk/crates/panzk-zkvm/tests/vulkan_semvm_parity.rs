@@ -6,6 +6,9 @@
 
 #![cfg(feature = "vulkan")]
 
+// Large tables on transparent huge pages (dsig_field::huge_alloc): fewer page faults when proving.
+dsig_field::huge_pages_allocator!();
+
 use std::collections::BTreeSet;
 use std::time::Instant;
 
@@ -169,4 +172,40 @@ fn sem_vm_zolean_zk_uniform_and_binpcs_gpu_matches_cpu_bit_for_bit() {
         stats_zl.pointer_link_row_gpu_kernel_ms,
         gpu_cert.to_bytes().len(),
     );
+}
+
+/// A hiding proof of an sBPF shard, large enough that its step rows are evaluated and its lanes
+/// folded on the device, has the CPU prover's bytes under one seed; the receiver accepts it and
+/// refuses it with a bit changed at places spread over the whole proof.
+#[test]
+fn sbpf_shard_zk_proof_made_on_the_gpu_has_the_cpu_bytes() {
+    use panzk_zkvm::sbpf_zk_exec::{
+        SBPF_MM_INPUT_START, SbpfVersion, build_defi_amm_token2022_swap_workload, execute_sbpf_shard_semvm, pinned_sbpf_zk_exec_program,
+    };
+    use panzk_zkvm::sem_vm::SemVmZkProof;
+
+    let Some(service) = gpu("sbpf_shard_zk_proof") else { return };
+    let input = build_defi_amm_token2022_swap_workload(SbpfVersion::V3, 0, SBPF_MM_INPUT_START, 19, 1_000, 100, 50_000, 1);
+    let (_, _, exec) = execute_sbpf_shard_semvm(&input, [1, 2, 3, 4]).expect("execute shard");
+    let prog = pinned_sbpf_zk_exec_program().expect("sbpf program");
+    for profile in [BinZkProfile::Everyday80, BinZkProfile::Standard128] {
+        let policy = || SemHidingPolicy::new(profile, dsig_binfield::Destination::Offchain);
+        let options = || SemProveOptions::with_fixed_seed_for_testing(policy(), [0x5b; 32]);
+        let cpu = prog.prove(&exec, &options()).expect("CPU shard proof").to_bytes();
+        let on_gpu = options().on_vulkan(service.client());
+        let gpu = prog.prove(&exec, &on_gpu).expect("GPU shard proof").to_bytes();
+        let stats = on_gpu.vulkan_stats().expect("Vulkan options");
+        assert_eq!(stats.cpu_fallbacks, 0);
+        assert!(stats.lane_row_regions >= 1, "the step rows are evaluated on the device: {stats:?}");
+        assert!(stats.lane_folds >= 1, "lanes are folded on the device: {stats:?}");
+        assert!(gpu == cpu, "{profile:?}: the GPU's proof bytes differ");
+        let accepts = |bytes: &[u8]| SemVmZkProof::from_bytes(bytes).is_some_and(|p| prog.verify(&exec.statement, &p, &policy()).is_ok());
+        assert!(accepts(&gpu));
+        for k in 0..16 {
+            let mut bad = gpu.clone();
+            let at = (2 * k + 1) * gpu.len() / 32;
+            bad[at] ^= 1 << (k % 8);
+            assert!(!accepts(&bad), "{profile:?}: bit {} of byte {at} changed", k % 8);
+        }
+    }
 }

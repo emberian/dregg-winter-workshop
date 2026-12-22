@@ -2127,8 +2127,8 @@ impl GpuBinPcsAccelerator {
     /// Commit the table words `words` already in VRAM (a slab prover's resident table,
     /// [`crate::service::ServiceTable`]): they are copied on the device and transformed there, so
     /// the table crosses the bus once for the whole proof.
-    pub(crate) fn commit_resident(&self, params: &BinPcsParams, words: &Buffer) -> Result<(BinCommitment, GpuBinProverState), Error> {
-        self.commit_from(params, TableWords::Device(words))
+    pub(crate) fn commit_resident(&self, params: &BinPcsParams, words: &Buffer, order: TableOrder) -> Result<(BinCommitment, GpuBinProverState), Error> {
+        self.commit_from(params, TableWords::Device(words, order))
     }
 
     fn commit_from(&self, params: &BinPcsParams, table: TableWords<'_>) -> Result<(BinCommitment, GpuBinProverState), Error> {
@@ -2152,7 +2152,7 @@ impl GpuBinPcsAccelerator {
             .ok_or_else(|| Error::Shape(format!("word_vars={} overflows usize", params.word_vars)))?;
         let given = match table {
             TableWords::Host(w) => w.len(),
-            TableWords::Device(b) => (b.size() / 8) as usize,
+            TableWords::Device(b, _) => (b.size() / 8) as usize,
         };
         if given != expected_words {
             return Err(Error::Shape(format!("bit_words length {given} != 2^{} = {expected_words}", params.word_vars)));
@@ -2179,7 +2179,18 @@ impl GpuBinPcsAccelerator {
         let mut steps = vec![
             match table {
                 TableWords::Host(w) => Step::Upload(&coeffs_buf, words_as_bytes(w)),
-                TableWords::Device(b) => Step::Copy(b, 0, &coeffs_buf, 0, coeffs_bytes),
+                TableWords::Device(b, TableOrder::Code) => Step::Copy(b, 0, &coeffs_buf, 0, coeffs_bytes),
+                TableWords::Device(b, TableOrder::Rows) => {
+                    if fold0 > m {
+                        return Err(Error::Shape(format!("fold_schedule[0]={fold0} exceeds word_vars={m}")));
+                    }
+                    Step::Dispatch(
+                        Kernel::BinPcsCodeOrder,
+                        vec![b, &coeffs_buf],
+                        [to_u32(expected_words, "words")?, to_u32(fold0, "fold")?, to_u32(m - fold0, "row bits")?, 0],
+                        to_u32(expected_words.div_ceil(2048), "workgroups")?,
+                    )
+                }
             },
             Step::Upload(&tw_buf, words_as_bytes(&tw)),
             Step::Zero(&nodes_buf, BIN_DIGEST_STRIDE_BYTES as u64),
@@ -2285,7 +2296,17 @@ impl dsig_field::duplex::PowGrindAccelerator for GpuBinPcsAccelerator {
 #[derive(Clone, Copy)]
 enum TableWords<'a> {
     Host(&'a [u64]),
-    Device(&'a Buffer),
+    Device(&'a Buffer, TableOrder),
+}
+
+/// The order a table on the device holds the words of a commitment in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TableOrder {
+    /// The committed order.
+    Code,
+    /// A [`UniformPlan`]'s table order ([`UniformPlan::code_index`]): `2^f0` rows of consecutive
+    /// words, `f0` the first fold; `binpcs_code_order.comp` puts it in code order.
+    Rows,
 }
 
 impl BinPcsAccelerator for GpuBinPcsAccelerator {

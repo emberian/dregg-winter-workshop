@@ -686,7 +686,7 @@ fn dense_session_on_streams_and_points_has_the_cpu_messages() {
         let map = WordBitMap::new(&eq6);
         let mut m_cpu: Vec<BinExt> = words.iter().map(|&x| map.eval(x)).collect();
         let mut w_cpu = streams.to_vec(n);
-        let mut session = GpuDenseSumcheck::start_c02_streams_with_threshold(&dev, &streams, &words, &eq6, 1024).unwrap();
+        let mut session = GpuDenseSumcheck::start_c02_streams_with_threshold(&dev, &streams, dsig_vulkan::wiring::BlockWords::Host(&words), &eq6, 1024).unwrap();
         for round in 0..log_n {
             let [c0, _, c2] = session.round_pair_products().unwrap();
             assert_eq!([c0, c2], dsig_binfield::ext::pair_products_c02(&w_cpu, &m_cpu), "log_n={log_n} round={round}");

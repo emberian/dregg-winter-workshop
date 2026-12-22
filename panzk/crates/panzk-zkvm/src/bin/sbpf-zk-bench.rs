@@ -8,6 +8,9 @@
 //!   DSIG_THREADS=16 sbpf-zk-bench --mode all --profile both
 //!   DSIG_THREADS=8  sbpf-zk-bench --mode all --profile both --gpu
 
+// Large tables on transparent huge pages (dsig_field::huge_alloc): fewer page faults when proving.
+dsig_field::huge_pages_allocator!();
+
 use std::time::Instant;
 
 use dsig_binfield::BinZkProfile;
@@ -65,6 +68,9 @@ fn main() {
     let mut use_gpu = false;
     let mut max_wave: usize = 64;
     let mut wave_ticks: u64 = 16;
+    // One single-call workload of this many ticks instead of the three below, `repeat` times each.
+    let mut only_ticks: Option<u64> = None;
+    let mut repeat: usize = 1;
 
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -74,9 +80,11 @@ fn main() {
             "--gpu" => use_gpu = true,
             "--max-wave" => max_wave = args.next().expect("--max-wave").parse().unwrap(),
             "--wave-ticks" => wave_ticks = args.next().expect("--wave-ticks").parse().unwrap(),
+            "--ticks" => only_ticks = Some(args.next().expect("--ticks").parse().unwrap()),
+            "--repeat" => repeat = args.next().expect("--repeat").parse().unwrap(),
             "-h" | "--help" => {
                 println!(
-                    "usage: sbpf-zk-bench [--mode single|waves|lifted|all] [--profile everyday80|standard128|both] [--gpu] [--max-wave 64] [--wave-ticks 16]"
+                    "usage: sbpf-zk-bench [--mode single|waves|lifted|all] [--profile everyday80|standard128|both] [--gpu] [--max-wave 64] [--wave-ticks 16] [--ticks N] [--repeat N]"
                 );
                 return;
             }
@@ -152,7 +160,10 @@ fn main() {
             ("CLMM+Token2022 (~2.1k cyc)", 19u64),
             ("CLMM+Token2022 (~7.6k cyc)", 69u64),
             ("CLMM+Token2022 (~14.8k cyc)", 135u64),
-        ] {
+        ]
+        .into_iter()
+        .filter(|w| only_ticks.is_none_or(|t| t == w.1))
+        {
             let inp = build_defi_amm_token2022_swap_workload(
                 SbpfVersion::V3,
                 0,
@@ -164,7 +175,7 @@ fn main() {
                 1,
             );
             let tr = trace_sbpf_shard(&inp).expect("trace single workload");
-            for &prof in &profiles {
+            for &prof in profiles.iter().flat_map(|p| std::iter::repeat_n(p, repeat)) {
                 let t0 = Instant::now();
                 #[cfg(feature = "vulkan")]
                 let (proof, gpu_note) = if let Some(svc) = &gpu_service {

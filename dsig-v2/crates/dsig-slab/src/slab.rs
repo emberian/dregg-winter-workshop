@@ -557,7 +557,7 @@ impl<E: ChallengeField> SlabProver<E> {
         };
         #[cfg(feature = "vulkan")]
         let (commitment, state) = match &resident {
-            Some(guard) => crate::gpu::commit_resident(guard, &pcs_params),
+            Some(guard) => crate::gpu::commit_resident(guard, &pcs_params, crate::gpu::TableOrder::Code),
             None => pcs::commit(&pcs_params, dense.as_deref().unwrap_or(&words)),
         };
         #[cfg(not(feature = "vulkan"))]

@@ -70,12 +70,13 @@ use crate::sumcheck::{DeviceRounds, GpuDenseSumcheck, RoundChallenges, SumcheckS
 use crate::wiring::{BlockPlan, CopyLists, EntryCounts, PlacedBlock, WiringBlocks};
 use crate::skip::{GpuSkip, SKIP_POINTS, SkipTables};
 use crate::sidecar::{BaseFoldGpuStats, GkrGpuStats, GpuBaseFold, GpuCodeword, GpuGkr};
-use crate::zerocheck::{GpuZerocheck, ZerocheckWords};
+use crate::zerocheck::{GpuZerocheck, LaneRows, ZerocheckWords};
 use crate::{Device, DeviceInfo, Error, SharedKey, TransferStats, VulkanError};
 
 mod table;
 use crate::Buffer;
 use table::{LentExpand, LentWords, ScopeMark};
+pub use crate::binpcs::TableOrder;
 pub use table::{ServiceBlockPlan, ServiceTable, ServiceWords, arx_run, fold_slots};
 
 type Job = Box<dyn FnOnce(&mut Server) + Send>;
@@ -1099,17 +1100,18 @@ impl ServiceDenseSumcheck {
     pub fn start_c02_streams_with_threshold(
         client: &GpuClient,
         streams: &WeightStreams,
-        words: &[u64],
+        words: ServiceWords<'_>,
         eq6: &[BinExt; 64],
         tail_threshold: usize,
     ) -> Result<Self, Error> {
-        let (st, words, eq6) = (Lent::new(core::slice::from_ref(streams)), Lent::new(words), *eq6);
+        let (st, words, eq6) = (Lent::new(core::slice::from_ref(streams)), words.lend(), *eq6);
         let id = client.call(false, move |s| -> Result<u64, Error> {
+            let table = words.table(s);
             // SAFETY: the lender blocks in `call` until this job has finished.
             let session = GpuDenseSumcheck::start_c02_streams_with_threshold(
                 s.dev.clone(),
                 unsafe { &st.get()[0] },
-                unsafe { words.get() },
+                unsafe { words.get(table.as_deref()) },
                 &eq6,
                 tail_threshold,
             )?;
@@ -1284,6 +1286,27 @@ impl ServiceZerocheckWords {
             Ok(id)
         })?;
         Ok(Self { client: client.clone(), id, rows: a.len() })
+    }
+
+    /// [`ZerocheckWords::from_lanes`] on the service's device, and its kernel milliseconds.
+    pub fn from_lanes(client: &GpuClient, words: ServiceWords<'_>, program: LaneRows, lane_stride: usize, lanes: usize, row_vars: usize) -> Result<(Self, f64), Error> {
+        let lent = words.lend();
+        let (id, ms) = client.call(false, move |s| -> Result<(u64, f64), Error> {
+            let table = lent.table(s);
+            // SAFETY: the lender blocks in `call` until this job has finished.
+            let words = unsafe { ZerocheckWords::from_lanes(s.dev.clone(), lent.get(table.as_deref()), &program, lane_stride, lanes, row_vars) }?;
+            let ms = s.dev.last_kernel_ms().unwrap_or(0.0);
+            let id = s.id();
+            s.zero_words.insert(id, words);
+            Ok((id, ms))
+        })?;
+        Ok((Self { client: client.clone(), id, rows: lanes << row_vars }, ms))
+    }
+
+    /// [`ZerocheckWords::download`] from the service's device.
+    pub fn download(&self) -> Result<Vec<u64>, Error> {
+        let id = self.id;
+        self.client.call(false, move |s| s.zero_words.get(&id).expect("zerocheck words live").download())
     }
 
     /// [`ZerocheckWords::bit_sums`] on the service's device, and its kernel milliseconds.

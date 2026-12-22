@@ -22,6 +22,8 @@
 //!   and every linear bank query is folded into a single [`WordClaim`] discharged in ONE coset
 //!   `BinPcs` opening under [`UniformPlan::open_bound`] / [`UniformPlan::verify_bound`].
 
+use std::sync::Arc;
+
 use dsig_binfield::pcs::uniform::{UniformError, UniformPlan};
 use dsig_binfield::pcs_plan::Destination;
 #[cfg(feature = "bilinear-probe")]
@@ -398,10 +400,12 @@ fn ext<E: ChallengeField>(rng: &mut XofRng) -> E {
 
 #[inline(never)]
 fn wipe_words_ct(buf: &mut [u64]) {
-    for w in buf {
-        // SAFETY: `w` is a valid mutable reference.
-        unsafe { core::ptr::write_volatile(w, 0) };
-    }
+    par::for_each_chunk_mut(buf, 1 << 16, |_, part| {
+        for w in part {
+            // SAFETY: `w` is a valid mutable reference.
+            unsafe { core::ptr::write_volatile(w, 0) };
+        }
+    });
     core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
 }
 
@@ -617,12 +621,40 @@ impl Drop for UniformProverState {
     }
 }
 
+/// A witness table a prover and its caller share without copying it, zeroed when the last of them
+/// drops it.
+pub struct SecretWords(Vec<u64>);
+
+impl SecretWords {
+    pub fn new(words: Vec<u64>) -> Arc<Self> {
+        Arc::new(Self(words))
+    }
+
+    fn copied(words: &[u64]) -> Arc<Self> {
+        Self::new(par::fill_vec(words.len(), 0u64, 1 << 16, |off, part| part.copy_from_slice(&words[off..off + part.len()])))
+    }
+}
+
+impl core::ops::Deref for SecretWords {
+    type Target = [u64];
+
+    fn deref(&self) -> &[u64] {
+        &self.0
+    }
+}
+
+impl Drop for SecretWords {
+    fn drop(&mut self) {
+        wipe_words_ct(&mut self.0);
+    }
+}
+
 /// The hiding slab prover over the challenge field `E`: the masks, the claims, the claim batch and
 /// the opening are `E`'s.
 pub struct ZkSlabProver<E: ChallengeField = BinExt> {
     profile: BinZkProfile,
     layout: Layout,
-    data_words: Vec<u64>,
+    data_words: Arc<SecretWords>,
     uniform: Box<UniformProverState>,
     bank: MaskBank<E>,
     masks: Vec<Vec<(Char2Mask<E>, MaskLayout)>>,
@@ -630,13 +662,15 @@ pub struct ZkSlabProver<E: ChallengeField = BinExt> {
     next: usize,
     claims: Vec<(Vec<E>, Hid<E>)>,
     sparse: Vec<SparseQuery<E>>,
+    /// The committed and the logical table's device copies inside a GPU scope, freed with the prover.
+    #[cfg(feature = "vulkan")]
+    _resident: [Option<crate::gpu::ResidentGuard>; 2],
     #[cfg(feature = "vulkan")]
     _gpu_reservation: Option<crate::gpu::ProofReservation>,
 }
 
 impl<E: ChallengeField> Drop for ZkSlabProver<E> {
     fn drop(&mut self) {
-        wipe_words_ct(&mut self.data_words);
         wipe_exts_ct(&mut self.bank.values);
         for cop in &mut self.masks {
             for (mask, _) in cop {
@@ -667,7 +701,22 @@ impl ZkSlabProver {
         rng: &mut XofRng,
         t: &mut BinTranscript,
     ) -> Result<Self, ZkSlabError<core::convert::Infallible>> {
-        Self::commit_with_backend(layout, data, shapes, statement, profile, choice, rng, t, UniformBackend::Coset)
+        Self::commit_with_backend(layout, SecretWords::copied(data), shapes, statement, profile, choice, rng, t, UniformBackend::Coset)
+    }
+
+    /// [`Self::commit_uniform`] of a table the caller shares: it is not copied.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_uniform_shared(
+        layout: Layout,
+        data: &Arc<SecretWords>,
+        shapes: &[Vec<Vec<usize>>],
+        statement: &[u8],
+        profile: BinZkProfile,
+        choice: &PlanChoice,
+        rng: &mut XofRng,
+        t: &mut BinTranscript,
+    ) -> Result<Self, ZkSlabError<core::convert::Infallible>> {
+        Self::commit_with_backend(layout, data.clone(), shapes, statement, profile, choice, rng, t, UniformBackend::Coset)
     }
 
     /// Experimental Quarter row commitment. Requires the pinned schedule and
@@ -683,7 +732,7 @@ impl ZkSlabProver {
         rng: &mut XofRng,
         t: &mut BinTranscript,
     ) -> Result<Self, ZkSlabError<core::convert::Infallible>> {
-        Self::commit_with_backend(layout, data, shapes, statement, profile, choice, rng, t, UniformBackend::RowLab)
+        Self::commit_with_backend(layout, SecretWords::copied(data), shapes, statement, profile, choice, rng, t, UniformBackend::RowLab)
     }
 }
 
@@ -707,12 +756,12 @@ impl<E: MulField> ZkSlabProver<E> {
         rng: &mut XofRng,
         t: &mut BinTranscript,
     ) -> Result<Self, ZkSlabError<core::convert::Infallible>> {
-        Self::commit_with_backend(layout, data, shapes, statement, profile, choice, rng, t, UniformBackend::Coset)
+        Self::commit_with_backend(layout, SecretWords::copied(data), shapes, statement, profile, choice, rng, t, UniformBackend::Coset)
     }
 
     fn commit_with_backend(
         layout: Layout,
-        data: &[u64],
+        data: Arc<SecretWords>,
         shapes: &[Vec<Vec<usize>>],
         statement: &[u8],
         profile: BinZkProfile,
@@ -727,6 +776,7 @@ impl<E: MulField> ZkSlabProver<E> {
         // Rekey the prover's generator on the caller's stream AND on what is proved (including the
         // full ordered `shapes` partition) so a seed reused with another witness or coprocessor
         // shape partition gives unrelated one-time pads and uniform words.
+        let mut laps = crate::slab::PhaseTimer::start();
         let shape_words = encode_shapes_words(shapes);
         let shape_bytes: Vec<u8> = shape_words.iter().flat_map(|w| w.to_le_bytes()).collect();
         let rng_label: &[u8] = match backend {
@@ -737,13 +787,15 @@ impl<E: MulField> ZkSlabProver<E> {
         rng.rebind(
             rng_label,
             &[statement, &layout.descriptor(), &[profile.id(), 2u8], &shape_bytes],
-            &[data],
+            &[&data],
         );
+        laps.lap("zk commit: rebind generator");
         let bit_vars = layout.bit_vars();
         let cop_slots = cop_mask_slots(shapes);
         let (plan, reserved) = backend.prepare(&layout, cop_slots, E::WORDS, profile, choice, t)?;
         let batch_slots = 2 * plan.params.bit_vars;
 
+        laps.lap("zk commit: plan");
         let mut bank = MaskBank::<E>::new();
         let masks: Vec<Vec<(Char2Mask<E>, MaskLayout)>> = shapes
             .iter()
@@ -761,23 +813,40 @@ impl<E: MulField> ZkSlabProver<E> {
         let bl = bank.push_mask(&bm);
         debug_assert_eq!(bank.values.len(), cop_slots + batch_slots);
 
+        laps.lap("zk commit: mask bank");
         let start = crate::slab::Span::now();
-        let mut committed_table = vec![0u64; reserved.committed_words()];
+        let mut committed_table = par::fill_vec(reserved.committed_words(), 0u64, 1 << 16, |_, _| {});
         reserved
-            .fill_committed_table(data, &bank.values, &mut committed_table)
+            .fill_committed_table(&data, &bank.values, &mut committed_table)
             .map_err(ZkSlabError::Padding)?;
+        laps.lap("zk commit: committed table");
         for (r_start, r_len) in plan.reserved_blocks() {
-            for w in &mut committed_table[r_start..r_start + r_len] {
-                *w = rng.next_u64();
-            }
+            rng.fill_words(&mut committed_table[r_start..r_start + r_len]);
         }
+        laps.lap("zk commit: uniform words");
         #[cfg(feature = "row-lab")]
         if let UniformBackend::RowLab = backend {
             pcs::row_lab::shorten(&mut committed_table);
         }
         #[cfg(feature = "vulkan")]
         let gpu_reservation = crate::gpu::reserve_proof("zk slab proof");
+        laps.lap("zk commit: device reservation");
+        // Inside a GPU scope the table goes to the device once, as it is: put in code order and
+        // committed there, and read there by the claim batch.
+        #[cfg(feature = "vulkan")]
+        let resident = match backend {
+            UniformBackend::Coset => crate::gpu::maybe_resident_table(&committed_table, &[]),
+            #[cfg(feature = "row-lab")]
+            UniformBackend::RowLab => None,
+        };
+        #[cfg(feature = "vulkan")]
+        let pcs_state = match &resident {
+            Some(guard) => CommittedPcs::Coset(crate::gpu::commit_resident(guard, &plan.params, crate::gpu::TableOrder::Rows).1),
+            None => backend.commit(&plan, &committed_table),
+        };
+        #[cfg(not(feature = "vulkan"))]
         let pcs_state = backend.commit(&plan, &committed_table);
+        laps.lap("zk commit: code order, encode, Merkle");
         if crate::slab::trace_enabled() {
             crate::slab::trace(
                 "zk uniform commit",
@@ -792,10 +861,14 @@ impl<E: MulField> ZkSlabProver<E> {
             );
         }
         let bound = bind_uniform_statement(t, &plan, shapes, bank.values.len(), statement, &layout, profile, pcs_state.commitment());
+        // The coprocessors read their segments of the logical table on the device too.
+        #[cfg(feature = "vulkan")]
+        let resident = [resident, crate::gpu::maybe_resident_table(&data, &[])];
+        laps.lap("zk commit: logical table");
         Ok(Self {
             profile,
             layout,
-            data_words: data.to_vec(),
+            data_words: data,
             uniform: Box::new(UniformProverState {
                 plan,
                 reserved,
@@ -809,6 +882,8 @@ impl<E: MulField> ZkSlabProver<E> {
             next: 0,
             claims: Vec::new(),
             sparse: Vec::new(),
+            #[cfg(feature = "vulkan")]
+            _resident: resident,
             #[cfg(feature = "vulkan")]
             _gpu_reservation: gpu_reservation,
         })

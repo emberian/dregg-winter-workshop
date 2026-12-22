@@ -16,6 +16,7 @@ use core::ops::Deref;
 
 use dsig_binfield::{BIN_EXT_BYTES, BinExt};
 
+use crate::wiring::BlockWords;
 use crate::{Buffer, Device, Error, Kernel, Step, binexts_as_bytes, copy_bytes_to_binexts, to_u32, words_as_bytes};
 
 const MODE_SUMS: u32 = 0;
@@ -40,6 +41,99 @@ pub struct ZerocheckWords<D: Deref<Target = Device>> {
     words: Buffer,
     rows: usize,
     has_c: bool,
+}
+
+/// The rows of a flat word system as `word_lane_rows.comp` evaluates them in every lane of a
+/// segment: side `s` of row `i` is `consts[i][s]` XOR its terms `offsets[3 i + s] ..
+/// offsets[3 i + s + 1]`, each `(word, form, mask low, mask high)`: a word of the lane under the
+/// operation `form` names (the shader's header).
+#[derive(Clone, Debug)]
+pub struct LaneRows {
+    /// Words of a lane the terms may read.
+    pub word_count: usize,
+    pub offsets: Vec<u32>,
+    pub terms: Vec<[u32; 4]>,
+    pub consts: Vec<[u64; 3]>,
+}
+
+impl<D: Deref<Target = Device>> ZerocheckWords<D> {
+    /// The sides' words of `program`'s rows in the `lanes` lanes of `lane_stride` words of `words`,
+    /// evaluated on the device: lane `l`'s row `i` at row `(l << row_vars) + i`, the rows past the
+    /// program's zero.
+    pub fn from_lanes(dev: D, words: BlockWords<'_>, program: &LaneRows, lane_stride: usize, lanes: usize, row_vars: usize) -> Result<Self, Error> {
+        crate::sumcheck::check_sg32(&dev)?;
+        let m = program.consts.len();
+        let rows = lanes << row_vars;
+        let ends_ok = program.offsets.len() == 3 * m + 1
+            && program.offsets.windows(2).all(|w| w[0] <= w[1])
+            && program.offsets.last().is_some_and(|&n| n as usize == program.terms.len());
+        if m == 0
+            || m > 1 << row_vars
+            || !lanes.is_power_of_two()
+            || !lane_stride.is_power_of_two()
+            || rows < 2
+            || program.word_count > lane_stride
+            || words.len() < lanes * lane_stride
+            || !ends_ok
+            || program.terms.iter().any(|t| t[0] as usize >= program.word_count)
+        {
+            return Err(Error::Shape(format!("lane rows: {m} rows of 2^{row_vars} over {lanes} lanes of {lane_stride} words, {} given", words.len())));
+        }
+        let terms_at = program.offsets.len();
+        let consts_at = terms_at + 4 * program.terms.len();
+        let mut code = Vec::with_capacity(consts_at + 6 * m);
+        code.extend_from_slice(&program.offsets);
+        code.extend(program.terms.iter().flatten());
+        code.extend(program.consts.iter().flatten().flat_map(|&c| [c as u32, (c >> 32) as u32]));
+        let own = match words {
+            BlockWords::Host(w) => Some(dev.buffer((w.len() * 8) as u64)?),
+            BlockWords::Device(..) => None,
+        };
+        let (src, at): (&Buffer, usize) = match (&own, words) {
+            (Some(b), _) => (b, 0),
+            (None, BlockWords::Device(b, at, _)) => (b, at),
+            (None, BlockWords::Host(_)) => unreachable!("host words have their buffer"),
+        };
+        to_u32(at + lanes * lane_stride, "segment end")?;
+        let code_buf = dev.buffer((code.len() * 4) as u64)?;
+        let sides = dev.buffer(3 * rows as u64 * 8)?;
+        // A workgroup takes 256 lanes and `per` rows.
+        let lane_groups = lanes.div_ceil(256);
+        let per = (m * lane_groups).div_ceil(1 << 14);
+        let groups = lane_groups * m.div_ceil(per);
+        let mut steps = vec![Step::Upload(&code_buf, crate::u32s_as_bytes(&code)), Step::Zero(&sides, 3 * rows as u64 * 8)];
+        if let (Some(b), BlockWords::Host(w)) = (&own, words) {
+            steps.push(Step::Upload(b, words_as_bytes(w)));
+        }
+        steps.extend([
+            Step::TimerStart,
+            Step::Dispatch8(
+                Kernel::WordLaneRows,
+                vec![src, &code_buf, &sides],
+                [
+                    to_u32(at, "segment start")?,
+                    to_u32(lanes, "lanes")?,
+                    lane_stride.trailing_zeros(),
+                    to_u32(row_vars, "row variables")?,
+                    to_u32(m, "rows")?,
+                    to_u32(terms_at, "terms")?,
+                    to_u32(consts_at, "constants")?,
+                    to_u32(per, "rows a workgroup")?,
+                ],
+                to_u32(groups, "workgroups")?,
+            ),
+            Step::TimerStop,
+        ]);
+        dev.run_with(&steps, |_| ())?;
+        drop(steps);
+        Ok(Self { dev, words: sides, rows, has_c: true })
+    }
+
+    /// The sides' words, `A` then `B` then `C`.
+    pub fn download(&self) -> Result<Vec<u64>, Error> {
+        let bytes = (if self.has_c { 3 } else { 2 }) * self.rows as u64 * 8;
+        self.dev.run_with(&[Step::Download(&self.words, 0, bytes)], |s| crate::copy_bytes_to_words(s[0]))
+    }
 }
 
 /// Points of `{0, 1, inf}^6` the bit sums are taken at.

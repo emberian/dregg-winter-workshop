@@ -27,7 +27,7 @@ pub use dsig_vulkan::binpcs::{BinPcsGpuStats, GpuBinPcsAccelerator};
 pub use dsig_vulkan::pointer_link::{MAX_POINTER_LINK_CHUNKS, POINTER_LINK_ROW_CPU_TAIL, PointerLinkRowStats};
 pub use dsig_vulkan::service::{
     GpuClient, GpuService, Pending, ServiceBlockPlan as BlockPlan, ServiceDenseSumcheck, ServicePointerLinkRowSumcheck, ServiceSkip, ServiceTable,
-    ServiceWiringBlocks, ServiceWords, ServiceZerocheck, ServiceZerocheckWords,
+    ServiceWiringBlocks, ServiceWords, ServiceZerocheck, ServiceZerocheckWords, TableOrder,
 };
 pub use dsig_vulkan::skip::SkipTables;
 pub use dsig_vulkan::{Device, TransferStats, VulkanError};
@@ -68,6 +68,9 @@ pub struct GpuScopeStats {
     /// Outer-zerocheck regions whose dense rounds ran on the GPU, and their kernel time.
     pub zerocheck_regions: usize,
     pub zerocheck_gpu_kernel_ms: f64,
+    /// Regions whose rows the device evaluated from the resident table, and segments whose lanes it folded.
+    pub lane_row_regions: usize,
+    pub lane_folds: usize,
     /// Skip-zerocheck regions (ArxCo) whose products on the coset ran on the GPU, and their kernel time.
     pub skip_regions: usize,
     pub skip_gpu_kernel_ms: f64,
@@ -326,13 +329,19 @@ pub(crate) fn table_range(words: &[u64]) -> TableRange<'_> {
     TableRange { table, words }
 }
 
+/// [`table_range`] when a resident table of this thread holds `words`.
+fn resident_range(words: &[u64]) -> Option<TableRange<'_>> {
+    Some(table_range(words)).filter(|r| r.table.is_some())
+}
+
 /// Commit a resident table on the device of its scope ([`ServiceTable::commit`]).
 pub(crate) fn commit_resident(
     guard: &ResidentGuard,
     params: &dsig_binfield::pcs::BinPcsParams,
+    order: TableOrder,
 ) -> (dsig_binfield::pcs::BinCommitment, dsig_binfield::pcs::BinProverState) {
     let table = guarded_table(guard);
-    let (commitment, state) = table.commit(params).unwrap_or_else(|e| panic!("Vulkan resident table commit failed inside try_with_gpu scope: {e}"));
+    let (commitment, state) = table.commit(params, order).unwrap_or_else(|e| panic!("Vulkan resident table commit failed inside try_with_gpu scope: {e}"));
     (commitment.clone(), dsig_binfield::pcs::BinProverState::from_accelerated(params.clone(), commitment, state))
 }
 
@@ -523,6 +532,44 @@ pub(crate) fn maybe_upload_zerocheck_words(a: &[u64], b: &[u64], c: &[u64]) -> O
     Some(ServiceZerocheckWords::upload(&client, a, b, c).unwrap_or_else(|e| panic!("Vulkan zerocheck words failed inside try_with_gpu scope: {e}")))
 }
 
+/// The three sides of a word system's rows in every lane of `seg` (`rows` gives the program,
+/// `None` for one the device does not run), evaluated on the device that holds `seg` in a resident
+/// table of this thread, for a zerocheck region. `None` where no resident table holds it.
+pub(crate) fn maybe_lane_rows(
+    seg: &[u64],
+    lane_stride: usize,
+    lanes: usize,
+    row_vars: usize,
+    rows: impl FnOnce() -> Option<dsig_vulkan::zerocheck::LaneRows>,
+) -> Option<ServiceZerocheckWords> {
+    let client = scoped_client()?;
+    let range = resident_range(seg)?;
+    let (words, ms) = ServiceZerocheckWords::from_lanes(&client, range.words(), rows()?, lane_stride, lanes, row_vars)
+        .unwrap_or_else(|e| panic!("Vulkan lane rows failed inside try_with_gpu scope: {e}"));
+    record_zerocheck_kernel_ms(ms);
+    record(|s| s.lane_row_regions += 1);
+    Some(words)
+}
+
+/// Bits of a segment from which its lanes are folded on the device that holds it
+/// ([`maybe_lane_fold`]): a job is a round trip of a few tenths of a millisecond, the host folds
+/// a megabyte in about that.
+const LANE_FOLD_MIN_BITS: usize = 1 << 23;
+
+/// A segment's lanes (`slot_words` words each) folded at the weights `eq`, one a lane, on the
+/// device that holds the segment in a resident table of this thread: entry `64 w + b` is the sum
+/// of the weights of the lanes whose bit `b` of word `w` is set. `None` elsewhere.
+pub(crate) fn maybe_lane_fold<E: dsig_binfield::ChallengeField>(seg: &[u64], slot_words: usize, eq: impl FnOnce() -> Vec<E>) -> Option<Vec<E>> {
+    if seg.len() * 64 < LANE_FOLD_MIN_BITS || !crate::hidden::is_320::<E>() || resident_range(seg).is_none() {
+        return None;
+    }
+    let eq = eq();
+    assert_eq!(eq.len() * slot_words, seg.len(), "one weight a lane");
+    let folded = maybe_fold_slots(seg, slot_words, crate::hidden::as_320(&eq)?)?;
+    record(|s| s.lane_folds += 1);
+    Some(crate::hidden::from_320(folded))
+}
+
 /// A packed region's 729 bit sums on the device that holds its words
 /// ([`dsig_vulkan::zerocheck::ZerocheckWords::bit_sums`]).
 pub(crate) fn zerocheck_bit_sums(words: &ServiceZerocheckWords, lo: &[BinExt], hi: &[BinExt]) -> Vec<BinExt> {
@@ -540,7 +587,7 @@ pub(crate) fn maybe_start_zerocheck_words(
     c: &[u64],
     eq6: &[BinExt; 64],
 ) -> Option<ServiceZerocheck> {
-    if a.len() < ZEROCHECK_GPU_MIN_ROWS {
+    if words.is_none() && a.len() < ZEROCHECK_GPU_MIN_ROWS {
         return None;
     }
     let client = scoped_client()?;
@@ -652,7 +699,8 @@ pub(crate) fn maybe_start_dense_gpu_streams(
         return None;
     }
     let streams = streams();
-    let session = match ServiceDenseSumcheck::start_c02_streams_with_threshold(&client, &streams, words, eq6, tail_threshold) {
+    let range = table_range(words);
+    let session = match ServiceDenseSumcheck::start_c02_streams_with_threshold(&client, &streams, range.words(), eq6, tail_threshold) {
         Ok(session) => session,
         Err(_) if auto => {
             record_cpu_fallback();
@@ -779,4 +827,72 @@ pub(crate) fn reserve_proof(phase: &'static str) -> Option<ProofReservation> {
         .unwrap_or_else(|e| panic!("Vulkan reservation failed inside try_with_gpu scope: {e}"));
     PROOF_RESERVED.with(|r| r.set(true));
     Some(ProofReservation { _inner: inner })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::word_ops::{MaskCode, ShiftOp, WordLin, WordSystem};
+    use dsig_field::rng::SplitMix64;
+
+    /// The device's lane rows are the host's, on random programs over every kind of operation and
+    /// its edge amounts, from a table's range and at lane counts on both sides of a workgroup.
+    #[test]
+    fn lane_rows_on_the_device_are_the_hosts() {
+        let service = match GpuService::start() {
+            Ok(s) => s,
+            Err(e) => {
+                assert!(std::env::var_os("DSIG_VULKAN_REQUIRE_GPU").is_none(), "GPU required but unavailable: {e}");
+                return;
+            }
+        };
+        let mut rng = SplitMix64::new(0x1a9e_0001);
+        for (m, word_count, lane_vars, row_vars) in [(1usize, 3usize, 1usize, 4usize), (37, 50, 6, 6), (200, 129, 9, 8), (1000, 700, 8, 10)] {
+            let mut sys = WordSystem::new(word_count);
+            for _ in 0..m {
+                let mut side = || -> (Vec<(u32, ShiftOp)>, u64) {
+                    let n = rng.next_u64() % 6;
+                    let terms = (0..n)
+                        .map(|_| {
+                            let x = rng.next_u64();
+                            let s = [0u8, 1, 31, 32, 33, 63, 64, (x >> 40) as u8][(x >> 32) as usize % 8];
+                            let op = match (x >> 16) % 9 {
+                                0 => ShiftOp::Id,
+                                1 => ShiftOp::Sll(s),
+                                2 => ShiftOp::Srl(s),
+                                3 => ShiftOp::Sar(s),
+                                4 => ShiftOp::Rotr32(s),
+                                5 => ShiftOp::Rotr64(s),
+                                6 => ShiftOp::Sll32(s),
+                                7 => ShiftOp::Srl32(s),
+                                _ if x >> 63 == 0 => ShiftOp::LaneRot32 { src_hi: x >> 62 & 1 == 1, dst_hi: x >> 61 & 1 == 1, rotr: s, sll1: x >> 60 & 1 == 1 },
+                                _ => ShiftOp::Rsm {
+                                    rot: s & 63,
+                                    ash: (x >> 48) as u8 & 63,
+                                    mask: MaskCode { k: (x >> 54) as u8 % 7, start: (x >> 56) as u8 & 63, lenm1: (x >> 57) as u8 & 63 },
+                                },
+                            };
+                            ((x % word_count as u64) as u32, op)
+                        })
+                        .collect();
+                    (terms, if rng.next_u64() & 1 == 1 { rng.next_u64() } else { 0 })
+                };
+                let [(a, ca), (b, cb), (c, cc)] = [side(), side(), side()];
+                let lin = |terms: Vec<(u32, ShiftOp)>, constant: u64| WordLin { terms: terms.into_iter().map(|(w, op)| (w as usize, op)).collect(), constant };
+                sys.push_lin(&lin(a, ca), &lin(b, cb), &lin(c, cc));
+            }
+            let stride = word_count.next_power_of_two();
+            let lanes = 1usize << lane_vars;
+            // The segment inside a larger table.
+            let table: Vec<u64> = (0..64 + lanes * stride + 7).map(|_| rng.next_u64()).collect();
+            let seg = &table[64..64 + lanes * stride];
+            let device = ServiceTable::upload(&service.client(), &table, &[]).unwrap();
+            let rows = sys.device_rows().expect("flat rows");
+            let host = sys.eval_lane_rows(seg, stride, lanes, row_vars).concat();
+            for words in [device.slice(64, seg.len()), ServiceWords::Host(seg)] {
+                let (sides, _) = ServiceZerocheckWords::from_lanes(&service.client(), words, rows.clone(), stride, lanes, row_vars).unwrap();
+                assert!(sides.download().unwrap() == host, "{m} rows, {word_count} words, {lanes} lanes");
+            }
+        }
+    }
 }

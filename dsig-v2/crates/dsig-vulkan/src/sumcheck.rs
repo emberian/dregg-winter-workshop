@@ -27,6 +27,7 @@ use dsig_binfield::zk_sumcheck::RoundOracle;
 use dsig_binfield::{BIN_EXT_BYTES, BinExt, GF2_64};
 use dsig_field::Field;
 
+use crate::wiring::BlockWords;
 use crate::{
     Buffer, Device, Error, Kernel, Step, binexts_as_bytes, copy_bytes_to_binexts, copy_bytes_to_u32s,
     to_u32, u32s_as_bytes, words_as_bytes,
@@ -296,7 +297,7 @@ enum WSource<'a> {
 #[derive(Clone, Copy)]
 enum MSource<'a> {
     Table(&'a [BinExt]),
-    Words(&'a [u64], &'a [BinExt; 64]),
+    Words(BlockWords<'a>, &'a [BinExt; 64]),
 }
 
 impl MSource<'_> {
@@ -307,12 +308,18 @@ impl MSource<'_> {
         }
     }
 
-    fn to_vec(&self) -> Vec<BinExt> {
+    fn to_vec(&self, dev: &Device) -> Result<Vec<BinExt>, Error> {
         match self {
-            Self::Table(m) => m.to_vec(),
+            Self::Table(m) => Ok(m.to_vec()),
             Self::Words(words, eq6) => {
                 let map = dsig_binfield::poly::WordBitMap::new(eq6);
-                words.iter().map(|&x| map.eval(x)).collect()
+                let expand = |words: &[u64]| words.iter().map(|&x| map.eval(x)).collect();
+                match *words {
+                    BlockWords::Host(w) => Ok(expand(w)),
+                    BlockWords::Device(b, at, len) => {
+                        dev.run_with(&[Step::Download(b, (at * 8) as u64, (len * 8) as u64)], |s| expand(&crate::copy_bytes_to_words(s[0])))
+                    }
+                }
             }
         }
     }
@@ -384,7 +391,7 @@ impl<D: Deref<Target = Device>> GpuDenseSumcheck<D> {
         eq6: &[BinExt; 64],
         tail_threshold: usize,
     ) -> Result<Self, Error> {
-        Self::start_inner(dev, WSource::Table(w), MSource::Words(words, eq6), tail_threshold, true)
+        Self::start_inner(dev, WSource::Table(w), MSource::Words(BlockWords::Host(words), eq6), tail_threshold, true)
     }
 
     /// Start a `[c0, 0, c2]` session whose `w` is built on the device from `streams` (streams and
@@ -393,7 +400,7 @@ impl<D: Deref<Target = Device>> GpuDenseSumcheck<D> {
     pub fn start_c02_streams_with_threshold(
         dev: D,
         streams: &WeightStreams,
-        words: &[u64],
+        words: BlockWords<'_>,
         eq6: &[BinExt; 64],
         tail_threshold: usize,
     ) -> Result<Self, Error> {
@@ -423,9 +430,10 @@ impl<D: Deref<Target = Device>> GpuDenseSumcheck<D> {
                 WSource::Table(w) => w.to_vec(),
                 WSource::Streams(st) => st.to_vec(n),
             };
+            let m = m.to_vec(&dev)?;
             return Ok(Self {
                 dev,
-                state: DenseState::Cpu { w, m: m.to_vec() },
+                state: DenseState::Cpu { w, m },
                 tail_threshold: threshold,
                 stats: SumcheckStats::default(),
             });
@@ -456,11 +464,11 @@ impl<D: Deref<Target = Device>> GpuDenseSumcheck<D> {
             }
         }
         let mut steps = Vec::new();
-        match m {
+        match &m {
             MSource::Table(m) => steps.push(Step::Upload(&m_cur, binexts_as_bytes(m))),
             MSource::Words(words, eq6) => {
-                steps.push(Step::Upload(&scratch[0], words_as_bytes(words)));
-                steps.push(Step::Upload(&scratch[1], binexts_as_bytes(eq6)));
+                steps.push(words.write_to(&scratch[0], 0));
+                steps.push(Step::Upload(&scratch[1], binexts_as_bytes(*eq6)));
             }
         }
         let st_at = if matches!(m, MSource::Words(..)) { 2 } else { 0 };
