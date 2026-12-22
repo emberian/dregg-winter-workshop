@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
+import Trjitt.Decompile.SymStep
 import Lean.Elab.Term
 import SolanaLift.SbpfZkExec.SysBase
 
