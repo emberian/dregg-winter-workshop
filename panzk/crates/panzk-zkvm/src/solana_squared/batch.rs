@@ -23,8 +23,9 @@ use dsig_binfield::{BinExt, BinTranscript, GF2_64, TensorZodaPlan, ZodaCommitmen
 use dsig_solana_wire::bridge_vault::{self as l1, EXIT_DEPTH, Handoff, Header, MAX_EXITS, cert_message};
 use dsig_solana_wire::keccak::HostKeccak256;
 
-use super::evidence::{Address, Chain, Exit, Proof, SolanaProof, Verifier, World, exits_of, handover_tx, ledger_accounts, tx_digest};
+use super::evidence::{Address, Chain, Exit, Proof, SolanaProof, Stripped, Verifier, World, exits_of, handover_tx, ledger_accounts, tx_digest};
 use super::operator::{Certificate, Step, certified, follow};
+use super::pq_wallet::{Aggregate, SigClaim};
 use super::tree::{Trie, value_hash};
 use super::{Account, Action, Delta, Deposit, Digest, Evidence, Exec, Key, Leg, LegStatement, Refused, Rules, State, StateHeader, solana_key};
 use crate::bushel_host::digest50;
@@ -83,10 +84,14 @@ pub struct BatchProof {
     pub after: BTreeMap<Key, Account>,
     /// The Solana accounts among them.
     pub images: Vec<AccountInfoSnapshot>,
+    /// One proof of the signatures the batch's stripped legs do not carry
+    /// ([`Proof::PqStripped`]); `None` when it has no such leg.
+    pub pq: Option<Aggregate>,
 }
 
 impl BatchProof {
-    fn run(&self, world: &World, chain: &Chain) -> Result<State, BatchError> {
+    /// The state the kernel leaves, and what its stripped legs claim.
+    fn run(&self, world: &World, chain: &Chain) -> Result<(State, Vec<SigClaim>), BatchError> {
         let (bridged, asset_of) = (|a| chain.is_bridged(a), |k: &Key| chain.asset_of(k));
         let named: BTreeMap<Digest, Vec<Key>> = self
             .messages
@@ -102,8 +107,16 @@ impl BatchProof {
             names: &|tx| named.get(tx).cloned(),
             handover_tx: &|key, nonce, next| handover_tx(&chain.digest(), key, nonce, next),
         };
-        let be = Verifier::new(world, chain);
-        self.pre.apply_all(&cfg, &be, &self.actions).map_err(|(i, e)| BatchError::Refused(i, e, be.why.take()))
+        // Stripped legs are accepted for what they claim: `receive` checks the aggregate of the claims.
+        let be = Verifier::collecting(world, chain);
+        let post = self.pre.apply_all(&cfg, &be, &self.actions).map_err(|(i, e)| BatchError::Refused(i, e, be.why.take()))?;
+        let Stripped::Collect(claims) = be.stripped else { unreachable!("a collecting verifier") };
+        Ok((post, claims.into_inner()))
+    }
+
+    /// The signatures the batch's stripped legs leave to its aggregate, in the kernel's order.
+    pub fn claims(&self, world: &World, chain: &Chain) -> Result<Vec<SigClaim>, BatchError> {
+        self.run(world, chain).map(|r| r.1)
     }
 }
 
@@ -139,6 +152,9 @@ pub enum BatchError {
     Header(&'static str),
     /// The published data's opening.
     Availability,
+    /// The stripped legs' signatures are not proved: no aggregate, one where no leg is stripped, or
+    /// one that does not verify.
+    Signatures(String),
 }
 
 /// Run the kernel on a batch of `chain` that starts from the state `pre`.
@@ -146,7 +162,13 @@ pub fn receive(world: &World, chain: &Chain, b: &BatchProof, pre: &Digest) -> Re
     if b.pre.commitment() != *pre {
         return Err(BatchError::State);
     }
-    let post = b.run(world, chain)?;
+    let (post, claims) = b.run(world, chain)?;
+    match (&b.pq, claims.is_empty()) {
+        (None, true) => {}
+        (Some(aggregate), false) => aggregate.verify(&world.devices, &claims).map_err(BatchError::Signatures)?,
+        (None, false) => return Err(BatchError::Signatures("stripped legs and no aggregate".into())),
+        (Some(_), true) => return Err(BatchError::Signatures("an aggregate of no leg".into())),
+    }
     if touched(chain, b, &post) != b.after {
         return Err(BatchError::After);
     }
@@ -545,8 +567,10 @@ impl Proposer<'_> {
             deposits: next,
             after: BTreeMap::new(),
             images: Vec::new(),
+            pq: None,
         };
-        let post = b.run(self.world, self.chain())?;
+        // A stripped leg's claims are proved when the batch is closed ([`BatchProof::claims`]).
+        let (post, _) = b.run(self.world, self.chain())?;
         let (keys, txs, vks) = keys_of(self.chain(), &b.pre, &b.actions, &b.deposits);
         let s = &mut self.node.state;
         let whole = "a node holds all of its state";
@@ -612,7 +636,7 @@ impl Proposer<'_> {
         let deposits = self.deposits[..taken].to_vec();
         let pre = witness(self.chain(), &self.start.state, &self.actions, &deposits);
         let chain = &self.world.chains[&self.node.chain];
-        let mut b = BatchProof { pre, actions: self.actions, messages: self.messages, deposits, after: BTreeMap::new(), images };
+        let mut b = BatchProof { pre, actions: self.actions, messages: self.messages, deposits, after: BTreeMap::new(), images, pq: None };
         b.after = touched(chain, &b, &self.node.state);
         b
     }

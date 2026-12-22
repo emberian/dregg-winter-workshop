@@ -27,7 +27,10 @@
 //!   [`StepProof`], held to the same lamports, deposits and exits. The parent sees none of the child's
 //!   actions, and checks a proof whose size does not follow their number. It does not publish the
 //!   child's data either: whoever holds an account there needs the child's operator, or its own copy, to
-//!   learn the ledger's siblings.
+//!   learn the ledger's siblings;
+//! * a post-quantum wallet's keyset ([`Keyset`], [`pq_wallet`]): a leg is signed by a quorum of its
+//!   ML-DSA-65 devices, with the signatures in the leg ([`Proof::PqSigned`]) or left to one proof of the
+//!   whole batch ([`Proof::PqStripped`], [`pq_wallet::Aggregate`]).
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -38,6 +41,7 @@ use dsig_slab::SlabCircuitProof;
 
 use super::batch::{BatchProof, receive};
 use super::operator::signed_by;
+use super::pq_wallet::{self, DeviceKeys, Keyset, Proven, SigClaim, SignedApproval, StrippedApproval};
 use super::step::{self, BatchZk, Root};
 use super::{Account, Asset, Backend, Delta, Deposit, Digest, Key, LegStatement, NATIVE, SvmStatement, solana_key};
 use crate::bushel_host::digest50;
@@ -163,6 +167,7 @@ pub enum VkDesc {
     Program { prog: Digest, circuit: Digest, owner: Address },
     Instance(Digest),
     Step(Digest),
+    PqWallet(Keyset),
 }
 
 impl VkDesc {
@@ -172,14 +177,16 @@ impl VkDesc {
             VkDesc::Program { prog, circuit, owner } => digest50(b"solana-squared.vk.program/v1", &[prog, circuit, owner]),
             VkDesc::Instance(chain) => digest50(b"solana-squared.vk.instance/v1", &[chain]),
             VkDesc::Step(chain) => digest50(b"solana-squared.vk.step/v1", &[chain]),
+            VkDesc::PqWallet(keyset) => keyset.digest(),
         }
     }
 
-    /// Who may give the account another key. An instance has nobody.
+    /// Whose Ed25519 signature gives the account another key. An instance has nobody; a wallet's
+    /// devices sign together ([`Proof::PqSigned`]).
     fn authority(&self) -> Option<&Address> {
         match self {
             VkDesc::Signer(pk) | VkDesc::Program { owner: pk, .. } => Some(pk),
-            VkDesc::Instance(_) | VkDesc::Step(_) => None,
+            VkDesc::Instance(_) | VkDesc::Step(_) | VkDesc::PqWallet(_) => None,
         }
     }
 }
@@ -206,6 +213,10 @@ pub enum Proof {
     /// `desc` is a circuit admitted for the floor. The statement's public words and its `.zolean`
     /// certificate, unless the receiver's registry has the circuit already.
     Floor { desc: VkDesc, admission: Option<(Vec<u64>, Vec<u8>)> },
+    /// A quorum of a wallet's devices signs: a leg, or a handover.
+    PqSigned { desc: VkDesc, approval: SignedApproval },
+    /// A quorum of a wallet's devices signed a leg, and the batch's aggregate proves it.
+    PqStripped { desc: VkDesc, approval: StrippedApproval },
 }
 
 #[derive(Clone, Debug)]
@@ -688,6 +699,8 @@ pub struct World {
     pub registry: Option<RefCell<AdmittedVkRegistry>>,
     /// The instances whose batches are one proof.
     pub steps: BTreeMap<Digest, StepChain>,
+    /// The wallets' device keys.
+    pub devices: DeviceKeys,
 }
 
 impl World {
@@ -712,11 +725,35 @@ pub struct Verifier<'a> {
     pub chain: &'a Chain,
     /// Why the last proof was refused.
     pub why: RefCell<Option<String>>,
+    pub stripped: Stripped,
+}
+
+/// What a verifier does with a leg whose signatures are stripped ([`Proof::PqStripped`]).
+pub enum Stripped {
+    /// No aggregate is at hand: the leg is no proof.
+    Refuse,
+    /// Accept it and keep what it claims, for an aggregate checked afterwards.
+    Collect(RefCell<Vec<SigClaim>>),
+    /// Accept it when an aggregate already proved every signature it claims.
+    Proven(Proven),
 }
 
 impl<'a> Verifier<'a> {
     pub fn new(world: &'a World, chain: &'a Chain) -> Self {
-        Verifier { world, chain, why: RefCell::default() }
+        Verifier { world, chain, why: RefCell::default(), stripped: Stripped::Refuse }
+    }
+
+    /// A verifier that accepts stripped legs and collects their claims: whoever uses it must check an
+    /// aggregate of them before it accepts what the kernel did ([`super::batch::receive`]).
+    pub fn collecting(world: &'a World, chain: &'a Chain) -> Self {
+        Verifier { stripped: Stripped::Collect(RefCell::default()), ..Self::new(world, chain) }
+    }
+
+    /// A verifier for one step of a batch whose aggregate proved `proven`
+    /// ([`pq_wallet::Aggregate::proven`]): what a court judges a step of a stripped batch with
+    /// ([`super::refutes`]).
+    pub fn proven(world: &'a World, chain: &'a Chain, proven: Proven) -> Self {
+        Verifier { stripped: Stripped::Proven(proven), ..Self::new(world, chain) }
     }
 
     fn ok(&self, r: Result<(), String>) -> bool {
@@ -825,15 +862,34 @@ impl Backend<Proof> for Verifier<'_> {
             Proof::Program(p) => self.check_program(vk, st, p),
             Proof::Instance(p) => self.check_instance(vk, st, p),
             Proof::Step(p) => self.check_step(vk, st, p),
+            Proof::PqSigned { desc: desc @ VkDesc::PqWallet(keyset), approval } if desc.digest() == *vk => {
+                pq_wallet::check_signed(&self.world.devices, keyset, &st.digest(), approval)
+            }
+            Proof::PqStripped { desc: desc @ VkDesc::PqWallet(keyset), approval } if desc.digest() == *vk => {
+                let claims = pq_wallet::claims_of(&self.world.devices, keyset, &st.digest(), approval);
+                match &self.stripped {
+                    Stripped::Collect(kept) => claims.map(|mut c| kept.borrow_mut().append(&mut c)),
+                    Stripped::Proven(proven) => claims.and_then(|c| {
+                        if c.iter().all(|x| proven.holds(x)) { Ok(()) } else { Err("a stripped leg the aggregate does not prove".into()) }
+                    }),
+                    Stripped::Refuse => Err("a stripped leg where no aggregate is checked".into()),
+                }
+            }
             _ => Err("not a proof under the account's key".into()),
         })
     }
 
     fn handover(&self, vk: &Digest, tx: &Digest, _: &Key, _: u64, _: &Digest, p: &Proof) -> bool {
         // The digest signed is of the account, its nonce and the next key.
-        let Proof::Signed { desc, signature } = p else { return false };
-        desc.digest() == *vk
-            && desc.authority().is_some_and(|pk| signed_by(pk, tx, signature))
+        match p {
+            Proof::Signed { desc, signature } => {
+                desc.digest() == *vk && desc.authority().is_some_and(|pk| signed_by(pk, tx, signature))
+            }
+            Proof::PqSigned { desc: desc @ VkDesc::PqWallet(keyset), approval } => {
+                desc.digest() == *vk && pq_wallet::check_signed(&self.world.devices, keyset, tx, approval).is_ok()
+            }
+            _ => false,
+        }
     }
 
     fn floor(&self, floor: &Digest, vk: &Digest, p: Option<&Proof>) -> bool {

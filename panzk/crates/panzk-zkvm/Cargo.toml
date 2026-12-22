@@ -75,6 +75,8 @@ dsig-slab = { workspace = true, features = ["test-tamper"] }
 panzk-zktls = { path = "../panzk-zktls", features = ["test-fixtures"] }
 dregg-id = { path = "../../../identity/crates/dregg-id" }
 qsag-cred = { path = "../../../qsag/crates/qsag-cred" }
+# A post-quantum wallet's device keys and signatures (solana_squared_pq_wallet), checked by `dsig-realcrypto`.
+ml-dsa = { version = "0.1.1", default-features = false, features = ["alloc"] }
 # The L1 vault in an SVM, and the ELF loader of the deployed programs (solana_squared_e2e).
 litesvm = "0.18.3"
 solana-account = "4.3.0"
