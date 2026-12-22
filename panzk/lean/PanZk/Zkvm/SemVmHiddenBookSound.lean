@@ -91,6 +91,7 @@ structure Shape where
   root : Nat
   obl : Bool
   spongeLg : Nat
+  stateAbi : Option SemVmState.StateAbi := none
 
 /-- A region's `2^lv` lanes in the table. -/
 def readTab (G : Geom) (W : Nat → Nat) (src : SemSrc) (lv : Nat) : Tab :=
@@ -103,7 +104,7 @@ def readTabs (G : Geom) (W : Nat → Nat) (srcs : List SemSrc) (lvs : List (Opti
 
 /-- The trace with its tables and shape only: what the layouts depend on. -/
 def shapeTrace (G : Geom) (b : SemBook) (sh : Shape) (W : Nat → Nat) : Trace :=
-  { tabs := readTabs G W b.srcs sh.lvs, entry := fun _ => 0, rootMode := b.rootMode, root := sh.root, obl := sh.obl,
+  { tabs := readTabs G W b.srcs sh.lvs, entry := fun _ => 0, rootMode := b.rootMode, stateAbi := sh.stateAbi, root := sh.root, obl := sh.obl,
     arena := [], spongeLg := sh.spongeLg, sponge := fun _ _ => 0, comp := fun _ _ _ _ => 0,
     execPtr := fun _ _ _ _ => 0, arenaPtr := fun _ _ _ => 0, hashPtr := fun _ _ _ => 0 }
 
@@ -302,21 +303,14 @@ theorem width_mem (T : Trace) (W' : Nat) (h : (execLink T W').hosts ≠ []) : W'
       rw [hp]; exact List.mem_cons_self)
     exact List.mem_eraseDups.mpr (List.mem_flatMap.mpr ⟨t, ht, List.mem_map.mpr ⟨p, hp1, of_decide_eq_true hp2⟩⟩)
 
-/-- **A trace the committed table holds is in the book's semantics, or the hiding verifier accepts
-on few coins.** -/
-theorem placed_trace_sound (S : List R) (hS : S.Nodup) (h2 : Char2 R) (b : SemBook) (hb : BookOk b) (G : Geom)
+/-- Recover the checked links separately so that a state entry can also
+consume the arena reads for its return cell, root and public output spine. -/
+theorem placed_link_runs (S : List R) (hS : S.Nodup) (h2 : Char2 R) (b : SemBook) (hb : BookOk b) (G : Geom)
     (T : Trace) (W : Nat → Nat) (hT : Placed G W T) (hsrc : ∀ t ∈ T.tabs, t.1 ∈ b.srcs) (hids : IdsNodup T.tabs)
     (hsh : ShapeOk G T) (Q : List R → R → Bool)
     (hQ : ∀ x e, Q x e = true → mle (PointerLink.One.bits W) x = e) (node : Nat → R) (h0 : node 0 = zero)
     (h1 : node 1 = one) (hnd : NodesDistinct node 19) (cs : List (Co R (List R))) (hruns : BookRuns cs node G b T)
-    (hSat : ∀ l ∈ tableLanes T.tabs, (compile l.1).circuit.Sat l.2 ∧ (compile l.1).FieldSat l.2)
-    (bank : Nat → R) (A : List R → Adv R) :
-    ((∀ l ∈ tableLanes T.tabs, l.2 wEn = BitVec.allOnes 64 →
-        BookSem b (heapOf T.arena) T.spongeRel (recOfVals ((compile l.1).record.map l.2))) ∧
-      (T.entry entryWEn = BitVec.allOnes 64 → T.RootCopy entryRecord →
-        BookSem b (heapOf T.arena) T.spongeRel (recOfVals (entryRecord.map T.entry)))) ∨
-    ((tuples S (Co.total cs)).filter (chainAccepts Q bank A cs [])).length * S.length
-      ≤ (linkBound R G b T + 1) * S.length ^ Co.total cs := by
+    : LinkRuns S Q cs (linkBound R G b T) b T := by
   have hfit : ∀ t ∈ T.tabs, regionFits (compile t.1) = true ∧ staticFits (compile t.1) = true :=
     fun t ht => hb.fits _ (hsrc t ht)
   have hfit1 := fun t ht => (hfit t ht).1
@@ -325,8 +319,8 @@ theorem placed_trace_sound (S : List R) (hS : S.Nodup) (h2 : Char2 R) (b : SemBo
     exact hsrc t ht
   have hport := fun t ht => regionFits_parts (hfit1 t ht)
   have hn3 : NodesDistinct node 3 := nodes_mono hnd (by decide)
-  refine hidden_trace_sound_of_runs S hS h2 b hb.cost hb.links T (fun l h => ⟨hl l h, hSat l h⟩) Q cs (linkBound R G b T) W hQ
-    (fun W' hh hp => ?_) (fun hh => ?_) (fun hh => ?_) (fun hh => ?_) (fun hh => ?_) bank A
+  refine linkRuns_of_runs h2 hS Q cs (linkBound R G b T) W hQ b hb.links T hl
+    (fun W' hh hp => ?_) (fun hh => ?_) (fun hh => ?_) (fun hh => ?_) (fun hh => ?_)
   · obtain ⟨i, hi, hp1, hp2⟩ := hruns.exec W' hh hp
     have hw := hsh.exec W' hh hp
     obtain ⟨v1, v2, v3⟩ := accepted_valid (execLay_accepted G.sem (G.execP W') T.tabs W' hp hw fun t ht => (hport t ht).1)
@@ -335,7 +329,7 @@ theorem placed_trace_sound (S : List R) (hS : S.Nodup) (h2 : Char2 R) (b : SemBo
     exact Nat.le_trans (le_maxOf _ _ (List.mem_map.mpr ⟨W', width_mem T W' hh, rfl⟩)) (Nat.le_max_left _ _)
   · obtain ⟨i, hi, hp1, hp2⟩ := hruns.arena hh
     obtain ⟨hk, hw⟩ := hsh.arena hh
-    obtain ⟨v1, v2, v3⟩ := accepted_valid (arenaLay_accepted G.sem G.arena G.arenaP T hk hw (entry_fits _ _)
+    obtain ⟨v1, v2, v3⟩ := accepted_valid (arenaLay_accepted G.sem G.arena G.arenaP T hk hw (trace_entry_fits T)
       fun t ht => (hport t ht).2.1)
     refine ⟨_, node, i, hi, hp1, hp2, ?_, h0, h1, hn3, nodes_mono hnd (lay_degree rfl hw), v1, v2, v3,
       placed_arena hT hfit1 hh hw⟩
@@ -369,6 +363,26 @@ theorem placed_trace_sound (S : List R) (hS : S.Nodup) (h2 : Char2 R) (b : SemBo
       refine Nat.le_trans this ?_
       show alignedBound (alignedLay G T) ≤ _
       unfold linkBound; omega
+
+/-- **A trace the committed table holds is in the book's semantics, or the hiding verifier accepts
+on few coins.** -/
+theorem placed_trace_sound (S : List R) (hS : S.Nodup) (h2 : Char2 R) (b : SemBook) (hb : BookOk b) (G : Geom)
+    (T : Trace) (W : Nat → Nat) (hT : Placed G W T) (hsrc : ∀ t ∈ T.tabs, t.1 ∈ b.srcs) (hids : IdsNodup T.tabs)
+    (hsh : ShapeOk G T) (Q : List R → R → Bool)
+    (hQ : ∀ x e, Q x e = true → mle (PointerLink.One.bits W) x = e) (node : Nat → R) (h0 : node 0 = zero)
+    (h1 : node 1 = one) (hnd : NodesDistinct node 19) (cs : List (Co R (List R))) (hruns : BookRuns cs node G b T)
+    (hSat : ∀ l ∈ tableLanes T.tabs, (compile l.1).circuit.Sat l.2 ∧ (compile l.1).FieldSat l.2)
+    (bank : Nat → R) (A : List R → Adv R) :
+    ((∀ l ∈ tableLanes T.tabs, l.2 wEn = BitVec.allOnes 64 →
+        BookSem b (heapOf T.arena) T.spongeRel (recOfVals ((compile l.1).record.map l.2))) ∧
+      (T.entry entryWEn = BitVec.allOnes 64 → T.RootCopy entryRecord →
+        BookSem b (heapOf T.arena) T.spongeRel (recOfVals (entryRecord.map T.entry)))) ∨
+    ((tuples S (Co.total cs)).filter (chainAccepts Q bank A cs [])).length * S.length
+      ≤ (linkBound R G b T + 1) * S.length ^ Co.total cs := by
+  refine hidden_trace_sound S hS b hb.cost T (fun l hl => ⟨?_, hSat l hl⟩) Q cs _
+    (placed_link_runs S hS h2 b hb G T W hT hsrc hids hsh Q hQ node h0 h1 hnd cs hruns) bank A
+  obtain ⟨t, ht, _, _, rfl⟩ := mem_tableLanes.mp hl
+  exact hsrc t ht
 
 /-- **A hiding `sem_vm` proof of a book, whatever table its prover committed.**
 
@@ -440,7 +454,7 @@ theorem tooth_unbacked_call (b : SemBook) (T : Trace) (t : Tab) (ht : t ∈ T.ta
       List.mem_cons_self hpf hw hen
     exact hne (replicate_head hj he)
 
-#assert_std_axioms readsAs_unique placed_read bookOk_of_bounds bookOk_of_ops placed_trace_sound book_hidden_trace_sound zkHash_ok
+#assert_std_axioms readsAs_unique placed_read bookOk_of_bounds bookOk_of_ops placed_link_runs placed_trace_sound book_hidden_trace_sound zkHash_ok
   tooth_unbacked_call
 
 end PanZk.Zkvm.HiddenBookSound

@@ -1,4 +1,5 @@
 import PanZk.Zkvm.SemVmRefine
+import PanZk.Zkvm.SemVmState
 import Dsig.Piop.PointerLinkParts
 import Dsig.Tactics.StdAxioms
 
@@ -233,6 +234,35 @@ structure Trace where
   arenaPtr : Nat → Nat → Nat → BitVec 64
   hashPtr : Nat → Nat → Nat → BitVec 64
 
+  /-- A state book extends the entry with public arguments and an output spine. -/
+  stateAbi : Option SemVmState.StateAbi := none
+
+def Trace.entryWords (T : Trace) : Nat :=
+  match T.stateAbi with
+  | none => (entryCircuit T.rootMode T.obl).numWords
+  | some abi => SemVmState.stateEntryNumWords abi T.obl
+
+def Trace.entryPorts (T : Trace) : List Port :=
+  match T.stateAbi with
+  | none => entryArenaPorts T.rootMode T.obl
+  | some abi => SemVmState.stateEntryArenaPorts abi T.obl
+
+theorem entry_pair (T : Trace) {p : Port} (hp : p ∈ T.entryPorts) :
+    ∃ en a f s, p = ⟨en, some a, [f,s]⟩ := by
+  unfold Trace.entryPorts at hp
+  split at hp
+  · cases hrm : T.rootMode <;> rw [hrm] at hp
+    · cases hp
+    · simp only [entryArenaPorts, List.mem_cons, List.not_mem_nil, or_false] at hp
+      rcases hp with rfl | rfl <;> exact ⟨_, _, _, _, rfl⟩
+  · simp only [SemVmState.stateEntryArenaPorts, List.mem_append, List.mem_cons, List.not_mem_nil,
+      or_false, List.mem_map] at hp
+    rcases hp with (rfl | rfl | rfl) | ⟨_, _, rfl⟩ <;> exact ⟨_, _, _, _, rfl⟩
+
+theorem entry_width (T : Trace) {p : Port} (hp : p ∈ T.entryPorts) : portWidth p = 3 := by
+  obtain ⟨_, _, _, _, rfl⟩ := entry_pair T hp
+  rfl
+
 /-- A lane's record as naturals. -/
 def recWords (src : SemSrc) (w : Nat → BitVec 64) : List Nat := ((compile src).record.map w).map BitVec.toNat
 
@@ -342,7 +372,7 @@ def arenaEntry (arena : List (BitVec 64 × BitVec 64)) (j : Nat) : List Nat :=
 
 /-- The hosts of the arena link: the entry and every region with arena ports. -/
 def arenaHosts (T : Trace) : List Host :=
-  (([T.entry], entryArenaPorts T.rootMode T.obl) :: T.tabs.map fun t => (t.2, (compile t.1).arenaPorts)).filterMap
+  (([T.entry], T.entryPorts) :: T.tabs.map fun t => (t.2, (compile t.1).arenaPorts)).filterMap
     fun lp => hostOf lp.1 lp.2
 
 /-- **The arena link** (`build_link(LinkKind::Arena)`). -/
@@ -377,21 +407,15 @@ theorem arena_gives_hArena (T : Trace) (h : (arenaLink T).Ok) :
 /-- **The arena link gives the entry's arena reads**: in `arenaHashPtr` mode the entry's enabled
 arena ports read the heap (`entry_ports_sound` names their cells and words). -/
 theorem arena_gives_entry (T : Trace) (h : (arenaLink T).Ok) :
-    ∀ p ∈ entryArenaPorts T.rootMode T.obl, (T.entry p.en).getLsbD 0 = true →
+    ∀ p ∈ T.entryPorts, (T.entry p.en).getLsbD 0 = true →
       ∃ a, p.addr = some a ∧
         p.vals.map T.entry = [(heapOf T.arena (T.entry a)).1, (heapOf T.arena (T.entry a)).2] := by
   intro p hp hen
-  have hH : (⟨[T.entry], entryArenaPorts T.rootMode T.obl⟩ : Host) ∈ (arenaLink T).hosts :=
-    List.mem_filterMap.mpr ⟨([T.entry], entryArenaPorts T.rootMode T.obl), List.mem_cons_self, hostOf_mem hp⟩
+  have hH : (⟨[T.entry], T.entryPorts⟩ : Host) ∈ (arenaLink T).hosts :=
+    List.mem_filterMap.mpr ⟨([T.entry], T.entryPorts), List.mem_cons_self, hostOf_mem hp⟩
   obtain ⟨j, hj⟩ := h.mem hH hp (w := T.entry) List.mem_cons_self hen
-  cases hrm : T.rootMode with
-  | retWord => rw [hrm] at hp; simp [entryArenaPorts] at hp
-  | arenaHashPtr =>
-    rw [hrm] at hp
-    simp only [entryArenaPorts, List.mem_cons, List.not_mem_nil, or_false] at hp
-    rcases hp with rfl | rfl
-    · exact ⟨_, rfl, arena_port_reads _ j _ _ _ _ _ hj⟩
-    · exact ⟨_, rfl, arena_port_reads _ j _ _ _ _ _ hj⟩
+  obtain ⟨_, _, _, _, rfl⟩ := entry_pair T hp
+  exact ⟨_, rfl, arena_port_reads _ j _ _ _ _ _ hj⟩
 
 /-! ## 5. The hash link and the sponge of a trace -/
 
@@ -809,7 +833,7 @@ theorem links_book_sound_real (b : SemBook) (hcost : ∀ src ∈ b.srcs, 1 ≤ s
    fun hwe hcopy => bookSem_mono b _ (spongeRel_real T rounds dom hTab hComp hPerm) _
       (links_entry_sound b hcost T hSat hOk hwe hcopy)⟩
 
-#assert_std_axioms exec_gives_hLook copy_gives_root arena_gives_hArena arena_gives_entry hash_gives_hLookHash
+#assert_std_axioms entry_pair entry_width exec_gives_hLook copy_gives_root arena_gives_hArena arena_gives_entry hash_gives_hLookHash
   adj_gives_AdjFact static_gives_StaticFact table_gives_TableFact aligned_gives_AlignedFact links_book_sound
   links_entry_sound sponge_row_real spongeRel_real bookSem_mono links_book_sound_real spongeReal_of_length
   permReal_of_length spongeReal_append replyOk_hash_real replyOk_perm_real

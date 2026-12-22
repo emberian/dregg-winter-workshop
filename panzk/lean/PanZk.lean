@@ -156,6 +156,12 @@ import PanZk.Zkvm.SemVmLaneWords
 import PanZk.Zkvm.SemVmHiddenBookSound
 import PanZk.Zkvm.SemVmHiddenBooks
 import PanZk.Zkvm.SemVmHiddenHonestTable
+import PanZk.Zkvm.SemVmHiddenPack
+import PanZk.Zkvm.SemVmHiddenSegmentPlan
+import PanZk.Zkvm.SemVmHiddenTiled
+import PanZk.Zkvm.SemVmHiddenSponge
+import PanZk.Zkvm.SemVmHiddenRows
+import PanZk.Zkvm.SemVmHiddenSolanaSquared
 import PanZk.Zkvm.SemVmHiddenTwist
 import PanZk.Zkvm.SemVmZkBookSound
 import PanZk.Zkvm.SemVmTwistBookLinks

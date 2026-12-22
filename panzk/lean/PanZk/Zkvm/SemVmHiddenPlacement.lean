@@ -284,7 +284,7 @@ def PtrPlaced (L : PLay) (W : Nat → Nat) (Lk : Link) : Prop :=
 
 /-- The entry's segment. -/
 def entryHost (G : Geom) (T : Trace) : AHost :=
-  ⟨0, lg (entryCircuit T.rootMode T.obl).numWords, G.arena.esel, []⟩
+  ⟨0, lg T.entryWords, G.arena.esel, []⟩
 
 /-- The arena's and the sponge's segments as target parts. -/
 def arenaPart (G : Geom) : APort := ⟨[], 6 + G.arena.logK, G.arena.sel, 7, [0, 64]⟩
@@ -295,7 +295,7 @@ structure Placed (G : Geom) (W : Nat → Nat) (T : Trace) : Prop where
   /-- Word `w` of lane `u` of each region's segment, zero past the region's lanes. -/
   lane : ∀ t ∈ T.tabs, ∀ u, u < 2 ^ lg t.2.length → ∀ w, w < 2 ^ wordVars (compile t.1) →
     W (hostWord G.nv (regGeo G t).ah w u) = (laneWord t u w).toNat
-  entry : (arenaLink T).hosts ≠ [] → ∀ w, w < 2 ^ lg (entryCircuit T.rootMode T.obl).numWords →
+  entry : (arenaLink T).hosts ≠ [] → ∀ w, w < 2 ^ lg T.entryWords →
     W (hostWord G.nv (entryHost G T) w 0) = (T.entry w).toNat
   arenaLen : (arenaLink T).hosts ≠ [] → T.arena.length ≤ 2 ^ (G.arena.logK - 1)
   arena : (arenaLink T).hosts ≠ [] → ∀ j, j < 2 ^ (G.arena.logK - 1) →
@@ -626,8 +626,8 @@ def execSpecs (G : Geom) (T : Trace) (W' : Nat) : List HSpec :=
   T.tabs.map (tabSpec G (G.execP W') fun r => r.lookupExecPorts.filter fun p => p.vals.length = W')
 
 def arenaSpecs (G : Geom) (T : Trace) : List HSpec :=
-  ⟨[T.entry], 0, lg (entryCircuit T.rootMode T.obl).numWords, G.arena.esel, G.arena.epsel,
-    entryArenaPorts T.rootMode T.obl⟩ :: T.tabs.map (tabSpec G G.arenaP (·.arenaPorts))
+  ⟨[T.entry], 0, lg T.entryWords, G.arena.esel, G.arena.epsel,
+    T.entryPorts⟩ :: T.tabs.map (tabSpec G G.arenaP (·.arenaPorts))
 
 def hashSpecs (G : Geom) (T : Trace) : List HSpec := T.tabs.map (tabSpec G G.hashP (·.lookupHashPorts))
 
@@ -648,8 +648,8 @@ theorem arenaSpecs_hosts (G : Geom) (T : Trace) :
     rw [List.filterMap_cons, List.filterMap_map]
     unfold HSpec.pho
     dsimp only
-    cases mkHost 0 (lg (entryCircuit T.rootMode T.obl).numWords) G.arena.esel G.arena.epsel
-      (entryArenaPorts T.rootMode T.obl) <;> rfl
+    cases mkHost 0 (lg T.entryWords) G.arena.esel G.arena.epsel
+      T.entryPorts <;> rfl
   · show arenaHosts T = _
     unfold arenaHosts
     rw [List.filterMap_cons, List.filterMap_cons, List.filterMap_map, List.filterMap_map]; rfl
@@ -744,7 +744,7 @@ theorem placed_arena (h : Placed G W T) (hfit : ∀ t ∈ T.tabs, regionFits (co
   refine ptrHolds_specs _ _ (arenaSpecs G T) (arenaSpecs_hosts G T).1 (arenaSpecs_hosts G T).2 rfl (fun s hs => ?_)
     (h.arenaPtr hhosts) (fun j hj => ?_)
   · rcases List.mem_cons.mp hs with rfl | hs
-    · refine ⟨Nat.le_refl 1, entry_fits _ _, fun u hu w hw => ?_⟩
+    · refine ⟨Nat.le_refl 1, trace_entry_fits T, fun u hu w hw => ?_⟩
       obtain rfl : u = 0 := by have : u < 1 := hu; omega
       exact h.entry hhosts w hw
     · obtain ⟨t, ht, rfl⟩ := List.mem_map.mp hs

@@ -56,7 +56,7 @@ theorem callBook_trace_sound (S : List R) (hS : S.Nodup) (T : Trace)
     (hComp : ∀ t ∈ T.tabs, ∀ p ∈ (compile t.1).alignedPorts, ¬ isPerm p → ∀ i, i < t.2.length →
       ∃ v, (keccakSponge64Circuit rounds dom).Sat v ∧ compRec T t.1 p i = spongeRecOf rounds v)
     (hPerm : ∀ t ∈ T.tabs, ∀ p ∈ (compile t.1).alignedPorts, isPerm p → ∀ w ∈ t.2, PermReal rounds (p.vals.map w))
-    (hMode : T.rootMode = .arenaHashPtr) (hEntry : (entryCircuit T.rootMode T.obl).Sat T.entry) (hCopy : T.RootCopy entryRecord)
+    (hPlain : T.stateAbi = none) (hMode : T.rootMode = .arenaHashPtr) (hEntry : (entryCircuit T.rootMode T.obl).Sat T.entry) (hCopy : T.RootCopy entryRecord)
     (hEn : T.entry entryWEn = BitVec.allOnes 64) (hRegion : T.entry entryWRegion = 0#64)
     (hStatus : T.entry entryWStatus = 0#64) (hFuel : (T.entry entryWFuelIn).toNat < 2 ^ 31) (st : Stmt) (sized : st.Sized)
     (hRoot : (T.entry (entryWSettledRoot 0), T.entry (entryWSettledRoot 1), T.entry (entryWSettledRoot 2),
@@ -80,7 +80,8 @@ theorem callBook_trace_sound (S : List R) (hS : S.Nodup) (T : Trace)
         heapOf T.arena (T.entry entryWRet0 ^^^ BitVec.ofNat 64 i) := by
     intro i p hp
     obtain ⟨_, _, ⟨a, ha, hw⟩, hv, hen⟩ := hports i p hp
-    obtain ⟨a', ha', hr⟩ := arena_gives_entry T hOk.arena p (List.mem_of_getElem? hp) (hen.2 hStatus)
+    obtain ⟨a', ha', hr⟩ := arena_gives_entry T hOk.arena p
+      (by rw [Trace.entryPorts, hPlain]; exact List.mem_of_getElem? hp) (hen.2 hStatus)
     rw [ha] at ha'
     cases ha'
     rw [hv, hw] at hr

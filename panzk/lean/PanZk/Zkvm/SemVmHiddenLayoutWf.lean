@@ -236,7 +236,7 @@ structure ArenaGeo where
 is the first host). -/
 def arenaLay (G : SemGeo) (A : ArenaGeo) (psel : SemSrc → Nat) (T : Trace) : PLay :=
   ⟨G.nv, [⟨6 + A.logK, A.sel, A.logK - 1, 7, [0, 64]⟩], true, chunkWidths (entryVarsOf [A.logK - 1]),
-    (mkHost 0 (lg (entryCircuit T.rootMode T.obl).numWords) A.esel A.epsel (entryArenaPorts T.rootMode T.obl)).toList ++
+    (mkHost 0 (lg T.entryWords) A.esel A.epsel T.entryPorts).toList ++
       T.tabs.filterMap fun t => tabHost G psel t (compile t.1).arenaPorts⟩
 
 /-- The sponge's segment in the hiding layout: its variables, its selector, the word variables of
@@ -350,14 +350,14 @@ theorem entryPort_width (rm : SemRootMode) (obl : Bool) {p : Port} (hp : p ∈ e
 most 32 bits, and the entry's and the regions' arena ports fit their lanes. -/
 theorem arenaLay_accepted (G : SemGeo) (A : ArenaGeo) (psel : SemSrc → Nat) (T : Trace) (hk : 1 ≤ A.logK)
     (hw : entryVarsOf [A.logK - 1] ≤ 32)
-    (hentry : portsFit (lg (entryCircuit T.rootMode T.obl).numWords) (entryArenaPorts T.rootMode T.obl) = true)
+    (hentry : portsFit (lg T.entryWords) T.entryPorts = true)
     (hfit : ∀ t ∈ T.tabs, portsFit (wordVars (compile t.1)) (compile t.1).arenaPorts = true) :
     Accepted (arenaLay G A psel T) := by
   refine ⟨fun t ht => ?_, hw, rfl, fun h hh => ?_⟩
   · obtain rfl := List.mem_singleton.mp ht
     exact ⟨by show 6 ≤ 7; decide, by show 7 + (A.logK - 1) ≤ 6 + A.logK; omega⟩
   · rcases List.mem_append.mp hh with hh | hh
-    · exact mkHost_ok (Option.mem_def.mp (Option.mem_toList.mp hh)) hentry fun p hp => entryPort_width _ _ hp
+    · exact mkHost_ok (Option.mem_def.mp (Option.mem_toList.mp hh)) hentry fun p hp => entry_width T hp
     · obtain ⟨t, ht, hsome⟩ := List.mem_filterMap.mp hh
       exact mkHost_ok hsome (hfit t ht) fun p hp => arenaPort_width hp
 
@@ -415,6 +415,27 @@ theorem entry_fits (rm : SemRootMode) (obl : Bool) :
     portsFit (lg (entryCircuit rm obl).numWords) (entryArenaPorts rm obl) = true := by
   cases rm <;> cases obl <;> kernel_decide
 
+open SemVmState in
+/-- The state entry includes the return pair, two root cells and every output cell.
+The last spine pointer is the final word of its allocation. -/
+theorem trace_entry_fits (T : Trace) : portsFit (lg T.entryWords) T.entryPorts = true := by
+  unfold Trace.entryWords Trace.entryPorts
+  cases T.stateAbi with
+  | none => exact entry_fits _ _
+  | some abi =>
+    have bound := le_two_pow_lg (stateEntryNumWords abi T.obl)
+    apply List.all_eq_true.mpr
+    intro p hp
+    change p ∈ stateEntryArenaPorts abi T.obl at hp
+    simp only [stateEntryArenaPorts, List.mem_append, List.mem_cons, List.not_mem_nil, or_false, List.mem_map] at hp
+    rcases hp with (rfl | rfl | rfl) | ⟨j, hj, rfl⟩
+    all_goals
+      simp only [portFits, Bool.and_eq_true, decide_eq_true_iff, List.all_cons, List.all_nil, Option.all_some,
+        entryWIsOkBit, entryWRet0, entryWPostRoot, sRootPtr, sRootPtr1, sOut, sSpine]
+      try rw [List.mem_range] at hj
+      cases ho : T.obl <;>
+        simp [ho, stateEntryNumWords, sBase, entryNumWords, entryAfterRootNext, entryBase] at bound ⊢ <;> omega
+
 /-- The three validity hypotheses of `pointer_bound`. -/
 def Valid (L : PLay) : Prop := L.RowValid ∧ L.PartsValid ∧ L.EntryValid
 
@@ -434,13 +455,13 @@ theorem bookLayoutsValid (b : SemBook) (hb : bookFits b = true) : BookLayoutsVal
   intro G psel T hsrc
   refine ⟨fun W hparts hw => ?_, fun A hk hw => ?_, fun H hwf hcols htv hw => ?_⟩
   · exact accepted_valid (execLay_accepted G psel T.tabs W hparts hw fun t ht => (bookFits_ports hb (hsrc t ht)).1)
-  · exact accepted_valid (arenaLay_accepted G A psel T hk hw (entry_fits _ _)
+  · exact accepted_valid (arenaLay_accepted G A psel T hk hw (trace_entry_fits T)
       fun t ht => (bookFits_ports hb (hsrc t ht)).2.1)
   · exact accepted_valid (hashLay_accepted G H psel T b hwf hsrc hcols htv hw
       fun t ht => (bookFits_ports hb (hsrc t ht)).2.2)
 
 #assert_std_axioms chunkWidths_all chunkWidths_spec chunkWidths_none accepted_rowValid accepted_partsValid
   accepted_entryValid accepted_valid tooth_word_outside_lane mkHost_ok execLay_accepted arenaLay_accepted
-  hashLay_accepted entry_fits bookLayoutsValid
+  hashLay_accepted entry_fits trace_entry_fits bookLayoutsValid
 
 end PanZk.Zkvm.HiddenLayoutWf

@@ -471,12 +471,7 @@ theorem arenaLink_wf (T : Trace) : (arenaLink T).WF := by
     subst hHe
     show portWidth p = 3
     rcases List.mem_cons.mp hlp with rfl | hlp
-    · cases hrm : T.rootMode with
-      | retWord => rw [hrm] at hp; simp [entryArenaPorts] at hp
-      | arenaHashPtr =>
-        rw [hrm] at hp
-        simp only [entryArenaPorts, List.mem_cons, List.not_mem_nil, or_false] at hp
-        rcases hp with rfl | rfl <;> rfl
+    · exact entry_width T hp
     · obtain ⟨t, _, rfl⟩ := List.mem_map.mp hlp
       rcases mem_arenaPorts.mp hp with ⟨en, a, f, s, _, rfl⟩ | ⟨en, ptr, cells, c, _, _, rfl⟩ <;> rfl
   · simp only [arenaLink, arenaEntry, List.mem_cons, List.not_mem_nil, or_false] at hx
