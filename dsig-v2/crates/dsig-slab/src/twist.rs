@@ -966,6 +966,8 @@ pub fn verify_umem_chain(
     Ok(())
 }
 
+pub mod mem_port;
+
 #[cfg(test)]
 mod cutclaim;
 

@@ -943,6 +943,13 @@ impl ApprovedHidingPayload for dsig_keccak_gkr::GkrProof {
     }
 }
 
+impl payload_seal::Sealed for crate::twist::mem_port::MemPortProof {}
+impl ApprovedHidingPayload for crate::twist::mem_port::MemPortProof {
+    fn payload_field_count(&self) -> Option<usize> {
+        Some(self.field_count())
+    }
+}
+
 impl payload_seal::Sealed for crate::keccak_in_place::KeccakInPlaceProof {}
 impl ApprovedHidingPayload for crate::keccak_in_place::KeccakInPlaceProof {
     fn payload_field_count(&self) -> Option<usize> {
