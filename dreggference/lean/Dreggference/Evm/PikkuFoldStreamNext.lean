@@ -33,8 +33,12 @@ theorem At.move (h : At s i F) (e : SameState F G) : At s i G := by
       e.read _ (by decide),e.read _ (by decide)]
   exact u
 
+def streamWord (s : FsTranscript) (i : Nat) :=
+  (hashLE (streamMsg s (i/4)) >>> (64*(i%4))) % 2^64
+
 def Next (s : FsTranscript) (i : Nat) (base G : Mem) :=
-  Keeps base G ∧ At s (i+1) G ∧ reg G 47 &&& pkfQ49Mask = fqCandidate s i
+  Keeps base G ∧ At s (i+1) G ∧ reg G 47 = streamWord s i ∧
+    reg G 47 &&& pkfQ49Mask = fqCandidate s i
 
 def nextTail := [
   setVar 36 (eMload (pushNat used)),
@@ -100,7 +104,9 @@ theorem tail_run (e : Env) (hr : 0 < e.rank) (base : Mem)
   refine doneWith (assign e g (by decide) (bsw z) (by rw [← g43]; rfl)) ?_
   refine ⟨kg.tmp _ (by decide),(atD.move ss).move (sameState_put _ _ _ (by decide)),?_⟩
   rw [same _ _ (Nat.lt_trans (bsw_lt z) (by decide))]
-  exact candidate ho
+  refine ⟨?_, candidate ho⟩
+  rw [streamWord,show (4*b+o)/4 = b by omega, show (4*b+o)%4 = o by omega]
+  exact chunk_read _ _ ho
 
 theorem next_call (e : Env) (hr : 7 < e.rank) (h : At s i F) :
     From e F (Next s i F) (.callFn 7) := by

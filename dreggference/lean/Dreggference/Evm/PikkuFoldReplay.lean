@@ -25,7 +25,7 @@ def tab (n : Nat) (f : Nat → Nat) : Vec := ((List.range n).map f).toArray
 def get (a : Vec) (i : Nat) := a[i]?.getD 0
 def little (bs : Bytes) := Bytes.toNat bs.reverse
 def hashLE (bs : Bytes) := little (keccak256Bytes bs)
-private def hashBE (bs : Bytes) := (Bytes.keccak bs).toNat
+def hashBE (bs : Bytes) := (Bytes.keccak bs).toNat
 
 def firstBelow (src : Nat → Nat) (bound : Nat) : Nat → Nat → Option (Nat × Nat)
   | _, 0 => none
@@ -68,7 +68,7 @@ def draws (s : FsTranscript) (n : Nat) : Option Vec := do
     cursor := next
   return out
 
-private def descriptor (cd : Bytes) (k : Nat) : Bytes :=
+def descriptor (cd : Bytes) (k : Nat) : Bytes :=
   [1,UInt8.ofNat (pkfPm cd k),UInt8.ofNat (pkfVr cd k),UInt8.ofNat k,17,6,64,0] ++
     leBytes 8 (pkfExpectedBFreshMax (pkfVr cd k))
 
@@ -85,23 +85,23 @@ def initialAbsorbs (cd : Bytes) (k : Nat) : FsTranscript :=
   let s := s.absorb 9 (leBytes 8 (bFreshOf cd k))
   s.absorb 10 (cd.sliceD 36 32 0)
 
-private def readK (cd : Bytes) (a : Nat) : Vec :=
+def readK (cd : Bytes) (a : Nat) : Vec :=
   let whole := little (cd.sliceD a 49 0)
   tab 8 fun i => (whole >>> (49*i)) % 2^49
 
-private def packK (a : Vec) : Nat × Nat :=
+def packK (a : Vec) : Nat × Nat :=
   let half (i : Nat) := swarPack4 (get a i) (get a (i+1)) (get a (i+2)) (get a (i+3))
   (half 0, half 4)
 
-private def zero : Vec := tab 8 fun _ => 0
-private def one : Vec := tab 8 fun i => if i = 0 then 1 else 0
-private def add (a b : Vec) := tab 8 fun i => (get a i + get b i) % pkfQ49
-private def sub (a b : Vec) := tab 8 fun i => (pkfQ49 + get a i - get b i) % pkfQ49
-private def scale (a : Vec) (s : Nat) := tab 8 fun i => (get a i * s) % pkfQ49
-private def sum (n : Nat) (f : Nat → Nat) := (List.range n).foldl (fun a i => a + f i) 0
-private def mul (a b : Vec) := tab 8 fun i =>
+def zero : Vec := tab 8 fun _ => 0
+def one : Vec := tab 8 fun i => if i = 0 then 1 else 0
+def add (a b : Vec) := tab 8 fun i => (get a i + get b i) % pkfQ49
+def sub (a b : Vec) := tab 8 fun i => (pkfQ49 + get a i - get b i) % pkfQ49
+def scale (a : Vec) (s : Nat) := tab 8 fun i => (get a i * s) % pkfQ49
+def sum (n : Nat) (f : Nat → Nat) := (List.range n).foldl (fun a i => a + f i) 0
+def mul (a b : Vec) := tab 8 fun i =>
   (sum 8 fun j => get a j * get b ((i+8-j)%8) * (if j > i then pkfW32 else 1)) % pkfQ49
-private def sumK (n : Nat) (f : Nat → Vec) := (List.range n).foldl (fun a j => add a (f j)) zero
+def sumK (n : Nat) (f : Nat → Vec) := (List.range n).foldl (fun a j => add a (f j)) zero
 
 /-- Interpolate at 0,1,2 with the middle value fixed by the incoming sum. -/
 def reduce2 (claim y0 y2 r : Vec) : Vec :=
@@ -110,12 +110,12 @@ def reduce2 (claim y0 y2 r : Vec) : Vec :=
   let d2 := sub (sub y2 y1) d1
   add y0 (mul r (add d1 (mul (sub r one) (scale d2 pkfInv2))))
 
-private def root (inv : Bool) (e : Nat) : Nat :=
+def root (inv : Bool) (e : Nat) : Nat :=
   (if inv then pkfW32Inv else pkfW32) ^ (e%32) % pkfQ49
 
 /-- Direct 16-point transform, permuted into 32 degree-eight coordinates.
     The dual transform reverses each nonconstant slot and divides by w32. -/
-private def coords (dual : Bool) (a : Vec) (slot : Nat) : Vec :=
+def coords (dual : Bool) (a : Vec) (slot : Nat) : Vec :=
   let m := slot/2
   let odd := 2*m+1
   let sm := (pkfInvOdd16Packed >>> (4*m)) % 16
@@ -138,18 +138,18 @@ private def core (points : Array Vec) (mask s : Nat) :=
     else zero
   sub one (add neg neg)
 
-private def piValue (seed : Nat) (points : Array Vec) (g : Nat) :=
+def piValue (seed : Nat) (points : Array Vec) (g : Nat) :=
   let mask := hashLE (asciiBytes "dsig/ttrp-ring-core/v1" ++ word seed ++ leBytes 4 g)
   (List.range ((points.size+3)/4)).foldl (fun v s => mul v (core points mask s)) one
 
-private def dualValue (masks weights : Vec) (t : Nat) (u : Array Vec) :=
+def dualValue (masks weights : Vec) (t : Nat) (u : Array Vec) :=
   let h := tab 256 fun c =>
     (sum 32 fun j =>
       let mu := get weights (49*t+17+j)
       if (get masks j).testBit c then pkfQ49 - mu else mu) % pkfQ49
   sumK 32 fun i => mul (u[i]?.getD zero) (coords true h i)
 
-private def expected (cd : Bytes) (off seed : Nat) (points : Array Vec) (weights gammas : Vec) :=
+def expected (cd : Bytes) (off seed : Nat) (points : Array Vec) (weights gammas : Vec) :=
   let fresh := little (cd.sliceD (off+1568) 1568 0)
   let u := tab 256 fun i => (fresh >>> (49*i)) % 2^49
   let us := ((List.range 32).map (coords false u)).toArray
@@ -188,7 +188,7 @@ def rounds (cd : Bytes) (k : Nat) : Option Terminal := do
   return ⟨packK claim, packK (expected cd off tt points weights gammas), domainSeed s "pikkufold-chal-c80"⟩
 
 /-- Quarter-wave Q16 values from the Rust reference. -/
-private def quarter : Vec := #[
+def quarter : Vec := #[
     65536, 65531, 65516, 65492, 65457, 65413, 65358, 65294, 65220, 65137, 65043, 64940,
     64827, 64704, 64571, 64429, 64277, 64115, 63944, 63763, 63572, 63372, 63162, 62943,
     62714, 62476, 62228, 61971, 61705, 61429, 61145, 60851, 60547, 60235, 59914, 59583,
@@ -201,7 +201,7 @@ private def quarter : Vec := #[
     15924, 15143, 14359, 13573, 12785, 11996, 11204, 10411, 9616, 8820, 8022, 7224,
     6424, 5623, 4821, 4019, 3216, 2412, 1608, 804, 0]
 
-private def cosBias (a : Nat) :=
+def cosBias (a : Nat) :=
   let i := a % 512
   if i ≤ 128 then 65536 + get quarter i
   else if i ≤ 256 then 65536 - get quarter (256-i)
