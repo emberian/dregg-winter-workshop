@@ -29,9 +29,22 @@
 //!   --cold-prove-sample <N>  Regime 3B: size of that sample (default 32; 0 = native execution only)
 //!   --cold-limit <N>         Regime 3B: only the first N `#DEF`/`#THM` declarations
 //!   --dump-certs <dir>       Write Regime 1 certificates there
+//!   --regime cone            Per-declaration table of one `.export` (see `run_regime_cone`), with:
+//!     --targets <a,b,..> | --targets-file <path>   named declarations whose cones are summarised
+//!     --prove <none|targets|all|sample:N>          which declarations get a Standard128 proof
+//!     --shard <i/n>                                prove only every n-th selected declaration
+//!     --tsv <path>                                 one row per declaration and per target
+//!     --no-opt                                     prove the derivation without `ProofCompiler`
+//!     --env cone                                   each environment holds the declaration's own cone,
+//!                                                  not the whole prefix of the file
+//!     --axioms declared                            admit every `#AX` of the file by its type (public
+//!                                                  assumptions of each environment root); default: the
+//!                                                  three standard axioms only
 //!   `DSIG_THREADS=<N>` pins the worker count.
 
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
+use std::fmt::Write as _;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -50,7 +63,8 @@ use panzk_zkvm::reflective_tactics::{
 use panzk_zkvm::sem_vm::{SemExecution, SemOutcome, SemVmProgram, SemHidingPolicy, SemProveOptions};
 use panzk_zkvm::zolean::{ZoleanCert, ZoleanProof, ZoleanWitness, zklean_semvm_program};
 use panzk_zkvm::zolean_export::{
-    CompiledZoleanDecl, ExportDecl, HolographicExportEnv, LeanExportFile, ZoleanDerivationCompiler,
+    AxiomPolicy, CompiledZoleanDecl, ExportDecl, ExportExpr, HolographicExportEnv, LeanExportFile,
+    ZoleanDerivationCompiler,
 };
 
 const U64_ROUNDTRIP_FORALL_SEMBOOK: &[u8] =
@@ -72,6 +86,13 @@ struct Cli {
     everyday80: bool,
     enable_m1: bool,
     dump_certs_dir: Option<PathBuf>,
+    targets: Vec<String>,
+    prove_mode: String,
+    shard: (usize, usize),
+    tsv: Option<PathBuf>,
+    no_opt: bool,
+    declared_axioms: bool,
+    cone_env: bool,
 }
 
 fn parse_cli() -> Cli {
@@ -88,6 +109,13 @@ fn parse_cli() -> Cli {
         everyday80: true,
         enable_m1: false,
         dump_certs_dir: None,
+        targets: Vec::new(),
+        prove_mode: "none".to_owned(),
+        shard: (0, 1),
+        tsv: None,
+        no_opt: false,
+        declared_axioms: false,
+        cone_env: false,
     };
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -123,6 +151,41 @@ fn parse_cli() -> Cli {
                     cli.dump_certs_dir = Some(PathBuf::from(p));
                 }
             }
+            "--targets" => {
+                if let Some(t) = args.next() {
+                    cli.targets.extend(t.split(',').filter(|s| !s.is_empty()).map(str::to_owned));
+                }
+            }
+            "--targets-file" => {
+                if let Some(p) = args.next() {
+                    let txt = fs::read_to_string(&p).unwrap_or_else(|e| panic!("failed to read {p}: {e}"));
+                    cli.targets.extend(txt.lines().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned));
+                }
+            }
+            "--prove" => {
+                if let Some(m) = args.next() {
+                    cli.prove_mode = m;
+                }
+            }
+            "--shard" => {
+                if let Some(s) = args.next() {
+                    let (i, n) = s.split_once('/').expect("--shard i/n");
+                    cli.shard = (i.parse().expect("shard index"), n.parse().expect("shard count"));
+                    assert!(cli.shard.1 > 0 && cli.shard.0 < cli.shard.1, "--shard i/n needs i < n");
+                }
+            }
+            "--tsv" => cli.tsv = args.next().map(PathBuf::from),
+            "--no-opt" => cli.no_opt = true,
+            "--env" => match args.next().as_deref() {
+                Some("cone") => cli.cone_env = true,
+                Some("prefix") => cli.cone_env = false,
+                other => panic!("--env prefix|cone, got {other:?}"),
+            },
+            "--axioms" => match args.next().as_deref() {
+                Some("declared") => cli.declared_axioms = true,
+                Some("std") => cli.declared_axioms = false,
+                other => panic!("--axioms std|declared, got {other:?}"),
+            },
             "--cold-limit" => {
                 if let Some(n) = args.next() {
                     cli.cold_limit = n.parse().ok();
@@ -403,7 +466,7 @@ fn run_regime1b_reflective_lrat(
     );
 
     println!(
-        "  sembook        : reflective_tactics.sembook ({} B, 15 regions) -> zklean_semvm.sembook",
+        "  sembook        : reflective_tactics.sembook ({} B, 16 regions) -> zklean_semvm.sembook",
         REFLECTIVE_TACTICS_SEMBOOK.len(),
     );
     println!("  book_digest    : {bd_hex}");
@@ -420,7 +483,7 @@ fn run_regime1b_reflective_lrat(
             "the Lean theorem lratRupBook_u64_roundtrip_forall_sound (#assert_std_axioms, zero native_decide) \
              proving CNF.Unsat u64RoundtripNegCnf -> forall x : UInt64, u64_roundtrip x, represented on \
              ImportHyp slot 0 by its pinned bridge implication commitment",
-            "the verifier checks the reflective statement digest against u64RoundtripNegCnf, the \
+            "the verifier computes the digest of u64RoundtripNegCnf and checks the exported port against it, the \
              pinned bridge commitment, the unmodified Init prefix EnvRoot, and goal_expr_hash",
         ],
     );
@@ -447,7 +510,7 @@ fn run_regime1b_reflective_lrat(
 
     let refl_pred_const_id = 0x5245_464C_4C52_4154u64; // "REFLLRAT"
     for (label, profile, seed_tag) in profiles {
-        // 1. Standalone 0-hash `R_lrat_rup` hiding Uniform ZK proof:
+        // 1. Standalone `R_lrat_rup` hiding Uniform ZK proof:
         let ts0 = Instant::now();
         let (_, standalone_pf) = standalone_run
             .prove_zk_with_fixed_seed_for_testing(1 << 20, profile, [seed_tag; 32])
@@ -455,7 +518,7 @@ fn run_regime1b_reflective_lrat(
         let standalone_prove_ms = ts0.elapsed().as_secs_f64() * 1e3;
         let standalone_bytes = standalone_pf.to_bytes();
         let tsv0 = Instant::now();
-        verify_reflective_zk(&exec_ok.statement, profile, &standalone_pf)
+        verify_reflective_zk(&standalone_run.problem, &exec_ok.statement, profile, &standalone_pf)
             .expect("verify standalone R_lrat_rup");
         let standalone_ver_ms = tsv0.elapsed().as_secs_f64() * 1e3;
 
@@ -478,7 +541,7 @@ fn run_regime1b_reflective_lrat(
             .verify_conditional(
                 &env_root,
                 &want_goal,
-                standalone_run.stmt_digest,
+                &standalone_run.problem,
                 &bridge_commit48,
                 profile,
                 BinTarget::Qrom128,
@@ -1067,6 +1130,618 @@ fn run_regime3b_full_cone(
     );
 }
 
+/// What the native pass found for one `#DEF`/`#THM`.
+#[derive(Clone)]
+struct ConeNative {
+    env_entries: usize,
+    env_ms: f64,
+    compile_ms: f64,
+    exec_ms: f64,
+    facts: usize,
+    acts: usize,
+    hashes: usize,
+    /// Checked against the environment of its own dependency cone (`--env cone`), not the whole
+    /// prefix of the file.
+    cone_env: bool,
+}
+
+/// One proved declaration.
+#[derive(Clone)]
+struct ConeProof {
+    rows: usize,
+    acts: usize,
+    prove_ms: f64,
+    verify_ms: f64,
+    bytes: usize,
+}
+
+fn quantile(sorted: &[f64], p: f64) -> f64 {
+    if sorted.is_empty() {
+        return f64::NAN;
+    }
+    sorted[((sorted.len() as f64 * p) as usize).min(sorted.len() - 1)]
+}
+
+fn quantile_line(label: &str, unit: &str, vals: &mut Vec<f64>) -> String {
+    vals.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let sum: f64 = vals.iter().sum();
+    format!(
+        "{label}: n={} min={:.2} median={:.2} p90={:.2} p95={:.2} max={:.2} sum={:.2} {unit}",
+        vals.len(),
+        quantile(vals, 0.0),
+        quantile(vals, 0.5),
+        quantile(vals, 0.9),
+        quantile(vals, 0.95),
+        vals.last().copied().unwrap_or(f64::NAN),
+        sum,
+    )
+}
+
+/// A failure reason with the declaration-specific parts removed, so equal causes group.
+fn reason_class(reason: &str) -> String {
+    let mut out = String::new();
+    let mut in_quote = false;
+    for ch in reason.chars() {
+        match ch {
+            '\'' | '`' | '"' => {
+                in_quote = !in_quote;
+                if in_quote {
+                    out.push('_');
+                }
+            }
+            _ if in_quote => {}
+            c if c.is_ascii_digit() => {
+                if !out.ends_with('#') {
+                    out.push('#');
+                }
+            }
+            c => out.push(c),
+        }
+        if out.len() >= 110 {
+            break;
+        }
+    }
+    out
+}
+
+/// One native attempt at `name` in `file`: environment of the declarations before it, derivation,
+/// one run of the book in the interpreter. A panic is a failure with its message.
+fn cone_native_once(
+    file: &LeanExportFile,
+    name: &str,
+    lvls: &[u64],
+    policy: AxiomPolicy,
+    cone_env: bool,
+) -> Result<ConeNative, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let t0 = Instant::now();
+        let env = HolographicExportEnv::from_trusted_lean_export_prefix_for_target_with_policy(file, name, lvls, policy)
+            .map_err(|e| format!("prefix environment: {e:?}"))?;
+        let env_ms = t0.elapsed().as_secs_f64() * 1e3;
+        let t1 = Instant::now();
+        let comp = ZoleanDerivationCompiler::compile_poly_theorem_with_options(&env, file, name, lvls, None, false)
+            .map_err(|e| format!("compile: {e:?}"))?;
+        let compile_ms = t1.elapsed().as_secs_f64() * 1e3;
+        let t2 = Instant::now();
+        let (exec, _) = comp.witness.execute(&env.holo).map_err(|e| format!("execute: {e:?}"))?;
+        let exec_ms = t2.elapsed().as_secs_f64() * 1e3;
+        let (acts, _, hashes, _) = format_exec_summary(&exec);
+        Ok::<_, String>(ConeNative {
+            env_entries: env.holo.entries.len(),
+            env_ms,
+            compile_ms,
+            exec_ms,
+            facts: comp.stats.facts_pruned,
+            acts,
+            hashes,
+            cone_env,
+        })
+    }))
+    .unwrap_or_else(|p| {
+        let msg = p
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| p.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+            .unwrap_or_else(|| "panic".to_owned());
+        Err(format!("panic: {msg}"))
+    })
+}
+
+/// The constants an expression mentions.
+fn expr_consts(file: &LeanExportFile, root: u32, seen: &mut HashSet<u32>, out: &mut HashSet<u32>) {
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        match file.exprs.get(&id) {
+            Some(ExportExpr::Const(n, _)) => {
+                out.insert(*n);
+            }
+            Some(ExportExpr::App(f, a)) => stack.extend([*f, *a]),
+            Some(ExportExpr::Lam { ty, body, .. }) | Some(ExportExpr::ForallE { ty, body, .. }) => {
+                stack.extend([*ty, *body])
+            }
+            Some(ExportExpr::LetE { ty, val, body, .. }) => stack.extend([*ty, *val, *body]),
+            Some(ExportExpr::Proj { struct_name, expr, .. }) => {
+                out.insert(*struct_name);
+                stack.push(*expr);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Regime `cone`: a table of one `.export`, one row per `#DEF`/`#THM`.
+///
+/// Native pass (every `#DEF`/`#THM`, in parallel): build the environment of the declarations
+/// strictly before it, compile its body to a derivation, and run the book on it in the Rust
+/// interpreter. A declaration that does not get through is listed with its reason; nothing is
+/// skipped silently and a failure does not stop the run. That pass is not a proof.
+///
+/// `--env cone` builds each environment from the declaration's own dependency cone (what its type
+/// and value reach, the recursors of the inductive types among them, and the constants the loader
+/// names itself for literals, quotients and the standard axioms) instead of every declaration
+/// before it in the file. The root is then that of a smaller environment, and building it does not
+/// grow with the position in the file. A declaration that fails under its cone is tried again
+/// under the whole prefix, so `--env cone` never lowers the pass count.
+///
+/// Proof pass (`--prove`): a Standard128 hiding proof of each selected declaration against that
+/// same prefix environment, verified against the type the `.export` states. Times are per
+/// declaration; the prover uses `DSIG_THREADS` workers.
+///
+/// Targets (`--targets`, `--targets-file`): for each named declaration, its own row and its cone
+/// (every `#DEF`/`#THM` it reaches through the constants its type and value mention, through
+/// inductive types to their constructors and recursors). "Cone covered" means every `#DEF`/`#THM`
+/// of the cone got through the native pass: the declaration from first principles, relative only
+/// to `#AX` and to `#IND`/`#CTOR`/`#REC` headers, which this regime takes as given.
+fn run_regime_cone(file: &LeanExportFile, cli: &Cli) {
+    println!("\n======================================================================");
+    println!("REGIME cone — one row per #DEF/#THM, each against the declarations before it");
+    println!("======================================================================");
+    print_trust(
+        "per #DEF/#THM: its body has its stated type in the environment of the declarations \
+         strictly before it (level-0 instance for a universe-polymorphic one). Native rows are \
+         interpreter runs; proved rows carry a verified Standard128 hiding certificate",
+        &[
+            "soundness of the zklean_semvm book as a CIC checker",
+            "every #IND/#CTOR/#REC header and recursor rule, every #AX and #QUOT, by its stated type",
+            "the .export file is what Lean's kernel exported",
+            "for rows that are only native: this program",
+        ],
+    );
+
+    // Declarations by name id, and the #DEF/#THM rows.
+    let mut decl_of_name: HashMap<u32, usize> = HashMap::new();
+    for (i, d) in file.decls.iter().enumerate() {
+        if let Some(n) = d.name() {
+            decl_of_name.insert(n, i);
+        }
+    }
+    let mut rows: Vec<(usize, String, &'static str, usize)> = Vec::new();
+    let (mut n_ind, mut n_ctor, mut n_rec, mut n_ax, mut n_quot, mut n_opaque) = (0, 0, 0, 0, 0, 0);
+    for (i, d) in file.decls.iter().enumerate() {
+        match d {
+            ExportDecl::Thm { name, lparams, .. } => {
+                rows.push((i, file.name_str(*name).expect("name").to_owned(), "thm", lparams.len()))
+            }
+            ExportDecl::Def { name, lparams, .. } => {
+                rows.push((i, file.name_str(*name).expect("name").to_owned(), "def", lparams.len()))
+            }
+            ExportDecl::Inductive { .. } => n_ind += 1,
+            ExportDecl::Ctor { .. } => n_ctor += 1,
+            ExportDecl::Recursor { .. } => n_rec += 1,
+            ExportDecl::Axiom { .. } => n_ax += 1,
+            ExportDecl::QuotPrim { .. } | ExportDecl::QuotBundle => n_quot += 1,
+            ExportDecl::Opaque { .. } => n_opaque += 1,
+        }
+    }
+    let n_thm = rows.iter().filter(|r| r.2 == "thm").count();
+    let n_poly = rows.iter().filter(|r| r.3 > 0).count();
+    println!(
+        "  declarations   : {} = {} #DEF + {} #THM checked ({} universe-polymorphic, at level 0) | taken as given: #IND={n_ind} #CTOR={n_ctor} #REC={n_rec} #AX={n_ax} #QUOT={n_quot} #OPAQUE={n_opaque}",
+        file.decls.len(),
+        rows.len() - n_thm,
+        n_thm,
+        n_poly,
+    );
+
+    let policy = if cli.declared_axioms { AxiomPolicy::Declared } else { AxiomPolicy::StdOnly };
+    println!(
+        "  axioms         : {}",
+        if cli.declared_axioms {
+            "every #AX of the file is admitted by its type (public assumptions under each root); sorryAx refused"
+        } else {
+            "propext, Classical.choice, Quot.sound only; a declaration after any other #AX has no environment"
+        }
+    );
+
+    // ---- Dependency graph of the file's declarations ----
+    let mut deps: Vec<Vec<usize>> = Vec::with_capacity(file.decls.len());
+    for (i, d) in file.decls.iter().enumerate() {
+        let mut names: HashSet<u32> = HashSet::new();
+        let mut seen: HashSet<u32> = HashSet::new();
+        let mut extra: Vec<usize> = Vec::new();
+        match d {
+            ExportDecl::Def { ty, val, .. } | ExportDecl::Thm { ty, val, .. } | ExportDecl::Opaque { ty, val, .. } => {
+                expr_consts(file, *ty, &mut seen, &mut names);
+                expr_consts(file, *val, &mut seen, &mut names);
+            }
+            ExportDecl::Axiom { ty, .. } | ExportDecl::QuotPrim { ty, .. } | ExportDecl::Ctor { ty, .. } => {
+                expr_consts(file, *ty, &mut seen, &mut names)
+            }
+            ExportDecl::Inductive { ty, ctors, all, .. } => {
+                expr_consts(file, *ty, &mut seen, &mut names);
+                names.extend(ctors.iter().copied());
+                names.extend(all.iter().copied());
+                // The recursors: projections and matches are lowered to them.
+                for a in all {
+                    if let Ok(s) = file.name_str(*a) {
+                        extra.extend(file.decl_index(&format!("{s}.rec")));
+                    }
+                }
+            }
+            ExportDecl::Recursor { ty, rules, .. } => {
+                expr_consts(file, *ty, &mut seen, &mut names);
+                for r in rules {
+                    if let Some(rule) = file.rec_rules.get(r) {
+                        expr_consts(file, rule.rhs, &mut seen, &mut names);
+                    }
+                }
+            }
+            ExportDecl::QuotBundle => {}
+        }
+        let mut dv: Vec<usize> = names.iter().filter_map(|n| decl_of_name.get(n).copied()).chain(extra).filter(|&j| j != i).collect();
+        dv.sort_unstable();
+        dv.dedup();
+        deps.push(dv);
+    }
+    let closure = |roots: &[usize]| -> HashSet<usize> {
+        let mut cone: HashSet<usize> = HashSet::new();
+        let mut stack: Vec<usize> = roots.to_vec();
+        while let Some(i) = stack.pop() {
+            if cone.insert(i) {
+                stack.extend(deps[i].iter().copied());
+            }
+        }
+        cone
+    };
+    // What the loader and the derivation compiler look up by name, whatever the target mentions.
+    let base_roots: Vec<usize> = [
+        "Nat", "Nat.zero", "Nat.succ", "Nat.add", "Nat.mul", "Nat.rec", "OfNat", "OfNat.ofNat", "instOfNatNat",
+        "String", "String.ofList", "Char", "Char.ofNat", "List", "List.nil", "List.cons", "Eq", "Iff", "Nonempty",
+        "propext", "Classical.choice", "Quot.sound", "Quot", "Quot.mk", "Quot.lift", "Quot.ind",
+    ]
+    .iter()
+    .filter_map(|n| file.decl_index(n))
+    .collect();
+    let mut base: Vec<usize> = closure(&base_roots).into_iter().collect();
+    base.extend(file.decls.iter().enumerate().filter(|(_, d)| matches!(d, ExportDecl::QuotBundle)).map(|(i, _)| i));
+    // The declarations of `di`'s own environment under `--env cone`, with `di` last.
+    let keep_of = |di: usize| -> Vec<usize> {
+        let mut k: Vec<usize> = closure(&[di]).into_iter().chain(base.iter().copied()).filter(|&j| j <= di).collect();
+        k.sort_unstable();
+        k.dedup();
+        k
+    };
+
+    // ---- Native pass ----
+    let n_workers = env::var("DSIG_THREADS")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()).min(12));
+    let t_all = Instant::now();
+    let next_idx = AtomicUsize::new(0);
+    let done_cnt = AtomicUsize::new(0);
+    let results: Mutex<Vec<(usize, Result<ConeNative, String>)>> = Mutex::new(Vec::with_capacity(rows.len()));
+    std::thread::scope(|scope| {
+        for _ in 0..n_workers {
+            std::thread::Builder::new()
+                .stack_size(256 * 1024 * 1024)
+                .spawn_scoped(scope, || {
+                    let mut local = Vec::new();
+                    loop {
+                        let r = next_idx.fetch_add(1, Ordering::Relaxed);
+                        if r >= rows.len() {
+                            break;
+                        }
+                        let (_, ref name, _, n_lp) = rows[r];
+                        let lvls = vec![0u64; n_lp];
+                        let di = rows[r].0;
+                        let mut res = Err(String::new());
+                        if cli.cone_env {
+                            let sub = file.restricted_to(&keep_of(di));
+                            res = cone_native_once(&sub, name, &lvls, policy, true);
+                        }
+                        if res.is_err() {
+                            res = cone_native_once(file, name, &lvls, policy, false);
+                        }
+                        local.push((r, res));
+                        let d = done_cnt.fetch_add(1, Ordering::Relaxed) + 1;
+                        if d % 500 == 0 || d == rows.len() {
+                            println!("  [cone native ({n_workers}T) {d}/{}] elapsed={:.1}s", rows.len(), t_all.elapsed().as_secs_f64());
+                        }
+                    }
+                    results.lock().unwrap().extend(local);
+                })
+                .expect("spawn cone worker");
+        }
+    });
+    let mut native: Vec<Option<Result<ConeNative, String>>> = vec![None; rows.len()];
+    for (r, res) in results.into_inner().unwrap() {
+        native[r] = Some(res);
+    }
+    let native: Vec<Result<ConeNative, String>> = native.into_iter().map(|o| o.expect("row result")).collect();
+    let native_s = t_all.elapsed().as_secs_f64();
+
+    let n_ok = native.iter().filter(|r| r.is_ok()).count();
+    let ok_thm = rows.iter().zip(&native).filter(|(r, n)| r.2 == "thm" && n.is_ok()).count();
+    println!(
+        "  NATIVE (not a proof, {n_workers}T, {native_s:.1} s): {n_ok}/{} #DEF/#THM pass ({:.1}%) | #THM {ok_thm}/{n_thm} ({:.1}%) | #DEF {}/{} ({:.1}%)",
+        rows.len(),
+        100.0 * n_ok as f64 / rows.len().max(1) as f64,
+        100.0 * ok_thm as f64 / n_thm.max(1) as f64,
+        n_ok - ok_thm,
+        rows.len() - n_thm,
+        100.0 * (n_ok - ok_thm) as f64 / (rows.len() - n_thm).max(1) as f64,
+    );
+    if cli.cone_env {
+        let in_cone = native.iter().flatten().filter(|n| n.cone_env).count();
+        println!(
+            "  environments   : {in_cone} checked under their own cone, {} under the whole prefix after the cone attempt failed",
+            n_ok - in_cone,
+        );
+    }
+    let mut v: Vec<f64> = native.iter().flatten().map(|n| n.env_entries as f64).collect();
+    println!("  {}", quantile_line("environment entries (Merkle leaves)", "", &mut v));
+    let mut by_reason: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+    for (r, n) in rows.iter().zip(&native) {
+        if let Err(e) = n {
+            by_reason.entry(reason_class(e)).or_default().push(r.1.as_str());
+        }
+    }
+    let mut reasons: Vec<_> = by_reason.iter().collect();
+    reasons.sort_by_key(|(_, v)| std::cmp::Reverse(v.len()));
+    for (reason, names) in &reasons {
+        println!("    [fail x{}] {reason}", names.len());
+        println!("      e.g. {}", names.iter().take(4).cloned().collect::<Vec<_>>().join(", "));
+    }
+    let mut v: Vec<f64> = native.iter().flatten().map(|n| n.acts as f64).collect();
+    println!("  {}", quantile_line("native activations", "", &mut v));
+    let mut v: Vec<f64> = native.iter().flatten().map(|n| n.env_ms).collect();
+    println!("  {}", quantile_line("native prefix-environment build", "ms", &mut v));
+    let mut v: Vec<f64> = native.iter().flatten().map(|n| n.compile_ms).collect();
+    println!("  {}", quantile_line("native derivation compile", "ms", &mut v));
+    let mut v: Vec<f64> = native.iter().flatten().map(|n| n.exec_ms).collect();
+    println!("  {}", quantile_line("native book execution", "ms", &mut v));
+
+    // ---- Cones of the targets ----
+    let row_of_decl: HashMap<usize, usize> = rows.iter().enumerate().map(|(r, row)| (row.0, r)).collect();
+    struct TargetRow {
+        name: String,
+        row: Option<usize>,
+        cone_checked: usize,
+        cone_failed: usize,
+        cone_ax: usize,
+        cone_acts: usize,
+        first_fail: String,
+    }
+    let mut target_rows: Vec<TargetRow> = Vec::new();
+    let mut target_row_set: HashSet<usize> = HashSet::new();
+    for t in &cli.targets {
+        let Some(di) = file.decl_index(t) else {
+            target_rows.push(TargetRow { name: t.clone(), row: None, cone_checked: 0, cone_failed: 0, cone_ax: 0, cone_acts: 0, first_fail: "not in the .export".into() });
+            continue;
+        };
+        let cone = closure(&[di]);
+        let mut tr = TargetRow { name: t.clone(), row: row_of_decl.get(&di).copied(), cone_checked: 0, cone_failed: 0, cone_ax: 0, cone_acts: 0, first_fail: String::new() };
+        let mut members: Vec<usize> = cone.into_iter().collect();
+        members.sort_unstable();
+        for i in members {
+            if matches!(file.decls[i], ExportDecl::Axiom { .. }) {
+                tr.cone_ax += 1;
+            }
+            if let Some(&r) = row_of_decl.get(&i) {
+                tr.cone_checked += 1;
+                match &native[r] {
+                    Ok(n) => tr.cone_acts += n.acts,
+                    Err(e) => {
+                        tr.cone_failed += 1;
+                        if tr.first_fail.is_empty() {
+                            tr.first_fail = format!("{}: {}", rows[r].1, reason_class(e));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(r) = tr.row {
+            target_row_set.insert(r);
+        }
+        target_rows.push(tr);
+    }
+    if !cli.targets.is_empty() {
+        let present = target_rows.iter().filter(|t| t.row.is_some()).count();
+        let own_ok = target_rows.iter().filter(|t| t.row.is_some_and(|r| native[r].is_ok())).count();
+        let cone_ok = target_rows.iter().filter(|t| t.row.is_some_and(|r| native[r].is_ok()) && t.cone_failed == 0).count();
+        println!(
+            "  TARGETS        : {} named, {present} are #DEF/#THM of this export | own body passes: {own_ok} ({:.1}% of named, {:.1}% of present) | whole cone passes: {cone_ok} ({:.1}% of named, {:.1}% of present)",
+            cli.targets.len(),
+            100.0 * own_ok as f64 / cli.targets.len() as f64,
+            100.0 * own_ok as f64 / present.max(1) as f64,
+            100.0 * cone_ok as f64 / cli.targets.len() as f64,
+            100.0 * cone_ok as f64 / present.max(1) as f64,
+        );
+        let mut v: Vec<f64> = target_rows.iter().filter(|t| t.row.is_some()).map(|t| t.cone_checked as f64).collect();
+        println!("  {}", quantile_line("target cone size (#DEF+#THM)", "", &mut v));
+        let mut v: Vec<f64> = target_rows
+            .iter()
+            .filter(|t| t.row.is_some_and(|r| native[r].is_ok()) && t.cone_failed == 0)
+            .map(|t| t.cone_acts as f64)
+            .collect();
+        println!("  {}", quantile_line("covered-cone activations (whole cone)", "", &mut v));
+    }
+
+    // ---- Proof pass ----
+    let selected: Vec<usize> = match cli.prove_mode.as_str() {
+        "none" => Vec::new(),
+        _ if cli.skip_prove => Vec::new(),
+        "all" => (0..rows.len()).filter(|&r| native[r].is_ok()).collect(),
+        "targets" => {
+            let mut v: Vec<usize> = target_row_set.iter().copied().filter(|&r| native[r].is_ok()).collect();
+            v.sort_unstable();
+            v
+        }
+        m => {
+            let n: usize = m.strip_prefix("sample:").and_then(|s| s.parse().ok()).expect("--prove none|targets|all|sample:N");
+            let ok: Vec<usize> = (0..rows.len()).filter(|&r| native[r].is_ok()).collect();
+            let stride = (ok.len() / n.max(1)).max(1);
+            ok.into_iter().step_by(stride).collect()
+        }
+    };
+    let selected: Vec<usize> = selected.into_iter().enumerate().filter(|(k, _)| k % cli.shard.1 == cli.shard.0).map(|(_, r)| r).collect();
+    let mut proofs: HashMap<usize, ConeProof> = HashMap::new();
+    if !selected.is_empty() {
+        println!(
+            "  PROOFS         : {} declarations selected (--prove {}, shard {}/{}), Standard128 hiding, {} ProofCompiler",
+            selected.len(),
+            cli.prove_mode,
+            cli.shard.0,
+            cli.shard.1,
+            if cli.no_opt { "without" } else { "with" },
+        );
+        let opt = ProofCompiler::new();
+        let tp = Instant::now();
+        for (k, &r) in selected.iter().enumerate() {
+            let (_, ref name, _, n_lp) = rows[r];
+            let lvls = vec![0u64; n_lp];
+            let sub;
+            let file: &LeanExportFile = if native[r].as_ref().is_ok_and(|n| n.cone_env) {
+                sub = file.restricted_to(&keep_of(rows[r].0));
+                &sub
+            } else {
+                file
+            };
+            let env = HolographicExportEnv::from_trusted_lean_export_prefix_for_target_with_policy(file, name, &lvls, policy)
+                .unwrap_or_else(|e| panic!("cone {name}: prefix environment failed after the native pass built it: {e:?}"));
+            assert!(env.const_id(name).is_none(), "{name} must not be an entry of the environment it is checked in");
+            let comp = ZoleanDerivationCompiler::compile_poly_theorem_with_options(&env, file, name, &lvls, None, cli.enable_m1)
+                .unwrap_or_else(|e| panic!("cone {name}: compile failed after the native pass accepted it: {e:?}"));
+            let (goal, _) = expected_goal(&env, file, name, &comp);
+            let wit = if cli.no_opt {
+                comp.witness
+            } else {
+                opt.compile(&env.holo, &comp.witness)
+                    .unwrap_or_else(|e| panic!("cone {name}: ProofCompiler failed: {e:?}"))
+                    .0
+            };
+            let (exec, exec_goal) = wit.execute(&env.holo).unwrap_or_else(|e| panic!("cone {name}: execute failed: {e:?}"));
+            assert_eq!(exec_goal, goal, "cone {name}: executed goal is not the stated type");
+            let (acts, _, _, _) = format_exec_summary(&exec);
+            let rows_n = wit.levels.len() + wit.exprs.len() + wit.facts.len();
+            let t0 = Instant::now();
+            let cert = ZoleanCert::prove_zklean_zk(&env.holo, &wit, BinZkProfile::Standard128, [(k & 0xFF) as u8; 32])
+                .unwrap_or_else(|e| panic!("cone {name}: prove failed: {e:?}"));
+            let prove_ms = t0.elapsed().as_secs_f64() * 1e3;
+            assert_uniform_zk(&cert);
+            let bytes = cert.to_bytes();
+            let dec = ZoleanCert::from_bytes(&bytes).expect("decode cone certificate");
+            let t1 = Instant::now();
+            dec.verify_closed(&env.env_root(), &goal, BinZkProfile::Standard128, BinTarget::Qrom128)
+                .unwrap_or_else(|e| panic!("cone {name}: verify failed: {e:?}"));
+            let verify_ms = t1.elapsed().as_secs_f64() * 1e3;
+            println!(
+                "  [cone proof {}/{}] {name}: rows={rows_n} acts={acts} prove={prove_ms:.1} ms verify={verify_ms:.2} ms proof={} B | elapsed={:.1}s",
+                k + 1,
+                selected.len(),
+                bytes.len(),
+                tp.elapsed().as_secs_f64(),
+            );
+            proofs.insert(r, ConeProof { rows: rows_n, acts, prove_ms, verify_ms, bytes: bytes.len() });
+        }
+        let mut v: Vec<f64> = proofs.values().map(|p| p.prove_ms).collect();
+        println!("  {}", quantile_line("prove", "ms", &mut v));
+        let mut v: Vec<f64> = proofs.values().map(|p| p.verify_ms).collect();
+        println!("  {}", quantile_line("verify", "ms", &mut v));
+        let mut v: Vec<f64> = proofs.values().map(|p| p.bytes as f64).collect();
+        println!("  {}", quantile_line("proof size", "B", &mut v));
+        let mut v: Vec<f64> = proofs.values().map(|p| p.acts as f64).collect();
+        println!("  {}", quantile_line("proved activations", "", &mut v));
+        let acts: usize = proofs.values().map(|p| p.acts).sum();
+        let ms: f64 = proofs.values().map(|p| p.prove_ms).sum();
+        println!("  prover rate    : {:.0} activations/s over the proved declarations", acts as f64 / (ms / 1e3));
+        // A target whose whole cone was proved: the sum of its cone's separate proofs.
+        for t in &target_rows {
+            let Some(di) = file.decl_index(&t.name) else { continue };
+            let cone = closure(&[di]);
+            let members: Vec<usize> = cone.iter().filter_map(|i| row_of_decl.get(i).copied()).collect();
+            if !members.is_empty() && members.iter().all(|r| proofs.contains_key(r)) {
+                let (mut p, mut vf, mut b) = (0.0, 0.0, 0usize);
+                for r in &members {
+                    let pr = &proofs[r];
+                    p += pr.prove_ms;
+                    vf += pr.verify_ms;
+                    b += pr.bytes;
+                }
+                let own = t.row.map(|r| &proofs[&r]);
+                println!(
+                    "  [cone total] {}: {} #DEF/#THM proofs, {} #AX taken as given | prove={:.1} ms verify={:.2} ms proofs={} B | own proof: prove={:.1} ms verify={:.2} ms {} B",
+                    t.name,
+                    members.len(),
+                    t.cone_ax,
+                    p,
+                    vf,
+                    b,
+                    own.map_or(f64::NAN, |o| o.prove_ms),
+                    own.map_or(f64::NAN, |o| o.verify_ms),
+                    own.map_or(0, |o| o.bytes),
+                );
+            }
+        }
+    }
+
+    if let Some(path) = &cli.tsv {
+        let mut out = String::from(
+            "row\tname\tkind\tlparams\tstatus\treason\tenv\tenv_entries\tenv_ms\tcompile_ms\texec_ms\tfacts\tacts\thashes\tproved_rows\tproved_acts\tprove_ms\tverify_ms\tproof_bytes\n",
+        );
+        for (r, (row, n)) in rows.iter().zip(&native).enumerate() {
+            let _ = write!(out, "decl\t{}\t{}\t{}\t", row.1, row.2, row.3);
+            match n {
+                Ok(n) => {
+                    let _ = write!(out, "ok\t\t{}\t{}\t{:.3}\t{:.3}\t{:.3}\t{}\t{}\t{}", if n.cone_env { "cone" } else { "prefix" }, n.env_entries, n.env_ms, n.compile_ms, n.exec_ms, n.facts, n.acts, n.hashes);
+                }
+                Err(e) => {
+                    let _ = write!(out, "fail\t{}\t\t\t\t\t\t\t\t", e.replace(['\t', '\n'], " "));
+                }
+            }
+            match proofs.get(&r) {
+                Some(p) => {
+                    let _ = writeln!(out, "\t{}\t{}\t{:.3}\t{:.3}\t{}", p.rows, p.acts, p.prove_ms, p.verify_ms, p.bytes);
+                }
+                None => out.push_str("\t\t\t\t\t\n"),
+            }
+        }
+        for t in &target_rows {
+            let own = match t.row {
+                None => "absent",
+                Some(r) if native[r].is_ok() => "ok",
+                Some(_) => "fail",
+            };
+            let _ = writeln!(
+                out,
+                "target\t{}\t\t\t{own}\t{}\t\t{}\t\t\t\t{}\t{}\t\t\t\t\t\t",
+                t.name,
+                t.first_fail.replace(['\t', '\n'], " "),
+                t.cone_checked,
+                t.cone_failed,
+                t.cone_acts,
+            );
+        }
+        fs::write(path, out).unwrap_or_else(|e| panic!("failed to write {}: {e}", path.display()));
+        println!("  tsv            : {} (target rows: env_entries = cone #DEF+#THM, facts = cone failures, acts = cone activations)", path.display());
+    }
+}
+
 fn main() {
     let cli = parse_cli();
     let prog = zklean_semvm_program();
@@ -1094,6 +1769,11 @@ fn main() {
         file.exprs.len(),
         file.rec_rules.len(),
     );
+
+    if cli.regime == "cone" {
+        run_regime_cone(&file, &cli);
+        return;
+    }
 
     if cli.regime == "all" || cli.regime == "1" || cli.regime == "1b" {
         let t_env = Instant::now();

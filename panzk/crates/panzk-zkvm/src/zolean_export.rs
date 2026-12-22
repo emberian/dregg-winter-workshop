@@ -807,6 +807,30 @@ impl LeanExportFile {
             .ok_or_else(|| ZoleanError::InvalidWitness(format!("unknown name id {id}")))
     }
 
+    /// The same file with only the declarations at the positions `keep` (ascending), in their
+    /// order. The name, level and expression tables stay whole. A declaration that mentions one
+    /// that was dropped fails to load as a missing constant, so a caller that restricts a file to
+    /// a dependency cone learns of a cone that was too small.
+    pub fn restricted_to(&self, keep: &[usize]) -> LeanExportFile {
+        let decls: Vec<ExportDecl> = keep.iter().map(|&i| self.decls[i].clone()).collect();
+        let mut decl_by_name = HashMap::new();
+        for (di, d) in decls.iter().enumerate() {
+            if let Some(s) = d.name().and_then(|nid| self.name_str_cache.get(&nid)) {
+                decl_by_name.insert(s.clone(), di);
+            }
+        }
+        LeanExportFile {
+            format_version: self.format_version.clone(),
+            names: self.names.clone(),
+            levels: self.levels.clone(),
+            exprs: self.exprs.clone(),
+            rec_rules: self.rec_rules.clone(),
+            decls,
+            name_str_cache: self.name_str_cache.clone(),
+            decl_by_name,
+        }
+    }
+
     pub fn decl_index(&self, name: &str) -> Option<usize> {
         self.decl_by_name.get(name).copied()
     }
@@ -1965,6 +1989,12 @@ pub enum AxiomPolicy {
     /// (with structural type verification against [`StdAxiomKind`]); `sorryAx` and all custom `#AX`
     /// declarations are unconditionally rejected.
     StdOnly,
+    /// The three standard axioms as under [`AxiomPolicy::StdOnly`], and every other `#AX` of the
+    /// file by its stated type: a typing leaf that nothing unfolds, exactly as an earlier theorem
+    /// enters the environment. `sorryAx` is still refused. The environment root then commits to
+    /// those axioms, so they are public assumptions of every certificate checked against it; a
+    /// receiver that builds its root this way has accepted them.
+    Declared,
 }
 
 #[derive(Clone, Debug)]
@@ -2159,9 +2189,25 @@ impl HolographicExportEnv {
         decl_name: &str,
         lvl_args: &[u64],
     ) -> Result<Self, ZoleanError> {
+        Self::from_trusted_lean_export_prefix_for_target_with_policy(
+            file,
+            decl_name,
+            lvl_args,
+            AxiomPolicy::StdOnly,
+        )
+    }
+
+    /// [`Self::from_trusted_lean_export_prefix_for_target`] under a stated [`AxiomPolicy`].
+    pub fn from_trusted_lean_export_prefix_for_target_with_policy(
+        file: &LeanExportFile,
+        decl_name: &str,
+        lvl_args: &[u64],
+        policy: AxiomPolicy,
+    ) -> Result<Self, ZoleanError> {
         Self::from_trusted_lean_export_with_config(
             file,
             ExportEnvConfig {
+                policy,
                 stop_before: Some(decl_name.to_owned()),
                 check_targets: vec![(decl_name.to_owned(), lvl_args.to_vec())],
                 ..ExportEnvConfig::default()
@@ -2492,14 +2538,20 @@ impl HolographicExportEnv {
                     let s = file.name_str(*name)?;
                     let const_id = name_to_const_id[s];
                     let ty_e = lower_export_expr(file, *ty, lparams, &name_to_const_id, &mut arena)?;
-                    let std_ax = Self::validate_std_axiom(
-                        s,
-                        lparams.len(),
-                        ty_e,
-                        &arena,
-                        &name_to_const_id,
-                        cfg.policy,
-                    )?;
+                    let declared = cfg.policy == AxiomPolicy::Declared
+                        && !matches!(s, "sorryAx" | "propext" | "Classical.choice" | "Quot.sound");
+                    let kind = if declared {
+                        CompiledDeclKind::Thm
+                    } else {
+                        CompiledDeclKind::StdAxiom(Self::validate_std_axiom(
+                            s,
+                            lparams.len(),
+                            ty_e,
+                            &arena,
+                            &name_to_const_id,
+                            cfg.policy,
+                        )?)
+                    };
                     decls.insert(
                         const_id,
                         CompiledDecl {
@@ -2507,7 +2559,7 @@ impl HolographicExportEnv {
                             const_id,
                             num_lparams: lparams.len() as u8,
                             ty: ty_e,
-                            kind: CompiledDeclKind::StdAxiom(std_ax),
+                            kind,
                         },
                     );
                     decl_order.push(const_id);
@@ -3153,7 +3205,7 @@ impl HolographicExportEnv {
             return Err(ZoleanError::SorryAxiomRefused);
         }
         match policy {
-            AxiomPolicy::StdOnly => {}
+            AxiomPolicy::StdOnly | AxiomPolicy::Declared => {}
         }
         match name {
             "propext" => {
