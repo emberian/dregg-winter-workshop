@@ -486,12 +486,14 @@ def ZkLeanTableSlotCertified (mem : Heap) (bundlePtr : BitVec 64) (CallOk : SRec
       else if kind = 2 then (mem (arrsPtr + 1#64)).1
       else (mem (arrsPtr + 1#64)).2
     let (regId, itemPtr) := mem (arr + BitVec.ofNat 64 idx)
-    (kind = 0 → regId = 5#64 ∧ ∃ f1 cp f2, CallOk ⟨regId, itemPtr, bundlePtr, f1, cp, f2, 0#64, []⟩ ∧
+    (kind = 0 → regId = 5#64 ∧ ((mem itemPtr).1 &&& 0xFFFFFFFF#64) = BitVec.ofNat 64 idx ∧
+      ∃ f1 cp f2, CallOk ⟨regId, itemPtr, bundlePtr, f1, cp, f2, 0#64, []⟩ ∧
       let tabDPtr := (mem ((mem (bundlePtr + 2#64)).1 + BitVec.ofNat 64 idx)).2
       tabDPtr.getLsbD 0 = false ∧
       readHash4 mem (mem cp).1 = readHash4 mem tabDPtr ∧
       readHash4 mem (mem cp).2 = readHash4 mem (tabDPtr + 2#64)) ∧
-    (kind = 1 → (regId = 6#64 ∨ regId = 7#64) ∧ ∃ f1 cp f2, CallOk ⟨regId, itemPtr, bundlePtr, f1, cp, f2, 0#64, []⟩ ∧
+    (kind = 1 → (regId = 6#64 ∨ regId = 7#64) ∧ ((mem itemPtr).1 &&& 0xFFFFFFFF#64) = BitVec.ofNat 64 idx ∧
+      ∃ f1 cp f2, CallOk ⟨regId, itemPtr, bundlePtr, f1, cp, f2, 0#64, []⟩ ∧
       let tabDPtr := (mem ((mem (bundlePtr + 2#64)).2 + BitVec.ofNat 64 idx)).2
       tabDPtr.getLsbD 0 = false ∧
       readHash4 mem (mem cp).1 = readHash4 mem tabDPtr ∧
@@ -606,10 +608,10 @@ theorem zlBuildTableTree_range_sound
     subst hIdxEq
     have hLeaf := hV.2.2.2.2.2.2 rfl (hCntEq ▸ hltCnt)
     refine ⟨fun hk0 => ?_, fun hk1 => ?_, fun hk2 => ?_⟩
-    · obtain ⟨hr, _, f1, cp, f2, hc, hrest⟩ := hLeaf.1 hk0
-      exact ⟨hr, f1, cp, f2, hc, hrest⟩
-    · obtain ⟨hr, _, f1, cp, f2, hc, hrest⟩ := hLeaf.2.1 hk1
-      exact ⟨hr, f1, cp, f2, hc, hrest⟩
+    · obtain ⟨hr, hix, f1, cp, f2, hc, hrest⟩ := hLeaf.1 hk0
+      exact ⟨hr, hix, f1, cp, f2, hc, hrest⟩
+    · obtain ⟨hr, hix, f1, cp, f2, hc, hrest⟩ := hLeaf.2.1 hk1
+      exact ⟨hr, hix, f1, cp, f2, hc, hrest⟩
     · exact hLeaf.2.2 hk2
   | d + 1, baseIdx, hd, hbound, hV, hCntEq => by
     have hb31 : baseIdx < 2 ^ 31 :=

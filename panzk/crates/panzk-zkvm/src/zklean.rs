@@ -5,7 +5,7 @@
 /// `ZLWIT` v1: the flat tables of `fun n => @Eq.refl.{1} Nat n` proving
 /// `∀ n : Nat, @Eq.{1} Nat (Nat.rec.{1} (fun _ => Nat) n (fun _ ih => Nat.succ ih) Nat.zero) n`.
 pub const DEFAULT_WIT: &str = include_str!("../artifacts/zklean_default.zlwit");
-pub const DEFAULT_WIT_SHA256: &str = "5cb7d0b0ff0eed61632a8febc9652d120ae78a187aced02d2a95c630a88430d2";
+pub const DEFAULT_WIT_SHA256: &str = "d95e47510090a07eda2a7384c3fb33c3b1e2774d83a07e8f093ba1b3472f9930";
 
 /// `ZLFACE` v1: the public prefix of every statement over the bushel upgrade floor of
 /// `PanZk.ZkLean.UpgradeFloor` (its interface: the reference transition, `Refines`, `Live`,

@@ -214,6 +214,9 @@ import PanZk.ZkLean.InductiveSynth
 import PanZk.ZkLean.ConvCert
 import PanZk.ZkLean.TypeCheckCert
 import PanZk.ZkLean.Teeth
+import PanZk.ZkLean.TypedConvTeeth
+import PanZk.ZkLean.RawConv
+import PanZk.ZkLean.PtrCache
 import PanZk.ZkLean.SlabEmit
 import PanZk.ZkLean.SlabWitness
 import PanZk.ZkLean.LeanExport
@@ -255,7 +258,11 @@ import PanZk.Pool.Pool5JoinSplitEvmPortsQuarter
 import PanZk.Bushel.DefeasibleReasonsAndIntention
 import PanZk.Zkvm.SemDsl
 import PanZk.Zkvm.EqSatAndCfgBooks
+import PanZk.ZkLean.CertScaffolding
+import PanZk.ZkLean.ProofDag
+import PanZk.ZkLean.UpgradePolicyProgram
 import PanZk.ZkLean.ProofCompiler
+import PanZk.ZkLean.PolicyProofLink
 import PanZk.Zkvm.SemBookWP
 import PanZk.ZkLean.SemVmBookPins
 import PanZk.ZkLean.SemVmBookTraps

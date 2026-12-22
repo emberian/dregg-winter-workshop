@@ -422,3 +422,5 @@ vfhe1	dsig-lattice-pcs	lib	-	conf_transfer lnp_lite	light	-	-
 ssq9-mldsa-dovetail	dsig-lattice-pcs	lib	keccak	dovetail	light	-	-
 ssq9-mldsa-dovetail	dsig-realcrypto	lib	-	mldsa65_dovetail	light	-	-
 gpu2-bit-outerlab	dsig-lattice-pcs	lib	vulkan	gpu:: dovetail_lift:: fastbool_packed_sumcheck	light	-	-
+zolean-typed	panzk-zkvm	test:zklean_conversion_typing	-	-	light	-	--nocapture
+zolean-typed	panzk-zkvm	lib	-	zolean_export:: rule_regions_take_their_own_tier merkle_paths_of_one_tree zklean_pinned_tables zolean_book_digests	light	-	-

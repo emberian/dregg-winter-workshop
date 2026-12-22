@@ -15,14 +15,42 @@ def common : List CompiledNode := [
   ⟨[], Teeth.typeS, .sort .zero⟩,
   ⟨ctx, propTy, .fvar 0⟩,
   ⟨.cdecl 1 (.fvar 0) :: ctx, .fvar 0, .fvar 1⟩,
-  ⟨ctx, implSelf (.fvar 0), .lam 1 1 (.steps []) 2⟩,
-  ⟨[], identityTy, .lam 0 0 (.steps []) 3⟩]
+  ⟨ctx, implSelf (.fvar 0), .lam 1 1 2⟩,
+  ⟨[], identityTy, .lam 0 0 3⟩]
 
 def specialize (n i : Nat) : List CompiledNode :=
   let g := implSelf (.const n [])
   [⟨[], propTy, .const n []⟩,
-   ⟨[], g, .spine ⟨4, identityTy, .join [] [] identityTy,
-     [.explicit i (.join [] [] propTy)], .join [] [] g⟩⟩]
+   ⟨[], g, .spine ⟨4, [.explicit i]⟩⟩]
+
+/-! In the context `x : (fun P : Prop => P) False` one equation moves two typings of `x`. -/
+
+def falseE := Expr.const 20 []
+def idFalse := Expr.app (.lam propTy (.bvar 0)) falseE
+def local_ := [LDecl.cdecl 1 idFalse]
+
+def converted : List CompiledNode := [
+  ⟨local_, Teeth.typeS, .sort .zero⟩,
+  ⟨.cdecl 0 propTy :: local_, propTy, .fvar 0⟩,
+  ⟨local_, .forallE propTy propTy, .lam 0 0 1⟩,
+  ⟨local_, propTy, .const 20 []⟩,
+  ⟨local_, propTy, .beta 2 3⟩,
+  ⟨local_, idFalse, .fvar 1⟩,
+  ⟨local_, falseE, .convJoin 5 4⟩]
+
+def conversions : Bool := Id.run do
+  let p : Prefix theory (.empty theory) := empty
+  let some a := advance p converted | return false
+  let next (A : Expr) (r : CompiledRule) := (advance a [⟨local_, A, r⟩]).isSome
+  return next falseE (.convJoin 5 4) &&
+    -- the equation starts at another type, or runs the other way
+    !(next falseE (.convJoin 3 4)) && !(next idFalse (.convJoin 6 4)) &&
+    -- a typing is not an equation, and the stated type is compared
+    !(next falseE (.convJoin 5 3)) && !(next idFalse (.convJoin 5 4)) &&
+    -- congruence needs a function type whose domain is the argument's type
+    !(next propTy (.congApp 4 4))
+
+#guard conversions
 
 def controls : Bool := Id.run do
   let p : Prefix theory (.empty theory) := empty

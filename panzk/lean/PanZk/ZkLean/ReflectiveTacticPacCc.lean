@@ -1628,18 +1628,20 @@ theorem ccBook_sound {heap : BitVec 64 → BitVec 64 × BitVec 64}
   exact cc_rep_eq_implies_equiv nodes hyps _ _
     (fun v hv => hValidAll v (by rw [hu0]; exact Nat.zero_le v) hv) hsLt htLt hRepEq
 
-/-- **Master Theorem 4B (`ccBook_defEq_sound` — Lift into Lean 4 Kernel `PanZk.ZkLean.DefEq`):** -/
+/-- An accepted congruence-closure run over a typed DAG (`CcTyping`), with hypotheses that are
+kernel equations, gives the kernel equation of the queried nodes, at their common type. -/
 theorem ccBook_defEq_sound {heap : BitVec 64 → BitVec 64 × BitVec 64}
     {sponge : List (BitVec 64) → Prop} {r : SRec}
     {nodes : List CcNode} {hyps : List (Nat × Nat)} {s t : Nat}
-    (T : PanZk.ZkLean.TCtx) (Γ : PanZk.ZkLean.LCtx) (interp : Nat → PanZk.ZkLean.Expr)
-    (happ : ∀ u f a, nodes[u]? = some (.app f a) → interp u = .app (interp f) (interp a))
-    (hhyps : ∀ p ∈ hyps, PanZk.ZkLean.DefEq T Γ (interp p.1) (interp p.2))
+    (T : PanZk.ZkLean.TCtx) (Γ : PanZk.ZkLean.LCtx) (interp ty : Nat → PanZk.ZkLean.Expr)
+    (htyped : CcTyping T Γ nodes interp ty)
+    (hhyps : ∀ p ∈ hyps, ty p.1 = ty p.2 ∧
+      PanZk.ZkLean.DefEq T Γ (interp p.1) (interp p.2) (ty p.1))
     (hbook : BookSem reflectiveTacticsSemBook heap sponge r)
     (hreg : r.region = 10#64) (hst : r.status = 0#64) (hu0 : r.arg0 = 0#64)
     (hprob : CcProblemAt heap r.arg1 nodes hyps s t) :
-    PanZk.ZkLean.DefEq T Γ (interp s) (interp t) :=
-  equivRel_implies_defEq T Γ nodes hyps interp happ hhyps (ccBook_sound hbook hreg hst hu0 hprob)
+    ty s = ty t ∧ PanZk.ZkLean.DefEq T Γ (interp s) (interp t) (ty s) :=
+  equivRel_implies_defEq T Γ nodes hyps interp ty htyped hhyps (ccBook_sound hbook hreg hst hu0 hprob)
 
 /-- **Negative Falsifiability Tooth 4A (`tooth_cc_unrelated_terms_refuted`):**
 With `nodes = [atom 0, atom 1, atom 2]` and `hyps = [(0, 1)]`, query `(0, 2)` CANNOT be accepted

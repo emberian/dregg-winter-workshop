@@ -7,7 +7,7 @@
 //!   1. Bottom-up structural universe-level & expression DAG hash-consing + reflexive
 //!      `TyConv` / `Symm` / `Trans` / `CongApp` scaffolding elimination;
 //!   2. `CertCut` computational reflection: collapses multi-step `Nat.add` / `Nat.mul` conversion
-//!      chains into 1-row `R_14` (`ZoleanFactRule::NatArith`) steps and replaces closed decidable
+//!      chains whose left side has a typing row into 1-row `R_14` (`ZoleanFactRule::NatArith`) steps and replaces closed decidable
 //!      sub-proofs matching registered [`CertCutRule`]s with constant-size authenticated citations;
 //!   3. `Prop`-irrelevant minimum-cost sub-DAG quotienting (`quotientPropDag`) across non-dependent
 //!      `TyApp` (`ModusPonens`) and `CloseEmptyCtx` proof arguments;
@@ -29,7 +29,7 @@ use crate::sem_vm::{
     SemHidingPolicy, SemProveOptions,
 };
 use crate::zolean::{
-    BusPortDir, DOM_EXPR_NODE, DOM_LVL_NODE, EMPTY_CTX_SENTINEL, HolographicEnv, UpgradeCode,
+    BusPortDir, DOM_EXPR_NODE, DOM_LVL_NODE, EMPTY_CTX_SENTINEL, HolographicEnv, IMPORT_FVAR_BASE, UpgradeCode,
     ZOLEAN_PROP_BUS_SCHEMA, ZoleanBusWitness, ZoleanCert, ZoleanDeclKind, ZoleanEnvEntry,
     ZoleanError, ZoleanExprKind, ZoleanFactRule, ZoleanFactStep, ZoleanLevelKind, ZoleanWitness,
     ts12, verify_linked_modus_ponens_chain,
@@ -222,6 +222,7 @@ impl ProofCompiler {
         if let Some((_, nat_cfg)) = wit.nat_env_idx {
             let add_id = nat_cfg[3];
             let mul_id = nat_cfg[4];
+            let typings = Typings::new(&wit.facts);
             for fi in 0..wit.facts.len() {
                 let f = &wit.facts[fi];
                 if f.cls != 0 || matches!(f.rule, ZoleanFactRule::NatArith { .. }) {
@@ -231,15 +232,8 @@ impl ProofCompiler {
                     match_nat_arith_eq(&wit.levels, &wit.exprs, add_id, mul_id, f.a_expr, f.b_expr)
                 {
                     if ok {
-                        let ctx_prem = if f.g_ctx == EMPTY_CTX_SENTINEL {
-                            None
-                        } else {
-                            Some(f.g_ctx as usize)
-                        };
-                        wit.facts[fi].c_field = 0;
-                        wit.facts[fi].f3_lo = 0;
-                        wit.facts[fi].f3_hi = 0;
-                        wit.facts[fi].rule = ZoleanFactRule::NatArith { is_mul, ctx_prem };
+                        let Some(t) = typings.left_side(f, fi) else { continue };
+                        wit.facts[fi].rule = ZoleanFactRule::NatArith { is_mul, lhs_ty: Some(t) };
                         cuts += 1;
                     }
                 }
@@ -353,7 +347,7 @@ impl ProofCompiler {
                     }
                     let h_expr = intern_expr(
                         &mut wit.exprs,
-                        ZoleanExprKind::Fvar(950_000 + port_idx as u64),
+                        ZoleanExprKind::Fvar(u64::from(IMPORT_FVAR_BASE) + port_idx as u64),
                     );
                     let use_idx = wit.facts.len();
                     wit.facts.push(ZoleanFactStep {
@@ -549,6 +543,12 @@ fn hash_cons_levels_and_exprs(wit: &mut ZoleanWitness) {
     remap_witness_expr_and_lvl_handles(wit, &l_map, &e_map);
 }
 
+/// Whether a fact's `c_field` is an expression handle (its type in class 0). In class 4 the argument
+/// slot of a lift or an abstraction holds 0.
+fn c_is_expr(f: &ZoleanFactStep) -> bool {
+    matches!(f.cls, 0 | 4..=6)
+}
+
 fn remap_witness_expr_and_lvl_handles(wit: &mut ZoleanWitness, l_map: &[u32], e_map: &[u32]) {
     let me = |idx: u32| -> u32 { e_map.get(idx as usize).copied().unwrap_or(0) };
     let ml = |idx: u32| -> u32 { l_map.get(idx as usize).copied().unwrap_or(0) };
@@ -561,13 +561,11 @@ fn remap_witness_expr_and_lvl_handles(wit: &mut ZoleanWitness, l_map: &[u32], e_
     for f in &mut wit.facts {
         f.a_expr = me(f.a_expr);
         f.b_expr = me(f.b_expr);
-        if f.cls != 2 {
-            // For `cls == 8`/`7` `c_field` is `0`; for `cls == 6` (`CiteRecSchema`) or `cls == 4/5` (`Op*`/`IStep`) `c_field` is an expr handle!
-            if matches!(f.cls, 4..=6) {
-                f.c_field = me(f.c_field);
-            }
+        if c_is_expr(f) {
+            f.c_field = me(f.c_field);
         }
         match &mut f.rule {
+            ZoleanFactRule::CiteEnvCanon { canon_ulst, .. } => *canon_ulst = ml(*canon_ulst),
             ZoleanFactRule::CongSubstApp { e1, e2, e3, l1, l2, .. } => {
                 *e1 = me(*e1);
                 if let Some(x) = e2 {
@@ -909,69 +907,42 @@ fn extend_meta(
     Ok(())
 }
 
-fn fact_premises(f: &ZoleanFactStep) -> impl Iterator<Item = usize> {
-    // A context plus at most seven BindIota premises. Avoid allocating
-    // a short-lived Vec at every node of both recursive traversals.
-    let mut out = [0; 8];
-    let mut len = 0;
-    let mut push = |p| {
-        out[len] = p;
-        len += 1;
-    };
-    if f.g_ctx != EMPTY_CTX_SENTINEL {
-        push(f.g_ctx as usize);
-    }
-    match &f.rule {
-        ZoleanFactRule::CiteEnv { poly_prem, .. } => {
-            if let Some(p) = *poly_prem {
-                push(p);
-            }
-        }
-        ZoleanFactRule::CiteEnvCanon { .. }
-        | ZoleanFactRule::BusImportHyp { .. }
-        | ZoleanFactRule::CtxNil => {}
-        ZoleanFactRule::CtxDecl { parent_fact } => push(*parent_fact),
-        ZoleanFactRule::MemHere { ctx_fact } => push(*ctx_fact),
-        ZoleanFactRule::MemThere { ctx_fact, prev_mem } => {
-            push(*ctx_fact);
-            push(*prev_mem);
-        }
-        ZoleanFactRule::EqStruct { sub, p1, p2 } => {
-            if *sub != 0 || f.g_ctx != EMPTY_CTX_SENTINEL {
-                if let Some(p) = *p1 {
-                    push(p);
-                }
-            }
-            let use_p2 =
-                matches!(*sub, 2..=4) || (matches!(*sub, 5 | 6) && f.g_ctx != EMPTY_CTX_SENTINEL);
-            if use_p2 {
-                if let Some(p) = *p2 {
-                    push(p);
-                }
-            }
-        }
-        ZoleanFactRule::CongSubstApp { p1, p2, p3, .. } => {
-            for p in [*p1, *p2, *p3].into_iter().flatten() {
-                push(p);
-            }
-        }
-        ZoleanFactRule::BindIota { prems, .. } => {
-            for p in prems.iter().copied().flatten() {
-                push(p);
-            }
-        }
-        ZoleanFactRule::NatArith { ctx_prem, .. } => {
-            if f.g_ctx != EMPTY_CTX_SENTINEL {
-                if let Some(p) = *ctx_prem {
-                    push(p);
-                }
-            }
-        }
-    }
-    out.into_iter().take(len)
+/// The context of a fact, then its premises.
+fn fact_premises(f: &ZoleanFactStep) -> impl Iterator<Item = usize> + use<> {
+    let ctx = (f.g_ctx != EMPTY_CTX_SENTINEL).then_some(f.g_ctx as usize);
+    ctx.into_iter().chain(f.referenced_premises())
 }
 
-fn remap_fact_premise_refs(f: &mut ZoleanFactStep, resolve: impl Fn(usize) -> usize) {
+/// Typing facts `g ⊢ e : A` by `(g, e, A)`, for rules that take a typing of a conversion's left side.
+struct Typings {
+    cheapest: BTreeMap<(u32, u32, u32), usize>,
+    costs: Vec<usize>,
+}
+
+impl Typings {
+    fn new(facts: &[ZoleanFactStep]) -> Self {
+        let costs = compute_fact_subdag_costs(facts);
+        let mut cheapest: BTreeMap<(u32, u32, u32), usize> = BTreeMap::new();
+        for (i, f) in facts.iter().enumerate().filter(|(_, f)| f.cls == 1) {
+            let best = cheapest.entry((f.g_ctx, f.a_expr, f.b_expr)).or_insert(i);
+            if costs[i] < costs[*best] {
+                *best = i;
+            }
+        }
+        Self { cheapest, costs }
+    }
+
+    /// A fact `g ⊢ a : c` for the conversion `f = facts[i]`, `g ⊢ a ≡ b : c`. It costs strictly less
+    /// than `f`, so it does not depend on `f`, and rewriting any number of conversions onto such
+    /// facts makes no cycle.
+    fn left_side(&self, f: &ZoleanFactStep, i: usize) -> Option<usize> {
+        let t = *self.cheapest.get(&(f.g_ctx, f.a_expr, f.c_field))?;
+        (self.costs[t] < self.costs[i]).then_some(t)
+    }
+}
+
+/// Replace the context and every premise of `f` by its image.
+pub(crate) fn remap_fact_premise_refs(f: &mut ZoleanFactStep, resolve: impl Fn(usize) -> usize) {
     if f.g_ctx != EMPTY_CTX_SENTINEL {
         f.g_ctx = resolve(f.g_ctx as usize) as u32;
     }
@@ -1016,8 +987,8 @@ fn remap_fact_premise_refs(f: &mut ZoleanFactStep, resolve: impl Fn(usize) -> us
                 }
             }
         }
-        ZoleanFactRule::NatArith { ctx_prem, .. } => {
-            if let Some(p) = ctx_prem {
+        ZoleanFactRule::NatArith { lhs_ty, .. } => {
+            if let Some(p) = lhs_ty {
                 *p = resolve(*p);
             }
         }
@@ -1026,7 +997,8 @@ fn remap_fact_premise_refs(f: &mut ZoleanFactStep, resolve: impl Fn(usize) -> us
 
 /// Pass 1 over `ZoleanFactStep`: eliminate reflexive `TyConv`, `Trans(Refl, x)`, `Trans(x, Refl)`,
 /// `Symm(Refl)`, `Symm(Symm(x))`, and collapse any reflexive `DefEq` (`cls == 0, a_expr == b_expr`)
-/// to a single 0-premise `Refl` (`R_9 sub = 0`).
+/// whose term has a cheaper typing row to `Refl` (`R_9 sub = 0`) over that row. A fact is replaced
+/// only by one of the same statement, the type of a conversion included.
 fn eliminate_fact_scaffolding(wit: &mut ZoleanWitness) -> usize {
     let nf = wit.facts.len();
     let mut redirect: Vec<usize> = (0..nf).collect();
@@ -1039,6 +1011,7 @@ fn eliminate_fact_scaffolding(wit: &mut ZoleanWitness) -> usize {
         idx
     };
     let mut elims = 0usize;
+    let typings = Typings::new(&wit.facts);
 
     for i in 0..nf {
         // Rewrite premises through `redirect` first:
@@ -1049,14 +1022,12 @@ fn eliminate_fact_scaffolding(wit: &mut ZoleanWitness) -> usize {
             && wit.facts[i].a_expr == wit.facts[i].b_expr
             && !matches!(wit.facts[i].rule, ZoleanFactRule::EqStruct { sub: 0, .. })
         {
-            let ctx_p = if wit.facts[i].g_ctx == EMPTY_CTX_SENTINEL {
-                None
-            } else {
-                Some(wit.facts[i].g_ctx as usize)
-            };
-            wit.facts[i].rule = ZoleanFactRule::EqStruct { sub: 0, p1: ctx_p, p2: None };
-            elims += 1;
-            continue;
+            if let Some(t) = typings.left_side(&wit.facts[i], i) {
+                let t = resolve(&redirect, t);
+                wit.facts[i].rule = ZoleanFactRule::EqStruct { sub: 0, p1: Some(t), p2: None };
+                elims += 1;
+                continue;
+            }
         }
 
         // 2. Algebraic shortcuts on `R_9: EqStruct`:
@@ -1070,6 +1041,7 @@ fn eliminate_fact_scaffolding(wit: &mut ZoleanWitness) -> usize {
                     {
                         let inner = resolve(&redirect, inner);
                         if wit.facts[inner].cls == 0
+                            && wit.facts[inner].c_field == wit.facts[i].c_field
                             && wit.facts[inner].g_ctx == wit.facts[i].g_ctx
                             && wit.facts[inner].a_expr == wit.facts[i].a_expr
                             && wit.facts[inner].b_expr == wit.facts[i].b_expr
@@ -1085,6 +1057,7 @@ fn eliminate_fact_scaffolding(wit: &mut ZoleanWitness) -> usize {
                 let p1 = resolve(&redirect, p1);
                 let p2 = resolve(&redirect, p2);
                 if wit.facts[p1].a_expr == wit.facts[p1].b_expr
+                    && wit.facts[p2].c_field == wit.facts[i].c_field
                     && wit.facts[p2].g_ctx == wit.facts[i].g_ctx
                     && wit.facts[p2].a_expr == wit.facts[i].a_expr
                     && wit.facts[p2].b_expr == wit.facts[i].b_expr
@@ -1092,6 +1065,7 @@ fn eliminate_fact_scaffolding(wit: &mut ZoleanWitness) -> usize {
                     redirect[i] = p2;
                     elims += 1;
                 } else if wit.facts[p2].a_expr == wit.facts[p2].b_expr
+                    && wit.facts[p1].c_field == wit.facts[i].c_field
                     && wit.facts[p1].g_ctx == wit.facts[i].g_ctx
                     && wit.facts[p1].a_expr == wit.facts[i].a_expr
                     && wit.facts[p1].b_expr == wit.facts[i].b_expr
@@ -1123,31 +1097,32 @@ fn eliminate_fact_scaffolding(wit: &mut ZoleanWitness) -> usize {
     elims
 }
 
-/// Compute sub-DAG cost of every fact in topological/memoized order.
+/// Compute sub-DAG cost of every fact in topological/memoized order. Reductions give dependency
+/// chains thousands of facts long, so the walk keeps its own stack.
 fn compute_fact_subdag_costs(facts: &[ZoleanFactStep]) -> Vec<usize> {
-    fn dfs(idx: usize, facts: &[ZoleanFactStep], memo: &mut [Option<usize>], vis: &mut [bool]) -> usize {
-        if let Some(c) = memo[idx] {
-            return c;
-        }
-        if vis[idx] {
-            return 1;
-        }
-        vis[idx] = true;
-        let mut total = 1usize;
-        for p in fact_premises(&facts[idx]) {
-            if p < facts.len() {
-                total = total.saturating_add(dfs(p, facts, memo, vis));
+    let nf = facts.len();
+    let mut memo: Vec<Option<usize>> = vec![None; nf];
+    let mut open = vec![false; nf];
+    let mut stack = Vec::new();
+    for root in 0..nf {
+        stack.push(root);
+        while let Some(&i) = stack.last() {
+            if memo[i].is_some() {
+                stack.pop();
+            } else if !open[i] {
+                open[i] = true;
+                // A premise that is open here closes a cycle; it counts 1 and is rejected by pruning.
+                stack.extend(fact_premises(&facts[i]).filter(|&p| p < nf && memo[p].is_none() && !open[p]));
+            } else {
+                let total = fact_premises(&facts[i])
+                    .filter(|&p| p < nf)
+                    .fold(1usize, |acc, p| acc.saturating_add(memo[p].unwrap_or(1)));
+                memo[i] = Some(total);
+                stack.pop();
             }
         }
-        vis[idx] = false;
-        memo[idx] = Some(total);
-        total
     }
-    let mut memo = vec![None; facts.len()];
-    let mut vis = vec![false; facts.len()];
-    (0..facts.len())
-        .map(|i| dfs(i, facts, &mut memo, &mut vis))
-        .collect()
+    memo.into_iter().map(|c| c.unwrap_or(1)).collect()
 }
 
 /// Pass 2:
@@ -1466,48 +1441,54 @@ fn prune_unreachable_dag(wit: &mut ZoleanWitness) -> Result<(), ZoleanError> {
         return Err(ZoleanError::InvalidWitness("goal_fact_idx out of bounds".into()));
     }
 
-    // 1. Topological post-order DFS over `facts` from `goal_fact_idx`:
-    let mut state_f = vec![0u8; nf]; // 0 = unvisited, 1 = visiting, 2 = emitted
+    // 1. Topological post-order walk over `facts` from `goal_fact_idx`, with its own stack:
+    #[derive(Clone, Copy, PartialEq)]
+    enum Mark {
+        New,
+        Open,
+        Emitted,
+    }
+    let mut state_f = vec![Mark::New; nf];
     let mut f_remap = vec![usize::MAX; nf];
     let mut new_facts: Vec<ZoleanFactStep> = Vec::new();
-
-    fn emit_fact(
-        idx: usize,
-        old_facts: &[ZoleanFactStep],
-        state_f: &mut [u8],
-        f_remap: &mut [usize],
-        new_facts: &mut Vec<ZoleanFactStep>,
-    ) -> Result<usize, ZoleanError> {
-        if state_f[idx] == 2 {
-            return Ok(f_remap[idx]);
-        }
-        if state_f[idx] == 1 {
-            return Err(ZoleanError::InvalidWitness("cyclic fact dependency in ProofCompiler".into()));
-        }
-        state_f[idx] = 1;
-        for p in fact_premises(&old_facts[idx]) {
-            if p >= old_facts.len() {
-                return Err(ZoleanError::InvalidWitness("fact premise out of bounds".into()));
+    let mut stack = vec![wit.goal_fact_idx];
+    while let Some(&i) = stack.last() {
+        match state_f[i] {
+            Mark::Emitted => {
+                stack.pop();
             }
-            emit_fact(p, old_facts, state_f, f_remap, new_facts)?;
+            Mark::New => {
+                state_f[i] = Mark::Open;
+                let first = stack.len();
+                for p in fact_premises(&wit.facts[i]) {
+                    if p >= nf {
+                        return Err(ZoleanError::InvalidWitness("fact premise out of bounds".into()));
+                    }
+                    match state_f[p] {
+                        Mark::New => stack.push(p),
+                        Mark::Emitted => {}
+                        Mark::Open => {
+                            return Err(ZoleanError::InvalidWitness(
+                                "cyclic fact dependency in ProofCompiler".into(),
+                            ));
+                        }
+                    }
+                }
+                // The first premise is emitted first.
+                stack[first..].reverse();
+            }
+            Mark::Open => {
+                let mut step = wit.facts[i].clone();
+                remap_fact_premise_refs(&mut step, |p| f_remap[p]);
+                f_remap[i] = new_facts.len();
+                step.rank = (new_facts.len() + 1) as u32;
+                new_facts.push(step);
+                state_f[i] = Mark::Emitted;
+                stack.pop();
+            }
         }
-        let mut step = old_facts[idx].clone();
-        remap_fact_premise_refs(&mut step, |p| f_remap[p]);
-        let new_idx = new_facts.len();
-        step.rank = (new_idx + 1) as u32;
-        new_facts.push(step);
-        f_remap[idx] = new_idx;
-        state_f[idx] = 2;
-        Ok(new_idx)
     }
-
-    let new_goal_fact = emit_fact(
-        wit.goal_fact_idx,
-        &wit.facts,
-        &mut state_f,
-        &mut f_remap,
-        &mut new_facts,
-    )?;
+    let new_goal_fact = f_remap[wit.goal_fact_idx];
     wit.facts = new_facts;
     wit.goal_fact_idx = new_goal_fact;
 
@@ -1521,7 +1502,7 @@ fn prune_unreachable_dag(wit: &mut ZoleanWitness) -> Result<(), ZoleanError> {
     for f in &wit.facts {
         root_exprs.push(f.a_expr);
         root_exprs.push(f.b_expr);
-        if matches!(f.cls, 4..=6) {
+        if c_is_expr(f) {
             root_exprs.push(f.c_field);
         }
         match &f.rule {
@@ -1630,6 +1611,7 @@ fn prune_unreachable_dag(wit: &mut ZoleanWitness) -> Result<(), ZoleanError> {
     }
     for f in &wit.facts {
         match &f.rule {
+            ZoleanFactRule::CiteEnvCanon { canon_ulst, .. } => root_lvls.push(*canon_ulst),
             ZoleanFactRule::CongSubstApp { l1, l2, .. } => {
                 for x in [*l1, *l2].into_iter().flatten() {
                     root_lvls.push(x);
@@ -2776,13 +2758,13 @@ mod tests {
                     n3_or_cut: 0,
                     op_tag: 0,
                     g_ctx: EMPTY_CTX_SENTINEL,
-                    c_field: 0,
+                    c_field: 2,
                     a_expr: 7,
                     b_expr: 5,
                     f3_lo: 0,
                     f3_hi: 0,
                     force_cut: false,
-                    rule: ZoleanFactRule::NatArith { is_mul: false, ctx_prem: None },
+                    rule: ZoleanFactRule::NatArith { is_mul: false, lhs_ty: Some(f_t_add55) },
                 },
             );
             let mut f_eq_sym = push(
@@ -2793,7 +2775,7 @@ mod tests {
                     n3_or_cut: 0,
                     op_tag: 0,
                     g_ctx: EMPTY_CTX_SENTINEL,
-                    c_field: 0,
+                    c_field: 2,
                     a_expr: 5,
                     b_expr: 7,
                     f3_lo: 0,
@@ -2812,7 +2794,7 @@ mod tests {
                         n3_or_cut: 0,
                         op_tag: 0,
                         g_ctx: EMPTY_CTX_SENTINEL,
-                        c_field: 0,
+                        c_field: 2,
                         a_expr: 7,
                         b_expr: 5,
                         f3_lo: 0,
@@ -2829,7 +2811,7 @@ mod tests {
                         n3_or_cut: 0,
                         op_tag: 0,
                         g_ctx: EMPTY_CTX_SENTINEL,
-                        c_field: 0,
+                        c_field: 2,
                         a_expr: 5,
                         b_expr: 7,
                         f3_lo: 0,
@@ -2846,13 +2828,13 @@ mod tests {
                         n3_or_cut: 0,
                         op_tag: 0,
                         g_ctx: EMPTY_CTX_SENTINEL,
-                        c_field: 0,
+                        c_field: 2,
                         a_expr: 5,
                         b_expr: 5,
                         f3_lo: 0,
                         f3_hi: 0,
                         force_cut: false,
-                        rule: ZoleanFactRule::EqStruct { sub: 0, p1: None, p2: None },
+                        rule: ZoleanFactRule::EqStruct { sub: 0, p1: Some(f_lit10), p2: None },
                     },
                 );
                 f_eq_sym = push(
@@ -2863,7 +2845,7 @@ mod tests {
                         n3_or_cut: 0,
                         op_tag: 0,
                         g_ctx: EMPTY_CTX_SENTINEL,
-                        c_field: 0,
+                        c_field: 2,
                         a_expr: 5,
                         b_expr: 7,
                         f3_lo: 0,
@@ -2885,13 +2867,13 @@ mod tests {
                     n3_or_cut: 0,
                     op_tag: 0,
                     g_ctx: EMPTY_CTX_SENTINEL,
-                    c_field: 0,
+                    c_field: 22,
                     a_expr: 8,
                     b_expr: 8,
                     f3_lo: 0,
                     f3_hi: 0,
                     force_cut: false,
-                    rule: ZoleanFactRule::EqStruct { sub: 0, p1: None, p2: None },
+                    rule: ZoleanFactRule::EqStruct { sub: 0, p1: Some(f_t_eq), p2: None },
                 },
             );
             let f_cong1 = push(
@@ -2902,7 +2884,7 @@ mod tests {
                     n3_or_cut: 0,
                     op_tag: 0,
                     g_ctx: EMPTY_CTX_SENTINEL,
-                    c_field: 0,
+                    c_field: 21,
                     a_expr: 11,
                     b_expr: 9,
                     f3_lo: 0,
@@ -2930,13 +2912,13 @@ mod tests {
                     n3_or_cut: 0,
                     op_tag: 0,
                     g_ctx: EMPTY_CTX_SENTINEL,
-                    c_field: 0,
+                    c_field: 2,
                     a_expr: 5,
                     b_expr: 5,
                     f3_lo: 0,
                     f3_hi: 0,
                     force_cut: false,
-                    rule: ZoleanFactRule::EqStruct { sub: 0, p1: None, p2: None },
+                    rule: ZoleanFactRule::EqStruct { sub: 0, p1: Some(f_lit10), p2: None },
                 },
             );
             let f_cong2 = push(
@@ -3044,7 +3026,7 @@ mod tests {
                         f3_lo: 0,
                         f3_hi: 0,
                         force_cut: false,
-                        rule: ZoleanFactRule::EqStruct { sub: 0, p1: None, p2: None },
+                        rule: ZoleanFactRule::EqStruct { sub: 0, p1: Some(f_q_is_prop), p2: None },
                     },
                 );
                 f_q = push(
@@ -3082,13 +3064,13 @@ mod tests {
                     n3_or_cut: 0,
                     op_tag: 0,
                     g_ctx: EMPTY_CTX_SENTINEL,
-                    c_field: 0,
+                    c_field: 2,
                     a_expr: 4,
                     b_expr: 4,
                     f3_lo: 0,
                     f3_hi: 0,
                     force_cut: false,
-                    rule: ZoleanFactRule::EqStruct { sub: 0, p1: None, p2: None },
+                    rule: ZoleanFactRule::EqStruct { sub: 0, p1: Some(f_lit5), p2: None },
                 },
             );
         }

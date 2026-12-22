@@ -1,5 +1,4 @@
 import PanZk.ZkLean.LeanExport
-import PanZk.ZkLean.ProofCompiler
 import PanZk.ZkLean.UpgradeFloor
 
 /-! `ZkLeanUpgradeEmit [--check] OUTDIR`: export the bushel upgrade gate of `PanZk.ZkLean.UpgradeFloor`
@@ -17,8 +16,9 @@ the circuit), and for each floor its interface prefix (`ZLFACE` v1):
   floor (over the weakened floor) starts with, and the constant at the head of its goal.
 
 The declarations are read from the environment the Lean kernel checked (`importModules`), lowered
-by `PanZk.ZkLean.LeanExport`, and re-admitted by the ZkLean kernel. Each statement is checked with
-`statementOk` against its environment before anything is written, and the two statements over the
+by `PanZk.ZkLean.LeanExport`, and re-admitted by the ZkLean kernel. Before anything is written each
+statement is checked with `statementOk` against its environment and `flatten` evaluates every row
+program on the tables, and the two statements over the
 floor must share its interface prefix. Four forged proofs must be refused by ZkLean or the run
 fails: the new code's proof offered for the dead code and for the regression, the regression's
 weak-floor proof offered for the floor, and the dead code's refinement proof paired with the new
@@ -64,13 +64,11 @@ def statementE (head : String) (acts : List String) : Lean.Expr := .app (.const 
 
 def fuel : Nat := 300
 
+/-- A certificate of the exported statement. `flatten` checks it, step by step and row by row. -/
 def certify (x : Exported) : Except String TyCert := do
-  let some c := Prover.inferL x.env [] true fuel [] x.proof | throw "no typing certificate"
-  let some (_, ty) := checkTy ⟨x.env, []⟩ [] c | throw "certificate refused"
-  let some cc := Prover.convC x.env true fuel [] ty x.goal | throw "the proof's type is not the goal"
-  let cert := TyCert.conv c cc
-  unless checkTy ⟨x.env, []⟩ [] cert == some (x.proof, x.goal) do throw "checker refuses"
-  return cert
+  let some c := PanZk.ZkLean.Prover.proveM x.env [] fuel [] x.proof x.goal
+    | throw "no certificate that the proof has the goal's type"
+  return c
 
 def ok {α : Type} (what : String) : Except String α → IO α
   | .ok a => pure a
@@ -81,16 +79,6 @@ def idOf (x : Exported) (n : Name) : IO Nat :=
   match x.order.find? (·.1 == n) with
   | some (_, i) => pure i
   | none => throw (IO.userError s!"{n} is not declared")
-
-/-- Accept compaction only if both concrete layout and live fact count fit the original budgets.
-Only a candidate with the identical public statement can replace the baseline. -/
-def flattenUpgrade (x : Exported) (cert : TyCert) : Except String PanZk.ZkLean.SlabEmit.Prover.Flat := do
-  let base ← flatten x.env x.goal cert 0 x.pubSpecs
-  let simple := ProofCompiler.elimScaffolding ⟨x.env, []⟩ [] cert
-  let .ok cand := flatten x.env x.goal simple 0 x.pubSpecs (compact := true) | return base
-  if cand.pubIo == base.pubIo && cand.shape.numWords ≤ base.shape.numWords &&
-      cand.liveFacts ≤ base.liveFacts then return cand
-  return base
 
 /-- Write `bytes` to `path`, or in check mode require the file to hold exactly `bytes`. -/
 def put (check : Bool) (path : String) (bytes : ByteArray) : IO Unit := do
@@ -103,8 +91,7 @@ def put (check : Bool) (path : String) (bytes : ByteArray) : IO Unit := do
 
 def emit (check : Bool) (out stem : String) (x : Exported) :
     IO PanZk.ZkLean.SlabEmit.Prover.Flat := do
-  let cert ← ok stem (certify x)
-  let f ← ok stem (flattenUpgrade x cert)
+  let f ← ok stem (proveFlat x.env fuel x.goal x.proof x.pubSpecs)
   let sh := f.shape
   unless statementOk sh x.env f.pubWords do throw (IO.userError s!"{stem}: statementOk refuses")
   let nPad := f.F.size - f.liveFacts

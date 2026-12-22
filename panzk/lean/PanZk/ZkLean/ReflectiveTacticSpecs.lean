@@ -24,7 +24,7 @@ for four reflective theorem-proving certificate checkers targeting `sem_vm`:
    No operation of the book uses characteristic-2 field arithmetic (`tooth_pac_two_x_ne_zero`).
 4. **`R_cc_node` (`R_10`):** 0-hash ranked Union-Find congruence closure certifying
    `(u, rep[u], ccRank[u], why)` with strict `ccRank` descent (`ccBook_sound : EquivRel` and
-   `ccBook_defEq_sound : DefEq`).
+   `ccBook_defEq_sound : DefEq`, over a DAG whose nodes are typed, `CcTyping`).
 5. **Statement digest and export (`R_0`, `R_11`, `R_12`, `R_15`):** every run hashes the problem its
    checker read, header words included. A standalone run (`useBus = 0`) settles that digest; a run
    with `useBus = 1` settles a salted 48-byte `DRGLINK/BUS/v1` commitment to a proposition carrying it.
@@ -1469,22 +1469,80 @@ theorem cc_rep_eq_implies_equiv (nodes : List CcNode) (hyps : List (Nat × Nat))
   have et := cc_rank_induction_sound nodes hyps rep rank hvalid t ht
   rw [hrep] at es; exact EquivRel.trans es (EquivRel.symm et)
 
-/-- **Bridge from `EquivRel` into Lean 4 Kernel `PanZk.ZkLean.DefEq` (`equivRel_implies_defEq`):** -/
+/-- A typing of the DAG: node `u` denotes `interp u : ty u`, and an application node `f a` has
+`f : ty a → ty u` with `ty u` free of the bound variable. Congruence closure merges nodes without
+looking at types, so this is what makes a merge an equation: equal nodes then have the same type.
+A node whose type depends on its argument is outside this statement. -/
+structure CcTyping (T : TCtx) (Γ : LCtx) (nodes : List CcNode) (interp ty : Nat → Expr) : Prop where
+  node : ∀ u, HasType T Γ (interp u) (ty u)
+  app : ∀ u f a, nodes[u]? = some (.app f a) →
+    interp u = .app (interp f) (interp a) ∧ ty f = .forallE (ty a) (ty u) ∧ (ty u).bvarRange = 0
+
+/-- Over a typed DAG whose hypotheses are kernel equations between nodes of one type, congruent
+nodes have the same type and the kernel equates them there. -/
 theorem equivRel_implies_defEq (T : TCtx) (Γ : LCtx)
-    (nodes : List CcNode) (hyps : List (Nat × Nat)) (interp : Nat → Expr)
-    (happ : ∀ u f a, nodes[u]? = some (.app f a) → interp u = .app (interp f) (interp a))
-    (hhyps : ∀ p ∈ hyps, DefEq T Γ (interp p.1) (interp p.2))
+    (nodes : List CcNode) (hyps : List (Nat × Nat)) (interp ty : Nat → Expr)
+    (htyped : CcTyping T Γ nodes interp ty)
+    (hhyps : ∀ p ∈ hyps, ty p.1 = ty p.2 ∧ DefEq T Γ (interp p.1) (interp p.2) (ty p.1))
     {s t : Nat} (heq : EquivRel nodes hyps s t) :
-    DefEq T Γ (interp s) (interp t) := by
+    ty s = ty t ∧ DefEq T Γ (interp s) (interp t) (ty s) := by
   induction heq with
-  | refl _ => exact DefEq.refl
-  | symm _ ih => exact DefEq.symm ih
-  | trans _ _ ih1 ih2 => exact DefEq.trans ih1 ih2
+  | refl u => exact ⟨rfl, .refl (htyped.node u)⟩
+  | symm _ ih => exact ⟨ih.1.symm, ih.1 ▸ .symm ih.2⟩
+  | trans _ _ ih1 ih2 => exact ⟨ih1.1.trans ih2.1, .trans ih1.2 (ih1.1 ▸ ih2.2)⟩
   | hyp hmem => exact hhyps _ hmem
   | congApp hu hv _ _ ihf iha =>
-    rw [happ _ _ _ hu, happ _ _ _ hv]; exact DefEq.congApp ihf iha
+    obtain ⟨eu, tu, cu⟩ := htyped.app _ _ _ hu
+    obtain ⟨ev, tv, _⟩ := htyped.app _ _ _ hv
+    have hty := ihf.1
+    rw [tu, tv] at hty
+    have h := DefEq.congApp (tu ▸ ihf.2) iha.2
+    rw [Expr.inst1, Expr.instAt_of_range_le _ 0 _ (Nat.le_of_eq cu)] at h
+    exact ⟨(Expr.forallE.inj hty).2, by rw [eu, ev]; exact h⟩
 
+section CcExample
+open PanZk.ZkLean.ClosureNbeAndPropErasure
 
+/-- `x : Nat`, `y : Nat := x`. -/
+private def ccCtx : LCtx := [.ldecl 1 teethNat (.fvar 0), .cdecl 0 teethNat]
+private def ccNodes : List CcNode := [.atom 0, .atom 1, .atom 2, .app 0 1, .app 0 2]
+private def ccInterp : Nat → Expr
+  | 0 => .const 3 []
+  | 2 => .fvar 1
+  | 3 => .app (.const 3 []) (.fvar 0)
+  | 4 => .app (.const 3 []) (.fvar 1)
+  | _ => .fvar 0
+private def ccTy : Nat → Expr
+  | 0 => .forallE teethNat teethNat
+  | _ => teethNat
+
+/-- The typing hypotheses hold of a DAG with a real merge: from `x ≡ y`, `succ x ≡ succ y : Nat`. -/
+theorem equivRel_defEq_succ_example :
+    DefEq teethTCtx ccCtx (.app (.const 3 []) (.fvar 0)) (.app (.const 3 []) (.fvar 1)) teethNat := by
+  have hx : HasType teethTCtx ccCtx (.fvar 0) teethNat := hasType_of_search 5 (by decide +kernel)
+  have hs : HasType teethTCtx ccCtx (.const 3 []) (.forallE teethNat teethNat) :=
+    hasType_of_search 5 (by decide +kernel)
+  have hxy : DefEq teethTCtx ccCtx (.fvar 0) (.fvar 1) teethNat :=
+    .symm (.zetaFVar (x := 1) (ty := teethNat) rfl)
+  have hT : CcTyping teethTCtx ccCtx ccNodes ccInterp ccTy := by
+    refine ⟨fun u => ?_, fun u f a h => ?_⟩
+    · rcases u with _ | _ | _ | _ | _ | u
+      · exact hs
+      · exact hx
+      · exact hxy.right
+      · exact .app hs hx
+      · exact .app hs hxy.right
+      · exact hx
+    · rcases u with _ | _ | _ | _ | _ | u <;> simp [ccNodes] at h <;>
+        (obtain ⟨rfl, rfl⟩ := h; exact ⟨rfl, rfl, rfl⟩)
+  exact (equivRel_implies_defEq teethTCtx ccCtx ccNodes [(1, 2)] ccInterp ccTy hT
+    (by simpa [ccInterp, ccTy] using hxy) (s := 3) (t := 4)
+    (.congApp rfl rfl (.refl 0) (.hyp (by simp)))).2
+
+end CcExample
+
+#assert_std_axioms PanZk.ZkLean.ReflectiveTacticBooks.equivRel_implies_defEq
+#assert_std_axioms PanZk.ZkLean.ReflectiveTacticBooks.equivRel_defEq_succ_example
 #assert_std_axioms PanZk.ZkLean.ReflectiveTacticBooks.crtPrimes_pairwise_coprime
 #assert_std_axioms PanZk.ZkLean.ReflectiveTacticBooks.crtPrimes_odd_and_gt2
 #assert_std_axioms PanZk.ZkLean.ReflectiveTacticBooks.crtProd4_gt_2pow243

@@ -33,7 +33,7 @@ use crate::sem_vm::{
     SemHidingPolicy, SemProveOptions,
 };
 use crate::zolean::{
-    BusPortDir, EMPTY_CTX_SENTINEL, HolographicEnv, ZOLEAN_PROP_BUS_SCHEMA, ZoleanBusPort,
+    BusPortDir, EMPTY_CTX_SENTINEL, HolographicEnv, IMPORT_FVAR_BASE, ZOLEAN_PROP_BUS_SCHEMA, ZoleanBusPort,
     ZoleanBusWitness, ZoleanCert, ZoleanDeclKind, ZoleanDomain, ZoleanEntryMode, ZoleanEnvEntry,
     ZoleanError, ZoleanExprKind, ZoleanFactRule, ZoleanFactStep, ZoleanLevelKind, ZoleanWitness,
 };
@@ -681,7 +681,7 @@ pub fn build_linked_safety_zolean_witness(
 ) -> ZoleanWitness {
     let mut exprs = hoare_env.exprs.clone();
     let h_crep_expr = exprs.len() as u32;
-    exprs.push(ZoleanExprKind::Fvar(910_001));
+    exprs.push(ZoleanExprKind::Fvar(u64::from(IMPORT_FVAR_BASE)));
     let app_expr = exprs.len() as u32;
     exprs.push(ZoleanExprKind::App(hoare_env.hoare_thm_const_expr_idx, h_crep_expr));
 
@@ -1087,6 +1087,18 @@ mod tests {
 
     fn sample_ring_state() -> CapRingState {
         CapRingState::new(1, 2, 5, [0x11, 0x22, 0, 0, 0, 0, 0, 0], 0xFF)
+    }
+
+    /// The linking witness alone: the import types the variable of its own port.
+    #[test]
+    fn linked_safety_witness_runs_with_the_ports_own_variable() {
+        let env = build_pancake_hoare_zolean_env([1, 2, 3, 4], [5, 6, 7, 8]).unwrap();
+        let mut wit = build_linked_safety_zolean_witness(&env, [9; 4]);
+        let (_, goal) = wit.execute(&env.env).unwrap();
+        assert_eq!(goal, env.safety_goal_hash);
+        let variable = wit.facts[2].a_expr as usize;
+        wit.exprs[variable] = ZoleanExprKind::Fvar(u64::from(IMPORT_FVAR_BASE) + 1);
+        assert!(matches!(wit.execute(&env.env), Err(ZoleanError::ExecutionTrapped(_))));
     }
 
     #[test]

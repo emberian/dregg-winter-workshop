@@ -12,8 +12,9 @@ custom-inductive circuit regions of `zkLeanSemBook`:
 * `R_18: zlIndExprPosSrc` (`zlIndExprPosSrc_eval_sound`, `tooth_r18_opaque_or_self_const_traps`):
   `IND_FREE` (rejecting `OpaqueSubterm` and any `Const`/`Proj ≥ indId` while permitting prior verified
   custom blocks `< indId`), `VALID_IND_APP`, and `STRICT_POS_FIELD`;
-* `R_19: zlIndCheckCtorSrc` (`zlIndCheckCtorSrc_eval_sound`): constructor parameter telescope,
-  strict positivity (`R_18`), field sort typing (`R_13`), and 2-word SWAR universe bound (`R_17`);
+* `R_19: zlIndCheckCtorSrc` (`zlIndCheckCtorSrc_eval_sound`, `tooth_r19_skipped_ctx_step_traps`):
+  constructor parameter telescope, strict positivity (`R_18`), field sort typing (`R_13`), 2-word SWAR
+  universe bound (`R_17`), and the context step that declares each field before the next is checked;
 * `R_20: zlIndCheckMinorRhsSrc` (`zlIndCheckMinorRhsSrc_eval_sound`): minor premise & `RecRuleSchema`
   `ι`-reduction RHS verification (`nYs = 0, ni = 0` + canonical `minor_r` head & `recId` IH calls);
 * `R_21: zlIndCheckRecInstSrc` (`zlIndCheckRecInstSrc_eval_sound`, `tooth_r21_smallOnly_nonzero_motive_traps`):
@@ -68,6 +69,8 @@ private theorem srl_eval_18 (x : BitVec 64) : (ShiftOp.srl 18).eval x = x >>> 18
 private theorem srl_eval_30 (x : BitVec 64) : (ShiftOp.srl 30).eval x = x >>> 30 := rfl
 private theorem srl_eval_36 (x : BitVec 64) : (ShiftOp.srl 36).eval x = x >>> 36 := rfl
 private theorem srl_eval_42 (x : BitVec 64) : (ShiftOp.srl 42).eval x = x >>> 42 := rfl
+
+private theorem allOnes_bit0 : (18446744073709551615#64)[0] = true := by decide
 
 private theorem decide_0_lt_64 : decide (0 < 64) = true := rfl
 
@@ -610,7 +613,12 @@ theorem zlIndMerkleFoldSrc_eval_sound
         BitVec.toNat_and, BitVec.toNat_ushiftRight, BitVec.toNat_ofNat]
 
 /-- Semantic evaluation contract of `R_19: zlIndCheckCtorSrc` (constructor telescope, strict
-positivity, field sort typing, and 2-word SWAR universe bound `u_j ≤ u_res`). -/
+positivity, field sort typing, 2-word SWAR universe bound `u_j ≤ u_res`, and the context step).
+
+The step to field `j + 1`: every field but the last names a premise `nextCtxSpec ≠ 0`, which is a
+`CtxDecl` record (class 2, one declaration) with the cut `nextCtxCut`, whose declared type is the
+opened type just sorted (`domOpen`) and whose parent is the current context. The next iteration runs
+in that context, on the body of the binder. -/
 def ValidIndCheckCtorStep (mem : Heap) (a0 stPtr _ret : BitVec 64) (CallOk : SRec → Prop) : Prop :=
   let curExpr := a0 &&& 0xFFFFFFFF#64
   let j := (a0 >>> 32) &&& 0xFFFF#64
@@ -624,7 +632,9 @@ def ValidIndCheckCtorStep (mem : Heap) (a0 stPtr _ret : BitVec 64) (CallOk : SRe
   let (_, _, _, ctorResExprIdx) := readHash4Ind mem (ctorRecPtr + 2#64)
   let mR := (cMeta >>> 32) &&& 0xFFFF#64
   let numRecs := cMeta >>> 48
+  let premArg1 := (bundlePtr &&& 0xFFFFFFFF#64) ||| (emptyCtxBv <<< 32)
   phase ≤ 2 ∧
+  (phase ≤ 1 → mR.toNat < 4096) ∧
   (phase = 0 ∧ j.toNat < np.toNat →
     ∃ f1 eP0 f2, CallOk ⟨12#64, curExpr, bundlePtr, f1, eP0, f2, 0#64, []⟩ ∧
       ((mem eP0).1 &&& 0xFF#64) = 6#64) ∧
@@ -634,6 +644,7 @@ def ValidIndCheckCtorStep (mem : Heap) (a0 stPtr _ret : BitVec 64) (CallOk : SRe
       let (storedDom, fAdvPtr) := mem (fieldsArr + j)
       storedDom = ((mem (eP1 ^^^ 1#64)).1 &&& 0xFFFFFFFF#64) ∧
       let (fw0, fw1, fSortSpec, _) := readHash4Ind mem fAdvPtr
+      let (nextCtxSpec, nextCtxCut, _, _) := readHash4Ind mem (fAdvPtr + 2#64)
       let uJLvlIdx := fw1 &&& 0xFFFFFFFF#64
       (fw1 >>> 32) = curCtxCutId ∧
       (∃ fP1 posRet fP2, CallOk ⟨18#64,
@@ -641,9 +652,22 @@ def ValidIndCheckCtorStep (mem : Heap) (a0 stPtr _ret : BitVec 64) (CallOk : SRe
         ctxPtr, fP1, posRet, fP2, 0#64, []⟩ ∧
         (posRet &&& 1#64) = (fw0 &&& 1#64) ∧
         (posRet >>> 16) = ((fw0 >>> 16) &&& 0xFFFF#64)) ∧
-      (∃ fS1 fsPtr fS2, CallOk ⟨13#64, fSortSpec, (bundlePtr &&& 0xFFFFFFFF#64) ||| (emptyCtxBv <<< 32), fS1, fsPtr, fS2, 0#64, []⟩ ∧
+      (∃ fS1 fsPtr fS2, CallOk ⟨13#64, fSortSpec, premArg1, fS1, fsPtr, fS2, 0#64, []⟩ ∧
         ((mem fsPtr).1 &&& 0xFF#64) = 1#64 ∧
-        ((mem fsPtr).2 &&& 0xFFFFFFFF#64) = curCtxCutId) ∧
+        ((mem fsPtr).2 &&& 0xFFFFFFFF#64) = curCtxCutId ∧
+        (j.toNat + 1 < mR.toNat → nextCtxSpec ≠ 0#64) ∧
+        (nextCtxSpec ≠ 0#64 →
+          (∃ fC1 ncPtr fC2, CallOk ⟨13#64, nextCtxSpec, premArg1, fC1, ncPtr, fC2, 0#64, []⟩ ∧
+            ((mem ncPtr).1 &&& 0xFF#64) = 2#64 ∧
+            (((mem ncPtr).1 >>> 8) &&& 0xFFFF#64) = 1#64 ∧
+            ((mem ncPtr).2 >>> 32) = nextCtxCut ∧
+            (curCtxCutId ≠ emptyCtxBv → ((mem ncPtr).2 &&& 0xFFFFFFFF#64) = curCtxCutId) ∧
+            ((mem (ncPtr ^^^ 1#64)).1 &&& 0xFFFFFFFF#64) =
+              ((mem (fsPtr ^^^ 1#64)).1 &&& 0xFFFFFFFF#64)) ∧
+          (∃ allProp nextSt fN1 rN fN2 : BitVec 64, CallOk ⟨19#64,
+              ((((mem (eP1 ^^^ 1#64)).1 >>> 32) &&& 0xFFFFFFFF#64 ||| ((j + 1#64) <<< 32)) |||
+                (1#64 <<< 48)) ||| (allProp <<< 56), nextSt, fN1, rN, fN2, 0#64, []⟩ ∧
+            readHash4Ind mem nextSt = (ctxPtr, ctorRecPtr, nextCtxCut, recOrLink + (fw0 &&& 1#64))))) ∧
       (∃ fW1 swPtr fW2, CallOk ⟨17#64, uJLvlIdx, bundlePtr, fW1, swPtr, fW2, 0#64, []⟩ ∧
         (swar128IsZero (resLo, resHi) = false →
           swar128Leq ((mem swPtr).1, (mem swPtr).2) (resLo, resHi) = true))) ∧
@@ -665,10 +689,19 @@ theorem zlIndCheckCtorSrc_eval_sound
   sop_bvcgen (kernel)
   sop_norm_traps
   dsimp only [ValidIndCheckCtorStep, readHash4Ind]
-  refine ⟨?_, ?_, ?_, ?_⟩
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
   · have h := hn1
     simp only [Bool.or_eq_true, decide_eq_true_eq] at h
     rcases h with (h | h) | h <;> exact toNat_le_of_eq_bv_ind2 h (by decide)
+  · intro hp
+    have hp' : ((a0 >>> 48) &&& 0xFF#64) = 0#64 ∨ ((a0 >>> 48) &&& 0xFF#64) = 1#64 := by
+      have : ((a0 >>> 48) &&& 0xFF#64).toNat = 0 ∨ ((a0 >>> 48) &&& 0xFF#64).toNat = 1 := by omega
+      exact this.imp BitVec.eq_of_toNat_eq BitVec.eq_of_toNat_eq
+    rcases hp' with hpb | hpb <;>
+      (sop_fire; sop_prune_lets; sop_fire
+       sop_simp_all [hpb]
+       simp [BitVec.toNat_and, BitVec.toNat_ushiftRight, BitVec.toNat_ofNat]
+       assumption)
   · rintro ⟨hp0, hlt⟩
     have hpb : ((a0 >>> 48) &&& 0xFF#64) = 0#64 := BitVec.eq_of_toNat_eq hp0
     sop_fire; sop_prune_lets; sop_fire
@@ -687,15 +720,28 @@ theorem zlIndCheckCtorSrc_eval_sound
       ⟨_, _, _, by
         rw [‹(mem ((mem ((mem stPtr).2 ^^^ 1#64)).1 + (a0 >>> 32 &&& 65535#64))).1 = (mem (_ ^^^ 1#64)).1 &&& 4294967295#64›]
         exact ‹CallOk ⟨18#64, _, _, _, _, _, 0#64, []⟩›, by sop_close, by sop_close⟩,
-      ⟨_, _, _, ‹CallOk ⟨13#64, _, _, _, _, _, 0#64, []⟩›, by sop_close, by sop_close⟩,
+      ⟨_, _, _, ‹CallOk ⟨13#64, _, _, _, _, _, 0#64, []⟩›, by sop_close, by sop_close, ?_, ?_⟩,
       ⟨_, _, _, ‹CallOk ⟨17#64, _, _, _, _, _, 0#64, []⟩›, ?_⟩⟩
+    · intro hmore
+      have hm : (a0.toNat >>> 32 &&& 65535) + 1 < (mem (mem stPtr).2).2.toNat >>> 32 &&& 65535 := by
+        simpa [BitVec.toNat_and, BitVec.toNat_ushiftRight, BitVec.toNat_ofNat] using hmore
+      have hj : a0.toNat >>> 32 &&& 65535 ≤ 65535 := Nat.and_le_right
+      exact hn66 (by rw [Nat.mod_eq_of_lt (by omega)]; exact hm)
+    · intro hS
+      simp only [hS, not_false_eq_true, forall_const, ↓reduceIte, allOnes_bit0] at he67 hn69 hn70 hn71 hn72 hn73 he77
+      have hc : ((a0 >>> 32 &&& 0xFFFF#64) + 1#64) <<< 32 =
+          (a0 >>> 32 &&& 65535#64) <<< 32 + 4294967296#64 := by rw [bv64_add_shl]; rfl
+      have h48 : (1#64 <<< 48 : BitVec 64) = 281474976710656#64 := rfl
+      rw [← hc, ← h48] at he79
+      exact ⟨⟨_, _, _, he67, hn69, hn70, hn72, hn71, hn73⟩,
+        ⟨_, _, _, _, _, he79, by rw [he77.1, he77.2]⟩⟩
     intro hNz
     have hOrNe : ¬ (mem ((mem (mem stPtr).1).2 + 2#64)).1 = 0#64 ∨ ¬ (mem ((mem (mem stPtr).1).2 + 2#64)).2 = 0#64 := by
       by_cases h1 : (mem ((mem (mem stPtr).1).2 + 2#64)).1 = 0#64
       · right; intro h2; simp [swar128IsZero, h1, h2] at hNz
       · exact Or.inl h1
     simp only [swar128Leq, swar60Leq, swarEvenLeq, Bool.and_eq_true, beq_iff_eq]
-    exact hn59 hOrNe
+    exact hn60 hOrNe
   · rintro ⟨hp1, hge⟩
     have hpb : ((a0 >>> 48) &&& 0xFF#64) = 1#64 := BitVec.eq_of_toNat_eq hp1
     sop_fire; sop_prune_lets; sop_fire
@@ -705,6 +751,44 @@ theorem zlIndCheckCtorSrc_eval_sound
       omega
     sop_simp_all [hpb, hge, hgeN]
     exact ⟨by sop_close, by sop_close⟩
+
+/-- `R_19` traps when a field that is not the last (`phase = 1`, `j + 1 < mR`) names no context step
+(`nextCtxSpec = 0`): the next field would be checked in the context of this one, where `bvar 0` is
+not this field. -/
+theorem tooth_r19_skipped_ctx_step_traps
+    (mem : Heap) (sponge : SpongeRel) (CallOk : SRec → Prop)
+    (a0 stPtr fuelIn : BitVec 64) (rs : List Reply)
+    (hPh1 : ((a0 >>> 48) &&& 0xFF#64) = 1#64)
+    (hMore : ((a0 >>> 32) &&& 0xFFFF#64).toNat + 1 <
+      (((mem (mem stPtr).2).2 >>> 32) &&& 0xFFFF#64).toNat)
+    (hSkip : (mem ((mem ((mem ((mem stPtr).2 ^^^ 1#64)).1 + ((a0 >>> 32) &&& 0xFFFF#64))).2 + 2#64)).1
+      = 0#64)
+    (hlog : ∀ qr ∈ (evalSrc zlIndCheckCtorSrc a0 stPtr fuelIn [] rs).log,
+      EnvLogOk mem sponge CallOk qr) :
+    (evalSrc zlIndCheckCtorSrc a0 stPtr fuelIn [] rs).status ≠ 0#64 := by
+  intro hok
+  have hv := zlIndCheckCtorSrc_eval_sound mem sponge CallOk a0 stPtr fuelIn rs hok hlog
+  dsimp only [ValidIndCheckCtorStep, readHash4Ind] at hv
+  obtain ⟨_, _, _, h1, _⟩ := hv
+  obtain ⟨_, _, _, _, _, _, _, _, ⟨_, _, _, _, _, _, hstep, _⟩, _⟩ :=
+    h1 ⟨by rw [hPh1]; rfl, by omega⟩
+  exact hstep hMore hSkip
+
+/-- `R_19` traps on a constructor with 4096 fields or more: the count would not fit the 12-bit depth
+and argument count of `R_18`. -/
+theorem tooth_r19_field_count_traps
+    (mem : Heap) (sponge : SpongeRel) (CallOk : SRec → Prop)
+    (a0 stPtr fuelIn : BitVec 64) (rs : List Reply)
+    (hPh : ((a0 >>> 48) &&& 0xFF#64).toNat ≤ 1)
+    (hBig : 4096 ≤ (((mem (mem stPtr).2).2 >>> 32) &&& 0xFFFF#64).toNat)
+    (hlog : ∀ qr ∈ (evalSrc zlIndCheckCtorSrc a0 stPtr fuelIn [] rs).log,
+      EnvLogOk mem sponge CallOk qr) :
+    (evalSrc zlIndCheckCtorSrc a0 stPtr fuelIn [] rs).status ≠ 0#64 := by
+  intro hok
+  have hv := zlIndCheckCtorSrc_eval_sound mem sponge CallOk a0 stPtr fuelIn rs hok hlog
+  dsimp only [ValidIndCheckCtorStep, readHash4Ind] at hv
+  have := hv.2.1 hPh
+  omega
 
 /-- Semantic evaluation contract of `R_20: zlIndCheckMinorRhsSrc` (minor premise & `RecRuleSchema` RHS). -/
 def ValidIndCheckMinorRhsStep (mem : Heap) (a0 stPtr _ret : BitVec 64) (CallOk : SRec → Prop) : Prop :=
@@ -1014,6 +1098,8 @@ end PanZk.ZkLean.InductiveKernelCheck
   PanZk.ZkLean.InductiveKernelCheck.zlIndExprPosSrc_eval_sound
   PanZk.ZkLean.InductiveKernelCheck.tooth_r18_opaque_or_self_const_traps
   PanZk.ZkLean.InductiveKernelCheck.zlIndCheckCtorSrc_eval_sound
+  PanZk.ZkLean.InductiveKernelCheck.tooth_r19_skipped_ctx_step_traps
+  PanZk.ZkLean.InductiveKernelCheck.tooth_r19_field_count_traps
   PanZk.ZkLean.InductiveKernelCheck.zlIndCheckMinorRhsSrc_eval_sound
   PanZk.ZkLean.InductiveKernelCheck.zlIndCheckRecInstSrc_eval_sound
   PanZk.ZkLean.InductiveKernelCheck.tooth_r21_smallOnly_nonzero_motive_traps

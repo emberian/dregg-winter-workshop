@@ -60,10 +60,13 @@ def main : IO Unit := do
     unless r.2 = g && checkTy theory Γ c == some r do throw (IO.userError "disagree")
     let mut rows := "skipped"
     if k ≤ 16 then
-      match (SlabEmit.Prover.tyRow theory.env Γ c).run {} with
+      let walk : SlabEmit.Prover.M (Nat × Nat) := do
+        let j ← SlabEmit.Prover.tyRow theory.env (← SlabEmit.Prover.ctxRow Γ) c
+        return (j.A, ← SlabEmit.Prover.exprRow g)
+      match walk.run {} with
       | .error msg => throw (IO.userError msg)
-      | .ok ((_,_,t),s) =>
-        unless t == g do throw (IO.userError "wrong flattened type")
+      | .ok ((t,h),s) =>
+        unless t == h do throw (IO.userError "wrong flattened type")
         rows := s!"{s.opMemo.size} OP / {s.priv.size} facts"
     let fast ← timed (fun _ => check theory Γ b)
     let ordinary ← timed (fun _ => checkTy theory Γ c)

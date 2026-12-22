@@ -519,7 +519,7 @@ fn zkhol_floor_gates_bushel_upgrades() {
 fn zklean_floor_checker_rejects_circular_import_hyp_and_unpadded_proofs() {
     use panzk_zkvm::zolean::{
         BusPortDir, ZoleanBusWitness, ZoleanCert, ZoleanExprKind, ZoleanFactRule, ZoleanFactStep,
-        EMPTY_CTX_SENTINEL, ZOLEAN_PROP_BUS_SCHEMA,
+        EMPTY_CTX_SENTINEL, IMPORT_FVAR_BASE, ZOLEAN_PROP_BUS_SCHEMA,
     };
 
     let floor = ZkLeanFloor::upgrade_gate().unwrap();
@@ -550,7 +550,7 @@ fn zklean_floor_checker_rejects_circular_import_hyp_and_unpadded_proofs() {
     let gw = panzk_zkvm::zolean::digest48_to_words(&goal_hash);
     let goal_eh = [gw[0], gw[1], gw[2], gw[3]];
     let fake_pf = wit.exprs.len() as u32;
-    wit.exprs.push(ZoleanExprKind::Fvar(888_888));
+    wit.exprs.push(ZoleanExprKind::Fvar(u64::from(IMPORT_FVAR_BASE)));
     wit.facts = vec![ZoleanFactStep {
         rank: 1,
         cls: 1,

@@ -21,7 +21,9 @@
 //!    reducibility height, inductive/quotient `iota` + K-reduction, binary 64-bit `Nat.add`/`Nat.mul`
 //!    via `R_14: check_nat_mul`, unary `NatLit`), and `is_def_eq` (with `DefEqMemo` + negative cache,
 //!    eta, and proof irrelevance), recording a pruned, topologically ranked [`ZoleanWitness`]
-//!    satisfying `zklean_semvm.sembook`'s strict `prem.rank < my.rank` invariant.
+//!    satisfying `zklean_semvm.sembook`'s strict `prem.rank < my.rank` invariant. The search records
+//!    conversions without types; [`elab::Elaborator`] writes the ones a goal depends on again as the
+//!    typed rows the book checks.
 //! 5. **Incremental `.zolean` linking** ([`ZoleanCert::prove_modus_ponens_link`]): links two
 //!    separately proved hiding `.zolean` certificates (`T1 : P -> Q` and `T2 : P`) over a shared
 //!    `EnvRoot` into `⊢ Q` in zero knowledge without re-proving `T2` or exposing either proof term.
@@ -39,6 +41,9 @@ use crate::zolean::{
     ZoleanWitness, build_modus_ponens_linker_witness, encode_expr_node, encode_level_node,
     expr_hash_to_digest48, swar128_is_never_zero, swar128_is_zero, swar128_leq, ts12,
 };
+
+#[path = "zolean_elab.rs"]
+mod elab;
 
 // ------------------------------------------------------------------------------------------------
 // 1. Lean 4 Text `.export` (`lean4export`) Parser
@@ -4366,6 +4371,8 @@ enum CiteKey {
 pub struct ZoleanDerivationCompiler<'a> {
     env: &'a HolographicExportEnv,
     arena: DagArena,
+    /// What the search recorded: class 0 facts have no type (`c_field == 0`) until
+    /// [`elab::Elaborator`] rewrites them in [`Self::finish_pruned_multi`].
     facts: Vec<ZoleanFactStep>,
     ctxs: Vec<CtxNode>,
     ctx_nil: CtxId,
@@ -4379,6 +4386,7 @@ pub struct ZoleanDerivationCompiler<'a> {
     whnf_memo: HashMap<(CtxId, ExprId), (FactIdx, ExprId)>,
     def_eq_memo: HashMap<(CtxId, ExprId, ExprId), FactIdx>,
     def_eq_fail: HashSet<(CtxId, ExprId, ExprId)>,
+    nat_lit_memo: HashMap<(CtxId, u64), (FactIdx, ExprId)>,
     in_proof_irrel: HashSet<(CtxId, ExprId, ExprId)>,
     used_nat_lit: bool,
     stats: DerivationStats,
@@ -4406,6 +4414,7 @@ impl<'a> ZoleanDerivationCompiler<'a> {
             whnf_memo: HashMap::new(),
             def_eq_memo: HashMap::new(),
             def_eq_fail: HashSet::new(),
+            nat_lit_memo: HashMap::new(),
             in_proof_irrel: HashSet::new(),
             used_nat_lit: false,
             stats: DerivationStats::default(),
@@ -5812,6 +5821,9 @@ impl<'a> ZoleanDerivationCompiler<'a> {
         let (_, [_, zero_id, succ_id, _, _]) = self.env.nat_config.ok_or_else(|| {
             ZoleanError::InvalidWitness("NatConfig missing in HolographicEnv for NatLit".into())
         })?;
+        if let Some(&step) = self.nat_lit_memo.get(&(ctx, n)) {
+            return Ok(step);
+        }
         if self.stats.nat_lit_steps >= 4096 {
             return Err(ZoleanError::InvalidWitness(format!(
                 "unary NatLit expansion exceeded 4096-step guard at LitNat({n})"
@@ -5846,6 +5858,7 @@ impl<'a> ZoleanDerivationCompiler<'a> {
                     imax_lvl: None,
                 },
             });
+            self.nat_lit_memo.insert((ctx, n), (f, rhs));
             Ok((f, rhs))
         } else {
             let succ_c = self.arena.mk_const(succ_id, nil);
@@ -5874,6 +5887,7 @@ impl<'a> ZoleanDerivationCompiler<'a> {
                     imax_lvl: None,
                 },
             });
+            self.nat_lit_memo.insert((ctx, n), (f, rhs));
             Ok((f, rhs))
         }
     }
@@ -6216,7 +6230,7 @@ impl<'a> ZoleanDerivationCompiler<'a> {
                                         force_cut: false,
                                         rule: ZoleanFactRule::NatArith {
                                             is_mul,
-                                            ctx_prem: Some(cf),
+                                            lhs_ty: None,
                                         },
                                     });
                                     let base = self.emit_trans(ctx, c2, arith_f);
@@ -6994,8 +7008,15 @@ impl<'a> ZoleanDerivationCompiler<'a> {
         goal_expr_idx: ExprId,
         bus_ports: Vec<ZoleanBusWitness>,
     ) -> Result<(ZoleanWitness, DerivationStats, Vec<u32>, Vec<u32>, Vec<usize>), ZoleanError> {
+        // 0. Type the facts the roots depend on. `typed_of` takes a recorded fact to its typed fact.
+        let mut elaborator = elab::Elaborator::new(&mut self);
+        let goal_fact_idx = elaborator.fact(goal_fact_idx)?;
+        let extra_root_facts =
+            extra_root_facts.iter().map(|&f| elaborator.fact(f)).collect::<Result<Vec<_>, _>>()?;
+        let (typed, typed_of) = elaborator.finish();
+        self.stats.facts_emitted_raw = self.facts.len() + typed.len();
+        self.facts = typed;
         let nf = self.facts.len();
-        self.stats.facts_emitted_raw = nf;
 
         // 1. Reachable facts from `goal_fact_idx` + `extra_root_facts`.
         let mut reach_f = vec![false; nf];
@@ -7004,7 +7025,7 @@ impl<'a> ZoleanDerivationCompiler<'a> {
             reach_f[goal_fact_idx] = true;
             stack_f.push(goal_fact_idx);
         }
-        for &rf in extra_root_facts {
+        for &rf in &extra_root_facts {
             if rf < nf && !reach_f[rf] {
                 reach_f[rf] = true;
                 stack_f.push(rf);
@@ -7019,7 +7040,7 @@ impl<'a> ZoleanDerivationCompiler<'a> {
                     stack_f.push(gi);
                 }
             }
-            for p in fact_premises(f) {
+            for p in f.referenced_premises() {
                 if p < nf && !reach_f[p] {
                     reach_f[p] = true;
                     stack_f.push(p);
@@ -7054,7 +7075,7 @@ impl<'a> ZoleanDerivationCompiler<'a> {
             if !(f.cls == 2 && f.n3_or_cut <= 1) && !(f.cls == 3 && f.f3_hi == 1) {
                 mark_e(f.b_expr, &mut reach_e);
             }
-            if matches!(f.cls, 5 | 6) || (f.cls == 4 && f.op_tag == 0) {
+            if matches!(f.cls, 0 | 5 | 6) || (f.cls == 4 && f.op_tag == 0) {
                 mark_e(f.c_field, &mut reach_e);
             }
             match &f.rule {
@@ -7310,9 +7331,9 @@ impl<'a> ZoleanDerivationCompiler<'a> {
                     l_or_e4: l_or_e4.map(|(idx, is_l)| (if is_l { ml(idx) } else { me(idx) }, is_l)),
                     imax_lvl: imax_lvl.map(&ml),
                 },
-                ZoleanFactRule::NatArith { is_mul, ctx_prem } => ZoleanFactRule::NatArith {
+                ZoleanFactRule::NatArith { is_mul, lhs_ty } => ZoleanFactRule::NatArith {
                     is_mul: *is_mul,
-                    ctx_prem: mp(*ctx_prem),
+                    lhs_ty: mp(*lhs_ty),
                 },
             };
             let g_ctx = if old.g_ctx == EMPTY_CTX_SENTINEL {
@@ -7320,7 +7341,7 @@ impl<'a> ZoleanDerivationCompiler<'a> {
             } else {
                 f_remap[old.g_ctx as usize] as u32
             };
-            let c_field = if matches!(old.cls, 5 | 6) || (old.cls == 4 && old.op_tag == 0) {
+            let c_field = if matches!(old.cls, 0 | 5 | 6) || (old.cls == 4 && old.op_tag == 0) {
                 me(old.c_field)
             } else {
                 old.c_field
@@ -7347,7 +7368,7 @@ impl<'a> ZoleanDerivationCompiler<'a> {
         if new_goal_fact < fanout.len() {
             fanout[new_goal_fact] += 1;
         }
-        for &rf in extra_root_facts {
+        for &rf in &extra_root_facts {
             if rf < nf {
                 let mapped = f_remap[rf];
                 if mapped < fanout.len() {
@@ -7356,7 +7377,7 @@ impl<'a> ZoleanDerivationCompiler<'a> {
             }
         }
         for f in &facts {
-            for p in fact_premises(f) {
+            for p in f.referenced_premises() {
                 if p < fanout.len() {
                     fanout[p] += 1;
                 }
@@ -7384,6 +7405,7 @@ impl<'a> ZoleanDerivationCompiler<'a> {
             nat_env_idx: if self.used_nat_lit { self.env.nat_config } else { None },
             reflect: None,
         };
+        let f_remap = typed_of.into_iter().map(|t| t.map_or(usize::MAX, |t| f_remap[t])).collect();
         Ok((wit, self.stats, l_remap, e_remap, f_remap))
     }
 }
@@ -7728,6 +7750,11 @@ fn compile_custom_inductive_inner(
         })?;
         match cdecl {
             ExportDecl::Ctor { ty, num_fields, lparams, .. } => {
+                if *num_fields >= 4096 {
+                    return Err(ZoleanError::InvalidWitness(format!(
+                        "custom ctor '{cname}' has {num_fields} fields; R_19 takes fewer than 4096"
+                    )));
+                }
                 ctor_specs.push((cname, *ty, *num_fields as usize, lparams.clone()));
             }
             _ => {
@@ -8076,11 +8103,8 @@ fn compile_custom_inductive_inner(
                 all_prop = false;
             }
 
-            // Advance context telescope only if `body` actually depends on field `j` (`bvar 0`) or
-            // we are already in a non-empty telescope and `body` has loose bvars beyond params.
-            let body_rng = tmp_comp.arena.exprs[body as usize].bvar_range as usize;
-            let need_adv = body_rng > 0 && (j + 1 < *exp_nfields) && body_rng > ctx_stack.len();
-            let next_ctx_fact = if need_adv {
+            // `R_19` types every field in the context of all earlier ones.
+            let next_ctx_fact = if j + 1 < *exp_nfields {
                 let (nc, fv) = tmp_comp.push_cdecl(cur_ctx, dom_open);
                 let ncf = tmp_comp.ctxs[nc].fact_idx;
                 extra_facts.push(ncf);
@@ -8528,58 +8552,6 @@ fn compile_custom_inductive_inner(
         tmp_stats,
         ext_stats: compiled_thm.stats,
     })
-}
-
-fn fact_premises(f: &ZoleanFactStep) -> Vec<usize> {
-    let mut out = Vec::new();
-    match &f.rule {
-        ZoleanFactRule::CiteEnv { poly_prem, .. } => {
-            if let Some(p) = *poly_prem {
-                out.push(p);
-            }
-        }
-        ZoleanFactRule::CiteEnvCanon { .. }
-        | ZoleanFactRule::BusImportHyp { .. }
-        | ZoleanFactRule::CtxNil => {}
-        ZoleanFactRule::CtxDecl { parent_fact } => out.push(*parent_fact),
-        ZoleanFactRule::MemHere { ctx_fact } => out.push(*ctx_fact),
-        ZoleanFactRule::MemThere { ctx_fact, prev_mem } => {
-            out.push(*ctx_fact);
-            out.push(*prev_mem);
-        }
-        ZoleanFactRule::EqStruct { sub, p1, p2 } => {
-            if *sub != 0 || f.g_ctx != EMPTY_CTX_SENTINEL {
-                if let Some(p) = *p1 {
-                    out.push(p);
-                }
-            }
-            let use_p2 = matches!(*sub, 2..=4)
-                || (matches!(*sub, 5 | 6) && f.g_ctx != EMPTY_CTX_SENTINEL);
-            if use_p2 {
-                if let Some(p) = *p2 {
-                    out.push(p);
-                }
-            }
-        }
-        ZoleanFactRule::CongSubstApp { p1, p2, p3, .. } => {
-            for p in [*p1, *p2, *p3].into_iter().flatten() {
-                out.push(p);
-            }
-        }
-        ZoleanFactRule::BindIota { prems, .. } => {
-            for p in prems.iter().copied().flatten() {
-                out.push(p);
-            }
-        }
-        ZoleanFactRule::NatArith { ctx_prem, .. } => {
-            if f.g_ctx != EMPTY_CTX_SENTINEL {
-                if let Some(p) = *ctx_prem {
-                    out.push(p);
-                }
-            }
-        }
-    }
-    out
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -10608,8 +10580,9 @@ mod tests {
             total_opt_cuts,
         );
 
-        // Verify massive M1 proof-object erasure on `thm_quot_sound_congr`, `thm_classical_choice_nonempty`,
-        // `lemma1`, and `lemma2`!
+        // M1 chooses the smaller proof term. On `thm_quot_sound_congr` that trades a proof for a
+        // conversion, whose every subterm needs a typing row, so the fact table shrinks by little;
+        // where a proof is erased outright (`thm_classical_choice_nonempty`) it shrinks by half.
         let qsc_base = ZoleanDerivationCompiler::compile_theorem_unoptimized_baseline(
             &env,
             &file,
@@ -10620,10 +10593,13 @@ mod tests {
             ZoleanDerivationCompiler::compile_theorem(&env, &file, "ZoleanCorpus.thm_quot_sound_congr")
                 .unwrap();
         assert!(
-            qsc_opt.stats.facts_pruned * 10 <= qsc_base.stats.facts_pruned * 6,
-            "expected >=40% fact reduction on thm_quot_sound_congr ({} -> {})",
+            qsc_opt.stats.facts_pruned < qsc_base.stats.facts_pruned
+                && qsc_opt.stats.exprs < qsc_base.stats.exprs,
+            "expected fewer facts and expressions on thm_quot_sound_congr (facts {} -> {}, exprs {} -> {})",
             qsc_base.stats.facts_pruned,
-            qsc_opt.stats.facts_pruned
+            qsc_opt.stats.facts_pruned,
+            qsc_base.stats.exprs,
+            qsc_opt.stats.exprs
         );
 
         let cc_base = ZoleanDerivationCompiler::compile_theorem_unoptimized_baseline(

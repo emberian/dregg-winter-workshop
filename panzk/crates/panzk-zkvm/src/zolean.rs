@@ -62,6 +62,10 @@ pub const DOM_HOL_ENV: u64 = 0x5A48_4F4C_454E_5631; // "ZHOLENV1"
 
 pub const EMPTY_CTX_SENTINEL: u32 = 0xFFFF_FFFF;
 
+/// The variable that stands for the proof behind import port `slot` is `fvar (IMPORT_FVAR_BASE + slot)`
+/// (`R_8` sub 3). A context declaration uses ids below it (`R_8` sub 5).
+pub const IMPORT_FVAR_BASE: u32 = 0x8000_0000;
+
 /// Minimum constant ID reserved for user-submitted in-circuit custom inductives (`2^48`),
 /// matching `PanZk.ZkLean.InductiveKernelCheck.customIndConstIdBase`.
 pub const CUSTOM_IND_CONST_ID_BASE: u64 = 1u64 << 48;
@@ -208,12 +212,27 @@ impl MerkleTable {
 
 struct ArenaBuilder {
     words: Vec<u64>,
+    /// Interned read-only nodes: a digest by its words, a path cell by `(sibling, rest)`. Paths
+    /// of one tree share every suffix towards the root, so `n` openings cost the distinct
+    /// siblings on their paths, not `n * depth` of them.
+    quads: HashMap<[u64; 4], u64>,
+    path_cells: HashMap<(u64, u64), u64>,
 }
 
 impl ArenaBuilder {
     fn new() -> Self {
         // Reserve cells 0 and 1 (`[0, 0, 0, 0]`) as the even-aligned null/zero sentinel.
-        Self { words: vec![0, 0, 0, 0] }
+        Self { words: vec![0, 0, 0, 0], quads: HashMap::new(), path_cells: HashMap::new() }
+    }
+
+    /// A digest nobody overwrites (`arena` cells that later passes patch are never interned).
+    fn intern_quad(&mut self, q: [u64; 4]) -> u64 {
+        if let Some(&c) = self.quads.get(&q) {
+            return c;
+        }
+        let c = self.alloc_even_quad(q);
+        self.quads.insert(q, c);
+        c
     }
 
     fn next_cell(&self) -> u64 {
@@ -263,8 +282,15 @@ impl ArenaBuilder {
     fn alloc_merkle_path(&mut self, sibs: &[[u64; 4]]) -> u64 {
         let mut head = 0u64;
         for sib in sibs.iter().rev() {
-            let sp = self.alloc_even_quad(*sib);
-            head = self.alloc_pair(sp, head);
+            let cell = (self.intern_quad(*sib), head);
+            head = match self.path_cells.get(&cell) {
+                Some(&c) => c,
+                None => {
+                    let c = self.alloc_pair(cell.0, cell.1);
+                    self.path_cells.insert(cell, c);
+                    c
+                }
+            };
         }
         head
     }
@@ -937,6 +963,8 @@ struct CertExpr {
     expr_hash: [u64; 4],
 }
 
+/// The rule of a fact and its premises. Below, `a`, `b`, `c` are the fact's `a_expr`, `b_expr` and
+/// `c_field`, `g` its context; `TY g, e : A` is a class 1 fact and `CONV g, x ≡ y : A` a class 0 fact.
 #[derive(Clone, Debug)]
 pub enum ZoleanFactRule {
     /// `R_8`: `sub ∈ 0..2` (`CiteTyping`, `CiteDelta`, `CiteRecSchema`).
@@ -949,7 +977,7 @@ pub enum ZoleanFactRule {
     },
     /// `R_8`: `sub ∈ 0..2` direct closed-level citation where `a_expr`'s universe list is
     /// non-canonical (e.g. `[max 1 0]`), verified elementwise equal to canonical `canon_ulst` via
-    /// `R_16` (`hdr >>> 16 = canon_ulst + 1`).
+    /// `R_16` (`hdr >>> 16 = canon_ulst + 1`). The book takes it for typings (`sub = 0`) only.
     CiteEnvCanon {
         sub: u8,
         decl_kind: ZoleanDeclKind,
@@ -957,19 +985,37 @@ pub enum ZoleanFactRule {
         raw_hash: [u64; 4],
         canon_ulst: u32,
     },
-    /// `R_8`: `sub = 3` (`BusImportHyp` opening `port_idx` in `portRoot`).
+    /// `R_8`: `sub = 3` (`BusImportHyp` opening `port_idx` in `portRoot`); `a` is
+    /// `fvar (IMPORT_FVAR_BASE + port_idx)`.
     BusImportHyp { port_idx: usize, schema: u64 },
     /// `R_8`: `sub = 4` (`CtxNil`).
     CtxNil,
-    /// `R_8`: `sub = 5` (`CtxDecl`, `n3 ∈ {1=cdecl, 2=ldecl}`).
+    /// `R_8`: `sub = 5` (`CtxDecl`, `n3 ∈ {1=cdecl, 2=ldecl}`), of a variable below `IMPORT_FVAR_BASE`.
     CtxDecl { parent_fact: usize },
     /// `R_8`: `sub = 6` (`MemHere`).
     MemHere { ctx_fact: usize },
     /// `R_8`: `sub = 7` (`MemThere`).
     MemThere { ctx_fact: usize, prev_mem: usize },
-    /// `R_9`: `sub ∈ 0..6` (`Refl=0, Symm=1, Trans=2, TyConv=3, CloseEmptyCtx=4, AxConvUse=5, TyAxUse=6`).
+    /// `R_9`:
+    /// * 0 `Refl` `a ≡ a : c`: `p1` TY `a : c`;
+    /// * 1 `Symm`: `p1` CONV `b ≡ a : c`;
+    /// * 2 `Trans`: `p1` CONV `a ≡ m : c`, `p2` CONV `m ≡ b : c`;
+    /// * 3 `TyConv` `a : b`: `p1` TY `a : A`, `p2` CONV `A ≡ b : Sort _`;
+    /// * 4 `CloseEmptyCtx` `a : b`: `p1` the same typing in the context `p2`, which is `CtxNil`;
+    /// * 5 `Delta`: `p1` the class 7 citation `(a, b)`, `p2` TY `a : c`;
+    /// * 6 `TyAxUse` `a : b`: `p1` the class 8 citation, `p2` the context when `g` is not empty;
+    /// * 7 `ConvType`: `p1` CONV `a ≡ b : A`, `p2` CONV `A ≡ c : Sort _`;
+    /// * 8 `TyOfConv` `a : b`: `p1` CONV `x ≡ a : b`.
     EqStruct { sub: u8, p1: Option<usize>, p2: Option<usize> },
-    /// `R_10`: `sub ∈ 0..9` (`CongApp=0, CongProj=1, SortEq=2, TySort=3, TyFVar=4, TyLit=5, TyApp/MP=6, OpKeep=7, OpVar=8, OpCong=9`).
+    /// `R_10`:
+    /// * 0 `CongApp` `f x ≡ f' x' : B[x]`: `p1` CONV `f ≡ f' : Π D, B`, `p2` CONV `x ≡ x' : D`, `p3` the
+    ///   instantiation of `B`, absent when `B` has no loose variable;
+    /// * 1 is refused: no row types a projection;
+    /// * 2 `SortEq`/`ConstLevels`: `p1` TY `a : c`;
+    /// * 3 `TySort`, 5 `TyLit`: `p1` the context when `g` is not empty; 4 `TyFVar`: `p1` MEM;
+    /// * 6 `TyApp`: `p1` TY `f : Π D, B`, `p2` TY `x : D`, `p3` as in 0;
+    /// * 7 `OpKeep`, 8 `OpVar`, 9 `OpCong`: the substitution facts (class 4);
+    /// * 10 `HashEquiv`: `p1` TY `a : c`.
     CongSubstApp {
         sub: u8,
         lift_on_inst_eq: bool,
@@ -982,7 +1028,19 @@ pub enum ZoleanFactRule {
         l1: Option<u32>,
         l2: Option<u32>,
     },
-    /// `R_11`: `sub ∈ 0..12` (`Beta=0, ZetaLet=1, ZetaFVar=2, CongBinder=3, EtaLam=4, ProofIrrel=5, NatLit=6, TyLam=7, TyPi=8, TyLet=9, IStart=10, IStep=11, Iota=12`).
+    /// `R_11`, `prems` in order:
+    /// * 0 `Beta` `(λ D. body) x ≡ body[x] : B[x]`: the instantiation of `body`, TY `λ D. body : Π D, B`,
+    ///   TY `x : D`, the instantiation of `B` (absent when `B` has no loose variable);
+    /// * 1 `ZetaLet`: the instantiation, TY `a : c`;
+    /// * 2 `ZetaFVar`: MEM of the `ldecl`; `c` is its declared type;
+    /// * 3 `CongLam`/`CongPi`: CONV of the domains at a sort, the extended context, CONV of the opened
+    ///   bodies at `T`, their two abstractions; for `λ` also the abstraction of `T` (`prems[5]`), with `c`
+    ///   the `Π` over it; for `Π`, `T` is a sort `v` and `c` is `Sort (imax u v)`;
+    /// * 4 `EtaLam`: TY `b : c` with `c` a `Π`, the lift of `b`;
+    /// * 5 `ProofIrrel`: TY `c : Prop`, TY `a : c`, TY `b : c`;
+    /// * 6 `NatLit`: TY `a : c`;
+    /// * 7 `TyLam`, 8 `TyPi`, 9 `TyLet`; 10 `IStart`, 11 `IStep`;
+    /// * 12 `Iota`: the walk (class 5), the schema (class 6), TY `a : c`.
     BindIota {
         sub: u8,
         prems: [Option<usize>; 7],
@@ -993,11 +1051,8 @@ pub enum ZoleanFactRule {
         l_or_e4: Option<(u32, bool)>,
         imax_lvl: Option<u32>,
     },
-    /// `R_14`: `is_mul ∈ {false=Nat.add, true=Nat.mul}` binary `Nat` evaluation!
-    NatArith {
-        is_mul: bool,
-        ctx_prem: Option<usize>,
-    },
+    /// `R_14`: `Nat.add` (`is_mul = false`) or `Nat.mul` of two literals; `lhs_ty` is TY `a : c`.
+    NatArith { is_mul: bool, lhs_ty: Option<usize> },
 }
 
 #[derive(Clone, Debug)]
@@ -1007,6 +1062,9 @@ pub struct ZoleanFactStep {
     pub n3_or_cut: u16,
     pub op_tag: u8,
     pub g_ctx: u32,
+    /// An expression handle in class 0 (the type of the equation), class 5 and 6 (the constructor
+    /// spine) and class 4 with `op_tag = 0` (the argument); a universe list in class 4 with
+    /// `op_tag = 3`; not read in the other classes.
     pub c_field: u32,
     pub a_expr: u32,
     pub b_expr: u32,
@@ -1064,6 +1122,51 @@ fn runtime_bundle_shared_paths_reduce_arena_words() {
         arena.words.len()
     };
     assert!(words(false) < words(true));
+}
+
+/// Opening every leaf of a tree costs the tree, not leaves times depth: each path cell and each
+/// sibling digest is stored once, and every path still reads back sibling by sibling.
+#[cfg(test)]
+#[test]
+fn merkle_paths_of_one_tree_share_their_suffixes() {
+    let leaves: Vec<[u64; 4]> = (0..256u64).map(|i| [i + 1, 2, 3, 4]).collect();
+    let tree = MerkleTable::build(&leaves);
+    let mut arena = ArenaBuilder::new();
+    let heads: Vec<u64> = (0..leaves.len()).map(|i| arena.alloc_merkle_path(&tree.path(i))).collect();
+    let cell = |c: u64| (arena.words[2 * c as usize], arena.words[2 * c as usize + 1]);
+    for (i, &head) in heads.iter().enumerate() {
+        let mut at = head;
+        for sib in tree.path(i) {
+            let (sp, rest) = cell(at);
+            assert_eq!(sp % 2, 0, "a digest starts at an even cell");
+            let ((a, b), (c, d)) = (cell(sp), cell(sp + 1));
+            assert_eq!([a, b, c, d], sib);
+            at = rest;
+        }
+        assert_eq!(at, 0);
+    }
+    // 510 digests below the root and 510 path cells, at most 8 words for each pair of them.
+    let unshared = leaves.len() * tree.depth * 6;
+    assert!(arena.words.len() <= 4 + 510 * 8, "{} words", arena.words.len());
+    assert!(arena.words.len() * 3 <= unshared);
+}
+
+/// A rule region that ran a few times beside one that ran 40,000 is padded to a sixteenth of the
+/// larger region's lanes; the largest sets the scale, and no region shows its count more closely
+/// than its tier.
+#[cfg(test)]
+#[test]
+fn rule_regions_take_their_own_tier_within_two_of_the_largest() {
+    let tiers = |counts: [usize; 4]| {
+        let mut own = [0u8; 4];
+        for (o, c) in own.iter_mut().zip(counts) {
+            *o = (c.max(8).next_power_of_two().trailing_zeros() as u8).max(3);
+        }
+        lean_rule_tiers(own)
+    };
+    assert_eq!(tiers([9_000, 30_000, 40_000, 3_600]), [14, 16, 16, 12]);
+    assert_eq!(tiers([1, 0, 40_000, 5]), [12, 12, 16, 12]);
+    assert_eq!(tiers([1, 2, 3, 4]), [4; 4]);
 }
 
 #[test]
@@ -2276,16 +2379,13 @@ impl ZoleanWitness {
         // advice, never mutable verifier scratch or paths across environments.
         let mut env_paths = HashMap::new();
         let mut port_paths = HashMap::new();
-        let mut quads = HashMap::new();
         let mut env_path = |ar: &mut ArenaBuilder, idx: usize| -> Result<u64, ZoleanError> {
             if idx >= env.entries.len() || idx >= env.merkle.layers[0].len() {
                 return Err(ZoleanError::InvalidWitness("environment handle out of bounds".into()));
             }
             Ok(*env_paths.entry(idx).or_insert_with(|| ar.alloc_merkle_path(&env.path(idx))))
         };
-        let mut quad = |ar: &mut ArenaBuilder, words: [u64; 4]| {
-            *quads.entry(words).or_insert_with(|| ar.alloc_even_quad(words))
-        };
+        let quad = |ar: &mut ArenaBuilder, words: [u64; 4]| ar.intern_quad(words);
 
         // 2. Build `exprArr` items (`R_6: check_expr_leaf` & `R_7: check_expr_node`):
         let mut expr_elems = Vec::with_capacity(exprs.len());
@@ -2587,7 +2687,7 @@ impl ZoleanWitness {
                     e2,
                     e3,
                     l_or_e4,
-                    imax_lvl,
+                    imax_lvl: _,
                 } => {
                     let e1_adv = advice(e1.is_some());
                     let e2_adv = advice(e2.is_some());
@@ -2597,11 +2697,6 @@ impl ZoleanWitness {
                         step_arg_expr.unwrap_or(0) as u64
                     } else {
                         prem_spec_of(prems[2])?
-                    };
-                    let p6_word = if *sub == 8 {
-                        advice(imax_lvl.is_some())
-                    } else {
-                        prem_spec_of(prems[5])?
                     };
                     let ptr = ar.alloc_even_words(&[
                         *sub as u64,
@@ -2618,12 +2713,12 @@ impl ZoleanWitness {
                         e2_adv,
                         e3_adv,
                         l_adv,
-                        p6_word,
+                        prem_spec_of(prems[5])?,
                         prem_spec_of(prems[6])?,
                     ]);
                     (11u64, ptr)
                 }
-                ZoleanFactRule::NatArith { is_mul, ctx_prem } => {
+                ZoleanFactRule::NatArith { is_mul, lhs_ty } => {
                     let hdr = u64::from(*is_mul);
                     let ptr = ar.alloc_even_words(&[
                         hdr,
@@ -2638,7 +2733,7 @@ impl ZoleanWitness {
                         open_adv_ptr,
                         open_adv_ptr,
                         open_adv_ptr,
-                        prem_spec_of(*ctx_prem)?,
+                        prem_spec_of(*lhs_ty)?,
                     ]);
                     (14u64, ptr)
                 }
@@ -3114,6 +3209,15 @@ impl ZoleanWitness {
                         f_remap[r[1] as usize] as u32
                     };
                     let fp = |slot: usize| -> usize { f_remap[r[slot + 1] as usize] };
+                    // The type of an equation; the rows of class 1 have none.
+                    let eq_ty = if cls == 0 { c_e } else { 0 };
+                    // The substitution row `slot` of the codomain of `pi`, unless the codomain is
+                    // closed and is itself the result type `res`.
+                    let codomain = |pi: u32, res: u32, slot: usize| -> (u32, Option<usize>) {
+                        let cod = (cert_exprs[pi as usize].kids >> 32) as u32;
+                        let closed = (cert_exprs[cod as usize].mword >> 16) & 0xFFFF == 0;
+                        (cod, (!closed || res != cod).then(|| fp(slot)))
+                    };
 
                     let step = match *k {
                         // `R_9: EqStruct`
@@ -3123,13 +3227,13 @@ impl ZoleanWitness {
                             n3_or_cut: 0,
                             op_tag: 0,
                             g_ctx: g_new,
-                            c_field: 0,
+                            c_field: eq_ty,
                             a_expr: a_e,
                             b_expr: b_e,
                             f3_lo: 0,
                             f3_hi: 0,
                             force_cut: false,
-                            rule: ZoleanFactRule::EqStruct { sub: 0, p1: Some(f_remap[r[1] as usize]), p2: None },
+                            rule: ZoleanFactRule::EqStruct { sub: 0, p1: Some(fp(1)), p2: None },
                         },
                         1 => ZoleanFactStep {
                             rank,
@@ -3137,7 +3241,7 @@ impl ZoleanWitness {
                             n3_or_cut: 0,
                             op_tag: 0,
                             g_ctx: g_new,
-                            c_field: 0,
+                            c_field: eq_ty,
                             a_expr: a_e,
                             b_expr: b_e,
                             f3_lo: 0,
@@ -3145,20 +3249,24 @@ impl ZoleanWitness {
                             force_cut: false,
                             rule: ZoleanFactRule::EqStruct { sub: 1, p1: Some(fp(1)), p2: None },
                         },
-                        2 | 22 => ZoleanFactStep {
+                        2 | 22 | 53 => ZoleanFactStep {
                             rank,
                             cls,
                             n3_or_cut: 0,
                             op_tag: 0,
                             g_ctx: g_new,
-                            c_field: 0,
+                            c_field: eq_ty,
                             a_expr: a_e,
                             b_expr: b_e,
                             f3_lo: 0,
                             f3_hi: 0,
                             force_cut: false,
                             rule: ZoleanFactRule::EqStruct {
-                                sub: if *k == 2 { 2 } else { 3 },
+                                sub: match *k {
+                                    2 => 2,
+                                    22 => 3,
+                                    _ => 7,
+                                },
                                 p1: Some(fp(1)),
                                 p2: Some(fp(2)),
                             },
@@ -3169,7 +3277,7 @@ impl ZoleanWitness {
                             n3_or_cut: 0,
                             op_tag: 0,
                             g_ctx: g_new,
-                            c_field: 0,
+                            c_field: eq_ty,
                             a_expr: a_e,
                             b_expr: b_e,
                             f3_lo: 0,
@@ -3178,8 +3286,22 @@ impl ZoleanWitness {
                             rule: ZoleanFactRule::EqStruct {
                                 sub: if *k == 13 { 5 } else { 6 },
                                 p1: Some(fp(1)),
-                                p2: Some(f_remap[r[1] as usize]),
+                                p2: Some(if *k == 13 { fp(2) } else { g_new as usize }),
                             },
+                        },
+                        54 => ZoleanFactStep {
+                            rank,
+                            cls: 1,
+                            n3_or_cut: 0,
+                            op_tag: 0,
+                            g_ctx: g_new,
+                            c_field: 0,
+                            a_expr: a_e,
+                            b_expr: b_e,
+                            f3_lo: 0,
+                            f3_hi: 0,
+                            force_cut: false,
+                            rule: ZoleanFactRule::EqStruct { sub: 8, p1: Some(fp(1)), p2: None },
                         },
                         // `R_8: Context & Membership`
                         23 => ZoleanFactStep {
@@ -3248,24 +3370,24 @@ impl ZoleanWitness {
                             }
                         }
                         // `R_10: CongSubstApp`
-                        6 | 9 => ZoleanFactStep {
+                        6 => ZoleanFactStep {
                             rank,
                             cls: 0,
                             n3_or_cut: 0,
                             op_tag: 0,
                             g_ctx: g_new,
-                            c_field: 0,
+                            c_field: eq_ty,
                             a_expr: a_e,
                             b_expr: b_e,
                             f3_lo: 0,
                             f3_hi: 0,
                             force_cut: false,
                             rule: ZoleanFactRule::CongSubstApp {
-                                sub: if *k == 6 { 0 } else { 1 },
+                                sub: 0,
                                 lift_on_inst_eq: false,
                                 p1: Some(fp(1)),
-                                p2: if *k == 6 { Some(fp(2)) } else { None },
-                                p3: None,
+                                p2: Some(fp(2)),
+                                p3: codomain(facts[fp(1)].c_field, c_e, 3).1,
                                 e1: a_e,
                                 e2: Some(b_e),
                                 e3: None,
@@ -3282,7 +3404,7 @@ impl ZoleanWitness {
                                 n3_or_cut: 0,
                                 op_tag: 0,
                                 g_ctx: g_new,
-                                c_field: 0,
+                                c_field: eq_ty,
                                 a_expr: a_e,
                                 b_expr: b_e,
                                 f3_lo: 0,
@@ -3291,7 +3413,7 @@ impl ZoleanWitness {
                                 rule: ZoleanFactRule::CongSubstApp {
                                     sub: if *k == 10 { 2 } else { 3 },
                                     lift_on_inst_eq: false,
-                                    p1: (g_new != EMPTY_CTX_SENTINEL).then_some(g_new as usize),
+                                    p1: Some(if *k == 10 { fp(1) } else { g_new as usize }),
                                     p2: None,
                                     p3: None,
                                     e1: a_e,
@@ -3330,11 +3452,8 @@ impl ZoleanWitness {
                         18 => {
                             let p1_f = fp(1);
                             let p2_f = fp(2);
-                            let p3_f = fp(3);
                             let pi_e = facts[p1_f].b_expr;
-                            let pi_body = (cert_exprs[pi_e as usize].kids >> 32) as u32;
-                            let rng_body = (cert_exprs[pi_body as usize].mword >> 16) & 0xFFFF;
-                            let use_fast = rng_body == 0 && b_e == pi_body;
+                            let (pi_body, inst) = codomain(pi_e, b_e, 3);
                             ZoleanFactStep {
                                 rank,
                                 cls: 1,
@@ -3352,7 +3471,7 @@ impl ZoleanWitness {
                                     lift_on_inst_eq: false,
                                     p1: Some(p1_f),
                                     p2: Some(p2_f),
-                                    p3: if use_fast { None } else { Some(p3_f) },
+                                    p3: inst,
                                     e1: a_e,
                                     e2: Some(pi_body),
                                     e3: Some(pi_e),
@@ -3448,7 +3567,7 @@ impl ZoleanWitness {
                                 n3_or_cut: 0,
                                 op_tag: 0,
                                 g_ctx: g_new,
-                                c_field: 0,
+                                c_field: eq_ty,
                                 a_expr: a_e,
                                 b_expr: b_e,
                                 f3_lo: 0,
@@ -3458,9 +3577,9 @@ impl ZoleanWitness {
                                     sub: 0,
                                     prems: [
                                         Some(fp(1)),
-                                        (g_new != EMPTY_CTX_SENTINEL).then_some(g_new as usize),
-                                        None,
-                                        None,
+                                        Some(fp(2)),
+                                        Some(fp(3)),
+                                        codomain(facts[fp(2)].b_expr, c_e, 4).1,
                                         None,
                                         None,
                                         None,
@@ -3480,7 +3599,7 @@ impl ZoleanWitness {
                             n3_or_cut: 0,
                             op_tag: 0,
                             g_ctx: g_new,
-                            c_field: 0,
+                            c_field: eq_ty,
                             a_expr: a_e,
                             b_expr: b_e,
                             f3_lo: 0,
@@ -3490,7 +3609,7 @@ impl ZoleanWitness {
                                 sub: 1,
                                 prems: [
                                     Some(fp(1)),
-                                    (g_new != EMPTY_CTX_SENTINEL).then_some(g_new as usize),
+                                    Some(fp(2)),
                                     None,
                                     None,
                                     None,
@@ -3511,7 +3630,7 @@ impl ZoleanWitness {
                             n3_or_cut: 0,
                             op_tag: 0,
                             g_ctx: g_new,
-                            c_field: 0,
+                            c_field: eq_ty,
                             a_expr: a_e,
                             b_expr: b_e,
                             f3_lo: 0,
@@ -3534,7 +3653,7 @@ impl ZoleanWitness {
                             n3_or_cut: 0,
                             op_tag: 0,
                             g_ctx: g_new,
-                            c_field: 0,
+                            c_field: eq_ty,
                             a_expr: a_e,
                             b_expr: b_e,
                             f3_lo: 0,
@@ -3548,7 +3667,7 @@ impl ZoleanWitness {
                                     Some(fp(3)),
                                     Some(fp(4)),
                                     Some(fp(5)),
-                                    None,
+                                    (*k == 7).then(|| fp(6)),
                                     None,
                                 ],
                                 step_arg_expr: None,
@@ -3567,7 +3686,7 @@ impl ZoleanWitness {
                                 n3_or_cut: 0,
                                 op_tag: 0,
                                 g_ctx: g_new,
-                                c_field: 0,
+                                c_field: eq_ty,
                                 a_expr: a_e,
                                 b_expr: b_e,
                                 f3_lo: 0,
@@ -3575,7 +3694,7 @@ impl ZoleanWitness {
                                 force_cut: false,
                                 rule: ZoleanFactRule::BindIota {
                                     sub: 4,
-                                    prems: [Some(fp(1)), Some(fp(2)), None, None, None, None, None],
+                                    prems: [Some(fp(2)), Some(fp(1)), None, None, None, None, None],
                                     step_arg_expr: None,
                                     e1: Some(a_e),
                                     e2: Some(ch2_l),
@@ -3595,7 +3714,7 @@ impl ZoleanWitness {
                                 n3_or_cut: 0,
                                 op_tag: 0,
                                 g_ctx: g_new,
-                                c_field: 0,
+                                c_field: eq_ty,
                                 a_expr: a_e,
                                 b_expr: b_e,
                                 f3_lo: 0,
@@ -3777,7 +3896,7 @@ impl ZoleanWitness {
                             n3_or_cut: 0,
                             op_tag: 0,
                             g_ctx: g_new,
-                            c_field: 0,
+                            c_field: eq_ty,
                             a_expr: a_e,
                             b_expr: b_e,
                             f3_lo: 0,
@@ -3788,7 +3907,7 @@ impl ZoleanWitness {
                                 prems: [
                                     Some(fp(1)),
                                     Some(fp(2)),
-                                    (g_new != EMPTY_CTX_SENTINEL).then_some(g_new as usize),
+                                    Some(fp(3)),
                                     None,
                                     None,
                                     None,
@@ -3833,56 +3952,33 @@ impl ZoleanWitness {
 }
 
 impl ZoleanFactStep {
-    fn referenced_premises(&self) -> Vec<usize> {
-        let mut out = Vec::new();
-        match &self.rule {
-            ZoleanFactRule::CiteEnv { poly_prem, .. } => {
-                if let Some(p) = *poly_prem {
-                    out.push(p);
-                }
-            }
+    /// The facts this step's region opens, in the order it opens them (the context `g_ctx` is among
+    /// them only where the rule takes it as a premise).
+    pub(crate) fn referenced_premises(&self) -> impl Iterator<Item = usize> + use<> {
+        let in_ctx = self.g_ctx != EMPTY_CTX_SENTINEL;
+        let mut out = [None; 7];
+        match self.rule {
+            ZoleanFactRule::CiteEnv { poly_prem, .. } => out[0] = poly_prem,
             ZoleanFactRule::CiteEnvCanon { .. }
             | ZoleanFactRule::BusImportHyp { .. }
             | ZoleanFactRule::CtxNil => {}
-            ZoleanFactRule::CtxDecl { parent_fact } => out.push(*parent_fact),
-            ZoleanFactRule::MemHere { ctx_fact } => out.push(*ctx_fact),
+            ZoleanFactRule::CtxDecl { parent_fact } => out[0] = Some(parent_fact),
+            ZoleanFactRule::MemHere { ctx_fact } => out[0] = Some(ctx_fact),
             ZoleanFactRule::MemThere { ctx_fact, prev_mem } => {
-                out.push(*ctx_fact);
-                out.push(*prev_mem);
+                out[0] = Some(ctx_fact);
+                out[1] = Some(prev_mem);
             }
             ZoleanFactRule::EqStruct { sub, p1, p2 } => {
-                if *sub != 0 || self.g_ctx != EMPTY_CTX_SENTINEL {
-                    if let Some(p) = *p1 {
-                        out.push(p);
-                    }
-                }
-                let use_p2 = matches!(*sub, 2..=4)
-                    || (matches!(*sub, 5 | 6) && self.g_ctx != EMPTY_CTX_SENTINEL);
-                if use_p2 {
-                    if let Some(p) = *p2 {
-                        out.push(p);
-                    }
+                out[0] = p1;
+                if matches!(sub, 2..=5 | 7) || (sub == 6 && in_ctx) {
+                    out[1] = p2;
                 }
             }
-            ZoleanFactRule::CongSubstApp { p1, p2, p3, .. } => {
-                for p in [*p1, *p2, *p3].into_iter().flatten() {
-                    out.push(p);
-                }
-            }
-            ZoleanFactRule::BindIota { prems, .. } => {
-                for p in prems.iter().copied().flatten() {
-                    out.push(p);
-                }
-            }
-            ZoleanFactRule::NatArith { ctx_prem, .. } => {
-                if self.g_ctx != EMPTY_CTX_SENTINEL {
-                    if let Some(p) = *ctx_prem {
-                        out.push(p);
-                    }
-                }
-            }
+            ZoleanFactRule::CongSubstApp { p1, p2, p3, .. } => out[..3].copy_from_slice(&[p1, p2, p3]),
+            ZoleanFactRule::BindIota { prems, .. } => out = prems,
+            ZoleanFactRule::NatArith { lhs_ty, .. } => out[0] = lhs_ty,
         }
-        out
+        out.into_iter().flatten()
     }
 }
 
@@ -4497,6 +4593,17 @@ pub struct ZoleanSmoothBucket {
     pub fuel_bucket: u64,
 }
 
+/// The 2-bit capacity tier (even `log2`) that holds `lv`, at least `min_even`.
+fn quant2(lv: u8, min_even: u8) -> u8 {
+    lv.max(min_even).next_multiple_of(2)
+}
+
+/// Tiers of `R_8..R_11` in `zkLeanSemBook` from the `log2` of their padded counts.
+fn lean_rule_tiers(own: [u8; 4]) -> [u8; 4] {
+    let largest = own.into_iter().fold(4, |m, lv| m.max(quant2(lv, 4)));
+    own.map(|lv| quant2(lv, largest.saturating_sub(4).max(4)))
+}
+
 impl ZoleanSmoothBucket {
     pub fn to_envelope(&self) -> CondSClkEnvelope {
         CondSClkEnvelope {
@@ -4508,17 +4615,18 @@ impl ZoleanSmoothBucket {
     }
 
     /// Standard smooth uniform-rule-hiding bucket for `ZkLean` / `ZkHol` theorem proofs (`Fable T6`
-    /// + `M-01`): activates every region (`Some(lv)` with `lv >= 3`) so rule presence never leaks,
-    /// and assigns a single shared coarse tier across all kernel rule regions (`R_8..R_11` in
-    /// `zkLeanSemBook`, `R_1..R_10` in `zkHolSemBook`) so rule histograms do not leak!
+    /// + `M-01`): activates every region (`Some(lv)` with `lv >= 3`) so rule presence never leaks.
+    ///
+    /// The kernel rule regions of `zkHolSemBook` (`R_1..R_10`) share one tier. Those of
+    /// `zkLeanSemBook` (`R_8..R_11`) each take their own 2-bit tier, at least a sixteenth of the
+    /// largest: one row of `R_11` is eight of `R_9`, and padding a region that ran 3,600 times to
+    /// the 65,536 lanes of its neighbour was most of the committed trace. What a certificate shows
+    /// of the rule histogram is therefore, per region, which of three sizes (the largest, a quarter,
+    /// a sixteenth or less) its padded count has.
     pub fn for_execution(prog: &SemVmProgram, exec: &SemExecution) -> Self {
         let raw_lv = |cnt: usize| -> u8 {
             let n = cnt.max(8).next_power_of_two();
             (n.trailing_zeros() as u8).max(3)
-        };
-        let quant2 = |lv: u8, min_even: u8| -> u8 {
-            let v = lv.max(min_even);
-            if v.is_multiple_of(2) { v } else { v + 1 }
         };
         let quant3 = |lv: u8| -> u8 {
             let v = lv.max(3);
@@ -4529,19 +4637,10 @@ impl ZoleanSmoothBucket {
         if region_lane_vars.len() == 24 {
             // `zkLeanSemBook` (24 regions `R_0..R_23`):
             // - Control/rare & custom-inductive regions `{0, 3, 14, 15, 16, 17..23}` quantized to coarse 3-bit tiers `{3, 6, 9, ...}`
-            // - All 4 judgement rule regions `{8, 9, 10, 11}` unified to ONE shared 2-bit tier `rule_lv`!
+            // - Judgement rule regions `{8, 9, 10, 11}` in 2-bit tiers, at most two tiers below the largest
             // - Table/AST/lookup regions `{1, 2, 4, 5, 6, 7, 12, 13}` unified in 2-bit tiers!
-            let rule_lv = quant2(
-                [8usize, 9, 10, 11]
-                    .into_iter()
-                    .map(|k| region_lane_vars[k])
-                    .max()
-                    .unwrap_or(4),
-                4,
-            );
-            for k in [8usize, 9, 10, 11] {
-                region_lane_vars[k] = rule_lv;
-            }
+            let own = [8usize, 9, 10, 11].map(|k| region_lane_vars[k]);
+            region_lane_vars[8..12].copy_from_slice(&lean_rule_tiers(own));
             for k in [0usize, 3, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23] {
                 region_lane_vars[k] = quant3(region_lane_vars[k]);
             }
@@ -5250,11 +5349,11 @@ pub fn build_modus_ponens_linker_witness(
     }
     let imp_expr_idx = exprs.len() as u32;
     exprs.push(ZoleanExprKind::ForallE(p_expr_idx, q_expr_idx));
-    // Synthetic local handles representing the imported proof terms `h_imp : P -> Q` and `h_p : P`:
+    // The variables of the two import ports, `h_imp : P -> Q` and `h_p : P`:
     let h_imp_expr = exprs.len() as u32;
-    exprs.push(ZoleanExprKind::Fvar(900_001));
+    exprs.push(ZoleanExprKind::Fvar(u64::from(IMPORT_FVAR_BASE)));
     let h_p_expr = exprs.len() as u32;
-    exprs.push(ZoleanExprKind::Fvar(900_002));
+    exprs.push(ZoleanExprKind::Fvar(u64::from(IMPORT_FVAR_BASE) + 1));
     let app_expr = exprs.len() as u32;
     exprs.push(ZoleanExprKind::App(h_imp_expr, h_p_expr));
 

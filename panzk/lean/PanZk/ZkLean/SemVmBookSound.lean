@@ -1,7 +1,6 @@
 import PanZk.ZkLean.SemVmBookLeafBounds
 import PanZk.ZkLean.SemVmBookSoundBase
 import PanZk.ZkLean.ZkLeanBookSound
-import PanZk.ZkLean.ZkLeanKernelRefine
 import PanZk.ZkLean.ZkHolBookSound
 
 /-!
@@ -15,10 +14,11 @@ collision/preimage escape clause to trace-scoped finite-query predicates (`Colli
 * `PanZk.ZkLean.SemVmBookLeafBounds`: `R_6` leaf index bounds & `N-1`/`N-2` wrapping teeth.
 * `PanZk.ZkLean.SemVmBookSoundBase`: `ScopedSemSponge`, `bookSem_extract_spongeQueries`,
   `merkleClimb_sound_on`, and `exprHash_inj_on`.
-* `PanZk.ZkLean.ZkLeanBookSound` (`ZkLeanBuildTreeSound`, `ZkLeanStructuralSound`, `ZkLeanDefeqSound`)
-  & `PanZk.ZkLean.ZkLeanKernelRefine`: region `evalSrc` contracts and substantive kernel refinement
-  theorems (`zlCheckEqStructSrc_refines_kernel`, `zlCheckModusPonens_refines_hasType`,
-  `zlCheckOpKeep_refines_kernel`, `zlCheckEtaLam_refines_defEq`, `zlRootSrc_refines_closed_hasType`).
+* `PanZk.ZkLean.ZkLeanBookSound`: the region contracts of `zkLeanSemBook`, their refinement of the typing
+  judgment (`*_refines_kernel`), and the whole book: `zkLeanSemBook_regions_sound` (an accepted
+  certificate without ports types its goal over the committed environment, or a hash event occurred
+  among the blocks of the run and the statement) and `zkLeanSemBook_trace_typed` (the same from a
+  committed trace).
 * `PanZk.ZkLean.ZkHolBookSound` (`ZkHolBookSoundSem`, `ZkHolBookSoundContracts`, `ZkHolRegionsCore`,
   `ZkHolRegionsNode`, `ZkHolRegionsMemo`, `ZkHolRegionsStep`): trace-scoped 12-region whole-book
   soundness `zkHolSemBook_regions_sound` establishing `PanZk.HolMeta.Deriv`.
@@ -27,7 +27,7 @@ collision/preimage escape clause to trace-scoped finite-query predicates (`Colli
 #assert_std_axioms
   PanZk.ZkLean.SemVmBookSound.zlBuildTableTreeSrc_eval_sound
   PanZk.ZkLean.SemVmBookSound.zlCheckStructuralSrc_eval_sound
-  PanZk.ZkLean.SemVmBookSound.zlCheckNatMulSrc_eval_sound
+  PanZk.ZkLean.SemVmBookSound.zlCheckNatMulSrc_row
   PanZk.ZkLean.SemVmBookSound.zlCheckDefeqSrc_eval_sound
   PanZk.ZkLean.InductiveKernelCheck.zlIndSwarLvlSrc_eval_sound
   PanZk.ZkLean.InductiveKernelCheck.zlIndExprPosSrc_eval_sound
@@ -37,8 +37,9 @@ collision/preimage escape clause to trace-scoped finite-query predicates (`Colli
   PanZk.ZkLean.InductiveKernelCheck.zlIndMerkleFoldSrc_eval_sound
   PanZk.ZkLean.InductiveKernelCheck.zlCustomIndRootSrc_eval_sound
   PanZk.ZkLean.SemVmBookSound.zlCheckEqStructSrc_refines_kernel
-  PanZk.ZkLean.SemVmBookSound.zlCheckModusPonens_refines_hasType
-  PanZk.ZkLean.SemVmBookSound.zlCheckOpKeep_refines_kernel
-  PanZk.ZkLean.SemVmBookSound.zlCheckEtaLam_refines_defEq
-  PanZk.ZkLean.SemVmBookSound.zlRootSrc_refines_closed_hasType
+  PanZk.ZkLean.SemVmBookSound.zlCheckCongSubstAppSrc_refines_kernel
+  PanZk.ZkLean.SemVmBookSound.zlCheckBindIotaSrc_refines_kernel
+  PanZk.ZkLean.SemVmBookSound.zkLeanSemBook_regions_sound
+  PanZk.ZkLean.SemVmBookSound.zkLeanSemBook_reflect_sound
+  PanZk.ZkLean.SemVmBookSound.zkLeanSemBook_trace_typed
   PanZk.ZkLean.SemVmBookSound.zkHolSemBook_regions_sound

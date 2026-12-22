@@ -15,14 +15,14 @@ A fact row has a class (`cls`):
 
 | cls | meaning |
 |-----|---------|
-| 0 `CONV` | `DefEq T Γ a b` with `Γ = ctx g` |
+| 0 `CONV` | `DefEq T Γ a b c` with `Γ = ctx g`: `a ≡ b` at type `c` |
 | 1 `TY`   | `HasType T Γ a b` |
 | 2 `CTX`  | a local-context node (`nil`, `cdecl x a`, `ldecl x a b` over parent `p1`) |
 | 3 `MEM`  | `(ctx g).find? n1 = (ctx p1).head?` |
 | 4 `OP`   | `instAt` / `liftLoose` / `abstractAt` of `a` is `b` (one row when `a`'s bounds show it unchanged) |
 | 5 `IW`   | a prefix of an iota redex, built one argument at a time |
 | 6 `IS`   | a public iota schema (recursor, constructor, rule right-hand side, arities) |
-| 7 `AXC`  | a public `δ` fact `∀ Γ, DefEq T Γ a b` |
+| 7 `AXC`  | a public `δ` fact: `a` is a constant whose definition unfolds to `b` (no type) |
 | 8 `AXT`  | a public constant-typing fact `∀ Γ, HasType T Γ a b` |
 | 9 `GOAL` | `HasType T [] a b` |
 
@@ -141,9 +141,15 @@ def CtxSem (r : Nat) : Prop :=
   tb.F r 15 ≤ 2 ∧ (∀ d ∈ tb.dC r, d.id < tb.F r 14) ∧
   (tb.F r 15 ≠ 0 → tb.F r 2 < r ∧ (tb.dC (tb.F r 2)).fresh (tb.F r 13) = true)
 
+/-- A public `δ` row: `a = const c us` and `b` is the value of the definition `c` at `us`. -/
+def DeltaSem (r : Nat) : Prop :=
+  ∃ (c : Nat) (us : List Level) (lps : List Nat) (v : Expr),
+    tb.dE (tb.F r 9) = .const c us ∧ T.env.defnVal? c = some (lps, v) ∧ us.length = lps.length ∧
+    tb.dE (tb.F r 10) = v.instLevels lps us
+
 /-- What fact row `r` asserts. -/
 def RowSem (r : Nat) : Prop :=
-  if tb.F r 0 = 0 then DefEq T (tb.dC (tb.F r 1)) (tb.dE (tb.F r 9)) (tb.dE (tb.F r 10))
+  if tb.F r 0 = 0 then DefEq T (tb.dC (tb.F r 1)) (tb.dE (tb.F r 9)) (tb.dE (tb.F r 10)) (tb.dE (tb.F r 11))
   else if tb.F r 0 = 1 then HasType T (tb.dC (tb.F r 1)) (tb.dE (tb.F r 9)) (tb.dE (tb.F r 10))
   else if tb.F r 0 = 2 then CtxSem tb r
   else if tb.F r 0 = 3 then (tb.dC (tb.F r 1)).find? (tb.F r 13) = (tb.dC (tb.F r 2)).head?
@@ -151,13 +157,14 @@ def RowSem (r : Nat) : Prop :=
     opApply (tb.F r 13) (tb.F r 14) (tb.dE (tb.F r 11)) (tb.F r 15) (tb.dE (tb.F r 9)) = tb.dE (tb.F r 10)
   else if tb.F r 0 = 5 then WalkSem tb r
   else if tb.F r 0 = 6 then SchemaSem T tb r
-  else if tb.F r 0 = 7 then ∀ Γ, DefEq T Γ (tb.dE (tb.F r 9)) (tb.dE (tb.F r 10))
+  else if tb.F r 0 = 7 then DeltaSem T tb r
   else if tb.F r 0 = 8 then ∀ Γ, HasType T Γ (tb.dE (tb.F r 9)) (tb.dE (tb.F r 10))
   else if tb.F r 0 = 9 then HasType T [] (tb.dE (tb.F r 9)) (tb.dE (tb.F r 10))
   else True
 
 theorem rowSem_conv {r : Nat} (h : tb.F r 0 = 0) :
-    RowSem T tb r ↔ DefEq T (tb.dC (tb.F r 1)) (tb.dE (tb.F r 9)) (tb.dE (tb.F r 10)) := by
+    RowSem T tb r ↔
+      DefEq T (tb.dC (tb.F r 1)) (tb.dE (tb.F r 9)) (tb.dE (tb.F r 10)) (tb.dE (tb.F r 11)) := by
   simp [RowSem, h]
 theorem rowSem_ty {r : Nat} (h : tb.F r 0 = 1) :
     RowSem T tb r ↔ HasType T (tb.dC (tb.F r 1)) (tb.dE (tb.F r 9)) (tb.dE (tb.F r 10)) := by
@@ -175,8 +182,7 @@ theorem rowSem_walk {r : Nat} (h : tb.F r 0 = 5) : RowSem T tb r ↔ WalkSem tb 
   simp [RowSem, h]
 theorem rowSem_schema {r : Nat} (h : tb.F r 0 = 6) : RowSem T tb r ↔ SchemaSem T tb r := by
   simp [RowSem, h]
-theorem rowSem_axc {r : Nat} (h : tb.F r 0 = 7) :
-    RowSem T tb r ↔ ∀ Γ, DefEq T Γ (tb.dE (tb.F r 9)) (tb.dE (tb.F r 10)) := by
+theorem rowSem_axc {r : Nat} (h : tb.F r 0 = 7) : RowSem T tb r ↔ DeltaSem T tb r := by
   simp [RowSem, h]
 theorem rowSem_axt {r : Nat} (h : tb.F r 0 = 8) :
     RowSem T tb r ↔ ∀ Γ, HasType T Γ (tb.dE (tb.F r 9)) (tb.dE (tb.F r 10)) := by
@@ -477,12 +483,15 @@ end TabsUnfold
 
 Read slots of a fact row: `0` the row `g`, `k = 1 … 7` the premise row `pₖ` (field `k + 1`),
 `8 … 11` expression entries at the free addresses `ra 0 … ra 3`, `12, 13` level entries at
-`ra 4, ra 5`. -/
+`ra 4, ra 5`, `14` a fifth expression entry at `ra 6` (used by `Π` congruence alone, which reads
+both sides, their type and the sorts of its two premises). -/
 
 /-- Field `j` of read slot `k` (`0`: row `g`; `1 … 7`: premise `pₖ`). -/
 abbrev rP (k j : Nat) : Sym := .rd k j
 /-- Field `j` of expression read `k`. -/
 abbrev rX (k j : Nat) : Sym := .rd (8 + k) j
+/-- Field `j` of the fifth expression read. -/
+abbrev rX4 (j : Nat) : Sym := .rd 14 j
 /-- Field `j` of level read `k`. -/
 abbrev rV (k j : Nat) : Sym := .rd (12 + k) j
 
@@ -509,10 +518,12 @@ structure KEnv (T : TCtx) (tb : Tabs) (capL capE r : Nat) (ρ : Sym → Nat) : P
   rE1 : ∀ j, j < 10 → ρ (.rd 9 j) = tb.E (ρ (.ra 1)) j
   rE2 : ∀ j, j < 10 → ρ (.rd 10 j) = tb.E (ρ (.ra 2)) j
   rE3 : ∀ j, j < 10 → ρ (.rd 11 j) = tb.E (ρ (.ra 3)) j
+  rE4 : ∀ j, j < 10 → ρ (.rd 14 j) = tb.E (ρ (.ra 6)) j
   aE0 : ρ (.ra 0) < capE
   aE1 : ρ (.ra 1) < capE
   aE2 : ρ (.ra 2) < capE
   aE3 : ρ (.ra 3) < capE
+  aE4 : ρ (.ra 6) < capE
   rL0 : ∀ j, j < 4 → ρ (.rd 12 j) = tb.L (ρ (.ra 4)) j
   rL1 : ∀ j, j < 4 → ρ (.rd 13 j) = tb.L (ρ (.ra 5)) j
   aL0 : ρ (.ra 4) < capL
@@ -526,8 +537,8 @@ structure KEnv (T : TCtx) (tb : Tabs) (capL capE r : Nat) (ρ : Sym → Nat) : P
 /-- Turn the atoms of a kind into equations over the tables. -/
 macro "unpack " hk:ident " using " hv:ident : tactic => `(tactic| (
   simp (disch := decide) only [List.mem_cons, List.mem_nil_iff, or_false, forall_eq_or_imp, forall_eq, Atom.holds,
-    isCls, pCls, pCtx, xAt, xTag, rP, rX, rV, Nat.reduceAdd,
-    KEnv.f $hv, KEnv.c $hv, KEnv.rF $hv, KEnv.rE0 $hv, KEnv.rE1 $hv, KEnv.rE2 $hv, KEnv.rE3 $hv,
+    isCls, pCls, pCtx, xAt, xTag, rP, rX, rX4, rV, Nat.reduceAdd,
+    KEnv.f $hv, KEnv.c $hv, KEnv.rF $hv, KEnv.rE0 $hv, KEnv.rE1 $hv, KEnv.rE2 $hv, KEnv.rE3 $hv, KEnv.rE4 $hv,
     KEnv.rL0 $hv, KEnv.rL1 $hv, Nat.reducePow, Nat.reduceMod] at $hk:ident))
 
 section Kinds
@@ -554,73 +565,118 @@ theorem KEnv.proj (hv : KEnv T tb capL capE r ρ) {h : Nat} (hh : h < capE) (ht 
     tb.dE h = .proj (tb.E h 1) (tb.E h 5) (tb.dE (tb.E h 2)) :=
   denE_proj _ _ ht ((hv.wE h hh).2.2 ht)
 
-/-! ### Conversion kinds -/
+/-! ### Conversion kinds
 
-def kRefl : List Atom := [isCls 0, .eq (.f 9) (.f 10)]
+A conversion row is `a ≡ b : c`. The rules that start a computation (`refl`, `δ`, `ζ` of a `let`,
+`ι`, the sort equation) take a typing row of their left side at `c`; the congruences and `β` read
+the `Π` their function is typed at and take an instantiation row for the codomain. -/
+
+/-- Premise `k` types `e` at `A` in this row's context. -/
+def tyPrem (k : Nat) (e A : Sym) : List Atom := [pCls k 1, pCtx k, .eq (rP k 9) e, .eq (rP k 10) A]
+
+/-- Premise `k` is the instantiation `e[v] = res` of the outermost bound variable. -/
+def instPrem (k : Nat) (v e res : Sym) : List Atom :=
+  [pCls k 4, .eq (rP k 13) (.c 0), .eq (rP k 11) v, .eq (rP k 15) (.c 0), .eq (rP k 9) e, .eq (rP k 10) res]
+
+/-- Premise `k` abstracts the variable of context row `p2` in `e`, giving `res`. -/
+def absPrem (k : Nat) (e res : Sym) : List Atom :=
+  [pCls k 4, .eq (rP k 13) (.c 2), .eq (rP k 14) (rP 2 13), .eq (rP k 15) (.c 0), .eq (rP k 9) e,
+   .eq (rP k 10) res]
+
+/-- `a ≡ a : c` from `p1 : a : c`. -/
+def kRefl : List Atom := [isCls 0, .eq (.f 9) (.f 10)] ++ tyPrem 1 (.f 9) (.f 11)
 
 theorem kRefl_sound (hv : KEnv T tb capL capE r ρ) (hk : ∀ a ∈ kRefl, a.holds ρ) : RowSem T tb r := by
-  simp only [kRefl] at hk; unpack hk using hv
-  obtain ⟨h0, h1⟩ := hk
-  rw [rowSem_conv T tb h0, h1]; exact .refl
+  simp only [kRefl, tyPrem, List.cons_append, List.nil_append] at hk; unpack hk using hv
+  obtain ⟨h0, h1, hp0, hp1, hp2, hp3⟩ := hk
+  have hp := (rowSem_ty T tb hp0).1 (hv.prem 2 (by decide) (by decide))
+  rw [hp1, hp2, hp3] at hp
+  rw [rowSem_conv T tb h0, ← h1]; exact .refl hp
 
-def kSymm : List Atom := [isCls 0, pCls 1 0, pCtx 1, .eq (rP 1 9) (.f 10), .eq (rP 1 10) (.f 9)]
+def kSymm : List Atom :=
+  [isCls 0, pCls 1 0, pCtx 1, .eq (rP 1 9) (.f 10), .eq (rP 1 10) (.f 9), .eq (rP 1 11) (.f 11)]
 
 theorem kSymm_sound (hv : KEnv T tb capL capE r ρ) (hk : ∀ a ∈ kSymm, a.holds ρ) : RowSem T tb r := by
   simp only [kSymm] at hk; unpack hk using hv
-  obtain ⟨h0, h1, h2, h3, h4⟩ := hk
+  obtain ⟨h0, h1, h2, h3, h4, h5⟩ := hk
   have hp := (rowSem_conv T tb h1).1 (hv.prem 2 (by decide) (by decide))
-  rw [h2, h3, h4] at hp
+  rw [h2, h3, h4, h5] at hp
   rw [rowSem_conv T tb h0]; exact .symm hp
 
 def kTrans : List Atom :=
-  [isCls 0, pCls 1 0, pCtx 1, .eq (rP 1 9) (.f 9), pCls 2 0, pCtx 2, .eq (rP 2 9) (rP 1 10),
-   .eq (rP 2 10) (.f 10)]
+  [isCls 0, pCls 1 0, pCtx 1, .eq (rP 1 9) (.f 9), .eq (rP 1 11) (.f 11), pCls 2 0, pCtx 2,
+   .eq (rP 2 9) (rP 1 10), .eq (rP 2 10) (.f 10), .eq (rP 2 11) (.f 11)]
 
 theorem kTrans_sound (hv : KEnv T tb capL capE r ρ) (hk : ∀ a ∈ kTrans, a.holds ρ) : RowSem T tb r := by
   simp only [kTrans] at hk; unpack hk using hv
-  obtain ⟨h0, h1, h2, h3, h4, h5, h6, h7⟩ := hk
+  obtain ⟨h0, h1, h2, h3, h3', h4, h5, h6, h7, h7'⟩ := hk
   have hp := (rowSem_conv T tb h1).1 (hv.prem 2 (by decide) (by decide))
   have hq := (rowSem_conv T tb h4).1 (hv.prem 3 (by decide) (by decide))
-  rw [h2, h3] at hp; rw [h5, h6, h7] at hq
+  rw [h2, h3, h3'] at hp; rw [h5, h6, h7, h7'] at hq
   rw [rowSem_conv T tb h0]; exact .trans hp hq
 
+/-- `a ≡ b : c` from `p1 : a ≡ b : A` and `p2 : A ≡ c` at a sort. -/
+def kConvType : List Atom :=
+  [isCls 0, pCls 1 0, pCtx 1, .eq (rP 1 9) (.f 9), .eq (rP 1 10) (.f 10), pCls 2 0, pCtx 2,
+   .eq (rP 2 9) (rP 1 11), .eq (rP 2 10) (.f 11), xAt 0 (rP 2 11), xTag 0 2]
+
+theorem kConvType_sound (hv : KEnv T tb capL capE r ρ) (hk : ∀ a ∈ kConvType, a.holds ρ) :
+    RowSem T tb r := by
+  simp only [kConvType] at hk; unpack hk using hv
+  obtain ⟨h0, hp0, hp1, hp2, hp3, hq0, hq1, hq2, hq3, ha0, ht0⟩ := hk
+  have hp := (rowSem_conv T tb hp0).1 (hv.prem 2 (by decide) (by decide))
+  have hq := (rowSem_conv T tb hq0).1 (hv.prem 3 (by decide) (by decide))
+  rw [hp1, hp2, hp3] at hp; rw [hq1, hq2, hq3, ← ha0, tb.dE_sort ht0] at hq
+  rw [rowSem_conv T tb h0]; exact .convType hp hq
+
+/-- `(λ (x : A), t) v ≡ b : c`: `p1` is `t[v] = b`, `p2` types the `λ` at a `Π (x : A), B` over its own
+domain, `p3 : v : A`, and `p4` is `B[v] = c`. -/
 def kBeta : List Atom :=
-  [isCls 0, xAt 0 (.f 9), xTag 0 4, xAt 1 (rX 0 2), xTag 1 5,
-   pCls 1 4, .eq (rP 1 13) (.c 0), .eq (rP 1 11) (rX 0 3), .eq (rP 1 15) (.c 0),
-   .eq (rP 1 9) (rX 1 3), .eq (rP 1 10) (.f 10)]
+  [isCls 0, xAt 0 (.f 9), xTag 0 4, xAt 1 (rX 0 2), xTag 1 5] ++ instPrem 1 (rX 0 3) (rX 1 3) (.f 10) ++
+  [pCls 2 1, pCtx 2, .eq (rP 2 9) (rX 0 2), xAt 2 (rP 2 10), xTag 2 6, .eq (rX 2 2) (rX 1 2)] ++
+  tyPrem 3 (rX 0 3) (rX 1 2) ++ instPrem 4 (rX 0 3) (rX 2 3) (.f 11)
 
 theorem kBeta_sound (hv : KEnv T tb capL capE r ρ) (hk : ∀ a ∈ kBeta, a.holds ρ) : RowSem T tb r := by
-  simp only [kBeta] at hk; unpack hk using hv
-  obtain ⟨h0, ha0, ht0, ha1, ht1, hp0, hp1, hp2, hp3, hp4, hp5⟩ := hk
+  simp only [kBeta, tyPrem, instPrem, List.cons_append, List.nil_append] at hk; unpack hk using hv
+  obtain ⟨h0, ha0, ht0, ha1, ht1, hp0, hp1, hp2, hp3, hp4, hp5, hf0, hf1, hf2, ha2, ht2, hd,
+    hx0, hx1, hx2, hx3, hc0, hc1, hc2, hc3, hc4, hc5⟩ := hk
   have hp := (rowSem_op T tb hp0).1 (hv.prem 2 (by decide) (by decide))
+  have hf := (rowSem_ty T tb hf0).1 (hv.prem 3 (by decide) (by decide))
+  have hx := (rowSem_ty T tb hx0).1 (hv.prem 4 (by decide) (by decide))
+  have hc := (rowSem_op T tb hc0).1 (hv.prem 5 (by decide) (by decide))
   have e0 := hv.app hv.aE0 ht0
   have e1 := hv.lam hv.aE1 ht1
   rw [ha1] at e1
-  rw [hp1, hp2, hp3, hp4, hp5, ha1] at hp
-  rw [opApply_inst] at hp
-  rw [rowSem_conv T tb h0, ← ha0, e0, e1, ← hp]
-  exact .beta
+  rw [ha1] at hd hx3 hp4
+  rw [hp1, hp2, hp3, hp4, hp5, opApply_inst] at hp
+  rw [hc1, hc2, hc3, hc4, hc5, opApply_inst] at hc
+  rw [hf1, hf2, ← ha2, hv.pi hv.aE2 ht2, hd, e1] at hf
+  rw [hx1, hx2, hx3] at hx
+  rw [rowSem_conv T tb h0, ← ha0, e0, e1, ← hp, ← hc]
+  exact .beta hf hx
 
 def kZetaLet : List Atom :=
-  [isCls 0, xAt 0 (.f 9), xTag 0 7, pCls 1 4, .eq (rP 1 13) (.c 0), .eq (rP 1 11) (rX 0 3),
-   .eq (rP 1 15) (.c 0), .eq (rP 1 9) (rX 0 4), .eq (rP 1 10) (.f 10)]
+  [isCls 0, xAt 0 (.f 9), xTag 0 7] ++ instPrem 1 (rX 0 3) (rX 0 4) (.f 10) ++ tyPrem 2 (.f 9) (.f 11)
 
 theorem kZetaLet_sound (hv : KEnv T tb capL capE r ρ) (hk : ∀ a ∈ kZetaLet, a.holds ρ) : RowSem T tb r := by
-  simp only [kZetaLet] at hk; unpack hk using hv
-  obtain ⟨h0, ha0, ht0, hp0, hp1, hp2, hp3, hp4, hp5⟩ := hk
+  simp only [kZetaLet, tyPrem, instPrem, List.cons_append, List.nil_append] at hk; unpack hk using hv
+  obtain ⟨h0, ha0, ht0, hp0, hp1, hp2, hp3, hp4, hp5, hq0, hq1, hq2, hq3⟩ := hk
   have hp := (rowSem_op T tb hp0).1 (hv.prem 2 (by decide) (by decide))
   rw [hp1, hp2, hp3, hp4, hp5, opApply_inst] at hp
+  have hq := (rowSem_ty T tb hq0).1 (hv.prem 3 (by decide) (by decide))
+  rw [hq1, hq2, hq3, ← ha0, hv.letE hv.aE0 ht0] at hq
   rw [rowSem_conv T tb h0, ← ha0, hv.letE hv.aE0 ht0, ← hp]
-  exact .zetaLet
+  exact .zetaLet hq
 
+/-- A `let`-bound variable unfolds to its value, at its declared type. -/
 def kZetaFVar : List Atom :=
   [isCls 0, xAt 0 (.f 9), xTag 0 1, pCls 1 3, pCtx 1, .eq (rP 1 13) (rX 0 1), .eq (.f 3) (rP 1 2),
-   pCls 2 2, .eq (rP 2 15) (.c 2), .eq (rP 2 10) (.f 10)]
+   pCls 2 2, .eq (rP 2 15) (.c 2), .eq (rP 2 10) (.f 10), .eq (rP 2 9) (.f 11)]
 
 theorem kZetaFVar_sound (hv : KEnv T tb capL capE r ρ) (hk : ∀ a ∈ kZetaFVar, a.holds ρ) :
     RowSem T tb r := by
   simp only [kZetaFVar] at hk; unpack hk using hv
-  obtain ⟨h0, ha0, ht0, hm0, hm1, hm2, hd, hc0, hc1, hc2⟩ := hk
+  obtain ⟨h0, ha0, ht0, hm0, hm1, hm2, hd, hc0, hc1, hc2, hc3⟩ := hk
   have hm := (rowSem_mem T tb hm0).1 (hv.prem 2 (by decide) (by decide))
   rw [hm1, hm2, ← hd] at hm
   have hcs := (rowSem_ctx T tb hc0).1 (hv.prem 3 (by decide) (by decide))
@@ -629,42 +685,55 @@ theorem kZetaFVar_sound (hv : KEnv T tb capL capE r ρ) (hk : ∀ a ∈ kZetaFVa
   have hid := LCtx.find?_id hm
   simp only [LDecl.id] at hid
   rw [hid] at hm
-  rw [rowSem_conv T tb h0, ← ha0, tb.dE_fvar ht0, ← hc2]
+  rw [rowSem_conv T tb h0, ← ha0, tb.dE_fvar ht0, ← hc2, ← hc3]
   exact .zetaFVar hm
 
+/-- `f v ≡ f' v' : c`: `p1 : f ≡ f' : Π (x : A), B`, `p2 : v ≡ v' : A`, and `p3` is `B[v] = c`. -/
 def kCongApp : List Atom :=
   [isCls 0, xAt 0 (.f 9), xTag 0 4, xAt 1 (.f 10), xTag 1 4,
-   pCls 1 0, pCtx 1, .eq (rP 1 9) (rX 0 2), .eq (rP 1 10) (rX 1 2),
-   pCls 2 0, pCtx 2, .eq (rP 2 9) (rX 0 3), .eq (rP 2 10) (rX 1 3)]
+   pCls 1 0, pCtx 1, .eq (rP 1 9) (rX 0 2), .eq (rP 1 10) (rX 1 2), xAt 2 (rP 1 11), xTag 2 6,
+   pCls 2 0, pCtx 2, .eq (rP 2 9) (rX 0 3), .eq (rP 2 10) (rX 1 3), .eq (rP 2 11) (rX 2 2)] ++
+  instPrem 3 (rX 0 3) (rX 2 3) (.f 11)
 
 theorem kCongApp_sound (hv : KEnv T tb capL capE r ρ) (hk : ∀ a ∈ kCongApp, a.holds ρ) :
     RowSem T tb r := by
-  simp only [kCongApp] at hk; unpack hk using hv
-  obtain ⟨h0, ha0, ht0, ha1, ht1, hp0, hp1, hp2, hp3, hq0, hq1, hq2, hq3⟩ := hk
+  simp only [kCongApp, instPrem, List.cons_append, List.nil_append] at hk; unpack hk using hv
+  obtain ⟨h0, ha0, ht0, ha1, ht1, hp0, hp1, hp2, hp3, ha2, ht2, hq0, hq1, hq2, hq3, hq4,
+    hc0, hc1, hc2, hc3, hc4, hc5⟩ := hk
   have hp := (rowSem_conv T tb hp0).1 (hv.prem 2 (by decide) (by decide))
   have hq := (rowSem_conv T tb hq0).1 (hv.prem 3 (by decide) (by decide))
-  rw [hp1, hp2, hp3] at hp; rw [hq1, hq2, hq3] at hq
-  rw [rowSem_conv T tb h0, ← ha0, ← ha1, hv.app hv.aE0 ht0, hv.app hv.aE1 ht1]
+  have hc := (rowSem_op T tb hc0).1 (hv.prem 4 (by decide) (by decide))
+  rw [hp1, hp2, hp3, ← ha2, hv.pi hv.aE2 ht2] at hp; rw [hq1, hq2, hq3, hq4] at hq
+  rw [hc1, hc2, hc3, hc4, hc5, opApply_inst] at hc
+  rw [rowSem_conv T tb h0, ← ha0, ← ha1, hv.app hv.aE0 ht0, hv.app hv.aE1 ht1, ← hc]
   exact .congApp hp hq
 
-/-- `λ`/`Π` congruence (`t = 5` / `6`): domains convert in `Γ`, bodies in `Γ, x : A`. -/
+/-- The part `λ` and `Π` congruence (`t = 5` / `6`) share: domains convert (`p1`, at a sort) in `Γ`,
+bodies (`p3`) in `Γ, x : A` (`p2`), and `p4`, `p5` abstract `x` in the two bodies. -/
 def kCongBinder (t : Nat) : List Atom :=
   [isCls 0, xAt 0 (.f 9), xTag 0 t, xAt 1 (.f 10), xTag 1 t,
-   pCls 1 0, pCtx 1, .eq (rP 1 9) (rX 0 2), .eq (rP 1 10) (rX 1 2),
+   pCls 1 0, pCtx 1, .eq (rP 1 9) (rX 0 2), .eq (rP 1 10) (rX 1 2), xAt 2 (rP 1 11), xTag 2 2,
    pCls 2 2, .eq (rP 2 15) (.c 1), .eq (rP 2 2) (.f 1), .eq (rP 2 9) (rX 0 2),
-   pCls 3 0, .eq (rP 3 1) (.f 3),
-   pCls 4 4, .eq (rP 4 13) (.c 2), .eq (rP 4 14) (rP 2 13), .eq (rP 4 15) (.c 0),
-   .eq (rP 4 9) (rP 3 9), .eq (rP 4 10) (rX 0 3),
-   pCls 5 4, .eq (rP 5 13) (.c 2), .eq (rP 5 14) (rP 2 13), .eq (rP 5 15) (.c 0),
-   .eq (rP 5 9) (rP 3 10), .eq (rP 5 10) (rX 1 3)]
+   pCls 3 0, .eq (rP 3 1) (.f 3)] ++
+  absPrem 4 (rP 3 9) (rX 0 3) ++ absPrem 5 (rP 3 10) (rX 1 3)
 
-theorem kCongLam_sound (hv : KEnv T tb capL capE r ρ) (hk : ∀ a ∈ kCongBinder 5, a.holds ρ) :
+/-- `λ` congruence, at `c = Π (x : A), X`: `p6` abstracts `x` in the bodies' type. -/
+def kCongLam : List Atom :=
+  kCongBinder 5 ++ [xAt 3 (.f 11), xTag 3 6, .eq (rX 3 2) (rX 0 2)] ++ absPrem 6 (rP 3 11) (rX 3 3)
+
+/-- `Π` congruence, at `c = Sort (imax u v)` for the sorts `u` of the domains and `v` of the bodies. -/
+def kCongPi : List Atom :=
+  kCongBinder 6 ++ [xAt 3 (rP 3 11), xTag 3 2, .eq (.ra 6) (.f 11), .eq (rX4 0) (.c 2),
+    .eq (.ra 4) (rX4 6), .eq (rV 0 0) (.c 3), .eq (rX 2 6) (rV 0 1), .eq (rX 3 6) (rV 0 2)]
+
+theorem kCongLam_sound (hv : KEnv T tb capL capE r ρ) (hk : ∀ a ∈ kCongLam, a.holds ρ) :
     RowSem T tb r := by
-  simp only [kCongBinder] at hk; unpack hk using hv
-  obtain ⟨h0, ha0, ht0, ha1, ht1, hp0, hp1, hp2, hp3, hc0, hc1, hc2, hc3, hq0, hq1,
-    ho0, ho1, ho2, ho3, ho4, ho5, hn0, hn1, hn2, hn3, hn4, hn5⟩ := hk
+  simp only [kCongLam, kCongBinder, absPrem, List.cons_append, List.nil_append] at hk; unpack hk using hv
+  obtain ⟨h0, ha0, ht0, ha1, ht1, hp0, hp1, hp2, hp3, ha2, ht2, hc0, hc1, hc2, hc3, hq0, hq1,
+    ho0, ho1, ho2, ho3, ho4, ho5, hn0, hn1, hn2, hn3, hn4, hn5, ha3, ht3, hd,
+    hm0, hm1, hm2, hm3, hm4, hm5⟩ := hk
   have hp := (rowSem_conv T tb hp0).1 (hv.prem 2 (by decide) (by decide))
-  rw [hp1, hp2, hp3] at hp
+  rw [hp1, hp2, hp3, ← ha2, tb.dE_sort ht2] at hp
   have hcs := (rowSem_ctx T tb hc0).1 (hv.prem 3 (by decide) (by decide))
   have hfr := (tb.ctx_cons hcs (by omega)).2.2
   rw [hc2] at hfr
@@ -674,106 +743,127 @@ theorem kCongLam_sound (hv : KEnv T tb capL capE r ρ) (hk : ∀ a ∈ kCongBind
   rw [ho1, ho2, ho3, ho4, ho5, opApply_abs] at ho
   have hn := (rowSem_op T tb hn0).1 (hv.prem 6 (by decide) (by decide))
   rw [hn1, hn2, hn3, hn4, hn5, opApply_abs] at hn
-  rw [rowSem_conv T tb h0, ← ha0, ← ha1, hv.lam hv.aE0 ht0, hv.lam hv.aE1 ht1, ← ho, ← hn]
+  have hm := (rowSem_op T tb hm0).1 (hv.prem 7 (by decide) (by decide))
+  rw [hm1, hm2, hm3, hm4, hm5, opApply_abs] at hm
+  rw [rowSem_conv T tb h0, ← ha0, ← ha1, ← ha3, hv.lam hv.aE0 ht0, hv.lam hv.aE1 ht1, hv.pi hv.aE3 ht3,
+    hd, ← ho, ← hn, ← hm]
   exact .congLam hfr hp hq
 
-theorem kCongPi_sound (hv : KEnv T tb capL capE r ρ) (hk : ∀ a ∈ kCongBinder 6, a.holds ρ) :
+theorem kCongPi_sound (hv : KEnv T tb capL capE r ρ) (hk : ∀ a ∈ kCongPi, a.holds ρ) :
     RowSem T tb r := by
-  simp only [kCongBinder] at hk; unpack hk using hv
-  obtain ⟨h0, ha0, ht0, ha1, ht1, hp0, hp1, hp2, hp3, hc0, hc1, hc2, hc3, hq0, hq1,
-    ho0, ho1, ho2, ho3, ho4, ho5, hn0, hn1, hn2, hn3, hn4, hn5⟩ := hk
+  simp only [kCongPi, kCongBinder, absPrem, List.cons_append, List.nil_append] at hk; unpack hk using hv
+  obtain ⟨h0, ha0, ht0, ha1, ht1, hp0, hp1, hp2, hp3, ha2, ht2, hc0, hc1, hc2, hc3, hq0, hq1,
+    ho0, ho1, ho2, ho3, ho4, ho5, hn0, hn1, hn2, hn3, hn4, hn5, ha3, ht3, ha4, ht4, hl0, hl1, hu, hw⟩ := hk
+  have hwc := hv.aL0
+  rw [hl0] at hwc hl1 hu hw
+  have himax : denL tb.L (tb.E (ρ (.ra 6)) 6) =
+      .imax (denL tb.L (tb.L (tb.E (ρ (.ra 6)) 6) 1)) (denL tb.L (tb.L (tb.E (ρ (.ra 6)) 6) 2)) := by
+    rcases hv.wL _ hwc with ⟨h, _⟩ | ⟨h, _⟩ | ⟨h, _⟩ | ⟨_, h1, h2, _⟩
+    · omega
+    · omega
+    · omega
+    · exact denL_imax tb.L hl1 h1 h2
   have hp := (rowSem_conv T tb hp0).1 (hv.prem 2 (by decide) (by decide))
-  rw [hp1, hp2, hp3] at hp
+  rw [hp1, hp2, hp3, ← ha2, tb.dE_sort ht2, hu] at hp
   have hcs := (rowSem_ctx T tb hc0).1 (hv.prem 3 (by decide) (by decide))
   have hfr := (tb.ctx_cons hcs (by omega)).2.2
   rw [hc2] at hfr
   have hq := (rowSem_conv T tb hq0).1 (hv.prem 4 (by decide) (by decide))
-  rw [hq1, tb.cdecl_of hcs hc1, hc2, hc3] at hq
+  rw [hq1, tb.cdecl_of hcs hc1, hc2, hc3, ← ha3, tb.dE_sort ht3, hw] at hq
   have ho := (rowSem_op T tb ho0).1 (hv.prem 5 (by decide) (by decide))
   rw [ho1, ho2, ho3, ho4, ho5, opApply_abs] at ho
   have hn := (rowSem_op T tb hn0).1 (hv.prem 6 (by decide) (by decide))
   rw [hn1, hn2, hn3, hn4, hn5, opApply_abs] at hn
-  rw [rowSem_conv T tb h0, ← ha0, ← ha1, hv.pi hv.aE0 ht0, hv.pi hv.aE1 ht1, ← ho, ← hn]
+  rw [rowSem_conv T tb h0, ← ha0, ← ha1, ← ha4, hv.pi hv.aE0 ht0, hv.pi hv.aE1 ht1, tb.dE_sort ht4, himax,
+    ← ho, ← hn]
   exact .congForall hfr hp hq
 
-def kCongProj : List Atom :=
-  [isCls 0, xAt 0 (.f 9), xTag 0 9, xAt 1 (.f 10), xTag 1 9, .eq (rX 0 1) (rX 1 1), .eq (rX 0 5) (rX 1 5),
-   pCls 1 0, pCtx 1, .eq (rP 1 9) (rX 0 2), .eq (rP 1 10) (rX 1 2)]
+/-- No row satisfies this kind. It holds the selector index of projection congruence, which would
+need `projType` in the row semantics; no kind types a projection. -/
+def kNone : List Atom := [.eq (.c 0) (.c 1)]
 
-theorem kCongProj_sound (hv : KEnv T tb capL capE r ρ) (hk : ∀ a ∈ kCongProj, a.holds ρ) :
+theorem kNone_sound (hv : KEnv T tb capL capE r ρ) (hk : ∀ a ∈ kNone, a.holds ρ) :
     RowSem T tb r := by
-  simp only [kCongProj] at hk; unpack hk using hv
-  obtain ⟨h0, ha0, ht0, ha1, ht1, hs, hi, hp0, hp1, hp2, hp3⟩ := hk
-  have hp := (rowSem_conv T tb hp0).1 (hv.prem 2 (by decide) (by decide))
-  rw [hp1, hp2, hp3] at hp
-  rw [rowSem_conv T tb h0, ← ha0, ← ha1, hv.proj hv.aE0 ht0, hv.proj hv.aE1 ht1, hs, hi]
-  exact .congProj hp
+  simp only [kNone] at hk; unpack hk using hv
+  exact absurd hk (by decide)
+
+theorem KEnv.closed (hv : KEnv T tb capL capE r ρ) {h : Nat} (hh : h < capL) :
+    (denL tb.L h).paramsIn T.lps = true := by
+  simp [Level.paramsIn, (denL_closed tb.L capL hv.wL h hh).2]
 
 def kSortEq : List Atom :=
   [isCls 0, xAt 0 (.f 9), xTag 0 2, xAt 1 (.f 10), xTag 1 2, .eq (.ra 4) (rX 0 6), .eq (.ra 5) (rX 1 6),
-   .eq (rV 0 3) (rV 1 3)]
+   .eq (rV 0 3) (rV 1 3)] ++ tyPrem 1 (.f 9) (.f 11)
 
 theorem kSortEq_sound (hv : KEnv T tb capL capE r ρ) (hk : ∀ a ∈ kSortEq, a.holds ρ) :
     RowSem T tb r := by
-  simp only [kSortEq] at hk; unpack hk using hv
-  obtain ⟨h0, ha0, ht0, ha1, ht1, hl0, hl1, hv3⟩ := hk
+  simp only [kSortEq, tyPrem, List.cons_append, List.nil_append] at hk; unpack hk using hv
+  obtain ⟨h0, ha0, ht0, ha1, ht1, hl0, hl1, hv3, hp0, hp1, hp2, hp3⟩ := hk
   have hu := hv.aL0; have hw := hv.aL1
   rw [hl0] at hu hv3; rw [hl1] at hw hv3
+  have hp := (rowSem_ty T tb hp0).1 (hv.prem 2 (by decide) (by decide))
+  rw [hp1, hp2, hp3, ← ha0, tb.dE_sort ht0] at hp
   rw [rowSem_conv T tb h0, ← ha0, ← ha1, tb.dE_sort ht0, tb.dE_sort ht1]
-  exact .sortEq (equiv_of_val tb.L capL hv.wL hu hw hv3)
+  exact .sortEq (equiv_of_val tb.L capL hv.wL hu hw hv3) (hv.closed hw) hp
 
+/-- `λ (x : A), f x ≡ f : c` for `p2 : f : c` and `c = Π (x : A), B`. -/
 def kEtaLam : List Atom :=
   [isCls 0, xAt 0 (.f 9), xTag 0 5, xAt 1 (rX 0 3), xTag 1 4, xAt 2 (rX 1 3), xTag 2 0,
    .eq (rX 2 1) (.c 0),
    pCls 1 4, .eq (rP 1 13) (.c 1), .eq (rP 1 14) (.c 1), .eq (rP 1 15) (.c 0), .eq (rP 1 9) (.f 10),
-   .eq (rP 1 10) (rX 1 2),
-   pCls 2 1, pCtx 2, .eq (rP 2 9) (.f 10), xAt 3 (rP 2 10), xTag 3 6, .eq (rX 3 2) (rX 0 2)]
+   .eq (rP 1 10) (rX 1 2)] ++ tyPrem 2 (.f 10) (.f 11) ++ [xAt 3 (.f 11), xTag 3 6, .eq (rX 3 2) (rX 0 2)]
 
 theorem kEtaLam_sound (hv : KEnv T tb capL capE r ρ) (hk : ∀ a ∈ kEtaLam, a.holds ρ) :
     RowSem T tb r := by
-  simp only [kEtaLam] at hk; unpack hk using hv
+  simp only [kEtaLam, tyPrem, List.cons_append, List.nil_append] at hk; unpack hk using hv
   obtain ⟨h0, ha0, ht0, ha1, ht1, ha2, ht2, hb0, hp0, hp1, hp2, hp3, hp4, hp5,
-    hq0, hq1, hq2, ha3, ht3, hd⟩ := hk
+    hq0, hq1, hq2, hq3, ha3, ht3, hd⟩ := hk
   have hp := (rowSem_op T tb hp0).1 (hv.prem 2 (by decide) (by decide))
   rw [hp1, hp2, hp3, hp4, hp5, opApply_lift] at hp
   have hq := (rowSem_ty T tb hq0).1 (hv.prem 3 (by decide) (by decide))
-  rw [hq1, hq2, ← ha3, hv.pi hv.aE3 ht3, hd] at hq
+  rw [hq1, hq2, hq3, ← ha3, hv.pi hv.aE3 ht3, hd] at hq
   have e2 := tb.dE_bvar ht2
   rw [hb0] at e2
   have e1 := hv.app hv.aE1 ht1
   rw [← ha2, e2, ← hp] at e1
-  rw [rowSem_conv T tb h0, ← ha0, hv.lam hv.aE0 ht0, ← ha1, e1]
+  rw [rowSem_conv T tb h0, ← ha0, hv.lam hv.aE0 ht0, ← ha1, e1, ← ha3, hv.pi hv.aE3 ht3, hd]
   exact .etaLam hq
 
+/-- `a ≡ b : c` for `p1 : c : Sort 0`, `p2 : a : c` and `p3 : b : c`. -/
 def kProofIrrel : List Atom :=
-  [isCls 0, pCls 1 1, pCtx 1, xAt 0 (rP 1 10), xTag 0 2, .eq (.ra 4) (rX 0 6), .eq (rV 0 3) (.c 0),
-   pCls 2 1, pCtx 2, .eq (rP 2 9) (.f 9), .eq (rP 2 10) (rP 1 9),
-   pCls 3 1, pCtx 3, .eq (rP 3 9) (.f 10), .eq (rP 3 10) (rP 1 9)]
+  [isCls 0, pCls 1 1, pCtx 1, .eq (rP 1 9) (.f 11), xAt 0 (rP 1 10), xTag 0 2, .eq (.ra 4) (rX 0 6),
+   .eq (rV 0 3) (.c 0)] ++ tyPrem 2 (.f 9) (.f 11) ++ tyPrem 3 (.f 10) (.f 11)
 
 theorem kProofIrrel_sound (hv : KEnv T tb capL capE r ρ) (hk : ∀ a ∈ kProofIrrel, a.holds ρ) :
     RowSem T tb r := by
-  simp only [kProofIrrel] at hk; unpack hk using hv
-  obtain ⟨h0, hP0, hP1, ha0, ht0, hl0, hz, hp0, hp1, hp2, hp3, hq0, hq1, hq2, hq3⟩ := hk
+  simp only [kProofIrrel, tyPrem, List.cons_append, List.nil_append] at hk; unpack hk using hv
+  obtain ⟨h0, hP0, hP1, hP2, ha0, ht0, hl0, hz, hp0, hp1, hp2, hp3, hq0, hq1, hq2, hq3⟩ := hk
   have hP := (rowSem_ty T tb hP0).1 (hv.prem 2 (by decide) (by decide))
   have hu := hv.aL0
   rw [hl0] at hu hz
-  rw [hP1, ← ha0, tb.dE_sort ht0] at hP
+  rw [hP1, hP2, ← ha0, tb.dE_sort ht0] at hP
   have hp := (rowSem_ty T tb hp0).1 (hv.prem 3 (by decide) (by decide))
   rw [hp1, hp2, hp3] at hp
   have hq := (rowSem_ty T tb hq0).1 (hv.prem 4 (by decide) (by decide))
   rw [hq1, hq2, hq3] at hq
   rw [rowSem_conv T tb h0]
-  exact .proofIrrel (.conv hP (.sortEq (equiv_zero_of_val tb.L capL hv.wL hu hz))) hp hq
+  exact .proofIrrel
+    (.conv hP (.sortEq (equiv_zero_of_val tb.L capL hv.wL hu hz) rfl (.sort (hv.closed hu)))) hp hq
 
-def kAxConv : List Atom := [isCls 0, pCls 1 7, .eq (rP 1 9) (.f 9), .eq (rP 1 10) (.f 10)]
+/-- `δ`: the public fact `p1` unfolds the constant, `p2` types it at `c`. -/
+def kAxConv : List Atom :=
+  [isCls 0, pCls 1 7, .eq (rP 1 9) (.f 9), .eq (rP 1 10) (.f 10)] ++ tyPrem 2 (.f 9) (.f 11)
 
 theorem kAxConv_sound (hv : KEnv T tb capL capE r ρ) (hk : ∀ a ∈ kAxConv, a.holds ρ) :
     RowSem T tb r := by
-  simp only [kAxConv] at hk; unpack hk using hv
-  obtain ⟨h0, hp0, hp1, hp2⟩ := hk
-  have hp := (rowSem_axc T tb hp0).1 (hv.prem 2 (by decide) (by decide))
-  rw [hp1, hp2] at hp
-  rw [rowSem_conv T tb h0]; exact hp _
+  simp only [kAxConv, tyPrem, List.cons_append, List.nil_append] at hk; unpack hk using hv
+  obtain ⟨h0, hp0, hp1, hp2, hq0, hq1, hq2, hq3⟩ := hk
+  obtain ⟨c, us, lps, v, ha, hd, hl, hb⟩ :=
+    (rowSem_axc T tb hp0).1 (hv.prem 2 (by decide) (by decide))
+  rw [hp1] at ha; rw [hp2] at hb
+  have hq := (rowSem_ty T tb hq0).1 (hv.prem 3 (by decide) (by decide))
+  rw [hq1, hq2, hq3, ha] at hq
+  rw [rowSem_conv T tb h0, ha, hb]; exact .delta hd hl hq
 
 /-! ### Context and membership kinds -/
 
@@ -1246,18 +1336,31 @@ theorem kTyLet_sound (hv : KEnv T tb capL capE r ρ) (hk : ∀ a ∈ kTyLet, a.h
   rw [rowSem_ty T tb h0, ← ha0, hv.letE hv.aE0 ht0, ← ho, ← hs]
   exact .letE hfr hp hq hb
 
+/-- Conversion of the type along an equation at a sort. -/
 def kTyConv : List Atom :=
   [isCls 1, pCls 1 1, pCtx 1, .eq (rP 1 9) (.f 9), pCls 2 0, pCtx 2, .eq (rP 2 9) (rP 1 10),
-   .eq (rP 2 10) (.f 10)]
+   .eq (rP 2 10) (.f 10), xAt 0 (rP 2 11), xTag 0 2]
 
 theorem kTyConv_sound (hv : KEnv T tb capL capE r ρ) (hk : ∀ a ∈ kTyConv, a.holds ρ) : RowSem T tb r := by
   simp only [kTyConv] at hk; unpack hk using hv
-  obtain ⟨h0, hp0, hp1, hp2, hq0, hq1, hq2, hq3⟩ := hk
+  obtain ⟨h0, hp0, hp1, hp2, hq0, hq1, hq2, hq3, ha0, ht0⟩ := hk
   have hp := (rowSem_ty T tb hp0).1 (hv.prem 2 (by decide) (by decide))
   rw [hp1, hp2] at hp
   have hq := (rowSem_conv T tb hq0).1 (hv.prem 3 (by decide) (by decide))
-  rw [hq1, hq2, hq3] at hq
+  rw [hq1, hq2, hq3, ← ha0, tb.dE_sort ht0] at hq
   rw [rowSem_ty T tb h0]; exact .conv hp hq
+
+/-- The right side `a` of an equation `x ≡ a : b` has its type. -/
+def kTyOfConv : List Atom :=
+  [isCls 1, pCls 1 0, pCtx 1, .eq (rP 1 10) (.f 9), .eq (rP 1 11) (.f 10)]
+
+theorem kTyOfConv_sound (hv : KEnv T tb capL capE r ρ) (hk : ∀ a ∈ kTyOfConv, a.holds ρ) :
+    RowSem T tb r := by
+  simp only [kTyOfConv] at hk; unpack hk using hv
+  obtain ⟨h0, hp0, hp1, hp2, hp3⟩ := hk
+  have hp := (rowSem_conv T tb hp0).1 (hv.prem 2 (by decide) (by decide))
+  rw [hp1, hp2, hp3] at hp
+  rw [rowSem_ty T tb h0]; exact .ofDefEq hp
 
 /-- The goal: `p1 : HasType Γ a b` with `Γ = ctx g` empty. -/
 def kGoal : List Atom :=
@@ -1386,21 +1489,27 @@ theorem kICargSel_sound (hv : KEnv T tb capL capE r ρ) (hk : ∀ a ∈ kICargSe
   · rw [← ha1, hv.app hv.aE1 ht1, hx1, hv1, hR, List.drop_append_of_le_length (by omega),
       ← List.append_assoc, mkApps_snoc]
 
-/-- `ι`: the completed walk `p1` (over schema `p2`) gives `rec pre (k cargs) ≡ rhs kept`. -/
+/-- `ι`: the completed walk `p1` (over schema `p2`) gives `rec pre (k cargs) ≡ rhs kept`, at the type
+`p3` finds for the redex. -/
 def kIota : List Atom :=
   [isCls 0, pCls 1 5, .eq (.f 3) (rP 1 2), pCls 2 6, .add (rP 2 13) (rP 2 14) (rP 1 13),
-   xAt 0 (.f 9), xTag 0 4, .eq (rX 0 2) (rP 1 9), .eq (rX 0 3) (rP 1 11), .eq (.f 10) (rP 1 10)]
+   xAt 0 (.f 9), xTag 0 4, .eq (rX 0 2) (rP 1 9), .eq (rX 0 3) (rP 1 11), .eq (.f 10) (rP 1 10)] ++
+  tyPrem 3 (.f 9) (.f 11)
 
 theorem kIota_sound (hv : KEnv T tb capL capE r ρ) (hk : ∀ a ∈ kIota, a.holds ρ) : RowSem T tb r := by
-  simp only [kIota] at hk; unpack hk using hv
-  obtain ⟨h0, hw0, hσ, hs0, hj, ha0, ht0, hx0, hx1, hR'⟩ := hk
+  simp only [kIota, tyPrem, List.cons_append, List.nil_append] at hk; unpack hk using hv
+  obtain ⟨h0, hw0, hσ, hs0, hj, ha0, ht0, hx0, hx1, hR', hy0, hy1, hy2, hy3⟩ := hk
+  have hy := (rowSem_ty T tb hy0).1 (hv.prem 4 (by decide) (by decide))
+  rw [hy1, hy2, hy3, ← ha0, hv.app hv.aE0 ht0, hx0, hx1] at hy
   have hw := (rowSem_walk T tb hw0).1 (hv.prem 2 (by decide) (by decide))
   simp only [WalkSem, ← hσ] at hw
   obtain ⟨_, pre, cargs, hl1, hl2, hL, hK, hR⟩ := hw
   have hsch := (rowSem_schema T tb hs0).1 (hv.prem 3 (by decide) (by decide))
   obtain ⟨rn, kn, us, cus, lps, ri, rule, hrH, hkH, hri, hrule, hus, hnp, hnk, hm, hdp, hrhs⟩ := hsch
+  rw [hL, hK, hrH, hkH] at hy
   have hiota := DefEq.iota (T := T) (Γ := tb.dC (tb.F r 1)) (pre := pre) (cargs := cargs) (extra := [])
-    (cus := cus) hri hrule hus (by omega) (by omega)
+    (cus := cus) (A := tb.dE (tb.F r 11)) hri hrule hus (by omega) (by omega)
+    (by rw [List.append_nil, mkApps_append]; exact hy)
   rw [List.append_nil, List.append_nil, mkApps_append] at hiota
   rw [rowSem_conv T tb h0, ← ha0, hv.app hv.aE0 ht0, hx0, hx1, hL, hK, hR', hR, hrH, hkH, hrhs, hm, hdp]
   exact hiota
@@ -1411,14 +1520,14 @@ end Kinds
 
 /-- The kinds a private fact row may take (its selector index is its position). -/
 def factKinds : List (List Atom) :=
-  [kRefl, kSymm, kTrans, kBeta, kZetaLet, kZetaFVar, kCongApp, kCongBinder 5, kCongBinder 6, kCongProj,
+  [kRefl, kSymm, kTrans, kBeta, kZetaLet, kZetaFVar, kCongApp, kCongLam, kCongPi, kNone,
    kSortEq, kEtaLam, kProofIrrel, kAxConv, kIota,
    kTyFvar, kTySort, kTyAx, kTyApp, kTyLam, kTyPi, kTyLet, kTyConv,
    kCtxNil, kCtxDecl 1, kCtxDecl 2, kMemHere, kMemThere,
    kOpLeaf 2, kOpLeaf 3, kOpLeaf 8, kOpFvarKeep, kOpBvarAbs, kInstBvarLt, kInstBvarEq, kInstBvarGt,
    kLiftBvarLt, kLiftBvarGe, kAbsFvarEq, kAbsFvarLt, kAbsFvarGt, kOpApp, kOpBinder 5, kOpBinder 6, kOpLet,
    kOpProj,
-   kIStart, kIPreSel, kIPreUnsel, kICargDrop, kICargSel, kOpKeep, kOpAbsKeep]
+   kIStart, kIPreSel, kIPreUnsel, kICargDrop, kICargSel, kOpKeep, kOpAbsKeep, kConvType, kTyOfConv]
 
 /-- The kinds of the last fact row. -/
 def goalKinds : List (List Atom) := [kGoal]
@@ -1430,7 +1539,7 @@ theorem factKinds_sound {T : TCtx} {tb : Tabs} {capL capE r : Nat} {ρ : Sym →
   rcases hmem with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
     rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
     rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
-    rfl | rfl | rfl | rfl
+    rfl | rfl | rfl | rfl | rfl | rfl
   · exact kRefl_sound hv hk
   · exact kSymm_sound hv hk
   · exact kTrans_sound hv hk
@@ -1440,7 +1549,7 @@ theorem factKinds_sound {T : TCtx} {tb : Tabs} {capL capE r : Nat} {ρ : Sym →
   · exact kCongApp_sound hv hk
   · exact kCongLam_sound hv hk
   · exact kCongPi_sound hv hk
-  · exact kCongProj_sound hv hk
+  · exact kNone_sound hv hk
   · exact kSortEq_sound hv hk
   · exact kEtaLam_sound hv hk
   · exact kProofIrrel_sound hv hk
@@ -1484,6 +1593,8 @@ theorem factKinds_sound {T : TCtx} {tb : Tabs} {capL capE r : Nat} {ρ : Sym →
   · exact kICargSel_sound hv hk
   · exact kOpKeep_sound hv hk
   · exact kOpAbsKeep_sound hv hk
+  · exact kConvType_sound hv hk
+  · exact kTyOfConv_sound hv hk
 
 /-! ## Level and expression entries -/
 
@@ -1561,10 +1672,12 @@ structure FView (tb : Tabs) (capL capE r : Nat) (ρ : Sym → Nat) : Prop where
   rE1 : ∀ j, j < 10 → ρ (.rd 9 j) = tb.E (ρ (.ra 1)) j
   rE2 : ∀ j, j < 10 → ρ (.rd 10 j) = tb.E (ρ (.ra 2)) j
   rE3 : ∀ j, j < 10 → ρ (.rd 11 j) = tb.E (ρ (.ra 3)) j
+  rE4 : ∀ j, j < 10 → ρ (.rd 14 j) = tb.E (ρ (.ra 6)) j
   aE0 : ρ (.ra 0) < capE
   aE1 : ρ (.ra 1) < capE
   aE2 : ρ (.ra 2) < capE
   aE3 : ρ (.ra 3) < capE
+  aE4 : ρ (.ra 6) < capE
   rL0 : ∀ j, j < 4 → ρ (.rd 12 j) = tb.L (ρ (.ra 4)) j
   rL1 : ∀ j, j < 4 → ρ (.rd 13 j) = tb.L (ρ (.ra 5)) j
   aL0 : ρ (.ra 4) < capL
@@ -1596,8 +1709,8 @@ theorem flat_sound (T : TCtx) (tb : Tabs) (capL capE capF Q : Nat)
       rw [fv.f j (by omega), fv.me] at this
       exact Nat.lt_of_lt_of_le this (Nat.mod_le _ _)
     have hv : KEnv T tb capL capE r ρ :=
-      ⟨fv.f, fv.c, fv.me, fv.rF, fv.rE0, fv.rE1, fv.rE2, fv.rE3, fv.aE0, fv.aE1, fv.aE2, fv.aE3, fv.rL0, fv.rL1,
-        fv.aL0, fv.aL1, hlt, fun r' hr' => ih r' hr' (Nat.lt_trans hr' hr), hL, hE, hR⟩
+      ⟨fv.f, fv.c, fv.me, fv.rF, fv.rE0, fv.rE1, fv.rE2, fv.rE3, fv.rE4, fv.aE0, fv.aE1, fv.aE2, fv.aE3,
+        fv.aE4, fv.rL0, fv.rL1, fv.aL0, fv.aL1, hlt, fun r' hr' => ih r' hr' (Nat.lt_trans hr' hr), hL, hE, hR⟩
     split at hmem
     · simp only [goalKinds, List.mem_singleton] at hmem
       subst hmem; exact kGoal_sound hv hk

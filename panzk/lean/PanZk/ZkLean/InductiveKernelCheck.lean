@@ -30,13 +30,13 @@ authenticated `exprCertArr` / `lvlCertArr` DAG pointers), `zkLeanSemBook` extens
      allow large elimination iff `0` constructors or `1` constructor whose every field is in `Prop`
      or occurs as a result index.
    * **Recursor & `ι`-Reduction Synthesis (`recursorSynth_iota_sound`):** Verifies canonical recursor
-     types (`params`, `motive`, `minors`, `indices`, `major`) and proves the synthesized `RecRule`
-     `ι`-reduction equations in `PanZk.ZkLean.DefEq`.
+     types (`params`, `motive`, `minors`, `indices`, `major`) and proves that each synthesized
+     `RecRule` computes its redex (`RawConv`) and equates it at every type the redex has (`DefEq`).
 3. **Adversarial Negative Exploit Teeth (`#assert_std_axioms`):**
    * `tooth_nonpositive_inductive_bad_rejected`: rejects `(Bad -> False) -> Bad` AND `Hide Bad`,
      plus constructive proof that admitting unchecked `Bad` inhabits `False`.
    * `tooth_prop_two_ctor_large_elim_rejected`: rejects large elimination on 2-ctor `PropBool : Prop`,
-     plus constructive proof that admitting large-eliminating `PropBool.rec` derives `False`.
+     plus constructive proof that admitting large-eliminating `PropBool.rec` equates `0` and `1` at `Nat`.
    * `tooth_universe_bump_smuggling_rejected`: rejects `Type 1` (`Sort 2`) field inside `Type 0`
      (`Sort 1`) inductive via `swar128Leq`, `checkCustomInductive`, and `checkDecl`.
 4. **Single-Source Narrow `zkLeanSemBook` Regions (`R_17 .. R_23`):**
@@ -1879,21 +1879,16 @@ theorem inductiveCheck_prop_large_elim_guard_sound (env : Env) (blk : IndBlock) 
           simp [show ¬(0 + 1 > 1) by decide]
           exact ⟨fun h1 => ⟨k0, ct0, ⟨rfl, rfl⟩, h1⟩, fun ⟨_, _, ⟨_, rfl⟩, h1⟩ => h1⟩
 
-/-- Parallel `β`-reduction across a chain of `λ`-binders (`Expr.mkLams`). -/
-theorem defEq_mkApps_lam_beta {T : TCtx} {Γ : LCtx} {ty b a : Expr} {rest : List Expr} :
-    DefEq T Γ (Expr.mkApps (.lam ty b) (a :: rest)) (Expr.mkApps (Expr.inst1 b a) rest) := by
-  have hstep : DefEq T Γ (.app (.lam ty b) a) (Expr.inst1 b a) := DefEq.beta
-  induction rest generalizing ty b a with
-  | nil => exact hstep
-  | cons r rs ih =>
-    simp only [Expr.mkApps] at hstep ⊢
-    have hcongr : ∀ (f₁ f₂ : Expr) (xs : List Expr),
-        DefEq T Γ f₁ f₂ → DefEq T Γ (Expr.mkApps f₁ xs) (Expr.mkApps f₂ xs) := by
-      intro f₁ f₂ xs hf
-      induction xs generalizing f₁ f₂ with
-      | nil => exact hf
-      | cons x xs' ihx => exact ihx (.app f₁ x) (.app f₂ x) (DefEq.congApp hf DefEq.refl)
-    exact hcongr (.app (.lam ty b) a) (Expr.inst1 b a) (r :: rs) hstep
+/-- One `β`-step under a spine of further arguments, as untyped computation. -/
+theorem rawConv_mkApps_lam_beta {T : TCtx} {Γ : LCtx} {ty b a : Expr} (rest : List Expr) :
+    RawConv T Γ (Expr.mkApps (.lam ty b) (a :: rest)) (Expr.mkApps (Expr.inst1 b a) rest) := by
+  have hcongr : ∀ (xs : List Expr) (f₁ f₂ : Expr),
+      RawConv T Γ f₁ f₂ → RawConv T Γ (Expr.mkApps f₁ xs) (Expr.mkApps f₂ xs) := by
+    intro xs
+    induction xs with
+    | nil => exact fun _ _ hf => hf
+    | cons x xs ih => exact fun f₁ f₂ hf => ih (.app f₁ x) (.app f₂ x) (.congApp hf .refl)
+  exact hcongr rest _ _ .beta
 
 private theorem strictlyIncreasingIds_gt :
     ∀ (prev : Nat) (xs : List Nat), strictlyIncreasingIds prev xs = true → ∀ x ∈ xs, prev < x
@@ -2007,8 +2002,9 @@ From `checkCustomInductive blk cert = some (entries, steps)` ALONE (with zero as
    analyzed constructor `ca` (`rr.ctor = ca.name`, `rr.nfields = ca.fields.length`), carries the
    EXACT canonical `Expr.mkLams (head ++ ca.fields) (Expr.mkApps (.fvar minorId) (fvars ca.fields ++ ihVals))`
    RHS synthesized by `emitBlock`, and is uniquely retrieved by `ri.rules.find? (·.ctor == rr.ctor)`;
-3. Applying `DefEq.iota` to that emitted recursor and rule derives the canonical `ι`-reduction equation
-   in `PanZk.ZkLean.DefEq ⟨env', lps⟩ Γ`! -/
+3. with that emitted recursor and rule, the redex computes to the canonical reduct (`RawConv.iota`,
+   whether or not it is typed), and at every type `A` of the redex the kernel equates the two
+   (`DefEq.iota`). -/
 theorem recursorSynth_iota_sound (env : Env) (blk : IndBlock) (cert : IndCert)
     (entries : List ConstInfo) (steps : List (List (List (List Nat))))
     (h : checkCustomInductive blk cert = some (entries, steps)) :
@@ -2038,12 +2034,13 @@ theorem recursorSynth_iota_sound (env : Env) (blk : IndBlock) (cert : IndCert)
              us.length = recEntry.lparams.length →
              pre.length = ri.nparams + ri.nmotives + ri.nminors + ri.nindices →
              cargs.length = ri.nparams + rr.nfields →
-             DefEq ⟨env', lps⟩ Γ
-               (Expr.mkApps (.const t.recName us)
-                 (pre ++ [Expr.mkApps (.const rr.ctor cus) cargs] ++ extra))
-               (Expr.mkApps (rr.rhs.instLevels recEntry.lparams us)
-                 (pre.take (ri.nparams + ri.nmotives + ri.nminors) ++
-                   cargs.drop ri.nparams ++ extra))) := by
+             let redex := Expr.mkApps (.const t.recName us)
+               (pre ++ [Expr.mkApps (.const rr.ctor cus) cargs] ++ extra)
+             let reduct := Expr.mkApps (rr.rhs.instLevels recEntry.lparams us)
+               (pre.take (ri.nparams + ri.nmotives + ri.nminors) ++
+                 cargs.drop ri.nparams ++ extra)
+             RawConv ⟨env', lps⟩ Γ redex reduct ∧
+               ∀ A, HasType ⟨env', lps⟩ Γ redex A → DefEq ⟨env', lps⟩ Γ redex reduct A) := by
   have hSynth := inductiveCheck_strict_positivity_sound env blk cert entries steps h
   -- Extract the exact analyzed block `a` and `customIdsValid t` from `checkCustomInductive`:
   have hExtract : ∃ (t : IndTypeDecl) (fls : List (List Level)) (ps idx : List (Nat × Expr))
@@ -2292,7 +2289,8 @@ theorem recursorSynth_iota_sound (env : Env) (blk : IndBlock) (cert : IndCert)
   have hRecInfo : env'.recInfo? t.recName = some (recEntry.lparams, ri) := by
     unfold Env.recInfo?
     rw [hRecFind]
-  exact DefEq.iota hRecInfo hRuleFind hUsLen hPreLen hCargsLen
+  exact ⟨.iota hRecInfo hRuleFind hUsLen hPreLen hCargsLen,
+    fun _ hA => .iota hRecInfo hRuleFind hUsLen hPreLen hCargsLen hA⟩
 
 /-- **Mutant-RHS Negative Tooth (`tooth_mutated_recursor_rhs_rejected`):**
 For a valid custom inductive (`CustomNat`), mutating the emitted `RecRule.rhs` to any distinct
@@ -2564,8 +2562,7 @@ theorem tooth_nonpositive_inductive_bad_rejected (env : Env) (cert : IndCert) :
     let selfApp : Expr := .lam badTy (.app (.app outFn (.bvar 0)) (.bvar 0))
     let omegaTerm : Expr := .app (.const customBadMkId []) selfApp
     let pfFalse : Expr := .app selfApp omegaTerm
-    let certPf := (Prover.infer badEnv [] 25 [] pfFalse).getD default
-    exact checkTy_sound T [] certPf pfFalse falseTy (by decide)
+    exact hasType_of_search (T := T) (e := pfFalse) (A := falseTy) 25 (by decide +kernel)
 
 def customPropBoolId   : Nat := customIndConstIdBase + 20
 def customPropBoolRec  : Nat := customIndConstIdBase + 21
@@ -2585,8 +2582,9 @@ def propBoolBlk : IndBlock :=
    (`ri.largeElim = false ∧ ci.lparams = []`)!
 2. **Why this check is load-bearing:** If a large-eliminating `PropBool.rec` (eliminating into
    `Type 0` with `tt ↦ Nat.zero`, `ff ↦ Nat.succ Nat.zero`) IS admitted unchecked into `Teeth.E`,
-   then `DefEq.proofIrrel` (`tt ≡ ff`) + `DefEq.iota` derives `Nat.zero ≡ Nat.succ Nat.zero`,
-   which collapses `IsZero 0` into **`InhabitedProp` `False`**! -/
+   then `DefEq.proofIrrel` (`tt ≡ ff : PropBool`), congruence under the well-typed motive
+   `fun _ => Nat`, and `DefEq.iota` derive the typed equation `Nat.zero ≡ Nat.succ Nat.zero : Nat`.
+   Over `Teeth.E` that equation inhabits `False` (`tooth_fordism_data_witness_cannot_erase`). -/
 theorem tooth_prop_two_ctor_large_elim_rejected (cert : IndCert) :
     swarSmallOnlyOf propBoolBlk cert = true ∧
     (∀ entries steps, checkCustomInductive propBoolBlk cert = some (entries, steps) →
@@ -2614,7 +2612,7 @@ theorem tooth_prop_two_ctor_large_elim_rejected (cert : IndCert) :
            ⟨customPropBoolRec, [], badRecTy, .recursor ⟨customPropBoolId, 0, 1, 2, 0, [ruleTt, ruleFf], true⟩⟩ ::
            PanZk.ZkLean.Teeth.E.consts }
      -- `PropBool.rec (fun _ => Nat) 0 1 tt ≡ 0` and `≡ PropBool.rec (fun _ => Nat) 0 1 ff ≡ 1`!
-     DefEq ⟨pbEnv, []⟩ [] (.const 2 []) (.app (.const 3 []) (.const 2 []))) := by
+     DefEq ⟨pbEnv, []⟩ [] (.const 2 []) (.app (.const 3 []) (.const 2 [])) natT) := by
   have hSmall : swarSmallOnlyOf propBoolBlk cert = true := by
     cases cert with
     | mk _ fl =>
@@ -2652,40 +2650,34 @@ theorem tooth_prop_two_ctor_large_elim_rejected (cert : IndCert) :
           ⟨customPropBoolRec, [], badRecTy, .recursor ⟨customPropBoolId, 0, 1, 2, 0, [ruleTt, ruleFf], true⟩⟩ ::
           PanZk.ZkLean.Teeth.E.consts }
     let T : TCtx := ⟨pbEnv, []⟩
-    have hPbProp : HasType T [] pbTy (.sort .zero) :=
-      HasType.const (ci := ⟨customPropBoolId, [], .sort .zero,
-        .induct ⟨0, 0, [customPropBoolTt, customPropBoolFf], [customPropBoolId], false, .zero, []⟩⟩)
-        (by decide) rfl rfl
-    have hTt : HasType T [] (.const customPropBoolTt []) pbTy :=
-      HasType.const (ci := ⟨customPropBoolTt, [], pbTy, .ctor customPropBoolId 0 0 0⟩) (by decide) rfl rfl
-    have hFf : HasType T [] (.const customPropBoolFf []) pbTy :=
-      HasType.const (ci := ⟨customPropBoolFf, [], pbTy, .ctor customPropBoolId 1 0 0⟩) (by decide) rfl rfl
-    have hPI : DefEq T [] (.const customPropBoolTt []) (.const customPropBoolFf []) :=
+    have hPbProp : HasType T [] pbTy (.sort .zero) := hasType_of_search 10 (by decide +kernel)
+    have hTt : HasType T [] (.const customPropBoolTt []) pbTy := hasType_of_search 10 (by decide +kernel)
+    have hFf : HasType T [] (.const customPropBoolFf []) pbTy := hasType_of_search 10 (by decide +kernel)
+    have hPI : DefEq T [] (.const customPropBoolTt []) (.const customPropBoolFf []) pbTy :=
       DefEq.proofIrrel hPbProp hTt hFf
     let pre : List Expr := [.lam pbTy natT, .const 2 [], .app (.const 3 []) (.const 2 [])]
-    let recApp (x : Expr) : Expr := Expr.mkApps (.const customPropBoolRec []) (pre ++ [x])
-    have hCong : DefEq T [] (recApp (.const customPropBoolTt [])) (recApp (.const customPropBoolFf [])) := by
-      simp only [recApp, pre, List.cons_append, List.nil_append, Expr.mkApps]
-      exact DefEq.congApp DefEq.refl hPI
+    let recApp (x : Expr) : Expr := .app (Expr.mkApps (.const customPropBoolRec []) pre) x
+    -- `PropBool.rec (fun _ => Nat) 0 1 : PropBool → Nat`.
+    have hRec : HasType T [] (Expr.mkApps (.const customPropBoolRec []) pre) (.forallE pbTy natT) :=
+      hasType_of_search 25 (by decide +kernel)
+    have hCong : DefEq T [] (recApp (.const customPropBoolTt [])) (recApp (.const customPropBoolFf []))
+        natT := .congApp (.refl hRec) hPI
     let pbRecInfo : RecInfo := ⟨customPropBoolId, 0, 1, 2, 0, [ruleTt, ruleFf], true⟩
     have hIotaTt : DefEq T [] (recApp (.const customPropBoolTt []))
-        (Expr.mkApps ruleTt.rhs pre) :=
+        (Expr.mkApps ruleTt.rhs pre) natT :=
       DefEq.iota (T := T) (r := customPropBoolRec) (us := []) (lps := []) (ri := pbRecInfo)
         (pre := pre) (k := customPropBoolTt) (cus := []) (cargs := []) (extra := []) (rule := ruleTt)
-        (by decide) (by decide) rfl rfl rfl
+        (by decide +kernel) (by decide +kernel) rfl rfl rfl hCong.left
     have hIotaFf : DefEq T [] (recApp (.const customPropBoolFf []))
-        (Expr.mkApps ruleFf.rhs pre) :=
+        (Expr.mkApps ruleFf.rhs pre) natT :=
       DefEq.iota (T := T) (r := customPropBoolRec) (us := []) (lps := []) (ri := pbRecInfo)
         (pre := pre) (k := customPropBoolFf) (cus := []) (cargs := []) (extra := []) (rule := ruleFf)
-        (by decide) (by decide) rfl rfl rfl
-    have hBetaTt : DefEq T [] (Expr.mkApps ruleTt.rhs pre) (.const 2 []) := by
-      let c := (Prover.defeqC pbEnv 20 [] (Expr.mkApps ruleTt.rhs pre) (.const 2 [])).getD default
-      exact checkConv_sound T [] c _ _ (by decide)
-    have hBetaFf : DefEq T [] (Expr.mkApps ruleFf.rhs pre) (.app (.const 3 []) (.const 2 [])) := by
-      let c := (Prover.defeqC pbEnv 20 [] (Expr.mkApps ruleFf.rhs pre) (.app (.const 3 []) (.const 2 []))).getD default
-      exact checkConv_sound T [] c _ _ (by decide)
-    exact DefEq.trans (DefEq.symm (DefEq.trans hIotaTt hBetaTt))
-      (DefEq.trans hCong (DefEq.trans hIotaFf hBetaFf))
+        (by decide +kernel) (by decide +kernel) rfl rfl rfl hCong.right
+    have hBetaTt : DefEq T [] (Expr.mkApps ruleTt.rhs pre) (.const 2 []) natT :=
+      defEq_of_search 20 (by decide +kernel)
+    have hBetaFf : DefEq T [] (Expr.mkApps ruleFf.rhs pre) (.app (.const 3 []) (.const 2 [])) natT :=
+      defEq_of_search 20 (by decide +kernel)
+    exact .trans (.symm (.trans hIotaTt hBetaTt)) (.trans hCong (.trans hIotaFf hBetaFf))
 
 def customBadUnivId  : Nat := customIndConstIdBase + 30
 def customBadUnivRec : Nat := customIndConstIdBase + 31
@@ -3201,10 +3193,12 @@ def zlIndExprPosSrc : SemSrc := SP.region 18 "ind_expr_pos" 1 do
 Linear-pass constructor telescope verifier over `tmpBundle`:
 * `phase = 0`: matches leading `np` parameter `ForallE` binders against `paramTysArr` and verifies
   the parameter `CtxDecl` telescope;
-* `phase = 1`: checks each constructor field `j = 0..m_r-1` for strict positivity (`R_18`),
+* `phase = 1`: checks each constructor field `j = 0..m_r-1` (`m_r < 4096`, the width of `R_18`'s
+  depth and argument count) for strict positivity (`R_18`),
   well-sortedness in `tmpBundle` (`R_13`, with optional `OpAbs` chain `phase = 2`),
   2-word 128-bit SWAR universe bound `u_j ≤ u_res` (`R_17` + `swar128LeqSP`), tracks `allPropOrIdx`,
-  and checks `ctorResult` via `R_18 (VALID_IND_APP)` at `j == m_r`;
+  extends the context by a `CtxDecl` of the field's opened type before every further field (so `bvar 0`
+  of field `j + 1` is field `j`), and checks `ctorResult` via `R_18 (VALID_IND_APP)` at `j == m_r`;
 * `phase = 2`: verifies `OpAbs` chain connecting `domOpen` (in `curCtx`) to closed/bound `dom`. -/
 def zlIndCheckCtorSrc : SemSrc := SP.region 19 "ind_check_ctor" 1 do
   let one ← SP.const 1#64
@@ -3239,6 +3233,7 @@ def zlIndCheckCtorSrc : SemSrc := SP.region 19 "ind_check_ctor" 1 do
   let (_, cMeta, fieldsArr, paramCtxArr) ← SP.hashRead p01 ctorRecPtr
   let (initCtxCutId, resIdxArr, recFieldsArr, ctorResExprIdx) ← SP.hashRead p01 (← SP.addK ctorRecPtr 2#64)
   let mR ← SP.and (← SP.shr cMeta 32) m16
+  reqLtWhen p01 mR (← SP.const 4096#64)
   let numRecs ← SP.shr cMeta 48
   let premArg1 ← pk32 bundlePtr emptyC
   let mkA0 (e jv ph fl : Nat) : SP Nat := do
@@ -3344,8 +3339,10 @@ def zlIndCheckCtorSrc : SemSrc := SP.region 19 "ind_check_ctor" 1 do
   reqEqWhen chkResIdx d1RI (← SP.sub (← SP.subK mR 1#64) j)
   let fPropOrIdx ← SP.or fIsProp (← SP.neZero inResIdxBit)
   let nextAllProp ← SP.and flags (← SP.mux fPropOrIdx one z)
-  -- Advance telescope context if `nextCtxSpec != 0`:
-  let advCtx ← SP.and p1Step (← SP.neZero nextCtxSpec)
+  -- Advance the telescope context by this field; only the last field may leave it as it is:
+  let hasCtxStep ← SP.neZero nextCtxSpec
+  reqWhen (← SP.and p1Step (← SP.ltu (← SP.addK j 1#64) mR)) hasCtxStep
+  let advCtx ← SP.and p1Step hasCtxStep
   let ncPtr ← SP.call advCtx premId nextCtxSpec premArg1
   let (nc0, nc1, nc2, _) ← SP.hashRead advCtx ncPtr
   reqEqWhen advCtx (← SP.and nc0 m8) (← SP.const 2#64)

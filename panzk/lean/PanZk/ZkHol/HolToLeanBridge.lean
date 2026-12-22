@@ -409,7 +409,7 @@ theorem holTyToLean_hasType {M : HolToLeanMap} {T : TCtx}
               abstractAt_of_hasFVarId_false x _ 0 (holTyToLean_hasFVarId_false M hxBase b)
             have hPi := HasType.forallE hxFresh haTy hbTy
             rw [hAbsEq] at hPi
-            exact HasType.conv hPi (DefEq.sortEq imax_succ_zero_equiv)
+            exact HasType.conv hPi (DefEq.sortEq imax_succ_zero_equiv rfl (.sort rfl))
           · simp only [h, ↓reduceIte]
             obtain ⟨ci, hci, hlps, hty⟩ := hok.hTyOp name 2
             have hc := HasType.const (T := T) (Γ := Γ) (us := []) hci (by simp [hlps]) rfl
@@ -503,7 +503,7 @@ theorem holSeqToLean_hasType_prop {M : HolToLeanMap} {T : TCtx}
       abstractAt_of_hasFVarId_false x _ 0 (ihX.1 x hxBase)
     have hPi := HasType.forallE hxFresh (hh.2.2 Γ (fun _ hd => hd)) ihX.2
     rw [hAbsEq] at hPi
-    exact ⟨hNoFV, HasType.conv hPi (DefEq.sortEq imax_zero_zero_equiv)⟩
+    exact ⟨hNoFV, HasType.conv hPi (DefEq.sortEq imax_zero_zero_equiv rfl (.sort rfl))⟩
 
 /-! ## 4. `DRGLINK/BUS/v1` 48-Byte `commit48` Cross-Book Reflection (`zkHolSemBook ⟹ zkLeanSemBook`) -/
 

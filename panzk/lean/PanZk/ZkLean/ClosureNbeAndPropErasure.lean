@@ -1,4 +1,5 @@
 import PanZk.ZkLean.TypeCheckCert
+import PanZk.ZkLean.RawConv
 import PanZk.ZkLean.Teeth
 import PanZk.Zkvm.SemDsl
 import Dsig.Tactics.StdAxioms
@@ -30,8 +31,8 @@ for four `.zolean` kernel-checking multipliers over `PanZk.ZkLean`:
 4. **M2 — 0-Sponge Grégoire–Leroy Arena-Closure `NbE` + Clairvoyant Demand-Bit Laziness:**
    * `ClosVal` (`clos`, `ctor`, `neut`, `litNat`, Clairvoyant `skipped`, and `lazyThunk`),
      `BindClos`, `ForceClos`, `EvalClos`, and `ClosEquiv`, proving `skipped_blocks_force`,
-     `clairvoyant_beta_skip_unused`, `demanded_arg_not_skipped`, and the master conversion theorem
-     `evalClos_defEq_sound`.
+     `clairvoyant_beta_skip_unused`, `demanded_arg_not_skipped`, and `evalClos_rawConv_sound`: what the
+     evaluator joins is an untyped conversion (`RawConv`), not a kernel equation.
    * 2-word `consAllocW` (`0` sponge hashes!) carried-state CEK closure-step region `zlClosEvalSrc`
      authored in `SemDsl` (`sem_packed`, `sem_match_tag`, `callNextW`) with `sem_vcgen` circuit
      soundness and Clairvoyant `VAL_SKIPPED` demand-trap teeth.
@@ -863,31 +864,308 @@ theorem bvarRange_abstractAt_le (x : Nat) :
     simp only [Expr.abstractAt, Expr.bvarRange]
     exact bvarRange_abstractAt_le x e c h
 
-/-- Every well-typed kernel expression in `PanZk.ZkLean` is locally closed (`e.bvarRange = 0`). -/
-theorem hasType_subject_bvarRange_zero {T : TCtx} :
-    ∀ {Γ : LCtx} {e A : Expr}, HasType T Γ e A → e.bvarRange = 0
-  | _, _, _, .fvar _ | _, _, _, .sort _ | _, _, _, .const _ _ _ | _, _, _, .lit _ => rfl
-  | _, _, _, .app hf ha => by
-    simp [Expr.bvarRange, hasType_subject_bvarRange_zero hf, hasType_subject_bvarRange_zero ha]
-  | _, _, _, .lam (x := x) (b := b) _ hA hb => by
-    have ihA := hasType_subject_bvarRange_zero hA
-    have ihb := hasType_subject_bvarRange_zero hb
-    have hAbs := bvarRange_abstractAt_le x b 0 (by omega)
-    simp only [Expr.bvarRange, ihA]; omega
-  | _, _, _, .forallE (x := x) (B := B) _ hA hB => by
-    have ihA := hasType_subject_bvarRange_zero hA
-    have ihB := hasType_subject_bvarRange_zero hB
-    have hAbs := bvarRange_abstractAt_le x B 0 (by omega)
-    simp only [Expr.bvarRange, ihA]; omega
-  | _, _, _, .letE (x := x) (b := b) _ hA hv hb => by
-    have ihA := hasType_subject_bvarRange_zero hA
-    have ihv := hasType_subject_bvarRange_zero hv
-    have ihb := hasType_subject_bvarRange_zero hb
-    have hAbs := bvarRange_abstractAt_le x b 0 (by omega)
-    simp only [Expr.bvarRange, ihA, ihv]; omega
-  | _, _, _, .proj he _ => by
-    simpa [Expr.bvarRange] using hasType_subject_bvarRange_zero he
-  | _, _, _, .conv he _ => hasType_subject_bvarRange_zero he
+theorem bvarRange_instAt_le (v : Expr) (hv : v.bvarRange = 0) :
+    ∀ (e : Expr) (c : Nat), e.bvarRange ≤ c + 1 → (Expr.instAt c v e).bvarRange ≤ c
+  | .bvar i, c, h => by
+    simp only [Expr.bvarRange] at h
+    simp only [Expr.instAt]
+    split
+    · simp only [Expr.bvarRange]; omega
+    · split
+      · rw [Expr.liftLoose_of_range_le v 0 c (by omega)]; omega
+      · omega
+  | .fvar _, _, _ | .sort _, _, _ | .const _ _, _, _ | .lit _, _, _ => by
+    simp [Expr.instAt, Expr.bvarRange]
+  | .app f a, c, h => by
+    simp only [Expr.bvarRange, Nat.max_le] at h
+    simp only [Expr.instAt, Expr.bvarRange, Nat.max_le]
+    exact ⟨bvarRange_instAt_le v hv f c h.1, bvarRange_instAt_le v hv a c h.2⟩
+  | .lam ty b, c, h | .forallE ty b, c, h => by
+    simp only [Expr.bvarRange, Nat.max_le] at h
+    have ht := bvarRange_instAt_le v hv ty c h.1
+    have hb := bvarRange_instAt_le v hv b (c + 1) (by omega)
+    simp only [Expr.instAt, Expr.bvarRange, Nat.max_le]
+    exact ⟨ht, by omega⟩
+  | .letE ty w b, c, h => by
+    simp only [Expr.bvarRange, Nat.max_le] at h
+    have ht := bvarRange_instAt_le v hv ty c h.1.1
+    have hw := bvarRange_instAt_le v hv w c h.1.2
+    have hb := bvarRange_instAt_le v hv b (c + 1) (by omega)
+    simp only [Expr.instAt, Expr.bvarRange, Nat.max_le]
+    exact ⟨⟨ht, hw⟩, by omega⟩
+  | .proj _ _ e, c, h => by
+    simp only [Expr.bvarRange] at h
+    simp only [Expr.instAt, Expr.bvarRange]
+    exact bvarRange_instAt_le v hv e c h
+
+theorem inst1_closed {v b : Expr} (hv : v.bvarRange = 0) (hb : b.bvarRange ≤ 1) :
+    (Expr.inst1 b v).bvarRange = 0 := Nat.le_zero.1 (bvarRange_instAt_le v hv b 0 hb)
+
+theorem bvarRange_instLevels (ps : List Nat) (us : List Level) :
+    ∀ e : Expr, (e.instLevels ps us).bvarRange = e.bvarRange
+  | .bvar _ | .fvar _ | .sort _ | .const _ _ | .lit _ => rfl
+  | .app f a => by
+    simp [Expr.instLevels, Expr.bvarRange, bvarRange_instLevels ps us f, bvarRange_instLevels ps us a]
+  | .lam t b | .forallE t b => by
+    simp [Expr.instLevels, Expr.bvarRange, bvarRange_instLevels ps us t, bvarRange_instLevels ps us b]
+  | .letE t v b => by
+    simp [Expr.instLevels, Expr.bvarRange, bvarRange_instLevels ps us t, bvarRange_instLevels ps us v,
+      bvarRange_instLevels ps us b]
+  | .proj _ _ e => by simp [Expr.instLevels, Expr.bvarRange, bvarRange_instLevels ps us e]
+
+theorem bvarRange_mkApps_zero : ∀ (as : List Expr) (f : Expr),
+    (Expr.mkApps f as).bvarRange = 0 ↔ f.bvarRange = 0 ∧ ∀ a ∈ as, a.bvarRange = 0
+  | [], f => by simp [Expr.mkApps]
+  | a :: as, f => by
+    simp only [Expr.mkApps, bvarRange_mkApps_zero as (.app f a), Expr.bvarRange, List.mem_cons,
+      forall_eq_or_imp]
+    constructor
+    · rintro ⟨h, has⟩; exact ⟨by omega, by omega, has⟩
+    · rintro ⟨hf, ha, has⟩; exact ⟨by omega, has⟩
+
+theorem instPis_closed : ∀ (as : List Expr) (t r : Expr), instPis as t = some r →
+    (∀ a ∈ as, a.bvarRange = 0) → t.bvarRange = 0 → r.bvarRange = 0
+  | [], t, r, h, _, ht => by simp only [instPis, Option.some.injEq] at h; exact h ▸ ht
+  | a :: as, t, r, h, has, ht => by
+    cases t with
+    | forallE A b =>
+      simp only [Expr.bvarRange] at ht
+      have ha := has a List.mem_cons_self
+      have hb := inst1_closed (v := a) (b := b) ha (by omega)
+      exact instPis_closed as _ r h (fun x hx => has x (List.mem_cons_of_mem _ hx)) (by omega)
+    | _ => simp [instPis] at h
+
+theorem projWalk_closed (s : Nat) (e : Expr) (mp : Bool) (fp : List Bool) (he : e.bvarRange = 0) :
+    ∀ (i j : Nat) (t F : Expr), projWalk s e mp fp i j t = some F → t.bvarRange = 0 → F.bvarRange = 0
+  | 0, j, t, F, h, ht => by
+    cases t with
+    | forallE A b =>
+      simp only [projWalk] at h
+      split at h
+      · contradiction
+      · simp only [Option.some.injEq] at h
+        simp only [Expr.bvarRange] at ht
+        subst h; omega
+    | _ => simp [projWalk] at h
+  | i + 1, j, t, F, h, ht => by
+    cases t with
+    | forallE A b =>
+      simp only [projWalk] at h
+      split at h
+      · contradiction
+      · simp only [Expr.bvarRange] at ht
+        have hb := inst1_closed (v := (.proj s j e)) (b := b) (by simpa [Expr.bvarRange] using he) (by omega)
+        exact projWalk_closed s e mp fp he i (j + 1) _ F h (by omega)
+    | _ => simp [projWalk] at h
+
+/-- No term an environment entry holds has a loose bound variable. -/
+def constClosed (ci : ConstInfo) : Bool :=
+  ci.type.bvarRange == 0 && match ci.kind with
+    | .defn v | .thm v => v.bvarRange == 0
+    | .recursor ri => ri.rules.all (fun r => r.rhs.bvarRange == 0)
+    | .induct _ | .ctor .. => true
+
+/-- Every entry of `env` is closed. `δ` and `ι` bring these terms into a judgement as they stand,
+so a judgement over an environment that is not closed may have an open side. -/
+def envClosed (env : Env) : Bool := env.consts.all constClosed
+
+/-- Types and `let` values of a local context have no loose bound variable. -/
+def LCtxClosed (Γ : LCtx) : Prop :=
+  ∀ d ∈ Γ, d.ty.bvarRange = 0 ∧ ∀ x ty v, d = .ldecl x ty v → v.bvarRange = 0
+
+theorem LCtxClosed.nil : LCtxClosed [] := fun _ h => nomatch h
+
+theorem LCtxClosed.cdecl {Γ : LCtx} {x : Nat} {A : Expr} (h : LCtxClosed Γ) (hA : A.bvarRange = 0) :
+    LCtxClosed (.cdecl x A :: Γ) := by
+  intro d hd
+  rcases List.mem_cons.1 hd with rfl | hd
+  · exact ⟨hA, fun _ _ _ he => nomatch he⟩
+  · exact h d hd
+
+theorem LCtxClosed.ldecl {Γ : LCtx} {x : Nat} {A v : Expr} (h : LCtxClosed Γ) (hA : A.bvarRange = 0)
+    (hv : v.bvarRange = 0) : LCtxClosed (.ldecl x A v :: Γ) := by
+  intro d hd
+  rcases List.mem_cons.1 hd with rfl | hd
+  · exact ⟨hA, fun _ _ _ he => by cases he; exact hv⟩
+  · exact h d hd
+
+private theorem find_constClosed {env : Env} (hE : envClosed env = true) {c : Nat} {ci : ConstInfo}
+    (h : env.find? c = some ci) : constClosed ci = true :=
+  List.all_eq_true.1 hE ci (List.mem_of_find?_eq_some h)
+
+private theorem find_type_closed {env : Env} (hE : envClosed env = true) {c : Nat} {ci : ConstInfo}
+    (h : env.find? c = some ci) : ci.type.bvarRange = 0 := by
+  have := find_constClosed hE h
+  simp only [constClosed, Bool.and_eq_true, beq_iff_eq] at this
+  exact this.1
+
+private theorem defnVal_closed {env : Env} (hE : envClosed env = true) {c : Nat} {lps : List Nat}
+    {v : Expr} (h : env.defnVal? c = some (lps, v)) : v.bvarRange = 0 := by
+  unfold Env.defnVal? at h
+  split at h
+  · rename_i hf
+    have := find_constClosed hE hf
+    simp only [Option.some.injEq, Prod.mk.injEq] at h
+    simp only [constClosed, Bool.and_eq_true, beq_iff_eq] at this
+    exact h.2 ▸ this.2
+  · contradiction
+
+private theorem rule_closed {env : Env} (hE : envClosed env = true) {r k : Nat} {lps : List Nat}
+    {ri : RecInfo} {rule : RecRule} (h : env.recInfo? r = some (lps, ri))
+    (hr : List.find? (fun rr => rr.ctor == k) ri.rules = some rule) : rule.rhs.bvarRange = 0 := by
+  unfold Env.recInfo? at h
+  split at h
+  · rename_i hf
+    have := find_constClosed hE hf
+    simp only [Option.some.injEq, Prod.mk.injEq] at h
+    simp only [constClosed, Bool.and_eq_true, beq_iff_eq, List.all_eq_true] at this
+    exact this.2 rule (h.2 ▸ List.mem_of_find?_eq_some hr)
+  · contradiction
+
+theorem projType_closed {env : Env} (hE : envClosed env = true) {s i : Nat} {us : List Level}
+    {params : List Expr} {e F : Expr} (h : projType env s us params e i = some F)
+    (hp : ∀ a ∈ params, a.bvarRange = 0) (he : e.bvarRange = 0) : F.bvarRange = 0 := by
+  unfold projType at h
+  split at h
+  · split at h
+    · rename_i ci hf
+      split at h
+      · split at h
+        · rename_i t ht
+          have h0 := instPis_closed _ _ _ ht hp
+            (by rw [bvarRange_instLevels]; exact find_type_closed hE hf)
+          exact projWalk_closed _ _ _ _ he _ _ _ _ h h0
+        · contradiction
+      · contradiction
+    · contradiction
+  · contradiction
+
+mutual
+/-- Over a closed environment and context, both sides and the type of a derivable equation have
+no loose bound variable. -/
+theorem defEq_closed {T : TCtx} (hE : envClosed T.env = true) :
+    ∀ {Γ : LCtx} {a b A : Expr}, LCtxClosed Γ → DefEq T Γ a b A →
+      a.bvarRange = 0 ∧ b.bvarRange = 0 ∧ A.bvarRange = 0
+  | _, _, _, _, hΓ, .refl h => by
+    have := hasType_closed hE hΓ h; exact ⟨this.1, this⟩
+  | _, _, _, _, hΓ, .symm h => by
+    have := defEq_closed hE hΓ h; exact ⟨this.2.1, this.1, this.2.2⟩
+  | _, _, _, _, hΓ, .trans h₁ h₂ =>
+    ⟨(defEq_closed hE hΓ h₁).1, (defEq_closed hE hΓ h₂).2⟩
+  | _, _, _, _, hΓ, .convType h hA =>
+    have h1 := defEq_closed hE hΓ h
+    ⟨h1.1, h1.2.1, (defEq_closed hE hΓ hA).2.1⟩
+  | _, _, _, _, hΓ, .beta (A := A) (b := b) (a := a) (B := B) hf ha => by
+    have h1 := hasType_closed hE hΓ hf
+    have h2 := hasType_closed hE hΓ ha
+    simp only [Expr.bvarRange] at h1
+    have hb := inst1_closed (v := a) (b := b) h2.1 (by omega)
+    have hB := inst1_closed (v := a) (b := B) h2.1 (by omega)
+    refine ⟨?_, by omega, by omega⟩
+    simp only [Expr.bvarRange]; omega
+  | _, _, _, _, hΓ, .delta hv _ h =>
+    ⟨rfl, by rw [bvarRange_instLevels]; exact defnVal_closed hE hv, (hasType_closed hE hΓ h).2⟩
+  | _, _, _, _, hΓ, .zetaLet (v := v) (b := b) h => by
+    have h1 := hasType_closed hE hΓ h
+    have h2 := h1.1
+    simp only [Expr.bvarRange] at h2
+    have hb := inst1_closed (v := v) (b := b) (by omega) (by omega)
+    exact ⟨h1.1, by omega, h1.2⟩
+  | _, _, _, _, hΓ, .zetaFVar hx => by
+    have h1 := hΓ _ (List.mem_of_find?_eq_some hx)
+    exact ⟨rfl, h1.2 _ _ _ rfl, h1.1⟩
+  | _, _, _, _, hΓ, .iota (extra := extra) hr hrule _ _ _ h => by
+    have h1 := hasType_closed hE hΓ h
+    refine ⟨h1.1, ?_, h1.2⟩
+    have h2 := (bvarRange_mkApps_zero _ _).1 h1.1
+    refine (bvarRange_mkApps_zero _ _).2
+      ⟨by rw [bvarRange_instLevels]; exact rule_closed hE hr hrule, fun x hx => ?_⟩
+    simp only [List.mem_append, List.mem_singleton] at h2 hx
+    rcases hx with (hx | hx) | hx
+    · exact h2.2 x (.inl (.inl (List.mem_of_mem_take hx)))
+    · exact ((bvarRange_mkApps_zero _ _).1 (h2.2 _ (.inl (.inr rfl)))).2 x (List.mem_of_mem_drop hx)
+    · exact h2.2 x (.inr hx)
+  | _, _, _, _, hΓ, .projStruct _ hf h => by
+    have h1 := hasType_closed hE hΓ h
+    have h2 := h1.1
+    simp only [Expr.bvarRange] at h2
+    exact ⟨h1.1, ((bvarRange_mkApps_zero _ _).1 h2).2 _ (List.mem_of_getElem? hf), h1.2⟩
+  | _, _, _, _, hΓ, .natLitSucc _ h | _, _, _, _, hΓ, .natLitZero _ h
+  | _, _, _, _, hΓ, .sortEq _ _ h | _, _, _, _, hΓ, .constLevels _ _ h =>
+    ⟨rfl, rfl, (hasType_closed hE hΓ h).2⟩
+  | _, _, _, _, hΓ, .congApp (a := a) (B := B) hf ha => by
+    have h1 := defEq_closed hE hΓ hf
+    have h2 := defEq_closed hE hΓ ha
+    simp only [Expr.bvarRange] at h1 ⊢
+    have hB := inst1_closed (v := a) (b := B) h2.1 (by omega)
+    omega
+  | _, _, _, _, hΓ, .congLam (x := x) (b := b) (b' := b') (B := B) _ hA hb => by
+    have h1 := defEq_closed hE hΓ hA
+    have h2 := defEq_closed hE (hΓ.cdecl h1.1) hb
+    have e1 := bvarRange_abstractAt_le x b 0 (by omega)
+    have e2 := bvarRange_abstractAt_le x b' 0 (by omega)
+    have e3 := bvarRange_abstractAt_le x B 0 (by omega)
+    simp only [Expr.bvarRange]; omega
+  | _, _, _, _, hΓ, .congForall (x := x) (b := b) (b' := b') _ hA hb => by
+    have h1 := defEq_closed hE hΓ hA
+    have h2 := defEq_closed hE (hΓ.cdecl h1.1) hb
+    have e1 := bvarRange_abstractAt_le x b 0 (by omega)
+    have e2 := bvarRange_abstractAt_le x b' 0 (by omega)
+    simp only [Expr.bvarRange, and_true]; omega
+  | _, _, _, _, hΓ, .congProj he hF => by
+    have h1 := defEq_closed hE hΓ he
+    exact ⟨h1.1, h1.2.1, projType_closed hE hF ((bvarRange_mkApps_zero _ _).1 h1.2.2).2 h1.1⟩
+  | _, _, _, _, hΓ, .etaLam (f := f) hf => by
+    have h1 := hasType_closed hE hΓ hf
+    refine ⟨?_, h1.1, h1.2⟩
+    have h2 := h1.2
+    simp only [Expr.bvarRange] at h2 ⊢
+    rw [Expr.liftLoose_of_range_le f 0 1 (by omega)]
+    omega
+  | _, _, _, _, hΓ, .proofIrrel _ hp hq =>
+    ⟨(hasType_closed hE hΓ hp).1, hasType_closed hE hΓ hq⟩
+
+/-- Over a closed environment and context, a typed term and its type have no loose bound
+variable. -/
+theorem hasType_closed {T : TCtx} (hE : envClosed T.env = true) :
+    ∀ {Γ : LCtx} {e A : Expr}, LCtxClosed Γ → HasType T Γ e A → e.bvarRange = 0 ∧ A.bvarRange = 0
+  | _, _, _, hΓ, .fvar hx => ⟨rfl, (hΓ _ (List.mem_of_find?_eq_some hx)).1⟩
+  | _, _, _, _, .sort _ | _, _, _, _, .lit _ => ⟨rfl, rfl⟩
+  | _, _, _, _, .const hc _ _ => ⟨rfl, by rw [bvarRange_instLevels]; exact find_type_closed hE hc⟩
+  | _, _, _, hΓ, .app (a := a) (B := B) hf ha => by
+    have h1 := hasType_closed hE hΓ hf
+    have h2 := hasType_closed hE hΓ ha
+    simp only [Expr.bvarRange] at h1 ⊢
+    have hB := inst1_closed (v := a) (b := B) h2.1 (by omega)
+    omega
+  | _, _, _, hΓ, .lam (x := x) (b := b) (B := B) _ hA hb => by
+    have h1 := hasType_closed hE hΓ hA
+    have h2 := hasType_closed hE (hΓ.cdecl h1.1) hb
+    have e1 := bvarRange_abstractAt_le x b 0 (by omega)
+    have e2 := bvarRange_abstractAt_le x B 0 (by omega)
+    simp only [Expr.bvarRange]; omega
+  | _, _, _, hΓ, .forallE (x := x) (B := B) _ hA hB => by
+    have h1 := hasType_closed hE hΓ hA
+    have h2 := hasType_closed hE (hΓ.cdecl h1.1) hB
+    have e1 := bvarRange_abstractAt_le x B 0 (by omega)
+    simp only [Expr.bvarRange, and_true]; omega
+  | _, _, _, hΓ, .letE (x := x) (v := v) (b := b) (B := B) _ hA hv hb => by
+    have h1 := hasType_closed hE hΓ hA
+    have h2 := hasType_closed hE hΓ hv
+    have h3 := hasType_closed hE (hΓ.ldecl h1.1 h2.1) hb
+    have e1 := bvarRange_abstractAt_le x b 0 (by omega)
+    have e2 := bvarRange_abstractAt_le x B 0 (by omega)
+    have e3 := inst1_closed (v := v) (b := (Expr.abstractAt x 0 B)) h2.1 (by omega)
+    simp only [Expr.bvarRange]; omega
+  | _, _, _, hΓ, .proj he hF => by
+    have h1 := hasType_closed hE hΓ he
+    exact ⟨h1.1, projType_closed hE hF ((bvarRange_mkApps_zero _ _).1 h1.2).2 h1.1⟩
+  | _, _, _, hΓ, .conv he hA => ⟨(hasType_closed hE hΓ he).1, (defEq_closed hE hΓ hA).2.1⟩
+  | _, _, _, hΓ, .ofDefEq h => (defEq_closed hE hΓ h).2
+end
+
+/-- The fixture environment is closed. -/
+theorem teethE_closed : envClosed PanZk.ZkLean.Teeth.E = true := by decide +kernel
 
 theorem inst1_of_bvarRange_zero {e : Expr} (h : e.bvarRange = 0) (v : Expr) :
     Expr.inst1 e v = e :=
@@ -895,17 +1173,20 @@ theorem inst1_of_bvarRange_zero {e : Expr} (h : e.bvarRange = 0) (v : Expr) :
 
 /-- **Erased Modus Ponens (`inhabited_mp`):**
 Discharges `InhabitedProp T Γ Q` from `InhabitedProp T Γ (.forallE P Q)` and `InhabitedProp T Γ P`
-with zero proof-term AST construction in `exprCertArr`. -/
+with zero proof-term AST construction in `exprCertArr`. `Q` has no loose bound variable (as every
+proposition over a closed environment has none, `hasType_closed`), so the application's type
+`Q[p]` is `Q`. -/
 theorem inhabited_mp {T : TCtx} {Γ : LCtx} {P Q : Expr}
     (himp : InhabitedProp T Γ (.forallE P Q))
     (hp   : InhabitedProp T Γ P)
-    (hQ   : HasType T Γ Q (.sort .zero)) :
+    (hQ   : HasType T Γ Q (.sort .zero))
+    (hQ0  : Q.bvarRange = 0) :
     InhabitedProp T Γ Q := by
   rcases himp with ⟨_, ⟨⟨f, hf⟩⟩⟩
   rcases hp with ⟨_, ⟨⟨p, hp'⟩⟩⟩
   refine ⟨hQ, ⟨⟨.app f p, ?_⟩⟩⟩
   have happ := HasType.app hf hp'
-  rwa [inst1_of_bvarRange_zero (hasType_subject_bvarRange_zero hQ) p] at happ
+  rwa [inst1_of_bvarRange_zero hQ0 p] at happ
 
 /-- **Erased Universal / Implication Introduction (`inhabited_forall_intro`):**
 Closes a local assumption `(x : A)` (`A : Sort u` for arbitrary `u`, data or `Prop`!) into
@@ -914,19 +1195,21 @@ Closes a local assumption `(x : A)` (`A : Sort u` for arbitrary `u`, data or `Pr
 theorem inhabited_forall_intro {T : TCtx} {Γ : LCtx} {x : Nat} {A B : Expr} {u : Level}
     (hfresh : Γ.fresh x = true)
     (hA     : HasType T Γ A (.sort u))
+    (hu     : u.paramsIn T.lps = true)
     (hB     : InhabitedProp T (.cdecl x A :: Γ) B) :
     InhabitedProp T Γ (.forallE A (Expr.abstractAt x 0 B)) := by
   rcases hB with ⟨hBsort, ⟨⟨pf, hpf⟩⟩⟩
   have hPiSort : HasType T Γ (.forallE A (Expr.abstractAt x 0 B)) (.sort .zero) :=
-    HasType.conv (HasType.forallE hfresh hA hBsort) (DefEq.sortEq (Level.imax_zero u))
+    HasType.conv (HasType.forallE hfresh hA hBsort)
+      (DefEq.sortEq (Level.imax_zero u) rfl (.sort (by simpa [Level.paramsIn, Level.params] using hu)))
   exact ⟨hPiSort, ⟨⟨.lam A (Expr.abstractAt x 0 pf), HasType.lam hfresh hA hpf⟩⟩⟩
 
 /-- Data/type prefix telescope instantiation (`a₁ : A₁, …, aₖ : Aₖ`) where arguments may be
 inspected by dependent types (`Expr.inst1 B a`). -/
 inductive InstDataPrefix (T : TCtx) (Γ : LCtx) : Expr → List Expr → Expr → Prop where
   | nil {ty : Expr} : InstDataPrefix T Γ ty [] ty
-  | cons {ty A B a : Expr} {as : List Expr} {outTy : Expr} :
-      DefEq T Γ ty (.forallE A B) →
+  | cons {ty A B a : Expr} {as : List Expr} {outTy : Expr} {u : Level} :
+      DefEq T Γ ty (.forallE A B) (.sort u) →
       HasType T Γ a A →
       InstDataPrefix T Γ (Expr.inst1 B a) as outTy →
       InstDataPrefix T Γ ty (a :: as) outTy
@@ -934,12 +1217,12 @@ inductive InstDataPrefix (T : TCtx) (Γ : LCtx) : Expr → List Expr → Expr �
 /-- Pure `Prop`-hypothesis discharge chain (`P₁ → … → Pₘ → Q`): each hypothesis `Pⱼ` is supplied
 purely as an `InhabitedProp` handle with **zero** proof-object AST! -/
 inductive DischargePropChain (T : TCtx) (Γ : LCtx) : Expr → List Expr → Expr → Prop where
-  | nil {ty Q : Expr} :
-      DefEq T Γ ty Q →
+  | nil {ty Q : Expr} {u : Level} :
+      DefEq T Γ ty Q (.sort u) →
       HasType T Γ Q (.sort .zero) →
       DischargePropChain T Γ ty [] Q
-  | cons {ty P R : Expr} {Ps : List Expr} {Q : Expr} :
-      DefEq T Γ ty (.forallE P R) →
+  | cons {ty P R : Expr} {Ps : List Expr} {Q : Expr} {u : Level} :
+      DefEq T Γ ty (.forallE P R) (.sort u) →
       R.bvarRange = 0 →
       InhabitedProp T Γ P →
       DischargePropChain T Γ R Ps Q →
@@ -1011,44 +1294,51 @@ def stdEqRecInstType (eqId eqReflId : Nat) (uMotive uEq : Level) : Expr :=
             (.forallE (Expr.mkApps (.const eqId [uEq]) [.bvar 4, .bvar 3, .bvar 0])
               (.app (.app (.bvar 3) (.bvar 1)) (.bvar 0)))))))
 
-/-- Environment `env` contains Lean's standard `Eq` and `Eq.rec` typing declarations
+/-- Type of `Eq.refl.{1}`: `∀ (α : Type) (a : α), Eq.{1} α a a`. -/
+def stdEqReflType (eqId : Nat) : Expr :=
+  .forallE (.sort (.succ .zero)) (.forallE (.bvar 0)
+    (Expr.mkApps (.const eqId [.succ .zero]) [.bvar 1, .bvar 0, .bvar 0]))
+
+/-- Environment `env` contains Lean's standard `Eq`, `Eq.refl` and `Eq.rec` typing declarations
 (verified against `synthBlock` on `PanZk.ZkLean.Teeth.E` in `teethE_hasStdEq`). -/
 def HasStdEq (env : Env) (eqId eqReflId eqRecId : Nat) : Prop :=
   (∃ eEq, env.find? eqId = some eEq ∧
     eEq.lparams.length = 1 ∧
     eEq.type.instLevels eEq.lparams [.succ .zero] =
       .forallE (.sort (.succ .zero)) (.forallE (.bvar 0) (.forallE (.bvar 1) (.sort .zero)))) ∧
+  (∃ eRefl, env.find? eqReflId = some eRefl ∧
+    eRefl.lparams.length = 1 ∧
+    eRefl.type.instLevels eRefl.lparams [.succ .zero] = stdEqReflType eqId) ∧
   (∃ eRec, env.find? eqRecId = some eRec ∧
     eRec.lparams.length = 2 ∧
     eRec.type.instLevels eRec.lparams [.zero, .succ .zero] =
       stdEqRecInstType eqId eqReflId .zero (.succ .zero))
 
 def checkStdEqB (env : Env) (eqId eqReflId eqRecId : Nat) : Bool :=
-  match env.find? eqId, env.find? eqRecId with
-  | some eEq, some eRec =>
+  match env.find? eqId, env.find? eqReflId, env.find? eqRecId with
+  | some eEq, some eRefl, some eRec =>
     (eEq.lparams.length == 1) &&
     (eEq.type.instLevels eEq.lparams [.succ .zero] ==
       .forallE (.sort (.succ .zero)) (.forallE (.bvar 0) (.forallE (.bvar 1) (.sort .zero)))) &&
+    ((eRefl.lparams.length == 1) &&
+      (eRefl.type.instLevels eRefl.lparams [.succ .zero] == stdEqReflType eqId)) &&
     (eRec.lparams.length == 2) &&
     (eRec.type.instLevels eRec.lparams [.zero, .succ .zero] ==
       stdEqRecInstType eqId eqReflId .zero (.succ .zero))
-  | _, _ => false
+  | _, _, _ => false
 
 theorem hasStdEq_of_checkStdEqB {env : Env} {eqId eqReflId eqRecId : Nat}
     (h : checkStdEqB env eqId eqReflId eqRecId = true) :
     HasStdEq env eqId eqReflId eqRecId := by
   unfold checkStdEqB at h
-  cases h1 : env.find? eqId with
-  | none => simp [h1] at h
-  | some eEq =>
-    cases h2 : env.find? eqRecId with
-    | none => simp [h1, h2] at h
-    | some eRec =>
-      simp only [h1, h2, Bool.and_eq_true, beq_iff_eq] at h
-      exact ⟨⟨eEq, h1, h.1.1.1, h.1.1.2⟩, ⟨eRec, h2, h.1.2, h.2⟩⟩
+  split at h
+  · rename_i eEq eRefl eRec h1 h2 h3
+    simp only [Bool.and_eq_true, beq_iff_eq] at h
+    exact ⟨⟨eEq, h1, h.1.1.1.1, h.1.1.1.2⟩, ⟨eRefl, h2, h.1.1.2.1, h.1.1.2.2⟩, ⟨eRec, h3, h.1.2, h.2⟩⟩
+  · contradiction
 
 theorem teethE_hasStdEq : HasStdEq PanZk.ZkLean.Teeth.E 10 11 12 :=
-  hasStdEq_of_checkStdEqB (by decide)
+  hasStdEq_of_checkStdEqB (by decide +kernel)
 
 private theorem foldl_freshId_ge :
     ∀ (Γ : LCtx) (acc : Nat),
@@ -1076,22 +1366,31 @@ theorem hasType_congr_type {T : TCtx} {Γ : LCtx} {e A B : Expr}
     (h : HasType T Γ e A) (heq : A = B) : HasType T Γ e B :=
   heq ▸ h
 
+theorem liftLoose_zero : ∀ (u : Expr) (c : Nat), Expr.liftLoose c 0 u = u
+  | .bvar i, c => by simp only [Expr.liftLoose, Nat.add_zero]; split <;> rfl
+  | .fvar _, _ | .sort _, _ | .const _ _, _ | .lit _, _ => rfl
+  | .app f a, c => by simp [Expr.liftLoose, liftLoose_zero f c, liftLoose_zero a c]
+  | .lam t b, c => by simp [Expr.liftLoose, liftLoose_zero t c, liftLoose_zero b (c + 1)]
+  | .forallE t b, c => by simp [Expr.liftLoose, liftLoose_zero t c, liftLoose_zero b (c + 1)]
+  | .letE t v b, c => by
+    simp [Expr.liftLoose, liftLoose_zero t c, liftLoose_zero v c, liftLoose_zero b (c + 1)]
+  | .proj _ _ e, c => by simp [Expr.liftLoose, liftLoose_zero e c]
+
 /-- **Motive-Free Propositional Transport (`inhabited_prop_eq_mp`):**
 Transports `InhabitedProp T Γ P` across `InhabitedProp T Γ (Eq.{1} Prop P Q)` directly into
 `InhabitedProp T Γ Q` using `Eq.rec.{0, 1}` with motive `fun (b : Prop) (_ : Eq.{1} Prop P b) => b`,
 collapsing `k`-step `simp`/`rw` cast chains from `18k` motive+application rows to `k + 1` rows! -/
 theorem inhabited_prop_eq_mp {T : TCtx} {Γ : LCtx} {eqId eqReflId eqRecId : Nat} {P Q : Expr}
     (hEqEnv : HasStdEq T.env eqId eqReflId eqRecId)
+    (hP0    : P.bvarRange = 0)
     (hQ     : HasType T Γ Q (.sort .zero))
+    (hQ0    : Q.bvarRange = 0)
     (heq    : InhabitedProp T Γ (mkEqProp eqId P Q))
     (hp     : InhabitedProp T Γ P) :
     InhabitedProp T Γ Q := by
-  obtain ⟨⟨eEq, hFindEq, hEqLen, hEqTy⟩, ⟨eRec, hFindRec, hRecLen, hRecTy⟩⟩ := hEqEnv
+  obtain ⟨⟨eEq, hFindEq, hEqLen, hEqTy⟩, ⟨eRefl, hFindRefl, hReflLen, hReflTy⟩, ⟨eRec, hFindRec, hRecLen, hRecTy⟩⟩ := hEqEnv
   rcases hp with ⟨hP, ⟨⟨pfP, hpfP⟩⟩⟩
   rcases heq with ⟨_, ⟨⟨pfEq, hpfEq⟩⟩⟩
-  have hP0 : P.bvarRange = 0 := hasType_subject_bvarRange_zero hP
-  have hQ0 : Q.bvarRange = 0 := hasType_subject_bvarRange_zero hQ
-  have hpfEq0 : pfEq.bvarRange = 0 := hasType_subject_bvarRange_zero hpfEq
   let base := Prover.freshId Γ
   let xP := base
   let xB := base + 1
@@ -1168,39 +1467,50 @@ theorem inhabited_prop_eq_mp {T : TCtx} {Γ : LCtx} {eqId eqReflId eqRecId : Nat
           (.sort .zero))) := by
     refine hasType_congr_type (HasType.app hMotiveFnClean hP) ?_
     simp [Expr.inst1, Expr.instAt, Expr.mkApps, hLiftP1]
-  have hMotiveBeta : ∀ (X H : Expr), X.bvarRange = 0 →
-      DefEq T Γ (.app (.app motiveP X) H) X := by
-    intro X H hX0
+  let step1Rhs : Expr :=
+    .lam (Expr.mkApps (.const eqId [.succ .zero]) [.sort .zero, P, .bvar 0]) (.bvar 1)
+  -- `(fun b _ => b) X H ≡ X : Prop`, each `β`-step at the type read off the previous one.
+  have hMotiveBeta : ∀ (X H : Expr), X.bvarRange = 0 → HasType T Γ X (.sort .zero) →
+      HasType T Γ H (mkEqProp eqId P X) →
+      DefEq T Γ (.app (.app motiveP X) H) X (.sort .zero) := by
+    intro X H hX0 hX hH
     have hLiftX0 : Expr.liftLoose 0 0 X = X := Expr.liftLoose_of_range_le X 0 0 (by omega)
     have hLiftX1 : Expr.liftLoose 0 1 X = X := Expr.liftLoose_of_range_le X 0 1 (by omega)
-    let step1Rhs : Expr :=
-      .lam (Expr.mkApps (.const eqId [.succ .zero]) [.sort .zero, P, .bvar 0]) (.bvar 1)
-    have hb1 : DefEq T Γ motiveP (.lam (.sort .zero) step1Rhs) := by
-      have hraw := DefEq.beta (T := T) (Γ := Γ) (ty := .sort .zero)
-        (b := .lam (.sort .zero)
-          (.lam (Expr.mkApps (.const eqId [.succ .zero]) [.sort .zero, .bvar 1, .bvar 0]) (.bvar 1)))
-        (a := P)
-      have heqR : Expr.inst1
-          (.lam (.sort .zero)
-            (.lam (Expr.mkApps (.const eqId [.succ .zero]) [.sort .zero, .bvar 1, .bvar 0]) (.bvar 1))) P =
-          .lam (.sort .zero) step1Rhs := by
-        simp [step1Rhs, Expr.inst1, Expr.instAt, Expr.mkApps, hLiftP1]
-      rwa [heqR] at hraw
+    have hb1 : DefEq T Γ motiveP (.lam (.sort .zero) step1Rhs)
+        (.forallE (.sort .zero)
+          (.forallE (Expr.mkApps (.const eqId [.succ .zero]) [.sort .zero, P, .bvar 0])
+            (.sort .zero))) := by
+      have hraw := DefEq.beta hMotiveFnClean hP
+      simp [Expr.inst1, Expr.instAt, Expr.mkApps, hLiftP1] at hraw
+      exact hraw
     let step2Rhs : Expr :=
       .lam (Expr.mkApps (.const eqId [.succ .zero]) [.sort .zero, P, X]) X
-    have hb2 : DefEq T Γ (.app (.lam (.sort .zero) step1Rhs) X) step2Rhs := by
-      have hraw := DefEq.beta (T := T) (Γ := Γ) (ty := .sort .zero) (b := step1Rhs) (a := X)
-      have heqR2 : Expr.inst1 step1Rhs X = step2Rhs := by
-        simp [step1Rhs, step2Rhs, Expr.inst1, Expr.instAt, Expr.mkApps,
-          Expr.instAt_of_range_le P 0 X (by omega), hLiftX0, hLiftX1]
-      rwa [heqR2] at hraw
-    have hb3 : DefEq T Γ (.app step2Rhs H) X := by
-      have hraw := DefEq.beta (T := T) (Γ := Γ)
-        (ty := Expr.mkApps (.const eqId [.succ .zero]) [.sort .zero, P, X]) (b := X) (a := H)
+    have hb1X : DefEq T Γ (.app motiveP X) (.app (.lam (.sort .zero) step1Rhs) X)
+        (.forallE (mkEqProp eqId P X) (.sort .zero)) := by
+      have hraw := DefEq.congApp hb1 (.refl hX)
+      simpa [mkEqProp, mkEqApp, Expr.inst1, Expr.instAt, Expr.mkApps,
+        Expr.instAt_of_range_le P 0 X (by omega), hLiftX0] using hraw
+    have hb2 : DefEq T Γ (.app (.lam (.sort .zero) step1Rhs) X) step2Rhs
+        (.forallE (mkEqProp eqId P X) (.sort .zero)) := by
+      have hraw := DefEq.beta hb1.right hX
+      simpa [step1Rhs, step2Rhs, mkEqProp, mkEqApp, Expr.inst1, Expr.instAt, Expr.mkApps,
+        Expr.instAt_of_range_le P 0 X (by omega), hLiftX0, hLiftX1] using hraw
+    have hb3 : DefEq T Γ (.app step2Rhs H) X (.sort .zero) := by
+      have hraw := DefEq.beta hb2.right hH
       rwa [inst1_of_bvarRange_zero hX0 H] at hraw
-    exact DefEq.trans
-      (DefEq.congApp (DefEq.trans (DefEq.congApp hb1 DefEq.refl) hb2) DefEq.refl)
-      hb3
+    exact .trans (.congApp (.trans hb1X hb2) (.refl hH)) hb3
+  have hReflP : HasType T Γ (Expr.mkApps (.const eqReflId [.succ .zero]) [.sort .zero, P])
+      (mkEqProp eqId P P) := by
+    have hc := HasType.const (T := T) (Γ := Γ) (us := [.succ .zero]) hFindRefl
+      (by simp [hReflLen]) (by rfl)
+    rw [hReflTy] at hc
+    have h1 : HasType T Γ (.app (.const eqReflId [.succ .zero]) (.sort .zero))
+        (.forallE (.sort .zero)
+          (Expr.mkApps (.const eqId [.succ .zero]) [.sort .zero, .bvar 0, .bvar 0])) :=
+      hasType_congr_type (HasType.app hc (hSort0 Γ)) rfl
+    refine hasType_congr_type (HasType.app h1 hP) ?_
+    simp [mkEqProp, mkEqApp, Expr.inst1, Expr.instAt, Expr.mkApps,
+      Expr.liftLoose_of_range_le P 0 0 (by omega)]
   have hRecConst : HasType T Γ (.const eqRecId [.zero, .succ .zero])
       (stdEqRecInstType eqId eqReflId .zero (.succ .zero)) := by
     have hc := HasType.const (T := T) (Γ := Γ) (us := [.zero, .succ .zero]) hFindRec
@@ -1234,7 +1544,8 @@ theorem inhabited_prop_eq_mp {T : TCtx} {Γ : LCtx} {eqId eqReflId eqRecId : Nat
     simp [Expr.inst1, Expr.instAt, Expr.mkApps, hLiftP1,
       Expr.liftLoose_of_range_le P 0 3 (by omega)]
   have hA3 := HasType.app hA2' hMotivePTy
-  have hMotiveP0 : motiveP.bvarRange = 0 := hasType_subject_bvarRange_zero hMotivePTy
+  have hMotiveP0 : motiveP.bvarRange = 0 := by
+    simp [motiveP, motiveFnExpr, Expr.bvarRange, Expr.mkApps, hP0]
   have hA3' : HasType T Γ
       (.app (.app (.app (.const eqRecId [.zero, .succ .zero]) (.sort .zero)) P) motiveP)
       (.forallE
@@ -1250,7 +1561,7 @@ theorem inhabited_prop_eq_mp {T : TCtx} {Γ : LCtx} {eqId eqReflId eqRecId : Nat
       Expr.liftLoose_of_range_le motiveP 0 3 (by omega)]
   have hMinor : HasType T Γ pfP
       (.app (.app motiveP P) (Expr.mkApps (.const eqReflId [.succ .zero]) [.sort .zero, P])) :=
-    HasType.conv hpfP (DefEq.symm (hMotiveBeta P _ hP0))
+    HasType.conv hpfP (DefEq.symm (hMotiveBeta P _ hP0 hP hReflP))
   have hA4 := HasType.app hA3' hMinor
   have hA4' : HasType T Γ
       (.app (.app (.app (.app (.const eqRecId [.zero, .succ .zero]) (.sort .zero)) P) motiveP) pfP)
@@ -1279,14 +1590,15 @@ theorem inhabited_prop_eq_mp {T : TCtx} {Γ : LCtx} {eqId eqReflId eqRecId : Nat
     simp [Expr.inst1, Expr.instAt,
       Expr.instAt_of_range_le motiveP 0 pfEq (by omega),
       Expr.instAt_of_range_le Q 0 pfEq (by omega),
-      Expr.liftLoose_of_range_le pfEq 0 0 (by omega)]
-  exact ⟨hQ, ⟨⟨_, HasType.conv hA6' (hMotiveBeta Q pfEq hQ0)⟩⟩⟩
+      liftLoose_zero]
+  exact ⟨hQ, ⟨⟨_, HasType.conv hA6' (hMotiveBeta Q pfEq hQ0 hQ hpfEq)⟩⟩⟩
 
 /-- Chain of `k` propositional rewrite equalities `P₀ = P₁ = … = Pₖ`. -/
 inductive PropEqChain (T : TCtx) (Γ : LCtx) (eqId : Nat) : Expr → List Expr → Expr → Prop where
   | refl {P : Expr} : PropEqChain T Γ eqId P [] P
   | step {P Q R : Expr} {rest : List Expr} :
       HasType T Γ Q (.sort .zero) →
+      Q.bvarRange = 0 →
       InhabitedProp T Γ (mkEqProp eqId P Q) →
       PropEqChain T Γ eqId Q rest R →
       PropEqChain T Γ eqId P (Q :: rest) R
@@ -1296,12 +1608,13 @@ theorem inhabited_prop_eq_chain {T : TCtx} {Γ : LCtx} {eqId eqReflId eqRecId : 
     {P R : Expr} {steps : List Expr}
     (hEqEnv : HasStdEq T.env eqId eqReflId eqRecId)
     (hchain : PropEqChain T Γ eqId P steps R)
+    (hP0    : P.bvarRange = 0)
     (hp     : InhabitedProp T Γ P) :
     InhabitedProp T Γ R := by
   induction hchain with
   | refl => exact hp
-  | step hQ heq _ ih =>
-    exact ih (inhabited_prop_eq_mp hEqEnv hQ heq hp)
+  | step hQ hQ0 heq _ ih =>
+    exact ih hQ0 (inhabited_prop_eq_mp hEqEnv hP0 hQ hQ0 heq hp)
 
 /-! ### Negative Teeth for M1 (Fordism Data-Witness Guard) & M4 (Goal-Level Monomorphization Trap) -/
 
@@ -1323,51 +1636,60 @@ def teethIsZeroFn : Expr :=
 
 def teethTCtx : TCtx := ⟨PanZk.ZkLean.Teeth.E, []⟩
 
+/-- `e : A` when the certificate the untrusted search proposes checks. -/
+theorem hasType_of_search {T : TCtx} {Γ : LCtx} {e A : Expr} (fuel : Nat)
+    (h : (Prover.proveL T.env T.lps false fuel Γ e A).bind (checkTy T Γ) = some (e, A)) :
+    HasType T Γ e A := by
+  obtain ⟨c, _, hc⟩ := Option.bind_eq_some_iff.1 h
+  exact checkTy_sound T Γ c e A hc
+
+/-- `a ≡ b : A` when the certificate the untrusted search proposes checks. -/
+theorem defEq_of_search {T : TCtx} {Γ : LCtx} {a b A : Expr} (fuel : Nat)
+    (h : (Prover.equate T.env T.lps fuel Γ a b).bind (checkConv T Γ) = some (a, b, A)) :
+    DefEq T Γ a b A := by
+  obtain ⟨c, _, hc⟩ := Option.bind_eq_some_iff.1 h
+  exact checkConv_sound T Γ c a b A hc
+
 theorem teeth_zero_and_one_inhabit_nat :
     HasType teethTCtx [] teethZero teethNat ∧
     HasType teethTCtx [] teethOne teethNat ∧
-    HasType teethTCtx [] teethNat (.sort (.succ .zero)) := by
-  refine ⟨?_, ?_, ?_⟩
-  · exact checkTy_sound teethTCtx [] (.const 2 []) teethZero teethNat (by decide)
-  · exact checkTy_sound teethTCtx []
-      (.app (.const 3 []) (.refl (.forallE teethNat teethNat)) (.const 2 []) (.refl teethNat))
-      teethOne teethNat (by decide)
-  · exact checkTy_sound teethTCtx [] (.const 1 []) teethNat (.sort (.succ .zero)) (by decide)
+    HasType teethTCtx [] teethNat (.sort (.succ .zero)) :=
+  ⟨hasType_of_search 20 (by decide +kernel), hasType_of_search 20 (by decide +kernel),
+    hasType_of_search 20 (by decide +kernel)⟩
+
+/-- `IsZero : Nat → Prop`. -/
+theorem teeth_isZeroFn_type :
+    HasType teethTCtx [] teethIsZeroFn (.forallE teethNat (.sort .zero)) :=
+  hasType_of_search 30 (by decide +kernel)
 
 theorem teeth_isZero_zero_inhabited :
     InhabitedProp teethTCtx [] (.app teethIsZeroFn teethZero) := by
-  let cSort := match Prover.sortC PanZk.ZkLean.Teeth.E [] 30 [] (.app teethIsZeroFn teethZero) with
-    | some (ct, cc, _) => (ct, cc)
-    | none => default
   have hSort : HasType teethTCtx [] (.app teethIsZeroFn teethZero) (.sort .zero) :=
-    checkSort_sound teethTCtx [] (.app teethIsZeroFn teethZero) cSort .zero (by decide)
-  let cIota := (Prover.defeqC PanZk.ZkLean.Teeth.E 30 [] teethTrue (.app teethIsZeroFn teethZero)).getD default
-  have hConv : DefEq teethTCtx [] teethTrue (.app teethIsZeroFn teethZero) :=
-    checkConv_sound teethTCtx [] cIota teethTrue (.app teethIsZeroFn teethZero) (by decide)
+    .app teeth_isZeroFn_type teeth_zero_and_one_inhabit_nat.1
   let pfTrue : Expr := .lam teethFalse (.bvar 0)
-  let cTrue := (Prover.infer PanZk.ZkLean.Teeth.E [] 20 [] pfTrue).getD default
-  have hPfTrue : HasType teethTCtx [] pfTrue teethTrue :=
-    checkTy_sound teethTCtx [] cTrue pfTrue teethTrue (by decide)
-  exact ⟨hSort, ⟨⟨pfTrue, HasType.conv hPfTrue hConv⟩⟩⟩
+  have hPf : HasType teethTCtx [] pfTrue (.app teethIsZeroFn teethZero) :=
+    hasType_of_search 30 (by decide +kernel)
+  exact ⟨hSort, ⟨⟨pfTrue, hPf⟩⟩⟩
 
 theorem teeth_isZero_one_reduces_to_false :
-    DefEq teethTCtx [] (.app teethIsZeroFn teethOne) teethFalse ∧
+    DefEq teethTCtx [] (.app teethIsZeroFn teethOne) teethFalse (.sort .zero) ∧
     HasType teethTCtx [] teethFalse (.sort .zero) := by
-  let cIota := (Prover.defeqC PanZk.ZkLean.Teeth.E 30 [] (.app teethIsZeroFn teethOne) teethFalse).getD default
-  refine ⟨checkConv_sound teethTCtx [] cIota (.app teethIsZeroFn teethOne) teethFalse (by decide), ?_⟩
-  exact checkTy_sound teethTCtx [] (.const 20 []) teethFalse (.sort .zero) (by decide)
+  have h : DefEq teethTCtx [] (.app teethIsZeroFn teethOne) teethFalse (.sort .zero) :=
+    .convType (A := .app (.lam teethNat (.sort .zero)) teethOne) (u := .succ .zero)
+      (defEq_of_search 30 (by decide +kernel)) (defEq_of_search 30 (by decide +kernel))
+  exact ⟨h, h.right⟩
 
 /-- **M1 Negative Tooth — Fordism Data-Level `Type u` (`u ≥ 1`) Witness Non-Erasure:**
 `teethZero` and `teethOne` both inhabit `Nat : Type 0` (`Sort 1`, `u = 1 ≥ 1`), so erasing `Type 0`
-witnesses to mere inhabitation (or applying `ProofIrrel` `DefEq teethZero teethOne` at `u = 1`)
+witnesses to mere inhabitation (or applying `ProofIrrel` at `u = 1`, `0 ≡ 1 : Nat`)
 allows transporting `InhabitedProp (IsZero 0)` into **`InhabitedProp False`**! -/
 theorem tooth_fordism_data_witness_cannot_erase
-    (hDataIrrel : DefEq teethTCtx [] teethZero teethOne) :
+    (hDataIrrel : DefEq teethTCtx [] teethZero teethOne teethNat) :
     InhabitedProp teethTCtx [] teethFalse := by
   obtain ⟨_, ⟨⟨pf0, hpf0⟩⟩⟩ := teeth_isZero_zero_inhabited
   obtain ⟨hOneToFalse, hFalseSort⟩ := teeth_isZero_one_reduces_to_false
-  have hCong : DefEq teethTCtx [] (.app teethIsZeroFn teethZero) (.app teethIsZeroFn teethOne) :=
-    DefEq.congApp DefEq.refl hDataIrrel
+  have hCong : DefEq teethTCtx [] (.app teethIsZeroFn teethZero) (.app teethIsZeroFn teethOne)
+      (.sort .zero) := .congApp (.refl teeth_isZeroFn_type) hDataIrrel
   exact ⟨hFalseSort, ⟨⟨pf0, HasType.conv hpf0 (DefEq.trans hCong hOneToFalse)⟩⟩⟩
 
 /-- Polymorphic goal schema `Φ(v) := ∀ (A : Sort v) (x y : A), Eq.{v} A x y` (`§5.1` Case B). -/
@@ -1382,11 +1704,8 @@ Instantiating universe parameter `v ↦ 0` turns `Φ(v)` into `∀ (A : Prop) (x
 which is a genuine theorem of `PanZk.ZkLean` proved via `DefEq.proofIrrel` + `Eq.refl`. -/
 theorem phiGoal_zero_provable :
     InhabitedProp teethTCtx [] (phiGoal .zero) := by
-  let cPhiSort := (Prover.infer PanZk.ZkLean.Teeth.E [] 30 [] (phiGoal .zero)).getD default
-  have hPhiSort : HasType teethTCtx [] (phiGoal .zero) (.sort .zero) := by
-    have h1 := checkTy_sound teethTCtx [] cPhiSort (phiGoal .zero)
-      (.sort (.imax (.succ .zero) (.imax .zero (.imax .zero .zero)))) (by decide)
-    exact HasType.conv h1 (DefEq.sortEq (by decide))
+  have hPhiSort : HasType teethTCtx [] (phiGoal .zero) (.sort .zero) :=
+    hasType_of_search 30 (by decide +kernel)
   let Γ₁ : LCtx := [.cdecl 0 (.sort .zero)]
   let Γ₂ : LCtx := .cdecl 1 (.fvar 0) :: Γ₁
   let Γ₃ : LCtx := .cdecl 2 (.fvar 0) :: Γ₂
@@ -1396,13 +1715,14 @@ theorem phiGoal_zero_provable :
     HasType.fvar (d := .cdecl 1 (.fvar 0)) (by decide)
   have hy_3 : HasType teethTCtx Γ₃ (.fvar 2) (.fvar 0) :=
     HasType.fvar (d := .cdecl 2 (.fvar 0)) (by decide)
-  have hPI : DefEq teethTCtx Γ₃ (.fvar 1) (.fvar 2) := DefEq.proofIrrel hA_3 hx_3 hy_3
+  have hPI : DefEq teethTCtx Γ₃ (.fvar 1) (.fvar 2) (.fvar 0) := DefEq.proofIrrel hA_3 hx_3 hy_3
   let reflTerm : Expr := Expr.mkApps (.const 11 [.zero]) [.fvar 0, .fvar 1]
-  let cRefl := (Prover.infer PanZk.ZkLean.Teeth.E [] 20 Γ₃ reflTerm).getD default
   have hRefl : HasType teethTCtx Γ₃ reflTerm (mkEqApp 10 .zero (.fvar 0) (.fvar 1) (.fvar 1)) :=
-    checkTy_sound teethTCtx Γ₃ cRefl reflTerm _ (by decide)
+    hasType_of_search 20 (by decide +kernel)
+  have hEqX : HasType teethTCtx Γ₃ (Expr.mkApps (.const 10 [.zero]) [.fvar 0, .fvar 1])
+      (.forallE (.fvar 0) (.sort .zero)) := hasType_of_search 20 (by decide +kernel)
   have hEqXY : HasType teethTCtx Γ₃ reflTerm (mkEqApp 10 .zero (.fvar 0) (.fvar 1) (.fvar 2)) :=
-    HasType.conv hRefl (DefEq.congApp DefEq.refl hPI)
+    HasType.conv hRefl (DefEq.congApp (.refl hEqX) hPI)
   have hA_1 : HasType teethTCtx Γ₁ (.fvar 0) (.sort .zero) :=
     HasType.fvar (d := .cdecl 0 (.sort .zero)) (by decide)
   have hA_2 : HasType teethTCtx Γ₂ (.fvar 0) (.sort .zero) :=
@@ -1444,7 +1764,7 @@ theorem phiGoal_one_derives_false
     .forallE eq01Ty (.forallE (.app teethIsZeroFn teethZero) teethFalse)
   let cTrans := (Prover.valueC PanZk.ZkLean.Teeth.E [] 40 transTy transVal).getD default
   have hTransOk : (checkValue PanZk.ZkLean.Teeth.E 999 [] transTy transVal cTrans).isSome = true := by
-    decide
+    decide +kernel
   obtain ⟨u, hu⟩ := Option.isSome_iff_exists.1 hTransOk
   have hTransTy : HasType teethTCtx [] transVal transTy :=
     (checkValue_sound PanZk.ZkLean.Teeth.E 999 [] transTy transVal cTrans u hu).2.1
@@ -1478,16 +1798,6 @@ def psubst (depth : Nat) (σ : List Expr) : Expr → Expr
   | .forallE ty b => .forallE (psubst depth σ ty) (psubst (depth + 1) σ b)
   | .letE ty v b => .letE (psubst depth σ ty) (psubst depth σ v) (psubst (depth + 1) σ b)
   | .proj s idx e => .proj s idx (psubst depth σ e)
-
-theorem liftLoose_zero : ∀ (u : Expr) (c : Nat), Expr.liftLoose c 0 u = u
-  | .bvar i, c => by simp only [Expr.liftLoose, Nat.add_zero]; split <;> rfl
-  | .fvar _, _ | .sort _, _ | .const _ _, _ | .lit _, _ => rfl
-  | .app f a, c => by simp [Expr.liftLoose, liftLoose_zero f c, liftLoose_zero a c]
-  | .lam t b, c => by simp [Expr.liftLoose, liftLoose_zero t c, liftLoose_zero b (c + 1)]
-  | .forallE t b, c => by simp [Expr.liftLoose, liftLoose_zero t c, liftLoose_zero b (c + 1)]
-  | .letE t v b, c => by
-    simp [Expr.liftLoose, liftLoose_zero t c, liftLoose_zero v c, liftLoose_zero b (c + 1)]
-  | .proj _ _ e, c => by simp [Expr.liftLoose, liftLoose_zero e c]
 
 theorem psubst_nil : ∀ (e : Expr) (depth : Nat), psubst depth [] e = e
   | .bvar i, depth => by simp only [psubst, List.getElem?_nil, List.length_nil, Nat.sub_zero]; split <;> rfl
@@ -1637,29 +1947,6 @@ theorem abstractAt_instAt_cancel (x : Nat) :
     simp only [Expr.hasFVarId] at hfv
     simp [Expr.instAt, Expr.abstractAt, abstractAt_instAt_cancel x e c hr hfv]
 
-/-- **Universal 3-Step Untyped `β`-Substitution Congruence (`defEq_inst1_right`):**
-In `PanZk.ZkLean.DefEq`, `inst1 b a ≡ (λ _. b) a ≡ (λ _. b) a' ≡ inst1 b a'` converts the
-argument of `Expr.inst1` in 3 constructors without induction on `b`! -/
-theorem defEq_inst1_right {T : TCtx} {Γ : LCtx} (b : Expr) {a a' : Expr}
-    (ha : DefEq T Γ a a') : DefEq T Γ (Expr.inst1 b a) (Expr.inst1 b a') :=
-  DefEq.trans (DefEq.symm (DefEq.beta (ty := .sort .zero)))
-    (DefEq.trans (DefEq.congApp DefEq.refl ha) (DefEq.beta (ty := .sort .zero)))
-
-/-- Pointwise `DefEq` over argument spines. -/
-inductive ExprListDefEq (T : TCtx) (Γ : LCtx) : List Expr → List Expr → Prop where
-  | nil : ExprListDefEq T Γ [] []
-  | cons {a b : Expr} {as bs : List Expr} :
-      DefEq T Γ a b →
-      ExprListDefEq T Γ as bs →
-      ExprListDefEq T Γ (a :: as) (b :: bs)
-
-theorem defEq_mkApps_congr {T : TCtx} {Γ : LCtx} {f f' : Expr} {as bs : List Expr}
-    (hf : DefEq T Γ f f') (h : ExprListDefEq T Γ as bs) :
-    DefEq T Γ (Expr.mkApps f as) (Expr.mkApps f' bs) := by
-  induction h generalizing f f' with
-  | nil => exact hf
-  | cons ha _ ih => exact ih (DefEq.congApp hf ha)
-
 /-- **0-Sponge Arena-Closure Runtime Value (`ClosVal`):**
 Models Grégoire–Leroy (`ICFP '02`) symbolic weak values augmented with Hackett–Hutton (`POPL '19`)
 Clairvoyant demand-bit skipping (`skipped`) and `O(1)` arena expression thunks (`lazyThunk`). -/
@@ -1674,7 +1961,7 @@ inductive ClosVal where
   | litNat (n : Nat)
   /-- Clairvoyant skipped binding (`demand = false`): `rawExpr` is **never evaluated** and **never
       hashed**, and cannot be forced (`skipped_blocks_force`). `(rawExpr, env)` is purely ghost
-      logical data denoting `psubst 0 env rawExpr` for sound `DefEq.beta` quotation! -/
+      logical data denoting `psubst 0 env rawExpr` for `RawConv.beta` quotation. -/
   | skipped (rawExpr : Expr) (env : List ClosVal)
   /-- Deferred lazy arena thunk `(expr, env)` (`VAL_THUNK`): forced on demand by `ForceClos`, or
       short-circuited in `O(1)` when two thunks share the same arena `(expr, env)`! -/
@@ -1881,31 +2168,34 @@ theorem demanded_arg_not_skipped {T : TCtx} {Γ : LCtx} {ty a : Expr} {v : ClosV
   | appNeut hf _ => cases hf
   | appIota hf _ _ _ _ _ _ _ => cases hf
 
-/-! ### `EvalClos` & `ClosEquiv` Soundness into Unmodified `PanZk.ZkLean.DefEq` -/
+/-! ### What `EvalClos` and `ClosEquiv` establish: `RawConv`
+
+Evaluation carries no types, so its results are untyped conversions. A kernel equation needs a
+typed certificate (`Prover.equate`, or `elabT` over the steps the evaluator took). -/
 
 mutual
 theorem bindClos_sound {T : TCtx} {Γ : LCtx} :
     ∀ {demand : Bool} {ρ : List ClosVal} {a : Expr} {v : ClosVal},
       BindClos T Γ demand ρ a v →
-      DefEq T Γ (psubst 0 (closListToExpr ρ) a) v.toExpr
-  | false, _, _, _, .skip => DefEq.refl
+      RawConv T Γ (psubst 0 (closListToExpr ρ) a) v.toExpr
+  | false, _, _, _, .skip => RawConv.refl
   | true, _, _, _, .strict hev => evalClos_sound hev
-  | true, _, _, _, .thunk => DefEq.refl
+  | true, _, _, _, .thunk => RawConv.refl
 
 theorem forceClos_sound {T : TCtx} {Γ : LCtx} :
     ∀ {entry v : ClosVal},
       ForceClos T Γ entry v →
-      DefEq T Γ entry.toExpr v.toExpr
-  | _, _, .valClos => DefEq.refl
-  | _, _, .valCtor => DefEq.refl
-  | _, _, .valNeut => DefEq.refl
-  | _, _, .valLit => DefEq.refl
+      RawConv T Γ entry.toExpr v.toExpr
+  | _, _, .valClos => RawConv.refl
+  | _, _, .valCtor => RawConv.refl
+  | _, _, .valNeut => RawConv.refl
+  | _, _, .valLit => RawConv.refl
   | _, _, .forceThunk hev => evalClos_sound hev
 
 theorem evalClos_sound {T : TCtx} {Γ : LCtx} :
     ∀ {ρ : List ClosVal} {e : Expr} {v : ClosVal},
       EvalClos T Γ ρ e v →
-      DefEq T Γ (psubst 0 (closListToExpr ρ) e) v.toExpr
+      RawConv T Γ (psubst 0 (closListToExpr ρ) e) v.toExpr
   | ρ, .bvar i, _, @EvalClos.bvar _ _ _ _ entry _ hget hforce => by
     have hmap : (closListToExpr ρ)[i]? = some entry.toExpr := by
       rw [closListToExpr_getElem?, hget]; rfl
@@ -1913,28 +2203,28 @@ theorem evalClos_sound {T : TCtx} {Γ : LCtx} :
       simp [psubst, hmap, liftLoose_zero]
     rw [hps]
     exact forceClos_sound hforce
-  | _, .fvar _, _, .fvarNeut => DefEq.refl
+  | _, .fvar _, _, .fvarNeut => RawConv.refl
   | _, .fvar _, _, .fvarZeta hfind hev => by
     have h0 := evalClos_sound hev
     rw [closListToExpr_nil, psubst_nil] at h0
-    exact DefEq.trans (DefEq.zetaFVar hfind) h0
-  | _, .sort _, _, .sort => DefEq.refl
-  | _, .const _ _, _, .constCtor => DefEq.refl
-  | _, .const _ _, _, .constOpaque => DefEq.refl
+    exact RawConv.trans (RawConv.zetaFVar hfind) h0
+  | _, .sort _, _, .sort => RawConv.refl
+  | _, .const _ _, _, .constCtor => RawConv.refl
+  | _, .const _ _, _, .constOpaque => RawConv.refl
   | _, .const _ _, _, .constDelta hdef hlen hev => by
     have h0 := evalClos_sound hev
     rw [closListToExpr_nil, psubst_nil] at h0
-    exact DefEq.trans (DefEq.delta hdef hlen) h0
-  | _, .lit (.natVal _), _, .lit => DefEq.refl
-  | _, .lam _ _, _, .lam => DefEq.refl
-  | _, .forallE _ _, _, .forallE => DefEq.refl
+    exact RawConv.trans (RawConv.delta hdef hlen) h0
+  | _, .lit (.natVal _), _, .lit => RawConv.refl
+  | _, .lam _ _, _, .lam => RawConv.refl
+  | _, .forallE _ _, _, .forallE => RawConv.refl
   | ρ, .letE _ _ body, _, .letE hbind hbody => by
     have hb := bindClos_sound hbind
     have hbd := evalClos_sound hbody
     simp only [closListToExpr_cons] at hbd
     rw [← instAt_psubst_succ _ _ body 0] at hbd
-    exact DefEq.trans DefEq.zetaLet
-      (DefEq.trans (defEq_inst1_right (psubst 1 (closListToExpr ρ) body) hb) hbd)
+    exact RawConv.trans RawConv.zetaLet
+      (RawConv.trans (RawConv.inst1_right (psubst 1 (closListToExpr ρ) body) hb) hbd)
   | _, .app _ _, _, .appBeta hf hbind hbody => by
     have ihf := evalClos_sound hf
     have ihb := bindClos_sound hbind
@@ -1942,19 +2232,19 @@ theorem evalClos_sound {T : TCtx} {Γ : LCtx} :
     simp only [ClosVal.toExpr] at ihf
     simp only [closListToExpr_cons] at ihbody
     rw [← instAt_psubst_succ _ _ _ 0] at ihbody
-    exact DefEq.trans (DefEq.congApp ihf ihb) (DefEq.trans DefEq.beta ihbody)
+    exact RawConv.trans (RawConv.congApp ihf ihb) (RawConv.trans RawConv.beta ihbody)
   | _, .app _ _, _, .appCtor hf hbind => by
     have ihf := evalClos_sound hf
     have ihb := bindClos_sound hbind
     simp only [ClosVal.toExpr, closListToExpr_append, closListToExpr_cons, closListToExpr_nil,
       mkApps_append, Expr.mkApps] at ihf ⊢
-    exact DefEq.congApp ihf ihb
+    exact RawConv.congApp ihf ihb
   | _, .app _ _, _, .appNeut hf hbind => by
     have ihf := evalClos_sound hf
     have ihb := bindClos_sound hbind
     simp only [ClosVal.toExpr, closListToExpr_append, closListToExpr_cons, closListToExpr_nil,
       mkApps_append, Expr.mkApps] at ihf ⊢
-    exact DefEq.congApp ihf ihb
+    exact RawConv.congApp ihf ihb
   | ρ, .app f major, _,
     @EvalClos.appIota _ _ _ _ _ r k us cus lps ri rule pre cargs _
       hf hmaj hrec hrule hlen hpren hcargn hrhs => by
@@ -1963,17 +2253,17 @@ theorem evalClos_sound {T : TCtx} {Γ : LCtx} :
     have ihr := evalClos_sound hrhs
     rw [closListToExpr_nil, psubst_nil] at ihr
     simp only [ClosVal.toExpr] at ihf ihm
-    have happ : DefEq T Γ (psubst 0 (closListToExpr ρ) (.app f major))
+    have happ : RawConv T Γ (psubst 0 (closListToExpr ρ) (.app f major))
         (Expr.mkApps (.const r us)
           (closListToExpr pre ++ [Expr.mkApps (.const k cus) (closListToExpr cargs)])) := by
       simp only [psubst, mkApps_append, Expr.mkApps]
-      exact DefEq.congApp ihf ihm
-    have hiota := DefEq.iota (T := T) (Γ := Γ) (pre := closListToExpr pre) (k := k) (cus := cus)
+      exact RawConv.congApp ihf ihm
+    have hiota := RawConv.iota (T := T) (Γ := Γ) (pre := closListToExpr pre) (k := k) (cus := cus)
       (cargs := closListToExpr cargs) (extra := []) hrec hrule hlen
       (by rw [closListToExpr_length]; exact hpren)
       (by rw [closListToExpr_length]; exact hcargn)
     simp only [List.append_nil, closListToExpr_append, closListToExpr_take, closListToExpr_drop] at ihr hiota
-    exact DefEq.trans happ (DefEq.trans hiota ihr)
+    exact RawConv.trans happ (RawConv.trans hiota ihr)
   | ρ, .proj s idx e, _,
     @EvalClos.projStruct _ _ _ _ _ k _ cus cargs info fieldVal _ he hstr hget hforce => by
     have ihe := evalClos_sound he
@@ -1981,10 +2271,10 @@ theorem evalClos_sound {T : TCtx} {Γ : LCtx} :
     simp only [ClosVal.toExpr] at ihe
     have hgetExpr : (closListToExpr cargs)[info.nparams + idx]? = some fieldVal.toExpr := by
       rw [closListToExpr_getElem?, hget]; rfl
-    exact DefEq.trans (DefEq.congProj ihe)
-      (DefEq.trans (DefEq.projStruct hstr hgetExpr) ihf)
+    exact RawConv.trans (RawConv.congProj ihe)
+      (RawConv.trans (RawConv.projStruct hstr hgetExpr) ihf)
   | _, .proj _ _ _, _, .projNeut he =>
-    DefEq.congProj (evalClos_sound he)
+    RawConv.congProj (evalClos_sound he)
 end
 
 mutual
@@ -2009,7 +2299,7 @@ inductive ClosEquiv (T : TCtx) : LCtx → ClosVal → ClosVal → Prop where
       ClosEquivList T Γ args₁ args₂ →
       ClosEquiv T Γ (.ctor c us₁ args₁) (.ctor c us₂ args₂)
   | neutEq {Γ : LCtx} {h₁ h₂ : Expr} {args₁ args₂ : List ClosVal} :
-      DefEq T Γ h₁ h₂ →
+      RawConv T Γ h₁ h₂ →
       ClosEquivList T Γ args₁ args₂ →
       ClosEquiv T Γ (.neut h₁ args₁) (.neut h₂ args₂)
   | forceBoth {Γ : LCtx} {t₁ t₂ v₁ v₂ : ClosVal} :
@@ -2051,55 +2341,54 @@ mutual
 theorem closEquiv_sound {T : TCtx} :
     ∀ {Γ : LCtx} {v₁ v₂ : ClosVal},
       ClosEquiv T Γ v₁ v₂ →
-      DefEq T Γ v₁.toExpr v₂.toExpr
-  | _, _, _, .sameDenotation h => h ▸ DefEq.refl
-  | _, _, _, .symm h => DefEq.symm (closEquiv_sound h)
-  | _, _, _, .trans h₁ h₂ => DefEq.trans (closEquiv_sound h₁) (closEquiv_sound h₂)
-  | _, _, _, .litEq => DefEq.refl
+      RawConv T Γ v₁.toExpr v₂.toExpr
+  | _, _, _, .sameDenotation h => h ▸ RawConv.refl
+  | _, _, _, .symm h => RawConv.symm (closEquiv_sound h)
+  | _, _, _, .trans h₁ h₂ => RawConv.trans (closEquiv_sound h₁) (closEquiv_sound h₂)
+  | _, _, _, .litEq => RawConv.refl
   | _, _, _, .ctorEq hlvls hargs =>
-    defEq_mkApps_congr (DefEq.constLevels hlvls) (closEquivList_sound hargs)
+    RawConv.mkApps (RawConv.constLevels hlvls) (closEquivList_sound hargs)
   | _, _, _, .neutEq hhead hargs =>
-    defEq_mkApps_congr hhead (closEquivList_sound hargs)
+    RawConv.mkApps hhead (closEquivList_sound hargs)
   | _, _, _, .forceBoth hf₁ hf₂ heq =>
-    DefEq.trans (forceClos_sound hf₁)
-      (DefEq.trans (closEquiv_sound heq) (DefEq.symm (forceClos_sound hf₂)))
+    RawConv.trans (forceClos_sound hf₁)
+      (RawConv.trans (closEquiv_sound heq) (RawConv.symm (forceClos_sound hf₂)))
   | _, _, _, .closLam hfresh hr₁ hr₂ hfv₁ hfv₂ hevA₁ hevA₂ heqA hevb₁ hevb₂ heqb => by
-    have hDom : DefEq T _ (psubst 0 _ _) (psubst 0 _ _) :=
-      DefEq.trans (evalClos_sound hevA₁)
-        (DefEq.trans (closEquiv_sound heqA) (DefEq.symm (evalClos_sound hevA₂)))
+    have hDom : RawConv T _ (psubst 0 _ _) (psubst 0 _ _) :=
+      RawConv.trans (evalClos_sound hevA₁)
+        (RawConv.trans (closEquiv_sound heqA) (RawConv.symm (evalClos_sound hevA₂)))
     have hb₁ := evalClos_sound hevb₁
     have hb₂ := evalClos_sound hevb₂
     simp only [closListToExpr_cons, ClosVal.toExpr, closListToExpr_nil, Expr.mkApps] at hb₁ hb₂
     rw [← instAt_psubst_succ (.fvar _) _ _ 0] at hb₁ hb₂
-    have hBody := DefEq.trans hb₁ (DefEq.trans (closEquiv_sound heqb) (DefEq.symm hb₂))
-    have hCong := DefEq.congLam hfresh hDom hBody
+    have hBody := RawConv.trans hb₁ (RawConv.trans (closEquiv_sound heqb) (RawConv.symm hb₂))
+    have hCong := RawConv.congLam hfresh hDom hBody
     rw [abstractAt_instAt_cancel _ _ 0 hr₁ hfv₁,
         abstractAt_instAt_cancel _ _ 0 hr₂ hfv₂] at hCong
     exact hCong
-  | _, _, _, .proofIrrel hP h₁ h₂ => DefEq.proofIrrel hP h₁ h₂
+  | _, _, _, .proofIrrel hP h₁ h₂ => RawConv.proofIrrel hP h₁ h₂
 
 theorem closEquivList_sound {T : TCtx} :
     ∀ {Γ : LCtx} {vs₁ vs₂ : List ClosVal},
       ClosEquivList T Γ vs₁ vs₂ →
-      ExprListDefEq T Γ (closListToExpr vs₁) (closListToExpr vs₂)
-  | _, [], [], .nil => ExprListDefEq.nil
+      RawConvList T Γ (closListToExpr vs₁) (closListToExpr vs₂)
+  | _, [], [], .nil => RawConvList.nil
   | _, _ :: _, _ :: _, .cons h hs =>
-    ExprListDefEq.cons (closEquiv_sound h) (closEquivList_sound hs)
+    RawConvList.cons (closEquiv_sound h) (closEquivList_sound hs)
 end
 
-/-- **Master Closure-`NbE` Conversion Soundness Theorem (`evalClos_defEq_sound`):**
-If `e₁` evaluates via 0-sponge arena closures (with Clairvoyant demand-bit skipping) to `v₁`,
-`e₂` evaluates to `v₂`, and `ClosEquiv T Γ v₁ v₂` holds, then `DefEq T Γ e₁ e₂` holds in
-`PanZk.ZkLean`'s unmodified kernel specification! -/
-theorem evalClos_defEq_sound (T : TCtx) (Γ : LCtx) {e₁ e₂ : Expr} {v₁ v₂ : ClosVal}
+/-- If `e₁` evaluates over arena closures (with Clairvoyant demand-bit skipping) to `v₁`, `e₂` to
+`v₂`, and `ClosEquiv T Γ v₁ v₂` holds, then untyped computation joins `e₁` and `e₂`. This is not an
+equation of the kernel: `e₁` and `e₂` need not be typed. -/
+theorem evalClos_rawConv_sound (T : TCtx) (Γ : LCtx) {e₁ e₂ : Expr} {v₁ v₂ : ClosVal}
     (hev₁ : EvalClos T Γ [] e₁ v₁)
     (hev₂ : EvalClos T Γ [] e₂ v₂)
     (heq  : ClosEquiv T Γ v₁ v₂) :
-    DefEq T Γ e₁ e₂ := by
+    RawConv T Γ e₁ e₂ := by
   have h₁ := evalClos_sound hev₁
   have h₂ := evalClos_sound hev₂
   rw [closListToExpr_nil, psubst_nil] at h₁ h₂
-  exact DefEq.trans h₁ (DefEq.trans (closEquiv_sound heq) (DefEq.symm h₂))
+  exact RawConv.trans h₁ (RawConv.trans (closEquiv_sound heq) (RawConv.symm h₂))
 
 /-! ### 0-Sponge `SemDsl` CEK Closure-Step Region (`zlClosEvalSrc`) & `sem_vcgen` Proof -/
 
@@ -2299,7 +2588,9 @@ end PanZk.ZkLean.ClosureNbeAndPropErasure
   PanZk.ZkLean.ClosureNbeAndPropErasure.swar128OfLevel_eq_pack
   PanZk.ZkLean.ClosureNbeAndPropErasure.level_equiv_iff_swar128_eq
   PanZk.ZkLean.ClosureNbeAndPropErasure.zlLevelSwar128Eq_eval_sound
-  PanZk.ZkLean.ClosureNbeAndPropErasure.hasType_subject_bvarRange_zero
+  PanZk.ZkLean.ClosureNbeAndPropErasure.defEq_closed
+  PanZk.ZkLean.ClosureNbeAndPropErasure.hasType_closed
+  PanZk.ZkLean.ClosureNbeAndPropErasure.teethE_closed
   PanZk.ZkLean.ClosureNbeAndPropErasure.inhabited_mp
   PanZk.ZkLean.ClosureNbeAndPropErasure.inhabited_forall_intro
   PanZk.ZkLean.ClosureNbeAndPropErasure.inhabited_cite_telescope
@@ -2311,13 +2602,12 @@ end PanZk.ZkLean.ClosureNbeAndPropErasure
   PanZk.ZkLean.ClosureNbeAndPropErasure.phiGoal_one_derives_false
   PanZk.ZkLean.ClosureNbeAndPropErasure.instAt_psubst_succ
   PanZk.ZkLean.ClosureNbeAndPropErasure.abstractAt_instAt_cancel
-  PanZk.ZkLean.ClosureNbeAndPropErasure.defEq_inst1_right
   PanZk.ZkLean.ClosureNbeAndPropErasure.skipped_blocks_force
   PanZk.ZkLean.ClosureNbeAndPropErasure.clairvoyant_beta_skip_unused
   PanZk.ZkLean.ClosureNbeAndPropErasure.demanded_arg_not_skipped
   PanZk.ZkLean.ClosureNbeAndPropErasure.evalClos_sound
   PanZk.ZkLean.ClosureNbeAndPropErasure.closEquiv_sound
-  PanZk.ZkLean.ClosureNbeAndPropErasure.evalClos_defEq_sound
+  PanZk.ZkLean.ClosureNbeAndPropErasure.evalClos_rawConv_sound
   PanZk.ZkLean.ClosureNbeAndPropErasure.zlClosEval_zero_sponges
   PanZk.ZkLean.ClosureNbeAndPropErasure.zlClosEval_eval_sound
   PanZk.ZkLean.ClosureNbeAndPropErasure.zlClosEval_compiled_circuit_sound

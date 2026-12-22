@@ -15,6 +15,91 @@ fn seed(tag: u8) -> [u8; 32] {
     [tag; 32]
 }
 
+/// A fact in the empty context, `c` its type when `cls == 0`. [`ranked`] numbers it.
+fn row(cls: u8, a: u32, b: u32, c: u32, rule: ZoleanFactRule) -> ZoleanFactStep {
+    ZoleanFactStep {
+        rank: 0,
+        cls,
+        n3_or_cut: 0,
+        op_tag: 0,
+        g_ctx: EMPTY_CTX_SENTINEL,
+        c_field: c,
+        a_expr: a,
+        b_expr: b,
+        f3_lo: 0,
+        f3_hi: 0,
+        force_cut: false,
+        rule,
+    }
+}
+
+/// The same fact in the certified table whether or not another one uses it.
+fn kept(mut f: ZoleanFactStep) -> ZoleanFactStep {
+    f.force_cut = true;
+    f
+}
+
+/// The same fact in the context at fact index `g`.
+fn at(g: u32, mut f: ZoleanFactStep) -> ZoleanFactStep {
+    f.g_ctx = g;
+    f
+}
+
+fn ranked(mut facts: Vec<ZoleanFactStep>) -> Vec<ZoleanFactStep> {
+    for (i, f) in facts.iter_mut().enumerate() {
+        f.rank = i as u32 + 1;
+    }
+    facts
+}
+
+fn eq_rule(sub: u8, p1: usize, p2: Option<usize>) -> ZoleanFactRule {
+    ZoleanFactRule::EqStruct { sub, p1: Some(p1), p2 }
+}
+
+fn cong_rule(sub: u8, prems: [Option<usize>; 3], e1: u32, e2: Option<u32>, lvls: [Option<u32>; 2]) -> ZoleanFactRule {
+    ZoleanFactRule::CongSubstApp {
+        sub,
+        lift_on_inst_eq: false,
+        p1: prems[0],
+        p2: prems[1],
+        p3: prems[2],
+        e1,
+        e2,
+        e3: None,
+        l1: lvls[0],
+        l2: lvls[1],
+    }
+}
+
+/// `⊢ Sort u : Sort (u + 1)` over the levels `u` and `su`.
+fn ty_sort(a: u32, b: u32, u: u32, su: u32) -> ZoleanFactStep {
+    row(1, a, b, 0, cong_rule(3, [None; 3], a, Some(b), [Some(u), Some(su)]))
+}
+
+/// `⊢ lit : nat`.
+fn ty_lit(lit: u32, nat: u32) -> ZoleanFactStep {
+    row(1, lit, nat, 0, cong_rule(5, [None; 3], lit, Some(nat), [None; 2]))
+}
+
+/// `⊢ e : ty` for an application of `f` to `x` whose codomain is closed.
+fn ty_app(e: u32, ty: u32, f: usize, x: usize) -> ZoleanFactStep {
+    row(1, e, ty, 0, cong_rule(6, [Some(f), Some(x), None], e, Some(ty), [None; 2]))
+}
+
+/// The two facts of `⊢ c : ty` for a constant: the citation, then its use. `at` is the index the
+/// first one will have.
+fn ty_const(at: usize, c: u32, ty: u32, decl_kind: ZoleanDeclKind, env_idx: usize, raw_hash: [u64; 4]) -> [ZoleanFactStep; 2] {
+    [
+        row(8, c, ty, 0, ZoleanFactRule::CiteEnv { sub: 0, decl_kind, env_idx, raw_hash, poly_prem: None }),
+        row(1, c, ty, 0, eq_rule(6, at, None)),
+    ]
+}
+
+/// The hash of an instantiated declaration type `h` under the universe list `ulst`.
+fn inst_hash(ulst: [u64; 4], h: [u64; 4]) -> [u64; 4] {
+    ts12([ulst[0], ulst[1], ulst[2], ulst[3], h[0], h[1], h[2], h[3]])
+}
+
 /// The Lean module holding the book digests as literals. Lean refuses to build it unless each
 /// literal is the digest of the book as the Lean sources define it now.
 const LEAN_BOOK_PINS: &str = include_str!("../../../lean/PanZk/ZkLean/SemVmBookPins.lean");
@@ -202,7 +287,7 @@ fn n1_bvar_and_fvar_index_wraparound_traps_in_r6() {
 #[test]
 fn zolean_default_wit_proves_transparent_zk_and_wire_roundtrips_with_tamper_refusal() {
     let parsed = ZkLeanTables::parse(DEFAULT_WIT).expect("parse zklean_default.zlwit");
-    assert_eq!(parsed.pub_io.len(), 440);
+    assert_eq!(parsed.pub_io.len(), 608);
     let (env, wit) = ZoleanWitness::from_zlwit(&parsed, &BTreeSet::new()).expect("convert zlwit");
 
     // 1. Transparent `BinPcs` `.zolean`:
@@ -302,7 +387,7 @@ fn zolean_std_axioms_accepted_sorry_refused_and_10k_opaque_subterm_is_o1() {
     let opaque_summary = 10u64; // closed, no fvar, no lparam, bvarRange = 0
 
     // Goal: `PropextGoal` inhabited directly by `propext` (`StdAxiom` `const_id = 77`), while also
-    // running `Refl` & `OpKeep` in $O(1)$ over the 10,000-node `OpaqueSubterm`!
+    // running `OpKeep` in $O(1)$ over the 10,000-node `OpaqueSubterm`!
     let levels = vec![ZoleanLevelKind::Zero, ZoleanLevelKind::ListNil];
     let exprs = vec![
         ZoleanExprKind::Sort(0), // E[0] = Prop
@@ -322,7 +407,7 @@ fn zolean_std_axioms_accepted_sorry_refused_and_10k_opaque_subterm_is_o1() {
             ctor_env_idx: None,
         }, // E[2] = propext
         ZoleanExprKind::ForallE(0, 0), // E[3] = Prop -> Prop (closed type for test citation)
-        // E[4] = `App(Lam(Prop, Bvar(0)), propext)` reduced via `Beta` + `Refl(big_term)`!
+        // E[4] = `App(Lam(Prop, Bvar(0)), propext)` (not reduced here)
         ZoleanExprKind::Bvar(0),       // E[4]
         ZoleanExprKind::Lam(0, 4),     // E[5] = fun (h : Prop -> Prop) => h (over E[3] below)
         ZoleanExprKind::Lam(3, 4),     // E[6] = fun (h : Prop -> Prop) => h
@@ -354,90 +439,17 @@ fn zolean_std_axioms_accepted_sorry_refused_and_10k_opaque_subterm_is_o1() {
         },
     ]);
 
-    let facts = vec![
-        // F[0]: `Refl` on 10,000-node `E[1]` in 1 `R_9` activation (`0` subterm nodes hydrated!)
-        ZoleanFactStep {
-            rank: 1,
-            cls: 0,
-            n3_or_cut: 0,
-            op_tag: 0,
-            g_ctx: EMPTY_CTX_SENTINEL,
-            c_field: 0,
-            a_expr: 1,
-            b_expr: 1,
-            f3_lo: 0,
-            f3_hi: 0,
-            force_cut: true,
-            rule: ZoleanFactRule::EqStruct { sub: 0, p1: None, p2: None },
-        },
-        // F[1]: `OpKeep` (`instAt 0 E[2] E[1] = E[1]`) in $O(1)$ on 10,000-node `E[1]`!
-        ZoleanFactStep {
-            rank: 2,
-            cls: 4,
-            n3_or_cut: 0,
-            op_tag: 0,
-            g_ctx: EMPTY_CTX_SENTINEL,
-            c_field: 2,
-            a_expr: 1,
-            b_expr: 1,
-            f3_lo: 0,
-            f3_hi: 0,
-            force_cut: true,
-            rule: ZoleanFactRule::CongSubstApp {
-                sub: 7,
-                lift_on_inst_eq: false,
-                p1: None,
-                p2: None,
-                p3: None,
-                e1: 1,
-                e2: None,
-                e3: None,
-                l1: None,
-                l2: None,
-            },
-        },
-        // F[2]: `CiteEnv` (`StdAxiom` `propext` `E[2] : E[3]`)
-        ZoleanFactStep {
-            rank: 3,
-            cls: 8,
-            n3_or_cut: 0,
-            op_tag: 0,
-            g_ctx: EMPTY_CTX_SENTINEL,
-            c_field: 0,
-            a_expr: 2,
-            b_expr: 3,
-            f3_lo: 0,
-            f3_hi: 0,
-            force_cut: false,
-            rule: ZoleanFactRule::CiteEnv {
-                sub: 0,
-                decl_kind: ZoleanDeclKind::StdAxiom,
-                env_idx: 1,
-                raw_hash: ce[3].expr_hash,
-                poly_prem: None,
-            },
-        },
-        // F[3]: `TyAxUse` (`[] ⊢ propext : E[3]`)
-        ZoleanFactStep {
-            rank: 4,
-            cls: 1,
-            n3_or_cut: 0,
-            op_tag: 0,
-            g_ctx: EMPTY_CTX_SENTINEL,
-            c_field: 0,
-            a_expr: 2,
-            b_expr: 3,
-            f3_lo: 0,
-            f3_hi: 0,
-            force_cut: false,
-            rule: ZoleanFactRule::EqStruct { sub: 6, p1: Some(2), p2: None },
-        },
+    let mut facts = vec![
+        // F[0]: `OpKeep` (`instAt 0 E[2] E[1] = E[1]`) in $O(1)$ on 10,000-node `E[1]`!
+        kept(row(4, 1, 1, 2, cong_rule(7, [None; 3], 1, None, [None; 2]))),
     ];
+    // F[1], F[2]: `[] ⊢ propext : E[3]`
+    facts.extend(ty_const(1, 2, 3, ZoleanDeclKind::StdAxiom, 1, ce[3].expr_hash));
     let wit = ZoleanWitness {
         levels,
         exprs,
-        facts,
-        goal_fact_idx: 3,
+        facts: ranked(facts),
+        goal_fact_idx: 2,
         goal_expr_idx: 3,
         bus_ports: Vec::new(),
         nat_env_idx: None,
@@ -459,7 +471,7 @@ fn zolean_std_axioms_accepted_sorry_refused_and_10k_opaque_subterm_is_o1() {
 
 #[test]
 fn zolean_fable_t6_smooth_bucket_hides_rule_histograms() {
-    let levels = vec![ZoleanLevelKind::Zero, ZoleanLevelKind::ListNil];
+    let levels = vec![ZoleanLevelKind::Zero, ZoleanLevelKind::ListNil, ZoleanLevelKind::Succ(0)];
     let exprs = vec![
         ZoleanExprKind::Sort(0), // E[0] = Prop
         ZoleanExprKind::Const {
@@ -468,6 +480,7 @@ fn zolean_fable_t6_smooth_bucket_hides_rule_histograms() {
             is_ctor_nf: false,
             ctor_env_idx: None,
         }, // E[1] = c : Prop
+        ZoleanExprKind::Sort(2), // E[2] = Type
     ];
     let tmp = ZoleanWitness {
         levels: levels.clone(),
@@ -535,71 +548,20 @@ fn zolean_fable_t6_smooth_bucket_hides_rule_histograms() {
         reflect: None,
     };
 
-    // Proof B: longer 6-step conversion chain `Refl -> Symm -> Trans -> TyConv`!
+    // Proof B: the same goal through a conversion chain `Refl -> Symm -> Trans -> TyConv`.
     let wit_b = ZoleanWitness {
         levels,
         exprs,
-        facts: vec![
+        facts: ranked(vec![
             wit_a.facts[0].clone(),
             wit_a.facts[1].clone(),
-            ZoleanFactStep {
-                rank: 3,
-                cls: 0,
-                n3_or_cut: 0,
-                op_tag: 0,
-                g_ctx: EMPTY_CTX_SENTINEL,
-                c_field: 0,
-                a_expr: 0,
-                b_expr: 0,
-                f3_lo: 0,
-                f3_hi: 0,
-                force_cut: true,
-                rule: ZoleanFactRule::EqStruct { sub: 0, p1: None, p2: None },
-            },
-            ZoleanFactStep {
-                rank: 4,
-                cls: 0,
-                n3_or_cut: 0,
-                op_tag: 0,
-                g_ctx: EMPTY_CTX_SENTINEL,
-                c_field: 0,
-                a_expr: 0,
-                b_expr: 0,
-                f3_lo: 0,
-                f3_hi: 0,
-                force_cut: false,
-                rule: ZoleanFactRule::EqStruct { sub: 1, p1: Some(2), p2: None },
-            },
-            ZoleanFactStep {
-                rank: 5,
-                cls: 0,
-                n3_or_cut: 0,
-                op_tag: 0,
-                g_ctx: EMPTY_CTX_SENTINEL,
-                c_field: 0,
-                a_expr: 0,
-                b_expr: 0,
-                f3_lo: 0,
-                f3_hi: 0,
-                force_cut: false,
-                rule: ZoleanFactRule::EqStruct { sub: 2, p1: Some(3), p2: Some(2) },
-            },
-            ZoleanFactStep {
-                rank: 6,
-                cls: 1,
-                n3_or_cut: 0,
-                op_tag: 0,
-                g_ctx: EMPTY_CTX_SENTINEL,
-                c_field: 0,
-                a_expr: 1,
-                b_expr: 0,
-                f3_lo: 0,
-                f3_hi: 0,
-                force_cut: false,
-                rule: ZoleanFactRule::EqStruct { sub: 3, p1: Some(1), p2: Some(4) },
-            },
-        ],
-        goal_fact_idx: 5,
+            ty_sort(0, 2, 0, 2),
+            kept(row(0, 0, 0, 2, eq_rule(0, 2, None))),
+            row(0, 0, 0, 2, eq_rule(1, 3, None)),
+            row(0, 0, 0, 2, eq_rule(2, 4, Some(3))),
+            row(1, 1, 0, 0, eq_rule(3, 1, Some(5))),
+        ]),
+        goal_fact_idx: 6,
         goal_expr_idx: 0,
         bus_ports: Vec::new(),
         nat_env_idx: None,
@@ -659,58 +621,37 @@ fn zolean_fable_t1_t2_adversarial_cyclic_derivations_and_ctx_spoof_rejected() {
         }, // E[1] = False
         ZoleanExprKind::Fvar(0), // E[2] = pf
     ];
-    let env = HolographicEnv::build(vec![]);
+    let tmp = ZoleanWitness {
+        levels: levels.clone(),
+        exprs: exprs.clone(),
+        facts: Vec::new(),
+        goal_fact_idx: 0,
+        goal_expr_idx: 0,
+        bus_ports: Vec::new(),
+        nat_env_idx: None,
+        reflect: None,
+    };
+    let prop_hash = tmp.certify_exprs(&tmp.certify_levels().unwrap()).unwrap()[0].expr_hash;
+    let env = HolographicEnv::build(vec![ZoleanEnvEntry::DeclTyping {
+        const_id: 404,
+        num_us: 0,
+        decl_kind: ZoleanDeclKind::Inductive,
+        raw_hash: prop_hash,
+    }]);
 
-    // 1. Adversarial 2-cycle `A :- B, B :- A` (`F[0] :- F[1]` and `F[1] :- F[0]` in `cutRoot` via `TyConv` + `Refl`):
-    let refl_false = ZoleanFactStep {
-        rank: 1,
-        cls: 0,
-        n3_or_cut: 0,
-        op_tag: 0,
-        g_ctx: EMPTY_CTX_SENTINEL,
-        c_field: 0,
-        a_expr: 1,
-        b_expr: 1,
-        f3_lo: 0,
-        f3_hi: 0,
-        force_cut: true,
-        rule: ZoleanFactRule::EqStruct { sub: 0, p1: None, p2: None },
-    };
-    let cyc_a = ZoleanFactStep {
-        rank: 2,
-        cls: 1,
-        n3_or_cut: 0,
-        op_tag: 0,
-        g_ctx: EMPTY_CTX_SENTINEL,
-        c_field: 0,
-        a_expr: 2,
-        b_expr: 1,
-        f3_lo: 0,
-        f3_hi: 0,
-        force_cut: true,
-        // `A :- B` (`p1 = F[2]`)
-        rule: ZoleanFactRule::EqStruct { sub: 3, p1: Some(2), p2: Some(0) },
-    };
-    let cyc_b = ZoleanFactStep {
-        rank: 3,
-        cls: 1,
-        n3_or_cut: 0,
-        op_tag: 0,
-        g_ctx: EMPTY_CTX_SENTINEL,
-        c_field: 0,
-        a_expr: 2,
-        b_expr: 1,
-        f3_lo: 0,
-        f3_hi: 0,
-        force_cut: true,
-        // `B :- A` (`p1 = F[1]`) -> `F[1]` requires `rank(F[2]) < rank(F[1])` AND `F[2]` requires `rank(F[1]) < rank(F[2])`!
-        rule: ZoleanFactRule::EqStruct { sub: 3, p1: Some(1), p2: Some(0) },
-    };
+    // `False : Prop` and `False ≡ False : Prop`, both sound: only the ranks below are wrong.
+    let [cite_false, false_prop] = ty_const(0, 1, 0, ZoleanDeclKind::Inductive, 0, prop_hash);
+    let refl_false = kept(row(0, 1, 1, 0, eq_rule(0, 1, None)));
+
+    // 1. Adversarial 2-cycle: `F[3] :- F[4]` and `F[4] :- F[3]`, both `pf : False` by `TyConv`.
+    // Each needs the other's rank to be below its own.
+    let cyc_a = kept(row(1, 2, 1, 0, eq_rule(3, 4, Some(2))));
+    let cyc_b = kept(row(1, 2, 1, 0, eq_rule(3, 3, Some(2))));
     let cyclic_wit = ZoleanWitness {
         levels: levels.clone(),
         exprs: exprs.clone(),
-        facts: vec![refl_false.clone(), cyc_a, cyc_b],
-        goal_fact_idx: 2,
+        facts: ranked(vec![cite_false.clone(), false_prop.clone(), refl_false.clone(), cyc_a, cyc_b]),
+        goal_fact_idx: 4,
         goal_expr_idx: 1,
         bus_ports: Vec::new(),
         nat_env_idx: None,
@@ -723,25 +664,12 @@ fn zolean_fable_t1_t2_adversarial_cyclic_derivations_and_ctx_spoof_rejected() {
     );
 
     // 2. Adversarial self-loop `A :- A`:
-    let self_loop = ZoleanFactStep {
-        rank: 5,
-        cls: 1,
-        n3_or_cut: 0,
-        op_tag: 0,
-        g_ctx: EMPTY_CTX_SENTINEL,
-        c_field: 0,
-        a_expr: 2,
-        b_expr: 1,
-        f3_lo: 0,
-        f3_hi: 0,
-        force_cut: true,
-        rule: ZoleanFactRule::EqStruct { sub: 3, p1: Some(1), p2: Some(0) },
-    };
+    let self_loop = kept(row(1, 2, 1, 0, eq_rule(3, 3, Some(2))));
     let loop_wit = ZoleanWitness {
         levels: levels.clone(),
         exprs: exprs.clone(),
-        facts: vec![refl_false, self_loop],
-        goal_fact_idx: 1,
+        facts: ranked(vec![cite_false, false_prop, refl_false, self_loop]),
+        goal_fact_idx: 3,
         goal_expr_idx: 1,
         bus_ports: Vec::new(),
         nat_env_idx: None,
@@ -897,6 +825,10 @@ fn zolean_nat_mul_r14_proves_64bit_mul_and_rejects_nat_sub_forgery() {
         ZoleanExprKind::App(5, 15),              // E[22] = Nat.add.{0} 2
         ZoleanExprKind::App(22, 16),             // E[23] = Nat.add.{0} 2 3
         ZoleanExprKind::App(11, 23),             // E[24] = P (Nat.add.{0} 2 3)
+        ZoleanExprKind::ForallE(1, 1),           // E[25] = Nat -> Nat
+        ZoleanExprKind::ForallE(1, 25),          // E[26] = Nat -> Nat -> Nat
+        ZoleanExprKind::ForallE(1, 0),           // E[27] = Nat -> Prop
+        ZoleanExprKind::Const { const_id: 52, ulst: 2, is_ctor_nf: false, ctor_env_idx: None }, // E[28] = ax5 : P 5
     ];
     let tmp = ZoleanWitness {
         levels: levels.clone(),
@@ -931,142 +863,74 @@ fn zolean_nat_mul_r14_proves_64bit_mul_and_rejects_nat_sub_forgery() {
             decl_kind: ZoleanDeclKind::Axiom,
             raw_hash: ce[20].expr_hash,
         },
+        ZoleanEnvEntry::DeclTyping {
+            const_id: 5,
+            num_us: 0,
+            decl_kind: ZoleanDeclKind::Defn,
+            raw_hash: ce[26].expr_hash,
+        },
+        ZoleanEnvEntry::DeclTyping {
+            const_id: 50,
+            num_us: 0,
+            decl_kind: ZoleanDeclKind::Axiom,
+            raw_hash: ce[27].expr_hash,
+        },
+        // The heads of the two forgeries have the type of `Nat.add`, so nothing but the operator
+        // check stands between them and `P 5`.
+        ZoleanEnvEntry::DeclTyping {
+            const_id: 99,
+            num_us: 0,
+            decl_kind: ZoleanDeclKind::Defn,
+            raw_hash: ce[26].expr_hash,
+        },
+        ZoleanEnvEntry::DeclTyping {
+            const_id: 4,
+            num_us: 1,
+            decl_kind: ZoleanDeclKind::Defn,
+            raw_hash: inst_hash(cl[3].hash, ce[26].expr_hash),
+        },
     ]);
 
-    // 1. Positive: `R_14: check_nat_mul` proves `Nat.mul 60000 70000 ≡ 4200000000`, transporting `P 4200000000` to `P (Nat.mul 60000 70000)` in ZK!
-    let good_wit = ZoleanWitness {
-        levels: levels.clone(),
-        exprs: exprs.clone(),
-        facts: vec![
-            // F[0]: `R_14` `Nat.mul 60000 70000 ≡ 4200000000`
-            ZoleanFactStep {
-                rank: 1,
-                cls: 0,
-                n3_or_cut: 0,
-                op_tag: 0,
-                g_ctx: EMPTY_CTX_SENTINEL,
-                c_field: 0,
-                a_expr: 10,
-                b_expr: 8,
-                f3_lo: 0,
-                f3_hi: 0,
-                force_cut: false,
-                rule: ZoleanFactRule::NatArith { is_mul: true, ctx_prem: None },
-            },
-            // F[1]: `Symm` -> `4200000000 ≡ Nat.mul 60000 70000`
-            ZoleanFactStep {
-                rank: 2,
-                cls: 0,
-                n3_or_cut: 0,
-                op_tag: 0,
-                g_ctx: EMPTY_CTX_SENTINEL,
-                c_field: 0,
-                a_expr: 8,
-                b_expr: 10,
-                f3_lo: 0,
-                f3_hi: 0,
-                force_cut: false,
-                rule: ZoleanFactRule::EqStruct { sub: 1, p1: Some(0), p2: None },
-            },
-            // F[2]: `Refl(P)`
-            ZoleanFactStep {
-                rank: 3,
-                cls: 0,
-                n3_or_cut: 0,
-                op_tag: 0,
-                g_ctx: EMPTY_CTX_SENTINEL,
-                c_field: 0,
-                a_expr: 11,
-                b_expr: 11,
-                f3_lo: 0,
-                f3_hi: 0,
-                force_cut: false,
-                rule: ZoleanFactRule::EqStruct { sub: 0, p1: None, p2: None },
-            },
-            // F[3]: `CongApp` -> `P 4200000000 ≡ P (Nat.mul 60000 70000)`
-            ZoleanFactStep {
-                rank: 4,
-                cls: 0,
-                n3_or_cut: 0,
-                op_tag: 0,
-                g_ctx: EMPTY_CTX_SENTINEL,
-                c_field: 0,
-                a_expr: 13,
-                b_expr: 14,
-                f3_lo: 0,
-                f3_hi: 0,
-                force_cut: false,
-                rule: ZoleanFactRule::CongSubstApp {
-                    sub: 0,
-                    lift_on_inst_eq: false,
-                    p1: Some(2),
-                    p2: Some(1),
-                    p3: None,
-                    e1: 13,
-                    e2: Some(14),
-                    e3: None,
-                    l1: None,
-                    l2: None,
-                },
-            },
-            // F[4]: `CiteEnv(ax : P 4200000000)`
-            ZoleanFactStep {
-                rank: 5,
-                cls: 8,
-                n3_or_cut: 0,
-                op_tag: 0,
-                g_ctx: EMPTY_CTX_SENTINEL,
-                c_field: 0,
-                a_expr: 12,
-                b_expr: 13,
-                f3_lo: 0,
-                f3_hi: 0,
-                force_cut: false,
-                rule: ZoleanFactRule::CiteEnv {
-                    sub: 0,
-                    decl_kind: ZoleanDeclKind::Axiom,
-                    env_idx: 1,
-                    raw_hash: ce[13].expr_hash,
-                    poly_prem: None,
-                },
-            },
-            // F[5]: `TyAxUse` -> `[] ⊢ ax : P 4200000000`
-            ZoleanFactStep {
-                rank: 6,
-                cls: 1,
-                n3_or_cut: 0,
-                op_tag: 0,
-                g_ctx: EMPTY_CTX_SENTINEL,
-                c_field: 0,
-                a_expr: 12,
-                b_expr: 13,
-                f3_lo: 0,
-                f3_hi: 0,
-                force_cut: false,
-                rule: ZoleanFactRule::EqStruct { sub: 6, p1: Some(4), p2: None },
-            },
-            // F[6]: `TyConv` -> `[] ⊢ ax : P (Nat.mul 60000 70000)`
-            ZoleanFactStep {
-                rank: 7,
-                cls: 1,
-                n3_or_cut: 0,
-                op_tag: 0,
-                g_ctx: EMPTY_CTX_SENTINEL,
-                c_field: 0,
-                a_expr: 12,
-                b_expr: 14,
-                f3_lo: 0,
-                f3_hi: 0,
-                force_cut: false,
-                rule: ZoleanFactRule::EqStruct { sub: 3, p1: Some(5), p2: Some(3) },
-            },
-        ],
-        goal_fact_idx: 6,
-        goal_expr_idx: 14,
-        bus_ports: Vec::new(),
-        nat_env_idx: Some((0, nat_cfg)),
-        reflect: None,
+    // `ax : P lit` moved to `P (op a b)` along `op a b ≡ lit : Nat` (`R_14`). `op` is
+    // `(head, its environment entry, op a, op a b)`, `target` is `(ax, its entry, P lit, P (op a b))`.
+    let transport = |is_mul: bool, op: (u32, usize, u32, u32), args: [u32; 2], lit: u32, target: (u32, usize, u32, u32)| {
+        let entry_hash = |i: usize| match env.entries[i] {
+            ZoleanEnvEntry::DeclTyping { raw_hash, .. } => raw_hash,
+            _ => unreachable!("a typing entry"),
+        };
+        let mut facts = Vec::new();
+        facts.extend(ty_const(0, op.0, 26, ZoleanDeclKind::Defn, op.1, entry_hash(op.1)));
+        facts.extend([
+            ty_lit(args[0], 1),                                  // F[2]
+            ty_lit(args[1], 1),                                  // F[3]
+            ty_app(op.2, 25, 1, 2),                              // F[4]: `op a : Nat -> Nat`
+            ty_app(op.3, 1, 4, 3),                               // F[5]: `op a b : Nat`
+            row(0, op.3, lit, 1, ZoleanFactRule::NatArith { is_mul, lhs_ty: Some(5) }), // F[6]
+            row(0, lit, op.3, 1, eq_rule(1, 6, None)),           // F[7]
+        ]);
+        facts.extend(ty_const(8, 11, 27, ZoleanDeclKind::Axiom, 4, entry_hash(4)));
+        facts.extend([
+            row(0, 11, 11, 27, eq_rule(0, 9, None)),             // F[10]: `P ≡ P : Nat -> Prop`
+            // F[11]: `P lit ≡ P (op a b) : Prop`
+            row(0, target.2, target.3, 0, cong_rule(0, [Some(10), Some(7), None], target.2, Some(target.3), [None; 2])),
+        ]);
+        facts.extend(ty_const(12, target.0, target.2, ZoleanDeclKind::Axiom, target.1, entry_hash(target.1)));
+        facts.push(row(1, target.0, target.3, 0, eq_rule(3, 13, Some(11)))); // F[14]
+        ZoleanWitness {
+            levels: levels.clone(),
+            exprs: exprs.clone(),
+            facts: ranked(facts),
+            goal_fact_idx: 14,
+            goal_expr_idx: target.3,
+            bus_ports: Vec::new(),
+            nat_env_idx: Some((0, nat_cfg)),
+            reflect: None,
+        }
     };
+
+    // 1. Positive: `R_14: check_nat_mul` proves `Nat.mul 60000 70000 ≡ 4200000000`, transporting
+    // `P 4200000000` to `P (Nat.mul 60000 70000)` in ZK!
+    let good_wit = transport(true, (3, 3, 9, 10), [6, 7], 8, (12, 1, 13, 14));
     let cert_mul =
         ZoleanCert::prove_zklean_zk(&env, &good_wit, BinZkProfile::Standard128, seed(0x55))
             .expect("prove R_14 Nat.mul in ZK");
@@ -1081,10 +945,7 @@ fn zolean_nat_mul_r14_proves_64bit_mul_and_rejects_nat_sub_forgery() {
         .expect("verify R_14 Nat.mul ZK .zolean");
 
     // 2. Adversarial Falsifier #1 (`Nat.sub 2 3 == 5` disguised as `is_mul = false` in `R_14`):
-    let mut sub_forge_wit = good_wit.clone();
-    sub_forge_wit.facts[0].a_expr = 19; // `Nat.sub 2 3` (`const_id = 99 != add_id = 4`!)
-    sub_forge_wit.facts[0].b_expr = 17; // `5`
-    sub_forge_wit.facts[0].rule = ZoleanFactRule::NatArith { is_mul: false, ctx_prem: None };
+    let sub_forge_wit = transport(false, (4, 5, 18, 19), [15, 16], 17, (28, 2, 20, 21));
     assert_eq!(
         sub_forge_wit.execute(&env).err(),
         Some(ZoleanError::ExecutionTrapped(SemOutcome::Trap)),
@@ -1092,10 +953,7 @@ fn zolean_nat_mul_r14_proves_64bit_mul_and_rejects_nat_sub_forgery() {
     );
 
     // 3. Adversarial Falsifier #1b (`Nat.add.{0} 2 3 == 5` with non-empty universe list):
-    let mut bad_ulst_wit = good_wit;
-    bad_ulst_wit.facts[0].a_expr = 23; // `Nat.add.{0} 2 3` (`ulst` length == 1 != 0)
-    bad_ulst_wit.facts[0].b_expr = 17;
-    bad_ulst_wit.facts[0].rule = ZoleanFactRule::NatArith { is_mul: false, ctx_prem: None };
+    let bad_ulst_wit = transport(false, (5, 6, 22, 23), [15, 16], 17, (28, 2, 20, 24));
     assert_eq!(
         bad_ulst_wit.execute(&env).err(),
         Some(ZoleanError::ExecutionTrapped(SemOutcome::Trap)),
@@ -1856,7 +1714,7 @@ fn tattler1_c02_circular_import_hyp_rejected_by_verify_closed_and_upgrade_floor_
 
     // Replace the entire proof of `FloorStatement NEW_CODE` with a 1-step `BusImportHyp` (`G ⊢ G`)!
     let fake_pf_expr = honest_new.exprs.len() as u32;
-    honest_new.exprs.push(ZoleanExprKind::Fvar(777_777));
+    honest_new.exprs.push(ZoleanExprKind::Fvar(u64::from(IMPORT_FVAR_BASE)));
     let mut circular_wit = ZoleanWitness {
         levels: honest_new.levels,
         exprs: honest_new.exprs,
@@ -2176,7 +2034,7 @@ fn tattler1_c03_eta_lam_missing_bvar0_domain_and_lift_exploits_trap() {
             n3_or_cut: 0,
             op_tag: 0,
             g_ctx: 0,
-            c_field: 0,
+            c_field: 4,
             a_expr: eta_lhs,
             b_expr: 3,
             f3_lo: 0,
@@ -2296,8 +2154,28 @@ fn tattler1_c04_c05_c06_op_leaf_const_levels_and_binder_op_forgeries_trap() {
         ZoleanExprKind::Const { const_id: 99, ulst: 7, is_ctor_nf: false, ctor_env_idx: None }, // E[7] = Const c [max 1 0]
         ZoleanExprKind::Lam(0, 0), // E[8] = λ (_ : Prop) => Prop
         ZoleanExprKind::Lam(0, 2), // E[9] = λ (x : Prop) => bvar 0
+        ZoleanExprKind::ForallE(0, 0), // E[10] = Prop -> Prop
+        ZoleanExprKind::Lam(0, 3), // E[11] = λ (_ : Prop) => fvar 0
     ];
-    let env = HolographicEnv::build(vec![]);
+    let tmp = ZoleanWitness {
+        levels: levels.clone(),
+        exprs: exprs.clone(),
+        facts: Vec::new(),
+        goal_fact_idx: 0,
+        goal_expr_idx: 0,
+        bus_ports: Vec::new(),
+        nat_env_idx: None,
+        reflect: None,
+    };
+    let cl = tmp.certify_levels().unwrap();
+    let c1_hash = inst_hash(cl[5].hash, tmp.certify_exprs(&cl).unwrap()[0].expr_hash);
+    // `c.{1} : Prop`, for the left side of the two level conversions.
+    let env = HolographicEnv::build(vec![ZoleanEnvEntry::DeclTyping {
+        const_id: 99,
+        num_us: 1,
+        decl_kind: ZoleanDeclKind::Axiom,
+        raw_hash: c1_hash,
+    }]);
 
     let run_with_extra_cut = |extra: Vec<ZoleanFactStep>| {
         let mut facts = vec![ZoleanFactStep {
@@ -2407,65 +2285,18 @@ fn tattler1_c04_c05_c06_op_leaf_const_levels_and_binder_op_forgeries_trap() {
 
     // 3. `[C-05]` `R_10 sub = 2` (`ConstLevels`): `Const c [1] ≡ Const c [2]` MUST trap, while
     //    `Const c [1] ≡ Const c [max 1 0]` MUST pass via `R_16`!
+    let const_levels = |rhs: u32| {
+        let mut facts = vec![ty_sort(0, 1, 0, 1)];
+        facts.extend(ty_const(1, 5, 0, ZoleanDeclKind::Axiom, 0, c1_hash));
+        facts.push(kept(row(0, 5, rhs, 0, cong_rule(2, [Some(2), None, None], 5, Some(rhs), [Some(5), Some(rhs)]))));
+        run_with_extra_cut(ranked(facts).split_off(1))
+    };
     assert_eq!(
-        run_with_extra_cut(vec![ZoleanFactStep {
-            rank: 2,
-            cls: 0,
-            n3_or_cut: 0,
-            op_tag: 0,
-            g_ctx: EMPTY_CTX_SENTINEL,
-            c_field: 0,
-            a_expr: 5,
-            b_expr: 6,
-            f3_lo: 0,
-            f3_hi: 0,
-            force_cut: true,
-            rule: ZoleanFactRule::CongSubstApp {
-                sub: 2,
-                lift_on_inst_eq: false,
-                p1: None,
-                p2: None,
-                p3: None,
-                e1: 5,
-                e2: Some(6),
-                e3: None,
-                l1: Some(5),
-                l2: Some(6),
-            },
-        }])
-        .err(),
+        const_levels(6).err(),
         Some(ZoleanError::ExecutionTrapped(SemOutcome::Trap)),
         "[C-05] R_10 sub=2 must reject Const c [1] ≡ Const c [2]"
     );
-    assert!(
-        run_with_extra_cut(vec![ZoleanFactStep {
-            rank: 2,
-            cls: 0,
-            n3_or_cut: 0,
-            op_tag: 0,
-            g_ctx: EMPTY_CTX_SENTINEL,
-            c_field: 0,
-            a_expr: 5,
-            b_expr: 7,
-            f3_lo: 0,
-            f3_hi: 0,
-            force_cut: true,
-            rule: ZoleanFactRule::CongSubstApp {
-                sub: 2,
-                lift_on_inst_eq: false,
-                p1: None,
-                p2: None,
-                p3: None,
-                e1: 5,
-                e2: Some(7),
-                e3: None,
-                l1: Some(5),
-                l2: Some(7),
-            },
-        }])
-        .is_ok(),
-        "[C-05] R_10 sub=2 + R_16 must accept Const c [1] ≡ Const c [max 1 0]"
-    );
+    assert!(const_levels(7).is_ok(), "[C-05] R_10 sub=2 + R_16 must accept Const c [1] ≡ Const c [max 1 0]");
 
     // 4. `[C-06a]` `R_10 sub = 7` (`LInstKeep`) with unconstrained `cutField != 0` or `kOrX != 0` MUST trap!
     assert_eq!(
@@ -2499,151 +2330,131 @@ fn tattler1_c04_c05_c06_op_leaf_const_levels_and_binder_op_forgeries_trap() {
         "[C-06a] R_10 sub=7 opTag=3 with nonzero cutField must trap"
     );
 
-    // 5. `[C-06b]` `R_11 sub = 3` (`CongLam`) fed an `opTag = 1` (`liftLoose`, `cut = 1`) `OP` premise
-    //    instead of `opTag = 2, cut = 0` (`abstractAt`) to collapse `λ _ : Prop => Prop ≡ λ x : Prop => x`!
+    // 5. `[C-06b]` `R_11 sub = 3` (`CongLam`) MUST take abstractions (`opTag = 2, cut = 0`) for the
+    //    two bodies. Over `x ≡ x : Prop` in `x : Prop`, `λ x : Prop => x ≡ λ x : Prop => x` holds;
+    //    a `Keep` of another operation (`liftLoose`, `opTag = 1`) in place of the second abstraction
+    //    would give `λ x : Prop => x ≡ λ _ : Prop => fvar 0`.
+    let cong_lam = |second: ZoleanFactStep, rhs: u32| {
+        let ty_fvar = row(1, 3, 0, 0, cong_rule(4, [Some(4), None, None], 3, None, [None; 2]));
+        let ctx = |n3: u16, parent: u32, rule: ZoleanFactRule| {
+            let mut f = kept(row(2, 0, 0, 0, rule));
+            (f.n3_or_cut, f.g_ctx, f.f3_hi) = (n3, parent, u32::from(n3));
+            f
+        };
+        let mem = ZoleanFactStep { f3_hi: 1, ..at(3, row(3, 0, 0, 0, ZoleanFactRule::MemHere { ctx_fact: 3 })) };
+        let abs = |src: u32, dst: u32, sub: u8| {
+            let e2 = (sub != 7).then_some(dst);
+            ZoleanFactStep { op_tag: 2, ..row(4, src, dst, 0, cong_rule(sub, [None; 3], src, e2, [None; 2])) }
+        };
+        let facts = vec![
+            ty_sort(0, 1, 0, 1),                                               // F[0]: the goal
+            ctx(0, EMPTY_CTX_SENTINEL, ZoleanFactRule::CtxNil),                // F[1]
+            at(1, row(1, 0, 1, 0, cong_rule(3, [Some(1), None, None], 0, Some(1), [Some(0), Some(1)]))), // F[2]
+            ctx(1, 1, ZoleanFactRule::CtxDecl { parent_fact: 1 }),             // F[3]: `x : Prop`
+            mem,                                                               // F[4]
+            at(3, ty_fvar),                                                    // F[5]: `x : Prop`
+            at(1, row(0, 0, 0, 1, eq_rule(0, 2, None))),                       // F[6]: `Prop ≡ Prop : Type`
+            at(3, row(0, 3, 3, 0, eq_rule(0, 5, None))),                       // F[7]: `x ≡ x : Prop`
+            abs(3, 2, 8),                                                      // F[8]: `abs x x = bvar 0`
+            second,                                                            // F[9]
+            abs(0, 0, 7),                                                      // F[10]: `abs x Prop = Prop`
+            kept(at(1, row(0, 9, rhs, 10, ZoleanFactRule::BindIota {
+                sub: 3,
+                prems: [Some(6), Some(3), Some(7), Some(8), Some(9), Some(10), None],
+                step_arg_expr: None,
+                e1: Some(9),
+                e2: None,
+                e3: Some(rhs),
+                l_or_e4: None,
+                imax_lvl: None,
+            }))),
+        ];
+        run_with_extra_cut(ranked(facts).split_off(1))
+    };
+    let honest = ZoleanFactStep { op_tag: 2, ..row(4, 3, 2, 0, cong_rule(8, [None; 3], 3, Some(2), [None; 2])) };
+    let lifted = ZoleanFactStep { op_tag: 1, ..row(4, 3, 3, 0, cong_rule(8, [None; 3], 3, Some(3), [None; 2])) };
+    assert!(cong_lam(honest, 9).is_ok(), "[C-06b] the congruence with two abstractions must pass");
     assert_eq!(
-        run_with_extra_cut(vec![
-            // F[1]: `CtxNil`
-            ZoleanFactStep {
-                rank: 2,
-                cls: 2,
-                n3_or_cut: 0,
-                op_tag: 0,
-                g_ctx: EMPTY_CTX_SENTINEL,
-                c_field: 0,
-                a_expr: 0,
-                b_expr: 0,
-                f3_lo: 0,
-                f3_hi: 0,
-                force_cut: true,
-                rule: ZoleanFactRule::CtxNil,
-            },
-            // F[2]: `Refl(Prop)` in `F[1]`
-            ZoleanFactStep {
-                rank: 3,
-                cls: 0,
-                n3_or_cut: 0,
-                op_tag: 0,
-                g_ctx: 1,
-                c_field: 0,
-                a_expr: 0,
-                b_expr: 0,
-                f3_lo: 0,
-                f3_hi: 0,
-                force_cut: false,
-                rule: ZoleanFactRule::EqStruct { sub: 0, p1: Some(1), p2: None },
-            },
-            // F[3]: `CtxDecl(x=0 : Prop :: F[1])`
-            ZoleanFactStep {
-                rank: 4,
-                cls: 2,
-                n3_or_cut: 1,
-                op_tag: 0,
-                g_ctx: 1,
-                c_field: 0,
-                a_expr: 0,
-                b_expr: 0,
-                f3_lo: 0,
-                f3_hi: 1,
-                force_cut: true,
-                rule: ZoleanFactRule::CtxDecl { parent_fact: 1 },
-            },
-            // F[4]: `Refl(bvar 0)` in `F[3]` (`b = b' = bvar 0`)
-            ZoleanFactStep {
-                rank: 5,
-                cls: 0,
-                n3_or_cut: 0,
-                op_tag: 0,
-                g_ctx: 3,
-                c_field: 0,
-                a_expr: 2,
-                b_expr: 2,
-                f3_lo: 0,
-                f3_hi: 0,
-                force_cut: false,
-                rule: ZoleanFactRule::EqStruct { sub: 0, p1: Some(3), p2: None },
-            },
-            // F[5]: honest `abstractAt 0 0 (bvar 0) = bvar 0` (`opTag = 2, cut = 0`)
-            ZoleanFactStep {
-                rank: 6,
-                cls: 4,
-                n3_or_cut: 0,
-                op_tag: 2,
-                g_ctx: EMPTY_CTX_SENTINEL,
-                c_field: 0,
-                a_expr: 2,
-                b_expr: 2,
-                f3_lo: 0,
-                f3_hi: 0,
-                force_cut: false,
-                rule: ZoleanFactRule::CongSubstApp {
-                    sub: 8,
-                    lift_on_inst_eq: false,
-                    p1: None,
-                    p2: None,
-                    p3: None,
-                    e1: 2,
-                    e2: Some(2),
-                    e3: None,
-                    l1: None,
-                    l2: None,
-                },
-            },
-            // F[6]: FORGED `instAt 0 Prop (bvar 0) = Prop` (`opTag = 0` masquerading as `abstractAt`!)
-            ZoleanFactStep {
-                rank: 7,
-                cls: 4,
-                n3_or_cut: 0,
-                op_tag: 0,
-                g_ctx: EMPTY_CTX_SENTINEL,
-                c_field: 0,
-                a_expr: 2,
-                b_expr: 0,
-                f3_lo: 0,
-                f3_hi: 0,
-                force_cut: false,
-                rule: ZoleanFactRule::CongSubstApp {
-                    sub: 8,
-                    lift_on_inst_eq: false,
-                    p1: None,
-                    p2: None,
-                    p3: None,
-                    e1: 2,
-                    e2: Some(0),
-                    e3: None,
-                    l1: None,
-                    l2: None,
-                },
-            },
-            // F[7]: `CongLam` attempting `(λ _ : Prop => Prop) ≡ (λ x : Prop => x)` using `p4 = F[6]` (`opTag = 0 != 2`)!
-            ZoleanFactStep {
-                rank: 8,
-                cls: 0,
-                n3_or_cut: 0,
-                op_tag: 0,
-                g_ctx: 1,
-                c_field: 0,
-                a_expr: 8,
-                b_expr: 9,
-                f3_lo: 0,
-                f3_hi: 0,
-                force_cut: true,
-                rule: ZoleanFactRule::BindIota {
-                    sub: 3,
-                    prems: [Some(2), Some(3), Some(4), Some(6), Some(5), None, None],
-                    step_arg_expr: None,
-                    e1: Some(8),
-                    e2: None,
-                    e3: Some(9),
-                    l_or_e4: None,
-                    imax_lvl: None,
-                },
-            },
-        ])
-        .err(),
+        cong_lam(lifted, 11).err(),
         Some(ZoleanError::ExecutionTrapped(SemOutcome::Trap)),
         "[C-06b] R_11 sub=3 CongLam must reject OP premise with opTag != 2"
     );
+}
+
+/// A citation at a universe list that is only equal in value to the environment's (`[max 1 0]` for
+/// `[1]`, `R_8` through `R_16`) gives a typing. The unfolding of a definition and the rules of a
+/// recursor are cited at the environment's own list.
+#[test]
+fn citation_at_an_equivalent_universe_list_is_for_typings_only() {
+    let levels = vec![
+        ZoleanLevelKind::Zero,           // L[0] = 0
+        ZoleanLevelKind::Succ(0),        // L[1] = 1
+        ZoleanLevelKind::Max(1, 0),      // L[2] = max 1 0
+        ZoleanLevelKind::ListNil,        // L[3] = []
+        ZoleanLevelKind::ListCons(1, 3), // L[4] = [1]
+        ZoleanLevelKind::ListCons(2, 3), // L[5] = [max 1 0]
+    ];
+    let constant = |const_id, ulst| ZoleanExprKind::Const { const_id, ulst, is_ctor_nf: false, ctor_env_idx: None };
+    let exprs = vec![
+        ZoleanExprKind::Sort(0), // E[0] = Prop
+        ZoleanExprKind::Sort(1), // E[1] = Type 0
+        constant(70, 4),         // E[2] = c.{1}
+        constant(70, 5),         // E[3] = c.{max 1 0}
+        constant(71, 3),         // E[4] = a constructor
+    ];
+    let witness = |facts: Vec<ZoleanFactStep>| ZoleanWitness {
+        levels: levels.clone(),
+        exprs: exprs.clone(),
+        facts: ranked(facts),
+        goal_fact_idx: 0,
+        goal_expr_idx: 1,
+        bus_ports: Vec::new(),
+        nat_env_idx: None,
+        reflect: None,
+    };
+    let shape = witness(Vec::new());
+    let cl = shape.certify_levels().unwrap();
+    let raw_hash = inst_hash(cl[4].hash, shape.certify_exprs(&cl).unwrap()[0].expr_hash);
+    let env = HolographicEnv::build(vec![
+        ZoleanEnvEntry::DeclTyping { const_id: 70, num_us: 1, decl_kind: ZoleanDeclKind::Defn, raw_hash },
+        ZoleanEnvEntry::DeclDelta { const_id: 70, num_us: 1, raw_hash },
+        ZoleanEnvEntry::RecRuleSchema {
+            rec_id: 70,
+            ctor_id: 71,
+            num_us: 1,
+            n_before_major: 1,
+            n_ctor_args: 0,
+            n_keep_pre: 1,
+            n_drop_params: 0,
+            raw_rhs_hash: raw_hash,
+        },
+    ]);
+    // The citation `sub` of `c` with right side `Prop`, beside the goal `⊢ Prop : Type`.
+    let run = |sub: u8, equivalent: bool| {
+        let decl_kind = if sub == 2 { ZoleanDeclKind::Rec } else { ZoleanDeclKind::Defn };
+        let env_idx = usize::from(sub);
+        let (a, rule) = if equivalent {
+            (3, ZoleanFactRule::CiteEnvCanon { sub, decl_kind, env_idx, raw_hash, canon_ulst: 4 })
+        } else {
+            (2, ZoleanFactRule::CiteEnv { sub, decl_kind, env_idx, raw_hash, poly_prem: None })
+        };
+        let mut cite = kept(row(8 - sub, a, 0, 0, rule));
+        if sub == 2 {
+            (cite.n3_or_cut, cite.c_field, cite.f3_lo, cite.f3_hi) = (1, 4, 1, 1);
+        }
+        witness(vec![ty_sort(0, 1, 0, 1), cite]).execute(&env).map(|_| ())
+    };
+    for sub in 0..3 {
+        assert_eq!(run(sub, false), Ok(()), "R_8 sub {sub} at the environment's own list");
+    }
+    assert_eq!(run(0, true), Ok(()), "a typing at an equivalent list");
+    for sub in [1, 2] {
+        assert_eq!(
+            run(sub, true),
+            Err(ZoleanError::ExecutionTrapped(SemOutcome::Trap)),
+            "R_8 sub {sub} must refuse an equivalent list"
+        );
+    }
 }
 
 #[test]
@@ -2753,6 +2564,7 @@ fn tattler1_h01_m01_bus_commit48_prover_malleability_iota_schema_mix_and_levelno
         ZoleanExprKind::Const { const_id: 11, ulst: 2, is_ctor_nf: false, ctor_env_idx: None }, // E[3] = rec2
         ZoleanExprKind::Const { const_id: 20, ulst: 2, is_ctor_nf: false, ctor_env_idx: None }, // E[4] = ctor
         ZoleanExprKind::App(2, 4),                                                                // E[5] = app rec1 ctor
+        ZoleanExprKind::ForallE(0, 1),                                                            // E[6] = Prop -> Type 0
     ];
     let tmp_i = ZoleanWitness {
         levels: levels.clone(),
@@ -2787,11 +2599,26 @@ fn tattler1_h01_m01_bus_commit48_prover_malleability_iota_schema_mix_and_levelno
             n_drop_params: 0,
             raw_rhs_hash: cei[1].expr_hash,
         },
+        // `rec1 : Prop -> Type 0` and `ctor : Prop` type `rec1 ctor`.
+        ZoleanEnvEntry::DeclTyping {
+            const_id: 10,
+            num_us: 0,
+            decl_kind: ZoleanDeclKind::Rec,
+            raw_hash: cei[6].expr_hash,
+        },
+        ZoleanEnvEntry::DeclTyping {
+            const_id: 20,
+            num_us: 0,
+            decl_kind: ZoleanDeclKind::Ctor,
+            raw_hash: cei[0].expr_hash,
+        },
     ]);
+    let [cite_rec, ty_rec] = ty_const(4, 2, 6, ZoleanDeclKind::Rec, 2, cei[6].expr_hash);
+    let [cite_ctor, ty_ctor] = ty_const(6, 4, 0, ZoleanDeclKind::Ctor, 3, cei[0].expr_hash);
     let mixed_iota_wit = ZoleanWitness {
         levels,
         exprs: iota_exprs,
-        facts: vec![
+        facts: ranked(vec![
             // F[0]: `TySort` (`Prop : Type 0`)
             ZoleanFactStep {
                 rank: 1,
@@ -2884,31 +2711,25 @@ fn tattler1_h01_m01_bus_commit48_prover_malleability_iota_schema_mix_and_levelno
                     imax_lvl: None,
                 },
             },
-            // F[4]: FORGED `Iota` (`s12`) pairing `p1 = F[3]` (`rec1` walk at `step_j = 0`) with `p2 = F[2]` (`rec2` schema with `0 + 0 = 0`)!
-            ZoleanFactStep {
-                rank: 5,
-                cls: 0,
-                n3_or_cut: 0,
-                op_tag: 0,
-                g_ctx: EMPTY_CTX_SENTINEL,
-                c_field: 0,
-                a_expr: 5,
-                b_expr: 0,
-                f3_lo: 0,
-                f3_hi: 0,
-                force_cut: true,
-                rule: ZoleanFactRule::BindIota {
-                    sub: 12,
-                    prems: [Some(3), Some(2), None, None, None, None, None],
-                    step_arg_expr: None,
-                    e1: Some(5),
-                    e2: None,
-                    e3: None,
-                    l_or_e4: None,
-                    imax_lvl: None,
-                },
-            },
-        ],
+            // F[4..=8]: `rec1 ctor : Type 0`
+            cite_rec,
+            ty_rec,
+            cite_ctor,
+            ty_ctor,
+            ty_app(5, 1, 5, 7),
+            // F[9]: FORGED `Iota` (`s12`) pairing `p1 = F[3]` (`rec1` walk at `step_j = 0`) with
+            // `p2 = F[2]` (`rec2` schema with `0 + 0 = 0`)!
+            kept(row(0, 5, 0, 1, ZoleanFactRule::BindIota {
+                sub: 12,
+                prems: [Some(3), Some(2), Some(8), None, None, None, None],
+                step_arg_expr: None,
+                e1: Some(5),
+                e2: None,
+                e3: None,
+                l_or_e4: None,
+                imax_lvl: None,
+            })),
+        ]),
         goal_fact_idx: 0,
         goal_expr_idx: 1,
         bus_ports: Vec::new(),
@@ -3050,14 +2871,23 @@ fn zolean_seal_r10_hash_equiv_cell2_relocation_exploit_traps_and_entry_arg0_pinn
         expr_ptrs.push((0, ep));
     }
     let expr_arr = ar.alloc_pairs(&expr_ptrs);
-    let counts_word = (cert_bad.len() as u64) << 16;
+    // `R_13` reads the typing of the left side from the certified fact table: rank 1,
+    // `⊢ E[lhs] : E[1]`, one row for each left side below.
+    let g_empty = u64::from(EMPTY_CTX_SENTINEL);
+    let mut cut_ptrs = Vec::new();
+    for lhs in 0..2 {
+        cut_ptrs.push((0, ar.alloc_even_quad([1 | (1 << 32), pack32(g_empty, 0), pack32(lhs, 1), 0])));
+    }
+    let cut_arr = ar.alloc_pairs(&cut_ptrs);
+    let ty_specs = [ar.alloc_pair(1, 0), ar.alloc_pair(1 | (1 << 8), 0)];
+    let counts_word = ((cert_bad.len() as u64) << 16) | ((cut_ptrs.len() as u64) << 32);
     // Bundle layout read by `R_12`:
     // +2: `(lvlCertArr, exprCertArr)`, +10: `(_, countsWord)` (`nE = (countsWord >> 16) & 0xFFFF`).
     let bundle_ptr = ar.alloc_even_words(&[
         0, 0,
         0, 0,
         0, expr_arr, // +2: (lvlCertArr, exprCertArr)
-        0, 0,
+        cut_arr, 0,  // +3: (cutCertArr, _)
         0, 0,
         0, 0,
         0, 0,
@@ -3071,13 +2901,13 @@ fn zolean_seal_r10_hash_equiv_cell2_relocation_exploit_traps_and_entry_arg0_pinn
 
     // `R_10` advice for `sub = 10` (`HashEquiv`), `cls = 0`, `g = EMPTY_CTX_SENTINEL`:
     // First, forged `lhs = 0 (Sort 0), rhs = 1 (Sort 1)` with `ehR` planted at cells 2/3 -> MUST TRAP.
-    let fw0 = 1u64 << 32; // cls=0, rank=1
-    let fw1 = EMPTY_CTX_SENTINEL as u64; // g = empty, argC = 0
+    let fw0 = 2u64 << 32; // cls=0, rank=2
+    let fw1 = pack32(g_empty, 1); // g = empty, argC = E[1], the type
     let fw2_bad = pack32(0, 1); // lhs = 0 (Sort 0), rhs = 1 (Sort 1)
-    let adv_bad = ar.alloc_even_words(&[10, fw0, fw1, fw2_bad, 0, 0, 0, 0]);
+    let adv_bad = ar.alloc_even_words(&[10, fw0, fw1, fw2_bad, 0, ty_specs[0], 0, 0]);
     // Positive control on the EXACT same relocated bundle: `lhs = 1, rhs = 1` (equal hashes) -> MUST SUCCEED.
     let fw2_same = pack32(1, 1);
-    let adv_same = ar.alloc_even_words(&[10, fw0, fw1, fw2_same, 0, 0, 0, 0]);
+    let adv_same = ar.alloc_even_words(&[10, fw0, fw1, fw2_same, 0, ty_specs[1], 0, 0]);
     let arena_words = ar.finish();
 
     let prog = zklean_semvm_program();
@@ -3102,7 +2932,7 @@ fn zolean_seal_r10_hash_equiv_cell2_relocation_exploit_traps_and_entry_arg0_pinn
     // full `R_0` hiding ZK proof MUST pass, and tampering `entry_arg0` on the resulting `ZoleanCert`
     // MUST be rejected by `verify_with_open_imports`.
     let good_wit = ZoleanWitness {
-        levels: levels.clone(),
+        levels: vec![ZoleanLevelKind::Zero, ZoleanLevelKind::Succ(0), ZoleanLevelKind::Succ(1)],
         exprs: vec![
             ZoleanExprKind::Sort(0),
             ZoleanExprKind::Sort(1),
@@ -3115,77 +2945,17 @@ fn zolean_seal_r10_hash_equiv_cell2_relocation_exploit_traps_and_entry_arg0_pinn
                 expr_hash: cert_bad[1].expr_hash,
                 env_idx: 0,
             },
+            ZoleanExprKind::Sort(2),
         ],
-        facts: vec![
-            // rank 1: `⊢ Sort 1 ≡ Opaque(Sort 1)` via `R_10 sub = 10` (`HashEquiv`)
-            ZoleanFactStep {
-                rank: 1,
-                cls: 0,
-                n3_or_cut: 0,
-                op_tag: 0,
-                g_ctx: EMPTY_CTX_SENTINEL,
-                c_field: 0,
-                a_expr: 1,
-                b_expr: 2,
-                f3_lo: 0,
-                f3_hi: 0,
-                force_cut: false,
-                rule: ZoleanFactRule::CongSubstApp {
-                    sub: 10,
-                    lift_on_inst_eq: false,
-                    p1: None,
-                    p2: None,
-                    p3: None,
-                    e1: 1,
-                    e2: Some(2),
-                    e3: None,
-                    l1: None,
-                    l2: None,
-                },
-            },
-            // rank 2: `⊢ Sort 0 : Sort 1` (`TySort`)
-            ZoleanFactStep {
-                rank: 2,
-                cls: 1,
-                n3_or_cut: 0,
-                op_tag: 0,
-                g_ctx: EMPTY_CTX_SENTINEL,
-                c_field: 0,
-                a_expr: 0,
-                b_expr: 1,
-                f3_lo: 0,
-                f3_hi: 0,
-                force_cut: false,
-                rule: ZoleanFactRule::CongSubstApp {
-                    sub: 3,
-                    lift_on_inst_eq: false,
-                    p1: None,
-                    p2: None,
-                    p3: None,
-                    e1: 0,
-                    e2: Some(1),
-                    e3: None,
-                    l1: Some(0),
-                    l2: Some(1),
-                },
-            },
-            // rank 3: `⊢ Sort 0 : Opaque(Sort 1)` via `R_9 sub = 3` (`Conv`)
-            ZoleanFactStep {
-                rank: 3,
-                cls: 1,
-                n3_or_cut: 0,
-                op_tag: 0,
-                g_ctx: EMPTY_CTX_SENTINEL,
-                c_field: 0,
-                a_expr: 0,
-                b_expr: 2,
-                f3_lo: 0,
-                f3_hi: 0,
-                force_cut: false,
-                rule: ZoleanFactRule::EqStruct { sub: 3, p1: Some(1), p2: Some(0) },
-            },
-        ],
-        goal_fact_idx: 2,
+        facts: ranked(vec![
+            // `⊢ Sort 1 : Sort 2`, then `⊢ Sort 1 ≡ Opaque(Sort 1) : Sort 2` (`R_10 sub = 10`, `HashEquiv`)
+            ty_sort(1, 3, 1, 2),
+            row(0, 1, 2, 3, cong_rule(10, [Some(0), None, None], 1, Some(2), [None; 2])),
+            // `⊢ Sort 0 : Sort 1`, moved to `Opaque(Sort 1)` (`R_9 sub = 3`)
+            ty_sort(0, 1, 0, 1),
+            row(1, 0, 2, 0, eq_rule(3, 2, Some(1))),
+        ]),
+        goal_fact_idx: 3,
         goal_expr_idx: 2,
         bus_ports: Vec::new(),
         nat_env_idx: None,
@@ -3241,81 +3011,60 @@ fn zolean_seal_r14_nat_mul_even_high_word_and_boundary_teeth() {
     const SUCC_ID: u64 = 3;
     const ADD_ID: u64 = 4;
     const MUL_ID: u64 = 5;
-    let env = HolographicEnv::build(vec![ZoleanEnvEntry::NatConfig {
-        nat_id: NAT_ID,
-        zero_id: ZERO_ID,
-        succ_id: SUCC_ID,
-        add_id: ADD_ID,
-        mul_id: MUL_ID,
-    }]);
-
-    let run_nat_op = |is_mul: bool, a: u64, b: u64, rhs: u64| -> Result<(), ZoleanError> {
-        let op_id = if is_mul { MUL_ID } else { ADD_ID };
-        let wit = ZoleanWitness {
-            levels: vec![ZoleanLevelKind::Zero, ZoleanLevelKind::Succ(0), ZoleanLevelKind::ListNil],
+    let levels = vec![ZoleanLevelKind::Zero, ZoleanLevelKind::Succ(0), ZoleanLevelKind::ListNil];
+    let constant = |const_id: u64| ZoleanExprKind::Const { const_id, ulst: 2, is_ctor_nf: false, ctor_env_idx: None };
+    // `op a b ≡ rhs : Nat` with the typing of `op a b`, beside the goal `⊢ Prop : Type`.
+    let nat_op_witness = |op_hash: [u64; 4], is_mul: bool, a: u64, b: u64, rhs: u64| {
+        let (op_id, op_entry) = if is_mul { (MUL_ID, 2) } else { (ADD_ID, 1) };
+        let mut facts = vec![ty_sort(0, 1, 0, 1)];
+        facts.extend(ty_const(1, 2, 10, ZoleanDeclKind::Defn, op_entry, op_hash));
+        facts.extend([
+            ty_lit(3, 8),
+            ty_lit(4, 8),
+            ty_app(6, 9, 2, 3),
+            ty_app(7, 8, 5, 4),
+            kept(row(0, 7, 5, 8, ZoleanFactRule::NatArith { is_mul, lhs_ty: Some(6) })),
+        ]);
+        ZoleanWitness {
+            levels: levels.clone(),
             exprs: vec![
-                ZoleanExprKind::Sort(0), // 0: Prop
-                ZoleanExprKind::Sort(1), // 1: Type 0
-                ZoleanExprKind::Const {
-                    const_id: op_id,
-                    ulst: 2,
-                    is_ctor_nf: false,
-                    ctor_env_idx: None,
-                }, // 2: Nat.add or Nat.mul
-                ZoleanExprKind::LitNat(a), // 3: lit a
-                ZoleanExprKind::LitNat(b), // 4: lit b
-                ZoleanExprKind::LitNat(rhs), // 5: lit rhs
-                ZoleanExprKind::App(2, 3), // 6: op a
-                ZoleanExprKind::App(6, 4), // 7: (op a) b
+                ZoleanExprKind::Sort(0),       // 0: Prop
+                ZoleanExprKind::Sort(1),       // 1: Type 0
+                constant(op_id),               // 2: Nat.add or Nat.mul
+                ZoleanExprKind::LitNat(a),     // 3: lit a
+                ZoleanExprKind::LitNat(b),     // 4: lit b
+                ZoleanExprKind::LitNat(rhs),   // 5: lit rhs
+                ZoleanExprKind::App(2, 3),     // 6: op a
+                ZoleanExprKind::App(6, 4),     // 7: (op a) b
+                constant(NAT_ID),              // 8: Nat
+                ZoleanExprKind::ForallE(8, 8), // 9: Nat -> Nat
+                ZoleanExprKind::ForallE(8, 9), // 10: Nat -> Nat -> Nat
             ],
-            facts: vec![
-                ZoleanFactStep {
-                    rank: 1,
-                    cls: 0,
-                    n3_or_cut: 0,
-                    op_tag: 0,
-                    g_ctx: EMPTY_CTX_SENTINEL,
-                    c_field: 0,
-                    a_expr: 7,
-                    b_expr: 5,
-                    f3_lo: 0,
-                    f3_hi: 0,
-                    force_cut: true,
-                    rule: ZoleanFactRule::NatArith { is_mul, ctx_prem: None },
-                },
-                ZoleanFactStep {
-                    rank: 2,
-                    cls: 1,
-                    n3_or_cut: 0,
-                    op_tag: 0,
-                    g_ctx: EMPTY_CTX_SENTINEL,
-                    c_field: 0,
-                    a_expr: 0,
-                    b_expr: 1,
-                    f3_lo: 0,
-                    f3_hi: 0,
-                    force_cut: false,
-                    rule: ZoleanFactRule::CongSubstApp {
-                        sub: 3,
-                        lift_on_inst_eq: false,
-                        p1: None,
-                        p2: None,
-                        p3: None,
-                        e1: 0,
-                        e2: Some(1),
-                        e3: None,
-                        l1: Some(0),
-                        l2: Some(1),
-                    },
-                },
-            ],
-            goal_fact_idx: 1,
+            facts: ranked(facts),
+            goal_fact_idx: 0,
             goal_expr_idx: 1,
             bus_ports: Vec::new(),
             nat_env_idx: Some((0usize, [NAT_ID, ZERO_ID, SUCC_ID, ADD_ID, MUL_ID])),
             reflect: None,
-        };
-        wit.execute(&env).map(|_| ())
+        }
+    };
+    let shape = nat_op_witness([0; 4], false, 0, 0, 0);
+    let op_hash = shape.certify_exprs(&shape.certify_levels().unwrap()).unwrap()[10].expr_hash;
+    let op_typing =
+        |const_id| ZoleanEnvEntry::DeclTyping { const_id, num_us: 0, decl_kind: ZoleanDeclKind::Defn, raw_hash: op_hash };
+    let env = HolographicEnv::build(vec![
+        ZoleanEnvEntry::NatConfig {
+            nat_id: NAT_ID,
+            zero_id: ZERO_ID,
+            succ_id: SUCC_ID,
+            add_id: ADD_ID,
+            mul_id: MUL_ID,
+        },
+        op_typing(ADD_ID),
+        op_typing(MUL_ID),
+    ]);
+    let run_nat_op = |is_mul: bool, a: u64, b: u64, rhs: u64| -> Result<(), ZoleanError> {
+        nat_op_witness(op_hash, is_mul, a, b, rhs).execute(&env).map(|_| ())
     };
 
     let trapped = Err(ZoleanError::ExecutionTrapped(SemOutcome::Trap));
@@ -3336,94 +3085,27 @@ fn zolean_seal_r14_nat_mul_even_high_word_and_boundary_teeth() {
     assert_eq!(run_nat_op(false, u64::MAX, 0, u64::MAX), Ok(()), "u64::MAX + 0 MUST pass");
 
     // Nonzero upper bits in `hdr` (`hdr = 2`, `hdr >>> 1 != 0`) MUST trap in `R_14`:
-    let wit_ok = ZoleanWitness {
-        levels: vec![ZoleanLevelKind::Zero, ZoleanLevelKind::Succ(0), ZoleanLevelKind::ListNil],
-        exprs: vec![
-            ZoleanExprKind::Sort(0),
-            ZoleanExprKind::Sort(1),
-            ZoleanExprKind::Const {
-                const_id: ADD_ID,
-                ulst: 2,
-                is_ctor_nf: false,
-                ctor_env_idx: None,
-            },
-            ZoleanExprKind::LitNat(3),
-            ZoleanExprKind::LitNat(4),
-            ZoleanExprKind::LitNat(7),
-            ZoleanExprKind::App(2, 3),
-            ZoleanExprKind::App(6, 4),
-        ],
-        facts: vec![
-            ZoleanFactStep {
-                rank: 1,
-                cls: 0,
-                n3_or_cut: 0,
-                op_tag: 0,
-                g_ctx: EMPTY_CTX_SENTINEL,
-                c_field: 0,
-                a_expr: 7,
-                b_expr: 5,
-                f3_lo: 0,
-                f3_hi: 0,
-                force_cut: true,
-                rule: ZoleanFactRule::NatArith { is_mul: false, ctx_prem: None },
-            },
-            ZoleanFactStep {
-                rank: 2,
-                cls: 1,
-                n3_or_cut: 0,
-                op_tag: 0,
-                g_ctx: EMPTY_CTX_SENTINEL,
-                c_field: 0,
-                a_expr: 0,
-                b_expr: 1,
-                f3_lo: 0,
-                f3_hi: 0,
-                force_cut: false,
-                rule: ZoleanFactRule::CongSubstApp {
-                    sub: 3,
-                    lift_on_inst_eq: false,
-                    p1: None,
-                    p2: None,
-                    p3: None,
-                    e1: 0,
-                    e2: Some(1),
-                    e3: None,
-                    l1: Some(0),
-                    l2: Some(1),
-                },
-            },
-        ],
-        goal_fact_idx: 1,
-        goal_expr_idx: 1,
-        bus_ports: Vec::new(),
-        nat_env_idx: Some((0usize, [NAT_ID, ZERO_ID, SUCC_ID, ADD_ID, MUL_ID])),
-        reflect: None,
-    };
+    let wit_ok = nat_op_witness(op_hash, false, 3, 4, 7);
     let mut ar = ArenaBuilder::new();
     let packed = wit_ok.pack_bundle_into_arena(&env, &mut ar, &[]).expect("pack bundle");
     let mut arena_hdr2 = ar.finish();
-    // Locate the `NatArith` advice cell (`hdr = 0, fw0 = 1 << 32, fw1 = EMPTY_CTX_SENTINEL, fw2 = pack32(7, 5)`):
-    let target_fw0 = 1u64 << 32;
-    let target_fw1 = EMPTY_CTX_SENTINEL as u64;
-    let target_fw2 = pack32(7, 5);
-    let mut adv_cell = None;
-    for i in (0..arena_hdr2.len().saturating_sub(4)).step_by(2) {
-        if arena_hdr2[i] == 0
-            && arena_hdr2[i + 1] == target_fw0
-            && arena_hdr2[i + 2] == target_fw1
-            && arena_hdr2[i + 3] == target_fw2
-        {
-            adv_cell = Some((i / 2) as u64);
-            arena_hdr2[i] = 2; // invalid `hdr` with `hdr >>> 1 != 0`
-            break;
-        }
-    }
-    let adv_ptr = adv_cell.expect("located R_14 advice cell");
-    let exec_hdr2 = zklean_semvm_program()
-        .execute(14, adv_ptr, packed.bundle_ptr, 1 << 20, [0u64; 4], arena_hdr2)
-        .expect("run R_14 hdr=2");
-    assert_eq!(exec_hdr2.statement.outcome, SemOutcome::Trap, "R_14 must trap on hdr >>> 1 != 0");
+    // Locate the advice cell of the `NatArith` fact (rank 8) by its four leading words.
+    let target = [0, 8u64 << 32, pack32(u64::from(EMPTY_CTX_SENTINEL), 8), pack32(7, 5)];
+    let at = (0..arena_hdr2.len().saturating_sub(4))
+        .step_by(2)
+        .find(|&i| arena_hdr2[i..i + 4] == target)
+        .expect("located R_14 advice cell");
+    let run_r14 = |arena: Vec<u64>| {
+        let exec = zklean_semvm_program()
+            .execute(14, (at / 2) as u64, packed.bundle_ptr, 1 << 20, [0u64; 4], arena)
+            .expect("run R_14");
+        exec.statement.outcome
+    };
+    let exec_hdr2 = {
+        arena_hdr2[at] = 2; // invalid `hdr` with `hdr >>> 1 != 0`
+        run_r14(arena_hdr2)
+    };
+    assert_eq!(exec_hdr2, SemOutcome::Trap, "R_14 must trap on hdr >>> 1 != 0");
 }
 
 #[test]

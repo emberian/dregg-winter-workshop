@@ -505,7 +505,7 @@ def validateZoleanTarget (H : Sponge64)
     (entries : List ZoleanEnvEntry)
     (wits : List EntryWitness)
     (goalExpr : Expr)
-    (goalSortCert : TyCert × ConvCert)
+    (goalSortCert : TyCert)
     (target : ZoleanTargetTriple) : Bool :=
   match replayValidatedDecls Env.empty decls with
   | none => false
@@ -531,7 +531,7 @@ def validateSupplyChainCert (H : Sponge64)
     (wits : List EntryWitness)
     (safetySpecHead : Nat)
     (artifactCode : Expr)
-    (goalSortCert : TyCert × ConvCert)
+    (goalSortCert : TyCert)
     (target : ZoleanTargetTriple) : Bool :=
   match replayValidatedDecls Env.empty decls with
   | none => false
@@ -558,7 +558,7 @@ theorem validateZoleanTarget_sound (H : Sponge64)
     (entries : List ZoleanEnvEntry)
     (wits : List EntryWitness)
     (goalExpr : Expr)
-    (goalSortCert : TyCert × ConvCert)
+    (goalSortCert : TyCert)
     (target : ZoleanTargetTriple)
     (hValid : validateZoleanTarget H decls entries wits goalExpr goalSortCert target = true) :
     ∃ env : Env,
@@ -629,7 +629,7 @@ theorem validateSupplyChainCert_sound (H : Sponge64)
     (wits : List EntryWitness)
     (safetySpecHead : Nat)
     (artifactCode : Expr)
-    (goalSortCert : TyCert × ConvCert)
+    (goalSortCert : TyCert)
     (target : ZoleanTargetTriple)
     (hValid : validateSupplyChainCert H decls entries wits safetySpecHead artifactCode goalSortCert target = true) :
     ∃ env : Env,
@@ -684,7 +684,7 @@ theorem tooth_synthetic_axiom_entry_rejected (H : Sponge64)
     (constId numUs : Nat) (rh : Hash256)
     (wits : List EntryWitness)
     (goalExpr : Expr)
-    (goalSortCert : TyCert × ConvCert)
+    (goalSortCert : TyCert)
     (target : ZoleanTargetTriple) :
     validateZoleanTarget H decls
       (pre ++ [ZoleanEnvEntry.declTyping constId numUs .axiomDecl rh] ++ post)
@@ -708,7 +708,7 @@ theorem tooth_unnormalized_supply_chain_code_rejected (H : Sponge64)
     (wits : List EntryWitness)
     (safetySpecHead : Nat)
     (ty e : Expr)
-    (goalSortCert : TyCert × ConvCert)
+    (goalSortCert : TyCert)
     (target : ZoleanTargetTriple) :
     validateSupplyChainCert H decls entries wits safetySpecHead
       (.app (.lam ty (.bvar 0)) e) goalSortCert target = false := by
@@ -730,7 +730,7 @@ theorem tooth_mismatched_goal_hash_rejected (H : Sponge64)
     (entries : List ZoleanEnvEntry)
     (wits : List EntryWitness)
     (goalExpr : Expr)
-    (goalSortCert : TyCert × ConvCert)
+    (goalSortCert : TyCert)
     (target : ZoleanTargetTriple)
     (hMismatch : target.goalExprHash ≠ computeGoalHash48 H env goalExpr) :
     validateZoleanTarget H decls entries wits goalExpr goalSortCert target = false := by
@@ -752,7 +752,7 @@ theorem tooth_bad_natConfig_add_mul_rejected (H : Sponge64)
     (natId zeroId succId opId : Nat)
     (wits : List EntryWitness)
     (goalExpr : Expr)
-    (goalSortCert : TyCert × ConvCert)
+    (goalSortCert : TyCert)
     (target : ZoleanTargetTriple) :
     validateZoleanTarget H decls
       (pre ++ [ZoleanEnvEntry.natConfig natId zeroId succId opId opId] ++ post)

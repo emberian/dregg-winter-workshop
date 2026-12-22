@@ -311,6 +311,13 @@
     {
       "package": "panzk/lean",
       "module": "PanZk.ZkLean.SemVmBookSound",
+      "theorem": "PanZk.ZkLean.SemVmBookSound.zkLeanSemBook_regions_sound",
+      "artifact_const": "PanZk.ZkLean.SemVmBook.zkLeanSemBook",
+      "target_const": "PanZk.ZkLean.HasType"
+    },
+    {
+      "package": "panzk/lean",
+      "module": "PanZk.ZkLean.SemVmBookSound",
       "theorem": "PanZk.ZkLean.SemVmBookSound.zkHolSemBook_regions_sound",
       "artifact_const": "PanZk.ZkLean.SemVmBook.zkHolSemBook",
       "target_const": "PanZk.HolMeta.Deriv"

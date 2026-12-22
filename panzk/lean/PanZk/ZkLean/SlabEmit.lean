@@ -15,6 +15,7 @@ the circuit, then the decoded goal type is inhabited:
 `∃ pf, HasType ⟨env, []⟩ [] pf (decodedGoalTy sh pubIo)`.
 -/
 import PanZk.ZkLean.Flat
+import Dsig.Tactics.StdAxioms
 
 namespace PanZk.ZkLean.SlabEmit
 
@@ -36,15 +37,16 @@ structure ZkLeanShape where
   pubF : Nat
   deriving DecidableEq, Repr, Inhabited
 
-/-- Fact-row reads: rows `g, p1 … p7`, four expression entries, two level entries. -/
+/-- Fact-row reads: rows `g, p1 … p7`, four expression entries, two level entries,
+a fifth expression entry. -/
 def factReads : List ReadSlot :=
   (List.range 8).map (fun k => ⟨2, .f (k + 1)⟩) ++
-    [⟨1, .ra 0⟩, ⟨1, .ra 1⟩, ⟨1, .ra 2⟩, ⟨1, .ra 3⟩, ⟨0, .ra 4⟩, ⟨0, .ra 5⟩]
+    [⟨1, .ra 0⟩, ⟨1, .ra 1⟩, ⟨1, .ra 2⟩, ⟨1, .ra 3⟩, ⟨0, .ra 4⟩, ⟨0, .ra 5⟩, ⟨1, .ra 6⟩]
 
 def lvlProg : Prog := ⟨[⟨0, .f 1⟩, ⟨0, .f 2⟩], 0, [], lvlKinds⟩
 def exprProg : Prog := ⟨[⟨1, .f 2⟩, ⟨1, .f 3⟩, ⟨1, .f 4⟩], 1, [], exprKinds⟩
-def factProg : Prog := ⟨factReads, 6, factCommon, factKinds⟩
-def goalProg : Prog := ⟨factReads, 6, factCommon, goalKinds⟩
+def factProg : Prog := ⟨factReads, 7, factCommon, factKinds⟩
+def goalProg : Prog := ⟨factReads, 7, factCommon, goalKinds⟩
 
 /-- Where a block template lives: fields at codes `0 .. tw`, auxiliary words at `tw .. tw + aw`,
 and the entry index at code `tw + aw`. -/
@@ -284,16 +286,14 @@ theorem factOk_sound' (env : Env) (tb : Tabs) (L E : Nat → Nat → Nat) (r : N
   rw [ite_f h8] at hok
   by_cases h7 : tb.F r 0 = 7
   · rw [ite_t h7] at hok
-    rw [rowSem_axc _ tb h7, d9, d10]
-    intro Γ
+    rw [rowSem_axc _ tb h7]
     split at hok
     · rename_i c us hc
       split at hok
       · rename_i lps v hv
         simp only [Bool.and_eq_true, beq_iff_eq] at hok
         obtain ⟨hl, hval⟩ := hok
-        rw [hc, hval]
-        exact .delta hv hl
+        exact ⟨c, us, lps, v, by rw [d9, hc], hv, hl, by rw [d10, hval]⟩
       · exact absurd hok (by decide)
     · exact absurd hok (by decide)
   rw [ite_f h7] at hok
@@ -457,7 +457,8 @@ theorem fview_of {P : Prog} (hPr : P.reads = factReads) {pl : Place} {v : Nat �
       rw [List.getElem?_append_right (by simp only [List.length_map, List.length_range]; omega)]
       simp only [List.length_map, List.length_range]
       rcases (by omega : k = 0 ∨ k = 1) with rfl | rfl <;> rfl)).1 rfl
-  refine ⟨hf, Place.val_c _ _ _ v, hme, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  have hE4 := (rd 14 ⟨1, .ra 6⟩ (by rw [hPr]; rfl)).2.1 rfl
+  refine ⟨hf, Place.val_c _ _ _ v, hme, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · intro k j hk hj
     have := (rd k ⟨2, .f (k + 1)⟩ (by rw [hPr]; exact factReads_get k hk)).2.2 rfl
     rw [this.2 j hj, hf (k + 1) (by omega)]
@@ -465,10 +466,12 @@ theorem fview_of {P : Prog} (hPr : P.reads = factReads) {pl : Place} {v : Nat �
   · exact (hE 1 (by decide)).2
   · exact (hE 2 (by decide)).2
   · exact (hE 3 (by decide)).2
+  · exact hE4.2
   · exact (hE 0 (by decide)).1
   · exact (hE 1 (by decide)).1
   · exact (hE 2 (by decide)).1
   · exact (hE 3 (by decide)).1
+  · exact hE4.1
   · exact (hL 0 (by decide)).2
   · exact (hL 1 (by decide)).2
   · exact (hL 0 (by decide)).1
@@ -601,5 +604,6 @@ theorem zkLeanSlabCircuit_sat_implies_hasType (sh : ZkLeanShape) (env : Env) (pu
   rw [← dE _ hgoal]
   exact hrow
 
-end PanZk.ZkLean.SlabEmit
+#assert_std_axioms zkLeanSlabCircuit_sat_implies_hasType
 
+end PanZk.ZkLean.SlabEmit

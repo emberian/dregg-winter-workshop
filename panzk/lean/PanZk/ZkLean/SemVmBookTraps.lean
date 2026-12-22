@@ -12,7 +12,9 @@ The shared tools for statements about the regions of `PanZk.ZkLean.SemVmBook`:
   `requireEqWhen`, `requireLt`, `requireLtWhen`, `requireHashEq`, `requireHashEqWhen`) says when
   it did not fire;
 * the tactics `sop_norm_traps` (one linear pass turning the trap wires left by `sop_bvcgen` into
-  hypotheses), `sop_fire` (discharge the guards the context decides) and `sop_prune_lets`.
+  hypotheses), `sop_fire` (discharge the guards the context decides) and `sop_prune_lets`;
+* the fields of fact and entry records (`factA`, `entTag`, …), the certified calls a contract cites
+  (`OpenAt`, `PremAt`), and `sop_row`, which proves a row contract from the fired hypotheses.
 
 The declarations keep the namespace `PanZk.ZkLean.SemVmBookSound` they were written in.
 
@@ -884,5 +886,194 @@ elab "sop_prune_lets" : tactic => withMainContext do
   replaceMainGoal [goal]
 
 end TrapNormElab
+
+/-! ## 2. The fields of the book's records, and its certified calls
+
+A fact record is four words `(fw0, fw1, fw2, fw3)`; an entry record of the expression or level
+table is four words too, `(summary, d1, k1 | k2 << 32, k3 | d2 << 32)`. The names below are what
+the region contracts and their semantics are written in; all are reducible. -/
+
+abbrev lo32 (w : BitVec 64) : BitVec 64 := w &&& 0xFFFFFFFF#64
+abbrev hi32 (w : BitVec 64) : BitVec 64 := w >>> 32
+
+section Fields
+variable (r : Hash256)
+
+/-- Fact class: `0` equation, `1` typing, `2` context, `3` membership, `4` operation, `5` iota walk,
+`6` iota schema, `7` definition, `8` constant typing. -/
+abbrev factCls : BitVec 64 := r.1 &&& 0xFF#64
+abbrev factN3 : BitVec 64 := (r.1 >>> 8) &&& 0xFFFF#64
+abbrev factOp : BitVec 64 := (r.1 >>> 24) &&& 0xFF#64
+abbrev factG : BitVec 64 := lo32 r.2.1
+abbrev factC : BitVec 64 := hi32 r.2.1
+abbrev factA : BitVec 64 := lo32 r.2.2.1
+abbrev factB : BitVec 64 := hi32 r.2.2.1
+abbrev factLo : BitVec 64 := lo32 r.2.2.2
+abbrev factHi : BitVec 64 := hi32 r.2.2.2
+
+/-- The four arities of a schema record: arguments before the major premise, the constructor's
+arguments, the leading arguments the right side keeps, the constructor's parameters it drops. -/
+abbrev schBefore : BitVec 64 := factLo r &&& 0xFFFF#64
+abbrev schCargs : BitVec 64 := factLo r >>> 16
+abbrev schKeep : BitVec 64 := factHi r &&& 0xFFFF#64
+abbrev schDrop : BitVec 64 := factHi r >>> 16
+
+/-- Entry tag. Expressions: `0` bvar, `1` fvar, `2` sort, `3` const, `4` app, `5` lam, `6` forallE,
+`7` letE, `8` lit, `9` proj. Levels: `0` zero, `1` succ, `2` max, `3` imax, `4` param, `5` nil, `6` cons. -/
+abbrev entTag : BitVec 64 := r.1 &&& 0xFF#64
+/-- An expression's "has a free variable" bit; a level's "has a parameter" bit. -/
+abbrev entBit8 : BitVec 64 := (r.1 >>> 8) &&& 1#64
+/-- An expression's "has a level parameter" bit. -/
+abbrev entLp : BitVec 64 := (r.1 >>> 9) &&& 1#64
+abbrev entRng : BitVec 64 := (r.1 >>> 16) &&& 0xFFFF#64
+abbrev entFvb : BitVec 64 := r.1 >>> 32
+/-- The value of a closed level. -/
+abbrev lvlVal : BitVec 64 := r.1 >>> 16
+abbrev entD1 : BitVec 64 := r.2.1
+abbrev entK1 : BitVec 64 := lo32 r.2.2.1
+abbrev entK2 : BitVec 64 := hi32 r.2.2.1
+abbrev entK3 : BitVec 64 := lo32 r.2.2.2
+abbrev entD2 : BitVec 64 := hi32 r.2.2.2
+
+/-- `r` is the fact of operation `op` at cutoff `cut`. -/
+abbrev IsOp (op cut : BitVec 64) : Prop := factCls r = 4#64 ∧ factOp r = op ∧ factN3 r = cut
+
+/-- `p` types the left side of `r` at the type of `r`, in the context of `r`. -/
+abbrev TypesLeft (p : Hash256) : Prop :=
+  factCls p = 1#64 ∧ factG r = factG p ∧ factA r = factA p ∧ factC r = factB p
+
+end Fields
+
+section Calls
+variable (mem : Heap) (CallOk : SRec → Prop) (advPtr bundlePtr : BitVec 64)
+
+/-- The fact the row at `advPtr` claims, read off its advice. -/
+abbrev rowFact : Hash256 :=
+  ((mem advPtr).2, (mem (advPtr ^^^ 1#64)).1, (mem (advPtr ^^^ 1#64)).2, (mem (advPtr + 2#64)).1)
+
+/-- The seven premise words of a row's advice. -/
+abbrev rowSpec1 : BitVec 64 := (mem (advPtr + 2#64)).2
+abbrev rowSpec2 : BitVec 64 := (mem ((advPtr + 2#64) ^^^ 1#64)).1
+abbrev rowSpec3 : BitVec 64 := (mem ((advPtr + 2#64) ^^^ 1#64)).2
+abbrev rowSpec4 : BitVec 64 := (mem (advPtr + 4#64)).1
+abbrev rowSpec5 : BitVec 64 := (mem (advPtr + 4#64)).2
+abbrev rowSpec6 : BitVec 64 := (mem ((advPtr + 6#64) ^^^ 1#64)).1
+abbrev rowSpec7 : BitVec 64 := (mem ((advPtr + 6#64) ^^^ 1#64)).2
+
+/-- `R_12` returned the entry record at `e` for `idx` (a level when bit 32 of `idx` is set). -/
+abbrev OpenAt (idx e : BitVec 64) : Prop :=
+  ∃ f1 f2, CallOk ⟨12#64, idx, bundlePtr, f1, e, f2, 0#64, []⟩
+
+abbrev OpenLvlAt (idx e : BitVec 64) : Prop := OpenAt CallOk bundlePtr (idx ||| 0x100000000#64) e
+
+/-- `R_13` returned the fact record at `p` for `spec`, below the rank of the row at `advPtr`. -/
+abbrev PremAt (spec p : BitVec 64) : Prop :=
+  ∃ f1 f2, CallOk ⟨13#64, spec, lo32 bundlePtr ||| (hi32 (mem advPtr).2 <<< 32), f1, p, f2, 0#64, []⟩
+
+/-- `R_16` accepted the universe lists `u` and `v`. -/
+abbrev LvlListEqAt (u v : BitVec 64) : Prop :=
+  ∃ f1 q f2, CallOk ⟨16#64, lo32 u ||| (v <<< 32), bundlePtr, f1, q, f2, 0#64, []⟩
+
+/-- A context other than the empty one is cited: `spec` is the `CTX` fact of handle `g`. -/
+abbrev CtxCited (g spec : BitVec 64) : Prop :=
+  g ≠ emptyCtxSentinel →
+    ∃ p, PremAt mem CallOk advPtr bundlePtr spec p ∧
+      factCls (readHash4 mem p) = 2#64 ∧ g = factC (readHash4 mem p)
+
+/-- `res` is the codomain `body` (entry record at `eBody`) instantiated at `arg`: `body` itself when
+it is closed and no premise is given, and otherwise by the operation fact `spec`. -/
+abbrev InstCodomain (spec arg body eBody res : BitVec 64) : Prop :=
+  let subst : Prop := ∃ p, PremAt mem CallOk advPtr bundlePtr spec p ∧
+    IsOp (readHash4 mem p) 0#64 0#64 ∧ factC (readHash4 mem p) = arg ∧
+    factA (readHash4 mem p) = body ∧ factB (readHash4 mem p) = res
+  (spec = 0#64 → entRng (readHash4 mem eBody) = 0#64 → res = body) ∧
+  (spec ≠ 0#64 → subst) ∧ (entRng (readHash4 mem eBody) ≠ 0#64 → subst)
+
+end Calls
+
+section RowElab
+open Lean Meta Elab Tactic
+
+private partial def rowGoals (leaf : Syntax.Tactic) (onHyp : Ident → TacticM (Syntax.Tactic))
+    (g : MVarId) : TacticM (List MVarId) := g.withContext do
+  let ty ← whnfR (← instantiateMVars (← g.getType))
+  if ty.isAppOfArity ``Exists 2 then
+    let α := ty.getAppArgs[0]!
+    let p := ty.getAppArgs[1]!
+    let w ← mkFreshExprMVar α
+    let g' ← mkFreshExprSyntheticOpaqueMVar (p.beta #[w])
+    g.assign (mkApp4 (mkConst ``Exists.intro [← getLevel α]) α p w g')
+    rowGoals leaf onHyp g'.mvarId!
+  else if ty.isAppOfArity ``And 2 then
+    let a := ty.getAppArgs[0]!
+    let b := ty.getAppArgs[1]!
+    let ga ← mkFreshExprSyntheticOpaqueMVar a
+    let gb ← mkFreshExprSyntheticOpaqueMVar b
+    g.assign (mkApp4 (mkConst ``And.intro) a b ga gb)
+    return (← rowGoals leaf onHyp ga.mvarId!) ++ (← rowGoals leaf onHyp gb.mvarId!)
+  else if ty.isForall then
+    let nm ← mkFreshUserName `hrow
+    let nm := Name.mkSimple s!"hrow{nm.hash % 1000000}"
+    let (_, g') ← (← g.change ty).intro nm
+    setGoals [g']
+    evalTactic (← onHyp (mkIdent nm))
+    let mut out : List MVarId := []
+    for g'' in ← getGoals do
+      out := out ++ (← rowGoals leaf onHyp g'')
+    return out
+  else
+    setGoals [g]
+    let s ← saveState
+    try
+      evalTactic leaf
+      getGoals
+    catch _ =>
+      s.restore
+      return [g]
+
+/-- Prove a row contract from the hypotheses left by `sop_fire`: open the existentials and
+conjunctions from left to right, close each atom with the first tactic (which also finds the
+witnesses, from the certified calls that name them), and at an implication introduce the hypothesis
+as `h` and run the second tactic. The atoms the first tactic does not close remain. -/
+elab "sop_row" "(" leaf:tactic ")" "intro" h:ident "=>" "(" t:tacticSeq ")" : tactic => do
+  let g ← getMainGoal
+  let rest := (← getGoals).drop 1
+  let out ← rowGoals leaf (fun nm => do
+    let body ← t.raw.replaceM fun s =>
+      return if s.isIdent && s.getId.eraseMacroScopes == h.getId.eraseMacroScopes then some nm.raw else none
+    `(tactic| ($(⟨body⟩):tacticSeq))) g
+  setGoals (out ++ rest)
+
+/-- Read the names of section 2 as the words of memory they stand for. -/
+macro "sop_words" : tactic => `(tactic| dsimp only [rowFact, readHash4, InstCodomain, CtxCited, OpenLvlAt,
+  IsOp, TypesLeft, rowSpec1, rowSpec2, rowSpec3, rowSpec4, rowSpec5, rowSpec6, rowSpec7, factCls, factN3,
+  factOp, factG, factC, factA, factB, factLo, factHi, schBefore, schCargs, schKeep, schDrop, entTag, entBit8,
+  entLp, entRng, entFvb, lvlVal, entD1, entK1, entK2, entK3, entD2, lo32, hi32, emptyCtxSentinel])
+
+/-- Split every conjunction among the hypotheses into its parts. -/
+elab "sop_split_ands" : tactic => do
+  let mut go := true
+  while go do
+    go := false
+    let g ← getMainGoal
+    let next? ← g.withContext do
+      for decl in ← getLCtx do
+        if !decl.isImplementationDetail && !decl.isLet then
+          let ty := (← instantiateMVars decl.type).consumeMData
+          if ty.isAppOfArity ``And 2 then
+            let a := ty.appFn!.appArg!
+            let b := ty.appArg!
+            let nm := decl.userName
+            let g ← g.assert (nm.appendAfter "l") a (mkApp3 (mkConst ``And.left) a b (mkFVar decl.fvarId))
+            let (_, g) ← g.intro1P
+            let g ← g.assert (nm.appendAfter "r") b (mkApp3 (mkConst ``And.right) a b (mkFVar decl.fvarId))
+            let (_, g) ← g.intro1P
+            return some (← g.clear decl.fvarId)
+      return none
+    if let some g := next? then
+      replaceMainGoal [g]
+      go := true
+
+end RowElab
 
 end PanZk.ZkLean.SemVmBookSound

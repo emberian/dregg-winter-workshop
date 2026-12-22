@@ -135,15 +135,15 @@ A flat circuit for a typechecker has one row layout wide enough for its most com
 ) <fig-zolean-regions>
 
 #invariant-box(
-  "What the root theorem assumes",
-  [`zlRootSrc_refines_closed_hasType` starts from a successful evaluation of the root source, a valid reply log, the bounded requested goal and its hash, and an interpretation of the empty context. It assumes that successful calls to `R_12` and `R_13` return valid expression and premise records. Under those assumptions it derives either a collision among the relevant hash inputs or a term `pf` with `HasType ⟨env, []⟩ [] pf goal`. An end-to-end justification from serialized bytes must also establish those premises and connect the proof verifier to that execution.],
-  src: "PanZk/ZkLean/ZkLeanKernelRefine.lean",
+  "What an accepted run proves",
+  [`zkLeanSemBook_regions_sound` starts from an accepting run of the book, entered at `R_0`, on a certificate without import ports. The header commits to a tree of entries that hold of the environment `env` (types of constants, values of definitions, recursor rules), and it carries a hash of the requested goal. The theorem gives a term `pf` with `HasType ⟨env, []⟩ [] pf goal`, or one of three events among the blocks hashed by the run and the statement: two of them collide, one hashes to zero, or one hashes to the first two words of an expression node. The proof reads the level and expression tables off the certified rows, then goes by induction on the rank of a fact: `R_13` hands a row only facts of smaller rank, and every row of `R_8` to `R_11` and `R_14` is a rule of the typing judgment. `zkLeanSemBook_trace_typed` starts from a committed trace instead, and adds the case where a link check passes on few of its coins. A certificate with import ports proves its goal from the imported hypotheses and is outside both statements.],
+  src: "PanZk/ZkLean/ZkLeanWholeBook.lean · PanZk/ZkLean/ZkLeanTraceSound.lean",
 )
 
 #counterexample-box(
   "Three region boundaries that admitted forgeries",
-  [In `R_6`, a de Bruijn index was checked for closedness by computing `index + 1` in 64-bit arithmetic, so `bvar (2^64 - 1)` wrapped to zero and was certified as a closed term. The region now requires `index < 65535` for `bvar` and `index < 0xFFFFFFFF` for `fvar` before the increment (`zlCheckExprLeafSrc_index_bounds`). In `R_14`, a 64-bit `Nat.mul` checked only the low bit of the high product word, so an overflowing product such as $2^(63) dot 4$, whose high word is `2`, passed as zero. The region now requires all 64 bits of `prodHi` to be zero, and negative tests cover $2^(63) dot 4$, $2^(63) dot 2$, and the square of `u64::MAX` (`zlCheckNatMulSrc_eval_sound`). In `R_10`, the hash-equivalence sub-rule compared two nodes' stored hashes without always opening the left node, so an unopened cell relocated to a matching hash could pass. The region now opens both sides unconditionally before comparing.],
-  src: "PanZk/ZkLean/ZkLeanStructuralSound.lean · PanZk/ZkLean/SemVmBookLeafBounds.lean",
+  [In `R_6`, a de Bruijn index was checked for closedness by computing `index + 1` in 64-bit arithmetic, so `bvar (2^64 - 1)` wrapped to zero and was certified as a closed term. The region now requires `index < 65535` for `bvar` and `index < 0xFFFFFFFF` for `fvar` before the increment (`zlCheckExprLeafSrc_index_bounds`). In `R_14`, a 64-bit `Nat.mul` checked only the low bit of the high product word, so an overflowing product such as $2^(63) dot 4$, whose high word is `2`, passed as zero. The region now requires all 64 bits of `prodHi` to be zero, so a product that does not fit 64 bits traps whatever its low word is (`tooth_r14_nat_mul_overflow_traps`). In `R_10`, the hash-equivalence sub-rule compared two nodes' stored hashes without always opening the left node, so an unopened cell relocated to a matching hash could pass. The region now opens both sides unconditionally before comparing.],
+  src: "PanZk/ZkLean/ZkLeanRefusals.lean · PanZk/ZkLean/SemVmBookLeafBounds.lean",
 )
 
 === The HOL bridge
@@ -237,17 +237,17 @@ In a proof of $(Q and Q) and (Q and Q)$ the two branches might each recompute $Q
 
 === A compiler for checked judgments
 
-`ProofCompiler.lean` starts with a typing certificate `c`. The baseline is a direct encoding of that derivation. `compileTyCertWith` tries to eliminate redundant conversions, group a function with its successive arguments into an application spine and replace long conversion trees with directed reduction scripts. A script names the subexpression to reduce at each step. The checker replays both sides of the conversion to a common expression. If replay fails, the compiler can keep the original conversion. A reflection rule may also replace a subproof with a compact certificate when the corresponding checker has a soundness argument.
+`ProofCompiler.lean` starts with a typing certificate `c`. The baseline is a direct encoding of that derivation. `compileTyCertWith` tries to eliminate redundant conversions and group a function with its successive arguments into an application spine. Conversions are typed, $Gamma tack a equiv b : A$, and the typing of each reduction step contains the steps before it, so the certificate written as a tree grows exponentially with the length of a computation. Equations are therefore nodes of the same table as typings, cited by index, and each judgment is checked once. A reflection rule may also replace a subproof with a compact certificate when the corresponding checker has a soundness argument.
 
 An output slot records a context, an optional term and a type. An absent term can express that some proof exists. `shareExact` compares all three fields, so a slot with an absent term stays distinct from one supplying a dependent argument. After remapping indices it replays the candidate. `shareExact_checkedRoot` preserves the complete root judgment of this pass, including failure.
 
 #invariant-box(
   "The compiler's cost guarantee",
-  [If `checkTy` returns the input proof and requested type in the empty context, `compileTyCertWith_complete` gives acceptance of the compiled certificate for that type. `compileKnownProof_cost_nonincreasing` bounds `compiledCertCost` by the baseline sum of rule costs. In the four-branch example with $Q$ the equation `peanoAdd 5 5 = 10`, Lean proves at least a fourfold reduction without cuts and a tenfold reduction with the verified addition cut. This measure charges a directed reduction once regardless of the length of the path to its redex.],
+  [If `checkTy` returns the input proof and requested type in the empty context, `compileTyCertWith_complete` gives acceptance of the compiled certificate for that type. `compileKnownProof_cost_nonincreasing` bounds `compiledCertCost` by the baseline sum of rule costs. `compileTyCertWith_cost_le` bounds the table by the cost of the certificate read as a tree.],
   src: "PanZk/ZkLean/ProofCompiler.lean",
 )
 
-Path lengths matter in the upgrade proofs. For `floor_self`, guided scripts and exact sharing took the compiled cost from 1,915 to 572 and the graph from 120 to 100 nodes. Counting nested path constructors too gives 1,935 to 1,417. For `floor_upgraded` the corresponding costs are 2,148 to 842 and 2,187 to 1,670. Both comparisons hold the environment fixed and use no reflection cuts.
+The upgrade proofs are too large to walk as trees. `compileShared` visits each shared part of a certificate once and checks the result (`compileShared_checks`); it runs neither the scaffolding nor the spine pass. It takes `floor_self` from 3,905 nodes to 3,789 and `floor_upgraded` from 5,085 to 4,896, with the environment fixed and no reflection cuts.
 
 === A compiler for the SemVM witness
 
@@ -257,17 +257,17 @@ A separate specialization, `OneTimeFutamuraBridge`, compiles an upgrade predicat
 
 === When a smaller witness changes the circuit
 
-The direct Slab emitter flattens a `TyCert`. It checks the source first, reuses a typing row for an identity conversion and combines changes to a function and its argument into one congruence. It can use `elimScaffolding` before compacting. It accepts a candidate only when the public words agree and neither live facts nor declared size increases. Requiring the source to check catches an invalid intermediate conversion even if its final type happens to be correct.
+The direct Slab emitter flattens a typed certificate, one row for each judgment and context. It visits each certificate node once, then evaluates every row program on the finished tables and refuses to write a table with a wrong row. A closed term whose typing would recur under several binders is bound once by a `let` outside them, and its typing is read off the declaration.
 
 #manual-table(
-  (1fr, 76pt, 76pt, 86pt, 87pt),
-  [*Upgrade witness*], [*Original facts*], [*Final facts*], [*Final slots*], [*Final words*],
-  [`floor_self`], [5,054], [4,089], [4,096], [1,499,206],
-  [`floor_upgraded`], [6,210], [4,924], [8,192], [2,662,540],
-  [`bad_weak_refined`], [6,248], [4,964], [8,192], [2,662,540],
+  (1fr, 100pt, 100pt),
+  [*Upgrade witness*], [*Facts*], [*Declared slots*],
+  [`floor_self`], [9,462], [16,384],
+  [`floor_upgraded`], [12,015], [16,384],
+  [`bad_weak_refined`], [12,068], [16,384],
 )
 
-All three started at 8,192 slots. Only the first crossed the padding threshold, reducing the declared layout by 43.7%. The Rust consumer of the regenerated witnesses rejects the weak statement under the strong floor. That statement checks under its own weaker policy. On the SemVM path the reference execution fell from 7,105,524 to 6,223,409 live region words while its lane exponents stayed fixed. Receipt length also depends on the padded layout. `lake exe zklean-upgrade-emit --check` compares the three regenerated witnesses and their public interfaces with the files the Rust consumer reads.
+A conversion that carries its type needs more rows than one that does not: with untyped conversion these witnesses had 4,090, 4,925 and 4,965 facts. The types are what makes the judgment mean anything (`PanZk/ZkLean/TypedConvTeeth.lean` runs the untyped derivation of `False` and shows where a typed one stops). The Rust consumer of the regenerated witnesses rejects the weak statement under the strong floor. That statement checks under its own weaker policy. Receipt length depends on the padded layout. `lake exe zklean-upgrade-emit --check` compares the three regenerated witnesses and their public interfaces with the files the Rust consumer reads.
 
 == Incremental certification <sec-zolean-incremental>
 
@@ -278,7 +278,7 @@ What can a verifier keep after answering the first request? While constructing a
 In Lean, `SharedCert.Prefix` holds valid slots under one context of declarations and one reflection table. `link?` evaluates a standalone certificate, remaps indices into the prefix and rechecks the new suffix. The extension must preserve the standalone root and stay within its structural cost. The receiver compares every requested type with its own root in the empty local context. It can request the same type twice. Swapping two distinct roots fails.
 
 #example-box("Sharing across two upgrade proofs")[
-  After `floor_self` the compiler has 100 checked nodes. The standalone `floor_upgraded` has 171. Appending it adds 170 nodes at cost 841, saving a single slot. Requesting `floor_self` again adds zero. `SharedCert.composed` relates successive extensions to replay of their concatenation. `Extension.sound` supplies a proof of the requested goal. Most savings in this example come from shortening conversions within a derivation.
+  After `floor_self` the compiler has 3,789 checked nodes. The standalone `floor_upgraded` has 4,896. Appending it adds 4,020, because 876 are already there. Requesting `floor_self` again adds zero. `SharedCert.composed` relates successive extensions to replay of their concatenation. `Extension.sound` supplies a proof of the requested goal.
 ]
 
 In HOL, `CheckedDag` owns the checked base, including term and memo tables, with a fixed list of axioms. New steps can refer only to earlier indices. Therefore appending a suffix cannot change the premises used by the old steps. `PanZk.ZkHol.Incremental.append_exact` states the resulting Boolean equality

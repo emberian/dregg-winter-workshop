@@ -22,10 +22,10 @@ open PanZk.ZkLean.SemVmBook
 
 set_option autoImplicit false
 
-/-- `h` is the hash of an expression node with summary word `w` (of tag `t`) and payload `w2..w7`,
+/-- `h` is the hash of an expression node with the 32-bit summary word `w` (of tag `t`) and payload `w2..w7`,
 and `Q` holds of its block. -/
 def ExprNode (H : Sponge64) (Q : Block64 → Prop) (t : Nat) (w w2 w3 w4 w5 w6 w7 : BitVec 64) (h : Hash256) : Prop :=
-  w.toNat % 256 = t ∧ Q (domExprNode, w, w2, w3, w4, w5, w6, w7) ∧ h = H (domExprNode, w, w2, w3, w4, w5, w6, w7)
+  (w.toNat % 256 = t ∧ w.toNat < 2 ^ 32) ∧ Q (domExprNode, w, w2, w3, w4, w5, w6, w7) ∧ h = H (domExprNode, w, w2, w3, w4, w5, w6, w7)
 
 /-- `u` hashes to `h` with all blocks in `Q`. -/
 def LvlHashed (H : Sponge64) (Q : Block64 → Prop) (u : Level) (h : Hash256) : Prop :=
@@ -78,7 +78,7 @@ theorem ExprNode.inj {H : Sponge64} {Q : Block64 → Prop} (hH : SpongeInjOn H Q
   obtain ⟨ht', hq', he'⟩ := h2
   obtain ⟨_, a1, a2, a3, a4, a5, a6, a7⟩ := block64_eq (hH _ _ hq hq' (he.symm.trans he'))
   dsimp only at a1 a2 a3 a4 a5 a6 a7
-  exact ⟨by rw [← ht, ← ht', a1], a2, a3, a4, a5, a6, a7⟩
+  exact ⟨by rw [← ht.1, ← ht'.1, a1], a2, a3, a4, a5, a6, a7⟩
 
 theorem HashOf.tag_eq {H : Sponge64} {Q : Block64 → Prop} (hH : SpongeInjOn H Q) {e e' : Expr} {h : Hash256}
     (h1 : HashOf H Q e h) (h2 : HashOf H Q e' h) : exprTag e = exprTag e' := by
@@ -184,33 +184,44 @@ theorem HashOf.inj {H : Sponge64} {Q : Block64 → Prop} (hH : SpongeInjOn H Q) 
     obtain rfl := hash256_of_words c0 c1 c2 c3
     rw [ofNat64_inj s1 s2 cs, ofNat64_inj i1 i2 ci, ih x1 x2]
 
+theorem exprSummaryWord_lt (env : Env) (e : Expr) : (exprSummaryWord env e).toNat < 2 ^ 32 := by
+  have ht : exprTag e < 256 := by cases e <;> simp [exprTag]
+  simp only [exprSummaryWord, BitVec.toNat_ofNat]
+  refine Nat.lt_of_le_of_lt (Nat.mod_le _ _) ?_
+  have := Nat.mod_lt e.bvarRange (show 0 < 65536 by decide)
+  split <;> split <;> split <;> omega
+
+theorem exprSummaryWord_ok (env : Env) (e : Expr) :
+    (exprSummaryWord env e).toNat % 256 = exprTag e ∧ (exprSummaryWord env e).toNat < 2 ^ 32 :=
+  ⟨exprSummaryWord_tag_mod env e, exprSummaryWord_lt env e⟩
+
 /-- **The canonical hash is a hash.** -/
 theorem hashOf_exprHash (H : Sponge64) (Q : Block64 → Prop) (env : Env) : ∀ e : Expr,
     exprBounded64 e → (∀ x ∈ exprHashBlocks H env e, Q x) → HashOf H Q e (exprHash H env e)
-  | .bvar i, hb, hq => ⟨hb, _, exprSummaryWord_tag_mod env (.bvar i), hq _ (by simp [exprHashBlocks]), rfl⟩
-  | .fvar i, hb, hq => ⟨hb, _, exprSummaryWord_tag_mod env (.fvar i), hq _ (by simp [exprHashBlocks]), rfl⟩
+  | .bvar i, hb, hq => ⟨hb, _, exprSummaryWord_ok env (.bvar i), hq _ (by simp [exprHashBlocks]), rfl⟩
+  | .fvar i, hb, hq => ⟨hb, _, exprSummaryWord_ok env (.fvar i), hq _ (by simp [exprHashBlocks]), rfl⟩
   | .sort u, hb, hq => ⟨_, lvlHash H u, ⟨rfl, fun x hx => hq x (by simp [exprHashBlocks, hx]), hb⟩,
-      exprSummaryWord_tag_mod env (.sort u), hq _ (by simp [exprHashBlocks]), rfl⟩
+      exprSummaryWord_ok env (.sort u), hq _ (by simp [exprHashBlocks]), rfl⟩
   | .const c us, hb, hq => ⟨hb.1, _, _, lvlListHash H us, ⟨rfl, fun x hx => hq x (by simp [exprHashBlocks, hx]), hb.2⟩,
-      exprSummaryWord_tag_mod env (.const c us), hq _ (by simp [exprHashBlocks]), rfl⟩
+      exprSummaryWord_ok env (.const c us), hq _ (by simp [exprHashBlocks]), rfl⟩
   | .app f a, hb, hq => ⟨_, _, _, hashOf_exprHash H Q env f hb.1 (fun x hx => hq x (by simp [exprHashBlocks, hx])),
       hashOf_exprHash H Q env a hb.2 (fun x hx => hq x (by simp [exprHashBlocks, hx])), hq _ (by simp [exprHashBlocks]),
-      exprSummaryWord_tag_mod env (.app f a), hq _ (by simp [exprHashBlocks]), rfl⟩
+      exprSummaryWord_ok env (.app f a), hq _ (by simp [exprHashBlocks]), rfl⟩
   | .lam f a, hb, hq => ⟨_, _, _, hashOf_exprHash H Q env f hb.1 (fun x hx => hq x (by simp [exprHashBlocks, hx])),
       hashOf_exprHash H Q env a hb.2 (fun x hx => hq x (by simp [exprHashBlocks, hx])), hq _ (by simp [exprHashBlocks]),
-      exprSummaryWord_tag_mod env (.lam f a), hq _ (by simp [exprHashBlocks]), rfl⟩
+      exprSummaryWord_ok env (.lam f a), hq _ (by simp [exprHashBlocks]), rfl⟩
   | .forallE f a, hb, hq => ⟨_, _, _, hashOf_exprHash H Q env f hb.1 (fun x hx => hq x (by simp [exprHashBlocks, hx])),
       hashOf_exprHash H Q env a hb.2 (fun x hx => hq x (by simp [exprHashBlocks, hx])), hq _ (by simp [exprHashBlocks]),
-      exprSummaryWord_tag_mod env (.forallE f a), hq _ (by simp [exprHashBlocks]), rfl⟩
+      exprSummaryWord_ok env (.forallE f a), hq _ (by simp [exprHashBlocks]), rfl⟩
   | .letE t v b, hb, hq => ⟨_, _, _, _, hashOf_exprHash H Q env t hb.1 (fun x hx => hq x (by simp [exprHashBlocks, hx])),
       hashOf_exprHash H Q env v hb.2.1 (fun x hx => hq x (by simp [exprHashBlocks, hx])),
       hashOf_exprHash H Q env b hb.2.2 (fun x hx => hq x (by simp [exprHashBlocks, hx])),
       hq _ (by simp [exprHashBlocks]), hq _ (by simp [exprHashBlocks]),
-      exprSummaryWord_tag_mod env (.letE t v b), hq _ (by simp [exprHashBlocks]), rfl⟩
-  | .lit (.natVal n), hb, hq => ⟨hb, _, exprSummaryWord_tag_mod env (.lit (.natVal n)), hq _ (by simp [exprHashBlocks]), rfl⟩
+      exprSummaryWord_ok env (.letE t v b), hq _ (by simp [exprHashBlocks]), rfl⟩
+  | .lit (.natVal n), hb, hq => ⟨hb, _, exprSummaryWord_ok env (.lit (.natVal n)), hq _ (by simp [exprHashBlocks]), rfl⟩
   | .proj s i e, hb, hq => ⟨hb.1, hb.2.1, _, _,
       hashOf_exprHash H Q env e hb.2.2 (fun x hx => hq x (by simp [exprHashBlocks, hx])),
-      exprSummaryWord_tag_mod env (.proj s i e), hq _ (by simp [exprHashBlocks]), rfl⟩
+      exprSummaryWord_ok env (.proj s i e), hq _ (by simp [exprHashBlocks]), rfl⟩
 
 /-- A table hash that equals the canonical hash of `e'` is a hash of `e'` only. -/
 theorem HashOf.eq_of_exprHash {H : Sponge64} {Q : Block64 → Prop} (hH : SpongeInjOn H Q) {env : Env}

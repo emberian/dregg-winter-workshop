@@ -25,10 +25,8 @@ def fuel : Nat := 60
 def main (args : List String) : IO UInt32 := do
   let out := args.headD "."
   let env := Teeth.E
-  let some c := Prover.infer env [] fuel [] pf | throw (IO.userError "no typing certificate")
-  let some (_, ty) := checkTy ⟨env, []⟩ [] c | throw (IO.userError "certificate refused")
-  let some cc := Prover.defeqC env fuel [] ty goal | throw (IO.userError "no conversion")
-  let cert := TyCert.conv c cc
+  let some cert := PanZk.ZkLean.Prover.proveL env [] false fuel [] pf goal
+    | throw (IO.userError "no typing certificate")
   unless checkTy ⟨env, []⟩ [] cert == some (pf, goal) do throw (IO.userError "checker refuses")
   let f ← match flatten env goal cert with
     | .ok f => pure f
@@ -36,7 +34,7 @@ def main (args : List String) : IO UInt32 := do
   let sh := f.shape
   unless statementOk sh env f.pubWords do throw (IO.userError "statementOk refuses")
   IO.println s!"shape {repr sh}"
-  IO.println s!"rows L {f.L.size} E {f.E.size} F {f.F.size}; numWords {sh.numWords}"
+  IO.println s!"rows L {f.L.size} E {f.E.size} F {f.F.size} (live facts {f.liveFacts}); numWords {sh.numWords}"
   let circ := zkLeanSlabCircuit sh
   IO.println s!"blocks {circ.blocks.length}: {circ.blocks.map (fun b => (b.count, b.templateAndRows.length, b.templateShoutReads.length))} (count, template AND rows, template reads); flat andRows {circ.andRows.length} mulRows {circ.mulRows.length} reads {circ.shoutReads.length}"
   IO.FS.writeBinFile s!"{out}/zklean_default.slbc" (Dsig.Compiler.SlabCircuit.encodeSlabCircuitSlbc circ)

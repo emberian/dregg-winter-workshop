@@ -74,10 +74,12 @@ fn main() {
                     "CloseEmptyCtx",
                     "AxConvUse",
                     "TyAxUse",
+                    "ConvType",
+                    "TyOfConv",
                 ][sub as usize],
                 CongSubstApp { sub, .. } => [
-                    "CongApp", "CongProj", "SortEq", "TySort", "TyFVar", "TyLit", "TyApp",
-                    "OpKeep", "OpVar", "OpCong",
+                    "CongApp", "refused", "SortEq", "TySort", "TyFVar", "TyLit", "TyApp",
+                    "OpKeep", "OpVar", "OpCong", "HashEquiv",
                 ][sub as usize],
                 BindIota { sub, .. } => [
                     "Beta",

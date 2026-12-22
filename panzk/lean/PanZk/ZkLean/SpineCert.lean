@@ -46,9 +46,7 @@ def expand (cert : TyCert) (P : Expr) (σ : List Expr) : List TyCert → Option 
   | [] => some cert
   | a :: rest =>
     match P, checkTy T Γ a with
-    | .forallE _A B, some (x, X) =>
-      let c := TyCert.app cert (.refl (psubst 0 σ P)) a (.refl X)
-      expand c B (x :: σ) rest
+    | .forallE _A B, some (x, _) => expand (.app cert a) B (x :: σ) rest
     | _, _ => none
 
 def lower (b : Block) : Option TyCert := do
@@ -68,9 +66,9 @@ private theorem go (args : List TyCert) (c : TyCert) (f P : Expr) (σ : List Exp
     · rename_i A B x X ha
       split at ok
       · rename_i dom
-        let c' := TyCert.app c (.refl (psubst 0 σ (.forallE A B))) a (.refl X)
+        let c' := TyCert.app c a
         have h : checkTy T Γ c' = some (.app f x, psubst 0 (x :: σ) B) := by
-          simp [c', checkTy, hc, ha, checkConv, psubst, dom, Expr.inst1, instAt_psubst_succ]
+          simp [c', checkTy, hc, ha, psubst, dom, Expr.inst1, instAt_psubst_succ]
         obtain ⟨d, hd, he⟩ := ih c' _ _ _ h ok
         exact ⟨d, by rw [expand.eq_def]; simp only [ha]; exact hd, he⟩
       · contradiction

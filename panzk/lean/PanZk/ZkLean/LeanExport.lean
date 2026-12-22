@@ -16,9 +16,12 @@ certificate prover (`PanZk.ZkLean.Prover`) and `flatten`.
   declared first; then the environment is sealed. A proof that needs any other public constant
   is refused, so the public statement depends on the floor alone.
 * **Private constants** (`priv`: the new code and its lemmas) are never declared. Each one the
-  proof uses is bound once by a `let` around the proof term, in dependency order, and every
-  occurrence becomes that `let`'s variable (unfolded by ζ where δ would unfold a declaration), so
-  their bodies exist only in the proof term, which the circuit keeps private.
+  proof uses, directly or through another, is bound once around the proof term, so their bodies
+  exist only in the proof term, which the circuit keeps private. A definition is bound by a `let`,
+  and its variable unfolds by ζ where δ would unfold a declaration. A theorem is bound by a `λ`
+  applied to its proof: nothing unfolds it. Theorems are bound in groups (`bindingGroups`): a
+  theorem joins the first group whose predecessors hold everything it uses, so the proofs of one
+  group are typed in one context and share its rows.
 * **Canonical public facts** (`ifacePubSpecs`): the type of every declared constant, the unfolding
   of every definition and every recursor rule, each at every assignment of `0` / `1` to its
   universe parameters. `flatten` places exactly these in the public prefix, in this order,
@@ -230,13 +233,15 @@ def ifacePubSpecs (env : Env) (order : Array (Lean.Name × Nat)) : Array PubSpec
   return out
 
 /-- An exported statement: the ZkLean environment, the goal, the proof term, the canonical
-public facts, and the declared constants. -/
+public facts, the declared constants, and the private constants bound in the proof, outermost
+first. -/
 structure Exported where
   env : Env
   goal : ZExpr
   proof : ZExpr
   pubSpecs : Array PubSpec
   order : Array (Lean.Name × Nat)
+  slots : List Lean.Name
 
 /-- The private constants `e` uses, directly or through other private constants, each after the
 ones its type and value use. -/
@@ -255,31 +260,69 @@ partial def privClosure (lenv : Lean.Environment) (priv : List Lean.Name) (e : L
       return seen ++ [n]
   visit [] e
 
+/-- One binding of private constants around the proof. -/
+inductive Binding where
+  | defn (n : Lean.Name)
+  | thms (ns : List Lean.Name)
+
+def Binding.names : Binding → List Lean.Name
+  | .defn n => [n]
+  | .thms ns => ns
+
+/-- The order in which the private constants `ns` (each after the ones it uses) are bound: every
+definition as soon as what it uses is bound, and otherwise all theorems whose dependencies are
+bound, as one group. -/
+partial def bindingGroups (lenv : Lean.Environment) (ns : List Lean.Name) :
+    Except String (List Binding) := do
+  let uses ← ns.mapM fun n => do
+    match lenv.find? n with
+    | some (.defnInfo dv) =>
+      return (n, true, (dv.type.getUsedConstants ++ dv.value.getUsedConstants).toList.filter ns.contains)
+    | some (.thmInfo tv) =>
+      return (n, false, (tv.type.getUsedConstants ++ tv.value.getUsedConstants).toList.filter ns.contains)
+    | _ => throw s!"private {n} is not a definition or theorem"
+  let rec go (done : List Lean.Name) (todo : List (Lean.Name × Bool × List Lean.Name)) :
+      Except String (List Binding) := do
+    if todo.isEmpty then return []
+    let ready := todo.filter fun (_, _, us) => us.all done.contains
+    let next ← match ready.find? (·.2.1), ready with
+      | some (n, _), _ => pure (Binding.defn n)
+      | none, [] => throw "cyclic private constants"
+      | none, ts => pure (.thms (ts.map (·.1)))
+    return next :: (← go (done ++ next.names) (todo.filter fun (n, _) => !next.names.contains n))
+  go [] uses
+
 /-- Export the closed term `proof` of the closed type `goal` against the floor interface `iface`.
-Each private constant it uses is bound once by a `let` around the proof, in dependency order, so
-its body and its proof are part of the private term and appear nowhere in the statement. -/
+The private constants it uses are bound around the proof, so their bodies and proofs are part of
+the private term and appear nowhere in the statement. -/
 def exportTerm (lenv : Lean.Environment) (iface priv : List Lean.Name) (goal proof : Lean.Expr)
     (fuel : Nat := 300) : Except String Exported := do
-  let slots ← privClosure lenv priv proof
+  let groups ← bindingGroups lenv (← privClosure lenv priv proof)
   let cfg : Config := { priv, fuel }
   let none' := LParams.ofNames []
+  let tyVal := fun (n : Lean.Name) => do
+    match ← constInfo n with
+    | .defnInfo dv => pure (dv.type, dv.value)
+    | .thmInfo tv => pure (tv.type, tv.value)
+    | _ => fail s!"private {n} is not a definition or theorem"
+  let rec bind (slots : List Lean.Name) : List Binding → M ZExpr
+    | [] => trExpr none' slots 0 proof
+    | .defn n :: gs => do
+      let (ty, v) ← tyVal n
+      return .letE (← trExpr none' slots 0 ty) (← trExpr none' slots 0 v) (← bind (slots ++ [n]) gs)
+    | .thms ns :: gs => do
+      let vals ← ns.mapM fun n => do trExpr none' slots 0 (← tyVal n).2
+      let tys ← (List.range ns.length).mapM fun i => do
+        trExpr none' (slots ++ ns.take i) 0 (← tyVal (ns.getD i .anonymous)).1
+      let body ← bind (slots ++ ns) gs
+      return PanZk.ZkLean.Expr.mkApps (tys.foldr PanZk.ZkLean.Expr.lam body) vals
   let run : M Exported := do
     for n in iface do let _ ← declare n
     modify fun s => { s with sealed := true }
     let zgoal ← trExpr none' [] 0 goal
-    let mut lets : Array (ZExpr × ZExpr) := #[]
-    for i in [0:slots.length] do
-      let n := slots[i]!
-      let (ty, v) ← match ← constInfo n with
-        | .defnInfo dv => pure (dv.type, dv.value)
-        | .thmInfo tv => pure (tv.type, tv.value)
-        | _ => fail s!"private {n} is not a definition or theorem"
-      let before := slots.take i
-      lets := lets.push (← trExpr none' before 0 ty, ← trExpr none' before 0 v)
-    let body ← trExpr none' slots 0 proof
-    let zproof := lets.foldr (fun (ty, v) b => PanZk.ZkLean.Expr.letE ty v b) body
+    let zproof ← bind [] groups
     let s ← get
-    return ⟨s.env, zgoal, zproof, ifacePubSpecs s.env s.order, s.order⟩
+    return ⟨s.env, zgoal, zproof, ifacePubSpecs s.env s.order, s.order, groups.flatMap (·.names)⟩
   (run.run (lenv, cfg)).run' {}
 
 /-- Export theorem `thm` against the floor interface `iface`: its statement is public, its proof

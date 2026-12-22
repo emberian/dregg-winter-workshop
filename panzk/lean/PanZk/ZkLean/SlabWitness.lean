@@ -1,20 +1,30 @@
 /-
 # PanZk.ZkLean.SlabWitness — untrusted: flatten a certificate into the ZkLean tables
 
-Nothing here is trusted. `flatten env goal cert` walks a `TyCert` (as produced by
-`PanZk.ZkLean.Prover`) and writes the three flat tables of `PanZk.ZkLean.Flat`: hash-consed level
-and expression arenas, and one fact row per judgement, substitution / lifting / abstraction step,
-context node, context lookup and iota-walk step, each tagged with the kind it satisfies. Public
-rows (constant types, definition unfoldings, recursor rules) and the expressions they mention are
-placed in the public prefixes.
+Nothing here is trusted. `flatten env goal cert` walks a typed certificate (as
+`PanZk.ZkLean.Prover.proveM` or `proveL` produces) and writes the three flat tables of
+`PanZk.ZkLean.Flat`: hash-consed level and expression arenas, and one fact row per judgement,
+substitution / lifting / abstraction step, context node, context lookup and iota-walk step, each
+tagged with the kind it satisfies. Public rows (constant types, definition unfoldings, recursor
+rules) and the expressions they mention are placed in the public prefixes.
+
+A certificate is a directed graph: the left side of a reduction step is typed by the step before it,
+so its unfolding into a tree can be exponentially larger. The walk visits a node once per context
+(`Memo`, by address) and computes each node's judgement as handles into the expression table, where
+equality is equality of numbers and a substitution costs one row per node it changes. It checks
+every side condition on those handles, and one judgement is one row, whichever derivation reached it
+first. `flatten` drops the rows and entries the goal does not reach and then evaluates the row
+programs on what it returns (`Flat.replay`). `proveFlat` runs the prover and `flatten` a few times:
+the rows show which closed typings are derived again in many contexts (`Flat.repeats`), and the next
+certificate binds those by a `let` around the proof.
 
 `ZkLeanSlabEmit` writes the circuit (`SLBC` v2: one `UniformRowBlock` per table), its row
 programs (`ZLPROG` v2, the layout a witness filler needs) and the tables of the example statement
 (`ZLWIT` v1).
 -/
 import PanZk.ZkLean.SlabEmit
-import PanZk.ZkLean.TypeCheckCert
-import Std.Data.HashMap
+import PanZk.ZkLean.LeanProver
+import PanZk.ZkLean.PtrCache
 
 namespace PanZk.ZkLean.SlabEmit.Prover
 
@@ -22,11 +32,6 @@ open PanZk.ZkLean
 open PanZk.ZkLean.Slab
 open PanZk.ZkLean.Flat
 open Dsig.Compiler.SlabCircuit
-
-deriving instance Hashable for Level
-deriving instance Hashable for Lit
-deriving instance Hashable for Expr
-deriving instance Hashable for LDecl
 
 inductive Ref where
   | pub (i : Nat)
@@ -46,20 +51,44 @@ inductive PubSpec where
   | schema (r : Nat) (us : List Level) (k : Nat) (cus : List Level)
   deriving BEq, Hashable, Repr, Inhabited
 
+/-- A typing `e : A` or an equation `a ≡ b : A` with its row, as expression handles. -/
+structure TyR where
+  row : Ref
+  e : Nat
+  A : Nat
+  deriving Inhabited
+
+structure EqR where
+  row : Ref
+  a : Nat
+  b : Nat
+  A : Nat
+  deriving Inhabited
+
+open PtrCache
+
 structure St where
-  compact : Bool := false
   L : Array (Array Nat) := #[]
-  lmap : Std.HashMap Level Nat := {}
+  /-- The level each entry of `L` denotes. -/
+  lv : Array Level := #[]
+  lmap : Std.HashMap (Nat × Nat × Nat) Nat := {}
   E : Array (Array Nat) := #[]
-  emap : Std.HashMap Expr Nat := {}
+  emap : Std.HashMap (Array Nat) Nat := {}
+  /-- Terms already interned, by address; the term is kept, so its address stays its own. -/
+  eptr : Std.HashMap USize (Expr × Nat) := {}
   pubRows : Array (Array Cell) := #[]
-  pubMap : Std.HashMap PubSpec Ref := {}
+  /-- Each public fact's row with its handles `a` and `b`. -/
+  pubMap : Std.HashMap PubSpec (Ref × Nat × Nat) := {}
   priv : Array (Array Cell × Nat) := #[]
-  ctxMemo : Std.HashMap LCtx Ref := {}
-  opMemo : Std.HashMap (Nat × Nat × Nat × Nat × Nat) (Ref × Expr) := {}
-  /-- Private fact rows by kind and cells: a row is a judgement fixed by them, so an identical
-  row (and with it an identical sub-derivation) is written once. -/
+  opMemo : Std.HashMap (Nat × Nat × Nat × Nat × Nat) (Ref × Nat) := {}
+  /-- Private fact rows by kind and cells. -/
   rowMemo : Std.HashMap (Nat × Array Cell) Ref := {}
+  /-- Typing and conversion rows by class, context, sides and type: a second derivation of a
+  judgement refers to the first one's row. -/
+  factMemo : Std.HashMap (Nat × Ref × Nat × Nat × Nat) Ref := {}
+  /-- Certificate nodes already walked, by address and context. -/
+  tyDone : Std.HashMap (USize × Ref) TyR := {}
+  eqDone : Std.HashMap (USize × Ref) EqR := {}
   /-- `false` while collecting the public facts, `true` once they are fixed. -/
   sealed : Bool := false
   wanted : Array PubSpec := #[]
@@ -72,19 +101,32 @@ def kindIdx (k : List Atom) : M Nat :=
   | some i => pure i
   | none => throw "unknown kind"
 
-partial def lvlRow (l : Level) : M Nat := do
-  if let some h := (← get).lmap[l]? then return h
-  let row ← match l with
-    | .zero => pure #[0, 0, 0, 0]
-    | .succ a => do let ha ← lvlRow a; pure #[1, ha, 0, Level.eval (fun _ => 0) l]
-    | .max a b => do
-      let ha ← lvlRow a; let hb ← lvlRow b; pure #[2, ha, hb, Level.eval (fun _ => 0) l]
-    | .imax a b => do
-      let ha ← lvlRow a; let hb ← lvlRow b; pure #[3, ha, hb, Level.eval (fun _ => 0) l]
-    | .param _ => throw "universe parameter in a closed statement"
+/-! ## Levels and expressions -/
+
+def lvlVal (h : Nat) : M Nat := return ((← get).L.getD h #[]).getD 3 0
+
+/-- The entry of a level constructor over the entries `a`, `b`. -/
+def mkL (tag a b : Nat) : M Nat := do
+  if let some h := (← get).lmap[(tag, a, b)]? then return h
+  let va ← lvlVal a; let vb ← lvlVal b
   let s ← get
-  set { s with L := s.L.push row, lmap := s.lmap.insert l s.L.size }
+  let la := s.lv.getD a .zero; let lb := s.lv.getD b .zero
+  let (v, l) := match tag with
+    | 0 => (0, Level.zero)
+    | 1 => (va + 1, .succ la)
+    | 2 => (max va vb, .max la lb)
+    | _ => (if vb = 0 then 0 else max va vb, .imax la lb)
+  set { s with L := s.L.push #[tag, a, b, v], lv := s.lv.push l, lmap := s.lmap.insert (tag, a, b) s.L.size }
   return s.L.size
+
+def lvlRow : Level → M Nat
+  | .zero => mkL 0 0 0
+  | .succ a => do mkL 1 (← lvlRow a) 0
+  | .max a b => do let ha ← lvlRow a; let hb ← lvlRow b; mkL 2 ha hb
+  | .imax a b => do let ha ← lvlRow a; let hb ← lvlRow b; mkL 3 ha hb
+  | .param _ => throw "universe parameter in a closed statement"
+
+def eField (h j : Nat) : M Nat := return ((← get).E.getD h #[]).getD j 0
 
 /-- The range fields (`8`: loose bound variable range, `9`: one above the largest free
 variable) of entry `h`. -/
@@ -92,41 +134,64 @@ def rangeOf (h : Nat) : M (Nat × Nat) := do
   let row := (← get).E.getD h #[]
   return (row.getD 8 0, row.getD 9 0)
 
+/-- The expression entry with these first eight fields; `rng` and `fvb` follow from them. -/
+def mkE (key : Array Nat) (rng fvb : Nat) : M Nat := do
+  if let some h := (← get).emap[key]? then return h
+  modifyGet fun s =>
+    (s.E.size, { s with E := s.E.push ((key.push rng).push fvb), emap := s.emap.insert key s.E.size })
+
+def mkBvar (i : Nat) : M Nat := mkE #[0, i, 0, 0, 0, 0, 0, 0] (i + 1) 0
+def mkFvar (x : Nat) : M Nat := mkE #[1, x, 0, 0, 0, 0, 0, 0] 0 (x + 1)
+def mkSort (l : Nat) : M Nat := mkE #[2, 0, 0, 0, 0, 0, l, 0] 0 0
+def mkApp (f a : Nat) : M Nat := do
+  let (rf, vf) ← rangeOf f; let (ra, va) ← rangeOf a
+  mkE #[4, 0, f, a, 0, 0, 0, 0] (max rf ra) (max vf va)
+/-- `λ` (`t = 5`) or `Π` (`t = 6`). -/
+def mkBind (t A b : Nat) : M Nat := do
+  let (rA, vA) ← rangeOf A; let (rb, vb) ← rangeOf b
+  mkE #[t, 0, A, b, 0, 0, 0, 0] (max rA (rb - 1)) (max vA vb)
+def mkLet (A v b : Nat) : M Nat := do
+  let (rA, vA) ← rangeOf A; let (rv, vv) ← rangeOf v; let (rb, vb) ← rangeOf b
+  mkE #[7, 0, A, v, b, 0, 0, 0] (max (max rA rv) (rb - 1)) (max (max vA vv) vb)
+def mkProj (s i x : Nat) : M Nat := do
+  let (r, v) ← rangeOf x
+  mkE #[9, s, x, 0, 0, i, 0, 0] r v
+
 partial def exprRow (e : Expr) : M Nat := do
-  if let some h := (← get).emap[e]? then return h
-  let bin := fun (hA hb : Nat) => do
-    let (rA, vA) ← rangeOf hA; let (rb, vb) ← rangeOf hb; pure (max rA (rb - 1), max vA vb)
-  let row ← match e with
-    | .bvar i => pure #[0, i, 0, 0, 0, 0, 0, 0, i + 1, 0]
-    | .fvar x => pure #[1, x, 0, 0, 0, 0, 0, 0, 0, x + 1]
-    | .sort u => do let l ← lvlRow u; pure #[2, 0, 0, 0, 0, 0, l, 0, 0, 0]
+  if let some (_, h) := (← get).eptr[addr e]? then return h
+  let h ← match e with
+    | .bvar i => mkBvar i
+    | .fvar x => mkFvar x
+    | .sort u => do mkSort (← lvlRow u)
     | .const c us => do
       match us with
-      | [] => pure #[3, c, 0, 0, 0, 0, 0, 0, 0, 0]
-      | [u] => do let l ← lvlRow u; pure #[3, c, 0, 0, 0, 1, l, 0, 0, 0]
-      | [u, v] => do let l ← lvlRow u; let m ← lvlRow v; pure #[3, c, 0, 0, 0, 2, l, m, 0, 0]
+      | [] => mkE #[3, c, 0, 0, 0, 0, 0, 0] 0 0
+      | [u] => do let l ← lvlRow u; mkE #[3, c, 0, 0, 0, 1, l, 0] 0 0
+      | [u, v] => do let l ← lvlRow u; let m ← lvlRow v; mkE #[3, c, 0, 0, 0, 2, l, m] 0 0
       | _ => throw "constant with more than two universe arguments"
-    | .app f a => do
-      let hf ← exprRow f; let ha ← exprRow a
-      let (rf, vf) ← rangeOf hf; let (ra, va) ← rangeOf ha
-      pure #[4, 0, hf, ha, 0, 0, 0, 0, max rf ra, max vf va]
-    | .lam A b => do
-      let hA ← exprRow A; let hb ← exprRow b; let (r, v) ← bin hA hb
-      pure #[5, 0, hA, hb, 0, 0, 0, 0, r, v]
-    | .forallE A b => do
-      let hA ← exprRow A; let hb ← exprRow b; let (r, v) ← bin hA hb
-      pure #[6, 0, hA, hb, 0, 0, 0, 0, r, v]
-    | .letE A v b => do
-      let hA ← exprRow A; let hv ← exprRow v; let hb ← exprRow b
-      let (r1, v1) ← bin hA hb; let (r2, v2) ← rangeOf hv
-      pure #[7, 0, hA, hv, hb, 0, 0, 0, max r1 r2, max v1 v2]
-    | .lit (.natVal n) => pure #[8, n, 0, 0, 0, 0, 0, 0, 0, 0]
-    | .proj s i x => do
-      let hx ← exprRow x; let (r, v) ← rangeOf hx
-      pure #[9, s, hx, 0, 0, i, 0, 0, r, v]
-  let s ← get
-  set { s with E := s.E.push row, emap := s.emap.insert e s.E.size }
-  return s.E.size
+    | .app f a => do let hf ← exprRow f; let ha ← exprRow a; mkApp hf ha
+    | .lam A b => do let hA ← exprRow A; let hb ← exprRow b; mkBind 5 hA hb
+    | .forallE A b => do let hA ← exprRow A; let hb ← exprRow b; mkBind 6 hA hb
+    | .letE A v b => do let hA ← exprRow A; let hv ← exprRow v; let hb ← exprRow b; mkLet hA hv hb
+    | .lit (.natVal n) => mkE #[8, n, 0, 0, 0, 0, 0, 0] 0 0
+    | .proj s i x => do mkProj s i (← exprRow x)
+  modify fun s => { s with eptr := s.eptr.insert (addr e) (e, h) }
+  return h
+
+/-- The children `ch1`, `ch2`, `ch3` of entry `h`, which must have tag `t`. -/
+def node (t h : Nat) (what : String) : M (Nat × Nat × Nat) := do
+  let row := (← get).E.getD h #[]
+  unless row.getD 0 99 = t do throw s!"{what}: expression tag {row.getD 0 99}, expected {t}"
+  return (row.getD 2 0, row.getD 3 0, row.getD 4 0)
+
+/-- The level entry of a sort. -/
+def sortOf (h : Nat) (what : String) : M Nat := do
+  let _ ← node 2 h what
+  eField h 6
+
+def same (a b : Nat) (what : String) : M Unit := unless a = b do throw s!"{what} differ"
+
+/-! ## Rows -/
 
 def cells (cls : Nat) (g : Ref) (ps : List Ref) (a b c d : Nat) (ns : List Nat) : Array Cell :=
   (#[Cell.n cls, Cell.r g] ++ ((ps ++ List.replicate (7 - ps.length) Ref.zero).map Cell.r).toArray ++
@@ -134,327 +199,341 @@ def cells (cls : Nat) (g : Ref) (ps : List Ref) (a b c d : Nat) (ns : List Nat) 
 
 def push (k : List Atom) (cs : Array Cell) : M Ref := do
   let i ← kindIdx k
-  let s ← get
-  if let some r := s.rowMemo[(i, cs)]? then return r
-  set { s with priv := s.priv.push (cs, i), rowMemo := s.rowMemo.insert (i, cs) (.priv s.priv.size) }
-  return .priv s.priv.size
+  if let some r := (← get).rowMemo[(i, cs)]? then return r
+  modifyGet fun s => (.priv s.priv.size,
+    { s with priv := s.priv.push (cs, i), rowMemo := s.rowMemo.insert (i, cs) (.priv s.priv.size) })
 
-/-- The public row of a fact, created when the public facts are fixed. -/
-def pubRow (spec : PubSpec) (env : Env) : M Ref := do
+def fact (cls : Nat) (k : List Atom) (g : Ref) (ps : List Ref) (a b c : Nat) : M Ref := do
+  if let some r := (← get).factMemo[(cls, g, a, b, c)]? then return r
+  let r ← push k (cells cls g ps a b c 0 [])
+  modify fun s => { s with factMemo := s.factMemo.insert (cls, g, a, b, c) r }
+  return r
+
+/-- The row of `e : A`. -/
+def tyFact (k : List Atom) (g : Ref) (ps : List Ref) (e A : Nat) : M TyR :=
+  return ⟨← fact 1 k g ps e A 0, e, A⟩
+
+/-- The row of `a ≡ b : A`. -/
+def eqFact (k : List Atom) (g : Ref) (ps : List Ref) (a b A : Nat) : M EqR :=
+  return ⟨← fact 0 k g ps a b A, a, b, A⟩
+
+/-- The public row of a fact with its handles `a` and `b`, created when the public facts are
+fixed. -/
+def pubRow (spec : PubSpec) (env : Env) : M (Ref × Nat × Nat) := do
   if let some r := (← get).pubMap[spec]? then return r
   if (← get).sealed then throw s!"public fact not collected: {repr spec}"
   modify fun s => { s with wanted := s.wanted.push spec }
-  let cs ← match spec with
+  let (cls, a, b, c, ns) ← match spec with
     | .axTy c us => do
       let some ci := env.find? c | throw "unknown constant"
-      pure (cells 8 .zero [] (← exprRow (.const c us)) (← exprRow (ci.type.instLevels ci.lparams us)) 0 0 [])
+      let a ← exprRow (.const c us); let b ← exprRow (ci.type.instLevels ci.lparams us)
+      pure (8, a, b, 0, [])
     | .axConv c us => do
       let some (lps, v) := env.defnVal? c | throw "not a definition"
-      pure (cells 7 .zero [] (← exprRow (.const c us)) (← exprRow (v.instLevels lps us)) 0 0 [])
+      let a ← exprRow (.const c us); let b ← exprRow (v.instLevels lps us)
+      pure (7, a, b, 0, [])
     | .schema r us k cus => do
       let some (lps, ri) := env.recInfo? r | throw "not a recursor"
       let some rule := ri.rules.find? (fun rr => rr.ctor == k) | throw "no rule"
-      pure (cells 6 .zero [] (← exprRow (.const r us)) (← exprRow (rule.rhs.instLevels lps us))
-        (← exprRow (.const k cus)) 0
-        [ri.nparams + ri.nmotives + ri.nminors + ri.nindices, ri.nparams + rule.nfields,
-         ri.nparams + ri.nmotives + ri.nminors, ri.nparams])
-  let s ← get
-  set { s with pubRows := s.pubRows.push cs, pubMap := s.pubMap.insert spec (.pub s.pubRows.size) }
-  return .pub s.pubRows.size
+      let a ← exprRow (.const r us); let b ← exprRow (rule.rhs.instLevels lps us)
+      let c ← exprRow (.const k cus)
+      pure (6, a, b, c, [ri.nparams + ri.nmotives + ri.nminors + ri.nindices, ri.nparams + rule.nfields,
+        ri.nparams + ri.nmotives + ri.nminors, ri.nparams])
+  modifyGet fun s =>
+    let r := (Ref.pub s.pubRows.size, a, b)
+    (r, { s with pubRows := s.pubRows.push (cells cls .zero [] a b c 0 ns), pubMap := s.pubMap.insert spec r })
 
-partial def ctxRow (Γ : LCtx) : M Ref := do
-  if let some r := (← get).ctxMemo[Γ]? then return r
-  let r ← match Γ with
-    | [] => push kCtxNil (cells 2 .zero [] 0 0 0 0 [0, 0, 0])
-    | .cdecl x A :: Γ' => do
-      let p ← ctxRow Γ'
-      push (kCtxDecl 1) (cells 2 .zero [p] (← exprRow A) 0 0 0 [x, x + 1, 1])
-    | .ldecl x A v :: Γ' => do
-      let p ← ctxRow Γ'
-      push (kCtxDecl 2) (cells 2 .zero [p] (← exprRow A) (← exprRow v) 0 0 [x, x + 1, 2])
-  modify fun s => { s with ctxMemo := s.ctxMemo.insert Γ r }
+/-! ## Contexts -/
+
+/-- A declaration of the context with the row of the context it ends. -/
+structure CDecl where
+  row : Ref
+  x : Nat
+  ty : Nat
+  val : Option Nat
+  deriving Inhabited
+
+/-- Newest declaration first. -/
+structure Ctx where
+  row : Ref
+  decls : List CDecl
+
+def ctxNil : M Ctx := return ⟨← push kCtxNil (cells 2 .zero [] 0 0 0 0 [0, 0, 0]), []⟩
+
+def Ctx.extend (Γ : Ctx) (x ty : Nat) (val : Option Nat) : M Ctx := do
+  let r ← match val with
+    | none => push (kCtxDecl 1) (cells 2 .zero [Γ.row] ty 0 0 0 [x, x + 1, 1])
+    | some v => push (kCtxDecl 2) (cells 2 .zero [Γ.row] ty v 0 0 [x, x + 1, 2])
+  return ⟨r, ⟨r, x, ty, val⟩ :: Γ.decls⟩
+
+/-- The rows of a context. -/
+def ctxRow : LCtx → M Ctx
+  | [] => ctxNil
+  | .cdecl x A :: Γ => do (← ctxRow Γ).extend x (← exprRow A) none
+  | .ldecl x A v :: Γ => do (← ctxRow Γ).extend x (← exprRow A) (some (← exprRow v))
+
+/-- The membership row of `x`, and its declaration. -/
+def memRow (x : Nat) : List CDecl → M (Ref × CDecl)
+  | [] => throw s!"free variable {x} not in context"
+  | d :: Γ => do
+    if d.x = x then return (← push kMemHere (cells 3 d.row [d.row] 0 0 0 0 [x]), d)
+    let (sub, dd) ← memRow x Γ
+    return (← push kMemThere (cells 3 d.row [dd.row, sub] 0 0 0 0 [x]), dd)
+
+/-! ## Substitution -/
+
+/-- The operation row `opApply tag k v cut e = result`, with the result. -/
+partial def opRow (tag k hv cut he : Nat) : M (Ref × Nat) := do
+  if let some r := (← get).opMemo[(tag, k, hv, cut, he)]? then return r
+  let row := (← get).E.getD he #[]
+  let fld := fun (j : Nat) => row.getD j 0
+  let put := fun (kind : List Atom) (ps : List Ref) (res : Nat) => do
+    return (← push kind (cells 4 .zero ps he res hv 0 [tag, k, cut]), res)
+  let sub := opRow tag k hv
+  let r ← if tag ≤ 1 ∧ fld 8 ≤ cut then put kOpKeep [] he
+    else if tag = 2 ∧ fld 9 ≤ k then put kOpAbsKeep [] he else match fld 0 with
+    | 0 =>
+      let i := fld 1
+      if tag = 0 then
+        if i < cut then put kInstBvarLt [] he
+        else if i = cut then do
+          let (r, res) ← opRow 1 cut (← mkBvar 0) 0 hv
+          put kInstBvarEq [r] res
+        else do put kInstBvarGt [] (← mkBvar (i - 1))
+      else if tag = 1 then
+        if i < cut then put kLiftBvarLt [] he else do put kLiftBvarGe [] (← mkBvar (i + k))
+      else put kOpBvarAbs [] he
+    | 1 =>
+      let y := fld 1
+      if tag ≤ 1 then put kOpFvarKeep [] he
+      else if y = k then do put kAbsFvarEq [] (← mkBvar cut)
+      else if y < k then put kAbsFvarLt [] he
+      else put kAbsFvarGt [] he
+    | 4 => do
+      let (r1, f) ← sub cut (fld 2); let (r2, a) ← sub cut (fld 3)
+      put kOpApp [r1, r2] (← mkApp f a)
+    | 7 => do
+      let (r1, A) ← sub cut (fld 2); let (r2, v) ← sub cut (fld 3); let (r3, b) ← sub (cut + 1) (fld 4)
+      put kOpLet [r1, r2, r3] (← mkLet A v b)
+    | 9 => do
+      let (r1, x) ← sub cut (fld 2)
+      put kOpProj [r1] (← mkProj (fld 1) (fld 5) x)
+    | t =>
+      if t = 5 ∨ t = 6 then do
+        let (r1, A) ← sub cut (fld 2); let (r2, b) ← sub (cut + 1) (fld 3)
+        put (kOpBinder t) [r1, r2] (← mkBind t A b)
+      else put (kOpLeaf t) [] he
+  modify fun s => { s with opMemo := s.opMemo.insert (tag, k, hv, cut, he) r }
   return r
 
-/-- The membership row of `x` in `Γ`, and the row of its declaration. -/
-partial def memRow (Γ : LCtx) (x : Nat) : M (Ref × Ref × LDecl) := do
-  match Γ with
-  | [] => throw s!"free variable {x} not in context"
-  | d :: Γ' =>
-    let g ← ctxRow Γ
-    if d.id = x then
-      let m ← push kMemHere (cells 3 g [g] 0 0 0 0 [x])
-      return (m, g, d)
-    else
-      let (sub, drow, dd) ← memRow Γ' x
-      let m ← push kMemThere (cells 3 g [drow, sub] 0 0 0 0 [x])
-      return (m, drow, dd)
+def absRow (x e : Nat) : M (Ref × Nat) := do opRow 2 x (← mkBvar 0) 0 e
+def instRow (v e : Nat) : M (Ref × Nat) := opRow 0 0 v 0 e
 
-/-- The operation row `opApply tag k v cut e = result`. -/
-partial def opRow (tag k : Nat) (v : Expr) (cut : Nat) (e : Expr) : M (Ref × Expr) := do
-  let hv ← exprRow v
-  let he ← exprRow e
-  if let some r := (← get).opMemo[(tag, k, hv, cut, he)]? then return r
-  let res := opApply tag k v cut e
-  let hres ← exprRow res
-  let mk := fun (ps : List Ref) => cells 4 .zero ps he hres hv 0 [tag, k, cut]
-  let sub := fun (c : Nat) (x : Expr) => opRow tag k v c x
-  let (rng, fvb) ← rangeOf he
-  let row ← if tag ≤ 1 ∧ rng ≤ cut then push kOpKeep (mk [])
-    else if tag = 2 ∧ fvb ≤ k then push kOpAbsKeep (mk []) else match e with
-    | .bvar i =>
-      if tag = 0 then
-        if i < cut then push kInstBvarLt (mk [])
-        else if i = cut then do
-          let (r, _) ← opRow 1 cut (.bvar 0) 0 v
-          push kInstBvarEq (mk [r])
-        else push kInstBvarGt (mk [])
-      else if tag = 1 then
-        if i < cut then push kLiftBvarLt (mk []) else push kLiftBvarGe (mk [])
-      else push kOpBvarAbs (mk [])
-    | .fvar y =>
-      if tag ≤ 1 then push kOpFvarKeep (mk [])
-      else if y = k then push kAbsFvarEq (mk [])
-      else if y < k then push kAbsFvarLt (mk [])
-      else push kAbsFvarGt (mk [])
-    | .sort _ => push (kOpLeaf 2) (mk [])
-    | .const _ _ => push (kOpLeaf 3) (mk [])
-    | .lit _ => push (kOpLeaf 8) (mk [])
-    | .app f a => do
-      let (r1, _) ← sub cut f; let (r2, _) ← sub cut a; push kOpApp (mk [r1, r2])
-    | .lam A b => do
-      let (r1, _) ← sub cut A; let (r2, _) ← sub (cut + 1) b; push (kOpBinder 5) (mk [r1, r2])
-    | .forallE A b => do
-      let (r1, _) ← sub cut A; let (r2, _) ← sub (cut + 1) b; push (kOpBinder 6) (mk [r1, r2])
-    | .letE A x b => do
-      let (r1, _) ← sub cut A; let (r2, _) ← sub cut x; let (r3, _) ← sub (cut + 1) b
-      push kOpLet (mk [r1, r2, r3])
-    | .proj _ _ x => do let (r1, _) ← sub cut x; push kOpProj (mk [r1])
-  modify fun s => { s with opMemo := s.opMemo.insert (tag, k, hv, cut, he) (row, res) }
-  return (row, res)
+/-- Head and arguments of an application entry. -/
+partial def spine (h : Nat) (args : List Nat := []) : M (Nat × List Nat) := do
+  if (← eField h 0) = 4 then spine (← eField h 2) ((← eField h 3) :: args) else return (h, args)
 
-def absRow (x : Nat) (e : Expr) : M (Ref × Expr) := opRow 2 x (.bvar 0) 0 e
-def instRow (v e : Expr) : M (Ref × Expr) := opRow 0 0 v 0 e
-
-/-- Compose two adjacent application congruences under the same outer
-application. Keep the chain right-associated so the next step can join
-the same run. This only proposes a conversion for the checker below. -/
-private def composeConv : ConvCert → ConvCert → ConvCert
-  | .refl _, b => b
-  | a, .refl _ => a
-  | .trans a b, c => composeConv a (composeConv b c)
-  | .congApp f a, .congApp g b => .congApp (composeConv f g) (composeConv a b)
-  | .congApp f a, .trans (.congApp g b) c =>
-    .trans (.congApp (composeConv f g) (composeConv a b)) c
-  | a, b => .trans a b
-termination_by structural c _ => c
-
-private def fuseConv : ConvCert → ConvCert
-  | .trans a b => composeConv (fuseConv a) (fuseConv b)
-  | .symm a =>
-    match fuseConv a with
-    | .refl e => .refl e
-    | .symm b => b
-    | b => .symm b
-  | .congApp a b => .congApp (fuseConv a) (fuseConv b)
-  | .congLam x a b => .congLam x (fuseConv a) (fuseConv b)
-  | .congForall x a b => .congForall x (fuseConv a) (fuseConv b)
-  | .congProj s i a => .congProj s i (fuseConv a)
-  | a => a
-
-/-- Choose a congruence chain only at the exact original endpoints. -/
-def compactConv (T : TCtx) (Γ : LCtx) (c : ConvCert) (A B : Expr) : ConvCert :=
-  let fused := fuseConv c
-  if checkConv T Γ fused = some (A, B) then fused else c
-
-theorem compactConv_checked (T : TCtx) (Γ : LCtx) (c : ConvCert) (A B : Expr)
-    (h : checkConv T Γ c = some (A, B)) :
-    checkConv T Γ (compactConv T Γ c A B) = some (A, B) := by
-  unfold compactConv
-  dsimp only
-  split <;> assumption
+/-! ## The walk -/
 
 mutual
-partial def convRow (env : Env) (Γ : LCtx) (c : ConvCert) : M (Ref × Expr × Expr) := do
-  let g ← ctxRow Γ
+partial def convRow (env : Env) (Γ : Ctx) (c : ConvCert) : M EqR := do
+  if let some r := (← get).eqDone[(addr c, Γ.row)]? then return r
+  let r ← convStep env Γ c
+  modify fun s => { s with eqDone := s.eqDone.insert (addr c, Γ.row) r }
+  return r
+
+partial def tyRow (env : Env) (Γ : Ctx) (c : TyCert) : M TyR := do
+  if let some r := (← get).tyDone[(addr c, Γ.row)]? then return r
+  let r ← tyStep env Γ c
+  modify fun s => { s with tyDone := s.tyDone.insert (addr c, Γ.row) r }
+  return r
+
+partial def convStep (env : Env) (Γ : Ctx) (c : ConvCert) : M EqR := do
+  let g := Γ.row
   match c with
-  | .refl e => do
-    let h ← exprRow e
-    return (← push kRefl (cells 0 g [] h h 0 0 []), e, e)
+  | .refl c => do
+    let j ← tyRow env Γ c
+    eqFact kRefl g [j.row] j.e j.e j.A
   | .symm c => do
-    let (r, a, b) ← convRow env Γ c
-    return (← push kSymm (cells 0 g [r] (← exprRow b) (← exprRow a) 0 0 []), b, a)
+    let q ← convRow env Γ c
+    eqFact kSymm g [q.row] q.b q.a q.A
   | .trans c₁ c₂ => do
-    let (r1, a, _) ← convRow env Γ c₁
-    let (r2, _, b) ← convRow env Γ c₂
-    return (← push kTrans (cells 0 g [r1, r2] (← exprRow a) (← exprRow b) 0 0 []), a, b)
-  | .beta ty body arg => do
-    let lhs := Expr.app (.lam ty body) arg
-    let (r, res) ← instRow arg body
-    return (← push kBeta (cells 0 g [r] (← exprRow lhs) (← exprRow res) 0 0 []), lhs, res)
-  | .zetaLet ty v body => do
-    let lhs := Expr.letE ty v body
+    let p ← convRow env Γ c₁
+    let q ← convRow env Γ c₂
+    same p.b q.a "trans: the middle terms"
+    same p.A q.A "trans: the types"
+    if p.a = p.b then return q
+    if q.a = q.b then return p
+    eqFact kTrans g [p.row, q.row] p.a q.b p.A
+  | .convType c cA => do
+    let p ← convRow env Γ c
+    let q ← convRow env Γ cA
+    let _ ← sortOf q.A "convType"
+    same q.a p.A "convType: the types"
+    if q.a = q.b then return p
+    eqFact kConvType g [p.row, q.row] p.a p.b q.b
+  | .beta cf ca => do
+    let f ← tyRow env Γ cf
+    let x ← tyRow env Γ ca
+    let (D, body, _) ← node 5 f.e "beta"
+    let (D', B, _) ← node 6 f.A "beta"
+    same D D' "beta: the domains"
+    same x.A D "beta: the argument's type and the domain"
+    let (r1, res) ← instRow x.e body
+    let (r2, A) ← instRow x.e B
+    eqFact kBeta g [r1, f.row, x.row, r2] (← mkApp f.e x.e) res A
+  | .delta c => do
+    let j ← tyRow env Γ c
+    let _ ← node 3 j.e "delta"
+    let n ← eField j.e 5
+    let lv := (← get).lv
+    let us := ([← eField j.e 6, ← eField j.e 7].take n).map (fun l => lv.getD l .zero)
+    let (p, a, v) ← pubRow (.axConv (← eField j.e 1) us) env
+    same a j.e "delta: the constants"
+    eqFact kAxConv g [p, j.row] j.e v j.A
+  | .zetaLet c => do
+    let j ← tyRow env Γ c
+    let (_, v, body) ← node 7 j.e "zetaLet"
     let (r, res) ← instRow v body
-    return (← push kZetaLet (cells 0 g [r] (← exprRow lhs) (← exprRow res) 0 0 []), lhs, res)
+    eqFact kZetaLet g [r, j.row] j.e res j.A
   | .zetaFVar x => do
-    let (m, d, dd) ← memRow Γ x
-    match dd with
-    | .ldecl _ _ v =>
-      return (← push kZetaFVar (cells 0 g [m, d] (← exprRow (.fvar x)) (← exprRow v) 0 0 []), .fvar x, v)
-    | _ => throw "zeta of a non-let variable"
-  | .delta n us => do
-    let p ← pubRow (.axConv n us) env
-    let some (lps, v) := env.defnVal? n | throw "not a definition"
-    let rhs := v.instLevels lps us
-    return (← push kAxConv (cells 0 g [p] (← exprRow (.const n us)) (← exprRow rhs) 0 0 []), .const n us, rhs)
-  | .iota rn us pre k cus cargs extra => do
-    let some (lps, ri) := env.recInfo? rn | throw "not a recursor"
-    let some rule := ri.rules.find? (fun rr => rr.ctor == k) | throw "no rule"
-    let σ ← pubRow (.schema rn us k cus) env
-    let rH : Expr := .const rn us
-    let kH : Expr := .const k cus
-    let rhs := rule.rhs.instLevels lps us
-    let np := pre.length
+    let (m, d) ← memRow x Γ.decls
+    match d.val with
+    | some v => eqFact kZetaFVar g [m, d.row] (← mkFvar x) v d.ty
+    | none => throw "zeta of a non-let variable"
+  | .iota rn us pre k cus _ extra c => do
+    unless extra.isEmpty do throw "iota under an application: the step is stated without its extra arguments"
+    let j ← tyRow env Γ c
+    let some (_, ri) := env.recInfo? rn | throw "not a recursor"
+    let (σ, rH, rhs) ← pubRow (.schema rn us k cus) env
+    let kH ← exprRow (.const k cus)
+    let (L₀, K₀, _) ← node 4 j.e "iota"
+    let (hr, pre') ← spine L₀
+    let (hk, cargs) ← spine K₀
+    same hr rH "iota: the recursors"
+    same hk kH "iota: the constructors"
+    same pre'.length pre.length "iota: the numbers of arguments"
+    let np := pre'.length
     let m := ri.nparams + ri.nmotives + ri.nminors
     let dp := ri.nparams
-    let mut w ← push kIStart (cells 5 .zero [σ] (← exprRow rH) (← exprRow rhs) (← exprRow kH) 0 [0])
+    let mut w ← push kIStart (cells 5 .zero [σ] rH rhs kH 0 [0])
     let mut L := rH
     let mut R := rhs
     let mut K := kH
-    let mut j := 0
-    for v in pre do
-      let hv ← exprRow v
-      if j < m then
-        L := .app L v; R := .app R v
-        w ← push kIPreSel (cells 5 .zero [σ, w] (← exprRow L) (← exprRow R) (← exprRow K) hv [j + 1])
-      else
-        L := .app L v
-        w ← push kIPreUnsel (cells 5 .zero [σ, w] (← exprRow L) (← exprRow R) (← exprRow K) hv [j + 1])
-      j := j + 1
     let mut i := 0
-    for v in cargs do
-      let hv ← exprRow v
-      if i < dp then
-        K := .app K v
-        w ← push kICargDrop (cells 5 .zero [σ, w] (← exprRow L) (← exprRow R) (← exprRow K) hv [j + 1, np + dp])
+    for v in pre' do
+      L ← mkApp L v
+      if i < m then
+        R ← mkApp R v
+        w ← push kIPreSel (cells 5 .zero [σ, w] L R K v [i + 1])
       else
-        K := .app K v; R := .app R v
-        w ← push kICargSel (cells 5 .zero [σ, w] (← exprRow L) (← exprRow R) (← exprRow K) hv [j + 1, np + dp])
-      j := j + 1; i := i + 1
-    let lhs0 := Expr.app L K
-    let mut row ← push kIota (cells 0 g [w, σ] (← exprRow lhs0) (← exprRow R) 0 0 [])
-    let mut lhs := lhs0
-    let mut rhs' := R
-    for e in extra do
-      let he ← exprRow e
-      let rr ← push kRefl (cells 0 g [] he he 0 0 [])
-      lhs := .app lhs e; rhs' := .app rhs' e
-      row ← push kCongApp (cells 0 g [row, rr] (← exprRow lhs) (← exprRow rhs') 0 0 [])
-    return (row, lhs, rhs')
-  | .sortEq u v => do
-    let a := Expr.sort u; let b := Expr.sort v
-    return (← push kSortEq (cells 0 g [] (← exprRow a) (← exprRow b) 0 0 []), a, b)
+        w ← push kIPreUnsel (cells 5 .zero [σ, w] L R K v [i + 1])
+      i := i + 1
+    i := 0
+    for v in cargs do
+      K ← mkApp K v
+      if i < dp then
+        w ← push kICargDrop (cells 5 .zero [σ, w] L R K v [np + i + 1, np + dp])
+      else
+        R ← mkApp R v
+        w ← push kICargSel (cells 5 .zero [σ, w] L R K v [np + i + 1, np + dp])
+      i := i + 1
+    eqFact kIota g [w, σ, j.row] j.e R j.A
+  | .sortEq v c => do
+    let j ← tyRow env Γ c
+    let l ← sortOf j.e "sortEq"
+    let l' ← lvlRow v
+    same (← lvlVal l) (← lvlVal l') "sortEq: the levels"
+    eqFact kSortEq g [j.row] j.e (← mkSort l') j.A
   | .congApp c₁ c₂ => do
-    let (r1, f, f') ← convRow env Γ c₁
-    let (r2, a, a') ← convRow env Γ c₂
-    let lhs := Expr.app f a; let rhs := Expr.app f' a'
-    return (← push kCongApp (cells 0 g [r1, r2] (← exprRow lhs) (← exprRow rhs) 0 0 []), lhs, rhs)
-  | .congLam x c₁ c₂ => convBinder env Γ g 5 x c₁ c₂
-  | .congForall x c₁ c₂ => convBinder env Γ g 6 x c₁ c₂
-  | .congProj s i c => do
-    let (r, a, b) ← convRow env Γ c
-    let lhs := Expr.proj s i a; let rhs := Expr.proj s i b
-    return (← push kCongProj (cells 0 g [r] (← exprRow lhs) (← exprRow rhs) 0 0 []), lhs, rhs)
-  | _ => throw "conversion step without a flat kind (projStruct, nat literals, constLevels, etaLam, proofIrrel)"
+    let p ← convRow env Γ c₁
+    let q ← convRow env Γ c₂
+    let (D, B, _) ← node 6 p.A "congApp"
+    same q.A D "congApp: the argument's type and the domain"
+    let (r, A) ← instRow q.a B
+    eqFact kCongApp g [p.row, q.row, r] (← mkApp p.a q.a) (← mkApp p.b q.b) A
+  | .congLam x c₁ c₂ => do
+    let (p, Γ', q, o1, o2, b, b') ← convBinder env Γ x c₁ c₂
+    let (o3, B) ← absRow x q.A
+    eqFact kCongLam g [p.row, Γ'.row, q.row, o1, o2, o3] (← mkBind 5 p.a b) (← mkBind 5 p.b b') (← mkBind 6 p.a B)
+  | .congForall x c₁ c₂ => do
+    let (p, Γ', q, o1, o2, b, b') ← convBinder env Γ x c₁ c₂
+    let u ← sortOf p.A "congForall"
+    let v ← sortOf q.A "congForall"
+    eqFact kCongPi g [p.row, Γ'.row, q.row, o1, o2] (← mkBind 6 p.a b) (← mkBind 6 p.b b')
+      (← mkSort (← mkL 3 u v))
+  | .projStruct .. | .natLitSucc .. | .natLitZero .. | .constLevels .. | .congProj .. | .etaLam ..
+  | .proofIrrel .. =>
+    throw "conversion step without a flat kind (projections, nat literals, constLevels, etaLam, proofIrrel)"
 
-partial def convBinder (env : Env) (Γ : LCtx) (g : Ref) (t x : Nat) (c₁ c₂ : ConvCert) :
-    M (Ref × Expr × Expr) := do
-  let (r1, A, A') ← convRow env Γ c₁
-  let Γ' := LDecl.cdecl x A :: Γ
-  let g' ← ctxRow Γ'
-  let (r3, b1, b2) ← convRow env Γ' c₂
-  let (o1, B1) ← absRow x b1
-  let (o2, B2) ← absRow x b2
-  let mk := fun (a b : Expr) => if t = 5 then Expr.lam a b else Expr.forallE a b
-  let lhs := mk A B1; let rhs := mk A' B2
-  return (← push (kCongBinder t) (cells 0 g [r1, g', r3, o1, o2] (← exprRow lhs) (← exprRow rhs) 0 0 []),
-    lhs, rhs)
+/-- What `λ` and `Π` congruence share. -/
+partial def convBinder (env : Env) (Γ : Ctx) (x : Nat) (c₁ c₂ : ConvCert) :
+    M (EqR × Ctx × EqR × Ref × Ref × Nat × Nat) := do
+  let p ← convRow env Γ c₁
+  let _ ← sortOf p.A "binder congruence"
+  let Γ' ← Γ.extend x p.a none
+  let q ← convRow env Γ' c₂
+  let (o1, b) ← absRow x q.a
+  let (o2, b') ← absRow x q.b
+  return (p, Γ', q, o1, o2, b, b')
 
-/-- Reuse a typing judgment directly for identity transports. Otherwise
-check the proposed chain at both original endpoints in this context. -/
-partial def converted (env : Env) (Γ : LCtx) (c : TyCert) (cc : ConvCert) :
-    M (Ref × Expr × Expr) := do
-  let (r, e, A) ← tyRow env Γ c
-  let T : TCtx := ⟨env, []⟩
-  let some (A', B) := checkConv T Γ cc | throw "invalid conversion certificate"
-  if A != A' then throw "conversion source differs from inferred type"
-  let compact := (← get).compact
-  if compact && A == B then return (r, e, A)
-  let chosen := if compact then compactConv T Γ cc A B else cc
-  let (rc, _, _) ← convRow env Γ chosen
-  let g ← ctxRow Γ
-  return (← push kTyConv (cells 1 g [r, rc] (← exprRow e) (← exprRow B) 0 0 []), e, B)
-
-/-- A typing row for `e : A` whose `A` is a sort (`TyCert` followed by its sort conversion). -/
-partial def sortRow (env : Env) (Γ : LCtx) (c : TyCert) (cs : ConvCert) : M (Ref × Expr × Level) := do
-  let (r, A, S) ← converted env Γ c cs
-  match S with
-  | .sort u => return (r, A, u)
-  | _ => throw "sort conversion does not end in a sort"
-
-partial def tyRow (env : Env) (Γ : LCtx) (c : TyCert) : M (Ref × Expr × Expr) := do
-  let g ← ctxRow Γ
+partial def tyStep (env : Env) (Γ : Ctx) (c : TyCert) : M TyR := do
+  let g := Γ.row
   match c with
   | .fvar x => do
-    let (m, d, dd) ← memRow Γ x
-    return (← push kTyFvar (cells 1 g [m, d] (← exprRow (.fvar x)) (← exprRow dd.ty) 0 0 []), .fvar x, dd.ty)
+    let (m, d) ← memRow x Γ.decls
+    tyFact kTyFvar g [m, d.row] (← mkFvar x) d.ty
   | .sort u => do
-    let a := Expr.sort u; let b := Expr.sort (.succ u)
-    return (← push kTySort (cells 1 g [] (← exprRow a) (← exprRow b) 0 0 []), a, b)
+    let l ← lvlRow u
+    tyFact kTySort g [] (← mkSort l) (← mkSort (← mkL 1 l 0))
   | .const n us => do
-    let p ← pubRow (.axTy n us) env
-    let some ci := env.find? n | throw "unknown constant"
-    let ty := ci.type.instLevels ci.lparams us
-    return (← push kTyAx (cells 1 g [p] (← exprRow (.const n us)) (← exprRow ty) 0 0 []), .const n us, ty)
-  | .app cf cpi ca cdom => do
-    let (rfp, f, P) ← converted env Γ cf cpi
-    let (rxa, x, _) ← converted env Γ ca cdom
-    match P with
-    | .forallE _ B =>
-      let (ro, res) ← instRow x B
-      let a := Expr.app f x
-      return (← push kTyApp (cells 1 g [rfp, rxa, ro] (← exprRow a) (← exprRow res) 0 0 []), a, res)
-    | _ => throw "function type is not a Π"
-  | .lam x cA cs cb => do
-    let (rA, A, _) ← sortRow env Γ cA cs
-    let Γ' := LDecl.cdecl x A :: Γ
-    let g' ← ctxRow Γ'
-    let (rb, bx, Bx) ← tyRow env Γ' cb
-    let (o1, b') ← absRow x bx
-    let (o2, B') ← absRow x Bx
-    let a := Expr.lam A b'; let b := Expr.forallE A B'
-    return (← push kTyLam (cells 1 g [rA, g', rb, o1, o2] (← exprRow a) (← exprRow b) 0 0 []), a, b)
-  | .forallE x cA cs cB cs₂ => do
-    let (rA, A, u) ← sortRow env Γ cA cs
-    let Γ' := LDecl.cdecl x A :: Γ
-    let g' ← ctxRow Γ'
-    let (rB, Bx, v) ← sortRow env Γ' cB cs₂
-    let (o1, B') ← absRow x Bx
-    let a := Expr.forallE A B'; let b := Expr.sort (.imax u v)
-    return (← push kTyPi (cells 1 g [rA, g', rB, o1] (← exprRow a) (← exprRow b) 0 0 []), a, b)
-  | .letE x cA cs cv cvA cb => do
-    let (rA, A, _) ← sortRow env Γ cA cs
-    let (rvA, v, _) ← converted env Γ cv cvA
-    let Γ' := LDecl.ldecl x A v :: Γ
-    let g' ← ctxRow Γ'
-    let (rb, bx, Bx) ← tyRow env Γ' cb
-    let (o1, b') ← absRow x bx
-    let (o2, Bx') ← absRow x Bx
-    let (o3, res) ← instRow v Bx'
-    let a := Expr.letE A v b'
-    return (← push kTyLet (cells 1 g [rA, rvA, g', rb, o1, o2, o3] (← exprRow a) (← exprRow res) 0 0 []),
-      a, res)
-  | .conv c cc => converted env Γ c cc
-  | _ => throw "typing step without a flat kind (literals, projections)"
+    let (p, a, ty) ← pubRow (.axTy n us) env
+    tyFact kTyAx g [p] a ty
+  | .app cf ca => do
+    let f ← tyRow env Γ cf
+    let x ← tyRow env Γ ca
+    let (D, B, _) ← node 6 f.A "app"
+    same x.A D "app: the argument's type and the domain"
+    let (r, A) ← instRow x.e B
+    tyFact kTyApp g [f.row, x.row, r] (← mkApp f.e x.e) A
+  | .lam x cA cb => do
+    let A ← tyRow env Γ cA
+    let _ ← sortOf A.A "lam"
+    let Γ' ← Γ.extend x A.e none
+    let b ← tyRow env Γ' cb
+    let (o1, b') ← absRow x b.e
+    let (o2, B') ← absRow x b.A
+    tyFact kTyLam g [A.row, Γ'.row, b.row, o1, o2] (← mkBind 5 A.e b') (← mkBind 6 A.e B')
+  | .forallE x cA cB => do
+    let A ← tyRow env Γ cA
+    let u ← sortOf A.A "forallE"
+    let Γ' ← Γ.extend x A.e none
+    let B ← tyRow env Γ' cB
+    let v ← sortOf B.A "forallE"
+    let (o1, B') ← absRow x B.e
+    tyFact kTyPi g [A.row, Γ'.row, B.row, o1] (← mkBind 6 A.e B') (← mkSort (← mkL 3 u v))
+  | .letE x cA cv cb => do
+    let A ← tyRow env Γ cA
+    let _ ← sortOf A.A "letE"
+    let v ← tyRow env Γ cv
+    same v.A A.e "letE: the value's type and the declared type"
+    let Γ' ← Γ.extend x A.e (some v.e)
+    let b ← tyRow env Γ' cb
+    let (o1, b') ← absRow x b.e
+    let (o2, B') ← absRow x b.A
+    let (o3, res) ← instRow v.e B'
+    tyFact kTyLet g [A.row, v.row, Γ'.row, b.row, o1, o2, o3] (← mkLet A.e v.e b') res
+  | .conv c cc => do
+    let j ← tyRow env Γ c
+    let q ← convRow env Γ cc
+    let _ ← sortOf q.A "conv"
+    same q.a j.A "conv: the types"
+    if q.a = q.b then return j
+    tyFact kTyConv g [j.row, q.row] j.e q.b
+  | .ofDefEq c => do
+    let q ← convRow env Γ c
+    tyFact kTyOfConv g [q.row] q.b q.A
+  | .lit _ | .proj .. => throw "typing step without a flat kind (literals, projections)"
 end
 
 /-! ## Assembling the tables -/
@@ -494,6 +573,128 @@ def exprKind (row : Array Nat) : Nat :=
   match row.getD 0 0 with
   | 0 => 0 | 1 => 1 | 2 => 2 | 3 => 3 | 8 => 4 | 4 => 5 | 5 => 6 | 6 => 7 | 7 => 8 | _ => 9
 
+/-! ### Evaluating the row programs -/
+
+/-- Entry `me` of a table satisfies the common atoms and kind `kind` of `P` over the tables
+`tabs`. The free words are those the kind's own equations and sums determine, in order. -/
+def replayRow (P : Prog) (reads : Array ReadSlot) (tabs : Array (Array (Array Nat))) (kind : List Atom)
+    (me : Nat) (row : Array Nat) : Bool := Id.run do
+  let mut ra : Array Nat := Array.replicate P.nra 0
+  let val0 := fun (ra : Array Nat) (s : Sym) => match s with
+    | .f j => row[j]?
+    | .ra k => ra[k]?
+    | .c n => some n
+    | .me => some me
+    | .rd _ _ => none
+  let val := fun (ra : Array Nat) (s : Sym) => match s with
+    | .rd k j => do
+      let slot ← reads[k]?
+      let t ← tabs[slot.table]?
+      let r ← t[← val0 ra slot.addr]?
+      r[j]?
+    | s => val0 ra s
+  for a in kind do
+    match a with
+    | .eq (.ra j) s => if let some v := val ra s then ra := ra.set! j v
+    | .add x y (.ra j) => if let (some u, some v) := (val ra x, val ra y) then ra := ra.set! j (u + v)
+    | _ => pure ()
+  let test := fun (a : Atom) => match a with
+    | .eq x y => match val ra x, val ra y with | some u, some v => u == v | _, _ => false
+    | .le x y => match val ra x, val ra y with | some u, some v => u ≤ v | _, _ => false
+    | .lt x y => match val ra x, val ra y with | some u, some v => u < v | _, _ => false
+    | .add x y z => match val ra x, val ra y, val ra z with | some u, some v, some w => u + v == w | _, _, _ => false
+  let inRange := reads.all fun s => match val0 ra s.addr, tabs[s.table]? with
+    | some h, some t => h < t.size
+    | _, _ => false
+  return inRange && P.common.all test && kind.all test
+
+/-- The first entry whose row program is not satisfied, with its table. The public fact rows are
+not among them: `statementOk` checks those. -/
+def Flat.replay (f : Flat) : Option (String × Nat) := Id.run do
+  let tabs := #[f.L, f.E, f.F]
+  let run := fun (P : Prog) => replayRow P P.reads.toArray tabs
+  let kinds := fun (P : Prog) => P.kinds.toArray
+  let (kl, ke, kf, kg) := (kinds lvlProg, kinds exprProg, kinds factProg, kinds goalProg)
+  let (rl, re, rf, rg) := (run lvlProg, run exprProg, run factProg, run goalProg)
+  let bad := fun (kind : Option (List Atom)) (go : List Atom → Bool) => !(kind.elim false go)
+  for h in [0:f.L.size] do
+    if bad (kl[f.kL[h]!]?) (rl · h f.L[h]!) then return some ("level", h)
+  for h in [0:f.E.size] do
+    if bad (ke[f.kE[h]!]?) (re · h f.E[h]!) then return some ("expression", h)
+  for r in [f.shape.pubF:f.F.size - 1] do
+    if bad (f.kF[r]!.bind (kf[·]?)) (rf · r f.F[r]!) then return some ("fact", r)
+  let r := f.F.size - 1
+  if bad (f.kF[r]!.bind (kg[·]?)) (rg · r f.F[r]!) then return some ("goal", r)
+  return none
+
+/-- Expression entries a private or public fact row names. -/
+def rowExprs (cs : Array Cell) : List Nat :=
+  [9, 10, 11, 12].filterMap fun j => match cs[j]? with
+    | some (Cell.n v) => some v
+    | _ => none
+
+/-- Expression children of an entry. -/
+def exprKids (row : Array Nat) : List Nat :=
+  match row.getD 0 0 with
+  | 4 | 5 | 6 => [row.getD 2 0, row.getD 3 0]
+  | 7 => [row.getD 2 0, row.getD 3 0, row.getD 4 0]
+  | 9 => [row.getD 2 0]
+  | _ => []
+
+/-- New indices for the kept entries of a table, in order. -/
+def renumber (keep : Array Bool) : Array Nat := Id.run do
+  let mut out := Array.mkEmpty keep.size
+  let mut n := 0
+  for b in keep do
+    out := out.push n
+    if b then n := n + 1
+  return out
+
+def kept {α : Type} (keep : Array Bool) (xs : Array α) : Array α :=
+  (xs.zip keep).filterMap fun (x, b) => if b then some x else none
+
+/-- Drop the private rows the kept references do not reach, and the private expression and level
+entries no kept row needs. The public prefixes stay as they are. Returns the new handle of `pf`. -/
+def prune (st : St) (pubL pubE : Nat) (roots : List Ref) (pf : Nat) : St × (Ref → Ref) × Nat := Id.run do
+  let mut kF := Array.replicate st.priv.size false
+  for r in roots do if let .priv i := r then kF := kF.set! i true
+  for i' in [0:st.priv.size] do
+    let i := st.priv.size - 1 - i'
+    if kF[i]! then
+      for c in st.priv[i]!.1 do if let .r (.priv p) := c then kF := kF.set! p true
+  let mut kE := (Array.range st.E.size).map (decide <| · < pubE)
+  kE := kE.set! pf true
+  for i in [0:st.priv.size] do
+    if kF[i]! then for h in rowExprs st.priv[i]!.1 do kE := kE.set! h true
+  for i' in [0:st.E.size] do
+    let i := st.E.size - 1 - i'
+    if kE[i]! then for h in exprKids st.E[i]! do kE := kE.set! h true
+  let mut kL := (Array.range st.L.size).map (decide <| · < pubL)
+  for i in [0:st.E.size] do
+    let row := st.E[i]!
+    if kE[i]! then
+      if row[0]! = 2 ∨ row[0]! = 3 then kL := (kL.set! row[6]! true).set! row[7]! true
+  for i' in [0:st.L.size] do
+    let i := st.L.size - 1 - i'
+    if kL[i]! then kL := (kL.set! st.L[i]![1]! true).set! st.L[i]![2]! true
+  let (nF, nE, nL) := (renumber kF, renumber kE, renumber kL)
+  let ref := fun (r : Ref) => match r with | .priv i => .priv nF[i]! | r => r
+  let cell := fun (j : Nat) (c : Cell) => match c with
+    | .r x => .r (ref x)
+    | .n v => if 9 ≤ j ∧ j ≤ 12 then .n nE[v]! else .n v
+  let lvl := fun (row : Array Nat) => (row.set! 1 nL[row[1]!]!).set! 2 nL[row[2]!]!
+  let expr := fun (row : Array Nat) => match row[0]! with
+    | 2 | 3 => (row.set! 6 nL[row[6]!]!).set! 7 nL[row[7]!]!
+    | 4 | 5 | 6 => (row.set! 2 nE[row[2]!]!).set! 3 nE[row[3]!]!
+    | 7 => ((row.set! 2 nE[row[2]!]!).set! 3 nE[row[3]!]!).set! 4 nE[row[4]!]!
+    | 9 => row.set! 2 nE[row[2]!]!
+    | _ => row
+  let st' := { st with
+    L := (kept kL st.L).map lvl
+    E := (kept kE st.E).map expr
+    priv := (kept kF st.priv).map fun (cs, k) => (cs.mapIdx cell, k) }
+  return (st', ref, nE[pf]!)
+
 def resolve (npub : Nat) : Cell → Nat
   | .n v => v
   | .r (.pub i) => i
@@ -503,36 +704,37 @@ def resolve (npub : Nat) : Cell → Nat
 /-- Flatten `cert : pf : goal` (closed, in `env`). The public fact rows are the facts the
 certificate uses, in the order it first uses them; or, when `pubSpecs` is not empty, exactly
 `pubSpecs` in that order (a fixed interface: the public prefix then does not depend on the proof,
-and a certificate using a fact outside it is refused). Compact mode fuses congruences and
-reuses identity judgments. Default mode preserves the pinned example witness. -/
+and a certificate using a fact outside it is refused). The tables returned satisfy their row
+programs. -/
 def flatten (env : Env) (goal : Expr) (cert : TyCert) (minBitsF : Nat := 0)
-    (pubSpecs : Array PubSpec := #[]) (compact : Bool := false) : Except String Flat := do
-  let some (original, target) := checkTy ⟨env, []⟩ [] cert | throw "invalid typing certificate"
-  if target != goal then throw "certificate does not conclude the goal"
-  -- Discovery is unnecessary when the caller already fixed all public rows.
+    (pubSpecs : Array PubSpec := #[]) : Except String Flat := do
+  let walk : M (Ctx × TyR) := do
+    let nil ← ctxNil
+    return (nil, ← tyRow env nil cert)
+  -- the public facts are collected by a first walk, unless the caller fixed them
   let wanted ← if pubSpecs.isEmpty then do
-    let (_, st) ← (tyRow env [] cert).run { compact }
+    let (_, st) ← walk.run {}
     pure st.wanted
   else pure pubSpecs
-  -- pass 2: public prefixes first; a fixed interface's facts before the goal, so the prefix of
+  -- public prefixes first; a fixed interface's facts before the goal, so the prefix of
   -- every statement over one interface is the same
-  let pre : M (Nat × Nat) := do
+  let pre : M (Nat × Nat × Nat) := do
     let _ ← lvlRow .zero
     if pubSpecs.isEmpty then
-      let _ ← exprRow goal
+      let g ← exprRow goal
       for spec in wanted do let _ ← pubRow spec env
       modify fun s => { s with sealed := true }
-      return (0, 0)
+      return (0, 0, g)
     for spec in pubSpecs do let _ ← pubRow spec env
     let s ← get
-    let _ ← exprRow goal
+    let g ← exprRow goal
     modify fun s => { s with sealed := true }
-    return (s.L.size, s.E.size)
-  let ((ifaceL, ifaceE), st2) ← pre.run { compact }
-  let pubL := st2.L.size; let pubE := st2.E.size; let pubF := st2.pubRows.size
-  let ((top, pf, ty), st) ← (tyRow env [] cert).run st2
-  if ty != goal || pf != original then throw "flattened judgment differs from certificate"
-  let (nil, st) ← (ctxRow []).run st
+    return (s.L.size, s.E.size, g)
+  let ((ifaceL, ifaceE, goalH), st) ← pre.run {}
+  let pubL := st.L.size; let pubE := st.E.size; let pubF := st.pubRows.size
+  let ((nil, top), st) ← walk.run st
+  unless top.A = goalH do throw "certificate does not conclude the goal"
+  let (st, ref, pf) := prune st pubL pubE [nil.row, top.row] top.e
   let nPriv := st.priv.size
   let nF := pubF + nPriv + 1
   let bitsF := max minBitsF (ceilLog2 nF)
@@ -547,14 +749,99 @@ def flatten (env : Env) (goal : Expr) (cert : TyCert) (minBitsF : Nat := 0)
   let pubRows := st.pubRows.map (·.map res)
   let privRows := st.priv.map (fun (cs, _) => cs.map res)
   let pad := cells 2 .zero [] 0 0 0 0 [0, 0, 0]
-  let padIdx ← (kindIdx kCtxNil).run' st
-  let goalRow := cells 9 nil [top] (← (exprRow pf).run' st) (← (exprRow goal).run' st) 0 0 []
+  let padIdx ← (kindIdx kCtxNil).run' {}
+  let goalRow := cells 9 (ref nil.row) [ref top.row] pf goalH 0 0 []
   let F := pubRows ++ privRows ++ Array.replicate (capF - nF) (pad.map res) ++ #[goalRow.map res]
   let kF := Array.replicate pubF none ++ st.priv.map (fun p => some p.2) ++
     Array.replicate (capF - nF) (some padIdx) ++ #[some 0]
-  let goalH := (st.emap[goal]?).getD 0
   let pubIo := (L.extract 0 pubL).flatten ++ (E.extract 0 pubE).flatten ++ (F.extract 0 pubF).flatten ++ #[goalH]
-  return ⟨sh, L, E, F, L.map (lvlKind · L), E.map exprKind, kF, pubIo, ifaceL, ifaceE, nF⟩
+  let f : Flat := ⟨sh, L, E, F, L.map (lvlKind · L), E.map exprKind, kF, pubIo, ifaceL, ifaceE, nF⟩
+  if let some (t, i) := f.replay then throw s!"{t} entry {i} does not satisfy its row program"
+  return f
+
+/-! ### Closed typings worth sharing -/
+
+/-- The level and the expression at a handle. -/
+partial def Flat.level (f : Flat) (h : Nat) : Level :=
+  let r := f.L[h]!
+  match r[0]! with
+  | 1 => .succ (f.level r[1]!)
+  | 2 => .max (f.level r[1]!) (f.level r[2]!)
+  | 3 => .imax (f.level r[1]!) (f.level r[2]!)
+  | _ => .zero
+
+partial def Flat.expr (f : Flat) (h : Nat) : Expr :=
+  let r := f.E[h]!
+  match r[0]! with
+  | 1 => .fvar r[1]!
+  | 2 => .sort (f.level r[6]!)
+  | 3 => .const r[1]! (([r[6]!, r[7]!].take r[5]!).map f.level)
+  | 4 => .app (f.expr r[2]!) (f.expr r[3]!)
+  | 5 => .lam (f.expr r[2]!) (f.expr r[3]!)
+  | 6 => .forallE (f.expr r[2]!) (f.expr r[3]!)
+  | 7 => .letE (f.expr r[2]!) (f.expr r[3]!) (f.expr r[4]!)
+  | 8 => .lit (.natVal r[1]!)
+  | 9 => .proj r[1]! r[5]! (f.expr r[2]!)
+  | _ => .bvar r[1]!
+
+/-- The closed typings `e : A` with rows in several contexts, and how many rows one row of each
+would save, largest first. The rows a row is responsible for are those it dominates: every
+path from the goal to them passes through it. -/
+def Flat.repeats (f : Flat) : Array (Nat × PanZk.ZkLean.Prover.PKey) := Id.run do
+  let n := f.F.size
+  let mut idom : Array Nat := Array.replicate n n
+  let mut depth : Array Nat := Array.replicate n 0
+  for i' in [0:n] do
+    let i := n - 1 - i'
+    if i' ≠ 0 then
+      if idom[i]! = n then continue
+      depth := depth.set! i (depth[idom[i]!]! + 1)
+    if f.kF[i]!.isNone then continue
+    for j in [1:9] do
+      let p := f.F[i]![j]!
+      if p < i then
+        let mut a := idom[p]!
+        if a = n then a := i
+        else
+          let mut b := i
+          while a ≠ b do
+            if depth[a]! < depth[b]! then b := idom[b]! else a := idom[a]!
+        idom := idom.set! p a
+  let mut size : Array Nat := Array.replicate n 1
+  let mut found : Std.HashMap (Nat × Nat) (Nat × Nat × Nat) := {}
+  for i in [0:n-1] do
+    if idom[i]! = n then continue
+    let r := f.F[i]!
+    let sz := size[i]!
+    size := size.modify idom[i]! (· + sz)
+    if f.kF[i]!.isSome ∧ r[0]! = 1 ∧ f.E[r[9]!]![9]! = 0 ∧ f.E[r[10]!]![9]! = 0 then
+      let (c, t, m) := found.getD (r[9]!, r[10]!) (0, 0, 0)
+      found := found.insert (r[9]!, r[10]!) (c + 1, t + sz, max m sz)
+  -- a use of the `let` costs a lookup, an unfolding and the typing read off it
+  let gains := found.toArray.filterMap fun (k, c, t, m) =>
+    if t > m + 3 * c then some (t - m - 3 * c, k) else none
+  return (gains.qsort fun a b => a.1 > b.1 || (a.1 == b.1 && (a.2.1 < b.2.1 || (a.2.1 == b.2.1 && a.2.2 < b.2.2)))).map
+    fun (g, e, A) => (g, ⟨f.expr e, f.expr A⟩)
+
+/-- The tables of the closed statement `goal`, proved by `proof` under `let`s of the closed typings
+that `Flat.repeats` finds worth sharing: up to `step` more in each round, while the rows go down.
+Returns the fewest rows seen. -/
+def proveFlat (env : Env) (fuel : Nat) (goal proof : Expr) (pubSpecs : Array PubSpec := #[])
+    (base : Nat := 2 ^ 20) (step : Nat := 8) (rounds : Nat := 8) : Except String Flat := do
+  let mut shared : List PanZk.ZkLean.Prover.PKey := []
+  let mut best : Option Flat := none
+  for _ in [0:rounds] do
+    let some cert := PanZk.ZkLean.Prover.proveShared env fuel proof goal shared base
+      | throw "no certificate that the proof has the goal's type"
+    let f ← flatten env goal cert 0 pubSpecs
+    if best.any (·.liveFacts + 50 ≤ f.liveFacts) then break
+    if best.all (f.liveFacts < ·.liveFacts) then best := some f
+    let more := f.repeats.toList.filter fun (gain, t) => gain ≥ 100 && !shared.contains t
+    if more.isEmpty then break
+    shared := shared ++ (more.take step).map (·.2)
+  match best with
+  | some f => return f
+  | none => throw "no rounds"
 
 def Flat.pubWords (f : Flat) : List (BitVec 64) := f.pubIo.toList.map (BitVec.ofNat 64)
 

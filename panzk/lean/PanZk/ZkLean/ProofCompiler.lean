@@ -1,2581 +1,694 @@
 /-
-# `PanZk.ZkLean.ProofCompiler` — Verified Two-Half Lean 4 Proof Compiler
+# PanZk.ZkLean.ProofCompiler — from a certificate tree to a short table of judgements
 
-Mechanizes both halves of compiling known Lean 4 kernel proofs for zero-knowledge verification
-without ever altering the universal public circuit digest on secret-proof paths:
+`compileTyCertWith` turns a kernel certificate `c : TyCert` of `pf : T` into a `CompiledCert` that
+concludes `T` (`PanZk.ZkLean.ProofDag` checks it):
 
-## Half B — Verified Private-Proof Shrinking & Oracle-Guided Spine Compiler (`compileKnownProof`)
-Over `PanZk.ZkLean`'s declarative typing and conversion judgments (`HasType` / `DefEq`):
-1. **Pass 1 — Linear/Dead `βζ`-Cut & Scaffolding Elimination (`elimScaffolding`):**
-   Eliminates elaborator-generated `let`-bindings (dead, linear, or small), identity/dead/linear
-   `β`-redexes `(fun x : A => b) a`, and reflexive conversion/transport wrappers while preserving
-   typing (`elimScaffolding_preserves_typing`, `elimScaffolding_cost_nonincreasing`) and strictly
-   shrinking scaffolding (`elimScaffolding_reflConv_strict`, `elimScaffolding_idBeta_strict`,
-   `elimScaffolding_deadLet_strict`).
-2. **Pass 2 — `Prop`-Irrelevant Minimum-Cost DAG Quotienting (`quotientPropDag`):**
-   Deduplicates all sub-derivations proving the same proposition `Q : Prop`
-   (`HasType env ctx Q (.sort .zero)`), redirecting every non-dependent proof consumer of `(ctx, Q)`
-   to a single shared DAG handle for the minimum-cost derivation `p_min : Q` and pruning dead
-   duplicate sub-trees (`quotientPropDag_preserves_check`, `quotientPropDag_cost_nonincreasing`).
-   The final `shareExact` pass also shares concrete values by exact replayed judgment.
-3. **Pass 3 — Necula `LF_i` Implicit-Spine Erasure & Guided Shortest-Join DefEq Oracle
-   (`SpineCert` & `GuidedJoinCert`):**
-   - Collapses curried `k`-argument application chains `((f a₁) … aₖ)` into a single `SpineCert`,
-     erasing implicit prefix/parameter arguments uniquely reconstructed by first-order matching of
-     the telescope codomain `B` against the expected goal type `T`.
-   - Replaces blind `whnf` conversion search with directed reduction-script pairs
-     `(stepsL, stepsR, commonNF)` stopping in `0` steps at hash-consed shared subterms.
-4. **Pass 4 — Verified Computational Reflection Cut (`ReflectionCutTable` / `CertCut`):**
-   Replaces arbitrarily large sub-proofs `sub_pf : Q` in any decidable reflected family equipped
-   with `fastCheck : Expr → Nat → Bool` and
-   `hSound : ∀ Q c, fastCheck Q c = true → ∃ pf, HasType env [] pf Q`
-   by a 1-node `CertCut` certificate, instantiated constructively on `Nat.rec` Peano addition!
-5. **Master Theorems & Negative Teeth:**
-   - `compiledProof_sound` & `compiledProofWith_sound`
-   - `compileKnownProof_complete` & `compileKnownProofWith_complete` (Relative Completeness!)
-   - `compileKnownProof_cost_nonincreasing`
-   - Multi-branch + arithmetic/beta showcase proving `>= 10x` strict certificate node reduction
-     (`PanZk.ZkLean.ProofCompilerShowcase`)
-   - Negative teeth: `tooth_erased_unconstrained_premise_rejected`,
-     `tooth_nonjoining_defeq_oracle_rejected`, `tooth_forged_certcut_rejected`.
+* `lowerBaselineDag` emits one node per judgement of the tree, equations and the typings inside them
+  included. It always succeeds on a checked certificate (`lowerBaselineDag_complete`) and never costs
+  more than the tree (`rawBaselineCert_cost_le`). A judgement met again is cited, not derived again.
+* `elimScaffolding` contracts the proof's `let`s and `β`-redexes first.
+* `lowerOptimizedDag` changes the proof while keeping its goal: one proof for each proposition in a
+  context, spines with recovered arguments, reflection cuts.
+* `quotientPropDagWith` cites the cheapest proof of each proposition and drops unreachable nodes;
+  `shareExact` merges nodes whose judgements became equal.
 
-## Half A — Public-Predicate First-Futamura Lowering to `SemDsl` (`CompiledSemPred`)
-1. Formalizes `CompiledSemPred P encodePub` (+ `CompiledSemPred.ofSemM`) over `PanZk.Zkvm.SemDsl`,
-   packaging compiled `WordCircuit.Sat` soundness and `evalSrc` relative completeness.
-2. Specializes `PanZk.ZkLean.UpgradeFloor.FloorStatement` + bounded batch escrow solvency into
-   `upgradePolicySrc : SemSrc` (`< 50` `WordAnd` rows, `0` `IntMul` rows), discharging soundness
-   in `< 15` lines via `sem_vcgen` (`upgradePolicy_eval_sound`), proving relative completeness
-   (`upgradePolicy_eval_complete`), and bridging to `.zolean` multi-ZKP linking via `DRGLINK/BUS/v1`
-   (`futamura_modusPonens_zolean_bridge_sound`).
+Each pass after the first is kept only if the checker accepts its result at no greater cost, so the
+compiler is complete (`compileTyCertWith_complete`, `compileKnownProof_complete`) and its output costs
+at most the baseline (`compileKnownProof_cost_nonincreasing`).
+
+`compileShared` is the entry for certificates too large to unfold as trees.
 -/
-import PanZk.ZkLean.TypeCheckCert
-import PanZk.ZkLean.ClosureNbeAndPropErasure
-import PanZk.ZkLean.UpgradeFloor
-import PanZk.ZkLean.SemVmBook
-import PanZk.Zkvm.SemDsl
-import Dsig.Tactics.StdAxioms
+import PanZk.ZkLean.CertScaffolding
+import PanZk.ZkLean.ProofDag
+import PanZk.ZkLean.UpgradePolicyProgram
+import PanZk.ZkLean.PtrCache
+import Std.Data.HashMap
 
 namespace PanZk.ZkLean.ProofCompiler
 
 open PanZk.ZkLean
-open PanZk.ZkLean.SemVmBook
-open PanZk.Zkvm.WordCompile
-open PanZk.Zkvm.SemVmRegionsEmit
-open PanZk.Zkvm.SemVmRegionsEmit.SemReg
-open PanZk.Zkvm.SemVmRefine
-open PanZk.Zkvm.SemDsl
 
 set_option autoImplicit false
 
-/-! ## 1. Kernel Certificate Completeness Bridge (`HasType ↔ ∃ c, checkTy = some`) -/
+/-! ## Tables under construction -/
 
-theorem getAppFnArgs_mkApps_acc : ∀ (args : List Expr) (acc : Expr),
-    Expr.getAppFnArgs (Expr.mkApps acc args) =
-      ((Expr.getAppFnArgs acc).1, (Expr.getAppFnArgs acc).2 ++ args)
-  | [], acc => by simp [Expr.mkApps]
-  | a :: as, acc => by
-    simp only [Expr.mkApps, getAppFnArgs_mkApps_acc as (.app acc a), Expr.getAppFnArgs,
-      List.append_assoc, List.singleton_append]
-
-theorem getAppFnArgs_mkApps_const (s : Nat) (us : List Level) (params : List Expr) :
-    Expr.getAppFnArgs (Expr.mkApps (.const s us) params) = (.const s us, params) := by
-  rw [getAppFnArgs_mkApps_acc]
-  rfl
-
-/-- Completeness of `checkTy` with respect to `HasType`. -/
-theorem hasType_complete (env : TCtx) {Γ : LCtx} {e A : Expr} (h : HasType env Γ e A) :
-    ∃ c : TyCert, checkTy env Γ c = some (e, A) := by
-  refine @HasType.rec env
-    (fun Γ a b _ => ∃ c : ConvCert, checkConv env Γ c = some (a, b))
-    (fun Γ e A _ => ∃ c : TyCert, checkTy env Γ c = some (e, A))
-    ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_
-    ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ Γ e A h
-  · intro Γ e; exact ⟨.refl e, rfl⟩
-  · intro Γ a b _ ⟨c, hc⟩; exact ⟨.symm c, by simp [checkConv, hc]⟩
-  · intro Γ a b d _ _ ⟨c₁, hc₁⟩ ⟨c₂, hc₂⟩
-    exact ⟨.trans c₁ c₂, by simp [checkConv, hc₁, hc₂]⟩
-  · intro Γ ty b a; exact ⟨.beta ty b a, rfl⟩
-  · intro Γ c us lps v hd hl; exact ⟨.delta c us, by simp [checkConv, hd, hl]⟩
-  · intro Γ ty v b; exact ⟨.zetaLet ty v b, rfl⟩
-  · intro Γ x ty v hf; exact ⟨.zetaFVar x, by simp [checkConv, hf]⟩
-  · intro Γ r us lps ri pre k cus cargs extra rule hr hrule h1 h2 h3
-    exact ⟨.iota r us pre k cus cargs extra, by simp [checkConv, hr, hrule, h1, h2, h3]⟩
-  · intro Γ s i k cus cargs info f hs hf
-    exact ⟨.projStruct s i k cus cargs, by simp [checkConv, hs, hf]⟩
-  · intro Γ n nat z sc hn; exact ⟨.natLitSucc n, by simp [checkConv, hn]⟩
-  · intro Γ nat z sc hn; exact ⟨.natLitZero, by simp [checkConv, hn]⟩
-  · intro Γ u v hu; exact ⟨.sortEq u v, by simp [checkConv, hu]⟩
-  · intro Γ c us vs hu; exact ⟨.constLevels c us vs, by simp [checkConv, hu]⟩
-  · intro Γ f f' a a' _ _ ⟨c₁, hc₁⟩ ⟨c₂, hc₂⟩
-    exact ⟨.congApp c₁ c₂, by simp [checkConv, hc₁, hc₂]⟩
-  · intro Γ x A₀ A₁ b₀ b₁ hx _ _ ⟨c₁, hc₁⟩ ⟨c₂, hc₂⟩
-    exact ⟨.congLam x c₁ c₂, by simp [checkConv, hc₁, hc₂, hx]⟩
-  · intro Γ x A₀ A₁ b₀ b₁ hx _ _ ⟨c₁, hc₁⟩ ⟨c₂, hc₂⟩
-    exact ⟨.congForall x c₁ c₂, by simp [checkConv, hc₁, hc₂, hx]⟩
-  · intro Γ s i e₀ e₁ _ ⟨c, hc⟩
-    exact ⟨.congProj s i c, by simp [checkConv, hc]⟩
-  · intro Γ f A₀ B₀ _ ⟨cf, hcf⟩
-    exact ⟨.etaLam cf (.refl (.forallE A₀ B₀)), by simp [checkConv, hcf]⟩
-  · intro Γ p q P _ _ _ ⟨cP, hcP⟩ ⟨cp, hcp⟩ ⟨cq, hcq⟩
-    exact ⟨.proofIrrel cp cq cP (.refl (.sort .zero)), by simp [checkConv, hcP, hcp, hcq]⟩
-  · intro Γ x d hf; exact ⟨.fvar x, by simp [checkTy, hf, LCtx.find?_id hf]⟩
-  · intro Γ u hu; exact ⟨.sort u, by simp [checkTy, hu]⟩
-  · intro Γ c us ci hc hl hp; exact ⟨.const c us, by simp [checkTy, hc, hl, hp]⟩
-  · intro Γ f a A₀ B₀ _ _ ⟨cf, hcf⟩ ⟨ca, hca⟩
-    exact ⟨.app cf (.refl (.forallE A₀ B₀)) ca (.refl A₀), by simp [checkTy, checkConv, hcf, hca]⟩
-  · intro Γ x A₀ u b B₀ hx _ _ ⟨cA, hcA⟩ ⟨cb, hcb⟩
-    exact ⟨.lam x cA (.refl (.sort u)) cb, by simp [checkTy, checkConv, hcA, hcb, hx]⟩
-  · intro Γ x A₀ u B₀ v hx _ _ ⟨cA, hcA⟩ ⟨cB, hcB⟩
-    exact ⟨.forallE x cA (.refl (.sort u)) cB (.refl (.sort v)),
-      by simp [checkTy, checkConv, hcA, hcB, hx]⟩
-  · intro Γ x A₀ u v b B₀ hx _ _ _ ⟨cA, hcA⟩ ⟨cv, hcv⟩ ⟨cb, hcb⟩
-    exact ⟨.letE x cA (.refl (.sort u)) cv (.refl A₀) cb,
-      by simp [checkTy, checkConv, hcA, hcv, hcb, hx]⟩
-  · intro Γ n nat z sc hn; exact ⟨.lit n, by simp [checkTy, hn]⟩
-  · intro Γ s i e₀ us params F _ hF ⟨ce, hce⟩
-    exact ⟨.proj s i ce (.refl (Expr.mkApps (.const s us) params)),
-      by simp [checkTy, checkConv, hce, getAppFnArgs_mkApps_const, hF]⟩
-  · intro Γ e₀ A₀ B₀ _ _ ⟨ce, hce⟩ ⟨cc, hcc⟩
-    exact ⟨.conv ce cc, by simp [checkTy, hce, hcc]⟩
-
-/-- Completeness of `checkConv` with respect to `DefEq`. -/
-theorem defEq_complete (env : TCtx) {Γ : LCtx} {a b : Expr} (h : DefEq env Γ a b) :
-    ∃ c : ConvCert, checkConv env Γ c = some (a, b) := by
-  refine @DefEq.rec env
-    (fun Γ a b _ => ∃ c : ConvCert, checkConv env Γ c = some (a, b))
-    (fun Γ e A _ => ∃ c : TyCert, checkTy env Γ c = some (e, A))
-    ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_
-    ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ Γ a b h
-  · intro Γ e; exact ⟨.refl e, rfl⟩
-  · intro Γ a₀ b₀ _ ⟨c, hc⟩; exact ⟨.symm c, by simp [checkConv, hc]⟩
-  · intro Γ a₀ b₀ d _ _ ⟨c₁, hc₁⟩ ⟨c₂, hc₂⟩
-    exact ⟨.trans c₁ c₂, by simp [checkConv, hc₁, hc₂]⟩
-  · intro Γ ty b₀ a₀; exact ⟨.beta ty b₀ a₀, rfl⟩
-  · intro Γ c us lps v hd hl; exact ⟨.delta c us, by simp [checkConv, hd, hl]⟩
-  · intro Γ ty v b₀; exact ⟨.zetaLet ty v b₀, rfl⟩
-  · intro Γ x ty v hf; exact ⟨.zetaFVar x, by simp [checkConv, hf]⟩
-  · intro Γ r us lps ri pre k cus cargs extra rule hr hrule h1 h2 h3
-    exact ⟨.iota r us pre k cus cargs extra, by simp [checkConv, hr, hrule, h1, h2, h3]⟩
-  · intro Γ s i k cus cargs info f hs hf
-    exact ⟨.projStruct s i k cus cargs, by simp [checkConv, hs, hf]⟩
-  · intro Γ n nat z sc hn; exact ⟨.natLitSucc n, by simp [checkConv, hn]⟩
-  · intro Γ nat z sc hn; exact ⟨.natLitZero, by simp [checkConv, hn]⟩
-  · intro Γ u v hu; exact ⟨.sortEq u v, by simp [checkConv, hu]⟩
-  · intro Γ c us vs hu; exact ⟨.constLevels c us vs, by simp [checkConv, hu]⟩
-  · intro Γ f f' a₀ a₁ _ _ ⟨c₁, hc₁⟩ ⟨c₂, hc₂⟩
-    exact ⟨.congApp c₁ c₂, by simp [checkConv, hc₁, hc₂]⟩
-  · intro Γ x A₀ A₁ b₀ b₁ hx _ _ ⟨c₁, hc₁⟩ ⟨c₂, hc₂⟩
-    exact ⟨.congLam x c₁ c₂, by simp [checkConv, hc₁, hc₂, hx]⟩
-  · intro Γ x A₀ A₁ b₀ b₁ hx _ _ ⟨c₁, hc₁⟩ ⟨c₂, hc₂⟩
-    exact ⟨.congForall x c₁ c₂, by simp [checkConv, hc₁, hc₂, hx]⟩
-  · intro Γ s i e₀ e₁ _ ⟨c, hc⟩
-    exact ⟨.congProj s i c, by simp [checkConv, hc]⟩
-  · intro Γ f A₀ B₀ _ ⟨cf, hcf⟩
-    exact ⟨.etaLam cf (.refl (.forallE A₀ B₀)), by simp [checkConv, hcf]⟩
-  · intro Γ p q P _ _ _ ⟨cP, hcP⟩ ⟨cp, hcp⟩ ⟨cq, hcq⟩
-    exact ⟨.proofIrrel cp cq cP (.refl (.sort .zero)), by simp [checkConv, hcP, hcp, hcq]⟩
-  · intro Γ x d hf; exact ⟨.fvar x, by simp [checkTy, hf, LCtx.find?_id hf]⟩
-  · intro Γ u hu; exact ⟨.sort u, by simp [checkTy, hu]⟩
-  · intro Γ c us ci hc hl hp; exact ⟨.const c us, by simp [checkTy, hc, hl, hp]⟩
-  · intro Γ f a₀ A₀ B₀ _ _ ⟨cf, hcf⟩ ⟨ca, hca⟩
-    exact ⟨.app cf (.refl (.forallE A₀ B₀)) ca (.refl A₀), by simp [checkTy, checkConv, hcf, hca]⟩
-  · intro Γ x A₀ u b₀ B₀ hx _ _ ⟨cA, hcA⟩ ⟨cb, hcb⟩
-    exact ⟨.lam x cA (.refl (.sort u)) cb, by simp [checkTy, checkConv, hcA, hcb, hx]⟩
-  · intro Γ x A₀ u B₀ v hx _ _ ⟨cA, hcA⟩ ⟨cB, hcB⟩
-    exact ⟨.forallE x cA (.refl (.sort u)) cB (.refl (.sort v)),
-      by simp [checkTy, checkConv, hcA, hcB, hx]⟩
-  · intro Γ x A₀ u v b₀ B₀ hx _ _ _ ⟨cA, hcA⟩ ⟨cv, hcv⟩ ⟨cb, hcb⟩
-    exact ⟨.letE x cA (.refl (.sort u)) cv (.refl A₀) cb,
-      by simp [checkTy, checkConv, hcA, hcv, hcb, hx]⟩
-  · intro Γ n nat z sc hn; exact ⟨.lit n, by simp [checkTy, hn]⟩
-  · intro Γ s i e₀ us params F _ hF ⟨ce, hce⟩
-    exact ⟨.proj s i ce (.refl (Expr.mkApps (.const s us) params)),
-      by simp [checkTy, checkConv, hce, getAppFnArgs_mkApps_const, hF]⟩
-  · intro Γ e₀ A₀ B₀ _ _ ⟨ce, hce⟩ ⟨cc, hcc⟩
-    exact ⟨.conv ce cc, by simp [checkTy, hce, hcc]⟩
-
-theorem hasType_iff_exists_tyCert (env : TCtx) (Γ : LCtx) (e A : Expr) :
-    HasType env Γ e A ↔ ∃ c : TyCert, checkTy env Γ c = some (e, A) :=
-  ⟨hasType_complete env, fun ⟨c, hc⟩ => checkTy_sound env Γ c e A hc⟩
-
-/-! ## 2. Pass 1 — Linear/Dead `βζ`-Cut & Scaffolding Elimination (`elimScaffolding`) -/
-
-mutual
-/-- Structural certificate node count for `ConvCert`. -/
-def convCertCost : ConvCert → Nat
-  | .refl _ | .beta _ _ _ | .delta _ _ | .zetaLet _ _ _ | .zetaFVar _
-  | .iota _ _ _ _ _ _ _ | .projStruct _ _ _ _ _ | .natLitSucc _ | .natLitZero
-  | .sortEq _ _ | .constLevels _ _ _ => 1
-  | .symm c | .congProj _ _ c => 1 + convCertCost c
-  | .trans c₁ c₂ | .congApp c₁ c₂ | .congLam _ c₁ c₂ | .congForall _ c₁ c₂ =>
-    1 + convCertCost c₁ + convCertCost c₂
-  | .etaLam cf cpi => 1 + tyCertCost cf + convCertCost cpi
-  | .proofIrrel cp cq cP cs =>
-    1 + tyCertCost cp + tyCertCost cq + tyCertCost cP + convCertCost cs
-
-/-- Structural certificate node count for `TyCert`. -/
-def tyCertCost : TyCert → Nat
-  | .fvar _ | .sort _ | .const _ _ | .lit _ => 1
-  | .app cf cpi ca cdom =>
-    1 + tyCertCost cf + convCertCost cpi + tyCertCost ca + convCertCost cdom
-  | .lam _ cA cs cb =>
-    1 + tyCertCost cA + convCertCost cs + tyCertCost cb
-  | .forallE _ cA cs cB cs₂ =>
-    1 + tyCertCost cA + convCertCost cs + tyCertCost cB + convCertCost cs₂
-  | .letE _ cA cs cv cvA cb =>
-    1 + tyCertCost cA + convCertCost cs + tyCertCost cv + convCertCost cvA + tyCertCost cb
-  | .proj _ _ ce cs => 1 + tyCertCost ce + convCertCost cs
-  | .conv c cc => 1 + tyCertCost c + convCertCost cc
-end
-
-theorem convCertCost_pos : ∀ c : ConvCert, 1 ≤ convCertCost c
-  | .refl _ | .beta _ _ _ | .delta _ _ | .zetaLet _ _ _ | .zetaFVar _
-  | .iota _ _ _ _ _ _ _ | .projStruct _ _ _ _ _ | .natLitSucc _ | .natLitZero
-  | .sortEq _ _ | .constLevels _ _ _ => Nat.le_refl 1
-  | .symm _ | .congProj _ _ _ | .trans _ _ | .congApp _ _ | .congLam _ _ _
-  | .congForall _ _ _ | .etaLam _ _ | .proofIrrel _ _ _ _ => by
-    simp only [convCertCost]; omega
-
-theorem tyCertCost_pos : ∀ c : TyCert, 1 ≤ tyCertCost c
-  | .fvar _ | .sort _ | .const _ _ | .lit _ => Nat.le_refl 1
-  | .app _ _ _ _ | .lam _ _ _ _ | .forallE _ _ _ _ _ | .letE _ _ _ _ _ _
-  | .proj _ _ _ _ | .conv _ _ => by
-    simp only [tyCertCost]; omega
-
-/-- Collapse reflexive transitivity, double symmetry, and reflexive congruence scaffolding. -/
-def elimConvScaffolding : ConvCert → ConvCert
-  | .symm c =>
-    match elimConvScaffolding c with
-    | .refl e => .refl e
-    | .symm c' => c'
-    | c' => .symm c'
-  | .trans c₁ c₂ =>
-    match elimConvScaffolding c₁, elimConvScaffolding c₂ with
-    | .refl _, c₂' => c₂'
-    | c₁', .refl _ => c₁'
-    | c₁', c₂' => .trans c₁' c₂'
-  | .congApp c₁ c₂ =>
-    match elimConvScaffolding c₁, elimConvScaffolding c₂ with
-    | .refl f, .refl a => .refl (.app f a)
-    | c₁', c₂' => .congApp c₁' c₂'
-  | .congProj s i c =>
-    match elimConvScaffolding c with
-    | .refl e => .refl (.proj s i e)
-    | c' => .congProj s i c'
-  | .congLam x c₁ c₂ => .congLam x (elimConvScaffolding c₁) (elimConvScaffolding c₂)
-  | .congForall x c₁ c₂ => .congForall x (elimConvScaffolding c₁) (elimConvScaffolding c₂)
-  | c => c
-
-theorem elimConvScaffolding_cost : ∀ c : ConvCert,
-    convCertCost (elimConvScaffolding c) ≤ convCertCost c
-  | .refl _ | .beta _ _ _ | .delta _ _ | .zetaLet _ _ _ | .zetaFVar _
-  | .iota _ _ _ _ _ _ _ | .projStruct _ _ _ _ _ | .natLitSucc _ | .natLitZero
-  | .sortEq _ _ | .constLevels _ _ _ | .etaLam _ _ | .proofIrrel _ _ _ _ => Nat.le_refl _
-  | .symm c => by
-    have ih := elimConvScaffolding_cost c
-    dsimp only [elimConvScaffolding, convCertCost]
-    cases heq : elimConvScaffolding c <;>
-      (rw [heq] at ih; simp only [convCertCost] at ih ⊢; omega)
-  | .trans c₁ c₂ => by
-    have ih1 := elimConvScaffolding_cost c₁
-    have ih2 := elimConvScaffolding_cost c₂
-    simp only [elimConvScaffolding, convCertCost]
-    split <;> (try simp only [convCertCost] at ih1 ih2 ⊢) <;> omega
-  | .congApp c₁ c₂ => by
-    have ih1 := elimConvScaffolding_cost c₁
-    have ih2 := elimConvScaffolding_cost c₂
-    simp only [elimConvScaffolding, convCertCost]
-    split <;> (try simp only [convCertCost] at ih1 ih2 ⊢) <;> omega
-  | .congProj s i c => by
-    have ih := elimConvScaffolding_cost c
-    simp only [elimConvScaffolding, convCertCost]
-    split <;> (try simp only [convCertCost] at ih ⊢) <;> omega
-  | .congLam x c₁ c₂ => by
-    have ih1 := elimConvScaffolding_cost c₁
-    have ih2 := elimConvScaffolding_cost c₂
-    simp only [elimConvScaffolding, convCertCost]; omega
-  | .congForall x c₁ c₂ => by
-    have ih1 := elimConvScaffolding_cost c₁
-    have ih2 := elimConvScaffolding_cost c₂
-    simp only [elimConvScaffolding, convCertCost]; omega
-
-theorem elimConvScaffolding_sound (env : TCtx) : ∀ (Γ : LCtx) (c : ConvCert) (a b : Expr),
-    checkConv env Γ c = some (a, b) → checkConv env Γ (elimConvScaffolding c) = some (a, b)
-  | Γ, .refl _, _, _, h | Γ, .beta _ _ _, _, _, h | Γ, .delta _ _, _, _, h
-  | Γ, .zetaLet _ _ _, _, _, h | Γ, .zetaFVar _, _, _, h | Γ, .iota _ _ _ _ _ _ _, _, _, h
-  | Γ, .projStruct _ _ _ _ _, _, _, h | Γ, .natLitSucc _, _, _, h | Γ, .natLitZero, _, _, h
-  | Γ, .sortEq _ _, _, _, h | Γ, .constLevels _ _ _, _, _, h
-  | Γ, .etaLam _ _, _, _, h | Γ, .proofIrrel _ _ _ _, _, _, h => h
-  | Γ, .symm c, a, b, h => by
-    simp only [checkConv, Option.map_eq_some_iff] at h
-    obtain ⟨⟨p1, p2⟩, hp, heq⟩ := h
-    simp only [Prod.mk.injEq] at heq; obtain ⟨rfl, rfl⟩ := heq
-    have ih := elimConvScaffolding_sound env Γ c p1 p2 hp
-    simp only [elimConvScaffolding]
-    split
-    · rename_i e he; rw [he] at ih; simp [checkConv] at ih; obtain ⟨rfl, rfl⟩ := ih; rfl
-    · rename_i c' he; rw [he] at ih
-      simp only [checkConv, Option.map_eq_some_iff] at ih
-      obtain ⟨⟨q1, q2⟩, hq, hqe⟩ := ih
-      simp only [Prod.mk.injEq] at hqe; obtain ⟨rfl, rfl⟩ := hqe
-      exact hq
-    · simp [checkConv, ih]
-  | Γ, .trans c₁ c₂, a, b, h => by
-    simp only [checkConv, Option.bind_eq_bind, Option.bind_eq_some_iff] at h
-    obtain ⟨⟨p1, p2⟩, hp, ⟨q1, q2⟩, hq, hm⟩ := h
-    split at hm
-    · rename_i hpq; simp only at hpq; subst hpq
-      simp only [Option.some.injEq, Prod.mk.injEq] at hm; obtain ⟨rfl, rfl⟩ := hm
-      have ih1 := elimConvScaffolding_sound env Γ c₁ p1 p2 hp
-      have ih2 := elimConvScaffolding_sound env Γ c₂ p2 q2 hq
-      simp only [elimConvScaffolding]
-      split
-      · rename_i e _ he1; rw [he1] at ih1; simp [checkConv] at ih1
-        obtain ⟨rfl, rfl⟩ := ih1; exact ih2
-      · rename_i _ e he2 _; rw [he2] at ih2; simp [checkConv] at ih2
-        obtain ⟨rfl, rfl⟩ := ih2; exact ih1
-      · simp [checkConv, ih1, ih2]
-    · contradiction
-  | Γ, .congApp c₁ c₂, a, b, h => by
-    simp only [checkConv, Option.bind_eq_bind, Option.bind_eq_some_iff] at h
-    obtain ⟨⟨p1, p2⟩, hp, ⟨q1, q2⟩, hq, hm⟩ := h
-    simp only [Option.some.injEq, Prod.mk.injEq] at hm; obtain ⟨rfl, rfl⟩ := hm
-    have ih1 := elimConvScaffolding_sound env Γ c₁ p1 p2 hp
-    have ih2 := elimConvScaffolding_sound env Γ c₂ q1 q2 hq
-    simp only [elimConvScaffolding]
-    split
-    · rename_i f x he1 he2; rw [he1] at ih1; rw [he2] at ih2
-      simp [checkConv] at ih1 ih2
-      obtain ⟨rfl, rfl⟩ := ih1; obtain ⟨rfl, rfl⟩ := ih2; rfl
-    · simp [checkConv, ih1, ih2]
-  | Γ, .congProj s i c, a, b, h => by
-    simp only [checkConv, Option.map_eq_some_iff] at h
-    obtain ⟨⟨p1, p2⟩, hp, hm⟩ := h
-    simp only [Prod.mk.injEq] at hm; obtain ⟨rfl, rfl⟩ := hm
-    have ih := elimConvScaffolding_sound env Γ c p1 p2 hp
-    simp only [elimConvScaffolding]
-    split
-    · rename_i e he; rw [he] at ih; simp [checkConv] at ih
-      obtain ⟨rfl, rfl⟩ := ih; rfl
-    · simp [checkConv, ih]
-  | Γ, .congLam x c₁ c₂, a, b, h => by
-    simp only [checkConv, Option.bind_eq_bind, Option.bind_eq_some_iff] at h
-    obtain ⟨⟨p1, p2⟩, hp, ⟨q1, q2⟩, hq, hm⟩ := h
-    have ih1 := elimConvScaffolding_sound env Γ c₁ p1 p2 hp
-    have ih2 := elimConvScaffolding_sound env (.cdecl x p1 :: Γ) c₂ q1 q2 hq
-    simp only [elimConvScaffolding, checkConv, Option.bind_eq_bind, ih1, Option.bind_some, ih2]
-    exact hm
-  | Γ, .congForall x c₁ c₂, a, b, h => by
-    simp only [checkConv, Option.bind_eq_bind, Option.bind_eq_some_iff] at h
-    obtain ⟨⟨p1, p2⟩, hp, ⟨q1, q2⟩, hq, hm⟩ := h
-    have ih1 := elimConvScaffolding_sound env Γ c₁ p1 p2 hp
-    have ih2 := elimConvScaffolding_sound env (.cdecl x p1 :: Γ) c₂ q1 q2 hq
-    simp only [elimConvScaffolding, checkConv, Option.bind_eq_bind, ih1, Option.bind_some, ih2]
-    exact hm
-
-/-- Substitute free variable `x` with `v` inside an `Expr`. -/
-def substFVarExpr (x : Nat) (v : Expr) : Expr → Expr
-  | .bvar i => .bvar i
-  | .fvar y => if y == x then v else .fvar y
-  | .sort u => .sort u
-  | .const c us => .const c us
-  | .lit l => .lit l
-  | .app f a => .app (substFVarExpr x v f) (substFVarExpr x v a)
-  | .lam ty b => .lam (substFVarExpr x v ty) (substFVarExpr x v b)
-  | .forallE ty b => .forallE (substFVarExpr x v ty) (substFVarExpr x v b)
-  | .letE ty val b => .letE (substFVarExpr x v ty) (substFVarExpr x v val) (substFVarExpr x v b)
-  | .proj s i e => .proj s i (substFVarExpr x v e)
-
-mutual
-/-- Count free-variable references to `x` inside `ConvCert`. -/
-def convCertFVarUses (x : Nat) : ConvCert → Nat
-  | .refl e => if e.hasFVarId x then 1 else 0
-  | .beta ty b a =>
-    (if ty.hasFVarId x || b.hasFVarId x || a.hasFVarId x then 1 else 0)
-  | .zetaLet ty v b =>
-    (if ty.hasFVarId x || v.hasFVarId x || b.hasFVarId x then 1 else 0)
-  | .zetaFVar y => if y == x then 1 else 0
-  | .delta _ _ | .natLitSucc _ | .natLitZero | .sortEq _ _ | .constLevels _ _ _ => 0
-  | .iota _ _ pre _ _ cargs extra =>
-    if (pre ++ cargs ++ extra).any (·.hasFVarId x) then 1 else 0
-  | .projStruct _ _ _ _ cargs =>
-    if cargs.any (·.hasFVarId x) then 1 else 0
-  | .symm c | .congProj _ _ c => convCertFVarUses x c
-  | .trans c₁ c₂ | .congApp c₁ c₂ => convCertFVarUses x c₁ + convCertFVarUses x c₂
-  | .congLam y c₁ c₂ | .congForall y c₁ c₂ =>
-    convCertFVarUses x c₁ + (if y == x then 0 else convCertFVarUses x c₂)
-  | .etaLam cf cpi => tyCertFVarUses x cf + convCertFVarUses x cpi
-  | .proofIrrel cp cq cP cs =>
-    tyCertFVarUses x cp + tyCertFVarUses x cq + tyCertFVarUses x cP + convCertFVarUses x cs
-
-/-- Count free-variable references to `x` inside `TyCert`. -/
-def tyCertFVarUses (x : Nat) : TyCert → Nat
-  | .fvar y => if y == x then 1 else 0
-  | .sort _ | .const _ _ | .lit _ => 0
-  | .app cf cpi ca cdom =>
-    tyCertFVarUses x cf + convCertFVarUses x cpi + tyCertFVarUses x ca + convCertFVarUses x cdom
-  | .lam y cA cs cb =>
-    tyCertFVarUses x cA + convCertFVarUses x cs + (if y == x then 0 else tyCertFVarUses x cb)
-  | .forallE y cA cs cB cs₂ =>
-    tyCertFVarUses x cA + convCertFVarUses x cs +
-      (if y == x then 0 else tyCertFVarUses x cB + convCertFVarUses x cs₂)
-  | .letE y cA cs cv cvA cb =>
-    tyCertFVarUses x cA + convCertFVarUses x cs + tyCertFVarUses x cv + convCertFVarUses x cvA +
-      (if y == x then 0 else tyCertFVarUses x cb)
-  | .proj _ _ ce cs => tyCertFVarUses x ce + convCertFVarUses x cs
-  | .conv c cc => tyCertFVarUses x c + convCertFVarUses x cc
-end
-
-mutual
-/-- Inline `fvar x ↦ (v, cv)` across a `ConvCert` (turning `.zetaFVar x` into `.refl v`). -/
-def substFVarConv (x : Nat) (v : Expr) (cv : TyCert) : ConvCert → ConvCert
-  | .refl e => .refl (substFVarExpr x v e)
-  | .symm c => .symm (substFVarConv x v cv c)
-  | .trans c₁ c₂ => .trans (substFVarConv x v cv c₁) (substFVarConv x v cv c₂)
-  | .beta ty b a => .beta (substFVarExpr x v ty) (substFVarExpr x v b) (substFVarExpr x v a)
-  | .delta c us => .delta c us
-  | .zetaLet ty val b =>
-    .zetaLet (substFVarExpr x v ty) (substFVarExpr x v val) (substFVarExpr x v b)
-  | .zetaFVar y => if y == x then .refl v else .zetaFVar y
-  | .iota r us pre k cus cargs extra =>
-    .iota r us (pre.map (substFVarExpr x v)) k cus
-      (cargs.map (substFVarExpr x v)) (extra.map (substFVarExpr x v))
-  | .projStruct s i k cus cargs => .projStruct s i k cus (cargs.map (substFVarExpr x v))
-  | .natLitSucc n => .natLitSucc n
-  | .natLitZero => .natLitZero
-  | .sortEq u w => .sortEq u w
-  | .constLevels c us vs => .constLevels c us vs
-  | .congApp c₁ c₂ => .congApp (substFVarConv x v cv c₁) (substFVarConv x v cv c₂)
-  | .congLam y c₁ c₂ =>
-    .congLam y (substFVarConv x v cv c₁) (if y == x then c₂ else substFVarConv x v cv c₂)
-  | .congForall y c₁ c₂ =>
-    .congForall y (substFVarConv x v cv c₁) (if y == x then c₂ else substFVarConv x v cv c₂)
-  | .congProj s i c => .congProj s i (substFVarConv x v cv c)
-  | .etaLam cf cpi => .etaLam (substFVarTy x v cv cf) (substFVarConv x v cv cpi)
-  | .proofIrrel cp cq cP cs =>
-    .proofIrrel (substFVarTy x v cv cp) (substFVarTy x v cv cq)
-      (substFVarTy x v cv cP) (substFVarConv x v cv cs)
-
-/-- Inline `fvar x ↦ (v, cv)` across a `TyCert`. -/
-def substFVarTy (x : Nat) (v : Expr) (cv : TyCert) : TyCert → TyCert
-  | .fvar y => if y == x then cv else .fvar y
-  | .sort u => .sort u
-  | .const c us => .const c us
-  | .lit n => .lit n
-  | .app cf cpi ca cdom =>
-    .app (substFVarTy x v cv cf) (substFVarConv x v cv cpi)
-      (substFVarTy x v cv ca) (substFVarConv x v cv cdom)
-  | .lam y cA cs cb =>
-    .lam y (substFVarTy x v cv cA) (substFVarConv x v cv cs)
-      (if y == x then cb else substFVarTy x v cv cb)
-  | .forallE y cA cs cB cs₂ =>
-    .forallE y (substFVarTy x v cv cA) (substFVarConv x v cv cs)
-      (if y == x then cB else substFVarTy x v cv cB)
-      (if y == x then cs₂ else substFVarConv x v cv cs₂)
-  | .letE y cA cs cv' cvA cb =>
-    .letE y (substFVarTy x v cv cA) (substFVarConv x v cv cs)
-      (substFVarTy x v cv cv') (substFVarConv x v cv cvA)
-      (if y == x then cb else substFVarTy x v cv cb)
-  | .proj s i ce cs => .proj s i (substFVarTy x v cv ce) (substFVarConv x v cv cs)
-  | .conv c cc => .conv (substFVarTy x v cv c) (substFVarConv x v cv cc)
-end
-
-/-- Smart conversion constructor: drops `.refl _` and fuses nested `.conv` chains. -/
-def mkSmartConv (c : TyCert) (cc : ConvCert) : TyCert :=
-  match elimConvScaffolding cc with
-  | .refl _ => c
-  | cc' =>
-    match c with
-    | .conv c₀ cc₀ =>
-      match elimConvScaffolding (.trans cc₀ cc') with
-      | .refl _ => c₀
-      | fused => .conv c₀ fused
-    | _ => .conv c cc'
-
-/-- Type-preserving and cost-nonincreasing guard for candidate `β`/`ζ`/scaffolding cuts. -/
-def acceptCut (env : TCtx) (Γ : LCtx) (orig cand : TyCert) : TyCert :=
-  if tyCertCost cand ≤ tyCertCost orig then
-    match checkTy env Γ orig, checkTy env Γ cand with
-    | some (_, tyOrig), some (_, tyCand) => if tyCand = tyOrig then cand else orig
-    | _, _ => orig
-  else orig
-
-theorem acceptCut_preserves (env : TCtx) (Γ : LCtx) (orig cand : TyCert) (e A : Expr)
-    (horig : checkTy env Γ orig = some (e, A)) :
-    ∃ e', checkTy env Γ (acceptCut env Γ orig cand) = some (e', A) := by
-  unfold acceptCut
-  split
-  · rw [horig]
-    cases hcand : checkTy env Γ cand with
-    | none => exact ⟨e, horig⟩
-    | some p =>
-      dsimp only
-      split
-      · rename_i heq; subst heq; exact ⟨p.1, hcand⟩
-      · exact ⟨e, horig⟩
-  · exact ⟨e, horig⟩
-
-theorem acceptCut_cost_le (env : TCtx) (Γ : LCtx) (orig cand : TyCert) :
-    tyCertCost (acceptCut env Γ orig cand) ≤ tyCertCost orig := by
-  unfold acceptCut
-  split
-  · rename_i hle
-    split
-    · split
-      · exact hle
-      · exact Nat.le_refl _
-    · exact Nat.le_refl _
-  · exact Nat.le_refl _
-
-/-- Bounded-fuel worker for Pass 1 (`elimScaffoldingAux`), structurally recursive on `fuel`. -/
-def elimScaffoldingAux : Nat → TCtx → LCtx → TyCert → TyCert
-  | 0, _, _, c => c
-  | _ + 1, _, _, .fvar x => .fvar x
-  | _ + 1, _, _, .sort u => .sort u
-  | _ + 1, _, _, .const c us => .const c us
-  | _ + 1, _, _, .lit n => .lit n
-  | fuel + 1, env, Γ, .conv c cc =>
-    let c' := elimScaffoldingAux fuel env Γ c
-    let base := .conv c cc
-    acceptCut env Γ base (mkSmartConv c' cc)
-  | fuel + 1, env, Γ, .proj s i ce cs =>
-    let base := .proj s i ce cs
-    let ce' := elimScaffoldingAux fuel env Γ ce
-    acceptCut env Γ base (.proj s i ce' (elimConvScaffolding cs))
-  | fuel + 1, env, Γ, .lam x cA cs cb =>
-    let base := .lam x cA cs cb
-    let cA' := elimScaffoldingAux fuel env Γ cA
-    let cs' := elimConvScaffolding cs
-    match checkTy env Γ cA with
-    | some (A, _) =>
-      let cb' := elimScaffoldingAux fuel env (.cdecl x A :: Γ) cb
-      acceptCut env Γ base (.lam x cA' cs' cb')
-    | none => base
-  | fuel + 1, env, Γ, .forallE x cA cs cB cs₂ =>
-    let base := .forallE x cA cs cB cs₂
-    let cA' := elimScaffoldingAux fuel env Γ cA
-    let cs' := elimConvScaffolding cs
-    match checkTy env Γ cA with
-    | some (A, _) =>
-      let cB' := elimScaffoldingAux fuel env (.cdecl x A :: Γ) cB
-      let cs₂' := elimConvScaffolding cs₂
-      acceptCut env Γ base (.forallE x cA' cs' cB' cs₂')
-    | none => base
-  | fuel + 1, env, Γ, .letE x cA cs cv cvA cb =>
-    let base := .letE x cA cs cv cvA cb
-    let cA' := elimScaffoldingAux fuel env Γ cA
-    let cs' := elimConvScaffolding cs
-    let cv' := elimScaffoldingAux fuel env Γ cv
-    let cvA' := elimConvScaffolding cvA
-    match checkTy env Γ cA, checkTy env Γ cv' with
-    | some (A, _), some (v', _) =>
-      let cb' := elimScaffoldingAux fuel env (.ldecl x A v' :: Γ) cb
-      let rebuilt := acceptCut env Γ base (.letE x cA' cs' cv' cvA' cb')
-      let uses := tyCertFVarUses x cb'
-      if uses == 0 then
-        acceptCut env Γ rebuilt cb'
-      else if uses ≤ 1 || tyCertCost cv' ≤ 4 then
-        let argCert := mkSmartConv cv' cvA'
-        let inlined := elimScaffoldingAux fuel env Γ (substFVarTy x v' argCert cb')
-        acceptCut env Γ rebuilt inlined
-      else rebuilt
-    | _, _ => base
-  | fuel + 1, env, Γ, .app cf cpi ca cdom =>
-    let base := .app cf cpi ca cdom
-    let cf' := elimScaffoldingAux fuel env Γ cf
-    let cpi' := elimConvScaffolding cpi
-    let ca' := elimScaffoldingAux fuel env Γ ca
-    let cdom' := elimConvScaffolding cdom
-    let rebuilt := acceptCut env Γ base (.app cf' cpi' ca' cdom')
-    match cf', cpi' with
-    | .lam x _ _ cb', .refl _ =>
-      let argCert := mkSmartConv ca' cdom'
-      match cb' with
-      | .fvar y =>
-        if y == x then acceptCut env Γ rebuilt argCert else rebuilt
-      | _ =>
-        let uses := tyCertFVarUses x cb'
-        if uses == 0 then
-          acceptCut env Γ rebuilt cb'
-        else if uses ≤ 1 || tyCertCost ca' ≤ 4 then
-          match checkTy env Γ argCert with
-          | some (aVal, _) =>
-            let inlined := elimScaffoldingAux fuel env Γ (substFVarTy x aVal argCert cb')
-            acceptCut env Γ rebuilt inlined
-          | none => rebuilt
-        else rebuilt
-    | _, _ => rebuilt
-
-/-- **Pass 1 (`elimScaffolding`):**
-Recursively eliminates reflexive conversion/transport wrappers, dead/linear/cheap `let`-bindings,
-and identity/dead/linear/cheap `β`-redexes `(fun x : A => b) a` while preserving typing. -/
-def elimScaffolding (env : TCtx) (Γ : LCtx) (c : TyCert) : TyCert :=
-  elimScaffoldingAux (tyCertCost c) env Γ c
-
-theorem elimScaffoldingAux_preserves_typing (fuel : Nat) (env : TCtx) (Γ : LCtx) (c : TyCert)
-    (e A : Expr) (h : checkTy env Γ c = some (e, A)) :
-    ∃ e', checkTy env Γ (elimScaffoldingAux fuel env Γ c) = some (e', A) := by
-  cases fuel with
-  | zero => exact ⟨e, h⟩
-  | succ fuel =>
-    cases c with
-    | fvar _ | sort _ | const _ _ | lit _ => exact ⟨e, h⟩
-    | conv c₀ cc => exact acceptCut_preserves env Γ (.conv c₀ cc) _ e A h
-    | proj s i ce cs => exact acceptCut_preserves env Γ (.proj s i ce cs) _ e A h
-    | lam x cA cs cb =>
-      dsimp only [elimScaffoldingAux]
-      split
-      · exact acceptCut_preserves env Γ (.lam x cA cs cb) _ e A h
-      · exact ⟨e, h⟩
-    | forallE x cA cs cB cs₂ =>
-      dsimp only [elimScaffoldingAux]
-      split
-      · exact acceptCut_preserves env Γ (.forallE x cA cs cB cs₂) _ e A h
-      · exact ⟨e, h⟩
-    | letE x cA cs cv cvA cb =>
-      dsimp only [elimScaffoldingAux]
-      split
-      · obtain ⟨e₁, h₁⟩ := acceptCut_preserves env Γ (.letE x cA cs cv cvA cb) _ e A h
-        split
-        · exact acceptCut_preserves env Γ _ _ e₁ A h₁
-        · split
-          · exact acceptCut_preserves env Γ _ _ e₁ A h₁
-          · exact ⟨e₁, h₁⟩
-      · exact ⟨e, h⟩
-    | app cf cpi ca cdom =>
-      dsimp only [elimScaffoldingAux]
-      obtain ⟨e₁, h₁⟩ := acceptCut_preserves env Γ (.app cf cpi ca cdom) _ e A h
-      split
-      · split
-        · split
-          · exact acceptCut_preserves env Γ _ _ e₁ A h₁
-          · exact ⟨e₁, h₁⟩
-        · split
-          · exact acceptCut_preserves env Γ _ _ e₁ A h₁
-          · split
-            · split
-              · exact acceptCut_preserves env Γ _ _ e₁ A h₁
-              · exact ⟨e₁, h₁⟩
-            · exact ⟨e₁, h₁⟩
-      · exact ⟨e₁, h₁⟩
-
-/-- **Pass 1 Typing Preservation (`elimScaffolding_preserves_typing`).** -/
-theorem elimScaffolding_preserves_typing (env : TCtx) (Γ : LCtx) (c : TyCert) (e A : Expr)
-    (h : checkTy env Γ c = some (e, A)) :
-    ∃ e', checkTy env Γ (elimScaffolding env Γ c) = some (e', A) ∧ HasType env Γ e' A := by
-  obtain ⟨e', he'⟩ := elimScaffoldingAux_preserves_typing (tyCertCost c) env Γ c e A h
-  exact ⟨e', he', checkTy_sound env Γ _ e' A he'⟩
-
-theorem elimScaffoldingAux_cost_nonincreasing (fuel : Nat) (env : TCtx) (Γ : LCtx) (c : TyCert) :
-    tyCertCost (elimScaffoldingAux fuel env Γ c) ≤ tyCertCost c := by
-  cases fuel with
-  | zero => exact Nat.le_refl _
-  | succ fuel =>
-    cases c with
-    | fvar _ | sort _ | const _ _ | lit _ => exact Nat.le_refl _
-    | conv c₀ cc => exact acceptCut_cost_le env Γ (.conv c₀ cc) _
-    | proj s i ce cs => exact acceptCut_cost_le env Γ (.proj s i ce cs) _
-    | lam x cA cs cb =>
-      dsimp only [elimScaffoldingAux]
-      split
-      · exact acceptCut_cost_le env Γ (.lam x cA cs cb) _
-      · exact Nat.le_refl _
-    | forallE x cA cs cB cs₂ =>
-      dsimp only [elimScaffoldingAux]
-      split
-      · exact acceptCut_cost_le env Γ (.forallE x cA cs cB cs₂) _
-      · exact Nat.le_refl _
-    | letE x cA cs cv cvA cb =>
-      dsimp only [elimScaffoldingAux]
-      split
-      · have h1 := acceptCut_cost_le env Γ (.letE x cA cs cv cvA cb)
-        split
-        · exact Nat.le_trans (acceptCut_cost_le env Γ _ _) (h1 _)
-        · split
-          · exact Nat.le_trans (acceptCut_cost_le env Γ _ _) (h1 _)
-          · exact h1 _
-      · exact Nat.le_refl _
-    | app cf cpi ca cdom =>
-      dsimp only [elimScaffoldingAux]
-      have h1 := acceptCut_cost_le env Γ (.app cf cpi ca cdom)
-      split
-      · split
-        · split
-          · exact Nat.le_trans (acceptCut_cost_le env Γ _ _) (h1 _)
-          · exact h1 _
-        · split
-          · exact Nat.le_trans (acceptCut_cost_le env Γ _ _) (h1 _)
-          · split
-            · split
-              · exact Nat.le_trans (acceptCut_cost_le env Γ _ _) (h1 _)
-              · exact h1 _
-            · exact h1 _
-      · exact h1 _
-
-/-- **Pass 1 Cost Non-Increase (`elimScaffolding_cost_nonincreasing`).** -/
-theorem elimScaffolding_cost_nonincreasing (env : TCtx) (Γ : LCtx) (c : TyCert) :
-    tyCertCost (elimScaffolding env Γ c) ≤ tyCertCost c :=
-  elimScaffoldingAux_cost_nonincreasing (tyCertCost c) env Γ c
-
-/-- **Pass 1 Universal Strict Shrink #1 (`elimScaffolding_reflConv_strict`):**
-Every reflexive transport/conversion wrapper `.conv c (.refl A)` on a well-typed `c : A` is
-strictly eliminated. -/
-theorem elimScaffolding_reflConv_strict (env : TCtx) (Γ : LCtx) (c : TyCert) (e A : Expr)
-    (hc : checkTy env Γ c = some (e, A)) :
-    tyCertCost (elimScaffolding env Γ (.conv c (.refl A))) < tyCertCost (.conv c (.refl A)) := by
-  let fuel := tyCertCost c + 1
-  have hfuel : tyCertCost (.conv c (.refl A)) = fuel + 1 := by
-    simp [fuel, tyCertCost, convCertCost]; omega
-  obtain ⟨e', he'⟩ := elimScaffoldingAux_preserves_typing fuel env Γ c e A hc
-  have hle := elimScaffoldingAux_cost_nonincreasing fuel env Γ c
-  have horig : checkTy env Γ (.conv c (.refl A)) = some (e, A) := by
-    simp [checkTy, checkConv, hc]
-  have hcost : tyCertCost (elimScaffoldingAux fuel env Γ c) ≤ 1 + tyCertCost c + 1 := by
-    omega
-  unfold elimScaffolding
-  rw [hfuel]
-  dsimp only [elimScaffoldingAux, mkSmartConv, elimConvScaffolding]
-  unfold acceptCut
-  dsimp only [tyCertCost, convCertCost]
-  simp only [hcost, ↓reduceIte, horig, he']
-  omega
-
-/-- **Pass 1 Universal Strict Shrink #2 (`elimScaffolding_idBeta_strict`):**
-Every identity `β`-redex `((fun x : A => x) a)` over closed `A` is strictly eliminated. -/
-theorem elimScaffolding_idBeta_strict (env : TCtx) (Γ : LCtx)
-    (x : Nat) (A a : Expr) (u : Level) (cA ca : TyCert)
-    (hfr : Γ.fresh x = true)
-    (hcA : checkTy env Γ cA = some (A, .sort u))
-    (hca : checkTy env Γ ca = some (a, A))
-    (hAnx : A.hasFVarId x = false)
-    (hArng : A.bvarRange = 0) :
-    let idLam := TyCert.lam x cA (.refl (.sort u)) (.fvar x)
-    let redex := TyCert.app idLam (.refl (.forallE A A)) ca (.refl A)
-    tyCertCost (elimScaffolding env Γ redex) < tyCertCost redex := by
-  intro idLam redex
-  have habs : Expr.abstractAt x 0 A = A := Expr.abstractAt_of_not_hasFVarId A x 0 hAnx
-  have hinst : Expr.inst1 A a = A := Expr.instAt_of_range_le A 0 a (by omega)
-  have hlam : checkTy env Γ idLam = some (.lam A (.bvar 0), .forallE A A) := by
-    simp [idLam, checkTy, checkConv, hcA, hfr, LCtx.find?, LDecl.id, LDecl.ty, Expr.abstractAt, habs]
-  have hredex : checkTy env Γ redex = some (.app (.lam A (.bvar 0)) a, A) := by
-    simp [redex, checkTy, checkConv, hlam, hca, Expr.inst1, hinst]
-  let fInner := tyCertCost cA + tyCertCost ca + 4
-  have hfuelRedex : tyCertCost redex = (fInner + 1) + 1 := by
-    simp [redex, idLam, fInner, tyCertCost, convCertCost]; omega
-  obtain ⟨a', hca'⟩ := elimScaffoldingAux_preserves_typing (fInner + 1) env Γ ca a A hca
-  have hShapeLam : ∃ cA_opt : TyCert,
-      elimScaffoldingAux (fInner + 1) env Γ idLam =
-        .lam x cA_opt (.refl (.sort u)) (.fvar x) := by
-    dsimp only [idLam, elimScaffoldingAux, elimConvScaffolding]
-    rw [hcA]; dsimp only [acceptCut]
-    split
-    · split
-      · split
-        · exact ⟨_, rfl⟩
-        · exact ⟨cA, rfl⟩
-      · exact ⟨cA, rfl⟩
-    · exact ⟨cA, rfl⟩
-  obtain ⟨cA_opt, hcfEq⟩ := hShapeLam
-  let ca' := elimScaffoldingAux (fInner + 1) env Γ ca
-  let rebuilt := acceptCut env Γ (.app idLam (.refl (.forallE A A)) ca (.refl A))
-    (.app (.lam x cA_opt (.refl (.sort u)) (.fvar x)) (.refl (.forallE A A)) ca' (.refl A))
-  have hStep : elimScaffolding env Γ redex = acceptCut env Γ rebuilt ca' := by
-    unfold elimScaffolding
-    rw [hfuelRedex]
-    change elimScaffoldingAux ((fInner + 1) + 1) env Γ
-      (.app idLam (.refl (.forallE A A)) ca (.refl A)) = _
-    dsimp only [elimScaffoldingAux, elimConvScaffolding]
-    rw [hcfEq]
-    simp [rebuilt, ca', mkSmartConv, elimConvScaffolding]
-  rw [hStep]
-  obtain ⟨e₁, he₁⟩ := acceptCut_preserves env Γ
-    (.app idLam (.refl (.forallE A A)) ca (.refl A))
-    (.app (.lam x cA_opt (.refl (.sort u)) (.fvar x)) (.refl (.forallE A A)) ca' (.refl A))
-    _ A hredex
-  have he₁' : checkTy env Γ rebuilt = some (e₁, A) := he₁
-  have hca'' : checkTy env Γ ca' = some (a', A) := hca'
-  have hCaLe : tyCertCost ca' ≤ tyCertCost ca :=
-    elimScaffoldingAux_cost_nonincreasing (fInner + 1) env Γ ca
-  have hCaLtReb : tyCertCost ca' < tyCertCost rebuilt := by
-    dsimp only [rebuilt]; unfold acceptCut
-    have p1 := tyCertCost_pos cA
-    have p2 := tyCertCost_pos cA_opt
-    split
-    · split
-      · split <;> (dsimp only [idLam, tyCertCost, convCertCost]; omega)
-      · dsimp only [idLam, tyCertCost, convCertCost]; omega
-    · dsimp only [idLam, tyCertCost, convCertCost]; omega
-  have hRebLeRed : tyCertCost rebuilt ≤ tyCertCost redex :=
-    acceptCut_cost_le env Γ redex _
-  have hCaLeReb : tyCertCost ca' ≤ tyCertCost rebuilt := Nat.le_of_lt hCaLtReb
-  have hFinal : acceptCut env Γ rebuilt ca' = ca' := by
-    unfold acceptCut
-    simp [hCaLeReb, he₁', hca'']
-  rw [hFinal]
-  exact Nat.lt_of_lt_of_le hCaLtReb hRebLeRed
-
-/-- **Pass 1 Universal Strict Shrink #3 (`elimScaffolding_deadLet_strict`):**
-Every dead `let`-binding `let x : A := v; b` whose body certificate `cb` already checks in `Γ`
-with `tyCertFVarUses x (elimScaffolding ...) = 0` is strictly eliminated. -/
-theorem elimScaffolding_deadLet_strict (env : TCtx) (Γ : LCtx)
-    (x : Nat) (A v B : Expr) (u : Level) (cA cv : TyCert) (y : Nat)
-    (hfr : Γ.fresh x = true)
-    (hyx : (y == x) = false)
-    (hfy : Γ.find? y = some (.cdecl y B))
-    (hcA : checkTy env Γ cA = some (A, .sort u))
-    (hcv : checkTy env Γ cv = some (v, A))
-    (hBnx : B.hasFVarId x = false)
-    (hBrng : B.bvarRange = 0) :
-    let deadLet := TyCert.letE x cA (.refl (.sort u)) cv (.refl A) (.fvar y)
-    tyCertCost (elimScaffolding env Γ deadLet) < tyCertCost deadLet := by
-  intro deadLet
-  have hne : x ≠ y := by
-    intro hxy; subst hxy; simp at hyx
-  have hBabs : Expr.abstractAt x 0 B = B := Expr.abstractAt_of_not_hasFVarId B x 0 hBnx
-  have hBinst : Expr.inst1 B v = B := Expr.instAt_of_range_le B 0 v (by omega)
-  have hfindExt : ∀ v' : Expr, LCtx.find? (LDecl.ldecl x A v' :: Γ) y = some (.cdecl y B) := by
-    intro v'
-    have hxy : ((LDecl.ldecl x A v').id == y) = false := beq_eq_false_iff_ne.mpr hne
-    unfold LCtx.find?
-    rw [List.find?_cons_of_neg (by rw [hxy]; decide)]
-    exact hfy
-  have hbodyΓ : checkTy env Γ (.fvar y) = some (.fvar y, B) := by
-    simp [checkTy, hfy, LDecl.id, LDecl.ty]
-  have horig : checkTy env Γ deadLet =
-      some (.letE A v (Expr.abstractAt x 0 (.fvar y)), B) := by
-    dsimp only [deadLet, checkTy, checkConv]
-    rw [hcA, hcv]
-    dsimp only [Option.bind_eq_bind, Option.bind_some]
-    rw [hfindExt v]
-    simp [hfr, LDecl.id, LDecl.ty, hBabs, Expr.inst1, hBinst]
-  let fInner := tyCertCost cA + tyCertCost cv + 2
-  have hfuel : tyCertCost deadLet = (fInner + 1) + 1 := by
-    simp [deadLet, fInner, tyCertCost, convCertCost]; omega
-  obtain ⟨v', hcv'⟩ := elimScaffoldingAux_preserves_typing (fInner + 1) env Γ cv v A hcv
-  unfold elimScaffolding
-  rw [hfuel]
-  change tyCertCost (elimScaffoldingAux ((fInner + 1) + 1) env Γ
-      (.letE x cA (.refl (.sort u)) cv (.refl A) (.fvar y))) < _
-  dsimp only [elimScaffoldingAux, elimConvScaffolding]
-  rw [hcA, hcv']
-  dsimp only [elimScaffoldingAux, tyCertFVarUses]
-  let rebLet := acceptCut env Γ
-    (.letE x cA (.refl (.sort u)) cv (.refl A) (.fvar y))
-    (.letE x (elimScaffoldingAux (fInner + 1) env Γ cA) (.refl (.sort u))
-      (elimScaffoldingAux (fInner + 1) env Γ cv) (.refl A) (.fvar y))
-  obtain ⟨e₁, he₁⟩ := acceptCut_preserves env Γ
-    (.letE x cA (.refl (.sort u)) cv (.refl A) (.fvar y))
-    (.letE x (elimScaffoldingAux (fInner + 1) env Γ cA) (.refl (.sort u))
-      (elimScaffoldingAux (fInner + 1) env Γ cv) (.refl A) (.fvar y)) _ B horig
-  have he₁' : checkTy env Γ rebLet = some (e₁, B) := he₁
-  have hOneLe : 1 ≤ tyCertCost rebLet := tyCertCost_pos _
-  simp only [hyx, Bool.false_eq_true, ↓reduceIte, beq_self_eq_true]
-  change tyCertCost (acceptCut env Γ rebLet (.fvar y)) < _
-  unfold acceptCut
-  dsimp only [tyCertCost]
-  simp only [hOneLe, ↓reduceIte, he₁', hbodyΓ]
-  dsimp only [deadLet, tyCertCost, convCertCost]
-  have p1 := tyCertCost_pos cA
-  have p2 := tyCertCost_pos cv
-  omega
-
-/-! ## 3. Pass 3B — Guided DefEq Shortest-Join Oracle (`RedStep`, `GuidedJoinCert`, `SortJoinCert`) -/
-
-/-- Directed single-step reduction token (zero repeated subterm ASTs!). -/
-inductive RedStep where
-  | headBeta
-  | headDelta
-  | headZetaLet
-  | headZetaFVar
-  | headIota
-  | headProj
-  | headNatLitZero
-  | headNatLitSucc
-  | appL (s : RedStep)
-  | appR (s : RedStep)
-  | projArg (s : RedStep)
-  deriving DecidableEq, Repr, Inhabited
-
-def RedStep.cost : RedStep → Nat
-  | .headBeta | .headDelta | .headZetaLet | .headZetaFVar
-  | .headIota | .headProj | .headNatLitZero | .headNatLitSucc => 1
-  | .appL s | .appR s | .projArg s => 1 + s.cost
-
-/-- Deterministically execute one guided reduction step `cur ↝ next`. -/
-def applyRedStep (env : TCtx) (Γ : LCtx) : RedStep → Expr → Option Expr
-  | .headBeta, .app (.lam _ b) a => some (Expr.inst1 b a)
-  | .headDelta, .const c us =>
-    match env.env.defnVal? c with
-    | some (lps, v) => if us.length = lps.length then some (v.instLevels lps us) else none
-    | none => none
-  | .headZetaLet, .letE _ v b => some (Expr.inst1 b v)
-  | .headZetaFVar, .fvar x =>
-    match Γ.find? x with
-    | some (.ldecl y _ v) => if y = x then some v else none
-    | _ => none
-  | .headIota, cur =>
-    match Expr.getAppFnArgs cur with
-    | (.const r us, args) =>
-      match env.env.recInfo? r with
-      | some (lps, ri) =>
-        let n := ri.nparams + ri.nmotives + ri.nminors + ri.nindices
-        match args[n]? with
-        | some major =>
-          match Expr.getAppFnArgs major with
-          | (.const k _cus, cargs) =>
-            match List.find? (fun rr => rr.ctor == k) ri.rules with
-            | some rule =>
-              if us.length = lps.length ∧ (args.take n).length = n ∧
-                  cargs.length = ri.nparams + rule.nfields then
-                some (Expr.mkApps (rule.rhs.instLevels lps us)
-                  ((args.take n).take (ri.nparams + ri.nmotives + ri.nminors) ++
-                    cargs.drop ri.nparams ++ args.drop (n + 1)))
-              else none
-            | none => none
-          | _ => none
-        | none => none
-      | none => none
-    | _ => none
-  | .headProj, .proj s i e =>
-    match env.env.structInfo? s, Expr.getAppFnArgs e with
-    | some (info, k), (.const k' _, cargs) =>
-      if k' = k then cargs[info.nparams + i]? else none
-    | _, _ => none
-  | .headNatLitZero, .lit (.natVal 0) =>
-    match env.env.natIds with
-    | some (_, z, _) => some (.const z [])
-    | none => none
-  | .headNatLitSucc, .lit (.natVal (n + 1)) =>
-    match env.env.natIds with
-    | some (_, _, sc) => some (.app (.const sc []) (.lit (.natVal n)))
-    | none => none
-  | .appL s, .app f a => (applyRedStep env Γ s f).map (fun f' => .app f' a)
-  | .appR s, .app f a => (applyRedStep env Γ s a).map (fun a' => .app f a')
-  | .projArg s, .proj st i e => (applyRedStep env Γ s e).map (fun e' => .proj st i e')
-  | _, _ => none
-
-/-- Execute a finite reduction script `steps` starting from `cur`. -/
-def applyRedSteps (env : TCtx) (Γ : LCtx) : List RedStep → Expr → Option Expr
-  | [], cur => some cur
-  | s :: ss, cur => do
-    let nxt ← applyRedStep env Γ s cur
-    applyRedSteps env Γ ss nxt
-
-private theorem list_split_at_elem {α : Type} : ∀ (xs : List α) (n : Nat) (x : α),
-    xs[n]? = some x → xs = xs.take n ++ [x] ++ xs.drop (n + 1)
-  | [], _, _, h => by simp at h
-  | y :: ys, 0, x, h => by
-    simp only [List.getElem?_cons_zero, Option.some.injEq] at h
-    subst h; rfl
-  | y :: ys, n + 1, x, h => by
-    simp only [List.getElem?_cons_succ] at h
-    have ih := list_split_at_elem ys n x h
-    simp only [List.take_succ_cons, List.drop_succ_cons, List.cons_append]
-    exact congrArg (y :: ·) ih
-
-theorem applyRedStep_sound (env : TCtx) (Γ : LCtx) :
-    ∀ (s : RedStep) (e e' : Expr), applyRedStep env Γ s e = some e' → DefEq env Γ e e'
-  | .headBeta, e, e', h => by
-    cases e with
-    | app f a =>
-      cases f with
-      | lam ty b => simp only [applyRedStep, Option.some.injEq] at h; subst h; exact .beta
-      | _ => simp [applyRedStep] at h
-    | _ => simp [applyRedStep] at h
-  | .headDelta, e, e', h => by
-    cases e with
-    | const c us =>
-      dsimp only [applyRedStep] at h
-      cases hd : env.env.defnVal? c with
-      | none => rw [hd] at h; simp at h
-      | some lv =>
-        rw [hd] at h; rcases lv with ⟨lps, v⟩; dsimp only at h
-        split at h
-        · rename_i hl; simp only [Option.some.injEq] at h; subst h; exact .delta hd hl
-        · contradiction
-    | _ => simp [applyRedStep] at h
-  | .headZetaLet, e, e', h => by
-    cases e with
-    | letE ty v b => simp only [applyRedStep, Option.some.injEq] at h; subst h; exact .zetaLet
-    | _ => simp [applyRedStep] at h
-  | .headZetaFVar, e, e', h => by
-    cases e with
-    | fvar x =>
-      dsimp only [applyRedStep] at h
-      cases hf : Γ.find? x with
-      | none => rw [hf] at h; simp at h
-      | some decl =>
-        rw [hf] at h
-        cases decl with
-        | cdecl _ _ => simp at h
-        | ldecl y ty v =>
-          dsimp only at h
-          split at h
-          · rename_i hy; subst hy; simp only [Option.some.injEq] at h; subst h; exact .zetaFVar hf
-          · contradiction
-    | _ => simp [applyRedStep] at h
-  | .headIota, cur, e', h => by
-    dsimp only [applyRedStep] at h
-    cases hcur : Expr.getAppFnArgs cur with
-    | mk fn args =>
-      rw [hcur] at h
-      cases fn with
-      | const r us =>
-        dsimp only at h
-        cases hrec : env.env.recInfo? r with
-        | none => rw [hrec] at h; simp at h
-        | some lri =>
-          rw [hrec] at h; rcases lri with ⟨lps, ri⟩; dsimp only at h
-          let n := ri.nparams + ri.nmotives + ri.nminors + ri.nindices
-          cases hmaj : args[n]? with
-          | none => simp only [n, hmaj] at h; contradiction
-          | some major =>
-            simp only [n, hmaj] at h
-            cases hmajSp : Expr.getAppFnArgs major with
-            | mk mfn cargs =>
-              rw [hmajSp] at h
-              cases mfn with
-              | const k cus =>
-                dsimp only at h
-                cases hrule : List.find? (fun rr => rr.ctor == k) ri.rules with
-                | none => rw [hrule] at h; simp at h
-                | some rule =>
-                  rw [hrule] at h; dsimp only at h
-                  split at h
-                  · rename_i hcond
-                    simp only [Option.some.injEq] at h; subst h
-                    have hcurEq : cur = Expr.mkApps (.const r us)
-                        (args.take n ++ [major] ++ args.drop (n + 1)) := by
-                      have h1 := mkApps_getAppFnArgs cur
-                      rw [hcur] at h1
-                      rw [← h1, ← list_split_at_elem args n major hmaj]
-                    have hmajEq : major = Expr.mkApps (.const k cus) cargs := by
-                      have h2 := mkApps_getAppFnArgs major
-                      rw [hmajSp] at h2; exact h2.symm
-                    rw [hcurEq, hmajEq]
-                    exact .iota hrec hrule hcond.1 hcond.2.1 hcond.2.2
-                  · contradiction
-              | _ => simp at h
-      | _ => simp at h
-  | .headProj, e, e', h => by
-    cases e with
-    | proj s i sub =>
-      dsimp only [applyRedStep] at h
-      cases hs : env.env.structInfo? s with
-      | none => rw [hs] at h; simp at h
-      | some infok =>
-        rw [hs] at h; rcases infok with ⟨info, k⟩
-        cases heSp : Expr.getAppFnArgs sub with
-        | mk fn cargs =>
-          rw [heSp] at h
-          cases fn with
-          | const k' cus =>
-            dsimp only at h
-            split at h
-            · rename_i hk; rcases hk with rfl
-              have heEq : sub = Expr.mkApps (.const k' cus) cargs := by
-                have h2 := mkApps_getAppFnArgs sub
-                rw [heSp] at h2; exact h2.symm
-              rw [heEq]
-              exact .projStruct hs h
-            · contradiction
-          | _ => simp at h
-    | _ => simp [applyRedStep] at h
-  | .headNatLitZero, e, e', h => by
-    cases e with
-    | lit l =>
-      cases l with
-      | natVal n =>
-        cases n with
-        | zero =>
-          simp only [applyRedStep] at h
-          cases hn : env.env.natIds with
-          | none => rw [hn] at h; contradiction
-          | some ids =>
-            rw [hn] at h; rcases ids with ⟨nat, z, sc⟩
-            simp only [Option.some.injEq] at h; subst h; exact .natLitZero hn
-        | succ _ => simp [applyRedStep] at h
-    | _ => simp [applyRedStep] at h
-  | .headNatLitSucc, e, e', h => by
-    cases e with
-    | lit l =>
-      cases l with
-      | natVal n =>
-        cases n with
-        | zero => simp [applyRedStep] at h
-        | succ m =>
-          dsimp only [applyRedStep] at h
-          cases hn : env.env.natIds with
-          | none => rw [hn] at h; contradiction
-          | some ids =>
-            rw [hn] at h; rcases ids with ⟨nat, z, sc⟩
-            simp only [Option.some.injEq] at h; subst h; exact .natLitSucc hn
-    | _ => simp [applyRedStep] at h
-  | .appL s, e, e', h => by
-    cases e with
-    | app f a =>
-      simp only [applyRedStep, Option.map_eq_some_iff] at h
-      obtain ⟨f', hf', rfl⟩ := h
-      exact .congApp (applyRedStep_sound env Γ s f f' hf') .refl
-    | _ => simp [applyRedStep] at h
-  | .appR s, e, e', h => by
-    cases e with
-    | app f a =>
-      simp only [applyRedStep, Option.map_eq_some_iff] at h
-      obtain ⟨a', ha', rfl⟩ := h
-      exact .congApp .refl (applyRedStep_sound env Γ s a a' ha')
-    | _ => simp [applyRedStep] at h
-  | .projArg s, e, e', h => by
-    cases e with
-    | proj st i sub =>
-      simp only [applyRedStep, Option.map_eq_some_iff] at h
-      obtain ⟨sub', hsub', rfl⟩ := h
-      exact .congProj (applyRedStep_sound env Γ s sub sub' hsub')
-    | _ => simp [applyRedStep] at h
-
-theorem applyRedSteps_sound (env : TCtx) (Γ : LCtx) : ∀ (steps : List RedStep) (e nf : Expr),
-    applyRedSteps env Γ steps e = some nf → DefEq env Γ e nf
-  | [], e, nf, h => by simp only [applyRedSteps, Option.some.injEq] at h; subst h; exact .refl
-  | s :: ss, e, nf, h => by
-    simp only [applyRedSteps, Option.bind_eq_bind, Option.bind_eq_some_iff] at h
-    obtain ⟨nxt, h1, h2⟩ := h
-    exact .trans (applyRedStep_sound env Γ s e nxt h1) (applyRedSteps_sound env Γ ss nxt nf h2)
-
-/-- **Pass 3B (`GuidedJoinCert`):**
-Guided shortest-join DefEq oracle recording directed reduction scripts `(stepsL, stepsR, commonNF)`
-stopping immediately (`0` steps) on hash-consed shared subterms without blind `whnf` search. -/
-inductive GuidedJoinCert where
-  | join (stepsL stepsR : List RedStep) (commonNF : Expr)
-  | appJoin (stepsL stepsR : List RedStep) (fnJoin argJoin : GuidedJoinCert)
-  | sortJoin (stepsL stepsR : List RedStep)
-  | constLevelsJoin (stepsL stepsR : List RedStep)
-  | kernelConv (c : ConvCert)
-  deriving Repr, Inhabited
-
-def GuidedJoinCert.cost : GuidedJoinCert → Nat
-  | .join sL sR _ => if sL.isEmpty && sR.isEmpty then 0 else 1 + sL.length + sR.length
-  | .appJoin sL sR fJ aJ => 1 + sL.length + sR.length + fJ.cost + aJ.cost
-  | .sortJoin sL sR | .constLevelsJoin sL sR => 1 + sL.length + sR.length
-  | .kernelConv c => convCertCost c
-
-/-- Verify a `GuidedJoinCert` deriving `DefEq env Γ t₁ t₂` without search. -/
-def checkGuidedJoin (env : TCtx) (Γ : LCtx) : GuidedJoinCert → Expr → Expr → Bool
-  | .join stepsL stepsR commonNF, t₁, t₂ =>
-    match applyRedSteps env Γ stepsL t₁, applyRedSteps env Γ stepsR t₂ with
-    | some nf₁, some nf₂ => decide (nf₁ = commonNF ∧ nf₂ = commonNF)
-    | _, _ => false
-  | .appJoin stepsL stepsR fnJoin argJoin, t₁, t₂ =>
-    match applyRedSteps env Γ stepsL t₁, applyRedSteps env Γ stepsR t₂ with
-    | some (.app f₁ a₁), some (.app f₂ a₂) =>
-      checkGuidedJoin env Γ fnJoin f₁ f₂ && checkGuidedJoin env Γ argJoin a₁ a₂
-    | _, _ => false
-  | .sortJoin stepsL stepsR, t₁, t₂ =>
-    match applyRedSteps env Γ stepsL t₁, applyRedSteps env Γ stepsR t₂ with
-    | some (.sort u₁), some (.sort u₂) => Level.equiv u₁ u₂
-    | _, _ => false
-  | .constLevelsJoin stepsL stepsR, t₁, t₂ =>
-    match applyRedSteps env Γ stepsL t₁, applyRedSteps env Γ stepsR t₂ with
-    | some (.const c₁ us₁), some (.const c₂ us₂) => decide (c₁ = c₂) && Level.equivList us₁ us₂
-    | _, _ => false
-  | .kernelConv c, t₁, t₂ =>
-    match checkConv env Γ c with
-    | some (a, b) => decide (a = t₁ ∧ b = t₂)
-    | none => false
-
-theorem checkGuidedJoin_sound (env : TCtx) (Γ : LCtx) :
-    ∀ (gj : GuidedJoinCert) (t₁ t₂ : Expr),
-      checkGuidedJoin env Γ gj t₁ t₂ = true → DefEq env Γ t₁ t₂
-  | .join sL sR nf, t₁, t₂, h => by
-    dsimp only [checkGuidedJoin] at h
-    cases hL : applyRedSteps env Γ sL t₁ with
-    | none => rw [hL] at h; contradiction
-    | some nf₁ =>
-      rw [hL] at h
-      cases hR : applyRedSteps env Γ sR t₂ with
-      | none => rw [hR] at h; contradiction
-      | some nf₂ =>
-        rw [hR] at h; dsimp only at h
-        obtain ⟨h1, h2⟩ := of_decide_eq_true h
-        rw [h1] at hL; rw [h2] at hR
-        exact .trans (applyRedSteps_sound env Γ sL t₁ nf hL)
-          (.symm (applyRedSteps_sound env Γ sR t₂ nf hR))
-  | .appJoin sL sR fJ aJ, t₁, t₂, h => by
-    dsimp only [checkGuidedJoin] at h
-    cases hL : applyRedSteps env Γ sL t₁ with
-    | none => rw [hL] at h; contradiction
-    | some e₁ =>
-      rw [hL] at h
-      cases e₁ with
-      | app f₁ a₁ =>
-        cases hR : applyRedSteps env Γ sR t₂ with
-        | none => rw [hR] at h; contradiction
-        | some e₂ =>
-          rw [hR] at h
-          cases e₂ with
-          | app f₂ a₂ =>
-            dsimp only at h
-            simp only [Bool.and_eq_true] at h
-            have hMid : DefEq env Γ (.app f₁ a₁) (.app f₂ a₂) :=
-              .congApp (checkGuidedJoin_sound env Γ fJ f₁ f₂ h.1)
-                (checkGuidedJoin_sound env Γ aJ a₁ a₂ h.2)
-            exact .trans (applyRedSteps_sound env Γ sL t₁ _ hL)
-              (.trans hMid (.symm (applyRedSteps_sound env Γ sR t₂ _ hR)))
-          | _ => contradiction
-      | _ => contradiction
-  | .sortJoin sL sR, t₁, t₂, h => by
-    dsimp only [checkGuidedJoin] at h
-    cases hL : applyRedSteps env Γ sL t₁ with
-    | none => rw [hL] at h; contradiction
-    | some e₁ =>
-      rw [hL] at h
-      cases e₁ with
-      | sort u₁ =>
-        cases hR : applyRedSteps env Γ sR t₂ with
-        | none => rw [hR] at h; contradiction
-        | some e₂ =>
-          rw [hR] at h
-          cases e₂ with
-          | sort u₂ =>
-            dsimp only at h
-            exact .trans (applyRedSteps_sound env Γ sL t₁ _ hL)
-              (.trans (.sortEq h) (.symm (applyRedSteps_sound env Γ sR t₂ _ hR)))
-          | _ => contradiction
-      | _ => contradiction
-  | .constLevelsJoin sL sR, t₁, t₂, h => by
-    dsimp only [checkGuidedJoin] at h
-    cases hL : applyRedSteps env Γ sL t₁ with
-    | none => rw [hL] at h; contradiction
-    | some e₁ =>
-      rw [hL] at h
-      cases e₁ with
-      | const c₁ us₁ =>
-        cases hR : applyRedSteps env Γ sR t₂ with
-        | none => rw [hR] at h; contradiction
-        | some e₂ =>
-          rw [hR] at h
-          cases e₂ with
-          | const c₂ us₂ =>
-            dsimp only at h
-            simp only [Bool.and_eq_true, decide_eq_true_eq] at h
-            obtain ⟨rfl, hlv⟩ := h
-            exact .trans (applyRedSteps_sound env Γ sL t₁ _ hL)
-              (.trans (.constLevels hlv) (.symm (applyRedSteps_sound env Γ sR t₂ _ hR)))
-          | _ => contradiction
-      | _ => contradiction
-  | .kernelConv c, t₁, t₂, h => by
-    dsimp only [checkGuidedJoin] at h
-    cases hc : checkConv env Γ c with
-    | none => rw [hc] at h; contradiction
-    | some p =>
-      rw [hc] at h; dsimp only at h
-      obtain ⟨rfl, rfl⟩ := of_decide_eq_true h
-      exact checkConv_sound env Γ c p.1 p.2 hc
-
-/-- **Negative Soundness Tooth (`tooth_nonjoining_defeq_oracle_rejected`):**
-Any `GuidedJoinCert.join stepsL stepsR claimedNF` whose left and right reduction scripts fail to
-join at `claimedNF` (including whenever `applyRedSteps env Γ stepsL t₁ ≠ applyRedSteps env Γ stepsR t₂`)
-is unconditionally rejected! -/
-theorem tooth_nonjoining_defeq_oracle_rejected (env : TCtx) (Γ : LCtx)
-    (stepsL stepsR : List RedStep) (claimedNF t₁ t₂ : Expr)
-    (hNonJoin : applyRedSteps env Γ stepsL t₁ ≠ some claimedNF ∨
-                applyRedSteps env Γ stepsR t₂ ≠ some claimedNF) :
-    checkGuidedJoin env Γ (.join stepsL stepsR claimedNF) t₁ t₂ = false := by
-  unfold checkGuidedJoin
-  cases hL : applyRedSteps env Γ stepsL t₁ with
-  | none => rfl
-  | some nf₁ =>
-    cases hR : applyRedSteps env Γ stepsR t₂ with
-    | none => rfl
-    | some nf₂ =>
-      dsimp only
-      rw [decide_eq_false_iff_not]
-      rintro ⟨rfl, rfl⟩
-      rcases hNonJoin with h1 | h2
-      · exact h1 hL
-      · exact h2 hR
-
-theorem tooth_disjoint_reductions_rejected (env : TCtx) (Γ : LCtx)
-    (stepsL stepsR : List RedStep) (claimedNF t₁ t₂ : Expr)
-    (hDisjoint : applyRedSteps env Γ stepsL t₁ ≠ applyRedSteps env Γ stepsR t₂) :
-    checkGuidedJoin env Γ (.join stepsL stepsR claimedNF) t₁ t₂ = false := by
-  apply tooth_nonjoining_defeq_oracle_rejected
-  by_cases hL : applyRedSteps env Γ stepsL t₁ = some claimedNF
-  · right; intro hR; exact hDisjoint (hL.trans hR.symm)
-  · left; exact hL
-
-/-- Sort-reduction oracle (`ty ↝* .sort u`) used for binder domain checks. -/
-inductive SortJoinCert where
-  | steps (red : List RedStep)
-  | kernelConv (c : ConvCert)
-  deriving Repr, Inhabited
-
-def SortJoinCert.cost : SortJoinCert → Nat
-  | .steps red => red.length
-  | .kernelConv c => convCertCost c
-
-def checkReducesToSort (env : TCtx) (Γ : LCtx) : SortJoinCert → Expr → Option Level
-  | .steps red, ty =>
-    match applyRedSteps env Γ red ty with
-    | some (.sort u) => some u
-    | _ => none
-  | .kernelConv c, ty =>
-    match checkConv env Γ c with
-    | some (lhs, .sort u) => if lhs = ty then some u else none
-    | _ => none
-
-theorem checkReducesToSort_sound (env : TCtx) (Γ : LCtx) (sc : SortJoinCert) (ty : Expr) (u : Level)
-    (h : checkReducesToSort env Γ sc ty = some u) : DefEq env Γ ty (.sort u) := by
-  cases sc with
-  | steps red =>
-    dsimp only [checkReducesToSort] at h
-    cases hred : applyRedSteps env Γ red ty with
-    | none => rw [hred] at h; contradiction
-    | some e =>
-      rw [hred] at h
-      cases e with
-      | sort u' =>
-        simp only [Option.some.injEq] at h; subst h
-        exact applyRedSteps_sound env Γ red ty (.sort u') hred
-      | _ => contradiction
-  | kernelConv c =>
-    dsimp only [checkReducesToSort] at h
-    cases hc : checkConv env Γ c with
-    | none => rw [hc] at h; contradiction
-    | some p =>
-      rw [hc] at h; rcases p with ⟨lhs, rhs⟩
-      cases rhs with
-      | sort u' =>
-        dsimp only at h
-        split at h
-        · rename_i heq; subst heq; simp only [Option.some.injEq] at h; subst h
-          exact checkConv_sound env Γ c lhs (.sort u') hc
-        · contradiction
-      | _ => contradiction
-
-/-- Untrusted off-circuit one-step head reduction finder producing a `RedStep`. -/
-def nextHeadRedStep (env : TCtx) (Γ : LCtx) : Expr → Option (RedStep × Expr)
-  | e@(.app (.lam _ _) _) => (applyRedStep env Γ .headBeta e).map (fun e' => (.headBeta, e'))
-  | e@(.letE _ _ _) => (applyRedStep env Γ .headZetaLet e).map (fun e' => (.headZetaLet, e'))
-  | e@(.proj _ _ sub) =>
-    match applyRedStep env Γ .headProj e with
-    | some e' => some (.headProj, e')
-    | none =>
-      (nextHeadRedStep env Γ sub).bind fun (s, _) =>
-        (applyRedStep env Γ (.projArg s) e).map (fun e' => (.projArg s, e'))
-  | e@(.app f _) =>
-    match applyRedStep env Γ .headIota e with
-    | some e' => some (.headIota, e')
-    | none =>
-      match nextHeadRedStep env Γ f with
-      | some (s, _) => (applyRedStep env Γ (.appL s) e).map (fun e' => (.appL s, e'))
-      | none => none
-  | e@(.const _ _) => (applyRedStep env Γ .headDelta e).map (fun e' => (.headDelta, e'))
-  | e@(.fvar _) => (applyRedStep env Γ .headZetaFVar e).map (fun e' => (.headZetaFVar, e'))
-  | _ => none
-
-/-- Build the shortest head-reduction trace from `e` (up to `fuel` steps). -/
-def headRedTrace (env : TCtx) (Γ : LCtx) : Nat → Expr → List (List RedStep × Expr)
-  | 0, e => [([], e)]
-  | fuel + 1, e =>
-    ([], e) ::
-      match nextHeadRedStep env Γ e with
-      | some (s, e') => (headRedTrace env Γ fuel e').map (fun p => (s :: p.1, p.2))
-      | none => []
-
-/-- Off-circuit shortest-join oracle synthesizer:
-1. Stops in `0` steps (`cost = 0`) on identical / hash-consed shared subterms `t₁ = t₂`.
-2. Searches head reduction traces of `t₁` and `t₂` for the earliest common reduct `commonNF`
-   (without unfolding interior subterms once the two traces meet!).
-3. Decomposes matching `.app` heads via `.appJoin` so shared function heads or shared arguments
-   stop immediately in `0` steps.
-4. Falls back to `.kernelConv (elimConvScaffolding c)` for `etaLam`, `proofIrrel`, or binder rules,
-   guaranteeing 100% completeness over `DefEq`. -/
-def synthesizeGuidedJoinAux (env : TCtx) (Γ : LCtx) : Nat → Expr → Expr → Option GuidedJoinCert
-  | 0, t₁, t₂ => if t₁ = t₂ then some (.join [] [] t₁) else none
-  | fuel + 1, t₁, t₂ =>
-    if t₁ = t₂ then some (.join [] [] t₁)
-    else
-      let trL := headRedTrace env Γ (fuel + 4) t₁
-      let trR := headRedTrace env Γ (fuel + 4) t₂
-      let directHit := trL.findSome? fun (sL, eL) =>
-        (trR.find? fun (_, eR) => eL == eR).map fun (sR, _) => GuidedJoinCert.join sL sR eL
-      match directHit with
-      | some gj => some gj
-      | none =>
-        let (sL, lastL) := trL.getLastD ([], t₁)
-        let (sR, lastR) := trR.getLastD ([], t₂)
-        match lastL, lastR with
-        | .app f₁ a₁, .app f₂ a₂ => do
-          let fJ ← synthesizeGuidedJoinAux env Γ fuel f₁ f₂
-          let aJ ← synthesizeGuidedJoinAux env Γ fuel a₁ a₂
-          pure (.appJoin sL sR fJ aJ)
-        | .sort u₁, .sort u₂ =>
-          if Level.equiv u₁ u₂ then some (.sortJoin sL sR) else none
-        | .const c₁ us₁, .const c₂ us₂ =>
-          if c₁ = c₂ ∧ Level.equivList us₁ us₂ then some (.constLevelsJoin sL sR) else none
-        | _, _ => none
-
-/-- Recover a pair of directed scripts from an existing conversion tree.
-At a transitivity node a reduction can continue on the other branch only
-when the two inner paths do not diverge. Applications and projections lift
-both paths independently. Unsupported conversions keep their old checker. -/
-def conversionScripts? : ConvCert → Option (List RedStep × List RedStep)
-  | .refl _ => some ([], [])
-  | .beta .. => some ([.headBeta], [])
-  | .delta .. => some ([.headDelta], [])
-  | .zetaLet .. => some ([.headZetaLet], [])
-  | .zetaFVar .. => some ([.headZetaFVar], [])
-  | .iota .. => some ([.headIota], [])
-  | .projStruct .. => some ([.headProj], [])
-  | .natLitZero => some ([.headNatLitZero], [])
-  | .natLitSucc .. => some ([.headNatLitSucc], [])
-  | .symm c => (conversionScripts? c).map Prod.swap
-  | .trans a b => do
-    let (l₁, r₁) ← conversionScripts? a
-    let (l₂, r₂) ← conversionScripts? b
-    guard (r₁.isEmpty || l₂.isEmpty)
-    return (l₁ ++ l₂, r₂ ++ r₁)
-  | .congApp f a => do
-    let (l₁, r₁) ← conversionScripts? f
-    let (l₂, r₂) ← conversionScripts? a
-    return (l₁.map .appL ++ l₂.map .appR, r₁.map .appL ++ r₂.map .appR)
-  | .congProj _ _ c => do
-    let (l, r) ← conversionScripts? c
-    return (l.map .projArg, r.map .projArg)
-  | _ => none
-
-def scriptJoin? (env : TCtx) (Γ : LCtx) (c : ConvCert) (lhs : Expr) : Option GuidedJoinCert := do
-  let (l, r) ← conversionScripts? c
-  return .join l r (← applyRedSteps env Γ l lhs)
-
-/-- Head search is bounded. A long conversion may still supply its own
-script. Replay the proposed join at *both* requested endpoints before use. -/
-def guidedFallback (env : TCtx) (Γ : LCtx) (c : ConvCert) (lhs rhs : Expr) : GuidedJoinCert :=
-  let fallback := GuidedJoinCert.kernelConv (elimConvScaffolding c)
-  match scriptJoin? env Γ c lhs with
-  | some j => if j.cost < fallback.cost ∧ checkGuidedJoin env Γ j lhs rhs = true then j else fallback
-  | none => fallback
-
-theorem guidedFallback_complete (env : TCtx) (Γ : LCtx) (c : ConvCert) (lhs rhs : Expr)
-    (hc : checkConv env Γ c = some (lhs, rhs)) :
-    checkGuidedJoin env Γ (guidedFallback env Γ c lhs rhs) lhs rhs = true := by
-  have hfb : checkGuidedJoin env Γ (.kernelConv (elimConvScaffolding c)) lhs rhs = true := by
-    simp [checkGuidedJoin, elimConvScaffolding_sound env Γ c lhs rhs hc]
-  unfold guidedFallback
-  dsimp only
-  split
-  · split
-    · rename_i h; exact h.2
-    · exact hfb
-  · exact hfb
-
-#assert_std_axioms guidedFallback_complete
-
-def synthesizeGuidedJoin (env : TCtx) (Γ : LCtx) (c : ConvCert) (t₁ t₂ : Expr) : GuidedJoinCert :=
-  match synthesizeGuidedJoinAux env Γ 16 t₁ t₂ with
-  | some gj =>
-    if checkGuidedJoin env Γ gj t₁ t₂ then gj else guidedFallback env Γ c t₁ t₂
-  | none => guidedFallback env Γ c t₁ t₂
-
-theorem synthesizeGuidedJoin_complete (env : TCtx) (Γ : LCtx) (c : ConvCert) (t₁ t₂ : Expr)
-    (hc : checkConv env Γ c = some (t₁, t₂)) :
-    checkGuidedJoin env Γ (synthesizeGuidedJoin env Γ c t₁ t₂) t₁ t₂ = true := by
-  unfold synthesizeGuidedJoin
-  have hfb := guidedFallback_complete env Γ c t₁ t₂ hc
-  split
-  · rename_i gj _
-    split
-    · assumption
-    · exact hfb
-  · exact hfb
-
-def synthesizeSortJoin (env : TCtx) (Γ : LCtx) (c : ConvCert) (ty : Expr) : SortJoinCert :=
-  let tr := headRedTrace env Γ 16 ty
-  match tr.findSome? (fun (steps, e) => match e with | .sort _ => some steps | _ => none) with
-  | some steps =>
-    if (checkReducesToSort env Γ (.steps steps) ty).isSome then .steps steps
-    else .kernelConv (elimConvScaffolding c)
-  | none => .kernelConv (elimConvScaffolding c)
-
-theorem synthesizeSortJoin_complete (env : TCtx) (Γ : LCtx) (c : ConvCert) (ty : Expr) (u : Level)
-    (hc : checkConv env Γ c = some (ty, .sort u)) :
-    ∃ u', checkReducesToSort env Γ (synthesizeSortJoin env Γ c ty) ty = some u' ∧
-      (c = .refl (.sort u) → u' = u) := by
-  by_cases hrefl : c = .refl (.sort u)
-  · subst hrefl
-    simp only [checkConv, Option.some.injEq, Prod.mk.injEq] at hc
-    obtain ⟨rfl, _⟩ := hc
-    exact ⟨u, rfl, fun _ => rfl⟩
-  · unfold synthesizeSortJoin
-    dsimp only
-    have hfb : checkReducesToSort env Γ (.kernelConv (elimConvScaffolding c)) ty = some u := by
-      simp [checkReducesToSort, elimConvScaffolding_sound env Γ c ty (.sort u) hc]
-    split
-    · rename_i steps _
-      split
-      · rename_i his
-        obtain ⟨u', hu'⟩ := Option.isSome_iff_exists.mp his
-        exact ⟨u', hu', fun h => absurd h hrefl⟩
-      · exact ⟨u, hfb, fun h => absurd h hrefl⟩
-    · exact ⟨u, hfb, fun h => absurd h hrefl⟩
-
-/-! ## 4. Pass 3A & Pass 4 — Necula `LF_i` Implicit-Spine Erasure (`SpineCert`),
-Computational Reflection Cut (`ReflectionCutTable`), and Compiled Proof DAG (`CompiledCert`) -/
-
-/-- Extract the codomain body after `k` leading `∀` binders. -/
-def peekPiBody : Nat → Expr → Option Expr
-  | 0, b => some b
-  | k + 1, .forallE _ b => peekPiBody k b
-  | _ + 1, _ => none
-
-def lookupBinding {α : Type} (bindings : List (Nat × α)) (idx : Nat) : Option α :=
-  (bindings.find? (fun p => p.1 == idx)).map Prod.snd
-
-def insertBinding (bindings : List (Nat × Expr)) (idx : Nat) (val : Expr) :
-    Option (List (Nat × Expr)) :=
-  match lookupBinding bindings idx with
-  | some prev => if prev == val then some bindings else none
-  | none => some ((idx, val) :: bindings)
-
-/-- First-order de Bruijn pattern matcher matching a `k`-parameter Pi codomain `pat` (at inner
-binder depth `depth`) against `target` to reconstruct implicit prefix arguments `0 .. k - 1`. -/
-def matchCodomain (k : Nat) (depth : Nat) (pat target : Expr) (acc : List (Nat × Expr)) :
-    Option (List (Nat × Expr)) :=
-  match pat, target, acc with
-  | .bvar i, target, acc =>
-    if i < depth then
-      match target with
-      | .bvar j => if i == j then some acc else none
-      | _ => none
-    else if i - depth < k then
-      if target.bvarRange == 0 then
-        insertBinding acc (k - 1 - (i - depth)) target
-      else none
-    else none
-  | .fvar x, .fvar y, acc => if x == y then some acc else none
-  | .sort u, .sort v, acc => if Level.equiv u v then some acc else none
-  | .const c₁ us₁, .const c₂ us₂, acc =>
-    if c₁ == c₂ && Level.equivList us₁ us₂ then some acc else none
-  | .lit l₁, .lit l₂, acc => if l₁ == l₂ then some acc else none
-  | .app pf pa, .app tf ta, acc => do
-    let acc₁ ← matchCodomain k depth pf tf acc
-    matchCodomain k depth pa ta acc₁
-  | .lam pA pb, .lam tA tb, acc => do
-    let acc₁ ← matchCodomain k depth pA tA acc
-    matchCodomain k (depth + 1) pb tb acc₁
-  | .forallE pA pb, .forallE tA tb, acc => do
-    let acc₁ ← matchCodomain k depth pA tA acc
-    matchCodomain k (depth + 1) pb tb acc₁
-  | .proj s₁ i₁ pe, .proj s₂ i₂ te, acc =>
-    if s₁ == s₂ && i₁ == i₂ then matchCodomain k depth pe te acc else none
-  | _, _, _ => none
-termination_by structural pat
-
-/-- Whether spine parameter `argPos < k` syntactically occurs in `pat` at binder depth `depth`. -/
-def occursParam (k argPos : Nat) (depth : Nat) (pat : Expr) : Bool :=
-  match pat with
-  | .bvar i => decide (depth ≤ i ∧ i - depth < k ∧ k - 1 - (i - depth) = argPos)
-  | .fvar _ | .sort _ | .const _ _ | .lit _ => false
-  | .app f a => occursParam k argPos depth f || occursParam k argPos depth a
-  | .lam A b | .forallE A b => occursParam k argPos depth A || occursParam k argPos (depth + 1) b
-  | .letE A v b =>
-    occursParam k argPos depth A || occursParam k argPos depth v ||
-      occursParam k argPos (depth + 1) b
-  | .proj _ _ e => occursParam k argPos depth e
-termination_by structural pat
-
-private theorem lookupBinding_insert_other {acc acc' : List (Nat × Expr)} {idx q : Nat} {val : Expr}
-    (hne : idx ≠ q) (hins : insertBinding acc idx val = some acc') :
-    lookupBinding acc' q = lookupBinding acc q := by
-  unfold insertBinding at hins
-  split at hins
-  · split at hins
-    · cases hins; rfl
-    · contradiction
-  · cases hins
-    have hbeq : (idx == q) = false := beq_eq_false_iff_ne.mpr hne
-    simp [lookupBinding, List.find?, hbeq]
-
-/-- Any parameter `argPos < k` that does NOT occur in `pat` leaves `lookupBinding · argPos`
-unchanged across `matchCodomain` — so starting from `[]`, it can NEVER be reconstructed! -/
-theorem matchCodomain_unconstrained_none (k argPos : Nat) :
-    ∀ (pat target : Expr) (depth : Nat) (acc out : List (Nat × Expr)),
-      occursParam k argPos depth pat = false →
-      matchCodomain k depth pat target acc = some out →
-      lookupBinding out argPos = lookupBinding acc argPos
-  | .bvar i, target, depth, acc, out, hocc, hm => by
-    unfold matchCodomain at hm
-    split at hm
-    · split at hm
-      · split at hm
-        · cases hm; rfl
-        · contradiction
-      · contradiction
-    · rename_i hge
-      have hge' : depth ≤ i := Nat.le_of_not_lt hge
-      split at hm
-      · rename_i hlt
-        split at hm
-        · have hne : k - 1 - (i - depth) ≠ argPos := by
-            simp [occursParam, hge', hlt] at hocc
-            exact hocc
-          exact lookupBinding_insert_other hne hm
-        · contradiction
-      · contradiction
-  | .fvar _, target, _, acc, out, _, hm => by
-    cases target <;> simp [matchCodomain] at hm; obtain ⟨_, rfl⟩ := hm; rfl
-  | .sort _, target, _, acc, out, _, hm => by
-    cases target <;> simp [matchCodomain] at hm; obtain ⟨_, rfl⟩ := hm; rfl
-  | .const _ _, target, _, acc, out, _, hm => by
-    cases target <;> simp [matchCodomain] at hm; obtain ⟨_, rfl⟩ := hm; rfl
-  | .lit _, target, _, acc, out, _, hm => by
-    cases target <;> simp [matchCodomain] at hm; obtain ⟨_, rfl⟩ := hm; rfl
-  | .app pf pa, target, depth, acc, out, hocc, hm => by
-    cases target with
-    | app tf ta =>
-      simp only [occursParam, Bool.or_eq_false_iff] at hocc
-      simp only [matchCodomain, Option.bind_eq_bind, Option.bind_eq_some_iff] at hm
-      obtain ⟨acc₁, hm1, hm2⟩ := hm
-      rw [matchCodomain_unconstrained_none k argPos pa ta depth acc₁ out hocc.2 hm2,
-          matchCodomain_unconstrained_none k argPos pf tf depth acc acc₁ hocc.1 hm1]
-    | _ => simp [matchCodomain] at hm
-  | .lam pA pb, target, depth, acc, out, hocc, hm => by
-    cases target with
-    | lam tA tb =>
-      simp only [occursParam, Bool.or_eq_false_iff] at hocc
-      simp only [matchCodomain, Option.bind_eq_bind, Option.bind_eq_some_iff] at hm
-      obtain ⟨acc₁, hm1, hm2⟩ := hm
-      rw [matchCodomain_unconstrained_none k argPos pb tb (depth + 1) acc₁ out hocc.2 hm2,
-          matchCodomain_unconstrained_none k argPos pA tA depth acc acc₁ hocc.1 hm1]
-    | _ => simp [matchCodomain] at hm
-  | .forallE pA pb, target, depth, acc, out, hocc, hm => by
-    cases target with
-    | forallE tA tb =>
-      simp only [occursParam, Bool.or_eq_false_iff] at hocc
-      simp only [matchCodomain, Option.bind_eq_bind, Option.bind_eq_some_iff] at hm
-      obtain ⟨acc₁, hm1, hm2⟩ := hm
-      rw [matchCodomain_unconstrained_none k argPos pb tb (depth + 1) acc₁ out hocc.2 hm2,
-          matchCodomain_unconstrained_none k argPos pA tA depth acc acc₁ hocc.1 hm1]
-    | _ => simp [matchCodomain] at hm
-  | .letE _ _ _, target, _, _, _, _, hm => by
-    cases target <;> simp [matchCodomain] at hm
-  | .proj s₁ i₁ pe, target, depth, acc, out, hocc, hm => by
-    cases target with
-    | proj s₂ i₂ te =>
-      simp only [occursParam] at hocc
-      unfold matchCodomain at hm
-      split at hm
-      · exact matchCodomain_unconstrained_none k argPos pe te depth acc out hocc hm
-      · contradiction
-    | _ => simp [matchCodomain] at hm
-
-/-- Zero-search deterministic structural type synthesizer for reconstructed `LF_i` implicit
-arguments (sorts, constants, literals, local variables, applications, and `∀` types). -/
-def synthInferredArg (env : TCtx) : Nat → LCtx → Expr → Option Expr
-  | 0, _, _ => none
-  | _ + 1, Γ, .fvar x =>
-    match Γ.find? x with
-    | some d => if d.id = x then some d.ty else none
-    | none => none
-  | _ + 1, _, .sort u =>
-    if u.paramsIn env.lps then some (.sort (.succ u)) else none
-  | _ + 1, _, .const c us =>
-    match env.env.find? c with
-    | some ci =>
-      if us.length = ci.lparams.length ∧ us.all (Level.paramsIn env.lps) = true then
-        some (ci.type.instLevels ci.lparams us)
-      else none
-    | none => none
-  | _ + 1, _, .lit (.natVal _) =>
-    match env.env.natIds with
-    | some (nat, _, _) => some (.const nat [])
-    | none => none
-  | fuel + 1, Γ, .app f a => do
-    let fTy ← synthInferredArg env fuel Γ f
-    match fTy with
-    | .forallE dom body =>
-      let aTy ← synthInferredArg env fuel Γ a
-      if aTy = dom then some (Expr.inst1 body a) else none
-    | _ => none
-  | fuel + 1, Γ, .forallE A B => do
-    let sA ← synthInferredArg env fuel Γ A
-    match sA with
-    | .sort u =>
-      let x := Prover.freshId Γ
-      if Γ.fresh x = true ∧ B.hasFVarId x = false then
-        let sB ← synthInferredArg env fuel (.cdecl x A :: Γ) (Expr.inst1 B (.fvar x))
-        match sB with
-        | .sort v =>
-          if Expr.abstractAt x 0 (Expr.inst1 B (.fvar x)) = B then
-            some (.sort (.imax u v))
-          else none
-        | _ => none
-      else none
-    | _ => none
-  | _ + 1, _, _ => none
-
-theorem synthInferredArg_sound (env : TCtx) :
-    ∀ (fuel : Nat) (Γ : LCtx) (e A : Expr),
-      synthInferredArg env fuel Γ e = some A → HasType env Γ e A
-  | 0, _, _, _, h => by simp [synthInferredArg] at h
-  | _ + 1, Γ, .fvar x, A, h => by
-    unfold synthInferredArg at h
-    split at h
-    · rename_i d hd
-      split at h
-      · simp only [Option.some.injEq] at h; subst h; exact .fvar hd
-      · contradiction
-    · contradiction
-  | _ + 1, Γ, .sort u, A, h => by
-    unfold synthInferredArg at h
-    split at h
-    · rename_i hu; simp only [Option.some.injEq] at h; subst h; exact .sort hu
-    · contradiction
-  | _ + 1, Γ, .const c us, A, h => by
-    unfold synthInferredArg at h
-    split at h
-    · rename_i ci hci
-      split at h
-      · rename_i hc; simp only [Option.some.injEq] at h; subst h
-        exact .const hci hc.1 hc.2
-      · contradiction
-    · contradiction
-  | _ + 1, Γ, .lit (.natVal n), A, h => by
-    unfold synthInferredArg at h
-    split at h
-    · rename_i nat z sc hn; simp only [Option.some.injEq] at h; subst h; exact .lit hn
-    · contradiction
-  | fuel + 1, Γ, .app f a, A, h => by
-    unfold synthInferredArg at h
-    simp only [Option.bind_eq_bind, Option.bind_eq_some_iff] at h
-    obtain ⟨fTy, hf, hrest⟩ := h
-    split at hrest
-    · rename_i dom body
-      simp only [Option.bind_eq_some_iff] at hrest
-      obtain ⟨aTy, ha, heq⟩ := hrest
-      split at heq
-      · rename_i hdom; subst hdom
-        simp only [Option.some.injEq] at heq; subst heq
-        exact .app (synthInferredArg_sound env fuel Γ f _ hf)
-          (synthInferredArg_sound env fuel Γ a _ ha)
-      · contradiction
-    · contradiction
-  | fuel + 1, Γ, .forallE A₀ B₀, A, h => by
-    unfold synthInferredArg at h
-    simp only [Option.bind_eq_bind, Option.bind_eq_some_iff] at h
-    obtain ⟨sA, hsA, hrest⟩ := h
-    split at hrest
-    · rename_i u
-      split at hrest
-      · rename_i hfr
-        simp only [Option.bind_eq_some_iff] at hrest
-        obtain ⟨sB, hsB, hrest₂⟩ := hrest
-        split at hrest₂
-        · rename_i v
-          split at hrest₂
-          · rename_i habs
-            simp only [Option.some.injEq] at hrest₂; subst hrest₂
-            rw [← habs]
-            exact .forallE hfr.1 (synthInferredArg_sound env fuel Γ A₀ _ hsA)
-              (synthInferredArg_sound env fuel _ _ _ hsB)
-          · contradiction
-        · contradiction
-      · contradiction
-    · contradiction
-  | _ + 1, _, .bvar _, _, h | _ + 1, _, .lam _ _, _, h
-  | _ + 1, _, .letE _ _ _, _, h | _ + 1, _, .proj _ _ _, _, h => by
-    simp [synthInferredArg] at h
-
-/-- Verify that a reconstructed implicit argument `e` has type `expectedDom` (allowing universe
-equivalence on `.sort`). -/
-def checkInferredArgType (env : TCtx) (Γ : LCtx) (e expectedDom : Expr) : Bool :=
-  match synthInferredArg env 16 Γ e with
-  | some ty =>
-    if ty = expectedDom then true
-    else
-      match ty, expectedDom with
-      | .sort u, .sort v => Level.equiv u v
-      | _, _ => false
-  | none => false
-
-theorem checkInferredArgType_sound (env : TCtx) (Γ : LCtx) (e expectedDom : Expr)
-    (h : checkInferredArgType env Γ e expectedDom = true) :
-    HasType env Γ e expectedDom := by
-  unfold checkInferredArgType at h
-  split at h
-  · rename_i ty hsyn
-    have hTy := synthInferredArg_sound env 16 Γ e ty hsyn
-    split at h
-    · rename_i heq; subst heq; exact hTy
-    · split at h
-      · exact .conv hTy (.sortEq h)
-      · contradiction
-  · contradiction
-
-/-- Certified `Prop` check (`HasType env Γ Q (.sort .zero)`) used by Pass 2 `quotientPropDag`. -/
-def isCertifiedProp (env : TCtx) (Γ : LCtx) (Q : Expr) : Bool :=
-  checkInferredArgType env Γ Q (.sort .zero)
-
-theorem isCertifiedProp_sound (env : TCtx) (Γ : LCtx) (Q : Expr)
-    (h : isCertifiedProp env Γ Q = true) : HasType env Γ Q (.sort .zero) :=
-  checkInferredArgType_sound env Γ Q (.sort .zero) h
-
-/-- **Pass 4 (`ReflectionCutTable`):**
-Verified computational reflection cut table over `env`: for any decidable proposition family
-recognized by `fastCheck : Expr → Nat → Bool`, a once-proved reflection theorem `hSound`
-licenses replacing any `O(N)` kernel derivation of `Q` with a 1-node `CertCut` certificate. -/
-structure ReflectionCutTable (env : TCtx) where
-  fastCheck : Expr → Nat → Bool
-  extractCert? : Expr → Option Nat
-  hSound : ∀ (Q : Expr) (cert : Nat), fastCheck Q cert = true → ∃ pf, HasType env [] pf Q
-
-def ReflectionCutTable.empty (env : TCtx) : ReflectionCutTable env where
-  fastCheck _ _ := false
-  extractCert? _ := none
-  hSound _ _ h := by cases h
-
-/-- General meta-level reflection cut equivalence (`MetaCertCut`): sound + complete fast checker
-is logically equivalent to `Q x` while reducing proof checking to a 1-step boolean check. -/
-theorem metaCertCut_sound_and_complete {α Cert : Type} (Q : α → Prop)
-    (fastCheck : α → Cert → Bool)
-    (hSound : ∀ x c, fastCheck x c = true → Q x)
-    (hComplete : ∀ x, Q x → ∃ c, fastCheck x c = true) (x : α) :
-    (∃ c, fastCheck x c = true) ↔ Q x :=
-  ⟨fun ⟨c, hc⟩ => hSound x c hc, hComplete x⟩
-
-/-- **Pass 3A (`SpineArg` & `SpineCert`):**
-Necula `LF_i` implicit-spine argument specification. -/
-inductive SpineArg where
-  | erased
-  | explicit (argNode : Nat) (domJoin : GuidedJoinCert)
-  deriving Repr, Inhabited
-
-def SpineArg.isErased : SpineArg → Bool
-  | .erased => true
-  | .explicit _ _ => false
-
-def SpineArg.cost : SpineArg → Nat
-  | .erased => 0
-  | .explicit _ dj => 1 + dj.cost
-
-structure SpineCert where
-  fnNode : Nat
-  piTy : Expr
-  piJoin : GuidedJoinCert
-  args : List SpineArg
-  resJoin : GuidedJoinCert
-  deriving Repr, Inhabited
-
-def SpineCert.cost (sc : SpineCert) : Nat :=
-  1 + sc.piJoin.cost + sc.resJoin.cost + (sc.args.foldl (fun acc a => acc + a.cost) 0)
-
-/-- Compiled DAG node rules unifying Passes 1–4. -/
-inductive CompiledRule where
-  | fvar (x : Nat)
-  | sort (u : Level)
-  | const (c : Nat) (us : List Level)
-  | lit (n : Nat)
-  | certCut (certWord : Nat)
-  | spine (sc : SpineCert)
-  | convJoin (srcNode : Nat) (join : GuidedJoinCert)
-  | lam (x : Nat) (domNode : Nat) (domSort : SortJoinCert) (bodyNode : Nat)
-  | forallE (x : Nat) (domNode : Nat) (domSort : SortJoinCert) (bodyNode : Nat)
-      (bodySort : SortJoinCert)
-  | letE (x : Nat) (domNode : Nat) (domSort : SortJoinCert) (valNode : Nat)
-      (valJoin : GuidedJoinCert) (bodyNode : Nat)
-  | proj (s i : Nat) (structNode : Nat) (structJoin : GuidedJoinCert) (structTy : Expr)
-  deriving Repr, Inhabited
-
-structure CompiledNode where
-  ctx : LCtx
-  expectedTy : Expr
-  rule : CompiledRule
-  deriving Repr, Inhabited
-
-structure CompiledCert where
-  steps : List CompiledNode
-  rootNode : Nat
-  deriving Repr, Inhabited
-
-def CompiledRule.cost : CompiledRule → Nat
-  | .fvar _ | .sort _ | .const _ _ | .lit _ | .certCut _ => 1
-  | .spine sc => sc.cost
-  | .convJoin _ j => 1 + j.cost
-  | .lam _ _ ds _ => 1 + ds.cost
-  | .forallE _ _ ds _ bs => 1 + ds.cost + bs.cost
-  | .letE _ _ ds _ vj _ => 1 + ds.cost + vj.cost
-  | .proj _ _ _ sj _ => 1 + sj.cost
-
-def compiledNodeCost (n : CompiledNode) : Nat := n.rule.cost
-
-theorem compiledNodeCost_pos (n : CompiledNode) : 1 ≤ compiledNodeCost n := by
-  unfold compiledNodeCost
-  cases n.rule <;> simp only [CompiledRule.cost, SpineCert.cost] <;> omega
-
-def compiledCertCost (cert : CompiledCert) : Nat :=
-  cert.steps.foldl (fun acc n => acc + compiledNodeCost n) 0
-
-/-- Verified DAG slot: `term? = some e` carries a concrete kernel expression `e : ty`;
-`term? = none` carries an existential proof inhabitant (`∃ pf, HasType env ctx pf ty`, produced by
-`O(1)` `CertCut` nodes without materializing `O(N)` proof terms!). -/
-structure DagSlot where
-  ctx : LCtx
-  term? : Option Expr
-  ty : Expr
-  deriving DecidableEq, Repr, Inhabited
-
-def DagSlot.Valid (env : TCtx) (s : DagSlot) : Prop :=
-  match s.term? with
-  | some e => HasType env s.ctx e s.ty
-  | none => ∃ pf, HasType env s.ctx pf s.ty
-
-theorem DagSlot.valid_exists {env : TCtx} {s : DagSlot} (h : s.Valid env) :
-    ∃ pf, HasType env s.ctx pf s.ty := by
-  rcases s with ⟨ctx, _ | e, ty⟩
-  · exact h
-  · exact ⟨e, h⟩
-
-theorem DagSlot.valid_conv {env : TCtx} {s : DagSlot} {ty' : Expr}
-    (hs : s.Valid env) (hc : DefEq env s.ctx s.ty ty') :
-    (DagSlot.mk s.ctx s.term? ty').Valid env := by
-  cases s with
-  | mk ctx term? ty =>
-    cases term? with
-    | some e => exact .conv hs hc
-    | none =>
-      obtain ⟨pf, hpf⟩ := hs
-      exact ⟨pf, .conv hpf hc⟩
-
-/-- Walk the `k` spine arguments against `curPi`, reconstructing `.erased` implicit arguments from
-`bindings` and verifying `.explicit` DAG premise references. -/
-def walkSpineArgs (env : TCtx) (Γ : LCtx) (done : List DagSlot) (bindings : List (Nat × Expr))
-    (idx : Nat) (args : List SpineArg) (curTerm? : Option Expr) (curPi : Expr) :
-    Option (Option Expr × Expr) :=
-  match args, curPi with
-  | [], curPi => some (curTerm?, curPi)
-  | arg :: rest, .forallE dom body =>
-    match arg with
-    | .erased =>
-      match lookupBinding bindings idx with
-      | some a =>
-        if checkInferredArgType env Γ a dom then
-          walkSpineArgs env Γ done bindings (idx + 1) rest
-            (curTerm?.map (fun f => .app f a)) (Expr.inst1 body a)
-        else none
-      | none => none
-    | .explicit argNode domJoin =>
-      match done[argNode]? with
-      | some argSlot =>
-        if argSlot.ctx = Γ ∧ checkGuidedJoin env Γ domJoin argSlot.ty dom = true then
-          match argSlot.term? with
-          | some a =>
-            walkSpineArgs env Γ done bindings (idx + 1) rest
-              (curTerm?.map (fun f => .app f a)) (Expr.inst1 body a)
-          | none =>
-            if body.bvarRange = 0 then
-              walkSpineArgs env Γ done bindings (idx + 1) rest none body
-            else none
-        else none
-      | none => none
-  | _ :: _, _ => none
-termination_by structural args
-
-/-- Read the current domain once. Keep the codomain suspended until another
-domain or the final conversion needs it. Missing terms retain the original
-closed-body check. Substitution can expose a new Π at a variable head, so
-resume the ordinary walker whenever the source telescope runs out. -/
-def walkDelayed (env : TCtx) (Γ : LCtx) (done : List DagSlot) (bindings : List (Nat × Expr))
-    (idx : Nat) (args : List SpineArg) (term : Option Expr) (P : Expr) (σ : List Expr) :
-    Option (Option Expr × Expr) :=
-  match args with
-  | [] => some (term, ClosureNbeAndPropErasure.psubst 0 σ P)
-  | arg :: rest =>
-    match P with
-    | .forallE A B =>
-      let dom := ClosureNbeAndPropErasure.psubst 0 σ A
-      let next := fun a =>
-        walkDelayed env Γ done bindings (idx + 1) rest (term.map (fun f => .app f a)) B (a :: σ)
-      match arg with
-      | .erased =>
-        match lookupBinding bindings idx with
-        | some a => if checkInferredArgType env Γ a dom then next a else none
-        | none => none
-      | .explicit i join =>
-        match done[i]? with
-        | some s =>
-          if s.ctx = Γ ∧ checkGuidedJoin env Γ join s.ty dom = true then
-            match s.term? with
-            | some a => next a
-            | none =>
-              let body := ClosureNbeAndPropErasure.psubst 1 σ B
-              if body.bvarRange = 0 then
-                walkSpineArgs env Γ done bindings (idx + 1) rest none body
-              else none
-          else none
-        | none => none
-    | _ => walkSpineArgs env Γ done bindings idx (arg :: rest) term
-        (ClosureNbeAndPropErasure.psubst 0 σ P)
-termination_by structural args
-
-open ClosureNbeAndPropErasure in
-theorem walkDelayed_eq (env : TCtx) (Γ : LCtx) (done : List DagSlot) (bindings : List (Nat × Expr))
-    (idx : Nat) (args : List SpineArg) (term : Option Expr) (P : Expr) (σ : List Expr) :
-    walkDelayed env Γ done bindings idx args term P σ =
-      walkSpineArgs env Γ done bindings idx args term (psubst 0 σ P) := by
-  induction args generalizing idx term P σ with
-  | nil => simp only [walkDelayed, walkSpineArgs]
-  | cons arg rest ih =>
-    cases P <;> try simp only [walkDelayed]
-    case forallE A B =>
-      cases arg <;> simp only [psubst, walkSpineArgs, ih,
-        Expr.inst1, instAt_psubst_succ]
-
-def walkCompiled (env : TCtx) (Γ : LCtx) (done : List DagSlot) (bindings : List (Nat × Expr))
-    (idx : Nat) (args : List SpineArg) (term : Option Expr) (P : Expr) :=
-  walkDelayed env Γ done bindings idx args term P []
-
-/-- The kernel keeps the sequential specification. Compiled callers of
-the spine checker use the extensionally equal delayed traversal. -/
-@[csimp] theorem walkSpineArgs_eq_compiled : walkSpineArgs = walkCompiled := by
-  funext env Γ done bindings idx args term P
-  simp only [walkCompiled, walkDelayed_eq, ClosureNbeAndPropErasure.psubst_nil]
-
-#assert_std_axioms walkSpineArgs_eq_compiled
-
-theorem walkSpineArgs_sound (env : TCtx) (Γ : LCtx) (done : List DagSlot)
-    (hdone : ∀ s ∈ done, s.Valid env) (bindings : List (Nat × Expr)) :
-    ∀ (idx : Nat) (args : List SpineArg) (curTerm? outTerm? : Option Expr) (curPi outPi : Expr),
-      (DagSlot.mk Γ curTerm? curPi).Valid env →
-      walkSpineArgs env Γ done bindings idx args curTerm? curPi = some (outTerm?, outPi) →
-      (DagSlot.mk Γ outTerm? outPi).Valid env
-  | _, [], curTerm?, outTerm?, curPi, outPi, hcur, hw => by
-    simp only [walkSpineArgs, Option.some.injEq, Prod.mk.injEq] at hw
-    obtain ⟨rfl, rfl⟩ := hw; exact hcur
-  | idx, arg :: rest, curTerm?, outTerm?, curPi, outPi, hcur, hw => by
-    cases curPi with
-    | forallE dom body =>
-      cases arg with
-      | erased =>
-        dsimp only [walkSpineArgs] at hw
-        cases hlook : lookupBinding bindings idx with
-        | none => rw [hlook] at hw; contradiction
-        | some a =>
-          rw [hlook] at hw; dsimp only at hw
-          split at hw
-          · rename_i hinf
-            have ha : HasType env Γ a dom := checkInferredArgType_sound env Γ a dom hinf
-            have hnext : (DagSlot.mk Γ (curTerm?.map (fun f => .app f a)) (Expr.inst1 body a)).Valid env := by
-              cases curTerm? with
-              | some f => exact .app hcur ha
-              | none =>
-                obtain ⟨f, hf⟩ := hcur
-                exact ⟨.app f a, .app hf ha⟩
-            exact walkSpineArgs_sound env Γ done hdone bindings (idx + 1) rest _ outTerm? _ outPi hnext hw
-          · contradiction
-      | explicit argNode domJoin =>
-        dsimp only [walkSpineArgs] at hw
-        cases hget : done[argNode]? with
-        | none => rw [hget] at hw; contradiction
-        | some argSlot =>
-          rw [hget] at hw; dsimp only at hw
-          split at hw
-          · rename_i hcond
-            have hArgValid0 : argSlot.Valid env := hdone argSlot (List.mem_of_getElem? hget)
-            have hJoin : DefEq env Γ argSlot.ty dom :=
-              checkGuidedJoin_sound env Γ domJoin argSlot.ty dom hcond.2
-            rcases argSlot with ⟨argCtx, argTerm?, argTy⟩
-            dsimp only at hcond hArgValid0 hJoin hw
-            rcases hcond with ⟨hctxEq, _⟩
-            subst argCtx
-            cases argTerm? with
-            | some a =>
-              dsimp only at hw
-              have ha : HasType env Γ a dom := .conv hArgValid0 hJoin
-              have hnext : (DagSlot.mk Γ (curTerm?.map (fun f => .app f a)) (Expr.inst1 body a)).Valid env := by
-                cases curTerm? with
-                | some f => exact .app hcur ha
-                | none =>
-                  obtain ⟨f, hf⟩ := hcur
-                  exact ⟨.app f a, .app hf ha⟩
-              exact walkSpineArgs_sound env Γ done hdone bindings (idx + 1) rest _ outTerm? _ outPi hnext hw
-            | none =>
-              dsimp only at hw
-              split at hw
-              · rename_i hrng
-                obtain ⟨pfArg, hpfArg0⟩ := hArgValid0
-                have ha : HasType env Γ pfArg dom := .conv hpfArg0 hJoin
-                obtain ⟨f, hf⟩ := (DagSlot.mk Γ curTerm? (.forallE dom body)).valid_exists hcur
-                have happ : HasType env Γ (.app f pfArg) body := by
-                  have h1 := HasType.app hf ha
-                  dsimp only [Expr.inst1] at h1
-                  rwa [Expr.instAt_of_range_le body 0 pfArg (by omega)] at h1
-                exact walkSpineArgs_sound env Γ done hdone bindings (idx + 1) rest none outTerm? body outPi
-                  ⟨.app f pfArg, happ⟩ hw
-              · contradiction
-          · contradiction
-    | _ => simp [walkSpineArgs] at hw
-
-/-- Verify one `SpineCert` against `done` and `expectedTy`. -/
-def checkSpine (env : TCtx) (Γ : LCtx) (done : List DagSlot) (sc : SpineCert)
-    (expectedTy : Expr) : Option DagSlot :=
-  if sc.args.isEmpty then none
-  else
-    match done[sc.fnNode]? with
-    | none => none
-    | some fnSlot =>
-      if fnSlot.ctx = Γ ∧ checkGuidedJoin env Γ sc.piJoin fnSlot.ty sc.piTy = true then
-        match peekPiBody sc.args.length sc.piTy with
-        | none => none
-        | some codomain =>
-          let bindOpt :=
-            if sc.args.any SpineArg.isErased then
-              matchCodomain sc.args.length 0 codomain expectedTy []
-            else some []
-          match bindOpt with
-          | none => none
-          | some bindings =>
-            match walkSpineArgs env Γ done bindings 0 sc.args fnSlot.term? sc.piTy with
-            | none => none
-            | some (outTerm?, outTy) =>
-              if checkGuidedJoin env Γ sc.resJoin outTy expectedTy = true then
-                some ⟨Γ, outTerm?, expectedTy⟩
-              else none
-      else none
-
-theorem checkSpine_sound (env : TCtx) (Γ : LCtx) (done : List DagSlot)
-    (hdone : ∀ s ∈ done, s.Valid env) (sc : SpineCert) (expectedTy : Expr) (out : DagSlot)
-    (h : checkSpine env Γ done sc expectedTy = some out) : out.Valid env := by
-  unfold checkSpine at h
-  split at h
-  · contradiction
-  · cases hfn : done[sc.fnNode]? with
-    | none => rw [hfn] at h; contradiction
-    | some fnSlot =>
-      rw [hfn] at h; dsimp only at h
-      split at h <;> (try contradiction)
-      rename_i hfnCond
-      cases hpeek : peekPiBody sc.args.length sc.piTy with
-      | none => rw [hpeek] at h; contradiction
-      | some codomain =>
-        rw [hpeek] at h; dsimp only at h
-        cases hbind : (if sc.args.any SpineArg.isErased = true then
-            matchCodomain sc.args.length 0 codomain expectedTy [] else some []) with
-        | none => rw [hbind] at h; contradiction
-        | some bindings =>
-          rw [hbind] at h; dsimp only at h
-          cases hwalk : walkSpineArgs env Γ done bindings 0 sc.args fnSlot.term? sc.piTy with
-          | none => rw [hwalk] at h; contradiction
-          | some pair =>
-            rw [hwalk] at h; rcases pair with ⟨outTerm?, outTy⟩; dsimp only at h
-            split at h <;> (try contradiction)
-            rename_i hresJ
-            simp only [Option.some.injEq] at h; subst out
-            have hfnV0 : fnSlot.Valid env := hdone fnSlot (List.mem_of_getElem? hfn)
-            have hfnPi : (DagSlot.mk Γ fnSlot.term? sc.piTy).Valid env := by
-              have h1 := DagSlot.valid_conv hfnV0
-                (hfnCond.1 ▸ checkGuidedJoin_sound env Γ sc.piJoin fnSlot.ty sc.piTy hfnCond.2)
-              simpa [hfnCond.1] using h1
-            have hwalkV := walkSpineArgs_sound env Γ done hdone bindings 0 sc.args fnSlot.term?
-              outTerm? sc.piTy outTy hfnPi hwalk
-            exact DagSlot.valid_conv hwalkV (checkGuidedJoin_sound env Γ sc.resJoin outTy expectedTy hresJ)
-
-private theorem walkSpineArgs_rejects_none_binding {idx_target : Nat}
-    (env : TCtx) (Γ : LCtx) (done : List DagSlot)
-    (bindings : List (Nat × Expr)) (hNone : lookupBinding bindings idx_target = none) :
-    ∀ (idx : Nat) (args : List SpineArg) (curTerm? : Option Expr) (curPi : Expr),
-      args[idx_target - idx]? = some .erased →
-      idx ≤ idx_target →
-      walkSpineArgs env Γ done bindings idx args curTerm? curPi = none
-  | _, [], _, _, hget, _ => by simp at hget
-  | idx, arg :: rest, curTerm?, curPi, hget, hle => by
-    cases curPi with
-    | forallE dom body =>
-      by_cases heq : idx_target = idx
-      · subst heq
-        simp only [Nat.sub_self, List.getElem?_cons_zero, Option.some.injEq] at hget
-        subst hget
-        simp [walkSpineArgs, hNone]
-      · have hgt : idx < idx_target := Nat.lt_of_le_of_ne hle (Ne.symm heq)
-        have hsub : idx_target - idx = (idx_target - (idx + 1)) + 1 := by omega
-        rw [hsub, List.getElem?_cons_succ] at hget
-        have ih := fun ct cp =>
-          walkSpineArgs_rejects_none_binding env Γ done bindings hNone (idx + 1) rest ct cp hget (by omega)
-        cases arg with
-        | erased =>
-          dsimp only [walkSpineArgs]
-          cases lookupBinding bindings idx with
-          | none => rfl
-          | some a =>
-            dsimp only
-            split
-            · exact ih _ _
-            · rfl
-        | explicit argNode domJoin =>
-          dsimp only [walkSpineArgs]
-          cases done[argNode]? with
-          | none => rfl
-          | some argSlot =>
-            dsimp only
-            split
-            · cases argSlot.term? with
-              | some _ => exact ih _ _
-              | none =>
-                dsimp only
-                split
-                · exact ih _ _
-                · rfl
-            · rfl
-    | _ => simp [walkSpineArgs]
-
-/-- **Negative Soundness Tooth (`tooth_erased_unconstrained_premise_rejected`):**
-In Necula `LF_i` spine checking, if premise `i < sc.args.length` does NOT occur in the Pi
-telescope codomain `B` (an unconstrained non-inferable premise, such as `h : False` in
-`False.elim : ∀ (C : Prop), False → C` or the cut term `y` in `Eq.trans`), marking `sc.args[i] = .erased`
-is **unconditionally rejected** for every goal type `T`! -/
-theorem tooth_erased_unconstrained_premise_rejected (env : TCtx) (Γ : LCtx) (done : List DagSlot)
-    (sc : SpineCert) (expectedTy codomain : Expr) (i : Nat)
-    (hpeek : peekPiBody sc.args.length sc.piTy = some codomain)
-    (hErased : sc.args[i]? = some .erased)
-    (hUnconstrained : occursParam sc.args.length i 0 codomain = false) :
-    checkSpine env Γ done sc expectedTy = none := by
-  have hany : sc.args.any SpineArg.isErased = true := by
-    rw [List.any_eq_true]
-    exact ⟨.erased, List.mem_of_getElem? hErased, rfl⟩
-  unfold checkSpine
-  split
-  · rfl
-  · cases done[sc.fnNode]? with
-    | none => rfl
-    | some fnSlot =>
-      dsimp only
-      split
-      · rw [hpeek]
-        cases hAny : sc.args.any SpineArg.isErased with
-        | false => rw [hAny] at hany; contradiction
-        | true =>
-          dsimp only
-          cases hbind : matchCodomain sc.args.length 0 codomain expectedTy [] with
-        | none => rfl
-        | some bindings =>
-          dsimp only
-          have hNone : lookupBinding bindings i = none := by
-            rw [matchCodomain_unconstrained_none sc.args.length i codomain expectedTy 0 [] bindings
-              hUnconstrained hbind]
-            rfl
-          have hRej := walkSpineArgs_rejects_none_binding (idx_target := i) env Γ done bindings hNone
-            0 sc.args fnSlot.term? sc.piTy (by simpa using hErased) (Nat.zero_le i)
-          rw [hRej]
-      · rfl
-
-/-- Verify one `CompiledNode` against previously verified DAG slots `done` (strictly `< me`). -/
-def evalCompiledNode (env : TCtx) (cuts : ReflectionCutTable env) (done : List DagSlot)
-    (n : CompiledNode) : Option DagSlot :=
-  match n.rule with
-  | .fvar x =>
-    match n.ctx.find? x with
-    | some d =>
-      if d.id = x ∧ d.ty = n.expectedTy then some ⟨n.ctx, some (.fvar x), n.expectedTy⟩ else none
-    | none => none
-  | .sort u =>
-    if u.paramsIn env.lps = true ∧ n.expectedTy = .sort (.succ u) then
-      some ⟨n.ctx, some (.sort u), n.expectedTy⟩
-    else none
-  | .const c us =>
-    match env.env.find? c with
-    | some ci =>
-      if us.length = ci.lparams.length ∧ us.all (Level.paramsIn env.lps) = true ∧
-          ci.type.instLevels ci.lparams us = n.expectedTy then
-        some ⟨n.ctx, some (.const c us), n.expectedTy⟩
-      else none
-    | none => none
-  | .lit k =>
-    match env.env.natIds with
-    | some (nat, _, _) =>
-      if n.expectedTy = .const nat [] then
-        some ⟨n.ctx, some (.lit (.natVal k)), n.expectedTy⟩
-      else none
-    | none => none
-  | .certCut certWord =>
-    if n.ctx = [] ∧ cuts.fastCheck n.expectedTy certWord = true then
-      some ⟨[], none, n.expectedTy⟩
-    else none
-  | .spine sc => checkSpine env n.ctx done sc n.expectedTy
-  | .convJoin srcNode join => do
-    let s ← done[srcNode]?
-    if s.ctx = n.ctx ∧ checkGuidedJoin env n.ctx join s.ty n.expectedTy = true then
-      some ⟨n.ctx, s.term?, n.expectedTy⟩
-    else none
-  | .lam x domNode domSort bodyNode => do
-    let dSlot ← done[domNode]?
-    let A ← dSlot.term?
-    let _ ← checkReducesToSort env n.ctx domSort dSlot.ty
-    let bSlot ← done[bodyNode]?
-    let b ← bSlot.term?
-    if dSlot.ctx = n.ctx ∧ n.ctx.fresh x = true ∧ bSlot.ctx = (.cdecl x A :: n.ctx) ∧
-        n.expectedTy = .forallE A (Expr.abstractAt x 0 bSlot.ty) then
-      some ⟨n.ctx, some (.lam A (Expr.abstractAt x 0 b)), n.expectedTy⟩
-    else none
-  | .forallE x domNode domSort bodyNode bodySort => do
-    let dSlot ← done[domNode]?
-    let A ← dSlot.term?
-    let u ← checkReducesToSort env n.ctx domSort dSlot.ty
-    let bSlot ← done[bodyNode]?
-    let B ← bSlot.term?
-    let v ← checkReducesToSort env (.cdecl x A :: n.ctx) bodySort bSlot.ty
-    if dSlot.ctx = n.ctx ∧ n.ctx.fresh x = true ∧ bSlot.ctx = (.cdecl x A :: n.ctx) ∧
-        n.expectedTy = .sort (.imax u v) then
-      some ⟨n.ctx, some (.forallE A (Expr.abstractAt x 0 B)), n.expectedTy⟩
-    else none
-  | .letE x domNode domSort valNode valJoin bodyNode => do
-    let dSlot ← done[domNode]?
-    let A ← dSlot.term?
-    let _ ← checkReducesToSort env n.ctx domSort dSlot.ty
-    let vSlot ← done[valNode]?
-    let v ← vSlot.term?
-    let bSlot ← done[bodyNode]?
-    let b ← bSlot.term?
-    if dSlot.ctx = n.ctx ∧ n.ctx.fresh x = true ∧ vSlot.ctx = n.ctx ∧
-        checkGuidedJoin env n.ctx valJoin vSlot.ty A = true ∧
-        bSlot.ctx = (.ldecl x A v :: n.ctx) ∧
-        n.expectedTy = Expr.inst1 (Expr.abstractAt x 0 bSlot.ty) v then
-      some ⟨n.ctx, some (.letE A v (Expr.abstractAt x 0 b)), n.expectedTy⟩
-    else none
-  | .proj s i structNode structJoin structTy => do
-    let eSlot ← done[structNode]?
-    let e ← eSlot.term?
-    if eSlot.ctx = n.ctx ∧ checkGuidedJoin env n.ctx structJoin eSlot.ty structTy = true then
-      match Expr.getAppFnArgs structTy with
-      | (.const s' us, params) =>
-        if s' = s then
-          match projType env.env s us params e i with
-          | some F =>
-            if F = n.expectedTy then some ⟨n.ctx, some (.proj s i e), n.expectedTy⟩ else none
-          | none => none
-        else none
-      | _ => none
-    else none
-
-def evalCompiledSteps (env : TCtx) (cuts : ReflectionCutTable env) (done : List DagSlot) :
-    List CompiledNode → Option (List DagSlot)
-  | [] => some done
-  | n :: ns => do
-    let slot ← evalCompiledNode env cuts done n
-    evalCompiledSteps env cuts (done ++ [slot]) ns
-
-/-- **Compiled Certificate Checker (`ChecksCompiledCertWith` / `ChecksCompiledCert`).** -/
-def ChecksCompiledCertWith (env : TCtx) (cuts : ReflectionCutTable env) (Γ : LCtx)
-    (cert : CompiledCert) (T : Expr) : Bool :=
-  match evalCompiledSteps env cuts [] cert.steps with
-  | some slots =>
-    match slots[cert.rootNode]? with
-    | some root => decide (root.ctx = Γ ∧ root.ty = T)
-    | none => false
-  | none => false
-
-def ChecksCompiledCert (env : TCtx) (Γ : LCtx) (cert : CompiledCert) (T : Expr) : Bool :=
-  ChecksCompiledCertWith env (ReflectionCutTable.empty env) Γ cert T
-
-/-- **Negative Soundness Tooth (`tooth_forged_certcut_rejected`):**
-A `CertCut` step whose `fastCheck` returns `false` (or whose local context is non-empty) is
-unconditionally rejected. -/
-theorem tooth_forged_certcut_rejected (env : TCtx) (cuts : ReflectionCutTable env)
-    (Γ : LCtx) (T : Expr) (cw : Nat)
-    (hBad : Γ ≠ [] ∨ cuts.fastCheck T cw = false) :
-    evalCompiledNode env cuts [] ⟨Γ, T, .certCut cw⟩ = none := by
-  unfold evalCompiledNode
-  dsimp only
-  split
-  · rename_i hc
-    rcases hBad with h1 | h2
-    · exact absurd hc.1 h1
-    · rw [hc.2] at h2; contradiction
-  · rfl
-
-theorem evalCompiledNode_sound (env : TCtx) (cuts : ReflectionCutTable env) (done : List DagSlot)
-    (hdone : ∀ s ∈ done, s.Valid env) (n : CompiledNode) (out : DagSlot)
-    (h : evalCompiledNode env cuts done n = some out) : out.Valid env := by
-  have getV : ∀ {idx : Nat} {s : DagSlot}, done[idx]? = some s → s.Valid env :=
-    fun hs => hdone _ (List.mem_of_getElem? hs)
-  unfold evalCompiledNode at h
-  cases hr : n.rule with
-  | fvar x =>
-    rw [hr] at h; dsimp only at h
-    split at h <;> (try contradiction)
-    rename_i d hd
-    split at h <;> (try contradiction)
-    rename_i hc; simp only [Option.some.injEq] at h; subst h
-    rw [← hc.2]; exact .fvar hd
-  | sort u =>
-    rw [hr] at h; dsimp only at h
-    split at h <;> (try contradiction)
-    rename_i hc; simp only [Option.some.injEq] at h; subst h
-    rw [hc.2]; exact .sort hc.1
-  | const c us =>
-    rw [hr] at h; dsimp only at h
-    split at h <;> (try contradiction)
-    rename_i ci hci
-    split at h <;> (try contradiction)
-    rename_i hc; simp only [Option.some.injEq] at h; subst h
-    rw [← hc.2.2]; exact .const hci hc.1 hc.2.1
-  | lit k =>
-    rw [hr] at h; dsimp only at h
-    split at h <;> (try contradiction)
-    rename_i nat z sc hn
-    split at h <;> (try contradiction)
-    rename_i hc; simp only [Option.some.injEq] at h; subst h
-    rw [hc]; exact .lit hn
-  | certCut cw =>
-    rw [hr] at h; dsimp only at h
-    split at h <;> (try contradiction)
-    rename_i hc; simp only [Option.some.injEq] at h; subst h
-    exact cuts.hSound n.expectedTy cw hc.2
-  | spine sc =>
-    rw [hr] at h; exact checkSpine_sound env n.ctx done hdone sc n.expectedTy out h
-  | convJoin srcNode join =>
-    rw [hr] at h
-    simp only [Option.bind_eq_bind, Option.bind_eq_some_iff] at h
-    obtain ⟨s, hs, hrest⟩ := h
-    split at hrest <;> (try contradiction)
-    rename_i hc
-    simp only [Option.some.injEq] at hrest; subst hrest
-    have hV := getV hs
-    have hJ := checkGuidedJoin_sound env n.ctx join s.ty n.expectedTy hc.2
-    have hV' := DagSlot.valid_conv hV (hc.1.symm ▸ hJ)
-    simpa [hc.1] using hV'
-  | lam x domNode domSort bodyNode =>
-    rw [hr] at h
-    simp only [Option.bind_eq_bind, Option.bind_eq_some_iff] at h
-    obtain ⟨dSlot, hd, A, hA, u, hu, bSlot, hb, b, hbT, hrest⟩ := h
-    split at hrest <;> (try contradiction)
-    rename_i hc
-    simp only [Option.some.injEq] at hrest; subst hrest
-    have hdV := getV hd; unfold DagSlot.Valid at hdV; rw [hA, hc.1] at hdV
-    have hbV := getV hb; unfold DagSlot.Valid at hbV; rw [hbT, hc.2.2.1] at hbV
-    have hA_sort : HasType env n.ctx A (.sort u) :=
-      .conv hdV (checkReducesToSort_sound env n.ctx domSort dSlot.ty u hu)
-    rw [hc.2.2.2]
-    exact .lam hc.2.1 hA_sort hbV
-  | forallE x domNode domSort bodyNode bodySort =>
-    rw [hr] at h
-    simp only [Option.bind_eq_bind, Option.bind_eq_some_iff] at h
-    obtain ⟨dSlot, hd, A, hA, u, hu, bSlot, hb, B, hB, v, hv, hrest⟩ := h
-    split at hrest <;> (try contradiction)
-    rename_i hc
-    simp only [Option.some.injEq] at hrest; subst hrest
-    have hdV := getV hd; unfold DagSlot.Valid at hdV; rw [hA, hc.1] at hdV
-    have hbV := getV hb; unfold DagSlot.Valid at hbV; rw [hB, hc.2.2.1] at hbV
-    have hA_sort : HasType env n.ctx A (.sort u) :=
-      .conv hdV (checkReducesToSort_sound env n.ctx domSort dSlot.ty u hu)
-    have hB_sort : HasType env (.cdecl x A :: n.ctx) B (.sort v) :=
-      .conv hbV (checkReducesToSort_sound env (.cdecl x A :: n.ctx) bodySort bSlot.ty v hv)
-    rw [hc.2.2.2]
-    exact .forallE hc.2.1 hA_sort hB_sort
-  | letE x domNode domSort valNode valJoin bodyNode =>
-    rw [hr] at h
-    simp only [Option.bind_eq_bind, Option.bind_eq_some_iff] at h
-    obtain ⟨dSlot, hd, A, hA, u, hu, vSlot, hvS, v, hvT, bSlot, hb, b, hbT, hrest⟩ := h
-    split at hrest <;> (try contradiction)
-    rename_i hc
-    simp only [Option.some.injEq] at hrest; subst hrest
-    have hdV := getV hd; unfold DagSlot.Valid at hdV; rw [hA, hc.1] at hdV
-    have hvV := getV hvS; unfold DagSlot.Valid at hvV; rw [hvT, hc.2.2.1] at hvV
-    have hbV := getV hb; unfold DagSlot.Valid at hbV; rw [hbT, hc.2.2.2.2.1] at hbV
-    have hA_sort : HasType env n.ctx A (.sort u) :=
-      .conv hdV (checkReducesToSort_sound env n.ctx domSort dSlot.ty u hu)
-    have hv_A : HasType env n.ctx v A :=
-      .conv hvV (checkGuidedJoin_sound env n.ctx valJoin vSlot.ty A hc.2.2.2.1)
-    rw [hc.2.2.2.2.2]
-    exact .letE hc.2.1 hA_sort hv_A hbV
-  | proj s i structNode structJoin structTy =>
-    rw [hr] at h
-    simp only [Option.bind_eq_bind, Option.bind_eq_some_iff] at h
-    obtain ⟨eSlot, heS, e, heT, hrest⟩ := h
-    split at hrest <;> (try contradiction)
-    rename_i hc
-    split at hrest <;> (try contradiction)
-    rename_i s' us params hsp
-    split at hrest <;> (try contradiction)
-    rename_i hs'; subst hs'
-    split at hrest <;> (try contradiction)
-    rename_i F hproj
-    split at hrest <;> (try contradiction)
-    rename_i hFeq; subst hFeq
-    simp only [Option.some.injEq] at hrest; subst hrest
-    have heV := getV heS; unfold DagSlot.Valid at heV; rw [heT, hc.1] at heV
-    have htyEq : structTy = Expr.mkApps (.const s' us) params := by
-      have h1 := mkApps_getAppFnArgs structTy
-      rw [hsp] at h1; exact h1.symm
-    have heStruct : HasType env n.ctx e (Expr.mkApps (.const s' us) params) :=
-      htyEq ▸ .conv heV (checkGuidedJoin_sound env n.ctx structJoin eSlot.ty structTy hc.2)
-    exact .proj heStruct hproj
-
-theorem evalCompiledSteps_sound (env : TCtx) (cuts : ReflectionCutTable env) :
+theorem evalCompiledSteps_prefix (env : TCtx) (cuts : ReflectionCutTable env) :
     ∀ (done : List DagSlot) (steps : List CompiledNode) (out : List DagSlot),
-      (∀ s ∈ done, s.Valid env) →
       evalCompiledSteps env cuts done steps = some out →
-      ∀ s ∈ out, s.Valid env
-  | done, [], out, hd, h => by simp only [evalCompiledSteps, Option.some.injEq] at h; subst h; exact hd
-  | done, n :: ns, out, hd, h => by
+      out.length = done.length + steps.length ∧
+        ∀ i < done.length, out[i]? = done[i]?
+  | done, [], out, h => by
+    simp only [evalCompiledSteps, Option.some.injEq] at h
+    subst h
+    exact ⟨by simp, fun _ _ => rfl⟩
+  | done, n :: ns, out, h => by
+    simp only [evalCompiledSteps, Option.bind_eq_bind, Option.bind_eq_some_iff] at h
+    obtain ⟨slot, _, hrest⟩ := h
+    obtain ⟨hlen, hget⟩ := evalCompiledSteps_prefix env cuts (done ++ [slot]) ns out hrest
+    refine ⟨by simp at hlen; simp; omega, fun i hi => ?_⟩
+    rw [hget i (by simp; omega)]
+    exact List.getElem?_append_left hi
+
+theorem evalCompiledSteps_append (env : TCtx) (cuts : ReflectionCutTable env) :
+    ∀ (steps₁ steps₂ : List CompiledNode) (done mid : List DagSlot),
+      evalCompiledSteps env cuts done steps₁ = some mid →
+      evalCompiledSteps env cuts done (steps₁ ++ steps₂) =
+        evalCompiledSteps env cuts mid steps₂
+  | [], steps₂, done, mid, h => by
+    simp only [evalCompiledSteps, Option.some.injEq] at h
+    subst h; rfl
+  | n :: ns, steps₂, done, mid, h => by
     simp only [evalCompiledSteps, Option.bind_eq_bind, Option.bind_eq_some_iff] at h
     obtain ⟨slot, hnode, hrest⟩ := h
-    refine evalCompiledSteps_sound env cuts (done ++ [slot]) ns out ?_ hrest
-    intro s hs
-    rcases List.mem_append.mp hs with h1 | h2
-    · exact hd s h1
-    · simp only [List.mem_singleton] at h2; subst s
-      exact evalCompiledNode_sound env cuts done hd n slot hnode
+    simp only [List.cons_append, evalCompiledSteps, hnode]
+    exact evalCompiledSteps_append env cuts ns steps₂ (done ++ [slot]) mid hrest
 
-/-- **Master Soundness Theorem (`compiledProofWith_sound`):**
-Every accepted `CompiledCert` (including `LF_i` implicit-erased spines, guided DefEq joins,
-`Prop`-quotiented DAG sharing, and `CertCut` reflection cuts) guarantees the existence of a
-valid `PanZk.ZkLean` kernel proof `pf` with `HasType env Γ pf T`! -/
-theorem compiledProofWith_sound (env : TCtx) (cuts : ReflectionCutTable env) (Γ : LCtx)
-    (cert : CompiledCert) (T : Expr)
-    (hok : ChecksCompiledCertWith env cuts Γ cert T = true) :
-    ∃ pf, HasType env Γ pf T := by
-  unfold ChecksCompiledCertWith at hok
-  split at hok <;> (try contradiction)
-  rename_i slots heval
-  split at hok <;> (try contradiction)
-  rename_i root hroot
-  obtain ⟨rfl, rfl⟩ := of_decide_eq_true hok
-  have hAll := evalCompiledSteps_sound env cuts [] cert.steps slots (by simp) heval
-  exact DagSlot.valid_exists (hAll root (List.mem_of_getElem? hroot))
 
-/-- **Master Soundness Theorem (`compiledProof_sound`):**
-`ChecksCompiledCert env [] cert T = true → ∃ pf, HasType env [] pf T`. -/
-theorem compiledProof_sound (env : TCtx) (cert : CompiledCert) (T : Expr)
-    (hok : ChecksCompiledCert env [] cert T = true) :
-    ∃ pf, HasType env [] pf T :=
-  compiledProofWith_sound env (ReflectionCutTable.empty env) [] cert T hok
+theorem compiledStepsCost_append (xs ys : List CompiledNode) :
+    compiledStepsCost (xs ++ ys) = compiledStepsCost xs + compiledStepsCost ys := by
+  simp [compiledStepsCost]
 
-/-! ## 5. Pass 2 — `Prop`-Irrelevant Minimum-Cost DAG Quotienting (`quotientPropDag`) &
-Full 4-Pass Proof Compiler (`compileKnownProof` — Relative Completeness & Cost Monotonicity!) -/
+/-- Nodes with the judgements they conclude. -/
+structure Build where
+  nodes : List CompiledNode
+  slots : List DagSlot
+  deriving Repr, Inhabited
 
-/-- Premise node indices referenced by a `CompiledRule`. -/
+def Build.empty : Build := ⟨[], []⟩
+
+def Build.OK (env : TCtx) (cuts : ReflectionCutTable env) (B : Build) : Prop :=
+  evalCompiledSteps env cuts [] B.nodes = some B.slots
+
+/-- Equality of judgements, deciding the parts that differ most often first. -/
+def DagSlot.same (s t : DagSlot) : Bool :=
+  s.term? == t.term? && s.rhs? == t.rhs? && s.ty == t.ty && s.ctx == t.ctx
+
+theorem DagSlot.same_eq {s t : DagSlot} (h : s.same t = true) : s = t := by
+  obtain ⟨_, _, _, _⟩ := s
+  obtain ⟨_, _, _, _⟩ := t
+  simp only [DagSlot.same, Bool.and_eq_true, beq_iff_eq] at h
+  obtain ⟨⟨⟨h1, h2⟩, h3⟩, h4⟩ := h
+  subst h1 h2 h3 h4
+  rfl
+
+/-- The index of judgement `s`, adding `n` for it when there is none. -/
+def Build.add (B : Build) (n : CompiledNode) (s : DagSlot) : Build × Nat :=
+  match B.slots.findIdx? (·.same s) with
+  | some i => (B, i)
+  | none => (⟨B.nodes ++ [n], B.slots ++ [s]⟩, B.slots.length)
+
+/-- Apply `r` to nodes of `B`, at `goal` where the rule reads one. -/
+def Build.push {env : TCtx} (cuts : ReflectionCutTable env) (Γ : LCtx) (goal : Expr)
+    (r : CompiledRule) (B : Build) : Option (Build × Nat) := do
+  let s ← evalRule env cuts B.slots Γ goal r
+  return B.add ⟨Γ, s.ty, r⟩ s
+
+/-- Apply a rule that reads no goal. -/
+def Build.rule (env : TCtx) (Γ : LCtx) (r : CompiledRule) (B : Build) : Option (Build × Nat) :=
+  B.push (.empty env) Γ (.sort .zero) r
+
+/-- The term of node `i`. -/
+def Build.term? (B : Build) (i : Nat) : Option Expr := (B.slots[i]?).bind (·.term?)
+
+/-- `B'` extends `B` at cost at most `k`, and its node `i` concludes `s`. -/
+structure Grows (env : TCtx) (cuts : ReflectionCutTable env) (B B' : Build) (s : DagSlot) (i k : Nat) :
+    Prop where
+  ok : B'.OK env cuts
+  pre : ∃ ext, B'.slots = B.slots ++ ext
+  get : B'.slots[i]? = some s
+  cost : compiledStepsCost B'.nodes ≤ compiledStepsCost B.nodes + k
+
+section Grows
+variable {env : TCtx} {cuts : ReflectionCutTable env}
+
+theorem Grows.keep {B B' : Build} {s t : DagSlot} {i j k : Nat} (g : Grows env cuts B B' s i k)
+    (h : B.slots[j]? = some t) : B'.slots[j]? = some t := by
+  obtain ⟨ext, he⟩ := g.pre
+  rw [he, List.getElem?_append_left (List.getElem?_eq_some_iff.mp h).1]
+  exact h
+
+theorem Grows.trans {B B₁ B₂ : Build} {s t : DagSlot} {i j k l : Nat}
+    (g : Grows env cuts B B₁ s i k) (g' : Grows env cuts B₁ B₂ t j l) :
+    Grows env cuts B B₂ t j (k + l) := by
+  obtain ⟨e₁, h₁⟩ := g.pre
+  obtain ⟨e₂, h₂⟩ := g'.pre
+  exact ⟨g'.ok, ⟨e₁ ++ e₂, by rw [h₂, h₁, List.append_assoc]⟩, g'.get, by
+    have := g.cost; have := g'.cost; omega⟩
+
+theorem Grows.mono {B B' : Build} {s : DagSlot} {i k l : Nat} (g : Grows env cuts B B' s i k)
+    (h : k ≤ l) : Grows env cuts B B' s i l :=
+  ⟨g.ok, g.pre, g.get, Nat.le_trans g.cost (by omega)⟩
+
+theorem Build.add_grows {B : Build} (hB : B.OK env cuts) {n : CompiledNode} {s : DagSlot}
+    (h : evalCompiledNode env cuts B.slots n = some s) :
+    Grows env cuts B (B.add n s).1 s (B.add n s).2 (compiledNodeCost n) := by
+  unfold Build.add
+  split
+  · rename_i i hi
+    rw [List.findIdx?_eq_some_iff_getElem] at hi
+    obtain ⟨hlt, hs, _⟩ := hi
+    exact ⟨hB, ⟨[], by simp⟩, by
+      rw [List.getElem?_eq_getElem hlt, DagSlot.same_eq hs], Nat.le_add_right _ _⟩
+  · refine ⟨?_, ⟨[s], rfl⟩, by simp, ?_⟩
+    · show evalCompiledSteps env cuts [] (B.nodes ++ [n]) = _
+      rw [evalCompiledSteps_append env cuts B.nodes [n] [] B.slots hB]
+      simp [evalCompiledSteps, h]
+    · simp [compiledStepsCost]
+
+theorem Build.rule_grows {B : Build} (hB : B.OK env cuts) {Γ : LCtx} {r : CompiledRule} {s : DagSlot}
+    (hr : r.cost = 1) (h : ∀ cuts goal, evalRule env cuts B.slots Γ goal r = some s) :
+    ∃ B' i, B.rule env Γ r = some (B', i) ∧ Grows env cuts B B' s i 1 := by
+  refine ⟨(B.add ⟨Γ, s.ty, r⟩ s).1, (B.add ⟨Γ, s.ty, r⟩ s).2, by simp [Build.rule, Build.push, h], ?_⟩
+  have := Build.add_grows hB (n := ⟨Γ, s.ty, r⟩) (s := s) (by simp [evalCompiledNode, h])
+  simpa only [compiledNodeCost, hr] using this
+
+theorem typed?_of_get {done : List DagSlot} {Γ : LCtx} {i : Nat} {p : Expr × Expr}
+    (h : done[i]? = some (tySlot Γ p)) : typed? done Γ i = some p := by
+  simp [typed?, h, tySlot]
+
+theorem eqn?_of_get {done : List DagSlot} {Γ : LCtx} {i : Nat} {q : Expr × Expr × Expr}
+    (h : done[i]? = some (eqSlot Γ q)) : eqn? done Γ i = some q := by
+  simp [eqn?, h, eqSlot]
+
+theorem Build.term?_of_get {B : Build} {Γ : LCtx} {i : Nat} {p : Expr × Expr}
+    (h : B.slots[i]? = some (tySlot Γ p)) : B.term? i = some p.1 := by
+  simp [Build.term?, h, tySlot]
+
+theorem Build.term?_of_eq {B : Build} {Γ : LCtx} {i : Nat} {q : Expr × Expr × Expr}
+    (h : B.slots[i]? = some (eqSlot Γ q)) : B.term? i = some q.1 := by
+  simp [Build.term?, h, eqSlot]
+
+end Grows
+
+/-! ## Lowering a certificate judgement by judgement -/
+
+mutual
+def lowerBaselineConv (env : TCtx) (Γ : LCtx) : ConvCert → Build → Option (Build × Nat)
+  | .zetaFVar x, B => B.rule env Γ (.zetaFVar x)
+  | .refl c, B => do
+    let (B, i) ← lowerBaselineDag env Γ c B
+    B.rule env Γ (.refl i)
+  | .symm c, B => do
+    let (B, i) ← lowerBaselineConv env Γ c B
+    B.rule env Γ (.symm i)
+  | .trans c₁ c₂, B => do
+    let (B, i) ← lowerBaselineConv env Γ c₁ B
+    let (B, j) ← lowerBaselineConv env Γ c₂ B
+    B.rule env Γ (.trans i j)
+  | .convType c₁ c₂, B => do
+    let (B, i) ← lowerBaselineConv env Γ c₁ B
+    let (B, j) ← lowerBaselineConv env Γ c₂ B
+    B.rule env Γ (.convType i j)
+  | .beta c₁ c₂, B => do
+    let (B, i) ← lowerBaselineDag env Γ c₁ B
+    let (B, j) ← lowerBaselineDag env Γ c₂ B
+    B.rule env Γ (.beta i j)
+  | .delta c, B | .zetaLet c, B | .iota _ _ _ _ _ _ _ c, B | .projStruct _ _ _ _ _ c, B
+  | .natLitSucc _ c, B | .natLitZero c, B => do
+    let (B, i) ← lowerBaselineDag env Γ c B
+    B.rule env Γ (.step i)
+  | .sortEq v c, B => do
+    let (B, i) ← lowerBaselineDag env Γ c B
+    B.rule env Γ (.sortEq v i)
+  | .constLevels vs c, B => do
+    let (B, i) ← lowerBaselineDag env Γ c B
+    B.rule env Γ (.constLevels vs i)
+  | .congApp c₁ c₂, B => do
+    let (B, i) ← lowerBaselineConv env Γ c₁ B
+    let (B, j) ← lowerBaselineConv env Γ c₂ B
+    B.rule env Γ (.congApp i j)
+  | .congLam x c₁ c₂, B => do
+    let (B, i) ← lowerBaselineConv env Γ c₁ B
+    let A ← B.term? i
+    let (B, j) ← lowerBaselineConv env (.cdecl x A :: Γ) c₂ B
+    B.rule env Γ (.congLam x i j)
+  | .congForall x c₁ c₂, B => do
+    let (B, i) ← lowerBaselineConv env Γ c₁ B
+    let A ← B.term? i
+    let (B, j) ← lowerBaselineConv env (.cdecl x A :: Γ) c₂ B
+    B.rule env Γ (.congForall x i j)
+  | .congProj s k c, B => do
+    let (B, i) ← lowerBaselineConv env Γ c B
+    B.rule env Γ (.congProj s k i)
+  | .etaLam c, B => do
+    let (B, i) ← lowerBaselineDag env Γ c B
+    B.rule env Γ (.etaLam i)
+  | .proofIrrel cp cq cP, B => do
+    let (B, i) ← lowerBaselineDag env Γ cp B
+    let (B, j) ← lowerBaselineDag env Γ cq B
+    let (B, k) ← lowerBaselineDag env Γ cP B
+    B.rule env Γ (.proofIrrel i j k)
+
+/-- One rule per certificate constructor; the result is the extended table and the node of `c`. -/
+def lowerBaselineDag (env : TCtx) (Γ : LCtx) : TyCert → Build → Option (Build × Nat)
+  | .fvar x, B => B.rule env Γ (.fvar x)
+  | .sort u, B => B.rule env Γ (.sort u)
+  | .const c us, B => B.rule env Γ (.const c us)
+  | .lit n, B => B.rule env Γ (.lit n)
+  | .app c₁ c₂, B => do
+    let (B, i) ← lowerBaselineDag env Γ c₁ B
+    let (B, j) ← lowerBaselineDag env Γ c₂ B
+    B.rule env Γ (.app i j)
+  | .lam x cA cb, B => do
+    let (B, i) ← lowerBaselineDag env Γ cA B
+    let A ← B.term? i
+    let (B, j) ← lowerBaselineDag env (.cdecl x A :: Γ) cb B
+    B.rule env Γ (.lam x i j)
+  | .forallE x cA cB, B => do
+    let (B, i) ← lowerBaselineDag env Γ cA B
+    let A ← B.term? i
+    let (B, j) ← lowerBaselineDag env (.cdecl x A :: Γ) cB B
+    B.rule env Γ (.forallE x i j)
+  | .letE x cA cv cb, B => do
+    let (B, i) ← lowerBaselineDag env Γ cA B
+    let (B, j) ← lowerBaselineDag env Γ cv B
+    let A ← B.term? i
+    let v ← B.term? j
+    let (B, k) ← lowerBaselineDag env (.ldecl x A v :: Γ) cb B
+    B.rule env Γ (.letE x i j k)
+  | .proj s k c, B => do
+    let (B, i) ← lowerBaselineDag env Γ c B
+    B.rule env Γ (.proj s k i)
+  | .conv c cc, B => do
+    let (B, i) ← lowerBaselineDag env Γ c B
+    let (B, j) ← lowerBaselineConv env Γ cc B
+    B.rule env Γ (.convJoin i j)
+  | .ofDefEq c, B => do
+    let (B, i) ← lowerBaselineConv env Γ c B
+    B.rule env Γ (.ofDefEq i)
+end
+
+theorem iotaStep?_complete {env : Env} {r k : Nat} {us cus : List Level} {pre cargs extra : List Expr}
+    {lps : List Nat} {ri : RecInfo} {rule : RecRule}
+    (hr : env.recInfo? r = some (lps, ri))
+    (hrule : List.find? (fun rr => rr.ctor == k) ri.rules = some rule)
+    (h1 : us.length = lps.length)
+    (h2 : pre.length = ri.nparams + ri.nmotives + ri.nminors + ri.nindices)
+    (h3 : cargs.length = ri.nparams + rule.nfields) :
+    iotaStep? env (Expr.mkApps (.const r us) (pre ++ [Expr.mkApps (.const k cus) cargs] ++ extra)) =
+      some (Expr.mkApps (rule.rhs.instLevels lps us)
+        (pre.take (ri.nparams + ri.nmotives + ri.nminors) ++ cargs.drop ri.nparams ++ extra)) := by
+  have hget : (pre ++ [Expr.mkApps (.const k cus) cargs] ++ extra)[pre.length]? =
+      some (Expr.mkApps (.const k cus) cargs) := by simp
+  have htake : (pre ++ [Expr.mkApps (.const k cus) cargs] ++ extra).take pre.length = pre := by simp
+  have hdrop : (pre ++ [Expr.mkApps (.const k cus) cargs] ++ extra).drop (pre.length + 1) = extra := by
+    rw [List.drop_append_of_le_length (by simp)]; simp
+  simp only [iotaStep?, getAppFnArgs_mkApps_const, hr]
+  rw [← h2, hget]
+  simp only [getAppFnArgs_mkApps_const, hrule, htake, hdrop]
+  rw [ite_eq_left ⟨h1, trivial, h3⟩]
+
+theorem mkApps_cons_app : ∀ (as : List Expr) (f a : Expr), ∃ g b, Expr.mkApps f (a :: as) = .app g b
+  | [], f, a => ⟨f, a, rfl⟩
+  | b :: bs, f, a => mkApps_cons_app bs (.app f a) b
+
+/-- An application takes its head step by `ι`. -/
+theorem headStep?_mkApps (env : Env) (f : Expr) (pre extra : List Expr) (m : Expr) :
+    headStep? env (Expr.mkApps f (pre ++ [m] ++ extra)) =
+      iotaStep? env (Expr.mkApps f (pre ++ [m] ++ extra)) := by
+  obtain ⟨g, b, h⟩ : ∃ g b, Expr.mkApps f (pre ++ [m] ++ extra) = .app g b := by
+    cases pre with
+    | nil => exact mkApps_cons_app _ _ _
+    | cons a as => exact mkApps_cons_app _ _ _
+  rw [h]; rfl
+
+/-- Split a checker equation into its successful branch. -/
+local macro "crack" h:ident : tactic => `(tactic| (
+  simp only [checkConv, checkTy, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.map_eq_some_iff,
+    Prod.exists] at $h:ident))
+
+/-- Evaluate a rule whose premises are looked up, from the checker's successful branch `h`. -/
+local macro "rule_eval" h:ident "[" ts:Lean.Parser.Tactic.simpLemma,* "]" : tactic => `(tactic| (
+  intro cuts goal
+  simp only [evalRule, Option.bind_eq_bind, Option.bind_some, Option.map_some, $ts,*]
+  (repeat' (split at $h:ident)) <;> first
+    | contradiction
+    | (simp only [Option.some.injEq, Option.map_eq_some_iff] at $h:ident
+       first | subst $h:ident | obtain ⟨_, _, rfl⟩ := $h:ident
+       simp_all)))
+
+section Complete
+variable (env : TCtx) (cuts : ReflectionCutTable env)
+
+private theorem lower_step {Γ : LCtx} {c : TyCert} {B : Build} {e e' A : Expr} {k : Nat}
+    (ih : ∃ B' i, lowerBaselineDag env Γ c B = some (B', i) ∧ Grows env cuts B B' (tySlot Γ (e, A)) i k)
+    (hs : headStep? env.env e = some e') :
+    ∃ B' i, (do let (B, i) ← lowerBaselineDag env Γ c B; B.rule env Γ (.step i)) = some (B', i) ∧
+      Grows env cuts B B' (eqSlot Γ (e, e', A)) i (1 + k) := by
+  obtain ⟨B₁, i, l₁, g₁⟩ := ih
+  obtain ⟨B₂, n, l₂, g₂⟩ := Build.rule_grows (cuts := cuts) g₁.ok (Γ := Γ) (r := .step i)
+    (s := eqSlot Γ (e, e', A)) rfl (by
+      intro cuts goal; simp [evalRule, typed?_of_get g₁.get, hs])
+  exact ⟨B₂, n, by simp [l₁, l₂], (g₁.trans g₂).mono (by omega)⟩
+
+mutual
+theorem lowerBaselineConv_complete : ∀ (c : ConvCert) (Γ : LCtx) (r : Expr × Expr × Expr) (B : Build),
+    checkConv env Γ c = some r → B.OK env cuts →
+    ∃ B' i, lowerBaselineConv env Γ c B = some (B', i) ∧
+      Grows env cuts B B' (eqSlot Γ r) i (convCertCost c)
+  | .zetaFVar x, Γ, r, B, h, hB => by
+    simp only [checkConv] at h
+    exact Build.rule_grows hB rfl (by rule_eval h [])
+  | .refl c, Γ, r, B, h, hB => by
+    crack h; obtain ⟨e, A, h₁, rfl⟩ := h
+    obtain ⟨B₁, i, l₁, g₁⟩ := lowerBaselineDag_complete c Γ _ B h₁ hB
+    obtain ⟨B₂, n, l₂, g₂⟩ := Build.rule_grows (cuts := cuts) g₁.ok (Γ := Γ) (r := .refl i)
+      (s := eqSlot Γ (e, e, A)) rfl (by intro cuts goal; simp [evalRule, typed?_of_get g₁.get])
+    exact ⟨B₂, n, by simp [lowerBaselineConv, l₁, l₂],
+      (g₁.trans g₂).mono (by simp only [convCertCost]; omega)⟩
+  | .symm c, Γ, r, B, h, hB => by
+    crack h; obtain ⟨a, b, A, h₁, rfl⟩ := h
+    obtain ⟨B₁, i, l₁, g₁⟩ := lowerBaselineConv_complete c Γ _ B h₁ hB
+    obtain ⟨B₂, n, l₂, g₂⟩ := Build.rule_grows (cuts := cuts) g₁.ok (Γ := Γ) (r := .symm i)
+      (s := eqSlot Γ (b, a, A)) rfl (by intro cuts goal; simp [evalRule, eqn?_of_get g₁.get])
+    exact ⟨B₂, n, by simp [lowerBaselineConv, l₁, l₂],
+      (g₁.trans g₂).mono (by simp only [convCertCost]; omega)⟩
+  | .trans c₁ c₂, Γ, r, B, h, hB => by
+    crack h; obtain ⟨a, b, A, h₁, b', d, A', h₂, h⟩ := h
+    obtain ⟨B₁, i, l₁, g₁⟩ := lowerBaselineConv_complete c₁ Γ _ B h₁ hB
+    obtain ⟨B₂, j, l₂, g₂⟩ := lowerBaselineConv_complete c₂ Γ _ B₁ h₂ g₁.ok
+    obtain ⟨B₃, n, l₃, g₃⟩ := Build.rule_grows (cuts := cuts) g₂.ok (Γ := Γ) (r := .trans i j)
+      (s := eqSlot Γ r) rfl (by
+        rule_eval h [eqn?_of_get (g₂.keep g₁.get), eqn?_of_get g₂.get])
+    exact ⟨B₃, n, by simp [lowerBaselineConv, l₁, l₂, l₃],
+      (g₁.trans (g₂.trans g₃)).mono (by simp only [convCertCost]; omega)⟩
+  | .convType c₁ c₂, Γ, r, B, h, hB => by
+    crack h; obtain ⟨a, b, A, h₁, A', C, S, h₂, h⟩ := h
+    obtain ⟨B₁, i, l₁, g₁⟩ := lowerBaselineConv_complete c₁ Γ _ B h₁ hB
+    obtain ⟨B₂, j, l₂, g₂⟩ := lowerBaselineConv_complete c₂ Γ _ B₁ h₂ g₁.ok
+    obtain ⟨B₃, n, l₃, g₃⟩ := Build.rule_grows (cuts := cuts) g₂.ok (Γ := Γ) (r := .convType i j)
+      (s := eqSlot Γ r) rfl (by
+        rule_eval h [eqn?_of_get (g₂.keep g₁.get), eqn?_of_get g₂.get])
+    exact ⟨B₃, n, by simp [lowerBaselineConv, l₁, l₂, l₃],
+      (g₁.trans (g₂.trans g₃)).mono (by simp only [convCertCost]; omega)⟩
+  | .beta c₁ c₂, Γ, r, B, h, hB => by
+    crack h; obtain ⟨f, F, h₁, a, A, h₂, h⟩ := h
+    obtain ⟨B₁, i, l₁, g₁⟩ := lowerBaselineDag_complete c₁ Γ _ B h₁ hB
+    obtain ⟨B₂, j, l₂, g₂⟩ := lowerBaselineDag_complete c₂ Γ _ B₁ h₂ g₁.ok
+    obtain ⟨B₃, n, l₃, g₃⟩ := Build.rule_grows (cuts := cuts) g₂.ok (Γ := Γ) (r := .beta i j)
+      (s := eqSlot Γ r) rfl (by
+        rule_eval h [typed?_of_get (g₂.keep g₁.get), typed?_of_get g₂.get])
+    exact ⟨B₃, n, by simp [lowerBaselineConv, l₁, l₂, l₃],
+      (g₁.trans (g₂.trans g₃)).mono (by simp only [convCertCost]; omega)⟩
+  | .delta c, Γ, r, B, h, hB => by
+    crack h; obtain ⟨e, A, h₁, h⟩ := h
+    have ih := lowerBaselineDag_complete c Γ _ B h₁ hB
+    split at h <;> (try contradiction)
+    split at h <;> (try contradiction)
+    rename_i hd
+    split at h <;> (try contradiction)
+    rename_i hl
+    simp only [Option.some.injEq] at h; subst h
+    simpa only [lowerBaselineConv, convCertCost] using lower_step env cuts ih (by simp [headStep?, hd, hl])
+  | .zetaLet c, Γ, r, B, h, hB => by
+    crack h; obtain ⟨e, A, h₁, h⟩ := h
+    have ih := lowerBaselineDag_complete c Γ _ B h₁ hB
+    split at h <;> (try contradiction)
+    simp only [Option.some.injEq] at h; subst h
+    simpa only [lowerBaselineConv, convCertCost] using lower_step env cuts ih (by simp [headStep?])
+  | .iota _ _ _ _ _ _ _ c, Γ, r, B, h, hB => by
+    crack h; obtain ⟨e, A, h₁, h⟩ := h
+    have ih := lowerBaselineDag_complete c Γ _ B h₁ hB
+    split at h <;> (try contradiction)
+    rename_i hr
+    split at h <;> (try contradiction)
+    rename_i hrule
+    split at h <;> (try contradiction)
+    rename_i hc
+    obtain ⟨h1, h2, h3, rfl⟩ := hc
+    simp only [Option.some.injEq] at h; subst h
+    simpa only [lowerBaselineConv, convCertCost] using lower_step env cuts ih (by
+      rw [headStep?_mkApps]; exact iotaStep?_complete hr hrule h1 h2 h3)
+  | .projStruct _ _ _ _ _ c, Γ, r, B, h, hB => by
+    crack h; obtain ⟨e, A, h₁, h⟩ := h
+    have ih := lowerBaselineDag_complete c Γ _ B h₁ hB
+    split at h <;> (try contradiction)
+    rename_i hs
+    split at h <;> (try contradiction)
+    rename_i hc
+    obtain ⟨rfl, rfl⟩ := hc
+    split at h <;> (try contradiction)
+    rename_i hf
+    simp only [Option.some.injEq] at h; subst h
+    simpa only [lowerBaselineConv, convCertCost] using lower_step env cuts ih (by simp [headStep?, hs, getAppFnArgs_mkApps_const, hf])
+  | .natLitSucc _ c, Γ, r, B, h, hB => by
+    crack h; obtain ⟨e, A, h₁, h⟩ := h
+    have ih := lowerBaselineDag_complete c Γ _ B h₁ hB
+    split at h <;> (try contradiction)
+    rename_i hn
+    split at h <;> (try contradiction)
+    rename_i he; subst he
+    simp only [Option.some.injEq] at h; subst h
+    simpa only [lowerBaselineConv, convCertCost] using lower_step env cuts ih (by simp [headStep?, hn])
+  | .natLitZero c, Γ, r, B, h, hB => by
+    crack h; obtain ⟨e, A, h₁, h⟩ := h
+    have ih := lowerBaselineDag_complete c Γ _ B h₁ hB
+    split at h <;> (try contradiction)
+    rename_i hn
+    split at h <;> (try contradiction)
+    rename_i he; subst he
+    simp only [Option.some.injEq] at h; subst h
+    simpa only [lowerBaselineConv, convCertCost] using lower_step env cuts ih (by simp [headStep?, hn])
+  | .sortEq v c, Γ, r, B, h, hB => by
+    crack h; obtain ⟨e, A, h₁, h⟩ := h
+    obtain ⟨B₁, i, l₁, g₁⟩ := lowerBaselineDag_complete c Γ _ B h₁ hB
+    obtain ⟨B₂, n, l₂, g₂⟩ := Build.rule_grows (cuts := cuts) g₁.ok (Γ := Γ) (r := .sortEq v i)
+      (s := eqSlot Γ r) rfl (by rule_eval h [typed?_of_get g₁.get])
+    exact ⟨B₂, n, by simp [lowerBaselineConv, l₁, l₂],
+      (g₁.trans g₂).mono (by simp only [convCertCost]; omega)⟩
+  | .constLevels vs c, Γ, r, B, h, hB => by
+    crack h; obtain ⟨e, A, h₁, h⟩ := h
+    obtain ⟨B₁, i, l₁, g₁⟩ := lowerBaselineDag_complete c Γ _ B h₁ hB
+    obtain ⟨B₂, n, l₂, g₂⟩ := Build.rule_grows (cuts := cuts) g₁.ok (Γ := Γ) (r := .constLevels vs i)
+      (s := eqSlot Γ r) rfl (by rule_eval h [typed?_of_get g₁.get])
+    exact ⟨B₂, n, by simp [lowerBaselineConv, l₁, l₂],
+      (g₁.trans g₂).mono (by simp only [convCertCost]; omega)⟩
+  | .congApp c₁ c₂, Γ, r, B, h, hB => by
+    crack h; obtain ⟨f, f', F, h₁, a, a', A, h₂, h⟩ := h
+    obtain ⟨B₁, i, l₁, g₁⟩ := lowerBaselineConv_complete c₁ Γ _ B h₁ hB
+    obtain ⟨B₂, j, l₂, g₂⟩ := lowerBaselineConv_complete c₂ Γ _ B₁ h₂ g₁.ok
+    obtain ⟨B₃, n, l₃, g₃⟩ := Build.rule_grows (cuts := cuts) g₂.ok (Γ := Γ) (r := .congApp i j)
+      (s := eqSlot Γ r) rfl (by
+        rule_eval h [eqn?_of_get (g₂.keep g₁.get), eqn?_of_get g₂.get])
+    exact ⟨B₃, n, by simp [lowerBaselineConv, l₁, l₂, l₃],
+      (g₁.trans (g₂.trans g₃)).mono (by simp only [convCertCost]; omega)⟩
+  | .congLam x c₁ c₂, Γ, r, B, h, hB => by
+    crack h; obtain ⟨A, A', S, h₁, b, b', C, h₂, h⟩ := h
+    obtain ⟨B₁, i, l₁, g₁⟩ := lowerBaselineConv_complete c₁ Γ _ B h₁ hB
+    obtain ⟨B₂, j, l₂, g₂⟩ := lowerBaselineConv_complete c₂ _ _ B₁ h₂ g₁.ok
+    obtain ⟨B₃, n, l₃, g₃⟩ := Build.rule_grows (cuts := cuts) g₂.ok (Γ := Γ) (r := .congLam x i j)
+      (s := eqSlot Γ r) rfl (by
+        rule_eval h [eqn?_of_get (g₂.keep g₁.get), eqn?_of_get g₂.get])
+    exact ⟨B₃, n, by simp [lowerBaselineConv, l₁, l₂, l₃, Build.term?_of_eq g₁.get],
+      (g₁.trans (g₂.trans g₃)).mono (by simp only [convCertCost]; omega)⟩
+  | .congForall x c₁ c₂, Γ, r, B, h, hB => by
+    crack h; obtain ⟨A, A', S, h₁, b, b', C, h₂, h⟩ := h
+    obtain ⟨B₁, i, l₁, g₁⟩ := lowerBaselineConv_complete c₁ Γ _ B h₁ hB
+    obtain ⟨B₂, j, l₂, g₂⟩ := lowerBaselineConv_complete c₂ _ _ B₁ h₂ g₁.ok
+    obtain ⟨B₃, n, l₃, g₃⟩ := Build.rule_grows (cuts := cuts) g₂.ok (Γ := Γ) (r := .congForall x i j)
+      (s := eqSlot Γ r) rfl (by
+        rule_eval h [eqn?_of_get (g₂.keep g₁.get), eqn?_of_get g₂.get])
+    exact ⟨B₃, n, by simp [lowerBaselineConv, l₁, l₂, l₃, Build.term?_of_eq g₁.get],
+      (g₁.trans (g₂.trans g₃)).mono (by simp only [convCertCost]; omega)⟩
+  | .congProj s k c, Γ, r, B, h, hB => by
+    crack h; obtain ⟨a, b, A, h₁, h⟩ := h
+    obtain ⟨B₁, i, l₁, g₁⟩ := lowerBaselineConv_complete c Γ _ B h₁ hB
+    obtain ⟨B₂, n, l₂, g₂⟩ := Build.rule_grows (cuts := cuts) g₁.ok (Γ := Γ) (r := .congProj s k i)
+      (s := eqSlot Γ r) rfl (by rule_eval h [eqn?_of_get g₁.get])
+    exact ⟨B₂, n, by simp [lowerBaselineConv, l₁, l₂],
+      (g₁.trans g₂).mono (by simp only [convCertCost]; omega)⟩
+  | .etaLam c, Γ, r, B, h, hB => by
+    crack h; obtain ⟨e, A, h₁, h⟩ := h
+    obtain ⟨B₁, i, l₁, g₁⟩ := lowerBaselineDag_complete c Γ _ B h₁ hB
+    obtain ⟨B₂, n, l₂, g₂⟩ := Build.rule_grows (cuts := cuts) g₁.ok (Γ := Γ) (r := .etaLam i)
+      (s := eqSlot Γ r) rfl (by rule_eval h [typed?_of_get g₁.get])
+    exact ⟨B₂, n, by simp [lowerBaselineConv, l₁, l₂],
+      (g₁.trans g₂).mono (by simp only [convCertCost]; omega)⟩
+  | .proofIrrel cp cq cP, Γ, r, B, h, hB => by
+    crack h; obtain ⟨p, P, h₁, q, Q, h₂, s, S, h₃, h⟩ := h
+    obtain ⟨B₁, i, l₁, g₁⟩ := lowerBaselineDag_complete cp Γ _ B h₁ hB
+    obtain ⟨B₂, j, l₂, g₂⟩ := lowerBaselineDag_complete cq Γ _ B₁ h₂ g₁.ok
+    obtain ⟨B₃, k, l₃, g₃⟩ := lowerBaselineDag_complete cP Γ _ B₂ h₃ g₂.ok
+    obtain ⟨B₄, n, l₄, g₄⟩ := Build.rule_grows (cuts := cuts) g₃.ok (Γ := Γ) (r := .proofIrrel i j k)
+      (s := eqSlot Γ r) rfl (by
+        rule_eval h [typed?_of_get (g₃.keep (g₂.keep g₁.get)), typed?_of_get (g₃.keep g₂.get),
+          typed?_of_get g₃.get])
+    exact ⟨B₄, n, by simp [lowerBaselineConv, l₁, l₂, l₃, l₄],
+      (g₁.trans (g₂.trans (g₃.trans g₄))).mono (by simp only [convCertCost]; omega)⟩
+
+/-- The table extended by a checked certificate concludes its judgement, at a cost no greater than the
+certificate's. -/
+theorem lowerBaselineDag_complete : ∀ (c : TyCert) (Γ : LCtx) (r : Expr × Expr) (B : Build),
+    checkTy env Γ c = some r → B.OK env cuts →
+    ∃ B' i, lowerBaselineDag env Γ c B = some (B', i) ∧
+      Grows env cuts B B' (tySlot Γ r) i (tyCertCost c)
+  | .fvar x, Γ, r, B, h, hB => by
+    simp only [checkTy] at h
+    exact Build.rule_grows hB rfl (by rule_eval h [])
+  | .sort u, Γ, r, B, h, hB => by
+    simp only [checkTy] at h
+    exact Build.rule_grows hB rfl (by rule_eval h [])
+  | .const c us, Γ, r, B, h, hB => by
+    simp only [checkTy] at h
+    exact Build.rule_grows hB rfl (by rule_eval h [])
+  | .lit n, Γ, r, B, h, hB => by
+    simp only [checkTy] at h
+    exact Build.rule_grows hB rfl (by rule_eval h [])
+  | .app c₁ c₂, Γ, r, B, h, hB => by
+    crack h; obtain ⟨f, F, h₁, a, A, h₂, h⟩ := h
+    obtain ⟨B₁, i, l₁, g₁⟩ := lowerBaselineDag_complete c₁ Γ _ B h₁ hB
+    obtain ⟨B₂, j, l₂, g₂⟩ := lowerBaselineDag_complete c₂ Γ _ B₁ h₂ g₁.ok
+    obtain ⟨B₃, n, l₃, g₃⟩ := Build.rule_grows (cuts := cuts) g₂.ok (Γ := Γ) (r := .app i j)
+      (s := tySlot Γ r) rfl (by
+        rule_eval h [typed?_of_get (g₂.keep g₁.get), typed?_of_get g₂.get])
+    exact ⟨B₃, n, by simp [lowerBaselineDag, l₁, l₂, l₃],
+      (g₁.trans (g₂.trans g₃)).mono (by simp only [tyCertCost]; omega)⟩
+  | .lam x c₁ c₂, Γ, r, B, h, hB => by
+    crack h; obtain ⟨A, S, h₁, b, C, h₂, h⟩ := h
+    obtain ⟨B₁, i, l₁, g₁⟩ := lowerBaselineDag_complete c₁ Γ _ B h₁ hB
+    obtain ⟨B₂, j, l₂, g₂⟩ := lowerBaselineDag_complete c₂ _ _ B₁ h₂ g₁.ok
+    obtain ⟨B₃, n, l₃, g₃⟩ := Build.rule_grows (cuts := cuts) g₂.ok (Γ := Γ) (r := .lam x i j)
+      (s := tySlot Γ r) rfl (by
+        rule_eval h [typed?_of_get (g₂.keep g₁.get), typed?_of_get g₂.get])
+    exact ⟨B₃, n, by simp [lowerBaselineDag, l₁, l₂, l₃, Build.term?_of_get g₁.get],
+      (g₁.trans (g₂.trans g₃)).mono (by simp only [tyCertCost]; omega)⟩
+  | .forallE x c₁ c₂, Γ, r, B, h, hB => by
+    crack h; obtain ⟨A, S, h₁, b, C, h₂, h⟩ := h
+    obtain ⟨B₁, i, l₁, g₁⟩ := lowerBaselineDag_complete c₁ Γ _ B h₁ hB
+    obtain ⟨B₂, j, l₂, g₂⟩ := lowerBaselineDag_complete c₂ _ _ B₁ h₂ g₁.ok
+    obtain ⟨B₃, n, l₃, g₃⟩ := Build.rule_grows (cuts := cuts) g₂.ok (Γ := Γ) (r := .forallE x i j)
+      (s := tySlot Γ r) rfl (by
+        rule_eval h [typed?_of_get (g₂.keep g₁.get), typed?_of_get g₂.get])
+    exact ⟨B₃, n, by simp [lowerBaselineDag, l₁, l₂, l₃, Build.term?_of_get g₁.get],
+      (g₁.trans (g₂.trans g₃)).mono (by simp only [tyCertCost]; omega)⟩
+  | .letE x cA cv cb, Γ, r, B, h, hB => by
+    crack h; obtain ⟨A, S, h₁, v, V, h₂, b, C, h₃, h⟩ := h
+    obtain ⟨B₁, i, l₁, g₁⟩ := lowerBaselineDag_complete cA Γ _ B h₁ hB
+    obtain ⟨B₂, j, l₂, g₂⟩ := lowerBaselineDag_complete cv Γ _ B₁ h₂ g₁.ok
+    obtain ⟨B₃, k, l₃, g₃⟩ := lowerBaselineDag_complete cb _ _ B₂ h₃ g₂.ok
+    obtain ⟨B₄, n, l₄, g₄⟩ := Build.rule_grows (cuts := cuts) g₃.ok (Γ := Γ) (r := .letE x i j k)
+      (s := tySlot Γ r) rfl (by
+        rule_eval h [typed?_of_get (g₃.keep (g₂.keep g₁.get)), typed?_of_get (g₃.keep g₂.get),
+          typed?_of_get g₃.get])
+    exact ⟨B₄, n, by
+      simp [lowerBaselineDag, l₁, l₂, l₃, l₄, Build.term?_of_get (g₂.keep g₁.get),
+        Build.term?_of_get g₂.get],
+      (g₁.trans (g₂.trans (g₃.trans g₄))).mono (by simp only [tyCertCost]; omega)⟩
+  | .proj s k c, Γ, r, B, h, hB => by
+    crack h; obtain ⟨e, A, h₁, h⟩ := h
+    obtain ⟨B₁, i, l₁, g₁⟩ := lowerBaselineDag_complete c Γ _ B h₁ hB
+    obtain ⟨B₂, n, l₂, g₂⟩ := Build.rule_grows (cuts := cuts) g₁.ok (Γ := Γ) (r := .proj s k i)
+      (s := tySlot Γ r) rfl (by rule_eval h [typed?_of_get g₁.get])
+    exact ⟨B₂, n, by simp [lowerBaselineDag, l₁, l₂],
+      (g₁.trans g₂).mono (by simp only [tyCertCost]; omega)⟩
+  | .conv c cc, Γ, r, B, h, hB => by
+    crack h; obtain ⟨e, A, h₁, A', C, S, h₂, h⟩ := h
+    obtain ⟨B₁, i, l₁, g₁⟩ := lowerBaselineDag_complete c Γ _ B h₁ hB
+    obtain ⟨B₂, j, l₂, g₂⟩ := lowerBaselineConv_complete cc Γ _ B₁ h₂ g₁.ok
+    obtain ⟨B₃, n, l₃, g₃⟩ := Build.rule_grows (cuts := cuts) g₂.ok (Γ := Γ) (r := .convJoin i j)
+      (s := tySlot Γ r) rfl (by
+        rule_eval h [g₂.keep g₁.get, eqn?_of_get g₂.get, tySlot])
+    exact ⟨B₃, n, by simp [lowerBaselineDag, l₁, l₂, l₃],
+      (g₁.trans (g₂.trans g₃)).mono (by simp only [tyCertCost]; omega)⟩
+  | .ofDefEq c, Γ, r, B, h, hB => by
+    crack h; obtain ⟨a, b, A, h₁, rfl⟩ := h
+    obtain ⟨B₁, i, l₁, g₁⟩ := lowerBaselineConv_complete c Γ _ B h₁ hB
+    obtain ⟨B₂, n, l₂, g₂⟩ := Build.rule_grows (cuts := cuts) g₁.ok (Γ := Γ) (r := .ofDefEq i)
+      (s := tySlot Γ (b, A)) rfl (by intro cuts goal; simp [evalRule, eqn?_of_get g₁.get])
+    exact ⟨B₂, n, by simp [lowerBaselineDag, l₁, l₂],
+      (g₁.trans g₂).mono (by simp only [tyCertCost]; omega)⟩
+end
+
+end Complete
+
+/-- The table of `c`, before any optimization. -/
+def rawBaselineCert (env : TCtx) (c : TyCert) : CompiledCert :=
+  match lowerBaselineDag env [] c .empty with
+  | some (B, root) => ⟨B.nodes, root⟩
+  | none => ⟨[], 0⟩
+
+theorem rawBaselineCert_complete (env : TCtx) (cuts : ReflectionCutTable env)
+    (c : TyCert) (pf T : Expr) (hc : checkTy env [] c = some (pf, T)) :
+    ChecksCompiledCertWith env cuts [] (rawBaselineCert env c) T = true := by
+  obtain ⟨B, root, hlow, g⟩ := lowerBaselineDag_complete env cuts c [] _ .empty hc rfl
+  have hok : evalCompiledSteps env cuts [] B.nodes = some B.slots := g.ok
+  simp [rawBaselineCert, ChecksCompiledCertWith, hlow, hok, g.get, tySlot]
+
+/-- The table costs at most the certificate tree. -/
+theorem rawBaselineCert_cost_le (env : TCtx) (c : TyCert) (pf T : Expr)
+    (hc : checkTy env [] c = some (pf, T)) :
+    compiledCertCost (rawBaselineCert env c) ≤ tyCertCost c := by
+  obtain ⟨B, root, hlow, g⟩ := lowerBaselineDag_complete env (.empty env) c [] _ .empty hc rfl
+  have h := g.cost
+  simp only [rawBaselineCert, hlow, compiledCertCost]
+  simpa [Build.empty, compiledStepsCost] using h
+
+/-! ## One proof for each proposition -/
+
+/-- Premises of a rule, in order. -/
 def CompiledRule.premises : CompiledRule → List Nat
-  | .fvar _ | .sort _ | .const _ _ | .lit _ | .certCut _ => []
-  | .spine sc =>
-    sc.fnNode :: sc.args.filterMap (fun a => match a with | .erased => none | .explicit idx _ => some idx)
-  | .convJoin src _ => [src]
-  | .lam _ d _ b | .forallE _ d _ b _ => [d, b]
-  | .letE _ d _ v _ b => [d, v, b]
-  | .proj _ _ s _ _ => [s]
+  | .fvar _ | .sort _ | .const _ _ | .lit _ | .certCut _ | .zetaFVar _ => []
+  | .spine sc => sc.fnNode :: sc.args.filterMap (fun
+    | .erased => none
+    | .explicit i => some i)
+  | .proj _ _ i | .ofDefEq i | .refl i | .symm i | .step i | .sortEq _ i | .constLevels _ i
+  | .congProj _ _ i | .etaLam i => [i]
+  | .app i j | .lam _ i j | .forallE _ i j | .convJoin i j | .trans i j | .convType i j | .beta i j
+  | .congApp i j | .congLam _ i j | .congForall _ i j => [i, j]
+  | .letE _ i j k | .proofIrrel i j k => [i, j, k]
 
-/-- Bottom-up sub-DAG cost table for selecting minimum-cost `Prop` representatives (`p_min : Q`). -/
+/-- Renumber the premises of a rule. -/
+def CompiledRule.mapPremises? (f : Nat → Option Nat) : CompiledRule → Option CompiledRule
+  | .fvar x => some (.fvar x)
+  | .sort u => some (.sort u)
+  | .const c us => some (.const c us)
+  | .lit n => some (.lit n)
+  | .certCut w => some (.certCut w)
+  | .zetaFVar x => some (.zetaFVar x)
+  | .spine sc => do
+    let fn ← f sc.fnNode
+    let args ← sc.args.mapM (fun
+      | .erased => some .erased
+      | .explicit i => (f i).map .explicit)
+    return .spine ⟨fn, args⟩
+  | .proj s k i => return .proj s k (← f i)
+  | .ofDefEq i => return .ofDefEq (← f i)
+  | .refl i => return .refl (← f i)
+  | .symm i => return .symm (← f i)
+  | .step i => return .step (← f i)
+  | .sortEq v i => return .sortEq v (← f i)
+  | .constLevels vs i => return .constLevels vs (← f i)
+  | .congProj s k i => return .congProj s k (← f i)
+  | .etaLam i => return .etaLam (← f i)
+  | .app i j => return .app (← f i) (← f j)
+  | .lam x i j => return .lam x (← f i) (← f j)
+  | .forallE x i j => return .forallE x (← f i) (← f j)
+  | .convJoin i j => return .convJoin (← f i) (← f j)
+  | .trans i j => return .trans (← f i) (← f j)
+  | .convType i j => return .convType (← f i) (← f j)
+  | .beta i j => return .beta (← f i) (← f j)
+  | .congApp i j => return .congApp (← f i) (← f j)
+  | .congLam x i j => return .congLam x (← f i) (← f j)
+  | .congForall x i j => return .congForall x (← f i) (← f j)
+  | .letE x i j k => return .letE x (← f i) (← f j) (← f k)
+  | .proofIrrel i j k => return .proofIrrel (← f i) (← f j) (← f k)
+
+def remapRuleIndices (remap : List (Nat × Nat)) (r : CompiledRule) : Option CompiledRule :=
+  r.mapPremises? (lookupBinding remap)
+
+/-- Cost of each node with everything below it, a node counted once per citation. -/
 def computeSubDagCosts (steps : List CompiledNode) : List Nat :=
   steps.foldl (fun acc n =>
-    let premSum := n.rule.premises.foldl (fun s idx => s + acc.getD idx 0) 0
-    acc ++ [compiledNodeCost n + premSum]) []
+    acc ++ [n.rule.premises.foldl (fun s i => s + acc.getD i 0) (compiledNodeCost n)]) []
 
-/-- Find the minimum-cost certified `Prop` derivation node proving `(ctx, Q)` in `steps`. -/
+/-- The cheapest node that proves the proposition `Q` in `ctx`. -/
 def findMinCostPropRep (env : TCtx) (steps : List CompiledNode) (costs : List Nat)
     (ctx : LCtx) (Q : Expr) : Option Nat :=
   if !isCertifiedProp env ctx Q then none
   else
-    let indexed := (List.range steps.length).zip steps
-    let best := indexed.foldl (fun (cur : Option (Nat × Nat)) (idx, node) =>
-      if node.ctx == ctx && node.expectedTy == Q then
+    let best := (steps.zipIdx).foldl (fun (cur : Option (Nat × Nat)) (node, idx) =>
+      if node.expectedTy == Q && node.ctx == ctx then
         let c := costs.getD idx (compiledNodeCost node)
         match cur with
         | none => some (idx, c)
@@ -2583,68 +696,53 @@ def findMinCostPropRep (env : TCtx) (steps : List CompiledNode) (costs : List Na
       else cur) none
     best.map Prod.fst
 
-def redirectPropPremisesArgs (env : TCtx) (steps : List CompiledNode) (costs : List Nat) :
-    List SpineArg → Expr → List SpineArg
-  | [], _ => []
-  | (.explicit argNode dj) :: rest, .forallE _ body =>
-    let newIdx :=
-      if body.bvarRange == 0 then
-        match steps[argNode]? with
-        | some argN => (findMinCostPropRep env steps costs argN.ctx argN.expectedTy).getD argNode
-        | none => argNode
-      else argNode
-    (.explicit newIdx dj) :: redirectPropPremisesArgs env steps costs rest (Expr.inst1 body (.bvar 0))
-  | .erased :: rest, .forallE _ body =>
-    .erased :: redirectPropPremisesArgs env steps costs rest (Expr.inst1 body (.bvar 0))
-  | rest, _ => rest
+/-- For each of `k` arguments of a head of type `P`, whether the rest of the type mentions it. -/
+def dependentArgs : Nat → Expr → List Bool
+  | 0, _ => []
+  | k + 1, .forallE _ body => (body.bvarRange != 0) :: dependentArgs k (Expr.inst1 body (.sort .zero))
+  | k + 1, _ => List.replicate (k + 1) true
 
-/-- Redirect non-dependent `Prop`-proof argument slots of a `CompiledRule` to their minimum-cost
-representative `p_min : Q`. -/
-def redirectPropPremises (env : TCtx) (steps : List CompiledNode) (costs : List Nat) :
-    CompiledRule → CompiledRule
+def headType (steps : List CompiledNode) (fn : Nat) : Expr :=
+  (steps[fn]?.map (·.expectedTy)).getD (.sort .zero)
+
+/-- Premises whose term the conclusion mentions, assuming nothing cites the conclusion's own term. -/
+def exactPremises (steps : List CompiledNode) : CompiledRule → List Nat
+  | .app fn arg => if (dependentArgs 1 (headType steps fn)).any id then [arg] else []
   | .spine sc =>
-    .spine { sc with args := redirectPropPremisesArgs env steps costs sc.args sc.piTy }
-  | .convJoin src join =>
-    match steps[src]? with
-    | some sN =>
-      let newSrc := (findMinCostPropRep env steps costs sN.ctx sN.expectedTy).getD src
-      .convJoin newSrc join
-    | none => .convJoin src join
+    (sc.args.zip (dependentArgs sc.args.length (headType steps sc.fnNode))).filterMap (fun
+      | (.explicit i, true) => some i
+      | _ => none)
+  | .lam _ d _ => [d]
+  | .letE _ d v _ => [d, v]
+  | .convJoin _ eq => [eq]
+  | r => r.premises
+
+/-- Nodes whose term must stay as it is: those a type or an equation mentions. -/
+def exactNodes (steps : List CompiledNode) : Array Bool :=
+  (steps.zipIdx).reverse.foldl (fun marks (n, i) =>
+    let ps := if marks.getD i false then n.rule.premises else exactPremises steps n.rule
+    ps.foldl (fun m p => m.set! p true) marks) (Array.replicate steps.length false)
+
+/-- Cite the cheapest proof of each proposition a rule takes as a premise it does not depend on. -/
+def redirectPropPremises (env : TCtx) (steps : List CompiledNode) (costs : List Nat)
+    (r : CompiledRule) : CompiledRule :=
+  let rep (i : Nat) : Nat :=
+    match steps[i]? with
+    | some n => (findMinCostPropRep env steps costs n.ctx n.expectedTy).getD i
+    | none => i
+  let exact := exactPremises steps r
+  match r with
+  | .app fn arg => .app (rep fn) (if exact.contains arg then arg else rep arg)
+  | .spine sc =>
+    .spine { sc with args := sc.args.map (fun
+      | .explicit i => .explicit (if exact.contains i then i else rep i)
+      | .erased => .erased) }
+  | .convJoin src eq => .convJoin (rep src) eq
+  | .lam x d b => .lam x d (rep b)
+  | .letE x d v b => .letE x d v (rep b)
   | r => r
 
-/-- Remap premise indices of a `CompiledRule` through `remap : List (Nat × Nat)`. -/
-def remapRuleIndices (remap : List (Nat × Nat)) : CompiledRule → Option CompiledRule
-  | .fvar x => some (.fvar x)
-  | .sort u => some (.sort u)
-  | .const c us => some (.const c us)
-  | .lit n => some (.lit n)
-  | .certCut cw => some (.certCut cw)
-  | .spine sc => do
-    let fn' ← lookupBinding remap sc.fnNode
-    let args' ← sc.args.mapM (fun a =>
-      match a with
-      | .erased => some .erased
-      | .explicit idx dj => (lookupBinding remap idx).map (fun idx' => .explicit idx' dj))
-    pure (.spine { sc with fnNode := fn', args := args' })
-  | .convJoin src j => (lookupBinding remap src).map (fun s' => .convJoin s' j)
-  | .lam x d ds b => do
-    let d' ← lookupBinding remap d
-    let b' ← lookupBinding remap b
-    pure (.lam x d' ds b')
-  | .forallE x d ds b bs => do
-    let d' ← lookupBinding remap d
-    let b' ← lookupBinding remap b
-    pure (.forallE x d' ds b' bs)
-  | .letE x d ds v vj b => do
-    let d' ← lookupBinding remap d
-    let v' ← lookupBinding remap v
-    let b' ← lookupBinding remap b
-    pure (.letE x d' ds v' vj b')
-  | .proj s i st sj stTy => (lookupBinding remap st).map (fun st' => .proj s i st' sj stTy)
-
-/- Post-order reachable DAG compaction with memoization (`remap`) so every reachable node (and
-at most `1` minimum-cost representative per unique `(ctx, Q : Prop)`) is emitted in valid `< me`
-topological order, pruning all dead duplicate sub-trees! -/
+/-- Copy the nodes reachable from `idx`, premises first, each once. -/
 def emitReachableDag (steps : List CompiledNode) :
     Nat → Nat → List CompiledNode → List (Nat × Nat) →
       Option (Nat × List CompiledNode × List (Nat × Nat))
@@ -2663,18 +761,15 @@ def emitReachableDag (steps : List CompiledNode) :
       let myNewIdx := out₁.length
       pure (myNewIdx, out₁ ++ [{ node with rule := rule' }], (idx, myNewIdx) :: remap₁)
 
-/-- Intern checked slots in topological order. The input indices start at
-zero. The output indices start after any reusable prefix. Only *identical*
-slots can share, including concrete arguments to dependent spines. Testing
-the term first avoids walking the context for most failed comparisons. -/
+/-- Renumber the nodes of `D`, whose judgements are `slots`, to follow the table `prior`. A judgement
+already present is cited. -/
 def internSlots? (prior slots : List DagSlot) (D : CompiledCert) : Option CompiledCert := do
   let mut seen := prior.toArray
   let mut remap : List (Nat × Nat) := []
   let mut out := #[]
   for s in slots, n in D.steps, i in [:D.steps.length] do
     let mut idx := seen.size
-    match seen.findIdx? (fun t =>
-        t.term? == s.term? && t.ty == s.ty && t.ctx == s.ctx) with
+    match seen.findIdx? (·.same s) with
     | some j => idx := j
     | none =>
       let rule ← remapRuleIndices remap n.rule
@@ -2688,8 +783,8 @@ def checkedRoot (env : TCtx) (cuts : ReflectionCutTable env) (D : CompiledCert) 
   let slots ← evalCompiledSteps env cuts [] D.steps
   slots[D.rootNode]?
 
-/-- The exact pass preserves even the proof expression when one is present.
-The checker replays the proposed DAG without consulting the intern table. -/
+/-- Merge the nodes of `D` with equal judgements. The root judgement, proof term included, is
+unchanged. -/
 def shareExact (env : TCtx) (cuts : ReflectionCutTable env) (D : CompiledCert) : CompiledCert :=
   match evalCompiledSteps env cuts [] D.steps with
   | none => D
@@ -2744,15 +839,15 @@ theorem shareExact_bounds (env : TCtx) (cuts : ReflectionCutTable env) (D : Comp
 #assert_std_axioms shareExact_checks
 #assert_std_axioms shareExact_bounds
 
-/-- **Pass 2 (`quotientPropDagWith` / `quotientPropDag`):**
-Replaces every proof sub-derivation of any certified proposition `Q : Prop` (`HasType env ctx Q (.sort 0)`)
-with a single shared reference to the minimum-cost derivation `p_min : Q` and prunes all dead
-duplicate sub-nodes. -/
+/-- Cite the cheapest proof of every proposition and drop what is no longer cited. Kept only if the
+result checks and costs no more. -/
 def quotientPropDagWith (env : TCtx) (cuts : ReflectionCutTable env) (Γ : LCtx)
     (D : CompiledCert) (T : Expr) : CompiledCert :=
   let costs := computeSubDagCosts D.steps
-  let redirectedSteps := D.steps.map (fun n =>
-    { n with rule := redirectPropPremises env D.steps costs n.rule })
+  let exact := exactNodes D.steps
+  let redirectedSteps := (D.steps.zipIdx).map (fun (n, i) =>
+    if exact.getD i true then n
+    else { n with rule := redirectPropPremises env D.steps costs n.rule })
   let newRootOld :=
     match D.steps[D.rootNode]? with
     | some rN => (findMinCostPropRep env D.steps costs rN.ctx rN.expectedTy).getD D.rootNode
@@ -2803,633 +898,97 @@ theorem quotientPropDag_cost_nonincreasing (env : TCtx) (Γ : LCtx) (D : Compile
     compiledCertCost (quotientPropDag env Γ D T) ≤ compiledCertCost D :=
   quotientPropDagWith_cost_nonincreasing env (ReflectionCutTable.empty env) Γ D T
 
-/-! ### Direct Unoptimized Baseline Lowering (`lowerBaselineDag` — Provably Complete & `cost ≤ tyCertCost`!) -/
+/-! ## Lowering that changes the proof -/
 
-theorem evalCompiledSteps_prefix (env : TCtx) (cuts : ReflectionCutTable env) :
-    ∀ (done : List DagSlot) (steps : List CompiledNode) (out : List DagSlot),
-      evalCompiledSteps env cuts done steps = some out →
-      out.length = done.length + steps.length ∧
-        ∀ i < done.length, out[i]? = done[i]?
-  | done, [], out, h => by
-    simp only [evalCompiledSteps, Option.some.injEq] at h
-    subst h
-    exact ⟨by simp, fun _ _ => rfl⟩
-  | done, n :: ns, out, h => by
-    simp only [evalCompiledSteps, Option.bind_eq_bind, Option.bind_eq_some_iff] at h
-    obtain ⟨slot, _, hrest⟩ := h
-    obtain ⟨hlen, hget⟩ := evalCompiledSteps_prefix env cuts (done ++ [slot]) ns out hrest
-    refine ⟨by simp at hlen; simp; omega, fun i hi => ?_⟩
-    rw [hget i (by simp; omega)]
-    exact List.getElem?_append_left hi
-
-theorem evalCompiledSteps_append (env : TCtx) (cuts : ReflectionCutTable env) :
-    ∀ (steps₁ steps₂ : List CompiledNode) (done mid : List DagSlot),
-      evalCompiledSteps env cuts done steps₁ = some mid →
-      evalCompiledSteps env cuts done (steps₁ ++ steps₂) =
-        evalCompiledSteps env cuts mid steps₂
-  | [], steps₂, done, mid, h => by
-    simp only [evalCompiledSteps, Option.some.injEq] at h
-    subst h; rfl
-  | n :: ns, steps₂, done, mid, h => by
-    simp only [evalCompiledSteps, Option.bind_eq_bind, Option.bind_eq_some_iff] at h
-    obtain ⟨slot, hnode, hrest⟩ := h
-    simp only [List.cons_append, evalCompiledSteps, hnode]
-    exact evalCompiledSteps_append env cuts ns steps₂ (done ++ [slot]) mid hrest
-
-/-- Baseline structural lowering of any `TyCert` into `CompiledNode`s (using `GuidedJoinCert` and
-1-arg `SpineCert`s). Serves as the unconditionally complete fallback & `≤ tyCertCost` upper bound! -/
-def lowerBaselineDag (env : TCtx) (Γ : LCtx) : TyCert → List CompiledNode → Option (List CompiledNode × Nat)
-  | .fvar x, acc =>
-    match checkTy env Γ (.fvar x) with
-    | some (_, ty) => some (acc ++ [⟨Γ, ty, .fvar x⟩], acc.length)
-    | none => none
-  | .sort u, acc =>
-    match checkTy env Γ (.sort u) with
-    | some (_, ty) => some (acc ++ [⟨Γ, ty, .sort u⟩], acc.length)
-    | none => none
-  | .const c us, acc =>
-    match checkTy env Γ (.const c us) with
-    | some (_, ty) => some (acc ++ [⟨Γ, ty, .const c us⟩], acc.length)
-    | none => none
-  | .lit k, acc =>
-    match checkTy env Γ (.lit k) with
-    | some (_, ty) => some (acc ++ [⟨Γ, ty, .lit k⟩], acc.length)
-    | none => none
-  | .app cf cpi ca cdom, acc => do
-    let (_, fTy) ← checkTy env Γ cf
-    let (q1, q2) ← checkConv env Γ cpi
-    let (aExpr, aTy) ← checkTy env Γ ca
-    let (s1, s2) ← checkConv env Γ cdom
-    if q1 = fTy ∧ s1 = aTy then
-      match q2 with
-      | .forallE A B =>
-        if s2 = A then
-          let (acc₁, fnIdx) ← lowerBaselineDag env Γ cf acc
-          let (acc₂, argIdx) ← lowerBaselineDag env Γ ca acc₁
-          let outTy := Expr.inst1 B aExpr
-          let sc : SpineCert := {
-            fnNode := fnIdx
-            piTy := .forallE A B
-            piJoin := .kernelConv cpi
-            args := [.explicit argIdx (.kernelConv cdom)]
-            resJoin := .join [] [] outTy
-          }
-          some (acc₂ ++ [⟨Γ, outTy, .spine sc⟩], acc₂.length)
-        else none
-      | _ => none
-    else none
-  | .lam x cA cs cb, acc => do
-    let (A, sA) ← checkTy env Γ cA
-    let (q1, q2) ← checkConv env Γ cs
-    let (_, B) ← checkTy env (.cdecl x A :: Γ) cb
-    if Γ.fresh x = true ∧ q1 = sA then
-      match q2 with
-      | .sort _ =>
-        let (acc₁, domIdx) ← lowerBaselineDag env Γ cA acc
-        let (acc₂, bodyIdx) ← lowerBaselineDag env (.cdecl x A :: Γ) cb acc₁
-        let outTy := Expr.forallE A (Expr.abstractAt x 0 B)
-        some (acc₂ ++ [⟨Γ, outTy, .lam x domIdx (.kernelConv cs) bodyIdx⟩], acc₂.length)
-      | _ => none
-    else none
-  | .forallE x cA cs cB cs₂, acc => do
-    let (A, sA) ← checkTy env Γ cA
-    let (q1, q2) ← checkConv env Γ cs
-    let (_, sB) ← checkTy env (.cdecl x A :: Γ) cB
-    let (s1, s2) ← checkConv env (.cdecl x A :: Γ) cs₂
-    if Γ.fresh x = true ∧ q1 = sA ∧ s1 = sB then
-      match q2, s2 with
-      | .sort u, .sort v =>
-        let (acc₁, domIdx) ← lowerBaselineDag env Γ cA acc
-        let (acc₂, bodyIdx) ← lowerBaselineDag env (.cdecl x A :: Γ) cB acc₁
-        let outTy := Expr.sort (.imax u v)
-        some (acc₂ ++ [⟨Γ, outTy, .forallE x domIdx (.kernelConv cs) bodyIdx (.kernelConv cs₂)⟩],
-          acc₂.length)
-      | _, _ => none
-    else none
-  | .letE x cA cs cv cvA cb, acc => do
-    let (A, sA) ← checkTy env Γ cA
-    let (q1, q2) ← checkConv env Γ cs
-    let (v, vTy) ← checkTy env Γ cv
-    let (t1, t2) ← checkConv env Γ cvA
-    let (_, B) ← checkTy env (.ldecl x A v :: Γ) cb
-    if Γ.fresh x = true ∧ q1 = sA ∧ t1 = vTy ∧ t2 = A then
-      match q2 with
-      | .sort _ =>
-        let (acc₁, domIdx) ← lowerBaselineDag env Γ cA acc
-        let (acc₂, valIdx) ← lowerBaselineDag env Γ cv acc₁
-        let (acc₃, bodyIdx) ← lowerBaselineDag env (.ldecl x A v :: Γ) cb acc₂
-        let outTy := Expr.inst1 (Expr.abstractAt x 0 B) v
-        some (acc₃ ++ [⟨Γ, outTy, .letE x domIdx (.kernelConv cs) valIdx (.kernelConv cvA) bodyIdx⟩],
-          acc₃.length)
-      | _ => none
-    else none
-  | .proj s i ce cs, acc => do
-    let (e, eTy) ← checkTy env Γ ce
-    let (q1, q2) ← checkConv env Γ cs
-    if q1 = eTy then
-      match Expr.getAppFnArgs q2 with
-      | (.const s' us, params) =>
-        if s' = s then
-          match projType env.env s us params e i with
-          | some F =>
-            let (acc₁, stIdx) ← lowerBaselineDag env Γ ce acc
-            some (acc₁ ++ [⟨Γ, F, .proj s i stIdx (.kernelConv cs) q2⟩], acc₁.length)
-          | none => none
-        else none
-      | _ => none
-    else none
-  | .conv c cc, acc => do
-    let (_, ty₀) ← checkTy env Γ c
-    let (q1, q2) ← checkConv env Γ cc
-    if q1 = ty₀ then
-      let (acc₁, srcIdx) ← lowerBaselineDag env Γ c acc
-      some (acc₁ ++ [⟨Γ, q2, .convJoin srcIdx (.kernelConv cc)⟩], acc₁.length)
-    else none
-
-/-- Baseline structural completeness theorem (`lowerBaselineDag_complete`). -/
-theorem lowerBaselineDag_complete (env : TCtx) (cuts : ReflectionCutTable env) :
-    ∀ (c : TyCert) (Γ : LCtx) (e A : Expr) (acc : List CompiledNode) (done : List DagSlot),
-      checkTy env Γ c = some (e, A) →
-      evalCompiledSteps env cuts [] acc = some done →
-      ∃ (outSteps : List CompiledNode) (idx : Nat) (outSlots : List DagSlot),
-        lowerBaselineDag env Γ c acc = some (outSteps, idx) ∧
-        (∃ extra, outSteps = acc ++ extra) ∧
-        evalCompiledSteps env cuts [] outSteps = some outSlots ∧
-        outSlots[idx]? = some ⟨Γ, some e, A⟩
-  | .fvar x, Γ, e, A, acc, done, h, heval => by
-    have horig := h
-    unfold checkTy at h
-    split at h <;> (try contradiction)
-    rename_i d hd
-    split at h <;> (try contradiction)
-    rename_i hid
-    simp only [Option.some.injEq, Prod.mk.injEq] at h
-    obtain ⟨rfl, rfl⟩ := h
-    obtain ⟨hlen, _⟩ := evalCompiledSteps_prefix env cuts [] acc done heval
-    simp only [List.length_nil, Nat.zero_add] at hlen
-    refine ⟨acc ++ [⟨Γ, d.ty, .fvar x⟩], acc.length, done ++ [⟨Γ, some (.fvar x), d.ty⟩], ?_, ⟨[_], rfl⟩, ?_, ?_⟩
-    · simp [lowerBaselineDag, horig]
-    · rw [evalCompiledSteps_append env cuts acc _ [] done heval]
-      simp [evalCompiledSteps, evalCompiledNode, hd, hid]
-    · rw [← hlen, List.getElem?_append_right (Nat.le_refl _), Nat.sub_self]; rfl
-  | .sort u, Γ, e, A, acc, done, h, heval => by
-    have horig := h
-    unfold checkTy at h
-    split at h <;> (try contradiction)
-    rename_i hu
-    simp only [Option.some.injEq, Prod.mk.injEq] at h; obtain ⟨rfl, rfl⟩ := h
-    obtain ⟨hlen, _⟩ := evalCompiledSteps_prefix env cuts [] acc done heval
-    simp only [List.length_nil, Nat.zero_add] at hlen
-    refine ⟨acc ++ [⟨Γ, .sort (.succ u), .sort u⟩], acc.length,
-      done ++ [⟨Γ, some (.sort u), .sort (.succ u)⟩], ?_, ⟨[_], rfl⟩, ?_, ?_⟩
-    · simp [lowerBaselineDag, horig]
-    · rw [evalCompiledSteps_append env cuts acc _ [] done heval]
-      simp [evalCompiledSteps, evalCompiledNode, hu]
-    · rw [← hlen, List.getElem?_append_right (Nat.le_refl _), Nat.sub_self]; rfl
-  | .const c us, Γ, e, A, acc, done, h, heval => by
-    have horig := h
-    unfold checkTy at h
-    split at h <;> (try contradiction)
-    rename_i ci hci
-    split at h <;> (try contradiction)
-    rename_i hc
-    simp only [Option.some.injEq, Prod.mk.injEq] at h; obtain ⟨rfl, rfl⟩ := h
-    obtain ⟨hlen, _⟩ := evalCompiledSteps_prefix env cuts [] acc done heval
-    simp only [List.length_nil, Nat.zero_add] at hlen
-    refine ⟨acc ++ [⟨Γ, ci.type.instLevels ci.lparams us, .const c us⟩], acc.length,
-      done ++ [⟨Γ, some (.const c us), ci.type.instLevels ci.lparams us⟩], ?_, ⟨[_], rfl⟩, ?_, ?_⟩
-    · simp [lowerBaselineDag, horig]
-    · rw [evalCompiledSteps_append env cuts acc _ [] done heval]
-      simp [evalCompiledSteps, evalCompiledNode, hci, hc.1, hc.2]
-    · rw [← hlen, List.getElem?_append_right (Nat.le_refl _), Nat.sub_self]; rfl
-  | .lit k, Γ, e, A, acc, done, h, heval => by
-    have horig := h
-    unfold checkTy at h
-    split at h <;> (try contradiction)
-    rename_i nat z sc hn
-    simp only [Option.some.injEq, Prod.mk.injEq] at h; obtain ⟨rfl, rfl⟩ := h
-    obtain ⟨hlen, _⟩ := evalCompiledSteps_prefix env cuts [] acc done heval
-    simp only [List.length_nil, Nat.zero_add] at hlen
-    refine ⟨acc ++ [⟨Γ, .const nat [], .lit k⟩], acc.length,
-      done ++ [⟨Γ, some (.lit (.natVal k)), .const nat []⟩], ?_, ⟨[_], rfl⟩, ?_, ?_⟩
-    · simp [lowerBaselineDag, horig]
-    · rw [evalCompiledSteps_append env cuts acc _ [] done heval]
-      simp [evalCompiledSteps, evalCompiledNode, hn]
-    · rw [← hlen, List.getElem?_append_right (Nat.le_refl _), Nat.sub_self]; rfl
-  | .app cf cpi ca cdom, Γ, e, A, acc, done, h, heval => by
-    simp only [checkTy, Option.bind_eq_bind, Option.bind_eq_some_iff] at h
-    obtain ⟨⟨fExpr, fTy⟩, hcf, ⟨q1, q2⟩, hcpi, ⟨aExpr, aTy⟩, hca, ⟨s1, s2⟩, hcdom, hrest⟩ := h
-    split at hrest <;> (try contradiction)
-    rename_i heq1
-    split at hrest <;> (try contradiction)
-    rename_i dom body hq2
-    split at hrest <;> (try contradiction)
-    rename_i hs2
-    dsimp only at heq1 hq2 hs2
-    simp only [Option.some.injEq, Prod.mk.injEq] at hrest
-    obtain ⟨rfl, rfl⟩ := hrest
-    obtain ⟨acc₁, fnIdx, slots₁, hL1, ⟨ex₁, hex₁⟩, hev₁, hget₁⟩ :=
-      lowerBaselineDag_complete env cuts cf Γ fExpr fTy acc done hcf heval
-    obtain ⟨acc₂, argIdx, slots₂, hL2, ⟨ex₂, hex₂⟩, hev₂, hget₂⟩ :=
-      lowerBaselineDag_complete env cuts ca Γ aExpr aTy acc₁ slots₁ hca hev₁
-    have hev₁₂ : evalCompiledSteps env cuts slots₁ ex₂ = some slots₂ := by
-      have happ := evalCompiledSteps_append env cuts acc₁ ex₂ [] slots₁ hev₁
-      rw [← hex₂] at happ; rw [← happ]; exact hev₂
-    obtain ⟨_, hpref₁₂⟩ := evalCompiledSteps_prefix env cuts slots₁ ex₂ slots₂ hev₁₂
-    have hfnlt : fnIdx < slots₁.length := (List.getElem?_eq_some_iff.mp hget₁).1
-    have hget₁_in_₂ : slots₂[fnIdx]? = some ⟨Γ, some fExpr, fTy⟩ := by
-      rw [hpref₁₂ fnIdx hfnlt]; exact hget₁
-    obtain ⟨hlenAcc₂, _⟩ := evalCompiledSteps_prefix env cuts [] acc₂ slots₂ hev₂
-    simp only [List.length_nil, Nat.zero_add] at hlenAcc₂
-    let outTy := Expr.inst1 body aExpr
-    let sc : SpineCert := {
-      fnNode := fnIdx
-      piTy := .forallE dom body
-      piJoin := .kernelConv cpi
-      args := [.explicit argIdx (.kernelConv cdom)]
-      resJoin := .join [] [] outTy
-    }
-    have hnode : evalCompiledNode env cuts slots₂ ⟨Γ, outTy, .spine sc⟩ =
-        some ⟨Γ, some (.app fExpr aExpr), outTy⟩ := by
-      simp [evalCompiledNode, checkSpine, sc, SpineArg.isErased, hget₁_in_₂,
-        checkGuidedJoin, hcpi, heq1.1, hq2, peekPiBody, walkSpineArgs, hget₂, hcdom,
-        heq1.2, hs2, applyRedSteps, outTy]
-    refine ⟨acc₂ ++ [⟨Γ, outTy, .spine sc⟩], acc₂.length,
-      slots₂ ++ [⟨Γ, some (.app fExpr aExpr), outTy⟩], ?_,
-      ⟨ex₁ ++ ex₂ ++ [⟨Γ, outTy, .spine sc⟩], by simp [hex₂, hex₁, List.append_assoc]⟩, ?_, ?_⟩
-    · simp [lowerBaselineDag, hcf, hcpi, hca, hcdom, heq1.1, heq1.2, hq2, hs2, hL1, hL2, sc, outTy]
-    · rw [evalCompiledSteps_append env cuts acc₂ _ [] slots₂ hev₂]
-      simp [evalCompiledSteps, hnode]
-    · rw [← hlenAcc₂, List.getElem?_append_right (Nat.le_refl _), Nat.sub_self]; rfl
-  | .lam x cA cs cb, Γ, e, T_out, acc, done, h, heval => by
-    simp only [checkTy, Option.bind_eq_bind, Option.bind_eq_some_iff] at h
-    obtain ⟨⟨A, sA⟩, hcA, ⟨q1, q2⟩, hcs, ⟨b, B⟩, hcb, hrest⟩ := h
-    split at hrest <;> (try contradiction)
-    rename_i hc
-    split at hrest <;> (try contradiction)
-    rename_i u hq2
-    dsimp only at hc hq2
-    simp only [Option.some.injEq, Prod.mk.injEq] at hrest; obtain ⟨rfl, rfl⟩ := hrest
-    obtain ⟨acc₁, domIdx, slots₁, hL1, ⟨ex₁, hex₁⟩, hev₁, hget₁⟩ :=
-      lowerBaselineDag_complete env cuts cA Γ A sA acc done hcA heval
-    obtain ⟨acc₂, bodyIdx, slots₂, hL2, ⟨ex₂, hex₂⟩, hev₂, hget₂⟩ :=
-      lowerBaselineDag_complete env cuts cb (.cdecl x A :: Γ) b B acc₁ slots₁ hcb hev₁
-    have hev₁₂ : evalCompiledSteps env cuts slots₁ ex₂ = some slots₂ := by
-      have happ := evalCompiledSteps_append env cuts acc₁ ex₂ [] slots₁ hev₁
-      rw [← hex₂] at happ; rw [← happ]; exact hev₂
-    obtain ⟨_, hpref₁₂⟩ := evalCompiledSteps_prefix env cuts slots₁ ex₂ slots₂ hev₁₂
-    have hget₁_in_₂ : slots₂[domIdx]? = some ⟨Γ, some A, sA⟩ := by
-      rw [hpref₁₂ domIdx (List.getElem?_eq_some_iff.mp hget₁).1]; exact hget₁
-    obtain ⟨hlenAcc₂, _⟩ := evalCompiledSteps_prefix env cuts [] acc₂ slots₂ hev₂
-    simp only [List.length_nil, Nat.zero_add] at hlenAcc₂
-    let outTy := Expr.forallE A (Expr.abstractAt x 0 B)
-    have hnode : evalCompiledNode env cuts slots₂
-        ⟨Γ, outTy, .lam x domIdx (.kernelConv cs) bodyIdx⟩ =
-        some ⟨Γ, some (.lam A (Expr.abstractAt x 0 b)), outTy⟩ := by
-      simp [evalCompiledNode, hget₁_in_₂, checkReducesToSort, hcs, hc.2, hq2, hget₂, hc.1, outTy]
-    refine ⟨acc₂ ++ [⟨Γ, outTy, .lam x domIdx (.kernelConv cs) bodyIdx⟩], acc₂.length,
-      slots₂ ++ [⟨Γ, some (.lam A (Expr.abstractAt x 0 b)), outTy⟩], ?_,
-      ⟨ex₁ ++ ex₂ ++ [⟨Γ, outTy, .lam x domIdx (.kernelConv cs) bodyIdx⟩],
-        by simp [hex₂, hex₁, List.append_assoc]⟩, ?_, ?_⟩
-    · simp [lowerBaselineDag, hcA, hcs, hcb, hc.1, hc.2, hq2, hL1, hL2, outTy]
-    · rw [evalCompiledSteps_append env cuts acc₂ _ [] slots₂ hev₂]
-      simp [evalCompiledSteps, hnode]
-    · rw [← hlenAcc₂, List.getElem?_append_right (Nat.le_refl _), Nat.sub_self]; rfl
-  | .forallE x cA cs cB cs₂, Γ, e, T_out, acc, done, h, heval => by
-    simp only [checkTy, Option.bind_eq_bind, Option.bind_eq_some_iff] at h
-    obtain ⟨⟨A, sA⟩, hcA, ⟨q1, q2⟩, hcs, ⟨B, sB⟩, hcB, ⟨s1, s2⟩, hcs₂, hrest⟩ := h
-    split at hrest <;> (try contradiction)
-    rename_i hc
-    split at hrest <;> (try contradiction)
-    rename_i u v hq2 hs2
-    dsimp only at hc hq2 hs2
-    simp only [Option.some.injEq, Prod.mk.injEq] at hrest; obtain ⟨rfl, rfl⟩ := hrest
-    obtain ⟨acc₁, domIdx, slots₁, hL1, ⟨ex₁, hex₁⟩, hev₁, hget₁⟩ :=
-      lowerBaselineDag_complete env cuts cA Γ A sA acc done hcA heval
-    obtain ⟨acc₂, bodyIdx, slots₂, hL2, ⟨ex₂, hex₂⟩, hev₂, hget₂⟩ :=
-      lowerBaselineDag_complete env cuts cB (.cdecl x A :: Γ) B sB acc₁ slots₁ hcB hev₁
-    have hev₁₂ : evalCompiledSteps env cuts slots₁ ex₂ = some slots₂ := by
-      have happ := evalCompiledSteps_append env cuts acc₁ ex₂ [] slots₁ hev₁
-      rw [← hex₂] at happ; rw [← happ]; exact hev₂
-    obtain ⟨_, hpref₁₂⟩ := evalCompiledSteps_prefix env cuts slots₁ ex₂ slots₂ hev₁₂
-    have hget₁_in_₂ : slots₂[domIdx]? = some ⟨Γ, some A, sA⟩ := by
-      rw [hpref₁₂ domIdx (List.getElem?_eq_some_iff.mp hget₁).1]; exact hget₁
-    obtain ⟨hlenAcc₂, _⟩ := evalCompiledSteps_prefix env cuts [] acc₂ slots₂ hev₂
-    simp only [List.length_nil, Nat.zero_add] at hlenAcc₂
-    let outTy := Expr.sort (.imax u v)
-    have hnode : evalCompiledNode env cuts slots₂
-        ⟨Γ, outTy, .forallE x domIdx (.kernelConv cs) bodyIdx (.kernelConv cs₂)⟩ =
-        some ⟨Γ, some (.forallE A (Expr.abstractAt x 0 B)), outTy⟩ := by
-      simp [evalCompiledNode, hget₁_in_₂, checkReducesToSort, hcs, hc.2.1, hq2, hget₂, hcs₂,
-        hc.2.2, hs2, hc.1, outTy]
-    refine ⟨acc₂ ++ [⟨Γ, outTy, .forallE x domIdx (.kernelConv cs) bodyIdx (.kernelConv cs₂)⟩],
-      acc₂.length, slots₂ ++ [⟨Γ, some (.forallE A (Expr.abstractAt x 0 B)), outTy⟩], ?_,
-      ⟨ex₁ ++ ex₂ ++ [⟨Γ, outTy, .forallE x domIdx (.kernelConv cs) bodyIdx (.kernelConv cs₂)⟩],
-        by simp [hex₂, hex₁, List.append_assoc]⟩, ?_, ?_⟩
-    · simp [lowerBaselineDag, hcA, hcs, hcB, hcs₂, hc.1, hc.2.1, hc.2.2, hq2, hs2, hL1, hL2, outTy]
-    · rw [evalCompiledSteps_append env cuts acc₂ _ [] slots₂ hev₂]
-      simp [evalCompiledSteps, hnode]
-    · rw [← hlenAcc₂, List.getElem?_append_right (Nat.le_refl _), Nat.sub_self]; rfl
-  | .letE x cA cs cv cvA cb, Γ, e, T_out, acc, done, h, heval => by
-    simp only [checkTy, Option.bind_eq_bind, Option.bind_eq_some_iff] at h
-    obtain ⟨⟨A, sA⟩, hcA, ⟨q1, q2⟩, hcs, ⟨v, vTy⟩, hcv, ⟨t1, t2⟩, hcvA, ⟨b, B⟩, hcb, hrest⟩ := h
-    split at hrest <;> (try contradiction)
-    rename_i hc
-    split at hrest <;> (try contradiction)
-    rename_i u hq2
-    dsimp only at hc hq2
-    simp only [Option.some.injEq, Prod.mk.injEq] at hrest; obtain ⟨rfl, rfl⟩ := hrest
-    obtain ⟨acc₁, domIdx, slots₁, hL1, ⟨ex₁, hex₁⟩, hev₁, hget₁⟩ :=
-      lowerBaselineDag_complete env cuts cA Γ A sA acc done hcA heval
-    obtain ⟨acc₂, valIdx, slots₂, hL2, ⟨ex₂, hex₂⟩, hev₂, hget₂⟩ :=
-      lowerBaselineDag_complete env cuts cv Γ v vTy acc₁ slots₁ hcv hev₁
-    obtain ⟨acc₃, bodyIdx, slots₃, hL3, ⟨ex₃, hex₃⟩, hev₃, hget₃⟩ :=
-      lowerBaselineDag_complete env cuts cb (.ldecl x A v :: Γ) b B acc₂ slots₂ hcb hev₂
-    have hev₁₂ : evalCompiledSteps env cuts slots₁ ex₂ = some slots₂ := by
-      have happ := evalCompiledSteps_append env cuts acc₁ ex₂ [] slots₁ hev₁
-      rw [← hex₂] at happ; rw [← happ]; exact hev₂
-    have hev₂₃ : evalCompiledSteps env cuts slots₂ ex₃ = some slots₃ := by
-      have happ := evalCompiledSteps_append env cuts acc₂ ex₃ [] slots₂ hev₂
-      rw [← hex₃] at happ; rw [← happ]; exact hev₃
-    obtain ⟨_, hpref₁₂⟩ := evalCompiledSteps_prefix env cuts slots₁ ex₂ slots₂ hev₁₂
-    obtain ⟨_, hpref₂₃⟩ := evalCompiledSteps_prefix env cuts slots₂ ex₃ slots₃ hev₂₃
-    have hget₂_in_₃ : slots₃[valIdx]? = some ⟨Γ, some v, vTy⟩ := by
-      rw [hpref₂₃ valIdx (List.getElem?_eq_some_iff.mp hget₂).1]; exact hget₂
-    have hget₁_in_₂ : slots₂[domIdx]? = some ⟨Γ, some A, sA⟩ := by
-      rw [hpref₁₂ domIdx (List.getElem?_eq_some_iff.mp hget₁).1]; exact hget₁
-    have hget₁_in_₃ : slots₃[domIdx]? = some ⟨Γ, some A, sA⟩ := by
-      rw [hpref₂₃ domIdx (List.getElem?_eq_some_iff.mp hget₁_in_₂).1]; exact hget₁_in_₂
-    obtain ⟨hlenAcc₃, _⟩ := evalCompiledSteps_prefix env cuts [] acc₃ slots₃ hev₃
-    simp only [List.length_nil, Nat.zero_add] at hlenAcc₃
-    let outTy := Expr.inst1 (Expr.abstractAt x 0 B) v
-    have hnode : evalCompiledNode env cuts slots₃
-        ⟨Γ, outTy, .letE x domIdx (.kernelConv cs) valIdx (.kernelConv cvA) bodyIdx⟩ =
-        some ⟨Γ, some (.letE A v (Expr.abstractAt x 0 b)), outTy⟩ := by
-      simp [evalCompiledNode, hget₁_in_₃, hget₂_in_₃, hget₃, checkReducesToSort, hcs,
-        hc.2.1, hq2, checkGuidedJoin, hcvA, hc.2.2.1, hc.2.2.2, hc.1, outTy]
-    refine ⟨acc₃ ++ [⟨Γ, outTy, .letE x domIdx (.kernelConv cs) valIdx (.kernelConv cvA) bodyIdx⟩],
-      acc₃.length, slots₃ ++ [⟨Γ, some (.letE A v (Expr.abstractAt x 0 b)), outTy⟩], ?_,
-      ⟨ex₁ ++ ex₂ ++ ex₃ ++ [⟨Γ, outTy, .letE x domIdx (.kernelConv cs) valIdx (.kernelConv cvA) bodyIdx⟩],
-        by simp [hex₃, hex₂, hex₁, List.append_assoc]⟩, ?_, ?_⟩
-    · simp [lowerBaselineDag, hcA, hcs, hcv, hcvA, hcb, hc.1, hc.2.1, hc.2.2.1, hc.2.2.2,
-        hq2, hL1, hL2, hL3, outTy]
-    · rw [evalCompiledSteps_append env cuts acc₃ _ [] slots₃ hev₃]
-      simp [evalCompiledSteps, hnode]
-    · rw [← hlenAcc₃, List.getElem?_append_right (Nat.le_refl _), Nat.sub_self]; rfl
-  | .proj s i ce cs, Γ, e, T_out, acc, done, h, heval => by
-    simp only [checkTy, Option.bind_eq_bind, Option.bind_eq_some_iff] at h
-    obtain ⟨⟨e₀, eTy⟩, hce, ⟨q1, q2⟩, hcs, hrest⟩ := h
-    split at hrest <;> (try contradiction)
-    rename_i hq1
-    split at hrest <;> (try contradiction)
-    rename_i s' us params hsp
-    split at hrest <;> (try contradiction)
-    rename_i hs'; subst hs'
-    dsimp only at hq1 hsp
-    simp only [Option.map_eq_some_iff] at hrest
-    obtain ⟨F, hF, heq⟩ := hrest
-    simp only [Prod.mk.injEq] at heq; obtain ⟨rfl, rfl⟩ := heq
-    obtain ⟨acc₁, stIdx, slots₁, hL1, ⟨ex₁, hex₁⟩, hev₁, hget₁⟩ :=
-      lowerBaselineDag_complete env cuts ce Γ e₀ eTy acc done hce heval
-    obtain ⟨hlenAcc₁, _⟩ := evalCompiledSteps_prefix env cuts [] acc₁ slots₁ hev₁
-    simp only [List.length_nil, Nat.zero_add] at hlenAcc₁
-    have hnode : evalCompiledNode env cuts slots₁ ⟨Γ, F, .proj s' i stIdx (.kernelConv cs) q2⟩ =
-        some ⟨Γ, some (.proj s' i e₀), F⟩ := by
-      simp [evalCompiledNode, hget₁, checkGuidedJoin, hcs, hq1, hsp, hF]
-    refine ⟨acc₁ ++ [⟨Γ, F, .proj s' i stIdx (.kernelConv cs) q2⟩], acc₁.length,
-      slots₁ ++ [⟨Γ, some (.proj s' i e₀), F⟩], ?_,
-      ⟨ex₁ ++ [_], by rw [hex₁, List.append_assoc]⟩, ?_, ?_⟩
-    · simp [lowerBaselineDag, hce, hcs, hq1, hsp, hF, hL1]
-    · rw [evalCompiledSteps_append env cuts acc₁ _ [] slots₁ hev₁]
-      simp [evalCompiledSteps, hnode]
-    · rw [← hlenAcc₁, List.getElem?_append_right (Nat.le_refl _), Nat.sub_self]; rfl
-  | .conv c cc, Γ, e, T_out, acc, done, h, heval => by
-    simp only [checkTy, Option.bind_eq_bind, Option.bind_eq_some_iff] at h
-    obtain ⟨⟨e₀, ty₀⟩, hc, ⟨q1, q2⟩, hcc, hrest⟩ := h
-    split at hrest <;> (try contradiction)
-    rename_i hq1
-    dsimp only at hq1
-    simp only [Option.some.injEq, Prod.mk.injEq] at hrest; obtain ⟨rfl, rfl⟩ := hrest
-    obtain ⟨acc₁, srcIdx, slots₁, hL1, ⟨ex₁, hex₁⟩, hev₁, hget₁⟩ :=
-      lowerBaselineDag_complete env cuts c Γ e₀ ty₀ acc done hc heval
-    obtain ⟨hlenAcc₁, _⟩ := evalCompiledSteps_prefix env cuts [] acc₁ slots₁ hev₁
-    simp only [List.length_nil, Nat.zero_add] at hlenAcc₁
-    have hnode : evalCompiledNode env cuts slots₁ ⟨Γ, q2, .convJoin srcIdx (.kernelConv cc)⟩ =
-        some ⟨Γ, some e₀, q2⟩ := by
-      simp [evalCompiledNode, hget₁, checkGuidedJoin, hcc, hq1]
-    refine ⟨acc₁ ++ [⟨Γ, q2, .convJoin srcIdx (.kernelConv cc)⟩], acc₁.length,
-      slots₁ ++ [⟨Γ, some e₀, q2⟩], ?_,
-      ⟨ex₁ ++ [_], by rw [hex₁, List.append_assoc]⟩, ?_, ?_⟩
-    · simp [lowerBaselineDag, hc, hcc, hq1, hL1]
-    · rw [evalCompiledSteps_append env cuts acc₁ _ [] slots₁ hev₁]
-      simp [evalCompiledSteps, hnode]
-    · rw [← hlenAcc₁, List.getElem?_append_right (Nat.le_refl _), Nat.sub_self]; rfl
-
-/-! ### Optimized N-ary `LF_i` Spine + `GuidedJoin` + `CertCut` Lowering (`lowerOptimizedDag`) -/
-
-/-- Unroll a curried `TyCert.app` spine `((f a₁) … aₖ)` into `(headCert, [(cpi₁, ca₁, cdom₁), …])`. -/
-def collectAppSpine : TyCert → TyCert × List (ConvCert × TyCert × ConvCert)
-  | .app cf cpi ca cdom =>
+/-- Head and arguments of a chain of applications, outermost argument last. -/
+def collectAppSpine : TyCert → TyCert × List TyCert
+  | .app cf ca =>
     let (hd, rest) := collectAppSpine cf
-    (hd, rest ++ [(cpi, ca, cdom)])
+    (hd, rest ++ [ca])
   | c => (c, [])
 
-/-- Walk a `k`-argument curried spine when all intermediate `cpi` conversions are reflexive over a
-direct `k`-ary Pi telescope `piTy`: computes `(argExpr, argCert, argTy, instDom, domConv)` for each
-argument so implicit prefix arguments can be erased via `matchCodomain`! -/
-def extractDirectPiArgs (env : TCtx) (Γ : LCtx) (curPi : Expr)
-    (spine : List (ConvCert × TyCert × ConvCert)) :
-    Option (List (Expr × TyCert × Expr × Expr × ConvCert) × Expr) :=
-  match spine, curPi with
-  | [], curPi => some ([], curPi)
-  | (cpi, ca, cdom) :: rest, .forallE dom body => do
-    let (q1, q2) ← checkConv env Γ cpi
-    guard (q1 = .forallE dom body ∧ q2 = .forallE dom body)
-    let (aExpr, aTy) ← checkTy env Γ ca
-    let (s1, s2) ← checkConv env Γ cdom
-    guard (s1 = aTy ∧ s2 = dom)
-    let (tail, finalCod) ← extractDirectPiArgs env Γ (Expr.inst1 body aExpr) rest
-    pure ((aExpr, ca, aTy, dom, cdom) :: tail, finalCod)
-  | _ :: _, _ => none
-termination_by structural spine
+/-- Which arguments of a head of type `P` the checker can recover from the goal. -/
+def erasableArgs (env : TCtx) (Γ : LCtx) (P : Expr) (args : List Expr) (goal : Expr) : List Bool :=
+  match (peekPiBody args.length P).bind (fun cod => matchCodomain args.length 0 cod goal []) with
+  | none => args.map (fun _ => false)
+  | some bindings => go bindings 0 P args
+where
+  go (bindings : List (Nat × Expr)) : Nat → Expr → List Expr → List Bool
+    | idx, .forallE dom body, a :: rest =>
+      (lookupBinding bindings idx == some a && checkInferredArgType env Γ a dom) ::
+        go bindings (idx + 1) (Expr.inst1 body a) rest
+    | _, _, rest => rest.map (fun _ => false)
 
-/-- Lower an optimized `TyCert` into a `CompiledCert` DAG, applying:
-- **Pass 4 (`CertCut`)**: replaces any closed goal in `cuts` with a 1-node `.certCut cw`!
-- **Pass 3A (`SpineCert`)**: collapses curried `k`-ary application spines into 1 `.spine` node and
-  erases all implicit prefix/parameter arguments uniquely determined by `matchCodomain`!
-- **Pass 3B (`GuidedJoinCert`)**: synthesizes shortest-join `(stepsL, stepsR, commonNF)` scripts!
-- **Memoized DAG node sharing**: reuses existing `(Γ, term?, expectedTy)` / `(Γ, Prop)` handles! -/
+/-- A goal needs no derivation when a cut accepts it, or when it is a proposition the table already
+proves in this context. -/
+def knownGoal? {env : TCtx} (cuts : ReflectionCutTable env) (Γ : LCtx) (goal : Expr) (B : Build) :
+    Option (Build × Nat) :=
+  let cut : Option (Build × Nat) := do
+    guard Γ.isEmpty
+    let w ← cuts.extractCert? goal
+    B.push cuts Γ goal (.certCut w)
+  match cut with
+  | some r => some r
+  | none =>
+    match B.slots.findIdx? (fun s => s.ty == goal && s.ctx == Γ) with
+    | some i => if isCertifiedProp env Γ goal then some (B, i) else none
+    | none => none
+
+/-- Prove the type of `c` in the table `B`, reusing proofs of propositions, cutting goals the
+reflection table decides, and erasing recoverable arguments. Domains, `let` values and conversions
+are lowered exactly. If the result is not a proof of the goal, for example because a type depends on
+a proof that was replaced, `c` itself is lowered exactly. -/
 def lowerOptimizedDag (env : TCtx) (cuts : ReflectionCutTable env) :
-    Nat → LCtx → TyCert → List CompiledNode → Option (List CompiledNode × Nat)
-  | 0, _, _, _ => none
-  | fuel + 1, Γ, c, acc => do
-    let (_, expectedTy) ← checkTy env Γ c
-    -- Pass 4: Check for `O(1)` computational reflection cut (`CertCut`)!
-    if Γ.isEmpty then
-      match cuts.extractCert? expectedTy with
-      | some cw =>
-        if cuts.fastCheck expectedTy cw then
-          let existing := (List.range acc.length).find? fun idx =>
-            match acc[idx]? with
-            | some n => n.ctx == [] && n.expectedTy == expectedTy
-            | none => false
-          match existing with
-          | some idx => return (acc, idx)
-          | none => return (acc ++ [⟨[], expectedTy, .certCut cw⟩], acc.length)
-        else pure ()
-      | none => pure ()
-    else pure ()
-    -- Early `Prop`-sharing during lowering: if `(Γ, expectedTy)` is a certified `Prop` already in `acc`, reuse it!
-    if isCertifiedProp env Γ expectedTy then
-      match (List.range acc.length).find? (fun idx =>
-        match acc[idx]? with
-        | some n => n.ctx == Γ && n.expectedTy == expectedTy
-        | none => false) with
-      | some idx => return (acc, idx)
-      | none => pure ()
-    else pure ()
-    -- Peel outer `.conv` if any so `((f a₁ … aₖ) : finalTy)` matches `B` directly against `expectedTy`!
-    let (coreCert, outerConv?) : TyCert × Option (Expr × ConvCert) :=
-      match c with
-      | .conv inner cc =>
-        match checkTy env Γ inner with
-        | some (_, innerTy) => (inner, some (innerTy, cc))
-        | none => (c, none)
-      | _ => (c, none)
-    let (hdCert, rawSpine) := collectAppSpine coreCert
-    if !rawSpine.isEmpty then
-      -- Try N-ary `LF_i` implicit-erased `SpineCert`!
-      let naryAttempt : Option (List CompiledNode × Nat) := do
-        let (_, hdTy) ← checkTy env Γ hdCert
-        let (firstCpi, firstCa, firstCdom) ← rawSpine.head?
-        let (fq1, piTy) ← checkConv env Γ firstCpi
-        guard (fq1 = hdTy)
-        let (argInfos, instCod) ←
-          match piTy with
-          | .forallE dom0 body0 => do
-            let (a0, aTy0) ← checkTy env Γ firstCa
-            let (s1, s2) ← checkConv env Γ firstCdom
-            guard (s1 = aTy0 ∧ s2 = dom0)
-            let (tail, finalCod) ← extractDirectPiArgs env Γ (Expr.inst1 body0 a0) rawSpine.tail
-            pure ((a0, firstCa, aTy0, dom0, firstCdom) :: tail, finalCod)
-          | _ => none
-        let k := argInfos.length
-        let codomain ← peekPiBody k piTy
-        let bindings := (matchCodomain k 0 codomain expectedTy []).getD []
-        let (accHead, fnIdx) ← lowerOptimizedDag env cuts fuel Γ hdCert acc
-        let mut curAcc := accHead
-        let mut spineArgs : List SpineArg := []
-        for idx in List.range k do
-          match argInfos[idx]? with
-          | some (aExpr, caCert, aTy, domTy, cdomCert) =>
-            let canErase :=
-              match lookupBinding bindings idx with
-              | some recExpr => recExpr == aExpr && checkInferredArgType env Γ recExpr domTy
-              | none => false
-            if canErase then
-              spineArgs := spineArgs ++ [.erased]
-            else
-              let (nxtAcc, argIdx) ← lowerOptimizedDag env cuts fuel Γ caCert curAcc
-              curAcc := nxtAcc
-              let dj := synthesizeGuidedJoin env Γ cdomCert aTy domTy
-              spineArgs := spineArgs ++ [.explicit argIdx dj]
-          | none => pure ()
-        let piJ := synthesizeGuidedJoin env Γ firstCpi hdTy piTy
-        let resJ :=
-          match outerConv? with
-          | none => GuidedJoinCert.join [] [] expectedTy
-          | some (_, cc) => synthesizeGuidedJoin env Γ cc instCod expectedTy
-        let sc : SpineCert := {
-          fnNode := fnIdx
-          piTy := piTy
-          piJoin := piJ
-          args := spineArgs
-          resJoin := resJ
-        }
-        pure (curAcc ++ [⟨Γ, expectedTy, .spine sc⟩], curAcc.length)
-      match naryAttempt with
-      | some res => return res
-      | none => pure ()
-    else pure ()
-    -- Standard single-constructor lowering with `GuidedJoinCert` & `SortJoinCert`
-    match c with
-    | .fvar x => some (acc ++ [⟨Γ, expectedTy, .fvar x⟩], acc.length)
-    | .sort u => some (acc ++ [⟨Γ, expectedTy, .sort u⟩], acc.length)
-    | .const cn us => some (acc ++ [⟨Γ, expectedTy, .const cn us⟩], acc.length)
-    | .lit k => some (acc ++ [⟨Γ, expectedTy, .lit k⟩], acc.length)
-    | .conv inner cc => do
-      let (_, innerTy) ← checkTy env Γ inner
-      let (acc₁, srcIdx) ← lowerOptimizedDag env cuts fuel Γ inner acc
-      let gj := synthesizeGuidedJoin env Γ cc innerTy expectedTy
-      if gj.cost == 0 && innerTy == expectedTy then
-        pure (acc₁, srcIdx)
-      else
-        pure (acc₁ ++ [⟨Γ, expectedTy, .convJoin srcIdx gj⟩], acc₁.length)
-    | .app cf cpi ca cdom => do
-      let (_, fTy) ← checkTy env Γ cf
-      let (_, piTy) ← checkConv env Γ cpi
-      let (_, aTy) ← checkTy env Γ ca
-      let (_, domTy) ← checkConv env Γ cdom
-      let (acc₁, fnIdx) ← lowerOptimizedDag env cuts fuel Γ cf acc
-      let (acc₂, argIdx) ← lowerOptimizedDag env cuts fuel Γ ca acc₁
-      let sc : SpineCert := {
-        fnNode := fnIdx
-        piTy := piTy
-        piJoin := synthesizeGuidedJoin env Γ cpi fTy piTy
-        args := [.explicit argIdx (synthesizeGuidedJoin env Γ cdom aTy domTy)]
-        resJoin := .join [] [] expectedTy
-      }
-      pure (acc₂ ++ [⟨Γ, expectedTy, .spine sc⟩], acc₂.length)
-    | .lam x cA cs cb => do
-      let (A, sA) ← checkTy env Γ cA
-      let (acc₁, domIdx) ← lowerOptimizedDag env cuts fuel Γ cA acc
-      let (acc₂, bodyIdx) ← lowerOptimizedDag env cuts fuel (.cdecl x A :: Γ) cb acc₁
-      pure (acc₂ ++ [⟨Γ, expectedTy, .lam x domIdx (synthesizeSortJoin env Γ cs sA) bodyIdx⟩],
-        acc₂.length)
-    | .forallE x cA cs cB cs₂ => do
-      let (A, _) ← checkTy env Γ cA
-      let (_, _) ← checkTy env (.cdecl x A :: Γ) cB
-      let (acc₁, domIdx) ← lowerOptimizedDag env cuts fuel Γ cA acc
-      let (acc₂, bodyIdx) ← lowerOptimizedDag env cuts fuel (.cdecl x A :: Γ) cB acc₁
-      pure (acc₂ ++ [⟨Γ, expectedTy, .forallE x domIdx (.kernelConv (elimConvScaffolding cs))
-        bodyIdx (.kernelConv (elimConvScaffolding cs₂))⟩], acc₂.length)
-    | .letE x cA cs cv cvA cb => do
-      let (A, sA) ← checkTy env Γ cA
-      let (v, vTy) ← checkTy env Γ cv
-      let (acc₁, domIdx) ← lowerOptimizedDag env cuts fuel Γ cA acc
-      let (acc₂, valIdx) ← lowerOptimizedDag env cuts fuel Γ cv acc₁
-      let (acc₃, bodyIdx) ← lowerOptimizedDag env cuts fuel (.ldecl x A v :: Γ) cb acc₂
-      pure (acc₃ ++ [⟨Γ, expectedTy, .letE x domIdx (synthesizeSortJoin env Γ cs sA)
-        valIdx (synthesizeGuidedJoin env Γ cvA vTy A) bodyIdx⟩], acc₃.length)
-    | .proj s i ce cs => do
-      let (_, eTy) ← checkTy env Γ ce
-      let (_, stTy) ← checkConv env Γ cs
-      let (acc₁, stIdx) ← lowerOptimizedDag env cuts fuel Γ ce acc
-      pure (acc₁ ++ [⟨Γ, expectedTy, .proj s i stIdx (synthesizeGuidedJoin env Γ cs eTy stTy) stTy⟩],
-        acc₁.length)
+    Nat → LCtx → TyCert → Build → Option (Build × Nat)
+  | 0, Γ, c, B => lowerBaselineDag env Γ c B
+  | fuel + 1, Γ, c, B => do
+    let (_, goal) ← checkTy env Γ c
+    match knownGoal? cuts Γ goal B with
+    | some r => some r
+    | none =>
+      let attempt : Option (Build × Nat) :=
+        match c with
+        | .app _ _ => do
+          let (hd, args) := collectAppSpine c
+          let (B, fn) ← lowerOptimizedDag env cuts fuel Γ hd B
+          let (B, idxs) ← args.foldlM (fun (p : Build × List Nat) ca => do
+            let (B, i) ← lowerOptimizedDag env cuts fuel Γ ca p.1
+            return (B, p.2 ++ [i])) (B, [])
+          let fnSlot ← B.slots[fn]?
+          let terms ← args.mapM (fun ca => (checkTy env Γ ca).map (·.1))
+          let erase := erasableArgs env Γ fnSlot.ty terms goal
+          if 2 ≤ erase.count true || (fn :: idxs).any (fun i => (B.term? i).isNone) then
+            B.push cuts Γ goal (.spine ⟨fn, (idxs.zip erase).map (fun
+              | (_, true) => .erased
+              | (i, false) => .explicit i)⟩)
+          else
+            idxs.foldlM (fun (p : Build × Nat) i => p.1.rule env Γ (.app p.2 i)) (B, fn)
+        | .lam x cA cb => do
+          let (B, d) ← lowerBaselineDag env Γ cA B
+          let A ← B.term? d
+          let (B, b) ← lowerOptimizedDag env cuts fuel (.cdecl x A :: Γ) cb B
+          B.rule env Γ (.lam x d b)
+        | .letE x cA cv cb => do
+          let (B, d) ← lowerBaselineDag env Γ cA B
+          let (B, i) ← lowerBaselineDag env Γ cv B
+          let A ← B.term? d
+          let v ← B.term? i
+          let (B, b) ← lowerOptimizedDag env cuts fuel (.ldecl x A v :: Γ) cb B
+          B.rule env Γ (.letE x d i b)
+        | .conv c cc => do
+          let (B, i) ← lowerOptimizedDag env cuts fuel Γ c B
+          let (B, j) ← lowerBaselineConv env Γ cc B
+          B.rule env Γ (.convJoin i j)
+        | _ => none
+      match attempt with
+      | some (B', i) =>
+        if (B'.slots[i]?).any (fun s => s.ty == goal && s.ctx == Γ) then some (B', i)
+        else lowerBaselineDag env Γ c B
+      | none => lowerBaselineDag env Γ c B
 
-/-- Baseline unoptimized DAG certificate for cost comparison (`rawBaselineCert`). -/
-def rawBaselineCert (env : TCtx) (c : TyCert) : CompiledCert :=
-  match lowerBaselineDag env [] c [] with
-  | some (steps, root) => ⟨steps, root⟩
-  | none => ⟨[], 0⟩
+/-! ## The compiler -/
 
-theorem rawBaselineCert_complete (env : TCtx) (cuts : ReflectionCutTable env)
-    (c : TyCert) (pf T : Expr) (hc : checkTy env [] c = some (pf, T)) :
-    ChecksCompiledCertWith env cuts [] (rawBaselineCert env c) T = true := by
-  obtain ⟨steps, root, slots, hlow, _, heval, hroot⟩ :=
-    lowerBaselineDag_complete env cuts c [] pf T [] [] hc rfl
-  unfold rawBaselineCert ChecksCompiledCertWith
-  simp [hlow, heval, hroot]
-
-/-- **Computable 4-Pass Kernel Proof Compiler (`compileTyCertWith` / `compileTyCert`):**
-Executes:
-1. **Pass 1 (`elimScaffolding`)**: linear/dead `βζ`-cut & reflexive transport elimination.
-2. **Pass 3 + Pass 4 (`lowerOptimizedDag`)**: Necula `LF_i` implicit-spine erasure, guided
-   shortest-join DefEq synthesis, and `O(1)` `CertCut` computational reflection cuts.
-3. **Pass 2 (`quotientPropDagWith`)**: `Prop`-irrelevant minimum-cost DAG quotienting and dead-node
-   compaction (`1` DAG node per unique `(ctx, Q : Prop)`).
-Guarantees cost non-increase against `rawBaselineCert env c` and 100% completeness! -/
+/-- Everything but the final merge of equal judgements. -/
 def compileBeforeExact (env : TCtx) (cuts : ReflectionCutTable env) (c : TyCert) (T : Expr) :
     CompiledCert :=
   let base := rawBaselineCert env c
@@ -3440,8 +999,8 @@ def compileBeforeExact (env : TCtx) (cuts : ReflectionCutTable env) (c : TyCert)
         ChecksCompiledCertWith env cuts [] base₁ T then base₁
     else base
   let optCand : CompiledCert :=
-    match lowerOptimizedDag env cuts (tyCertCost c₁ + 4) [] c₁ [] with
-    | some (steps, root) => quotientPropDagWith env cuts [] ⟨steps, root⟩ T
+    match lowerOptimizedDag env cuts (tyCertCost c₁ + 4) [] c₁ .empty with
+    | some (B, root) => quotientPropDagWith env cuts [] ⟨B.nodes, root⟩ T
     | none => quotientPropDagWith env cuts [] bestBase T
   if compiledCertCost optCand ≤ compiledCertCost bestBase &&
       ChecksCompiledCertWith env cuts [] optCand T then
@@ -3449,8 +1008,7 @@ def compileBeforeExact (env : TCtx) (cuts : ReflectionCutTable env) (c : TyCert)
   else
     quotientPropDagWith env cuts [] bestBase T
 
-/-- Finish DAG quotienting by sharing equal concrete slots as well as
-irrelevant proofs. Dependent arguments retain their checked terms. -/
+/-- Compile a certificate of `T`. -/
 def compileTyCertWith (env : TCtx) (cuts : ReflectionCutTable env) (c : TyCert) (T : Expr) :
     CompiledCert :=
   shareExact env cuts (compileBeforeExact env cuts c T)
@@ -3458,7 +1016,7 @@ def compileTyCertWith (env : TCtx) (cuts : ReflectionCutTable env) (c : TyCert) 
 def compileTyCert (env : TCtx) (c : TyCert) (T : Expr) : CompiledCert :=
   compileTyCertWith env (ReflectionCutTable.empty env) c T
 
-/-- **Computable Completeness of `compileTyCertWith` (zero `Classical.choice`!).** -/
+/-- The compiled table of a checked certificate is accepted at the same goal. -/
 theorem compileTyCertWith_complete (env : TCtx) (cuts : ReflectionCutTable env)
     (c : TyCert) (pf T : Expr) (hc : checkTy env [] c = some (pf, T)) :
     ChecksCompiledCertWith env cuts [] (compileTyCertWith env cuts c T) T = true := by
@@ -3479,8 +1037,8 @@ theorem compileTyCertWith_complete (env : TCtx) (cuts : ReflectionCutTable env)
     · exact hBase
   let optCand : CompiledCert :=
     match lowerOptimizedDag env cuts (tyCertCost (elimScaffolding env [] c) + 4) []
-        (elimScaffolding env [] c) [] with
-    | some (steps, root) => quotientPropDagWith env cuts [] ⟨steps, root⟩ T
+        (elimScaffolding env [] c) .empty with
+    | some (B, root) => quotientPropDagWith env cuts [] ⟨B.nodes, root⟩ T
     | none => quotientPropDagWith env cuts [] bestBase T
   change ChecksCompiledCertWith env cuts []
     (if (decide (compiledCertCost optCand ≤ compiledCertCost bestBase) &&
@@ -3490,9 +1048,7 @@ theorem compileTyCertWith_complete (env : TCtx) (cuts : ReflectionCutTable env)
   · rename_i hopt; simp only [Bool.and_eq_true] at hopt; exact hopt.2
   · exact quotientPropDagWith_preserves_check env cuts [] bestBase T hBest
 
-/-- **Cost Non-Increase (`compileKnownProof_cost_nonincreasing`):**
-The 4-pass compiled certificate never exceeds the unoptimized baseline DAG cost (and strictly
-shrinks multi-branch `Prop`, `LF_i` implicit-spine, scaffolding, and `CertCut` proofs!). -/
+/-- The output costs at most the baseline table, hence at most the certificate tree. -/
 theorem compileKnownProof_cost_nonincreasing (env : TCtx) (cuts : ReflectionCutTable env)
     (c : TyCert) (T : Expr) :
     compiledCertCost (compileTyCertWith env cuts c T) ≤ compiledCertCost (rawBaselineCert env c) := by
@@ -3512,8 +1068,8 @@ theorem compileKnownProof_cost_nonincreasing (env : TCtx) (cuts : ReflectionCutT
     · exact Nat.le_refl _
   let optCand : CompiledCert :=
     match lowerOptimizedDag env cuts (tyCertCost (elimScaffolding env [] c) + 4) []
-        (elimScaffolding env [] c) [] with
-    | some (steps, root) => quotientPropDagWith env cuts [] ⟨steps, root⟩ T
+        (elimScaffolding env [] c) .empty with
+    | some (B, root) => quotientPropDagWith env cuts [] ⟨B.nodes, root⟩ T
     | none => quotientPropDagWith env cuts [] bestBase T
   change compiledCertCost
     (if (decide (compiledCertCost optCand ≤ compiledCertCost bestBase) &&
@@ -3525,64 +1081,31 @@ theorem compileKnownProof_cost_nonincreasing (env : TCtx) (cuts : ReflectionCutT
     exact Nat.le_trans hopt.1 hBestLe
   · exact Nat.le_trans (quotientPropDagWith_cost_nonincreasing env cuts [] bestBase T) hBestLe
 
-/-- Computable bounded-fuel compiler entry point (`compileKnownProofExec`) running `Prover.inferL` +
-`Prover.convC` off-circuit and compiling via `compileTyCertWith` (zero classical axioms). -/
+theorem compileTyCertWith_cost_le (env : TCtx) (cuts : ReflectionCutTable env) (c : TyCert)
+    (pf T : Expr) (hc : checkTy env [] c = some (pf, T)) :
+    compiledCertCost (compileTyCertWith env cuts c T) ≤ tyCertCost c :=
+  Nat.le_trans (compileKnownProof_cost_nonincreasing env cuts c T)
+    (rawBaselineCert_cost_le env c pf T hc)
+
+/-- Compile a proof term by searching for its certificate with fuel `fuel`. -/
 def compileKnownProofExec (fuel : Nat) (env : TCtx) (cuts : ReflectionCutTable env)
-    (pf T : Expr) : Option CompiledCert :=
-  match Prover.inferL env.env env.lps true fuel [] pf with
-  | none => none
-  | some cval =>
-    match checkTy env [] cval with
-    | none => none
-    | some (pf', V) =>
-      if pf' = pf then
-        match Prover.convC env.env true fuel [] V T with
-        | none => none
-        | some cconv =>
-          let certFull : TyCert := if V = T then cval else .conv cval cconv
-          match checkTy env [] certFull with
-          | some (pf'', T') =>
-            if pf'' = pf ∧ T' = T then some (compileTyCertWith env cuts certFull T) else none
-          | none => none
-      else none
+    (pf T : Expr) : Option CompiledCert := do
+  let c ← Prover.proveL env.env env.lps true fuel [] pf T
+  if checkTy env [] c = some (pf, T) then some (compileTyCertWith env cuts c T) else none
 
 theorem compileKnownProofExec_sound_cert (fuel : Nat) (env : TCtx) (cuts : ReflectionCutTable env)
     (pf T : Expr) (out : CompiledCert)
     (h : compileKnownProofExec fuel env cuts pf T = some out) :
     ChecksCompiledCertWith env cuts [] out T = true := by
-  unfold compileKnownProofExec at h
-  cases hinf : Prover.inferL env.env env.lps true fuel [] pf with
-  | none => rw [hinf] at h; contradiction
-  | some cval =>
-    rw [hinf] at h; dsimp only at h
-    cases hcv : checkTy env [] cval with
-    | none => rw [hcv] at h; contradiction
-    | some p =>
-      rw [hcv] at h; rcases p with ⟨pf', V⟩; dsimp only at h
-      split at h <;> (try contradiction)
-      cases hcc : Prover.convC env.env true fuel [] V T with
-      | none => rw [hcc] at h; contradiction
-      | some cconv =>
-        rw [hcc] at h; dsimp only at h
-        let certFull : TyCert := if V = T then cval else .conv cval cconv
-        change (match checkTy env [] certFull with
-          | some (pf'', T') =>
-            if pf'' = pf ∧ T' = T then some (compileTyCertWith env cuts certFull T) else none
-          | none => none) = some out at h
-        cases hfull : checkTy env [] certFull with
-        | none => rw [hfull] at h; contradiction
-        | some q =>
-          rw [hfull] at h; rcases q with ⟨pf'', T'⟩; dsimp only at h
-          split at h <;> (try contradiction)
-          rename_i hEq
-          simp only [Option.some.injEq] at h; subst out
-          rw [hEq.1, hEq.2] at hfull
-          exact compileTyCertWith_complete env cuts certFull pf T hfull
+  simp only [compileKnownProofExec, Option.bind_eq_bind, Option.bind_eq_some_iff] at h
+  obtain ⟨c, _, h⟩ := h
+  split at h
+  · rename_i hc
+    simp only [Option.some.injEq] at h; subst h
+    exact compileTyCertWith_complete env cuts c pf T hc
+  · contradiction
 
-/-- **Total Proof Compiler (`compileKnownProofWith` / `compileKnownProof`):**
-First runs the fast computable bounded pipeline `compileKnownProofExec 64`; if the derivation uses
-unbounded conversion fuel beyond `64` while `∃ c, checkTy env [] c = some (pf, T)` holds, extracts
-the certificate and compiles it through the identical 4-pass `compileTyCertWith` pipeline. -/
+/-- Compile a proof term: by search, and where search gives up, from any certificate there is. -/
 noncomputable def compileKnownProofWith (env : TCtx) (cuts : ReflectionCutTable env)
     (pf T : Expr) : CompiledCert :=
   match compileKnownProofExec 64 env cuts pf T with
@@ -3597,9 +1120,7 @@ noncomputable def compileKnownProofWith (env : TCtx) (cuts : ReflectionCutTable 
 noncomputable def compileKnownProof (env : TCtx) (pf T : Expr) : CompiledCert :=
   compileKnownProofWith env (ReflectionCutTable.empty env) pf T
 
-/-- **Master Relative Completeness Theorem (`compileKnownProofWith_complete`):**
-Every valid kernel proof `pf : T` (`HasType env [] pf T`) compiles deterministically to a compact
-certificate accepted by `ChecksCompiledCertWith`! -/
+/-- Every kernel proof compiles to an accepted table. -/
 theorem compileKnownProofWith_complete (env : TCtx) (cuts : ReflectionCutTable env)
     (pf T : Expr) (h : HasType env [] pf T) :
     ChecksCompiledCertWith env cuts [] (compileKnownProofWith env cuts pf T) T = true := by
@@ -3613,496 +1134,166 @@ theorem compileKnownProofWith_complete (env : TCtx) (cuts : ReflectionCutTable e
     simp only [hex, ↓reduceDIte]
     exact compileTyCertWith_complete env cuts (Classical.choose hex) pf T (Classical.choose_spec hex)
 
-/-- **Master Relative Completeness Theorem (`compileKnownProof_complete`):**
-`∀ pf, HasType env [] pf T → ChecksCompiledCert env [] (compileKnownProof env pf T) T = true`. -/
 theorem compileKnownProof_complete (env : TCtx) (pf T : Expr)
     (h : HasType env [] pf T) :
     ChecksCompiledCert env [] (compileKnownProof env pf T) T = true :=
   compileKnownProofWith_complete env (ReflectionCutTable.empty env) pf T h
 
+/-! ## Certificates shared in memory
 
-/-! ## 7. Half A — Public-Predicate First-Futamura Lowering to `SemDsl` (`CompiledSemPred` +
-`< 15`-Line `sem_vcgen` `UpgradeFloor` Specialization + 1-Time `.zolean` Modus-Ponens Bridge!) -/
+A certificate found by search is a small graph whose tree can be exponentially larger: the typing read
+off each step of a reduction contains the steps before it. `lowerShared` computes the baseline table
+visiting each part once per context, by address. Its result is not trusted: `compileShared` checks
+the table. -/
 
-/-- **First-Futamura Specialized Public-Predicate Contract (`CompiledSemPred`).**
-For any public predicate `P : Pub → Prop` and public-input encoding `encodePub : Pub → BitVec 64`:
-1. `src : SemSrc` compiles via `SemReg.compile src` into a native 64-bit word-circuit region.
-2. `circuit_sound` (**Soundness**): any satisfying assignment `w` of `(SemReg.compile src).circuit`
-   on an enabled lane (`w wEn = allOnes`) with `status = 0#64`, `ret0 = 1#64`, and
-   `w wArg0 = encodePub x` entails `P x`!
-3. `eval_complete` (**Relative Completeness**): every proof `h : P x` extracts a satisfying
-   execution trace `(wit, fuelIn)` reaching `status = 0#64` and `ret = 1#64`! -/
-structure CompiledSemPred {Pub : Type} (P : Pub → Prop) (encodePub : Pub → BitVec 64) where
-  src : SemSrc
-  hCostLo : 1 ≤ src.cost
-  hCostHi : src.cost < 2 ^ 64
-  circuit_sound :
-    ∀ (x : Pub) (w : Nat → BitVec 64),
-      (SemReg.compile src).circuit.Sat w →
-      w wEn = BitVec.allOnes 64 →
-      w (SemReg.compile src).statusWord = 0#64 →
-      w (SemReg.compile src).ret0Word = 1#64 →
-      w wArg0 = encodePub x →
-      P x
-  eval_complete :
-    ∀ (x : Pub), P x →
-      ∃ (wit fuelIn : BitVec 64),
-        let out := evalSrc src (encodePub x) wit fuelIn [] []
-        out.status = 0#64 ∧ out.ret = 1#64
+deriving instance Hashable for Level
+deriving instance Hashable for Lit
+deriving instance Hashable for Expr
 
-/-- General constructor lifting any `SemM (W .u64)` region's `evalSrc` soundness (`sem_vcgen`!)
-and `evalSrc` relative completeness directly to `WordCircuit.Sat` via `SemVmRefine.compile_refines`! -/
-def CompiledSemPred.ofSemM {Pub : Type} (P : Pub → Prop) (encodePub : Pub → BitVec 64)
-    (regionId : Nat) (name : String) (cost : Nat)
-    (hLo : 1 ≤ cost) (hHi : cost < 2 ^ 64)
-    (prog : SemM (W .u64))
-    (hEvalSound : ∀ (x : Pub) (wit fuelIn : BitVec 64) (rs : List Reply),
-      let out := evalSrc (SemM.region regionId name cost prog) (encodePub x) wit fuelIn [] rs
-      out.status = 0#64 → out.ret = 1#64 → P x)
-    (hEvalComplete : ∀ (x : Pub), P x →
-      ∃ (wit fuelIn : BitVec 64),
-        let out := evalSrc (SemM.region regionId name cost prog) (encodePub x) wit fuelIn [] []
-        out.status = 0#64 ∧ out.ret = 1#64) :
-    CompiledSemPred P encodePub := by
-  let src := SemM.region regionId name cost prog
-  obtain ⟨hsrc, _, hns, hbx⟩ := semRegion_no_slots regionId name cost prog
-  have hcostEq : src.cost = cost := by dsimp [src]; rw [hsrc]
-  refine {
-    src := src
-    hCostLo := hcostEq ▸ hLo
-    hCostHi := hcostEq ▸ hHi
-    circuit_sound := fun x w hsat hen hok hret harg0 => ?_
-    eval_complete := hEvalComplete
-  }
-  have hfield : (SemReg.compile src).FieldSat w :=
-    fieldSat_of_empty (SemReg.compile src) w
-      (by dsimp [src]; rw [hsrc]; exact hns)
-      (by dsimp [src]; rw [hsrc]; exact hbx)
-  have href := compile_refines src (hcostEq ▸ hLo) (hcostEq ▸ hHi) w hsat hfield hen
-  have hcarry : carryOf src w = [] := by
-    have hnc : src.ncarry = 0 := by dsimp [src]; rw [hsrc]
-    simp [carryOf, hnc]
-  rw [hcarry, harg0] at href
-  have hst : (evalSrc src (encodePub x) (w wArg1) (w wFuelIn) []
-      (((SemReg.compile src).effects.filterMap (portQR w)).map Prod.snd)).status = 0#64 :=
-    (congrArg Outcome.status href).trans hok
-  have hrt : (evalSrc src (encodePub x) (w wArg1) (w wFuelIn) []
-      (((SemReg.compile src).effects.filterMap (portQR w)).map Prod.snd)).ret = 1#64 :=
-    (congrArg Outcome.ret href).trans hret
-  exact hEvalSound x (w wArg1) (w wFuelIn) _ hst hrt
+open PtrCache
 
-/-- **Multi-ZKP First-Futamura + `.zolean` Bus-Link Composition Theorem
-(`futamura_modusPonens_zolean_bridge_sound`):**
-Composes a specialized `SemDsl` predicate proof (`CompiledSemPred.circuit_sound` at native word
-speed) with the one-time `.zolean` meta-implication `FastCheckOk(x) → Goal(x)` across
-`DRGLINK/BUS/v1`: proves BOTH the semantic predicate `P x` AND closed kernel inhabitation
-`∃ pfGoal, HasType ⟨env, []⟩ [] pfGoal GoalExpr`! -/
-theorem futamura_modusPonens_zolean_bridge_sound {Pub : Type}
-    {P : Pub → Prop} {encodePub : Pub → BitVec 64}
-    (cp : CompiledSemPred P encodePub)
-    (x : Pub) (w : Nat → BitVec 64)
-    (hsat : (SemReg.compile cp.src).circuit.Sat w)
-    (hen : w wEn = BitVec.allOnes 64)
-    (hok : w (SemReg.compile cp.src).statusWord = 0#64)
-    (hret : w (SemReg.compile cp.src).ret0Word = 1#64)
-    (harg0 : w wArg0 = encodePub x)
-    {H : Sponge64} (hH : SpongeCollisionFree H)
-    (env : Env) (schema : BitVec 64)
-    (FastCheckImp FastCheckHyp GoalExpr pfMeta pfFast : Expr)
-    (salt₁ salt₂ : Hash256)
-    (hb1 : exprBounded64 FastCheckImp) (hb2 : exprBounded64 FastCheckHyp)
-    (hClosedGoal : GoalExpr.bvarRange = 0)
-    (hMetaCert : HasType ⟨env, []⟩ [] pfMeta (.forallE FastCheckImp GoalExpr))
-    (hFastCert : HasType ⟨env, []⟩ [] pfFast FastCheckHyp)
-    (hBusLink : busPortCommit256 H schema (exprHash H env FastCheckImp) salt₁ =
-                busPortCommit256 H schema (exprHash H env FastCheckHyp) salt₂) :
-    P x ∧ FastCheckImp = FastCheckHyp ∧
-      ∃ pfGoal, HasType ⟨env, []⟩ [] pfGoal GoalExpr := by
-  have hPx : P x := cp.circuit_sound x w hsat hen hok hret harg0
-  obtain ⟨hEq, hGoal⟩ :=
-    modusPonens_busLink_sound hH env schema FastCheckImp FastCheckHyp GoalExpr
-      pfMeta pfFast salt₁ salt₂ hb1 hb2 hClosedGoal hMetaCert hFastCert hBusLink
-  exact ⟨hPx, hEq, ⟨.app pfMeta pfFast, hGoal⟩⟩
+/-- A table under construction, with its judgements by hash, the contexts met so far (`0` is empty,
+the others by parent, variable and the nodes of its type and value), and the node of each certificate
+already visited in a context. -/
+structure Lowering where
+  nodes : Array CompiledNode := #[]
+  slots : Array DagSlot := #[]
+  bySlot : Std.HashMap UInt64 (List Nat) := {}
+  ctxs : Array LCtx := #[[]]
+  ctxIds : Std.HashMap (Nat × Nat × Nat × Option Nat) Nat := {}
+  done : Std.HashMap (USize × Nat) Nat := {}
 
-/-! ### End-to-End First-Futamura Instance: `UpgradeFloor` Refinement & Bounded Policy Invariant -/
+abbrev LowerM := StateT Lowering Option
 
-/-- Public 64-bit packed `UpgradeFloor` policy word (`arg0`):
-- `onSpend`   (`8` bits): `0=refuse, 1=close, 2=spendOne, 3=spendBatch, 4=spendIter`
-- `onExpire`  (`8` bits)
-- `onSpendN`  (`8` bits)
-- `onExpired` (`8` bits)
-- `maxBatch`  (`16` bits): public policy batch cap (`> 0`)
-- `reserved`  (`16` bits): must be `0` (automatically asserted by `UpgradePolicyPub.unpackW`!) -/
-sem_packed UpgradePolicyPub where
-  onSpend   : 8
-  onExpire  : 8
-  onSpendN  : 8
-  onExpired : 8
-  maxBatch  : 16
-  reserved  : 16
+/-- Apply `r` in context `g`. -/
+def LowerM.rule (env : TCtx) (g : Nat) (r : CompiledRule) : LowerM Nat := do
+  let s ← get
+  let Γ := s.ctxs[g]!
+  let ps := r.premises
+  let prem ← ps.mapM (fun i => (s.slots[i]? : Option DagSlot))
+  let loc ← (r.mapPremises? (fun i => ps.idxOf? i) : Option CompiledRule)
+  let j ← (evalRule env (.empty env) prem Γ (.sort .zero) loc : Option DagSlot)
+  let h := mixHash (hash j.term?) (mixHash (hash j.rhs?) (hash j.ty))
+  let same := s.bySlot.getD h []
+  match same.find? (fun i => (s.slots[i]!).same j) with
+  | some i => return i
+  | none =>
+    let i := s.slots.size
+    set { s with nodes := s.nodes.push ⟨Γ, j.ty, r⟩, slots := s.slots.push j, bySlot := s.bySlot.insert h (i :: same) }
+    return i
 
-/-- Private 64-bit packed solvency & bounded-transition witness word (`arg1`):
-- `sampleBudget` (`16` bits)
-- `sampleBatch`  (`16` bits)
-- `postBudget`   (`16` bits)
-- `reserved`     (`16` bits): must be `0` -/
-sem_packed UpgradePolicyWit where
-  sampleBudget : 16
-  sampleBatch  : 16
-  postBudget   : 16
-  reserved     : 16
+/-- Context `g` with a variable whose type is the term of node `d` and value that of `v`. -/
+def LowerM.bind (g x d : Nat) (v : Option Nat) : LowerM Nat := do
+  let s ← get
+  match s.ctxIds[(g, x, d, v)]? with
+  | some i => return i
+  | none =>
+    let A ← (s.slots[d]?.bind (·.term?) : Option Expr)
+    let dcl ← (match v with
+      | none => some (.cdecl x A)
+      | some v => (s.slots[v]?.bind (·.term?)).map (.ldecl x A) : Option LDecl)
+    let i := s.ctxs.size
+    set { s with ctxs := s.ctxs.push (dcl :: s.ctxs[g]!), ctxIds := s.ctxIds.insert (g, x, d, v) i }
+    return i
 
-/-- Decode an `Act` tag (`0..4`) into `PanZk.ZkLean.UpgradeFloor.Act`. -/
-def decodeUpgradeAct (tag : BitVec 64) : UpgradeFloor.Act :=
-  if tag = 1#64 then .close
-  else if tag = 2#64 then .spendOne
-  else if tag = 3#64 then .spendBatch
-  else if tag = 4#64 then .spendIter
-  else .refuse
+/-- Run `m` for the certificate at address `a` in context `g` the first time only. -/
+def LowerM.once (a : USize) (g : Nat) (m : Unit → LowerM Nat) : LowerM Nat := do
+  match (← get).done[(a, g)]? with
+  | some i => return i
+  | none =>
+    let i ← m ()
+    modify fun s => { s with done := s.done.insert (a, g) i }
+    return i
 
-/-- Decode an `UpgradePolicyPub` into `PanZk.ZkLean.UpgradeFloor.Code`. -/
-def decodeUpgradeCode (p : UpgradePolicyPub) : UpgradeFloor.Code :=
-  .mk (decodeUpgradeAct p.onSpend)
-      (decodeUpgradeAct p.onExpire)
-      (decodeUpgradeAct p.onSpendN)
-      (decodeUpgradeAct p.onExpired)
+mutual
+partial def lowerConvM (env : TCtx) (g : Nat) (c : ConvCert) : LowerM Nat := .once (addr c) g fun _ => do
+  let rule := LowerM.rule env g
+  match c with
+  | .zetaFVar x => rule (.zetaFVar x)
+  | .refl c => rule (.refl (← lowerTyM env g c))
+  | .symm c => rule (.symm (← lowerConvM env g c))
+  | .trans c₁ c₂ => rule (.trans (← lowerConvM env g c₁) (← lowerConvM env g c₂))
+  | .convType c₁ c₂ => rule (.convType (← lowerConvM env g c₁) (← lowerConvM env g c₂))
+  | .beta c₁ c₂ => rule (.beta (← lowerTyM env g c₁) (← lowerTyM env g c₂))
+  | .delta c | .zetaLet c | .iota _ _ _ _ _ _ _ c | .projStruct _ _ _ _ _ c | .natLitSucc _ c
+  | .natLitZero c => rule (.step (← lowerTyM env g c))
+  | .sortEq v c => rule (.sortEq v (← lowerTyM env g c))
+  | .constLevels vs c => rule (.constLevels vs (← lowerTyM env g c))
+  | .congApp c₁ c₂ => rule (.congApp (← lowerConvM env g c₁) (← lowerConvM env g c₂))
+  | .congLam x c₁ c₂ => do
+    let i ← lowerConvM env g c₁
+    rule (.congLam x i (← lowerConvM env (← .bind g x i none) c₂))
+  | .congForall x c₁ c₂ => do
+    let i ← lowerConvM env g c₁
+    rule (.congForall x i (← lowerConvM env (← .bind g x i none) c₂))
+  | .congProj s k c => rule (.congProj s k (← lowerConvM env g c))
+  | .etaLam c => rule (.etaLam (← lowerTyM env g c))
+  | .proofIrrel cp cq cP => rule (.proofIrrel (← lowerTyM env g cp) (← lowerTyM env g cq) (← lowerTyM env g cP))
 
-/-- Public parametric predicate specialized by Half A (`UpgradePolicyValid`):
-`p` is well-formed (`p.WF`), installs a live & floor-refining `UpgradeFloor` step table
-(`onSpend = spendOne`, `onExpire = close`, `onSpendN ∈ {spendBatch, spendIter}`,
-`onExpired = refuse`), and has a positive batch policy ceiling (`0 < p.maxBatch.toNat`). -/
-def UpgradePolicyValid (p : UpgradePolicyPub) : Prop :=
-  UpgradePolicyPub.WF p ∧
-  p.onSpend = 2#64 ∧
-  p.onExpire = 1#64 ∧
-  (p.onSpendN = 3#64 ∨ p.onSpendN = 4#64) ∧
-  p.onExpired = 0#64 ∧
-  0 < p.maxBatch.toNat
+partial def lowerTyM (env : TCtx) (g : Nat) (c : TyCert) : LowerM Nat := .once (addr c) g fun _ => do
+  let rule := LowerM.rule env g
+  match c with
+  | .fvar x => rule (.fvar x)
+  | .sort u => rule (.sort u)
+  | .const k us => rule (.const k us)
+  | .lit n => rule (.lit n)
+  | .app c₁ c₂ => rule (.app (← lowerTyM env g c₁) (← lowerTyM env g c₂))
+  | .lam x cA cb => do
+    let i ← lowerTyM env g cA
+    rule (.lam x i (← lowerTyM env (← .bind g x i none) cb))
+  | .forallE x cA cb => do
+    let i ← lowerTyM env g cA
+    rule (.forallE x i (← lowerTyM env (← .bind g x i none) cb))
+  | .letE x cA cv cb => do
+    let i ← lowerTyM env g cA
+    let j ← lowerTyM env g cv
+    rule (.letE x i j (← lowerTyM env (← .bind g x i (some j)) cb))
+  | .proj s k c => rule (.proj s k (← lowerTyM env g c))
+  | .conv c cc => rule (.convJoin (← lowerTyM env g c) (← lowerConvM env g cc))
+  | .ofDefEq c => rule (.ofDefEq (← lowerConvM env g c))
+end
 
-/-- Every valid specialized policy genuinely satisfies `PanZk.ZkLean.UpgradeFloor.FloorStatement`! -/
-theorem upgradePolicy_implies_floorStatement (p : UpgradePolicyPub)
-    (hv : UpgradePolicyValid p) :
-    UpgradeFloor.FloorStatement (decodeUpgradeCode p) := by
-  obtain ⟨_, hS, hE, hN, hX, _⟩ := hv
-  rcases hN with h3 | h4
-  · have hCode : decodeUpgradeCode p =
-        UpgradeFloor.Code.mk .spendOne .close .spendBatch .refuse := by
-      simp [decodeUpgradeCode, decodeUpgradeAct, hS, hE, h3, hX]
-    rw [hCode]; exact UpgradeFloor.floor_upgraded
-  · have hCode : decodeUpgradeCode p =
-        UpgradeFloor.Code.mk .spendOne .close .spendIter .refuse := by
-      simp [decodeUpgradeCode, decodeUpgradeAct, hS, hE, h4, hX]
-    rw [hCode]; exact UpgradeFloor.floor_self
+/-- The baseline table of `c`, visiting each part of `c` that is shared in memory once. -/
+def lowerShared (env : TCtx) (c : TyCert) : Option CompiledCert := do
+  let (i, s) ← (lowerTyM env 0 c).run {}
+  return ⟨s.nodes.toList, i⟩
 
-/-- First-Futamura specialized `SemDsl` region checking `UpgradePolicyValid` at native 64-bit word
-speed (`49` `WordAnd` rows `< 50`, `0` `IntMul` rows!). -/
-def upgradePolicyProg : SemM (W .u64) := do
-  let pubWord ← arg0W
-  let batch   ← arg1W
-  let z       ← constW 0#64
-  let one     ← constW 1#64
-  let cClose  ← constW 1#64
-  let cSpend1 ← constW 2#64
-  let pub     ← UpgradePolicyPub.unpackW pubWord
-  let dS      ← (pub.onSpend ^w cSpend1)
-  let dE      ← (pub.onExpire ^w cClose)
-  let diff0   ← (dS ||w dE)
-  let diff    ← (diff0 ||w pub.onExpired)
-  let okFixed ← isZeroW diff
-  requireW okFixed
-  requireLtW z batch
-  requireLeW batch pub.maxBatch
-  sem_match_tag pub.onSpendN with
-  | 3#64 => return one
-  | 4#64 => return one
+/-- Compile a certificate whose parts are shared in memory, as search returns them. Nothing here
+unfolds the certificate as a tree, so the passes on trees (`elimScaffolding`, `lowerOptimizedDag`)
+are not run. -/
+def compileShared (env : TCtx) (cuts : ReflectionCutTable env) (c : TyCert) (T : Expr) :
+    Option CompiledCert := do
+  let D ← lowerShared env c
+  if ChecksCompiledCertWith env cuts [] D T = true then
+    some (shareExact env cuts (quotientPropDagWith env cuts [] D T))
+  else none
 
-def upgradePolicySrc : SemSrc :=
-  SemM.region 0 "futamura_upgrade_policy" 2 upgradePolicyProg
-
-/-- Single-source `SemBook` wrapping `upgradePolicySrc` for native `sem_vm` execution & proving. -/
-def upgradePolicySemBook : SemBook :=
-  { name := "futamura_upgrade_policy"
-    hashKind := .turboShake12
-    rootMode := .retWord
-    srcs := [upgradePolicySrc] }
-
-private theorem bv_or_eq_zero_left {a b : BitVec 64} (h : (a ||| b) = 0#64) : a = 0#64 := by
-  apply BitVec.eq_of_getLsbD_eq
-  intro i _
-  have h1 := congrArg (fun w => w.getLsbD i) h
-  simp only [BitVec.getLsbD_or, BitVec.getLsbD_zero, Bool.or_eq_false_iff] at h1
-  simp only [BitVec.getLsbD_zero]
-  exact h1.1
-
-private theorem bv_or_eq_zero_right {a b : BitVec 64} (h : (a ||| b) = 0#64) : b = 0#64 := by
-  apply BitVec.eq_of_getLsbD_eq
-  intro i _
-  have h1 := congrArg (fun w => w.getLsbD i) h
-  simp only [BitVec.getLsbD_or, BitVec.getLsbD_zero, Bool.or_eq_false_iff] at h1
-  simp only [BitVec.getLsbD_zero]
-  exact h1.2
-
-/-- **`upgradePolicy_eval_sound` — Discharged in `< 15` Lines via `sem_vcgen`!** -/
-theorem upgradePolicy_eval_sound (pubWord batchWord fuelIn : BitVec 64) (rs : List Reply)
-    (hok : (evalSrc upgradePolicySrc pubWord batchWord fuelIn [] rs).status = 0#64) :
-    UpgradePolicyPub.padOk pubWord ∧
-    UpgradePolicyValid (UpgradePolicyPub.unpack pubWord) ∧
-    (evalSrc upgradePolicySrc pubWord batchWord fuelIn [] rs).ret = 1#64 := by
-  refine (SemM.evalSrc_wp 0 "futamura_upgrade_policy" 2 upgradePolicyProg pubWord batchWord fuelIn rs
-    (fun ret _ => UpgradePolicyPub.padOk pubWord ∧
-      UpgradePolicyValid (UpgradePolicyPub.unpack pubWord) ∧ ret = 1#64)
-    (fun V _ h0 h1 _ => ?_) hok).2
-  dsimp only [upgradePolicyProg, UpgradePolicyPub.unpackW]
-  sem_vcgen
-  have hS := BitVec.xor_eq_zero_iff.mp (bv_or_eq_zero_left (bv_or_eq_zero_left ‹_ = 0#64›))
-  have hE := BitVec.xor_eq_zero_iff.mp (bv_or_eq_zero_right (bv_or_eq_zero_left ‹_ = 0#64›))
-  have hX := bv_or_eq_zero_right ‹_ = 0#64›
-  refine ⟨by simp_all [UpgradePolicyPub.padOk],
-    ⟨UpgradePolicyPub.unpack_wf pubWord, by simp_all [UpgradePolicyPub.unpack],
-     by simp_all [UpgradePolicyPub.unpack], ?_, by simp_all [UpgradePolicyPub.unpack],
-     by simp_all [UpgradePolicyPub.unpack]; omega⟩, ?_⟩
-  · rcases ‹_ ∨ _› with h3 | h4
-    · exact Or.inl h3
-    · exact Or.inr h4
-  · rcases ‹_ ∨ _› with h3 | h4
-    · simp_all
-    · have : extractField64 16 8 pubWord ≠ 3#64 := by rw [h4]; decide
-      simp_all
-
-private def upgradePolicyOps1 : List SOp :=
-  [.const (BitVec.allOnes 64), .const 0#64, .const 1#64, .const 1#64, .const 2#64,
-   .const 0xff#64, .and 0 7, .shift 0 (.srl 8), .const 0xff#64, .and 9 10,
-   .shift 0 (.srl 16), .const 0xff#64, .and 12 13, .shift 0 (.srl 24), .const 0xff#64,
-   .and 15 16, .shift 0 (.srl 32), .const 0xffff#64, .and 18 19, .shift 0 (.srl 48),
-   .isZero 21, .not 22, .and 2 23, .trap 24]
-
-private def upgradePolicyOps2 : List SOp :=
-  [.xor 8 6, .xor 11 5, .or 25 26, .or 27 17,
-   .isZero 28, .not 29, .and 2 30, .trap 31, .ltu 3 1, .not 32, .and 2 33, .trap 34,
-   .ltu 20 1, .not 35, .not 36, .and 2 37, .trap 38, .const 3#64, .xor 14 39, .isZero 40,
-   .const 4#64, .xor 14 42, .isZero 43, .or 41 44, .not 45, .and 2 46, .trap 47,
-   .and 2 41, .and 2 44, .mux 41 4 4]
-
-private theorem upgradePolicySrc_ops_eq :
-    upgradePolicySrc.ops = upgradePolicyOps1 ++ upgradePolicyOps2 := rfl
-private theorem upgradePolicySrc_ret_eq : upgradePolicySrc.ret = 50 := rfl
-private theorem upgradePolicySrc_cost_eq : upgradePolicySrc.cost = 2 := rfl
-
-private theorem maskOf_false_eq : maskOf false = 0#64 := rfl
-private theorem maskOf_true_eq : maskOf true = BitVec.allOnes 64 := rfl
-private theorem not_allOnes_64 : ~~~(BitVec.allOnes 64) = 0#64 := by decide
-private theorem not_zero_64 : ~~~(0#64) = BitVec.allOnes 64 := by decide
-private theorem lsb0_zero_64 : (0#64).getLsbD 0 = false := rfl
-private theorem lsb0_allOnes_64 : (BitVec.allOnes 64).getLsbD 0 = true := by decide
-private theorem lt_zero_one_64 : decide ((0#64).toNat < (1#64).toNat) = true := rfl
-private theorem xor_3_4_eq : (3#64 ^^^ 4#64) = 7#64 := rfl
-private theorem xor_4_3_eq : (4#64 ^^^ 3#64) = 7#64 := rfl
-private theorem dec_7_eq_0 : decide (7#64 = 0#64) = false := rfl
-private theorem srl8_eq (w : BitVec 64) : ShiftOp.eval (.srl 8) w = w >>> 8 := rfl
-private theorem srl16_eq (w : BitVec 64) : ShiftOp.eval (.srl 16) w = w >>> 16 := rfl
-private theorem srl24_eq (w : BitVec 64) : ShiftOp.eval (.srl 24) w = w >>> 24 := rfl
-private theorem srl32_eq (w : BitVec 64) : ShiftOp.eval (.srl 32) w = w >>> 32 := rfl
-private theorem srl48_eq (w : BitVec 64) : ShiftOp.eval (.srl 48) w = w >>> 48 := rfl
-
-set_option maxRecDepth 20000 in
-/-- **Relative Completeness (`upgradePolicy_eval_complete`):**
-Every valid `p : UpgradePolicyPub` (`UpgradePolicyValid p`) extracts a concrete witness word
-`wit = 1#64` and fuel `10#64` whose `evalSrc` run succeeds with `status = 0#64` and `ret = 1#64`! -/
-theorem upgradePolicy_eval_complete (p : UpgradePolicyPub) (hv : UpgradePolicyValid p) :
-    ∃ (wit fuelIn : BitVec 64),
-      let out := evalSrc upgradePolicySrc (UpgradePolicyPub.pack p) wit fuelIn [] []
-      out.status = 0#64 ∧ out.ret = 1#64 := by
-  obtain ⟨hwf, hS, hE, hN, hX, hMaxPos⟩ := hv
-  refine ⟨1#64, 10#64, ?_⟩
-  obtain ⟨hsrc, hnof, _, _⟩ := semRegion_no_slots 0 "futamura_upgrade_policy" 2 upgradePolicyProg
-  have hnof' : ∀ op ∈ upgradePolicySrc.ops, op.noField = true := by
-    show ∀ op ∈ (SemM.region 0 "futamura_upgrade_policy" 2 upgradePolicyProg).ops, op.noField = true
-    rw [hsrc]; exact hnof
-  have hf := foldl_estepX_eq_evalSOps upgradePolicySrc.ops hnof'
-    (einit upgradePolicySrc (UpgradePolicyPub.pack p) 1#64 10#64 [] [])
-  have hUnp : UpgradePolicyPub.unpack (UpgradePolicyPub.pack p) = p :=
-    UpgradePolicyPub.unpack_pack p hwf
-  have hPad : UpgradePolicyPub.padOk (UpgradePolicyPub.pack p) :=
-    UpgradePolicyPub.padOk_pack p
-  unfold UpgradePolicyPub.unpack at hUnp
-  unfold UpgradePolicyPub.padOk at hPad
-  have hShift0 : (UpgradePolicyPub.pack p &&& 0xff#64) = 2#64 := by
-    have := congrArg UpgradePolicyPub.onSpend hUnp; simpa [extractField64, bitMask64, hS] using this
-  have hShift1 : ((UpgradePolicyPub.pack p >>> 8) &&& 0xff#64) = 1#64 := by
-    have := congrArg UpgradePolicyPub.onExpire hUnp; simpa [extractField64, bitMask64, hE] using this
-  have hShift2 : ((UpgradePolicyPub.pack p >>> 16) &&& 0xff#64) = p.onSpendN := by
-    have := congrArg UpgradePolicyPub.onSpendN hUnp; simpa [extractField64, bitMask64] using this
-  have hShift3 : ((UpgradePolicyPub.pack p >>> 24) &&& 0xff#64) = 0#64 := by
-    have := congrArg UpgradePolicyPub.onExpired hUnp; simpa [extractField64, bitMask64, hX] using this
-  have hShift4 : ((UpgradePolicyPub.pack p >>> 32) &&& 0xffff#64) = p.maxBatch := by
-    have := congrArg UpgradePolicyPub.maxBatch hUnp; simpa [extractField64, bitMask64] using this
-  have hShift5 : (UpgradePolicyPub.pack p >>> 48) = 0#64 := hPad
-  have hNotLt : decide (p.maxBatch.toNat < (1#64).toNat) = false := decide_eq_false (by simp; omega)
-  dsimp only [evalSrc]
-  rw [hf, upgradePolicySrc_ops_eq, upgradePolicySrc_ret_eq]
-  have hc0 : (10#64 - 2#64) = 8#64 := by decide
-  have hInit : einit upgradePolicySrc (UpgradePolicyPub.pack p) 1#64 10#64 [] [] =
-      { vals := [UpgradePolicyPub.pack p, 1#64], status := 0#64, fuel := 8#64, rs := [], log := [] } := by
-    unfold einit; rw [upgradePolicySrc_cost_eq]; simp [hc0]
-  rw [hInit]
-  have hStep1 : evalSOps upgradePolicyOps1
-      { vals := [UpgradePolicyPub.pack p, 1#64], status := 0#64, fuel := 8#64, rs := [], log := [] } =
-      { vals := [UpgradePolicyPub.pack p, 1#64, BitVec.allOnes 64, 0#64, 1#64, 1#64, 2#64, 0xff#64,
-          2#64, UpgradePolicyPub.pack p >>> 8, 0xff#64, 1#64,
-          UpgradePolicyPub.pack p >>> 16, 0xff#64, p.onSpendN,
-          UpgradePolicyPub.pack p >>> 24, 0xff#64, 0#64,
-          UpgradePolicyPub.pack p >>> 32, 0xffff#64, p.maxBatch,
-          0#64, BitVec.allOnes 64, 0#64, 0#64],
-        status := 0#64, fuel := 8#64, rs := [], log := [] } := by
-    dsimp only [evalSOps, upgradePolicyOps1, List.foldl, estep, ESt.push, ESt.pushAll, ESt.v]
-    simp only [List.cons_append, List.nil_append, List.getD_cons_zero, List.getD_cons_succ,
-      srl8_eq, srl16_eq, srl24_eq, srl32_eq, srl48_eq,
-      hShift0, hShift1, hShift2, hShift3, hShift4, hShift5,
-      BitVec.allOnes_and, maskOf_true_eq, not_allOnes_64, lsb0_zero_64, ESt.runs, trapOp,
-      decide_true, Bool.and_false, Bool.false_eq_true, ↓reduceIte]
-  unfold evalSOps at hStep1 ⊢
-  rw [List.foldl_append, hStep1]
-  rcases hN with h3 | h4
-  · rw [h3]
-    dsimp only [upgradePolicyOps2, List.foldl, estep, ESt.push, ESt.pushAll, ESt.v]
-    simp only [List.cons_append, List.nil_append, List.getD_cons_zero, List.getD_cons_succ,
-      lt_zero_one_64, hNotLt, BitVec.allOnes_and, BitVec.xor_self, xor_3_4_eq, dec_7_eq_0,
-      BitVec.or_zero,
-      maskOf_false_eq, maskOf_true_eq, not_allOnes_64, not_zero_64,
-      lsb0_zero_64, lsb0_allOnes_64, ESt.runs, trapOp,
-      decide_true, Bool.and_false, Bool.false_eq_true, ↓reduceIte]
-    exact ⟨trivial, trivial⟩
-  · rw [h4]
-    dsimp only [upgradePolicyOps2, List.foldl, estep, ESt.push, ESt.pushAll, ESt.v]
-    simp only [List.cons_append, List.nil_append, List.getD_cons_zero, List.getD_cons_succ,
-      lt_zero_one_64, hNotLt, BitVec.allOnes_and, BitVec.xor_self, xor_4_3_eq, dec_7_eq_0,
-      BitVec.zero_or,
-      maskOf_false_eq, maskOf_true_eq, not_allOnes_64, not_zero_64,
-      lsb0_zero_64, ESt.runs, trapOp,
-      decide_true, Bool.and_false, Bool.false_eq_true, ↓reduceIte]
-    exact ⟨trivial, trivial⟩
-
-/-- Subtype of bit-width well-formed `UpgradePolicyPub` records (on which `UpgradePolicyPub.pack`
-is injective by `UpgradePolicyPub.unpack_pack`). -/
-abbrev WellFormedUpgradePolicy := { p : UpgradePolicyPub // UpgradePolicyPub.WF p }
-
-def encodeUpgradePolicy (x : WellFormedUpgradePolicy) : BitVec 64 :=
-  UpgradePolicyPub.pack x.1
-
-def UpgradePolicySpec (x : WellFormedUpgradePolicy) : Prop :=
-  UpgradePolicyValid x.1
-
-/-- **First-Futamura Packaged `CompiledSemPred` Instance (`upgradePolicyCompiledPred`)**:
-Packages both lowered `WordCircuit.Sat` soundness (`sem_vcgen` + `compile_refines`) AND
-`evalSrc` relative completeness (`upgradePolicy_eval_complete`)! -/
-def upgradePolicyCompiledPred : CompiledSemPred UpgradePolicySpec encodeUpgradePolicy :=
-  CompiledSemPred.ofSemM UpgradePolicySpec encodeUpgradePolicy
-    0 "futamura_upgrade_policy" 2 (by decide) (by decide) upgradePolicyProg
-    (fun x wit fuelIn rs hst _ => by
-      obtain ⟨_, hval, _⟩ := upgradePolicy_eval_sound (encodeUpgradePolicy x) wit fuelIn rs hst
-      unfold encodeUpgradePolicy at hval
-      rw [UpgradePolicyPub.unpack_pack x.1 x.2] at hval
-      exact hval)
-    (fun x hx => upgradePolicy_eval_complete x.1 hx)
-
-/-- **Compiled Word-Circuit Row-Count Theorem (`upgradePolicy_circuit_under_50_rows`):**
-The specialized First-Futamura `SemDsl` circuit compiles to `49` `WordAnd` rows (`< 50`) and `0`
-`IntMul` rows (versus thousands of CIC rows in universal proof checking!). -/
-theorem upgradePolicy_circuit_under_50_rows :
-    (SemReg.compile upgradePolicySrc).circuit.andRows.length < 50 ∧
-    (SemReg.compile upgradePolicySrc).circuit.mulRows.length = 0 := by
-  rw [show upgradePolicySrc = ⟨0, "futamura_upgrade_policy", 2, upgradePolicyOps1 ++ upgradePolicyOps2, 50, 0, 0⟩
-    from by rw [← upgradePolicySrc_ops_eq]; rfl]
-  decide +kernel
-
-/-! ### Negative Falsifiability Teeth on `upgradePolicySrc` -/
-
-/-- **Negative Tooth #1 (`tooth_upgradePolicy_deadCode_traps`):**
-`UpgradeFloor`'s `deadCode` (`refuse` on all calls, which fails `Live`) traps (`status ≠ 0#64`)
-for EVERY witness word `wit` and fuel `fuelIn`! -/
-theorem tooth_upgradePolicy_deadCode_traps (maxB : BitVec 64) (wit fuelIn : BitVec 64)
-    (rs : List Reply) :
-    let deadPub := UpgradePolicyPub.pack
-      { onSpend := 0#64, onExpire := 0#64, onSpendN := 0#64, onExpired := 0#64, maxBatch := maxB }
-    (evalSrc upgradePolicySrc deadPub wit fuelIn [] rs).status ≠ 0#64 := by
-  intro deadPub hok
-  obtain ⟨_, hval, _⟩ := upgradePolicy_eval_sound deadPub wit fuelIn rs hok
-  have hs : (UpgradePolicyPub.unpack deadPub).onSpend = 0#64 := by
-    simp [deadPub, UpgradePolicyPub.unpack_pack_masked, bitMask64]
-  have hs2 := hval.2.1
-  rw [hs] at hs2
-  exact absurd hs2 (by decide)
-
-/-- **Negative Tooth #2 (`tooth_upgradePolicy_badCode_traps`):**
-`UpgradeFloor`'s `badCode` (`onExpired = spendOne = 2`, which drops the expiry guard and fails
-`Refines`) traps (`status ≠ 0#64`) for EVERY witness word `wit` and fuel `fuelIn`! -/
-theorem tooth_upgradePolicy_badCode_traps (maxB : BitVec 64) (wit fuelIn : BitVec 64)
-    (rs : List Reply) :
-    let badPub := UpgradePolicyPub.pack
-      { onSpend := 2#64, onExpire := 1#64, onSpendN := 3#64, onExpired := 2#64, maxBatch := maxB }
-    (evalSrc upgradePolicySrc badPub wit fuelIn [] rs).status ≠ 0#64 := by
-  intro badPub hok
-  obtain ⟨_, hval, _⟩ := upgradePolicy_eval_sound badPub wit fuelIn rs hok
-  have hx : (UpgradePolicyPub.unpack badPub).onExpired = 2#64 := by
-    simp [badPub, UpgradePolicyPub.unpack_pack_masked, bitMask64]
-  have hx0 := hval.2.2.2.2.1
-  rw [hx] at hx0
-  exact absurd hx0 (by decide)
-
-/-- **Negative Tooth #3 (`tooth_upgradePolicy_bad_padding_traps`):**
-Non-zero high reserved padding bits (`bits [48..64) ≠ 0`) trap (`status ≠ 0#64`) for EVERY
-witness word `wit` and fuel `fuelIn`! -/
-theorem tooth_upgradePolicy_bad_padding_traps (wit fuelIn : BitVec 64) (rs : List Reply) :
-    let validPacked := UpgradePolicyPub.pack
-      { onSpend := 2#64, onExpire := 1#64, onSpendN := 3#64, onExpired := 0#64, maxBatch := 64#64 }
-    let corrupted := validPacked ||| (1#64 <<< 48)
-    (evalSrc upgradePolicySrc corrupted wit fuelIn [] rs).status ≠ 0#64 := by
-  intro validPacked corrupted hok
-  obtain ⟨hpad, _, _⟩ := upgradePolicy_eval_sound corrupted wit fuelIn rs hok
-  unfold UpgradePolicyPub.padOk at hpad
-  exact absurd hpad (by decide)
+theorem compileShared_checks (env : TCtx) (cuts : ReflectionCutTable env) (c : TyCert) (T : Expr)
+    (out : CompiledCert) (h : compileShared env cuts c T = some out) :
+    ChecksCompiledCertWith env cuts [] out T = true := by
+  simp only [compileShared, Option.bind_eq_bind, Option.bind_eq_some_iff] at h
+  obtain ⟨D, _, h⟩ := h
+  split at h
+  · rename_i hD
+    simp only [Option.some.injEq] at h; subst h
+    rw [shareExact_checks]
+    exact quotientPropDagWith_preserves_check env cuts [] D T hD
+  · contradiction
 
 end PanZk.ZkLean.ProofCompiler
 
 #assert_std_axioms
-  PanZk.ZkLean.ProofCompiler.hasType_complete
-  PanZk.ZkLean.ProofCompiler.defEq_complete
-  PanZk.ZkLean.ProofCompiler.hasType_iff_exists_tyCert
-  PanZk.ZkLean.ProofCompiler.elimConvScaffolding_sound
-  PanZk.ZkLean.ProofCompiler.elimConvScaffolding_cost
-  PanZk.ZkLean.ProofCompiler.elimScaffolding_preserves_typing
-  PanZk.ZkLean.ProofCompiler.elimScaffolding_cost_nonincreasing
-  PanZk.ZkLean.ProofCompiler.elimScaffolding_reflConv_strict
-  PanZk.ZkLean.ProofCompiler.elimScaffolding_idBeta_strict
-  PanZk.ZkLean.ProofCompiler.elimScaffolding_deadLet_strict
-  PanZk.ZkLean.ProofCompiler.applyRedSteps_sound
-  PanZk.ZkLean.ProofCompiler.checkGuidedJoin_sound
-  PanZk.ZkLean.ProofCompiler.tooth_nonjoining_defeq_oracle_rejected
-  PanZk.ZkLean.ProofCompiler.tooth_disjoint_reductions_rejected
-  PanZk.ZkLean.ProofCompiler.synthesizeGuidedJoin_complete
-  PanZk.ZkLean.ProofCompiler.matchCodomain_unconstrained_none
-  PanZk.ZkLean.ProofCompiler.checkInferredArgType_sound
-  PanZk.ZkLean.ProofCompiler.isCertifiedProp_sound
-  PanZk.ZkLean.ProofCompiler.metaCertCut_sound_and_complete
-  PanZk.ZkLean.ProofCompiler.tooth_erased_unconstrained_premise_rejected
-  PanZk.ZkLean.ProofCompiler.tooth_forged_certcut_rejected
-  PanZk.ZkLean.ProofCompiler.compiledProofWith_sound
-  PanZk.ZkLean.ProofCompiler.compiledProof_sound
+  PanZk.ZkLean.ProofCompiler.lowerBaselineConv_complete
+  PanZk.ZkLean.ProofCompiler.lowerBaselineDag_complete
+  PanZk.ZkLean.ProofCompiler.rawBaselineCert_complete
+  PanZk.ZkLean.ProofCompiler.rawBaselineCert_cost_le
   PanZk.ZkLean.ProofCompiler.quotientPropDagWith_preserves_check
   PanZk.ZkLean.ProofCompiler.quotientPropDagWith_cost_nonincreasing
   PanZk.ZkLean.ProofCompiler.quotientPropDag_preserves_check
   PanZk.ZkLean.ProofCompiler.quotientPropDag_cost_nonincreasing
   PanZk.ZkLean.ProofCompiler.compileTyCertWith_complete
   PanZk.ZkLean.ProofCompiler.compileKnownProof_cost_nonincreasing
+  PanZk.ZkLean.ProofCompiler.compileTyCertWith_cost_le
   PanZk.ZkLean.ProofCompiler.compileKnownProofWith_complete
   PanZk.ZkLean.ProofCompiler.compileKnownProof_complete
-  PanZk.ZkLean.ProofCompiler.futamura_modusPonens_zolean_bridge_sound
-  PanZk.ZkLean.ProofCompiler.upgradePolicy_implies_floorStatement
-  PanZk.ZkLean.ProofCompiler.upgradePolicy_eval_sound
-  PanZk.ZkLean.ProofCompiler.upgradePolicy_eval_complete
-  PanZk.ZkLean.ProofCompiler.upgradePolicyCompiledPred
-  PanZk.ZkLean.ProofCompiler.upgradePolicy_circuit_under_50_rows
-  PanZk.ZkLean.ProofCompiler.tooth_upgradePolicy_deadCode_traps
-  PanZk.ZkLean.ProofCompiler.tooth_upgradePolicy_badCode_traps
-  PanZk.ZkLean.ProofCompiler.tooth_upgradePolicy_bad_padding_traps
-
+  PanZk.ZkLean.ProofCompiler.compileShared_checks

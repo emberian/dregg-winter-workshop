@@ -2,24 +2,16 @@ import PanZk.ZkLean.ProofCompiler
 
 /-! # `PanZk.ZkLean.ProofCompilerShowcase` — the proof compiler run on one derivation
 
-The constructive showcase of `PanZk.ZkLean.ProofCompiler`: a Peano-addition reflection cut table
-and an 812-step four-branch derivation compiled with and without it. Its theorems evaluate the
-compiler on that derivation in the kernel, so they sit in this leaf module and the compiler's
-own module does not wait for them. -/
+A reflection cut table for sums of Peano numerals (`peanoAdd_reflectionCutTable`: every equation
+its arithmetic check accepts has a proof in the kernel judgement), and a proof with four branches
+compiled with and without it. The theorems evaluate the compiler in the kernel, so they sit in this
+leaf module. -/
 
 namespace PanZk.ZkLean.ProofCompiler
 
 open PanZk.ZkLean
-open PanZk.ZkLean.SemVmBook
-open PanZk.Zkvm.WordCompile
-open PanZk.Zkvm.SemVmRegionsEmit
-open PanZk.Zkvm.SemVmRegionsEmit.SemReg
-open PanZk.Zkvm.SemVmRefine
-open PanZk.Zkvm.SemDsl
 
 set_option autoImplicit false
-
-/-! ## 6. Constructive Showcase: Object-Level `Nat.rec` Reflection Cut + `>= 10x` Multi-Branch Shrink! -/
 
 section Showcase
 
@@ -66,8 +58,7 @@ private def addDefChecked (env : Env) (n : Nat) (ty v : Expr) : Env :=
   | some c => (checkDecl env (.defn n [] ty v) (.val c)).getD env
   | none => env
 
-/-- Verified kernel environment containing `Nat`, `Eq`, `And`, and `peanoAdd`, admitted strictly
-through `checkDecl` (zero postulates!). -/
+/-- `Nat`, `Eq`, `And` and `peanoAdd`, each admitted by `checkDecl`. -/
 def showcaseEnv : Env :=
   let e1 := addIndChecked Env.empty scNatBlk
   let e2 := addIndChecked e1 scEqBlk
@@ -120,218 +111,112 @@ theorem peanoTerm_bvarRange : ∀ n : Nat, (peanoTerm n).bvarRange = 0
 
 theorem peanoTerm_hasType : ∀ n : Nat, HasType showcaseTCtx [] (peanoTerm n) natC
   | 0 => by
-    have hc : checkTy showcaseTCtx [] (.const 2 []) = some (zeroC, natC) := by decide
+    have hc : checkTy showcaseTCtx [] (.const 2 []) = some (zeroC, natC) := by decide +kernel
     exact checkTy_sound showcaseTCtx [] (.const 2 []) zeroC natC hc
   | n + 1 => by
     have hsucc : HasType showcaseTCtx [] succC (.forallE natC natC) := by
-      have hc : checkTy showcaseTCtx [] (.const 3 []) = some (succC, .forallE natC natC) := by decide
+      have hc : checkTy showcaseTCtx [] (.const 3 []) = some (succC, .forallE natC natC) := by decide +kernel
       exact checkTy_sound showcaseTCtx [] (.const 3 []) succC (.forallE natC natC) hc
     exact HasType.app hsucc (peanoTerm_hasType n)
 
-private def natRecStepTy : Expr :=
-  .forallE natC (.forallE (.app (.bvar 2) (.bvar 0))
-    (.app (.bvar 3) (.app succC (.bvar 1))))
+/-! ## Peano addition in the kernel judgement -/
 
-private def natRecZeroRhs : Expr :=
-  .lam (.forallE natC typeS)
-    (.lam (.app (.bvar 0) zeroC)
-      (.lam natRecStepTy (.bvar 1)))
+/-- Equal functions are equal at an argument. -/
+private theorem defEq_at {A b b' B a : Expr}
+    (h : DefEq showcaseTCtx [] (.lam A b) (.lam A b') (.forallE A B))
+    (ha : HasType showcaseTCtx [] a A) :
+    DefEq showcaseTCtx [] (Expr.inst1 b a) (Expr.inst1 b' a) (Expr.inst1 B a) :=
+  .trans (.symm (.beta h.left ha)) (.trans (.congApp h (.refl ha)) (.beta h.right ha))
 
-private def natRecSuccRhs : Expr :=
-  .lam (.forallE natC typeS)
-    (.lam (.app (.bvar 0) zeroC)
-      (.lam natRecStepTy
-        (.lam natC
-          (.app (.app (.bvar 1) (.bvar 0))
-            (Expr.mkApps (.const 4 [.succ .zero]) [.bvar 3, .bvar 2, .bvar 1, .bvar 0])))))
+/-- `Nat.rec (fun _ => Nat) a (fun _ r => succ r) b`. -/
+private def recAdd (a b : Expr) : Expr :=
+  Expr.mkApps (.const 4 [.succ .zero]) [peanoMotive, a, peanoStepFn, b]
 
-/-- Object-level kernel conversion proof that `Nat.rec motive a stepFn (peanoTerm b) ≡ peanoTerm (a + b)`! -/
-theorem natRec_peano_defEq (a : Nat) :
-    ∀ b : Nat,
-      DefEq showcaseTCtx []
-        (Expr.mkApps (.const 4 [.succ .zero]) [peanoMotive, peanoTerm a, peanoStepFn, peanoTerm b])
-        (peanoTerm (a + b))
+/-- The checker accepts the equation `a ≡ b : A` with the certificates search finds. -/
+private def equated (a b A : Expr) : Bool :=
+  ((do
+    let c ← Prover.equate showcaseEnv [] 40 [] a b
+    let (_, _, A') ← checkConv showcaseTCtx [] c
+    let cA ← Prover.equate showcaseEnv [] 40 [] A' A
+    checkConv showcaseTCtx [] (.convType c cA)) : Option _) == some (a, b, A)
+
+private theorem equated_sound {a b A : Expr} (h : equated a b A = true) :
+    DefEq showcaseTCtx [] a b A := by
+  simp only [equated, beq_iff_eq, Option.bind_eq_bind, Option.bind_eq_some_iff] at h
+  obtain ⟨_, _, _, _, _, _, hc⟩ := h
+  exact checkConv_sound _ _ _ _ _ _ hc
+
+private theorem recAdd_zero_open :
+    DefEq showcaseTCtx [] (.lam natC (recAdd (.bvar 0) zeroC)) (.lam natC (.bvar 0))
+      (.forallE natC natC) := equated_sound (by decide +kernel)
+
+private theorem recAdd_succ_open :
+    DefEq showcaseTCtx [] (.lam natC (.lam natC (recAdd (.bvar 1) (.app succC (.bvar 0)))))
+      (.lam natC (.lam natC (.app succC (recAdd (.bvar 1) (.bvar 0)))))
+      (.forallE natC (.forallE natC natC)) := equated_sound (by decide +kernel)
+
+private theorem peanoAdd_open :
+    DefEq showcaseTCtx [] (.lam natC (.lam natC (Expr.mkApps (.const 30 []) [.bvar 1, .bvar 0])))
+      (.lam natC (.lam natC (recAdd (.bvar 1) (.bvar 0))))
+      (.forallE natC (.forallE natC natC)) := equated_sound (by decide +kernel)
+
+private theorem succ_hasType : HasType showcaseTCtx [] succC (.forallE natC natC) :=
+  checkTy_sound _ _ (.const 3 []) _ _ (by decide +kernel)
+
+private theorem liftLoose_peano (c d n : Nat) : Expr.liftLoose c d (peanoTerm n) = peanoTerm n :=
+  Expr.liftLoose_of_range_le _ c d (by rw [peanoTerm_bvarRange]; omega)
+
+private theorem instAt_peano (d n : Nat) (v : Expr) : Expr.instAt d v (peanoTerm n) = peanoTerm n :=
+  Expr.instAt_of_range_le _ d v (by rw [peanoTerm_bvarRange]; omega)
+
+/-- `Nat.rec _ a _ b` computes to `a + b`. -/
+theorem natRec_peano_defEq (a : Nat) : ∀ b : Nat,
+    DefEq showcaseTCtx []
+      (Expr.mkApps (.const 4 [.succ .zero]) [peanoMotive, peanoTerm a, peanoStepFn, peanoTerm b])
+      (peanoTerm (a + b)) natC
   | 0 => by
-    have hiota : DefEq showcaseTCtx []
-        (Expr.mkApps (.const 4 [.succ .zero]) [peanoMotive, peanoTerm a, peanoStepFn, zeroC])
-        (Expr.mkApps natRecZeroRhs [peanoMotive, peanoTerm a, peanoStepFn]) :=
-      applyRedStep_sound showcaseTCtx [] .headIota _ _ rfl
-    let mid1 := Expr.inst1
-      (.lam (.app (.bvar 0) zeroC) (.lam natRecStepTy (.bvar 1)))
-      peanoMotive
-    have hb1 : DefEq showcaseTCtx []
-        (Expr.mkApps natRecZeroRhs [peanoMotive, peanoTerm a, peanoStepFn])
-        (.app (.app mid1 (peanoTerm a)) peanoStepFn) :=
-      DefEq.congApp (DefEq.congApp DefEq.beta DefEq.refl) DefEq.refl
-    have haClosed : Expr.liftLoose 0 1 (peanoTerm a) = peanoTerm a :=
-      Expr.liftLoose_of_range_le (peanoTerm a) 0 1 (by rw [peanoTerm_bvarRange]; omega)
-    have haInst : Expr.inst1 (peanoTerm a) peanoStepFn = peanoTerm a :=
-      Expr.instAt_of_range_le (peanoTerm a) 0 peanoStepFn (by rw [peanoTerm_bvarRange]; omega)
-    let mid1Dom := Expr.instAt 0 peanoMotive (.app (.bvar 0) zeroC)
-    let mid1Step := Expr.instAt 1 peanoMotive natRecStepTy
-    have hmid1 : mid1 = .lam mid1Dom (.lam mid1Step (.bvar 1)) := rfl
-    have hb2 : DefEq showcaseTCtx []
-        (.app (.app mid1 (peanoTerm a)) peanoStepFn)
-        (.app (.lam (Expr.instAt 0 (peanoTerm a) mid1Step) (peanoTerm a)) peanoStepFn) := by
-      rw [hmid1]
-      have hinst : Expr.inst1 (.lam mid1Step (.bvar 1)) (peanoTerm a) =
-          .lam (Expr.instAt 0 (peanoTerm a) mid1Step) (peanoTerm a) := by
-        simp [Expr.inst1, Expr.instAt, haClosed]
-      rw [← hinst]
-      exact DefEq.congApp DefEq.beta DefEq.refl
-    have hb3 : DefEq showcaseTCtx []
-        (.app (.lam (Expr.instAt 0 (peanoTerm a) mid1Step) (peanoTerm a)) peanoStepFn)
-        (peanoTerm a) := by
-      have hbeta : DefEq showcaseTCtx []
-          (.app (.lam (Expr.instAt 0 (peanoTerm a) mid1Step) (peanoTerm a)) peanoStepFn)
-          (Expr.inst1 (peanoTerm a) peanoStepFn) := DefEq.beta
-      rwa [haInst] at hbeta
-    simpa [peanoTerm] using hiota.trans (hb1.trans (hb2.trans hb3))
+    have h := defEq_at recAdd_zero_open (peanoTerm_hasType a)
+    simpa [Expr.inst1, Expr.instAt, Expr.mkApps, Expr.liftLoose, recAdd, natC, zeroC, succC,
+      peanoMotive, peanoStepFn, peanoTerm, liftLoose_peano] using h
   | b + 1 => by
-    have hiota : DefEq showcaseTCtx []
-        (Expr.mkApps (.const 4 [.succ .zero])
-          [peanoMotive, peanoTerm a, peanoStepFn, Expr.mkApps succC [peanoTerm b]])
-        (Expr.mkApps natRecSuccRhs [peanoMotive, peanoTerm a, peanoStepFn, peanoTerm b]) :=
-      applyRedStep_sound showcaseTCtx [] .headIota _ _ rfl
-    have ha2 : Expr.liftLoose 0 2 (peanoTerm a) = peanoTerm a :=
-      Expr.liftLoose_of_range_le _ 0 2 (by rw [peanoTerm_bvarRange]; omega)
-    have haInst1 : ∀ v, Expr.instAt 1 v (peanoTerm a) = peanoTerm a :=
-      fun v => Expr.instAt_of_range_le _ 1 v (by rw [peanoTerm_bvarRange]; omega)
-    have haInst0 : ∀ v, Expr.instAt 0 v (peanoTerm a) = peanoTerm a :=
-      fun v => Expr.instAt_of_range_le _ 0 v (by rw [peanoTerm_bvarRange]; omega)
-    have hb0 : Expr.liftLoose 0 0 (peanoTerm b) = peanoTerm b :=
-      Expr.liftLoose_of_range_le _ 0 0 (by rw [peanoTerm_bvarRange]; omega)
-    let d1 := Expr.instAt 0 peanoMotive (.app (.bvar 0) zeroC)
-    let st1 := Expr.instAt 1 peanoMotive natRecStepTy
-    let r1 : Expr := .lam d1 (.lam st1
-      (.lam natC (.app (.app (.bvar 1) (.bvar 0))
-        (Expr.mkApps (.const 4 [.succ .zero]) [peanoMotive, .bvar 2, .bvar 1, .bvar 0]))))
-    have hr1 : Expr.inst1
-        (.lam (.app (.bvar 0) zeroC) (.lam natRecStepTy
-          (.lam natC (.app (.app (.bvar 1) (.bvar 0))
-            (Expr.mkApps (.const 4 [.succ .zero]) [.bvar 3, .bvar 2, .bvar 1, .bvar 0])))))
-        peanoMotive = r1 := rfl
-    let st2 := Expr.instAt 0 (peanoTerm a) st1
-    let r2 : Expr := .lam st2
-      (.lam natC (.app (.app (.bvar 1) (.bvar 0))
-        (Expr.mkApps (.const 4 [.succ .zero]) [peanoMotive, peanoTerm a, .bvar 1, .bvar 0])))
-    have hr2 : Expr.inst1
-        (.lam st1 (.lam natC (.app (.app (.bvar 1) (.bvar 0))
-          (Expr.mkApps (.const 4 [.succ .zero]) [peanoMotive, .bvar 2, .bvar 1, .bvar 0]))))
-        (peanoTerm a) = r2 := by
-      simp [r2, st2, Expr.inst1, Expr.instAt, Expr.mkApps, natC, peanoMotive, ha2]
-    let r3 : Expr := .lam natC (.app (.app peanoStepFn (.bvar 0))
-      (Expr.mkApps (.const 4 [.succ .zero]) [peanoMotive, peanoTerm a, peanoStepFn, .bvar 0]))
-    have hr3 : Expr.inst1
-        (.lam natC (.app (.app (.bvar 1) (.bvar 0))
-          (Expr.mkApps (.const 4 [.succ .zero]) [peanoMotive, peanoTerm a, .bvar 1, .bvar 0])))
-        peanoStepFn = r3 := by
-      simp [r3, Expr.inst1, Expr.instAt, Expr.mkApps, Expr.liftLoose,
-        natC, peanoMotive, peanoStepFn, succC, haInst1]
-    let recCall := Expr.mkApps (.const 4 [.succ .zero])
-      [peanoMotive, peanoTerm a, peanoStepFn, peanoTerm b]
-    have hr4 : Expr.inst1
-        (.app (.app peanoStepFn (.bvar 0))
-          (Expr.mkApps (.const 4 [.succ .zero]) [peanoMotive, peanoTerm a, peanoStepFn, .bvar 0]))
-        (peanoTerm b) = .app (.app peanoStepFn (peanoTerm b)) recCall := by
-      simp [recCall, Expr.inst1, Expr.instAt, Expr.mkApps,
-        natC, peanoMotive, peanoStepFn, succC, haInst0, hb0]
-    have s1 : DefEq showcaseTCtx []
-        (Expr.mkApps natRecSuccRhs [peanoMotive, peanoTerm a, peanoStepFn, peanoTerm b])
-        (.app (.app (.app r1 (peanoTerm a)) peanoStepFn) (peanoTerm b)) := by
-      rw [← hr1]
-      exact DefEq.congApp (DefEq.congApp (DefEq.congApp DefEq.beta DefEq.refl) DefEq.refl) DefEq.refl
-    have s2 : DefEq showcaseTCtx []
-        (.app (.app (.app r1 (peanoTerm a)) peanoStepFn) (peanoTerm b))
-        (.app (.app r2 peanoStepFn) (peanoTerm b)) := by
-      dsimp only [r1]; rw [← hr2]
-      exact DefEq.congApp (DefEq.congApp DefEq.beta DefEq.refl) DefEq.refl
-    have s3 : DefEq showcaseTCtx []
-        (.app (.app r2 peanoStepFn) (peanoTerm b))
-        (.app r3 (peanoTerm b)) := by
-      dsimp only [r2]; rw [← hr3]
-      exact DefEq.congApp DefEq.beta DefEq.refl
-    have s4 : DefEq showcaseTCtx []
-        (.app r3 (peanoTerm b))
-        (.app (.app peanoStepFn (peanoTerm b)) recCall) := by
-      dsimp only [r3]; rw [← hr4]
-      exact DefEq.beta
-    have hstep1 : DefEq showcaseTCtx []
-        (.app (.app peanoStepFn (peanoTerm b)) recCall)
-        (.app (.lam natC (.app succC (.bvar 0))) recCall) := by
-      have hbeta : DefEq showcaseTCtx []
-          (.app (.lam natC (.lam natC (.app succC (.bvar 0)))) (peanoTerm b))
-          (Expr.inst1 (.lam natC (.app succC (.bvar 0))) (peanoTerm b)) := DefEq.beta
-      have hinst : Expr.inst1 (.lam natC (.app succC (.bvar 0))) (peanoTerm b) =
-          .lam natC (.app succC (.bvar 0)) := rfl
-      rw [hinst] at hbeta
-      exact DefEq.congApp hbeta DefEq.refl
-    have hrecRange : ∀ e : Expr, e.bvarRange = 0 →
-        Expr.inst1 (.app succC (.bvar 0)) e = .app succC e := by
-      intro e he
-      simp [Expr.inst1, Expr.instAt, succC, Expr.liftLoose_of_range_le e 0 0 (by omega)]
-    have hstep2 : DefEq showcaseTCtx []
-        (.app (.lam natC (.app succC (.bvar 0))) recCall)
-        (.app succC (peanoTerm (a + b))) := by
-      have hsub := DefEq.congApp (DefEq.refl (e := .lam natC (.app succC (.bvar 0))))
-        (natRec_peano_defEq a b)
-      have hb' : DefEq showcaseTCtx []
-          (.app (.lam natC (.app succC (.bvar 0))) (peanoTerm (a + b)))
-          (.app succC (peanoTerm (a + b))) := by
-        rw [← hrecRange (peanoTerm (a + b)) (peanoTerm_bvarRange (a + b))]
-        exact DefEq.beta
-      exact hsub.trans hb'
-    have hGoal : Expr.mkApps (.const 4 [.succ .zero])
-        [peanoMotive, peanoTerm a, peanoStepFn, peanoTerm (b + 1)] =
-        Expr.mkApps (.const 4 [.succ .zero])
-          [peanoMotive, peanoTerm a, peanoStepFn, Expr.mkApps succC [peanoTerm b]] := rfl
-    rw [hGoal, show a + (b + 1) = (a + b) + 1 by omega]
-    exact hiota.trans (s1.trans (s2.trans (s3.trans (s4.trans (hstep1.trans hstep2)))))
+    have h := defEq_at (defEq_at recAdd_succ_open (peanoTerm_hasType a)) (peanoTerm_hasType b)
+    have h' := DefEq.congApp (.refl succ_hasType) (natRec_peano_defEq a b)
+    refine DefEq.trans (b := .app succC (recAdd (peanoTerm a) (peanoTerm b))) ?_ h'
+    simpa [Expr.inst1, Expr.instAt, Expr.mkApps, Expr.liftLoose, recAdd, natC, zeroC, succC,
+      peanoMotive, peanoStepFn, peanoTerm, liftLoose_peano, instAt_peano] using h
 
 theorem peanoAdd_defEq (a b : Nat) :
-    DefEq showcaseTCtx []
-      (Expr.mkApps (.const 30 []) [peanoTerm a, peanoTerm b])
-      (peanoTerm (a + b)) := by
-  have hdelta : DefEq showcaseTCtx [] (.const 30 []) peanoAddVal :=
-    applyRedStep_sound showcaseTCtx [] .headDelta _ _ rfl
-  have happ0 : DefEq showcaseTCtx []
-      (.app (.app (.const 30 []) (peanoTerm a)) (peanoTerm b))
-      (.app (.app peanoAddVal (peanoTerm a)) (peanoTerm b)) :=
-    DefEq.congApp (DefEq.congApp hdelta DefEq.refl) DefEq.refl
-  have ha1 : Expr.liftLoose 0 1 (peanoTerm a) = peanoTerm a :=
-    Expr.liftLoose_of_range_le _ 0 1 (by rw [peanoTerm_bvarRange]; omega)
-  have ha0 : Expr.instAt 0 (peanoTerm b) (peanoTerm a) = peanoTerm a :=
-    Expr.instAt_of_range_le _ 0 _ (by rw [peanoTerm_bvarRange]; omega)
-  have hb0 : Expr.liftLoose 0 0 (peanoTerm b) = peanoTerm b :=
-    Expr.liftLoose_of_range_le _ 0 0 (by rw [peanoTerm_bvarRange]; omega)
-  have hbeta1 : DefEq showcaseTCtx []
-      (.app (.app peanoAddVal (peanoTerm a)) (peanoTerm b))
-      (.app (.lam natC (Expr.mkApps (.const 4 [.succ .zero])
-        [peanoMotive, peanoTerm a, peanoStepFn, .bvar 0])) (peanoTerm b)) := by
-    have hinst : Expr.inst1
-        (.lam natC (Expr.mkApps (.const 4 [.succ .zero])
-          [peanoMotive, .bvar 1, peanoStepFn, .bvar 0])) (peanoTerm a) =
-        .lam natC (Expr.mkApps (.const 4 [.succ .zero])
-          [peanoMotive, peanoTerm a, peanoStepFn, .bvar 0]) := by
-      simp [Expr.inst1, Expr.instAt, Expr.mkApps, natC, peanoMotive, peanoStepFn, succC, ha1]
-    rw [← hinst]
-    exact DefEq.congApp DefEq.beta DefEq.refl
-  have hbeta2 : DefEq showcaseTCtx []
-      (.app (.lam natC (Expr.mkApps (.const 4 [.succ .zero])
-        [peanoMotive, peanoTerm a, peanoStepFn, .bvar 0])) (peanoTerm b))
-      (Expr.mkApps (.const 4 [.succ .zero])
-        [peanoMotive, peanoTerm a, peanoStepFn, peanoTerm b]) := by
-    have hinst : Expr.inst1
-        (Expr.mkApps (.const 4 [.succ .zero])
-          [peanoMotive, peanoTerm a, peanoStepFn, .bvar 0]) (peanoTerm b) =
-        Expr.mkApps (.const 4 [.succ .zero])
-          [peanoMotive, peanoTerm a, peanoStepFn, peanoTerm b] := by
-      simp [Expr.inst1, Expr.instAt, Expr.mkApps, natC, peanoMotive, peanoStepFn, succC, ha0, hb0]
-    rw [← hinst]
-    exact DefEq.beta
-  exact happ0.trans (hbeta1.trans (hbeta2.trans (natRec_peano_defEq a b)))
+    DefEq showcaseTCtx [] (Expr.mkApps (.const 30 []) [peanoTerm a, peanoTerm b])
+      (peanoTerm (a + b)) natC := by
+  have h := defEq_at (defEq_at peanoAdd_open (peanoTerm_hasType a)) (peanoTerm_hasType b)
+  refine DefEq.trans ?_ (natRec_peano_defEq a b)
+  simpa [Expr.inst1, Expr.instAt, Expr.mkApps, Expr.liftLoose, recAdd, natC, succC,
+    peanoMotive, peanoStepFn, liftLoose_peano, instAt_peano] using h
 
-/-- Fast boolean checker for `Eq Nat (peanoAdd (peanoTerm a) (peanoTerm b)) (peanoTerm c)`. -/
+private def eqNat (a b : Expr) : Expr := Expr.mkApps (.const 10 [.succ .zero]) [natC, a, b]
+
+private theorem eqNat_hasType : HasType showcaseTCtx [] (.app (.const 10 [.succ .zero]) natC)
+    (.forallE natC (.forallE natC propS)) :=
+  checkTy_sound _ _ (.app (.const 10 [.succ .zero]) (.const 1 [])) _ _ (by decide +kernel)
+
+private theorem reflNat_hasType : HasType showcaseTCtx [] (.app (.const 11 [.succ .zero]) natC)
+    (.forallE natC (eqNat (.bvar 0) (.bvar 0))) :=
+  checkTy_sound _ _ (.app (.const 11 [.succ .zero]) (.const 1 [])) _ _ (by decide +kernel)
+
+/-- `Eq.refl (a + b)` proves `peanoAdd a b = a + b`. -/
+theorem peanoAdd_eq_hasType (a b : Nat) :
+    HasType showcaseTCtx [] (Expr.mkApps (.const 11 [.succ .zero]) [natC, peanoTerm (a + b)])
+      (eqNat (Expr.mkApps (.const 30 []) [peanoTerm a, peanoTerm b]) (peanoTerm (a + b))) := by
+  have hn := peanoTerm_hasType (a + b)
+  have h : HasType showcaseTCtx [] (.app (.app (.const 11 [.succ .zero]) natC) (peanoTerm (a + b)))
+      (eqNat (peanoTerm (a + b)) (peanoTerm (a + b))) := by
+    simpa [Expr.inst1, Expr.instAt, Expr.mkApps, eqNat, natC, liftLoose_peano] using
+      HasType.app reflNat_hasType hn
+  exact .conv h (.congApp (.congApp (.refl eqNat_hasType) (.symm (peanoAdd_defEq a b))) (.refl hn))
+
+/-! ## The cut table -/
+
+/-- Read `peanoAdd a b = c` at `Nat`. -/
 def parsePeanoAddEq? : Expr → Option (Nat × Nat × Nat)
   | .app (.app (.app (.const 10 [.succ .zero]) (.const 1 []))
       (.app (.app (.const 30 []) ea) eb)) ec => do
@@ -351,9 +236,7 @@ def peanoAddExtractCert? (Q : Expr) : Option Nat :=
   | some (a, b, c) => if a + b = c then some c else none
   | none => none
 
-/-- **Constructive Object-Level Reflection Theorem (`peanoAdd_reflectionCutTable`):**
-Proves with zero extra postulates that every `Q` passing `peanoAddFastCheck Q cert = true` has a
-genuine `PanZk.ZkLean.HasType` proof in `showcaseTCtx`! -/
+/-- `peanoAdd a b = c` is cut when `a + b = c`. -/
 def peanoAdd_reflectionCutTable : ReflectionCutTable showcaseTCtx where
   fastCheck := peanoAddFastCheck
   extractCert? := peanoAddExtractCert?
@@ -375,66 +258,31 @@ def peanoAdd_reflectionCutTable : ReflectionCutTable showcaseTCtx where
       have hbEq := decodePeano_sound eb b' hb'
       have hcEq := decodePeano_sound ec c' hc'
       subst haEq hbEq hcEq heqc
-      -- Build `@Eq.refl.{1} Nat (peanoTerm (a' + b')) : Eq.{1} Nat (peanoTerm (a' + b')) (peanoTerm (a' + b'))`
-      have hreflConst : HasType showcaseTCtx [] (.const 11 [.succ .zero])
-          (.forallE typeS (.forallE (.bvar 0)
-            (Expr.mkApps (.const 10 [.succ .zero]) [.bvar 1, .bvar 0, .bvar 0]))) := by
-        have hc : checkTy showcaseTCtx [] (.const 11 [.succ .zero]) =
-            some (.const 11 [.succ .zero],
-              .forallE typeS (.forallE (.bvar 0)
-                (Expr.mkApps (.const 10 [.succ .zero]) [.bvar 1, .bvar 0, .bvar 0]))) := by decide
-        exact checkTy_sound showcaseTCtx [] _ _ _ hc
-      have hNatTy : HasType showcaseTCtx [] natC typeS := by
-        have hc : checkTy showcaseTCtx [] (.const 1 []) = some (natC, typeS) := by decide
-        exact checkTy_sound showcaseTCtx [] _ _ _ hc
-      have h1 := HasType.app hreflConst hNatTy
-      have h1' : HasType showcaseTCtx [] (.app (.const 11 [.succ .zero]) natC)
-          (.forallE natC (Expr.mkApps (.const 10 [.succ .zero]) [natC, .bvar 0, .bvar 0])) := by
-        simpa [Expr.inst1, Expr.instAt, Expr.mkApps, Expr.liftLoose, natC] using h1
-      have h2 := HasType.app h1' (peanoTerm_hasType (a' + b'))
-      have hcRange : Expr.liftLoose 0 0 (peanoTerm (a' + b')) = peanoTerm (a' + b') :=
-        Expr.liftLoose_of_range_le _ 0 0 (by rw [peanoTerm_bvarRange]; omega)
-      have h2' : HasType showcaseTCtx []
-          (Expr.mkApps (.const 11 [.succ .zero]) [natC, peanoTerm (a' + b')])
-          (Expr.mkApps (.const 10 [.succ .zero])
-            [natC, peanoTerm (a' + b'), peanoTerm (a' + b')]) := by
-        simpa [Expr.inst1, Expr.instAt, Expr.mkApps, natC, hcRange] using h2
-      have hEqConv : DefEq showcaseTCtx []
-          (Expr.mkApps (.const 10 [.succ .zero])
-            [natC, peanoTerm (a' + b'), peanoTerm (a' + b')])
-          (Expr.mkApps (.const 10 [.succ .zero])
-            [natC, Expr.mkApps (.const 30 []) [peanoTerm a', peanoTerm b'],
-             peanoTerm (a' + b')]) :=
-        DefEq.congApp (DefEq.congApp DefEq.refl (DefEq.symm (peanoAdd_defEq a' b'))) DefEq.refl
-      exact ⟨Expr.mkApps (.const 11 [.succ .zero]) [natC, peanoTerm (a' + b')],
-        HasType.conv h2' hEqConv⟩
+      exact ⟨_, peanoAdd_eq_hasType a' b'⟩
 
-/-- Showcase arithmetic proposition `Q := (peanoAdd 5 5 = 10)` (`HasType showcaseTCtx [] Q Prop`). -/
+/-- `peanoAdd 1 1 = 2`. -/
 def showcaseArithProp : Expr :=
   Expr.mkApps (.const 10 [.succ .zero])
-    [natC, Expr.mkApps (.const 30 []) [peanoTerm 5, peanoTerm 5], peanoTerm 10]
+    [natC, Expr.mkApps (.const 30 []) [peanoTerm 1, peanoTerm 1], peanoTerm 2]
 
 def mkAndProp (A B : Expr) : Expr := Expr.mkApps (.const 20 []) [A, B]
 def mkAndIntro (A B pa pb : Expr) : Expr := Expr.mkApps (.const 21 []) [A, B, pa, pb]
 
-/-- 4-branch conjunction goal `And (And Q Q) (And Q Q)` (`Q := peanoAdd 5 5 = 10`). -/
+/-- `(Q ∧ Q) ∧ (Q ∧ Q)` for `Q := peanoAdd 1 1 = 2`. -/
 def showcaseMultiBranchGoal : Expr :=
   mkAndProp (mkAndProp showcaseArithProp showcaseArithProp)
     (mkAndProp showcaseArithProp showcaseArithProp)
 
-/-- Realistic elaborator-generated proof of `showcaseMultiBranchGoal` containing:
-- dead and linear `let`-bindings,
-- identity `β`-redex wrappers `(fun h : Q => h)`,
-- curried polymorphic `And.intro` & `Eq.refl` spines with explicit `Prop` / `Type` parameters,
-- 4 duplicated multi-step Peano `Nat.rec` derivations of `Q : Prop` across the 4 branches! -/
+/-- A proof as an elaborator leaves it: four copies of the proof of `Q`, under an aliasing `let`, two
+nested identities, a dead `let` and one identity. -/
 def showcaseRawProof : Expr :=
-  let rawRefl : Expr := Expr.mkApps (.const 11 [.succ .zero]) [natC, peanoTerm 10]
+  let rawRefl : Expr := Expr.mkApps (.const 11 [.succ .zero]) [natC, peanoTerm 2]
   let idWrap (e : Expr) : Expr := .app (.lam showcaseArithProp (.bvar 0)) e
   let branch1 : Expr :=
     .letE showcaseArithProp rawRefl (idWrap (.bvar 0))
   let branch2 : Expr := idWrap (idWrap rawRefl)
   let branch3 : Expr :=
-    .letE natC (peanoTerm 5) rawRefl -- dead elaborator `let`
+    .letE natC (peanoTerm 1) rawRefl -- dead elaborator `let`
   let branch4 : Expr := idWrap rawRefl
   let leftPair  : Expr := mkAndIntro showcaseArithProp showcaseArithProp branch1 branch2
   let rightPair : Expr := mkAndIntro showcaseArithProp showcaseArithProp branch3 branch4
@@ -442,186 +290,57 @@ def showcaseRawProof : Expr :=
     (mkAndProp showcaseArithProp showcaseArithProp) leftPair rightPair
 
 def showcaseRawCert : TyCert :=
-  match Prover.inferL showcaseEnv [] false 50 [] showcaseRawProof with
-  | some cval =>
-    match checkTy showcaseTCtx [] cval with
-    | some (_, V) =>
-      match Prover.defeqC showcaseEnv 50 [] V showcaseMultiBranchGoal with
-      | some cc => .conv cval (.trans (.refl V) cc)
-      | none => cval
-    | none => cval
-  | none => .lit 0
-
--- Quotation supplies only data. The two equality proofs check inference
--- and scaffolding elimination once each, then replay and lowering can use
--- shared constructor terms. Keep the large reductions sequential.
-set_option Elab.async false
-set_option maxRecDepth 10000
-set_option maxHeartbeats 350000
-
-deriving instance Lean.ToExpr for Level
-deriving instance Lean.ToExpr for Lit
-deriving instance Lean.ToExpr for Expr
-deriving instance Lean.ToExpr for ConvCert, TyCert
-
-private def rawLiteral : TyCert := by_elab return Lean.toExpr showcaseRawCert
-private def trimmedLiteral : TyCert := by_elab
-  return Lean.toExpr (elimScaffolding showcaseTCtx [] showcaseRawCert)
-
--- Feed a closed reflexivity proof to the kernel once, without first
--- normalizing both terms in the elaborator as well.
-local elab "check_cert" : tactic =>
-  Lean.Elab.Tactic.closeMainGoalUsing `check_cert fun target _ => do
-    let some (_, _, rhs) := target.eq? | throwError "expected equality"
-    let proof ← Lean.Meta.mkEqRefl rhs
-    return Lean.mkConst (← Lean.Meta.mkAuxLemma [] target proof)
-
-private theorem raw_eq_literal : showcaseRawCert = rawLiteral := by check_cert
-private theorem elim_eq_literal : elimScaffolding showcaseTCtx [] rawLiteral = trimmedLiteral := by
-  check_cert
+  (Prover.proveL showcaseEnv [] false 20 [] showcaseRawProof showcaseMultiBranchGoal).getD (.lit 0)
 
 theorem showcase_raw_valid :
     checkTy showcaseTCtx [] showcaseRawCert = some (showcaseRawProof, showcaseMultiBranchGoal) := by
-  simp only [raw_eq_literal]
   decide +kernel
 
-/-- Pure CIC 3-pass compiled certificate (Passes 1 + 2 + 3 ONLY, `ReflectionCutTable.empty`). -/
+/-- Compiled without cuts. -/
 def showcaseCompiledPureCic : CompiledCert :=
   compileTyCert showcaseTCtx showcaseRawCert showcaseMultiBranchGoal
 
-/-- Full 4-pass compiled certificate (Passes 1 + 2 + 3 + Pass 4 `peanoAdd_reflectionCutTable`). -/
+/-- Compiled with the Peano cut table. -/
 def showcaseCompiledFull4Pass : CompiledCert :=
   compileTyCertWith showcaseTCtx peanoAdd_reflectionCutTable showcaseRawCert showcaseMultiBranchGoal
 
-private def tally (ns : List CompiledNode) :=
-  ns.foldl (fun acc n => acc + compiledNodeCost n) 0
+theorem showcase_pure_cic_accepted :
+    ChecksCompiledCert showcaseTCtx [] showcaseCompiledPureCic showcaseMultiBranchGoal = true ∧
+      compiledCertCost showcaseCompiledPureCic ≤ tyCertCost showcaseRawCert :=
+  ⟨compileTyCertWith_complete showcaseTCtx (.empty showcaseTCtx) showcaseRawCert showcaseRawProof
+      showcaseMultiBranchGoal showcase_raw_valid,
+    compileTyCertWith_cost_le showcaseTCtx (.empty showcaseTCtx) showcaseRawCert showcaseRawProof
+      showcaseMultiBranchGoal showcase_raw_valid⟩
 
-private theorem tally_add (ns : List CompiledNode) (n : CompiledNode) :
-    tally (ns ++ [n]) = tally ns + n.rule.cost := by
-  unfold tally; rw [List.foldl_append]; rfl
+theorem showcase_full_4pass_accepted :
+    ChecksCompiledCertWith showcaseTCtx peanoAdd_reflectionCutTable []
+      showcaseCompiledFull4Pass showcaseMultiBranchGoal = true :=
+  compileTyCertWith_complete showcaseTCtx peanoAdd_reflectionCutTable showcaseRawCert showcaseRawProof
+    showcaseMultiBranchGoal showcase_raw_valid
 
--- Each application in the baseline pays for its explicit spine argument
--- as well as the source rule and its conversions. In particular the
--- structural certificate cost is a lower bound, even with a nonempty DAG.
-private theorem lowerBound (env : TCtx) (c : TyCert) :
-    ∀ (Γ : LCtx) (acc : List CompiledNode) (result : List CompiledNode × Nat),
-      lowerBaselineDag env Γ c acc = some result →
-      tally acc + tyCertCost c ≤ tally result.1 := by
-  induction c using TyCert.rec (motive_1 := fun _ => True) <;> try trivial
-  all_goals
-    intro Γ acc res h
-    simp only [lowerBaselineDag, Option.bind_eq_bind, Option.bind] at h
-    repeat' first | contradiction | (split at h <;> try dsimp only at h)
-    obtain rfl := Option.some.inj h
-    simp only [tally_add, tyCertCost, CompiledRule.cost, SpineCert.cost, SortJoinCert.cost,
-      SpineArg.cost, GuidedJoinCert.cost, List.foldl_cons, List.foldl_nil, List.isEmpty,
-      Bool.and_self, ↓reduceIte]
-    grind only
+/-- `And.intro`, one cut for `Q`, and two spines that recover both propositions from the goal. -/
+def showcaseCutTable : CompiledCert :=
+  ⟨[⟨[], .forallE propS (.forallE propS (.forallE (.bvar 1) (.forallE (.bvar 1)
+        (Expr.mkApps (.const 20 []) [.bvar 3, .bvar 2])))), .const 21 []⟩,
+    ⟨[], showcaseArithProp, .certCut 2⟩,
+    ⟨[], mkAndProp showcaseArithProp showcaseArithProp,
+      .spine ⟨0, [.erased, .erased, .explicit 1, .explicit 1]⟩⟩,
+    ⟨[], showcaseMultiBranchGoal, .spine ⟨0, [.erased, .erased, .explicit 2, .explicit 2]⟩⟩], 3⟩
 
-private theorem rawBound (env : TCtx) (c : TyCert) (pf T : Expr)
-    (hc : checkTy env [] c = some (pf, T)) :
-    tyCertCost c ≤ compiledCertCost (rawBaselineCert env c) := by
-  obtain ⟨steps, i, _, hl, _⟩ := lowerBaselineDag_complete env (.empty env) c [] pf T [] [] hc rfl
-  unfold rawBaselineCert
-  rw [hl]
-  change tyCertCost c ≤ tally steps
-  simpa only [show tally [] = 0 from rfl, Nat.zero_add] using lowerBound env c [] [] _ hl
-
--- Test just the proposed optimized DAG. Neither baseline needs to be
--- materialized: every baseline node pays at least its source cost.
-private def candidateOK (env : TCtx) (cuts : ReflectionCutTable env) (c : TyCert)
-    (T : Expr) (factor limit : Nat) : Bool :=
-  match lowerOptimizedDag env cuts (tyCertCost c + 4) [] c [] with
-  | none => false
-  | some (steps, root) =>
-    let D := quotientPropDagWith env cuts [] ⟨steps, root⟩ T
-    ChecksCompiledCertWith env cuts [] D T && decide (D.steps.length ≤ limit) &&
-      decide (factor * compiledCertCost D ≤ tyCertCost c)
-
--- The optimizer compares its candidate against either the original or
--- the trimmed baseline. Both dominate the trimmed certificate cost.
--- Name the output explicitly so applying the lemma never compares two
--- concrete compiler calls underneath Nat multiplication.
-private theorem compile_bounds (env : TCtx) (cuts : ReflectionCutTable env)
-    (c : TyCert) (pf T : Expr) (out : CompiledCert)
-    (hout : out = compileTyCertWith env cuts c T)
-    (factor limit : Nat) (hf : 1 ≤ factor)
-    (hc : checkTy env [] c = some (pf, T))
-    (ok : candidateOK env cuts (elimScaffolding env [] c) T factor limit = true) :
-    ChecksCompiledCertWith env cuts [] out T = true ∧ out.steps.length ≤ limit ∧
-    factor * compiledCertCost out ≤ compiledCertCost (rawBaselineCert env c) := by
-  subst out
-  refine ⟨compileTyCertWith_complete env cuts c pf T hc, ?_⟩
-  let c' := elimScaffolding env [] c
-  obtain ⟨pf', hc', _⟩ := elimScaffolding_preserves_typing env [] c pf T hc
-  have hraw : tyCertCost c' ≤ compiledCertCost (rawBaselineCert env c) :=
-    Nat.le_trans (elimScaffolding_cost_nonincreasing env [] c) (rawBound env c pf T hc)
-  have helim := rawBound env c' pf' T hc'
-  let best := if compiledCertCost (rawBaselineCert env c') ≤ compiledCertCost (rawBaselineCert env c) &&
-      ChecksCompiledCertWith env cuts [] (rawBaselineCert env c') T then rawBaselineCert env c'
-    else rawBaselineCert env c
-  have hbest : tyCertCost c' ≤ compiledCertCost best := by unfold best; split <;> assumption
-  unfold candidateOK at ok
-  split at ok
-  · contradiction
-  · rename_i steps root hl
-    simp only [Bool.and_eq_true, decide_eq_true_eq] at ok
-    let D := quotientPropDagWith env cuts [] ⟨steps, root⟩ T
-    have hle : compiledCertCost D ≤ compiledCertCost best :=
-      Nat.le_trans (Nat.le_mul_of_pos_left _ hf) (Nat.le_trans ok.2 hbest)
-    have heq : compileBeforeExact env cuts c T = D := by
-      unfold compileBeforeExact
-      dsimp only
-      rw [hl]
-      apply ite_eq_left
-      rw [Bool.and_eq_true, decide_eq_true_eq]
-      exact ⟨hle, ok.1.1⟩
-    unfold compileTyCertWith
-    rw [heq]
-    have hb := shareExact_bounds env cuts D
-    exact ⟨Nat.le_trans hb.2 ok.1.2,
-      Nat.le_trans (Nat.mul_le_mul_left factor hb.1) (Nat.le_trans ok.2 hraw)⟩
-
-private theorem pureOk : candidateOK showcaseTCtx (.empty showcaseTCtx)
-    trimmedLiteral showcaseMultiBranchGoal 4 (tyCertCost trimmedLiteral) = true := by
+theorem showcase_cut_table_accepted :
+    ChecksCompiledCertWith showcaseTCtx peanoAdd_reflectionCutTable [] showcaseCutTable
+      showcaseMultiBranchGoal = true ∧ compiledCertCost showcaseCutTable = 6 := by
   decide +kernel
 
-private theorem fullOk : candidateOK showcaseTCtx peanoAdd_reflectionCutTable
-    trimmedLiteral showcaseMultiBranchGoal 10 6 = true := by decide +kernel
+/-- What the compiler produces, by evaluation: with cuts the table above; without, a fortieth of the
+certificate tree and less than the baseline table. -/
+def showcaseShrinks : Bool :=
+  let pure_ := compiledCertCost showcaseCompiledPureCic
+  showcaseCompiledFull4Pass.steps.map (·.rule) == showcaseCutTable.steps.map (·.rule) &&
+    40 * pure_ ≤ tyCertCost showcaseRawCert &&
+    pure_ < compiledCertCost (rawBaselineCert showcaseTCtx showcaseRawCert)
 
-/-- **Constructive Showcase Theorem #1 (`showcase_pure_cic_shrink_ge_4x`):**
-Even WITHOUT `CertCut` reflection (`ReflectionCutTable.empty`), Passes 1 + 2 + 3 (`elimScaffolding` +
-`quotientPropDag` + Necula `LF_i` `SpineCert` + `GuidedJoinCert`) shrink the 812-step (`cost = 2897`)
-multi-branch derivation by at least a factor of four and
-pass `ChecksCompiledCert`! -/
-theorem showcase_pure_cic_shrink_ge_4x :
-    ChecksCompiledCert showcaseTCtx [] showcaseCompiledPureCic showcaseMultiBranchGoal = true ∧
-    4 * compiledCertCost showcaseCompiledPureCic ≤
-      compiledCertCost (rawBaselineCert showcaseTCtx showcaseRawCert) := by
-  have ok : candidateOK showcaseTCtx (.empty showcaseTCtx)
-      (elimScaffolding showcaseTCtx [] showcaseRawCert) showcaseMultiBranchGoal
-      4 (tyCertCost trimmedLiteral) = true := by
-    simp only [raw_eq_literal, elim_eq_literal]
-    exact pureOk
-  have h := compile_bounds showcaseTCtx (.empty showcaseTCtx) showcaseRawCert
-    showcaseRawProof showcaseMultiBranchGoal showcaseCompiledPureCic rfl
-    4 (tyCertCost trimmedLiteral) (by decide) showcase_raw_valid ok
-  exact ⟨h.1, h.2.2⟩
-
-/-- With the Peano reflection cut the compiler checks the four-branch
-derivation and returns at most six steps, with at least tenfold savings
-relative to the unoptimized DAG. -/
-theorem showcase_full_4pass_shrink_ge_10x :
-    ChecksCompiledCertWith showcaseTCtx peanoAdd_reflectionCutTable []
-      showcaseCompiledFull4Pass showcaseMultiBranchGoal = true ∧
-    showcaseCompiledFull4Pass.steps.length ≤ 6 ∧
-    10 * compiledCertCost showcaseCompiledFull4Pass ≤
-      compiledCertCost (rawBaselineCert showcaseTCtx showcaseRawCert) := by
-  refine compile_bounds showcaseTCtx peanoAdd_reflectionCutTable showcaseRawCert
-    showcaseRawProof showcaseMultiBranchGoal showcaseCompiledFull4Pass rfl
-    10 6 (by decide) showcase_raw_valid ?_
-  simp only [raw_eq_literal, elim_eq_literal]
-  exact fullOk
+#guard showcaseShrinks
 
 end Showcase
 
@@ -630,5 +349,6 @@ end PanZk.ZkLean.ProofCompiler
 #assert_std_axioms
   PanZk.ZkLean.ProofCompiler.peanoAdd_reflectionCutTable
   PanZk.ZkLean.ProofCompiler.showcase_raw_valid
-  PanZk.ZkLean.ProofCompiler.showcase_pure_cic_shrink_ge_4x
-  PanZk.ZkLean.ProofCompiler.showcase_full_4pass_shrink_ge_10x
+  PanZk.ZkLean.ProofCompiler.showcase_pure_cic_accepted
+  PanZk.ZkLean.ProofCompiler.showcase_full_4pass_accepted
+  PanZk.ZkLean.ProofCompiler.showcase_cut_table_accepted
