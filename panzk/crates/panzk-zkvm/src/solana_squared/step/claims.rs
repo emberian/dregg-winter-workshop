@@ -221,6 +221,12 @@ pub fn stripped(world: &World, of: &StepChain, claims: &[Claim], proofs: &[Proof
     if solana.is_some_and(|c| c.id != of.id) {
         return Err("a Solana configuration of another instance".into());
     }
+    if let Some(d) = &of.floors {
+        let c = world.checkers.get(d).ok_or("a checker of floors this receiver does not know")?;
+        if world.floors.as_ref().is_some_and(|f| f.borrow().interface().digest() != c.interface()) {
+            return Err("a checker of floors of another interface".into());
+        }
+    }
     let v = Verifier::of(world, Form::Step(of), Stripped::Collect(Default::default()));
     for (i, (c, p)) in claims.iter().zip(proofs).enumerate() {
         check(&v, solana, c, p).map_err(|e| format!("claim {i}: {e}"))?;

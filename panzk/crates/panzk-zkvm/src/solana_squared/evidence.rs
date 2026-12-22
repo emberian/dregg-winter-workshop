@@ -68,7 +68,7 @@ use super::private_l3::{self, PrivateLeg};
 use super::shielded_amm::{ShieldedKey, ShieldedLeg};
 use super::step::claims::{ClaimBundle, discharge};
 use super::step::{self, BatchZk, Root};
-use super::vault::{self, FloorRegistry, VaultProof};
+use super::vault::{self, Checker, FloorRegistry, VaultProof};
 use super::{Account, Asset, Backend, Delta, Deposit, Digest, Key, LegStatement, NATIVE, SvmStatement, solana_key};
 use crate::bushel_host::digest50;
 use crate::sbpf_zk_exec::cpi::{self, Instr, InstrAccount, Programs, RunProof, Txn};
@@ -349,21 +349,29 @@ pub struct StepChain {
     /// The digest of the [`Chain`] whose Solana programs its ledger runs. `None`: its accounts are keys' alone, and evidence
     /// of a write is refused.
     pub solana: Option<Digest>,
+    /// The digest of the [`Checker`] by which L1 establishes that a treasury's circuit is admitted for its floor ([`vault`]). `None`: L1
+    /// establishes no such floor.
+    pub floors: Option<Digest>,
 }
 
 impl StepChain {
     /// Names the program too: an instance of another program is another instance.
     pub fn digest(&self) -> Digest {
         let solana = self.solana.as_ref().map_or(&[][..], |d| d);
-        digest50(b"solana-squared.step-chain/v2", &[&self.id, step::step_book().book_digest(), &[self.profile.id()], solana])
+        let floors = self.floors.as_ref().map_or(&[][..], |d| d);
+        digest50(b"solana-squared.step-chain/v3", &[&self.id, step::step_book().book_digest(), &[self.profile.id()], solana, floors])
     }
 
     /// The instance's name in what its accounts' owners sign.
     pub fn instance(&self) -> Root {
-        match &self.solana {
-            None => step::instance_of(&self.id),
-            Some(chain) => step::instance_of(&digest50(b"solana-squared.step-solana/v1", &[&self.id, chain])),
+        let mut id = self.id;
+        if let Some(chain) = &self.solana {
+            id = digest50(b"solana-squared.step-solana/v1", &[&id, chain]);
         }
+        if let Some(checker) = &self.floors {
+            id = digest50(b"solana-squared.step-floors/v1", &[&id, checker]);
+        }
+        step::instance_of(&id)
     }
 
     /// Check a batch that takes in `deposits` and pays `exits`, and each claim it leaves by what `bundle` shows of it (Lean
@@ -823,6 +831,8 @@ pub struct World {
     pub registry: Option<RefCell<AdmittedVkRegistry>>,
     /// The circuits admitted for treasuries' floors.
     pub floors: Option<RefCell<FloorRegistry>>,
+    /// The checkers of floors that instances name, by their digests.
+    pub checkers: BTreeMap<Digest, Checker>,
     /// The instances whose batches are one proof.
     pub steps: BTreeMap<Digest, StepChain>,
     /// The wallets' device keys.
@@ -836,6 +846,13 @@ impl World {
     pub fn add(&mut self, chain: Chain) -> Digest {
         let d = chain.digest();
         self.chains.insert(d, chain);
+        d
+    }
+
+    /// Know the checker of floors `c`, and return the digest it goes by.
+    pub fn add_checker(&mut self, c: Checker) -> Digest {
+        let d = c.digest();
+        self.checkers.insert(d, c);
         d
     }
 

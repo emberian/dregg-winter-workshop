@@ -14,6 +14,10 @@
 //! * **a leg under a program's key**: the owner's signature, and the program's run here from the state before to
 //!   the state after ([`canon`]). Off chain a circuit stands for the program; here the program runs, so no
 //!   circuit has to be trusted, and the key refines its floor when the floor is that program ([`floor`]);
+//! * **a leg under a treasury's key**: the owner's signature, and the wires of the key's circuit, whose gates are evaluated here; the
+//!   lamports it moves out are what the count gained;
+//! * **that a treasury's circuit is admitted for its floor**: a check of a `.zolean` certificate this program finished, under the key
+//!   the instance names, of the statement about that floor and that circuit ([`admitted`]). No signer's word is taken for one;
 //! * **a Solana transaction**: its signatures, and its message carried out here ([`Tx`]): the fee, lamports
 //!   moved by the System program and the ledger's bridge, and the deployed bytecode of every other
 //!   instruction, instruction by instruction. The rules are those of `sbpf_zk_exec` and of the runtime's
@@ -25,11 +29,13 @@
 use dsig_field::keccak::{Sponge, digest50_framed};
 
 use crate::ledger_run::{Dg, LIMIT, ZERO, chain_from, compress, owe, wide};
+use crate::semvm::machine;
+use crate::vault_floor::{self, CHECKER, Checker, Circuit, Terms};
 
 pub type Key = [u8; 32];
 type D50 = [u8; 50];
 
-pub const MAGIC: u64 = u64::from_le_bytes(*b"SSQCLM01");
+pub const MAGIC: u64 = u64::from_le_bytes(*b"SSQCLM02");
 /// The first word of a sealed program ([`Prog`]).
 pub const PROGRAM_MAGIC: u64 = u64::from_le_bytes(*b"SSQPROG1");
 pub const RECORD_SEED: &[u8; 8] = b"SSQPRGRC";
@@ -104,6 +110,10 @@ pub enum Refused {
     Syscall,
     /// The runtime does not let the instruction leave an account so.
     Rule,
+    /// A numeral of a floor's statement that is too long, or not made yet.
+    Numeral,
+    /// The instance names no checker of floors, or the check is of another key, unfinished, or of another floor, circuit or environment.
+    Floor,
 }
 
 type Res<T = ()> = Result<T, Refused>;
@@ -128,6 +138,8 @@ pub mod price {
     pub const STEP: u64 = 190;
     pub const SYSCALL: u64 = 900;
     pub const INSTRUCTION: u64 = 20_000;
+    /// One more in a numeral: two compressions.
+    pub const NUMERAL: u64 = 13_000;
 }
 
 /// An account with a leg in the transaction.
@@ -172,6 +184,10 @@ pub struct Head {
     pub count: u64,
     pub phase: u64,
     chain: [u64; 7],
+    /// Whether the ledger has a checker of floors, it, and the terms made for its statements.
+    floors: u64,
+    checker: Checker,
+    terms: Terms,
     /// Whether the ledger runs Solana transactions, and its programs.
     solana: u64,
     programs: u64,
@@ -425,7 +441,8 @@ fn bytes50(w: &[u64; 7]) -> D50 {
 /// Begin the claims of the ledger of `vault`: whose they are is computed from its configuration, and a vault compares it with the
 /// instance in its proof. Data: stack and heap to keep (`u32` each), the step book's digest, and for a ledger that runs Solana
 /// transactions a 1, its assets, its bridged assets (each with a `u32` length), the token program and the profile's id, as
-/// `evidence::Chain::digest` has them; its programs are the `records` that `record_at` gives, in order ([`Record::hashed`]).
+/// `evidence::Chain::digest` has them; its programs are the `records` that `record_at` gives, in order ([`Record::hashed`]). Otherwise
+/// a 0. Then for a ledger with treasuries a 1 and its [`Checker`], or a 0.
 pub fn open(h: &mut Head, m: &[u8], payer: &Key, vault: &Key, data: &[u8], records: usize, record_at: impl Fn(usize) -> Option<(Dg, Dg, D50)>) -> Res {
     if h.magic != 0 {
         return Err(Refused::State);
@@ -454,6 +471,12 @@ pub fn open(h: &mut Head, m: &[u8], payer: &Key, vault: &Key, data: &[u8], recor
     } else if records != 0 {
         return Err(Refused::Chain);
     }
+    if r.u8()? == 1 {
+        h.checker = Checker::from_bytes(r.take(CHECKER)?.try_into().expect("a checker"));
+        h.floors = 1;
+        h.terms.begin(&h.checker);
+        id = digest50_framed(b"solana-squared.step-floors/v1", &[&id, &h.checker.digest()]);
+    }
     if !r.0.is_empty() {
         return Err(Refused::Shape);
     }
@@ -475,6 +498,11 @@ impl Head {
         self.count += 1;
     }
 
+    /// Whether the numeral `n` is made ([`numeral`]).
+    pub fn has_numeral(&self, n: u64) -> bool {
+        self.terms.has(n)
+    }
+
     fn idle(&self) -> Res {
         if self.magic == MAGIC && self.phase == IDLE { Ok(()) } else { Err(Refused::State) }
     }
@@ -484,6 +512,12 @@ impl Head {
 
 const SIGNER: u8 = 0;
 const PROGRAM: u8 = 1;
+const VAULT: u8 = 2;
+
+/// The digest a treasury's key goes by.
+fn vault_vk(floor: &[u8], circuit: &[u8], owner: &Key) -> Dg {
+    short(&digest50_framed(b"solana-squared.vk.vault/v1", &[floor, circuit, owner]))
+}
 
 /// The digest a program's key goes by.
 fn program_vk(prog: &[u8], circuit: &[u8], owner: &Key) -> Dg {
@@ -500,9 +534,11 @@ fn cell(v: u64) -> Dg {
     short(&digest50_framed(b"solana-squared.cell/v1", &[&v.to_le_bytes()]))
 }
 
-/// A leg (Lean `legOf`). Data: 0 for the key of a signer or 1 for a program's; the signer or the owner; the transaction, the account,
+/// A leg (Lean `legOf`). Data: 0 for the key of a signer, 1 for a program's or 2 for a treasury's; the signer or the owner; the transaction, the account,
 /// its commitment after, lamports, asset and amount moved in, the nonce, the slot. A signer's: the commitment before. A program's:
-/// the circuit's digest, the states before and after, and the program. `signed` says whether a key signed a message.
+/// the circuit's digest, the states before and after, and the program. A treasury's: its floor's digest, the counts before and after, the
+/// length of the circuit's code (`u16`), the code, and the wires ([`vault_floor::satisfied`]). `signed` says whether a key signed a
+/// message.
 pub fn leg(h: &mut Head, data: &[u8], signed: impl Fn(&Key, &[u8]) -> bool) -> Res {
     h.idle()?;
     let mut r = Reader(data);
@@ -527,6 +563,19 @@ pub fn leg(h: &mut Head, data: &[u8], signed: impl Fn(&Key, &[u8]) -> bool) -> R
             }
             (cell(from), program_vk(&canon_digest(r.0), circuit, pk))
         }
+        VAULT => {
+            let floor = r.take(50)?;
+            let (from, to) = (r.u64()?, r.u64()?);
+            let n = u16::from_le_bytes(r.take(2)?.try_into().expect("2 bytes")) as usize;
+            let circuit = Circuit::read(r.take(n)?)?;
+            vault_floor::satisfied(&circuit, from, to, &mut r)?;
+            // Lamports alone, and as many out as the count gained.
+            let out = to as i128 - from as i128;
+            if !r.0.is_empty() || cell(to) != com || moves[1..3] != [0, 0] || moves[0] as i64 as i128 != -out {
+                return Err(Refused::Program);
+            }
+            (cell(from), vault_vk(floor, &circuit.digest(), pk))
+        }
         _ => return Err(Refused::Shape),
     };
     let blocks = [tx, key, com, moves, before, vk, h.inst, [1, nonce, slot, 0]];
@@ -538,7 +587,7 @@ pub fn leg(h: &mut Head, data: &[u8], signed: impl Fn(&Key, &[u8]) -> bool) -> R
 }
 
 /// A key's consent to its successor (Lean `consentOf`). Data: the kind of the present key and who signs for it, the account, the next
-/// key, the nonce; for a program's key the digests of the program and the circuit.
+/// key, the nonce; for a program's key the digests of the program and the circuit, for a treasury's those of the floor and the circuit.
 pub fn consent(h: &mut Head, data: &[u8], signed: impl Fn(&Key, &[u8]) -> bool) -> Res {
     h.idle()?;
     let mut r = Reader(data);
@@ -548,6 +597,7 @@ pub fn consent(h: &mut Head, data: &[u8], signed: impl Fn(&Key, &[u8]) -> bool) 
     let vk = match kind {
         SIGNER => signer_vk(pk),
         PROGRAM => program_vk(r.take(50)?, r.take(50)?, pk),
+        VAULT => vault_vk(r.take(50)?, r.take(50)?, pk),
         _ => return Err(Refused::Shape),
     };
     let to = chain(&[key, next, [3, nonce, 0, 0]]);
@@ -571,6 +621,39 @@ pub fn floor(h: &mut Head, data: &[u8]) -> Res {
     let (prog, rest) = data.split_at(50);
     let (circuit, owner) = rest.split_at(50);
     h.holds(&[dg(&prog[..32]), program_vk(prog, circuit, owner.try_into().expect("32 bytes")), [5, 0, 0, 0]]);
+    Ok(())
+}
+
+/// Go on for `budget` units with the digest of the numeral `n`, which a floor's statement has.
+pub fn numeral(h: &mut Head, n: u64, budget: u64) -> Res<bool> {
+    h.idle()?;
+    if h.floors != 1 {
+        return Err(Refused::Floor);
+    }
+    h.terms.make(n, budget / price::NUMERAL)
+}
+
+/// That a treasury's key refines its floor (Lean `floorOf`, `Seen.admitted`): `check` are the words of a check this program made and
+/// finished ([`machine::DONE`]) under the key the instance names, and its statement is that the kernel accepts a proof of the statement
+/// about this floor and this circuit. Data: the owner, the floor's unit and count, the circuit's code. Every one of them goes into the
+/// digest that is chained, and the last three into the statement compared.
+pub fn admitted(h: &mut Head, data: &[u8], check: &[u64]) -> Res {
+    use machine::{CHECK_MAGIC, DONE, STATEMENT_WORDS, c};
+    h.idle()?;
+    let mut r = Reader(data);
+    let owner: &Key = r.take(32)?.try_into().expect("32 bytes");
+    let (unit, count) = (r.u64()?, r.u64()?);
+    let circuit = Circuit::read(r.0)?;
+    let st = check.get(c::LEN..c::LEN + STATEMENT_WORDS).ok_or(Refused::Floor)?;
+    if h.floors != 1 || check[c::MAGIC] != CHECK_MAGIC || check[c::PHASE] != DONE || check[c::KEY..c::PHASE] != h.checker.key {
+        return Err(Refused::Floor);
+    }
+    let (pre, post) = h.checker.roots(&mut h.terms, unit, count, &circuit)?;
+    if st[4..8] != pre || st[11..15] != post {
+        return Err(Refused::Floor);
+    }
+    let floor = h.checker.floor(unit, count);
+    h.holds(&[short(&floor), vault_vk(&floor, &circuit.digest(), owner), [5, 0, 0, 0]]);
     Ok(())
 }
 

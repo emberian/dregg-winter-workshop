@@ -147,9 +147,14 @@ fn read(b: &[u8], limbs: usize, header: usize, statement: usize) -> Made<Program
     }
     // The words come in order; the first of the statement that varies is its fourth.
     let first = words.first().ok_or("no statement")?[0];
-    let which: Vec<usize> = (0..STATEMENT_WORDS).filter(|i| varies(*i)).collect();
+    // All of a statement vary but five.
+    let len = words.len() + 5;
+    let which: Vec<usize> = (0..len).filter(|i| varies(*i, len)).collect();
     if words.iter().map(|w| (w[0] - first + 4) as usize).ne(which) {
         return Err("a statement of other words".into());
+    }
+    if len > STATEMENT_WORDS {
+        return Err("a statement longer than a check keeps".into());
     }
     words.iter_mut().for_each(|w| w[0] = w[0] - first + 4 + statement as u32);
     let statement = words;
@@ -904,6 +909,8 @@ pub fn make(form: &Form<'_>) -> Made<Vec<u64>> {
     key[k::ABSORBED] = absorbed as u64;
     key[k::HEADER] = form.header.len() as u64;
     key[k::STATEMENT] = form.statement as u64;
+    let len = programs.statement.len() + 5;
+    key[k::STATEMENT_LEN] = len as u64;
     key[k::ROOT] = form.root as u64;
     key[k::REGS] = regs as u64;
     key[k::DRAWS] = draws as u64;
@@ -924,7 +931,7 @@ pub fn make(form: &Form<'_>) -> Made<Vec<u64>> {
     };
     // The statement's words that vary, and the root, are the proof's.
     let header = form.header.iter().enumerate().map(|(i, x)| {
-        let free = i.checked_sub(form.statement).is_some_and(|i| i < STATEMENT_WORDS && varies(i)) || (form.root..form.root + 4).contains(&i);
+        let free = i.checked_sub(form.statement).is_some_and(|i| varies(i, len)) || (form.root..form.root + 4).contains(&i);
         if free { 0 } else { *x }
     });
     table(&mut key, k::HEADER_AT, header.collect());

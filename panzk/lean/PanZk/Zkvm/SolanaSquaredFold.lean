@@ -48,11 +48,13 @@ def instAt : Nat := 15
 def outsAt : Nat := 19
 def stWords : Nat := 32
 
-/-- The words that differ between batches: every one but the entry, the arguments, the fuel limit and the outcome. -/
-def varying : List Nat := (List.range stWords).filter fun i => preAt ≤ i && i != 10
+/-- The words that differ between runs of one form, of a statement of `n` words: every one but the entry, the arguments, the fuel
+limit and the outcome. A state book's statement has its arguments and outputs from word 15 on (`stWords` for the step book), and
+another book's ends there. -/
+def varying (n : Nat) : List Nat := (List.range n).filter fun i => preAt ≤ i && i != 10
 
-/-- Where the entry record of the step book holds statement word `i`, from the record's first word (`sem_vm.rs`
-`pin_entry_statement`): the roots' words alternate, and each output is beside its list cell. -/
+/-- Where the entry record holds statement word `i`, from the record's first word (`sem_vm.rs` `pin_entry_statement`): the first
+fifteen are where every book's entry has them, and in the step book's each output is beside its list cell. -/
 def entryWord (i : Nat) : Nat :=
   if i < 4 then i + 1
   else if i < 8 then i - 4 + 8
@@ -160,14 +162,17 @@ structure Shape (F : Dsig.BinField.ChallengeField) where
   places : Places
   /-- The exports word the bits of the varying statement words start at. -/
   bitsAt : Nat
+  /-- The statement's words. -/
+  words : Nat
 
 open PanZk.Zkvm.TransparentEmit in
-/-- The steps of the verifier of a batch over `F` of the shape in `dir` (`panzk-zkvm` `solana_squared::fold::shape_files`
+/-- The steps of the verifier of a proof over `F` of the shape in `dir` (`panzk-zkvm` `solana_squared::fold::shape_files_of`
 at that field), for any statement. -/
 def shape (F : Dsig.BinField.ChallengeField) (dir : String) : IO (Shape F) := do
   let bad {α : Type} (s : String) : IO α := throw (IO.userError s)
   let shape := rows (← IO.FS.readFile s!"{dir}/shape.txt")
   let some [stAt, _] := shapeLine shape ["header", "statement"] | bad "shape.txt: expected header statement <first word> <count>"
+  let some [words] := shapeLine shape ["statement_words"] | bad "shape.txt: expected statement_words <count>"
   -- One word of length and eight of the program come first.
   let header := stAt + 9
   let some seg := shape.find? fun r => r.take 2 == ["segment", "entry"] | bad "shape.txt: no entry segment"
@@ -181,21 +186,22 @@ def shape (F : Dsig.BinField.ChallengeField) (dir : String) : IO (Shape F) := do
   let some close := cursors.find? (·.name == "close") | bad "cursors.txt: no close line"
   -- Each varying word is one constant of the wiring.
   let mut free := []
-  for i in varying do
+  for i in varying words do
     match W.fixedWords.findIdx? (·.1 == entry / 64 + entryWord i) with
     | some k => free := free ++ [(i, k)]
     | none => bad s!"the wiring does not pin statement word {i}"
   unless W.fixedWords.all (fun (w, _) => (W.fixedWords.filter (·.1 == w)).length == 1) do bad "a word pinned twice"
-  let B ← buildSteps F dir (fun i => varying.any fun j => header + j == i)
+  let B ← buildSteps F dir (fun i => (varying words).any fun j => header + j == i)
     fun fam ps => if fam == "wiring" then ps ++ close.epos :: free.map (·.2) else ps
   -- The run absorbs its index and the header's length before the header's words.
   let at_ : Places := ⟨header, free.map fun (i, k) => (i, run.cur.apos + 2 + W.valuePlace k)⟩
-  return { verifier := B, places := at_, bitsAt := close.epos }
+  return { verifier := B, places := at_, bitsAt := close.epos, words }
 
 /-- `ssq-fold-emit <dir>`: from the shape of a batch's transparent proof in `dir`, the fold's state book and the plans of
 a child's opening. -/
 def emit (dir : String) : IO Unit := do
-  let { verifier := P, places := at_, bitsAt } ← shape Dsig.BinField.bin320 dir
+  let { verifier := P, places := at_, bitsAt, words } ← shape Dsig.BinField.bin320 dir
+  unless words == stWords do throw (IO.userError s!"a statement of {words} words is not the step book's")
   let B ← P.withOpening
   let (child, _) ← B.checked
   let book := foldBook at_ child

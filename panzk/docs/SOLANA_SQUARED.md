@@ -31,6 +31,7 @@ On hbox or persvati, put `swarm-slot` before the build (`~/swarm/RULES.md`). `--
 | Option | Environment | Default |
 |---|---|---|
 | `--root DIR`: the checkout, for artifacts and the Qwen receipt | `WORKSHOP_ROOT` | where the program was built |
+| `--gpu`: prove on the Vulkan device | | off; needs a build with `--features devnet,vulkan` |
 | `--program SO`: the L1 program | `DSIG_SOLANA_SBF_SO` | `dsig-v2/crates/dsig-solana-sbf/target/deploy/dsig_solana_sbf.so` |
 | `--certs DIR`: `.zolean` certificates, kept once made | | `ROOT/target/solana-squared-certs` |
 
@@ -92,6 +93,21 @@ What is refused, each with a batch whose own proof is good, because a batch's pr
 All of these are the committee's refusals. L1 then gets one signature of four and does not settle. L1 does not check these claims
 itself: this vault trusts its quorum to have done it (section 5).
 
+**The same without trust in the committee** is a vault whose instance names a *checker of floors* (`StepChain::floors`, `vault::Checker`): the key
+under which L1 checks proofs of the `.zolean` book, the environment's root and the ids the statement is written with. There L1 establishes each
+claim of the treasury itself:
+
+| Claim | What L1 does |
+|---|---|
+| The floor of a circuit (`CLAIMS_ADMITTED`) | Checks a certificate, a proof of the `.zolean` book's run over GF(2^192), call by call (`CHECK_*`); writes `VaultAdmits` of the floor and the circuit it is given as the kernel's term, hashes it, and compares with what the certificate is of |
+| An update (`CLAIMS_LEG`) | Reads the owner's signature and evaluates the circuit's gates on the wires it is given; the lamports moved out are what the count gained |
+| The consent to an upgrade (`CLAIMS_CONSENT`) | Reads the signature under the present key |
+
+`solana_squared_e2e` (`treasury::`) settles the three batches above as one span in such a vault. It also has four of four members sign an upgrade to
+the circuit one lamport over the floor, beside its genuine certificate for the larger floor, beside v2's and beside an unfinished check, and one
+to the circuit that never pays: L1 refuses each. Two things differ from the committee's check. A proof for L1 hides nothing it opens of the
+Lean proof, and an update's wires are public. And a circuit has to be small, some fifteen gates a row, for L1 to write its statement in one call.
+
 ## 3. The public statement
 
 **A batch's proof** is of the Lean-emitted program `solanaSquaredStepBook`, with `StateAbi { nargs: 4, nouts: 13 }`:
@@ -116,6 +132,9 @@ chain (32), the exits' Merkle root (32) and total (8). The claims' digest is not
 **The published data** of a step ledger's batch is its run's advice (`Batch::published`). A committee member runs it again before it
 signs, so the header cannot commit to something else. Who holds the data has every record the batch touched.
 
+**A span** (`step::span`) is consecutive batches settled on L1 by one proof. Their tapes one after another are one tape, and its run is from the
+first batch's root to the last's, with one digest each for all their claims, deposits and exits. L1 sees one batch, under one header.
+
 ## 4. The roles
 
 | Role | Holds | Does | Can do wrong, and what then |
@@ -135,13 +154,14 @@ Settling by proof (`CHECK_*`) needs no role: whoever pays for the calls may cran
 |---|---|---|
 | L1 settles on | a quorum of the committee | the quorum, and L1's own run of the batch or check of its proof |
 | A dishonest quorum | can settle a false state | cannot; it can still withhold data or stop |
-| A batch with claims | settles: each member checks them | settles when L1 has established the same claims itself (`CLAIMS_*`, `claim_run`): legs and consents of Ed25519 keys, legs of programs' keys, transactions of Solana programs |
-| Claims L1 cannot establish | | a treasury's leg and its floor's certificate, a post-quantum wallet's leg, a gate's: such a batch does not settle |
+| A batch with claims | settles: each member checks them | settles when L1 has established the same claims itself (`CLAIMS_*`, `claim_run`): legs and consents of Ed25519 keys, legs of programs' keys, transactions of Solana programs, and, where the instance names a checker of floors, treasuries' updates and upgrades |
+| Claims L1 cannot establish | | a post-quantum wallet's leg, a gate's: such a batch does not settle |
 | A dead committee | the vault stops | anybody winds it out after the lease and `V_WIND_SLOTS` more (`WIND_OUT`): `RECLAIM` returns deposits, `ESCAPE` pays accounts |
 | In `demo` | the first half | the second half, a batch with no claims |
-| In `self-upgrade` | yes: **L1 takes the committee's word that the upgrade's certificate holds** | |
+| In `self-upgrade` | yes: **L1 takes the committee's word that the upgrade's certificate holds** | shown by `solana_squared_e2e` `treasury::` |
 
-L1's own check of claims and the wind-out are shown by `solana_squared_e2e` (gates `ssq26-*`), not by this program.
+L1's own check of claims, a treasury's among them, spans, and the wind-out are shown by `solana_squared_e2e` (gates `ssq26-*`, `ssq34-*`), not by
+this program.
 
 ## 6. Lean and Rust
 
@@ -158,6 +178,8 @@ L1's own check of claims and the wind-out are shown by `solana_squared_e2e` (gat
 | `FractalSolanaSquared.zoda_header_is_da_and_pcs`, `handoff_chain_from_anchor_unique` | The 144 bytes serve as availability and as a commitment; one chain of rosters from an anchor | `batch.rs`, `operator.rs`, `step/settle.rs` |
 | `FractalSolanaSquared.honest_sequencer_never_slashed`, `lease_lapse_opens_proving`, `capacity_law_on_burn` | The judge convicts an honest operator only by a forgery; after the deadline anybody proves; value at risk against the bond | `operator.rs`, `bridge.rs` |
 | `SolanaSquaredBook/L1Claims.corrupt_committee_cannot_settle_unverified_claim`, `WindOut.windout_solvent`, `no_permanent_lock_under_dead_committee` | In a vault that names a step ledger: no quorum settles a claim L1 has not established; a frozen vault can pay everybody | `claim_run.rs`, `wind_out.rs`, `bridge.rs` |
+| `SolanaSquaredBook/BatchSpan.span_is_one_run`, `span_settles_on_l1` | Batches one after another are one run of the book; one proof settles them, and the kernel goes through each one's root. A batch's claims or exits left out do not settle | `step/span.rs` |
+| `SolanaSquaredBook/L1Vault.l1_treasury_conserves`, `corrupt_committee_cannot_upgrade_unadmitted` | Where L1 checks the certificates, a treasury keeps its floor and its books whoever signs; no quorum upgrades one to a circuit without a finished check for that floor | `vault_floor.rs`, `claim_run.rs`, `step/l1_floor.rs` |
 | `VaultFloor.Proofs.fixed_admitted`, `split_admitted` | The two treasury circuits are safe and live | exported as `.zolean`; `vault.rs` admits by them |
 | `SolanaSquaredVault.treasury_conserves`, `release_capped`, `admitted_can_pay` | Section 2 | `Verifier::check_vault` |
 | `UpgradeFloor.floor_upgraded`, `dead_not_floor`, `weak_admits_regression` | The same shape of floor for a tab escrow, on the `BushelHost` | `floor_checker.rs` |
@@ -165,7 +187,7 @@ L1's own check of claims and the wind-out are shown by `solana_squared_e2e` (gat
 **What no theorem here covers:**
 
 * That a `.zolean` certificate implies its Lean statement rests on `zkLeanSemBook_regions_sound`. That the kernel it certifies is
-  consistent is not proved.
+  consistent is not proved. `L1Vault` takes both as the hypothesis `Sight.checked`.
 * The Rust writer from a `CircuitDesc` to the word circuit that is proved (`vk_refine.rs`), and the Rust decoder of a statement's
   public words. Lean's circuits are over the naturals and the proved ones over 64-bit words, so `VaultLive` holds of the proved
   circuit only up to counts near `2^64`.

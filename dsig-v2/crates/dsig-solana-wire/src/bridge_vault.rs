@@ -71,6 +71,10 @@ pub const CLAIMS_BEGIN: u8 = 56;
 pub const CLAIMS_GO: u8 = 57;
 pub const CLAIMS_CLOSE: u8 = 58;
 pub const CLAIMS_PROGRAM: u8 = 59;
+/// A treasury's floor, by a finished check of its circuit's certificate; and the digest of a long numeral of that statement, made
+/// first ([`crate::vault_floor`]).
+pub const CLAIMS_ADMITTED: u8 = 64;
+pub const CLAIMS_NUMERAL: u8 = 65;
 
 /// The end of a vault whose committee is gone.
 pub const WIND_OUT: u8 = 60;

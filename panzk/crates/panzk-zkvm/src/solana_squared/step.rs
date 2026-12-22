@@ -25,8 +25,9 @@
 //!
 //! * [`fold`] makes one proof of two consecutive batches.
 //! * [`l1`] makes a proof L1 checks, at a cost that hardly grows with the batch, and [`l1_claims`] what L1 establishes the batch's
-//!   claims from. A short batch is cheaper run there
+//!   claims from, a treasury's floor among them by a certificate it checks itself ([`l1_floor`]). A short batch is cheaper run there
 //!   ([`dsig_solana_wire::ledger_run`]): [`Batch::l1_items`] is the tape in the form it reads.
+//! * [`span`] settles many batches there by one such proof.
 //!
 //! * [`settle`] is what the committee, L1 and a light client take of a proved batch.
 //!
@@ -35,8 +36,10 @@
 pub mod claims;
 pub mod fold;
 pub mod l1;
-pub mod settle;
 pub mod l1_claims;
+pub mod l1_floor;
+pub mod settle;
+pub mod span;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::OnceLock;
@@ -465,6 +468,7 @@ fn leg_claim(tx: &Root, slot: u64, key: &Root, v: &[Root; 6], com: &Root, m: &Mo
 }
 
 /// A batch being made: the run's advice, item by item, and the ledger it leaves.
+#[derive(Clone)]
 pub struct Batch {
     inst: Root,
     pre: Root,

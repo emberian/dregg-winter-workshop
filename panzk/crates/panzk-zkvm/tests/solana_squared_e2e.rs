@@ -406,6 +406,8 @@ struct L1 {
     vault: Pubkey,
     committee: Vec<SigningKey>,
     roster: Handoff,
+    /// The finished checks of treasuries' certificates, by floor and circuit.
+    checks: BTreeMap<(Digest, Digest), Pubkey>,
 }
 
 fn rw(k: Pubkey) -> AccountMeta {
@@ -479,7 +481,7 @@ impl L1 {
         put(token_account(FINDER_TOKENS), token_bytes(&DREGG.to_bytes(), &[0xFD; 32], 0));
         let committee: Vec<SigningKey> = (100..104).map(user).collect();
         let roster = roster_of(&vault, 0, &committee, 1);
-        let mut l = L1 { svm, payer, operator, vault, committee, roster };
+        let mut l = L1 { svm, payer, operator, vault, committee, roster, checks: BTreeMap::new() };
         let wind = if execution == [0; 32] { 0 } else { WIND_SLOTS };
         let numbers = [LEASE_SLOTS, 50, BOND, wind].map(u64::to_le_bytes).concat();
         let data = [&[l1::OPEN][..], &[7; 32], DREGG.as_ref(), genesis, &roster.body(), &numbers, &execution].concat();
@@ -1325,7 +1327,7 @@ fn step_child() -> Child {
 fn step_ledger(id: Digest) -> Child {
     let keys = [21, 22].map(|n| Keys::new([n; 32]));
     let accounts = [A, B].iter().zip(&keys).map(|(k, v)| (root_of(k), step::account(&v.vk(), &[1, 0, 0, 0]))).collect();
-    Child { chain: StepChain { id, profile: E80, solana: None }, ledger: StepLedger::genesis(accounts, &[]).unwrap(), keys, salt: 0 }
+    Child { chain: StepChain { id, profile: E80, solana: None, floors: None }, ledger: StepLedger::genesis(accounts, &[]).unwrap(), keys, salt: 0 }
 }
 
 impl Child {
@@ -1546,7 +1548,7 @@ fn a_child_settles_with_what_it_claims() {
     let programs = vec![(TOKEN, load_elf(&root().join("solana-lift/programs/spl_token.so")))];
     let programs = Programs { deployed: programs, token: TOKEN, reserved: Reserved::runtime() };
     let chain = Chain { id: solana_key(&CHILD), assets: BTreeMap::new(), bridged: Default::default(), programs, profile: E80 };
-    let of = StepChain { id: solana_key(&CHILD), profile: E80, solana: Some(w.add(chain.clone())) };
+    let of = StepChain { id: solana_key(&CHILD), profile: E80, solana: Some(w.add(chain.clone())), floors: None };
     let devices: Vec<Device> = (0..3).map(|i| Device::new(0x30 + i)).collect();
     let keyset = Keyset { need: 2, devices: devices.iter().map(|d| w.devices.add(&d.pk).unwrap()).collect() };
     let images = [
@@ -1948,6 +1950,8 @@ const CRANK: u32 = 1_350_000;
 const CRANK_LIMIT: u32 = 1_350_000;
 /// Bytes of a proof or a key in one transaction.
 const CHUNK: usize = 3_600;
+/// Deposits or exits told in one call.
+const FLOWS: usize = 40;
 
 /// A key on L1, and what it cost to put there.
 struct L1Key {
@@ -2053,7 +2057,8 @@ impl L1 {
             self.send(&[of(self, vec![signer.clone(), rw(account)], data)], false).unwrap();
         }
         let freeze = of(self, vec![signer, rw(account)], vec![wire::OP_FREEZE_VK]);
-        self.send(&[freeze], false).unwrap();
+        // It hashes the whole payload.
+        self.send_in(&[freeze], false, 1_400_000).unwrap();
         L1Key { digest: H.keccak256(&payload), uploads: payload.len().div_ceil(CHUNK) + 2, words, account }
     }
 
@@ -2114,7 +2119,10 @@ impl L1 {
             let more = rest.next();
             let there = more.map_or(proof.len(), |(at, c)| (at + c.len()) / 8);
             let before = spent.units;
-            spent.add(self.crank(key, check, more, there))?;
+            spent.add(self.crank(key, check, more, there)).map_err(|e| {
+                println!("call {} of the check, phase {}, {there} words there: {e}", spent.calls, head[machine::c::PHASE]);
+                e
+            })?;
             parts[part] += spent.units - before;
         }
         Ok((spent, parts))
@@ -2126,8 +2134,10 @@ impl L1 {
         let mut spent = Spent::default();
         for (kind, list) in [(settle::DEPOSIT, deposits), (settle::EXIT, exits)] {
             let flow = |(to, n): &(Root, u64)| to.iter().chain([n]).flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
-            let data = [vec![l1::CHECK_FLOWS, kind], list.iter().flat_map(flow).collect()].concat();
-            spent.add(self.send(&[self.ix(accounts.clone(), data)], false))?;
+            for some in list.chunks(FLOWS) {
+                let data = [vec![l1::CHECK_FLOWS, kind], some.iter().flat_map(flow).collect()].concat();
+                spent.add(self.send_in(&[self.ix(accounts.clone(), data)], false, CRANK_LIMIT))?;
+            }
         }
         let data = [&[l1::CHECK_SETTLE][..], keys.as_flattened()].concat();
         spent.add(self.send(&[self.ix(accounts, data)], false))?;
@@ -2179,7 +2189,7 @@ fn header_of(l: &L1, genesis: &Digest, after: Digest, exits: &[Exit]) -> Header 
         prev_state: *genesis,
         post_state: after,
         zoda: publish(b"the batch's items").unwrap().0,
-        inbox: 1,
+        inbox: l.vault_u64(l1::V_DEPOSITS),
         inbox_chain: l.vault_32(l1::V_CHAIN),
         exits_root: exit_tree(&at, exits).0,
         exits_total: exits.iter().map(|e| e.amount).sum(),
@@ -2207,14 +2217,20 @@ fn settle_by_proof(name: &str, pairs: Option<usize>, opening: Opening1, run: boo
 /// [`settle_by_proof`] with a proof over the challenge field `E`, checked by the key of that field's programs.
 fn settle_by_proof_in<E: SemField>(name: &str, pairs: Option<usize>, opening: Opening1, run: bool) -> (Cost, Option<Cost>) {
     let (vault, bob) = (L1::vault_address(), addr(&users().bob));
-    let genesis = step_ledger(solana_key(&vault.to_bytes())).ledger;
-    let (counts, programs) = room::<E>(name);
     let mut c = step_ledger(solana_key(&vault.to_bytes()));
-    let Paid { batch, deposits, exits } = match pairs {
+    let p = match pairs {
         Some(n) => paid(&mut c, n, bob),
         None => hundred(&mut c, bob),
     };
-    let actions = 1 + pairs.map_or(99, |n| 2 * n);
+    settle_paid::<E>(name, &c, 1 + pairs.map_or(99, |n| 2 * n), p, opening, run)
+}
+
+/// Prove the batch `p` of `actions` actions of a ledger like `c`, whose exits are all to bob, and settle it by the proof.
+fn settle_paid<E: SemField>(name: &str, c: &Child, actions: usize, p: Paid, opening: Opening1, run: bool) -> (Cost, Option<Cost>) {
+    let (vault, bob) = (L1::vault_address(), addr(&users().bob));
+    let genesis = step_ledger(solana_key(&vault.to_bytes())).ledger;
+    let (counts, programs) = room::<E>(name);
+    let Paid { batch, deposits, exits } = p;
     let items = batch.l1_items(PAIRS).unwrap();
     let t = Instant::now();
     let (proof, after) = batch.prove_l1_in::<E>(opening, &counts, [5; 32]).unwrap();
@@ -2225,9 +2241,9 @@ fn settle_by_proof_in<E: SemField>(name: &str, pairs: Option<usize>, opening: Op
         let words = proof.key(&programs).unwrap();
         H.keccak256(&[&[0xFF; 4][..], machine::bytes(&words)].concat())
     };
-    let mut l = L1::open_with(&genesis.commitment(), step_name(&c, &[digest]));
+    let mut l = L1::open_with(&genesis.commitment(), step_name(c, &[digest]));
     l.svm.airdrop(&l.payer.pubkey(), 1_000_000_000_000).unwrap();
-    l.deposit(20_000_000, A);
+    deposits.iter().for_each(|d| l.deposit(d.1, A));
     let key = l.seal(&proof, &programs);
     assert_eq!(key.digest, digest);
     let (check, opened) = l.upload(&key, &words, 50);
@@ -2515,8 +2531,9 @@ fn the_prices_of_a_check_cover_what_l1_counts() {
         let d = limbs as u16;
         // Registers 0..8 are drawn values; a value read is the next of the absorbed.
         let drawn: Vec<u16> = (0..8).flat_map(|i| [op::DRAWN as u16, i, d * i]).collect();
-        let n = 22u16;
-        let work: [(&str, Vec<u16>, usize); 6] = [
+        // The variables of the larger rooms' tables, and of the largest.
+        let (n, most) = (22u16, 28u16);
+        let work: [(&str, Vec<u16>, usize); 7] = [
             ("1,500 products", (0..1500).flat_map(|i| [op::MUL as u16, 8 + i % 8, i % 8, (i + 3) % 8]).collect(), 0),
             ("1,500 products added", (0..1500).flat_map(|i| [op::MUL_ADD as u16, 8 + i % 8, i % 8, (i + 1) % 8, (i + 3) % 8]).collect(), 0),
             (
@@ -2532,6 +2549,7 @@ fn the_prices_of_a_check_cover_what_l1_counts() {
             ),
             ("3,000 values read", (0..3000).flat_map(|i| [op::ABSORBED as u16, 8 + i % 8, d * i]).collect(), 3000 * limbs),
             ("the ring switch's weight at 22 variables", [op::FROB as u16 | n << 8, 40, 0].into_iter().chain((0..2 * n).map(|i| 1 + i % 7)).collect(), 0),
+            ("the ring switch's weight at 28 variables", [op::FROB as u16 | most << 8, 40, 0].into_iter().chain((0..2 * most).map(|i| 1 + i % 7)).collect(), 0),
             ("the ring switch's sum", vec![op::RING as u16, 40, 0, 0], 64 * limbs),
         ];
         for (what, ops, absorbed) in work {
@@ -2565,6 +2583,11 @@ fn the_prices_of_a_check_cover_what_l1_counts() {
     }
 }
 
+#[path = "solana_squared_l1/span.rs"]
+mod span;
+#[path = "solana_squared_l1/treasury.rs"]
+mod treasury;
+
 // --- Claims L1 establishes itself ---
 
 use dsig_solana_wire::claim_run::{self as claimed, Refused as Unshown};
@@ -2573,6 +2596,8 @@ use panzk_zkvm::solana_squared::step::l1_claims::{self, Script, Show};
 
 /// Units a call that carries a transaction on may spend, by its count and by the validator's: so few that it stops inside the bytecode.
 const GO: u32 = 250_000;
+/// The same of a call that makes a numeral.
+const NUMERAL: u32 = 1_300_000;
 
 fn unshown(e: Unshown) -> String {
     format!(", Custom({}))", e as u32)
@@ -2628,6 +2653,17 @@ impl L1 {
                 spent.add(self.send(&[self.ix(vec![payer.clone(), rw(claims)], [&[*op][..], data].concat())], false))?;
             }
             Show::Call { op, data, signed: by } => spent.add(self.send(&signed(self, *op, data, by), false))?,
+            Show::Admitted { floor, circuit, numerals, data } => {
+                for n in numerals {
+                    while !claimed::head(&self.svm.get_account(&claims).unwrap().data).unwrap().has_numeral(*n) {
+                        let data = [&[l1::CLAIMS_NUMERAL][..], &n.to_le_bytes(), &NUMERAL.to_le_bytes()].concat();
+                        spent.add(self.send_in(&[self.ix(vec![payer.clone(), rw(claims)], data)], false, CRANK_LIMIT))?;
+                    }
+                }
+                let check = *self.checks.get(&(*floor, *circuit)).ok_or("no check of a certificate")?;
+                let accounts = vec![payer.clone(), rw(claims), ro(check)];
+                spent.add(self.send_in(&[self.ix(accounts, [&[l1::CLAIMS_ADMITTED][..], data].concat())], false, CRANK_LIMIT))?;
+            }
             Show::Transaction { message, accounts, begin, signed: by } => {
                 for (at, bytes) in [(0, message), (claimed::data_at(s.stack, s.heap), accounts)] {
                     for (i, chunk) in bytes.chunks(CHUNK).enumerate() {
@@ -2688,7 +2724,7 @@ fn claiming(vault: &Address, stolen: bool) -> Claimed {
     let programs = vec![(TOKEN, load_elf(&root().join("solana-lift/programs/spl_token.so")))];
     let programs = Programs { deployed: programs, token: TOKEN, reserved: Reserved::runtime() };
     let chain = Chain { id, assets: BTreeMap::new(), bridged: Default::default(), programs, profile: E80 };
-    let of = StepChain { id, profile: E80, solana: Some(w.add(chain.clone())) };
+    let of = StepChain { id, profile: E80, solana: Some(w.add(chain.clone())), floors: None };
     let images = [
         of_token(USD_MINT, mint_bytes(1_000)),
         of_token(ata(&u.alice), token_bytes(&USD_MINT, &alice, 1_000)),
@@ -2752,16 +2788,16 @@ fn l1_finds_out_what_a_batch_claims() {
     let made = c.batch.claims().to_vec();
     assert_eq!((made.len(), c.proofs.len()), (8, 8));
     claims::discharge(&c.world, &c.of, &made, &ClaimBundle { proofs: c.proofs.clone(), pq: None }).unwrap();
-    let s = l1_claims::script(&c.world, &c.of, &made, &c.proofs).unwrap();
-    assert_eq!(l1_claims::rehearse(&c.world, &c.of, &s).unwrap(), l1_claims::digest(&c.of, &made).unwrap());
+    let s = l1_claims::script(&c.world, &c.of, &made, &c.proofs, &Default::default()).unwrap();
+    assert_eq!(l1_claims::rehearse(&c.world, &c.of, &s, &Default::default()).unwrap(), l1_claims::digest(&c.of, &made).unwrap());
     // Every prefix is another digest.
     let mut fewer = s.clone();
     fewer.shows.pop();
-    assert_ne!(l1_claims::rehearse(&c.world, &c.of, &fewer).unwrap(), l1_claims::digest(&c.of, &made).unwrap());
+    assert_ne!(l1_claims::rehearse(&c.world, &c.of, &fewer, &Default::default()).unwrap(), l1_claims::digest(&c.of, &made).unwrap());
     let false_one = claiming(&vault, true);
     let made = false_one.batch.claims().to_vec();
-    let s = l1_claims::script(&false_one.world, &false_one.of, &made, &false_one.proofs).unwrap();
-    assert_ne!(l1_claims::rehearse(&false_one.world, &false_one.of, &s).unwrap(), l1_claims::digest(&false_one.of, &made).unwrap());
+    let s = l1_claims::script(&false_one.world, &false_one.of, &made, &false_one.proofs, &Default::default()).unwrap();
+    assert_ne!(l1_claims::rehearse(&false_one.world, &false_one.of, &s, &Default::default()).unwrap(), l1_claims::digest(&false_one.of, &made).unwrap());
 }
 
 /// L1 settles a batch that leaves claims, on nobody's word: it establishes each by running it. The whole committee signs every
@@ -2774,7 +2810,7 @@ fn l1_settles_claims_whoever_signs() {
     let made = c.batch.claims().to_vec();
     // The circuits are admitted by their proofs off chain; on L1 their programs run.
     claims::discharge(&c.world, &c.of, &made, &ClaimBundle { proofs: c.proofs.clone(), pq: None }).unwrap();
-    let script = l1_claims::script(&c.world, &c.of, &made, &c.proofs).unwrap();
+    let script = l1_claims::script(&c.world, &c.of, &made, &c.proofs, &Default::default()).unwrap();
     let opening = l1_claims::opening(&c.world, &c.of, &script).unwrap();
     let (counts, programs) = room::<BinExt192>("claims");
     let (proof, after) = c.batch.prove_l1_in::<BinExt192>(Opening1::COMMON, &counts, [5; 32]).unwrap();
@@ -2838,9 +2874,11 @@ fn l1_settles_claims_whoever_signs() {
         let e = bent(&mut l, salt, which, f).unwrap_err();
         assert!(e.ends_with(&unshown(why)), "{e} for {why:?}");
     }
-    // Another ledger's configuration is none of this vault's.
+    // Another ledger's configuration is none of this vault's: here of another profile, whose byte is before the last, which says that
+    // the ledger has no checker of floors.
     let mut other = opening.clone();
-    *other.last_mut().unwrap() ^= 1;
+    let at = other.len() - 2;
+    other[at] ^= 1;
     let (b, r) = l.open_claims(&other, &script, &records, 76);
     r.unwrap();
     for s in &script.shows {
@@ -2867,7 +2905,7 @@ fn l1_settles_claims_whoever_signs() {
     // The false batch has a proof, and all four sign its header. What L1 establishes of its message is not what it claims.
     let c = claiming(&vault.to_bytes(), true);
     let made = c.batch.claims().to_vec();
-    let script = l1_claims::script(&c.world, &c.of, &made, &c.proofs).unwrap();
+    let script = l1_claims::script(&c.world, &c.of, &made, &c.proofs, &Default::default()).unwrap();
     let (proof, after) = c.batch.prove_l1_in::<BinExt192>(Opening1::COMMON, &counts, [5; 32]).unwrap();
     let words = proof.words().unwrap();
     let mut l = L1::open_with(&c.genesis.commitment(), name);

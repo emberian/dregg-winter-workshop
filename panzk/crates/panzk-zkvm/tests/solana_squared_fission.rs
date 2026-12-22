@@ -42,7 +42,7 @@ struct World1 {
 /// `K` owners and a pool; every third order asks more than the pool pays. The proofs of the claims are the legs' in order, the
 /// pool's last.
 fn world() -> World1 {
-    let of = StepChain { id: solana_key(&[0xc0; 32]), profile: E80, solana: None };
+    let of = StepChain { id: solana_key(&[0xc0; 32]), profile: E80, solana: None, floors: None };
     let mut w = World::default();
     w.add_step(of);
     let inst = of.instance();

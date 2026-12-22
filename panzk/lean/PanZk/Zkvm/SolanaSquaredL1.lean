@@ -11,6 +11,9 @@ drawn words, and checks the opening. Those verifiers are the straight-line progr
 after another, for a proof over `bin320` (five words a value) or over `bin192` (three). What a program checks of its
 streams is `TransparentRun.accepts` in that field.
 
+The verifier is of whatever book the shape is of, so long as its coprocessors are among `TransparentEmit.families`. The book that
+checks `.zolean` certificates is such a one, and L1 checks a treasury's admission by it (`SolanaSquaredBook/L1Vault`).
+
 `panzk-zkvm` `solana_squared::l1` reads the file, makes the key L1 holds out of it, and checks that the key's program and
 these are one function.
 -/
@@ -46,7 +49,7 @@ first absorbed word, one past its last, and its operations; the header's step, w
 among them. Then of each varying statement word its places in the header and in the wiring run, and the exports word its
 bits are from. -/
 def emit (F : ChallengeField) (dir : String) : IO Unit := do
-  let { verifier := B, places, bitsAt } ← Fold.shape F dir
+  let { verifier := B, places, bitsAt, .. } ← Fold.shape F dir
   let steps := B.steps.filter (·.name != "header")
   let mut b := u32 ByteArray.empty steps.length
   for s in steps do

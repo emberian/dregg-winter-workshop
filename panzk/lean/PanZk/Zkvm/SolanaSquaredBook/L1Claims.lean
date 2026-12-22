@@ -13,7 +13,9 @@ which accept what the program saw and nothing else. No quorum is in the hypothes
 says it the other way about: a batch with one claim the calls did not establish is refused, whoever signed its header.
 
 `Native` is what the program computes or asks the runtime for: the Ed25519 precompile, the digests of keys, a key's program run on a
-state, and a transaction's message carried out on the accounts given with it. The theorems hold for any such functions. That `carries` is
+state, the gates of a treasury's circuit evaluated on given wires, whether it has finished the check of a certificate about a floor and a
+circuit, and a transaction's message carried out on the accounts given with it. What the last two of a treasury mean is
+`SolanaSquaredBook/L1Vault`. The theorems hold for any such functions. That `carries` is
 the runtime's own execution is a statement about the interpreter (`dsig_solana_wire::claim_run`) and is not made here; it is
 compared with the executor of the sBPF book in tests.
 -/
@@ -24,15 +26,32 @@ set_option autoImplicit false
 
 variable {H : Comp} {Q : Asked}
 
+/-- Whose key it is: an Ed25519 signer's; a program's, with its circuit and owner; a treasury's, with its floor, its circuit and its owner. -/
+inductive KeyOf where
+  | signer (pk : Digest)
+  | program (prog : Dg) (circuit owner : Digest)
+  | vault (floor : Dg) (circuit owner : Digest)
+
+/-- Who signs for it. -/
+def KeyOf.owner : KeyOf → Digest
+  | .signer pk => pk
+  | .program _ _ owner => owner
+  | .vault _ _ owner => owner
+
 /-- What the program computes or is told by the runtime. `M` is a signed message with the accounts it names as they were. -/
 structure Native (M : Type) where
   /-- The precompile accepted a signature by this key of this message. -/
   signs : Digest → Digest → Bool
-  /-- The verifier key of an Ed25519 signer, and of a program with its circuit and owner. -/
-  signerVk : Digest → Dg
-  programVk : Dg → Digest → Digest → Dg
+  /-- The digest an account's verifier key goes by, and whether the program made it: it hashes the key of every call itself. -/
+  vk : KeyOf → Dg
+  made : KeyOf → Bool
   /-- The program with this digest, run on a state. -/
   runs : Dg → Nat → Option Nat
+  /-- The gates of the circuit with this digest hold from one count to another on these wires: row by row the private ones and the output. -/
+  satisfied : Digest → Nat → Nat → List (List Nat × Nat) → Bool
+  /-- There is a finished check, under the key the instance names, of a certificate of the statement about the floor and the circuit with
+  these digests. -/
+  admitted : Dg → Digest → Bool
   /-- The commitment to a state. -/
   cell : Nat → Dg
   /-- What the holder of a key signs to consent to the change with this digest. -/
@@ -44,21 +63,24 @@ structure Native (M : Type) where
 inductive Seen (M : Type) where
   | signer (pk : Digest)
   | program (prog : Dg) (circuit owner : Digest) (before after : Nat)
+  | vault (floor : Dg) (circuit owner : Digest) (before after : Nat) (wires : List (List Nat × Nat))
   | tx (m : M)
   /-- A one-time signature, which the book itself checks. -/
   | oneTime (pairs : List (Dg × Dg)) (path : List Dg)
 
 variable {M : Type}
 
-/-- The keys L1 reads, given who signs. -/
-def Native.vkOf (N : Native M) : Seen M → Option (Dg × Digest)
-  | .signer pk => some (N.signerVk pk, pk)
-  | .program prog circuit owner _ _ => some (N.programVk prog circuit owner, owner)
+/-- The keys L1 reads. -/
+def Seen.key : Seen M → Option KeyOf
+  | .signer pk => some (.signer pk)
+  | .program prog circuit owner _ _ => some (.program prog circuit owner)
+  | .vault floor circuit owner _ _ _ => some (.vault floor circuit owner)
   | _ => none
 
 open Classical in
 /-- The kernel's verifiers as L1 has them. A leg under a program's key is the program's run, not a proof of a circuit, so the key refines
-its program as its floor whatever its circuit is. -/
+its program as its floor whatever its circuit is. A leg under a treasury's key is its circuit's gates evaluated, and moves out what the
+count gained; its floor is the certificate's to show. -/
 noncomputable def l1Backend (H : Comp) (Q : Asked) (N : Native M) (inst : Dg) : Backend (Seen M) where
   builtin _ _ := false
   bytecode st p := match p with
@@ -67,14 +89,18 @@ noncomputable def l1Backend (H : Comp) (Q : Asked) (N : Native M) (inst : Dg) : 
   leg vk st p := decide (∃ (tx key com : Dg) (d0 a d1 : Word) (before v : Dg) (nonce slot : Word), vk = wide v ∧
     st = legSt tx key com d0 a d1 before nonce slot ∧
     match p with
-    | .signer pk => v = N.signerVk pk ∧ N.signs pk (wide (chain H (legOf tx key com d0 a d1 before v inst nonce slot))) = true
-    | .program prog circuit owner i o => v = N.programVk prog circuit owner ∧ N.runs prog i = some o ∧ before = N.cell i ∧ com = N.cell o ∧
+    | .signer pk => N.made (.signer pk) = true ∧ v = N.vk (.signer pk) ∧ N.signs pk (wide (chain H (legOf tx key com d0 a d1 before v inst nonce slot))) = true
+    | .program prog circuit owner i o => N.made (.program prog circuit owner) = true ∧ v = N.vk (.program prog circuit owner) ∧ N.runs prog i = some o ∧ before = N.cell i ∧ com = N.cell o ∧
         N.signs owner (wide (chain H (legOf tx key com d0 a d1 before v inst nonce slot))) = true
+    | .vault floor circuit owner i o ws => N.made (.vault floor circuit owner) = true ∧ v = N.vk (.vault floor circuit owner) ∧ N.satisfied circuit i o ws = true ∧ before = N.cell i ∧ com = N.cell o ∧
+        (a = 0#64 ∧ d1 = 0#64 ∧ d0.toInt = (i : Int) - o) ∧ N.signs owner (wide (chain H (legOf tx key com d0 a d1 before v inst nonce slot))) = true
     | .oneTime ps path => SigOk H Q v nonce.toNat (chain H (legOf tx key com d0 a d1 before v inst nonce slot)) ps path
     | .tx _ => False)
-  handover vk u _ _ _ p := decide (∃ v pk, N.vkOf p = some (v, pk) ∧ vk = wide v ∧ N.signs pk (N.consentTo (nar u)) = true)
+  handover vk u _ _ _ p := decide (∃ k, Seen.key p = some k ∧ N.made k = true ∧ vk = wide (N.vk k) ∧ N.signs k.owner (N.consentTo (nar u)) = true)
   floor f vk p := match p with
-    | .program prog circuit owner _ _ => decide (f = wide prog ∧ vk = wide (N.programVk prog circuit owner))
+    | .program prog circuit owner _ _ => decide (N.made (.program prog circuit owner) = true ∧ f = wide prog ∧ vk = wide (N.vk (.program prog circuit owner)))
+    | .vault floor circuit owner _ _ _ =>
+      decide (N.made (.vault floor circuit owner) = true ∧ f = wide floor ∧ vk = wide (N.vk (.vault floor circuit owner)) ∧ N.admitted floor circuit = true)
     | _ => false
 
 theorem l1Backend_sigs (N : Native M) (inst : Dg) : TakesSigs H Q (l1Backend H Q N inst) inst :=
@@ -86,24 +112,36 @@ theorem l1Backend_sigs (N : Native M) (inst : Dg) : TakesSigs H Q (l1Backend H Q
 inductive Call (M : Type) where
   | leg (tx key com : Dg) (d0 a d1 : Word) (nonce slot : Word) (before : Dg) (pk : Digest)
   | programLeg (tx key : Dg) (d0 a d1 : Word) (nonce slot : Word) (prog : Dg) (circuit owner : Digest) (i o : Nat)
+  | vaultLeg (tx key : Dg) (d0 a d1 : Word) (nonce slot : Word) (floor : Dg) (circuit owner : Digest) (i o : Nat)
+      (wires : List (List Nat × Nat))
   | consent (by_ : Seen M) (key next : Dg) (nonce : Word)
   | floor (prog : Dg) (circuit owner : Digest)
+  | vaultFloor (floor : Dg) (circuit owner : Digest)
   | transaction (m : M) (slot : Word)
 
 /-- What the program finds a call to show, or `none`: it refuses. -/
 def Call.finds (H : Comp) (N : Native M) (inst : Dg) : Call M → Option (Discharge (Seen M))
   | .leg tx key com d0 a d1 nonce slot before pk =>
-    if N.signs pk (wide (chain H (legOf tx key com d0 a d1 before (N.signerVk pk) inst nonce slot))) = true then
-      some (.leg tx key com d0 a d1 before (N.signerVk pk) nonce slot (.signer pk)) else none
+    if N.made (.signer pk) = true ∧ N.signs pk (wide (chain H (legOf tx key com d0 a d1 before (N.vk (.signer pk)) inst nonce slot))) = true then
+      some (.leg tx key com d0 a d1 before (N.vk (.signer pk)) nonce slot (.signer pk)) else none
   | .programLeg tx key d0 a d1 nonce slot prog circuit owner i o =>
-    if N.runs prog i = some o ∧
-        N.signs owner (wide (chain H (legOf tx key (N.cell o) d0 a d1 (N.cell i) (N.programVk prog circuit owner) inst nonce slot))) = true then
-      some (.leg tx key (N.cell o) d0 a d1 (N.cell i) (N.programVk prog circuit owner) nonce slot (.program prog circuit owner i o)) else none
+    if N.made (.program prog circuit owner) = true ∧ N.runs prog i = some o ∧
+        N.signs owner (wide (chain H (legOf tx key (N.cell o) d0 a d1 (N.cell i) (N.vk (.program prog circuit owner)) inst nonce slot))) = true then
+      some (.leg tx key (N.cell o) d0 a d1 (N.cell i) (N.vk (.program prog circuit owner)) nonce slot (.program prog circuit owner i o)) else none
+  | .vaultLeg tx key d0 a d1 nonce slot fl circuit owner i o ws =>
+    if N.made (.vault fl circuit owner) = true ∧ N.satisfied circuit i o ws = true ∧ (a = 0#64 ∧ d1 = 0#64 ∧ d0.toInt = (i : Int) - o) ∧
+        N.signs owner (wide (chain H (legOf tx key (N.cell o) d0 a d1 (N.cell i) (N.vk (.vault fl circuit owner)) inst nonce slot))) = true then
+      some (.leg tx key (N.cell o) d0 a d1 (N.cell i) (N.vk (.vault fl circuit owner)) nonce slot (.vault fl circuit owner i o ws)) else none
   | .consent p key next nonce =>
-    match N.vkOf p with
-    | some (vk, pk) => if N.signs pk (N.consentTo (chain H (handoverOf key next nonce))) = true then some (.consent vk key next nonce p) else none
+    match Seen.key p with
+    | some k =>
+      if N.made k = true ∧ N.signs k.owner (N.consentTo (chain H (handoverOf key next nonce))) = true then some (.consent (N.vk k) key next nonce p) else none
     | none => none
-  | .floor prog circuit owner => some (.floor prog (N.programVk prog circuit owner) (.program prog circuit owner 0 0))
+  | .floor prog circuit owner =>
+    if N.made (.program prog circuit owner) = true then some (.floor prog (N.vk (.program prog circuit owner)) (.program prog circuit owner 0 0)) else none
+  | .vaultFloor fl circuit owner =>
+    if N.made (.vault fl circuit owner) = true ∧ N.admitted fl circuit = true then
+      some (.floor fl (N.vk (.vault fl circuit owner)) (.vault fl circuit owner 0 0 [])) else none
   | .transaction m slot =>
     match N.carries m with
     | some (tx, fee, items) =>
@@ -119,26 +157,41 @@ theorem Call.finds_ok {N : Native M} {inst : Dg} {c : Call M} {d : Discharge (Se
     simp only [Call.finds] at h
     split at h
     · rename_i s; cases h
-      exact decide_eq_true ⟨tx, key, com, d0, a, d1, before, _, nonce, slot, rfl, rfl, rfl, s⟩
+      exact decide_eq_true ⟨tx, key, com, d0, a, d1, before, _, nonce, slot, rfl, rfl, s.1, rfl, s.2⟩
     · cases h
   | programLeg tx key d0 a d1 nonce slot prog circuit owner i o =>
     simp only [Call.finds] at h
     split at h
     · rename_i s; cases h
-      exact decide_eq_true ⟨tx, key, _, d0, a, d1, _, _, nonce, slot, rfl, rfl, rfl, s.1, rfl, rfl, s.2⟩
+      exact decide_eq_true ⟨tx, key, _, d0, a, d1, _, _, nonce, slot, rfl, rfl, s.1, rfl, s.2.1, rfl, rfl, s.2.2⟩
+    · cases h
+  | vaultLeg tx key d0 a d1 nonce slot fl circuit owner i o ws =>
+    simp only [Call.finds] at h
+    split at h
+    · rename_i s; cases h
+      exact decide_eq_true ⟨tx, key, _, d0, a, d1, _, _, nonce, slot, rfl, rfl, s.1, rfl, s.2.1, rfl, rfl, s.2.2.1, s.2.2.2⟩
     · cases h
   | consent p key next nonce =>
     simp only [Call.finds] at h
     split at h
-    · rename_i vk pk e
+    · rename_i k e
       split at h
       · rename_i s; cases h
-        exact decide_eq_true ⟨vk, pk, e, rfl, by rw [nar_wide]; exact s⟩
+        exact decide_eq_true ⟨k, e, s.1, rfl, by rw [nar_wide]; exact s.2⟩
       · cases h
     · cases h
   | floor prog circuit owner =>
-    cases h
-    exact decide_eq_true ⟨rfl, rfl⟩
+    simp only [Call.finds] at h
+    split at h
+    · rename_i s; cases h
+      exact decide_eq_true ⟨s, rfl, rfl⟩
+    · cases h
+  | vaultFloor fl circuit owner =>
+    simp only [Call.finds] at h
+    split at h
+    · rename_i s; cases h
+      exact decide_eq_true ⟨s.1, rfl, rfl, s.2⟩
+    · cases h
   | transaction m slot =>
     simp only [Call.finds] at h
     split at h

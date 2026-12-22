@@ -8,8 +8,10 @@
 //! * `votes`: a quorum's ML-DSA-65 signatures against one proof of them, and where the proof becomes the shorter;
 //! * `published`: the 144-byte header, its sample and the light client's check, by the size of a batch;
 //! * `runs`: a transfer by conservation steps and a swap by two runs of the token program, proved and checked;
-//! * `batch [large|huge]`: a batch of the step ledger as one hiding proof, and as the proof over `GF(2^192)` that L1 checks;
-//! * `cost <L1 units> <L1 transactions> <actions> <USD a SOL>`: the mix, priced.
+//! * `batch [large|huge] [gpu]`: a batch of the step ledger as one hiding proof, and as the proof that L1 checks, over `GF(2^192)` and
+//!   `GF(2^320)`; with `gpu`, made on the Vulkan device (a build with `--features vulkan`), each twice: the first compiles pipelines;
+//! * `cost <L1 units> <L1 transactions> <actions> <USD a SOL>`: the mix, priced;
+//! * `spans <USD a SOL>`: a batch or a span settled by its proof, by its length and by the proof's field, against what its actions pay.
 //!
 //! Each part prints rows of `name<TAB>value`. `cost` takes what L1 spent from the LiteSVM tests of `solana_squared_e2e`, which run the
 //! vault's program; nothing here guesses it. Times are of one machine; bytes, bits and units are not.
@@ -18,13 +20,14 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use dsig_binfield::{BinExt192, BinZkProfile};
+use dsig_binfield::{BinExt, BinExt192, BinZkProfile};
 use dsig_solana_wire::bridge_vault::{Handoff, members_root, two_thirds_rule};
 use dsig_solana_wire::keccak::HostKeccak256;
 use ed25519_dalek::{Signer as _, SigningKey};
 use ml_dsa::{ExpandedSigningKey, MlDsa65, Seed};
 use panzk_zkvm::sbpf_zk_exec::cpi::{Program, Programs, Reserved};
 use panzk_zkvm::sbpf_zk_exec::{SbpfVersion, pinned_sbpf_zk_exec_program, sbpf_raw};
+use panzk_zkvm::sem_vm::{SemField, SemTileCounts};
 use panzk_zkvm::solana_slot::account_proof::AccountInfoSnapshot;
 use panzk_zkvm::solana_slot::partial_zk::{SPL_TOKEN_PROGRAM_ID as TOKEN, STEP_BITS, SYSTEM_PROGRAM_ID as SYSTEM};
 use panzk_zkvm::solana_squared::batch::{Availability, Node, publish};
@@ -348,30 +351,66 @@ fn filled(transactions: usize, legs: usize) -> (Batch, Vec<(Root, u64)>, Vec<(Ro
     (b, vec![(who[0], 1_000_000)], exits)
 }
 
-fn batch(name: &str) {
-    let (_, room) = ROOMS.iter().find(|r| r.0 == name).expect("small, large, huge or open");
+/// `f` with a Vulkan device attached, run twice, or once on the CPU.
+fn made<R>(gpu: bool, f: impl Fn() -> R) -> (Duration, R) {
+    if !gpu {
+        return once(f);
+    }
+    #[cfg(feature = "vulkan")]
+    {
+        use dsig_slab::gpu::{GpuService, try_with_gpu};
+        static DEVICE: std::sync::OnceLock<GpuService> = std::sync::OnceLock::new();
+        let device = DEVICE.get_or_init(|| GpuService::start().expect("a Vulkan device"));
+        let run = || try_with_gpu(&device.client(), || once(&f)).expect("a GPU scope");
+        let ((first, _), _) = run();
+        let (r, stats) = run();
+        println!("  on {}: {first:?} the first time; {stats:?}", device.info().name);
+        r
+    }
+    #[cfg(not(feature = "vulkan"))]
+    panic!("gpu needs a build with --features vulkan")
+}
+
+fn batch(name: &str, gpu: bool) {
+    let (_, room) = ROOMS.iter().find(|r| r.0 == name).expect("a room of ROOMS");
     let make = || filled(room.transactions, room.legs - 1);
-    let (b, deposits, exits) = make();
+    let (_, deposits, exits) = make();
     let from = {
         let keys = [1u8, 2].map(|n| Keys::new([n; 32]));
         Ledger::genesis([[1, 0, 0, 0], [2, 0, 0, 0]].iter().zip(&keys).map(|(k, v)| (*k, account(&v.vk(), &[0; 4]))).collect(), &[]).unwrap().root()
     };
-    let (made, (z, _)) = once(|| b.prove(BinZkProfile::Everyday80, [6; 32]).unwrap());
+    let (time, (z, _)) = made(gpu, || make().0.prove(BinZkProfile::Everyday80, [6; 32]).unwrap());
     let (checked, _) = least(3, || verify_batch_zk(&[1; 4], &from, &deposits, &exits, BinZkProfile::Everyday80, &z).unwrap());
-    row(format!("{name}: {} actions of {} signed legs, hiding, Everyday80: made in", z.acts, room.legs - 1), made);
+    row(format!("{name}: {} actions of {} signed legs, hiding, Everyday80: made in", z.acts, room.legs - 1), time);
     row(format!("{name}: checked in"), checked);
     row(format!("{name}: bytes"), z.proof.byte_len());
     row(format!("{name}: trace bits"), step_book().zk_trace_bits(&z.proof.trace_shape).unwrap());
     let counts = room.counts().unwrap();
     for opening in [Opening1::EVERYDAY, Opening1::COMMON] {
-        let (b, ..) = make();
-        let (made, (p, _)) = once(|| b.prove_l1_in::<BinExt192>(opening, &counts, [5; 32]).unwrap());
-        let (checked, _) = least(3, || p.verify().unwrap());
-        println!("{name}, GF(2^192), {:?}\tmade in {made:?}\tchecked in {checked:?}\t{} B for L1", opening.target, 8 * p.words().unwrap().len());
+        batch_for_l1::<BinExt192>(name, opening, gpu, &counts, || make().0);
+        batch_for_l1::<BinExt>(name, opening, gpu, &counts, || make().0);
     }
 }
 
+fn batch_for_l1<E: SemField>(name: &str, opening: Opening1, gpu: bool, counts: &SemTileCounts, make: impl Fn() -> Batch) {
+    let (time, (p, _)) = made(gpu, || make().prove_l1_in::<E>(opening, counts, [5; 32]).unwrap());
+    let (checked, _) = least(3, || p.verify().unwrap());
+    println!("{name}, GF(2^{}), {:?}\tmade in {time:?}\tchecked in {checked:?}\t{} B for L1", E::BITS, opening.target, 8 * p.words().unwrap().len());
+}
+
 // --- Prices ---
+
+/// The mix of actions that is priced: what each is, its part, and what it uses.
+fn mix() -> [(&'static str, f64, Usage); 5] {
+    let sealed = |n: usize| (4 + 8 + 48 + 41 + 100 + 1_120 * n + 500) as u64;
+    [
+        ("tokens and lamports by conservation steps, sealed to 4", 0.50, Usage { bytes: sealed(4), bits: trace_bits(2 + 5, 0) }),
+        ("swaps by bytecode, sealed to 4", 0.25, Usage { bytes: sealed(4), bits: trace_bits(2 + 5, 105) }),
+        ("wallets of ML-DSA-65 devices, 64 signatures to a proof", 0.15, Usage { bytes: 500, bits: trace_bits(2, 0) }),
+        ("deposits and exits", 0.05, Usage { bytes: 250, bits: trace_bits(2, 0) }),
+        ("a child's batch or a gated withdrawal", 0.05, Usage { bytes: 2_000, bits: trace_bits(3, 0) }),
+    ]
+}
 
 fn cost(units: f64, transactions: f64, actions: f64, usd: f64) {
     let lamports = |l: f64| l / 1e9 * usd;
@@ -383,16 +422,8 @@ fn cost(units: f64, transactions: f64, actions: f64, usd: f64) {
     row("L1 lamports an action, no priority", base);
     row("L1 lamports an action at 1,000 micro-lamports a unit", base + priority);
     row("L1 USD an action, no priority", lamports(base));
-    let sealed = |n: usize| (4 + 8 + 48 + 41 + 100 + 1_120 * n + 500) as u64;
-    let mix = [
-        ("tokens and lamports by conservation steps, sealed to 4", 0.50, Usage { bytes: sealed(4), bits: trace_bits(2 + 5, 0) }),
-        ("swaps by bytecode, sealed to 4", 0.25, Usage { bytes: sealed(4), bits: trace_bits(2 + 5, 105) }),
-        ("wallets of ML-DSA-65 devices, 64 signatures to a proof", 0.15, Usage { bytes: 500, bits: trace_bits(2, 0) }),
-        ("deposits and exits", 0.05, Usage { bytes: 250, bits: trace_bits(2, 0) }),
-        ("a child's batch or a gated withdrawal", 0.05, Usage { bytes: 2_000, bits: trace_bits(3, 0) }),
-    ];
     let mut mean = 0.0;
-    for (name, part, u) in mix {
+    for (name, part, u) in mix() {
         let q = quote(&PRICES, &u, 0).unwrap();
         let s = share(6_000, &q);
         let total = q.total().unwrap() as f64;
@@ -401,6 +432,45 @@ fn cost(units: f64, transactions: f64, actions: f64, usd: f64) {
     }
     row("the mix's mean fee, lamports", mean);
     row("the mix's mean fee, USD", lamports(mean));
+}
+
+/// What L1 spent settling by a proof at the Common128 target, in LiteSVM (`solana_squared_e2e`): the room, how many actions it has a place
+/// for, the bits of the field, `-log2` of the opening's rate, compute units, transactions.
+const SETTLED: [(&str, u64, u32, u32, u64, u64); 11] = [
+    ("small", 3, 192, 6, 50_325_976, 60),
+    ("large", 21, 192, 4, 60_514_249, 84),
+    ("large", 21, 192, 6, 58_155_793, 74),
+    ("huge", 100, 192, 4, 65_801_898, 93),
+    ("huge", 100, 192, 5, 64_475_349, 88),
+    ("span", 1_000, 192, 4, 75_288_373, 114),
+    ("large", 21, 320, 4, 122_091_109, 119),
+    ("large", 21, 320, 6, 118_028_815, 108),
+    ("huge", 100, 320, 4, 132_744_192, 133),
+    ("huge", 100, 320, 5, 129_992_383, 124),
+    ("span", 1_000, 320, 4, 149_723_104, 158),
+];
+
+/// The mean fee of the mix of [`cost`], in lamports.
+fn mean_fee() -> f64 {
+    mix().iter().map(|(_, part, u)| part * quote(&PRICES, u, 0).unwrap().total().unwrap() as f64).sum()
+}
+
+fn spans(usd: f64) {
+    let fee = mean_fee();
+    // Even: the length from which the whole of the fees covers L1's. The prover, the seat and the committee are paid out of what is over.
+    row("the mix's mean fee, lamports", fee);
+    for (room, most, bits, rate, units, transactions) in SETTLED {
+        for (price, name) in [(0.0, "no priority"), (0.001, "1,000 micro-lamports a unit")] {
+            let lamports = 5_000.0 * transactions as f64 + price * units as f64;
+            let even = (lamports / fee).ceil();
+            println!(
+                "{room}, GF(2^{bits}), 2^-{rate}, {name}\t{units} units\t{transactions} transactions\t{lamports:.0} lamports\teven at {even} actions{}\t{:.0} lamports an action of {most}\tUSD {:.6}",
+                if even as u64 > most { ", more than it has" } else { "" },
+                lamports / most as f64,
+                lamports / most as f64 / 1e9 * usd
+            );
+        }
+    }
 }
 
 fn main() {
@@ -412,8 +482,9 @@ fn main() {
         Some("votes") => votes(),
         Some("published") => published(),
         Some("runs") => runs(),
-        Some("batch") => batch(args.get(1).map_or("large", |s| s)),
+        Some("batch") => batch(args.get(1).map_or("large", |s| s), args.get(2).is_some_and(|s| s == "gpu")),
         Some("cost") if args.len() == 5 => cost(n(1, 0.0), n(2, 0.0), n(3, 0.0), n(4, 0.0)),
-        _ => eprintln!("simulate | blind | votes | published | runs | batch | cost: see the head of this file"),
+        Some("spans") => spans(n(1, 150.0)),
+        _ => eprintln!("simulate | blind | votes | published | runs | batch | cost | spans: see the head of this file"),
     }
 }

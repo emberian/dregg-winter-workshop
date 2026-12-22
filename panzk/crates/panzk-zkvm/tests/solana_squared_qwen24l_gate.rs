@@ -125,7 +125,7 @@ impl Run {
 
     fn at(profile: BinZkProfile, held: u64) -> Self {
         let k = known();
-        let of = StepChain { id: solana_key(&ledger_name()), profile, solana: None };
+        let of = StepChain { id: solana_key(&ledger_name()), profile, solana: None, floors: None };
         let funder = Keys::new([0x46; 32]);
         let from = Ledger::genesis(vec![(key_of(&FUNDER), account(&funder.vk(), &[1, 0, 0, 0]))], &[]).unwrap();
         let mut b = Batch::new(of.instance(), &from);

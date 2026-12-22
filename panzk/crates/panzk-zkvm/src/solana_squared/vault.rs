@@ -16,6 +16,11 @@
 //! The floor and the circuit are read off the statement's public words. Lean
 //! `PanZk.Zkvm.SolanaSquared.Vault.treasury_conserves` is what follows for the account, through any number of changes of key.
 //!
+//! **L1 takes nobody's word for it.** An instance names a [`Checker`]: the key under which L1 checks proofs of the `.zolean` book, and
+//! what the statement is written with. L1 writes the statement about a floor and a circuit itself and accepts them on a finished check of
+//! a certificate of that statement ([`super::step::l1_floor`]); an update of the account it runs, on the circuit's wires. Lean
+//! `SolanaSquaredBook/L1Vault`.
+//!
 //! The Lean circuit is over the naturals and the proved one over 64-bit words (`vk_refine`), so an admitted circuit is live up
 //! to counts near `2^64` lamports.
 
@@ -23,17 +28,17 @@ use std::collections::BTreeSet;
 
 use dsig_binfield::{BinDigest, BinZkProfile};
 use dsig_field::rng::XofRng;
-use dsig_realcrypto::sha256::sha256;
 use dsig_slab::SlabCircuitProof;
+pub use dsig_solana_wire::vault_floor::Checker;
+use dsig_solana_wire::vault_floor::{floor_digest, id};
 use ed25519_dalek::{Signer as _, SigningKey};
 
 use super::Digest;
 use super::evidence::{Address, Proof, VkDesc, cell_commitment};
-use crate::bushel_host::digest50;
 use crate::floor_checker::{CodeTerm, FLOOR_PROFILE, ZkLeanFace, floor_statement_goal_hash};
 use crate::vk_refine::{CircuitDesc, CompiledVk, VkError, VkNames, Witness, compile_circuit};
 use crate::vk_registry::{VkAdmitError, check_certificate, id_of};
-use crate::zolean::HolographicEnv;
+use crate::zolean::{HolographicEnv, digest48_to_words};
 
 /// The statement former at the head of every goal over the interface.
 pub const VAULT_ADMITS: &str = "PanZk.ZkLean.VaultFloor.VaultAdmits";
@@ -66,7 +71,8 @@ pub struct FloorInterface {
     names: VkNames,
     claim_mk: u64,
     spec_mk: u64,
-    digest: Digest,
+    /// What L1 is told of the interface, without a key.
+    checker: Checker,
 }
 
 fn binary(f: u64, a: CodeTerm, b: CodeTerm) -> CodeTerm {
@@ -81,14 +87,14 @@ impl FloorInterface {
             return Err(VkAdmitError::Interface("the head of the interface is not VaultAdmits"));
         }
         let env = parsed.holographic_env(&BTreeSet::new()).map_err(|_| VkAdmitError::Interface("the interface has no environment root"))?;
-        Ok(FloorInterface {
-            face: parsed,
-            env,
-            names: VkNames::parse_circuits(names).map_err(VkAdmitError::Claim)?,
-            claim_mk: id_of(names, CLAIM_MK).ok_or(VkAdmitError::Interface("no Claim.mk"))?,
-            spec_mk: id_of(names, SPEC_MK).ok_or(VkAdmitError::Interface("no FloorSpec.mk"))?,
-            digest: digest50(b"solana-squared.vault-floor.interface/v1", &[&sha256(face.as_bytes()), &sha256(names.as_bytes())]),
-        })
+        let claim_mk = id_of(names, CLAIM_MK).ok_or(VkAdmitError::Interface("no Claim.mk"))?;
+        let spec_mk = id_of(names, SPEC_MK).ok_or(VkAdmitError::Interface("no FloorSpec.mk"))?;
+        let names = VkNames::parse_circuits(names).map_err(VkAdmitError::Claim)?;
+        let mut ids = [0; id::COUNT];
+        ids[..3].copy_from_slice(&[parsed.head, claim_mk, spec_mk]);
+        ids[3..].copy_from_slice(&names.circuit_ids().ok_or(VkAdmitError::Interface("no constructors of circuits"))?);
+        let checker = Checker { key: [0; 4], env: digest48_to_words(&env.env_root), ids };
+        Ok(FloorInterface { face: parsed, env, names, claim_mk, spec_mk, checker })
     }
 
     /// The environment a prover builds its witness in.
@@ -96,9 +102,19 @@ impl FloorInterface {
         &self.env
     }
 
+    /// The digest of what the numbers of a floor mean: the environment's root and the ids the statement is written with.
+    pub fn digest(&self) -> Digest {
+        self.checker.interface()
+    }
+
     /// The digest an account's floor goes by. It names the interface, so that no other reading of the numbers has it.
     pub fn floor_digest(&self, f: &FloorSpec) -> Digest {
-        digest50(b"solana-squared.vault-floor/v1", &[&self.digest, &f.unit.to_le_bytes(), &f.count.to_le_bytes()])
+        floor_digest(&self.digest(), f.unit, f.count)
+    }
+
+    /// The checker of an instance whose L1 checks certificates under the key with the digest `key`.
+    pub fn checker(&self, key: &[u8; 32]) -> Checker {
+        Checker { key: std::array::from_fn(|i| u64::from_le_bytes(key[8 * i..8 * i + 8].try_into().expect("8 bytes"))), ..self.checker }
     }
 
     /// The term `Claim.mk floor vk`.
@@ -123,6 +139,11 @@ impl FloorInterface {
         self.decode(&t).map_err(VkAdmitError::Claim)
     }
 
+    /// The digest of the statement `VaultAdmits (Claim.mk floor vk)`.
+    pub fn goal(&self, f: &FloorSpec, vk: &CircuitDesc) -> Result<BinDigest, VkAdmitError> {
+        self.goal_hash(&self.encode(f, vk))
+    }
+
     fn goal_hash(&self, claim: &CodeTerm) -> Result<BinDigest, VkAdmitError> {
         floor_statement_goal_hash(self.face.head, claim, &BTreeSet::new()).map_err(VkAdmitError::Proof)
     }
@@ -133,6 +154,7 @@ pub struct AdmittedCircuit {
     pub spec: FloorSpec,
     pub floor: Digest,
     pub circuit: Digest,
+    pub desc: CircuitDesc,
     key: CompiledVk,
 }
 
@@ -166,14 +188,14 @@ impl FloorRegistry {
 
     /// Admit `vk` for the floor `spec`, on the proof `cert`.
     pub fn admit(&mut self, spec: &FloorSpec, vk: &CircuitDesc, cert: &[u8]) -> Result<&AdmittedCircuit, VkAdmitError> {
-        let goal = self.iface.goal_hash(&self.iface.encode(spec, vk))?;
+        let goal = self.iface.goal(spec, vk)?;
         check_certificate(&self.iface.env.env_root, &goal, cert, true, self.profile)?;
         let (floor, circuit) = (self.iface.floor_digest(spec), vk.digest());
         if let Some(i) = self.admitted.iter().position(|a| a.floor == floor && a.circuit == circuit) {
             return Ok(&self.admitted[i]);
         }
         let key = compile_circuit(&floor, vk).map_err(VkAdmitError::Claim)?;
-        self.admitted.push(AdmittedCircuit { spec: *spec, floor, circuit, key });
+        self.admitted.push(AdmittedCircuit { spec: *spec, floor, circuit, desc: vk.clone(), key });
         Ok(self.admitted.last().expect("just pushed"))
     }
 

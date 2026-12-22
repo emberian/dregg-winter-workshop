@@ -138,8 +138,22 @@ thirty thousand times in bits, so a price by the bit alone overcharges short run
 | for L1 over GF(2^192), Common128 | 12.0 s, 274 KB, 12 ms | 23.5 s, 313 KB, 7 ms |
 
 **L1**, in LiteSVM. A batch settled on the committee's word is one transaction of 12,430 units (18,464 for the step ledger), and an exit's claim
-9,464. A batch settled by its proof took 122.0M units in 119 transactions for 21 actions, with the proof over GF(2^320); no
-number here is of L1 checking a proof over GF(2^192).
+9,464. Settled by its proof, at the Common128 target, everything a settlement sends counted:
+
+| room (most actions) | field | rate | units | transactions | units an action, full |
+|---|---|---|---|---|---|
+| small (3) | GF(2^192) | 2^-6 | 50.3M | 60 | 16.8M |
+| large (21) | GF(2^192) | 2^-6 | 58.2M | 74 | 2.77M |
+| huge (100) | GF(2^192) | 2^-5 | 64.5M | 88 | 645,000 |
+| **span (1,000), ten batches of a hundred** | **GF(2^192)** | **2^-4** | **75.3M** | **114** | **75,300** |
+| large (21) | GF(2^320) | 2^-6 | 118.0M | 108 | 5.62M |
+| huge (100) | GF(2^320) | 2^-5 | 130.0M | 124 | 1.30M |
+| span (1,000) | GF(2^320) | 2^-4 | 149.7M | 158 | 149,700 |
+
+**Many batches, one proof** (`step::span`, Lean `SolanaSquaredBook/BatchSpan`). Consecutive batches are one run of the step book, so a span is
+proved and checked as a batch is, by the same L1 program. A room costs the same however full it is. The span's proof took 61 s
+and 13.5 GB on eight threads of a loaded machine, and has 380 KB. A settlement records 256 exits at most. No rate below 2^-4 was measured for the span; at
+2^-5 it should save some transactions for twice the prover's memory.
 
 **The mix** (50% transfers, 25% swaps by bytecode, 15% wallets, 5% deposits and exits, 5% children and gated withdrawals), at a lamport a byte, a
 millionth of one a bit, and 150 USD a SOL, all three assumed:
@@ -148,8 +162,14 @@ millionth of one a bit, and 150 USD a SOL, all three assumed:
 |---|---|---|
 | mean fee | 4,778 | 0.00072 |
 | L1's fee on the committee's word, 21 actions | 238 | 0.00004 |
-| L1's fee by the proof, 21 actions | 28,333 | 0.0043 |
+| L1's fee by the proof over GF(2^192), 21 actions | 17,619 | 0.0026 |
+| the same, 100 actions | 4,400 | 0.00066 |
+| the same, a span of 1,000 | 570 | 0.000086 |
+| L1's fee by the proof over GF(2^320), a span of 1,000 | 790 | 0.00012 |
 
-**At 21 actions a proof on L1 costs six times what the actions pay.** The 119 transactions are 595,000 lamports however many actions the batch
-has, so these fees cover them from about 125 actions on, more if the prover and the seat are to keep their shares. Proofs belong on L1 for
-large batches, or for many batches folded into one.
+**When the fees cover a settlement by proof** (`qualify_solana_squared spans`), all of the fee counted and L1 paid nothing for priority: over
+GF(2^192) from 93 actions on in the huge room, and from 120 in the span's; over GF(2^320) the huge room, at 130, never pays for itself, and the span's
+does from 166. At 1,000 micro-lamports a unit the span's become 136 and 197. A full span pays L1 an eighth of its fees over GF(2^192).
+
+A treasury's upgrade is dearer. L1 checks its `.zolean` certificate, 98.1M units in 110 transactions, once for a circuit; a span's proof
+shares nothing with it.

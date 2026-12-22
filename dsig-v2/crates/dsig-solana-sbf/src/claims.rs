@@ -127,6 +127,22 @@ pub(super) fn process(id: &Address, a: &mut [AccountView], op: u8, data: &[u8]) 
             let mut d = claims.try_borrow_mut()?;
             claim_run::floor(opened(payer, owned, &mut d)?.0, data).map_err(refused)
         }
+        // Data: the numeral and the compute units to spend. Accounts: payer (signer), claims.
+        (CLAIMS_NUMERAL, [payer, claims]) if data.len() == 12 => {
+            let owned = claims.owned_by(id);
+            let mut d = claims.try_borrow_mut()?;
+            claim_run::numeral(opened(payer, owned, &mut d)?.0, rd_u64(data, 0), rd_u32(data, 8) as u64).map(|_| ()).map_err(refused)
+        }
+        // Data: what `claim_run::admitted` reads. Accounts: payer (signer), claims, the check of the certificate, whoever's it is.
+        (CLAIMS_ADMITTED, [payer, claims, check]) => {
+            if !check.owned_by(id) {
+                return Err(STATE);
+            }
+            let owned = claims.owned_by(id);
+            let mut d = claims.try_borrow_mut()?;
+            let c = check.try_borrow()?;
+            claim_run::admitted(opened(payer, owned, &mut d)?.0, data, super::semvm::words(&c)?).map_err(refused)
+        }
         // Data: the index of the signatures' instruction, then what the call of `claim_run` reads. Accounts: payer (signer), claims,
         // instructions sysvar.
         (CLAIMS_LEG | CLAIMS_CONSENT | CLAIMS_BEGIN, [payer, claims, sysvar]) if !data.is_empty() => {

@@ -218,7 +218,7 @@ fn by_committee(so: &[u8], root: &Path, out: &mut Out<'_>) -> Result<(), String>
     let programs = Programs { deployed: Vec::new(), token: SPL_TOKEN_PROGRAM_ID, reserved: Reserved::runtime() };
     let id = solana_key(&Devnet::vault_address());
     let chain = w.add(Chain { id, assets: Default::default(), bridged: Default::default(), programs, profile: PROFILE });
-    let of = StepChain { id: solana_key(&child), profile: PROFILE, solana: None };
+    let of = StepChain { id: solana_key(&child), profile: PROFILE, solana: None, floors: None };
     let step = VkDesc::Step(w.add_step(of));
     let devices: Vec<Device> = (0x30..0x33).chain(0x40..0x49).map(Device::new).collect();
     let known: Vec<Digest> = devices.iter().map(|d| w.devices.add(&d.pk).ok_or("a device key")).collect::<Result<_, _>>()?;
@@ -368,7 +368,7 @@ fn by_proof(so: &[u8], root: &Path, out: &mut Out<'_>) -> Result<(), String> {
     let path = root.join("panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_l1").join(name).join("verifier.vops");
     let programs = std::fs::read(&path).map_err(|e| format!("{}: {e} (scripts/emit-all panzk/solana-squared-l1)", path.display()))?;
     let room = ROOMS.iter().find(|r| r.0 == name).ok_or("the room")?.1.counts().map_err(why)?;
-    let of = StepChain { id: solana_key(&Devnet::vault_address()), profile: PROFILE, solana: None };
+    let of = StepChain { id: solana_key(&Devnet::vault_address()), profile: PROFILE, solana: None, floors: None };
     let (a, b, to): (Address, Address, Address) = ([0xA1; 32], [0xB2; 32], [0xAC; 32]);
     let keys = [21, 22].map(|n| Keys::new([n; 32]));
     let accounts = [a, b].iter().zip(&keys).map(|(k, v)| (key_of(k), account(&v.vk(), &[1, 0, 0, 0]))).collect();

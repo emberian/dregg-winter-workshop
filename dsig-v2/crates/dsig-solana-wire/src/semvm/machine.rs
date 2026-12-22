@@ -21,7 +21,7 @@
 use crate::field::{Ext3, Ext5, GF2_64, PreMulGf64, SlabExt, ext3_combine, ext3_forms, ext5_combine, ext5_forms, gf64_mul};
 use crate::keccak::{Digest, Keccak256Oracle};
 
-pub const KEY_MAGIC: u64 = u64::from_le_bytes(*b"SSQSVK02");
+pub const KEY_MAGIC: u64 = u64::from_le_bytes(*b"SSQSVK03");
 pub const CHECK_MAGIC: u64 = u64::from_le_bytes(*b"SSQCHK02");
 
 /// The words of a key before its tables, by name.
@@ -63,7 +63,9 @@ pub mod k {
     pub const STAGE_ROOTS: usize = 34;
     /// Words of a field value: 3 or 5.
     pub const LIMBS: usize = 42;
-    pub const LEN: usize = 43;
+    /// Words of the statement: [`super::STATEMENT_WORDS`] of a state book with the step book's outputs, 15 of a book without any.
+    pub const STATEMENT_LEN: usize = 43;
+    pub const LEN: usize = 44;
 }
 pub const MAX_STAGES: usize = 8;
 pub const STEP_WORDS: usize = 48;
@@ -72,11 +74,12 @@ pub const MAX_QUERIES: usize = 128;
 /// Variables of the point `FROB` takes.
 pub const MAX_FROB: usize = 32;
 /// The words of a statement: the entry, the arguments and the limit; the root before; two words of the run; the outcome; the root after;
-/// the instance; the actions and three digests.
+/// the instance; the actions and three digests. A finished check has this many from the statement's first on: of a book whose statement
+/// is shorter ([`k::STATEMENT_LEN`]) the rest are the key's.
 pub const STATEMENT_WORDS: usize = 32;
-/// Of those, the ones a key leaves to the proof.
-pub fn varies(i: usize) -> bool {
-    i >= 4 && i != 10
+/// Whether word `i` of a statement of `n` is one a key leaves to the proof.
+pub fn varies(i: usize, n: usize) -> bool {
+    i >= 4 && i != 10 && i < n
 }
 
 // The program's units are 16 bits. An operand is a register, or from `CONST` on a constant.
@@ -157,6 +160,8 @@ pub mod price {
     pub const HEADER_WORD: u64 = 12;
     pub const OP: u64 = 160;
     pub const HASH: u64 = 450;
+    /// A bit of a query's place, a fold.
+    pub const PLACE_BIT: u64 = 90;
 }
 
 /// A challenge field as the machine computes in it: `GF(2^64)^LIMBS` over the tower basis, and what its work costs in compute units,
@@ -568,7 +573,7 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
             let is = &key[key[k::HEADER_AT] as usize + taken..][..header];
             for (i, (w, is)) in words.iter().zip(is).enumerate() {
                 let i = taken + i;
-                let free = (st..st + STATEMENT_WORDS).contains(&i) && varies(i - st) || (root..root + 4).contains(&i);
+                let free = i >= st && varies(i - st, key[k::STATEMENT_LEN] as usize) || (root..root + 4).contains(&i);
                 if w != is && !free {
                     return Err(Refused::Header);
                 }
@@ -1083,7 +1088,9 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
                 self.spent = true;
                 return Ok(());
             }
-            if !self.take(folds + width * F::LOAD + 1_500 + 400 * vars as u64) {
+            // Each fold adds up what the bits of the place add to its factor.
+            let bits = 64 - self.c[self.places(s) + q].leading_zeros() as u64;
+            if !self.take(folds + width * F::LOAD + 1_500 + (400 + price::PLACE_BIT * bits) * vars as u64) {
                 return Ok(());
             }
             self.leaf(s, q, vars)?;

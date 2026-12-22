@@ -256,6 +256,13 @@ impl VkNames {
         Ok(Self { ids })
     }
 
+    /// The ids of the constructors of a circuit: `Nat`'s two, the wires, the gates, the list of gates, the circuit.
+    pub fn circuit_ids(&self) -> Option<[u64; 11]> {
+        use Ctor::*;
+        let of = [Zero, Succ, Inp, Out, Wit, WireLit, GateMul, GateAdd, Nil, Cons, CircuitMk].map(|c| self.ids[c as usize]);
+        of.iter().all(Option::is_some).then(|| of.map(|i| i.expect("all are there")))
+    }
+
     /// The constructor at the head of `t` and all its arguments.
     fn ctor<'t>(&self, t: &'t CodeTerm) -> Result<(Ctor, Vec<&'t CodeTerm>), VkError> {
         let (head, args) = t.spine();
@@ -673,8 +680,8 @@ impl CircuitDesc {
         if c.words > MAX_WORDS || c.constraints() > MAX_WORDS { Err(VkError::CircuitSize) } else { Ok(c) }
     }
 
-    /// A digest of the circuit term, independent of the constants' ids.
-    pub fn digest(&self) -> Digest50 {
+    /// The circuit term as bytes, independent of the constants' ids: the rows, then each gate, whether it multiplies and its wires.
+    pub fn code(&self) -> Vec<u8> {
         let mut b = self.rows.to_le_bytes().to_vec();
         for g in &self.gates {
             b.push(g.is_mul() as u8);
@@ -689,7 +696,29 @@ impl CircuitDesc {
                 b.extend(n.to_le_bytes());
             }
         }
-        digest50(b"panzk.vk-refine.circuit", &[&b])
+        b
+    }
+
+    /// The digest of [`Self::code`].
+    pub fn digest(&self) -> Digest50 {
+        digest50(b"panzk.vk-refine.circuit", &[&self.code()])
+    }
+
+    /// The wires of `w` for a verifier that evaluates the gates itself (`dsig_solana_wire::vault_floor::satisfied`): how many private
+    /// wires a row has, up to the last one named, then row by row those and the row's output.
+    pub fn wires_of(&self, w: &Witness) -> Result<Vec<u8>, VkError> {
+        let named = self.named().wits;
+        let m = named.last().map_or(0, |i| i + 1);
+        let (Ok(m), true) = (u8::try_from(m), w.wits.len() as u64 == self.rows * named.len() as u64 && w.pins.len() as u64 == self.rows + 1) else {
+            return Err(VkError::WitnessShape);
+        };
+        let mut out = vec![m];
+        for j in 0..self.rows as usize {
+            let of = &w.wits[j * named.len()..][..named.len()];
+            let all = (0..u64::from(m)).map(|i| named.binary_search(&i).map_or(0, |k| of[k]));
+            out.extend(all.chain([w.pins[j + 1]]).flat_map(u64::to_le_bytes));
+        }
+        Ok(out)
     }
 
     /// The assignment with the given pins (`rows + 1` of them, the input first and the output

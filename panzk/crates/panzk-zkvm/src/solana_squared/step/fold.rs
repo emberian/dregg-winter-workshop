@@ -61,8 +61,8 @@ pub fn shape_files(child: &Child) -> Result<Vec<(&'static str, String)>, SemVmEr
     shape_files_of(&c)
 }
 
-/// [`shape_files`] of a transparent proof of the step book over the challenge field `E`: the transcript's positions, and
-/// so the files, are of that field.
+/// [`shape_files`] of a transparent proof over the challenge field `E`, of whatever book: the transcript's positions, and so the
+/// files, are of that field.
 pub fn shape_files_of<E: SemField>(c: &TransparentChild<'_, E>) -> Result<Vec<(&'static str, String)>, SemVmError> {
     let trace = c.record()?;
     let line = |of: String, words: &[u64]| [of].into_iter().chain(words.iter().map(u64::to_string)).collect::<Vec<_>>().join(" ") + "\n";
@@ -70,6 +70,8 @@ pub fn shape_files_of<E: SemField>(c: &TransparentChild<'_, E>) -> Result<Vec<(&
     runs += &line("end closing".into(), &trace.closing_parameters());
     let mut files = c.fixture_files(&trace)?;
     files.push(("runs.txt", runs));
+    let words = 15 + c.statement.args.len() + c.statement.outs.len();
+    files.iter_mut().filter(|f| f.0 == "shape.txt").for_each(|f| f.1 += &format!("statement_words {words}\n"));
     Ok(files)
 }
 

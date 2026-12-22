@@ -11,7 +11,7 @@
 //!   `0` permanent lamports, emits `80 B` `PQVERF02` receipt via `sol_set_return_data`).
 //! * Fixed-size `1,680 B` 32-peak Keccak-256 MMR accumulator (`OP_INIT_MMR` /
 //!   `OP_FINALIZE_APPEND_MMR` / `OP_VERIFY_MMR_INCLUSION`: `O(1)` rent forever, `0` lamports/proof).
-//! * The bridge vault of a SolanaSquared instance (`bridge`, opcodes 32 to 63).
+//! * The bridge vault of a SolanaSquared instance (`bridge`, opcodes 32 to 65).
 //! * Rent reclaim: the VK's writer closes it (`OP_CLOSE_VK`), the MMR's authority closes it
 //!   (`OP_CLOSE_MMR`).
 
@@ -275,7 +275,7 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
     if (crate::bridge_vault::CHECK_OPEN..=crate::bridge_vault::CHECK_SETTLE).contains(&op) {
         return semvm::process(id, accounts, op, data);
     }
-    if (crate::bridge_vault::CLAIMS_OPEN..=crate::bridge_vault::CLAIMS_PROGRAM).contains(&op) {
+    if (crate::bridge_vault::CLAIMS_OPEN..=crate::bridge_vault::CLAIMS_PROGRAM).contains(&op) || matches!(op, crate::bridge_vault::CLAIMS_ADMITTED | crate::bridge_vault::CLAIMS_NUMERAL) {
         return claims::process(id, accounts, op, data);
     }
     match (op, accounts) {

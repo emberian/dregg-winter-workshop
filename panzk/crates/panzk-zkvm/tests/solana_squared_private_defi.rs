@@ -73,7 +73,7 @@ struct Settled {
 }
 
 fn settle() -> Settled {
-    let of = StepChain { id: solana_key(&[0xc0; 32]), profile: E80, solana: None };
+    let of = StepChain { id: solana_key(&[0xc0; 32]), profile: E80, solana: None, floors: None };
     let mut w = World::default();
     w.add_step(of);
     let inst = of.instance();
@@ -333,8 +333,8 @@ struct Nested {
 }
 
 fn nested() -> Nested {
-    let of = StepChain { id: solana_key(&[0xc0; 32]), profile: E80, solana: None };
-    let child = StepChain { id: solana_key(&CHILD), profile: E80, solana: None };
+    let of = StepChain { id: solana_key(&[0xc0; 32]), profile: E80, solana: None, floors: None };
+    let child = StepChain { id: solana_key(&CHILD), profile: E80, solana: None, floors: None };
     let mut w = World::default();
     w.add_step(of);
     let chain = w.add_step(child);

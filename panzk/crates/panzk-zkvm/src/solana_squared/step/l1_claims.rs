@@ -5,14 +5,23 @@
 //! of: a key's signature, the program of a key's circuit, a transaction with its accounts as they were. [`script`] takes that from
 //! the proofs in a bundle, call by call and in the claims' order, and [`rehearse`] runs the L1 code on it here. Both refuse a claim
 //! L1 has no way to establish: a leg under a post-quantum wallet or a gate, and a transaction of a program that invokes another.
+//!
+//! A treasury's leg is shown by the wires of its circuit, which its hiding proof does not have ([`Wires`]); that its circuit is
+//! admitted for its floor, by a check L1 has made of the certificate ([`Show::Admitted`], [`super::l1_floor`]).
+
+use std::collections::BTreeMap;
 
 use dsig_solana_wire::bridge_vault::{CLAIMS_CONSENT, CLAIMS_FLOOR, CLAIMS_LEG};
 use dsig_solana_wire::claim_run::{self as l1, HEAD, IMAGE_HEAD, MAX_IMAGES, MESSAGE, Prog, RECORD, Tx};
+use dsig_solana_wire::semvm::machine;
+use dsig_solana_wire::vault_floor::{Circuit, Terms};
 
 use super::super::evidence::{Address, Chain, Proof, SolanaProof, StepChain, VkDesc, World, message_accounts};
 use super::super::{Digest, solana_key};
 use super::claims::{Claim, EvItem, consent_digest, leg_usage_of};
 use super::{Root, StepError, step_book, wide};
+use crate::sem_vm::SemVmStatement;
+use crate::vk_refine::Witness;
 
 /// An Ed25519 signature: whose, and of what.
 pub type Signed = (Address, [u8; 64], Vec<u8>);
@@ -24,7 +33,13 @@ pub enum Show {
     Call { op: u8, data: Vec<u8>, signed: Vec<Signed> },
     /// A transaction: its message and its accounts as they were, and the data of `CLAIMS_BEGIN`.
     Transaction { message: Vec<u8>, accounts: Vec<u8>, begin: Vec<u8>, signed: Vec<Signed> },
+    /// That the circuit `circuit` is admitted for the floor `floor`: the long numerals to make first, ascending, and the data of
+    /// `CLAIMS_ADMITTED`, which is called beside a finished check of a certificate of the statement about the two.
+    Admitted { floor: Digest, circuit: Digest, numerals: Vec<u64>, data: Vec<u8> },
 }
+
+/// The wires of treasuries' updates, by their claims' places.
+pub type Wires = BTreeMap<usize, Witness>;
 
 /// A script and the memory its account needs.
 #[derive(Clone, Debug)]
@@ -65,6 +80,13 @@ pub fn opening(world: &World, of: &StepChain, s: &Script) -> Result<Vec<u8>, Str
             d.push(c.profile.id());
         }
     }
+    match &of.floors {
+        None => d.push(0),
+        Some(c) => {
+            d.push(1);
+            d.extend(world.checkers.get(c).ok_or("a checker of floors this world does not know")?.to_bytes());
+        }
+    }
     Ok(d)
 }
 
@@ -73,6 +95,7 @@ fn holder(desc: &VkDesc) -> Result<(u8, Address, Vec<u8>), String> {
     match desc {
         VkDesc::Signer(pk) => Ok((0, *pk, Vec::new())),
         VkDesc::Program { prog, circuit, owner } => Ok((1, *owner, [&prog[..], circuit].concat())),
+        VkDesc::Vault { floor, circuit, owner } => Ok((2, *owner, [&floor[..], circuit].concat())),
         _ => Err("a key L1 does not read".into()),
     }
 }
@@ -112,8 +135,9 @@ fn transaction(chain: &Chain, claim: (&Root, u64, &[EvItem]), p: &SolanaProof) -
     Ok((Show::Transaction { message: p.message.clone(), accounts, begin, signed }, data, input))
 }
 
-/// What shows L1 the claims `claims` of a batch of `of`, given their proofs.
-pub fn script(world: &World, of: &StepChain, claims: &[Claim], proofs: &[Proof]) -> Result<Script, String> {
+/// What shows L1 the claims `claims` of a batch of `of`, given their proofs, and the wires of the treasuries' updates that their counts
+/// before and after leave open.
+pub fn script(world: &World, of: &StepChain, claims: &[Claim], proofs: &[Proof], wires: &Wires) -> Result<Script, String> {
     if claims.len() != proofs.len() {
         return Err(format!("{} proofs of {} claims", proofs.len(), claims.len()));
     }
@@ -122,7 +146,7 @@ pub fn script(world: &World, of: &StepChain, claims: &[Claim], proofs: &[Proof])
     for (i, (c, p)) in claims.iter().zip(proofs).enumerate() {
         let no = |e: String| format!("claim {i}: {e}");
         shows.push(match (c, p) {
-            (Claim::Leg { tx, key, commitment, moves, before, nonce, slot, .. }, Proof::Signed { .. } | Proof::Program(_)) => {
+            (Claim::Leg { tx, key, commitment, moves, before, nonce, slot, .. }, Proof::Signed { .. } | Proof::Program(_) | Proof::Vault(_)) => {
                 let usage = leg_usage_of(&inst, c).ok_or_else(|| no("an account the ledger does not keep".into()))?;
                 let moved = [moves.lamports as u64, moves.asset, moves.amount as u64, *nonce, *slot].map(u64::to_le_bytes).concat();
                 let front = [words(&[*tx, *key, *commitment]), moved].concat();
@@ -134,6 +158,19 @@ pub fn script(world: &World, of: &StepChain, claims: &[Claim], proofs: &[Proof])
                         let states = [q.before, q.after].map(u64::to_le_bytes).concat();
                         (1, q.owner, q.signature, [&q.circuit[..], &states, &a.prog.code()].concat())
                     }
+                    Proof::Vault(q) => {
+                        let registry = world.floors.as_ref().ok_or_else(|| no("no registry of floors".into()))?.borrow();
+                        let c = &registry.key(&q.floor, &q.circuit).ok_or_else(|| no("a circuit not admitted for the floor".into()))?.desc;
+                        let w = match wires.get(&i) {
+                            Some(w) => w.clone(),
+                            None => c.solve(q.before, q.after).map_err(|e| no(format!("the wires of an update: {e:?}")))?,
+                        };
+                        c.check(q.before, q.after, &w).map_err(|e| no(format!("{e:?}")))?;
+                        let (code, states) = (c.code(), [q.before, q.after].map(u64::to_le_bytes).concat());
+                        let len = u16::try_from(code.len()).map_err(|_| no("a circuit too long for a call".into()))?.to_le_bytes();
+                        let wires = c.wires_of(&w).map_err(|e| no(format!("{e:?}")))?;
+                        (2, q.owner, q.signature, [&q.floor[..], &states, &len, &code, &wires].concat())
+                    }
                     _ => return Err(no("a signature of a key that is no signer's".into())),
                 };
                 Show::Call { op: CLAIMS_LEG, data: [&[kind][..], &pk, &front, &rest].concat(), signed: vec![(pk, signature, usage.to_vec())] }
@@ -142,6 +179,17 @@ pub fn script(world: &World, of: &StepChain, claims: &[Claim], proofs: &[Proof])
                 let (kind, pk, of) = holder(desc).map_err(no)?;
                 let data = [&[kind][..], &pk, &words(&[*key, *next]), &nonce.to_le_bytes(), &of].concat();
                 Show::Call { op: CLAIMS_CONSENT, data, signed: vec![(pk, *signature, consent_digest(&inst, key, next, *nonce).to_vec())] }
+            }
+            (Claim::Floor { .. }, Proof::Floor { desc: VkDesc::Vault { floor, circuit, owner }, .. }) => {
+                if of.floors.is_none() {
+                    return Err(no("a treasury's floor in an instance that names no checker of them".into()));
+                }
+                let registry = world.floors.as_ref().ok_or_else(|| no("no registry of floors".into()))?.borrow();
+                let a = registry.key(floor, circuit).ok_or_else(|| no("a circuit not admitted for the floor".into()))?;
+                let code = a.desc.code();
+                let numerals = Terms::long(a.spec.unit, a.spec.count, &Circuit::read(&code).map_err(|e| no(format!("{e:?}")))?);
+                let data = [&owner[..], &a.spec.unit.to_le_bytes(), &a.spec.count.to_le_bytes(), &code].concat();
+                Show::Admitted { floor: *floor, circuit: *circuit, numerals, data }
             }
             (Claim::Floor { .. }, Proof::Floor { desc, .. }) => {
                 let (_, owner, of) = holder(desc).map_err(no)?;
@@ -160,8 +208,22 @@ pub fn script(world: &World, of: &StepChain, claims: &[Claim], proofs: &[Proof])
     Ok(Script { shows, stack, heap, space: (HEAD + MESSAGE + stack + heap + most).next_multiple_of(8) })
 }
 
-/// Run the L1 code on `s`: the digest of the claims it establishes, or the first it does not and why. The signatures are checked.
-pub fn rehearse(world: &World, of: &StepChain, s: &Script) -> Result<Root, String> {
+/// A check L1 finished under the key with the digest `key`, as its account has it: the statement it is of. For [`rehearse`], where nobody
+/// checks a proof.
+pub fn finished(key: &Root, st: &SemVmStatement) -> Vec<u64> {
+    use machine::{CHECK_MAGIC, DONE, STATEMENT_WORDS, c};
+    let mut w = vec![0; c::LEN + STATEMENT_WORDS];
+    (w[c::MAGIC], w[c::PHASE]) = (CHECK_MAGIC, DONE);
+    w[c::KEY..c::PHASE].copy_from_slice(key);
+    let s = &mut w[c::LEN..];
+    s[4..8].copy_from_slice(&st.pre_root);
+    s[11..15].copy_from_slice(&st.settled_root);
+    w
+}
+
+/// Run the L1 code on `s`: the digest of the claims it establishes, or the first it does not and why. The signatures are checked. `checks`
+/// are the finished checks of certificates, by floor and circuit.
+pub fn rehearse(world: &World, of: &StepChain, s: &Script, checks: &BTreeMap<(Digest, Digest), Vec<u64>>) -> Result<Root, String> {
     let sealed = of.solana.as_ref().and_then(|c| world.chains.get(c)).map_or(Vec::new(), programs);
     let progs: Vec<Prog<'_>> = sealed.iter().map(|w| Prog::read(w).ok_or("a program L1 does not run")).collect::<Result<_, _>>()?;
     let records = progs
@@ -180,12 +242,22 @@ pub fn rehearse(world: &World, of: &StepChain, s: &Script) -> Result<Root, Strin
     let vault: Address = of.id[..32].try_into().expect("32 bytes");
     l1::open(h, m, &[0; 32], &vault, &opening(world, of, s)?, records.len(), |i| records.get(i).copied()).map_err(|e| format!("the opening: {e:?}"))?;
     for (i, show) in s.shows.iter().enumerate() {
-        let (Show::Call { signed, .. } | Show::Transaction { signed, .. }) = show;
+        let signed: &[Signed] = match show {
+            Show::Call { signed, .. } | Show::Transaction { signed, .. } => signed,
+            Show::Admitted { .. } => &[],
+        };
         let by = |k: &Address, m: &[u8]| signed.iter().any(|s| s.0 == *k && s.2 == m && super::super::operator::signed_by(k, m, &s.1));
         let r = match show {
             Show::Call { op: CLAIMS_LEG, data, .. } => l1::leg(h, data, by),
             Show::Call { op: CLAIMS_CONSENT, data, .. } => l1::consent(h, data, by),
             Show::Call { data, .. } => l1::floor(h, data),
+            Show::Admitted { floor, circuit, numerals, data } => numerals
+                .iter()
+                .try_for_each(|n| {
+                    while !l1::numeral(h, *n, 1_300_000)? {}
+                    Ok(())
+                })
+                .and_then(|()| l1::admitted(h, data, checks.get(&(*floor, *circuit)).map_or(&[], |c| c))),
             Show::Transaction { message, accounts, begin, .. } => l1::write(h, m, 0, message)
                 .and_then(|()| l1::write(h, m, l1::data_at(s.stack, s.heap), accounts))
                 .and_then(|()| l1::begin(h, m, begin, by))
@@ -223,8 +295,6 @@ pub fn escape_message(vault: &Address, key: &Root, to: &Address) -> Digest {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-
     use dsig_binfield::BinZkProfile;
     use dsig_field::rng::XofRng;
     use ed25519_dalek::{Signer as _, SigningKey};
@@ -314,7 +384,7 @@ mod tests {
         let programs = Programs { deployed: vec![(RUNNER, p)], token: [1; 32], reserved: Reserved::runtime() };
         let chain = Chain { id, assets: BTreeMap::new(), bridged: Default::default(), programs, profile: BinZkProfile::Everyday80 };
         let mut world = World::default();
-        let of = StepChain { id, profile: BinZkProfile::Everyday80, solana: Some(world.add(chain.clone())) };
+        let of = StepChain { id, profile: BinZkProfile::Everyday80, solana: Some(world.add(chain.clone())), floors: None };
         let pk = payer.verifying_key().to_bytes();
         let image = |pubkey, owner, data| AccountInfoSnapshot { pubkey, lamports: 1_000_000, owner, executable: false, data };
         let before = vec![image(pk, [0; 32], vec![]), image(CELL, RUNNER, data)];
@@ -342,7 +412,7 @@ mod tests {
         let space = (HEAD + MESSAGE + l1::STACK + l1::HEAP + accounts.len() + 24_000).next_multiple_of(8);
         let signed = vec![(pk, payer.sign(&m).to_bytes(), m.clone())];
         let s = Script { shows: vec![Show::Transaction { message: m, accounts, begin, signed }], stack: l1::STACK, heap: l1::HEAP, space };
-        (expected, rehearse(&world, &of, &s).ok())
+        (expected, rehearse(&world, &of, &s, &BTreeMap::new()).ok())
     }
 
     /// L1's interpreter and the execution book's executor end random programs alike, in the three versions a cluster runs: the same

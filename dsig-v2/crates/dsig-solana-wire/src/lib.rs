@@ -25,6 +25,7 @@ pub mod semvm;
 pub mod slab;
 pub mod slbc;
 pub mod transcript;
+pub mod vault_floor;
 pub mod wire;
 pub mod wprg;
 

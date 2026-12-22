@@ -85,9 +85,9 @@ fn check(key: &[u64], proof: &[u64], budget: u64) -> Result<usize, (u64, Refused
     check_in(key, proof, budget, None).map(|s| s.calls)
 }
 
-fn dir(room: &str) -> std::path::PathBuf {
-    let base = std::env::var_os("SSQ_L1_DIR").map_or_else(|| concat!(env!("CARGO_MANIFEST_DIR"), "/artifacts/sem_vm/solana_squared_l1").into(), std::path::PathBuf::from);
-    base.join(room)
+/// The rooms of one batch. The one of a span has its tests with the span's ([`super::super::span`]).
+fn rooms() -> impl Iterator<Item = (&'static str, Room)> {
+    ROOMS.into_iter().filter(|r| r.0 != "span")
 }
 
 fn programs(room: &str) -> Vec<u8> {
@@ -96,25 +96,16 @@ fn programs(room: &str) -> Vec<u8> {
 
 /// Lean's programs for proofs in `room` over `E`.
 fn programs_in<E: SemField>(room: &str) -> Vec<u8> {
-    let p = dir(&room_dir::<E>(room)).join("verifier.vops");
+    let p = room_at::<E>(room).join("verifier.vops");
     std::fs::read(&p).unwrap_or_else(|e| panic!("{}: {e} (scripts/emit-all panzk/solana-squared-l1)", p.display()))
 }
 
-/// The shapes the emitter reads are the rooms', over each field. With `SSQ_L1_WRITE` set, write them.
+/// The shapes the emitter reads are the rooms', over each field.
 #[test]
 fn the_shapes_are_the_rooms() {
     fn of<E: SemField>() {
-        for (name, room) in ROOMS {
-            let at = dir(&room_dir::<E>(name));
-            for (file, text) in room.shape_files_in::<E>().unwrap() {
-                let path = at.join(file);
-                if std::env::var_os("SSQ_L1_WRITE").is_some() {
-                    std::fs::create_dir_all(&at).unwrap();
-                    std::fs::write(&path, &text).unwrap();
-                }
-                let committed = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-                assert!(committed == text, "{}: run with SSQ_L1_WRITE=1 and emit the programs again", path.display());
-            }
+        for (name, room) in rooms() {
+            shape_is::<E>(name, room.shape_files_in::<E>().unwrap());
         }
     }
     of::<BinExt>();
@@ -134,7 +125,7 @@ fn a_batch_over_192_bits_is_checked_a_piece_at_a_time() {
 }
 
 fn pieces<E: SemField>(opening: Opening1) {
-    for (name, room) in ROOMS {
+    for (name, room) in rooms() {
         let (programs, counts) = (programs_in::<E>(name), room.counts().unwrap());
         let sizes: &[u64] = match name {
             "small" => &[0, 1],
@@ -234,7 +225,7 @@ fn changed_words<E: SemField>(opening: Opening1) {
 #[ignore = "a survey; prints"]
 fn the_openings_a_chain_can_check() {
     use crate::sem_vm::ChainOpening;
-    for (name, room) in &ROOMS[1..] {
+    for (name, room) in rooms().skip(1) {
         let (programs, counts) = (programs(name), room.counts().unwrap());
         for target in [BinTarget::Everyday80, BinTarget::Common128] {
             for (log_inv_rate, final_vars, grinding) in [(4, 6, 20), (4, 4, 20), (5, 6, 20), (6, 6, 20), (6, 4, 20), (6, 4, 24), (7, 4, 22), (8, 4, 22)] {

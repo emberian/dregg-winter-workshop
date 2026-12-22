@@ -20,6 +20,7 @@ use ed25519_dalek::{Signer as _, SigningKey};
 
 use super::evidence::{Address, Exit, Proof, StepChain, VkDesc, World};
 use super::step::claims::{ClaimBundle, consent_digest, key_of, vk_of};
+use super::step::l1_claims::Wires;
 use super::step::settle::Settled;
 use super::step::{Auth, Batch, BatchZk, Ledger, Moves, Root, StepLeg, Transaction, short, tx_of, wide};
 use super::vault::{self, FloorInterface, FloorRegistry, FloorSpec, VaultProof};
@@ -152,6 +153,8 @@ pub struct Draft {
     pre: Ledger,
     inst: Root,
     proofs: Vec<Proof>,
+    /// The wires of the treasury's updates, for L1 to evaluate the circuit on.
+    wires: Wires,
     deposits: Vec<Deposit>,
     exits: Vec<Exit>,
 }
@@ -195,6 +198,7 @@ impl Draft {
         let proof = VaultProof::prove(&t.floor, &t.circuit, &t.owner, t.released, after, &w, &wide(&usage), seed).map_err(|e| format!("{e:?}"))?;
         let legs = vec![StepLeg { key, commitment, moves, auth: Auth::Claimed }];
         self.batch.transaction(&Transaction { salt, legs, exits, ..Transaction::default() }).map_err(|e| format!("{e:?}"))?;
+        self.wires.insert(self.proofs.len(), w);
         self.proofs.push(proof);
         self.exits.extend(to.iter().map(|(k, n)| Exit { recipient: *k, amount: *n }));
         t.released = after;
@@ -215,6 +219,11 @@ impl Draft {
 
     pub fn account(&self, t: &Treasury) -> Option<VkAccount> {
         self.batch.ledger().get(&key_of(&t.address))?.as_vk().cloned()
+    }
+
+    /// The batch itself, for whoever proves it for L1, and what shows its claims.
+    pub fn for_l1(self) -> (Batch, Vec<Proof>, Wires, Vec<Exit>) {
+        (self.batch, self.proofs, self.wires, self.exits)
     }
 
     /// Prove the batch.
@@ -256,13 +265,13 @@ pub struct Operator {
 
 impl Operator {
     pub fn new(vault: &Address, profile: BinZkProfile) -> Self {
-        Operator { of: StepChain { id: solana_key(vault), profile, solana: None }, ledger: Ledger::default() }
+        Operator { of: StepChain { id: solana_key(vault), profile, solana: None, floors: None }, ledger: Ledger::default() }
     }
 
     pub fn draft(&self) -> Draft {
         let inst = self.of.instance();
         let batch = Batch::new(inst, &self.ledger);
-        Draft { batch, pre: self.ledger.clone(), inst, proofs: Vec::new(), deposits: Vec::new(), exits: Vec::new() }
+        Draft { batch, pre: self.ledger.clone(), inst, proofs: Vec::new(), wires: Wires::new(), deposits: Vec::new(), exits: Vec::new() }
     }
 }
 
