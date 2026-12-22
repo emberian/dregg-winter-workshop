@@ -1,0 +1,27 @@
+[package]
+name = "dregg-action-gate"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+publish = false
+description = "The verifiers behind the action gate page: the 24-layer receipt, the agent bundle and the hop fault."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+dreggference-qwen-verify = { path = "../../crates/dreggference-qwen-verify", features = ["vagent"] }
+dreggference-wire = { path = "../../crates/dreggference-wire" }
+
+[dev-dependencies]
+dreggference-wire = { path = "../../crates/dreggference-wire", features = ["pq-sign"] }
+qsag-cred = { path = "../../../qsag/crates/qsag-cred" }
+
+[workspace]
+
+[profile.release]
+opt-level = 3
+panic = "abort"
+lto = true
+codegen-units = 1
+strip = true

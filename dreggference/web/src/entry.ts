@@ -12,6 +12,7 @@ import finalityStyle from "./pages/finality.css?url";
 import noticeStyle from "./notice.css?url";
 import walletStyle from "./styles.css?url";
 import computeStyle from "./compute.css?url";
+import gateStyle from "./pages/gate.css?url";
 import ethActivityStyle from "./ethereum-activity.css?url";
 import poolStyle from "./activity.css?url";
 import receiptStyle from "./explorer.css?url";
@@ -57,6 +58,7 @@ const groups = {
   grants: ["Grants", grantsStyle],
   agent: ["Agent", agentStyle],
   compute: ["Inference", computeStyle],
+  gate: ["Action gate", gateStyle],
   interchain: ["Interchain", interchainStyle],
   proofs: ["Proofs", proofsStyle],
   receipt: ["Check a receipt", noticeStyle],
@@ -97,6 +99,7 @@ const sections: Record<Section, Tab[]> = {
     { hash: "#buy", label: solanaName(), hidden: !sol },
     { hash: "#buy/ethereum", label: ethereumName(), hidden: !SITE.ethereum?.inference_escrow },
     { hash: "#buy/native", label: "On your machine" },
+    { hash: "#gate", label: "Action gate" },
     { hash: "#image/inference", label: "Walkthrough" },
     { hash: "#lab/roles/market", label: "Under the hood" },
     { hash: "#protocol/inference", label: "Recorded purchases" },
@@ -145,6 +148,7 @@ function place(path: string): Place {
     case "buy":
       return id === "native" ? at("compute", "inference", "#buy/native")
         : id === "ethereum" ? at("compute", "inference", "#buy/ethereum", true) : at("compute", "inference", "#buy");
+    case "gate": return at("gate", "inference", "#gate");
     case "interchain": return at("interchain", "interchain", "#interchain");
     case "proofs": return at("proofs", "proofs", "#proofs");
     case "verify": return id === "finality" ? at("finality", "interchain", "#verify/finality") : at("receipt", "proofs", "#verify");
@@ -193,7 +197,7 @@ function current() {
   // An address with no hash opens the task its query names, or the Desk.
   const path = hash ? canonical(hash) : canonical(query.get("task") || "desk");
   if (hash && path !== hash) history.replaceState(null, "", "#" + path);
-  if (/^(desk|wallet|sepolia|receive|send|exit|swap|recover|faucet|names|grants|agent|buy|interchain|proofs|verify|network|activity|explorer|image|ethereum|lab|protocol)(\/|$)/.test(path))
+  if (/^(desk|wallet|sepolia|receive|send|exit|swap|recover|faucet|names|grants|agent|buy|gate|interchain|proofs|verify|network|activity|explorer|image|ethereum|lab|protocol)(\/|$)/.test(path))
     return path;
   return "desk";
 }
@@ -327,6 +331,11 @@ async function route() {
       case "agent": {
         const { mountAgent } = await import("./pages/agent");
         if (token === generation) release = mountAgent(root, path);
+        break;
+      }
+      case "gate": {
+        const { mountGate } = await import("./pages/gate");
+        if (token === generation) release = mountGate(root);
         break;
       }
       case "interchain": {

@@ -1,0 +1,34 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* Inference › Action gate: the gate's side, the receipt, and the two smaller checks. */
+#gate-view {
+  .ga {display:grid;gap:16px}
+  .ga .bn-head {margin-bottom:0}
+  .ga-pair {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;align-items:start}
+  .ga-form {display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px}
+  .ga-form [data-wide] {grid-column:1/-1}
+  .ga input {font-family:var(--mono);font-size:12.5px;width:100%;min-width:0}
+  .ga-problem:empty {display:none}
+  .ga-problem {color:var(--negative)}
+  .ga-digest {display:grid;gap:4px;margin-top:12px;padding-top:12px;border-top:1px solid var(--rule)}
+  .ga-digest code {font-size:12px;overflow-wrap:anywhere}
+  .ga-bytes {display:grid;gap:8px}
+  .ga-bytes .ga-hex {flex:0 0 64px}
+  .ga-marks:empty {display:none}
+  .ga-marks {gap:2px 6px;margin-left:-6px}
+  .ga-prompt {font-size:13px;line-height:1.6}
+  .ga-prompt:empty {display:none}
+  .ga-prompt q {font-family:var(--mono);font-size:12px}
+  .ga-json {font:12px/1.6 var(--mono);white-space:pre-wrap;overflow-wrap:anywhere;padding:10px 12px;border-radius:6px;background:var(--soft)}
+  .ga-json:empty {display:none}
+  .ga-scroll {overflow-x:auto}
+  .ga-table {border-collapse:collapse;width:100%;font-size:13px;line-height:1.45}
+  .ga-table :is(th,td) {text-align:left;vertical-align:top;padding:7px 14px 7px 0;border-top:1px solid var(--rule)}
+  .ga-table thead th {border-top:0}
+  .ga-table tbody th {font-weight:560;color:var(--muted);white-space:nowrap}
+  .bn-refusal strong,.bn-accept strong {overflow-wrap:anywhere}
+  @media(max-width:900px) {.ga-pair {grid-template-columns:minmax(0,1fr)}}
+  @media(max-width:560px) {
+    .ga-form {grid-template-columns:repeat(2,minmax(0,1fr))}
+    .ga-table {min-width:520px}
+  }
+}

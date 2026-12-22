@@ -41,6 +41,7 @@ export const destinations:Destination[]=[
   compute("buy","Bonsai inference · Solana Devnet","Pay with test SOL for a worker to compute on your encrypted data.","AI browser confidential"),
   compute("buy/native","Bonsai inference · on your machine","Run an encrypted order from a local host (Native R1) or read its receipt.","D12 worker payment refund GPU voucher 96 projections R1 native local"),
   compute("buy/ethereum","Bonsai inference · Ethereum Sepolia","The same purchase paid in test ETH. The payment is public.","AI browser unshielded billing confidential"),
+  compute("gate","Action gate","Check here the proof that a model cleared or flagged a bridge withdrawal, then change a byte.","ERC-8551 Qwen verifiable inference receipt withdrawal screening slash claim digest"),
   log("activity","Solana transactions","Recent pool operations and fees on Solana Devnet."),
   log("activity/ethereum","Sepolia transactions","Recent vault and inference escrow transactions.","ETH Ethereum"),
   log("network","Deployment","The programs, contracts, pool and RPC endpoints this page talks to.","network addresses program verifier"),

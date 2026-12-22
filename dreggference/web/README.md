@@ -112,7 +112,7 @@ object they are about (`sections`, `experiments` and `recorded` in
 | Names | Directory (`#names`) · Sealed messages (`#lab/ble`) |
 | Grants | Grant bench (`#grants`) · Recorded delegation (`#protocol/authority`) · Blind frames (`#lab/lair`) |
 | Agent | The operatorless agent (`#agent`) |
-| Inference | Solana Devnet (`#buy`) · Ethereum Sepolia (`#buy/ethereum`) · On your machine (`#buy/native`, Native R1) · Walkthrough (`#image/inference`) · Under the hood (`#lab/roles/<role>`, `#lab/zkml`) · Recorded purchases (`#protocol/inference`, `#protocol/market`) |
+| Inference | Solana Devnet (`#buy`) · Ethereum Sepolia (`#buy/ethereum`) · On your machine (`#buy/native`, Native R1) · Action gate (`#gate`) · Walkthrough (`#image/inference`) · Under the hood (`#lab/roles/<role>`, `#lab/zkml`) · Recorded purchases (`#protocol/inference`, `#protocol/market`) |
 | Interchain | Journeys (`#interchain`) · Chain finality (`#verify/finality/<capture>`) · Recorded events (`#protocol/interchain`) |
 | Proofs | Gallery (`#proofs`) · Solana transaction (`#explorer`, `#explorer/<signature>`) · Ethereum proofs (`#ethereum`) · Receipt (`#verify`) · Walkthroughs (`#image/<computation>`) · Prove something (`#lab/zolean`, `#lab/prover`) · All recorded runs (`#protocol`, with `#protocol/recursion`) · Recovery cases (`#protocol/recover`) |
 
@@ -296,6 +296,25 @@ Keep it private. Its embedded fingerprint checks consistency only. To
 authenticate the sender, use a trusted verifier and a separately obtained
 fingerprint. Omitting `--attach-notice` and its arguments makes a reader
 without that purchase.
+
+## Action gate: a proof that a model cleared a withdrawal
+
+`#gate` shows a bridge withdrawal queued in an [ERC-8551](https://github.com/ethereum/ERCs/pull/2340)
+gate, builds the gate's `claimDigest` from the fields on the page (`src/gate-claim.ts`), and
+checks the evidence in a worker with `public/dregg_action_gate.wasm` (`action-gate-wasm`, built by
+`scripts/build-explorer.sh`). Every field and every byte can be edited; a refusal is the verifier's
+own reason. The three checks are
+
+* the 24-layer Qwen3.5-0.8B receipt of `crates/dreggference-qwen-verify`, whose two recorded
+  withdrawals are in that crate's `tests/fixtures`;
+* a `VAGENT01` agent bundle: redacted text, its parse, a proof that no `sk-` key is left in it, and
+  one audited layer. It is no evidence that the model wrote the text;
+* a hop fault of `dreggference-wire::hop_slash`: one output of a signed matrix product against the
+  rounding contract. `cargo run --release --example hop_evidence -- MODEL.safetensors evidence`,
+  from `action-gate-wasm`, writes its evidence from the published weights.
+
+No contract runs on the page. `node scripts/action-gate-check.mjs [URL] [--shots DIR]` drives all of
+it in Chromium.
 
 ## Native R1: Inference on your machine
 

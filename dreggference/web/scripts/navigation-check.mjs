@@ -44,7 +44,7 @@ try {
     if (inferenceRecorded!==undefined) assert.equal(unrecorded===null,inferenceRecorded,"SIMD walkthrough against the captures manifest");
   };
   const nav=page.locator(".df-nav"), tabs=page.locator(".df-tabs");
-  const views=["home","names","grants","agent","interchain","proofs","account","ethereum-wallet","compute",
+  const views=["home","names","grants","agent","interchain","proofs","account","ethereum-wallet","compute","gate",
     "receipt","finality","pool","explorer","image","ethereum","lab","protocol"];
   // Where the page says it is: address, current section, its tab strip and the one view shown.
   const where=()=>page.evaluate(views=>{
@@ -94,7 +94,7 @@ try {
     Names:["Directory","Sealed messages"],
     Grants:["Grant bench","Recorded delegation","Blind frames"],
     Agent:[],
-    Inference:["Solana Devnet","Ethereum Sepolia","On your machine","Walkthrough","Under the hood","Recorded purchases"],
+    Inference:["Solana Devnet","Ethereum Sepolia","On your machine","Action gate","Walkthrough","Under the hood","Recorded purchases"],
     Interchain:["Journeys","Chain finality","Recorded events"],
     Proofs:["Gallery","Solana transaction","Ethereum proofs","Receipt","Walkthroughs","Prove something","All recorded runs","Recovery cases"],
   };
@@ -104,6 +104,7 @@ try {
   assert.deepEqual([at.section,at.tab,at.view],[null,null,["home"]]);
   const opened=[["#network","pool","Wallet","Deployment"],["#names","names","Names","Directory"],
     ["#grants","grants","Grants","Grant bench"],["#agent","agent","Agent",null],
+    ["#gate","gate","Inference","Action gate"],
     ["#buy/native","compute","Inference","On your machine"],["#interchain","interchain","Interchain","Journeys"],
     ["#proofs","proofs","Proofs","Gallery"]];
   for (const [hash,view,section,tab] of opened) {
@@ -116,7 +117,8 @@ try {
     assert.deepEqual(rest,{section,tab,tabs:strips[section],view:[view]},hash);
   }
   // The main navigation returns to the tab last opened in each section.
-  assert.deepEqual(await nav.locator("a").evaluateAll(a=>a.map(e=>e.getAttribute("href"))),opened.map(([hash])=>hash));
+  assert.deepEqual(await nav.locator("a").evaluateAll(a=>a.map(e=>e.getAttribute("href"))),
+    [...new Map(opened.map(([hash,,section])=>[section,hash])).values()]);
   await nav.getByRole("link",{name:"Wallet",exact:true}).click();
   assert.equal((await arrive("#network","pool")).tab,"Deployment");
 

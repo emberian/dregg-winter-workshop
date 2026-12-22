@@ -18,9 +18,11 @@ function siteDeployment(): Plugin {
     resolveId: name => name === SITE_MODULE ? "\0" + SITE_MODULE : undefined,
     load(name) {
       if (name !== "\0" + SITE_MODULE) return;
-      return siteModule(descriptionPath(root, source), publicDir, root + "/src/flows", path => {
+      // Watch what exists: the dev server resolves every watched file, and captures are optional.
+      return siteModule(descriptionPath(root, source), publicDir, root + "/src/flows", async path => {
+        const bytes = await this.fs.readFile(path);
         this.addWatchFile(path);
-        return this.fs.readFile(path);
+        return bytes;
       });
     },
   };

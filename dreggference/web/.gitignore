@@ -5,3 +5,4 @@ wasm/target/
 explorer/verify/target/
 public/confidential-buyer.json
 public/finality/
+public/gate/
