@@ -3,7 +3,7 @@
 # workspace and the standalone workspaces typechecked with all targets, the wasm crates the web
 # app builds typechecked for their target, then scripts/fast_gate.sh. One command from the Mac:
 #
-#   scripts/hbox_verdict.sh [--rev <rev>] [--with <path>]... [--wait] [selector ...]
+#   scripts/hbox_verdict.sh [--rev <rev>] [--with <path>]... [--overlay <dir>]... [--wait] [selector ...]
 #   scripts/hbox_verdict.sh --show [<run>]       print a run's verdict table (default: latest)
 #   scripts/hbox_verdict.sh --stop               stop the running verdict by its PID file
 #
@@ -25,7 +25,10 @@
 # What it builds is the committed tree at <rev> (default HEAD), never the working tree, so other
 # agents' unfinished edits cannot redden it. `--with <path>` lays your working-tree copy of a file
 # or directory over that export (a path that no longer exists is removed from it), to check a
-# change before you commit it. The export is synced by checksum into ONE warm tree,
+# change before you commit it. `--overlay <dir>` lays a directory outside the working tree over the
+# export instead: its files, at their repository-relative paths under <dir> (symlinks followed),
+# replace the export's, so a change that spans shared files can be checked whole before any of it
+# is put where other lanes build. The export is synced by checksum into ONE warm tree,
 # hbox:/tank/lanes/dww-integ/src, with each project's .lake kept between runs (Lean reads its
 # oleans through the ZFS cache, so the slow disk costs little); the cargo target, which writes many
 # small files, is on the nvme at /home/hbox/lanes/dww-integ/target-head (scripts/integrator.sh
@@ -231,7 +234,7 @@ if [ "${1:-}" = --on-hbox ]; then shift; on_hbox "$@"; exit 0; fi
 # Mac side
 # ---------------------------------------------------------------------------------------------
 cd "$(dirname "$0")/.."
-REV=HEAD; WAIT=0; SEL=(); WITH=()
+REV=HEAD; WAIT=0; SEL=(); WITH=(); OVERLAY=()
 running() { "${SSH[@]}" "test -s $D/run/verdict.pid && kill -0 -- -\$(cat $D/run/verdict.pid) 2>/dev/null"; }
 show() { # print a run's rev, verdict table and last progress line
   "${SSH[@]}" "cd $D/logs && r=${1:-\$(ls -1t | head -1)} && echo run \$r: \$(cat \$r/rev 2>/dev/null) \
@@ -242,6 +245,8 @@ while [ $# -gt 0 ]; do
     --rev) REV=$2; shift 2 ;;
     --wait) WAIT=1; shift ;;
     --with) WITH+=("$2"); shift 2 ;;
+    --overlay) [ -d "$2" ] || { echo "hbox_verdict: --overlay $2 is not a directory" >&2; exit 2; }
+               OVERLAY+=("$2"); shift 2 ;;
     --show) show "${2:-}"; exit 0 ;;
     --stop) "${SSH[@]}" "kill -- -\$(cat $D/run/verdict.pid)"; exit 0 ;;
     --*) echo "hbox_verdict: unknown option $1" >&2; exit 2 ;;
@@ -276,6 +281,9 @@ for p in ${WITH[@]+"${WITH[@]}"}; do
     rm -rf "${STAGE:?}/$p"
   fi
 done
+for o in ${OVERLAY[@]+"${OVERLAY[@]}"}; do
+  rsync -rlL --exclude target/ --exclude .lake/ "$o/" "$STAGE/"
+done
 "${SSH[@]}" "mkdir -p $D/src $D/run $D/logs/$RUN $T"
 # Checksums decide what changed; files that did not change keep their timestamps, so cargo and
 # Lake rebuild only what differs. Build outputs (.lake, target) are never deleted, nor are the
@@ -288,7 +296,7 @@ rsync -rlc --no-times --delete --exclude .lake/ --exclude /target/ ${PROTECT[@]+
   -e "ssh -o ServerAliveInterval=15" "$STAGE/" "hbox:$D/src/"
 # Only nohup is backgrounded (`cd X && nohup ... &` would leave a subshell holding ssh's channel
 # until the run ends, and $! would name that subshell instead of timeout, the group leader).
-"${SSH[@]}" "cd $D/src || exit 1; nohup setsid timeout 8h bash scripts/hbox_verdict.sh --on-hbox $D/logs/$RUN ${SEL[*]+${SEL[*]}} > $D/logs/$RUN/driver.log 2>&1 < /dev/null & echo \$! > $D/run/verdict.pid; rmdir $D/run/claim; echo $REV $SHA ${WITH[*]+with ${WITH[*]}} > $D/logs/$RUN/rev"
+"${SSH[@]}" "cd $D/src || exit 1; nohup setsid timeout 8h bash scripts/hbox_verdict.sh --on-hbox $D/logs/$RUN ${SEL[*]+${SEL[*]}} > $D/logs/$RUN/driver.log 2>&1 < /dev/null & echo \$! > $D/run/verdict.pid; rmdir $D/run/claim; echo $REV $SHA ${WITH[*]+with ${WITH[*]}} ${OVERLAY[*]+overlay ${OVERLAY[*]}} > $D/logs/$RUN/rev"
 echo "hbox_verdict: run $RUN ($REV = $SHA) started; scripts/hbox_verdict.sh --show $RUN"
 if [ "$WAIT" -eq 1 ]; then
   while running; do sleep 60; done
