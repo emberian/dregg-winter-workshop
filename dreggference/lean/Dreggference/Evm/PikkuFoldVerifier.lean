@@ -476,11 +476,11 @@ private def pAddMod (a b : EvmStmt) : EvmStmt := eAddModOp a b (pushNat pkfQ49)
 private def pSubQ49 (a b : EvmStmt) : EvmStmt := eMod (eSub (eAdd a (pushNat pkfQ49)) b) (pushNat pkfQ49)
 
 -- Memory map (non-overlapping regions starting at 0x1000)
-private def memFsSt0       : Nat := 0x1000
-private def memFsSt1       : Nat := 0x1020
-private def memFsCtr       : Nat := 0x1040
+def memFsSt0       : Nat := 0x1000
+def memFsSt1       : Nat := 0x1020
+def memFsCtr       : Nat := 0x1040
 private def memFsBuf       : Nat := 0x1060
-private def memFsUsed      : Nat := 0x1080
+def memFsUsed      : Nat := 0x1080
 private def memChalkTmp    : Nat := 0x10a0 -- 64 B
 private def memDotTmp      : Nat := 0x10e0 -- 96 B (i, accLo, accHi)
 private def memMulK8       : Nat := 0x1140 -- 8 scalar + 4 paired + 11 product words
@@ -506,9 +506,9 @@ private def memCrtInvW     : Nat := 0x95c0 -- 32 * 32 = 1024 B
 private def memCrtScale    : Nat := 0x99c0 -- 128 * 32 = 4096 B
 private def memCrtScaleInv : Nat := 0xa9c0 -- 128 * 32 = 4096 B
 private def memChalPerm    : Nat := 0xb9c0 -- 256 B
-private def memChalItems   : Nat := 0xbac0 -- 80 * 32 = 2560 B
+def memChalItems   : Nat := 0xbac0 -- 80 * 32 = 2560 B
 def memCosQuarter  : Nat := 0xc4c0 -- 129 * 32 = 4128 B
-private def memCosSin      : Nat := 0xd500 -- 512 * 32 = 16384 B -> 0x11500
+def memCosSin      : Nat := 0xd500 -- 512 * 32 = 16384 B -> 0x11500
 def memFsScratch   : Nat := 0x11600 -- variable-length FS absorb buffer
 
 -- Subroutine DAG indices (`fns[i]` only calls `j < i`)
@@ -667,9 +667,21 @@ theorem pkf_mul_bounds :
     8 * (pkfQ49-1)^2 * (1 + pkfW32) < 2^151 ∧
     memMulK8 + 23 * 32 ≤ memLamGrp := by decide +kernel
 
+/-- Dual Keccak update from the prepared lane-zero preimage. -/
+def pkfFsCommit : EvmStmt :=
+  seqList [
+    setVar 39 (eKeccakMem (pushNat memFsScratch) (getVar 38)), -- h0
+    mstore8 (pushNat (memFsScratch + 2)) (pushNat 1),           -- lane 1
+    setVar 40 (eKeccakMem (pushNat memFsScratch) (getVar 38)), -- h1
+    mstore (pushNat memFsSt0) (getVar 39),
+    mstore (pushNat memFsSt1) (eShl (eShr (getVar 40) (pushNat 128)) (pushNat 128)),
+    mstore (pushNat memFsCtr) (pushNat 0),
+    mstore (pushNat memFsUsed) (pushNat 32)
+  ]
+
 /-- `fn[6] = _fsAbsorb`: 384-bit dual-Keccak256 `FsTranscript::absorb_tagged(tag=var 32, len=var 33)`
     with payload bytes ALREADY placed at `memFsScratch + 55 .. memFsScratch + 55 + byteLen`. -/
-private def pkfFnFsAbsorb : EvmFn := {
+def pkfFnFsAbsorb : EvmFn := {
   name := "_fsAbsorb"
   body := seqList [
     -- Write header bytes `0..55` strictly before payload at `55` (zero overlap!)
@@ -694,13 +706,7 @@ private def pkfFnFsAbsorb : EvmFn := {
     mstore8 (pushNat (memFsScratch + 53)) (eAnd (eShr (getVar 33) (pushNat 16)) (pushNat 0xff)),
     mstore8 (pushNat (memFsScratch + 54)) (eAnd (eShr (getVar 33) (pushNat 24)) (pushNat 0xff)),
     setVar 38 (eAdd (pushNat 55) (getVar 33)),
-    setVar 39 (eKeccakMem (pushNat memFsScratch) (getVar 38)), -- h0
-    mstore8 (pushNat (memFsScratch + 2)) (pushNat 1),           -- lane 1
-    setVar 40 (eKeccakMem (pushNat memFsScratch) (getVar 38)), -- h1
-    mstore (pushNat memFsSt0) (getVar 39),
-    mstore (pushNat memFsSt1) (eShl (eShr (getVar 40) (pushNat 128)) (pushNat 128)),
-    mstore (pushNat memFsCtr) (pushNat 0),
-    mstore (pushNat memFsUsed) (pushNat 32)
+    pkfFsCommit
   ]
 }
 
@@ -1066,14 +1072,14 @@ private def pkfFnDotK8_32 : EvmFn := {
 
 -- With step already scaled by 32, a single AND reduces mod 512
 -- and gives the table offset. Keep the 16-term accumulator on-stack.
-private def spectralBlock : EvmStmt :=
+def spectralBlock : EvmStmt :=
   let terms := (List.range 16).map fun j =>
     let signedPos := eMload (eAdd (getVar 31) (pushNat (32*j)))
     let off := eAnd (eMul signedPos (getVar 29)) (pushNat (511 * 32))
     eMload (eAdd (pushNat memCosSin) off)
   setVar 30 (terms.foldl eAdd (getVar 30))
 
-private def checkSpectral (j : Nat) : EvmStmt :=
+def checkSpectral (j : Nat) : EvmStmt :=
   let centered (k : Nat) :=
     let v := eAnd (eShr (getVar 30) (pushNat (64*j+32*k))) (pushNat pkfMask32)
     eSub v (pushNat pkfCosBias80)
@@ -1085,10 +1091,29 @@ private def checkSpectral (j : Nat) : EvmStmt :=
     whenDo (eGt (eAdd (eMul (getVar 36) (getVar 36)) (eMul (getVar 37) (getVar 37)))
       (pushNat pkfOp18MaxSq)) (setVar 45 (pushNat 0))]
 
-/-- `fn[17] = _chalOp18`: deterministically sample `C_{80,0}` challenge from `(var 32 = chalSeed,
-    var 33 = rejNonce)` and run the exact float-free Q16 spectral check across all 128 primitive
-    512th roots -> `var 45 = 1` iff `max_{j<128} (re^2 + im^2) <= 1391434927281`. -/
-private def pkfFnChalOp18 : EvmFn :=
+/-- Four Q16 tests share a packed sum and a sticky failure flag. -/
+def pkfCheckQuad : EvmStmt :=
+  seqList [checkSpectral 0, checkSpectral 1, checkSpectral 2, checkSpectral 3]
+
+/-- Scan the 32 quads of four odd-frequency lanes, stopping on the first failure. -/
+def pkfSpectralScan : EvmStmt :=
+  seqList [
+      setVar 45 (pushNat 1),
+      setVar 29 (pushNat 32),
+      whileDo (eAnd (getVar 45) (eLt (getVar 29) (pushNat (128*32)))) (seqList [
+        setVar 30 (pushNat 0),
+        setVar 31 (pushNat memChalItems),
+        whileDo (eLt (getVar 31) (pushNat (memChalItems + 80*32))) (seqList [
+          spectralBlock,
+          setVar 31 (eAdd (getVar 31) (pushNat (16*32)))
+        ]),
+        pkfCheckQuad,
+        setVar 29 (eAdd (getVar 29) (pushNat (4*32)))
+      ])
+  ]
+
+/-- Build the signed permutation sample consumed by the spectral scan. -/
+def pkfChalSample : EvmStmt :=
   let hashC80Block (blkIdx : EvmStmt) : EvmStmt :=
     seqList [
       -- "dsig/c80/v1" (11 B) || chalSeed (32 B) || trial (1 B) || blkIdx_le4 (4 B) = 48 B at 0x0600
@@ -1101,8 +1126,7 @@ private def pkfFnChalOp18 : EvmFn :=
       mstore8 (pushNat 0x062f) (eAnd (eShr blkIdx (pushNat 24)) (pushNat 0xff)),
       setVar 35 (eKeccakMem (pushNat 0x0600) (pushNat 48))
     ]
-  { name := "_chalOp18"
-    body := seqList [
+  seqList [
       -- 1. Init Fisher-Yates `perm[0..255] = 0..255`
       setVar 28 (pushNat 0),
       whileDo (eLt (getVar 28) (pushNat 256)) (seqList [
@@ -1158,20 +1182,14 @@ private def pkfFnChalOp18 : EvmFn :=
         mstore (eAdd (pushNat memChalItems) (eShl (getVar 28) (pushNat 5)))
           (eAdd (getVar 38) (eShl (eIsZero (getVar 37)) (pushNat 8))),
         setVar 28 (eAdd (getVar 28) (pushNat 1))
-      ]),
-      setVar 45 (pushNat 1),
-      setVar 29 (pushNat 32),
-      whileDo (eAnd (getVar 45) (eLt (getVar 29) (pushNat (128*32)))) (seqList [
-        setVar 30 (pushNat 0),
-        setVar 31 (pushNat memChalItems),
-        whileDo (eLt (getVar 31) (pushNat (memChalItems + 80*32))) (seqList [
-          spectralBlock,
-          setVar 31 (eAdd (getVar 31) (pushNat (16*32)))
-        ]),
-        checkSpectral 0, checkSpectral 1, checkSpectral 2, checkSpectral 3,
-        setVar 29 (eAdd (getVar 29) (pushNat (4*32)))
       ])
-    ] }
+  ]
+
+/-- `fn[17] = _chalOp18`: deterministically sample `C_{80,0}` challenge from `(var 32 = chalSeed,
+    var 33 = rejNonce)` and run the exact float-free Q16 spectral check across all 128 primitive
+    512th roots -> `var 45 = 1` iff `max_{j<128} (re^2 + im^2) <= 1391434927281`. -/
+def pkfFnChalOp18 : EvmFn :=
+  { name := "_chalOp18", body := .seq pkfChalSample pkfSpectralScan }
 
 /-! ## 4. Main `verifyReceipt(bytes32,bytes32,bytes)` Entrypoint -/
 
@@ -1430,7 +1448,7 @@ def pkfRangeChecks : EvmStmt :=
     whenDo (eGt (getVar 22) (eMul (pushNat 544) (eMul (getVar 8) (getVar 8)))) pkfReturnFalse
   ]
 
-def pkfTranscriptAndFinal : EvmStmt :=
+def pkfChallengeAndRounds : EvmStmt :=
   seqList [
     -- Initialize 384-bit dual-Keccak256 `FsTranscript`
     mstore (pushNat memFsSt0) (pushWord pkfFsInitH0Word),
@@ -1753,17 +1771,24 @@ def pkfTranscriptAndFinal : EvmStmt :=
       callAdd4 (getVar 19) (getVar 46), setVar 19 (getVar 43),
       callAdd4 (getVar 20) (getVar 47), setVar 20 (getVar 43),
       setVar 22 (eAdd (getVar 22) (pushNat 1))
-    ]),
+    ])
+  ]
 
-    -- Terminal sumcheck boundary: `claim == expected`!
-    whenDo (eOr (eNe (getVar 17) (getVar 19)) (eNe (getVar 18) (getVar 20))) pkfReturnFalse,
+/-- The comparison of the packed terminal claim with the computed value. -/
+def pkfTerminalGuard : EvmStmt :=
+  whenDo (eOr (eNe (getVar 17) (getVar 19)) (eNe (getVar 18) (getVar 20))) pkfReturnFalse
 
+def pkfSpectralReturn : EvmStmt :=
+  seqList [
     -- Exact float-free Q16 `C_{80,0}` spectral-norm check (`||c||_op <= 18.0`)!
     setVar 32 (getVar 21),
     setVar 33 (getVar 9),
     .callFn fnIdxChalOp18,
     returnWords [getVar 45]
   ]
+
+def pkfTranscriptAndFinal : EvmStmt :=
+  .seq pkfChallengeAndRounds (.seq pkfTerminalGuard pkfSpectralReturn)
 
 /-- The rest of `verifyReceipt`: limb canonicality, the JL norm, the transcript, the sumcheck and
     the spectral check. -/
