@@ -117,6 +117,20 @@ standalone_manifests() { # workspaces of their own that commit a Cargo.lock
   done
 }
 
+# Standalone workspaces that read a checkout this repository does not hold, as "<manifest> <path it
+# reads>": where that path is absent the step is reported as skipped, with the path.
+EXTERNAL_CHECKOUTS=(
+  "consensus/research/cost/Cargo.toml ../breadstuffs/eth-lightclient"
+  "dreggference/research/faest/Cargo.toml dreggference/research/faest/adaptor-faest/faest-rs"
+)
+absent_checkout() { # the path manifest $1 reads outside the repository, if it is not here
+  local e m path
+  for e in "${EXTERNAL_CHECKOUTS[@]}"; do
+    read -r m path <<<"$e"
+    if [ "$m" = "$1" ] && [ ! -e "$path" ]; then echo "$path"; fi
+  done
+}
+
 # Crates the web app builds for the browser (dreggference/web/scripts/build-*.sh), as
 # "<target> <manifest> [cargo args]".
 WASM_STEPS=(
@@ -203,10 +217,16 @@ on_hbox() {
           run_step "$x" "$LEAN_MEM" "$budget cd $p && lake build && lake build $t && [ \${emitted:-0} = 0 ]"
         fi ;;
       emit) run_step emit 48G "bash scripts/emit-all -j 6" ;;
-      cargo:workspace) run_step "$x" 32G "cargo check --locked --workspace --all-targets" ;;
+      cargo:workspace) run_step "$x" 32G "cargo check --locked --workspace --all-targets --keep-going" ;;
       cargo:standalone)
         for m in $(standalone_manifests); do
-          run_step "cargo:$m" 24G "cargo check --locked --all-targets --manifest-path $m"
+          away=$(absent_checkout "$m")
+          if [ -n "$away" ]; then
+            printf '%s\t%s\t0\t0\t%s\n' "cargo:$m" "skipped" "reads $away, which is not on hbox" \
+              | tee -a "$LOGDIR/verdict.tsv"
+          else
+            run_step "cargo:$m" 24G "cargo check --locked --all-targets --manifest-path $m"
+          fi
         done ;;
       cargo:wasm)
         for t in "${WASM_STEPS[@]}"; do
