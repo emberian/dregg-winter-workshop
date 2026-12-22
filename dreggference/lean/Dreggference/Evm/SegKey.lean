@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dreggference.Evm.PathKey
 import Dreggference.Evm.SegSound
+import Dreggference.Evm.NodeMemo
 
 /-!
 # A segment template's circuit as a function of the code
@@ -631,107 +632,108 @@ def shapeWords (feats : List Feature) (code : ByteArray) (start : Nat) : List Ex
 `Expr.eval` reads an expression as a tree, and a memory byte through every write over it: a write
 base that is itself a word of the memory beneath (`mload(0x40)` after symbolic writes) is evaluated
 again for every byte read through its write, so the cost of a word is exponential in how deep its
-bases nest. `evals` is the list of values; its compiled form (`evalsImpl`) keeps the value of each
-expression node and the bytes of each byte string by address, for the one call. -/
+bases nest. `evals` is the list of values; what runs (`evalsC`) keeps the value of each expression
+node, the bytes of each byte string and its size, for the one call (`Dreggference.Evm.NodeMemo`). -/
 
-/-- The tables of one `evalsImpl` call, by node address: expression values, byte strings, their
-sizes. -/
-structure EvalMemo where
-  e : Std.HashMap USize U256 := {}
-  d : Std.HashMap USize (Array UInt8) := {}
-  n : Std.HashMap USize Nat := {}
+/-- The tables of one `evalsC` call: expression values, byte strings, their sizes. -/
+structure EvalMemo (env : Env) where
+  e : AddrTable (Expr.eval env) := {}
+  d : AddrTable (fun d => (Data.bytes env d).toArray) := {}
+  n : AddrTable Data.size := {}
 
-/-- `Data.size`, kept by address. -/
-unsafe def sizeU (d : Data) : StateM EvalMemo Nat := do
-  let k := ptrAddrUnsafe d
-  if let some v := (← get).n[k]? then return v
-  let v := d.size
-  modify fun s => { s with n := s.n.insert k v }
-  return v
+/-- `Data.size`, each byte string once. -/
+def sizeM (env : Env) (d : Data) : Calc (EvalMemo env) d.size :=
+  memo Data.size (·.n) (fun t f => { t with n := f t.n }) d (.pure d.size)
+
+private theorem append_pieces (acc : Array UInt8) (l m : List UInt8) :
+    acc ++ l ++ m.toArray = acc ++ (l ++ m).toArray := by
+  apply Array.toList_inj.mp; simp
 
 mutual
 /-- `Expr.eval`, each node once. -/
-unsafe def evalU (env : Env) (e : Expr) : StateM EvalMemo U256 := do
-  let k := ptrAddrUnsafe e
-  if let some v := (← get).e[k]? then return v
-  let v ← match e with
-    | .lit n => pure n.toU256
-    | .arg b off => do
-      let b ← evalU env b
-      pure (Bytes.toU256 (env.ctx.calldata.sliceD (b.toNat + off) 32 0))
-    | .env x => pure (x.read env.ctx)
-    | .obs i => pure (env.obs i)
-    | .op1 o a => do pure (o.fn env.ctx (← evalU env a))
-    | .op2 o a b => do
-      let a ← evalU env a
-      let b ← evalU env b
-      pure (o.fn a b)
-    | .op3 o a b c => do
-      let a ← evalU env a
-      let b ← evalU env b
-      let c ← evalU env c
-      pure (o.fn a b c)
-    | .keccak ws => do pure (Bytes.keccak (← bytesU env ws).toList)
-    | .load h x => do loadU env h (← evalU env x)
-    | .word d => do pure (Bytes.toU256 (← bytesU env d).toList)
-    | .rdsize j => pure (env.rd j).length.toU256
-    | .keccakR h x l => do
-      let base := (← evalU env x).toNat
-      let len := (← evalU env l).toNat
-      let mut bs : Array UInt8 := Array.mkEmpty len
-      for j in [0:len] do bs := bs.push (← byteU env h (base + j))
-      pure (Bytes.keccak bs.toList)
-  modify fun s => { s with e := s.e.insert k v }
-  return v
+def evalM (env : Env) (e : Expr) : Calc (EvalMemo env) (e.eval env) :=
+  memo (Expr.eval env) (·.e) (fun t f => { t with e := f t.e }) e <|
+    match e with
+    | .lit n => .pure n.toU256 (by rw [Expr.eval])
+    | .arg b off => (evalM env b).map (fun x => Bytes.toU256 (env.ctx.calldata.sliceD (x.toNat + off) 32 0))
+        (by rw [Expr.eval])
+    | .env x => .pure (x.read env.ctx) (by rw [Expr.eval])
+    | .obs i => .pure (env.obs i) (by rw [Expr.eval])
+    | .op1 o a => (evalM env a).map (o.fn env.ctx) (by rw [Expr.eval])
+    | .op2 o a b => (evalM env a).map2 o.fn (evalM env b) (by rw [Expr.eval])
+    | .op3 o a b c => (evalM env a).map3 o.fn (evalM env b) (evalM env c) (by rw [Expr.eval])
+    | .keccak ws => (bytesM env ws).map (fun x => Bytes.keccak x.toList) (by rw [Expr.eval])
+    | .load h x => (evalM env x).bind fun x hx => (loadM env h x).map id (by rw [Expr.eval, hx]; rfl)
+    | .word d => (bytesM env d).map (fun x => Bytes.toU256 x.toList) (by rw [Expr.eval])
+    | .rdsize j => .pure (env.rd j).length.toU256 (by rw [Expr.eval])
+    | .keccakR h x l => (evalM env x).bind fun x hx => (evalM env l).bind fun l hl =>
+        (Calc.pushFrom _ (fun j => byteM env h j) l.toNat x.toNat (Array.mkEmpty l.toNat)).map
+          (fun x => Bytes.keccak x.toList) (by rw [Expr.eval, hx, hl]; simp [List.range'_eq_map_range, Function.comp_def])
 /-- `Data.bytes` of a byte string, once per string. -/
-unsafe def bytesU (env : Env) (d : Data) : StateM EvalMemo (Array UInt8) := do
-  let k := ptrAddrUnsafe d
-  if let some v := (← get).d[k]? then return v
-  let v ← bytesGo env d #[]
-  modify fun s => { s with d := s.d.insert k v }
-  return v
+def bytesM (env : Env) (d : Data) : Calc (EvalMemo env) (d.bytes env).toArray :=
+  memo (fun d => (Data.bytes env d).toArray) (·.d) (fun t f => { t with d := f t.d }) d <|
+    (bytesGo env d #[]).map id (by simp)
 /-- The bytes of the pieces of `d` after `acc`. -/
-unsafe def bytesGo (env : Env) : Data → Array UInt8 → StateM EvalMemo (Array UInt8)
-  | .nil, acc => pure acc
-  | .cons w ws, acc => do bytesGo env ws (acc ++ (← evalU env w).toBytes)
-  | .part x s l ws, acc => do bytesGo env ws (acc ++ (← evalU env x).toBytes.sliceD s l 0)
-  | .cd b o l ws, acc => do
-    bytesGo env ws (acc ++ env.ctx.calldata.sliceD ((← evalU env b).toNat + o) l 0)
-  | .lit bs ws, acc => bytesGo env ws (acc ++ bs)
-  | .rd j o l ws, acc => bytesGo env ws (acc ++ (env.rd j).sliceD o l 0)
-  | .zeros l ws, acc => bytesGo env ws (acc ++ List.replicate l (0 : UInt8))
-  | .mem h c o l ws, acc => do
-    let base := (← evalU env c).toNat + o
-    let mut acc := acc
-    for j in [0:l] do acc := acc.push (← byteU env h (base + j))
-    bytesGo env ws acc
+def bytesGo (env : Env) : (d : Data) → (acc : Array UInt8) → Calc (EvalMemo env) (acc ++ (d.bytes env).toArray)
+  | .nil, acc => .pure acc (by simp [Data.bytes])
+  | .cons w ws, acc => (evalM env w).bind fun x hx =>
+      (bytesGo env ws (acc ++ x.toBytes)).map id (by rw [Data.bytes, ← append_pieces, ← hx]; rfl)
+  | .part x s l ws, acc => (evalM env x).bind fun x hx =>
+      (bytesGo env ws (acc ++ x.toBytes.sliceD s l 0)).map id (by rw [Data.bytes, ← append_pieces, ← hx]; rfl)
+  | .cd b o l ws, acc => (evalM env b).bind fun x hx =>
+      (bytesGo env ws (acc ++ env.ctx.calldata.sliceD (x.toNat + o) l 0)).map id (by rw [Data.bytes, ← append_pieces, ← hx]; rfl)
+  | .lit bs ws, acc => (bytesGo env ws (acc ++ bs)).map id (by rw [Data.bytes, ← append_pieces]; rfl)
+  | .rd j o l ws, acc => (bytesGo env ws (acc ++ (env.rd j).sliceD o l 0)).map id (by rw [Data.bytes, ← append_pieces]; rfl)
+  | .zeros l ws, acc => (bytesGo env ws (acc ++ List.replicate l (0 : UInt8))).map id (by rw [Data.bytes, ← append_pieces]; rfl)
+  | .mem h c o l ws, acc => (evalM env c).bind fun x hx =>
+      (Calc.pushFrom _ (fun j => byteM env h j) l (x.toNat + o) acc).bind fun acc' ha =>
+      (bytesGo env ws acc').map id
+        (by simp [Data.bytes, ha, hx, List.range'_eq_map_range, Function.comp_def])
 /-- `Store.eval` at the key `x`. -/
-unsafe def loadU (env : Env) : Store → U256 → StateM EvalMemo U256
-  | .init, x => pure (env.store x)
-  | .write h k v, x => do if x = (← evalU env k) then evalU env v else loadU env h x
+def loadM (env : Env) : (h : Store) → (x : U256) → Calc (EvalMemo env) (h.eval env x)
+  | .init, x => .pure (env.store x) (by rw [Store.eval])
+  | .write h k v, x => (evalM env k).bind fun y hy =>
+      if hx : x = y then (evalM env v).map id (by simp [Store.eval, hx, hy])
+      else (loadM env h x).map id (by simp [Store.eval, ← hy, hx])
 /-- `Mem.byte`. -/
-unsafe def byteU (env : Env) : Mem → Nat → StateM EvalMemo UInt8
-  | .zero, _ => pure 0
-  | .entry b, j => pure (env.mem b j)
-  | .write h c o d, j => do
-    let base := (← evalU env c).toNat + o
-    if base ≤ j ∧ j < base + (← sizeU d) then pure ((← bytesU env d).getD (j - base) 0)
-    else byteU env h j
-  | .copy h c s o l, j => do
-    let dst := (← evalU env c).toNat
-    if dst ≤ j ∧ j < dst + s.count env (← evalU env l).toNat then
-      let i := (← evalU env o).toNat + (j - dst)
-      match s with
-      | .mem => byteU env h i
-      | s => pure (s.byte env (fun _ => 0) i)
-    else byteU env h j
+def byteM (env : Env) : (h : Mem) → (j : Nat) → Calc (EvalMemo env) (h.byte env j)
+  | .zero, _ => .pure 0 (by rw [Mem.byte])
+  | .entry b, j => .pure (env.mem b j) (by rw [Mem.byte])
+  | .write h c o d, j => (evalM env c).bind fun x hx => (sizeM env d).bind fun n hn =>
+      if hj : x.toNat + o ≤ j ∧ j < x.toNat + o + n then
+        (bytesM env d).map (fun bs => bs.getD (j - (x.toNat + o)) 0)
+          (by rw [Mem.byte, Data.length_bytes, ← hx, ← hn, ite_eq_left hj]; simp [Array.getD_eq_getD_getElem?])
+      else (byteM env h j).map id (by rw [Mem.byte, Data.length_bytes, ← hx, ← hn, ite_eq_right hj]; rfl)
+  | .copy h c s o l, j => (evalM env c).bind fun x hx => (evalM env l).bind fun n hn =>
+      if hj : x.toNat ≤ j ∧ j < x.toNat + s.count env n.toNat then
+        (evalM env o).bind fun y hy =>
+          match s with
+          | .mem => (byteM env h (y.toNat + (j - x.toNat))).map id
+              (by rw [Mem.byte, ← hx, ← hn, ← hy, ite_eq_left hj]; rfl)
+          | .cd => .pure (env.ctx.calldata.getD (y.toNat + (j - x.toNat)) 0)
+              (by rw [Mem.byte, ← hx, ← hn, ← hy, ite_eq_left hj]; rfl)
+          | .code => .pure (env.ctx.code.byteD (y.toNat + (j - x.toNat)))
+              (by rw [Mem.byte, ← hx, ← hn, ← hy, ite_eq_left hj]; rfl)
+          | .rd i => .pure ((env.rd i).getD (y.toNat + (j - x.toNat)) 0)
+              (by rw [Mem.byte, ← hx, ← hn, ← hy, ite_eq_left hj]; rfl)
+          | .out i => .pure ((env.rd i).getD (y.toNat + (j - x.toNat)) 0)
+              (by rw [Mem.byte, ← hx, ← hn, ← hy, ite_eq_left hj]; rfl)
+      else (byteM env h j).map id (by rw [Mem.byte, ← hx, ← hn, ite_eq_right hj]; rfl)
 end
 
-unsafe def evalsImpl (env : Env) (es : List Expr) : List U256 := ((es.mapM (evalU env)).run {}).1
+/-- The values of `es`, over one memo. -/
+def evalsM (env : Env) : (es : List Expr) → Calc (EvalMemo env) (es.map (·.eval env))
+  | [] => .pure []
+  | e :: es => (evalM env e).map2 List.cons (evalsM env es)
 
 /-- **The values of the words `es`** in `env`. -/
-@[implemented_by evalsImpl]
 def evals (env : Env) (es : List Expr) : List U256 := es.map (·.eval env)
+
+/-- `evals`, as it is compiled. -/
+def evalsC (env : Env) (es : List Expr) : List U256 := (evalsM env es).run {}
+
+@[csimp] theorem evals_eq_evalsC : @evals = @evalsC := by
+  funext env es; exact (Calc.run_eq _ _).symm
 
 /- Words read through three writes whose bases are words of the memory beneath (the first write is
 at byte 0x40, so the later bases read it), a Keccak-256 of a range across them, a storage word

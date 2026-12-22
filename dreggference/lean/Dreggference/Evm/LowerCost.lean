@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dreggference.Evm.LowerStatement
+import Dreggference.Evm.NodeMemo
 
 /-!
 # What a lowered path costs
@@ -87,22 +88,8 @@ the rows a lowering of the tree emits (each operation node times its number of o
 the tree) and the rows with each distinct node computed once, which is what `compileE` emits: its
 memo finds a node it has lowered (`toyShared` below checks the two agree). Each node's own cost is
 `compileE` run on that node with its operands replaced by fresh atom limbs (literal operands
-kept, so a literal factor's zero limbs cost nothing). It is a measurement, computed through
-pointer identity (`@[implemented_by]` an `unsafe` traversal) and has no reference definition. -/
-
-/-- The expressions a byte string reads. -/
-def Data.exprs : Data → List Expr
-  | .nil => []
-  | .cons w ws => w :: ws.exprs
-  | .part e _ _ ws => e :: ws.exprs
-  | .cd b _ _ ws => b :: ws.exprs
-  | .mem _ c _ _ ws => c :: ws.exprs
-  | .lit _ ws | .rd _ _ _ ws | .zeros _ ws => ws.exprs
-
-/-- The keys and values written in a store, newest first. -/
-def Store.kvs : Store → List Expr
-  | .init => []
-  | .write h k v => k :: v :: h.kvs
+kept, so a literal factor's zero limbs cost nothing). Nodes are told apart by their 64-bit hash
+(`postOrderK`), so equal nodes built apart count once, as in `compileE`'s memo. -/
 
 /-- A placeholder atom for an operand. -/
 def holeExpr (i : Nat) : Expr := .obs (2 ^ 40 + i)
@@ -178,37 +165,16 @@ def bump (xs : List (String × Nat)) (k : String) : List (String × Nat) :=
   if xs.any (·.1 == k) then xs.map fun (a, n) => if a == k then (a, n + 1) else (a, n)
   else xs ++ [(k, 1)]
 
-unsafe def sharedCostImpl (roots : List Expr) : SharedCost := Id.run do
-  let mut idx : Std.HashMap USize Nat := {}
-  let mut nodes : Array (Expr × List Nat) := #[]
-  -- iterative post-order: each pointer gets an index once.
-  for r in roots do
-    let mut stack : List (Expr × Bool) := [(r, false)]
-    for _ in [0:100000000] do
-      match stack with
-      | [] => break
-      | (e, done) :: rest =>
-        stack := rest
-        let k := ptrAddrUnsafe e
-        if idx.contains k then continue
-        let kids : List Expr := match e with
-          | .op1 _ a => [a]
-          | .op2 _ a b => [a, b]
-          | .op3 _ a b c => [a, b, c]
-          | .load h x => h.kvs ++ [x]
-          | .keccak d => d.exprs
-          | .word d => d.exprs
-          | _ => []
-        if done then
-          let ks := kids.map fun c => idx.getD (ptrAddrUnsafe c) 0
-          idx := idx.insert k nodes.size
-          nodes := nodes.push (e, ks)
-        else
-          stack := (kids.map fun c => (c, false)) ++ (e, true) :: stack
+/-- **Shared-subterm measurement** of a list of expressions (a path's conditions and outputs). -/
+def sharedCost (roots : List Expr) : SharedCost := Id.run do
+  let (order, keys) := postOrderK .empty roots
+  let idx : Std.HashMap UInt64 Nat := order.foldl (fun m (_, k) => m.insert k m.size) {}
+  let at_ (e : Expr) : Nat := idx.getD (keys.of e) 0
+  let nodes : Array (Expr × List Nat) := order.map fun (e, _) => (e, e.kids.map at_)
   -- occurrences: roots once each, then parents to children in reverse post-order
   let mut occ : Array Nat := Array.replicate nodes.size 0
   for r in roots do
-    let i := idx.getD (ptrAddrUnsafe r) 0
+    let i := at_ r
     occ := occ.set! i (occ[i]! + 1)
   for j in [0:nodes.size] do
     let i := nodes.size - 1 - j
@@ -248,10 +214,6 @@ unsafe def sharedCostImpl (roots : List Expr) : SharedCost := Id.run do
       if d.size > 32 then out := { out with missing := bump out.missing "word of more than 32 bytes" }
     | _ => pure ()
   return out
-
-/-- **Shared-subterm measurement** of a list of expressions (a path's conditions and outputs). -/
-@[implemented_by sharedCostImpl]
-opaque sharedCost (roots : List Expr) : SharedCost
 
 /-- The expressions of a path: its conditions, its storage keys read, its outputs. -/
 def pathRoots (cs : List (Expr × Bool)) (t : Tree) : List Expr :=

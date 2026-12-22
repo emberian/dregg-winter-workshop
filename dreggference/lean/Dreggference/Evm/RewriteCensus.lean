@@ -469,8 +469,11 @@ deriving Inhabited
 structure St where
   memo : Sym.Memo
   s : SlabSt
-  info : Std.HashMap USize Info := {}
-  cost : Std.HashMap USize C := {}
+  /-- What is known of each node visited, and its cost, by its key (`Sym.exprKey false`). -/
+  info : Std.HashMap UInt64 Info := {}
+  cost : Std.HashMap UInt64 C := {}
+  /-- The keys of the nodes met. -/
+  keys : Sym.Keys := .empty
   defI : Std.HashMap Nat Info := {}
   pairs : Array (Nat × Sym.Expr × Sym.Expr) := #[]
   bases : Array Sym.Expr := #[]
@@ -524,17 +527,18 @@ partial def gasWalk : Sym.Tree → Nat × Nat × Nat × Nat → Nat × Nat × Na
   | .log _ _ k, x | .guard _ _ k, x => gasWalk k x
   | _, x => x
 
-unsafe def lookImpl (st : St) (e : Sym.Expr) : Info :=
-  match st.info.get? (ptrAddrUnsafe e) with
+/-- What is known of a node: of one not visited, its literal value or its key alone. -/
+def St.look (st : St) (e : Sym.Expr) : Info :=
+  match st.info.get? (st.keys.of e) with
   | some i => i
   | none => match e with
     | .lit n => ⟨bitlen (n % W), true, mixHash 1 (hash (n % W))⟩
-    | _ => { h := (ptrAddrUnsafe e).toUInt64 }
+    | _ => { h := st.keys.of e }
 
 /-- Census one node `e` that the memo does not hold: lower it, then price the rewritings that
-apply to it from the state before it. -/
-unsafe def visitNode (L : Sym.Loads) (st : St) (e : Sym.Expr) (inf : Info) : St := Id.run do
-  let look := lookImpl st
+apply to it from the state before it. `k` is its key. -/
+def visitNode (L : Sym.Loads) (st : St) (e : Sym.Expr) (k : UInt64) (inf : Info) : St := Id.run do
+  let look := st.look
   let s0 := st.s
   let ((_, memo'), s1) := (Sym.compileE L st.memo e).run s0
   let c0 := effDelta s0 s1
@@ -546,7 +550,7 @@ unsafe def visitNode (L : Sym.Loads) (st : St) (e : Sym.Expr) (inf : Info) : St 
   let price (e' : Sym.Expr) : C := effDelta s0 ((Sym.compileE L st.memo e').run s0).2
   let limbs (a : Sym.Expr) : List SlabLin := ((Sym.compileE L st.memo a).run s0).1.1
   let gad (m : SlabM Unit) : C := effDelta s0 (m.run s0).2
-  let costAt (a : Sym.Expr) : C := (st.cost.get? (ptrAddrUnsafe a)).getD {}
+  let costAt (a : Sym.Expr) : C := (st.cost.get? (st.keys.of a)).getD {}
   let mut tc := st.tc
   let one (now after : C) : Tally := ⟨1, now, after, 0, 0⟩
   tc := { tc with nodes := tc.nodes + c, ops := tc.ops.insert (SegCost.nodeClass e) ((tc.ops.getD (SegCost.nodeClass e) {}) + c) }
@@ -712,26 +716,28 @@ unsafe def visitNode (L : Sym.Loads) (st : St) (e : Sym.Expr) (inf : Info) : St 
   if let .keccak _ := e then
     tc := { tc with tallies := tc.tallies.note "8 Keccak-256 in a template (duplicates inside it are already shared)" ⟨1, c, c, 0, 0⟩ }
   return { st with memo := memo', s := s1, tc, pairs,
-                   cost := st.cost.insert (ptrAddrUnsafe e) c }
+                   cost := st.cost.insert k c }
 
-unsafe def visitAll (L : Sym.Loads) (st : St) (roots : List Sym.Expr) : St :=
-  (SegCost.postOrder roots).foldl (fun st e =>
-    let k := ptrAddrUnsafe e
+/-- Census the nodes of `roots` not visited before, each after its operands. -/
+def visitAll (L : Sym.Loads) (st : St) (roots : List Sym.Expr) : St :=
+  let (order, keys) := Sym.postOrderK st.keys roots
+  order.foldl (fun st (e, k) =>
     if st.info.contains k then st else
-      let inf := infoOf (lookImpl st) (fun i => st.defI.get? i) e
+      let inf := infoOf st.look (fun i => st.defI.get? i) e
       let st := { st with info := st.info.insert k inf }
       if isAtom e then st
       else match st.memo.ins.find e with
         | some _ => st
-        | none => visitNode L st e inf) st
+        | none => visitNode L st e k inf) { st with keys }
 
 /-- The memory bases a template computes (the base fact's rows: one 128-bit comparison each). -/
-unsafe def noteBase (st : St) (b : Sym.Expr) : St :=
+def noteBase (st : St) (b : Sym.Expr) : St :=
   match b with
   | .lit _ => st
   | _ => if st.bases.any (·.beqP b) then st else { st with bases := st.bases.push b }
 
-unsafe def censusTmplImpl (t : Sym.Tree) (cut : Option (Sym.Stuck × Nat)) : TC :=
+/-- **The census of a template**: its tree walked to its end, or to its cut. -/
+def censusTmpl (t : Sym.Tree) (cut : Option (Sym.Stuck × Nat)) : TC :=
   match t.walk [] with
   | none => {}
   | some (cs, t') => Id.run do
@@ -744,7 +750,7 @@ unsafe def censusTmplImpl (t : Sym.Tree) (cut : Option (Sym.Stuck × Nat)) : TC 
     for (i, e) in P.defs do
       st := visitAll L st [e]
       let ((ls, m), s') := (Sym.compileE L st.memo e).run st.s
-      st := { st with memo := m.add (.obs i) ls [], s := s', defI := st.defI.insert i (lookImpl st e) }
+      st := { st with memo := m.add (.obs i) ls [], s := s', defI := st.defI.insert i (st.look e) }
     for (c, _) in P.conds do
       st := visitAll L st [c]
       let ((_, m), s') := (Sym.compileE L st.memo c).run st.s
@@ -761,9 +767,6 @@ unsafe def censusTmplImpl (t : Sym.Tree) (cut : Option (Sym.Stuck × Nat)) : TC 
       { tc with tallies := tc.tallies.note "7 the base fact's rows (a 128-bit comparison per computed base)" ⟨1, {}, ⟨2 * nb, 0, 2 * nb⟩, 0, 0⟩ }
       else tc
     return tc
-
-@[implemented_by censusTmplImpl]
-opaque censusTmpl (t : Sym.Tree) (cut : Option (Sym.Stuck × Nat)) : TC
 
 /-! ## The walk -/
 

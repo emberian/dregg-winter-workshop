@@ -951,45 +951,11 @@ condition's check and each published word's equality rows, the latter by what th
 the ending's data). The parts sum to the circuit `lowerPath P` builds (`TStat` counts it
 separately; the run reports any difference). -/
 
-/-- The operands of a node: its arguments, a storage read's keys and values written before it,
-a byte string's words. -/
-def exprKids : Sym.Expr → List Sym.Expr
-  | .op1 _ a => [a]
-  | .op2 _ a b => [a, b]
-  | .op3 _ a b c => [a, b, c]
-  | .load h x => h.kvs ++ [x]
-  | .keccak d => d.exprs
-  | .word d => d.exprs
-  | _ => []
-
-unsafe def postOrderImpl (roots : List Sym.Expr) : Array Sym.Expr := Id.run do
-  let mut seen : Std.HashSet USize := {}
-  let mut out : Array Sym.Expr := #[]
-  for r in roots do
-    let mut stack : List (Sym.Expr × Bool) := [(r, false)]
-    for _ in [0:100000000] do
-      match stack with
-      | [] => break
-      | (e, done) :: rest =>
-        stack := rest
-        let k := ptrAddrUnsafe e
-        if seen.contains k then continue
-        if done then
-          seen := seen.insert k
-          out := out.push e
-        else
-          stack := (exprKids e).map (·, false) ++ (e, true) :: stack
-  return out
-
-/-- The distinct nodes (by pointer) of `roots`, each after its operands. -/
-@[implemented_by postOrderImpl]
-opaque postOrder (roots : List Sym.Expr) : Array Sym.Expr
-
 /-- Lower the nodes of `roots` one at a time, counting each node's own rows by its kind (a Keccak
 term's permutation rows apart). -/
 def lowerNodes (L : Sym.Loads) (roots : List Sym.Expr) (memo : Sym.Memo) (s : SlabSt) (b : Brk) :
     Sym.Memo × SlabSt × Brk :=
-  (postOrder roots).foldl (fun (memo, s, b) e =>
+  (Sym.postOrder roots).foldl (fun (memo, s, b) e =>
     -- atoms are left to the node that reads them (a byte string's call data base is not one of
     -- the operands `compileData` lowers)
     let isAtom : Bool := match e with
@@ -1603,7 +1569,7 @@ def libTime (feats : List Sym.Feature) (name : String) (code : ByteArray) : IO U
     let ph := #[t1 - t0, t2 - t1, t3 - t2, t4 - t3, t5 - t4]
     sums := sums.zipWith (· + ·) ph
     if t5 - t0 > 20000000 then
-      let nodes := (postOrder (P.defs.map (·.2) ++ P.conds.map (·.1) ++ P.outs)).size
+      let nodes := (Sym.postOrder (P.defs.map (·.2) ++ P.conds.map (·.1) ++ P.outs)).size
       IO.println s!"{name} block {start}: lift {(t1 - t0) / 1000000} ms, treeKey {(t2 - t1) / 1000000} ms, walk+specOf {(t3 - t2) / 1000000} ms, lowerPath {(t4 - t3) / 1000000} ms, terms {(t5 - t4) / 1000000} ms; {nodes} distinct nodes, {cc.andRows.length} AND rows"
   IO.println s!"{name} all blocks: lift {sums[0]! / 1000000} ms, treeKey {sums[1]! / 1000000} ms, walk+specOf {sums[2]! / 1000000} ms, lowerPath {sums[3]! / 1000000} ms, terms {sums[4]! / 1000000} ms"
 
