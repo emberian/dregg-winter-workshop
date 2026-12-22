@@ -635,6 +635,11 @@ def check_constructions(state: dict) -> list[str]:
 
 # ---------------------------------------------------------------- axioms & artifact gate (built trees)
 
+# Every Lean process this script starts gets this memory cap (megabytes): past it Lean exits with
+# an error instead of growing. The gates import built modules and inspect them; importing panzk's
+# modules maps about 1.4 GB of .olean files.
+LEAN_MEM_CAP = ["-M", "4096"]
+
 
 def run_axioms(state: dict, only: list[str]) -> list[str]:
     lake_bin = find_lake() or "lake"
@@ -646,7 +651,7 @@ def run_axioms(state: dict, only: list[str]) -> list[str]:
             return [f"axioms: no axiom_roots entry matches {only}"]
     for r in roots:
         pkg = REPO / r["package"]
-        cmd = [lake_bin, "env", "lean", "--run", str(AXIOM_GATE), r["module"], *r.get("prefixes", [])]
+        cmd = [lake_bin, "env", "lean", *LEAN_MEM_CAP, "--run", str(AXIOM_GATE), r["module"], *r.get("prefixes", [])]
         proc = subprocess.run(cmd, cwd=pkg, capture_output=True, text=True)
         out = (proc.stdout + proc.stderr).strip()
         print(out)
@@ -678,7 +683,7 @@ def run_artifact_self_test() -> list[str]:
         return ["artifact-gate: `lake` binary not found on PATH or ~/.elan/bin/lake"]
     cwd = REPO / "panzk" / "lean" if (REPO / "panzk" / "lean").is_dir() else REPO
     proc = subprocess.run(
-        [lake_bin, "env", "lean", "--run", str(ARTIFACT_GATE), "--self-test"],
+        [lake_bin, "env", "lean", *LEAN_MEM_CAP, "--run", str(ARTIFACT_GATE), "--self-test"],
         cwd=cwd,
         capture_output=True,
         text=True,
@@ -768,7 +773,7 @@ def check_artifact_theorems(
             continue
         mods = list(dict.fromkeys(e["module"] for e in built_entries))
         triples = [f"{e['theorem']}:{e['artifact_const']}:{e['target_const']}" for e in built_entries]
-        cmd = [lake_bin, "env", "lean", "--run", str(ARTIFACT_GATE), ",".join(mods), *triples]
+        cmd = [lake_bin, "env", "lean", *LEAN_MEM_CAP, "--run", str(ARTIFACT_GATE), ",".join(mods), *triples]
         proc = subprocess.run(cmd, cwd=pkg_dir, capture_output=True, text=True)
         out = (proc.stdout + proc.stderr).strip()
         if out:

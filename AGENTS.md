@@ -100,8 +100,9 @@ broken file, and you need not commit to be tested (commit and push each checked 
   <path>...` lays exactly those files of yours over HEAD, or over the working tree with the last
   batch's substitutions for crates that did not compile (so another lane's broken file does not stop you).
 * Your quick check is that `check` request; `cargo check --locked -j4 -p <crate> --lib` on the
-  Mac works when the tree happens to compile. Lean: a single-file `lake env lean -M 8000`. Nothing
-  more runs on the Mac.
+  Mac works when the tree happens to compile. Lean: a single-file `lake env lean -M 4096`, one at a
+  time (a module that needs more goes to hbox or persvati under `swarm-build`). Nothing more runs on
+  the Mac.
 * Register your narrow tests in `scripts/integrator-gates.tsv`, one line each, under
   `xbus lock <you> file:scripts/integrator-gates.tsv`.
 * The verdict, `~/.dww-xbus/integrator/verdict.txt`: the substitutions, the working tree's compile

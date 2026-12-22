@@ -1,4 +1,5 @@
 import PanZk.Zkvm.SemVmLinks
+import PanZk.Zkvm.SemVmRefineCanaries
 import PanZk.Zkvm.PortChecks
 
 /-! # `PanZk.Zkvm.SemVmLinkChecks` — a `sem_vm` trace is in the book's semantics, or a link check passes on few coins
