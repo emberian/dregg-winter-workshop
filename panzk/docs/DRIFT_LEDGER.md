@@ -30,7 +30,7 @@ behaviour restored and failed.
 | C-1 | CommonsMind `temperature = 0` | (a) | fixed, `8a0515f4` |
 | B-2 | peer exit: Lean owner-only, Rust admits the owner's delegates | (a) | fixed |
 | V1-11, S-9 | stale crate name / snapshot magic in docs | doc | fixed |
-| V1-10 | `ProgramBundle` doc cites a tooth that does not exist | open | obligation below |
+| V1-10 | `ProgramBundle` doc cites a tooth that does not exist | tooth written | fixed |
 | V2-8 | `sem_vm` arena not write-once, not bound to `pre_root` | design | decision write-up below; not implemented |
 | V2-6 | `hUniqueId` not discharged | superseded | by the exec pointer link, `dsig-v2/notes/pointer-link.md` section 5 |
 
@@ -284,12 +284,18 @@ file is `tests/slab.rs`. `layerless_spine/snapshot.rs` named its magic `DRGSPNS1
 now `dsig-sheetpan/src/sorted_gap_nft.rs`) is left for the next edit of that file: a module-doc
 change rebuilds its importers.
 
-## V1-10: `tooth_wiring_dropped_store_val_forges` — open obligation
+## V1-10: `tooth_wiring_dropped_store_val_forges` — fixed
 
-`ProgramBundle.lean`'s module doc lists three negative teeth; two exist
-(`tooth_wiring_dropped_response_forges`, `tooth_wiring_dropped_twist_forges`). The missing one is
-evidence that dropping the store-value link of `WiringSpec.Holds` admits a forgery. The doc is not
-shortened: the tooth should be written.
+`ProgramBundle.lean`'s module doc lists three negative teeth; the third is now written.
+`tooth_wiring_dropped_store_val_forges` takes `toothStoreValProg` (store `7` to cell 0, load it,
+check it equals `99`) and exhibits wires that satisfy the program's binary gate table, a trace
+satisfying both Twist identities, and every link of `WiringSpec.Holds` except a store cycle's
+written word (`WiringSpec.HoldsSansStoreVal`): the store writes `99`, the load reads `99`, the
+circuit ends with `result = 0`. On the input state those wires carry, `run` rejects and the source
+program computes `result ≠ 0`; the full `Holds` fails on the same wires, by `wiringSpec_sound`.
+The wires are the honest ones, from `ZkvmProgram.honestWires_sat` (the completeness companion of
+`wiringSpec_sound`: for any shaped state, the honest wires satisfy the table and decode to the
+state and to `mexec` of it).
 
 ## Not yet decided
 

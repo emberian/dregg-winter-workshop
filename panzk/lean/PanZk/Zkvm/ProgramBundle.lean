@@ -1364,6 +1364,206 @@ theorem tooth_wiring_dropped_twist_forges :
   have h2 := h 2 (by decide)
   simp [tr, Twist.memAt] at h2
 
+/-- **Completeness of the binary gate table of a program.** For every shaped state `s`, the
+honest wires of `P.externalize`'s circuit, on input rows holding `encode s`, satisfy the table
+with their input rows holding themselves (the form `wiringSpec_sound` reads), decode to `s` on
+the input rows and to `mexec P.externalize s` on the output rows. -/
+theorem ZkvmProgram.honestWires_sat (P : ZkvmProgram) (hwf : P.wfB = true) (s : MSt)
+    (hs : s.Shaped P.extLayout0) :
+    let gs := regionGatesBit (fragRegion P.extLayout0 P.externalize)
+    let w := honest gs (regionPinBit (encode P.extLayout0 s))
+    RowSat (rows gs) w.1 w.1 w.2.1 w.2.2 ∧
+    decodeWords w.1 0 (nPorts P.extLayout0) = encode P.extLayout0 s ∧
+    outputWords w.1 gs.length (nPorts P.extLayout0) =
+      encode P.extLayout0 (mexec P.extLayout0 P.externalize true s) := by
+  intro gs w
+  obtain ⟨_, hExtWf, hExtBw, _⟩ := program_wf_facts P hwf
+  have hr := fragRegion_isWord P.extLayout0 P.externalize hExtWf hExtBw
+  obtain ⟨_, hgwf, _, _, hIn, hOut, hlt⟩ :=
+    regionGatesBit_facts (fragRegion P.extLayout0 P.externalize) hr _ (encode_lt P.extLayout0 s)
+  have hcomp := rowSat_complete gs hgwf (regionPinBit (encode P.extLayout0 s))
+  refine ⟨fun r h => ?_, ?_, ?_⟩
+  · obtain ⟨hx, hy, heq⟩ := hcomp r h
+    refine ⟨hx, hy, ?_⟩
+    by_cases hl : (rows gs)[r].live
+    · simpa only [hl, ↓reduceIte] using heq
+    · simp only [hl, Bool.false_eq_true, ↓reduceIte]
+  · exact decodeWords_eq_of_bits (encode_lt P.extLayout0 s) fun d hd => by
+      rw [Nat.zero_add]; exact hIn d hd
+  · rw [← fragRegion_eval P.extLayout0 P.externalize s hs hExtWf hExtBw]
+    exact decodeWords_eq_of_bits hlt fun d hd => hOut d hd
+
+/-- `WiringSpec.Holds` with exactly one link removed: a store cycle no longer ties the value it
+writes to the program's store-value port. Every other field is `Holds`'s own. -/
+structure WiringSpec.HoldsSansStoreVal (spec : WiringSpec) (H : Nat → List Word → List Word)
+    (base : Word) (pubInVal : Nat → Word) (pubOutVal : Nat → Word)
+    (o : Nat → Bool) (gatesLen : Nat) (tr : Nat → Twist.Cycle Word) : Prop where
+  inBase : portWord (decodeWords o 0 spec.ioWords) spec.baseVar = base
+  inPub : ∀ (i : Nat) (hi : i < spec.pubInputs.length),
+    portWord (decodeWords o 0 spec.ioWords) spec.pubInputs[i].idx = pubInVal i
+  inZero : ∀ v ∈ spec.zeroInputs,
+    portWord (decodeWords o 0 spec.ioWords) v = 0
+  inClock : portWord (decodeWords o 0 spec.ioWords) spec.clockPort = BitVec.ofNat 64 spec.initClock
+  inOk : (h : spec.okPort < spec.ioWords) → decodeWords o 0 spec.ioWords ⟨spec.okPort, h⟩ = 1
+  outResult : portWord (outputWords o gatesLen spec.ioWords) spec.resultVar = 0
+  outOk : (h : spec.okPort < spec.ioWords) → outputWords o gatesLen spec.ioWords ⟨spec.okPort, h⟩ = 1
+  outPub : ∀ (i : Nat) (hi : i < spec.pubOutputs.length),
+    portWord (outputWords o gatesLen spec.ioWords) spec.pubOutputs[i].idx = pubOutVal i
+  ramWired : ∀ (cyc : Nat) (hc : cyc < spec.ramCycles.length),
+    match spec.ramCycles[cyc] with
+    | .input cell =>
+      (tr cyc).wa = cell
+    | .load reqVar respVar =>
+      (tr cyc).wa < 2 ^ spec.logCells ∧
+      portWord (outputWords o gatesLen spec.ioWords) reqVar = TwistRam.cellAddr base (tr cyc).wa ∧
+      (tr cyc).ra = (tr cyc).wa ∧ (tr cyc).wv = (tr cyc).rv ∧
+      portWord (decodeWords o 0 spec.ioWords) respVar = (tr cyc).rv
+    | .store reqVar _ =>
+      (tr cyc).wa < 2 ^ spec.logCells ∧
+      portWord (outputWords o gatesLen spec.ioWords) reqVar = TwistRam.cellAddr base (tr cyc).wa
+    | .callRead _ _ reqVar =>
+      (tr cyc).wa < 2 ^ spec.logCells ∧
+      portWord (outputWords o gatesLen spec.ioWords) reqVar = TwistRam.cellAddr base (tr cyc).wa ∧
+      (tr cyc).ra = (tr cyc).wa ∧ (tr cyc).wv = (tr cyc).rv
+    | .callWrite _ _ reqVar =>
+      (tr cyc).wa < 2 ^ spec.logCells ∧
+      portWord (outputWords o gatesLen spec.ioWords) reqVar = TwistRam.cellAddr base (tr cyc).wa
+  callsWired : ∀ hc ∈ spec.hashCalls,
+    ((List.range hc.outWords).map fun j => (tr (hc.writeCycleStart + j)).wv) =
+      H hc.kind.callId ((List.range hc.inWords).map fun i => (tr (hc.readCycleStart + i)).rv)
+
+/-- `HoldsSansStoreVal` is `Holds` weakened: it follows from `Holds`. -/
+theorem WiringSpec.Holds.sansStoreVal {spec : WiringSpec} {H : Nat → List Word → List Word}
+    {base : Word} {pubInVal pubOutVal : Nat → Word} {o : Nat → Bool} {gatesLen : Nat}
+    {tr : Nat → Twist.Cycle Word} (h : spec.Holds H base pubInVal pubOutVal o gatesLen tr) :
+    spec.HoldsSansStoreVal H base pubInVal pubOutVal o gatesLen tr where
+  inBase := h.inBase
+  inPub := h.inPub
+  inZero := h.inZero
+  inClock := h.inClock
+  inOk := h.inOk
+  outResult := h.outResult
+  outOk := h.outOk
+  outPub := h.outPub
+  ramWired := fun cyc hc => by
+    have hw := h.ramWired cyc hc
+    revert hw
+    generalize spec.ramCycles[cyc] = k
+    cases k <;> first | exact id | exact fun hw => ⟨hw.1, hw.2.1⟩
+  callsWired := h.callsWired
+
+/-- Store `7` to cell 0, load cell 0, and check the loaded word equals `99`: the source program
+fails its check (`result = 7 ^^^ 99 ≠ 0`) on every run. -/
+def toothStoreValProg : ZkvmProgram where
+  name := "tooth_store_val"
+  baseVar := 0
+  resultVar := 1
+  pubInputs := []
+  secInputs := []
+  pubOutputs := []
+  inputCells := 1
+  cellsUsed := 1
+  initClock := 0
+  firstReq := 3
+  body := [
+    .store (.var 0) (.const 7),
+    .load 2 (.var 0),
+    .pure (.assign 1 (.op .Xor (.var 2) (.const 99)))
+  ]
+
+theorem toothStoreValProg_wf : toothStoreValProg.wfB = true := by decide
+
+/-- The forged input state: base `0`, every other variable `0`, and the load's response port
+holding `99`, the word the forged store wrote. -/
+def toothStoreValIn : MSt := { vars := [0, 0, 0, 0, 0, 0, 99], mem := [], clock := 0, ok := true }
+
+/-- The forged trace: cell 0 starts at `0`, the store writes `99` (the program's value port holds
+`7`), and the load reads back `99`. It is a consistent memory trace. -/
+def toothStoreValTr : Nat → Twist.Cycle Word
+  | 0 => ⟨0, 0, 0, 0⟩
+  | 1 => ⟨0, 0, 0, 99⟩
+  | _ => ⟨0, 99, 0, 99⟩
+
+/-- The true increments of `toothStoreValTr`. -/
+def toothStoreValInc : Nat → Word
+  | 1 => 99
+  | _ => 0
+
+/-- **Tooth 3: the store-value link is load-bearing.** Without the link from a store cycle's
+written word to the program's store-value port, there are wires satisfying the binary gate table
+of `toothStoreValProg`, a trace satisfying both Twist identities, and every other link of
+`WiringSpec.Holds`, on which the circuit ends with `result = 0`; yet on the input state those
+wires carry, the step handlers reject and the source program computes `result ≠ 0`. The full
+`Holds` fails on the same wires, as `wiringSpec_sound` requires. -/
+theorem tooth_wiring_dropped_store_val_forges :
+    let P := toothStoreValProg
+    let H : Nat → List Word → List Word := fun _ => id
+    let gs := regionGatesBit (fragRegion P.extLayout0 P.externalize)
+    ∃ (o x y : Nat → Bool) (tr : Nat → Twist.Cycle Word) (inc : Nat → Word),
+      RowSat (rows gs) o o x y ∧
+      Twist.ReadId (fun _ => (0 : Word)) tr inc P.wiringSpec.ramCycles.length ∧
+      Twist.WriteId (fun _ => (0 : Word)) tr inc P.wiringSpec.ramCycles.length ∧
+      P.wiringSpec.HoldsSansStoreVal H 0 (fun _ => 0) (fun _ => 0) o gs.length tr ∧
+      ¬ P.wiringSpec.Holds H 0 (fun _ => 0) (fun _ => 0) o gs.length tr ∧
+      (let sIn := decodeState P.extLayout0 (decodeWords o 0 (nPorts P.extLayout0))
+       let memInit := (List.range P.cells).map (Twist.memAt (fun _ => (0 : Word)) tr P.inputCells)
+       (run H (P.memLayout 0) P.lower sIn (memInit, true)).2.2 = false ∧
+       (execAll H (P.memLayout 0) P.lower (setMem sIn memInit)).vars.getD P.resultVar 0 ≠ 0) := by
+  intro P H gs
+  have hs : toothStoreValIn.Shaped P.extLayout0 := ⟨by decide, by decide⟩
+  obtain ⟨hsat, hin, hout⟩ := ZkvmProgram.honestWires_sat P toothStoreValProg_wf toothStoreValIn hs
+  generalize honest gs (regionPinBit (encode P.extLayout0 toothStoreValIn)) = w at hsat hin hout
+  have hin' : decodeWords w.1 0 P.wiringSpec.ioWords = encode P.extLayout0 toothStoreValIn := hin
+  have hout' : outputWords w.1 gs.length P.wiringSpec.ioWords =
+      encode P.extLayout0 (mexec P.extLayout0 P.externalize true toothStoreValIn) := hout
+  have hTwist : Twist.ReadId (fun _ => (0 : Word)) toothStoreValTr toothStoreValInc
+        P.wiringSpec.ramCycles.length ∧
+      Twist.WriteId (fun _ => (0 : Word)) toothStoreValTr toothStoreValInc
+        P.wiringSpec.ramCycles.length :=
+    (Twist.twist_identities_iff _ _ _ _).mpr (by decide)
+  have hrc : P.wiringSpec.ramCycles = [.input 0, .store 3 4, .load 5 6] := by decide
+  have hsans : P.wiringSpec.HoldsSansStoreVal H 0 (fun _ => 0) (fun _ => 0) w.1 gs.length
+      toothStoreValTr := by
+    refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+    · rw [hin']; decide
+    · rw [hin']; decide
+    · rw [hin']; decide
+    · rw [hin']; decide
+    · rw [hin']; decide
+    · rw [hout']; decide
+    · rw [hout']; decide
+    · rw [hout']; decide
+    · intro cyc hc
+      match cyc, hc with
+      | 0, _ => simp only [hrc, List.getElem_cons_zero]; decide
+      | 1, _ =>
+        simp only [hrc, List.getElem_cons_succ, List.getElem_cons_zero]
+        rw [hout']; decide
+      | 2, _ =>
+        simp only [hrc, List.getElem_cons_succ, List.getElem_cons_zero]
+        rw [hout', hin']; decide
+      | n + 3, hc => exact absurd (show n + 3 < 3 by simpa [hrc] using hc) (by omega)
+    · decide
+  have hforged :
+      (run H (P.memLayout 0) P.lower (decodeState P.extLayout0 (encode P.extLayout0 toothStoreValIn))
+          ((List.range P.cells).map (Twist.memAt (fun _ => (0 : Word)) toothStoreValTr P.inputCells),
+            true)).2.2 = false ∧
+      (execAll H (P.memLayout 0) P.lower
+          (setMem (decodeState P.extLayout0 (encode P.extLayout0 toothStoreValIn))
+            ((List.range P.cells).map (Twist.memAt (fun _ => (0 : Word)) toothStoreValTr P.inputCells)))).vars.getD
+        P.resultVar 0 ≠ 0 := by
+    decide +kernel
+  refine ⟨w.1, w.2.1, w.2.2, toothStoreValTr, toothStoreValInc, hsat, hTwist.1, hTwist.2, hsans,
+    fun hfull => ?_, by rw [hin]; exact hforged⟩
+  have hsound := (wiringSpec_sound P toothStoreValProg_wf H 0 (fun _ => 0) (fun _ => 0)
+    w.1 w.2.1 w.2.2 toothStoreValTr toothStoreValInc hsat hTwist.1 hTwist.2 hfull).2.2.1
+  rw [hin] at hsound
+  exact hforged.2 hsound
+
+#assert_std_axioms ZkvmProgram.honestWires_sat
+#assert_std_axioms WiringSpec.Holds.sansStoreVal
+#assert_std_axioms tooth_wiring_dropped_store_val_forges
+
 /-! ## 8. Verified Fast Gate Lowering (`regionGatesBitFast = regionGatesBit`)
 
 `Dsig.Compiler.RegionDescriptor.muxWords` wraps output wire maps in `m` nested `Fin.cases`
