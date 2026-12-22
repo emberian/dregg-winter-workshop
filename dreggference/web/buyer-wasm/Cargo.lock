@@ -97,6 +97,7 @@ dependencies = [
  "dark-3pc-core",
  "dark-nonlin",
  "dark-pcg-custody",
+ "dsig-binfield",
  "dsig-field",
  "dsig-lattice-pcs",
  "dsig-whir",
@@ -463,10 +464,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "dsig-keccak-gkr"
+version = "0.1.0"
+dependencies = [
+ "dsig-binfield",
+ "dsig-field",
+]
+
+[[package]]
 name = "dsig-lattice-pcs"
 version = "0.1.0"
 dependencies = [
+ "dsig-binfield",
  "dsig-field",
+ "dsig-keccak-gkr",
 ]
 
 [[package]]
@@ -485,6 +496,7 @@ dependencies = [
  "blake3",
  "dsig-binfield",
  "dsig-field",
+ "dsig-lattice-pcs",
  "dsig-piop",
  "dsig-whir",
  "rand",

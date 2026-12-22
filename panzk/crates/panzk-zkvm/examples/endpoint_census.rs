@@ -7,7 +7,7 @@ use std::{env, fs};
 
 fn main() {
     println!(
-        "file\tbook\tregion\tentry\thash\troot\twords\trows\tflat_fit\tread\talloc\thash64\taligned\tcall\tadjacent\trow0\tlookup\tintmul\tfield\tcarry\tregistered\tp12_registered\tword_key"
+        "file\tbook\tregion\tentry\thash\troot\twords\trows\tflat_fit\tread\talloc\thash64\taligned\tcall\tadjacent\trow0\tlookup\tintmul\tfield\ttwist\tcarry\tregistered\tp12_registered\tword_key"
     );
     let mut failures = 0;
     for name in env::args().skip(1) {
@@ -24,7 +24,7 @@ fn main() {
         let changed = (p.hash_kind() != HashSpongeKind::TurboShake12)
             .then(|| p.clone().with_hash_kind(HashSpongeKind::TurboShake12));
         for (i, r) in p.regions().iter().enumerate() {
-            let mut counts = [0; 10];
+            let mut counts = [0; 11];
             for e in &r.effects {
                 use SemEffect::*;
                 let index = match e {
@@ -38,6 +38,7 @@ fn main() {
                     Look(_) | TableRead(_) => 7,
                     Mul(_) => 8,
                     Field { .. } => 9,
+                    TwistRd { .. } | TwistWr { .. } => 10,
                 };
                 counts[index] += 1;
             }
