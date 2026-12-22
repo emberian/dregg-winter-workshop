@@ -1,6 +1,4 @@
-import SailBridge.ExecSail
-import SailBridge.DecodeSail
-import SailBridge.DecodeSail16
+import SailBridge.RunHart
 import RvLift.Isa.StepLemmas
 
 /-!
@@ -19,7 +17,7 @@ open Sail LeanRV64D LeanRV64D.Functions RvLift.Isa
 namespace RvLift.SailBridge
 set_option linter.unusedSimpArgs false
 
-theorem mEnabled {rs} {σ : SState} (h : Region rs σ) : MEnabled σ := by
+theorem mEnabled {rs} {σ : SState} (h : Hart rs σ) : MEnabled σ := by
   obtain ⟨x, hx, hm, _⟩ := h.misa
   unfold MEnabled currentlyEnabled
   sail_nf [readReg_eq hx, hm]
@@ -30,28 +28,24 @@ theorem decode16_ne_fence {h : BitVec 16} {i : Instr} (hd : decode16 h = some i)
   repeat' split at hd
   all_goals cases hd
 
-/-- What `run_hart_active` does with a decoded instruction: `execute`, and the base form of a compressed one. -/
-noncomputable def execAs (c : instruction) : SailM ExecutionResult := do
-  match (← execute c) with
-  | .ExecuteAs c' => execute c'
-  | r => pure r
-
 theorem execAs_of {c : instruction} {σ σ' : SState} (h : seq (execute c) σ = .ok RETIRE_SUCCESS σ') :
     seq (execAs c) σ = .ok RETIRE_SUCCESS σ' := by
   unfold execAs; simp only [bind, seq_freeBind, EStateM.bind, h]; rfl
 
 /-- **Decode and execute** at the pc, once `nextPC` is past the instruction. -/
-theorem decode_exec {rs} {σ : SState} {s : State} {i : Instr} {len : Word} (h : Region rs σ) (hc : Corr σ s)
-    (ok : StepOk rs s i len) :
+theorem decode_exec {rs} {σ : SState} {s : State} {i : Instr} {len : Word} (h : Hart rs σ) (hc : Corr σ s)
+    (hdec : decodeAt s = some (i, len)) (env : i ≠ .ecall ∧ i ≠ .ebreak)
+    (data : ∀ p ∈ accesses (semAt len i) s, NoMprv σ ∧ p.2.toNat % p.1 = 0 ∧ Ordinary rs p.2 p.1)
+    (hr : (execLen len i s).status = .running) :
     ∃ c, (if isWide (parcel s) then seq (ext_decode (Isa.fetch s)) σ else seq (ext_decode_compressed (parcel s)) σ) = .ok c σ ∧
-      len = (if isWide (parcel s) then 4 else 2) ∧ RetiresMem (execAs c) (setR σ .nextPC (s.pc + len)) (step s) := by
+      len = (if isWide (parcel s) then 4 else 2) ∧ RetiresMem (execAs c) (setR σ .nextPC (s.pc + len)) (execLen len i s) := by
   have hR := h.set (r := .nextPC) (s.pc + len) (by decide)
   have hC := hc.set (r := .nextPC) (s.pc + len) (by decide) nextPC_ne_xreg
   have hP : PcAgrees (setR σ .nextPC (s.pc + len)) s len := ⟨hC.pc, setR_same _ _ _⟩
-  have hs : step s = execLen len i s := step_of_fetchedLen ⟨hc.running, ok.even, ok.dec⟩
-  have hr := ok.runs
-  have hdec := ok.dec
-  rw [hs] at hr ⊢
+  have data' : ∀ p ∈ accesses (semAt len i) s, NoMprv (setR σ .nextPC (s.pc + len)) ∧ p.2.toNat % p.1 = 0 ∧ Ordinary rs p.2 p.1 :=
+    fun p hp => by
+      obtain ⟨⟨m, h1, h2⟩, h3⟩ := data p hp
+      exact ⟨⟨m, (setR_other _ (by decide)).trans h1, h2⟩, h3⟩
   unfold decodeAt at hdec
   have fin : ∀ {c}, RetiresMem (execute c) (setR σ .nextPC (s.pc + len)) (execLen len i s) →
       RetiresMem (execAs c) (setR σ .nextPC (s.pc + len)) (execLen len i s) := by
@@ -65,7 +59,7 @@ theorem decode_exec {rs} {σ : SState} {s : State} {i : Instr} {len : Word} (h :
     · subst hf
       obtain ⟨c, hd, hx⟩ := decode_fence _ σ hd
       exact ⟨c, hd, trivial, fin ⟨_, fence_retires hR hx, hC.regs, hP.2, hC.mem, fun _ _ _ => rfl⟩⟩
-    · exact ⟨_, decode_sail _ σ (mEnabled h) i hf hd, trivial, fin (exec_sail hR hC.regs hP hC.mem i hf ok.env ok.data hr)⟩
+    · exact ⟨_, decode_sail _ σ (mEnabled h) i hf hd, trivial, fin (exec_sail hR hC.regs hP hC.mem i hf env data' hr)⟩
   · rename_i hw
     obtain ⟨j, hd, e⟩ := Option.map_eq_some_iff.1 hdec
     cases e
@@ -74,108 +68,10 @@ theorem decode_exec {rs} {σ : SState} {s : State} {i : Instr} {len : Word} (h :
     refine ⟨c, hd', rfl, ?_⟩
     rcases hx with hx | ⟨hx, imm, rfl⟩
     · have hf : i ≠ .fence := decode16_ne_fence hd
-      obtain ⟨σ', h1, h2⟩ := exec_sail hR hC.regs hP hC.mem i hf ok.env ok.data hr
+      obtain ⟨σ', h1, h2⟩ := exec_sail hR hC.regs hP hC.mem i hf env data' hr
       refine ⟨σ', ?_, h2⟩
       unfold execAs; simp only [bind, seq_freeBind, EStateM.bind, hx]; exact h1
     · exact ⟨_, execAs_of (hx _), hC.regs, hP.2, hC.mem, fun _ _ _ => rfl⟩
-
-theorem reads_reentrance {σ : SState} (hC : Complete σ) : Reads (prevent_reentrance .TA_Breakpoint .Machine) σ := by
-  unfold prevent_reentrance
-  split
-  · exact reads_pure
-  · split <;> reads hC
-
-/-- The two ways `execAs` retires. -/
-theorem execAs_cases {c : instruction} {σ σ' : SState} (h : seq (execAs c) σ = .ok RETIRE_SUCCESS σ') :
-    seq (execute c) σ = .ok RETIRE_SUCCESS σ' ∨
-      ∃ c' σ1, seq (execute c) σ = .ok (.ExecuteAs c') σ1 ∧ seq (execute c') σ1 = .ok RETIRE_SUCCESS σ' := by
-  unfold execAs at h
-  simp only [bind, seq_freeBind, EStateM.bind] at h
-  cases he : seq (execute c) σ with
-  | error e σ1 => rw [he] at h; cases h
-  | ok r σ1 =>
-    rw [he] at h
-    cases r
-    case ExecuteAs c' => exact .inr ⟨c', σ1, rfl, h⟩
-    all_goals (left; exact h)
-
-/-- **The active hart's step** fetches, decodes, executes and retires. -/
-theorem hart_sail {rs} {σ : SState} {s : State} {i : Instr} {len : Word} (h : Region rs σ) (hc : Corr σ s)
-    (ok : StepOk rs s i len) (n : Nat) :
-    Wp (run_hart_active n) σ fun v σ' => ∃ info, v = .Step_Execute (RETIRE_SUCCESS, info) ∧ Agrees σ' (step s) ∧
-      σ'.regs.get? Register.nextPC = some (step s).pc ∧ MemAgrees σ' (step s) ∧ Region rs σ' := by
-  obtain ⟨c, hd, hlen, σ', hx, hA, hN, hM, hF⟩ := decode_exec h hc ok
-  have hR := (h.set (r := .nextPC) (s.pc + len) (by decide)).frame hF hA hN
-  have hfind : seq (find_highest_priority_pending_trigger .Machine) σ = .ok none σ := by
-    unfold find_highest_priority_pending_trigger; sail_nf [sdtrig_off]
-  have hbefore : ∀ p b, seq (match_memory_trigger_before .Machine p b) σ = .ok none σ := by
-    intro p b; unfold match_memory_trigger_before; sail_nf [sdtrig_off]
-  have hvirt : seq (inVirtualPrivilege ()) σ = .ok false σ := by
-    unfold inVirtualPrivilege; sail_nf [readReg_eq h.priv, privLevel_is_virtual]
-  have hpad : seq (is_landing_pad_expected ()) σ = .ok false σ := by
-    unfold is_landing_pad_expected; sail_nf [readReg_eq h.elp, landing_pad_bits_backwards]
-  have hpc := hc.pc
-  have hfetch := fetch_sail h hc ok.even ok.code
-  unfold fetched at hfetch
-  unfold run_hart_active
-  -- no debug trigger, no interrupt, and the fetch address matches no trigger
-  refine wpe_assoc (wpe_lift (wp_read h.priv ?_))
-  refine wpe_assoc (wpe_lift (wp_ok hfind ?_))
-  refine wpe_pure_bind ?_
-  refine wpe_assoc (wpe_lift (wp_read h.priv ?_))
-  refine wpe_assoc (wpe_lift (wp_ok (noInterrupt h) ?_))
-  refine wpe_pure_bind ?_
-  refine wpe_assoc (wpe_lift (wp_read h.priv ?_))
-  refine wpe_assoc (wpe_lift (wp_read hpc ?_))
-  refine wpe_assoc (wpe_lift (wp_ok hvirt ?_))
-  refine wpe_assoc (wpe_lift (wp_ok (hbefore _ _) ?_))
-  refine wpe_pure_bind ?_
-  refine wpe_lift (wp_read h.priv ?_)
-  refine wpe_lift (wp_reads (reads_reentrance h.complete) fun _ => ?_)
-  refine wpe_lift (wp_ok hfetch ?_)
-  -- a 32-bit instruction, then a compressed one: the two arms differ in the decoder, a test of Zca and the length
-  cases hw : isWide (parcel s) <;> simp only [hw, ite_true, Bool.false_eq_true, ite_false] at hd hlen ⊢ <;> subst hlen
-  · refine wpe_lift (wp_read hpc ?_)
-    refine wpe_pure_bind ?_
-    refine wpe_assoc (wpe_lift (wp_read h.priv ?_))
-    refine wpe_assoc (wpe_lift (wp_read hpc ?_))
-    refine wpe_assoc (wpe_lift (wp_ok hvirt ?_))
-    refine wpe_assoc (wpe_lift (wp_ok (hbefore _ _) ?_))
-    refine wpe_pure_bind ?_
-    refine wpe_lift (wp_ok hd ?_)
-    refine wpe_pure_bind ?_
-    refine wpe_lift (wp_ok hpad ?_)
-    refine wpe_lift (wp_ok (zcaOn' h) ?_)
-    refine wpe_lift (wp_read hpc ?_)
-    refine wpe_lift (wp_write ?_)
-    rcases execAs_cases hx with hx | ⟨c', σ1, h1, h2⟩
-    · refine wpe_assoc (wpe_lift (wp_ok hx ?_))
-      refine wpe_pure_bind ?_
-      exact wpe_pure ⟨_, rfl, hA, hN, hM, hR⟩
-    · refine wpe_assoc (wpe_lift (wp_ok h1 ?_))
-      refine wpe_assoc (wpe_lift (wp_ok h2 ?_))
-      refine wpe_pure_bind ?_
-      exact wpe_pure ⟨_, rfl, hA, hN, hM, hR⟩
-  · refine wpe_lift (wp_read hpc ?_)
-    refine wpe_pure_bind ?_
-    refine wpe_assoc (wpe_lift (wp_read h.priv ?_))
-    refine wpe_assoc (wpe_lift (wp_read hpc ?_))
-    refine wpe_assoc (wpe_lift (wp_ok hvirt ?_))
-    refine wpe_assoc (wpe_lift (wp_ok (hbefore _ _) ?_))
-    refine wpe_pure_bind ?_
-    refine wpe_lift (wp_ok hd ?_)
-    refine wpe_pure_bind ?_
-    refine wpe_lift (wp_ok hpad ?_)
-    refine wpe_lift (wp_read hpc ?_)
-    refine wpe_lift (wp_write ?_)
-    rcases execAs_cases hx with hx | ⟨c', σ1, h1, h2⟩
-    · refine wpe_assoc (wpe_lift (wp_ok hx ?_))
-      refine wpe_pure_bind ?_
-      exact wpe_pure ⟨_, rfl, hA, hN, hM, hR⟩
-    · refine wpe_assoc (wpe_lift (wp_ok h1 ?_))
-      refine wpe_assoc (wpe_lift (wp_ok h2 ?_))
-      refine wpe_pure_bind ?_
-      exact wpe_pure ⟨_, rfl, hA, hN, hM, hR⟩
 
 /-- **The machine's step is Sail's.** -/
 theorem step_sail (rs : List PMA_Region) (σ : SState) (s : State) (i : Instr) (len : Word) (n : Nat) (w : Bool)
@@ -186,46 +82,29 @@ theorem step_sail (rs : List PMA_Region) (σ : SState) (s : State) (i : Instr) (
   obtain ⟨v, hv⟩ := updateMip h.complete
   have h1 := h.set (r := .mip) v (by decide)
   have hc1 := hc.set (r := .mip) v (by decide) (by decide)
-  unfold try_step
-  refine wp_bind (wp_ok hv ?_)
-  refine wp_bind (wp_read h1.priv ?_)
-  refine wp_bind (wp_reads (reads_inc h1.complete _) fun b => ?_)
-  refine wp_bind (wp_write ?_)
+  obtain ⟨b, hb⟩ := reads_inc h1.complete .Machine
   have h2 := h1.set (r := .minstret_increment) b (by decide)
   have hc2 := hc1.set (r := .minstret_increment) b (by decide) (by decide)
-  refine wp_bind (wp_bind (wp_read h2.active ((hart_sail h2 hc2 ok n).mono fun a σ3 hq => ?_)))
-  obtain ⟨info, e, hA, hN, hM, h3⟩ := hq
-  subst e
-  refine wp_bind (wp_bind (wp_read h3.active (wp_bind (wp_ok (a := ()) (σ' := σ3) rfl (wp_ok (icount _ _ _) ?_)))))
-  refine wp_bind (wp_read h3.active ?_)
-  -- the pc moves
-  have hpc : seq (tick_pc ()) σ3 = .ok () (setR σ3 .PC (step s).pc) := by
-    unfold tick_pc
-    simp only [bind, seq_freeBind, EStateM.bind, readReg_eq hN, write_setR, readReg_eq (setR_same σ3 .PC (step s).pc)]
-    rfl
-  refine wp_bind (wp_ok hpc ?_)
-  have h4 := h3.set (r := .PC) (step s).pc (by decide)
-  have hc4 : Corr (setR σ3 .PC (step s).pc) (step s) :=
-    ⟨agrees_insert_other hA PC_ne_xreg _, setR_same _ _ _, hM, ok.runs⟩
-  -- the counter of retired instructions
-  generalize setR σ3 .PC (step s).pc = σ4 at h4 hc4
-  have hcount : Wp (do
-      if (← (pure true <&&> readReg Register.minstret_increment)) = true then
-        do writeReg Register.minstret (BitVec.addInt (← readReg Register.minstret) 1)
-      else pure () : SailM Unit) σ4 fun _ σ' => Corr σ' (step s) ∧ Region rs σ' := by
-    refine wp_bind (wp_reads (reads_and reads_pure (reads_reg h4.complete _)) fun c => ?_)
-    split
-    · refine wp_bind (wp_reads (reads_reg h4.complete _) fun x => wp_write ?_)
-      exact ⟨hc4.set _ (by decide) (by decide), h4.set _ (by decide)⟩
-    · exact wp_pure ⟨hc4, h4⟩
-  refine wp_bind (hcount.mono fun _ σ5 hq => ?_)
-  obtain ⟨hc5, h5⟩ := hq
-  refine wp_bind (wp_pure ?_)
-  refine wp_bind (wp_ok (clearIndex σ5) ?_)
-  have h6 := h5.set (r := .written_event_index) none (by decide)
-  refine wp_bind (wp_ok (updateTriggers h6) ?_)
-  refine wp_bind (wp_pure ?_)
-  exact wp_pure ⟨rfl, hc5.set _ (by decide) (by decide), h6⟩
+  have hs : step s = execLen len i s := step_of_fetchedLen ⟨hc.running, ok.even, ok.dec⟩
+  have hr := ok.runs
+  rw [hs] at hr ⊢
+  obtain ⟨c, hd, hlen, σ3, hx, hA, hN, hM, hF⟩ := decode_exec h2.toHart hc2 ok.dec ok.env (fun p hp => ⟨h2.noMprv, ok.data p hp⟩) hr
+  have h3 := (h2.set (r := .nextPC) (s.pc + len) (by decide)).frame hF hA hN
+  have hrun := run_hart h2.toHart hc2 ok.even ok.code (noInterrupt h2) hlen hd
+    (Q := fun r τ => r = RETIRE_SUCCESS ∧ τ = σ3) (wp_ok hx ⟨rfl, rfl⟩) n
+  refine (try_retire (Q := (· = σ3)) hv h1.priv h1.active hb (hrun.mono ?_) ?_).mono ?_
+  · rintro _ _ ⟨r, info, h1, _, h2, h3⟩; exact ⟨r, info, h1, h2, h3⟩
+  · rintro _ rfl; exact h3.toHart.settled
+  rintro _ _ ⟨h1, τ, p, b, c, e, hp, _, _, rfl⟩
+  rw [e] at hp ⊢
+  obtain rfl : p = (execLen len i s).pc := Option.some.inj (hp.symm.trans hN)
+  have h4 := h3.set (r := .PC) (execLen len i s).pc (by decide)
+  have hc4 : Corr (setR σ3 .PC (execLen len i s).pc) (execLen len i s) :=
+    ⟨agrees_insert_other hA PC_ne_xreg _, setR_same _ _ _, hM, hr⟩
+  cases b
+  · exact ⟨h1, hc4.set (r := .written_event_index) _ (by decide) (by decide), h4.set (r := .written_event_index) _ (by decide)⟩
+  · exact ⟨h1, (hc4.set (r := .minstret) _ (by decide) (by decide)).set (r := .written_event_index) _ (by decide) (by decide),
+      (h4.set (r := .minstret) _ (by decide)).set (r := .written_event_index) _ (by decide)⟩
 
 /-- `k` steps of Sail's `try_step`, numbered from `n`. -/
 noncomputable def trySteps (w : Bool) : Nat → Nat → SailM Unit

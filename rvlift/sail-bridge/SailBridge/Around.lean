@@ -14,14 +14,14 @@ theorem Complete.set {σ : SState} (h : Complete σ) (r : Register) (v : Registe
   · subst e; rw [setR_same]; rfl
   · rw [setR_other v e]; exact h r'
 
-/-- The registers a region constrains. -/
-def regionRegs : List Register :=
-  [.cur_privilege, .mstatus, .mseccfg, .misa, .hart_state, .elp, .written_trigger_index, .pmpcfg_n, .pma_regions, .htif_tohost_base]
+/-- The registers a hart and a region constrain. -/
+def hartRegs : List Register :=
+  [.cur_privilege, .mseccfg, .misa, .hart_state, .elp, .written_trigger_index, .pmpcfg_n, .pma_regions, .htif_tohost_base]
+def regionRegs : List Register := .mstatus :: hartRegs
 
-theorem Region.congr {rs} {σ σ' : SState} (h : Region rs σ) (hr : ∀ r ∈ regionRegs, σ'.regs.get? r = σ.regs.get? r)
-    (hC : Complete σ') : Region rs σ' where
+theorem Hart.congr {rs} {σ σ' : SState} (h : Hart rs σ) (hr : ∀ r ∈ hartRegs, σ'.regs.get? r = σ.regs.get? r)
+    (hC : Complete σ') : Hart rs σ' where
   priv := (hr _ (by decide)).trans h.priv
-  mstatus := by rw [hr _ (by decide)]; exact h.mstatus
   mseccfg := by rw [hr _ (by decide)]; exact h.mseccfg
   misa := by rw [hr _ (by decide)]; exact h.misa
   active := (hr _ (by decide)).trans h.active
@@ -32,16 +32,22 @@ theorem Region.congr {rs} {σ σ' : SState} (h : Region rs σ) (hr : ∀ r ∈ r
   htif := (hr _ (by decide)).trans h.htif
   complete := hC
 
+theorem Hart.set {rs} {σ : SState} (h : Hart rs σ) {r : Register} (v : RegisterType r) (hr : r ∉ hartRegs) :
+    Hart rs (setR σ r v) :=
+  h.congr (fun r' h' => setR_other v fun e => hr (e ▸ h')) (h.complete.set r v)
+
+theorem Region.congr {rs} {σ σ' : SState} (h : Region rs σ) (hr : ∀ r ∈ regionRegs, σ'.regs.get? r = σ.regs.get? r)
+    (hC : Complete σ') : Region rs σ' where
+  toHart := h.toHart.congr (fun r hm => hr r (List.mem_cons_of_mem _ hm)) hC
+  mstatus := by rw [hr _ (by decide)]; exact h.mstatus
+
 theorem Region.set {rs} {σ : SState} (h : Region rs σ) {r : Register} (v : RegisterType r) (hr : r ∉ regionRegs) :
     Region rs (setR σ r v) :=
   h.congr (fun r' h' => setR_other v fun e => hr (e ▸ h')) (h.complete.set r v)
 
-/-- An instruction's frame keeps the region. -/
-theorem Region.frame {rs} {σ σ' : SState} {t : State} (h : Region rs σ) (hf : Frame σ σ') (ha : Agrees σ' t)
-    {p : BitVec 64} (hn : σ'.regs.get? Register.nextPC = some p) : Region rs σ' := by
-  refine h.congr (fun r hr => hf r ?_ ?_) fun r => ?_
-  · intro e; subst e; revert hr; decide
-  · intro j e; subst e; revert hr j; decide
+/-- An instruction's frame keeps completeness. -/
+theorem Complete.frame {σ σ' : SState} {t : State} (h : Complete σ) (hf : Frame σ σ') (ha : Agrees σ' t)
+    {p : BitVec 64} (hn : σ'.regs.get? Register.nextPC = some p) : Complete σ' := fun r => by
   · by_cases e : r = .nextPC
     · subst e; rw [hn]; rfl
     · by_cases hx : ∃ j, j ≠ 0 ∧ r = xreg j
@@ -52,10 +58,17 @@ theorem Region.frame {rs} {σ σ' : SState} {t : State} (h : Region rs σ) (hf :
         | none => rw [hg] at this; cases this
         | some _ => rfl
       · rw [hf r e fun j ej => hx ?_]
-        · exact h.complete r
+        · exact h r
         · by_cases hj : j = 0
           · subst hj; exact ⟨1, by decide, ej⟩
           · exact ⟨j, hj, ej⟩
+
+/-- An instruction's frame keeps the region. -/
+theorem Region.frame {rs} {σ σ' : SState} {t : State} (h : Region rs σ) (hf : Frame σ σ') (ha : Agrees σ' t)
+    {p : BitVec 64} (hn : σ'.regs.get? Register.nextPC = some p) : Region rs σ' := by
+  refine h.congr (fun r hr => hf r ?_ ?_) (h.complete.frame hf ha hn)
+  · intro e; subst e; revert hr; decide
+  · intro j e; subst e; revert hr j; decide
 
 /-- Writing a register that is neither the pc nor an integer register keeps the correspondence. -/
 theorem Corr.set {σ : SState} {s : State} (h : Corr σ s) {r : Register} (v : RegisterType r) (hp : r ≠ .PC)
@@ -121,7 +134,7 @@ theorem noInterrupt {rs} {σ : SState} (h : Region rs σ) : seq (dispatchInterru
 theorem clearIndex (σ : SState) : seq (clear_written_event_index ()) σ = .ok () (setR σ .written_event_index none) :=
   writeReg_eq _ _ _
 
-theorem updateTriggers {rs} {σ : SState} (h : Region rs σ) : seq (update_triggers ()) σ = .ok () σ := by
+theorem updateTriggers {rs} {σ : SState} (h : Hart rs σ) : seq (update_triggers ()) σ = .ok () σ := by
   unfold update_triggers
   sail_nf [sdtrig_off, readReg_eq h.trigger, is_none]
 

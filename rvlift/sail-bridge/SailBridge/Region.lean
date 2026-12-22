@@ -4,8 +4,9 @@ import SailBridge.Derive
 /-!
 # A region of machine-mode code, and the states of the two machines in it
 
-`Corr σ s`: the Sail state σ holds the running state `s` of `RvLift.Isa`, between steps. `Region rs σ`: what a
-region of machine-mode code fixes once, on a platform whose memory map is `rs`. `StepOk rs s i`: what one step
+`Corr σ s`: the Sail state σ holds the running state `s` of `RvLift.Isa`, between steps. `Hart rs σ`: what fetching and
+executing an instruction in machine mode asks of the hart, on a platform whose memory map is `rs`. `Region rs σ`: what a
+region of machine-mode code that takes no interrupt fixes once. `StepOk rs s i`: what one step
 must meet, a computation on `s`. `exists_corr`: every running state is held by a Sail state in the region,
 so `Region` and `Corr` together are inhabited for every memory map.
 -/
@@ -39,12 +40,10 @@ def Ordinary (rs : List PMA_Region) (a : Word) (n : Nat) : Prop :=
     r.attributes.readable = true ∧ r.attributes.writable = true ∧ r.attributes.executable = true) ∧
   Apart a n plat_clint_base plat_clint_size ∧ Apart a n plat_sig_base plat_sig_size
 
-/-- **What a region of machine-mode code fixes once.** No step of `StepOk` code changes any of it. -/
-structure Region (rs : List PMA_Region) (σ : SState) : Prop where
+/-- **What fetching and executing in machine mode asks of the hart.** -/
+structure Hart (rs : List PMA_Region) (σ : SState) : Prop where
   /-- machine mode: Sail translates no address -/
   priv : σ.regs.get? Register.cur_privilege = some Privilege.Machine
-  /-- `mstatus.MIE = 0`: machine mode takes no interrupt; `MPRV = 0`: data accesses are machine mode's -/
-  mstatus : ∃ m, σ.regs.get? Register.mstatus = some m ∧ _get_Mstatus_MIE m = 0#1 ∧ _get_Mstatus_MPRV m = 0#1
   /-- pointer masking off -/
   mseccfg : ∃ c, σ.regs.get? Register.mseccfg = some c ∧ _get_Seccfg_PMM c = 0#2
   /-- the M and C extensions on -/
@@ -63,6 +62,17 @@ structure Region (rs : List PMA_Region) (σ : SState) : Prop where
   htif : σ.regs.get? Register.htif_tohost_base = some none
   /-- every register of the model has a value -/
   complete : Complete σ
+
+/-- `mstatus.MPRV = 0`: data accesses are the current mode's. -/
+def NoMprv (σ : SState) : Prop := ∃ m, σ.regs.get? Register.mstatus = some m ∧ _get_Mstatus_MPRV m = 0#1
+
+/-- **What a region of machine-mode code fixes once.** No step of `StepOk` code changes any of it. -/
+structure Region (rs : List PMA_Region) (σ : SState) : Prop extends Hart rs σ where
+  /-- `mstatus.MIE = 0`: machine mode takes no interrupt; `MPRV = 0`: data accesses are machine mode's -/
+  mstatus : ∃ m, σ.regs.get? Register.mstatus = some m ∧ _get_Mstatus_MIE m = 0#1 ∧ _get_Mstatus_MPRV m = 0#1
+
+theorem Region.noMprv {rs} {σ : SState} (h : Region rs σ) : NoMprv σ := by
+  obtain ⟨m, h1, _, h2⟩ := h.mstatus; exact ⟨m, h1, h2⟩
 
 /-- The data accesses of a meaning at `s`: width in bytes and address. -/
 def accesses (m : Sem) (s : State) : List (Nat × Word) :=
