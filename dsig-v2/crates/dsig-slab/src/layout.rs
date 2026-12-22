@@ -1111,6 +1111,28 @@ impl ReservedLayout {
         Ok(())
     }
 
+    /// [`Self::fill_committed_table`] from a logical table that is not needed after: a segment is zeroed and
+    /// its pages given back once its pieces are written, the longest first, so the two tables together never
+    /// take more than one of them and the longest segment.
+    pub fn move_into_committed_table<E: ChallengeField>(&self, logical: &mut [u64], bank_values: &[E], out: &mut [u64]) -> Result<(), PaddingError> {
+        assert_eq!(out.len(), self.committed_words(), "committed table word count");
+        self.check_padding(logical)?;
+        let mut segments: Vec<usize> = (0..self.piece_range.len()).collect();
+        segments.sort_by_key(|&s| core::cmp::Reverse(self.logical.segments[s].vars));
+        for s in segments {
+            let from = self.logical.word_range(SegId(s));
+            for p in &self.pieces[self.piece_range[s].clone()] {
+                let at = (p.offset / 64) as usize;
+                par::for_each_chunk_mut(&mut out[at..at + (1usize << p.vars) / 64], 1 << 12, |off, part| {
+                    copy_piece_of(&self.logical.parts, p, &logical[from.clone()], off..off + part.len(), part);
+                });
+            }
+            dsig_field::arena::zero_and_release(&mut logical[from]);
+        }
+        self.fill_bank_range(bank_values, 0, out);
+        Ok(())
+    }
+
     /// Whether `logical` is the tiled view the pieces are cut from: every segment's padding
     /// conforms and the words past the segments are zero.
     pub fn check_padding(&self, logical: &[u64]) -> Result<(), PaddingError> {
@@ -1138,7 +1160,6 @@ impl ReservedLayout {
     /// table [`Self::check_padding`] accepts.
     pub fn fill_committed_range<E: ChallengeField>(&self, logical: &[u64], bank_values: &[E], start: usize, out: &mut [u64]) {
         assert_eq!(logical.len(), self.logical.words(), "the logical table");
-        assert_eq!(bank_values.len() * E::WORDS, self.bank_words, "bank word count");
         let stop = start + out.len();
         assert!(stop <= self.committed_words(), "a range of the committed table");
         par::for_each_chunk_mut(out, 1 << 12, |off, part| {
@@ -1158,7 +1179,13 @@ impl ReservedLayout {
                 copy_piece_of(&self.logical.parts, p, src, ps.max(off) - ps..pe.min(end) - ps, &mut part[ps.max(off) - off..]);
             }
         });
+        self.fill_bank_range(bank_values, start, out);
+    }
 
+    /// The bank's words of [`Self::fill_committed_range`].
+    fn fill_bank_range<E: ChallengeField>(&self, bank_values: &[E], start: usize, out: &mut [u64]) {
+        assert_eq!(bank_values.len() * E::WORDS, self.bank_words, "bank word count");
+        let stop = start + out.len();
         let mut at = 0usize;
         for r in &self.bank_ranges {
             for idx in r.clone() {

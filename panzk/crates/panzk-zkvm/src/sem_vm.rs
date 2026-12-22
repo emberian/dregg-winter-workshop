@@ -5832,98 +5832,100 @@ impl SemVmProgram {
         let mut rng = self.zk_prover_rng(exec, pub_stmt, &shape, fuel_envelope, seed);
         rng.rebind(schedule.protocol, &[], &[]);
         laps.lap("sem zk: prover generator");
-        let mut data_words = dsig_field::par::fill_vec(layout.words(), 0u64, 1 << 16, |_, _| {});
-
-        // 1. Entry segment: one lane of the entry circuit.
-        let entry_w = fill_entry_witness(&plan.entry, &exec.statement, exec.post_root, fuel_envelope, &exec.arena_words);
-        let entry_seg = layout.id("entry").ok_or_else(|| SemVmError::Layout("missing entry seg".into()))?;
-        data_words[layout.word_range(entry_seg)][..entry_w.len()].copy_from_slice(&entry_w);
-
-        // 2. Active regions, evaluated in one pass by the SIMD JIT into their segments.
-        let mut mul_rows: Vec<u64> = Vec::new();
-        for (k, opt_lv) in shape.region_lane_vars.iter().enumerate() {
-            let Some(lv) = *opt_lv else { continue };
-            let r = &self.regions[k];
-            let num_lanes = 1usize << lv;
-            let seg = layout.id(&format!("r{k}")).ok_or_else(|| SemVmError::Layout(format!("missing r{k} seg")))?;
-            let mut lane_refs: Vec<&[u64]> = Vec::with_capacity(num_lanes);
-            for act in &exec.region_lane_inputs[k] {
-                lane_refs.push(act.as_slice());
-            }
-            while lane_refs.len() < num_lanes {
-                lane_refs.push(r.pad_jit_inputs.as_slice());
-            }
-            let seg_slice = &mut data_words[layout.word_range(seg)];
-            r.jit.eval_batch(&lane_refs, seg_slice);
-            self.check_twist_order(k, num_lanes, seg_slice)?;
-
-            if !r.muls.is_empty() {
-                let stride = r.jit.lane_stride();
-                for l in 0..num_lanes {
-                    let lane_w = &seg_slice[l * stride..l * stride + r.system.word_count];
-                    for m in &r.muls {
-                        mul_rows.extend([lane_w[m.a_word], lane_w[m.b_word], lane_w[m.lo_word], lane_w[m.hi_word]]);
-                    }
-                }
-            }
-        }
-        laps.lap("sem zk: entry and region witnesses");
         let regions_co = self.build_ragged_regions_co(layout, &shape, &plan.entry, true)?;
+        let mul_co = shape.intmul_log_n.map(|lm| sem_mul_co(layout, lm)).transpose()?;
 
-        laps.lap("sem zk: regions coprocessor");
-
-        // 3. Write-once ADT arena: its words, read by the arena pointer link.
-        if let Some(a) = shape.arena {
-            if exec.arena_words.len() > 1usize << a.log_k {
-                return Err(SemVmError::Prove("arena larger than its shape".into()));
-            }
-            let seg = layout.id("arena").ok_or_else(|| SemVmError::Layout("missing arena seg".into()))?;
-            data_words[layout.word_range(seg)][..exec.arena_words.len()].copy_from_slice(&exec.arena_words);
-        }
-
-        // 4. The sponge as word rows, one lane per hash op (zero messages pad the rest), read by
-        //    the hash pointer link; the regions batch proves them.
-        if let Some(lh) = shape.hash_log_instances {
-            let instances = 1usize << lh;
-            if exec.hash_ops.len() > instances {
-                return Err(SemVmError::Prove("more hash ops than the sponge's instances".into()));
-            }
-            let msgs = (0..instances).map(|i| exec.hash_ops.get(i).map_or([0u64; 8], |op| op.0));
-            let seg = layout.id("keccak").ok_or_else(|| SemVmError::Layout("missing keccak seg".into()))?;
-            fill_keccak_zk_witness(self.hash_kind, &mut data_words[layout.word_range(seg)], msgs);
-        }
-
-        // 5. Aligned-sponge companion tables (rows of `keccak_zk_system`, proved by the regions
-        //    batch) and the optional `IntMulCo`.
-        self.fill_zk_companions(layout, &shape, &mut data_words)?;
-        let mul_co = if let Some(lm) = shape.intmul_log_n {
-            let co = sem_mul_co(layout, lm)?;
-            fill_intmul_rows(layout, &mul_rows, &mut data_words)?;
-            co.fill_mask(layout, &mut data_words, &mut rng);
-            Some(co)
-        } else {
-            None
-        };
-
-        laps.lap("sem zk: arena, sponge, companion and multiplier witnesses");
-
-        if let Some(f) = tamper {
-            f(layout, &mut data_words);
-        }
-
-        // 6. Pointer links (arena, hash, exec, carried-input exec), field rows, static/adjacent
-        //    links, in-place Keccak-GKR permutations, and aligned companion links.
+        // Pointer links (arena, hash, exec, carried-input exec), field rows, static/adjacent
+        // links, in-place Keccak-GKR permutations, and aligned companion links.
         let field_cos = self.field_cos(layout, &shape)?;
         let arena_link = self.build_zk_link(LinkKind::Arena, layout, &plan.entry, &shape)?;
         let hash_link = self.build_zk_link(LinkKind::Hash, layout, &plan.entry, &shape)?;
         let exec_links = self.exec_links(layout, &plan.entry, &shape)?;
-        for link in arena_link.iter().chain(&hash_link).chain(&exec_links) {
-            link.fill_pointers(layout, &mut data_words);
-        }
-        laps.lap("sem zk: links and pointers");
+        laps.lap("sem zk: coprocessors");
         let adjacent_co = self.adjacent_co(layout, &shape)?;
         let perm_co = self.perm_co(layout, &shape)?.filter(|_| !skip_check("perm"));
         let aligned_co = self.aligned_co_mode(layout, &shape, true)?.filter(|_| !skip_check("aligned"));
+
+        // The logical table. The prover does without a large one while it commits and frees it at the opening,
+        // so it is filled again for the coprocessors and by an attempt that has to start again.
+        let fill_table = |rng: &mut XofRng| -> Result<Vec<u64>, SemVmError> {
+            let mut laps = dsig_slab::slab::PhaseTimer::start();
+            let mut data_words = dsig_field::par::fill_vec(layout.words(), 0u64, 1 << 16, |_, _| {});
+
+            // 1. Entry segment: one lane of the entry circuit.
+            let entry_w = fill_entry_witness(&plan.entry, &exec.statement, exec.post_root, fuel_envelope, &exec.arena_words);
+            let entry_seg = layout.id("entry").ok_or_else(|| SemVmError::Layout("missing entry seg".into()))?;
+            data_words[layout.word_range(entry_seg)][..entry_w.len()].copy_from_slice(&entry_w);
+
+            // 2. Active regions, evaluated in one pass by the SIMD JIT into their segments.
+            let mut mul_rows: Vec<u64> = Vec::new();
+            for (k, opt_lv) in shape.region_lane_vars.iter().enumerate() {
+                let Some(lv) = *opt_lv else { continue };
+                let r = &self.regions[k];
+                let num_lanes = 1usize << lv;
+                let seg = layout.id(&format!("r{k}")).ok_or_else(|| SemVmError::Layout(format!("missing r{k} seg")))?;
+                let mut lane_refs: Vec<&[u64]> = Vec::with_capacity(num_lanes);
+                for act in &exec.region_lane_inputs[k] {
+                    lane_refs.push(act.as_slice());
+                }
+                while lane_refs.len() < num_lanes {
+                    lane_refs.push(r.pad_jit_inputs.as_slice());
+                }
+                let seg_slice = &mut data_words[layout.word_range(seg)];
+                r.jit.eval_batch(&lane_refs, seg_slice);
+                self.check_twist_order(k, num_lanes, seg_slice)?;
+
+                if !r.muls.is_empty() {
+                    let stride = r.jit.lane_stride();
+                    for l in 0..num_lanes {
+                        let lane_w = &seg_slice[l * stride..l * stride + r.system.word_count];
+                        for m in &r.muls {
+                            mul_rows.extend([lane_w[m.a_word], lane_w[m.b_word], lane_w[m.lo_word], lane_w[m.hi_word]]);
+                        }
+                    }
+                }
+            }
+            laps.lap("sem zk: entry and region witnesses");
+            // 3. Write-once ADT arena: its words, read by the arena pointer link.
+            if let Some(a) = shape.arena {
+                if exec.arena_words.len() > 1usize << a.log_k {
+                    return Err(SemVmError::Prove("arena larger than its shape".into()));
+                }
+                let seg = layout.id("arena").ok_or_else(|| SemVmError::Layout("missing arena seg".into()))?;
+                data_words[layout.word_range(seg)][..exec.arena_words.len()].copy_from_slice(&exec.arena_words);
+            }
+
+            // 4. The sponge as word rows, one lane per hash op (zero messages pad the rest), read by
+            //    the hash pointer link; the regions batch proves them.
+            if let Some(lh) = shape.hash_log_instances {
+                let instances = 1usize << lh;
+                if exec.hash_ops.len() > instances {
+                    return Err(SemVmError::Prove("more hash ops than the sponge's instances".into()));
+                }
+                let msgs = (0..instances).map(|i| exec.hash_ops.get(i).map_or([0u64; 8], |op| op.0));
+                let seg = layout.id("keccak").ok_or_else(|| SemVmError::Layout("missing keccak seg".into()))?;
+                fill_keccak_zk_witness(self.hash_kind, &mut data_words[layout.word_range(seg)], msgs);
+            }
+
+            // 5. Aligned-sponge companion tables (rows of `keccak_zk_system`, proved by the regions
+            //    batch) and the optional `IntMulCo`.
+            self.fill_zk_companions(layout, &shape, &mut data_words)?;
+            if let Some(co) = &mul_co {
+                fill_intmul_rows(layout, &mul_rows, &mut data_words)?;
+                co.fill_mask(layout, &mut data_words, rng);
+            }
+
+            laps.lap("sem zk: arena, sponge, companion and multiplier witnesses");
+
+            if let Some(f) = tamper {
+                f(layout, &mut data_words);
+            }
+            for link in arena_link.iter().chain(&hash_link).chain(&exec_links) {
+                link.fill_pointers(layout, &mut data_words);
+            }
+            laps.lap("sem zk: pointers");
+            Ok(data_words)
+        };
 
         let wiring = self.build_zk_wiring(&plan, pub_stmt, &shape, fuel_envelope)?;
 
@@ -5966,13 +5968,16 @@ impl SemVmProgram {
 
         laps.lap("sem zk: wiring, shapes and opening plan");
 
-        let data_words = dsig_slab::zk::SecretWords::new(data_words);
         const MAX_GP_RETRIES: usize = 16;
         for _ in 0..MAX_GP_RETRIES {
+            let from = rng.again();
+            let data_words = fill_table(&mut rng)?;
+            let refill = || fill_table(&mut from.again()).expect("the table was filled once");
             let mut t = BinTranscript::new(schedule.protocol);
-            let mut sp = ZkSlabProver::commit_uniform_shared(
+            let mut sp = ZkSlabProver::commit_uniform_owned(
                 layout.clone(),
-                &data_words,
+                data_words,
+                &refill,
                 &shapes,
                 &stmt_bytes,
                 schedule.profile,
@@ -6026,8 +6031,8 @@ impl SemVmProgram {
             }
             let opening = match sp.open_uniform_encoded(opening_plan.wire, &mut t) {
                 Ok(o) => ZkSlabOpening::Uniform(o),
-                // Restart cleanly from the header (item #7): `rng` has advanced, so the next
-                // attempt draws fresh uniform words and bank pads and produces a new root.
+                // Restart from the header: `rng` has advanced, so the next attempt draws fresh
+                // uniform words and bank pads and produces a new root.
                 Err(ZkSlabError::GeneralPosition) => continue,
                 Err(e) => return Err(SemVmError::Prove(format!("zk open: {e:?}"))),
             };

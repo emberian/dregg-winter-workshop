@@ -3498,6 +3498,10 @@ fn bit_round_evals<E: ChallengeField>(acc: &[E], tau_j: &[E], rho: &[E]) -> [E; 
 /// of them, where a round on the tables reads half of the round's before. The unit tests' regions
 /// take both ways.
 const WORD_ROUND_ROWS: usize = if cfg!(test) { 1 << 5 } else { 1 << 22 };
+/// Bytes of a region's column up to which a dense region keeps the tables of the round before last for its
+/// next fold. Longer ones are given back: kept, every region's first tables (`480 MiB` for `2^22` rows) and
+/// half as much again would lie in memory to the last round, where the rounds need half as much each time.
+const SPARE_COLUMN_BYTES: usize = 1 << 21;
 /// Words a packed row may grow to in those rounds (a byte table of `80 KiB` each).
 const WORD_ROUND_WEIGHTS: usize = 16;
 
@@ -3654,7 +3658,8 @@ struct DenseRegion<'a, E: ChallengeField> {
     cur_t: [E; 3],
     /// The current round's message `sum_x e(X, x) q(X, x)` at the nodes `0..=3`.
     msg: [E; 4],
-    /// The tables of the round before last, written again by the next fold ([`Self::bind`]).
+    /// The tables of the round before last, written again by the next fold ([`Self::bind`]) if they are
+    /// short ([`SPARE_COLUMN_BYTES`]).
     spare: [Vec<E>; 3],
 }
 
@@ -3995,9 +4000,9 @@ impl<'a, E: ChallengeField> DenseRegion<'a, E> {
         let live = [true, true, has_c];
         let tables_out = live.iter().filter(|&&l| l).count();
         dsig_field::traffic::stream(src_bytes, tables_out * h * BIN_EXT_BYTES);
-        // The tables of the round before last are written again: a round's tables are at most
-        // half theirs, so after the second fold no round allocates (fresh tables each round cost
-        // page faults that grow with the threads).
+        // Short tables of the round before last are written again: a round's tables are at most half
+        // theirs, so no later round allocates (fresh tables each round cost page faults that grow with the
+        // threads).
         let mut out: [Vec<E>; 3] = core::array::from_fn(|i| {
             let mut v = core::mem::take(&mut self.spare[i]);
             v.clear();
@@ -4097,7 +4102,7 @@ impl<'a, E: ChallengeField> DenseRegion<'a, E> {
             }
         }
         if let DenseTables::Field(old) = core::mem::replace(&mut self.tables, DenseTables::Field(out)) {
-            self.spare = old;
+            self.spare = if old[0].len() * E::BYTES <= SPARE_COLUMN_BYTES { old } else { Default::default() };
         }
         if has_next {
             self.set_message(sums);

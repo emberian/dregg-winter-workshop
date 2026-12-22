@@ -26,6 +26,9 @@ pub struct Traffic {
     /// The process's resident bytes at the later snapshot, and the most there had been by then
     /// ([`resident`]).
     pub resident: [u64; 2],
+    /// Bytes of the large tables in existence at the later snapshot, and the most there had been by then
+    /// ([`crate::arena::live_bytes`]).
+    pub tables: [u64; 2],
 }
 
 impl Traffic {
@@ -38,6 +41,7 @@ impl Traffic {
             instructions: self.instructions.wrapping_sub(earlier.instructions),
             ops: core::array::from_fn(|i| self.ops[i].wrapping_sub(earlier.ops[i])),
             resident: self.resident,
+            tables: self.tables,
         }
     }
 }
@@ -55,7 +59,7 @@ impl core::fmt::Display for Traffic {
         }
         if self.resident[1] > 0 {
             let gb = |b: u64| b as f64 / (1u64 << 30) as f64;
-            write!(f, "; resident {:.2} GiB, peak {:.2} GiB", gb(self.resident[0]), gb(self.resident[1]))?;
+            write!(f, "; tables {:.2} GiB, peak {:.2} GiB; resident {:.2} GiB, peak {:.2} GiB", gb(self.tables[0]), gb(self.tables[1]), gb(self.resident[0]), gb(self.resident[1]))?;
         }
         Ok(())
     }
@@ -90,6 +94,10 @@ pub fn snapshot() -> Traffic {
         instructions: instructions(),
         ops: crate::opcount::snapshot(),
         resident: resident(),
+        #[cfg(feature = "std")]
+        tables: crate::arena::live_bytes(),
+        #[cfg(not(feature = "std"))]
+        tables: [0; 2],
     };
     #[cfg(not(target_has_atomic = "64"))]
     Traffic::default()

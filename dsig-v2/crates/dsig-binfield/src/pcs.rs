@@ -2009,6 +2009,13 @@ fn commit_by_parts(params: &BinPcsParams, mut table: Buf<GF2_64>, keep: bool) ->
     BinProverState { params: params.clone(), commitment, coeffs: table, code0: Buf::empty(), code_parts, tree0: Some(tree0), accel: None }
 }
 
+/// Whether a prover state of `params` keeps the coefficients and the code from the commitment to the opening
+/// ([`BinProverState::set_aside`]); where it does not, tables of the committed size do not fit beside each
+/// other in the memory the proof is meant to take.
+pub fn keeps_code(params: &BinPcsParams) -> bool {
+    params.word_vars + params.log_inv_rate <= KEPT_CODE_BITS || !params.uses_keccak_merkle() && ACTIVE_BINPCS_ACCEL.with(|slot| slot.borrow().is_some())
+}
+
 /// [`commit`] of a table that is not needed after: where the code is made by parts, its buffer
 /// becomes the coefficients', else it is zeroed and given back.
 pub fn commit_owned(params: &BinPcsParams, mut table: Buf<GF2_64>) -> (BinCommitment, BinProverState) {

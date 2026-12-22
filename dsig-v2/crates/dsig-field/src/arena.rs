@@ -12,7 +12,8 @@
 //! then each fault may also stall in compaction: the reason not to fault a page twice).
 //!
 //! The pool does not raise the process's peak: before it maps, it unmaps what would take the blocks
-//! in use and the pool together past the most that were ever in use at once. It keeps at most
+//! in use and the pool together past the most that were ever in use at once. A table written while
+//! another's pages are given back ([`zeroed_in_place_of`]) does not count beside it. It keeps at most
 //! `DSIG_ARENA_RETAIN_MB` MiB: by default 8192 where the allocator shares the pool (below), else 1024,
 //! since there the tables that follow are the system's and the pool's pages would lie beside them.
 //! Smaller buffers go to the allocator and back.
@@ -168,13 +169,21 @@ fn unmap_pages(at: usize, len: usize) {
 /// zero: cut from the pool, or a new one. `None` when the system gives none.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn take_block(cap: usize) -> Option<(NonNull<u8>, bool)> {
-    let mut pool = pool();
-    if let Some(at) = pool.cut(cap) {
-        return Some((NonNull::new(at as *mut u8)?, false));
+    let block = pool().cut(cap);
+    match block {
+        Some(at) => Some((NonNull::new(at as *mut u8)?, false)),
+        None => map_block(cap, 0),
     }
+}
+
+/// A new mapping of `cap` bytes, written while `leaving` bytes of blocks in use are given back page by page
+/// ([`zero_and_release`]): the most in use at once is counted without them.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn map_block(cap: usize, leaving: usize) -> Option<(NonNull<u8>, bool)> {
+    let mut pool = pool();
     pool.live += cap;
-    pool.peak = pool.peak.max(pool.live);
-    let keep = pool.peak - pool.live;
+    pool.peak = pool.peak.max(pool.live.saturating_sub(leaving));
+    let keep = pool.peak.saturating_sub(pool.live);
     let old = pool.shed(keep);
     drop(pool);
     old.into_iter().for_each(|(at, len)| unmap_pages(at, len));
@@ -191,7 +200,8 @@ pub(crate) fn give_block(ptr: NonNull<u8>, cap: usize) {
     let limit = retain_limit();
     let mut pool = pool();
     pool.put(ptr.as_ptr() as usize, cap);
-    let old = pool.shed(limit);
+    let keep = limit.min(pool.peak.saturating_sub(pool.live));
+    let old = pool.shed(keep);
     drop(pool);
     old.into_iter().for_each(|(at, len)| unmap_pages(at, len));
 }
@@ -201,6 +211,11 @@ pub(crate) fn give_block(ptr: NonNull<u8>, cap: usize) {
 pub(crate) fn take_block(cap: usize) -> Option<(NonNull<u8>, bool)> {
     // SAFETY: the layout has a nonzero size.
     NonNull::new(unsafe { std::alloc::GlobalAlloc::alloc_zeroed(&std::alloc::System, layout(cap)) }).map(|b| (b, true))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn map_block(cap: usize, _leaving: usize) -> Option<(NonNull<u8>, bool)> {
+    take_block(cap)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -232,6 +247,34 @@ fn give(ptr: NonNull<u8>, cap: usize) {
 /// The bytes the pool holds in free blocks.
 pub fn retained_bytes() -> usize {
     pool().retained
+}
+
+/// The bytes of the pool's blocks in use, now and the most there ever were: the large tables that exist,
+/// whatever free pages the process keeps resident beside them.
+pub fn live_bytes() -> [u64; 2] {
+    let pool = pool();
+    [pool.live as u64, pool.peak as u64]
+}
+
+/// Zero `words` and, on Linux, give the whole huge pages they cover back to the system, though their
+/// buffer lives on: a table read for the last time piece by piece leaves memory piece by piece. A later
+/// write to such a page maps it again.
+pub fn zero_and_release(words: &mut [u64]) {
+    #[cfg(target_os = "linux")]
+    {
+        let base = words.as_mut_ptr() as usize;
+        let from = base.next_multiple_of(HUGE).min(base + 8 * words.len());
+        let to = ((base + 8 * words.len()) / HUGE * HUGE).max(from);
+        let (head, tail) = ((from - base) / 8, (to - base) / 8);
+        // SAFETY: whole pages inside `words`, which are private anonymous memory (every allocator's large
+        // blocks on Linux) and borrowed mutably; after the advice they read as zeros.
+        if to > from && unsafe { libc::madvise(from as *mut libc::c_void, to - from, libc::MADV_DONTNEED) } == 0 {
+            words[..head].fill(0);
+            words[tail..].fill(0);
+            return;
+        }
+    }
+    words.fill(0);
 }
 
 /// A buffer of `len` values in an arena block, given back to the pool when dropped.
@@ -326,6 +369,27 @@ impl<T: Copy + PartialEq> PartialEq for Buf<T> {
 }
 
 impl<T: Copy + Eq> Eq for Buf<T> {}
+
+/// `n` values of zero bytes, for a table written while `leaving` bytes of other tables are given back page
+/// by page ([`zero_and_release`]). A large one is new from the system, whose pages come as they are written.
+///
+/// # Safety
+/// Zero bytes are a value of `T`.
+pub unsafe fn zeroed_in_place_of<T: Copy>(n: usize, leaving: usize) -> Buf<T> {
+    let bytes = n.checked_mul(core::mem::size_of::<T>()).expect("arena buffer size");
+    let cap = capacity(bytes);
+    let mut out = if bytes >= HUGE {
+        let (block, _) = map_block(cap, leaving).unwrap_or_else(|| handle_alloc_error(layout(cap)));
+        Buf { ptr: block.cast(), len: 0, cap }
+    } else {
+        let mut out = Buf::with_room(n);
+        out.room(n).fill(MaybeUninit::zeroed());
+        out
+    };
+    // SAFETY: the bytes are zero, which the caller says is a value.
+    unsafe { out.set_len(n) };
+    out
+}
 
 /// Fill `part` with `value`; the filled slice.
 fn init<T: Copy>(part: &mut [MaybeUninit<T>], value: T) -> &mut [T] {
@@ -458,6 +522,25 @@ mod tests {
             assert!(p.free.windows(2).all(|w| w[0].0 + w[0].1 < w[1].0), "step {step}: in order, neighbours joined");
             assert!(p.free.iter().all(|&(a, n)| held.iter().all(|&(b, m)| a + n <= b || b + m <= a)), "free or held");
         }
+    }
+
+    /// A table's words are zero wherever its released range starts and ends, the rest are as they were, and
+    /// it can be written again; a table made in its place starts at zero.
+    #[test]
+    fn released_words_are_zero_and_the_others_stay() {
+        let n = 5 * HUGE / 8 + 77;
+        for (from, to) in [(0, n), (1, n - 1), (3 * HUGE / 8, 4 * HUGE / 8), (HUGE / 8 - 5, 2 * HUGE / 8 + 5), (9, 9), (10, 40)] {
+            let mut v: Vec<u64> = (1..=n as u64).collect();
+            zero_and_release(&mut v[from..to]);
+            // SAFETY: zero is a `u64`.
+            let mut next: Buf<u64> = unsafe { zeroed_in_place_of(n, 8 * (to - from)) };
+            assert!(next.iter().all(|&w| w == 0));
+            assert!(v.iter().enumerate().all(|(i, &w)| w == if (from..to).contains(&i) { 0 } else { i as u64 + 1 }), "{from}..{to}");
+            v[from..to].fill(7);
+            next[n - 1] = 1;
+            assert!(v[from..to].iter().all(|&w| w == 7) && next[n - 1] == 1);
+        }
+        assert!(retained_bytes() <= retain_limit());
     }
 
     #[test]
