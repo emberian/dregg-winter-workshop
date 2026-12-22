@@ -9,7 +9,7 @@ import SailBridge.Free
 
 1. normalises `seq run σ` (the model's effect tree run by lean-sail's sequential interpreter,
    `seq`) for a Sail state `σ` holding a specification state `s` (`Agrees σ s`, `PcAgrees σ s`,
-   `ZcaOff σ`, `LandingPadsOff σ`) with one fixed simp recipe to `.ok RETIRE_SUCCESS σ'`;
+   `ZcaOn σ`, `LandingPadsOff σ`) with one fixed simp recipe to `.ok RETIRE_SUCCESS σ'`;
 2. reads `σ'` and reifies it into a `Sem`: an integer-register write `setX σ rd v` becomes
    `write := some (rd, t)`, where `t : Term` is found by matching `v` against the normal forms of
    the table's own operator codes (`Op1`, `Op2`, every constructor, enumeration arguments
@@ -631,6 +631,7 @@ def memAccessPath : Array Name :=
     ``LeanRV64D.Functions.write_kind_of_flags, ``LeanRV64D.Functions.write_ram_ea,
     ``LeanRV64D.Functions.mem_write_value, ``LeanRV64D.Functions.mem_write_value_meta,
     ``LeanRV64D.Functions.mem_write_value_priv_meta, ``LeanRV64D.Functions.checked_mem_write,
+    ``LeanRV64D.Functions.plat_reservation_invalidate_on_same_hart_store,
     ``LeanRV64D.Functions.write_ram, ``RvLift.SailBridge.seq_sail_mem_write,
     ``RvLift.SailBridge.vecbytes_to_bytes_le_1, ``RvLift.SailBridge.vecbytes_to_bytes_le_2,
     ``RvLift.SailBridge.vecbytes_to_bytes_le_4, ``RvLift.SailBridge.vecbytes_to_bytes_le_8,
@@ -1090,7 +1091,7 @@ open Lean Meta Elab Command Derive in
     withLocalDeclD `s (mkConst ``RvLift.Isa.State) fun s =>
     withLocalDeclD `h (mkApp2 (mkConst ``RvLift.SailBridge.Agrees) σ s) fun h =>
     withLocalDeclD `hpc (mkApp2 (mkConst ``RvLift.SailBridge.PcAgrees) σ s) fun hpc =>
-    withLocalDeclD `hz (mkApp (mkConst ``RvLift.SailBridge.ZcaOff) σ) fun hz =>
+    withLocalDeclD `hz (mkApp (mkConst ``RvLift.SailBridge.ZcaOn) σ) fun hz =>
     withLocalDeclD `hl (mkApp (mkConst ``RvLift.SailBridge.LandingPadsOff) σ) fun hl =>
     withLocalDeclD `m (mkApp (mkConst ``BitVec) (mkNatLit 64)) fun m =>
     withLocalDeclD `c (mkApp (mkConst ``BitVec) (mkNatLit 64)) fun c =>

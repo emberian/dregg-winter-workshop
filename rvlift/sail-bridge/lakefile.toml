@@ -3,7 +3,7 @@ version = "0.1.0"
 defaultTargets = ["SailBridge"]
 
 # RvLift.Isa (../lean) against the Lean model generated from the official Sail RISC-V model
-# (LeanRV64D: RV64IMA, Zicsr, Zifencei, Zicntr, S, U, H, regenerated at Lean v4.37.0-rc2 in the
+# (LeanRV64D: RV64IMA, Zca, Zicsr, Zifencei, Zicntr, Sstc, S, U, H, regenerated at Lean v4.37.0-rc2 in the
 # workshop's fork of sail-riscv-lean). Build it on hbox only: the model takes about 6 minutes
 # and 2 GB cold.
 [[lean_lib]]
@@ -13,7 +13,7 @@ globs = ["SailBridge.+"]
 [[require]]
 name = "Lean_RV64D"
 git = "https://github.com/emberian/sail-riscv-lean"
-rev = "8780b064cff7db97f7909a2ebc29fbb9c55392a8"
+rev = "a7a09d26d80002b4158cbac88c1c86efeaa31a4d"
 
 [[require]]
 name = "rvLift"

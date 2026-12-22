@@ -8,11 +8,11 @@ taken branch overwrites `nextPC` (`jump_to` → `set_next_pc`), and `step` then 
 `nextPC` into `PC`. `PcAgrees σ s` is that pre-execute state: `PC = s.pc`,
 `nextPC = s.pc + 4`; `RetiresPc` concludes `nextPC = (exec i s).pc`.
 
-Sail's `jump_to` depends on the configuration: a target with bit 1 set traps unless the
-compressed extension Zca is enabled, and JALR first updates the Zicfilp landing-pad
-state. RvLift.Isa has IALIGN = 32 and no landing pads, so the derived theorems assume
-`ZcaOff σ` and `LandingPadsOff σ`. In this model's configuration neither Zca nor Zicfilp
-is supported, and `zcaOff` and `landingPadsOff` prove both for every state.
+Sail's `jump_to` asserts that a target's bit 0 is clear, and traps on bit 1 only when the
+compressed extension Zca is disabled. This model's configuration supports Zca, so it is enabled
+exactly when `misa.C = 1`: `ZcaOn σ`, from `zcaOn_of_misa`, a fact of a region (`misa` is a
+constant of a guest that never writes it). JALR also updates the Zicfilp landing-pad state;
+the configuration does not support Zicfilp, and `landingPadsOff` proves it off for every state.
 -/
 
 open Sail LeanRV64D LeanRV64D.Functions RvLift.Isa
@@ -22,12 +22,14 @@ namespace RvLift.SailBridge
 def PcAgrees (σ : SState) (s : State) : Prop :=
   σ.regs.get? Register.PC = some s.pc ∧ σ.regs.get? Register.nextPC = some (s.pc + 4)
 
-def ZcaOff (σ : SState) : Prop := seq (currentlyEnabled .Ext_Zca) σ = .ok false σ
+/-- Compressed instructions are enabled in `σ`. -/
+def ZcaOn (σ : SState) : Prop := seq (currentlyEnabled .Ext_Zca) σ = .ok true σ
 def LandingPadsOff (σ : SState) : Prop := seq (currentlyEnabled .Ext_Zicfilp) σ = .ok false σ
 
-theorem zcaOff (σ : SState) : ZcaOff σ := by
-  simp [ZcaOff, currentlyEnabled, hartSupports, andM, toBool, Sail.ArchSem.FreeM.bind, seq_bind, seq_freeBind, seq_pure, bind,
-    EStateM.bind, pure, EStateM.pure]
+theorem zcaOn_of_misa {σ : SState} {m : BitVec 64} (h : σ.regs.get? Register.misa = some m)
+    (hC : _get_Misa_C m = 1#1) : ZcaOn σ := by
+  simp [ZcaOn, currentlyEnabled, hartSupports, andM, toBool, Sail.ArchSem.FreeM.bind, seq_bind, seq_freeBind, seq_pure, bind,
+    EStateM.bind, pure, EStateM.pure, readReg_eq h, hC, LeanRV64D.not]
 
 theorem landingPadsOff (σ : SState) : LandingPadsOff σ := by
   simp [LandingPadsOff, currentlyEnabled, hartSupports, andM, toBool, Sail.ArchSem.FreeM.bind, seq_bind, seq_freeBind, seq_pure,
@@ -59,14 +61,14 @@ theorem access_aligned {t : BitVec 64} (ht : aligned4 t = true) :
   · rw [show (t.toNat >>> 1 % 2 == 1) = false by
       rw [beq_eq_false_iff_ne, Nat.shiftRight_eq_div_pow]; omega]; rfl
 
-/-- Sail's `jump_to` an aligned target, with Zca off: `nextPC := target`, retire. -/
-theorem jump_to_eq (σ : SState) (t : BitVec 64) (hz : ZcaOff σ) (ht : aligned4 t = true) :
+/-- Sail's `jump_to` an aligned target, with Zca on: `nextPC := target`, retire. -/
+theorem jump_to_eq (σ : SState) (t : BitVec 64) (hz : ZcaOn σ) (ht : aligned4 t = true) :
     seq (jump_to t) σ = .ok (.Retire_Success ()) { σ with regs := σ.regs.insert Register.nextPC t } := by
   obtain ⟨h0, h1⟩ := access_aligned ht
-  simp only [ZcaOff] at hz
+  simp only [ZcaOn] at hz
   simp [jump_to, ext_control_check_pc, SailME.run, Sail.ArchSem.PreSail.PreSailME.run, h0, h1,
     sail_assert, Sail.ArchSem.PreSail.sail_assert, bit_to_bool, bool_bit_backwards, andM, toBool,
-    currentlyEnabled, hartSupports, liftM, monadLift, MonadLift.monadLift,
+    hz, LeanRV64D.not, liftM, monadLift, MonadLift.monadLift,
     Sail.ArchSem.PreSail.instMonadLiftPreSailMPreSailME, Sail.ArchSem.PreSail.instMonadLiftPreSailMPreSailME.lift,
     bind, Sail.ArchSem.FreeM.bind, pure, set_next_pc, writeReg, Sail.ArchSem.PreSail.writeReg, seq_bind, seq_freeBind, seq_pure, seq_impure_regWrite,
     writeReg_eq, EStateM.bind, EStateM.pure, redirect_callback, sail_branch_announce, RETIRE_SUCCESS]
