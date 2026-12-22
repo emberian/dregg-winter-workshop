@@ -120,7 +120,7 @@ root = "PaymentBook"
 # Emitters at the package root that no executable target named before.
 [[lean_lib]]
 name = "PanZkTools"
-roots = ["Pool5EvmPortsEmit", "Pool5Emit", "ZkLeanSlabEmit", "ZkLeanUpgradeEmit", "Jsp2PlanEmit"]
+roots = ["Pool5EvmPortsEmit", "Pool5Emit", "ZkLeanSlabEmit", "ZkLeanUpgradeEmit", "ZkLeanVkRefineEmit", "Jsp2PlanEmit"]
 
 # Every Pool5 program dreggference-wire ships (crates/dreggference-wire/artifacts):
 # `lake exe pool5-emit OUTDIR`, then compare each with its gzip-compressed copy.
@@ -144,6 +144,12 @@ root = "ZkLeanSlabEmit"
 [[lean_exe]]
 name = "zklean-upgrade-emit"
 root = "ZkLeanUpgradeEmit"
+
+# The verifier-key refinement statements of PanZk.ZkLean.VkRefinement (crates/panzk-zkvm/artifacts):
+# `lake exe zklean-vkrefine-emit OUTDIR`; `--diagnose` names the private lemma ZkLean cannot certify.
+[[lean_exe]]
+name = "zklean-vkrefine-emit"
+root = "ZkLeanVkRefineEmit"
 
 # The gates of the recursive keys in dsig-sheetpan/descriptors (PanZk.Zkvm.CycleCounter):
 # `lake exe cycle-gate-emit ../../dsig-v2/crates/dsig-sheetpan/descriptors`.

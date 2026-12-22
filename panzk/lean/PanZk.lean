@@ -205,7 +205,9 @@ import PanZk.ZkLean.Teeth
 import PanZk.ZkLean.SlabEmit
 import PanZk.ZkLean.SlabWitness
 import PanZk.ZkLean.LeanExport
+import PanZk.ZkLean.LeanProver
 import PanZk.ZkLean.UpgradeFloor
+import PanZk.ZkLean.VkRefinement
 import PanZk.ZkLean.SemVmBook
 import PanZk.Authmesh.CapFoldSlabEmit
 import PanZk.Authmesh.Decision

@@ -10,7 +10,8 @@ certificate prover (`PanZk.ZkLean.Prover`) and `flatten`.
   inductive blocks (whose recursors ZkLean synthesizes; each synthesized recursor type is
   compared with the recursor Lean generated, so Lean's `casesOn` and recursor applications mean
   the same thing in both kernels), definitions (`casesOn` included) and theorems. Axioms, opaque
-  constants, quotients, nested inductives and string literals are refused.
+  constants, quotients, nested inductives and string literals are refused. A `Nat` literal is
+  lowered to its numeral `Nat.succ (… Nat.zero)`, which the Lean kernel identifies with it.
 * **The interface.** The constants a floor declares public (`iface`) and everything they use are
   declared first; then the environment is sealed. A proof that needs any other public constant
   is refused, so the public statement depends on the floor alone.
@@ -112,7 +113,11 @@ partial def trExpr (ps : LParams) (slots : List Lean.Name) (depth : Nat) : Lean.
   | .forallE _ t b _ => return .forallE (← trExpr ps slots depth t) (← trExpr ps slots (depth + 1) b)
   | .letE _ t v b _ =>
     return .letE (← trExpr ps slots depth t) (← trExpr ps slots depth v) (← trExpr ps slots (depth + 1) b)
-  | .lit (.natVal n) => pure (.lit (.natVal n))
+  | .lit (.natVal n) => do
+    -- the flat tables hold no literal kind: a literal is the numeral `Nat.succ (… Nat.zero)`
+    let z ← declare ``Nat.zero
+    let s ← declare ``Nat.succ
+    return n.fold (fun _ _ e => .app (.const s []) e) (.const z [])
   | .lit (.strVal _) => fail "string literal"
   | .mdata _ e => trExpr ps slots depth e
   | .proj s i e => do
