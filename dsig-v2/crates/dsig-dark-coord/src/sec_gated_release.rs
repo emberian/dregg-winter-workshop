@@ -3,9 +3,14 @@
 //!
 //! **Status, 2026-12-22: the `DRGWIBE1` mode in this file is retired.** Its partial decryptions
 //! leak information about the master secret (see the note at its section), its noise budget was
-//! never proved, and it is not identity-based. It is superseded by the threshold slot-key
-//! encapsulation `pqtr-tske`. Do not build on it. The bounded `SecGatedRelease` mode is not
-//! affected by that leak.
+//! never proved, and it is not identity-based. Do not build on it. It has no drop-in successor:
+//! - encryption to an identity that the sender chooses freely is the threshold identity-based
+//!   scheme `pqtr-c1` (research code; at least four seats);
+//! - where the sender's deposit is recorded on a chain anyway, a per-ticket ML-KEM key of
+//!   `pqtr-sched`, released to the claimant's own key, serves with any threshold over any seats;
+//! - `pqtr-tske` gives per-slot keys for a BFT committee of `3f + 1` validators and is neither
+//!   identity-based nor usable with three seats.
+//! The bounded `SecGatedRelease` mode is not affected by that leak.
 //!
 //! # Cryptographic Architecture
 //!
@@ -3785,7 +3790,8 @@ fn compute_siv_tag(sym_key: &[u8; 32], header_digest: &[u8; 32], plaintext: &[u8
 // Unbounded-User (`Q = inf`) `(t, N)` Threshold Blind Witness-KEM (`DRGWIBE1`)
 // ===============================================================================================
 //
-// RETIRED, 2026-12-22. `DRGWIBE1` is kept for reference only and is superseded by `pqtr-tske`.
+// RETIRED, 2026-12-22. `DRGWIBE1` is kept for reference only. It has no drop-in successor; the
+// module header lists what replaces it for which use (`pqtr-c1`, a `pqtr-sched` ticket key).
 // Known defects, none of them fixed here: a seat's partial decryption gives the secret-dependent
 // term modulo the numerator of its Lagrange coefficient (stated by the test
 // `drgwibe1_a_partial_decryption_gives_the_secret_term_modulo_its_lagrange_numerator`); the

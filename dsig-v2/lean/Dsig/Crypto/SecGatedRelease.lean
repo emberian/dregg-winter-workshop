@@ -6,7 +6,8 @@ import Dsig.Prelude.ProbabilisticRelationalHoare
 # `Dsig.Crypto.SecGatedRelease` — Mechanized Soundness, `O(1)` Multi-Payload Homomorphism, Identifiable Abort & `pRHL` IND-CPA Reduction for Dealer-Free `(t, N)` Module-LWE Condition-Gated Release
 
 **Status, 2026-12-22:** the `DRGWIBE1` mode of the same Rust module is retired (it leaks through
-partial decryptions and is superseded by `pqtr-tske`). This file concerns the bounded mode only.
+partial decryptions and has no drop-in successor; see the Rust module's header). This file concerns the
+bounded mode only.
 
 **Status, 2026-12-21: this file models a design the Rust no longer has.**
 `sec_gated_release.rs` shares each dealer's secret by Shamir over `F_{p61}` with uniform
