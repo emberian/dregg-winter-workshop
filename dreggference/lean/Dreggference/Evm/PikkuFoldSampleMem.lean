@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dreggference.Evm.PikkuFoldSampleDraw
 
-/-! Exact byte memory rules for the sampling loops. -/
+/-! Exact byte memory rules for the verifier loops and nested calls. -/
 
 namespace Dreggference.Evm.PikkuFoldSeam.Reference.C80
 open Jaune Dreggference.Evm EvmDsl Straight
@@ -39,11 +39,12 @@ structure Env where
   ctx : CallContext
   w : World
   d : Nat
+  rank : Nat
 
 def Holds (e : Env) (p : Mem → Prop) (s : Frame.State) :=
   ∃ F, p F ∧ Line e.w F [] s
 
-abbrev Triple (e : Env) := EvmHoare pikkuFoldVerifierProg.fns e.ctx 17 e.d
+abbrev Triple (e : Env) := EvmHoare pikkuFoldVerifierProg.fns e.ctx e.rank e.d
 abbrev Step (e : Env) (F G : Mem) (a : EvmStmt) :=
   Triple e (Line e.w F []) (Line e.w G []) (Accepts False) a
 abbrev Exec (e : Env) (P Q : Mem → Prop) (a : EvmStmt) :=
@@ -115,13 +116,13 @@ theorem chain {A B C : Frame.State → Prop} {xs : List EvmStmt} {y : EvmStmt}
     cases xs with
     | nil => exact hoare_seq ha hb
     | cons z zs =>
-      let M := fun u => ∃ t, A t ∧ evalStmt pikkuFoldVerifierProg.fns e.ctx 17 x e.d t = .cont u
+      let M := fun u => ∃ t, A t ∧ evalStmt pikkuFoldVerifierProg.fns e.ctx e.rank x e.d t = .cont u
       have h1 : Triple e A M (Accepts False) x := by
         intro t ht
         have h := ha t ht
         change (match evalStmt _ _ _ (.seq x (seqList (z::zs))) _ t with
           | .cont u => B u | .halt o => Accepts False o) at h
-        cases eq : evalStmt pikkuFoldVerifierProg.fns e.ctx 17 x e.d t with
+        cases eq : evalStmt pikkuFoldVerifierProg.fns e.ctx e.rank x e.d t with
         | cont u => exact ⟨t,ht,eq⟩
         | halt o => simpa only [evalStmt,eq] using h
       have h2 : Triple e M B (Accepts False) (seqList (z::zs)) := by

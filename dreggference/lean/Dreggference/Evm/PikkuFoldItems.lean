@@ -43,7 +43,7 @@ theorem sample_run (e : Env) (F : Mem) (s t : Nat)
 
 theorem items_refine (ctx : CallContext) (w : World) : ItemsRefine ctx w := by
   intro k _ _ F table seed nonce d
-  have h := sample_run ⟨ctx,w,d⟩ F (replay ctx.calldata k).seed (nonceOf ctx.calldata k)
+  have h := sample_run ⟨ctx,w,d,17⟩ F (replay ctx.calldata k).seed (nonceOf ctx.calldata k)
     seed nonce table
   exact hoare_weaken (fun _ p => p)
     (fun _ ⟨T,⟨xs,eq,ht⟩,l⟩ => ⟨T,xs,eq,ht,l⟩) (fun _ p => p) h
