@@ -348,6 +348,10 @@ fn weight_streams<E: ChallengeField>(streams: &[Option<(usize, usize, StreamingE
 /// Word variables bound off the terms' banks before the tables are written: a block is
 /// `2^STAGE_VARS` words. Eight byte tables of `2^(6 + STAGE_VARS)` weights (640 KiB) stay in L2.
 const STAGE_VARS: usize = 3;
+/// `log2` of the entries the word rounds' dense tables start with at most (`640 MiB` for each of the
+/// two at `GF(2^320)`): a larger table binds more variables off the banks first, twice
+/// [`STAGE_VARS`] at most.
+const DENSE_WORD_VARS: usize = if cfg!(test) { 8 } else { 24 };
 
 /// A term's banks over blocks of `2^k` words: block `h0 + i` (`i < blocks`) has the row weight
 /// `hi[i]` (`eq(point[k..kt], i)`, or `1` for a support inside one block), and
@@ -826,7 +830,8 @@ fn prove_claim_batch_core<'a, V: ClaimView + ?Sized, E: ChallengeField>(
     // the weight table `prod_j lane_j` and sum their scaled lane values.
     // Each term's banks over blocks of `2^k` words, in one pass over its support; its lanes are
     // their combination by `eq(point[..k], .)`.
-    let k = STAGE_VARS.min(nc - LANE_VARS);
+    let word_vars = nc - LANE_VARS;
+    let k = word_vars.saturating_sub(DENSE_WORD_VARS).clamp(STAGE_VARS, 2 * STAGE_VARS).min(word_vars);
     let mut phase = crate::slab::trace_enabled().then(crate::slab::PhaseTimer::start);
     let mut lap = |what: &str| {
         if let Some(p) = phase.as_mut() {

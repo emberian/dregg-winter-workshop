@@ -1408,7 +1408,11 @@ pub struct BinProverState {
     /// The committed polynomial's novel-basis (= multilinear monomial) coefficients (empty when
     /// `accel` holds a device-resident prover state).
     coeffs: Buf<GF2_64>,
+    /// The code in one piece, up to [`WHOLE_CODE_BITS`]; else empty.
     code0: Buf<GF2_64>,
+    /// A longer code's parts ([`PartEncoder`]), up to [`KEPT_CODE_BITS`]; a code past them is not
+    /// kept ([`BinProverState::fibers`] encodes the coefficients again).
+    code_parts: Vec<Buf<GF2_64>>,
     tree0: Option<BinMerkleTree>,
     accel: Option<AccelStateHandle>,
 }
@@ -1426,6 +1430,7 @@ impl BinProverState {
             commitment,
             coeffs: Buf::empty(),
             code0: Buf::empty(),
+            code_parts: Vec::new(),
             tree0: None,
             accel: Some(AccelStateHandle::insert(accel)),
         }
@@ -1435,6 +1440,28 @@ impl BinProverState {
         &self.commitment
     }
 
+    /// Between the commitment and the opening of a table whose code is not kept, give the
+    /// coefficients back too; nothing for a smaller table or a device's. The caller makes the
+    /// committed words again for the opening ([`Self::restore`]).
+    pub fn set_aside(&mut self) {
+        if self.accel.is_none() && self.code0.is_empty() && self.code_parts.is_empty() {
+            self.coeffs = Buf::empty();
+        }
+    }
+
+    /// Whether [`Self::set_aside`] gave the coefficients back.
+    pub fn is_aside(&self) -> bool {
+        self.accel.is_none() && self.coeffs.is_empty()
+    }
+
+    /// Take the committed words again, in code order. Other words than the committed ones make an
+    /// opening its verifier refuses.
+    pub fn restore(&mut self, mut words: Buf<GF2_64>) {
+        assert!(self.is_aside() && words.len() == 1 << self.params.word_vars, "the words of a table set aside");
+        mobius_gf64(&mut words);
+        self.coeffs = words;
+    }
+
     /// Stage 0's opening at the fiber indices `queries` (sorted, distinct).
     pub(crate) fn open_stage0<E: ChallengeField>(&self, queries: &[usize]) -> TreeOpening<E> {
         if let Some(accel) = &self.accel {
@@ -1442,12 +1469,34 @@ impl BinProverState {
             let o = accel.with(|a| a.open_stage0(queries));
             return TreeOpening { base_fibers: o.base_fibers, ext_fibers: Vec::new(), siblings: o.siblings };
         }
+        TreeOpening { base_fibers: self.fibers(queries), ext_fibers: Vec::new(), siblings: self.tree0.as_ref().expect("CPU tree0 present").open(queries) }
+    }
+
+    /// The code's fibers at the indices `queries`, in their order (any order, repeats kept): read
+    /// off the code where it was kept, else encoded again, a part at a time.
+    fn fibers(&self, queries: &[usize]) -> Vec<GF2_64> {
         let f0 = 1usize << self.params.fold_schedule[0];
-        let mut base_fibers = Vec::with_capacity(queries.len() * f0);
-        for &q in queries {
-            base_fibers.extend_from_slice(&self.code0[q * f0..(q + 1) * f0]);
+        let mut out = vec![GF2_64::ZERO; queries.len() * f0];
+        let mut read = |first: usize, code: &[GF2_64]| {
+            for (dst, &q) in out.chunks_exact_mut(f0).zip(queries) {
+                if let Some(at) = (q * f0).checked_sub(first).filter(|&at| at < code.len()) {
+                    dst.copy_from_slice(&code[at..at + f0]);
+                }
+            }
+        };
+        if !self.code0.is_empty() {
+            read(0, &self.code0);
+        } else if !self.code_parts.is_empty() {
+            self.code_parts.iter().enumerate().for_each(|(i, part)| read(i * part.len(), part));
+        } else {
+            let encoder = PartEncoder::new(&self.params);
+            for part in 0..1usize << (self.params.word_vars + self.params.log_inv_rate - encoder.p) {
+                if queries.iter().any(|&q| (q * f0) >> encoder.p == part) {
+                    read(part << encoder.p, &encoder.encode(&self.coeffs, part, None));
+                }
+            }
         }
-        TreeOpening { base_fibers, ext_fibers: Vec::new(), siblings: self.tree0.as_ref().expect("CPU tree0 present").open(queries) }
+        out
     }
 
     /// The `2^min(depth, height_0)` depth-`depth` Merkle canopy nodes for stage 0.
@@ -1708,6 +1757,8 @@ pub fn commit_with_accelerator(
 ///
 /// The coefficients are never bit-reversed in memory and the codeword's first pass is the
 /// second chain. Both tables come from the arena ([`arena`]). Smaller shapes run the composition.
+///
+/// For codes of at most `2^`[`WHOLE_CODE_BITS`] words; [`commit_by_parts`] commits the longer ones.
 fn commit_tables(params: &BinPcsParams, words: &[u64]) -> (Buf<GF2_64>, Buf<GF2_64>, BinMerkleTree) {
     let f0 = 1usize << params.fold_schedule[0];
     let m = params.word_vars;
@@ -1744,57 +1795,9 @@ fn commit_tables(params: &BinPcsParams, words: &[u64]) -> (Buf<GF2_64>, Buf<GF2_
     }
     trace.lap(format_args!("commit: words to coefficients, Moebius layers of the low {low} bits"));
 
-    struct Scratch {
-        /// The tile's eight columns, row-major: `cols[8 h + u]` is coefficient `(h << L) | (8 t + u)`.
-        cols: Vec<GF2_64>,
-        rev: Vec<GF2_64>,
-        a: Vec<GF2_64>,
-        b: Vec<GF2_64>,
-    }
-    // SAFETY: the second chain writes every block of the codeword (`bit_reverse` is a permutation
-    // of the `2^L` blocks) before anything reads it.
+    // SAFETY: the second chain writes every block of the codeword before anything reads it.
     let mut code0: Buf<GF2_64> = unsafe { arena::uninit(1 << d) };
-    {
-        let co = tile::Out::new(&mut coeffs);
-        let cw = tile::Out::new(&mut code0);
-        let line = 8 * word;
-        // SAFETY (all three steps): tile `t` alone reads and writes the words `8 t .. 8 t + 8` of
-        // every row of the coefficients, and the cache blocks `bit_reverse(8 t + u, L)` of the code.
-        let gather = tile::step("gather eight columns", rows * line, 0, |t, s: &mut Scratch| {
-            // The rows are a page or more apart, where no hardware prefetcher follows.
-            const AHEAD: usize = 24;
-            for (h, dst) in s.cols.chunks_exact_mut(8).enumerate() {
-                if h + AHEAD < rows {
-                    tile::prefetch(unsafe { co.range(((h + AHEAD) << low) | (8 * t), 8) }.as_ptr());
-                }
-                dst.copy_from_slice(unsafe { co.range((h << low) | (8 * t), 8) });
-            }
-        });
-        let moebius = tile::step("Moebius layers of the high bits", 0, 0, |_, s: &mut Scratch| mobius_layers(&mut s.cols, 8));
-        let store = tile::step("store", 0, rows * line, |t, s: &mut Scratch| {
-            for (h, src) in s.cols.chunks_exact(8).enumerate() {
-                tile::stream_copy(unsafe { co.range((h << low) | (8 * t), 8) }, src);
-            }
-            tile::stream_fence();
-        });
-        let encode = tile::step("bit reversal and the transform's cache blocks", 0, 8 * (word << c), |t, s: &mut Scratch| {
-            for u in 0..8 {
-                for (q, v) in s.rev.iter_mut().enumerate() {
-                    *v = s.cols[8 * bit_reverse(q, m - low) + u];
-                }
-                fft_cache_block(&s.rev, 0, d, m, low, &luts, &mut s.a, &mut s.b);
-                tile::stream_copy(unsafe { cw.range(bit_reverse(8 * t + u, low) << c, 1 << c) }, &s.a);
-            }
-            tile::stream_fence();
-        });
-        let scratch = || Scratch {
-            cols: vec![GF2_64::ZERO; 8 * rows],
-            rev: vec![GF2_64::ZERO; rows],
-            a: vec![GF2_64::ZERO; 1 << c],
-            b: vec![GF2_64::ZERO; 1 << c],
-        };
-        tile::run(row / 8, 1, scratch, &[&gather, &moebius, &store, &encode]);
-    }
+    cache_blocks(Columns::Transform(&mut coeffs), &mut code0, m, &luts);
     trace.lap(format_args!("commit: Moebius layers of the high {} bits, bit reversal, transform layers {low}..{m} in cache", m - low));
     // The tree's leaves are hashed as the transform's last pass writes each part of the code.
     let hash = params.merkle_hash();
@@ -1820,6 +1823,208 @@ fn commit_tables(params: &BinPcsParams, words: &[u64]) -> (Buf<GF2_64>, Buf<GF2_
     (coeffs, code0, tree0)
 }
 
+/// The coefficients [`cache_blocks`] reads by columns.
+enum Columns<'a> {
+    /// Before their Moebius layers of the high bits, which the pass runs and stores.
+    Transform(&'a mut [GF2_64]),
+    /// Finished, and folded over their high bits: coefficient `i < 2^m` is
+    /// `sum_k weights[k] coeffs[(k << m) | i]`, `weights[0] = 1`.
+    Folded { coeffs: &'a [GF2_64], weights: &'a [GF2_64] },
+}
+
+/// The transform's layers inside its cache blocks, for the `2^m` coefficients of `columns` on the
+/// `code.len()`-point domain of `luts`: eight columns a tile, as [`commit_tables`] describes. Writes
+/// every word of `code`.
+fn cache_blocks(columns: Columns<'_>, code: &mut [GF2_64], m: usize, luts: &[[[GF2_64; 256]; 4]]) {
+    struct Scratch {
+        /// The tile's eight columns, row-major: `cols[8 h + u]` is coefficient `(h << L) | (8 t + u)`.
+        cols: Vec<GF2_64>,
+        /// The columns of one summand of a fold.
+        part: Vec<GF2_64>,
+        rev: Vec<GF2_64>,
+        a: Vec<GF2_64>,
+        b: Vec<GF2_64>,
+    }
+    let d = code.len().trailing_zeros() as usize;
+    let (c, low) = (FFT_CACHE_BITS, d - FFT_CACHE_BITS);
+    let (rows, row) = (1usize << (m - low), 1usize << low);
+    let word = core::mem::size_of::<GF2_64>();
+    let line = 8 * word;
+    let (out, done, weights) = match columns {
+        Columns::Transform(coeffs) => (Some(tile::Out::new(coeffs)), &[][..], &[GF2_64::ONE][..]),
+        Columns::Folded { coeffs, weights } => (None, coeffs, weights),
+    };
+    assert!(weights[0] == GF2_64::ONE && (out.is_some() || done.len() == weights.len() << m), "the first summand as it is");
+    // SAFETY (all four steps): tile `t` alone reads and writes the words `8 t .. 8 t + 8` of
+    // every row of the coefficients, and the cache blocks `bit_reverse(8 t + u, L)` of the code.
+    let eight = |k: usize, h: usize, t: usize| -> &[GF2_64] {
+        let at = (k << m) | (h << low) | (8 * t);
+        match &out {
+            Some(co) => unsafe { co.range(at, 8) },
+            None => &done[at..at + 8],
+        }
+    };
+    let cw = tile::Out::new(code);
+    let gather = tile::step("gather eight columns", weights.len() * rows * line, 0, |t, s: &mut Scratch| {
+        // The rows are a page or more apart, where no hardware prefetcher follows.
+        const AHEAD: usize = 24;
+        for (k, &weight) in weights.iter().enumerate() {
+            let cols = if k == 0 { &mut s.cols } else { &mut s.part };
+            for (h, dst) in cols.chunks_exact_mut(8).enumerate() {
+                if h + AHEAD < rows {
+                    tile::prefetch(eight(k, h + AHEAD, t).as_ptr());
+                }
+                dst.copy_from_slice(eight(k, h, t));
+            }
+            if k > 0 {
+                crate::clmul::gf64_mul_add_slice(&mut s.cols, &s.part, weight);
+            }
+        }
+    });
+    let moebius = tile::step("Moebius layers of the high bits", 0, 0, |_, s: &mut Scratch| mobius_layers(&mut s.cols, 8));
+    let store = tile::step("store", 0, rows * line, |t, s: &mut Scratch| {
+        let co = out.as_ref().expect("coefficients to store");
+        for (h, src) in s.cols.chunks_exact(8).enumerate() {
+            tile::stream_copy(unsafe { co.range((h << low) | (8 * t), 8) }, src);
+        }
+        tile::stream_fence();
+    });
+    let encode = tile::step("bit reversal and the transform's cache blocks", 0, 8 * (word << c), |t, s: &mut Scratch| {
+        for u in 0..8 {
+            for (q, v) in s.rev.iter_mut().enumerate() {
+                *v = s.cols[8 * bit_reverse(q, m - low) + u];
+            }
+            fft_cache_block(&s.rev, 0, d, m, low, luts, &mut s.a, &mut s.b);
+            tile::stream_copy(unsafe { cw.range(bit_reverse(8 * t + u, low) << c, 1 << c) }, &s.a);
+        }
+        tile::stream_fence();
+    });
+    let scratch = || Scratch {
+        cols: vec![GF2_64::ZERO; 8 * rows],
+        part: vec![GF2_64::ZERO; if weights.len() > 1 { 8 * rows } else { 0 }],
+        rev: vec![GF2_64::ZERO; rows],
+        a: vec![GF2_64::ZERO; 1 << c],
+        b: vec![GF2_64::ZERO; 1 << c],
+    };
+    let transform: [&dyn tile::Kernel<Scratch>; 4] = [&gather, &moebius, &store, &encode];
+    let as_they_are: [&dyn tile::Kernel<Scratch>; 2] = [&gather, &encode];
+    tile::run(row / 8, 1, scratch, if out.is_some() { &transform } else { &as_they_are });
+}
+
+/// `log2` of the longest code (words) encoded in one piece (`512 MiB`). A longer one is encoded and
+/// hashed a part at a time ([`PartEncoder`]): the transform needs two buffers of what it encodes.
+const WHOLE_CODE_BITS: usize = 26;
+/// `log2` of the longest code a prover state keeps between the commitment and the opening (`4 GiB`).
+/// A longer one is encoded again for the queries.
+const KEPT_CODE_BITS: usize = 29;
+/// `log2` of the longest part of a code encoded at once (`1 GiB`).
+const CODE_PART_BITS: usize = 27;
+
+/// The encoder of a code a part at a time: part `i` is the code's indices `i << p .. (i + 1) << p`, a
+/// coset of the subspace of the low `2^p`. There the high `m - p` factors of the novel basis are
+/// constants, so the `2^m` coefficients fold to `2^p`, and the transform of size `2^p` evaluates
+/// those with each layer's twiddles moved by a constant.
+struct PartEncoder {
+    m: usize,
+    p: usize,
+    subs: Subspaces,
+    luts: Vec<[[GF2_64; 256]; 4]>,
+}
+
+impl PartEncoder {
+    fn new(params: &BinPcsParams) -> Self {
+        Self::with_parts(params, params.word_vars.min(CODE_PART_BITS))
+    }
+
+    /// Parts of `2^p` words, `FFT_CACHE_BITS + 3 <= p <= m`.
+    fn with_parts(params: &BinPcsParams, p: usize) -> Self {
+        let m = params.word_vars;
+        assert!(p <= m && (FFT_CACHE_BITS + 3..=32).contains(&p), "a part past the transform's cache blocks");
+        let subs = params.subspaces(m);
+        let luts = (0..p).map(|s| subs.byte_luts(s)).collect();
+        Self { m, p, subs, luts }
+    }
+
+    /// Part `part` of the code of `coeffs`, its layers' last pass calling `last` ([`fft_passes`]) at
+    /// offsets in the part.
+    fn encode(&self, coeffs: &[GF2_64], part: usize, last: Option<&(dyn Fn(usize, &[GF2_64]) + Sync)>) -> Buf<GF2_64> {
+        let (m, p) = (self.m, self.p);
+        assert_eq!(coeffs.len(), 1 << m);
+        // The basis' factor of coefficient bit `p + i` at every point of the part.
+        let mut weights = vec![GF2_64::ONE];
+        for i in 0..m - p {
+            let factor = self.subs.point(p + i, part >> i);
+            weights.extend_from_within(..);
+            weights[1 << i..].iter_mut().for_each(|w| *w = *w * factor);
+        }
+        // Layer `s` has the twiddle of index `idx >> (s + 1)`, whose bits from `p - s - 1` up are the part's.
+        let mut luts = self.luts.clone();
+        for (s, lut) in luts.iter_mut().enumerate() {
+            let shift = self.subs.twiddle(s, part << (p - s - 1)) ^ self.subs.twiddle(s, 0);
+            lut[0].iter_mut().for_each(|x| *x ^= shift);
+        }
+        // SAFETY: `cache_blocks` writes every word before anything reads it.
+        let mut code: Buf<GF2_64> = unsafe { arena::uninit(1 << p) };
+        cache_blocks(Columns::Folded { coeffs, weights: &weights }, &mut code, p, &luts);
+        fft_passes(code, p, p - FFT_CACHE_BITS, 0, &luts, last, |n, align, min_units, pass| {
+            // SAFETY: the pass writes every word of each chunk it is given, and the chunks tile `0..n`.
+            let mut next: Buf<GF2_64> = unsafe { arena::uninit(n) };
+            par::for_each_aligned_chunk_mut(&mut next, align, min_units, pass);
+            next
+        })
+    }
+}
+
+/// The state of the words `table`: its coefficients (its Moebius transform, in place), the tree of
+/// their code and, where `keep`, the code's parts, each else dropped once its fibers are hashed.
+fn commit_by_parts(params: &BinPcsParams, mut table: Buf<GF2_64>, keep: bool) -> BinProverState {
+    let mut trace = PhaseTrace::start();
+    mobius_gf64(&mut table);
+    trace.lap(format_args!("commit: words to coefficients"));
+    let k0 = params.fold_schedule[0];
+    let f0 = 1usize << k0;
+    let hash = params.merkle_hash();
+    let leaves = 1usize << (params.word_vars + params.log_inv_rate - k0);
+    let mut nodes = par::fill_vec(2 * leaves, [0u8; BIN_DIGEST_BYTES], 1 << 12, |_, _| {});
+    let encoder = PartEncoder::new(params);
+    let part_leaves = 1usize << (encoder.p - k0);
+    let mut code_parts = Vec::new();
+    for (part, digests) in nodes[leaves..].chunks_exact_mut(part_leaves).enumerate() {
+        let leaf_out = tile::Out::new(digests);
+        let hash_part = |off: usize, words: &[GF2_64]| {
+            assert!(off.is_multiple_of(f0) && words.len().is_multiple_of(f0), "whole fibers");
+            // SAFETY: the parts of the last pass are disjoint, and so are their leaves.
+            let out = unsafe { leaf_out.range(off / f0, words.len() / f0) };
+            hash.hash_leaves_gf64_at(0, part * part_leaves + off / f0, words, f0, out);
+        };
+        let code = encoder.encode(&table, part, Some(&hash_part));
+        if keep {
+            code_parts.push(code);
+        }
+        trace.lap(format_args!("commit: part {part} of the code encoded and hashed"));
+    }
+    dsig_field::traffic::stream(0, 2 * leaves * hash.digest_bytes());
+    let tree0 = hash.tree_of_leaves(0, nodes);
+    let commitment = BinCommitment { root: tree0.root() };
+    BinProverState { params: params.clone(), commitment, coeffs: table, code0: Buf::empty(), code_parts, tree0: Some(tree0), accel: None }
+}
+
+/// [`commit`] of a table that is not needed after: where the code is made by parts, its buffer
+/// becomes the coefficients', else it is zeroed and given back.
+pub fn commit_owned(params: &BinPcsParams, mut table: Buf<GF2_64>) -> (BinCommitment, BinProverState) {
+    assert_eq!(table.len(), 1 << params.word_vars, "packed bit word count");
+    let on_device = !params.uses_keccak_merkle() && ACTIVE_BINPCS_ACCEL.with(|slot| slot.borrow().is_some());
+    let code_vars = params.word_vars + params.log_inv_rate;
+    if code_vars > WHOLE_CODE_BITS && !on_device {
+        let state = commit_by_parts(params, table, code_vars <= KEPT_CODE_BITS);
+        return (state.commitment.clone(), state);
+    }
+    let out = commit(params, crate::gf64::as_words(&table));
+    par::for_each_chunk_mut(&mut table, 1 << 14, |_, part| part.fill(GF2_64::ZERO));
+    core::hint::black_box(&table[..]);
+    out
+}
+
 /// Commit a packed bit-table (`words.len() == 1 << (bit_vars - 6)`).
 pub fn commit(params: &BinPcsParams, bit_words: &[u64]) -> (BinCommitment, BinProverState) {
     assert_eq!(bit_words.len(), 1 << params.word_vars, "packed bit word count");
@@ -1827,14 +2032,17 @@ pub fn commit(params: &BinPcsParams, bit_words: &[u64]) -> (BinCommitment, BinPr
     if !params.uses_keccak_merkle() && let Some(accel) = active {
         return commit_with_accelerator(accel.as_ref(), params, bit_words);
     }
+    let d0 = params.word_vars + params.log_inv_rate;
+    if d0 > WHOLE_CODE_BITS {
+        return commit_owned(params, arena::map(bit_words.len(), 1 << 14, |i| GF2_64(bit_words[i])));
+    }
     let mut trace = PhaseTrace::start();
     let (coeffs, code0, tree0) = commit_tables(params, bit_words);
-    let d0 = params.word_vars + params.log_inv_rate;
     trace.lap(format_args!("commit: coefficients, code of 2^{d0} and its tree"));
     let commitment = BinCommitment { root: tree0.root() };
     (
         commitment.clone(),
-        BinProverState { params: params.clone(), commitment, coeffs, code0, tree0: Some(tree0), accel: None },
+        BinProverState { params: params.clone(), commitment, coeffs, code0, code_parts: Vec::new(), tree0: Some(tree0), accel: None },
     )
 }
 
@@ -3095,7 +3303,7 @@ fn open_pre_and_post<E: ChallengeField>(
     t: &mut BinTranscript,
     mut apply_pow: impl FnMut(&mut BinTranscript, u32) -> Result<(u64, Vec<u8>), BinPcsError>,
 ) -> Result<(BinPcsProof<E>, Vec<u8>, Vec<Vec<BinDigest>>, OpeningCoins<E>), BinPcsError> {
-    if *params != state.params || (t.is_evm() && state.accel.is_some())
+    if *params != state.params || state.is_aside() || (t.is_evm() && state.accel.is_some())
         || (params.uses_keccak_merkle() && params.encoding != OpeningEncoding::Merged)
     {
         return Err(BinPcsError::Shape);
@@ -3301,18 +3509,7 @@ fn open_pre_and_post<E: ChallengeField>(
 
     let mut openings = Vec::with_capacity(params.fold_schedule.len());
     // Stage 0 opening (`GF2_64` fibers).
-    {
-        let f0 = 1usize << params.fold_schedule[0];
-        let mut base_fibers = Vec::with_capacity(queries.len() * f0);
-        for &q in &queries {
-            base_fibers.extend_from_slice(&state.code0[q * f0..(q + 1) * f0]);
-        }
-        openings.push(TreeOpening {
-            base_fibers,
-            ext_fibers: Vec::new(),
-            siblings: state.tree0.as_ref().expect("CPU tree0 present").open(&queries),
-        });
-    }
+    openings.push(state.open_stage0(&queries));
     // Later stage openings (`E` fibers): after folding stage `i`, fiber index `q` lands at codeword
     // index `q` of stage `i + 1`, inside fiber `q >> fold_{i+1}`. The verifier folds those symbols itself,
     // so each opened fiber goes without them ([`for_each_inner_symbol`]).
@@ -3351,16 +3548,10 @@ fn canopy_path_openings<E: ChallengeField>(
 ) -> (Vec<TreeOpening<E>>, Vec<Vec<BinDigest>>) {
     let mut openings = Vec::with_capacity(params.fold_schedule.len());
     let mut canopies = Vec::with_capacity(params.fold_schedule.len());
-    let f0 = 1usize << params.fold_schedule[0];
     let tree0 = state.tree0.as_ref().expect("CPU tree0 present");
     let c0 = params.canopy_depth(tree0.num_leaves().trailing_zeros() as usize);
-    let mut base_fibers = Vec::with_capacity(drawn.len() * f0);
-    let mut siblings = Vec::new();
-    for &q in drawn {
-        base_fibers.extend_from_slice(&state.code0[q * f0..(q + 1) * f0]);
-        siblings.extend(tree0.path(q, c0));
-    }
-    openings.push(TreeOpening { base_fibers, ext_fibers: Vec::new(), siblings });
+    let siblings = drawn.iter().flat_map(|&q| tree0.path(q, c0)).collect();
+    openings.push(TreeOpening { base_fibers: state.fibers(drawn), ext_fibers: Vec::new(), siblings });
     canopies.push(tree0.level(c0).to_vec());
     let mut prev: Vec<usize> = drawn.to_vec();
     for (code, tree, k) in inner_trees {
@@ -4336,6 +4527,54 @@ mod tests {
         }
     }
 
+    /// A table committed by parts: each part of the code, whole and split, is that range of the whole
+    /// transform; the root is the same; and after its coefficients were set aside and restored its
+    /// opening is the kept code's, in both encodings. Other words restored are refused.
+    #[test]
+    fn a_code_made_by_parts_commits_and_opens_as_the_kept_one() {
+        let mut rng = SplitMix64::new(0xC05E7);
+        for (bit_vars, rate, folds) in [(25usize, 1usize, vec![5usize, 3]), (24, 2, vec![4, 3])] {
+            let m = bit_vars - 6;
+            let words: Vec<u64> = (0..1usize << m).map(|_| rng.next_u64()).collect();
+            for encoding in [OpeningEncoding::Merged, OpeningEncoding::CanopyPaths] {
+                let last = m - folds.iter().sum::<usize>();
+                let params =
+                    BinPcsParams::new_with_schedule(bit_vars, rate, folds.clone(), last, BinTarget::Classical128, 0).unwrap().with_encoding(encoding);
+                let (commitment, kept) = commit(&params, &words);
+                assert!(!kept.code0.is_empty() && !kept.is_aside());
+                for p in [m, m - 1, 17] {
+                    let encoder = PartEncoder::with_parts(&params, p);
+                    for part in 0..1usize << (m + rate - p) {
+                        assert_eq!(&encoder.encode(&kept.coeffs, part, None)[..], &kept.code0[part << p..(part + 1) << p], "part {part} of 2^{p}");
+                    }
+                }
+                let table = |words: &[u64]| arena::map(words.len(), 1 << 14, |i| GF2_64(words[i]));
+                let mut parts = commit_by_parts(&params, table(&words), false);
+                assert_eq!((&parts.coeffs, parts.commitment.root), (&kept.coeffs, commitment.root));
+                let mut with_code = commit_by_parts(&params, table(&words), true);
+                with_code.set_aside();
+                assert!(with_code.code_parts.len() == 1 << rate && !with_code.is_aside());
+
+                let z: Vec<BinExt> = (0..bit_vars).map(|_| BinExt([(); 5].map(|_| GF2_64(rng.next_u64())))).collect();
+                let claims = vec![(z.clone(), crate::poly::mle_eval_bits(&words, &z))];
+                let run = |state: &BinProverState| open(&params, state, &claims, &mut BinTranscript::new(b"by-parts"));
+                let want = run(&kept).unwrap();
+                assert_eq!(run(&with_code).unwrap(), want, "{encoding:?}, the parts kept");
+                parts.set_aside();
+                assert!(parts.is_aside() && run(&parts).is_err(), "no opening without the coefficients");
+                parts.restore(table(&words));
+                assert_eq!(run(&parts).unwrap(), want, "{encoding:?}");
+                verify(&params, &commitment, &claims, &want, &mut BinTranscript::new(b"by-parts")).unwrap();
+                let mut other = words.clone();
+                other[12345] ^= 1;
+                parts.set_aside();
+                parts.restore(table(&other));
+                let forged = run(&parts).unwrap();
+                assert!(verify(&params, &commitment, &claims, &forged, &mut BinTranscript::new(b"by-parts")).is_err());
+            }
+        }
+    }
+
     /// The commitment's two tile chains ([`commit_tables`]) give the coefficients, the code and the
     /// tree of the composition (Möbius transform, bit reversal, additive transform, then the tree
     /// over the code's fibers; here the leaves are hashed in the last pass): at rates 1/2 to 1/8,
@@ -5012,7 +5251,7 @@ mod tests {
         code0[bad_fiber * f0 + 1] ^= GF2_64(1);
         let tree0 = params.merkle_hash().tree_of_gf64_fibers(0, &code0, f0);
         let comm = BinCommitment { root: tree0.root() };
-        let state = BinProverState { params: params.clone(), commitment: comm.clone(), coeffs: honest.coeffs.clone(), code0, tree0: Some(tree0), accel: None };
+        let state = BinProverState { params: params.clone(), commitment: comm.clone(), coeffs: honest.coeffs.clone(), code0, code_parts: Vec::new(), tree0: Some(tree0), accel: None };
         let z: Vec<BinExt> = (0..16).map(|_| rand_ext(&mut rng)).collect();
         let claims = vec![(z.clone(), mle_eval_bits(&words, &z))];
         let (mut hit, mut missed) = (0, 0);

@@ -86,12 +86,12 @@ mod shared;
 
 use std::collections::HashMap;
 
-use dsig_binfield::ext::{dot, pair_products_c02, scale_slice, weighted_pair_products_01inf};
+use dsig_binfield::ext::{dot, fold_slice, pair_products_c02, scale_slice, weighted_pair_products_01inf};
 use dsig_binfield::pcs::lane_evals_strided;
 use dsig_binfield::poly::{StreamingEq, WordBitMap, eq_at_index};
 use dsig_binfield::ext::ChallengeField;
 use dsig_binfield::{BinExt, BinTranscript};
-use dsig_field::par;
+use dsig_field::{par, tile};
 use dsig_field::poly::{eq_at_index as eq_index, eq_eval, eq_table, fold, interpolate_at};
 use dsig_field::rng::XofRng;
 
@@ -900,6 +900,45 @@ fn fill_streaming_eq<E: ChallengeField>(eq: &StreamingEq<E>, base: usize, w_buf:
     }
 }
 
+/// `log2` of the rows a row sum-check starts with tables of (a table entry a row for each of `en`, `v`
+/// and the two halves of every chunk: `1.25 GiB` for three chunks at `GF(2^320)`). The unit tests'
+/// hosts take both ways.
+const ROW_TABLE_VARS: usize = if cfg!(test) { 3 } else { 22 };
+/// Rounds a larger host runs without them at most: a round makes every row again.
+const ROW_ROUNDS_WITHOUT_TABLES: usize = 4;
+
+/// A run of a host's rows, by columns.
+struct RowCols<E> {
+    en: Vec<E>,
+    v: Vec<E>,
+    chunks: Vec<Vec<E>>,
+    mirrors: Vec<Vec<E>>,
+}
+
+impl<E: ChallengeField> RowCols<E> {
+    fn new(d: usize, rows: usize) -> Self {
+        let col = || vec![E::ZERO; rows];
+        Self { en: col(), v: col(), chunks: (0..d).map(|_| col()).collect(), mirrors: (0..d).map(|_| col()).collect() }
+    }
+
+    fn columns(&mut self) -> impl Iterator<Item = &mut Vec<E>> {
+        [&mut self.en, &mut self.v].into_iter().chain(&mut self.chunks).chain(&mut self.mirrors)
+    }
+
+    fn resize(&mut self, rows: usize) {
+        self.columns().for_each(|c| c.resize(rows, E::ZERO));
+    }
+
+    /// Fold every column at `r`, through `spare`'s buffers.
+    fn fold(&mut self, r: E, spare: &mut Self) {
+        for (c, s) in self.columns().zip(spare.columns()) {
+            s.resize(c.len() / 2, E::ZERO);
+            fold_slice(c, r, s);
+            core::mem::swap(c, s);
+        }
+    }
+}
+
 /// Parallel vectorized Gruen row sum-check over `eq(tau, row) * (mu * en * (prod chunk_i + lambda2 * V)
 /// + lambda * sum alpha_i * chunk_i * mirror_i)`:
 /// * factors `eq(tau, .)` out via Gruen (0 `eq_table` materialization, degree `d + 1` inner evals),
@@ -908,6 +947,10 @@ fn fill_streaming_eq<E: ChallengeField>(eq: &StreamingEq<E>, base: usize, w_buf:
 ///   `alpha_i` outside the pair loop),
 /// * uses `0-clmul` `mul_node(u)` for interpolation nodes `u = 2..=d+1` and recovers `Q(1)` from
 ///   the running claim on rounds `1..`, emitting bit-for-bit identical `LABEL_ROW` messages.
+///
+/// The rows come from `fill(first, cols)`, which writes the rows from `first` on into `cols`. A host
+/// of more than `2^ROW_TABLE_VARS` rows runs its first rounds without tables: a block of a round's
+/// entries is made from its rows and folded by the challenges so far, in cache, each round again.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn prove_row_sumcheck_gruen<E: ChallengeField>(
     tau: &[E],
@@ -915,29 +958,75 @@ fn prove_row_sumcheck_gruen<E: ChallengeField>(
     lambda: E,
     lambda2: E,
     alpha: &[E],
-    mut en: Vec<E>,
-    v_comb: Vec<E>,
-    mut chunks: Vec<Vec<E>>,
-    mut mirrors: Vec<Vec<E>>,
+    // Constant `en == 1` across all rows is preserved under every multilinear fold (`1 + r*(1+1) = 1`),
+    // letting us skip `en` folds/multiplies and collapse degree `d <= 2` row checks to pure SIMD.
+    en_all_one: bool,
+    fill: &(dyn Fn(usize, &mut RowCols<E>) + Sync),
     tx: &mut Tx<'_, E>,
 ) -> (Vec<Vec<E>>, Vec<E>, E, E, Vec<E>, Vec<E>) {
     let vars = tau.len();
-    let d = chunks.len();
+    let d = alpha.len();
     let q_deg = d + 1;
     let row_deg = (d + 2).max(3);
     debug_assert_eq!(row_deg, q_deg + 1);
 
-    let mut v_scaled = vec![E::ZERO; v_comb.len()];
-    scale_slice(lambda2, &v_comb, &mut v_scaled);
-    drop(v_comb);
+    // The entries `first ..` of the tables that the challenges `bound` leave, into `cols`.
+    let entries = |first: usize, bound: &[E], cols: &mut RowCols<E>, spare: &mut RowCols<E>| {
+        fill(first << bound.len(), cols);
+        let v = core::mem::take(&mut cols.v);
+        spare.v.resize(v.len(), E::ZERO);
+        scale_slice(lambda2, &v, &mut spare.v);
+        (cols.v, spare.v) = (core::mem::take(&mut spare.v), v);
+        for &r in bound {
+            cols.fold(r, spare);
+        }
+    };
+    #[cfg(feature = "vulkan")]
+    let on_device = crate::gpu::takes_table(1 << vars);
+    #[cfg(not(feature = "vulkan"))]
+    let on_device = false;
+    // Rounds before the tables are written.
+    let without_tables = if on_device { 0 } else { vars.saturating_sub(ROW_TABLE_VARS).min(ROW_ROUNDS_WITHOUT_TABLES) };
+    let tables = |bound: &[E]| -> [Vec<Vec<E>>; 4] {
+        let len = 1usize << (vars - bound.len());
+        let mut cols: Vec<Vec<E>> = (0..2 + 2 * d).map(|_| par::fill_vec(len, E::ZERO, 1 << 12, |_, _| {})).collect();
+        let outs: Vec<tile::Out<'_, E>> = cols.iter_mut().map(|c| tile::Out::new(c)).collect();
+        let run = (1usize << 12).min(len);
+        dsig_field::traffic::stream(0, outs.len() * len * E::BYTES);
+        par::fold_range(
+            len / run,
+            1,
+            || (RowCols::new(d, run << bound.len()), RowCols::new(d, 0)),
+            |(mut cols, mut spare), i| {
+                cols.resize(run << bound.len());
+                entries(i * run, bound, &mut cols, &mut spare);
+                let made = [&cols.en, &cols.v].into_iter().chain(&cols.chunks).chain(&cols.mirrors);
+                for (out, col) in outs.iter().zip(made) {
+                    // SAFETY: run `i` alone writes its entries of every column.
+                    unsafe { out.range(i * run, run) }.copy_from_slice(col);
+                }
+                (cols, spare)
+            },
+            |a, _| a,
+        );
+        drop(outs);
+        let mirrors = cols.split_off(2 + d);
+        let chunks = cols.split_off(2);
+        let v = cols.split_off(1);
+        [cols, v, chunks, mirrors]
+    };
+    let one = |mut v: Vec<Vec<E>>| v.pop().expect("one column");
+    let (mut en, mut v_scaled, mut chunks, mut mirrors) = if without_tables == 0 {
+        let [en, v, chunks, mirrors] = tables(&[]);
+        (one(en), one(v), chunks, mirrors)
+    } else {
+        (Vec::new(), Vec::new(), vec![Vec::new(); d], vec![Vec::new(); d])
+    };
 
     let mut rounds = Vec::with_capacity(vars);
-    let mut point = Vec::with_capacity(vars);
+    let mut point: Vec<E> = Vec::with_capacity(vars);
     let mut k_pref = E::ONE;
     let mut u_claim = E::ZERO;
-    // Constant `en == 1` across all rows is preserved under every multilinear fold (`1 + r*(1+1) = 1`),
-    // letting us skip `en` folds/multiplies and collapse degree `d <= 2` row checks to pure SIMD.
-    let en_all_one = en.iter().all(|&x| x == E::ONE);
 
     #[cfg(feature = "vulkan")]
     let mut gpu_row = if vars >= 2 {
@@ -964,7 +1053,7 @@ fn prove_row_sumcheck_gruen<E: ChallengeField>(
             if let Some(ev) = pre {
                 ev
             } else {
-                let pairs = v_scaled.len() / 2;
+                let pairs = 1usize << (vars - round - 1);
                 let eq = StreamingEq::new(&tau[round + 1..]);
                 let blk_pairs = (pairs / (threads * 2)).clamp(64, 512).min(pairs).max(1);
                 let blocks = pairs.div_ceil(blk_pairs);
@@ -979,14 +1068,24 @@ fn prove_row_sumcheck_gruen<E: ChallengeField>(
                             vec![E::ZERO; d],
                             vec![E::ZERO; d],
                             vec![E::ZERO; if d == 1 && !en_all_one { 2 * blk_pairs } else { 0 }],
+                            (RowCols::new(d, 0), RowCols::new(d, 0)),
                         )
                     },
-                    |(mut e_sum, mut m_sum, mut w_buf, mut c0s, mut dcs, mut cv_buf), blk| {
+                    |(mut e_sum, mut m_sum, mut w_buf, mut c0s, mut dcs, mut cv_buf, mut made), blk| {
                         let start = blk * blk_pairs;
                         let n = (pairs - start).min(blk_pairs);
                         fill_streaming_eq(&eq, start, &mut w_buf[..n]);
-                        let lo = 2 * start;
-                        let hi = 2 * (start + n);
+                        // The block's entries, off the tables or made here; `lo .. hi` are its own.
+                        let (cols, spare) = &mut made;
+                        let (lo, hi) = if round < without_tables {
+                            cols.resize(2 * n << round);
+                            entries(2 * start, &point, cols, spare);
+                            (0, 2 * n)
+                        } else {
+                            (2 * start, 2 * (start + n))
+                        };
+                        let (en, v_scaled, chunks, mirrors) =
+                            if round < without_tables { (&cols.en, &cols.v, &cols.chunks, &cols.mirrors) } else { (&en, &v_scaled, &chunks, &mirrors) };
 
                         for i in 0..d {
                             let [p0, p1, pinf] = weighted_pair_products_01inf(&w_buf[..n], &chunks[i][lo..hi], &mirrors[i][lo..hi]);
@@ -1103,9 +1202,9 @@ fn prove_row_sumcheck_gruen<E: ChallengeField>(
                                 }
                             }
                         }
-                        (e_sum, m_sum, w_buf, c0s, dcs, cv_buf)
+                        (e_sum, m_sum, w_buf, c0s, dcs, cv_buf, made)
                     },
-                    |(mut ea, mut ma, w_buf, c0s, dcs, cv_buf), (eb, mb, _, _, _, _)| {
+                    |(mut ea, mut ma, w_buf, c0s, dcs, cv_buf, made), (eb, mb, ..)| {
                         for (x, y) in ea.iter_mut().zip(&eb) {
                             *x ^= *y;
                         }
@@ -1114,7 +1213,7 @@ fn prove_row_sumcheck_gruen<E: ChallengeField>(
                             x[1] ^= y[1];
                             x[2] ^= y[2];
                         }
-                        (ea, ma, w_buf, c0s, dcs, cv_buf)
+                        (ea, ma, w_buf, c0s, dcs, cv_buf, made)
                     },
                 )
                 .pipe_row()
@@ -1202,6 +1301,14 @@ fn prove_row_sumcheck_gruen<E: ChallengeField>(
             continue;
         }
 
+        if round + 1 < without_tables {
+            continue;
+        }
+        if round + 1 == without_tables {
+            let [e, v, c, m] = tables(&point);
+            (en, v_scaled, chunks, mirrors) = (one(e), one(v), c, m);
+            continue;
+        }
         if !en_all_one {
             en = fold(&en, r);
         }
@@ -1224,7 +1331,7 @@ fn prove_row_sumcheck_gruen<E: ChallengeField>(
 trait RowFoldOut<A, B> {
     fn pipe_row(self) -> (A, B);
 }
-impl<A, B, C, D, E, F> RowFoldOut<A, B> for (A, B, C, D, E, F) {
+impl<A, B, C, D, E, F, G> RowFoldOut<A, B> for (A, B, C, D, E, F, G) {
     #[inline(always)]
     fn pipe_row(self) -> (A, B) {
         (self.0, self.1)
@@ -2168,103 +2275,76 @@ impl<E: ChallengeField> Coprocessor<E> for PointerLinkCo<E> {
                 (eq, mirror)
             })
             .collect();
-        // Every host's compact row tables (`en`, pre-combined `v_comb`, `chunk[0..d]`, `mirror[0..d]`)
-        // and shares first — never materializing `eq(tau_k, .)` or `nc` separate coordinate tables —
-        // absorbed before `lambda` and `lambda2` are drawn (see `draw_row_coins`).
-        let mut row_tables = Vec::with_capacity(self.hosts.len());
+        // Every host's shares, absorbed before `lambda` and `lambda2` are drawn (see
+        // `draw_row_coins`). The access share is `sum_row eq(tau_k, row) mu_k en prod_i chunk_i`, read
+        // off the enabled pointers.
+        let mut shares = Vec::with_capacity(self.hosts.len());
         for (k, h) in self.hosts.iter().enumerate() {
             let host = table.segment(h.seg);
             let ptrs = table.segment(h.ptr_seg);
             let (lane_words, pv) = (1usize << (h.stride_vars - BIT_VARS), h.port_vars());
-            let rows = 1usize << h.row_vars();
-            let mut en_col = vec![E::ZERO; rows];
-            let mut v_col = vec![E::ZERO; rows];
-            let mut chunks: Vec<Vec<E>> = (0..d).map(|_| vec![E::ZERO; rows]).collect();
-            let mut mirrors: Vec<Vec<E>> = (0..d).map(|_| vec![E::ZERO; rows]).collect();
-            dsig_field::traffic::stream(
-                ((lane_words << h.lane_vars) + rows) * 8,
-                (2 + 2 * d) * rows * core::mem::size_of::<E>(),
-            );
-            const LANE_RUN: usize = 256;
-            let run = LANE_RUN << pv;
-            let n_jobs = rows.div_ceil(run);
-            let mut jobs: Vec<(&mut [E], &mut [E], Vec<&mut [E]>, Vec<&mut [E]>)> = en_col
-                .chunks_mut(run)
-                .zip(v_col.chunks_mut(run))
-                .map(|(e, v)| (e, v, Vec::with_capacity(d), Vec::with_capacity(d)))
-                .collect();
-            for col in &mut chunks {
-                for (job, part) in jobs.iter_mut().zip(col.chunks_mut(run)) {
-                    job.2.push(part);
-                }
-            }
-            for col in &mut mirrors {
-                for (job, part) in jobs.iter_mut().zip(col.chunks_mut(run)) {
-                    job.3.push(part);
-                }
-            }
-            debug_assert_eq!(jobs.len(), n_jobs);
             let eq_tau_k = StreamingEq::new(&coins.tau[k]);
-            let mu_k = coins.mu[k];
-            let mut job_shares = vec![E::ZERO; n_jobs];
-            let mut job_pairs: Vec<_> = jobs.into_iter().zip(job_shares.iter_mut()).collect();
-            par::for_each_chunk_mut(&mut job_pairs, 1, |first, part| {
-                for (j, ((en_s, v_s, ch_s, mi_s), share_out)) in part.iter_mut().enumerate() {
-                    let base = (first + j) * run;
-                    let mut sa = E::ZERO;
-                    for i in 0..en_s.len() {
-                        let row = base + i;
-                        let mut en_on = false;
-                        if let Some(port) = h.ports.get(row & ((1 << pv) - 1)) {
-                            let lw = &host[(row >> pv) * lane_words..((row >> pv) + 1) * lane_words];
-                            en_on = lw[port.en_word] & 1 == 1;
-                            en_s[i] = from_bit(en_on);
-                            v_s[i] = port_value(lw, port);
-                        }
-                        let pw = ptrs[row];
-                        let mut prod = E::ONE;
-                        for (q, (e_r, e_1r)) in chunk_eqs.iter().enumerate() {
-                            let chunk = specs[q].bits(pw);
-                            let cv = compress(e_r, chunk);
-                            ch_s[q][i] = cv;
-                            mi_s[q][i] = compress(e_1r, chunk);
-                            if en_on {
-                                prod *= cv;
-                            }
-                        }
-                        if en_on {
-                            let wgt = eq_tau_k.eval_at(row) * mu_k;
-                            sa ^= wgt * prod;
+            let sum = par::fold_range(
+                1 << h.lane_vars,
+                256,
+                || E::ZERO,
+                |mut sum, lane| {
+                    let lw = &host[lane * lane_words..(lane + 1) * lane_words];
+                    for (p, port) in h.ports.iter().enumerate() {
+                        if lw[port.en_word] & 1 == 1 {
+                            let row = (lane << pv) | p;
+                            let chunks = specs.iter().zip(&chunk_eqs);
+                            sum ^= chunks.fold(eq_tau_k.eval_at(row), |acc, (spec, (e_r, _))| acc * compress(e_r, spec.bits(ptrs[row])));
                         }
                     }
-                    **share_out = sa;
-                }
-            });
-            drop(job_pairs);
-            let share_access = job_shares.into_iter().fold(E::ZERO, |a, b| a ^ b);
-            let share_rv = host_rvs[k];
-            let sent_shares = tx.send(LABEL_SHARES, &[share_access, share_rv]);
-            row_tables.push((en_col, v_col, chunks, mirrors, sent_shares[0], sent_shares[1]));
+                    sum
+                },
+                |a, b| a ^ b,
+            );
+            let sent = tx.send(LABEL_SHARES, &[coins.mu[k] * sum, host_rvs[k]]);
+            shares.push((sent[0], sent[1]));
         }
         coins.lambda = tx.draw_challenge();
         coins.lambda2 = tx.draw_challenge();
-        lap("link/row-tables");
+        lap("link/shares");
+        // A host's compact rows (`en`, pre-combined `v`, `chunk[0..d]`, `mirror[0..d]`), never
+        // `eq(tau_k, .)` or `nc` separate coordinate tables: made where the row sum-check reads them,
+        // so that one host's are in memory at a time, and a large host's never whole.
+        let fill_rows = |h: &LinkHost, first: usize, cols: &mut RowCols<E>| {
+            let host = table.segment(h.seg);
+            let ptrs = table.segment(h.ptr_seg);
+            let (lane_words, pv) = (1usize << (h.stride_vars - BIT_VARS), h.port_vars());
+            for i in 0..cols.en.len() {
+                let row = first + i;
+                (cols.en[i], cols.v[i]) = match h.ports.get(row & ((1 << pv) - 1)) {
+                    Some(port) => {
+                        let lw = &host[(row >> pv) * lane_words..((row >> pv) + 1) * lane_words];
+                        (from_bit(lw[port.en_word] & 1 == 1), port_value(lw, port))
+                    }
+                    None => (E::ZERO, E::ZERO),
+                };
+                for (q, (e_r, e_1r)) in chunk_eqs.iter().enumerate() {
+                    let chunk = specs[q].bits(ptrs[row]);
+                    cols.chunks[q][i] = compress(e_r, chunk);
+                    cols.mirrors[q][i] = compress(e_1r, chunk);
+                }
+            }
+        };
         let mut hosts = Vec::with_capacity(self.hosts.len());
         let mut pending = Vec::new();
         let mut folds = Vec::new();
-        for (k, (h, (en_col, v_col, chunks, mirrors, share_access, share_rv))) in
-            self.hosts.iter().zip(row_tables).enumerate()
-        {
+        for (k, (h, (share_access, share_rv))) in self.hosts.iter().zip(shares).enumerate() {
+            let (host_words, lane_words) = (table.segment(h.seg), 1usize << (h.stride_vars - BIT_VARS));
+            let en_all_one = h.ports.len() == 1 << h.port_vars()
+                && host_words.chunks_exact(lane_words).all(|lw| h.ports.iter().all(|port| lw[port.en_word] & 1 == 1));
             let (row_rounds, point, en_val, v_val, chunk_vals, mirror_vals) = prove_row_sumcheck_gruen(
                 &coins.tau[k],
                 coins.mu[k],
                 coins.lambda,
                 coins.lambda2,
                 &coins.alpha[k],
-                en_col,
-                v_col,
-                chunks,
-                mirrors,
+                en_all_one,
+                &|first, cols| fill_rows(h, first, cols),
                 tx,
             );
             // Recover per-coordinate finals directly from `m_host` (which `host_batch` reuses!),

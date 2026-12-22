@@ -36,7 +36,7 @@ use dsig_binfield::wire::{COUNT_BYTES, Reader, Writer};
 use dsig_binfield::zk_masks::{MaskBank, MaskLayout, SparseQuery};
 use dsig_binfield::zk_sumcheck::Char2Mask;
 use dsig_binfield::{BinExt, BinTarget, BinTranscript, BinZkProfile, ChallengeField, GF2_64};
-use dsig_field::par;
+use dsig_field::{arena, par, tile};
 use dsig_field::rng::XofRng;
 
 use crate::claim_batch::{ClaimBatchProof, prove_claim_batch_hidden, verify_claim_batch_hidden};
@@ -571,18 +571,103 @@ impl UniformBackend {
         Ok((plan, reserved))
     }
 
-    fn commit(self, plan: &UniformPlan, table: &[u64]) -> CommittedPcs {
+    /// The committed table: the logical table's pieces, the bank and the uniform words drawn from
+    /// `coins`.
+    fn table<E: ChallengeField>(
+        self,
+        plan: &UniformPlan,
+        reserved: &ReservedLayout,
+        data: &[u64],
+        bank: &[E],
+        coins: &mut XofRng,
+    ) -> Result<Vec<u64>, PaddingError> {
+        let mut table = par::fill_vec(reserved.committed_words(), 0u64, 1 << 16, |_, _| {});
+        reserved.fill_committed_table(data, bank, &mut table)?;
+        for (start, len) in plan.reserved_blocks() {
+            coins.fill_words(&mut table[start..start + len]);
+        }
+        #[cfg(feature = "row-lab")]
+        if let Self::RowLab = self {
+            pcs::row_lab::shorten(&mut table);
+        }
+        Ok(table)
+    }
+
+    /// Commit the table [`Self::table`] makes. A state whose code is not kept gives its table back
+    /// until the opening.
+    fn commit<E: ChallengeField>(
+        self,
+        plan: &UniformPlan,
+        reserved: &ReservedLayout,
+        data: &[u64],
+        bank: &[E],
+        coins: &mut XofRng,
+    ) -> Result<CommittedPcs, PaddingError> {
         match self {
             Self::Coset => {
-                let mut code_order = par::map_range(table.len(), 1 << 14, |c| table[plan.table_index(c)]);
-                let (_, state) = pcs::commit(&plan.params, &code_order);
-                wipe_words_ct(&mut code_order);
-                CommittedPcs::Coset(state)
+                reserved.check_padding(data)?;
+                let mut state = pcs::commit_owned(&plan.params, code_order(plan, reserved, data, bank, coins)).1;
+                state.set_aside();
+                Ok(CommittedPcs::Coset(state))
+            }
+            #[cfg(feature = "row-lab")]
+            Self::RowLab => {
+                let table = SecretWords(self.table(plan, reserved, data, bank, coins)?);
+                Ok(CommittedPcs::RowLab(pcs::row_lab::RowState::commit(&table)))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+impl UniformBackend {
+    /// Commit a table given in its own order, any words in it.
+    fn commit_table(self, plan: &UniformPlan, table: &[u64]) -> CommittedPcs {
+        match self {
+            Self::Coset => {
+                let code_order = arena::map(table.len(), 1 << 14, |c| GF2_64(table[plan.table_index(c)]));
+                CommittedPcs::Coset(pcs::commit_owned(&plan.params, code_order).1)
             }
             #[cfg(feature = "row-lab")]
             Self::RowLab => CommittedPcs::RowLab(pcs::row_lab::RowState::commit(table)),
         }
     }
+}
+
+/// The committed table in the order the code reads it ([`UniformPlan::code_index`]: a word's row in
+/// its low bits), eight rows at a time, so that the table in its own order is never held beside it.
+fn code_order<E: ChallengeField>(plan: &UniformPlan, reserved: &ReservedLayout, data: &[u64], bank: &[E], coins: &mut XofRng) -> arena::Buf<GF2_64> {
+    const ROWS: usize = 8;
+    let (rows, row_words) = (plan.rows(), 1usize << plan.row_bits());
+    assert!(rows.is_multiple_of(ROWS), "a hiding plan has 32 rows at least");
+    // SAFETY: the groups of rows below are every row, and each writes its words of every column.
+    let mut out: arena::Buf<GF2_64> = unsafe { arena::uninit(rows * row_words) };
+    let columns = tile::Out::new(&mut out);
+    let mut group = SecretWords(vec![0u64; ROWS * row_words]);
+    for first in (0..rows).step_by(ROWS) {
+        let start = first * row_words;
+        group.0.fill(0);
+        reserved.fill_committed_range(data, bank, start, &mut group.0);
+        for (at, len) in plan.reserved_blocks() {
+            // The blocks come in the table's order, and so do the generator's words.
+            let (from, to) = (at.max(start), (at + len).min(start + group.0.len()));
+            if from < to {
+                coins.fill_words(&mut group.0[from - start..to - start]);
+            }
+        }
+        let group = &group.0;
+        par::fold_range(row_words.div_ceil(1 << 12), 1, || (), |(), run| {
+            for y in run << 12..((run + 1) << 12).min(row_words) {
+                // SAFETY: column `y` belongs to this run and these rows of it to this group.
+                let words = unsafe { columns.range(y * rows + first, ROWS) };
+                for (u, w) in words.iter_mut().enumerate() {
+                    *w = GF2_64(group[u * row_words + y]);
+                }
+            }
+        }, |(), ()| ());
+    }
+    dsig_field::traffic::stream(8 * rows * row_words, 8 * rows * row_words);
+    out
 }
 
 enum CommittedPcs {
@@ -605,15 +690,21 @@ struct UniformProverState {
     plan: UniformPlan,
     reserved: ReservedLayout,
     bound: BoundStatement,
+    backend: UniformBackend,
     /// Committed table in table-index order (data pieces + mask bank + uniform words), read by
-    /// the hiding claim batch.
-    committed_table: Vec<u64>,
+    /// the hiding claim batch: held only while a device copy is registered at its address, else
+    /// made again from the logical table, the bank and `coins`.
+    committed_table: Option<Vec<u64>>,
+    /// The generator as it stood before the committed table's uniform words.
+    coins: XofRng,
     pcs_state: CommittedPcs,
 }
 
 impl Drop for UniformProverState {
     fn drop(&mut self) {
-        wipe_words_ct(&mut self.committed_table);
+        if let Some(table) = &mut self.committed_table {
+            wipe_words_ct(table);
+        }
     }
 }
 
@@ -811,37 +902,29 @@ impl<E: MulField> ZkSlabProver<E> {
 
         laps.lap("zk commit: mask bank");
         let start = crate::slab::Span::now();
-        let mut committed_table = par::fill_vec(reserved.committed_words(), 0u64, 1 << 16, |_, _| {});
-        reserved
-            .fill_committed_table(&data, &bank.values, &mut committed_table)
-            .map_err(ZkSlabError::Padding)?;
-        laps.lap("zk commit: committed table");
-        for (r_start, r_len) in plan.reserved_blocks() {
-            rng.fill_words(&mut committed_table[r_start..r_start + r_len]);
-        }
-        laps.lap("zk commit: uniform words");
-        #[cfg(feature = "row-lab")]
-        if let UniformBackend::RowLab = backend {
-            pcs::row_lab::shorten(&mut committed_table);
-        }
+        // The committed table's uniform words are the generator's next, here and at the opening.
+        let coins = rng.again();
         #[cfg(feature = "vulkan")]
         let gpu_reservation = crate::gpu::reserve_proof("zk slab proof");
         laps.lap("zk commit: device reservation");
         // Inside a GPU scope the table goes to the device once, as it is: put in code order and
         // committed there, and read there by the claim batch.
         #[cfg(feature = "vulkan")]
-        let resident = match backend {
-            UniformBackend::Coset => crate::gpu::maybe_resident_table(&committed_table, &[]),
-            #[cfg(feature = "row-lab")]
-            UniformBackend::RowLab => None,
-        };
-        #[cfg(feature = "vulkan")]
-        let pcs_state = match &resident {
-            Some(guard) => CommittedPcs::Coset(crate::gpu::commit_resident(guard, &plan.params, crate::gpu::TableOrder::Rows).1),
-            None => backend.commit(&plan, &committed_table),
+        let (on_device, resident) = match backend {
+            UniformBackend::Coset if crate::gpu::table_goes_to_device(reserved.committed_words()) => {
+                let table = backend.table(&plan, &reserved, &data, &bank.values, rng).map_err(ZkSlabError::Padding)?;
+                let guard = crate::gpu::maybe_resident_table(&table, &[]).expect("a scope takes a table of this size");
+                let state = crate::gpu::commit_resident(&guard, &plan.params, crate::gpu::TableOrder::Rows).1;
+                (Some((CommittedPcs::Coset(state), Some(table))), Some(guard))
+            }
+            _ => (None, None),
         };
         #[cfg(not(feature = "vulkan"))]
-        let pcs_state = backend.commit(&plan, &committed_table);
+        let on_device = None;
+        let (pcs_state, committed_table) = match on_device {
+            Some(committed) => committed,
+            None => (backend.commit(&plan, &reserved, &data, &bank.values, rng).map_err(ZkSlabError::Padding)?, None),
+        };
         laps.lap("zk commit: code order, encode, Merkle");
         if crate::slab::trace_enabled() {
             crate::slab::trace(
@@ -869,7 +952,9 @@ impl<E: MulField> ZkSlabProver<E> {
                 plan,
                 reserved,
                 bound,
+                backend,
                 committed_table,
+                coins,
                 pcs_state,
             }),
             bank,
@@ -939,12 +1024,20 @@ impl<E: MulField> ZkSlabProver<E> {
             return Err(ZkSlabError::Masks);
         }
         let start = crate::slab::Span::now();
+        let u = &mut self.uniform;
+        let table = SecretWords(match u.committed_table.take() {
+            Some(table) => table,
+            None => u
+                .backend
+                .table(&u.plan, &u.reserved, &self.data_words, &self.bank.values, &mut u.coins.again())
+                .map_err(ZkSlabError::Padding)?,
+        });
         let n_claims = self.claims.len();
         let batch_base = self.batch_mask.1.offsets[0];
         let batch_pads = self.batch_mask.0.polys[0].as_slice();
         let (batch, point, batch_q) = prove_claim_batch_hidden(
             &self.uniform.reserved,
-            &self.uniform.committed_table,
+            &table,
             &self.claims,
             batch_base,
             batch_pads,
@@ -975,22 +1068,27 @@ impl<E: MulField> ZkSlabProver<E> {
         {
             let eval: (Vec<BinExt>, BinExt) = crate::hidden::from_320(eval_claim[0].clone());
             let bank: WordClaim = crate::hidden::from_320(bank.clone());
-            bilinear_probe::check(&self.uniform, &eval, &bank);
+            bilinear_probe::check(&self.uniform, &table, &eval, &bank);
         }
         #[cfg(any(test, feature = "test-tamper"))]
         if FORCE_GP_FAILS.get() > 0 {
             FORCE_GP_FAILS.set(FORCE_GP_FAILS.get() - 1);
             return Err(ZkSlabError::GeneralPosition);
         }
-        let u = &self.uniform;
-        let pcs = match &u.pcs_state {
-            CommittedPcs::Coset(state) => u.plan
-                .open_bound_encoded(&u.bound, state, &eval_claim, word_claim.as_ref(), wire, t)
-                .map_err(|e| match e {
+        let u = &mut *self.uniform;
+        let pcs = match &mut u.pcs_state {
+            CommittedPcs::Coset(state) => {
+                // The opening reads the state's coefficients.
+                drop(table);
+                if state.is_aside() {
+                    state.restore(code_order(&u.plan, &u.reserved, &self.data_words, &self.bank.values, &mut u.coins.again()));
+                }
+                u.plan.open_bound_encoded(&u.bound, state, &eval_claim, word_claim.as_ref(), wire, t).map_err(|e| match e {
                     UniformError::GeneralPosition => ZkSlabError::GeneralPosition,
                     UniformError::InfeasibleShape => ZkSlabError::Pcs(BinPcsError::Size),
                     UniformError::Pcs(p) => ZkSlabError::Pcs(p),
-                })?,
+                })?
+            }
             // The Quarter row commitment's opening is `GF(2^320)`'s.
             #[cfg(feature = "row-lab")]
             CommittedPcs::RowLab(state) => {
@@ -999,7 +1097,7 @@ impl<E: MulField> ZkSlabProver<E> {
                 }
                 let bank: WordClaim = crate::hidden::from_320(word_claim.clone().ok_or(ZkSlabError::Masks)?);
                 let eval: (Vec<BinExt>, BinExt) = crate::hidden::from_320(eval_claim[0].clone());
-                crate::hidden::from_320(state.open(&u.bound, &u.committed_table, &eval, &bank, t).map_err(ZkSlabError::Pcs)?)
+                crate::hidden::from_320(state.open(&u.bound, &table, &eval, &bank, t).map_err(ZkSlabError::Pcs)?)
             }
         };
         if crate::slab::trace_enabled() {
@@ -1684,7 +1782,7 @@ mod tests {
         if let UniformBackend::RowLab = backend {
             pcs::row_lab::shorten(&mut table_a);
         }
-        let state_a = backend.commit(&plan, &table_a);
+        let state_a = backend.commit_table(&plan, &table_a);
         let bound_a = bind_uniform_statement(&mut t_a, &plan, &shapes, total_slots, b"stmt", &layout, profile, state_a.commitment());
         let t_post_root = t_a.clone();
 
@@ -1938,7 +2036,7 @@ mod tests {
         assert_ne!(table_a, table_b);
         assert_ne!(bank_a, bank_b);
 
-        let state_b = backend.commit(&plan, &table_b);
+        let state_b = backend.commit_table(&plan, &table_b);
         let comm_b = state_b.commitment();
         assert_ne!(bound_a.root(), &comm_b.root);
         let bound_b = BoundStatement::bind_with(

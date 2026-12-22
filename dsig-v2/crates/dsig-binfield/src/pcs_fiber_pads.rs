@@ -392,7 +392,7 @@ fn a_word_claim_is_proved_in_the_one_sumcheck_and_refused_when_false() {
         let mut lie = table.clone();
         lie[words.terms[0].0] ^= 1;
         let (_, lie_state) = commit(&params, &lie);
-        let forged_state = BinProverState { params: params.clone(), commitment: commitment.clone(), coeffs: lie_state.coeffs, code0: state.code0.clone(), tree0: Some(crate::merkle::tree_of_gf64_fibers(0, &state.code0, 1 << sh.f0)), accel: None };
+        let forged_state = BinProverState { params: params.clone(), commitment: commitment.clone(), coeffs: lie_state.coeffs, code0: state.code0.clone(), code_parts: Vec::new(), tree0: Some(crate::merkle::tree_of_gf64_fibers(0, &state.code0, 1 << sh.f0)), accel: None };
         let lie_claims = eval_claims(&lie, &mut rng);
         let lie_words = WordClaim { value: value_of(&lie, &words.terms), terms: words.terms.clone() };
         assert_ne!(lie_words.value, words.value);
@@ -870,7 +870,7 @@ fn uniform_round_trip(bits: usize, uniform_rows: usize) {
             commitment: commitment.clone(),
             coeffs: lie_state.coeffs,
             code0: state.code0.clone(),
-            tree0: Some(crate::merkle::tree_of_gf64_fibers(0, &state.code0, plan.rows())),
+            code_parts: Vec::new(), tree0: Some(crate::merkle::tree_of_gf64_fibers(0, &state.code0, plan.rows())),
             accel: None,
         };
         let lie_claims = vec![(z.clone(), crate::poly::mle_eval_bits(&lie, &z))];

@@ -63,6 +63,12 @@ pub const fn reduce128(x: u128) -> u64 {
 #[derive(Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct GF2_64(pub u64);
 
+/// The field elements as their words.
+pub(crate) fn as_words(xs: &[GF2_64]) -> &[u64] {
+    // SAFETY: `GF2_64` is `repr(transparent)` over `u64`.
+    unsafe { core::slice::from_raw_parts(xs.as_ptr().cast::<u64>(), xs.len()) }
+}
+
 const _: () = assert!(core::mem::size_of::<GF2_64>() == 8 && core::mem::align_of::<GF2_64>() == 8);
 
 impl fmt::Debug for GF2_64 {

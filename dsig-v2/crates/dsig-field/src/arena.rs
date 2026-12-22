@@ -13,7 +13,9 @@
 //!
 //! The pool does not raise the process's peak: before it maps, it unmaps what would take the blocks
 //! in use and the pool together past the most that were ever in use at once. It keeps at most
-//! `DSIG_ARENA_RETAIN_MB` (default 8192) MiB. Smaller buffers go to the allocator and back.
+//! `DSIG_ARENA_RETAIN_MB` MiB: by default 8192 where the allocator shares the pool (below), else 1024,
+//! since there the tables that follow are the system's and the pool's pages would lie beside them.
+//! Smaller buffers go to the allocator and back.
 //!
 //! In a binary with [`crate::huge_alloc::HugeAlloc`] the large blocks of the global allocator
 //! (`Vec`s) come from the same pool.
@@ -110,10 +112,9 @@ fn pool() -> std::sync::MutexGuard<'static, Pool> {
 /// Read with [`std::env::var`], which allocates (a few bytes): never called with the pool locked.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn retain_limit() -> usize {
-    static LIMIT: OnceLock<usize> = OnceLock::new();
-    *LIMIT.get_or_init(|| {
-        std::env::var("DSIG_ARENA_RETAIN_MB").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(8192) << 20
-    })
+    static SET: OnceLock<Option<usize>> = OnceLock::new();
+    let set = *SET.get_or_init(|| std::env::var("DSIG_ARENA_RETAIN_MB").ok().and_then(|v| v.trim().parse::<usize>().ok()));
+    set.unwrap_or(if crate::huge_alloc::installed() { 8192 } else { 1024 }) << 20
 }
 
 /// The block size a buffer of `bytes` takes: from [`HUGE`] on, whole huge pages.

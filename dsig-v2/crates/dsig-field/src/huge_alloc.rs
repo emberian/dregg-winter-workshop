@@ -34,6 +34,14 @@ pub const MIN_BYTES: usize = 2 * HUGE;
 /// The system allocator, with blocks of [`MIN_BYTES`] or more from the arena's pool on Linux.
 pub struct HugeAlloc;
 
+static INSTALLED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Whether [`HugeAlloc`] is this binary's allocator, as far as seen: it has given a large block.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn installed() -> bool {
+    INSTALLED.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 /// The pool block a heap block of `l` takes, if it takes one.
 #[inline]
 fn pooled(l: Layout) -> Option<usize> {
@@ -77,7 +85,10 @@ unsafe impl GlobalAlloc for HugeAlloc {
         match pooled(l) {
             // SAFETY: the caller's contract.
             None => unsafe { System.alloc(l) },
-            Some(cap) => crate::arena::take_block(cap).map_or(core::ptr::null_mut(), |(b, _)| b.as_ptr()),
+            Some(cap) => {
+                INSTALLED.store(true, core::sync::atomic::Ordering::Relaxed);
+                crate::arena::take_block(cap).map_or(core::ptr::null_mut(), |(b, _)| b.as_ptr())
+            }
         }
     }
 
@@ -89,6 +100,7 @@ unsafe impl GlobalAlloc for HugeAlloc {
             // SAFETY: the caller's contract.
             return unsafe { System.alloc_zeroed(l) };
         };
+        INSTALLED.store(true, core::sync::atomic::Ordering::Relaxed);
         let Some((block, fresh)) = crate::arena::take_block(cap) else { return core::ptr::null_mut() };
         if !fresh {
             // SAFETY: the block holds `l.size()` bytes and is this call's alone.

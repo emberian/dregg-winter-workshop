@@ -1132,49 +1132,49 @@ pub fn mobius_layers(values: &mut [GF2_64], from_half: usize) {
     }
 }
 
-/// In-place binary Möbius (= zeta) transform over `{0, 1}^k`: pure `u64` XORs, in two passes over
-/// memory. The layers inside blocks of `2^13` words run block by block; the rest act on the columns of
-/// the `(n / 2^13) x 2^13` matrix of blocks, and run on `64` columns at a time.
+/// In-place binary Möbius (= zeta) transform over `{0, 1}^k`: pure `u64` XORs. The layers inside
+/// blocks of `2^13` words run block by block, one pass over memory; the rest act on the columns of the
+/// `(n / 2^13) x 2^13` matrix of blocks, up to eight layers a pass: `64` columns of the `2^8` rows
+/// those layers mix are copied out (`128 KiB`; in place, rows a power of two apart evict each other),
+/// transformed and put back.
 pub fn mobius_gf64(values: &mut [GF2_64]) {
     const C: usize = 1 << 13;
     const W: usize = 64;
+    const LAYERS: usize = 8;
     let n = values.len();
     assert!(n.is_power_of_two());
     let c = n.min(C);
     par::for_each_aligned_chunk_mut(values, c, 1, |_, part| part.chunks_exact_mut(c).for_each(|blk| mobius_layers(blk, 1)));
     dsig_field::traffic::pass::<GF2_64>(n, 1, 1);
-    let rows = n / c;
-    if rows == 1 {
-        return;
-    }
-    dsig_field::traffic::pass::<GF2_64>(n, 1, 1);
-    struct Cols(*mut GF2_64);
-    // SAFETY: every worker reads and writes only its own columns `j0..j0 + W` of every row.
-    unsafe impl Sync for Cols {}
-    let cols = Cols(values.as_mut_ptr());
-    let chunks = c / W;
-    let workers = par::threads().min(chunks);
-    par::for_each_worker(workers, |w| {
-        let cols = &cols;
-        for chunk in w * chunks / workers..(w + 1) * chunks / workers {
-            let j0 = chunk * W;
-            let mut half = 1;
-            while half < rows {
-                for a in (0..rows).filter(|a| a & half == 0) {
-                    // SAFETY: rows `a` and `a + half` are distinct rows of `values`; the `W` words at
-                    // `j0` of each lie inside the row and belong to this worker's columns.
-                    unsafe {
-                        let lo = cols.0.add(a * c + j0);
-                        let hi = cols.0.add((a + half) * c + j0);
-                        for k in 0..W {
-                            *hi.add(k) ^= *lo.add(k);
-                        }
-                    }
+    let row_vars = (n / c).trailing_zeros() as usize;
+    let out = dsig_field::tile::Out::new(values);
+    let mut done = 0usize;
+    while done < row_vars {
+        let g = (row_vars - done).min(LAYERS);
+        let groups = (n / c) >> g;
+        let tiles = groups * (c / W);
+        let workers = par::threads().min(tiles);
+        dsig_field::traffic::pass::<GF2_64>(n, 1, 1);
+        par::for_each_worker(workers, |w| {
+            let mut cols = vec![GF2_64::ZERO; W << g];
+            for tile in w * tiles / workers..(w + 1) * tiles / workers {
+                let (group, j0) = (tile / (c / W), tile % (c / W) * W);
+                // The group's rows: `g` bits from bit `done` of the row index up.
+                let first = (group >> done << (done + g)) | (group & ((1 << done) - 1));
+                let at = |k: usize| (first | (k << done)) * c + j0;
+                for (k, col) in cols.chunks_exact_mut(W).enumerate() {
+                    // SAFETY: tile `(group, j0)` alone reads and writes these words of its rows.
+                    col.copy_from_slice(unsafe { out.range(at(k), W) });
                 }
-                half <<= 1;
+                mobius_layers(&mut cols, W);
+                for (k, col) in cols.chunks_exact(W).enumerate() {
+                    // SAFETY: as above.
+                    unsafe { out.range(at(k), W) }.copy_from_slice(col);
+                }
             }
-        }
-    });
+        });
+        done += g;
+    }
 }
 
 /// In-place binary Möbius / XOR transform over `{0, 1}^k` for `E` (involution over `GF(2)`),
@@ -1400,9 +1400,9 @@ mod tests {
         mobius_gf64(&mut cur);
         assert_eq!(cur, orig);
 
-        // The two-pass transform is the transform: `out[i] = sum_{j subset of i} v[j]`, below and
-        // above its `2^13`-word block.
-        for k in [0usize, 5, 13, 15] {
+        // The transform by passes is the transform: `out[i] = sum_{j subset of i} v[j]`, below its
+        // `2^13`-word block and with one pass and two above it.
+        for k in [0usize, 5, 13, 15, 22, 23] {
             let v: Vec<GF2_64> = (0..1usize << k).map(|_| GF2_64(rng.next_u64())).collect();
             let mut got = v.clone();
             mobius_gf64(&mut got);

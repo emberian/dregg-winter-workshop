@@ -23,6 +23,9 @@ pub struct Traffic {
     /// The operations counted so far ([`crate::opcount::snapshot`]; zeros without the `opcount`
     /// feature).
     pub ops: [u64; crate::opcount::OPS.len()],
+    /// The process's resident bytes at the later snapshot, and the most there had been by then
+    /// ([`resident`]).
+    pub resident: [u64; 2],
 }
 
 impl Traffic {
@@ -34,6 +37,7 @@ impl Traffic {
             faults: self.faults.wrapping_sub(earlier.faults),
             instructions: self.instructions.wrapping_sub(earlier.instructions),
             ops: core::array::from_fn(|i| self.ops[i].wrapping_sub(earlier.ops[i])),
+            resident: self.resident,
         }
     }
 }
@@ -48,6 +52,10 @@ impl core::fmt::Display for Traffic {
         if self.ops.iter().any(|&n| n != 0) {
             write!(f, "; ")?;
             crate::opcount::fmt_counts(&self.ops, f)?;
+        }
+        if self.resident[1] > 0 {
+            let gb = |b: u64| b as f64 / (1u64 << 30) as f64;
+            write!(f, "; resident {:.2} GiB, peak {:.2} GiB", gb(self.resident[0]), gb(self.resident[1]))?;
         }
         Ok(())
     }
@@ -81,6 +89,7 @@ pub fn snapshot() -> Traffic {
         faults: minor_faults(),
         instructions: instructions(),
         ops: crate::opcount::snapshot(),
+        resident: resident(),
     };
     #[cfg(not(target_has_atomic = "64"))]
     Traffic::default()
@@ -97,6 +106,21 @@ pub fn minor_faults() -> u64 {
         }
     }
     0
+}
+
+/// The process's resident bytes now and the most there ever were (`VmRSS` and `VmHWM` of
+/// `/proc/self/status`, Linux), zeros elsewhere. A phase in which the second number grew is where
+/// the process's peak was.
+pub fn resident() -> [u64; 2] {
+    #[cfg(all(feature = "std", target_os = "linux"))]
+    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+        let field = |name: &str| {
+            let line = status.lines().find_map(|l| l.strip_prefix(name))?;
+            Some(line.trim().trim_end_matches(" kB").parse::<u64>().ok()? << 10)
+        };
+        return [field("VmRSS:").unwrap_or(0), field("VmHWM:").unwrap_or(0)];
+    }
+    [0; 2]
 }
 
 /// User-mode instructions retired so far ([`Traffic::instructions`]).

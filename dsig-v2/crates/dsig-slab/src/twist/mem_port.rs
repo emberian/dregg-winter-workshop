@@ -542,7 +542,8 @@ mod tests {
         let mut accesses = Vec::new();
         for j in 0..n {
             let key = [DATA, STACK][j % 2] + 8 * ((7 * j as u64 + 3) % 16);
-            let at = 3 * ((5 * j) % 85);
+            // 84 places of three words, one an access (5 and 84 are coprime).
+            let at = 3 * ((5 * j) % 84);
             let a = MemAccess { key: at, read: at + 1, written: if j % 3 == 1 { at + 2 } else { at + 1 } };
             let cell = cells.entry(key).or_insert_with(|| first(key));
             (host_words[a.key], host_words[a.read]) = (key, *cell);

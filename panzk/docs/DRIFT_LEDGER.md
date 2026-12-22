@@ -361,19 +361,14 @@ which side is stronger. None is fixed unless it says so.
 `UmemPcm.SlicesAdjacent`); the layerless-spine leg order against `ConservationKernel.WellRun`
 (`5e4464f2`).
 
-## Capability-ring book and source, observed 2026-12-14
+## Capability-ring book: its RAM events and the memory proof
 
-The [Rust adapter](../crates/panzk-zkvm/src/pancake_weld.rs) and its embedded
-book use 16 RAM events, four of them unconditional initial reads.
-[Lean](../lean/PanZk/Zkvm/PancakeSemVmWeld.lean) proves
-`capRingPushProg_ramEvents = 25`. The current program also reads the starting
-checksum and eight starting slots. The [profile](../crates/panzk-zkvm/examples/sem_vm_dreggos_profile.rs)
-measures the pinned 16-event program. A passing replay does not establish
-artifact equivalence with the current theorem.
+The [Rust adapter](../crates/panzk-zkvm/src/pancake_weld.rs) runs the 25-event book the current
+[Lean](../lean/PanZk/Zkvm/PancakeSemVmWeld.lean) emits (`capRingPushProg_ramEvents`), and its trace,
+arena and `CrepSpec` statement are that book's.
 
-Preserve the previous book identity for existing receipts. Give the new book
-a versioned identity and generate the ordered event schema alongside it.
-Reconcile the host responses, inactive lanes, clock, bus commitment and
-theorem goal. Price all 25 events including cycle padding and rerun accepted
-and declined pushes. Compare against compiling this particular 8-slot page to
-static word equations, retaining the precondition and authenticated endpoints.
+`pancake_semvm_bus_weld_sound` assumes `TwistRealizes`: the events the book hashes are the reads and
+writes of the memory between the two roots. `verify_pancake_cap_ring_weld` checks the book's proof
+and the memory chain's proof against the same two roots, and nothing in it compares the book's events
+with the chain's operations. A receiver therefore does not have that hypothesis. It needs the book's
+events as ports of the memory argument (`SemDsl`'s Twist ports), in one table.

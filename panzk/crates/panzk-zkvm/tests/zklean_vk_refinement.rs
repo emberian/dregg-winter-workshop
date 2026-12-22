@@ -27,6 +27,9 @@ use panzk_zkvm::zolean::{
     ZoleanWitness, zklean_semvm_program,
 };
 
+// The provers' tables on huge pages, all from one pool (`dsig_field::huge_alloc`).
+dsig_field::huge_pages_allocator!();
+
 const E80: BinZkProfile = BinZkProfile::Everyday80;
 const S128: BinZkProfile = BinZkProfile::Standard128;
 const ISQRT: &str = "zklean_vkrefine_isqrt";
@@ -112,7 +115,7 @@ fn admission(env: &HolographicEnv, stem: &str, profile: BinZkProfile) -> std::sy
 }
 
 /// Admission proofs are smooth-bucket padded unless `VKREFINE_UNPADDED` is set: a padded proof of
-/// these statements is 2^28 words and needs a machine to match.
+/// these statements commits `2^34` or `2^35` bits.
 fn padded() -> bool {
     std::env::var_os("VKREFINE_UNPADDED").is_none()
 }

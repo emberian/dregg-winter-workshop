@@ -99,6 +99,12 @@ pub struct XofRng {
 }
 
 impl XofRng {
+    /// This stream from where it stands, to draw the same words a second time (a table rebuilt
+    /// instead of held). Two uses of one stream are one set of coins.
+    pub fn again(&self) -> Self {
+        Self { seed_words: self.seed_words, counter: self.counter, buf: self.buf, used: self.used }
+    }
+
     pub fn from_seed(seed: [u8; 32]) -> Self {
         let seed_words: [u64; 4] =
             core::array::from_fn(|i| u64::from_le_bytes(seed[8 * i..8 * i + 8].try_into().unwrap()));

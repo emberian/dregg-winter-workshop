@@ -1,16 +1,13 @@
 //! End-to-end verified Pancake (`TwistRam`) ↔ `sem_vm` (`SemDsl`) ↔ `UmemTwistCo` / `PrefixUmem` ↔
 //! `.zolean` weld over salted 48-byte (`384`-bit) `DRGLINK/BUS/v1` commitments.
 //!
-//! Version boundary: this module uses the embedded 16-event book. The current
-//! Lean source counts 25 events. See docs/DRIFT_LEDGER.md before transferring
-//! claims about the source to the embedded artifact.
 //! Related Lean definitions:
 //! `panzk/lean/PanZk/Zkvm/PancakeSemVmWeld.lean` (`pancake_semvm_bus_weld_sound`,
 //! `capRingPushStep_preserves_safety`, `pancakeCapRingBook`).
 //!
 //! Zero handwritten Rust constraints: [`pinned_pancake_cap_ring_program`] loads the canonical
-//! Lean-emitted `SVB6` book [`PANCAKE_CAP_RING_SEMBOOK`] (`460` words, `457` AND rows, `62`
-//! effects, `TurboShake12` + `ArenaHashPtr`) directly via [`SemVmProgram::from_lean_book_bytes`],
+//! Lean-emitted `SVB6` book [`PANCAKE_CAP_RING_SEMBOOK`] (`TurboShake12` +
+//! `ArenaHashPtr`) directly via [`SemVmProgram::from_lean_book_bytes`],
 //! pairs it with hiding [`dsig_slab::twist::UmemTwistCo`] (`UniformPlan`, `BinZkProfile::Standard128`)
 //! boundary commitments `pre_umem_root -> post_umem_root`, and links the exact 48-byte
 //! `DRGLINK/BUS/v1` `commit48` bus port directly into a hiding `.zolean` [`ZoleanCert`] deriving
@@ -64,9 +61,10 @@ pub const PROG_TAG_CAP_RING_V1: u64 = 0x504E_4B52_494E_4731;
 /// Domain tag compressing a 48-byte [`UmemRoot`] into a 256-bit `sem_vm` boundary root.
 pub const DOM_UMEM_ROOT_COMPRESS: u64 = 0x504E_4B55_4D45_4D31;
 
-/// `.zolean` predicate constant ID for `CrepSpec : Nat -> Nat -> Nat -> Nat -> Prop`
-/// matching `PanZk.Zkvm.PancakeSemVmWeld.crepSpecConstIdCapRing`.
-pub const CREP_SPEC_CONST_ID_CAP_RING: u64 = 7001;
+/// `.zolean` predicate constant ID for `CrepSpec : Nat^12 -> Prop`, applied to the memory root before,
+/// the memory root after and the statement payload; the book carries it
+/// (`PanZk.Zkvm.PancakeSemVmWeld.crepSpecConstIdCapRing`).
+pub const CREP_SPEC_CONST_ID_CAP_RING: u64 = 6;
 /// `.zolean` predicate constant ID for `CapRingSafetyInvariant : Nat -> Nat -> Nat -> Nat -> Prop`.
 pub const SAFETY_INVARIANT_CONST_ID: u64 = 7002;
 /// `.zolean` Hoare implication constant ID `capRingPush_hoare_safety`.
@@ -76,10 +74,10 @@ pub const HOARE_SAFETY_THM_CONST_ID: u64 = 7003;
 pub const CAP_RING_LOG_K: usize = 4;
 /// Number of 64-bit cells in the bounded capability ring-buffer RAM page (`2^4 = 16`).
 pub const CAP_RING_CELLS: usize = 1 << CAP_RING_LOG_K;
-/// Number of static `RamEvent` sites in the embedded book.
-pub const CAP_RING_STATIC_EVENTS: usize = 16;
-/// `log2(16)` = `4` cycle bits matching the 16 static `RamEvent` cycles exactly.
-pub const CAP_RING_LOG_T: usize = 4;
+/// Number of static `RamEvent` sites of `capRingPushProg` (Lean `capRingPushProg_ramEvents`).
+pub const CAP_RING_STATIC_EVENTS: usize = 25;
+/// Cycle bits of the page's Twist RAM: a cycle per event, padded to `2^5` with reads of cell 0.
+pub const CAP_RING_LOG_T: usize = 5;
 
 const DOM_LVL_NODE: u64 = 0x5A4C_4C56_4C4E_4431;
 const DOM_EXPR_NODE: u64 = 0x5A4C_4558_504E_4431;
@@ -246,16 +244,30 @@ pub fn pancake_stmt_payload(
     ])
 }
 
-/// Mirror of `PanZk.Zkvm.PancakeSemVmWeld.crepSpecExprHashDirect`.
-pub fn crep_spec_expr_hash(const_id: u64, payload: [u64; 4]) -> [u64; 4] {
+/// The expression hash of the constant `const_id` applied to the literals `args` in order.
+fn pred_app_hash(const_id: u64, args: &[u64]) -> [u64; 4] {
     let lu = ts12([DOM_LVL_NODE, 5, 0, 0, 0, 0, 0, 0]);
     let mut cur = ts12([DOM_EXPR_NODE, 3, const_id, 0, lu[0], lu[1], lu[2], lu[3]]);
-    for w in payload {
+    for &w in args {
         let lit = ts12([DOM_EXPR_NODE, 8, w, 0, 0, 0, 0, 0]);
         let pair = ts12([cur[0], cur[1], cur[2], cur[3], lit[0], lit[1], lit[2], lit[3]]);
         cur = ts12([DOM_EXPR_NODE, 4, pair[0], pair[1], pair[2], pair[3], 0, 0]);
     }
     cur
+}
+
+/// The arguments of `CrepSpec`: the memory roots before and after, then the statement payload.
+fn crep_spec_args(pre_mem_root: [u64; 4], post_mem_root: [u64; 4], payload: [u64; 4]) -> [u64; 12] {
+    let mut args = [0u64; 12];
+    args[..4].copy_from_slice(&pre_mem_root);
+    args[4..8].copy_from_slice(&post_mem_root);
+    args[8..].copy_from_slice(&payload);
+    args
+}
+
+/// Mirror of `PanZk.Zkvm.PancakeSemVmWeld.crepSpecExprHashDirect`.
+pub fn crep_spec_expr_hash(const_id: u64, pre_mem_root: [u64; 4], post_mem_root: [u64; 4], payload: [u64; 4]) -> [u64; 4] {
+    pred_app_hash(const_id, &crep_spec_args(pre_mem_root, post_mem_root, payload))
 }
 
 /// Mirror of `PanZk.Zkvm.PancakeSemVmWeld.pancakeSettledRoot`.
@@ -365,7 +377,7 @@ pub fn cap_ring_checksum(cells: &[u64; CAP_RING_CELLS]) -> u64 {
         ^ cells[11]
 }
 
-/// Complete execution trace of `capRingPushProg` producing the exact 16 `RamEvent`s, per-site load
+/// Complete execution trace of `capRingPushProg`: its `RamEvent`s in the program's order, per-site load
 /// responses, final memory image, and `TwistOp` cycle schedule.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CapRingTrace {
@@ -421,111 +433,84 @@ pub fn trace_cap_ring_push(
         return Err(PancakeWeldError::UnsafeInitialState);
     }
     let mut mem = state.cells;
-    let mut resps = [0u64; CAP_RING_STATIC_EVENTS];
-    let mut events = [RamEvent { live: false, is_write: false, addr: 0, val: 0 }; CAP_RING_STATIC_EVENTS];
-    let mut twist_ops = Vec::with_capacity(CAP_RING_STATIC_EVENTS);
+    let mut events: Vec<RamEvent> = Vec::with_capacity(CAP_RING_STATIC_EVENTS);
+    let load = |events: &mut Vec<RamEvent>, addr: u64, val: u64| {
+        events.push(RamEvent { live: true, is_write: false, addr, val });
+        val
+    };
 
-    // Events 0..3: header loads (head @ 0, count @ 8, epoch @ 16, perm @ 96)
-    let head = mem[0];
-    let count = mem[1];
-    let epoch = mem[2];
-    let perm = mem[12];
-    for (idx, (addr, val)) in [(0u64, head), (8, count), (16, epoch), (96, perm)]
-        .into_iter()
-        .enumerate()
-    {
-        resps[idx] = val;
-        events[idx] = RamEvent { live: true, is_write: false, addr, val };
-        twist_ops.push(TwistOp::Read((addr / 8) as u32));
+    // The header, then the eight slots the program recomputes the checksum from before it writes
+    // anything (`loadHeader`, `enforcePreSafe`; a safe state passes the check).
+    let head = load(&mut events, 0, mem[0]);
+    let count = load(&mut events, 8, mem[1]);
+    let epoch = load(&mut events, 16, mem[2]);
+    let perm = load(&mut events, 96, mem[12]);
+    let checksum = load(&mut events, 24, mem[3]);
+    for i in 0..8 {
+        load(&mut events, slot_addr(i), mem[4 + i as usize]);
     }
 
-    let cond = count < 8 && (perm & req_mask) == req_mask;
+    let accepted = count < 8 && (perm & req_mask) == req_mask;
+    if accepted && init_clock < 8 {
+        return Err(PancakeWeldError::KernelTrapped(SemOutcome::Trap));
+    }
+    // The accepting branch: three stores, the checksum loop, its store. A refused push emits the
+    // same events, none of them live, from the variables as they are (no assignment ran).
     let slot_idx = head.wrapping_add(count) & 7;
-    let slot_addr = 32u64.wrapping_add(slot_idx << 3);
-
-    if cond {
-        if init_clock < 8 {
-            return Err(PancakeWeldError::KernelTrapped(SemOutcome::Trap));
+    let bump = u64::from(accepted);
+    let new_count = count + bump;
+    let store = |events: &mut Vec<RamEvent>, mem: &mut [u64; CAP_RING_CELLS], addr: u64, val: u64| {
+        events.push(RamEvent { live: accepted, is_write: true, addr, val });
+        if accepted {
+            mem[(addr / 8) as usize] = val;
         }
-        // Event 4: dynamic store new_cap_word -> slots[slot_idx]
-        mem[4 + slot_idx as usize] = new_cap_word;
-        events[4] = RamEvent { live: true, is_write: true, addr: slot_addr, val: new_cap_word };
-        twist_ops.push(TwistOp::Write((slot_addr / 8) as u32, new_cap_word));
-
-        // Event 5: store count + 1 -> addr 8
-        let new_count = count.wrapping_add(1);
-        mem[1] = new_count;
-        events[5] = RamEvent { live: true, is_write: true, addr: 8, val: new_count };
-        twist_ops.push(TwistOp::Write(1, new_count));
-
-        // Event 6: store epoch + 1 -> addr 16
-        let new_epoch = epoch.wrapping_add(1);
-        mem[2] = new_epoch;
-        events[6] = RamEvent { live: true, is_write: true, addr: 16, val: new_epoch };
-        twist_ops.push(TwistOp::Write(2, new_epoch));
-
-        // Events 7..14: 8-iteration checksum loop loading slots[0..7]
-        let mut acc = 0u64;
-        for i in 0..8usize {
-            let addr = 32u64 + ((i as u64) << 3);
-            let val = mem[4 + i];
-            acc ^= val;
-            resps[7 + i] = val;
-            events[7 + i] = RamEvent { live: true, is_write: false, addr, val };
-            twist_ops.push(TwistOp::Read((4 + i) as u32));
+    };
+    store(&mut events, &mut mem, slot_addr(slot_idx), new_cap_word);
+    store(&mut events, &mut mem, 8, new_count);
+    store(&mut events, &mut mem, 16, epoch.wrapping_add(bump));
+    for i in 0..8 {
+        if accepted {
+            load(&mut events, slot_addr(i), mem[4 + i as usize]);
+        } else {
+            // The loop's index variable still holds the checksum the header load left in it.
+            events.push(RamEvent { live: false, is_write: false, addr: slot_addr(checksum), val: 0 });
         }
-
-        // Event 15: store checksum -> addr 24
-        mem[3] = acc;
-        events[15] = RamEvent { live: true, is_write: true, addr: 24, val: acc };
-        twist_ops.push(TwistOp::Write(3, acc));
-
-        let checked_mem = check_ram_events(&state.cells, &events)?;
-        debug_assert_eq!(checked_mem, mem);
-
-        Ok(CapRingTrace {
-            init_mem: state.cells,
-            final_mem: mem,
-            new_cap_word,
-            req_mask,
-            init_clock,
-            final_clock: init_clock - 8,
-            out_var0: (1u64 << 32) | new_count,
-            accepted: true,
-            resps,
-            events,
-            twist_ops,
-        })
-    } else {
-        // Inactive branch events (live = false) mirror Lean's unrolled `texec`:
-        events[4] = RamEvent { live: false, is_write: true, addr: slot_addr, val: new_cap_word };
-        events[5] = RamEvent { live: false, is_write: true, addr: 8, val: count };
-        events[6] = RamEvent { live: false, is_write: true, addr: 16, val: epoch };
-        for i in 0..8usize {
-            events[7 + i] = RamEvent { live: false, is_write: false, addr: 32, val: 0 };
-        }
-        events[15] = RamEvent { live: false, is_write: true, addr: 24, val: 0 };
-        for _ in 4..CAP_RING_STATIC_EVENTS {
-            twist_ops.push(TwistOp::Read(0));
-        }
-
-        let checked_mem = check_ram_events(&state.cells, &events)?;
-        debug_assert_eq!(checked_mem, state.cells);
-
-        Ok(CapRingTrace {
-            init_mem: state.cells,
-            final_mem: state.cells,
-            new_cap_word,
-            req_mask,
-            init_clock,
-            final_clock: init_clock,
-            out_var0: 0,
-            accepted: false,
-            resps,
-            events,
-            twist_ops,
-        })
     }
+    let new_checksum = if accepted { cap_ring_checksum(&mem) } else { checksum };
+    store(&mut events, &mut mem, 24, new_checksum);
+
+    let events: [RamEvent; CAP_RING_STATIC_EVENTS] = events.try_into().expect("an event per static site");
+    let checked_mem = check_ram_events(&state.cells, &events)?;
+    debug_assert_eq!(checked_mem, mem);
+    let twist_ops = events
+        .iter()
+        .map(|ev| match *ev {
+            RamEvent { live: false, .. } => TwistOp::Read(0),
+            RamEvent { is_write: false, addr, .. } => TwistOp::Read((addr / 8) as u32),
+            RamEvent { addr, val, .. } => TwistOp::Write((addr / 8) as u32, val),
+        })
+        .chain(core::iter::repeat(TwistOp::Read(0)))
+        .take(1 << CAP_RING_LOG_T)
+        .collect();
+
+    Ok(CapRingTrace {
+        init_mem: state.cells,
+        final_mem: mem,
+        new_cap_word,
+        req_mask,
+        init_clock,
+        final_clock: if accepted { init_clock - 8 } else { init_clock },
+        out_var0: if accepted { (1u64 << 32) | new_count } else { 0 },
+        accepted,
+        resps: events.map(|ev| if ev.is_write { 0 } else { ev.val }),
+        events,
+        twist_ops,
+    })
+}
+
+/// The address `capRingPushProg` computes for slot `i` (`32 + (i << 3)`, wrapping as its words do).
+fn slot_addr(i: u64) -> u64 {
+    32u64.wrapping_add(i << 3)
 }
 
 /// Pack the `initial_arena` consumed by Lean-emitted `pancake_cap_ring.sembook`.
@@ -540,9 +525,10 @@ pub fn pack_pancake_initial_arena(
     // Cells 2..3: pre_mem_root (4 words)
     // Cells 4..5: post_mem_root (4 words)
     // Cell 6: (init_clock, 0) (2 words)
-    // Cells 7..22: (resps[k], 0) (32 words)
-    // Cell 23: (0, 0) padding to even cell count (24 cells = 48 words)
-    let mut arena = Vec::with_capacity(48);
+    // Cells 7..31: (resps[k], 0) (50 words)
+    const CELLS: usize = 7 + CAP_RING_STATIC_EVENTS;
+    const { assert!(CELLS.is_multiple_of(2), "digests are two cells at an even cell") };
+    let mut arena = Vec::with_capacity(2 * CELLS);
     arena.extend_from_slice(&bus_salt);
     arena.extend_from_slice(&pre_mem_root);
     arena.extend_from_slice(&post_mem_root);
@@ -552,8 +538,6 @@ pub fn pack_pancake_initial_arena(
         arena.push(r);
         arena.push(0);
     }
-    arena.push(0);
-    arena.push(0);
     arena
 }
 
@@ -561,7 +545,8 @@ pub fn pack_pancake_initial_arena(
 // 2. `.zolean` Hoare Safety Environment & Linked Witness Builder
 // =================================================================================================
 
-/// Registered `.zolean` environment binding `capRingPush_hoare_safety : CrepSpec(payload) -> SafetyInvariant(postMemRoot)`.
+/// Registered `.zolean` environment binding
+/// `capRingPush_hoare_safety : CrepSpec(preMemRoot, postMemRoot, payload) -> SafetyInvariant(postMemRoot)`.
 #[derive(Clone, Debug)]
 pub struct PancakeHoareZoleanEnv {
     pub env: HolographicEnv,
@@ -577,7 +562,7 @@ pub struct PancakeHoareZoleanEnv {
     pub safety_goal_hash: BinDigest,
 }
 
-fn push_pred_app4(exprs: &mut Vec<ZoleanExprKind>, const_id: u64, ulst_nil: u32, words: [u64; 4]) -> u32 {
+fn push_pred_app(exprs: &mut Vec<ZoleanExprKind>, const_id: u64, ulst_nil: u32, args: &[u64]) -> u32 {
     let mut cur = exprs.len() as u32;
     exprs.push(ZoleanExprKind::Const {
         const_id,
@@ -585,7 +570,7 @@ fn push_pred_app4(exprs: &mut Vec<ZoleanExprKind>, const_id: u64, ulst_nil: u32,
         is_ctor_nf: false,
         ctor_env_idx: None,
     });
-    for w in words {
+    for &w in args {
         let lit = exprs.len() as u32;
         exprs.push(ZoleanExprKind::LitNat(w));
         let app = exprs.len() as u32;
@@ -596,15 +581,17 @@ fn push_pred_app4(exprs: &mut Vec<ZoleanExprKind>, const_id: u64, ulst_nil: u32,
 }
 
 /// Build the `.zolean` `HolographicEnv` registering the Hoare safety implication
-/// `capRingPush_hoare_safety : CrepSpec(payload) -> CapRingSafetyInvariant(post_mem_root)`!
+/// `capRingPush_hoare_safety : CrepSpec(pre_mem_root, post_mem_root, payload) -> CapRingSafetyInvariant(post_mem_root)`.
+/// The program checks the state it starts from, so its specification needs no premise about it.
 pub fn build_pancake_hoare_zolean_env(
-    payload: [u64; 4],
+    pre_mem_root: [u64; 4],
     post_mem_root: [u64; 4],
+    payload: [u64; 4],
 ) -> Result<PancakeHoareZoleanEnv, PancakeWeldError> {
     let levels = vec![ZoleanLevelKind::ListNil];
     let mut exprs = Vec::new();
-    let crep_spec_expr_idx = push_pred_app4(&mut exprs, CREP_SPEC_CONST_ID_CAP_RING, 0, payload);
-    let safety_goal_expr_idx = push_pred_app4(&mut exprs, SAFETY_INVARIANT_CONST_ID, 0, post_mem_root);
+    let crep_spec_expr_idx = push_pred_app(&mut exprs, CREP_SPEC_CONST_ID_CAP_RING, 0, &crep_spec_args(pre_mem_root, post_mem_root, payload));
+    let safety_goal_expr_idx = push_pred_app(&mut exprs, SAFETY_INVARIANT_CONST_ID, 0, &post_mem_root);
     let hoare_imp_expr_idx = exprs.len() as u32;
     exprs.push(ZoleanExprKind::ForallE(crep_spec_expr_idx, safety_goal_expr_idx));
     let hoare_thm_const_expr_idx = exprs.len() as u32;
@@ -625,8 +612,8 @@ pub fn build_pancake_hoare_zolean_env(
         nat_env_idx: None,
         reflect: None,
     };
-    let crep_hash = crep_spec_expr_hash(CREP_SPEC_CONST_ID_CAP_RING, payload);
-    let safety_expr_hash = crep_spec_expr_hash(SAFETY_INVARIANT_CONST_ID, post_mem_root);
+    let crep_hash = crep_spec_expr_hash(CREP_SPEC_CONST_ID_CAP_RING, pre_mem_root, post_mem_root, payload);
+    let safety_expr_hash = pred_app_hash(SAFETY_INVARIANT_CONST_ID, &post_mem_root);
     let imp_pair = ts12([
         crep_hash[0],
         crep_hash[1],
@@ -673,7 +660,7 @@ pub fn build_pancake_hoare_zolean_env(
 }
 
 /// Build the `.zolean` witness deriving `⊢ CapRingSafetyInvariant(post_mem_root)` by combining
-/// `CiteEnv(capRingPush_hoare_safety)` with a single `BusImportHyp` importing `⊢ CrepSpec(payload)`
+/// `CiteEnv(capRingPush_hoare_safety)` with a single `BusImportHyp` importing `⊢ CrepSpec(pre, post, payload)`
 /// over the exact 48-byte `DRGLINK/BUS/v1` `commit48` emitted by `pancake_cap_ring.sembook`!
 pub fn build_linked_safety_zolean_witness(
     hoare_env: &PancakeHoareZoleanEnv,
@@ -729,7 +716,7 @@ pub fn build_linked_safety_zolean_witness(
             force_cut: false,
             rule: ZoleanFactRule::EqStruct { sub: 6, p1: Some(0), p2: None },
         },
-        // Fact 2: `BusImportHyp` importing `⊢ CrepSpec(payload)` over exact 48B `DRGLINK/BUS/v1`!
+        // Fact 2: `BusImportHyp` importing `⊢ CrepSpec(pre, post, payload)` over exact 48B `DRGLINK/BUS/v1`!
         ZoleanFactStep {
             rank: 3,
             cls: 1,
@@ -791,7 +778,7 @@ pub fn build_linked_safety_zolean_witness(
 // 3. Complete Hiding `UniformPlan` (`Standard128`) Prover & Verifier
 // =================================================================================================
 
-/// Twist RAM layout and parameters for the 16-cell, 16-cycle capability ring page.
+/// Twist RAM layout and parameters for the 16-cell, 32-cycle capability ring page.
 pub fn cap_ring_twist_layout() -> Result<(TwistParams, Layout), PancakeWeldError> {
     let tp = twist_params(CAP_RING_LOG_K, CAP_RING_LOG_T)?;
     let seg_names: Vec<(String, usize)> = twist_segments(&tp)
@@ -904,7 +891,7 @@ pub fn prove_pancake_cap_ring_weld(
         post_mem_root,
         &trace.events,
     );
-    let crep_eh = crep_spec_expr_hash(CREP_SPEC_CONST_ID_CAP_RING, payload);
+    let crep_eh = crep_spec_expr_hash(CREP_SPEC_CONST_ID_CAP_RING, pre_mem_root, post_mem_root, payload);
     let bus_wit = ZoleanBusWitness {
         direction: BusPortDir::Export,
         schema: ZOLEAN_PROP_BUS_SCHEMA,
@@ -936,7 +923,7 @@ pub fn prove_pancake_cap_ring_weld(
 
     // 4. Prove linked hiding `.zolean` certificate deriving `⊢ CapRingSafetyInvariant(post_mem_root)`
     //    via `BusImportHyp` over the EXACT 48-byte `DRGLINK/BUS/v1` `bus_commit48`:
-    let hoare_env = build_pancake_hoare_zolean_env(payload, post_mem_root)?;
+    let hoare_env = build_pancake_hoare_zolean_env(pre_mem_root, post_mem_root, payload)?;
     let zolean_wit = build_linked_safety_zolean_witness(&hoare_env, bus_salt);
     let zolean_seed = os_fresh_seed(SEED_DOMAIN_ZOLEAN, caller_entropy)?;
     let zolean_cert = ZoleanCert::prove_zklean_zk(&hoare_env.env, &zolean_wit, profile, zolean_seed)?;
@@ -1092,7 +1079,7 @@ mod tests {
     /// The linking witness alone: the import types the variable of its own port.
     #[test]
     fn linked_safety_witness_runs_with_the_ports_own_variable() {
-        let env = build_pancake_hoare_zolean_env([1, 2, 3, 4], [5, 6, 7, 8]).unwrap();
+        let env = build_pancake_hoare_zolean_env([1, 2, 3, 4], [5, 6, 7, 8], [9, 10, 11, 12]).unwrap();
         let mut wit = build_linked_safety_zolean_witness(&env, [9; 4]);
         let (_, goal) = wit.execute(&env.env).unwrap();
         assert_eq!(goal, env.safety_goal_hash);
@@ -1249,7 +1236,7 @@ mod tests {
             post_r,
             &full_trace.events,
         );
-        let eh = crep_spec_expr_hash(CREP_SPEC_CONST_ID_CAP_RING, payload);
+        let eh = crep_spec_expr_hash(CREP_SPEC_CONST_ID_CAP_RING, pre_r, post_r, payload);
         let c48 = ZoleanBusWitness {
             direction: BusPortDir::Export,
             schema: ZOLEAN_PROP_BUS_SCHEMA,
@@ -1280,6 +1267,14 @@ mod tests {
         //          matching `tooth_pancake_weld_insufficient_clock_traps`!
         let low_clk_arena = pack_pancake_initial_arena(salt, pre_r, post_r, 2, &honest_trace.resps);
         let trapped = execute_raw_pancake_cap_ring(0xCAFE, 0x0F, low_clk_arena).unwrap();
+        assert_eq!(trapped.statement.outcome, SemOutcome::Trap);
+
+        // The book checks the state it starts from itself: a stored checksum that is not the slots'
+        // traps, matching `tooth_pancake_weld_unsafe_prestate_traps`.
+        let mut bad_resps = honest_trace.resps;
+        bad_resps[4] ^= 1;
+        let unsafe_arena = pack_pancake_initial_arena(salt, pre_r, post_r, 16, &bad_resps);
+        let trapped = execute_raw_pancake_cap_ring(0xCAFE, 0x0F, unsafe_arena).unwrap();
         assert_eq!(trapped.statement.outcome, SemOutcome::Trap);
 
         // Tooth 4 (REVIEW_05 #4): Unsafe initial states (`head >= 8`, `count > 8`, or bad checksum)

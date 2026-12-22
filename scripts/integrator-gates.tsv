@@ -438,3 +438,6 @@ gpu3-width	dsig-slab	lib	vulkan	whole_proof::gpu::a_whole_proof_at_192_made_on_t
 ssq-192	dsig-keccak-gkr	lib	-	tests:: power:: tail::	light	-	-
 ssq-192	dsig-slab	lib	-	adjacent_link::tests::the_link_runs_over_192_bits_as_over_320 keccak::sponge_tests::	light	-	-
 ssq-192	panzk-zkvm	lib	-	solana_squared::step::l1::tests::a_batch_is_proved_over_192_bits sem_vm::tests::perm_chain_proves_and_refuses_lies_at_the_new_checks	light	-	-
+hiding-memory	dsig-binfield	lib	-	pcs::tests::a_code_made_by_parts_commits_and_opens_as_the_kept_one	light	-	-
+hiding-memory	panzk-zkvm	lib	-	pancake_weld::	light	-	-
+hiding-memory	panzk-zkvm	lib	-	proof_compiler::tests::half_a	heavy	-	-

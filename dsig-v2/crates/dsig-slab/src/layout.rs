@@ -1105,10 +1105,16 @@ impl ReservedLayout {
     /// (`E::WORDS * bank_values.len() == bank_words()`), into `out` (table-index order,
     /// `out.len() == committed_words()`), leaving every reserved block untouched.
     pub fn fill_committed_table<E: ChallengeField>(&self, logical: &[u64], bank_values: &[E], out: &mut [u64]) -> Result<(), PaddingError> {
-        assert_eq!(logical.len(), self.logical.words(), "the logical table");
-        assert_eq!(bank_values.len() * E::WORDS, self.bank_words, "bank word count");
         assert_eq!(out.len(), self.committed_words(), "committed table word count");
+        self.check_padding(logical)?;
+        self.fill_committed_range(logical, bank_values, 0, out);
+        Ok(())
+    }
 
+    /// Whether `logical` is the tiled view the pieces are cut from: every segment's padding
+    /// conforms and the words past the segments are zero.
+    pub fn check_padding(&self, logical: &[u64]) -> Result<(), PaddingError> {
+        assert_eq!(logical.len(), self.logical.words(), "the logical table");
         if self.logical.is_tiled() {
             for (s, seg) in self.logical.segments.iter().enumerate() {
                 let words = &logical[self.logical.word_range(SegId(s))];
@@ -1125,8 +1131,18 @@ impl ReservedLayout {
         if logical[used..].iter().any(|&w| w != 0) {
             return Err(PaddingError::Tail);
         }
+        Ok(())
+    }
 
+    /// The words `start .. start + out.len()` of what [`Self::fill_committed_table`] writes, for a
+    /// table [`Self::check_padding`] accepts.
+    pub fn fill_committed_range<E: ChallengeField>(&self, logical: &[u64], bank_values: &[E], start: usize, out: &mut [u64]) {
+        assert_eq!(logical.len(), self.logical.words(), "the logical table");
+        assert_eq!(bank_values.len() * E::WORDS, self.bank_words, "bank word count");
+        let stop = start + out.len();
+        assert!(stop <= self.committed_words(), "a range of the committed table");
         par::for_each_chunk_mut(out, 1 << 12, |off, part| {
+            let off = start + off;
             let end = off + part.len();
             let first = self.by_offset.partition_point(|&i| {
                 let p = &self.pieces[i];
@@ -1146,12 +1162,13 @@ impl ReservedLayout {
         let mut at = 0usize;
         for r in &self.bank_ranges {
             for idx in r.clone() {
-                out[idx] = bank_values[at / E::WORDS].words()[at % E::WORDS].0;
+                if (start..stop).contains(&idx) {
+                    out[idx - start] = bank_values[at / E::WORDS].words()[at % E::WORDS].0;
+                }
                 at += 1;
             }
         }
         debug_assert_eq!(at, self.bank_words);
-        Ok(())
     }
 }
 

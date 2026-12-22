@@ -220,7 +220,7 @@ impl Kat {
         code0[bad * f0 + 1] ^= GF2_64(1);
         let tree0 = crate::merkle::tree_of_gf64_fibers(0, &code0, f0);
         let comm = BinCommitment { root: tree0.root() };
-        let state = BinProverState { params: params.clone(), commitment: comm.clone(), coeffs: honest.coeffs.clone(), code0, tree0: Some(tree0), accel: None };
+        let state = BinProverState { params: params.clone(), commitment: comm.clone(), coeffs: honest.coeffs.clone(), code0, code_parts: Vec::new(), tree0: Some(tree0), accel: None };
         let claims = random_claims(&mut rng, &words, 16, 1);
         let (mut hit, mut missed) = (false, false);
         for label in 0u32..64 {

@@ -1399,28 +1399,46 @@ impl WordSystem {
         let mut jobs: Vec<(&mut [u64], &mut [u64], &mut [u64])> =
             a.chunks_mut(span).zip(b.chunks_mut(span)).zip(c.chunks_mut(span)).map(|((x, y), z)| (x, y, z)).collect();
         par::for_each_chunk_mut(&mut jobs, 1, |first, part| {
-            let (mut ba, mut bb, mut bc) = (vec![0u64; 64 * m], vec![0u64; 64 * m], vec![0u64; 64 * m]);
+            let mut packed = core::array::from_fn(|_| vec![0u64; 64 * m]);
             for (j, (oa, ob, oc)) in part.iter_mut().enumerate() {
                 let l0 = 64 * (first + j);
                 let take = (num_lanes - l0).min(64);
-                self.eval_lanes_64(
-                    &seg_words[l0 * lane_stride..(l0 + take) * lane_stride],
-                    lane_stride,
-                    take,
-                    &mut ba[..take * m],
-                    &mut bb[..take * m],
-                    &mut bc[..take * m],
-                );
-                for k in 0..take {
-                    let (dst, src) = (k << row_vars, k * m);
-                    oa[dst..dst + m].copy_from_slice(&ba[src..src + m]);
-                    ob[dst..dst + m].copy_from_slice(&bb[src..src + m]);
-                    oc[dst..dst + m].copy_from_slice(&bc[src..src + m]);
-                }
+                self.eval_flat_lanes_into(&seg_words[l0 * lane_stride..(l0 + take) * lane_stride], lane_stride, row_vars, oa, ob, oc, &mut packed);
             }
         });
         drop(jobs);
         [a, b, c]
+    }
+
+    /// The rows of a flat system in the lanes of `lane_words`, `2^row_vars` words apart in each side;
+    /// the words between a lane's last row and the next lane are left as they are. `packed` is
+    /// scratch for `64` lanes' rows a side.
+    #[allow(clippy::too_many_arguments)]
+    fn eval_flat_lanes_into(
+        &self,
+        lane_words: &[u64],
+        lane_stride: usize,
+        row_vars: usize,
+        a: &mut [u64],
+        b: &mut [u64],
+        c: &mut [u64],
+        [ba, bb, bc]: &mut [Vec<u64>; 3],
+    ) {
+        let m = self.consts.len();
+        assert!(self.blocks.is_empty() && m <= 1 << row_vars, "a flat system of at most the padded rows");
+        if m == 0 {
+            return;
+        }
+        for (j, words) in lane_words.chunks(64 * lane_stride).enumerate() {
+            let take = words.len() / lane_stride;
+            self.eval_lanes_64(words, lane_stride, take, &mut ba[..take * m], &mut bb[..take * m], &mut bc[..take * m]);
+            for k in 0..take {
+                let (dst, src) = ((64 * j + k) << row_vars, k * m);
+                a[dst..dst + m].copy_from_slice(&ba[src..src + m]);
+                b[dst..dst + m].copy_from_slice(&bb[src..src + m]);
+                c[dst..dst + m].copy_from_slice(&bc[src..src + m]);
+            }
+        }
     }
 
     /// Evaluate a straight-line witness system in place: for each row `i` where `C` contains a unique
@@ -3241,12 +3259,99 @@ enum RowWeight<E: ChallengeField> {
     Eq(Vec<E>),
 }
 
+/// The packed rows of a zerocheck region, one word a row a side: side by side in memory, or made from
+/// the segment's words whenever a pass reads them.
+enum RegionRows<'a> {
+    /// `A`, `B` and `C`; a region without a `C` side keeps it empty.
+    Packed([Vec<u64>; 3]),
+    /// The rows of the flat `sys` in each lane of `seg`, padded with zero rows to `2^row_vars` a lane
+    /// ([`WordSystem::eval_lane_rows`]).
+    Lanes { sys: &'a WordSystem, seg: &'a [u64], lane_stride: usize, row_vars: usize },
+}
+
+/// Rows evaluated at once by a pass over [`RegionRows::Lanes`]: `1 MiB` a side.
+const LANE_ROWS_UNIT: usize = 1 << 17;
+
+impl RegionRows<'_> {
+    /// Words a side.
+    fn len(&self) -> usize {
+        match self {
+            Self::Packed([a, _, _]) => a.len(),
+            Self::Lanes { seg, lane_stride, row_vars, .. } => (seg.len() / lane_stride) << row_vars,
+        }
+    }
+
+    fn has_c(&self) -> bool {
+        match self {
+            Self::Packed([_, _, c]) => !c.is_empty(),
+            Self::Lanes { .. } => true,
+        }
+    }
+
+    /// The rows in memory.
+    fn pack(self) -> Self {
+        match self {
+            Self::Lanes { sys, seg, lane_stride, row_vars } => Self::Packed(sys.eval_lane_rows(seg, lane_stride, seg.len() / lane_stride, row_vars)),
+            packed => packed,
+        }
+    }
+
+    /// The three sides, of rows in memory.
+    fn sides(&self) -> [&[u64]; 3] {
+        match self {
+            Self::Packed(sides) => sides.each_ref().map(Vec::as_slice),
+            Self::Lanes { .. } => unreachable!("rows in memory"),
+        }
+    }
+
+    /// Fold `f(state, i, sides)` over the blocks `i` of `block` words (a power of two; the last may
+    /// be short), in parallel. Without a `C` side its slice is empty.
+    fn fold_blocks<S: Send>(&self, block: usize, init: impl Fn() -> S + Sync, f: impl Fn(S, usize, [&[u64]; 3]) -> S + Sync, merge: impl Fn(S, S) -> S) -> S {
+        let len = self.len();
+        match self {
+            Self::Packed(sides) => par::fold_range(
+                len.div_ceil(block),
+                1,
+                init,
+                |s, i| {
+                    let part = i * block..(i * block + block).min(len);
+                    f(s, i, sides.each_ref().map(|side| if side.is_empty() { &[][..] } else { &side[part.clone()] }))
+                },
+                merge,
+            ),
+            Self::Lanes { sys, seg, lane_stride, row_vars } => {
+                let lanes = (LANE_ROWS_UNIT >> row_vars).max(1).min(seg.len() / lane_stride);
+                let unit = lanes << row_vars;
+                assert!(unit.is_multiple_of(block) || unit == len, "a unit of whole blocks");
+                let room = || core::array::from_fn::<Vec<u64>, 3, _>(|_| vec![0u64; unit]);
+                let packed = || core::array::from_fn::<Vec<u64>, 3, _>(|_| vec![0u64; 64 * sys.consts.len()]);
+                par::fold_range(
+                    len / unit,
+                    1,
+                    || (init(), room(), packed()),
+                    |(mut s, mut rows, mut packed), u| {
+                        let [a, b, c] = &mut rows;
+                        sys.eval_flat_lanes_into(&seg[u * lanes * lane_stride..(u + 1) * lanes * lane_stride], *lane_stride, *row_vars, a, b, c, &mut packed);
+                        for i in 0..unit.div_ceil(block) {
+                            let part = i * block..(i * block + block).min(unit);
+                            s = f(s, u * unit / block + i, [&a[part.clone()], &b[part.clone()], &c[part]]);
+                        }
+                        (s, rows, packed)
+                    },
+                    |(x, rows, packed), (y, ..)| (merge(x, y), rows, packed),
+                )
+                .0
+            }
+        }
+    }
+}
+
 /// The 729 sums `acc[v] = sum_row e(row) (A(v) B(v) + C(v))` over the rows of `weight` (a row
 /// past the packed words, or with weight zero, adds nothing). `e` is a low table times one scale
 /// per block of its length: the [`WordBitMap`] of each 64 low weights is built once, a block's sums
 /// are taken under the low weights ([`BitSums`]) and scaled once.
-fn bit_round_sums<E: ChallengeField>(weight: &RowWeight<E>, a_words: &[u64], b_words: &[u64], c_words: &[u64]) -> Vec<E> {
-    let rows = a_words.len();
+fn bit_round_sums<E: ChallengeField>(weight: &RowWeight<E>, words: &RegionRows<'_>) -> Vec<E> {
+    let rows = words.len();
     let RowWeight::Eq(tau_rows) = weight;
     let eq = StreamingEq::new(tau_rows);
     dsig_field::traffic::stream(rows * 3 * 8, 0);
@@ -3268,9 +3373,8 @@ fn bit_round_sums<E: ChallengeField>(weight: &RowWeight<E>, a_words: &[u64], b_w
             WordBitMap::new(&weights)
         })
         .collect();
-    par::fold_range(
-        rows.div_ceil(block),
-        1,
+    words.fold_blocks(
+        block,
         || Work {
             acc: vec![E::ZERO; TERN],
             part: BitSums::new(TERN.next_multiple_of(8)),
@@ -3279,15 +3383,15 @@ fn bit_round_sums<E: ChallengeField>(weight: &RowWeight<E>, a_words: &[u64], b_w
             pc: Box::new([0; TERN]),
             masks: vec![0; TERN.next_multiple_of(8)],
         },
-        |mut w, blk| {
+        |mut w, blk, [a_words, b_words, c_words]| {
             let scale = eq.block_scale(blk);
             if scale == E::ZERO {
                 return w;
             }
             let mut any = false;
             for (g, map) in maps.iter().enumerate() {
-                let lo = blk * block + g * 64;
-                let hi = (lo + 64).min(rows).min((blk + 1) * block);
+                let lo = g * 64;
+                let hi = (lo + 64).min(a_words.len());
                 if lo >= hi {
                     break;
                 }
@@ -3388,6 +3492,15 @@ fn bit_round_evals<E: ChallengeField>(acc: &[E], tau_j: &[E], rho: &[E]) -> [E; 
     })
 }
 
+/// Rows past which a region binds its first dense rounds on the packed words, without a field
+/// table: a field table is `5` times the words of its rows and the first round's halves them, so
+/// a region of `2^27` rows would write `7.5 GiB` in its first bind. A round on the words reads all
+/// of them, where a round on the tables reads half of the round's before. The unit tests' regions
+/// take both ways.
+const WORD_ROUND_ROWS: usize = if cfg!(test) { 1 << 5 } else { 1 << 22 };
+/// Words a packed row may grow to in those rounds (a byte table of `80 KiB` each).
+const WORD_ROUND_WEIGHTS: usize = 16;
+
 /// Pairs of a dense round's message per block: the block's tables (`A, B, C` and a weight table,
 /// `160 KiB` each) stay in cache from their fold to the next message.
 const DENSE_PAIRS: usize = 1 << 11;
@@ -3399,10 +3512,10 @@ const DENSE_EQ_LO: usize = 12;
 /// A dense region's tables: the packed rows read through byte tables of the bit weights
 /// (`eq(rho, .)` after six bit rounds) before the first
 /// dense round binds, field elements after. A row is `luts.len()` consecutive words, word `u`
-/// weighed by `weights[u]`. A region without a `C` side keeps `c` empty in both forms: its summand
+/// weighed by `weights[u]`. A region without a `C` side keeps it empty in both forms: its summand
 /// is `A B`.
-enum DenseTables<E: ChallengeField> {
-    Words { luts: Vec<crate::bit_stream::ByteLut<E>>, weights: Vec<[E; 64]>, a: Vec<u64>, b: Vec<u64>, c: Vec<u64> },
+enum DenseTables<'a, E: ChallengeField> {
+    Words { luts: Vec<crate::bit_stream::ByteLut<E>>, weights: Vec<[E; 64]>, words: RegionRows<'a> },
     Field([Vec<E>; 3]),
     /// The tables on the GPU of a `dsig_slab::gpu` scope (with a weight table, the table too), until
     /// they are [`crate::gpu::ZEROCHECK_CPU_TAIL_ROWS`] long.
@@ -3530,8 +3643,8 @@ fn add_sums<E: ChallengeField>(a: DenseSums<E>, b: DenseSums<E>) -> DenseSums<E>
 /// never a table: a round's sums carry `eq(tau_rows[round + 1..], .)` as a low table of
 /// `2^DENSE_EQ_LO` entries and a high factor per block, computing only `[T0, Tinf]` via
 /// [`weighted_zerocheck_t0_tinf`] and recovering `T1` in `O(1)` from `u_claim`.
-struct DenseRegion<E: ChallengeField> {
-    tables: DenseTables<E>,
+struct DenseRegion<'a, E: ChallengeField> {
+    tables: DenseTables<'a, E>,
     weight: DenseWeight<E>,
     /// Dense rounds bound so far.
     round: usize,
@@ -3545,7 +3658,7 @@ struct DenseRegion<E: ChallengeField> {
     spare: [Vec<E>; 3],
 }
 
-impl<E: ChallengeField> DenseRegion<E> {
+impl<'a, E: ChallengeField> DenseRegion<'a, E> {
     /// A field region starts dense at round zero. Compute its first
     /// T1 directly, since no individual region claim is supplied and
     /// the exact prover must also handle unsatisfied rows.
@@ -3591,10 +3704,8 @@ impl<E: ChallengeField> DenseRegion<E> {
         rho: &[E],
         u_claim: E,
         weight: RowWeight<E>,
-        a: Vec<u64>,
-        b: Vec<u64>,
-        c: Vec<u64>,
-        #[cfg_attr(not(feature = "vulkan"), allow(unused_mut, unused_variables))] mut words: Option<RegionWords>,
+        words: RegionRows<'a>,
+        #[cfg_attr(not(feature = "vulkan"), allow(unused_mut, unused_variables))] mut device: Option<RegionWords>,
     ) -> Self {
         let eq6: [E; 64] = eq_table(rho).try_into().expect("six bound variables");
         let e6 = dot(&eq6, &eq_table(tau_j));
@@ -3603,7 +3714,8 @@ impl<E: ChallengeField> DenseRegion<E> {
         let weight = DenseWeight::Eq { tau_rows, k: e6 };
         #[cfg(feature = "vulkan")]
         if let DenseWeight::Eq { tau_rows, .. } = &weight
-            && let Some(mut session) = crate::gpu::maybe_start_zerocheck_words(words.take(), &a, &b, &c, &eq6)
+            && let RegionRows::Packed([a, b, c]) = &words
+            && let Some(mut session) = crate::gpu::maybe_start_zerocheck_words(device.take(), a, b, c, &eq6)
         {
             let (lo, hi) = Self::eq_factors(tau_rows, 0);
             let pending = Some(GpuSums::Eq(session.sums(lo, hi)));
@@ -3611,7 +3723,7 @@ impl<E: ChallengeField> DenseRegion<E> {
             return Self { tables, weight, round: 0, u_claim, cur_t: [E::ZERO; 3], msg: [E::ZERO; 4], spare: Default::default() };
         }
         let mut region = Self {
-            tables: DenseTables::Words { luts: vec![crate::bit_stream::ByteLut::new(&eq6)], weights: vec![eq6], a, b, c },
+            tables: DenseTables::Words { luts: vec![crate::bit_stream::ByteLut::new(&eq6)], weights: vec![eq6], words },
             weight,
             round: 0,
             u_claim,
@@ -3685,7 +3797,7 @@ impl<E: ChallengeField> DenseRegion<E> {
     /// The tables' length.
     fn len(&self) -> usize {
         match &self.tables {
-            DenseTables::Words { luts, a, .. } => a.len() / luts.len(),
+            DenseTables::Words { luts, words, .. } => words.len() / luts.len(),
             DenseTables::Field(t) => t[0].len(),
             #[cfg(feature = "vulkan")]
             DenseTables::Gpu { session, .. } => session.len(),
@@ -3695,10 +3807,7 @@ impl<E: ChallengeField> DenseRegion<E> {
     /// `[A, B, C]` at the region's point, once its tables are one entry.
     fn finals(&self) -> [E; 3] {
         match &self.tables {
-            DenseTables::Words { luts, a, b, c, .. } => {
-                let row = |words: &[u64]| if words.is_empty() { E::ZERO } else { Self::row_value(luts, words, 0) };
-                [row(a), row(b), row(c)]
-            }
+            DenseTables::Words { luts, words, .. } => words.sides().map(|side| if side.is_empty() { E::ZERO } else { Self::row_value(luts, side, 0) }),
             DenseTables::Field(t) => [t[0][0], t[1][0], t[2].first().copied().unwrap_or(E::ZERO)],
             #[cfg(feature = "vulkan")]
             DenseTables::Gpu { .. } => unreachable!("a GPU region's tables reach the host before one entry"),
@@ -3723,11 +3832,15 @@ impl<E: ChallengeField> DenseRegion<E> {
         let eq = StreamingEq::new(&tau_rows[self.round + 1..]);
         let pairs = self.len() / 2;
         match &self.tables {
-            DenseTables::Words { luts, a, b, c, .. } => (0..pairs).fold(E::ZERO, |acc, j| {
-                let (a1, b1) = (Self::row_value(luts, a, 2 * j + 1), Self::row_value(luts, b, 2 * j + 1));
-                let c1 = if c.is_empty() { E::ZERO } else { Self::row_value(luts, c, 2 * j + 1) };
-                acc ^ (eq.eval_at(j) * ((a1 * b1) ^ c1))
-            }),
+            DenseTables::Words { luts, words, .. } => words.fold_blocks(
+                2 * luts.len(),
+                || E::ZERO,
+                |acc, j, sides| {
+                    let [a1, b1, c1] = sides.map(|side| if side.is_empty() { E::ZERO } else { Self::row_value(luts, side, 1) });
+                    acc ^ (eq.eval_at(j) * ((a1 * b1) ^ c1))
+                },
+                |x, y| x ^ y,
+            ),
             DenseTables::Field(t) => Self::field_t1(&eq, pairs, t),
             #[cfg(feature = "vulkan")]
             DenseTables::Gpu { session, .. } => {
@@ -3781,18 +3894,18 @@ impl<E: ChallengeField> DenseRegion<E> {
 
     /// The pass over the packed words for the first dense round's sums (8-wide `WordBitMap::eval8`).
     fn words_message(&self) -> DenseSums<E> {
-        let DenseTables::Words { luts, a, b, c, .. } = &self.tables else { unreachable!("the words before the first fold") };
+        let DenseTables::Words { luts, words, .. } = &self.tables else { unreachable!("the words before the first fold") };
         let per = luts.len();
-        let rows = a.len() / per;
+        let rows = words.len() / per;
         let len = (2 * DENSE_PAIRS).min(rows);
-        let sides = if c.is_empty() { 2 } else { 3 };
+        let sides = if words.has_c() { 3 } else { 2 };
         dsig_field::traffic::stream(sides * rows * per * 8, 0);
         let DenseWeight::Eq { tau_rows, .. } = &self.weight;
         let factors = Self::eq_factors(tau_rows, self.round);
-        // Rows `x0 ..` of `words` to their values.
-        let unpack = |words: &[u64], x0: usize, out: &mut [E]| {
+        // The rows of a block of words to their values.
+        let unpack = |words: &[u64], out: &mut [E]| {
             let mut chunks = out.chunks_exact_mut(8);
-            let mut x = x0;
+            let mut x = 0usize;
             for chunk in &mut chunks {
                 chunk.fill(E::ZERO);
                 for (u, lut) in luts.iter().enumerate() {
@@ -3810,17 +3923,16 @@ impl<E: ChallengeField> DenseRegion<E> {
                 x += 1;
             }
         };
-        par::fold_range(
-            rows / len,
-            1,
+        words.fold_blocks(
+            len * per,
             || ([E::ZERO; 4], [vec![E::ZERO; len], vec![E::ZERO; len], vec![E::ZERO; len]], DenseScratch::new(len / 2)),
-            |(acc, mut t, mut s), blk| {
+            |(acc, mut t, mut s), blk, [a, b, c]| {
                 let at = blk * len;
-                unpack(a, at, &mut t[0]);
-                unpack(b, at, &mut t[1]);
+                unpack(a, &mut t[0]);
+                unpack(b, &mut t[1]);
                 // Without a `C` side `t[2]` stays the zeros it was made with.
                 if !c.is_empty() {
-                    unpack(c, at, &mut t[2]);
+                    unpack(c, &mut t[2]);
                 }
                 let part = dense_block_sums(&t[0], &t[1], &t[2], self.block_weight(&factors, at / 2, len / 2), &mut s);
                 (add_sums(acc, part), t, s)
@@ -3831,7 +3943,7 @@ impl<E: ChallengeField> DenseRegion<E> {
     }
 
     /// The weight of the block of `pairs` pairs from pair `x0`.
-    fn block_weight<'a>(&'a self, (lo, hi): &'a (Vec<E>, Vec<E>), x0: usize, pairs: usize) -> BlockWeight<'a, E> {
+    fn block_weight<'b>(&self, (lo, hi): &'b (Vec<E>, Vec<E>), x0: usize, pairs: usize) -> BlockWeight<'b, E> {
         let off = x0 % lo.len();
         BlockWeight::Eq { lo: &lo[off..off + pairs], hi: hi[x0 / lo.len()] }
     }
@@ -3852,17 +3964,29 @@ impl<E: ChallengeField> DenseRegion<E> {
         self.u_claim = t0 ^ (r * ((t0 ^ t1) ^ ((E::ONE ^ r) * tinf)));
         *k *= E::ONE ^ tau_rows[self.round] ^ r;
         self.round += 1;
+        if let DenseTables::Words { luts, weights, .. } = &mut self.tables
+            && h > WORD_ROUND_ROWS
+            && weights.len() < WORD_ROUND_WEIGHTS
+        {
+            // Two rows of `weights.len()` words become one of twice as many.
+            *weights = [E::ONE ^ r, r].into_iter().flat_map(|s| weights.iter().map(move |w| w.map(|x| s * x))).collect();
+            *luts = weights.iter().map(crate::bit_stream::ByteLut::new).collect();
+            let sums = self.words_message();
+            self.set_message(sums);
+            return;
+        }
+        let DenseWeight::Eq { tau_rows, .. } = &self.weight;
         let factors = has_next.then(|| Self::eq_factors(tau_rows, self.round));
         // Sides written: `A`, `B`, and `C` unless the region has none.
         let has_c = match &self.tables {
-            DenseTables::Words { c, .. } => !c.is_empty(),
+            DenseTables::Words { words, .. } => words.has_c(),
             DenseTables::Field(t) => !t[2].is_empty(),
             #[cfg(feature = "vulkan")]
             DenseTables::Gpu { .. } => unreachable!("GPU regions bind on the device"),
         };
         let sides = if has_c { 3 } else { 2 };
         let src_bytes = match &self.tables {
-            DenseTables::Words { a, .. } => sides * a.len() * 8,
+            DenseTables::Words { words, .. } => sides * words.len() * 8,
             DenseTables::Field(t) => sides * t[0].len() * BIN_EXT_BYTES,
             #[cfg(feature = "vulkan")]
             DenseTables::Gpu { .. } => unreachable!("GPU regions bind on the device"),
@@ -3899,23 +4023,21 @@ impl<E: ChallengeField> DenseRegion<E> {
             _ => None,
         };
         let this = &*self;
-        let sums = par::fold_range(
-            h / len,
-            1,
-            || ([E::ZERO; 4], core::array::from_fn::<Vec<E>, 3, _>(|_| vec![E::ZERO; len]), DenseScratch::new(len / 2)),
-            |(acc, mut t, mut s), blk| {
+        let init = || ([E::ZERO; 4], core::array::from_fn::<Vec<E>, 3, _>(|_| vec![E::ZERO; len]), DenseScratch::new(len / 2));
+        // Block `blk` of the new tables, from its words when the region is still packed.
+        let fold = |(acc, mut t, mut s): ([E; 4], [Vec<E>; 3], DenseScratch<E>), blk: usize, packed: [&[u64]; 3]| {
                 let at = blk * len;
                 match (&this.tables, &word_luts) {
-                    (DenseTables::Words { a, b, c, .. }, Some((l0, l1))) => {
+                    (DenseTables::Words { .. }, Some((l0, l1))) => {
                         let per = l0.len();
-                        for (side, words) in [a, b, c].into_iter().enumerate().take(sides) {
+                        for (side, words) in packed.into_iter().enumerate().take(sides) {
                             let mut chunks = t[side].chunks_exact_mut(8);
                             let mut i = 0usize;
                             for chunk in &mut chunks {
                                 chunk.fill(E::ZERO);
                                 for u in 0..per {
-                                    let w0: [u64; 8] = core::array::from_fn(|k| words[per * 2 * (at + i + k) + u]);
-                                    let w1: [u64; 8] = core::array::from_fn(|k| words[per * (2 * (at + i + k) + 1) + u]);
+                                    let w0: [u64; 8] = core::array::from_fn(|k| words[per * 2 * (i + k) + u]);
+                                    let w1: [u64; 8] = core::array::from_fn(|k| words[per * (2 * (i + k) + 1) + u]);
                                     if w0.iter().any(|&v| v != 0) {
                                         for (o, v) in chunk.iter_mut().zip(l0[u].eval8(&w0)) {
                                             *o ^= v;
@@ -3930,7 +4052,7 @@ impl<E: ChallengeField> DenseRegion<E> {
                                 i += 8;
                             }
                             for o in chunks.into_remainder() {
-                                let x = 2 * (at + i);
+                                let x = 2 * i;
                                 *o = Self::row_value(l0, words, x) ^ Self::row_value(l1, words, x + 1);
                                 i += 1;
                             }
@@ -3961,9 +4083,12 @@ impl<E: ChallengeField> DenseRegion<E> {
                     None => [E::ZERO; 4],
                 };
                 (add_sums(acc, part), t, s)
-            },
-            |(x, t, s), (y, _, _)| (add_sums(x, y), t, s),
-        )
+        };
+        let merge = |(x, t, s): ([E; 4], [Vec<E>; 3], DenseScratch<E>), (y, _, _): ([E; 4], [Vec<E>; 3], DenseScratch<E>)| (add_sums(x, y), t, s);
+        let sums = match &self.tables {
+            DenseTables::Words { luts, words, .. } => words.fold_blocks(2 * luts.len() * len, init, fold, merge),
+            _ => par::fold_range(h / len, 1, init, |s, blk| fold(s, blk, [&[]; 3]), merge),
+        }
         .0;
         for (v, l) in out.iter_mut().zip(live) {
             if l {
@@ -4515,27 +4640,32 @@ fn prove_word_inner_factored<E: ChallengeField>(
 /// One region of a transparent outer zerocheck: `2^(w_m - 6)` packed word rows (row index the
 /// low variables after the six bit variables) with row weights `rows` (without `eq(tau_j, .)`),
 /// scaled by `weight`.
-struct OuterRegion<E: ChallengeField> {
+struct OuterRegion<'a, E: ChallengeField> {
     w_m: usize,
     weight: E,
     rows: RowWeight<E>,
-    a_words: Vec<u64>,
-    b_words: Vec<u64>,
-    c_words: Vec<u64>,
+    words: RegionRows<'a>,
     /// The three sides already on the device ([`lane_sides`]); the host's are then empty.
     device: Option<RegionWords>,
 }
 
 /// The three sides of `sys`'s rows in every lane of `seg_words` ([`WordSystem::eval_lane_rows`]):
-/// on the device that holds the segment, when it takes the region, else on the host.
-fn lane_sides(sys: &WordSystem, seg_words: &[u64], lane_stride: usize, num_lanes: usize, row_vars: usize) -> ([Vec<u64>; 3], Option<RegionWords>) {
+/// on the device that holds the segment, when it takes the region, else on the host; there a region
+/// of more than [`WORD_ROUND_ROWS`] flat rows is made as the passes read it.
+fn lane_sides<'a>(sys: &'a WordSystem, seg_words: &'a [u64], lane_stride: usize, num_lanes: usize, row_vars: usize) -> (RegionRows<'a>, Option<RegionWords>) {
+    assert_eq!(seg_words.len(), num_lanes * lane_stride, "a segment of whole lanes");
     #[cfg(feature = "vulkan")]
     if num_lanes << row_vars >= DENSE_ALONE
         && let Some(words) = crate::gpu::maybe_lane_rows(seg_words, lane_stride, num_lanes, row_vars, || sys.device_rows())
     {
-        return (Default::default(), Some(words));
+        return (RegionRows::Packed(Default::default()), Some(words));
     }
-    (sys.eval_lane_rows(seg_words, lane_stride, num_lanes, row_vars), None)
+    let rows = RegionRows::Lanes { sys, seg: seg_words, lane_stride, row_vars };
+    #[cfg(feature = "vulkan")]
+    let host = !crate::gpu::in_scope();
+    #[cfg(not(feature = "vulkan"))]
+    let host = true;
+    if host && sys.blocks.is_empty() && rows.len() > WORD_ROUND_ROWS { (rows, None) } else { (rows.pack(), None) }
 }
 
 /// The transparent outer zerocheck of one or more regions over `w_max` shared rounds:
@@ -4548,7 +4678,7 @@ fn lane_sides(sys: &WordSystem, seg_words: &[u64], lane_stride: usize, num_lanes
 fn prove_outer_zerocheck<E: ChallengeField>(
     w_max: usize,
     tau: &[E],
-    regions: Vec<OuterRegion<E>>,
+    regions: Vec<OuterRegion<'_, E>>,
     label: &[u8],
     tx: &mut Tx<'_, E>,
 ) -> (Vec<Vec<E>>, Vec<E>, Vec<[E; 3]>) {
@@ -4591,7 +4721,7 @@ pub fn prove_mixed_zerocheck_in<E: ChallengeField>(
     };
     let packed = words.into_iter().map(|[a_words, b_words, c_words]| {
         let w_m = BIT_VARS + a_words.len().trailing_zeros() as usize;
-        OuterRegion { w_m, weight: next(), rows: RowWeight::Eq(tau[BIT_VARS..w_m].to_vec()), a_words, b_words, c_words, device: None }
+        OuterRegion { w_m, weight: next(), rows: RowWeight::Eq(tau[BIT_VARS..w_m].to_vec()), words: RegionRows::Packed([a_words, b_words, c_words]), device: None }
     }).collect();
     let dense = fields.into_iter().map(|tables| (next(), tables)).collect();
     prove_joint_outer(tau, packed, dense, label, tx)
@@ -4599,7 +4729,7 @@ pub fn prove_mixed_zerocheck_in<E: ChallengeField>(
 
 fn prove_joint_outer<E: ChallengeField>(
     tau: &[E],
-    regions: Vec<OuterRegion<E>>,
+    regions: Vec<OuterRegion<'_, E>>,
     fields: Vec<(E, [Vec<E>; 3])>,
     label: &[u8],
     tx: &mut Tx<'_, E>,
@@ -4619,7 +4749,7 @@ fn prove_joint_outer<E: ChallengeField>(
     let mut finals = vec![[E::ZERO; 3]; k_total];
     let mut finished = E::ZERO;
     let mut active = Vec::with_capacity(k_total);
-    let mut finish = |m: usize, weight: E, dense: &DenseRegion<E>| {
+    let mut finish = |m: usize, weight: E, dense: &DenseRegion<'_, E>| {
         let fin = dense.finals();
         finals[m] = fin;
         weight * dense.final_weight() * ((fin[0] * fin[1]) ^ fin[2])
@@ -4642,14 +4772,20 @@ fn prove_joint_outer<E: ChallengeField>(
     let mut packed = Vec::with_capacity(k_words);
     for mut reg in regions {
         let words_m = 1usize << (reg.w_m - BIT_VARS);
-        assert!(reg.device.is_some() || (reg.a_words.len() == words_m && reg.b_words.len() == words_m && reg.c_words.len() == words_m));
+        assert!(reg.device.is_some() || reg.words.len() == words_m);
+        if let RegionRows::Packed([a, b, c]) = &reg.words {
+            assert!(b.len() == a.len() && c.len() == a.len(), "three sides of one length");
+        }
         let RowWeight::Eq(tau_rows) = &reg.rows;
         assert_eq!(tau_rows.len(), reg.w_m - BIT_VARS);
         let scale = reg.weight * suf[reg.w_m];
         // A region the device takes uploads its words once: its bit sums run there and its
         // session starts there from the same words after the six bit rounds.
         #[cfg(feature = "vulkan")]
-        let words = reg.device.take().or_else(|| crate::gpu::maybe_upload_zerocheck_words(&reg.a_words, &reg.b_words, &reg.c_words));
+        let words = reg.device.take().or_else(|| match &reg.words {
+            RegionRows::Packed([a, b, c]) => crate::gpu::maybe_upload_zerocheck_words(a, b, c),
+            RegionRows::Lanes { .. } => None,
+        });
         #[cfg(not(feature = "vulkan"))]
         let words: Option<RegionWords> = reg.device.take();
         let reg_acc = match &words {
@@ -4661,7 +4797,7 @@ fn prove_joint_outer<E: ChallengeField>(
             }
             #[cfg(not(feature = "vulkan"))]
             Some(never) => match *never {},
-            None => bit_round_sums(&reg.rows, &reg.a_words, &reg.b_words, &reg.c_words),
+            None => bit_round_sums(&reg.rows, &reg.words),
         };
         mul_add_slice(scale, &reg_acc, &mut acc);
         packed.push((reg, reg_acc, words));
@@ -4704,7 +4840,7 @@ fn prove_joint_outer<E: ChallengeField>(
 
         if challenges.len() == BIT_VARS {
             // Each packed region becomes dense: `(m, weight, w_m, region words or dense region)`.
-            let mut becoming: Vec<(usize, E, usize, Becoming<E>)> = packed
+            let mut becoming: Vec<(usize, E, usize, Becoming<'_, E>)> = packed
                 .drain(..)
                 .enumerate()
                 .map(|(m, (reg, reg_acc, words))| (m, reg.weight, reg.w_m, Becoming::Words(reg, reg_acc, words)))
@@ -4721,7 +4857,7 @@ fn prove_joint_outer<E: ChallengeField>(
                     let start = crate::slab::Span::now();
                     let rows = 1usize << (reg.w_m - BIT_VARS);
                     let claim = eval_bit_claim(&reg_acc, &challenges);
-                    let dense = DenseRegion::new(&tau[..BIT_VARS], &challenges, claim, reg.rows, reg.a_words, reg.b_words, reg.c_words, words);
+                    let dense = DenseRegion::new(&tau[..BIT_VARS], &challenges, claim, reg.rows, reg.words, words);
                     if crate::slab::trace_enabled() {
                         let on = if dense.on_gpu() { "GPU start" } else { "CPU message" };
                         crate::slab::trace("zerocheck: first dense message", start, format_args!("{rows} rows, {on}"));
@@ -4745,10 +4881,10 @@ fn prove_joint_outer<E: ChallengeField>(
 }
 
 /// A packed region on its way to [`DenseRegion`] after the six bit rounds.
-enum Becoming<E: ChallengeField> {
-    Words(OuterRegion<E>, Vec<E>, Option<RegionWords>),
+enum Becoming<'a, E: ChallengeField> {
+    Words(OuterRegion<'a, E>, Vec<E>, Option<RegionWords>),
     Taken,
-    Dense(DenseRegion<E>),
+    Dense(DenseRegion<'a, E>),
 }
 
 /// Regions with fewer table entries than this run one to a task, side by side on the pool; larger
@@ -5123,7 +5259,7 @@ impl<E: MulField> Coprocessor<E> for WordAndCo<'_, E> {
         let rows_weight = RowWeight::Eq(tau_i.clone());
 
         let tau: Vec<E> = tau_j.iter().chain(&tau_i).copied().collect();
-        let region = OuterRegion { w_m: BIT_VARS + rv, weight: E::ONE, rows: rows_weight, a_words, b_words, c_words, device: None };
+        let region = OuterRegion { w_m: BIT_VARS + rv, weight: E::ONE, rows: rows_weight, words: RegionRows::Packed([a_words, b_words, c_words]), device: None };
         let (outer, r_outer, finals) = prove_outer_zerocheck(BIT_VARS + rv, &tau, vec![region], LABEL_PLAIN_OUTER, tx);
         phase.lap("word_and: outer zerocheck");
         let finals: [E; 3] = tx.send(LABEL_PLAIN_FINALS, &finals[0]).try_into().expect("three finals sent");
@@ -5402,7 +5538,7 @@ impl Coprocessor for SimdWordAndCo<'_> {
 
         let mut phase = crate::slab::PhaseTimer::start();
         // The product rows' `(A, B, C)` across all `2^lane_vars` lanes, in 64-lane batches.
-        let ([a_words, b_words, c_words], device) = lane_sides(&self.rows.prod, seg_words, lane_stride, num_lanes, rv);
+        let (words, device) = lane_sides(&self.rows.prod, seg_words, lane_stride, num_lanes, rv);
         phase.lap("simd word_and: row words");
 
         // Every row of the row space is weighed: a padding row's sides are zero, so it holds.
@@ -5410,7 +5546,7 @@ impl Coprocessor for SimdWordAndCo<'_> {
         let w = BIT_VARS + rv + lv;
         let rows_weight = RowWeight::Eq(tau[BIT_VARS..w].to_vec());
 
-        let region = OuterRegion { w_m: w, weight: BinExt::ONE, rows: rows_weight, a_words, b_words, c_words, device };
+        let region = OuterRegion { w_m: w, weight: BinExt::ONE, rows: rows_weight, words, device };
         let (outer, r_outer, finals) = prove_outer_zerocheck(w, &tau, vec![region], LABEL_SIMD_OUTER, tx);
         phase.lap("simd word_and: outer zerocheck");
         let finals: [BinExt; 3] = tx.send(LABEL_SIMD_FINALS, &finals[0]).try_into().expect("three finals sent");
@@ -5830,7 +5966,7 @@ impl<E: MulField> Coprocessor<E> for RaggedSimdWordAndCo<'_, E> {
             let lv = r.lane_vars;
             let lane_stride = 1usize << wv;
             let num_lanes = 1usize << lv;
-            let ([a_words, b_words, c_words], device) = lane_sides(r.system, seg_words, lane_stride, num_lanes, rv);
+            let (words, device) = lane_sides(r.system, seg_words, lane_stride, num_lanes, rv);
             let w_m = BIT_VARS + rv + lv;
             packed_regions.push(OuterRegion {
                 w_m,
@@ -5838,9 +5974,7 @@ impl<E: MulField> Coprocessor<E> for RaggedSimdWordAndCo<'_, E> {
                 // Ragged verification uses the full equality polynomial.
                 // eval_lane_rows puts zero in all three sides of every padding row.
                 rows: RowWeight::Eq(tau[BIT_VARS..w_m].to_vec()),
-                a_words,
-                b_words,
-                c_words,
+                words,
                 device,
             });
         }
@@ -6929,9 +7063,7 @@ mod tests {
             w_m,
             weight,
             rows: RowWeight::Eq(tau[BIT_VARS..w_m].to_vec()),
-            a_words: a.to_vec(),
-            b_words: b.to_vec(),
-            c_words: c.to_vec(),
+            words: RegionRows::Packed([a, b, c].map(<[u64]>::to_vec)),
             device: None,
         };
         let regions = vec![region(6, alpha_pow[0], &a0, &b0, &c0), region(8, alpha_pow[1], &a1, &b1, &c1)];

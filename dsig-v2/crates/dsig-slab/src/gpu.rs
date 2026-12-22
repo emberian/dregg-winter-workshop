@@ -184,6 +184,11 @@ fn backend_for(rows: usize) -> Option<Backend> {
     auto_client().map(|client| Backend { client, tail_threshold: CHIMERA_CPU_TAIL_ELEMS, auto: true })
 }
 
+/// Whether a sum-check over `rows` rows starts on a device here ([`backend_for`]).
+pub(crate) fn takes_table(rows: usize) -> bool {
+    backend_for(rows).is_some()
+}
+
 pub(crate) fn record_cpu_fallback() {
     record(|s| s.cpu_fallbacks += 1);
 }
@@ -290,7 +295,7 @@ thread_local! {
 /// `zero` names ranges (`(first word, words)`, sorted) the host left zero and a device job
 /// writes, which the device zeroes instead of receiving them ([`ServiceTable::upload`]).
 pub(crate) fn maybe_resident_table(words: &[u64], zero: &[(usize, usize)]) -> Option<ResidentGuard> {
-    if words.len() < ZEROCHECK_GPU_MIN_ROWS {
+    if !table_goes_to_device(words.len()) {
         return None;
     }
     let client = scoped_client()?;
@@ -298,6 +303,11 @@ pub(crate) fn maybe_resident_table(words: &[u64], zero: &[(usize, usize)]) -> Op
     let key = (words.as_ptr() as usize, words.len());
     RESIDENT.with(|r| r.borrow_mut().push((key.0, key.1, std::rc::Rc::new(table))));
     Some(ResidentGuard { key, thread: std::thread::current().id() })
+}
+
+/// Whether [`maybe_resident_table`] takes a table of `words` words here.
+pub(crate) fn table_goes_to_device(words: usize) -> bool {
+    words >= ZEROCHECK_GPU_MIN_ROWS && scoped_client().is_some()
 }
 
 /// Words a device job reads ([`table_range`]): a range of a resident table, or the host's.
@@ -515,6 +525,11 @@ pub const ZEROCHECK_CPU_TAIL_ROWS: usize = 1 << 10;
 
 /// The client of the calling thread's [`try_with_gpu`] scope, for work that runs on the GPU only
 /// inside one.
+/// Whether this thread runs inside a scope ([`try_with_gpu`]).
+pub(crate) fn in_scope() -> bool {
+    scoped_client().is_some()
+}
+
 fn scoped_client() -> Option<GpuClient> {
     ACTIVE_GPU.with(|slot| slot.borrow().as_ref().map(|s| s.client.clone()))
 }

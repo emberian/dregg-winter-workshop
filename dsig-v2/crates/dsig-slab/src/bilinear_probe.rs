@@ -25,8 +25,7 @@ fn binary_rank(weights: impl Iterator<Item = BinExt>) -> usize {
     rank
 }
 
-pub(super) fn check(state: &UniformProverState, eval: &(Vec<BinExt>, BinExt), bank: &WordClaim) {
-    let words = &state.committed_table;
+pub(super) fn check(state: &UniformProverState, words: &[u64], eval: &(Vec<BinExt>, BinExt), bank: &WordClaim) {
     let a: [BinExt; 64] = eq_table(&eval.0[..6]).try_into().unwrap();
     let b = core::array::from_fn::<_, 64, _>(|i| BinExt::from_gf64(GF2_64(1u64 << i)));
     let t = eq_table(&eval.0[6..]);
