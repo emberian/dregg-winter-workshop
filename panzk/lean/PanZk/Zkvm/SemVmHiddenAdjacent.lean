@@ -35,7 +35,10 @@ many as the widest record) and, per group, a row point `τ` of `pv + m` coordina
   `SemVmLinks.region_rejects` gives for a region with a link that does not hold), the verifier is
   accepted on at most `(coins of the group check + 3 (pv + m) + X) / |S|` of its coins.
 * `adj_checked`, `static_checked`, `table_checked`: the `LinkRuns.adj`, `LinkRuns.static` and
-  `LinkRuns.table` fields for a trace whose links the committed table holds (`AdjHolds`).
+  `LinkRuns.table` fields for a trace whose links the committed table holds (`AdjHolds`: for each
+  region, a group on its segment whose hosts are its `regionLinks`, the table's bits of each lane's
+  port words the lane's words, the record each lane names held at its target row, the active bits
+  of the chain host; `link_host_holds` turns that into `HostHolds` of `Link.gHost`).
 
 Where the Rust computes a public scalar the program computes the extension it equals: the lane
 weights `S_s~(ρ, ρ₂)` (`shift_eval`, `eq_at_index`) as `mle (laneW ρ tgt) ρ₂`, a public table's
@@ -1582,18 +1585,160 @@ theorem both_map {α β γ' : Type} {r : α → γ' → Prop} (f : β → γ') :
   | [], [], .nil => .nil
   | _ :: _, _ :: _, .cons h hs => .cons h (both_map f hs)
 
+/-- Word `w` of lane `u` of a region's table, `0` past its lanes. -/
+def laneWord (t : SemSrc × List (Nat → BitVec 64)) (u w : Nat) : BitVec 64 :=
+  match t.2[u]? with
+  | some l => l w
+  | none => 0
+
+/-- **The committed table holds a link of region `t`** as host `h` of the group on segment `G`: the
+host's ports are the link's and its chain check the region's; at every lane `u < 2^m` the table's
+bits of each port's `en` and value words are the bits of the lane's words (zero past the region's
+lanes); the entry each lane names is held at its target row (`EntryHolds`: the record's bits in the
+source's lane, or the public table's row); a chain host's record starts with the `en` word, whose
+bit 0 the table holds. -/
+def LinkHolds (V : Nat → R) (nv : Nat) (G : Geo) (t : SemSrc × List (Nat → BitVec 64)) (h : AdjHost)
+    (l : Link × Bool) : Prop :=
+  h.ports = (l.1.hostAt 0).ports ∧ h.chain = l.2 ∧
+  (∀ u, u < 2 ^ G.m → ∀ q ∈ h.ports, ∀ w ∈ q.en :: q.vals, ∀ b, b < 64 →
+    V (Geo.idx nv G u (b + 64 * w)) = bitVal ((laneWord t u w).getLsbD b)) ∧
+  (∀ u, u < 2 ^ G.m → EntryHolds V nv G h u (l.1.entry (l.1.ptr 0 0 u))) ∧
+  (h.chain = true → h.record.headD 0 = wEn ∧
+    ∀ v, v < 2 ^ G.m → V (Geo.idx nv G v (64 * wEn)) = bitVal ((laneWord t v wEn).getLsbD 0))
+
 /-- **The committed table holds a trace's static links.** For each region with a link of
 `adjacent_co`, some group of the adjacent link is on its segment, with its lane variables, the
 port variables and the width of `γ` of `SemVmLinks.regionCheck`, and one host per link of
-`regionLinks` that the table holds (`HostHolds`: the bits of each lane's enables and port words, of
-the record each lane's target names, and of the active lanes for the chain host). -/
+`regionLinks`, in order, that the table holds (`LinkHolds`). -/
 def AdjHolds (L : AdjLink) (V : Nat → R) (b : SemBook) (T : Trace) : Prop :=
   ∀ t ∈ T.tabs, regionLinks b T t ≠ [] →
     ∃ gi, ∃ hgi : gi < L.groups.length,
       L.groups[gi].g.m = lg t.2.length ∧ L.groups[gi].pv = regionPv b T t ∧ L.C = adjC b T ∧
-      Both (fun h (l : Link × Bool) => HostHolds V L.nv L.groups[gi].g h
-          (l.1.gHost (if l.2 then some (laneAct t) else none)))
-        L.groups[gi].hosts (regionLinks b T t)
+      Both (LinkHolds V L.nv L.groups[gi].g t) L.groups[gi].hosts (regionLinks b T t)
+
+/-- The ports of a region's static links have no indexed coordinate. -/
+theorem regionLinks_addr (b : SemBook) (T : Trace) (t : SemSrc × List (Nat → BitVec 64)) :
+    ∀ l ∈ regionLinks b T t, ∀ q ∈ (l.1.hostAt 0).ports, q.addr = none := by
+  intro l hl q hq
+  unfold regionLinks at hl
+  rcases List.mem_append.mp hl with h | h
+  · split at h
+    · exact absurd h List.not_mem_nil
+    · obtain rfl := List.mem_singleton.mp h
+      exact (exec_shape ((execPorts_kinds _ q).mpr (Or.inr (Or.inl hq)))).1
+  rcases List.mem_append.mp h with h | h
+  · obtain ⟨W, _, rfl⟩ := List.mem_map.mp h
+    exact (exec_shape ((execPorts_kinds _ q).mpr (Or.inl (List.mem_filter.mp hq).1))).1
+  rcases List.mem_append.mp h with h | h
+  · obtain ⟨tp, _, rfl⟩ := List.mem_map.mp h
+    have hq' : q ∈ [(⟨tp.en, none, tp.portVals⟩ : Port)] := hq
+    rw [List.mem_singleton.mp hq']
+  · obtain ⟨key, _, rfl⟩ := List.mem_map.mp h
+    obtain ⟨e, _, he⟩ := mem_staticGroup hq
+    exact staticPortOf_addr he
+
+/-- The ports of a region's static links have their link's width, when the region has a lane. -/
+theorem regionLinks_width (b : SemBook) (hbook : LinksWF b) (T : Trace)
+    (hsrc : ∀ l ∈ tableLanes T.tabs, l.1 ∈ b.srcs) (t : SemSrc × List (Nat → BitVec 64)) (ht : t ∈ T.tabs)
+    (hne : t.2 ≠ []) : ∀ l ∈ regionLinks b T t, ∀ q ∈ (l.1.hostAt 0).ports, q.vals.length = l.1.C := by
+  intro l hl q hq
+  have haddr := regionLinks_addr b T t l hl q hq
+  unfold regionLinks at hl
+  rcases List.mem_append.mp hl with h | h
+  · split at h
+    · exact absurd h List.not_mem_nil
+    · obtain rfl := List.mem_singleton.mp h
+      rw [← portWidth_none haddr]
+      exact (adjLink_wf b hbook t (fun _ => src_of_lanes hsrc ht hne)).1 _ List.mem_cons_self hne q hq
+  rcases List.mem_append.mp h with h | h
+  · obtain ⟨W, _, rfl⟩ := List.mem_map.mp h
+    exact of_decide_eq_true (List.mem_filter.mp hq).2
+  rcases List.mem_append.mp h with h | h
+  · obtain ⟨tp, htp, rfl⟩ := List.mem_map.mp h
+    obtain ⟨e, he, het⟩ := List.mem_filterMap.mp htp
+    have hte : Effect.tread tp ∈ (compile t.1).effects := by
+      cases e <;> simp [treadOf] at het
+      rw [← het]; exact he
+    rw [← portWidth_none haddr]
+    exact (tableLink_wf b hbook t (src_of_lanes hsrc ht hne) tp hte).1 _ List.mem_cons_self hne q hq
+  · obtain ⟨key, _, rfl⟩ := List.mem_map.mp h
+    rw [← portWidth_none haddr]
+    exact (staticLink_wf b hbook T.tabs hsrc t ht key hq hne).1 _ List.mem_cons_self hne q hq
+
+omit [DecidableEq R] in
+theorem bitVal_zero_word (b : Nat) : (bitVal ((0#64 : BitVec 64).getLsbD b) : R) = zero := by
+  simp [bitVal]
+
+omit [DecidableEq R] in
+/-- **A link the table holds is a host it holds**: `LinkHolds` gives `HostHolds` of the link's
+`PortChecks.GHost` (`Link.gHost`, the region's active lanes for the chain host). -/
+theorem link_host_holds (V : Nat → R) (nv : Nat) (G : Geo) (b : SemBook) (T : Trace)
+    (t : SemSrc × List (Nat → BitVec 64)) (h : AdjHost) (l : Link × Bool) (hl : l ∈ regionLinks b T t)
+    (hwidth : ∀ q ∈ (l.1.hostAt 0).ports, q.vals.length = l.1.C) (hlh : LinkHolds V nv G t h l) :
+    HostHolds V nv G h (l.1.gHost (if l.2 then some (laneAct t) else none)) := by
+  obtain ⟨ports, C, σ, entry, he⟩ := regionLinks_static b T t l hl
+  have haddr := regionLinks_addr b T t l hl
+  obtain ⟨L1, c⟩ := l
+  simp only at he haddr hwidth hlh ⊢
+  subst he
+  obtain ⟨hp, hc, hbits, hent, hch⟩ := hlh
+  have hp' : h.ports = ports := hp
+  have haddr' : ∀ q ∈ ports, q.addr = none := haddr
+  have hwidth' : ∀ q ∈ ports, q.vals.length = C := hwidth
+  refine ⟨by show ports.length = h.ports.length; rw [hp'], fun p u hpP hu => ?_, fun u hu => hent u hu, ?_⟩
+  · have hpP' : p < ports.length := hpP
+    have hmem : ports[p] ∈ ports := List.getElem_mem hpP'
+    have hpa : portAt h.ports p = ports[p] := by
+      rw [hp']; unfold portAt; simp [List.getD_eq_getElem?_getD, hpP']
+    have hq : ports[p] ∈ h.ports := by rw [hp']; exact hmem
+    rw [hpa]
+    have hb := hbits u hu _ hq
+    refine ⟨?_, ?_, fun c hc b hb' => ?_⟩
+    · have h0 := hb ports[p].en List.mem_cons_self 0 (by decide)
+      rw [Nat.zero_add] at h0
+      rw [h0]
+      show Host.en ⟨t.2, ports⟩ p u = _
+      unfold Host.en laneWord
+      simp only [List.getElem?_eq_getElem hpP']
+      cases t.2[u]? with
+      | none => exact (bitVal_zero_word 0).symm
+      | some w => rfl
+    · show (Host.port ⟨t.2, ports⟩ C p u).length = ports[p].vals.length
+      unfold Host.port
+      simp only [List.getElem?_eq_getElem hpP']
+      cases t.2[u]? with
+      | none => simp [hwidth' _ hmem]
+      | some w => simp [portWords_none (haddr' _ hmem)]
+    · have hw : ports[p].vals.getD c 0 ∈ ports[p].en :: ports[p].vals :=
+        List.mem_cons_of_mem _ (by simp [List.getD_eq_getElem?_getD, hc])
+      rw [hb _ hw b hb']
+      show bitVal (((Host.port ⟨t.2, ports⟩ C p u).getD c 0).testBit b) = _
+      unfold Host.port laneWord
+      simp only [List.getElem?_eq_getElem hpP']
+      cases t.2[u]? with
+      | none =>
+        have hz : (List.replicate C 0).getD c 0 = 0 := by
+          rw [List.getD_eq_getElem?_getD, List.getElem?_replicate]; split <;> rfl
+        show bitVal (((List.replicate C 0).getD c 0).testBit b) = bitVal ((0#64 : BitVec 64).getLsbD b)
+        rw [hz]
+        simp
+      | some w => simp [portWords_none (haddr' _ hmem), List.getD_eq_getElem?_getD, hc, BitVec.getLsbD]
+  · cases c with
+    | false => exact hc
+    | true =>
+      refine ⟨hc, fun v hv => ?_⟩
+      obtain ⟨hr, hV⟩ := hch hc
+      rw [hr, hV v hv]
+      unfold laneAct laneWord
+      cases t.2[v]? with
+      | none => exact (bitVal_zero_word 0).symm
+      | some w => rfl
+
+theorem Both.imp_mem {α β : Type} {r s : α → β → Prop} :
+    ∀ {as : List α} {bs : List β}, (∀ a b, b ∈ bs → r a b → s a b) → Both r as bs → Both s as bs
+  | [], [], _, .nil => .nil
+  | _ :: _, _ :: _, f, .cons h hs =>
+    .cons (f _ _ List.mem_cons_self h) (Both.imp_mem (fun a b hb => f a b (List.mem_cons_of_mem _ hb)) hs)
 
 /-- **A region's link that does not hold makes the adjacent link's run sound**: run `i` of the
 proof is `adjProg node L` on a table that holds the trace's static links. -/
@@ -1605,15 +1750,19 @@ theorem region_checked (h2 : Char2 R) (hS : S.Nodup) (node : Nat → R) (h0 : no
     (hn : cs[i].n = L.coins) {Xg X : Nat}
     (hXg : ∀ G ∈ L.groups, laneCost G ≤ Xg ∧ ∀ h ∈ G.hosts, srcCost h ≤ Xg)
     (hX : ∀ G ∈ L.groups, ((6 + L.C) + (G.pv + G.g.m) + wts G.hosts) + ((G.pv + G.g.m) * 3 + Xg) ≤ X)
-    (hold : AdjHolds L V b T) (t : SemSrc × List (Nat → BitVec 64)) (ht : t ∈ T.tabs) (l : Link × Bool)
-    (hl : l ∈ regionLinks b T t) (hwf : l.1.WF) (hbad : ¬ l.1.Ok) : ∃ i, SoundRun S Q cs X i := by
+    (hbook : LinksWF b) (hsrc : ∀ l ∈ tableLanes T.tabs, l.1 ∈ b.srcs)
+    (hold : AdjHolds L V b T) (t : SemSrc × List (Nat → BitVec 64)) (ht : t ∈ T.tabs) (hne2 : t.2 ≠ [])
+    (l : Link × Bool) (hl : l ∈ regionLinks b T t) (hwf : l.1.WF) (hbad : ¬ l.1.Ok) :
+    ∃ i, SoundRun S Q cs X i := by
   have hne : regionLinks b T t ≠ [] := fun h => by rw [h] at hl; exact absurd hl List.not_mem_nil
   obtain ⟨gi, hgi, hm, hpv, hC, hboth⟩ := hold t ht hne
   have hsmall := region_rejects (R := R) S hS b T t ht l hl hwf hbad
   unfold regionCheck at hsmall
   rw [← hm, ← hpv, ← hC] at hsmall
   have hhold := both_map (r := HostHolds V L.nv L.groups[gi].g)
-    (fun l : Link × Bool => l.1.gHost (if l.2 then some (laneAct (R := R) t) else none)) hboth
+    (fun l : Link × Bool => l.1.gHost (if l.2 then some (laneAct (R := R) t) else none))
+    (Both.imp_mem (fun h l' hl' hlh => link_host_holds V L.nv L.groups[gi].g b T t h l' hl'
+      (regionLinks_width b hbook T hsrc t ht hne2 l' hl') hlh) hboth)
   have hP : ∀ gh ∈ regionHosts (R := R) b T t, gh.P ≤ 2 ^ L.groups[gi].pv := by
     rw [hpv]; exact regionHosts_fit b T t
   have hG := List.getElem_mem hgi
@@ -1654,8 +1803,10 @@ theorem adj_checked : ∀ t ∈ T.tabs, Checked S Q cs X (adjLink t).Ok := by
     unfold regionLinks
     rw [ite_eq_right hemp]
     exact List.mem_append_left _ (List.mem_singleton_self _)
-  exact region_checked h2 hS node h0 h1 hnd L V b T hQ hwfL cs i hi hprog hn hXg hX hold t ht _ hl
-    (adjLink_wf b hbook t (fun hne => src_of_lanes hsrc ht hne)) hbad
+  obtain ⟨_, _, u, hu, _, _⟩ := Link.static_not_ok (H := ⟨t.2, (compile t.1).adjPorts⟩)
+    (C := (compile t.1).record.length) (σ := (· + 1)) (entry := tabRec (compile t.1).record.length t) hbad
+  exact region_checked h2 hS node h0 h1 hnd L V b T hQ hwfL cs i hi hprog hn hXg hX hbook hsrc hold t ht
+    (ne_nil_of_lt hu) _ hl (adjLink_wf b hbook t (fun hne => src_of_lanes hsrc ht hne)) hbad
 
 /-- **`LinkRuns.static`**: a static group of a region that does not hold its source's rows makes
 the adjacent link's run sound. -/
@@ -1674,8 +1825,8 @@ theorem static_checked : ∀ t ∈ T.tabs, ∀ key, Checked S Q cs X (staticLink
     unfold regionLinks
     exact List.mem_append_right _ (List.mem_append_right _ (List.mem_append_right _
       (List.mem_map.mpr ⟨key, hk, rfl⟩)))
-  exact region_checked h2 hS node h0 h1 hnd L V b T hQ hwfL cs i hi hprog hn hXg hX hold t ht _ hl
-    (staticLink_wf b hbook T.tabs hsrc t ht key hq (ne_nil_of_lt hu)) hbad
+  exact region_checked h2 hS node h0 h1 hnd L V b T hQ hwfL cs i hi hprog hn hXg hX hbook hsrc hold t ht
+    (ne_nil_of_lt hu) _ hl (staticLink_wf b hbook T.tabs hsrc t ht key hq (ne_nil_of_lt hu)) hbad
 
 /-- **`LinkRuns.table`**: a table read of a region that does not hold its public table's row makes
 the adjacent link's run sound. -/
@@ -1688,14 +1839,15 @@ theorem table_checked : ∀ t ∈ T.tabs, ∀ tp, Effect.tread tp ∈ (compile t
     unfold regionLinks
     exact List.mem_append_right _ (List.mem_append_right _ (List.mem_append_left _
       (List.mem_map.mpr ⟨tp, List.mem_filterMap.mpr ⟨_, htp, rfl⟩, rfl⟩)))
-  exact region_checked h2 hS node h0 h1 hnd L V b T hQ hwfL cs i hi hprog hn hXg hX hold t ht _ hl
-    (tableLink_wf b hbook t (src_of_lanes hsrc ht (ne_nil_of_lt hu)) tp htp) hbad
+  exact region_checked h2 hS node h0 h1 hnd L V b T hQ hwfL cs i hi hprog hn hXg hX hbook hsrc hold t ht
+    (ne_nil_of_lt hu) _ hl (tableLink_wf b hbook t (src_of_lanes hsrc ht (ne_nil_of_lt hu)) tp htp) hbad
 
 end Trace
 
 #assert_std_axioms count_gap trueVals_en trueVals_port trueVals_entry_seg trueVals_entry_pub trueVals_act
   srcsProg_any srcsProg_bad pubProg_any pubProg_bad Bound.muls sumForm_val laneProg_any laneProg_bad
-  bad_cases groupProg_any groupProg_bad groupsProg_bad adjProg_bound region_checked adj_checked
+  bad_cases groupProg_any groupProg_bad groupsProg_bad adjProg_bound regionLinks_addr regionLinks_width
+  link_host_holds region_checked adj_checked
   static_checked table_checked
 
 end PanZk.Zkvm.HiddenAdjacent
