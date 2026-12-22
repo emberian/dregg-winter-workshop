@@ -28,7 +28,7 @@ def DecodeSpec (i nSlots codeBase tab dec : B64) (log : List (Query × Reply)) :
     log = [(.read (codeBase + i >>> 1), cw), (.read (codeBase + (i + 1#64) >>> 1), cw'),
       (.read (tab + (half cw i &&& 0xFF#64)), ct), (.read (dec + i), cell)] ++ rest ∧
     (cell.getD 0 0#64, cell.getD 1 0#64) =
-      slotD (ct.getD 0 0#64) (half cw i) (half cw' (i + 1#64)) i nSlots dec ∧
+      slotD (routeD (ct.getD 0 0#64) (half cw i)) (half cw i) (half cw' (i + 1#64)) i nSlots dec ∧
     ((i + 1#64).toNat < nSlots.toNat → ∃ (fuel : B64) (r : Reply),
       rest = [(.call (BitVec.ofNat 64 rDecode) (i + 1#64) nSlots fuel [codeBase, tab, dec], r)])
 
@@ -129,8 +129,11 @@ theorem decode_wp {i nSlots codeBase tab dec : B64} (h0 : V 0 = i) (h1 : V 1 = n
   refine (wp_fetchW (cb := ⟨2⟩) (tb := ⟨3⟩) (i := ⟨0⟩) (by decide) (by decide) (by decide)).step ?_
   intro ⟨i1, ctl, raw, raw2⟩ n1 e1 _ ⟨a1, ⟨b0, p1, p2, p3⟩, cw, cw', ct, l1, v0, x1, x2, x3⟩
   dsimp only at b0 p1 p2 p3 l1 v0 x1 x2 x3 ⊢
-  refine (wp_buildW (i := ⟨0⟩) (nn := ⟨1⟩) (dec := ⟨4⟩) p1 p2 p3 (by dsimp only; omega) (by dsimp only; omega)
-    (by dsimp only; omega)).step ?_
+  refine (wp_routeW (ctl := ctl) (raw := raw) p1 p2).step ?_
+  intro ctl' nr er _ ⟨ar, br, lr', vr⟩
+  rw [x1, x2] at vr
+  refine (wp_buildW (ctl := ctl') (raw := raw) (raw2 := raw2) (i := ⟨0⟩) (nn := ⟨1⟩) (dec := ⟨4⟩) br (Nat.lt_trans p2 ar)
+    (Nat.lt_trans p3 ar) (by dsimp only; omega) (by dsimp only; omega) (by dsimp only; omega)).step ?_
   intro ⟨d, imm⟩ n2 e2 _ ⟨a2, ⟨b2, c2⟩, l2, v2⟩
   dsimp only at b2 c2 v2 ⊢
   refine (wp_addW (a := ⟨4⟩) (b := ⟨0⟩) (by dsimp only; omega) (by dsimp only; omega)).step ?_
@@ -148,11 +151,11 @@ theorem decode_wp {i nSlots codeBase tab dec : B64} (h0 : V 0 = i) (h1 : V 1 = n
   have e2' : V imm.id = V imm1.id := v6 rfl
   have hcp : V cp.toConsPtr.id = dec + i := v3.trans (by rw [h0, hdc])
   have hslot : (e3.reply.getD 0 0#64, e3.reply.getD 1 0#64) =
-      slotD (ct.getD 0 0#64) (half cw i) (half cw' (i + 1#64)) i nSlots dec := by
-    rw [← x4, ← y4, ← e1', ← e2', v2, x1, x2, x3, h0, h1, hdc]
+      slotD (routeD (ct.getD 0 0#64) (half cw i)) (half cw i) (half cw' (i + 1#64)) i nSlots dec := by
+    rw [← x4, ← y4, ← e1', ← e2', v2, vr, x2, x3, h0, h1, hdc]
   have hlog : e9.log = [(.read (codeBase + i >>> 1), cw), (.read (codeBase + (i + 1#64) >>> 1), cw'),
       (.read (tab + (half cw i &&& 0xFF#64)), ct), (.read (dec + i), e3.reply)] := by
-    rw [l9, l8, l6, l5, l4, l3, l2, l1, hl, hcp, h0, hcb, htb]
+    rw [l9, l8, l6, l5, l4, l3, l2, lr', l1, hl, hcp, h0, hcb, htb]
     simp only [List.nil_append, List.cons_append]
   have hbit : (V more.id).getLsbD 0 = decide ((i + 1#64).toNat < nSlots.toNat) := by
     rw [v8, maskOf_getLsbD_zero, hi1, h1]

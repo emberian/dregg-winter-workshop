@@ -87,10 +87,10 @@ def ctlOfInsn (ver : Version) : Insn → Nat
   | .jcc64Reg c _ _ _ => branchFamily c false false
   | .jcc32Imm c _ _ _ => branchFamily c true true
   | .jcc32Reg c _ _ _ => branchFamily c true false
-  | .callImm _ => reg rCall + jImm + srcOne + needNext
+  | .callImm _ => reg rCall + jImm + srcOne + needNext + (if ver.staticSyscalls then 0 else srcSys)
   | .callReg _ => reg rCall + caReg + aBelow10 + needNext +
       (if ver.callxUsesDst then 0 else if ver.callxUsesSrc then aSrc else aImmReg)
-  | .callSyscall _ => 0
+  | .callSyscall _ => ctlSys
   | .exit => reg rCall + caExit
 
 /-- A slot word with opcode `opc`, registers 2 and `src`, offset 1 and an immediate every opcode

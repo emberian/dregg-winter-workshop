@@ -47,6 +47,8 @@ def rDiv : Nat := 11
 def rEndian : Nat := 12
 def rMemSplit : Nat := 13
 def rRodata : Nat := 14
+/-- The first of the syscall regions, `PanZk.Zkvm.SbpfSyscalls`. -/
+def rSys : Nat := 15
 /-- No region has this number, so a slot decoded to it cannot be executed. -/
 def rNone : Nat := 31
 
@@ -68,7 +70,8 @@ def needNext := b 38   -- the fall-through slot must exist
 def jOff := b 39       -- `d`'s high half is the cell `pc + 1 + off`
 def jImm := b 40       -- `d`'s high half is the cell `pc + 1 + imm`
 def hOff := b 41       -- `d`'s high half is the signed offset
-def srcOne := b 42     -- the source field must be `1`
+def srcOne := b 42     -- a call: the source field must be `1`
+def srcSys := b 45     -- ... or any other value but `0` too makes it a syscall (v0..v2)
 def aImmReg := b 43    -- operand A is the register `imm` names (`CALLX`, v0 and v1)
 def aBelow10 := b 44   -- operand A must not be `r10`
 
@@ -196,7 +199,7 @@ def ctlOf (ver opc : Nat) : Nat :=
     | _ => bad
   | 5 =>
     if opc == 0x05 then reg rBranch + aImm + bImm + jOff
-    else if opc == 0x85 then reg rCall + jImm + srcOne + needNext
+    else if opc == 0x85 then reg rCall + jImm + srcOne + needNext + (if v3 then 0 else srcSys)
     else if opc == 0x8d then
       reg rCall + caReg + aBelow10 + needNext + (if v3 then 0 else if v2 then aSrc else aImmReg)
     else if opc == 0x95 then reg rCall + caExit
@@ -755,6 +758,17 @@ def fetchW (codeBase tab i : W .u64) : SemM (W .u64 × W .u64 × W .u64 × W .u6
   let (ctl, _) ← consReadW (← (tab +w (← (raw &&w (← constW 0xFF#64))))).toConsPtr
   return (i1, ctl, raw, raw2)
 
+/-- The control word of a syscall: `imm` is its number. -/
+def ctlSys : Nat := reg rSys + iZext + needNext
+
+/-- A call opcode whose source field is `0`, or in v0..v2 anything but `1`, is a syscall. -/
+def routeW (ctl raw : W .u64) : SemM (W .u64) := do
+  let sr ← ((← shrW raw 12) &&w (← constW 15#64))
+  let one ← (sr === (← constW 1#64))
+  let other ← ((← isZeroW sr) ||w (← flagW ctl 45))
+  let sys ← ((← ((← flagW ctl 42) &&w (← ~w one))) &&w other)
+  muxW sys (← constW (BitVec.ofNat 64 ctlSys)) ctl
+
 /-- `R_9`: slot `i` of the code and cell `i` of the decoded table. A slot that no program may
 execute decodes to `rNone`. -/
 def decodeProg : SemM (W .u64) := do
@@ -763,7 +777,8 @@ def decodeProg : SemM (W .u64) := do
   let codeBase ← carryInW 0
   let tab ← carryInW 1
   let dec ← carryInW 2
-  let (i1, ctl, raw, raw2) ← fetchW codeBase tab i
+  let (i1, ctl0, raw, raw2) ← fetchW codeBase tab i
+  let ctl ← routeW ctl0 raw
   let (d, imm) ← buildW ctl raw raw2 i n dec
   let (d1, imm1) ← consReadW (← (dec +w i)).toConsPtr
   requireEqW d d1

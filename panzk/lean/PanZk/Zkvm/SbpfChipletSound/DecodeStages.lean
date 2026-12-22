@@ -234,6 +234,34 @@ theorem wp_badSlotW {ctl raw raw2 dst sr aReg fall to nn : W .u64} {jumps : W .m
   simp only [v51, v50, v49, v48, v47, v46, v45, v44, v43, v42, v41, v40, v39, v38, v37, v36, v35, v34, v33, v32, v31, v30, v29, v28, v27, v26, v25, v24, v23, v22, v21, v20, v19, v18, v17, v16, v15, v14, v13, v12, v11, v10, v9, v8, v7, v6, v5, v4, v3, v2, v1, hj, maskOf_not, maskOf_and, maskOf_or]
   rfl
 
+/-- The control word after `routeW`. -/
+def routeD (c raw : B64) : B64 :=
+  let sr := raw >>> 12 &&& 15#64
+  if (c.getLsbD 42 && !decide (sr = 1#64)) && (decide (sr = 0#64) || c.getLsbD 45) then BitVec.ofNat 64 ctlSys else c
+
+theorem wp_routeW {ctl raw : W .u64} (hc : ctl.id < n) (hr : raw.id < n) :
+    SemWP V g gVal n es (routeW ctl raw) (fun o n' es' =>
+      n < n' ∧ o.id < n' ∧ es'.log = es.log ∧ V o.id = routeD (V ctl.id) (V raw.id)) := by
+  unfold routeW
+  refine (wp_shrW (a := raw) (by omega)).step ?_; intro t n1 e1 _ ⟨a1, b1, l1, v1⟩
+  refine (wp_constW _).step ?_; intro k n2 e2 _ ⟨a2, b2, l2, v2⟩
+  refine (wp_andW (a := t) (b := k) (by omega) (by omega)).step ?_; intro sr n3 e3 _ ⟨a3, b3, l3, v3⟩
+  refine (wp_constW _).step ?_; intro k1 n4 e4 _ ⟨a4, b4, l4, v4⟩
+  refine (wp_eqW (a := sr) (b := k1) (by omega) (by omega)).step ?_; intro one n5 e5 _ ⟨a5, b5, l5, v5⟩
+  refine (wp_isZeroW (a := sr) (by omega)).step ?_; intro z n6 e6 _ ⟨a6, b6, l6, v6⟩
+  refine (wp_flagW (d := ctl) (by decide) (by omega)).step ?_; intro f45 n7 e7 _ ⟨a7, b7, l7, v7⟩
+  refine (wp_orW (a := z) (b := f45) (by omega) (by omega)).step ?_; intro other n8 e8 _ ⟨a8, b8, l8, v8⟩
+  refine (wp_flagW (d := ctl) (by decide) (by omega)).step ?_; intro f42 n9 e9 _ ⟨a9, b9, l9, v9⟩
+  refine (wp_notW (a := one) (by omega)).step ?_; intro no n10 e10 _ ⟨a10, b10, l10, v10⟩
+  refine (wp_andW (a := f42) (b := no) (by omega) (by omega)).step ?_; intro c1 n11 e11 _ ⟨a11, b11, l11, v11⟩
+  refine (wp_andW (a := c1) (b := other) (by omega) (by omega)).step ?_; intro sys n12 e12 _ ⟨a12, b12, l12, v12⟩
+  refine (wp_constW _).step ?_; intro ks n13 e13 _ ⟨a13, b13, l13, v13⟩
+  refine (wp_muxW (by omega) (by omega) (by omega)).weaken ?_; intro o n14 e14 _ ⟨a14, b14, l14, v14⟩
+  refine ⟨by omega, b14, by rw [l14, l13, l12, l11, l10, l9, l8, l7, l6, l5, l4, l3, l2, l1], ?_⟩
+  simp only [v14, v13, v12, v11, v10, v9, v8, v7, v6, v5, v4, v3, v2, v1, maskOf_not, maskOf_and, maskOf_or,
+    maskOf_getLsbD_zero]
+  rfl
+
 /-- Slot `j` of a cell of two. -/
 def half (c : Reply) (j : B64) : B64 := if j.getLsbD 0 then c.getD 1 0#64 else c.getD 0 0#64
 
@@ -265,3 +293,4 @@ end PanZk.Zkvm.SbpfChipletSound
   PanZk.Zkvm.SbpfChipletSound.wp_targetW
   PanZk.Zkvm.SbpfChipletSound.wp_badSlotW
   PanZk.Zkvm.SbpfChipletSound.wp_slotW
+  PanZk.Zkvm.SbpfChipletSound.wp_routeW
