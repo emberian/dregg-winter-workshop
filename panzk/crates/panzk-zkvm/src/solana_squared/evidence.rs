@@ -1,0 +1,812 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! The verifiers [`State::apply`](super::State::apply) calls ([`Verifier`], Lean `Backend`).
+//!
+//! **Solana transactions** ([`SolanaProof`]): a legacy message, its signatures and the accounts it
+//! names as they were. The receiver walks the message itself ([`walk`]): the fee, then each
+//! instruction, by a conservation step of a built-in program (`solana_slot::partial_zk`, all steps of
+//! the transaction under one proof) or by a proved run of deployed bytecode with what it invokes
+//! (`sbpf_zk_exec::cpi`). The accounts after are what the walk leaves, so nothing about them is taken
+//! from the prover. An account the message names must be among the action's writes, changed or not:
+//! that is how its state before is known to be the ledger's.
+//!
+//! An account that is a verifier key's cannot sign. A message moves lamports out of one all the same
+//! when the action has a leg of that account, whose proof names the transaction, and what the message
+//! moves in and out of it must be the leg's lamports. Tokens in a leg are refused here: only an action
+//! of legs alone moves them.
+//!
+//! **Proofs under an account's key** ([`VkDesc`]): the key's digest is of one of
+//! * a signature key: its holder may put anything in the commitment;
+//! * a program with a circuit admitted for it (`vk_registry`) and an owner's signature key. The
+//!   commitment holds a 64-bit state ([`cell_commitment`]), a leg is a proof that the program takes the
+//!   old state to the new one, and the owner signs what the leg states;
+//! * an instance of SolanaSquared, by its configuration ([`Chain::digest`]). The commitment is its
+//!   state, a leg is a batch of it ([`InstanceProof`]), and the lamports the leg moves are the change
+//!   of the child's vault. The parent's message must pay the child's exits to the accounts they name,
+//!   and its deposits are the ones the child took in.
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
+
+use dsig_binfield::BinZkProfile;
+use dsig_field::rng::XofRng;
+use dsig_slab::SlabCircuitProof;
+
+use super::batch::{BatchProof, receive};
+use super::operator::signed_by;
+use super::{Account, Asset, Backend, Delta, Deposit, Digest, Key, LegStatement, NATIVE, SvmStatement, solana_key};
+use crate::bushel_host::digest50;
+use crate::sbpf_zk_exec::cpi::{self, Instr, InstrAccount, Programs, RunProof, Txn};
+use crate::solana_slot::account_proof::AccountInfoSnapshot;
+use crate::solana_slot::partial_zk::{
+    Act, BatchedConservationZkProof, DecodedTokenAccount, HeldAccounts, Known, ParsedSolanaMessage, Ports, Running,
+    SPL_TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID, TOKEN_2022_PROGRAM_ID, advance, instruction_act, parse_solana_message,
+    prove_batched_conservation_zk, step_ports, transaction_fee, verify_batched_conservation_zk,
+};
+use crate::vk_registry::AdmittedVkRegistry;
+
+pub type Address = [u8; 32];
+
+/// The kernel's own program: deposits into a child instance and exits to the one above.
+pub const BRIDGE_PROGRAM: Address = *b"SolanaSquared bridge program v1.";
+
+/// Compute units an instruction of a transaction may use.
+pub const INSTRUCTION_UNITS: u64 = 200_000;
+
+/// The digest a transaction is done under.
+pub fn tx_digest(message: &[u8]) -> Digest {
+    digest50(b"solana-squared.tx/v1", &[message])
+}
+
+/// The configuration of an instance.
+#[derive(Clone, Debug)]
+pub struct Chain {
+    /// Tells apart instances with one configuration: the L1 vault's address, or the parent's account.
+    pub id: Digest,
+    /// The mints whose tokens the ledger knows, by the asset id each was registered with.
+    pub assets: BTreeMap<Address, Asset>,
+    /// Assets that come from above. Lamports always do.
+    pub bridged: BTreeSet<Asset>,
+    pub programs: Programs,
+    pub profile: BinZkProfile,
+}
+
+impl Chain {
+    pub fn digest(&self) -> Digest {
+        let assets: Vec<u8> = self.assets.iter().flat_map(|(k, a)| [&k[..], &a.to_le_bytes()].concat()).collect();
+        let bridged: Vec<u8> = self.bridged.iter().flat_map(|a| a.to_le_bytes()).collect();
+        let programs: Vec<u8> = self
+            .programs
+            .deployed
+            .iter()
+            .flat_map(|(k, p)| {
+                let code: Vec<u8> = p.code.iter().flat_map(|w| w.to_le_bytes()).collect();
+                let shape = [p.version.as_u64(), p.entry as u64].map(u64::to_le_bytes).concat();
+                digest50(b"solana-squared.program/v1", &[k, &shape, &code, &p.rodata])
+            })
+            .collect();
+        digest50(b"solana-squared.chain/v1", &[&self.id, &assets, &bridged, &programs, &self.programs.token, &[self.profile.id()]])
+    }
+
+    /// What a message for this instance has in place of a recent blockhash: 24 bytes of the instance's
+    /// digest, and a number the sender picks so that two equal transfers are two transactions.
+    pub fn lifetime(&self, nonce: u64) -> [u8; 32] {
+        let mut l = [0; 32];
+        l[..24].copy_from_slice(&self.digest()[..24]);
+        l[24..].copy_from_slice(&nonce.to_le_bytes());
+        l
+    }
+
+    /// The digest of an account of the System program without data.
+    pub fn empty_account(&self) -> Digest {
+        digest50(b"solana-squared.account/v1", &[&SYSTEM_PROGRAM_ID, &[0], &[]])
+    }
+
+    /// Whether `message` was written for this instance: a transaction of another, or of Solana, does
+    /// not run here.
+    pub fn names(&self, message: &[u8]) -> bool {
+        let Ok(msg) = parse(message) else { return false };
+        let n = msg.static_keys.len();
+        let at = if n < 0x80 { 4 } else { 5 } + 32 * n;
+        message.get(at..at + 24) == Some(&self.digest()[..24])
+    }
+
+    pub fn is_bridged(&self, a: Asset) -> bool {
+        a == NATIVE || self.bridged.contains(&a)
+    }
+
+    /// The asset a mint at `k` was registered with.
+    pub fn asset_of(&self, k: &Key) -> Option<Asset> {
+        let (address, pad) = k.split_first_chunk::<32>()?;
+        if pad.iter().any(|&b| b != 0) { None } else { self.assets.get(address).copied() }
+    }
+
+    /// The account of the ledger a Solana account is. The digest of a token account or a mint leaves out
+    /// the amount, which the ledger has beside it and a deposit changes.
+    pub fn account_of(&self, a: &AccountInfoSnapshot) -> Result<Account, String> {
+        let digest = |amount: std::ops::Range<usize>| {
+            let mut d = a.data.clone();
+            d[amount].fill(0);
+            digest50(b"solana-squared.account/v1", &[&a.owner, &[a.executable as u8], &d])
+        };
+        let lamports = a.lamports;
+        if a.owner != SPL_TOKEN_PROGRAM_ID && a.owner != TOKEN_2022_PROGRAM_ID {
+            return Ok(Account::Svm { lamports, token: None, data: digest(0..0) });
+        }
+        let registered = |mint: &Address| self.assets.get(mint).copied().ok_or("a mint nobody registered");
+        let kind = if a.data.len() == 82 { 1 } else { *a.data.get(165).unwrap_or(&2) };
+        if kind == 1 {
+            let supply = u64::from_le_bytes(a.data[36..44].try_into().expect("8 bytes"));
+            return Ok(Account::Mint { lamports, asset: registered(&a.pubkey)?, supply, data: digest(36..44) });
+        }
+        let t = DecodedTokenAccount::decode(a)?;
+        // A fee withheld in an account is the mint's to collect; the ledger has no place for it.
+        if t.withheld_amount != 0 {
+            return Err("a token account with withheld fees".into());
+        }
+        if t.state == 0 || t.is_native {
+            return Ok(Account::Svm { lamports, token: None, data: digest(0..0) });
+        }
+        Ok(Account::Svm { lamports, token: Some((registered(&t.mint)?, t.balance)), data: digest(64..72) })
+    }
+}
+
+/// What an account's key is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VkDesc {
+    Signer(Address),
+    Program { prog: Digest, circuit: Digest, owner: Address },
+    Instance(Digest),
+}
+
+impl VkDesc {
+    pub fn digest(&self) -> Digest {
+        match self {
+            VkDesc::Signer(pk) => digest50(b"solana-squared.vk.signer/v1", &[pk]),
+            VkDesc::Program { prog, circuit, owner } => digest50(b"solana-squared.vk.program/v1", &[prog, circuit, owner]),
+            VkDesc::Instance(chain) => digest50(b"solana-squared.vk.instance/v1", &[chain]),
+        }
+    }
+
+    /// Who may give the account another key. An instance has nobody.
+    fn authority(&self) -> Option<&Address> {
+        match self {
+            VkDesc::Signer(pk) | VkDesc::Program { owner: pk, .. } => Some(pk),
+            VkDesc::Instance(_) => None,
+        }
+    }
+}
+
+/// The commitment of a program account in state `v`.
+pub fn cell_commitment(v: u64) -> Digest {
+    digest50(b"solana-squared.cell/v1", &[&v.to_le_bytes()])
+}
+
+/// The transaction that gives an account the key `next`, which its present authority signs. It is a
+/// digest of what it does, so an upgrade cannot use up the digest of anybody's transaction.
+pub fn handover_tx(chain: &Digest, key: &Key, nonce: u64, next: &Digest) -> Digest {
+    digest50(b"solana-squared.handover/v1", &[chain, key, &nonce.to_le_bytes(), next])
+}
+
+#[derive(Clone, Debug)]
+pub enum Proof {
+    Solana(Box<SolanaProof>),
+    /// The authority of `desc` signs: a leg of a signature key, or a handover.
+    Signed { desc: VkDesc, signature: [u8; 64] },
+    Program(Box<ProgramProof>),
+    Instance(Box<InstanceProof>),
+    /// `desc` is a circuit admitted for the floor. The statement's public words and its `.zolean`
+    /// certificate, unless the receiver's registry has the circuit already.
+    Floor { desc: VkDesc, admission: Option<(Vec<u64>, Vec<u8>)> },
+}
+
+#[derive(Clone, Debug)]
+pub struct SolanaProof {
+    pub message: Vec<u8>,
+    /// Of the message's signers, in its order.
+    pub signatures: Vec<[u8; 64]>,
+    /// The written accounts that were there before.
+    pub before: Vec<AccountInfoSnapshot>,
+    /// The runs, by the instruction each is of.
+    pub runs: BTreeMap<usize, RunProof>,
+    /// All conservation steps, the fee's first.
+    pub steps: BatchedConservationZkProof,
+}
+
+#[derive(Clone, Debug)]
+pub struct ProgramProof {
+    pub prog: Digest,
+    pub circuit: Digest,
+    pub owner: Address,
+    pub before: u64,
+    pub after: u64,
+    pub proof: SlabCircuitProof,
+    pub signature: [u8; 64],
+}
+
+#[derive(Clone, Debug)]
+pub struct InstanceProof {
+    pub chain: Digest,
+    /// The parent's transaction.
+    pub message: Vec<u8>,
+    pub batch: BatchProof,
+}
+
+// --- Messages ---
+
+/// What leaves an instance: lamports to a Solana address above.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Exit {
+    pub recipient: Address,
+    pub amount: u64,
+}
+
+/// The lamports a message moves by the System program's and the bridge's instructions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Move {
+    Transfer { src: Address, dst: Address, amount: u64 },
+    Deposit { src: Address, child: Address, amount: u64, to: Key },
+    Exit { src: Address, exit: Exit },
+}
+
+fn le_u64(b: &[u8]) -> u64 {
+    u64::from_le_bytes(b.try_into().expect("8 bytes"))
+}
+
+/// The move instruction `ix` is, if it is one.
+fn move_of(msg: &ParsedSolanaMessage<'_>, ix: usize) -> Result<Option<Move>, String> {
+    let ix = &msg.instructions[ix];
+    let at = |k: usize| ix.accounts.get(k).and_then(|&i| msg.static_keys.get(i as usize)).copied().ok_or("the instruction names too few accounts");
+    let program = msg.static_keys.get(ix.program_idx as usize).ok_or("the instruction's program is not among the message's keys")?;
+    Ok(match (*program, ix.data) {
+        (SYSTEM_PROGRAM_ID, [2, 0, 0, 0, amount @ ..]) if amount.len() == 8 => {
+            Some(Move::Transfer { src: at(0)?, dst: at(1)?, amount: le_u64(amount) })
+        }
+        (BRIDGE_PROGRAM, [0, rest @ ..]) if rest.len() == 58 => Some(Move::Deposit {
+            src: at(0)?,
+            child: at(1)?,
+            amount: le_u64(&rest[..8]),
+            to: rest[8..].try_into().expect("50 bytes"),
+        }),
+        (BRIDGE_PROGRAM, [1, rest @ ..]) if rest.len() == 40 => {
+            Some(Move::Exit { src: at(0)?, exit: Exit { recipient: rest[8..].try_into().expect("32 bytes"), amount: le_u64(&rest[..8]) } })
+        }
+        (BRIDGE_PROGRAM, _) => return Err("not an instruction of the bridge".into()),
+        _ => None,
+    })
+}
+
+/// Only legacy messages: a versioned one may name accounts by lookup table.
+fn parse(message: &[u8]) -> Result<ParsedSolanaMessage<'_>, String> {
+    if message.first().is_none_or(|b| b & 0x80 != 0) {
+        return Err("not a legacy message".into());
+    }
+    let msg = parse_solana_message(message)?;
+    if msg.static_keys.iter().collect::<BTreeSet<_>>().len() != msg.static_keys.len() {
+        return Err("the message names an account twice".into());
+    }
+    Ok(msg)
+}
+
+fn moves(msg: &ParsedSolanaMessage<'_>) -> Result<Vec<Move>, String> {
+    (0..msg.instructions.len()).filter_map(|i| move_of(msg, i).transpose()).collect()
+}
+
+/// The exits a message asks for.
+pub fn exits_of(message: &[u8]) -> Result<Vec<Exit>, String> {
+    let exit = |m| if let Move::Exit { exit, .. } = m { Some(exit) } else { None };
+    Ok(moves(&parse(message)?)?.into_iter().filter_map(exit).collect())
+}
+
+/// Data of the bridge's deposit into a child instance, for its account `to`.
+pub fn deposit_data(amount: u64, to: &Key) -> Vec<u8> {
+    [&[0][..], &amount.to_le_bytes(), to].concat()
+}
+
+/// Data of the bridge's exit to `recipient` above.
+pub fn exit_data(amount: u64, recipient: &Address) -> Vec<u8> {
+    [&[1][..], &amount.to_le_bytes(), recipient].concat()
+}
+
+/// What `message` pays account `child` as deposits, and what it pays out of it.
+fn bridged_with(message: &[u8], child: &Address) -> Result<(Vec<Deposit>, Vec<Exit>), String> {
+    let (mut deposits, mut paid) = (Vec::new(), Vec::new());
+    for m in moves(&parse(message)?)? {
+        match m {
+            Move::Deposit { child: k, amount, to, .. } if k == *child => deposits.push(Deposit { asset: NATIVE, amount, to }),
+            Move::Transfer { src, dst, amount } if src == *child => paid.push(Exit { recipient: dst, amount }),
+            Move::Transfer { dst, .. } if dst == *child => return Err("lamports into an instance with no account to take them".into()),
+            Move::Deposit { src, .. } | Move::Exit { src, .. } if src == *child => return Err("an instance pays accounts alone".into()),
+            _ => {}
+        }
+    }
+    Ok((deposits, paid))
+}
+
+// --- A transaction, walked ---
+
+/// What a message does to the accounts it writes.
+pub struct Walked {
+    /// The accounts of the statement after the transaction, in its order.
+    pub after: Vec<AccountInfoSnapshot>,
+    /// The words of each conservation step.
+    pub ports: Vec<Ports>,
+    pub fee: u64,
+    pub exits: Vec<Exit>,
+}
+
+type RunStep<'a> = dyn FnMut(usize, &Txn, &Instr) -> Result<Txn, String> + 'a;
+
+fn absent(k: &Address) -> AccountInfoSnapshot {
+    AccountInfoSnapshot { pubkey: *k, lamports: 0, owner: SYSTEM_PROGRAM_ID, executable: false, data: Vec::new() }
+}
+
+/// Write what steps left of an account into its image.
+fn settle_image(image: &mut AccountInfoSnapshot, now: &Running) -> Result<(), String> {
+    image.lamports = now.lamports;
+    match (&now.token, DecodedTokenAccount::decode(image).ok()) {
+        (Some(t), Some(was)) => {
+            if t.withheld_amount != was.withheld_amount {
+                return Err("a token transfer with a fee".into());
+            }
+            image.data[64..72].copy_from_slice(&t.balance.to_le_bytes());
+            image.data[121..129].copy_from_slice(&t.delegated_amount.to_le_bytes());
+            if t.delegate.is_none() && was.delegate.is_some() {
+                image.data[72..76].fill(0);
+                if t.is_token_2022 {
+                    image.data[76..108].fill(0);
+                }
+            }
+        }
+        // Closed.
+        (None, Some(_)) => *image = AccountInfoSnapshot { lamports: now.lamports, ..absent(&image.pubkey) },
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Carry out `message` on `images` (the accounts it may name, by address). `calls` are the accounts
+/// with a leg in the action and the lamports each leg moves in; `run` answers for an instruction of a
+/// deployed program.
+pub fn walk(
+    chain: &Chain, message: &[u8], images: &[AccountInfoSnapshot], calls: &BTreeMap<Address, i128>, run: &mut RunStep<'_>,
+) -> Result<Walked, String> {
+    let msg = parse(message)?;
+    let (ro_signed, ro_unsigned) = (message[1] as usize, message[2] as usize);
+    let (signers, n) = (msg.num_required_signatures, msg.static_keys.len());
+    let writable = |i: usize| if i < signers { i + ro_signed < signers } else { i + ro_unsigned < n };
+    let mut images = images.to_vec();
+    let place = |images: &[AccountInfoSnapshot], k: &Address| images.iter().position(|a| a.pubkey == *k);
+    let held = HeldAccounts::default();
+    let mut ports = Vec::new();
+    let mut flows: BTreeMap<Address, i128> = calls.keys().map(|k| (*k, 0)).collect();
+
+    // One conservation step. An account of a leg is not a Solana account: the step sees it with what it
+    // pays, or with nothing.
+    let mut step = |images: &mut Vec<AccountInfoSnapshot>, act: Act, amount: u64| -> Result<(), String> {
+        let seen: Vec<AccountInfoSnapshot> = images.clone();
+        let known = Known::new(&held, seen.iter(), 1, 0);
+        let [s, d] = act.accounts().unwrap_or([[0; 32]; 2]);
+        let start = |k: &Address, pays: bool| -> Result<Running, String> {
+            if act.accounts().is_none() || (!pays && s != d && k == &BRIDGE_PROGRAM) {
+                return Ok(Running::of(None));
+            }
+            if flows.contains_key(k) {
+                let mut r = Running::of(None);
+                r.lamports = if pays { amount } else { 0 };
+                return Ok(r);
+            }
+            let i = place(&seen, k).ok_or("an account the action does not write")?;
+            Ok(Running::of(Some(&seen[i])))
+        };
+        let mut all = if s == d { vec![start(&s, true)?] } else { vec![start(&s, true)?, start(&d, false)?] };
+        let p = step_ports(&act, &all[0], all.last().expect("an account"), &known)?;
+        ports.push(p);
+        if act.accounts().is_none() {
+            return Ok(());
+        }
+        let last = all.len() - 1;
+        advance(&act, &p, &mut all, 0, last);
+        for (k, now, sign) in [(s, &all[0], -1), (d, &all[last], 1)] {
+            if let Some(f) = flows.get_mut(&k) {
+                *f += sign * amount as i128;
+            } else if let Some(i) = place(images, &k) {
+                settle_image(&mut images[i], now)?;
+            }
+        }
+        Ok(())
+    };
+
+    let fee = transaction_fee(&msg)?;
+    let payer = msg.static_keys[0];
+    if !writable(0) {
+        return Err("the payer is read-only".into());
+    }
+    step(&mut images, Act::Fee { payer, amount: fee }, fee)?;
+    let mut exits = Vec::new();
+    let mut trace = 0;
+    for (i, ix) in msg.instructions.iter().enumerate() {
+        let program = *msg.static_keys.get(ix.program_idx as usize).ok_or("the instruction's program is not among the message's keys")?;
+        if let Some(m) = move_of(&msg, i)? {
+            let (src, dst, amount) = match m {
+                Move::Transfer { src, dst, amount } => (src, dst, amount),
+                Move::Deposit { src, child, amount, .. } => {
+                    if !calls.contains_key(&child) {
+                        return Err("a deposit into an instance that settles nothing here".into());
+                    }
+                    (src, child, amount)
+                }
+                Move::Exit { src, exit } => {
+                    exits.push(exit);
+                    (src, BRIDGE_PROGRAM, exit.amount)
+                }
+            };
+            // The payer of a move signs, or has a leg that names this transaction.
+            let from = ix.accounts[0] as usize;
+            if !calls.contains_key(&src) && (from >= signers || !writable(from)) {
+                return Err("the source of a transfer does not sign".into());
+            }
+            if dst != BRIDGE_PROGRAM && (!writable(ix.accounts[1] as usize) || src == dst) {
+                return Err("a transfer to a read-only account or to itself".into());
+            }
+            step(&mut images, Act::System { src, dst, amount }, amount)?;
+            continue;
+        }
+        if chain.programs.deployed.iter().any(|p| p.0 == program) {
+            let mut accounts = Vec::new();
+            for &a in ix.accounts {
+                let a = a as usize;
+                let key = msg.static_keys.get(a).ok_or("the instruction names an account the message does not")?;
+                if place(&images, key).is_none() && !chain.programs.deployed.iter().any(|p| p.0 == *key) && *key != SYSTEM_PROGRAM_ID {
+                    return Err("a run reads an account the action does not write".into());
+                }
+                accounts.push(InstrAccount { index: a, writable: writable(a), signer: a < signers });
+            }
+            let instr = Instr { program: ix.program_idx as usize, accounts, data: ix.data.to_vec() };
+            let state = |k: &Address| match place(&images, k) {
+                Some(i) => {
+                    let a = &images[i];
+                    cpi::Account { lamports: a.lamports, data: a.data.clone(), owner: a.owner, executable: a.executable }
+                }
+                None => cpi::Account { lamports: 1, data: Vec::new(), owner: [2; 32], executable: true },
+            };
+            let mut txn = Txn {
+                keys: msg.static_keys.clone(),
+                accounts: msg.static_keys.iter().map(state).collect(),
+                stack: Vec::new(),
+                trace,
+                resize: 0,
+            };
+            let before = txn.accounts.clone();
+            txn.push(&instr).map_err(|e| format!("{e:?}"))?;
+            let mut after = run(i, &txn, &instr)?;
+            after.pop().map_err(|e| format!("{e:?}"))?;
+            trace = after.trace;
+            for ((k, was), a) in msg.static_keys.iter().zip(before).zip(after.accounts) {
+                match place(&images, k) {
+                    Some(i) => {
+                        images[i] = AccountInfoSnapshot { pubkey: *k, lamports: a.lamports, owner: a.owner, executable: a.executable, data: a.data };
+                    }
+                    None if was == a => {}
+                    None => return Err("a run changed an account the action does not write".into()),
+                }
+            }
+            continue;
+        }
+        let known_images = images.clone();
+        let act = instruction_act(&msg, i, &Known::new(&held, known_images.iter(), 1, 0))?;
+        if let Some(both) = act.accounts() {
+            if both.iter().any(|k| calls.contains_key(k)) {
+                return Err("a token instruction on an account that is a key's".into());
+            }
+            let named = |k: &Address| msg.static_keys.iter().position(|x| x == k).is_some_and(writable);
+            if !both.iter().all(named) {
+                return Err("a token instruction on a read-only account".into());
+            }
+        }
+        step(&mut images, act, 0)?;
+    }
+    if flows != *calls {
+        return Err("the legs do not move what the message does".into());
+    }
+    Ok(Walked { after: images, ports, fee, exits })
+}
+
+/// The lamports each called account's leg moves in, by its Solana address.
+fn native_calls<'a>(calls: impl Iterator<Item = (&'a Key, &'a [Delta])>) -> Result<BTreeMap<Address, i128>, String> {
+    let mut m = BTreeMap::new();
+    for (k, deltas) in calls {
+        if deltas.iter().any(|d| d.asset != NATIVE && d.delta != 0) {
+            return Err("a leg of tokens beside writes".into());
+        }
+        let address: Address = k[..32].try_into().expect("32 bytes");
+        if solana_key(&address) != *k {
+            return Err("a leg's account has no Solana address".into());
+        }
+        let sum: i128 = deltas.iter().map(|d| d.delta as i128).sum();
+        *m.entry(address).or_insert(0) += sum;
+    }
+    Ok(m)
+}
+
+fn conservation_error(e: String) -> String {
+    format!("conservation steps: {e}")
+}
+
+impl SolanaProof {
+    /// Prove that `message` takes the accounts `images` where [`walk`] does. `images` are the accounts
+    /// the message names, absent ones left out; `named` all their addresses. Returns the accounts after.
+    pub fn prove(
+        chain: &Chain, message: Vec<u8>, signatures: Vec<[u8; 64]>, named: &[Address], before: Vec<AccountInfoSnapshot>,
+        calls: &[(Key, Vec<Delta>)], seed: [u8; 32],
+    ) -> Result<(Self, Walked), String> {
+        let calls = native_calls(calls.iter().map(|c| (&c.0, &c.1[..])))?;
+        let images = images_of(named.iter().copied(), &before)?;
+        let mut runs = BTreeMap::new();
+        let mut run = |i: usize, txn: &Txn, instr: &Instr| {
+            let entropy = *digest50(b"solana-squared.run-seed/v1", &[&seed, &(i as u64).to_le_bytes()]).first_chunk::<32>().expect("32 bytes");
+            let (p, (after, _)) =
+                cpi::prove_run(&chain.programs, txn, instr, INSTRUCTION_UNITS, chain.profile, entropy).map_err(|e| format!("{e:?}"))?;
+            runs.insert(i, p);
+            Ok(after)
+        };
+        let walked = walk(chain, &message, &images, &calls, &mut run)?;
+        let mut rng = XofRng::bound(seed, b"solana-squared/conservation/v1", &[&message], &[]);
+        let steps = prove_batched_conservation_zk(&walked.ports, &[], chain.profile, &mut rng).map_err(conservation_error)?;
+        Ok((SolanaProof { message, signatures, before, runs, steps }, walked))
+    }
+
+    /// Check the proof of `st`, and return why not.
+    pub fn verify(&self, chain: &Chain, st: &SvmStatement) -> Result<(), String> {
+        if tx_digest(&self.message) != st.tx {
+            return Err("another transaction".into());
+        }
+        if !chain.names(&self.message) {
+            return Err("a transaction of another instance".into());
+        }
+        let msg = parse(&self.message)?;
+        if self.signatures.len() != msg.num_required_signatures {
+            return Err("the number of signatures".into());
+        }
+        if !msg.static_keys.iter().zip(&self.signatures).all(|(k, s)| signed_by(k, &self.message, s)) {
+            return Err("a signature of the message".into());
+        }
+        // The accounts before are the ledger's.
+        let address = |k: &Key| -> Result<Address, String> {
+            let a: Address = k[..32].try_into().expect("32 bytes");
+            if solana_key(&a) == *k { Ok(a) } else { Err("a write at no Solana address".into()) }
+        };
+        let named = st.before.iter().map(|b| address(&b.0)).collect::<Result<Vec<_>, _>>()?;
+        if named.iter().collect::<BTreeSet<_>>().len() != named.len() || st.after.len() != named.len() {
+            return Err("an account written twice".into());
+        }
+        let images = images_of(named.into_iter(), &self.before)?;
+        for ((_, was), image) in st.before.iter().zip(&images) {
+            let there = self.before.iter().any(|b| b.pubkey == image.pubkey);
+            let ok = match was {
+                Some(a) => there && chain.account_of(image)? == *a,
+                None => !there,
+            };
+            if !ok {
+                return Err("an account before is not the ledger's".into());
+            }
+        }
+        let calls = native_calls(st.calls.iter().map(|c| (&c.0, &c.2[..])))?;
+        let mut used = 0;
+        let mut run = |i: usize, txn: &Txn, instr: &Instr| {
+            used += 1;
+            let p = self.runs.get(&i).ok_or("an instruction with no run")?;
+            cpi::verify_run(&chain.programs, txn, instr, INSTRUCTION_UNITS, chain.profile, p).map(|o| o.0).map_err(|e| format!("{e:?}"))
+        };
+        let w = walk(chain, &self.message, &images, &calls, &mut run)?;
+        if used != self.runs.len() {
+            return Err("a run of no instruction".into());
+        }
+        verify_batched_conservation_zk(&w.ports, &[], chain.profile, &self.steps).map_err(conservation_error)?;
+        let exits: Vec<(Asset, u64)> = w.exits.iter().map(|e| (NATIVE, e.amount)).collect();
+        if (w.fee, &exits) != (st.fee, &st.exits) {
+            return Err("the fee or the exits".into());
+        }
+        for (image, (k, a)) in w.after.iter().zip(&st.after) {
+            if solana_key(&image.pubkey) != *k || chain.account_of(image)? != *a {
+                return Err("an account after".into());
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The images of `named`, in order, empty where `before` has none. `before` may hold no other.
+fn images_of(named: impl Iterator<Item = Address>, before: &[AccountInfoSnapshot]) -> Result<Vec<AccountInfoSnapshot>, String> {
+    let images: Vec<_> = named.map(|k| before.iter().find(|a| a.pubkey == k).cloned().unwrap_or(absent(&k))).collect();
+    if before.iter().any(|b| b.executable || images.iter().filter(|i| *i == b).count() != 1) {
+        return Err("an image of an account the action does not write, or of a program".into());
+    }
+    Ok(images)
+}
+
+// --- The backend ---
+
+/// What a receiver knows: the instances it may meet, and the circuits admitted for programs.
+#[derive(Default)]
+pub struct World {
+    pub chains: BTreeMap<Digest, Chain>,
+    pub registry: Option<RefCell<AdmittedVkRegistry>>,
+}
+
+impl World {
+    /// Know `chain`, and return the digest it goes by.
+    pub fn add(&mut self, chain: Chain) -> Digest {
+        let d = chain.digest();
+        self.chains.insert(d, chain);
+        d
+    }
+}
+
+/// The verifiers of one instance's kernel.
+pub struct Verifier<'a> {
+    pub world: &'a World,
+    pub chain: &'a Chain,
+    /// Why the last proof was refused.
+    pub why: RefCell<Option<String>>,
+}
+
+impl<'a> Verifier<'a> {
+    pub fn new(world: &'a World, chain: &'a Chain) -> Self {
+        Verifier { world, chain, why: RefCell::default() }
+    }
+
+    fn ok(&self, r: Result<(), String>) -> bool {
+        r.map_err(|e| *self.why.borrow_mut() = Some(e)).is_ok()
+    }
+
+    fn check_program(&self, vk: &Digest, st: &LegStatement, p: &ProgramProof) -> Result<(), String> {
+        let desc = VkDesc::Program { prog: p.prog, circuit: p.circuit, owner: p.owner };
+        if desc.digest() != *vk {
+            return Err("a proof under another key".into());
+        }
+        if (cell_commitment(p.before), cell_commitment(p.after)) != (st.before, st.after) {
+            return Err("the program's states are not the commitments".into());
+        }
+        let usage = st.digest();
+        if !signed_by(&p.owner, &usage, &p.signature) {
+            return Err("the owner's signature".into());
+        }
+        let registry = self.world.registry.as_ref().ok_or("no registry of circuits")?.borrow();
+        let a = registry.key(&p.prog, &p.circuit).ok_or("a circuit not admitted for the program")?;
+        a.key().verify_for(&usage, p.before, p.after, registry.profile(), &p.proof).map_err(|e| format!("{e:?}"))
+    }
+
+    fn check_instance(&self, vk: &Digest, st: &LegStatement, p: &InstanceProof) -> Result<(), String> {
+        if VkDesc::Instance(p.chain).digest() != *vk {
+            return Err("a batch of another instance".into());
+        }
+        if tx_digest(&p.message) != st.tx {
+            return Err("a batch settled in another transaction".into());
+        }
+        let child = self.world.chains.get(&p.chain).ok_or("an instance this receiver does not know")?;
+        let got = receive(self.world, child, &p.batch, &st.before).map_err(|e| format!("the child's batch: {e:?}"))?;
+        if got.post.commitment() != st.after {
+            return Err("the child's state after".into());
+        }
+        // What the leg moves is what the child's vault gained.
+        let assets: BTreeSet<Asset> =
+            st.deltas.iter().map(|d| d.asset).chain(p.batch.pre.vault.iter().chain(&got.post.vault).map(|e| e.0)).collect();
+        for a in assets {
+            let moved: i128 = st.deltas.iter().filter(|d| d.asset == a).map(|d| d.delta as i128).sum();
+            if moved != super::net(&got.post.vault, a) - super::net(&p.batch.pre.vault, a) {
+                return Err("the leg does not move what the child's vault gained".into());
+            }
+        }
+        let address: Address = st.key[..32].try_into().expect("32 bytes");
+        if bridged_with(&p.message, &address)? != (p.batch.deposits.clone(), got.exits) {
+            return Err("the transaction does not make the child's deposits and pay its exits".into());
+        }
+        Ok(())
+    }
+
+    fn check_floor(&self, floor: &Digest, vk: &Digest, p: Option<&Proof>) -> Result<(), String> {
+        let Some(Proof::Floor { desc: desc @ VkDesc::Program { prog, circuit, .. }, admission }) = p else {
+            return Err("no proof of the floor".into());
+        };
+        if desc.digest() != *vk || prog != floor {
+            return Err("a proof of another floor or key".into());
+        }
+        let registry = self.world.registry.as_ref().ok_or("no registry of circuits")?;
+        if let Some((statement, cert)) = admission {
+            registry.borrow_mut().admit_statement(statement, cert).map_err(|e| format!("{e:?}"))?;
+        }
+        registry.borrow().key(prog, circuit).map(|_| ()).ok_or("the circuit is not admitted for the floor".into())
+    }
+}
+
+impl Backend<Proof> for Verifier<'_> {
+    fn builtin(&self, st: &SvmStatement, p: &Proof) -> bool {
+        self.ok(match p {
+            Proof::Solana(p) if p.runs.is_empty() => p.verify(self.chain, st),
+            _ => Err("not conservation steps alone".into()),
+        })
+    }
+
+    fn bytecode(&self, st: &SvmStatement, p: &Proof) -> bool {
+        self.ok(match p {
+            Proof::Solana(p) => p.verify(self.chain, st),
+            _ => Err("not a Solana transaction's proof".into()),
+        })
+    }
+
+    fn leg(&self, vk: &Digest, st: &LegStatement, p: &Proof) -> bool {
+        self.ok(match p {
+            Proof::Signed { desc: desc @ VkDesc::Signer(pk), signature } if desc.digest() == *vk => {
+                if signed_by(pk, &st.digest(), signature) { Ok(()) } else { Err("the key's signature".into()) }
+            }
+            Proof::Program(p) => self.check_program(vk, st, p),
+            Proof::Instance(p) => self.check_instance(vk, st, p),
+            _ => Err("not a proof under the account's key".into()),
+        })
+    }
+
+    fn handover(&self, vk: &Digest, tx: &Digest, key: &Key, nonce: u64, next: &Digest, p: &Proof) -> bool {
+        let Proof::Signed { desc, signature } = p else { return false };
+        *tx == handover_tx(&self.chain.digest(), key, nonce, next)
+            && desc.digest() == *vk
+            && desc.authority().is_some_and(|pk| signed_by(pk, tx, signature))
+    }
+
+    fn floor(&self, floor: &Digest, vk: &Digest, p: Option<&Proof>) -> bool {
+        self.ok(self.check_floor(floor, vk, p))
+    }
+}
+
+/// An instruction before it is in a message: its program, its accounts (address, signer, writable),
+/// its data.
+#[derive(Clone, Debug)]
+pub struct Instruction {
+    pub program: Address,
+    pub accounts: Vec<(Address, bool, bool)>,
+    pub data: Vec<u8>,
+}
+
+/// The legacy message `payer` signs first to run `instructions` in the instance `chain`.
+pub fn message(chain: &Chain, nonce: u64, payer: &Address, instructions: &[Instruction]) -> Vec<u8> {
+    let mut keys: Vec<(Address, bool, bool)> = vec![(*payer, true, true)];
+    let programs = instructions.iter().map(|i| (i.program, false, false));
+    for (k, signer, writable) in instructions.iter().flat_map(|i| i.accounts.iter().copied()).chain(programs) {
+        match keys.iter_mut().find(|e| e.0 == k) {
+            Some(e) => (e.1, e.2) = (e.1 | signer, e.2 | writable),
+            None => keys.push((k, signer, writable)),
+        }
+    }
+    // Signers first, the writable ones first among each; the payer stays at the head.
+    keys.sort_by_key(|e| (!e.1, !e.2));
+    let count = |f: &dyn Fn(&(Address, bool, bool)) -> bool| keys.iter().filter(|e| f(e)).count() as u8;
+    let at = |k: &Address| keys.iter().position(|e| e.0 == *k).expect("a named account") as u8;
+    let len = |out: &mut Vec<u8>, n: usize| {
+        assert!(n < 1 << 14, "a list of a message");
+        if n < 0x80 { out.push(n as u8) } else { out.extend([n as u8 | 0x80, (n >> 7) as u8]) }
+    };
+    let mut out = vec![count(&|e| e.1), count(&|e| e.1 && !e.2), count(&|e| !e.1 && !e.2)];
+    len(&mut out, keys.len());
+    keys.iter().for_each(|e| out.extend(e.0));
+    out.extend(chain.lifetime(nonce));
+    len(&mut out, instructions.len());
+    for i in instructions {
+        out.push(at(&i.program));
+        len(&mut out, i.accounts.len());
+        out.extend(i.accounts.iter().map(|a| at(&a.0)));
+        len(&mut out, i.data.len());
+        out.extend(&i.data);
+    }
+    out
+}
+
+/// The accounts a message names that are Solana accounts of the ledger: not programs, and not the
+/// accounts of `calls`.
+pub fn ledger_accounts(chain: &Chain, message: &[u8], calls: &[Key]) -> Result<Vec<Address>, String> {
+    let msg = parse(message)?;
+    let programs: BTreeSet<Address> =
+        msg.instructions.iter().filter_map(|i| msg.static_keys.get(i.program_idx as usize)).copied().collect();
+    let other = |k: &Address| {
+        programs.contains(k) || *k == SYSTEM_PROGRAM_ID || chain.programs.deployed.iter().any(|p| p.0 == *k) || calls.contains(&solana_key(k))
+    };
+    Ok(msg.static_keys.iter().filter(|k| !other(k)).copied().collect())
+}

@@ -1,0 +1,606 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! A batch of an instance: its proof, its receiver, its published data and what a light client checks.
+//!
+//! A [`BatchProof`] carries the part of the state its actions touch, the actions with their proofs, and
+//! the accounts they leave. [`receive`] runs the kernel on that part: the state's commitment before and
+//! after is all a receiver holds of the rest. The kernel itself is executed, not proved: there is no
+//! circuit for `apply`, so receiving a batch takes time in the number of its actions, and a child's
+//! batch is received inside its parent's.
+//!
+//! **Published data** ([`published`]): every action without its proofs and signatures, every account
+//! the batch wrote, and the same of each child batch settled in it. The bytes, as a matrix of 64-bit
+//! words, are committed under one 144-byte ZODA header ([`publish`]). One sampled opening of that
+//! header does two things. To a light client it samples availability ([`Availability::sample_ok`]).
+//! To a receiver of the whole batch it is the evaluation of the committed matrix at a point drawn after
+//! the header and the published bytes' digest, which must be the evaluation of the bytes it received
+//! ([`Availability::binds`]): the committed matrix is that one, without encoding it again.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use dsig_binfield::zoda::{ZodaProverState, commit_zoda, open_zoda_mle, verify_zoda_mle};
+use dsig_binfield::{BinExt, BinTranscript, GF2_64, TensorZodaPlan, ZodaCommitment, ZodaSampleProof, ZodaSecurityTarget};
+use dsig_solana_wire::bridge_vault::{self as l1, EXIT_DEPTH, Handoff, Header, MAX_EXITS, cert_message};
+use dsig_solana_wire::keccak::HostKeccak256;
+
+use super::evidence::{Address, Chain, Exit, Proof, SolanaProof, Verifier, World, exits_of, ledger_accounts, tx_digest};
+use super::operator::{Certificate, Step, certified, follow};
+use super::tree::{Trie, value_hash};
+use super::{Account, Action, Delta, Deposit, Digest, Evidence, Exec, Key, Leg, LegStatement, Refused, Rules, State, StateHeader, solana_key};
+use crate::bushel_host::digest50;
+use crate::solana_slot::account_proof::AccountInfoSnapshot;
+
+/// The accounts, transactions and registered keys that `acts` and `deposits` touch.
+fn keys_of(acts: &[Action<Proof>], deposits: &[Deposit]) -> (BTreeSet<Key>, BTreeSet<Digest>, BTreeSet<Digest>) {
+    let (mut keys, mut txs, mut vks) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+    keys.extend(deposits.iter().map(|d| d.to));
+    for a in acts {
+        match a {
+            Action::Exec(e) => {
+                txs.insert(e.tx);
+                keys.extend(e.writes.iter().map(|w| w.0).chain(e.legs.iter().map(|g| g.key)));
+            }
+            Action::Register(vk) => {
+                vks.insert(*vk);
+            }
+            Action::Create { key, vk, .. } => {
+                keys.insert(*key);
+                vks.insert(*vk);
+            }
+            Action::Upgrade { tx, key, vk, .. } => {
+                txs.insert(*tx);
+                keys.insert(*key);
+                vks.insert(*vk);
+            }
+            Action::Deposit | Action::Tick => {}
+        }
+    }
+    (keys, txs, vks)
+}
+
+/// The part of `s` that `acts` and `deposits` touch.
+pub fn witness(s: &State, acts: &[Action<Proof>], deposits: &[Deposit]) -> State {
+    let (keys, txs, vks) = keys_of(acts, deposits);
+    State { accounts: s.accounts.witness(&keys), registry: s.registry.prune(&vks), done: s.done.prune(&txs), ..s.clone() }
+}
+
+#[derive(Clone, Debug)]
+pub struct BatchProof {
+    /// The state before, where the batch touches it.
+    pub pre: State,
+    pub actions: Vec<Action<Proof>>,
+    /// The message of each [`Action::Exec`], in order.
+    pub messages: Vec<Vec<u8>>,
+    /// The deposits the batch takes in.
+    pub deposits: Vec<Deposit>,
+    /// Every account the batch touched, as it leaves it.
+    pub after: BTreeMap<Key, Account>,
+    /// The Solana accounts among them.
+    pub images: Vec<AccountInfoSnapshot>,
+}
+
+impl BatchProof {
+    fn run(&self, world: &World, chain: &Chain) -> Result<State, BatchError> {
+        let (bridged, asset_of) = (|a| chain.is_bridged(a), |k: &Key| chain.asset_of(k));
+        let cfg = Rules { bridged: &bridged, asset_of: &asset_of, first: self.pre.inbox, deposits: &self.deposits, empty: chain.empty_account() };
+        let be = Verifier::new(world, chain);
+        self.pre.apply_all(&cfg, &be, &self.actions).map_err(|(i, e)| BatchError::Refused(i, e, be.why.take()))
+    }
+}
+
+/// The accounts of the batch's part of the state, as `post` has them.
+fn touched(b: &BatchProof, post: &State) -> BTreeMap<Key, Account> {
+    keys_of(&b.actions, &b.deposits).0.into_iter().filter_map(|k| Some((k, post.accounts.get(&k).ok()??.clone()))).collect()
+}
+
+/// A received batch.
+#[derive(Clone, Debug)]
+pub struct Received {
+    pub post: State,
+    pub exits: Vec<Exit>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BatchError {
+    /// The witness is not of the state the batch should start from.
+    State,
+    /// The action with this number, and why its proof was refused where that is the reason.
+    Refused(usize, Refused, Option<String>),
+    /// The deposits given are not the ones taken.
+    Deposits,
+    /// The messages are not the actions'.
+    Message(String),
+    /// The exits an action makes are not the ones its message asks for.
+    Exits,
+    /// The accounts given are not the ones the batch leaves.
+    After,
+    /// The images are not of the accounts written.
+    Images,
+    /// The header is not this batch's.
+    Header(&'static str),
+    /// The published data's opening.
+    Availability,
+}
+
+/// Run the kernel on a batch of `chain` that starts from the state `pre`.
+pub fn receive(world: &World, chain: &Chain, b: &BatchProof, pre: &Digest) -> Result<Received, BatchError> {
+    if b.pre.commitment() != *pre {
+        return Err(BatchError::State);
+    }
+    let post = b.run(world, chain)?;
+    if touched(b, &post) != b.after {
+        return Err(BatchError::After);
+    }
+    if post.inbox - b.pre.inbox != b.deposits.len() as u64 {
+        return Err(BatchError::Deposits);
+    }
+    // Lean's exits are amounts; who gets them is the messages', which every leg and signature names.
+    let mut messages = b.messages.iter();
+    let mut exits = Vec::new();
+    let mut written = BTreeSet::new();
+    for a in &b.actions {
+        let Action::Exec(e) = a else { continue };
+        let m = messages.next().filter(|m| tx_digest(m) == e.tx).ok_or(BatchError::Message("missing".into()))?;
+        if !chain.names(m) {
+            return Err(BatchError::Message("of another instance".into()));
+        }
+        let asked = exits_of(m).map_err(BatchError::Message)?;
+        if !asked.iter().map(|x| (super::NATIVE, x.amount)).eq(e.exits.iter().copied()) {
+            return Err(BatchError::Exits);
+        }
+        // Legs alone do a transaction only when it names their accounts and no other: nobody uses up the
+        // digest of a transaction whose accounts it leaves as they were.
+        if e.writes.is_empty() {
+            let called: Vec<Key> = e.legs.iter().map(|g| g.key).collect();
+            if called.is_empty() || !ledger_accounts(chain, m, &called).map_err(BatchError::Message)?.is_empty() {
+                return Err(BatchError::Message("names an account the action leaves out".into()));
+            }
+        }
+        exits.extend(asked);
+        written.extend(e.writes.iter().map(|w| w.0));
+    }
+    if messages.next().is_some() {
+        return Err(BatchError::Message("one too many".into()));
+    }
+    if exits.len() > MAX_EXITS {
+        return Err(BatchError::Exits);
+    }
+    let images: BTreeMap<Key, &AccountInfoSnapshot> = b.images.iter().map(|i| (solana_key(&i.pubkey), i)).collect();
+    if images.len() != b.images.len() || !images.keys().eq(written.iter()) {
+        return Err(BatchError::Images);
+    }
+    for (k, image) in images {
+        if post.accounts.get(&k).ok().flatten() != chain.account_of(image).ok().as_ref() {
+            return Err(BatchError::Images);
+        }
+    }
+    Ok(Received { post, exits })
+}
+
+// --- Published data ---
+
+fn put(out: &mut Vec<u8>, b: &[u8]) {
+    out.extend((b.len() as u32).to_le_bytes());
+    out.extend(b);
+}
+
+/// The batch's data without its proofs, and the accounts it leaves.
+pub fn published(b: &BatchProof) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut messages = b.messages.iter();
+    let deltas = |out: &mut Vec<u8>, ds: &[Delta]| {
+        out.push(ds.len() as u8);
+        ds.iter().for_each(|d| {
+            out.extend(d.asset.to_le_bytes());
+            out.extend(d.delta.to_le_bytes());
+        });
+    };
+    out.extend((b.actions.len() as u32).to_le_bytes());
+    for a in &b.actions {
+        match a {
+            Action::Exec(e) => {
+                out.push(match e.evidence {
+                    None => 0,
+                    Some(Evidence::Builtin(_)) => 1,
+                    Some(Evidence::Bytecode(_)) => 2,
+                });
+                put(&mut out, messages.next().map_or(&[], |m| m));
+                out.push(e.legs.len() as u8);
+                for g in &e.legs {
+                    out.extend(g.key);
+                    out.extend(g.commitment);
+                    deltas(&mut out, &g.deltas);
+                    // A child's data is its parent's to publish.
+                    if let Proof::Instance(p) = &g.proof {
+                        put(&mut out, &published(&p.batch));
+                    }
+                }
+            }
+            Action::Register(vk) => {
+                out.push(3);
+                out.extend(vk);
+            }
+            Action::Create { key, vk, floor, commitment, .. } => {
+                out.push(4);
+                out.extend(key);
+                out.extend(vk);
+                put(&mut out, floor.as_ref().map_or(&[], |f| f));
+                out.extend(commitment);
+            }
+            Action::Upgrade { tx, key, vk, .. } => {
+                out.push(5);
+                [tx, key, vk].into_iter().for_each(|d| out.extend(d));
+            }
+            Action::Deposit => out.push(6),
+            Action::Tick => out.push(7),
+        }
+    }
+    for d in &b.deposits {
+        out.extend(d.asset.to_le_bytes());
+        out.extend(d.amount.to_le_bytes());
+        out.extend(d.to);
+    }
+    out.extend((b.after.len() as u32).to_le_bytes());
+    for (k, a) in &b.after {
+        out.extend(k);
+        put(&mut out, &a.to_bytes());
+    }
+    out.extend((b.images.len() as u32).to_le_bytes());
+    for i in &b.images {
+        out.extend(i.pubkey);
+        out.extend(i.owner);
+        out.extend(i.lamports.to_le_bytes());
+        put(&mut out, &i.data);
+    }
+    out
+}
+
+/// The bytes as words, their length first, filled up to a matrix.
+fn matrix(bytes: &[u8]) -> (usize, Vec<GF2_64>) {
+    let mut words = vec![GF2_64(bytes.len() as u64)];
+    words.extend(bytes.chunks(8).map(|c| {
+        let mut w = [0; 8];
+        w[..c.len()].copy_from_slice(c);
+        GF2_64(u64::from_le_bytes(w))
+    }));
+    let vars = (words.len().next_power_of_two().ilog2() as usize).max(8);
+    words.resize(1 << vars, GF2_64(0));
+    (vars, words)
+}
+
+/// The bytes of a matrix [`matrix`] made.
+pub fn unmatrix(words: &[GF2_64]) -> Option<Vec<u8>> {
+    let (n, rest) = words.split_first()?;
+    let bytes: Vec<u8> = rest.iter().flat_map(|w| w.0.to_le_bytes()).collect();
+    bytes.get(..usize::try_from(n.0).ok()?).map(<[u8]>::to_vec)
+}
+
+/// A sampled opening of a batch's published data.
+#[derive(Clone, Debug)]
+pub struct Availability {
+    pub word_vars: u8,
+    /// The digest of the published bytes.
+    pub published: Digest,
+    pub sample: ZodaSampleProof,
+}
+
+fn plan(word_vars: usize) -> Option<TensorZodaPlan> {
+    TensorZodaPlan::for_word_table(word_vars, 2, ZodaSecurityTarget::Das128).ok()
+}
+
+/// The point of the opening, drawn after the header, which has the commitment, and the bytes' digest.
+fn point(plan: &TensorZodaPlan, header: &Header, published: &Digest) -> (BinTranscript, Vec<BinExt>, Vec<BinExt>) {
+    let mut t = BinTranscript::new(b"solana-squared/availability/v1");
+    t.absorb_header(b"header", &header.to_bytes());
+    t.absorb_header(b"published", published);
+    let col = (0..plan.col_vars).map(|_| t.challenge_ext()).collect();
+    let row = (0..plan.row_vars).map(|_| t.challenge_ext()).collect();
+    (t, row, col)
+}
+
+/// Commit to published bytes.
+pub fn publish(bytes: &[u8]) -> Result<([u8; 144], ZodaProverState), BatchError> {
+    let (vars, words) = matrix(bytes);
+    let plan = plan(vars).ok_or(BatchError::Availability)?;
+    let (com, state) = commit_zoda(&plan, &words).map_err(|_| BatchError::Availability)?;
+    Ok((com.to_bytes(), state))
+}
+
+impl Availability {
+    pub fn open(header: &Header, bytes: &[u8], state: &ZodaProverState) -> Result<Self, BatchError> {
+        let published = digest50(b"solana-squared.published/v1", &[bytes]);
+        let (mut t, row, col) = point(state.plan(), header, &published);
+        let (sample, _) = open_zoda_mle(state, &row, &col, &mut t).map_err(|_| BatchError::Availability)?;
+        Ok(Availability { word_vars: matrix(bytes).0 as u8, published, sample })
+    }
+
+    /// The samples open under the header's commitment: the evaluation they show, and its point.
+    fn evaluation(&self, header: &Header) -> Option<(BinExt, Vec<BinExt>)> {
+        let plan = plan(self.word_vars as usize)?;
+        let (mut t, row, col) = point(&plan, header, &self.published);
+        let com = ZodaCommitment::from_bytes(&header.zoda);
+        let v = verify_zoda_mle(&plan, &com, &row, &col, &self.sample, &mut t).ok()?;
+        Some((v, [col, row].concat()))
+    }
+
+    /// The light client's check.
+    pub fn sample_ok(&self, header: &Header) -> bool {
+        self.evaluation(header).is_some()
+    }
+
+    /// The header commits to `bytes`.
+    pub fn binds(&self, header: &Header, bytes: &[u8]) -> bool {
+        let (vars, words) = matrix(bytes);
+        vars == self.word_vars as usize
+            && self.published == digest50(b"solana-squared.published/v1", &[bytes])
+            && self.evaluation(header).is_some_and(|(v, at)| v == dsig_binfield::poly::mle_eval_gf64(&words, &at))
+    }
+}
+
+// --- Settlement on L1 ---
+
+/// Where a batch settles: what the L1 vault holds before it.
+#[derive(Clone, Copy, Debug)]
+pub struct Place {
+    pub instance: [u8; 32],
+    pub epoch: u64,
+    pub seq: u64,
+    pub inbox_chain: [u8; 32],
+}
+
+/// The root of a batch's exits, and the path of each.
+pub fn exit_tree(at: &Place, exits: &[Exit]) -> ([u8; 32], Vec<[[u8; 32]; EXIT_DEPTH]>) {
+    let h = HostKeccak256;
+    let mut level = vec![[0; 32]; MAX_EXITS];
+    for (i, (slot, e)) in level.iter_mut().zip(exits).enumerate() {
+        *slot = l1::exit_leaf(&h, &at.instance, at.seq, i as u32, &e.recipient, e.amount);
+    }
+    let mut paths = vec![[[0; 32]; EXIT_DEPTH]; exits.len()];
+    for d in 0..EXIT_DEPTH {
+        paths.iter_mut().enumerate().for_each(|(i, p)| p[d] = level[(i >> d) ^ 1]);
+        level = level.chunks(2).map(|c| l1::exit_node(&h, &c[0], &c[1])).collect();
+    }
+    (level[0], paths)
+}
+
+/// The header L1 takes for a received batch whose published data is under `zoda`.
+pub fn header_of(at: &Place, b: &BatchProof, got: &Received, zoda: [u8; 144]) -> Result<Header, BatchError> {
+    let mut chain = at.inbox_chain;
+    for (i, d) in b.deposits.iter().enumerate() {
+        if d.asset != super::NATIVE {
+            return Err(BatchError::Deposits);
+        }
+        chain = l1::deposit_link(&HostKeccak256, &chain, b.pre.inbox + i as u64, d.amount, &d.to);
+    }
+    let total = got.exits.iter().try_fold(0u64, |s, e| s.checked_add(e.amount)).ok_or(BatchError::Exits)?;
+    Ok(Header {
+        instance: at.instance,
+        epoch: at.epoch,
+        seq: at.seq,
+        prev_state: b.pre.commitment(),
+        post_state: got.post.commitment(),
+        zoda,
+        inbox: got.post.inbox,
+        inbox_chain: chain,
+        exits_root: exit_tree(at, &got.exits).0,
+        exits_total: total,
+    })
+}
+
+/// A batch as its proposer hands it on.
+#[derive(Clone, Debug)]
+pub struct Settled {
+    pub header: Header,
+    pub batch: BatchProof,
+    pub availability: Availability,
+}
+
+impl Settled {
+    /// Receive one's own batch, publish its data and make its header.
+    pub fn new(world: &World, chain: &Chain, at: &Place, batch: BatchProof) -> Result<(Self, Received), BatchError> {
+        let got = receive(world, chain, &batch, &batch.pre.commitment())?;
+        let bytes = published(&batch);
+        let (zoda, state) = publish(&bytes)?;
+        let header = header_of(at, &batch, &got, zoda)?;
+        let availability = Availability::open(&header, &bytes, &state)?;
+        Ok((Settled { header, batch, availability }, got))
+    }
+
+    /// What a member of the committee checks before it signs [`cert_message`] of the header's digest:
+    /// the whole batch from the state `pre`, and that the header is its.
+    pub fn verify(&self, world: &World, chain: &Chain, at: &Place, pre: &Digest) -> Result<Received, BatchError> {
+        let got = receive(world, chain, &self.batch, pre)?;
+        if header_of(at, &self.batch, &got, self.header.zoda)? != self.header {
+            return Err(BatchError::Header("not of this batch"));
+        }
+        if !self.availability.binds(&self.header, &published(&self.batch)) {
+            return Err(BatchError::Availability);
+        }
+        Ok(got)
+    }
+}
+
+// --- The light client ---
+
+/// What shows a light client an account: hand-offs from its anchor, a certified header, a sampled
+/// opening of the batch's data, and the account under the header's state.
+#[derive(Clone, Debug)]
+pub struct LightProof {
+    pub walk: Vec<Step>,
+    pub header: Header,
+    pub cert: Certificate,
+    pub availability: Availability,
+    pub state: StateHeader,
+    /// The account tree's part for the account ([`Trie::to_bytes`]).
+    pub path: Vec<u8>,
+}
+
+/// The account at `key` after the batch, `None` where there is none. The batch's execution is the
+/// committee's word: a light client checks none of its proofs.
+pub fn light_verify(anchor: &Handoff, p: &LightProof, key: &Key, claimed: Option<&Account>) -> Result<(), BatchError> {
+    let no = |why| Err(BatchError::Header(why));
+    let Some(roster) = follow(anchor, &p.walk) else { return no("hand-offs") };
+    if p.header.instance != anchor.instance || p.header.epoch != roster.epoch {
+        return no("another instance or epoch");
+    }
+    if !certified(&roster, &cert_message(&p.header.digest(&HostKeccak256)), &p.cert) {
+        return no("certificate");
+    }
+    if !p.availability.sample_ok(&p.header) {
+        return Err(BatchError::Availability);
+    }
+    if p.state.digest() != p.header.post_state {
+        return no("state");
+    }
+    let part = Trie::from_bytes(&p.path).filter(|t| t.root() == p.state.accounts);
+    match part.and_then(|t| t.get(key)) {
+        Some(v) if v == claimed.map(|a| value_hash(&a.to_bytes())) => Ok(()),
+        _ => no("account"),
+    }
+}
+
+// --- The proposer ---
+
+/// An instance as its proposer runs it: the state, and the Solana accounts whose digests it holds.
+#[derive(Clone, Debug)]
+pub struct Node {
+    /// The instance's configuration, by its digest in a [`World`].
+    pub chain: Digest,
+    pub state: State,
+    pub images: BTreeMap<Address, AccountInfoSnapshot>,
+}
+
+impl Node {
+    /// An instance with no accounts but `images`.
+    pub fn new(world: &World, chain: Digest, images: Vec<AccountInfoSnapshot>) -> Result<Self, String> {
+        let config = &world.chains[&chain];
+        let mut state = State::default();
+        for i in &images {
+            state.accounts.put(solana_key(&i.pubkey), config.account_of(i)?).map_err(|e| format!("{e:?}"))?;
+        }
+        Ok(Node { chain, state, images: images.into_iter().map(|i| (i.pubkey, i)).collect() })
+    }
+
+    /// Start a batch that may take in `deposits`, the next ones of the queue above.
+    pub fn propose<'a>(&'a mut self, world: &'a World, deposits: Vec<Deposit>) -> Proposer<'a> {
+        let start = self.clone();
+        Proposer { world, start, node: self, deposits, actions: Vec::new(), messages: Vec::new(), written: BTreeSet::new() }
+    }
+}
+
+/// A batch being made. The node follows it action by action.
+pub struct Proposer<'a> {
+    world: &'a World,
+    start: Node,
+    node: &'a mut Node,
+    deposits: Vec<Deposit>,
+    actions: Vec<Action<Proof>>,
+    messages: Vec<Vec<u8>>,
+    written: BTreeSet<Address>,
+}
+
+impl Proposer<'_> {
+    pub fn chain(&self) -> &Chain {
+        &self.world.chains[&self.node.chain]
+    }
+
+    pub fn state(&self) -> &State {
+        &self.node.state
+    }
+
+    /// What a leg of `key` in the transaction `message` must prove, as the state now is.
+    pub fn leg_statement(&self, message: &[u8], key: Key, after: Digest, deltas: Vec<Delta>) -> Option<LegStatement> {
+        let v = self.state().accounts.get(&key).ok()??.as_vk()?;
+        let g = Leg { key, commitment: after, deltas, proof: () };
+        Some(v.states(tx_digest(message), self.state().slot, &g))
+    }
+
+    /// Run one action, or say why the kernel refuses it and change nothing.
+    pub fn act(&mut self, a: Action<Proof>) -> Result<(), BatchError> {
+        let first = self.start.state.inbox;
+        let next: Vec<Deposit> = match a {
+            Action::Deposit => self.deposits.get((self.state().inbox - first) as usize).cloned().into_iter().collect(),
+            _ => Vec::new(),
+        };
+        let mut b = BatchProof {
+            pre: witness(self.state(), std::slice::from_ref(&a), &next),
+            actions: vec![a],
+            messages: Vec::new(),
+            deposits: next,
+            after: BTreeMap::new(),
+            images: Vec::new(),
+        };
+        let post = b.run(self.world, self.chain())?;
+        let (keys, txs, vks) = keys_of(&b.actions, &b.deposits);
+        let s = &mut self.node.state;
+        let whole = "a node holds all of its state";
+        for k in keys {
+            if let Some(v) = post.accounts.get(&k).expect(whole) {
+                s.accounts.put(k, v.clone()).expect(whole);
+            }
+        }
+        txs.iter().for_each(|t| s.done.put(t, post.done.get(t).expect(whole).expect("a transaction just done")).expect(whole));
+        vks.iter().for_each(|v| s.registry.put(v, post.registry.get(v).expect(whole).expect("a registered key")).expect(whole));
+        (s.vault, s.fees, s.inbox, s.slot) = (post.vault, post.fees, post.inbox, post.slot);
+        // A deposit is in the image too: the lamports, or the token account's balance.
+        for d in &b.deposits {
+            if let Some(Account::Svm { lamports, token, .. }) = post.accounts.get(&d.to).expect(whole) {
+                // An address of more than 32 bytes is no Solana address: no message can name it.
+                let Some(k) = d.to.first_chunk::<32>().filter(|k| solana_key(k) == d.to) else { continue };
+                let new = AccountInfoSnapshot { pubkey: *k, lamports: 0, owner: [0; 32], executable: false, data: Vec::new() };
+                let image = self.node.images.entry(*k).or_insert(new);
+                image.lamports = *lamports;
+                if let Some((_, n)) = token {
+                    image.data[64..72].copy_from_slice(&n.to_le_bytes());
+                }
+            }
+        }
+        self.actions.extend(b.actions.drain(..));
+        Ok(())
+    }
+
+    /// Run the transaction `message` with the legs it asks for.
+    pub fn transaction(&mut self, message: Vec<u8>, signatures: Vec<[u8; 64]>, legs: Vec<Leg<Proof>>, seed: [u8; 32]) -> Result<(), BatchError> {
+        let called: Vec<Key> = legs.iter().map(|g| g.key).collect();
+        let named = ledger_accounts(self.chain(), &message, &called).map_err(BatchError::Message)?;
+        let exits = exits_of(&message).map_err(BatchError::Message)?.iter().map(|e| (super::NATIVE, e.amount)).collect();
+        let mut e = Exec { tx: tx_digest(&message), writes: Vec::new(), evidence: None, legs, exits, fee: 0 };
+        let mut left = Vec::new();
+        // With no Solana account named, the legs' proofs are the transaction's authority.
+        if !named.is_empty() {
+            let before = named.iter().filter_map(|k| self.node.images.get(k).cloned()).collect();
+            let calls: Vec<(Key, Vec<Delta>)> = e.legs.iter().map(|g| (g.key, g.deltas.clone())).collect();
+            let (p, w) = SolanaProof::prove(self.chain(), message.clone(), signatures, &named, before, &calls, seed).map_err(BatchError::Message)?;
+            e.fee = w.fee;
+            for i in &w.after {
+                e.writes.push((solana_key(&i.pubkey), self.chain().account_of(i).map_err(BatchError::Message)?));
+            }
+            let builtin = p.runs.is_empty();
+            let p = Proof::Solana(Box::new(p));
+            e.evidence = Some(if builtin { Evidence::Builtin(p) } else { Evidence::Bytecode(p) });
+            left = w.after;
+        }
+        self.act(Action::Exec(e))?;
+        self.messages.push(message);
+        for i in left {
+            self.written.insert(i.pubkey);
+            self.node.images.insert(i.pubkey, i);
+        }
+        Ok(())
+    }
+
+    /// Close the batch.
+    pub fn finish(self) -> BatchProof {
+        let taken = (self.node.state.inbox - self.start.state.inbox) as usize;
+        let images = self.written.iter().map(|k| self.node.images[k].clone()).collect();
+        let deposits = self.deposits[..taken].to_vec();
+        let pre = witness(&self.start.state, &self.actions, &deposits);
+        let mut b = BatchProof { pre, actions: self.actions, messages: self.messages, deposits, after: BTreeMap::new(), images };
+        b.after = touched(&b, &self.node.state);
+        b
+    }
+
+    /// Give the batch up: the node is as it was before it.
+    pub fn abandon(self) {
+        *self.node = self.start;
+    }
+}

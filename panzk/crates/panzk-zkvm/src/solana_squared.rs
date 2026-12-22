@@ -1,0 +1,877 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! SolanaSquared: one ledger of Solana accounts and accounts with their own verifier keys, and
+//! instances of it inside one another.
+//!
+//! This file is Lean `PanZk.Zkvm.SolanaSquared` (`SolanaSquaredL2.lean`) in Rust, definition by
+//! definition: [`Account`], [`State`], [`Exec`], [`Action`], the total function [`State::apply`] and
+//! the court [`refutes`]. Where Lean answers `none`, this answers why ([`Refused`]). Numbers are
+//! Lean's where they fit: an amount that leaves 64 bits is refused.
+//!
+//! * [`tree`]: the ledger under one BLAKE3 root, and the part of it a verifier needs;
+//! * [`evidence`]: the verifiers `apply` calls. Solana transactions by conservation steps and sBPF
+//!   runs, and proofs under accounts' own keys: a circuit admitted for a program, a signature, or a
+//!   whole batch of a child instance;
+//! * [`batch`]: a batch proved and received, its published data under a 144-byte ZODA header, and
+//!   what a light client checks;
+//! * [`operator`]: committee certificates and hand-offs, and the operator's faults
+//!   (`FractalSolanaSquared.lean`, sections 4 and 5).
+//!
+//! **A child instance** settles on its parent as a [`VkAccount`]: its key names the child's
+//! configuration, its commitment is the child's state, and its `port` is what the parent holds for
+//! it (Lean `Kids.cons port`). A leg pays out of the port and no more: [`State::apply`] refuses a
+//! port that would go below zero whatever the child's proof says.
+
+pub mod batch;
+pub mod evidence;
+pub mod operator;
+pub mod tree;
+
+use std::collections::BTreeMap;
+
+use crate::bushel_host::{Digest50, digest50};
+use tree::Trie;
+
+pub type Digest = Digest50;
+/// An account's address. A Solana address is its 32 bytes and 18 zeros ([`solana_key`]).
+pub type Key = Digest50;
+/// The 64-bit id an asset was registered with.
+pub type Asset = u64;
+
+/// Lamports.
+pub const NATIVE: Asset = 0;
+
+pub fn solana_key(address: &[u8; 32]) -> Key {
+    let mut k = [0; 50];
+    k[..32].copy_from_slice(address);
+    k
+}
+
+/// Amounts of assets. Entries of one asset add up.
+pub type Balances = Vec<(Asset, i128)>;
+
+/// How much of `a`.
+pub fn net(x: &[(Asset, i128)], a: Asset) -> i128 {
+    x.iter().filter(|e| e.0 == a).map(|e| e.1).sum()
+}
+
+/// Every asset adds up to nothing.
+pub fn balanced(x: &[(Asset, i128)]) -> bool {
+    x.iter().all(|e| net(x, e.0) == 0)
+}
+
+fn solvent(x: &[(Asset, i128)]) -> bool {
+    x.iter().all(|e| e.1 >= 0)
+}
+
+/// Add `n` of `a`.
+pub fn bump(x: &mut Balances, a: Asset, n: i128) {
+    match x.iter_mut().find(|e| e.0 == a) {
+        Some(e) => e.1 += n,
+        None => x.push((a, n)),
+    }
+}
+
+/// A leg's movement of one asset, into the account when positive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Delta {
+    pub asset: Asset,
+    pub delta: i64,
+}
+
+fn of_deltas(ds: &[Delta]) -> impl Iterator<Item = (Asset, i128)> + '_ {
+    ds.iter().map(|d| (d.asset, d.delta as i128))
+}
+
+/// An account that is a verifier key's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VkAccount {
+    pub vk: Digest,
+    /// What every key this account ever has must refine.
+    pub floor: Option<Digest>,
+    pub commitment: Digest,
+    pub port: Balances,
+    pub nonce: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Account {
+    /// A Solana account: its lamports, its tokens when it is a token account, and the digest of its
+    /// owner and data. A wrapped SOL account's tokens are its lamports: it is given with none.
+    Svm { lamports: u64, token: Option<(Asset, u64)>, data: Digest },
+    /// A mint of the ledger's own.
+    Mint { lamports: u64, asset: Asset, supply: u64, data: Digest },
+    Vk(VkAccount),
+}
+
+impl Account {
+    /// What the account holds. A mint owes its supply.
+    pub fn holds(&self) -> Balances {
+        match self {
+            Account::Svm { lamports, token, .. } => {
+                let mut b = vec![(NATIVE, *lamports as i128)];
+                b.extend(token.map(|(a, n)| (a, n as i128)));
+                b
+            }
+            Account::Mint { lamports, asset, supply, .. } => vec![(NATIVE, *lamports as i128), (*asset, -(*supply as i128))],
+            Account::Vk(v) => v.port.clone(),
+        }
+    }
+
+    pub fn as_vk(&self) -> Option<&VkAccount> {
+        match self {
+            Account::Vk(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    /// The account's encoding, which its leaf in the ledger's tree hashes.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut b = Vec::new();
+        let u = |b: &mut Vec<u8>, v: u64| b.extend(v.to_le_bytes());
+        match self {
+            Account::Svm { lamports, token, data } => {
+                b.push(if token.is_some() { 1 } else { 0 });
+                u(&mut b, *lamports);
+                if let Some((a, n)) = token {
+                    u(&mut b, *a);
+                    u(&mut b, *n);
+                }
+                b.extend(data);
+            }
+            Account::Mint { lamports, asset, supply, data } => {
+                b.push(2);
+                [*lamports, *asset, *supply].into_iter().for_each(|v| u(&mut b, v));
+                b.extend(data);
+            }
+            Account::Vk(v) => {
+                b.push(if v.floor.is_some() { 4 } else { 3 });
+                b.extend(v.vk);
+                b.extend(v.floor.iter().flatten());
+                b.extend(v.commitment);
+                u(&mut b, v.nonce);
+                b.extend((v.port.len() as u32).to_le_bytes());
+                for (a, n) in &v.port {
+                    u(&mut b, *a);
+                    b.extend(n.to_le_bytes());
+                }
+            }
+        }
+        b
+    }
+
+    /// Read [`Self::to_bytes`] from the front of `b`.
+    pub fn read(b: &mut &[u8]) -> Option<Self> {
+        fn take<const N: usize>(b: &mut &[u8]) -> Option<[u8; N]> {
+            let (a, rest) = b.split_first_chunk::<N>()?;
+            *b = rest;
+            Some(*a)
+        }
+        let u = |b: &mut &[u8]| take::<8>(b).map(u64::from_le_bytes);
+        let [tag] = take(b)?;
+        Some(match tag {
+            0 | 1 => Account::Svm {
+                lamports: u(b)?,
+                token: if tag == 1 { Some((u(b)?, u(b)?)) } else { None },
+                data: take(b)?,
+            },
+            2 => Account::Mint { lamports: u(b)?, asset: u(b)?, supply: u(b)?, data: take(b)? },
+            3 | 4 => {
+                let vk = take(b)?;
+                let floor = if tag == 4 { Some(take(b)?) } else { None };
+                let (commitment, nonce) = (take(b)?, u(b)?);
+                let n = u32::from_le_bytes(take(b)?) as usize;
+                if n > b.len() / 24 {
+                    return None;
+                }
+                let port = (0..n).map(|_| Some((u(b)?, i128::from_le_bytes(take(b)?)))).collect::<Option<_>>()?;
+                Account::Vk(VkAccount { vk, floor, commitment, port, nonce })
+            }
+            _ => return None,
+        })
+    }
+}
+
+/// Accounts by address, under their root. A verifier may hold a part of the tree and the accounts in
+/// it; asking for one outside that part is [`Refused::NotWitnessed`], which is not an answer.
+#[derive(Clone, Debug, Default)]
+pub struct Ledger {
+    accounts: BTreeMap<Key, Account>,
+    tree: Trie,
+}
+
+impl Ledger {
+    pub fn get(&self, k: &Key) -> Result<Option<&Account>, Refused> {
+        match self.tree.get(k).ok_or(Refused::NotWitnessed)? {
+            None => Ok(None),
+            Some(leaf) => {
+                let a = self.accounts.get(k).ok_or(Refused::NotWitnessed)?;
+                // The part of a ledger a verifier is given comes with accounts to match its leaves.
+                if tree::value_hash(&a.to_bytes()) == leaf { Ok(Some(a)) } else { Err(Refused::NotWitnessed) }
+            }
+        }
+    }
+
+    pub fn put(&mut self, k: Key, a: Account) -> Result<(), Refused> {
+        self.tree.put(&k, tree::value_hash(&a.to_bytes())).ok_or(Refused::NotWitnessed)?;
+        self.accounts.insert(k, a);
+        Ok(())
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&Key, &Account)> {
+        self.accounts.iter()
+    }
+
+    pub fn tree(&self) -> &Trie {
+        &self.tree
+    }
+
+    /// The part of the ledger that answers for `keys`.
+    pub fn witness<'a>(&self, keys: impl IntoIterator<Item = &'a Key>) -> Ledger {
+        let keys: std::collections::BTreeSet<&Key> = keys.into_iter().collect();
+        Ledger {
+            accounts: keys.iter().filter_map(|k| Some((**k, self.accounts.get(*k)?.clone()))).collect(),
+            tree: self.tree.prune(keys),
+        }
+    }
+
+    fn held_by(&self, k: &Key) -> Result<Balances, Refused> {
+        Ok(self.get(k)?.map(Account::holds).unwrap_or_default())
+    }
+}
+
+/// Lean `L2State`.
+#[derive(Clone, Debug, Default)]
+pub struct State {
+    pub accounts: Ledger,
+    /// Keys anyone registered.
+    pub registry: Trie,
+    /// The balances of the vault above: L1's, or the parent's port for this instance.
+    pub vault: Balances,
+    /// Lamports of fees the proposers have not drawn.
+    pub fees: u64,
+    /// How many of the deposits above were taken in.
+    pub inbox: u64,
+    /// Transactions done.
+    pub done: Trie,
+    /// The `$DREGG` the proposers bonded. The court moves it, not the kernel.
+    pub bond_pool: u64,
+    pub slot: u64,
+}
+
+/// The commitments held above of a state (Lean `Header`), whose digest is [`State::commitment`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StateHeader {
+    /// The roots of the ledger and of the transactions done, with the kernel's counters.
+    pub accounts: [u8; 32],
+    pub done: [u8; 32],
+    pub fees: u64,
+    pub inbox: u64,
+    pub registry: [u8; 32],
+    pub vault: Balances,
+    pub bond_pool: u64,
+    pub slot: u64,
+}
+
+impl StateHeader {
+    pub fn digest(&self) -> Digest {
+        // Entry by entry, as the kernel reads them: another order is another state.
+        let vault: Vec<u8> = self.vault.iter().flat_map(|(a, n)| [&a.to_le_bytes()[..], &n.to_le_bytes()].concat()).collect();
+        let counters: Vec<u8> = [self.fees, self.inbox, self.bond_pool, self.slot].iter().flat_map(|v| v.to_le_bytes()).collect();
+        digest50(b"solana-squared.state/v1", &[&self.accounts, &self.done, &self.registry, &vault, &counters])
+    }
+}
+
+impl State {
+    pub fn header(&self) -> StateHeader {
+        StateHeader {
+            accounts: self.accounts.tree.root(),
+            done: self.done.root(),
+            fees: self.fees,
+            inbox: self.inbox,
+            registry: self.registry.root(),
+            vault: self.vault.clone(),
+            bond_pool: self.bond_pool,
+            slot: self.slot,
+        }
+    }
+
+    pub fn commitment(&self) -> Digest {
+        self.header().digest()
+    }
+
+    /// What the ledger holds of an asset (Lean `supply`). Of a whole state only.
+    pub fn supply(&self, a: Asset) -> i128 {
+        self.accounts.iter().map(|(_, x)| net(&x.holds(), a)).sum::<i128>() + if a == NATIVE { self.fees as i128 } else { 0 }
+    }
+}
+
+// --- Actions ---
+
+/// A deposit recorded above.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Deposit {
+    pub asset: Asset,
+    pub amount: u64,
+    pub to: Key,
+}
+
+/// Lean `Config`. The deposits are the ones at hand, the first of them number `first`.
+#[derive(Clone, Copy)]
+pub struct Rules<'a> {
+    /// Assets that come from above.
+    pub bridged: &'a dyn Fn(Asset) -> bool,
+    /// The asset id a mint's address was registered with.
+    pub asset_of: &'a dyn Fn(&Key) -> Option<Asset>,
+    pub first: u64,
+    pub deposits: &'a [Deposit],
+    /// The digest of an account of the System program without data.
+    pub empty: Digest,
+}
+
+/// An update of a [`VkAccount`].
+#[derive(Clone, Debug)]
+pub struct Leg<P> {
+    pub key: Key,
+    pub commitment: Digest,
+    pub deltas: Vec<Delta>,
+    pub proof: P,
+}
+
+/// What a leg's proof states: the public words of a proof under the account's key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LegStatement {
+    pub tx: Digest,
+    pub key: Key,
+    pub nonce: u64,
+    pub slot: u64,
+    pub before: Digest,
+    pub after: Digest,
+    pub deltas: Vec<Delta>,
+}
+
+impl LegStatement {
+    pub fn digest(&self) -> Digest {
+        let deltas: Vec<u8> = self.deltas.iter().flat_map(|d| [d.asset.to_le_bytes(), d.delta.to_le_bytes()].concat()).collect();
+        let (nonce, slot) = (self.nonce.to_le_bytes(), self.slot.to_le_bytes());
+        digest50(b"solana-squared.leg/v1", &[&self.tx, &self.key, &nonce, &slot, &self.before, &self.after, &deltas])
+    }
+}
+
+/// How the Solana accounts an action writes were established.
+#[derive(Clone, Debug)]
+pub enum Evidence<P> {
+    /// Conservation steps of the built-in programs. Nothing was run.
+    Builtin(P),
+    /// Runs of deployed bytecode, their invocations joined.
+    Bytecode(P),
+}
+
+#[derive(Clone, Debug)]
+pub struct Exec<P> {
+    pub tx: Digest,
+    pub writes: Vec<(Key, Account)>,
+    /// Looked at only when there are writes.
+    pub evidence: Option<Evidence<P>>,
+    pub legs: Vec<Leg<P>>,
+    /// What leaves to the instance above.
+    pub exits: Vec<(Asset, u64)>,
+    pub fee: u64,
+}
+
+/// What the evidence for an action's writes states.
+#[derive(Clone, Debug)]
+pub struct SvmStatement {
+    pub tx: Digest,
+    pub slot: u64,
+    pub before: Vec<(Key, Option<Account>)>,
+    pub after: Vec<(Key, Account)>,
+    pub calls: Vec<(Key, Digest, Vec<Delta>)>,
+    pub exits: Vec<(Asset, u64)>,
+    pub fee: u64,
+}
+
+#[derive(Clone, Debug)]
+pub enum Action<P> {
+    Exec(Exec<P>),
+    /// Any key may be registered.
+    Register(Digest),
+    /// A new [`VkAccount`], empty. With a floor, a proof that its key refines it.
+    Create { key: Key, vk: Digest, floor: Option<Digest>, commitment: Digest, admission: Option<P> },
+    /// A new key for an account: authorized under the present one, and admitted by the floor.
+    Upgrade { tx: Digest, key: Key, vk: Digest, auth: P, admission: Option<P> },
+    /// The next deposit of the queue above.
+    Deposit,
+    Tick,
+}
+
+/// The verifiers the kernel calls.
+pub trait Backend<P> {
+    fn builtin(&self, st: &SvmStatement, p: &P) -> bool;
+    fn bytecode(&self, st: &SvmStatement, p: &P) -> bool;
+    /// A proof under a user's key.
+    fn leg(&self, vk: &Digest, st: &LegStatement, p: &P) -> bool;
+    /// The present key agrees to the next one: transaction, account, nonce, next key.
+    fn handover(&self, vk: &Digest, tx: &Digest, key: &Key, nonce: u64, next: &Digest, p: &P) -> bool;
+    /// A proof that a key refines a floor.
+    fn floor(&self, floor: &Digest, vk: &Digest, p: Option<&P>) -> bool;
+}
+
+/// Why the kernel refuses an action.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refused {
+    /// The transaction was done before.
+    Done,
+    /// The evidence for the writes does not verify.
+    Evidence,
+    /// A write to or of a [`VkAccount`], or of a mint the ledger may not have.
+    Write,
+    /// No [`VkAccount`] is at the leg's or upgrade's address.
+    NoSuchKeyAccount,
+    /// The proof under the account's key does not verify.
+    Leg,
+    /// An account's port would go below zero.
+    Port,
+    /// What the action moves does not add up to nothing.
+    Unbalanced,
+    /// The vault above does not hold what would leave.
+    Vault,
+    /// The address is taken.
+    Taken,
+    NotRegistered,
+    Handover,
+    /// The key was not shown to refine the account's floor.
+    Floor,
+    /// There is no next deposit, or its asset or account cannot take one.
+    Deposit,
+    /// An amount leaves 64 bits.
+    Amount,
+    /// The verifier was not given the part of the state the action needs.
+    NotWitnessed,
+}
+
+// --- The kernel ---
+
+/// What a Solana program may leave at `k`.
+fn writable(cfg: &Rules<'_>, k: &Key, v: &Account) -> bool {
+    match v {
+        Account::Vk(_) => false,
+        Account::Mint { asset, .. } => (cfg.asset_of)(k) == Some(*asset) && !(cfg.bridged)(*asset) && *asset != NATIVE,
+        Account::Svm { .. } => true,
+    }
+}
+
+impl VkAccount {
+    /// What the proof of a leg must state.
+    pub fn states<P>(&self, tx: Digest, slot: u64, g: &Leg<P>) -> LegStatement {
+        LegStatement {
+            tx,
+            key: g.key,
+            nonce: self.nonce,
+            slot,
+            before: self.commitment,
+            after: g.commitment,
+            deltas: g.deltas.clone(),
+        }
+    }
+
+    /// The account after an accepted leg.
+    fn after<P>(&self, g: &Leg<P>) -> Result<Self, Refused> {
+        let mut v = self.clone();
+        of_deltas(&g.deltas).for_each(|(a, n)| bump(&mut v.port, a, n));
+        v.commitment = g.commitment;
+        v.nonce = self.nonce.checked_add(1).ok_or(Refused::Amount)?;
+        Ok(v)
+    }
+}
+
+/// Add a deposit to an account that can hold its asset.
+fn credit_to(a: Asset, n: u64, v: &Account) -> Option<Account> {
+    let mut v = v.clone();
+    match &mut v {
+        Account::Svm { lamports, .. } if a == NATIVE => *lamports = lamports.checked_add(n)?,
+        Account::Svm { token: Some((b, m)), .. } if *b == a => *m = m.checked_add(n)?,
+        Account::Mint { lamports, .. } if a == NATIVE => *lamports = lamports.checked_add(n)?,
+        Account::Vk(k) => bump(&mut k.port, a, n as i128),
+        _ => return None,
+    }
+    Some(v)
+}
+
+/// The account a deposit goes to, after it. Lamports make an account where there is none, so the queue
+/// never waits for one: whoever deposits chooses the address (Lean `native_deposit_taken`).
+fn credited(cfg: &Rules<'_>, d: &Deposit, old: Option<&Account>) -> Option<Account> {
+    match old {
+        Some(v) => credit_to(d.asset, d.amount, v),
+        None => (d.asset == NATIVE).then_some(Account::Svm { lamports: d.amount, token: None, data: cfg.empty }),
+    }
+}
+
+/// The set `t` with one more member. Members carry no value.
+fn insert(t: &mut Trie, k: &Digest) -> Result<(), Refused> {
+    t.put(k, [1; 32]).ok_or(Refused::NotWitnessed)
+}
+
+fn member(t: &Trie, k: &Digest) -> Result<bool, Refused> {
+    Ok(t.get(k).ok_or(Refused::NotWitnessed)?.is_some())
+}
+
+impl State {
+    pub fn statement_of<P>(&self, e: &Exec<P>) -> Result<SvmStatement, Refused> {
+        Ok(SvmStatement {
+            tx: e.tx,
+            slot: self.slot,
+            before: e.writes.iter().map(|w| Ok((w.0, self.accounts.get(&w.0)?.cloned()))).collect::<Result<_, _>>()?,
+            after: e.writes.clone(),
+            calls: e.legs.iter().map(|g| (g.key, g.commitment, g.deltas.clone())).collect(),
+            exits: e.exits.clone(),
+            fee: e.fee,
+        })
+    }
+
+    fn exec<P>(&self, cfg: &Rules<'_>, be: &impl Backend<P>, e: &Exec<P>) -> Result<State, Refused> {
+        if member(&self.done, &e.tx)? {
+            return Err(Refused::Done);
+        }
+        if !e.writes.is_empty() {
+            let st = self.statement_of(e)?;
+            let ok = match &e.evidence {
+                Some(Evidence::Builtin(p)) => be.builtin(&st, p),
+                Some(Evidence::Bytecode(p)) => be.bytecode(&st, p),
+                None => false,
+            };
+            if !ok {
+                return Err(Refused::Evidence);
+            }
+        }
+        let mut s = self.clone();
+        // What the action moves, in all: it must come to nothing.
+        let mut flow = Balances::new();
+        for (k, v) in &e.writes {
+            if !writable(cfg, k, v) || s.accounts.get(k)?.is_some_and(|a| a.as_vk().is_some()) {
+                return Err(Refused::Write);
+            }
+            flow.extend(v.holds());
+            flow.extend(s.accounts.held_by(k)?.into_iter().map(|(a, n)| (a, -n)));
+            s.accounts.put(*k, v.clone())?;
+        }
+        for g in &e.legs {
+            let v = s.accounts.get(&g.key)?.and_then(Account::as_vk).ok_or(Refused::NoSuchKeyAccount)?;
+            if !be.leg(&v.vk, &v.states(e.tx, self.slot, g), &g.proof) {
+                return Err(Refused::Leg);
+            }
+            let after = v.after(g)?;
+            if !solvent(&after.port) {
+                return Err(Refused::Port);
+            }
+            flow.extend(of_deltas(&g.deltas));
+            s.accounts.put(g.key, Account::Vk(after))?;
+        }
+        for &(a, n) in &e.exits {
+            flow.push((a, n as i128));
+            bump(&mut s.vault, a, -(n as i128));
+        }
+        flow.push((NATIVE, e.fee as i128));
+        if !balanced(&flow) {
+            return Err(Refused::Unbalanced);
+        }
+        if !solvent(&s.vault) {
+            return Err(Refused::Vault);
+        }
+        s.fees = s.fees.checked_add(e.fee).ok_or(Refused::Amount)?;
+        insert(&mut s.done, &e.tx)?;
+        Ok(s)
+    }
+
+    /// **The kernel** (Lean `apply`).
+    pub fn apply<P>(&self, cfg: &Rules<'_>, be: &impl Backend<P>, act: &Action<P>) -> Result<State, Refused> {
+        let admits = |floor: &Option<Digest>, vk: &Digest, p: &Option<P>| match floor {
+            Some(f) if !be.floor(f, vk, p.as_ref()) => Err(Refused::Floor),
+            _ => Ok(()),
+        };
+        let mut s = self.clone();
+        match act {
+            Action::Exec(e) => return self.exec(cfg, be, e),
+            Action::Register(vk) => insert(&mut s.registry, vk)?,
+            Action::Create { key, vk, floor, commitment, admission } => {
+                if self.accounts.get(key)?.is_some() {
+                    return Err(Refused::Taken);
+                }
+                if !member(&self.registry, vk)? {
+                    return Err(Refused::NotRegistered);
+                }
+                admits(floor, vk, admission)?;
+                let v = VkAccount { vk: *vk, floor: *floor, commitment: *commitment, port: Vec::new(), nonce: 0 };
+                s.accounts.put(*key, Account::Vk(v))?;
+            }
+            Action::Upgrade { tx, key, vk, auth, admission } => {
+                let mut v = self.accounts.get(key)?.and_then(Account::as_vk).ok_or(Refused::NoSuchKeyAccount)?.clone();
+                if member(&self.done, tx)? {
+                    return Err(Refused::Done);
+                }
+                if !member(&self.registry, vk)? {
+                    return Err(Refused::NotRegistered);
+                }
+                if !be.handover(&v.vk, tx, key, v.nonce, vk, auth) {
+                    return Err(Refused::Handover);
+                }
+                admits(&v.floor, vk, admission)?;
+                (v.vk, v.nonce) = (*vk, v.nonce.checked_add(1).ok_or(Refused::Amount)?);
+                s.accounts.put(*key, Account::Vk(v))?;
+                insert(&mut s.done, tx)?;
+            }
+            Action::Deposit => {
+                let at = self.inbox.checked_sub(cfg.first).ok_or(Refused::Deposit)?;
+                let d = cfg.deposits.get(at as usize).filter(|d| (cfg.bridged)(d.asset)).ok_or(Refused::Deposit)?;
+                let v = credited(cfg, d, self.accounts.get(&d.to)?).ok_or(Refused::Deposit)?;
+                s.accounts.put(d.to, v)?;
+                bump(&mut s.vault, d.asset, d.amount as i128);
+                s.inbox += 1;
+            }
+            Action::Tick => s.slot += 1,
+        }
+        Ok(s)
+    }
+
+    /// The actions in order; the first refused one, with its place.
+    pub fn apply_all<P>(&self, cfg: &Rules<'_>, be: &impl Backend<P>, acts: &[Action<P>]) -> Result<State, (usize, Refused)> {
+        let mut s = self.clone();
+        for (i, a) in acts.iter().enumerate() {
+            s = s.apply(cfg, be, a).map_err(|e| (i, e))?;
+        }
+        Ok(s)
+    }
+}
+
+// --- The court ---
+
+/// What a proposer claims of a batch: the state it starts from, and the one after each action.
+#[derive(Clone, Debug)]
+pub struct Claim<P> {
+    pub start: Digest,
+    pub steps: Vec<(Action<P>, Digest)>,
+}
+
+/// Lean `refutes`: the challenger names step `i` and opens the state before it; the claim falls when
+/// the kernel's state after it is not the claimed one. An opening that lacks a part of the state the
+/// step needs refutes nothing.
+pub fn refutes<P>(cfg: &Rules<'_>, be: &impl Backend<P>, c: &Claim<P>, i: usize, opened: &State) -> bool {
+    let Some((act, after)) = c.steps.get(i) else { return false };
+    let before = if i == 0 { &c.start } else { &c.steps[i - 1].1 };
+    opened.commitment() == *before
+        && match opened.apply(cfg, be, act) {
+            Ok(s) => s.commitment() != *after,
+            Err(Refused::NotWitnessed) => false,
+            Err(_) => true,
+        }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Lean `SolanaSquaredL2.Example`, with its names.
+    struct Be;
+
+    const USD: Asset = 7;
+    fn d(n: u8) -> Digest {
+        let mut x = [0; 50];
+        x[0] = n;
+        x
+    }
+    const PAYER: u8 = 1;
+    const WALLET: u8 = 2;
+    const CELL: u8 = 3;
+    const POOL: u8 = 4;
+    const UNROLLED: u8 = 10;
+    const FOLDED: u8 = 11;
+    const ANY: u8 = 12;
+    const FLOOR5: u8 = 100;
+
+    impl Backend<()> for Be {
+        fn builtin(&self, _: &SvmStatement, _: &()) -> bool {
+            true
+        }
+        fn bytecode(&self, _: &SvmStatement, _: &()) -> bool {
+            true
+        }
+        fn leg(&self, vk: &Digest, st: &LegStatement, _: &()) -> bool {
+            if *vk == d(UNROLLED) || *vk == d(FOLDED) { 5 + st.after[0] == st.before[0] } else { *vk == d(ANY) }
+        }
+        fn handover(&self, _: &Digest, _: &Digest, _: &Key, _: u64, _: &Digest, _: &()) -> bool {
+            true
+        }
+        fn floor(&self, f: &Digest, vk: &Digest, _: Option<&()>) -> bool {
+            *f == d(FLOOR5) && (*vk == d(UNROLLED) || *vk == d(FOLDED))
+        }
+    }
+
+    fn svm(lamports: u64, token: Option<(Asset, u64)>) -> Account {
+        Account::Svm { lamports, token, data: d(0) }
+    }
+
+    fn start() -> State {
+        let mut s = State { bond_pool: 1000, slot: 9, ..State::default() };
+        let vk = |vk, floor, c, port| Account::Vk(VkAccount { vk: d(vk), floor, commitment: d(c), port, nonce: 0 });
+        for (k, a) in [
+            (PAYER, svm(1000, None)),
+            (WALLET, svm(50, Some((USD, 0)))),
+            (CELL, vk(UNROLLED, Some(d(FLOOR5)), 100, vec![])),
+            (POOL, vk(ANY, None, 0, vec![(NATIVE, 300)])),
+        ] {
+            s.accounts.put(d(k), a).unwrap();
+        }
+        [UNROLLED, FOLDED, ANY].iter().for_each(|k| insert(&mut s.registry, &d(*k)).unwrap());
+        s
+    }
+
+    fn with<R>(asset_of: Asset, f: impl FnOnce(&Rules<'_>) -> R) -> R {
+        let deposits = [Deposit { asset: USD, amount: 500, to: d(CELL) }];
+        f(&Rules { bridged: &|a| a == USD, asset_of: &|_| Some(asset_of), first: 0, deposits: &deposits, empty: d(0) })
+    }
+
+    fn exec(tx: u8, writes: &[(u8, Account)], legs: &[(u8, u8, &[(Asset, i64)])], exits: &[(Asset, u64)], fee: u64) -> Action<()> {
+        Action::Exec(Exec {
+            tx: d(tx),
+            writes: writes.iter().map(|(k, a)| (d(*k), a.clone())).collect(),
+            evidence: Some(Evidence::Bytecode(())),
+            legs: legs
+                .iter()
+                .map(|(k, c, ds)| Leg {
+                    key: d(*k),
+                    commitment: d(*c),
+                    deltas: ds.iter().map(|&(asset, delta)| Delta { asset, delta }).collect(),
+                    proof: (),
+                })
+                .collect(),
+            exits: exits.to_vec(),
+            fee,
+        })
+    }
+
+    fn transfer() -> Action<()> {
+        exec(1, &[(PAYER, svm(975, None)), (WALLET, svm(70, Some((USD, 0))))], &[], &[], 5)
+    }
+
+    fn upgrade(tx: u8, vk: u8) -> Action<()> {
+        Action::Upgrade { tx: d(tx), key: d(CELL), vk: d(vk), auth: (), admission: None }
+    }
+
+    fn batch() -> Vec<Action<()>> {
+        vec![
+            Action::Deposit,
+            transfer(),
+            exec(2, &[(WALLET, svm(70, Some((USD, 200))))], &[(CELL, 95, &[(USD, -200)])], &[], 0),
+            exec(3, &[], &[(CELL, 90, &[(USD, -100), (NATIVE, 30)]), (POOL, 1, &[(USD, 100), (NATIVE, -30)])], &[], 0),
+            upgrade(4, FOLDED),
+            exec(5, &[], &[(POOL, 2, &[(USD, -40)])], &[(USD, 40)], 0),
+            Action::Tick,
+        ]
+    }
+
+    /// Lean `batch_runs`, and `solanaSquared_zero_inflation` at each of its steps.
+    #[test]
+    fn batch_runs() {
+        with(0, |cfg| {
+            let (mut s, vault) = (start(), |s: &State, a| net(&s.vault, a));
+            for a in batch() {
+                let t = s.apply(cfg, &Be, &a).unwrap();
+                for asset in [NATIVE, USD] {
+                    assert_eq!(t.supply(asset) - s.supply(asset), vault(&t, asset) - vault(&s, asset));
+                }
+                s = t;
+            }
+            let cell = VkAccount { vk: d(FOLDED), floor: Some(d(FLOOR5)), commitment: d(90), port: vec![(USD, 200), (NATIVE, 30)], nonce: 3 };
+            assert_eq!(s.accounts.get(&d(CELL)).unwrap(), Some(&Account::Vk(cell)));
+            assert_eq!((s.supply(USD), vault(&s, USD), s.fees), (460, 460, 5));
+        });
+    }
+
+    /// Lean's refused variants, each for its reason.
+    #[test]
+    fn refused() {
+        let s = start();
+        with(0, |cfg| {
+            let no = |a: Action<()>| s.apply(cfg, &Be, &a).unwrap_err();
+            // `inflation_refused`, `debt_refused`, `written_inflation_refused`.
+            assert_eq!(no(exec(6, &[], &[(POOL, 1, &[(USD, 100)])], &[], 0)), Refused::Unbalanced);
+            assert_eq!(no(exec(6, &[(WALLET, svm(50, Some((USD, 100))))], &[(POOL, 1, &[(USD, -100)])], &[], 0)), Refused::Port);
+            assert_eq!(no(exec(6, &[(PAYER, svm(1001, None))], &[], &[], 0)), Refused::Unbalanced);
+            // `write_refused`, `upgrade_refused`.
+            assert_eq!(no(exec(6, &[(POOL, svm(300, None))], &[], &[], 0)), Refused::Write);
+            assert_eq!(no(upgrade(6, ANY)), Refused::Floor);
+            assert_eq!(no(upgrade(6, 77)), Refused::NotRegistered);
+            // `double_spend_refused`.
+            let twice = |a: Action<()>| s.apply_all(cfg, &Be, &[a.clone(), a]).unwrap_err();
+            assert_eq!(twice(transfer()), (1, Refused::Done));
+            assert_eq!(twice(Action::Deposit), (1, Refused::Deposit));
+            // An exit the vault does not hold.
+            assert_eq!(no(exec(6, &[(PAYER, svm(990, None))], &[], &[(NATIVE, 10)], 0)), Refused::Vault);
+        });
+        with(USD, |cfg| {
+            let mint = Account::Mint { lamports: 0, asset: USD, supply: 100, data: d(0) };
+            let a = exec(6, &[(9, mint), (WALLET, svm(50, Some((USD, 100))))], &[], &[], 0);
+            assert_eq!(s.apply(cfg, &Be, &a).unwrap_err(), Refused::Write);
+        });
+    }
+
+    /// Lean `deposit_makes_an_account`; a mint takes lamports too.
+    #[test]
+    fn lamports_are_always_taken_in() {
+        let deposits = [9, 8].map(|k| Deposit { asset: NATIVE, amount: 5, to: d(k) });
+        let cfg = Rules { bridged: &|_| true, asset_of: &|_| None, first: 0, deposits: &deposits, empty: d(0) };
+        let mut s = start();
+        s.accounts.put(d(8), Account::Mint { lamports: 1, asset: USD, supply: 0, data: d(0) }).unwrap();
+        let s = s.apply_all(&cfg, &Be, &[Action::Deposit, Action::Deposit]).unwrap();
+        assert_eq!(s.accounts.get(&d(9)).unwrap(), Some(&svm(5, None)));
+        assert_eq!(s.accounts.get(&d(8)).unwrap(), Some(&Account::Mint { lamports: 6, asset: USD, supply: 0, data: d(0) }));
+    }
+
+    /// Two states with one commitment would let a proposer and a challenger run the kernel apart.
+    #[test]
+    fn the_commitment_is_of_the_vault_as_it_is() {
+        let of = |vault| State { vault, ..start() }.commitment();
+        assert_ne!(of(vec![(NATIVE, 5), (NATIVE, 10)]), of(vec![(NATIVE, 10), (NATIVE, 5)]));
+        assert_ne!(of(vec![(NATIVE, 5)]), of(vec![(NATIVE, 5), (USD, 0)]));
+    }
+
+    /// Lean `court_runs`, with the opening a part of the state.
+    #[test]
+    fn court_runs() {
+        with(0, |cfg| {
+            let s = start();
+            let after = s.apply(cfg, &Be, &transfer()).unwrap().commitment();
+            let claim = |post| Claim { start: s.commitment(), steps: vec![(transfer(), post)] };
+            let part = |keys: &[u8]| {
+                let keys: Vec<Key> = keys.iter().map(|k| d(*k)).collect();
+                State { accounts: s.accounts.witness(&keys), done: s.done.prune([&d(1)]), registry: s.registry.prune([]), ..s.clone() }
+            };
+            let opened = part(&[PAYER, WALLET]);
+            assert_eq!(opened.commitment(), s.commitment());
+            assert!(!refutes(cfg, &Be, &claim(after), 0, &opened) && !refutes(cfg, &Be, &claim(after), 0, &s));
+            assert!(refutes(cfg, &Be, &claim(s.commitment()), 0, &opened));
+            // Another state, or too little of this one, refutes nothing.
+            assert!(!refutes(cfg, &Be, &claim(s.commitment()), 0, &State::default()));
+            assert!(!refutes(cfg, &Be, &claim(s.commitment()), 0, &part(&[PAYER])));
+            // A witness whose accounts are not its tree's is no opening.
+            let mut lying = opened.clone();
+            lying.accounts.accounts.insert(d(PAYER), svm(5000, None));
+            assert_eq!(lying.apply(cfg, &Be, &transfer()).unwrap_err(), Refused::NotWitnessed);
+        });
+    }
+
+    #[test]
+    fn accounts_encode() {
+        let v = VkAccount { vk: d(1), floor: Some(d(2)), commitment: d(3), port: vec![(1, 5), (2, 0)], nonce: 9 };
+        let all = [
+            svm(1, None),
+            svm(1, Some((2, 3))),
+            Account::Mint { lamports: 1, asset: 2, supply: 3, data: d(4) },
+            Account::Vk(VkAccount { floor: None, ..v.clone() }),
+            Account::Vk(v),
+        ];
+        let bytes: Vec<u8> = all.iter().flat_map(Account::to_bytes).collect();
+        let mut r = &bytes[..];
+        all.iter().for_each(|a| assert_eq!(Account::read(&mut r).as_ref(), Some(a)));
+        assert!(r.is_empty() && Account::read(&mut &bytes[..20]).is_none());
+    }
+}

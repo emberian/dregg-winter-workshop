@@ -1,0 +1,1254 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! SolanaSquared end to end: lamports deposited in the L1 vault, a batch of every kind of action with
+//! a child instance's batch inside it, the batch settled on L1 by its committee, its exits claimed,
+//! and an account shown to a light client. L1 is `dsig_solana_sbf.so` in LiteSVM.
+//!
+//! The refusals are Lean's (`SolanaSquaredL2.Example`, the teeth of `FractalSolanaSquared`), each
+//! matched on its reason and beside a control that is accepted.
+//!
+//! Needs `dsig_solana_sbf.so` (`DSIG_SOLANA_SBF_SO`, or the crate's `target/deploy`), the artifacts of
+//! `scripts/emit-all panzk/zklean-vkrefine`, and mainnet's `spl_token.so` (`solana-lift/programs`).
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
+
+use dsig_binfield::{BinExt, BinZkProfile};
+use dsig_field::rng::XofRng;
+use dsig_solana_wire::bridge_vault::{self as l1, Handoff, Header, Preconf, cert_message, two_thirds_rule};
+use dsig_solana_wire::keccak::HostKeccak256 as H;
+use ed25519_dalek::{Signer as _, SigningKey};
+use litesvm::{LiteSVM, types::TransactionResult};
+use panzk_zkvm::sbpf_zk_exec::cpi::{Program, Programs, Reserved};
+use panzk_zkvm::sbpf_zk_exec::{SbpfVersion, sbpf_raw};
+use panzk_zkvm::solana_slot::account_proof::AccountInfoSnapshot;
+use panzk_zkvm::solana_slot::partial_zk::{SPL_TOKEN_PROGRAM_ID as TOKEN, SYSTEM_PROGRAM_ID as SYSTEM};
+use panzk_zkvm::solana_squared::batch::{
+    Availability, BatchError, LightProof, Node, Place, Proposer, Settled, exit_tree, light_verify, publish, receive, published, unmatrix,
+};
+use panzk_zkvm::solana_squared::evidence::{
+    BRIDGE_PROGRAM, Address, Chain, Exit, Instruction, InstanceProof, ProgramProof, Proof, Verifier, VkDesc, World, cell_commitment,
+    deposit_data, exit_data, handover_tx, message, SolanaProof, tx_digest,
+};
+use panzk_zkvm::solana_squared::operator::{Bond, Certificate, Fault, Lease, Step, certified, follow, judge};
+use panzk_zkvm::solana_squared::*;
+use panzk_zkvm::vk_refine::{CanonProg, CircuitDesc, compile_vk};
+use panzk_zkvm::vk_registry::{AdmittedVkRegistry, VkInterface};
+use panzk_zkvm::zklean::{ZkLeanTables, parse_zlpub};
+use panzk_zkvm::zolean::{ZoleanCert, ZoleanWitness};
+use solana_account::Account as SvmAccount;
+use solana_address::Address as Pubkey;
+use solana_instruction::{AccountMeta, Instruction as L1Instruction};
+use solana_keypair::Keypair;
+use solana_message::{VersionedMessage, v1};
+use solana_program_runtime::solana_sbpf::{
+    elf::Executable, program::BuiltinFunctionDefinition, program::BuiltinProgram, vm::Config,
+};
+use solana_signer::Signer as _;
+use solana_transaction::versioned::VersionedTransaction;
+
+const E80: BinZkProfile = BinZkProfile::Everyday80;
+/// An asset of the instance's own mint, and one of the bridge.
+const USD: Asset = 7;
+const BRIDGED_USD: Asset = 8;
+const USD_MINT: Address = [0x0D; 32];
+const BRIDGED_MINT: Address = [0x0E; 32];
+/// Accounts that are keys', by the Solana address a message names them with.
+const CELL: Address = [0xCE; 32];
+const CHILD: Address = [0xC4; 32];
+const FOREIGN: Address = [0xF0; 32];
+/// What the debit program of `ZkLeanVkRefineEmit` takes: 64 times 3.
+const DEBIT: u64 = 192;
+const FEE: u64 = 5_000;
+
+fn user(n: u8) -> SigningKey {
+    SigningKey::from_bytes(&[n; 32])
+}
+
+fn addr(k: &SigningKey) -> Address {
+    k.verifying_key().to_bytes()
+}
+
+fn wallet(address: Address, lamports: u64) -> AccountInfoSnapshot {
+    AccountInfoSnapshot { pubkey: address, lamports, owner: SYSTEM, executable: false, data: Vec::new() }
+}
+
+/// A token account's 165 bytes.
+fn token_bytes(mint: &Address, owner: &Address, amount: u64) -> Vec<u8> {
+    let mut d = vec![0; 165];
+    d[..32].copy_from_slice(mint);
+    d[32..64].copy_from_slice(owner);
+    d[64..72].copy_from_slice(&amount.to_le_bytes());
+    d[108] = 1;
+    d
+}
+
+/// A mint's 82 bytes, with six decimals and no authority.
+fn mint_bytes(supply: u64) -> Vec<u8> {
+    let mut d = vec![0; 82];
+    d[36..44].copy_from_slice(&supply.to_le_bytes());
+    (d[44], d[45]) = (6, 1);
+    d
+}
+
+fn of_token(address: Address, data: Vec<u8>) -> AccountInfoSnapshot {
+    AccountInfoSnapshot { owner: TOKEN, data, ..wallet(address, 0) }
+}
+
+// --- Programs ---
+
+fn root() -> std::path::PathBuf {
+    std::env::var_os("WORKSHOP_ROOT").map_or_else(|| concat!(env!("CARGO_MANIFEST_DIR"), "/../../..").into(), Into::into)
+}
+
+/// A deployed ELF as the runtime's loader leaves it. Calls name their target by a hash there; the
+/// execution book has them relative.
+fn load_elf(path: &std::path::Path) -> Program {
+    let elf = std::fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    type Ctx = solana_program_runtime::invoke_context::InvokeContext<'static, 'static>;
+    let loader = BuiltinProgram::<Ctx>::new_loader(Config { optimize_rodata: false, ..Config::default() });
+    let exe = Executable::<Ctx>::load(&elf, Arc::new(loader)).expect("an ELF the loader takes");
+    let (text_vaddr, text) = exe.get_text_bytes();
+    let version = SbpfVersion::V0;
+    assert_eq!(exe.get_sbpf_version() as u64, 0);
+    let code = text
+        .chunks_exact(8)
+        .enumerate()
+        .map(|(pc, w)| {
+            let (w, imm) = (u64::from_le_bytes(w.try_into().unwrap()), u32::from_le_bytes(w[4..].try_into().unwrap()));
+            match exe.get_function_registry().lookup_by_key(imm) {
+                _ if w as u8 != 0x85 => w,
+                Some((_, target)) => sbpf_raw(0x85, 0, 1, 0, target as i32 - pc as i32 - 1),
+                None => sbpf_raw(0x85, 0, 0, 0, imm as i32),
+            }
+        })
+        .collect();
+    // From the first address of the read-only region on, the text included.
+    let rodata = exe.get_ro_section().to_vec();
+    assert!(rodata[(text_vaddr & 0xFFFF_FFFF) as usize..].starts_with(text));
+    println!("{}: {} instructions, text at {text_vaddr:#x}, {} read-only bytes", path.display(), text.len() / 8, rodata.len());
+    Program { version, code, entry: exe.get_entrypoint_instruction_offset(), rodata }
+}
+
+// --- Circuits admitted by proof ---
+
+fn artifact(name: &str) -> String {
+    let path = root().join("panzk/crates/panzk-zkvm/artifacts").join(name);
+    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e} (scripts/emit-all panzk/zklean-vkrefine)", path.display()))
+}
+
+/// A circuit for the debit program and the proof that admits it.
+struct Admission {
+    prog: CanonProg,
+    circuit: CircuitDesc,
+    statement: Vec<u64>,
+    cert: Vec<u8>,
+}
+
+fn interface() -> VkInterface {
+    VkInterface::new(&artifact("zklean_vkrefine.zlface"), &artifact("zklean_vkrefine.zlnames")).expect("the interface")
+}
+
+/// The certificate of the statement with witness tables `stem`: read from `SSQ_ADMISSIONS` where that
+/// directory has it, for proving one takes 40 GB and minutes. Whoever made it, a registry checks it.
+fn certificate(face: &VkInterface, stem: &str) -> Vec<u8> {
+    let kept = std::env::var_os("SSQ_ADMISSIONS").map(|d| std::path::Path::new(&d).join(format!("{stem}.zolean")));
+    if let Some(cert) = kept.as_ref().and_then(|p| std::fs::read(p).ok()) {
+        return cert;
+    }
+    let t = Instant::now();
+    let tables = ZkLeanTables::parse(&artifact(&format!("{stem}.zlwit"))).unwrap();
+    let wit = ZoleanWitness::from_zlwit_in_env(&tables, face.env(), &Default::default()).unwrap();
+    let cert = ZoleanCert::prove_zklean_zk(face.env(), &wit, E80, [0x5a; 32]).unwrap().to_bytes();
+    println!("{stem}: admission proof {} B in {:?}", cert.len(), t.elapsed());
+    if let Some(p) = kept {
+        std::fs::write(p, &cert).unwrap();
+    }
+    cert
+}
+
+/// The unrolled circuit and the one-row one, each proved for one program, once per run.
+fn admissions() -> &'static [Admission; 2] {
+    static ONCE: OnceLock<[Admission; 2]> = OnceLock::new();
+    ONCE.get_or_init(|| {
+        let face = interface();
+        ["zklean_vkrefine_debitnaive64", "zklean_vkrefine_debit64"].map(|stem| {
+            let statement = parse_zlpub(&artifact(&format!("{stem}.zlpub"))).unwrap();
+            let (prog, circuit) = face.names().decode_claim(&face.claim_of_statement(&statement).unwrap()).unwrap();
+            let cert = certificate(&face, stem);
+            Admission { prog, circuit, statement, cert }
+        })
+    })
+}
+
+impl Admission {
+    fn desc(&self, owner: &SigningKey) -> VkDesc {
+        VkDesc::Program { prog: self.prog.digest(), circuit: self.circuit.digest(), owner: addr(owner) }
+    }
+
+    fn proof(&self, owner: &SigningKey) -> Proof {
+        Proof::Floor { desc: self.desc(owner), admission: Some((self.statement.clone(), self.cert.clone())) }
+    }
+
+    /// The owner's proof that the program takes the cell from `before` to what it leaves.
+    fn leg(&self, owner: &SigningKey, st: &LegStatement, before: u64) -> Proof {
+        let after = before - DEBIT;
+        let usage = st.digest();
+        let w = self.circuit.solve(before, after).unwrap();
+        let key = compile_vk(&self.prog, &self.circuit).unwrap();
+        let proof = key.prove_for(&usage, before, after, &w, E80, &mut XofRng::from_seed([3; 32])).unwrap();
+        Proof::Program(Box::new(ProgramProof {
+            prog: self.prog.digest(),
+            circuit: self.circuit.digest(),
+            owner: addr(owner),
+            before,
+            after,
+            proof,
+            signature: owner.sign(&usage).to_bytes(),
+        }))
+    }
+}
+
+// --- The two instances ---
+
+struct Users {
+    alice: SigningKey,
+    bob: SigningKey,
+    carol: SigningKey,
+}
+
+fn users() -> Users {
+    Users { alice: user(1), bob: user(2), carol: user(3) }
+}
+
+fn ata(owner: &SigningKey) -> Address {
+    let mut a = addr(owner);
+    a[31] ^= 0x55;
+    a
+}
+
+/// The parent, settling in the L1 vault at `vault`, and its child; the child is known to the parent by
+/// its configuration alone.
+fn world(vault: &Address, programs: Vec<(Address, Program)>) -> (World, Digest, Digest) {
+    let mut w = World::default();
+    let chain = |id, deployed| Chain {
+        id,
+        assets: BTreeMap::from([(USD_MINT, USD), (BRIDGED_MINT, BRIDGED_USD)]),
+        bridged: [BRIDGED_USD].into(),
+        programs: Programs { deployed, token: TOKEN, reserved: Reserved::runtime() },
+        profile: E80,
+    };
+    let parent = w.add(chain(solana_key(vault), programs));
+    let child = w.add(chain(solana_key(&CHILD), Vec::new()));
+    (w, parent, child)
+}
+
+fn parent_node(w: &World, chain: Digest) -> Node {
+    let u = users();
+    let accounts = vec![
+        wallet(addr(&u.alice), 0),
+        wallet(addr(&u.bob), 0),
+        of_token(USD_MINT, mint_bytes(1_000)),
+        of_token(ata(&u.alice), token_bytes(&USD_MINT, &addr(&u.alice), 1_000)),
+        of_token(ata(&u.bob), token_bytes(&USD_MINT, &addr(&u.bob), 0)),
+    ];
+    Node::new(w, chain, accounts).unwrap()
+}
+
+fn child_node(w: &World, chain: Digest) -> Node {
+    Node::new(w, chain, vec![wallet(addr(&users().carol), 0)]).unwrap()
+}
+
+// --- Messages ---
+
+fn transfer(src: Address, signs: bool, dst: Address, amount: u64) -> Instruction {
+    let data = [&2u32.to_le_bytes()[..], &amount.to_le_bytes()].concat();
+    Instruction { program: SYSTEM, accounts: vec![(src, signs, true), (dst, false, true)], data }
+}
+
+fn into_child(src: Address, amount: u64, to: Address) -> Instruction {
+    let data = deposit_data(amount, &solana_key(&to));
+    Instruction { program: BRIDGE_PROGRAM, accounts: vec![(src, true, true), (CHILD, false, true)], data }
+}
+
+fn exit_to(src: Address, amount: u64, recipient: Address) -> Instruction {
+    Instruction { program: BRIDGE_PROGRAM, accounts: vec![(src, true, true)], data: exit_data(amount, &recipient) }
+}
+
+fn token_transfer(owner: &SigningKey, to: &SigningKey, amount: u64) -> Instruction {
+    let data = [&[12][..], &amount.to_le_bytes(), &[6]].concat();
+    let accounts = vec![(ata(owner), false, true), (USD_MINT, false, false), (ata(to), false, true), (addr(owner), true, false)];
+    Instruction { program: TOKEN, accounts, data }
+}
+
+/// Send a transaction of the accounts' owners alone.
+fn send(p: &mut Proposer<'_>, by: &SigningKey, instructions: &[Instruction]) -> Result<(), BatchError> {
+    send_with(p, by, instructions, |_, _| Vec::new())
+}
+
+fn send_with(
+    p: &mut Proposer<'_>, by: &SigningKey, instructions: &[Instruction], legs: impl FnOnce(&Proposer<'_>, &[u8]) -> Vec<Leg<Proof>>,
+) -> Result<(), BatchError> {
+    let m = message(p.chain(), 0, &addr(by), instructions);
+    let legs = legs(p, &m);
+    let signature = by.sign(&m).to_bytes();
+    p.transaction(m, vec![signature], legs, [9; 32])
+}
+
+fn lamports(delta: i64) -> Vec<Delta> {
+    vec![Delta { asset: NATIVE, delta }]
+}
+
+/// A leg of an account whose key is `holder`'s signature.
+fn signed_leg(p: &Proposer<'_>, m: &[u8], holder: &SigningKey, after: Digest, deltas: Vec<Delta>) -> Leg<Proof> {
+    let st = p.leg_statement(m, solana_key(&FOREIGN), after, deltas.clone()).unwrap();
+    let proof = Proof::Signed { desc: VkDesc::Signer(addr(holder)), signature: holder.sign(&st.digest()).to_bytes() };
+    Leg { key: solana_key(&FOREIGN), commitment: after, deltas, proof }
+}
+
+fn balance(n: &Node, k: &Address) -> u64 {
+    match n.state.accounts.get(&solana_key(k)).unwrap() {
+        Some(Account::Svm { lamports, .. }) => *lamports,
+        a => panic!("no Solana account: {a:?}"),
+    }
+}
+
+fn port(n: &Node, k: &Address) -> i128 {
+    net(&n.state.accounts.get(&solana_key(k)).unwrap().unwrap().as_vk().unwrap().port, NATIVE)
+}
+
+fn refused(r: Result<(), BatchError>) -> Refused {
+    match r.expect_err("refused") {
+        BatchError::Refused(_, why, _) => why,
+        e => panic!("refused by the receiver, not the kernel: {e:?}"),
+    }
+}
+
+/// The parent with lamports taken in and an account FOREIGN of `holder`'s key that holds `escrow`.
+fn with_foreign(escrow: u64) -> (World, Node, SigningKey) {
+    let (w, chain, _) = world(&[0x11; 32], Vec::new());
+    let (mut n, u, holder) = (parent_node(&w, chain), users(), user(66));
+    let deposit = Deposit { asset: NATIVE, amount: 1_000_000, to: solana_key(&addr(&u.alice)) };
+    let mut p = n.propose(&w, vec![deposit]);
+    let vk = VkDesc::Signer(addr(&holder)).digest();
+    p.act(Action::Deposit).unwrap();
+    p.act(Action::Register(vk)).unwrap();
+    p.act(Action::Create { key: solana_key(&FOREIGN), vk, floor: None, commitment: [1; 50], admission: None }).unwrap();
+    if escrow > 0 {
+        send_with(&mut p, &u.alice, &[transfer(addr(&u.alice), true, FOREIGN, escrow)], |p, m| {
+            vec![signed_leg(p, m, &holder, [2; 50], lamports(escrow as i64))]
+        })
+        .unwrap();
+    }
+    p.finish();
+    (w, n, holder)
+}
+
+// --- L1 ---
+
+const PROGRAM: Pubkey = Pubkey::new_from_array([97; 32]);
+const ED25519: Pubkey = Pubkey::from_str_const("Ed25519SigVerify111111111111111111111111111");
+const SYSVAR_INSTRUCTIONS: Pubkey = Pubkey::from_str_const("Sysvar1nstructions1111111111111111111111111");
+const DREGG: Pubkey = Pubkey::new_from_array([0xD9; 32]);
+const LEASE_SLOTS: u64 = 100;
+const BOND: u64 = 1_000;
+
+/// The Ed25519 precompile's decision, for instructions that carry all their data. LiteSVM has the
+/// real one behind a feature that needs OpenSSL. A builtin has to cost a unit; the precompile is free.
+fn ed25519_precompile(d: &[u8]) -> Option<()> {
+    let n = *d.first()? as usize;
+    for i in 0..n {
+        let o = d.get(2 + 14 * i..16 + 14 * i)?;
+        let at = |k: usize| u16::from_le_bytes([o[2 * k], o[2 * k + 1]]) as usize;
+        assert!([1, 3, 6].iter().all(|&k| at(k) == 0xffff), "data of another instruction");
+        let key: Address = d.get(at(2)..at(2) + 32)?.try_into().ok()?;
+        let signature: [u8; 64] = d.get(at(0)..at(0) + 64)?.try_into().ok()?;
+        panzk_zkvm::solana_squared::operator::signed_by(&key, d.get(at(4)..at(4) + at(5))?, &signature).then_some(())?;
+    }
+    Some(())
+}
+
+solana_program_runtime::declare_process_instruction!(Ed25519Precompile, 1, |invoke_context| {
+    let data = invoke_context.transaction_context.get_current_instruction_context()?.get_instruction_data().to_vec();
+    ed25519_precompile(&data).ok_or(solana_program_runtime::__private::InstructionError::Custom(2))
+});
+
+/// The precompile's instruction for signatures on messages.
+fn ed25519_ix(signed: &[(Address, [u8; 64], Vec<u8>)]) -> L1Instruction {
+    let mut data = vec![signed.len() as u8, 0];
+    let mut at = 2 + 14 * signed.len();
+    for (_, _, m) in signed {
+        for v in [at, 0xffff, at + 64, 0xffff, at + 96, m.len(), 0xffff] {
+            data.extend((v as u16).to_le_bytes());
+        }
+        at += 96 + m.len();
+    }
+    signed.iter().for_each(|(k, s, m)| data.extend([&s[..], k, m].concat()));
+    L1Instruction { program_id: ED25519, accounts: vec![], data }
+}
+
+struct L1 {
+    svm: LiteSVM,
+    payer: Keypair,
+    operator: Keypair,
+    vault: Pubkey,
+    committee: Vec<SigningKey>,
+    roster: Handoff,
+}
+
+fn rw(k: Pubkey) -> AccountMeta {
+    AccountMeta::new(k, false)
+}
+
+fn ro(k: Pubkey) -> AccountMeta {
+    AccountMeta::new_readonly(k, false)
+}
+
+fn token_account(n: u8) -> Pubkey {
+    Pubkey::new_from_array([n; 32])
+}
+
+const BOND_ACCOUNT: u8 = 0xB0;
+const OPERATOR_TOKENS: u8 = 0xB1;
+const FINDER_TOKENS: u8 = 0xB2;
+
+fn roster_of(vault: &Pubkey, epoch: u64, members: &[SigningKey], f: u32) -> Handoff {
+    let keys: Vec<Address> = members.iter().map(addr).collect();
+    let n = members.len() as u32;
+    Handoff {
+        instance: vault.to_bytes(),
+        epoch,
+        prev_entry: [0; 32],
+        prev_closing_batch: [0; 32],
+        members_root: l1::members_root(&H, keys.as_flattened()),
+        committee_size: n,
+        fault_bound: f,
+        quorum: two_thirds_rule(n, f),
+    }
+}
+
+fn sign_all(members: &[SigningKey], who: &[usize], m: &[u8]) -> Certificate {
+    Certificate {
+        members: members.iter().map(addr).collect(),
+        signatures: who.iter().map(|&i| (i as u32, members[i].sign(m).to_bytes())).collect(),
+    }
+}
+
+impl L1 {
+    /// The address the vault will have: the instance's identity, before there is a vault.
+    fn vault_address() -> Pubkey {
+        let authority = Keypair::new_from_array([41; 32]).pubkey();
+        Pubkey::find_program_address(&[l1::VAULT_SEED, authority.as_ref(), &[7; 32]], &PROGRAM).0
+    }
+
+    /// The vault of an instance in state `genesis`, its operator bonded.
+    fn open(genesis: &Digest) -> Self {
+        let mut svm = LiteSVM::new();
+        let so = std::env::var_os("DSIG_SOLANA_SBF_SO")
+            .map_or_else(|| root().join("dsig-v2/crates/dsig-solana-sbf/target/deploy/dsig_solana_sbf.so"), Into::into);
+        svm.add_program(PROGRAM, &std::fs::read(&so).unwrap_or_else(|e| panic!("{}: {e}", so.display()))).unwrap();
+        svm.add_builtin(ED25519, Ed25519Precompile::register);
+        let [payer, operator] = [41, 42].map(|n| Keypair::new_from_array([n; 32]));
+        [&payer, &operator].iter().for_each(|k| drop(svm.airdrop(&k.pubkey(), 100_000_000_000).unwrap()));
+        let vault = Self::vault_address();
+        let token = Pubkey::new_from_array(TOKEN);
+        let mut put = |k, data: Vec<u8>| {
+            let lamports = 10_000_000;
+            svm.set_account(k, SvmAccount { lamports, data, owner: token, executable: false, rent_epoch: u64::MAX }).unwrap();
+        };
+        put(DREGG, mint_bytes(5_000));
+        put(token_account(BOND_ACCOUNT), token_bytes(&DREGG.to_bytes(), &vault.to_bytes(), 0));
+        put(token_account(OPERATOR_TOKENS), token_bytes(&DREGG.to_bytes(), &operator.pubkey().to_bytes(), 5_000));
+        put(token_account(FINDER_TOKENS), token_bytes(&DREGG.to_bytes(), &[0xFD; 32], 0));
+        let committee: Vec<SigningKey> = (100..104).map(user).collect();
+        let roster = roster_of(&vault, 0, &committee, 1);
+        let mut l = L1 { svm, payer, operator, vault, committee, roster };
+        let numbers = [LEASE_SLOTS, 50, BOND].map(u64::to_le_bytes).concat();
+        let data = [&[l1::OPEN][..], &[7; 32], DREGG.as_ref(), genesis, &roster.body(), &numbers].concat();
+        let accounts = vec![AccountMeta::new(l.payer.pubkey(), true), rw(vault), ro(token_account(BOND_ACCOUNT)), ro(Pubkey::default())];
+        l.send(&[l.ix(accounts, data)], false).unwrap();
+        l.bond().unwrap();
+        l
+    }
+
+    fn ix(&self, accounts: Vec<AccountMeta>, data: Vec<u8>) -> L1Instruction {
+        L1Instruction { program_id: PROGRAM, accounts, data }
+    }
+
+    /// One transaction of `instructions`, paid by the payer, or by the operator.
+    fn send(&mut self, instructions: &[L1Instruction], operator: bool) -> TransactionResult {
+        self.svm.expire_blockhash();
+        let by = if operator { &self.operator } else { &self.payer };
+        let config = v1::TransactionConfig::empty().with_compute_unit_limit(400_000).with_loaded_accounts_data_size_limit(64 << 20);
+        let m = v1::Message::try_compile_with_config(&by.pubkey(), instructions, self.svm.latest_blockhash(), config).unwrap();
+        let tx = VersionedTransaction::try_new(VersionedMessage::V1(m), &[by]).unwrap();
+        self.svm.send_transaction(tx)
+    }
+
+    fn vault_u64(&self, at: usize) -> u64 {
+        u64::from_le_bytes(self.svm.get_account(&self.vault).unwrap().data[at..at + 8].try_into().unwrap())
+    }
+
+    fn vault_32(&self, at: usize) -> [u8; 32] {
+        self.svm.get_account(&self.vault).unwrap().data[at..at + 32].try_into().unwrap()
+    }
+
+    /// Tokens in an account, or a mint's supply.
+    fn dregg(&self, k: Pubkey) -> u64 {
+        let at = if k == DREGG { 36 } else { 64 };
+        u64::from_le_bytes(self.svm.get_account(&k).unwrap().data[at..at + 8].try_into().unwrap())
+    }
+
+    fn warp(&mut self, slots: u64) {
+        let now = self.svm.get_sysvar::<solana_clock::Clock>().slot;
+        self.svm.warp_to_slot(now + slots);
+    }
+
+    fn bond(&mut self) -> TransactionResult {
+        let data = [&[l1::BOND][..], &BOND.to_le_bytes()].concat();
+        let op = AccountMeta::new(self.operator.pubkey(), true);
+        let accounts = vec![
+            op,
+            rw(self.vault),
+            rw(token_account(OPERATOR_TOKENS)),
+            rw(token_account(BOND_ACCOUNT)),
+            ro(Pubkey::new_from_array(TOKEN)),
+            ro(self.conviction()),
+        ];
+        self.send(&[self.ix(accounts, data)], true)
+    }
+
+    fn conviction(&self) -> Pubkey {
+        Pubkey::find_program_address(&[l1::CONVICTED_SEED, self.vault.as_ref(), self.operator.pubkey().as_ref()], &PROGRAM).0
+    }
+
+    fn record(&self, seed: &[u8; 8], n: u64) -> Pubkey {
+        Pubkey::find_program_address(&[seed, self.vault.as_ref(), &n.to_le_bytes()], &PROGRAM).0
+    }
+
+    fn deposit(&mut self, amount: u64, to: Address) {
+        let data = [&[l1::DEPOSIT][..], &amount.to_le_bytes(), &solana_key(&to)].concat();
+        let record = self.record(l1::DEPOSIT_SEED, self.vault_u64(l1::V_DEPOSITS));
+        let accounts = vec![AccountMeta::new(self.payer.pubkey(), true), rw(self.vault), rw(record), ro(Pubkey::default())];
+        self.send(&[self.ix(accounts, data)], false).unwrap();
+    }
+
+    /// The deposits recorded and not taken in, read from L1's accounts.
+    fn queue(&self) -> Vec<Deposit> {
+        (self.vault_u64(l1::V_INBOX)..self.vault_u64(l1::V_DEPOSITS))
+            .map(|i| {
+                let r = self.svm.get_account(&self.record(l1::DEPOSIT_SEED, i)).unwrap().data;
+                let amount = u64::from_le_bytes(r[l1::D_AMOUNT..l1::D_TO].try_into().unwrap());
+                Deposit { asset: NATIVE, amount, to: r[l1::D_TO..l1::D_CHAIN].try_into().unwrap() }
+            })
+            .collect()
+    }
+
+    fn place(&self) -> Place {
+        Place {
+            instance: self.vault.to_bytes(),
+            epoch: self.roster.epoch,
+            seq: self.vault_u64(l1::V_SEQ),
+            inbox_chain: self.vault_32(l1::V_INBOX_CHAIN),
+        }
+    }
+
+    fn certificate(&self, h: &Header, who: &[usize]) -> Certificate {
+        sign_all(&self.committee, who, &cert_message(&h.digest(&H)))
+    }
+
+    fn signed(cert: &Certificate, m: &[u8]) -> L1Instruction {
+        ed25519_ix(&cert.signatures.iter().map(|(i, s)| (cert.members[*i as usize], *s, m.to_vec())).collect::<Vec<_>>())
+    }
+
+    fn settle(&mut self, h: &Header, cert: &Certificate, operator: bool) -> TransactionResult {
+        let by = if operator { self.operator.pubkey() } else { self.payer.pubkey() };
+        let data = [&[l1::SETTLE][..], &h.to_bytes(), &[0], cert.members.as_flattened()].concat();
+        let last = if h.inbox == 0 { Pubkey::default() } else { self.record(l1::DEPOSIT_SEED, h.inbox - 1) };
+        let batch = self.record(l1::BATCH_SEED, h.seq);
+        let accounts =
+            vec![AccountMeta::new(by, true), rw(self.vault), rw(batch), ro(last), ro(SYSVAR_INSTRUCTIONS), ro(Pubkey::default())];
+        let sigs = Self::signed(cert, &cert_message(&h.digest(&H)));
+        self.send(&[sigs, self.ix(accounts, data)], operator)
+    }
+
+    fn claim(&mut self, h: &Header, exits: &[Exit], i: usize, amount: u64) -> TransactionResult {
+        let at = Place { instance: h.instance, epoch: h.epoch, seq: h.seq, inbox_chain: [0; 32] };
+        let path = exit_tree(&at, exits).1[i];
+        let data = [&[l1::CLAIM][..], &h.seq.to_le_bytes(), &(i as u32).to_le_bytes(), &amount.to_le_bytes(), path.as_flattened()].concat();
+        let accounts = vec![rw(self.vault), rw(self.record(l1::BATCH_SEED, h.seq)), rw(Pubkey::new_from_array(exits[i].recipient))];
+        self.send(&[self.ix(accounts, data)], false)
+    }
+
+    /// Hand off to `next` on signatures over `m`, the entry's signed bytes when the hand-off is good.
+    fn hand_off(&mut self, next: &Handoff, m: &[u8], who: &[usize]) -> TransactionResult {
+        let cert = sign_all(&self.committee, who, m);
+        let data = [&[l1::HANDOFF][..], &next.body(), &[0], cert.members.as_flattened()].concat();
+        let ix = self.ix(vec![rw(self.vault), ro(SYSVAR_INSTRUCTIONS)], data);
+        self.send(&[Self::signed(&cert, m), ix], false)
+    }
+
+    fn slash(&mut self, op: u8, evidence: Option<L1Instruction>) -> TransactionResult {
+        let mut accounts = vec![
+            rw(self.vault),
+            rw(token_account(BOND_ACCOUNT)),
+            rw(DREGG),
+            rw(token_account(FINDER_TOKENS)),
+            ro(Pubkey::new_from_array(TOKEN)),
+        ];
+        let mut data = vec![op];
+        if evidence.is_some() {
+            let payer = AccountMeta::new(self.payer.pubkey(), true);
+            accounts.extend([ro(SYSVAR_INSTRUCTIONS), payer, rw(self.conviction()), ro(Pubkey::default())]);
+            data.push(0);
+        }
+        let ix = self.ix(accounts, data);
+        self.send(&evidence.into_iter().chain([ix]).collect::<Vec<_>>(), false)
+    }
+}
+
+/// The program's own error, which is the last instruction's.
+fn error_of(r: TransactionResult) -> String {
+    format!("{:?}", r.expect_err("refused").err)
+}
+
+/// No signature, or no quorum of them, allows it.
+fn denied(r: TransactionResult) -> bool {
+    error_of(r).contains("MissingRequiredSignature")
+}
+
+/// The vault's state does not allow it.
+fn bad_state(r: TransactionResult) -> bool {
+    error_of(r).contains("InvalidAccountData")
+}
+
+/// A batch of one slot, certified by the committee.
+fn tick(w: &World, n: &mut Node, l: &L1) -> (Settled, Certificate) {
+    let chain = &w.chains[&n.chain];
+    let mut p = n.propose(w, Vec::new());
+    p.act(Action::Tick).unwrap();
+    let (s, _) = Settled::new(w, chain, &l.place(), p.finish()).unwrap();
+    let cert = l.certificate(&s.header, &[0, 1, 2]);
+    (s, cert)
+}
+
+/// An instance with no deployed programs, and its vault.
+fn plain() -> (World, Node, L1) {
+    let (w, chain, _) = world(&L1::vault_address().to_bytes(), Vec::new());
+    let n = parent_node(&w, chain);
+    let l = L1::open(&n.state.commitment());
+    (w, n, l)
+}
+
+fn registry() -> Option<RefCell<AdmittedVkRegistry>> {
+    Some(RefCell::new(AdmittedVkRegistry::with_profile_for_testing(interface(), E80).without_padding_for_testing()))
+}
+
+// --- The whole flow ---
+
+/// Mainnet's token program moves tokens on a proved run of its bytecode, and the proof speaks for that
+/// transaction on those accounts alone.
+#[test]
+fn a_deployed_program_runs() {
+    let spl = load_elf(&root().join("solana-lift/programs/spl_token.so"));
+    let (w, chain, _) = world(&[0x11; 32], vec![(TOKEN, spl)]);
+    let (mut n, u) = (parent_node(&w, chain), users());
+    let mut p = n.propose(&w, vec![Deposit { asset: NATIVE, amount: 100_000, to: solana_key(&addr(&u.alice)) }]);
+    p.act(Action::Deposit).unwrap();
+    // More than alice has: the program returns an error, and there is no transaction.
+    assert!(matches!(send(&mut p, &u.alice, &[token_transfer(&u.alice, &u.bob, 1_001)]), Err(BatchError::Message(_))));
+    let t = Instant::now();
+    send(&mut p, &u.alice, &[token_transfer(&u.alice, &u.bob, 250), transfer(addr(&u.alice), true, addr(&u.bob), 7)]).unwrap();
+    println!("made and checked in {:?}", t.elapsed());
+    let b = p.finish();
+    assert_eq!(balance(&n, &addr(&u.bob)), 7);
+    let Some(Action::Exec(e)) = b.actions.last() else { panic!("a transaction") };
+    let Some(Evidence::Bytecode(Proof::Solana(proof))) = &e.evidence else { panic!("a run") };
+    println!("run of {} units, {} B", proof.runs[&0].proof.public_io.cu_used, proof.runs[&0].proof.proof_byte_len());
+    let config = &w.chains[&chain];
+    // The statement as the kernel makes it: the state after the deposit, where the transaction ran.
+    let before = |k: &Key| {
+        let mut a = b.pre.accounts.get(k).unwrap().cloned();
+        if let (Some(Account::Svm { lamports, .. }), true) = (&mut a, *k == solana_key(&addr(&u.alice))) {
+            *lamports = 100_000;
+        }
+        a
+    };
+    let st = SvmStatement {
+        tx: e.tx,
+        slot: 0,
+        before: e.writes.iter().map(|x| (x.0, before(&x.0))).collect(),
+        after: e.writes.clone(),
+        calls: Vec::new(),
+        exits: Vec::new(),
+        fee: FEE,
+    };
+    let t = Instant::now();
+    proof.verify(config, &st).unwrap();
+    println!("verified in {:?}", t.elapsed());
+    let no = |f: &dyn Fn(&mut SolanaProof, &mut SvmStatement)| {
+        let (mut p, mut s) = ((**proof).clone(), st.clone());
+        f(&mut p, &mut s);
+        p.verify(config, &s).expect_err("refused")
+    };
+    assert_eq!(no(&|_, s| s.fee += 1), "the fee or the exits");
+    assert_eq!(no(&|_, s| s.after.swap(0, 1)), "an account after");
+    assert_eq!(no(&|p, _| p.signatures[0][0] ^= 1), "a signature of the message");
+    assert_eq!(no(&|p, _| p.runs.clear()), "an instruction with no run");
+    assert_eq!(no(&|p, _| p.runs.get_mut(&0).unwrap().slots[0].2 ^= 1), "Statement(\"memory\")");
+    assert_eq!(no(&|p, _| p.runs.get_mut(&0).unwrap().proof.public_io.cu_used += 1), "Statement(\"proof of the run\")");
+    assert_eq!(no(&|p, _| p.before[0].lamports += 1), "an account before is not the ledger's");
+}
+
+/// Deposits on L1; one batch with a built-in transfer, a run of mainnet's token program, a proved leg
+/// of a program account and its upgrade, a child instance's batch that takes a deposit and pays an
+/// exit, and an exit to L1; settlement, the claim, a hand-off and a light client.
+#[test]
+fn deposit_batch_settle_withdraw() {
+    let vault = L1::vault_address().to_bytes();
+    let spl = load_elf(&root().join("solana-lift/programs/spl_token.so"));
+    let (mut w, parent, child) = world(&vault, vec![(TOKEN, spl.clone())]);
+    w.registry = registry();
+    let (u, holder) = (users(), user(50));
+    let (alice, bob, carol) = (addr(&u.alice), addr(&u.bob), addr(&u.carol));
+    let (mut n, mut c) = (parent_node(&w, parent), child_node(&w, child));
+    let genesis = n.state.commitment();
+    let mut l = L1::open(&genesis);
+    l.deposit(9_000_000, alice);
+    l.deposit(1_000_000, alice);
+
+    let [unrolled, folded] = admissions();
+    let (cell, floor) = (solana_key(&CELL), unrolled.prog.digest());
+    let t = Instant::now();
+    let mut p = n.propose(&w, l.queue());
+    p.act(Action::Deposit).unwrap();
+    p.act(Action::Deposit).unwrap();
+    let keys = [unrolled.desc(&holder), folded.desc(&holder), VkDesc::Instance(child)].map(|d| d.digest());
+    keys.iter().for_each(|k| p.act(Action::Register(*k)).unwrap());
+    let create = |key, vk, floor, commitment, admission| Action::Create { key, vk, floor, commitment, admission };
+    p.act(create(cell, keys[0], Some(floor), cell_commitment(1_000), Some(unrolled.proof(&holder)))).unwrap();
+    p.act(create(solana_key(&CHILD), keys[2], None, c.state.commitment(), None)).unwrap();
+    // (a) A transfer by the System program's rule: nothing is run.
+    send(&mut p, &u.alice, &[transfer(alice, true, bob, 1_000_000)]).unwrap();
+    // (b) A TransferChecked by the token program's bytecode.
+    let run = Instant::now();
+    send(&mut p, &u.alice, &[token_transfer(&u.alice, &u.bob, 250)]).unwrap();
+    println!("the token program's run: {:?}", run.elapsed());
+    // (c) The program account takes lamports on a proof of its circuit, has its circuit replaced, and
+    // pays some out on a proof of the new one.
+    let program_leg = |p: &Proposer<'_>, m: &[u8], by: &Admission, before: u64, delta: i64| {
+        let st = p.leg_statement(m, cell, cell_commitment(before - DEBIT), lamports(delta)).unwrap();
+        vec![Leg { key: cell, commitment: st.after, deltas: lamports(delta), proof: by.leg(&holder, &st, before) }]
+    };
+    send_with(&mut p, &u.alice, &[transfer(alice, true, CELL, 40_000)], |p, m| program_leg(p, m, unrolled, 1_000, 40_000)).unwrap();
+    let tx = handover_tx(&parent, &cell, 1, &keys[1]);
+    let consent = holder.sign(&tx).to_bytes();
+    let auth = Proof::Signed { desc: unrolled.desc(&holder), signature: consent };
+    p.act(Action::Upgrade { tx, key: cell, vk: keys[1], auth, admission: Some(folded.proof(&holder)) }).unwrap();
+    send_with(&mut p, &u.alice, &[transfer(CELL, false, bob, 15_000)], |p, m| program_leg(p, m, folded, 808, -15_000)).unwrap();
+    // (d) A child's batch: it takes a deposit in, and one of its accounts pays bob in the parent.
+    let asked = [into_child(alice, 500_000, carol), transfer(CHILD, false, bob, 120_000)];
+    let mut q = c.propose(&w, vec![Deposit { asset: NATIVE, amount: 500_000, to: solana_key(&carol) }]);
+    q.act(Action::Deposit).unwrap();
+    send(&mut q, &u.carol, &[exit_to(carol, 120_000, bob)]).unwrap();
+    let batch = q.finish();
+    let inner = published(&batch);
+    let after = c.state.commitment();
+    send_with(&mut p, &u.alice, &asked, |_, m| {
+        let proof = Proof::Instance(Box::new(InstanceProof { chain: child, message: m.to_vec(), batch }));
+        vec![Leg { key: solana_key(&CHILD), commitment: after, deltas: lamports(380_000), proof }]
+    })
+    .unwrap();
+    // To L1.
+    let recipient = [0xAB; 32];
+    send(&mut p, &u.bob, &[exit_to(bob, 700_000, recipient)]).unwrap();
+    p.act(Action::Tick).unwrap();
+    let batch = p.finish();
+    println!("batch of {} actions made in {:?}", batch.actions.len(), t.elapsed());
+
+    // What it left.
+    assert_eq!(balance(&n, &alice), 10_000_000 - 1_000_000 - 40_000 - 500_000 - 5 * FEE);
+    assert_eq!(balance(&n, &bob), 1_000_000 + 15_000 + 120_000 - 700_000 - FEE);
+    let tokens = |k: &Address| n.state.accounts.get(&solana_key(k)).unwrap().unwrap().holds()[1];
+    assert_eq!((tokens(&ata(&u.alice)), tokens(&ata(&u.bob))), ((USD, 750), (USD, 250)));
+    let v = n.state.accounts.get(&cell).unwrap().unwrap().as_vk().unwrap().clone();
+    assert_eq!((v.vk, v.floor, v.commitment, v.nonce), (keys[1], Some(floor), cell_commitment(616), 3));
+    // Lamports are the vault's, one for one, here and in the child, whose vault is its parent's port.
+    assert_eq!((n.state.supply(NATIVE), net(&n.state.vault, NATIVE)), (9_300_000, 9_300_000));
+    assert_eq!((c.state.supply(NATIVE), net(&c.state.vault, NATIVE), port(&n, &CHILD)), (380_000, 380_000, 380_000));
+
+    // The committee receives the batch with a registry that has admitted nothing yet.
+    let place = l.place();
+    let t = Instant::now();
+    let (settled, got) = Settled::new(&w, &w.chains[&parent], &place, batch).unwrap();
+    println!("published and opened in {:?}: {} B under 144", t.elapsed(), published(&settled.batch).len());
+    let (mut w2, ..) = world(&vault, vec![(TOKEN, spl)]);
+    w2.registry = registry();
+    let t = Instant::now();
+    assert_eq!(settled.verify(&w2, &w2.chains[&parent], &place, &genesis).unwrap().post.commitment(), n.state.commitment());
+    println!("a member's whole check, admissions included: {:?}", t.elapsed());
+    let t = Instant::now();
+    settled.verify(&w2, &w2.chains[&parent], &place, &genesis).unwrap();
+    println!("the same with the circuits admitted: {:?}", t.elapsed());
+    // The child's data is in what the parent published.
+    let bytes = published(&settled.batch);
+    assert!(bytes.windows(inner.len()).any(|b| b == inner));
+    assert_eq!(unmatrix(publish(&bytes).unwrap().1.data()).unwrap(), bytes);
+
+    // L1: two signatures are no quorum of four with one corrupt; three are.
+    let h = settled.header;
+    assert!(denied(l.settle(&h, &l.certificate(&h, &[0, 1]), true)));
+    let cert = l.certificate(&h, &[0, 2, 3]);
+    let done = l.settle(&h, &cert, true).unwrap();
+    println!("settled on L1: {} units", done.compute_units_consumed);
+    assert_eq!((l.vault_u64(l1::V_TAKEN), l.vault_u64(l1::V_EXITED)), (10_000_000, 700_000));
+    // Settled once.
+    assert!(bad_state(l.settle(&h, &cert, true)));
+    assert_eq!(got.exits, [Exit { recipient, amount: 700_000 }]);
+    let held = l.svm.get_balance(&l.vault).unwrap();
+    // The recipient holds the rent of an empty account already.
+    let at = Pubkey::new_from_array(recipient);
+    drop(l.svm.airdrop(&at, 1_000_000).unwrap());
+    assert!(bad_state(l.claim(&h, &got.exits, 0, 700_001)), "another amount");
+    println!("claimed on L1: {} units", l.claim(&h, &got.exits, 0, 700_000).unwrap().compute_units_consumed);
+    assert_eq!(l.svm.get_balance(&at), Some(1_700_000));
+    assert_eq!(l.svm.get_balance(&l.vault).unwrap(), held - 700_000);
+    assert!(bad_state(l.claim(&h, &got.exits, 0, 700_000)), "claimed twice");
+
+    // A light client that trusts the first committee.
+    let key = solana_key(&bob);
+    let light = LightProof {
+        walk: Vec::new(),
+        header: h,
+        cert,
+        availability: settled.availability.clone(),
+        state: n.state.header(),
+        path: n.state.accounts.tree().prune([&key]).to_bytes(),
+    };
+    let account = n.state.accounts.get(&key).unwrap().cloned();
+    let took = (0..5)
+        .map(|_| {
+            let t = Instant::now();
+            light_verify(&l.roster, &light, &key, account.as_ref()).unwrap();
+            t.elapsed()
+        })
+        .min()
+        .unwrap();
+    println!("light client: {took:?}, {} B of samples, {} B of path", light.availability.sample.byte_len(), light.path.len());
+    assert!(took.as_millis() < 50, "{took:?}");
+    let richer = Account::Svm { lamports: 1 << 40, token: None, data: [0; 50] };
+    assert_eq!(light_verify(&l.roster, &light, &key, Some(&richer)), Err(BatchError::Header("account")));
+    assert_eq!(light_verify(&l.roster, &light, &key, None), Err(BatchError::Header("account")));
+}
+
+// --- Refusals ---
+
+/// 1. Lean `inflation_refused`: a key's owner can sign that it gained a lamport; the kernel does not
+/// find it anywhere.
+#[test]
+fn a_key_mints_nothing() {
+    let (w, mut n, holder) = with_foreign(10);
+    let u = users();
+    let mut p = n.propose(&w, Vec::new());
+    // Legs alone: only the key's proof speaks, and it verifies.
+    let m = message(p.chain(), 0, &FOREIGN, &[]);
+    let leg = signed_leg(&p, &m, &holder, [3; 50], lamports(1));
+    let st = p.leg_statement(&m, solana_key(&FOREIGN), [3; 50], lamports(1)).unwrap();
+    assert!(Verifier::new(&w, p.chain()).leg(&VkDesc::Signer(addr(&holder)).digest(), &st, &leg.proof));
+    assert_eq!(refused(p.transaction(m, Vec::new(), vec![leg], [0; 32])), Refused::Unbalanced);
+    // Beside a transaction that pays it nothing.
+    let r = send_with(&mut p, &u.alice, &[transfer(addr(&u.alice), true, addr(&u.bob), 5)], |p, m| {
+        vec![signed_leg(p, m, &holder, [3; 50], lamports(1))]
+    });
+    assert!(matches!(r, Err(BatchError::Message(_))), "{r:?}");
+    // Paid for, it is accepted.
+    send_with(&mut p, &u.alice, &[transfer(addr(&u.alice), true, FOREIGN, 1)], |p, m| {
+        vec![signed_leg(p, m, &holder, [3; 50], lamports(1))]
+    })
+    .unwrap();
+}
+
+/// A backend that accepts every proof: what is refused under it, the kernel refuses.
+struct Accepts;
+
+impl Backend<()> for Accepts {
+    fn builtin(&self, _: &SvmStatement, _: &()) -> bool {
+        true
+    }
+    fn bytecode(&self, _: &SvmStatement, _: &()) -> bool {
+        true
+    }
+    fn leg(&self, _: &Digest, _: &LegStatement, _: &()) -> bool {
+        true
+    }
+    fn handover(&self, _: &Digest, _: &Digest, _: &Key, _: u64, _: &Digest, _: &()) -> bool {
+        true
+    }
+    fn floor(&self, _: &Digest, _: &Digest, _: Option<&()>) -> bool {
+        true
+    }
+}
+
+/// 2. Lean `write_refused`: a mint of a bridged asset, whatever the evidence; the ledger's own mint may
+/// issue.
+#[test]
+fn a_bridged_asset_has_no_mint() {
+    let (w, chain, _) = world(&[0x11; 32], Vec::new());
+    let (n, config, u) = (parent_node(&w, chain), &w.chains[&chain], users());
+    let (bridged, asset_of) = (|a| config.is_bridged(a), |k: &Key| config.asset_of(k));
+    let cfg = Rules { bridged: &bridged, asset_of: &asset_of, first: 0, deposits: &[], empty: config.empty_account() };
+    let issue = |mint: Address, supply: u64, bobs: u64| {
+        let of = |a| config.account_of(&a).unwrap();
+        let writes = vec![
+            (solana_key(&mint), of(of_token(mint, mint_bytes(supply)))),
+            (solana_key(&ata(&u.bob)), of(of_token(ata(&u.bob), token_bytes(&mint, &addr(&u.bob), bobs)))),
+        ];
+        let e = Exec { tx: [1; 50], writes, evidence: Some(Evidence::Bytecode(())), legs: vec![], exits: vec![], fee: 0 };
+        n.state.apply(&cfg, &Accepts, &Action::Exec(e)).map(|_| ())
+    };
+    assert_eq!(issue(BRIDGED_MINT, 100, 100), Err(Refused::Write));
+    assert_eq!(issue(USD_MINT, 1_100, 100), Ok(()));
+    assert_eq!(issue(USD_MINT, 1_100, 101), Err(Refused::Unbalanced));
+}
+
+/// 3 and 4. Lean's teeth of a port that trusts its child: 1,000 claimed of 10 held, and 10 claimed
+/// twice.
+#[test]
+fn a_child_takes_no_more_than_it_put_in() {
+    let (w, mut n, holder) = with_foreign(10);
+    let u = users();
+    let mut p = n.propose(&w, Vec::new());
+    let claim = |p: &mut Proposer<'_>, amount: u64| {
+        send_with(p, &u.alice, &[transfer(FOREIGN, false, addr(&u.bob), amount)], |p, m| {
+            vec![signed_leg(p, m, &holder, [4; 50], lamports(-(amount as i64)))]
+        })
+    };
+    assert_eq!(refused(claim(&mut p, 1_000)), Refused::Port);
+    claim(&mut p, 6).unwrap();
+    assert_eq!(refused(claim(&mut p, 10)), Refused::Port);
+    claim(&mut p, 4).unwrap();
+    assert_eq!(refused(claim(&mut p, 1)), Refused::Port);
+    p.finish();
+    assert_eq!((balance(&n, &addr(&u.bob)), port(&n, &FOREIGN)), (10, 0));
+    // A child that runs the kernel cannot even make the batch: its own vault does not hold it.
+    let (_, _, child) = world(&[0x11; 32], Vec::new());
+    let mut c = child_node(&w, child);
+    let mut q = c.propose(&w, vec![Deposit { asset: NATIVE, amount: 10_000, to: solana_key(&addr(&u.carol)) }]);
+    q.act(Action::Deposit).unwrap();
+    let r = send(&mut q, &u.carol, &[exit_to(addr(&u.carol), 6_000, [1; 32])]);
+    assert!(matches!(&r, Err(BatchError::Message(m)) if m.starts_with("conservation steps")), "{r:?}");
+    send(&mut q, &u.carol, &[exit_to(addr(&u.carol), 5_000, [1; 32])]).unwrap();
+}
+
+/// 5. Lean `upgrade_refused`: keys that do not refine the floor, that nobody registered, or that the
+/// owner did not agree to.
+#[test]
+fn an_upgrade_keeps_the_floor() {
+    let (mut w, chain, _) = world(&[0x11; 32], Vec::new());
+    w.registry = registry();
+    let ([unrolled, folded], owner, other) = (admissions(), user(50), user(51));
+    let mut n = parent_node(&w, chain);
+    let mut p = n.propose(&w, Vec::new());
+    let (cell, floor) = (solana_key(&CELL), unrolled.prog.digest());
+    // The circuit without its floor's admission proof, under a name of its own.
+    let stranger = VkDesc::Program { prog: floor, circuit: [6; 50], owner: addr(&owner) };
+    let plain_key = VkDesc::Signer(addr(&owner));
+    for d in [unrolled.desc(&owner), folded.desc(&owner), stranger.clone(), plain_key.clone()] {
+        p.act(Action::Register(d.digest())).unwrap();
+    }
+    let vk = unrolled.desc(&owner).digest();
+    let create = |admission| Action::Create { key: cell, vk, floor: Some(floor), commitment: cell_commitment(1_000), admission };
+    assert_eq!(refused(p.act(create(None))), Refused::Floor);
+    // One circuit's certificate with the other's statement.
+    let crossed = Proof::Floor { desc: unrolled.desc(&owner), admission: Some((unrolled.statement.clone(), folded.cert.clone())) };
+    assert_eq!(refused(p.act(create(Some(crossed)))), Refused::Floor);
+    p.act(create(Some(unrolled.proof(&owner)))).unwrap();
+    let upgrade = |to: &VkDesc, by: &SigningKey, admission| {
+        let next = to.digest();
+        let tx = handover_tx(&chain, &cell, 0, &next);
+        let signature = by.sign(&tx).to_bytes();
+        let auth = Proof::Signed { desc: unrolled.desc(&owner), signature };
+        Action::Upgrade { tx, key: cell, vk: next, auth, admission }
+    };
+    let bare = |desc: &VkDesc| Some(Proof::Floor { desc: desc.clone(), admission: None });
+    assert_eq!(refused(p.act(upgrade(&plain_key, &owner, bare(&plain_key)))), Refused::Floor);
+    assert_eq!(refused(p.act(upgrade(&plain_key, &owner, None))), Refused::Floor);
+    assert_eq!(refused(p.act(upgrade(&stranger, &owner, bare(&stranger)))), Refused::Floor);
+    // Its admission is another key's.
+    assert_eq!(refused(p.act(upgrade(&stranger, &owner, Some(folded.proof(&owner))))), Refused::Floor);
+    assert_eq!(refused(p.act(upgrade(&folded.desc(&other), &owner, Some(folded.proof(&other))))), Refused::NotRegistered);
+    assert_eq!(refused(p.act(upgrade(&folded.desc(&owner), &other, Some(folded.proof(&owner))))), Refused::Handover);
+    p.act(upgrade(&folded.desc(&owner), &owner, Some(folded.proof(&owner)))).unwrap();
+}
+
+/// 6. Lean `tooth_unsampled_partial_vector_forges_stage0`: published data withheld or misstated.
+#[test]
+fn published_data_is_bound_and_sampled() {
+    let (w, mut n, l) = plain();
+    let u = users();
+    let chain = &w.chains[&n.chain];
+    let mut p = n.propose(&w, vec![Deposit { asset: NATIVE, amount: 1_000_000, to: solana_key(&addr(&u.alice)) }]);
+    p.act(Action::Deposit).unwrap();
+    send(&mut p, &u.alice, &[transfer(addr(&u.alice), true, addr(&u.bob), 5)]).unwrap();
+    let (s, _) = Settled::new(&w, chain, &l.place(), p.finish()).unwrap();
+    let (h, a, bytes) = (s.header, &s.availability, published(&s.batch));
+    assert!(a.sample_ok(&h) && a.binds(&h, &bytes));
+    let with = |f: &dyn Fn(&mut Availability)| {
+        let mut x = a.clone();
+        f(&mut x);
+        x.sample_ok(&h)
+    };
+    assert!(!with(&|x| drop(x.sample.x_rows.pop())), "a row withheld");
+    assert!(!with(&|x| drop(x.sample.y_cols.pop())), "a column withheld");
+    assert!(!with(&|x| x.sample.x_rows[0][0].0 ^= 1), "a row changed");
+    assert!(!with(&|x| x.sample.y_r[0] ^= BinExt::ONE), "another partial evaluation");
+    assert!(!with(&|x| x.word_vars += 1), "another shape");
+    // Another commitment, and other bytes under this one.
+    let mut other = bytes.clone();
+    *other.last_mut().unwrap() ^= 1;
+    assert!(!a.sample_ok(&Header { zoda: publish(&other).unwrap().0, ..h }));
+    assert!(!a.binds(&h, &other));
+    // The proposer opens its commitment honestly and publishes something else.
+    let (_, state) = publish(&bytes).unwrap();
+    let lying = Availability { published: panzk_digest(&other), ..Availability::open(&h, &bytes, &state).unwrap() };
+    assert!(!lying.binds(&h, &other));
+    // The strip an operator signed and that does not open convicts it.
+    let operator = user(42);
+    let fault = |x: Availability| {
+        let signature = operator.sign(&x.published).to_bytes();
+        Fault::ZodaStrip { strip: x, signature }
+    };
+    let opens = |x: &Availability| (x.published.to_vec(), x.sample_ok(&h));
+    let judged = |x| judge(&addr(&operator), 0, |_| Lease::default(), opens, &fault(x));
+    let mut bad = a.clone();
+    bad.sample.x_rows.pop();
+    assert!(judged(bad) && !judged(a.clone()));
+}
+
+fn panzk_digest(bytes: &[u8]) -> Digest {
+    dsig_field::keccak::digest50_framed(b"solana-squared.published/v1", &[bytes])
+}
+
+/// 7. Lean's teeth of hand-offs: signatures on an entry without the roster's size or the closing
+/// batch, forged numbers, and too few of them; on L1 and in a light client's walk.
+#[test]
+fn a_hand_off_signs_every_field() {
+    let (w, mut n, mut l) = plain();
+    let anchor = l.roster;
+    let (s, cert) = tick(&w, &mut n, &l);
+    l.settle(&s.header, &cert, true).unwrap();
+    let closing = s.header.digest(&H);
+    let members: Vec<SigningKey> = (110..117).map(user).collect();
+    let next = Handoff { prev_entry: anchor.digest(&H), prev_closing_batch: closing, ..roster_of(&l.vault, 1, &members, 2) };
+    assert_eq!(next.quorum, 5);
+    let bytes = next.to_bytes();
+    let without = |at: std::ops::Range<usize>| [&bytes[..at.start], &bytes[at.end..]].concat();
+    // Tag, instance, epoch, entry before, closing batch, members, then the three numbers.
+    let (no_closing, no_size) = (without(80..112), without(144..148));
+    let walks = |next: &Handoff, m: &[u8], who: &[usize], closing| {
+        follow(&anchor, &[Step { next: *next, closing, cert: sign_all(&l.committee, who, m) }]).is_some()
+    };
+    assert!(walks(&next, &bytes, &[0, 1, 2], closing));
+    assert!(!walks(&next, &no_size, &[0, 1, 2], closing) && !walks(&next, &no_closing, &[0, 1, 2], closing));
+    // Signatures for the true roster do not serve one with other numbers, sound on their face.
+    let spoof = Handoff { committee_size: 4, fault_bound: 1, quorum: 3, ..next };
+    assert!(spoof.numbers_sound() && !walks(&spoof, &bytes, &[0, 1, 2], closing));
+    // Nor another history's hand-off here.
+    let forked = Handoff { prev_closing_batch: [5; 32], ..next };
+    assert!(!walks(&forked, &forked.to_bytes(), &[0, 1, 2], closing));
+    assert!(!walks(&next, &bytes, &[0, 1], closing));
+    // A fixed count that corrupt members alone reach is refused whoever signs.
+    let fixed = Handoff { quorum: 2, ..next };
+    assert!(!walks(&fixed, &fixed.to_bytes(), &[0, 1, 2, 3], closing));
+    // One key a roster names twice signs once.
+    let double = [user(120), user(120)];
+    let two = roster_of(&l.vault, 0, &double, 0);
+    assert_eq!(two.quorum, 2);
+    assert!(two.numbers_sound() && !certified(&two, &bytes, &sign_all(&double, &[0, 1], &bytes)));
+    // L1 decides the same.
+    assert!(denied(l.hand_off(&next, &no_size, &[0, 1, 2])) && denied(l.hand_off(&next, &no_closing, &[0, 1, 2])));
+    assert!(denied(l.hand_off(&spoof, &bytes, &[0, 1, 2])) && denied(l.hand_off(&next, &bytes, &[0, 1])));
+    assert!(bad_state(l.hand_off(&forked, &forked.to_bytes(), &[0, 1, 2])) && bad_state(l.hand_off(&fixed, &fixed.to_bytes(), &[0, 1, 2, 3])));
+    let step = Step { next, closing, cert: sign_all(&l.committee, &[0, 1, 2], &bytes) };
+    println!("handed off on L1: {} units", l.hand_off(&next, &bytes, &[0, 1, 2]).unwrap().compute_units_consumed);
+    // The next batch is the new committee's to certify, and a light client follows from its anchor.
+    let old = std::mem::replace(&mut l.committee, members);
+    l.roster = next;
+    let (s, _) = tick(&w, &mut n, &l);
+    let m = cert_message(&s.header.digest(&H));
+    assert!(denied(l.settle(&s.header, &sign_all(&old, &[0, 1, 2], &m), true)));
+    let cert = sign_all(&l.committee, &[0, 1, 2, 3, 6], &m);
+    assert!(certified(&next, &m, &cert) && !certified(&anchor, &m, &cert));
+    l.settle(&s.header, &cert, true).unwrap();
+    let key = solana_key(&addr(&users().alice));
+    let mut light = LightProof {
+        walk: vec![step],
+        header: s.header,
+        cert,
+        availability: s.availability,
+        state: n.state.header(),
+        path: n.state.accounts.tree().prune([&key]).to_bytes(),
+    };
+    let account = n.state.accounts.get(&key).unwrap();
+    light_verify(&anchor, &light, &key, account).unwrap();
+    light.walk.clear();
+    assert_eq!(light_verify(&anchor, &light, &key, account), Err(BatchError::Header("another instance or epoch")));
+}
+
+/// 8. Two promises for one sequence number, in one transaction: nine tenths of the bond burned, a tenth
+/// paid. An honest operator's promises convict it of nothing (Lean `honest_sequencer_never_slashed`).
+#[test]
+fn equivocation_burns_the_bond() {
+    let (_, _, mut l) = plain();
+    let operator = SigningKey::from_bytes(&[42; 32]);
+    assert_eq!(addr(&operator), l.operator.pubkey().to_bytes());
+    let (instance, me) = (l.vault.to_bytes(), addr(&operator));
+    let promise = |by: &SigningKey, seq, digest| {
+        let p = Preconf { instance, seq, digest: [digest; 32] };
+        (p, by.sign(&p.to_bytes()).to_bytes())
+    };
+    let judged = |said: [(Preconf, [u8; 64]); 2]| judge::<()>(&me, 0, |_| Lease::default(), |_| (vec![], true), &Fault::Equivocation(said));
+    let show = |l: &mut L1, said: [(Preconf, [u8; 64]); 2], by: &SigningKey| {
+        let ix = ed25519_ix(&said.map(|(p, s)| (addr(by), s, p.to_bytes().to_vec())));
+        l.slash(l1::SLASH_EQUIVOCATION, Some(ix))
+    };
+    // The honest log: one promise a number. No pair of it convicts, nor does another's signature.
+    let log = [promise(&operator, 4, 1), promise(&operator, 5, 2), promise(&operator, 6, 2)];
+    for (i, j) in [(0, 0), (0, 1), (1, 2)] {
+        assert!(!judged([log[i], log[j]]));
+        assert!(bad_state(show(&mut l, [log[i], log[j]], &operator)));
+    }
+    let framed = [promise(&user(9), 5, 1), promise(&user(9), 5, 2)];
+    assert!(!judged(framed) && error_of(show(&mut l, framed, &user(9))).contains("MissingRequiredSignature"));
+    // A signature the precompile refuses fails the whole transaction.
+    let forged = [log[1], (Preconf { digest: [7; 32], ..log[1].0 }, log[1].1)];
+    assert!(!judged(forged) && error_of(show(&mut l, forged, &operator)).contains("(0, Custom(2))"));
+    assert_eq!((l.vault_u64(l1::V_BONDED), l.dregg(DREGG)), (BOND, 5_000));
+
+    let pair = [log[1], promise(&operator, 5, 9)];
+    assert!(judged(pair));
+    let done = show(&mut l, pair, &operator).unwrap();
+    println!("slashed for equivocation in one transaction: {} units", done.compute_units_consumed);
+    assert_eq!(Bond { bonded: BOND, unbonding: 0 }.slash(), (900, 100));
+    assert_eq!((l.dregg(DREGG), l.dregg(token_account(FINDER_TOKENS)), l.dregg(token_account(BOND_ACCOUNT))), (4_100, 100, 0));
+    assert!(bad_state(show(&mut l, pair, &operator)), "there is no bond left");
+
+    // The promises stay signed for good; the operator they convicted takes no seat to lose again.
+    assert!(denied(l.bond()));
+    // A bond on its way out is still slashable, and one that waited out its window comes back whole.
+    let (_, _, mut l) = plain();
+    let leave = |l: &mut L1| {
+        let ix = l.ix(vec![AccountMeta::new(l.operator.pubkey(), true), rw(l.vault)], vec![l1::UNBOND]);
+        l.send(&[ix], true)
+    };
+    let release = |l: &mut L1| {
+        let op = AccountMeta::new(l.operator.pubkey(), true);
+        let accounts =
+            vec![op, rw(l.vault), rw(token_account(OPERATOR_TOKENS)), rw(token_account(BOND_ACCOUNT)), ro(Pubkey::new_from_array(TOKEN))];
+        l.send(&[l.ix(accounts, vec![l1::RELEASE])], true)
+    };
+    leave(&mut l).unwrap();
+    show(&mut l, pair, &operator).unwrap();
+    assert_eq!((l.dregg(DREGG), l.dregg(token_account(OPERATOR_TOKENS))), (4_100, 4_000));
+    let (_, _, mut l) = plain();
+    leave(&mut l).unwrap();
+    assert!(bad_state(release(&mut l)), "the window is open");
+    l.warp(51);
+    release(&mut l).unwrap();
+    assert_eq!((l.dregg(token_account(OPERATOR_TOKENS)), l.vault_u64(l1::V_UNBONDING)), (5_000, 0));
+    l.bond().unwrap();
+}
+
+/// 9. Lean `lease_lapse_opens_proving`: before the deadline only the operator settles; after it anyone
+/// does, and the lapse costs the bond.
+#[test]
+fn a_lapsed_lease_opens_proving() {
+    let (w, mut n, mut l) = plain();
+    let (s, cert) = tick(&w, &mut n, &l);
+    // The payer is not the operator.
+    assert!(denied(l.settle(&s.header, &cert, false)));
+    l.warp(LEASE_SLOTS);
+    assert!(denied(l.settle(&s.header, &cert, false)), "the deadline's own slot is the operator's");
+    assert!(bad_state(l.slash(l1::SLASH_LEASE, None)), "an operator in time is not slashed");
+    l.settle(&s.header, &cert, true).unwrap();
+    assert!(bad_state(l.slash(l1::SLASH_LEASE, None)));
+    // The next one it lets lapse.
+    let (s, cert) = tick(&w, &mut n, &l);
+    let deadline = l.vault_u64(l1::V_DEADLINE);
+    l.warp(LEASE_SLOTS + 1);
+    let now = deadline + 1;
+    let judged = |settled_at| {
+        let lease = |_| Lease { deadline: Some(deadline), settled_at };
+        judge::<()>(&[0; 32], now, lease, |_| (vec![], true), &Fault::LeaseExpiry { seq: 1 })
+    };
+    assert!(judged(None) && judged(Some(now)) && !judged(Some(deadline)));
+    l.settle(&s.header, &cert, false).unwrap();
+    // Settled by another, late: still the operator's fault, once.
+    l.slash(l1::SLASH_LEASE, None).unwrap();
+    assert_eq!((l.dregg(DREGG), l.dregg(token_account(FINDER_TOKENS))), (4_100, 100));
+    assert!(bad_state(l.slash(l1::SLASH_LEASE, None)));
+    // With the seat empty nobody waits for an operator.
+    let (s, cert) = tick(&w, &mut n, &l);
+    l.settle(&s.header, &cert, false).unwrap();
+    assert_eq!(l.vault_u64(l1::V_SEQ), 3);
+}
+
+/// 10. Lean `double_spend_refused` and `no_replay`: a deposit taken twice, a transaction done twice, and
+/// an old leg's proof in a new transaction.
+#[test]
+fn nothing_is_done_twice() {
+    let (w, mut n, mut l) = plain();
+    let (u, chain) = (users(), n.chain);
+    // The first is to an address nobody has an account at; it does not hold up the second.
+    l.deposit(4_000, [0x99; 32]);
+    l.deposit(300_000, addr(&u.alice));
+    let queue = l.queue();
+    let mut p = n.propose(&w, queue.clone());
+    p.act(Action::Deposit).unwrap();
+    p.act(Action::Deposit).unwrap();
+    assert_eq!(refused(p.act(Action::Deposit)), Refused::Deposit);
+    let (s, _) = Settled::new(&w, &w.chains[&chain], &l.place(), p.finish()).unwrap();
+    l.settle(&s.header, &l.certificate(&s.header, &[0, 1, 2]), true).unwrap();
+    assert!(l.queue().is_empty());
+    // A committee that takes the old deposit again has a header L1's queue does not know.
+    let mut twice = n.clone();
+    let mut p = twice.propose(&w, queue);
+    p.act(Action::Deposit).unwrap();
+    let (s, _) = Settled::new(&w, &w.chains[&chain], &l.place(), p.finish()).unwrap();
+    assert!(bad_state(l.settle(&s.header, &l.certificate(&s.header, &[0, 1, 2]), true)));
+
+    let (w, mut n, holder) = with_foreign(10);
+    let mut p = n.propose(&w, Vec::new());
+    let m = message(p.chain(), 0, &addr(&u.alice), &[transfer(FOREIGN, false, addr(&u.bob), 3)]);
+    let (leg, signature) = (signed_leg(&p, &m, &holder, [2; 50], lamports(-3)), u.alice.sign(&m).to_bytes());
+    p.transaction(m.clone(), vec![signature], vec![leg.clone()], [0; 32]).unwrap();
+    assert_eq!(refused(p.transaction(m, vec![signature], vec![leg.clone()], [0; 32])), Refused::Done);
+    // The account's state and the amounts are as they were; the nonce and the transaction are not.
+    let again = [transfer(FOREIGN, false, addr(&u.bob), 3), transfer(addr(&u.alice), true, addr(&u.bob), 1)];
+    assert_eq!(refused(send_with(&mut p, &u.alice, &again, |_, _| vec![leg.clone()])), Refused::Leg);
+    // Two equal transfers are two transactions when their senders number them.
+    for nonce in [1, 2] {
+        let m = message(p.chain(), nonce, &addr(&u.alice), &[transfer(addr(&u.alice), true, addr(&u.bob), 1)]);
+        let signature = u.alice.sign(&m).to_bytes();
+        p.transaction(m, vec![signature], Vec::new(), [0; 32]).unwrap();
+    }
+    p.finish();
+    // Nobody uses up alice's transaction with a leg of its own beside none of her accounts.
+    let mut p = n.propose(&w, Vec::new());
+    let m = message(p.chain(), 3, &addr(&u.alice), &[transfer(addr(&u.alice), true, addr(&u.bob), 1)]);
+    let leg = signed_leg(&p, &m, &holder, [9; 50], Vec::new());
+    let e = Exec { tx: tx_digest(&m), writes: vec![], evidence: None, legs: vec![leg], exits: vec![], fee: 0 };
+    p.act(Action::Exec(e)).unwrap();
+    let mut b = p.finish();
+    b.messages.push(m);
+    let config = &w.chains[&n.chain];
+    let left_out = BatchError::Message("names an account the action leaves out".into());
+    assert_eq!(receive(&w, config, &b, &b.pre.commitment()).unwrap_err(), left_out);
+    let mut p = n.propose(&w, Vec::new());
+    // A transaction of another instance does not run in this one.
+    let (other, foreign_chain, _) = world(&[0x12; 32], Vec::new());
+    let m = message(&other.chains[&foreign_chain], 0, &addr(&u.alice), &[transfer(addr(&u.alice), true, addr(&u.bob), 1)]);
+    let signature = u.alice.sign(&m).to_bytes();
+    assert_eq!(refused(p.transaction(m, vec![signature], Vec::new(), [0; 32])), Refused::Evidence);
+}

@@ -11,6 +11,7 @@
 //!   `0` permanent lamports, emits `80 B` `PQVERF02` receipt via `sol_set_return_data`).
 //! * Fixed-size `1,680 B` 32-peak Keccak-256 MMR accumulator (`OP_INIT_MMR` /
 //!   `OP_FINALIZE_APPEND_MMR` / `OP_VERIFY_MMR_INCLUSION`: `O(1)` rent forever, `0` lamports/proof).
+//! * The bridge vault of a SolanaSquared instance (`bridge`, opcodes 32 to 41).
 //! * Rent reclaim: the VK's writer closes it (`OP_CLOSE_VK`), the MMR's authority closes it
 //!   (`OP_CLOSE_MMR`).
 
@@ -215,6 +216,9 @@ mod row;
 #[path = "vault.rs"]
 mod vault;
 
+#[path = "bridge.rs"]
+mod bridge;
+
 // These phases cannot be written to or used as a verifying key. Start
 // hashing only after all source and lowered bytes have been checked.
 const VK_HASH_LEFT: u8 = 4;
@@ -255,6 +259,9 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
             | crate::row_order::FILL | crate::row_order::EXPIRE
     ) {
         return vault::process(id, accounts, op, data);
+    }
+    if (crate::bridge_vault::OPEN..=crate::bridge_vault::SLASH_LEASE).contains(&op) {
+        return bridge::process(id, accounts, op, data);
     }
     match (op, accounts) {
         // OP_INIT_VK: data = [vk_salt: 32 B][total_vk_len: u32]

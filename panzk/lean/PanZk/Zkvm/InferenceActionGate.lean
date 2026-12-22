@@ -382,7 +382,7 @@ private def start : L2State where
   bondPool := 0
   slot := 5
 
-private def cfg : Config := ⟨fun _ => true, fun _ => 0#64, []⟩
+private def cfg : Config := ⟨fun _ => true, fun _ => 0#64, [], 0#400⟩
 
 /-- Accepts every leg: in particular the gate's release leg, true of the gate's own account, whatever the transaction. -/
 private def anyLeg : Backend Unit := ⟨fun _ _ => true, fun _ _ => true, fun _ _ _ => true, fun _ _ _ _ _ _ => true, fun _ _ _ => true⟩

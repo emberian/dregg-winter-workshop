@@ -230,6 +230,8 @@ structure Config where
   assetOf : Key → Asset
   /-- L1's deposits, in order. -/
   deposits : List Deposit
+  /-- The digest of an account of the System program without data. -/
+  empty : Digest
 
 variable {P : Type}
 
@@ -391,8 +393,14 @@ def creditTo (a : Asset) (n : Nat) : Account → Option Account
   | .svm l (some (b, m)) d =>
     if a = native then some (.svm (l + n) (some (b, m)) d)
     else if b = a then some (.svm l (some (b, m + n)) d) else none
-  | .mint .. => none
+  | .mint l b s d => if a = native then some (.mint (l + n) b s d) else none
   | .vk v => some (.vk { v with port := bump a n v.port })
+
+/-- The account a deposit goes to, after it. Lamports make an account where there is none, so the queue never waits
+for one: whoever deposits chooses the address. -/
+def credited (cfg : Config) (d : Deposit) : Option Account → Option Account
+  | some v => creditTo d.asset d.amount v
+  | none => if d.asset = native then some (.svm d.amount none cfg.empty) else none
 
 def admits (be : Backend P) (floor : Option Digest) (vk : Digest) (p : P) : Bool :=
   match floor with
@@ -419,7 +427,7 @@ def apply (cfg : Config) (be : Backend P) (s : L2State) : Action P → Option L2
     | none => none
     | some d =>
       if !cfg.bridged d.asset then none
-      else match (get d.to s.accounts).bind (creditTo d.asset d.amount) with
+      else match credited cfg d (get d.to s.accounts) with
         | none => none
         | some v => some { s with accounts := put d.to v s.accounts, vault := bump d.asset d.amount s.vault, inbox := s.inbox + 1 }
   | .tick => some { s with slot := s.slot + 1 }
@@ -547,10 +555,49 @@ theorem creditTo_holds {a : Asset} {n : Nat} {v v' : Account} (h : creditTo a n 
           obtain rfl := (Option.some.inj h).symm
           simp only [Account.holds, net]; split <;> split <;> omega
         · cases h
-  | mint l b s d => cases h
+  | mint l b s d =>
+    simp only [creditTo] at h
+    split at h
+    · rename_i e; subst e
+      obtain rfl := (Option.some.inj h).symm
+      simp only [Account.holds, net]; split <;> split <;> omega
+    · cases h
   | vk v =>
     obtain rfl := (Option.some.inj h).symm
     simp only [Account.holds, net_bump]
+
+theorem credited_cases {cfg : Config} {d : Deposit} {o : Option Account} {v : Account} (h : credited cfg d o = some v) :
+    (∃ old, o = some old ∧ creditTo d.asset d.amount old = some v) ∨
+      (o = none ∧ d.asset = native ∧ v = .svm d.amount none cfg.empty) := by
+  cases o with
+  | some old => exact .inl ⟨old, rfl, h⟩
+  | none =>
+    simp only [credited] at h
+    split at h
+    · exact .inr ⟨rfl, by assumption, (Option.some.inj h).symm⟩
+    · cases h
+
+theorem credited_holds {cfg : Config} {d : Deposit} {o : Option Account} {v : Account} (h : credited cfg d o = some v)
+    (c : Asset) : net (v.holds) c = net (heldBy o) c + if d.asset = c then (d.amount : Int) else 0 := by
+  rcases credited_cases h with ⟨old, rfl, ec⟩ | ⟨rfl, e, rfl⟩
+  · exact creditTo_holds ec c
+  · simp only [Account.holds, heldBy, Option.map_none, Option.getD_none, net, e]; omega
+
+/-- **Lamports are always taken in**: no deposit of them holds up the ones behind it. -/
+theorem native_deposit_taken {cfg : Config} {be : Backend P} {s : L2State} {d : Deposit}
+    (next : cfg.deposits[s.inbox]? = some d) (lam : d.asset = native) (br : cfg.bridged native = true) :
+    (apply cfg be s .deposit).isSome = true := by
+  have : ∀ o, (credited cfg d o).isSome = true := by
+    intro o
+    cases o with
+    | none => simp [credited, lam]
+    | some v =>
+      cases v with
+      | svm l t x => cases t <;> simp [credited, creditTo, lam]
+      | mint l b s x => simp [credited, creditTo, lam]
+      | vk v => simp [credited, creditTo]
+  obtain ⟨v, e⟩ := Option.isSome_iff_exists.1 (this (get d.to s.accounts))
+  simp [apply, next, lam, br, e]
 
 /-- **One action changes what the ledger holds by what the vault's balance changes.** -/
 theorem apply_conserves {cfg : Config} {be : Backend P} {s s' : L2State} {act : Action P}
@@ -593,9 +640,8 @@ theorem apply_conserves {cfg : Config} {be : Backend P} {s s' : L2State} {act : 
     · cases h
     rename_i v ev
     obtain rfl := (Option.some.inj h).symm
-    obtain ⟨old, eo, ec⟩ := Option.bind_eq_some_iff.1 ev
-    have cr := creditTo_holds ec a
-    simp only [supply, held_put, eo, heldBy, Option.map_some, Option.getD_some, net_bump, cr]; omega
+    have cr := credited_holds ev a
+    simp only [supply, held_put, net_bump, cr]; omega
   | tick => obtain rfl := (Option.some.inj h).symm; simp [supply]
 
 /-- **No action of any mix mints.** Over a batch of Solana transactions, conservation steps, proofs under keys anyone
@@ -713,16 +759,24 @@ theorem apply_unissued {cfg : Config} {be : Backend P} {s s' : L2State} {act : A
     · cases h
     rename_i v ev
     obtain rfl := (Option.some.inj h).symm
-    obtain ⟨old, _, ec⟩ := Option.bind_eq_some_iff.1 ev
     refine u.put _ fun n b m d hv => ?_
     subst hv
+    rcases credited_cases ev with ⟨old, eo, ec⟩ | ⟨_, _, q⟩
+    rotate_left
+    · cases q
     cases old with
     | svm l t d =>
       cases t with
       | none => simp only [creditTo] at ec; split at ec <;> cases ec
       | some t => obtain ⟨_, _⟩ := t; simp only [creditTo] at ec; split at ec <;> try split at ec <;> cases ec
                   all_goals cases ec
-    | mint l b s d => cases ec
+    | mint l b s d =>
+      simp only [creditTo] at ec
+      split at ec
+      · obtain ⟨j, hj⟩ := mem_of_get eo
+        cases ec
+        exact u _ hj _ _ _ _ rfl
+      · cases ec
     | vk v => cases ec
   | tick => obtain rfl := (Option.some.inj h).symm; exact u
 
@@ -1019,7 +1073,11 @@ theorem apply_floored {cfg : Config} {be : Backend P} {allows : Floors} (sound :
       obtain rfl := (Option.some.inj h).symm
       rw [get_put] at gw
       split at gw
-      · rename_i q; rw [q, gk] at eu; cases eu
+      · rename_i q
+        rw [q, gk] at eu
+        rcases credited_cases eu with ⟨_, eo, _⟩ | ⟨_, _, rfl⟩
+        · cases eo
+        · cases gw
       · rw [gk] at gw; cases gw
     | tick => obtain rfl := (Option.some.inj h).symm; rw [gk] at gw; cases gw
 where
@@ -1071,14 +1129,16 @@ where
       split at gw
       · rename_i q
         obtain rfl := Option.some.inj gw
-        obtain ⟨old, eo, ec⟩ := Option.bind_eq_some_iff.1 eu
+        rcases credited_cases eu with ⟨old, eo, ec⟩ | ⟨_, _, e⟩
+        rotate_left
+        · cases e
         cases old with
         | svm l t d =>
           cases t with
           | none => simp only [creditTo] at ec; split at ec <;> cases ec
           | some t => obtain ⟨_, _⟩ := t; simp only [creditTo] at ec; split at ec <;> try split at ec <;> cases ec
                       all_goals cases ec
-        | mint l b s d => cases ec
+        | mint l b s d => simp only [creditTo] at ec; split at ec <;> cases ec
         | vk v => exact no v (q ▸ eo)
       · exact no w gw
     | tick => obtain rfl := (Option.some.inj h).symm; exact no w gw
@@ -1416,6 +1476,7 @@ def cfg : Config where
   bridged a := a == usd
   assetOf _ := 0#64
   deposits := [⟨usd, 500, cell⟩]
+  empty := 0#400
 
 def start : L2State where
   accounts := [(payer, .svm 1000 none 0#400), (wallet, .svm 50 (some (usd, 0)) 0#400),
@@ -1513,6 +1574,11 @@ theorem double_spend_refused :
     applyAll cfg be start [.exec transfer, .exec transfer] = none ∧ applyAll cfg be start [.deposit, .deposit] = none := by
   kernel_decide
 
+/-- Lamports to an address with no account make one. -/
+theorem deposit_makes_an_account :
+    ((apply { cfg with bridged := fun _ => true, deposits := [⟨native, 5, 9#400⟩] } be start .deposit).bind
+      fun s => get 9#400 s.accounts) = some (.svm 5 none 0#400) := by kernel_decide
+
 /-- A commitment with no collision on the states used here, for running the court. -/
 def H : Commit where
   accounts x := BitVec.ofNat 400 ((x.1.map fun e => match e.2 with | .svm l _ _ => l | _ => 7).sum + 10000 * x.2.1)
@@ -1531,6 +1597,7 @@ end Example
   solanaSquared_upgrade_preserves_floor floorHolds_of_admits solanaSquared_court_never_slashes_honest court_refutes_false
   proven_claim_unrefuted honest_bond_never_falls settle_conserves Example.floorSound Example.batch_runs Example.batch_backed
   Example.inflation_refused Example.debt_refused Example.written_inflation_refused Example.write_refused
-  Example.upgrade_refused Example.double_spend_refused Example.court_runs
+  Example.upgrade_refused Example.double_spend_refused Example.court_runs native_deposit_taken
+  Example.deposit_makes_an_account
 
 end PanZk.Zkvm.SolanaSquared

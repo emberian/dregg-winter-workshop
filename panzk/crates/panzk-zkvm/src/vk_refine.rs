@@ -972,14 +972,27 @@ impl CompiledVk {
     /// Prove that `w` takes `input` to `output`, in zero knowledge of `w`. An assignment that does
     /// not satisfy the gates is refused.
     pub fn prove(&self, input: u64, output: u64, w: &Witness, profile: BinZkProfile, rng: &mut XofRng) -> Result<SlabCircuitProof, VkError> {
-        self.circuit.check(input, output, w)?;
-        let words = self.words(output, w);
-        prove_slab_circuit(&self.slab, &[input, output], &words, &self.context, profile, Destination::Offchain, rng).map_err(VkError::Slab)
+        self.prove_for(&[], input, output, w, profile, rng)
     }
 
     /// Whether `proof` shows an assignment of this circuit from `input` to `output`.
     pub fn verify(&self, input: u64, output: u64, profile: BinZkProfile, proof: &SlabCircuitProof) -> Result<(), VkError> {
-        verify_slab_circuit(&self.slab, &[input, output], &self.context, profile, Destination::Offchain, proof).map_err(VkError::Slab)
+        self.verify_for(&[], input, output, profile, proof)
+    }
+
+    /// [`Self::prove`] for one use: only [`Self::verify_for`] with the same bytes accepts the proof.
+    pub fn prove_for(
+        &self, usage: &[u8], input: u64, output: u64, w: &Witness, profile: BinZkProfile, rng: &mut XofRng,
+    ) -> Result<SlabCircuitProof, VkError> {
+        self.circuit.check(input, output, w)?;
+        let words = self.words(output, w);
+        let context = [&self.context[..], usage].concat();
+        prove_slab_circuit(&self.slab, &[input, output], &words, &context, profile, Destination::Offchain, rng).map_err(VkError::Slab)
+    }
+
+    pub fn verify_for(&self, usage: &[u8], input: u64, output: u64, profile: BinZkProfile, proof: &SlabCircuitProof) -> Result<(), VkError> {
+        let context = [&self.context[..], usage].concat();
+        verify_slab_circuit(&self.slab, &[input, output], &context, profile, Destination::Offchain, proof).map_err(VkError::Slab)
     }
 }
 

@@ -477,7 +477,7 @@ impl HeldAccounts {
 }
 
 /// The mints and lookup tables steps may read, and which they did.
-struct Known<'a> {
+pub(crate) struct Known<'a> {
     images: BTreeMap<Key, &'a AccountInfoSnapshot>,
     epoch: Option<u64>,
     used: RefCell<BTreeSet<Key>>,
@@ -485,7 +485,7 @@ struct Known<'a> {
 
 impl<'a> Known<'a> {
     /// The images `held`, then `seen` where nothing is held, for the `blocks` blocks up to `tip`.
-    fn new(held: &'a HeldAccounts, seen: impl Iterator<Item = &'a AccountInfoSnapshot>, blocks: usize, tip: u64) -> Self {
+    pub(crate) fn new(held: &'a HeldAccounts, seen: impl Iterator<Item = &'a AccountInfoSnapshot>, blocks: usize, tip: u64) -> Self {
         let epoch = tip / EPOCH_SLOTS;
         let held_epoch = held.slot / EPOCH_SLOTS == epoch;
         let mut images = BTreeMap::new();
@@ -689,7 +689,7 @@ fn signed_message(items: &[SignedItem], at: usize) -> Result<(usize, ParsedSolan
 
 /// What a step does, its accounts by address.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Act {
+pub(crate) enum Act {
     System { src: Key, dst: Key, amount: u64 },
     /// `checked`: the mint and decimals a `TransferChecked` names.
     Token { program: Key, src: Key, dst: Key, auth: Key, amount: u64, checked: Option<(Key, u8)> },
@@ -700,7 +700,7 @@ enum Act {
 
 impl Act {
     /// The accounts it reads and writes, source first; one twice when they are the same.
-    fn accounts(&self) -> Option<[Key; 2]> {
+    pub(crate) fn accounts(&self) -> Option<[Key; 2]> {
         match *self {
             Act::System { src, dst, .. } | Act::Token { src, dst, .. } | Act::Close { src, dst, .. } => Some([src, dst]),
             Act::Fee { payer, .. } => Some([payer, payer]),
@@ -710,7 +710,7 @@ impl Act {
 }
 
 /// The step instruction `ix` of `msg` is, or why it is none.
-fn instruction_act(msg: &ParsedSolanaMessage<'_>, ix: usize, known: &Known<'_>) -> Result<Act, String> {
+pub(crate) fn instruction_act(msg: &ParsedSolanaMessage<'_>, ix: usize, known: &Known<'_>) -> Result<Act, String> {
     let ix = msg.instructions.get(ix).ok_or_else(|| format!("instruction {ix} out of range"))?;
     let program = *msg.static_keys.get(ix.program_idx as usize).ok_or("the instruction's program is not among the message's own keys")?;
     let d = ix.data;
@@ -753,11 +753,11 @@ fn instruction_act(msg: &ParsedSolanaMessage<'_>, ix: usize, known: &Known<'_>) 
 
 /// An account as the steps so far leave it.
 #[derive(Clone, Debug)]
-struct Running {
-    lamports: u64,
+pub(crate) struct Running {
+    pub(crate) lamports: u64,
     owner: Key,
     data_len: usize,
-    token: Option<DecodedTokenAccount>,
+    pub(crate) token: Option<DecodedTokenAccount>,
     /// It does not exist, or did not before some step paid it: no data, and the System program's.
     empty: bool,
     used: bool,
@@ -766,7 +766,7 @@ struct Running {
 }
 
 impl Running {
-    fn of(pre: Option<&AccountInfoSnapshot>) -> Self {
+    pub(crate) fn of(pre: Option<&AccountInfoSnapshot>) -> Self {
         match pre {
             None => Running { lamports: 0, owner: SYSTEM_PROGRAM_ID, data_len: 0, token: None, empty: true, used: false, paired: false },
             Some(a) => Running {
@@ -818,7 +818,7 @@ impl Running {
 /// The ports of `act` on the accounts `src` and `dst` (one account twice in a step on itself), with the
 /// words after the step as its kind computes them, wrapping: which steps are allowed is for the circuit's
 /// rows alone to say.
-fn step_ports(act: &Act, src: &Running, dst: &Running, known: &Known<'_>) -> Result<Ports, String> {
+pub(crate) fn step_ports(act: &Act, src: &Running, dst: &Running, known: &Known<'_>) -> Result<Ports, String> {
     let mut p = [0u64; STEP_PORT_WORDS];
     let key = |p: &mut Ports, at: usize, k: &Key| p[at..at + 4].copy_from_slice(&pack_pubkey_words(k));
     if let Act::Budget { tag } = *act {
@@ -914,7 +914,7 @@ fn step_ports(act: &Act, src: &Running, dst: &Running, known: &Known<'_>) -> Res
 }
 
 /// Move the accounts of `act` (`s` and `d` among `all`) to the words after its step `p`.
-fn advance(act: &Act, p: &Ports, all: &mut [Running], s: usize, d: usize) {
+pub(crate) fn advance(act: &Act, p: &Ports, all: &mut [Running], s: usize, d: usize) {
     if s != d {
         all[d].lamports = p[W_DST_LAMP_POST];
     }

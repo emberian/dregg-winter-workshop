@@ -1,0 +1,482 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! The L1 bridge vault of a SolanaSquared instance: deposits, batches settled on the committee's
+//! certificate, exits, and the operator's `$DREGG` bond. Layouts and signed bytes are
+//! [`crate::bridge_vault`]'s.
+use super::{BAD, STATE, create_pda_funded, credit, rd_u64};
+use crate::{bridge_vault::*, keccak::{Digest, SolKeccak256 as H}};
+use pinocchio::{
+    AccountView, Address, ProgramResult,
+    cpi::{Seed, Signer, invoke_signed},
+    error::ProgramError,
+    instruction::{InstructionAccount, InstructionView},
+    sysvars::{Sysvar, clock::Clock, instructions::Instructions},
+};
+use pinocchio_system::instructions::Transfer;
+
+/// `Ed25519SigVerify111111111111111111111111111`.
+const ED25519: Address = Address::new_from_array([
+    3, 125, 70, 214, 124, 147, 251, 190, 18, 249, 66, 143, 131, 141, 64, 255, 5, 112, 116, 73, 39, 244, 138, 100, 252, 202,
+    112, 68, 128, 0, 0, 0,
+]);
+/// `TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA`.
+const TOKEN: Address = Address::new_from_array([
+    6, 221, 246, 225, 215, 101, 161, 147, 217, 203, 225, 70, 206, 235, 121, 172, 28, 180, 133, 237, 95, 91, 55, 145, 58, 140,
+    245, 133, 126, 255, 0, 169,
+]);
+const DENIED: ProgramError = ProgramError::MissingRequiredSignature;
+const OVERFLOW: ProgramError = ProgramError::ArithmeticOverflow;
+
+fn wr_u64(b: &mut [u8], at: usize, v: u64) {
+    b[at..at + 8].copy_from_slice(&v.to_le_bytes());
+}
+
+fn digest_at(b: &[u8], at: usize) -> Digest {
+    b[at..at + 32].try_into().expect("32 bytes")
+}
+
+/// The vault's bytes, of an account this program made.
+fn vault_of(id: &Address, vault: &AccountView) -> Result<[u8; VAULT_LEN], ProgramError> {
+    if !vault.owned_by(id) {
+        return Err(STATE);
+    }
+    let b = vault.try_borrow()?;
+    match <&[u8; VAULT_LEN]>::try_from(&b[..]) {
+        Ok(v) if &v[..8] == VAULT_SEED => Ok(*v),
+        _ => Err(STATE),
+    }
+}
+
+fn committee(vault: &AccountView, v: &[u8; VAULT_LEN]) -> Handoff {
+    let body = v[V_COMMITTEE..V_STATE].try_into().expect("a committee");
+    Handoff::from_body(*vault.address().as_array(), body)
+}
+
+fn signs_with_vault(v: &[u8; VAULT_LEN], call: impl FnOnce(&[Signer]) -> ProgramResult) -> ProgramResult {
+    let seeds = [
+        Seed::from(VAULT_SEED.as_slice()),
+        Seed::from(&v[V_AUTHORITY..V_NAMESPACE]),
+        Seed::from(&v[V_NAMESPACE..V_BUMP]),
+        Seed::from(&v[V_BUMP..V_BUMP + 1]),
+    ];
+    call(&[Signer::from(&seeds[..])])
+}
+
+/// The signatures of the transaction's Ed25519 instruction at `index`: each signer and message, all
+/// carried in that instruction. The transaction fails unless the precompile accepted every one.
+fn signatures(sysvar: &AccountView, index: u8, mut each: impl FnMut(&Digest, &[u8]) -> ProgramResult) -> ProgramResult {
+    let all = Instructions::try_from(sysvar)?;
+    let ix = all.load_instruction_at(index as usize)?;
+    if ix.get_program_id() != &ED25519 {
+        return Err(DENIED);
+    }
+    let d = ix.get_instruction_data();
+    let count = *d.first().ok_or(DENIED)? as usize;
+    for i in 0..count {
+        let o = d.get(2 + 14 * i..16 + 14 * i).ok_or(DENIED)?;
+        let at = |k: usize| u16::from_le_bytes([o[2 * k], o[2 * k + 1]]) as usize;
+        // Signature, key and message all come from this instruction.
+        if [1, 3, 6].iter().any(|&k| at(k) != u16::MAX as usize) {
+            return Err(DENIED);
+        }
+        let key: &Digest = d.get(at(2)..at(2) + 32).ok_or(DENIED)?.try_into().expect("32 bytes");
+        each(key, d.get(at(4)..at(4) + at(5)).ok_or(DENIED)?)?;
+    }
+    Ok(())
+}
+
+/// A quorum of the roster `members` of `c` signed `message`.
+fn certified(c: &Handoff, members: &[u8], sysvar: &AccountView, index: u8, message: &[u8]) -> ProgramResult {
+    let n = c.committee_size as usize;
+    if members.len() != 32 * n || members_root(&H, members) != c.members_root {
+        return Err(DENIED);
+    }
+    let mut seen = 0u64;
+    signatures(sysvar, index, |key, m| {
+        if m != message {
+            return Err(DENIED);
+        }
+        let i = members.as_chunks::<32>().0.iter().position(|k| k == key).ok_or(DENIED)?;
+        seen |= 1 << i;
+        Ok(())
+    })?;
+    if seen.count_ones() < c.quorum { Err(DENIED) } else { Ok(()) }
+}
+
+/// Accounts: authority (signer), vault, bond token account, system program.
+#[inline(never)]
+fn open(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
+    let [authority, vault, bond, system] = a else { return Err(BAD) };
+    if data.len() != OPEN_DATA || system.address() != &pinocchio_system::ID {
+        return Err(BAD);
+    }
+    let (namespace, rest) = data.split_at(32);
+    let (mint, rest) = rest.split_at(32);
+    let (state, rest) = rest.split_at(50);
+    let (body, rest) = rest.split_at(HANDOFF_BODY);
+    let c = Handoff::from_body(*vault.address().as_array(), body.try_into().expect("a committee"));
+    let (lease, window, least) = (rd_u64(rest, 0), rd_u64(rest, 8), rd_u64(rest, 16));
+    if !c.numbers_sound() || c.committee_size as usize > MAX_MEMBERS || c.epoch != 0 || lease == 0 || least == 0 {
+        return Err(BAD);
+    }
+    // The bond's account: of the mint, the vault's alone.
+    {
+        let t = bond.try_borrow()?;
+        if !bond.owned_by(&TOKEN)
+            || t.len() != 165
+            || &t[..32] != mint
+            || &t[32..64] != vault.address().as_ref()
+            || t[72..76] != [0; 4]
+            || t[108] != 1
+            || t[129..133] != [0; 4]
+        {
+            return Err(STATE);
+        }
+    }
+    let seeds: [&[u8]; 3] = [VAULT_SEED, authority.address().as_ref(), namespace];
+    let bump = Address::find_program_address(&seeds, id).1;
+    create_pda_funded(id, authority, vault, &seeds, VAULT_LEN, VAULT_LEN)?;
+    let mut v = vault.try_borrow_mut()?;
+    v[..8].copy_from_slice(VAULT_SEED);
+    v[V_AUTHORITY..V_NAMESPACE].copy_from_slice(authority.address().as_ref());
+    v[V_NAMESPACE..V_BUMP].copy_from_slice(namespace);
+    v[V_BUMP] = bump;
+    v[V_MINT..V_BOND_ACCOUNT].copy_from_slice(mint);
+    v[V_BOND_ACCOUNT..V_COMMITTEE].copy_from_slice(bond.address().as_ref());
+    v[V_COMMITTEE..V_STATE].copy_from_slice(body);
+    v[V_STATE..V_LAST_BATCH].copy_from_slice(state);
+    wr_u64(&mut v, V_LEASE_SLOTS, lease);
+    wr_u64(&mut v, V_UNBOND_WINDOW, window);
+    wr_u64(&mut v, V_MIN_BOND, least);
+    Ok(())
+}
+
+/// Data: amount, the engine's account. Accounts: payer (signer), vault, record, system program.
+#[inline(never)]
+fn deposit(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
+    let [payer, vault, record, system] = a else { return Err(BAD) };
+    if data.len() != 58 || system.address() != &pinocchio_system::ID {
+        return Err(BAD);
+    }
+    let v = vault_of(id, vault)?;
+    let (amount, to): (u64, &Digest50) = (rd_u64(data, 0), data[8..].try_into().expect("50 bytes"));
+    if amount == 0 {
+        return Err(BAD);
+    }
+    let index = rd_u64(&v, V_DEPOSITS);
+    let sum = rd_u64(&v, V_DEPOSITED).checked_add(amount).ok_or(OVERFLOW)?;
+    let chain = deposit_link(&H, &digest_at(&v, V_CHAIN), index, amount, to);
+    let at = index.to_le_bytes();
+    create_pda_funded(id, payer, record, &[DEPOSIT_SEED, vault.address().as_ref(), &at], DEPOSIT_LEN, DEPOSIT_LEN)?;
+    Transfer { from: payer, to: vault, lamports: amount }.invoke()?;
+    {
+        let mut r = record.try_borrow_mut()?;
+        r[..8].copy_from_slice(DEPOSIT_SEED);
+        r[D_INDEX..D_AMOUNT].copy_from_slice(&at);
+        r[D_AMOUNT..D_CHAIN].copy_from_slice(data);
+        r[D_CHAIN..D_SUM].copy_from_slice(&chain);
+        wr_u64(&mut r, D_SUM, sum);
+    }
+    let mut v = vault.try_borrow_mut()?;
+    wr_u64(&mut v, V_DEPOSITS, index + 1);
+    v[V_CHAIN..V_DEPOSITED].copy_from_slice(&chain);
+    wr_u64(&mut v, V_DEPOSITED, sum);
+    Ok(())
+}
+
+/// Data: header, the signatures' instruction, the roster. Accounts: prover (signer), vault, batch
+/// record, the record of the last deposit taken (any account when the batch takes none),
+/// instructions sysvar, system program.
+#[inline(never)]
+fn settle(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
+    let [prover, vault, batch, last, sysvar, system] = a else { return Err(BAD) };
+    if data.len() <= HEADER_BYTES || !prover.is_signer() || system.address() != &pinocchio_system::ID {
+        return Err(BAD);
+    }
+    let (head, rest) = data.split_at(HEADER_BYTES);
+    let h = Header::from_bytes(head.try_into().expect("a header"));
+    let v = vault_of(id, vault)?;
+    let c = committee(vault, &v);
+    let (seq, taken) = (rd_u64(&v, V_SEQ), rd_u64(&v, V_INBOX));
+    if &h.instance != vault.address().as_array()
+        || h.epoch != c.epoch
+        || h.seq != seq
+        || h.prev_state[..] != v[V_STATE..V_LAST_BATCH]
+        || h.inbox < taken
+    {
+        return Err(STATE);
+    }
+    let digest = h.digest(&H);
+    certified(&c, &rest[1..], sysvar, rest[0], &cert_message(&digest))?;
+    // The seat's lease.
+    let now = Clock::get()?.slot;
+    let seated = v[V_SEATED] == 1;
+    let late = seated && lapsed(Some(rd_u64(&v, V_DEADLINE)), None, now);
+    let operator = digest_at(&v, V_OPERATOR);
+    if !may_prove(seated.then_some(&operator), prover.address().as_array(), late) {
+        return Err(DENIED);
+    }
+    // The deposits it took, and what that leaves it to pay.
+    let sum = if h.inbox == taken {
+        if h.inbox_chain[..] != v[V_INBOX_CHAIN..V_TAKEN] {
+            return Err(STATE);
+        }
+        rd_u64(&v, V_TAKEN)
+    } else {
+        let r = last.try_borrow()?;
+        // A record's own chain names the vault through every deposit before it only if the record is
+        // the vault's: its address says so.
+        let at = (h.inbox - 1).to_le_bytes();
+        let own = Address::find_program_address(&[DEPOSIT_SEED, vault.address().as_ref(), &at], id).0;
+        if last.address() != &own || r.len() != DEPOSIT_LEN || r[D_CHAIN..D_SUM] != h.inbox_chain {
+            return Err(STATE);
+        }
+        rd_u64(&r, D_SUM)
+    };
+    let exited = rd_u64(&v, V_EXITED).checked_add(h.exits_total).ok_or(OVERFLOW)?;
+    if exited > sum {
+        return Err(ProgramError::InsufficientFunds);
+    }
+    let at = seq.to_le_bytes();
+    create_pda_funded(id, prover, batch, &[BATCH_SEED, vault.address().as_ref(), &at], BATCH_LEN, BATCH_LEN)?;
+    {
+        let mut b = batch.try_borrow_mut()?;
+        b[..8].copy_from_slice(BATCH_SEED);
+        b[B_DIGEST..B_EXITS].copy_from_slice(&digest);
+        b[B_EXITS..B_ZODA].copy_from_slice(&h.exits_root);
+        b[B_ZODA..B_CLAIMED].copy_from_slice(&h.zoda);
+    }
+    let mut v = vault.try_borrow_mut()?;
+    v[V_STATE..V_LAST_BATCH].copy_from_slice(&h.post_state);
+    v[V_LAST_BATCH..V_SEQ].copy_from_slice(&digest);
+    wr_u64(&mut v, V_SEQ, seq.checked_add(1).ok_or(OVERFLOW)?);
+    wr_u64(&mut v, V_INBOX, h.inbox);
+    v[V_INBOX_CHAIN..V_TAKEN].copy_from_slice(&h.inbox_chain);
+    wr_u64(&mut v, V_TAKEN, sum);
+    wr_u64(&mut v, V_EXITED, exited);
+    v[V_LATE] |= u8::from(late);
+    let lease = rd_u64(&v, V_LEASE_SLOTS);
+    wr_u64(&mut v, V_DEADLINE, now.saturating_add(lease));
+    Ok(())
+}
+
+/// Data: batch, exit index, amount, path. Accounts: vault, batch record, recipient.
+#[inline(never)]
+fn claim(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
+    let [vault, batch, recipient] = a else { return Err(BAD) };
+    if data.len() != 20 + 32 * EXIT_DEPTH || recipient.address() == vault.address() || recipient.address() == batch.address() {
+        return Err(BAD);
+    }
+    let v = vault_of(id, vault)?;
+    let (seq, index, amount) = (rd_u64(data, 0), super::rd_u32(data, 8), rd_u64(data, 12));
+    let own = Address::find_program_address(&[BATCH_SEED, vault.address().as_ref(), &data[..8]], id).0;
+    if batch.address() != &own || !batch.owned_by(id) || index as usize >= MAX_EXITS {
+        return Err(STATE);
+    }
+    let mut path = [[0; 32]; EXIT_DEPTH];
+    path.as_flattened_mut().copy_from_slice(&data[20..]);
+    let leaf = exit_leaf(&H, vault.address().as_array(), seq, index, recipient.address().as_array(), amount);
+    let claimed = rd_u64(&v, V_CLAIMED).checked_add(amount).ok_or(OVERFLOW)?;
+    {
+        let mut b = batch.try_borrow_mut()?;
+        let (byte, bit) = (B_CLAIMED + index as usize / 8, 1 << (index % 8));
+        if exit_root_of_path(&H, leaf, index, &path)[..] != b[B_EXITS..B_ZODA] || b[byte] & bit != 0 {
+            return Err(STATE);
+        }
+        b[byte] |= bit;
+    }
+    // Exits come out of what batches were let pay, never out of deposits no batch took yet.
+    if claimed > rd_u64(&v, V_EXITED) {
+        return Err(ProgramError::InsufficientFunds);
+    }
+    wr_u64(&mut vault.try_borrow_mut()?, V_CLAIMED, claimed);
+    vault.set_lamports(vault.lamports().checked_sub(amount).ok_or(ProgramError::InsufficientFunds)?);
+    credit(recipient, amount)
+}
+
+/// Data: the next committee's body, the signatures' instruction, the present roster. Accounts:
+/// vault, instructions sysvar.
+#[inline(never)]
+fn hand_off(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
+    let [vault, sysvar] = a else { return Err(BAD) };
+    if data.len() <= HANDOFF_BODY {
+        return Err(BAD);
+    }
+    let (body, rest) = data.split_at(HANDOFF_BODY);
+    let v = vault_of(id, vault)?;
+    let c = committee(vault, &v);
+    let next = Handoff::from_body(c.instance, body.try_into().expect("a committee"));
+    if !c.followed_by(&H, &next, &digest_at(&v, V_LAST_BATCH)) || next.committee_size as usize > MAX_MEMBERS {
+        return Err(STATE);
+    }
+    certified(&c, &rest[1..], sysvar, rest[0], &next.to_bytes())?;
+    vault.try_borrow_mut()?[V_COMMITTEE..V_STATE].copy_from_slice(body);
+    Ok(())
+}
+
+/// SPL Token `Transfer` (tag 3) or `Burn` (tag 8): both take the account debited, the other account
+/// and the authority.
+fn token(tag: u8, debited: &AccountView, other: &AccountView, authority: &AccountView, amount: u64, by: &[Signer]) -> ProgramResult {
+    let mut data = [tag; 9];
+    data[1..].copy_from_slice(&amount.to_le_bytes());
+    let ix = InstructionView {
+        program_id: &TOKEN,
+        accounts: &[
+            InstructionAccount::writable(debited.address()),
+            InstructionAccount::writable(other.address()),
+            InstructionAccount::readonly_signer(authority.address()),
+        ],
+        data: &data,
+    };
+    invoke_signed(&ix, &[debited, other, authority], by)
+}
+
+/// Take the empty seat. Data: amount. Accounts: operator (signer), vault, its token account, the
+/// bond account, token program, the record of its conviction, which must not be there.
+#[inline(never)]
+fn bond(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
+    let [operator, vault, from, bond, _token, convicted] = a else { return Err(BAD) };
+    let v = vault_of(id, vault)?;
+    if data.len() != 8 || !operator.is_signer() || bond.address().as_ref() != &v[V_BOND_ACCOUNT..V_COMMITTEE] {
+        return Err(BAD);
+    }
+    let record = [CONVICTED_SEED, vault.address().as_ref(), operator.address().as_ref()];
+    if convicted.address() != &Address::find_program_address(&record, id).0 || convicted.owned_by(id) {
+        return Err(DENIED);
+    }
+    let amount = rd_u64(data, 0);
+    if digest_at(&v, V_OPERATOR) != [0; 32] || amount < rd_u64(&v, V_MIN_BOND) {
+        return Err(STATE);
+    }
+    token(3, from, bond, operator, amount, &[])?;
+    let mut b = vault.try_borrow_mut()?;
+    b[V_SEATED] = 1;
+    b[V_LATE] = 0;
+    b[V_OPERATOR..V_MINT].copy_from_slice(operator.address().as_ref());
+    wr_u64(&mut b, V_BONDED, amount);
+    wr_u64(&mut b, V_DEADLINE, Clock::get()?.slot.saturating_add(rd_u64(&v, V_LEASE_SLOTS)));
+    Ok(())
+}
+
+/// Leave the seat: the lease ends and the bond waits out its window, still slashable. A lease that
+/// has lapsed is not left. Accounts: operator (signer), vault.
+#[inline(never)]
+fn unbond(id: &Address, a: &mut [AccountView]) -> ProgramResult {
+    let [operator, vault] = a else { return Err(BAD) };
+    let v = vault_of(id, vault)?;
+    let now = Clock::get()?.slot;
+    if !operator.is_signer() || operator.address().as_ref() != &v[V_OPERATOR..V_MINT] {
+        return Err(DENIED);
+    }
+    if v[V_SEATED] != 1 || v[V_LATE] != 0 || lapsed(Some(rd_u64(&v, V_DEADLINE)), None, now) {
+        return Err(STATE);
+    }
+    let mut b = vault.try_borrow_mut()?;
+    b[V_SEATED] = 0;
+    wr_u64(&mut b, V_BONDED, 0);
+    wr_u64(&mut b, V_UNBONDING, rd_u64(&v, V_BONDED));
+    wr_u64(&mut b, V_RELEASE_SLOT, now.saturating_add(rd_u64(&v, V_UNBOND_WINDOW)));
+    Ok(())
+}
+
+/// The seat is empty and holds no bond.
+fn clear_seat(vault: &mut AccountView) -> ProgramResult {
+    let mut b = vault.try_borrow_mut()?;
+    b[V_SEATED] = 0;
+    b[V_LATE] = 0;
+    b[V_OPERATOR..V_MINT].fill(0);
+    wr_u64(&mut b, V_BONDED, 0);
+    wr_u64(&mut b, V_UNBONDING, 0);
+    Ok(())
+}
+
+/// Accounts: operator (signer), vault, its token account, the bond account, token program.
+#[inline(never)]
+fn release(id: &Address, a: &mut [AccountView]) -> ProgramResult {
+    let [operator, vault, to, bond, _token] = a else { return Err(BAD) };
+    let v = vault_of(id, vault)?;
+    if !operator.is_signer()
+        || operator.address().as_ref() != &v[V_OPERATOR..V_MINT]
+        || bond.address().as_ref() != &v[V_BOND_ACCOUNT..V_COMMITTEE]
+    {
+        return Err(DENIED);
+    }
+    let amount = rd_u64(&v, V_UNBONDING);
+    if amount == 0 || Clock::get()?.slot <= rd_u64(&v, V_RELEASE_SLOT) {
+        return Err(STATE);
+    }
+    signs_with_vault(&v, |by| token(3, bond, to, vault, amount, by))?;
+    clear_seat(vault)
+}
+
+/// Convict the operator on one transaction's evidence (Lean `judge`), burn nine tenths of its bond
+/// and pay the rest to `bounty`. Equivocation data: the instruction with the two signed promises;
+/// accounts: vault, bond account, mint, bounty, token program, instructions sysvar, payer (signer), the
+/// record of the conviction, system program. A lapsed lease needs no data and the first five.
+#[inline(never)]
+fn slash(id: &Address, a: &mut [AccountView], op: u8, data: &[u8]) -> ProgramResult {
+    let [vault, bond, mint, bounty, _token, evidence @ ..] = a else { return Err(BAD) };
+    let v = vault_of(id, vault)?;
+    if bond.address().as_ref() != &v[V_BOND_ACCOUNT..V_COMMITTEE]
+        || mint.address().as_ref() != &v[V_MINT..V_BOND_ACCOUNT]
+        || bounty.address() == bond.address()
+    {
+        return Err(BAD);
+    }
+    let operator = digest_at(&v, V_OPERATOR);
+    let stake = rd_u64(&v, V_BONDED).checked_add(rd_u64(&v, V_UNBONDING)).ok_or(OVERFLOW)?;
+    if stake == 0 {
+        return Err(STATE);
+    }
+    match (op, evidence, data) {
+        (SLASH_EQUIVOCATION, [sysvar, payer, convicted, system], &[index]) => {
+            let mut said: [Option<Preconf>; 2] = [None; 2];
+            let mut n = 0;
+            signatures(sysvar, index, |key, m| {
+                let slot = said.get_mut(n).ok_or(BAD)?;
+                let p = <&[u8; PRECONF_BYTES]>::try_from(m).ok().and_then(Preconf::from_bytes);
+                if key != &operator || p.is_none_or(|p| &p.instance != vault.address().as_array()) {
+                    return Err(DENIED);
+                }
+                (*slot, n) = (p, n + 1);
+                Ok(())
+            })?;
+            match said {
+                [Some(p), Some(q)] if p.conflicts(&q) => {}
+                _ => return Err(STATE),
+            }
+            if system.address() != &pinocchio_system::ID {
+                return Err(BAD);
+            }
+            create_pda_funded(id, payer, convicted, &[CONVICTED_SEED, vault.address().as_ref(), &operator], 8, 8)?;
+            convicted.try_borrow_mut()?.copy_from_slice(CONVICTED_SEED);
+        }
+        (SLASH_LEASE, [], []) => {
+            let open = v[V_SEATED] == 1 && lapsed(Some(rd_u64(&v, V_DEADLINE)), None, Clock::get()?.slot);
+            if !open && v[V_LATE] != 1 {
+                return Err(STATE);
+            }
+        }
+        _ => return Err(BAD),
+    }
+    let (burn, pay) = burn_and_bounty(stake);
+    signs_with_vault(&v, |by| {
+        token(8, bond, mint, vault, burn, by)?;
+        token(3, bond, bounty, vault, pay, by)
+    })?;
+    clear_seat(vault)
+}
+
+pub(super) fn process(id: &Address, a: &mut [AccountView], op: u8, data: &[u8]) -> ProgramResult {
+    match op {
+        OPEN => open(id, a, data),
+        DEPOSIT => deposit(id, a, data),
+        SETTLE => settle(id, a, data),
+        CLAIM => claim(id, a, data),
+        HANDOFF => hand_off(id, a, data),
+        BOND => bond(id, a, data),
+        UNBOND if data.is_empty() => unbond(id, a),
+        RELEASE if data.is_empty() => release(id, a),
+        SLASH_EQUIVOCATION | SLASH_LEASE => slash(id, a, op, data),
+        _ => Err(BAD),
+    }
+}

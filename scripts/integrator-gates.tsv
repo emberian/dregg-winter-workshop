@@ -412,3 +412,7 @@ vinf5	dreggference-wire	lib	-	hop_slash	light	-	-
 astra1	dsig-whir	lib	-	fp_zoda:: uncached_stages_match_cached_ntt	light	-	-
 vinf2	dreggference-qwen-verify	lib	-	tables_equal ledger_equals claim_digest	light	-	-
 vinf2	dreggference-qwen-verify	test:receipt	parallel	clears flags refused transfer	light	-	-
+ssq12-solanasquared	dsig-solana-wire	lib	-	bridge_vault::	light	-	-
+ssq12-solanasquared	panzk-zkvm	lib	-	solana_squared::	light	-	-
+ssq12-solanasquared	panzk-zkvm	test:solana_squared_e2e	-	a_ equivocation nothing_is published_data	light	-	--nocapture
+ssq12-solanasquared	panzk-zkvm	test:solana_squared_e2e	-	deposit_batch an_upgrade	heavy	-	--nocapture
