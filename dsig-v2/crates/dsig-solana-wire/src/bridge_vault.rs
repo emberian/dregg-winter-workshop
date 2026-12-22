@@ -19,9 +19,11 @@
 //!   ([`crate::ledger_run`]), from the vault's state to the header's, taking the header's deposits and
 //!   paying its exits. The quorum still says that the batch's data was published; it cannot say what the
 //!   batch did.
+//! * Or it may name a step ledger and the keys of its proofs ([`crate::semvm::settle::name`]). A batch then
+//!   settles with a proof this program has checked under one of them. A run costs L1 work for every action;
+//!   a check costs nearly the same for three actions and for twenty.
 //!
-//! A vault that names none runs nothing, and trusts a quorum to have verified the batch. That is the one
-//! for an instance whose batches are too long to run on L1: a run costs L1 work for every action.
+//! A vault that names neither trusts a quorum to have verified the batch.
 
 use crate::keccak::{Digest, Keccak256Oracle};
 
@@ -39,6 +41,16 @@ pub const SLASH_LEASE: u8 = 41;
 pub const RUN_OPEN: u8 = 42;
 pub const RUN_ITEMS: u8 = 43;
 pub const RUN_CLOSE: u8 = 44;
+
+/// A batch's proof, checked in as many transactions as it takes ([`crate::semvm`]): the account made for it, the proof written into
+/// it, the check, and the account closed.
+pub const CHECK_OPEN: u8 = 45;
+pub const CHECK_WRITE: u8 = 46;
+pub const CHECK_CRANK: u8 = 47;
+pub const CHECK_CLOSE: u8 = 48;
+/// What a checked batch took in and paid, and then that it is the vault's ([`crate::semvm::settle`]).
+pub const CHECK_FLOWS: u8 = 49;
+pub const CHECK_SETTLE: u8 = 50;
 
 /// A state or account digest of the engine.
 pub type Digest50 = [u8; 50];
@@ -88,7 +100,7 @@ pub const V_UNBONDING: usize = V_BONDED + 8;
 pub const V_UNBOND_WINDOW: usize = V_UNBONDING + 8;
 pub const V_RELEASE_SLOT: usize = V_UNBOND_WINDOW + 8;
 /// The step ledger's name as its signatures have it (Lean `Cx.inst`), whose batches this program runs before
-/// they settle. Zero: the vault runs none.
+/// they settle; or the name of that and the keys of its proofs. Zero: neither.
 pub const V_EXECUTION: usize = V_RELEASE_SLOT + 8;
 pub const VAULT_LEN: usize = V_EXECUTION + 32;
 

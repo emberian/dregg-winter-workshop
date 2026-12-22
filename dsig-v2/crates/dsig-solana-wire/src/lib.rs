@@ -20,6 +20,7 @@ pub mod pcs;
 #[cfg(feature = "std")]
 pub mod prover;
 pub mod row_tree;
+pub mod semvm;
 pub mod slab;
 pub mod slbc;
 pub mod transcript;

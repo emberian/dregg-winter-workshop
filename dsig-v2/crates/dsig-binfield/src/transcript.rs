@@ -31,6 +31,8 @@ enum Engine {
 
 mod evm;
 
+pub use evm::{ChainEvent, with_chain_tap};
+
 #[cfg(feature = "verification-trace")]
 pub use evm::EvmTranscriptCall;
 

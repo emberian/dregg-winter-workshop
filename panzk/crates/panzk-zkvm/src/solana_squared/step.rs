@@ -19,12 +19,13 @@
 //!   without any.
 //!
 //! * [`fold`] makes one proof of two consecutive batches.
-//! * L1 cannot verify such a proof. A vault for a ledger of this kind runs the batch itself
+//! * [`l1`] makes a proof L1 checks, at a cost that hardly grows with the batch. A short batch is cheaper run there
 //!   ([`dsig_solana_wire::ledger_run`]): [`Batch::l1_items`] is the tape in the form it reads.
 //!
 //! The digests here are 32 bytes; as the engine's 50-byte digests they end in 18 zeros ([`wide`]).
 
 pub mod fold;
+pub mod l1;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::OnceLock;

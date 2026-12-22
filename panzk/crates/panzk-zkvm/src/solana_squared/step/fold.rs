@@ -24,7 +24,7 @@ const STATEMENT_AT: usize = 9;
 const VARYING: [std::ops::Range<usize>; 2] = [4..10, 11..32];
 
 /// A transparent proof is checked inside the fold, so it is made for that verifier.
-fn policy() -> SemBinPcsPolicy {
+pub(super) fn policy() -> SemBinPcsPolicy {
     SemBinPcsPolicy::new(BinTarget::Everyday80, Destination::Chain)
 }
 

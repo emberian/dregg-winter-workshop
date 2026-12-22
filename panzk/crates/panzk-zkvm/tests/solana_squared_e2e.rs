@@ -1642,3 +1642,397 @@ fn l1_runs_a_batch_whatever_the_quorum_signs() {
     l.send(&[close], false).unwrap();
     assert!(l.svm.get_balance(&l.payer.pubkey()).unwrap() > was);
 }
+
+// --- A proof checked on L1 ---
+
+use dsig_solana_wire::keccak::Keccak256Oracle as _;
+use dsig_solana_wire::semvm::machine::{self, Refused as Unchecked, k as key_word};
+use dsig_solana_wire::semvm::settle;
+use dsig_solana_wire::wire;
+use panzk_zkvm::solana_squared::step::l1::{L1Proof, ROOMS};
+
+/// What a call that checks spends, by its count; what its transaction may use, by the validator's.
+const CRANK: u32 = 1_350_000;
+const CRANK_LIMIT: u32 = 1_350_000;
+/// Bytes of a proof or a key in one transaction.
+const CHUNK: usize = 3_600;
+
+/// A key on L1, and what it cost to put there.
+struct L1Key {
+    words: Vec<u64>,
+    account: Pubkey,
+    digest: [u8; 32],
+    uploads: usize,
+}
+
+/// Transactions and compute units.
+#[derive(Clone, Copy, Debug, Default)]
+struct Spent {
+    calls: usize,
+    units: u64,
+    most: u64,
+}
+
+impl Spent {
+    fn add(&mut self, r: TransactionResult) -> Result<(), String> {
+        let units = match r {
+            Ok(m) => m.compute_units_consumed,
+            r => return Err(error_of(r)),
+        };
+        *self = Spent { calls: self.calls + 1, units: self.units + units, most: self.most.max(units) };
+        Ok(())
+    }
+}
+
+/// The program's refusal, as a transaction reports it.
+fn no(e: Unchecked) -> String {
+    format!("InstructionError(0, Custom({}))", e as u32)
+}
+
+fn room(name: &str) -> (panzk_zkvm::sem_vm::SemTileCounts, Vec<u8>) {
+    let room = ROOMS.iter().find(|r| r.0 == name).unwrap().1;
+    let dir = std::env::var_os("SSQ_L1_DIR").map_or_else(|| root().join("panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_l1"), Into::into);
+    let path = dir.join(name).join("verifier.vops");
+    (room.counts().unwrap(), std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e} (scripts/emit-all panzk/solana-squared-l1)", path.display())))
+}
+
+/// One bit of a word changed, and the grinding done again: a proof whose transcript a verifier follows up to what the word says.
+fn changed(key: &[u64], proof: &[u64], at: usize) -> Vec<u64> {
+    let mut w = proof.to_vec();
+    w[at] ^= 1 << 9;
+    // The transcript up to the turn that absorbs the nonce, its last word.
+    let n = key[key_word::TURNS + 1] as usize;
+    let turns = &key[key[key_word::TURNS] as usize..][..2 * n];
+    let (mut chain, mut consumed, mut from) = ([0u8; 64], 0u8, 0);
+    let close = |chain: &[u8; 64], op: u8, consumed: u8, words: &[u64]| -> [u8; 64] {
+        let half = |limb: u8| H.keccak256_slices(&[&[limb, op, consumed, b'D', b'R', b'G', b'F', b'1'], chain, machine::bytes(words)]);
+        [half(4), half(5)].concat().try_into().unwrap()
+    };
+    for (i, t) in turns.chunks_exact(2).enumerate() {
+        let (absorb, draw) = (t[0] as usize, t[1] as usize);
+        if i + 1 == n {
+            let nonce = from + absorb - 1;
+            assert_eq!(nonce + 1, key[key_word::ABSORBED] as usize);
+            w[nonce] = (0..).find(|x| {
+                w[nonce] = *x;
+                let first = H.keccak256_slices(&[&[4, 0, consumed, b'D', b'R', b'G', b'F', b'1'], &chain, machine::bytes(&w[from..=nonce])]);
+                u64::from_le_bytes(first[..8].try_into().unwrap()) << 44 == 0
+            }).unwrap();
+            return w;
+        }
+        for b in 0..draw.div_ceil(8).max(1) {
+            chain = close(&chain, u8::from(draw == 0), consumed, if b == 0 { &w[from..from + absorb] } else { &[] });
+            consumed = (draw - 8 * b.min(draw / 8)).min(8) as u8;
+        }
+        from += absorb;
+    }
+    unreachable!("the nonce is absorbed")
+}
+
+impl L1 {
+    /// Seal the key of `proof`'s room.
+    fn seal(&mut self, proof: &L1Proof, programs: &[u8]) -> L1Key {
+        let words = proof.key(programs).unwrap();
+        let payload = [&[0xFF; 4][..], machine::bytes(&words)].concat();
+        let (payer, salt) = (self.payer.pubkey(), H.keccak256(&payload));
+        let account = Pubkey::find_program_address(&[wire::VK_SEED, payer.as_ref(), &salt], &PROGRAM).0;
+        let of = |l: &L1, accounts, data| l.ix(accounts, data);
+        let signer = AccountMeta::new(payer, true);
+        let data = [&[wire::OP_INIT_VK][..], &salt, &(payload.len() as u32).to_le_bytes()].concat();
+        let init = of(self, vec![signer.clone(), rw(account), ro(Pubkey::default())], data);
+        self.send(&[init], false).unwrap();
+        for (i, chunk) in payload.chunks(CHUNK).enumerate() {
+            let data = [&[wire::OP_WRITE_VK][..], &((i * CHUNK) as u32).to_le_bytes(), chunk].concat();
+            self.send(&[of(self, vec![signer.clone(), rw(account)], data)], false).unwrap();
+        }
+        let freeze = of(self, vec![signer, rw(account)], vec![wire::OP_FREEZE_VK]);
+        self.send(&[freeze], false).unwrap();
+        L1Key { digest: H.keccak256(&payload), uploads: payload.len().div_ceil(CHUNK) + 2, words, account }
+    }
+
+    /// Make the account of a check and write into it the words of `proof` that the transcript absorbs.
+    fn upload(&mut self, key: &L1Key, proof: &[u64], salt: u8) -> (Pubkey, Spent) {
+        let new = Keypair::new_from_array([salt; 32]);
+        let space = 8 * (machine::state_words(&key.words).unwrap() + proof.len());
+        let lamports = self.svm.minimum_balance_for_rent_exemption(space);
+        let data = [&0u32.to_le_bytes()[..], &lamports.to_le_bytes(), &(space as u64).to_le_bytes(), PROGRAM.as_ref()].concat();
+        let payer = AccountMeta::new(self.payer.pubkey(), true);
+        let make = L1Instruction { program_id: Pubkey::default(), accounts: vec![payer.clone(), AccountMeta::new(new.pubkey(), true)], data };
+        let open = self.ix(vec![payer.clone(), ro(key.account), rw(new.pubkey())], vec![l1::CHECK_OPEN]);
+        self.svm.expire_blockhash();
+        let config = v1::TransactionConfig::empty().with_compute_unit_limit(100_000).with_loaded_accounts_data_size_limit(64 << 20);
+        let m = v1::Message::try_compile_with_config(&self.payer.pubkey(), &[make, open], self.svm.latest_blockhash(), config).unwrap();
+        let tx = VersionedTransaction::try_new(VersionedMessage::V1(m), &[&self.payer, &new]).unwrap();
+        let mut spent = Spent::default();
+        spent.add(self.svm.send_transaction(tx)).unwrap();
+        let absorbed = key.words[key_word::ABSORBED] as usize;
+        for (i, chunk) in machine::bytes(&proof[..absorbed]).chunks(CHUNK).enumerate() {
+            let write = self.write(new.pubkey(), i * CHUNK, chunk);
+            spent.add(self.send(&[write], false)).unwrap();
+        }
+        (new.pubkey(), spent)
+    }
+
+    fn write(&self, check: Pubkey, at: usize, bytes: &[u8]) -> L1Instruction {
+        let data = [&[l1::CHECK_WRITE][..], &(at as u32).to_le_bytes(), bytes].concat();
+        self.ix(vec![AccountMeta::new(self.payer.pubkey(), true), rw(check)], data)
+    }
+
+    /// Go on with a check, beside the next `more` of its proof.
+    fn crank(&mut self, key: &L1Key, check: Pubkey, more: Option<(usize, &[u8])>) -> TransactionResult {
+        let accounts = vec![AccountMeta::new(self.payer.pubkey(), true), ro(key.account), rw(check)];
+        let data = [&[l1::CHECK_CRANK][..], &CRANK.to_le_bytes()].concat();
+        let write = more.map(|(at, bytes)| self.write(check, at, bytes));
+        let all: Vec<_> = [self.ix(accounts, data)].into_iter().chain(write).collect();
+        self.send_in(&all, false, CRANK_LIMIT)
+    }
+
+    fn phase(&self, check: Pubkey) -> u64 {
+        let d = self.svm.get_account(&check).unwrap().data;
+        u64::from_le_bytes(d[8 * machine::c::PHASE..][..8].try_into().unwrap())
+    }
+
+    /// Check `proof`, of which the transcript's words are uploaded, or say how it is refused. Its openings go with the first calls.
+    fn check(&mut self, key: &L1Key, check: Pubkey, proof: &[u64]) -> Result<Spent, String> {
+        let mut spent = Spent::default();
+        let absorbed = key.words[key_word::ABSORBED] as usize;
+        let mut rest = machine::bytes(&proof[absorbed..]).chunks(CHUNK).enumerate().map(|(i, c)| (8 * absorbed + i * CHUNK, c));
+        while self.phase(check) != machine::DONE {
+            spent.add(self.crank(key, check, rest.next()))?;
+        }
+        Ok(spent)
+    }
+
+    /// Tell what the batch took in and paid, and that it is the vault's next.
+    fn tell(&mut self, check: Pubkey, deposits: &[(Root, u64)], exits: &[(Root, u64)], keys: &[[u8; 32]]) -> Result<Spent, String> {
+        let accounts = vec![AccountMeta::new(self.payer.pubkey(), true), ro(self.vault), rw(check)];
+        let mut spent = Spent::default();
+        for (kind, list) in [(settle::DEPOSIT, deposits), (settle::EXIT, exits)] {
+            let flow = |(to, n): &(Root, u64)| to.iter().chain([n]).flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+            let data = [vec![l1::CHECK_FLOWS, kind], list.iter().flat_map(flow).collect()].concat();
+            spent.add(self.send(&[self.ix(accounts.clone(), data)], false))?;
+        }
+        let data = [&[l1::CHECK_SETTLE][..], keys.as_flattened()].concat();
+        spent.add(self.send(&[self.ix(accounts, data)], false))?;
+        Ok(spent)
+    }
+}
+
+/// A batch of a vault: take in 20,000,000 for `a`, then `n` times move 1,000 from `a` to `b` and pay 1,000,000 to `to`.
+struct Paid {
+    batch: Batch,
+    deposits: Vec<(Root, u64)>,
+    exits: Vec<(Root, u64)>,
+}
+
+fn paid(c: &mut Child, n: usize, to: Address) -> Paid {
+    let mut b = c.batch();
+    b.deposit(root_of(&A), 20_000_000).unwrap();
+    for _ in 0..n {
+        let t = c.transaction(&b, &[(0, -1_000), (1, 1_000)], vec![]);
+        b.transaction(&t).unwrap();
+        let t = c.transaction(&b, &[(0, -1_000_000)], vec![(root_of(&to), 1_000_000)]);
+        b.transaction(&t).unwrap();
+    }
+    Paid { batch: b, deposits: vec![(root_of(&A), 20_000_000)], exits: vec![(root_of(&to), 1_000_000); n] }
+}
+
+fn header_of(l: &L1, genesis: &Digest, after: Digest, exits: &[Exit]) -> Header {
+    let at = l.place();
+    Header {
+        instance: at.instance,
+        epoch: at.epoch,
+        seq: at.seq,
+        prev_state: *genesis,
+        post_state: after,
+        zoda: publish(b"the batch's items").unwrap().0,
+        inbox: 1,
+        inbox_chain: l.vault_32(l1::V_CHAIN),
+        exits_root: exit_tree(&at, exits).0,
+        exits_total: exits.iter().map(|e| e.amount).sum(),
+    }
+}
+
+fn step_name(c: &Child, keys: &[[u8; 32]]) -> [u8; 32] {
+    settle::name(&H, &c.chain.instance(), keys.as_flattened())
+}
+
+/// L1 checks a real proof of a batch and settles it, in transactions below 1.35M units each. What that costs
+/// hardly grows with the batch, so past some length it is less than running the batch there.
+#[test]
+fn l1_checks_the_proof_of_a_batch() {
+    let (vault, bob) = (L1::vault_address(), addr(&users().bob));
+    let genesis = step_ledger(solana_key(&vault.to_bytes())).ledger;
+    let mut costs = Vec::new();
+    for (name, n) in [("small", 1), ("large", 1), ("large", 10)] {
+        let (counts, programs) = room(name);
+        let mut c = step_ledger(solana_key(&vault.to_bytes()));
+        let Paid { batch, deposits, exits } = paid(&mut c, n, bob);
+        let items = batch.l1_items(PAIRS).unwrap();
+        let t = Instant::now();
+        let (proof, after) = batch.prove_l1(&counts, [5; 32]).unwrap();
+        let proved = t.elapsed();
+        let words = proof.words().unwrap();
+        // The key names the vault, so it is made before there is one.
+        let digest = {
+            let words = proof.key(&programs).unwrap();
+            H.keccak256(&[&[0xFF; 4][..], machine::bytes(&words)].concat())
+        };
+        let mut l = L1::open_with(&genesis.commitment(), step_name(&c, &[digest]));
+        l.svm.airdrop(&l.payer.pubkey(), 1_000_000_000_000).unwrap();
+        l.deposit(20_000_000, A);
+        let key = l.seal(&proof, &programs);
+        assert_eq!(key.digest, digest);
+        let (check, uploaded) = l.upload(&key, &words, 50);
+        let checked = l.check(&key, check, &words).unwrap();
+        assert!(checked.most <= CRANK_LIMIT as u64);
+        let told = l.tell(check, &deposits, &exits, &[key.digest]).unwrap();
+        let above: Vec<Exit> = exits.iter().map(|e| Exit { recipient: bob, amount: e.1 }).collect();
+        let h = header_of(&l, &genesis.commitment(), after.commitment(), &above);
+        let mut settled = Spent::default();
+        settled.add(l.settle_with(&h, &l.certificate(&h, &[0, 1, 2]), true, &[check])).unwrap();
+        l.claim(&h, &above, n - 1, 1_000_000).unwrap();
+        assert_eq!(l.svm.get_balance(&Pubkey::new_from_array(bob)), Some(1_000_000));
+        let total = uploaded.units + checked.units + told.units + settled.units;
+        println!("{name} room, {} actions: proved in {proved:?}; {} bytes of proof, its transcript in {} transactions ({} units); checked in {} calls, {} units, at most {}; told in {}, settled in {}: {total} units, {} transactions. Key: {} bytes, {} transactions once",
+            1 + 2 * n, 8 * words.len(), uploaded.calls, uploaded.units, checked.calls, checked.units, checked.most, told.units, settled.units,
+            uploaded.calls + checked.calls + told.calls + 1, 8 * key.words.len(), key.uploads);
+        // The same batch run on L1.
+        let mut r = L1::open_with(&genesis.commitment(), c.chain.instance().iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>().try_into().unwrap());
+        r.deposit(20_000_000, A);
+        let run = r.open_run(1, &genesis).unwrap();
+        let units = r.run_batch(run, &items).unwrap();
+        println!("  run on L1: {} units in {} transactions, {} bytes", units.iter().sum::<u64>(), units.len(), items.concat().len());
+        costs.push((total, units.iter().sum::<u64>()));
+        // What the check took goes back, the lamports of its account.
+        let was = l.svm.get_balance(&l.payer.pubkey()).unwrap();
+        let close = l.ix(vec![AccountMeta::new(l.payer.pubkey(), true), rw(check)], vec![l1::CHECK_CLOSE]);
+        l.send(&[close], false).unwrap();
+        assert!(l.svm.get_balance(&l.payer.pubkey()).unwrap() > was);
+    }
+    // One key, three actions or twenty-one: one cost. The run's is seven times the other's.
+    let [_, (few, _), (many, ran)] = costs[..] else { unreachable!() };
+    assert!(many.abs_diff(few) < few / 20 && many < ran);
+}
+
+/// L1 refuses a proof with a word changed, wherever the word is, though the prover grinds for its change; and with a good proof, a
+/// header that says anything else, whoever signs it.
+#[test]
+fn l1_refuses_a_changed_proof_and_a_false_header() {
+    let (vault, bob, thief) = (L1::vault_address(), addr(&users().bob), [0x7E; 32]);
+    let mut c = step_ledger(solana_key(&vault.to_bytes()));
+    let genesis = c.ledger.clone();
+    let (counts, programs) = room("small");
+    let Paid { batch, deposits, exits } = paid(&mut c, 1, bob);
+    let (proof, after) = batch.prove_l1(&counts, [5; 32]).unwrap();
+    let words = proof.words().unwrap();
+    let digest = H.keccak256(&[&[0xFF; 4][..], machine::bytes(&proof.key(&programs).unwrap())].concat());
+    // A second key the vault names, which nobody has.
+    let keys = [[3; 32], digest];
+    let mut l = L1::open_with(&genesis.commitment(), step_name(&c, &keys));
+    l.svm.airdrop(&l.payer.pubkey(), 1_000_000_000_000).unwrap();
+    l.deposit(20_000_000, A);
+    let key = l.seal(&proof, &programs);
+
+    // Where each part of the transcript starts, from the shape the key's programs are of: its header is of other words.
+    let cursors = std::fs::read_to_string(root().join("panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_l1/small/cursors.txt")).unwrap();
+    let starts: Vec<(&str, usize)> = cursors.lines().filter(|l| !l.starts_with('#')).map(|l| (l.split(' ').next().unwrap(), l.split(' ').nth(1).unwrap().parse().unwrap())).collect();
+    let header = key.words[key_word::HEADER] as usize;
+    let part = |name: &str, more: usize| header + starts.iter().find(|s| s.0 == name).unwrap().1 - starts[0].1 + more;
+    let statement = key.words[key_word::STATEMENT] as usize;
+    let absorbed = key.words[key_word::ABSORBED] as usize;
+    let (program, tree) = (no(Unchecked::Program), no(Unchecked::Root));
+    for (i, (what, at, want)) in [
+        ("a round of the regions' sum-check", part("regions", 20), &program),
+        ("a pointer link", part("arena_link", 40), &program),
+        ("the adjacent link", part("adjacent_link", 30), &program),
+        ("the wiring", part("wiring", 300), &program),
+        ("the opening's sum-check", part("opening_start", 5 * 64 + 3), &program),
+        ("a committed fiber", absorbed + 77, &tree),
+        ("a sibling of the last tree", words.len() - 2, &tree),
+        ("the root after", statement + 11, &program),
+        ("the digest of the exits", statement + 28, &program),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let bad = changed(&key.words, &words, at);
+        let (check, _) = l.upload(&key, &bad, 60 + i as u8);
+        assert_eq!(l.check(&key, check, &bad).unwrap_err(), *want, "{what}");
+    }
+    // A header word that is the key's; a proof cut short.
+    let mut w = words.clone();
+    w[header - 100] ^= 1;
+    let (check, _) = l.upload(&key, &w, 80);
+    assert_eq!(l.check(&key, check, &w).unwrap_err(), no(Unchecked::Header));
+    let short = &words[..words.len() - 1];
+    let (check, _) = l.upload(&key, short, 81);
+    assert_eq!(l.check(&key, check, short).unwrap_err(), no(Unchecked::Length));
+
+    // The good proof: once it is being checked nobody writes what the transcript absorbed, its last byte included, and nobody but its
+    // payer goes on with it.
+    let (check, _) = l.upload(&key, &words, 82);
+    l.crank(&key, check, None).unwrap();
+    for at in [0, 8 * absorbed - 1] {
+        let write = l.write(check, at, &[1]);
+        assert!(l.send(&[write], false).is_err());
+    }
+    let other = l.ix(vec![AccountMeta::new(l.operator.pubkey(), true), ro(key.account), rw(check)], [&[l1::CHECK_CRANK][..], &CRANK.to_le_bytes()].concat());
+    assert!(l.send_in(&[other], true, CRANK_LIMIT).is_err());
+    let all = [0, 1, 2, 3];
+    let above = |to: Address, amount| Exit { recipient: to, amount };
+    let good = [above(bob, 1_000_000)];
+    let h = header_of(&l, &genesis.commitment(), after.commitment(), &good);
+    // Not before it is checked, nor before its flows are told.
+    assert_eq!(error_of(l.settle_with(&h, &l.certificate(&h, &all), true, &[check])), DENIED);
+    assert!(l.tell(check, &deposits, &exits, &keys).is_err());
+    l.check(&key, check, &words).unwrap();
+    // Nor the openings, once they are read.
+    let write = l.write(check, 8 * absorbed, &[1]);
+    assert!(l.send(&[write], false).is_err());
+    assert_eq!(error_of(l.settle_with(&h, &l.certificate(&h, &all), true, &[check])), DENIED);
+
+    // Told of other flows than the proof's, or of keys the vault does not name, it is no batch of the vault's.
+    let snapshot = l.svm.get_account(&check).unwrap();
+    let to_thief = vec![(root_of(&thief), 1_000_000)];
+    for (d, e, by, why) in [
+        (&deposits, &to_thief, &keys[..], Unchecked::Flows),
+        (&deposits, &vec![], &keys[..], Unchecked::Flows),
+        (&deposits, &vec![exits[0], to_thief[0]], &keys[..], Unchecked::Flows),
+        (&vec![(root_of(&A), 20_000_001)], &exits, &keys[..], Unchecked::Flows),
+        (&deposits, &exits, &[digest][..], Unchecked::Key),
+        (&deposits, &exits, &[digest, keys[0]][..], Unchecked::Key),
+    ] {
+        assert_eq!(l.tell(check, d, e, by).unwrap_err(), no(why));
+        l.svm.set_account(check, snapshot.clone()).unwrap();
+    }
+    l.tell(check, &deposits, &exits, &keys).unwrap();
+
+    // The whole committee signs a richer state, no change, a payment more, one to the thief, a smaller one, and no deposit.
+    let mut richer = after.clone();
+    {
+        let mut b = Batch::new(c.chain.instance(), &richer);
+        b.deposit(root_of(&B), 1_000_000).unwrap();
+        richer = b.ledger().clone();
+    }
+    let was = genesis.commitment();
+    let of = |after, exits: &[Exit]| header_of(&l, &was, after, exits);
+    let lies = [
+        of(richer.commitment(), &good),
+        of(was, &[]),
+        of(after.commitment(), &[good[0].clone(), above(thief, 4_000_000)]),
+        of(after.commitment(), &[above(thief, 1_000_000)]),
+        of(after.commitment(), &[above(bob, 999_999)]),
+        Header { exits_total: 0, ..h },
+        Header { inbox: 0, inbox_chain: [0; 32], ..h },
+    ];
+    for (i, lie) in lies.iter().enumerate() {
+        assert_eq!(error_of(l.settle_with(lie, &l.certificate(lie, &all), true, &[check])), DENIED, "lie {i}");
+    }
+    // The proof without the quorum, the quorum without the proof, and both; and the same proof is of no later batch.
+    assert!(denied(l.settle_with(&h, &l.certificate(&h, &[0, 1]), true, &[check])));
+    assert!(error_of(l.settle(&h, &l.certificate(&h, &all), true)).contains("InvalidInstructionData"));
+    l.settle_with(&h, &l.certificate(&h, &all), true, &[check]).unwrap();
+    let next = Header { seq: 1, prev_state: after.commitment(), exits_root: exit_tree(&l.place(), &[]).0, exits_total: 0, ..h };
+    assert_eq!(error_of(l.settle_with(&next, &l.certificate(&next, &all), true, &[check])), DENIED);
+}

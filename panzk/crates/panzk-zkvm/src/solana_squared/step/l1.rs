@@ -1,0 +1,157 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! A batch's proof as L1 checks it.
+//!
+//! The proof is transparent and hashes with Keccak-256. [`L1Proof::words`] writes it down as the words its transcript absorbs and the
+//! openings of its trees, which is what `dsig_solana_wire::semvm` reads. A batch is proved in a [`Room`], a number of items of each
+//! kind it may have, and all proofs of one room are checked by one key ([`L1Proof::key`]), made from the verifier `ssq-l1-emit` writes
+//! for the room ([`Room::shape_files`], Lean `PanZk.Zkvm.SolanaSquared.L1`).
+//!
+//! Such a proof hides nothing: an L1 vault's batches are public, and whoever settles one publishes what it did.
+
+use dsig_binfield::pcs::{dual_x_frob_tables, dual_y_frob_tables};
+use dsig_binfield::transcript::{ChainEvent, with_chain_tap};
+use dsig_binfield::{BinExt, BinTarget};
+use dsig_solana_wire::semvm::key::{Event, Form, Opening, make};
+
+use super::fold::{Child, shape_files};
+use super::{Auth, Batch, Keys, Ledger, Moves, Root, StepError, StepLeg, Transaction, ZERO, account, step_book, tx_of};
+use crate::sem_vm::{SemBinPcsPolicy, SemProveInput, SemProveOptions, SemTileCounts, SemVmBinPcsProof, SemVmError, SemVmStatement};
+
+pub fn policy() -> SemBinPcsPolicy {
+    SemBinPcsPolicy::keccak(BinTarget::Everyday80)
+}
+
+/// How many items of each kind a batch has at most.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Room {
+    pub ticks: usize,
+    pub deposits: usize,
+    pub transactions: usize,
+    /// Of all transactions together, each of which has one or more.
+    pub legs: usize,
+    pub exits: usize,
+}
+
+/// The rooms with programs beside the crate, the smaller first. The larger is the largest whose tables are no longer than `2^13` lanes.
+pub const ROOMS: [(&str, Room); 2] = [
+    ("small", Room { ticks: 1, deposits: 1, transactions: 2, legs: 3, exits: 1 }),
+    ("large", Room { ticks: 4, deposits: 4, transactions: 20, legs: 31, exits: 16 }),
+];
+
+impl Room {
+    /// A batch that fills it.
+    fn full(&self) -> Result<Batch, StepError> {
+        let keys = Keys::new([7; 32]);
+        // One transaction has the legs the others leave, each of its own account.
+        let most = (self.legs + 1).checked_sub(self.transactions).filter(|n| *n > 0).ok_or(StepError::Shape("a transaction without a leg"))?;
+        let who = |i: usize| -> Root { [i as u64 + 1, 0, 0, 0] };
+        let ledger = Ledger::genesis((0..most).map(|i| (who(i), account(&keys.vk(), &ZERO))).collect(), &[])?;
+        let mut b = Batch::new([1; 4], &ledger);
+        (0..self.ticks).for_each(|_| b.tick());
+        (0..self.deposits).try_for_each(|_| b.deposit(who(0), self.exits as u64))?;
+        for t in 0..self.transactions {
+            let (n, exits) = if t == 0 { (most, self.exits) } else { (1, 0) };
+            let salt = [t as u64, 0, 0, 0];
+            let tx = tx_of(&salt, (0..n).map(who));
+            let legs = (0..n)
+                .map(|i| {
+                    let (key, moves) = (who(i), Moves::lamports(if i == 0 { -(exits as i64) } else { 0 }));
+                    let nonce = b.ledger().get(&key).and_then(|a| a.as_vk()).ok_or(StepError::NoAccount)?.nonce;
+                    let m = b.leg_digest(&tx, &key, &ZERO, &moves).ok_or(StepError::NoAccount)?;
+                    let auth = Auth::Signed(keys.sign(nonce, &m).ok_or(StepError::Shape("more legs than keys"))?);
+                    Ok(StepLeg { key, commitment: ZERO, moves, auth })
+                })
+                .collect::<Result<_, StepError>>()?;
+            b.transaction(&Transaction { salt, legs, exits: vec![(who(0), 1); exits], ..Transaction::default() })?;
+        }
+        Ok(b)
+    }
+
+    /// The counts of every proof in this room.
+    pub fn counts(&self) -> Result<SemTileCounts, StepError> {
+        Ok(SemTileCounts::of(&self.full()?.run()?))
+    }
+
+    /// What `ssq-l1-emit` reads of the room: the shape of a proof in it, `(name, text)`. The programs are of the coprocessors and the
+    /// claim batch, which are the same under either hash; the emitter reads the transcript of the kind recursion uses.
+    pub fn shape_files(&self) -> Result<Vec<(&'static str, String)>, StepError> {
+        let exec = self.full()?.run()?;
+        let table = step_book().assemble_with_room(&exec, &SemTileCounts::of(&exec))?;
+        let options = SemProveOptions::new(super::fold::policy(), [0; 32]);
+        let proof = step_book().prove(SemProveInput::PlainTable { statement: &exec.statement, table }, &options)?;
+        Ok(shape_files(&Child { statement: exec.statement, proof })?)
+    }
+}
+
+/// A batch proved for L1.
+#[derive(Clone, Debug)]
+pub struct L1Proof {
+    pub statement: SemVmStatement,
+    pub proof: SemVmBinPcsProof,
+}
+
+impl Batch {
+    /// Close the batch with a proof for L1 in a room of the counts `room`, and the ledger after it. L1 has nobody to check a claim for it, so a batch that leaves
+    /// one has no such proof.
+    pub fn prove_l1(self, room: &SemTileCounts, entropy: [u8; 32]) -> Result<(L1Proof, Ledger), StepError> {
+        if !self.claims.is_empty() {
+            return Err(StepError::Shape("a batch that leaves claims"));
+        }
+        let exec = self.run()?;
+        let table = step_book().assemble_with_room(&exec, room)?;
+        let proof = step_book().prove(SemProveInput::PlainTable { statement: &exec.statement, table }, &SemProveOptions::new(policy(), entropy))?;
+        Ok((L1Proof { statement: exec.statement, proof }, self.ledger))
+    }
+}
+
+impl L1Proof {
+    /// What the native verifier does to the transcript. It accepts the proof.
+    fn transcript(&self) -> Result<Vec<ChainEvent>, SemVmError> {
+        let (r, t) = with_chain_tap(|| step_book().verify(&self.statement, &self.proof, &policy()));
+        r.map(|()| t)
+    }
+
+    /// The words L1 is given.
+    pub fn words(&self) -> Result<Vec<u64>, SemVmError> {
+        let mut out: Vec<u64> = self.transcript()?.iter().filter_map(|e| if let ChainEvent::Absorb(w) = e { Some(*w) } else { None }).collect();
+        for o in &self.proof.opening.pcs.openings {
+            out.extend(o.base_fibers.iter().map(|x| x.0));
+            out.extend(o.ext_fibers.iter().flat_map(|x: &BinExt| x.0.map(|l| l.0)));
+            out.extend(o.siblings.iter().flat_map(|d| d[..32].chunks_exact(8)).map(|w| u64::from_le_bytes(w.try_into().expect("8 bytes"))));
+        }
+        Ok(out)
+    }
+
+    /// The key of the proofs in this one's room, from the programs Lean emits for it.
+    pub fn key(&self, programs: &[u8]) -> Result<Vec<u64>, SemVmError> {
+        let t = self.transcript()?;
+        let (p, statement, root) = step_book().keccak_form(&self.statement, &policy(), &self.proof)?;
+        let header: Vec<u64> = t.iter().map_while(|e| if let ChainEvent::Absorb(w) = e { Some(*w) } else { None }).take(root + 4).collect();
+        let events: Vec<Event> = t
+            .iter()
+            .map(|e| match e {
+                ChainEvent::Absorb(_) => Event::Absorb,
+                ChainEvent::Draw => Event::Draw,
+                ChainEvent::Align => Event::Align,
+            })
+            .collect();
+        let steps = p.word_vars + 1;
+        let subspaces = p.subspaces(steps);
+        let opening = Opening {
+            word_vars: p.word_vars,
+            log_inv_rate: p.log_inv_rate,
+            folds: p.fold_schedule.clone(),
+            final_vars: p.final_vars,
+            queries: p.queries,
+            grinding: p.pow_bits,
+            steps: (0..steps).map(|s| [subspaces.twiddle(s, 0).0].into_iter().chain(subspaces.step_basis(s).iter().map(|x| x.0)).collect()).collect(),
+            dual_x: dual_x_frob_tables().iter().flatten().map(|x| x.0).collect(),
+            dual_y: dual_y_frob_tables().iter().flatten().copied().collect(),
+        };
+        make(&Form { programs, events: &events, header: &header, statement, root, opening }).map_err(SemVmError::Opening)
+    }
+}
+
+#[cfg(test)]
+#[path = "l1_tests.rs"]
+mod tests;

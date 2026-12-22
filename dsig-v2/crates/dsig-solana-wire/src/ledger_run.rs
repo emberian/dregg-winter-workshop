@@ -26,7 +26,7 @@ pub const ZERO: Dg = [0; 4];
 /// Levels of the ledger's trees (Lean `depth`), and of the tree of one-time keys (`keyDepth`).
 pub const DEPTH: usize = 32;
 pub const KEY_DEPTH: usize = 10;
-const LIMIT: u64 = 1 << 62;
+pub const LIMIT: u64 = 1 << 62;
 const TAG_PLAIN: u64 = 5;
 const TAG_FLOOR: u64 = 6;
 
@@ -53,7 +53,7 @@ pub fn compress(a: &Dg, b: &Dg) -> Dg {
     [s[0], s[1], s[2], s[3]]
 }
 
-fn chain_from(x: Dg, l: &[Dg]) -> Dg {
+pub fn chain_from(x: Dg, l: &[Dg]) -> Dg {
     l.iter().fold(x, |x, y| compress(&x, y))
 }
 
@@ -200,7 +200,7 @@ pub struct Run {
     /// The deposit chain with the deposits taken in.
     pub inbox_chain: Digest,
     /// Roots of the full subtrees of the exits so far, by level.
-    frontier: [Digest; EXIT_DEPTH + 1],
+    frontier: Frontier,
 }
 
 impl Counters {
@@ -428,18 +428,8 @@ impl Run {
         self.flow(n, 0, 0)?;
         let c = &mut self.c;
         c.vault = c.vault.checked_sub(n).ok_or(Refused::Amount)?;
-        if c.exits as usize >= MAX_EXITS {
-            return Err(Refused::Exits);
-        }
-        let i = c.exits as u32;
-        let mut x = exit_leaf(h, &self.vault, c.seq, i, &bytes(&to), n);
-        // The leaf ends every full subtree whose size divides the new count.
-        let level = (i + 1).trailing_zeros() as usize;
-        for l in 0..level {
-            x = exit_node(h, &self.frontier[l], &x);
-        }
-        self.frontier[level] = x;
-        c.exits += 1;
+        let leaf = |i| exit_leaf(h, &self.vault, c.seq, i, &bytes(&to), n);
+        push_exit(h, &mut self.frontier, &mut c.exits, leaf)?;
         c.exits_total = c.exits_total.checked_add(n).ok_or(Refused::Amount)?;
         Ok(())
     }
@@ -471,18 +461,42 @@ impl Run {
 
     /// The root of the exits as a batch's header has it: the leaves in order, then zeros.
     pub fn exits_root(&self, h: &impl Keccak256Oracle) -> Digest {
-        let n = self.c.exits as usize;
-        if n == MAX_EXITS {
-            return self.frontier[EXIT_DEPTH];
-        }
-        // `x` is the root of the subtree of level `l` that holds leaf `n`, `z` that of zeros alone.
-        let (mut x, mut z) = ([0; 32], [0; 32]);
-        for l in 0..EXIT_DEPTH {
-            x = if n >> l & 1 == 1 { exit_node(h, &self.frontier[l], &x) } else { exit_node(h, &x, &z) };
-            z = exit_node(h, &z, &z);
-        }
-        x
+        root_of_exits(h, &self.frontier, self.c.exits as usize)
     }
+}
+
+/// The roots of the full subtrees of a batch's exits so far, by level.
+pub type Frontier = [Digest; EXIT_DEPTH + 1];
+
+/// One more exit after `n`, of the leaf `leaf` gives for its place.
+pub fn push_exit(h: &impl Keccak256Oracle, frontier: &mut Frontier, n: &mut u64, leaf: impl FnOnce(u32) -> Digest) -> Result<(), Refused> {
+    if *n as usize >= MAX_EXITS {
+        return Err(Refused::Exits);
+    }
+    let i = *n as u32;
+    let mut x = leaf(i);
+    // The leaf ends every full subtree whose size divides the new count.
+    let level = (i + 1).trailing_zeros() as usize;
+    for l in 0..level {
+        x = exit_node(h, &frontier[l], &x);
+    }
+    frontier[level] = x;
+    *n += 1;
+    Ok(())
+}
+
+/// The root of `n` exits as a batch's header has it: the leaves in order, then zeros.
+pub fn root_of_exits(h: &impl Keccak256Oracle, frontier: &Frontier, n: usize) -> Digest {
+    if n == MAX_EXITS {
+        return frontier[EXIT_DEPTH];
+    }
+    // `x` is the root of the subtree of level `l` that holds leaf `n`, `z` that of zeros alone.
+    let (mut x, mut z) = ([0; 32], [0; 32]);
+    for l in 0..EXIT_DEPTH {
+        x = if n >> l & 1 == 1 { exit_node(h, &frontier[l], &x) } else { exit_node(h, &x, &z) };
+        z = exit_node(h, &z, &z);
+    }
+    x
 }
 
 /// A key's account at the front of `b`.

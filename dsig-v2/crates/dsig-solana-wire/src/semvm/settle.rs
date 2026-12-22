@@ -1,0 +1,138 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! From a proof that is checked to a batch a vault settles.
+//!
+//! A proof says that some actions of an instance take the ledger under one root to the ledger under another, and names what
+//! they took in and paid by two digests. The deposits and exits behind those digests are given here, in order; their chains must be
+//! the digests, and what the vault compares with a batch's header is made of the same ones: its chain of deposits, and the tree of exits.
+//!
+//! A vault that settles by proof is opened with a [`name`]: the instance, and the keys whose checks count.
+
+use super::machine::{Refused, SETTLED, STATEMENT_WORDS, c, bytes};
+use crate::bridge_vault::{EXIT_DEPTH, deposit_link, exit_leaf};
+use crate::keccak::{Digest, Keccak256Oracle};
+use crate::ledger_run::{Dg, Frontier, LIMIT, ZERO, chain_from, push_exit, root_of_exits, wide};
+
+/// Lean `inBlocks` and `outBlocks`.
+pub const DEPOSIT: u8 = 1;
+pub const EXIT: u8 = 2;
+/// Bytes of one of either: to whom, and lamports.
+pub const FLOW: usize = 40;
+/// Words after the statement's.
+pub const WORDS: usize = 20 + 4 * (EXIT_DEPTH + 1) + 2;
+const TAG: &[u8; 8] = b"SSQKEYS1";
+/// Keys a vault may name.
+pub const MAX_KEYS: usize = 16;
+
+/// The name of the batches of `instance` proved under one of `keys` (32 bytes each).
+pub fn name(h: &impl Keccak256Oracle, instance: &Dg, keys: &[u8]) -> Digest {
+    h.keccak256_slices(&[TAG, bytes(instance), keys])
+}
+
+/// The statement and what is told of it, in the words of a check past its first [`c::LEN`].
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct Batch {
+    // The statement: entry, two arguments, the limit; the root before; two words; the outcome; the root after; the instance; how many
+    // actions; the digests of the claims, the deposits and the exits.
+    _entry: [u64; 4],
+    pub pre: Dg,
+    _run: [u64; 3],
+    pub post: Dg,
+    pub instance: Dg,
+    pub acts: u64,
+    pub claims: Dg,
+    deposits: Dg,
+    exits: Dg,
+    // What is told.
+    pub vault: Dg,
+    pub seq: u64,
+    pub inbox: u64,
+    pub inbox_chain: Dg,
+    told: [Dg; 2],
+    n: u64,
+    pub exits_total: u64,
+    frontier: [Dg; EXIT_DEPTH + 1],
+    begun: u64,
+    _pad: u64,
+}
+
+const _: () = assert!(size_of::<Batch>() == 8 * (STATEMENT_WORDS + WORDS) && STATEMENT_WORDS == 32);
+
+/// The batch of a check whose words are `w`.
+pub fn batch(w: &mut [u64]) -> Option<&mut Batch> {
+    let w = w.get_mut(c::LEN..c::LEN + STATEMENT_WORDS + WORDS)?;
+    // SAFETY: `repr(C)` of words and arrays of words alone, of this many.
+    Some(unsafe { &mut *w.as_mut_ptr().cast() })
+}
+
+pub fn digest(x: &Dg) -> Digest {
+    let mut d = [0; 32];
+    d.copy_from_slice(bytes(x));
+    d
+}
+
+fn words(d: &[u8]) -> Dg {
+    core::array::from_fn(|i| u64::from_le_bytes(d[8 * i..8 * i + 8].try_into().expect("8 bytes")))
+}
+
+impl Batch {
+    /// It is to be the batch `seq` of `vault`, whose ledger took in the first `inbox` deposits.
+    pub fn begin(&mut self, vault: &Digest, seq: u64, inbox: u64, inbox_chain: &Digest) {
+        if self.begun == 0 {
+            (self.vault, self.seq, self.inbox, self.inbox_chain, self.begun) = (words(vault), seq, inbox, words(inbox_chain), 1);
+        }
+    }
+
+    fn frontier(&self) -> Frontier {
+        self.frontier.map(|x| digest(&x))
+    }
+
+    /// The next deposits it took in, or exits it paid.
+    pub fn flows(&mut self, h: &impl Keccak256Oracle, kind: u8, list: &[u8]) -> Result<(), Refused> {
+        if self.begun != 1 || !matches!(kind, DEPOSIT | EXIT) || list.len() % FLOW != 0 {
+            return Err(Refused::State);
+        }
+        let vault = digest(&self.vault);
+        let mut frontier = self.frontier();
+        for f in list.chunks_exact(FLOW) {
+            let (to, n) = (words(f), u64::from_le_bytes(f[32..].try_into().expect("8 bytes")));
+            if n >= LIMIT {
+                return Err(Refused::Flows);
+            }
+            let told = &mut self.told[usize::from(kind == EXIT)];
+            *told = chain_from(*told, &[to, [kind as u64, n, 0, 0]]);
+            if kind == DEPOSIT {
+                self.inbox_chain = words(&deposit_link(h, &digest(&self.inbox_chain), self.inbox, n, &wide(&to)));
+                self.inbox += 1;
+            } else {
+                push_exit(h, &mut frontier, &mut self.n, |i| exit_leaf(h, &vault, self.seq, i, &digest(&to), n)).map_err(|_| Refused::Flows)?;
+                self.exits_total = self.exits_total.checked_add(n).ok_or(Refused::Flows)?;
+            }
+        }
+        self.frontier = frontier.map(|d| words(&d));
+        Ok(())
+    }
+
+    /// Everything is told, nothing is left to be claimed, and the vault named `is` settles by the key `key`, one of `keys`.
+    pub fn is_whole(&self, h: &impl Keccak256Oracle, is: &[u8], key: &[u64], keys: &[u8]) -> Result<(), Refused> {
+        if self.begun != 1 || self.told != [self.deposits, self.exits] || self.claims != ZERO {
+            return Err(Refused::Flows);
+        }
+        if keys.len() > 32 * MAX_KEYS || keys.len() % 32 != 0 || !keys.chunks_exact(32).any(|k| k == bytes(key)) || name(h, &self.instance, keys) != is {
+            return Err(Refused::Key);
+        }
+        Ok(())
+    }
+
+    pub fn exits_root(&self, h: &impl Keccak256Oracle) -> Digest {
+        root_of_exits(h, &self.frontier(), self.n as usize)
+    }
+}
+
+/// The batch of a check a vault may settle.
+pub fn settled(w: &[u64]) -> Option<&Batch> {
+    (w.get(c::PHASE) == Some(&SETTLED)).then_some(())?;
+    let w = w.get(c::LEN..c::LEN + STATEMENT_WORDS + WORDS)?;
+    // SAFETY: as in `batch`.
+    Some(unsafe { &*w.as_ptr().cast() })
+}

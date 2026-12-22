@@ -30,6 +30,40 @@ impl EvmTranscriptCall {
     }
 }
 
+/// What a chain transcript did with one word, or that it was aligned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChainEvent {
+    Absorb(u64),
+    Draw,
+    Align,
+}
+
+thread_local! {
+    static TAP: core::cell::RefCell<Option<Vec<ChainEvent>>> = const { core::cell::RefCell::new(None) };
+}
+
+/// Run `f` and return what the chain transcripts of this thread did in it, in order: the words an L1 program is given to replay a
+/// proof's transcript.
+pub fn with_chain_tap<R>(f: impl FnOnce() -> R) -> (R, Vec<ChainEvent>) {
+    struct Restore(Option<Vec<ChainEvent>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TAP.with(|t| t.replace(self.0.take()));
+        }
+    }
+    let _restore = Restore(TAP.with(|t| t.replace(Some(Vec::new()))));
+    let r = f();
+    (r, TAP.with(|t| t.take()).expect("the tap of this scope"))
+}
+
+fn tap(e: ChainEvent) {
+    TAP.with(|t| {
+        if let Some(t) = t.borrow_mut().as_mut() {
+            t.push(e);
+        }
+    });
+}
+
 #[derive(Clone)]
 pub(super) struct Chain {
     pub(super) frame: Vec<u8>,
@@ -58,6 +92,7 @@ impl Chain {
     pub(super) fn absorb(&mut self, word: u64) {
         self.pos = None;
         self.frame.extend_from_slice(&word.to_le_bytes());
+        tap(ChainEvent::Absorb(word));
         #[cfg(feature = "verification-trace")]
         if let Some(calls) = &mut self.calls {
             calls.push(EvmTranscriptCall::Absorb(word));
@@ -82,6 +117,7 @@ impl Chain {
     }
 
     pub(super) fn draw(&mut self) -> u64 {
+        tap(ChainEvent::Draw);
         if matches!(self.pos, None | Some(8)) {
             self.close(0);
         }
@@ -98,6 +134,7 @@ impl Chain {
     }
 
     pub(super) fn align(&mut self) {
+        tap(ChainEvent::Align);
         #[cfg(feature = "verification-trace")]
         if let Some(calls) = &mut self.calls {
             calls.push(EvmTranscriptCall::Align);

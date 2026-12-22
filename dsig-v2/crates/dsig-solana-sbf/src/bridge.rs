@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The L1 bridge vault of a SolanaSquared instance: deposits, batches settled on the committee's
-//! certificate, and on this program's own run of them where the vault names a step ledger, exits, and the
-//! operator's `$DREGG` bond. Layouts and signed bytes are [`crate::bridge_vault`]'s.
+//! certificate, and on this program's own run of them or its check of their proof where the vault names a
+//! step ledger, exits, and the operator's `$DREGG` bond. Layouts and signed bytes are [`crate::bridge_vault`]'s.
 use super::{BAD, STATE, create_pda_funded, credit, rd_u64, wipe_close_and_refund};
 use crate::{bridge_vault::*, keccak::{Digest, SolKeccak256 as H}, ledger_run::{self, Counters, RUN_LEN, RUN_SEED, Run}};
 use pinocchio::{
@@ -35,7 +35,7 @@ fn digest_at(b: &[u8], at: usize) -> Digest {
 }
 
 /// The vault's bytes, of an account this program made.
-fn vault_of(id: &Address, vault: &AccountView) -> Result<[u8; VAULT_LEN], ProgramError> {
+pub(super) fn vault_of(id: &Address, vault: &AccountView) -> Result<[u8; VAULT_LEN], ProgramError> {
     if !vault.owned_by(id) {
         return Err(STATE);
     }
@@ -251,6 +251,9 @@ fn run_close(id: &Address, a: &mut [AccountView]) -> ProgramResult {
 /// `run` is this program's of the vault's next batch, it is finished, and what it did is the header's.
 /// Whoever made it, it is not used up: it is of this one step of the vault.
 fn executed(id: &Address, v: &[u8; VAULT_LEN], h: &Header, run: &AccountView) -> ProgramResult {
+    if run.owned_by(id) && run.try_borrow()?.get(..8) == Some(&crate::semvm::machine::CHECK_MAGIC.to_le_bytes()[..]) {
+        return proved(v, h, run);
+    }
     let r = run_of(id, run)?;
     let c = &r.c;
     if r.vault != h.instance
@@ -266,9 +269,26 @@ fn executed(id: &Address, v: &[u8; VAULT_LEN], h: &Header, run: &AccountView) ->
     Ok(())
 }
 
+/// `check` is of a proof, under a key the vault names, that the vault's next batch does what the header says.
+fn proved(v: &[u8; VAULT_LEN], h: &Header, check: &AccountView) -> ProgramResult {
+    use crate::semvm::settle::{digest, settled};
+    let d = check.try_borrow()?;
+    let b = settled(super::semvm::words(&d)?).ok_or(DENIED)?;
+    if digest(&b.vault) != h.instance
+        || b.seq != h.seq
+        || ledger_run::wide(&b.pre)[..] != v[V_STATE..V_LAST_BATCH]
+        || ledger_run::wide(&b.post) != h.post_state
+        || (b.inbox, digest(&b.inbox_chain)) != (h.inbox, h.inbox_chain)
+        || (b.exits_total, b.exits_root(&H)) != (h.exits_total, h.exits_root)
+    {
+        return Err(DENIED);
+    }
+    Ok(())
+}
+
 /// Data: header, the signatures' instruction, the roster. Accounts: prover (signer), vault, batch
 /// record, the record of the last deposit taken (any account when the batch takes none),
-/// instructions sysvar, system program; and the run of the batch when the vault names a step ledger.
+/// instructions sysvar, system program; and the run of the batch, or the check of its proof, when the vault names a step ledger.
 #[inline(never)]
 fn settle(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     let [prover, vault, batch, last, sysvar, system, run @ ..] = a else { return Err(BAD) };

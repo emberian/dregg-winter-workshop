@@ -219,6 +219,9 @@ mod vault;
 #[path = "bridge.rs"]
 mod bridge;
 
+#[path = "semvm.rs"]
+mod semvm;
+
 // These phases cannot be written to or used as a verifying key. Start
 // hashing only after all source and lowered bytes have been checked.
 const VK_HASH_LEFT: u8 = 4;
@@ -262,6 +265,9 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
     }
     if (crate::bridge_vault::OPEN..=crate::bridge_vault::RUN_CLOSE).contains(&op) {
         return bridge::process(id, accounts, op, data);
+    }
+    if (crate::bridge_vault::CHECK_OPEN..=crate::bridge_vault::CHECK_SETTLE).contains(&op) {
+        return semvm::process(id, accounts, op, data);
     }
     match (op, accounts) {
         // OP_INIT_VK: data = [vk_salt: 32 B][total_vk_len: u32]
@@ -375,6 +381,16 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
                     wr_u32(head, VK_DIGEST + 4, st.source_blocks as u32);
                     wr_u32(head, VK_DIGEST + 8, st.emitted_blocks as u32);
                     return Ok(());
+                }
+                seal_vk(head, payload);
+                return Ok(());
+            }
+
+            // The key of a `SemVm` proof is whatever its digest says: whoever trusts a check has pinned that, and a check
+            // under any key writes nothing outside itself (`semvm::machine`).
+            if payload.get(4..12) == Some(&crate::semvm::machine::KEY_MAGIC.to_le_bytes()[..]) {
+                if payload[..4] != [0xFF; 4] || total_len % 8 != 4 {
+                    return Err(bad());
                 }
                 seal_vk(head, payload);
                 return Ok(());

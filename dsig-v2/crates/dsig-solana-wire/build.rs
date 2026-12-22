@@ -167,6 +167,40 @@ fn main() {
     let c5_offs: [usize; 4] = c5_limbs.map(|v| log16[v as usize] as usize);
     let c45_offs: [usize; 4] = c45_limbs.map(|v| log16[v as usize] as usize);
 
+    // The isomorphism from `F_2[X]/(X^64 + X^4 + X^3 + X + 1)` (`dsig-binfield`'s `GF(2^64)`) to the tower, `X` to the
+    // root `0x9b3d015ea4f228d4` (Lean `Dreggference.Evm.KeccakSlabField.alpha`), and its inverse: eight tables of the
+    // images of a byte each.
+    let mul = |a: u64, b: u64| tower_mul(6, a, b, &|x, y| base_exp_mul(&log16, &exp16, x, y));
+    let mut image = [0u64; 64];
+    image[0] = 1;
+    for i in 1..64 {
+        image[i] = mul(image[i - 1], 0x9b3d_015e_a4f2_28d4);
+    }
+    assert_eq!(mul(image[63], image[1]), image[4] ^ image[3] ^ image[1] ^ image[0], "the root is a root");
+    // Gauss-Jordan on (image, identity).
+    let mut rows: Vec<(u64, u64)> = image.iter().enumerate().map(|(i, x)| (*x, 1u64 << i)).collect();
+    for b in 0..64 {
+        let p = (b..64).find(|i| rows[*i].0 >> b & 1 == 1).expect("an isomorphism");
+        rows.swap(b, p);
+        let (x, y) = rows[b];
+        for (i, r) in rows.iter_mut().enumerate() {
+            if i != b && r.0 >> b & 1 == 1 {
+                *r = (r.0 ^ x, r.1 ^ y);
+            }
+        }
+    }
+    let inverse: Vec<u64> = rows.iter().map(|r| r.1).collect();
+    for (name, map) in [("to_tower.bin", &image[..]), ("from_tower.bin", &inverse[..])] {
+        let mut bytes = Vec::with_capacity(8 * 256 * 8);
+        for byte in 0..8 {
+            for v in 0..256usize {
+                let x = (0..8).filter(|b| v >> b & 1 == 1).fold(0, |x, b| x ^ map[8 * byte + b]);
+                bytes.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        fs::write(out_path.join(name), &bytes).expect("write the isomorphism");
+    }
+
     let meta = format!(
         "pub const GEN16: u16 = {generator};\n\
          pub const LOG_X3_BYTES: usize = {};\n\
@@ -181,4 +215,23 @@ fn main() {
         c45_offs,
     );
     fs::write(out_path.join("gf16_meta.rs"), meta).expect("write gf16_meta.rs");
+}
+
+fn base_exp_mul(log16: &[u32], exp16: &[u16], a: u16, b: u16) -> u16 {
+    exp16[(log16[a as usize] + log16[b as usize]) as usize / 2]
+}
+
+/// The product in `T_level` (`2^level` bits), by `X_(k)^2 = X_(k-1) X_k + 1` down to `GF(2^16)`.
+fn tower_mul(level: u32, a: u64, b: u64, base: &impl Fn(u16, u16) -> u16) -> u64 {
+    if level == 4 {
+        return base(a as u16, b as u16) as u64;
+    }
+    let half = 1 << (level - 1);
+    let mask = (1u64 << half) - 1;
+    let (a0, a1, b0, b1) = (a & mask, a >> half, b & mask, b >> half);
+    let mul = |a, b| tower_mul(level - 1, a, b, base);
+    let (p, q) = (mul(a0, b0), mul(a1, b1));
+    // The generator of the level below.
+    let x = 1u64 << (half / 2);
+    (p ^ q) | (mul(a0, b1) ^ mul(a1, b0) ^ mul(q, x)) << half
 }

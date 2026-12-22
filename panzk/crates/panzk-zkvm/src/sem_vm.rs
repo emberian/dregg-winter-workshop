@@ -99,6 +99,7 @@ use crate::bundle::WordMulBinding;
 use crate::simd_jit::CompiledWordWitness;
 
 pub(crate) const PROTOCOL_BINPCS: &[u8] = b"panzk-zkvm/sem-vm/binpcs/v8";
+const PROTOCOL_KECCAK: &[u8] = b"panzk-zkvm/sem-vm/binpcs-keccak/v1";
 const PROTOCOL_OUTERLAB: &[u8] = b"panzk-zkvm/sem-vm/outerlab/v8";
 /// Lean `FixedPointSemVmVerifier.semVmZkProtocol` holds the same label: a sequential recursive
 /// parent checks its child's transcript prefix against it, so a new version changes both.
@@ -1848,6 +1849,21 @@ pub struct SemTileCounts {
     pub arena_words: usize,
     /// Sponge hashes (`0` without a sponge table).
     pub hash_ops: usize,
+}
+
+impl SemTileCounts {
+    /// The counts of a run.
+    pub fn of(exec: &SemExecution) -> Self {
+        SemTileCounts { activations: exec.activation_counts.clone(), arena_words: exec.arena_words.len(), hash_ops: exec.hash_ops.len() }
+    }
+
+    /// Whether `room` has as many of each.
+    pub fn fits(&self, room: &Self) -> bool {
+        self.activations.len() == room.activations.len()
+            && self.activations.iter().zip(&room.activations).all(|(n, m)| n <= m)
+            && self.arena_words <= room.arena_words
+            && self.hash_ops <= room.hash_ops
+    }
 }
 
 impl SemTraceShape {
@@ -3805,8 +3821,13 @@ impl SemVmProgram {
             assert!(exec.arena_words.len() <= fp_shape_trial::arena_bound());
             return fp_shape_trial::fixed_shape();
         }
-        let region_lane_vars: Vec<Option<usize>> = exec
-            .activation_counts
+        self.shape_of(&SemTileCounts::of(exec), !exec.arena_queries.is_empty(), zk, outerlab)
+    }
+
+    /// The shape of a run of so many activations, arena words and hashes. `reads`: the run reads its arena.
+    fn shape_of(&self, counts: &SemTileCounts, reads: bool, zk: bool, outerlab: bool) -> SemTraceShape {
+        let region_lane_vars: Vec<Option<usize>> = counts
+            .activations
             .iter()
             .map(|&n| {
                 if n == 0 {
@@ -3820,10 +3841,10 @@ impl SemVmProgram {
         let plain_entry = self.entry_system(false);
         let arena_hosts = !self.link_hosts(LinkKind::Arena, &plain_entry, &region_lane_vars).is_empty();
         let hash_hosts = !self.link_hosts(LinkKind::Hash, &plain_entry, &region_lane_vars).is_empty();
-        let arena = if exec.arena_queries.is_empty() && !arena_hosts {
+        let arena = if !reads && !arena_hosts {
             None
         } else {
-            let mut log_k = exec.arena_words.len().max(4).next_power_of_two().trailing_zeros() as usize;
+            let mut log_k = counts.arena_words.max(4).next_power_of_two().trailing_zeros() as usize;
             if !log_k.is_multiple_of(2) {
                 log_k += 1;
             }
@@ -3832,10 +3853,10 @@ impl SemVmProgram {
 
         // Every mode keeps a sponge table (of at least two instances, so a pointer has a bit)
         // whenever an active region has hash ports, as it keeps an arena for arena ports.
-        let hash_log_instances = if exec.hash_ops.is_empty() && !hash_hosts {
+        let hash_log_instances = if counts.hash_ops == 0 && !hash_hosts {
             None
         } else {
-            Some((exec.hash_ops.len().max(1).next_power_of_two().trailing_zeros() as usize).max(1))
+            Some((counts.hash_ops.max(1).next_power_of_two().trailing_zeros() as usize).max(1))
         };
 
         let total_muls: usize = self
@@ -3852,9 +3873,9 @@ impl SemVmProgram {
         };
 
         let tiles = (!zk).then(|| SemTileCounts {
-            activations: exec.activation_counts.clone(),
-            arena_words: if arena.is_some() { exec.arena_words.len() } else { 0 },
-            hash_ops: if hash_log_instances.is_some() { exec.hash_ops.len() } else { 0 },
+            activations: counts.activations.clone(),
+            arena_words: if arena.is_some() { counts.arena_words } else { 0 },
+            hash_ops: if hash_log_instances.is_some() { counts.hash_ops } else { 0 },
         });
         let mut shape = SemTraceShape {
             region_lane_vars,
@@ -5025,7 +5046,19 @@ impl SemVmProgram {
     /// transparent backends commit; [`Self::prove`] also takes it, perhaps edited, as a
     /// [`SemProveInput::PlainTable`]. A table for [`SemOuterLabPolicy`] is assembled with `outerlab`.
     pub fn assemble_plain_table(&self, exec: &SemExecution, outerlab: bool) -> Result<SemPlainTable, SemVmError> {
-        let shape = self.compute_shape(exec, false, outerlab);
+        self.assemble_in(exec, self.compute_shape(exec, false, outerlab))
+    }
+
+    /// The table of `exec` in the shape of a run with the counts `room`, none of which `exec` exceeds: runs of many lengths in one
+    /// shape, so that one key checks the proofs of all. The rest of the room is padding, as the rest of a power of two is.
+    pub fn assemble_with_room(&self, exec: &SemExecution, room: &SemTileCounts) -> Result<SemPlainTable, SemVmError> {
+        if !SemTileCounts::of(exec).fits(room) {
+            return Err(SemVmError::Prove("a run larger than the room for it".into()));
+        }
+        self.assemble_in(exec, self.shape_of(room, true, false, false))
+    }
+
+    fn assemble_in(&self, exec: &SemExecution, shape: SemTraceShape) -> Result<SemPlainTable, SemVmError> {
         let entry = self.entry_system(false);
         let layout = self.build_plain_layout(&shape)?;
         let mut words = vec![0u64; layout.words()];
@@ -5319,7 +5352,7 @@ impl SemVmProgram {
         let mut rng = XofRng::from_seed(seed);
         let mut words = assembled.words;
         fill_intmul_mask(&layout, &shape, &mut words, &mut rng)?;
-        let mut t = BinTranscript::new(PROTOCOL_BINPCS);
+        let mut t = policy.transcript();
         let stmt_bytes = self.statement_bytes(stmt, &shape);
         let mut sp = SlabProver::commit_with_params(layout.clone(), words, pcs_params, &stmt_bytes, &mut t)
             .map_err(|e| SemVmError::Prove(format!("commit: {e:?}")))?;
@@ -5346,8 +5379,7 @@ impl SemVmProgram {
         policy: &SemBinPcsPolicy,
         proof: &SemVmBinPcsProof,
     ) -> Result<BinTranscript, SemVmError> {
-        let (bound, claims, state) = self.binpcs_opening_bound(stmt, policy, proof)?;
-        let mut t = BinTranscript::from_aligned_state(state);
+        let (bound, claims, mut t) = self.before_opening(stmt, policy, proof)?;
         verify_traced("opening", || dsig_binfield::pcs::verify_bound(&bound, &proof.opening.commitment, &claims, &proof.opening.pcs, &mut t))
             .map_err(|e| SemVmError::Opening(format!("{:?}", dsig_slab::OpeningError::from(e))))?;
         Ok(t)
@@ -5362,11 +5394,25 @@ impl SemVmProgram {
         policy: &SemBinPcsPolicy,
         proof: &SemVmBinPcsProof,
     ) -> Result<(dsig_binfield::pcs::BoundStatement, Vec<(Vec<BinExt>, BinExt)>, DuplexState), SemVmError> {
+        if policy.keccak {
+            return Err(SemVmError::Opening("a Keccak transcript has no duplex state".into()));
+        }
+        let (bound, claims, t) = self.before_opening(stmt, policy, proof)?;
+        Ok((bound, claims, *t.state()))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn before_opening(
+        &self,
+        stmt: &SemVmStatement,
+        policy: &SemBinPcsPolicy,
+        proof: &SemVmBinPcsProof,
+    ) -> Result<(dsig_binfield::pcs::BoundStatement, Vec<(Vec<BinExt>, BinExt)>, BinTranscript), SemVmError> {
         let shape = &proof.trace_shape;
         self.validate_shape(shape, false)?;
         let layout = self.build_plain_layout(shape)?;
         let pcs_params = policy.params(&layout).map_err(SemVmError::Opening)?;
-        let mut t = BinTranscript::new(PROTOCOL_BINPCS);
+        let mut t = policy.transcript();
         let stmt_bytes = self.statement_bytes(stmt, shape);
         let mut sv = verify_traced("bind", || SlabVerifier::new_with_params(layout.clone(), &proof.opening.commitment, pcs_params, &stmt_bytes, &mut t))
             .map_err(|e| SemVmError::Opening(format!("{e:?}")))?;
@@ -5375,7 +5421,24 @@ impl SemVmProgram {
         let claims = verify_traced("claim_batch", || sv.opening_claims(&proof.opening, &mut t)).map_err(|e| SemVmError::Opening(format!("{e:?}")))?;
         assert!(t.is_aligned(), "opening_claims leaves the transcript aligned");
         crate::transparent_child::opening_starts(&t, &claims);
-        Ok((sv.bound_statement().clone(), claims, *t.state()))
+        Ok((sv.bound_statement().clone(), claims, t))
+    }
+
+    /// Of a proof under [`SemBinPcsPolicy::keccak`], for an L1 program: its opening's parameters, and where in its transcript the
+    /// statement's words ([`SemVmStatement`]) and the root are.
+    pub(crate) fn keccak_form(
+        &self,
+        stmt: &SemVmStatement,
+        policy: &SemBinPcsPolicy,
+        proof: &SemVmBinPcsProof,
+    ) -> Result<(BinPcsParams, usize, usize), SemVmError> {
+        let layout = self.build_plain_layout(&proof.trace_shape)?;
+        let params = policy.params(&layout).map_err(SemVmError::Opening)?;
+        // The format word, the context, the two descriptors (`TransparentChild::header_parts`).
+        let at = 2 + PROTOCOL_KECCAK.len().div_ceil(8) + params.descriptor_words().len() + layout.descriptor_words().len();
+        let bytes = self.statement_bytes(stmt, &proof.trace_shape).len();
+        let program = self.book_digest().len() / 8 + 2;
+        Ok((params, at + 1 + program, at + 1 + bytes.div_ceil(8)))
     }
 
     /// Everything [`Self::verify`] checks under a [`SemBinPcsPolicy`] before the table's one
@@ -7091,13 +7154,16 @@ pub struct SemBinPcsPolicy {
     /// Where the proof goes, which picks `target`'s row (`BinPcsParams::for_destination`).
     pub dest: Destination,
     pub encoding: OpeningEncoding,
+    /// Keccak-256 for the transcript and the trees, which a chain computes natively, and a shape of opening whose field work is
+    /// small ([`Self::keccak`]).
+    keccak: bool,
 }
 
 impl SemBinPcsPolicy {
     /// `target`'s row for `dest` under [`OpeningEncoding::Merged`], for proofs a native verifier
     /// reads.
     pub fn new(target: BinTarget, dest: Destination) -> Self {
-        Self { target, dest, encoding: OpeningEncoding::Merged }
+        Self { target, dest, encoding: OpeningEncoding::Merged, keccak: false }
     }
 
     /// The same target under `encoding` ([`OpeningEncoding::CanopyPaths`] for proofs a program
@@ -7106,8 +7172,34 @@ impl SemBinPcsPolicy {
         Self { encoding, ..self }
     }
 
+    /// For a program on a chain that hashes natively and has no field instructions: `dsig_solana_wire::semvm` checks these proofs. A
+    /// receiver of either kind refuses the other.
+    pub fn keccak(target: BinTarget) -> Self {
+        Self { keccak: true, ..Self::new(target, Destination::Chain) }
+    }
+
+    fn transcript(&self) -> BinTranscript {
+        if self.keccak { BinTranscript::new_evm(PROTOCOL_KECCAK) } else { BinTranscript::new(PROTOCOL_BINPCS) }
+    }
+
+    /// Hashing costs such a verifier next to nothing beside a product, so the final polynomial is small and the trees are many: at rate
+    /// `2^-4`, folds of 5 and then mostly 3 or 4 variables down to 6. The queries are the accounting's for the target.
+    fn keccak_params(bit_vars: usize, target: BinTarget) -> Result<BinPcsParams, String> {
+        const FINAL: usize = 6;
+        const GRINDING: u32 = 20;
+        let left = bit_vars.checked_sub(6 + FINAL + 5 + 2).ok_or("a table too small for a chain's opening")? + 2;
+        let trees = (left / 3).max(left.div_ceil(4));
+        let folds = (0..trees).map(|i| left / trees + usize::from(i < left % trees)).collect();
+        BinPcsParams::new_with_schedule(bit_vars, 4, [vec![5], folds].concat(), FINAL, target, GRINDING)
+            .map(BinPcsParams::with_keccak_merkle)
+            .map_err(|e| format!("params: {e:?}"))
+    }
+
     /// The opening parameters of a table with this layout.
-    fn params(&self, layout: &Layout) -> Result<BinPcsParams, String> {
+    pub(crate) fn params(&self, layout: &Layout) -> Result<BinPcsParams, String> {
+        if self.keccak {
+            return Self::keccak_params(layout.committed_vars(), self.target);
+        }
         Ok(BinPcsParams::for_destination(layout.committed_vars(), self.target, self.dest)
             .map_err(|e| format!("params: {e:?}"))?
             .with_encoding(self.encoding))

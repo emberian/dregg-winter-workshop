@@ -387,8 +387,9 @@ pub const fn mul_x5_u64(x: u64) -> u64 {
 /// Pre-logged fixed `GF2_64` multiplier storing the 9 Karatsuba `T_4` pre-shifted byte offsets
 /// (`36 B`, zero `nz` masks because `LOG16[0] = 2 * ZERO_LOG_IDX` handles zero automatically!).
 #[derive(Clone, Copy, Debug)]
+#[repr(transparent)]
 pub struct PreMulGf64 {
-    logs: [u32; 9],
+    pub(crate) logs: [u32; 9],
 }
 
 impl PreMulGf64 {
@@ -1090,7 +1091,7 @@ fn translate4([a, b, c, d]: [u64; 4]) -> [u64; 4] {
 // A quartic A = R + e*S with deg(R)<4 and S=Y⁴+Y. S vanishes
 // on GF(4) and is w on t+GF(4). The ninth value is A at infinity.
 #[inline(always)]
-fn ext5_forms(Ext5([a, b, c, d, e]): Ext5) -> [u64; 9] {
+pub(crate) fn ext5_forms(Ext5([a, b, c, d, e]): Ext5) -> [u64; 9] {
     let r = [a, b ^ e, c, d];
     let [u, v, x, y] = eval4(r);
     let mut shifted = translate4(r);
@@ -1104,7 +1105,7 @@ fn ext5_forms(Ext5([a, b, c, d, e]): Ext5) -> [u64; 9] {
 // Q=(1+w)*(translated+R)+w*h. Reduction is especially cheap here:
 // Y*S=1 and S²=1+Y³ modulo Y⁵+Y²+1.
 #[inline(always)]
-fn ext5_combine([a, b, c, d, e, f, g, h, top]: [u64; 9]) -> Ext5 {
+pub(crate) fn ext5_combine([a, b, c, d, e, f, g, h, top]: [u64; 9]) -> Ext5 {
     let r = interp4([a, b, c, d]);
     let shifted = translate4(interp4([e, f, g, h]));
     let mut q: [u64; 4] = core::array::from_fn(|i| {
