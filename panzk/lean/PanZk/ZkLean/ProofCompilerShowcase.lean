@@ -452,9 +452,38 @@ def showcaseRawCert : TyCert :=
     | none => cval
   | none => .lit 0
 
+-- Quotation supplies only data. The two equality proofs check inference
+-- and scaffolding elimination once each, then replay and lowering can use
+-- shared constructor terms. Keep the large reductions sequential.
+set_option Elab.async false
+set_option maxRecDepth 10000
+set_option maxHeartbeats 350000
+
+deriving instance Lean.ToExpr for Level
+deriving instance Lean.ToExpr for Lit
+deriving instance Lean.ToExpr for Expr
+deriving instance Lean.ToExpr for ConvCert, TyCert
+
+private def rawLiteral : TyCert := by_elab return Lean.toExpr showcaseRawCert
+private def trimmedLiteral : TyCert := by_elab
+  return Lean.toExpr (elimScaffolding showcaseTCtx [] showcaseRawCert)
+
+-- Feed a closed reflexivity proof to the kernel once, without first
+-- normalizing both terms in the elaborator as well.
+local elab "check_cert" : tactic =>
+  Lean.Elab.Tactic.closeMainGoalUsing `check_cert fun target _ => do
+    let some (_, _, rhs) := target.eq? | throwError "expected equality"
+    let proof ← Lean.Meta.mkEqRefl rhs
+    return Lean.mkConst (← Lean.Meta.mkAuxLemma [] target proof)
+
+private theorem raw_eq_literal : showcaseRawCert = rawLiteral := by check_cert
+private theorem elim_eq_literal : elimScaffolding showcaseTCtx [] rawLiteral = trimmedLiteral := by
+  check_cert
+
 theorem showcase_raw_valid :
     checkTy showcaseTCtx [] showcaseRawCert = some (showcaseRawProof, showcaseMultiBranchGoal) := by
-  decide
+  simp only [raw_eq_literal]
+  decide +kernel
 
 /-- Pure CIC 3-pass compiled certificate (Passes 1 + 2 + 3 ONLY, `ReflectionCutTable.empty`). -/
 def showcaseCompiledPureCic : CompiledCert :=
@@ -464,8 +493,102 @@ def showcaseCompiledPureCic : CompiledCert :=
 def showcaseCompiledFull4Pass : CompiledCert :=
   compileTyCertWith showcaseTCtx peanoAdd_reflectionCutTable showcaseRawCert showcaseMultiBranchGoal
 
-set_option maxRecDepth 200000 in
-set_option maxHeartbeats 2000000 in
+private def tally (ns : List CompiledNode) :=
+  ns.foldl (fun acc n => acc + compiledNodeCost n) 0
+
+private theorem tally_add (ns : List CompiledNode) (n : CompiledNode) :
+    tally (ns ++ [n]) = tally ns + n.rule.cost := by
+  unfold tally; rw [List.foldl_append]; rfl
+
+-- Each application in the baseline pays for its explicit spine argument
+-- as well as the source rule and its conversions. In particular the
+-- structural certificate cost is a lower bound, even with a nonempty DAG.
+private theorem lowerBound (env : TCtx) (c : TyCert) :
+    ∀ (Γ : LCtx) (acc : List CompiledNode) (result : List CompiledNode × Nat),
+      lowerBaselineDag env Γ c acc = some result →
+      tally acc + tyCertCost c ≤ tally result.1 := by
+  induction c using TyCert.rec (motive_1 := fun _ => True) <;> try trivial
+  all_goals
+    intro Γ acc res h
+    simp only [lowerBaselineDag, Option.bind_eq_bind, Option.bind] at h
+    repeat' first | contradiction | (split at h <;> try dsimp only at h)
+    obtain rfl := Option.some.inj h
+    simp only [tally_add, tyCertCost, CompiledRule.cost, SpineCert.cost, SortJoinCert.cost,
+      SpineArg.cost, GuidedJoinCert.cost, List.foldl_cons, List.foldl_nil, List.isEmpty,
+      Bool.and_self, ↓reduceIte]
+    grind only
+
+private theorem rawBound (env : TCtx) (c : TyCert) (pf T : Expr)
+    (hc : checkTy env [] c = some (pf, T)) :
+    tyCertCost c ≤ compiledCertCost (rawBaselineCert env c) := by
+  obtain ⟨steps, i, _, hl, _⟩ := lowerBaselineDag_complete env (.empty env) c [] pf T [] [] hc rfl
+  unfold rawBaselineCert
+  rw [hl]
+  change tyCertCost c ≤ tally steps
+  simpa only [show tally [] = 0 from rfl, Nat.zero_add] using lowerBound env c [] [] _ hl
+
+-- Test just the proposed optimized DAG. Neither baseline needs to be
+-- materialized: every baseline node pays at least its source cost.
+private def candidateOK (env : TCtx) (cuts : ReflectionCutTable env) (c : TyCert)
+    (T : Expr) (factor limit : Nat) : Bool :=
+  match lowerOptimizedDag env cuts (tyCertCost c + 4) [] c [] with
+  | none => false
+  | some (steps, root) =>
+    let D := quotientPropDagWith env cuts [] ⟨steps, root⟩ T
+    ChecksCompiledCertWith env cuts [] D T && decide (D.steps.length ≤ limit) &&
+      decide (factor * compiledCertCost D ≤ tyCertCost c)
+
+-- The optimizer compares its candidate against either the original or
+-- the trimmed baseline. Both dominate the trimmed certificate cost.
+-- Name the output explicitly so applying the lemma never compares two
+-- concrete compiler calls underneath Nat multiplication.
+private theorem compile_bounds (env : TCtx) (cuts : ReflectionCutTable env)
+    (c : TyCert) (pf T : Expr) (out : CompiledCert)
+    (hout : out = compileTyCertWith env cuts c T)
+    (factor limit : Nat) (hf : 1 ≤ factor)
+    (hc : checkTy env [] c = some (pf, T))
+    (ok : candidateOK env cuts (elimScaffolding env [] c) T factor limit = true) :
+    ChecksCompiledCertWith env cuts [] out T = true ∧ out.steps.length ≤ limit ∧
+    factor * compiledCertCost out ≤ compiledCertCost (rawBaselineCert env c) := by
+  subst out
+  refine ⟨compileTyCertWith_complete env cuts c pf T hc, ?_⟩
+  let c' := elimScaffolding env [] c
+  obtain ⟨pf', hc', _⟩ := elimScaffolding_preserves_typing env [] c pf T hc
+  have hraw : tyCertCost c' ≤ compiledCertCost (rawBaselineCert env c) :=
+    Nat.le_trans (elimScaffolding_cost_nonincreasing env [] c) (rawBound env c pf T hc)
+  have helim := rawBound env c' pf' T hc'
+  let best := if compiledCertCost (rawBaselineCert env c') ≤ compiledCertCost (rawBaselineCert env c) &&
+      ChecksCompiledCertWith env cuts [] (rawBaselineCert env c') T then rawBaselineCert env c'
+    else rawBaselineCert env c
+  have hbest : tyCertCost c' ≤ compiledCertCost best := by unfold best; split <;> assumption
+  unfold candidateOK at ok
+  split at ok
+  · contradiction
+  · rename_i steps root hl
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at ok
+    let D := quotientPropDagWith env cuts [] ⟨steps, root⟩ T
+    have hle : compiledCertCost D ≤ compiledCertCost best :=
+      Nat.le_trans (Nat.le_mul_of_pos_left _ hf) (Nat.le_trans ok.2 hbest)
+    have heq : compileBeforeExact env cuts c T = D := by
+      unfold compileBeforeExact
+      dsimp only
+      rw [hl]
+      apply ite_eq_left
+      rw [Bool.and_eq_true, decide_eq_true_eq]
+      exact ⟨hle, ok.1.1⟩
+    unfold compileTyCertWith
+    rw [heq]
+    have hb := shareExact_bounds env cuts D
+    exact ⟨Nat.le_trans hb.2 ok.1.2,
+      Nat.le_trans (Nat.mul_le_mul_left factor hb.1) (Nat.le_trans ok.2 hraw)⟩
+
+private theorem pureOk : candidateOK showcaseTCtx (.empty showcaseTCtx)
+    trimmedLiteral showcaseMultiBranchGoal 4 (tyCertCost trimmedLiteral) = true := by
+  decide +kernel
+
+private theorem fullOk : candidateOK showcaseTCtx peanoAdd_reflectionCutTable
+    trimmedLiteral showcaseMultiBranchGoal 10 6 = true := by decide +kernel
+
 /-- **Constructive Showcase Theorem #1 (`showcase_pure_cic_shrink_ge_4x`):**
 Even WITHOUT `CertCut` reflection (`ReflectionCutTable.empty`), Passes 1 + 2 + 3 (`elimScaffolding` +
 `quotientPropDag` + Necula `LF_i` `SpineCert` + `GuidedJoinCert`) shrink the 812-step (`cost = 2897`)
@@ -475,39 +598,30 @@ theorem showcase_pure_cic_shrink_ge_4x :
     ChecksCompiledCert showcaseTCtx [] showcaseCompiledPureCic showcaseMultiBranchGoal = true ∧
     4 * compiledCertCost showcaseCompiledPureCic ≤
       compiledCertCost (rawBaselineCert showcaseTCtx showcaseRawCert) := by
-  have hc : ChecksCompiledCert showcaseTCtx [] showcaseCompiledPureCic showcaseMultiBranchGoal = true :=
-    compileTyCertWith_complete showcaseTCtx (ReflectionCutTable.empty showcaseTCtx)
-      showcaseRawCert showcaseRawProof showcaseMultiBranchGoal showcase_raw_valid
-  have hle : Nat.ble (4 * compiledCertCost (compileBeforeExact showcaseTCtx
-      (.empty showcaseTCtx) showcaseRawCert showcaseMultiBranchGoal))
-      (compiledCertCost (rawBaselineCert showcaseTCtx showcaseRawCert)) = true := by decide
-  exact ⟨hc, Nat.le_trans (Nat.mul_le_mul_left _ (shareExact_bounds _ _ _).1)
-    (Nat.le_of_ble_eq_true hle)⟩
+  have ok : candidateOK showcaseTCtx (.empty showcaseTCtx)
+      (elimScaffolding showcaseTCtx [] showcaseRawCert) showcaseMultiBranchGoal
+      4 (tyCertCost trimmedLiteral) = true := by
+    simp only [raw_eq_literal, elim_eq_literal]
+    exact pureOk
+  have h := compile_bounds showcaseTCtx (.empty showcaseTCtx) showcaseRawCert
+    showcaseRawProof showcaseMultiBranchGoal showcaseCompiledPureCic rfl
+    4 (tyCertCost trimmedLiteral) (by decide) showcase_raw_valid ok
+  exact ⟨h.1, h.2.2⟩
 
-set_option maxRecDepth 200000 in
-set_option maxHeartbeats 2000000 in
-/-- **Constructive Showcase Theorem #2 (`showcase_full_4pass_shrink_ge_10x`):**
-With all 4 passes active (`elimScaffolding` + `quotientPropDag` + `LF_i` `SpineCert` + `CertCut`),
-the 812-step (`cost = 2897`) 4-branch + Peano arithmetic proof shrinks by **`> 480×`** (down to
-`4` DAG nodes total: `1` `CertCut` for `Q`, `1` `Const And.intro`, `1` shared `LF_i` spine for
-`And Q Q`, and `1` `LF_i` spine for `And (And Q Q) (And Q Q)`!) and passes `ChecksCompiledCertWith`! -/
+/-- With the Peano reflection cut the compiler checks the four-branch
+derivation and returns at most six steps, with at least tenfold savings
+relative to the unoptimized DAG. -/
 theorem showcase_full_4pass_shrink_ge_10x :
     ChecksCompiledCertWith showcaseTCtx peanoAdd_reflectionCutTable []
       showcaseCompiledFull4Pass showcaseMultiBranchGoal = true ∧
     showcaseCompiledFull4Pass.steps.length ≤ 6 ∧
     10 * compiledCertCost showcaseCompiledFull4Pass ≤
       compiledCertCost (rawBaselineCert showcaseTCtx showcaseRawCert) := by
-  have hc : ChecksCompiledCertWith showcaseTCtx peanoAdd_reflectionCutTable []
-      showcaseCompiledFull4Pass showcaseMultiBranchGoal = true :=
-    compileTyCertWith_complete showcaseTCtx peanoAdd_reflectionCutTable
-      showcaseRawCert showcaseRawProof showcaseMultiBranchGoal showcase_raw_valid
-  have hlen : Nat.ble (compileBeforeExact showcaseTCtx peanoAdd_reflectionCutTable
-      showcaseRawCert showcaseMultiBranchGoal).steps.length 6 = true := by decide
-  have hle : Nat.ble (10 * compiledCertCost (compileBeforeExact showcaseTCtx
-      peanoAdd_reflectionCutTable showcaseRawCert showcaseMultiBranchGoal))
-      (compiledCertCost (rawBaselineCert showcaseTCtx showcaseRawCert)) = true := by decide
-  exact ⟨hc, Nat.le_trans (shareExact_bounds _ _ _).2 (Nat.le_of_ble_eq_true hlen),
-    Nat.le_trans (Nat.mul_le_mul_left _ (shareExact_bounds _ _ _).1) (Nat.le_of_ble_eq_true hle)⟩
+  refine compile_bounds showcaseTCtx peanoAdd_reflectionCutTable showcaseRawCert
+    showcaseRawProof showcaseMultiBranchGoal showcaseCompiledFull4Pass rfl
+    10 6 (by decide) showcase_raw_valid ?_
+  simp only [raw_eq_literal, elim_eq_literal]
+  exact fullOk
 
 end Showcase
 
