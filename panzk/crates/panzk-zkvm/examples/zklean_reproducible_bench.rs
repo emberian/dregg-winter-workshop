@@ -37,6 +37,11 @@
 //!     --no-opt                                     prove the derivation without `ProofCompiler`
 //!     --env cone                                   each environment holds the declaration's own cone,
 //!                                                  not the whole prefix of the file
+//!     --rows A..B                                  native pass over rows A..B only (the rest: not run)
+//!     --skip-file <path>                           declarations not to attempt, one name a line: a
+//!                                                  declaration whose check outgrows the memory cap stops
+//!                                                  the whole run, so it is listed here and counted failed
+//!     --trace-rows                                 print each row as its check starts
 //!     --axioms declared                            admit every `#AX` of the file by its type (public
 //!                                                  assumptions of each environment root); default: the
 //!                                                  three standard axioms only
@@ -93,6 +98,9 @@ struct Cli {
     no_opt: bool,
     declared_axioms: bool,
     cone_env: bool,
+    rows: Option<(usize, usize)>,
+    skip: Vec<String>,
+    trace_rows: bool,
 }
 
 fn parse_cli() -> Cli {
@@ -116,6 +124,9 @@ fn parse_cli() -> Cli {
         no_opt: false,
         declared_axioms: false,
         cone_env: false,
+        rows: None,
+        skip: Vec::new(),
+        trace_rows: false,
     };
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -176,6 +187,17 @@ fn parse_cli() -> Cli {
             }
             "--tsv" => cli.tsv = args.next().map(PathBuf::from),
             "--no-opt" => cli.no_opt = true,
+            "--rows" => {
+                let s = args.next().expect("--rows A..B");
+                let (a, b) = s.split_once("..").expect("--rows A..B");
+                cli.rows = Some((a.parse().unwrap_or(0), b.parse().unwrap_or(usize::MAX)));
+            }
+            "--skip-file" => {
+                let p = args.next().expect("--skip-file <path>");
+                let txt = fs::read_to_string(&p).unwrap_or_else(|e| panic!("failed to read {p}: {e}"));
+                cli.skip.extend(txt.lines().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned));
+            }
+            "--trace-rows" => cli.trace_rows = true,
             "--env" => match args.next().as_deref() {
                 Some("cone") => cli.cone_env = true,
                 Some("prefix") => cli.cone_env = false,
@@ -1426,6 +1448,7 @@ fn run_regime_cone(file: &LeanExportFile, cli: &Cli) {
     };
 
     // ---- Native pass ----
+    let skip: HashSet<&str> = cli.skip.iter().map(String::as_str).collect();
     let n_workers = env::var("DSIG_THREADS")
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
@@ -1450,6 +1473,19 @@ fn run_regime_cone(file: &LeanExportFile, cli: &Cli) {
                         let lvls = vec![0u64; n_lp];
                         let di = rows[r].0;
                         let mut res = Err(String::new());
+                        if cli.rows.is_some_and(|(a, b)| r < a || r >= b) {
+                            local.push((r, Err("not run: outside --rows".to_owned())));
+                            done_cnt.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                        if skip.contains(name.as_str()) {
+                            local.push((r, Err("not attempted: its check outgrew the memory cap (--skip-file)".to_owned())));
+                            done_cnt.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                        if cli.trace_rows {
+                            println!("  [cone start] {r} {name}");
+                        }
                         if cli.cone_env {
                             let sub = file.restricted_to(&keep_of(di));
                             res = cone_native_once(&sub, name, &lvls, policy, true);
