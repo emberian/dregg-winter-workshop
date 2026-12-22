@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! A span of consecutive Solana slots under ONE certificate (prototype): the blocks' shared fields
-//! and proofs as one object with one byte form (`SPANRCP2`), and one receiver.
+//! and proofs as one object with one byte form (`SPANRCP3`), and one receiver.
 //!
 //! A bank hash is `SHA-256` of an inner hash and the bank's lattice vector, and the inner hash is
 //! `SHA-256(parent bank hash ‖ signature count ‖ last blockhash)`: a bank hash commits to its
@@ -18,7 +18,10 @@
 //!   count ([`super::batch_layouts`]);
 //! * ONE seam proof ([`super::seam`]) when some block's bank step reads old account images from the
 //!   records an earlier block's step wrote instead of hashing them again: most of a slot's accounts
-//!   were written by the slot before it.
+//!   were written by the slot before it;
+//! * optionally ONE conservation section over its blocks ([`super::partial_zk`]): accounts opened across
+//!   each block and the steps of Solana's builtin programs that explain their change, with one proof for
+//!   all the steps.
 //!
 //! [`SpanReceiver::receive_bytes`] reads the bytes (a receipt that is not exactly one is refused
 //! there), then runs the receiver `Solana.SpanReceipt.receive` (`panzk/lean/Solana/SpanReceive.lean`)
@@ -57,7 +60,7 @@ use dsig_sidecar::fields::{Fp25519, FpBls381};
 use dsig_sidecar::sidecar::{Sidecar, SidecarProof};
 #[cfg(feature = "lean-native")]
 use dsig_slab::slab_circuit::{ExtraClaims, verify_slab_circuit_transparent_with_claims};
-use dsig_slab::slab_circuit::{LoadedSlabCircuit, SlabCircuitTransparentProof, begin_slab_circuit_transparent};
+use dsig_slab::slab_circuit::{CommittedSlabTable, LoadedSlabCircuit, SlabCircuitTransparentProof, begin_slab_circuit_transparent};
 
 #[cfg(feature = "lean-native")]
 use super::rust_receive::rust_span_receive;
@@ -65,11 +68,18 @@ use super::rust_receive::rust_span_receive;
 use super::seam::{SeamTable, verify_seam};
 #[cfg(feature = "lean-native")]
 use super::{BANK_WORDS, Lap, lean_step_key};
+#[cfg(feature = "lean-native")]
+use super::account_proof::BankTable;
+#[cfg(feature = "lean-native")]
+use super::partial_zk::{BlockView, PartialVerifyStats, SeenAccount};
+#[cfg(feature = "lean-native")]
+use dsig_slab::slab::Claim;
+use super::partial_zk::{AccountChange, BlockData, HeldAccounts, PartialExecProof, ProvedBlock, Section, extract_conservation, parse_sbnk_v2_changes};
 use super::seam::{Pick, RecordWindow, SeamProof, SeamStep, prove_seam};
-use super::{BankKey, BankRecords, CONTEXT, Capture, Held, Level, SIGNATURE_BYTES, Statement, batch_layouts, entries_from_capture, hash_to_g2};
+use super::{BankKey, BankRecords, CONTEXT, ChangeRecords, Capture, Held, Level, SIGNATURE_BYTES, Statement, batch_layouts, entries_from_capture, hash_to_g2};
 
 /// The tag a span receipt's bytes begin with.
-const SPAN_TAG: &[u8; 8] = b"SPANRCP2";
+const SPAN_TAG: &[u8; 8] = b"SPANRCP3";
 
 /// One signature as the batches take it: signer, signature, message.
 pub type Signature = ([u8; 32], [u8; 64], Vec<u8>);
@@ -97,6 +107,8 @@ pub struct SpanReceipt<L: Level> {
     /// That the old images some blocks' bank steps read are the records earlier blocks' steps wrote
     /// ([`super::seam`]); `None` when every step opens its own.
     pub seam: Option<SeamProof>,
+    /// The conservation section over the span's blocks.
+    pub partial: Option<PartialExecProof>,
     pub epoch: SidecarProof<L::Bls>,
     pub cert: BlsCertificateProof<L::Bls>,
     pub sigs: Vec<SidecarProof<L::Ed>>,
@@ -127,6 +139,7 @@ pub struct SpanParts<'a> {
     pub tip_shape: &'a [u8],
     pub tip_bank: &'a [u8],
     pub seam: &'a [u8],
+    pub partial: &'a [u8],
 }
 
 /// The fewest bytes of a link: its bank hash and the three length words of its other parts.
@@ -143,7 +156,7 @@ impl<'a> SpanParts<'a> {
             r.part(n).ok_or(format!("span: the {what} passes the end"))
         }
         let mut r = Reader::new(bytes);
-        r.tag(SPAN_TAG).ok_or("span: not SPANRCP2")?;
+        r.tag(SPAN_TAG).ok_or("span: not SPANRCP3")?;
         let level = r.count().and_then(|l| u8::try_from(l).ok()).ok_or("span: no level word")?;
         let signatures = r.count().ok_or("span: no signature count")?;
         let n = r.count_within(usize::MAX, LINK_BYTES).ok_or("span: the link count passes the end")?;
@@ -167,8 +180,9 @@ impl<'a> SpanParts<'a> {
         let tip_shape = part(&mut r, "tip's bank shape")?;
         let tip_bank = part(&mut r, "tip's bank proof")?;
         let seam = part(&mut r, "seam proof")?;
-        r.finish().ok_or("span: bytes after the seam proof")?;
-        Ok(SpanParts { level, signatures, links, tip, epoch, cert, sigs, tip_shape, tip_bank, seam })
+        let partial = part(&mut r, "conservation section")?;
+        r.finish().ok_or("span: bytes after the conservation section")?;
+        Ok(SpanParts { level, signatures, links, tip, epoch, cert, sigs, tip_shape, tip_bank, seam, partial })
     }
 
     /// The bytes [`Self::read`] reads these parts from (a link's bank hash is 32 bytes).
@@ -199,6 +213,7 @@ impl<'a> SpanParts<'a> {
         part(&mut w, self.tip_shape);
         part(&mut w, self.tip_bank);
         part(&mut w, self.seam);
+        part(&mut w, self.partial);
         w.finish()
     }
 
@@ -214,6 +229,7 @@ impl<'a> SpanParts<'a> {
             signatures: self.sigs.iter().map(|s| s.len()).sum(),
             banks: self.links.iter().map(|l| l.proof.len()).chain([self.tip_bank.len()]).collect(),
             seam: self.seam.len(),
+            partial: self.partial.len(),
         };
         SpanBytes { frame: total - b.total(), ..b }
     }
@@ -245,21 +261,22 @@ pub struct SpanBytes {
     pub signatures: usize,
     pub banks: Vec<usize>,
     pub seam: usize,
+    pub partial: usize,
 }
 
 impl SpanBytes {
     pub fn total(&self) -> usize {
-        self.frame + self.links + self.tip + self.shapes + self.epoch + self.certificate + self.signatures + self.banks.iter().sum::<usize>() + self.seam
+        self.frame + self.links + self.tip + self.shapes + self.epoch + self.certificate + self.signatures + self.banks.iter().sum::<usize>() + self.seam + self.partial
     }
 }
 
 impl<L: Level> SpanReceipt<L> {
-    /// The receipt's bytes (`SPANRCP2`, words little-endian): the tag, the level, the span's
+    /// The receipt's bytes (`SPANRCP3`, words little-endian): the tag, the level, the span's
     /// signature count, the link count and each link (bank hash 32, then its entries, bank shape
     /// and bank proof after their lengths), then after its length each of: the tip's shared
     /// fields, the epoch proof, the certificate proofs, the signature batches (their count
     /// first), the tip's bank shape and bank proof, the seam proof (of no bytes when no block reads an
-    /// earlier one's records). Each proof is its own wire form at the layout given.
+    /// earlier one's records), the conservation section (of no bytes when there is none). Each proof is its own wire form at the layout given.
     pub fn to_bytes(&self, epoch: &BlsEpoch, cert: &BlsCertificate, batches: &[&Sidecar<Fp25519>]) -> Vec<u8> {
         assert_eq!(batches.len(), self.sigs.len(), "one layout per signature batch");
         let sigs: Vec<Vec<u8>> = self.sigs.iter().zip(batches).map(|(p, sc)| p.to_bytes(sc)).collect();
@@ -280,6 +297,7 @@ impl<L: Level> SpanReceipt<L> {
             tip_shape: &self.tip_shape,
             tip_bank: &self.tip_bank.to_bytes(),
             seam: &self.seam.as_ref().map(SeamProof::to_bytes).unwrap_or_default(),
+            partial: &self.partial.as_ref().map(PartialExecProof::to_bytes).unwrap_or_default(),
         }
         .write()
     }
@@ -313,6 +331,10 @@ impl<L: Level> SpanReceipt<L> {
             seam: match parts.seam {
                 [] => None,
                 b => Some(SeamProof::from_bytes(b).ok_or("span: the seam proof does not decode")?),
+            },
+            partial: match parts.partial {
+                [] => None,
+                b => Some(PartialExecProof::from_bytes(b).map_err(|e| format!("span: {e}"))?),
             },
             epoch: SidecarProof::from_bytes(parts.epoch, &epoch.keys, true).ok_or("span: the epoch proof does not decode")?,
             cert: BlsCertificateProof::from_bytes(parts.cert, cert).ok_or("span: the certificate proofs do not decode")?,
@@ -356,6 +378,11 @@ impl SpanStatement {
     /// Every block's signatures in block order: what the batches are checked on.
     pub fn items(&self) -> impl Iterator<Item = &Signature> {
         self.links.iter().flat_map(|l| &l.items).chain(&self.tip.items)
+    }
+
+    /// Each block's signatures, in block order.
+    pub fn blocks_items(&self) -> impl Iterator<Item = &[Signature]> {
+        self.links.iter().map(|l| &l.items[..]).chain([&self.tip.items[..]])
     }
 
     /// The bank steps' public words in block order.
@@ -433,6 +460,8 @@ pub struct SpanMs {
     pub signatures: f64,
     /// Each block's bank step, in block order.
     pub banks: Vec<f64>,
+    /// The conservation section, after every proof.
+    pub partial: f64,
     /// The signature batches' layouts, built for the receipt's count.
     pub setup: f64,
     /// The whole receive but `setup`.
@@ -447,7 +476,7 @@ pub struct SpanMs {
 impl SpanMs {
     /// The parts added up, which is `wall` on one thread and the work done on several.
     pub fn work(&self) -> f64 {
-        self.decode + self.receive + self.keys.iter().sum::<f64>() + self.seam + self.epoch + self.certificate + self.signatures + self.banks.iter().sum::<f64>()
+        self.decode + self.receive + self.keys.iter().sum::<f64>() + self.seam + self.epoch + self.certificate + self.signatures + self.banks.iter().sum::<f64>() + self.partial
     }
 }
 
@@ -458,6 +487,10 @@ pub struct SpanReceived {
     pub statement: SpanStatement,
     pub ms: SpanMs,
     pub bytes: SpanBytes,
+    /// What the conservation section covers, when the receipt has one, and the mints and lookup tables it
+    /// opened ([`HeldAccounts::learn`]).
+    pub partial: Option<PartialVerifyStats>,
+    pub seen: Vec<SeenAccount>,
 }
 
 /// The receiver of spans at level `L`: what it holds, its proof layouts and the bank keys of the
@@ -465,6 +498,8 @@ pub struct SpanReceived {
 #[cfg(feature = "lean-native")]
 pub struct SpanReceiver<L: Level> {
     pub held: Held,
+    /// The mints and lookup tables a conservation section may read beside its own.
+    pub accounts: HeldAccounts,
     epoch: BlsEpoch,
     cert: BlsCertificate,
     /// The shapes of the last span's blocks with the keys computed from them, in block order: a span
@@ -492,6 +527,7 @@ impl<L: Level> SpanReceiver<L> {
     pub fn new(held: Held, ranks: usize) -> Result<Self, String> {
         Ok(SpanReceiver {
             held,
+            accounts: HeldAccounts::default(),
             epoch: BlsEpoch::new::<L::Bls>(ranks, L::PROFILE, Destination::Offchain).map_err(|e| format!("{e:?}"))?,
             cert: BlsCertificate::new::<L::Bls>(ranks, L::PROFILE, Destination::Offchain).map_err(|e| format!("{e:?}"))?,
             keys: Mutex::new(Vec::new()),
@@ -603,6 +639,8 @@ impl<L: Level> SpanReceiver<L> {
         let lapped = lap.next();
         (ms.seam, ms.instructions) = (lapped.0, ms.instructions + lapped.1);
         let all: Vec<&Signature> = st.items().collect();
+        // What each bank proof leaves for later openings of its words.
+        let claims: Vec<std::sync::OnceLock<Claim>> = keys.iter().map(|_| std::sync::OnceLock::new()).collect();
         // A check's ms: the bank step's, the batches', or the epoch's then the certificate's.
         let run = |check: Check| -> Result<(f64, f64), String> {
             let t = Instant::now();
@@ -627,8 +665,10 @@ impl<L: Level> SpanReceiver<L> {
                 }
                 Check::Bank(k) => {
                     let extra = seam.as_ref().map(|s| &s[k]);
-                    verify_slab_circuit_transparent_with_claims(&keys[k].circuit, pub_ios[k], CONTEXT, L::BANK, Destination::Offchain, proofs[k], extra)
-                        .map_err(|e| format!("bank step of block {k}: {e:?}"))?;
+                    let claim =
+                        verify_slab_circuit_transparent_with_claims(&keys[k].circuit, pub_ios[k], CONTEXT, L::BANK, Destination::Offchain, proofs[k], extra)
+                            .map_err(|e| format!("bank step of block {k}: {e:?}"))?;
+                    let _ = claims[k].set(claim);
                     Ok((ms(t), 0.0))
                 }
             }
@@ -666,8 +706,27 @@ impl<L: Level> SpanReceiver<L> {
             }
         }
         ms.instructions += lap.next().1;
+        let partial = match &r.partial {
+            None => None,
+            Some(section) => {
+                let views = st
+                    .blocks_items()
+                    .zip(&shapes)
+                    .zip(keys.iter().zip(&proofs).zip(claims))
+                    .map(|((items, shape), ((key, proof), claim))| {
+                        let words_claim = claim.into_inner().ok_or("a bank proof left no claim")?;
+                        let bank = BankTable { commitment: proof.opening.commitment.clone(), words_claim };
+                        Ok(BlockView { items, changes: BankRecords::changes(shape)?, circuit: &key.circuit, bank })
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
+                Some(section.verify::<L>(&views, st.tip.slot, &self.accounts)?)
+            }
+        };
+        let lapped = lap.next();
+        (ms.partial, ms.instructions) = (lapped.0, ms.instructions + lapped.1);
+        let seen = r.partial.map_or_else(Vec::new, |p| p.seen);
         ms.wall = begin.elapsed().as_secs_f64() * 1e3 - ms.setup;
-        Ok(SpanReceived { statement: st, ms, bytes })
+        Ok(SpanReceived { statement: st, ms, bytes, partial, seen })
     }
 }
 
@@ -739,7 +798,17 @@ pub struct SpanProver<L: Level> {
     pub banks: Vec<BankStep>,
     pub link_entries: Vec<Vec<u8>>,
     pub tip: Vec<u8>,
+    /// Every block's signatures and account changes, for a conservation section over them; and the mints
+    /// and lookup tables the receiver holds. Without them the receipt has no section.
+    pub accounts: Option<(Vec<BlockAccounts>, HeldAccounts)>,
     level: PhantomData<L>,
+}
+
+/// A block's signatures and its account changes in the order of their addresses
+/// ([`super::partial_zk::parse_sbnk_v2_changes`]).
+pub struct BlockAccounts {
+    pub items: Vec<Signature>,
+    pub changes: Vec<AccountChange>,
 }
 
 /// A span prove's wall ms by part: the epoch table, the certificate's witnesses and proof, the
@@ -755,6 +824,8 @@ pub struct SpanProveMs {
     pub banks: Vec<(f64, f64)>,
     /// The seam between the bank steps' commitments and their openings.
     pub seam: f64,
+    /// Finding the steps of the conservation section, then proving it.
+    pub partial: (f64, f64),
 }
 
 /// The bank hash a bank step records: its last eight public words, each a big-endian 32-bit word.
@@ -823,12 +894,53 @@ impl<L: Level> SpanProver<L> {
             (None, vec![None; pending.len()])
         };
         ms.seam = lap(t);
+        let changes: Vec<Vec<ChangeRecords>> = self.banks.iter().map(|b| BankRecords::changes(&b.shape)).collect::<Result<_, _>>()?;
+        let t = Instant::now();
+        let slot = u64::from_le_bytes(self.tip.get(..8).ok_or("the tip has no slot")?.try_into().unwrap());
+        let section = match &self.accounts {
+            None => Section::default(),
+            Some((blocks, held)) => {
+                if blocks.len() != pending.len() {
+                    return Err(format!("account changes of {} blocks for a span of {}", blocks.len(), pending.len()));
+                }
+                let blocks: Vec<BlockData<'_>> = blocks
+                    .iter()
+                    .zip(&changes)
+                    .zip(&pending)
+                    .map(|((b, changes), p)| BlockData { items: &b.items, accounts: &b.changes, changes, words: p.words() })
+                    .collect();
+                extract_conservation(&blocks, slot, held)?
+            }
+        };
+        ms.partial.0 = lap(t);
+        let mut tables: Vec<Option<CommittedSlabTable>> = Vec::new();
         let mut proofs = Vec::new();
         for (k, ((step, bank), extra)) in pending.into_iter().zip(hashes).zip(extra).enumerate() {
             let t = Instant::now();
-            proofs.push((bank, step.finish(extra.as_ref()).map_err(|e| format!("{e:?}"))?));
+            let (proof, table) = if section.blocks.is_empty() {
+                (step.finish(extra.as_ref()).map_err(|e| format!("{e:?}"))?, None)
+            } else {
+                let (proof, table) = step.finish_with_table(extra.as_ref()).map_err(|e| format!("{e:?}"))?;
+                (proof, Some(table))
+            };
+            proofs.push((bank, proof));
+            tables.push(table);
             ms.banks[k].1 += lap(t);
         }
+        let t = Instant::now();
+        let partial = match &self.accounts {
+            Some((blocks, held)) if !section.blocks.is_empty() => {
+                let blocks: Vec<ProvedBlock<'_>> = blocks
+                    .iter()
+                    .zip(&changes)
+                    .zip(&tables)
+                    .filter_map(|((b, changes), table)| Some(ProvedBlock { items: &b.items, changes, table: table.as_ref()? }))
+                    .collect();
+                Some(PartialExecProof::prove::<L>(section, &blocks, slot, held, rng)?)
+            }
+            _ => None,
+        };
+        ms.partial.1 = lap(t);
         let (_, tip_bank) = proofs.pop().ok_or("a span has a tip")?;
         let links = proofs
             .into_iter()
@@ -837,7 +949,7 @@ impl<L: Level> SpanProver<L> {
             .map(|(((bank, proof), b), entries)| SpanLink { bank, entries: entries.clone(), shape: b.shape.clone(), proof })
             .collect();
         let tip_shape = self.banks.last().ok_or("a span has a tip")?.shape.clone();
-        Ok((SpanReceipt { links, tip: self.tip.clone(), tip_shape, tip_bank, seam, epoch, cert, sigs }, ms))
+        Ok((SpanReceipt { links, tip: self.tip.clone(), tip_shape, tip_bank, seam, partial, epoch, cert, sigs }, ms))
     }
 }
 
@@ -901,6 +1013,22 @@ impl SpanCapture {
         Ok(out)
     }
 
+    /// What a conservation section over the span is made of: every block's signatures, and its account
+    /// changes from `block-<slot>.bank` (`SBNK` v2) under `sbnk`.
+    pub fn block_accounts(&self, sbnk: &std::path::Path) -> Result<Vec<BlockAccounts>, String> {
+        (self.first..=self.tip_slot())
+            .map(|slot| {
+                let wire = self.at(slot).read(&format!("consensus/solcap/mainnet/block-{slot}.wire"))?;
+                let bank = sbnk.join(format!("block-{slot}.bank"));
+                let bank = std::fs::read(&bank).map_err(|e| format!("{}: {e}", bank.display()))?;
+                Ok(BlockAccounts {
+                    items: ed25519::wire_signatures(&wire).ok_or(format!("block {slot}'s wire does not parse"))?,
+                    changes: parse_sbnk_v2_changes(&bank)?,
+                })
+            })
+            .collect()
+    }
+
     /// The span's prover: the epoch's key copies, the tip's certificate, every block's signatures
     /// in the batches for their total count, and every block's bank step.
     pub fn prover<L: Level>(&self) -> Result<SpanProver<L>, String> {
@@ -946,6 +1074,7 @@ impl SpanCapture {
             banks,
             link_entries,
             tip: tip.shared(&cert, |_, _| ())?,
+            accounts: None,
             level: PhantomData,
         })
     }
@@ -957,7 +1086,7 @@ mod tests {
     use crate::solana_slot::Standard128;
 
     fn parts<'a>(signatures: usize, links: Vec<LinkParts<'a>>, tip: &'a [u8], sigs: Vec<&'a [u8]>) -> SpanParts<'a> {
-        SpanParts { level: Standard128::tag(), signatures, links, tip, epoch: b"epoch", cert: b"", sigs, tip_shape: b"shape", tip_bank: b"bank step", seam: b"seam" }
+        SpanParts { level: Standard128::tag(), signatures, links, tip, epoch: b"epoch", cert: b"", sigs, tip_shape: b"shape", tip_bank: b"bank step", seam: b"", partial: b"section" }
     }
 
     /// A span's frame reads back to the parts it was written from, whatever their lengths (no
@@ -982,7 +1111,8 @@ mod tests {
             assert!(SpanParts::read(&bytes[..bytes.len() - 1]).is_err(), "the last byte removed");
             // Every word of the frame: the tag, the level, the signature count, the link count,
             // each link's three lengths, the lengths of the tip, the epoch and the certificate,
-            // the batch count and each batch's length, the tip's shape and bank proof, the seam.
+            // the batch count and each batch's length, the tip's shape and bank proof, the seam, the
+            // conservation section.
             let mut words = vec![0, 8, 16, 24];
             let mut at = 32;
             let length = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap()) as usize;
@@ -993,7 +1123,7 @@ mod tests {
                     at += 8 + length(at);
                 }
             }
-            for k in 0..3 + p.sigs.len() + 3 {
+            for k in 0..3 + p.sigs.len() + 4 {
                 if k == 3 {
                     words.push(at);
                     at += 8;
@@ -1019,7 +1149,7 @@ mod tests {
         let bytes = cases[0].write();
         let mut slot = bytes.clone();
         slot[..8].copy_from_slice(b"SLOTRCP2");
-        assert_eq!(SpanParts::read(&slot).unwrap_err(), "span: not SPANRCP2");
+        assert_eq!(SpanParts::read(&slot).unwrap_err(), "span: not SPANRCP3");
         let mut wide = bytes.clone();
         wide[8..16].copy_from_slice(&256u64.to_le_bytes());
         assert_eq!(SpanParts::read(&wide).unwrap_err(), "span: no level word");

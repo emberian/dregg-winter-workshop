@@ -178,7 +178,7 @@ fn binds_its_blocks<L: Level, Other: Level>() {
     refused("the signature count moved", &receiver, &with(&parts, |p| p.signatures -= 1), &["the span counts", "span:"]);
     let mut slot = bytes.clone();
     slot[..8].copy_from_slice(b"SLOTRCP2");
-    refused("a slot receipt's tag", &receiver, &slot, &["not SPANRCP2"]);
+    refused("a slot receipt's tag", &receiver, &slot, &["not SPANRCP3"]);
     refused("a byte appended", &receiver, &[&bytes[..], &[0]].concat(), &["span:"]);
 
     // The other level's receiver.
@@ -196,4 +196,68 @@ fn with<'a>(parts: &SpanParts<'a>, edit: impl FnOnce(&mut SpanParts<'a>)) -> Vec
     let mut p = parts.clone();
     edit(&mut p);
     p.write()
+}
+
+/// A conservation section over a span's blocks (`panzk_zkvm::solana_slot::partial_zk`): found in the blocks'
+/// account changes, proved with the span, and received with it; then the span with its section altered, taken
+/// out, or read by a receiver that holds other mints.
+///
+/// Inputs beside [`SpanCapture`]'s: `$SOLANA_SBNK_DIR/block-<slot>.bank` (`SBNK` v2) of the span's blocks and
+/// of those from `$SOLANA_FOLLOW_FROM` (the span's first by default), whose mints and lookup tables both sides
+/// hold.
+#[test]
+#[ignore = "reads captured mainnet slots; minutes"]
+fn span_receipt_carries_a_conservation_section() {
+    use panzk_zkvm::solana_slot::partial_zk::{HeldAccounts, PartialExecProof, parse_sbnk_v2_changes};
+    let span = capture();
+    let sbnk = PathBuf::from(std::env::var("SOLANA_SBNK_DIR").expect("SOLANA_SBNK_DIR holding block-<slot>.bank"));
+    let from = std::env::var("SOLANA_FOLLOW_FROM").map_or(span.first, |n| n.parse().expect("SOLANA_FOLLOW_FROM is a slot"));
+    let mut accounts = HeldAccounts { slot: span.first - 1, ..HeldAccounts::default() };
+    for slot in from..span.first {
+        if let Ok(b) = std::fs::read(sbnk.join(format!("block-{slot}.bank"))) {
+            accounts.follow(slot, &parse_sbnk_v2_changes(&b).unwrap());
+        }
+    }
+    accounts.learn(span.first - 1, &[]);
+
+    let mut prover = span.prover::<Everyday80>().unwrap();
+    prover.accounts = Some((span.block_accounts(&sbnk).unwrap(), accounts.clone()));
+    let mut rng = XofRng::from_seed([0x3C; 32]);
+    let (receipt, ms) = prover.prove(&mut rng).unwrap();
+    let bytes = prover.receipt_bytes(&receipt);
+    println!("section: found in {:.0} ms, proved in {:.0} ms; {} mints and tables held", ms.partial.0, ms.partial.1, accounts.images.len());
+
+    let ranks = span.ranks().unwrap();
+    let version = span.certificate(ranks).unwrap().shred_version;
+    let mut receiver = SpanReceiver::<Everyday80>::new(span.held(version.into()).unwrap(), ranks).unwrap();
+    receiver.accounts = accounts;
+    let r = receiver.receive_bytes(&bytes, 4).unwrap();
+    println!("{}\nreceived in {:.1} ms of {:.1}; {} of {} B", r.partial.expect("a section"), r.ms.partial, r.ms.wall, r.bytes.partial, r.bytes.total());
+    assert_eq!(r.seen, receipt.partial.as_ref().unwrap().seen);
+
+    let parts = SpanParts::read(&bytes).unwrap();
+    let with = |section: &[u8]| receiver.receive_bytes(&SpanParts { partial: section, ..parts.clone() }.write(), 4);
+    // The span stands without its section, which then says nothing.
+    assert_eq!(with(&[]).unwrap().partial, None);
+    let altered = |edit: &dyn Fn(&mut PartialExecProof)| {
+        let mut p = receipt.partial.clone().unwrap();
+        edit(&mut p);
+        with(&p.to_bytes()).expect_err("an altered section")
+    };
+    let e = altered(&|p| p.blocks[0].accounts.iter_mut().find_map(|a| a.post.as_mut()).unwrap().lamports += 1);
+    assert!(e.contains("BankOpen binding refused"), "{e}");
+    let e = altered(&|p| {
+        p.blocks.last_mut().unwrap().steps.pop();
+    });
+    assert!(e.contains("partial-zk"), "{e}");
+    if receipt.partial.as_ref().unwrap().blocks.len() > 1 {
+        let e = altered(&|p| p.blocks.swap(0, 1));
+        assert!(e.contains("not the receipt's in order"), "{e}");
+    }
+    for k in 0..8 {
+        let mut b = parts.partial.to_vec();
+        let at = k * b.len() / 8 + 11;
+        b[at] ^= 1 << k;
+        assert!(with(&b).is_err(), "byte {at} of the section");
+    }
 }

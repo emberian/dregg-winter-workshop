@@ -486,7 +486,7 @@ fn a_small_span_is_received_and_its_alterations_refused() {
     let held = Held { parent, parent_last: first_last, ..tip.held.clone() };
     let parts = |links: &[(Hash, Vec<u8>)], tip: &[u8], f: &mut dyn FnMut(&SpanParts<'_>)| {
         let links = links.iter().map(|(bank, entries)| LinkParts { bank, entries, shape: b"", proof: b"" }).collect();
-        f(&SpanParts { level: 0, signatures: 0, links, tip, epoch: b"", cert: b"", sigs: vec![], tip_shape: b"", tip_bank: b"", seam: b"" });
+        f(&SpanParts { level: 0, signatures: 0, links, tip, epoch: b"", cert: b"", sigs: vec![], tip_shape: b"", tip_bank: b"", seam: b"", partial: b"" });
     };
     let run = |what: &str, held: &Held, links: &[(Hash, Vec<u8>)], tip: &[u8]| {
         let mut out = None;
@@ -610,7 +610,7 @@ fn mainnet_span_is_received_and_its_alterations_refused() {
     let links: Vec<(Hash, Vec<u8>)> = (0..2).map(|k| ([k as u8 + 1; 32], capture.entries(482_658_306 + k, |_, _| ()).unwrap())).collect();
     let run = |what: &str, links: &[(Hash, Vec<u8>)], tip: &[u8]| {
         let links = links.iter().map(|(bank, entries)| LinkParts { bank, entries, shape: b"", proof: b"" }).collect();
-        let parts = SpanParts { level: 0, signatures: 0, links, tip, epoch: b"", cert: b"", sigs: vec![], tip_shape: b"", tip_bank: b"", seam: b"" };
+        let parts = SpanParts { level: 0, signatures: 0, links, tip, epoch: b"", cert: b"", sigs: vec![], tip_shape: b"", tip_bank: b"", seam: b"", partial: b"" };
         let t = std::time::Instant::now();
         let ok = rust_span_receive(&held, &parts).is_ok();
         println!("{what}: {ok} in {:.3} ms", t.elapsed().as_secs_f64() * 1e3);

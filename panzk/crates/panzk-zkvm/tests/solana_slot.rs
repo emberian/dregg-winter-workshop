@@ -37,7 +37,8 @@ const LEVEL_AT: usize = 8;
 const COUNT_AT: usize = 16;
 
 /// The offsets of a receipt's length words: the shared fields', the epoch proof's, the
-/// certificate proofs', each signature proof's, the shape's and the bank proof's.
+/// certificate proofs', each signature proof's, the shape's, the bank proof's and the partial
+/// execution proof's.
 fn length_words(bytes: &[u8]) -> Vec<usize> {
     let word = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap()) as usize;
     let mut at = 24;
@@ -48,7 +49,7 @@ fn length_words(bytes: &[u8]) -> Vec<usize> {
     }
     let batches = word(at);
     at += 8;
-    for _ in 0..batches + 2 {
+    for _ in 0..batches + 3 {
         out.push(at);
         at += 8 + word(at);
     }

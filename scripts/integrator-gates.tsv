@@ -387,6 +387,8 @@ f192-slab	dsig-slab	lib	-	slab_circuit::tests::hiding_proof_at_192_verifies_at_i
 gpuprover	dsig-slab	lib	vulkan	arx::tests::program_bytes_round_trip_and_reject_bad_shapes	light	-	-
 fuse	dsig-slab	lib	-	wiring::linear_wiring_tests:: claim_batch::tests::	light	-	-
 fz-slot	panzk-zkvm	lib	-	solana_slot::tests	light	-	--nocapture
+partial-slot-zk	panzk-zkvm	test:partial_slot_zk	-	sections_and_account_proofs_are_received_and_refused_for_their_reasons	light	-	--exact --nocapture
+partial-slot-zk	panzk-zkvm	lib	-	solana_slot::partial_zk::	light	-	--nocapture
 sbpf-zk-exec	panzk-zkvm	test:sbpf_zk_exec	-	-	light	-	--nocapture
 sbpf-zk-exec	panzk-zkvm	test:sbpf_syscalls	-	-	light	-	--nocapture
 sbpf-zk-exec	panzk-zkvm	test:sbpf_cpi_join	-	-	light	-	--nocapture

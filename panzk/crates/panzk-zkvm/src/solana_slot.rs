@@ -77,13 +77,21 @@ use dsig_sidecar::ed25519;
 use dsig_sidecar::fields::{Fp25519, Fp25519Ext2, FpBls381, FpBls381Ext2};
 use dsig_sidecar::sidecar::{Sidecar, SidecarProof};
 #[cfg(feature = "lean-native")]
-use dsig_slab::slab_circuit::verify_slab_circuit_transparent;
+use dsig_slab::slab_circuit::verify_slab_circuit_transparent_words_claim;
 use dsig_slab::slab_circuit::{LoadedSlabCircuit, SlabCircuitTransparentProof, prove_slab_circuit_transparent};
 
+pub mod account_proof;
+pub mod partial_zk;
 pub mod rust_receive;
 pub mod seam;
 pub mod span;
+pub mod stream;
 
+#[cfg(feature = "lean-native")]
+use account_proof::BankTable;
+use partial_zk::PartialExecProof;
+#[cfg(feature = "lean-native")]
+use partial_zk::{BlockView, HeldAccounts, PartialVerifyStats, SeenAccount};
 #[cfg(feature = "lean-native")]
 use rust_receive::rust_slot_receive;
 
@@ -538,6 +546,67 @@ pub fn lean_receive(held: &Held, shared: &[u8]) -> Result<Statement, String> {
 /// when it reads the old sides the two slots before it wrote.
 pub const BANK_WORDS: u64 = 1 << 24;
 
+/// The first head word of the record of each side of a change ([`BankRecords::changes`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChangeRecords {
+    pub old: Option<usize>,
+    pub new: Option<usize>,
+}
+
+/// A form of change in a shape: which sides it has, whether the old one is read from an earlier
+/// step's record, and how many changes have it.
+struct ShapeForm {
+    old: bool,
+    new: bool,
+    read: bool,
+    count: usize,
+}
+
+/// The forms of a shape and the record each read old side is: the numbers of
+/// `PanZk.Solana.BankOpen.encode`'s bytes.
+fn shape_forms(shape: &[u8]) -> Result<(Vec<ShapeForm>, Vec<(usize, usize)>), String> {
+    /// A number: base-128 digits, least first.
+    fn number(b: &mut &[u8]) -> Option<usize> {
+        let (mut n, mut shift) = (0usize, 0);
+        loop {
+            let (&d, rest) = b.split_first()?;
+            *b = rest;
+            n |= ((d & 127) as usize).checked_shl(shift)?;
+            shift += 7;
+            if d < 128 {
+                return Some(n);
+            }
+        }
+    }
+    /// An optional number: is there one.
+    fn side(b: &mut &[u8]) -> Option<bool> {
+        Some(number(b)? == 1 && number(b).is_some())
+    }
+    fn forms(mut b: &[u8]) -> Option<(Vec<ShapeForm>, Vec<(usize, usize)>)> {
+        let b = &mut b;
+        let mut out = Vec::new();
+        for _ in 0..number(b)? {
+            let (old, new) = (side(b)?, side(b)?);
+            for _ in 0..number(b)? {
+                number(b)?;
+            }
+            number(b)?;
+            let read = number(b)? == 1;
+            for _ in 0..2 * number(b)? {
+                number(b)?;
+            }
+            number(b)?;
+            out.push(ShapeForm { old, new, read, count: number(b)? });
+        }
+        for _ in 0..number(b)? {
+            number(b)?;
+        }
+        let picks = (0..number(b)?).map(|_| Some((number(b)?, number(b)?))).collect::<Option<Vec<_>>>()?;
+        b.is_empty().then_some((out, picks))
+    }
+    forms(shape).ok_or("the bytes are not one shape".into())
+}
+
 /// Where a bank step's records lie among its words (`PanZk.Solana.BankOpen.RecAt`): the heads one
 /// array of [`Self::HEAD_WORDS`] a record from `heads`, the lattice words another of
 /// [`Self::LATTICE_WORDS`] a record from `lattice`; the added records first, then the read ones, then
@@ -564,54 +633,41 @@ impl BankRecords {
     const HEADS: usize = 1216;
 
     /// The records of the step of a shape, and the record each read old side is, as
-    /// [`BankKey`] has them: the numbers of `PanZk.Solana.BankOpen.encode`'s bytes, read by a
-    /// prover, which knows its shape checks. A receiver takes them from [`lean_step_key`].
+    /// [`BankKey`] has them. A receiver takes them from [`lean_step_key`].
     pub fn of_shape(shape: &[u8]) -> Result<(Self, Vec<(usize, usize)>), String> {
-        /// A number: base-128 digits, least first.
-        fn number(b: &mut &[u8]) -> Option<usize> {
-            let (mut n, mut shift) = (0usize, 0);
-            loop {
-                let (&d, rest) = b.split_first()?;
-                *b = rest;
-                n |= ((d & 127) as usize).checked_shl(shift)?;
-                shift += 7;
-                if d < 128 {
-                    return Some(n);
-                }
+        let (forms, picks) = shape_forms(shape)?;
+        let mut r = BankRecords { added: 0, read: 0, opened: 0, heads: Self::HEADS, lattice: 0 };
+        for f in &forms {
+            r.added += if f.new { f.count } else { 0 };
+            r.read += if f.read { f.count } else { 0 };
+            r.opened += if f.old && !f.read { f.count } else { 0 };
+        }
+        if picks.len() != r.read {
+            return Err("the bytes are not one shape".into());
+        }
+        r.lattice = (r.heads + Self::HEAD_WORDS * (r.added + r.read + r.opened)).next_multiple_of(Self::LATTICE_WORDS);
+        Ok((r, picks))
+    }
+
+    /// Where every change of a shape has its two sides, the changes numbered form by form
+    /// (`PanZk.Solana.BankOpen.placeGroup`): the sides of one change are images of one address, no two
+    /// changes are of one address, and a side a change does not have is an account that does not exist
+    /// then (`BankOpen.stepCircuit_sound`). A receiver reads a shape [`lean_step_key`] has answered for.
+    pub fn changes(shape: &[u8]) -> Result<Vec<ChangeRecords>, String> {
+        let (r, _) = Self::of_shape(shape)?;
+        let (mut added, mut read, mut opened) = (0, r.added, r.added + r.read);
+        let mut out = Vec::new();
+        for f in shape_forms(shape)?.0 {
+            for _ in 0..f.count {
+                let take = |run: &mut usize| {
+                    *run += 1;
+                    r.at(*run - 1).0
+                };
+                let old = if f.read { Some(take(&mut read)) } else { f.old.then(|| take(&mut opened)) };
+                out.push(ChangeRecords { old, new: f.new.then(|| take(&mut added)) });
             }
         }
-        /// An optional number: is there one.
-        fn side(b: &mut &[u8]) -> Option<bool> {
-            Some(number(b)? == 1 && number(b).is_some())
-        }
-        fn read(mut b: &[u8]) -> Option<(BankRecords, Vec<(usize, usize)>)> {
-            let b = &mut b;
-            let mut r = BankRecords { added: 0, read: 0, opened: 0, heads: BankRecords::HEADS, lattice: 0 };
-            for _ in 0..number(b)? {
-                let (old, new) = (side(b)?, side(b)?);
-                for _ in 0..number(b)? {
-                    number(b)?;
-                }
-                number(b)?;
-                let from_record = number(b)? == 1;
-                for _ in 0..2 * number(b)? {
-                    number(b)?;
-                }
-                number(b)?;
-                let n = number(b)?;
-                r.added += if new { n } else { 0 };
-                r.read += if from_record { n } else { 0 };
-                r.opened += if old && !from_record { n } else { 0 };
-            }
-            for _ in 0..number(b)? {
-                number(b)?;
-            }
-            let picks = (0..number(b)?).map(|_| Some((number(b)?, number(b)?))).collect::<Option<Vec<_>>>()?;
-            let heads = r.heads + BankRecords::HEAD_WORDS * (r.added + r.read + r.opened);
-            r.lattice = heads.next_multiple_of(BankRecords::LATTICE_WORDS);
-            (b.is_empty() && picks.len() == r.read).then_some((r, picks))
-        }
-        read(shape).ok_or("the bytes are not one shape".into())
+        Ok(out)
     }
 
     /// The first head word and the first lattice word of record `k`.
@@ -671,8 +727,8 @@ pub struct SlotProofs<L: Level> {
     pub bank: SlabCircuitTransparentProof,
 }
 
-/// One slot's receipt at level `L`: its shared fields, the shape of its bank step and its four
-/// proofs.
+/// One slot's receipt at level `L`: its shared fields, the shape of its bank step, its four proofs, and an optional
+/// partial-execution token conservation section (`PARTZK02`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SlotReceipt<L: Level> {
     pub shared: Vec<u8>,
@@ -680,6 +736,7 @@ pub struct SlotReceipt<L: Level> {
     /// receiver computes the bank step's key.
     pub shape: Vec<u8>,
     pub proofs: SlotProofs<L>,
+    pub partial: Option<PartialExecProof>,
 }
 
 /// The tag a receipt's bytes begin with.
@@ -692,14 +749,12 @@ const SIGNATURE_BYTES: usize = 64;
 impl<L: Level> SlotReceipt<L> {
     /// The receipt's bytes (`SLOTRCP2`, words little-endian): the tag, the level ([`Level::tag`]),
     /// the block's signature count, then each part after its length: the shared fields, the epoch
-    /// proof, the certificate proofs, the count of signature batches and each batch's proof, the
-    /// bank step's shape and proof. Each proof is its own wire form at the layout given (`epoch`, `cert`, `batches`,
-    /// one per signature proof: [`batch_layouts`] of the signature count). Every length is a whole
-    /// word and every part's own form is read to its exact end, so two receipts with the same
-    /// bytes are the same receipt.
+    /// proof, the certificate proofs, the count of signature batches and each batch's proof, the bank
+    /// step's shape and proof, and the partial-execution conservation section (`0` length when absent).
     pub fn to_bytes(&self, epoch: &BlsEpoch, cert: &BlsCertificate, batches: &[&Sidecar<Fp25519>]) -> Vec<u8> {
         assert_eq!(batches.len(), self.proofs.sigs.len(), "one layout per signature batch");
         let sigs: Vec<Vec<u8>> = self.proofs.sigs.iter().zip(batches).map(|(p, sc)| p.to_bytes(sc)).collect();
+        let partial_bytes = self.partial.as_ref().map_or_else(Vec::new, PartialExecProof::to_bytes);
         ReceiptParts {
             level: L::tag(),
             signatures: batches.iter().map(|b| b.n).sum(),
@@ -709,6 +764,7 @@ impl<L: Level> SlotReceipt<L> {
             sigs: sigs.iter().map(|s| &s[..]).collect(),
             shape: &self.shape,
             bank: &self.proofs.bank.to_bytes(),
+            partial: &partial_bytes,
         }
         .write()
     }
@@ -739,7 +795,12 @@ impl<L: Level> SlotReceipt<L> {
                 .ok_or("receipt: a signature proof does not decode")?,
             bank: SlabCircuitTransparentProof::from_bytes(parts.bank).ok_or("receipt: the bank proof does not decode")?,
         };
-        Ok(SlotReceipt { shared: parts.shared.to_vec(), shape: parts.shape.to_vec(), proofs })
+        let partial = if parts.partial.is_empty() {
+            None
+        } else {
+            Some(PartialExecProof::from_bytes(parts.partial).map_err(|e| format!("receipt: {e}"))?)
+        };
+        Ok(SlotReceipt { shared: parts.shared.to_vec(), shape: parts.shape.to_vec(), proofs, partial })
     }
 
     /// The inverse of [`Self::to_bytes`]: the receipt and its signature batches' layouts.
@@ -768,6 +829,7 @@ pub struct ReceiptParts<'a> {
     /// The bank step's shape.
     pub shape: &'a [u8],
     pub bank: &'a [u8],
+    pub partial: &'a [u8],
 }
 
 impl<'a> ReceiptParts<'a> {
@@ -794,8 +856,9 @@ impl<'a> ReceiptParts<'a> {
         let sigs = (0..n).map(|_| part(&mut r, "signature proof")).collect::<Result<_, _>>()?;
         let shape = part(&mut r, "bank step's shape")?;
         let bank = part(&mut r, "bank proof")?;
-        r.finish().ok_or("receipt: bytes after the bank proof")?;
-        Ok(ReceiptParts { level, signatures, shared, epoch, cert, sigs, shape, bank })
+        let partial = part(&mut r, "partial execution proof")?;
+        r.finish().ok_or("receipt: bytes after the partial execution proof")?;
+        Ok(ReceiptParts { level, signatures, shared, epoch, cert, sigs, shape, bank, partial })
     }
 
     /// The bytes [`Self::read`] reads these parts from.
@@ -817,6 +880,7 @@ impl<'a> ReceiptParts<'a> {
         }
         part(&mut w, self.shape);
         part(&mut w, self.bank);
+        part(&mut w, self.partial);
         w.finish()
     }
 
@@ -834,6 +898,7 @@ impl<'a> ReceiptParts<'a> {
             signatures: self.sigs.iter().map(|s| s.len()).sum(),
             shape: self.shape.len(),
             bank: self.bank.len(),
+            partial: self.partial.len(),
         };
         Ok(Bytes { frame: total - b.total(), ..b })
     }
@@ -875,6 +940,7 @@ pub struct Bytes {
     pub signatures: usize,
     pub shape: usize,
     pub bank: usize,
+    pub partial: usize,
 }
 
 impl Bytes {
@@ -887,6 +953,7 @@ impl Bytes {
             + self.signatures
             + self.shape
             + self.bank
+            + self.partial
     }
 }
 
@@ -895,12 +962,32 @@ impl Bytes {
 #[cfg(feature = "lean-native")]
 pub struct Receiver<L: Level> {
     pub held: Held,
+    /// The mints and lookup tables a conservation section may read beside its own ([`partial_zk`]).
+    pub accounts: HeldAccounts,
     epoch: BlsEpoch,
     cert: BlsCertificate,
     /// The last shape whose key was computed, and the key: a receipt received again, or another
     /// receipt of one shape, does not pay for it twice.
     bank: Mutex<Option<(Vec<u8>, Arc<LoadedSlabCircuit>)>>,
     level: PhantomData<L>,
+}
+
+/// What a receiver returns for a receipt it accepts.
+#[cfg(feature = "lean-native")]
+#[derive(Debug)]
+pub struct Received {
+    pub statement: Statement,
+    pub ms: ReceiveMs,
+    pub bytes: Bytes,
+    /// The partial-execution section's counts, when the receipt has one.
+    pub partial: Option<PartialVerifyStats>,
+    /// The mints and lookup tables that section opened, for what the next receiver holds
+    /// ([`HeldAccounts::learn`]).
+    pub seen: Vec<SeenAccount>,
+    /// The bank step's circuit, which the receiver computed from the receipt's shape, and what its
+    /// verified proof leaves for later openings of its words.
+    pub bank_circuit: Arc<LoadedSlabCircuit>,
+    pub bank_table: BankTable,
 }
 
 /// A receive's wall ms by part.
@@ -920,16 +1007,18 @@ pub struct ReceiveMs {
     /// receiver's last receipt).
     pub key: f64,
     pub bank: f64,
+    /// Optional partial-execution token conservation verification (`0.0` when absent).
+    pub partial: f64,
     /// The signature batches' layouts, built for the receipt's count.
     pub setup: f64,
     /// User-mode instructions of each part, in the order above (Linux; 0 elsewhere).
-    pub instructions: [u64; 8],
+    pub instructions: [u64; 9],
 }
 
 impl ReceiveMs {
     /// Every part but `setup`, which a receiver holding the layouts for the count would not pay.
     pub fn total(&self) -> f64 {
-        self.decode + self.receive + self.epoch + self.certificate + self.signatures + self.key + self.bank
+        self.decode + self.receive + self.epoch + self.certificate + self.signatures + self.key + self.bank + self.partial
     }
 }
 
@@ -940,6 +1029,7 @@ impl<L: Level> Receiver<L> {
     pub fn new(held: Held, ranks: usize) -> Result<Self, String> {
         Ok(Receiver {
             held,
+            accounts: HeldAccounts::default(),
             epoch: BlsEpoch::new::<L::Bls>(ranks, L::PROFILE, Destination::Offchain).map_err(|e| format!("{e:?}"))?,
             cert: BlsCertificate::new::<L::Bls>(ranks, L::PROFILE, Destination::Offchain).map_err(|e| format!("{e:?}"))?,
             bank: Mutex::new(None),
@@ -967,6 +1057,13 @@ impl<L: Level> Receiver<L> {
     /// on the public input it returns. On success the statement, of which `bank` and `last` are
     /// the next receiver's parent, the receive's time by part and the receipt's bytes by part.
     pub fn receive_bytes(&self, receipt: &[u8]) -> Result<(Statement, ReceiveMs, Bytes), String> {
+        let r = self.receive_bytes_with_partial(receipt)?;
+        Ok((r.statement, r.ms, r.bytes))
+    }
+
+    /// [`Self::receive_bytes`], also returning what the partial-execution section verified and the
+    /// bank step's circuit and commitment.
+    pub fn receive_bytes_with_partial(&self, receipt: &[u8]) -> Result<Received, String> {
         let mut ms = ReceiveMs::default();
         let mut lap = Lap::start();
         let parts = ReceiptParts::read(receipt)?;
@@ -976,7 +1073,7 @@ impl<L: Level> Receiver<L> {
             return Err(format!("receipt: its level word is {}, the receiver's is {} ({})", parts.level, L::tag(), L::name()));
         }
         let batches = batch_layouts::<L>(parts.signatures).map_err(|e| format!("receipt: {e}"))?;
-        (ms.setup, ms.instructions[7]) = lap.next();
+        (ms.setup, ms.instructions[8]) = lap.next();
         let r = SlotReceipt::<L>::from_parts(&parts, &self.epoch, &self.cert, &batches)?;
         let decode = lap.next();
         (ms.decode, ms.instructions[0]) = (read.0 + decode.0, read.1 + decode.1);
@@ -1017,10 +1114,28 @@ impl<L: Level> Receiver<L> {
         // The key from the receipt's shape, after the checks that cost less than computing it.
         let bank = self.bank_key(&r.shape).map_err(|e| format!("bank key: {e}"))?;
         (ms.key, ms.instructions[5]) = lap.next();
-        verify_slab_circuit_transparent(&bank, &st.pub_io, CONTEXT, L::BANK, Destination::Offchain, &r.proofs.bank)
-            .map_err(|e| format!("bank: {e:?}"))?;
+        let words_claim =
+            verify_slab_circuit_transparent_words_claim(&bank, &st.pub_io, CONTEXT, L::BANK, Destination::Offchain, &r.proofs.bank)
+                .map_err(|e| format!("bank: {e:?}"))?;
         (ms.bank, ms.instructions[6]) = lap.next();
-        Ok((st, ms, bytes))
+
+        let bank_table = BankTable { commitment: r.proofs.bank.opening.commitment.clone(), words_claim };
+        let partial = match &r.partial {
+            Some(p) => {
+                let view = BlockView {
+                    items: &st.items,
+                    changes: BankRecords::changes(&r.shape)?,
+                    circuit: &bank,
+                    bank: bank_table.clone(),
+                };
+                let stats = p.verify::<L>(&[view], st.slot, &self.accounts)?;
+                (ms.partial, ms.instructions[7]) = lap.next();
+                Some(stats)
+            }
+            None => None,
+        };
+        let seen = r.partial.map_or_else(Vec::new, |p| p.seen);
+        Ok(Received { statement: st, ms, bytes, partial, seen, bank_circuit: bank, bank_table })
     }
 }
 
@@ -1129,7 +1244,7 @@ impl<L: Level> Prover<L> {
             .map_err(|e| format!("{e:?}"))?;
         ms[6] = t.elapsed().as_secs_f64() * 1e3;
         let proofs = SlotProofs { epoch, cert, sigs, bank };
-        Ok((SlotReceipt { shared, shape: self.bank_shape.clone(), proofs }, ProveMs(ms)))
+        Ok((SlotReceipt { shared, shape: self.bank_shape.clone(), proofs, partial: None }, ProveMs(ms)))
     }
 }
 
@@ -1302,7 +1417,7 @@ mod tests {
     use super::*;
 
     fn parts<'a>(signatures: usize, shared: &'a [u8], sigs: Vec<&'a [u8]>) -> ReceiptParts<'a> {
-        ReceiptParts { level: Standard128::tag(), signatures, shared, epoch: b"epoch", cert: b"", sigs, shape: b"shape", bank: b"bank step" }
+        ReceiptParts { level: Standard128::tag(), signatures, shared, epoch: b"epoch", cert: b"", sigs, shape: b"shape", bank: b"bank step", partial: b"" }
     }
 
     /// A receipt's frame reads back to the parts it was written from, whatever their lengths
@@ -1327,7 +1442,7 @@ mod tests {
             // the batch count. A word moved by one in either direction is no longer this frame.
             let mut words = vec![0, 8, 16];
             let mut at = 24;
-            for k in 0..3 + p.sigs.len() + 2 {
+            for k in 0..3 + p.sigs.len() + 3 {
                 if k == 3 {
                     words.push(at);
                     at += 8;
