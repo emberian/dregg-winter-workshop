@@ -177,7 +177,7 @@ theorem calls_flatMap {α : Type} (co : Coprocessor) (l : List α) (f : α → L
     obtain ⟨a, ha, hx⟩ := List.mem_flatMap.1 hx
     exact h a ha x hx
 
-theorem calls_append (co : Coprocessor) (a b : List Family) (w : Nat → BitVec 64) :
+theorem calls_sat_append (co : Coprocessor) (a b : List Family) (w : Nat → BitVec 64) :
     CallBlock.Sat ⟨co, a ++ b⟩ w ↔ CallBlock.Sat ⟨co, a⟩ w ∧ CallBlock.Sat ⟨co, b⟩ w := by
   unfold CallBlock.Sat
   simp only [List.mem_append]
