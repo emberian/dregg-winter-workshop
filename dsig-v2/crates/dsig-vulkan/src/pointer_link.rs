@@ -1,5 +1,5 @@
 //! `PointerLinkCo` Gruen row-sumcheck & multi-table multilinear folder (`pointer_link_row.comp`)
-//! over `BinExt = GF(2^64)[Y] / (Y^5 + Y^2 + 1)`, one pair an invocation: products of two table
+//! over a challenge field `E` (`GF(2^320)` or `GF(2^192)`, one kernel module each), one pair an invocation: products of two table
 //! values through per-invocation LDS window tables (`include/binext_tab.glsl`), folds by the
 //! round's challenge through the workgroup's table of it (`include/binext_ctab.glsl`).
 //!
@@ -7,14 +7,16 @@
 //! `mirrors[0..d]`, optional `en`) resident in ping-pong VRAM buffers across GPU rounds, fusing
 //! `FOLD_TABLES` + `EVAL_MIRROR(0..d)` + `EVAL_LOOKUP` into ONE Vulkan submission per round
 //! (downloading only `<= 800 B` per round) until handing off the tiny `<= tail_threshold` tail to
-//! CPU. Zero-copy uploads via `#[repr(transparent)]` `BinExt` and automatic staging wipe.
+//! CPU. Zero-copy uploads of the elements' limbs and automatic staging wipe.
 
 use core::ops::Deref;
 
-use dsig_binfield::{BIN_EXT_BYTES, BinExt};
+use core::marker::PhantomData;
+
+use dsig_binfield::{BinExt, ChallengeField};
 use dsig_field::poly::eq_table;
 
-use crate::{Buffer, Device, Error, Kernel, Step, binexts_as_bytes, copy_bytes_to_binexts, to_u32};
+use crate::{Buffer, Device, Error, Step, Wide, copy_bytes_to_exts, exts_as_bytes, to_u32};
 
 /// Default GPU-to-CPU handoff threshold (`512` rows = `256` pairs; minimum `64` so `lo_bits >= 5`).
 pub const POINTER_LINK_ROW_CPU_TAIL: usize = 512;
@@ -36,18 +38,18 @@ pub struct PointerLinkRowStats {
 }
 
 /// Decoded round evaluation `(e_acc[0..=d+1], m_acc[0..d][0..3])` matching `PointerLinkCo`.
-pub type RowRoundEval = (Vec<BinExt>, Vec<[BinExt; 3]>);
+pub type RowRoundEval<E = BinExt> = (Vec<E>, Vec<[E; 3]>);
 
 /// Downloaded CPU tail tables when transitioning off GPU.
-pub struct RowTailTables {
-    pub en: Option<Vec<BinExt>>,
-    pub v_scaled: Vec<BinExt>,
-    pub chunks: Vec<Vec<BinExt>>,
-    pub mirrors: Vec<Vec<BinExt>>,
+pub struct RowTailTables<E = BinExt> {
+    pub en: Option<Vec<E>>,
+    pub v_scaled: Vec<E>,
+    pub chunks: Vec<Vec<E>>,
+    pub mirrors: Vec<Vec<E>>,
 }
 
 /// VRAM-resident `PointerLinkCo` Gruen row-sumcheck session.
-pub struct GpuPointerLinkRowSumcheck<D: Deref<Target = Device>> {
+pub struct GpuPointerLinkRowSumcheck<D: Deref<Target = Device>, E: ChallengeField = BinExt> {
     dev: D,
     d: usize,
     en_all_one: bool,
@@ -59,8 +61,9 @@ pub struct GpuPointerLinkRowSumcheck<D: Deref<Target = Device>> {
     eq_buf: Buffer,
     params_buf: Buffer,
     out_acc: Buffer,
-    pending_eval: Option<RowRoundEval>,
+    pending_eval: Option<RowRoundEval<E>>,
     stats: PointerLinkRowStats,
+    field: PhantomData<E>,
 }
 
 #[inline]
@@ -71,7 +74,7 @@ fn sg_groups(items: usize, cap: usize) -> Result<u32, Error> {
 }
 
 #[inline]
-fn factored_eq_tables(tau_rest: &[BinExt]) -> (u32, Vec<BinExt>, Vec<BinExt>) {
+fn factored_eq_tables<E: ChallengeField>(tau_rest: &[E]) -> (u32, Vec<E>, Vec<E>) {
     let rem = tau_rest.len();
     debug_assert!(rem >= 5, "GPU row round requires pairs >= 32 (rem >= 5)");
     let lo_bits = (rem / 2).max(5).min(rem);
@@ -81,8 +84,8 @@ fn factored_eq_tables(tau_rest: &[BinExt]) -> (u32, Vec<BinExt>, Vec<BinExt>) {
 }
 
 #[inline]
-fn decode_round_eval(bytes: &[u8], d: usize) -> RowRoundEval {
-    let elems = copy_bytes_to_binexts(bytes);
+fn decode_round_eval<E: ChallengeField>(bytes: &[u8], d: usize) -> RowRoundEval<E> {
+    let elems = copy_bytes_to_exts(bytes);
     let q_slots = d + 2;
     debug_assert_eq!(elems.len(), q_slots + 3 * d);
     let e_acc = elems[..q_slots].to_vec();
@@ -94,17 +97,17 @@ fn decode_round_eval(bytes: &[u8], d: usize) -> RowRoundEval {
     (e_acc, m_acc)
 }
 
-impl<D: Deref<Target = Device>> GpuPointerLinkRowSumcheck<D> {
+impl<D: Deref<Target = Device>, E: ChallengeField> GpuPointerLinkRowSumcheck<D, E> {
     /// Upload `(v_scaled, chunks, mirrors, en)` zero-copy to VRAM AND compute round 0's
     /// `(e_acc, m_acc)` in ONE Vulkan submission.
     #[allow(clippy::too_many_arguments)]
     pub fn start_with_threshold(
         dev: D,
-        v_scaled: &[BinExt],
-        chunks: &[Vec<BinExt>],
-        mirrors: &[Vec<BinExt>],
-        en: Option<&[BinExt]>,
-        tau_rest_round0: &[BinExt],
+        v_scaled: &[E],
+        chunks: &[Vec<E>],
+        mirrors: &[Vec<E>],
+        en: Option<&[E]>,
+        tau_rest_round0: &[E],
         tail_threshold: usize,
     ) -> Result<Self, Error> {
         if !dev.info().has_subgroup_size_control_32 {
@@ -136,20 +139,20 @@ impl<D: Deref<Target = Device>> GpuPointerLinkRowSumcheck<D> {
 
         let en_all_one = en.is_none();
         let num_tables = (if en_all_one { 1 } else { 2 }) + 2 * d;
-        let table_bytes = (len * BIN_EXT_BYTES) as u64;
+        let table_bytes = (len * E::BYTES) as u64;
         let cur_bytes = (num_tables as u64) * table_bytes;
         let next_bytes = cur_bytes / 2;
         let acc_slots = d + 2 + 3 * d;
-        let acc_bytes = (acc_slots * BIN_EXT_BYTES) as u64;
+        let acc_bytes = (acc_slots * E::BYTES) as u64;
 
         let (lo_bits, eq_lo, eq_hi) = factored_eq_tables(tau_rest_round0);
-        let eq_lo_bytes = (eq_lo.len() * BIN_EXT_BYTES) as u64;
-        let eq_hi_bytes = (eq_hi.len() * BIN_EXT_BYTES) as u64;
+        let eq_lo_bytes = (eq_lo.len() * E::BYTES) as u64;
+        let eq_hi_bytes = (eq_hi.len() * E::BYTES) as u64;
 
         let t_cur = dev.buffer(cur_bytes)?;
         let t_next = dev.buffer(next_bytes)?;
         let eq_buf = dev.buffer(eq_lo_bytes + eq_hi_bytes)?;
-        let params_buf = dev.buffer(BIN_EXT_BYTES as u64)?;
+        let params_buf = dev.buffer(E::BYTES as u64)?;
         let out_acc = dev.buffer(acc_bytes)?;
 
         let groups = sg_groups(pairs, MAX_ATOMIC_GROUPS)?;
@@ -161,38 +164,38 @@ impl<D: Deref<Target = Device>> GpuPointerLinkRowSumcheck<D> {
 
         let mut steps = Vec::with_capacity(num_tables + d + 8);
         // Zero-copy direct upload of every table at its contiguous slice offset.
-        steps.push(Step::UploadAt(&t_cur, 0, binexts_as_bytes(v_scaled)));
+        steps.push(Step::UploadAt(&t_cur, 0, exts_as_bytes(v_scaled)));
         for (i, ch) in chunks.iter().enumerate() {
-            steps.push(Step::UploadAt(&t_cur, ((1 + i) as u64) * table_bytes, binexts_as_bytes(ch)));
+            steps.push(Step::UploadAt(&t_cur, ((1 + i) as u64) * table_bytes, exts_as_bytes(ch)));
         }
         for (i, mi) in mirrors.iter().enumerate() {
             steps.push(Step::UploadAt(
                 &t_cur,
                 ((1 + d + i) as u64) * table_bytes,
-                binexts_as_bytes(mi),
+                exts_as_bytes(mi),
             ));
         }
         if let Some(en_slice) = en {
             steps.push(Step::UploadAt(
                 &t_cur,
                 ((1 + 2 * d) as u64) * table_bytes,
-                binexts_as_bytes(en_slice),
+                exts_as_bytes(en_slice),
             ));
         }
-        steps.push(Step::UploadAt(&eq_buf, 0, binexts_as_bytes(&eq_lo)));
-        steps.push(Step::UploadAt(&eq_buf, eq_lo_bytes, binexts_as_bytes(&eq_hi)));
+        steps.push(Step::UploadAt(&eq_buf, 0, exts_as_bytes(&eq_lo)));
+        steps.push(Step::UploadAt(&eq_buf, eq_lo_bytes, exts_as_bytes(&eq_hi)));
         steps.push(Step::Zero(&out_acc, acc_bytes));
         steps.push(Step::TimerStart);
         for i in 0..d {
             steps.push(Step::Dispatch8(
-                Kernel::PointerLinkRow,
+                Wide::PointerLinkRow.at::<E>(),
                 vec![&t_cur, &t_next, &eq_buf, &params_buf, &out_acc],
                 [MODE_EVAL_MIRROR, pairs32, d32, flags, lo_bits, stride32, i as u32, nt32],
                 groups,
             ));
         }
         steps.push(Step::Dispatch8(
-            Kernel::PointerLinkRow,
+            Wide::PointerLinkRow.at::<E>(),
             vec![&t_cur, &t_next, &eq_buf, &params_buf, &out_acc],
             [MODE_EVAL_LOOKUP, pairs32, d32, flags, lo_bits, stride32, 0, nt32],
             groups,
@@ -221,6 +224,7 @@ impl<D: Deref<Target = Device>> GpuPointerLinkRowSumcheck<D> {
             out_acc,
             pending_eval: Some(eval0),
             stats,
+            field: PhantomData,
         })
     }
 
@@ -235,7 +239,7 @@ impl<D: Deref<Target = Device>> GpuPointerLinkRowSumcheck<D> {
     }
 
     /// Take the precomputed `(e_acc, m_acc)` for the current GPU round.
-    pub fn take_round_eval(&mut self) -> RowRoundEval {
+    pub fn take_round_eval(&mut self) -> RowRoundEval<E> {
         self.pending_eval.take().expect("GPU round eval available")
     }
 
@@ -246,10 +250,10 @@ impl<D: Deref<Target = Device>> GpuPointerLinkRowSumcheck<D> {
     ///   tail into [`RowTailTables`], returning `Ok(Some(tail))`.
     pub fn bind_and_advance(
         &mut self,
-        r: BinExt,
-        next_tau_rest: &[BinExt],
+        r: E,
+        next_tau_rest: &[E],
         next_need_u1: bool,
-    ) -> Result<Option<RowTailTables>, Error> {
+    ) -> Result<Option<RowTailTables<E>>, Error> {
         let next_len = self.cur_len / 2;
         let fold_pairs = next_len;
         let fold_groups = sg_groups(self.num_tables * fold_pairs, 65535)?;
@@ -260,20 +264,20 @@ impl<D: Deref<Target = Device>> GpuPointerLinkRowSumcheck<D> {
         if next_len > self.tail_threshold {
             let next_pairs = next_len / 2;
             let (lo_bits, eq_lo, eq_hi) = factored_eq_tables(next_tau_rest);
-            let eq_lo_bytes = (eq_lo.len() * BIN_EXT_BYTES) as u64;
+            let eq_lo_bytes = (eq_lo.len() * E::BYTES) as u64;
             let eval_groups = sg_groups(next_pairs, MAX_ATOMIC_GROUPS)?;
             let flags = u32::from(self.en_all_one) | (u32::from(next_need_u1) << 1);
-            let acc_bytes = ((self.d + 2 + 3 * self.d) * BIN_EXT_BYTES) as u64;
+            let acc_bytes = ((self.d + 2 + 3 * self.d) * E::BYTES) as u64;
 
             let mut steps = Vec::with_capacity(self.d + 9);
-            steps.push(Step::Upload(&self.params_buf, binexts_as_bytes(&r_arr)));
-            steps.push(Step::UploadAt(&self.eq_buf, 0, binexts_as_bytes(&eq_lo)));
-            steps.push(Step::UploadAt(&self.eq_buf, eq_lo_bytes, binexts_as_bytes(&eq_hi)));
+            steps.push(Step::Upload(&self.params_buf, exts_as_bytes(&r_arr)));
+            steps.push(Step::UploadAt(&self.eq_buf, 0, exts_as_bytes(&eq_lo)));
+            steps.push(Step::UploadAt(&self.eq_buf, eq_lo_bytes, exts_as_bytes(&eq_hi)));
             steps.push(Step::Zero(&self.out_acc, acc_bytes));
             steps.push(Step::TimerStart);
             // 1. Fold `t_cur` (len `cur_len`) -> `t_next` (len `next_len`).
             steps.push(Step::Dispatch8(
-                Kernel::PointerLinkRow,
+                Wide::PointerLinkRow.at::<E>(),
                 vec![&self.t_cur, &self.t_next, &self.eq_buf, &self.params_buf, &self.out_acc],
                 [
                     MODE_FOLD_TABLES,
@@ -292,14 +296,14 @@ impl<D: Deref<Target = Device>> GpuPointerLinkRowSumcheck<D> {
             let nl32 = to_u32(next_len, "next_len")?;
             for i in 0..self.d {
                 steps.push(Step::Dispatch8(
-                    Kernel::PointerLinkRow,
+                    Wide::PointerLinkRow.at::<E>(),
                     vec![&self.t_next, &self.t_cur, &self.eq_buf, &self.params_buf, &self.out_acc],
                     [MODE_EVAL_MIRROR, np32, d32, flags, lo_bits, nl32, i as u32, nt32],
                     eval_groups,
                 ));
             }
             steps.push(Step::Dispatch8(
-                Kernel::PointerLinkRow,
+                Wide::PointerLinkRow.at::<E>(),
                 vec![&self.t_next, &self.t_cur, &self.eq_buf, &self.params_buf, &self.out_acc],
                 [MODE_EVAL_LOOKUP, np32, d32, flags, lo_bits, nl32, 0, nt32],
                 eval_groups,
@@ -315,12 +319,12 @@ impl<D: Deref<Target = Device>> GpuPointerLinkRowSumcheck<D> {
             self.pending_eval = Some(next_eval);
             Ok(None)
         } else {
-            let tail_bytes = (self.num_tables * next_len * BIN_EXT_BYTES) as u64;
+            let tail_bytes = (self.num_tables * next_len * E::BYTES) as u64;
             let steps = [
-                Step::Upload(&self.params_buf, binexts_as_bytes(&r_arr)),
+                Step::Upload(&self.params_buf, exts_as_bytes(&r_arr)),
                 Step::TimerStart,
                 Step::Dispatch8(
-                    Kernel::PointerLinkRow,
+                    Wide::PointerLinkRow.at::<E>(),
                     vec![&self.t_cur, &self.t_next, &self.eq_buf, &self.params_buf, &self.out_acc],
                     [
                         MODE_FOLD_TABLES,
@@ -337,7 +341,7 @@ impl<D: Deref<Target = Device>> GpuPointerLinkRowSumcheck<D> {
                 Step::TimerStop,
                 Step::Download(&self.t_next, 0, tail_bytes),
             ];
-            let all = self.dev.run_with(&steps, |slices| copy_bytes_to_binexts(slices[0]))?;
+            let all = self.dev.run_with(&steps, |slices| copy_bytes_to_exts(slices[0]))?;
             self.stats.gpu_kernel_ms += self.dev.last_kernel_ms().unwrap_or(0.0);
             self.cur_len = next_len;
 

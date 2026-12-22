@@ -21,7 +21,7 @@ use std::cell::RefCell;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, Ordering};
 
-use dsig_binfield::BinExt;
+use dsig_binfield::ChallengeField;
 pub use dsig_vulkan;
 pub use dsig_vulkan::binpcs::{BinPcsGpuStats, GpuBinPcsAccelerator};
 pub use dsig_vulkan::pointer_link::{MAX_POINTER_LINK_CHUNKS, POINTER_LINK_ROW_CPU_TAIL, PointerLinkRowStats};
@@ -248,11 +248,22 @@ pub fn try_with_gpu_threshold<R>(
     Ok((out, stats))
 }
 
+/// Whether the device forms products in `E` for the slab sessions: dense sum-checks, zerocheck
+/// regions and their bit sums, lookup rows, wiring and word inner blocks. At `GF(2^320)` it does.
+/// At `GF(2^192)` the windowed-table product kernels (`include/binext_tab.glsl` in
+/// `slab_sumcheck`, `slab_zerocheck`, `pointer_link_row`) are not yet exact: on the RX 6750 XT,
+/// under AMDVLK and RADV alike, every lane past the first `32 W + 24` of a dispatch of `W`
+/// workgroups loses its store (`dsig-vulkan/tests/field_width_differential.rs`), so these sessions
+/// stay on the host there. The lane fold forms no product and runs at both fields.
+pub(crate) fn products_on_device<E: ChallengeField>() -> bool {
+    E::WORDS == 5
+}
+
 /// Start a GPU dense sumcheck session for `(w, m)` if a backend applies.
-pub(crate) fn maybe_start_dense_gpu(
-    w: &[BinExt],
-    m: &[BinExt],
-) -> Option<(ServiceDenseSumcheck, bool)> {
+pub(crate) fn maybe_start_dense_gpu<E: ChallengeField>(w: &[E], m: &[E]) -> Option<(ServiceDenseSumcheck<E>, bool)> {
+    if !products_on_device::<E>() {
+        return None;
+    }
     let Backend { client, tail_threshold, auto } = backend_for(w.len())?;
     if w.len() <= tail_threshold {
         return None;
@@ -445,7 +456,10 @@ pub(crate) fn wiring_count(gpu: &mut WiringGpu, slots: &[Option<u32>], n_slots: 
 /// table; returns the block, kept for its word rounds, and each shift's 64 cross sums against the
 /// segment's `words`. `None` outside a scope and below [`ZEROCHECK_GPU_MIN_ROWS`] words
 /// (`expand` is not called).
-pub(crate) fn maybe_word_inner_block<'s>(words: &[u64], expand: impl FnOnce() -> (BlockExpand<'s>, Vec<BinExt>)) -> Option<(WiringGpu, PlacedBlock)> {
+pub(crate) fn maybe_word_inner_block<'s, E: ChallengeField>(words: &[u64], expand: impl FnOnce() -> (BlockExpand<'s>, Vec<E>)) -> Option<(WiringGpu, PlacedBlock<E>)> {
+    if !products_on_device::<E>() {
+        return None;
+    }
     if words.len() < ZEROCHECK_GPU_MIN_ROWS || words.len() > 1 << 26 {
         return None;
     }
@@ -461,7 +475,7 @@ pub(crate) fn maybe_word_inner_block<'s>(words: &[u64], expand: impl FnOnce() ->
 
 /// Place the packed blocks on the device and return their raw groups and cross sums; `None`
 /// after an automatic session's error.
-pub(crate) fn wiring_place(gpu: &WiringGpu, plans: Vec<BlockPlan<'_>>, tables: &[BinExt]) -> Option<Vec<PlacedBlock>> {
+pub(crate) fn wiring_place<E: ChallengeField>(gpu: &WiringGpu, plans: Vec<BlockPlan<'_>>, tables: &[E]) -> Option<Vec<PlacedBlock<E>>> {
     match gpu.blocks.place(plans, tables) {
         Ok(placed) => Some(placed),
         Err(_) if gpu.auto => {
@@ -474,7 +488,10 @@ pub(crate) fn wiring_place(gpu: &WiringGpu, plans: Vec<BlockPlan<'_>>, tables: &
 
 /// Start packed block `slot`'s sum-check on the device at its group `scales` and the bit point
 /// `eq6`; `None` after an automatic session's error.
-pub(crate) fn maybe_start_wiring_sumcheck(gpu: &WiringGpu, slot: usize, scales: &[BinExt], eq6: &[BinExt; 64]) -> Option<(ServiceDenseSumcheck, bool)> {
+pub(crate) fn maybe_start_wiring_sumcheck<E: ChallengeField>(gpu: &WiringGpu, slot: usize, scales: &[E], eq6: &[E; 64]) -> Option<(ServiceDenseSumcheck<E>, bool)> {
+    if !products_on_device::<E>() {
+        return None;
+    }
     let session = match gpu.blocks.sumcheck(slot, scales, eq6, gpu.tail_threshold) {
         Ok(session) => session,
         Err(_) if gpu.auto => {
@@ -489,11 +506,14 @@ pub(crate) fn maybe_start_wiring_sumcheck(gpu: &WiringGpu, slot: usize, scales: 
 
 /// [`maybe_start_dense_gpu`] with `m` the 64-bit `words` at a bound point `eq6` of their bit
 /// variables, expanded on the device.
-pub(crate) fn maybe_start_dense_gpu_on_words(
-    w: &[BinExt],
+pub(crate) fn maybe_start_dense_gpu_on_words<E: ChallengeField>(
+    w: &[E],
     words: &[u64],
-    eq6: &[BinExt; 64],
-) -> Option<(ServiceDenseSumcheck, bool)> {
+    eq6: &[E; 64],
+) -> Option<(ServiceDenseSumcheck<E>, bool)> {
+    if !products_on_device::<E>() {
+        return None;
+    }
     let Backend { client, tail_threshold, auto } = backend_for(w.len())?;
     if w.len() <= tail_threshold {
         return None;
@@ -560,19 +580,19 @@ const LANE_FOLD_MIN_BITS: usize = 1 << 23;
 /// device that holds the segment in a resident table of this thread: entry `64 w + b` is the sum
 /// of the weights of the lanes whose bit `b` of word `w` is set. `None` elsewhere.
 pub(crate) fn maybe_lane_fold<E: dsig_binfield::ChallengeField>(seg: &[u64], slot_words: usize, eq: impl FnOnce() -> Vec<E>) -> Option<Vec<E>> {
-    if seg.len() * 64 < LANE_FOLD_MIN_BITS || !crate::hidden::is_320::<E>() || resident_range(seg).is_none() {
+    if seg.len() * 64 < LANE_FOLD_MIN_BITS || resident_range(seg).is_none() {
         return None;
     }
     let eq = eq();
     assert_eq!(eq.len() * slot_words, seg.len(), "one weight a lane");
-    let folded = maybe_fold_slots(seg, slot_words, crate::hidden::as_320(&eq)?)?;
+    let folded = maybe_fold_slots(seg, slot_words, &eq)?;
     record(|s| s.lane_folds += 1);
-    Some(crate::hidden::from_320(folded))
+    Some(folded)
 }
 
 /// A packed region's 729 bit sums on the device that holds its words
 /// ([`dsig_vulkan::zerocheck::ZerocheckWords::bit_sums`]).
-pub(crate) fn zerocheck_bit_sums(words: &ServiceZerocheckWords, lo: &[BinExt], hi: &[BinExt]) -> Vec<BinExt> {
+pub(crate) fn zerocheck_bit_sums<E: ChallengeField>(words: &ServiceZerocheckWords, lo: &[E], hi: &[E]) -> Vec<E> {
     let (sums, ms) = words.bit_sums(lo, hi, None).unwrap_or_else(|e| panic!("Vulkan zerocheck bit sums failed inside try_with_gpu scope: {e}"));
     record_zerocheck_kernel_ms(ms);
     sums
@@ -580,13 +600,16 @@ pub(crate) fn zerocheck_bit_sums(words: &ServiceZerocheckWords, lo: &[BinExt], h
 
 /// Start a GPU zerocheck region from packed words (one a row) at the bit point `eq6`, inside a
 /// scope and from [`ZEROCHECK_GPU_MIN_ROWS`] rows; from `words` when the device holds them.
-pub(crate) fn maybe_start_zerocheck_words(
+pub(crate) fn maybe_start_zerocheck_words<E: ChallengeField>(
     words: Option<ServiceZerocheckWords>,
     a: &[u64],
     b: &[u64],
     c: &[u64],
-    eq6: &[BinExt; 64],
-) -> Option<ServiceZerocheck> {
+    eq6: &[E; 64],
+) -> Option<ServiceZerocheck<E>> {
+    if !products_on_device::<E>() {
+        return None;
+    }
     if words.is_none() && a.len() < ZEROCHECK_GPU_MIN_ROWS {
         return None;
     }
@@ -664,7 +687,7 @@ pub const FOLD_GPU_MIN_BITS: usize = 1 << 20;
 /// `slab_fold_slots.comp`, bit-identical to `crate::arx`'s host fold): the blocks of
 /// `slot_words` words of `seg` at the weights `eq`, read from the prover's resident table when it
 /// holds them. `None` outside a scope and below [`FOLD_GPU_MIN_BITS`].
-pub(crate) fn maybe_fold_slots(seg: &[u64], slot_words: usize, eq: &[BinExt]) -> Option<Vec<BinExt>> {
+pub(crate) fn maybe_fold_slots<E: ChallengeField>(seg: &[u64], slot_words: usize, eq: &[E]) -> Option<Vec<E>> {
     if !fold_slots_on_device(eq.len() * slot_words * 64) {
         return None;
     }
@@ -688,12 +711,15 @@ pub(crate) fn record_zerocheck_kernel_ms(ms: f64) {
 /// `eq6` (the claim batch).
 /// `streams` is built only when a backend applies, and returned for an automatic session's CPU
 /// finish.
-pub(crate) fn maybe_start_dense_gpu_streams(
+pub(crate) fn maybe_start_dense_gpu_streams<E: ChallengeField>(
     n: usize,
-    streams: impl FnOnce() -> dsig_vulkan::sumcheck::WeightStreams,
+    streams: impl FnOnce() -> dsig_vulkan::sumcheck::WeightStreams<E>,
     words: &[u64],
-    eq6: &[BinExt; 64],
-) -> Option<(ServiceDenseSumcheck, bool, dsig_vulkan::sumcheck::WeightStreams)> {
+    eq6: &[E; 64],
+) -> Option<(ServiceDenseSumcheck<E>, bool, dsig_vulkan::sumcheck::WeightStreams<E>)> {
+    if !products_on_device::<E>() {
+        return None;
+    }
     let Backend { client, tail_threshold, auto } = backend_for(n)?;
     if n <= tail_threshold {
         return None;
@@ -720,10 +746,10 @@ pub(crate) fn record_dense_session_stats(session_stats: SumcheckStats) {
 }
 
 /// Start a fused round-0 GPU dense sumcheck session for `PointerLinkCo` claim batches / index sumcheck.
-pub(crate) fn maybe_start_pointer_link_batch_gpu(
-    w: &[BinExt],
-    m: &[BinExt],
-) -> Option<(ServiceDenseSumcheck, bool)> {
+pub(crate) fn maybe_start_pointer_link_batch_gpu<E: ChallengeField>(w: &[E], m: &[E]) -> Option<(ServiceDenseSumcheck<E>, bool)> {
+    if !products_on_device::<E>() {
+        return None;
+    }
     if w.len() < POINTER_LINK_BATCH_MIN_ELEMS {
         return None;
     }
@@ -750,13 +776,16 @@ pub(crate) fn maybe_start_pointer_link_batch_gpu(
 }
 
 /// Start a GPU `PointerLinkCo` Gruen row-sumcheck session (fusing upload + round 0 eval).
-pub(crate) fn maybe_start_pointer_link_row_gpu(
-    v_scaled: &[BinExt],
-    chunks: &[Vec<BinExt>],
-    mirrors: &[Vec<BinExt>],
-    en: Option<&[BinExt]>,
-    tau_rest_round0: &[BinExt],
-) -> Option<(ServicePointerLinkRowSumcheck, bool)> {
+pub(crate) fn maybe_start_pointer_link_row_gpu<E: ChallengeField>(
+    v_scaled: &[E],
+    chunks: &[Vec<E>],
+    mirrors: &[Vec<E>],
+    en: Option<&[E]>,
+    tau_rest_round0: &[E],
+) -> Option<(ServicePointerLinkRowSumcheck<E>, bool)> {
+    if !products_on_device::<E>() {
+        return None;
+    }
     let rows = v_scaled.len();
     if rows < POINTER_LINK_ROW_MIN_ROWS || chunks.is_empty() || chunks.len() > MAX_POINTER_LINK_CHUNKS {
         return None;

@@ -15,11 +15,11 @@
 
 use core::ops::Deref;
 
-use dsig_binfield::{BIN_EXT_BYTES, BinExt};
+use dsig_binfield::{BIN_EXT_BYTES, BinExt, ChallengeField};
 
 use crate::wiring::BlockWords;
 use crate::zerocheck::GpuZerocheck;
-use crate::{Buffer, Device, Error, Kernel, Step, binexts_as_bytes, copy_bytes_to_binexts, to_u32, u32s_as_bytes, words_as_bytes};
+use crate::{Buffer, Device, Error, Kernel, Step, Wide, binexts_as_bytes, copy_bytes_to_binexts, copy_bytes_to_exts, exts_as_bytes, to_u32, u32s_as_bytes, words_as_bytes};
 
 /// Rows of a block of the products kernel: `2^8`, the pinned row coordinates.
 pub const SKIP_BLOCK_ROWS: usize = 256;
@@ -173,15 +173,15 @@ impl<D: Deref<Target = Device>> GpuSkip<D> {
 /// eq.len()` whose bit `p` is set, block `i` the `64 slot_words` bits from word `i slot_words` of
 /// `words`; with the job's device milliseconds. No product is formed: a weight times a bit is the
 /// weight or nothing, summed by split tables in shared memory.
-pub fn fold_slots(dev: &Device, words: BlockWords<'_>, slot_words: usize, eq: &[BinExt]) -> Result<(Vec<BinExt>, f64), Error> {
+pub fn fold_slots<E: ChallengeField>(dev: &Device, words: BlockWords<'_>, slot_words: usize, eq: &[E]) -> Result<(Vec<E>, f64), Error> {
     let n = eq.len();
     if slot_words == 0 || n == 0 || words.len() < n * slot_words {
         return Err(Error::Shape(format!("{n} blocks of {slot_words} words folded from {} words", words.len())));
     }
     let positions = 64 * slot_words;
-    let out_bytes = (positions * BIN_EXT_BYTES) as u64;
+    let out_bytes = (positions * E::BYTES) as u64;
     let out = dev.buffer(out_bytes)?;
-    let eq_buf = dev.buffer((n * BIN_EXT_BYTES) as u64)?;
+    let eq_buf = dev.buffer((n * E::BYTES) as u64)?;
     let own = match words {
         BlockWords::Host(w) => Some(dev.buffer((w.len() * 8) as u64)?),
         BlockWords::Device(..) => None,
@@ -198,14 +198,14 @@ pub fn fold_slots(dev: &Device, words: BlockWords<'_>, slot_words: usize, eq: &[
     let ranges = 4096usize.div_ceil(qs).clamp(1, chunks);
     let per = 64 * chunks.div_ceil(ranges);
     let groups = qs * n.div_ceil(per);
-    let mut steps = vec![Step::Upload(&eq_buf, binexts_as_bytes(eq)), Step::Zero(&out, out_bytes)];
+    let mut steps = vec![Step::Upload(&eq_buf, exts_as_bytes(eq)), Step::Zero(&out, out_bytes)];
     if let (Some(b), BlockWords::Host(w)) = (&own, words) {
         steps.push(Step::Upload(b, words_as_bytes(w)));
     }
     steps.extend([
         Step::TimerStart,
         Step::Dispatch(
-            Kernel::SlabFoldSlots,
+            Wide::SlabFoldSlots.at::<E>(),
             vec![src, &eq_buf, &out],
             [to_u32(n, "blocks")?, to_u32(slot_words, "slot words")?, to_u32(at, "segment start")?, to_u32(per, "blocks a workgroup")?],
             to_u32(groups, "workgroups")?,
@@ -213,7 +213,7 @@ pub fn fold_slots(dev: &Device, words: BlockWords<'_>, slot_words: usize, eq: &[
         Step::TimerStop,
         Step::Download(&out, 0, out_bytes),
     ]);
-    let sums = dev.run_with(&steps, |slices| copy_bytes_to_binexts(slices[0]))?;
+    let sums = dev.run_with(&steps, |slices| copy_bytes_to_exts(slices[0]))?;
     drop(steps);
     Ok((sums, dev.last_kernel_ms().unwrap_or(0.0)))
 }

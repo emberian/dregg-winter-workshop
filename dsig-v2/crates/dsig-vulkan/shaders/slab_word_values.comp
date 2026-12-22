@@ -1,19 +1,22 @@
 #version 460
 #extension GL_EXT_control_flow_attributes : require
+#extension GL_GOOGLE_include_directive : require
 
 // Entries of packed 64-bit words at a bound point of their bit variables:
-//   m[i] = sum_{h < wpe} sum_{b : bit b of word h of entry i is set} eq[64 h + b]   (GF(2^320), XOR sum)
+//   m[i] = sum_{h < wpe} sum_{b : bit b of word h of entry i is set} eq[64 h + b]   (E of include/bx_width.glsl, XOR sum)
 // for wpe = 1 or 2 words an entry, a GF(2)-linear map of each entry, done by 16 wpe 4-bit split
 // tables in shared memory (tab[n][v] = sum_{k : bit k of v} eq[4 n + k]): 16 lookups and 15 XORs
-// of 10 words per word, no multiplication. Bit-identical to dsig_binfield::poly::WordBitMap::eval
+// of BX_U32 words per word, no multiplication. Bit-identical to dsig_binfield::poly::WordBitMap::eval
 // (wpe = 1) and to dsig_slab::skip's row values at the bit weights of a row of 128 bits (wpe = 2).
 //
-// Bindings: 0 words (2 uint per word, little-endian), 1 eq (64 wpe x 10 uint), 2 m (10 uint per entry).
+// Bindings: 0 words (2 uint per word, little-endian), 1 eq (64 wpe x BX_U32 uint), 2 m (BX_U32 uint per entry).
 // Push: count = number of entries, out_at / in_at = first entry of m / words that this dispatch
 // uses, mode: bit 0 two words an entry, bit 1 each word ANDed with the word of entry
 // `in_at + count + i` (a C side formed as A & B from words laid out A then B).
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#include "include/bx_width.glsl"
 
 layout(std430, set = 0, binding = 0) readonly buffer BufWords { uint words[]; };
 layout(std430, set = 0, binding = 1) readonly buffer BufEq { uint eq6[]; };
@@ -26,7 +29,7 @@ layout(push_constant) uniform Push {
     uint mode;
 } pc;
 
-shared uint tab[2u * 16u * 16u * 10u];
+shared uint tab[2u * 16u * 16u * BX_U32];
 
 void main() {
     uint t = gl_LocalInvocationID.x;
@@ -36,21 +39,21 @@ void main() {
     for (uint e = t; e < 256u * wpe; e += 256u) {
         uint n = e >> 4u;
         uint v = e & 15u;
-        uint acc[10];
-        [[unroll]] for (uint l = 0u; l < 10u; ++l) acc[l] = 0u;
+        uint acc[BX_U32];
+        [[unroll]] for (uint l = 0u; l < BX_U32; ++l) acc[l] = 0u;
         [[unroll]] for (uint k = 0u; k < 4u; ++k) {
             if (((v >> k) & 1u) != 0u) {
-                uint src = (4u * n + k) * 10u;
-                [[unroll]] for (uint l = 0u; l < 10u; ++l) acc[l] ^= eq6[src + l];
+                uint src = (4u * n + k) * BX_U32;
+                [[unroll]] for (uint l = 0u; l < BX_U32; ++l) acc[l] ^= eq6[src + l];
             }
         }
-        [[unroll]] for (uint l = 0u; l < 10u; ++l) tab[e * 10u + l] = acc[l];
+        [[unroll]] for (uint l = 0u; l < BX_U32; ++l) tab[e * BX_U32 + l] = acc[l];
     }
     barrier();
     uint stride = gl_NumWorkGroups.x * 256u;
     for (uint i = gl_GlobalInvocationID.x; i < pc.count; i += stride) {
-        uint acc[10];
-        [[unroll]] for (uint l = 0u; l < 10u; ++l) acc[l] = 0u;
+        uint acc[BX_U32];
+        [[unroll]] for (uint l = 0u; l < BX_U32; ++l) acc[l] = 0u;
         for (uint h = 0u; h < wpe; ++h) {
             uint at = wpe * (pc.in_at + i) + h;
             uint lo = words[2u * at];
@@ -63,11 +66,11 @@ void main() {
             if ((lo | hi) != 0u) {
                 [[unroll]] for (uint n = 0u; n < 16u; ++n) {
                     uint v = ((n < 8u ? lo : hi) >> (4u * (n & 7u))) & 15u;
-                    uint at_t = ((16u * h + n) * 16u + v) * 10u;
-                    [[unroll]] for (uint l = 0u; l < 10u; ++l) acc[l] ^= tab[at_t + l];
+                    uint at_t = ((16u * h + n) * 16u + v) * BX_U32;
+                    [[unroll]] for (uint l = 0u; l < BX_U32; ++l) acc[l] ^= tab[at_t + l];
                 }
             }
         }
-        [[unroll]] for (uint l = 0u; l < 10u; ++l) m_out[10u * (pc.out_at + i) + l] = acc[l];
+        [[unroll]] for (uint l = 0u; l < BX_U32; ++l) m_out[BX_U32 * (pc.out_at + i) + l] = acc[l];
     }
 }

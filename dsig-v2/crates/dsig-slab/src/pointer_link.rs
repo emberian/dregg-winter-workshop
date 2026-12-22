@@ -823,15 +823,14 @@ fn prove_index<E: ChallengeField>(
     let mut m = entries.fold0(r0);
     #[cfg(feature = "vulkan")]
     if a.len() > 1
-        && let (Some(a3), Some(m3)) = (crate::hidden::as_320(&a), crate::hidden::as_320(&m))
-        && let Some((mut session, auto)) = crate::gpu::maybe_start_pointer_link_batch_gpu(a3, m3)
+        && let Some((mut session, auto)) = crate::gpu::maybe_start_pointer_link_batch_gpu(&a, &m)
     {
         let rem_rounds = a.len().trailing_zeros() as usize;
         let mut bound = Vec::with_capacity(rem_rounds);
         let mut fallback_from: Option<usize> = None;
         for i in 0..rem_rounds {
             let [h0, _, c2]: [E; 3] = match session.round_pair_products() {
-                Ok(c) => crate::hidden::from_320(c),
+                Ok(c) => c,
                 Err(_) if auto => {
                     crate::gpu::record_cpu_fallback();
                     fallback_from = Some(i);
@@ -843,7 +842,7 @@ fn prove_index<E: ChallengeField>(
             claim = h0 ^ (r * ((claim ^ c2) ^ (r * c2)));
             point.push(r);
             bound.push(r);
-            if let Err(e) = session.bind_checked(crate::hidden::to_320(r).expect("a GF(2^320) challenge")) {
+            if let Err(e) = session.bind_checked(r) {
                 if auto {
                     crate::gpu::record_cpu_fallback();
                     fallback_from = Some(i + 1);
@@ -868,7 +867,7 @@ fn prove_index<E: ChallengeField>(
             }
             return (point, [a[0], m[0]]);
         }
-        let (a_fin, m_fin): (E, E) = crate::hidden::from_320(session.final_wm().expect("all index variables bound"));
+        let (a_fin, m_fin): (E, E) = session.final_wm().expect("all index variables bound");
         return (point, [a_fin, m_fin]);
     }
     while a.len() > 1 {
@@ -941,15 +940,8 @@ fn prove_row_sumcheck_gruen<E: ChallengeField>(
     let en_all_one = en.iter().all(|&x| x == E::ONE);
 
     #[cfg(feature = "vulkan")]
-    let mut gpu_row = if vars >= 2
-        && let (Some(v3), Some(t3)) = (crate::hidden::as_320(&v_scaled), crate::hidden::as_320(&tau[1..]))
-        && let (Some(ch3), Some(mi3)) = (
-            (&chunks as &dyn core::any::Any).downcast_ref::<Vec<Vec<BinExt>>>(),
-            (&mirrors as &dyn core::any::Any).downcast_ref::<Vec<Vec<BinExt>>>(),
-        )
-        && let Some(en3) = crate::hidden::as_320(&en)
-    {
-        crate::gpu::maybe_start_pointer_link_row_gpu(v3, ch3, mi3, if en_all_one { None } else { Some(en3) }, t3)
+    let mut gpu_row = if vars >= 2 {
+        crate::gpu::maybe_start_pointer_link_row_gpu(&v_scaled, &chunks, &mirrors, if en_all_one { None } else { Some(&en[..]) }, &tau[1..])
     } else {
         None
     };
@@ -960,7 +952,7 @@ fn prove_row_sumcheck_gruen<E: ChallengeField>(
         let need_u1 = round == 0 || tau_t == E::ZERO;
 
         #[cfg(feature = "vulkan")]
-        let gpu_eval: Option<(Vec<E>, Vec<[E; 3]>)> = gpu_row.as_mut().map(|(sess, _)| crate::hidden::from_320(sess.take_round_eval()));
+        let gpu_eval: Option<(Vec<E>, Vec<[E; 3]>)> = gpu_row.as_mut().map(|(sess, _)| sess.take_round_eval());
         #[cfg(feature = "vulkan")]
         let round_was_gpu = gpu_eval.is_some();
 
@@ -1174,18 +1166,17 @@ fn prove_row_sumcheck_gruen<E: ChallengeField>(
             let next_tau_rest = if round + 2 <= vars { &tau[round + 2..] } else { &[] };
             let next_need_u1 = round + 1 < vars && tau[round + 1] == E::ZERO;
             let (mut sess, auto) = gpu_row.take().expect("gpu_row live");
-            let (r3, rest3) = (crate::hidden::to_320(r), crate::hidden::as_320(next_tau_rest));
-            match sess.bind_and_advance(r3.expect("a GF(2^320) challenge"), rest3.expect("a GF(2^320) point"), next_need_u1) {
+            match sess.bind_and_advance(r, next_tau_rest, next_need_u1) {
                 Ok(None) => {
                     gpu_row = Some((sess, auto));
                 }
                 Ok(Some(tail)) => {
                     crate::gpu::record_pointer_link_row_stats(sess.stats());
-                    v_scaled = crate::hidden::from_320(tail.v_scaled);
-                    chunks = crate::hidden::from_320(tail.chunks);
-                    mirrors = crate::hidden::from_320(tail.mirrors);
+                    v_scaled = tail.v_scaled;
+                    chunks = tail.chunks;
+                    mirrors = tail.mirrors;
                     if let Some(en_tail) = tail.en {
-                        en = crate::hidden::from_320(en_tail);
+                        en = en_tail;
                     }
                 }
                 Err(_) if auto => {
@@ -1925,14 +1916,13 @@ impl<E: ChallengeField> PointerLinkCo<E> {
         let mut claim = g.target(beta);
         #[cfg(feature = "vulkan")]
         if free >= 2
-            && let (Some(w3), Some(m3)) = (crate::hidden::as_320(&w), crate::hidden::as_320(&m))
-            && let Some((mut session, auto)) = crate::gpu::maybe_start_pointer_link_batch_gpu(w3, m3)
+            && let Some((mut session, auto)) = crate::gpu::maybe_start_pointer_link_batch_gpu(&w, &m)
         {
             let mut bound = Vec::with_capacity(free);
             let mut fallback_from: Option<usize> = None;
             for i in 0..free {
                 let [h0, _, c2]: [E; 3] = match session.round_pair_products() {
-                    Ok(c) => crate::hidden::from_320(c),
+                    Ok(c) => c,
                     Err(_) if auto => {
                         crate::gpu::record_cpu_fallback();
                         fallback_from = Some(i);
@@ -1948,7 +1938,7 @@ impl<E: ChallengeField> PointerLinkCo<E> {
                 x.push(r);
                 bound.push(r);
                 claim = h0 ^ (r * ((claim ^ c2) ^ (r * c2)));
-                if let Err(e) = session.bind_checked(crate::hidden::to_320(r).expect("a GF(2^320) challenge")) {
+                if let Err(e) = session.bind_checked(r) {
                     if auto {
                         crate::gpu::record_cpu_fallback();
                         fallback_from = Some(i + 1);
@@ -1961,7 +1951,7 @@ impl<E: ChallengeField> PointerLinkCo<E> {
             }
             crate::gpu::record_dense_session_stats(session.stats());
             let m_fin = match fallback_from {
-                None => crate::hidden::from_320::<BinExt, E>(session.final_m().expect("all batch free variables bound")),
+                None => session.final_m().expect("all batch free variables bound"),
                 Some(start_i) => {
                     for b in bound {
                         w = fold(&w, b);

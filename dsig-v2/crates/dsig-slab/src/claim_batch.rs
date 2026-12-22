@@ -337,7 +337,7 @@ fn fold_round<E: ChallengeField>(sk: &[E], sm: &[E], r: E, dk: &mut [E], dm: &mu
 /// The streams of `K'` for the GPU ([`crate::quad::SparseWeights`]): each term's low table and
 /// its block scales `c_k lane_k(rho) block_scale(j)`.
 #[cfg(feature = "vulkan")]
-fn weight_streams(streams: &[Option<(usize, usize, StreamingEq, BinExt)>], n: usize) -> dsig_vulkan::sumcheck::WeightStreams {
+fn weight_streams<E: ChallengeField>(streams: &[Option<(usize, usize, StreamingEq<E>, E)>], n: usize) -> dsig_vulkan::sumcheck::WeightStreams<E> {
     let mut w = crate::quad::SparseWeights::new(n);
     for (base, count, eq, scale) in streams.iter().flatten() {
         w.stream(*base, *count, eq.lo_table(), (0..count / eq.lo_len()).map(|j| *scale * eq.block_scale(j)));
@@ -771,7 +771,7 @@ fn expand_points<'a, V: ClaimView + ?Sized, E: ChallengeField>(
 trait BatchRounds<E: ChallengeField> {
     fn step(&mut self, msg: [E; 2]) -> ([E; 2], E);
     #[cfg(feature = "vulkan")]
-    fn start(&self, rounds: usize) -> Option<crate::quad::RoundStart>;
+    fn start(&self, rounds: usize) -> Option<crate::quad::RoundStart<E>>;
 }
 
 /// The rounds sent on a prover's channel under [`LABEL_ROUND`], each challenge drawn after its round.
@@ -784,7 +784,7 @@ impl<E: ChallengeField> BatchRounds<E> for SentRounds<'_, '_, E> {
     }
 
     #[cfg(feature = "vulkan")]
-    fn start(&self, rounds: usize) -> Option<crate::quad::RoundStart> {
+    fn start(&self, rounds: usize) -> Option<crate::quad::RoundStart<E>> {
         self.0.round_start(rounds)
     }
 }
@@ -804,8 +804,8 @@ impl<E: ChallengeField> BatchRounds<E> for RoundsAt<'_, E> {
     }
 
     #[cfg(feature = "vulkan")]
-    fn start(&self, rounds: usize) -> Option<crate::quad::RoundStart> {
-        Some(crate::quad::RoundStart::Given(crate::hidden::as_320(self.point.get(self.next..self.next + rounds)?)?.to_vec()))
+    fn start(&self, rounds: usize) -> Option<crate::quad::RoundStart<E>> {
+        Some(crate::quad::RoundStart::Given(self.point.get(self.next..self.next + rounds)?.to_vec()))
     }
 }
 
@@ -915,32 +915,26 @@ fn prove_claim_batch_core<'a, V: ClaimView + ?Sized, E: ChallengeField>(
     let scales: Vec<E> = (0..terms.len()).map(|i| tables[group_of[i]].0[0] * terms[i].coef).collect();
     let n = words.len();
     // On the GPU the device builds `K'` from the terms' streams and `M` from the words, and runs
-    // every word round: at `GF(2^320)`, the device's field (`crate::hidden::is_320`).
+    // every word round.
     #[cfg(feature = "vulkan")]
-    if nc - LANE_VARS >= 2
-        && families.is_empty()
-        && let Some(eq6_320) = crate::hidden::as_320(&eq6)
-    {
-        let eq6_320: &[BinExt; 1 << LANE_VARS] = eq6_320.try_into().expect("64 weights");
-        let streams: Vec<Option<(usize, usize, StreamingEq, BinExt)>> = (0..terms.len())
+    if nc - LANE_VARS >= 2 && families.is_empty() {
+        let streams: Vec<Option<(usize, usize, StreamingEq<E>, E)>> = (0..terms.len())
             .map(|i| {
-                let scale = crate::hidden::to_320(scales[i]).expect("a GF(2^320) scale");
-                if scale == BinExt::ZERO {
+                if scales[i] == E::ZERO {
                     return None;
                 }
                 let (kt, base) = support(&terms[i].point);
-                let lo = crate::hidden::as_320(&terms[i].point[..kt]).expect("a GF(2^320) point");
-                Some((base, 1usize << kt, StreamingEq::new(lo), scale))
+                Some((base, 1usize << kt, StreamingEq::new(&terms[i].point[..kt]), scales[i]))
             })
             .collect();
         let start = ch.start(n.trailing_zeros() as usize);
-        if let Some((weight, value)) = crate::quad::gpu_rounds_on_streams(|| weight_streams(&streams, n), words, eq6_320, start, |msg| {
-            let (sent, r) = ch.step(crate::hidden::from_320(msg));
+        if let Some((weight, value)) = crate::quad::gpu_rounds_on_streams(|| weight_streams(&streams, n), words, &eq6, start, |msg| {
+            let (sent, r) = ch.step(msg);
             rounds.push(sent);
             point.push(r);
-            crate::hidden::to_320(r).expect("a GF(2^320) challenge")
+            r
         }) {
-            return Ok((rounds, point, crate::hidden::from_320(value), crate::hidden::from_320(weight)));
+            return Ok((rounds, point, value, weight));
         }
     }
     let d = 1usize << k;

@@ -3490,28 +3490,28 @@ enum DenseTables<E: ChallengeField> {
     /// they are [`crate::gpu::ZEROCHECK_CPU_TAIL_ROWS`] long.
     #[cfg(feature = "vulkan")]
     Gpu {
-        session: crate::gpu::ServiceZerocheck,
+        session: crate::gpu::ServiceZerocheck<E>,
         rows: usize,
         start: crate::slab::Span,
         /// The queued sums of the current round, collected by [`DenseRegion::settle`].
-        pending: Option<GpuSums>,
+        pending: Option<GpuSums<E>>,
         /// The factor the device's sums carry (one).
-        scale: BinExt,
+        scale: E,
     },
 }
 
 /// A GPU region's queued sums: `[T0, Tinf]` of an eq weight, or the message of a weight table.
 #[cfg(feature = "vulkan")]
-enum GpuSums {
-    Eq(crate::gpu::Pending<Result<Option<[BinExt; 2]>, dsig_vulkan::Error>>),
+enum GpuSums<E: ChallengeField> {
+    Eq(crate::gpu::Pending<Result<Option<[E; 2]>, dsig_vulkan::Error>>),
 }
 
 #[cfg(feature = "vulkan")]
-impl GpuSums {
+impl<E: ChallengeField> GpuSums<E> {
     /// The sums as [`DenseSums`] (`[T0, 0, Tinf, 0]` of an eq weight), `None` after the last fold.
-    fn wait(self) -> Result<Option<DenseSums>, dsig_vulkan::Error> {
+    fn wait(self) -> Result<Option<DenseSums<E>>, dsig_vulkan::Error> {
         match self {
-            Self::Eq(p) => Ok(p.wait()?.map(|[t0, tinf]| [t0, BinExt::ZERO, tinf, BinExt::ZERO])),
+            Self::Eq(p) => Ok(p.wait()?.map(|[t0, tinf]| [t0, E::ZERO, tinf, E::ZERO])),
         }
     }
 }
@@ -3685,12 +3685,11 @@ impl<E: ChallengeField> DenseRegion<E> {
         let weight = DenseWeight::Eq { tau_rows, k: e6 };
         #[cfg(feature = "vulkan")]
         if let DenseWeight::Eq { tau_rows, .. } = &weight
-            && let Some(eq3) = crate::hidden::as_320(&eq6)
-            && let Some(mut session) = crate::gpu::maybe_start_zerocheck_words(words.take(), &a, &b, &c, eq3.try_into().expect("64 bit weights"))
+            && let Some(mut session) = crate::gpu::maybe_start_zerocheck_words(words.take(), &a, &b, &c, &eq6)
         {
             let (lo, hi) = Self::eq_factors(tau_rows, 0);
-            let pending = Some(GpuSums::Eq(session.sums(crate::hidden::from_320(lo), crate::hidden::from_320(hi))));
-            let tables = DenseTables::Gpu { session, rows, start: crate::slab::Span::now(), pending, scale: BinExt::ONE };
+            let pending = Some(GpuSums::Eq(session.sums(lo, hi)));
+            let tables = DenseTables::Gpu { session, rows, start: crate::slab::Span::now(), pending, scale: E::ONE };
             return Self { tables, weight, round: 0, u_claim, cur_t: [E::ZERO; 3], msg: [E::ZERO; 4], spare: Default::default() };
         }
         let mut region = Self {
@@ -3714,7 +3713,6 @@ impl<E: ChallengeField> DenseRegion<E> {
     #[cfg(feature = "vulkan")]
     fn bind_gpu(&mut self, r: E) {
         let DenseTables::Gpu { session, pending, .. } = &mut self.tables else { unreachable!("a GPU region") };
-        let r3 = crate::hidden::to_320(r).expect("a GPU region exists at GF(2^320)");
         assert!(pending.is_none(), "a GPU region's round is settled before its bind");
         let has_next = session.len() / 2 >= 2;
         let DenseWeight::Eq { tau_rows, k } = &mut self.weight;
@@ -3722,8 +3720,8 @@ impl<E: ChallengeField> DenseRegion<E> {
         self.u_claim = t0 ^ (r * ((t0 ^ t1) ^ ((E::ONE ^ r) * tinf)));
         *k *= E::ONE ^ tau_rows[self.round] ^ r;
         self.round += 1;
-        let factors = has_next.then(|| crate::hidden::from_320(Self::eq_factors(tau_rows, self.round)));
-        *pending = Some(GpuSums::Eq(session.bind(r3, factors)));
+        let factors = has_next.then(|| Self::eq_factors(tau_rows, self.round));
+        *pending = Some(GpuSums::Eq(session.bind(r, factors)));
     }
 
     /// Collect a GPU region's queued sums into the round's message; the tables come to the host
@@ -3748,10 +3746,10 @@ impl<E: ChallengeField> DenseRegion<E> {
                     let (log_rows, rounds) = (rows.trailing_zeros(), self.round);
                     crate::slab::trace("zerocheck: GPU region", *start, format_args!("2^{log_rows} rows, {rounds} rounds, kernels {ms:.3} ms"));
                 }
-                self.tables = DenseTables::Field(crate::hidden::from_320(tables));
+                self.tables = DenseTables::Field(tables);
             }
             match sums {
-                Some(sums) => self.set_message(crate::hidden::from_320(sums)),
+                Some(sums) => self.set_message(sums),
                 None => self.msg = [E::ZERO; 4],
             }
         }
@@ -3816,7 +3814,7 @@ impl<E: ChallengeField> DenseRegion<E> {
             #[cfg(feature = "vulkan")]
             DenseTables::Gpu { session, .. } => {
                 let (t, _) = session.download().unwrap_or_else(|e| panic!("Vulkan zerocheck download failed inside try_with_gpu scope: {e}"));
-                Self::field_t1(&eq, pairs, &crate::hidden::from_320(t))
+                Self::field_t1(&eq, pairs, &t)
             }
         }
     }
@@ -4071,7 +4069,7 @@ impl<E: ChallengeField> DenseRegion<E> {
 /// onto `tables`); each shift's group is `base` plus its number in `shifts`. `None` without
 /// flat rows.
 #[cfg(feature = "vulkan")]
-fn flat_row_terms<'s>(sys: &'s WordSystem, r: &[BinExt], sides: [BinExt; 3], shifts: &mut ShiftIndex<'_, BinExt>, base: usize, tables: &mut Vec<BinExt>) -> Option<crate::gpu::RowTerms<'s>> {
+fn flat_row_terms<'s, E: ChallengeField>(sys: &'s WordSystem, r: &[E], sides: [E; 3], shifts: &mut ShiftIndex<'_, E>, base: usize, tables: &mut Vec<E>) -> Option<crate::gpu::RowTerms<'s>> {
     const CHUNK: usize = 1 << 14;
     let f = sys.consts.len();
     if f == 0 {
@@ -4130,19 +4128,19 @@ fn flat_row_terms<'s>(sys: &'s WordSystem, r: &[BinExt], sides: [BinExt; 3], shi
 /// job); the shifts' bit profiles `P_op` beside them. The CPU sums the same products into `Q_op`
 /// ([`factor_word_step_weights`]).
 #[cfg(feature = "vulkan")]
-fn word_step_entries<'s>(
+fn word_step_entries<'s, E: ChallengeField>(
     sys: &'s WordSystem,
-    eq_r_j: &[BinExt],
-    r_i: &[BinExt],
-    scale_data: BinExt,
-    gamma: BinExt,
-    lin: Option<Lin<'s, BinExt>>,
-) -> (Vec<[BinExt; 64]>, crate::gpu::BlockExpand<'s>, Vec<BinExt>) {
+    eq_r_j: &[E],
+    r_i: &[E],
+    scale_data: E,
+    gamma: E,
+    lin: Option<Lin<'s, E>>,
+) -> (Vec<[E; 64]>, crate::gpu::BlockExpand<'s>, Vec<E>) {
     let layout = RowLayout::from_system(sys);
     let g1 = scale_data * gamma;
     let sides = [scale_data, g1, g1 * gamma];
     let mut shifts = ShiftIndex::new(eq_r_j);
-    let mut tables: Vec<BinExt> = Vec::new();
+    let mut tables: Vec<E> = Vec::new();
     let mut rows: Vec<crate::gpu::RowTerms<'s>> = flat_row_terms(sys, r_i, sides, &mut shifts, 0, &mut tables).into_iter().collect();
     let (inst_weights, jobs) = block_ref_jobs(sys, &layout, r_i, sides, &mut shifts);
     let inst_at: Vec<u32> = inst_weights
@@ -4167,7 +4165,7 @@ fn word_step_entries<'s>(
         let eq_tau_j = eq_table(&tau[..BIT_VARS]);
         let mut lshifts = ShiftIndex::new(&eq_tau_j);
         let c_side = sides[2] * gamma * gamma * gamma;
-        rows.extend(flat_row_terms(lsys, &tau[BIT_VARS..], [BinExt::ZERO, BinExt::ZERO, c_side], &mut lshifts, p_ops.len(), &mut tables));
+        rows.extend(flat_row_terms(lsys, &tau[BIT_VARS..], [E::ZERO, E::ZERO, c_side], &mut lshifts, p_ops.len(), &mut tables));
         p_ops.extend(lshifts.p_ops);
     }
     assert!(tables.len() <= u32::MAX as usize, "factor tables indexed by u32");
@@ -4181,17 +4179,17 @@ fn word_step_entries<'s>(
 /// (nothing sent) outside a scope.
 #[cfg(feature = "vulkan")]
 #[allow(clippy::too_many_arguments)]
-fn prove_word_inner_on_device(
+fn prove_word_inner_on_device<E: ChallengeField>(
     sys: &WordSystem,
-    eq_r_j: &[BinExt],
-    r_i: &[BinExt],
-    scale_data: BinExt,
-    gamma: BinExt,
-    lin: Option<Lin<'_, BinExt>>,
+    eq_r_j: &[E],
+    r_i: &[E],
+    scale_data: E,
+    gamma: E,
+    lin: Option<Lin<'_, E>>,
     seg_words: &[u64],
     label: &[u8],
-    tx: &mut Tx<'_>,
-) -> Option<(Vec<[BinExt; 2]>, Vec<BinExt>, BinExt)> {
+    tx: &mut Tx<'_, E>,
+) -> Option<(Vec<[E; 2]>, Vec<E>, E)> {
     let mut phase = crate::slab::PhaseTimer::start();
     let mut p_ops = Vec::new();
     let (gpu, placed) = crate::gpu::maybe_word_inner_block(seg_words, || {
@@ -4212,17 +4210,17 @@ fn prove_word_inner_on_device(
     })?;
     phase.lap("word inner: step weight entries and bit profiles on the device");
     // A shift's group is its number; a shift with no entry has no group and a zero profile.
-    let mut s_ops: Vec<Vec<BinExt>> = (0..p_ops.len())
+    let mut s_ops: Vec<Vec<E>> = (0..p_ops.len())
         .map(|oi| match placed.raw.binary_search(&(oi as u32)) {
             Ok(g) => placed.sums[64 * g..64 * g + 64].to_vec(),
-            Err(_) => vec![BinExt::ZERO; 64],
+            Err(_) => vec![E::ZERO; 64],
         })
         .collect();
-    let mut p_vecs: Vec<Vec<BinExt>> = p_ops.iter().map(|p| p.to_vec()).collect();
+    let mut p_vecs: Vec<Vec<E>> = p_ops.iter().map(|p| p.to_vec()).collect();
     let mut rounds = Vec::with_capacity(BIT_VARS + seg_words.len().trailing_zeros() as usize);
     let mut point = Vec::with_capacity(rounds.capacity());
     for _ in 0..BIT_VARS {
-        let mut msg = [BinExt::ZERO; 2];
+        let mut msg = [E::ZERO; 2];
         for (p, s) in p_vecs.iter().zip(&s_ops) {
             let [c0, c2] = pair_products_c02(p, s);
             msg[0] ^= c0;
@@ -4238,8 +4236,8 @@ fn prove_word_inner_on_device(
             *s = fold(s, r);
         }
     }
-    let eq_j: [BinExt; 64] = eq_table(&point[..BIT_VARS]).try_into().expect("64 bit weights");
-    let scales: Vec<BinExt> = placed.raw.iter().map(|&g| p_vecs.get(g as usize).map_or(BinExt::ZERO, |p| p[0])).collect();
+    let eq_j: [E; 64] = eq_table(&point[..BIT_VARS]).try_into().expect("64 bit weights");
+    let scales: Vec<E> = placed.raw.iter().map(|&g| p_vecs.get(g as usize).map_or(E::ZERO, |p| p[0])).collect();
     let seg_val = crate::quad::prove_c02_rounds_on_wiring_block(
         &gpu,
         0,
@@ -4281,16 +4279,9 @@ fn prove_word_inner_factored<E: ChallengeField>(
 ) -> (Vec<[E; 2]>, Vec<E>, E) {
     #[cfg(feature = "vulkan")]
     if eq_rho_lane.is_none()
-        && let (Some(eq_r_j), Some(r_i), Some(scale_data), Some(gamma)) =
-            (crate::hidden::as_320(eq_r_j), crate::hidden::as_320(r_i), crate::hidden::to_320(scale_data), crate::hidden::to_320(gamma))
-        && let Some(lin) = match lin {
-            None => Some(None),
-            Some(Lin { sys, tau }) => crate::hidden::as_320(tau).map(|tau| Some(Lin { sys, tau })),
-        }
-        && let Some(tx) = tx.at_320()
         && let Some(out) = prove_word_inner_on_device(sys, eq_r_j, r_i, scale_data, gamma, lin, seg_words, label, tx)
     {
-        return crate::hidden::from_320(out);
+        return out;
     }
     let wv = sys.transparent_word_vars();
     let num_words = 1usize << wv;
@@ -4638,9 +4629,10 @@ struct OuterRegion<E: ChallengeField> {
 
 /// The three sides of `sys`'s rows in every lane of `seg_words` ([`WordSystem::eval_lane_rows`]):
 /// on the device that holds the segment, when it takes the region, else on the host.
-fn lane_sides(sys: &WordSystem, seg_words: &[u64], lane_stride: usize, num_lanes: usize, row_vars: usize) -> ([Vec<u64>; 3], Option<RegionWords>) {
+fn lane_sides<E: ChallengeField>(sys: &WordSystem, seg_words: &[u64], lane_stride: usize, num_lanes: usize, row_vars: usize) -> ([Vec<u64>; 3], Option<RegionWords>) {
     #[cfg(feature = "vulkan")]
     if num_lanes << row_vars >= DENSE_ALONE
+        && crate::gpu::products_on_device::<E>()
         && let Some(words) = crate::gpu::maybe_lane_rows(seg_words, lane_stride, num_lanes, row_vars, || sys.device_rows())
     {
         return (Default::default(), Some(words));
@@ -4759,7 +4751,7 @@ fn prove_joint_outer<E: ChallengeField>(
         // A region the device takes uploads its words once: its bit sums run there and its
         // session starts there from the same words after the six bit rounds.
         #[cfg(feature = "vulkan")]
-        let words = if reg.device.is_some() { reg.device.take() } else if crate::hidden::is_320::<E>() { crate::gpu::maybe_upload_zerocheck_words(&reg.a_words, &reg.b_words, &reg.c_words) } else { None };
+        let words = if reg.device.is_some() { reg.device.take() } else if crate::gpu::products_on_device::<E>() { crate::gpu::maybe_upload_zerocheck_words(&reg.a_words, &reg.b_words, &reg.c_words) } else { None };
         #[cfg(not(feature = "vulkan"))]
         let words: Option<RegionWords> = reg.device.take();
         let reg_acc = match &words {
@@ -4767,8 +4759,7 @@ fn prove_joint_outer<E: ChallengeField>(
             Some(words) => {
                 let RowWeight::Eq(tau_rows) = &reg.rows;
                 let k = tau_rows.len().min(BIT_SUM_LO_VARS);
-                let (lo, hi): (Vec<BinExt>, Vec<BinExt>) = (crate::hidden::from_320(eq_table(&tau_rows[..k])), crate::hidden::from_320(eq_table(&tau_rows[k..])));
-                crate::hidden::from_320(crate::gpu::zerocheck_bit_sums(words, &lo, &hi))
+                crate::gpu::zerocheck_bit_sums(words, &eq_table(&tau_rows[..k]), &eq_table(&tau_rows[k..]))
             }
             #[cfg(not(feature = "vulkan"))]
             Some(never) => match *never {},
@@ -5513,7 +5504,7 @@ impl Coprocessor for SimdWordAndCo<'_> {
 
         let mut phase = crate::slab::PhaseTimer::start();
         // The product rows' `(A, B, C)` across all `2^lane_vars` lanes, in 64-lane batches.
-        let ([a_words, b_words, c_words], device) = lane_sides(&self.rows.prod, seg_words, lane_stride, num_lanes, rv);
+        let ([a_words, b_words, c_words], device) = lane_sides::<BinExt>(&self.rows.prod, seg_words, lane_stride, num_lanes, rv);
         phase.lap("simd word_and: row words");
 
         // Every row of the row space is weighed: a padding row's sides are zero, so it holds.
@@ -5923,7 +5914,7 @@ impl Coprocessor for RaggedSimdWordAndCo<'_> {
             let lv = r.lane_vars;
             let lane_stride = 1usize << wv;
             let num_lanes = 1usize << lv;
-            let ([a_words, b_words, c_words], device) = lane_sides(r.system, seg_words, lane_stride, num_lanes, rv);
+            let ([a_words, b_words, c_words], device) = lane_sides::<BinExt>(r.system, seg_words, lane_stride, num_lanes, rv);
             let w_m = BIT_VARS + rv + lv;
             packed_regions.push(OuterRegion {
                 w_m,

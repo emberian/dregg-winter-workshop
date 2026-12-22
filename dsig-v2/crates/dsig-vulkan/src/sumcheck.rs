@@ -24,13 +24,12 @@ use core::ops::Deref;
 
 use dsig_binfield::poly::{eq_table, fold};
 use dsig_binfield::zk_sumcheck::RoundOracle;
-use dsig_binfield::{BIN_EXT_BYTES, BinExt, GF2_64};
-use dsig_field::Field;
+use dsig_binfield::{BIN_EXT_BYTES, BinExt, ChallengeField, GF2_64};
 
 use crate::wiring::BlockWords;
 use crate::{
-    Buffer, Device, Error, Kernel, Step, binexts_as_bytes, copy_bytes_to_binexts, copy_bytes_to_u32s,
-    to_u32, u32s_as_bytes, words_as_bytes,
+    Buffer, Device, Error, Kernel, Step, Wide, binexts_as_bytes, copy_bytes_to_binexts, copy_bytes_to_exts, copy_bytes_to_u32s,
+    exts_as_bytes, to_u32, u32s_as_bytes, words_as_bytes,
 };
 
 /// Chimera GPU-to-CPU handoff threshold (`1,024` `BinExt` elements = `40 KiB` per table).
@@ -79,31 +78,38 @@ pub(crate) fn check_sg32(dev: &Device) -> Result<(), Error> {
 /// Convert `[c0, c1, c2]` from `pair_products` into `[g(0), g(1), g(X)]`, bit-identical to
 /// `dsig_slab::bit_stream::dense_round`.
 #[inline]
-pub fn pair_products_to_round_evals([c0, c1, c2]: [BinExt; 3]) -> Vec<BinExt> {
+pub fn pair_products_to_round_evals<E: ChallengeField>([c0, c1, c2]: [E; 3]) -> Vec<E> {
     vec![c0, c1, c0 + (c0 + c1 + c2).mul_node(2) + c2.mul_node(4)]
 }
 
-#[inline]
-fn decode_ext_u32s(words: &[u32], idx: usize) -> BinExt {
-    let base = 10 * idx;
-    BinExt(core::array::from_fn(|c| {
-        let lo = words[base + 2 * c] as u64;
-        let hi = words[base + 2 * c + 1] as u64;
-        GF2_64(lo | (hi << 32))
-    }))
+/// `u32` words an element of `E` in a kernel's `aux` buffer (its limbs, low half first).
+pub(crate) const fn ext_u32s<E: ChallengeField>() -> usize {
+    2 * E::WORDS
 }
 
 #[inline]
-fn encode_ext_u32s(e: BinExt, dst: &mut [u32]) {
-    for c in 0..5 {
-        let v = e.0[c].0;
-        dst[2 * c] = v as u32;
-        dst[2 * c + 1] = (v >> 32) as u32;
+pub(crate) fn decode_ext_u32s<E: ChallengeField>(words: &[u32], idx: usize) -> E {
+    let base = ext_u32s::<E>() * idx;
+    let limbs: Vec<GF2_64> = (0..E::WORDS)
+        .map(|c| {
+            let lo = words[base + 2 * c] as u64;
+            let hi = words[base + 2 * c + 1] as u64;
+            GF2_64(lo | (hi << 32))
+        })
+        .collect();
+    E::from_words(&limbs)
+}
+
+#[inline]
+pub(crate) fn encode_ext_u32s<E: ChallengeField>(e: E, dst: &mut [u32]) {
+    for (c, w) in e.words().iter().enumerate() {
+        dst[2 * c] = w.0 as u32;
+        dst[2 * c + 1] = (w.0 >> 32) as u32;
     }
 }
 
 #[inline]
-fn decode_triple_bytes(bytes: &[u8]) -> [BinExt; 3] {
+fn decode_triple_bytes<E: ChallengeField>(bytes: &[u8]) -> [E; 3] {
     let w = copy_bytes_to_u32s(bytes);
     [decode_ext_u32s(&w, 0), decode_ext_u32s(&w, 1), decode_ext_u32s(&w, 2)]
 }
@@ -116,8 +122,8 @@ fn sg_groups(items: usize, cap: usize) -> Result<u32, Error> {
 }
 
 impl Device {
-    /// Multiply `a[i] * b[i]` in `BinExt = GF(2^320)` on the GPU (`slab_sumcheck.comp`, Mode 0).
-    pub fn binext_mul_batch(&self, a: &[BinExt], b: &[BinExt]) -> Result<Vec<BinExt>, Error> {
+    /// Multiply `a[i] * b[i]` in the challenge field `E` on the GPU (`slab_sumcheck.comp`, Mode 0).
+    pub fn binext_mul_batch<E: ChallengeField>(&self, a: &[E], b: &[E]) -> Result<Vec<E>, Error> {
         check_sg32(self)?;
         if a.len() != b.len() {
             return Err(Error::Shape(format!("binext_mul_batch length mismatch: {} vs {}", a.len(), b.len())));
@@ -127,7 +133,7 @@ impl Device {
         }
         let n = a.len();
         let bytes = (n as u64)
-            .checked_mul(BIN_EXT_BYTES as u64)
+            .checked_mul(E::BYTES as u64)
             .ok_or_else(|| Error::Shape("binext_mul_batch byte size overflow".into()))?;
         let buf_a = self.buffer(bytes)?;
         let buf_b = self.buffer(bytes)?;
@@ -136,11 +142,11 @@ impl Device {
         let groups = sg_groups(n, 65535)?;
         let push = [to_u32(n, "count")?, MODE_MUL_BATCH, 0, 0];
         let steps = [
-            Step::Upload(&buf_a, binexts_as_bytes(a)),
-            Step::Upload(&buf_b, binexts_as_bytes(b)),
+            Step::Upload(&buf_a, exts_as_bytes(a)),
+            Step::Upload(&buf_b, exts_as_bytes(b)),
             Step::TimerStart,
             Step::Dispatch(
-                Kernel::SlabSumcheck,
+                Wide::SlabSumcheck.at::<E>(),
                 vec![&buf_a, &buf_b, &buf_out, &dummy, &dummy],
                 push,
                 groups,
@@ -148,12 +154,12 @@ impl Device {
             Step::TimerStop,
             Step::Download(&buf_out, 0, bytes),
         ];
-        self.run_with(&steps, |slices| copy_bytes_to_binexts(slices[0]))
+        self.run_with(&steps, |slices| copy_bytes_to_exts(slices[0]))
     }
 
-    /// Compute one round's `pair_products` `[c0, c1, c2]` over dense `BinExt` tables `(w, m)` on
-    /// the GPU (`slab_sumcheck.comp`, Mode 1).
-    pub fn binext_pair_products(&self, w: &[BinExt], m: &[BinExt]) -> Result<[BinExt; 3], Error> {
+    /// Compute one round's `pair_products` `[c0, c1, c2]` over dense tables `(w, m)` of the challenge
+    /// field `E` on the GPU (`slab_sumcheck.comp`, Mode 1).
+    pub fn binext_pair_products<E: ChallengeField>(&self, w: &[E], m: &[E]) -> Result<[E; 3], Error> {
         check_sg32(self)?;
         if w.len() != m.len() || w.is_empty() || !w.len().is_multiple_of(2) {
             return Err(Error::Shape(format!(
@@ -163,26 +169,26 @@ impl Device {
             )));
         }
         let pairs = w.len() / 2;
-        let bytes = (w.len() as u64) * (BIN_EXT_BYTES as u64);
+        let bytes = (w.len() as u64) * (E::BYTES as u64);
         let buf_w = self.buffer(bytes)?;
         let buf_m = self.buffer(bytes)?;
         let dummy = self.buffer(16)?;
-        let aux = self.buffer(120)?;
+        let aux = self.buffer(3 * E::BYTES as u64)?;
         let groups = sg_groups(pairs, MAX_ATOMIC_GROUPS)?;
         let push = [to_u32(pairs, "pairs")?, MODE_PAIR_PRODUCTS, 0, 0];
         let steps = [
-            Step::Upload(&buf_w, binexts_as_bytes(w)),
-            Step::Upload(&buf_m, binexts_as_bytes(m)),
-            Step::Zero(&aux, 120),
+            Step::Upload(&buf_w, exts_as_bytes(w)),
+            Step::Upload(&buf_m, exts_as_bytes(m)),
+            Step::Zero(&aux, 3 * E::BYTES as u64),
             Step::TimerStart,
             Step::Dispatch(
-                Kernel::SlabSumcheck,
+                Wide::SlabSumcheck.at::<E>(),
                 vec![&buf_w, &buf_m, &dummy, &dummy, &aux],
                 push,
                 groups,
             ),
             Step::TimerStop,
-            Step::Download(&aux, 0, 120),
+            Step::Download(&aux, 0, 3 * E::BYTES as u64),
         ];
         self.run_with(&steps, |slices| decode_triple_bytes(slices[0]))
     }
@@ -259,20 +265,20 @@ impl Device {
 /// `desc` holds six words a stream (`base, count, step_log, lo_at, s_at, 0`; the last two index
 /// `tables`); `routes` holds `blocks + 1` offsets, then for each block of `2^block_log` entries
 /// the ids of the streams that meet it. Blocks hold at least 32 entries.
-pub struct WeightStreams {
+pub struct WeightStreams<E: ChallengeField = BinExt> {
     pub desc: Vec<u32>,
     pub routes: Vec<u32>,
-    pub tables: Vec<BinExt>,
+    pub tables: Vec<E>,
     pub block_log: u32,
     pub blocks: u32,
     pub points: Vec<u32>,
-    pub point_values: Vec<BinExt>,
+    pub point_values: Vec<E>,
 }
 
-impl WeightStreams {
+impl<E: ChallengeField> WeightStreams<E> {
     /// `w` on the host, `n` entries.
-    pub fn to_vec(&self, n: usize) -> Vec<BinExt> {
-        let mut w = vec![BinExt::ZERO; n];
+    pub fn to_vec(&self, n: usize) -> Vec<E> {
+        let mut w = vec![E::ZERO; n];
         for d in self.desc.chunks_exact(6) {
             let (base, count, step_log, lo_at, s_at) = (d[0] as usize, d[1] as usize, d[2], d[3] as usize, d[4] as usize);
             for rel in 0..count {
@@ -288,19 +294,19 @@ impl WeightStreams {
 
 /// Where a dense session's `w` comes from.
 #[derive(Clone, Copy)]
-enum WSource<'a> {
-    Table(&'a [BinExt]),
-    Streams(&'a WeightStreams),
+enum WSource<'a, E: ChallengeField> {
+    Table(&'a [E]),
+    Streams(&'a WeightStreams<E>),
 }
 
 /// Where a dense session's `m` comes from.
 #[derive(Clone, Copy)]
-enum MSource<'a> {
-    Table(&'a [BinExt]),
-    Words(BlockWords<'a>, &'a [BinExt; 64]),
+enum MSource<'a, E: ChallengeField> {
+    Table(&'a [E]),
+    Words(BlockWords<'a>, &'a [E; 64]),
 }
 
-impl MSource<'_> {
+impl<E: ChallengeField> MSource<'_, E> {
     fn len(&self) -> usize {
         match self {
             Self::Table(m) => m.len(),
@@ -308,7 +314,7 @@ impl MSource<'_> {
         }
     }
 
-    fn to_vec(&self, dev: &Device) -> Result<Vec<BinExt>, Error> {
+    fn to_vec(&self, dev: &Device) -> Result<Vec<E>, Error> {
         match self {
             Self::Table(m) => Ok(m.to_vec()),
             Self::Words(words, eq6) => {
@@ -325,7 +331,7 @@ impl MSource<'_> {
     }
 }
 
-enum DenseState {
+enum DenseState<E: ChallengeField> {
     Gpu {
         w_cur: Buffer,
         m_cur: Buffer,
@@ -334,36 +340,36 @@ enum DenseState {
         aux: Buffer,
         len: usize,
         skip_c1: bool,
-        pending_c012: Option<[BinExt; 3]>,
+        pending_c012: Option<[E; 3]>,
     },
     Cpu {
-        w: Vec<BinExt>,
-        m: Vec<BinExt>,
+        w: Vec<E>,
+        m: Vec<E>,
     },
 }
 
-/// GPU-resident `Chimera` degree-2 product sumcheck session over dense `BinExt` tables `(w, m)`.
+/// GPU-resident `Chimera` degree-2 product sumcheck session over dense `E` tables `(w, m)`.
 ///
 /// Generic over `D: Deref<Target = Device>` so callers can borrow `&Device` or share `Rc<Device>`.
-pub struct GpuDenseSumcheck<D: Deref<Target = Device>> {
+pub struct GpuDenseSumcheck<D: Deref<Target = Device>, E: ChallengeField = BinExt> {
     dev: D,
-    state: DenseState,
+    state: DenseState<E>,
     tail_threshold: usize,
     stats: SumcheckStats,
 }
 
-impl<D: Deref<Target = Device>> GpuDenseSumcheck<D> {
+impl<D: Deref<Target = Device>, E: ChallengeField> GpuDenseSumcheck<D, E> {
     /// Upload `(w, m)` once to VRAM and start a `Chimera` session with the default `1,024`-element
     /// (`40 KiB`) CPU handoff threshold.
-    pub fn start(dev: D, w: &[BinExt], m: &[BinExt]) -> Result<Self, Error> {
+    pub fn start(dev: D, w: &[E], m: &[E]) -> Result<Self, Error> {
         Self::start_with_threshold(dev, w, m, CHIMERA_CPU_TAIL_ELEMS)
     }
 
     /// Start a `Chimera` session with a custom power-of-two CPU handoff threshold (`>= 2`).
     pub fn start_with_threshold(
         dev: D,
-        w: &[BinExt],
-        m: &[BinExt],
+        w: &[E],
+        m: &[E],
         tail_threshold: usize,
     ) -> Result<Self, Error> {
         Self::start_inner(dev, WSource::Table(w), MSource::Table(m), tail_threshold, false)
@@ -373,8 +379,8 @@ impl<D: Deref<Target = Device>> GpuDenseSumcheck<D> {
     /// callers such as `claim_batch` that derive `c1 = claim ^ c0`).
     pub fn start_c02_with_threshold(
         dev: D,
-        w: &[BinExt],
-        m: &[BinExt],
+        w: &[E],
+        m: &[E],
         tail_threshold: usize,
     ) -> Result<Self, Error> {
         Self::start_inner(dev, WSource::Table(w), MSource::Table(m), tail_threshold, true)
@@ -386,9 +392,9 @@ impl<D: Deref<Target = Device>> GpuDenseSumcheck<D> {
     /// VRAM by 4-bit split tables of `eq6` in shared memory.
     pub fn start_c02_on_words_with_threshold(
         dev: D,
-        w: &[BinExt],
+        w: &[E],
         words: &[u64],
-        eq6: &[BinExt; 64],
+        eq6: &[E; 64],
         tail_threshold: usize,
     ) -> Result<Self, Error> {
         Self::start_inner(dev, WSource::Table(w), MSource::Words(BlockWords::Host(words), eq6), tail_threshold, true)
@@ -399,9 +405,9 @@ impl<D: Deref<Target = Device>> GpuDenseSumcheck<D> {
     /// points and the words cross the bus.
     pub fn start_c02_streams_with_threshold(
         dev: D,
-        streams: &WeightStreams,
+        streams: &WeightStreams<E>,
         words: BlockWords<'_>,
-        eq6: &[BinExt; 64],
+        eq6: &[E; 64],
         tail_threshold: usize,
     ) -> Result<Self, Error> {
         Self::start_inner(dev, WSource::Streams(streams), MSource::Words(words, eq6), tail_threshold, true)
@@ -409,8 +415,8 @@ impl<D: Deref<Target = Device>> GpuDenseSumcheck<D> {
 
     fn start_inner(
         dev: D,
-        w: WSource<'_>,
-        m: MSource<'_>,
+        w: WSource<'_, E>,
+        m: MSource<'_, E>,
         tail_threshold: usize,
         skip_c1: bool,
     ) -> Result<Self, Error> {
@@ -438,49 +444,49 @@ impl<D: Deref<Target = Device>> GpuDenseSumcheck<D> {
                 stats: SumcheckStats::default(),
             });
         }
-        let bytes = (n as u64) * (BIN_EXT_BYTES as u64);
-        let half_bytes = ((n / 2) as u64) * (BIN_EXT_BYTES as u64);
+        let bytes = (n as u64) * (E::BYTES as u64);
+        let half_bytes = ((n / 2) as u64) * (E::BYTES as u64);
         let w_cur = dev.buffer(bytes)?;
         let m_cur = dev.buffer(bytes)?;
         let w_next = dev.buffer(half_bytes)?;
         let m_next = dev.buffer(half_bytes)?;
-        let aux = dev.buffer(160)?;
+        let aux = dev.buffer(4 * E::BYTES as u64)?;
         let mut stats = SumcheckStats::default();
         // Buffers the device reads the sources from: words and eq6, then the streams' descriptors,
         // routes and tables.
         let mut scratch: Vec<Buffer> = Vec::new();
         if let MSource::Words(..) = m {
             scratch.push(dev.buffer((n as u64) * 8)?);
-            scratch.push(dev.buffer(64 * BIN_EXT_BYTES as u64)?);
+            scratch.push(dev.buffer(64 * E::BYTES as u64)?);
         }
         if let WSource::Streams(st) = w {
             assert_eq!(st.points.len(), st.point_values.len());
             scratch.push(dev.buffer((st.desc.len().max(1) * 4) as u64)?);
             scratch.push(dev.buffer((st.routes.len().max(1) * 4) as u64)?);
-            scratch.push(dev.buffer((st.tables.len().max(1) * BIN_EXT_BYTES) as u64)?);
+            scratch.push(dev.buffer((st.tables.len().max(1) * E::BYTES) as u64)?);
             if !st.points.is_empty() {
                 scratch.push(dev.buffer((st.points.len() * 4) as u64)?);
-                scratch.push(dev.buffer((st.point_values.len() * BIN_EXT_BYTES) as u64)?);
+                scratch.push(dev.buffer((st.point_values.len() * E::BYTES) as u64)?);
             }
         }
         let mut steps = Vec::new();
         match &m {
-            MSource::Table(m) => steps.push(Step::Upload(&m_cur, binexts_as_bytes(m))),
+            MSource::Table(m) => steps.push(Step::Upload(&m_cur, exts_as_bytes(m))),
             MSource::Words(words, eq6) => {
                 steps.push(words.write_to(&scratch[0], 0));
-                steps.push(Step::Upload(&scratch[1], binexts_as_bytes(*eq6)));
+                steps.push(Step::Upload(&scratch[1], exts_as_bytes(*eq6)));
             }
         }
         let st_at = if matches!(m, MSource::Words(..)) { 2 } else { 0 };
         match w {
-            WSource::Table(w) => steps.push(Step::Upload(&w_cur, binexts_as_bytes(w))),
+            WSource::Table(w) => steps.push(Step::Upload(&w_cur, exts_as_bytes(w))),
             WSource::Streams(st) => {
                 steps.push(Step::Upload(&scratch[st_at], u32s_as_bytes(&st.desc)));
                 steps.push(Step::Upload(&scratch[st_at + 1], u32s_as_bytes(&st.routes)));
-                steps.push(Step::Upload(&scratch[st_at + 2], binexts_as_bytes(&st.tables)));
+                steps.push(Step::Upload(&scratch[st_at + 2], exts_as_bytes(&st.tables)));
                 if !st.points.is_empty() {
                     steps.push(Step::Upload(&scratch[st_at + 3], u32s_as_bytes(&st.points)));
-                    steps.push(Step::Upload(&scratch[st_at + 4], binexts_as_bytes(&st.point_values)));
+                    steps.push(Step::Upload(&scratch[st_at + 4], exts_as_bytes(&st.point_values)));
                 }
             }
         }
@@ -490,23 +496,23 @@ impl<D: Deref<Target = Device>> GpuDenseSumcheck<D> {
         }
         if let MSource::Words(..) = m {
             let groups = n.div_ceil(256).min(4096) as u32;
-            steps.push(Step::Dispatch(Kernel::SlabWordValues, vec![&scratch[0], &scratch[1], &m_cur], [to_u32(n, "words")?, 0, 0, 0], groups));
+            steps.push(Step::Dispatch(Wide::SlabWordValues.at::<E>(), vec![&scratch[0], &scratch[1], &m_cur], [to_u32(n, "words")?, 0, 0, 0], groups));
         }
         if let WSource::Streams(st) = w {
             let groups = n.div_ceil(128).min(4096) as u32;
             let push = [to_u32(n, "entries")?, st.block_log, st.blocks, 0];
             steps.push(Step::Dispatch(
-                Kernel::SlabClaimWeights,
+                Wide::SlabClaimWeights.at::<E>(),
                 vec![&scratch[st_at], &scratch[st_at + 1], &scratch[st_at + 2], &w_cur],
                 push,
                 groups,
             ));
             if !st.points.is_empty() {
                 // Mode 1: XOR every point into `w`, one 32-bit limb an invocation.
-                let limbs = to_u32(st.points.len() * 10, "point limbs")?;
+                let limbs = to_u32(st.points.len() * ext_u32s::<E>(), "point limbs")?;
                 let groups = (limbs as usize).div_ceil(128).min(4096) as u32;
                 steps.push(Step::Dispatch(
-                    Kernel::SlabClaimWeights,
+                    Wide::SlabClaimWeights.at::<E>(),
                     vec![&scratch[st_at + 3], &scratch[st_at + 1], &scratch[st_at + 4], &w_cur],
                     [limbs, 0, 0, 1],
                     groups,
@@ -540,8 +546,8 @@ impl<D: Deref<Target = Device>> GpuDenseSumcheck<D> {
     /// A `[c0, 0, c2]` session on `n`-entry tables `w`, `m` already in VRAM (`kernel_ms` the device
     /// time that built them).
     pub(crate) fn on_device(dev: D, w_cur: Buffer, m_cur: Buffer, n: usize, tail_threshold: usize, kernel_ms: f64) -> Result<Self, Error> {
-        let half_bytes = ((n / 2) as u64) * (BIN_EXT_BYTES as u64);
-        let (w_next, m_next, aux) = (dev.buffer(half_bytes)?, dev.buffer(half_bytes)?, dev.buffer(160)?);
+        let half_bytes = ((n / 2) as u64) * (E::BYTES as u64);
+        let (w_next, m_next, aux) = (dev.buffer(half_bytes)?, dev.buffer(half_bytes)?, dev.buffer(4 * E::BYTES as u64)?);
         Ok(Self {
             dev,
             state: DenseState::Gpu { w_cur, m_cur, w_next, m_next, aux, len: n, skip_c1: true, pending_c012: None },
@@ -551,7 +557,7 @@ impl<D: Deref<Target = Device>> GpuDenseSumcheck<D> {
     }
 
     /// A session whose tables are small enough to run every round on the host.
-    pub(crate) fn on_host(dev: D, w: Vec<BinExt>, m: Vec<BinExt>, tail_threshold: usize) -> Self {
+    pub(crate) fn on_host(dev: D, w: Vec<E>, m: Vec<E>, tail_threshold: usize) -> Self {
         Self { dev, state: DenseState::Cpu { w, m }, tail_threshold: tail_threshold.max(2), stats: SumcheckStats::default() }
     }
 
@@ -559,8 +565,8 @@ impl<D: Deref<Target = Device>> GpuDenseSumcheck<D> {
     /// skipping `c1` for `-33%` multiplies) into ONE Vulkan submission.
     pub fn start_fused_round0_with_threshold(
         dev: D,
-        w: &[BinExt],
-        m: &[BinExt],
+        w: &[E],
+        m: &[E],
         tail_threshold: usize,
     ) -> Result<Self, Error> {
         check_sg32(&dev)?;
@@ -582,29 +588,29 @@ impl<D: Deref<Target = Device>> GpuDenseSumcheck<D> {
         }
         let n = w.len();
         let pairs = n / 2;
-        let bytes = (n as u64) * (BIN_EXT_BYTES as u64);
-        let half_bytes = (pairs as u64) * (BIN_EXT_BYTES as u64);
+        let bytes = (n as u64) * (E::BYTES as u64);
+        let half_bytes = (pairs as u64) * (E::BYTES as u64);
         let w_cur = dev.buffer(bytes)?;
         let m_cur = dev.buffer(bytes)?;
         let w_next = dev.buffer(half_bytes)?;
         let m_next = dev.buffer(half_bytes)?;
-        let aux = dev.buffer(160)?;
+        let aux = dev.buffer(4 * E::BYTES as u64)?;
         let groups = sg_groups(pairs, MAX_ATOMIC_GROUPS)?;
         let push = [to_u32(pairs, "pairs")?, MODE_PAIR_PRODUCTS, 0, FLAG_SKIP_C1];
         let c012 = dev.run_with(
             &[
-                Step::Upload(&w_cur, binexts_as_bytes(w)),
-                Step::Upload(&m_cur, binexts_as_bytes(m)),
-                Step::Zero(&aux, 120),
+                Step::Upload(&w_cur, exts_as_bytes(w)),
+                Step::Upload(&m_cur, exts_as_bytes(m)),
+                Step::Zero(&aux, 3 * E::BYTES as u64),
                 Step::TimerStart,
                 Step::Dispatch(
-                    Kernel::SlabSumcheck,
+                    Wide::SlabSumcheck.at::<E>(),
                     vec![&w_cur, &m_cur, &w_next, &m_next, &aux],
                     push,
                     groups,
                 ),
                 Step::TimerStop,
-                Step::Download(&aux, 0, 120),
+                Step::Download(&aux, 0, 3 * E::BYTES as u64),
             ],
             |slices| decode_triple_bytes(slices[0]),
         )?;
@@ -612,7 +618,7 @@ impl<D: Deref<Target = Device>> GpuDenseSumcheck<D> {
             gpu_rounds: 1,
             cpu_rounds: 0,
             gpu_kernel_ms: dev.last_kernel_ms().unwrap_or(0.0),
-            bytes_downloaded: 120,
+            bytes_downloaded: 3 * E::BYTES as u64,
         };
         Ok(Self {
             dev,
@@ -650,7 +656,7 @@ impl<D: Deref<Target = Device>> GpuDenseSumcheck<D> {
 
     /// Compute the current round's `[c0, c1, c2]` evaluations. On GPU rounds past the first, this
     /// returns the cached result already computed by the previous fused `bind` dispatch.
-    pub fn round_pair_products(&mut self) -> Result<[BinExt; 3], Error> {
+    pub fn round_pair_products(&mut self) -> Result<[E; 3], Error> {
         match &mut self.state {
             DenseState::Gpu { w_cur, m_cur, w_next, m_next, aux, len, skip_c1, pending_c012 } => {
                 if let Some(c) = *pending_c012 {
@@ -661,21 +667,21 @@ impl<D: Deref<Target = Device>> GpuDenseSumcheck<D> {
                 let flags = if *skip_c1 { FLAG_SKIP_C1 } else { 0 };
                 let push = [to_u32(pairs, "pairs")?, MODE_PAIR_PRODUCTS, 0, flags];
                 let steps = [
-                    Step::Zero(aux, 120),
+                    Step::Zero(aux, 3 * E::BYTES as u64),
                     Step::TimerStart,
                     Step::Dispatch(
-                        Kernel::SlabSumcheck,
+                        Wide::SlabSumcheck.at::<E>(),
                         vec![w_cur, m_cur, w_next, m_next, aux],
                         push,
                         groups,
                     ),
                     Step::TimerStop,
-                    Step::Download(aux, 0, 120),
+                    Step::Download(aux, 0, 3 * E::BYTES as u64),
                 ];
                 let c = self.dev.run_with(&steps, |slices| decode_triple_bytes(slices[0]))?;
                 self.stats.gpu_rounds += 1;
                 self.stats.gpu_kernel_ms += self.dev.last_kernel_ms().unwrap_or(0.0);
-                self.stats.bytes_downloaded += 120;
+                self.stats.bytes_downloaded += 3 * E::BYTES as u64;
                 *pending_c012 = Some(c);
                 Ok(c)
             }
@@ -687,7 +693,7 @@ impl<D: Deref<Target = Device>> GpuDenseSumcheck<D> {
     }
 
     /// Current round evaluations `[g(0), g(1), g(X)]`, bit-identical to `dense_round`.
-    pub fn round_evals_checked(&mut self) -> Result<Vec<BinExt>, Error> {
+    pub fn round_evals_checked(&mut self) -> Result<Vec<E>, Error> {
         Ok(pair_products_to_round_evals(self.round_pair_products()?))
     }
 
@@ -697,14 +703,14 @@ impl<D: Deref<Target = Device>> GpuDenseSumcheck<D> {
     /// `chimera_fold_and_pair_products` dispatch that writes the halved ping-pong tables in VRAM
     /// AND returns the next round's `120 B` `[c0, c1, c2]`. When the halved table reaches
     /// `<= tail_threshold`, it folds once more on GPU and downloads the tiny tail to CPU.
-    pub fn bind_checked(&mut self, r: BinExt) -> Result<(), Error> {
+    pub fn bind_checked(&mut self, r: E) -> Result<(), Error> {
         let handoff = match &mut self.state {
             DenseState::Gpu { w_cur, m_cur, w_next, m_next, aux, len, skip_c1, pending_c012 } => {
                 let next_len = *len / 2;
                 if next_len > self.tail_threshold {
                     let next_pairs = next_len / 2;
-                    let mut aux_in = [0u32; 40];
-                    encode_ext_u32s(r, &mut aux_in[0..10]);
+                    let mut aux_in = vec![0u32; 4 * ext_u32s::<E>()];
+                    encode_ext_u32s(r, &mut aux_in);
                     let groups = sg_groups(next_pairs, MAX_ATOMIC_GROUPS)?;
                     let flags = if *skip_c1 { FLAG_SKIP_C1 } else { 0 };
                     let push = [to_u32(next_pairs, "next_pairs")?, MODE_CHIMERA_FOLD_AND_PAIR, 0, flags];
@@ -712,34 +718,34 @@ impl<D: Deref<Target = Device>> GpuDenseSumcheck<D> {
                         Step::Upload(aux, u32s_as_bytes(&aux_in)),
                         Step::TimerStart,
                         Step::Dispatch(
-                            Kernel::SlabSumcheck,
+                            Wide::SlabSumcheck.at::<E>(),
                             vec![w_cur, m_cur, w_next, m_next, aux],
                             push,
                             groups,
                         ),
                         Step::TimerStop,
-                        Step::Download(aux, 40, 120),
+                        Step::Download(aux, E::BYTES as u64, 3 * E::BYTES as u64),
                     ];
                     let next_c = self.dev.run_with(&steps, |slices| decode_triple_bytes(slices[0]))?;
                     self.stats.gpu_rounds += 1;
                     self.stats.gpu_kernel_ms += self.dev.last_kernel_ms().unwrap_or(0.0);
-                    self.stats.bytes_downloaded += 120;
+                    self.stats.bytes_downloaded += 3 * E::BYTES as u64;
                     core::mem::swap(w_cur, w_next);
                     core::mem::swap(m_cur, m_next);
                     *len = next_len;
                     *pending_c012 = Some(next_c);
                     None
                 } else {
-                    let mut r_u32 = [0u32; 10];
+                    let mut r_u32 = vec![0u32; ext_u32s::<E>()];
                     encode_ext_u32s(r, &mut r_u32);
-                    let tail_bytes = (next_len as u64) * (BIN_EXT_BYTES as u64);
+                    let tail_bytes = (next_len as u64) * (E::BYTES as u64);
                     let groups = sg_groups(next_len, 65535)?;
                     let push = [to_u32(next_len, "next_len")?, MODE_CHIMERA_FOLD_ONLY, 0, 0];
                     let steps = [
                         Step::Upload(aux, u32s_as_bytes(&r_u32)),
                         Step::TimerStart,
                         Step::Dispatch(
-                            Kernel::SlabSumcheck,
+                            Wide::SlabSumcheck.at::<E>(),
                             vec![w_cur, m_cur, w_next, m_next, aux],
                             push,
                             groups,
@@ -749,7 +755,7 @@ impl<D: Deref<Target = Device>> GpuDenseSumcheck<D> {
                         Step::Download(m_next, 0, tail_bytes),
                     ];
                     let (w_tail, m_tail) = self.dev.run_with(&steps, |slices| {
-                        (copy_bytes_to_binexts(slices[0]), copy_bytes_to_binexts(slices[1]))
+                        (copy_bytes_to_exts(slices[0]), copy_bytes_to_exts(slices[1]))
                     })?;
                     self.stats.gpu_kernel_ms += self.dev.last_kernel_ms().unwrap_or(0.0);
                     self.stats.bytes_downloaded += 2 * tail_bytes;
@@ -769,7 +775,7 @@ impl<D: Deref<Target = Device>> GpuDenseSumcheck<D> {
     }
 
     /// Final folded `m` value once every variable has been bound (`len == 1`).
-    pub fn final_m(&self) -> Option<BinExt> {
+    pub fn final_m(&self) -> Option<E> {
         match &self.state {
             DenseState::Cpu { m, .. } if m.len() == 1 => Some(m[0]),
             _ => None,
@@ -777,7 +783,7 @@ impl<D: Deref<Target = Device>> GpuDenseSumcheck<D> {
     }
 
     /// Final folded `(w, m)` once every variable has been bound (`len == 1`).
-    pub fn final_wm(&self) -> Option<(BinExt, BinExt)> {
+    pub fn final_wm(&self) -> Option<(E, E)> {
         match &self.state {
             DenseState::Cpu { w, m } if w.len() == 1 && m.len() == 1 => Some((w[0], m[0])),
             _ => None,
@@ -787,37 +793,39 @@ impl<D: Deref<Target = Device>> GpuDenseSumcheck<D> {
 
 /// Where the challenges of a dense session's device rounds come from ([`GpuDenseSumcheck::run_rounds`]).
 #[derive(Clone)]
-pub enum RoundChallenges {
+pub enum RoundChallenges<E: ChallengeField = BinExt> {
     /// Drawn on the device from the transcript the host's rounds would write: the word duplex as
     /// the host holds it ([`dsig_field::Duplex::export`]), and the pads the channel adds to each
     /// sent element, two a round (`c0`'s, then `c2`'s) from the session's next round on, or none
     /// when the messages are sent as computed. A round absorbs `[c0 + p, c2 + p']` (ten words) and
     /// draws its challenge (five words), as `Tx::send_pair` then `Tx::draw_challenge` do.
-    Duplex { duplex: [u64; 44], pads: Vec<BinExt> },
+    Duplex { duplex: [u64; 44], pads: Vec<E> },
     /// Given in advance, one a round from the session's next round on (rounds replayed at a
     /// known point).
-    Given(Vec<BinExt>),
+    Given(Vec<E>),
 }
 
 /// The rounds [`GpuDenseSumcheck::run_rounds`] ran: each round's message `[c0, c2]` as computed
 /// (before pads), the challenge the device took after it, the duplex after the last round (as it
 /// was, for given challenges), and the tables at the challenges (at most the session's tail
 /// threshold of entries) for the host to finish.
-pub struct DeviceRounds {
-    pub messages: Vec<[BinExt; 2]>,
-    pub challenges: Vec<BinExt>,
+pub struct DeviceRounds<E: ChallengeField = BinExt> {
+    pub messages: Vec<[E; 2]>,
+    pub challenges: Vec<E>,
     pub duplex: [u64; 44],
-    pub tail: (Vec<BinExt>, Vec<BinExt>),
+    pub tail: (Vec<E>, Vec<E>),
     /// The session's statistics after the rounds.
     pub stats: SumcheckStats,
 }
 
 /// The round-sums layout of `aux` in [`GpuDenseSumcheck::run_rounds`]: the challenge in u32 words
-/// `0..10`, the folding dispatch's `[c0, c1, c2]` in `10..40`.
+/// `0..W`, the folding dispatch's `[c0, c1, c2]` in `W..4 W`, `W` the u32 words an element.
 const RUN_R: u32 = 0;
-const RUN_SUMS: u32 = 10;
+const fn run_sums<E: ChallengeField>() -> u32 {
+    ext_u32s::<E>() as u32
+}
 
-impl<D: Deref<Target = Device>> GpuDenseSumcheck<D> {
+impl<D: Deref<Target = Device>, E: ChallengeField> GpuDenseSumcheck<D, E> {
     /// Every round left on the device in ONE submission, each round's challenge taken there
     /// (`duplex_round.comp`, from the transcript or the given list `t`): the round's sums, the
     /// challenge, the fold by it fused with the next round's sums, and after the last device round
@@ -825,7 +833,7 @@ impl<D: Deref<Target = Device>> GpuDenseSumcheck<D> {
     /// transcript from [`DeviceRounds::messages`] (its challenges must equal
     /// [`DeviceRounds::challenges`]) and finishes on [`DeviceRounds::tail`]. The session is spent.
     /// A session already on the host returns no rounds and its tables.
-    pub fn run_rounds(&mut self, t: &RoundChallenges) -> Result<DeviceRounds, Error> {
+    pub fn run_rounds(&mut self, t: &RoundChallenges<E>) -> Result<DeviceRounds<E>, Error> {
         let (duplex, pads, given) = match t {
             RoundChallenges::Duplex { duplex, pads } => (*duplex, pads.as_slice(), false),
             RoundChallenges::Given(rs) => ([0u64; 44], rs.as_slice(), true),
@@ -845,34 +853,35 @@ impl<D: Deref<Target = Device>> GpuDenseSumcheck<D> {
         if (given || !pads.is_empty()) && pads.len() < per_round * rounds {
             return Err(Error::Shape(format!("device rounds: {} pads or challenges for {rounds} rounds", pads.len())));
         }
-        let elem = BIN_EXT_BYTES as u64;
+        let elem = E::BYTES as u64;
         let dx = self.dev.buffer(44 * 8)?;
         let pad_buf = self.dev.buffer((per_round * rounds).max(1) as u64 * elem)?;
         let log = self.dev.buffer((3 * rounds) as u64 * elem)?;
         let flags = if skip_c1 { FLAG_SKIP_C1 } else { 0 };
-        let mut cached = [0u32; 40];
+        let (u, run_sums) = (ext_u32s::<E>(), run_sums::<E>());
+        let mut cached = vec![0u32; 4 * u];
         if let Some(c) = pending_c012 {
             for (i, &e) in c.iter().enumerate() {
-                encode_ext_u32s(e, &mut cached[RUN_SUMS as usize + 10 * i..RUN_SUMS as usize + 10 * (i + 1)]);
+                encode_ext_u32s(e, &mut cached[u * (i + 1)..u * (i + 2)]);
             }
         }
         let mut steps = vec![Step::Upload(&dx, words_as_bytes(&duplex))];
         if !pads.is_empty() {
-            steps.push(Step::Upload(&pad_buf, binexts_as_bytes(&pads[..per_round * rounds])));
+            steps.push(Step::Upload(&pad_buf, exts_as_bytes(&pads[..per_round * rounds])));
         }
         if pending_c012.is_some() {
             steps.push(Step::Upload(&aux, u32s_as_bytes(&cached)));
         } else {
-            steps.push(Step::Zero(&aux, 160));
+            steps.push(Step::Zero(&aux, 4 * E::BYTES as u64));
         }
         steps.push(Step::TimerStart);
         // Round 0's sums, unless a fused start or an earlier call left them on the host: mode 1
         // writes them at the front of `aux`.
-        let mut sums_at = RUN_SUMS;
+        let mut sums_at = run_sums;
         if pending_c012.is_none() {
             let pairs = len / 2;
             steps.push(Step::Dispatch(
-                Kernel::SlabSumcheck,
+                Wide::SlabSumcheck.at::<E>(),
                 vec![&w_cur, &m_cur, &w_next, &m_next, &aux],
                 [to_u32(pairs, "pairs")?, MODE_PAIR_PRODUCTS, 0, flags],
                 sg_groups(pairs, MAX_ATOMIC_GROUPS)?,
@@ -884,25 +893,25 @@ impl<D: Deref<Target = Device>> GpuDenseSumcheck<D> {
         let mut cur = len;
         for round in 0..rounds {
             steps.push(Step::Dispatch8(
-                crate::Wide::DuplexRound.at::<BinExt>(),
+                Wide::DuplexRound.at::<E>(),
                 vec![&dx, &aux, &pad_buf, &log],
-                [to_u32(round, "round")?, sums_at, 20, 2, RUN_R, RUN_SUMS, 30, source],
+                [to_u32(round, "round")?, sums_at, 2 * u as u32, 2, RUN_R, run_sums, 3 * u as u32, source],
                 1,
             ));
             let next = cur / 2;
             if next > thr {
                 let next_pairs = next / 2;
                 steps.push(Step::Dispatch(
-                    Kernel::SlabSumcheck,
+                    Wide::SlabSumcheck.at::<E>(),
                     vec![src.0, src.1, dst.0, dst.1, &aux],
                     [to_u32(next_pairs, "next_pairs")?, MODE_CHIMERA_FOLD_AND_PAIR, 0, flags],
                     sg_groups(next_pairs, MAX_ATOMIC_GROUPS)?,
                 ));
                 core::mem::swap(&mut src, &mut dst);
-                sums_at = RUN_SUMS;
+                sums_at = run_sums;
             } else {
                 steps.push(Step::Dispatch(
-                    Kernel::SlabSumcheck,
+                    Wide::SlabSumcheck.at::<E>(),
                     vec![src.0, src.1, dst.0, dst.1, &aux],
                     [to_u32(next, "next_len")?, MODE_CHIMERA_FOLD_ONLY, 0, 0],
                     sg_groups(next, 65535)?,
@@ -920,7 +929,7 @@ impl<D: Deref<Target = Device>> GpuDenseSumcheck<D> {
         steps.push(Step::Download(dst.1, 0, tail_bytes));
         let (logged, duplex, w, m) = self.dev.run_with(&steps, |slices| {
             let words = crate::copy_bytes_to_words(slices[1]);
-            (copy_bytes_to_binexts(slices[0]), words, copy_bytes_to_binexts(slices[2]), copy_bytes_to_binexts(slices[3]))
+            (copy_bytes_to_exts(slices[0]), words, copy_bytes_to_exts(slices[2]), copy_bytes_to_exts(slices[3]))
         })?;
         drop(steps);
         self.stats.gpu_rounds += rounds;
@@ -932,7 +941,7 @@ impl<D: Deref<Target = Device>> GpuDenseSumcheck<D> {
     }
 }
 
-impl<D: Deref<Target = Device>> RoundOracle for GpuDenseSumcheck<D> {
+impl<D: Deref<Target = Device>> RoundOracle for GpuDenseSumcheck<D, BinExt> {
     fn round_evals(&mut self, degree: usize) -> Vec<BinExt> {
         assert_eq!(degree, 2);
         self.round_evals_checked().expect("Vulkan dense sumcheck round failed")

@@ -204,7 +204,7 @@ impl LentExpand {
 
 /// [`crate::skip::fold_slots`] on the service's device: blocks of `words` (a range of a resident
 /// table, or the host's) folded at the weights `eq`, and the kernel's milliseconds.
-pub fn fold_slots(client: &GpuClient, words: ServiceWords<'_>, slot_words: usize, eq: &[dsig_binfield::BinExt]) -> Result<(Vec<dsig_binfield::BinExt>, f64), Error> {
+pub fn fold_slots<E: dsig_binfield::ChallengeField>(client: &GpuClient, words: ServiceWords<'_>, slot_words: usize, eq: &[E]) -> Result<(Vec<E>, f64), Error> {
     let (lw, le) = (words.lend(), Lent::new(eq));
     client.call(false, move |s| {
         let table = lw.table(s);

@@ -209,3 +209,65 @@ fn sbpf_shard_zk_proof_made_on_the_gpu_has_the_cpu_bytes() {
         }
     }
 }
+
+/// The Twist-port books of `sem_vm_twist_ports` (a register file and a RAM as memories whose cycle
+/// table is the step region's lanes) prove on the device with the CPU prover's bytes, transparent
+/// and hiding, and the receiver accepts the device's proofs. `SEMVM_TWIST_STEPS` steps (default
+/// 4096); prints both provers' wall times.
+#[test]
+fn twist_port_books_made_on_the_gpu_have_the_cpu_bytes() {
+    use dsig_binfield::Destination;
+    use panzk_zkvm::sem_vm::SemVmProgram;
+
+    let Some(service) = gpu("twist_port_books") else { return };
+    let steps: u64 = std::env::var("SEMVM_TWIST_STEPS").ok().and_then(|s| s.parse().ok()).unwrap_or(4096);
+    for name in ["twist_vm", "twist_vm_mux"] {
+        let path = format!("{}/artifacts/sem_vm/{name}.sembook", env!("CARGO_MANIFEST_DIR"));
+        let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e} (scripts/emit-all panzk/sem-vm-twist)"));
+        let prog = SemVmProgram::from_lean_book_bytes(&bytes).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let exec = prog.execute(0, 0x0123_4567_89ab_cdef, steps, 1 << 40, [0; 4], Vec::new()).expect("the book runs");
+        for target in [BinTarget::Everyday80, BinTarget::Qrom128] {
+            let policy = || SemBinPcsPolicy::new(target, Destination::Offchain);
+            let t = Instant::now();
+            let cpu = prog.prove(&exec, &SemProveOptions::with_fixed_seed_for_testing(policy(), [0x71; 32])).expect("CPU proof");
+            let cpu_ms = t.elapsed().as_secs_f64() * 1e3;
+            let on_gpu = SemProveOptions::with_fixed_seed_for_testing(policy(), [0x71; 32]).on_vulkan(service.client());
+            let t = Instant::now();
+            let gpu = prog.prove(&exec, &on_gpu).expect("GPU proof");
+            let gpu_ms = t.elapsed().as_secs_f64() * 1e3;
+            let stats = on_gpu.vulkan_stats().expect("Vulkan options");
+            assert_eq!(stats.cpu_fallbacks, 0, "{name} {target:?}");
+            assert_eq!(gpu.inner.twists.len(), cpu.inner.twists.len());
+            assert!(gpu.to_bytes() == cpu.to_bytes(), "{name} {target:?}: the GPU's proof bytes differ");
+            prog.verify(&exec.statement, &gpu, &policy()).expect("the receiver accepts the GPU's proof");
+            eprintln!(
+                "[twist {name} {steps} steps, transparent {target:?}] CPU {cpu_ms:.1} ms | GPU {gpu_ms:.1} ms ({} dense sessions, {} zerocheck regions, {} lane folds) | {} B",
+                stats.dense_sessions_started,
+                stats.zerocheck_regions,
+                stats.lane_folds,
+                gpu.to_bytes().len()
+            );
+        }
+        for profile in [BinZkProfile::Everyday80, BinZkProfile::Standard128] {
+            let policy = || SemHidingPolicy::new(profile, Destination::Offchain);
+            let t = Instant::now();
+            let cpu = prog.prove(&exec, &SemProveOptions::with_fixed_seed_for_testing(policy(), [0x72; 32])).expect("CPU proof");
+            let cpu_ms = t.elapsed().as_secs_f64() * 1e3;
+            let on_gpu = SemProveOptions::with_fixed_seed_for_testing(policy(), [0x72; 32]).on_vulkan(service.client());
+            let t = Instant::now();
+            let gpu = prog.prove(&exec, &on_gpu).expect("GPU proof");
+            let gpu_ms = t.elapsed().as_secs_f64() * 1e3;
+            let stats = on_gpu.vulkan_stats().expect("Vulkan options");
+            assert_eq!(stats.cpu_fallbacks, 0, "{name} {profile:?}");
+            assert!(gpu.to_bytes() == cpu.to_bytes(), "{name} {profile:?}: the GPU's proof bytes differ");
+            prog.verify(&exec.statement, &gpu, &policy()).expect("the receiver accepts the GPU's proof");
+            eprintln!(
+                "[twist {name} {steps} steps, hiding {profile:?}] CPU {cpu_ms:.1} ms | GPU {gpu_ms:.1} ms ({} dense sessions, {} zerocheck regions, {} lane folds) | {} B",
+                stats.dense_sessions_started,
+                stats.zerocheck_regions,
+                stats.lane_folds,
+                gpu.to_bytes().len()
+            );
+        }
+    }
+}

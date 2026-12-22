@@ -6,7 +6,8 @@
 #extension GL_KHR_shader_subgroup_vote : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
-// GF(2^320) batch products and the Chimera dense degree-2 sum-check rounds over (w, m), one
+// Batch products in the challenge field E (include/bx_width.glsl: GF(2^320), or GF(2^192) in the
+// `_192` module) and the Chimera dense degree-2 sum-check rounds over (w, m), one
 // element (or pair) an invocation: products of two table entries through per-invocation window
 // tables (include/binext_tab.glsl), folds by the round's r through the workgroup's table of r
 // (include/binext_ctab.glsl).
@@ -14,17 +15,18 @@
 // Modes (pc.mode):
 //   0: w_out[i] = w_in[i] m_in[i]                          (i < pc.count)
 //   1: pair products of pc.count pairs (w0 = w[2p], w1 = w[2p + 1], m likewise):
-//      [c0, c1, c2] = sum_p [w0 m0, w1 m1, (w0 + w1)(m0 + m1)] -> atomicXor aux[0..30]
-//   2: fold 2 pc.count pairs of w_in and m_in by r = aux[0..10] into w_out, m_out
+//      [c0, c1, c2] = sum_p [w0 m0, w1 m1, (w0 + w1)(m0 + m1)] -> atomicXor aux[0..3 BX_U32]
+//   2: fold 2 pc.count pairs of w_in and m_in by r = aux[0..BX_U32] into w_out, m_out
 //      (x'_i = x_{2i} + r (x_{2i} + x_{2i+1})), then the pair products of the pc.count folded
-//      pairs -> atomicXor aux[10..40]
-//   3: fold pc.count pairs of w_in by r = aux[0..10] into w_out, and of m_in into m_out unless
+//      pairs -> atomicXor aux[BX_U32..4 BX_U32]
+//   3: fold pc.count pairs of w_in by r = aux[0..BX_U32] into w_out, and of m_in into m_out unless
 //      pc.flags & 1
 // pc.flags & 2 (modes 1, 2): c1 is not formed (stays zero).
 
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 #define BX_LANES 128u
+#include "include/bx_width.glsl"
 #include "include/binext_tab.glsl"
 #include "include/binext_ctab.glsl"
 
@@ -41,39 +43,39 @@ layout(push_constant) uniform Push {
     uint flags;
 } pc;
 
-shared uint shRed[4u * 30u];
+shared uint shRed[4u * 3u * BX_U32];
 
-void load_w(uint i, bool live, out uint64_t x[5]) {
-    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
-        x[c] = live ? w_in[5u * i + c] : 0ul;
+void load_w(uint i, bool live, out uint64_t x[BX_L]) {
+    [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
+        x[c] = live ? w_in[BX_LU * i + c] : 0ul;
     }
 }
 
-void load_m(uint i, bool live, out uint64_t x[5]) {
-    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
-        x[c] = live ? m_in[5u * i + c] : 0ul;
+void load_m(uint i, bool live, out uint64_t x[BX_L]) {
+    [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
+        x[c] = live ? m_in[BX_LU * i + c] : 0ul;
     }
 }
 
-void store_w(uint i, bool live, uint64_t x[5]) {
+void store_w(uint i, bool live, uint64_t x[BX_L]) {
     if (!live) return;
-    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
-        w_out[5u * i + c] = x[c];
+    [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
+        w_out[BX_LU * i + c] = x[c];
     }
 }
 
-void store_m(uint i, bool live, uint64_t x[5]) {
+void store_m(uint i, bool live, uint64_t x[BX_L]) {
     if (!live) return;
-    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
-        m_out[5u * i + c] = x[c];
+    [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
+        m_out[BX_LU * i + c] = x[c];
     }
 }
 
 // x0 + r (x0 + x1), r the workgroup's table.
-void fold(uint64_t x0[5], uint64_t x1[5], out uint64_t o[5]) {
-    uint64_t d[5], p[5];
+void fold(uint64_t x0[BX_L], uint64_t x1[BX_L], out uint64_t o[BX_L]) {
+    uint64_t d[BX_L], p[BX_L];
     uint64_t nz = 0ul;
-    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+    [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
         d[c] = x0[c] ^ x1[c];
         nz |= d[c];
     }
@@ -82,20 +84,20 @@ void fold(uint64_t x0[5], uint64_t x1[5], out uint64_t o[5]) {
         return;
     }
     bxc_mul(d, p);
-    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+    [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
         o[c] = x0[c] ^ p[c];
     }
 }
 
-void pair_products(uint slot, uint64_t w0[5], uint64_t w1[5], uint64_t m0[5], uint64_t m1[5], bool skip_c1, inout BxAcc c0, inout BxAcc c1, inout BxAcc c2) {
+void pair_products(uint slot, uint64_t w0[BX_L], uint64_t w1[BX_L], uint64_t m0[BX_L], uint64_t m1[BX_L], bool skip_c1, inout BxAcc c0, inout BxAcc c1, inout BxAcc c2) {
     uint64_t nz = 0ul;
-    [[unroll]] for (uint c = 0u; c < 5u; ++c) nz |= w0[c] | w1[c];
+    [[unroll]] for (uint c = 0u; c < BX_LU; ++c) nz |= w0[c] | w1[c];
     if (subgroupAll(nz == 0ul)) return;
     bx_mul_accum(slot, w0, m0, c0);
     if (!skip_c1) {
         bx_mul_accum(slot, w1, m1, c1);
     }
-    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+    [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
         w1[c] ^= w0[c];
         m1[c] ^= m0[c];
     }
@@ -103,25 +105,25 @@ void pair_products(uint slot, uint64_t w0[5], uint64_t w1[5], uint64_t m0[5], ui
 }
 
 void commit_triple(uint off, BxAcc c0, BxAcc c1, BxAcc c2) {
-    uint64_t s[3][5];
+    uint64_t s[3][BX_L];
     bx_reduce(c0, s[0]);
     bx_reduce(c1, s[1]);
     bx_reduce(c2, s[2]);
     uint lid = gl_SubgroupInvocationID;
     uint sg = gl_LocalInvocationID.x >> 5u;
     [[unroll]] for (uint t = 0u; t < 3u; ++t) {
-        [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+        [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
             uvec2 v = subgroupXor(unpackUint2x32(s[t][c]));
             if (lid == 0u) {
-                shRed[sg * 30u + 10u * t + 2u * c] = v.x;
-                shRed[sg * 30u + 10u * t + 2u * c + 1u] = v.y;
+                shRed[sg * 3u * BX_U32 + BX_U32 * t + 2u * c] = v.x;
+                shRed[sg * 3u * BX_U32 + BX_U32 * t + 2u * c + 1u] = v.y;
             }
         }
     }
     barrier();
     uint tid = gl_LocalInvocationID.x;
-    if (tid < 30u) {
-        uint v = shRed[tid] ^ shRed[30u + tid] ^ shRed[60u + tid] ^ shRed[90u + tid];
+    if (tid < 3u * BX_U32) {
+        uint v = shRed[tid] ^ shRed[3u * BX_U32 + tid] ^ shRed[6u * BX_U32 + tid] ^ shRed[9u * BX_U32 + tid];
         if (v != 0u) {
             atomicXor(aux[off + tid], v);
         }
@@ -137,8 +139,8 @@ void main() {
     bool skip_c1 = (pc.flags & 2u) != 0u;
 
     if (pc.mode >= 2u) {
-        uint64_t r[5];
-        [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+        uint64_t r[BX_L];
+        [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
             r[c] = packUint2x32(uvec2(aux[2u * c], aux[2u * c + 1u]));
         }
         bxc_build(r);
@@ -146,9 +148,9 @@ void main() {
 
     if (pc.mode == 0u) {
         for (uint g = sg_global; g < total_sg; g += sg_stride) {
-            uint i = (g << 5u) + lid;
+            uint i = (g << BX_LU) + lid;
             bool live = i < pc.count;
-            uint64_t a[5], b[5], o[5];
+            uint64_t a[BX_L], b[BX_L], o[BX_L];
             load_w(i, live, a);
             load_m(i, live, b);
             bx_mul(tid, a, b, o);
@@ -160,9 +162,9 @@ void main() {
     if (pc.mode == 3u) {
         bool fold_m = (pc.flags & 1u) == 0u;
         for (uint g = sg_global; g < total_sg; g += sg_stride) {
-            uint p = (g << 5u) + lid;
+            uint p = (g << BX_LU) + lid;
             bool live = p < pc.count;
-            uint64_t x0[5], x1[5], o[5];
+            uint64_t x0[BX_L], x1[BX_L], o[BX_L];
             load_w(2u * p, live, x0);
             load_w(2u * p + 1u, live, x1);
             fold(x0, x1, o);
@@ -182,16 +184,16 @@ void main() {
     bx_zero(c1);
     bx_zero(c2);
     for (uint g = sg_global; g < total_sg; g += sg_stride) {
-        uint p = (g << 5u) + lid;
+        uint p = (g << BX_LU) + lid;
         bool live = p < pc.count;
-        uint64_t w0[5], w1[5], m0[5], m1[5];
+        uint64_t w0[BX_L], w1[BX_L], m0[BX_L], m1[BX_L];
         if (pc.mode == 1u) {
             load_w(2u * p, live, w0);
             load_w(2u * p + 1u, live, w1);
             load_m(2u * p, live, m0);
             load_m(2u * p + 1u, live, m1);
         } else {
-            uint64_t x0[5], x1[5];
+            uint64_t x0[BX_L], x1[BX_L];
             load_w(4u * p, live, x0);
             load_w(4u * p + 1u, live, x1);
             fold(x0, x1, w0);
@@ -211,5 +213,5 @@ void main() {
         }
         pair_products(tid, w0, w1, m0, m1, skip_c1, c0, c1, c2);
     }
-    commit_triple(pc.mode == 1u ? 0u : 10u, c0, c1, c2);
+    commit_triple(pc.mode == 1u ? 0u : BX_U32, c0, c1, c2);
 }

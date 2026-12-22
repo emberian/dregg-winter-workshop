@@ -248,6 +248,13 @@ pub(crate) enum Kernel {
     WordLaneRows = 85,
     ZodaTranspose = 86,
     OuterLab71BitsNtt = 87,
+    SlabSumcheck192 = 88,
+    SlabWordValues192 = 89,
+    SlabClaimWeights192 = 90,
+    SlabZerocheck192 = 91,
+    WordBitSums192 = 92,
+    PointerLinkRow192 = 93,
+    SlabFoldSlots192 = 94,
 }
 
 /// A kernel written for both challenge fields (its source includes `shaders/include/bx_width.glsl`
@@ -260,6 +267,13 @@ pub(crate) enum Wide {
     BinPcsSumcheck,
     BinPcsFirstStage,
     DuplexRound,
+    SlabSumcheck,
+    SlabWordValues,
+    SlabClaimWeights,
+    SlabZerocheck,
+    WordBitSums,
+    PointerLinkRow,
+    SlabFoldSlots,
 }
 
 impl Wide {
@@ -283,6 +297,20 @@ impl Wide {
             (Self::BinPcsFirstStage, true) => Kernel::BinPcsFirstStage192,
             (Self::DuplexRound, false) => Kernel::DuplexRound,
             (Self::DuplexRound, true) => Kernel::DuplexRound192,
+            (Self::SlabSumcheck, false) => Kernel::SlabSumcheck,
+            (Self::SlabSumcheck, true) => Kernel::SlabSumcheck192,
+            (Self::SlabWordValues, false) => Kernel::SlabWordValues,
+            (Self::SlabWordValues, true) => Kernel::SlabWordValues192,
+            (Self::SlabClaimWeights, false) => Kernel::SlabClaimWeights,
+            (Self::SlabClaimWeights, true) => Kernel::SlabClaimWeights192,
+            (Self::SlabZerocheck, false) => Kernel::SlabZerocheck,
+            (Self::SlabZerocheck, true) => Kernel::SlabZerocheck192,
+            (Self::WordBitSums, false) => Kernel::WordBitSums,
+            (Self::WordBitSums, true) => Kernel::WordBitSums192,
+            (Self::PointerLinkRow, false) => Kernel::PointerLinkRow,
+            (Self::PointerLinkRow, true) => Kernel::PointerLinkRow192,
+            (Self::SlabFoldSlots, false) => Kernel::SlabFoldSlots,
+            (Self::SlabFoldSlots, true) => Kernel::SlabFoldSlots192,
         }
     }
 }
@@ -296,7 +324,7 @@ macro_rules! spirv {
 
 /// `(SPIR-V, storage-buffer bindings, required subgroup size, requires subgroup32, requires KHR_coopmat int8)`
 /// per [`Kernel`], compiled by `build.rs`.
-const KERNELS: [(&[u8], usize, Option<u32>, bool, bool); 88] = [
+const KERNELS: [(&[u8], usize, Option<u32>, bool, bool); 95] = [
     (spirv!("keccak_trace"), 3, None, false, false),
     (spirv!("merkle_leaf"), 2, None, false, false),
     (spirv!("merkle_node"), 1, None, false, false),
@@ -385,6 +413,13 @@ const KERNELS: [(&[u8], usize, Option<u32>, bool, bool); 88] = [
     (spirv!("word_lane_rows"), 3, Some(32), true, false),
     (spirv!("zoda_transpose"), 2, None, false, false),
     (spirv!("outerlab_bits_ntt"), 3, None, false, false),
+    (spirv!("slab_sumcheck_192"), 5, Some(32), true, false),
+    (spirv!("slab_word_values_192"), 3, None, false, false),
+    (spirv!("slab_claim_weights_192"), 4, Some(32), true, false),
+    (spirv!("slab_zerocheck_192"), 4, Some(32), true, false),
+    (spirv!("word_bit_sums_192"), 3, Some(32), true, false),
+    (spirv!("pointer_link_row_192"), 5, Some(32), true, false),
+    (spirv!("slab_fold_slots_192"), 3, None, false, false),
 ];
 
 pub(crate) fn spirv_words(bytes: &[u8]) -> Vec<u32> {
@@ -845,6 +880,38 @@ pub(crate) fn copy_bytes_to_binexts(bytes: &[u8]) -> Vec<dsig_binfield::BinExt> 
             core::ptr::copy_nonoverlapping(bytes.as_ptr(), out.as_mut_ptr().cast::<u8>(), bytes.len());
             out.set_len(n);
         }
+    }
+    out
+}
+
+/// Whether an element of `E` is exactly its `E::WORDS` limbs (`E::words` borrows them from the
+/// element's first byte, and the element has no other bytes), so that a slice of elements is the
+/// packed little-endian bytes the kernels of both fields read and write.
+fn packed_limbs<E: dsig_binfield::ChallengeField>() -> bool {
+    let x = E::ZERO;
+    core::mem::size_of::<E>() == E::BYTES && x.words().len() == E::WORDS && core::ptr::addr_eq(x.words().as_ptr(), &x)
+}
+
+/// Zero-copy view of elements of a challenge field as their packed little-endian bytes.
+#[cfg(target_endian = "little")]
+#[inline]
+pub(crate) fn exts_as_bytes<E: dsig_binfield::ChallengeField>(elems: &[E]) -> &[u8] {
+    assert!(packed_limbs::<E>(), "an element of the challenge field is its limbs");
+    // SAFETY: an element is `E::WORDS` contiguous `GF2_64` (`u64`) limbs and nothing else.
+    unsafe { core::slice::from_raw_parts(elems.as_ptr().cast::<u8>(), core::mem::size_of_val(elems)) }
+}
+
+/// Single-`memcpy` readback of packed little-endian bytes into elements of a challenge field.
+#[cfg(target_endian = "little")]
+pub(crate) fn copy_bytes_to_exts<E: dsig_binfield::ChallengeField>(bytes: &[u8]) -> Vec<E> {
+    assert!(packed_limbs::<E>(), "an element of the challenge field is its limbs");
+    assert!(bytes.len().is_multiple_of(E::BYTES), "whole elements");
+    let n = bytes.len() / E::BYTES;
+    let mut out: Vec<E> = Vec::with_capacity(n);
+    // SAFETY: an element is `E::WORDS` `u64` limbs, every bit pattern of which is an element.
+    unsafe {
+        core::ptr::copy_nonoverlapping(bytes.as_ptr(), out.as_mut_ptr().cast::<u8>(), bytes.len());
+        out.set_len(n);
     }
     out
 }

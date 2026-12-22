@@ -17,20 +17,20 @@
 // entry y reads the streams routed to its block of 2^block_log entries, and w is written whole.
 // Bindings: 0 desc (6 uint a stream: base, count, step_log, lo_at, s_at, 0),
 //           1 routes (n_blocks + 1 offsets, then the stream ids of each block),
-//           2 tables (BinExt: every stream's lo table and block scales),
-//           3 w (BinExt, n entries).
+//           2 tables (elements of E, include/bx_width.glsl: every stream's lo table and block scales),
+//           3 w (E, n entries).
 // Push: n, block_log, n_blocks, 0.
 //
 // Mode 1, points: w[points[k]] ^= values[k], one 32-bit limb an invocation by atomicXor (XOR
 // commutes, so repeated indices give the same bits in any order).
 // Bindings: 0 points (uint), 1 unused, 2 values (BinExt), 3 w.
-// Push: 10 * point count, 0, 0, 1.
+// Push: BX_U32 * point count, 0, 0, 1.
 //
 // Modes 2 and 3 serve a packed block of dsig_slab::wiring, whose entries are (word, a, b) triples
 // of factor indices grouped by group (the entries of group g are [routes[off + g],
 // routes[off + g + 1]) with off = pc.n_blocks, pc.n entries from routes[off] on, in a buffer that
 // may hold other blocks' entries around them), uploaded once for both: routes holds the block's
-// words (two uints a word), then the n_groups + 1 group offsets, then a scale per group (ten
+// words (two uints a word), then the n_groups + 1 group offsets, then a scale per group (BX_U32
 // uints a scale, written once the block's six bit variables are bound).
 //
 // Mode 2, the block's weights: w[prods[3k]] ^= (tables[prods[3k + 1]] * tables[prods[3k + 2]])
@@ -49,6 +49,7 @@
 // Bindings: 0 prods (uint triples), 1 routes, 2 tables, 3 out (64 BinExt a group, zeroed).
 // Push: entry count, n_groups, offset of the group offsets, 3.
 
+#include "include/bx_width.glsl"
 #include "include/binext_bitsliced.glsl"
 
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
@@ -65,9 +66,9 @@ layout(push_constant) uniform Push {
     uint mode;
 } pc;
 
-void load_table(uint idx, bool live, out uint lo[5], out uint hi[5]) {
-    uint at = idx * 10u;
-    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+void load_table(uint idx, bool live, out uint lo[BX_L], out uint hi[BX_L]) {
+    uint at = idx * BX_U32;
+    [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
         lo[c] = live ? tables[at + 2u * c] : 0u;
         hi[c] = live ? tables[at + 2u * c + 1u] : 0u;
     }
@@ -76,8 +77,8 @@ void load_table(uint idx, bool live, out uint lo[5], out uint hi[5]) {
 void scatter_points() {
     uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
     for (uint i = gl_GlobalInvocationID.x; i < pc.n; i += stride) {
-        uint limb = i % 10u;
-        atomicXor(w_out[desc[i / 10u] * 10u + limb], tables[i]);
+        uint limb = i % BX_U32;
+        atomicXor(w_out[desc[i / BX_U32] * BX_U32 + limb], tables[i]);
     }
 }
 
@@ -100,35 +101,35 @@ void block_weights() {
     uint scales_at = pc.n_blocks + pc.block_log + 1u;
     uint k_first = routes[pc.n_blocks];
     for (uint g = sg_global; g < total_sg; g += sg_stride) {
-        bool live = (g << 5u) + lid < pc.n;
-        uint k = k_first + (g << 5u) + lid;
+        bool live = (g << BX_LU) + lid < pc.n;
+        uint k = k_first + (g << BX_LU) + lid;
         uint at = live ? 3u * k : 0u;
-        uint s_at = scales_at + 10u * (live ? group_of(k) : 0u);
-        uint al[5], ah[5], bl[5], bh[5], sl[5], sh[5];
+        uint s_at = scales_at + BX_U32 * (live ? group_of(k) : 0u);
+        uint al[BX_L], ah[BX_L], bl[BX_L], bh[BX_L], sl[BX_L], sh[BX_L];
         load_table(live ? desc[at + 1u] : 0u, live, al, ah);
         load_table(live ? desc[at + 2u] : 0u, live, bl, bh);
-        [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+        [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
             sl[c] = live ? routes[s_at + 2u * c] : 0u;
             sh[c] = live ? routes[s_at + 2u * c + 1u] : 0u;
         }
         bs_transpose_binext(al, ah);
         bs_transpose_binext(bl, bh);
         bs_transpose_binext(sl, sh);
-        uint a0[5] = uint[5](0u, 0u, 0u, 0u, 0u);
-        uint a1[5] = uint[5](0u, 0u, 0u, 0u, 0u);
-        uint a2[5] = uint[5](0u, 0u, 0u, 0u, 0u);
-        uint a3[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+        uint a0[BX_L] = BX_ZEROS;
+        uint a1[BX_L] = BX_ZEROS;
+        uint a2[BX_L] = BX_ZEROS;
+        uint a3[BX_L] = BX_ZEROS;
         bs_binext_mul_accum(al, ah, bl, bh, a0, a1, a2, a3);
-        uint pl[5], ph[5];
+        uint pl[BX_L], ph[BX_L];
         bs_binext_reduce(a0, a1, a2, a3, pl, ph);
-        [[unroll]] for (uint c = 0u; c < 5u; ++c) { a0[c] = 0u; a1[c] = 0u; a2[c] = 0u; a3[c] = 0u; }
+        [[unroll]] for (uint c = 0u; c < BX_LU; ++c) { a0[c] = 0u; a1[c] = 0u; a2[c] = 0u; a3[c] = 0u; }
         bs_binext_mul_accum(pl, ph, sl, sh, a0, a1, a2, a3);
-        uint ol[5], oh[5];
+        uint ol[BX_L], oh[BX_L];
         bs_binext_reduce(a0, a1, a2, a3, ol, oh);
         bs_transpose_binext(ol, oh);
         if (live) {
-            uint p = desc[at] * 10u;
-            [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+            uint p = desc[at] * BX_U32;
+            [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
                 atomicXor(w_out[p + 2u * c], ol[c]);
                 atomicXor(w_out[p + 2u * c + 1u], oh[c]);
             }
@@ -138,11 +139,11 @@ void block_weights() {
 
 const uint CROSS_SPAN = 2048u;
 
-void flush_cross(uint g, inout uint c0l[5], inout uint c0h[5], inout uint c1l[5], inout uint c1h[5]) {
+void flush_cross(uint g, inout uint c0l[BX_L], inout uint c0h[BX_L], inout uint c1l[BX_L], inout uint c1h[BX_L]) {
     uint lid = gl_SubgroupInvocationID;
-    uint at0 = (g * 64u + lid) * 10u;
-    uint at1 = (g * 64u + lid + 32u) * 10u;
-    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+    uint at0 = (g * 64u + lid) * BX_U32;
+    uint at1 = (g * 64u + lid + 32u) * BX_U32;
+    [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
         if (c0l[c] != 0u) atomicXor(w_out[at0 + 2u * c], c0l[c]);
         if (c0h[c] != 0u) atomicXor(w_out[at0 + 2u * c + 1u], c0h[c]);
         if (c1l[c] != 0u) atomicXor(w_out[at1 + 2u * c], c1l[c]);
@@ -160,10 +161,10 @@ void cross_sums() {
     for (uint sp = sg_global; sp < spans; sp += sg_stride) {
         uint k0 = k_first + sp * CROSS_SPAN;
         uint k1 = min(k0 + CROSS_SPAN, k_first + pc.n);
-        uint c0l[5] = uint[5](0u, 0u, 0u, 0u, 0u);
-        uint c0h[5] = uint[5](0u, 0u, 0u, 0u, 0u);
-        uint c1l[5] = uint[5](0u, 0u, 0u, 0u, 0u);
-        uint c1h[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+        uint c0l[BX_L] = BX_ZEROS;
+        uint c0h[BX_L] = BX_ZEROS;
+        uint c1l[BX_L] = BX_ZEROS;
+        uint c1h[BX_L] = BX_ZEROS;
         uint cur = 0xFFFFFFFFu;
         for (uint base = k0; base < k1; base += 32u) {
             uint k = base + lid;
@@ -173,15 +174,15 @@ void cross_sums() {
             uint word = live ? desc[at] : 0u;
             uint m_lo = live ? routes[2u * word] : 0u;
             uint m_hi = live ? routes[2u * word + 1u] : 0u;
-            uint el[5], eh[5], bl[5], bh[5];
+            uint el[BX_L], eh[BX_L], bl[BX_L], bh[BX_L];
             load_table(live ? desc[at + 1u] : 0u, live, el, eh);
             load_table(live ? desc[at + 2u] : 0u, live, bl, bh);
             bs_transpose_binext(el, eh);
             bs_transpose_binext(bl, bh);
-            uint a0[5] = uint[5](0u, 0u, 0u, 0u, 0u);
-            uint a1[5] = uint[5](0u, 0u, 0u, 0u, 0u);
-            uint a2[5] = uint[5](0u, 0u, 0u, 0u, 0u);
-            uint a3[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+            uint a0[BX_L] = BX_ZEROS;
+            uint a1[BX_L] = BX_ZEROS;
+            uint a2[BX_L] = BX_ZEROS;
+            uint a3[BX_L] = BX_ZEROS;
             bs_binext_mul_accum(el, eh, bl, bh, a0, a1, a2, a3);
             bs_binext_reduce(a0, a1, a2, a3, el, eh);
             // `el`, `eh` hold the 32 products bitsliced: lane t has bit t (and 32 + t) of every
@@ -199,7 +200,7 @@ void cross_sums() {
                     uint bit = j < 32u ? (m_lo >> j) & 1u : (m_hi >> (j - 32u)) & 1u;
                     uint mask = subgroupBallot(bit != 0u).x & sel;
                     if (mask == 0u) continue;
-                    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+                    [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
                         uint sl = subgroupBallot((bitCount(el[c] & mask) & 1u) != 0u).x;
                         uint sh = subgroupBallot((bitCount(eh[c] & mask) & 1u) != 0u).x;
                         if (j == lid) { c0l[c] ^= sl; c0h[c] ^= sh; }
@@ -230,15 +231,15 @@ void main() {
     uint sg_stride = gl_NumWorkGroups.x * 4u;
     uint total_sg = (pc.n + 31u) >> 5u;
     for (uint g = sg_global; g < total_sg; g += sg_stride) {
-        uint y = (g << 5u) + lid;
+        uint y = (g << BX_LU) + lid;
         // 32 consecutive entries share one block (blocks hold at least 32 entries).
-        uint blk = (g << 5u) >> pc.block_log;
+        uint blk = (g << BX_LU) >> pc.block_log;
         uint q0 = routes[blk];
         uint q1 = routes[blk + 1u];
-        uint a0[5] = uint[5](0u, 0u, 0u, 0u, 0u);
-        uint a1[5] = uint[5](0u, 0u, 0u, 0u, 0u);
-        uint a2[5] = uint[5](0u, 0u, 0u, 0u, 0u);
-        uint a3[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+        uint a0[BX_L] = BX_ZEROS;
+        uint a1[BX_L] = BX_ZEROS;
+        uint a2[BX_L] = BX_ZEROS;
+        uint a3[BX_L] = BX_ZEROS;
         bool any = false;
         for (uint q = q0; q < q1; ++q) {
             uint t = routes[pc.n_blocks + 1u + q] * 6u;
@@ -246,7 +247,7 @@ void main() {
             bool covered = y < pc.n && rel < desc[t + 1u];
             if (subgroupAll(!covered)) continue;
             uint step_log = desc[t + 2u];
-            uint ll[5], lh[5], sl[5], sh[5];
+            uint ll[BX_L], lh[BX_L], sl[BX_L], sh[BX_L];
             load_table(desc[t + 3u] + (rel & ((1u << step_log) - 1u)), covered, ll, lh);
             load_table(desc[t + 4u] + (rel >> step_log), covered, sl, sh);
             bs_transpose_binext(ll, lh);
@@ -254,16 +255,16 @@ void main() {
             bs_binext_mul_accum(sl, sh, ll, lh, a0, a1, a2, a3);
             any = true;
         }
-        uint ol[5], oh[5];
+        uint ol[BX_L], oh[BX_L];
         if (any) {
             bs_binext_reduce(a0, a1, a2, a3, ol, oh);
             bs_transpose_binext(ol, oh);
         } else {
-            [[unroll]] for (uint c = 0u; c < 5u; ++c) { ol[c] = 0u; oh[c] = 0u; }
+            [[unroll]] for (uint c = 0u; c < BX_LU; ++c) { ol[c] = 0u; oh[c] = 0u; }
         }
         if (y < pc.n) {
-            uint at = y * 10u;
-            [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+            uint at = y * BX_U32;
+            [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
                 w_out[at + 2u * c] = ol[c];
                 w_out[at + 2u * c + 1u] = oh[c];
             }

@@ -25,10 +25,10 @@
 use core::ops::Deref;
 use std::rc::Rc;
 
-use dsig_binfield::{BIN_EXT_BYTES, BinExt};
+use dsig_binfield::{BinExt, ChallengeField};
 
 use crate::sumcheck::GpuDenseSumcheck;
-use crate::{Buffer, Device, Error, Kernel, Step, binexts_as_bytes, copy_bytes_to_binexts, copy_bytes_to_u32s, to_u32, u32s_as_bytes, words_as_bytes};
+use crate::{Buffer, Device, Error, Kernel, Step, Wide, copy_bytes_to_exts, copy_bytes_to_u32s, exts_as_bytes, to_u32, u32s_as_bytes, words_as_bytes};
 
 /// Run keys `65 o + len` (`o < 64`, `1 <= len <= 64`) a packed block.
 pub const KEYS: usize = 4160;
@@ -150,9 +150,9 @@ impl RowTerms<'_> {
 }
 
 /// A placed block: its raw groups in order and its cross sums, 64 a group.
-pub struct PlacedBlock {
+pub struct PlacedBlock<E = BinExt> {
     pub raw: Vec<u32>,
-    pub sums: Vec<BinExt>,
+    pub sums: Vec<E>,
 }
 
 struct Resident {
@@ -172,6 +172,8 @@ pub struct WiringBlocks<D: Deref<Target = Device> + Clone> {
     keys: Vec<u32>,
     prods: Option<Rc<Buffer>>,
     tables: Option<Rc<Buffer>>,
+    /// Words an element of the placed factor table (`E::WORDS` of [`WiringBlocks::place`]).
+    width: usize,
     blocks: Vec<Option<Resident>>,
 }
 
@@ -187,7 +189,7 @@ impl<D: Deref<Target = Device> + Clone> WiringBlocks<D> {
         if cover.is_empty() || cover.windows(2).any(|c| c[0].0 >= c[1].0 || c[0].1 >= c[1].0) || cover.iter().any(|c| c.0 > c.1) {
             return Err(Error::Shape("wiring cover blocks disjoint and sorted by first bit".into()));
         }
-        let mut out = Self { dev, lists: None, cover: cover.len(), slots: 0, keys: Vec::new(), prods: None, tables: None, blocks: Vec::new() };
+        let mut out = Self { dev, lists: None, cover: cover.len(), slots: 0, keys: Vec::new(), prods: None, tables: None, width: 0, blocks: Vec::new() };
         let Some(lists) = lists else { return Ok((out, vec![false; cover.len()])) };
         if lists.words.len() % 2 != 0 || lists.subwords.len() % 3 != 0 {
             return Err(Error::Shape("word copies come in pairs and subword copies in triples".into()));
@@ -290,7 +292,7 @@ impl<D: Deref<Target = Device> + Clone> WiringBlocks<D> {
     /// Lay out and upload every packed block (`blocks[slot]`), write the lists' entries into
     /// their groups and return each block's raw groups and cross sums. `tables` is the factor
     /// table every entry indexes.
-    pub fn place(&mut self, blocks: &[BlockPlan<'_>], tables: &[BinExt]) -> Result<Vec<PlacedBlock>, Error> {
+    pub fn place<E: ChallengeField>(&mut self, blocks: &[BlockPlan<'_>], tables: &[E]) -> Result<Vec<PlacedBlock<E>>, Error> {
         if blocks.len() != self.slots {
             return Err(Error::Shape(format!("{} wiring blocks placed, {} counted", blocks.len(), self.slots)));
         }
@@ -371,13 +373,13 @@ impl<D: Deref<Target = Device> + Clone> WiringBlocks<D> {
         }
         let total = at;
         let prods = Rc::new(self.dev.buffer((total.max(1) * 12) as u64)?);
-        let tables_buf = Rc::new(self.dev.buffer((tables.len().max(1) * BIN_EXT_BYTES) as u64)?);
+        let tables_buf = Rc::new(self.dev.buffer((tables.len().max(1) * E::BYTES) as u64)?);
         let routes: Vec<Buffer> = blocks
             .iter()
             .zip(&layouts)
-            .map(|(plan, (raw, _, _))| self.dev.buffer(((2 * plan.words.len() + 1 + 11 * raw.len()) * 4) as u64))
+            .map(|(plan, (raw, _, _))| self.dev.buffer(((2 * plan.words.len() + 1 + (1 + 2 * E::WORDS) * raw.len()) * 4) as u64))
             .collect::<Result<_, _>>()?;
-        let outs: Vec<Buffer> = layouts.iter().map(|(raw, _, _)| self.dev.buffer((raw.len() * 64 * BIN_EXT_BYTES) as u64)).collect::<Result<_, _>>()?;
+        let outs: Vec<Buffer> = layouts.iter().map(|(raw, _, _)| self.dev.buffer((raw.len() * 64 * E::BYTES) as u64)).collect::<Result<_, _>>()?;
         let cursors_buf = match &self.lists {
             Some(_) => Some(self.dev.buffer((cursors.len() * 4) as u64)?),
             None => None,
@@ -409,14 +411,14 @@ impl<D: Deref<Target = Device> + Clone> WiringBlocks<D> {
             row_bufs.push((terms, params_buf, cursors, params));
         }
         let (prods_buf, tables_ref): (&Buffer, &Buffer) = (&prods, &tables_buf);
-        let mut steps = vec![Step::Upload(tables_ref, binexts_as_bytes(tables))];
+        let mut steps = vec![Step::Upload(tables_ref, exts_as_bytes(tables))];
         for (((plan, (raw, offsets, segments)), r), o) in blocks.iter().zip(&layouts).zip(&routes).zip(&outs) {
             steps.push(plan.words.write_to(r, 0));
             steps.push(Step::UploadAt(r, (plan.words.len() * 8) as u64, u32s_as_bytes(offsets)));
             for &(at, t) in segments {
                 steps.push(Step::UploadAt(prods_buf, (at * 12) as u64, u32s_as_bytes(t)));
             }
-            steps.push(Step::Zero(o, (raw.len() * 64 * BIN_EXT_BYTES) as u64));
+            steps.push(Step::Zero(o, (raw.len() * 64 * E::BYTES) as u64));
         }
         if let Some(cb) = &cursors_buf {
             steps.push(Step::Upload(cb, u32s_as_bytes(&cursors)));
@@ -463,7 +465,7 @@ impl<D: Deref<Target = Device> + Clone> WiringBlocks<D> {
             let entries = (offsets[raw.len()] - offsets[0]) as usize;
             if entries > 0 {
                 steps.push(Step::Dispatch(
-                    Kernel::SlabClaimWeights,
+                    Wide::SlabClaimWeights.at::<E>(),
                     vec![prods_buf, r, tables_ref, o],
                     [to_u32(entries, "entries")?, to_u32(raw.len(), "groups")?, to_u32(2 * plan.words.len(), "offsets")?, 3],
                     (entries.div_ceil(2048).div_ceil(4)).clamp(1, 4096) as u32,
@@ -472,7 +474,7 @@ impl<D: Deref<Target = Device> + Clone> WiringBlocks<D> {
         }
         steps.push(Step::TimerStop);
         for ((raw, _, _), o) in layouts.iter().zip(&outs) {
-            steps.push(Step::Download(o, 0, (raw.len() * 64 * BIN_EXT_BYTES) as u64));
+            steps.push(Step::Download(o, 0, (raw.len() * 64 * E::BYTES) as u64));
         }
         // Each op's cursor ends where the next group's entries start iff the ops' counts were its
         // terms'.
@@ -481,9 +483,9 @@ impl<D: Deref<Target = Device> + Clone> WiringBlocks<D> {
                 steps.push(Step::Download(cursors, 0, (first.len() * 4) as u64));
             }
         }
-        let (sums, ends): (Vec<Vec<BinExt>>, Vec<Vec<u32>>) = self.dev.run_with(&steps, |slices| {
+        let (sums, ends): (Vec<Vec<E>>, Vec<Vec<u32>>) = self.dev.run_with(&steps, |slices| {
             let (sums, ends) = slices.split_at(outs.len());
-            (sums.iter().map(|s| copy_bytes_to_binexts(s)).collect(), ends.iter().map(|s| copy_bytes_to_u32s(s)).collect())
+            (sums.iter().map(|s| copy_bytes_to_exts(s)).collect(), ends.iter().map(|s| copy_bytes_to_u32s(s)).collect())
         })?;
         drop(steps);
         let want_ends = row_sets
@@ -502,6 +504,7 @@ impl<D: Deref<Target = Device> + Clone> WiringBlocks<D> {
         }
         self.prods = Some(prods);
         self.tables = Some(tables_buf);
+        self.width = E::WORDS;
         Ok(placed)
     }
 
@@ -509,7 +512,10 @@ impl<D: Deref<Target = Device> + Clone> WiringBlocks<D> {
     /// of its entries' `tables[a] tables[b] scales[g]`, `m[word] = sum_b bit_b(words[word])
     /// eq6[b]`, both built in VRAM; only the scales and `eq6` cross the bus. The block leaves
     /// the device's keeping.
-    pub fn sumcheck(&mut self, slot: usize, scales: &[BinExt], eq6: &[BinExt; 64], tail_threshold: usize) -> Result<GpuDenseSumcheck<D>, Error> {
+    pub fn sumcheck<E: ChallengeField>(&mut self, slot: usize, scales: &[E], eq6: &[E; 64], tail_threshold: usize) -> Result<GpuDenseSumcheck<D, E>, Error> {
+        if self.width != E::WORDS {
+            return Err(Error::Shape(format!("wiring blocks placed at {} words an element, summed at {}", self.width, E::WORDS)));
+        }
         let block = self.blocks.get_mut(slot).and_then(Option::take).ok_or_else(|| Error::Shape(format!("wiring block {slot} is not on the device")))?;
         let (Some(prods), Some(tables)) = (&self.prods, &self.tables) else {
             return Err(Error::Shape("wiring blocks not placed".into()));
@@ -518,21 +524,21 @@ impl<D: Deref<Target = Device> + Clone> WiringBlocks<D> {
             return Err(Error::Shape(format!("a wiring block of {} groups takes as many scales, got {}", block.groups, scales.len())));
         }
         let n = block.words;
-        let bytes = (n as u64) * (BIN_EXT_BYTES as u64);
+        let bytes = (n as u64) * (E::BYTES as u64);
         let w_cur = self.dev.buffer(bytes)?;
         let m_cur = self.dev.buffer(bytes)?;
-        let eq_buf = self.dev.buffer(64 * BIN_EXT_BYTES as u64)?;
+        let eq_buf = self.dev.buffer(64 * E::BYTES as u64)?;
         let offsets_at = 2 * n;
         let mut steps = vec![
-            Step::UploadAt(&block.routes, ((offsets_at + block.groups + 1) * 4) as u64, binexts_as_bytes(scales)),
-            Step::Upload(&eq_buf, binexts_as_bytes(eq6)),
+            Step::UploadAt(&block.routes, ((offsets_at + block.groups + 1) * 4) as u64, exts_as_bytes(scales)),
+            Step::Upload(&eq_buf, exts_as_bytes(eq6)),
             Step::Zero(&w_cur, bytes),
             Step::TimerStart,
-            Step::Dispatch(Kernel::SlabWordValues, vec![&block.routes, &eq_buf, &m_cur], [to_u32(n, "words")?, 0, 0, 0], n.div_ceil(256).min(4096) as u32),
+            Step::Dispatch(Wide::SlabWordValues.at::<E>(), vec![&block.routes, &eq_buf, &m_cur], [to_u32(n, "words")?, 0, 0, 0], n.div_ceil(256).min(4096) as u32),
         ];
         if block.entries > 0 {
             steps.push(Step::Dispatch(
-                Kernel::SlabClaimWeights,
+                Wide::SlabClaimWeights.at::<E>(),
                 vec![prods, &block.routes, tables, &w_cur],
                 [to_u32(block.entries, "entries")?, to_u32(block.groups, "groups")?, to_u32(offsets_at, "offsets")?, 2],
                 block.entries.div_ceil(128).min(4096) as u32,
@@ -543,7 +549,7 @@ impl<D: Deref<Target = Device> + Clone> WiringBlocks<D> {
         if n <= threshold {
             steps.push(Step::Download(&w_cur, 0, bytes));
             steps.push(Step::Download(&m_cur, 0, bytes));
-            let (w, m) = self.dev.run_with(&steps, |slices| (copy_bytes_to_binexts(slices[0]), copy_bytes_to_binexts(slices[1])))?;
+            let (w, m) = self.dev.run_with(&steps, |slices| (copy_bytes_to_exts(slices[0]), copy_bytes_to_exts(slices[1])))?;
             drop(steps);
             self.release_if_done();
             return Ok(GpuDenseSumcheck::on_host(self.dev.clone(), w, m, threshold));

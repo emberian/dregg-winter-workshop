@@ -22,10 +22,13 @@
 // mask. Each invocation keeps the sums of three points (v = t, t + 256, t + 512) and multiplies
 // them by hi[h] once at the end, 32 points a subgroup bitsliced; the products go out by atomicXor.
 //
-// Bindings: 0 words (A rows, B rows, then C rows, two uint a word), 1 factors (lo, hi: ten uint a
-// BinExt; then the live mask, two uint a word), 2 out (729 BinExt, zeroed).
+// Elements are of the challenge field E of include/bx_width.glsl (GF(2^320), or GF(2^192) in the
+// `_192` module), BX_U32 uint each.
+// Bindings: 0 words (A rows, B rows, then C rows, two uint a word), 1 factors (lo, hi: BX_U32 uint
+// an element; then the live mask, two uint a word), 2 out (729 elements, zeroed).
 // Push: rows, log2 |lo|, flags (bit 0: a C side; bit 1: a live mask; bits 8..: period_log), 0.
 
+#include "include/bx_width.glsl"
 #include "include/binext_bitsliced.glsl"
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
@@ -46,7 +49,7 @@ const uint TERN = 729u;
 // planes[side][bit][half]: bit `bit` of the 64 rows' words of `side` (rows 32 half .. 32 half + 31).
 shared uint planes[3u * 64u * 2u];
 // tab[n][x][limb]: the sum of the low weights of rows 4n + k for the set bits k of x.
-shared uint tab[16u * 16u * 10u];
+shared uint tab[16u * 16u * BX_U32];
 
 bool live_row(uint row) {
     if ((pc.flags & 2u) == 0u) return true;
@@ -54,7 +57,7 @@ bool live_row(uint row) {
     uint i = row & ((1u << period_log) - 1u);
     uint lo_len = 1u << pc.lo_log;
     uint hi_len = pc.rows >> pc.lo_log;
-    uint at = 10u * (lo_len + hi_len) + 2u * (i >> 6u) + ((i >> 5u) & 1u);
+    uint at = BX_U32 * (lo_len + hi_len) + 2u * (i >> 6u) + ((i >> 5u) & 1u);
     return ((factors[at] >> (i & 31u)) & 1u) != 0u;
 }
 
@@ -83,9 +86,9 @@ void main() {
     }
 
     for (uint h = gl_WorkGroupID.x; h < n_hi; h += gl_NumWorkGroups.x) {
-        uint acc[3][10];
+        uint acc[3][BX_U32];
         [[unroll]] for (uint i = 0u; i < 3u; ++i) {
-            [[unroll]] for (uint c = 0u; c < 10u; ++c) acc[i][c] = 0u;
+            [[unroll]] for (uint c = 0u; c < BX_U32; ++c) acc[i][c] = 0u;
         }
         for (uint g = 0u; g < lo_len; g += 64u) {
             uint r0 = h * lo_len + g;
@@ -111,16 +114,16 @@ void main() {
             {
                 uint n = t >> 4u;
                 uint x = t & 15u;
-                uint s[10];
-                [[unroll]] for (uint c = 0u; c < 10u; ++c) s[c] = 0u;
+                uint s[BX_U32];
+                [[unroll]] for (uint c = 0u; c < BX_U32; ++c) s[c] = 0u;
                 for (uint k = 0u; k < 4u; ++k) {
                     uint row = r0 + 4u * n + k;
                     if (((x >> k) & 1u) != 0u && live_row(row)) {
-                        uint at = 10u * (row & lo_mask);
-                        [[unroll]] for (uint c = 0u; c < 10u; ++c) s[c] ^= factors[at + c];
+                        uint at = BX_U32 * (row & lo_mask);
+                        [[unroll]] for (uint c = 0u; c < BX_U32; ++c) s[c] ^= factors[at + c];
                     }
                 }
-                [[unroll]] for (uint c = 0u; c < 10u; ++c) tab[t * 10u + c] = s[c];
+                [[unroll]] for (uint c = 0u; c < BX_U32; ++c) tab[t * BX_U32 + c] = s[c];
             }
             barrier();
             [[unroll]] for (uint i = 0u; i < 3u; ++i) {
@@ -146,34 +149,34 @@ void main() {
                 [[unroll]] for (uint n = 0u; n < 16u; ++n) {
                     uint nib = n < 8u ? (m_lo >> (4u * n)) & 15u : (m_hi >> (4u * (n - 8u))) & 15u;
                     if (nib != 0u) {
-                        uint at = ((n << 4u) | nib) * 10u;
-                        [[unroll]] for (uint c = 0u; c < 10u; ++c) acc[i][c] ^= tab[at + c];
+                        uint at = ((n << 4u) | nib) * BX_U32;
+                        [[unroll]] for (uint c = 0u; c < BX_U32; ++c) acc[i][c] ^= tab[at + c];
                     }
                 }
             }
         }
         // acc times hi[h], 32 points a subgroup bitsliced, then out.
-        uint r_lo[5], r_hi[5];
-        uint hat = 10u * (lo_len + h);
-        [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+        uint r_lo[BX_L], r_hi[BX_L];
+        uint hat = BX_U32 * (lo_len + h);
+        [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
             r_lo[c] = factors[hat + 2u * c];
             r_hi[c] = factors[hat + 2u * c + 1u];
         }
         [[unroll]] for (uint i = 0u; i < 3u; ++i) {
             uint v = t + 256u * i;
-            uint pl[5], ph[5];
-            [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+            uint pl[BX_L], ph[BX_L];
+            [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
                 pl[c] = acc[i][2u * c];
                 ph[c] = acc[i][2u * c + 1u];
             }
             bs_transpose_binext(pl, ph);
-            uint ol[5], oh[5];
+            uint ol[BX_L], oh[BX_L];
             bs_binext_mul_scalar(pl, ph, r_lo, r_hi, ol, oh);
             bs_transpose_binext(ol, oh);
             if (v < TERN) {
-                [[unroll]] for (uint c = 0u; c < 5u; ++c) {
-                    if (ol[c] != 0u) atomicXor(out_v[v * 10u + 2u * c], ol[c]);
-                    if (oh[c] != 0u) atomicXor(out_v[v * 10u + 2u * c + 1u], oh[c]);
+                [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
+                    if (ol[c] != 0u) atomicXor(out_v[v * BX_U32 + 2u * c], ol[c]);
+                    if (oh[c] != 0u) atomicXor(out_v[v * BX_U32 + 2u * c + 1u], oh[c]);
                 }
             }
         }

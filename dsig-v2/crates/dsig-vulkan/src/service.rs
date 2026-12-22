@@ -121,14 +121,17 @@ pub struct Server {
     scopes: HashMap<u64, GpuBinPcsAccelerator>,
     bin: HashMap<u64, (u64, Box<dyn AcceleratedBinProverState>)>,
     prefix: HashMap<u64, (u64, Box<dyn AcceleratedPrefixProverState>)>,
-    dense: HashMap<u64, GpuDenseSumcheck<Rc<Device>>>,
+    /// Dense sessions, each a `GpuDenseSumcheck<Rc<Device>, E>` at its field `E`.
+    dense: HashMap<u64, Box<dyn Any>>,
     wiring: HashMap<u64, WiringBlocks<Rc<Device>>>,
-    zero: HashMap<u64, GpuZerocheck<Rc<Device>>>,
+    /// Zerocheck sessions, each a `GpuZerocheck<Rc<Device>, E>` at its field `E`.
+    zero: HashMap<u64, Box<dyn Any>>,
     zero_words: HashMap<u64, ZerocheckWords<Rc<Device>>>,
     skip: HashMap<u64, GpuSkip<Rc<Device>>>,
     /// The slab provers' resident tables ([`ServiceTable`]).
     tables: HashMap<u64, Rc<Buffer>>,
-    rows: HashMap<u64, GpuPointerLinkRowSumcheck<Rc<Device>>>,
+    /// Lookup row sessions, each a `GpuPointerLinkRowSumcheck<Rc<Device>, E>` at its field `E`.
+    rows: HashMap<u64, Box<dyn Any>>,
     /// The Keccak GKR kernels' accelerator, made on first use, and the traces it holds.
     keccak_gkr: Option<GpuKeccakGkrAccelerator>,
     keccak_traces: HashMap<u64, GpuKeccakTrace>,
@@ -1041,114 +1044,104 @@ impl AcceleratedPrefixProverState for ServicePrefixState {
 // Dense and PointerLinkCo row sum-check sessions
 // ------------------------------------------------------------------------------------------------
 
-/// A [`GpuDenseSumcheck`] on the service thread, driven round by round from a prover thread.
-pub struct ServiceDenseSumcheck {
+/// A [`GpuDenseSumcheck`] at the field `E` on the service thread, driven round by round from a
+/// prover thread.
+pub struct ServiceDenseSumcheck<E: ChallengeField = BinExt> {
     client: GpuClient,
     id: u64,
+    field: core::marker::PhantomData<fn() -> E>,
 }
 
-impl ServiceDenseSumcheck {
-    fn start(
-        client: &GpuClient,
-        w: &[BinExt],
-        m: &[BinExt],
-        tail_threshold: usize,
-        start: fn(Rc<Device>, &[BinExt], &[BinExt], usize) -> Result<GpuDenseSumcheck<Rc<Device>>, Error>,
-    ) -> Result<Self, Error> {
-        let (w, m) = (Lent::new(w), Lent::new(m));
+impl<E: ChallengeField> ServiceDenseSumcheck<E> {
+    fn insert(client: &GpuClient, start: impl FnOnce(&mut Server) -> Result<GpuDenseSumcheck<Rc<Device>, E>, Error> + Send + 'static) -> Result<Self, Error> {
         let id = client.call(false, move |s| -> Result<u64, Error> {
-            // SAFETY: the lender blocks in `call` until this job has finished.
-            let session = start(s.dev.clone(), unsafe { w.get() }, unsafe { m.get() }, tail_threshold)?;
+            let session = start(s)?;
             let id = s.id();
-            s.dense.insert(id, session);
+            s.dense.insert(id, Box::new(session));
             Ok(id)
         })?;
-        Ok(Self { client: client.clone(), id })
+        Ok(Self { client: client.clone(), id, field: core::marker::PhantomData })
+    }
+
+    fn start(
+        client: &GpuClient,
+        w: &[E],
+        m: &[E],
+        tail_threshold: usize,
+        start: fn(Rc<Device>, &[E], &[E], usize) -> Result<GpuDenseSumcheck<Rc<Device>, E>, Error>,
+    ) -> Result<Self, Error> {
+        let (w, m) = (Lent::new(w), Lent::new(m));
+        // SAFETY: the lender blocks in `call` until this job has finished.
+        Self::insert(client, move |s| start(s.dev.clone(), unsafe { w.get() }, unsafe { m.get() }, tail_threshold))
     }
 
     /// [`GpuDenseSumcheck::start_c02_with_threshold`] on the service's device.
-    pub fn start_c02_with_threshold(client: &GpuClient, w: &[BinExt], m: &[BinExt], tail_threshold: usize) -> Result<Self, Error> {
+    pub fn start_c02_with_threshold(client: &GpuClient, w: &[E], m: &[E], tail_threshold: usize) -> Result<Self, Error> {
         Self::start(client, w, m, tail_threshold, GpuDenseSumcheck::start_c02_with_threshold)
     }
 
     /// [`GpuDenseSumcheck::start_c02_on_words_with_threshold`] on the service's device.
     pub fn start_c02_on_words_with_threshold(
         client: &GpuClient,
-        w: &[BinExt],
+        w: &[E],
         words: &[u64],
-        eq6: &[BinExt; 64],
+        eq6: &[E; 64],
         tail_threshold: usize,
     ) -> Result<Self, Error> {
         let (w, words, eq6) = (Lent::new(w), Lent::new(words), *eq6);
-        let id = client.call(false, move |s| -> Result<u64, Error> {
+        Self::insert(client, move |s| {
             // SAFETY: the lender blocks in `call` until this job has finished.
-            let session = GpuDenseSumcheck::start_c02_on_words_with_threshold(
-                s.dev.clone(),
-                unsafe { w.get() },
-                unsafe { words.get() },
-                &eq6,
-                tail_threshold,
-            )?;
-            let id = s.id();
-            s.dense.insert(id, session);
-            Ok(id)
-        })?;
-        Ok(Self { client: client.clone(), id })
+            GpuDenseSumcheck::start_c02_on_words_with_threshold(s.dev.clone(), unsafe { w.get() }, unsafe { words.get() }, &eq6, tail_threshold)
+        })
     }
 
     /// [`GpuDenseSumcheck::start_c02_streams_with_threshold`] on the service's device.
     pub fn start_c02_streams_with_threshold(
         client: &GpuClient,
-        streams: &WeightStreams,
+        streams: &WeightStreams<E>,
         words: ServiceWords<'_>,
-        eq6: &[BinExt; 64],
+        eq6: &[E; 64],
         tail_threshold: usize,
     ) -> Result<Self, Error> {
         let (st, words, eq6) = (Lent::new(core::slice::from_ref(streams)), words.lend(), *eq6);
-        let id = client.call(false, move |s| -> Result<u64, Error> {
+        Self::insert(client, move |s| {
             let table = words.table(s);
             // SAFETY: the lender blocks in `call` until this job has finished.
-            let session = GpuDenseSumcheck::start_c02_streams_with_threshold(
+            GpuDenseSumcheck::start_c02_streams_with_threshold(
                 s.dev.clone(),
                 unsafe { &st.get()[0] },
                 unsafe { words.get(table.as_deref()) },
                 &eq6,
                 tail_threshold,
-            )?;
-            let id = s.id();
-            s.dense.insert(id, session);
-            Ok(id)
-        })?;
-        Ok(Self { client: client.clone(), id })
+            )
+        })
     }
 
     /// [`GpuDenseSumcheck::start_fused_round0_with_threshold`] on the service's device.
-    pub fn start_fused_round0_with_threshold(
-        client: &GpuClient,
-        w: &[BinExt],
-        m: &[BinExt],
-        tail_threshold: usize,
-    ) -> Result<Self, Error> {
+    pub fn start_fused_round0_with_threshold(client: &GpuClient, w: &[E], m: &[E], tail_threshold: usize) -> Result<Self, Error> {
         Self::start(client, w, m, tail_threshold, GpuDenseSumcheck::start_fused_round0_with_threshold)
     }
 
     #[track_caller]
-    fn with<T: Send + 'static>(&self, f: impl FnOnce(&mut GpuDenseSumcheck<Rc<Device>>) -> T + Send + 'static) -> T {
+    fn with<T: Send + 'static>(&self, f: impl FnOnce(&mut GpuDenseSumcheck<Rc<Device>, E>) -> T + Send + 'static) -> T {
         let id = self.id;
-        self.client.call(true, move |s| f(s.dense.get_mut(&id).expect("dense session live")))
+        self.client.call(true, move |s| {
+            let session = s.dense.get_mut(&id).expect("dense session live");
+            f(session.downcast_mut().expect("a dense session at its field"))
+        })
     }
 
-    pub fn round_pair_products(&mut self) -> Result<[BinExt; 3], Error> {
+    pub fn round_pair_products(&mut self) -> Result<[E; 3], Error> {
         self.with(|d| d.round_pair_products())
     }
 
-    pub fn bind_checked(&mut self, r: BinExt) -> Result<(), Error> {
+    pub fn bind_checked(&mut self, r: E) -> Result<(), Error> {
         self.with(move |d| d.bind_checked(r))
     }
 
     /// [`GpuDenseSumcheck::run_rounds`] on the service's device: every device round in one
     /// submission, the challenges drawn there from `t`.
-    pub fn run_rounds(&mut self, t: RoundChallenges) -> Result<DeviceRounds, Error> {
+    pub fn run_rounds(&mut self, t: RoundChallenges<E>) -> Result<DeviceRounds<E>, Error> {
         self.with(move |d| d.run_rounds(&t))
     }
 
@@ -1156,16 +1149,16 @@ impl ServiceDenseSumcheck {
         self.with(|d| d.stats())
     }
 
-    pub fn final_m(&self) -> Option<BinExt> {
+    pub fn final_m(&self) -> Option<E> {
         self.with(|d| d.final_m())
     }
 
-    pub fn final_wm(&self) -> Option<(BinExt, BinExt)> {
+    pub fn final_wm(&self) -> Option<(E, E)> {
         self.with(|d| d.final_wm())
     }
 }
 
-impl Drop for ServiceDenseSumcheck {
+impl<E: ChallengeField> Drop for ServiceDenseSumcheck<E> {
     fn drop(&mut self) {
         let id = self.id;
         self.client.post(true, move |s| {
@@ -1204,7 +1197,7 @@ impl ServiceWiringBlocks {
     }
 
     /// [`WiringBlocks::place`] on the service's device.
-    pub fn place(&self, blocks: Vec<ServiceBlockPlan<'_>>, tables: &[BinExt]) -> Result<Vec<PlacedBlock>, Error> {
+    pub fn place<E: ChallengeField>(&self, blocks: Vec<ServiceBlockPlan<'_>>, tables: &[E]) -> Result<Vec<PlacedBlock<E>>, Error> {
         let plans: Vec<(LentWords, Vec<(u32, Vec<u32>)>, Option<LentExpand>)> =
             blocks.into_iter().map(|p| (p.words.lend(), p.host, p.expand.map(LentExpand::new))).collect();
         let (id, t) = (self.id, Lent::new(tables));
@@ -1229,15 +1222,15 @@ impl ServiceWiringBlocks {
     }
 
     /// [`WiringBlocks::sumcheck`] on the service's device.
-    pub fn sumcheck(&self, slot: usize, scales: &[BinExt], eq6: &[BinExt; 64], tail_threshold: usize) -> Result<ServiceDenseSumcheck, Error> {
+    pub fn sumcheck<E: ChallengeField>(&self, slot: usize, scales: &[E], eq6: &[E; 64], tail_threshold: usize) -> Result<ServiceDenseSumcheck<E>, Error> {
         let (blocks, scales, eq6) = (self.id, scales.to_vec(), *eq6);
         let id = self.client.call(false, move |s| -> Result<u64, Error> {
             let session = s.wiring.get_mut(&blocks).expect("wiring blocks live").sumcheck(slot, &scales, &eq6, tail_threshold)?;
             let id = s.id();
-            s.dense.insert(id, session);
+            s.dense.insert(id, Box::new(session));
             Ok(id)
         })?;
-        Ok(ServiceDenseSumcheck { client: self.client.clone(), id })
+        Ok(ServiceDenseSumcheck { client: self.client.clone(), id, field: core::marker::PhantomData })
     }
 }
 
@@ -1310,7 +1303,7 @@ impl ServiceZerocheckWords {
     }
 
     /// [`ZerocheckWords::bit_sums`] on the service's device, and its kernel milliseconds.
-    pub fn bit_sums(&self, lo: &[BinExt], hi: &[BinExt], live: Option<(&[u64], u32)>) -> Result<(Vec<BinExt>, f64), Error> {
+    pub fn bit_sums<E: ChallengeField>(&self, lo: &[E], hi: &[E], live: Option<(&[u64], u32)>) -> Result<(Vec<E>, f64), Error> {
         let (id, lo, hi) = (self.id, Lent::new(lo), Lent::new(hi));
         let live = live.map(|(m, p)| (Lent::new(m), p));
         self.client.call(false, move |s| {
@@ -1321,19 +1314,22 @@ impl ServiceZerocheckWords {
         })
     }
 
-    fn into_session(self, start: impl FnOnce(ZerocheckWords<Rc<Device>>) -> Result<GpuZerocheck<Rc<Device>>, Error> + Send + 'static) -> Result<ServiceZerocheck, Error> {
+    fn into_session<E: ChallengeField>(
+        self,
+        start: impl FnOnce(ZerocheckWords<Rc<Device>>) -> Result<GpuZerocheck<Rc<Device>, E>, Error> + Send + 'static,
+    ) -> Result<ServiceZerocheck<E>, Error> {
         let (words, client, rows) = (self.id, self.client.clone(), self.rows);
         ServiceZerocheck::start(&client, rows, move |s| start(s.zero_words.remove(&words).expect("zerocheck words live")))
     }
 
     /// [`ZerocheckWords::start`] on the service's device.
-    pub fn start(self, eq6: &[BinExt; 64]) -> Result<ServiceZerocheck, Error> {
+    pub fn start<E: ChallengeField>(self, eq6: &[E; 64]) -> Result<ServiceZerocheck<E>, Error> {
         let eq6 = *eq6;
         self.into_session(move |w| w.start(&eq6))
     }
 
     /// [`ZerocheckWords::start_live`] on the service's device.
-    pub fn start_live(self, eq6: &[BinExt; 64], factors: (Vec<BinExt>, Vec<BinExt>), live: &[u64], period_log: u32) -> Result<ServiceZerocheck, Error> {
+    pub fn start_live<E: ChallengeField>(self, eq6: &[E; 64], factors: (Vec<E>, Vec<E>), live: &[u64], period_log: u32) -> Result<ServiceZerocheck<E>, Error> {
         let (eq6, ll) = (*eq6, Lent::new(live));
         // SAFETY: the lender blocks in `call` until this job has finished.
         self.into_session(move |w| unsafe { w.start_live(&eq6, (&factors.0, &factors.1), ll.get(), period_log) })
@@ -1352,34 +1348,40 @@ impl Drop for ServiceZerocheckWords {
 /// A [`GpuZerocheck`] on the service thread, driven round by round from a prover thread: each
 /// round's work is queued without waiting, so the rounds of several regions follow each other on
 /// the device while the prover thread goes on.
-pub struct ServiceZerocheck {
+pub struct ServiceZerocheck<E: ChallengeField = BinExt> {
     client: GpuClient,
     id: u64,
     len: usize,
+    field: core::marker::PhantomData<fn() -> E>,
 }
 
-impl ServiceZerocheck {
-    fn start(client: &GpuClient, len: usize, start: impl FnOnce(&mut Server) -> Result<GpuZerocheck<Rc<Device>>, Error> + Send + 'static) -> Result<Self, Error> {
+impl<E: ChallengeField> ServiceZerocheck<E> {
+    fn start(client: &GpuClient, len: usize, start: impl FnOnce(&mut Server) -> Result<GpuZerocheck<Rc<Device>, E>, Error> + Send + 'static) -> Result<Self, Error> {
         let id = client.call(false, move |s| -> Result<u64, Error> {
             let session = start(s)?;
             let id = s.id();
-            s.zero.insert(id, session);
+            s.zero.insert(id, Box::new(session));
             Ok(id)
         })?;
-        Ok(Self { client: client.clone(), id, len })
+        Ok(Self { client: client.clone(), id, len, field: core::marker::PhantomData })
+    }
+
+    /// The session `id` of the service at the field `E`.
+    fn session(s: &mut Server, id: u64) -> &mut GpuZerocheck<Rc<Device>, E> {
+        s.zero.get_mut(&id).expect("zerocheck session live").downcast_mut().expect("a zerocheck session at its field")
     }
 
     /// [`GpuZerocheck::start_words`] on the service's device.
-    pub fn start_words(client: &GpuClient, a: &[u64], b: &[u64], c: &[u64], eq6: &[BinExt; 64]) -> Result<Self, Error> {
+    pub fn start_words(client: &GpuClient, a: &[u64], b: &[u64], c: &[u64], eq6: &[E; 64]) -> Result<Self, Error> {
         let (la, lb, lc, eq6) = (Lent::new(a), Lent::new(b), Lent::new(c), *eq6);
         // SAFETY: the lender blocks in `call` until this job has finished.
         Self::start(client, a.len(), move |s| unsafe { GpuZerocheck::start_words(s.dev.clone(), la.get(), lb.get(), lc.get(), &eq6) })
     }
 
     #[track_caller]
-    fn with<T: Send + 'static>(&self, f: impl FnOnce(&mut GpuZerocheck<Rc<Device>>) -> T + Send + 'static) -> T {
+    fn with<T: Send + 'static>(&self, f: impl FnOnce(&mut GpuZerocheck<Rc<Device>, E>) -> T + Send + 'static) -> T {
         let id = self.id;
-        self.client.call(true, move |s| f(s.zero.get_mut(&id).expect("zerocheck session live")))
+        self.client.call(true, move |s| f(Self::session(s, id)))
     }
 
     /// The tables' current length.
@@ -1392,27 +1394,27 @@ impl ServiceZerocheck {
     }
 
     /// [`GpuZerocheck::sums`], queued.
-    pub fn sums(&mut self, lo: Vec<BinExt>, hi: Vec<BinExt>) -> Pending<Result<Option<[BinExt; 2]>, Error>> {
+    pub fn sums(&mut self, lo: Vec<E>, hi: Vec<E>) -> Pending<Result<Option<[E; 2]>, Error>> {
         let id = self.id;
-        self.client.spawn(true, move |s| s.zero.get_mut(&id).expect("zerocheck session live").sums(&lo, &hi).map(Some))
+        self.client.spawn(true, move |s| Self::session(s, id).sums(&lo, &hi).map(Some))
     }
 
     /// [`GpuZerocheck::bind`], queued; the length halves at once.
-    pub fn bind(&mut self, r: BinExt, next: Option<(Vec<BinExt>, Vec<BinExt>)>) -> Pending<Result<Option<[BinExt; 2]>, Error>> {
+    pub fn bind(&mut self, r: E, next: Option<(Vec<E>, Vec<E>)>) -> Pending<Result<Option<[E; 2]>, Error>> {
         let id = self.id;
         self.len /= 2;
         self.client.spawn(true, move |s| {
-            s.zero.get_mut(&id).expect("zerocheck session live").bind(r, next.as_ref().map(|(lo, hi)| (&lo[..], &hi[..])))
+            Self::session(s, id).bind(r, next.as_ref().map(|(lo, hi)| (&lo[..], &hi[..])))
         })
     }
 
     /// [`GpuZerocheck::download`] and the session's kernel milliseconds.
-    pub fn download(&self) -> Result<([Vec<BinExt>; 3], f64), Error> {
+    pub fn download(&self) -> Result<([Vec<E>; 3], f64), Error> {
         self.with(|z| z.download().map(|t| (t, z.kernel_ms())))
     }
 
     /// [`GpuZerocheck::start_words_weighted`] on the service's device.
-    pub fn start_words_weighted(client: &GpuClient, a: &[u64], b: &[u64], c: &[u64], eq6: &[BinExt; 64], e: &[BinExt]) -> Result<Self, Error> {
+    pub fn start_words_weighted(client: &GpuClient, a: &[u64], b: &[u64], c: &[u64], eq6: &[E; 64], e: &[E]) -> Result<Self, Error> {
         let (la, lb, lc, le, eq6) = (Lent::new(a), Lent::new(b), Lent::new(c), Lent::new(e), *eq6);
         // SAFETY: the lender blocks in `call` until this job has finished.
         Self::start(client, a.len(), move |s| unsafe { GpuZerocheck::start_words_weighted(s.dev.clone(), la.get(), lb.get(), lc.get(), &eq6, le.get()) })
@@ -1425,8 +1427,8 @@ impl ServiceZerocheck {
         a: &[u64],
         b: &[u64],
         c: &[u64],
-        eq6: &[BinExt; 64],
-        factors: (Vec<BinExt>, Vec<BinExt>),
+        eq6: &[E; 64],
+        factors: (Vec<E>, Vec<E>),
         live: &[u64],
         period_log: u32,
     ) -> Result<Self, Error> {
@@ -1438,25 +1440,25 @@ impl ServiceZerocheck {
     }
 
     /// [`GpuZerocheck::sums_weighted`], queued.
-    pub fn sums_weighted(&mut self) -> Pending<Result<Option<[BinExt; 4]>, Error>> {
+    pub fn sums_weighted(&mut self) -> Pending<Result<Option<[E; 4]>, Error>> {
         let id = self.id;
-        self.client.spawn(true, move |s| s.zero.get_mut(&id).expect("zerocheck session live").sums_weighted().map(Some))
+        self.client.spawn(true, move |s| Self::session(s, id).sums_weighted().map(Some))
     }
 
     /// [`GpuZerocheck::bind_weighted`], queued; the length halves at once.
-    pub fn bind_weighted(&mut self, r: BinExt, next: bool) -> Pending<Result<Option<[BinExt; 4]>, Error>> {
+    pub fn bind_weighted(&mut self, r: E, next: bool) -> Pending<Result<Option<[E; 4]>, Error>> {
         let id = self.id;
         self.len /= 2;
-        self.client.spawn(true, move |s| s.zero.get_mut(&id).expect("zerocheck session live").bind_weighted(r, next))
+        self.client.spawn(true, move |s| Self::session(s, id).bind_weighted(r, next))
     }
 
     /// [`Self::download`] of a weighted session, with its weight table [`GpuZerocheck::weight`].
-    pub fn download_weighted(&self) -> Result<([Vec<BinExt>; 3], Vec<BinExt>, f64), Error> {
+    pub fn download_weighted(&self) -> Result<([Vec<E>; 3], Vec<E>, f64), Error> {
         self.with(|z| Ok((z.download()?, z.weight()?, z.kernel_ms())))
     }
 }
 
-impl Drop for ServiceZerocheck {
+impl<E: ChallengeField> Drop for ServiceZerocheck<E> {
     fn drop(&mut self) {
         let id = self.id;
         self.client.post(true, move |s| {
@@ -1534,10 +1536,10 @@ impl ServiceSkip {
             let k = s.skip.remove(&id).expect("skip session live");
             let z = k.into_zerocheck(&bitw)?;
             let zid = s.id();
-            s.zero.insert(zid, z);
+            s.zero.insert(zid, Box::new(z));
             Ok(zid)
         })?;
-        Ok(ServiceZerocheck { client: self.client.clone(), id: zid, len: rows })
+        Ok(ServiceZerocheck { client: self.client.clone(), id: zid, len: rows, field: core::marker::PhantomData })
     }
 }
 
@@ -1552,26 +1554,31 @@ impl Drop for ServiceSkip {
 
 /// A [`GpuPointerLinkRowSumcheck`] on the service thread. Each round's evaluation comes back
 /// with the job that computed it (the start, or the bind of the round before).
-pub struct ServicePointerLinkRowSumcheck {
+pub struct ServicePointerLinkRowSumcheck<E: ChallengeField = BinExt> {
     client: GpuClient,
     id: u64,
-    pending: Option<RowRoundEval>,
+    pending: Option<RowRoundEval<E>>,
 }
 
-impl ServicePointerLinkRowSumcheck {
+impl<E: ChallengeField> ServicePointerLinkRowSumcheck<E> {
+    /// The session `id` of the service at the field `E`.
+    fn session(s: &mut Server, id: u64) -> &mut GpuPointerLinkRowSumcheck<Rc<Device>, E> {
+        s.rows.get_mut(&id).expect("row session live").downcast_mut().expect("a row session at its field")
+    }
+
     /// [`GpuPointerLinkRowSumcheck::start_with_threshold`] on the service's device.
     #[allow(clippy::too_many_arguments)]
     pub fn start_with_threshold(
         client: &GpuClient,
-        v_scaled: &[BinExt],
-        chunks: &[Vec<BinExt>],
-        mirrors: &[Vec<BinExt>],
-        en: Option<&[BinExt]>,
-        tau_rest_round0: &[BinExt],
+        v_scaled: &[E],
+        chunks: &[Vec<E>],
+        mirrors: &[Vec<E>],
+        en: Option<&[E]>,
+        tau_rest_round0: &[E],
         tail_threshold: usize,
     ) -> Result<Self, Error> {
         let (v, c, m, en, tau) = (Lent::new(v_scaled), Lent::new(chunks), Lent::new(mirrors), en.map(Lent::new), Lent::new(tau_rest_round0));
-        let (id, eval) = client.call(false, move |s| -> Result<(u64, RowRoundEval), Error> {
+        let (id, eval) = client.call(false, move |s| -> Result<(u64, RowRoundEval<E>), Error> {
             // SAFETY: the lender blocks in `call` until this job has finished.
             let mut session = unsafe {
                 GpuPointerLinkRowSumcheck::start_with_threshold(
@@ -1586,32 +1593,32 @@ impl ServicePointerLinkRowSumcheck {
             }?;
             let eval = session.take_round_eval();
             let id = s.id();
-            s.rows.insert(id, session);
+            s.rows.insert(id, Box::new(session));
             Ok((id, eval))
         })?;
         Ok(Self { client: client.clone(), id, pending: Some(eval) })
     }
 
-    pub fn take_round_eval(&mut self) -> RowRoundEval {
+    pub fn take_round_eval(&mut self) -> RowRoundEval<E> {
         self.pending.take().expect("GPU round eval available")
     }
 
     pub fn stats(&self) -> PointerLinkRowStats {
         let id = self.id;
-        self.client.call(true, move |s| s.rows.get(&id).expect("row session live").stats())
+        self.client.call(true, move |s| Self::session(s, id).stats())
     }
 
     /// [`GpuPointerLinkRowSumcheck::bind_and_advance`]; the next round's evaluation is kept for
     /// [`Self::take_round_eval`].
     pub fn bind_and_advance(
         &mut self,
-        r: BinExt,
-        next_tau_rest: &[BinExt],
+        r: E,
+        next_tau_rest: &[E],
         next_need_u1: bool,
-    ) -> Result<Option<RowTailTables>, Error> {
+    ) -> Result<Option<RowTailTables<E>>, Error> {
         let (id, tau) = (self.id, next_tau_rest.to_vec());
-        let out = self.client.call(true, move |s| -> Result<(Option<RowTailTables>, Option<RowRoundEval>), Error> {
-            let session = s.rows.get_mut(&id).expect("row session live");
+        let out = self.client.call(true, move |s| -> Result<(Option<RowTailTables<E>>, Option<RowRoundEval<E>>), Error> {
+            let session = Self::session(s, id);
             match session.bind_and_advance(r, &tau, next_need_u1)? {
                 None => Ok((None, Some(session.take_round_eval()))),
                 Some(tail) => Ok((Some(tail), None)),
@@ -1622,7 +1629,7 @@ impl ServicePointerLinkRowSumcheck {
     }
 }
 
-impl Drop for ServicePointerLinkRowSumcheck {
+impl<E: ChallengeField> Drop for ServicePointerLinkRowSumcheck<E> {
     fn drop(&mut self) {
         let id = self.id;
         self.client.post(true, move |s| {

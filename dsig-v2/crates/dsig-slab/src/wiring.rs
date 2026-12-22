@@ -2068,7 +2068,7 @@ impl Wiring {
         // With a device, it takes the copy lists and marks the blocks they meet (inside an
         // explicit scope; [`crate::gpu::maybe_wiring_touch`]); the host marks the rest.
         #[cfg(feature = "vulkan")]
-        let mut gpu = if crate::hidden::is_320::<E>() && ch.legacy_e.is_none() && n <= 32 {
+        let mut gpu = if crate::gpu::products_on_device::<E>() && ch.legacy_e.is_none() && n <= 32 {
             let cover32: Vec<(u32, u32)> = cover.iter().map(|&(off, vars)| (off as u32, (off + (1 << vars) - 1) as u32)).collect();
             crate::gpu::maybe_wiring_touch(table.words.len(), || self.copy_lists(&ch), &cover32)
         } else {
@@ -2139,11 +2139,11 @@ impl Wiring {
                 .enumerate()
                 .map(|(p, &j)| crate::gpu::BlockPlan { words: ranges[p].words(), host: records[j].host_groups(|src| factors.ab(p, src, &ch.sources)), expand: None })
                 .collect();
-            if let Some(placed) = crate::hidden::as_320(&factors.table).and_then(|table| crate::gpu::wiring_place(g, plans, table)) {
+            if let Some(placed) = crate::gpu::wiring_place(g, plans, &factors.table) {
                 let eq6 = eq_r6.as_deref().unwrap_or(&[]);
                 for (&j, block) in packed_js.iter().zip(placed) {
                     let shapes = records[j].raw_shapes(&block.raw, eq6);
-                    w[j] = matrix(&crate::hidden::from_320::<Vec<BinExt>, Vec<E>>(block.sums), &shapes);
+                    w[j] = matrix(&block.sums, &shapes);
                     device_shapes[j] = Some(shapes);
                 }
             }

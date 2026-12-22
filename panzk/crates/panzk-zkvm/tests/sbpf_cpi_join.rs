@@ -545,3 +545,42 @@ fn proves_and_verifies() {
     other.accounts[SRC].data[64] ^= 1;
     assert!(verify_run(&p, &other, &instr, UNITS, profile, &run).is_err());
 }
+
+/// The three callees' instruction proved inside a GPU scope: the device runs the commitments and
+/// openings, nothing falls back to the CPU, and the receiver accepts the proof. A hiding proof
+/// mixes fresh system randomness into its masks (`SemRandomness::CallerEntropy`), so its bytes
+/// differ from run to run on either device; the byte parity of this program on the GPU is
+/// `vulkan_semvm_parity`'s `sbpf_shard_zk_proof_made_on_the_gpu_has_the_cpu_bytes`. Prints both
+/// provers' wall times.
+#[cfg(feature = "vulkan")]
+#[test]
+#[ignore = "needs a Vulkan GPU"]
+fn proves_on_the_gpu() {
+    use dsig_slab::gpu::{GpuService, try_with_gpu};
+    let service = match GpuService::start() {
+        Ok(s) => s,
+        Err(e) => {
+            assert!(std::env::var_os("DSIG_VULKAN_REQUIRE_GPU").is_none(), "a GPU is required: {e}");
+            return;
+        }
+    };
+    let (txn, instr) = world();
+    let p = programs(invoking(&txn, &instr, &three_asks()));
+    for profile in [BinZkProfile::Everyday80, BinZkProfile::Standard128] {
+        let t = std::time::Instant::now();
+        let (cpu, _) = prove_run(&p, &txn, &instr, UNITS, profile, [7; 32]).expect("proves on the CPU");
+        let cpu_ms = t.elapsed().as_secs_f64() * 1e3;
+        verify_run(&p, &txn, &instr, UNITS, profile, &cpu).expect("the receiver accepts the CPU's proof");
+        let t = std::time::Instant::now();
+        let (proved, stats) = try_with_gpu(&service.client(), || prove_run(&p, &txn, &instr, UNITS, profile, [7; 32])).expect("a GPU scope");
+        let gpu_ms = t.elapsed().as_secs_f64() * 1e3;
+        let (gpu, _) = proved.expect("proves on the GPU");
+        assert_eq!(stats.cpu_fallbacks, 0, "{profile:?}");
+        assert!(stats.binpcs_commits >= 1 && stats.binpcs_opens >= 1, "{profile:?}: {stats:?}");
+        verify_run(&p, &txn, &instr, UNITS, profile, &gpu).expect("the receiver accepts the GPU's proof");
+        println!(
+            "cpi join {profile:?}: CPU {cpu_ms:.1} ms, GPU {gpu_ms:.1} ms; {} commits, {} opens, {} dense sessions, {} zerocheck regions, {} lane folds",
+            stats.binpcs_commits, stats.binpcs_opens, stats.dense_sessions_started, stats.zerocheck_regions, stats.lane_folds
+        );
+    }
+}
