@@ -165,7 +165,7 @@ def CallSpec (mem : Heap) (x : In) (ret : BitVec 64) (log : List (Query × Reply
   let text := (mem (x.cfg + 1#64)).1
   let depth := fr.2.1 >>> 32 + 1#64
   if x.d.getLsbD 14 then
-    if x.frame = 0#64 then rec4 mem ret = (x.regs 0, SbpfWordSem.zext32 (x.units + tick), x.opPtr, 0#64)
+    if x.frame = 0#64 then rec4 mem ret = (x.regs 0, SbpfWordSem.zext32 (x.units + tick), x.opPtr, x.cfg)
     else StepsTo x (SbpfWordSem.zext32 fr.2.1) (x.units + tick) (setHigh x.regs (rec4 mem fr.2.2.2) fr.1)
       x.opPtr fr.2.2.1 ret log
   else
@@ -383,7 +383,7 @@ theorem call_wp {mem : Heap} {sponge : SpongeRel} {V : Nat → BitVec 64} {es : 
     StepsTo x (V next.id) (x.units + tick) (setHigh x.regs (vals4 V (s6, s7, s8, s9)) (V r10.id)) x.opPtr (V nfr.id) ret log
   refine (bwp_ifW
     (P := fun w n' _ => w.id < n' ∧ (x.d.getLsbD 14 = true → x.frame = 0#64 →
-      rec4 mem (V w.id) = (x.regs 0, SbpfWordSem.zext32 (x.units + tick), x.opPtr, 0#64)))
+      rec4 mem (V w.id) = (x.regs 0, SbpfWordSem.zext32 (x.units + tick), x.opPtr, x.cfg)))
     (Q := fun w n' es' => w.id < n' ∧ (¬(x.d.getLsbD 14 = true ∧ x.frame = 0#64) → Step (V w.id) es'.log))
     (by omega) v10 ?_ ?_ ?_)
   · intro g' n0 es0 h0
@@ -391,14 +391,12 @@ theorem call_wp {mem : Heap} {sponge : SpongeRel} {V : Nat → BitVec 64} {es : 
     intro km k1 _ _ ⟨i1, j1, _, y1⟩
     refine (SemBWP.of_semWP (wp_andW (a := s1) (b := km) (by omega) (by omega))).step ?_
     intro lo k2 _ _ ⟨i2, j2, _, y2⟩
-    refine (SemBWP.of_semWP (wp_constW _)).step ?_
-    intro z m1 _ _ ⟨p1, q1, _, w1⟩
     refine (bwp_hashAllocW (by omega) (by omega) (by omega) (by omega)).step ?_
     intro nw m2 _ _ ⟨p2, q2, w2, _⟩
     refine SemBWP.pure fun _ _ _ => ⟨q2, fun hE hF => ?_⟩
     obtain ⟨w2, w2'⟩ := w2 (by simp [hE, hF])
     rw [hreg 0 (by decide), y2, y1, v6] at w2
-    rw [hopp, w1] at w2'
+    rw [hopp, hcfg] at w2'
     unfold rec4; dsimp only; rw [w2, w2']; rfl
   · intro g' n0 es0 h0
     have hrb' := fun w hw => Nat.lt_trans (hrb w hw) h0
@@ -614,7 +612,7 @@ theorem call_exec {mem : Heap} {sponge : SpongeRel} {cfg : Cfg} {dec : BitVec 64
       x'.cfg = x.cfg ∧ x'.opPtr = x.opPtr ∧ x'.units = x.units + tick ∧
       StepsTo x x'.cell x'.units x'.regs x'.opPtr x'.frame out.ret out.log) ∨
     (∃ s' : SbpfWordSem.St, SbpfWordSem.exec cfg ro sys i s = some (.exit s') ∧
-      rec4 mem out.ret = (s'.regs 0, s'.cu, x.opPtr, 0#64)) := by
+      rec4 mem out.ret = (s'.regs 0, s'.cu, x.opPtr, x.cfg)) := by
   have hc := call_lane x fuel rs h6 hok hlog
   dsimp only
   generalize (evalSrc (src rCall "sbpf_call" callProg) x.cell x.units fuel x.carry rs).ret = ret at hc ⊢

@@ -503,7 +503,7 @@ def callProg : SemM (W .u64) := do
   let next ← muxW isExit (← zext32W fRet) target
   let r10 ← muxW isExit f10 (← (r 10 +w bump))
   sem_if halt then do
-      let h ← hashAllocW (r 0) (← zext32W step1) st.opPtr (← constW 0#64)
+      let h ← hashAllocW (r 0) (← zext32W step1) st.opPtr st.cfg
       return ⟨h.id⟩
     else goW next step1 (st.regs.take 6 ++ [s6, s7, s8, s9, r10]) newFrame st.opPtr st.cfg
 
@@ -855,6 +855,13 @@ def dictSrc : SemSrc := SP.regionC rDict "sbpf_ram_dict" 1 22 do
   let pP ← SP.consAlloc fin (← packExt5SP fin nPreP) (← packExt5SP fin nPostP)
   SP.mux more r (← SP.consAlloc fin pD pP)
 
+/-- The header cell of the run's call records (`PanZk.Zkvm.SbpfWordSem.tapeCells`): `(first cell, number
+of cells)`. -/
+def callTapeCell : BitVec 64 := 22#64
+
+/-- `PanZk.Zkvm.SbpfWordSem.domCalls`. -/
+def domSbpfCalls : BitVec 64 := 0x5342504643414C4C#64
+
 /-- `R_0`: the statement. The program digest covers the version, the entry, the code words and
 the read-only bytes. -/
 def entrySrc : SemSrc := SP.region 0 "sbpf_entry" 3 do
@@ -891,7 +898,13 @@ def entrySrc : SemSrc := SP.region 0 "sbpf_entry" 3 do
 
   -- Every pointer and count is below 2^31, so no cell address of a table wraps or leaves the
   -- 32 bits a decoded slot holds.
-  let big ← orAllSP [entryPc, numSlots, codeBase, roBase, roLen, tapeBase, nDict, recBase, nOps, dec, tab]
+  -- The depth `sol_get_stack_height` answers is part of the entry state.
+  let height := (← readCellsSP one (← SP.const 21#64) 1).getD 0 z
+  let calls ← readCellsSP one (← SP.const callTapeCell) 1
+  let callTape := calls.getD 0 z
+  let callCells := calls.getD 1 z
+  let big ← orAllSP [entryPc, numSlots, codeBase, roBase, roLen, tapeBase, nDict, recBase, nOps, dec, tab,
+    callTape, callCells]
   let lens ← orAllSP [stackLen, heapLen, inputLen]
   let gapped ← SP.bit0 gaps
   SP.trapIf (← orAllSP [
@@ -920,13 +933,13 @@ def entrySrc : SemSrc := SP.region 0 "sbpf_entry" 3 do
   let rg := fun i => initRegs.getD i z
   let rH0 ← ts12SP one (← SP.const domSbpfRegs) (rg 0) (rg 1) (rg 2) (rg 3) (rg 4) (rg 5) (rg 6)
   let rH1 ← ts12SP one (rH0.getD 0 z) (rH0.getD 1 z) (rH0.getD 2 z) (rH0.getD 3 z) (rg 7) (rg 8) (rg 9) z
-  let initRegsDig ← ts12SP one (rH1.getD 0 z) (rH1.getD 1 z) (rH1.getD 2 z) (rH1.getD 3 z) stackLen heapLen inputLen z
+  let initRegsDig ← ts12SP one (rH1.getD 0 z) (rH1.getD 1 z) (rH1.getD 2 z) (rH1.getD 3 z) stackLen heapLen inputLen height
 
   let manual ← SP.or (← SP.isZero (← SP.xor sbfVer one)) (← SP.isZero (← SP.xor sbfVer (← SP.const 2#64)))
   let bump ← SP.mux manual z (← SP.mux gapped (← SP.const 8192#64) (← SP.const 4096#64))
   let cfg ← SP.hashAlloc one dec numSlots textVaddr bump
   let cfg1 ← SP.hashAlloc one tapeBase recBase roBase roLen
-  let cfg2 ← SP.consAlloc one roVaddr z
+  let cfg2 ← SP.consAlloc one roVaddr callTape
   -- A pair of cells is allocated at `p` and `p ^ 1`; the configuration is read at `cfg + 1` and `cfg + 3`.
   SP.trapIf (← neqWordsSP [cfg1, cfg2, ← SP.and cfg one] [← SP.addK cfg 2#64, ← SP.addK cfg 4#64, z])
 
@@ -937,13 +950,22 @@ def entrySrc : SemSrc := SP.region 0 "sbpf_entry" 3 do
   let region ← SP.and (← SP.shr d 1) (← SP.const 31#64)
   let stepOutPtr ← SP.callC one region first z
     ([z] ++ (List.range 10).map rg ++ [z, opBase, cfg, d, imm])
-  let (exitCode, cuUsed, finalOp, _) ← SP.hashRead one stepOutPtr
-  SP.trapIf (← orAllSP [← neqWordsSP [finalOp] [recEnd], ← SP.ltu fuelBudget cuUsed])
+  let (exitCode, cuUsed, finalOp, finalCfg) ← SP.hashRead one stepOutPtr
+  -- Every call record was used: the next one is the tape's last cell.
+  let (_, nextCall) ← SP.consRead one (← SP.addK finalCfg 4#64)
+  SP.trapIf (← orAllSP [← neqWordsSP [finalOp, ← SP.addK nextCall 1#64] [recEnd, ← SP.add callTape callCells],
+    ← SP.ltu fuelBudget cuUsed])
+  let (t0, t1, t2, t3) ← SP.hashRead one (← SP.callC one (← SP.const (BitVec.ofNat 64 rCodeHash)) z callCells
+    [callTape, ← SP.const domSbpfCalls, z, z, z])
+  let callsDig ← ts12SP one t0 t1 t2 t3 callCells (← SP.const domSbpfCalls) z z
 
   let hasDict ← SP.neZero nDict
   let topPtr ← SP.callC hasDict (← SP.const (BitVec.ofNat 64 rDict)) z nDict
     ([z] ++ List.replicate 8 z ++ [one, z, z, z, z, one, z, z, z, z, recBase, pChal, recEnd])
-  settleSP one z shardIdx sbfVer nDict pChal pAcc exitCode cuUsed hasDict topPtr progDig initRegsDig salt claimedBus48
+  let (s0, s1, s2, s3) ← SP.hashRead one
+    (← settleSP one z shardIdx sbfVer nDict pChal pAcc exitCode cuUsed hasDict topPtr progDig initRegsDig salt claimedBus48)
+  let root ← ts12SP one s0 s1 s2 s3 (callsDig.getD 0 z) (callsDig.getD 1 z) (callsDig.getD 2 z) (callsDig.getD 3 z)
+  SP.hashAlloc one (root.getD 0 z) (root.getD 1 z) (root.getD 2 z) (root.getD 3 z)
 
 def src (r : Nat) (name : String) (p : SemM (W .u64)) : SemSrc := SemM.regionC r name 1 ncarry p
 
