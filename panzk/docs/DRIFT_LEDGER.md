@@ -398,9 +398,21 @@ which side is stronger. None is fixed unless it says so.
   hash and `foldFiber`; that the codeword, `W`, `sigma`, `P_low~` and claims chains compute
   `finalCodeword`, `wEvalOf`, `sigmaOf`, `finalEvalOf`, `colsOk` and `sumcheckOk`; that the entry
   computes `stmtDigest`. So "an accepting run means `verify` accepts" is not a theorem.
-* **R-2: coprocessors under it.** The Keccak layer protocol's soundness is not modelled (only the
-  packing identity, `Dsig/Piop/KeccakRmfe.lean`, and `PortChecks.mle_blocks` for the in-place
-  form). The field rows' Lean reaches the single-lane coprocessor, not the lane-batched one that
+* **R-2: coprocessors under it.** The Keccak GKR is modelled as it runs in the packed mode of
+  `Keccak24` and `TurboShake12` (2026-12-22). `Dsig/Piop/KeccakGkrRound.lean` transcribes
+  `verify_layer_with` (the iota shift, the product polynomial and its projection, the place
+  weights of `s`, the pack rounds in Gruen's form, the position rounds, the values check, `β`) and
+  proves one layer sound to `(46 + 3 (Y + 11) + 2) / |S|` (`layer_sound`);
+  `Dsig/Piop/KeccakGkrSound.lean` composes the output point, the layers and the input reduction
+  (`keccakGkr_sound_rcs`) and, with Keccak's constants, `keccakGkr_24round_sound`
+  (`keccakGkrError b = 1697 + 73 b` for `b ≥ 4` instance bits). Compared by a test, not proved
+  (written 2026-12-22, not yet run): `crates/dsig-keccak-gkr/tests/lean_conformance.rs` compares
+  the closed forms of `wiring.rs` with the Lean transpose, and the constants and the error count
+  with the proofs' shapes. Not
+  modelled: the checkpointed modes (`Keccak24Checkpointed`, compact, quarter: iota mixed by
+  segment), the hiding variant (`zk.rs`), `eq_prefix_1600`, the generator draw of `s` (the model
+  draws it from the challenge set), and Fiat–Shamir. `PortChecks.mle_blocks` covers the in-place
+  form. The field rows' Lean reaches the single-lane coprocessor, not the lane-batched one that
   runs.
 
 **Tests that contradicted the Lean, fixed:** the grant-merge test (`2dedf91d`,
