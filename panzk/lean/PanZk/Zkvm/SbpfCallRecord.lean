@@ -15,7 +15,8 @@ statement about the record alone, proved outside the machine; for invocations it
 
 `runRec` is `run` with a tape of records, taken in order, one per recorded call, all of them used.
 
-`transcript` is a hash chain over the tape. Two tapes with one transcript are equal, or give a
+The tape is laid out in cells of two words (`CallRecord.cells`), and `transcript` is a hash chain over
+them, the chain `sbpf_code_hash` computes over the code. Two tapes with one transcript are equal, or give a
 collision of the compression function (`transcript_binds`), so a digest in the statement of a run
 names the records the outside proof is about.
 -/
@@ -87,6 +88,7 @@ def runRec (cfg : Cfg) (code : Word → Word) (ro : Bytes) (recorded : BitVec 32
 /-! ## The transcript -/
 
 abbrev Dig := Word × Word × Word × Word
+abbrev Cell := Word × Word
 
 /-- The word some bytes spell, little-endian. -/
 def spell (bs : ByteList) : Word := bs.foldr (fun b acc => b.setWidth 64 ||| (acc <<< 8)) 0#64
@@ -94,44 +96,56 @@ def spell (bs : ByteList) : Word := bs.foldr (fun b acc => b.setWidth 64 ||| (ac
 theorem spell_cons (b : BitVec 8) (bs : ByteList) :
     spell (b :: bs) = b.setWidth 64 ||| (spell bs <<< 8) := rfl
 
-/-- `n` bytes as words, the last padded with zeros. -/
-def packBytes : Nat → ByteList → List Word
+/-- Sixteen bytes to a cell, the last padded with zeros. -/
+def packCells : Nat → ByteList → List Cell
   | 0, _ => []
-  | n + 1, bs => spell (bs.take 8) :: packBytes n (bs.drop 8)
+  | n + 1, bs => (spell (bs.take 8), spell ((bs.drop 8).take 8)) :: packCells n (bs.drop 16)
 
-def chunkWords (c : Chunk) : List Word :=
-  c.1 :: BitVec.ofNat 64 c.2.length :: packBytes ((c.2.length + 7) / 8) c.2
+/-- What a chunk is to its record. -/
+inductive Role where
+  | read
+  | write
+  deriving DecidableEq
 
-/-- A record as words: every list is preceded by its length. -/
-def CallRecord.words (r : CallRecord) : List Word :=
-  [r.hash.setWidth 64, r.spent, r.units, r.r0] ++ BitVec.ofNat 64 r.args.length :: r.args ++
-    [BitVec.ofNat 64 r.reads.length, BitVec.ofNat 64 r.writes.length] ++
-    (r.reads ++ r.writes).flatMap chunkWords
+def Role.code : Role → Nat
+  | .read => 1
+  | .write => 2
 
-/-- Four words at a time, the last block padded with zeros. -/
-def blocks : Nat → List Word → List Dig
-  | 0, _ => []
-  | n + 1, ws => (ws.getD 0 0#64, ws.getD 1 0#64, ws.getD 2 0#64, ws.getD 3 0#64) :: blocks n (ws.drop 4)
+/-- A chunk's address, its length with its role above bit 62, and its bytes. -/
+def chunkCells (c : Role × Chunk) : List Cell :=
+  (c.2.1, BitVec.ofNat 64 (c.2.2.length + c.1.code * 2 ^ 62)) :: packCells ((c.2.2.length + 15) / 16) c.2.2
 
-/-- A record's blocks. -/
-def CallRecord.blocks (r : CallRecord) : List Dig :=
-  SbpfWordSem.blocks ((r.words.length + 3) / 4) r.words
+def CallRecord.chunks (r : CallRecord) : List (Role × Chunk) := r.reads.map (.read, ·) ++ r.writes.map (.write, ·)
 
-/-- The chain over the tape's blocks, closed by the number of blocks. `H` compresses a digest and a
-block. -/
+/-- A record's cells: number and position, units and arguments, the chunks read, the chunks written, and
+`r0` beside a zero, which is no chunk's second word. -/
+def CallRecord.cells (r : CallRecord) : List Cell :=
+  let a := fun i => r.args.getD i 0#64
+  (r.hash.setWidth 64, r.spent) :: (r.units, a 0) :: (a 1, a 2) :: (a 3, a 4) ::
+    (r.chunks.flatMap chunkCells ++ [(r.r0, 0#64)])
+
+/-- The tape's cells, and one of zeros after them. -/
+def tapeCells (tape : List CallRecord) : List Cell := tape.flatMap CallRecord.cells ++ [(0#64, 0#64)]
+
+/-- The chain from cell `i` on: each step hashes the digest, the cell and its index. -/
+def chain (H : Dig → Dig → Dig) : Nat → Dig → List Cell → Dig
+  | _, d, [] => d
+  | i, d, c :: cs => chain H (i + 1) (H d (c.1, c.2, BitVec.ofNat 64 i, 1#64)) cs
+
+/-- `"SBPFCALL"`. -/
+def domCalls : Word := 0x5342504643414C4C#64
+
+/-- The chain over the tape's cells, closed by their number. `H` compresses a digest and a block. -/
 def transcript (H : Dig → Dig → Dig) (init : Dig) (tape : List CallRecord) : Dig :=
-  let bs := tape.flatMap CallRecord.blocks
-  H (bs.foldl H init) (BitVec.ofNat 64 bs.length, 0#64, 0#64, 0#64)
+  let cs := tapeCells tape
+  H (chain H 0 init cs) (BitVec.ofNat 64 cs.length, domCalls, 0#64, 0#64)
 
 /-! ### Decoding -/
 
-/-- What the runtime's addresses and lengths keep to, and what makes the words of a record decode:
-lengths below `2 ^ 64`. -/
+/-- What makes the cells of a record decode: five arguments, and lengths below `2 ^ 62`. -/
 structure CallRecord.Small (r : CallRecord) : Prop where
-  args : r.args.length < 2 ^ 64
-  reads : r.reads.length < 2 ^ 64
-  writes : r.writes.length < 2 ^ 64
-  chunks : ∀ c ∈ r.reads ++ r.writes, c.2.length < 2 ^ 64
+  args : r.args.length = 5
+  chunks : ∀ c ∈ r.reads ++ r.writes, c.2.length < 2 ^ 62
 
 theorem spell_inj : ∀ (n : Nat) {a b : ByteList}, n ≤ 8 → a.length = n → b.length = n →
     spell a =
@@ -190,150 +204,160 @@ theorem spell_inj : ∀ (n : Nat) {a b : ByteList}, n ≤ 8 → a.length = n →
       simpa [up _ A (by omega), up _ B (by omega)] using e
     rw [hxy, spell_inj n (by omega) ha hb (by rw [hA, hB, hAB])]
 
-theorem packBytes_length : ∀ (n : Nat) (bs : ByteList), (packBytes n bs).length = n
+theorem packCells_length : ∀ (n : Nat) (bs : ByteList), (packCells n bs).length = n
   | 0, _ => rfl
-  | n + 1, bs => by simp [packBytes, packBytes_length n]
+  | n + 1, bs => by simp [packCells, packCells_length n]
 
-theorem packBytes_inj : ∀ (n : Nat) {a b : ByteList}, a.length = b.length → a.length ≤ 8 * n →
-    packBytes n a = packBytes n b → a = b
+theorem packCells_inj : ∀ (n : Nat) {a b : ByteList}, a.length = b.length → a.length ≤ 16 * n →
+    packCells n a = packCells n b → a = b
   | 0, a, b, h, hn, _ => by
     rw [List.length_eq_zero_iff.mp (by omega : a.length = 0), List.length_eq_zero_iff.mp (by omega : b.length = 0)]
   | n + 1, a, b, h, hn, e => by
-    simp only [packBytes, List.cons.injEq] at e
+    simp only [packCells, List.cons.injEq, Prod.mk.injEq] at e
     have h1 : a.take 8 = b.take 8 :=
-      spell_inj (a.take 8).length (by simp; omega) rfl (by simp [h]) e.1
-    have h2 : a.drop 8 = b.drop 8 := packBytes_inj n (by simp [h]) (by simp; omega) e.2
-    rw [← List.take_append_drop 8 a, h1, h2, List.take_append_drop]
+      spell_inj (a.take 8).length (by simp; omega) rfl (by simp [h]) e.1.1
+    have h2 : (a.drop 8).take 8 = (b.drop 8).take 8 :=
+      spell_inj ((a.drop 8).take 8).length (by simp; omega) rfl (by simp [h]) e.1.2
+    have h3 : a.drop 16 = b.drop 16 := packCells_inj n (by simp [h]) (by simp; omega) e.2
+    have split : ∀ l : ByteList, l = l.take 8 ++ ((l.drop 8).take 8 ++ l.drop 16) := by
+      intro l
+      have : l.drop 16 = (l.drop 8).drop 8 := by simp
+      rw [this, List.take_append_drop, List.take_append_drop]
+    rw [split a, split b, h1, h2, h3]
 
 theorem ofNat_inj {a b : Nat} (ha : a < 2 ^ 64) (hb : b < 2 ^ 64) (h : BitVec.ofNat 64 a = BitVec.ofNat 64 b) :
     a = b := by
   have := congrArg BitVec.toNat h
   rwa [BitVec.toNat_ofNat, BitVec.toNat_ofNat, Nat.mod_eq_of_lt ha, Nat.mod_eq_of_lt hb] at this
 
-theorem chunkWords_inj {c d : Chunk} {x y : List Word} (hc : c.2.length < 2 ^ 64) (hd : d.2.length < 2 ^ 64)
-    (h : chunkWords c ++ x = chunkWords d ++ y) : c = d ∧ x = y := by
-  simp only [chunkWords, List.cons_append, List.cons.injEq] at h
-  obtain ⟨h1, h2, h3⟩ := h
-  have hl := ofNat_inj hc hd h2
-  obtain ⟨h4, h5⟩ := List.append_inj h3 (by simp [packBytes_length, hl])
-  rw [← hl] at h4
-  exact ⟨Prod.ext h1 (packBytes_inj _ hl (by omega) h4), h5⟩
+theorem Role.code_lt (r : Role) : r.code = 1 ∨ r.code = 2 := by cases r <;> simp [Role.code]
 
-theorem chunksWords_inj : ∀ {cs ds : List Chunk} {x y : List Word}, cs.length = ds.length →
-    (∀ c ∈ cs, c.2.length < 2 ^ 64) → (∀ d ∈ ds, d.2.length < 2 ^ 64) →
-    cs.flatMap chunkWords ++ x = ds.flatMap chunkWords ++ y → cs = ds ∧ x = y
-  | [], [], _, _, _, _, _, h => ⟨rfl, h⟩
-  | [], _ :: _, _, _, h, _, _, _ => by cases h
-  | _ :: _, [], _, _, h, _, _, _ => by cases h
-  | c :: cs, d :: ds, x, y, hl, hc, hd, h => by
+theorem chunkCells_inj {c d : Role × Chunk} {x y : List Cell} (hc : c.2.2.length < 2 ^ 62)
+    (hd : d.2.2.length < 2 ^ 62) (h : chunkCells c ++ x = chunkCells d ++ y) : c = d ∧ x = y := by
+  simp only [chunkCells, List.cons_append, List.cons.injEq, Prod.mk.injEq] at h
+  obtain ⟨⟨h1, h2⟩, h3⟩ := h
+  have rc := c.1.code_lt
+  have rd := d.1.code_lt
+  have hl := ofNat_inj (by omega) (by omega) h2
+  have hlen : c.2.2.length = d.2.2.length := by omega
+  have hrole : c.1 = d.1 := by
+    have : c.1.code = d.1.code := by omega
+    revert this
+    cases c.1 <;> cases d.1 <;> simp [Role.code]
+  obtain ⟨h4, h5⟩ := List.append_inj h3 (by simp [packCells_length, hlen])
+  rw [← hlen] at h4
+  exact ⟨Prod.ext hrole (Prod.ext h1 (packCells_inj _ hlen (by omega) h4)), h5⟩
+
+theorem tag_ne (c : Role × Chunk) (hc : c.2.2.length < 2 ^ 62) :
+    BitVec.ofNat 64 (c.2.2.length + c.1.code * 2 ^ 62) ≠ 0#64 := by
+  intro h
+  have rc := c.1.code_lt
+  have := ofNat_inj (b := 0) (by omega) (by omega) h
+  omega
+
+/-- The chunks up to the first cell with a zero second word. -/
+theorem chunksCells_inj : ∀ {cs ds : List (Role × Chunk)} {u v : Word} {x y : List Cell},
+    (∀ c ∈ cs, c.2.2.length < 2 ^ 62) → (∀ d ∈ ds, d.2.2.length < 2 ^ 62) →
+    cs.flatMap chunkCells ++ (u, 0#64) :: x = ds.flatMap chunkCells ++ (v, 0#64) :: y → cs = ds ∧ u = v ∧ x = y
+  | [], [], _, _, _, _, _, _, h => by simpa using h
+  | [], d :: ds, _, _, _, _, _, hd, h => by
+    simp only [List.flatMap_nil, List.nil_append, List.flatMap_cons, chunkCells, List.cons_append,
+      List.cons.injEq, Prod.mk.injEq] at h
+    exact absurd h.1.2.symm (tag_ne d (hd d (List.mem_cons_self ..)))
+  | c :: cs, [], _, _, _, _, hc, _, h => by
+    simp only [List.flatMap_nil, List.nil_append, List.flatMap_cons, chunkCells, List.cons_append,
+      List.cons.injEq, Prod.mk.injEq] at h
+    exact absurd h.1.2 (tag_ne c (hc c (List.mem_cons_self ..)))
+  | c :: cs, d :: ds, _, _, _, _, hc, hd, h => by
     simp only [List.flatMap_cons, List.append_assoc] at h
-    obtain ⟨h1, h2⟩ := chunkWords_inj (hc c (List.mem_cons_self ..)) (hd d (List.mem_cons_self ..)) h
-    obtain ⟨h3, h4⟩ := chunksWords_inj (by simpa using hl) (fun a ha => hc a (List.mem_cons_of_mem _ ha))
+    obtain ⟨h1, h2⟩ := chunkCells_inj (hc c (List.mem_cons_self ..)) (hd d (List.mem_cons_self ..)) h
+    obtain ⟨h3, h4⟩ := chunksCells_inj (fun a ha => hc a (List.mem_cons_of_mem _ ha))
       (fun a ha => hd a (List.mem_cons_of_mem _ ha)) h2
     exact ⟨by rw [h1, h3], h4⟩
 
-/-- The words of a record can be read back from any text they begin. -/
-theorem CallRecord.words_inj {r q : CallRecord} {x y : List Word} (hr : r.Small) (hq : q.Small)
-    (h : r.words ++ x = q.words ++ y) : r = q ∧ x = y := by
-  simp only [CallRecord.words, List.cons_append, List.nil_append, List.append_assoc, List.cons.injEq] at h
-  obtain ⟨h1, h0', h2, h3, h4, h5⟩ := h
-  obtain ⟨h6, h7⟩ := List.append_inj h5 (ofNat_inj hr.args hq.args h4)
-  simp only [List.cons.injEq] at h7
-  obtain ⟨h8, h9, h10⟩ := h7
-  have e1 := ofNat_inj hr.reads hq.reads h8
-  have e2 := ofNat_inj hr.writes hq.writes h9
-  obtain ⟨h11, h12⟩ := chunksWords_inj (by simp [e1, e2]) hr.chunks hq.chunks h10
-  obtain ⟨h13, h14⟩ := List.append_inj h11 e1
+theorem chunks_inj {r q : CallRecord} (h : r.chunks = q.chunks) : r.reads = q.reads ∧ r.writes = q.writes := by
+  have pick : ∀ (k : Role) (a b : List Chunk),
+      ((a.map (Role.read, ·) ++ b.map (Role.write, ·)).filterMap fun c => if c.1 = k then some c.2 else none) =
+        if k = .read then a else b := by
+    intro k a b
+    rw [List.filterMap_append, List.filterMap_map, List.filterMap_map]
+    cases k <;> simp [Function.comp_def]
+  have h1 := congrArg (·.filterMap fun c => if c.1 = Role.read then some c.2 else none) h
+  have h2 := congrArg (·.filterMap fun c => if c.1 = Role.write then some c.2 else none) h
+  simp only [CallRecord.chunks, pick] at h1 h2
+  exact ⟨by simpa using h1, by simpa using h2⟩
+
+/-- A record can be read back from any cells it begins. -/
+theorem CallRecord.cells_inj {r q : CallRecord} {x y : List Cell} (hr : r.Small) (hq : q.Small)
+    (h : r.cells ++ x = q.cells ++ y) : r = q ∧ x = y := by
+  simp only [CallRecord.cells, List.cons_append, List.append_assoc, List.nil_append, List.cons.injEq,
+    Prod.mk.injEq] at h
+  obtain ⟨⟨h1, h2⟩, ⟨h3, a0⟩, ⟨a1, a2⟩, ⟨a3, a4⟩, h4⟩ := h
+  have small : ∀ {r : CallRecord}, r.Small → ∀ c ∈ r.chunks, c.2.2.length < 2 ^ 62 := by
+    intro r hr c hc
+    simp only [CallRecord.chunks, List.mem_append, List.mem_map] at hc
+    rcases hc with ⟨k, hk, rfl⟩ | ⟨k, hk, rfl⟩
+    · exact hr.chunks k (List.mem_append_left _ hk)
+    · exact hr.chunks k (List.mem_append_right _ hk)
+  obtain ⟨h5, h6, h7⟩ := chunksCells_inj (small hr) (small hq) h4
+  obtain ⟨h8, h9⟩ := chunks_inj h5
   have h0 : r.hash = q.hash := by
     have := congrArg (BitVec.setWidth 32) h1
     simpa using this
+  have ha : r.args = q.args := by
+    apply List.ext_getElem (hr.args.trans hq.args.symm)
+    intro i h1 h2
+    have e : ∀ (l : List Word) (hi : i < l.length), l[i] = l.getD i 0#64 := by
+      intro l hi; simp [hi]
+    rw [e _ h1, e _ h2]
+    have : i < 5 := by rw [← hr.args]; exact h1
+    rcases (by omega : i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3 ∨ i = 4) with rfl | rfl | rfl | rfl | rfl <;> assumption
+  refine ⟨?_, h7⟩
   cases r; cases q
   simp_all
 
-def flat (d : Dig) : List Word := [d.1, d.2.1, d.2.2.1, d.2.2.2]
-
-theorem blocks_flat : ∀ (n : Nat) (ws : List Word), ws.length ≤ 4 * n →
-    (blocks n ws).flatMap flat = ws ++ List.replicate (4 * n - ws.length) 0#64
-  | 0, ws, h => by
-    rw [List.length_eq_zero_iff.mp (by omega : ws.length = 0)]; rfl
-  | n + 1, ws, h => by
-    have ih := blocks_flat n (ws.drop 4) (by simp; omega)
-    simp only [blocks, List.flatMap_cons, ih, flat]
-    match ws, h with
-    | [], _ => simp [List.replicate_succ, show 4 * (n + 1) = 4 * n + 1 + 1 + 1 + 1 by omega]
-    | [a], _ => simp [List.replicate_succ, show 4 * (n + 1) - 1 = 4 * n + 1 + 1 + 1 by omega]
-    | [a, b], _ => simp [List.replicate_succ, show 4 * (n + 1) - 2 = 4 * n + 1 + 1 by omega]
-    | [a, b, c], _ => simp [List.replicate_succ, show 4 * (n + 1) - 3 = 4 * n + 1 by omega]
-    | a :: b :: c :: d :: ws, _ =>
-      simp [show 4 * (n + 1) - (ws.length + 1 + 1 + 1 + 1) = 4 * n - ws.length by omega]
-
-theorem CallRecord.blocks_flat (r : CallRecord) : ∃ k, r.blocks.flatMap flat = r.words ++ List.replicate k 0#64 ∧
-    k = 4 * ((r.words.length + 3) / 4) - r.words.length :=
-  ⟨_, SbpfWordSem.blocks_flat _ _ (by omega), rfl⟩
-
-theorem CallRecord.words_ne (r : CallRecord) : 0 < r.words.length := by simp [CallRecord.words]
-
-/-- The tape can be read back from its blocks. -/
+/-- The tape can be read back from its cells. -/
 theorem tape_inj : ∀ {t u : List CallRecord}, (∀ r ∈ t, r.Small) → (∀ r ∈ u, r.Small) →
-    t.flatMap CallRecord.blocks = u.flatMap CallRecord.blocks → t = u
+    t.flatMap CallRecord.cells = u.flatMap CallRecord.cells → t = u
   | [], [], _, _, _ => rfl
-  | [], r :: u, _, _, h => by
-    have := congrArg (fun x => (x.flatMap flat).length) h
-    obtain ⟨k, hk, -⟩ := r.blocks_flat
-    simp [List.flatMap_append, hk] at this
-    have := r.words_ne; omega
-  | r :: t, [], _, _, h => by
-    have := congrArg (fun x => (x.flatMap flat).length) h
-    obtain ⟨k, hk, -⟩ := r.blocks_flat
-    simp [List.flatMap_append, hk] at this
-    have h0 := r.words_ne
-    rw [this.1] at h0; cases h0
+  | [], r :: u, _, _, h => by simp [CallRecord.cells] at h
+  | r :: t, [], _, _, h => by simp [CallRecord.cells] at h
   | r :: t, q :: u, ht, hu, h => by
     simp only [List.flatMap_cons] at h
-    have hf := congrArg (fun x => x.flatMap flat) h
-    obtain ⟨k, hk, -⟩ := r.blocks_flat
-    obtain ⟨l, hl, -⟩ := q.blocks_flat
-    simp only [List.flatMap_append, hk, hl, List.append_assoc] at hf
-    obtain ⟨e, -⟩ := CallRecord.words_inj (ht r (List.mem_cons_self ..)) (hu q (List.mem_cons_self ..)) hf
-    subst e
-    rw [tape_inj (fun a ha => ht a (List.mem_cons_of_mem _ ha)) (fun a ha => hu a (List.mem_cons_of_mem _ ha))
-      (List.append_cancel_left h)]
+    obtain ⟨rfl, h'⟩ := CallRecord.cells_inj (ht r (List.mem_cons_self ..)) (hu q (List.mem_cons_self ..)) h
+    rw [tape_inj (fun a ha => ht a (List.mem_cons_of_mem _ ha)) (fun a ha => hu a (List.mem_cons_of_mem _ ha)) h']
 
 /-- Two inputs of the compression function with one output. -/
 def Collision (H : Dig → Dig → Dig) : Prop := ∃ a b c d, (a, b) ≠ (c, d) ∧ H a b = H c d
 
-theorem snoc_of_length {α : Type} {a : List α} {n : Nat} (h : a.length = n + 1) : ∃ b x, a = b ++ [x] :=
-  have ne : a ≠ [] := fun e => by rw [e] at h; cases h
-  ⟨a.dropLast, a.getLast ne, (List.dropLast_concat_getLast ne).symm⟩
-
-theorem foldl_binds {H : Dig → Dig → Dig} (init : Dig) : ∀ (n : Nat) {a b : List Dig}, a.length = n →
-    b.length = n → a.foldl H init = b.foldl H init → a = b ∨ Collision H
-  | 0, a, b, ha, hb, _ => .inl (by rw [List.length_eq_zero_iff.mp ha, List.length_eq_zero_iff.mp hb])
-  | n + 1, a, b, ha, hb, h => by
-    obtain ⟨a', x, rfl⟩ := snoc_of_length ha
-    obtain ⟨b', y, rfl⟩ := snoc_of_length hb
-    simp only [List.length_append, List.length_singleton, Nat.add_right_cancel_iff,
-      List.foldl_append, List.foldl_cons, List.foldl_nil] at ha hb h ⊢
-    by_cases e : (a'.foldl H init, x) = (b'.foldl H init, y)
-    · obtain ⟨e1, rfl⟩ := Prod.mk.inj e
-      exact (foldl_binds init n ha hb e1).imp (fun e => by rw [e]) id
-    · exact .inr ⟨_, _, _, _, e, h⟩
+theorem chain_binds {H : Dig → Dig → Dig} : ∀ {a b : List Cell} (i : Nat) (d e : Dig), a.length = b.length →
+    chain H i d a = chain H i e b → (d = e ∧ a = b) ∨ Collision H
+  | [], [], _, _, _, _, h => .inl ⟨h, rfl⟩
+  | [], _ :: _, _, _, _, h, _ => by cases h
+  | _ :: _, [], _, _, _, h, _ => by cases h
+  | x :: a, y :: b, i, d, e, hl, h => by
+    simp only [chain] at h
+    rcases chain_binds (i + 1) _ _ (by simpa using hl) h with ⟨h1, h2⟩ | c
+    · by_cases same : (d, ((x.1, x.2, BitVec.ofNat 64 i, 1#64) : Dig)) = (e, (y.1, y.2, BitVec.ofNat 64 i, 1#64))
+      · simp only [Prod.mk.injEq, and_true] at same
+        exact .inl ⟨same.1, by rw [h2, Prod.ext same.2.1 same.2.2]⟩
+      · exact .inr ⟨_, _, _, _, same, h1⟩
+    · exact .inr c
 
 /-- **A transcript names its records**: two tapes with one transcript are the same tape, or give a
 collision of the compression function. -/
 theorem transcript_binds {H : Dig → Dig → Dig} {init : Dig} {t u : List CallRecord}
-    (ht : ∀ r ∈ t, r.Small) (hu : ∀ r ∈ u, r.Small) (lt : (t.flatMap CallRecord.blocks).length < 2 ^ 64)
-    (lu : (u.flatMap CallRecord.blocks).length < 2 ^ 64) (h : transcript H init t = transcript H init u) :
+    (ht : ∀ r ∈ t, r.Small) (hu : ∀ r ∈ u, r.Small) (lt : (tapeCells t).length < 2 ^ 64)
+    (lu : (tapeCells u).length < 2 ^ 64) (h : transcript H init t = transcript H init u) :
     t = u ∨ Collision H := by
   unfold transcript at h
   dsimp only at h
-  by_cases e : (((t.flatMap CallRecord.blocks).foldl H init,
-      ((BitVec.ofNat 64 (t.flatMap CallRecord.blocks).length, 0#64, 0#64, 0#64) : Dig))) =
-      ((u.flatMap CallRecord.blocks).foldl H init,
-      ((BitVec.ofNat 64 (u.flatMap CallRecord.blocks).length, 0#64, 0#64, 0#64) : Dig))
+  by_cases e : (chain H 0 init (tapeCells t), ((BitVec.ofNat 64 (tapeCells t).length, domCalls, 0#64, 0#64) : Dig)) =
+      (chain H 0 init (tapeCells u), (BitVec.ofNat 64 (tapeCells u).length, domCalls, 0#64, 0#64))
   · obtain ⟨e1, e2⟩ := Prod.mk.inj e
     have hl := ofNat_inj lt lu (Prod.mk.inj e2).1
-    exact (foldl_binds init _ hl rfl e1).imp (tape_inj ht hu) id
+    refine (chain_binds 0 _ _ hl e1).imp (fun h => ?_) id
+    exact tape_inj ht hu (List.append_cancel_right h.2)
   · exact .inr ⟨_, _, _, _, e, h⟩
 
 end PanZk.Zkvm.SbpfWordSem
