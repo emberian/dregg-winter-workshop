@@ -452,3 +452,9 @@ hiding-memory	panzk-zkvm	lib	-	proof_compiler::tests::half_a	heavy	-	-
 mag-router	dsig-slab	lib	-	twist::one_hot::tests binary_router::tests	light	-	-
 ssq-wallet-ext	panzk-zkvm	test:solana_squared_wallet_ext	-	the_browser_wallet	light	-	-
 solana-squared	panzk-zkvm	lib	-	solana_squared::blind_seq solana_squared::economics solana_squared::simulator	light	-	-
+ssq-promote	panzk-zkvm	lib	-	solana_squared::payword	light	-	-
+ssq-promote	panzk-zkvm	lib	-	solana_squared::clock	light	-	-
+ssq-promote	panzk-zkvm	test:solana_squared_guarded_wallet	-	guardians_replace bytes_are_leans	light	-	-
+ssq-promote	panzk-zkvm	test:solana_squared_payword	-	one_action_settles	light	-	-
+ssq-promote	dsig-dark-coord	lib	-	pq_vdf	light	-	-
+ssq-promote	dsig-realcrypto	test:solanasquared_pq_wallet_batch	-	wallet_lifecycle	light	-	-

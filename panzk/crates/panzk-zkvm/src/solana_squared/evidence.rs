@@ -32,6 +32,10 @@
 //! * a post-quantum wallet's keyset ([`Keyset`], [`pq_wallet`]): a leg is signed by a quorum of its
 //!   ML-DSA-65 devices, with the signatures in the leg ([`Proof::PqSigned`]) or left to one proof of the
 //!   whole batch ([`Proof::PqStripped`], [`pq_wallet::Aggregate`]);
+//! * a policy of guardians over devices ([`guarded_wallet`](super::guarded_wallet)): a leg shows the wallet's state and one move
+//!   of it, signed by a quorum of the devices in force, or by releases of the guardians when it replaces them;
+//! * a payment channel's terms ([`payword`](super::payword)): the commitment counts the ticks settled, and one leg settles any
+//!   number of them by one string of the payer's hash chain;
 //! * a gate's three circuits ([`gate`]): the commitment is a withdrawal, and a leg is a proof of one move of the gate
 //!   machine. Nobody signs: the circuit that pays says to whom, by the transaction's digest;
 //! * a gate of many withdrawals under a language model ([`qwen_gate`]): a leg shows the gate's state and one move of the
@@ -49,7 +53,9 @@ use dsig_slab::SlabCircuitProof;
 use super::batch::{BatchProof, receive};
 use super::fission::{self, Filled, PoolKey, PoolLeg};
 use super::gate::{self, GateProof};
+use super::guarded_wallet::{Policy, WalletLeg};
 use super::operator::signed_by;
+use super::payword::{Channel, PayLeg};
 use super::pq_wallet::{self, DeviceKeys, Keyset, Proven, SigClaim, SignedApproval, StrippedApproval};
 use super::qwen_gate::{self, GateKey, GateLeg, Opening, Screens};
 use super::step::claims::{ClaimBundle, discharge};
@@ -198,6 +204,8 @@ pub enum VkDesc {
     Instance(Digest),
     Step(Digest),
     PqWallet(Keyset),
+    GuardedWallet(Policy),
+    PayWord(Channel),
     Gate,
     QwenGate(GateKey),
     FissionedPool(PoolKey),
@@ -211,6 +219,8 @@ impl VkDesc {
             VkDesc::Instance(chain) => digest50(b"solana-squared.vk.instance/v1", &[chain]),
             VkDesc::Step(chain) => digest50(b"solana-squared.vk.step/v1", &[chain]),
             VkDesc::PqWallet(keyset) => keyset.digest(),
+            VkDesc::GuardedWallet(policy) => policy.digest(),
+            VkDesc::PayWord(channel) => channel.digest(),
             VkDesc::Gate => gate::key_digest(),
             VkDesc::QwenGate(key) => key.digest(),
             VkDesc::FissionedPool(key) => key.digest(),
@@ -225,6 +235,8 @@ impl VkDesc {
             VkDesc::Instance(_)
             | VkDesc::Step(_)
             | VkDesc::PqWallet(_)
+            | VkDesc::GuardedWallet(_)
+            | VkDesc::PayWord(_)
             | VkDesc::Gate
             | VkDesc::QwenGate(_)
             | VkDesc::FissionedPool(_) => None,
@@ -258,6 +270,10 @@ pub enum Proof {
     PqSigned { desc: VkDesc, approval: SignedApproval },
     /// A quorum of a wallet's devices signed a leg, and the batch's aggregate proves it.
     PqStripped { desc: VkDesc, approval: StrippedApproval },
+    /// A move of a wallet of devices and guardians.
+    GuardedWallet(Box<WalletLeg>),
+    /// A move of a payment channel.
+    PayWord(Box<PayLeg>),
     /// A move of a gate.
     Gate(Box<GateProof>),
     /// A move of a gate under a language model.
@@ -905,6 +921,20 @@ impl<'a> Verifier<'a> {
         r.map_err(|e| *self.why.borrow_mut() = Some(e)).is_ok()
     }
 
+    /// Leave the signatures a stripped leg claims to the batch's aggregate.
+    fn leave(&self, mut claims: Vec<SigClaim>) -> Result<(), String> {
+        match &self.stripped {
+            _ if claims.is_empty() => Ok(()),
+            Stripped::Collect(kept) => {
+                kept.borrow_mut().append(&mut claims);
+                Ok(())
+            }
+            Stripped::Proven(proven) if claims.iter().all(|x| proven.holds(x)) => Ok(()),
+            Stripped::Proven(_) => Err("a stripped leg the aggregate does not prove".into()),
+            Stripped::Refuse => Err("a stripped leg where no aggregate is checked".into()),
+        }
+    }
+
     fn check_program(&self, vk: &Digest, st: &LegStatement, p: &ProgramProof) -> Result<(), String> {
         let desc = VkDesc::Program { prog: p.prog, circuit: p.circuit, owner: p.owner };
         if self.name(&desc.digest()) != *vk {
@@ -1068,14 +1098,11 @@ impl Backend<Proof> for Verifier<'_> {
                 pq_wallet::check_signed(&self.world.devices, keyset, &self.usage(vk, st), approval)
             }
             Proof::PqStripped { desc: desc @ VkDesc::PqWallet(keyset), approval } if self.name(&desc.digest()) == *vk => {
-                let claims = pq_wallet::claims_of(&self.world.devices, keyset, &self.usage(vk, st), approval);
-                match &self.stripped {
-                    Stripped::Collect(kept) => claims.map(|mut c| kept.borrow_mut().append(&mut c)),
-                    Stripped::Proven(proven) => claims.and_then(|c| {
-                        if c.iter().all(|x| proven.holds(x)) { Ok(()) } else { Err("a stripped leg the aggregate does not prove".into()) }
-                    }),
-                    Stripped::Refuse => Err("a stripped leg where no aggregate is checked".into()),
-                }
+                pq_wallet::claims_of(&self.world.devices, keyset, &self.usage(vk, st), approval).and_then(|c| self.leave(c))
+            }
+            Proof::PayWord(p) if self.name(&p.channel.digest()) == *vk => p.check(&|d| self.name(d), st, &self.usage(vk, st)),
+            Proof::GuardedWallet(p) if self.name(&p.policy.digest()) == *vk => {
+                p.check(&self.world.devices, &|d| self.name(d), st, &self.usage(vk, st)).and_then(|c| self.leave(c))
             }
             _ => Err("not a proof under the account's key".into()),
         })

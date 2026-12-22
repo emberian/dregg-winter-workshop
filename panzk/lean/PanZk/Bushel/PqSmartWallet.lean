@@ -30,7 +30,10 @@ else: there is no coordinator, no pause key and no guardian share of any signing
   interleaves wallet calls with arbitrary delegate pulls, deposits and clock ticks, what left
   the account since the window began, plus the allowance still outstanding, stays within the
   cap (`policy_caps_total_outflow_including_delegates`).
-* **Recovery on an event.** Anyone may post a recovery request naming a new keyset. It can be
+* **Recovery on an event.** Each of the wallet's posters (its guardians, or whoever the owner
+  named) may post a recovery request naming a new keyset, in a slot of its own: a post replaces
+  the poster's own request and touches no other (`other_posts_do_not_block`), so with the devices
+  lost one poster who does its part is enough, whatever the others post. A request can be
   finished only after the wallet's base delay (the recovery event), while no device quorum
   has cancelled it, and only under a monotone formula of threshold gates over guardian seed
   releases (Construction A of `pqtr-sched`: each guardian commits a Keccak tree of per-event
@@ -439,6 +442,64 @@ structure Request where
   postedAt : Nat
   deriving DecidableEq
 
+/-- A poster's place: how many requests it posted, and the one that stands. -/
+structure Slot where
+  count : Nat
+  request : Option Request
+  deriving DecidableEq
+
+/-- The lane of the request number `count` of poster `i` among `n`. -/
+def laneOf (n i count : Nat) : Nat := i + n * count
+
+/-- Two requests never share a lane. -/
+theorem laneOf_inj {n i j c d : Nat} (hi : i < n) (hj : j < n) (h : laneOf n i c = laneOf n j d) :
+    i = j ∧ c = d := by
+  unfold laneOf at h
+  have hm := congrArg (· % n) h
+  simp only [Nat.add_mul_mod_self_left, Nat.mod_eq_of_lt hi, Nat.mod_eq_of_lt hj] at hm
+  subst hm
+  exact ⟨rfl, Nat.eq_of_mul_eq_mul_left (Nat.zero_lt_of_lt hi) (Nat.add_left_cancel h)⟩
+
+/-- The request that stands in slot `i`. -/
+def standing (slots : List Slot) (i : Nat) : Option Request := slots[i]?.bind (·.request)
+
+/-- No request stands; the counts, and so the lanes used up, stay. -/
+def clearSlots (slots : List Slot) : List Slot := slots.map fun x => { x with request := none }
+
+theorem standing_clear (slots : List Slot) (i : Nat) : standing (clearSlots slots) i = none := by
+  unfold standing clearSlots
+  rw [List.getElem?_map]
+  cases slots[i]? <;> rfl
+
+/-- Slot `i` after a post of `ks` at time `now`. -/
+def postSlot (slots : List Slot) (i : Nat) (ks : Keyset) (now : Nat) : List Slot :=
+  match slots[i]? with
+  | some x => slots.set i ⟨x.count + 1, some ⟨laneOf slots.length i x.count, ks, now⟩⟩
+  | none => slots
+
+theorem standing_post_other {slots : List Slot} {i j : Nat} (h : i ≠ j) (ks : Keyset) (now : Nat) :
+    standing (postSlot slots i ks now) j = standing slots j := by
+  unfold standing postSlot
+  split
+  · rw [List.getElem?_set_ne h]
+  · rfl
+
+theorem standing_post {slots : List Slot} {i j : Nat} {ks : Keyset} {now : Nat} {r : Request}
+    (h : standing (postSlot slots i ks now) j = some r) :
+    r.newKeyset = ks ∨ standing slots j = some r := by
+  by_cases e : i = j
+  · subst e
+    unfold standing postSlot at h
+    split at h
+    · rename_i x hx
+      have hl := (List.getElem?_eq_some_iff.1 hx).1
+      rw [List.getElem?_set_self hl] at h
+      cases h
+      exact .inl rfl
+    · exact .inr h
+  · rw [standing_post_other e] at h
+    exact .inr h
+
 structure Wallet where
   walletId : Nat
   keyset : Keyset
@@ -455,8 +516,9 @@ structure Wallet where
   guardians : List GuardianRec
   recovery : Formula
   recoveryDelay : Nat
-  pending : Option Request
-  nextLane : Nat
+  /-- Who may post a recovery request, each in the slot at its place. -/
+  posters : List Bytes
+  slots : List Slot
 
 /-- The wallet, its token account, the chain clock and what left the account since the
 window began (a ghost: no step reads it). -/
@@ -488,29 +550,36 @@ inductive Call where
   | cancelRecovery (ap : Approval)
   /-- Anyone, once the window has elapsed. -/
   | rollWindow
-  /-- Anyone. -/
-  | postRecovery (ks : Keyset)
-  /-- Anyone, with guardian releases at their positions. -/
-  | finishRecovery (rels : List (Nat × Release))
+  /-- Poster `i`, by its signature (`postMsg`). -/
+  | postRecovery (i : Nat) (ks : Keyset) (sig : Bytes)
+  /-- Anyone, for the request of slot `i`, with guardian releases at their positions. -/
+  | finishRecovery (i : Nat) (rels : List (Nat × Release))
 
 def msgOf (C : Ctx) (w : Wallet) (op nonce cd : Nat) : AuthMsg :=
   { op, walletId := w.walletId, nonce,
     freezeEpoch := if C.design.bindFreezeEpoch then w.freezeEpoch else 0,
     keysetEpoch := w.keysetEpoch, policyDigest := C.policyDigest w.policy, callDigest := cd }
 
-/-- The message a call is signed over, the quorum it needs and its approval; `none` for the
-calls anyone may make. Operations: 0 exec, 1 freeze, 2 unfreeze, 3 rotate, 4 cancel,
-5 voucher. -/
+/-- What poster `i` signs to post `ks`. Its lane is in it, so a post is accepted once. -/
+def postMsg (C : Ctx) (w : Wallet) (i : Nat) (ks : Keyset) : AuthMsg :=
+  msgOf C w 6 (laneOf w.slots.length i ((w.slots[i]?.map (·.count)).getD 0)) (C.rotateDigest ks w.policy)
+
+def postOk (C : Ctx) (w : Wallet) (i : Nat) (ks : Keyset) (sig : Bytes) : Bool :=
+  match w.posters[i]? with
+  | some pk => decide (postMsg C w i ks).Fits && C.sv pk (encodeAuth (postMsg C w i ks)) sig
+  | none => false
+
+/-- The message a call is signed over, the device quorum it needs and its approval; `none` for the
+calls no device signs. Operations: 0 exec, 1 freeze, 2 unfreeze, 3 rotate, 4 cancel,
+5 voucher, 6 post. -/
 def Call.auth (C : Ctx) (w : Wallet) : Call → Option (AuthMsg × Nat × Approval)
   | .exec ixs ap => some (msgOf C w 0 w.nonce (C.ixsDigest ixs), w.keyset.k, ap)
   | .redeem vid ixs ap => some (msgOf C w 5 vid (C.ixsDigest ixs), w.keyset.k, ap)
   | .freeze ap => some (msgOf C w 1 w.nonce 0, w.keyset.freezeK, ap)
   | .unfreeze ap => some (msgOf C w 2 w.nonce 0, w.keyset.k, ap)
   | .rotate ks p ap => some (msgOf C w 3 w.nonce (C.rotateDigest ks p), w.keyset.k, ap)
-  | .cancelRecovery ap =>
-    some (msgOf C w 4 w.nonce (match w.pending with | some r => r.lane | none => 0),
-      w.keyset.k, ap)
-  | .rollWindow | .postRecovery _ | .finishRecovery _ => none
+  | .cancelRecovery ap => some (msgOf C w 4 w.nonce 0, w.keyset.k, ap)
+  | .rollWindow | .postRecovery .. | .finishRecovery .. => none
 
 def authOk (C : Ctx) (w : Wallet) (c : Call) : Bool :=
   match c.auth C w with
@@ -524,10 +593,9 @@ def released (C : Ctx) (w : Wallet) (lane : Nat) (rels : List (Nat × Release)) 
   | some g => rels.any fun r => r.1 == i && C.relOk g lane r.2
   | none => false
 
-/-- The recovery event of a request: it is the wallet's pending request and its base delay
-has passed. -/
-def RecoveryEvent (s : Sys) (r : Request) : Prop :=
-  s.w.pending = some r ∧ r.postedAt + s.w.recoveryDelay ≤ s.clock
+/-- The recovery event of the request in slot `i`: it stands there and its base delay has passed. -/
+def RecoveryEvent (s : Sys) (i : Nat) (r : Request) : Prop :=
+  standing s.w.slots i = some r ∧ r.postedAt + s.w.recoveryDelay ≤ s.clock
 
 def bump (w : Wallet) : Wallet := { w with nonce := w.nonce + 1 }
 
@@ -555,34 +623,30 @@ def effect (C : Ctx) (s : Sys) : Call → Option Sys
     if ks.wellFormed = false then none
     else if p = s.w.policy then
       some { s with w := { bump s.w with keyset := ks, keysetEpoch := s.w.keysetEpoch + 1,
-                                         pending := none } }
+                                         slots := clearSlots s.w.slots } }
     else if s.acct.allowance = 0 then
       some { s with w := { bump s.w with keyset := ks, keysetEpoch := s.w.keysetEpoch + 1,
-                                         pending := none, policy := p, windowStart := s.clock,
+                                         slots := clearSlots s.w.slots, policy := p, windowStart := s.clock,
                                          charged := 0 },
                     outflow := 0 }
     else none
-  | .cancelRecovery _ =>
-    match s.w.pending with
-    | some _ => some { s with w := { bump s.w with pending := none } }
-    | none => none
+  | .cancelRecovery _ => some { s with w := { bump s.w with slots := clearSlots s.w.slots } }
   | .rollWindow =>
     if s.w.windowStart + s.w.policy.window ≤ s.clock then
       some { s with w := { s.w with windowStart := s.clock, charged := s.acct.allowance },
                     outflow := 0 }
     else none
-  | .postRecovery ks =>
-    if s.w.pending.isNone ∧ ks.wellFormed = true then
-      some { s with w := { s.w with pending := some ⟨s.w.nextLane, ks, s.clock⟩,
-                                    nextLane := s.w.nextLane + 1 } }
+  | .postRecovery i ks sig =>
+    if postOk C s.w i ks sig = true ∧ ks.wellFormed = true then
+      some { s with w := { s.w with slots := postSlot s.w.slots i ks s.clock } }
     else none
-  | .finishRecovery rels =>
-    match s.w.pending with
+  | .finishRecovery i rels =>
+    match standing s.w.slots i with
     | some r =>
       if (C.design.gateRecoveryOnEvent = false ∨ r.postedAt + s.w.recoveryDelay ≤ s.clock) ∧
           Formula.eval (released C s.w r.lane rels) (s.clock - r.postedAt) s.w.recovery = true then
         some { s with w := { s.w with keyset := r.newKeyset, keysetEpoch := s.w.keysetEpoch + 1,
-                                      pending := none } }
+                                      slots := clearSlots s.w.slots } }
       else none
     | none => none
 
@@ -702,14 +766,10 @@ theorem step_nonce_bump {m : AuthMsg} {need : Nat} {ap : Approval} (h : step C s
       · split at h
         · cases h; rfl
         · cases h
-  | cancelRecovery ap =>
-    simp only [effect] at h
-    split at h
-    · cases h; rfl
-    · cases h
+  | cancelRecovery ap => simp only [effect, Option.some.injEq] at h; cases h; rfl
   | rollWindow => simp [Call.auth] at ha
-  | postRecovery _ => simp [Call.auth] at ha
-  | finishRecovery _ => simp [Call.auth] at ha
+  | postRecovery _ _ _ => simp [Call.auth] at ha
+  | finishRecovery _ _ => simp [Call.auth] at ha
 
 /-- Along one step the nonce, the freeze epoch and the spent vouchers only grow. -/
 theorem step_mono (h : step C s c = some s') :
@@ -747,22 +807,18 @@ theorem step_mono (h : step C s c = some s') :
       · split at h
         · cases h; exact ⟨Nat.le_succ _, Nat.le_refl _, List.Subset.refl _⟩
         · cases h
-  | cancelRecovery ap =>
-    simp only [effect] at h
-    split at h
-    · cases h; exact ⟨Nat.le_succ _, Nat.le_refl _, List.Subset.refl _⟩
-    · cases h
+  | cancelRecovery ap => simp only [effect, Option.some.injEq] at h; cases h; exact ⟨Nat.le_succ _, Nat.le_refl _, List.Subset.refl _⟩
   | rollWindow =>
     simp only [effect] at h
     split at h
     · cases h; exact ⟨Nat.le_refl _, Nat.le_refl _, List.Subset.refl _⟩
     · cases h
-  | postRecovery ks =>
+  | postRecovery i ks sig =>
     simp only [effect] at h
     split at h
     · cases h; exact ⟨Nat.le_refl _, Nat.le_refl _, List.Subset.refl _⟩
     · cases h
-  | finishRecovery rels =>
+  | finishRecovery i rels =>
     simp only [effect] at h
     split at h
     · split at h
@@ -892,23 +948,19 @@ theorem step_inv {C : Ctx} (hd : C.design = Design.full) {s s' : Sys} {c : Call}
           cases h
           exact ⟨by simp [ha0], Nat.zero_le _⟩
         · cases h
-  | cancelRecovery ap =>
-    simp only [effect] at h
-    split at h
-    · cases h; exact hi
-    · cases h
+  | cancelRecovery ap => simp only [effect, Option.some.injEq] at h; cases h; exact hi
   | rollWindow =>
     simp only [effect] at h
     split at h
     · cases h
       exact ⟨by simp, Nat.le_trans (Nat.le_trans (Nat.le_add_left _ _) hi.1) hi.2⟩
     · cases h
-  | postRecovery ks =>
+  | postRecovery i ks sig =>
     simp only [effect] at h
     split at h
     · cases h; exact hi
     · cases h
-  | finishRecovery rels =>
+  | finishRecovery i rels =>
     simp only [effect] at h
     split at h
     · split at h
@@ -955,7 +1007,8 @@ theorem fresh_inv {s : Sys} (h0 : s.outflow = 0) (ha : s.acct.allowance = 0)
 
 /-- The keysets in force and pending are well formed: every quorum is at least one device. -/
 def KeysWF (s : Sys) : Prop :=
-  s.w.keyset.wellFormed = true ∧ ∀ r, s.w.pending = some r → r.newKeyset.wellFormed = true
+  s.w.keyset.wellFormed = true ∧
+    ∀ i r, standing s.w.slots i = some r → r.newKeyset.wellFormed = true
 
 theorem wellFormed_pos {ks : Keyset} (h : ks.wellFormed = true) : 1 ≤ ks.k ∧ 1 ≤ ks.freezeK := by
   simp only [Keyset.wellFormed, decide_eq_true_eq] at h
@@ -992,37 +1045,33 @@ theorem step_keysWF {C : Ctx} {s s' : Sys} {c : Call} (h : step C s c = some s')
     · rename_i hk
       split at h
       · cases h
-        exact ⟨by simpa using hk, fun r hr => by cases hr⟩
+        exact ⟨by simpa using hk, fun i r hr => by rw [standing_clear] at hr; cases hr⟩
       · split at h
         · cases h
-          exact ⟨by simpa using hk, fun r hr => by cases hr⟩
+          exact ⟨by simpa using hk, fun i r hr => by rw [standing_clear] at hr; cases hr⟩
         · cases h
-  | cancelRecovery ap =>
-    simp only [effect] at h
-    split at h
-    · cases h; exact ⟨hw.1, fun r hr => by cases hr⟩
-    · cases h
+  | cancelRecovery ap => simp only [effect, Option.some.injEq] at h; cases h; exact ⟨hw.1, fun i r hr => by rw [standing_clear] at hr; cases hr⟩
   | rollWindow =>
     simp only [effect] at h
     split at h
     · cases h; exact hw
     · cases h
-  | postRecovery ks =>
+  | postRecovery i ks sig =>
     simp only [effect] at h
     split at h
     · rename_i hk
       cases h
-      exact ⟨hw.1, fun r hr => by
-        simp only [Option.some.injEq] at hr
-        subst hr
-        exact hk.2⟩
+      exact ⟨hw.1, fun j r hr => by
+        rcases standing_post hr with e | e
+        · rw [e]; exact hk.2
+        · exact hw.2 j r e⟩
     · cases h
-  | finishRecovery rels =>
+  | finishRecovery i rels =>
     simp only [effect] at h
     split at h
     · rename_i r hp
       split at h
-      · cases h; exact ⟨hw.2 r hp, fun r hr => by cases hr⟩
+      · cases h; exact ⟨hw.2 _ r hp, fun i r hr => by rw [standing_clear] at hr; cases hr⟩
       · cases h
     · cases h
 
@@ -1050,12 +1099,12 @@ theorem no_coordinator_freeze_authority {C : Ctx} {s s' : Sys} {c : Call} (hw : 
     split at he
     · cases he; simp at hch
     · cases he
-  | postRecovery ks =>
+  | postRecovery i ks sig =>
     simp only [effect] at he
     split at he
     · cases he; simp at hch
     · cases he
-  | finishRecovery rels =>
+  | finishRecovery i rels =>
     simp only [effect] at he
     split at he
     · split at he
@@ -1089,22 +1138,18 @@ theorem funds_move_only_by_devices {C : Ctx} {s s' : Sys} {c : Call} (h : step C
       · split at he
         · cases he; simp at hne
         · cases he
-  | cancelRecovery ap =>
-    simp only [effect] at he
-    split at he
-    · cases he; simp at hne
-    · cases he
+  | cancelRecovery ap => simp only [effect, Option.some.injEq] at he; cases he; simp at hne
   | rollWindow =>
     simp only [effect] at he
     split at he
     · cases he; simp at hne
     · cases he
-  | postRecovery ks =>
+  | postRecovery i ks sig =>
     simp only [effect] at he
     split at he
     · cases he; simp at hne
     · cases he
-  | finishRecovery rels =>
+  | finishRecovery i rels =>
     simp only [effect] at he
     split at he
     · split at he
@@ -1116,10 +1161,11 @@ theorem funds_move_only_by_devices {C : Ctx} {s s' : Sys} {c : Call} (h : step C
 formula over the releases for the request's lane; it installs the requested keyset and
 touches neither the account, the window, the policy nor the freeze state. -/
 theorem finishRecovery_requires_event {C : Ctx} (hd : C.design.gateRecoveryOnEvent = true)
-    {s s' : Sys} {rels : List (Nat × Release)} (h : step C s (.finishRecovery rels) = some s') :
-    ∃ r, RecoveryEvent s r ∧
+    {s s' : Sys} {i : Nat} {rels : List (Nat × Release)}
+    (h : step C s (.finishRecovery i rels) = some s') :
+    ∃ r, RecoveryEvent s i r ∧
       Formula.eval (released C s.w r.lane rels) (s.clock - r.postedAt) s.w.recovery = true ∧
-      s'.w.keyset = r.newKeyset ∧ s'.w.pending = none ∧ s'.acct = s.acct ∧
+      s'.w.keyset = r.newKeyset ∧ (∀ j, standing s'.w.slots j = none) ∧ s'.acct = s.acct ∧
       s'.outflow = s.outflow ∧ s'.w.charged = s.w.charged ∧ s'.w.policy = s.w.policy ∧
       s'.w.frozen = s.w.frozen ∧ s'.w.freezeEpoch = s.w.freezeEpoch := by
   have he := effect_of_step h
@@ -1130,7 +1176,7 @@ theorem finishRecovery_requires_event {C : Ctx} (hd : C.design.gateRecoveryOnEve
     · rename_i hc
       cases he
       rw [hd] at hc
-      refine ⟨r, ⟨hp, ?_⟩, hc.2, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+      refine ⟨r, ⟨hp, ?_⟩, hc.2, rfl, standing_clear _, rfl, rfl, rfl, rfl, rfl, rfl⟩
       rcases hc.1 with h0 | h0
       · cases h0
       · exact h0
@@ -1145,24 +1191,48 @@ theorem guardians_cannot_spend_before_event {C : Ctx} (hd : C.design.gateRecover
         (s'.acct ≠ s.acct ∨ s.outflow < s'.outflow) →
         ∃ m ap, c.auth C s.w = some (m, s.w.keyset.k, ap) ∧ (m.op = 0 ∨ m.op = 5) ∧
           quorum C.sv s.w.keyset (encodeAuth m) s.w.keyset.k ap = true) ∧
-    (∀ {s s' : Sys} {rels : List (Nat × Release)}, step C s (.finishRecovery rels) = some s' →
-        ∃ r, RecoveryEvent s r ∧ s'.acct = s.acct ∧ s'.outflow = s.outflow) :=
+    (∀ {s s' : Sys} {i : Nat} {rels : List (Nat × Release)},
+        step C s (.finishRecovery i rels) = some s' →
+        ∃ r, RecoveryEvent s i r ∧ s'.acct = s.acct ∧ s'.outflow = s.outflow) :=
   ⟨funds_move_only_by_devices, fun h =>
     let ⟨r, hev, _, _, _, ha, ho, _⟩ := finishRecovery_requires_event hd h
     ⟨r, hev, ha, ho⟩⟩
 
-/-- The devices outrank the guardians: a quorum's cancel ends the pending request, and no
-release finishes a recovery without one. -/
+/-- The devices outrank the guardians: a quorum's cancel ends every request, and no release
+finishes a recovery without one. -/
 theorem cancel_ends_request {C : Ctx} {s s' : Sys} {ap : Approval}
-    (h : step C s (.cancelRecovery ap) = some s') (rels : List (Nat × Release)) :
-    s'.w.pending = none ∧ step C s' (.finishRecovery rels) = none := by
+    (h : step C s (.cancelRecovery ap) = some s') (i : Nat) (rels : List (Nat × Release)) :
+    standing s'.w.slots i = none ∧ step C s' (.finishRecovery i rels) = none := by
+  have he := effect_of_step h
+  simp only [effect, Option.some.injEq] at he
+  cases he
+  refine ⟨standing_clear _ _, ?_⟩
+  unfold step
+  split
+  · simp only [effect, standing_clear]
+  · rfl
+
+/-- **What others post is in nobody's way.** A post in slot `j` leaves the request of every other
+slot, and the releases that would have finished it before finish it after. -/
+theorem other_posts_do_not_block {C : Ctx} {s s' : Sys} {i j : Nat} {ks : Keyset} {sig : Bytes}
+    (h : step C s (.postRecovery j ks sig) = some s') (hij : j ≠ i) (rels : List (Nat × Release)) :
+    standing s'.w.slots i = standing s.w.slots i ∧
+      ((step C s (.finishRecovery i rels)).isSome = true →
+        (step C s' (.finishRecovery i rels)).isSome = true) := by
   have he := effect_of_step h
   simp only [effect] at he
   split at he
   · cases he
-    refine ⟨rfl, ?_⟩
-    unfold step
-    split <;> simp [effect]
+    refine ⟨standing_post_other hij _ _, fun hf => ?_⟩
+    have hr : ∀ l, released C { s.w with slots := postSlot s.w.slots j ks s.clock } l rels =
+        released C s.w l rels := fun _ => rfl
+    simp only [step, authOk, Call.auth, effect, ↓reduceIte, standing_post_other hij, hr] at hf ⊢
+    split at hf
+    · split at hf
+      · rename_i hc
+        simp only [hc, and_self, ↓reduceIte, Option.isSome_some]
+      · cases hf
+    · cases hf
   · cases he
 
 /-! ## Stripped batches -/
@@ -1341,7 +1411,7 @@ def authBytes (ap : Approval) : Nat := (ap.map fun p => 1 + p.2.length).sum
 def Call.approval : Call → Approval
   | .exec _ ap | .redeem _ _ ap | .freeze ap | .unfreeze ap | .rotate _ _ ap
   | .cancelRecovery ap => ap
-  | .rollWindow | .postRecovery _ | .finishRecovery _ => []
+  | .rollWindow | .postRecovery .. | .finishRecovery .. => []
 
 theorem stripped_carries_no_signatures :
     ∀ cs : List Call, ((cs.map fun c => (c.withAp []).approval).map authBytes).sum = 0
@@ -1444,7 +1514,7 @@ def wal0 : Wallet :=
     frozen := false, policy := pol, windowStart := 0, charged := 0, spent := [],
     guardians := [guardianAt 0, guardianAt 1, guardianAt 2],
     recovery := .thr 2 [.guardian 0, .guardian 1, .guardian 2], recoveryDelay := 100,
-    pending := none, nextLane := 0 }
+    posters := [dev 10, dev 11, dev 12], slots := List.replicate 3 ⟨0, none⟩ }
 
 /-- A wallet with a balance of 500 at clock 0. -/
 def sys0 : Sys := ⟨wal0, ⟨500, 0, 0⟩, 0, 0⟩
@@ -1456,6 +1526,10 @@ def signAs (C : Ctx) (w : Wallet) (c : Call) (who : List (Nat × Bytes)) : Call 
   | none => c
 
 def byDev (l : List Nat) : List (Nat × Bytes) := l.map fun i => (i, dev i)
+
+/-- A post of `ks` in slot `i`, signed by its poster. -/
+def postAs (C : Ctx) (w : Wallet) (i : Nat) (ks : Keyset) : Call :=
+  .postRecovery i ks (dev (10 + i) ++ encodeAuth (postMsg C w i ks))
 
 def noApproveCharge : Design := ⟨false, true, true⟩
 def noFreezeEpoch : Design := ⟨true, false, true⟩
@@ -1498,8 +1572,8 @@ def thiefKs : Keyset := ⟨[dev 8, dev 9], 2, 1⟩
 /-- Two guardians post a request for their own keyset, release its lane at once and spend. -/
 def guardianTakeover (d : Design) : Option Sys :=
   let C := toyCtx d
-  (step C sys0 (.postRecovery thiefKs)).bind fun s1 =>
-    (step C s1 (.finishRecovery [(0, relOf 0 0), (1, relOf 1 0)])).bind fun s2 =>
+  (step C sys0 (postAs C wal0 0 thiefKs)).bind fun s1 =>
+    (step C s1 (.finishRecovery 0 [(0, relOf 0 0), (1, relOf 1 0)])).bind fun s2 =>
       step C s2 (signAs C s2.w (.exec [.transfer 7 100] []) [(0, dev 8), (1, dev 9)])
 
 /-- **(3) Guardians who act before the event take the wallet.** Without the event gate two
@@ -1527,13 +1601,15 @@ a recovery factor this wallet is stuck for good. -/
 
 def newKs : Keyset := ⟨[dev 0, dev 1, dev 4], 2, 1⟩
 
-/-- The remaining devices post a request for themselves and a new device; after the delay two
-guardians release its lane, and the new keyset spends. -/
+/-- Guardian 1 posts a request for the remaining devices and a new one. Guardian 0 posts a keyset of
+its own, which nobody left can cancel. After the delay two guardians release the lane of the first,
+and the new keyset spends. -/
 def recoverAndSpend : Option Sys :=
   let C := toyCtx Design.full
-  (step C sys0 (.postRecovery newKs)).bind fun s1 =>
+  (step C sys0 (postAs C wal0 1 newKs)).bind fun s0 =>
+   (step C s0 (postAs C s0.w 0 thiefKs)).bind fun s1 =>
     (envStep s1 (.tick 100)).bind fun s2 =>
-      (step C s2 (.finishRecovery [(0, relOf 0 0), (2, relOf 2 0)])).bind fun s3 =>
+      (step C s2 (.finishRecovery 1 [(1, relOf 1 1), (2, relOf 2 1)])).bind fun s3 =>
         step C s3 (signAs C s3.w (.exec [.transfer 7 10] []) (byDev [0, 1]))
 
 theorem recovery_unsticks_lost_devices : recoverAndSpend.map (·.outflow) = some 10 := by decide
@@ -1543,7 +1619,7 @@ theorem recovery_unsticks_lost_devices : recoverAndSpend.map (·.outflow) = some
   accepted_message_never_reaccepted epoch_monotonic_blocks_revoked_voucher frozen_spends_nothing
   policy_caps_total_outflow_including_delegates step_keysWF no_coordinator_freeze_authority
   funds_move_only_by_devices finishRecovery_requires_event guardians_cannot_spend_before_event
-  cancel_ends_request stripped_run_sound stripped_run_complete quorum_mldsa65_bytes
+  cancel_ends_request laneOf_inj other_posts_do_not_block stripped_run_sound stripped_run_complete quorum_mldsa65_bytes
   batch_mldsa65_bytes stripped_sig_da_savings raw_quorum_exceeds_packets
   tooth_undecoded_approve_drains_past_cap tooth_freeze_without_epoch_keeps_voucher
   tooth_guardians_spend_before_event_without_gate tooth_lost_devices_deadlock_without_recovery

@@ -15,7 +15,10 @@
 //!   what a light client checks;
 //! * [`pq_wallet`]: accounts under a quorum of ML-DSA-65 device keys, whose legs carry the signatures
 //!   or leave them to one proof a batch;
+//! * [`guarded_wallet`]: accounts of devices that guardians can give other devices, by releases of one event;
 //! * [`gate`]: accounts that hold a withdrawal until their key proves a verdict on it, or a review is over;
+//! * [`payword`]: accounts a payer streams from, a hash a payment, settled by one leg whatever their number;
+//! * [`clock`]: sequential hash steps beside a ledger's slots, for receivers that do not take a proposer's word for time;
 //! * [`qwen_gate`]: accounts that hold many withdrawals and release each on the verdict of a 24-layer language model, by a
 //!   receipt, a matured bond or time;
 //! * [`step`]: a ledger of accounts under keys whose batches are one proof, by the Lean-authored program
@@ -35,10 +38,13 @@
 pub mod batch;
 pub mod blind_seq;
 pub mod economics;
+pub mod clock;
 pub mod evidence;
 pub mod fission;
 pub mod gate;
+pub mod guarded_wallet;
 pub mod operator;
+pub mod payword;
 pub mod pq_wallet;
 pub mod qwen_gate;
 pub mod simulator;

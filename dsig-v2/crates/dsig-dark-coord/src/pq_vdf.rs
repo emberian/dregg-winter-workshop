@@ -1,10 +1,12 @@
 //! Tree-Segmented Parallel-Proved `TurboSHAKE12` (`Keccak-p[1600, 12]`) Post-Quantum Verifiable
 //! Delay Function (`IteratedTurboShake12`).
 //!
+//! Lean: `Dsig.Crypto.PqSequentialBeacon` (one output an input, openings, rounds, the gates over it).
+//!
 //! # Architecture & Wall-Clock Proving Pipeline
 //!
 //! 1. **Sequential Unbiasable Wall-Clock Chain (`y = IteratedTurboShake12(x, domain, T)`):**
-//!    Derives `domain_tag = TurboSHAKE256("DRG/PQVDF/DOM/v1" || domain)` (`32` bytes) and iterates
+//!    Derives `domain_tag = TurboSHAKE256("DRG/PQVDF/DOM/v1" || le64(len) || domain)` (`32` bytes) and iterates
 //!    `T` strictly sequential 12-round sponge steps (`s_0 = x`):
 //!    `s_{t+1} = trunc_256(Keccak-p[1600, 12](pad_{136, 0x1F}(s_t || domain_tag)))`.
 //!    Every step diffuses all 1600 state bits and re-injects `domain_tag`, preventing cross-domain
@@ -107,7 +109,7 @@ pub enum PqVdfError {
     SuccinctSlabProofInvalid { chunk_idx: usize },
 }
 
-/// Derive canonical 32-byte VDF domain tag `TurboSHAKE256("DRG/PQVDF/DOM/v1" || domain)`.
+/// Derive canonical 32-byte VDF domain tag `TurboSHAKE256("DRG/PQVDF/DOM/v1" || le64(len) || domain)`.
 pub fn derive_vdf_domain_tag(domain: &[u8]) -> [u8; 32] {
     let mut h = TurboShake256::new(TURBOSHAKE_PAD_BYTE);
     h.absorb(b"DRG/PQVDF/DOM/v1");
@@ -202,7 +204,6 @@ pub struct CheckpointMerkleOpening {
     pub start: [u8; 32],
     pub end: [u8; 32],
     pub siblings: Vec<[u8; 32]>,
-    pub padded_leaves: usize,
 }
 
 /// Succinct `ZKU1` coset `BinPcs` (`Qrom128`) + `ZkSlab` + `KeccakInPlaceCo` (`Variant::TurboShake12`)
@@ -401,7 +402,6 @@ pub fn open_checkpoint_transition(
     // `K` leaves are padded to a power of two, so every layer below the root has even length and
     // holds the sibling of each of its nodes.
     let layers = build_checkpoint_tree_layers(&proof.domain_tag, chunk_steps, &proof.checkpoints);
-    let padded_leaves = proof.num_chunks.next_power_of_two();
     let mut idx = chunk_idx;
     let mut siblings = Vec::with_capacity(layers.len().saturating_sub(1));
     for layer in layers.iter().take(layers.len().saturating_sub(1)) {
@@ -413,21 +413,23 @@ pub fn open_checkpoint_transition(
         start: proof.checkpoints[chunk_idx],
         end: proof.checkpoints[chunk_idx + 1],
         siblings,
-        padded_leaves,
     })
 }
 
-/// Verify an `O(log K)` [`CheckpointMerkleOpening`] against `tree_root`.
+/// Verify an `O(log K)` [`CheckpointMerkleOpening`] against the `tree_root` of a proof of `num_chunks` chunks of
+/// `chunk_steps` steps. The count is the caller's: it fixes the tree's depth, and the leaves that fill the tree up are
+/// nobody's chunks (Lean `opening_sound`).
 pub fn verify_checkpoint_opening(
     tree_root: &[u8; 32],
     domain_tag: &[u8; 32],
     chunk_steps: u64,
+    num_chunks: usize,
     opening: &CheckpointMerkleOpening,
 ) -> bool {
-    if !opening.padded_leaves.is_power_of_two() || opening.chunk_idx >= opening.padded_leaves {
+    if num_chunks > MAX_CHUNKS || opening.chunk_idx >= num_chunks {
         return false;
     }
-    let expected_depth = opening.padded_leaves.trailing_zeros() as usize;
+    let expected_depth = num_chunks.next_power_of_two().trailing_zeros() as usize;
     if opening.siblings.len() != expected_depth {
         return false;
     }
@@ -925,6 +927,7 @@ mod tests {
                 &proof.tree_root,
                 &proof.domain_tag,
                 32,
+                8,
                 &op
             ));
             let mut tampered_op = op;
@@ -933,9 +936,33 @@ mod tests {
                 &proof.tree_root,
                 &proof.domain_tag,
                 32,
+                8,
                 &tampered_op
             ));
         }
+    }
+
+    /// The leaves that fill the tree of five chunks up to eight are nobody's, and the count is the verifier's.
+    #[test]
+    fn openings_are_of_the_proofs_own_chunks() {
+        let proof = prove_streaming_checkpoints([7; 32], b"openings", 20, 5).unwrap();
+        let ok = |k, op: &CheckpointMerkleOpening| verify_checkpoint_opening(&proof.tree_root, &proof.domain_tag, 4, k, op);
+        for j in 0..5 {
+            let op = open_checkpoint_transition(&proof, j).unwrap();
+            assert!(ok(5, &op) && !ok(4, &op) && !ok(16, &op));
+            assert!(!ok(8, &CheckpointMerkleOpening { chunk_idx: j + 5, ..op.clone() }));
+            assert!(!ok(5, &CheckpointMerkleOpening { chunk_idx: j + 5, ..op }));
+        }
+    }
+
+    /// Lean checks the same strings (`PqSequentialBeacon.lean`, "The bytes of Rust").
+    #[test]
+    fn beacon_is_leans() {
+        let proof = prove_streaming_checkpoints([7; 32], b"lean", 6, 3).unwrap();
+        let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+        assert_eq!(hex(&proof.domain_tag), "55b152bb3336739f13b6923c414a776a79dd90122e0be89b59619c087fe7399e");
+        assert_eq!(hex(&proof.output), "51fb1d5e8b99a40cb9e15e7eea2410d0aafcdbc9eb3296537ba37dda345c1114");
+        assert_eq!(hex(&proof.tree_root), "78c4768d6fd4ff211eda8b98bc399f98362c09e00f40f2ca68e33fdaef0f70be");
     }
 
     #[test]

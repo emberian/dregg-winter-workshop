@@ -403,6 +403,13 @@ struct Request {
     posted_at: u64,
 }
 
+/// A poster's place: how many requests it posted, and the one that stands.
+#[derive(Clone, Debug, Default)]
+struct Slot {
+    count: u64,
+    request: Option<Request>,
+}
+
 #[derive(Clone, Debug)]
 struct Wallet {
     wallet_id: [u8; 32],
@@ -418,8 +425,9 @@ struct Wallet {
     guardians: Vec<GuardianRec>,
     recovery: Formula,
     recovery_delay: u64,
-    pending: Option<Request>,
-    next_lane: u64,
+    /// Who may post a recovery request, each in the slot at its place.
+    posters: Vec<Vec<u8>>,
+    slots: Vec<Slot>,
 }
 
 #[derive(Clone, Debug)]
@@ -440,8 +448,8 @@ enum Call {
     Rotate { ks: Keyset, policy: Policy, ap: Approval },
     CancelRecovery { ap: Approval },
     RollWindow,
-    PostRecovery { ks: Keyset },
-    FinishRecovery { rels: Vec<(usize, Release)> },
+    PostRecovery { by: usize, ks: Keyset, sig: Vec<u8> },
+    FinishRecovery { slot: usize, rels: Vec<(usize, Release)> },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -454,7 +462,7 @@ enum Refusal {
     Keyset,
     Allowance,
     NoRequest,
-    Pending,
+    Poster,
     BeforeEvent,
     Formula,
     Window,
@@ -472,6 +480,21 @@ fn msg_of(w: &Wallet, op: u8, nonce: u64, cd: [u8; 32]) -> AuthMsg {
     }
 }
 
+/// `laneOf` of poster `i`'s next request.
+fn next_lane(w: &Wallet, i: usize) -> u64 {
+    i as u64 + w.slots.len() as u64 * w.slots[i].count
+}
+
+/// `postMsg`: what poster `i` signs to post `ks`.
+fn post_msg(w: &Wallet, i: usize, ks: &Keyset) -> [u8; 121] {
+    encode_auth(&msg_of(w, 6, next_lane(w, i), ks.digest(&w.policy)))
+}
+
+/// `clearSlots`.
+fn clear(w: &mut Wallet) {
+    w.slots.iter_mut().for_each(|s| s.request = None);
+}
+
 impl Call {
     /// `Call.auth`: the signed message, the quorum and the approval.
     fn auth(&self, w: &Wallet) -> Option<(AuthMsg, usize, &Approval)> {
@@ -481,9 +504,7 @@ impl Call {
             Call::Freeze { ap } => (msg_of(w, 1, w.nonce, [0; 32]), w.keyset.freeze_k, ap),
             Call::Unfreeze { ap } => (msg_of(w, 2, w.nonce, [0; 32]), w.keyset.k, ap),
             Call::Rotate { ks, policy, ap } => (msg_of(w, 3, w.nonce, ks.digest(policy)), w.keyset.k, ap),
-            Call::CancelRecovery { ap } => {
-                (msg_of(w, 4, w.nonce, le32(w.pending.as_ref().map_or(0, |r| r.lane))), w.keyset.k, ap)
-            }
+            Call::CancelRecovery { ap } => (msg_of(w, 4, w.nonce, [0; 32]), w.keyset.k, ap),
             Call::RollWindow | Call::PostRecovery { .. } | Call::FinishRecovery { .. } => return None,
         })
     }
@@ -556,7 +577,7 @@ fn step(s: &Sys, c: &Call) -> Result<Sys, Refusal> {
             t.w.nonce += 1;
             t.w.keyset = ks.clone();
             t.w.keyset_epoch += 1;
-            t.w.pending = None;
+            clear(&mut t.w);
             if *policy != s.w.policy {
                 if s.acct.allowance != 0 {
                     return Err(Refusal::Allowance);
@@ -565,11 +586,8 @@ fn step(s: &Sys, c: &Call) -> Result<Sys, Refusal> {
             }
         }
         Call::CancelRecovery { .. } => {
-            if s.w.pending.is_none() {
-                return Err(Refusal::NoRequest);
-            }
             t.w.nonce += 1;
-            t.w.pending = None;
+            clear(&mut t.w);
         }
         Call::RollWindow => {
             if s.w.window_start + s.w.policy.window > s.clock {
@@ -577,18 +595,18 @@ fn step(s: &Sys, c: &Call) -> Result<Sys, Refusal> {
             }
             (t.w.window_start, t.w.charged, t.outflow) = (s.clock, s.acct.allowance, 0);
         }
-        Call::PostRecovery { ks } => {
-            if s.w.pending.is_some() {
-                return Err(Refusal::Pending);
+        Call::PostRecovery { by, ks, sig } => {
+            if !s.w.posters.get(*by).is_some_and(|pk| mldsa65::verify(pk, &post_msg(&s.w, *by, ks), CTX, sig)) {
+                return Err(Refusal::Poster);
             }
             if !ks.well_formed() {
                 return Err(Refusal::Keyset);
             }
-            t.w.pending = Some(Request { lane: s.w.next_lane, new_keyset: ks.clone(), posted_at: s.clock });
-            t.w.next_lane += 1;
+            let request = Request { lane: next_lane(&s.w, *by), new_keyset: ks.clone(), posted_at: s.clock };
+            t.w.slots[*by] = Slot { count: s.w.slots[*by].count + 1, request: Some(request) };
         }
-        Call::FinishRecovery { rels } => {
-            let r = s.w.pending.as_ref().ok_or(Refusal::NoRequest)?;
+        Call::FinishRecovery { slot, rels } => {
+            let r = s.w.slots.get(*slot).and_then(|x| x.request.as_ref()).ok_or(Refusal::NoRequest)?;
             if r.posted_at + s.w.recovery_delay > s.clock {
                 return Err(Refusal::BeforeEvent);
             }
@@ -597,7 +615,7 @@ fn step(s: &Sys, c: &Call) -> Result<Sys, Refusal> {
             }
             t.w.keyset = r.new_keyset.clone();
             t.w.keyset_epoch += 1;
-            t.w.pending = None;
+            clear(&mut t.w);
         }
     }
     Ok(t)
@@ -628,7 +646,7 @@ const DAY: u64 = 86_400;
 const CHAIN: u64 = 0x50_4c_5351; // the L2's chain id in guardian tags
 const DELEGATE: [u8; 32] = [0xde; 32];
 
-fn wallet(devices: &[&Device], guardians: &[&Guardian]) -> Sys {
+fn wallet(devices: &[&Device], guardians: &[&Guardian], posters: &[&Device]) -> Sys {
     Sys {
         w: Wallet {
             wallet_id: le32(0x5157),
@@ -648,8 +666,8 @@ fn wallet(devices: &[&Device], guardians: &[&Guardian]) -> Sys {
                 vec![Formula::Guardian(0), Formula::Guardian(1), Formula::Guardian(2), Formula::After(7 * DAY)],
             ),
             recovery_delay: 2 * DAY,
-            pending: None,
-            next_lane: 0,
+            posters: posters.iter().map(|d| d.pk.clone()).collect(),
+            slots: vec![Slot::default(); posters.len()],
         },
         acct: Acct { balance: 5_000, delegate: [0; 32], allowance: 0 },
         clock: 0,
@@ -684,7 +702,13 @@ fn wallet_lifecycle_with_mldsa65_devices_and_guardians() {
     let guardians: Vec<Guardian> =
         (0..3).map(|i| Guardian::commit(101 + i, [0x60 + i as u8; 32], CHAIN, 1, 8)).collect();
     let g: Vec<&Guardian> = guardians.iter().collect();
-    let mut s = wallet(&[&dev[0], &dev[1], &dev[2], &dev[3]], &g);
+    // Two of the guardians may post requests, with keys of their own.
+    let poster = [Device::new(7), Device::new(8)];
+    let mut s = wallet(&[&dev[0], &dev[1], &dev[2], &dev[3]], &g, &[&poster[0], &poster[1]]);
+    let post = |w: &Wallet, by: usize, ks: &Keyset| {
+        Call::PostRecovery { by, ks: ks.clone(), sig: poster[by].sign(&post_msg(w, by, ks)) }
+    };
+    let lane_of = |s: &Sys, i: usize| s.w.slots[i].request.as_ref().unwrap().lane;
     assert!(inv(&s));
 
     // A 3-of-4 spend, signed by devices 0, 2 and 3: the receipt names them.
@@ -757,9 +781,11 @@ fn wallet_lifecycle_with_mldsa65_devices_and_guardians() {
     // Recovery. Guardians 0 and 1 collude on a request for their own keyset: before its event
     // the releases do nothing, and the devices cancel it.
     let thief = Keyset::of(&[&dev[4], &dev[5]], 2, 1);
-    s = step(&s, &Call::PostRecovery { ks: thief }).expect("anyone posts");
-    let lane0 = s.w.pending.as_ref().unwrap().lane;
-    let early = Call::FinishRecovery { rels: vec![(0, g[0].release(lane0)), (1, g[1].release(lane0))] };
+    let forged = Call::PostRecovery { by: 1, ks: thief.clone(), sig: poster[0].sign(&post_msg(&s.w, 1, &thief)) };
+    assert_eq!(step(&s, &forged).err(), Some(Refusal::Poster));
+    s = step(&s, &post(&s.w, 0, &thief)).expect("a poster posts");
+    let lane0 = lane_of(&s, 0);
+    let early = Call::FinishRecovery { slot: 0, rels: vec![(0, g[0].release(lane0)), (1, g[1].release(lane0))] };
     assert_eq!(step(&s, &early).err(), Some(Refusal::BeforeEvent));
     s = step(&s, &q(&s.w, Call::CancelRecovery { ap: vec![] })).expect("devices cancel");
     assert_eq!(step(&tick(&s, 2 * DAY), &early).err(), Some(Refusal::NoRequest));
@@ -768,25 +794,27 @@ fn wallet_lifecycle_with_mldsa65_devices_and_guardians() {
     let lone = transfer(10).signed(&s.w, &[(0, &dev[0]), (1, &dev[1])]);
     assert_eq!(step(&s, &lone).err(), Some(Refusal::Quorum));
 
-    // The owner posts a request for devices 0, 1 and two new ones; after two days two
-    // guardians release the request's lane.
+    // Poster 1 asks for devices 0, 1 and two new ones, and poster 0 for the thief's again, which nobody can
+    // cancel now and which is in nobody's way. After two days two guardians release the first request's lane.
     let new_ks = Keyset::of(&[&dev[0], &dev[1], &dev[4], &dev[5]], 3, 1);
-    s = step(&s, &Call::PostRecovery { ks: new_ks.clone() }).expect("post");
-    let lane1 = s.w.pending.as_ref().unwrap().lane;
+    s = step(&s, &post(&s.w, 1, &new_ks)).expect("post");
+    s = step(&s, &post(&s.w, 0, &thief)).expect("post");
+    let lane1 = lane_of(&s, 1);
+    assert_ne!(lane_of(&s, 0), lane0, "a new request, a new lane");
     assert_ne!(lane0, lane1);
     let rel = |i: usize, lane| (i, g[i].release(lane));
-    let finish = Call::FinishRecovery { rels: vec![rel(0, lane1), rel(2, lane1)] };
+    let finish = Call::FinishRecovery { slot: 1, rels: vec![rel(0, lane1), rel(2, lane1)] };
     assert_eq!(step(&tick(&s, 2 * DAY - 1), &finish).err(), Some(Refusal::BeforeEvent));
     s = tick(&s, 2 * DAY);
     // Releases of the cancelled request's lane, one guardian alone, and a seed that is not the
     // committed one do not satisfy the formula.
-    let stale = Call::FinishRecovery { rels: vec![rel(0, lane0), rel(1, lane0)] };
+    let stale = Call::FinishRecovery { slot: 1, rels: vec![rel(0, lane0), rel(1, lane0)] };
     assert_eq!(step(&s, &stale).err(), Some(Refusal::Formula));
-    let alone = Call::FinishRecovery { rels: vec![rel(1, lane1)] };
+    let alone = Call::FinishRecovery { slot: 1, rels: vec![rel(1, lane1)] };
     assert_eq!(step(&s, &alone).err(), Some(Refusal::Formula));
     let mut forged = g[2].release(lane1);
     forged.seed[0] ^= 1;
-    let forged = Call::FinishRecovery { rels: vec![rel(0, lane1), (2, forged)] };
+    let forged = Call::FinishRecovery { slot: 1, rels: vec![rel(0, lane1), (2, forged)] };
     assert_eq!(step(&s, &forged).err(), Some(Refusal::Formula));
     let before = (s.acct, s.outflow, s.w.frozen, s.w.freeze_epoch);
     s = step(&s, &finish).expect("recovery after its event");
@@ -826,7 +854,7 @@ fn stripped_batch_bytes_and_a_residue_proof_of_one_signature() {
     let dev: Vec<Device> = (1..=4).map(Device::new).collect();
     let guardians: Vec<Guardian> = (0..3).map(|i| Guardian::commit(101 + i, [0x60 + i as u8; 32], CHAIN, 1, 8)).collect();
     let g: Vec<&Guardian> = guardians.iter().collect();
-    let mut s = wallet(&[&dev[0], &dev[1], &dev[2], &dev[3]], &g);
+    let mut s = wallet(&[&dev[0], &dev[1], &dev[2], &dev[3]], &g, &[]);
     let k = s.w.keyset.k;
 
     // A batch of 16 sequenced transfers, each signed by three devices.
@@ -844,7 +872,7 @@ fn stripped_batch_bytes_and_a_residue_proof_of_one_signature() {
     // Every signature again, timed through the FIPS 204 verifier alone.
     let mut sigs = 0usize;
     let t_verify = Instant::now();
-    let mut replay = wallet(&[&dev[0], &dev[1], &dev[2], &dev[3]], &g);
+    let mut replay = wallet(&[&dev[0], &dev[1], &dev[2], &dev[3]], &g, &[]);
     for c in &calls {
         let (m, _, ap) = c.auth(&replay.w).unwrap();
         let msg = encode_auth(&m);
@@ -865,7 +893,7 @@ fn stripped_batch_bytes_and_a_residue_proof_of_one_signature() {
 
     // One device signature as a residue-circuit proof: the statement is the key and FIPS 204's
     // formatted message (context included).
-    let (m, _, ap) = calls[0].auth(&wallet(&[&dev[0], &dev[1], &dev[2], &dev[3]], &g).w).unwrap();
+    let (m, _, ap) = calls[0].auth(&wallet(&[&dev[0], &dev[1], &dev[2], &dev[3]], &g, &[]).w).unwrap();
     let m_prime = format_message(&encode_auth(&m), CTX).unwrap();
     let pk = &dev[0].pk;
     let tr = verify_trace(pk, &m_prime, &ap[0].1).expect("decodes");
