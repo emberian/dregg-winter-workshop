@@ -52,6 +52,8 @@ use crate::transcript::BinTranscript;
 mod pcs_merkle;
 mod merged_budget;
 pub mod first_stage;
+mod code_device;
+pub use code_device::{BinCodeDevice, CodeJob, with_code_device};
 pub use merged_budget::merged_sibling_max;
 use pcs_merkle::MerkleOpeningCheck;
 pub use pcs_merkle::{KeccakMerkleWitness, with_keccak_merkle_witness};
@@ -2043,7 +2045,15 @@ pub fn commit(params: &BinPcsParams, bit_words: &[u64]) -> (BinCommitment, BinPr
         return commit_owned(params, arena::map(bit_words.len(), 1 << 14, |i| GF2_64(bit_words[i])));
     }
     let mut trace = PhaseTrace::start();
-    let (coeffs, code0, tree0) = commit_tables(params, bit_words);
+    let (coeffs, code0, tree0) = match code_device::device_for(1 << d0) {
+        Some(device) => {
+            let mut coeffs = arena::map(bit_words.len(), 1 << 14, |i| GF2_64(bit_words[i]));
+            mobius_gf64(&mut coeffs);
+            let (code0, tree0) = code_device::committed_code(device.as_ref(), params, &coeffs);
+            (coeffs, code0, tree0)
+        }
+        None => commit_tables(params, bit_words),
+    };
     trace.lap(format_args!("commit: coefficients, code of 2^{d0} and its tree"));
     let commitment = BinCommitment { root: tree0.root() };
     (
@@ -3460,13 +3470,19 @@ fn open_pre_and_post<E: ChallengeField>(
         // instead of reading the `2^d0` words of the committed code); later ones fold the code
         // before, which is already that small.
         if stage_idx + 1 < params.fold_schedule.len() {
-            let code_ext = match inner_trees.last() {
-                None => encode_stage(params, &subs, step, &p_cur, high),
-                Some((code, _, _)) => fold_code(Code::Ext(code), stage_first, &stage_coins, &subs),
-            };
-            trace.lap(format_args!("open: stage {stage_idx}, {k_fold} code folds"));
             let next_fold = params.fold_schedule[stage_idx + 1];
-            let tree = params.merkle_hash().tree_of_ext_fibers((stage_idx + 1) as u64, &code_ext, 1 << next_fold);
+            let tree_id = (stage_idx + 1) as u64;
+            let (code_ext, tree) = if let Some(device) = code_device::device_for(E::WORDS << (d0 - step)) {
+                code_device::stage_code(device.as_ref(), params, &subs, step, tree_id, next_fold, &p_cur, high)
+            } else {
+                let code_ext = match inner_trees.last() {
+                    None => encode_stage(params, &subs, step, &p_cur, high),
+                    Some((code, _, _)) => fold_code(Code::Ext(code), stage_first, &stage_coins, &subs),
+                };
+                trace.lap(format_args!("open: stage {stage_idx}, {k_fold} code folds"));
+                let tree = params.merkle_hash().tree_of_ext_fibers(tree_id, &code_ext, 1 << next_fold);
+                (code_ext, tree)
+            };
             if let Some(depth) = canopy_depth {
                 canopies.push(tree.level(depth).to_vec());
             }

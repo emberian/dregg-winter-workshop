@@ -197,6 +197,9 @@ impl FlatMatrix {
         {
             return rk;
         }
+        if n == cols && let Some(device) = code_device::device_for_products(rows * cols * rows.min(cols) / 3) {
+            return code_device::certified_rank(device.as_ref(), &self.data, rows, cols);
+        }
         let mut r = 0usize;
         let mut c0 = 0usize;
         let mut panel_cols = [0usize; BLOCK];
@@ -1224,7 +1227,16 @@ impl UniformPlan {
                 pos += E::WORDS;
             }
         };
-        if unit_rows * on_rows.len() * cols < (1 << 17) {
+        if let Some(device) = code_device::device_for_products(unit_rows * on_rows.len() * cols * E::WORDS) {
+            // The entries `fill_round` makes, at once: `on_rows[b][v]` against every `vw[i]`, whose tails past `len` are zero.
+            let products = code_device::certified_product(device.as_ref(), &on_rows, cols, &vw);
+            for (at, row) in unit.chunks_exact_mut(unit_stride).enumerate() {
+                let (v, i) = (at / vw_len, at % vw_len);
+                for (b, dst) in row[rounds_off..].chunks_exact_mut(E::WORDS).enumerate() {
+                    dst.copy_from_slice(products[(b * j + v) * vw_len + i].words());
+                }
+            }
+        } else if unit_rows * on_rows.len() * cols < (1 << 17) {
             for (at, row) in unit.chunks_exact_mut(unit_stride).enumerate() {
                 fill_round(at, row);
             }

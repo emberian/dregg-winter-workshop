@@ -1,0 +1,30 @@
+[package]
+name = "dregg-webgpu-prover"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+publish = false
+description = "BinPcs commitments on the browser's GPU, and the measurements of a Pool5Spend proof with and without it"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# Shared-memory build (`wasm32-wasip1-threads`): the CPU stages run on the page's worker pool.
+threads = ["dsig-field/wasm-threads"]
+
+[dependencies]
+dsig-field = { path = "../../../../dsig-v2/crates/dsig-field", features = ["std"] }
+dsig-binfield = { path = "../../../../dsig-v2/crates/dsig-binfield" }
+dsig-slab = { path = "../../../../dsig-v2/crates/dsig-slab" }
+dreggference-wire = { path = "../../../crates/dreggference-wire", default-features = false, features = ["std"] }
+solana2-prover = { path = "../../wallet-ext/prover-wasm" }
+
+[workspace]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

@@ -150,6 +150,13 @@ impl BinMerkleTree {
         Self::from_heap_nodes_with_hash(hash, tree, nodes)
     }
 
+    /// The tree of stage `tree` a device hashed, as the heap [`Self::from_heap_nodes`] fills.
+    pub(crate) fn from_device_nodes(tree: u64, nodes: Vec<BinDigest>) -> Self {
+        assert!(nodes.len() >= 2 && nodes.len().is_power_of_two());
+        let leaves = nodes.len() / 2;
+        Self { tree, nodes, leaves }
+    }
+
     #[inline]
     pub fn tree(&self) -> u64 {
         self.tree

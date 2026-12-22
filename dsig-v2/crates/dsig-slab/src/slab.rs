@@ -39,11 +39,11 @@ pub(crate) struct Span(Option<(std::time::Instant, dsig_field::traffic::Traffic)
 
 impl Span {
     pub(crate) fn now() -> Self {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         {
             Self(trace_enabled().then(|| (std::time::Instant::now(), dsig_field::traffic::snapshot())))
         }
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
         {
             Self(None)
         }

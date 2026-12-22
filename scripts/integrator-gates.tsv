@@ -446,3 +446,4 @@ ssq34-span	panzk-zkvm	test:solana_squared_e2e	-	span::ten_batches_settle_by_one_
 ssq34-span	panzk-zkvm	test:solana_squared_e2e	-	span::l1_refuses	light	-	--nocapture
 ssq34-treasury	panzk-zkvm	lib	-	solana_squared::step::l1_floor::	heavy	-	--nocapture
 ssq34-treasury	panzk-zkvm	test:solana_squared_e2e	-	treasury::l1_admits	heavy	-	--nocapture
+webgpu	dsig-binfield	lib	-	pcs::code_device::tests	light	-	-
