@@ -62,7 +62,7 @@ fn main() {
     );
     for log_n in scales {
         let layout = layout_for(log_n);
-        assert!(layout.is_valid(), "{layout:?}");
+        assert!(layout.is_valid::<Gf128>(), "{layout:?}");
         let params = OuterLab71Params::setup_norm1(log_n, [0x44; 32]).unwrap();
         let mut rng = SplitMix64::new(log_n as u64);
         let mut bits = vec![0u64; params.shape.num_rings()];

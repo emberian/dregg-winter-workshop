@@ -25,7 +25,10 @@
 //! **One opening.** Both linear claims are batched with a challenge `ρ` into one structured
 //! [`LinearForm`] ([`DovetailForm`]); [`prove_open_linear`] runs it together with the `FastBool`
 //! bit test, and the verifier evaluates the form at the sumcheck point in
-//! `O(2^w_1 + 2^w_2 + 2^w_3 + 2^⌈log₂ n⌉ + h)`, never expanding `N` weights.
+//! `O(2^w_1 + 2^w_2 + 2^w_3 + 2^⌈log₂ n⌉ + h)`, never expanding `N` weights. Neither does the
+//! prover: the form is three rank-one terms split above chunks 1 and 2
+//! ([`LinearForm::factored_weights`]), so the bit sumcheck runs on the packed words and tables of
+//! `2^(w_1 + w_2)` entries, and the opening's bytes are those of the dense table.
 //!
 //! **The field of the claim** is any [`HashField`]: `GF(2)[X]/(φ)` of degree `d = 64 · WORDS`, read
 //! through coefficient vectors in the polynomial basis. [`Gf128`] is `d = 128` (`C_H` of degree
@@ -574,6 +577,14 @@ impl HashLift {
         });
     }
 
+    /// The weights as `lo ⊗ top`: `lo[x_1 + 2^w_1 x_2] = ℓ_1(x_1) ℓ_2(x_2)` over chunks 1 and 2,
+    /// and `top = ℓ_3` over chunk 3.
+    pub fn split_top(&self) -> (Vec<Ext5>, &[Ext5]) {
+        let [w1, w2, _] = self.chunks;
+        let [t1, t2, t3] = &self.lifted;
+        ((0..1usize << (w1 + w2)).map(|z| t1[z & ((1 << w1) - 1)] * t2[z >> w1]).collect(), t3)
+    }
+
     /// The multilinear extension of the weights at `z` (`h` coordinates), in
     /// `O(2^w_1 + 2^w_2 + 2^w_3)`.
     pub fn weight_at(&self, z: &[Ext5]) -> Ext5 {
@@ -657,6 +668,43 @@ impl LinearForm for DovetailForm {
         let hash = self.lift.weight_at(&z[..h]);
         let word = mle_eval(&self.word_w, &z[..wl]) * prefix_indicator_mle(l.num_words, &z[wl..h]);
         (Ext5::ONE - z[h]) * hash + z[h] * self.rho * word
+    }
+
+    /// Three rank-one terms split above chunks 1 and 2 (`lo` over `(x_1, x_2)`, `hi` over
+    /// `(x_3, x_h)`): the hash region `[x_h = 0] ℓ_3(x_3) · ℓ_1 ⊗ ℓ_2`; with the word index
+    /// `t = (t_z, t_3)` cut at the same bit, the words below the boundary chunk,
+    /// `[x_h = 1][t_3 < T >> b'] ρ wt_k`, and those in it, `[x_h = 1][t_3 = T >> b'] ρ wt_k [t_z < T mod 2^b']`
+    /// (`b' = w_1 + w_2 - log n`). `None` when a word is wider than chunks 1 and 2 together.
+    fn factored_weights(&self) -> Option<Vec<(Vec<Ext5>, Vec<Ext5>)>> {
+        let l = &self.layout;
+        let [w1, w2, w3] = l.chunks;
+        let b = w1 + w2;
+        let wl = l.word_log();
+        if wl > b {
+            return None;
+        }
+        let (lo_hash, t3) = self.lift.split_top();
+        let mut hi_hash = vec![Ext5::ZERO; 2 << w3];
+        hi_hash[..1 << w3].copy_from_slice(t3);
+        let mut terms = vec![(lo_hash, hi_hash)];
+        let tz_bits = b - wl;
+        let (t_hi, t_lo) = (l.num_words >> tz_bits, l.num_words & ((1 << tz_bits) - 1));
+        let word_lo = |limit: usize| -> Vec<Ext5> {
+            (0..1usize << b)
+                .map(|z| if (z >> wl) < limit { self.word_w[z & ((1 << wl) - 1)] } else { Ext5::ZERO })
+                .collect()
+        };
+        if t_hi > 0 {
+            let mut hi = vec![Ext5::ZERO; 2 << w3];
+            hi[1 << w3..(1 << w3) + t_hi].fill(self.rho);
+            terms.push((word_lo(1 << tz_bits), hi));
+        }
+        if t_lo > 0 {
+            let mut hi = vec![Ext5::ZERO; 2 << w3];
+            hi[(1 << w3) + t_hi] = self.rho;
+            terms.push((word_lo(t_lo), hi));
+        }
+        Some(terms)
     }
 }
 
@@ -1045,5 +1093,56 @@ mod tests {
             run_verify(&f, &state.root, &st, &proof),
             Err(DovetailVerifyError::Opening(OuterLab71VerifyError::SumcheckFinalMismatch))
         );
+    }
+
+    /// The factored terms expand to `weights()`, and an opening through them has the bytes of
+    /// the dense opening (the same field values reach the transcript).
+    #[test]
+    fn factored_weights_expand_to_the_dense_table_and_open_identically() {
+        use crate::sumcheck::expand_factored;
+        struct DenseOnly<'a>(&'a DovetailForm);
+        impl LinearForm for DenseOnly<'_> {
+            fn num_weights(&self) -> usize {
+                self.0.num_weights()
+            }
+            fn absorb<T: WordChannel>(&self, tr: &mut T) {
+                self.0.absorb(tr)
+            }
+            fn weights(&self) -> Vec<Ext5> {
+                self.0.weights()
+            }
+            fn weight_at(&self, z: &[Ext5]) -> Ext5 {
+                self.0.weight_at(z)
+            }
+        }
+        let mut rng = SplitMix64::new(21);
+        for layout in [
+            DovetailLayout { chunks: [6, 3, 3], word_max: 80, num_words: 300 },
+            DovetailLayout { chunks: [3, 3, 7], word_max: 261_874, num_words: 256 },
+            DovetailLayout { chunks: [1, 9, 4], word_max: 5, num_words: 1000 },
+            // Every word slot full, and a count on a chunk boundary.
+            DovetailLayout { chunks: [4, 4, 5], word_max: 80, num_words: 1 << 10 },
+            DovetailLayout { chunks: [4, 4, 5], word_max: 80, num_words: 3 << 5 },
+            DovetailLayout { chunks: [3, 3, 7], word_max: 261_874, num_words: 1 },
+        ] {
+            assert!(layout.is_valid::<Gf128>(), "{layout:?}");
+            let r_h: Vec<Gf128> = (0..layout.hash_vars()).map(|_| gf_rand(&mut rng)).collect();
+            let form = DovetailForm::new(layout, &r_h, rng.ext5(), rng.ext5());
+            let terms = form.factored_weights().expect("words fit chunks 1 and 2");
+            assert_eq!(expand_factored(terms.iter().map(|(lo, hi)| (&lo[..], &hi[..]))), form.weights(), "{layout:?}");
+        }
+        // A word wider than chunks 1 and 2: no factored table.
+        let wide = DovetailLayout { chunks: [2, 2, 9], word_max: 261_874, num_words: 4 };
+        assert!(wide.is_valid::<Gf128>());
+        assert!(DovetailForm::new(wide, &vec![Gf128::ONE; 13], Ext5::ONE, Ext5::ONE).factored_weights().is_none());
+
+        let f = fixture(23, DovetailLayout { chunks: [7, 3, 3], word_max: 80, num_words: 200 });
+        let state = commit_bits_packed(&f.params, &f.bits, [0x79; 32]);
+        let form = DovetailForm::new(f.st.layout, &f.st.r_h, rng.ext5(), rng.ext5());
+        let (v, factored) = prove_open_linear(&f.params, &state, &form, &mut Transcript::new(b"dovetail-form")).unwrap();
+        let (v_dense, dense) =
+            prove_open_linear(&f.params, &state, &DenseOnly(&form), &mut Transcript::new(b"dovetail-form")).unwrap();
+        assert_eq!(v, v_dense);
+        assert_eq!(factored.to_bytes(), dense.to_bytes());
     }
 }
