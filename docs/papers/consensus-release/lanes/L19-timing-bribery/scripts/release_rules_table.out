@@ -1,0 +1,5 @@
+published with | key index | f=1 | f=2 | f=5 | f=33 | f=666 | formula | thresholds k
+precommit | (h, a) | 4 | 7 | 16 | 100 | 1999 | 3f+1 | none
+prevote | (h, r, v) | 3 | 6 | 15 | 99 | 1998 | 3f | none
+precommit | (h, r, v) | 2 | 4 | 10 | 66 | 1332 | 2f | 2f+1 only
+own decision | (h, a) | 1 | 2 | 5 | 33 | 666 | f | f+1 to 2f+1
