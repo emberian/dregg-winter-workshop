@@ -33,7 +33,9 @@
 //!   ML-DSA-65 devices, with the signatures in the leg ([`Proof::PqSigned`]) or left to one proof of the
 //!   whole batch ([`Proof::PqStripped`], [`pq_wallet::Aggregate`]);
 //! * a gate's three circuits ([`gate`]): the commitment is a withdrawal, and a leg is a proof of one move of the gate
-//!   machine. Nobody signs: the circuit that pays says to whom, by the transaction's digest.
+//!   machine. Nobody signs: the circuit that pays says to whom, by the transaction's digest;
+//! * a gate of many withdrawals under a language model ([`qwen_gate`]): a leg shows the gate's state and one move of the
+//!   machine, with a receipt of the model, a quorum's signatures or neither, as the move asks.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -46,6 +48,7 @@ use super::batch::{BatchProof, receive};
 use super::gate::{self, GateProof};
 use super::operator::signed_by;
 use super::pq_wallet::{self, DeviceKeys, Keyset, Proven, SigClaim, SignedApproval, StrippedApproval};
+use super::qwen_gate::{self, GateKey, GateLeg, Opening, Screens};
 use super::step::claims::{ClaimBundle, discharge};
 use super::step::{self, BatchZk, Root};
 use super::{Account, Asset, Backend, Delta, Deposit, Digest, Key, LegStatement, NATIVE, SvmStatement, solana_key};
@@ -193,6 +196,7 @@ pub enum VkDesc {
     Step(Digest),
     PqWallet(Keyset),
     Gate,
+    QwenGate(GateKey),
 }
 
 impl VkDesc {
@@ -204,6 +208,7 @@ impl VkDesc {
             VkDesc::Step(chain) => digest50(b"solana-squared.vk.step/v1", &[chain]),
             VkDesc::PqWallet(keyset) => keyset.digest(),
             VkDesc::Gate => gate::key_digest(),
+            VkDesc::QwenGate(key) => key.digest(),
         }
     }
 
@@ -212,7 +217,7 @@ impl VkDesc {
     fn authority(&self) -> Option<&Address> {
         match self {
             VkDesc::Signer(pk) | VkDesc::Program { owner: pk, .. } => Some(pk),
-            VkDesc::Instance(_) | VkDesc::Step(_) | VkDesc::PqWallet(_) | VkDesc::Gate => None,
+            VkDesc::Instance(_) | VkDesc::Step(_) | VkDesc::PqWallet(_) | VkDesc::Gate | VkDesc::QwenGate(_) => None,
         }
     }
 }
@@ -245,6 +250,8 @@ pub enum Proof {
     PqStripped { desc: VkDesc, approval: StrippedApproval },
     /// A move of a gate.
     Gate(Box<GateProof>),
+    /// A move of a gate under a language model.
+    QwenGate(Box<GateLeg>),
 }
 
 #[derive(Clone, Debug)]
@@ -350,6 +357,14 @@ enum Move {
     Transfer { src: Address, dst: Address, amount: u64 },
     Deposit { src: Address, child: Address, amount: u64, to: Key },
     Exit { src: Address, exit: Exit },
+}
+
+impl Move {
+    fn source(&self) -> &Address {
+        match self {
+            Move::Transfer { src, .. } | Move::Deposit { src, .. } | Move::Exit { src, .. } => src,
+        }
+    }
 }
 
 fn le_u64(b: &[u8]) -> u64 {
@@ -746,6 +761,8 @@ pub struct World {
     pub steps: BTreeMap<Digest, StepChain>,
     /// The wallets' device keys.
     pub devices: DeviceKeys,
+    /// The language models gates ask, by their commitments.
+    pub screens: Screens,
 }
 
 impl World {
@@ -777,9 +794,9 @@ pub struct Verifier<'a> {
 #[derive(Clone, Copy)]
 pub enum Form<'a> {
     Kernel(&'a Chain),
-    /// A step ledger's, by its instance's name. It knows a digest by its first 32 bytes, and a statement by the digest its
-    /// program makes of it, which names the instance.
-    Step(&'a Root),
+    /// A step ledger's. It knows a digest by its first 32 bytes, and a statement by the digest its program makes of it, which
+    /// names the instance.
+    Step(&'a StepChain),
 }
 
 /// What a verifier does with a leg whose signatures are stripped ([`Proof::PqStripped`]).
@@ -790,6 +807,11 @@ pub enum Stripped {
     Collect(RefCell<Vec<SigClaim>>),
     /// Accept it when an aggregate already proved every signature it claims.
     Proven(Proven),
+}
+
+/// What the holder of a key signs in the step ledger `inst` to give its account another, done under `tx`.
+pub(super) fn step_consent(inst: &Root, tx: &Digest) -> Digest {
+    digest50(b"solana-squared.step-consent/v1", &[&step::wide(inst), tx])
 }
 
 impl<'a> Verifier<'a> {
@@ -813,7 +835,7 @@ impl<'a> Verifier<'a> {
     fn usage(&self, vk: &Digest, st: &LegStatement) -> Digest {
         match self.form {
             Form::Kernel(_) => st.digest(),
-            Form::Step(inst) => step::claims::leg_usage(inst, vk, st),
+            Form::Step(of) => step::claims::leg_usage(&of.instance(), vk, st),
         }
     }
 
@@ -821,7 +843,7 @@ impl<'a> Verifier<'a> {
     pub fn consent(&self, tx: &Digest) -> Digest {
         match self.form {
             Form::Kernel(_) => *tx,
-            Form::Step(inst) => digest50(b"solana-squared.step-consent/v1", &[&step::wide(inst), tx]),
+            Form::Step(of) => step_consent(&of.instance(), tx),
         }
     }
 
@@ -913,6 +935,52 @@ impl<'a> Verifier<'a> {
         child.verify(self.world, &st.before, &st.after, &deposits, &exits, &p.batch, &p.claims)
     }
 
+    fn check_qwen_gate(&self, vk: &Digest, st: &LegStatement, p: &GateLeg) -> Result<(), String> {
+        if self.name(&p.key.digest()) != *vk {
+            return Err("a move of another gate".into());
+        }
+        if self.name(&p.before.commitment()) != st.before {
+            return Err("not the gate's state".into());
+        }
+        let ledger = match self.form {
+            Form::Kernel(chain) => &chain.id,
+            Form::Step(of) => &of.id,
+        };
+        let at = qwen_gate::Place { ledger: qwen_gate::address_of(ledger)?, gate: qwen_gate::address_of(&st.key)? };
+        let (after, flow) = p.before.step(&p.key, &at, st.slot, &self.world.screens, &p.action)?;
+        if self.name(&after.commitment()) != st.after {
+            return Err("the gate's state after".into());
+        }
+        let moved = flow.taken as i128 - flow.paid.iter().map(|e| e.1 as i128).sum::<i128>();
+        if st.deltas.iter().any(|d| d.asset != NATIVE && d.delta != 0) || st.deltas.iter().map(|d| d.delta as i128).sum::<i128>() != moved {
+            return Err("the leg does not move what the gate does".into());
+        }
+        if !flow.paid.is_empty() && !self.pays(st, &at.gate, &flow.paid, &p.opening)? {
+            return Err("the transaction pays somebody else".into());
+        }
+        match qwen_gate::signer(&p.key, &p.action) {
+            Some(devices) => pq_wallet::check_signed(&self.world.devices, devices, &self.usage(vk, st), &p.approval),
+            None => Ok(()),
+        }
+    }
+
+    /// Whether what leaves the account at `gate` in the leg's transaction are the exits `paid`, in order (Lean `Gate.pays`).
+    fn pays(&self, st: &LegStatement, gate: &Address, paid: &[(Address, u64)], opening: &Opening) -> Result<bool, String> {
+        match (self.form, opening) {
+            // The gate is the only account the transaction touches, so none shares its exits.
+            (Form::Step(_), Opening::Salt(salt)) => {
+                let exits: Vec<_> = paid.iter().map(|(to, n)| (step::short(&solana_key(to)), *n)).collect();
+                Ok(step::wide(&step::tx_of(salt, &exits, std::iter::once(step::short(&st.key)))) == st.tx)
+            }
+            (Form::Kernel(_), Opening::Message(m)) if tx_digest(m) == st.tx => {
+                let out = moves(&parse(m)?)?.into_iter().filter(|m| m.source() == gate);
+                let exits = out.map(|m| if let Move::Exit { exit, .. } = m { Some((exit.recipient, exit.amount)) } else { None });
+                Ok(exits.collect::<Option<Vec<_>>>().is_some_and(|l| l == paid))
+            }
+            _ => Err("not the transaction".into()),
+        }
+    }
+
     fn check_floor(&self, floor: &Digest, vk: &Digest, p: Option<&Proof>) -> Result<(), String> {
         let Some(Proof::Floor { desc: desc @ VkDesc::Program { prog, circuit, .. }, admission }) = p else {
             return Err("no proof of the floor".into());
@@ -957,6 +1025,7 @@ impl Backend<Proof> for Verifier<'_> {
                 Form::Kernel(chain) => gate::verify(st, p, chain.profile),
                 Form::Step(_) => Err("a step ledger's transactions have no message for a gate to pay by".into()),
             },
+            Proof::QwenGate(p) => self.check_qwen_gate(vk, st, p),
             Proof::PqSigned { desc: desc @ VkDesc::PqWallet(keyset), approval } if self.name(&desc.digest()) == *vk => {
                 pq_wallet::check_signed(&self.world.devices, keyset, &self.usage(vk, st), approval)
             }

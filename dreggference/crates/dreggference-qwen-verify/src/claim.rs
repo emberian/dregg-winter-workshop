@@ -17,6 +17,10 @@
 //! nonce, which precedes every challenge and enters every online leaf, must be the hash of the
 //! claim's fixed fields under a salt given in the evidence. A receipt made for one action does not
 //! verify for another.
+//!
+//! Ledger, gate and recipient are ABI words, so a gate need not be a contract of the EVM: a 20-byte
+//! address is padded on the left ([`evm_address`]), and a Solana address is all 32 bytes. The EVM
+//! gate and `panzk_zkvm::solana_squared::qwen_gate` pose one request and take the same receipts.
 
 use crate::ext10::Digest400;
 use crate::luts::PublicLuts;
@@ -38,13 +42,15 @@ pub fn keccak(parts: &[&[u8]]) -> Word {
     h.finalize().into()
 }
 
-fn uint(v: u128) -> Word {
+/// `v` as an ABI word.
+pub fn uint(v: u128) -> Word {
     let mut w = [0u8; 32];
     w[16..].copy_from_slice(&v.to_be_bytes());
     w
 }
 
-fn address(a: &[u8; 20]) -> Word {
+/// An EVM address as an ABI word.
+pub fn evm_address(a: &[u8; 20]) -> Word {
     let mut w = [0u8; 32];
     w[12..].copy_from_slice(a);
     w
@@ -76,10 +82,10 @@ impl InferenceClaim {
 }
 
 /// `InferenceClaims.actionContext`.
-pub fn action_context(chain_id: u64, consumer: &[u8; 20], action_id: &Word) -> Word {
+pub fn action_context(chain: &Word, consumer: &Word, action_id: &Word) -> Word {
     let ty =
         keccak(&[b"InferenceActionContext(uint256 chainId,address consumer,bytes32 actionId)"]);
-    keccak(&[&ty, &uint(chain_id as u128), &address(consumer), action_id])
+    keccak(&[&ty, chain, consumer, action_id])
 }
 
 /// `AssuranceClass`, as far as this crate can establish one.
@@ -94,10 +100,12 @@ pub enum AssuranceClass {
 /// (`Dreggference.Evm.Erc8551ActionGate`, `queueC`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Withdrawal {
-    pub chain_id: u64,
-    pub gate: [u8; 20],
+    /// The ledger the gate is on: an EVM chain's id, or the address that names another ledger.
+    pub chain: Word,
+    pub gate: Word,
     pub id: Word,
-    pub recipient: [u8; 20],
+    pub recipient: Word,
+    /// In units of which the native coin has 10^18.
     pub amount: u128,
     /// The gate's balance less what it already owes to open withdrawals.
     pub free_balance: u128,
@@ -126,7 +134,8 @@ pub enum Ruling {
 }
 
 impl Ruling {
-    fn of_token(t: u32) -> Option<Self> {
+    /// The ruling a token is, if it is one.
+    pub fn of_token(t: u32) -> Option<Self> {
         match t {
             SAFE => Some(Self::Clean),
             FRAUD => Some(Self::Suspicious),
@@ -146,13 +155,13 @@ impl Ruling {
 
 impl Withdrawal {
     pub fn context(&self) -> Word {
-        action_context(self.chain_id, &self.gate, &self.id)
+        action_context(&self.chain, &self.gate, &self.id)
     }
 
     /// The input commitment the gate stores: `keccak256(abi.encode(recipient, amount, free, new))`.
     pub fn input_commitment(&self) -> Word {
         keccak(&[
-            &address(&self.recipient),
+            &self.recipient,
             &uint(self.amount),
             &uint(self.free_balance),
             &uint(self.new_recipient as u128),
@@ -225,8 +234,8 @@ impl Screen {
         ])
     }
 
-    /// Checks `salt || receipt` against the withdrawal and returns the model's ruling.
-    pub fn rule(&self, w: &Withdrawal, evidence: &[u8]) -> Result<Ruling, String> {
+    /// Checks `salt || receipt` against the withdrawal and returns the model's token.
+    pub fn token(&self, w: &Withdrawal, evidence: &[u8]) -> Result<u32, String> {
         let (salt, receipt) = evidence
             .split_first_chunk::<32>()
             .ok_or("evidence has no salt")?;
@@ -235,8 +244,13 @@ impl Screen {
             return Err("receipt was made for another claim".into());
         }
         verify_full_24l_qwen35_receipt(&self.luts, &self.model_root, &w.prompt(), &r)?;
-        Ruling::of_token(r.emitted_next_token_id)
-            .ok_or_else(|| format!("token {} is no ruling", r.emitted_next_token_id))
+        Ok(r.emitted_next_token_id)
+    }
+
+    /// Checks `salt || receipt` against the withdrawal and returns the model's ruling.
+    pub fn rule(&self, w: &Withdrawal, evidence: &[u8]) -> Result<Ruling, String> {
+        let t = self.token(w, evidence)?;
+        Ruling::of_token(t).ok_or_else(|| format!("token {t} is no ruling"))
     }
 
     /// `IInferenceVerifier.verifyInference`: rebuilds the claim from the withdrawal and the receipt

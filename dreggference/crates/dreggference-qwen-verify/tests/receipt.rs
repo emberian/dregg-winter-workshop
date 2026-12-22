@@ -59,7 +59,7 @@ fn a_claim_that_differs_in_any_field_is_refused() {
 fn evidence_does_not_transfer_to_another_action() {
     let s = screen();
     let changes: [fn(&mut Withdrawal); 5] = [
-        |w| w.chain_id += 1,
+        |w| w.chain[31] ^= 1,
         |w| w.gate[0] ^= 1,
         |w| w.id[31] += 1,
         |w| w.recipient[0] ^= 1,

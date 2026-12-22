@@ -310,6 +310,7 @@ import PanZk.Zkvm.SlabRepeat
 import PanZk.Zkvm.WithdrawalScreenBatch
 import PanZk.Zkvm.InferenceRefuteStep
 import PanZk.Zkvm.InferenceGateComplete
+import PanZk.Zkvm.InferenceGateVault
 import PanZk.Zkvm.GigacircuitSparseRamAlgebra
 import PanZk.Zkvm.GigacircuitSparseRam
 import PanZk.Zkvm.SbpfZkExec

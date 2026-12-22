@@ -1,17 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The withdrawals the recorded receipts were proved for.
 
-use dreggference_qwen_verify::claim::Withdrawal;
+use dreggference_qwen_verify::claim::{evm_address, uint, Withdrawal};
 
 fn withdrawal(id: u8, amount: u128, new_recipient: bool) -> Withdrawal {
     let ether = 1_000_000_000_000_000_000u128;
-    let mut word = [0u8; 32];
-    word[31] = id;
     Withdrawal {
-        chain_id: 11_155_111,
-        gate: [0x5e; 20],
-        id: word,
-        recipient: [0xa0 + id; 20],
+        chain: uint(11_155_111),
+        gate: evm_address(&[0x5e; 20]),
+        id: uint(id as u128),
+        recipient: evm_address(&[0xa0 + id; 20]),
         amount: amount * ether,
         free_balance: 1_000 * ether,
         new_recipient,

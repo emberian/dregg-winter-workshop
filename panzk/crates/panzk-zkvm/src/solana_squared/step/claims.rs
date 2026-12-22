@@ -7,7 +7,8 @@
 //! * [`Claim::Evidence`]: the Solana accounts a transaction wrote. The proof is a [`SolanaProof`] of a message: conservation steps of
 //!   the built-in programs, or runs of deployed bytecode (Lean `callBook`, `settles_with_callbook`);
 //! * [`Claim::Leg`]: a leg under a key the program does not read. An Ed25519 key, a program's circuit with its owner's signature, or a
-//!   wallet of ML-DSA-65 devices, whose signatures are in the bundle or in one [`Aggregate`] of all of them;
+//!   wallet of ML-DSA-65 devices, whose signatures are in the bundle or in one [`Aggregate`] of all of them; or a move of a
+//!   withdrawal gate with its language model's receipt ([`qwen_gate`](super::super::qwen_gate));
 //! * [`Claim::Consent`] and [`Claim::Floor`]: the present key agrees to an account's next one, and the next one refines its floor.
 //!
 //! **A message is done once.** The program knows a transaction by a digest of a salt, its exits and the accounts it touches, in an
@@ -15,7 +16,8 @@
 //! message: which accounts, in its own order. With any choice left, one message would have two digests and could be done twice.
 
 use super::super::evidence::{
-    Chain, Exit, Form, Proof, SolanaProof, StepChain, Stripped, Verifier, World, exits_of, ledger_accounts, message_accounts, step_account, tx_digest,
+    Chain, Exit, Form, Proof, SolanaProof, StepChain, Stripped, Verifier, World, exits_of, ledger_accounts, message_accounts, step_account,
+    step_consent, tx_digest,
 };
 use super::super::pq_wallet::{Aggregate, SigClaim};
 use super::super::{Account, Backend, Delta, Digest, Key, LegStatement, NATIVE, SvmStatement, solana_key};
@@ -209,12 +211,11 @@ pub fn stripped(world: &World, of: &StepChain, claims: &[Claim], proofs: &[Proof
     if claims.len() != proofs.len() {
         return Err(format!("{} proofs of {} claims", proofs.len(), claims.len()));
     }
-    let inst = of.instance();
     let solana = of.solana.as_ref().map(|d| world.chains.get(d).ok_or("a Solana configuration this receiver does not know")).transpose()?;
     if solana.is_some_and(|c| c.id != of.id) {
         return Err("a Solana configuration of another instance".into());
     }
-    let v = Verifier::of(world, Form::Step(&inst), Stripped::Collect(Default::default()));
+    let v = Verifier::of(world, Form::Step(of), Stripped::Collect(Default::default()));
     for (i, (c, p)) in claims.iter().zip(proofs).enumerate() {
         check(&v, solana, c, p).map_err(|e| format!("claim {i}: {e}"))?;
     }
@@ -240,7 +241,7 @@ pub fn vk_of(desc: &super::super::evidence::VkDesc) -> Root {
 
 /// What the present holder of an account's key signs to give it the key `next`.
 pub fn consent_digest(inst: &Root, key: &Root, next: &Root, nonce: u64) -> Digest {
-    Verifier::of(&World::default(), Form::Step(inst), Stripped::Refuse).consent(&wide(&handover(key, next, nonce)))
+    step_consent(inst, &wide(&handover(key, next, nonce)))
 }
 
 /// An address as the ledger's key.

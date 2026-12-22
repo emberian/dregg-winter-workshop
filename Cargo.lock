@@ -5624,6 +5624,7 @@ dependencies = [
  "dregg-authmesh",
  "dregg-id",
  "dregg-tab",
+ "dreggference-qwen-verify",
  "dreggference-wire",
  "dsig-binfield",
  "dsig-calltree",

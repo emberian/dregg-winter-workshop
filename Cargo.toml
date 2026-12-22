@@ -198,6 +198,7 @@ hfhss-wire-wasm = { path = "hfhss/crates/hfhss-wire-wasm" }
 share-fountain = { path = "hfhss/crates/share-fountain" }
 
 dreggference-wire = { path = "dreggference/crates/dreggference-wire", default-features = false }
+dreggference-qwen-verify = { path = "dreggference/crates/dreggference-qwen-verify" }
 dreggference-sdk = { path = "dreggference/crates/dreggference-sdk" }
 dreggference-node = { path = "dreggference/crates/dreggference-node" }
 

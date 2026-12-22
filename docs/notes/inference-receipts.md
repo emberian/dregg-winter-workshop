@@ -61,7 +61,7 @@ the operator that acts on it.
 
 ## On a chain
 
-No chain checks a receipt directly.
+No public chain checks a receipt directly.
 
 * Ethereum: 2.49 MB of call data is about 99.6M gas at the EIP-7623 floor, six times the
   16,777,216 limit of a transaction, before any verification.
@@ -87,6 +87,28 @@ So settlement needs one recursive step: a proof that this verifier accepts. Its 
 Keccak permutations, counted on a real receipt. Under the ERC such a step is a
 `WrappedValidityProof`, as Sekisho's is; the difference would be that it adds no curve and no
 ceremony.
+
+## On SolanaSquared
+
+A SolanaSquared ledger does take a receipt directly. An account under the key `VkDesc::QwenGate`
+(`panzk_zkvm::solana_squared::qwen_gate`, Lean `PanZk.Zkvm.InferenceGateVault`) holds many withdrawals. In a ledger
+of the step book, a settlement is a leg that the batch's proof leaves as a claim, and the receipt is what
+discharges it. The receiver of the batch therefore checks one proof of the book and each receipt, which
+is about a tenth of a second a receipt. No curve and no ceremony are involved: the owner, the council and
+the operator sign with ML-DSA-65.
+
+* **What a receipt is bound to.** `claim::Withdrawal` takes 32-byte words, so the context names the ledger
+  by its vault's or parent account's address, the gate by its own, and the recipient in full. An EVM address
+  is padded, which gives the commitments it always had. Amounts are in units of which a coin has 10^18.
+* **Whom it pays.** The leg opens the transaction's digest: these exits, this gate, and no other account.
+* **A posted verdict** settles after its window. The amounts of all verdicts in their window stay within the
+  bond, counted at the audit rate. A receipt that says otherwise takes the bond, and the withdrawal cannot be
+  settled by a receipt until it has.
+* **Without a verdict** a withdrawal goes to review at its deadline and is paid after it. The council can
+  cancel until then.
+
+The L1 program takes no batch that leaves claims, so such a batch settles where a receiver runs this
+verifier: in a parent instance, or with a committee. Settlement on L1 needs the recursive step above.
 
 ## What the screen is worth
 

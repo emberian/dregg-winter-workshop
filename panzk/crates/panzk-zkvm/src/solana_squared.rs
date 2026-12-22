@@ -16,6 +16,8 @@
 //! * [`pq_wallet`]: accounts under a quorum of ML-DSA-65 device keys, whose legs carry the signatures
 //!   or leave them to one proof a batch;
 //! * [`gate`]: accounts that hold a withdrawal until their key proves a verdict on it, or a review is over;
+//! * [`qwen_gate`]: accounts that hold many withdrawals and release each on the verdict of a 24-layer language model, by a
+//!   receipt, a matured bond or time;
 //! * [`step`]: a ledger of accounts under keys whose batches are one proof, by the Lean-authored program
 //!   `solanaSquaredStepBook`;
 //! * [`operator`]: committee certificates and hand-offs, and the operator's faults
@@ -31,6 +33,7 @@ pub mod evidence;
 pub mod gate;
 pub mod operator;
 pub mod pq_wallet;
+pub mod qwen_gate;
 pub mod step;
 pub mod tree;
 
