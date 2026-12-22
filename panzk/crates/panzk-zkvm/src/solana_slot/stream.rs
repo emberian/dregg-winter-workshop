@@ -413,12 +413,7 @@ pub fn build_rpc_account_proof_from_slot<L: Level>(
     let structure = BankOpenStructure::from_circuit(&proved.bank_circuit)?;
     let changes = parse_sbnk_v2_changes(sbnk_bytes)?;
 
-    // Build `(after_index, post_snapshot)` in BankOpen AFTER order (changes with `new.is_some()`).
-    let live_posts: Vec<(usize, AccountInfoSnapshot)> = changes
-        .into_iter()
-        .filter_map(|(_, _, new_opt)| new_opt)
-        .enumerate()
-        .collect();
+    let live_posts: Vec<AccountInfoSnapshot> = changes.into_iter().filter_map(|(_, _, new_opt)| new_opt).collect();
     if live_posts.len() != structure.after_count {
         return Err(format!(
             "SBNK live post count {} != BankOpen after_count {}",
@@ -427,15 +422,15 @@ pub fn build_rpc_account_proof_from_slot<L: Level>(
         ));
     }
 
-    let (after_index, snapshot) = match target_pubkey {
+    let snapshot = match target_pubkey {
         Some(pk) => live_posts
             .into_iter()
-            .find(|(_, a)| a.pubkey == pk)
-            .ok_or("requested pubkey is not in this slot's modified AFTER records")?,
+            .find(|a| a.pubkey == pk)
+            .ok_or("requested pubkey is not in this slot's added records")?,
         None => {
             live_posts
                 .iter()
-                .find(|(_, a)| {
+                .find(|a| {
                     a.owner == super::partial_zk::TOKEN_2022_PROGRAM_ID
                         || a.owner == super::partial_zk::SPL_TOKEN_PROGRAM_ID
                 })
@@ -444,8 +439,18 @@ pub fn build_rpc_account_proof_from_slot<L: Level>(
         }
     };
 
-    // Derive bank_hash from the last 8 pub_io words (big-endian u32s)
+    // The records are in the order of the step's forms, not of the addresses: the account's is the one
+    // whose head begins with its address, a byte a word.
     let w_off = table.words_word_offset;
+    let words = table.table.words();
+    let after_index = (0..structure.after_count)
+        .find(|&k| {
+            let head = w_off + structure.after_base + super::account_proof::BANK_RECORD_WORDS * k;
+            words[head..head + 32].iter().zip(&snapshot.pubkey).all(|(&w, &b)| w == b as u64)
+        })
+        .ok_or("the bank step has no added record of that address")?;
+
+    // Derive bank_hash from the last 8 pub_io words (big-endian u32s)
     let pub_io: Vec<u64> = proved
         .bank_circuit
         .pub_io_words()
