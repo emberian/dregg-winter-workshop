@@ -35,6 +35,8 @@ pub mod co_outerlab71;
 #[cfg(feature = "alloc")]
 pub mod commit;
 #[cfg(feature = "alloc")]
+pub mod dovetail_lift;
+#[cfg(feature = "alloc")]
 pub mod fastbool;
 #[cfg(feature = "alloc")]
 pub mod fold_rel;
