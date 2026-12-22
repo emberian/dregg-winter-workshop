@@ -4,12 +4,11 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { readFileSync } from "node:fs";
 
 const root = fileURLToPath(new URL("../../dreggference/web/", import.meta.url));
 const require = createRequire(root + "package.json");
-const daemon = readFileSync(new URL("../../dreggference/crates/dreggference-node/src/bin/dreggfi-devnetd.rs", import.meta.url), "utf8");
-const depthOf = name => Number(daemon.match(new RegExp("const " + name + ": usize = ([0-9]+);"))[1]);
+// The depths of the retired Devnet relay (dreggfi-devnetd.rs at revision 30062aeaf).
+const POOL_DEPTH = 12, POI_DEPTH = 6;
 
 // Intercept at the last boundary before Wasm. No private API is changed.
 async function capture(method, request, target) {
@@ -88,7 +87,7 @@ try {
   }
 
   await measure(2, 2);
-  const { origin, clean, gap, both } = await measure(depthOf("POOL_DEPTH"), depthOf("POI_DEPTH"));
+  const { origin, clean, gap, both } = await measure(POOL_DEPTH, POI_DEPTH);
   // All origins in one namespace, fixed universe and equal public side information.
   const merge = (...sets) => new Set(sets.flatMap(s => [...s]));
   const allowed = (s, excluded) => ![...s].some(o => excluded.has(o));

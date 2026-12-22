@@ -3,8 +3,6 @@
 //! transaction. A separate, budgeted sponsor consumes settlement packages.
 #[path = "inference-tab/deposit.rs"]
 mod deposit;
-#[path = "devnet/helius.rs"]
-mod helius;
 #[path = "inference-tab/inspect.rs"]
 mod inspect;
 #[path = "inference-tab/recovery.rs"]
@@ -361,7 +359,7 @@ fn run(args: &[String]) -> Result<()> {
     let deployment = Deployment::from_env()?;
     let pool = cfg.pool(&deployment)?;
     let mut rpc = RpcChainClient::new(if helius {
-        helius::helius_endpoint()?
+        dreggference_node::helius::helius_endpoint()?
     } else {
         cfg.rpc_url
     })

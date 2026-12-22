@@ -1,24 +1,11 @@
 #!/usr/bin/env bash
-# Exercise the actual receiver or the application host locally.
-# No public Devnet option. The wallet exercises real SBF programs on LiteSVM.
-# Set DREGG_PAIR_AGAVE_RUNNER to the absolute private Agave script to also require finalization.
+# Exercise the application host locally. No public Devnet option.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export DSIG_THREADS=2 RAYON_NUM_THREADS=1 CARGO_BUILD_JOBS=2 LEAN_NUM_THREADS=1
 umask 077
-[[ $# == 1 ]] || { echo 'Usage: scripts/check-pool5-preproduction wallet|market' >&2; exit 2; }
+[[ $# == 1 ]] || { echo 'Usage: scripts/check-pool5-preproduction market' >&2; exit 2; }
 case "$1" in
-  wallet)
-    : "${DREGGFI_WASM_OUT:?Set the private two-module poi-pair-lab directory}"
-    export DREGGFI_WASM_OUT
-    DREGGFI_WASM_OUT=$(cd "$DREGGFI_WASM_OUT" && pwd)
-    test -s "$DREGGFI_WASM_OUT/dreggfi_vault.wasm"
-    test -s "$DREGGFI_WASM_OUT/dreggfi_vault_mt.wasm"
-    out=$(mktemp -d)
-    trap 'rm -rf -- "$out"' EXIT
-    cd dreggference/web
-    node scripts/pool5-wallet-check.mjs --pair-wire-only "$out"
-    ;;
   market)
     : "${DREGG_NETWORK_RUN:?Supply the private paid test order}"
     : "${VERIFIED_PURCHASE:?Supply the matching market-node test binary}"
@@ -35,5 +22,5 @@ case "$1" in
     "${runner[@]}" "${flags[@]}" | tee "$log"
     grep -q 'test result: ok. 1 passed; 0 failed' "$log"
     ;;
-  *) echo "Expected wallet or market" >&2; exit 2 ;;
+  *) echo "Expected market" >&2; exit 2 ;;
 esac

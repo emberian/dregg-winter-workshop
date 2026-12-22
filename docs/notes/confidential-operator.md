@@ -67,8 +67,8 @@ buyer pins. Reuse the original operator state on
 restart. As a systemd user service it
 runs on two CPUs in `swarm.slice` with a 16 GiB cap. The Rust server
 listens on loopback only: buyers on port 47924, the sponsor on 47926.
-`reach-bridge serve` publishes each port as an iroh endpoint reached
-through relays, and the sponsor's admits only the sponsor's endpoint key
+A buyer or sponsor on another host needs a bridge to those ports. The iroh
+bridge the retired demo used, `reach-bridge`, is at revision `30062aeaf`
 (see "Reaching a worker" in [fi-operations](fi-operations.md)). `--origin`
 names the site whose pages may open the streams. Public TLS terminates at
 the site's gateway, so it can see the grant,

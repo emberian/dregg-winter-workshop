@@ -26,7 +26,6 @@ panzk/crates/panzk-zkvm/src/spined	authmesh
 dsig-v2/crates/dsig-dark-coord/src/sec_gated_release.rs	wibe
 dsig-v2/crates/dsig-dark-coord/src/authmesh_gate.rs	wibe
 dreggference/crates/dreggference-node/src/network.rs	int-stack
-dreggference/crates/dreggference-node/src/bin/fi-stack.rs	int-stack
 dreggference/crates/dreggference-node/src/market_network.rs	int-market
 panzk/crates/panzk-zkvm/src/transparent_child	semvm-trace
 dreggference/crates/dreggference-sdk/tests/pool5_payword102_and_relayer_litesvm.rs	mesh-fiat
@@ -48,7 +47,6 @@ dreggference/crates/dreggference-node/src/protocol_lab/grants.rs	fidemo
 dreggference/web/src/	fidemo
 dreggference/crates/dreggference-fiat/	mesh-fiat
 dreggference/lean/Dreggference/FiatRelease.lean	mesh-fiat
-dreggference/crates/dreggference-node/src/bin/devnet/association.rs	mesh-fiat
 panzk/lean/PanZk/Pool/Pool5AssociationWprg.lean	mesh-fiat
 dreggference/crates/dreggference-wire/src/fiat_escrow.rs	mesh-fiat
 dreggference/crates/dreggference-program/src/coreceipt_flash/fiat_escrow.rs	mesh-fiat

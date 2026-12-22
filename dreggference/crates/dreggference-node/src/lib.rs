@@ -19,6 +19,7 @@ mod tab_journal;
 pub mod dsketch;
 pub mod dpw_packed_gpu;
 pub mod gguf_import;
+pub mod helius;
 pub mod http_node;
 pub mod inference;
 pub mod inference_funding;

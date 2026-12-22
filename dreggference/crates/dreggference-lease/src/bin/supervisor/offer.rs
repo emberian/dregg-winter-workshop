@@ -10,7 +10,7 @@
 //! * `model_id`, `model_root`: the registered model and its `ModelRecord` root;
 //! * `session_url`: the `wss://` endpoint buyers connect to. The operator's on-chain endpoint
 //!   record must list it (`dreggference-node enrol --session-url`).
-//! * `route` (optional): the worker's iroh route, as `reach-bridge serve` prints it
+//! * `route` (optional): the worker's iroh route, as its iroh bridge prints it
 //!   (`iroh://ID?relay=...`, [`dreggference_wire::operator_endpoint::Route`]). Its entries go
 //!   into the offer beside the session URL, and the endpoint record must list them as well
 //!   (`dreggference-node enrol --route`).

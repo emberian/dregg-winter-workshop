@@ -34,7 +34,7 @@ struct Upstreams {
     bind: String,
     /// Holds `web/`, `models-ptq1-0/`, `flappy/` and `map/`.
     root: PathBuf,
-    /// The wallet relay (`dreggfi-devnetd serve`).
+    /// The wallet relay.
     wallet: String,
     lab: String,
     /// Model heartbeat (`model-status`).

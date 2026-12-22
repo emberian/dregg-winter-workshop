@@ -1,5 +1,8 @@
 # Pool5 local preproduction rehearsals
 
+**Retired, 2026-12-22.** `dreggfi-devnetd` and `dreggference-p3` were removed, and with them the wallet and
+exit modes; `market` remains. The rest is the record of 16 December (revision `818992368` has all three).
+
 **Follow-up.** [Signed browser payments](pool5-sbf-paid.md) supersede the
 wallet confirmation boundary below. The current wallet command requires
 both SBF programs. The optional Agave runner also checks finalization on

@@ -3,12 +3,12 @@
 //! insufficient for readiness. The opt-in client's heartbeat must agree.
 //!
 //! Listens on 127.0.0.1:47922 only. The status is public; the site's
-//! gateway reads it through `reach-bridge` (see the runbook's "Reaching a
+//! gateway reads it through an iroh bridge (see the runbook's "Reaching a
 //! worker").
 #[path = "ops/http.rs"]
 #[allow(dead_code)]
 mod http;
-#[path = "../../../dreggference-node/src/bin/devnet/inference_status.rs"]
+#[path = "model-status/inference_status.rs"]
 #[allow(dead_code)]
 mod inference_status;
 

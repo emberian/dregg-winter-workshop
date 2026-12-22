@@ -69,9 +69,9 @@ ordered, what it verified and what Bob recovered. Run with a lone recipient
 first, then a shared checkpoint. Record all transactions, proof and recovery
 bytes, wait time, and the largest loss either side can suffer by stopping.
 
-Start with the [daemon's Spine mirror](../../dreggference/crates/dreggference-node/src/bin/dreggfi-devnetd.rs#L1021).
-It contains both vault assertions and daemon-local settlements. A [fiat
-fill](../../dreggference/crates/dreggference-node/src/bin/dreggfi-devnetd.rs#L5627)
+Start with the daemon's Spine mirror (`dreggfi-devnetd.rs` at revision `30062aeaf`).
+It contains both vault assertions and daemon-local settlements. A fiat
+fill (`dreggfi-devnetd.rs` at revision `30062aeaf`)
 can create a discoverable note without a chain insertion. Show Bob which
 receipt he holds and whether he can redeem it. Repeat discovery from a
 backup after taking the daemon offline.

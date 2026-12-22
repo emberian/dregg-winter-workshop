@@ -168,7 +168,7 @@ The first lane commits to the outputs and memo hash alongside the first nullifie
 #counterexample-box(
   "Two writers with different records",
   [Let Alice settle a Pool5 input on the Spine. Imagine that she now presents a second spend directly to an independent Pool5 consumer. Which account would tell that consumer about the first spend? The daemon's ledger lives outside Pool5. A probe in the other direction can observe a prior spend on Solana, yet it acquires no lock against a later one. A system allowing both writers needs a common authority for spending or an exclusive handoff between them.],
-  src: "dreggfi-devnetd.rs · check_inputs_unspent · apply_joinsplit_outputs",
+  src: "dreggfi-devnetd.rs (revision 30062aeaf) · check_inputs_unspent · apply_joinsplit_outputs",
 )
 
 The Spine has a further interval between asserting a tip and finalizing it. The daemon tries an earlier finalization when it asserts again. A quiet market needs someone to act after the deadline and deal with open challenges. Claiming an outbox payment adds a proof and a funded submitter. #link(<ch-operations>)[Chapter 22] follows those obligations across restarts.

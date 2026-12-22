@@ -164,7 +164,7 @@ use the individual discovery primitive. Transfers always use the pair.
 This change separates discovery from placement. A transfer from L1 to
 Spine can survive a competing Spine append if the input tests still pass.
 An append that changes an input association root can require fresh
-evidence. The [relay](../../dreggference/crates/dreggference-node/src/bin/dreggfi-devnetd.rs)
+evidence. The relay (`dreggfi-devnetd.rs` at revision `30062aeaf`)
 keeps the input and spent checks in force. The web wallet relies on the
 daemon for the snapshot. Membership alone cannot establish finality,
 and the Spine mirror cannot enforce the spent set on Solana.

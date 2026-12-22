@@ -124,7 +124,7 @@ name = "emit-pool5"
 root = "EmitPool5"
 
 # The Flappy DREGGon run attestation circuit (Dreggference.FlappyRunSlabEmit) that
-# flappy-dreggon/wasm and dreggfi-devnetd load:
+# flappy-dreggon/wasm loads:
 # `emit-flappy-run ../flappy-dreggon/wasm/descriptors/flappy_run_v1.slbc`.
 [[lean_exe]]
 name = "emit-flappy-run"

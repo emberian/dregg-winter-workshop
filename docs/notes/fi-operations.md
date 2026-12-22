@@ -1,5 +1,9 @@
 # Operating DreggFi on Solana Devnet and Ethereum Sepolia
 
+**Retired, 2026-12-22.** Both demos are wound down and nothing below is deployed. `dreggfi-devnetd`, `fi-stack`,
+`reach-bridge`, `relay-guard`, `dreggference-p3` and the `dreggfi-*` units this runbook drives were removed; read it
+beside revision `30062aeaf`, which has the relay and units, or `818992368`, which also has the Ethereum prover.
+
 [Application](https://fi-demo.dregg.pro/) · [Native buyer](buy-confidential.md) · [Encrypted worker](confidential-operator.md) · [Collection and recovery](inference-sponsor.md)
 
 All amounts use test assets. Choose a settlement network in the header.
@@ -13,9 +17,9 @@ and Fiat–Shamir soundness for that profile are still under study.
 stopped and disabled, and `4wrNL…`, `BjY7R…` and all five verifier keys are closed. The rent went
 back to `B1HbyyXjJoh2xmh3VjBAnUBwHtn1kUwNkU9Ma5S9tsmY`, which holds 52.43 SOL for the next
 deployment ([record](devnet-reclaim-2026-12-22.md)). `ops/network/devnet.json` names no Solana
-deployment until then. The Sepolia contracts are unchanged. The Solana addresses, transactions and
-steps below are the record of that deployment, except `fi-stack deploy`, whose Devnet steps are in
-git before this date and whose [localnet.json](../../dreggference/web/ops/network/localnet.json) form still runs.
+deployment until then. The Solana addresses, transactions and
+steps below are the record of that deployment. The Sepolia contracts were wound down the same day
+([record](sepolia-winddown-2026-12-22.md)).
 
 ## What a visitor can use
 
@@ -273,7 +277,7 @@ exit 0 and leave its output; the first failure stops the run, and a run is
 repeated into a new directory, never resumed. `RUN/deploy-deploy.json`
 records every step's command, status and output digest. The same steps
 rehearse against a local validator with
-[localnet.json](../../dreggference/web/ops/network/localnet.json), which
+`localnet.json`, which
 also runs one deposit, one JoinSplit with a public withdrawal and one
 PayWord close (`dreggfi-devnetd journeys`) and rebuilds a relay ledger
 from the pool's logs alone (`dreggfi-devnetd rebuild`).

@@ -3,7 +3,7 @@
 //!
 //! The supervisor listens on loopback only: buyers on `--port`, the Solana
 //! sponsor on `--sponsor-port`. Remote callers reach it through
-//! `reach-bridge serve` (dreggference-node), which publishes the worker's
+//! an iroh bridge, which publishes the worker's
 //! iroh endpoint and carries each stream to one of these ports; see the
 //! runbook's "Reaching a worker". `--origin` names the sites whose pages may
 //! open the inference streams.
@@ -552,7 +552,7 @@ struct Attachment {
 }
 /// The loopback listener a connection arrived on. The supervisor never
 /// listens elsewhere and never looks at a caller's address: remote callers
-/// arrive through `reach-bridge serve`, whose endpoint is the worker's
+/// arrive through an iroh bridge, whose endpoint is the worker's
 /// public identity, and the bridge in front of the sponsor port admits only
 /// the sponsor's endpoint key. What a buyer can do is what its funded grant
 /// and lease nonce allow; what the sponsor can do, its signature.

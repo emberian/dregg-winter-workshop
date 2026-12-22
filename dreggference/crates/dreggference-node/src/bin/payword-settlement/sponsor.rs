@@ -448,7 +448,7 @@ pub fn main(args: &[String]) -> Result<(), String> {
     lock.try_lock().map_err(|_| "sponsor already running")?;
     let deployment = Deployment::from_env()?;
     let url = if helius {
-        super::helius::helius_endpoint()?
+        dreggference_node::helius::helius_endpoint()?
     } else {
         rpc.unwrap_or_else(|| deployment.rpc.clone())
     };

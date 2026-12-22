@@ -4,7 +4,7 @@
 //! One network description for every role of a stack, schema
 //! `dreggfi-network/1` (`dreggference/web/ops/network/*.json`).
 //!
-//! `fi-stack` starts the processes of the `stack` section and gives each
+//! Whoever starts the processes of the `stack` section gives each
 //! child `DREGG_NETWORK` (the absolute path of the description) and `FI_RUN`
 //! (the run directory). A role reads the sections that concern it through
 //! [`Description::from_env`]. Without `DREGG_NETWORK` a role behaves as it
@@ -13,11 +13,9 @@
 //! String values may contain `${RUN}` (the run directory), `${BIN}` (the
 //! directory of the running executable) and `${NAME}` (an environment
 //! variable). A section is resolved when it is read, and a variable with no
-//! value is an error there. [`Description::resolved`] reads every section
-//! but `deploy`, whose variables (a source tree, a toolchain, keys) exist
-//! only on the host that deploys.
+//! value is an error there. [`Description::resolved`] reads every section.
 //!
-//! This module owns the reader, the variables, `stack`, `deploy` and
+//! This module owns the reader, the variables, `stack` and
 //! `market.model`.
 //! The other keys of `market` (ledger, scope, asset, clock, schedule,
 //! roster) are read by the market code from [`Description::section`].
@@ -89,37 +87,6 @@ pub struct Process {
 #[serde(deny_unknown_fields)]
 struct Stack {
     processes: Vec<Process>,
-}
-
-/// One entry of `deploy.steps`: a command run once, to completion, by
-/// `fi-stack deploy`.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Step {
-    pub name: String,
-    /// The invocation of `fi-stack deploy` that runs this step (`deploy`
-    /// unless named): a deployment that waits for an outside action, such
-    /// as an owner signing transactions, continues in a later phase.
-    #[serde(default = "default_phase")]
-    pub phase: String,
-    pub exe: PathBuf,
-    #[serde(default)]
-    pub args: Vec<String>,
-    #[serde(default)]
-    pub env: BTreeMap<String, String>,
-    /// A file the step must leave non-empty when it exits 0.
-    #[serde(default)]
-    pub creates: Option<PathBuf>,
-}
-
-fn default_phase() -> String {
-    "deploy".into()
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Deploy {
-    steps: Vec<Step>,
 }
 
 impl Description {
@@ -240,39 +207,9 @@ impl Description {
             .transpose()
     }
 
-    /// The whole description with every variable replaced, `deploy` as written.
+    /// The whole description with every variable replaced.
     pub fn resolved(&self) -> Result<Value, String> {
-        let mut root = self.root.clone();
-        let deploy = root.as_object_mut().and_then(|o| o.remove("deploy"));
-        let mut out = self
-            .resolve(&root, "")
-            .map_err(|e| e.trim_start_matches('.').to_owned())?;
-        if let (Some(deploy), Some(o)) = (deploy, out.as_object_mut()) {
-            o.insert("deploy".into(), deploy);
-        }
-        Ok(out)
-    }
-
-    /// The `deploy.steps` of `phase`, in the order written, resolved.
-    pub fn deploy(&self, phase: &str) -> Result<Vec<Step>, String> {
-        let Some(deploy) = self.section("deploy")? else {
-            return Ok(Vec::new());
-        };
-        let deploy: Deploy = serde_json::from_value(deploy).map_err(|e| format!("deploy: {e}"))?;
-        for (i, s) in deploy.steps.iter().enumerate() {
-            if s.name.is_empty()
-                || !s.name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-            {
-                return Err(format!("deploy: invalid step name {:?}", s.name));
-            }
-            if deploy.steps[..i].iter().any(|t| t.name == s.name) {
-                return Err(format!("deploy: duplicate step {}", s.name));
-            }
-            if !s.exe.is_absolute() || s.creates.as_ref().is_some_and(|f| !f.is_absolute()) {
-                return Err(format!("deploy: {} needs absolute exe and creates paths", s.name));
-            }
-        }
-        Ok(deploy.steps.into_iter().filter(|s| s.phase == phase).collect())
+        self.resolve(&self.root, "").map_err(|e| e.trim_start_matches('.').to_owned())
     }
 
     /// `stack.processes` in an order that starts each process after the
@@ -434,37 +371,5 @@ mod tests {
         assert!(check(r#"{"name":"a","exe":"/x","shell":"sh -c"}"#).contains("unknown field"));
         let path = write(dir.path(), r#"{"schema":"other/1","network":"t"}"#);
         assert!(Description::read(&path, None).is_err());
-    }
-
-    #[test]
-    fn deploy_steps_resolve_only_when_deploying_and_split_by_phase() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = write(
-            dir.path(),
-            r#"{"schema":"dreggfi-network/1","network":"t","deploy":{"steps":[
-                {"name":"a","exe":"${FI_TEST_DEPLOY_TREE_UNSET}/x","creates":"${RUN}/a"},
-                {"name":"b","phase":"verify","exe":"/bin/true"}]}}"#,
-        );
-        let d = Description::read(&path, Some(dir.path())).unwrap();
-        assert!(d.resolved().is_ok(), "deploy variables are not needed to read the rest");
-        assert!(d.deploy("deploy").unwrap_err().contains("FI_TEST_DEPLOY_TREE_UNSET"));
-        let verify = d.deploy("verify").unwrap_err();
-        assert!(verify.contains("FI_TEST_DEPLOY_TREE_UNSET"), "the whole section resolves");
-        let path = write(
-            dir.path(),
-            r#"{"schema":"dreggfi-network/1","network":"t","deploy":{"steps":[
-                {"name":"a","exe":"/x","creates":"${RUN}/a"},{"name":"b","phase":"verify","exe":"/y"}]}}"#,
-        );
-        let d = Description::read(&path, Some(dir.path())).unwrap();
-        let steps = d.deploy("deploy").unwrap();
-        assert_eq!(steps.len(), 1);
-        assert_eq!(steps[0].creates.as_deref(), Some(dir.path().join("a").as_path()));
-        assert_eq!(d.deploy("verify").unwrap()[0].exe, PathBuf::from("/y"));
-        let dup = write(
-            dir.path(),
-            r#"{"schema":"dreggfi-network/1","network":"t","deploy":{"steps":[
-                {"name":"a","exe":"/x"},{"name":"a","exe":"/x","phase":"verify"}]}}"#,
-        );
-        assert!(Description::read(&dup, None).unwrap().deploy("deploy").unwrap_err().contains("duplicate"));
     }
 }

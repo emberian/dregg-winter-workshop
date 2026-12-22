@@ -1,6 +1,4 @@
 //! Explicit signed driver, independent of paid-inference and the daemon.
-#[path = "devnet/helius.rs"]
-mod helius;
 #[path = "payword-settlement/sponsor.rs"]
 mod sponsor;
 // The supervisor's half of the sponsor routes runs in dreggference-lease;
@@ -75,7 +73,7 @@ fn build_prefix(root: &str, input: &str, output: &str) -> Result<(), String> {
 
 fn connection(rpc: &str) -> Result<RpcChainClient, String> {
     let url = if rpc == "--helius" {
-        helius::helius_endpoint()?
+        dreggference_node::helius::helius_endpoint()?
     } else {
         rpc.into()
     };

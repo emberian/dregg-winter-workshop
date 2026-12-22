@@ -250,7 +250,7 @@ pub fn push_entry(out: &mut alloc::vec::Vec<u8>, kind: u8, bytes: &[u8]) -> Opti
 }
 
 /// Where an iroh endpoint is reached: kinds [`kind::IROH_ID`], [`kind::IROH_RELAY`] and
-/// [`kind::UDP`] of an entry list, and the text a provider directory, `reach-bridge` and
+/// [`kind::UDP`] of an entry list, and the text a provider directory and
 /// `market-node` read and write:
 ///
 /// `iroh://ID[@IP:PORT[,IP:PORT]...][?relay=URL[&relay=URL]...]`

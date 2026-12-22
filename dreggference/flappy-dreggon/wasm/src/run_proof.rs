@@ -400,7 +400,7 @@ impl SealedRunProof {
         })
     }
 
-    /// Canonical replay-prevention nullifier for bounty settlement on `dreggfi-devnetd`:
+    /// Canonical replay-prevention nullifier for bounty settlement:
     /// `TurboSHAKE256("FLAPPY_DREGGON/BOUNTY_NF/v1" || bounty_app_tag || dungeon_root || input_tape_commit || run_attestation_digest)`.
     pub fn bounty_nullifier(&self) -> [u8; 32] {
         let mut h = TurboShake256::new(TS256_DOMAIN);

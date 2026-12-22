@@ -14,16 +14,8 @@ name = "dreggference-node"
 path = "src/main.rs"
 
 [[bin]]
-name = "dreggfi-devnetd"
-path = "src/bin/dreggfi-devnetd.rs"
-
-[[bin]]
 name = "market-node"
 path = "src/bin/market-node.rs"
-
-[[bin]]
-name = "fi-stack"
-path = "src/bin/fi-stack.rs"
 
 [dependencies]
 http-body-util = "0.1"
@@ -106,9 +98,6 @@ wincode = "0.6.3"
 zeroize = "1"
 
 [features]
-# Optional paired D6 association verifier. The daemon additionally requires
-# a startup opt-in and an eligible D12 direct settlement configuration.
-pool5-pair-lab = []
 # In-process Agave SBF VM backend (`chain::LiteSvmChainClient`, `drive_dispute58_on_litesvm`) for
 # tests and local harnesses. Off by default: the release node binary does not link the simulator.
 litesvm-harness = ["dep:litesvm", "dep:solana-account", "dep:solana-clock", "dep:solana-program-runtime"]

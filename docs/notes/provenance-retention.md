@@ -34,7 +34,7 @@ currently retains association records as objects. The example devnet record
 alone encodes to 2,951 bytes of compact JSON, with length depending on its
 indices. The binary subtotal is not a heap measurement.
 
-The [daemon](../../dreggference/crates/dreggference-node/src/bin/dreggfi-devnetd.rs)
+The retired daemon (`dreggfi-devnetd.rs` at revision `30062aeaf`)
 inserts each mirrored leaf into its clean tree. Its JoinSplit relay checks
 two linked proofs in Both mode at the **current** association roots of
 the input tree. A still-accepted pool root cannot make a stale association

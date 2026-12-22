@@ -8,7 +8,7 @@
 //!   interactive demonstrations and latency benchmarking.
 //! - Adversarial Fog-of-War withholding requires hosting `DungeonKeeper` outside the player's
 //!   browser, and real bounty settlement MUST verify exported `FDRP0002` proofs on an independent
-//!   relying party (such as `dreggfi-devnetd` `POST /v1/flappy/bounty`).
+//!   relying party.
 #![deny(warnings)]
 
 pub mod causal_vole;

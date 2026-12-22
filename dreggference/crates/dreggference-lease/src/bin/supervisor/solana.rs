@@ -7,7 +7,7 @@
 //! lowercase hexadecimal digits (`payword-settlement sponsor --check` prints
 //! it). Every request on a sponsor route must be signed by it. The routes
 //! are served on the supervisor's sponsor port, which only the sponsor's
-//! own bridge endpoint reaches (`reach-bridge serve ... --allow`).
+//! own bridge endpoint reaches.
 //!
 //! The [desk](dreggference_lease::sponsor) lists prepared claims and accepts
 //! the sponsor's report of a submitted one. A report is a request to look:

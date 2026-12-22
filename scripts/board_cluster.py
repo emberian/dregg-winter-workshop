@@ -9,7 +9,7 @@ import subprocess
 import time
 
 TARGETS = {'hbox': 'lanes/dww-shared-gate/target', 'persvati': 'mdpool/dww-shared-target'}
-TOOLS = ('cargo', 'rustc', 'lake', 'lean', 'panzk-fp-pcs-emit', 'forge', 'anvil', 'dreggfi-devnetd',
+TOOLS = ('cargo', 'rustc', 'lake', 'lean', 'panzk-fp-pcs-emit', 'forge', 'anvil',
          'panzk-spined', 'pqtlsn-sol', 'minidregg-host-', 'dreggcloud-hous', 'dreggcloud-nota')
 
 

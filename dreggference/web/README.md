@@ -658,15 +658,11 @@ native verifier and staged Osaka verification.
 
 ## Public demo network
 
-The [gateway](../crates/dreggference-lease/src/bin/gateway.rs) serves the web build, map and game on the workhorse behind Caddy. Wallet requests go to the hbox devnet daemon. The separate read-only model route goes to persvati over the private network. The gateway rejects PayWord, inference and Ethereum POSTs. The [Linux relay guard](../crates/dreggference-lease/src/bin/relay-guard.rs) waits for an existing relay process to exit before taking over an operator-pinned installation.
-
-Run `cargo test -p dreggference-lease --bin gateway --bin model-status --bin relay-guard` on Linux from the workspace root. These tests use temporary files, a copied `sleep` executable and loopback listeners. They need no deployed service, wallet or model.
-
-The Solana relay and its unit were retired on 2026-12-22, when the Pool5 deployment on Devnet was closed. `dreggfi-devnetd serve` runs the relay of a described deployment, and `relay-guard --check` inspects an installation of it: `relay.sha256` must contain one GNU `sha256sum` entry for the daemon.
-
-On persvati install the [model-status binary](../crates/dreggference-lease/src/bin/model-status.rs) under `~/.local/lib/dreggfi-demo/` and [the user unit](ops/dreggfi-model.service) under `~/.config/systemd/user/`. It listens on 127.0.0.1:47922; `dreggfi-worker-reach@status` publishes it to the gateway. Configure `~/.config/dreggfi-demo/model.env` with the absolute pinned GGUF path in `DREGG_BONSAI_2B_GGUF` and a dedicated absolute demo heartbeat path in `DEMO_PUBLIC_STATUS`. Enable with `systemctl --user enable --now dreggfi-model`. Only a native client running a deliberately public demo should set `DREGG_INFERENCE_STATUS` to that same path. Never share a wallet journal or use a personal session. A stopped client should report offline or disappear from the display after 60 seconds.
-
-Check `/v1/status` for the Solana pool and current slot and `/v1/inference/status` for the independent model check. A file match makes no claim about an active worker, a funded lease or successful verification. The browser uses the native heartbeat for display only. The gateway carries no inference payloads.
+The public demo was retired on 2026-12-22 ([Solana](../../docs/notes/devnet-reclaim-2026-12-22.md),
+[Ethereum](../../docs/notes/sepolia-winddown-2026-12-22.md)). Its relay, stack launcher, iroh bridge and service units
+were removed; they can be read at revision `30062aeaf`. The [gateway](../crates/dreggference-lease/src/bin/gateway.rs)
+still serves a site and forwards to the upstreams its description names. Run
+`cargo test -p dreggference-lease --bin gateway --bin model-status` from the workspace root.
 
 ## Solana² wallet
 

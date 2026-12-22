@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The paid journey on the local stack, as separate processes.
 //!
-//! `fi-stack up` starts the roles of `dreggference/web/ops/network/local.json`
-//! (a funding peer and an operator). This test then runs the buyer and the
+//! The test starts the roles of `dreggference/web/ops/network/local.json`
+//! (a funding peer and an operator), then runs the buyer and the
 //! settlement commands of `market-node` as child processes and reads what
 //! they print and retain. Nothing here needs a GPU or the 429 MB registered
 //! model: the description selects the generated four-layer model, and every
@@ -12,7 +12,7 @@
 //!
 //! The steps, and what each stands in for on a public network:
 //!
-//! 1. **Bring-up.** `fi-stack` starts `funding-peer` and `operator` on
+//! 1. **Bring-up.** The test starts `funding-peer` and `operator` on
 //!    loopback iroh endpoints of one host. Deployed, each role is its own
 //!    systemd unit on its own machine, and the operator's `provider` entry
 //!    reaches buyers through a roster. Here the test copies that entry to
@@ -58,7 +58,11 @@
 //! workshop constants of the description.
 #![cfg(unix)]
 
-use dreggference_node::{paid_service::PaidModel, receipt_pq::ReceiptPqKey};
+use dreggference_node::{
+    network::{self, Description, Process},
+    paid_service::PaidModel,
+    receipt_pq::ReceiptPqKey,
+};
 use dreggference_wire::dregg_id::ed448::Ed448SigningKey;
 use dreggference_sdk::{
     calltree_delivery::issuer::notice, dreggfi_router::local_market::LocalMarket,
@@ -70,12 +74,15 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    thread::JoinHandle,
     time::{Duration, Instant},
 };
 
 pub(crate) const NODE: &str = env!("CARGO_BIN_EXE_market-node");
-pub(crate) const STACK: &str = env!("CARGO_BIN_EXE_fi-stack");
 pub(crate) const GRANT: &str = env!("CARGO_BIN_EXE_market-grant");
 pub(crate) const LOCAL: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -201,93 +208,189 @@ pub(crate) fn provision(dir: &Path) -> ReceiptPqKey {
     ReceiptPqKey::from_ed448(&Ed448SigningKey::from_seed(seed))
 }
 
-/// A running `fi-stack up`. Dropping it stops the stack through the one
-/// process this test started and holds.
+/// The roles of a description's `stack` section, started in order by this test and stopped when
+/// dropped. A role that exits by itself stops the others.
 pub(crate) struct Stack {
-    child: Child,
+    stop: Arc<AtomicBool>,
+    supervisor: Option<JoinHandle<i32>>,
     lines: Arc<Mutex<Vec<String>>>,
     pub(crate) errors: Arc<Mutex<String>>,
 }
 
+/// `description` with `${BIN}` replaced by the directory of the built `market-node`: the reader
+/// takes the directory of the running executable, which is this test's.
+pub(crate) fn beside_node(description: &Path, dir: &Path) -> PathBuf {
+    let bin = Path::new(NODE).parent().unwrap();
+    let text = fs::read_to_string(description).unwrap().replace("${BIN}", text(bin));
+    fs::create_dir_all(dir).unwrap();
+    let path = dir.join("network.json");
+    fs::write(&path, text).unwrap();
+    path
+}
+
 impl Stack {
     pub(crate) fn up(description: &Path, run: &Path) -> Self {
-        let mut child = base(STACK)
-            .arg("up")
-            .arg(description)
-            .arg(run)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let lines = Arc::new(Mutex::new(Vec::new()));
+        let description = beside_node(description, &run.with_extension("network"));
+        let description = Description::read(&description, Some(run)).unwrap();
+        let processes = description.stack().unwrap();
+        assert!(!processes.is_empty(), "no stack.processes");
+        fs::create_dir(run).unwrap();
+        fs::create_dir(run.join("logs")).unwrap();
+        let (stop, lines) = (Arc::new(AtomicBool::new(false)), Arc::new(Mutex::new(Vec::new())));
         let errors = Arc::new(Mutex::new(String::new()));
-        let (out, sink) = (child.stdout.take().unwrap(), lines.clone());
-        std::thread::spawn(move || {
-            for line in BufReader::new(out).lines().map_while(Result::ok) {
-                sink.lock().unwrap().push(line);
+        let run = run.to_owned();
+        let (halt, said, failed) = (stop.clone(), lines.clone(), errors.clone());
+        let supervisor = std::thread::spawn(move || {
+            let mut running = Vec::new();
+            let ended = supervise(&processes, &description, &run, &mut running, &halt, &said);
+            for (role, child) in running.iter_mut().rev() {
+                if matches!(child.try_wait(), Ok(None)) {
+                    // SAFETY: the pid is a live child of this process that has not been waited for.
+                    unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+                    let deadline = Instant::now() + Duration::from_secs(10);
+                    while matches!(child.try_wait(), Ok(None)) && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                said.lock().unwrap().push(format!("stopped {role}"));
+            }
+            match ended {
+                Ok(()) => 0,
+                Err(error) => {
+                    *failed.lock().unwrap() = error;
+                    1
+                }
             }
         });
-        let (mut err, sink) = (child.stderr.take().unwrap(), errors.clone());
-        std::thread::spawn(move || {
-            let mut text = String::new();
-            let _ = err.read_to_string(&mut text);
-            *sink.lock().unwrap() = text;
-        });
-        Self {
-            child,
-            lines,
-            errors,
-        }
+        Self { stop, supervisor: Some(supervisor), lines, errors }
     }
 
     pub(crate) fn lines(&self) -> Vec<String> {
         self.lines.lock().unwrap().clone()
     }
 
-    /// Wait for a printed line, or for the supervisor to exit.
+    /// Wait for a recorded line, or for the stack to end.
     pub(crate) fn wait_line(&mut self, prefix: &str, limit: Duration) -> Result<String, Option<i32>> {
         let deadline = Instant::now() + limit;
         loop {
+            let ended = self.supervisor.as_ref().is_none_or(JoinHandle::is_finished);
             if let Some(line) = self.lines().into_iter().find(|l| l.starts_with(prefix)) {
                 return Ok(line);
             }
-            if let Some(status) = self.child.try_wait().unwrap() {
-                // The reader threads finish with the pipes.
-                std::thread::sleep(Duration::from_millis(200));
-                if let Some(line) = self.lines().into_iter().find(|l| l.starts_with(prefix)) {
-                    return Ok(line);
-                }
-                return Err(status.code());
+            if ended {
+                return Err(self.supervisor.take().and_then(|s| s.join().ok()));
             }
             assert!(
                 Instant::now() < deadline,
-                "fi-stack printed no {prefix:?} line within {limit:?}: {:?}",
+                "the stack recorded no {prefix:?} line within {limit:?}: {:?}",
                 self.lines()
             );
             std::thread::sleep(Duration::from_millis(20));
         }
     }
 
-    /// Ask the supervisor to stop and return its exit code.
+    /// Wait for the stack to end by itself and return its exit code.
+    fn ended(&mut self, limit: Duration) -> Option<i32> {
+        let deadline = Instant::now() + limit;
+        while self.supervisor.as_ref().is_some_and(|s| !s.is_finished()) {
+            assert!(Instant::now() < deadline, "the stack did not end within {limit:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        self.supervisor.take().and_then(|s| s.join().ok())
+    }
+
+    /// Stop every role and return 0, or 1 if one had failed.
     pub(crate) fn stop(&mut self) -> Option<i32> {
-        // SAFETY: the pid is this test's own unwaited child.
-        unsafe { libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM) };
-        wait_within(&mut self.child, Duration::from_secs(30), "fi-stack stop").code()
+        self.stop.store(true, Ordering::SeqCst);
+        self.ended(Duration::from_secs(30))
     }
 }
 
 impl Drop for Stack {
     fn drop(&mut self) {
-        if matches!(self.child.try_wait(), Ok(None)) {
-            // SAFETY: as in `stop`.
-            unsafe { libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM) };
-            let deadline = Instant::now() + Duration::from_secs(30);
-            while matches!(self.child.try_wait(), Ok(None)) && Instant::now() < deadline {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(supervisor) = self.supervisor.take() {
+            let _ = supervisor.join();
+        }
+    }
+}
+
+/// Start each role once the roles it names in `after` have written their ready files, then wait
+/// for `halt` or for a role to exit.
+fn supervise(
+    processes: &[Process],
+    description: &Description,
+    run: &Path,
+    running: &mut Vec<(String, Child)>,
+    halt: &AtomicBool,
+    said: &Mutex<Vec<String>>,
+) -> Result<(), String> {
+    let say = |line: String| said.lock().unwrap().push(line);
+    let deadline = Instant::now() + Duration::from_secs(600);
+    // `None` while everything runs, `Some` once the stack is to end.
+    let over = |running: &mut Vec<(String, Child)>| {
+        if halt.load(Ordering::SeqCst) {
+            return Some(Ok(()));
+        }
+        running.iter_mut().find_map(|(name, child)| match child.try_wait().unwrap() {
+            Some(status) if status.success() => Some(Ok(())),
+            Some(status) => Some(Err(format!("{name} failed ({status})"))),
+            None => None,
+        })
+    };
+    let ready = |file: &Path| fs::metadata(file).is_ok_and(|m| m.is_file() && m.len() > 0);
+    let file_of = |name: &str| {
+        processes.iter().find(|p| p.name == name).and_then(|p| p.ready_file.clone())
+    };
+    let starts = processes.iter().map(|p| (p.after.clone(), Some(p)));
+    let last = processes.iter().filter(|p| p.ready_file.is_some()).map(|p| p.name.clone()).collect();
+    for (awaited, start) in starts.chain([(last, None)]) {
+        for name in awaited {
+            let file = file_of(&name).ok_or("a role waits for one without a ready file")?;
+            while !ready(&file) {
+                if let Some(ended) = over(running) {
+                    return ended;
+                }
+                if Instant::now() >= deadline {
+                    return Err(format!("{name} did not become ready"));
+                }
                 std::thread::sleep(Duration::from_millis(20));
             }
-            let _ = self.child.kill();
-            let _ = self.child.wait();
         }
+        let Some(p) = start else { break };
+        let log = fs::File::create(run.join("logs").join(format!("{}.log", p.name))).unwrap();
+        let child = base(text(&p.exe))
+            .args(&p.args)
+            .envs(&p.env)
+            .env(network::ENV, description.path())
+            .env(network::RUN_ENV, run)
+            .current_dir(run)
+            .stdout(log.try_clone().unwrap())
+            .stderr(log)
+            .spawn()
+            .map_err(|e| format!("start {}: {e}", p.name))?;
+        say(format!("started {} pid {}", p.name, child.id()));
+        running.push((p.name.clone(), child));
+    }
+    let roles: Vec<_> = processes
+        .iter()
+        .zip(running.iter())
+        .map(|(p, (_, child))| {
+            serde_json::json!({
+                "name": p.name, "pid": child.id(), "exe": p.exe, "args": p.args,
+                "ready_file": p.ready_file, "log": run.join("logs").join(format!("{}.log", p.name)),
+            })
+        })
+        .collect();
+    fs::write(run.join("stack.json"), serde_json::json!({ "processes": roles }).to_string()).unwrap();
+    say(format!("up {} stack", description.name()));
+    loop {
+        if let Some(ended) = over(running) {
+            return ended;
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -427,17 +530,14 @@ pub fn funded_signed_replay_purchase_settles_on_the_local_stack() {
     let operator_key = provision(&tmp.path().canonicalize().unwrap().join("owner"));
 
     // The description is complete: every variable in every section resolves.
-    let check = base(STACK)
-        .args(["check", LOCAL, text(&run)])
-        .env("FI_WEB_ROOT", tmp.path())
-        .output()
-        .unwrap();
-    let listed = String::from_utf8(check.stdout).unwrap();
-    assert!(check.status.success(), "{listed}");
-    assert!(listed.contains("process funding-peer after []"), "{listed}");
-    assert!(
-        listed.contains("process operator after [\"funding-peer\"]"),
-        "{listed}"
+    std::env::set_var("FI_WEB_ROOT", tmp.path());
+    let local = beside_node(Path::new(LOCAL), &tmp.path().join("check"));
+    let local = Description::read(&local, Some(&run)).unwrap();
+    local.resolved().unwrap();
+    let order: Vec<_> = local.stack().unwrap().into_iter().map(|p| (p.name, p.after)).collect();
+    assert_eq!(
+        order,
+        [("funding-peer".into(), vec![]), ("operator".into(), vec!["funding-peer".to_owned()])]
     );
 
     // 1. Bring-up. The operator loses its first response and its first
@@ -457,7 +557,7 @@ pub fn funded_signed_replay_purchase_settles_on_the_local_stack() {
     let mut stack = Stack::up(&cut_description, &run);
     if let Err(code) = stack.wait_line("up local ", Duration::from_secs(300)) {
         panic!(
-            "fi-stack exited with {code:?}: {:?}\n{}\noperator log:\n{}",
+            "the stack ended with {code:?}: {:?}\n{}\noperator log:\n{}",
             stack.lines(),
             stack.errors.lock().unwrap(),
             fs::read_to_string(run.join("logs/operator.log")).unwrap_or_default()
@@ -806,9 +906,7 @@ fn stack_stops_the_other_roles_when_one_fails() {
         .wait_line("started idle pid ", Duration::from_secs(30))
         .unwrap();
     let pid: u32 = idle.split_whitespace().nth(3).unwrap().parse().unwrap();
-    let status = wait_within(&mut stack.child, Duration::from_secs(60), "fi-stack");
-    assert_eq!(status.code(), Some(1));
-    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(stack.ended(Duration::from_secs(60)), Some(1));
     let lines = stack.lines();
     assert!(lines.contains(&"stopped idle".to_owned()), "{lines:?}");
     assert!(!alive(pid), "idle role {pid} outlived its supervisor");

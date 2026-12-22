@@ -1697,7 +1697,7 @@ fn print_identity(
 /// `register-node-id` key flags, the endpoint record's entries, `--model-id N`; any other flags
 /// are `register-model`'s and are used only when the model record is absent. The record names a
 /// confidential worker's `--offer-url https://…` with one or more `--session-url wss://…`, any
-/// `--route iroh://…` (an iroh route, as `reach-bridge serve` or a `market-node` operator's
+/// `--route iroh://…` (an iroh route, as a `market-node` operator's
 /// `provider` file prints it, where buyers on a registry roster reach the operator), or both.
 fn cmd_enrol(rpc: &mut RpcChainClient, program_id: Address, p: &mut ArgParser) -> Result<(), String> {
     use dreggference_wire::operator_endpoint::{kind, push_entry};

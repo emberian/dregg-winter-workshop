@@ -327,7 +327,7 @@ fn agent_buys_its_thought_on(network: Network) {
             let mut stack = Stack::up(Path::new(LOCAL), &run);
             if let Err(code) = stack.wait_line("up local ", Duration::from_secs(300)) {
                 panic!(
-                    "fi-stack exited with {code:?}: {:?}\n{}",
+                    "the stack ended with {code:?}: {:?}\n{}",
                     stack.lines(),
                     stack.errors.lock().unwrap()
                 );

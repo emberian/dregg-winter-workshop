@@ -393,7 +393,7 @@ The browser installs [`window.cipherclerk`](src/cipherclerk.ts). Its route names
 | `inferenceStatus()` | Read `GET /v1/inference/status`. No channel payment is issued. |
 | `pickupReceipt(token)` | Explicit direct retrieval of a deferred onion reply from the configured daemon. Pass only the 64 lowercase hex characters in `pickup_token`. |
 
-A direct pickup reveals the token to the daemon and can link the connection to the original operation. Use it only if this disclosure is acceptable. Keep the token private. The [daemon](../crates/dreggference-node/src/bin/dreggfi-devnetd.rs) holds at most 256 deferred receipts in memory. A missing token gives no evidence about settlement. On success inspect the inner `http_status` and `body` even when pickup itself returned HTTP 200.
+A direct pickup reveals the token to the daemon and can link the connection to the original operation. Use it only if this disclosure is acceptable. Keep the token private. The relay holds at most 256 deferred receipts in memory. A missing token gives no evidence about settlement. On success inspect the inner `http_status` and `body` even when pickup itself returned HTTP 200.
 
 Run `node scripts/bridge-check.mjs` from this directory to check browser dispatch against an in-process transport without sending requests.
 

@@ -227,7 +227,7 @@ The relayer side of the path is `OnionBlindRelayerIngress` in the DreggFi router
 
 `decode_onion_blind_frame` validates everything that sizes an allocation before any handler runs. It checks the magic, the route byte, and the mode byte (only `180 B` and `276 B` tickets are accepted). It requires the reply length to lie between `20` and `2,048` bytes and the request length to match the decrypted payload exactly. Finally it checks that the ticket's cohort identifier equals the forward packet's, so a ticket lifted from one cohort cannot steer a reply into another. Replays are caught across ticks by a sliding ring. The gateway records a `TurboSHAKE` digest of `("DRG/ONION-WS-DEDUP/v1", tick, cohort, sealed bytes)` for every worker-sealed payload, keeps `ONION_REPLAY_WINDOW_TICKS = 64` ticks of history, caps each tick at `4,096` digests, and rejects anything older than the window outright. A full round trip, `process_blind_3hop`, unwraps three hops, calls the handler, pads, seals into the ticket, and routes the reply back through $R_3 -> R_2 -> R_1$.
 
-In `dreggfi-devnetd` an answer that exceeds the available reply body produces a `deferred_receipt` with a pickup token. The caller must retrieve the full object separately. The bounded response cache lives in memory. Save the returned material before a restart and protect the pickup route separately.
+In the retired Devnet relay an answer that exceeds the available reply body produces a `deferred_receipt` with a pickup token. The caller must retrieve the full object separately. The bounded response cache lives in memory. Save the returned material before a restart and protect the pickup route separately.
 
 == Paying relays without naming the client
 
@@ -365,7 +365,7 @@ The response is read today from the disclosed server secret. The witnessed-call 
 
 #counterexample-box("Checking a payment claim", [
   A maker's `PqtlsnFiatPaymentSpec` fixes a request, a status, a reference, a recipient IBAN hash, a currency and minimum cents. The SDK's `verify_fiat_payment_receipt` verifies the receipt under the pinned seats and reads those fields from the response the receipt opens. The daemon's fiat handler takes the same receipt bytes and reads the payment facts from them, where it once compared values its caller submitted. Its proceeds appear in the local Spine mirror. Check the recipient's actual spend path before calling the payment collected.
-], src: "dreggference-sdk/src/{dreggfi_router,pqtlsn_https}.rs · dreggference-node/src/bin/dreggfi-devnetd.rs")
+], src: "dreggference-sdk/src/{dreggfi_router,pqtlsn_https}.rs")
 
 == Operator identity and evidence after rotation
 
