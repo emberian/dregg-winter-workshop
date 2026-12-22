@@ -1,9 +1,11 @@
+import Dsig.Tactics.StdAxioms
+import Dsig.Tooth
 import Dsig.Crypto.OuterLabHvzk
 
 /-!
 # `Dsig.Crypto.Phi71LnpLiteZk` — trace-only binary proof over `Z_p[X]/Phi_71` and its HVZK
 
-Ring `R = Z_p[X]/Phi_71(X)`, `p = 2^61 - 1`, power-basis coefficients `c_0..c_69`. Everything is
+Ring `R = Z_p[X]/Phi_71(X)`, `p = 2^61 - 2^54 + 1`, power-basis coefficients `c_0..c_69`. Everything is
 proven over `Int` (an `Int` identity implies the identity modulo `p`). Coefficient vectors are
 `Nat → Int`; only indices `< 70` (`< 71` for cyclic vectors) are read.
 
@@ -690,26 +692,26 @@ theorem binary_of_dvd_noWrap (x : Nat → Int) (n T : Nat) (p : Int) (hp : 0 < p
   · left; exact h
   · right; omega
 
-/-- `gcd(70 * 71^2, 2^61 - 1) = 1`, checked by the kernel's `Nat.gcd`. -/
-theorem p61_coprime_70_71sq : Nat.gcd (70 * 71 ^ 2) (2 ^ 61 - 1) = 1 := by decide
+/-- `gcd(70 * 71^2, 2^61 - 2^54 + 1) = 1`, checked by the kernel's `Nat.gcd`. -/
+theorem p61_coprime_70_71sq : Nat.gcd (70 * 71 ^ 2) (2 ^ 61 - 2 ^ 54 + 1) = 1 := by decide
 
-/-- Explicit Bezout certificate for `gcd(70 * 71^2, 2^61 - 1) = 1`. -/
+/-- Explicit Bezout certificate for `gcd(70 * 71^2, 2^61 - 2^54 + 1) = 1`. -/
 theorem p61_bezout :
-    (33842380890179729 : Int) * (70 * 71 ^ 2) + (-5179) * (2 ^ 61 - 1) = 1 := by decide
+    (70546839099590587 : Int) * (70 * 71 ^ 2) + (-10881) * (2 ^ 61 - 2 ^ 54 + 1) = 1 := by decide
 
-theorem p61_dvd_cancel (X : Int) (h : (2 ^ 61 - 1 : Int) ∣ 70 * 71 ^ 2 * X) :
-    (2 ^ 61 - 1 : Int) ∣ X := by
+theorem p61_dvd_cancel (X : Int) (h : (2 ^ 61 - 2 ^ 54 + 1 : Int) ∣ 70 * 71 ^ 2 * X) :
+    (2 ^ 61 - 2 ^ 54 + 1 : Int) ∣ X := by
   obtain ⟨c, hc⟩ := h
-  refine ⟨33842380890179729 * c + (-5179) * X, ?_⟩
+  refine ⟨70546839099590587 * c + (-10881) * X, ?_⟩
   have hb := p61_bezout
-  calc X = ((33842380890179729 : Int) * (70 * 71 ^ 2) + (-5179) * (2 ^ 61 - 1)) * X := by
+  calc X = ((70546839099590587 : Int) * (70 * 71 ^ 2) + (-10881) * (2 ^ 61 - 2 ^ 54 + 1)) * X := by
           rw [hb, Int.one_mul]
-    _ = 33842380890179729 * (70 * 71 ^ 2 * X) + (2 ^ 61 - 1) * ((-5179) * X) := by grind
+    _ = 70546839099590587 * (70 * 71 ^ 2 * X) + (2 ^ 61 - 2 ^ 54 + 1) * ((-10881) * X) := by grind
     _ = _ := by rw [hc]; grind
 
-/-- `71^2 * X` divisible by `p = 2^61 - 1` forces `p | X` (the unit pair-scale chain). -/
-theorem p61_dvd_cancel_71sq (X : Int) (h : (2 ^ 61 - 1 : Int) ∣ 71 ^ 2 * X) :
-    (2 ^ 61 - 1 : Int) ∣ X := by
+/-- `71^2 * X` divisible by `p = 2^61 - 2^54 + 1` forces `p | X` (the unit pair-scale chain). -/
+theorem p61_dvd_cancel_71sq (X : Int) (h : (2 ^ 61 - 2 ^ 54 + 1 : Int) ∣ 71 ^ 2 * X) :
+    (2 ^ 61 - 2 ^ 54 + 1 : Int) ∣ X := by
   apply p61_dvd_cancel
   obtain ⟨c, hc⟩ := h
   exact ⟨70 * c, by rw [Int.mul_assoc, hc]; grind⟩
@@ -1100,7 +1102,7 @@ def winBox (K : Int) (n : Nat) (v : Vec) : Prop :=
 
 /-- Public parameters and public statement data. -/
 structure Params where
-  /-- modulus of the hybrid-uniform values (`2^61 - 1` on the wire) -/
+  /-- modulus of the hybrid-uniform values (`2^61 - 2^54 + 1` on the wire) -/
   P : Int
   /-- low-bits modulus of the first projection -/
   K : Int
@@ -1605,5 +1607,29 @@ theorem slbz_v2_hvzk_nonvacuous :
   have H2 := ex_honest exWit2 hx2 (by decide) hb2
   exact ⟨H1, H2, exWit_ne, ⟨_, ex_realOK exWit1 hx1 hb1⟩, ⟨_, ex_realOK exWit2 hx2 hb2⟩,
     fun T => transcripts_independent_of_witness exPP exPub exPv exWit1 exWit2 H1 H2 T⟩
+
+/-- The Mersenne modulus would give a different ring, even for this single reduction. -/
+#tooth tooth_p61_reduction :
+    ((2 : Int) ^ 61 - 1) % (2 ^ 61 - 2 ^ 54 + 1) = 2 ^ 54 - 2 ∧
+    ((2 : Int) ^ 61 - 1) % (2 ^ 61 - 2 ^ 54 + 1) ≠ 0 := by decide
+
+#assert_std_axioms sumTo_succ sumTo_congr sumTo_add sumTo_sub sumTo_mul_left sumTo_mul_right sumTo_const
+#assert_std_axioms sumTo_swap sumTo_ite_eq ite_congr_iff sumTo_succ_left sumTo_reflect sumTo_reflect71
+#assert_std_axioms cycW_congr cycW_add cycW_sub cycW_mul_left cycW_slice cycW_total cycW_col cycW_row
+#assert_std_axioms sumTo_ext ext_conj71 conj71_involutive sum70_conj71 cycFull_rev cycFull_shift conj71_mul
+#assert_std_axioms tr71_mulPhi71 cycFull_total cycFull_conj_zero phi71_trace_conj_identity tr71_sub
+#assert_std_axioms tr71_scale tr71_congr mulPhi71_scale mulPhi71_const_left tr71_const mulPhi71_const_const
+#assert_std_axioms tr71_const_negX sumTo_pad dot_sub_sum binary_chain_identity binary_chain_identity_multi
+#assert_std_axioms sumTo_le sumTo_eq_zero_of_nonneg binTerm_nonneg binTerm_le eq_zero_of_dvd_small
+#assert_std_axioms binary_of_dvd_noWrap p61_coprime_70_71sq p61_bezout p61_dvd_cancel p61_dvd_cancel_71sq
+#assert_std_axioms mul_small_zero bmod_spec bmod_of_window bmod_add_mul bmod_inv
+#assert_std_axioms masked_lowbits_preimage_exists masked_lowbits_preimage_unique masked_lowbits_bijection
+#assert_std_axioms carry_ternary carry_bits projection_rhs_bound two_pow_pos bits_recompose_range
+#assert_std_axioms shift_row_exclusive winB_iff rowW_true rowW_le shift_row_weight_le_half shift_rows_core
+#assert_std_axioms shift_row_long matW_true shift_rows_count shift_proj_256 box_preimage_exists
+#assert_std_axioms box_preimage_unique box_rejection_exact emod_range modAdd_inv modAdd_unique tr71_add
+#assert_std_axioms tr71_mask_mod matVec_zOf real_eq_sim recode_ok recode_injective recode_surjective
+#assert_std_axioms slbz_v2_end_to_end_hvzk_simulatable transcripts_independent_of_witness exChal ex_honest
+#assert_std_axioms ex_realOK exWit_ne slbz_v2_hvzk_nonvacuous tooth_p61_reduction
 
 end Dsig.Crypto.Phi71LnpLiteZk

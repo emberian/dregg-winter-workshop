@@ -34,7 +34,7 @@ use std::sync::{Mutex, OnceLock};
 
 use crate::ring71::{DEG71, SecurityTier};
 
-/// `log2(p61)` for `p61 = 2^61 - 1`.
+/// 61-bit approximation to `log2(p61)`. The field uses `dsig_field::fp::P = 2^61 - 2^54 + 1`.
 const LOG2_Q: f64 = 60.999_999_999_999_37;
 /// Smallest blocksize considered (below it BKZ is LLL-class and every instance here is easy).
 const MIN_BLOCKSIZE: u32 = 50;
