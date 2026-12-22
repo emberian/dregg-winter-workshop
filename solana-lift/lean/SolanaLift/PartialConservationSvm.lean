@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import SolanaLift.Cpi.TokenCheckedRows
+import SolanaLift.Cpi.CloseRows
 import SolanaLift.Refine.Bank
 
 /-!
@@ -13,12 +14,10 @@ it was. The executor is the runtime's own at any depth: `free = 4` on the contex
 a transaction's instruction (`step_is_topLevel`), a smaller `free` an invoked one.
 
 * `step_is_execution`: System `Transfer` (the runtime's built-in), a compute budget instruction, and SPL Token's
-  `Transfer` and `TransferChecked`, which are the deployed bytecode's execution (`SplToken.Certificate`,
-  `SplToken.CheckedCertificate`: checks of the program's bytes).
+  `Transfer`, `TransferChecked` and `CloseAccount` (wrapped SOL included), which are the deployed bytecode's execution
+  (`SplToken.Certificate`, `SplToken.CheckedCertificate`, `Path.ClosePath`: checks of the program's bytes).
 * `feeStep_charges`: a fee step is `Svm.validateFeePayer`'s answer for the payer, the balance the instructions start
   from.
-
-`CloseAccount` is not here: its path of the bytecode has no lifted certificate yet.
 
 Not covered, as in `Cpi.TokenRows` and `Cpi.TokenCheckedRows`: a delegate's transfer, wrapped SOL's, a transfer of
 nothing or from an account to itself, and Token-2022's, whose deployed bytecode has no certificate in this tree.
@@ -111,6 +110,10 @@ inductive SentAs (env : ExecEnv) (w : Nat → BitVec 64) : TxnCtx → InstrInfo 
       (hcu : cu < 2 ^ 63) (heap : 32768 ≤ env.heapSize) (heapMax : env.heapSize ≤ Svm.heapMax)
       (budget : heapCost env.heapSize + 105 ≤ cu) (layout : Path.InputLayout env.features) :
       SentAs env w t instr cu (idxOf instr 0) (idxOf instr 2)
+  | close {t : TxnCtx} {instr : InstrInfo} {cu : Nat} {acc : Nat → Account} {key : Nat → Pubkey}
+      (ports : ClosePorts t instr acc key w) {elf : ByteArray} {rc : RuntimeCertificate env.features elf} {units : Nat}
+      (rules : CloseRules env t instr acc elf rc (closeKind w) units cu) :
+      SentAs env w t instr cu (idxOf instr 0) (idxOf instr 1)
 
 /-- A step of kind 1 that is not wrapped SOL moves no lamports. -/
 theorem token_lamports {w : Nat → BitVec 64} (sat : partialConservationStep.Sat w) (kind : w kindW = 1#64)
@@ -293,6 +296,34 @@ theorem step_is_execution {env : ExecEnv} {w : Nat → BitVec 64} (sat : partial
       · exact h3
     · show (writeBack _ _ _ _ _).keys = _
       rw [(writeBack_keys _ _ _ _ _).1, e]
+  | @close acc key p elf rc units rules =>
+    have run := (closeStep_discharged p sat rules free push noSysvar).runs
+    simp only at run
+    rw [run]
+    obtain ⟨l₀, l₁⟩ := closeStep_lamports p.kind sat
+    have count := p.count
+    have k : w kindW ≠ 1#64 := by rw [p.kind]; decide
+    have ne := fresh_distinct p.fresh 0 1 (by omega) (by omega)
+    have h₀ : ({ t₁ with returnData := {} } : TxnCtx).accounts[idxOf instr 0]? = some (acc 0) := by
+      rw [e]; exact p.hacc 0 (by omega)
+    have h₁ : ({ t₁ with returnData := {} } : TxnCtx).accounts[idxOf instr 1]? = some (acc 1) := by
+      rw [e]; exact p.hacc 1 (by omega)
+    have at_ := Path.closedTable_get h₀ h₁ ne
+    exact {
+      ok := rfl
+      srcLamports := by
+        show ((Path.closedTable _ _ _ _).accounts[_]?.map _) = _
+        rw [at_, ite_eq_right (Ne.symm ne), ite_eq_left rfl, l₀]; rfl
+      dstLamports := by
+        show ((Path.closedTable _ _ _ _).accounts[_]?.map _) = _
+        rw [at_, ite_eq_left rfl, l₁, ← p.lam₀, ← p.lam₁]; rfl
+      srcBalance := fun h => absurd h k
+      dstBalance := fun h => absurd h k
+      others := fun j n₀ n₁ => by
+        show (Path.closedTable _ _ _ _).accounts[_]? = _
+        rw [at_, ite_eq_right (Ne.symm n₁), ite_eq_right (Ne.symm n₀), e]
+      keys := by rw [e]; rfl
+      stack := rfl }
 
 /-- The same for a transaction's own instruction: `Svm.executeTopLevel` is `executeInstrN` at the full depth. -/
 theorem step_is_topLevel {env : ExecEnv} {w : Nat → BitVec 64} (sat : partialConservationStep.Sat w)

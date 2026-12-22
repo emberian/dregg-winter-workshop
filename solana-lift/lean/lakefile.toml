@@ -55,6 +55,12 @@ root = "SolanaLiftCensus"
 name = "solana-lift-path"
 root = "SolanaLiftPath"
 
+# Checks the CloseAccount certificate (SolanaLift.Path.ClosePath) on a token program's bytes, for each kind of close and
+# several data lengths: `solana-close-path ../programs/spl_token.so [plain|native|plain-alt|native-alt]`.
+[[lean_exe]]
+name = "solana-close-path"
+root = "SolanaClosePath"
+
 # Replays the interpreter runs `svm-test dump-tx` recorded for a transaction of a real
 # block on trjitt's machine, checks each against the runtime's end, and counts three
 # cuts of the runs into templates (SolanaLift.Path.RunDump); `lift` lifts recorded runs as paths
