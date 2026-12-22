@@ -24,11 +24,10 @@ What is proved and what is assumed:
   `LoadedSlabCircuit::from_slbc_bytes`, and `planWiring` lists the constraints
   `LoadedSlabCircuit::plan` pushes into its `Wiring`. Both were written by reading the Rust; no
   theorem relates them to the Rust code.
-* The four `*Holds` predicates are the *relations* of the coprocessors. That a coprocessor's
-  verifier accepting, together with its claims being true of the committed table, yields its
-  relation (the soundness of its sumcheck) is not proved here. In `slabSpine_sound` and
-  `slab_unsat_opening_bound` / `slab_unsat_binPcs_bound` these are the hypothesis `contract`, of the same shape as in
-  `Dsig.Spine.spine_sound`.
+* The four `*Holds` predicates are the *relations* of the coprocessors. In `slabSpine_sound` and
+  `slab_unsat_opening_bound` a coprocessor's soundness is the deterministic hypothesis `contract`,
+  of the same shape as in `Dsig.Spine.spine_sound`. Their soundness over their own coins, through
+  the claim batch and the `BinPcs` opening, is `Dsig.Compiler.DeployedSlabSound.deployed_slab_binPcs_sound`.
 * The obligations are stated over `allAndRows` and `allShoutReads`. The Rust loader expands the
   `blocks` of an `SLBC` v2 circuit into their instances' rows and reads in the order of those two
   lists (every block's instances, then the flat rows) before lowering, so one model covers v1
@@ -659,62 +658,6 @@ theorem slab_unsat_opening_bound (c : SlabCircuit) (hwf : c.WF) (P : SlabPlan) (
         wiringClaims fun co hco => Classical.byContradiction fun hn => hno ⟨co, hco, hn⟩))
     S hS
 
-/-- **The same contracts against the `BinPcs` opening.** `slab_unsat_opening_bound` counts the
-challenges `η` on which the ideal batched statement `OpeningHolds` holds; this is the bound for the
-opening the verifier runs (`binPcs_opening_sound`). The committed word's list is `members`; for
-each of them the contracts hold on its table and the trace read off its table does not satisfy
-the circuit. Then on the fraction of opening coins bounded by
-`binPcsSoundnessError 320 p members.length K` (`K` the number of claims) `binPcsVerifyAt` accepts
-the coprocessors' claims. The coprocessors' own coins are not in this statement: their soundness as
-a bound over coins, composed with the tiled claim batch and this opening, is
-`Dsig.Spine.DeployedSpineSound.deployed_tiled_claimBatch_binPcs_sound`. -/
-theorem slab_unsat_binPcs_bound (c : SlabCircuit) (hwf : c.WF) (P : SlabPlan) (hP : P.Lowers c)
-    (pubIo : List (BitVec 64)) (hlen : pubIo.length = c.pubIoWords.length)
-    (wordClaims mulClaims shoutClaims wiringClaims : List (Claim BinExt320))
-    (p : BinPcsShape) (members : List (BinPcsMember bin320))
-    (contract : ∀ m ∈ members, ∀ co ∈ slabCoprocessors c P pubIo m.wTable wordClaims mulClaims
-        shoutClaims wiringClaims,
-      (∀ cl ∈ co.claims, cl.Holds (committedBitTable m.wTable)) → co.relation)
-    (hunsat : ∀ m ∈ members, ¬ c.Sat pubIo (slabTrace P m.wTable))
-    (hclLen : ∀ cl ∈ wordClaims ++ mulClaims ++ shoutClaims ++ wiringClaims,
-      cl.1.length = 6 + p.wordVars)
-    (laneEvals : Nat → Nat → BinExt320)
-    (ringP : BinExt320 → BinExt320 → List (BinExt320 × BinExt320) →
-      UniPoly BinExt320 × UniPoly BinExt320)
-    (finalOf : BinExt320 → BinExt320 → List (BinExt320 × BinExt320) → List BinExt320)
-    (finalEval : List BinExt320 → List BinExt320 → BinExt320)
-    (wEval : BinExt320 → BinExt320 → List BinExt320 → BinExt320)
-    (baseFoldAccepts : BinExt320 → BinExt320 → List (BinExt320 × BinExt320) → List BinExt320 →
-      List Nat → Bool)
-    (merkleCollision : Prop)
-    (hhonest : ∀ m ∈ members, m.Honest p (wordClaims ++ mulClaims ++ shoutClaims ++ wiringClaims)
-      none finalEval wEval)
-    (hbf : ∀ η α, CWYZ26_AffineBaseFoldSound bin320 p (baseFoldAccepts η α)
-      (members.map BinPcsMember.trueFinal) merkleCollision)
-    (hnocoll : ¬ merkleCollision) :
-    let S := bin320.elems
-    let AllCoins := coinPairs (coinPairs S S)
-      (coinPairs (Twist.tuples (coinPairs S S) p.wordVars)
-        (Dsig.ConcreteSecurity.words p.numFibers p.queries))
-    let acc := AllCoins.filter fun co =>
-      binPcsVerifyAt bin320 p (wordClaims ++ mulClaims ++ shoutClaims ++ wiringClaims) none
-        laneEvals ringP finalOf finalEval wEval baseFoldAccepts co.1.1 co.1.2 co.2.1 co.2.2
-    Dsig.ConcreteSecurity.Frac.ofDiv acc.length AllCoins.length ≤
-      binPcsSoundnessError bin320.bits p members.length
-        ((wordClaims ++ mulClaims ++ shoutClaims ++ wiringClaims).length + wordCount (none : Option (WordClaimOn BinExt320))) := by
-  have hall : ∀ t, allClaims (slabCoprocessors c P pubIo t wordClaims mulClaims shoutClaims
-      wiringClaims) = wordClaims ++ mulClaims ++ shoutClaims ++ wiringClaims := by
-    intro t
-    simp [allClaims, slabCoprocessors, List.append_assoc]
-  refine binPcs_opening_sound bin320 p _ none hclLen laneEvals ringP finalOf finalEval wEval
-    baseFoldAccepts merkleCollision members hhonest hbf (fun m hm => Or.inl ?_) hnocoll
-  refine Classical.byContradiction fun hno => hunsat m hm ?_
-  refine sat_of_relations c hwf P hP pubIo hlen m.wTable wordClaims mulClaims shoutClaims
-    wiringClaims fun co hco => contract m hm co hco fun cl hcl => ?_
-  refine Classical.byContradiction fun hn => hno ⟨cl, ?_, hn⟩
-  rw [← hall m.wTable]
-  exact List.mem_flatMap.2 ⟨co, hco, hcl⟩
-
 /-! ## The zero pins of a multiplication operand are needed -/
 
 instance (m : Nat → Bool) (k : Constraint Bool) : Decidable (k.Holds m) := by
@@ -810,6 +753,5 @@ theorem mul_upper_pin_load_bearing :
     decide +kernel
 
 #assert_std_axioms slabClaimsHold_implies_slabCircuitSat
-#assert_std_axioms slab_unsat_binPcs_bound
 
 end Dsig.Compiler.SlabPiopSound

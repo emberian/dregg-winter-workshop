@@ -40,9 +40,9 @@ are at most `num / den` of them. This replaces the deterministic hypothesis `con
 * Section 5: the hypotheses of `circuitCop_sound` and `circuitCop_rowSat` on a three-gate circuit
   over `GF(2)`, with the relation holding on the honest table and failing on a forged one.
 
-`Dsig.Compiler.SlabPiopSound.slab_unsat_binPcs_bound` is the slab's four coprocessors against
-`binPcs_opening_sound` (their contracts still in the deterministic form). What is not here: the
-Fiat-Shamir step, and that the Rust receivers are these models.
+The slab's four coprocessors as `CoinCop`s through this theorem are
+`Dsig.Compiler.DeployedSlabSound.deployed_slab_binPcs_sound`. What is not here: the Fiat-Shamir
+step, and that the Rust receivers are these models.
 -/
 
 namespace Dsig.Spine.DeployedSpineSound
