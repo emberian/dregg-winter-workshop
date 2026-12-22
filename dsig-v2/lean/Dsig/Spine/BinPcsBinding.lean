@@ -203,7 +203,7 @@ query phase, open (what its proof takes: `BinPcsVerifySound`'s module doc; it is
 honest branch, `BinPcsVerifySound.CWYZ26_honest_branch`). Fiat–Shamir is not a hypothesis here: the
 bound is over the interactive verifier's coins. -/
 theorem verify_opening_sound_or_collision (ms : MerkleSuite) (r : Row) (hr : r.OpeningSound)
-    (h320 : r.target.fieldBits = 320) (root : Bytes) (pf : Proof)
+    (h320 : r.target.fieldBits ≤ 320) (root : Bytes) (pf : Proof)
     (N : Nat) (hN : 0 < N) (claims : List (Claim E))
     (hK : claims.length ≤ Dsig.ConcreteSecurity.BinPcsPlan.Row.maxClaims)
     (hclLen : ∀ cl ∈ claims, cl.1.length = 6 + r.shape.wordVars) (members : List (BinPcsMember bin320))

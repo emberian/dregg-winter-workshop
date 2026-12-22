@@ -624,7 +624,7 @@ theorem UniformPlanConfig.planDeployableValid_implies_specValid (u : UniformPlan
     u.toUniformPlanSpec.Valid ∧ u.row.meets = true ∧ u.row.OpeningSound := by
   obtain ⟨hsh, _, hmeets, _, _⟩ := (UniformPlanConfig.planDeployableValid_iff u).mp h
   have hiff := (UniformPlanConfig.planShapeValid_iff u).mp hsh
-  have h320 : u.row.target.fieldBits = 320 := by cases u.row.target <;> rfl
+  have h320 : u.row.target.fieldBits ≤ 320 := u.row.target.fieldBits_le_320
   refine ⟨⟨Row.openingSound_of_meets hmeets, hiff.2.1, hiff.2.2.1, hiff.2.2.2.1, hiff.2.2.2.2.2.1, h320⟩,
     hmeets, Row.openingSound_of_meets hmeets⟩
 

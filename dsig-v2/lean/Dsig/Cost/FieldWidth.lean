@@ -11,8 +11,8 @@ import Dsig.Piop.LinearCapabilityChannel
 # The challenge field's width by tier: which widths each target admits, and the term that binds
 
 The binary-field proof system draws its challenges from the target's challenge field
-(`Target.fieldBits`, `Dsig.BinField.ChallengeField`: `GF(2^320)` today, `GF(2^192)` for
-Everyday80 after the switch). Every soundness term with the field's size `q`
+(`Target.fieldBits`, `Dsig.BinField.ChallengeField`: `GF(2^192)` at Common128 and Everyday80,
+`GF(2^320)` at the others). Every soundness term with the field's size `q`
 in its denominator is a count of bad challenges over `q`; at a width of `b` bits the same counts
 stand over `2^b`. This module states the accounting the row sets use (`Row.levelOk`: every round at
 most `2^-rbrBits`, and the target's envelope at most `2^-soundnessBits`) at any width `b`, and the
@@ -35,9 +35,9 @@ computed, not estimated.
 
 `Row.rbr` is `rbrAt r.target.fieldBits r` (`Dsig.ConcreteSecurity.BinPcsPlan.rbrAt`), and
 `levelOkAt_fieldBits`: `levelOkAt` at the target's width is `Row.levelOk`. So every statement here
-at a target's width is the kernel-checked accounting of the row sets, and `everyday80_chain_192`,
-`everyday80_offchain_192` are `Row.levelOk` of the Everyday80 rows once `Target.fieldBits
-everyday80 = 192`.
+at a target's width is the kernel-checked accounting of the row sets: `everyday80_chain_192` and
+`everyday80_offchain_192` are `Row.levelOk` of the Everyday80 rows (`Target.fieldBits everyday80 =
+192`), and the Common128 rows' `_check` theorems hold at `192` bits the same way.
 
 `bindingTerm b r` names the largest of the terms no query count lowers (the three field terms and
 `mca_b/q^2`). `levelOkAt_false_of_narrow`: below `b = rbrBits + 10` the claim batch alone

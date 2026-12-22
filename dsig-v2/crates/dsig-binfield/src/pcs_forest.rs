@@ -605,12 +605,13 @@ pub fn combined_fibers<E: ChallengeField>(
 
 /// Hash calls of a verifier that hashes every opened leaf and every node of every path
 /// separately, as a circuit of fixed shape does: per query and stage, the leaf's blocks of
-/// `block_bytes` and one call per level. `(stage 0 of one table, all later stages)`.
-pub fn unshared_hash_calls(params: &BinPcsParams, block_bytes: usize) -> (usize, usize) {
+/// `block_bytes` and one call per level, the later stages' leaves of `E` elements.
+/// `(stage 0 of one table, all later stages)`.
+pub fn unshared_hash_calls<E: ChallengeField>(params: &BinPcsParams, block_bytes: usize) -> (usize, usize) {
     let mut d = params.word_vars + params.log_inv_rate;
     let mut per_stage = Vec::with_capacity(params.fold_schedule.len());
     for (i, &k) in params.fold_schedule.iter().enumerate() {
-        let leaf_bytes = (if i == 0 { 8 } else { (params.target.field_bits() / 8) as usize }) << k;
+        let leaf_bytes = (if i == 0 { 8 } else { E::BYTES }) << k;
         d -= k;
         per_stage.push(params.queries * (leaf_bytes.div_ceil(block_bytes) + d));
     }
@@ -757,6 +758,6 @@ mod tests {
     fn hash_calls_at_the_compact_recursion_shape() {
         let p = BinPcsParams::new_with_schedule(27, 4, vec![6, 3, 3], 9, BinTarget::Classical128, 22).unwrap();
         assert_eq!(p.queries, 87);
-        assert_eq!(unshared_hash_calls(&p, 128), (2001, 3045));
+        assert_eq!(unshared_hash_calls::<BinExt>(&p, 128), (2001, 3045));
     }
 }

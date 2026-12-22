@@ -83,15 +83,15 @@ def rowBits (u : UniformPlanSpec) : Nat := u.row.shape.wordVars - u.f0
 
 /-- Structural validity of a hiding `ZKU1` plan: a row whose opening statement holds
 (`Row.OpeningSound`), `J ≥ 16` uniform rows
-strictly fewer than `2^f0`, pad block strictly smaller than a row, and a row whose target's challenge
-field is `GF(2^320)`, the field this analysis reads (`Target.fieldBits = 320`). -/
+strictly fewer than `2^f0`, pad block strictly smaller than a row, and a row whose target admits
+`GF(2^320)`, the field this analysis reads (`Target.fieldBits ≤ 320`). -/
 def Valid (u : UniformPlanSpec) : Prop :=
   u.row.OpeningSound ∧
   u.f0 ≤ u.row.shape.wordVars ∧
   uniformMinRows ≤ u.uniformRows ∧
   u.uniformRows < u.totalRows ∧
   u.padBits < u.rowBits ∧
-  u.row.target.fieldBits = 320
+  u.row.target.fieldBits ≤ 320
 
 /-- `UniformPlan::code_index`: move the row index `tableIdx / 2^rowBits` to the low `f0` bits. -/
 def codeIndex (u : UniformPlanSpec) (tableIdx : Nat) : Nat :=

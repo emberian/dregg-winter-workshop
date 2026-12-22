@@ -394,9 +394,9 @@ theorem CWYZ26_honest_branch_accepts (accepts : List (E × E) → List E → Lis
 theorem shipped_finalVars_le : ∀ r ∈ shippedRows, r.shape.finalVars ≤ r.shape.wordVars := by
   decide
 
-/-- The shipped rows' challenge field is `GF(2^320)`, the field this verifier reads. -/
-theorem shippedRows_fieldBits : ∀ r ∈ shippedRows, r.target.fieldBits = 320 := by
-  decide
+/-- The shipped rows admit `GF(2^320)`, the field this verifier reads. -/
+theorem shippedRows_fieldBits : ∀ r ∈ shippedRows, r.target.fieldBits ≤ 320 :=
+  fun r _ => r.target.fieldBits_le_320
 
 /-- **`verify_opening_sound` with the member built.** At every plan-table row, for a committed
 constant table `g` and claims at least one of which is false of it, the verifier that runs accepts

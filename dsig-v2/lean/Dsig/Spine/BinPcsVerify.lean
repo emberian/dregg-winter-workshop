@@ -1239,10 +1239,10 @@ verifier's own pieces in `binPcsVerifyAt` (those `verify_accept_binPcsVerifyAt` 
 soundness model accept on at most `2^-184` (classical) or `2^-256` (QROM) of the joint grinding
 words and coins, under `[CWYZ26]` for the query phase `baseFoldOf`, honest list members for the
 verifier's `finalEvalOf` and `wEvalOf`, every member false on some claim, and no Merkle
-collision. This verifier reads `GF(2^320)` elements (`h320`: the row's target is at `320` bits;
-`Row.OpeningSound` is read at `bin320`). -/
+collision. This verifier reads `GF(2^320)` elements (`h320`: the row's target asks at most `320`
+bits, `Target.fieldBits_le_320`; `Row.OpeningSound` is read at `bin320`). -/
 theorem verify_opening_sound [Permutation] (ms : MerkleSuite) (r : Row) (hr : r.OpeningSound)
-    (h320 : r.target.fieldBits = 320) (root : Bytes) (pf : Proof)
+    (h320 : r.target.fieldBits ≤ 320) (root : Bytes) (pf : Proof)
     (N : Nat) (hN : 0 < N) (claims : List (Claim E)) (hK : claims.length ≤ Dsig.ConcreteSecurity.BinPcsPlan.Row.maxClaims)
     (hclLen : ∀ cl ∈ claims, cl.1.length = 6 + r.shape.wordVars)
     (merkleCollision : Prop) (members : List (BinPcsMember bin320))
@@ -1262,7 +1262,7 @@ theorem verify_opening_sound [Permutation] (ms : MerkleSuite) (r : Row) (hr : r.
         (finalEvalOf r.finalVars) (wEvalOf claims) (baseFoldOf ms r root pf)
         c.2.1.1 c.2.1.2 c.2.2.1 c.2.2.2
     Frac.ofDiv accPow.length AllCoinsPow.length ≤ Frac.twoNeg r.openingBits :=
-  hr bin320 h320.symm N hN claims none hK hclLen
+  hr bin320 h320 N hN claims none hK hclLen
     (laneEvalsOf pf) (ringPOf r claims none pf) (finalOf pf) (finalEvalOf r.finalVars) (wEvalOf claims)
     (baseFoldOf ms r root pf) merkleCollision members hhonest hbf (fun m hm => Or.inl (hfalse m hm)) hnocoll
 

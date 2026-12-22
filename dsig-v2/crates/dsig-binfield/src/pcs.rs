@@ -154,13 +154,17 @@ impl BinTarget {
         }
     }
 
-    /// `log2 |E|` of the challenge field the tier's openings run in: 320 ([`crate::BinExt`]) at
-    /// every target today. Everyday80 moves to 192 ([`crate::BinExt192`]) in one switch, with its
-    /// rows and the Lean `Target.fieldBits`; the accounting ([`accounting::FoldShape::log_field`])
-    /// reads it from here.
+    /// The least `log2 |E|` of a challenge field the tier's openings may run in (Lean
+    /// `Target.fieldBits`): 192 ([`crate::BinExt192`]) at `Everyday80` and `Common128`, 320
+    /// ([`crate::BinExt`]) at the others, where the claim batch alone keeps 192 and 256 bits from the
+    /// level (Lean `Dsig.Cost.FieldWidth.narrow_fields_fail`). The accounting
+    /// ([`accounting::FoldShape::log_field`]) checks the rows at this width; a wider field only
+    /// lowers every term (Lean `rbrAt_antitone`), so an opening over `BinExt` is sound at every
+    /// target, and one over a narrower field than this is refused ([`BinPcsError::Field`]).
     pub const fn field_bits(self) -> u64 {
         match self {
-            BinTarget::Classical128 | BinTarget::Qrom128 | BinTarget::Qrom148 | BinTarget::Common128 | BinTarget::Everyday80 => 320,
+            BinTarget::Everyday80 | BinTarget::Common128 => 192,
+            BinTarget::Classical128 | BinTarget::Qrom128 | BinTarget::Qrom148 => 320,
             #[cfg(feature = "comparison-params")]
             BinTarget::Conventional128 => 320,
         }
@@ -268,6 +272,8 @@ pub enum BinPcsError {
     /// The compiled verifier (`Dsig.Verifier.BinPcsC.verifyBoundC`) refused the opening: it decides
     /// whether the opening holds, not which of its checks failed.
     Refused,
+    /// The challenge field is narrower than the target admits ([`BinTarget::field_bits`]).
+    Field,
 }
 
 
@@ -2296,6 +2302,9 @@ fn validate_pcs_claims<E: ChallengeField>(
     claims: &[(Vec<E>, E)],
     words: Option<&WordClaim<E>>,
 ) -> Result<(), BinPcsError> {
+    if (E::BITS as u64) < params.target.field_bits() {
+        return Err(BinPcsError::Field);
+    }
     if claims.is_empty() || claims.len() > MAX_CLAIMS || claims.iter().any(|(z, _)| z.len() != params.bit_vars) {
         return Err(BinPcsError::Claims);
     }
@@ -4553,6 +4562,29 @@ mod tests {
             let changed = WordClaim { value: wc.value ^ BinExt192::ONE, ..wc.clone() };
             assert!(verify_with_words(&params, &comm, &claims, &changed, &proof, &mut BinTranscript::new(b"pcs-192w")).is_err());
         }
+    }
+
+    /// A field narrower than the target admits (`BinTarget::field_bits`) is refused by the prover
+    /// and by the verifier: the strict targets at `GF(2^192)`. `Common128` opens and verifies there.
+    #[test]
+    fn a_field_narrower_than_the_target_is_refused() {
+        let mut rng = SplitMix64::new(1921);
+        let words: Vec<u64> = (0..1usize << 9).map(|_| rng.next_u64()).collect();
+        let z: Vec<BinExt192> = (0..15).map(|_| rand_e(&mut rng)).collect();
+        let claims = vec![(z.clone(), mle_eval_bits(&words, &z))];
+        let e80 = BinPcsParams::new(15, 2, 3, BinTarget::Everyday80).unwrap();
+        let (_, state80) = commit(&e80, &words);
+        let proof80 = open(&e80, &state80, &claims, &mut BinTranscript::new(b"narrow")).unwrap();
+        for target in [BinTarget::Classical128, BinTarget::Qrom128, BinTarget::Qrom148] {
+            let params = BinPcsParams::new(15, 2, 3, target).unwrap();
+            let (comm, state) = commit(&params, &words);
+            assert_eq!(open(&params, &state, &claims, &mut BinTranscript::new(b"narrow")).err(), Some(BinPcsError::Field), "{target:?}");
+            assert_eq!(verify(&params, &comm, &claims, &proof80, &mut BinTranscript::new(b"narrow")), Err(BinPcsError::Field), "{target:?}");
+        }
+        let common = BinPcsParams::for_destination(15, BinTarget::Common128, crate::pcs_plan::Destination::Offchain).unwrap();
+        let (comm, state) = commit(&common, &words);
+        let proof = open(&common, &state, &claims, &mut BinTranscript::new(b"narrow")).unwrap();
+        verify(&common, &comm, &claims, &proof, &mut BinTranscript::new(b"narrow")).unwrap();
     }
     /// `sum_y eq(r, y) phi_alpha(eq(z, y) * weight)`.
     #[test]

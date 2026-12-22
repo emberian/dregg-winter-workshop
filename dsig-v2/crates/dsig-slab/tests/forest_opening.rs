@@ -13,7 +13,7 @@
 use std::time::Instant;
 
 use dsig_binfield::pcs::{BinCommitment, BinPcsParams, forest};
-use dsig_binfield::{BinTarget, BinTranscript};
+use dsig_binfield::{BinExt, BinTarget, BinTranscript};
 use dsig_field::rng::XofRng;
 use dsig_keccak_gkr::{GkrProof, State, Variant, stacked_boundary_words};
 use dsig_slab::keccak::KeccakCo;
@@ -162,7 +162,7 @@ fn two_children_share_one_opening() {
     let wire = proof.to_bytes();
     assert_eq!(forest::ForestProof::from_bytes(&wire, proof.rest.digest_width).as_ref(), Some(&proof));
     let batch_bytes: usize = children.iter().map(|c| c.deferred.batch.as_ref().map_or(0, |b| b.to_bytes().len())).sum();
-    let (stage0, later) = forest::unshared_hash_calls(&p, 128);
+    let (stage0, later) = forest::unshared_hash_calls::<BinExt>(&p, 128);
     assert_eq!((stage0, later), (2001, 3045));
     eprintln!(
         "two openings: {alone_bytes} B, open {alone_open:?}, check {alone_verify:?}, {} hash calls in a fixed-shape verifier",

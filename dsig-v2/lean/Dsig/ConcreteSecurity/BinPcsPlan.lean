@@ -38,8 +38,8 @@ target (the row's count is the least `least_affine_queries` admits). The generat
 radius and outside unique decoding.
 
 `rows_opening_sound` is the verifier statement at each row's shape and grinding, over any challenge
-field of the row's width `Target.fieldBits` (`Dsig.BinField.ChallengeField`; `bin320` and
-`bin192`): under `CWYZ26_AffineBaseFoldSound` at the row's shape, for any committed word whose list
+field at least as wide as `Target.fieldBits` (`Dsig.BinField.ChallengeField`: `bin320`, and `bin192` at
+`common128` and `everyday80`; `rbrAt_antitone`): under `CWYZ26_AffineBaseFoldSound` at the row's shape, for any committed word whose list
 members all fail some claim, the verifier accepts on at most `2^-184` (classical), `2^-256` (QROM),
 `2^-276` (QROM-148), `2^-120` (common) or `2^-160` (Everyday80) of the joint grinding words and
 coins. -/
@@ -91,14 +91,21 @@ def Target.digestBytes : Target → Nat
   | .common128 | .everyday80 => 32
   | _ => 48
 
-/-- The width in bits of the target's challenge field (`BinTarget::field_bits`,
-`Dsig.BinField.ChallengeField`): `320`, `GF(2^320)` (`Dsig.BinField.bin320`), for every target.
-`everyday80` moves to `192` (`Dsig.BinField.bin192`) in the switch commit; its rows meet their
-level there at their own query counts (`Dsig.Cost.FieldWidth.everyday80_chain_192`,
-`everyday80_offchain_192`), and `Row.OpeningSound` is stated over any field of the target's width,
-so the switch is this line alone. -/
+/-- The least width in bits of the target's challenge field (`BinTarget::field_bits`,
+`Dsig.BinField.ChallengeField`): `192`, `GF(2^192)` (`Dsig.BinField.bin192`), at `common128` and
+`everyday80`; `320`, `GF(2^320)` (`Dsig.BinField.bin320`), at the others, where the claim batch alone
+rules `192` and `256` out (`Dsig.Cost.FieldWidth.narrow_fields_fail`). A row's level is checked at
+this width (`Row.rbr`), and `Row.OpeningSound` holds over every challenge field at least this wide
+(`rbrAt_antitone`): a `common128` or `everyday80` row is sound over `bin192` and over `bin320`. -/
 def Target.fieldBits : Target → Nat
-  | .classical128 | .qrom128 | .qrom148 | .common128 | .everyday80 => 320
+  | .common128 | .everyday80 => 192
+  | .classical128 | .qrom128 | .qrom148 => 320
+
+theorem Target.two_le_fieldBits (t : Target) : 2 ≤ t.fieldBits := by
+  cases t <;> decide
+
+theorem Target.fieldBits_le_320 (t : Target) : t.fieldBits ≤ 320 := by
+  cases t <;> decide
 
 /-- One plan row (`BinPlan`). -/
 structure Row where
@@ -185,6 +192,206 @@ theorem rbrAt_eq (b : Nat) (r : Row) :
   unfold rbrAt binPcsRbrErrorPow
   dsimp only
   rw [key]; rfl
+
+/-! ### A wider field only lowers the error
+
+Theorem 4.10's numerator at a level is `big - l_B 2^320 + l_B 2^b` (`levelBoundAt`), so the folds'
+numerator is `C + L 2^b` with `C` and `L` the same at every width (`mcaSumAt_split`), and
+`mca_b / 2^(2b) = C / 2^(2b) + L / 2^b` falls as `b` grows. So do the claim batch, the ring switch
+(`(b - 1) / 2^b`, from `b = 2` on) and the sum-check: `rbrAt_antitone`. A row at its level at `b`
+bits is at it over every wider field, which is how `Row.OpeningSound` reads `Target.fieldBits`: the
+least width the row is certified at. -/
+
+open Dsig.ConcreteSecurity.BinPcsAffine (levelBound levelBoundAt mcaSumAt level logField
+  johnsonList_of_levelBound levelBoundAt_isSome)
+
+theorem levelBoundAt_split (n d a m bigD b x : Nat) (h : levelBoundAt b n d a m bigD = some x) :
+    ∃ C L, x = C + L * 2 ^ b ∧ ∀ b', levelBoundAt b' n d a m bigD = some (C + L * 2 ^ b') := by
+  cases hb : levelBound n d a m bigD with
+  | none =>
+    have hs := levelBoundAt_isSome b n d a m bigD
+    rw [h, hb] at hs
+    cases hs
+  | some big =>
+    obtain ⟨lB, hj, _⟩ := johnsonList_of_levelBound hb
+    have key : ∀ b', levelBoundAt b' n d a m bigD = some (big - lB * 2 ^ logField + lB * 2 ^ b') := by
+      intro b'
+      unfold levelBoundAt
+      simp only [hb, hj, Option.bind_eq_bind, Option.bind_some, Option.pure_def]
+    refine ⟨big - lB * 2 ^ logField, lB, ?_, key⟩
+    rw [key b] at h
+    exact (Option.some.inj h).symm
+
+/-- The step of `mcaSumAt`'s fold at a level `lv` (`BinPcsAffine.level`'s value), kept a variable so
+that no proof below reduces `level`. -/
+def mcaStepAt (m bigD b : Nat) (lv : Option (Nat × Nat × Nat)) (acc : Option Nat) : Option Nat :=
+  match acc, lv with
+  | some s, some (n, d, a) => (levelBoundAt b n d a m bigD).map (s + ·)
+  | _, _ => none
+
+/-- The step of `mcaSumAt`'s fold over the levels. -/
+def mcaStep (w r f c m bigD b : Nat) (acc : Option Nat) (i : Nat) : Option Nat :=
+  mcaStepAt m bigD b (level w r f c (i + 1)) acc
+
+theorem foldl_congr_pointwise {α β : Type} (F G : α → β → α) (hFG : ∀ a i, F a i = G a i) :
+    ∀ (L : List β) (a : α), L.foldl F a = L.foldl G a
+  | [], _ => rfl
+  | i :: L, a => by rw [List.foldl_cons, List.foldl_cons, hFG a i]; exact foldl_congr_pointwise F G hFG L _
+
+theorem mcaSumAt_eq_foldl (w r f c m bigD b : Nat) :
+    mcaSumAt b w r f c m bigD = (List.range (w - f)).foldl (mcaStep w r f c m bigD b) (some 0) := by
+  unfold mcaSumAt
+  refine foldl_congr_pointwise _ _ (fun acc i => ?_) _ _
+  unfold mcaStep mcaStepAt
+  rcases acc with _ | s <;> rcases level w r f c (i + 1) with _ | ⟨n, d, a⟩ <;> rfl
+
+/-- A fold whose step keeps `none` and takes `C0 + L0 2^b` to some `C + L 2^b`, the same `C` and
+`L` at every `b`, ends at some `C + L 2^b` in the same way. -/
+theorem foldl_split_of_step (step : Nat → Option Nat → Nat → Option Nat)
+    (hnone : ∀ b i, step b none i = none)
+    (hsome : ∀ b i C0 L0 y, step b (some (C0 + L0 * 2 ^ b)) i = some y →
+      ∃ C L, y = C + L * 2 ^ b ∧ ∀ b', step b' (some (C0 + L0 * 2 ^ b')) i = some (C + L * 2 ^ b'))
+    (b : Nat) (Ls : List Nat) :
+    ∀ (C0 L0 x : Nat), Ls.foldl (step b) (some (C0 + L0 * 2 ^ b)) = some x →
+      ∃ C L, x = C + L * 2 ^ b ∧ ∀ b', Ls.foldl (step b') (some (C0 + L0 * 2 ^ b')) = some (C + L * 2 ^ b') := by
+  have hn : ∀ e (L : List Nat), L.foldl (step e) none = none := by
+    intro e L
+    induction L with
+    | nil => rfl
+    | cons i L ih => rw [List.foldl_cons, hnone]; exact ih
+  induction Ls with
+  | nil => exact fun C0 L0 x h => ⟨C0, L0, (Option.some.inj h).symm, fun _ => rfl⟩
+  | cons i Ls ih =>
+    intro C0 L0 x h
+    rw [List.foldl_cons] at h
+    cases hy : step b (some (C0 + L0 * 2 ^ b)) i with
+    | none => rw [hy, hn] at h; cases h
+    | some y =>
+      rw [hy] at h
+      obtain ⟨C1, L1, rfl, hall⟩ := hsome b i C0 L0 y hy
+      obtain ⟨C, L, hx, hrest⟩ := ih C1 L1 x h
+      exact ⟨C, L, hx, fun b' => by rw [List.foldl_cons, hall b']; exact hrest b'⟩
+
+theorem mcaStepAt_none (m bigD b : Nat) (lv : Option (Nat × Nat × Nat)) : mcaStepAt m bigD b lv none = none := by
+  rcases lv with _ | ⟨n, d, a⟩ <;> rfl
+
+theorem mcaStepAt_some (m bigD b C0 L0 y : Nat) (lv : Option (Nat × Nat × Nat))
+    (h : mcaStepAt m bigD b lv (some (C0 + L0 * 2 ^ b)) = some y) :
+    ∃ C L, y = C + L * 2 ^ b ∧ ∀ b', mcaStepAt m bigD b' lv (some (C0 + L0 * 2 ^ b')) = some (C + L * 2 ^ b') := by
+  rcases lv with _ | ⟨n, d, a⟩
+  · cases h
+  · change (levelBoundAt b n d a m bigD).map (C0 + L0 * 2 ^ b + ·) = some y at h
+    cases hy : levelBoundAt b n d a m bigD with
+    | none => rw [hy] at h; cases h
+    | some z =>
+      rw [hy] at h
+      obtain ⟨C1, L1, rfl, hall⟩ := levelBoundAt_split n d a m bigD b z hy
+      refine ⟨C0 + C1, L0 + L1, ?_, fun b' => ?_⟩
+      · rw [← Option.some.inj h, Nat.add_mul, Nat.add_add_add_comm]
+      · change (levelBoundAt b' n d a m bigD).map (C0 + L0 * 2 ^ b' + ·) = some _
+        rw [hall b', Option.map_some, Nat.add_mul, Nat.add_add_add_comm]
+
+/-- **The folds' numerator is `C + L 2^b`**, `C` and `L` the same at every width. -/
+theorem mcaSumAt_split (w r f c m bigD b x : Nat) (h : mcaSumAt b w r f c m bigD = some x) :
+    ∃ C L, x = C + L * 2 ^ b ∧ ∀ b', mcaSumAt b' w r f c m bigD = some (C + L * 2 ^ b') := by
+  have h0 : ∀ e, (some 0 : Option Nat) = some (0 + 0 * 2 ^ e) := fun e => by
+    rw [Nat.zero_mul, Nat.zero_add]
+  rw [mcaSumAt_eq_foldl, h0 b] at h
+  obtain ⟨C, L, hx, hall⟩ := foldl_split_of_step (mcaStep w r f c m bigD)
+    (fun _ i => mcaStepAt_none m bigD _ (level w r f c (i + 1)))
+    (fun _ i C0 L0 y h => mcaStepAt_some m bigD _ C0 L0 y (level w r f c (i + 1)) h) b _ 0 0 x h
+  exact ⟨C, L, hx, fun b' => by rw [mcaSumAt_eq_foldl, h0 b']; exact hall b'⟩
+
+/-- `(b' - 1) / 2^b' ≤ (b - 1) / 2^b` from `b = 2` on. -/
+theorem pred_mul_pow_le {b : Nat} (hb : 2 ≤ b) : ∀ k, (b + k - 1) * 2 ^ b ≤ (b - 1) * 2 ^ (b + k)
+  | 0 => Nat.le_refl _
+  | k + 1 => by
+    have ih := pred_mul_pow_le hb k
+    have hX : 2 ^ b ≤ 2 ^ (b + k) := Nat.pow_le_pow_right (by decide) (Nat.le_add_right b k)
+    have hY : 2 ^ (b + k) ≤ (b - 1) * 2 ^ (b + k) := Nat.le_mul_of_pos_left _ (by omega)
+    have hs : b + (k + 1) - 1 = (b + k - 1) + 1 := by omega
+    calc (b + (k + 1) - 1) * 2 ^ b = (b + k - 1) * 2 ^ b + 2 ^ b := by rw [hs, Nat.succ_mul]
+      _ ≤ (b - 1) * 2 ^ (b + k) + (b - 1) * 2 ^ (b + k) := Nat.add_le_add ih (Nat.le_trans hX hY)
+      _ = (b - 1) * 2 ^ (b + (k + 1)) := by rw [← Nat.add_assoc, Nat.pow_succ]; rw [Nat.mul_two, Nat.mul_add]
+
+/-- The opening's round terms at two widths, from list bound `l`, query term `Q` and numerators
+`mca'` (at `b'`) and `mca` (at `b`) with `mca' / 2^(2b') ≤ mca / 2^(2b)`. -/
+theorem rbrTerms_antitone (Q : Frac) (l mca mca' b b' : Nat) (hb : 2 ≤ b) (hbb : b ≤ b')
+    (hq : mca' * 2 ^ (2 * b) ≤ mca * 2 ^ (2 * b')) :
+    Frac.max (Frac.max ⟨l * (Row.maxClaims - 1), 2 ^ b', Nat.two_pow_pos b'⟩
+        ⟨(b' - 1) * l, 2 ^ b', Nat.two_pow_pos b'⟩)
+      (Frac.max ⟨2 * l, 2 ^ b', Nat.two_pow_pos b'⟩ (Q + ⟨mca', 2 ^ (2 * b'), Nat.two_pow_pos _⟩)) ≤
+    Frac.max (Frac.max ⟨l * (Row.maxClaims - 1), 2 ^ b, Nat.two_pow_pos b⟩
+        ⟨(b - 1) * l, 2 ^ b, Nat.two_pow_pos b⟩)
+      (Frac.max ⟨2 * l, 2 ^ b, Nat.two_pow_pos b⟩ (Q + ⟨mca, 2 ^ (2 * b), Nat.two_pow_pos _⟩)) := by
+  have hp : 2 ^ b ≤ 2 ^ b' := Nat.pow_le_pow_right (by decide) hbb
+  have hden : ∀ x : Nat, (⟨x, 2 ^ b', Nat.two_pow_pos b'⟩ : Frac) ≤ ⟨x, 2 ^ b, Nat.two_pow_pos b⟩ := by
+    intro x; rw [Frac.le_def]; exact Nat.mul_le_mul_left _ hp
+  have hsw : (⟨(b' - 1) * l, 2 ^ b', Nat.two_pow_pos b'⟩ : Frac) ≤ ⟨(b - 1) * l, 2 ^ b, Nat.two_pow_pos b⟩ := by
+    rw [Frac.le_def]
+    show (b' - 1) * l * 2 ^ b ≤ (b - 1) * l * 2 ^ b'
+    obtain ⟨k, rfl⟩ := Nat.exists_eq_add_of_le hbb
+    have := Nat.mul_le_mul_right l (pred_mul_pow_le hb k)
+    calc (b + k - 1) * l * 2 ^ b = (b + k - 1) * 2 ^ b * l := Nat.mul_right_comm _ _ _
+      _ ≤ (b - 1) * 2 ^ (b + k) * l := this
+      _ = (b - 1) * l * 2 ^ (b + k) := Nat.mul_right_comm _ _ _
+  have hmca : Q + (⟨mca', 2 ^ (2 * b'), Nat.two_pow_pos _⟩ : Frac) ≤ Q + ⟨mca, 2 ^ (2 * b), Nat.two_pow_pos _⟩ :=
+    Frac.add_le_add (Frac.le_refl Q) (by rw [Frac.le_def]; exact hq)
+  have L1 := Whir.Frac.le_max_left (Frac.max ⟨l * (Row.maxClaims - 1), 2 ^ b, Nat.two_pow_pos b⟩
+      ⟨(b - 1) * l, 2 ^ b, Nat.two_pow_pos b⟩)
+    (Frac.max ⟨2 * l, 2 ^ b, Nat.two_pow_pos b⟩ (Q + ⟨mca, 2 ^ (2 * b), Nat.two_pow_pos _⟩))
+  have L2 := Whir.Frac.le_max_right (Frac.max ⟨l * (Row.maxClaims - 1), 2 ^ b, Nat.two_pow_pos b⟩
+      ⟨(b - 1) * l, 2 ^ b, Nat.two_pow_pos b⟩)
+    (Frac.max ⟨2 * l, 2 ^ b, Nat.two_pow_pos b⟩ (Q + ⟨mca, 2 ^ (2 * b), Nat.two_pow_pos _⟩))
+  simp only [Dsig.Tactics.SoundnessBound.Frac.max_le_iff]
+  refine ⟨⟨Frac.le_trans (Frac.le_trans (hden _) (Whir.Frac.le_max_left _ _)) L1,
+      Frac.le_trans (Frac.le_trans hsw (Whir.Frac.le_max_right _ _)) L1⟩,
+    Frac.le_trans (Frac.le_trans (hden _) (Whir.Frac.le_max_left _ _)) L2,
+    Frac.le_trans (Frac.le_trans hmca (Whir.Frac.le_max_right _ _)) L2⟩
+
+/-- **A wider field only lowers the opening's error**: from `b = 2` on, `rbrAt` is antitone in the
+width. -/
+theorem rbrAt_antitone (r : Row) {b b' : Nat} (hb : 2 ≤ b) (hbb : b ≤ b') : rbrAt b' r ≤ rbrAt b r := by
+  unfold rbrAt
+  cases hp : r.shape.proximity with
+  | none =>
+    have h1 : ∀ e, r.shape.proximityAt e = none := fun e => by
+      unfold Dsig.Spine.BinPcsShape.proximityAt; rw [hp]
+    simp only [h1, Option.getD_none]
+    exact rbrTerms_antitone _ 0 0 0 b b' hb hbb (by simp)
+  | some lm =>
+    obtain ⟨l, mca0⟩ := lm
+    have hat : ∀ e, r.shape.proximityAt e = (mcaSumAt e r.shape.wordVars r.shape.logInvRate
+        r.shape.finalVars r.shape.agreement r.shape.mcaM r.shape.mcaD).map fun mca => (l, mca) := fun e => by
+      unfold Dsig.Spine.BinPcsShape.proximityAt; rw [hp]
+    rw [hat b, hat b']
+    cases hm : mcaSumAt b r.shape.wordVars r.shape.logInvRate r.shape.finalVars r.shape.agreement
+        r.shape.mcaM r.shape.mcaD with
+    | none =>
+      have hm' : mcaSumAt b' r.shape.wordVars r.shape.logInvRate r.shape.finalVars r.shape.agreement
+          r.shape.mcaM r.shape.mcaD = none := by
+        have e1 := Dsig.ConcreteSecurity.BinPcsAffine.mcaSumAt_isSome b r.shape.wordVars r.shape.logInvRate
+          r.shape.finalVars r.shape.agreement r.shape.mcaM r.shape.mcaD
+        have e2 := Dsig.ConcreteSecurity.BinPcsAffine.mcaSumAt_isSome b' r.shape.wordVars r.shape.logInvRate
+          r.shape.finalVars r.shape.agreement r.shape.mcaM r.shape.mcaD
+        rw [hm, ← e2] at e1
+        cases h' : mcaSumAt b' r.shape.wordVars r.shape.logInvRate r.shape.finalVars r.shape.agreement
+            r.shape.mcaM r.shape.mcaD with
+        | none => rfl
+        | some _ => simp [h'] at e1
+      rw [hm']
+      simp only [Option.map_none, Option.getD_none]
+      exact rbrTerms_antitone _ 0 0 0 b b' hb hbb (by simp)
+    | some x =>
+      obtain ⟨C, L, rfl, hall⟩ := mcaSumAt_split _ _ _ _ _ _ b x hm
+      rw [hall b']
+      simp only [Option.map_some, Option.getD_some]
+      refine rbrTerms_antitone _ l _ _ b b' hb hbb ?_
+      have h2 : 2 * b ≤ 2 * b' := Nat.mul_le_mul_left 2 hbb
+      have h3 : b' + 2 * b ≤ b + 2 * b' := by omega
+      rw [Nat.add_mul, Nat.add_mul, Nat.mul_assoc, Nat.mul_assoc, ← Nat.pow_add, ← Nat.pow_add]
+      exact Nat.add_le_add (Nat.mul_le_mul_left _ (Nat.pow_le_pow_right (by decide) h2))
+        (Nat.mul_le_mul_left _ (Nat.pow_le_pow_right (by decide) h3))
 
 end Width
 
@@ -345,8 +552,9 @@ section Opening
 open Dsig.Spine
 open Dsig.BinField Dsig.Piop Dsig.Crypto.RingSwitchSubfield Dsig.Piop.Twist CommRingOps
 
-/-- **The verifier statement at a row.** Over every challenge field `F` of the row's width
-(`F.bits = Target.fieldBits`: `bin320`, and `bin192` for Everyday80 after the switch), for every
+/-- **The verifier statement at a row.** Over every challenge field `F` at least as wide as the
+row's target asks (`Target.fieldBits ≤ F.bits`: `bin320` at every target, and `bin192` at
+`common128` and `everyday80`), for every
 list of claims on `6 + wordVars` variables and optional claim on the committed words `wc`, at most
 `1024` together, every prover strategy, every `N > 0` (the `N · 2^powBits` grinding words), and
 every committed word with list `members` (each with its honest sum-check data): if the strategy's
@@ -355,7 +563,7 @@ BaseFold acceptance satisfies `CWYZ26_AffineBaseFoldSound` at the row's shape (w
 Merkle collision occurs, the grinding check and `binPcsVerifyAt` together accept on at most a
 `2^-openingBits` fraction of the joint words and verifier coins. -/
 def Row.OpeningSound (r : Row) : Prop :=
-  ∀ (F : ChallengeField) (_ : F.bits = r.target.fieldBits) (N : Nat) (_ : 0 < N)
+  ∀ (F : ChallengeField) (_ : r.target.fieldBits ≤ F.bits) (N : Nat) (_ : 0 < N)
     (claims : List (Claim F.E)) (wc : Option (WordClaimOn F.E))
     (_ : claims.length + wordCount wc ≤ Row.maxClaims)
     (_ : ∀ cl ∈ claims, cl.1.length = 6 + r.shape.wordVars)
@@ -394,7 +602,7 @@ theorem Row.credit_le (r : Row) : r.credit ≤ r.powBits := by
 /-- The conditional verifier argument uses the error and round bounds.
 Keeping those premises explicit allows a research schedule to be checked
 without expanding the production constructor's accepted shapes. The row's error is taken at its
-target's width, which is the width of every field the statement quantifies over. -/
+target's width; over a wider field it is no larger (`rbrAt_antitone`). -/
 theorem Row.openingSound_of_bounds {r : Row}
     (herr : r.rbr ≤ Frac.twoNeg r.rbrBits)
     (hrounds : 3 + r.shape.wordVars ≤ 256) : r.OpeningSound := by
@@ -413,8 +621,8 @@ theorem Row.openingSound_of_bounds {r : Row}
       Frac.twoNeg (r.openingBits + 8) := by
     rw [← Row.rbrBits_eq]
     refine Frac.le_trans (binPcsRbrErrorPow_mono F.bits r.shape r.credit hl hK) ?_
-    rw [hF, ← Row.rbr_eq]
-    exact herr
+    rw [← rbrAt_eq]
+    exact Frac.le_trans (rbrAt_antitone r r.target.two_le_fieldBits hF) herr
   exact Frac.le_trans hpow (Frac.le_trans hbridge
     (rounds_mul_twoNeg _ r.openingBits hrounds _ hrbr))
 
@@ -434,6 +642,6 @@ theorem rows_opening_sound (rows : List Row) (h : rows.all Row.meets = true) :
 end Opening
 
 #assert_std_axioms Row.openingSound_of_meets Row.openingSound_of_bounds rows_opening_sound Row.rbr_eq
-  rbrAt_eq
+  rbrAt_eq rbrAt_antitone mcaSumAt_split levelBoundAt_split Target.two_le_fieldBits Target.fieldBits_le_320
 
 end Dsig.ConcreteSecurity.BinPcsPlan

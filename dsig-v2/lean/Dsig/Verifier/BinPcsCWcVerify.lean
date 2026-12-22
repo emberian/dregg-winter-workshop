@@ -375,7 +375,7 @@ phase `baseFoldOf`, honest list members for `finalEvalOf` and `wEvalOfWords`, ev
 some evaluation claim or on the word claim, and no Merkle collision. The batch is charged for
 `K + 1` claims. -/
 theorem verifyWords_opening_sound [Permutation] (ms : MerkleSuite) (r : Row) (hr : r.OpeningSound)
-    (h320 : r.target.fieldBits = 320) (root : Bytes) (pf : Proof)
+    (h320 : r.target.fieldBits ≤ 320) (root : Bytes) (pf : Proof)
     (N : Nat) (hN : 0 < N) (claims : List (List E × E)) (wc : WordClaim)
     (hK : claims.length + wordCount (some (wcOn wc)) ≤ Dsig.ConcreteSecurity.BinPcsPlan.Row.maxClaims)
     (hclLen : ∀ cl ∈ claims, cl.1.length = 6 + r.shape.wordVars)
@@ -398,7 +398,7 @@ theorem verifyWords_opening_sound [Permutation] (ms : MerkleSuite) (r : Row) (hr
         (ringPOf r claims (some wc.value) pf) (finalOf pf) (finalEvalOf r.finalVars)
         (wEvalOfWords claims wc) (baseFoldOf ms r root pf) c.2.1.1 c.2.1.2 c.2.2.1 c.2.2.2
     Frac.ofDiv accPow.length AllCoinsPow.length ≤ Frac.twoNeg r.openingBits :=
-  hr bin320 h320.symm N hN claims (some (wcOn wc)) hK hclLen
+  hr bin320 h320 N hN claims (some (wcOn wc)) hK hclLen
     (laneEvalsOf pf) (ringPOf r claims (some wc.value) pf) (finalOf pf) (finalEvalOf r.finalVars)
     (wEvalOfWords claims wc) (baseFoldOf ms r root pf) merkleCollision members hhonest hbf
     (fun m hm => (hfalse m hm).imp id fun h => ⟨wcOn wc, rfl, h⟩) hnocoll
