@@ -278,17 +278,20 @@ pub fn perm_inputs(rec: &RecordLayout, records: usize, bits: &[u64], publics: &[
     let k_count = rec.perms.len();
     assert_eq!(publics.len(), records * k_count);
     let mut inputs = vec![[0u64; 25]; k_count * records];
-    par::for_each_chunk_mut(&mut inputs, 1, |i, slot| {
-        let (k, t) = (i / records, i % records);
-        let base = t << rec.record_vars;
-        let mut s = publics[t * k_count + k];
-        for (j, cells) in rec.perms[k].in_cells.iter().enumerate() {
-            let x = cells.iter().fold(false, |acc, &c| acc ^ bit_at(bits, base + c as usize));
-            if x {
-                s[j / 64] ^= 1 << (j % 64);
+    par::for_each_chunk_mut(&mut inputs, 1, |off, part| {
+        for (n, slot) in part.iter_mut().enumerate() {
+            let i = off + n;
+            let (k, t) = (i / records, i % records);
+            let base = t << rec.record_vars;
+            let mut s = publics[t * k_count + k];
+            for (j, cells) in rec.perms[k].in_cells.iter().enumerate() {
+                let x = cells.iter().fold(false, |acc, &c| acc ^ bit_at(bits, base + c as usize));
+                if x {
+                    s[j / 64] ^= 1 << (j % 64);
+                }
             }
+            *slot = s;
         }
-        slot[0] = s;
     });
     inputs
 }
@@ -679,14 +682,20 @@ pub fn prove_hash(
     let bound = hb.bind(root, t);
     let inputs = perm_inputs(hb.rec, hb.records, bits, hb.publics);
     let total = hb.rec.instances(hb.records);
-    let (gkr, top, bottom) = prove_padded(Variant::Keccak24, &bound, &inputs, total, t);
+    // The claims are read off the verifier's replay of the proof, so the prover reduces exactly the
+    // points the verifier will (the replayed transcript is the prover's).
+    let mut replay = t.clone();
+    let (gkr, _, _) = prove_padded(Variant::Keccak24, &bound, &inputs, total, t);
+    let gkr_claims = verify(Variant::Keccak24, total, &bound, &gkr, &mut replay).expect("the honest GKR verifies");
+    *t = replay;
+    let [out, inp] = &gkr_claims[..] else { unreachable!("Keccak24 has an output and an input claim") };
     let claims = record_claims(
         hb.rec,
         hb.records,
         hb.publics,
         hb.public_outs,
-        (&top, gkr.top()[0]),
-        (&bottom, gkr.below()[0]),
+        (&out.point, out.value),
+        (&inp.point, inp.value),
     );
     let b = hb.records.trailing_zeros() as usize;
     let (reduction, r_h) = reduce_prove(&claims, hb.rec.record_vars, b, bits, t);
@@ -949,9 +958,15 @@ mod tests {
 
     #[test]
     fn record_claims_hold_on_the_honest_table() {
-        let f = fixture(4, 5);
+        for records in [4usize, 32, 64] {
+            record_claims_hold(records);
+        }
+    }
+
+    fn record_claims_hold(records: usize) {
+        let f = fixture(records, 5);
         let mut rng = SplitMix64::new(9);
-        let b = 2;
+        let b = records.trailing_zeros() as usize;
         let kv = f.rec.perm_vars();
         let total = f.rec.instances(f.records);
         let inputs = perm_inputs(&f.rec, f.records, &f.bits, &f.publics);
@@ -974,8 +989,21 @@ mod tests {
                     }
                 }
             }
-            assert_eq!(lhs, c.value);
+            assert_eq!(lhs, c.value, "records {records}");
         }
+        // The reduction alone on the true claims.
+        let mut tp = BinTranscript::new(b"red");
+        let (proof, r_h) = reduce_prove(&claims, f.rec.record_vars, b, &f.bits, &mut tp);
+        let got = reduce_verify(&claims, f.rec.record_vars, b, &proof, &mut BinTranscript::new(b"red"));
+        assert_eq!(got.map(|x| x.0), Ok(r_h), "reduction, records {records}");
+    }
+
+    /// 64 records: 256 GKR instances, where the GKR's instance variables past the packs reach its
+    /// skip width.
+    #[test]
+    fn keccak_dovetail_large_batch() {
+        let f = fixture(64, 11);
+        run(&f, &f.bits).unwrap();
     }
 
     #[test]

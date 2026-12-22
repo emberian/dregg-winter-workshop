@@ -504,31 +504,36 @@ fn record_cong(rec: &PublicRecord, beta: &[[Poly; K]], ww: &[[Poly; K]]) -> Cong
 /// `S = Σ W_w w' + Σ W_z z + K_c` from the committed words, and its quotient by `q`
 /// (`(S - r) / q` with `r = S mod q`; the honest `r` is zero).
 fn quotients(bits: &[u64], records: usize, congs: &[Cong]) -> Vec<i64> {
-    let w = weights();
     let mut out = vec![0i64; records * REPS];
-    par::for_each_chunk_mut(&mut out, REPS, |off, qs| {
-        let t = off / REPS;
-        let base = t << RECORD_VARS;
-        let c = &congs[t];
-        let wp: Vec<i128> = (0..K * N).map(|k| read_word(bits, base + HINT_AT + CELL * k + WP_OFF, &w.wp) as i128).collect();
-        let z: Vec<i128> =
-            (0..L * N).map(|m| read_word(bits, base + Z_AT + Z_BITS * m, &w.z) as i128 - SIGMA as i128).collect();
-        for (rep, q) in qs.iter_mut().enumerate() {
-            let mut s = c.kc[rep] as i128;
-            for r in 0..K {
-                for i in 0..N {
-                    s += c.ww[rep][r][i] as i128 * wp[N * r + i];
-                }
-            }
-            for sx in 0..L {
-                for i in 0..N {
-                    s += c.wz[rep][sx][i] as i128 * z[N * sx + i];
-                }
-            }
-            *q = s.div_euclid(Q as i128) as i64;
+    par::for_each_aligned_chunk_mut(&mut out, REPS, 1, |off, part| {
+        for (n, qs) in part.chunks_exact_mut(REPS).enumerate() {
+            record_quotients(bits, off / REPS + n, &congs[off / REPS + n], qs);
         }
     });
     out
+}
+
+/// One record's quotients into `qs` (`REPS` entries).
+fn record_quotients(bits: &[u64], t: usize, c: &Cong, qs: &mut [i64]) {
+    let w = weights();
+    let base = t << RECORD_VARS;
+    let wp: Vec<i128> = (0..K * N).map(|k| read_word(bits, base + HINT_AT + CELL * k + WP_OFF, &w.wp) as i128).collect();
+    let z: Vec<i128> =
+        (0..L * N).map(|m| read_word(bits, base + Z_AT + Z_BITS * m, &w.z) as i128 - SIGMA as i128).collect();
+    for (rep, q) in qs.iter_mut().enumerate() {
+        let mut s = c.kc[rep] as i128;
+        for r in 0..K {
+            for i in 0..N {
+                s += c.ww[rep][r][i] as i128 * wp[N * r + i];
+            }
+        }
+        for sx in 0..L {
+            for i in 0..N {
+                s += c.wz[rep][sx][i] as i128 * z[N * sx + i];
+            }
+        }
+        *q = s.div_euclid(Q as i128) as i64;
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -688,13 +693,15 @@ impl LinearForm for MlDsaForm {
     fn weights(&self) -> Vec<Ext5> {
         let mut w = vec![Ext5::ZERO; 1 << self.num_vars];
         self.lift.fill(&mut w);
-        par::for_each_chunk_mut(&mut w, 1 << RECORD_VARS, |off, rec| {
-            let lam = &self.lambdas[off >> RECORD_VARS];
-            for_each_word(lam, |at, tw, l| {
-                for (k, &x) in tw.iter().enumerate() {
-                    rec[at + k] += l * Ext5::from(Fp::new(x));
-                }
-            });
+        par::for_each_aligned_chunk_mut(&mut w, 1 << RECORD_VARS, 1, |off, part| {
+            for (n, rec) in part.chunks_exact_mut(1 << RECORD_VARS).enumerate() {
+                let lam = &self.lambdas[(off >> RECORD_VARS) + n];
+                for_each_word(lam, |at, tw, l| {
+                    for (k, &x) in tw.iter().enumerate() {
+                        rec[at + k] += l * Ext5::from(Fp::new(x));
+                    }
+                });
+            }
         });
         w
     }
