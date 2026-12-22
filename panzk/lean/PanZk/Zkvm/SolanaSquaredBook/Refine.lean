@@ -217,8 +217,8 @@ theorem upgrade_refines (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {c : Cx} {s 
   have gnew : GoodVk { v with vk := wide vk', commitment := wide cm, port := v.port, nonce := v.nonce + 1 } :=
     ⟨narrow_wide vk', gv.floor, narrow_wide cm, nlt, gv.port⟩
   obtain ⟨_, _, gl, li, ha⟩ := ledger_put nb h.good.ledger h.within.ledger h.acc (.vk _ gnew) new (.inr ⟨_, rfl, old, rfl⟩) put_
-  have fresh := set_put nb (fun y m => (h.good.done y m).2) h.within.done h.done putDone
-  have mem := set_mem nb h.good.registry h.within.registry h.reg some_ known
+  have fresh := set_put nb h.good.done h.within.done (chain_ne_zero nb hu (by simp [handoverOf])) h.done putDone
+  have mem := set_mem nb (fun y m => (h.good.registry.all y m).1) h.within.registry h.reg some_ known
   obtain ⟨auth, hauth⟩ := consent_held nb hu (held_list nb hc (held _ List.mem_cons_self))
   have adm : ∃ q, admits be v.floor (wide vk') q = true := by
     by_cases t : m.a = tagFloor
@@ -238,11 +238,8 @@ theorem upgrade_refines (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {c : Cx} {s 
     rw [ite_eq_left]
     simp only [Bool.and_eq_true, Bool.not_eq_true']
     exact ⟨⟨⟨by simpa using fresh.1, List.contains_iff_mem.2 mem⟩, hauth⟩, hq⟩
-  · refine ⟨⟨gl, fun y my => ?_, h.good.registry, h.good.vault, h.good.fees, h.good.inbox, h.good.slot, h.good.bond⟩,
-      ⟨li, fresh.2.1, h.within.registry⟩, ha, fresh.2.2, h.reg, h.vault, h.fees, h.inbox, h.slot, h.bond⟩
-    rcases List.mem_cons.1 my with rfl | my
-    · exact ⟨narrow_wide _, by rw [nar_wide]; exact chain_ne_zero nb hu (by simp [handoverOf])⟩
-    · exact h.good.done y my
+  · exact ⟨⟨gl, fresh.2.1, h.good.registry, h.good.vault, h.good.fees, h.good.inbox, h.good.slot, h.good.bond⟩,
+      ⟨li, fresh.2.2.1, h.within.registry⟩, ha, fresh.2.2.2, h.reg, h.vault, h.fees, h.inbox, h.slot, h.bond⟩
 
 #assert_std_axioms Wrote.all tick_refines deposit_refines upgrade_refines Rel.root
 

@@ -362,7 +362,7 @@ theorem finish_refines (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {c : Cx} {s :
   obtain ⟨evd, once, evok⟩ := evid
   obtain ⟨hl₁, each⟩ := h.wrote.all once
   let e : Exec P := ⟨wide c.tx, ws, evd, gs, items.filterMap EvItem.exit?, fee.toNat⟩
-  have fresh := set_put nb (fun y m => (h.base.good.done y m).2) h.base.within.done h.base.done put_
+  have fresh := set_put nb h.base.good.done h.base.within.done (by rw [← named, k₂]; exact chain_ne_zero nb k₁ (by simp)) h.base.done put_
   have onceK : (ws.map (·.1)).Nodup := by
     rw [wsk]
     exact List.pairwise_map.2 ((List.pairwise_map.1 once).imp fun ne e => ne (wide_inj e))
@@ -424,11 +424,8 @@ theorem finish_refines (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {c : Cx} {s :
     rw [ite_eq_left (by rw [Bool.and_eq_true]; exact ⟨bal, sv⟩)]
     simp only [e, h.vault.1]
   · have b := h.base
-    refine ⟨⟨h.ledger, fun y my => ?_, b.good.registry, ⟨_, h.vault.2, rfl⟩, ?_, b.good.inbox, b.good.slot, b.good.bond⟩,
-      ⟨h.within, fresh.2.1, b.within.registry⟩, h.acc, fresh.2.2, b.reg, ⟨rfl, h.vault.2⟩, ?_, b.inbox, b.slot, b.bond⟩
-    · rcases List.mem_cons.1 my with rfl | my
-      · exact ⟨narrow_wide _, by rw [nar_wide, ← named, k₂]; exact chain_ne_zero nb k₁ (by simp)⟩
-      · exact b.good.done y my
+    refine ⟨⟨h.ledger, fresh.2.1, b.good.registry, ⟨_, h.vault.2, rfl⟩, ?_, b.good.inbox, b.good.slot, b.good.bond⟩,
+      ⟨h.within, fresh.2.2.1, b.within.registry⟩, h.acc, fresh.2.2.2, b.reg, ⟨rfl, h.vault.2⟩, ?_, b.inbox, b.slot, b.bond⟩
     · show s.fees + fee.toNat < lim
       rw [b.fees, ← efees]; exact fees
     · show s.fees + fee.toNat = _

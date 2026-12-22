@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.Zkvm.SolanaSquaredBook.RefineExec
+import PanZk.Zkvm.SolanaSquaredBook.Court
 import PanZk.Zkvm.SolanaSquaredBook.RegionsItem
 import PanZk.Zkvm.SolanaSquaredBook.RegionsUpgrade
 import PanZk.Zkvm.SolanaSquaredBook.RegionsWrite
@@ -20,13 +21,12 @@ import Dsig.Tooth
   as many as the first public output says, to a state under the last root; or the blocks hashed are `Broken`.
 * `settles`: the same for a run with no claims, as a verifier meets it: it holds the deposits it made and the exits it
   pays, and compares three digests. It looks at no action and at no other proof.
-* `book_claim_unrefuted`, `fractal_book_settlement`: a recursion over runs of the book. The first gives
-  `proven_claim_unrefuted` its hypothesis on leaves; the second says the tree of `fractal_settlement_sound` over such runs
-  is one run of the kernel, from its first state to its last.
+* `book_claim_unrefuted`, `fractal_book_settlement`: a recursion over runs of the book. The first says that a tree over runs
+  of one action each is an honest claim that no opened state refutes (`proven_claim_unrefuted` for this book, with the
+  court of `Court.lean`); the second says the tree of `fractal_settlement_sound` over runs of any length is one run of the
+  kernel, from its first state to its last.
 
-`Collision H`, which `proven_claim_unrefuted` ends in, says two preimages of one root exist. For digests of 50 bytes that
-is so of every `H`, so what the instance adds is the claim itself: it is given here without that case, under `¬ Broken`,
-which is about the blocks `Q` alone.
+Every one of them holds unless the blocks `Q` that were compressed are `Broken`.
 -/
 
 namespace PanZk.Zkvm.SolanaSquared.Book
@@ -324,53 +324,33 @@ theorem header_of_root (nb : ¬ Broken H Q) {s : L2State} (g : Good s) (ri : Roo
   have h5 : s.vault = b := by rw [ev, ev', vv]
   rw [← h1, ← h2, ← h3, ← h4, ← h5]; rfl
 
-/-- **A chain of leaves is one run of the kernel**, and each leaf is one: from a state of the book under the first header. -/
+/-- One leaf is a run of the kernel, from any state the book keeps under its first header. -/
+theorem leaf_runs (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {inst : Dg} (sigs : TakesSigs H Q be inst) {x : Header × Header} {y : Left}
+    (leaf : BookLeaf H Q cfg be inst x y) {s : L2State} (hs : Kept H Q s) (e : header (commit H) s = x.1) :
+    ∃ (acts : List (Action P)) (s' : L2State), applyAll cfg be s acts = some s' ∧ Kept H Q s' ∧ header (commit H) s' = x.2 ∧ acts.length = y.acts := by
+  obtain ⟨hh, st, held, nd⟩ := leaf
+  obtain ⟨acts, s', run, g', w', r', e', len, _⟩ :=
+    (step_refines bc sigs st held hs.good hs.within hs.root (by rw [← e]; rfl) (nd s e)).resolve_left nb
+  exact ⟨acts, s', run, ⟨g', w', r'⟩, header_of_root nb g' r' hh e', len⟩
+
+/-- **A chain of leaves is one run of the kernel**, from a state of the book under the first header. -/
 theorem chain_runs (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {inst : Dg} (sigs : TakesSigs H Q be inst) :
     ∀ {xs : List (Header × Header)} {h h' : Header}, ChainTransitions xs h h' → (∀ x ∈ xs, ∃ y, BookLeaf H Q cfg be inst x y) →
-      ∀ {s : L2State}, Good s → StateIn H Q s → RootIn H Q s → header (commit H) s = h →
-        (∃ (acts : List (Action P)) (s' : L2State), applyAll cfg be s acts = some s' ∧ Good s' ∧ header (commit H) s' = h') ∧
-        ∀ x ∈ xs, ∃ (t : L2State) (acts : List (Action P)) (t' : L2State), header (commit H) t = x.1 ∧ applyAll cfg be t acts = some t' ∧
-          header (commit H) t' = x.2 ∧ ∀ y, BookLeaf H Q cfg be inst x y → y.acts = 1 → KernelStep (commit H) cfg be x := by
+      ∀ {s : L2State}, Kept H Q s → header (commit H) s = h →
+        ∃ (acts : List (Action P)) (s' : L2State), applyAll cfg be s acts = some s' ∧ Kept H Q s' ∧ header (commit H) s' = h' := by
   intro ch
-  have one : ∀ {x : Header × Header} {y : Left}, BookLeaf H Q cfg be inst x y → ∀ {s : L2State}, Good s → StateIn H Q s → RootIn H Q s →
-      header (commit H) s = x.1 → ∃ (acts : List (Action P)) (s' : L2State), applyAll cfg be s acts = some s' ∧ Good s' ∧ StateIn H Q s' ∧
-        RootIn H Q s' ∧ header (commit H) s' = x.2 ∧ acts.length = y.acts := by
-    intro x y ⟨hh, st, held, nd⟩ s g w ri e
-    obtain ⟨acts, s', run, g', w', r', e', len, _⟩ := (step_refines bc sigs st held g w ri (by rw [← e]; rfl) (nd s e)).resolve_left nb
-    exact ⟨acts, s', run, g', w', r', header_of_root nb g' r' hh e', len⟩
-  have each : ∀ {x : Header × Header}, (∃ y, BookLeaf H Q cfg be inst x y) → ∀ {s : L2State}, Good s → StateIn H Q s → RootIn H Q s →
-      header (commit H) s = x.1 → ∃ (t : L2State) (acts : List (Action P)) (t' : L2State), header (commit H) t = x.1 ∧ applyAll cfg be t acts = some t' ∧
-          header (commit H) t' = x.2 ∧ ∀ y, BookLeaf H Q cfg be inst x y → y.acts = 1 → KernelStep (commit H) cfg be x := by
-    intro x ⟨y, hy⟩ s g w ri e
-    obtain ⟨acts, s', run, _, _, _, e', _⟩ := one hy g w ri e
-    refine ⟨s, acts, s', e, run, e', fun y' hy' n => ?_⟩
-    obtain ⟨acts, s', run, _, _, _, e', len⟩ := one hy' g w ri e
-    rw [n] at len
-    obtain ⟨a, rfl⟩ := List.length_eq_one_iff.1 len
-    simp only [applyAll] at run
-    split at run
-    · cases run
-    · rename_i m ap
-      obtain rfl := Option.some.inj run
-      exact ⟨s, a, m, e, ap, e'⟩
   induction ch with
   | single a b =>
-    intro all s g w ri e
-    have hx := all _ List.mem_cons_self
-    refine ⟨?_, fun x m => by rw [List.mem_singleton.1 m]; exact each hx g w ri e⟩
-    obtain ⟨y, hy⟩ := hx
-    obtain ⟨acts, s', run, g', _, _, e', _⟩ := one hy g w ri e
-    exact ⟨acts, s', run, g', e'⟩
+    intro all s hs e
+    obtain ⟨y, hy⟩ := all _ List.mem_cons_self
+    obtain ⟨acts, s', run, k', e', _⟩ := leaf_runs nb bc sigs hy hs e
+    exact ⟨acts, s', run, k', e'⟩
   | @cons a b c rest _ ih =>
-    intro all s g w ri e
-    have hx := all _ List.mem_cons_self
-    obtain ⟨y, hy⟩ := id hx
-    obtain ⟨acts, s', run, g', w', r', e', _⟩ := one hy g w ri e
-    obtain ⟨⟨acts', s'', run', g'', e''⟩, each'⟩ := ih (fun x m => all x (List.mem_cons_of_mem _ m)) g' w' r' e'
-    refine ⟨⟨acts ++ acts', s'', applyAll_append run run', g'', e''⟩, fun x m => ?_⟩
-    rcases List.mem_cons.1 m with rfl | m
-    · exact each hx g w ri e
-    · exact each' x m
+    intro all s hs e
+    obtain ⟨y, hy⟩ := all _ List.mem_cons_self
+    obtain ⟨acts, s', run, k', e', _⟩ := leaf_runs nb bc sigs hy hs e
+    obtain ⟨acts', s'', run', k'', e''⟩ := ih (fun x m => all x (List.mem_cons_of_mem _ m)) k' e'
+    exact ⟨acts ++ acts', s'', applyAll_append run run', k'', e''⟩
 where
   applyAll_append {s m n : L2State} : ∀ {l l' : List (Action P)}, applyAll cfg be s l = some m → applyAll cfg be m l' = some n →
       applyAll cfg be s (l ++ l') = some n := by
@@ -386,29 +366,67 @@ where
         simp only [List.cons_append, applyAll, e]
         exact ih h h'
 
-/-- **The recursion's hypothesis on its leaves, discharged by the step book.** Take a recursion node the fixed-point verifier
-accepts, from a state of the book under its first header, whose leaves are proofs of the book of one action each. Then
-`proven_claim_unrefuted` applies: `AllLeavesSound`, and an honest claim with those headers that no challenge refutes. And
-the kernel runs from that state to one under the last header. -/
+/-- **A chain of leaves of one action each is a claim**: the kernel's own run, action by action, with the leaves' headers, through
+states the book keeps. -/
+theorem chain_claim (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {inst : Dg} (sigs : TakesSigs H Q be inst) :
+    ∀ {xs : List (Header × Header)} {h h' : Header}, ChainTransitions xs h h' → (∀ x ∈ xs, ∃ y, BookLeaf H Q cfg be inst x y ∧ y.acts = 1) →
+      ∀ {s : L2State}, Kept H Q s → header (commit H) s = h →
+        ∃ (steps : List (Action P × Header)) (s' : L2State), Runs (commit H) cfg be s steps ∧ (∀ m ∈ states cfg be s steps, Kept H Q m) ∧
+          steps.map (·.2) = xs.map (·.2) ∧ applyAll cfg be s (steps.map (·.1)) = some s' ∧ header (commit H) s' = h' := by
+  have one : ∀ {x : Header × Header}, (∃ y, BookLeaf H Q cfg be inst x y ∧ y.acts = 1) → ∀ {s : L2State}, Kept H Q s → header (commit H) s = x.1 →
+      ∃ a s', apply cfg be s a = some s' ∧ Kept H Q s' ∧ header (commit H) s' = x.2 := by
+    rintro x ⟨y, hy, n⟩ s hs e
+    obtain ⟨acts, s', run, k', e', len⟩ := leaf_runs nb bc sigs hy hs e
+    rw [n] at len
+    obtain ⟨a, rfl⟩ := List.length_eq_one_iff.1 len
+    simp only [applyAll] at run
+    split at run
+    · cases run
+    · rename_i m ap
+      obtain rfl := Option.some.inj run
+      exact ⟨a, m, ap, k', e'⟩
+  intro xs h h' ch
+  induction ch with
+  | single a b =>
+    intro all s hs e
+    obtain ⟨act, s', ap, k', e'⟩ := one (all _ List.mem_cons_self) hs e
+    refine ⟨[(act, b)], s', ⟨s', ap, e', trivial⟩, fun m hm => ?_, rfl, by simp only [List.map_cons, List.map_nil, applyAll, ap], e'⟩
+    simp only [states, ap, List.mem_cons, List.not_mem_nil, or_false] at hm
+    rcases hm with rfl | rfl
+    · exact hs
+    · exact k'
+  | @cons a b c rest _ ih =>
+    intro all s hs e
+    obtain ⟨act, s', ap, k', e'⟩ := one (all _ List.mem_cons_self) hs e
+    obtain ⟨steps, s'', run, kept, hd, run', e''⟩ := ih (fun x m => all x (List.mem_cons_of_mem _ m)) k' e'
+    refine ⟨(act, b) :: steps, s'', ⟨s', ap, e', run⟩, fun m hm => ?_, by simp only [List.map_cons, hd],
+      by simp only [List.map_cons, applyAll, ap]; exact run', e''⟩
+    simp only [states, ap] at hm
+    rcases List.mem_cons.1 hm with rfl | hm
+    · exact hs
+    · exact kept m hm
+
+/-- **The batch a verified recursion over the step book proves is never refuted.** Take a recursion node the fixed-point
+verifier accepts, from a state of the book under its first header, whose leaves are proofs of the book of one action each.
+Then `AllLeavesSound`, and from that state there is a claim with the node's headers that is the kernel's run, which reaches a
+state under the last header, and which the court does not refute at any step by any opened state the book keeps. Or among
+the blocks `Q` compressed, those of the opened states included, two different ones have one digest, or one has the zero digest. -/
 theorem book_claim_unrefuted {Vk : Type} [DecidableEq Vk] (bc : BookCfg H Q cfg) {inst : Dg} (sigs : TakesSigs H Q be inst) {selfVk : Vk} {out : Nat}
     {u : UniformPlanConfig} {cl : FixedPointPublicClaim Vk Header} {cs : List (FixedPointTree Vk Header)}
     (verified : FixedPointTree.TreeVerified (.recFold selfVk out u cl cs))
     (leaves : ∀ x ∈ (FixedPointTree.recFold selfVk out u cl cs).leafTransitions, ∃ y, BookLeaf H Q cfg be inst x y ∧ y.acts = 1)
-    {s : L2State} (g : Good s) (w : StateIn H Q s) (ri : RootIn H Q s) (e : header (commit H) s = cl.preState) :
-    Broken H Q ∨
-      ((FixedPointTree.AllLeavesSound cl.leafVk cl.budget (.recFold selfVk out u cl cs) ∧
-        (Collision (commit H) ∨ ∃ c : Claim P, c.start = cl.preState ∧ Honest (commit H) cfg be c ∧
-          c.steps.map (·.2) = (FixedPointTree.recFold selfVk out u cl cs).leafTransitions.map (·.2) ∧
-          ∀ i t, refutes (commit H) cfg be c.start c.steps i t = true → Collision (commit H))) ∧
-      ∃ (acts : List (Action P)) (s' : L2State), applyAll cfg be s acts = some s' ∧ header (commit H) s' = cl.postState) := by
+    {s : L2State} (hs : Kept H Q s) (e : header (commit H) s = cl.preState) :
+    Broken H Q ∨ FixedPointTree.AllLeavesSound cl.leafVk cl.budget (.recFold selfVk out u cl cs) ∧
+      ∃ (c : Claim P) (s' : L2State), c.start = cl.preState ∧ Runs (commit H) cfg be s c.steps ∧
+        c.steps.map (·.2) = (FixedPointTree.recFold selfVk out u cl cs).leafTransitions.map (·.2) ∧
+        applyAll cfg be s (c.steps.map (·.1)) = some s' ∧ header (commit H) s' = cl.postState ∧
+        ∀ i t, Kept H Q t → refutes (commit H) cfg be c.start c.steps i t = false := by
   by_cases nb : Broken H Q
   · exact .inl nb
-  have chain := ((fixed_point_semvm_verifier_sound (.recFold selfVk out u cl cs)).2 selfVk out u cl cs rfl verified).2
-  obtain ⟨⟨acts, s', run, _, e'⟩, each⟩ := chain_runs nb bc sigs chain (fun x m => (leaves x m).imp fun _ h => h.1) g w ri e
-  refine .inr ⟨proven_claim_unrefuted verified fun x m => ?_, acts, s', run, e'⟩
-  obtain ⟨y, hy, n⟩ := leaves x m
-  obtain ⟨_, _, _, _, _, _, ks⟩ := each x m
-  exact ks y hy n
+  obtain ⟨all, chain⟩ := (fixed_point_semvm_verifier_sound (.recFold selfVk out u cl cs)).2 selfVk out u cl cs rfl verified
+  obtain ⟨steps, s', run, kept, hd, run', e'⟩ := chain_claim nb bc sigs chain leaves hs e
+  exact .inr ⟨all, ⟨cl.preState, steps⟩, s', rfl, run, hd, run', e', fun i t ht =>
+    by rw [← e]; exact (book_court_never_slashes_honest run kept i ht).resolve_left nb⟩
 
 /-- **Nested settlement over the step book.** The settlement tree of `2 ^ (k + 1)` batches between the headers `hd lo`,
 `hd (lo + 1)`, …, each proved by the book and of any number of actions: what `fractal_settlement_sound` says of the tree,
@@ -417,7 +435,7 @@ under the last. -/
 theorem fractal_book_settlement {Vk : Type} [DecidableEq Vk] (bc : BookCfg H Q cfg) {inst : Dg} (sigs : TakesSigs H Q be inst) (selfVk leafVk : Vk)
     (budget : FixedPointSecurityBudget) (plan : UniformPlanConfig) (hplan : uniformPlanGuard budget plan = true) (hd : Nat → Header) (k lo : Nat)
     (leaves : ∀ x ∈ (fractalTree selfVk leafVk budget plan hd (k + 1) lo).leafTransitions, ∃ y, BookLeaf H Q cfg be inst x y)
-    {s : L2State} (g : Good s) (w : StateIn H Q s) (ri : RootIn H Q s) (e : header (commit H) s = hd lo) :
+    {s : L2State} (hs : Kept H Q s) (e : header (commit H) s = hd lo) :
     let t := fractalTree selfVk leafVk budget plan hd (k + 1) lo
     t.publicStatementArityWords = 15 ∧ t.leafTransitions.length = 2 ^ (k + 1) ∧ FixedPointTree.AllLeavesSound leafVk budget t ∧
       (Broken H Q ∨ ∃ (acts : List (Action P)) (s' : L2State), applyAll cfg be s acts = some s' ∧
@@ -427,7 +445,7 @@ theorem fractal_book_settlement {Vk : Type} [DecidableEq Vk] (bc : BookCfg H Q c
   refine ⟨h₁, h₂, h₃, ?_⟩
   by_cases nb : Broken H Q
   · exact .inl nb
-  obtain ⟨⟨acts, s', run, _, e'⟩, _⟩ := chain_runs nb bc sigs chain leaves g w ri e
+  obtain ⟨acts, s', run, _, e'⟩ := chain_runs nb bc sigs chain leaves hs e
   exact .inr ⟨acts, s', run, e'⟩
 
 end Recursion
@@ -553,7 +571,7 @@ def stepBookDigest : List UInt8 :=
   Dsig.Emit.turboShake256List stepStateBook.data.toList SemVmBookDigest.bookDomain SemVmBookDigest.digestBytes
 
 #assert_std_axioms run_refines step_refines solanaSquaredStepBook_regions solanaSquaredStepBook_semantics solanaSquaredStepBook_sound settles
-  chain_runs book_claim_unrefuted fractal_book_settlement tooth_unbalanced_execution_refused tooth_exit_beyond_the_vault tooth_port_overdrawn
+  chain_runs chain_claim book_claim_unrefuted fractal_book_settlement tooth_unbalanced_execution_refused tooth_exit_beyond_the_vault tooth_port_overdrawn
   tooth_mint_of_the_bridged_asset a_run
   bookCfg_ok sigBackend_ok
 

@@ -339,15 +339,19 @@ theorem good_get {l : Ledger} (g : GoodLedger l) {k : Key} {a : Account} (h : ge
   obtain ⟨j, m⟩ := mem_of_get h; exact g.accounts _ m
 
 /-- The digest `x` was not in the set, and is put there. -/
-theorem set_put (nb : ¬ Broken H Q) {l : List Digest} {x r r' : Dg} (hn : ∀ y ∈ l, nar y ≠ Dg.zero) (ht : TreeIn H Q depth (setLeaf l))
+theorem set_put (nb : ¬ Broken H Q) {l : List Digest} {x r r' : Dg} (g : GoodSet l) (ht : TreeIn H Q depth (setLeaf l)) (hx : x ≠ Dg.zero)
     (hr : r = treeRoot H depth (setLeaf l)) (h : Put H Q (slotOf x) Dg.zero x r r') :
-    wide x ∉ l ∧ TreeIn H Q depth (setLeaf (wide x :: l)) ∧ r' = treeRoot H depth (setLeaf (wide x :: l)) := by
+    wide x ∉ l ∧ GoodSet (wide x :: l) ∧ TreeIn H Q depth (setLeaf (wide x :: l)) ∧ r' = treeRoot H depth (setLeaf (wide x :: l)) := by
   obtain ⟨sibs, hl, p, p'⟩ := h
   rw [← hl] at ht hr
   obtain ⟨_, ev, er, hin⟩ := path_opens nb ht p p' hr
   rw [hl] at er hin
   have eq : setLeaf (wide x :: l) = set (setLeaf l) (slotOf x) x := by rw [setLeaf_cons, slot_wide, nar_wide]
-  refine ⟨fun m => fresh_of_setLeaf hn ev.symm _ m (slot_wide x), by rw [eq]; exact hin, by rw [eq]; exact er⟩
+  have fresh := fresh_of_setLeaf (fun y m => (g.all y m).2) ev.symm
+  refine ⟨fun m => fresh _ m (slot_wide x), ⟨fun y m => ?_, List.pairwise_cons.2 ⟨fun y m e => fresh y m (e.symm.trans (slot_wide x)), g.slots⟩⟩, by rw [eq]; exact hin, by rw [eq]; exact er⟩
+  rcases List.mem_cons.1 m with rfl | m
+  · exact ⟨narrow_wide x, by rw [nar_wide]; exact hx⟩
+  · exact g.all y m
 
 /-- `x` is in the set. -/
 theorem set_mem (nb : ¬ Broken H Q) {l : List Digest} {x r r' : Dg} (hn : ∀ y ∈ l, Narrow y) (ht : TreeIn H Q depth (setLeaf l))

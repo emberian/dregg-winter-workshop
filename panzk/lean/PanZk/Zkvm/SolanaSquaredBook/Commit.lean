@@ -435,11 +435,16 @@ structure GoodLedger (l : Ledger) : Prop where
   accounts : ∀ e ∈ l, GoodAcc e.2
   slots : l.Pairwise fun a b => slot a.1 ≠ slot b.1
 
+/-- A set of digests a tree keeps: none of them zero, no two at one place. -/
+structure GoodSet (l : List Digest) : Prop where
+  all : ∀ x ∈ l, Narrow x ∧ nar x ≠ Dg.zero
+  slots : l.Pairwise fun a b => slot a ≠ slot b
+
 /-- The states the book keeps. -/
 structure Good (s : L2State) : Prop where
   ledger : GoodLedger s.accounts
-  done : ∀ x ∈ s.done, Narrow x ∧ nar x ≠ Dg.zero
-  registry : ∀ x ∈ s.registry, Narrow x
+  done : GoodSet s.done
+  registry : GoodSet s.registry
   vault : ∃ v : Nat, v < lim ∧ s.vault = [(native, (v : Int))]
   fees : s.fees < lim
   inbox : s.inbox < 2 ^ 64

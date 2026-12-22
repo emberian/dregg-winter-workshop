@@ -40,10 +40,11 @@ carries every way to act, cleared together:
   floor allows, across upgrades, given that an accepted floor proof is true (`FloorSound`). `floorHolds_of_admits` is
   that fact for a floor that is a canonical program and a key whose circuit is admitted for it (`VkAdmits`).
 * `solanaSquared_court_never_slashes_honest`: the L1 court re-executes one step of a claimed trace on an opened state.
-  A trace of kernel steps is never refuted, or two states are exhibited with one commitment; a claim that is not
-  such a trace is refuted at some step (`court_refutes_false`). `proven_claim_unrefuted` gives the first for the trace a
-  verified recursion proves (`fixed_point_semvm_verifier_sound`), and `honest_bond_never_falls` says what a proposer's
-  bond does under any list of challenges.
+  A trace of kernel steps is never refuted, unless what the trace's states and the opened one gave the hashes is
+  `Broken`: two entries of that list differ and have one digest. A claim that is not such a trace is refuted at some step
+  (`court_refutes_false`). `proven_claim_unrefuted` gives the first for the trace a verified recursion proves
+  (`fixed_point_semvm_verifier_sound`), and `honest_bond_never_falls` says what a proposer's bond does under any list of
+  challenges. `SolanaSquaredBook/Court.lean` has the same of the step book's trees, down to the blocks they compress.
 -/
 
 namespace PanZk.Zkvm.SolanaSquared
@@ -1467,11 +1468,39 @@ def header (H : Commit) (s : L2State) : Header where
   dreggBondPool := s.bondPool
   slot := s.slot
 
-/-- Two preimages of one root. -/
-def Collision (H : Commit) : Prop :=
-  (∃ x y, x ≠ y ∧ H.accounts x = H.accounts y) ∨ ∃ x y, x ≠ y ∧ H.registry x = H.registry y
+/-- One input of a header's hashes. -/
+inductive Preimage where
+  | accounts (x : Ledger × Nat × Nat × List Digest)
+  | registry (r : List Digest)
+  deriving DecidableEq, Repr
 
-theorem header_inj {H : Commit} {s t : L2State} (h : header H s = header H t) : s = t ∨ Collision H := by
+/-- What the header of `s` hashed. -/
+def hashed (s : L2State) : List Preimage := [.accounts (s.accounts, s.fees, s.inbox, s.done), .registry s.registry]
+
+/-- Two different inputs of one hash with one digest. -/
+def Clash (H : Commit) : Preimage → Preimage → Prop
+  | .accounts x, .accounts y => x ≠ y ∧ H.accounts x = H.accounts y
+  | .registry x, .registry y => x ≠ y ∧ H.registry x = H.registry y
+  | _, _ => False
+
+instance (H : Commit) : ∀ x y, Decidable (Clash H x y)
+  | .accounts _, .accounts _ => inferInstanceAs (Decidable (_ ∧ _))
+  | .registry _, .registry _ => inferInstanceAs (Decidable (_ ∧ _))
+  | .accounts _, .registry _ => inferInstanceAs (Decidable False)
+  | .registry _, .accounts _ => inferInstanceAs (Decidable False)
+
+/-- **The list `Q` of what was hashed holds a collision.** `Q` is finite and each theorem below names it, so this is decided
+by looking at it (`Example.tooth_broken_is_decided`). That two inputs of one digest exist somewhere is true of every `H`, by counting, and would
+say nothing. -/
+def Broken (H : Commit) (Q : List Preimage) : Prop := ∃ x ∈ Q, ∃ y ∈ Q, Clash H x y
+
+instance (H : Commit) (Q : List Preimage) : Decidable (Broken H Q) := inferInstanceAs (Decidable (∃ x ∈ Q, ∃ y ∈ Q, Clash H x y))
+
+theorem Broken.mono {H : Commit} {Q R : List Preimage} (sub : ∀ x ∈ Q, x ∈ R) : Broken H Q → Broken H R :=
+  fun ⟨x, hx, y, hy, c⟩ => ⟨x, sub x hx, y, sub y hy, c⟩
+
+/-- One header is of one state, unless the four inputs hashed for the two are broken. -/
+theorem header_inj {H : Commit} {s t : L2State} (h : header H s = header H t) : s = t ∨ Broken H (hashed s ++ hashed t) := by
   simp only [header, Header.mk.injEq] at h
   obtain ⟨ha, hr, hv, hb, hs⟩ := h
   by_cases a : (s.accounts, s.fees, s.inbox, s.done) = (t.accounts, t.fees, t.inbox, t.done)
@@ -1481,8 +1510,9 @@ theorem header_inj {H : Commit} {s t : L2State} (h : header H s = header H t) : 
       obtain ⟨rfl, rfl, rfl, rfl⟩ := a
       subst hv hb hs r
       exact .inl rfl
-    · exact .inr (.inr ⟨_, _, r, hr⟩)
-  · exact .inr (.inl ⟨_, _, a, ha⟩)
+    · exact .inr ⟨.registry s.registry, by simp [hashed], .registry t.registry, by simp [hashed], r, hr⟩
+  · exact .inr ⟨.accounts (s.accounts, s.fees, s.inbox, s.done), by simp [hashed],
+      .accounts (t.accounts, t.fees, t.inbox, t.done), by simp [hashed], a, ha⟩
 
 /-- What a proposer claims of a batch: the header it starts from, and after each action the header it leaves. -/
 structure Claim (P : Type) where
@@ -1498,6 +1528,17 @@ def Runs (H : Commit) (cfg : Config) (be : Backend P) : L2State → List (Action
 def Honest (H : Commit) (cfg : Config) (be : Backend P) (c : Claim P) : Prop :=
   ∃ s, header H s = c.start ∧ Runs H cfg be s c.steps
 
+/-- The states the kernel goes through on the claimed actions, the first included. -/
+def states (cfg : Config) (be : Backend P) : L2State → List (Action P × Header) → List L2State
+  | s, [] => [s]
+  | s, (a, _) :: rest => s :: match apply cfg be s a with
+    | none => []
+    | some s' => states cfg be s' rest
+
+/-- What a trace from `s` hashed: the inputs of every header on it. -/
+def traced (cfg : Config) (be : Backend P) (s : L2State) (steps : List (Action P × Header)) : List Preimage :=
+  (states cfg be s steps).flatMap hashed
+
 /-- **The court.** The challenger names a step and opens the state before it. The court checks the opening against the
 claimed header, runs the kernel once and refutes the claim when the header it gets is not the one claimed. -/
 def refutes (H : Commit) (cfg : Config) (be : Backend P) : Header → List (Action P × Header) → Nat → L2State → Bool
@@ -1505,25 +1546,34 @@ def refutes (H : Commit) (cfg : Config) (be : Backend P) : Header → List (Acti
   | h, (a, h') :: _, 0, s => decide (header H s = h) && (apply cfg be s a).map (header H) != some h'
   | _, (_, h') :: rest, i + 1, s => refutes H cfg be h' rest i s
 
-theorem runs_unrefuted {H : Commit} {cfg : Config} {be : Backend P} : ∀ (steps : List (Action P × Header)) (s : L2State),
-    Runs H cfg be s steps → ∀ i t, refutes H cfg be (header H s) steps i t = true → Collision H
+/-- **What a refutation of the kernel's own run is**: at some action of it, an opened state with the header of the run's state
+there, on which the kernel does something else. -/
+theorem refuted_at {H : Commit} {cfg : Config} {be : Backend P} : ∀ (steps : List (Action P × Header)) (s : L2State),
+    Runs H cfg be s steps → ∀ i t, refutes H cfg be (header H s) steps i t = true →
+      ∃ m ∈ states cfg be s steps, ∃ a h, (a, h) ∈ steps ∧ header H t = header H m ∧
+        (apply cfg be m a).map (header H) = some h ∧ (apply cfg be t a).map (header H) ≠ some h
   | [], _, _, _, _, h => by cases h
   | (a, h') :: rest, s, ⟨s', e, eh, r⟩, 0, t, h => by
-    simp only [refutes, Bool.and_eq_true, decide_eq_true_eq] at h
-    rcases header_inj h.1 with rfl | col
-    · rw [e] at h; simp [eh] at h
-    · exact col
+    simp only [refutes, Bool.and_eq_true, decide_eq_true_eq, bne_iff_ne] at h
+    exact ⟨s, List.mem_cons_self, a, h', List.mem_cons_self, h.1, by rw [e]; simp [eh], h.2⟩
   | (a, h') :: rest, s, ⟨s', e, eh, r⟩, i + 1, t, h => by
     simp only [refutes] at h
     rw [← eh] at h
-    exact runs_unrefuted rest s' r i t h
+    obtain ⟨m, hm, a', h'', ha, x⟩ := refuted_at rest s' r i t h
+    exact ⟨m, by simp only [states, e]; exact List.mem_cons_of_mem _ hm, a', h'', List.mem_cons_of_mem _ ha, x⟩
 
-/-- **An honest claim is never refuted**: whatever step a challenger names and whatever state they open, a refutation of
-a claim that is the kernel's run exhibits two preimages of one root. -/
-theorem solanaSquared_court_never_slashes_honest {H : Commit} {cfg : Config} {be : Backend P} {c : Claim P}
-    (honest : Honest H cfg be c) (i : Nat) (t : L2State) (h : refutes H cfg be c.start c.steps i t = true) : Collision H := by
-  obtain ⟨s, e, r⟩ := honest
-  exact runs_unrefuted c.steps s r i t (e ▸ h)
+/-- **An honest claim is never refuted**: whatever step a challenger names and whatever state they open, a refutation of a claim
+that is the kernel's run from `s` shows a collision among what was hashed for the run's states and the opened one. -/
+theorem solanaSquared_court_never_slashes_honest {H : Commit} {cfg : Config} {be : Backend P} {c : Claim P} {s : L2State}
+    (start : header H s = c.start) (run : Runs H cfg be s c.steps) (i : Nat) (t : L2State)
+    (h : refutes H cfg be c.start c.steps i t = true) : Broken H (hashed t ++ traced cfg be s c.steps) := by
+  obtain ⟨m, hm, a, h', _, e, good, bad⟩ := refuted_at c.steps s run i t (start ▸ h)
+  rcases header_inj e with rfl | b
+  · exact absurd good bad
+  · refine b.mono fun x hx => ?_
+    rcases List.mem_append.1 hx with hx | hx
+    · exact List.mem_append_left _ hx
+    · exact List.mem_append_right _ (List.mem_flatMap.2 ⟨m, hm, hx⟩)
 
 /-- **A false claim has a refutation.** From a state `s` with the claimed starting header, a claim whose steps are not the
 kernel's is refuted at some step, by the state the kernel reaches there: anyone who runs the batch finds it. -/
@@ -1542,48 +1592,61 @@ theorem court_refutes_false {H : Commit} {cfg : Config} {be : Backend P} : ∀ (
 section Recursion
 open PanZk.Zkvm.FixedPointSemVmVerifier
 
-/-- One step of the kernel between two headers: what a leaf's proof establishes. -/
-def KernelStep (H : Commit) (cfg : Config) (be : Backend P) (x : Header × Header) : Prop :=
-  ∃ s a s', header H s = x.1 ∧ apply cfg be s a = some s' ∧ header H s' = x.2
+/-- One step of the kernel between two headers, both states' inputs in `Q`: what a leaf's proof establishes. -/
+def KernelStep (H : Commit) (cfg : Config) (be : Backend P) (Q : List Preimage) (x : Header × Header) : Prop :=
+  ∃ s a s', header H s = x.1 ∧ apply cfg be s a = some s' ∧ header H s' = x.2 ∧ ∀ y ∈ hashed s ++ hashed s', y ∈ Q
 
-/-- A chain of kernel steps is an honest claim with those headers, or a collision. -/
-theorem honest_of_chain {H : Commit} {cfg : Config} {be : Backend P} : ∀ {xs : List (Header × Header)} {h h' : Header},
-    ChainTransitions xs h h' → (∀ x ∈ xs, KernelStep H cfg be x) →
-      Collision H ∨ ∃ s steps, header H s = h ∧ Runs H cfg be s steps ∧ steps.map (·.2) = xs.map (·.2) := by
+/-- A chain of kernel steps is an honest claim with those headers whose states' inputs are in `Q`, or `Q` is broken. -/
+theorem honest_of_chain {H : Commit} {cfg : Config} {be : Backend P} {Q : List Preimage} : ∀ {xs : List (Header × Header)} {h h' : Header},
+    ChainTransitions xs h h' → (∀ x ∈ xs, KernelStep H cfg be Q x) →
+      Broken H Q ∨ ∃ s steps, header H s = h ∧ Runs H cfg be s steps ∧ steps.map (·.2) = xs.map (·.2) ∧ ∀ y ∈ traced cfg be s steps, y ∈ Q := by
   intro xs h h' ch
   induction ch with
   | single a b =>
     intro all
-    obtain ⟨s, act, s', e, ap, e'⟩ := all _ List.mem_cons_self
-    exact .inr ⟨s, [(act, b)], e, ⟨s', ap, e', trivial⟩, rfl⟩
+    obtain ⟨s, act, s', e, ap, e', sub⟩ := all _ List.mem_cons_self
+    exact .inr ⟨s, [(act, b)], e, ⟨s', ap, e', trivial⟩, rfl, by simpa [traced, states, ap] using sub⟩
   | @cons a b c rest _ ih =>
     intro all
-    obtain ⟨s, act, s', e, ap, e'⟩ := all _ List.mem_cons_self
-    rcases ih fun x hx => all x (List.mem_cons_of_mem _ hx) with col | ⟨t, steps, et, r, hs⟩
-    · exact .inl col
-    · rcases header_inj (e'.trans et.symm) with rfl | col
-      · exact .inr ⟨s, (act, b) :: steps, e, ⟨s', ap, e', r⟩, by simp only [List.map_cons, hs]⟩
-      · exact .inl col
+    obtain ⟨s, act, s', e, ap, e', sub⟩ := all _ List.mem_cons_self
+    rcases ih fun x hx => all x (List.mem_cons_of_mem _ hx) with br | ⟨t, steps, et, r, hs, sub'⟩
+    · exact .inl br
+    · have tq : ∀ y ∈ hashed t, y ∈ Q := fun y hy => sub' y (by
+        cases steps <;> simp only [traced, states, List.flatMap_cons] <;> exact List.mem_append_left _ hy)
+      rcases header_inj (e'.trans et.symm) with rfl | br
+      · refine .inr ⟨s, (act, b) :: steps, e, ⟨s', ap, e', r⟩, by simp only [List.map_cons, hs], fun y hy => ?_⟩
+        simp only [traced, states, ap, List.flatMap_cons] at hy
+        rcases List.mem_append.1 hy with hy | hy
+        · exact sub y (List.mem_append_left _ hy)
+        · exact sub' y hy
+      · refine .inl (br.mono fun y hy => ?_)
+        rcases List.mem_append.1 hy with hy | hy
+        · exact sub y (List.mem_append_right _ hy)
+        · exact tq y hy
 
 /-- **The batch a verified recursion proves is never refuted.** For a recursion node the fixed-point verifier accepts
-(`verified`), whose leaves are steps of the kernel (`leaves`: what the leaf key's soundness gives of each leaf proof it
-accepted, with outcome 0 and a sound plan, `AllLeavesSound`): there is a claim from the root's header before to its
-header after, with one header a leaf, that is the kernel's run, and any refutation of it exhibits a collision. -/
-theorem proven_claim_unrefuted {Vk : Type} [DecidableEq Vk] {H : Commit} {cfg : Config} {be : Backend P} {selfVk : Vk} {out : Nat}
-    {u : UniformPlanConfig} {cl : FixedPointPublicClaim Vk Header} {cs : List (FixedPointTree Vk Header)}
+(`verified`), whose leaves are steps of the kernel on states whose inputs are in `Q` (`leaves`: what the leaf key's soundness
+gives of each leaf proof it accepted, with outcome 0 and a sound plan, `AllLeavesSound`): `Q` is broken, or there is a claim
+from the root's header before to its header after, with one header a leaf, that is the kernel's run, and a refutation of it
+by a state `t` breaks `Q` with what was hashed for `t`. -/
+theorem proven_claim_unrefuted {Vk : Type} [DecidableEq Vk] {H : Commit} {cfg : Config} {be : Backend P} {Q : List Preimage} {selfVk : Vk}
+    {out : Nat} {u : UniformPlanConfig} {cl : FixedPointPublicClaim Vk Header} {cs : List (FixedPointTree Vk Header)}
     (verified : FixedPointTree.TreeVerified (.recFold selfVk out u cl cs))
-    (leaves : ∀ x ∈ (FixedPointTree.recFold selfVk out u cl cs).leafTransitions, KernelStep H cfg be x) :
+    (leaves : ∀ x ∈ (FixedPointTree.recFold selfVk out u cl cs).leafTransitions, KernelStep H cfg be Q x) :
     FixedPointTree.AllLeavesSound cl.leafVk cl.budget (.recFold selfVk out u cl cs) ∧
-    (Collision H ∨ ∃ c : Claim P, c.start = cl.preState ∧ Honest H cfg be c ∧
+    (Broken H Q ∨ ∃ c : Claim P, c.start = cl.preState ∧ Honest H cfg be c ∧
       c.steps.map (·.2) = (FixedPointTree.recFold selfVk out u cl cs).leafTransitions.map (·.2) ∧
-      ∀ i t, refutes H cfg be c.start c.steps i t = true → Collision H) := by
+      ∀ i t, refutes H cfg be c.start c.steps i t = true → Broken H (hashed t ++ Q)) := by
   obtain ⟨_, sound⟩ := fixed_point_semvm_verifier_sound (.recFold selfVk out u cl cs)
   obtain ⟨all, chain⟩ := sound selfVk out u cl cs rfl verified
   refine ⟨all, ?_⟩
-  rcases honest_of_chain chain leaves with col | ⟨s, steps, e, r, hs⟩
-  · exact .inl col
-  · have honest : Honest H cfg be ⟨cl.preState, steps⟩ := ⟨s, e, r⟩
-    exact .inr ⟨⟨cl.preState, steps⟩, rfl, honest, hs, solanaSquared_court_never_slashes_honest honest⟩
+  rcases honest_of_chain chain leaves with br | ⟨s, steps, e, r, hs, sub⟩
+  · exact .inl br
+  · refine .inr ⟨⟨cl.preState, steps⟩, rfl, ⟨s, e, r⟩, hs, fun i t h => ?_⟩
+    refine (solanaSquared_court_never_slashes_honest (c := ⟨cl.preState, steps⟩) e r i t h).mono fun y hy => ?_
+    rcases List.mem_append.1 hy with hy | hy
+    · exact List.mem_append_left _ hy
+    · exact List.mem_append_right _ (sub y hy)
 
 end Recursion
 
@@ -1612,18 +1675,25 @@ def settleAll (H : Commit) (cfg : Config) (be : Backend P) (c : Claim P) (stake 
     (cs : List (Nat × L2State)) : Bonds :=
   cs.foldl (fun b x => settle stake b (refutes H cfg be c.start c.steps x.1 x.2)) b
 
-/-- **Challenging an honest claim pays the proposer.** Under any list of challenges an honest proposer's bond grows by every
-stake put up against it, or a collision is exhibited. -/
-theorem honest_bond_never_falls {H : Commit} {cfg : Config} {be : Backend P} {c : Claim P} (honest : Honest H cfg be c)
-    (stake : Nat) : ∀ (cs : List (Nat × L2State)) (b : Bonds),
-      Collision H ∨ (settleAll H cfg be c stake b cs).proposer = b.proposer + stake * cs.length
+/-- **Challenging an honest claim pays the proposer.** Under any list of challenges the bond of a proposer whose claim is the
+kernel's run from `s` grows by every stake put up against it, unless what was hashed for the run's states and the opened
+ones is broken. -/
+theorem honest_bond_never_falls {H : Commit} {cfg : Config} {be : Backend P} {c : Claim P} {s : L2State} (start : header H s = c.start)
+    (run : Runs H cfg be s c.steps) (stake : Nat) : ∀ (cs : List (Nat × L2State)) (b : Bonds),
+      Broken H ((cs.flatMap fun x => hashed x.2) ++ traced cfg be s c.steps) ∨
+        (settleAll H cfg be c stake b cs).proposer = b.proposer + stake * cs.length
   | [], b => .inr (by simp [settleAll])
   | x :: cs, b => by
     cases r : refutes H cfg be c.start c.steps x.1 x.2 with
-    | true => exact .inl (solanaSquared_court_never_slashes_honest honest x.1 x.2 r)
+    | true =>
+      refine .inl ((solanaSquared_court_never_slashes_honest start run x.1 x.2 r).mono fun y hy => ?_)
+      rw [List.flatMap_cons, List.append_assoc]
+      rcases List.mem_append.1 hy with hy | hy
+      · exact List.mem_append_left _ hy
+      · exact List.mem_append_right _ (List.mem_append_right _ hy)
     | false =>
-      rcases honest_bond_never_falls honest stake cs (settle stake b false) with col | e
-      · exact .inl col
+      rcases honest_bond_never_falls start run stake cs (settle stake b false) with br | e
+      · exact .inl (br.mono fun y hy => by rw [List.flatMap_cons, List.append_assoc]; exact List.mem_append_right _ hy)
       · refine .inr ?_
         show (settleAll H cfg be c stake (settle stake b (refutes H cfg be c.start c.steps x.1 x.2)) cs).proposer = _
         rw [r, e]
@@ -1832,7 +1902,7 @@ theorem deposit_makes_an_account :
     ((apply { cfg with bridged := fun _ => true, deposits := [⟨native, 5, 9#400⟩] } be start .deposit).bind
       fun s => get 9#400 s.accounts) = some (.svm 5 none 0#400) := by kernel_decide
 
-/-- A commitment with no collision on the states used here, for running the court. -/
+/-- A commitment for running the court. It has collisions, and none on the states used here (`tooth_broken_is_decided`). -/
 def H : Commit where
   accounts x := BitVec.ofNat 400 ((x.1.map fun e => match e.2 with | .svm l _ _ => l | _ => 7).sum + 10000 * x.2.1)
   registry r := BitVec.ofNat 400 r.length
@@ -1844,6 +1914,16 @@ theorem court_runs :
     refutes H cfg be (header H start) [(.exec transfer, after.get (by kernel_decide))] 0 start = false ∧
       refutes H cfg be (header H start) [(.exec transfer, header H start)] 0 start = true := by kernel_decide
 
+/-- **`Broken` is a fact about the inputs that were hashed.** `H` counts a registry's keys, so it has collisions. The inputs of
+the honest claim on the transfer and of its own opening have none, so nothing refutes that claim with that opening;
+with a state that has another key registered they have one, and its header is the same. -/
+#tooth tooth_broken_is_decided :
+    let after := ((apply cfg be start (.exec transfer)).map (header H)).get (by kernel_decide)
+    let steps := [(Action.exec transfer, after)]
+    let other : L2State := { start with registry := [keyUnrolled, keyFolded, 13#400] }
+    ¬ Broken H (hashed start ++ traced cfg be start steps) ∧
+      Broken H (hashed other ++ traced cfg be start steps) ∧ header H other = header H start ∧ other ≠ start := by kernel_decide
+
 end Example
 
 #assert_std_axioms solanaSquared_zero_inflation solanaSquared_bridged vkAccount_needs_its_key no_replay no_foreign_tx_squatting
@@ -1853,6 +1933,6 @@ end Example
   Example.inflation_refused Example.debt_refused Example.written_inflation_refused Example.write_refused
   Example.upgrade_refused Example.double_spend_refused Example.court_runs native_deposit_taken
   Example.deposit_makes_an_account Example.tooth_idle_action_uses_up_a_transfer
-  Example.tooth_chosen_upgrade_digest_uses_up_a_transfer
+  Example.tooth_chosen_upgrade_digest_uses_up_a_transfer refuted_at Example.tooth_broken_is_decided
 
 end PanZk.Zkvm.SolanaSquared
