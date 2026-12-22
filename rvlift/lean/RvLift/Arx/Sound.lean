@@ -1800,10 +1800,10 @@ theorem actCommit_ok {σ1 σ2 : St} {m : Sem} {w : Option (Reg × Sym)} {e : SEf
 
 /-- The environment call, in the lifter (`St.liftEcall`): a marker or a `write` of constant
 arguments. -/
-theorem liftEcall_ok (hinp : Entry cfg s0 P0 inp) {σ σ' : St} {dirs dirs' : List Bool}
+theorem liftEcall_ok (hinp : Entry cfg s0 P0 inp) {len : Word} {σ σ' : St} {dirs dirs' : List Bool}
     (h : OkInv cfg inp σ) (hl : σ.liftEcall cfg dirs = some (σ', dirs')) :
     OkInv cfg inp σ' ∧ St.Le cfg σ σ' ∧ σ'.pcs = σ.pcs ∧
-      ∀ s, Agrees s0 P0 inp σ s → Fetched s .ecall → RomOk cfg s0 σ' → PortOk cfg P0 inp σ' →
+      ∀ s, Agrees s0 P0 inp σ s → FetchedLen s .ecall len → RomOk cfg s0 σ' → PortOk cfg P0 inp σ' →
         Agrees s0 P0 inp σ' (step s) := by
   unfold St.liftEcall at hl
   split at hl
@@ -1855,7 +1855,7 @@ memory's and its accesses run against the port memory, the new state describes t
 made once every term is read (`storeAct_ok`), `commit_ok`, and the branch's condition
 (`dirCond_res`, `branchTo_ok`). -/
 theorem liftSem_ok (hinp : Entry cfg s0 P0 inp) {σ σ' : St} {m : Sem} {dirs dirs' : List Bool}
-    (hm : m.next ≠ .ecall) (hlen : m.len = 4) (h : OkInv cfg inp σ) (hl : σ.liftSem cfg m dirs = some (σ', dirs')) :
+    (hm : m.next ≠ .ecall) (h : OkInv cfg inp σ) (hl : σ.liftSem cfg m dirs = some (σ', dirs')) :
     OkInv cfg inp σ' ∧ St.Le cfg σ σ' ∧ σ'.pcs = σ.pcs ∧
       ∀ s, Agrees s0 P0 inp σ s → (∀ q ∈ σ'.conds.toList, (σ'.b.vals inp).getD q 0 = 1) →
         RomOk cfg s0 σ' → PortOk cfg P0 inp σ' → Agrees s0 P0 inp σ' (m.run s) := by
@@ -1878,13 +1878,13 @@ theorem liftSem_ok (hinp : Entry cfg s0 P0 inp) {σ σ' : St} {m : Sem} {dirs di
     obtain ⟨rfl, rfl⟩ := hp
     obtain ⟨ok1, g1, ow1, oe1, ev⟩ := effects_ok hinp h he
     obtain ⟨a1, a2, -, -, c1, c2, c3, -, -, -, c7, c8⟩ :=
-      actCommit_ok (s0 := s0) (P0 := P0) (m := m) (pc' := σ.pc + 4) ok1 ow1 oe1 hsa
+      actCommit_ok (s0 := s0) (P0 := P0) (m := m) (pc' := σ.pc + m.len) ok1 ow1 oe1 hsa
     refine ⟨c1, g1.le.trans (a2.trans c2), c3.trans g1.pcs, fun s ha _ hrom hp => ?_⟩
     have hp2 := PortOk.of_le a1 c2 hp
     have hp1 := PortOk.of_le ok1 a2 hp2
     obtain ⟨hw, hs⟩ := ev s ha (fun x hx => hrom x (by rw [c7]; exact hx)) hp1
-    rw [show (m.apply s).nextPc m.len = (m.apply s).setPc (σ.pc + 4) by
-      simp only [hlen, State.nextPc, State.setPc, Sem.apply_pc, ha.pc]]
+    rw [show (m.apply s).nextPc m.len = (m.apply s).setPc (σ.pc + m.len) by
+      simp only [State.nextPc, State.setPc, Sem.apply_pc, ha.pc]]
     exact c8 s (g1.agrees ha h hp1) hp2 hw hs
   · -- jump
     obtain ⟨⟨σ1, w, e⟩, he, h2⟩ := Option.bind_eq_some_iff.1 hl
@@ -1913,7 +1913,7 @@ theorem liftSem_ok (hinp : Entry cfg s0 P0 inp) {σ σ' : St} {m : Sem} {dirs di
         have hv : v = t.eval s := vy s (g1.agrees ha h hp1) hrom2 hp2
         rw [← hv]
         unfold Sem.jumpTo
-        simp only [aligned2_of_aligned4 hal, ↓reduceIte]
+        simp only [hal, ↓reduceIte]
         exact c8 s ((g1.trans g2).agrees ha h hp2) hp3 hw2 hs2
       · cases h3
     · simp at h3
@@ -1974,15 +1974,15 @@ theorem liftSem_ok (hinp : Entry cfg s0 P0 inp) {σ σ' : St} {m : Sem} {dirs di
         have hv : v = t.eval s := vt s ((ga.trans gb).agrees aa ok1 hpb) hromt hpt
         -- the machine's next state, from the state after the effects at the old pc
         have hnext : (if op.cond (a.eval s) (b.eval s) then m.jumpTo s (t.eval s) else (m.apply s).nextPc m.len) =
-            ((m.apply s).setPc σ.pc).setPc (if d then v else σ.pc + 4) := by
+            ((m.apply s).setPc σ.pc).setPc (if d then v else σ.pc + m.len) := by
           rw [hcd, ← hv]
           cases d
-          · simp only [Bool.false_eq_true, ↓reduceIte, hlen, State.nextPc, State.setPc, Sem.apply_pc, ha.pc]
+          · simp only [Bool.false_eq_true, ↓reduceIte, State.nextPc, State.setPc, Sem.apply_pc, ha.pc]
           · simp only [Bool.true_and, Bool.not_eq_true'] at hal
-            simp only [↓reduceIte, Sem.jumpTo, show aligned2 v = true from aligned2_of_aligned4 (by
-              cases hv4 : aligned4 v
+            simp only [↓reduceIte, Sem.jumpTo, show aligned2 v = true by
+              cases hv4 : aligned2 v
               · exact absurd hv4 hal
-              · rfl), State.setPc]
+              · rfl, State.setPc]
         rw [hnext, k4]
         exact agrees_move ac c1 rq.1 ⟨rfl, fun r' => by simp; rfl, rfl, rfl, rfl, rfl⟩
     · simp at h5
@@ -1993,25 +1993,25 @@ theorem liftSem_ok (hinp : Entry cfg s0 P0 inp) {σ σ' : St} {m : Sem} {dirs di
 kept, and at every machine state the old lifter state describes that fetches the instruction,
 with the new state's condition registers `1`, its read-only bytes the entry memory's and its
 accesses running against the port memory, the new state describes the machine's next step.
-`liftSem_ok` for the meaning's run, which is the step (`exec`), and `liftEcall_ok` for the
+`liftSem_ok` for the meaning's run, which is the step (`execLen`), and `liftEcall_ok` for the
 environment call. -/
-theorem liftCore_ok (hinp : Entry cfg s0 P0 inp) {σ σ' : St} {i : Instr} {dirs dirs' : List Bool}
-    (h : OkInv cfg inp σ) (hl : liftCore cfg σ i dirs = some (σ', dirs')) :
+theorem liftCore_ok (hinp : Entry cfg s0 P0 inp) {len : Word} {σ σ' : St} {i : Instr} {dirs dirs' : List Bool}
+    (h : OkInv cfg inp σ) (hl : liftCore cfg σ len i dirs = some (σ', dirs')) :
     OkInv cfg inp σ' ∧ St.Le cfg σ σ' ∧ σ'.pcs = σ.pcs ∧
-      ∀ s, Agrees s0 P0 inp σ s → Fetched s i → (∀ q ∈ σ'.conds.toList, (σ'.b.vals inp).getD q 0 = 1) →
+      ∀ s, Agrees s0 P0 inp σ s → FetchedLen s i len → (∀ q ∈ σ'.conds.toList, (σ'.b.vals inp).getD q 0 = 1) →
         RomOk cfg s0 σ' → PortOk cfg P0 inp σ' → Agrees s0 P0 inp σ' (step s) := by
   unfold liftCore at hl
   by_cases hi : i = .ecall
   · subst hi
     obtain ⟨k1, k2, k3, k4⟩ := liftEcall_ok hinp h hl
     exact ⟨k1, k2, k3, fun s ha hf _ hr hp => k4 s ha hf hr hp⟩
-  · have hm : (sem i).next ≠ .ecall := by
+  · have hm : (semAt len i).next ≠ .ecall := by
       cases i with
       | utype op => cases op <;> simp [semAt]
       | _ => simp_all [semAt]
-    obtain ⟨k1, k2, k3, k4⟩ := liftSem_ok hinp hm (semAt_len 4 i) h hl
+    obtain ⟨k1, k2, k3, k4⟩ := liftSem_ok hinp hm h hl
     refine ⟨k1, k2, k3, fun s ha hf hc hr hp => ?_⟩
-    rw [step_of_fetched hf, exec]
+    rw [step_of_fetchedLen hf, execLen]
     exact k4 s ha hc hr hp
 
 #assert_std_axioms Op1.sym_res Op2.sym_res Term.sym_ok Term.addr_ok load_ok portLoad_ok portStore_ok storeAct_ok
@@ -2493,10 +2493,10 @@ theorem lookup_ok (hinp : Entry cfg s0 P0 inp) {σ σ1 : St} {r : Nat} {m base :
     · simp at hl
   · simp at hl
 
-theorem lazy_ok (hinp : Entry cfg s0 P0 inp) {σ σ' : St} {i : Instr} {dirs dirs' : List Bool} (h : OkInv cfg inp σ)
-    (hl : σ.lazy cfg i dirs = some (σ', dirs')) :
+theorem lazy_ok (hinp : Entry cfg s0 P0 inp) {len : Word} {σ σ' : St} {i : Instr} {dirs dirs' : List Bool} (h : OkInv cfg inp σ)
+    (hl : σ.lazy cfg len i dirs = some (σ', dirs')) :
     OkInv cfg inp σ' ∧ St.Le cfg σ σ' ∧ σ'.pcs = σ.pcs ∧
-      ∀ s, Agrees s0 P0 inp σ s → Fetched s i → (∀ e ∈ σ'.pend, PendHolds (σ'.b.vals inp) e) →
+      ∀ s, Agrees s0 P0 inp σ s → FetchedLen s i len → (∀ e ∈ σ'.pend, PendHolds (σ'.b.vals inp) e) →
         RomOk cfg s0 σ' → PortOk cfg P0 inp σ' → Agrees s0 P0 inp σ' (step s) := by
   unfold St.lazy at hl
   split at hl
@@ -2504,14 +2504,14 @@ theorem lazy_ok (hinp : Entry cfg s0 P0 inp) {σ σ' : St} {i : Instr} {dirs dir
     rename_i rd rs1 rs2
     have key : ∀ (y : Sym), y.Ok (σ.b.vals inp) →
         (∀ s, Agrees s0 P0 inp σ s → y.val s0 (σ.b.vals inp) = s.reg rs1 + s.reg rs2) →
-        some (σ.wr rd σ.b y, dirs) = some (σ', dirs') →
+        some (σ.wr len rd σ.b y, dirs) = some (σ', dirs') →
         OkInv cfg inp σ' ∧ St.Le cfg σ σ' ∧ σ'.pcs = σ.pcs ∧
-          ∀ s, Agrees s0 P0 inp σ s → Fetched s (.rtype .add rd rs1 rs2) →
+          ∀ s, Agrees s0 P0 inp σ s → FetchedLen s (.rtype .add rd rs1 rs2) len →
             (∀ e ∈ σ'.pend, PendHolds (σ'.b.vals inp) e) → RomOk cfg s0 σ' → PortOk cfg P0 inp σ' → Agrees s0 P0 inp σ' (step s) := by
       intro y hy hv he
       simp only [Option.some.injEq, Prod.mk.injEq] at he; obtain ⟨rfl, rfl⟩ := he
       have hres : Res (s0 := s0) inp σ.b (σ.b, y) (y.val s0 (σ.b.vals inp)) := Res.self hy rfl
-      obtain ⟨k1, k2⟩ := wrTo_ok (rd := rd) (pc' := σ.pc + 4) h hres
+      obtain ⟨k1, k2⟩ := wrTo_ok (rd := rd) (pc' := σ.pc + len) h hres
       refine ⟨k1, k2, wrTo_pcs .., fun s ha hf _ _ _ => ?_⟩
       have he := step_rtype hf
       rw [ha.pc] at he
@@ -2551,7 +2551,7 @@ theorem lazy_ok (hinp : Entry cfg s0 P0 inp) {σ σ' : St} {i : Instr} {dirs dir
       have h1 : OkInv cfg inp σ1 := by
         have := h.ext ext1; rw [e1]; exact ok_roms this
       have hres : Res (s0 := s0) inp σ1.b (σ1.b, y) (y.val s0 (σ1.b.vals inp)) := Res.self hy rfl
-      obtain ⟨k1, k2⟩ := wrTo_ok (rd := rd) (pc' := σ1.pc + 4) h1 hres
+      obtain ⟨k1, k2⟩ := wrTo_ok (rd := rd) (pc' := σ1.pc + len) h1 hres
       have le1 : St.Le cfg σ σ1 := by
         rw [e1]; exact ⟨ext1, ⟨[], by simp⟩, ⟨[], by simp⟩, ⟨[], by simp⟩, LogLe.of_eq rfl, ⟨tr, by rw [← htr, e1]⟩,
           ⟨[], by simp⟩, id⟩
@@ -2572,14 +2572,14 @@ theorem lazy_ok (hinp : Entry cfg s0 P0 inp) {σ σ' : St} {i : Instr} {dirs dir
     have key : ∀ (y : Sym) (g : Word → Word), y.Ok (σ.b.vals inp) →
         (∀ s, Agrees s0 P0 inp σ s → y.val s0 (σ.b.vals inp) = g (s.reg rs1) + imm.signExtend 64) →
         (∀ x, g x = x) →
-        some (σ.wr rd σ.b y, dirs) = some (σ', dirs') →
+        some (σ.wr len rd σ.b y, dirs) = some (σ', dirs') →
         OkInv cfg inp σ' ∧ St.Le cfg σ σ' ∧ σ'.pcs = σ.pcs ∧
-          ∀ s, Agrees s0 P0 inp σ s → Fetched s (.itype .addi rd rs1 imm) →
+          ∀ s, Agrees s0 P0 inp σ s → FetchedLen s (.itype .addi rd rs1 imm) len →
             (∀ e ∈ σ'.pend, PendHolds (σ'.b.vals inp) e) → RomOk cfg s0 σ' → PortOk cfg P0 inp σ' → Agrees s0 P0 inp σ' (step s) := by
       intro y g hy hv hg he
       simp only [Option.some.injEq, Prod.mk.injEq] at he; obtain ⟨rfl, rfl⟩ := he
       have hres : Res (s0 := s0) inp σ.b (σ.b, y) (y.val s0 (σ.b.vals inp)) := Res.self hy rfl
-      obtain ⟨k1, k2⟩ := wrTo_ok (rd := rd) (pc' := σ.pc + 4) h hres
+      obtain ⟨k1, k2⟩ := wrTo_ok (rd := rd) (pc' := σ.pc + len) h hres
       refine ⟨k1, k2, wrTo_pcs .., fun s ha hf _ _ _ => ?_⟩
       have he := step_itype hf
       rw [ha.pc] at he
@@ -2601,14 +2601,14 @@ theorem lazy_ok (hinp : Entry cfg s0 P0 inp) {σ σ' : St} {i : Instr} {dirs dir
     rename_i rd rs1 imm
     have key : ∀ (y : Sym), y.Ok (σ.b.vals inp) →
         (∀ s, Agrees s0 P0 inp σ s → y.val s0 (σ.b.vals inp) = addiwEval (s.reg rs1) imm) →
-        some (σ.wr rd σ.b y, dirs) = some (σ', dirs') →
+        some (σ.wr len rd σ.b y, dirs) = some (σ', dirs') →
         OkInv cfg inp σ' ∧ St.Le cfg σ σ' ∧ σ'.pcs = σ.pcs ∧
-          ∀ s, Agrees s0 P0 inp σ s → Fetched s (.addiw rd rs1 imm) →
+          ∀ s, Agrees s0 P0 inp σ s → FetchedLen s (.addiw rd rs1 imm) len →
             (∀ e ∈ σ'.pend, PendHolds (σ'.b.vals inp) e) → RomOk cfg s0 σ' → PortOk cfg P0 inp σ' → Agrees s0 P0 inp σ' (step s) := by
       intro y hy hv he
       simp only [Option.some.injEq, Prod.mk.injEq] at he; obtain ⟨rfl, rfl⟩ := he
       have hres : Res (s0 := s0) inp σ.b (σ.b, y) (y.val s0 (σ.b.vals inp)) := Res.self hy rfl
-      obtain ⟨k1, k2⟩ := wrTo_ok (rd := rd) (pc' := σ.pc + 4) h hres
+      obtain ⟨k1, k2⟩ := wrTo_ok (rd := rd) (pc' := σ.pc + len) h hres
       refine ⟨k1, k2, wrTo_pcs .., fun s ha hf _ _ _ => ?_⟩
       have he := step_addiw hf
       rw [ha.pc] at he
@@ -2657,7 +2657,7 @@ theorem lazy_ok (hinp : Entry cfg s0 P0 inp) {σ σ' : St} {i : Instr} {dirs dir
               unfold neZero at hne
               cases op <;> cases d <;> simp_all [BOp.cond, PendHolds]
             have hef := step_branch hf (fun hcnd => by
-              rw [hcd] at hcnd; subst hcnd; rw [ha.pc]; exact aligned2_of_aligned4 (by simpa using hal))
+              rw [hcd] at hcnd; subst hcnd; rw [ha.pc]; simpa using hal)
             rw [hcd, ha.pc] at hef
             exact agrees_jump ha hef
         · simp at hl
@@ -2668,10 +2668,10 @@ theorem lazy_ok (hinp : Entry cfg s0 P0 inp) {σ σ' : St} {i : Instr} {dirs dir
 
 /-- **One instruction**: lazily, or with its operands written and then as `liftCore` says, or,
 when that does not lift, after the stores were written into the port (`flush_ok`). -/
-theorem liftInstr_ok (hinp : Entry cfg s0 P0 inp) {σ σ' : St} {i : Instr} {dirs dirs' : List Bool}
-    (h : OkInv cfg inp σ) (hl : liftInstr cfg σ i dirs = some (σ', dirs')) :
+theorem liftInstr_ok (hinp : Entry cfg s0 P0 inp) {len : Word} {σ σ' : St} {i : Instr} {dirs dirs' : List Bool}
+    (h : OkInv cfg inp σ) (hl : liftInstr cfg σ len i dirs = some (σ', dirs')) :
     OkInv cfg inp σ' ∧ St.Le cfg σ σ' ∧ σ'.pcs = σ.pcs ∧
-      ∀ s, Agrees s0 P0 inp σ s → Fetched s i → (∀ q ∈ σ'.conds.toList, (σ'.b.vals inp).getD q 0 = 1) →
+      ∀ s, Agrees s0 P0 inp σ s → FetchedLen s i len → (∀ q ∈ σ'.conds.toList, (σ'.b.vals inp).getD q 0 = 1) →
         (∀ e ∈ σ'.pend, PendHolds (σ'.b.vals inp) e) → RomOk cfg s0 σ' → PortOk cfg P0 inp σ' →
         Agrees s0 P0 inp σ' (step s) := by
   unfold liftInstr at hl
@@ -2713,7 +2713,7 @@ theorem liftOne_ok (hinp : Entry cfg s0 P0 inp) {σ σ' : St} {dirs dirs' : List
   split at hl
   · rename_i hal
     split at hl
-    · rename_i i hdec
+    · rename_i i len hdec
       have hp : OkInv cfg inp { σ with pcs := σ.pcs.push σ.pc } :=
         ⟨h.nin, h.regs, h.log, h.out, h.conds, h.pend, h.nport, h.acc, h.unflushed, h.carry⟩
       obtain ⟨k1, k2, k3, k4⟩ := liftInstr_ok (s0 := s0) hinp hp hl
@@ -2724,8 +2724,8 @@ theorem liftOne_ok (hinp : Entry cfg s0 P0 inp) {σ σ' : St} {dirs dirs' : List
         fun s ha hcode hcov hro hc hpd hr hpo => k4 s ⟨ha.running, ha.pc, ha.regs, ha.mem, ha.input, ha.output⟩
           ⟨ha.running, by rw [ha.pc]; exact hal, ?_⟩ hc hpd hr hpo⟩
       have hpσ : PortOk cfg P0 inp σ := PortOk.of_le h (le0.trans k2) hpo
-      show decode (s.mem.read32 s.pc) = some i
-      rw [ha.pc, read32_congr (m' := s0.mem) (fun j hj => ?_), hcode]
+      show decodeAt s = some (i, len)
+      rw [decodeAt_eq, fetch, ha.pc, read32_congr (m' := s0.mem) (fun j hj => ?_), hcode]
       · exact hdec
       · rw [agrees_byte ha, show σ.log.reverse.find? (·.covers (σ.pc + BitVec.ofNat 64 j)) = none by
           rw [List.find?_eq_none]; intro r hr; simp [hcov j hj r (List.mem_reverse.1 hr)]]

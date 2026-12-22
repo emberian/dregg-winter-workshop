@@ -678,10 +678,10 @@ theorem exits_halts {e : Elf} (he : e.imageOk = true) {pub : List (BitVec 8)} {W
         exact h0 i hi
       rw [initMem_fun he]
       exact portMem_far (fun k hk => portKey_far hk hx) hp
-  have hf : Fetched s .ecall := by
+  have hf : FetchedLen s .ecall 4 := by
     refine ⟨hd.running, by rw [hd.pc]; exact hal, ?_⟩
-    show decode (s.mem.read32 s.pc) = _
-    rw [hd.mem, hd.pc, read32_storeMem _ _ _ _ hlog, hpm, initMem_fun he]
+    show decodeAt s = _
+    rw [decodeAt_eq, fetch, hd.mem, hd.pc, read32_storeMem _ _ _ _ hlog, hpm, initMem_fun he]
     exact hdec
   have hs := step_exit hf (by rw [hd.regs, h7]; rfl)
   have h1 : (run 1 s).2 = step s := by simp [run, runFrom, hd.running]

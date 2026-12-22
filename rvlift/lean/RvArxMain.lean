@@ -251,7 +251,7 @@ def firstRefusal (cfg : Cfg) (pc : Word) (n : Nat) (dirs : List Bool) : Option (
       let mid := (lo + hi) / 2
       if ok mid then lo := mid else hi := mid
     match liftN cfg lo (St.start cfg pc) dirs with
-    | some (σ, _) => return some (lo, σ.pc, decode (cfg.code σ.pc))
+    | some (σ, _) => return some (lo, σ.pc, (decodeWord (cfg.code σ.pc)).map (·.1))
     | none => return none
 
 /-- What `segOf` gives for a region: its segment, lifted program, the abstract state after it, its instances. -/
@@ -399,7 +399,7 @@ def loadsOf (cfg : Cfg) (pc : Word) (n : Nat) (dirs : List Bool) : Loads := Id.r
     let a := regArr σ.regs
     σ := { σ with regs := fun r => a[r.val]! }
     let some (σ', dirs') := liftOne cfg σ dirs | return r
-    if let some (.load op _ rs1 imm) := decode (cfg.code σ.pc) then
+    if let some (.load op _ rs1 imm, _) := decodeWord (cfg.code σ.pc) then
       if σ'.acc.size - σ'.nflr > σ.acc.size - σ.nflr then r := { r with port := r.port + 1 }
       else match σ.rd rs1 with
         | .const x =>

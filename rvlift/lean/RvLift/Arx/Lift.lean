@@ -657,8 +657,8 @@ def _root_.RvLift.Isa.Op2.sym (b : B) : Op2 → Sym → Sym → Option (B × Sym
 def St.wrTo (σ : St) (rd : Reg) (b : B) (y : Sym) (pc' : Word) : St :=
   { ({ σ with b := b }.set rd y) with pc := pc' }
 
-/-- After an instruction that writes `rd` the value `y` and falls through. -/
-def St.wr (σ : St) (rd : Reg) (b : B) (y : Sym) : St := σ.wrTo rd b y (σ.pc + 4)
+/-- After an instruction of `len` bytes that writes `rd` the value `y` and falls through. -/
+def St.wr (σ : St) (len : Word) (rd : Reg) (b : B) (y : Sym) : St := σ.wrTo rd b y (σ.pc + len)
 
 /-- `1` exactly when the branch goes the way `d` says. -/
 def B.dirCond (b : B) (op : BOp) (x y : Sym) (d : Bool) : Option (B × Sym) :=
@@ -773,16 +773,16 @@ def St.liftEcall (cfg : Cfg) (σ : St) (dirs : List Bool) : Option (St × List B
 /-- **A meaning's effect on the lifter's state**, and the directions left: its written value and
 store (`St.effects`), then its continuation. A jump's target must be a constant; a conditional
 branch takes the next direction, its condition becomes a condition register (`St.branchTo`), and
-its target must be a constant, aligned when taken. -/
+its target must be a constant, even when taken. -/
 def St.liftSem (cfg : Cfg) (σ : St) (m : Sem) (dirs : List Bool) : Option (St × List Bool) :=
   match m.next with
   | .ecall => σ.liftEcall cfg dirs
   | .ebreak => none
   | .fall => (σ.effects cfg m).bind fun e => (e.1.storeAct cfg e.2.2).map fun f =>
-      (f.1.commit e.2.1 f.2 (σ.pc + 4), dirs)
+      (f.1.commit e.2.1 f.2 (σ.pc + m.len), dirs)
   | .jump t => (σ.effects cfg m).bind fun e => (t.sym cfg e.1).bind fun p =>
       match p.2 with
-      | .const v => if aligned4 v then (p.1.storeAct cfg e.2.2).map fun f => (f.1.commit e.2.1 f.2 v, dirs)
+      | .const v => if aligned2 v then (p.1.storeAct cfg e.2.2).map fun f => (f.1.commit e.2.1 f.2 v, dirs)
         else none
       | _ => none
   | .branch op a b t =>
@@ -792,15 +792,15 @@ def St.liftSem (cfg : Cfg) (σ : St) (m : Sem) (dirs : List Bool) : Option (St �
         (b.sym cfg pa.1).bind fun pb => (t.sym cfg pb.1).bind fun pt =>
           match pt.2 with
           | .const v =>
-            if d && !aligned4 v then none
+            if d && !aligned2 v then none
             else (pt.1.storeAct cfg e.2.2).bind fun f => (f.1.b.dirCond op pa.2 pb.2 d).bind fun q =>
-              ((f.1.commit e.2.1 f.2 σ.pc).branchTo q (if d then v else σ.pc + 4)).map fun σ' => (σ', dirs')
+              ((f.1.commit e.2.1 f.2 σ.pc).branchTo q (if d then v else σ.pc + m.len)).map fun σ' => (σ', dirs')
           | _ => none
 
 /-- An instruction's effect on the lifter's state, and the directions left: its meaning's
-(`St.liftSem` of `RvLift.Isa.sem i`). Every operand is written (`St.forceRegs`) before. -/
-def liftCore (cfg : Cfg) (σ : St) (i : Instr) (dirs : List Bool) : Option (St × List Bool) :=
-  σ.liftSem cfg (sem i) dirs
+(`St.liftSem` of `RvLift.Isa.semAt len i`). Every operand is written (`St.forceRegs`) before. -/
+def liftCore (cfg : Cfg) (σ : St) (len : Word) (i : Instr) (dirs : List Bool) : Option (St × List Bool) :=
+  σ.liftSem cfg (semAt len i) dirs
 
 /-! ## Constants added lazily, conditions checked late -/
 
@@ -924,36 +924,36 @@ def neZero (op : BOp) (d : Bool) : Bool := (op == .bne && d) || (op == .beq && !
 from a read-only table at a constant plus a register (`St.lookup`), and a branch on it being
 nonzero, which becomes a pending condition. `none` when the instruction or its operand is not of
 that kind. -/
-def St.lazy (cfg : Cfg) (σ : St) (i : Instr) (dirs : List Bool) : Option (St × List Bool) :=
+def St.lazy (cfg : Cfg) (σ : St) (len : Word) (i : Instr) (dirs : List Bool) : Option (St × List Bool) :=
   match i with
   | .rtype .add rd rs1 rs2 =>
     match σ.rd rs1, σ.rd rs2 with
-    | .const c, .reg r m | .reg r m, .const c => some (σ.wr rd σ.b (mkOff r m c false), dirs)
+    | .const c, .reg r m | .reg r m, .const c => some (σ.wr len rd σ.b (mkOff r m c false), dirs)
     | .const c, .off r m c' false | .off r m c' false, .const c =>
-      some (σ.wr rd σ.b (mkOff r m (c' + c) false), dirs)
+      some (σ.wr len rd σ.b (mkOff r m (c' + c) false), dirs)
     | _, _ => none
   | .load op rd rs1 imm =>
     match σ.rd rs1 with
     | .off r m c false =>
-      (σ.lookup cfg r m (c + imm.signExtend 64) op).map fun (σ1, y) => (σ1.wr rd σ1.b y, dirs)
+      (σ.lookup cfg r m (c + imm.signExtend 64) op).map fun (σ1, y) => (σ1.wr len rd σ1.b y, dirs)
     | _ => none
   | .itype .addi rd rs1 imm =>
     match σ.rd rs1 with
-    | .reg r m => some (σ.wr rd σ.b (mkOff r m (imm.signExtend 64) false), dirs)
-    | .off r m c false => some (σ.wr rd σ.b (mkOff r m (c + imm.signExtend 64) false), dirs)
+    | .reg r m => some (σ.wr len rd σ.b (mkOff r m (imm.signExtend 64) false), dirs)
+    | .off r m c false => some (σ.wr len rd σ.b (mkOff r m (c + imm.signExtend 64) false), dirs)
     | _ => none
   | .addiw rd rs1 imm =>
     match σ.rd rs1 with
-    | .reg r m => some (σ.wr rd σ.b (.off r m (imm.signExtend 64) true), dirs)
-    | .off r m c _ => some (σ.wr rd σ.b (.off r m (c + imm.signExtend 64) true), dirs)
+    | .reg r m => some (σ.wr len rd σ.b (.off r m (imm.signExtend 64) true), dirs)
+    | .off r m c _ => some (σ.wr len rd σ.b (.off r m (c + imm.signExtend 64) true), dirs)
     | _ => none
   | .branch op rs1 rs2 imm =>
     match dirs with
     | d :: dirs' =>
-      if neZero op d && rs2 == 0 && (!d || aligned4 (σ.pc + imm.signExtend 64)) then
+      if neZero op d && rs2 == 0 && (!d || aligned2 (σ.pc + imm.signExtend 64)) then
         match σ.rd rs1 with
         | .off r m c w =>
-          some ({ σ with pc := (if d then σ.pc + imm.signExtend 64 else σ.pc + 4),
+          some ({ σ with pc := (if d then σ.pc + imm.signExtend 64 else σ.pc + len),
                          pend := σ.pend ++ [(r, m, c, w)] }, dirs')
         | _ => none
       else none
@@ -963,22 +963,22 @@ def St.lazy (cfg : Cfg) (σ : St) (i : Instr) (dirs : List Bool) : Option (St ×
 /-- An instruction's effect on the lifter's state, and the directions left: lazily, else with its
 operands written as its meaning says, else (when it needs the port) after the stores were written
 into the port (`St.flush`). -/
-def liftInstr (cfg : Cfg) (σ : St) (i : Instr) (dirs : List Bool) : Option (St × List Bool) :=
-  match σ.lazy cfg i dirs with
+def liftInstr (cfg : Cfg) (σ : St) (len : Word) (i : Instr) (dirs : List Bool) : Option (St × List Bool) :=
+  match σ.lazy cfg len i dirs with
   | some p => some p
   | none => (σ.forceRegs (instrReads i)).bind fun σ' =>
-    match liftCore cfg σ' i dirs with
+    match liftCore cfg σ' len i dirs with
     | some p => some p
     | none =>
       if decide (σ'.acc.size < cfg.nport) && !(σ'.flushed && σ'.log.isEmpty) then
-        (σ'.flush cfg).bind fun σ'' => liftCore cfg σ'' i dirs
+        (σ'.flush cfg).bind fun σ'' => liftCore cfg σ'' len i dirs
       else none
 
-/-- Fetch, check and lift the instruction at the pc. -/
+/-- Fetch, check and lift the instruction at the pc, 16 or 32 bits long. -/
 def liftOne (cfg : Cfg) (σ : St) (dirs : List Bool) : Option (St × List Bool) :=
-  if aligned4 σ.pc then
-    match decode (cfg.code σ.pc) with
-    | some i => liftInstr cfg { σ with pcs := σ.pcs.push σ.pc } i dirs
+  if aligned2 σ.pc then
+    match decodeWord (cfg.code σ.pc) with
+    | some (i, len) => liftInstr cfg { σ with pcs := σ.pcs.push σ.pc } len i dirs
     | none => none
   else none
 

@@ -9,7 +9,7 @@ completely — the pc, every register, memory, input, output and status.
 
 * `Effect s s' rd v pc'`: `s'` is `s` with `rd := v` (dropped when `rd = x0`) and the pc
   at `pc'`; memory, input, output and status unchanged.
-* `step_rtype`, `step_itype`, `step_addiw`, `step_load`: `Effect s (step s) rd value (s.pc + 4)`
+* `step_rtype`, `step_itype`, `step_addiw`, `step_load`: `Effect s (step s) rd value (s.pc + len)`
   with the manual's value; `step_branch`: no register changes, pc at the target when the
   condition holds (the lifter's lazy sums, `RvLift.Arx.lazy_ok`). Every step is its table
   entry's run (`step_of_fetched`, `exec`).
@@ -62,57 +62,57 @@ theorem Fetched.len {s : State} {i : Instr} (h : Fetched s i) : FetchedLen s i 4
 theorem step_of_fetched {s : State} {i : Instr} (h : Fetched s i) : step s = exec i s :=
   step_of_fetchedLen h.len
 
-theorem step_rtype {s : State} {op rd rs1 rs2} (h : Fetched s (.rtype op rd rs1 rs2)) :
-    Effect s (step s) rd (op.eval (s.reg rs1) (s.reg rs2)) (s.pc + 4) := by
-  rw [step_of_fetched h]; exact effect_setReg_nextPc ..
+theorem step_rtype {s : State} {op rd rs1 rs2} {len : Word} (h : FetchedLen s (.rtype op rd rs1 rs2) len) :
+    Effect s (step s) rd (op.eval (s.reg rs1) (s.reg rs2)) (s.pc + len) := by
+  rw [step_of_fetchedLen h]; exact effect_setReg_nextPc ..
 
-theorem step_itype {s : State} {op rd rs1 imm} (h : Fetched s (.itype op rd rs1 imm)) :
-    Effect s (step s) rd (op.eval (s.reg rs1) imm) (s.pc + 4) := by
-  rw [step_of_fetched h]; exact effect_setReg_nextPc ..
+theorem step_itype {s : State} {op rd rs1 imm} {len : Word} (h : FetchedLen s (.itype op rd rs1 imm) len) :
+    Effect s (step s) rd (op.eval (s.reg rs1) imm) (s.pc + len) := by
+  rw [step_of_fetchedLen h]; exact effect_setReg_nextPc ..
 
-theorem step_addiw {s : State} {rd rs1 imm} (h : Fetched s (.addiw rd rs1 imm)) :
-    Effect s (step s) rd (addiwEval (s.reg rs1) imm) (s.pc + 4) := by
-  rw [step_of_fetched h]; exact effect_setReg_nextPc ..
+theorem step_addiw {s : State} {rd rs1 imm} {len : Word} (h : FetchedLen s (.addiw rd rs1 imm) len) :
+    Effect s (step s) rd (addiwEval (s.reg rs1) imm) (s.pc + len) := by
+  rw [step_of_fetchedLen h]; exact effect_setReg_nextPc ..
 
-theorem step_load {s : State} {op rd rs1 imm} (h : Fetched s (.load op rd rs1 imm)) :
-    Effect s (step s) rd (op.load s.mem (s.reg rs1 + imm.signExtend 64)) (s.pc + 4) := by
-  rw [step_of_fetched h]; exact effect_setReg_nextPc ..
+theorem step_load {s : State} {op rd rs1 imm} {len : Word} (h : FetchedLen s (.load op rd rs1 imm) len) :
+    Effect s (step s) rd (op.load s.mem (s.reg rs1 + imm.signExtend 64)) (s.pc + len) := by
+  rw [step_of_fetchedLen h]; exact effect_setReg_nextPc ..
 
-theorem step_branch {s : State} {op rs1 rs2 imm} (h : Fetched s (.branch op rs1 rs2 imm))
+theorem step_branch {s : State} {op rs1 rs2 imm} {len : Word} (h : FetchedLen s (.branch op rs1 rs2 imm) len)
     (ht : op.cond (s.reg rs1) (s.reg rs2) = true → aligned2 (s.pc + imm.signExtend 64) = true) :
     Effect s (step s) 0 0
-      (if op.cond (s.reg rs1) (s.reg rs2) then s.pc + imm.signExtend 64 else s.pc + 4) := by
-  rw [step_of_fetched h]
+      (if op.cond (s.reg rs1) (s.reg rs2) then s.pc + imm.signExtend 64 else s.pc + len) := by
+  rw [step_of_fetchedLen h]
   have e := effect_setReg s 0 0
   simp only [State.setReg, ite_true] at e
-  simp only [exec, sem, semAt, Sem.run, Sem.jumpTo, Sem.apply, Term.eval, Term.eval_pcPlus]
+  simp only [execLen, semAt, Sem.run, Sem.jumpTo, Sem.apply, Term.eval, Term.eval_pcPlus]
   by_cases hc : op.cond (s.reg rs1) (s.reg rs2) = true
   · simp only [hc, ht hc, ite_true]; exact e _
   · simp only [hc, Bool.false_eq_true, ite_false]; exact e _
 
-theorem step_exit {s : State} (h : Fetched s .ecall) (h7 : s.reg ABI.regA7 = ABI.callExit) :
+theorem step_exit {s : State} {len : Word} (h : FetchedLen s .ecall len) (h7 : s.reg ABI.regA7 = ABI.callExit) :
     step s = { s with status := .halted (s.reg ABI.regA0) } := by
-  rw [step_of_fetched h]; simp only [exec, sem, semAt, Sem.run, ecallExec, h7, ite_true]
+  rw [step_of_fetchedLen h]; simp only [execLen, semAt, Sem.run, ecallExec, h7, ite_true]
 
-theorem step_write {s : State} (h : Fetched s .ecall) (h7 : s.reg ABI.regA7 = ABI.callWrite)
+theorem step_write {s : State} {len : Word} (h : FetchedLen s .ecall len) (h7 : s.reg ABI.regA7 = ABI.callWrite)
     (h0 : s.reg ABI.regA0 = 1) :
     step s = { s with
       output := (s.output ++ s.mem.readBytes (s.reg ABI.regA1) (s.reg ABI.regA2).toNat)
       pc := s.pc + 4 } := by
-  rw [step_of_fetched h]
-  simp only [exec, sem, semAt, Sem.run, ecallExec, h7, h0, ite_true]
+  rw [step_of_fetchedLen h]
+  simp only [execLen, semAt, Sem.run, ecallExec, h7, h0, ite_true]
   have : ¬ ABI.callWrite = ABI.callExit := by decide
   simp only [this, ite_false]; rfl
 
-theorem step_marker {s : State} (h : Fetched s .ecall) (h7 : s.reg ABI.regA7 = ABI.callMarker) :
+theorem step_marker {s : State} {len : Word} (h : FetchedLen s .ecall len) (h7 : s.reg ABI.regA7 = ABI.callMarker) :
     Effect s (step s) 0 0 (s.pc + 4) := by
-  rw [step_of_fetched h]
+  rw [step_of_fetchedLen h]
   have e := effect_setReg_nextPc s 0 0 4
   simp only [State.setReg, ite_true] at e
   have h1 : ¬ ABI.callMarker = ABI.callExit := by decide
   have h2 : ¬ ABI.callMarker = ABI.callWrite := by decide
   have h3 : ¬ ABI.callMarker = ABI.callRead := by decide
-  simp only [exec, sem, semAt, Sem.run, ecallExec, h7, h1, h2, h3, ite_true, ite_false]
+  simp only [execLen, semAt, Sem.run, ecallExec, h7, h1, h2, h3, ite_true, ite_false]
   exact e
 
 theorem setReg_x_zero (s : State) (r : Reg) (v : Word) : (s.setReg r v).x 0 = s.x 0 := by

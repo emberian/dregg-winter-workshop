@@ -325,7 +325,7 @@ def segNext (e : Elf) (pub : List (BitVec 8)) (A : AState) (k : Nat) (g : Seg) :
 
 /-- The abstract state at the end of a plan is the exit call with code `0`, all of `pub` written. -/
 def AState.exits (e : Elf) (A : AState) (pub : List (BitVec 8)) : Bool :=
-  aligned4 A.pc && decode (e.codeWord A.pc) == some .ecall && A.reg ABI.regA7 == .const ABI.callExit &&
+  aligned2 A.pc && decodeWord (e.codeWord A.pc) == some (.ecall, 4) && A.reg ABI.regA7 == .const ABI.callExit &&
     A.reg ABI.regA0 == .const 0 && A.outLen == pub.length &&
     (A.log.all fun r => !r.overlaps A.pc 4) && (A.acc.isEmpty || (List.range 4).all fun i => (e.romByte (A.pc + BitVec.ofNat 64 i)).isSome)
 

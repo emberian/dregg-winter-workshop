@@ -403,7 +403,7 @@ theorem St.finish_flushed {σ σf : St} (h : σ.finish = some σf) : σf.flushed
 
 /-! ## The lifter's state after one instruction -/
 
-@[simp] theorem St.wr_eq (σ : St) (rd : Reg) (b : B) (y : Sym) : σ.wr rd b y = σ.wrTo rd b y (σ.pc + 4) := rfl
+@[simp] theorem St.wr_eq (σ : St) (len : Word) (rd : Reg) (b : B) (y : Sym) : σ.wr len rd b y = σ.wrTo rd b y (σ.pc + len) := rfl
 
 theorem St.forceRegs_id : ∀ (rs : List Reg) (σ : St), (∀ r ∈ rs, (σ.rd r).isOff = false) →
     σ.forceRegs rs = some σ
@@ -416,8 +416,8 @@ theorem St.forceRegs_id : ∀ (rs : List Reg) (σ : St), (∀ r ∈ rs, (σ.rd r
 
 /-- A lazy step from a state with no lazy sum: an addition of a constant, which writes one register
 and keeps everything else. -/
-theorem St.lazy_frame {cfg : Cfg} {σ σ' : St} {i : Instr} {dirs dirs' : List Bool}
-    (hno : ∀ r, (σ.rd r).isOff = false) (h : σ.lazy cfg i dirs = some (σ', dirs')) :
+theorem St.lazy_frame {cfg : Cfg} {σ σ' : St} {len : Word} {i : Instr} {dirs dirs' : List Bool}
+    (hno : ∀ r, (σ.rd r).isOff = false) (h : σ.lazy cfg len i dirs = some (σ', dirs')) :
     (∀ op rs1 rs2 imm, i ≠ .branch op rs1 rs2 imm) ∧ dirs' = dirs ∧ σ'.pend = σ.pend ∧ σ'.out = σ.out ∧
       σ'.pcs = σ.pcs ∧ σ'.roms = σ.roms ∧ σ'.log = σ.log ∧ σ'.flushed = σ.flushed := by
   unfold St.lazy at h
@@ -1483,10 +1483,11 @@ theorem liftSem_step (h : StepOk cfg pc σ m κ dirs) {F : Prop} (hF : σ.flushe
   · -- fall through
     rw [h.nodirs fun _ _ _ _ h' => by simp [hnx] at h', he]
     simp only [Option.bind_some, h3, Option.map_some]
-    obtain ⟨c1, c2, c3, c4, c5, -, -, c8⟩ := hc (σ.pc + 4)
+    obtain ⟨c1, c2, c3, c4, c5, -, -, c8⟩ := hc (σ.pc + m.len)
     exact ⟨_, rfl, c1, c2, c3, c4, c5, c8⟩
   · -- jump
-    obtain ⟨v, hv, hal⟩ := h.jump t (.inl hnx)
+    obtain ⟨v, hv, hal4⟩ := h.jump t (.inl hnx)
+    have hal := aligned2_of_aligned4 hal4
     have hk : ∀ r ∈ t.regs, ∀ c, κ r = some c → σ2.rd r = .const c := fun r hr c hc' => by
       rw [m2.rd]; exact h.konst r (by simp [Sem.addrRegs, hnx, hr]) c hc'
     have ht := Term.sym_cval cfg κ t σ2 v (by rw [m2.pc, hs.atPc]; exact hv) hk
@@ -1504,7 +1505,8 @@ theorem liftSem_step (h : StepOk cfg pc σ m κ dirs) {F : Prop} (hF : σ.flushe
         have hop' : op = .beq ∨ op = .bne ∨ op = .bltu ∨ op = .bgeu := by
           cases op <;> simp at hop <;> simp
         obtain ⟨d, rfl, hcase⟩ := h.branch op ra rb t hnx
-        obtain ⟨v, hv, hal⟩ := h.jump t (.inr ⟨op, .reg ra, .reg rb, hnx⟩)
+        obtain ⟨v, hv, hal4⟩ := h.jump t (.inr ⟨op, .reg ra, .reg rb, hnx⟩)
+        have hal := aligned2_of_aligned4 hal4
         have hk : ∀ r ∈ t.regs, ∀ c, κ r = some c → σ2.rd r = .const c := fun r hr c hc' => by
           rw [m2.rd]; exact h.konst r (by simp [Sem.addrRegs, hnx, hr]) c hc'
         have ht := Term.sym_cval cfg κ t σ2 v (by rw [m2.pc, hs.atPc]; exact hv) hk
@@ -1514,7 +1516,7 @@ theorem liftSem_step (h : StepOk cfg pc σ m κ dirs) {F : Prop} (hF : σ.flushe
         have hpx : (σ.rd ra).plain = true := h.plain ra (by simp [Sem.readRegs, Sem.terms, hnx, Term.regs])
         have hpy : (σ.rd rb).plain = true := h.plain rb (by simp [Sem.readRegs, Sem.terms, hnx, Term.regs])
         have hq : ∃ q, σ3.b.dirCond op (σ.rd ra) (σ.rd rb) d = some q ∧
-            (σ3.commit w r σ.pc).branchTo q (if d then v else σ.pc + 4) ≠ none := by
+            (σ3.commit w r σ.pc).branchTo q (if d then v else σ.pc + m.len) ≠ none := by
           rcases hcase with hreg | ⟨x, y, hx, hy, rfl⟩
           · obtain ⟨b1, j, n, hb⟩ := B.dirCond_reg σ3.b hpx hpy hreg hop' d
             exact ⟨_, hb, by simp [St.branchTo]⟩
@@ -1525,7 +1527,7 @@ theorem liftSem_step (h : StepOk cfg pc σ m κ dirs) {F : Prop} (hF : σ.flushe
         obtain ⟨σ', hσ'⟩ := Option.ne_none_iff_exists'.1 hq2
         rw [hσ', Option.map_some]
         obtain ⟨-, -, k3, k4, -⟩ : True ∧ True ∧ σ'.pcs = (σ3.commit w r σ.pc).pcs ∧
-            σ' = { σ3.commit w r σ.pc with b := q.1, pc := (if d then v else σ.pc + 4), conds := σ'.conds } ∧
+            σ' = { σ3.commit w r σ.pc with b := q.1, pc := (if d then v else σ.pc + m.len), conds := σ'.conds } ∧
             True := by
           unfold St.branchTo at hσ'
           split at hσ'
@@ -1545,10 +1547,10 @@ end stepOk
 
 theorem liftInstr_step {cfg : Cfg} {pc : Word} {σ : St} (hs : Start cfg pc σ) {F : Prop}
     (hF : σ.flushed = true → F) {i : Instr} {dirs : List Bool} (hnb : isBranch i = false → dirs = [])
-    (hcore : StepRes cfg pc F (liftCore cfg σ i dirs) ∨
-      (liftCore cfg σ i dirs = none ∧ σ.acc.size < cfg.nport ∧ σ.flushed = false ∧
-        ∃ σF, σ.flush cfg = some σF ∧ StepRes cfg pc F (liftCore cfg σF i dirs))) :
-    StepRes cfg pc F (liftInstr cfg σ i dirs) := by
+    (hcore : StepRes cfg pc F (liftCore cfg σ 4 i dirs) ∨
+      (liftCore cfg σ 4 i dirs = none ∧ σ.acc.size < cfg.nport ∧ σ.flushed = false ∧
+        ∃ σF, σ.flush cfg = some σF ∧ StepRes cfg pc F (liftCore cfg σF 4 i dirs))) :
+    StepRes cfg pc F (liftInstr cfg σ 4 i dirs) := by
   unfold liftInstr
   split
   · rename_i p hp
@@ -1579,10 +1581,10 @@ exactly `pc`, wrote no output byte, read only read-only bytes `cfg` knows, and g
 stores went into the port. -/
 theorem lift_step {cfg : Cfg} {pc : Word} {i : Instr} {dirs : List Bool} {F : Prop}
     (hal : aligned4 pc = true) (hdec : decode (cfg.code pc) = some i) (hnb : isBranch i = false → dirs = [])
-    (hcore : StepRes cfg pc F (liftCore cfg { St.start cfg pc with pcs := #[pc] } i dirs) ∨
-      (liftCore cfg { St.start cfg pc with pcs := #[pc] } i dirs = none ∧ 0 < cfg.nport ∧
+    (hcore : StepRes cfg pc F (liftCore cfg { St.start cfg pc with pcs := #[pc] } 4 i dirs) ∨
+      (liftCore cfg { St.start cfg pc with pcs := #[pc] } 4 i dirs = none ∧ 0 < cfg.nport ∧
         ∃ σF, St.flush cfg { St.start cfg pc with pcs := #[pc] } = some σF ∧
-          StepRes cfg pc F (liftCore cfg σF i dirs)))
+          StepRes cfg pc F (liftCore cfg σF 4 i dirs)))
     (hro : F → (List.range 4).all (fun j => cfg.ro (pc + BitVec.ofNat 64 j)) = true) :
     ∃ L, lift cfg pc 1 dirs = some L ∧ L.fin.pcs = #[pc] ∧ L.fin.out.size = 0 ∧
       (∀ x ∈ L.fin.roms.toList, (cfg.rom x).isSome) ∧ (L.fin.flushed = true → F) := by
@@ -1597,10 +1599,10 @@ theorem lift_step {cfg : Cfg} {pc : Word} {i : Instr} {dirs : List Bool} {F : Pr
   have h1 : liftN cfg 1 (St.start cfg pc) dirs = some (σ, []) := by
     simp only [liftN, liftOne]
     have : (St.start cfg pc).pc = pc := rfl
-    rw [this, hal]
+    rw [this, aligned2_of_aligned4 hal]
     simp only [↓reduceIte]
-    rw [hdec]
-    show (liftInstr cfg { St.start cfg pc with pcs := #[].push pc } i dirs).bind _ = _
+    rw [decodeWord_of_decode hdec]
+    show (liftInstr cfg { St.start cfg pc with pcs := #[].push pc } 4 i dirs).bind _ = _
     rw [show (#[] : Array Word).push pc = #[pc] from rfl, hσ]
     rfl
   have hca : codeApart cfg σ = true := by
@@ -1877,16 +1879,16 @@ theorem stepNext_some {e : Elf} {pub : List (BitVec 8)} {A : AState} {i : Instr}
       · obtain ⟨j, hj⟩ := start_branch (e := e) (A := A) (d := d) hb hra h1 A.pc
         exact .inl (.inl ⟨j, ones, by rw [hrd]; exact hj⟩)
   -- the lifter's region, directly or after the flush
-  have hcore : StepRes cfg A.pc (portAccess e A i = true) (liftCore cfg σ1 i (stepDir A i d)) ∨
-      (liftCore cfg σ1 i (stepDir A i d) = none ∧ 0 < cfg.nport ∧
+  have hcore : StepRes cfg A.pc (portAccess e A i = true) (liftCore cfg σ1 4 i (stepDir A i d)) ∨
+      (liftCore cfg σ1 4 i (stepDir A i d) = none ∧ 0 < cfg.nport ∧
         ∃ σF, σ1.flush cfg = some σF ∧
-          StepRes cfg A.pc (portAccess e A i = true) (liftCore cfg σF i (stepDir A i d))) := by
+          StepRes cfg A.pc (portAccess e A i = true) (liftCore cfg σF 4 i (stepDir A i d))) := by
     cases hpa : portAccess e A i
     · exact .inl (liftSem_step (hstep σ1 hs1 rfl (.inl ⟨rfl, hpa⟩)) fun h => by cases h)
     · obtain ⟨hnx, -, hcok⟩ := port_facts hop hpa
       have hnb' : isBranch i = false := by unfold isBranch; rw [hnx]
       -- the first attempt, before the flush, makes no port access and so fails
-      have hnone : liftCore cfg σ1 i (stepDir A i d) = none := by
+      have hnone : liftCore cfg σ1 4 i (stepDir A i d) = none := by
         unfold liftCore St.liftSem
         rw [hnx]
         dsimp only
