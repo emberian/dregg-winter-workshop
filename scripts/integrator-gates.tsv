@@ -409,3 +409,4 @@ ssq8-pq-wallet	dsig-realcrypto	test:solanasquared_pq_wallet_batch	-	encoding_is_
 ssq8-pq-wallet	dsig-realcrypto	test:solanasquared_pq_wallet_batch	-	stripped_batch_bytes_and_a_residue_proof_of_one_signature	heavy	-	--nocapture
 vinf3-segmented	bonsai-model	lib	-	segmented::	light	-	-
 vinf5	dreggference-wire	lib	-	hop_slash	light	-	-
+astra1	dsig-whir	lib	-	fp_zoda:: uncached_stages_match_cached_ntt	light	-	-
