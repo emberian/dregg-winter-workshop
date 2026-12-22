@@ -62,7 +62,7 @@ def natE : Nat → Lean.Expr
 def fuelFor (k : Nat) : Nat := 400 + 4 * k
 
 /-- A certificate of the exported statement. -/
-def certify (fuel : Nat) (x : Exported) : Except String TyCert := do
+def certify (fuel : Nat) (x : Exported) : Except String PanZk.ZkLean.Prover.CertGraph := do
   let some c := PanZk.ZkLean.Prover.proveM x.env [] fuel [] x.proof x.goal
     | throw "no certificate that the proof has the goal's type"
   return c

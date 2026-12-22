@@ -61,7 +61,8 @@ def main : IO Unit := do
     let mut rows := "skipped"
     if k ≤ 16 then
       let walk : SlabEmit.Prover.M (Nat × Nat) := do
-        let j ← SlabEmit.Prover.tyRow theory.env (← SlabEmit.Prover.ctxRow Γ) c
+        let G := Prover.CertGraph.ofTree c
+        let j ← SlabEmit.Prover.tyRow theory.env G (← SlabEmit.Prover.ctxRow Γ) G.root
         return (j.A, ← SlabEmit.Prover.exprRow g)
       match walk.run {} with
       | .error msg => throw (IO.userError msg)

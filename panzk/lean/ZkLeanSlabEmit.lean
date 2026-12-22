@@ -28,7 +28,7 @@ def main (args : List String) : IO UInt32 := do
   let some cert := PanZk.ZkLean.Prover.proveL env [] false fuel [] pf goal
     | throw (IO.userError "no typing certificate")
   unless checkTy ⟨env, []⟩ [] cert == some (pf, goal) do throw (IO.userError "checker refuses")
-  let f ← match flatten env goal cert with
+  let f ← match flatten env goal (.ofTree cert) with
     | .ok f => pure f
     | .error e => throw (IO.userError e)
   let sh := f.shape

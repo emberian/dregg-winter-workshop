@@ -1,19 +1,18 @@
 /-
 # PanZk.ZkLean.SlabWitness — untrusted: flatten a certificate into the ZkLean tables
 
-Nothing here is trusted. `flatten env goal cert` walks a typed certificate (as
-`PanZk.ZkLean.Prover.proveM` or `proveL` produces) and writes the three flat tables of
+Nothing here is trusted. `flatten env goal cert` walks a certificate graph (as
+`PanZk.ZkLean.Prover.proveM` produces, or `CertGraph.ofTree` from a tree) and writes the three flat tables of
 `PanZk.ZkLean.Flat`: hash-consed level and expression arenas, and one fact row per judgement,
 substitution / lifting / abstraction step, context node, context lookup and iota-walk step, each
 tagged with the kind it satisfies. Public rows (constant types, definition unfoldings, recursor
 rules) and the expressions they mention are placed in the public prefixes.
 
-A certificate is a directed graph: the left side of a reduction step is typed by the step before it,
-so its unfolding into a tree can be exponentially larger. The walk visits a node once per context
-(`Memo`, by address) and computes each node's judgement as handles into the expression table, where
-equality is equality of numbers and a substitution costs one row per node it changes. It checks
-every side condition on those handles, and one judgement is one row, whichever derivation reached it
-first. `flatten` drops the rows and entries the goal does not reach and then evaluates the row
+The left side of a reduction step is typed by the step before it, so the tree of a certificate can be
+exponentially larger than its graph. The walk visits a node once per context and computes its
+judgement as handles into the expression table, where equality is equality of numbers and a
+substitution costs one row per node it changes. It checks every side condition on those handles, and
+one judgement is one row, whichever derivation reached it first. `flatten` drops the rows and entries the goal does not reach and then evaluates the row
 programs on what it returns (`Flat.replay`). `proveFlat` runs the prover and `flatten` a few times:
 the rows show which closed typings are derived again in many contexts (`Flat.repeats`), and the next
 certificate binds those by a `let` around the proof.
@@ -24,7 +23,6 @@ programs (`ZLPROG` v2, the layout a witness filler needs) and the tables of the 
 -/
 import PanZk.ZkLean.SlabEmit
 import PanZk.ZkLean.LeanProver
-import PanZk.ZkLean.PtrCache
 
 namespace PanZk.ZkLean.SlabEmit.Prover
 
@@ -65,7 +63,7 @@ structure EqR where
   A : Nat
   deriving Inhabited
 
-open PtrCache
+open PanZk.ZkLean.Prover (CertGraph TyNode ConvNode)
 
 structure St where
   L : Array (Array Nat) := #[]
@@ -74,8 +72,6 @@ structure St where
   lmap : Std.HashMap (Nat × Nat × Nat) Nat := {}
   E : Array (Array Nat) := #[]
   emap : Std.HashMap (Array Nat) Nat := {}
-  /-- Terms already interned, by address; the term is kept, so its address stays its own. -/
-  eptr : Std.HashMap USize (Expr × Nat) := {}
   pubRows : Array (Array Cell) := #[]
   /-- Each public fact's row with its handles `a` and `b`. -/
   pubMap : Std.HashMap PubSpec (Ref × Nat × Nat) := {}
@@ -86,9 +82,9 @@ structure St where
   /-- Typing and conversion rows by class, context, sides and type: a second derivation of a
   judgement refers to the first one's row. -/
   factMemo : Std.HashMap (Nat × Ref × Nat × Nat × Nat) Ref := {}
-  /-- Certificate nodes already walked, by address and context. -/
-  tyDone : Std.HashMap (USize × Ref) TyR := {}
-  eqDone : Std.HashMap (USize × Ref) EqR := {}
+  /-- Certificate nodes already walked, by position and context. -/
+  tyDone : Std.HashMap (Nat × Ref) TyR := {}
+  eqDone : Std.HashMap (Nat × Ref) EqR := {}
   /-- `false` while collecting the public facts, `true` once they are fixed. -/
   sealed : Bool := false
   wanted : Array PubSpec := #[]
@@ -157,26 +153,22 @@ def mkProj (s i x : Nat) : M Nat := do
   let (r, v) ← rangeOf x
   mkE #[9, s, x, 0, 0, i, 0, 0] r v
 
-partial def exprRow (e : Expr) : M Nat := do
-  if let some (_, h) := (← get).eptr[addr e]? then return h
-  let h ← match e with
-    | .bvar i => mkBvar i
-    | .fvar x => mkFvar x
-    | .sort u => do mkSort (← lvlRow u)
-    | .const c us => do
-      match us with
-      | [] => mkE #[3, c, 0, 0, 0, 0, 0, 0] 0 0
-      | [u] => do let l ← lvlRow u; mkE #[3, c, 0, 0, 0, 1, l, 0] 0 0
-      | [u, v] => do let l ← lvlRow u; let m ← lvlRow v; mkE #[3, c, 0, 0, 0, 2, l, m] 0 0
-      | _ => throw "constant with more than two universe arguments"
-    | .app f a => do let hf ← exprRow f; let ha ← exprRow a; mkApp hf ha
-    | .lam A b => do let hA ← exprRow A; let hb ← exprRow b; mkBind 5 hA hb
-    | .forallE A b => do let hA ← exprRow A; let hb ← exprRow b; mkBind 6 hA hb
-    | .letE A v b => do let hA ← exprRow A; let hv ← exprRow v; let hb ← exprRow b; mkLet hA hv hb
-    | .lit (.natVal n) => mkE #[8, n, 0, 0, 0, 0, 0, 0] 0 0
-    | .proj s i x => do mkProj s i (← exprRow x)
-  modify fun s => { s with eptr := s.eptr.insert (addr e) (e, h) }
-  return h
+def exprRow : Expr → M Nat
+  | .bvar i => mkBvar i
+  | .fvar x => mkFvar x
+  | .sort u => do mkSort (← lvlRow u)
+  | .const c us => do
+    match us with
+    | [] => mkE #[3, c, 0, 0, 0, 0, 0, 0] 0 0
+    | [u] => do let l ← lvlRow u; mkE #[3, c, 0, 0, 0, 1, l, 0] 0 0
+    | [u, v] => do let l ← lvlRow u; let m ← lvlRow v; mkE #[3, c, 0, 0, 0, 2, l, m] 0 0
+    | _ => throw "constant with more than two universe arguments"
+  | .app f a => do let hf ← exprRow f; let ha ← exprRow a; mkApp hf ha
+  | .lam A b => do let hA ← exprRow A; let hb ← exprRow b; mkBind 5 hA hb
+  | .forallE A b => do let hA ← exprRow A; let hb ← exprRow b; mkBind 6 hA hb
+  | .letE A v b => do let hA ← exprRow A; let hv ← exprRow v; let hb ← exprRow b; mkLet hA hv hb
+  | .lit (.natVal n) => mkE #[8, n, 0, 0, 0, 0, 0, 0] 0 0
+  | .proj s i x => do mkProj s i (← exprRow x)
 
 /-- The children `ch1`, `ch2`, `ch3` of entry `h`, which must have tag `t`. -/
 def node (t h : Nat) (what : String) : M (Nat × Nat × Nat) := do
@@ -336,45 +328,49 @@ partial def spine (h : Nat) (args : List Nat := []) : M (Nat × List Nat) := do
 /-! ## The walk -/
 
 mutual
-partial def convRow (env : Env) (Γ : Ctx) (c : ConvCert) : M EqR := do
-  if let some r := (← get).eqDone[(addr c, Γ.row)]? then return r
-  let r ← convStep env Γ c
-  modify fun s => { s with eqDone := s.eqDone.insert (addr c, Γ.row) r }
+/-- The row of node `c` of `G`, an equation, in `Γ`. -/
+partial def convRow (env : Env) (G : CertGraph) (Γ : Ctx) (c : Nat) : M EqR := do
+  if let some r := (← get).eqDone[(c, Γ.row)]? then return r
+  let some (.inr n) := G.nodes[c]? | throw "certificate node is not an equation"
+  let r ← convStep env G Γ n
+  modify fun s => { s with eqDone := s.eqDone.insert (c, Γ.row) r }
   return r
 
-partial def tyRow (env : Env) (Γ : Ctx) (c : TyCert) : M TyR := do
-  if let some r := (← get).tyDone[(addr c, Γ.row)]? then return r
-  let r ← tyStep env Γ c
-  modify fun s => { s with tyDone := s.tyDone.insert (addr c, Γ.row) r }
+/-- The row of node `c` of `G`, a typing, in `Γ`. -/
+partial def tyRow (env : Env) (G : CertGraph) (Γ : Ctx) (c : Nat) : M TyR := do
+  if let some r := (← get).tyDone[(c, Γ.row)]? then return r
+  let some (.inl n) := G.nodes[c]? | throw "certificate node is not a typing"
+  let r ← tyStep env G Γ n
+  modify fun s => { s with tyDone := s.tyDone.insert (c, Γ.row) r }
   return r
 
-partial def convStep (env : Env) (Γ : Ctx) (c : ConvCert) : M EqR := do
+partial def convStep (env : Env) (G : CertGraph) (Γ : Ctx) (c : ConvNode Nat Nat) : M EqR := do
   let g := Γ.row
   match c with
   | .refl c => do
-    let j ← tyRow env Γ c
+    let j ← tyRow env G Γ c
     eqFact kRefl g [j.row] j.e j.e j.A
   | .symm c => do
-    let q ← convRow env Γ c
+    let q ← convRow env G Γ c
     eqFact kSymm g [q.row] q.b q.a q.A
   | .trans c₁ c₂ => do
-    let p ← convRow env Γ c₁
-    let q ← convRow env Γ c₂
+    let p ← convRow env G Γ c₁
+    let q ← convRow env G Γ c₂
     same p.b q.a "trans: the middle terms"
     same p.A q.A "trans: the types"
     if p.a = p.b then return q
     if q.a = q.b then return p
     eqFact kTrans g [p.row, q.row] p.a q.b p.A
   | .convType c cA => do
-    let p ← convRow env Γ c
-    let q ← convRow env Γ cA
+    let p ← convRow env G Γ c
+    let q ← convRow env G Γ cA
     let _ ← sortOf q.A "convType"
     same q.a p.A "convType: the types"
     if q.a = q.b then return p
     eqFact kConvType g [p.row, q.row] p.a p.b q.b
   | .beta cf ca => do
-    let f ← tyRow env Γ cf
-    let x ← tyRow env Γ ca
+    let f ← tyRow env G Γ cf
+    let x ← tyRow env G Γ ca
     let (D, body, _) ← node 5 f.e "beta"
     let (D', B, _) ← node 6 f.A "beta"
     same D D' "beta: the domains"
@@ -383,7 +379,7 @@ partial def convStep (env : Env) (Γ : Ctx) (c : ConvCert) : M EqR := do
     let (r2, A) ← instRow x.e B
     eqFact kBeta g [r1, f.row, x.row, r2] (← mkApp f.e x.e) res A
   | .delta c => do
-    let j ← tyRow env Γ c
+    let j ← tyRow env G Γ c
     let _ ← node 3 j.e "delta"
     let n ← eField j.e 5
     let lv := (← get).lv
@@ -392,7 +388,7 @@ partial def convStep (env : Env) (Γ : Ctx) (c : ConvCert) : M EqR := do
     same a j.e "delta: the constants"
     eqFact kAxConv g [p, j.row] j.e v j.A
   | .zetaLet c => do
-    let j ← tyRow env Γ c
+    let j ← tyRow env G Γ c
     let (_, v, body) ← node 7 j.e "zetaLet"
     let (r, res) ← instRow v body
     eqFact kZetaLet g [r, j.row] j.e res j.A
@@ -403,7 +399,7 @@ partial def convStep (env : Env) (Γ : Ctx) (c : ConvCert) : M EqR := do
     | none => throw "zeta of a non-let variable"
   | .iota rn us pre k cus _ extra c => do
     unless extra.isEmpty do throw "iota under an application: the step is stated without its extra arguments"
-    let j ← tyRow env Γ c
+    let j ← tyRow env G Γ c
     let some (_, ri) := env.recInfo? rn | throw "not a recursor"
     let (σ, rH, rhs) ← pubRow (.schema rn us k cus) env
     let kH ← exprRow (.const k cus)
@@ -440,24 +436,24 @@ partial def convStep (env : Env) (Γ : Ctx) (c : ConvCert) : M EqR := do
       i := i + 1
     eqFact kIota g [w, σ, j.row] j.e R j.A
   | .sortEq v c => do
-    let j ← tyRow env Γ c
+    let j ← tyRow env G Γ c
     let l ← sortOf j.e "sortEq"
     let l' ← lvlRow v
     same (← lvlVal l) (← lvlVal l') "sortEq: the levels"
     eqFact kSortEq g [j.row] j.e (← mkSort l') j.A
   | .congApp c₁ c₂ => do
-    let p ← convRow env Γ c₁
-    let q ← convRow env Γ c₂
+    let p ← convRow env G Γ c₁
+    let q ← convRow env G Γ c₂
     let (D, B, _) ← node 6 p.A "congApp"
     same q.A D "congApp: the argument's type and the domain"
     let (r, A) ← instRow q.a B
     eqFact kCongApp g [p.row, q.row, r] (← mkApp p.a q.a) (← mkApp p.b q.b) A
   | .congLam x c₁ c₂ => do
-    let (p, Γ', q, o1, o2, b, b') ← convBinder env Γ x c₁ c₂
+    let (p, Γ', q, o1, o2, b, b') ← convBinder env G Γ x c₁ c₂
     let (o3, B) ← absRow x q.A
     eqFact kCongLam g [p.row, Γ'.row, q.row, o1, o2, o3] (← mkBind 5 p.a b) (← mkBind 5 p.b b') (← mkBind 6 p.a B)
   | .congForall x c₁ c₂ => do
-    let (p, Γ', q, o1, o2, b, b') ← convBinder env Γ x c₁ c₂
+    let (p, Γ', q, o1, o2, b, b') ← convBinder env G Γ x c₁ c₂
     let u ← sortOf p.A "congForall"
     let v ← sortOf q.A "congForall"
     eqFact kCongPi g [p.row, Γ'.row, q.row, o1, o2] (← mkBind 6 p.a b) (← mkBind 6 p.b b')
@@ -467,17 +463,17 @@ partial def convStep (env : Env) (Γ : Ctx) (c : ConvCert) : M EqR := do
     throw "conversion step without a flat kind (projections, nat literals, constLevels, etaLam, proofIrrel)"
 
 /-- What `λ` and `Π` congruence share. -/
-partial def convBinder (env : Env) (Γ : Ctx) (x : Nat) (c₁ c₂ : ConvCert) :
+partial def convBinder (env : Env) (G : CertGraph) (Γ : Ctx) (x c₁ c₂ : Nat) :
     M (EqR × Ctx × EqR × Ref × Ref × Nat × Nat) := do
-  let p ← convRow env Γ c₁
+  let p ← convRow env G Γ c₁
   let _ ← sortOf p.A "binder congruence"
   let Γ' ← Γ.extend x p.a none
-  let q ← convRow env Γ' c₂
+  let q ← convRow env G Γ' c₂
   let (o1, b) ← absRow x q.a
   let (o2, b') ← absRow x q.b
   return (p, Γ', q, o1, o2, b, b')
 
-partial def tyStep (env : Env) (Γ : Ctx) (c : TyCert) : M TyR := do
+partial def tyStep (env : Env) (G : CertGraph) (Γ : Ctx) (c : TyNode Nat Nat) : M TyR := do
   let g := Γ.row
   match c with
   | .fvar x => do
@@ -490,48 +486,48 @@ partial def tyStep (env : Env) (Γ : Ctx) (c : TyCert) : M TyR := do
     let (p, a, ty) ← pubRow (.axTy n us) env
     tyFact kTyAx g [p] a ty
   | .app cf ca => do
-    let f ← tyRow env Γ cf
-    let x ← tyRow env Γ ca
+    let f ← tyRow env G Γ cf
+    let x ← tyRow env G Γ ca
     let (D, B, _) ← node 6 f.A "app"
     same x.A D "app: the argument's type and the domain"
     let (r, A) ← instRow x.e B
     tyFact kTyApp g [f.row, x.row, r] (← mkApp f.e x.e) A
   | .lam x cA cb => do
-    let A ← tyRow env Γ cA
+    let A ← tyRow env G Γ cA
     let _ ← sortOf A.A "lam"
     let Γ' ← Γ.extend x A.e none
-    let b ← tyRow env Γ' cb
+    let b ← tyRow env G Γ' cb
     let (o1, b') ← absRow x b.e
     let (o2, B') ← absRow x b.A
     tyFact kTyLam g [A.row, Γ'.row, b.row, o1, o2] (← mkBind 5 A.e b') (← mkBind 6 A.e B')
   | .forallE x cA cB => do
-    let A ← tyRow env Γ cA
+    let A ← tyRow env G Γ cA
     let u ← sortOf A.A "forallE"
     let Γ' ← Γ.extend x A.e none
-    let B ← tyRow env Γ' cB
+    let B ← tyRow env G Γ' cB
     let v ← sortOf B.A "forallE"
     let (o1, B') ← absRow x B.e
     tyFact kTyPi g [A.row, Γ'.row, B.row, o1] (← mkBind 6 A.e B') (← mkSort (← mkL 3 u v))
   | .letE x cA cv cb => do
-    let A ← tyRow env Γ cA
+    let A ← tyRow env G Γ cA
     let _ ← sortOf A.A "letE"
-    let v ← tyRow env Γ cv
+    let v ← tyRow env G Γ cv
     same v.A A.e "letE: the value's type and the declared type"
     let Γ' ← Γ.extend x A.e (some v.e)
-    let b ← tyRow env Γ' cb
+    let b ← tyRow env G Γ' cb
     let (o1, b') ← absRow x b.e
     let (o2, B') ← absRow x b.A
     let (o3, res) ← instRow v.e B'
     tyFact kTyLet g [A.row, v.row, Γ'.row, b.row, o1, o2, o3] (← mkLet A.e v.e b') res
   | .conv c cc => do
-    let j ← tyRow env Γ c
-    let q ← convRow env Γ cc
+    let j ← tyRow env G Γ c
+    let q ← convRow env G Γ cc
     let _ ← sortOf q.A "conv"
     same q.a j.A "conv: the types"
     if q.a = q.b then return j
     tyFact kTyConv g [j.row, q.row] j.e q.b
   | .ofDefEq c => do
-    let q ← convRow env Γ c
+    let q ← convRow env G Γ c
     tyFact kTyOfConv g [q.row] q.b q.A
   | .lit _ | .proj .. => throw "typing step without a flat kind (literals, projections)"
 end
@@ -706,11 +702,11 @@ certificate uses, in the order it first uses them; or, when `pubSpecs` is not em
 `pubSpecs` in that order (a fixed interface: the public prefix then does not depend on the proof,
 and a certificate using a fact outside it is refused). The tables returned satisfy their row
 programs. -/
-def flatten (env : Env) (goal : Expr) (cert : TyCert) (minBitsF : Nat := 0)
+def flatten (env : Env) (goal : Expr) (cert : CertGraph) (minBitsF : Nat := 0)
     (pubSpecs : Array PubSpec := #[]) : Except String Flat := do
   let walk : M (Ctx × TyR) := do
     let nil ← ctxNil
-    return (nil, ← tyRow env nil cert)
+    return (nil, ← tyRow env cert nil cert.root)
   -- the public facts are collected by a first walk, unless the caller fixed them
   let wanted ← if pubSpecs.isEmpty then do
     let (_, st) ← walk.run {}

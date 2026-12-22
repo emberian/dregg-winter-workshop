@@ -16,11 +16,11 @@ and `convM` are `defeqC`, `lazyDefeqC` and `convC` over it.
 
 These functions compare untyped terms and record their steps as a `Skel`. `searchM` packages them
 as a `Search`, and the elaborator of `PanZk.ZkLean.TypeCheckCert` turns a skeleton into a typed
-certificate: `inferM` types a term and `proveM` types it at a given type. Both keep the typings
-found so far in a hash table (`hashMemo`), for compiled programs; `listMemo` is the table the kernel
-can evaluate. The certificates are directed graphs with much sharing (the left side of each step
-is typed by the step before it), so a consumer that walks one as a tree takes time out of
-proportion to it; `SlabEmit.Prover.flatten` visits each node once.
+certificate: `typeM` finds a term's type and `proveM` types a term at a given type. Both keep the
+typings found so far in hash tables (`hashMemo`), for compiled programs; `listMemo` is the table the
+kernel can evaluate. The certificate is a `CertGraph`: its parts are shared (the left side of each
+step is typed by the step before it) and its tree can be exponentially larger, so its consumers,
+`SlabEmit.Prover.flatten` and `ProofCompiler.compileShared`, visit a node once in each context.
 
 Two choices keep the certificates small. Consecutive steps inside the function of an application
 are joined under one congruence (`Skel.seq`), and an `ι` step of an applied recursor is an `ι` step of
@@ -30,7 +30,6 @@ Nothing here is trusted: a certificate is checked by `checkConv` / `checkTy`, or
 flattened to.
 -/
 import PanZk.ZkLean.TypeCheckCert
-import PanZk.ZkLean.PtrCache
 import Std.Data.HashMap
 
 namespace PanZk.ZkLean.Prover
@@ -231,7 +230,39 @@ deriving instance Hashable for Level
 deriving instance Hashable for Lit
 deriving instance Hashable for Expr
 
-open PtrCache
+/-- Decide `r`, which is `p ∧ q`, looking at `q` only when `p` holds. -/
+@[inline] def decBoth {p q r : Prop} (h : r ↔ p ∧ q) (dp : Decidable p) (dq : Unit → Decidable q) :
+    Decidable r :=
+  match dp with
+  | isFalse np => isFalse fun hr => np (h.1 hr).1
+  | isTrue hp => match dq () with
+    | isFalse nq => isFalse fun hr => nq (h.1 hr).2
+    | isTrue hq => isTrue (h.2 ⟨hp, hq⟩)
+
+/-- Equality of terms. Compiled code stops at a pair that is one object (`withPtrEq`), which in the
+terms of a certificate search is most pairs of equal terms. -/
+def decExpr (a b : Expr) : Decidable (a = b) :=
+  withPtrEqDecEq withPtrEq (fun _ _ _ _ => rfl) a b fun _ =>
+    match a, b with
+    | .app f x, .app g y => decBoth (by simp) (decExpr f g) fun _ => decExpr x y
+    | .lam f x, .lam g y => decBoth (by simp) (decExpr f g) fun _ => decExpr x y
+    | .forallE f x, .forallE g y => decBoth (by simp) (decExpr f g) fun _ => decExpr x y
+    | .letE A v x, .letE B w y => decBoth (q := v = w ∧ x = y) (by simp) (decExpr A B) fun _ =>
+        decBoth .rfl (decExpr v w) fun _ => decExpr x y
+    | .proj s i x, .proj t j y =>
+      decBoth (p := s = t ∧ i = j) (by simp [and_assoc]) inferInstance fun _ => decExpr x y
+    | a, b => inferInstanceAs (Decidable (a = b))
+
+/-- Equality of contexts, likewise. -/
+def decCtx (Γ Δ : LCtx) : Decidable (Γ = Δ) :=
+  withPtrEqDecEq withPtrEq (fun _ _ _ _ => rfl) Γ Δ fun _ =>
+    match Γ, Δ with
+    | .cdecl x A :: Γ, .cdecl y B :: Δ => decBoth (p := x = y ∧ A = B) (by simp)
+        (decBoth .rfl inferInstance fun _ => decExpr A B) fun _ => decCtx Γ Δ
+    | .ldecl x A v :: Γ, .ldecl y B w :: Δ => decBoth (p := x = y ∧ A = B ∧ v = w) (by simp)
+        (decBoth .rfl inferInstance fun _ => decBoth .rfl (decExpr A B) fun _ => decExpr v w)
+        fun _ => decCtx Γ Δ
+    | Γ, Δ => inferInstanceAs (Decidable (Γ = Δ))
 
 /-- A term in its context, as a table key. The hash reads the variables of the context, not their
 types and values. -/
@@ -239,7 +270,7 @@ structure Key where
   Γ : LCtx
   e : Expr
 
-instance : BEq Key := ⟨fun a b => exprEq a.e b.e && ctxEq a.Γ b.Γ⟩
+instance : BEq Key := ⟨fun a b => (decExpr a.e b.e).decide && (decCtx a.Γ b.Γ).decide⟩
 instance : Hashable Key := ⟨fun k => k.Γ.foldl (fun h d => mixHash h (hash d.id)) (hash k.e)⟩
 
 /-- A closed term with a type of it, as a table key. -/
@@ -248,47 +279,45 @@ structure PKey where
   A : Expr
   deriving Inhabited
 
-instance : BEq PKey := ⟨fun a b => exprEq a.e b.e && exprEq a.A b.A⟩
+instance : BEq PKey := ⟨fun a b => (decExpr a.e b.e).decide && (decExpr a.A b.A).decide⟩
 instance : Hashable PKey := ⟨fun k => mixHash (hash k.e) (hash k.A)⟩
 
-/-- Typings by context and term, typings at a second type, and the closed typings an enclosing `let`
-binds, each with its variable: `named` finds those at a term's first type by the term alone (typing a
-second type may itself need the term). -/
+/-- The nodes of the certificate, typings by context and term, typings at a second type, and the closed
+typings an enclosing `let` binds, each with the node that reads it off the `let`: `named` finds those at
+a term's first type by the term alone (typing a second type may itself need the term). -/
 structure Typings where
-  tab : Std.HashMap Key TyJ := {}
-  casts : Std.HashMap (Key × PKey) TyJ := {}
+  nodes : CertNodes := #[]
+  tab : Std.HashMap Key (TyJ Nat) := {}
+  casts : Std.HashMap (Key × PKey) (TyJ Nat) := {}
   shared : Std.HashMap PKey Nat := {}
-  named : Std.HashMap Key (Nat × Expr) := {}
+  named : Std.HashMap Key (TyJ Nat) := {}
   deriving Inhabited
 
-/-- Typings in a hash table. A term `t : A` that an enclosing `let x : A := t` binds is typed by
-`x ≡ t : A` in every context under the `let`. -/
-def hashMemo : Memo Typings where
+/-- Typings in a hash table, certificates in an array of nodes. A term `t : A` that an enclosing
+`let x : A := t` binds is typed by `x ≡ t : A` in every context under the `let`. -/
+def hashMemo : Memo Typings Nat Nat where
   find? s Γ e := match s.tab[Key.mk Γ e]? with
     | some j => some j
-    | none =>
-      if s.named.isEmpty then none
-      else s.named[Key.mk [] e]?.map fun (x, A) => ⟨.ofDefEq (.zetaFVar x), e, A⟩
+    | none => if s.named.isEmpty then none else s.named[Key.mk [] e]?
   insert s Γ j := { s with tab := s.tab.insert ⟨Γ, j.e⟩ j }
   findAt? s Γ e A := match s.shared[PKey.mk e A]? with
-    | some x => some ⟨.ofDefEq (.zetaFVar x), e, A⟩
+    | some c => some ⟨c, e, A⟩
     | none => s.casts[(Key.mk Γ e, PKey.mk e A)]?
   insertAt s Γ j := { s with casts := s.casts.insert (⟨Γ, j.e⟩, ⟨j.e, j.A⟩) j }
+  ty n s := (s.nodes.size, { s with nodes := s.nodes.push (.inl n) })
+  conv n s := (s.nodes.size, { s with nodes := s.nodes.push (.inr n) })
 
-/-- A typing of `e`, with head normal forms by `whnfM` and conversions by `convM`. -/
-def inferJ (env : Env) (lps : List Nat) (fuel : Nat) (Γ : LCtx) (e : Expr) : Option TyJ :=
-  (inferT hashMemo ⟨env, lps⟩ (searchM env fuel) (elabFuel fuel) Γ e).run' {}
+/-- The certificate of a typing found from no typings. -/
+def graphOf (m : Elab Typings (TyJ Nat)) : Option CertGraph :=
+  (m.run {}).map fun (j, s) => ⟨s.nodes, j.c⟩
 
-def inferM (env : Env) (lps : List Nat) (fuel : Nat) (Γ : LCtx) (e : Expr) : Option TyCert :=
-  (inferJ env lps fuel Γ e).map (·.c)
-
-/-- The type `inferM`'s certificate gives `e`. -/
+/-- A type of `e`, with head normal forms by `whnfM` and conversions by `convM`. -/
 def typeM (env : Env) (lps : List Nat) (fuel : Nat) (Γ : LCtx) (e : Expr) : Option Expr :=
-  (inferJ env lps fuel Γ e).map (·.A)
+  ((inferT hashMemo ⟨env, lps⟩ (searchM env fuel) (elabFuel fuel) Γ e).run' {}).map (·.A)
 
 /-- A certificate of `e : A`. -/
-def proveM (env : Env) (lps : List Nat) (fuel : Nat) (Γ : LCtx) (e A : Expr) : Option TyCert :=
-  ((proveT hashMemo ⟨env, lps⟩ (searchM env fuel) (elabFuel fuel) Γ e A).run' {}).map (·.c)
+def proveM (env : Env) (lps : List Nat) (fuel : Nat) (Γ : LCtx) (e A : Expr) : Option CertGraph :=
+  graphOf (proveT hashMemo ⟨env, lps⟩ (searchM env fuel) (elabFuel fuel) Γ e A)
 
 /-! ### Closed terms shared by `let`
 
@@ -305,24 +334,26 @@ def termSize : Expr → Nat
   | _ => 1
 
 /-- `e : A` under a `let` for each of the closed typings `ts`, for closed `e` and `A`. -/
-def proveUnder (T : TCtx) (S : Search) (n : Nat) (e A : Expr) : List PKey → LCtx → Elab Typings TyJ
+def proveUnder (T : TCtx) (S : Search) (n : Nat) (e A : Expr) : 
+    List PKey → LCtx → Elab Typings (TyJ Nat)
   | [], Γ => proveT hashMemo T S n Γ e A
   | t :: ts, Γ => do
     let first := (← inferT hashMemo T S n Γ t.e).A == t.A
     let j ← proveT hashMemo T S n Γ t.e t.A
     let jT ← sortT hashMemo T S n Γ t.A
     let x := freshId Γ
+    let c ← mkTy hashMemo (.ofDefEq (← mkConv hashMemo (.zetaFVar x)))
     modify fun s => { s with
-      shared := s.shared.insert t x
-      named := if first then s.named.insert ⟨[], t.e⟩ (x, t.A) else s.named }
+      shared := s.shared.insert t c
+      named := if first then s.named.insert ⟨[], t.e⟩ ⟨c, t.e, t.A⟩ else s.named }
     let r ← proveUnder T S n e A ts (.ldecl x t.A t.e :: Γ)
-    return ⟨.letE x jT.c j.c r.c, .letE t.A t.e (Expr.abstractAt x 0 r.e), A⟩
+    return ⟨← mkTy hashMemo (.letE x jT.c j.c r.c), .letE t.A t.e (Expr.abstractAt x 0 r.e), A⟩
 
 /-- A certificate of a proof of the closed statement `A`: `e` under `let`s of `ts`, smaller terms
 outside. -/
 def proveShared (env : Env) (fuel : Nat) (e A : Expr) (ts : List PKey) (base : Nat := 0) :
-    Option TyCert :=
-  ((proveUnder ⟨env, []⟩ (searchM env fuel base) (elabFuel fuel) e A
-    (ts.mergeSort (fun a b => termSize a.e ≤ termSize b.e)) []).run' {}).map (·.c)
+    Option CertGraph :=
+  graphOf (proveUnder ⟨env, []⟩ (searchM env fuel base) (elabFuel fuel) e A
+    (ts.mergeSort (fun a b => termSize a.e ≤ termSize b.e)) [])
 
 end PanZk.ZkLean.Prover

@@ -15,16 +15,18 @@ open ZkLean.SlabEmit ZkLean.SlabEmit.Prover
 
 /-- The tables of the emitter's certificate satisfy their row programs (`flatten` evaluates them), and
 altered tables and certificates are refused. -/
-private def checkEmission (x : Exported) (cert : TyCert) (name : String) : IO Unit := do
+private def checkEmission (x : Exported) (cert : Prover.CertGraph) (name : String) : IO Unit := do
   let f ← ok "flatten" (flatten x.env x.goal cert 0 x.pubSpecs)
   requireOk (statementOk f.shape x.env f.pubWords) "public statement refused"
   let forged := f.F.modify (f.F.size - 1) (fun row => row.set! 2 (f.F.size - 1))
   requireOk ({ f with F := forged }).replay.isSome "cyclic goal premise"
-  let bad := TyCert.conv cert (.trans (.refl (.sort .zero)) (.refl cert))
+  let n := cert.nodes.size
+  let bad : Prover.CertGraph := ⟨cert.nodes ++ #[.inl (.sort .zero), .inr (.refl n), .inr (.refl cert.root),
+    .inr (.trans (n + 1) (n + 2)), .inl (.conv cert.root (n + 3))], n + 4⟩
   requireOk (!(flatten x.env x.goal bad 0 x.pubSpecs).isOk) "broken chain with correct target"
   IO.println s!"{name} Slab facts {f.liveFacts}, words {f.shape.numWords}"
 
-/-- Compile the export. The certificate is shared in memory and its tree is too large to walk, so the
+/-- Compile the export. The certificate is a graph whose tree is too large to walk, so the
 baseline is `lowerShared`, not `rawBaselineCert`. -/
 private def measure (x : Exported) (name : String) : IO CompiledCert := do
   let env : TCtx := ⟨x.env, []⟩

@@ -65,7 +65,7 @@ def statementE (head : String) (acts : List String) : Lean.Expr := .app (.const 
 def fuel : Nat := 300
 
 /-- A certificate of the exported statement. `flatten` checks it, step by step and row by row. -/
-def certify (x : Exported) : Except String TyCert := do
+def certify (x : Exported) : Except String PanZk.ZkLean.Prover.CertGraph := do
   let some c := PanZk.ZkLean.Prover.proveM x.env [] fuel [] x.proof x.goal
     | throw "no certificate that the proof has the goal's type"
   return c

@@ -22,7 +22,6 @@ at most the baseline (`compileKnownProof_cost_nonincreasing`).
 import PanZk.ZkLean.CertScaffolding
 import PanZk.ZkLean.ProofDag
 import PanZk.ZkLean.UpgradePolicyProgram
-import PanZk.ZkLean.PtrCache
 import Std.Data.HashMap
 
 namespace PanZk.ZkLean.ProofCompiler
@@ -1139,18 +1138,16 @@ theorem compileKnownProof_complete (env : TCtx) (pf T : Expr)
     ChecksCompiledCert env [] (compileKnownProof env pf T) T = true :=
   compileKnownProofWith_complete env (ReflectionCutTable.empty env) pf T h
 
-/-! ## Certificates shared in memory
+/-! ## Certificate graphs
 
-A certificate found by search is a small graph whose tree can be exponentially larger: the typing read
-off each step of a reduction contains the steps before it. `lowerShared` computes the baseline table
-visiting each part once per context, by address. Its result is not trusted: `compileShared` checks
-the table. -/
+A certificate found by search is a small graph (`Prover.CertGraph`) whose tree can be exponentially
+larger: the typing read off each step of a reduction contains the steps before it. `lowerShared`
+computes the baseline table visiting each node once per context. Its result is not trusted:
+`compileShared` checks the table. -/
 
 deriving instance Hashable for Level
 deriving instance Hashable for Lit
 deriving instance Hashable for Expr
-
-open PtrCache
 
 /-- A table under construction, with its judgements by hash, the contexts met so far (`0` is empty,
 the others by parent, variable and the nodes of its type and value), and the node of each certificate
@@ -1161,7 +1158,7 @@ structure Lowering where
   bySlot : Std.HashMap UInt64 (List Nat) := {}
   ctxs : Array LCtx := #[[]]
   ctxIds : Std.HashMap (Nat × Nat × Nat × Option Nat) Nat := {}
-  done : Std.HashMap (USize × Nat) Nat := {}
+  done : Std.HashMap (Nat × Nat) Nat := {}
 
 abbrev LowerM := StateT Lowering Option
 
@@ -1196,8 +1193,8 @@ def LowerM.bind (g x d : Nat) (v : Option Nat) : LowerM Nat := do
     set { s with ctxs := s.ctxs.push (dcl :: s.ctxs[g]!), ctxIds := s.ctxIds.insert (g, x, d, v) i }
     return i
 
-/-- Run `m` for the certificate at address `a` in context `g` the first time only. -/
-def LowerM.once (a : USize) (g : Nat) (m : Unit → LowerM Nat) : LowerM Nat := do
+/-- Run `m` for node `a` of the certificate in context `g` the first time only. -/
+def LowerM.once (a g : Nat) (m : Unit → LowerM Nat) : LowerM Nat := do
   match (← get).done[(a, g)]? with
   | some i => return i
   | none =>
@@ -1206,69 +1203,70 @@ def LowerM.once (a : USize) (g : Nat) (m : Unit → LowerM Nat) : LowerM Nat := 
     return i
 
 mutual
-partial def lowerConvM (env : TCtx) (g : Nat) (c : ConvCert) : LowerM Nat := .once (addr c) g fun _ => do
+partial def lowerConvM (env : TCtx) (G : Prover.CertGraph) (g c : Nat) : LowerM Nat := .once c g fun _ => do
   let rule := LowerM.rule env g
-  match c with
+  let some (.inr n) := G.nodes[c]? | failure
+  match n with
   | .zetaFVar x => rule (.zetaFVar x)
-  | .refl c => rule (.refl (← lowerTyM env g c))
-  | .symm c => rule (.symm (← lowerConvM env g c))
-  | .trans c₁ c₂ => rule (.trans (← lowerConvM env g c₁) (← lowerConvM env g c₂))
-  | .convType c₁ c₂ => rule (.convType (← lowerConvM env g c₁) (← lowerConvM env g c₂))
-  | .beta c₁ c₂ => rule (.beta (← lowerTyM env g c₁) (← lowerTyM env g c₂))
+  | .refl c => rule (.refl (← lowerTyM env G g c))
+  | .symm c => rule (.symm (← lowerConvM env G g c))
+  | .trans c₁ c₂ => rule (.trans (← lowerConvM env G g c₁) (← lowerConvM env G g c₂))
+  | .convType c₁ c₂ => rule (.convType (← lowerConvM env G g c₁) (← lowerConvM env G g c₂))
+  | .beta c₁ c₂ => rule (.beta (← lowerTyM env G g c₁) (← lowerTyM env G g c₂))
   | .delta c | .zetaLet c | .iota _ _ _ _ _ _ _ c | .projStruct _ _ _ _ _ c | .natLitSucc _ c
-  | .natLitZero c => rule (.step (← lowerTyM env g c))
-  | .sortEq v c => rule (.sortEq v (← lowerTyM env g c))
-  | .constLevels vs c => rule (.constLevels vs (← lowerTyM env g c))
-  | .congApp c₁ c₂ => rule (.congApp (← lowerConvM env g c₁) (← lowerConvM env g c₂))
+  | .natLitZero c => rule (.step (← lowerTyM env G g c))
+  | .sortEq v c => rule (.sortEq v (← lowerTyM env G g c))
+  | .constLevels vs c => rule (.constLevels vs (← lowerTyM env G g c))
+  | .congApp c₁ c₂ => rule (.congApp (← lowerConvM env G g c₁) (← lowerConvM env G g c₂))
   | .congLam x c₁ c₂ => do
-    let i ← lowerConvM env g c₁
-    rule (.congLam x i (← lowerConvM env (← .bind g x i none) c₂))
+    let i ← lowerConvM env G g c₁
+    rule (.congLam x i (← lowerConvM env G (← .bind g x i none) c₂))
   | .congForall x c₁ c₂ => do
-    let i ← lowerConvM env g c₁
-    rule (.congForall x i (← lowerConvM env (← .bind g x i none) c₂))
-  | .congProj s k c => rule (.congProj s k (← lowerConvM env g c))
-  | .etaLam c => rule (.etaLam (← lowerTyM env g c))
-  | .proofIrrel cp cq cP => rule (.proofIrrel (← lowerTyM env g cp) (← lowerTyM env g cq) (← lowerTyM env g cP))
+    let i ← lowerConvM env G g c₁
+    rule (.congForall x i (← lowerConvM env G (← .bind g x i none) c₂))
+  | .congProj s k c => rule (.congProj s k (← lowerConvM env G g c))
+  | .etaLam c => rule (.etaLam (← lowerTyM env G g c))
+  | .proofIrrel cp cq cP => rule (.proofIrrel (← lowerTyM env G g cp) (← lowerTyM env G g cq) (← lowerTyM env G g cP))
 
-partial def lowerTyM (env : TCtx) (g : Nat) (c : TyCert) : LowerM Nat := .once (addr c) g fun _ => do
+partial def lowerTyM (env : TCtx) (G : Prover.CertGraph) (g c : Nat) : LowerM Nat := .once c g fun _ => do
   let rule := LowerM.rule env g
-  match c with
+  let some (.inl n) := G.nodes[c]? | failure
+  match n with
   | .fvar x => rule (.fvar x)
   | .sort u => rule (.sort u)
   | .const k us => rule (.const k us)
   | .lit n => rule (.lit n)
-  | .app c₁ c₂ => rule (.app (← lowerTyM env g c₁) (← lowerTyM env g c₂))
+  | .app c₁ c₂ => rule (.app (← lowerTyM env G g c₁) (← lowerTyM env G g c₂))
   | .lam x cA cb => do
-    let i ← lowerTyM env g cA
-    rule (.lam x i (← lowerTyM env (← .bind g x i none) cb))
+    let i ← lowerTyM env G g cA
+    rule (.lam x i (← lowerTyM env G (← .bind g x i none) cb))
   | .forallE x cA cb => do
-    let i ← lowerTyM env g cA
-    rule (.forallE x i (← lowerTyM env (← .bind g x i none) cb))
+    let i ← lowerTyM env G g cA
+    rule (.forallE x i (← lowerTyM env G (← .bind g x i none) cb))
   | .letE x cA cv cb => do
-    let i ← lowerTyM env g cA
-    let j ← lowerTyM env g cv
-    rule (.letE x i j (← lowerTyM env (← .bind g x i (some j)) cb))
-  | .proj s k c => rule (.proj s k (← lowerTyM env g c))
-  | .conv c cc => rule (.convJoin (← lowerTyM env g c) (← lowerConvM env g cc))
-  | .ofDefEq c => rule (.ofDefEq (← lowerConvM env g c))
+    let i ← lowerTyM env G g cA
+    let j ← lowerTyM env G g cv
+    rule (.letE x i j (← lowerTyM env G (← .bind g x i (some j)) cb))
+  | .proj s k c => rule (.proj s k (← lowerTyM env G g c))
+  | .conv c cc => rule (.convJoin (← lowerTyM env G g c) (← lowerConvM env G g cc))
+  | .ofDefEq c => rule (.ofDefEq (← lowerConvM env G g c))
 end
 
-/-- The baseline table of `c`, visiting each part of `c` that is shared in memory once. -/
-def lowerShared (env : TCtx) (c : TyCert) : Option CompiledCert := do
-  let (i, s) ← (lowerTyM env 0 c).run {}
+/-- The baseline table of `c`, visiting each node of `c` once in each context. -/
+def lowerShared (env : TCtx) (c : Prover.CertGraph) : Option CompiledCert := do
+  let (i, s) ← (lowerTyM env c 0 c.root).run {}
   return ⟨s.nodes.toList, i⟩
 
-/-- Compile a certificate whose parts are shared in memory, as search returns them. Nothing here
-unfolds the certificate as a tree, so the passes on trees (`elimScaffolding`, `lowerOptimizedDag`)
-are not run. -/
-def compileShared (env : TCtx) (cuts : ReflectionCutTable env) (c : TyCert) (T : Expr) :
+/-- Compile a certificate graph, as search returns it. Nothing here unfolds the certificate as a tree, so the
+passes on trees (`elimScaffolding`, `lowerOptimizedDag`) are not run. -/
+def compileShared (env : TCtx) (cuts : ReflectionCutTable env) (c : Prover.CertGraph) (T : Expr) :
     Option CompiledCert := do
   let D ← lowerShared env c
   if ChecksCompiledCertWith env cuts [] D T = true then
     some (shareExact env cuts (quotientPropDagWith env cuts [] D T))
   else none
 
-theorem compileShared_checks (env : TCtx) (cuts : ReflectionCutTable env) (c : TyCert) (T : Expr)
+theorem compileShared_checks (env : TCtx) (cuts : ReflectionCutTable env) (c : Prover.CertGraph) (T : Expr)
     (out : CompiledCert) (h : compileShared env cuts c T = some out) :
     ChecksCompiledCertWith env cuts [] out T = true := by
   simp only [compileShared, Option.bind_eq_bind, Option.bind_eq_some_iff] at h

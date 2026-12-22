@@ -504,38 +504,181 @@ def convC (env : Env) (lazy : Bool) (n : Nat) (Γ : LCtx) (a b : Expr) : Option 
 `Elab` types every term a skeleton mentions. After `a ≡ b : A` it remembers `b : A`
 (`HasType.ofDefEq`), so the next step of a reduction finds the type of its left-hand side without
 inferring the reduct again. A type found by search is compared by search again and the resulting
-skeleton elaborated in turn. -/
+skeleton elaborated in turn.
+
+The typing read off each step of a reduction contains the steps before it, so the tree of a
+certificate can be exponentially larger than the number of steps `Elab` takes. The elaborator is
+therefore generic in the certificate: over `listMemo` it builds the trees `TyCert` and `ConvCert`,
+which reduce in the kernel, and over a table (`hashMemo` in `PanZk.ZkLean.LeanProver`) it appends one
+node to a `CertGraph` for each step it takes, for the producers that walk one. -/
+
+/-- The last step of a typing certificate over the typings `τ` and the equations `κ` it uses: the
+constructors of `TyCert`. -/
+inductive TyNode (τ κ : Type) where
+  | fvar (x : Nat)
+  | sort (u : Level)
+  | const (c : Nat) (us : List Level)
+  | app (cf ca : τ)
+  | lam (x : Nat) (cA cb : τ)
+  | forallE (x : Nat) (cA cB : τ)
+  | letE (x : Nat) (cA cv cb : τ)
+  | lit (n : Nat)
+  | proj (s i : Nat) (ce : τ)
+  | conv (c : τ) (cc : κ)
+  | ofDefEq (c : κ)
+
+/-- The last step of an equation's certificate: the constructors of `ConvCert`. -/
+inductive ConvNode (τ κ : Type) where
+  | refl (c : τ)
+  | symm (c : κ)
+  | trans (c₁ c₂ : κ)
+  | convType (c cA : κ)
+  | beta (cf ca : τ)
+  | delta (c : τ)
+  | zetaLet (c : τ)
+  | zetaFVar (x : Nat)
+  | iota (r : Nat) (us : List Level) (pre : List Expr) (ctor : Nat) (cus : List Level)
+      (cargs : List Expr) (extra : List Expr) (c : τ)
+  | projStruct (s i : Nat) (ctor : Nat) (cus : List Level) (cargs : List Expr) (c : τ)
+  | natLitSucc (n : Nat) (c : τ)
+  | natLitZero (c : τ)
+  | sortEq (v : Level) (c : τ)
+  | constLevels (vs : List Level) (c : τ)
+  | congApp (c₁ c₂ : κ)
+  | congLam (x : Nat) (c₁ c₂ : κ)
+  | congForall (x : Nat) (c₁ c₂ : κ)
+  | congProj (s i : Nat) (c : κ)
+  | etaLam (cf : τ)
+  | proofIrrel (cp cq cP : τ)
+
+/-- The certificate tree with this last step. -/
+def TyNode.tree : TyNode TyCert ConvCert → TyCert
+  | .fvar x => .fvar x
+  | .sort u => .sort u
+  | .const c us => .const c us
+  | .app cf ca => .app cf ca
+  | .lam x cA cb => .lam x cA cb
+  | .forallE x cA cB => .forallE x cA cB
+  | .letE x cA cv cb => .letE x cA cv cb
+  | .lit n => .lit n
+  | .proj s i ce => .proj s i ce
+  | .conv c cc => .conv c cc
+  | .ofDefEq c => .ofDefEq c
+
+def ConvNode.tree : ConvNode TyCert ConvCert → ConvCert
+  | .refl c => .refl c
+  | .symm c => .symm c
+  | .trans c₁ c₂ => .trans c₁ c₂
+  | .convType c cA => .convType c cA
+  | .beta cf ca => .beta cf ca
+  | .delta c => .delta c
+  | .zetaLet c => .zetaLet c
+  | .zetaFVar x => .zetaFVar x
+  | .iota r us pre k cus cargs extra c => .iota r us pre k cus cargs extra c
+  | .projStruct s i k cus cargs c => .projStruct s i k cus cargs c
+  | .natLitSucc n c => .natLitSucc n c
+  | .natLitZero c => .natLitZero c
+  | .sortEq v c => .sortEq v c
+  | .constLevels vs c => .constLevels vs c
+  | .congApp c₁ c₂ => .congApp c₁ c₂
+  | .congLam x c₁ c₂ => .congLam x c₁ c₂
+  | .congForall x c₁ c₂ => .congForall x c₁ c₂
+  | .congProj s i c => .congProj s i c
+  | .etaLam cf => .etaLam cf
+  | .proofIrrel cp cq cP => .proofIrrel cp cq cP
+
+/-- The nodes of a certificate graph. A node names the nodes it uses, typings and equations alike, by
+their positions, which are smaller than its own. -/
+abbrev CertNodes := Array (TyNode Nat Nat ⊕ ConvNode Nat Nat)
+
+/-- A typing certificate as a graph: a part used many times is one node. -/
+structure CertGraph where
+  nodes : CertNodes
+  root : Nat
+  deriving Inhabited
+
+def addTy (n : TyNode Nat Nat) : StateM CertNodes Nat := modifyGet fun g => (g.size, g.push (.inl n))
+def addConv (n : ConvNode Nat Nat) : StateM CertNodes Nat := modifyGet fun g => (g.size, g.push (.inr n))
+
+mutual
+/-- Append the nodes of a tree. -/
+def tyNodes : TyCert → StateM CertNodes Nat
+  | .fvar x => addTy (.fvar x)
+  | .sort u => addTy (.sort u)
+  | .const c us => addTy (.const c us)
+  | .app cf ca => do addTy (.app (← tyNodes cf) (← tyNodes ca))
+  | .lam x cA cb => do addTy (.lam x (← tyNodes cA) (← tyNodes cb))
+  | .forallE x cA cB => do addTy (.forallE x (← tyNodes cA) (← tyNodes cB))
+  | .letE x cA cv cb => do addTy (.letE x (← tyNodes cA) (← tyNodes cv) (← tyNodes cb))
+  | .lit n => addTy (.lit n)
+  | .proj s i ce => do addTy (.proj s i (← tyNodes ce))
+  | .conv c cc => do addTy (.conv (← tyNodes c) (← convNodes cc))
+  | .ofDefEq c => do addTy (.ofDefEq (← convNodes c))
+
+def convNodes : ConvCert → StateM CertNodes Nat
+  | .refl c => do addConv (.refl (← tyNodes c))
+  | .symm c => do addConv (.symm (← convNodes c))
+  | .trans c₁ c₂ => do addConv (.trans (← convNodes c₁) (← convNodes c₂))
+  | .convType c cA => do addConv (.convType (← convNodes c) (← convNodes cA))
+  | .beta cf ca => do addConv (.beta (← tyNodes cf) (← tyNodes ca))
+  | .delta c => do addConv (.delta (← tyNodes c))
+  | .zetaLet c => do addConv (.zetaLet (← tyNodes c))
+  | .zetaFVar x => addConv (.zetaFVar x)
+  | .iota r us pre k cus cargs extra c => do addConv (.iota r us pre k cus cargs extra (← tyNodes c))
+  | .projStruct s i k cus cargs c => do addConv (.projStruct s i k cus cargs (← tyNodes c))
+  | .natLitSucc n c => do addConv (.natLitSucc n (← tyNodes c))
+  | .natLitZero c => do addConv (.natLitZero (← tyNodes c))
+  | .sortEq v c => do addConv (.sortEq v (← tyNodes c))
+  | .constLevels vs c => do addConv (.constLevels vs (← tyNodes c))
+  | .congApp c₁ c₂ => do addConv (.congApp (← convNodes c₁) (← convNodes c₂))
+  | .congLam x c₁ c₂ => do addConv (.congLam x (← convNodes c₁) (← convNodes c₂))
+  | .congForall x c₁ c₂ => do addConv (.congForall x (← convNodes c₁) (← convNodes c₂))
+  | .congProj s i c => do addConv (.congProj s i (← convNodes c))
+  | .etaLam cf => do addConv (.etaLam (← tyNodes cf))
+  | .proofIrrel cp cq cP => do addConv (.proofIrrel (← tyNodes cp) (← tyNodes cq) (← tyNodes cP))
+end
+
+/-- A tree as a graph, one node for each of its nodes. -/
+def CertGraph.ofTree (c : TyCert) : CertGraph :=
+  let (root, nodes) := (tyNodes c).run #[]
+  ⟨nodes, root⟩
 
 /-- A typing with its certificate. -/
-structure TyJ where
-  c : TyCert
+structure TyJ (τ : Type := TyCert) where
+  c : τ
   e : Expr
   A : Expr
   deriving Repr, Inhabited
 
 /-- A typed equation with its certificate. -/
-structure EqJ where
-  c : ConvCert
+structure EqJ (κ : Type := ConvCert) where
+  c : κ
   a : Expr
   b : Expr
   A : Expr
   deriving Repr, Inhabited
 
-/-- Typings already derived, by context and term. -/
-structure Memo (σ : Type) where
-  find? : σ → LCtx → Expr → Option TyJ
-  insert : σ → LCtx → TyJ → σ
+/-- What the elaborator keeps in its state `σ`: the typings already derived, by context and term, and
+the certificates `τ`, `κ` it builds. -/
+structure Memo (σ τ κ : Type) where
+  find? : σ → LCtx → Expr → Option (TyJ τ)
+  insert : σ → LCtx → TyJ τ → σ
   /-- A typing of a term at one given type, and a typing moved to a type other than its first. A
   table may keep none of these. -/
-  findAt? : σ → LCtx → Expr → Expr → Option TyJ
-  insertAt : σ → LCtx → TyJ → σ
+  findAt? : σ → LCtx → Expr → Expr → Option (TyJ τ)
+  insertAt : σ → LCtx → TyJ τ → σ
+  /-- The certificate with a given last step. -/
+  ty : TyNode τ κ → σ → τ × σ
+  conv : ConvNode τ κ → σ → κ × σ
 
-/-- Association list: reduces in the kernel. -/
-def listMemo : Memo (List (LCtx × TyJ)) where
+/-- Association list and certificate trees: reduces in the kernel. -/
+def listMemo : Memo (List (LCtx × TyJ)) TyCert ConvCert where
   find? s Γ e := (s.find? (fun p => decide (p.2.e = e ∧ p.1 = Γ))).map (·.2)
   insert s Γ j := (Γ, j) :: s
   findAt? _ _ _ _ := none
   insertAt s _ _ := s
+  ty n s := (n.tree, s)
+  conv n s := (n.tree, s)
 
 /-- The search the elaborator calls on types. -/
 structure Search where
@@ -545,40 +688,45 @@ structure Search where
   fresh : LCtx → Expr → Nat
 
 section Elab
-variable {σ : Type} (M : Memo σ) (T : TCtx) (S : Search)
+variable {σ τ κ : Type} (M : Memo σ τ κ) (T : TCtx) (S : Search)
 
 abbrev Elab (σ : Type) (α : Type) := StateT σ Option α
 
-def lookup (Γ : LCtx) (e : Expr) : Elab σ (Option TyJ) := do return M.find? (← get) Γ e
+def lookup (Γ : LCtx) (e : Expr) : Elab σ (Option (TyJ τ)) := do return M.find? (← get) Γ e
 
-def record (Γ : LCtx) (j : TyJ) : Elab σ TyJ := do
+def mkTy (n : TyNode τ κ) : Elab σ τ := modifyGet (M.ty n)
+def mkConv (n : ConvNode τ κ) : Elab σ κ := modifyGet (M.conv n)
+
+/-- The typing `e : A` with last step `n`, remembered. -/
+def record (Γ : LCtx) (n : TyNode τ κ) (e A : Expr) : Elab σ (TyJ τ) := do
+  let j : TyJ τ := ⟨← mkTy M n, e, A⟩
   modify (fun s => M.insert s Γ j)
   return j
 
 /-- Remember `b : A` after `a ≡ b : A`, unless `b` already has a type. -/
-def note (Γ : LCtx) (q : EqJ) : Elab σ Unit := do
+def note (Γ : LCtx) (q : EqJ κ) : Elab σ Unit := do
   if (M.find? (← get) Γ q.b).isNone then
-    let _ ← record M Γ ⟨.ofDefEq q.c, q.b, q.A⟩
+    let _ ← record M Γ (.ofDefEq q.c) q.b q.A
 
 mutual
 /-- Type `e`. -/
-def inferT : Nat → LCtx → Expr → Elab σ TyJ
+def inferT : Nat → LCtx → Expr → Elab σ (TyJ τ)
   | 0, _, _ => failure
   | n + 1, Γ, e => do
     if let some j ← lookup M Γ e then return j
     match e with
     | .fvar x =>
       match Γ.find? x with
-      | some d => record M Γ ⟨.fvar x, e, d.ty⟩
+      | some d => record M Γ (.fvar x) e d.ty
       | none => failure
-    | .sort u => record M Γ ⟨.sort u, e, .sort (.succ u)⟩
+    | .sort u => record M Γ (.sort u) e (.sort (.succ u))
     | .const c us =>
       match T.env.find? c with
-      | some ci => record M Γ ⟨.const c us, e, ci.type.instLevels ci.lparams us⟩
+      | some ci => record M Γ (.const c us) e (ci.type.instLevels ci.lparams us)
       | none => failure
     | .lit (.natVal k) =>
       match T.env.natIds with
-      | some (nat, _, _) => record M Γ ⟨.lit k, e, .const nat []⟩
+      | some (nat, _, _) => record M Γ (.lit k) e (.const nat [])
       | none => failure
     | .bvar _ => failure
     | .app f a => do
@@ -586,7 +734,7 @@ def inferT : Nat → LCtx → Expr → Elab σ TyJ
       match jf.A with
       | .forallE A B =>
         let ja ← castTo n Γ (← inferT n Γ a) A
-        record M Γ ⟨.app jf.c ja.c, e, Expr.inst1 B a⟩
+        record M Γ (.app jf.c ja.c) e (Expr.inst1 B a)
       | _ => failure
     | .lam A b => inferLam n Γ A b
     | .forallE A B => do
@@ -595,14 +743,14 @@ def inferT : Nat → LCtx → Expr → Elab σ TyJ
       let Γ' := .cdecl x A :: Γ
       let jB ← toSort n Γ' (← inferT n Γ' (Expr.inst1 B (.fvar x)))
       match jA.A, jB.A with
-      | .sort u, .sort v => record M Γ ⟨.forallE x jA.c jB.c, e, .sort (.imax u v)⟩
+      | .sort u, .sort v => record M Γ (.forallE x jA.c jB.c) e (.sort (.imax u v))
       | _, _ => failure
     | .letE A v b => do
       let x := S.fresh Γ e
       let jA ← toSort n Γ (← inferT n Γ A)
       let jv ← castTo n Γ (← inferT n Γ v) A
       let jb ← inferT n (.ldecl x A v :: Γ) (Expr.inst1 b (.fvar x))
-      record M Γ ⟨.letE x jA.c jv.c jb.c, e, Expr.inst1 (Expr.abstractAt x 0 jb.A) v⟩
+      record M Γ (.letE x jA.c jv.c jb.c) e (Expr.inst1 (Expr.abstractAt x 0 jb.A) v)
     | .proj s i x => do
       let j ← inferT n Γ x
       let (sk, W) := S.whnf Γ j.A
@@ -610,29 +758,29 @@ def inferT : Nat → LCtx → Expr → Elab σ TyJ
       match Expr.getAppFnArgs j.A with
       | (.const _ us, params) =>
         match projType T.env s us params x i with
-        | some F => record M Γ ⟨.proj s i j.c, e, F⟩
+        | some F => record M Γ (.proj s i j.c) e F
         | none => failure
       | _ => failure
 
 /-- Type `fun (_ : A) => b` at a `Π` over `A` itself. -/
-def inferLam : Nat → LCtx → Expr → Expr → Elab σ TyJ
+def inferLam : Nat → LCtx → Expr → Expr → Elab σ (TyJ τ)
   | 0, _, _, _ => failure
   | n + 1, Γ, A, b => do
     let x := S.fresh Γ (.lam A b)
     let jA ← toSort n Γ (← inferT n Γ A)
     let jb ← inferT n (.cdecl x A :: Γ) (Expr.inst1 b (.fvar x))
-    record M Γ ⟨.lam x jA.c jb.c, .lam A b, .forallE A (Expr.abstractAt x 0 jb.A)⟩
+    record M Γ (.lam x jA.c jb.c) (.lam A b) (.forallE A (Expr.abstractAt x 0 jb.A))
 
 /-- Move a typing along the skeleton `sk : j.A ≡ B`. -/
-def castBy : Nat → LCtx → TyJ → Skel → Expr → Elab σ TyJ
+def castBy : Nat → LCtx → TyJ τ → Skel → Expr → Elab σ (TyJ τ)
   | 0, _, _, _, _ => failure
   | n + 1, Γ, j, sk, B => do
     if j.A = B then return j
     let q ← toSortEq n Γ (← elabT n Γ sk)
-    return ⟨.conv j.c q.c, j.e, q.b⟩
+    return ⟨← mkTy M (.conv j.c q.c), j.e, q.b⟩
 
 /-- Move a typing to a type found convertible by search. -/
-def castTo : Nat → LCtx → TyJ → Expr → Elab σ TyJ
+def castTo : Nat → LCtx → TyJ τ → Expr → Elab σ (TyJ τ)
   | 0, _, _, _ => failure
   | n + 1, Γ, j, B => do
     if j.A = B then return j
@@ -642,7 +790,7 @@ def castTo : Nat → LCtx → TyJ → Expr → Elab σ TyJ
     modify (fun s => M.insertAt s Γ j')
     return j'
 
-def toPi : Nat → LCtx → TyJ → Elab σ TyJ
+def toPi : Nat → LCtx → TyJ τ → Elab σ (TyJ τ)
   | 0, _, _ => failure
   | n + 1, Γ, j =>
     match j.A with
@@ -651,7 +799,7 @@ def toPi : Nat → LCtx → TyJ → Elab σ TyJ
       let (sk, W) := S.whnf Γ j.A
       castBy n Γ j sk W
 
-def toSort : Nat → LCtx → TyJ → Elab σ TyJ
+def toSort : Nat → LCtx → TyJ τ → Elab σ (TyJ τ)
   | 0, _, _ => failure
   | n + 1, Γ, j =>
     match j.A with
@@ -661,15 +809,15 @@ def toSort : Nat → LCtx → TyJ → Elab σ TyJ
       castBy n Γ j sk W
 
 /-- Move an equation along the skeleton `sk : q.A ≡ B`. -/
-def recastBy : Nat → LCtx → EqJ → Skel → Expr → Elab σ EqJ
+def recastBy : Nat → LCtx → EqJ κ → Skel → Expr → Elab σ (EqJ κ)
   | 0, _, _, _, _ => failure
   | n + 1, Γ, q, sk, B => do
     if q.A = B then return q
     let r ← toSortEq n Γ (← elabT n Γ sk)
-    return ⟨.convType q.c r.c, q.a, q.b, r.b⟩
+    return ⟨← mkConv M (.convType q.c r.c), q.a, q.b, r.b⟩
 
 /-- Move an equation to a type found convertible by search. -/
-def recastTo : Nat → LCtx → EqJ → Expr → Elab σ EqJ
+def recastTo : Nat → LCtx → EqJ κ → Expr → Elab σ (EqJ κ)
   | 0, _, _, _ => failure
   | n + 1, Γ, q, B => do
     if q.A = B then return q
@@ -677,7 +825,7 @@ def recastTo : Nat → LCtx → EqJ → Expr → Elab σ EqJ
     recastBy n Γ q sk B
 
 /-- An equation of types at a sort. -/
-def toSortEq : Nat → LCtx → EqJ → Elab σ EqJ
+def toSortEq : Nat → LCtx → EqJ κ → Elab σ (EqJ κ)
   | 0, _, _ => failure
   | n + 1, Γ, q =>
     match q.A with
@@ -687,29 +835,29 @@ def toSortEq : Nat → LCtx → EqJ → Elab σ EqJ
       recastBy n Γ q sk W
 
 /-- Type a skeleton, and remember the type of its right-hand side. -/
-def elabT : Nat → LCtx → Skel → Elab σ EqJ
+def elabT : Nat → LCtx → Skel → Elab σ (EqJ κ)
   | 0, _, _ => failure
   | n + 1, Γ, sk => do
     let q ← elabStep n Γ sk
     note M Γ q
     return q
 
-def elabStep : Nat → LCtx → Skel → Elab σ EqJ
+def elabStep : Nat → LCtx → Skel → Elab σ (EqJ κ)
   | 0, _, _ => failure
   | n + 1, Γ, sk =>
     match sk with
     | .refl e => do
       let j ← inferT n Γ e
-      return ⟨.refl j.c, e, e, j.A⟩
+      return ⟨← mkConv M (.refl j.c), e, e, j.A⟩
     | .symm s => do
       let q ← elabT n Γ s
-      return ⟨.symm q.c, q.b, q.a, q.A⟩
+      return ⟨← mkConv M (.symm q.c), q.b, q.a, q.A⟩
     | .trans (.refl _) s => elabT n Γ s
     | .trans s (.refl _) => elabT n Γ s
     | .trans s₁ s₂ => do
       let q₁ ← elabT n Γ s₁
       let q₂ ← recastTo n Γ (← elabT n Γ s₂) q₁.A
-      return ⟨.trans q₁.c q₂.c, q₁.a, q₂.b, q₁.A⟩
+      return ⟨← mkConv M (.trans q₁.c q₂.c), q₁.a, q₂.b, q₁.A⟩
     | .beta A b a => do
       let jf ← inferT n Γ (.lam A b)
       let jf ← match jf.A with
@@ -718,32 +866,32 @@ def elabStep : Nat → LCtx → Skel → Elab σ EqJ
       match jf.A with
       | .forallE _ B =>
         let ja ← castTo n Γ (← inferT n Γ a) A
-        return ⟨.beta jf.c ja.c, .app (.lam A b) a, Expr.inst1 b a, Expr.inst1 B a⟩
+        return ⟨← mkConv M (.beta jf.c ja.c), .app (.lam A b) a, Expr.inst1 b a, Expr.inst1 B a⟩
       | _ => failure
     | .delta c us => do
       let j ← inferT n Γ (.const c us)
       match T.env.defnVal? c with
-      | some (lps, v) => return ⟨.delta j.c, j.e, v.instLevels lps us, j.A⟩
+      | some (lps, v) => return ⟨← mkConv M (.delta j.c), j.e, v.instLevels lps us, j.A⟩
       | none => failure
     | .zetaLet ty v b => do
       let j ← inferT n Γ (.letE ty v b)
-      return ⟨.zetaLet j.c, j.e, Expr.inst1 b v, j.A⟩
+      return ⟨← mkConv M (.zetaLet j.c), j.e, Expr.inst1 b v, j.A⟩
     | .zetaFVar x =>
       match Γ.find? x with
-      | some (.ldecl _ ty v) => return ⟨.zetaFVar x, .fvar x, v, ty⟩
+      | some (.ldecl _ ty v) => return ⟨← mkConv M (.zetaFVar x), .fvar x, v, ty⟩
       | _ => failure
     | .iota r us pre k cus cargs extra => do
       let e := Expr.mkApps (.const r us) (pre ++ [Expr.mkApps (.const k cus) cargs] ++ extra)
       let j ← inferT n Γ e
       match iotaReduct T.env r us pre k cargs extra with
-      | some rhs => return ⟨.iota r us pre k cus cargs extra j.c, e, rhs, j.A⟩
+      | some rhs => return ⟨← mkConv M (.iota r us pre k cus cargs extra j.c), e, rhs, j.A⟩
       | none => failure
     | .sortEq u v => do
       let j ← inferT n Γ (.sort u)
-      return ⟨.sortEq v j.c, .sort u, .sort v, j.A⟩
+      return ⟨← mkConv M (.sortEq v j.c), .sort u, .sort v, j.A⟩
     | .constLevels c us vs => do
       let j ← inferT n Γ (.const c us)
-      return ⟨.constLevels vs j.c, .const c us, .const c vs, j.A⟩
+      return ⟨← mkConv M (.constLevels vs j.c), .const c us, .const c vs, j.A⟩
     | .congApp s₁ s₂ => do
       let q₁ ← elabT n Γ s₁
       let q₁ ← match q₁.A with
@@ -754,12 +902,13 @@ def elabStep : Nat → LCtx → Skel → Elab σ EqJ
       match q₁.A with
       | .forallE A B =>
         let q₂ ← recastTo n Γ (← elabT n Γ s₂) A
-        return ⟨.congApp q₁.c q₂.c, .app q₁.a q₂.a, .app q₁.b q₂.b, Expr.inst1 B q₂.a⟩
+        return ⟨← mkConv M (.congApp q₁.c q₂.c), .app q₁.a q₂.a, .app q₁.b q₂.b,
+          Expr.inst1 B q₂.a⟩
       | _ => failure
     | .congLam x s₁ s₂ => do
       let q₁ ← toSortEq n Γ (← elabT n Γ s₁)
       let q₂ ← elabT n (.cdecl x q₁.a :: Γ) s₂
-      return ⟨.congLam x q₁.c q₂.c, .lam q₁.a (Expr.abstractAt x 0 q₂.a),
+      return ⟨← mkConv M (.congLam x q₁.c q₂.c), .lam q₁.a (Expr.abstractAt x 0 q₂.a),
         .lam q₁.b (Expr.abstractAt x 0 q₂.b), .forallE q₁.a (Expr.abstractAt x 0 q₂.A)⟩
     | .congForall x s₁ s₂ => do
       let q₁ ← toSortEq n Γ (← elabT n Γ s₁)
@@ -767,16 +916,16 @@ def elabStep : Nat → LCtx → Skel → Elab σ EqJ
       let q₂ ← toSortEq n Γ' (← elabT n Γ' s₂)
       match q₁.A, q₂.A with
       | .sort u, .sort v =>
-        return ⟨.congForall x q₁.c q₂.c, .forallE q₁.a (Expr.abstractAt x 0 q₂.a),
+        return ⟨← mkConv M (.congForall x q₁.c q₂.c), .forallE q₁.a (Expr.abstractAt x 0 q₂.a),
           .forallE q₁.b (Expr.abstractAt x 0 q₂.b), .sort (.imax u v)⟩
       | _, _ => failure
 end
 
 /-- Type `e` at a sort. -/
-def sortT (n : Nat) (Γ : LCtx) (e : Expr) : Elab σ TyJ := do toSort M T S n Γ (← inferT M T S n Γ e)
+def sortT (n : Nat) (Γ : LCtx) (e : Expr) : Elab σ (TyJ τ) := do toSort M T S n Γ (← inferT M T S n Γ e)
 
 /-- Type `e` at `A`. -/
-def proveT (n : Nat) (Γ : LCtx) (e A : Expr) : Elab σ TyJ := do
+def proveT (n : Nat) (Γ : LCtx) (e A : Expr) : Elab σ (TyJ τ) := do
   castTo M T S n Γ (← inferT M T S n Γ e) A
 
 end Elab

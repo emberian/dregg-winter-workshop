@@ -216,7 +216,6 @@ import PanZk.ZkLean.TypeCheckCert
 import PanZk.ZkLean.Teeth
 import PanZk.ZkLean.TypedConvTeeth
 import PanZk.ZkLean.RawConv
-import PanZk.ZkLean.PtrCache
 import PanZk.ZkLean.SlabEmit
 import PanZk.ZkLean.SlabWitness
 import PanZk.ZkLean.LeanExport
