@@ -8,17 +8,34 @@
 //!
 //! Such a proof hides nothing: an L1 vault's batches are public, and whoever settles one publishes what it did.
 
-use dsig_binfield::pcs::{dual_x_frob_tables, dual_y_frob_tables};
 use dsig_binfield::transcript::{ChainEvent, with_chain_tap};
 use dsig_binfield::{BinExt, BinTarget};
 use dsig_solana_wire::semvm::key::{Event, Form, Opening, make};
 
 use super::fold::{Child, shape_files};
 use super::{Auth, Batch, Keys, Ledger, Moves, Root, StepError, StepLeg, Transaction, ZERO, account, step_book, tx_of};
-use crate::sem_vm::{SemBinPcsPolicy, SemProveInput, SemProveOptions, SemTileCounts, SemVmBinPcsProof, SemVmError, SemVmStatement};
+use crate::sem_vm::{ChainOpening, SemBinPcsPolicy, SemProveInput, SemProveOptions, SemTileCounts, SemVmBinPcsProof, SemVmError, SemVmStatement};
+
+/// The opening of a proof for L1: its target, and its shape.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Opening1 {
+    pub target: BinTarget,
+    pub shape: ChainOpening,
+}
+
+impl Opening1 {
+    /// Everyday80 at rate `2^-4`.
+    pub const EVERYDAY: Self = Self { target: BinTarget::Everyday80, shape: ChainOpening::EVEN };
+    /// Common128 at rate `2^-4`.
+    pub const COMMON: Self = Self { target: BinTarget::Common128, shape: ChainOpening::EVEN };
+
+    pub fn policy(&self) -> SemBinPcsPolicy {
+        SemBinPcsPolicy::keccak_shaped(self.target, self.shape)
+    }
+}
 
 pub fn policy() -> SemBinPcsPolicy {
-    SemBinPcsPolicy::keccak(BinTarget::Everyday80)
+    Opening1::EVERYDAY.policy()
 }
 
 /// How many items of each kind a batch has at most.
@@ -32,10 +49,12 @@ pub struct Room {
     pub exits: usize,
 }
 
-/// The rooms with programs beside the crate, the smaller first. The larger is the largest whose tables are no longer than `2^13` lanes.
-pub const ROOMS: [(&str, Room); 2] = [
+/// The rooms with programs beside the crate, the smallest first. `large` is the largest whose tables are no longer than `2^13` lanes,
+/// and `huge` the largest at `2^15`: a hundred transactions of 127 signed legs between them.
+pub const ROOMS: [(&str, Room); 3] = [
     ("small", Room { ticks: 1, deposits: 1, transactions: 2, legs: 3, exits: 1 }),
     ("large", Room { ticks: 4, deposits: 4, transactions: 20, legs: 31, exits: 16 }),
+    ("huge", Room { ticks: 4, deposits: 4, transactions: 100, legs: 127, exits: 64 }),
 ];
 
 impl Room {
@@ -88,26 +107,33 @@ impl Room {
 pub struct L1Proof {
     pub statement: SemVmStatement,
     pub proof: SemVmBinPcsProof,
+    /// The opening it was proved with, which its key is of.
+    pub opening: Opening1,
 }
 
 impl Batch {
     /// Close the batch with a proof for L1 in a room of the counts `room`, and the ledger after it. L1 has nobody to check a claim for it, so a batch that leaves
     /// one has no such proof.
     pub fn prove_l1(self, room: &SemTileCounts, entropy: [u8; 32]) -> Result<(L1Proof, Ledger), StepError> {
+        self.prove_l1_with(Opening1::EVERYDAY, room, entropy)
+    }
+
+    /// [`Self::prove_l1`] with the opening `opening`.
+    pub fn prove_l1_with(self, opening: Opening1, room: &SemTileCounts, entropy: [u8; 32]) -> Result<(L1Proof, Ledger), StepError> {
         if !self.claims.is_empty() {
             return Err(StepError::Shape("a batch that leaves claims"));
         }
         let exec = self.run()?;
         let table = step_book().assemble_with_room(&exec, room)?;
-        let proof = step_book().prove(SemProveInput::PlainTable { statement: &exec.statement, table }, &SemProveOptions::new(policy(), entropy))?;
-        Ok((L1Proof { statement: exec.statement, proof }, self.ledger))
+        let proof = step_book().prove(SemProveInput::PlainTable { statement: &exec.statement, table }, &SemProveOptions::new(opening.policy(), entropy))?;
+        Ok((L1Proof { statement: exec.statement, proof, opening }, self.ledger))
     }
 }
 
 impl L1Proof {
     /// What the native verifier does to the transcript. It accepts the proof.
     fn transcript(&self) -> Result<Vec<ChainEvent>, SemVmError> {
-        let (r, t) = with_chain_tap(|| step_book().verify(&self.statement, &self.proof, &policy()));
+        let (r, t) = with_chain_tap(|| step_book().verify(&self.statement, &self.proof, &self.opening.policy()));
         r.map(|()| t)
     }
 
@@ -125,7 +151,7 @@ impl L1Proof {
     /// The key of the proofs in this one's room, from the programs Lean emits for it.
     pub fn key(&self, programs: &[u8]) -> Result<Vec<u64>, SemVmError> {
         let t = self.transcript()?;
-        let (p, statement, root) = step_book().keccak_form(&self.statement, &policy(), &self.proof)?;
+        let (p, statement, root) = step_book().keccak_form(&self.statement, &self.opening.policy(), &self.proof)?;
         let header: Vec<u64> = t.iter().map_while(|e| if let ChainEvent::Absorb(w) = e { Some(*w) } else { None }).take(root + 4).collect();
         let events: Vec<Event> = t
             .iter()
@@ -145,10 +171,8 @@ impl L1Proof {
             queries: p.queries,
             grinding: p.pow_bits,
             steps: (0..steps).map(|s| [subspaces.twiddle(s, 0).0].into_iter().chain(subspaces.step_basis(s).iter().map(|x| x.0)).collect()).collect(),
-            dual_x: dual_x_frob_tables().iter().flatten().map(|x| x.0).collect(),
-            dual_y: dual_y_frob_tables().iter().flatten().copied().collect(),
         };
-        make(&Form { programs, events: &events, header: &header, statement, root, opening }).map_err(SemVmError::Opening)
+        make(&Form { limbs: 5, programs, events: &events, header: &header, statement, root, opening }).map_err(SemVmError::Opening)
     }
 }
 

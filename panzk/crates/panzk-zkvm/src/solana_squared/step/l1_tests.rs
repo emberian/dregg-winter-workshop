@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 use super::*;
 use dsig_solana_wire::keccak::HostKeccak256;
-use dsig_solana_wire::semvm::machine::{self, CHECK_MAGIC, Machine, Refused, TRANSCRIPT, c, state_words};
+use dsig_solana_wire::semvm::machine::{self, CHECK_MAGIC, PROGRAM, Refused, c, state_words};
 
 const INST: Root = [11, 22, 33, 44];
 const A: Root = [1, 0, 0, 0];
@@ -34,22 +34,44 @@ fn batch(n: u64) -> Batch {
     b
 }
 
-/// The check of `proof` under `key` in calls of `budget`: how many, or where it is refused.
-fn check(key: &[u64], proof: &[u64], budget: u64) -> Result<usize, (u64, Refused)> {
+/// What a check spent, by the machine's prices: calls, and units in the program, in the ring switch's weight, and in the openings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Spent {
+    calls: usize,
+    program: u64,
+    weight: u64,
+    openings: u64,
+}
+
+/// The check of `proof` under `key` in calls of `budget`, its words written `chunk` more before each call, or all at once: what
+/// it spends, or where it is refused.
+fn check_in(key: &[u64], proof: &[u64], budget: u64, chunk: Option<usize>) -> Result<Spent, (u64, Refused)> {
     let n = state_words(key).unwrap();
-    let mut account = vec![0; n];
-    (account[c::MAGIC], account[c::PHASE], account[c::PROOF]) = (CHECK_MAGIC, TRANSCRIPT, proof.len() as u64);
-    account.extend(proof);
-    for calls in 1.. {
-        let mut m = Machine::new(&HostKeccak256, key, &mut account).map_err(|e| (0, e))?;
-        let r = m.crank(budget);
+    let mut account = vec![0; n + proof.len()];
+    (account[c::MAGIC], account[c::PHASE], account[c::PROOF]) = (CHECK_MAGIC, PROGRAM, proof.len() as u64);
+    let (mut spent, mut there) = (Spent::default(), 0);
+    loop {
+        let to = chunk.map_or(proof.len(), |c| (there + c).min(proof.len()));
+        account[n + there..n + to].copy_from_slice(&proof[there..to]);
+        there = to;
+        let at = if machine::weighing(&account) { &mut spent.weight } else if account[c::PHASE] == PROGRAM { &mut spent.program } else { &mut spent.openings };
+        let r = machine::spend(&HostKeccak256, key, &mut account, budget, there as u64);
+        spent.calls += 1;
         match r {
-            Ok(true) => return Ok(calls),
-            Ok(false) => {}
+            Ok((done, left)) => {
+                *at += budget - left;
+                if done {
+                    return Ok(spent);
+                }
+            }
             Err(e) => return Err((account[c::PHASE], e)),
         }
+        assert!(spent.calls < 100_000, "a check that does not end");
     }
-    unreachable!()
+}
+
+fn check(key: &[u64], proof: &[u64], budget: u64) -> Result<usize, (u64, Refused)> {
+    check_in(key, proof, budget, None).map(|s| s.calls)
 }
 
 fn dir(room: &str) -> std::path::PathBuf {
@@ -83,7 +105,11 @@ fn the_shapes_are_the_rooms() {
 fn a_batch_is_checked_a_piece_at_a_time() {
     for (name, room) in ROOMS {
         let (programs, counts) = (programs(name), room.counts().unwrap());
-        let sizes: &[u64] = if name == "small" { &[0, 1] } else { &[1, 10] };
+        let sizes: &[u64] = match name {
+            "small" => &[0, 1],
+            "large" => &[1, 10],
+            _ => &[42],
+        };
         let mut key = None;
         for (i, n) in sizes.iter().enumerate() {
             let t = std::time::Instant::now();
@@ -92,8 +118,12 @@ fn a_batch_is_checked_a_piece_at_a_time() {
             let of_this = p.key(&programs).unwrap();
             assert!(key.replace(of_this.clone()).is_none_or(|k| k == of_this), "a room has one key");
             let words = p.words().unwrap();
-            let calls = check(&of_this, &words, 1_300_000).unwrap();
-            println!("{name}, {} actions: proved in {proved:?}, {} bytes, key {} bytes, {calls} calls", 1 + 2 * n, 8 * words.len(), 8 * of_this.len());
+            let all = check_in(&of_this, &words, 1_300_000, None).unwrap();
+            // The proof written 450 words before each call: the check keeps up with it, and what the transcript took stays.
+            let beside = check_in(&of_this, &words, 1_300_000, Some(450)).unwrap();
+            assert!(beside.calls >= words.len().div_ceil(450) && beside.calls <= all.calls + words.len().div_ceil(450));
+            println!("{name}, {} actions: proved in {proved:?}, {} bytes ({} absorbed), key {} bytes; {all:?}; beside its words {} calls", 1 + 2 * n, 8 * words.len(), 8 * of_this[machine::k::ABSORBED], 8 * of_this.len(), beside.calls);
+            println!("  {:?}", dsig_solana_wire::semvm::key::profile(&of_this).unwrap());
         }
     }
     assert!(batch(1).prove_l1(&Room { legs: 2, ..ROOMS[0].1 }.counts().unwrap(), [0; 32]).is_err());
@@ -128,7 +158,7 @@ fn a_changed_word_is_refused_where_it_is_read() {
     };
     // The header but for the statement and the root, which others check.
     for i in [0, 5, 100, header - 100] {
-        assert_eq!(refused(i, 3), (machine::TRANSCRIPT, Refused::Header));
+        assert_eq!(refused(i, 3), (machine::PROGRAM, Refused::Header));
     }
     // Everything the prover sends before the queries: rounds, values and links of each coprocessor, the claim batch, the opening's
     // sum-check and its final polynomial's low half. A root of an inner tree is absorbed there too and is the trees' to check.
@@ -150,4 +180,50 @@ fn a_changed_word_is_refused_where_it_is_read() {
     short.extend([0, 0]);
     assert!(check(&key, &short, u64::MAX).is_err());
     println!("{seen:?}");
+}
+
+/// What each opening a chain can check costs it, by the machine's prices, for the larger rooms: bytes, calls, units.
+#[test]
+#[ignore = "a survey; prints"]
+fn the_openings_a_chain_can_check() {
+    use crate::sem_vm::ChainOpening;
+    for (name, room) in &ROOMS[1..] {
+        let (programs, counts) = (programs(name), room.counts().unwrap());
+        for target in [BinTarget::Everyday80, BinTarget::Common128] {
+            for (log_inv_rate, final_vars, grinding) in [(4, 6, 20), (4, 4, 20), (5, 6, 20), (6, 6, 20), (6, 4, 20), (6, 4, 24), (7, 4, 22), (8, 4, 22)] {
+                let opening = Opening1 { target, shape: ChainOpening { log_inv_rate, final_vars, grinding } };
+                let t = std::time::Instant::now();
+                let p = match batch(1).prove_l1_with(opening, &counts, [3; 32]) {
+                    Ok(p) => p.0,
+                    Err(e) => {
+                        println!("{name} {target:?} 2^-{log_inv_rate} final {final_vars} grinding {grinding}: {e:?}");
+                        continue;
+                    }
+                };
+                let proved = t.elapsed();
+                let key = match p.key(&programs) {
+                    Ok(k) => k,
+                    Err(e) => {
+                        println!("{name} {target:?} 2^-{log_inv_rate} final {final_vars} grinding {grinding}: no key: {e:?}");
+                        continue;
+                    }
+                };
+                let words = p.words().unwrap();
+                let all = check_in(&key, &words, 1_300_000, None).unwrap();
+                let beside = check_in(&key, &words, 1_300_000, Some(450)).unwrap();
+                println!(
+                    "{name} {target:?} 2^-{log_inv_rate} final {final_vars} grinding {grinding}: {} queries, {} bytes ({} absorbed), proved in {proved:?}; units {} = {} + {} + {}; {} calls, beside its words {}",
+                    key[machine::k::QUERIES],
+                    8 * words.len(),
+                    8 * key[machine::k::ABSORBED],
+                    all.program + all.weight + all.openings,
+                    all.program,
+                    all.weight,
+                    all.openings,
+                    all.calls,
+                    beside.calls
+                );
+            }
+        }
+    }
 }

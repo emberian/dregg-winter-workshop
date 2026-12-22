@@ -2,12 +2,13 @@
 //! Checks of `SemVm` proofs ([`crate::semvm::machine`]).
 //!
 //! The account of a check is made by its payer, of the size its key and its proof take, and given to this program; the payer writes
-//! the proof into it and has it checked, call by call. The words the transcript absorbs are there before the first of those calls and
-//! are not written again; the openings may come beside the calls that do not read them yet.
+//! the proof into it and has it checked, call by call. A call says how many of the proof's words are written, in order from the
+//! first: the check goes on over those, and a word it has taken into the transcript is not written again. The openings are all there
+//! before the first is read.
 
 use super::*;
 use crate::bridge_vault::*;
-use crate::semvm::machine::{self, CHECK_MAGIC, DONE, Machine, SETTLED, TRANSCRIPT, UPLOAD, c, state_words};
+use crate::semvm::machine::{self, CHECK_MAGIC, DONE, PROGRAM, SETTLED, UPLOAD, c, state_words};
 use crate::semvm::settle;
 
 /// The bytes of a sealed key's payload before its words, which start at a multiple of eight in the account.
@@ -85,15 +86,15 @@ pub(super) fn process(id: &Address, a: &mut [AccountView], op: u8, data: &[u8]) 
             let end = d.len();
             let w = opened(payer, owned, &mut d)?;
             let at = rd_u32(data, 0);
-            if !machine::writable(w[c::PHASE], w[c::ABSORBED], at as u64 / 8) {
+            if !machine::writable(w, at as u64 / 8) {
                 return Err(ProgramError::Custom(ERR_FROZEN));
             }
             let from = (end - 8 * w[c::PROOF] as usize).checked_add(at as usize).ok_or(BAD)?;
             d.get_mut(from..from + data.len() - 4).ok_or(BAD)?.copy_from_slice(&data[4..]);
             Ok(())
         }
-        // Data: the compute units to spend. Accounts: payer (signer), sealed key, check.
-        (CHECK_CRANK, [payer, vk, check]) if data.len() == 4 => {
+        // Data: the compute units to spend, and how many words of the proof are written. Accounts: payer (signer), sealed key, check.
+        (CHECK_CRANK, [payer, vk, check]) if data.len() == 8 => {
             if !vk.owned_by(id) {
                 return Err(STATE);
             }
@@ -105,10 +106,9 @@ pub(super) fn process(id: &Address, a: &mut [AccountView], op: u8, data: &[u8]) 
                 return Err(STATE);
             }
             if w[c::PHASE] == UPLOAD {
-                w[c::PHASE] = TRANSCRIPT;
+                w[c::PHASE] = PROGRAM;
             }
-            let mut m = Machine::new(&SolKeccak256, key(&v)?, w).map_err(|e| ProgramError::Custom(e as u32))?;
-            m.crank(rd_u32(data, 0) as u64).map_err(|e| ProgramError::Custom(e as u32))?;
+            machine::crank(&SolKeccak256, key(&v)?, w, rd_u32(data, 0) as u64, rd_u32(data, 4) as u64).map_err(|e| ProgramError::Custom(e as u32))?;
             Ok(())
         }
         // Data: 1 for deposits the batch took in or 2 for exits it paid, then the next of them, to whom and lamports each. Accounts:

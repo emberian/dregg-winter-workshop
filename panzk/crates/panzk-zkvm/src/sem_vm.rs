@@ -5394,7 +5394,7 @@ impl SemVmProgram {
         policy: &SemBinPcsPolicy,
         proof: &SemVmBinPcsProof,
     ) -> Result<(dsig_binfield::pcs::BoundStatement, Vec<(Vec<BinExt>, BinExt)>, DuplexState), SemVmError> {
-        if policy.keccak {
+        if policy.chain.is_some() {
             return Err(SemVmError::Opening("a Keccak transcript has no duplex state".into()));
         }
         let (bound, claims, t) = self.before_opening(stmt, policy, proof)?;
@@ -7156,14 +7156,28 @@ pub struct SemBinPcsPolicy {
     pub encoding: OpeningEncoding,
     /// Keccak-256 for the transcript and the trees, which a chain computes natively, and a shape of opening whose field work is
     /// small ([`Self::keccak`]).
-    keccak: bool,
+    chain: Option<ChainOpening>,
+}
+
+/// The shape of an opening for a program on a chain ([`SemBinPcsPolicy::keccak`]): the code's rate, the variables of the final
+/// polynomial and the bits of grinding. The queries are the accounting's for the policy's target at that rate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChainOpening {
+    pub log_inv_rate: usize,
+    pub final_vars: usize,
+    pub grinding: u32,
+}
+
+impl ChainOpening {
+    /// Rate `2^-4`, a final polynomial of 6 variables, 20 bits of grinding.
+    pub const EVEN: Self = Self { log_inv_rate: 4, final_vars: 6, grinding: 20 };
 }
 
 impl SemBinPcsPolicy {
     /// `target`'s row for `dest` under [`OpeningEncoding::Merged`], for proofs a native verifier
     /// reads.
     pub fn new(target: BinTarget, dest: Destination) -> Self {
-        Self { target, dest, encoding: OpeningEncoding::Merged, keccak: false }
+        Self { target, dest, encoding: OpeningEncoding::Merged, chain: None }
     }
 
     /// The same target under `encoding` ([`OpeningEncoding::CanopyPaths`] for proofs a program
@@ -7175,30 +7189,33 @@ impl SemBinPcsPolicy {
     /// For a program on a chain that hashes natively and has no field instructions: `dsig_solana_wire::semvm` checks these proofs. A
     /// receiver of either kind refuses the other.
     pub fn keccak(target: BinTarget) -> Self {
-        Self { keccak: true, ..Self::new(target, Destination::Chain) }
+        Self::keccak_shaped(target, ChainOpening::EVEN)
+    }
+
+    /// [`Self::keccak`] with an opening of the shape `shape`.
+    pub fn keccak_shaped(target: BinTarget, shape: ChainOpening) -> Self {
+        Self { chain: Some(shape), ..Self::new(target, Destination::Chain) }
     }
 
     fn transcript(&self) -> BinTranscript {
-        if self.keccak { BinTranscript::new_evm(PROTOCOL_KECCAK) } else { BinTranscript::new(PROTOCOL_BINPCS) }
+        if self.chain.is_some() { BinTranscript::new_evm(PROTOCOL_KECCAK) } else { BinTranscript::new(PROTOCOL_BINPCS) }
     }
 
-    /// Hashing costs such a verifier next to nothing beside a product, so the final polynomial is small and the trees are many: at rate
-    /// `2^-4`, folds of 5 and then mostly 3 or 4 variables down to 6. The queries are the accounting's for the target.
-    fn keccak_params(bit_vars: usize, target: BinTarget) -> Result<BinPcsParams, String> {
-        const FINAL: usize = 6;
-        const GRINDING: u32 = 20;
-        let left = bit_vars.checked_sub(6 + FINAL + 5 + 2).ok_or("a table too small for a chain's opening")? + 2;
+    /// Hashing costs such a verifier next to nothing beside a product, so the final polynomial is small and the trees are many:
+    /// folds of 5 and then mostly 3 or 4 variables down to the final polynomial's. The queries are the accounting's for the target.
+    fn keccak_params(bit_vars: usize, target: BinTarget, shape: ChainOpening) -> Result<BinPcsParams, String> {
+        let left = bit_vars.checked_sub(6 + shape.final_vars + 5 + 2).ok_or("a table too small for a chain's opening")? + 2;
         let trees = (left / 3).max(left.div_ceil(4));
         let folds = (0..trees).map(|i| left / trees + usize::from(i < left % trees)).collect();
-        BinPcsParams::new_with_schedule(bit_vars, 4, [vec![5], folds].concat(), FINAL, target, GRINDING)
+        BinPcsParams::new_with_schedule(bit_vars, shape.log_inv_rate, [vec![5], folds].concat(), shape.final_vars, target, shape.grinding)
             .map(BinPcsParams::with_keccak_merkle)
             .map_err(|e| format!("params: {e:?}"))
     }
 
     /// The opening parameters of a table with this layout.
     pub(crate) fn params(&self, layout: &Layout) -> Result<BinPcsParams, String> {
-        if self.keccak {
-            return Self::keccak_params(layout.committed_vars(), self.target);
+        if let Some(shape) = self.chain {
+            return Self::keccak_params(layout.committed_vars(), self.target, shape);
         }
         Ok(BinPcsParams::for_destination(layout.committed_vars(), self.target, self.dest)
             .map_err(|e| format!("params: {e:?}"))?

@@ -2,24 +2,27 @@
 //! The check of a transparent `SemVm` proof in as many calls as it takes.
 //!
 //! A check is an account: the proof, and how far the check has come. The proof is the words its transcript absorbs, in order, and
-//! then the openings of its trees. A call goes on from where the last one stopped, spending what [`price`] says each unit of
-//! work costs until the next one does not fit; nothing reads the transaction's meter.
+//! then the openings of its trees. A call goes on from where the last one stopped, spending what [`Fe`] and [`price`] say each unit
+//! of work costs until the next one does not fit; nothing reads the transaction's meter.
 //!
-//! 1. The transcript is run over the words: the header's words are the key's, but for the statement and the root, and the drawn
+//! 1. The key's program runs on the absorbed and the drawn words, and every value it checks is zero. The transcript is run over the
+//!    words as the program comes to need them: the header's words are the key's, but for the statement and the root, and the drawn
 //!    words are kept.
-//! 2. The key's program runs on the absorbed and the drawn words, and every value it checks is zero.
-//! 3. The openings: each queried fiber is folded and hashed, each tree climbed to its root, and the last folds are the final
+//! 2. The openings: each queried fiber is folded and hashed, each tree climbed to its root, and the last folds are the final
 //!    polynomial's values.
 //!
+//! A word the check has read is not written again, so the proof may arrive while it is checked: a call says how many of its words
+//! are there, in order from the first, and the check goes on over those.
+//!
 //! The program is `PanZk.Zkvm.TransparentRun`'s for each coprocessor and the claim batch, made smaller ([`super::key`]), and
-//! the arithmetic of the opening. Field values are in the tower basis of [`crate::field`]; the proof's are not, and are mapped as
-//! they are read.
+//! the arithmetic of the opening. The challenge field is `GF(2^64)^3` or `GF(2^64)^5`, as the key says ([`Fe`]). Field values are
+//! in the tower basis of [`crate::field`]; the proof's are not, and are mapped as they are read.
 
-use crate::field::{Ext5, GF2_64, PreMulExt5, PreMulGf64, ext5_combine, ext5_forms, gf64_mul};
+use crate::field::{Ext3, Ext5, GF2_64, PreMulGf64, SlabExt, ext3_combine, ext3_forms, ext5_combine, ext5_forms, gf64_mul};
 use crate::keccak::{Digest, Keccak256Oracle};
 
-pub const KEY_MAGIC: u64 = u64::from_le_bytes(*b"SSQSVK01");
-pub const CHECK_MAGIC: u64 = u64::from_le_bytes(*b"SSQCHK01");
+pub const KEY_MAGIC: u64 = u64::from_le_bytes(*b"SSQSVK02");
+pub const CHECK_MAGIC: u64 = u64::from_le_bytes(*b"SSQCHK02");
 
 /// The words of a key before its tables, by name.
 pub mod k {
@@ -30,8 +33,8 @@ pub mod k {
     /// Where the statement's words are in the header, and the root's.
     pub const STATEMENT: usize = 3;
     pub const ROOT: usize = 4;
-    /// The header's words; two words a turn of the transcript; five a constant, and a constant of the base field; the program, four
-    /// units a word: each where it is in the key and how many.
+    /// The header's words; two words a turn of the transcript; a constant, of as many words as the field has limbs, and a constant
+    /// of the base field, of five; the program, four units a word: each where it is in the key and how many.
     pub const HEADER_AT: usize = 5;
     pub const TURNS: usize = 6;
     pub const CONSTS: usize = 8;
@@ -39,8 +42,9 @@ pub mod k {
     pub const OPS: usize = 12;
     pub const REGS: usize = 14;
     pub const DRAWS: usize = 15;
-    /// `dual_X(u)^(2^a)` by `a` then `u`, and `dual_Y(v)^(2^b)` by `b` then `v` as masks.
+    /// The conjugates `X^(2^a)` of the base field's generator, `a < 64`, then `1 / m'(X^(2^a))` for its minimal polynomial `m`.
     pub const FROB_X: usize = 16;
+    /// `dual_Y(v)^(2^b)` by `b` then `v`, as masks.
     pub const FROB_Y: usize = 17;
     /// The opening: `log2` of the domain, stages, queries, the final polynomial's variables.
     pub const DOMAIN: usize = 18;
@@ -57,7 +61,9 @@ pub mod k {
     /// Eight words: each stage's variables, then eight: the first absorbed word of its root.
     pub const STAGE_VARS: usize = 26;
     pub const STAGE_ROOTS: usize = 34;
-    pub const LEN: usize = 42;
+    /// Words of a field value: 3 or 5.
+    pub const LIMBS: usize = 42;
+    pub const LEN: usize = 43;
 }
 pub const MAX_STAGES: usize = 8;
 pub const STEP_WORDS: usize = 48;
@@ -121,22 +127,27 @@ pub mod c {
     pub const LEN: usize = 32;
 }
 pub const UPLOAD: u64 = 0;
-pub const TRANSCRIPT: u64 = 1;
-pub const PROGRAM: u64 = 2;
-pub const FACTORS: u64 = 3;
-pub const LEAVES: u64 = 4;
-pub const TREE: u64 = 5;
-pub const FINAL: u64 = 6;
-pub const DONE: u64 = 7;
+pub const PROGRAM: u64 = 1;
+pub const FACTORS: u64 = 2;
+pub const LEAVES: u64 = 3;
+pub const TREE: u64 = 4;
+pub const FINAL: u64 = 5;
+pub const DONE: u64 = 6;
 /// The batch checked is the next of a vault.
-pub const SETTLED: u64 = 8;
+pub const SETTLED: u64 = 7;
 
-const FROB_WORDS: usize = 5 * (64 + 64 + 5 + 2 * MAX_FROB + 1);
-/// Per query: its place in two stages and in the tree being climbed; two folds; a digest.
-const QUERY_WORDS: usize = MAX_QUERIES * (3 + 10 + 4);
+// `AT` while the program runs: the transcript's turn, the blocks drawn in it, the words it has absorbed and drawn; the program's next
+// unit, and how many pieces of the operation there are done.
+const TURN: usize = 0;
+const BLOCK: usize = 1;
+const TAKEN: usize = 2;
+const DRAWN: usize = 3;
+const PC: usize = 5;
+const PIECE: usize = 6;
+
 const FACTOR_VARS: usize = 40;
 
-/// Compute units of each kind of work, over what it costs at most.
+/// Compute units of the work that is no field's, over what it costs at most.
 pub mod price {
     pub const CALL: u64 = 8_000;
     /// A drawn block of the transcript, and each word absorbed into it.
@@ -144,15 +155,107 @@ pub mod price {
     pub const BLOCK_WORD: u64 = 5;
     pub const HEADER_WORD: u64 = 12;
     pub const OP: u64 = 160;
-    pub const LOAD: u64 = 480;
-    pub const MUL: u64 = 2_300;
-    pub const ADD: u64 = 150;
-    pub const TERM: u64 = 50;
-    pub const PRODUCT: u64 = 2_330;
-    pub const SQUARE: u64 = 700;
-    pub const SCALED: u64 = 1_000;
-    pub const RING: u64 = 1_150_000;
     pub const HASH: u64 = 450;
+}
+
+/// A challenge field as the machine computes in it: `GF(2^64)^LIMBS` over the tower basis, and what its work costs in compute units,
+/// at most.
+pub trait Fe: SlabExt {
+    /// Base products of a product.
+    const FORMS: usize;
+    const LOAD: u64;
+    const MUL: u64;
+    const ADD: u64;
+    const TERM: u64;
+    const PRODUCT: u64;
+    const SQUARE: u64;
+    /// A value times one of the base field.
+    const SCALED: u64;
+
+    fn of(l: impl Fn(usize) -> u64) -> Self;
+    fn words(&self) -> &[u64];
+    /// The values of the linear forms whose products make a product.
+    fn forms(self) -> [u64; 9];
+    fn combine(f: [u64; 9]) -> Self;
+    /// `x^(2^64)`, which is linear over the base field.
+    fn frob64(self) -> Self;
+    /// `x Y`, `Y` the generator over the base field.
+    fn times_y(self) -> Self;
+}
+
+impl Fe for Ext5 {
+    const FORMS: usize = 9;
+    const LOAD: u64 = 480;
+    const MUL: u64 = 2_300;
+    const ADD: u64 = 150;
+    const TERM: u64 = 50;
+    const PRODUCT: u64 = 2_330;
+    const SQUARE: u64 = 700;
+    const SCALED: u64 = 1_000;
+
+    #[inline(always)]
+    fn of(l: impl Fn(usize) -> u64) -> Self {
+        Ext5([l(0), l(1), l(2), l(3), l(4)])
+    }
+    #[inline(always)]
+    fn words(&self) -> &[u64] {
+        &self.0
+    }
+    #[inline(always)]
+    fn forms(self) -> [u64; 9] {
+        ext5_forms(self)
+    }
+    #[inline(always)]
+    fn combine(f: [u64; 9]) -> Self {
+        ext5_combine(f)
+    }
+    #[inline(always)]
+    fn frob64(self) -> Self {
+        self.frob1()
+    }
+    #[inline(always)]
+    fn times_y(self) -> Self {
+        let [a, b, c, d, e] = self.0;
+        Ext5([e, a, b ^ e, c, d])
+    }
+}
+
+impl Fe for Ext3 {
+    const FORMS: usize = 5;
+    const LOAD: u64 = 300;
+    const MUL: u64 = 1_340;
+    const ADD: u64 = 110;
+    const TERM: u64 = 35;
+    const PRODUCT: u64 = 1_370;
+    const SQUARE: u64 = 440;
+    const SCALED: u64 = 620;
+
+    #[inline(always)]
+    fn of(l: impl Fn(usize) -> u64) -> Self {
+        Ext3([l(0), l(1), l(2)])
+    }
+    #[inline(always)]
+    fn words(&self) -> &[u64] {
+        &self.0
+    }
+    #[inline(always)]
+    fn forms(self) -> [u64; 9] {
+        let [a, b, c, d, e] = ext3_forms(self);
+        [a, b, c, d, e, 0, 0, 0, 0]
+    }
+    #[inline(always)]
+    fn combine([a, b, c, d, e, ..]: [u64; 9]) -> Self {
+        ext3_combine([a, b, c, d, e])
+    }
+    #[inline(always)]
+    fn frob64(self) -> Self {
+        self.frob1()
+    }
+    #[inline(always)]
+    fn times_y(self) -> Self {
+        let [a, b, c] = self.0;
+        Ext3([c, a ^ c, b])
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -210,7 +313,7 @@ pub fn from_tower(x: u64) -> u64 {
 
 /// A key and a check under way. Offsets into the key are the key's own, which whoever trusts the check has pinned; what is
 /// written is inside the check whatever the key says.
-pub struct Machine<'a, H> {
+pub struct Machine<'a, H, F> {
     h: &'a H,
     key: &'a [u64],
     c: &'a mut [u64],
@@ -222,48 +325,127 @@ pub struct Machine<'a, H> {
     factors: usize,
     proof: usize,
     consts: usize,
+    /// Words of the proof that are written.
+    there: usize,
     left: u64,
     spent: bool,
     /// What the program checks, noted and not checked.
     #[cfg(feature = "std")]
     seen: Option<alloc::vec::Vec<super::key::Check>>,
+    field: core::marker::PhantomData<F>,
 }
 
-/// Whether the payer of a check in the phase `phase` may write into its proof from word `at` on, `absorbed` of whose words the transcript
-/// takes. Those before the transcript is run; the openings, whose trees' roots are in it, until the first is read.
-pub fn writable(phase: u64, absorbed: u64, at: u64) -> bool {
-    phase == UPLOAD || phase < LEAVES && at >= absorbed
+/// Whether the payer of the check whose first words are `c` may write into its proof from word `at` on: a word the transcript has
+/// taken stays, and so does a word of the openings that is read. The openings' trees have their roots in the transcript.
+pub fn writable(c: &[u64], at: u64) -> bool {
+    match c[c::PHASE] {
+        UPLOAD => true,
+        PROGRAM => at >= c[c::AT + TAKEN],
+        FACTORS => at >= c[c::ABSORBED],
+        LEAVES | TREE => at >= c[c::AT + 2],
+        _ => false,
+    }
+}
+
+/// Words of a field value under a key.
+fn limbs(key: &[u64]) -> Option<usize> {
+    key.get(k::LIMBS).map(|l| *l as usize).filter(|l| matches!(l, 3 | 5))
+}
+
+/// `(frob, query, factors)` words of a check's scratch, for a field of `l` limbs.
+const fn scratch(l: usize) -> (usize, usize, usize) {
+    // `s`, `t`, the two points and the sum; per query its place in two stages and in the tree being climbed, two folds, a digest.
+    (l * (64 + l + 2 * MAX_FROB + 1), MAX_QUERIES * (3 + 2 * l + 4), l * FACTOR_VARS * FACTOR_VARS)
 }
 
 /// Words of a check before its proof.
 pub fn state_words(key: &[u64]) -> Option<usize> {
     let (draws, regs) = (*key.get(k::DRAWS)? as usize, *key.get(k::REGS)? as usize);
+    let l = limbs(key)?;
     if key.len() < k::LEN || key[k::MAGIC] != KEY_MAGIC || draws > 1 << 16 || regs > NONE as usize || key[k::DOMAIN] as usize >= FACTOR_VARS {
         return None;
     }
     // The drawn words and the registers make room for what comes after the check.
-    let room = draws + 5 * regs;
+    let room = draws + l * regs;
     if room < STATEMENT_WORDS + super::settle::WORDS {
         return None;
     }
-    Some(c::LEN + room + FROB_WORDS + QUERY_WORDS + 5 * FACTOR_VARS * FACTOR_VARS)
+    let (frob, query, factors) = scratch(l);
+    Some(c::LEN + room + frob + query + factors)
 }
 
 type Step<T = ()> = Result<T, Refused>;
 
-impl<'a, H: Keccak256Oracle> Machine<'a, H> {
+/// Go on with the check in `c` under `key` for `budget` compute units, `there` of its proof's words being written; whether the proof
+/// is checked.
+pub fn crank<H: Keccak256Oracle>(h: &H, key: &[u64], c: &mut [u64], budget: u64, there: u64) -> Step<bool> {
+    spend(h, key, c, budget, there).map(|r| r.0)
+}
+
+/// [`crank`], and how many of the units are left.
+pub fn spend<H: Keccak256Oracle>(h: &H, key: &[u64], c: &mut [u64], budget: u64, there: u64) -> Step<(bool, u64)> {
+    fn go<H: Keccak256Oracle, F: Fe>(h: &H, key: &[u64], c: &mut [u64], budget: u64, there: u64) -> Step<(bool, u64)> {
+        let mut m = Machine::<H, F>::new(h, key, c, there)?;
+        Ok((m.crank(budget)?, m.left))
+    }
+    match limbs(key) {
+        Some(3) => go::<H, Ext3>(h, key, c, budget, there),
+        Some(5) => go::<H, Ext5>(h, key, c, budget, there),
+        _ => Err(Refused::Key),
+    }
+}
+
+/// Whether the check whose first words are `c` is in the middle of the ring switch's weight.
+pub fn weighing(c: &[u64]) -> bool {
+    c[c::PHASE] == PROGRAM && c[c::AT + PIECE] != 0
+}
+
+/// Run the key's program from its start on what the check holds, the transcript being done, and say what it checks.
+#[cfg(feature = "std")]
+pub fn checks<H: Keccak256Oracle>(h: &H, key: &[u64], c: &mut [u64]) -> Step<alloc::vec::Vec<super::key::Check>> {
+    match limbs(key) {
+        Some(3) => Machine::<H, Ext3>::new(h, key, c, u64::MAX)?.checks(),
+        Some(5) => Machine::<H, Ext5>::new(h, key, c, u64::MAX)?.checks(),
+        _ => Err(Refused::Key),
+    }
+}
+
+impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
     /// The check in the account `c` under `key`, which has the digest the check names.
-    pub fn new(h: &'a H, key: &'a [u64], c: &'a mut [u64]) -> Step<Self> {
+    pub fn new(h: &'a H, key: &'a [u64], c: &'a mut [u64], there: u64) -> Step<Self> {
         let proof = state_words(key).ok_or(Refused::Key)?;
+        if limbs(key) != Some(F::LIMBS) {
+            return Err(Refused::Key);
+        }
         if c.len() < proof || c[c::MAGIC] != CHECK_MAGIC || c.len() - proof != c[c::PROOF] as usize || c[c::PROOF] < key[k::ABSORBED] {
             return Err(Refused::Length);
         }
         let draws = c::LEN;
         let regs = draws + key[k::DRAWS] as usize;
         let nregs = key[k::REGS] as usize;
-        let frob = regs + 5 * nregs;
-        let query = frob + FROB_WORDS;
-        Ok(Machine { h, key, c, draws, regs, nregs, frob, query, factors: query + QUERY_WORDS, proof, consts: key[k::CONSTS] as usize, left: 0, spent: false, #[cfg(feature = "std")] seen: None })
+        let frob = regs + F::LIMBS * nregs;
+        let (f, q, _) = scratch(F::LIMBS);
+        let query = frob + f;
+        let there = there.min(c[c::PROOF]) as usize;
+        Ok(Machine {
+            h,
+            key,
+            c,
+            draws,
+            regs,
+            nregs,
+            frob,
+            query,
+            factors: query + q,
+            proof,
+            consts: key[k::CONSTS] as usize,
+            there,
+            left: 0,
+            spent: false,
+            #[cfg(feature = "std")]
+            seen: None,
+            field: core::marker::PhantomData,
+        })
     }
 
     /// Go on for `budget` compute units; whether the proof is checked.
@@ -271,7 +453,6 @@ impl<'a, H: Keccak256Oracle> Machine<'a, H> {
         (self.left, self.spent) = (budget.saturating_sub(price::CALL), false);
         while !self.spent {
             match self.c[c::PHASE] {
-                TRANSCRIPT => self.transcript()?,
                 PROGRAM => self.program()?,
                 FACTORS => self.factors()?,
                 LEAVES => self.leaves()?,
@@ -284,10 +465,13 @@ impl<'a, H: Keccak256Oracle> Machine<'a, H> {
         Ok(false)
     }
 
-    /// Run the program from its start on what the check holds, and say what it checks.
     #[cfg(feature = "std")]
-    pub fn checks(&mut self) -> Step<alloc::vec::Vec<super::key::Check>> {
+    fn checks(&mut self) -> Step<alloc::vec::Vec<super::key::Check>> {
         self.phase(PROGRAM);
+        // The transcript is done: every word is taken and drawn.
+        self.set(TURN, self.key[k::TURNS + 1] as usize);
+        self.set(TAKEN, self.key[k::ABSORBED] as usize);
+        self.set(DRAWN, self.key[k::DRAWS] as usize);
         (self.left, self.spent, self.seen) = (u64::MAX, false, Some(alloc::vec::Vec::new()));
         self.program()?;
         Ok(self.seen.take().unwrap_or_default())
@@ -296,6 +480,11 @@ impl<'a, H: Keccak256Oracle> Machine<'a, H> {
     #[cfg(feature = "std")]
     fn note(&mut self, c: impl FnOnce() -> super::key::Check) -> bool {
         self.seen.as_mut().map(|s| s.push(c())).is_some()
+    }
+
+    #[cfg(feature = "std")]
+    fn made(v: &F) -> super::key::Check {
+        super::key::Check::Made(core::array::from_fn(|i| v.words().get(i).copied().unwrap_or(0)))
     }
 
     /// Take `n` units for the next piece of work, if there are as many.
@@ -329,102 +518,96 @@ impl<'a, H: Keccak256Oracle> Machine<'a, H> {
         self.c[self.proof + i]
     }
 
-    /// Five words, of the proof or drawn, as a field value.
+    /// Words of the proof or drawn, as a field value.
     #[inline(always)]
-    fn value(&self, at: usize) -> Ext5 {
-        let w = |i| to_tower(look(self.c, at + i));
-        Ext5([w(0), w(1), w(2), w(3), w(4)])
+    fn value(&self, at: usize) -> F {
+        F::of(|i| to_tower(look(self.c, at + i)))
     }
 
     #[inline(always)]
-    fn load(&self, at: usize) -> Ext5 {
-        let w = |i| look(self.c, at + i);
-        Ext5([w(0), w(1), w(2), w(3), w(4)])
+    fn load(&self, at: usize) -> F {
+        F::of(|i| look(self.c, at + i))
     }
 
     #[inline(always)]
-    fn store(&mut self, at: usize, v: &Ext5) {
-        self.c[at..at + 5].copy_from_slice(&v.0);
+    fn store(&mut self, at: usize, v: &F) {
+        self.c[at..at + F::LIMBS].copy_from_slice(v.words());
     }
 
     #[inline(always)]
-    fn drawn(&self, i: usize) -> Ext5 {
+    fn drawn(&self, i: usize) -> F {
         self.value(self.draws + i)
     }
 
     // --- The transcript (`dsig_binfield::BinTranscript::new_evm`) ---
 
-    /// `AT`: turn, blocks drawn in it, words absorbed, words drawn; whether the header is read.
-    fn transcript(&mut self) -> Step {
-        let header = self.key[k::HEADER] as usize;
-        if self.at(4) == 0 {
-            if !self.take(price::HEADER_WORD * header as u64) {
-                return Ok(());
-            }
-            let (st, root) = (self.key[k::STATEMENT] as usize, self.key[k::ROOT] as usize);
-            let is = &self.key[self.key[k::HEADER_AT] as usize..][..header];
-            for (i, w) in is.iter().enumerate() {
+    /// One more block of the transcript, if the words it absorbs are written and it fits.
+    fn turn(&mut self) -> Step<bool> {
+        let key = self.key;
+        let turns = &key[key[k::TURNS] as usize..][..2 * key[k::TURNS + 1] as usize];
+        // A program that reads past the transcript is no key's.
+        let Some(&[absorb, draw]) = turns.get(2 * self.at(TURN)..2 * self.at(TURN) + 2) else { return Err(Refused::Key) };
+        let (absorb, draw) = (absorb as usize, draw as usize);
+        // A turn that draws nothing closes one block, for the frame after it.
+        let blocks = draw.div_ceil(8).max(1);
+        let n = self.at(BLOCK);
+        let pending = if n == 0 { absorb } else { 0 };
+        let taken = self.at(TAKEN);
+        let header = (key[k::HEADER] as usize).saturating_sub(taken).min(pending);
+        if taken + pending > self.there || !self.take(price::BLOCK + price::BLOCK_WORD * pending as u64 + price::HEADER_WORD * header as u64) {
+            self.spent = true;
+            return Ok(false);
+        }
+        let from = self.proof + taken;
+        let words = self.c.get(from..from + pending).ok_or(Refused::Length)?;
+        if header != 0 {
+            let (st, root) = (key[k::STATEMENT] as usize, key[k::ROOT] as usize);
+            let is = &key[key[k::HEADER_AT] as usize + taken..][..header];
+            for (i, (w, is)) in words.iter().zip(is).enumerate() {
+                let i = taken + i;
                 let free = (st..st + STATEMENT_WORDS).contains(&i) && varies(i - st) || (root..root + 4).contains(&i);
-                if self.word(i) != *w && !free {
+                if w != is && !free {
                     return Err(Refused::Header);
                 }
             }
-            self.set(4, 1);
         }
-        let turns = &self.key[self.key[k::TURNS] as usize..][..2 * self.key[k::TURNS + 1] as usize];
-        while let Some(&[absorb, draw]) = turns.get(2 * self.at(0)..2 * self.at(0) + 2) {
-            let (absorb, draw) = (absorb as usize, draw as usize);
-            // A turn that draws nothing closes one block, for the frame after it.
-            let blocks = draw.div_ceil(8).max(1);
-            let n = self.at(1);
-            let pending = if n == 0 { absorb } else { 0 };
-            if !self.take(price::BLOCK + price::BLOCK_WORD * pending as u64) {
-                return Ok(());
-            }
-            let from = self.proof + self.at(2);
-            let words = self.c.get(from..from + pending).ok_or(Refused::Length)?;
-            let mut head = [4, u8::from(draw == 0), self.c[c::CONSUMED] as u8, b'D', b'R', b'G', b'F', b'1'];
-            let (chain, words) = (bytes(&self.c[c::CHAIN..c::CHAIN + 8]), bytes(words));
-            let lo = self.h.keccak256_slices(&[&head, chain, words]);
-            head[0] = 5;
-            let hi = self.h.keccak256_slices(&[&head, chain, words]);
-            let took = (draw - 8 * n.min(draw / 8)).min(8);
-            let to = self.draws + self.at(3);
-            if self.at(3) + took > self.key[k::DRAWS] as usize {
-                return Err(Refused::Key);
-            }
-            let out: [u64; 8] = core::array::from_fn(|i| word_of(if i < 4 { &lo } else { &hi }, i % 4));
-            self.c[c::CHAIN..c::CHAIN + 8].copy_from_slice(&out);
-            self.c[to..to + took].copy_from_slice(&out[..took]);
-            self.c[c::CONSUMED] = took as u64;
-            self.set(2, self.at(2) + pending);
-            self.set(3, self.at(3) + took);
-            self.set(1, n + 1);
-            if n + 1 == blocks {
-                self.set(1, 0);
-                self.set(0, self.at(0) + 1);
-            }
-        }
-        if self.at(2) != self.key[k::ABSORBED] as usize {
+        let mut head = [4, u8::from(draw == 0), self.c[c::CONSUMED] as u8, b'D', b'R', b'G', b'F', b'1'];
+        let (chain, words) = (bytes(&self.c[c::CHAIN..c::CHAIN + 8]), bytes(words));
+        let lo = self.h.keccak256_slices(&[&head, chain, words]);
+        head[0] = 5;
+        let hi = self.h.keccak256_slices(&[&head, chain, words]);
+        let took = (draw - 8 * n.min(draw / 8)).min(8);
+        let to = self.draws + self.at(DRAWN);
+        if self.at(DRAWN) + took > key[k::DRAWS] as usize {
             return Err(Refused::Key);
         }
-        self.phase(PROGRAM);
-        Ok(())
+        let out: [u64; 8] = core::array::from_fn(|i| word_of(if i < 4 { &lo } else { &hi }, i % 4));
+        self.c[c::CHAIN..c::CHAIN + 8].copy_from_slice(&out);
+        self.c[to..to + took].copy_from_slice(&out[..took]);
+        self.c[c::CONSUMED] = took as u64;
+        self.set(TAKEN, taken + pending);
+        self.set(DRAWN, self.at(DRAWN) + took);
+        self.set(BLOCK, n + 1);
+        if n + 1 == blocks {
+            self.set(BLOCK, 0);
+            self.set(TURN, self.at(TURN) + 1);
+        }
+        Ok(true)
     }
 
     // --- The program ---
 
     /// The value in a register or among the constants.
     #[inline(always)]
-    fn operand(&self, r: u16) -> Ext5 {
-        let (w, at): (&[u64], usize) = if r < CONST { (self.c, self.regs + 5 * r as usize) } else { (self.key, self.consts + 5 * (r - CONST) as usize) };
-        Ext5([look(w, at), look(w, at + 1), look(w, at + 2), look(w, at + 3), look(w, at + 4)])
+    fn operand(&self, r: u16) -> F {
+        let (w, at): (&[u64], usize) = if r < CONST { (self.c, self.regs + F::LIMBS * r as usize) } else { (self.key, self.consts + F::LIMBS * (r - CONST) as usize) };
+        F::of(|i| look(w, at + i))
     }
 
     /// The sum of the operands `list`.
     #[inline(always)]
-    fn total(&self, list: &[u16]) -> Ext5 {
-        let mut s = Ext5::ZERO;
+    fn total(&self, list: &[u16]) -> F {
+        let mut s = F::ZERO;
         for r in list {
             s ^= self.operand(*r);
         }
@@ -433,9 +616,9 @@ impl<'a, H: Keccak256Oracle> Machine<'a, H> {
 
     /// Leave `v` in the register `dst`, or check that it is zero.
     #[inline(always)]
-    fn put(&mut self, dst: u16, v: &Ext5) -> Step {
+    fn put(&mut self, dst: u16, v: &F) -> Step {
         #[cfg(feature = "std")]
-        if dst == NONE && self.note(|| super::key::Check::Zero(*v)) {
+        if dst == NONE && self.note(|| super::key::Check::Zero(core::array::from_fn(|i| v.words().get(i).copied().unwrap_or(0)))) {
             return Ok(());
         }
         if dst == NONE {
@@ -444,25 +627,48 @@ impl<'a, H: Keccak256Oracle> Machine<'a, H> {
         if dst as usize >= self.nregs {
             return Err(Refused::Key);
         }
-        self.store(self.regs + 5 * dst as usize, v);
+        self.store(self.regs + F::LIMBS * dst as usize, v);
         Ok(())
     }
 
+    /// The program, from where it stopped. An operation waits for the transcript to take the words it reads and to draw those it
+    /// reads.
     fn program(&mut self) -> Step {
         let key = self.key;
         let ops = units(&key[key[k::OPS] as usize..], key[k::OPS + 1] as usize);
-        let mut pc = self.at(0);
+        let (all, l) = (key[k::ABSORBED] as usize, F::LIMBS);
+        let mut pc = self.at(PC);
         loop {
             let o = ops.get(pc..).ok_or(Refused::Key)?;
             let head = look(o, 0);
             let n = (head >> 8) as usize;
+            let (taken, drawn) = match head as u8 {
+                op::END => (all, 0),
+                op::ABSORBED => (look(o, 2) as usize + l, 0),
+                op::DRAWN => (0, look(o, 2) as usize + l),
+                op::SELECT => (look(o, 2) as usize + 1, 0),
+                op::WORD => (look(o, 1) as usize + 1, 0),
+                op::SAME => (look(o, 1).max(look(o, 2)) as usize + 1, 0),
+                op::RING => (look(o, 3) as usize + 64 * l, 0),
+                op::GRIND => (0, look(o, 1) as usize + 1),
+                _ => (0, 0),
+            };
+            if taken > self.at(TAKEN) || drawn > self.at(DRAWN) || head as u8 == op::END && self.at(TURN) != key[k::TURNS + 1] as usize {
+                if taken > all || !self.turn()? {
+                    if taken > all {
+                        return Err(Refused::Key);
+                    }
+                    break;
+                }
+                continue;
+            }
             let len = match head as u8 {
                 op::END => {
                     self.phase(FACTORS);
                     return Ok(());
                 }
                 op::ABSORBED => {
-                    if !self.take(price::LOAD) {
+                    if !self.take(F::LOAD) {
                         break;
                     }
                     let v = self.value(self.proof + o[2] as usize);
@@ -470,7 +676,7 @@ impl<'a, H: Keccak256Oracle> Machine<'a, H> {
                     3
                 }
                 op::DRAWN => {
-                    if !self.take(price::LOAD) {
+                    if !self.take(F::LOAD) {
                         break;
                     }
                     let v = self.drawn(o[2] as usize);
@@ -478,7 +684,7 @@ impl<'a, H: Keccak256Oracle> Machine<'a, H> {
                     3
                 }
                 op::MUL => {
-                    if !self.take(price::MUL) {
+                    if !self.take(F::MUL) {
                         break;
                     }
                     let v = self.operand(look(o, 2)) * self.operand(look(o, 3));
@@ -486,7 +692,7 @@ impl<'a, H: Keccak256Oracle> Machine<'a, H> {
                     4
                 }
                 op::MUL_ADD => {
-                    if !self.take(price::MUL) {
+                    if !self.take(F::MUL) {
                         break;
                     }
                     let v = self.operand(look(o, 2)) ^ self.operand(look(o, 3)) * self.operand(look(o, 4));
@@ -494,7 +700,7 @@ impl<'a, H: Keccak256Oracle> Machine<'a, H> {
                     5
                 }
                 op::ADD => {
-                    if !self.take(price::ADD) {
+                    if !self.take(F::ADD) {
                         break;
                     }
                     let v = self.operand(look(o, 2)) ^ self.operand(look(o, 3));
@@ -506,11 +712,11 @@ impl<'a, H: Keccak256Oracle> Machine<'a, H> {
                     len => len,
                 },
                 op::SELECT => {
-                    if !self.take(price::OP + price::TERM * n as u64) {
+                    if !self.take(price::OP + F::TERM * n as u64) {
                         break;
                     }
                     let w = self.word(o[2] as usize);
-                    let mut s = Ext5::ZERO;
+                    let mut s = F::ZERO;
                     for t in o[3..3 + 2 * n].chunks_exact(2) {
                         if w >> (t[0] & 63) & 1 == 1 {
                             s ^= self.total(&t[1..]);
@@ -549,12 +755,12 @@ impl<'a, H: Keccak256Oracle> Machine<'a, H> {
                     3
                 }
                 op::RING => {
-                    if !self.take(price::RING) {
+                    if !self.take(F::MUL * 64 * l as u64 + 4_000 * l as u64) {
                         break;
                     }
                     let v = self.ring(o[2], o[3] as usize);
                     #[cfg(feature = "std")]
-                    self.note(|| super::key::Check::Made(v));
+                    self.note(|| Self::made(&v));
                     self.put(o[1], &v)?;
                     4
                 }
@@ -582,7 +788,7 @@ impl<'a, H: Keccak256Oracle> Machine<'a, H> {
             };
             pc += len;
         }
-        self.set(0, pc);
+        self.set(PC, pc);
         Ok(())
     }
 
@@ -590,7 +796,7 @@ impl<'a, H: Keccak256Oracle> Machine<'a, H> {
     #[inline(always)]
     fn sum(&mut self, o: &[u16], terms: usize) -> Step<usize> {
         let (products, scaled) = ((o[1] & 0xff) as usize, (o[1] >> 8) as usize);
-        let cost = price::OP + price::TERM * terms as u64 + price::PRODUCT * products as u64 + price::SCALED * scaled as u64;
+        let cost = price::OP + F::TERM * terms as u64 + F::PRODUCT * products as u64 + F::SCALED * scaled as u64;
         if !self.take(cost) {
             return Ok(0);
         }
@@ -610,11 +816,11 @@ impl<'a, H: Keccak256Oracle> Machine<'a, H> {
                 }
                 at = mid + r;
             }
-            v ^= ext5_combine(acc);
+            v ^= F::combine(acc);
         }
         for _ in 0..scaled {
             let x = self.total(&o[at + 1..at + 2]);
-            v ^= times(self.scalar(o[at] as usize), &x);
+            v ^= x.mul_pre_gf64(self.scalar(o[at] as usize));
             at += 2;
         }
         self.put(o[2], &v)?;
@@ -626,116 +832,132 @@ impl<'a, H: Keccak256Oracle> Machine<'a, H> {
         scalar_at(self.key, self.key[k::SCALARS] as usize + 5 * i)
     }
 
-    /// `ring_sigma`: `sum_(k < 320) c_k alpha^k`, the bits of `c_k` those at `k` of the 64 values.
+    /// `ring_sigma`: `sum_(k < 64 LIMBS) c_k alpha^k`, the bits of `c_k` those at `k` of the 64 values.
     #[inline(never)]
-    fn ring(&self, alpha: u16, at: usize) -> Ext5 {
-        let a = PreMulExt5::new(self.total(&[alpha]));
-        let mut s = Ext5::ZERO;
-        for limb in (0..5).rev() {
-            let mut m: [u64; 64] = core::array::from_fn(|u| self.word(at + 5 * u + limb));
+    fn ring(&self, alpha: u16, at: usize) -> F {
+        let a = self.operand(alpha).pre_mul();
+        let mut s = F::ZERO;
+        for limb in (0..F::LIMBS).rev() {
+            let mut m: [u64; 64] = core::array::from_fn(|u| self.word(at + F::LIMBS * u + limb));
             transpose(&mut m);
             for c in m.iter().rev() {
-                s = a.mul(s);
-                s.0[0] ^= to_tower(*c);
+                s = F::pre_mul_apply(&a, s) ^ F::from_gf64(GF2_64(to_tower(*c)));
             }
         }
         s
     }
 
-    /// `RingFrobCoeffs::eval_sum` of one claim of weight one: `sum_(i < 320) c_i prod_t (1 + r_t + z_t^(2^i))`. Whether it is done;
-    /// `AT + 1` is how many of its pieces are.
+    /// `RingFrobCoeffs::eval_sum` of one claim of weight one: `sum_(i < 64 LIMBS) c_i prod_t (1 + r_t + z_t^(2^i))`. Whether it is
+    /// done; `AT + PIECE` is how many of its pieces are.
     fn frobenius(&mut self, o: &[u16], n: usize) -> Step<bool> {
         loop {
             if !self.frobenius_piece(o, n)? {
                 return Ok(false);
             }
-            if self.at(1) == 0 {
+            if self.at(PIECE) == 0 {
                 return Ok(true);
             }
         }
     }
 
     /// One piece, if it fits.
+    ///
+    /// `c_i = s_(i mod 64) t_(i mod LIMBS)` (`dsig_binfield::pcs::RingFrobCoeffs`), where
+    /// `s_a = sum_u alpha^u dual_X(u)^(2^a)` and `t_b = sum_v alpha^(64 v) dual_Y(v)^(2^b)`. The dual of a polynomial basis is
+    /// `dual_X(u) = b_u / m'(X)` for `m(T) = (T + X) sum_u b_u T^u`, so `s_a = m(alpha) / ((alpha + X_a) m'(X_a))` with
+    /// `X_a = X^(2^a)`, and `m(alpha)` is the product of all `alpha + X_a`: `s_a` is the product of the others over `m'(X_a)`. The
+    /// conjugate `i = a + 64 j` of a value is `frob64^j` of its `2^a`-th power, and `frob64` costs no product.
     #[inline(never)]
     fn frobenius_piece(&mut self, o: &[u16], n: usize) -> Step<bool> {
         if n > MAX_FROB {
             return Err(Refused::Key);
         }
-        let (pows, coefs, ys) = (self.frob, self.frob + 5 * 64, self.frob + 5 * 128);
-        let (zs, rs) = (ys + 25, ys + 25 + 5 * MAX_FROB);
-        let acc = rs + 5 * MAX_FROB;
+        let l = F::LIMBS;
+        let (s, t) = (self.frob, self.frob + l * 64);
+        let (zs, rs) = (t + l * l, t + l * l + l * MAX_FROB);
+        let acc = rs + l * MAX_FROB;
         let key = self.key;
-        let i = self.at(1);
+        let i = self.at(PIECE);
         if i == 0 {
-            // The powers of alpha, `t`, and the points.
-            if !self.take(170_000 + 200 * n as u64) {
+            if !self.take(F::PRODUCT * (3 * 64 + l as u64 + 8) + (F::SCALED + 300) * 64 + 300 * n as u64 + 4_000) {
                 return Ok(false);
             }
             let alpha = self.total(&o[2..3]);
-            let a = PreMulExt5::new(alpha);
-            let mut p = Ext5::ONE;
-            for j in 0..64 {
-                self.store(pows + 5 * j, &p);
-                p = a.mul(p);
+            let (xs, ks) = (key[k::FROB_X] as usize, key[k::FROB_X] as usize + 64);
+            let factor = |a: usize| alpha ^ F::from_gf64(GF2_64(look(key, xs + a)));
+            let mut p = F::ONE;
+            for a in 0..64 {
+                self.store(s + l * a, &p);
+                p = p * factor(a);
+            }
+            let mut q = F::ONE;
+            for a in (0..64).rev() {
+                let v = (self.load(s + l * a) * q).mul_pre_gf64(&PreMulGf64::new(GF2_64(look(key, ks + a))));
+                self.store(s + l * a, &v);
+                q = q * factor(a);
             }
             // alpha^(64 v) Y^d.
-            let mut t = [Ext5::ZERO; 5];
-            let mut q = Ext5::ONE;
-            for v in 0..5 {
+            let mut beta = alpha;
+            for _ in 0..6 {
+                beta = beta.square();
+            }
+            let masks = key[k::FROB_Y] as usize;
+            let mut q = F::ONE;
+            for b in 0..l {
+                self.store(t + l * b, &F::ZERO);
+            }
+            for v in 0..l {
                 let mut x = q;
-                for d in 0..5 {
-                    for (b, t) in t.iter_mut().enumerate() {
-                        if key[key[k::FROB_Y] as usize + 5 * b + v] >> d & 1 == 1 {
-                            *t ^= x;
+                for d in 0..l {
+                    for b in 0..l {
+                        if look(key, masks + l * b + v) >> d & 1 == 1 {
+                            let y = self.load(t + l * b) ^ x;
+                            self.store(t + l * b, &y);
                         }
                     }
-                    let [a, b, c, d, e] = x.0;
-                    x = Ext5([e, a, b ^ e, c, d]);
+                    x = x.times_y();
                 }
-                q *= p;
+                q = q * beta;
             }
-            t.iter().enumerate().for_each(|(b, t)| self.store(ys + 5 * b, t));
-            self.store(acc, &Ext5::ZERO);
+            self.store(acc, &F::ZERO);
             for j in 0..n {
-                let (z, mut r) = (self.total(&o[3 + j..4 + j]), self.total(&o[3 + n + j..4 + n + j]));
-                r.0[0] ^= 1;
-                self.store(zs + 5 * j, &z);
-                self.store(rs + 5 * j, &r);
+                let (z, r) = (self.total(&o[3 + j..4 + j]), self.total(&o[3 + n + j..4 + n + j]) ^ F::ONE);
+                self.store(zs + l * j, &z);
+                self.store(rs + l * j, &r);
             }
-            self.set(1, 1);
-        } else if i <= 64 {
-            if !self.take(70_000) {
-                return Ok(false);
-            }
-            let row = key[k::FROB_X] as usize + 64 * (i - 1);
-            let mut s = Ext5::ZERO;
-            for u in 0..64 {
-                s ^= times(&PreMulGf64::new(GF2_64(look(key, row + u))), &self.load(pows + 5 * u));
-            }
-            self.store(coefs + 5 * (i - 1), &s);
-            self.set(1, i + 1);
-        } else {
-            let j = i - 65;
-            if !self.take((price::PRODUCT + price::SQUARE) * n as u64 + 3 * price::PRODUCT) {
-                return Ok(false);
-            }
-            let mut p = self.load(coefs + 5 * (j % 64)) * self.load(ys + 5 * (j % 5));
-            for t in 0..n {
-                let z = self.load(zs + 5 * t);
-                p *= z ^ self.load(rs + 5 * t);
-                self.store(zs + 5 * t, &z.square());
-            }
-            let s = self.load(acc) ^ p;
-            self.store(acc, &s);
-            if j == 319 {
-                #[cfg(feature = "std")]
-                self.note(|| super::key::Check::Made(s));
-                self.set(1, 0);
-                self.put(o[1], &s)?;
-                return Ok(true);
-            }
-            self.set(1, i + 1);
+            self.set(PIECE, 1);
+            return Ok(true);
         }
+        let a = i - 1;
+        if !self.take(F::PRODUCT * (l * n + l + 1) as u64 + F::SQUARE * n as u64 + 60 * (l * n) as u64 + 1_000) {
+            return Ok(false);
+        }
+        let mut inner = F::ZERO;
+        for j in 0..l {
+            let mut p = self.load(t + l * ((a + 64 * j) % l));
+            for v in 0..n {
+                let mut z = self.load(zs + l * v);
+                for _ in 0..j {
+                    z = z.frob64();
+                }
+                p = p * (z ^ self.load(rs + l * v));
+            }
+            inner ^= p;
+        }
+        let sum = self.load(acc) ^ self.load(s + l * a) * inner;
+        self.store(acc, &sum);
+        if a == 63 {
+            #[cfg(feature = "std")]
+            self.note(|| Self::made(&sum));
+            self.set(PIECE, 0);
+            self.put(o[1], &sum)?;
+            return Ok(true);
+        }
+        for v in 0..n {
+            let z = self.load(zs + l * v).square();
+            self.store(zs + l * v, &z);
+        }
+        self.set(PIECE, i + 1);
         Ok(true)
     }
 
@@ -748,12 +970,12 @@ impl<'a, H: Keccak256Oracle> Machine<'a, H> {
 
     #[inline(always)]
     fn folds(&self, stage: usize) -> usize {
-        self.query + (3 + 5 * (stage & 1)) * MAX_QUERIES
+        self.query + (3 + F::LIMBS * (stage & 1)) * MAX_QUERIES
     }
 
     #[inline(always)]
     fn digests(&self) -> usize {
-        self.query + 13 * MAX_QUERIES
+        self.query + (3 + 2 * F::LIMBS) * MAX_QUERIES
     }
 
     fn stage_vars(&self, s: usize) -> usize {
@@ -767,6 +989,7 @@ impl<'a, H: Keccak256Oracle> Machine<'a, H> {
         if stages == 0 || stages > MAX_STAGES || queries == 0 || queries > MAX_QUERIES {
             return Err(Refused::Key);
         }
+        let l = F::LIMBS;
         if self.at(0) == 0 {
             if !self.take(40 * (queries * queries) as u64 / 4 + 200 * queries as u64) {
                 return Ok(());
@@ -793,21 +1016,19 @@ impl<'a, H: Keccak256Oracle> Machine<'a, H> {
         let folds: usize = (0..stages).map(|s| self.stage_vars(s)).sum();
         while self.at(0) <= folds {
             let t = self.at(0) - 1;
-            if domain < t + 1 || !self.take(1_200 * (domain - t) as u64 + 2_000) {
+            if domain < t + 1 || !self.take((F::SCALED + 200) * (domain - t) as u64 + 2_000) {
                 return if domain < t + 1 { Err(Refused::Key) } else { Ok(()) };
             }
             let at = self.key[self.key[k::FOLDS] as usize + t] as usize;
-            let (alpha, beta) = (self.drawn(at), self.drawn(at + 5));
+            let (alpha, beta) = (self.drawn(at), self.drawn(at + l));
             let steps = &self.key[self.key[k::STEPS] as usize + STEP_WORDS * t..][..2 * STEP_WORDS];
-            let by = |c: u64| times(&PreMulGf64::new(GF2_64(c)), &beta);
-            let row = self.factors + 5 * FACTOR_VARS * t;
-            let mut zero = alpha ^ by(steps[STEP_WORDS]);
-            zero.0[0] ^= steps[0];
+            let by = |c: u64| beta.mul_pre_gf64(&PreMulGf64::new(GF2_64(c)));
+            let row = self.factors + l * FACTOR_VARS * t;
+            let zero = alpha ^ by(steps[STEP_WORDS]) ^ F::from_gf64(GF2_64(steps[0]));
             self.store(row, &zero);
             for i in 0..domain - 1 - t {
-                let mut f = if i == 0 { beta } else { by(steps[STEP_WORDS + i]) };
-                f.0[0] ^= steps[1 + i];
-                self.store(row + 5 + 5 * i, &f);
+                let f = if i == 0 { beta } else { by(steps[STEP_WORDS + i]) } ^ F::from_gf64(GF2_64(steps[1 + i]));
+                self.store(row + l + l * i, &f);
             }
             self.set(0, t + 2);
         }
@@ -852,8 +1073,14 @@ impl<'a, H: Keccak256Oracle> Machine<'a, H> {
                 return Ok(());
             }
             let width = 1u64 << vars;
-            let folds = if s == 0 { (width / 2) * (price::PRODUCT + 1_200) } else { width * price::PRODUCT };
-            if !self.take(folds + width * price::LOAD + 1_500 + 400 * vars as u64) {
+            let folds = if s == 0 { (width / 2) * (F::SCALED + 250) + (width / 2) * F::PRODUCT } else { width * F::PRODUCT };
+            // The fiber's words are written, or the whole proof is.
+            let most = self.at(2) + if s == 0 { 1 } else { F::LIMBS } * width as usize;
+            if most > self.there && self.there != self.c[c::PROOF] as usize {
+                self.spent = true;
+                return Ok(());
+            }
+            if !self.take(folds + width * F::LOAD + 1_500 + 400 * vars as u64) {
                 return Ok(());
             }
             self.leaf(s, q, vars)?;
@@ -863,16 +1090,22 @@ impl<'a, H: Keccak256Oracle> Machine<'a, H> {
 
     #[inline(never)]
     fn leaf(&mut self, s: usize, q: usize, vars: usize) -> Step {
+        let l = F::LIMBS;
         let (width, place) = (1usize << vars, self.c[self.places(s) + q]);
         let mut at = self.at(2);
-        let mut v = [Ext5::ZERO; 32];
+        let mut v = [F::ZERO; 32];
+        // A fiber's words as they are hashed; of base values, for the first fold: each `lo`, and `lo + hi` to be scaled.
+        let mut raw = [0u64; 80];
         let head = header(0x1A, s, 0, place);
         let digest;
         if s == 0 {
+            if width > 32 {
+                return Err(Refused::Key);
+            }
             let w = self.c.get(self.proof + at..self.proof + at + width).ok_or(Refused::Length)?;
             digest = self.h.keccak256_slices(&[&head, bytes(w)]);
-            for (v, w) in v[..width / 2].iter_mut().zip(w.chunks_exact(2)) {
-                *v = Ext5([to_tower(w[0]), to_tower(w[0] ^ w[1]), 0, 0, 0]);
+            for (b, w) in raw.chunks_exact_mut(2).zip(w.chunks_exact(2)) {
+                b.copy_from_slice(&[to_tower(w[0]), to_tower(w[0] ^ w[1])]);
             }
             at += width;
         } else {
@@ -881,20 +1114,19 @@ impl<'a, H: Keccak256Oracle> Machine<'a, H> {
             }
             let (known, before) = (self.places(s - 1), self.at(4));
             let mut met = self.at(5);
-            let mut raw = [0u64; 80];
-            for (i, (v, raw)) in v[..width].iter_mut().zip(raw.chunks_exact_mut(5)).enumerate() {
+            for (i, (v, raw)) in v[..width].iter_mut().zip(raw.chunks_exact_mut(l)).enumerate() {
                 if met < before && self.c[known + met] == place << vars | i as u64 {
-                    *v = self.load(self.folds(s - 1) + 5 * met);
-                    raw.iter_mut().zip(v.0).for_each(|(r, x)| *r = from_tower(x));
+                    *v = self.load(self.folds(s - 1) + l * met);
+                    raw.iter_mut().zip(v.words()).for_each(|(r, x)| *r = from_tower(*x));
                     met += 1;
                 } else {
-                    raw.copy_from_slice(self.c.get(self.proof + at..self.proof + at + 5).ok_or(Refused::Length)?);
+                    raw.copy_from_slice(self.c.get(self.proof + at..self.proof + at + l).ok_or(Refused::Length)?);
                     *v = self.value(self.proof + at);
-                    at += 5;
+                    at += l;
                 }
             }
             self.set(5, met);
-            digest = self.h.keccak256_slices(&[&head, bytes(&raw[..5 * width])]);
+            digest = self.h.keccak256_slices(&[&head, bytes(&raw[..l * width])]);
         }
         let to = self.digests() + 4 * q;
         for i in 0..4 {
@@ -903,32 +1135,30 @@ impl<'a, H: Keccak256Oracle> Machine<'a, H> {
         // The folds: `lo + (x + alpha + beta y) (lo + hi)`, at the points under this place.
         let first: usize = (0..s).map(|s| self.stage_vars(s)).sum();
         for t in 0..vars {
-            let row = self.factors + 5 * FACTOR_VARS * (first + t);
+            let row = self.factors + l * FACTOR_VARS * (first + t);
             let half = width >> (t + 1);
             let low = vars - 1 - t;
-            let mut f = [Ext5::ZERO; 16];
+            let mut f = [F::ZERO; 16];
             f[0] = self.load(row);
             let mut j = place;
             let mut bit = low;
             while j != 0 {
                 if j & 1 == 1 {
-                    f[0] ^= self.load(row + 5 + 5 * bit);
+                    f[0] ^= self.load(row + l + l * bit);
                 }
                 j >>= 1;
                 bit += 1;
             }
             for b in 0..low {
-                let x = self.load(row + 5 + 5 * b);
+                let x = self.load(row + l + l * b);
                 for u in 0..1 << b {
                     f[u | 1 << b] = f[u] ^ x;
                 }
             }
             if s == 0 && t == 0 {
                 for u in 0..half {
-                    let [lo, d, ..] = v[u].0;
-                    let mut x = times(&PreMulGf64::new(GF2_64(d)), &f[u]);
-                    x.0[0] ^= lo;
-                    v[u] = x;
+                    let (lo, d) = (raw[2 * u], raw[2 * u + 1]);
+                    v[u] = f[u].mul_pre_gf64(&PreMulGf64::new(GF2_64(d))) ^ F::from_gf64(GF2_64(lo));
                 }
             } else {
                 for u in 0..half {
@@ -937,7 +1167,7 @@ impl<'a, H: Keccak256Oracle> Machine<'a, H> {
                 }
             }
         }
-        let to = self.folds(s) + 5 * q;
+        let to = self.folds(s) + l * q;
         self.store(to, &v[0]);
         self.set(2, at);
         Ok(())
@@ -967,6 +1197,11 @@ impl<'a, H: Keccak256Oracle> Machine<'a, H> {
                 }
                 self.set(1, 0);
                 self.c[c::PHASE] = FINAL;
+                return Ok(());
+            }
+            // A sibling a node at most.
+            if self.at(2) + 4 * n > self.there && self.there != self.c[c::PROOF] as usize {
+                self.spent = true;
                 return Ok(());
             }
             if !self.take(price::HASH * n as u64) {
@@ -1001,7 +1236,7 @@ impl<'a, H: Keccak256Oracle> Machine<'a, H> {
 
     /// `AT + 1`: queries done; `AT + 3`: queries of the last stage.
     fn last(&mut self) -> Step {
-        let vars = self.key[k::FINAL_VARS] as usize;
+        let (vars, l) = (self.key[k::FINAL_VARS] as usize, F::LIMBS);
         if vars > 6 {
             return Err(Refused::Key);
         }
@@ -1017,14 +1252,14 @@ impl<'a, H: Keccak256Oracle> Machine<'a, H> {
                 self.spent = true;
                 return Ok(());
             }
-            let cost = (1u64 << vars) * 1_350 + 500 + if q == 0 { 400 << vars } else { 0 };
+            let cost = (1u64 << vars) * (F::SCALED + 350) + 500 + if q == 0 { F::LOAD << vars } else { 0 };
             if !self.take(cost) {
                 return Ok(());
             }
             if q == 0 {
                 for i in 0..=1 << vars {
-                    let v = self.value(from + 5 * i);
-                    self.store(self.frob + 5 * i, &v);
+                    let v = self.value(from + l * i);
+                    self.store(self.frob + l * i, &v);
                 }
             }
             self.evaluate(s, q, vars)?;
@@ -1035,9 +1270,10 @@ impl<'a, H: Keccak256Oracle> Machine<'a, H> {
     /// `final_codeword_at`.
     #[inline(never)]
     fn evaluate(&self, s: usize, q: usize, vars: usize) -> Step {
+        let l = F::LIMBS;
         let mut place = self.c[self.places(s) + q];
         let first: usize = (0..=s).map(|s| self.stage_vars(s)).sum();
-        let mut v = [Ext5::ZERO; 32];
+        let mut v = [F::ZERO; 32];
         let point = |step: usize, j: u64| {
             let w = &self.key[self.key[k::STEPS] as usize + STEP_WORDS * step..][..STEP_WORDS];
             let (mut x, mut j, mut i) = (w[0] ^ j & 1, j >> 1, 1);
@@ -1050,26 +1286,26 @@ impl<'a, H: Keccak256Oracle> Machine<'a, H> {
         for t in 0..vars {
             let x = PreMulGf64::new(GF2_64(point(first + t, place)));
             for i in 0..1 << (vars - 1 - t) {
-                let (lo, hi) = if t == 0 { (self.load(self.frob + 10 * i), self.load(self.frob + 10 * i + 5)) } else { (v[2 * i], v[2 * i + 1]) };
-                v[i] = lo ^ times(&x, &hi);
+                let (lo, hi) = if t == 0 { (self.load(self.frob + 2 * l * i), self.load(self.frob + 2 * l * i + l)) } else { (v[2 * i], v[2 * i + 1]) };
+                v[i] = lo ^ hi.mul_pre_gf64(&x);
             }
             place >>= 1;
         }
         let x = PreMulGf64::new(GF2_64(point(first + vars, place)));
-        let high = times(&x, &self.load(self.frob + (5 << vars)));
-        if v[0] ^ high != self.load(self.folds(s) + 5 * q) {
+        let high = self.load(self.frob + (l << vars)).mul_pre_gf64(&x);
+        if v[0] ^ high != self.load(self.folds(s) + l * q) {
             return Err(Refused::Final);
         }
         Ok(())
     }
 }
 
-/// Add the product, before its nine evaluations are put together.
+/// Add the product, before its evaluations are put together.
 #[inline(always)]
-fn product(acc: &mut [u64; 9], a: &Ext5, b: &Ext5) {
-    let (a, b) = (ext5_forms(*a), ext5_forms(*b));
+fn product<F: Fe>(acc: &mut [u64; 9], a: &F, b: &F) {
+    let (a, b) = (a.forms(), b.forms());
     let mut i = 0;
-    while i < 9 {
+    while i < F::FORMS {
         acc[i] ^= gf64_mul(a[i], b[i]);
         i += 1;
     }
@@ -1085,11 +1321,6 @@ fn look<T: Copy>(s: &[T], i: usize) -> T {
     unsafe {
         *s.as_ptr().add(i)
     }
-}
-
-#[inline(always)]
-fn times(k: &PreMulGf64, x: &Ext5) -> Ext5 {
-    Ext5([k.mul_u64(x.0[0]), k.mul_u64(x.0[1]), k.mul_u64(x.0[2]), k.mul_u64(x.0[3]), k.mul_u64(x.0[4])])
 }
 
 /// Bit `u` of word `k` for bit `k` of word `u`.
@@ -1146,3 +1377,7 @@ fn scalar_at(key: &[u64], at: usize) -> &PreMulGf64 {
     // the tables, which on the chain ends the program.
     unsafe { &*w.as_ptr().cast() }
 }
+
+#[cfg(all(test, feature = "std"))]
+#[path = "machine_tests.rs"]
+mod tests;

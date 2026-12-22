@@ -437,13 +437,13 @@ impl PreMulGf64 {
 // product, interpolation on GF(4) folds the fourth coefficient into
 // the first. Reduction by Y³+Y+1 folds it into both first and second.
 #[inline(always)]
-fn ext3_forms(Ext3([a, b, c]): Ext3) -> [u64; 5] {
+pub(crate) fn ext3_forms(Ext3([a, b, c]): Ext3) -> [u64; 5] {
     let [p, q, r, s] = eval4([a, b, c, 0]);
     [p, q, r, s, c]
 }
 
 #[inline(always)]
-fn ext3_combine([a, b, c, d, top]: [u64; 5]) -> Ext3 {
+pub(crate) fn ext3_combine([a, b, c, d, top]: [u64; 5]) -> Ext3 {
     let [r, s, t, u] = interp4([a, b, c, d]);
     Ext3([r ^ u, s ^ u, t ^ top])
 }
