@@ -4,22 +4,22 @@
 import { ed25519 } from "@noble/curves/ed25519.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { base58ToBytes, base64ToBytes, bytesToHex, concatBytes, hexToBytes, readU64le, textBytes } from "../encoding";
-import { DEVNET_GENESIS, PROGRAM, VERIFIER } from "../pool5-deployment";
+import { genesisHash, programId, verifierId } from "../pool5-deployment";
 import pins from "../flows/service-pins.json";
-import { solanaDeployment } from "../site";
+import { lazy, solanaDeployment } from "../site";
 
-const { rpc: RPC, pool_id, payword_vk } = solanaDeployment();
-export const POOL_ID = hexToBytes(pool_id);
+export const poolId = lazy(() => hexToBytes(solanaDeployment().pool_id));
 export const POOL = pins.pool;
 // The account holding the registered PayWord key, written by the deployment.
 function vkAccount() {
+  const { payword_vk } = solanaDeployment();
   if (!payword_vk) throw Error("This deployment names no PayWord key account.");
   return payword_vk;
 }
 const VK_BYTES = 2_810_064;
 // Segmented SBF digest of the D12, 16-step circuit, unlike its flat host hash.
 export const PAYWORD_VK = hexToBytes("aec13b76f22bd2def69b255296540486b7cba8486d6e2242dd02ed4e7a04a3c6");
-const program = base58ToBytes(PROGRAM);
+const program = lazy(() => base58ToBytes(programId()));
 
 export function base58(bytes: Uint8Array): string {
   const alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
@@ -35,18 +35,18 @@ export function base58(bytes: Uint8Array): string {
 export function pda(...seeds: Uint8Array[]): { address: string; bump: number } {
   if (seeds.length > 15 || seeds.some(s => s.length > 32)) throw Error("Invalid PDA seeds.");
   for (let bump = 255; bump >= 0; --bump) {
-    const digest = sha256(concatBytes(...seeds, Uint8Array.of(bump), program, textBytes("ProgramDerivedAddress")));
+    const digest = sha256(concatBytes(...seeds, Uint8Array.of(bump), program(), textBytes("ProgramDerivedAddress")));
     try { ed25519.Point.fromBytes(digest, true); }
     catch { return { address: base58(digest), bump }; }
   }
   throw Error("Unable to derive a Pool5 address.");
 }
 
-const pool = pda(textBytes("drgpool5"), POOL_ID);
-const vault = pda(textBytes("drgpool5_vault"), POOL_ID, new Uint8Array(32));
-export const VAULT = vault.address;
+const pool = lazy(() => pda(textBytes("drgpool5"), poolId()));
+const vault = lazy(() => pda(textBytes("drgpool5_vault"), poolId(), new Uint8Array(32)));
+export const vaultAddress = () => vault().address;
 // The pool's ledger account, which every instruction appending to the pool names last.
-export const LEDGER = pda(textBytes("drgpool5_ledger"), POOL_ID).address;
+export const ledgerAddress = lazy(() => pda(textBytes("drgpool5_ledger"), poolId()).address);
 
 export function pause(ms: number, signal: AbortSignal) {
   signal.throwIfAborted();
@@ -64,7 +64,7 @@ async function request<T>(method: string, body: string, signal: AbortSignal): Pr
   const timeout = AbortSignal.timeout(10_000);
   let json;
   try {
-    const response = await fetch(RPC, {
+    const response = await fetch(solanaDeployment().rpc, {
       method: "POST", headers: { "content-type": "application/json" },
       redirect: "error", credentials: "omit", referrerPolicy: "no-referrer",
       signal: AbortSignal.any([signal, timeout]), body,
@@ -111,7 +111,7 @@ export async function rpc<T>(method: string, params: unknown[], signal: AbortSig
 }
 
 export async function checkGenesis(signal: AbortSignal) {
-  if (await rpc("getGenesisHash", [], signal) !== DEVNET_GENESIS) throw Error("Wrong Devnet genesis.");
+  if (await rpc("getGenesisHash", [], signal) !== genesisHash()) throw Error("Wrong Devnet genesis.");
 }
 
 export type Context<T> = { context: { slot: number }; value: T };
@@ -128,19 +128,19 @@ function has(bytes: Uint8Array, offset: number, value: Uint8Array) {
 // dreggference-wire/src/pool5.rs, pool5_off and Pool5AssetVault.
 export function validatePool(data: Uint8Array): void {
   const keys = [104, 136, 168, 200].map(i => bytesToHex(data.subarray(i, i + 32)));
-  if (pool.address !== POOL || data.length !== 10_128 || !has(data, 0, textBytes("DRGPOOL5")) ||
-      !has(data, 8, POOL_ID) || !has(data, 40, base58ToBytes(DEVNET_GENESIS)) ||
-      !has(data, 72, base58ToBytes(VERIFIER)) || !has(data, 168, PAYWORD_VK) ||
+  if (pool().address !== POOL || data.length !== 10_128 || !has(data, 0, textBytes("DRGPOOL5")) ||
+      !has(data, 8, poolId()) || !has(data, 40, base58ToBytes(genesisHash())) ||
+      !has(data, 72, base58ToBytes(verifierId())) || !has(data, 168, PAYWORD_VK) ||
       new Set(keys).size !== 4 || keys.includes("0".repeat(64)) ||
-      !has(data, 232, Uint8Array.of(12, pool.bump, 1, 0)) ||
+      !has(data, 232, Uint8Array.of(12, pool().bump, 1, 0)) ||
       new DataView(data.buffer, data.byteOffset).getUint32(236, true) > 4 ** 12) {
     throw Error("Unexpected D12 Devnet pool or PayWord key.");
   }
 }
 
 export function validateVault(data: Uint8Array): void {
-  if (data.length !== 104 || !has(data, 0, textBytes("DRGPVLT5")) || !has(data, 8, POOL_ID) ||
-      !has(data, 40, new Uint8Array(32)) || !has(data, 96, Uint8Array.of(0, vault.bump, 0, 0, 0, 0, 0, 0)) ||
+  if (data.length !== 104 || !has(data, 0, textBytes("DRGPVLT5")) || !has(data, 8, poolId()) ||
+      !has(data, 40, new Uint8Array(32)) || !has(data, 96, Uint8Array.of(0, vault().bump, 0, 0, 0, 0, 0, 0)) ||
       readU64le(data.subarray(72, 80)) !== readU64le(data.subarray(80, 88)) - readU64le(data.subarray(88, 96))) {
     throw Error("Invalid Devnet SOL vault.");
   }
@@ -162,7 +162,7 @@ export async function poolState(signal: AbortSignal, minSlot = 0, nullifier?: st
   await checkGenesis(signal);
   // One bank for the pool, native vault, executable flags and frozen VK header.
   // Refuse to pay the initial rent if the native vault is absent.
-  const addresses = [POOL, VAULT, PROGRAM, VERIFIER, vkAccount()];
+  const addresses = [POOL, vaultAddress(), programId(), verifierId(), vkAccount()];
   if (nullifier !== undefined) addresses.push(nullifier);
   const [accounts, rent] = await Promise.all([
     rpc<Context<Account[]>>("getMultipleAccounts", [
@@ -174,14 +174,14 @@ export async function poolState(signal: AbortSignal, minSlot = 0, nullifier?: st
   const slot = slotOf(accounts, minSlot);
   if (accounts.value.length !== addresses.length) throw Error("Incomplete Devnet response.");
   const [poolAccount, reserve, core, verifier, registration] = accounts.value;
-  const data = readAccount(poolAccount, PROGRAM, 10_128);
+  const data = readAccount(poolAccount, programId(), 10_128);
   validatePool(data);
-  const native = readAccount(reserve, PROGRAM, 104);
+  const native = readAccount(reserve, programId(), 104);
   validateVault(native);
   const liability = readU64le(native.subarray(72, 80));
   if (!reserve || !Number.isSafeInteger(reserve.lamports) || !Number.isSafeInteger(rent) || rent <= 0 ||
       BigInt(reserve.lamports) < liability + BigInt(rent)) throw Error("Underfunded SOL vault.");
-  const key = readAccount(registration, VERIFIER, VK_BYTES + 84);
+  const key = readAccount(registration, verifierId(), VK_BYTES + 84);
   const view = new DataView(key.buffer, key.byteOffset, key.length);
   if (core?.executable !== true || verifier?.executable !== true ||
       key.length < 84 || !has(key, 0, textBytes("WPRGVK01")) || !has(key, 40, PAYWORD_VK) ||

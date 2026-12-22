@@ -1,4 +1,5 @@
 // Local explorer, offline handout or read-only public smoke. No wallet calls.
+import "./pool5-network.mjs";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";

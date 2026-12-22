@@ -60,6 +60,12 @@ export function solanaDeployment(): SolanaDeployment {
   return site.solana;
 }
 
+/** `make`'s value, made at the first call. */
+export function lazy<T>(make: () => T): () => T {
+  let made: { value: T } | undefined;
+  return () => (made ??= { value: make() }).value;
+}
+
 /** The settlement recorded in `role` on this build's deployment, or undefined when it has none. */
 export function captured(role: CaptureRole): CaptureRecord | undefined {
   return site.captures?.captures[role];

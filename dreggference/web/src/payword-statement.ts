@@ -1,7 +1,7 @@
 import { keccak_256 } from "@noble/hashes/sha3.js";
 import { checkedReceipt, poolInfo, statement, type Account, type Tx } from "./coreceipt";
 import { base58ToBytes, bytesToHex as hex, concatBytes, textBytes } from "./encoding";
-import { PROGRAM, programAddress, type Deployment } from "./pool5-deployment";
+import { programId, programAddress, type Deployment } from "./pool5-deployment";
 
 function check(ok: unknown, message: string): asserts ok {
   if (!ok) throw Error(message);
@@ -12,7 +12,7 @@ function check(ok: unknown, message: string): asserts ok {
 export function inspectPayword(tx: Tx, p: Account, sig: string, active: Deployment) {
   const { meta, slot } = tx, m = tx.transaction.message, l = meta.loadedAddresses;
   const keys = [...m.accountKeys, ...(l?.writable ?? []), ...(l?.readonly ?? [])];
-  const calls = m.instructions.filter(i => keys[i.programIdIndex] === PROGRAM &&
+  const calls = m.instructions.filter(i => keys[i.programIdIndex] === programId() &&
     i.data.length <= 1800 && base58ToBytes(i.data)[0] === 102);
   if (!calls.length) return;
   const ix = calls[0]!, b = base58ToBytes(ix.data);
@@ -37,13 +37,13 @@ export function inspectPayword(tx: Tx, p: Account, sig: string, active: Deployme
   const view = new DataView(b.buffer, b.byteOffset, b.byteLength);
   const expiry = view.getBigUint64(129, true), settle = view.getBigUint64(137, true);
   check(nf.some(Boolean) && hex(base58ToBytes(marker)) ===
-    hex(programAddress(PROGRAM, textBytes("poolnull"), pool.id, nf)), "PayWord nullifier marker mismatch");
+    hex(programAddress(programId(), textBytes("poolnull"), pool.id, nf)), "PayWord nullifier marker mismatch");
   check((settle === 0n && payee.some(Boolean)) ||
     (settle === 1n && BigInt(slot) >= expiry && !payee.some(Boolean) && refund.some(Boolean)),
     "Invalid PayWord mode, expiry or output");
   const mode: "ticks" | "refund" = settle === 0n ? "ticks" : "refund";
   const token = ix.accounts.length === 8 ? base58ToBytes(key(7)) : new Uint8Array(32);
-  const binding = keccak_256(concatBytes(textBytes("DRGPAYW/SETTLE/v1"), base58ToBytes(PROGRAM),
+  const binding = keccak_256(concatBytes(textBytes("DRGPAYW/SETTLE/v1"), base58ToBytes(programId()),
     pool.id, pool.scope, b.slice(129, 145), base58ToBytes(key(4)), token, b.slice(145)));
   const words = concatBytes(b.slice(1, 33), pool.scope, b.slice(33, 145), binding);
   const expected = hex(receipt.slice(40, 72));

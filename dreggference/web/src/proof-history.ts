@@ -5,7 +5,7 @@ import { sha256 } from "@noble/hashes/sha2.js";
 import { base58ToBytes, base64ToBytes, bytesToHex as hex, hexToBytes, textBytes } from "./encoding";
 import { inspect, inspectTransfer, type Account, type Event, type Tx, type Step } from "./coreceipt";
 import { inspectPayword } from "./payword-statement";
-import { deployment, programAddress, VERIFIER, type Deployment } from "./pool5-deployment";
+import { deployment, programAddress, verifierId, type Deployment } from "./pool5-deployment";
 import { checkSignatures } from "./transaction-signature";
 import type { Archive } from "./stage";
 import { SITE, solanaDeployment, type CaptureRecord, type ProofKind } from "./site";
@@ -78,7 +78,7 @@ async function recover(ref: Reference, history: Event[], read: Reader["transacti
       "Inconsistent verifier balances or costs.");
     let phase = "";
     for (const [j, ix] of m.instructions.entries()) {
-      if (keys[ix.programIdIndex] !== VERIFIER) continue;
+      if (keys[ix.programIdIndex] !== verifierId()) continue;
       const a = ix.accounts.map(k => keys[k]!);
       const b = data[j]!;
       const signed = ix.accounts[0]! < m.header.numRequiredSignatures;
@@ -90,7 +90,7 @@ async function recover(ref: Reference, history: Event[], read: Reader["transacti
             "Stage initialization differs from the receipt.");
           writer = a[0]!;
           key = a[1]!;
-          const address = programAddress(VERIFIER, textBytes("pq-zk-stage"), base58ToBytes(writer), b.slice(1, 33));
+          const address = programAddress(verifierId(), textBytes("pq-zk-stage"), base58ToBytes(writer), b.slice(1, 33));
           check(key && base58ToBytes(key).length === 32 && hex(address) === hex(base58ToBytes(stage)),
             "Invalid verifier key or stage address.");
           compact = b.length === 73;

@@ -4,7 +4,7 @@
 import { checkSignatures } from "./transaction-signature";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { base64ToBytes, bytesToBase64, bytesToHex, hexToBytes, textBytes } from "./encoding";
-import { deployment, DEVNET_GENESIS, PROGRAM, VERIFIER, type Deployment } from "./pool5-deployment";
+import { deployment, genesisHash, programId, verifierId, type Deployment } from "./pool5-deployment";
 import { indexedStatement, inspect, inspectTransfer, pathRoot,
   type Account, type Capture, type Event, type Tx } from "./coreceipt";
 import { inspectPayword } from "./payword-statement";
@@ -107,10 +107,10 @@ function encodeStage(p: ProofEvidence) {
 function payload({signature, data, proofs}: EvidenceBundle) {
   const {active, transaction, pool, path, leaf, paths} = data;
   const status = {
-    network: "solana-" + solanaDeployment().cluster, dreggfi_program_id: PROGRAM, dsig_verifier_program_id: VERIFIER,
+    network: "solana-" + solanaDeployment().cluster, dreggfi_program_id: programId(), dsig_verifier_program_id: verifierId(),
     pool_id: bytesToHex(active.id), pool_scope: active.scope, pool5_pda: active.address,
   };
-  return {schema, genesis: DEVNET_GENESIS, signature, status, transaction, pool, path, leaf, paths,
+  return {schema, genesis: genesisHash(), signature, status, transaction, pool, path, leaf, paths,
     proofs: proofs.map(encodeStage)};
 }
 export function encodeEvidence(bundle: EvidenceBundle) {
@@ -121,7 +121,7 @@ export async function decodeEvidence(input: string, signal?: AbortSignal): Promi
   check(input.length <= evidenceLimit, "Evidence file too large.");
   const doc = JSON.parse(input);
   const {sha256: checksum, ...body} = (doc.evidence ?? doc) as ReturnType<typeof payload> & {sha256: string};
-  check(body.schema === schema && body.genesis === DEVNET_GENESIS && signaturePattern.test(body.signature),
+  check(body.schema === schema && body.genesis === genesisHash() && signaturePattern.test(body.signature),
     "Expected a DreggFi proof JSON file from this build's Solana cluster.");
   check(hash(textBytes(JSON.stringify(body))) === checksum, "Evidence checksum mismatch.");
   const { signature, status, pool, transaction, paths, path, leaf } = body;

@@ -1,5 +1,5 @@
 import { DreggFiApi, configuredApiBase, explorerTransactionUrl, type JsonObject } from "./api";
-import { PROGRAM, VERIFIER, deployment } from "./pool5-deployment";
+import { programId, verifierId, deployment } from "./pool5-deployment";
 import { base58ToBytes } from "./encoding";
 import { joinSplitWithdrawal } from "./solana-chain";
 import pins from "./flows/service-pins.json";
@@ -7,7 +7,6 @@ import { leaseTokens, orderLimit, tokenPrice, watchWorker } from "./inference-of
 import type { Tx } from "./coreceipt";
 import { SITE, ethereumName, solanaAddressUrl, solanaDeployment, solanaName } from "./site";
 
-const rpcEndpoint = solanaDeployment().rpc;
 const signature = /^[1-9A-HJ-NP-Za-km-z]{86,88}$/;
 const amount = (value: number) => value.toLocaleString("en-US");
 const compact = (v: string) => v.slice(0,8) + "…" + v.slice(-7);
@@ -107,7 +106,7 @@ export function mountActivity(root:HTMLElement, network:boolean, target?:string)
   let workerWatch: ReturnType<typeof watchWorker> | undefined;
   const current=()=>!controller.signal.aborted;
   async function rpc<T>(method:string,params:unknown[]) {
-    const reply=await fetch(rpcEndpoint,{method:"POST",redirect:"error",credentials:"omit",referrerPolicy:"no-referrer",
+    const reply=await fetch(solanaDeployment().rpc,{method:"POST",redirect:"error",credentials:"omit",referrerPolicy:"no-referrer",
       signal:AbortSignal.any([controller.signal, AbortSignal.timeout(10000)]),
       headers:{"content-type":"application/json"},body:JSON.stringify({jsonrpc:"2.0",method,params,id:1})});
     if(!reply.ok) throw Error("Devnet HTTP "+reply.status);
@@ -238,7 +237,7 @@ export function mountActivity(root:HTMLElement, network:boolean, target?:string)
         const msg=tx.transaction.message;
         const loaded=tx.meta.loadedAddresses;
         const keys=loaded ? [...msg.accountKeys, ...loaded.writable, ...loaded.readonly] : msg.accountKeys;
-        const pool=msg.instructions.filter(i=>keys[i.programIdIndex]===PROGRAM && i.data.length<=6000 &&
+        const pool=msg.instructions.filter(i=>keys[i.programIdIndex]===programId() && i.data.length<=6000 &&
           i.accounts.some(index=>keys[index]===pins.pool)).map(i=>base58ToBytes(i.data));
         const codes=pool.map(data=>data[0]!).filter(i=>operations.has(i));
         const withdrawn=pool.some(data=>joinSplitWithdrawal(data)>0n);
@@ -340,7 +339,7 @@ export function mountActivity(root:HTMLElement, network:boolean, target?:string)
     try{
       const d=await api.status();
       if(!current())return;
-      if(deployment(d).address!==pins.pool || d.dsig_verifier_program_id!==VERIFIER)throw Error("Unknown pool");
+      if(deployment(d).address!==pins.pool || d.dsig_verifier_program_id!==verifierId())throw Error("Unknown pool");
       if(network){networkDetails(d);status.textContent="Reported by the relay at "+new Date().toLocaleTimeString();}
       else await showHistory(d);
     }catch{

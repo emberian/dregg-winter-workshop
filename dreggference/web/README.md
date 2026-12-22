@@ -140,7 +140,9 @@ kernel and escrow code hash on that chain. It pins the payment record by
 its SHA-256 (`scripts/site-deployment.ts`). A redeploy that changes any of
 these and not the others fails the site build. The header chip and `#network` name the
 deployment; a build without a chain's section shows no wallet or buyer for
-it, and `network: "local"` marks a build whose services run on loopback.
+it (`devnet.json` has no `solana` section since the Pool5 deployment was
+closed on 2026-12-22; the harnesses that replay Solana flows build from
+`../fixtures/network/pool5-devnet.json`), and `network: "local"` marks a build whose services run on loopback.
 
 * [Sepolia wallet](https://fi-demo.dregg.pro/#sepolia) deposits ETH using a
   direct account, recovers notes from public history, sends a private transfer,
@@ -715,11 +717,25 @@ The [gateway](../crates/dreggference-lease/src/bin/gateway.rs) serves the web bu
 
 Run `cargo test -p dreggference-lease --bin gateway --bin model-status --bin relay-guard` on Linux from the workspace root. These tests use temporary files, a copied `sleep` executable and loopback listeners. They need no deployed service, wallet or model.
 
-The [relay unit](ops/dreggfi-relay.service) expects `relay-guard` next to `dreggfi-devnetd`. Its `relay.sha256` must contain one GNU `sha256sum` entry for that daemon. To inspect the installation without starting a writer, run `./relay-guard --check` from the unit’s working directory with the same `--relayer-keypair` and `--bind` arguments as the unit. This checks the operator pin and file presence, then lists matching processes. The daemon validates the contents of the state and key files when it starts.
+The Solana relay and its unit were retired on 2026-12-22, when the Pool5 deployment on Devnet was closed. `dreggfi-devnetd serve` runs the relay of a described deployment, and `relay-guard --check` inspects an installation of it: `relay.sha256` must contain one GNU `sha256sum` entry for the daemon.
 
 On persvati install the [model-status binary](../crates/dreggference-lease/src/bin/model-status.rs) under `~/.local/lib/dreggfi-demo/` and [the user unit](ops/dreggfi-model.service) under `~/.config/systemd/user/`. It listens on 127.0.0.1:47922; `dreggfi-worker-reach@status` publishes it to the gateway. Configure `~/.config/dreggfi-demo/model.env` with the absolute pinned GGUF path in `DREGG_BONSAI_2B_GGUF` and a dedicated absolute demo heartbeat path in `DEMO_PUBLIC_STATUS`. Enable with `systemctl --user enable --now dreggfi-model`. Only a native client running a deliberately public demo should set `DREGG_INFERENCE_STATUS` to that same path. Never share a wallet journal or use a personal session. A stopped client should report offline or disappear from the display after 60 seconds.
 
 Check `/v1/status` for the Solana pool and current slot and `/v1/inference/status` for the independent model check. A file match makes no claim about an active worker, a funded lease or successful verification. The browser uses the native heartbeat for display only. The gateway carries no inference payloads.
+
+## Solana² wallet
+
+[wallet-ext](wallet-ext) is one Wallet Standard provider in two forms. `node wallet-ext/build.mjs`
+writes an unpacked Manifest V3 extension to `wallet-ext/dist` (load it at `chrome://extensions`);
+any Solana dApp then finds "Solana² PQ Wallet". A page of ours can call `installEmbedded()` from
+`wallet-ext/src/embedded.ts` instead, which needs no extension and gives way to it when it is there.
+Both sign Solana messages and transactions for Devnet and local networks only, and legs and key
+handovers of SolanaSquared accounts with ML-DSA-65 (`solanasquared:signPqLeg`), making each digest
+from the typed statement themselves. `solanasquared:verifyZodaLight` reads a batch header and passes
+its 144-byte commitment to a verifier the page supplies; without one it rejects. The seed is a
+test-network key, stored unencrypted. `NODE_PATH=~/tools/playwright/node_modules node
+wallet-ext/check.mjs` drives both forms in Chromium, and `solana_squared_wallet_ext` in
+`panzk-zkvm` checks the signatures with the receiver's code.
 
 ## Protocol explorer
 

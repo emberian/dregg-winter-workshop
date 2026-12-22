@@ -11,7 +11,7 @@ const bytes = hex => Buffer.from(hex, "hex");
 const word = n => {const b = Buffer.alloc(8); b.writeBigUInt64LE(BigInt(n)); return b;};
 const hex = data => Buffer.from(data).toString("hex");
 try {
-  const { POOL_ID, PAYWORD_VK, pda } = await server.ssrLoadModule("/src/buyer/funding-chain.ts");
+  const { poolId, PAYWORD_VK, pda } = await server.ssrLoadModule("/src/buyer/funding-chain.ts");
   for (const count of [1, 2, 3, 4]) {
     const nullifiers = [], competitor = count === 2;
     const {prefix, grant} = await simulatePayment(server, count, {
@@ -28,7 +28,7 @@ try {
     assert.equal(r.expiry_slot, "1012000");
     assert.equal(r.scope, "704a8d9fd26d31b68595ca13470485450f9576e586709dfe8016873750bd6034");
     assert.equal(r.payee_owner_root, PAYEE);
-    assert.equal(r.pool_id, hex(POOL_ID));
+    assert.equal(r.pool_id, hex(poolId()));
     assert.equal(r.payword_vk, hex(PAYWORD_VK));
     assert.equal(bytes(buyer.ek_1024).length, 1568);
     assert.equal(bytes(buyer.dir_id).length, 32);
@@ -51,7 +51,7 @@ try {
     assert.equal(opening.siblings.length, 12);
     assert.ok(opening.siblings.every(row => row.length === 3 && row.every(s => bytes(s).length === 32)));
     const nf = hash("DRGNF5\x01", key, leaf, word(opening.index), bytes(r.scope));
-    assert.equal(nullifiers.at(-1), pda(Buffer.from("poolnull"), POOL_ID, nf).address);
+    assert.equal(nullifiers.at(-1), pda(Buffer.from("poolnull"), poolId(), nf).address);
     if (competitor) assert.equal(new Set(nullifiers).size, 2);
     assert.deepEqual(Buffer.from(prefix), Buffer.concat([seed,bytes(r.scope),leaf,worker,refund,payRoot,
       word(ticks),word(1),word(r.expiry_slot),word(1_000_001)]));
@@ -99,7 +99,7 @@ async function browserStorage() {
         const {VaultWasm} = await import("/src/vault.ts");
         const {fundingFixture} = await import("/src/buyer/funding-fixture.ts");
         const {base58ToBytes} = await import("/src/encoding.ts");
-        const {PROGRAM} = await import("/src/pool5-deployment.ts");
+        const {programId} = await import("/src/pool5-deployment.ts");
         const key = await (create ? createHardwarePasskey() : unlockHardwarePasskey());
         const store = await paymentStorage(key.prf);
         const vault = await VaultWasm.load({threads:create ? 1 : 2});
@@ -108,7 +108,7 @@ async function browserStorage() {
         key.prf.fill(0);
         const word = n => new Uint8Array(32).fill(n);
         const {note} = await vault.paywordLease(fundingFixture().pool, {
-          program:base58ToBytes(PROGRAM), buyer:ownerRoot, worker:word(8), ticks:12, expiry:12001,
+          program:base58ToBytes(programId()), buyer:ownerRoot, worker:word(8), ticks:12, expiry:12001,
           seed:word(1), secret:word(2), salt:new Uint8Array(24).fill(3),
         });
         await vault.clear();
@@ -153,10 +153,10 @@ async function closes({nf, root, slot, marker, grant, read}) {
   const { base58ToBytes } = await server.ssrLoadModule("/src/encoding.ts");
   const { statement } = await server.ssrLoadModule("/src/coreceipt.ts");
   const { POOL, base58 } = await server.ssrLoadModule("/src/buyer/funding-chain.ts");
-  const { VERIFIER, PROGRAM } = await server.ssrLoadModule("/src/pool5-deployment.ts");
+  const { verifierId, programId } = await server.ssrLoadModule("/src/pool5-deployment.ts");
   const payer = randomBytes(32), recipient = bytes(r.payee_owner_root);
   const keys = [base58(ed25519.getPublicKey(payer)), base58(randomBytes(32)), POOL, marker, base58(recipient),
-    VERIFIER,"11111111111111111111111111111111",PROGRAM];
+    verifierId(),"11111111111111111111111111111111",programId()];
   const recent = randomBytes(32);
   const zero = Buffer.alloc(32);
   for (const paid of [0, 1, Number(r.max_ticks), -1]) {
@@ -183,7 +183,7 @@ async function closes({nf, root, slot, marker, grant, read}) {
       }},
       meta:{err:null,preBalances:[0,10,0,0],postBalances:[0,0,0,1],
         innerInstructions:[{index:0,instructions:[{programIdIndex:5,accounts:[0,1],data:"8"}]}],
-        logMessages:["Program return: "+VERIFIER+" "+receipt.toString("base64")]},
+        logMessages:["Program return: "+verifierId()+" "+receipt.toString("base64")]},
     };
     assert.deepEqual(await read(tx), paid < 0 ? undefined :
       {signature:sig, paidTicks:paid, refundLamports:amount});
@@ -191,7 +191,7 @@ async function closes({nf, root, slot, marker, grant, read}) {
     assert.equal(await read(tx), undefined);
     tx.transaction.message.recentBlockhash = base58(recent);
     receipt[40] ^= 1;
-    tx.meta.logMessages[0] = "Program return: "+VERIFIER+" "+receipt.toString("base64");
+    tx.meta.logMessages[0] = "Program return: "+verifierId()+" "+receipt.toString("base64");
     assert.equal(await read(tx), undefined);
   }
 }

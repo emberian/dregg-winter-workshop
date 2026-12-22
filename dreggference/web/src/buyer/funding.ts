@@ -3,9 +3,9 @@
 import { ed25519 } from "@noble/curves/ed25519.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { asArrayBuffer, base58ToBytes, bytesToBase64, bytesToHex, concatBytes, readU64le, textBytes } from "../encoding";
-import { PROGRAM } from "../pool5-deployment";
-import { base58, checkGenesis, type Context, LEDGER, pause, POOL, poolState, rpc, slotOf, UncertainSend, VAULT } from "./funding-chain";
-export { PAYWORD_VK, POOL, POOL_ID, VAULT, pda, poolState, rpc, validatePool, validateVault } from "./funding-chain";
+import { programId } from "../pool5-deployment";
+import { base58, checkGenesis, type Context, ledgerAddress, pause, POOL, poolState, rpc, slotOf, UncertainSend, vaultAddress } from "./funding-chain";
+export { PAYWORD_VK, POOL, poolId, vaultAddress, pda, poolState, rpc, validatePool, validateVault } from "./funding-chain";
 
 export const MAX_FEE = 5_000;
 const chain = "solana:devnet";
@@ -45,8 +45,8 @@ function message(payer: Uint8Array, hash: string, note: Uint8Array) {
   const blockhash = typeof hash === "string" && hash.length <= 44 ? base58ToBytes(hash) : new Uint8Array();
   if (blockhash.length !== 32) throw Error("Invalid Devnet blockhash.");
   return concatBytes(
-    Uint8Array.of(1, 0, 3, 6), payer, base58ToBytes(VAULT), base58ToBytes(POOL),
-    new Uint8Array(32), base58ToBytes(LEDGER), base58ToBytes(PROGRAM), blockhash,
+    Uint8Array.of(1, 0, 3, 6), payer, base58ToBytes(vaultAddress()), base58ToBytes(POOL),
+    new Uint8Array(32), base58ToBytes(ledgerAddress()), base58ToBytes(programId()), blockhash,
     Uint8Array.of(1, 5, 5, 0, 2, 1, 3, 4, 0x89, 1), // one instruction, 137 bytes (shortvec)
     Uint8Array.of(97), note, Uint8Array.of(0),
   );

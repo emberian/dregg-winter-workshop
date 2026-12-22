@@ -106,9 +106,10 @@ export function mountDesk(root: HTMLElement): () => void {
   }
 
   // Objects on the bench.
-  const wallet = tile("Wallet", "wallet", "#wallet", "Hold test tokens as encrypted notes and pay with a proof your browser makes.", "live");
+  const walletHref = !sol && eth ? "#sepolia" : "#wallet";
+  const wallet = tile("Wallet", "wallet", walletHref, "Hold test tokens as encrypted notes and pay with a proof your browser makes.", "live");
   wallet.body.append(h("div", { class: "bn-row" },
-    h("a", { class: "bn-key", "data-kind": "primary", href: "#wallet" }, "Open wallet"),
+    h("a", { class: "bn-key", "data-kind": "primary", href: walletHref }, "Open wallet"),
     sol ? h("a", { class: "bn-key", "data-kind": "quiet", href: "#faucet" }, "Get test tokens →") : null));
 
   const names = tile("Names", "names", "#names", "Claim a name without revealing it to the directory, and look one up without revealing which.", "local");
@@ -136,10 +137,11 @@ export function mountDesk(root: HTMLElement): () => void {
   });
   agent.body.append(epoch.el, mailForm);
 
-  const inference = tile("Inference", "compute", "#buy", "Run a small open model here and pay a worker for the matrix products, on encrypted data.", "live");
+  const buyHref = sol ? "#buy" : "#buy/native";
+  const inference = tile("Inference", "compute", buyHref, "Run a small open model here and pay a worker for the matrix products, on encrypted data.", "live");
   const offerFacts = h("div", {});
   inference.body.append(offerFacts, h("div", { class: "bn-row" },
-    h("a", { class: "bn-key", "data-kind": "primary", href: "#buy" }, "Buy tokens"),
+    h("a", { class: "bn-key", "data-kind": "primary", href: buyHref }, "Buy tokens"),
     h("a", { class: "bn-key", "data-kind": "quiet", href: "#image/inference" }, "Follow one token →")));
 
   const interchain = tile("Interchain", "interchain", "#interchain", "A payment on one chain becomes an effect on the other, with evidence a browser can check.", "recorded");

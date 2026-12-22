@@ -1,6 +1,6 @@
 // Same-origin, read-only tour of the navigation. Pass a running preview or the
 // public site; with no argument it serves this tree with Vite. The expected
-// tab labels are those of the default devnet network description.
+// tab labels are those of the default devnet description, which names no Solana deployment.
 import {createRequire} from "node:module";
 import {existsSync,readFileSync} from "node:fs";
 import assert from "node:assert/strict";
@@ -81,7 +81,7 @@ try {
   assert.deepEqual(await nav.locator("a").allTextContents(),order);
   assert.deepEqual(await nav.locator("a").evaluateAll(a=>a.map(e=>e.dataset.section)),
     ["wallet","names","grants","agent","inference","interchain","proofs"]);
-  const home=["#wallet","#names","#grants","#agent","#buy","#interchain","#proofs"];
+  const home=["#sepolia","#names","#grants","#agent","#buy/native","#interchain","#proofs"];
   assert.deepEqual(await nav.locator("a").evaluateAll(a=>a.map(e=>e.getAttribute("href"))),home);
   // Each object tile on the Desk opens the page its navigation entry opens.
   const tiles=await page.locator(".dk-tile").evaluateAll(t=>t.map(e=>[e.getAttribute("aria-label"),e.querySelector("header a").getAttribute("href")]));
@@ -90,13 +90,13 @@ try {
 
   // Every section's tab strip, opened at one of its tabs.
   const strips={
-    Wallet:["Solana Devnet","Ethereum Sepolia","Solana activity","Ethereum activity","Experiments","Recorded payments","Deployment"],
+    Wallet:["Ethereum Sepolia","Ethereum activity","Experiments","Recorded payments","Deployment"],
     Names:["Directory","Sealed messages"],
     Grants:["Grant bench","Recorded delegation","Blind frames"],
     Agent:[],
-    Inference:["Solana Devnet","Ethereum Sepolia","On your machine","Action gate","Walkthrough","Under the hood","Recorded purchases"],
+    Inference:["Ethereum Sepolia","On your machine","Action gate","Walkthrough","Under the hood","Recorded purchases"],
     Interchain:["Journeys","Chain finality","Recorded events"],
-    Proofs:["Gallery","Solana transaction","Ethereum proofs","Receipt","Walkthroughs","Prove something","All recorded runs","Recovery cases"],
+    Proofs:["Gallery","Ethereum proofs","Receipt","Walkthroughs","Prove something","All recorded runs","Recovery cases"],
   };
   await page.goto(new URL("?task=network",site).href);
   assert.deepEqual(await arrive("","pool"),{hash:"",section:"Wallet",tab:"Deployment",tabs:strips.Wallet,view:["pool"]});
@@ -129,7 +129,10 @@ try {
     ["#lab/naming","#names","names","Names","Directory"],
     ["#lab/poa","#agent","agent","Agent",null],
     ["#activity/receipts","#verify","receipt","Proofs","Receipt",".receipt-hub"],
-    ["#ai","#buy","compute","Inference","Solana Devnet"],
+    ["#wallet","#sepolia","ethereum-wallet","Wallet","Ethereum Sepolia"],
+    ["#activity","#activity/ethereum","pool","Wallet","Ethereum activity"],
+    ["#explorer","#proofs","proofs","Proofs","Gallery"],
+    ["#ai","#buy/native","compute","Inference","On your machine"],
     ["#ai/ethereum","#buy/ethereum","compute","Inference","Ethereum Sepolia"],
     ["#protocol/interchain/sol-eth-paid/finality","#verify/finality","finality","Interchain","Chain finality"],
     ["#protocol/interchain/sol-eth-paid/finality/mainnet","#verify/finality/mainnet","finality","Interchain","Chain finality"],
@@ -251,6 +254,6 @@ try {
   await page.locator("#df-jump").waitFor({state:"hidden"});
   assert.deepEqual(errors,[]);
   console.log("Relay and lab calls answered 503:",[...services].sort().join(", "));
-  console.log("Desk, 7 sections and their tabs, "+tiles.length+" Desk tiles, 9 old addresses, 5 experiments, "+runs.length+
+  console.log("Desk, 7 sections and their tabs, "+tiles.length+" Desk tiles, 12 old or absent addresses, 5 experiments, "+runs.length+
     " recorded runs and 6 old run addresses under their sections, 10 cases, Find shortcuts and searches, back/forward and 17 header widths passed");
 } finally {await browser?.close();await server?.close()}

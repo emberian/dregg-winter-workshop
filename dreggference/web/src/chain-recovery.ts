@@ -1,4 +1,4 @@
-import { PROGRAM } from "./pool5-deployment";
+import { programId } from "./pool5-deployment";
 import { pool5JoinSplitMemoHash } from "./pool5-discovery";
 import { base58ToBytes, base64ToBytes, bytesToHex, readU64le, unpackFields } from "./encoding";
 import type { DiscoveredNote, VaultWasm } from "./vault";
@@ -36,7 +36,7 @@ function programEvents(logs: readonly string[]): Uint8Array[][] {
   const ours: boolean[] = [];
   const events: Uint8Array[][] = [];
   for (const line of logs) {
-    if (line.startsWith("Program ") && line.includes(" invoke [")) { ours.push(line.startsWith(`Program ${PROGRAM} invoke [`)); continue; }
+    if (line.startsWith("Program ") && line.includes(" invoke [")) { ours.push(line.startsWith(`Program ${programId()} invoke [`)); continue; }
     if (line.startsWith("Program ") && (line.endsWith(" success") || line.includes(" failed"))) { ours.pop(); continue; }
     if (line.startsWith("Program data: ") && ours.at(-1)) events.push(line.slice(14).split(" ").map(base64ToBytes));
   }
@@ -82,7 +82,7 @@ export async function readPoolHistory(pool: string, progress: (read: number) => 
       const loaded = tx.meta.loadedAddresses;
       const keys = [...tx.transaction.message.accountKeys, ...(loaded?.writable ?? []), ...(loaded?.readonly ?? [])];
       for (const ix of tx.transaction.message.instructions) {
-        if (keys[ix.programIdIndex] !== PROGRAM) continue;
+        if (keys[ix.programIdIndex] !== programId()) continue;
         const data = base58ToBytes(ix.data);
         if (data[0] === 97 && data.length === 1 + NOTE_LEN + 1) deposits.push(data.slice(1, 1 + NOTE_LEN));
         // Opcode 98 with a memo hash: a swap's change pair after its order commitment.

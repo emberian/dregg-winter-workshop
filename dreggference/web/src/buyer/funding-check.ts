@@ -3,7 +3,7 @@
 // Replays published one- and two-token reservations (docs/notes/fi-operations.md).
 // No key material, live wallet, or network. Run in a fresh Node process.
 import { base58ToBytes, base64ToBytes, bytesToBase64 } from "../encoding";
-import { DEVNET_GENESIS, VERIFIER } from "../pool5-deployment";
+import { genesisHash, verifierId } from "../pool5-deployment";
 import { fundingFixture } from "./funding-fixture";
 import { confirmDeposit, depositStatus, poolState, sessionWallet, wallets } from "./funding";
 
@@ -30,13 +30,13 @@ const currentWire = () => base64ToBytes(mode === "cancel" ? earlierWire : wire);
 const context = (value: unknown) => ({ context: { slot }, value });
 function result(method: string, params: unknown[]) {
   switch (method) {
-    case "getGenesisHash": return mode === "genesis" ? "wrong" : DEVNET_GENESIS;
+    case "getGenesisHash": return mode === "genesis" ? "wrong" : genesisHash();
     case "getMultipleAccounts": {
       const addresses = params[0] as string[];
       check(addresses[4] === "2RZFKaLtZShjLWHon9o3vGgkQhk4tp2HV8rSKjq1AdE9", "VK address");
       const extra = addresses.length === 6 && mode !== "truncated" ? [mode === "spent" ? {} : null] : [];
       return context([account(pool), mode === "rent" ? null : account(vault), { executable: true },
-        { executable: true }, account(vk, VERIFIER, 2_810_148), ...extra]);
+        { executable: true }, account(vk, verifierId(), 2_810_148), ...extra]);
     }
     case "getMinimumBalanceForRentExemption": return params[0] === 104 ? 597_400 : 329_600;
     case "getBalance": return context(mode === "short" ? 334_607 : 334_608);

@@ -447,3 +447,4 @@ hiding-memory	dsig-slab	lib	-	zk::tests::the_opening_makes_the_committed_words_a
 hiding-memory	panzk-zkvm	lib	-	pancake_weld::	light	-	-
 hiding-memory	panzk-zkvm	lib	-	proof_compiler::tests::half_a	heavy	-	-
 mag-router	dsig-slab	lib	-	twist::one_hot::tests	light	-	-
+ssq-wallet-ext	panzk-zkvm	test:solana_squared_wallet_ext	-	the_browser_wallet	light	-	-

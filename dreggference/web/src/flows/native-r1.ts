@@ -1,4 +1,3 @@
-import "../native-r1.css";
 import { r1Rows } from "./native-r1-plan";
 import { checkDelivery, settlementSummary, verifyReceipt, type Delivery, type Envelope, type Receipt } from "./native-r1-receipt";
 import { exampleKey } from "./native-r1-pin";

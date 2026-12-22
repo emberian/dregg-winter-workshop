@@ -22,39 +22,33 @@ const ORIGIN: &str = "https://fi-demo.dregg.pro";
 const MODEL: &str = "36061ad406df8a4903a6db005be350c50fabfaf717f9ef0acf4b76adcd9929fa";
 const SEPOLIA: u64 = 11_155_111;
 const PINS: &str = include_str!("../../../../web/src/flows/service-pins.json");
+#[cfg(not(test))]
 const NETWORK: &str = include_str!("../../../../web/ops/network/devnet.json");
+#[cfg(test)]
+const NETWORK: &str = include_str!("../../../../fixtures/network/pool5-devnet.json");
 const ETH_PINS: &str = include_str!("../../../../web/src/flows/eth-service-pins.json");
 const MANIFEST: &[u8] = include_bytes!("../../../../web/public/ethereum-deployment.json");
 const PREFLIGHT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../scripts/fi-pool-preflight.mjs");
-const HOSTS: [(&str, &str, &[&str]); 3] = [
+const HOSTS: [(&str, &str, &[&str]); 2] = [
     (
         "dregg-workhorse",
         "systemctl",
         &[
             "dreggfi-demo-gateway",
             "dreggfi-lab",
-            "dreggfi-reach-dial@bonsai",
             "dreggfi-reach-dial@bonsai-eth",
             "dreggfi-reach-dial@status",
             "dreggfi-eth-activity.timer",
         ],
     ),
     (
-        "hbox",
-        "systemctl --user",
-        &["dreggfi-relay", "dreggfi-sponsor", "dreggfi-sponsor-reach"],
-    ),
-    (
         "persvati",
         "systemctl --user",
         &[
             "dreggfi-model",
-            "dreggfi-bonsai",
             "dreggfi-bonsai-eth",
-            "dreggfi-worker-reach@bonsai",
             "dreggfi-worker-reach@bonsai-eth",
             "dreggfi-worker-reach@status",
-            "dreggfi-worker-reach@sponsor",
         ],
     ),
 ];
@@ -356,10 +350,8 @@ fn main() -> ExitCode {
     let (agent, pins, eth, manifest) = (&agent, &pins, &eth, &manifest);
 
     let mut jobs: Vec<Job> = vec![
-        ("wallet relay".into(), Box::new(move || Ok(wallet(&get(agent, "/v1/status")?, pins)))),
         ("lab catalog".into(), Box::new(move || Ok(catalog(&get(agent, "/v1/lab/catalog")?)))),
         ("model reporter".into(), Box::new(move || Ok(model(&get(agent, "/v1/inference/status")?, now())))),
-        ("Solana offer".into(), Box::new(move || Ok(offer(&get(agent, "/v1/inference/offer")?, pins, now())))),
         (
             "Sepolia feed".into(),
             Box::new(move || {
@@ -370,6 +362,11 @@ fn main() -> ExitCode {
         ),
         ("Sepolia offer".into(), Box::new(move || Ok(offer(&get(agent, "/v1/eth/inference/offer")?, eth, now())))),
     ];
+    // The relay and the Solana worker belong to a described Pool5 deployment.
+    if pool_id().is_some() {
+        jobs.push(("wallet relay".into(), Box::new(move || Ok(wallet(&get(agent, "/v1/status")?, pins)))));
+        jobs.push(("Solana offer".into(), Box::new(move || Ok(offer(&get(agent, "/v1/inference/offer")?, pins, now())))));
+    }
     if hosts {
         for (host, ctl, units) in HOSTS {
             jobs.push((

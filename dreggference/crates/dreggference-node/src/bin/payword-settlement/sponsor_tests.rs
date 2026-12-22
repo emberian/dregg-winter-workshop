@@ -19,10 +19,10 @@ use std::{
 
 const OWNER: [u8; 32] = [0x12; 32];
 
-/// The deployment of the committed Devnet description.
+/// The deployment of the Pool5 fixture description.
 fn deployment() -> Deployment {
     let path =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../web/ops/network/devnet.json");
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/network/pool5-devnet.json");
     Deployment::from_description(
         &dreggference_node::network::Description::read(&path, None).unwrap(),
     )

@@ -760,8 +760,8 @@ mod tests {
     }
 
     #[test]
-    fn shipped_devnet_description_selects_the_chain_clock_and_registry() {
-        let devnet = shipped("devnet.json", Some("/run/fi")).unwrap();
+    fn a_pool5_description_selects_the_chain_clock_and_registry() {
+        let devnet = shipped("../../../fixtures/network/pool5-devnet.json", Some("/run/fi")).unwrap();
         assert_eq!(devnet.network, "devnet");
         assert!(
             matches!(devnet.clock_spec, ClockSpec::Solana { refresh } if refresh == Duration::from_millis(2000))

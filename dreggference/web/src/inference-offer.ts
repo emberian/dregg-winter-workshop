@@ -2,7 +2,7 @@ import { DreggFiApi, type JsonObject } from "./api";
 import pins from "./flows/service-pins.json";
 import type { EthPins } from "./buyer/eth-pins";
 import { bytesToHex } from "./encoding";
-import { POOL_ID } from "./buyer/funding-chain";
+import { poolId } from "./buyer/funding-chain";
 import { verifyOffer, type VerifiedOffer } from "./buyer/registry-offer";
 
 export const serviceSite = "https://fi-demo.dregg.pro";
@@ -81,7 +81,7 @@ function acceptsTerms(o: VerifiedOffer, s: ServicePins) {
   if ("chain_id" in s)
     return common && o.settlement === "ethereum" && o.chain_id === s.chain_id && o.p12 === s.p12 &&
       (s.early_ticks === undefined || o.early_ticks === s.early_ticks);
-  return common && o.settlement === "solana-pool5" && o.pool === bytesToHex(POOL_ID);
+  return common && o.settlement === "solana-pool5" && o.pool === bytesToHex(poolId());
 }
 
 // A negative report conveys public availability only. It never describes

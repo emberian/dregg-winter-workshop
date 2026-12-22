@@ -3,6 +3,7 @@
 // supervisor's OfferSigner, the program's account layouts, the SDK's addresses), whose own test
 // accepts its output through the verifier the vault module runs (`dw_verify_offer`). Set
 // OFFER_FIXTURE to a built `offer_fixture` to skip the cargo build.
+import "./pool5-network.mjs";
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -12,7 +13,7 @@ const web = fileURLToPath(new URL("..", import.meta.url));
 const repo = fileURLToPath(new URL("../../..", import.meta.url));
 
 /** The Solana section of the network description the site is built from (`VITE_DREGG_NETWORK`). */
-export function siteSolana(network = process.env.VITE_DREGG_NETWORK || "devnet") {
+export function siteSolana(network = process.env.VITE_DREGG_NETWORK) {
   const solana = JSON.parse(readFileSync(descriptionPath(web, network), "utf8")).solana;
   if (!solana?.program || !solana.genesis || !solana.rpc || !solana.pool_id)
     throw Error("The network description " + network + " has no Solana deployment.");

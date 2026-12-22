@@ -1,10 +1,9 @@
-import { PROGRAM } from "./pool5-deployment";
+import { programId } from "./pool5-deployment";
 import { base58ToBytes, base64ToBytes } from "./encoding";
 import { solanaDeployment } from "./site";
 
 // Reads the wallet makes from the deployment's public RPC itself, so that what it
 // shows about the pool and its own payouts does not rest on the relay.
-const rpcEndpoint = solanaDeployment().rpc;
 const EXECUTE_POOL5_JOINSPLIT = 103;
 const JOINSPLIT_BODY = 305;
 const WITHDRAW_OFFSET = 1 + 192;
@@ -33,7 +32,7 @@ interface PayoutTx {
 }
 
 async function rpc<T>(method: string, params: unknown[]): Promise<T | null> {
-  const reply = await fetch(rpcEndpoint, {
+  const reply = await fetch(solanaDeployment().rpc, {
     method: "POST", redirect: "error", credentials: "omit", referrerPolicy: "no-referrer",
     signal: AbortSignal.timeout(13_000), headers: { "content-type": "application/json" },
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
@@ -54,7 +53,7 @@ export async function chainPoolAccount(address: string): Promise<Uint8Array> {
     "getAccountInfo", [address, { encoding: "base64", commitment: "confirmed" }]);
   const value = info?.value;
   if (!value) throw new Error("The Devnet RPC has no account at the pinned Pool5 address.");
-  if (value.owner !== PROGRAM || value.data[1] !== "base64") throw new Error("The Pool5 account is not owned by the DreggFi program.");
+  if (value.owner !== programId() || value.data[1] !== "base64") throw new Error("The Pool5 account is not owned by the DreggFi program.");
   return base64ToBytes(value.data[0]);
 }
 
@@ -78,7 +77,7 @@ export async function chainPayout(signature: string, owner: string, mint: string
       const { accountKeys, instructions } = tx.transaction.message;
       const loaded = tx.meta.loadedAddresses;
       const keys = loaded ? [...accountKeys, ...loaded.writable, ...loaded.readonly] : accountKeys;
-      const declared = instructions.filter(ix => keys[ix.programIdIndex] === PROGRAM)
+      const declared = instructions.filter(ix => keys[ix.programIdIndex] === programId())
         .map(ix => joinSplitWithdrawal(base58ToBytes(ix.data))).filter(v => v > 0n);
       if (declared.length !== 1) throw new Error("The transaction holds no single Pool5 withdrawal.");
       const received = held(tx.meta.postTokenBalances, owner, mint) - held(tx.meta.preTokenBalances, owner, mint);

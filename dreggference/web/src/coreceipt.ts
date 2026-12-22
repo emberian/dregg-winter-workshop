@@ -1,5 +1,5 @@
-import { VERIFIER, PROGRAM, DEVNET_GENESIS, fundingBinding, type Deployment } from "./pool5-deployment";
-export { PROGRAM } from "./pool5-deployment";
+import { verifierId, programId, genesisHash, fundingBinding, type Deployment } from "./pool5-deployment";
+export { programId } from "./pool5-deployment";
 import { keccak_256 } from "@noble/hashes/sha3.js";
 import { turboshake256 } from "@noble/hashes/sha3-addons.js";
 import {
@@ -67,26 +67,26 @@ export type Capture = { transaction: Tx; pool: Account; history: Event[]; path: 
 export function poolInfo(p: Account, active: Deployment) {
   const b = base64(p.value.data[0]);
   check(
-    p.value.owner === PROGRAM &&
+    p.value.owner === programId() &&
       p.value.data[1] === "base64" &&
       b.length === 10128 &&
       hex(b.slice(0, 8)) === hex(text("DRGPOOL5")) &&
       b[232] === 12 && (b[234] === 1 || b[234] === 2) &&
-      hex(b.slice(40, 72)) === hex(base58(DEVNET_GENESIS)) &&
+      hex(b.slice(40, 72)) === hex(base58(genesisHash())) &&
       hex(b.slice(8, 40)) === hex(active.id) &&
-      hex(b.slice(72, 104)) === hex(base58(VERIFIER)),
+      hex(b.slice(72, 104)) === hex(base58(verifierId())),
     "Unexpected Pool5 deployment",
   );
   const count = new DataView(b.buffer).getUint32(236, true),
     offset = 1392 + 32 * (count % 208);
   return {
     address: active.address,
-    verifier: VERIFIER,
+    verifier: verifierId(),
     fundingKey: hex(b.slice(104, 136)),
     paywordKey: hex(b.slice(168, 200)),
     transferKey: hex(b.slice(200, 232)),
     id: b.slice(8, 40),
-    scope: keccak_256(cat(text("DRGPOOL5/SCOPE/v1"), base58(PROGRAM), b.slice(40, 72), b.slice(8, 40))),
+    scope: keccak_256(cat(text("DRGPOOL5/SCOPE/v1"), base58(programId()), b.slice(40, 72), b.slice(8, 40))),
     vk: hex(b.slice(136, 168)),
     root: hex(b.slice(offset, offset + 32)),
     count,
@@ -157,14 +157,14 @@ export function inspect(tx: Tx, p: Account, sig: string, active: Deployment) {
   );
   const keys = [...m.accountKeys, ...(l?.writable ?? []), ...(l?.readonly ?? [])];
   const ix = m.instructions,
-    at = ix.findIndex((i) => keys[i.programIdIndex] === PROGRAM && base58(i.data)[0] === 99);
+    at = ix.findIndex((i) => keys[i.programIdIndex] === programId() && base58(i.data)[0] === 99);
   const begin = ix[at],
     swap = ix[at + 1],
     second = ix[at + 2],
     paired = second && keys[second.programIdIndex] === TOKEN_2022,
     end = ix[at + (paired ? 3 : 2)];
   check(
-    at >= 0 && begin && end && swap && keys[end.programIdIndex] === PROGRAM,
+    at >= 0 && begin && end && swap && keys[end.programIdIndex] === programId(),
     "Expected a CoReceipt begin, single exchange or paired Token-2022 transfers, and settlement",
   );
   check(paired || keys[swap.programIdIndex] !== TOKEN_2022, "Expected both Token-2022 exchange transfers");
@@ -193,7 +193,7 @@ export function inspect(tx: Tx, p: Account, sig: string, active: Deployment) {
   // A funded fill has two verifier closes in program order. Refuse a
   // second return without the matching funding instruction and statement.
   const previous = ix[at - 1];
-  const funding = previous && keys[previous.programIdIndex] === PROGRAM &&
+  const funding = previous && keys[previous.programIdIndex] === programId() &&
     base58(previous.data)[0] === 98 ? previous : undefined;
   const prefix = "Program return: " + pool.verifier + " ";
   const logs = meta.logMessages.filter(s => s.startsWith(prefix));
@@ -262,7 +262,7 @@ export function inspect(tx: Tx, p: Account, sig: string, active: Deployment) {
   const binding = keccak_256(
     cat(
       text("DRGCOREC/FILL/v1"),
-      base58(PROGRAM),
+      base58(programId()),
       pool.id,
       pool.scope,
       app,
@@ -400,7 +400,7 @@ export function inspect(tx: Tx, p: Account, sig: string, active: Deployment) {
 export function inspectTransfer(tx: Tx, p: Account, sig: string, active: Deployment) {
   const { meta } = tx, m = tx.transaction.message, l = meta.loadedAddresses;
   const keys = [...m.accountKeys, ...(l?.writable ?? []), ...(l?.readonly ?? [])];
-  const calls = m.instructions.filter(i => keys[i.programIdIndex] === PROGRAM && base58(i.data)[0] === 103);
+  const calls = m.instructions.filter(i => keys[i.programIdIndex] === programId() && base58(i.data)[0] === 103);
   if (!calls.length) return;
   const ix = calls[0]!;
   const at = m.instructions.indexOf(ix);

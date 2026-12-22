@@ -50,7 +50,10 @@ const PINS: &str = include_str!("../../../../web/src/flows/service-pins.json");
 /// The deployment the site is built for: the registry program and cluster an offer must be
 /// enrolled in, the RPC the registry is read from, the Pool5 pool id and the serving root
 /// (`authority.serve_root`, which the owner writes when the market grant key exists).
+#[cfg(not(test))]
 const DESCRIPTION: &str = include_str!("../../../../web/ops/network/devnet.json");
+#[cfg(test)]
+const DESCRIPTION: &str = include_str!("../../../../fixtures/network/pool5-devnet.json");
 const OFFER_LIMIT: usize = 16384;
 /// Room for WebSocket ping and close frames; a tick reply is one byte.
 const CONTROL_LIMIT: usize = 125;

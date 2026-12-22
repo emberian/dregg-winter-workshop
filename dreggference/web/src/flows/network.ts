@@ -1,12 +1,12 @@
 // Network reference for the portable edition. No status probe or cached offer.
-import { PROGRAM, VERIFIER } from "../pool5-deployment";
+import { programId, verifierId } from "../pool5-deployment";
 import pins from "./service-pins.json";
 
 export function mountNetwork(root: HTMLElement) {
   const rows = [
     ["Network", pins.network],
-    ["Program", PROGRAM],
-    ["Verifier", VERIFIER],
+    ["Program", programId()],
+    ["Verifier", verifierId()],
     ["Pool", pins.pool],
     ["Operators", "Listed by the program's registry; each signed offer is checked against it"],
     ["Model", pins.model],

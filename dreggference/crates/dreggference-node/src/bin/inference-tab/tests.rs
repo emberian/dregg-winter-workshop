@@ -11,7 +11,7 @@ mod bank;
 #[test]
 fn deployment_pins_and_private_grants_are_checked() {
     let description = dreggference_node::network::Description::read(
-        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../web/ops/network/devnet.json"),
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/network/pool5-devnet.json"),
         None,
     )
     .unwrap();

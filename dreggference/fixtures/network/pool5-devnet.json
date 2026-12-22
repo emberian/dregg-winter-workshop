@@ -1,0 +1,42 @@
+{
+  "schema": "dreggfi-network/1",
+  "network": "devnet",
+  "solana": {
+    "rpc": "https://api.devnet.solana.com",
+    "genesis": "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG",
+    "program": "4wrNLFWSEBbQPbPRT6rJYJnd7aULW8V62YgtTBh9UW4a",
+    "verifier": "BjY7RhDXchJM1QKXgnzjV3WWU14EgBDBf9j9ubmTZ1PS",
+    "pool_id": "5b44915c71bb70797d952473313475f8e4a501cfdc8ca508d14c5358d21b047a",
+    "payword_vk": "2RZFKaLtZShjLWHon9o3vGgkQhk4tp2HV8rSKjq1AdE9"
+  },
+  "ethereum": {
+    "chain_id": 11155111,
+    "vault": "0x8461d91c0f17cfb7945646b4a911ad92f7bfef40",
+    "verifier": "0xba7a2b51f7d4ab932fa1822690d0767524007d93",
+    "inference_escrow": "0xddaae4ac5fc18a6710cd44b6b15d6eb23de051af"
+  },
+  "market": {
+    "ledger": {
+      "solana_pool5": {}
+    },
+    "clock": {
+      "solana": {
+        "refresh_ms": 2000
+      }
+    },
+    "schedule": {
+      "activation_slots": 150,
+      "slots_per_tick": 75,
+      "horizon_slots": 9000,
+      "skew_slots": 32
+    },
+    "roster": {
+      "registry": {
+        "min_bond": 1
+      }
+    },
+    "model": {
+      "registered": "ternary-bonsai-2-2b"
+    }
+  }
+}

@@ -1,3 +1,4 @@
+import "./pool5-network.mjs";
 import assert from "node:assert/strict";
 import { createServer } from "vite";
 const server = await createServer({ server: { middlewareMode: true, hmr: false } });

@@ -93,7 +93,7 @@ try {
   }
   // Keep the captured fill statement, but exercise the new verifier and
   // atomic op98 + 99/100 layout with an independently encoded funding receipt.
-  const { deployment, fundingBinding, VERIFIER } = await s.ssrLoadModule("/src/pool5-deployment.ts");
+  const { deployment, fundingBinding, verifierId } = await s.ssrLoadModule("/src/pool5-deployment.ts");
   const { base58ToBytes } = await s.ssrLoadModule("/src/encoding.ts");
   const active = deployment(status);
   for (const edit of [{pool_id:"01".repeat(32)}, {pool_scope:"02".repeat(32)},
@@ -105,11 +105,11 @@ try {
     pool_scope:Buffer.from(fill.pool.scope).toString("hex"),pool5_pda:fill.pool.address});
   const updated = structuredClone(pool);
   const accountBytes = Buffer.from(updated.value.data[0],"base64");
-  accountBytes.set(base58ToBytes(VERIFIER),72);
+  accountBytes.set(base58ToBytes(verifierId()),72);
   updated.value.data[0] = accountBytes.toString("base64");
   const funded = structuredClone(tx);
-  funded.meta.loadedAddresses.readonly[4] = VERIFIER;
-  funded.meta.logMessages = funded.meta.logMessages.map(s => s.replace(fill.pool.verifier, VERIFIER));
+  funded.meta.loadedAddresses.readonly[4] = verifierId();
+  funded.meta.logMessages = funded.meta.logMessages.map(s => s.replace(fill.pool.verifier, verifierId()));
   const stageIndex = funded.meta.postBalances.length;
   funded.meta.loadedAddresses.readonly.push(status.pool5_pda);
   funded.meta.postBalances.push(0);
@@ -143,7 +143,7 @@ try {
   const receipt98 = Buffer.from(fill.receipt,"hex");
   receipt98.set(accountBytes.subarray(104,136),8);
   receipt98.set(root98,40);
-  const log98 = () => "Program return: "+VERIFIER+" "+receipt98.toString("base64");
+  const log98 = () => "Program return: "+verifierId()+" "+receipt98.toString("base64");
   funded.meta.logMessages.unshift(log98());
   assert.equal(inspect(funded,updated,SAMPLE,repinned).fundingRoot,Buffer.from(root98).toString("hex"));
   for (const index of [193,225,233,264,265]) {

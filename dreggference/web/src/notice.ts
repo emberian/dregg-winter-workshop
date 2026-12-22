@@ -1,4 +1,3 @@
-import "./notice.css";
 import { badge, claims, h } from "./bench";
 import { startCheck, type VerifiedNotice } from "./notice-check";
 import { mountR1Receipt } from "./flows/receipt-r1";

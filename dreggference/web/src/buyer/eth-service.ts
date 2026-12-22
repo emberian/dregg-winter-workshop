@@ -9,7 +9,7 @@ export function mountEthService(root: HTMLElement, weights: string) {
   const service = ethDeployment?.service;
   if (!service) {
     root.innerHTML = `<div class="cp-head"><div><h1>Inference on encrypted data</h1>
-      <p>This build has no Ethereum inference escrow. <a href="#buy">Buy on Solana Devnet</a> instead.</p></div></div>`;
+      <p>This build has no Ethereum inference escrow. <a href="#buy/native">Run it on your machine</a> instead.</p></div></div>`;
     return () => root.replaceChildren();
   }
   const network = ethNetwork(service);

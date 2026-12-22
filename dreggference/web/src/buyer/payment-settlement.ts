@@ -4,10 +4,10 @@
 import type { Tx } from "../coreceipt";
 import { base64ToBytes, bytesToBase64, bytesToHex as hex, readU64le, textBytes, utf8 } from "../encoding";
 import { inspectPayword } from "../payword-statement";
-import { PROGRAM, poolScope } from "../pool5-deployment";
+import { programId, poolScope } from "../pool5-deployment";
 import { checkSignatures } from "../transaction-signature";
 import { makeStandardNote, type VaultWasm } from "../vault";
-import { POOL, POOL_ID, pda, type poolState, rpc } from "./funding";
+import { POOL, poolId, pda, type poolState, rpc } from "./funding";
 
 type Bank = Awaited<ReturnType<typeof poolState>> & { nullifier: Uint8Array };
 type Lease = { ticks: number; expiry: number; buyer: Uint8Array; salt: Uint8Array };
@@ -15,13 +15,13 @@ type Commit = Pick<VaultWasm, "noteCommitment">;
 export type Settlement = { signature: string; paidTicks: number; refundLamports: number };
 
 function markerRecord({ marker, nullifier, slot }: Bank) {
-  const { address, bump } = pda(textBytes("poolnull"), POOL_ID, nullifier);
-  if (marker?.owner !== PROGRAM || marker.executable !== false || marker.space !== 152 ||
+  const { address, bump } = pda(textBytes("poolnull"), poolId(), nullifier);
+  if (marker?.owner !== programId() || marker.executable !== false || marker.space !== 152 ||
       marker.data?.[1] !== "base64" || typeof marker.data[0] !== "string")
     throw new Error("Unexpected PayWord marker account.");
   const bytes = base64ToBytes(marker.data[0]);
   if (bytes.length !== 152 || utf8(bytes.subarray(0, 8)) !== "DRGPNUL1" ||
-      hex(bytes.subarray(8, 40)) !== hex(POOL_ID) || hex(bytes.subarray(40, 72)) !== hex(nullifier) ||
+      hex(bytes.subarray(8, 40)) !== hex(poolId()) || hex(bytes.subarray(40, 72)) !== hex(nullifier) ||
       bytes.subarray(72, 136).some(Boolean) || bytes[144] !== bump || bytes.subarray(145).some(Boolean))
     throw new Error("Invalid PayWord channel marker.");
   const spent = Number(readU64le(bytes.subarray(136, 144)));
@@ -47,9 +47,9 @@ async function refund(vault: Commit, lease: Lease, commitment: string) {
 export async function readSettlement(vault: Commit, lease: Lease, bank: Bank, signal: AbortSignal):
   Promise<Settlement | undefined> {
   const { address, spent } = markerRecord(bank);
-  const active = { address: POOL, id: POOL_ID, scope: hex(poolScope(POOL_ID)) };
+  const active = { address: POOL, id: poolId(), scope: hex(poolScope(poolId())) };
   const pool = { context: { slot: bank.slot }, value: {
-    owner: PROGRAM, data: [bytesToBase64(bank.data), "base64"] as [string, string],
+    owner: programId(), data: [bytesToBase64(bank.data), "base64"] as [string, string],
   } };
   type Entry = { signature: string; slot: number; err: unknown };
   const history = await rpc<Entry[]>("getSignaturesForAddress", [address, {

@@ -2,17 +2,18 @@ import {
   base58ToBytes, bytesToHex as hex, concatBytes, hexToBytes, packFields, randomBytes, readU64le,
   textBytes, u64le, unpackFields, utf8,
 } from "../encoding";
-import { PROGRAM, VERIFIER, poolScope } from "../pool5-deployment";
+import { programId, verifierId, poolScope } from "../pool5-deployment";
+import { lazy } from "../site";
 import pins from "../flows/service-pins.json";
 import type { VaultWasm, WalletDescriptor } from "../vault";
-import { DepositNotSent, type FundingWallet, PAYWORD_VK, POOL_ID, depositStatus, pda, poolState } from "./funding";
+import { DepositNotSent, type FundingWallet, PAYWORD_VK, poolId, depositStatus, pda, poolState } from "./funding";
 import { readSettlement, type Settlement } from "./payment-settlement";
 import type { PaymentStorage } from "./payment-storage";
 export { paymentStorage, type PaymentStorage } from "./payment-storage";
 
-const program = base58ToBytes(PROGRAM);
-const verifier = base58ToBytes(VERIFIER);
-const scope = poolScope(POOL_ID);
+const program = lazy(() => base58ToBytes(programId()));
+const verifier = lazy(() => base58ToBytes(verifierId()));
+const scope = lazy(() => poolScope(poolId()));
 const leaseSlots = 12_000;
 const admissionSlots = 8_000;
 
@@ -61,7 +62,7 @@ function decode(bytes: Uint8Array): Reservation {
       !ticks || !expiry || !slot || commitment?.length !== 32 || path?.length !== 12 * 97 || nullifier?.length !== 32)
     throw new Error("Invalid saved payment or worker.");
   return {
-    lease: { program, worker, buyer, ticks: Number(readU64le(ticks)), expiry: Number(readU64le(expiry)), seed, secret, salt },
+    lease: { program: program(), worker, buyer, ticks: Number(readU64le(ticks)), expiry: Number(readU64le(expiry)), seed, secret, salt },
     slot: Number(readU64le(slot)), commitment, path, nullifier, confirmed: confirmed[0] === 1,
   };
 }
@@ -72,13 +73,13 @@ function decode(bytes: Uint8Array): Reservation {
 async function observe(vault: Vault, r: Reservation, floor: number, signal: AbortSignal) {
   let { path, nullifier } = r;
   for (let attempt = 0; attempt < 2; ++attempt) {
-    const address = pda(textBytes("poolnull"), POOL_ID, nullifier).address;
+    const address = pda(textBytes("poolnull"), poolId(), nullifier).address;
     const bank = await poolState(signal, Math.max(floor, r.slot), address);
     // A validated marker can outlive the authenticated funding root.
     // Trust the sealed nullifier only after a successful prior observation.
     if (bank.spent && r.confirmed) return { ...bank, spent: true as const, nullifier };
     const channel = await vault.paywordLease(bank.data, r.lease, path);
-    if (hex(channel.commitment) !== hex(r.commitment) || hex(channel.scope) !== hex(scope))
+    if (hex(channel.commitment) !== hex(r.commitment) || hex(channel.scope) !== hex(scope()))
       throw new Error("The deposited note differs from the saved reservation.");
     if (hex(channel.nullifier) !== hex(nullifier)) {
       path = channel.path;
@@ -101,8 +102,8 @@ function handoffs(lease: Lease, buyer: WalletDescriptor, channel: Channel, slot:
   // object goes to the worker. The payer seed stays in the buyer process.
   const grant = textBytes(JSON.stringify({
     request: {
-      version: 1, scope: hex(scope), asset: pins.asset, program: hex(program), pool_id: hex(POOL_ID),
-      verifier: hex(verifier), payword_vk: hex(PAYWORD_VK), pay_root: hex(payRoot),
+      version: 1, scope: hex(scope()), asset: pins.asset, program: hex(program()), pool_id: hex(poolId()),
+      verifier: hex(verifier()), payword_vk: hex(PAYWORD_VK), pay_root: hex(payRoot),
       payee_owner_root: hex(worker), payer_refund_owner_root: hex(buyer.ownerRoot),
       channel_secret: hex(secret), channel_salt: hex(salt), commitment: hex(commitment),
       note_preimage: hex(note), amount: String(ticks), max_ticks: String(ticks),
@@ -117,7 +118,7 @@ function handoffs(lease: Lease, buyer: WalletDescriptor, channel: Channel, slot:
     },
     buyer: { pk_prf: hex(buyer.pkPrf), dir_id: hex(buyer.dirId), ek_1024: hex(buyer.ek1024) },
   }));
-  const prefix = concatBytes(seed, scope, commitment, worker, buyer.ownerRoot, payRoot,
+  const prefix = concatBytes(seed, scope(), commitment, worker, buyer.ownerRoot, payRoot,
     u64le(ticks), u64le(1), u64le(expiry), u64le(slot));
   return { grant, prefix };
 }
@@ -135,13 +136,13 @@ export function payment(vault: Vault, wallet: FundingWallet, storage: PaymentSto
     if (!Number.isSafeInteger(expiry) || buyer.guardianPolicyRoot.some(Boolean))
       throw new Error("Invalid lease expiry or refund wallet.");
     const lease: Lease = {
-      program, worker: hexToBytes(payee, 32), buyer: buyer.ownerRoot,
+      program: program(), worker: hexToBytes(payee, 32), buyer: buyer.ownerRoot,
       ticks: count * pins.ticks_per_token, expiry,
       seed: randomBytes(32), secret: randomBytes(32), salt: randomBytes(24),
     };
     try {
       const channel = await vault.paywordLease(pool.data, lease);
-      if (hex(channel.scope) !== hex(scope) || readU64le(channel.note.subarray(39, 47)) !== BigInt(lease.ticks))
+      if (hex(channel.scope) !== hex(scope()) || readU64le(channel.note.subarray(39, 47)) !== BigInt(lease.ticks))
         throw new Error("Unexpected deposit scope or amount.");
       const pending = { lease, slot: pool.slot, ...channel, confirmed: false };
       // IndexedDB add is atomic even across tabs. Never sign a replacement

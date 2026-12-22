@@ -1,0 +1,14 @@
+{
+  "manifest_version": 3,
+  "name": "Solana² PQ Wallet",
+  "version": "0.1.0",
+  "description": "Solana Devnet and SolanaSquared test wallet. Ed25519 for Solana, ML-DSA-65 for post-quantum accounts.",
+  "minimum_chrome_version": "116",
+  "action": { "default_title": "Solana² PQ Wallet", "default_popup": "popup.html" },
+  "background": { "service_worker": "background.js" },
+  "permissions": ["storage"],
+  "content_scripts": [
+    { "matches": ["https://*/*", "http://localhost/*", "http://127.0.0.1/*"], "js": ["content.js"], "run_at": "document_start" },
+    { "matches": ["https://*/*", "http://localhost/*", "http://127.0.0.1/*"], "js": ["inpage.js"], "run_at": "document_start", "world": "MAIN" }
+  ]
+}

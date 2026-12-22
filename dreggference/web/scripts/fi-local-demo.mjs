@@ -50,7 +50,7 @@ export async function serveDemo({gateway,tmp,wasmDirectory,pin,lease}) {
   const record=JSON.parse(readFileSync(join(publicDir,"ethereum-deployment.json"),"utf8"));
   const description=join(tmp,"network.json");
   writeFileSync(description,JSON.stringify({schema:"dreggfi-network/1",network:"local-anvil",
-    solana:JSON.parse(readFileSync("ops/network/devnet.json","utf8")).solana,
+    solana:JSON.parse(readFileSync("../fixtures/network/pool5-devnet.json","utf8")).solana,
     ethereum:{chain_id:record.chainId,vault:record.vault,verifier:record.verifier,...(lease&&{inference_escrow:lease.manifest.escrow})}}));
   process.env.VITE_DREGG_NETWORK=description;
   await build({plugins,logLevel:"error",publicDir,cacheDir:join(tmp,"cache"),

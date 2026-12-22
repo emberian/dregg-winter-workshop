@@ -2,7 +2,7 @@ import markup from "./explorer.html?raw";
 import { bytesToHex, hexToBytes } from "./encoding";
 import { stage, attachReplay } from "./stage";
 import { explorerTransactionUrl } from "./api";
-import { pathRoot, statement, PROGRAM, type Capture } from "./coreceipt";
+import { pathRoot, statement, programId, type Capture } from "./coreceipt";
 import { archived, encodeEvidence, decodeEvidence, evidenceLimit, examples, readStatement, loadEvidence,
   prepareVerifier, recoverEvidence, type EvidenceBundle, type ProofEvidence } from "./evidence";
 import { statementLayout } from "./proof-layout";
@@ -316,7 +316,7 @@ export function mountExplorer(root: HTMLElement, signature = examples.transfer) 
       ...(funded && Object.fromEntries(f.fundingMarkers.flatMap((m,i) =>
         [["Funding nullifier " + (i+1), m.nf], ["Funding marker " + (i+1), m.marker]]))),
       ...(payword ? {"Payer refund": f.refund, "Payee proceeds": f.payee} : {}),
-      Program: PROGRAM,
+      Program: programId(),
       Verifier: f.pool.verifier,
       Pool5: f.pool.address,
       ...(swap && f.funding ? { "Funding stage": f.funding.stage,

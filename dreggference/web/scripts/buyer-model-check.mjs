@@ -1,5 +1,6 @@
 // Exercise the actual Compute panel with a streaming loopback response. No
 // public server, wallet, prompt submission or inference operation is needed.
+import "./pool5-network.mjs";
 import assert from "node:assert/strict";
 import { createReadStream } from "node:fs";
 import { createRequire } from "node:module";

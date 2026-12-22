@@ -4,13 +4,16 @@ import { keccak_256 } from "@noble/hashes/sha3.js";
 import { base58ToBytes, bytesToHex, concatBytes, parseBytes32, textBytes } from "./encoding";
 import type { JsonObject } from "./api";
 import type { VaultWasm } from "./vault";
-import { solanaDeployment } from "./site";
+import { lazy, solanaDeployment } from "./site";
 
-export const { program: PROGRAM, verifier: VERIFIER, genesis: DEVNET_GENESIS } = solanaDeployment();
-const program = base58ToBytes(PROGRAM);
+// Read at use, so that a page which needs no Solana deployment opens in a build without one.
+export const programId = () => solanaDeployment().program;
+export const verifierId = () => solanaDeployment().verifier;
+export const genesisHash = () => solanaDeployment().genesis;
+const program = lazy(() => base58ToBytes(programId()));
 
 export function poolScope(id: Uint8Array) {
-  return keccak_256(concatBytes(textBytes("DRGPOOL5/SCOPE/v1"), program, base58ToBytes(DEVNET_GENESIS), id));
+  return keccak_256(concatBytes(textBytes("DRGPOOL5/SCOPE/v1"), program(), base58ToBytes(genesisHash()), id));
 }
 
 // Solana's canonical off-curve bump for the pool, markers and verifier stages.
@@ -30,14 +33,14 @@ export function programAddress(owner: string, ...seeds: Uint8Array[]): Uint8Arra
 export function deployment(status: JsonObject) {
   const { cluster, pool_id } = solanaDeployment();
   if ((status.network !== cluster && status.network !== "solana-" + cluster) ||
-      status.dreggfi_program_id !== PROGRAM || status.dsig_verifier_program_id !== VERIFIER ||
+      status.dreggfi_program_id !== programId() || status.dsig_verifier_program_id !== verifierId() ||
       status.pool_id !== pool_id || typeof status.pool5_pda !== "string" ||
       !/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(status.pool5_pda)) {
     throw new Error("The relay serves a different deployment from the one this page was built for.");
   }
   const id = parseBytes32(pool_id, "Pool ID");
   const scope = bytesToHex(poolScope(id));
-  const address = programAddress(PROGRAM, textBytes("drgpool5"), id);
+  const address = programAddress(programId(), textBytes("drgpool5"), id);
   if (scope !== status.pool_scope || bytesToHex(address) !== bytesToHex(base58ToBytes(status.pool5_pda))) {
     throw new Error("The relay's pool address or scope differs from this deployment.");
   }
@@ -60,7 +63,7 @@ export function routeKey(status: JsonObject, keys: PoolKeys, route: Route) {
 // the digest of the ordered change and fee envelopes.
 export function fundingBinding(pool: Deployment, relayer: Uint8Array, memoHash: Uint8Array) {
   if (relayer.length !== 32 || memoHash.length !== 32) throw new Error("Invalid relayer or memo hash.");
-  return keccak_256(concatBytes(textBytes("DRGPOOL5/SPEND/v1"), program, pool.id, relayer, new Uint8Array(33), memoHash));
+  return keccak_256(concatBytes(textBytes("DRGPOOL5/SPEND/v1"), program(), pool.id, relayer, new Uint8Array(33), memoHash));
 }
 
 // The public owner root alone cannot prevent substitution of the KEM key

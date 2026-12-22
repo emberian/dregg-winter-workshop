@@ -12,6 +12,7 @@ import finalityStyle from "./pages/finality.css?url";
 import noticeStyle from "./notice.css?url";
 import walletStyle from "./styles.css?url";
 import computeStyle from "./compute.css?url";
+import nativeStyle from "./native-r1.css?url";
 import gateStyle from "./pages/gate.css?url";
 import ethActivityStyle from "./ethereum-activity.css?url";
 import poolStyle from "./activity.css?url";
@@ -131,8 +132,15 @@ const recorded: Record<string, Section> = {
   swap: "wallet", payments: "wallet", market: "inference", inference: "inference",
   authority: "grants", interchain: "interchain", recursion: "proofs",
 };
+// A build without a Solana deployment opens what it has where the Solana page would be.
+const absent: Record<string, string> = {};
+if (!sol && eth) {
+  for (const id of ["wallet", "receive", "send", "exit", "swap", "recover", "faucet"]) absent[id] = "sepolia";
+  absent.activity = "activity/ethereum";
+}
+if (!sol) { absent.buy = "buy/native"; absent.explorer = "proofs"; }
 // The main navigation returns to the tab last opened in each section.
-const lastTab = new Map<Section, string>();
+const lastTab = new Map<Section, string>(!sol && eth ? [["wallet", "#sepolia"], ["inference", "#buy/native"]] : []);
 
 type Place = { view: View; section: Section; tab?: string; eth: boolean };
 function place(path: string): Place {
@@ -185,7 +193,8 @@ function canonical(hash: string): string {
   if (hash === "activity/receipts") return "verify";
   if (hash === "lab" || hash === "lab/naming") return hash === "lab" ? "proofs" : "names";
   if (hash === "lab/poa") return "agent";
-  if (id === "ai") return hash.replace(/^ai/, "buy");
+  if (id === "ai") return canonical(hash.replace(/^ai/, "buy"));
+  if (absent[id] && !(id !== "explorer" && hash.includes("/"))) return absent[id];
   const finality = hash.match(/^protocol\/interchain\/sol-eth-paid\/finality(\/[a-z]+)?$/);
   if (finality) return "verify/finality" + (finality[1] ?? "");
   return hash;
@@ -309,6 +318,7 @@ async function route() {
   try {
     await sheet(css);
     if (view === "pool" && eth) await sheet(ethActivityStyle);
+    if (computeNetwork === "native") await sheet(nativeStyle);
     if (token !== generation) return;
     msg.hidden = true;
     root.hidden = false;

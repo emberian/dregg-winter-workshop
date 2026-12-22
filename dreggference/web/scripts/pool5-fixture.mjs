@@ -1,4 +1,5 @@
 // Public synthetic relay, browser cryptography remains real. Never sends any RPC.
+import "./pool5-network.mjs";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { turboshake256 } from "@noble/hashes/sha3-addons.js";
@@ -67,11 +68,11 @@ function tree(items, depth) {
 // Pool5State::load checks and the snapshot root in its recent-root slot.
 export async function poolAccount(server, root, count) {
   const { base58ToBytes } = await server.ssrLoadModule("/src/encoding.ts");
-  const { DEVNET_GENESIS } = await server.ssrLoadModule("/src/pool5-deployment.ts");
+  const { genesisHash } = await server.ssrLoadModule("/src/pool5-deployment.ts");
   const account = Buffer.alloc(10_128);
   account.write("DRGPOOL5", 0);
   bytes(deployment.pool_id).copy(account, 8);
-  Buffer.from(base58ToBytes(DEVNET_GENESIS)).copy(account, 40);
+  Buffer.from(base58ToBytes(genesisHash())).copy(account, 40);
   Buffer.from(base58ToBytes(deployment.dsig_verifier_program_id)).copy(account, 72);
   for (let i = 0; i < 4; ++i) account.fill(0x61 + i, 104 + 32 * i, 136 + 32 * i);
   account[232] = 12; account[233] = 255; account[234] = 1;

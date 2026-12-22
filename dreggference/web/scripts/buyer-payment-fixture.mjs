@@ -13,8 +13,8 @@ export async function simulatePayment(server, count, options = {}) {
   const { payment, paymentStatus } = await server.ssrLoadModule("/src/buyer/payment.ts");
   const { DepositNotSent } = await server.ssrLoadModule("/src/buyer/funding.ts");
   const { VaultWasm } = await server.ssrLoadModule("/src/vault.ts");
-  const { PROGRAM, VERIFIER, DEVNET_GENESIS } = await server.ssrLoadModule("/src/pool5-deployment.ts");
-  const { POOL, POOL_ID, VAULT, base58, pda } = await server.ssrLoadModule("/src/buyer/funding-chain.ts");
+  const { programId, verifierId, genesisHash } = await server.ssrLoadModule("/src/pool5-deployment.ts");
+  const { POOL, poolId, vaultAddress, base58, pda } = await server.ssrLoadModule("/src/buyer/funding-chain.ts");
   const { unpackFields } = await server.ssrLoadModule("/src/encoding.ts");
   const { fundingFixture } = await server.ssrLoadModule("/src/buyer/funding-fixture.ts");
   const accounts = fundingFixture();
@@ -72,7 +72,7 @@ export async function simulatePayment(server, count, options = {}) {
   };
   function reply(method, params) {
     switch (method) {
-      case "getGenesisHash": return DEVNET_GENESIS;
+      case "getGenesisHash": return genesisHash();
       case "getMinimumBalanceForRentExemption": return 100;
       case "getSignatureStatuses":
         assert.notEqual(options.stop, "before", "looked up a known unsent deposit");
@@ -81,10 +81,10 @@ export async function simulatePayment(server, count, options = {}) {
       case "getTransaction": return tx;
       case "getMultipleAccounts": {
         const [keys, config] = params;
-        assert.deepEqual(keys.slice(0,4), [POOL, VAULT, PROGRAM, VERIFIER]);
+        assert.deepEqual(keys.slice(0,4), [POOL, vaultAddress(), programId(), verifierId()]);
         assert.ok(config.minContextSlot <= slot);
         const value = [account(pool), account(reserve), {executable:true}, {executable:true},
-          account(vk, VERIFIER, 2_810_148)];
+          account(vk, verifierId(), 2_810_148)];
         if (keys.length === 6) {
           options.nullifiers?.push(keys[5]);
           value.push(spent ? account(marker) : null);
@@ -124,14 +124,14 @@ export async function simulatePayment(server, count, options = {}) {
       slot += 12_000;
       assert.equal((await status()).status, "expired");
       const nf = unpackFields(records.get("deposit.offline.0"))[10];
-      const address = pda(Buffer.from("poolnull"), POOL_ID, nf);
+      const address = pda(Buffer.from("poolnull"), poolId(), nf);
       const at = 1392 + 32 * (next % 208);
       const root = pool.slice(at, at + 32).toString("hex");
       pool.fill(0, 1392); // The observed funding root has fallen out of the ring.
       spent = true;
       await assert.rejects(status(), /marker/);
       marker.write("DRGPNUL1");
-      marker.set(POOL_ID, 8);
+      marker.set(poolId(), 8);
       marker.set(nf, 40);
       marker.writeBigUInt64LE(BigInt(slot), 136);
       marker[144] = address.bump;

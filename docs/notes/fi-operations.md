@@ -9,6 +9,14 @@ an outstanding lease. The Solana pool has depth 12 and requires Everyday80 or
 higher. The Ethereum vault uses the experimental S03 profile. General privacy
 and Fiat–Shamir soundness for that profile are still under study.
 
+**The Solana deployment described here was closed on 2026-12-22.** The relay and sponsor on hbox are
+stopped and disabled, and `4wrNL…`, `BjY7R…` and all five verifier keys are closed. The rent went
+back to `B1HbyyXjJoh2xmh3VjBAnUBwHtn1kUwNkU9Ma5S9tsmY`, which holds 52.43 SOL for the next
+deployment ([record](devnet-reclaim-2026-12-22.md)). `ops/network/devnet.json` names no Solana
+deployment until then. The Sepolia contracts are unchanged. The Solana addresses, transactions and
+steps below are the record of that deployment, except `fi-stack deploy`, whose Devnet steps are in
+git before this date and whose [localnet.json](../../dreggference/web/ops/network/localnet.json) form still runs.
+
 ## What a visitor can use
 
 * **Wallet** opens private notes with a device passkey. Solana supports the faucet, transfers and swaps. [Sepolia](https://fi-demo.dregg.pro/#sepolia) supports direct ETH deposits, transfers, root publication and full-note withdrawals. Use a direct Ethereum account for gas and deposits. A forwarding contract can hide the deposit salt from the history scan, so contract accounts are read-only. Keep the original passkey. Anyone can publish the root that makes a pending payment discoverable.
@@ -26,14 +34,10 @@ and Fiat–Shamir soundness for that profile are still under study.
 | `dreggfi-demo-gateway` | workhorse | Static web, bounded wallet RPC, lab routing, model and offer reads. Runs `gateway --config /opt/dreggfi-demo/network.json` |
 | `dreggfi-reach-dial@{bonsai,bonsai-eth,status}` | workhorse | Carry the Solana and Sepolia streams and the status read to the worker's iroh endpoint, through relays |
 | `dreggfi-worker-reach@{bonsai,bonsai-eth,status,sponsor}` | persvati | Publish the worker's loopback services as iroh endpoints; the sponsor's admits only the sponsor's key |
-| `dreggfi-sponsor-reach` | hbox | Carry the sponsor's reports to the worker's sponsor endpoint |
 | `dreggfi-eth-activity.timer` | workhorse | Refresh the public Sepolia receipt cache every 24 seconds after completion |
 | `dreggfi-bonsai-eth` | persvati | Verify the grant and funding, share the device lock with Solana, journal vouchers and collect against ETH escrow |
 | `dreggfi-lab` | workhorse | Isolated market, projection and tab operations with disposable inputs. The unit runs `protocol_lab_serve`, which is a cargo example of `dreggference-node`, not an installed binary target |
-| `dreggfi-relay` | hbox | Pool ledger, encrypted delivery, wallet submissions, native deposit and PayWord history reconciliation |
-| `dreggfi-sponsor` | hbox | `payword-settlement sponsor`: persistent submission journal, signature budget and worker collection; reports to the worker's sponsor routes with requests signed by the fee payer |
 | `dreggfi-model` | persvati | GGUF digest and optional client reports |
-| `dreggfi-bonsai` | persvati | One private lease at a time, encrypted GPU projections and durable vouchers; serves the sponsor routes and records a settlement only after its own Devnet read |
 
 The [unit files and gateway](../../dreggference/web/ops) are in the workshop. Caddy lives in `dregg-infra/edge/anchor/Caddyfile`.
 Each network has one description under [ops/network](../../dreggference/web/ops/network): `devnet.json` holds the addresses of these four hosts and `local.json` a loopback stack. The gateway reads its `gateway` object, `market-node` its `market` object and `fi-stack` its `stack` object. No address is compiled into the gateway. The worker listens on loopback only and is reached by its iroh endpoint ID (see Reaching a worker). WSS terminates at the edge. The gateway can observe the grant, sizes and timing. The buyer retains the prompt, secret probes, decryption material and result. The worker learns the lease and encrypted requests. This transport provides no network anonymity guarantee.

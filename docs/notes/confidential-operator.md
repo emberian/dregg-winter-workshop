@@ -64,7 +64,7 @@ bin/inference-tab check operator
 payer (`payword-settlement sponsor --check` prints it). Publish only the resulting
 public owner and two receipt pins through the independently distributed
 buyer pins. Reuse the original operator state on
-restart. The [user service](../../dreggference/web/ops/dreggfi-bonsai.service)
+restart. As a systemd user service it
 runs on two CPUs in `swarm.slice` with a 16 GiB cap. The Rust server
 listens on loopback only: buyers on port 47924, the sponsor on 47926.
 `reach-bridge serve` publishes each port as an iroh endpoint reached

@@ -1,6 +1,6 @@
 import { poolBalance } from "./pool5-balances";
 import { auctionSlot, freshAuctionSlot, SWAP_UNCERTAIN } from "./swap-review";
-import { PROGRAM, deployment, fundingBinding, poolScope, routeKey, swapDescriptorNonce, type PoolKeys, type Route } from "./pool5-deployment";
+import { programId, deployment, fundingBinding, poolScope, routeKey, swapDescriptorNonce, type PoolKeys, type Route } from "./pool5-deployment";
 import { readPoolHistory, rebuildFromChain } from "./chain-recovery";
 import pins from "./flows/service-pins.json";
 import { OperationRecovery } from "./operation-recovery";
@@ -421,7 +421,7 @@ async function chainRoot(activeVault: VaultWasm, root: Uint8Array | undefined) {
   if (pool.address !== pins.pool) throw new Error("The relay announces a pool other than this site's Devnet pool.");
   for (let attempt = 0; ; ++attempt) {
     try {
-      return await activeVault.checkPoolRoot(base58ToBytes(PROGRAM), hexToBytes(pool.scope, 32), await chainPoolAccount(pins.pool), root);
+      return await activeVault.checkPoolRoot(base58ToBytes(programId()), hexToBytes(pool.scope, 32), await chainPoolAccount(pins.pool), root);
     } catch (error) {
       // The public RPC can trail the relay's confirmed view by a few slots.
       if (attempt >= 3) throw error;
@@ -1435,7 +1435,7 @@ async function rebuildWithoutRelay(): Promise<void> {
     const account = await chainPoolAccount(pins.pool);
     const depth = account[232]!;
     const { notes: found } = await rebuildFromChain(activeVault, history, {
-      program: base58ToBytes(PROGRAM), scope: poolScope(account.slice(8, 40)), depth,
+      program: base58ToBytes(programId()), scope: poolScope(account.slice(8, 40)), depth,
       ownerRoot: activeDescriptor.ownerRoot, poolAccount: account,
     });
     if (descriptor !== session) return;
