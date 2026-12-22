@@ -225,6 +225,25 @@ mod tests {
         .unwrap();
     }
 
+    /// Past one dispatch's 65,535 workgroups (`2^22` general scalars are 65,536 leaf rings, and
+    /// a batch of 65,537 rings): the striding kernels still match the CPU.
+    #[test]
+    fn gpu_ring_kernels_stride_past_one_dispatch() {
+        let Some(dev) = device("gpu_ring_kernels_stride_past_one_dispatch") else {
+            return;
+        };
+        let mut rng = SplitMix64::new(101);
+        let rings: Vec<Ring71Coeff> = (0..65_537).map(|_| Ring71Coeff(core::array::from_fn(|_| rng.fp()))).collect();
+        let got = ring_to_ntt_gpu(&dev, &rings).unwrap();
+        let want = par::map_range(rings.len(), 256, |i| rings[i].to_ntt());
+        assert!(got == want, "ring NTT past 65,535 groups");
+        let params = OuterLab71Params::setup(22, [0x23; 32]).unwrap();
+        let crs = upload_crs(&dev, &params).unwrap();
+        let evals: Vec<Fp> = (0..1 << 22).map(|_| rng.fp()).collect();
+        let gpu_st = commit_fp_gpu(&dev, &crs, &params, &evals, [0x78; 32]).unwrap();
+        assert_eq!(gpu_st.tier1, commit_fp(&params, &evals, [0x78; 32]).tier1, "general tier-1 at 2^22");
+    }
+
     /// The GPU bit commitment equals `commit_bits_packed` (tier-1 rows and root) from `2^12` to
     /// `2^22` (65,536 words, past one dispatch's 65,535 workgroups), on random, empty, full and
     /// single-bit columns; the state opens and verifies; a general-column CRS is refused for bits

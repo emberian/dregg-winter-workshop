@@ -7,7 +7,8 @@
 // bit-identical to dsig_lattice_pcs::ring71::Ring71Coeff::to_ntt (`crt_forward`):
 //   slots 0..128:  a(w_128^i)     via 128-point radix-2 NTT
 //   slots 128..144: a(G w_16^i)   via fold mod (X^16 - C) + G^j twist + 16-point radix-2 NTT.
-// One 64-thread workgroup per Ring71 element (64 butterflies/stage on the 128-pt NTT).
+// 64-thread workgroups (64 butterflies/stage on the 128-pt NTT), each taking elements
+// group, group + groups, ...: a dispatch has at most 65535 groups.
 // Inputs >= p are counted in err[0] and the lowest offending word index is atomicMin'd into
 // err[1]; the output is then unspecified and the host must reject it.
 // Tables layout (u64): c_pow[16] (c_pow[0..5] = C^0..C^4) | g_pow[16] | omega_stages[7][64].
@@ -40,12 +41,7 @@ uint rev4(uint i) {
     return bitfieldReverse(i) >> 28;
 }
 
-void main() {
-    uint t = gl_LocalInvocationID.x;
-    uint ring = gl_WorkGroupID.x;
-    if (ring >= pc.rings) {
-        return;
-    }
+void transform(uint t, uint ring) {
 
     uint base_in = ring * 70u;
     uint64_t v0 = inp[base_in + t];
@@ -124,5 +120,13 @@ void main() {
     outp[base_out + 64u + t] = lo[64u + t];
     if (t < 16u) {
         outp[base_out + 128u + t] = hi[t];
+    }
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    for (uint ring = gl_WorkGroupID.x; ring < pc.rings; ring += gl_NumWorkGroups.x) {
+        transform(t, ring);
+        barrier();
     }
 }

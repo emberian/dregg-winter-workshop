@@ -84,7 +84,7 @@ impl Device {
             Step::Upload(&inp, in_bytes),
             Step::Upload(&err, &ERR_FLAG_INIT),
             Step::TimerStart,
-            Step::Dispatch(Kernel::RingNtt, vec![&inp, &outp, tbuf, &err], [groups, 0, 0, 0], groups),
+            Step::Dispatch(Kernel::RingNtt, vec![&inp, &outp, tbuf, &err], [groups, 0, 0, 0], groups.min(65_535)),
             Step::TimerStop,
             Step::Download(&err, 0, 8),
             Step::Download(&outp, 0, out_bytes),
@@ -113,7 +113,7 @@ impl Device {
             Step::Upload(&inp, in_bytes),
             Step::Upload(&err, &ERR_FLAG_INIT),
             Step::TimerStart,
-            Step::Dispatch(Kernel::RingNtt, vec![&inp, &outp, tbuf, &err], [groups, 0, 0, 0], groups),
+            Step::Dispatch(Kernel::RingNtt, vec![&inp, &outp, tbuf, &err], [groups, 0, 0, 0], groups.min(65_535)),
             Step::TimerStop,
             Step::Download(&err, 0, 8),
         ];
@@ -187,7 +187,8 @@ impl Device {
                 Kernel::OuterLab71DecomposeNtt,
                 vec![&ebuf, &limbs, tbuf, &err],
                 [crate::to_u32(crs.rings, "rings")?, crate::to_u32(crs.n_col, "n_col")?, 0, 0],
-                crate::to_u32(crs.rings, "rings")?,
+                // The shader strides over the rings, so the dispatch stays within 65535 groups.
+                crate::to_u32(crs.rings, "rings")?.min(65_535),
             ),
             Step::Dispatch(
                 Kernel::OuterLab71Ajtai,

@@ -8,7 +8,8 @@
 // split by ring71::decompose_balanced71_into(., 11, 6) into 6 balanced limbs in [-1023, 1024]
 // and each limb is transformed by Ring71Coeff::to_ntt (144 CRT evaluation slots).
 // Limb l of ring q lands at ring index row * (6 * n_col) + l * n_col + col of `limbs`.
-// One 64-thread workgroup per input ring.
+// 64-thread workgroups, each taking input rings group, group + groups, ...: a dispatch has at
+// most 65535 groups.
 // Inputs >= p: err[0] += 1, err[1] = min(offending word index).
 // Tables layout (u64): c_pow[16] | g_pow[16] | omega_stages[7][64].
 
@@ -47,12 +48,7 @@ uint64_t fp_from_signed(int64_t x) {
     return x >= 0l ? uint64_t(x) : FP_P - uint64_t(-x);
 }
 
-void main() {
-    uint t = gl_LocalInvocationID.x;
-    uint q = gl_WorkGroupID.x;
-    if (q >= pc.rings) {
-        return;
-    }
+void transform(uint t, uint q) {
 
     uint idx = q * 64u + t;
     uint64_t v = evals[idx];
@@ -136,6 +132,14 @@ void main() {
         if (t < 16u) {
             limbs[base_out + 128u + t] = hi[t];
         }
+        barrier();
+    }
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    for (uint q = gl_WorkGroupID.x; q < pc.rings; q += gl_NumWorkGroups.x) {
+        transform(t, q);
         barrier();
     }
 }
