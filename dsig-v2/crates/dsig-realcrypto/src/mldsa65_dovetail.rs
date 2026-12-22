@@ -41,8 +41,23 @@
 //! The binary claim `H~(r_H) = v_h` becomes `C'(ξ)` through the lift; every identity above gets a
 //! power of one challenge `α`; one `OuterLab71` opening with the `FastBool` bit test proves the
 //! batched form, and the bit test is what bounds every word.
+//!
+//! # What the verifier computes
+//!
+//! Record `t` carries the factor `(α^IDENTITIES)^t`, and every weight but the `z` weights is the
+//! same in each record: the `UseHint` identities, the hint weight and `W_w = NTT^T β`. So the form
+//! at the opening's point `(x, y)` is
+//! `lift + (Σ_t eq(y, t) step^t) · S(x) + Σ_κ (Σ_{t of key κ} eq(y, t) step^t) · Z_κ(x)`: one pass
+//! over a record's words for `S`, and per distinct key `κ` the inner products
+//! `Z_κ = Σ_rep α^rep ⟨W_z^κ[rep], e_z(x)⟩` of its 1,280 `z` weights. The right-hand side needs
+//! `K_c = Σ β ĉ t̂ = ⟨c, NTT^T(Σ_r β_r ∘ t̂_r)⟩ mod q` per record: 49 terms, since `c` has 49 nonzero
+//! coefficients. A key's `Â`, `t̂` ([`KeyData`]) and its weights are computed once however many
+//! records it signs.
 
-use std::sync::OnceLock;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
 use dsig_binfield::BinTranscript;
 use dsig_field::ext5::Ext5;
@@ -51,7 +66,8 @@ use dsig_field::keccak::{State, keccak_f, shake256, shake256_parts};
 use dsig_field::par;
 use dsig_field::poly::eq_table;
 use dsig_field::transcript::WordChannel;
-use dsig_lattice_pcs::commit::{OuterLab71Commitment, commit_bits_packed};
+use dsig_lattice_pcs::commit::commit_bits_packed;
+pub use dsig_lattice_pcs::commit::OuterLab71Commitment;
 use dsig_lattice_pcs::dovetail_lift::{
     DovetailVerifyError, HashLift, LIFT_CHUNKS, check_lift, lift_eval, lift_poly_chunks, lift_wire_bytes,
 };
@@ -60,7 +76,8 @@ use dsig_lattice_pcs::keccak_dovetail::{
     GkrProof, HashBatch, KeccakDovetailError, PermSlots, RecordLayout, ReductionProof, TowerHash, prove_hash,
     verify_hash,
 };
-use dsig_lattice_pcs::params::{ColumnKind, OuterLab71Params};
+use dsig_lattice_pcs::params::ColumnKind;
+pub use dsig_lattice_pcs::params::OuterLab71Params;
 use dsig_lattice_pcs::prover::{LinearForm, OuterLab71Proof, prove_open_linear};
 use dsig_lattice_pcs::verifier::{OuterLab71VerifyError, verify_open_linear};
 
@@ -212,32 +229,23 @@ fn block_state(bytes: &[u8]) -> State {
 // ---------------------------------------------------------------------------------------------
 // Statement
 
-/// One record's public data, computed by both sides from `(pk, M', c̃)`.
-#[derive(Clone, Debug)]
-pub struct PublicRecord {
+/// What a public key gives every record it signs: `tr`, `Â = ExpandA(ρ)` and `NTT(t1 2^13)`. Built
+/// once per key; records, and batches, of one key share it.
+#[derive(Debug)]
+pub struct KeyData {
     pub pk: PublicKey,
     pub tr: [u8; 64],
-    pub mu: [u8; 64],
-    pub c_tilde: [u8; CTILDE_BYTES],
-    /// `SampleInBall(c̃)` on two blocks.
-    pub c: [i32; N],
     a_hat: Vec<[Poly; L]>,
     /// `NTT(t1_r 2^13 mod q)`.
     t_hat: Vec<Poly>,
-    /// `NTT(c mod q)`.
-    c_hat: Poly,
 }
 
-impl PublicRecord {
-    /// `None` for a malformed key or a `c̃` whose `SampleInBall` needs a third block (Lean
-    /// `sampleInBall 2` is `none`, and `verifyDecoded 2` refuses).
-    pub fn new(pk: &[u8], m_prime: &[u8], c_tilde: [u8; CTILDE_BYTES]) -> Option<Self> {
+impl KeyData {
+    /// `None` for a malformed key.
+    pub fn new(pk: &[u8]) -> Option<Arc<Self>> {
         let pk = PublicKey::from_bytes(pk)?;
-        let c = mldsa65::sample_in_ball_blocks(&c_tilde, 2)?;
         let mut tr = [0u8; 64];
         shake256(&pk.bytes, &mut tr);
-        let mut mu = [0u8; 64];
-        shake256_parts(&[&tr, m_prime], &mut mu);
         let a_hat = mldsa65::expand_a_hat(&pk.rho);
         let t_hat = pk
             .t1
@@ -248,9 +256,33 @@ impl PublicRecord {
                 p
             })
             .collect();
-        let mut c_hat: Poly = core::array::from_fn(|i| (c[i] as i64).rem_euclid(Q));
-        mldsa65::ntt(&mut c_hat);
-        Some(Self { pk, tr, mu, c_tilde, c, a_hat, t_hat, c_hat })
+        Some(Arc::new(Self { pk, tr, a_hat, t_hat }))
+    }
+}
+
+/// One record's public data, computed by both sides from `(pk, M', c̃)`.
+#[derive(Clone, Debug)]
+pub struct PublicRecord {
+    pub key: Arc<KeyData>,
+    pub mu: [u8; 64],
+    pub c_tilde: [u8; CTILDE_BYTES],
+    /// `SampleInBall(c̃)` on two blocks.
+    pub c: [i32; N],
+}
+
+impl PublicRecord {
+    /// `None` for a malformed key or a `c̃` whose `SampleInBall` needs a third block (Lean
+    /// `sampleInBall 2` is `none`, and `verifyDecoded 2` refuses).
+    pub fn new(pk: &[u8], m_prime: &[u8], c_tilde: [u8; CTILDE_BYTES]) -> Option<Self> {
+        Self::for_key(&KeyData::new(pk)?, m_prime, c_tilde)
+    }
+
+    /// [`Self::new`] for a key whose data is at hand.
+    pub fn for_key(key: &Arc<KeyData>, m_prime: &[u8], c_tilde: [u8; CTILDE_BYTES]) -> Option<Self> {
+        let c = mldsa65::sample_in_ball_blocks(&c_tilde, 2)?;
+        let mut mu = [0u8; 64];
+        shake256_parts(&[&key.tr, m_prime], &mut mu);
+        Some(Self { key: key.clone(), mu, c_tilde, c })
     }
 
     fn public_input(&self, k: usize) -> State {
@@ -270,6 +302,9 @@ impl PublicRecord {
 /// The records of a batch (a power of two of them) and the bytes the transcript binds.
 pub struct Statement {
     pub records: Vec<PublicRecord>,
+    /// The distinct keys in order of first use, and the key of each record.
+    keys: Vec<Arc<KeyData>>,
+    key_of: Vec<u32>,
     publics: Vec<State>,
     public_outs: Vec<State>,
     digest: [u8; 32],
@@ -281,16 +316,33 @@ impl Statement {
         let mut publics = Vec::with_capacity(records.len() * CHAIN);
         let mut public_outs = Vec::with_capacity(records.len() * CHAIN);
         let mut parts: Vec<&[u8]> = vec![b"dsig-realcrypto/mldsa65-dovetail/v1"];
+        // Records that share a `KeyData` are of one key; so are records whose key bytes agree.
+        let mut keys: Vec<Arc<KeyData>> = Vec::new();
+        let mut by_ptr: HashMap<*const KeyData, u32> = HashMap::new();
+        let mut by_bytes: HashMap<&[u8], u32> = HashMap::new();
+        let mut key_of = Vec::with_capacity(records.len());
         for r in &records {
             for k in 0..CHAIN {
                 publics.push(r.public_input(k));
                 public_outs.push(r.public_output(k));
             }
-            parts.extend_from_slice(&[&r.tr[..], &r.mu[..], &r.c_tilde[..]]);
+            parts.extend_from_slice(&[&r.key.tr[..], &r.mu[..], &r.c_tilde[..]]);
+            let at = *by_ptr.entry(Arc::as_ptr(&r.key)).or_insert_with(|| {
+                *by_bytes.entry(&r.key.pk.bytes[..]).or_insert_with(|| {
+                    keys.push(r.key.clone());
+                    keys.len() as u32 - 1
+                })
+            });
+            key_of.push(at);
         }
         let mut digest = [0u8; 32];
         shake256_parts(&parts, &mut digest);
-        Self { records, publics, public_outs, digest }
+        Self { records, keys, key_of, publics, public_outs, digest }
+    }
+
+    /// How many distinct keys sign the batch.
+    pub fn distinct_keys(&self) -> usize {
+        self.keys.len()
     }
 
     pub fn len(&self) -> usize {
@@ -404,7 +456,7 @@ pub fn witness_table(st: &Statement, sigs: &[Signature]) -> Result<Vec<u64>, Wit
         if weight > OMEGA {
             return Err(WitnessError::HintWeight);
         }
-        let w_approx = mldsa65::w_approx(&rec.a_hat, &rec.pk.t1, &rec.c, &sig.z);
+        let w_approx = mldsa65::w_approx(&rec.key.a_hat, &rec.key.pk.t1, &rec.c, &sig.z);
         let mut w1 = vec![[0u8; N]; K];
         for r in 0..K {
             for j in 0..N {
@@ -473,63 +525,81 @@ fn draw_beta(t: &mut BinTranscript) -> Vec<[Poly; K]> {
         .collect()
 }
 
-/// The weights of one record's module equations.
-struct Cong {
-    /// `W_w[rep][r]`, shared by every record.
-    ww: Vec<[Poly; K]>,
-    /// `W_z[rep][s]`.
+/// The weights of one key's module equations, for the batch's `β`.
+struct KeyCong {
+    /// `W_z[rep][s] = -NTT^T(Σ_r β_r ∘ Â_rs)`, in `[0, q)`.
     wz: Vec<[Poly; L]>,
-    /// `K_c[rep] = Σ β ĉ t̂ mod q`.
-    kc: Vec<i64>,
+    /// `Σ_{s,i} W_z[rep][s][i]`.
+    wz_sum: Vec<i128>,
+    /// `V[rep] = NTT^T(Σ_r β_r ∘ t̂_r)`: a record's `K_c[rep]` is `⟨c, V[rep]⟩ mod q`.
+    vt: Vec<Poly>,
 }
 
+/// `W_w[rep][r] = NTT^T β_r`, the same for every record.
 fn shared_ww(beta: &[[Poly; K]]) -> Vec<[Poly; K]> {
     beta.iter().map(|b| core::array::from_fn(|r| ntt_t(&b[r]))).collect()
 }
 
-fn record_cong(rec: &PublicRecord, beta: &[[Poly; K]], ww: &[[Poly; K]]) -> Cong {
+/// `Σ_r β_r ∘ col(r) mod q`: six products below `2^46` are summed before one reduction.
+fn beta_dot<'a>(b: &[Poly; K], col: impl Fn(usize) -> &'a Poly) -> Poly {
+    core::array::from_fn(|j| (0..K).map(|r| b[r][j] * col(r)[j]).sum::<i64>() % Q)
+}
+
+fn key_cong(key: &KeyData, beta: &[[Poly; K]]) -> KeyCong {
     let mut wz = Vec::with_capacity(REPS);
-    let mut kc = Vec::with_capacity(REPS);
+    let mut wz_sum = Vec::with_capacity(REPS);
+    let mut vt = Vec::with_capacity(REPS);
     for b in beta {
-        wz.push(core::array::from_fn(|s| {
-            let acc: Poly = core::array::from_fn(|j| (0..K).fold(0, |a, r| (a + b[r][j] * rec.a_hat[r][s][j]) % Q));
-            let n = ntt_t(&acc);
+        let w: [Poly; L] = core::array::from_fn(|s| {
+            let n = ntt_t(&beta_dot(b, |r| &key.a_hat[r][s]));
             core::array::from_fn(|i| (Q - n[i]) % Q)
-        }));
-        kc.push((0..K).fold(0, |a, r| (0..N).fold(a, |a, j| (a + b[r][j] * rec.c_hat[j] % Q * rec.t_hat[r][j]) % Q)));
+        });
+        wz_sum.push(w.iter().flatten().map(|&x| x as i128).sum());
+        wz.push(w);
+        vt.push(ntt_t(&beta_dot(b, |r| &key.t_hat[r])));
     }
-    Cong { ww: ww.to_vec(), wz, kc }
+    KeyCong { wz, wz_sum, vt }
+}
+
+/// `K_c[rep] = Σ_{r,j} β_r[j] ĉ[j] t̂_r[j] mod q` of a record with challenge `c`, as `⟨c, V[rep]⟩`
+/// (`⟨NTT c, u⟩ = ⟨c, NTT^T u⟩`): one term for each of the 49 nonzero coefficients of `c`.
+fn record_kc(c: &[i32; N], key: &KeyCong) -> [i64; REPS] {
+    core::array::from_fn(|rep| {
+        c.iter().zip(&key.vt[rep]).filter(|(c, _)| **c != 0).map(|(&c, &v)| c as i64 * v).sum::<i64>().rem_euclid(Q)
+    })
 }
 
 /// `S = Σ W_w w' + Σ W_z z + K_c` from the committed words, and its quotient by `q`
 /// (`(S - r) / q` with `r = S mod q`; the honest `r` is zero).
-fn quotients(bits: &[u64], records: usize, congs: &[Cong]) -> Vec<i64> {
-    let mut out = vec![0i64; records * REPS];
+fn quotients(bits: &[u64], st: &Statement, ww: &[[Poly; K]], keys: &[KeyCong]) -> Vec<i64> {
+    let mut out = vec![0i64; st.len() * REPS];
     par::for_each_aligned_chunk_mut(&mut out, REPS, 1, |off, part| {
         for (n, qs) in part.chunks_exact_mut(REPS).enumerate() {
-            record_quotients(bits, off / REPS + n, &congs[off / REPS + n], qs);
+            let t = off / REPS + n;
+            let key = &keys[st.key_of[t] as usize];
+            record_quotients(bits, t, ww, key, &record_kc(&st.records[t].c, key), qs);
         }
     });
     out
 }
 
 /// One record's quotients into `qs` (`REPS` entries).
-fn record_quotients(bits: &[u64], t: usize, c: &Cong, qs: &mut [i64]) {
+fn record_quotients(bits: &[u64], t: usize, ww: &[[Poly; K]], key: &KeyCong, kc: &[i64; REPS], qs: &mut [i64]) {
     let w = weights();
     let base = t << RECORD_VARS;
     let wp: Vec<i128> = (0..K * N).map(|k| read_word(bits, base + HINT_AT + CELL * k + WP_OFF, &w.wp) as i128).collect();
     let z: Vec<i128> =
         (0..L * N).map(|m| read_word(bits, base + Z_AT + Z_BITS * m, &w.z) as i128 - SIGMA as i128).collect();
     for (rep, q) in qs.iter_mut().enumerate() {
-        let mut s = c.kc[rep] as i128;
+        let mut s = kc[rep] as i128;
         for r in 0..K {
             for i in 0..N {
-                s += c.ww[rep][r][i] as i128 * wp[N * r + i];
+                s += ww[rep][r][i] as i128 * wp[N * r + i];
             }
         }
         for sx in 0..L {
             for i in 0..N {
-                s += c.wz[rep][sx][i] as i128 * z[N * sx + i];
+                s += key.wz[rep][sx][i] as i128 * z[N * sx + i];
             }
         }
         *q = s.div_euclid(Q as i128) as i64;
@@ -541,20 +611,18 @@ fn record_quotients(bits: &[u64], t: usize, c: &Cong, qs: &mut [i64]) {
 
 #[inline]
 fn fp_i(x: i128) -> Fp {
-    let p = dsig_field::fp::P as i128;
-    Fp::new(x.rem_euclid(p) as u64)
+    Fp::from_i128(x)
 }
 
 #[inline]
 fn scale(e: Ext5, c: i128) -> Ext5 {
-    e * Ext5::from(fp_i(c))
+    e.mul_base(fp_i(c))
 }
 
-/// The combined weight `λ` of every word of one record: the sum over the record's identities of
-/// `α^m` times the word's coefficient in identity `m`.
-struct RecordLambda {
+/// The combined weight `λ` of every word of a record but its `z` words: the sum over the record's
+/// identities of `α^m` times the word's coefficient in identity `m`. The same in every record.
+struct SharedLambda {
     w1: Vec<Ext5>,
-    z: Vec<Ext5>,
     wp: Vec<Ext5>,
     lo: Vec<Ext5>,
     /// `[DP, DM, D0, OP, OM, S, A, B]` per cell.
@@ -565,7 +633,7 @@ struct RecordLambda {
 /// Identity `m` of a record: `m < 1536` the `UseHint` equation of cell `m`, then `δ+ + δ- + δ0 = 1`,
 /// `s - δ+ - a = 0`, `s + δ- + b = 1` (three blocks of 1,536), the hint weight
 /// (`M_HINT`), and the module equations (`M_HINT + 1 + rep`).
-fn record_lambda(a: &[Ext5], c: &Cong) -> RecordLambda {
+fn shared_lambda(a: &[Ext5], ww: &[[Poly; K]]) -> SharedLambda {
     let (g2, cells) = (GAMMA2 as i128, K * N);
     let mut flags = vec![[Ext5::ZERO; 8]; cells];
     let mut wp = vec![Ext5::ZERO; cells];
@@ -575,7 +643,7 @@ fn record_lambda(a: &[Ext5], c: &Cong) -> RecordLambda {
     for k in 0..cells {
         let (e1, e2, e3, e4) = (a[k], a[cells + k], a[2 * cells + k], a[3 * cells + k]);
         let (r, i) = (k / N, k % N);
-        wp[k] = (0..REPS).fold(e1, |acc, rep| acc + scale(a[M_HINT + 1 + rep], c.ww[rep][r][i] as i128));
+        wp[k] = (0..REPS).fold(e1, |acc, rep| acc + scale(a[M_HINT + 1 + rep], ww[rep][r][i] as i128));
         w1[k] = scale(e1, -2 * g2);
         lo[k] = -e1;
         flags[k] = [
@@ -589,21 +657,26 @@ fn record_lambda(a: &[Ext5], c: &Cong) -> RecordLambda {
             e4,
         ];
     }
-    let z = (0..L * N)
-        .map(|m| (0..REPS).fold(Ext5::ZERO, |acc, rep| acc + scale(a[M_HINT + 1 + rep], c.wz[rep][m / N][m % N] as i128)))
-        .collect();
-    RecordLambda { w1, z, wp, lo, flags, slack: ah }
+    SharedLambda { w1, wp, lo, flags, slack: ah }
 }
 
-/// `Σ_m α^m rhs_m` of one record.
-fn record_rhs(a: &[Ext5], c: &Cong, quotients: &[i64], shared: Ext5) -> Ext5 {
-    let mut acc = shared;
-    for rep in 0..REPS {
-        let sum_wz: i128 = c.wz[rep].iter().flatten().map(|&x| x as i128).sum();
-        let rhs = Q as i128 * quotients[rep] as i128 - c.kc[rep] as i128 + SIGMA as i128 * sum_wz;
-        acc += scale(a[M_HINT + 1 + rep], rhs);
+/// The weights of one key's `z` words: `Σ_rep α^(M_HINT + 1 + rep) W_z[rep]`.
+fn key_lambda_z(a_mod: &[Ext5; REPS], key: &KeyCong) -> Vec<Ext5> {
+    (0..L * N)
+        .map(|m| (0..REPS).fold(Ext5::ZERO, |acc, rep| acc + scale(a_mod[rep], key.wz[rep][m / N][m % N] as i128)))
+        .collect()
+}
+
+/// `Σ_m w[m] e[m]` for integer weights in `[0, q)`: each limb's sum stays below `2^95`
+/// (`1,280 · 2^23 · 2^61`) and is reduced once.
+fn int_dot(w: &[Poly; L], e: &[Ext5]) -> Ext5 {
+    let mut acc = [0u128; 5];
+    for (&w, e) in w.iter().flatten().zip(e) {
+        for (a, x) in acc.iter_mut().zip(e.0) {
+            *a += w as u128 * x.value() as u128;
+        }
     }
-    acc
+    Ext5(acc.map(Fp::from_u128))
 }
 
 /// The record-independent part of the right-hand sides: `Σ_k [α^k (1 - γ2) + α^(1536 + k) +
@@ -617,8 +690,8 @@ fn shared_rhs(a: &[Ext5]) -> Ext5 {
     acc
 }
 
-/// The cells of a record and their top weights, word by word, in a fixed order the λ follow.
-fn for_each_word(lam: &RecordLambda, mut f: impl FnMut(usize, &[u64], Ext5)) {
+/// The words of a record other than `z` and their top weights, word by word.
+fn for_each_shared_word(lam: &SharedLambda, mut f: impl FnMut(usize, &[u64], Ext5)) {
     let w = weights();
     const ONE: [u64; 1] = [1];
     const BIN4: [u64; 4] = [1, 2, 4, 8];
@@ -631,56 +704,71 @@ fn for_each_word(lam: &RecordLambda, mut f: impl FnMut(usize, &[u64], Ext5)) {
             f(at + off, &ONE, lam.flags[k][o]);
         }
     }
-    for m in 0..L * N {
-        f(Z_AT + Z_BITS * m, &w.z, lam.z[m]);
-    }
     f(SLACK_AT, &w.slack, lam.slack);
 }
 
-/// `W = lift(ξ) + Σ_t (α^IDENTITIES)^t Σ_m α^m coefficients_m`.
-struct MlDsaForm {
+/// `W = lift(ξ) + Σ_t (α^IDENTITIES)^t Σ_m α^m coefficients_m`, kept as its factors: the shared `λ`,
+/// each record's power, and each key's `z` weights.
+struct MlDsaForm<'a> {
     num_vars: usize,
     lift: HashLift,
     xi: Ext5,
     alpha: Ext5,
-    /// `λ` of every record, already scaled by `(α^IDENTITIES)^t`.
-    lambdas: Vec<RecordLambda>,
+    /// `α^(M_HINT + 1 + rep)`.
+    a_mod: [Ext5; REPS],
+    shared: SharedLambda,
+    /// `(α^IDENTITIES)^t`.
+    steps: Vec<Ext5>,
+    keys: &'a [KeyCong],
+    key_of: &'a [u32],
+    /// Nanoseconds the last [`LinearForm::weight_at`] took.
+    weight_ns: AtomicU64,
 }
 
-impl MlDsaForm {
-    fn new(num_vars: usize, lift: HashLift, xi: Ext5, alpha: Ext5, a: &[Ext5], congs: &[Cong], step: Ext5) -> Self {
-        let lambdas = par::map_range(congs.len(), 1, |t| {
-            let f = pow(step, t as u64);
-            let scaled: Vec<Ext5> = a.iter().map(|&x| x * f).collect();
-            record_lambda(&scaled, &congs[t])
-        });
-        Self { num_vars, lift, xi, alpha, lambdas }
-    }
+/// The powers `α^m` of the identities, each record's power `(α^IDENTITIES)^t`, and the powers of
+/// the module equations.
+struct Powers {
+    a: Vec<Ext5>,
+    steps: Vec<Ext5>,
+    a_mod: [Ext5; REPS],
 }
 
-fn pow(mut b: Ext5, mut e: u64) -> Ext5 {
-    let mut r = Ext5::ONE;
-    while e > 0 {
-        if e & 1 == 1 {
-            r *= b;
-        }
-        b *= b;
-        e >>= 1;
-    }
-    r
-}
-
-fn alpha_powers(alpha: Ext5) -> (Vec<Ext5>, Ext5) {
+fn powers(alpha: Ext5, records: usize) -> Powers {
     let mut a = Vec::with_capacity(IDENTITIES);
     let mut p = Ext5::ONE;
     for _ in 0..IDENTITIES {
         a.push(p);
         p *= alpha;
     }
-    (a, p)
+    let mut steps = Vec::with_capacity(records);
+    let mut f = Ext5::ONE;
+    for _ in 0..records {
+        steps.push(f);
+        f *= p;
+    }
+    let a_mod = core::array::from_fn(|rep| a[M_HINT + 1 + rep]);
+    Powers { a, steps, a_mod }
 }
 
-impl LinearForm for MlDsaForm {
+impl<'a> MlDsaForm<'a> {
+    fn new(st: &'a Statement, lift: HashLift, xi: Ext5, alpha: Ext5, pw: Powers, ww: &[[Poly; K]], keys: &'a [KeyCong]) -> Self {
+        let shared = shared_lambda(&pw.a, ww);
+        Self {
+            num_vars: st.num_vars(),
+            lift,
+            xi,
+            alpha,
+            a_mod: pw.a_mod,
+            shared,
+            steps: pw.steps,
+            keys,
+            key_of: &st.key_of,
+            weight_ns: AtomicU64::new(0),
+        }
+    }
+}
+
+impl LinearForm for MlDsaForm<'_> {
     fn num_weights(&self) -> usize {
         1 << self.num_vars
     }
@@ -693,37 +781,80 @@ impl LinearForm for MlDsaForm {
     fn weights(&self) -> Vec<Ext5> {
         let mut w = vec![Ext5::ZERO; 1 << self.num_vars];
         self.lift.fill(&mut w);
+        let key_z: Vec<Vec<Ext5>> = self.keys.iter().map(|k| key_lambda_z(&self.a_mod, k)).collect();
+        let zw = &weights().z;
         par::for_each_aligned_chunk_mut(&mut w, 1 << RECORD_VARS, 1, |off, part| {
             for (n, rec) in part.chunks_exact_mut(1 << RECORD_VARS).enumerate() {
-                let lam = &self.lambdas[(off >> RECORD_VARS) + n];
-                for_each_word(lam, |at, tw, l| {
+                let t = (off >> RECORD_VARS) + n;
+                let f = self.steps[t];
+                let mut put = |at: usize, tw: &[u64], l: Ext5| {
+                    let l = l * f;
                     for (k, &x) in tw.iter().enumerate() {
-                        rec[at + k] += l * Ext5::from(Fp::new(x));
+                        rec[at + k] += l.mul_base(Fp::new(x));
                     }
-                });
+                };
+                for_each_shared_word(&self.shared, &mut put);
+                for (m, &l) in key_z[self.key_of[t] as usize].iter().enumerate() {
+                    put(Z_AT + Z_BITS * m, zw, l);
+                }
             }
         });
         w
     }
 
     fn weight_at(&self, z: &[Ext5]) -> Ext5 {
-        let lo = eq_table(&z[..RECORD_VARS]);
+        let start = Instant::now();
+        // `eq(x, cell) = eq6[cell mod 64] · eq11[cell / 64]`: a word lies in one or two 64-cell
+        // blocks, and its part in a block is an inner product with `eq6` alone.
+        let eq6 = eq_table(&z[..6]);
+        let eq11 = eq_table(&z[6..RECORD_VARS]);
         let hi = eq_table(&z[RECORD_VARS..self.num_vars]);
-        // `e_word = Σ_k tw_k eq_lo(cell_k)` is the same in every record.
-        let mut evals = Vec::with_capacity(16 * K * N);
-        for_each_word(&self.lambdas[0], |at, tw, _| {
-            evals.push(tw.iter().enumerate().fold(Ext5::ZERO, |acc, (k, &x)| acc + lo[at + k] * Ext5::from(Fp::new(x))));
+        // `Σ_k tw[k] eq6[o + k]`, the limbs summed before one reduction (`23 · 2^23 · 2^61 < 2^89`).
+        let inner = |o: usize, tw: &[u64]| {
+            let mut acc = [0u128; 5];
+            for (e, &x) in eq6[o..o + tw.len()].iter().zip(tw) {
+                for (a, limb) in acc.iter_mut().zip(e.0) {
+                    *a += x as u128 * limb.value() as u128;
+                }
+            }
+            Ext5(acc.map(Fp::from_u128))
+        };
+        let pieces = |at: usize, tw: &[u64], f: &mut dyn FnMut(usize, Ext5)| {
+            let (block, o) = (at >> 6, at & 63);
+            let n0 = tw.len().min(64 - o);
+            f(block, inner(o, &tw[..n0]));
+            if n0 < tw.len() {
+                f(block + 1, inner(0, &tw[n0..]));
+            }
+        };
+        // The shared words, summed by block: `S = Σ_block eq11[block] Σ_pieces λ · inner`.
+        let mut by_block = vec![Ext5::ZERO; eq11.len()];
+        for_each_shared_word(&self.shared, |at, tw, l| pieces(at, tw, &mut |block, v| by_block[block] += l * v));
+        let shared = by_block.iter().zip(&eq11).fold(Ext5::ZERO, |acc, (&s, &e)| acc + s * e);
+        // `e_z[m] = Σ_k tw_k eq(x, cell_k)` of each `z` word, the same in every record.
+        let zw = &weights().z;
+        let e_z: Vec<Ext5> = (0..L * N)
+            .map(|m| {
+                let mut e = Ext5::ZERO;
+                pieces(Z_AT + Z_BITS * m, zw, &mut |block, v| e += eq11[block] * v);
+                e
+            })
+            .collect();
+        // What the records of each key weigh at the point, and all records together.
+        let mut by_key = vec![Ext5::ZERO; self.keys.len()];
+        let mut all = Ext5::ZERO;
+        for (t, &f) in self.steps.iter().enumerate() {
+            let x = hi[t] * f;
+            by_key[self.key_of[t] as usize] += x;
+            all += x;
+        }
+        let keyed = par::map_range(self.keys.len(), 8, |k| {
+            let key = &self.keys[k];
+            by_key[k] * (0..REPS).fold(Ext5::ZERO, |acc, rep| acc + self.a_mod[rep] * int_dot(&key.wz[rep], &e_z))
         });
-        let parts = par::map_range(self.lambdas.len(), 1, |t| {
-            let mut acc = Ext5::ZERO;
-            let mut i = 0;
-            for_each_word(&self.lambdas[t], |_, _, l| {
-                acc += l * evals[i];
-                i += 1;
-            });
-            acc * hi[t]
-        });
-        self.lift.weight_at(z) + parts.into_iter().fold(Ext5::ZERO, |a, b| a + b)
+        let v = self.lift.weight_at(z) + all * shared + keyed.into_iter().fold(Ext5::ZERO, |a, b| a + b);
+        self.weight_ns.store(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        v
     }
 }
 
@@ -868,15 +999,14 @@ pub fn prove_table(
     let (gkr, reduction, r_h) = prove_hash(&state.root, bits, &hb, t);
     let beta = draw_beta(t);
     let ww = shared_ww(&beta);
-    let congs: Vec<Cong> = par::map_range(st.len(), 1, |i| record_cong(&st.records[i], &beta, &ww));
-    let qs = quotients(bits, st.len(), &congs);
+    let keys: Vec<KeyCong> = par::map_range(st.keys.len(), 1, |i| key_cong(&st.keys[i], &beta));
+    let qs = quotients(bits, st, &ww, &keys);
     absorb_quotients(t, &qs);
     let r_h: Vec<TowerHash> = r_h.into_iter().map(TowerHash).collect();
     let chunks = lift_chunks(nv);
     let c_prime = lift_poly_chunks(chunks, &r_h, bits);
     let (xi, alpha) = draw_lift_chals(t, &c_prime);
-    let (a, step) = alpha_powers(alpha);
-    let form = MlDsaForm::new(nv, HashLift::new(chunks, &r_h, xi), xi, alpha, &a, &congs, step);
+    let form = MlDsaForm::new(st, HashLift::new(chunks, &r_h, xi), xi, alpha, powers(alpha, st.len()), &ww, &keys);
     let (_v, opening) = prove_open_linear(params, &state, &form, t)?;
     Ok((state.root, MlDsaBatchProof { gkr, reduction, quotients: qs, c_prime, opening }))
 }
@@ -893,6 +1023,21 @@ pub fn prove(
     prove_table(params, st, &bits, blinder_seed, t).map_err(|_| WitnessError::Shape)
 }
 
+/// Milliseconds of the verifier's parts ([`verify_timed`]).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct VerifyTimes {
+    /// The Keccak GKR, the claim reduction and the lift's checks.
+    pub hash: f64,
+    /// `β`, `NTT^T β` and each distinct key's weights.
+    pub keys: f64,
+    /// The identities' powers, the shared weights and the right-hand side.
+    pub form: f64,
+    /// The form at the opening's point.
+    pub weight_at: f64,
+    /// The opening, without the form's evaluation.
+    pub opening: f64,
+}
+
 /// Verify the aggregate against the commitment `root`.
 pub fn verify(
     params: &OuterLab71Params,
@@ -901,35 +1046,64 @@ pub fn verify(
     proof: &MlDsaBatchProof,
     t: &mut BinTranscript,
 ) -> Result<(), MlDsaBatchError> {
+    verify_timed(params, root, st, proof, t).map(|_| ())
+}
+
+/// [`verify`], with the time each part took.
+pub fn verify_timed(
+    params: &OuterLab71Params,
+    root: &OuterLab71Commitment,
+    st: &Statement,
+    proof: &MlDsaBatchProof,
+    t: &mut BinTranscript,
+) -> Result<VerifyTimes, MlDsaBatchError> {
     let nv = st.num_vars();
     if st.is_empty() || params.shape.num_vars != nv || proof.quotients.len() != st.len() * REPS {
         return Err(MlDsaBatchError::Shape);
     }
+    let mut times = VerifyTimes::default();
+    let mut clock = Instant::now();
+    let mut lap = |slot: &mut f64| {
+        *slot = clock.elapsed().as_secs_f64() * 1e3;
+        clock = Instant::now();
+    };
     let hb = st.hash_batch();
     let (r_h, v_h) = verify_hash(root, &hb, &proof.gkr, &proof.reduction, t).map_err(MlDsaBatchError::Hash)?;
     check_lift(&proof.c_prime, TowerHash(v_h)).map_err(MlDsaBatchError::Lift)?;
+    lap(&mut times.hash);
     let beta = draw_beta(t);
     if proof.quotients.iter().any(|q| q.unsigned_abs() >= QUOTIENT_BOUND as u64) {
         return Err(MlDsaBatchError::Quotient);
     }
     absorb_quotients(t, &proof.quotients);
     let ww = shared_ww(&beta);
-    let congs: Vec<Cong> = par::map_range(st.len(), 1, |i| record_cong(&st.records[i], &beta, &ww));
+    let keys: Vec<KeyCong> = par::map_range(st.keys.len(), 1, |i| key_cong(&st.keys[i], &beta));
+    lap(&mut times.keys);
     let r_h: Vec<TowerHash> = r_h.into_iter().map(TowerHash).collect();
     let chunks = lift_chunks(nv);
     let (xi, alpha) = draw_lift_chals(t, &proof.c_prime);
-    let (a, step) = alpha_powers(alpha);
-    let shared = shared_rhs(&a);
-    let mut rhs = Ext5::ZERO;
-    let mut f = Ext5::ONE;
-    for (i, c) in congs.iter().enumerate() {
-        let scaled: Vec<Ext5> = a.iter().map(|&x| x * f).collect();
-        rhs += record_rhs(&scaled, c, &proof.quotients[REPS * i..REPS * (i + 1)], shared * f);
-        f *= step;
+    let pw = powers(alpha, st.len());
+    // `Σ_t step^t (shared + Σ_rep α^rep (q Q - K_c + σ Σ W_z))`.
+    let mut all = Ext5::ZERO;
+    let mut by_rep = [Ext5::ZERO; REPS];
+    for (i, rec) in st.records.iter().enumerate() {
+        let key = &keys[st.key_of[i] as usize];
+        let kc = record_kc(&rec.c, key);
+        all += pw.steps[i];
+        for rep in 0..REPS {
+            let rhs = Q as i128 * proof.quotients[REPS * i + rep] as i128 - kc[rep] as i128 + SIGMA as i128 * key.wz_sum[rep];
+            by_rep[rep] += scale(pw.steps[i], rhs);
+        }
     }
-    let form = MlDsaForm::new(nv, HashLift::new(chunks, &r_h, xi), xi, alpha, &a, &congs, step);
+    let rhs = (0..REPS).fold(shared_rhs(&pw.a) * all, |acc, rep| acc + pw.a_mod[rep] * by_rep[rep]);
+    let form = MlDsaForm::new(st, HashLift::new(chunks, &r_h, xi), xi, alpha, pw, &ww, &keys);
     let v = lift_eval(&proof.c_prime, xi) + rhs;
-    verify_open_linear(params, root, &form, v, ColumnKind::Bit, None, &proof.opening, t).map_err(MlDsaBatchError::Opening)
+    lap(&mut times.form);
+    verify_open_linear(params, root, &form, v, ColumnKind::Bit, None, &proof.opening, t).map_err(MlDsaBatchError::Opening)?;
+    lap(&mut times.opening);
+    times.weight_at = form.weight_ns.load(Ordering::Relaxed) as f64 / 1e6;
+    times.opening -= times.weight_at;
+    Ok(times)
 }
 
 #[cfg(test)]
@@ -984,6 +1158,116 @@ mod tests {
                 assert_eq!(read_word(&cell, WP_OFF, &weights().wp), wp);
             }
         }
+    }
+
+    /// Four records of two keys in the order `A B B A`, each key's data built once.
+    fn signed_shared(seed: u8) -> (Statement, Vec<Signature>) {
+        let keys: Vec<_> = (0..2u8)
+            .map(|i| {
+                let sk = ExpandedSigningKey::<MlDsa65>::from_seed(&Seed::from([seed.wrapping_add(i); 32]));
+                let pk = sk.verifying_key().encode().as_slice().to_vec();
+                (sk, KeyData::new(&pk).unwrap(), pk)
+            })
+            .collect();
+        let mut recs = Vec::new();
+        let mut sigs = Vec::new();
+        for (i, k) in [0usize, 1, 1, 0].into_iter().enumerate() {
+            let (sk, key, pk) = &keys[k];
+            let msg = format!("call {i} of wallet {seed}").into_bytes();
+            let sig = sk.sign_deterministic(&msg, CTX).expect("context fits").encode().as_slice().to_vec();
+            assert!(mldsa65::verify(pk, &msg, CTX, &sig));
+            let s = Signature::from_bytes(&sig).unwrap();
+            recs.push(PublicRecord::for_key(key, &mldsa65::format_message(&msg, CTX).unwrap(), s.c_tilde).unwrap());
+            sigs.push(s);
+        }
+        (Statement::new(recs), sigs)
+    }
+
+    #[test]
+    fn form_at_a_point_is_the_mle_of_its_weights() {
+        use dsig_field::poly::mle_eval;
+        let (st, _) = signed_shared(40);
+        assert_eq!((st.len(), st.distinct_keys()), (4, 2));
+        let mut t = BinTranscript::new(b"mldsa-dt/form");
+        let beta = draw_beta(&mut t);
+        let ww = shared_ww(&beta);
+        let keys: Vec<KeyCong> = st.keys.iter().map(|k| key_cong(k, &beta)).collect();
+        let nv = st.num_vars();
+        let r_h: Vec<TowerHash> = (0..nv).map(|_| TowerHash(t.challenge_ext())).collect();
+        let (xi, alpha) = (WordChannel::challenge::<Ext5>(&mut t), WordChannel::challenge::<Ext5>(&mut t));
+        let form = MlDsaForm::new(&st, HashLift::new(lift_chunks(nv), &r_h, xi), xi, alpha, powers(alpha, st.len()), &ww, &keys);
+        let dense = form.weights();
+        for _ in 0..3 {
+            let z: Vec<Ext5> = (0..nv).map(|_| WordChannel::challenge::<Ext5>(&mut t)).collect();
+            assert_eq!(form.weight_at(&z), mle_eval(&dense, &z));
+        }
+        // The dense table against the identities, cell by cell: record `t` scales `α^m` by
+        // `step^t`, and its `z` weights are its own key's.
+        let pw = powers(alpha, st.len());
+        let lift_only = {
+            let mut w = vec![Ext5::ZERO; 1 << nv];
+            HashLift::new(lift_chunks(nv), &r_h, xi).fill(&mut w);
+            w
+        };
+        let tw = weights();
+        for rec in 0..st.len() {
+            let (base, f) = (rec << RECORD_VARS, pw.steps[rec]);
+            let key = key_cong(&st.records[rec].key, &beta);
+            for (s, i, bit) in [(0usize, 0usize, 0usize), (2, 17, 5), (4, 255, 19)] {
+                let cell = base + Z_AT + Z_BITS * (N * s + i) + bit;
+                let lam = (0..REPS).fold(Ext5::ZERO, |acc, rep| acc + scale(pw.a_mod[rep] * f, key.wz[rep][s][i] as i128));
+                assert_eq!(dense[cell] - lift_only[cell], lam.mul_base(Fp::new(tw.z[bit])), "z {rec} {s} {i} {bit}");
+            }
+            for (k, bit) in [(0usize, 0usize), (700, 22), (1535, 9)] {
+                let (r, i) = (k / N, k % N);
+                let cell = base + HINT_AT + CELL * k + WP_OFF + bit;
+                let lam = (0..REPS).fold(pw.a[k] * f, |acc, rep| acc + scale(pw.a_mod[rep] * f, ww[rep][r][i] as i128));
+                assert_eq!(dense[cell] - lift_only[cell], lam.mul_base(Fp::new(tw.wp[bit])), "w' {rec} {k} {bit}");
+                // `δ+`: `2γ2` in the `UseHint` equation, `1` in the flag sum, `-1` in `s = δ+ + a`, `1` in the hint weight.
+                let cells = K * N;
+                let dp = scale(pw.a[k], 2 * GAMMA2 as i128) + pw.a[cells + k] - pw.a[2 * cells + k] + pw.a[M_HINT];
+                assert_eq!(dense[base + HINT_AT + CELL * k + DP] - lift_only[base + HINT_AT + CELL * k + DP], dp * f);
+            }
+        }
+        // `K_c` through the challenge's 49 coefficients is `Σ β ĉ t̂ mod q`.
+        for rec in &st.records {
+            let key = key_cong(&rec.key, &beta);
+            let mut c_hat: Poly = core::array::from_fn(|i| (rec.c[i] as i64).rem_euclid(Q));
+            mldsa65::ntt(&mut c_hat);
+            for (rep, b) in beta.iter().enumerate() {
+                let direct =
+                    (0..K).fold(0, |a, r| (0..N).fold(a, |a, j| (a + b[r][j] * c_hat[j] % Q * rec.key.t_hat[r][j]) % Q));
+                assert_eq!(record_kc(&rec.c, &key)[rep], direct);
+            }
+        }
+    }
+
+    #[test]
+    fn records_of_shared_keys_are_accepted_and_bound() {
+        let (st, sigs) = signed_shared(50);
+        let params = params(4, [0x62; 32]).unwrap();
+        let bits = witness_table(&st, &sigs).unwrap();
+        run(&st, &bits, &params).unwrap();
+
+        // One `z` bit of the second record of key `B`.
+        let mut bad = bits.clone();
+        let x = (2 << RECORD_VARS) + Z_AT + Z_BITS * 300 + 2;
+        let v = !bit_at(&bad, x);
+        set_bit(&mut bad, x, v);
+        assert!(matches!(run(&st, &bad, &params), Err(MlDsaBatchError::Opening(_))));
+
+        // The same table under a statement that gives record 3 to key `B` (its `μ` and `c̃` stay).
+        let r = &st.records;
+        let other = PublicRecord { key: r[1].key.clone(), ..r[3].clone() };
+        let st_bad = Statement::new(vec![r[0].clone(), r[1].clone(), r[2].clone(), other]);
+        assert_eq!(st_bad.distinct_keys(), 2);
+        assert!(run(&st_bad, &bits, &params).is_err());
+
+        // A proof for `A B B A` does not verify for the records in another order.
+        let (root, proof) = prove_table(&params, &st, &bits, [7; 32], &mut BinTranscript::new(b"mldsa-dt")).unwrap();
+        let swapped = Statement::new(vec![r[1].clone(), r[0].clone(), r[2].clone(), r[3].clone()]);
+        assert!(verify(&params, &root, &swapped, &proof, &mut BinTranscript::new(b"mldsa-dt")).is_err());
+        verify(&params, &root, &st, &proof, &mut BinTranscript::new(b"mldsa-dt")).unwrap();
     }
 
     #[test]

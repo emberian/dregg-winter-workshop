@@ -378,11 +378,21 @@ fn public_sum(
     par::map_range(records, 1, |t| {
         let mut acc = BinExt::ZERO;
         for (k, p) in rec.perms.iter().enumerate() {
-            let s = &publics[t * k_count + k];
-            let v = (0..STATE_BITS)
-                .filter(|&j| state_bit(s, j) && keep(p, j))
-                .fold(BinExt::ZERO, |a, j| a + row[j]);
-            acc += v * ek[k];
+            // The set bits of the state, word by word: most public states are zero.
+            let mut v = BinExt::ZERO;
+            for (i, &word) in publics[t * k_count + k].iter().enumerate() {
+                let mut w = word;
+                while w != 0 {
+                    let j = 64 * i + w.trailing_zeros() as usize;
+                    w &= w - 1;
+                    if keep(p, j) {
+                        v += row[j];
+                    }
+                }
+            }
+            if v != BinExt::ZERO {
+                acc += v * ek[k];
+            }
         }
         acc * et[t]
     })
@@ -563,6 +573,14 @@ pub fn reduce_prove(
     (ReductionProof { records: rec_msgs, values, cells: cell_msgs, v_h }, r_h)
 }
 
+/// [`mle_eval`] of a table whose entries from `2^m` on are zero: the extension of its first `2^m`
+/// entries at the low coordinates, times `Π (1 + y_i)` over the rest (`1 - y = 1 + y` here).
+fn mle_eval_prefix(g: &[BinExt], y: &[BinExt]) -> BinExt {
+    let used = g.iter().rposition(|x| *x != BinExt::ZERO).map_or(0, |i| i + 1);
+    let m = used.next_power_of_two().trailing_zeros() as usize;
+    y[m..].iter().fold(mle_eval(&g[..1 << m], &y[..m]), |acc, &r| acc * (BinExt::ONE + r))
+}
+
 /// Verify the reduction; on success the single claim `H~(r_H) = v_h`.
 pub fn reduce_verify(
     claims: &[RecordClaim],
@@ -621,7 +639,7 @@ pub fn reduce_verify(
     let mut g_at = BinExt::ZERO;
     let mut gam = BinExt::ONE;
     for c in claims {
-        g_at += mle_eval(&c.g, &ystar) * gam;
+        g_at += mle_eval_prefix(&c.g, &ystar) * gam;
         gam = gam * gamma;
     }
     if claim != g_at * proof.v_h {
@@ -954,6 +972,17 @@ mod tests {
         let st = statement(f);
         let proof = prove(&f.params, &state, bits, &st, &mut BinTranscript::new(b"kd-test")).unwrap();
         verify_proof(&f.params, &state.root, &st, &proof, &mut BinTranscript::new(b"kd-test"))
+    }
+
+    #[test]
+    fn prefix_extension_is_the_extension() {
+        let mut t = BinTranscript::new(b"keccak-dovetail/prefix");
+        let y: Vec<BinExt> = (0..6).map(|_| t.challenge_ext()).collect();
+        for used in [0usize, 1, 2, 5, 16, 17, 64] {
+            let mut g = vec![BinExt::ZERO; 64];
+            g[..used].iter_mut().for_each(|x| *x = t.challenge_ext());
+            assert_eq!(mle_eval_prefix(&g, &y), mle_eval(&g, &y), "{used}");
+        }
     }
 
     #[test]
