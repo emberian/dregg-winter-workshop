@@ -402,11 +402,16 @@ def partsProg (node : Nat → R) (τb r : List R) (n0 : Nat) (cont : Nat → VPr
     segBatch node (L.part k).free nw (tgtPt L.nv (L.part k).ap (r.take (L.part k).wk)) (partClaims L τb n0 k)
       fun nw' => partsProg node τb r n0 cont j nw'
 
-/-- `entry_eval` on the wires of `t_vals` from `n0`: `Σ_k sel_k(r) Σ_c γ_c t_kc`, and for an indexed
-target `γ_nc Σ_{b < w} eq(τ_b, b) r_b`. -/
+/-- The parts' terms of `entry_eval`, over the placement `(k, first_k)`: `Σ_k sel_k(r) Σ_c γ_c t_kc`. -/
+def partsForm (γ r : List R) (n0 : Nat) : List (Nat × Nat) → Lin R
+  | [] => Lin.const zero
+  | (k, f) :: pl => ((Lin.sum (fun c => (Lin.at' (n0 + (k * L.nc + c))).smul (γ.getD c zero)) L.nc).smul
+      (eqAtIndexRs (r.drop (L.part k).wk) (f / 2 ^ (L.part k).wk))).plus (partsForm γ r n0 pl)
+
+/-- `entry_eval` on the wires of `t_vals` from `n0` (`part_selectors` and the columns' `γ`, the parts
+taken in their placement; for an indexed target `γ_nc Σ_{b < w} eq(τ_b, b) r_b`). -/
 def entryForm (τb γ r : List R) (n0 : Nat) : Lin R :=
-  (Lin.sum (fun k => (Lin.sum (fun c => (Lin.at' (n0 + (k * L.nc + c))).smul (γ.getD c zero)) L.nc).smul
-      (eqAtIndexRs (r.drop (L.part k).wk) (L.first k / 2 ^ (L.part k).wk))) L.parts.length).plus
+  (partsForm L γ r n0 L.place).plus
     (Lin.const (if L.indexed then mul (γ.getD L.nc zero) (sumTo (fun b => mul (eqTab τb b) (r.getD b zero)) L.w)
       else zero))
 
@@ -1473,8 +1478,191 @@ theorem partsProg_bad (h2 : Char2 R) (hS : S.Nodup) (node : Nat → R) (h0 : nod
 
 end Parts
 
+/-! ## 11. `entry_eval` on true column values is `M~(r)` -/
+
+section Entry
+
+variable {R : Type} [LawfulField R] (L : PLay) (W : Nat → Nat)
+
+/-- The placement and the pointer's width agree (`entry_vars`), and the pointer fits a word. -/
+structure PLay.EntryValid (L : PLay) : Prop where
+  wsum : L.w = entryVarsOf L.pws
+  w64 : L.w ≤ 64
+
+theorem placeAlong_fst (ws : List Nat) : ∀ (order : List Nat) (next : Nat), (placeAlong ws order next).map (·.1) = order
+  | [], _ => rfl
+  | k :: ks, next => by simp only [placeAlong, List.map_cons]; rw [placeAlong_fst ws ks]
+
+/-- The record of part `k`'s entry `u`: its columns' words. -/
+def recOf (k u : Nat) : List Nat := (List.range L.nc).map fun c => W (tgtWord L.nv (L.part k).wk (L.part k).ap c u)
+
+theorem pws_getD (k : Nat) (hk : k < L.parts.length) : L.pws.getD k 0 = (L.part k).wk := by
+  simp [PLay.pws, PLay.part, List.getD_eq_getElem?_getD, hk]
+
+/-- `Σ_{(k, f)} sel_kf(r) · t_k` over a placement, `t_k` given per part. -/
+def selSum (r : List R) (t : Nat → R) : List (Nat × Nat) → R
+  | [] => zero
+  | (k, f) :: pl => add (mul (eqAtIndexRs (r.drop (L.part k).wk) (f / 2 ^ (L.part k).wk)) (t k)) (selSum r t pl)
+
+/-- The value of the parts' terms of `entry_eval`. -/
+theorem partsForm_val (γ r : List R) (n0 : Nat) (env : List R) (hn : n0 + nt L ≤ env.length) :
+    ∀ pl : List (Nat × Nat), (∀ k f, (k, f) ∈ pl → k < L.parts.length) →
+      Val env (partsForm L γ r n0 pl)
+        (selSum L r (fun k => sumTo (fun c => CommRingOps.mul (γ.getD c zero) (env.getD (n0 + (k * L.nc + c)) zero)) L.nc) pl)
+  | [], _ => Val.const env zero
+  | (k, f) :: pl, h => by
+    have hk := h k f List.mem_cons_self
+    have hkn : (k + 1) * L.nc ≤ nt L := Nat.mul_le_mul_right _ hk
+    rw [Nat.succ_mul] at hkn
+    refine (Val.smul _ (Val.sum L.nc fun c hc => (Val.at (by omega)).smul _)).plus
+      (partsForm_val γ r n0 env hn pl fun k' f' h' => h k' f' (List.mem_cons_of_mem _ h'))
+
+/-- `mle` of the address column of an indexed target: `Σ_{b < w} eq(τ_b, b) r_b`. -/
+theorem mle_compress_index (τb r : List R) (hτ : τb.length = 6) (hr : r.length ≤ 64) :
+    mle (fun j => compress τb j) r = sumTo (fun b => CommRingOps.mul (eqTab τb b) (r.getD b zero)) r.length := by
+  have h1 : (fun j => compress τb j) = fun j => sumTo (fun b => CommRingOps.mul (eqTab τb b) (bitVal (j.testBit b) : R)) 64 :=
+    funext fun j => by
+      unfold compress
+      rw [← sum_eq_mul_eq_mle, hτ]
+      rfl
+  rw [h1, mle_sumTo]
+  have h2 : ∀ b, mle (fun j => CommRingOps.mul (eqTab τb b) (bitVal (j.testBit b) : R)) r
+      = CommRingOps.mul (eqTab τb b) (r.getD b zero) := fun b => by
+    rw [mle_scale]
+    congr 1
+    by_cases hb : b < r.length
+    · exact mle_testBit r b hb
+    · rw [List.getD_eq_getElem?_getD, List.getElem?_eq_none (by omega), Option.getD_none]
+      rw [mle_congr (w := fun _ => zero) r (fun j hj => by
+        have : j.testBit b = false := Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le hj (Nat.pow_le_pow_right (by decide) (by omega)))
+        rw [this]; rfl), mle_const]
+  rw [sumTo_congr _ fun b _ => h2 b]
+  obtain ⟨e, he⟩ : ∃ e, 64 = r.length + e := ⟨64 - r.length, by omega⟩
+  rw [he, sumTo_add_len, sumTo_eq_zero e (fun b _ => by
+    rw [List.getD_eq_getElem?_getD, List.getElem?_eq_none (by omega), Option.getD_none, LawfulCommRing.mul_zero]), add_zero]
+
+theorem selSum_sum (r : List R) (g : Nat → Nat → R) (n : Nat) : ∀ pl : List (Nat × Nat),
+    sumTo (fun c => selSum L r (fun k => g c k) pl) n = selSum L r (fun k => sumTo (fun c => g c k) n) pl
+  | [] => sumTo_eq_zero _ fun _ _ => rfl
+  | (k, f) :: pl => by
+    show sumTo (fun c => add (CommRingOps.mul _ (g c k)) (selSum L r (fun k => g c k) pl)) n = add _ _
+    rw [sumTo_add, selSum_sum r g n pl, sumTo_mul_left]
+
+theorem selSum_scale (r : List R) (a : R) (t : Nat → R) : ∀ pl : List (Nat × Nat),
+    CommRingOps.mul a (selSum L r t pl) = selSum L r (fun k => CommRingOps.mul a (t k)) pl
+  | [] => LawfulCommRing.mul_zero a
+  | (k, f) :: pl => by
+    show CommRingOps.mul a (add _ (selSum L r t pl)) = add _ (selSum L r _ pl)
+    rw [left_distrib, selSum_scale r a t pl]
+    congr 1
+    show CommRingOps.mul a (CommRingOps.mul (eqAtIndexRs (r.drop (L.part k).wk) (f / 2 ^ (L.part k).wk)) (t k))
+      = CommRingOps.mul (eqAtIndexRs (r.drop (L.part k).wk) (f / 2 ^ (L.part k).wk)) (CommRingOps.mul a (t k))
+    field_alg
+
+theorem selSum_congr (r : List R) (t t' : Nat → R) : ∀ pl : List (Nat × Nat), (∀ k f, (k, f) ∈ pl → t k = t' k) →
+    selSum L r t pl = selSum L r t' pl
+  | [], _ => rfl
+  | (k, f) :: pl, h => by
+    show add _ (selSum L r t pl) = add _ (selSum L r t' pl)
+    rw [h k f List.mem_cons_self, selSum_congr r t t' pl fun k' f' h' => h k' f' (List.mem_cons_of_mem _ h')]
+
+theorem entryEvalParts_selSum (r : List R) (V : Nat → Nat → R) : ∀ pl : List (Nat × Nat),
+    (∀ k f, (k, f) ∈ pl → k < L.parts.length) →
+    entryEvalParts L.pws V r pl = selSum L r (fun k => mle (V k) (r.take (L.part k).wk)) pl
+  | [], _ => rfl
+  | (k, f) :: pl, h => by
+    show add _ (entryEvalParts L.pws V r pl) = add _ (selSum L r _ pl)
+    rw [pws_getD L k (h k f List.mem_cons_self),
+      entryEvalParts_selSum r V pl fun k' f' h' => h k' f' (List.mem_cons_of_mem _ h')]
+
+theorem place_keys (k f : Nat) (h : (k, f) ∈ L.place) : k < L.parts.length := by
+  have := placeAlong_keys L.pws (rustOrder L.pws) 0 k f h
+  rw [rust_order_mem] at this
+  simpa [PLay.pws] using this
+
+/-- A column of the entries, compressed: the placed parts' column, zero in a gap. -/
+theorem compress_entryAt (τb : List R) (c : Nat) (j : Nat) :
+    compress τb ((entryAt L.pws (recOf L W) L.nc L.place j).getD c 0)
+      = entryTable L.pws (fun k u => compress τb ((recOf L W k u).getD c 0)) L.place j := by
+  have hsound := rust_placement_sound L.pws
+  have hnd : (L.place.map Prod.fst).Nodup := by
+    unfold PLay.place; rw [placeAlong_fst]; exact rust_order_nodup _
+  have hat := entryTable_at L.pws (fun k u => compress τb ((recOf L W k u).getD c 0)) L.place j hnd hsound.2.1
+  unfold entryAt
+  cases hf : L.place.find? (fun kf => decide (kf.2 ≤ j ∧ j < kf.2 + 2 ^ L.pws.getD kf.1 0)) with
+  | none =>
+    simp only []
+    rw [show (List.replicate L.nc 0).getD c 0 = 0 by
+      rw [List.getD_eq_getElem?_getD, List.getElem?_replicate]; split <;> rfl, compress_zero]
+    · refine (hat.2 fun k f hkf hin => ?_).symm
+      have := List.find?_eq_none.mp hf (k, f) hkf
+      simp only [decide_eq_true_eq] at this
+      exact this hin
+  | some kf =>
+    obtain ⟨k, f⟩ := kf
+    simp only []
+    have hmem := List.mem_of_find?_eq_some hf
+    have hp := List.find?_some hf
+    simp only [decide_eq_true_eq] at hp
+    exact (hat.1 k f hmem hp.1 hp.2).symm
+
+theorem entryAt_length (j : Nat) : (entryAt L.pws (recOf L W) L.nc L.place j).length = L.nc := by
+  unfold entryAt
+  split
+  · simp [recOf]
+  · simp
+
+/-- **`M~(r)`**, the compressed entries' extension at the index point: the parts' columns at their
+entry points, weighted by the selectors, and the address column for an indexed target. -/
+theorem mle_mTab (z r : List R) (hz : z.length = (tabLink (R := R) L W).N0) (hr : r.length = L.w) (hev : L.EntryValid) :
+    mle ((tabLink L W).mTab z) r = add (selSum L r (fun k => sumTo (fun c => CommRingOps.mul (((tabLink L W).γ z).getD c zero)
+        (mle (fun u => compress ((tabLink L W).τb z) ((recOf L W k u).getD c 0)) (r.take (L.part k).wk))) L.nc) L.place)
+      (if L.indexed then CommRingOps.mul (((tabLink L W).γ z).getD L.nc zero)
+        (sumTo (fun b => CommRingOps.mul (eqTab ((tabLink L W).τb z) b) (r.getD b zero)) L.w) else zero) := by
+  have hγ := (tabLink (R := R) L W).len_γ hz
+  have hτ := (tabLink (R := R) L W).len_τb hz
+  let τb := (tabLink (R := R) L W).τb z
+  let γ := (tabLink (R := R) L W).γ z
+  have hm : ∀ j, (tabLink L W).mTab z j = add (sumTo (fun c => CommRingOps.mul (γ.getD c zero)
+      (compress τb ((entryAt L.pws (recOf L W) L.nc L.place j).getD c 0))) L.nc)
+      (if L.indexed then CommRingOps.mul (γ.getD L.nc zero) (compress τb j) else zero) := by
+    intro j
+    show coord τb γ (entryAt L.pws (recOf L W) L.nc L.place j ++ if L.indexed then [j] else []) = _
+    rw [PortChecks.coord_sum _ _ L.C hγ]
+    have hlen := entryAt_length L W j
+    unfold PLay.C
+    cases hi : L.indexed
+    · simp only [Bool.false_eq_true, ↓reduceIte, List.append_nil, Nat.add_zero, add_zero]
+      rfl
+    · simp only [↓reduceIte]
+      show add (sumTo _ L.nc) _ = _
+      congr 1
+      · exact sumTo_congr _ fun c hc => by
+          congr 2
+          rw [List.getD_eq_getElem?_getD, List.getElem?_append_left (by omega), ← List.getD_eq_getElem?_getD]
+      · show CommRingOps.mul (γ.getD L.nc zero) (compress τb ((entryAt L.pws (recOf L W) L.nc L.place j ++ [j]).getD L.nc 0)) = _
+        congr 2
+        rw [List.getD_eq_getElem?_getD, List.getElem?_append_right (by omega), hlen, Nat.sub_self]
+        rfl
+  rw [show (tabLink L W).mTab z = fun j => _ from funext hm, mle_add, mle_sumTo]
+  have hsound := rust_placement_sound L.pws
+  congr 1
+  · rw [← selSum_sum]
+    refine sumTo_congr _ fun c _ => ?_
+    rw [mle_scale, show (fun j => compress τb ((entryAt L.pws (recOf L W) L.nc L.place j).getD c 0))
+      = entryTable L.pws (fun k u => compress τb ((recOf L W k u).getD c 0)) L.place from funext (compress_entryAt L W τb c),
+      mle_entryTable L.pws _ r L.place (fun k f h => ⟨hsound.1 k f h, by rw [hr, hev.wsum]; exact hsound.2.2 k f h⟩),
+      entryEvalParts_selSum L r _ _ (place_keys L), selSum_scale]
+  · cases hi : L.indexed
+    · simp only [Bool.false_eq_true, ↓reduceIte]; exact mle_const _ _
+    · simp only [↓reduceIte]
+      rw [mle_scale, mle_compress_index τb r hτ (by rw [hr]; exact hev.w64), hr]
+
+end Entry
+
 #assert_std_axioms count_perm tuples_nodup zip3_unzip3 unzip3_zip3 count_toTab gather_truth chunk_point host_truths
   ptr_point ptr_truths prodChain_bound ohChain_bound sharedN_full shared_bad
-  row_final_true hosts_bound lam_bound shares_bound
+  row_final_true hosts_bound lam_bound shares_bound partsProg_any partsProg_bad partsForm_val mle_compress_index
+  compress_entryAt mle_mTab
 
 end PanZk.Zkvm.HiddenPointer
