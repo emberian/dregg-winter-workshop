@@ -532,9 +532,11 @@ theorem call_flags (ver : SbpfWordSem.Version) :
       (BitVec.ofNat 64 (ctlOfInsn ver (.callReg r))).getLsbD 15 = true) ∧
     (BitVec.ofNat 64 (ctlOfInsn ver .exit)).getLsbD 14 = true := by
   refine ⟨fun t => ?_, fun r => ?_, ?_⟩
-  · show (BitVec.ofNat 64 (reg rCall + jImm + srcOne + needNext)).getLsbD 14 = false ∧
-      (BitVec.ofNat 64 (reg rCall + jImm + srcOne + needNext)).getLsbD 15 = false
-    decide
+  · show (BitVec.ofNat 64 (reg rCall + jImm + srcOne + needNext +
+        (if ver.staticSyscalls then 0 else srcSys))).getLsbD 14 = false ∧
+      (BitVec.ofNat 64 (reg rCall + jImm + srcOne + needNext +
+        (if ver.staticSyscalls then 0 else srcSys))).getLsbD 15 = false
+    cases ver <;> decide
   · show (BitVec.ofNat 64 (reg rCall + caReg + aBelow10 + needNext +
         (if ver.callxUsesDst then 0 else if ver.callxUsesSrc then aSrc else aImmReg))).getLsbD 14 = false ∧
       (BitVec.ofNat 64 (reg rCall + caReg + aBelow10 + needNext +
