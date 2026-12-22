@@ -38,18 +38,18 @@ fn as_bytes(v: &[u64]) -> &[u8] {
 }
 
 const SPV_MASK: [(usize, &[u8]); 3] = [
-    (256, include_bytes!("../shaders/stream/q_mask_n256.spv")),
-    (2048, include_bytes!("../shaders/stream/q_mask_n2048.spv")),
-    (4096, include_bytes!("../shaders/stream/q_mask_n4096.spv")),
+    (256, spirv!("stream/q_mask_n256")),
+    (2048, spirv!("stream/q_mask_n2048")),
+    (4096, spirv!("stream/q_mask_n4096")),
 ];
 const SPV_ROWS: [(usize, &[u8]); 3] = [
-    (256, include_bytes!("../shaders/stream/q_rows_n256.spv")),
-    (2048, include_bytes!("../shaders/stream/q_rows_n2048.spv")),
-    (4096, include_bytes!("../shaders/stream/q_rows_n4096.spv")),
+    (256, spirv!("stream/q_rows_n256")),
+    (2048, spirv!("stream/q_rows_n2048")),
+    (4096, spirv!("stream/q_rows_n4096")),
 ];
-const SPV_TRANSPOSE: &[u8] = include_bytes!("../shaders/stream/q_transpose.spv");
-const SPV_SCAN_DOT: &[u8] = include_bytes!("../shaders/stream/scan_dot.spv");
-const SPV_SCAN_MAD: &[u8] = include_bytes!("../shaders/stream/scan_mad.spv");
+const SPV_TRANSPOSE: &[u8] = spirv!("stream/q_transpose");
+const SPV_SCAN_DOT: &[u8] = spirv!("stream/scan_dot");
+const SPV_SCAN_MAD: &[u8] = spirv!("stream/scan_mad");
 
 /// Largest `|a|` the digit-plane scan represents (eight balanced base-256 digits).
 const SCAN_PLANES_MAX: usize = 8;

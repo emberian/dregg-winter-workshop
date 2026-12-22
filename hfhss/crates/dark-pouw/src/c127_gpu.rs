@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The C127 `ct x ct` datapath ([`crate::c127_ctct_lora`]) on a Vulkan compute device.
 //!
-//! Every kernel is a SPIR-V module compiled from `shaders/fhe/*.comp` (checked in next to its source; the
-//! compiler version is pinned in `shaders/fhe/GLSLANG_VERSION`) and loaded through [`crate::vulkan_ffi`]. All
+//! Every kernel is a SPIR-V module that `build.rs` compiles from `shaders/fhe/*.comp` (with the glslang release
+//! pinned in `shaders/GLSLANG_VERSION`) and that is loaded through [`crate::vulkan_ffi`]. All
 //! kernels compute canonical residues, so each device result is compared bit for bit against the CPU path
 //! ([`gate`]).
 //!
@@ -29,35 +29,35 @@ use crate::xof::ds;
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-const SPV_NTT: &[u8] = include_bytes!("../shaders/fhe/ntt.spv");
-const SPV_NTT_FROM: &[u8] = include_bytes!("../shaders/fhe/ntt_from.spv");
-const SPV_NTT_MD: &[u8] = include_bytes!("../shaders/fhe/ntt_md.spv");
-const SPV_SLOT: &[u8] = include_bytes!("../shaders/fhe/slot.spv");
-const SPV_SLOT_CONV: &[u8] = include_bytes!("../shaders/fhe/slot_conv.spv");
-const SPV_POINTWISE: &[u8] = include_bytes!("../shaders/fhe/pointwise.spv");
-const SPV_KS_IP: &[u8] = include_bytes!("../shaders/fhe/ks_ip.spv");
-const SPV_KS_NTT: &[u8] = include_bytes!("../shaders/fhe/ks_ntt.spv");
-const SPV_BCONV: &[u8] = include_bytes!("../shaders/fhe/bconv.spv");
-const SPV_BCONV_I8: &[u8] = include_bytes!("../shaders/fhe/bconv_i8.spv");
-const SPV_XOF_A: &[u8] = include_bytes!("../shaders/fhe/xof_a.spv");
-const SPV_GATHER: &[u8] = include_bytes!("../shaders/fhe/gather.spv");
-const SPV_GEMM: &[u8] = include_bytes!("../shaders/fhe/gemm.spv");
-const SPV_GEMM_I8: &[u8] = include_bytes!("../shaders/fhe/gemm_i8.spv");
-const SPV_GEMM_PT: &[u8] = include_bytes!("../shaders/fhe/gemm_pt.spv");
-const SPV_EXTRACT: &[u8] = include_bytes!("../shaders/fhe/extract.spv");
-const SPV_KS_IP_R: &[u8] = include_bytes!("../shaders/fhe/ks_ip_r.spv");
-const SPV_OUT_SWITCH: &[u8] = include_bytes!("../shaders/fhe/out_switch.spv");
-const SPV_BSGS: &[u8] = include_bytes!("../shaders/fhe/bsgs.spv");
-const SPV_NTT32: &[u8] = include_bytes!("../shaders/fhe/ntt32.spv");
-const SPV_SLOT32: &[u8] = include_bytes!("../shaders/fhe/slot32.spv");
-const SPV_GEMM_PT32: &[u8] = include_bytes!("../shaders/fhe/gemm_pt32.spv");
-const SPV_GEMM_I8_32: &[u8] = include_bytes!("../shaders/fhe/gemm_i8_32.spv");
-const SPV_BCONV32: &[u8] = include_bytes!("../shaders/fhe/bconv32.spv");
-const SPV_KS32: &[u8] = include_bytes!("../shaders/fhe/ks32.spv");
-const SPV_XOF_A32: &[u8] = include_bytes!("../shaders/fhe/xof_a32.spv");
-const SPV_PW32: &[u8] = include_bytes!("../shaders/fhe/pw32.spv");
-const SPV_AUTO32: &[u8] = include_bytes!("../shaders/fhe/auto32.spv");
-const SPV_KS_R32: &[u8] = include_bytes!("../shaders/fhe/ks_r32.spv");
+const SPV_NTT: &[u8] = spirv!("fhe/ntt");
+const SPV_NTT_FROM: &[u8] = spirv!("fhe/ntt_from");
+const SPV_NTT_MD: &[u8] = spirv!("fhe/ntt_md");
+const SPV_SLOT: &[u8] = spirv!("fhe/slot");
+const SPV_SLOT_CONV: &[u8] = spirv!("fhe/slot_conv");
+const SPV_POINTWISE: &[u8] = spirv!("fhe/pointwise");
+const SPV_KS_IP: &[u8] = spirv!("fhe/ks_ip");
+const SPV_KS_NTT: &[u8] = spirv!("fhe/ks_ntt");
+const SPV_BCONV: &[u8] = spirv!("fhe/bconv");
+const SPV_BCONV_I8: &[u8] = spirv!("fhe/bconv_i8");
+const SPV_XOF_A: &[u8] = spirv!("fhe/xof_a");
+const SPV_GATHER: &[u8] = spirv!("fhe/gather");
+const SPV_GEMM: &[u8] = spirv!("fhe/gemm");
+const SPV_GEMM_I8: &[u8] = spirv!("fhe/gemm_i8");
+const SPV_GEMM_PT: &[u8] = spirv!("fhe/gemm_pt");
+const SPV_EXTRACT: &[u8] = spirv!("fhe/extract");
+const SPV_KS_IP_R: &[u8] = spirv!("fhe/ks_ip_r");
+const SPV_OUT_SWITCH: &[u8] = spirv!("fhe/out_switch");
+const SPV_BSGS: &[u8] = spirv!("fhe/bsgs");
+const SPV_NTT32: &[u8] = spirv!("fhe/ntt32");
+const SPV_SLOT32: &[u8] = spirv!("fhe/slot32");
+const SPV_GEMM_PT32: &[u8] = spirv!("fhe/gemm_pt32");
+const SPV_GEMM_I8_32: &[u8] = spirv!("fhe/gemm_i8_32");
+const SPV_BCONV32: &[u8] = spirv!("fhe/bconv32");
+const SPV_KS32: &[u8] = spirv!("fhe/ks32");
+const SPV_XOF_A32: &[u8] = spirv!("fhe/xof_a32");
+const SPV_PW32: &[u8] = spirv!("fhe/pw32");
+const SPV_AUTO32: &[u8] = spirv!("fhe/auto32");
+const SPV_KS_R32: &[u8] = spirv!("fhe/ks_r32");
 
 /// Offsets inside one prime's table block (`shaders/fhe/common.glsl` & `common32.glsl`).
 const TAB_NINV: usize = 3;
@@ -4402,7 +4402,8 @@ mod rns30_gpu_tests {
     #[test]
     fn embedded_spirv_modules_are_at_most_version_1_5() {
         use super::*;
-        let embedded: [(&str, &[u8]); 29] = [
+        let embedded: [(&str, &[u8]); 30] = [
+            ("celeritas_ntt32", crate::celeritas_ntt::SPV_CELERITAS_NTT32),
             ("ntt", SPV_NTT),
             ("ntt_from", SPV_NTT_FROM),
             ("ntt_md", SPV_NTT_MD),
@@ -4433,17 +4434,17 @@ mod rns30_gpu_tests {
             ("auto32", SPV_AUTO32),
             ("ks_r32", SPV_KS_R32),
         ];
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("shaders/fhe");
-        let mut on_disk: Vec<String> = std::fs::read_dir(&dir)
+        let dir = std::path::Path::new(concat!(env!("OUT_DIR"), "/shaders/fhe"));
+        let mut compiled: Vec<String> = std::fs::read_dir(dir)
             .unwrap()
             .map(|e| e.unwrap().path())
             .filter(|p| p.extension().is_some_and(|x| x == "spv"))
             .map(|p| p.file_stem().unwrap().to_str().unwrap().to_owned())
             .collect();
-        on_disk.sort();
+        compiled.sort();
         let mut names: Vec<String> = embedded.iter().map(|(n, _)| n.to_string()).collect();
         names.sort();
-        assert_eq!(names, on_disk, "every checked-in module is embedded and listed here");
+        assert_eq!(names, compiled, "every module the build compiles from shaders/fhe is embedded and listed here");
         for (name, bytes) in embedded {
             assert_eq!(std::fs::read(dir.join(format!("{name}.spv"))).unwrap(), bytes, "{name}: name matches its constant");
             let words = spv_words(bytes);

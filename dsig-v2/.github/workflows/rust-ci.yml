@@ -38,6 +38,8 @@ jobs:
           - dsig-sidecar
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/glslang
+        if: matrix.package == 'dsig-vulkan'
       - run: cargo test --locked -p "${{ matrix.package }}"
   hypergraph-and-catena:
     runs-on: ubuntu-24.04
@@ -61,6 +63,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/glslang
       - run: sudo apt-get update && sudo apt-get install -y libvulkan1 mesa-vulkan-drivers
       - run: cargo test --locked -p dsig-vulkan --lib pooled_transfers_and_merkle_gathers_respect_logical_bounds -- --ignored
   protocol-vectors:

@@ -1,0 +1,28 @@
+name: Pinned glslang
+description: >
+  Builds the glslang release that crates/dsig-vulkan/shaders/GLSLANG_VERSION names and exports
+  GLSLANG, where the build script of dsig-vulkan looks for its shader compiler.
+runs:
+  using: composite
+  steps:
+    - uses: actions/cache@v4
+      id: cache
+      with:
+        path: ${{ runner.temp }}/glslang/build/StandAlone/glslang
+        key: glslang-fa9c3deb49e035a8abcabe366f26aac010f6cbfb-${{ runner.os }}-${{ runner.arch }}
+    # Tag 14.3.0. The build script compares the compiler's version with GLSLANG_VERSION, so a
+    # commit here that is another release fails the build instead of writing other modules.
+    - uses: actions/checkout@v4
+      if: steps.cache.outputs.cache-hit != 'true'
+      with:
+        repository: KhronosGroup/glslang
+        ref: fa9c3deb49e035a8abcabe366f26aac010f6cbfb
+        path: glslang-src
+    - if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        cmake -S glslang-src -B "$RUNNER_TEMP/glslang/build" -DCMAKE_BUILD_TYPE=Release -DENABLE_OPT=OFF -DBUILD_TESTING=OFF
+        cmake --build "$RUNNER_TEMP/glslang/build" --target glslang-standalone --parallel
+        rm -rf glslang-src
+    - shell: bash
+      run: echo "GLSLANG=$RUNNER_TEMP/glslang/build/StandAlone/glslang" >> "$GITHUB_ENV"

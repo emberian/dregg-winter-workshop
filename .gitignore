@@ -33,6 +33,8 @@ build/
 *.so
 *.dylib
 *.dSYM/
+# Compiled SPIR-V: build scripts compile shaders into OUT_DIR (dsig-vulkan, dark-pouw); none is tracked.
+*.spv
 # Core dumps (`core`, `core.<pid>`), not sources named Core.* (git matches case-insensitively
 # on macOS, and `core.*` hid Dreggference/Finality/Core.lean).
 core

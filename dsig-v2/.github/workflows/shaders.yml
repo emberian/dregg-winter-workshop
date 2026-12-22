@@ -1,15 +1,17 @@
-name: Verify embedded shaders
+name: Compile and validate the shaders
 
 on:
   push:
     paths:
       - 'crates/dsig-vulkan/shaders/**'
-      - 'crates/dsig-vulkan/tools/regenerate_spirv.sh'
+      - 'crates/dsig-vulkan/build.rs'
+      - '.github/actions/glslang/action.yml'
       - '.github/workflows/shaders.yml'
   pull_request:
     paths:
       - 'crates/dsig-vulkan/shaders/**'
-      - 'crates/dsig-vulkan/tools/regenerate_spirv.sh'
+      - 'crates/dsig-vulkan/build.rs'
+      - '.github/actions/glslang/action.yml'
       - '.github/workflows/shaders.yml'
 
 permissions:
@@ -20,18 +22,14 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/checkout@v4
-        with:
-          repository: KhronosGroup/glslang
-          ref: fa9c3deb49e035a8abcabe366f26aac010f6cbfb
-          path: compiler
-      - name: Build glslang 14.3.0
+      - uses: ./.github/actions/glslang
+      - run: sudo apt-get update && sudo apt-get install -y spirv-tools
+      - name: Compile every module with the pinned glslang
+        run: cargo build --locked -p dsig-vulkan
+      - name: Validate every compiled module
         run: |
-          sudo apt-get update
-          sudo apt-get install -y ninja-build spirv-tools
-          cmake -S compiler -B compiler/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DENABLE_OPT=OFF -DBUILD_TESTING=OFF
-          cmake --build compiler/build --target glslang-standalone
-          ln -sf glslang compiler/build/StandAlone/glslangValidator
-          echo "$PWD/compiler/build/StandAlone" >> "$GITHUB_PATH"
-      - name: Validate and byte-compare every embedded module
-        run: sh crates/dsig-vulkan/tools/regenerate_spirv.sh --check
+          modules=$(find target/debug/build -path '*/dsig-vulkan-*/out/shaders/*.spv')
+          test -n "$modules"
+          for module in $modules; do
+            spirv-val --target-env vulkan1.2 "$module"
+          done

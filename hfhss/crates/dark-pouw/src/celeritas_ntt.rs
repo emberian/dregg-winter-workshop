@@ -38,7 +38,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::time::Instant;
 
 /// Compiled SPIR-V for `shaders/fhe/celeritas_ntt32.comp` (75%-reduced 30-bit Compressed Shoup NTT).
-pub const SPV_CELERITAS_NTT32: &[u8] = include_bytes!("../shaders/fhe/celeritas_ntt32.spv");
+pub const SPV_CELERITAS_NTT32: &[u8] = spirv!("fhe/celeritas_ntt32");
 
 /// Header words per prime in [`celeritas_tables32`]:
 /// `[p, ninv_s, i_fwd, i_fwd_s, i_inv, i_inv_s, 0, 0]`, followed by `n/2` forward + `n/2` inverse

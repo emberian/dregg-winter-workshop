@@ -16,6 +16,13 @@
 //!   - A Vulkan compute port of the fused K-loop miner over PTQ1_0 ternary weights, bit-exact with the CPU
 //!     miner, loaded through `dlopen` with no build-time dependency (`vulkan_miner`, `vulkan_ffi`).
 
+/// The SPIR-V module that `build.rs` compiles under `shaders/<path>.spv` in `OUT_DIR`.
+macro_rules! spirv {
+    ($path:literal) => {
+        include_bytes!(concat!(env!("OUT_DIR"), "/shaders/", $path, ".spv"))
+    };
+}
+
 pub mod barrett;
 pub mod bonsai_ternary_pouw;
 pub mod c127_bootstrap;

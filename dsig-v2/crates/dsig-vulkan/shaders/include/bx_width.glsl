@@ -1,5 +1,5 @@
-// The challenge field E of a kernel, fixed when glslang compiles it (tools/regenerate_spirv.sh
-// writes each kernel that includes this twice, `<name>.spv` and `<name>_192.spv`):
+// The challenge field E of a kernel, fixed when glslang compiles it (build.rs compiles each kernel
+// that includes this twice, `<name>.spv` and `<name>_192.spv`):
 //   BX_LIMBS = 5 (the default): E = GF(2^64)[Y]/(Y^5 + Y^2 + 1), GF(2^320) (dsig_binfield::BinExt);
 //   BX_LIMBS = 3:               E = GF(2^64)[Z]/(Z^3 + Z + 1),   GF(2^192) (dsig_binfield::BinExt192).
 // An element is BX_LIMBS little-endian GF(2^64) limbs, packed: 40 or 24 bytes, BX_U32 u32 words.

@@ -15,9 +15,9 @@ results: `validation/results/gpu_fhe_rx6750xt.json`.
 
 ## What runs on the device
 
-Kernels are GLSL compute shaders in `crates/dark-pouw/shaders/fhe/`, compiled to SPIR-V that is checked in next
-to the source (`tools/regenerate_spirv.sh --check` recompiles and compares; the compiler version is pinned in
-`shaders/fhe/GLSLANG_VERSION`). They are loaded through the existing `dlopen` Vulkan FFI (`src/vulkan_ffi.rs`),
+Kernels are GLSL compute shaders in `crates/dark-pouw/shaders/fhe/`, compiled to SPIR-V by the crate's build
+script (`build.rs`, with the glslang release pinned in `shaders/GLSLANG_VERSION`) and embedded from `OUT_DIR`.
+They are loaded through the existing `dlopen` Vulkan FFI (`src/vulkan_ffi.rs`),
 which now holds several pipelines per device. Residues are 54-bit primes in 64-bit words; RDNA2 has no 64-bit
 multiplier, so a 128-bit product is four `umulExtended` (32 x 32 -> 64) partial products.
 
@@ -507,7 +507,6 @@ transform is the bottleneck and the byte saving is the 7.6% above.
 
 ```
 cd crates/dark-pouw
-tools/regenerate_spirv.sh --check
 cargo build --release --bin c127_gpu_fhe_bench
 ./target/release/c127_gpu_fhe_bench --n 512 --k1 285 --rank 32 --json lora.json
 ./target/release/c127_gpu_fhe_bench --n 512 --k1 285 --rank 32 --relin galois --json lora_galois.json
