@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dreggference.Evm.Dsl
+import Dreggference.Evm.PikkuFoldClear
 import Dsig.Crypto.PikkuFoldSound
 import Dsig.Tactics.StdAxioms
 
@@ -581,7 +582,7 @@ def pkfFnBswap64 : EvmFn := {
 }
 
 /-- `fn[1] = _swarAdd4`: `var 40, var 41` -> `var 43 = swarAdd4Spec(var 40, var 41)`. -/
-private def pkfFnAdd4 : EvmFn := {
+def pkfFnAdd4 : EvmFn := {
   name := "_swarAdd4"
   body := seqList [
     setVar 43 (eAdd (getVar 40) (getVar 41)),
@@ -591,7 +592,7 @@ private def pkfFnAdd4 : EvmFn := {
 }
 
 /-- `fn[2] = _swarSub4`: `var 40, var 41` -> `var 43 = swarSub4Spec(var 40, var 41)`. -/
-private def pkfFnSub4 : EvmFn := {
+def pkfFnSub4 : EvmFn := {
   name := "_swarSub4"
   body := seqList [
     setVar 43 (eSub (eAdd (getVar 40) (pushNat swarQ49_4)) (getVar 41)),
@@ -601,7 +602,7 @@ private def pkfFnSub4 : EvmFn := {
 }
 
 /-- `fn[3] = _swarReduce4`: `var 40` (`< 32 * q_49` per lane) -> `var 43 = swarReduce4Spec(var 40)`. -/
-private def pkfFnReduce4 : EvmFn := {
+def pkfFnReduce4 : EvmFn := {
   name := "_swarReduce4"
   body := seqList [
     setVar 43 (eAdd (eAnd (getVar 40) (pushNat swarMask49_4))
@@ -612,7 +613,7 @@ private def pkfFnReduce4 : EvmFn := {
 }
 
 /-- `fn[4] = _mulBaseK8`: `(lo=var 32, hi=var 33, s=var 34)` -> `(var 46, var 47)` using 8 `MULMOD`s. -/
-private def pkfFnMulBaseK8 : EvmFn := {
+def pkfFnMulBaseK8 : EvmFn := {
   name := "_mulBaseK8"
   body := seqList [
     setVar 46 (ePack4
@@ -638,7 +639,7 @@ below bit 256. Realign the high product by four degrees. Each resulting
 coefficient is below 2^101. Even after scaling the upper coefficients by
 w32 and adding the lower ones the result fits in 151 bits. Only the eight
 final outputs require MOD. All index arithmetic and loops unroll in Lean. -/
-private def pkfFnMulK8 : EvmFn :=
+def pkfFnMulK8 : EvmFn :=
   let load (i : Nat) := eMload (pushNat (memMulK8 + 32*i))
   let save (i : Nat) (v : EvmStmt) := mstore (pushNat (memMulK8 + 32*i)) v
   let as := (List.range 8).map fun i =>
@@ -711,7 +712,7 @@ def pkfFnFsAbsorb : EvmFn := {
 }
 
 /-- `fn[7] = _fsNextU64`: `FsTranscript::next_u64() -> var 47`. -/
-private def pkfFnFsNextU64 : EvmFn := {
+def pkfFnFsNextU64 : EvmFn := {
   name := "_fsNextU64"
   body := seqList [
     whenDo (eGe (eMload (pushNat memFsUsed)) (pushNat 32)) (seqList [
@@ -734,7 +735,7 @@ private def pkfFnFsNextU64 : EvmFn := {
 }
 
 /-- `fn[8] = _fsChalFq49`: rejection-sampled uniform `F_{q_49}` -> `var 47`. -/
-private def pkfFnFsChalFq : EvmFn := {
+def pkfFnFsChalFq : EvmFn := {
   name := "_fsChalFq49"
   body := seqList [
     setVar 35 (pushNat 1),
@@ -747,7 +748,7 @@ private def pkfFnFsChalFq : EvmFn := {
 }
 
 /-- `fn[9] = _fsChalK8`: draw 8 `F_{q_49}` challenges -> `(var 46, var 47)` in 4-lane SWAR! -/
-private def pkfFnFsChalK8 : EvmFn := {
+def pkfFnFsChalK8 : EvmFn := {
   name := "_fsChalK8"
   body := seqList [
     mstore (pushNat memChalkTmp) (pushNat 0),
@@ -795,7 +796,7 @@ def pkfFnUnpackK8 : EvmFn :=
       setVar 45 (eIsZero (eAnd (eOr (carries 46) (carries 47)) (pushNat swarBit49_4)))] }
 
 /-- `fn[12] = _dft16`: in-place 4-stage radix-2 16-pt DFT on `memDftLane`, twiddles at `var 32`. -/
-private def pkfFnDft16 : EvmFn :=
+def pkfFnDft16 : EvmFn :=
   let stage (s : Nat) :=
     let half := 2^s
     (List.range 8).map fun i =>
@@ -870,7 +871,7 @@ theorem pkf_spectral_lane_bound : 80 * (pkfCosBias + 65536) < 2^32 ∧
 
 /-- `fn[13] = _initTables`: populate `CRT16` (`w32_pows`, `w32_inv_pows_div16`, `fwd_stage_w`,
     `inv_stage_w`, `scale_even`, `scale_even_inv`) and `512`-entry `memCosSin` in linear memory. -/
-private def pkfFnInitTables : EvmFn :=
+def pkfFnInitTables : EvmFn :=
   let unpackCosWords : List EvmStmt :=
     (cosQuarterWords.zipIdx).map fun (w, blk) =>
       seqList [
@@ -969,10 +970,10 @@ private def pkfFnInitTables : EvmFn :=
   }
 
 /-- `fn[14] = _ringToK8`: `ring_to_k8_coords(memRingU -> memCoords)`. -/
-private def pkfFnRingToK8 : EvmFn := {
+def pkfFnRingToK8 : EvmFn := {
   name := "_ringToK8"
   body := seqList [
-    calldataCopy (pushNat memCoords) eCalldataSize (pushNat 2048),
+    pkfClear memCoords 6,
     setVar 28 (pushNat 0), -- r = 0..15
     whileDo (eLt (getVar 28) (pushNat 16)) (seqList [
       setVar 29 (pushNat 0), -- q = 0..15
@@ -1006,10 +1007,10 @@ private def pkfFnRingToK8 : EvmFn := {
 
 /-- `fn[15] = _dualK8`: `dual_k8_functional(memHSwar -> memYs)` reading `h[c]` directly from the
     64 4-lane SWAR words at `memHSwar`! -/
-private def pkfFnDualK8 : EvmFn := {
+def pkfFnDualK8 : EvmFn := {
   name := "_dualK8"
   body := seqList [
-    calldataCopy (pushNat memYs) eCalldataSize (pushNat 2048),
+    pkfClear memYs 6,
     setVar 28 (pushNat 0), -- r = 0..15
     whileDo (eLt (getVar 28) (pushNat 16)) (seqList [
       -- idx = 16*q + r. All q share the same SWAR group offset
@@ -1046,7 +1047,7 @@ private def pkfFnDualK8 : EvmFn := {
 }
 
 /-- `fn[16] = _dotK8_32`: `<memCoords[0..31], memYs[0..31]>` in `K_8` -> `(var 46, var 47)`. -/
-private def pkfFnDotK8_32 : EvmFn := {
+def pkfFnDotK8_32 : EvmFn := {
   name := "_dotK8_32"
   body := seqList [
     mstore (pushNat memDotTmp) (pushNat 0),
@@ -1216,7 +1217,7 @@ def writeDescriptor16 (dst : Nat) (projMode vRings kappa bFreshMax : EvmStmt) : 
   ]
 
 /-- Helper: absorb `byteLen` bytes from calldata offset `cdOff` into `FsTranscript` with `tag`. -/
-private def fsAbsorbCalldata (tag : Nat) (cdOff byteLen : EvmStmt) : EvmStmt :=
+def fsAbsorbCalldata (tag : Nat) (cdOff byteLen : EvmStmt) : EvmStmt :=
   seqList [
     calldataCopy (pushNat (memFsScratch + 55)) cdOff byteLen,
     setVar 32 (pushNat tag),
@@ -1225,7 +1226,7 @@ private def fsAbsorbCalldata (tag : Nat) (cdOff byteLen : EvmStmt) : EvmStmt :=
   ]
 
 /-- Helper: absorb a single 32-byte word `w` into `FsTranscript` with `tag`. -/
-private def fsAbsorbWord32 (tag : Nat) (w : EvmStmt) : EvmStmt :=
+def fsAbsorbWord32 (tag : Nat) (w : EvmStmt) : EvmStmt :=
   seqList [
     mstore (pushNat (memFsScratch + 55)) w,
     setVar 32 (pushNat tag),
@@ -1234,7 +1235,7 @@ private def fsAbsorbWord32 (tag : Nat) (w : EvmStmt) : EvmStmt :=
   ]
 
 /-- Helper: `FsTranscript::squeeze_32(domainTag)` -> `var 47`. -/
-private def fsSqueeze32 (domain : String) : EvmStmt :=
+def fsSqueeze32 (domain : String) : EvmStmt :=
   let bs := asciiBytes domain
   let dLen := bs.length
   let padded := bs ++ List.replicate (32 - dLen) 0
@@ -1738,7 +1739,7 @@ def pkfChallengeAndRounds : EvmStmt :=
         setVar 23 (eAdd (getVar 23) (pushNat 1))
       ]),
       -- 2. Build `h_t` in `64` 4-lane SWAR words (`memHSwar[0..63]`) with ZERO inner reductions!
-      calldataCopy (pushNat memHSwar) eCalldataSize (pushNat 2048),
+      pkfClear memHSwar 6,
       setVar 23 (pushNat 0), -- j = 0..31
       whileDo (eLt (getVar 23) (pushNat 32)) (seqList [
         setVar 24 (eMload (eAdd (pushNat memMuRow) (eShl (eAdd (eShl (getVar 22) (pushNat 5)) (getVar 23)) (pushNat 5)))), -- muj

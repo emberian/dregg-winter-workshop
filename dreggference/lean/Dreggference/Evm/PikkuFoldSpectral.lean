@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
-import Dreggference.Evm.PikkuFoldBodySound
+import Dreggference.Evm.PikkuFoldStack
 
 /-!
 ## Terminal comparisons and the Q16 scan
@@ -175,13 +175,6 @@ private theorem pair_check (hR : HaltOk R) {x freq : Nat} {ok : Prop} (j : Nat) 
 def freqWord (i : Nat) := 32 + 128*i
 def itemPtr (b : Nat) := memChalItems + 512*b
 
-def rootTerm (T : Nat → UInt8) (ptr freq j : Nat) : Nat :=
-  let pos := val T (wadd ptr (32*j))
-  val T (wadd memCosSin (wmul pos freq &&& (511*32)))
-
-def packedBlock (T : Nat → UInt8) (ptr freq acc : Nat) :=
-  (List.range 16).foldl (fun a j => wadd a (rootTerm T ptr freq j)) acc
-
 def packedSum (T : Nat → UInt8) (i : Nat) : Nat → Nat
   | 0 => 0
   | b+1 => packedBlock T (itemPtr b) (freqWord i) (packedSum T i b)
@@ -217,12 +210,6 @@ private theorem block_high {F : Mem} (ht : SameHigh T F) {b : Nat} (hb : b < 5)
     intro hl a
     rw [List.foldl_cons, List.foldl_cons, term_high ht hb _ j (hl _ List.mem_cons_self)]
     exact ih (fun k hk => hl _ (List.mem_cons_of_mem _ hk)) _
-
-private theorem block_prun (cd : Bytes) (F : Mem) (v : Nat → Nat) (hv : Vars F v) :
-    prun cd spectralBlock (F,[]) =
-    some (upd F (32*30) (word (packedBlock F (v 31) (v 29) (v 30))),[]) := by
-  rw [← hv 31 (by decide), ← hv 29 (by decide), ← hv 30 (by decide)]
-  rfl
 
 private theorem block_lt (F : Mem) (ptr freq acc : Nat) (ha : acc < 2^256) :
     packedBlock F ptr freq acc < 2^256 := by
