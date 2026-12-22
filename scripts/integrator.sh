@@ -55,19 +55,47 @@ log() { printf '%s %s\n' "$(date '+%H:%M:%S')" "$*" >> "$ST/serve.log"; }
 hdest() { case $1 in hbox) echo hbox ;; persvati) echo persvati-lan ;; esac; }
 hroot() { case $1 in hbox) echo /home/hbox/lanes/dww-integ ;; persvati) echo /home/ember/mdpool/dww-integ ;; esac; }
 hfloor() { case $1 in hbox) echo 20 ;; persvati) echo 20 ;; esac; }   # GB free on / below which no job starts
-SSHO=(-o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=4
+SSHO=(-o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3
   -o ControlMaster=auto -o "ControlPath=$ST/cm-%h" -o ControlPersist=10m)
 # Every call is bounded: a wedged connection (the Mac's session crashed at 12:11 and the shared
 # control connection hung every poll after it) fails after 2 minutes instead of stalling a loop.
 hssh() { local h=$1; shift; timeout 120 ssh "${SSHO[@]}" "$(hdest "$h")" "$@"; }
 
+# Retry only replayable transfers. In particular a lost reply to the detached
+# job launch does not mean the command failed to start. Keep rsync's itemized
+# output from *every* attempt: the retry skips files already transferred.
+retry_transfer() { # label command args...
+  local label=$1 attempt rc delay=1; shift
+  for attempt in 1 2 3; do
+    if "$@" 2>> "$ST/serve.log"; then return 0; else rc=$?; fi
+    case "$1:$rc" in
+      rsync:10|rsync:12|rsync:30|rsync:35|*:255|fetch_file:124) ;;
+      *) break ;;
+    esac
+    [ "$attempt" -lt 3 ] || break
+    log "warning: $label exit $rc (attempt $attempt/3); retry in ${delay}s"
+    sleep "$delay"; delay=$((delay * 2))
+  done
+  log "warning: $label failed (exit $rc, attempt $attempt/3)"
+  return "$rc"
+}
+
+remote_rsync() {
+  local label=$1; shift
+  retry_transfer "$label rsync" rsync -e "ssh ${SSHO[*]}" --timeout=120 "$@"
+}
+
+# Open the local file anew on each attempt. A dropped connection can
+# deliver a prefix of a job log, which is not a complete result.
+fetch_file() { hssh "$1" "cat $2" < /dev/null > "$3"; }
+
 # Sync a Mac tree (default: the working tree) into <box>:<dir>; print the changed paths. The remote
 # rsync holds a flock, so two syncs into one tree never interleave.
 sync_to() { # box dir [source]
   local h=$1 dir=$2 src=${3:-$REPO}
-  rsync -rlc --no-times --delete --itemize-changes "${EXCLUDES[@]}" \
-    --rsync-path="mkdir -p $dir && flock $dir.sync-lock rsync" \
-    -e "ssh ${SSHO[*]}" "$src/" "$(hdest "$h"):$dir/" 2>> "$ST/serve.log" \
+  remote_rsync "$h ${dir##*/}" -rlc --no-times --delete --itemize-changes "${EXCLUDES[@]}" \
+    --rsync-path="mkdir -p $dir && flock -w 90 -E 255 $dir.sync-lock rsync" \
+    "$src/" "$(hdest "$h"):$dir/" \
     | awk '/^[<>ch*]/{ $1=""; sub(/^ /,""); print }'
 }
 
@@ -194,9 +222,17 @@ rjob() {
     [ "$(date +%s)" -gt "$deadline" ] && { RC=255; PEAK=0; log "rjob $h $id: no rc by its deadline"; return; }
     sleep 5
   done
-  RC=$(hssh "$h" "cat $Lh/$id.rc" < /dev/null)
-  PEAK=$(( $(hssh "$h" "cat $Lh/$id.peak 2>/dev/null || echo 0" < /dev/null) / 1048576 ))
-  hssh "$h" "cat $Lh/$id.log" < /dev/null > "$ST/logs/$id.log" 2>/dev/null
+  # Never feed an empty SSH reply to shell arithmetic (a fatal syntax
+  # error), or accept a partial build log as a clean workspace check.
+  local bytes
+  if ! retry_transfer "$id status" fetch_file "$h" "$Lh/$id.rc" "$ST/logs/$id.rc" ||
+     ! read -r RC < "$ST/logs/$id.rc" || ! [[ "$RC" =~ ^[0-9]+$ ]] ||
+     ! retry_transfer "$id log" fetch_file "$h" "$Lh/$id.log" "$ST/logs/$id.log"; then
+    RC=255; PEAK=0; log "warning: rjob $h $id: result transfer failed"; return
+  fi
+  bytes=$(hssh "$h" "cat $Lh/$id.peak" < /dev/null 2>/dev/null) || bytes=0
+  [[ "$bytes" =~ ^[0-9]+$ ]] || bytes=0
+  PEAK=$((bytes / 1048576))
   hssh "$h" "cat $Lh/$id.oom 2>/dev/null" < /dev/null > "$ST/logs/$id.log.oom" 2>/dev/null
 }
 
@@ -295,13 +331,14 @@ standalone_checks() { # changed-files file, pass id: the standalone workspaces (
     id=sa-$cyc-$(tr / _ <<< "$d")
     JOB_SLOT=integ-check JOB_JOBS=12 JOB_TARGET=$(hroot persvati)/target-standalone rjob persvati "$id" 8G 30m cargo check --locked --manifest-path "$d/Cargo.toml" ${tgt[@]+"${tgt[@]}"} --all-targets --keep-going --message-format=short
     if [ "$RC" != 0 ] && grep -q 'cannot update the lock file' "$ST/logs/$id.log" && standalone_lock_fix "$d"; then
-      sync_to persvati "$(hroot persvati)/wt" "$REPO" > /dev/null   # bring the committed lock to the box
+      sync_to persvati "$(hroot persvati)/wt" "$REPO" >> "$changed" || return 1
       JOB_SLOT=integ-check JOB_JOBS=12 JOB_TARGET=$(hroot persvati)/target-standalone rjob persvati "$id-b" 8G 30m cargo check --locked --manifest-path "$d/Cargo.toml" ${tgt[@]+"${tgt[@]}"} --all-targets --keep-going --message-format=short
       id=$id-b
     fi
     echo "$( [ "$RC" = 0 ] && echo green || echo red ) $cyc $ST/logs/$id.log" > "$f.status"
     if [ "$RC" = 0 ]; then rm -f "$f.errors"; else errors_of "$ST/logs/$id.log" | head -20 > "$f.errors"; fi
   done
+  return 0
 }
 
 # ---------------------------------------------------------------------------------------------
@@ -725,12 +762,16 @@ sbf_build() { # cycle
 web_build() {
   local R id; R=$(hroot hbox); id=web-$(date +%Y%m%d-%H%M%S)
   mkdir "$ST/web.lock" 2>/dev/null || return 0
-  sync_to hbox "$R/web-src" > /dev/null
+  if ! sync_to hbox "$R/web-src" > /dev/null; then
+    echo "red $id source sync failed" > "$ST/web.txt"; rmdir "$ST/web.lock"; return 1
+  fi
   JOB_SLOT=integ-web JOB_JOBS=2 JOB_DIR=$R/web-src/dreggference/web JOB_TARGET=$(hroot hbox)/target-web rjob hbox "$id" 24G 2h \
     bash -c 'bash scripts/build-wasm.sh && bash scripts/build-explorer.sh && sh buyer-wasm/build.sh'
   if [ "$RC" = 0 ]; then
-    rsync -rc --include '*.wasm' --include confidential-buyer.json --include 'finality/***' --exclude '*' \
-      -e "ssh ${SSHO[*]}" "hbox:$R/web-src/dreggference/web/public/" "$REPO/dreggference/web/public/" 2>> "$ST/serve.log"
+    remote_rsync "$id download" -rc --include '*.wasm' --include confidential-buyer.json --include 'finality/***' --exclude '*' \
+      "hbox:$R/web-src/dreggference/web/public/" "$REPO/dreggference/web/public/" || {
+        echo "red $id download failed" > "$ST/web.txt"; rmdir "$ST/web.lock"; return 1
+      }
     echo "green $(date '+%H:%M:%S') $ST/logs/$id.log" > "$ST/web.txt"
   else
     echo "red $(date '+%H:%M:%S') $ST/logs/$id.log" > "$ST/web.txt"
@@ -753,15 +794,20 @@ lean_loop() {
   local P id sel
   P=$(hroot persvati)/lean
   while :; do
-    sel=$(sync_to persvati "$P/src" | grep -E '\.lean$|(^|/)lakefile\.(lean|toml)$|(^|/)lake-manifest\.json$|(^|/)lean-toolchain$' \
-      | sort -u | tr '\n' ' ')   # files, not directories: a directory holding Rust would add a cargo step
-    [ -s "$ST/lean.tsv" ] || sel=lean
-    if [ -z "$sel" ]; then touch "$ST/lean-idle"; sleep 30; continue; fi
     # Containment (12:50): rjob has been returning before the Lean driver finished, so runs piled
     # up on persvati. Never start one while a Lean job of ours is still alive there.
     if hssh persvati "cd $(hroot persvati)/logs/rust && for f in lean-*.pid; do i=\${f%.pid}; [ -f \$i.rc ] && continue; kill -0 \$(cat \$f) 2>/dev/null && exit 0; done; exit 1" < /dev/null; then
       log "lean: a previous run is still alive on persvati; waiting"; sleep 60; continue
+    elif [ "$?" != 1 ]; then
+      log "warning: Lean job status unknown; waiting"; sleep 60; continue
     fi
+    if ! sync_to persvati "$P/src" >> "$ST/lean-changed"; then
+      log "warning: Lean sync failed; keeping changes for the next pass"; sleep 30; continue
+    fi
+    sel=$(grep -E '\.lean$|(^|/)lakefile\.(lean|toml)$|(^|/)lake-manifest\.json$|(^|/)lean-toolchain$' "$ST/lean-changed" \
+      | sort -u | tr '\n' ' ')   # files, not directories: a directory holding Rust would add a cargo step
+    [ -s "$ST/lean.tsv" ] || sel=lean
+    if [ -z "$sel" ]; then : > "$ST/lean-changed"; touch "$ST/lean-idle"; sleep 30; continue; fi
     id=lean-$(date +%Y%m%d-%H%M%S); echo "$id running since $(date '+%H:%M:%S') for: $sel" > "$ST/lean-run"
     log "lean: $id for $sel"
     # env -u: each Lean step opens its own swarm-build scope (20 GB), not the driver's 2 GB one
@@ -769,7 +815,13 @@ lean_loop() {
     JOB_SLOT=integ-lean JOB_DIR=$P/src rjob persvati "$id" 2G 6h env -u SWARM_BUILD_INNER HBV_ROOT="$P" HBV_TARGET="$P/target" HBV_LEAN_MEM=20G HBV_LEAN_THREADS=4 \
       bash scripts/hbox_verdict.sh --on-hbox "$P/logs/$id" $sel
     log "lean: $id returned rc ${RC:-?}"
-    hssh persvati "cat $P/logs/$id/verdict.tsv" < /dev/null 2>/dev/null | grep '^lean:' > "$ST/lean-new.tsv"
+    if [ "$RC" = 255 ] || ! retry_transfer "$id verdict" fetch_file persvati "$P/logs/$id/verdict.tsv" "$ST/lean-result.tsv"; then
+      log "warning: $id missing verdict; keeping changes for the next pass"; sleep 30; continue
+    fi
+    : > "$ST/lean-changed"
+    if ! grep '^lean:' "$ST/lean-result.tsv" > "$ST/lean-new.tsv"; then
+      echo "$id finished with no matching Lean projects" > "$ST/lean-run"; sleep 30; continue
+    fi
     { [ -f "$ST/lean.tsv" ] && awk -F'\t' 'NR==FNR{n[$1]=1; next} !($1 in n)' "$ST/lean-new.tsv" "$ST/lean.tsv"; cat "$ST/lean-new.tsv"; } > "$ST/lean.tsv.new"
     mv "$ST/lean.tsv.new" "$ST/lean.tsv"
     lean_budget "$P/logs/$id/lean-budget.tsv" "$P/src"
@@ -825,20 +877,28 @@ fast_loop() {
     # The change list goes to a file and is read whole: a reader that exits at the first line
     # (`| grep -q .`) ends rsync with code 13 as soon as the list outgrows one pipe buffer, and
     # the snapshot then stops part-way on every pass (2026-12-18: 53,417 paths behind for 30 min).
-    rsync -a --delete --itemize-changes "${EXCLUDES[@]}" "$REPO/" "$ST/snap/" > "$ST/snap.changed" 2>> "$ST/serve.log"
+    if ! rsync -a --delete --itemize-changes "${EXCLUDES[@]}" "$REPO/" "$ST/snap/" > "$ST/snap.changed" 2>> "$ST/serve.log"; then
+      rm -f "$ST/snap.id"; rmdir "$ST/snap.lock"
+      log "warning: $id snapshot failed; retrying next pass"; sleep 15; continue
+    fi
     if [ -s "$ST/snap.changed" ] || [ ! -s "$ST/snap.id" ]; then
       echo "$id" > "$ST/snap.id"    # the snapshot the next test batch takes
     fi
     rmdir "$ST/snap.lock"
-    sync_to persvati "$P/wt" "$ST/snap" > "$ST/fast-changed"
+    if ! sync_to persvati "$P/wt" "$ST/snap" >> "$ST/fast-changed"; then
+      log "warning: fast pass $id sync failed; keeping changes for the next pass"; sleep 15; continue
+    fi
     if [ ! -s "$ST/fast-changed" ] && [ -f "$ST/fast-done" ]; then
       touch "$ST/fast-idle"; echo "fast pass: idle since $(date -r "$ST/fast-done" '+%H:%M:%S') (working tree unchanged)" > "$ST/fast-progress.txt"; sleep 15; continue
     fi
     echo "fast pass $id: compile check since $(date '+%H:%M:%S') ($(grep -c . "$ST/fast-changed") changed paths)" > "$ST/fast-progress.txt"
-    workspace_loop persvati; lid=$(cat "$ST/last-loop-id")
+    workspace_loop persvati
+    if [ "$RC" = 255 ]; then log "warning: fast pass $id lost its job; retrying next pass"; sleep 15; continue; fi
+    lid=$(cat "$ST/last-loop-id")
     if grep -q 'cannot update the lock file' "$ST/logs/$lid.log"; then lock_resolve persvati; continue; fi
     echo "fast pass $id: standalone workspaces since $(date '+%H:%M:%S')" > "$ST/fast-progress.txt"
-    standalone_checks "$ST/fast-changed" "$id"
+    standalone_checks "$ST/fast-changed" "$id" || { sleep 15; continue; }
+    : > "$ST/fast-changed"
     secs=$(( $(date +%s) - t0 ))
     echo "$id $secs $lid" > "$ST/fast-pass.info"; echo "$id $secs $(head -1 "$ST/latest-errors.txt" | sed 's/^workspace check [^:]*: //')" >> "$ST/fast-passes.log"
     touch "$ST/fast-done"; echo "fast pass $id: done in $secs s" > "$ST/fast-progress.txt"
@@ -929,13 +989,14 @@ heal_snapshot() { # cycle: $ST/heal (a copy of the working-tree snapshot) -> hbo
   local cyc=$1 round lid c dir f err files
   : > "$ST/healed.txt.new"
   for round in 0 1 2 3; do
-    sync_to hbox "$(hroot hbox)/wt" "$ST/heal" >> "$ST/changed.pending"
+    sync_to hbox "$(hroot hbox)/wt" "$ST/heal" >> "$ST/changed.pending" || return 1
     if [ "$round" = 0 ] && { [ ! -s "$ST/metadata.json" ] || grep -qE '(^|/)Cargo\.(toml|lock)$' "$ST/changed.pending"; }; then
       hssh hbox "cd $(hroot hbox)/wt && \$HOME/.cargo/bin/cargo metadata --format-version 1 --locked 2>/dev/null" < /dev/null > "$ST/metadata.json.new" \
         && [ -s "$ST/metadata.json.new" ] && mv "$ST/metadata.json.new" "$ST/metadata.json"
     fi
     progress "$cyc" "workspace check $round of the working tree$( [ "$round" -gt 0 ] && echo ", healed")"
     lid=hc-$cyc-$round; ws_check "$lid"
+    [ "$RC" != 255 ] || return 1
     grep -oE 'could not compile `[^`]+`' "$ST/logs/$lid.log" | cut -d'`' -f2 | sort -u > "$ST/heal-failed"
     [ -s "$ST/heal-failed" ] && [ "$round" -lt 3 ] || break
     for c in $(cat "$ST/heal-failed"); do
@@ -975,8 +1036,9 @@ heal_snapshot() { # cycle: $ST/heal (a copy of the working-tree snapshot) -> hbo
     done
   fi
   # check requests start from this healed tree
-  rsync -a --delete "$ST/heal/" "$ST/healed/"
+  rsync -a --delete "$ST/heal/" "$ST/healed/" || return 1
   write_verdict
+  return 0
 }
 
 converge() { # the test loop, on hbox, over the working tree healed by heal_snapshot
@@ -984,25 +1046,31 @@ converge() { # the test loop, on hbox, over the working tree healed by heal_snap
   while :; do
     cyc=$(date +%Y%m%d-%H%M%S); t0=$(date +%s)
     sid=$(cat "$ST/snap.id" 2>/dev/null)
-    # A snapshot already tested waits for the next change (requests have their own lane).
-    if [ -z "$sid" ] || { [ "$sid" = "$(cat "$ST/slow-snap" 2>/dev/null)" ] && [ -f "$ST/cycle-done" ]; }; then
+    # slow-snap names the attempt in progress. Only slow-batch.info records
+    # completion, including when we restart with an interrupted batch.
+    if [ -z "$sid" ] || [ "$sid" = "$(cut -d' ' -f3 "$ST/slow-batch.info" 2>/dev/null)" ]; then
       touch "$ST/cycle-idle"; progress "$cyc" "idle (working tree ${sid:-not yet snapshotted} tested; waiting for a change)"; sleep 20; continue
     fi
     drop_stale_requests
     progress "$cyc" "copy of the working-tree snapshot $sid"
     until mkdir "$ST/snap.lock" 2>/dev/null; do sleep 1; done
-    sid=$(cat "$ST/snap.id"); rsync -a --delete "$ST/snap/" "$ST/heal/"
+    if ! sid=$(cat "$ST/snap.id" 2>/dev/null) || [ -z "$sid" ] || ! rsync -a --delete "$ST/snap/" "$ST/heal/"; then
+      rmdir "$ST/snap.lock"; log "warning: batch $cyc snapshot unavailable; retrying next cycle"; sleep 20; continue
+    fi
     rmdir "$ST/snap.lock"
     echo "$sid" > "$ST/slow-snap"; touch "$ST/last-sync"
     log "batch $cyc on the working tree of $sid"
+    if ! heal_snapshot "$cyc"; then
+      log "warning: batch $cyc failed preparing $sid; keeping pending changes for the next cycle"
+      progress "$cyc" "preparation failed, retrying"; sleep 20; continue
+    fi
     "${XBUS[@]}" send "$ME" all "integrator: test batch $cyc tests the working tree as of ${sid:9:2}:${sid:11:2}:${sid:13:2} (uncommitted edits included); a crate that does not compile is healed from HEAD or its last good tree, named in verdict.txt. Queued requests: $(grep -c . "$ST/oneoff.tsv" 2>/dev/null || echo 0)." > /dev/null
-    heal_snapshot "$cyc"; lid=$(cat "$ST/head-check-id")
+    lid=$(cat "$ST/head-check-id")
     printf '%s\tthe working tree of %s%s\n' "$(date -j -f %Y%m%d-%H%M%S "$sid" +%s)" "${sid:9:2}:${sid:11:2}:${sid:13:2}" \
       "$(awk -F'\t' '{printf "%s%s: %s from %s", (NR > 1 ? "; " : " (substituted because they did not compile: "), $1, $2, $3} END {if (NR) printf ")"}' "$ST/healed.txt" 2>/dev/null | cut -c1-300)" > "$ST/tree.$cyc"
     progress "$cyc" "selecting gates"
-    cp "$ST/changed.pending" "$ST/changed.used.$cyc"
+    sort -u "$ST/changed.pending" > "$ST/changed.used.$cyc"
     affected_crates "$ST/changed.used.$cyc" | sort -u > "$ST/affected.$cyc"
-    : > "$ST/changed.pending"
     select_gates "$cyc" "$lid"
     progress "$cyc" "gate builds"
     sbf_build "$cyc" >> "$ST/serve.out" 2>&1 & sbp=$!
@@ -1018,6 +1086,7 @@ converge() { # the test loop, on hbox, over the working tree healed by heal_snap
     progress "$cyc" "fast gate"
     wait "$fgp"
     echo "$cyc $(( $(date +%s) - t0 )) $sid" > "$ST/slow-batch.info"
+    : > "$ST/changed.pending"
     write_verdict
     touch "$ST/cycle-done"; echo "$cyc $(( $(date +%s) - t0 ))" >> "$ST/cycles.log"
     progress "$cyc" "measuring my hbox tree"; tree_trim hbox
@@ -1249,7 +1318,7 @@ check_request() { # from crate target withs head(0|1)
       const start = m.packages.find(p => p.name === root && ws.has(p.id)); const seen = new Set(); const st = start ? [start.id] : [];
       while (st.length) { const x = st.pop(); for (const r of rev.get(x) || []) if (ws.has(r) && !seen.has(r)) { seen.add(r); st.push(r); } }
       console.log([...seen].map(i => "-p " + name.get(i)).join(" "));' "$ST/metadata.json" "$crate" 2>/dev/null)
-    sync_to hbox "$(hroot hbox)/wt-check" "$tdir" > /dev/null
+    sync_to hbox "$(hroot hbox)/wt-check" "$tdir" > /dev/null || return 1
     c="cargo check --locked --message-format=short -p $crate $sel"   # crate and deps: validated member names
     [ -n "$deps" ] && c="$c && cargo check --locked --message-format=short --keep-going $deps --lib"
     JOB_DIR=$(hroot hbox)/wt-check JOB_SLOT=integ-checkreq JOB_JOBS=12 JOB_TARGET=$(hroot hbox)/target-check rjob hbox "$id" 16G 30m bash -c "$c"
@@ -1278,7 +1347,9 @@ request_loop() {
     progress "$rc" "preparing $(cut -f1-3 <<< "$line" | tr '\t' ' ')"
     if ! req_tree "$ST/req" "$head" "$with"; then log "request lane: preparing the tree of $gid failed; retrying in a minute"; sleep 60; continue; fi
     printf '%s\t%s\n' "$REQ_T" "$REQ_DESC" > "$ST/tree.$rc"
-    sync_to hbox "$(hroot hbox)/wt-req" "$ST/req" > /dev/null
+    if ! sync_to hbox "$(hroot hbox)/wt-req" "$ST/req" > /dev/null; then
+      log "warning: request $gid sync failed; keeping it queued"; sleep 60; continue
+    fi
     progress "$rc" "build"
     KNS=req TDIR=$(hroot hbox)/target-req BSLOT=integ-req BJOBS=8 WT=wt-req gate_builds "$rc"
     progress "$rc" "run"
@@ -1315,7 +1386,9 @@ check_loop() {
     line=$(head -1 "$ST/checks.tsv" 2>/dev/null)
     [ -n "$line" ] || { sleep 5; continue; }
     IFS=$'\t' read -r from crate target with head <<< "$line"; [ "$with" = - ] && with=""
-    check_request "$from" "$crate" "$target" "$with" "$head"
+    if ! check_request "$from" "$crate" "$target" "$with" "$head"; then
+      log "warning: check $crate failed; keeping it queued"; sleep 60; continue
+    fi
     grep -vxF "$line" "$ST/checks.tsv" > "$ST/checks.tsv.new"; mv "$ST/checks.tsv.new" "$ST/checks.tsv"
   done
 }
@@ -1460,6 +1533,56 @@ selftest() ( # a subshell: it points ST at a scratch directory
   REPO=$ST/repo req_tree "$ST/t2" 0 "mine.rs"
   [ "$(cat "$ST/t2/f.txt")" = new ] && [ "$(cat "$ST/t2/sub/x.rs")" = healed ] && [ "$(cat "$ST/t2/mine.rs")" = mine ] && [[ "$REQ_DESC" == *"substitutions"*"sub/x.rs from HEAD"*"mine.rs from your working tree" ]] \
     || { echo "selftest FAIL: req_tree with --with: $REQ_DESC"; fails=$((fails + 1)); }
+  # Inject a disconnect after each of the first two files. A retry only
+  # reports its remaining files, so all three must reach the selector.
+  (
+    sleep() { echo "$1" >> "$ST/delays"; }
+    rsync() {
+      [[ $1 == -e && $2 == *ServerAliveInterval=15*ServerAliveCountMax=3* ]] || return 2
+      echo x >> "$ST/tries"
+      local n; n=$(grep -c x "$ST/tries")
+      echo ">f+++++++++ file$n.lean"
+      [ "$n" = 3 ] || return 255
+    }
+    sync_to hbox scratch > "$ST/paths" &&
+      [ "$(cat "$ST/paths")" = $'file1.lean\nfile2.lean\nfile3.lean' ] &&
+      [ "$(cat "$ST/delays")" = $'1\n2' ] || exit 1
+    : > "$ST/tries"
+    rsync() { echo x >> "$ST/tries"; return 23; }
+    if sync_to hbox scratch; then exit 1; else [ "$?" = 23 ] || exit 1; fi
+    [ "$(grep -c x "$ST/tries")" = 1 ] || exit 1
+
+    hssh() {
+      if [ ! -f "$ST/read-once" ]; then touch "$ST/read-once"; echo partial; return 255; fi
+      echo complete
+    }
+    retry_transfer result fetch_file persvati sample "$ST/fetched" &&
+      [ "$(cat "$ST/fetched")" = complete ] || exit 1
+
+    # An interrupted attempt for the same snapshot must not go idle or
+    # launch a check on a half-synced tree. Stop at the next cycle's copy.
+    echo 20261201-010203 > "$ST/snap.id"; cp "$ST/snap.id" "$ST/slow-snap"
+    echo 'old 42 20261201-010202' > "$ST/slow-batch.info"; touch "$ST/cycle-done"
+    : > "$ST/tries"
+    drop_stale_requests() { :; }; progress() { :; }
+    ws_check() { exit 1; }
+    rsync() {
+      if [ "$1" = -a ]; then
+        if [ -f "$ST/again" ]; then exit 0; fi
+        touch "$ST/again"; return 0
+      fi
+      echo x >> "$ST/tries"; echo '>f+++++++++ pending.rs'; return 255
+    }
+    sleep() {
+      case $1 in
+        1|2) return ;;
+        20) [ "$(grep -c x "$ST/tries")" = 3 ] && grep -qx pending.rs "$ST/changed.pending" &&
+            grep -q 'batch .*failed preparing' "$ST/serve.log" && return ;;
+      esac
+      exit 1
+    }
+    converge
+  ) || { echo "selftest FAIL: remote sync recovery"; fails=$((fails + 1)); }
   rm -rf "$ST"
   [ "$fails" = 0 ] && echo "selftest: ok" || { echo "selftest: $fails failure(s)"; exit 1; }
 )
@@ -1467,12 +1590,14 @@ selftest() ( # a subshell: it points ST at a scratch directory
 case "${1:-}" in
   serve) serve ;;
   selftest) selftest ;;
-  web) web_build; cat "$ST/web.txt" ;;     # build the web app's wasm now and copy it back
+  web) web_build && cat "$ST/web.txt" ;;     # build the web app's wasm now and copy it back
   start)
     selftest > /dev/null || { selftest; echo "not started: the request self-test fails"; exit 1; }
     if kill -0 "$(cat "$ST/serve.pid" 2>/dev/null)" 2>/dev/null; then echo "already running"; exit 0; fi
     set -m
-    nohup timeout 24h bash "$0" serve >> "$ST/serve.out" 2>&1 < /dev/null &
+    # Bound individual jobs, not the service. A service timeout also kills
+    # in-flight rsync children, leaving exit 255 as the last log entry.
+    nohup bash "$0" serve >> "$ST/serve.out" 2>&1 < /dev/null &
     echo $! > "$ST/serve.pid"
     echo "started, pid $(cat "$ST/serve.pid")" ;;
   status)
