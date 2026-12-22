@@ -62,40 +62,6 @@ Actions run exclusively in the installed app. The signed Solana evidence
 decoder checks transaction bindings and replays proofs before importing.
 See `scripts/build-code-index.mjs --check` and `scripts/evidence-check.mjs`.
 
-## Local Ethereum wallet exercise
-
-From the workshop root run `scripts/check-pool5-preproduction fi-demo` with
-the [local settlement prerequisites](../crates/dreggference-p3/README.md),
-Forge, the web dependencies, Playwright, Chrome and both Wasm targets.
-The script builds private copies of the wallet and release manifest. A
-warm pair of modules can be supplied with `DREGGFI_WASM_OUT`.
-
-The [rehearsal](scripts/ethereum-wallet-check.mjs) drives the installed
-frontend through two virtual passkeys and separate local Ethereum accounts.
-The Rust gateway serves the production Vite build on loopback. It does not
-proxy API requests in this mode. A fresh Osaka Anvil provides all balances,
-chain reads and gas. A 0.001 ETH deposit funds a 0.0006 ETH transfer. After
-the sender closes and the receiver clears site storage, the receiver opens
-the same passkey, discovers the encrypted note and chooses ExitP.
-
-The wallet and the Inference buyer have separate payment approvals. The buyer pays a new
-public lease from the account credited by the withdrawal. Both transactions
-identify that account. No notes, passkeys or private balance move between
-these apps. The [buyer exercise](scripts/fi-local-lease.mjs) invokes the
-browser payment and refund functions using encrypted IndexedDB with a
-temporary test secret. It supplies test availability instead of a signed
-live offer. No model or worker runs and no work earns a voucher. The script
-advances the disposable chain to expiry, recovers the unused principal
-and checks all five receipts with the Rust activity reader. The public
-Sepolia feed is untouched.
-
-The [Pool5 wallet experiment](../../docs/notes/pool5-wallet.md) exercises
-the current S03 prover and the ordinary delivery router on loopback Osaka.
-It adds a second note selector, partial withdrawals with encrypted change,
-and an optional Ethereum receiving code for delivery without public routing
-hints. Older readers cannot recover that format. Use synthetic accounts.
-The public deployment description below is separate.
-
 ## Application routes
 
 The page opens on the Desk (`#desk`): live readouts, the ledger, a proof
@@ -442,20 +408,6 @@ Both `npm run dev` and `npm run build` compile the vaults into the local
 `public/` directory. To refresh just the Wasm files after editing Rust,
 run `npm run build:wasm`.
 
-For the local Ethereum experiment, set `DREGGFI_EVM_P3=1` when building the
-vaults. The web Cargo lockfile pins Plonky3. The optional feature adds S03
-and ExitP inside the passkey vault. Use `DREGGFI_WASM_OUT` for private builds.
-The default wallet omits both provers. A supported chain-31337 atomic manifest
-must explicitly set `exitP: true` and pin the dual router and its ten additional
-modules before the wallet offers the experimental one-note full ETH withdrawal.
-Other spends use the ordinary S03 verifier. Neither prover has a ZK certification.
-
-For an isolated Chrome run, see [the Cargo and Lean settlement instructions](../crates/dreggference-p3/README.md).
-The existing [Sepolia installation guide](../../docs/notes/fi-operations.md)
-describes a different deployment. Its release manifest digest is
-`10012b2689d42d8a1f016629b41dde10996dcfe4817674cb884299f74a6f344a`.
-Never infer ExitP support from this digest or the S03 key.
-
 - `dreggfi_vault.wasm` (`wasm32-unknown-unknown`, `+simd128`) runs in the page on one thread, in any browser.
 - `dreggfi_vault_mt.wasm` (`wasm32-wasip1-threads`, `+simd128` on top of the target's atomics, bulk memory and mutable globals) is loaded when the page is cross-origin isolated. A module worker owns it and its shared memory, and starts `2 × threads + 2` thread workers before the first call, with `threads = min(navigator.hardwareConcurrency, 8)`. The provers' parallel stages run there: the `Pool5JoinSplit` encoding, Merkle and fold stages, the persistent worker pool, and the two PoI statements side by side. `src/wasi-threads.ts` supplies the few WASI calls the Rust standard library makes, plus `thread-spawn`. If the threaded vault fails to start, the page falls back to the single-threaded one. The status pill shows which vault is running (`MT · 8 threads` or `ST · SIMD128`).
 - `#lab/prover` (**Browser prover**, under **Proofs › Prove something**) compares single-threaded and threaded Wasm on the same workload without a daemon.
@@ -665,13 +617,6 @@ wire tag and opening profile. Rebuild the vaults with `npm run build:wasm`
 and emit Lean bytecode with `lake exe emit-dreggfi-evm` in `../lean` before
 running the check. No live network is involved.
 
-### Settle a browser payment on local Osaka
-
-Run `scripts/check-pool5-preproduction exit` from the workshop root. It
-emits the S03 and ExitP verifiers through the Lean linkers, plans the
-local deployment with Cargo and settles a browser transfer and withdrawal
-on loopback Osaka. See the [dreggference-p3 README](../crates/dreggference-p3/README.md).
-
 ### Recover an Ethereum target fill
 
 The fixture uses **synthetic Solana terms** and funds the Ethereum side
@@ -725,17 +670,12 @@ Check `/v1/status` for the Solana pool and current slot and `/v1/inference/statu
 
 ## Solana² wallet
 
-[wallet-ext](wallet-ext) is one Wallet Standard provider in two forms. `node wallet-ext/build.mjs`
-writes an unpacked Manifest V3 extension to `wallet-ext/dist` (load it at `chrome://extensions`);
-any Solana dApp then finds "Solana² PQ Wallet". A page of ours can call `installEmbedded()` from
-`wallet-ext/src/embedded.ts` instead, which needs no extension and gives way to it when it is there.
-Both sign Solana messages and transactions for Devnet and local networks only, and legs and key
-handovers of SolanaSquared accounts with ML-DSA-65 (`solanasquared:signPqLeg`), making each digest
-from the typed statement themselves. `solanasquared:verifyZodaLight` reads a batch header and passes
-its 144-byte commitment to a verifier the page supplies; without one it rejects. The seed is a
-test-network key, stored unencrypted. `NODE_PATH=~/tools/playwright/node_modules node
-wallet-ext/check.mjs` drives both forms in Chromium, and `solana_squared_wallet_ext` in
-`panzk-zkvm` checks the signatures with the receiver's code.
+[wallet-ext](wallet-ext/README.md) is the Solana² Cipherclerk, one Wallet Standard provider in two forms.
+`node wallet-ext/build.mjs` writes unpacked extensions for Chrome and Firefox to `wallet-ext/dist`; a page of
+ours can call `installEmbedded()` from `wallet-ext/src/embedded.ts` instead, which gives way to the extension
+when it is there. Both sign for Devnet and local networks only, with Ed25519 and ML-DSA-65, and refuse
+whatever they cannot read to the user. `solanasquared:verifyZodaLight` checks a batch header from the
+committee the user pinned, in the wallet's own WebAssembly.
 
 ## Protocol explorer
 

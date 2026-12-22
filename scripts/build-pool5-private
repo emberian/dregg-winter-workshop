@@ -1,8 +1,0 @@
-#!/usr/bin/env bash
-# Local ExitP issuer and public verifier from the pinned workshop crate.
-set -euo pipefail
-cd "$(dirname "$0")/.."
-exe=${1:?supply a new executable path}
-export DSIG_THREADS=2 RAYON_NUM_THREADS=1
-cargo build --locked -j2 -p dreggference-p3 --bin pool5-private
-cp "${CARGO_TARGET_DIR:-target}/debug/pool5-private" "$exe"

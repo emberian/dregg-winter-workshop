@@ -918,38 +918,3 @@ pub unsafe extern "C" fn dw_evm_prove(ptr: *const u8, len: usize) -> i32 {
         })
     })
 }
-
-#[cfg(feature = "evm-p3")]
-#[unsafe(no_mangle)]
-pub extern "C" fn dw_evm_program_key() -> i32 {
-    replace_result(WasmPool5Vault::evm_p3_program().to_vec());
-    0
-}
-
-#[cfg(feature = "evm-p3")]
-fn prove_p3(req: &[u8], exit_p: bool) -> Result<Vec<u8>, String> {
-    let mut f = Fields(req);
-    let w = evm_witness(&mut f)?;
-    let entropy = Zeroizing::new(f.array::<32>("entropy")?);
-    f.finish()?;
-    with_vault(|vault| {
-        let (public, proof) = vault.prove_evm_p3(w, &entropy, exit_p)?;
-        Ok(pack(&[&public.fields().concat(), &public.vault_spend_digest(), &proof]))
-    })
-}
-
-/// # Safety
-/// The caller supplies a readable packed field buffer of length len.
-#[cfg(feature = "evm-p3")]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn dw_evm_prove_direct(ptr: *const u8, len: usize) -> i32 {
-    respond(unsafe { request(ptr, len) }, |req| prove_p3(req, false))
-}
-
-/// # Safety
-/// The caller supplies a readable packed field buffer of length len.
-#[cfg(feature = "evm-p3")]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn dw_evm_prove_exitp(ptr: *const u8, len: usize) -> i32 {
-    respond(unsafe { request(ptr, len) }, |req| prove_p3(req, true))
-}

@@ -3,7 +3,6 @@
 # Lean-authored programs and schedule.json (see dreggference/lean/EmitPool5.lean):
 #   scripts/emit-pool5 exitp CHAIN DEPLOYER NONCE DIR [GRAPH]
 #   scripts/emit-pool5 s03 CHAIN DEPLOYER NONCE DIR
-# Then: eth-deploy plan DIR WORKER WORKER_OWNER WEI_PER_TICK plan.json
 set -euo pipefail
 lean="$(cd "$(dirname "$0")/../dreggference/lean" && pwd)"
 (cd "$lean" && LEAN_NUM_THREADS=1 lake build -q --log-level=error emit-pool5)

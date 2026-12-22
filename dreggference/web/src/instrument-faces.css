@@ -1,5 +1,5 @@
 /* Keep the covering and fine engraved marks local to the instrument panels. */
-:is(#account-view, #ethereum-wallet-view, #compute-view) {
+:is(#account-view, #compute-view) {
   --hairline: color-mix(in srgb, var(--muted) 46%, transparent);
   --ticks: repeating-linear-gradient(90deg, var(--hairline) 0 1px, transparent 1px 8px);
   --well: inset 0 1px 3px light-dark(#35261920, #0006), 0 1px light-dark(#fff, #ffffff12);

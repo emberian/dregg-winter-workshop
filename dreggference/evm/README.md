@@ -1,105 +1,13 @@
 # Vault liveness and proof costs
 
-## Deploying the ETH payment wallet
+## The payment wallet
 
-The [payment contract](../lean/Dreggference/Evm/NativePayment.lean) accepts
-the browser's [salted S03 proof](../../docs/notes/p3-salted-delivery.md)
-at rate 8. The user deposits ETH with `depositEthAndCommit`. For a transfer,
-the wallet submits `spendDelivered` to the router and publishes the new
-root on the vault. A [full cash-out](../../docs/notes/p3-cash-out.md)
-uses an empty memo and needs no publication. This is experimental testnet
-software. The proof has no certified privacy tier. Deposits, withdrawals,
-gas payers and transfer timing are public.
-
-### Deploying on Sepolia
-
-Every deployment is fresh: nothing on chain is kept. One plan covers all
-Ethereum contracts. `scripts/emit-pool5 exitp CHAIN DEPLOYER NONCE DIR` links
-the Lean programs for that chain, deployer and first nonce: the eleven S03
-programs with the ExitP router, the vault, the ten ExitP programs and the P12
-kernel. `eth-deploy plan DIR OPERATORS.json plan.json`
-([deployment.rs](../crates/dreggference-p3/src/deployment.rs)) adds the
-[bootstrap](script/PaymentBootstrap.sol) and the
-[inference escrow](script/InferenceLease.sol) per operator (solc 0.8.30), and
-rehearses every CREATE on a private Anvil with the same chain id. After the owner has sent
-them, `eth-deploy verify plan.json RPC BOOTSTRAP_TX LAST_EXITP_TX LAST_ESCROW_TX OUT_DIR [NETWORK.json [PUBLIC_RPC]]`
-writes `ethereum-deployment.json` and `inference-deployment.json` and the
-`ethereum` section of the network description. The steps are in
-[the runbook](../../docs/notes/fi-operations.md#sepolia-redeploy). The test
-`sepolia_redeploy_on_anvil` in dreggference-p3 runs the same plan on Anvil with
-chain id 11155111, then a deposit, an S03 transfer, an ExitP withdrawal and an
-escrow open, collect and refund.
-
-### Rehearsing a new deployment
-
-The payment vault uses the depth-16 vault handlers with a restricted
-selector table. Only the registered router can invoke the spend handler,
-which checks initialization, the ETH asset, the known root, both nullifiers,
-the transient proof authorization and the liability. ERC20 deposits,
-flash fills and cross-chain actions are absent. The general vault used in
-other experiments below has a larger interface.
-
-The local rehearsal emits the modules from Lake, plans with
-`eth-deploy payment`, deploys to a fresh loopback Anvil and settles from Chrome.
-See [the dreggference-p3 README](../crates/dreggference-p3/README.md#reproduce-the-funded-run).
-
-```sh
-POOL5_CHROME=1 scripts/check-pool5-preproduction exit
-```
-
-A deployment schedule is a chain id, a deployer and a first nonce.
-`scripts/emit-pool5 s03|exitp CHAIN DEPLOYER NONCE DIR` links the programs for it in
-Lean ([P3LocalLink](../lean/Dreggference/Evm/P3LocalLink.lean) `linkAtomic`,
-[ExitP](../lean/Dreggference/Evm/ExitP.lean) `linkAt`) and writes them with
-`schedule.json`; `eth-deploy plan DIR …`
-([deployment.rs](../crates/dreggference-p3/src/deployment.rs)) plans from that
-directory. Every router requires `CHAINID` to equal its chain id; in Lean,
-`NativePayment.atomicWithExit_chain` and `configuredFor_chain` state that the
-compiled router reverts on any other. The plan holds *unsigned*
-transactions. Every transaction is a zero-value CREATE.
-Addresses depend on the sender and nonces. Submit in the listed order
-and verify the preceding receipt before advancing. If resuming, check
-each mined address and runtime against the plan first.
-
-**Local Osaka gas is not a Sepolia gas limit.** Sepolia may charge
-substantially more for code storage. For example, the
-[24,002-byte lookup table](https://sepolia.etherscan.io/tx/0x0e11cafb8d9742ba221124834bea2cf827144e4299cfc3cbf4c7fe2c6b015cb8)
-cost 5,239,921 gas on Anvil and 37,321,687 on Sepolia.
-Estimate each creation against the target network just before signing,
-including the bootstrap after all its dependencies have landed.
-
-```sh
-cast estimate --rpc-url "$RPC_URL" --from "$DEPLOYER" --create "$DATA"
-```
-
-Take `DATA` from the plan entry whose nonce is the deployer's pending nonce.
-Set gas limits with headroom and fee caps in the signer.
-Leave the original plan unchanged for reproducible verification.
-
-Eleven transactions install the linked verifier. The last installs a
-[bootstrap](script/PaymentBootstrap.sol) that checks all eleven code
-hashes, creates the vault, initializes it and checks its configuration
-in the same transaction. The bootstrap then becomes a three-byte reverting
-contract in the unused bridge slot. No separately callable initialization
-step is needed.
-
-After deployment, `eth-deploy verify` checks the bootstrap, the last ExitP
-CREATE and the escrow CREATE against the plan, every runtime hash (the ExitP
-programs at the last one's block), the vault configuration, the router callback
-and the five escrow terms. The reader rechecks that block's hash. Choose a sufficiently confirmed
-receipt for publication. The verification command itself does not wait for
-finality.
-
-```sh
-cargo run --locked -p dreggference-p3 --bin eth-deploy -- verify "$work/plan.json" "$RPC_URL" \
-  "$BOOTSTRAP_TX" "$LAST_EXITP_TX" "$LAST_ESCROW_TX" "$work/records"
-```
-
-Serve the resulting `ethereum-deployment.json` under the site root and pin
-the exact file's SHA-256 digest, lowercase without `0x`, in
-`VITE_ETHEREUM_DEPLOYMENT_SHA256` at build time. The browser checks the
-manifest, spend key and contracts. Previous vault deployments with a
-different tree depth or key cannot supply this wallet's notes.
+The [payment contract](../lean/Dreggference/Evm/NativePayment.lean) and its S03 and ExitP
+verifiers are Lean programs with theorems about their bytes. They ran on Sepolia until
+[2026-12-22](../../docs/notes/sepolia-winddown-2026-12-22.md). The browser prover and the
+deployment planner for them were the crate `dreggference-p3`, last present at `818992368`.
+`scripts/emit-pool5 s03|exitp CHAIN DEPLOYER NONCE DIR` still writes the linked programs.
+Nothing in this tree can prove a spend for that vault, so do not deploy it to hold value.
 
 ## Publishing a note
 

@@ -21,7 +21,6 @@ import ethStyle from "./settlement.css?url";
 import labStyle from "./lab.css?url";
 import researchStyle from "./protocol.css?url";
 import imageStyle from "./image.css?url";
-import ethereumWalletStyle from "./ethereum-wallet.css?url";
 
 document.body.insertAdjacentHTML("afterbegin",instruments);
 const manuals = new URL("../../../docs/manual/dregg-manual.pdf", import.meta.url);
@@ -54,7 +53,6 @@ function sheet(href: string) {
 const groups = {
   home: ["Desk", deskStyle],
   account: ["Solana wallet", walletStyle],
-  "ethereum-wallet": ["Ethereum wallet", ethereumWalletStyle],
   names: ["Names", namesStyle],
   grants: ["Grants", grantsStyle],
   agent: ["Agent", agentStyle],
@@ -80,7 +78,6 @@ const sections: Record<Section, Tab[]> = {
   desk: [], agent: [],
   wallet: [
     { hash: "#wallet", label: solanaName(), hidden: !sol },
-    { hash: "#sepolia", label: ethereumName(), hidden: !eth },
     { hash: "#activity", label: "Solana activity", hidden: !sol },
     { hash: "#activity/ethereum", label: "Ethereum activity", hidden: !eth },
     { hash: "#lab/exchange", label: "Experiments" },
@@ -132,15 +129,14 @@ const recorded: Record<string, Section> = {
   swap: "wallet", payments: "wallet", market: "inference", inference: "inference",
   authority: "grants", interchain: "interchain", recursion: "proofs",
 };
-// A build without a Solana deployment opens what it has where the Solana page would be.
-const absent: Record<string, string> = {};
-if (!sol && eth) {
-  for (const id of ["wallet", "receive", "send", "exit", "swap", "recover", "faucet"]) absent[id] = "sepolia";
-  absent.activity = "activity/ethereum";
+// A page this build has no deployment for opens the nearest one it has.
+const absent: Record<string, string> = { sepolia: eth ? "activity/ethereum" : "network" };
+if (!sol) {
+  for (const id of ["wallet", "receive", "send", "exit", "swap", "recover", "faucet", "activity"]) absent[id] = absent.sepolia!;
+  absent.buy = "buy/native"; absent.explorer = "proofs";
 }
-if (!sol) { absent.buy = "buy/native"; absent.explorer = "proofs"; }
 // The main navigation returns to the tab last opened in each section.
-const lastTab = new Map<Section, string>(!sol && eth ? [["wallet", "#sepolia"], ["inference", "#buy/native"]] : []);
+const lastTab = new Map<Section, string>(!sol ? [["wallet", eth ? "#activity/ethereum" : "#network"], ["inference", "#buy/native"]] : []);
 
 type Place = { view: View; section: Section; tab?: string; eth: boolean };
 function place(path: string): Place {
@@ -149,7 +145,6 @@ function place(path: string): Place {
     ({ view, section, ...(hash && { tab: hash }), eth: ethereum });
   switch (tab) {
     case "desk": return at("home", "desk");
-    case "sepolia": return at("ethereum-wallet", "wallet", "#sepolia", true);
     case "names": return at("names", "names", "#names");
     case "grants": return at("grants", "grants", "#grants");
     case "agent": return at("agent", "agent");
@@ -206,7 +201,7 @@ function current() {
   // An address with no hash opens the task its query names, or the Desk.
   const path = hash ? canonical(hash) : canonical(query.get("task") || "desk");
   if (hash && path !== hash) history.replaceState(null, "", "#" + path);
-  if (/^(desk|wallet|sepolia|receive|send|exit|swap|recover|faucet|names|grants|agent|buy|gate|interchain|proofs|verify|network|activity|explorer|image|ethereum|lab|protocol)(\/|$)/.test(path))
+  if (/^(desk|wallet|receive|send|exit|swap|recover|faucet|names|grants|agent|buy|gate|interchain|proofs|verify|network|activity|explorer|image|ethereum|lab|protocol)(\/|$)/.test(path))
     return path;
   return "desk";
 }
@@ -361,11 +356,6 @@ async function route() {
       case "account": {
         const api = await custody();
         if (token === generation) api.showSolana(tab === "wallet" && id ? id : tab);
-        break;
-      }
-      case "ethereum-wallet": {
-        const [api, { mountEthereumWallet }] = await Promise.all([custody(), import("./ethereum-wallet")]);
-        if (token === generation) release = mountEthereumWallet(root, api.accountSession, api.accountControls);
         break;
       }
       case "compute": {

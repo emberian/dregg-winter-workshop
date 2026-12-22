@@ -30,25 +30,3 @@ export function encodeDeliveredSpend(statement:Uint8Array, memo:Uint8Array, proo
   if (cash) checkFullWithdrawal(statement);
   return encodeBytesCall("spendDelivered(bytes,bytes,bytes)",statement,memo,proof);
 }
-
-/** ExitP has no envelope. Check the frame length from p3_exit_wire::frame
- * and P3ExitPCS.profile. Only the number of Merkle siblings varies. */
-export function checkExitPBody(body:Uint8Array) {
-  // WHIR folds 5 then 4: 23 rows of 32 Poly64 words, 17 rows of 16 Poly192.
-  const fixed = 2600 + (4424 - 536) + 3624 + 23*256 + 17*384 + (23+17)*64;
-  const siblings = (body.length - fixed) / 32;
-  if (!Number.isInteger(siblings) || siblings < 0 || siblings > 23*18 + 17*17)
-    throw new Error("Unexpected ExitP proof length.");
-}
-
-/** The atomicWithExit router. Keep the original eleven statement words intact. */
-export function encodeExitP(statement:Uint8Array, proofBytes:Uint8Array) {
-  const a = statement.subarray(64,96), b = statement.subarray(96,128);
-  if (statement.length !== 352 || !a.some(Boolean) || !b.some(Boolean) || bytesToHex(a) === bytesToHex(b)
-      || statement.subarray(224,256).some(Boolean)
-      || bytesToHex(statement.subarray(320)) !== bytesToHex(keccak_256(new Uint8Array())))
-    throw new Error("ExitP requires a full ETH withdrawal with distinct nullifiers and no memo.");
-  checkFullWithdrawal(statement);
-  checkExitPBody(proofBytes);
-  return encodeBytesCall("exitPrivate(bytes,bytes)",statement,proofBytes);
-}

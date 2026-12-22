@@ -1275,39 +1275,3 @@ pub mod bindgen {
         Ok(pool5_spend_vk_digest(mode).to_vec())
     }
 }
-
-#[cfg(feature = "evm-p3")]
-impl WasmPool5Vault {
-    /// The same compiled program identity used by the S03 router.
-    pub fn evm_p3_program() -> [u8; 32] {
-        dreggference_p3::transfer_key()
-    }
-
-    /// No opening or spend credential is exported. ExitP returns its EVM
-    /// body, S03 the tagged envelope. The caller explicitly selects a route.
-    pub fn prove_evm_p3(
-        &self,
-        mut witness: dreggference_p3::Witness,
-        entropy: &[u8; 32],
-        exit_p: bool,
-    ) -> Result<(dreggference_p3::Statement, Vec<u8>), String> {
-        use dreggference_p3 as p3;
-        self.fill_evm_credentials(&mut witness);
-        if exit_p {
-            let (statement, packet) = p3::prove_exit(&witness, *entropy)?;
-            let body = p3::exit_evm_body(&statement, &packet)?;
-            Ok((statement, body))
-        } else {
-            let (statement, packet) = p3::prove_s03(&witness, entropy).map_err(|error| {
-                if error.starts_with("mask rank check refused this packet:") {
-                    "Local disclosure check declined this proof"
-                } else {
-                    "Direct Plonky3 generation failed"
-                }
-            })?;
-            let public = statement.fields().concat().try_into().unwrap();
-            p3::verify_s03(&public, &packet)?;
-            Ok((statement, packet))
-        }
-    }
-}

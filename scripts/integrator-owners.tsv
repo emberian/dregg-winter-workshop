@@ -10,7 +10,6 @@ panzk/lean/PanZk/Zkvm/FixedPoint	semvm-rec
 dsig-v2/crates/dsig-sheetpan/	sheetpan
 panzk/crates/panzk-zkvm/src/word_ivc	sheetpan
 panzk/lean/PanZk/Zkvm/Cycle	sheetpan
-dreggference/crates/dreggference-p3/	hiding
 dreggference/lean/Dreggference/Evm/P3	hiding
 dreggference/crates/dreggference-node/src/market/	openagent
 panzk/crates/panzk-zkvm/src/commons_mind	openagent

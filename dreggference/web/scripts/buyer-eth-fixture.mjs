@@ -2,7 +2,7 @@
 // wallet. Anvil's unlocked first fixture account pays each real deposit.
 // The escrow is the operator's own, named in its verified offer; its code is
 // checked against the escrow code of the local deployment record
-// (BUYER_ETH_RECORD: the inference-deployment.json eth-deploy wrote for this
+// (BUYER_ETH_RECORD: the inference-deployment.json written for this
 // Anvil chain), which the installed pins carry as `escrow_code`.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";

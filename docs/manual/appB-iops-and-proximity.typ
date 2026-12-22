@@ -207,7 +207,7 @@ The *Fiat–Shamir transform* derives each public challenge by hashing the trans
 
 === What opening a salted row reveals <appB-salted>
 
-In the browser payment profile `DWWP3S03`, the prover builds a table containing shares $(X xor S, S)$ of the logical witness. It commits before sampling the gate points. In `dreggference/crates/dreggference-p3/src/p3_native.rs`, the initial state hashes the program identifier, public statement and first root under tag 4. Each call to `draw` hashes the previous state and the serialized message under tag 5, then decodes a field element. Even an empty message advances the state. After 22 gate rounds and 23 wiring rounds the opening must match the original root and the point derived from those rounds.
+In the browser payment profile `DWWP3S03`, the prover builds a table containing shares $(X xor S, S)$ of the logical witness. It commits before sampling the gate points. In the prover (`dreggference-p3/src/p3_native.rs` at revision `818992368`), the initial state hashes the program identifier, public statement and first root under tag 4. Each call to `draw` hashes the previous state and the serialized message under tag 5, then decodes a field element. Even an empty message advances the state. After 22 gate rounds and 23 wiring rounds the opening must match the original root and the point derived from those rounds.
 
 Two other tags derive *private* seeds from 32 bytes of fresh entropy. Tag 6 supplies the mask stream and tag 7 supplies the salt stream. The leaf hash uses the eight bytes `DWWP3S03`, byte 0, the row and 64 salt bytes. A parent uses the same prefix, byte 1 and two 32-byte child digests. Reopening one position uses the same salt. The proof carries opened rows, their salts and authentication data.
 

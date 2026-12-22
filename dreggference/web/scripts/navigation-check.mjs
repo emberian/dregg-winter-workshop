@@ -44,7 +44,7 @@ try {
     if (inferenceRecorded!==undefined) assert.equal(unrecorded===null,inferenceRecorded,"SIMD walkthrough against the captures manifest");
   };
   const nav=page.locator(".df-nav"), tabs=page.locator(".df-tabs");
-  const views=["home","names","grants","agent","interchain","proofs","account","ethereum-wallet","compute","gate",
+  const views=["home","names","grants","agent","interchain","proofs","account","compute","gate",
     "receipt","finality","pool","explorer","image","ethereum","lab","protocol"];
   // Where the page says it is: address, current section, its tab strip and the one view shown.
   const where=()=>page.evaluate(views=>{
@@ -81,7 +81,7 @@ try {
   assert.deepEqual(await nav.locator("a").allTextContents(),order);
   assert.deepEqual(await nav.locator("a").evaluateAll(a=>a.map(e=>e.dataset.section)),
     ["wallet","names","grants","agent","inference","interchain","proofs"]);
-  const home=["#sepolia","#names","#grants","#agent","#buy/native","#interchain","#proofs"];
+  const home=["#network","#names","#grants","#agent","#buy/native","#interchain","#proofs"];
   assert.deepEqual(await nav.locator("a").evaluateAll(a=>a.map(e=>e.getAttribute("href"))),home);
   // Each object tile on the Desk opens the page its navigation entry opens.
   const tiles=await page.locator(".dk-tile").evaluateAll(t=>t.map(e=>[e.getAttribute("aria-label"),e.querySelector("header a").getAttribute("href")]));
@@ -90,11 +90,11 @@ try {
 
   // Every section's tab strip, opened at one of its tabs.
   const strips={
-    Wallet:["Ethereum Sepolia","Ethereum activity","Experiments","Recorded payments","Deployment"],
+    Wallet:["Experiments","Recorded payments","Deployment"],
     Names:["Directory","Sealed messages"],
     Grants:["Grant bench","Recorded delegation","Blind frames"],
     Agent:[],
-    Inference:["Ethereum Sepolia","On your machine","Action gate","Walkthrough","Under the hood","Recorded purchases"],
+    Inference:["On your machine","Action gate","Walkthrough","Under the hood","Recorded purchases"],
     Interchain:["Journeys","Chain finality","Recorded events"],
     Proofs:["Gallery","Ethereum proofs","Receipt","Walkthroughs","Prove something","All recorded runs","Recovery cases"],
   };
@@ -129,11 +129,11 @@ try {
     ["#lab/naming","#names","names","Names","Directory"],
     ["#lab/poa","#agent","agent","Agent",null],
     ["#activity/receipts","#verify","receipt","Proofs","Receipt",".receipt-hub"],
-    ["#wallet","#sepolia","ethereum-wallet","Wallet","Ethereum Sepolia"],
-    ["#activity","#activity/ethereum","pool","Wallet","Ethereum activity"],
+    ["#wallet","#network","pool","Wallet","Deployment"],
+    ["#sepolia","#network","pool","Wallet","Deployment"],
+    ["#activity","#network","pool","Wallet","Deployment"],
     ["#explorer","#proofs","proofs","Proofs","Gallery"],
     ["#ai","#buy/native","compute","Inference","On your machine"],
-    ["#ai/ethereum","#buy/ethereum","compute","Inference","Ethereum Sepolia"],
     ["#protocol/interchain/sol-eth-paid/finality","#verify/finality","finality","Interchain","Chain finality"],
     ["#protocol/interchain/sol-eth-paid/finality/mainnet","#verify/finality/mainnet","finality","Interchain","Chain finality"],
   ]) {

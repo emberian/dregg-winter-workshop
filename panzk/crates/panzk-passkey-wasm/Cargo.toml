@@ -10,14 +10,12 @@ publish.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [features]
-evm-p3 = ["evm-proof", "dep:dreggference-p3"]
 evm-row-lab = ["evm-proof", "dreggference-wire/row-lab"]
 evm-proof = ["dreggference-wire/evm-proof"]
 default = []
 wasm-bindgen = ["dep:wasm-bindgen"]
 
 [dependencies]
-dreggference-p3 = { path = "../../../dreggference/crates/dreggference-p3", optional = true }
 dregg-tab = { workspace = true, features = ["alloc"] }
 dreggference-wire = { workspace = true, features = ["std"] }
 dsig-solana-wire = { path = "../../../dsig-v2/crates/dsig-solana-wire", default-features = false, features = ["std"] }

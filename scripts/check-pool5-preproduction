@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Exercise the actual receiver, the application host or the EVM locally.
+# Exercise the actual receiver or the application host locally.
 # No public Devnet option. The wallet exercises real SBF programs on LiteSVM.
 # Set DREGG_PAIR_AGAVE_RUNNER to the absolute private Agave script to also require finalization.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export DSIG_THREADS=2 RAYON_NUM_THREADS=1 CARGO_BUILD_JOBS=2 LEAN_NUM_THREADS=1
 umask 077
-[[ $# == 1 ]] || { echo 'Usage: scripts/check-pool5-preproduction wallet|market|exit|fi-demo' >&2; exit 2; }
+[[ $# == 1 ]] || { echo 'Usage: scripts/check-pool5-preproduction wallet|market' >&2; exit 2; }
 case "$1" in
   wallet)
     : "${DREGGFI_WASM_OUT:?Set the private two-module poi-pair-lab directory}"
@@ -35,45 +35,5 @@ case "$1" in
     "${runner[@]}" "${flags[@]}" | tee "$log"
     grep -q 'test result: ok. 1 passed; 0 failed' "$log"
     ;;
-  exit|fi-demo)
-    if [[ "$1" == fi-demo ]]; then
-      export POOL5_THREADS=2
-      cargo build --locked -j2 -p dreggference-lease --bin gateway --bin eth-activity
-    fi
-    out=$(mktemp -d)
-    trap 'rm -rf -- "$out"' EXIT
-    export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
-    mkdir -p "$CARGO_TARGET_DIR"
-    CARGO_TARGET_DIR=$(cd "$CARGO_TARGET_DIR" && pwd)
-    if [[ -n ${DREGGFI_WASM_OUT:-} ]]; then
-      wasm=$(cd "$DREGGFI_WASM_OUT" && pwd)/dreggfi_vault.wasm
-    elif [[ ${POOL5_THREADS:-1} == 2 ]]; then
-      DREGGFI_WASM_OUT="$out/wallet" DREGGFI_EVM_P3=1 bash dreggference/web/scripts/build-wasm.sh
-      wasm="$out/wallet/dreggfi_vault.wasm"
-    else
-      RUSTFLAGS="-C target-feature=+simd128" cargo build --locked -j2 --release \
-        --manifest-path dreggference/web/wasm/Cargo.toml --target wasm32-unknown-unknown --features evm-p3
-      wasm="$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/dreggfi_web_vault.wasm"
-    fi
-    test -s "$wasm"
-    if [[ ${POOL5_THREADS:-1} == 2 ]]; then
-      test -s "$(dirname "$wasm")/dreggfi_vault_mt.wasm"
-      export POOL5_CHROME=1
-    fi
-    cargo build --locked -j2 -p dreggference-p3 --bins
-    # Anvil's first account from nonce 0 on chain 31337.
-    anvil0=0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266
-    scripts/emit-pool5 s03 31337 "$anvil0" 0 "$out/s03"
-    scripts/emit-pool5 exitp 31337 "$anvil0" 0 "$out/exitp"
-    "$CARGO_TARGET_DIR/debug/eth-deploy" payment "$out/s03" "$out/s03.json"
-    "$CARGO_TARGET_DIR/debug/eth-deploy" payment "$out/exitp" "$out/exitp.json"
-    cd dreggference/web
-    if [[ "$1" == fi-demo ]]; then
-      node scripts/ethereum-wallet-check.mjs --fi-demo "$out/exitp.json" "$(dirname "$wasm")" "$CARGO_TARGET_DIR/debug/gateway"
-    else
-      node scripts/p3-exit-private-fund.mjs "$out/s03.json" "$out/exitp.json" "$wasm" "$CARGO_TARGET_DIR/debug/pool5-private" "$out/results.json"
-      cat "$out/results.json"
-    fi
-    ;;
-  *) echo "Expected wallet, market, exit or fi-demo" >&2; exit 2 ;;
+  *) echo "Expected wallet or market" >&2; exit 2 ;;
 esac

@@ -8,7 +8,6 @@ publish = false
 crate-type = ["cdylib"]
 
 [features]
-evm-p3 = ["panzk-passkey-wasm/evm-p3"]
 # Private single-threaded and threaded experiment. Existing MicroVOLE exports remain unchanged.
 poi-pair-lab = []
 

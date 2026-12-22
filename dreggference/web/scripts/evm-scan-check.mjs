@@ -8,8 +8,6 @@ const server = await createServer({server:{middlewareMode:true,hmr:false,ws:fals
 try {
   const {VaultWasm} = await server.ssrLoadModule("/src/vault.ts");
   const {encodeScanMemo,scanCandidate,isScanMemo} = await server.ssrLoadModule("/src/evm-scan-memo.ts");
-  const {buildEvmSpend} = await server.ssrLoadModule("/src/evm-wallet-spend.ts");
-  const {bytesToHex} = await server.ssrLoadModule("/src/encoding.ts");
   globalThis.document = {baseURI:"https://test.invalid/"};
   globalThis.fetch = async url => {
     assert.equal(url.pathname,"/dreggfi_vault.wasm");
@@ -94,32 +92,7 @@ try {
     await vault.open(raw(7));
     const afterLock = await fullPass();
     console.log(JSON.stringify({foreignMemos:sample.length, runs:rows, initial, repeat, afterLock}));
-    const cm = async note => vault.evmCommitment(asset,note);
-    const note = {ownerRoot:self.ownerRoot, amount:9n, salt:raw(44).slice(8)};
-    const commitment = await cm(note);
-    const digest = "0x"+bytesToHex(await vault.evmProgramKey());
-    const first = {note:{...note,asset,commitment},snapshot:{state:"verified",
-      scope:"0x"+bytesToHex(scope), current:"0x"+bytesToHex(raw(5)), poolScope:scope,
-      hash:"a",block:"0x5",chainId:"0x7a69",to:"0x"+"77".repeat(20),count:3n,
-      root:raw(5),indices:[0,0], commitments:[commitment]}};
-    const second={...first,snapshot:{...first.snapshot,indices:[1,0]}};
-    const cash={address:"0x"+"12".repeat(20)};
-    const spend=(second,d=cash)=>buildEvmSpend(vault,self,first,d,digest,second);
-    await assert.rejects(spend(first),/different notes/);
-    await assert.rejects(spend({...second,snapshot:{...second.snapshot,hash:"b"}}),/same block/);
-    await assert.rejects(spend({...second,note:{...second.note,amount:8n}}),/published commitment/);
-    await assert.rejects(spend({...second,note:{...second.note,ownerRoot:raw(1)}}),/belong/);
-    await assert.rejects(spend(second,{...cash,withdrawal:19n}),/selected balance/);
-    await assert.rejects(spend(second,{...cash,withdrawal:0n}),/positive/);
-    const recipients = keys.map(descriptor => ({descriptor,amount:5n}));
-    await assert.rejects(spend(second,{recipients}),/exact/);
-    await assert.rejects(spend(second,{recipients:[]}),/recipients/);
-    await assert.rejects(spend(second,{recipients:[...recipients,recipients[0]]}),/recipients/);
-    await assert.rejects(spend(second,{recipients:recipients.map(r=>({...r,amount:7n}))}),/balance/);
-    await assert.rejects(spend(second,{...cash,recipients}),/either/);
-    await assert.rejects(spend(second,{recipients:[{descriptor:keys[1],amount:0n}]}),/positive/);
-    await assert.rejects(spend(second,{recipients:[{descriptor:{...keys[1],ownerRoot:raw(33)},amount:1n}]}),/reviewed/);
-    console.log("Three scan slots matched standard recovery. Foreign wallet, wrong scope, framing, payload, duplicate and mixed inputs refused.");
+    console.log("Three scan slots matched standard recovery. Foreign wallet, wrong scope, framing, payload refused.");
   } finally {
     await vault.clear();
     vault.dispose();

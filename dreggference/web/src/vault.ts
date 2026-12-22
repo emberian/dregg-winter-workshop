@@ -1,5 +1,4 @@
 import { keccak_256 } from "@noble/hashes/sha3.js";
-import { checkExitPBody } from "./evm-delivered-exit";
 import { isScanMemo, scanCandidate } from "./evm-scan-memo";
 import { inlineVault, threadedVault } from "./vault-urls";
 import {
@@ -988,52 +987,6 @@ export class VaultWasm {
    * the eventual proof matches the preview except for its agreed memo hash. */
   async previewEvm(input: EvmJoinSplit): Promise<Uint8Array> {
     return expectLength(await this.call("dw_evm_preview", evmJoinSplitFields(input)), 352, "EVM preview");
-  }
-
-  /** Read the S03 key this vault proves under, derived from its compiled circuit and
-   * profile. Callers compare it with the deployment record's `spendVkDigest`. */
-  async evmProgramKey(): Promise<Uint8Array> {
-    return expectLength(await this.call("dw_evm_program_key", []), 32, "Direct P3 program key");
-  }
-
-  /** The S03 prover runs inside the open vault. Never retry with a different proof profile. */
-  proveEvmDirect(input: EvmJoinSplit) {
-    return this.proveEvmPayment(input, "dw_evm_prove_direct");
-  }
-
-  /** Prove a single-note ETH withdrawal in the open vault for the local ExitP router. */
-  proveEvmExitP(input: EvmJoinSplit) {
-    return this.proveEvmPayment(input, "dw_evm_prove_exitp");
-  }
-
-  private async proveEvmPayment(input: EvmJoinSplit, method: "dw_evm_prove_direct" | "dw_evm_prove_exitp") {
-    // Freeze the note openings and public fields across asynchronous calls.
-    const spend = evmJoinSplitFields(input).map(field => new Uint8Array(field));
-    try {
-      // A rank refusal discards the packet inside WASM. As in the S03 batch
-      // wallet, allow up to three independent draws for this one local spend.
-      for (let attempt = 1; ; attempt++) {
-        const entropy = randomBytes(32);
-        try {
-          const fields = fieldsExactly(await this.call(method, [...spend, entropy]), 3, "Direct P3 proof");
-          const proofBytes = fields[2]!;
-          if (method === "dw_evm_prove_exitp") {
-            checkExitPBody(proofBytes);
-          } else if (proofBytes.length <= 8 || !equalBytes(proofBytes.subarray(0, 8), textBytes("DWWP3S03"))) {
-            throw new Error("Unexpected direct payment proof format.");
-          }
-          return { statement: expectLength(fields[0]!, 352, "Statement"),
-            digest: expectLength(fields[1]!, 32, "Spend digest"), proofBytes };
-        } catch (error) {
-          if (attempt >= 3 || !(error instanceof Error) ||
-              error.message !== "Local disclosure check declined this proof") throw error;
-        } finally {
-          entropy.fill(0);
-        }
-      }
-    } finally {
-      spend.forEach(field => field.fill(0));
-    }
   }
 
   /** Set rowLab for the staged local Osaka verifier. */

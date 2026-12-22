@@ -39,7 +39,7 @@ It is a workshop. Parts run on public testnets, parts are theorems waiting for t
 | The verifier as one Lean definition | [`dsig-v2/lean/Dsig/Verifier`](dsig-v2/lean/Dsig/Verifier) | Started. The native verifier is still hand-written Rust; the wiring kernels are Lean, proved, and linked behind a feature. |
 | Semantic zkVM | [`panzk/crates/panzk-zkvm`](panzk/crates/panzk-zkvm) | Runs. Books of Lean-compiled regions; batched turns measured. |
 | Native-field prover (P-256, secp256k1, Ed25519, BLS12-381) | [`dsig-v2/crates/dsig-sidecar`](dsig-v2/crates/dsig-sidecar), [`dsig-v2/lean/Dsig/Sidecar`](dsig-v2/lean/Dsig/Sidecar) | P-256 and secp256k1 run on Lean-emitted circuits. BLS12-381 has its Lean circuit and soundness theorem; its first measured run is in progress. |
-| Private payments | [`dreggference/crates/dreggference-p3`](dreggference/crates/dreggference-p3), [`dreggference/`](dreggference/) | Deployed on Solana Devnet and Sepolia. The on-chain payment proofs are Plonky3-based; the EVM verifier is authored in Lean with theorems about its deployed bytes. |
+| Private payments | [`dreggference/`](dreggference/) | Ran on Solana Devnet and Sepolia until 2026-12-22, when both demos were wound down. The Ethereum payment verifier is authored in Lean with theorems about its deployed bytes; its browser prover has been removed. |
 | EVM programs as proofs | [`dreggference/lean/Dreggference/Evm`](dreggference/lean/Dreggference/Evm) | Lifts deployed bytecode along executions against the Jaune semantics. One mainnet block replays; most of its gas lifts; circuits for arithmetic and calls are landing. |
 | Solana programs and consensus as proofs | [`solana-lift/`](solana-lift/), [`panzk/lean/PanZk/Solana`](panzk/lean/PanZk/Solana), [`dreggference/lean/Dreggference/Finality`](dreggference/lean/Dreggference/Finality) | A bank transition proves in under a second. Token transfers are tied by theorem to a formal runtime model, one of them a real mainnet transaction. General transaction execution is being designed and measured. |
 | Ethereum light client | [`dreggference/lean/Dreggference/Finality`](dreggference/lean/Dreggference/Finality) | Lean statement and circuits; six recorded mainnet periods satisfy them. BLS is the open hypothesis. |
@@ -61,7 +61,6 @@ Taken on 17 December 2026 on shared, loaded machines. Sizes are exact; times are
 | Eight WETH9 transfers as one statement | 481 ms, 253 KB | `dreggference-sdk` test `evm_weth9_transfer` |
 | A notary-witnessed call | 1.07 s, 616 KB, hiding | `panzk-zkvm` test `witnessed_call_records` |
 | A P-256 signature (passkey) | about 22 ms, 70,890 bytes | `dsig-sidecar` |
-| Payment verification on Ethereum | about 11.1M gas (transfer), 9.7M gas (withdrawal) | [`dreggference/crates/dreggference-p3/osaka.json`](dreggference/crates/dreggference-p3/osaka.json) |
 
 ## What is assumed
 

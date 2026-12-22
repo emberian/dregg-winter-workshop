@@ -106,7 +106,7 @@ export function mountDesk(root: HTMLElement): () => void {
   }
 
   // Objects on the bench.
-  const walletHref = !sol && eth ? "#sepolia" : "#wallet";
+  const walletHref = sol ? "#wallet" : eth ? "#activity/ethereum" : "#network";
   const wallet = tile("Wallet", "wallet", walletHref, "Hold test tokens as encrypted notes and pay with a proof your browser makes.", "live");
   wallet.body.append(h("div", { class: "bn-row" },
     h("a", { class: "bn-key", "data-kind": "primary", href: walletHref }, "Open wallet"),

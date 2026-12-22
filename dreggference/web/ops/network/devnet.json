@@ -2,12 +2,6 @@
   "schema": "dreggfi-network/1",
   "network": "devnet",
   "status": "retired-awaiting-solana-squared",
-  "ethereum": {
-    "chain_id": 11155111,
-    "vault": "0x8461d91c0f17cfb7945646b4a911ad92f7bfef40",
-    "verifier": "0xba7a2b51f7d4ab932fa1822690d0767524007d93",
-    "inference_escrow": "0xddaae4ac5fc18a6710cd44b6b15d6eb23de051af"
-  },
   "gateway": {
     "bind": "10.10.1.10:47921",
     "root": "/opt/dreggfi-demo",

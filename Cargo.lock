@@ -8,7 +8,7 @@ version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6197d231bf46c01da9e5cc6df822fbae247d160dc94bfb1b2034800bdd9038a9"
 dependencies = [
- "num-bigint 0.4.8",
+ "num-bigint",
  "num-integer",
  "num-traits",
 ]
@@ -336,7 +336,7 @@ dependencies = [
  "fnv",
  "hashbrown 0.15.5",
  "itertools 0.13.0",
- "num-bigint 0.4.8",
+ "num-bigint",
  "num-integer",
  "num-traits",
  "zeroize",
@@ -355,7 +355,7 @@ dependencies = [
  "derivative",
  "digest 0.10.7",
  "itertools 0.10.5",
- "num-bigint 0.4.8",
+ "num-bigint",
  "num-traits",
  "paste",
  "rustc_version",
@@ -376,7 +376,7 @@ dependencies = [
  "digest 0.10.7",
  "educe",
  "itertools 0.13.0",
- "num-bigint 0.4.8",
+ "num-bigint",
  "num-traits",
  "paste",
  "zeroize",
@@ -408,7 +408,7 @@ version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7abe79b0e4288889c4574159ab790824d0033b9fdcb2a112a3182fac2e514565"
 dependencies = [
- "num-bigint 0.4.8",
+ "num-bigint",
  "num-traits",
  "proc-macro2",
  "quote",
@@ -421,7 +421,7 @@ version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "09be120733ee33f7693ceaa202ca41accd5653b779563608f1234f78ae07c4b3"
 dependencies = [
- "num-bigint 0.4.8",
+ "num-bigint",
  "num-traits",
  "proc-macro2",
  "quote",
@@ -465,7 +465,7 @@ dependencies = [
  "ark-serialize-derive 0.4.2",
  "ark-std 0.4.0",
  "digest 0.10.7",
- "num-bigint 0.4.8",
+ "num-bigint",
 ]
 
 [[package]]
@@ -478,7 +478,7 @@ dependencies = [
  "ark-std 0.5.0",
  "arrayvec",
  "digest 0.10.7",
- "num-bigint 0.4.8",
+ "num-bigint",
 ]
 
 [[package]]
@@ -1620,7 +1620,7 @@ dependencies = [
  "dark-nonlin",
  "dark-pcg-custody",
  "hfhss-benches",
- "num-bigint 0.4.8",
+ "num-bigint",
  "num-integer",
  "num-traits",
  "rand 0.8.8",
@@ -1807,7 +1807,7 @@ dependencies = [
  "asn1-rs 0.6.2",
  "displaydoc",
  "nom",
- "num-bigint 0.4.8",
+ "num-bigint",
  "num-traits",
  "rusticata-macros",
 ]
@@ -1821,7 +1821,7 @@ dependencies = [
  "asn1-rs 0.7.2",
  "displaydoc",
  "nom",
- "num-bigint 0.4.8",
+ "num-bigint",
  "num-traits",
  "rusticata-macros",
 ]
@@ -2110,7 +2110,7 @@ dependencies = [
  "k256 0.13.4",
  "libc",
  "mime_guess",
- "num-bigint 0.4.8",
+ "num-bigint",
  "qsag-cred",
  "rand 0.8.8",
  "rlp",
@@ -2208,30 +2208,6 @@ dependencies = [
  "ureq",
  "webpki-roots 1.0.12",
  "wincode",
- "zeroize",
-]
-
-[[package]]
-name = "dreggference-p3"
-version = "0.1.0"
-dependencies = [
- "dreggference-wire",
- "dsig-binfield",
- "dsig-field",
- "p3-binary-field",
- "p3-binary-pcs",
- "p3-challenger",
- "p3-keccak",
- "p3-merkle-tree",
- "p3-multilinear-util",
- "p3-sumcheck",
- "p3-symmetric",
- "p3-whir",
- "postcard",
- "rand 0.10.4",
- "serde_json",
- "sha2 0.10.9",
- "tiny-keccak",
  "zeroize",
 ]
 
@@ -2413,7 +2389,7 @@ dependencies = [
  "dsig-field",
  "dsig-slab",
  "flate2",
- "num-bigint 0.4.8",
+ "num-bigint",
  "sha2 0.10.9",
 ]
 
@@ -2434,7 +2410,7 @@ dependencies = [
  "dsig-realcrypto",
  "dsig-slab",
  "dsig-whir",
- "num-bigint 0.4.8",
+ "num-bigint",
  "num-integer",
  "num-rational",
  "num-traits",
@@ -2901,7 +2877,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "241afe8c15ffa21933eaefe8a563af36fd9fc98a3e8a044e8f7db52eb1fae3d8"
 dependencies = [
  "addchain",
- "num-bigint 0.4.8",
+ "num-bigint",
  "num-integer",
  "num-traits",
  "proc-macro2",
@@ -3336,8 +3312,6 @@ version = "0.17.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 dependencies = [
- "allocator-api2",
- "equivalent",
  "foldhash 0.2.0",
 ]
 
@@ -3348,7 +3322,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "01a33cb227f97ee5c419064c31d7c55a7d895f28d8019ccdadc311cc036500c4"
 dependencies = [
  "hax-lib-macros 0.3.7",
- "num-bigint 0.4.8",
+ "num-bigint",
  "num-traits",
 ]
 
@@ -3359,7 +3333,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fb3bfcfc915e894c331662e4ac76706b777a5956535ea24535f4df30da04b1bf"
 dependencies = [
  "hax-lib-macros 0.4.2",
- "num-bigint 0.4.8",
+ "num-bigint",
  "num-traits",
 ]
 
@@ -4542,7 +4516,7 @@ checksum = "3c9a85a9752c549ceb7578064b4ed891179d20acd85f27318573b64d2d7ee7ee"
 dependencies = [
  "ark-bn254 0.4.0",
  "ark-ff 0.4.2",
- "num-bigint 0.4.8",
+ "num-bigint",
  "thiserror 1.0.69",
 ]
 
@@ -4554,7 +4528,7 @@ checksum = "29d3992daf44efce5f36b8e61dc5373ee5ff7485cc59d02f5d8afac8a57067eb"
 dependencies = [
  "ark-bn254 0.5.0",
  "ark-ff 0.5.0",
- "num-bigint 0.4.8",
+ "num-bigint",
  "thiserror 1.0.69",
 ]
 
@@ -5149,16 +5123,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "num-bigint"
-version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "93e7820bc0a80a0238e650327316f929ba18d5be054b647490a3a6a339f3e7c0"
-dependencies = [
- "num-integer",
- "num-traits",
-]
-
-[[package]]
 name = "num-bigint-dig"
 version = "0.8.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5227,7 +5191,7 @@ version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f83d14da390562dca69fc84082e73e548e1ad308d24accdedd2720017cb37824"
 dependencies = [
- "num-bigint 0.4.8",
+ "num-bigint",
  "num-integer",
  "num-traits",
 ]
@@ -5413,293 +5377,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "p3-air"
-version = "0.8.0"
-source = "git+https://github.com/Plonky3/Plonky3.git?rev=0d803737b681774186cd283b1fd2d8e493655c82#0d803737b681774186cd283b1fd2d8e493655c82"
-dependencies = [
- "hashbrown 0.17.2",
- "p3-field",
- "p3-matrix",
- "serde",
- "thiserror 2.0.21",
- "tracing",
-]
-
-[[package]]
-name = "p3-binary-dft"
-version = "0.8.0"
-source = "git+https://github.com/Plonky3/Plonky3.git?rev=0d803737b681774186cd283b1fd2d8e493655c82#0d803737b681774186cd283b1fd2d8e493655c82"
-dependencies = [
- "p3-binary-field",
- "p3-commit",
- "p3-field",
- "p3-matrix",
- "p3-maybe-rayon",
- "p3-util",
-]
-
-[[package]]
-name = "p3-binary-field"
-version = "0.8.0"
-source = "git+https://github.com/Plonky3/Plonky3.git?rev=0d803737b681774186cd283b1fd2d8e493655c82#0d803737b681774186cd283b1fd2d8e493655c82"
-dependencies = [
- "num-bigint 0.5.1",
- "p3-challenger",
- "p3-field",
- "p3-maybe-rayon",
- "p3-symmetric",
- "p3-util",
- "rand 0.10.4",
- "serde",
- "tracing",
-]
-
-[[package]]
-name = "p3-binary-pcs"
-version = "0.8.0"
-source = "git+https://github.com/Plonky3/Plonky3.git?rev=0d803737b681774186cd283b1fd2d8e493655c82#0d803737b681774186cd283b1fd2d8e493655c82"
-dependencies = [
- "p3-air",
- "p3-binary-dft",
- "p3-binary-field",
- "p3-challenger",
- "p3-commit",
- "p3-field",
- "p3-keccak",
- "p3-matrix",
- "p3-maybe-rayon",
- "p3-merkle-tree",
- "p3-multilinear-util",
- "p3-security",
- "p3-sumcheck",
- "p3-symmetric",
- "p3-util",
- "p3-whir",
- "postcard",
- "rand 0.10.4",
- "serde",
- "thiserror 2.0.21",
- "tiny-keccak",
- "tracing",
-]
-
-[[package]]
-name = "p3-challenger"
-version = "0.8.0"
-source = "git+https://github.com/Plonky3/Plonky3.git?rev=0d803737b681774186cd283b1fd2d8e493655c82#0d803737b681774186cd283b1fd2d8e493655c82"
-dependencies = [
- "p3-field",
- "p3-keccak",
- "p3-maybe-rayon",
- "p3-symmetric",
- "p3-util",
- "thiserror 2.0.21",
- "tracing",
-]
-
-[[package]]
-name = "p3-commit"
-version = "0.8.0"
-source = "git+https://github.com/Plonky3/Plonky3.git?rev=0d803737b681774186cd283b1fd2d8e493655c82#0d803737b681774186cd283b1fd2d8e493655c82"
-dependencies = [
- "itertools 0.15.0",
- "p3-dft",
- "p3-field",
- "p3-matrix",
- "p3-maybe-rayon",
- "p3-util",
- "serde",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "p3-dft"
-version = "0.8.0"
-source = "git+https://github.com/Plonky3/Plonky3.git?rev=0d803737b681774186cd283b1fd2d8e493655c82#0d803737b681774186cd283b1fd2d8e493655c82"
-dependencies = [
- "itertools 0.15.0",
- "p3-field",
- "p3-matrix",
- "p3-maybe-rayon",
- "p3-util",
- "spin 0.12.3",
- "tracing",
-]
-
-[[package]]
-name = "p3-field"
-version = "0.8.0"
-source = "git+https://github.com/Plonky3/Plonky3.git?rev=0d803737b681774186cd283b1fd2d8e493655c82#0d803737b681774186cd283b1fd2d8e493655c82"
-dependencies = [
- "itertools 0.15.0",
- "num-bigint 0.5.1",
- "p3-maybe-rayon",
- "p3-util",
- "paste",
- "rand 0.10.4",
- "serde",
- "tracing",
-]
-
-[[package]]
-name = "p3-keccak"
-version = "0.8.0"
-source = "git+https://github.com/Plonky3/Plonky3.git?rev=0d803737b681774186cd283b1fd2d8e493655c82#0d803737b681774186cd283b1fd2d8e493655c82"
-dependencies = [
- "cpufeatures 0.3.2",
- "p3-symmetric",
- "p3-util",
- "tiny-keccak",
-]
-
-[[package]]
-name = "p3-matrix"
-version = "0.8.0"
-source = "git+https://github.com/Plonky3/Plonky3.git?rev=0d803737b681774186cd283b1fd2d8e493655c82#0d803737b681774186cd283b1fd2d8e493655c82"
-dependencies = [
- "itertools 0.15.0",
- "p3-field",
- "p3-maybe-rayon",
- "p3-util",
- "rand 0.10.4",
- "serde",
- "tracing",
-]
-
-[[package]]
-name = "p3-maybe-rayon"
-version = "0.8.0"
-source = "git+https://github.com/Plonky3/Plonky3.git?rev=0d803737b681774186cd283b1fd2d8e493655c82#0d803737b681774186cd283b1fd2d8e493655c82"
-
-[[package]]
-name = "p3-merkle-tree"
-version = "0.8.0"
-source = "git+https://github.com/Plonky3/Plonky3.git?rev=0d803737b681774186cd283b1fd2d8e493655c82#0d803737b681774186cd283b1fd2d8e493655c82"
-dependencies = [
- "itertools 0.15.0",
- "p3-commit",
- "p3-field",
- "p3-matrix",
- "p3-maybe-rayon",
- "p3-symmetric",
- "p3-util",
- "rand 0.10.4",
- "serde",
- "spin 0.12.3",
- "thiserror 2.0.21",
- "tracing",
-]
-
-[[package]]
-name = "p3-multilinear-util"
-version = "0.8.0"
-source = "git+https://github.com/Plonky3/Plonky3.git?rev=0d803737b681774186cd283b1fd2d8e493655c82#0d803737b681774186cd283b1fd2d8e493655c82"
-dependencies = [
- "itertools 0.15.0",
- "p3-field",
- "p3-matrix",
- "p3-maybe-rayon",
- "p3-util",
- "rand 0.10.4",
- "serde",
-]
-
-[[package]]
-name = "p3-security"
-version = "0.8.0"
-source = "git+https://github.com/Plonky3/Plonky3.git?rev=0d803737b681774186cd283b1fd2d8e493655c82#0d803737b681774186cd283b1fd2d8e493655c82"
-dependencies = [
- "libm",
- "p3-air",
- "p3-commit",
- "p3-field",
- "serde",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "p3-sumcheck"
-version = "0.8.0"
-source = "git+https://github.com/Plonky3/Plonky3.git?rev=0d803737b681774186cd283b1fd2d8e493655c82#0d803737b681774186cd283b1fd2d8e493655c82"
-dependencies = [
- "itertools 0.15.0",
- "p3-binary-field",
- "p3-challenger",
- "p3-commit",
- "p3-field",
- "p3-matrix",
- "p3-maybe-rayon",
- "p3-multilinear-util",
- "p3-security",
- "p3-util",
- "p3-zk-codes",
- "rand 0.10.4",
- "serde",
- "thiserror 2.0.21",
- "tracing",
-]
-
-[[package]]
-name = "p3-symmetric"
-version = "0.8.0"
-source = "git+https://github.com/Plonky3/Plonky3.git?rev=0d803737b681774186cd283b1fd2d8e493655c82#0d803737b681774186cd283b1fd2d8e493655c82"
-dependencies = [
- "itertools 0.15.0",
- "p3-field",
- "p3-util",
- "serde",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "p3-util"
-version = "0.8.0"
-source = "git+https://github.com/Plonky3/Plonky3.git?rev=0d803737b681774186cd283b1fd2d8e493655c82#0d803737b681774186cd283b1fd2d8e493655c82"
-dependencies = [
- "p3-maybe-rayon",
- "serde",
-]
-
-[[package]]
-name = "p3-whir"
-version = "0.8.0"
-source = "git+https://github.com/Plonky3/Plonky3.git?rev=0d803737b681774186cd283b1fd2d8e493655c82#0d803737b681774186cd283b1fd2d8e493655c82"
-dependencies = [
- "itertools 0.15.0",
- "libm",
- "p3-challenger",
- "p3-commit",
- "p3-dft",
- "p3-field",
- "p3-matrix",
- "p3-maybe-rayon",
- "p3-merkle-tree",
- "p3-multilinear-util",
- "p3-security",
- "p3-sumcheck",
- "p3-symmetric",
- "p3-util",
- "p3-zk-codes",
- "rand 0.10.4",
- "serde",
- "spin 0.12.3",
- "thiserror 2.0.21",
- "tracing",
-]
-
-[[package]]
-name = "p3-zk-codes"
-version = "0.8.0"
-source = "git+https://github.com/Plonky3/Plonky3.git?rev=0d803737b681774186cd283b1fd2d8e493655c82#0d803737b681774186cd283b1fd2d8e493655c82"
-dependencies = [
- "p3-dft",
- "p3-field",
- "p3-matrix",
- "p3-util",
- "rand 0.10.4",
-]
-
-[[package]]
 name = "p384"
 version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5762,7 +5439,6 @@ dependencies = [
  "aes-gcm 0.10.3",
  "dregg-id",
  "dregg-tab",
- "dreggference-p3",
  "dreggference-wire",
  "dsig-realcrypto",
  "dsig-solana-wire",
@@ -7876,7 +7552,7 @@ version = "4.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f05789c4afc39164132db9dcc117218d412ca1f1271d2c629fc6f554c19e5a44"
 dependencies = [
- "num-bigint 0.4.8",
+ "num-bigint",
  "solana-define-syscall 5.4.0",
 ]
 
@@ -9364,15 +9040,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "023a211cb3138dbc438680b32560ad89f699977624c9f8dbb95a47d5b4c07dd3"
 
 [[package]]
-name = "spin"
-version = "0.12.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0134f9043ed38b087ac4f7d4af44c79e2c9e5094421fe3164f435ce585953b10"
-dependencies = [
- "lock_api",
-]
-
-[[package]]
 name = "spki"
 version = "0.7.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9915,15 +9582,6 @@ checksum = "7e689342a48d2ea927c87ea50cabf8594854bf940e9310208848d680d668ed85"
 dependencies = [
  "num-conv",
  "time-core",
-]
-
-[[package]]
-name = "tiny-keccak"
-version = "2.0.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2c9d3793400a45f954c52e73d068316d76b6f4e36977e3fcebb13a2721e80237"
-dependencies = [
- "crunchy",
 ]
 
 [[package]]

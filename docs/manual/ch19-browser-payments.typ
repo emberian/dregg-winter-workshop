@@ -4,6 +4,8 @@
 
 Mira gives Jo her public wallet descriptor and closes her browser. Jo spends two 100-wei notes, paying Kit 80, Mira 70 and Sol 50. Jo closes the wallet before a relay submits the payment. Mira kept no invoice, note opening or proof. With her credential and the vault's public history, how can she recognize the 70 and withdraw it after the relay disappears?
 
+The browser prover this chapter describes, `dreggference-p3`, was removed from the workshop on 2026-12-22 and can be read at revision `818992368`. The Lean verifier and its theorems remain.
+
 In this local experiment Chrome runs the wallet and direct Plonky3 prover in WebAssembly. Lean generates the EVM verifier and vault for Osaka Anvil. The `DirectP3Lab` delivery router requires chain ID 31337. This profile uses synthetic credentials and test wei, with no public deployment or production security designation.
 
 == The bytes Jo authorizes
@@ -143,11 +145,9 @@ Soundness has its own assumptions. In the interactive model for the earlier N01 
 Run these independent checks from the repository root.
 
 ```sh
-cargo test --locked -p dreggference-p3 --test payment
-scripts/check-pool5-preproduction exit
 (cd dreggference/web && node scripts/evm-discovery-check.mjs &&
   node scripts/evm-spent-check.mjs)
 (cd dreggference/lean && lean -j1 ../../docs/notes/PreparedExit.lean)
 ```
 
-The Cargo test proves and verifies the S03 transfer and the ExitP withdrawal natively. The preproduction run settles both from the browser on loopback Anvil. See `p3-paired-exits.md` for the recorded two-note payouts and `p3-salted-simulation.md` for the conditional privacy proof.
+At revision `818992368`, `cargo test --locked -p dreggference-p3 --test payment` proves and verifies the S03 transfer and the ExitP withdrawal natively, and `scripts/check-pool5-preproduction exit` settles both from the browser on loopback Anvil. See `p3-paired-exits.md` for the recorded two-note payouts and `p3-salted-simulation.md` for the conditional privacy proof.
