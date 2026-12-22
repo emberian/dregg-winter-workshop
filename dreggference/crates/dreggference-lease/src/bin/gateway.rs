@@ -539,7 +539,11 @@ mod tests {
         assert_eq!(local.root, Path::new("/srv/fi"));
         assert_eq!(local.eth_feed, Path::new("/run/fi/eth-activity/feed.json"));
         assert!(local.bind.starts_with("127.0.0.1:"));
-        let unset = Upstreams::parse(LOCAL, &|name| (name == "RUN").then(|| "/run/fi".into()));
+        let unset = Upstreams::parse(LOCAL, &|name| match name {
+            "RUN" => Some("/run/fi".into()),
+            "SERVE_ROOT" => Some("52".repeat(32)),
+            _ => None,
+        });
         assert_eq!(unset.unwrap_err(), "${FI_WEB_ROOT} is not set");
     }
 
@@ -584,6 +588,7 @@ mod tests {
         let to = Upstreams::parse(LOCAL, &|name| match name {
             "FI_WEB_ROOT" => base.to_str().map(str::to_owned),
             "RUN" => base.to_str().map(str::to_owned),
+            "SERVE_ROOT" => Some("52".repeat(32)),
             _ => None,
         })
         .map(|to| Upstreams { wallet, ..to })
