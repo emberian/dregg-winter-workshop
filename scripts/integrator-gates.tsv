@@ -416,3 +416,5 @@ ssq12-solanasquared	dsig-solana-wire	lib	-	bridge_vault::	light	-	-
 ssq12-solanasquared	panzk-zkvm	lib	-	solana_squared::	light	-	-
 ssq12-solanasquared	panzk-zkvm	test:solana_squared_e2e	-	a_ equivocation nothing_is published_data	light	-	--nocapture
 ssq12-solanasquared	panzk-zkvm	test:solana_squared_e2e	-	deposit_batch an_upgrade	heavy	-	--nocapture
+ssq14-step-book	panzk-zkvm	lib	-	solana_squared::step::	light	-	-
+ssq14-step-book	panzk-zkvm	test:solana_squared_e2e	-	a_child_settles a_proved_child a_vault_can	light	-	--nocapture
